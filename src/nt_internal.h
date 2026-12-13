@@ -9,6 +9,10 @@
 #define TITANIA_NT_INTERNAL_H
 
 #include "titania.h"
+#include <string>
+
+/* src/ntdll_obj.cpp */
+bool tt_nt_dir_path(HANDLE h, std::u16string &out);
 
 /* src/ntdll.cpp */
 NTSTATUS tt_nt_set_info_file_internal(HANDLE h, void *io, const void *buf, ULONG len, int cls);

@@ -1218,11 +1218,20 @@ bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st)
         if (st) *st = ST_INVALID_PARAMETER;
         return false;
     }
+    std::u16string tmp;
     if (a.ObjectName) {
-        std::u16string tmp;
         if (!read_us(a.ObjectName, tmp, st)) return false;
-        if (name_out) *name_out = std::move(tmp);
     }
+    if (a.RootDirectory) {
+        std::u16string dpath;
+        if (tt_nt_dir_path(a.RootDirectory, dpath)) {
+            if (!a.ObjectName) { if (st) *st = (NTSTATUS)0xC0000033; return false; } /* STATUS_OBJECT_NAME_INVALID */
+            if (tmp.empty()) { if (st) *st = ST_OBJECT_TYPE_MISMATCH; return false; }
+            if (tmp[0] == u'\\') { if (st) *st = (NTSTATUS)0xC000003B; return false; } /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+            tmp = (dpath == u"\\" ? dpath : dpath + u'\\') + tmp;
+        }
+    }
+    if (name_out && !tmp.empty()) *name_out = std::move(tmp);
     return true;
 }
 

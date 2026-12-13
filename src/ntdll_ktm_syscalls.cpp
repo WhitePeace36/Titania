@@ -26,6 +26,7 @@
  *   (+ paired Zw* exports).
  */
 #include "ktm_internal.h"
+#include "nt_internal.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -279,21 +280,32 @@ NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out
         if (!oa_copy.RootDirectory) return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_OK;
     }
     /* Support KTM-specific kernel directories (\TransactionManager\, \ResourceManager\, \Transaction\, \Enlistment\) */
+    std::u16string ktm_name;
     if (!oa_copy.RootDirectory && !raw_name.empty()) {
+        ktm_name = raw_name;
+    } else if (oa_copy.RootDirectory) {
+        std::u16string dpath;
+        if (tt_nt_dir_path(oa_copy.RootDirectory, dpath)) {
+            if (raw_name.empty()) return ST_OBJECT_TYPE_MISMATCH;
+            if (raw_name[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+            ktm_name = (dpath == u"\\" ? dpath : dpath + u'\\') + raw_name;
+        }
+    }
+    if (!ktm_name.empty()) {
         static const char *const ktm_dirs[] = {
             "\\TransactionManager\\", "\\ResourceManager\\", "\\Transaction\\", "\\Enlistment\\"
         };
         for (const char *d : ktm_dirs) {
-            if (u16_istarts_with(raw_name, d)) {
+            if (u16_istarts_with(ktm_name, d)) {
                 size_t pfx_len = strlen(d);
-                if (raw_name.size() <= pfx_len) return ST_OBJECT_NAME_INVALID;
-                for (size_t i = pfx_len; i < raw_name.size(); i++)
-                    if (raw_name[i] == u'\\') return ST_OBJECT_PATH_NOT_FOUND;
+                if (ktm_name.size() <= pfx_len) return ST_OBJECT_NAME_INVALID;
+                for (size_t i = pfx_len; i < ktm_name.size(); i++)
+                    if (ktm_name[i] == u'\\') return ST_OBJECT_PATH_NOT_FOUND;
                 canon_out = u"KTM";
                 for (const char *c = d; *c; c++) canon_out.push_back((char16_t)(unsigned char)*c);
                 bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE_) != 0;
-                for (size_t i = pfx_len; i < raw_name.size(); i++) {
-                    char16_t ch = raw_name[i];
+                for (size_t i = pfx_len; i < ktm_name.size(); i++) {
+                    char16_t ch = ktm_name[i];
                     if (ci && ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch - u'A' + u'a');
                     canon_out.push_back(ch);
                 }

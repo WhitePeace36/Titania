@@ -119,10 +119,26 @@ void dir_sort(std::vector<std::string> &names)
 bool istarts(const std::u16string &s, const char *p) { size_t i = 0; for (; p[i]; i++) if (i >= s.size() || tt_upcase16(s[i]) != (WCHAR)toupper((unsigned char)p[i])) return false; return true; }
 int64_t to_ft(const struct timespec &t) { return tt_unix_ft64(&t); }   /* before 1601: 0, after 30828: the maximum */
 
-/* "\??\C:\x", "\DosDevices\C:\x", "\GLOBAL??\C:\x" -> "C:\x"; relative names joined to RootDirectory */
-NTSTATUS_ nt_to_win32_oa(const tt_oa &oa, std::u16string &out)
+/* Expand an Object Manager directory RootDirectory (DIR_KIND) into an absolute NT path in oa.name. */
+NTSTATUS_ expand_dir_root(tt_oa &oa)
 {
-    if (!oa.has_name) return ST_INVALID_PARAMETER;
+    if (!oa.RootDirectory) return ST_SUCCESS;
+    std::u16string dir_path;
+    if (!tt_nt_dir_path(oa.RootDirectory, dir_path)) return ST_SUCCESS;
+    if (!oa.has_name) return ST_OBJECT_NAME_INVALID;
+    if (oa.name.empty()) return ST_OBJECT_TYPE_MISMATCH;
+    if (oa.name[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+    oa.name = (dir_path == u"\\" ? dir_path : dir_path + u'\\') + oa.name;
+    oa.RootDirectory = nullptr;
+    return ST_SUCCESS;
+}
+
+/* "\??\C:\x", "\DosDevices\C:\x", "\GLOBAL??\C:\x" -> "C:\x"; relative names joined to RootDirectory */
+NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
+{
+    if (!oa_in.has_name) return ST_INVALID_PARAMETER;
+    tt_oa oa = oa_in;
+    if (NTSTATUS_ dst = expand_dir_root(oa)) return dst;
     std::u16string n = oa.name;
     if (oa.RootDirectory) {
         tt::Ref r;
@@ -199,15 +215,19 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa, std::u16string &out)
             }
             return ST_OBJECT_PATH_NOT_FOUND;
         }
+        if (n.size() == 11 && istarts(n, "\\Device\\Nsi")) {
+            out = u"\\\\.\\Nsi";
+            return ST_SUCCESS;
+        }
         if (istarts(n, "\\Device\\")) return ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
         resolved = true;
         break;
     }
     if (!resolved) return ST_OBJECT_PATH_NOT_FOUND;
     if (istarts(n, "UNC\\")) n = u"\\\\" + n.substr(4);
-    /* "\??\PhysicalDrive0", "\??\C:", "\??\NUL": the devices themselves, as "\\.\..." (diskdev.cpp, file.cpp) */
+    /* "\??\PhysicalDrive0", "\??\C:", "\??\NUL", "\??\Nsi": the devices themselves, as "\\.\..." (diskdev.cpp, file.cpp) */
     else if (had_nt_prefix && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':') ||
-                               (n.size() == 3 && istarts(n, "NUL")))) n = u"\\\\.\\" + n;
+                               (n.size() == 3 && (istarts(n, "NUL") || istarts(n, "Nsi"))))) n = u"\\\\.\\" + n;
     /* "\??\Volume{G}" (the volume device) and "\??\Volume{G}\path" (a file on that drive), as "\\?\Volume{G}..." (diskdev.cpp,
      * tt_win_to_unix; review 136: they opened a relative "Volume{...}") */
     else if (had_nt_prefix && istarts(n, "Volume{")) n = u"\\\\?\\" + n;
@@ -402,6 +422,7 @@ NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &s
         if (!read_host_oa(oa, oac)) return ST_INVALID_PARAMETER;
     }
     if (!oac.has_name) return ST_INVALID_PARAMETER;
+    if (NTSTATUS_ dst = expand_dir_root(oac)) return dst;
     if (oa_out) *oa_out = oac;
     std::u16string n = oac.name;
     tt_reg_counted_name(&n);
@@ -484,9 +505,11 @@ extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, 
 extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
 namespace {
 /* true when oa names a pipe (or the pipe directory: *name empty) */
-bool nt_pipe_name_oa(const tt_oa &oa, std::string *name, bool *is_dir)
+bool nt_pipe_name_oa(const tt_oa &oa_in, std::string *name, bool *is_dir)
 {
-    if (!oa.has_name) return false;
+    if (!oa_in.has_name) return false;
+    tt_oa oa = oa_in;
+    if (expand_dir_root(oa)) return false;
     std::u16string n = oa.name;
     *is_dir = false;
     if (oa.RootDirectory) {
@@ -520,6 +543,7 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (timeout && !tt_probe_read_i64(timeout, &tval, &pst)) return (NTSTATUS_)pst;
     HANDLE null_h = NULL;
     memcpy(out, &null_h, sizeof null_h);
+    if (NTSTATUS_ dst = expand_dir_root(oac)) return io->Status = dst;
     std::string name; bool dir;
     if (!nt_pipe_name_oa(oac, &name, &dir)) return io->Status = ST_OBJECT_NAME_INVALID;
     if (dir && !oac.RootDirectory) return io->Status = ST_OBJECT_NAME_INVALID;
@@ -609,6 +633,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     /* FILE_OPEN_BY_FILE_ID (OpenFileById: a volume handle and 8 id bytes): not supported, said so (bug: the id bytes
      * were taken for a name below the volume) */
     if (opts & 0x2000) return io->Status = (NTSTATUS_)0xC00000BB /* STATUS_NOT_SUPPORTED */;
+    if (NTSTATUS_ dst = expand_dir_root(oac)) return io->Status = dst;
     {
         std::string pipe; bool pdir;
         if (nt_pipe_name_oa(oac, &pipe, &pdir)) {   /* the pipe directory, or the client end of a pipe */
@@ -1471,6 +1496,10 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             for (char &c : rel) if (c == '\\') c = '/';
             ux = tt_win_to_unix(tt::U8((const WCHAR *)win_name(dir + "/" + rel).c_str()));
         } else {
+            if (root) {
+                std::u16string dp;
+                if (tt_nt_dir_path(root, dp)) return io->Status = ST_OBJECT_TYPE_MISMATCH;
+            }
             tt_oa oac = { sizeof(OBJECT_ATTRIBUTES_), root, 0, NULL, NULL, true, n };
             std::u16string dst; NTSTATUS_ s = nt_to_win32_oa(oac, dst);
             if (s) return io->Status = s;
@@ -4691,6 +4720,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             s += wide(user_name);
         }
         else if (o && tt_alpc::port_object_name(o.get(), s)) {}
+        else if (o && tt_nt_dir_path(h, s)) {}
         else if (o && o->type == TT_OBJ_KEY) {
             extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive, uint64_t *time);
             std::u16string kname, kcls, kpath; int khive = 0;

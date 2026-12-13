@@ -17,6 +17,7 @@
  *   alerts       NtAlertThreadByThreadId/NtWaitForAlertByThreadId
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "fingerprint.h"
 #include "nls.h"
 #include "proclist.h"
@@ -32,6 +33,7 @@
 #include <utility>
 #include <vector>
 static bool dyn_dir_path(int id, int *root, std::u16string *path);
+static bool dir_id_path(int id, std::u16string &out);
 static bool dyn_dir_child(int *at, const std::u16string &name, bool ci, std::u16string *path);
 static void ci_resolve_named(std::u16string &out, size_t from);
 struct dir_obj;
@@ -235,18 +237,32 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
         if (!r) return ST_INVALID_HANDLE;
         if (char *pfx = tt_pns_prefix(r.get())) {
             if (!n) { free(pfx); return ST_OBJECT_TYPE_MISMATCH; }
+            if (s[0] == '\\') { free(pfx); return ST_OBJECT_PATH_SYNTAX_BAD; }
             for (char *c = pfx; *c; c++) ns += (char16_t)*c;
             ns += u'\\';
             free(pfx);
         } else if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
         else {
             if (!n) return ST_OBJECT_TYPE_MISMATCH;
+            if (s[0] == '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
             dir = dir_of(r.get());
             at = dir;
             if (dir >= 100 && !dyn_dir_path(dir, &dir, &sub)) return ST_OBJECT_PATH_NOT_FOUND;
-            if (dir != DIR_BNO_GLOBAL && dir != DIR_BNO_SESS0 && dir != DIR_BNO_SESS1) return ST_OBJECT_PATH_NOT_FOUND;
+            if (dir != DIR_BNO_GLOBAL && dir != DIR_BNO_SESS0 && dir != DIR_BNO_SESS1) {
+                std::u16string full;
+                if (!dir_id_path(at, full)) return ST_OBJECT_PATH_NOT_FOUND;
+                raw = (full == u"\\" ? full : full + u'\\') + raw;
+                s = (const WCHAR *)raw.data();
+                n = raw.size();
+                sub.clear();
+                at = -100;
+                size_t p = bno_prefix(s, n, ci, &dir);
+                if (!p || !session_exists(dir)) return ST_OBJECT_PATH_NOT_FOUND;
+                if (p == n) return ST_OBJECT_TYPE_MISMATCH;
+                if (s[p] != '\\') return ST_OBJECT_PATH_NOT_FOUND;
+                s += p + 1; n -= p + 1;
+            }
         }
-        if (s[0] == '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
     } else {
         if (!n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
         size_t p = bno_prefix(s, n, ci, &dir);
@@ -729,6 +745,38 @@ static bool dyn_dir_path(int id, int *root, std::u16string *path)
     *root = id; *path = std::move(p);
     return true;
 }
+static bool dir_id_path(int id, std::u16string &out)
+{
+    switch (id) {
+    case DIR_ROOT:              out = u"\\"; return true;
+    case DIR_DEVICE:            out = u"\\Device"; return true;
+    case DIR_DOSDEVICES:        out = u"\\??"; return true;
+    case DIR_GLOBAL_DOSDEVICES: out = u"\\GLOBAL??"; return true;
+    case DIR_BNO_GLOBAL:        out = u"\\BaseNamedObjects"; return true;
+    case DIR_BNO_SESS0:         out = u"\\Sessions\\0\\BaseNamedObjects"; return true;
+    case DIR_BNO_SESS1:         out = u"\\Sessions\\1\\BaseNamedObjects"; return true;
+    case DIR_SESSIONS:          out = u"\\Sessions"; return true;
+    case DIR_SESSION0:          out = u"\\Sessions\\0"; return true;
+    case DIR_SESSION1:          out = u"\\Sessions\\1"; return true;
+    case DIR_KNOWNDLLS:         out = u"\\KnownDlls"; return true;
+    case DIR_KNOWNDLLS32:       out = u"\\KnownDlls32"; return true;
+    case DIR_BNOLINKS:          out = u"\\Sessions\\BNOLINKS"; return true;
+    case DIR_DRIVER:            out = u"\\Driver"; return true;
+    default: {
+        if (id < 100) return false;
+        int root = 0;
+        std::u16string sub;
+        if (!dyn_dir_path(id, &root, &sub) || !dir_id_path(root, out)) return false;
+        if (!sub.empty() && sub.back() == DIR_SEP) sub.pop_back();
+        for (char16_t &c : sub) if (c == DIR_SEP) c = u'\\';
+        if (!sub.empty()) {
+            if (out != u"\\") out += u'\\';
+            out += sub;
+        }
+        return true;
+    }
+    }
+}
 /* one step down from *at: false when no such directory was made */
 static bool dyn_dir_child(int *at, const std::u16string &name, bool ci, std::u16string *path)
 {
@@ -829,6 +877,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_link(u"Global", u"\\GLOBAL??");
         add_link(u"GLOBALROOT", u"");
         add_link(u"NUL", u"\\Device\\Null");
+        add_link(u"Nsi", u"\\Device\\Nsi");
         add_link(u"CON", u"\\Device\\ConDrv\\Console");
         add_link(u"PIPE", u"\\Device\\NamedPipe");
         add_link(u"MAILSLOT", u"\\Device\\MailSlot");
@@ -843,6 +892,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         break;
     }
     case DIR_DEVICE: {
+        add_dev(u"Afd");
         add_dev(u"ConDrv");
         std::vector<std::string> seen;
         for (char d : logical_drives()) {
@@ -856,6 +906,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         }
         add_dev(u"MailSlot");
         add_dev(u"NamedPipe");
+        add_dev(u"Nsi");
         add_dev(u"Null");
         break;
     }
@@ -2491,6 +2542,14 @@ NTSTATUS tt_obj_resolve_name(const void *oa_ptr, std::u16string &out, bool need_
     return ST_SUCCESS;
 }
 
+bool tt_nt_dir_path(HANDLE h, std::u16string &out)
+{
+    if (!h || tt_is_pseudo_handle(h)) return false;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r || r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND || !r->u.custom.data) return false;
+    return dir_id_path(dir_of(r.get()), out);
+}
+
 static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     NTSTATUS pst = 0;
@@ -2501,10 +2560,12 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     OA oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);
     if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
+    std::u16string root_path;
     if (oa_copy.RootDirectory) {
         tt::Ref rr;
         if (NTSTATUS hst = typed(oa_copy.RootDirectory, TT_OBJ_CUSTOM, rr)) return hst;
-        if (rr->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        if (rr->u.custom.kind != DIR_KIND || !rr->u.custom.data || !dir_id_path(dir_of(rr.get()), root_path))
+            return ST_OBJECT_TYPE_MISMATCH;
     }
     if (!oa_copy.ObjectName) return ST_OBJECT_PATH_SYNTAX_BAD;
     if (!obj_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
@@ -2514,7 +2575,10 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     if (!obj_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
     std::u16string n(us.Length / 2, 0);
     memcpy(n.data(), us.Buffer, us.Length);
-    if (!oa_copy.RootDirectory && n[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+    if (oa_copy.RootDirectory) {
+        if (n[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+        n = (root_path == u"\\" ? root_path : root_path + u'\\') + n;
+    } else if (n[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
     if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);

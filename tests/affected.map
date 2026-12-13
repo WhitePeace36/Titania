@@ -1726,3 +1726,16 @@ src/schannel.cpp          ^(schannel|wave_852|wave_943)\b
 src/netapi32.cpp          ^(netapi32|wave_943)\b
 src/rpcrt4.cpp            ^(rpcrt4|wave_943)\b
 src/rpc_rt.cpp            ^(rpcrt4|rpcndr|wave_943)\b
+
+# Wave 941: OBJECT_ATTRIBUTES.RootDirectory DIR_KIND siblings + \??\Nsi / \Device\Nsi + exec@0 diag
+tests/wave_941.c          ^wave_941\b
+src/ntdll_obj.cpp         ^(ntdll|sync|wave_935|wave_941)\b
+src/ntdll.cpp             ^(ntdll|files|pipe|registry|wave_930|wave_935|wave_941)\b
+src/proton_ntdll.cpp      ^(proton|ntdll|wave_941)\b
+src/iocp.cpp              ^(iocp|ntdll|wave_941)\b
+src/ntdll_syscalls_ext.cpp ^(ntdll|ntdll_wave4_533|wave_941)\b
+src/ntdll_vm.cpp          ^(vm|ntdll|wave_941)\b
+src/ntdll_ktm_syscalls.cpp ^(ntdll_wave8_541|ntdll|wave_941)\b
+src/ntdll_sysadmin_syscalls.cpp ^(ntdll_wave7_539|ntdll|wave_941)\b
+src/file.cpp              ^(files|wave_941)\b
+src/seh.cpp               ^(seh_parity_577|wave_941)\b

@@ -201,6 +201,17 @@ bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_n
         if (!read_us(oa_copy.ObjectName, name, st)) return false;
         has_name = !name.empty();
     }
+    if (oa_copy.RootDirectory) {
+        std::u16string dpath;
+        if (tt_nt_dir_path(oa_copy.RootDirectory, dpath)) {
+            if (!oa_copy.ObjectName) { *st = ST_OBJECT_NAME_INVALID; return false; }
+            if (name.empty()) { *st = ST_OBJECT_TYPE_MISMATCH; return false; }
+            if (name[0] == u'\\') { *st = (NTSTATUS)0xC000003B; return false; } /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+            name = (dpath == u"\\" ? dpath : dpath + u'\\') + name;
+            has_name = true;
+            oa_copy.RootDirectory = nullptr;
+        }
+    }
     return true;
 }
 

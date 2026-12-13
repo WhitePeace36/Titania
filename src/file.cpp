@@ -308,6 +308,14 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
     { if (HANDLE com = tt_comm_open(wpath, acc, flags)) return com; }   /* "COMn" (comm.cpp) */
     if (HANDLE dk = tt_disk_open(wpath, acc)) return dk;   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
+    if (!strcasecmp(wpath, "\\\\.\\Nsi")) {
+        tt_object *o = file_obj(-1, NULL);
+        if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+        o->u.file.access = tt_file_access(acc);
+        HANDLE h = tt_handle_alloc(o);
+        if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+        return h;
+    }
     if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) */
         TT_TRACE("CreateFile on device %s not supported\n", wpath);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);

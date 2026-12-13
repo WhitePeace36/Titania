@@ -1708,6 +1708,40 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                        wow_slot, (unsigned long long)wow_val, (int)wow_ok);
             }
         }
+        if (tt_debug >= 2 && rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 &&
+            rec->ExceptionInformation[0] == 8 && rec->ExceptionInformation[1] == 0) {
+            uint64_t ret = 0;
+            bool ret_ok = tt_seh_safe_read((uintptr_t)orig->Rsp, &ret, sizeof ret);
+            char caller_buf[160] = "?";
+            if (ret_ok) {
+                tt::module_loc cm = tt::locate_module_by_addr((void *)(uintptr_t)ret);
+                if (cm.found)
+                    snprintf(caller_buf, sizeof caller_buf, "%s+%#llx (%#llx)",
+                             cm.name, (unsigned long long)(ret - (uint64_t)(uintptr_t)cm.base), (unsigned long long)ret);
+                else
+                    snprintf(caller_buf, sizeof caller_buf, "%#llx", (unsigned long long)ret);
+            }
+            uint8_t pre[16] = {};
+            size_t pre_n = 0;
+            if (ret_ok && ret >= 16) {
+                if (tt_seh_safe_read((uintptr_t)(ret - 16), pre, 16)) {
+                    pre_n = 16;
+                } else {
+                    size_t off = (size_t)(ret & 4095u);
+                    if (off > 0 && off < 16 && tt_seh_safe_read((uintptr_t)(ret - off), pre, off))
+                        pre_n = off;
+                }
+            }
+            char pre_buf[64] = "";
+            int plen = 0;
+            for (size_t i = 0; i < pre_n && plen < (int)sizeof pre_buf - 4; i++)
+                plen += snprintf(pre_buf + plen, sizeof pre_buf - plen, "%s%02x", i ? " " : "", pre[i]);
+            tt_log("  exec@0 caller=%s pre16=[%s] rax=%#llx rcx=%#llx rdx=%#llx r8=%#llx r9=%#llx rbx=%#llx rsi=%#llx rdi=%#llx rsp=%#llx\n",
+                   caller_buf, pre_buf,
+                   (unsigned long long)orig->Rax, (unsigned long long)orig->Rcx, (unsigned long long)orig->Rdx,
+                   (unsigned long long)orig->R8, (unsigned long long)orig->R9, (unsigned long long)orig->Rbx,
+                   (unsigned long long)orig->Rsi, (unsigned long long)orig->Rdi, (unsigned long long)orig->Rsp);
+        }
         if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8) {
             static int dumped_exec_av_icb;
             if (__atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE) &&

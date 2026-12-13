@@ -191,10 +191,18 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     if (!attr || !attr->ObjectName || !attr->ObjectName->Buffer || !size) return ST_INVALID_PARAMETER;
     std::string nt = narrow(attr->ObjectName->Buffer, attr->ObjectName->Length / 2);
     if (attr->RootDirectory) {                                   /* relative to a directory handle */
-        WCHAR dir[1024];
-        DWORD n = api<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD)>("kernel32", "GetFinalPathNameByHandleW")(attr->RootDirectory, dir, 1024, 0);
-        if (!n || n >= 1024) return ST_INVALID_HANDLE;
-        nt = narrow(dir, n) + "\\" + nt;
+        std::u16string dpath;
+        if (tt_nt_dir_path(attr->RootDirectory, dpath)) {
+            if (nt.empty()) return ST_OBJECT_TYPE_MISMATCH;
+            if (nt[0] == '\\') return (NTSTATUS)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+            std::string dp = narrow((const WCHAR *)dpath.data(), dpath.size());
+            nt = (dp == "\\" ? dp : dp + "\\") + nt;
+        } else {
+            WCHAR dir[1024];
+            DWORD n = api<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD)>("kernel32", "GetFinalPathNameByHandleW")(attr->RootDirectory, dir, 1024, 0);
+            if (!n || n >= 1024) return ST_INVALID_HANDLE;
+            nt = narrow(dir, n) + "\\" + nt;
+        }
     }
     std::string out;
     NTSTATUS st = nt_to_unix(nt, disposition, out);

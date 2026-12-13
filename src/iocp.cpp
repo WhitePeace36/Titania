@@ -23,6 +23,7 @@
  * signaled, so such a worker spun at 100% CPU).
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "nt_due.h"
 #include "nt_io.h"
 #include "hid.h"
@@ -1347,6 +1348,21 @@ std::u16string iocp_norm_name(const std::u16string &s, bool ci)
     for (auto &c : r) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
     return r;
 }
+LONG iocp_expand_root(const IOCP_OA_ &oa_copy, std::u16string &name, bool &has_name)
+{
+    if (!oa_copy.RootDirectory) return 0;
+    if (iocp_pseudo_handle(oa_copy.RootDirectory, true)) return (LONG)0xC0000024;
+    tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);
+    if (!r) return (LONG)0xC0000008;
+    std::u16string dpath;
+    if (!tt_nt_dir_path(oa_copy.RootDirectory, dpath)) return (LONG)0xC0000024;
+    if (!oa_copy.ObjectName) return (LONG)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
+    if (!has_name || name.empty()) return (LONG)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (name[0] == u'\\') return (LONG)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+    name = (dpath == u"\\" ? dpath : dpath + u'\\') + name;
+    has_name = true;
+    return 0;
+}
 } // namespace
 
 static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, ULONG threads)
@@ -1374,6 +1390,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
                 has_name = true;
             }
         }
+        if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name)) return rst;
     }
     if (has_name) {
         bool ci = (oa_copy.Attributes & 0x40 /* OBJ_CASE_INSENSITIVE */) != 0;
@@ -1430,10 +1447,16 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
     if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
     UNICODE_STRING us;
     memcpy(&us, oa_copy.ObjectName, sizeof us);
-    if ((us.Length & 1) || us.Length > us.MaximumLength || !us.Length) return (LONG)0xC0000033;
-    if (!iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
-    std::u16string name_u16(us.Length / 2, 0);
-    memcpy(name_u16.data(), us.Buffer, us.Length);
+    if ((us.Length & 1) || us.Length > us.MaximumLength) return (LONG)0xC0000033;
+    std::u16string name_u16;
+    if (us.Length) {
+        if (!iocp_probe_read_range(us.Buffer, us.Length, &pst)) return (LONG)pst;
+        name_u16.resize(us.Length / 2);
+        memcpy(name_u16.data(), us.Buffer, us.Length);
+    }
+    bool has_name = !name_u16.empty();
+    if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name)) return rst;
+    if (!has_name) return (LONG)0xC0000033;
     bool ci = (oa_copy.Attributes & 0x40) != 0;
     std::u16string key = iocp_norm_name(name_u16, ci);
     tt::ScopedLock l(iocp_name_lock);
@@ -1694,12 +1717,6 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
         if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
-        if (oa_copy.RootDirectory) {
-            if (iocp_pseudo_handle(oa_copy.RootDirectory, true)) return (LONG)0xC0000024;
-            tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);
-            if (!r) return (LONG)0xC0000008;
-            if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != 0x4E544449 /* DIR_KIND */) return (LONG)0xC0000024;
-        }
         if (oa_copy.ObjectName) {
             if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
             UNICODE_STRING us;
@@ -1712,6 +1729,7 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
                 has_name = true;
             }
         }
+        if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name)) return rst;
     }
     DWORD tracked = tt_wcp_rights(access);
     if (has_name) {

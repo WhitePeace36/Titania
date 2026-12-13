@@ -2341,6 +2341,17 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
         obj_name.assign((const char16_t *)poa.buf.data(), poa.buf.size());
         has_name = true;
     }
+    if (poa.present && poa.oa.RootDirectory) {
+        if (is_pseudo_handle(poa.oa.RootDirectory, true)) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref rr = tt::handle(poa.oa.RootDirectory, 0);
+        if (!rr) return ST_INVALID_HANDLE;
+        std::u16string dpath;
+        if (!tt_nt_dir_path(poa.oa.RootDirectory, dpath)) return ST_OBJECT_TYPE_MISMATCH;
+        if (!poa.oa.ObjectName) return (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
+        if (!has_name) return ST_OBJECT_TYPE_MISMATCH;
+        if (obj_name[0] == u'\\') return (NTSTATUS)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+        obj_name = (dpath == u"\\" ? dpath : dpath + u'\\') + obj_name;
+    }
 
     DWORD granted = map_part_access(desired_access);
     if (has_name) {
@@ -2408,9 +2419,20 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     if (!oa) return ST_INVALID_PARAMETER;
     probed_oa poa;
     if (NTSTATUS st = probe_oa_copy(oa, &poa, false)) return st;
-    if (!poa.oa.ObjectName || poa.us.Length == 0) return (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */;
-
+    if (!poa.oa.ObjectName) return (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */;
     std::u16string name((const char16_t *)poa.buf.data(), poa.buf.size());
+    if (poa.oa.RootDirectory) {
+        if (is_pseudo_handle(poa.oa.RootDirectory, true)) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref rr = tt::handle(poa.oa.RootDirectory, 0);
+        if (!rr) return ST_INVALID_HANDLE;
+        std::u16string dpath;
+        if (!tt_nt_dir_path(poa.oa.RootDirectory, dpath)) return ST_OBJECT_TYPE_MISMATCH;
+        if (name.empty()) return ST_OBJECT_TYPE_MISMATCH;
+        if (name[0] == u'\\') return (NTSTATUS)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
+        name = (dpath == u"\\" ? dpath : dpath + u'\\') + name;
+    } else if (name.empty()) {
+        return (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */;
+    }
     bool ci = (poa.oa.Attributes & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
     std::u16string key_ci = part_norm_name(name, true);
     DWORD granted = map_part_access(desired_access);
