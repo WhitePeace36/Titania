@@ -2083,6 +2083,38 @@ run "wave_908 (Wave 908: DirectShow quartz+qcap Wine conformance Win11 26100 pas
 run "wave_909 (Wave 909: Win11 26100 dinput + ddraw Wine conformance + Matrix OK->EXC zero-kill)" "WAVE_909 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_BUNDLED=0 TITANIA_STRICT=1 ../titania wave_909.exe
 run "wave_913 (Wave 913: Cross-DLL Matrix OK->EXC/TIMEOUT zero-kill & conformance carryovers)" "WAVE_913 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_913.exe
 run "wave_910 (Wave 910: crypt32/wintrust/bcrypt/rsaenh Wine conformance Win11 26100 parity, Matrix OK->EXC zero-kill & AION 2 cross-signed chain)" "WAVE_910 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_910.exe
+run "wave_912 (Wave 912: drive_c symlink win_path/MemoryMappedFilenameInformation + Win32_SystemDriver SCM parity)" "WAVE_912 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_912.exe
+run "wave_912_staging (Wave 912: Proton PE DLL staging, source refresh, user-file non-clobber, PROTON_NO_D3D11/TITANIA_BUNDLED=0 isolation)" "WAVE_912_STAGING OK" sh -c '
+set -e
+T=$(mktemp -d)
+trap "rm -rf \"\$T\"" EXIT
+if [ -d i386-unix ]; then ARCH=i386-windows; SYS=SysWOW64; else ARCH=x86_64-windows; SYS=system32; fi
+P=$T/pfx; PR=$T/proton; DX=$PR/files/lib/wine/dxvk/$ARCH
+mkdir -p "$P/drive_c/windows/$SYS" "$DX"
+cp fakedll.dll "$DX/d3d11.dll"; printf "W912_SRC_V1_0001" >>"$DX/d3d11.dll"
+cp fakedll.dll "$DX/dxgi.dll";  printf "W912_DXGI_PROTON" >>"$DX/dxgi.dll"
+cp fakedll.dll "$P/drive_c/windows/$SYS/dxgi.dll"; printf "W912_USER_CUSTOM" >>"$P/drive_c/windows/$SYS/dxgi.dll"
+# 1. Stage d3d11.dll into system32/SysWOW64 as regular file (not symlink) and load from C:\
+out=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_PREFIX="$P" TITANIA_PROTON="$PR" ../titania wave_912.exe --probe-dll d3d11.dll)
+echo "$out" | grep -q "PROBE_OK .* W912_SRC_V1_0001" || { echo "FAIL stage v1: $out"; exit 1; }
+[ -f "$P/drive_c/windows/$SYS/d3d11.dll" ] && [ ! -L "$P/drive_c/windows/$SYS/d3d11.dll" ] || { echo "FAIL not regular file"; exit 1; }
+# 2. Refresh staged copy when source changes
+cp fakedll.dll "$DX/d3d11.dll"; printf "W912_SRC_V2_0002" >>"$DX/d3d11.dll"; printf "EXTRA" >>"$DX/d3d11.dll"
+out=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_PREFIX="$P" TITANIA_PROTON="$PR" ../titania wave_912.exe --probe-dll d3d11.dll)
+echo "$out" | grep -q "PROBE_OK .* SRC_V2_0002EXTRA" || { echo "FAIL refresh v2: $out"; exit 1; }
+# 3. User-dropped custom dxgi.dll is NEVER clobbered and is loaded as-is
+out=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_PREFIX="$P" TITANIA_PROTON="$PR" ../titania wave_912.exe --probe-dll dxgi.dll)
+echo "$out" | grep -q "PROBE_OK .* W912_USER_CUSTOM" || { echo "FAIL user non-clobber: $out"; exit 1; }
+# 4. PROTON_NO_D3D11=1 removes staged d3d11.dll and fails load with 126
+out=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_PREFIX="$P" TITANIA_PROTON="$PR" PROTON_NO_D3D11=1 ../titania wave_912.exe --probe-dll d3d11.dll --expect-fail)
+echo "$out" | grep -q "PROBE_FAIL_OK d3d11.dll" && [ ! -e "$P/drive_c/windows/$SYS/d3d11.dll" ] || { echo "FAIL PROTON_NO_D3D11: $out"; exit 1; }
+# 5. Re-stage, then TITANIA_BUNDLED=0 + TITANIA_PROTON=0 removes staged d3d11.dll and fails load
+env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_PREFIX="$P" TITANIA_PROTON="$PR" ../titania wave_912.exe --probe-dll d3d11.dll >/dev/null
+[ -f "$P/drive_c/windows/$SYS/d3d11.dll" ] || { echo "FAIL restage"; exit 1; }
+out=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TITANIA_PREFIX="$P" TITANIA_PROTON=0 ../titania wave_912.exe --probe-dll d3d11.dll --expect-fail)
+echo "$out" | grep -q "PROBE_FAIL_OK d3d11.dll" && [ ! -e "$P/drive_c/windows/$SYS/d3d11.dll" ] || { echo "FAIL TITANIA_BUNDLED=0 isolation: $out"; exit 1; }
+echo "WAVE_912_STAGING OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

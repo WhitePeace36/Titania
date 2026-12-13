@@ -34,7 +34,7 @@ start_steam
 
 # 1. a game Steam started: the keys, Steam's pid, the client DLL loads through them, steam.exe and HKLM InstallPath
 np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
-ck "SteamAppId: ActiveProcess names the running Steam, HKLM InstallPath, steam.exe" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
+ck "SteamAppId: ActiveProcess names the running Steam, HKLM InstallPath, steam.exe" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && cmp -s "$H/.local/share/Steam/legacycompat/steamclient64.dll" "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll"'
 # the Steam client is a process to the game: it can be asked, and nothing the game does reaches it (topic 581)
 np; out=$(run "$H" SteamAppId=4000 -- procscope_581.exe host "$SPID")
 ck "the game sees Steam as a process and cannot change it" 'printf "%s" "$out" | grep -q "^HOST OK" && kill -0 $SPID && [ "$(sed -n "s/^State:[^A-Z]*\([A-Z]\).*/\1/p" /proc/$SPID/status)" = S ]'
@@ -55,7 +55,7 @@ rm -f "$PFX/drive_c/Program Files (x86)/Steam/steamclient64.dll" "$PFX/drive_c/P
 ln -s "$T/gone/steamclient64.dll" "$PFX/drive_c/Program Files (x86)/Steam/steamclient64.dll"
 ln -s "$T/gone/SteamService.exe" "$PFX/drive_c/Program Files (x86)/Steam/steam.exe"
 np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
-ck "a restarted Steam's new pid; dangling DLL and steam.exe links are renewed" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$PFX/drive_c/Program Files (x86)/Steam/steam.exe" ]'
+ck "a restarted Steam's new pid; dangling DLL and steam.exe links are renewed" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$PFX/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$PFX/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ -f "$PFX/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -L "$PFX/drive_c/Program Files (x86)/Steam/steamclient64.dll" ]'
 # 4. Steam not running: pid 0 (what Windows Steam leaves at exit), also over a stored live pid
 kill $SPID; wait $SPID 2>/dev/null; DEAD=$SPID; SPID=
 np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
@@ -89,9 +89,9 @@ ck "PROTON_DISABLE_LSTEAMCLIENT=1: nothing" 'printf "%s" "$out" | grep -q "^STEA
 # 6. STEAM_COMPAT_CLIENT_INSTALL_PATH (Steam's compat-tool launch) names the installation (also without SteamAppId,
 #    as when Steam runs legacycompat/iscriptevaluator.exe)
 np; out=$(run "$T/nosteam" SteamAppId=4000 STEAM_COMPAT_CLIENT_INSTALL_PATH="$H/.local/share/Steam" -- steambridge.exe set 0 exe)
-ck "STEAM_COMPAT_CLIENT_INSTALL_PATH" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steamclient.dll" ] && [ -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
+ck "STEAM_COMPAT_CLIENT_INSTALL_PATH" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steamclient.dll" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steamclient.dll" ] && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
 np; out=$(run "$T/nosteam" STEAM_COMPAT_CLIENT_INSTALL_PATH="$H/.local/share/Steam" -- steambridge.exe set 0 exe)
-ck "STEAM_COMPAT_CLIENT_INSTALL_PATH alone (install script helper)" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
+ck "STEAM_COMPAT_CLIENT_INSTALL_PATH alone (install script helper)" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
 np; out=$(run "$H" STEAM_COMPAT_CLIENT_INSTALL_PATH="$T/nosteam" -- steambridge.exe none)
 ck "bogus STEAM_COMPAT_CLIENT_INSTALL_PATH without SteamAppId: nothing" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 # 7. re-check N1: links in the prefix are not followed: nothing is created or removed outside it
@@ -105,7 +105,7 @@ ck "\"Steam\" a link out of the prefix: nothing created or removed there" '[ "$(
 #    InstallPath and its regular steam.exe, but still gets the client DLL links and the ActiveProcess pid; a SteamExe that names nothing does not
 np; mkdir -p "$P/drive_c/Steam2"; echo x >"$P/drive_c/Steam2/steam.exe"
 out=$(run "$H" -- steambridge.exe preset 'C:\Steam2\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe kept "$SPID" 'C:\Steam2\steam.exe')
-ck "a Windows Steam in the prefix keeps SteamExe/InstallPath, still gets client DLLs and the pid" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -e "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
+ck "a Windows Steam in the prefix keeps SteamExe/InstallPath, still gets client DLLs and the pid" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -e "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
 np; mkdir -p "$P/drive_c/Program Files (x86)/Steam"; printf 'user-steam' >"$P/drive_c/Program Files (x86)/Steam/steam.exe"
 out=$(run "$H" -- steambridge.exe preset 'C:\Program Files (x86)\Steam\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe kept "$SPID" 'C:\Program Files (x86)\Steam\steam.exe')
 ck "a regular C:\\Program Files (x86)\\Steam\\steam.exe is never overwritten" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ "$(cat "$P/drive_c/Program Files (x86)/Steam/steam.exe")" = user-steam ]'
@@ -121,11 +121,13 @@ if [ "$SC" = steamclient64.dll ]; then
 fi
 # 10. Topic 523: Proton discovery via STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfolders.vdf (preferring a Proton that
 #     ships lsteamclient.dll over a newer one without it), plus LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR on steamclient(64).dll
-ARCH_WINE=x86_64-windows; [ "$SC" = steamclient.dll ] && ARCH_WINE=i386-windows
+ARCH_WINE=x86_64-windows; ARCH_UNIX=x86_64-unix; [ "$SC" = steamclient.dll ] && { ARCH_WINE=i386-windows; ARCH_UNIX=i386-unix; }
 mkdir -p "$T/sc523/steamapps/common/Proton - NoLsteam/files/lib/wine/dxvk" \
          "$T/lib523/steamapps/common/Proton - Secondary/files/lib/wine/$ARCH_WINE" \
+         "$T/lib523/steamapps/common/Proton - Secondary/files/lib/wine/$ARCH_UNIX" \
          "$T/alone523"
 command cp -f "$BT/lsteamclient.dll" "$T/lib523/steamapps/common/Proton - Secondary/files/lib/wine/$ARCH_WINE/lsteamclient.dll"
+command cp -f "$BT/$ARCH_UNIX/unixtest.so" "$T/lib523/steamapps/common/Proton - Secondary/files/lib/wine/$ARCH_UNIX/lsteamclient.so"
 command cp -f "$BT/steambridge.exe" "$BT/$SC" "$T/alone523/"
 # Give the no-lsteamclient Proton a strictly newer mtime to verify lsteamclient preference wins over mtime
 touch -t 203001010000 "$T/lib523/steamapps/common/Proton - Secondary/files/lib/wine"
@@ -149,7 +151,7 @@ ck "Proton multi-library discovery (STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfo
     'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 # 11. Topic 438 (P0-2): Proton-model Windows steam.exe parent launcher (--builtin steam)
 np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 "$R" --builtin steam -- "$BT/steambridge.exe" parent 42 "arg with spaces" 2>"$T/err"); rc=$?
-ck "--builtin steam: parent is C:\\Program Files (x86)\\Steam\\steam.exe, ActiveProcess pid==ppid, exit code 42" '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
+ck "--builtin steam: parent is C:\\Program Files (x86)\\Steam\\steam.exe, ActiveProcess pid==ppid, exit code 42" '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
 # After steam.exe parent exits, ActiveProcess\pid is cleared to 0 (no stale pid)
 out=$(run "$T/nosteam" -- steambridge.exe check-pid 0)
 ck "--builtin steam clears ActiveProcess\\pid to 0 on exit" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'

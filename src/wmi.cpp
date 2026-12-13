@@ -926,41 +926,6 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_i(o, "SessionId", p.session); add_i(o, "ThreadCount", (long long)tt_process_threads(p, &handles).size());
             out.push_back(o);
         }
-    } else if (ieq(cls, "Win32_SystemDriver")) {
-        std::string comp = hostname_upper();
-        static const struct { const char *name, *desc, *sys, *type, *start; } drivers[] = {
-            { "ACPI",    "Microsoft ACPI Driver",        "ACPI.sys",    "Kernel Driver",      "Boot" },
-            { "pci",     "PCI Bus Driver",               "pci.sys",     "Kernel Driver",      "Boot" },
-            { "ntfs",    "NTFS File System Driver",      "ntfs.sys",    "File System Driver", "Manual" },
-            { "Tcpip",   "TCP/IP Protocol Driver",       "tcpip.sys",   "Kernel Driver",      "Boot" },
-            { "dxgkrnl", "LDDM Graphics Subsystem",      "dxgkrnl.sys", "Kernel Driver",      "System" },
-            { "mouhid",  "HID Mouse Driver",             "mouhid.sys",  "Kernel Driver",      "Manual" },
-            { "kbdhid",  "HID Keyboard Driver",          "kbdhid.sys",  "Kernel Driver",      "Manual" },
-        };
-        for (const auto &d : drivers) {
-            object o; o.cls = "Win32_SystemDriver";
-            add_s(o, "Name", d.name);
-            add_s(o, "Caption", d.desc);
-            add_s(o, "DisplayName", d.desc);
-            add_s(o, "Description", d.desc);
-            add_s(o, "PathName", std::string("C:\\Windows\\System32\\drivers\\") + d.sys);
-            add_s(o, "ServiceType", d.type);
-            add_s(o, "StartMode", d.start);
-            add_s(o, "State", "Running");
-            add_s(o, "Status", "OK");
-            add_b(o, "Started", true);
-            add_b(o, "AcceptPause", false);
-            add_b(o, "AcceptStop", true);
-            add_b(o, "DesktopInteract", false);
-            add_s(o, "ErrorControl", "Normal");
-            add_i(o, "ExitCode", 0);
-            add_i(o, "ServiceSpecificExitCode", 0);
-            add_i(o, "TagId", 0);
-            add_s(o, "SystemName", comp);
-            add_s(o, "CreationClassName", "Win32_SystemDriver");
-            add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
-            out.push_back(o);
-        }
     } else if (ieq(cls, "Win32_PointingDevice")) {
         std::string comp = hostname_upper();
         object o; o.cls = "Win32_PointingDevice";
@@ -1128,7 +1093,11 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "WeekInMonth", (tm.tm_mday - 1) / 7 + 1, CIM_UINT32);
         add_i(o, "Year", tm.tm_year + 1900, CIM_UINT32);
         out.push_back(o);
-    } else if (ieq(cls, "Win32_Service")) {
+    } else if (ieq(cls, "Win32_Service") || ieq(cls, "Win32_SystemDriver")) {
+        const bool is_driver = ieq(cls, "Win32_SystemDriver");
+        const DWORD svc_type = is_driver ? 0x0Bu /* SERVICE_DRIVER */ : 0x30u /* SERVICE_WIN32 */;
+        const char *wmi_cls = is_driver ? "Win32_SystemDriver" : "Win32_Service";
+        std::string comp = hostname_upper();
         struct WMI_SSP { DWORD type, state, ctrl, exit_code, svc_exit, cp, hint, pid, flags; };
         struct WMI_ESSP { WCHAR *name; WCHAR *display; WMI_SSP st; };
         struct WMI_QSC { DWORD type, start, err; WCHAR *bin, *grp; DWORD tag; WCHAR *deps, *acct, *disp; };
@@ -1148,7 +1117,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         if (scm) {
             std::vector<BYTE> buf(32768);
             DWORD need = 0, count = 0, resume = 0;
-            BOOL ok = pEsex(scm, 0 /* SC_ENUM_PROCESS_INFO */, 0x30u /* SERVICE_WIN32 */, 3u /* SERVICE_STATE_ALL */,
+            BOOL ok = pEsex(scm, 0 /* SC_ENUM_PROCESS_INFO */, svc_type, 3u /* SERVICE_STATE_ALL */,
                             buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
             if (!ok && tt_get_last_error() == 234u /* ERROR_MORE_DATA */ && need > 0 && need <= 4u * 1024u * 1024u) {
                 /* EnumServicesStatusExW reports only the remaining uncopied bytes in `need`. */
@@ -1156,7 +1125,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 if (total_need > 4u * 1024u * 1024u) total_need = 4u * 1024u * 1024u;
                 buf.resize(total_need);
                 resume = 0; count = 0;
-                ok = pEsex(scm, 0, 0x30u, 3u, buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
+                ok = pEsex(scm, 0, svc_type, 3u, buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
             }
             if (ok && count > 0) {
                 const size_t P = sizeof(void *);
@@ -1201,6 +1170,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
                     std::string dname = w2s(e->display);
                     std::string path, acct = "LocalSystem";
                     const char *smode = "Manual", *ectl = "Normal";
+                    DWORD tag_id = 0;
                     if (pOsvc && pQsc && e->name) {
                         HANDLE sh = pOsvc(scm, e->name, 0x0001u /* SERVICE_QUERY_CONFIG */);
                         if (sh) {
@@ -1216,12 +1186,19 @@ static void collect(const std::string &cls, std::vector<object> &out)
                                 path = w2s(q->bin);
                                 smode = start_str(q->start);
                                 ectl = err_str(q->err);
+                                tag_id = q->tag;
                                 if (q->acct && *q->acct) acct = w2s(q->acct);
                             }
                             pCsh(sh);
                         }
                     }
-                    object o; o.cls = "Win32_Service";
+                    if (is_driver && !path.empty()) {
+                        /* SCM stores kernel driver ImagePath relative to SystemRoot (System32\drivers\... or \SystemRoot\...). */
+                        if (!strncasecmp(path.c_str(), "\\SystemRoot\\", 12)) path = "C:\\Windows\\" + path.substr(12);
+                        else if (!strncasecmp(path.c_str(), "System32\\", 9)) path = "C:\\Windows\\" + path;
+                        else if (!strncmp(path.c_str(), "\\??\\", 4)) path = path.substr(4);
+                    }
+                    object o; o.cls = wmi_cls;
                     add_s(o, "Name", sname);
                     add_s(o, "DisplayName", dname);
                     add_s(o, "Caption", dname);
@@ -1229,10 +1206,10 @@ static void collect(const std::string &cls, std::vector<object> &out)
                     add_s(o, "PathName", path);
                     add_s(o, "State", state_str(e->st.state));
                     add_s(o, "StartMode", smode);
-                    add_s(o, "StartName", acct);
+                    if (!is_driver) add_s(o, "StartName", acct);
                     add_s(o, "ErrorControl", ectl);
                     add_s(o, "ServiceType", type_str(e->st.type));
-                    add_i(o, "ProcessId", e->st.pid, CIM_UINT32);
+                    if (!is_driver) add_i(o, "ProcessId", e->st.pid, CIM_UINT32);
                     add_b(o, "Started", e->st.state == 4u);
                     add_b(o, "AcceptStop", (e->st.ctrl & 1u) != 0);
                     add_b(o, "AcceptPause", (e->st.ctrl & 2u) != 0);
@@ -1240,8 +1217,15 @@ static void collect(const std::string &cls, std::vector<object> &out)
                     add_s(o, "Status", "OK");
                     add_i(o, "ExitCode", e->st.exit_code, CIM_UINT32);
                     add_i(o, "ServiceSpecificExitCode", e->st.svc_exit, CIM_UINT32);
-                    add_i(o, "CheckPoint", e->st.cp, CIM_UINT32);
-                    add_i(o, "WaitHint", e->st.hint, CIM_UINT32);
+                    if (is_driver) {
+                        add_i(o, "TagId", tag_id, CIM_UINT32);
+                    } else {
+                        add_i(o, "CheckPoint", e->st.cp, CIM_UINT32);
+                        add_i(o, "WaitHint", e->st.hint, CIM_UINT32);
+                    }
+                    add_s(o, "SystemName", comp);
+                    add_s(o, "CreationClassName", wmi_cls);
+                    add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
                     out.push_back(std::move(o));
                 }
             }

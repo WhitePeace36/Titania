@@ -47,18 +47,23 @@ out=$(dp "$AMD" nvapi64.dll)
 ck "AMD: nvapi64.dll is not there" 'printf "%s" "$out" | grep -q "FAILED 126" || { echo "$out"; false; }'
 out=$(dp "$AMD" nvapi64.dll TITANIA_PROTON="$T/proton")
 ck "AMD: Proton's nvapi64.dll is hidden too" 'printf "%s" "$out" | grep -q "FAILED 126" || { echo "$out"; false; }'
+S=$T/prefix/drive_c/windows/system32
+S32=$T/prefix/drive_c/windows/SysWOW64
+M64=$T/prefix/.titania-proton-dlls-64
+M32=$T/prefix/.titania-proton-dlls-32
+MN=$T/prefix/.titania-nvngx
 out=$(dp "$NV" nvapi64.dll TITANIA_PROTON="$T/proton")
-ck "NVIDIA: Titania's dxvk-nvapi wins over Proton's" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk-nvapi.x64.nvapi64.dll" || { echo "$out"; false; }'
+ck "NVIDIA: Titania's dxvk-nvapi wins over Proton's" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\system32\\\\nvapi64.dll" && [ -f "$S/nvapi64.dll" ] && [ ! -L "$S/nvapi64.dll" ] && grep -q "titania/dxvk-nvapi/x64/nvapi64.dll" "$M64" || { echo "$out"; false; }'
 out=$(dp "$NV" nvofapi64.dll)
-ck "NVIDIA: nvofapi64.dll from Titania's dxvk-nvapi" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk-nvapi.x64.nvofapi64.dll" || { echo "$out"; false; }'
+ck "NVIDIA: nvofapi64.dll from Titania's dxvk-nvapi" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\system32\\\\nvofapi64.dll" && [ -f "$S/nvofapi64.dll" ] && [ ! -L "$S/nvofapi64.dll" ] && grep -q "titania/dxvk-nvapi/x64/nvofapi64.dll" "$M64" || { echo "$out"; false; }'
 out=$(dp "$NV" nvapi64.dll TITANIA_BUNDLED=0 TITANIA_PROTON="$T/proton")
-ck "NVIDIA, TITANIA_BUNDLED=0: Proton's nvapi64.dll is the fallback" 'printf "%s" "$out" | grep -qi "LOADED .*nvapi.x86_64-windows.nvapi64.dll" || { echo "$out"; false; }'
+ck "NVIDIA, TITANIA_BUNDLED=0: Proton's nvapi64.dll is the fallback" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\system32\\\\nvapi64.dll" && [ -f "$S/nvapi64.dll" ] && [ ! -L "$S/nvapi64.dll" ] && grep -q "nvapi/x86_64-windows/nvapi64.dll" "$M64" || { echo "$out"; false; }'
 out=$(dp "$NV" nvapi64.dll PROTON_DISABLE_NVAPI=1)
 ck "NVIDIA, PROTON_DISABLE_NVAPI=1: hidden" 'printf "%s" "$out" | grep -q "FAILED 126" || { echo "$out"; false; }'
 out=$(dp "$AMD" nvapi64.dll PROTON_FORCE_NVAPI=1)
-ck "AMD, PROTON_FORCE_NVAPI=1: Titania's dxvk-nvapi" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk-nvapi.x64.nvapi64.dll" || { echo "$out"; false; }'
+ck "AMD, PROTON_FORCE_NVAPI=1: Titania's dxvk-nvapi" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\system32\\\\nvapi64.dll" && grep -q "titania/dxvk-nvapi/x64/nvapi64.dll" "$M64" || { echo "$out"; false; }'
 out=$(dp "$NV" nvapi64.dll PROTON_DISABLE_NVAPI=1 PROTON_FORCE_NVAPI=1)
-ck "PROTON_FORCE_NVAPI wins over PROTON_DISABLE_NVAPI (as Proton)" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk-nvapi.x64.nvapi64.dll" || { echo "$out"; false; }'
+ck "PROTON_FORCE_NVAPI wins over PROTON_DISABLE_NVAPI (as Proton)" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\system32\\\\nvapi64.dll" && grep -q "titania/dxvk-nvapi/x64/nvapi64.dll" "$M64" || { echo "$out"; false; }'
 # a stray copy in the prefix (another tool put it there) stays hidden on AMD, as Proton removes it
 mkdir -p "$T/prefix/drive_c/windows/system32" && cp "$F" "$T/prefix/drive_c/windows/system32/nvapi64.dll"
 out=$(dp "$AMD" nvapi64.dll)
@@ -66,7 +71,7 @@ ck "AMD: a copy in system32 is hidden" 'printf "%s" "$out" | grep -q "FAILED 126
 rm -f "$T/prefix/drive_c/windows/system32/nvapi64.dll"
 if [ -x "$B32/titania" ] && [ -f "$B32/tests/dllpath.exe" ]; then
     out=$(cd "$B32/tests" && env TITANIA_PROTON=0 TITANIA_DRM_ROOT="$NV" "$L/x86_64/titania" dllpath.exe nvapi.dll 2>&1)
-    ck "32-bit, NVIDIA: nvapi.dll from dxvk-nvapi/x32" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk-nvapi.x32.nvapi.dll" || { echo "$out"; false; }'
+    ck "32-bit, NVIDIA: nvapi.dll from dxvk-nvapi/x32" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\SysWOW64\\\\nvapi.dll" && [ -f "$S32/nvapi.dll" ] && [ ! -L "$S32/nvapi.dll" ] && grep -q "titania/dxvk-nvapi/x32/nvapi.dll" "$M32" || { echo "$out"; false; }'
     out=$(cd "$B32/tests" && env TITANIA_PROTON=0 TITANIA_DRM_ROOT="$AMD" "$L/x86_64/titania" dllpath.exe nvapi.dll 2>&1)
     ck "32-bit, AMD: nvapi.dll is not there" 'printf "%s" "$out" | grep -q "FAILED 126" || { echo "$out"; false; }'
 fi
@@ -107,39 +112,39 @@ ck "PROTON_HIDE_NVIDIA_GPU=1 is ignored with PROTON_FORCE_NVAPI=1 (as Proton)" '
 ck "NGXCore FullPath in the registry" 'printf "%s" "$out" | grep -qx "NGXCore.FullPath=C:\\\\Windows\\\\System32" || { echo "$out"; false; }'
 ck "TITANIA_NVNGX_DIR=0: no nvngx links, no NVIDIA_WINE_DLL_DIR" 'printf "%s" "$out" | grep -qx "nvngx.dll=missing" && printf "%s" "$out" | grep -qx "NVIDIA_WINE_DLL_DIR=<unset>" || { echo "$out"; false; }'
 
-# DLSS: the driver's nvngx files (a fake driver directory) appear in system32 as links into it
-S=$T/prefix/drive_c/windows/system32
+# DLSS: the driver's nvngx files (a fake driver directory) are staged into system32 as regular copies
 mkdir -p "$T/drv" "$T/drv2"
 echo "NVNGX one" >"$T/drv/nvngx.dll"; echo "_NVNGX one" >"$T/drv/_nvngx.dll"
 echo "NVNGX two" >"$T/drv2/nvngx.dll"; echo "_NVNGX two" >"$T/drv2/_nvngx.dll"; echo "UPDATE two" >"$T/drv2/nvngx_update.exe"
 nx() { dir=$1; shift; rt TITANIA_DRM_ROOT=$NV TITANIA_NVNGX_DIR=$dir "$@" "$L/x86_64/titania" nvapi.exe env 2>&1; }
 out=$(nx "$T/drv")
 ck "nvngx: the driver's files readable in system32" 'printf "%s" "$out" | grep -qx "nvngx.dll=NVNGX one" && printf "%s" "$out" | grep -qx "_nvngx.dll=_NVNGX one" || { echo "$out"; false; }'
-ck "nvngx: links, not copies" '[ "$(readlink "$S/nvngx.dll")" = "$T/drv/nvngx.dll" ] && [ "$(readlink "$S/_nvngx.dll")" = "$T/drv/_nvngx.dll" ]'
-ck "nvngx: a file the driver lacks is not linked" '[ ! -e "$S/nvngx_update.exe" ] && [ ! -L "$S/nvngx_update.exe" ] && printf "%s" "$out" | grep -qx "nvngx_update.exe=missing"'
+ck "nvngx: staged copies, not symlinks" '[ -f "$S/nvngx.dll" ] && [ ! -L "$S/nvngx.dll" ] && [ -f "$S/_nvngx.dll" ] && [ ! -L "$S/_nvngx.dll" ] && cmp -s "$T/drv/nvngx.dll" "$S/nvngx.dll" && cmp -s "$T/drv/_nvngx.dll" "$S/_nvngx.dll"'
+ck "nvngx: a file the driver lacks is not staged" '[ ! -e "$S/nvngx_update.exe" ] && [ ! -L "$S/nvngx_update.exe" ] && printf "%s" "$out" | grep -qx "nvngx_update.exe=missing"'
 ck "nvngx: NVIDIA_WINE_DLL_DIR names the driver directory" 'printf "%s" "$out" | grep -qx "NVIDIA_WINE_DLL_DIR=$T/drv" || { echo "$out"; false; }'
 out=$(nx "$T/drv2")
-ck "nvngx: links follow a new driver directory" '[ "$(readlink "$S/nvngx.dll")" = "$T/drv2/nvngx.dll" ] && [ "$(readlink "$S/nvngx_update.exe")" = "$T/drv2/nvngx_update.exe" ] &&
+ck "nvngx: staged copies follow a new driver directory" '[ -f "$S/nvngx.dll" ] && [ ! -L "$S/nvngx.dll" ] && [ -f "$S/nvngx_update.exe" ] && [ ! -L "$S/nvngx_update.exe" ] &&
+    cmp -s "$T/drv2/nvngx.dll" "$S/nvngx.dll" && cmp -s "$T/drv2/nvngx_update.exe" "$S/nvngx_update.exe" &&
     printf "%s" "$out" | grep -qx "nvngx.dll=NVNGX two" || { echo "$out"; false; }'
 ck "nvngx: no temporary files left" '[ -z "$(ls "$S" | grep tmp)" ]'
 rm -rf "$T/drv2"
 out=$(nx "$T/drv2")
-ck "nvngx: links to a removed driver go away" '[ ! -L "$S/nvngx.dll" ] && [ ! -L "$S/_nvngx.dll" ] && [ ! -L "$S/nvngx_update.exe" ] || { ls -l "$S"; false; }'
+ck "nvngx: staged copies from a removed driver go away" '[ ! -e "$S/nvngx.dll" ] && [ ! -L "$S/nvngx.dll" ] && [ ! -e "$S/_nvngx.dll" ] && [ ! -e "$S/nvngx_update.exe" ] || { ls -l "$S"; false; }'
 echo "user's own" >"$S/nvngx.dll"
 out=$(nx "$T/drv")
-ck "nvngx: a real file in system32 stays" '[ ! -L "$S/nvngx.dll" ] && [ "$(cat "$S/nvngx.dll")" = "user'"'"'s own" ] && [ -L "$S/_nvngx.dll" ]'
+ck "nvngx: a real file in system32 stays" '[ ! -L "$S/nvngx.dll" ] && [ "$(cat "$S/nvngx.dll")" = "user'"'"'s own" ] && [ -f "$S/_nvngx.dll" ] && [ ! -L "$S/_nvngx.dll" ] && cmp -s "$T/drv/_nvngx.dll" "$S/_nvngx.dll"'
 ck "nvngx: the driver directory is untouched" '[ "$(cat "$T/drv/nvngx.dll")" = "NVNGX one" ] && [ "$(ls "$T/drv" | wc -l)" = 2 ]'
 rm -f "$S/nvngx.dll" "$S/_nvngx.dll"
 # review 134 L2: somebody else's link of the same name (target exists) stays
 mkdir -p "$T/elsewhere" && echo "other" >"$T/elsewhere/nvngx.dll" && ln -s "$T/elsewhere/nvngx.dll" "$S/nvngx.dll"
 out=$(nx "$T/drv")
-ck "nvngx: a foreign link stays" '[ "$(readlink "$S/nvngx.dll")" = "$T/elsewhere/nvngx.dll" ] && [ "$(readlink "$S/_nvngx.dll")" = "$T/drv/_nvngx.dll" ]'
+ck "nvngx: a foreign link stays" '[ "$(readlink "$S/nvngx.dll")" = "$T/elsewhere/nvngx.dll" ] && [ -f "$S/_nvngx.dll" ] && [ ! -L "$S/_nvngx.dll" ] && cmp -s "$T/drv/_nvngx.dll" "$S/_nvngx.dll"'
 rm -f "$S/nvngx.dll" "$S/_nvngx.dll"
-# review 134 L3: a relative TITANIA_NVNGX_DIR would make dangling links: refused; a non-canonical absolute one is resolved
+# review 134 L3: a relative TITANIA_NVNGX_DIR is refused; a non-canonical absolute one is resolved
 out=$(cd "$T" && env TITANIA_PROTON=0 TITANIA_DRM_ROOT=$NV TITANIA_NVNGX_DIR=drv "$L/x86_64/titania" "$B/tests/nvapi.exe" env 2>&1 | tr -d "\r")
 ck "nvngx: a relative TITANIA_NVNGX_DIR is refused" '[ ! -e "$S/nvngx.dll" ] && [ ! -L "$S/nvngx.dll" ] && printf "%s" "$out" | grep -q "not an absolute path" || { echo "$out"; ls -l "$S"; false; }'
 out=$(nx "$T/drv/../drv")
-ck "nvngx: the directory is resolved" '[ "$(readlink "$S/nvngx.dll")" = "$(realpath "$T/drv")/nvngx.dll" ] || { ls -l "$S"; false; }'
+ck "nvngx: the directory is resolved" '[ -f "$S/nvngx.dll" ] && [ ! -L "$S/nvngx.dll" ] && grep -Fq "$(realpath "$T/drv")/nvngx.dll" "$MN" || { ls -l "$S"; false; }'
 rm -f "$S/nvngx.dll" "$S/_nvngx.dll"
 # detection without TITANIA_NVNGX_DIR: <libGLX_nvidia's real directory>/nvidia/wine, as Proton looks
 mkdir -p "$T/lib/real/nvidia/wine" "$T/lib/link"
@@ -147,7 +152,7 @@ mkdir -p "$T/lib/real/nvidia/wine" "$T/lib/link"
 ln -s ../real/libGLX_nvidia.so.999.9 "$T/lib/link/libGLX_nvidia.so.0"
 echo "NVNGX found" >"$T/lib/real/nvidia/wine/nvngx.dll"
 out=$(rt TITANIA_DRM_ROOT=$NV LD_LIBRARY_PATH="$T/lib/link${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$L/x86_64/titania" nvapi.exe env 2>&1)
-ck "nvngx: found next to libGLX_nvidia's real file" 'printf "%s" "$out" | grep -qx "nvngx.dll=NVNGX found" && [ "$(readlink "$S/nvngx.dll")" = "$T/lib/real/nvidia/wine/nvngx.dll" ] || { echo "$out"; false; }'
+ck "nvngx: found next to libGLX_nvidia's real file" 'printf "%s" "$out" | grep -qx "nvngx.dll=NVNGX found" && [ -f "$S/nvngx.dll" ] && [ ! -L "$S/nvngx.dll" ] && grep -Fq "$T/lib/real/nvidia/wine/nvngx.dll" "$MN" || { echo "$out"; false; }'
 rm -f "$S/nvngx.dll"
 
 # the real dxvk-nvapi (and DXVK, which it imports): only when a make deps output is given
@@ -162,7 +167,7 @@ if [ -n "${NVAPI_DEPS:-}" ] && [ -f "$NVAPI_DEPS/dxvk-nvapi/x64/nvapi64.dll" ] &
         ck "real dxvk-nvapi: not loadable without an NVIDIA GPU" 'printf "%s" "$out" | grep -q "FAILED 126" || { echo "$out"; false; }'
         # forced without the other-drivers switch: dxvk-nvapi finds no NVIDIA GPU (NVAPI_NVIDIA_DEVICE_NOT_FOUND)
         out=$(rt TITANIA_NVNGX_DIR=0 PROTON_FORCE_NVAPI=1 DXVK_NVAPI_ALLOW_OTHER_DRIVERS=0 "$L/x86_64/titania" nvapi.exe init 2>&1)
-        ck "real dxvk-nvapi, forced, other drivers refused: NvAPI_Initialize=-6" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk-nvapi.x64.nvapi64.dll" && printf "%s" "$out" | grep -qx "NvAPI_Initialize=-6" || { echo "$out"; false; }'
+        ck "real dxvk-nvapi, forced, other drivers refused: NvAPI_Initialize=-6" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\system32\\\\nvapi64.dll" && grep -q "titania/dxvk-nvapi/x64/nvapi64.dll" "$M64" && printf "%s" "$out" | grep -qx "NvAPI_Initialize=-6" || { echo "$out"; false; }'
         # forced as Proton forces it: the GPU is accepted (dxvk-nvapi then works on any vendor)
         out=$(rt TITANIA_NVNGX_DIR=0 PROTON_FORCE_NVAPI=1 "$L/x86_64/titania" nvapi.exe init 2>&1)
         ck "real dxvk-nvapi, PROTON_FORCE_NVAPI=1: NvAPI_Initialize succeeds" 'printf "%s" "$out" | grep -qx "NvAPI_Initialize=0" || { echo "$out"; false; }'

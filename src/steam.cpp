@@ -45,6 +45,9 @@
 bool tt_steam_game(const char *unix_exe);
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp */
 bool tt_proc_alive(pid_t pid, uint64_t start);
+bool tt_stage_file_at(int dirfd, const char *dst_name, const char *src, const char *manifest_rel,
+                      bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx));   /* proton.cpp */
+bool tt_stage_is_owned(const char *unix_path, const char *dst_name, const char *manifest_rel);
 
 namespace {
 typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
@@ -144,7 +147,9 @@ bool has_windows_steam(void)
                 size_t slen = sizeof BRIDGE_EXE_SUFFIX - 1;
                 bool ours = l >= (ssize_t)slen && !memcmp(tgt + l - slen, BRIDGE_EXE_SUFFIX, slen);
                 found = !ours && !stat(u, &st) && S_ISREG(st.st_mode);
-            } else found = S_ISREG(st.st_mode);
+            } else if (S_ISREG(st.st_mode)) {
+                found = !tt_stage_is_owned(u, "steam.exe", ".titania-steam-files");
+            }
         }
         free(u);
     }
@@ -225,15 +230,18 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         { "Steam.dll", "Steam.dll" },
         { "SteamService.exe", "steam.exe" },
     };
+    auto is_steam_legacy_link = [](const char *tgt, int dirfd, const char *ename, void *) -> bool {
+        struct stat tst;
+        if (fstatat(dirfd, ename, &tst, 0)) return true;   /* dangling link Steam's move left behind */
+        return strstr(tgt, "/legacycompat/") != NULL;
+    };
     for (const Link &l : links) {
         if (dfd < 0) break;
         if (win_steam && !strcmp(l.dst, "steam.exe")) continue;
         std::string src = root + "/legacycompat/" + l.src;
         struct stat st;
         if (stat(src.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
-        if (!fstatat(dfd, l.dst, &st, 0)) continue;              /* there (a link that resolves, or a copy) */
-        if (!fstatat(dfd, l.dst, &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode)) unlinkat(dfd, l.dst, 0);   /* a link Steam's move left dangling */
-        if (symlinkat(src.c_str(), dfd, l.dst)) TT_TRACE("steam: cannot link %s: %s\n", l.dst, strerror(errno));
+        tt_stage_file_at(dfd, l.dst, src.c_str(), ".titania-steam-files", is_steam_legacy_link);
     }
     if (dfd >= 0) close(dfd);
     const char *wdir = "C:\\Program Files (x86)\\Steam";

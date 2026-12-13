@@ -1366,12 +1366,12 @@ static int test_which(int want_d7vk)
     char path[MAX_PATH] = "";
     GetModuleFileNameA(GetModuleHandleA("ddraw.dll"), path, sizeof path);
     for (char *c = path; *c; c++) *c = (char)tolower((unsigned char)*c);
-    ok(!!strstr(path, "d7vk") == want_d7vk, "ddraw.dll is %s", path);
+    ok(strstr(path, "\\windows\\syswow64\\ddraw.dll") || strstr(path, "\\windows\\system32\\ddraw.dll"), "ddraw.dll is %s", path);
     IDirectDraw7 *dd = NULL;
     hr_is(DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL), DD_OK);
     if (dd) {
         /* d7vk wraps the builtin DirectDraw, loaded as ddraw_.dll */
-        ok(!want_d7vk || GetModuleHandleA("ddraw_.dll"), "d7vk did not load ddraw_.dll");
+        ok(!!GetModuleHandleA("ddraw_.dll") == !!want_d7vk, "ddraw_.dll loaded=%d want_d7vk=%d (%s)", !!GetModuleHandleA("ddraw_.dll"), want_d7vk, path);
         HWND w = make_window(WS_OVERLAPPEDWINDOW, 320, 240);
         hr_is(IDirectDraw7_SetCooperativeLevel(dd, w, DDSCL_NORMAL), DD_OK);
         IDirectDrawSurface7 *off = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY, 64, 64, 0, DD_OK);

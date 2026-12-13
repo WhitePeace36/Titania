@@ -59,11 +59,18 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <string>
 #include <vector>
+
+extern bool tt_builtin_stub_file(const char *unix_path);   /* builtin_programs.cpp */
+std::vector<std::string> tt_proton_wine_dirs(void);
 
 static std::string proton_root;
 static bool proton_inited;
@@ -337,33 +344,302 @@ static bool exists_ci(const std::string &dir, const char *name, char *out, size_
 }
 static bool in_list(const char *l, const char *const *names) { for (int i = 0; names[i]; i++) if (!strcasecmp(l, names[i])) return true; return false; }
 
-/* loader.cpp: a system DLL from Titania's own DXVK/VKD3D-Proton, else from Proton's components,
- * honouring Proton's switches. Like Proton's DLL overrides they win over copies in the prefix:
- * 1 found, -1 disabled (do not search further), 0 not one of these. */
-int tt_proton_search(const char *fname, char *out, size_t n)
+/* ---- reflink/copy staging into drive_c/ with manifest & upgrade hygiene ---- */
+struct StageRec {
+    std::string name, src;
+    uint64_t src_size = 0, dst_size = 0, dst_ino = 0;
+    int64_t src_sec = 0, src_nsec = 0, dst_sec = 0, dst_nsec = 0;
+};
+struct StageLock {
+    static pthread_mutex_t mu;
+    int fd = -1;
+    explicit StageLock(const char *prefix) {
+        pthread_mutex_lock(&mu);
+        if (prefix && *prefix) {
+            std::string lp = std::string(prefix) + "/.titania-stage.lock";
+            fd = open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (fd >= 0) while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+        }
+    }
+    ~StageLock() {
+        if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+        pthread_mutex_unlock(&mu);
+    }
+};
+pthread_mutex_t StageLock::mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool stage_copy_at(int dirfd, const char *name, const char *src, struct stat *src_st_out, struct stat *dst_st_out)
 {
-    proton_init();
+    int sfd = open(src, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return false;
+    struct stat sst;
+    if (fstat(sfd, &sst) || !S_ISREG(sst.st_mode)) { close(sfd); return false; }
+    static uint64_t seq;
+    char tmp[128];
+    snprintf(tmp, sizeof tmp, ".titania-stage.%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    unlinkat(dirfd, tmp, 0);
+    int dfd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (dfd < 0) { close(sfd); return false; }
+    bool ok = ioctl(dfd, FICLONE, sfd) == 0;
+    if (!ok) {
+        ok = true;
+        std::vector<uint8_t> buf(65536);
+        for (;;) {
+            ssize_t r;
+            do { r = read(sfd, buf.data(), buf.size()); } while (r < 0 && errno == EINTR);
+            if (r == 0) break;
+            if (r < 0) { ok = false; break; }
+            for (ssize_t off = 0; off < r; ) {
+                ssize_t w = write(dfd, buf.data() + off, (size_t)(r - off));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { ok = false; break; }
+                off += w;
+            }
+            if (!ok) break;
+        }
+    }
+    struct stat dst_st = {};
+    if (ok && fstat(dfd, &dst_st)) ok = false;
+    if (close(dfd)) ok = false;
+    close(sfd);
+    if (!ok || renameat(dirfd, tmp, dirfd, name)) { unlinkat(dirfd, tmp, 0); return false; }
+    if (src_st_out) *src_st_out = sst;
+    if (dst_st_out) *dst_st_out = dst_st;
+    return true;
+}
+
+static std::vector<StageRec> read_manifest(const std::string &path)
+{
+    std::vector<StageRec> out;
+    FILE *f = fopen(path.c_str(), "re");
+    if (!f) return out;
+    char line[4608];
+    while (fgets(line, sizeof line, f)) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+        std::vector<const char *> flds;
+        char *p = line;
+        for (;;) {
+            flds.push_back(p);
+            char *t = strchr(p, '\t');
+            if (!t) break;
+            *t = 0;
+            p = t + 1;
+        }
+        if (flds.size() != 9) continue;
+        StageRec r;
+        r.name = flds[0]; r.src = flds[1];
+        r.src_size = strtoull(flds[2], NULL, 10);
+        r.src_sec = strtoll(flds[3], NULL, 10);
+        r.src_nsec = strtoll(flds[4], NULL, 10);
+        r.dst_size = strtoull(flds[5], NULL, 10);
+        r.dst_sec = strtoll(flds[6], NULL, 10);
+        r.dst_nsec = strtoll(flds[7], NULL, 10);
+        r.dst_ino = strtoull(flds[8], NULL, 10);
+        if (!r.name.empty()) out.push_back(std::move(r));
+    }
+    fclose(f);
+    return out;
+}
+
+static void write_manifest(const std::string &path, const std::vector<StageRec> &recs)
+{
+    if (recs.empty()) { unlink(path.c_str()); return; }
+    static uint64_t seq;
+    char tmp[4200];
+    snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", path.c_str(), (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return; }
+    bool ok = true;
+    for (const StageRec &r : recs) {
+        if (r.name.find_first_of("\t\n\r") != std::string::npos || r.src.find_first_of("\t\n\r") != std::string::npos) continue;
+        if (fprintf(f, "%s\t%s\t%llu\t%lld\t%lld\t%llu\t%lld\t%lld\t%llu\n",
+                    r.name.c_str(), r.src.c_str(), (unsigned long long)r.src_size,
+                    (long long)r.src_sec, (long long)r.src_nsec, (unsigned long long)r.dst_size,
+                    (long long)r.dst_sec, (long long)r.dst_nsec, (unsigned long long)r.dst_ino) < 0) { ok = false; break; }
+    }
+    if (fclose(f) || !ok || rename(tmp, path.c_str())) unlink(tmp);
+}
+
+static bool rec_matches_dst(const StageRec &r, const struct stat &st)
+{
+    return S_ISREG(st.st_mode) && (uint64_t)st.st_size == r.dst_size &&
+           st.st_mtim.tv_sec == r.dst_sec && st.st_mtim.tv_nsec == r.dst_nsec && (uint64_t)st.st_ino == r.dst_ino;
+}
+static bool rec_matches_src(const StageRec &r, const char *src, const struct stat &st)
+{
+    return r.src == src && (uint64_t)st.st_size == r.src_size &&
+           st.st_mtim.tv_sec == r.src_sec && st.st_mtim.tv_nsec == r.src_nsec;
+}
+static std::string find_entry_ci(int dirfd, const char *name)
+{
+    struct stat st;
+    if (!fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW)) return name;
+    int dfd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return name;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return name; }
+    std::string hit = name;
+    while (dirent *e = readdir(d))
+        if (!strcasecmp(e->d_name, name)) { hit = e->d_name; break; }
+    closedir(d);
+    return hit;
+}
+
+/* Reconcile one staged file inside dirfd.
+ * Returns true if the file is staged and owned by Titania (actual_out gets filename in dirfd).
+ * Never clobbers user-owned files or foreign symlinks. */
+static bool stage_reconcile_one(int dirfd, const char *dir_path, std::vector<StageRec> &recs, bool &dirty,
+                                const char *name, const char *src, bool replace_builtin_stub,
+                                bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx), void *ctx,
+                                std::string *actual_out, bool *user_owned)
+{
+    if (user_owned) *user_owned = false;
+    auto it = recs.end();
+    for (auto i = recs.begin(); i != recs.end(); ++i)
+        if (!strcasecmp(i->name.c_str(), name)) { it = i; break; }
+    std::string actual = find_entry_ci(dirfd, it != recs.end() ? it->name.c_str() : name);
+    struct stat dst_st;
+    bool exists = !fstatat(dirfd, actual.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW);
+
+    if (!src || !*src) {
+        if (it != recs.end()) {
+            if (exists && rec_matches_dst(*it, dst_st)) unlinkat(dirfd, actual.c_str(), 0);
+            recs.erase(it);
+            dirty = true;
+        } else if (exists && S_ISLNK(dst_st.st_mode) && is_legacy_link) {
+            char cur[4096];
+            ssize_t l = readlinkat(dirfd, actual.c_str(), cur, sizeof cur - 1);
+            if (l > 0) {
+                cur[l] = 0;
+                if (is_legacy_link(cur, dirfd, actual.c_str(), ctx)) unlinkat(dirfd, actual.c_str(), 0);
+            }
+        }
+        return false;
+    }
+
+    struct stat src_st;
+    if (stat(src, &src_st) || !S_ISREG(src_st.st_mode)) return false;
+    char real_src[PATH_MAX];
+    const char *canon_src = realpath(src, real_src) ? real_src : src;
+
+    bool can_write = !exists;
+    if (exists) {
+        if (it != recs.end() && rec_matches_dst(*it, dst_st)) {
+            if (rec_matches_src(*it, canon_src, src_st)) {
+                if (actual_out) *actual_out = actual;
+                return true;
+            }
+            can_write = true;
+        } else if (S_ISLNK(dst_st.st_mode) && is_legacy_link) {
+            char cur[4096];
+            ssize_t l = readlinkat(dirfd, actual.c_str(), cur, sizeof cur - 1);
+            if (l > 0) { cur[l] = 0; can_write = is_legacy_link(cur, dirfd, actual.c_str(), ctx); }
+        } else if (replace_builtin_stub && S_ISREG(dst_st.st_mode) && dir_path && *dir_path) {
+            std::string full = std::string(dir_path) + "/" + actual;
+            if (tt_builtin_stub_file(full.c_str())) can_write = true;
+        }
+    }
+    if (!can_write) {
+        if (it != recs.end()) { recs.erase(it); dirty = true; }
+        if (user_owned) *user_owned = true;
+        if (actual_out) *actual_out = actual;
+        return false;
+    }
+
+    struct stat new_src = {}, new_dst = {};
+    if (!stage_copy_at(dirfd, actual.c_str(), canon_src, &new_src, &new_dst)) return false;
+    StageRec nr;
+    nr.name = actual; nr.src = canon_src;
+    nr.src_size = (uint64_t)new_src.st_size; nr.src_sec = new_src.st_mtim.tv_sec; nr.src_nsec = new_src.st_mtim.tv_nsec;
+    nr.dst_size = (uint64_t)new_dst.st_size; nr.dst_sec = new_dst.st_mtim.tv_sec; nr.dst_nsec = new_dst.st_mtim.tv_nsec;
+    nr.dst_ino = (uint64_t)new_dst.st_ino;
+    if (it != recs.end()) *it = std::move(nr);
+    else recs.push_back(std::move(nr));
+    dirty = true;
+    if (actual_out) *actual_out = actual;
+    return true;
+}
+
+/* Shared helper for steam.cpp: stage src into dirfd/dst_name tracked in <prefix>/<manifest_rel>. */
+bool tt_stage_file_at(int dirfd, const char *dst_name, const char *src, const char *manifest_rel,
+                      bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx))
+{
+    if (!tt_prefix || !*tt_prefix || dirfd < 0 || !dst_name || !manifest_rel) return false;
+    StageLock lk(tt_prefix);
+    std::string mp = std::string(tt_prefix) + "/" + manifest_rel;
+    std::vector<StageRec> recs = read_manifest(mp);
+    bool dirty = false;
+    bool ok = stage_reconcile_one(dirfd, NULL, recs, dirty, dst_name, src, false, is_legacy_link, NULL, NULL, NULL);
+    if (dirty) write_manifest(mp, recs);
+    return ok;
+}
+
+/* Shared helper for steam.cpp & loader.cpp: true if unix_path matches a Titania-staged file in manifest_rel. */
+bool tt_stage_is_owned(const char *unix_path, const char *dst_name, const char *manifest_rel)
+{
+    if (!tt_prefix || !*tt_prefix || !unix_path || !dst_name || !manifest_rel) return false;
+    struct stat st;
+    if (lstat(unix_path, &st) || !S_ISREG(st.st_mode)) return false;
+    StageLock lk(tt_prefix);
+    std::string mp = std::string(tt_prefix) + "/" + manifest_rel;
+    for (const StageRec &r : read_manifest(mp))
+        if (!strcasecmp(r.name.c_str(), dst_name) && rec_matches_dst(r, st)) return true;
+    return false;
+}
+
+static const char *proton_manifest_name(void) { return TT_64 ? ".titania-proton-dlls-64" : ".titania-proton-dlls-32"; }
+static std::string proton_sys_dir(void)
+{
+    if (!tt_prefix || !*tt_prefix) return "";
+    char sb[PATH_MAX];
+    std::string sys = tt_prefix_path(sb, sizeof sb, NULL, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
+    return is_dir(sys) ? sys : "";
+}
+
+/* Resolve the source file for a Proton/Titania PE DLL without staging it.
+ * Returns 1 (found, src_out set), -1 (explicitly disabled), 0 (not provided). */
+static int proton_resolve_source(const char *fname, std::string &src_out, bool allow_vk_probe, bool log_lsteam_skip)
+{
     static const char *const nvapi[] = { "nvapi.dll", "nvapi64.dll", "nvofapi64.dll", NULL };
     /* Proton hides nvapi unless the GPU is NVIDIA (or forced), also a stray copy in the prefix */
     if (in_list(fname, nvapi) && !nvapi_enabled()) return -1;
-    if (proton_root.empty() && bundled_dxvk.empty() && bundled_vkd3d.empty() && bundled_nvapi.empty() && bundled_d7vk.empty()) return 0;
     static const char *const d3d11[] = { "d3d11.dll", "dxgi.dll", NULL };
     static const char *const d3d10[] = { "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", NULL };
     static const char *const d3d9[] = { "d3d9.dll", NULL };
     static const char *const d3d8[] = { "d3d8.dll", NULL };
     static const char *const d3d12[] = { "d3d12.dll", "d3d12core.dll", NULL };
     static const char *const ddraw[] = { "ddraw.dll", NULL };
-    static bool warned;
-    if (!warned && (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11") || env_on("PROTON_NO_D8VK"))) {
-        warned = true;
-        tt_log("PROTON_USE_WINED3D/PROTON_NO_D8VK ignored: Titania uses DXVK and VKD3D-Proton, never wined3d\n");
-    }
-    auto pick = [&](bool ok) { return ok ? 1 : 0; };
-    /* Titania's own copy first, Proton's as the last fallback */
-    auto two = [&](const std::string &own, const char *comp) {
-        if (!own.empty() && exists_ci(own, fname, out, n)) return 1;
-        return proton_root.empty() ? 0 : pick(exists_ci(comp_dir(comp), fname, out, n));
+
+    char buf[4096];
+    auto two = [&](const std::string &own, const char *comp) -> int {
+        if (!own.empty() && exists_ci(own, fname, buf, sizeof buf)) { src_out = buf; return 1; }
+        if (!proton_root.empty() && exists_ci(comp_dir(comp), fname, buf, sizeof buf)) { src_out = buf; return 1; }
+        return 0;
     };
+
+    if (!strcasecmp(fname, "lsteamclient.dll")) {
+        if (env_on("PROTON_DISABLE_LSTEAMCLIENT")) return 0;
+        if (const char *w = getenv("TITANIA_WINE_DLLS"); w && *w) return 0;
+        for (const std::string &d : tt_proton_wine_dirs()) {
+            if (!exists_ci(d, fname, buf, sizeof buf)) continue;
+            size_t pos = d.rfind("-windows");
+            std::string so = (pos != std::string::npos ? d.substr(0, pos) : d) + "-unix/lsteamclient.so";
+            if (access(so.c_str(), F_OK)) {
+                if (log_lsteam_skip) TT_TRACE("skipping %s: no %s\n", buf, so.c_str());
+                continue;
+            }
+            src_out = buf;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (proton_root.empty() && bundled_dxvk.empty() && bundled_vkd3d.empty() && bundled_nvapi.empty() && bundled_d7vk.empty()) return 0;
+
     if (in_list(fname, d3d11) || in_list(fname, d3d10) || in_list(fname, d3d9)) {
         if (!strcasecmp(fname, "d3d11.dll") && env_on("PROTON_NO_D3D11")) return -1;
         if (in_list(fname, d3d10) && env_on("PROTON_NO_D3D10")) return -1;
@@ -377,18 +653,149 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     if (in_list(fname, ddraw)) {
         if (env_on("PROTON_NO_D7VK")) return 0;
         int r = two(bundled_d7vk, "d7vk");
-        if (r == 1 && !tt_vk_has_device()) {   /* asked only when there is a d7vk (once, in a child process: amd_gpu.cpp) */
-            static int logged;
-            if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) tt_log("no Vulkan device: ddraw.dll is the builtin DirectDraw (2D only), not d7vk\n");
-            *out = 0;
-            return 0;
+        if (r == 1) {
+            if (!allow_vk_probe) return 0;
+            if (!tt_vk_has_device()) {   /* asked only when there is a d7vk (once, in a child process: amd_gpu.cpp) */
+                static int logged;
+                if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) tt_log("no Vulkan device: ddraw.dll is the builtin DirectDraw (2D only), not d7vk\n");
+                src_out.clear();
+                return 0;
+            }
         }
         return r;
     }
     if (proton_root.empty()) return 0;
     /* AMD's FSR 4 upgrade library, which Proton ships in contrib/ (src/amd_gpu.cpp, FSR4_UPGRADE) */
-    if (TT_64 && !strcasecmp(fname, "amdxcffx64.dll")) return pick(exists_ci(proton_root + "/../contrib", fname, out, n));
+    if (TT_64 && !strcasecmp(fname, "amdxcffx64.dll") && exists_ci(proton_root + "/../contrib", fname, buf, sizeof buf)) {
+        src_out = buf;
+        return 1;
+    }
     return 0;
+}
+
+static bool proton_stage_one(const char *fname, const char *src, char *out, size_t n, bool *user_owned)
+{
+    if (user_owned) *user_owned = false;
+    std::string sys = proton_sys_dir();
+    if (sys.empty()) return false;
+    std::string mp = std::string(tt_prefix) + "/" + proton_manifest_name();
+    if (!src && access(mp.c_str(), F_OK)) return false;
+    StageLock lk(tt_prefix);
+    int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) return false;
+    std::vector<StageRec> recs = read_manifest(mp);
+    bool dirty = false;
+    std::string actual;
+    bool ok = stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, fname, src, src != NULL, NULL, NULL, &actual, user_owned);
+    close(dirfd);
+    if (dirty) write_manifest(mp, recs);
+    if (out && n && (ok || (user_owned && *user_owned)))
+        snprintf(out, n, "%s/%s", sys.c_str(), actual.c_str());
+    return ok;
+}
+
+/* Reconcile staged Proton/Titania PE DLLs in drive_c/windows/{system32,SysWOW64} at process start:
+ * removes stale Titania-owned staged copies when disabled (TITANIA_BUNDLED=0, PROTON_NO_*, etc.),
+ * refreshes copies on runtime upgrade, and stages active DLLs (leaving ddraw.dll lazy unless already staged). */
+static void proton_stage_sync(void)
+{
+    std::string sys = proton_sys_dir();
+    if (sys.empty()) return;
+    std::string mp = std::string(tt_prefix) + "/" + proton_manifest_name();
+    bool has_any = !proton_root.empty() || !bundled_dxvk.empty() || !bundled_vkd3d.empty() ||
+                   !bundled_nvapi.empty() || !bundled_d7vk.empty() || !bundled_ls.empty();
+    if (!has_any && access(mp.c_str(), F_OK)) return;
+
+    /* Probe Vulkan for a previously staged 32-bit ddraw.dll BEFORE acquiring StageLock (spawns a child). */
+    bool ddraw_probed = false, ddraw_ok = false;
+    std::string ddraw_src;
+    if (!TT_64 && !access(mp.c_str(), F_OK)) {
+        for (const StageRec &r : read_manifest(mp))
+            if (!strcasecmp(r.name.c_str(), "ddraw.dll")) {
+                ddraw_probed = true;
+                ddraw_ok = proton_resolve_source("ddraw.dll", ddraw_src, /*allow_vk_probe=*/true, /*log_lsteam_skip=*/false) == 1;
+                break;
+            }
+    }
+
+    StageLock lk(tt_prefix);
+    int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) return;
+    std::vector<StageRec> recs = read_manifest(mp);
+    bool dirty = false;
+
+    static const char *const dlls64[] = {
+        "d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", "d3d9.dll", "d3d8.dll",
+        "d3d12.dll", "d3d12core.dll", "nvapi64.dll", "nvofapi64.dll", "amdxcffx64.dll", "lsteamclient.dll", NULL
+    };
+    static const char *const dlls32[] = {
+        "d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", "d3d9.dll", "d3d8.dll",
+        "d3d12.dll", "d3d12core.dll", "nvapi.dll", "lsteamclient.dll", NULL
+    };
+    const char *const *list = TT_64 ? dlls64 : dlls32;
+    for (int i = 0; list[i]; i++) {
+        std::string src;
+        int r = proton_resolve_source(list[i], src, /*allow_vk_probe=*/false, /*log_lsteam_skip=*/false);
+        stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, list[i], r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
+    }
+
+    std::vector<std::string> extra;
+    for (const StageRec &r : recs)
+        if (!in_list(r.name.c_str(), list)) extra.push_back(r.name);
+    for (const std::string &nm : extra) {
+        if (!strcasecmp(nm.c_str(), "ddraw.dll")) {
+            if (!TT_64 && ddraw_probed)
+                stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, nm.c_str(), ddraw_ok ? ddraw_src.c_str() : NULL, ddraw_ok, NULL, NULL, NULL, NULL);
+            continue;
+        }
+        std::string src;
+        int r = proton_resolve_source(nm.c_str(), src, /*allow_vk_probe=*/false, /*log_lsteam_skip=*/false);
+        stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, nm.c_str(), r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
+    }
+
+    close(dirfd);
+    if (dirty) write_manifest(mp, recs);
+}
+
+/* loader.cpp: a system DLL from Titania's own DXVK/VKD3D-Proton/lsteamclient, else from Proton's components,
+ * staged into drive_c/windows/{system32,SysWOW64} so PEB, /proc/self/maps and CreateFileW all see C:\windows\...
+ * Honouring Proton's switches: 1 found, -1 disabled (do not search further), 0 not one of these. */
+int tt_proton_search(const char *fname, char *out, size_t n)
+{
+    proton_init();
+    static bool warned;
+    if (!warned && (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11") || env_on("PROTON_NO_D8VK"))) {
+        warned = true;
+        tt_log("PROTON_USE_WINED3D/PROTON_NO_D8VK ignored: Titania uses DXVK and VKD3D-Proton, never wined3d\n");
+    }
+    std::string src;
+    int r = proton_resolve_source(fname, src, /*allow_vk_probe=*/true, /*log_lsteam_skip=*/true);
+    if (r == -1) {
+        proton_stage_one(fname, NULL, NULL, 0, NULL);
+        return -1;
+    }
+    if (r == 0) {
+        if (!strcasecmp(fname, "ddraw.dll")) proton_stage_one("ddraw.dll", NULL, NULL, 0, NULL);
+        return 0;
+    }
+    bool user_owned = false;
+    if (proton_stage_one(fname, src.c_str(), out, n, &user_owned)) {
+        if (!strcasecmp(fname, "lsteamclient.dll"))
+            TT_TRACE("using Proton's or Titania's %s (staged as %s)\n", src.c_str(), out);
+        else
+            TT_TRACE("proton: %s -> %s (staged from %s)\n", fname, out, src.c_str());
+        return 1;
+    }
+    if (user_owned) {
+        /* Never clobber a user-dropped custom DLL; only fall back to src if the existing file is a Wine builtin. */
+        if (tt_wine_builtin_file(out)) {
+            snprintf(out, n, "%s", src.c_str());
+            return 1;
+        }
+        return 0;
+    }
+    snprintf(out, n, "%s", src.c_str());
+    return 1;
 }
 /* loader.cpp: Titania's own lsteamclient (the build it was tested with; it has only that DLL), then the directories
  * with Proton's Wine PE DLLs for the vetted fallback list (and an installed Proton's lsteamclient when Titania has
@@ -436,55 +843,37 @@ static std::string nvidia_wine_dir(void)
     for (const char *d : { "/usr/lib/nvidia/wine", "/usr/lib64/nvidia/wine", "/usr/lib/x86_64-linux-gnu/nvidia/wine" }) if (has(d)) return d;
     return "";
 }
-/* system32\<name> -> the driver's file, for each file the driver has. A link of ours (one this code made,
- * recorded in <prefix>/nvngx-links, or one into a .../nvidia/wine directory) follows a moved driver and
- * goes away when its target is gone; a real file and anybody else's link stay. */
-static void nvngx_link(const std::string &sys, const std::string &drv)
+/* Stage the driver's nvngx files into system32 via reflink/copy (never symlinks, so neither realpath()
+ * nor /proc/self/maps leaks /usr/lib/...). Migrates legacy symlinks recorded in <prefix>/nvngx-links
+ * or pointing into .../nvidia/wine; user-owned files and foreign links stay untouched. */
+static bool is_nvngx_legacy_link(const char *t, int, const char *, void *ctx)
 {
-    std::string rec = std::string(tt_prefix) + "/nvngx-links", had, now;
-    if (FILE *f = fopen(rec.c_str(), "re")) { char l[4200]; while (fgets(l, sizeof l, f)) had += l; fclose(f); }
-    auto ours = [&](const char *t) {
-        const char *base = strrchr(t, '/');
-        std::string dir = base ? std::string(t, base - t) : "";
-        return (dir.size() >= 12 && !dir.compare(dir.size() - 12, 12, "/nvidia/wine")) || ("\n" + had).find("\n" + std::string(t) + "\n") != std::string::npos;
-    };
+    const std::string *had = (const std::string *)ctx;
+    const char *base = strrchr(t, '/');
+    std::string dir = base ? std::string(t, base - t) : "";
+    return (dir.size() >= 12 && !dir.compare(dir.size() - 12, 12, "/nvidia/wine")) ||
+           (had && ("\n" + *had).find("\n" + std::string(t) + "\n") != std::string::npos);
+}
+static void nvngx_stage(const std::string &sys, const std::string &drv)
+{
+    StageLock lk(tt_prefix);
+    std::string legacy_rec = std::string(tt_prefix) + "/nvngx-links", had;
+    if (FILE *f = fopen(legacy_rec.c_str(), "re")) { char l[4200]; while (fgets(l, sizeof l, f)) had += l; fclose(f); }
+    std::string mp = std::string(tt_prefix) + "/.titania-nvngx";
+    int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) return;
+    std::vector<StageRec> recs = read_manifest(mp);
+    bool dirty = false;
     for (const char *name : { "nvngx.dll", "_nvngx.dll", "nvngx_update.exe" }) {
-        std::string link = sys + "/" + name, want;
+        std::string want;
         struct stat st;
         if (!drv.empty() && !stat((drv + "/" + name).c_str(), &st) && S_ISREG(st.st_mode)) want = drv + "/" + name;
-        if (lstat(link.c_str(), &st)) {
-            if (errno == ENOENT && !want.empty()) {
-                if (!symlink(want.c_str(), link.c_str()) || errno == EEXIST) now += want + "\n";
-                else tt_log("nvngx: cannot link %s: %s\n", link.c_str(), strerror(errno));
-            }
-            continue;
-        }
-        if (!S_ISLNK(st.st_mode)) continue;   /* a copy the user or a program put there */
-        char cur[4096];
-        ssize_t l = readlink(link.c_str(), cur, sizeof cur - 1);
-        if (l <= 0) continue;
-        cur[l] = 0;
-        if (!ours(cur)) continue;   /* somebody else's link */
-        if (want == cur) { now += want + "\n"; continue; }
-        if (want.empty()) {
-            if (stat(cur, &st)) unlink(link.c_str());   /* the driver is gone */
-            else now += std::string(cur) + "\n";
-            continue;
-        }
-        static uint64_t link_seq;
-        char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", link.c_str(), (int)getpid(), (unsigned long long)__atomic_add_fetch(&link_seq, 1, __ATOMIC_RELAXED));
-        unlink(tmp);
-        if (symlink(want.c_str(), tmp) || rename(tmp, link.c_str())) { int e = errno; unlink(tmp); tt_log("nvngx: cannot update %s: %s\n", link.c_str(), strerror(e)); now += std::string(cur) + "\n"; }
-        else now += want + "\n";
+        stage_reconcile_one(dirfd, sys.c_str(), recs, dirty, name, want.empty() ? NULL : want.c_str(),
+                            false, is_nvngx_legacy_link, &had, NULL, NULL);
     }
-    if (now == had) return;
-    if (now.empty()) { unlink(rec.c_str()); return; }
-    static uint64_t rec_seq;
-    char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", rec.c_str(), (int)getpid(), (unsigned long long)__atomic_add_fetch(&rec_seq, 1, __ATOMIC_RELAXED));
-    if (FILE *f = fopen(tmp, "we")) {
-        bool ok = fputs(now.c_str(), f) >= 0;
-        if (fclose(f) || !ok || rename(tmp, rec.c_str())) unlink(tmp);
-    }
+    close(dirfd);
+    if (dirty) write_manifest(mp, recs);
+    if (!had.empty()) unlink(legacy_rec.c_str());
 }
 static void nvngx_init(void)
 {
@@ -492,7 +881,7 @@ static void nvngx_init(void)
     char sb[PATH_MAX];
     std::string sys = tt_prefix_path(sb, sizeof sb, NULL, "drive_c/windows/system32"), drv = nvidia_wine_dir();
     if (!is_dir(sys)) return;
-    nvngx_link(sys, drv);
+    nvngx_stage(sys, drv);
     if (drv.empty()) return;
     TT_TRACE("nvngx: the NVIDIA driver's DLLs from %s\n", drv.c_str());
     char *v = tt_env_get("NVIDIA_WINE_DLL_DIR");   /* NGX's fallback when the registry has no path */
@@ -542,6 +931,7 @@ void tt_proton_process_init(void)
         }
     }
     nvngx_init();
+    proton_stage_sync();
     if (env_on("PROTON_HIDE_NVIDIA_GPU") && !force_nv) cfg += "dxgi.hideNvidiaGpu = True;";
     if (env_on("PROTON_HIDE_AMD_GPU")) cfg += "dxgi.hideAmdGpu = True;";
     if (env_on("PROTON_HIDE_INTEL_GPU")) cfg += "dxgi.hideIntelGpu = True;";

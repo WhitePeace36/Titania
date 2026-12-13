@@ -4264,6 +4264,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                    "(TITANIA_VM_LAYOUT=legacy, an RLIMIT_AS limit or the kernel's legacy layout): it may crash\n", name);
         }
         m = map_pe(path, err);
+        if (m && !strcmp(m->name, "lsteamclient.dll")) {
+            extern bool tt_stage_is_owned(const char *unix_path, const char *dst_name, const char *manifest_rel);
+            if (tt_stage_is_owned(path, "lsteamclient.dll", TT_64 ? ".titania-proton-dlls-64" : ".titania-proton-dlls-32"))
+                m->wine_names = 1;   /* staged into system32/SysWOW64: still Proton's/Titania's bridge */
+        }
         if (m && stands_for) {
             /* the module is the game's DLL to the program (GetModuleFileName: the bridge finds the game's Linux
              * library next to that name); its file, and with it its Linux half, is the runtime's */

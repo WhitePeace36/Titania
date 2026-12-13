@@ -44,6 +44,59 @@ struct OPT32 {
 };
 #pragma pack(pop)
 static_assert(sizeof(OPT32) == 224, "IMAGE_OPTIONAL_HEADER32");
+static bool path_in_dir(const char *p, const std::string &dir)
+{
+    return p && !dir.empty() && !strncmp(p, dir.c_str(), dir.size()) && (p[dir.size()] == '/' || p[dir.size()] == 0);
+}
+static std::string normalize_unix_logical(const char *path)
+{
+    std::string full;
+    if (!path || !*path) return full;
+    if (path[0] == '/') full = path;
+    else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof cwd)) return path;
+        full = std::string(cwd) + "/" + path;
+    }
+    std::vector<std::string> parts;
+    for (size_t i = 0; i < full.size(); ) {
+        while (i < full.size() && full[i] == '/') i++;
+        size_t j = i;
+        while (j < full.size() && full[j] != '/') j++;
+        if (j > i) {
+            std::string seg = full.substr(i, j - i);
+            if (seg == "..") { if (!parts.empty()) parts.pop_back(); }
+            else if (seg != ".") parts.push_back(std::move(seg));
+        }
+        i = j;
+    }
+    std::string out = "/";
+    for (size_t i = 0; i < parts.size(); i++) {
+        if (i) out.push_back('/');
+        out += parts[i];
+    }
+    return out;
+}
+/* Compute m->win_path: if path lies logically inside <tt_prefix>/drive_c/ (without escaping via ..)
+ * and realpath() leaves drive_c/ (e.g. a symlink inside drive_c/ pointing outside), keep the C:\...
+ * logical path so PEB FullDllName and MemoryMappedFilenameInformation never leak Z:\... */
+static char *module_win_path(const char *path, const char *real)
+{
+    if (tt_prefix && *tt_prefix && path && *path) {
+        std::string dc = normalize_unix_logical((std::string(tt_prefix) + "/drive_c").c_str());
+        if (!real || !path_in_dir(real, dc)) {
+            std::string norm = normalize_unix_logical(path);
+            if (path_in_dir(norm.c_str(), dc)) {
+                std::string rel = norm.size() > dc.size() ? norm.substr(dc.size()) : "/";
+                std::string w = "C:" + rel;
+                for (char &c : w) if (c == '/') c = '\\';
+                return strdup(w.c_str());
+            }
+        }
+    }
+    return tt_unix_to_win(real ? real : path);
+}
+
 static __attribute__((unused)) tt_module *map_il_only(const char *path, const uint8_t *file, size_t fsize, DWORD *err)
 {
     *err = 193;
@@ -118,7 +171,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     m->unix_path = realpath(path, NULL);
     extern void tt_share_image_add(const void *key, const char *path);
     tt_share_image_add(base, m->unix_path);
-    char *wp = tt_unix_to_win(m->unix_path ? m->unix_path : path);
+    char *wp = module_win_path(path, m->unix_path);
     m->win_path = tt_u2w(wp, -1); free(wp);
     base_name_lower(path, m->name, sizeof m->name, false);
     m->entry = NULL; m->tls_index = -1; m->refcount = 1;
@@ -533,7 +586,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     m->relocated = (delta != 0);
     m->unix_path = realpath(path, NULL);
     tt_share_image_add(base, m->unix_path);   /* a running image: no writing, no deleting (share.cpp) */
-    char *wp = tt_unix_to_win(m->unix_path ? m->unix_path : path);
+    char *wp = module_win_path(path, m->unix_path);
     m->win_path = tt_u2w(wp, -1); free(wp);
     base_name_lower(path, m->name, sizeof m->name, false);
     m->entry = oh->AddressOfEntryPoint ? base + oh->AddressOfEntryPoint : NULL;

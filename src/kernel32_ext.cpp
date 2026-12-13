@@ -3215,8 +3215,8 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
     std::u16string win_path;
     tt::with_module_by_addr(addr, [&](tt_module *m) {
         if (!m) return;
-        if (m->unix_path) unix_path = m->unix_path;
-        else if (m->win_path) win_path.assign((const char16_t *)m->win_path);
+        if (m->win_path && m->win_path[0]) win_path.assign((const char16_t *)m->win_path);
+        else if (m->unix_path) unix_path = m->unix_path;
     });
     if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
         extern int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out);

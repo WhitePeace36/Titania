@@ -1495,3 +1495,12 @@ src/crypt_keys.cpp        ^(crypt32|wave_868|wave_910)\b
 src/crypt_message.cpp     ^(crypt32|wave_868|wave_910)\b
 src/crypt_msg.cpp         ^(crypt32|Authenticode|wave_910)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|Authenticode|wave_889|wave_910)\b
+
+# Wave 912 (AION 2 Proton PE DLL staging + MemoryMappedFilenameInformation win_path + Win32_SystemDriver SCM parity)
+tests/wave_912.c          ^wave_912
+src/proton.cpp            ^(wave_912|proton|nvapi|d7vk|install|lsteamclient_bundled)\b
+src/steam.cpp             ^(steambridge|wave_912)\b
+src/loader.cpp            ^(wave_912|loader_reentrant|steambridge|lsteamclient_bundled)\b
+src/loader_image.cpp      ^(wave_912|xproc_vm_mapped_name_511)\b
+src/kernel32_ext.cpp      ^(wave_912|xproc_vm_mapped_name_511)\b
+src/wmi.cpp               ^(wmi|wave_912)\b
