@@ -188,7 +188,7 @@ static void test_service_config_store(void)
     /* HttpInitialize / HttpTerminate */
     CHECK(HttpInitialize(v1, HTTP_INITIALIZE_CONFIG, NULL) == NO_ERROR);
     CHECK(HttpInitialize(v2, HTTP_INITIALIZE_SERVER | HTTP_INITIALIZE_CONFIG, NULL) == NO_ERROR);
-    CHECK(HttpInitialize(bad, HTTP_INITIALIZE_CONFIG, NULL) == ERROR_INVALID_PARAMETER);   /* unknown version */
+    CHECK(HttpInitialize(bad, HTTP_INITIALIZE_CONFIG, NULL) == ERROR_INVALID_DLL);          /* unknown version (Win26100: 0x482) */
     CHECK(HttpInitialize(v1, 0, NULL) == ERROR_INVALID_PARAMETER);                          /* no flags */
     CHECK(HttpInitialize(v1, 0x100, NULL) == ERROR_INVALID_PARAMETER);                      /* unknown flag */
     CHECK(HttpInitialize(v1, HTTP_INITIALIZE_CONFIG, (void *)1) == ERROR_INVALID_PARAMETER); /* reserved */

@@ -19767,9 +19767,12 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (!ctx.err_reported && !ok) {
                 int32_t el = ctxt->input ? ctxt->input->line : 1;
                 int32_t ec = ctxt->input ? ctxt->input->col : 1;
+                const xmlError *xe = xmlCtxtGetLastError(ctxt);
+                int xerr = xe ? xe->code : (rc ? rc : ctxt->errNo);
+                HRESULT phr_err = (xerr == XML_ERR_TAG_NAME_MISMATCH) ? (HRESULT)0xC00CEE3Bu /* WC_E_ELEMENTMATCH */ : E_FAIL;
                 loc->set_pos(el, ec);
-                ctx.fail_parse(E_FAIL, kXmlErr);
-                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, el, ec, sys_w, kXmlErr, E_FAIL);
+                ctx.fail_parse(phr_err, kXmlErr);
+                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, el, ec, sys_w, kXmlErr, phr_err);
             } else if (ctx.dtd_rejected && vb_eh) {
                 static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
                 tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kDtd, (HRESULT)0xC00CE50Bu);
@@ -19795,15 +19798,17 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             xmlDocPtr doc = xmlReadMemory(bytes.data(), (int)bytes.size(), "sax.xml", nullptr,
                                           XML_PARSE_NONET | XML_PARSE_COMPACT | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
             if (!doc) {
+                const xmlError *xe = xmlGetLastError();
+                HRESULT phr_err = (xe && xe->code == XML_ERR_TAG_NAME_MISMATCH) ? (HRESULT)0xC00CEE3Bu /* WC_E_ELEMENTMATCH */ : E_FAIL;
                 static const WCHAR kMsg[] = { 'X','M','L',' ','p','a','r','s','e',' ','e','r','r','o','r',0 };
                 if (eh && probe_com_vtable(eh->ptr, 6)) {
                     IUnknown *loc = nullptr;
                     tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
-                    eh->ptr->fatalError(loc, kMsg, E_FAIL);
+                    eh->ptr->fatalError(loc, kMsg, phr_err);
                     if (loc) loc->Release();
                 }
-                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kMsg, E_FAIL);
-                return E_FAIL;
+                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kMsg, phr_err);
+                return phr_err;
             }
             if (prohibit_dtd && (doc->intSubset || doc->extSubset)) {
                 xmlFreeDoc(doc);

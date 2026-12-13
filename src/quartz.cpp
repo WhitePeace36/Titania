@@ -1586,6 +1586,10 @@ HRESULT Seeking::CheckCapabilities(DWORD *caps)
 }
 HRESULT Seeking::IsFormatSupported(const GUID *fmt)
 {
+    {
+        tt::ScopedLock l(g->lock_);
+        if (g->filters_.empty()) return E_NOTIMPL;
+    }
     if (!fmt) return E_POINTER;
     return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE;
 }

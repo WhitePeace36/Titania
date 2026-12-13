@@ -86,10 +86,11 @@ static void *native(const char *dll, const char *fn)
 }
 
 /* the device (ID3D10Device or, for the *1 variants, ID3D10Device1) and optionally a swap chain */
-static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, void *sc_desc, tt::IUnknown **sc, bool v1, void **out)
+static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, UINT sdk, void *sc_desc, tt::IUnknown **sc, bool v1, void **out)
 {
     if (out) *out = nullptr;
     if (sc) *sc = nullptr;
+    if (sdk != (v1 ? 0x20u /* D3D10_1_SDK_VERSION */ : 29u /* D3D10_SDK_VERSION */)) return E_INVALIDARG;
     if (v1 && !out) return E_INVALIDARG;
     if (type > 5u) return E_INVALIDARG;
     if (type != D3D10_DRIVER_TYPE_HARDWARE && type != D3D10_DRIVER_TYPE_WARP) return DXGI_ERROR_UNSUPPORTED;   /* reference, null, software rasterizers */
@@ -126,17 +127,17 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, v
 }
 
 static WINAPI HRESULT tt_D3D10CreateDevice(IDXGIObject *a, UINT type, HMODULE sw, UINT flags, UINT sdk, void **out)
-{ (void)sw; (void)sdk; return create(a, type, flags, 0xa000, nullptr, nullptr, false, out); }
+{ (void)sw; return create(a, type, flags, 0xa000, sdk, nullptr, nullptr, false, out); }
 static WINAPI HRESULT tt_D3D10CreateDeviceAndSwapChain(IDXGIObject *a, UINT type, HMODULE sw, UINT flags, UINT sdk, void *desc, tt::IUnknown **sc, void **out)
-{ (void)sw; (void)sdk; return create(a, type, flags, 0xa000, desc, sc, false, out); }
+{ (void)sw; return create(a, type, flags, 0xa000, sdk, desc, sc, false, out); }
 static WINAPI HRESULT tt_D3D10CreateDevice1(IDXGIObject *a, UINT type, HMODULE sw, UINT flags, UINT level, UINT sdk, void **out)
-{ (void)sw; (void)sdk; return create(a, type, flags, level, nullptr, nullptr, true, out); }
+{ (void)sw; return create(a, type, flags, level, sdk, nullptr, nullptr, true, out); }
 static WINAPI HRESULT tt_D3D10CreateDeviceAndSwapChain1(IDXGIObject *a, UINT type, HMODULE sw, UINT flags, UINT level, UINT sdk, void *desc, tt::IUnknown **sc, void **out)
-{ (void)sw; (void)sdk; return create(a, type, flags, level, desc, sc, true, out); }
+{ (void)sw; return create(a, type, flags, level, sdk, desc, sc, true, out); }
 
 static WINAPI HRESULT tt_D3D10CreateBlob(SIZE_T n, ID3D10Blob **out)
 {
-    if (!out || !user_writable(out, sizeof(void *))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(void *))) return (HRESULT)0x8876086cu; /* D3DERR_INVALIDCALL */
     Blob *b = new (std::nothrow) Blob(n);
     if (b && !b->data) { b->Release(); b = nullptr; }
     *out = b;

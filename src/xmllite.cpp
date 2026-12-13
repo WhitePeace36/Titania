@@ -215,6 +215,7 @@ constexpr HRESULT WC_E_CDSECT_              = (HRESULT)0xC00CEE2E;
 constexpr HRESULT WC_E_COMMENT_             = (HRESULT)0xC00CEE2F;
 constexpr HRESULT WC_E_PI_                  = (HRESULT)0xC00CEE4A;
 constexpr HRESULT WC_E_UNDECLAREDENTITY_    = (HRESULT)0xC00CEE47;
+constexpr HRESULT WC_E_ELEMENTMATCH_        = (HRESULT)0xC00CEE3B;
 constexpr HRESULT WC_E_UNIQUEATTRIBUTE_     = (HRESULT)0xC00CEE3C;
 constexpr HRESULT WC_E_PUBLICID_            = (HRESULT)0xC00CEE42;
 constexpr HRESULT WC_E_DTDPROHIBITED_       = (HRESULT)0xC00CEE4F;
@@ -1209,9 +1210,13 @@ public:
                 skip_ws();
                 if (peek() != '>') { set_nt(XMLNODE_None); return fail_with(WC_E_GREATERTHAN_); }
                 next_ch();
-                if (elem_stack_.empty() || elem_stack_.back().qname != qname) {
+                if (elem_stack_.empty()) {
                     set_nt(XMLNODE_None);
                     return fail_with(WC_E_SYNTAX_);
+                }
+                if (elem_stack_.back().qname != qname) {
+                    set_nt(XMLNODE_None);
+                    return fail_with(WC_E_ELEMENTMATCH_);
                 }
                 ElemFrame frame = std::move(elem_stack_.back());
                 elem_stack_.pop_back();

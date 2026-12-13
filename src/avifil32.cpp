@@ -2090,10 +2090,10 @@ HRESULT WINAPI AviFileImpl::Info(AVIFILEINFOW_ *pfi, LONG lSize)
 {
     if (!pfi) return AVIERR_BADPARAM_;
     if (lSize < 0) return AVIERR_BADSIZE_;
+    if ((size_t)lSize < sizeof(AVIFILEINFOW_)) return AVIERR_BUFFERTOOSMALL_;
     MutexGuard lk(&mutex_);
     recompute_file_info_locked();
-    size_t copy = std::min((size_t)lSize, sizeof(AVIFILEINFOW_));
-    if (copy > 0) memcpy(pfi, &file_info_, copy);
+    memcpy(pfi, &file_info_, sizeof(AVIFILEINFOW_));
     return AVIERR_OK_;
 }
 
@@ -2326,11 +2326,11 @@ HRESULT WINAPI AviStreamImpl::Info(AVISTREAMINFOW_ *psi, LONG lSize)
 {
     if (!psi) return AVIERR_BADPARAM_;
     if (lSize < 0) return AVIERR_BADSIZE_;
+    if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
     MutexGuard lk(&file_->mutex_);
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
         return AVIERR_BADHANDLE_;
-    size_t copy = std::min((size_t)lSize, sizeof(AVISTREAMINFOW_));
-    if (copy > 0) memcpy(psi, &file_->streams_[stream_idx_].info, copy);
+    memcpy(psi, &file_->streams_[stream_idx_].info, sizeof(AVISTREAMINFOW_));
     return AVIERR_OK_;
 }
 
@@ -2479,14 +2479,14 @@ HRESULT WINAPI AviStreamImpl::Read(LONG lStart, LONG lSamples, void *lpBuffer, L
 
     int64_t start = (int64_t)s.info.dwStart;
     int64_t end   = start + (int64_t)s.info.dwLength;
-    if ((int64_t)lStart < start || (int64_t)lStart >= end) return AVIERR_NODATA_;
+    if ((int64_t)lStart < start || (int64_t)lStart >= end) return AVIERR_FILEREAD_;
 
     uint64_t rel_sample = (uint64_t)((int64_t)lStart - start);
     uint64_t avail_samples = (uint64_t)(end - (int64_t)lStart);
 
     if (s.info.dwSampleSize == 0) {
         /* Variable-size chunk stream: 1 chunk = 1 sample */
-        if (rel_sample >= s.chunks.size()) return AVIERR_NODATA_;
+        if (rel_sample >= s.chunks.size()) return AVIERR_FILEREAD_;
         const SampleChunk &c = s.chunks[(size_t)rel_sample];
         if (lSamples == 0) return AVIERR_OK_;
         if (lSamples < 0 && lSamples != AVISTREAMREAD_CONVENIENT_) return AVIERR_BADPARAM_;
@@ -2803,9 +2803,9 @@ public:
     {
         if (!psi) return AVIERR_BADPARAM_;
         if (lSize < 0) return AVIERR_BADSIZE_;
+        if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
         MutexGuard lk(&mutex_);
-        size_t copy = std::min((size_t)lSize, sizeof(AVISTREAMINFOW_));
-        if (copy > 0) memcpy(psi, &info_, copy);
+        memcpy(psi, &info_, sizeof(AVISTREAMINFOW_));
         return AVIERR_OK_;
     }
     LONG WINAPI FindSample(LONG lPos, LONG lFlags) override
@@ -2846,7 +2846,7 @@ public:
         int64_t start = (int64_t)info_.dwStart;
         int64_t end = start + (int64_t)info_.dwLength;
         if ((int64_t)lStart < start || (int64_t)lStart >= end)
-            return AVIERR_NODATA_;
+            return AVIERR_FILEREAD_;
         if (lSamples == 0) return AVIERR_OK_;
         if (info_.dwSampleSize == 0) {
             LONG sz = (LONG)payload_.size();
@@ -2939,6 +2939,7 @@ public:
     {
         if (!pfi) return AVIERR_BADPARAM_;
         if (lSize < 0) return AVIERR_BADSIZE_;
+        if ((size_t)lSize < sizeof(AVIFILEINFOW_)) return AVIERR_BUFFERTOOSMALL_;
 
         /* Snapshot stream refs under lock, query Info() OUTSIDE lock */
         std::vector<IAVIStream_ *> snap;
@@ -3378,9 +3379,9 @@ public:
     {
         if (!psi) return AVIERR_BADPARAM_;
         if (lSize < 0) return AVIERR_BADSIZE_;
+        if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
         MutexGuard lk(&mutex_);
-        size_t copy = std::min((size_t)lSize, sizeof(AVISTREAMINFOW_));
-        if (copy > 0) memcpy(psi, &info_, copy);
+        memcpy(psi, &info_, sizeof(AVISTREAMINFOW_));
         return AVIERR_OK_;
     }
 
@@ -3496,7 +3497,7 @@ public:
             info_copy = info_;
             int64_t start = (int64_t)info_.dwStart;
             int64_t end   = start + (int64_t)info_.dwLength;
-            if ((int64_t)lStart < start || (int64_t)lStart >= end) return AVIERR_NODATA_;
+            if ((int64_t)lStart < start || (int64_t)lStart >= end) return AVIERR_FILEREAD_;
             int64_t rel = (int64_t)lStart - start;
             int64_t avail = end - (int64_t)lStart;
             if (lSamples == 0) return AVIERR_OK_;
@@ -4896,13 +4897,13 @@ static HRESULT WINAPI tt_AVIFileInfoA(IAVIFile_ *pfile, AVIFILEINFOA_ *pfi, LONG
     if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     if (!pfi) return AVIERR_BADPARAM_;
     if (lSize < 0) return AVIERR_BADSIZE_;
+    if ((size_t)lSize < sizeof(AVIFILEINFOA_)) return AVIERR_BUFFERTOOSMALL_;
     AVIFILEINFOW_ w{};
     HRESULT hr = pfile->Info(&w, sizeof w);
     if (hr != AVIERR_OK_) return hr;
     AVIFILEINFOA_ a{};
     file_info_w_to_a(w, a);
-    size_t copy = std::min((size_t)lSize, sizeof a);
-    if (copy > 0) memcpy(pfi, &a, copy);
+    memcpy(pfi, &a, sizeof a);
     return AVIERR_OK_;
 }
 
@@ -5153,13 +5154,13 @@ static HRESULT WINAPI tt_AVIStreamInfoA(IAVIStream_ *pavi, AVISTREAMINFOA_ *psi,
     if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!psi) return AVIERR_BADPARAM_;
     if (lSize < 0) return AVIERR_BADSIZE_;
+    if ((size_t)lSize < sizeof(AVISTREAMINFOA_)) return AVIERR_BUFFERTOOSMALL_;
     AVISTREAMINFOW_ w{};
     HRESULT hr = pavi->Info(&w, sizeof w);
     if (hr != AVIERR_OK_) return hr;
     AVISTREAMINFOA_ a{};
     stream_info_w_to_a(w, a);
-    size_t copy = std::min((size_t)lSize, sizeof a);
-    if (copy > 0) memcpy(psi, &a, copy);
+    memcpy(psi, &a, sizeof a);
     return AVIERR_OK_;
 }
 

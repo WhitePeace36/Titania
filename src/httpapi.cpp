@@ -77,6 +77,7 @@ constexpr ULONG ERR_IO_PENDING          = 997;
 constexpr ULONG ERR_NOACCESS            = 998;
 constexpr ULONG ERR_DLL_INIT_FAILED     = 1114;
 constexpr ULONG ERR_CONNECTION_INVALID  = 1229;
+constexpr ULONG ERR_INVALID_DLL         = 1154;
 constexpr ULONG ERR_REVISION_MISMATCH   = 1306;
 
 constexpr DWORD ST_PENDING                  = 0x00000103u;
@@ -2758,7 +2759,7 @@ bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only)
 static WINAPI ULONG tt_HttpInitialize(HTTPAPI_VERSION_ v, ULONG flags, void *reserved)
 {
     if (reserved || (flags & ~7u) || !flags) return ERR_INVALID_PARAMETER;
-    if (!((v.major == 1 && v.minor == 0) || (v.major == 2 && v.minor == 0))) return ERR_INVALID_PARAMETER;
+    if (!((v.major == 1 && v.minor == 0) || (v.major == 2 && v.minor == 0))) return ERR_INVALID_DLL;
     pthread_mutex_lock(&g_mu);
     if (flags & HTTP_INIT_SERVER)
         __atomic_store_n(&g_server_init_count, g_server_init_count + 1, __ATOMIC_RELEASE);

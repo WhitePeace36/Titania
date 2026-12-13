@@ -1468,7 +1468,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out)
         if (auto *reg = static_cast<CustomRegistry *>(d->factory->custom_effects))
             for (const auto &it : reg->list) if (it->clsid == *pclsid) { cd = it; break; }
     }
-    if (!cd) { TT_FIXME("d2d1: effect %08x-... is not implemented\n", (unsigned)pclsid->d1); return D2DERR_EFFECT_IS_NOT_REGISTERED; }
+    if (!cd) { TT_FIXME("d2d1: effect %08x-... is not implemented\n", (unsigned)pclsid->d1); return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */ }
     tt::IUnknown *unk = nullptr;
     HRESULT hr = cd->factory(&unk);
     if (FAILED(hr) || !unk) return FAILED(hr) ? hr : E_FAIL;

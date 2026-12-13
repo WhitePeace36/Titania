@@ -374,7 +374,7 @@ static void test_object(void)
 {
     Fx *e = (void *)1;
     HRESULT hr = ID2D1DeviceContext_CreateEffect(dc, &UNKNOWN_FX, (ID2D1Effect **)&e);
-    ok(hr == NOT_REGISTERED && !e, "an unknown effect: %#lx %p", hr, (void *)e);
+    ok(hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && !e, "an unknown effect: %#lx %p", hr, (void *)e);
     for (int k = 0; k < COUNT(table); k++) {
         BYTE b[96];
         e = fx(table[k].id);

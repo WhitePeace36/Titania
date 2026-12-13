@@ -754,3 +754,18 @@ src/misc.cpp              ^wave_851\b
 src/pipe.cpp              ^wave_851\b
 src/security.cpp          ^wave_851\b
 src/registry.cpp          ^wave_851\b
+# Wave 855 (Windows 10.0.26100 oracle parity: Passes 23-24 Web, XML, ESENT & Legacy Media/GFX)
+tests/wave_855.c          ^wave_855\b
+src/esent.cpp             ^(p4_db_459|wave_855)\b
+src/httpapi.cpp           ^(httpapi|wave_855)\b
+src/p2_web_script_classes.cpp ^(msxml|p2_2_web_ifaces_495|wave_855)\b
+src/xmllite.cpp           ^(msxml|wave_855)\b
+src/wininet.cpp           ^(wininet|wave_855)\b
+src/urlmon.cpp            ^(urlmon|wave_855)\b
+src/jsproxy.cpp           ^(wininet|wave_855)\b
+src/msacm.cpp             ^(msacm|wave_855)\b
+src/d2d1_effect.cpp       ^(d2d1_effect|wave_855)\b
+src/d3d10.cpp             ^(d3d10|wave_855)\b
+src/dmusic.cpp            ^(p1_2_audio_dmusic_480|wave_855)\b
+src/quartz.cpp            ^(dshow|wave_855)\b
+src/avifil32.cpp          ^(mfwriter|wave_855)\b

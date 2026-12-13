@@ -1452,7 +1452,7 @@ bool parse_url_parts(const WCHAR *url, std::string *scheme, std::string *host, D
         }
         if (he == h) return false;
         *host = ascii_lower(h, (size_t)(he - h));
-        if (*host == "localhost" || *host == "127.0.0.1" || *host == "[::1]" || host->find('.') == std::string::npos)
+        if (host->find('.') == std::string::npos && (*host)[0] != '[')
             *zone = URLZONE_INTRANET_;
         else
             *zone = URLZONE_INTERNET_;

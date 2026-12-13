@@ -4022,7 +4022,7 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
     pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
-    MUSIC_TIME_ length_ = DMUS_PPQ_ * 4;
+    MUSIC_TIME_ length_ = 1;
     DWORD repeats_ = 0;
     DWORD resolution_ = 0;
     MUSIC_TIME_ start_point_ = 0;
@@ -6965,6 +6965,14 @@ public:
         if (pwzPath) {
             if (!read_wstr_safe(pwzPath, DMUS_MAX_FILENAME_, path)) return E_POINTER;
         }
+        if (!path.empty()) {
+            std::string u8 = u16_to_utf8(path);
+            char *unix_dir = tt_win_to_unix(u8.c_str());
+            struct stat st{};
+            bool ok = unix_dir && stat(unix_dir, &st) == 0 && S_ISDIR(st.st_mode);
+            free(unix_dir);
+            if (!ok) return DMUS_E_LOADER_BADPATH_;
+        }
         std::vector<ComRef<IDirectMusicObject_>> to_rel;
         {
             tt::ScopedLock l(mtx_);
@@ -7096,12 +7104,21 @@ public:
     {
         GUID cls = {};
         if (!read_guid(rguidClass, cls)) return E_POINTER;
+        bool want = (fEnable != FALSE);
+        bool already = false;
         {
             tt::ScopedLock l(mtx_);
-            cache_enabled_[cls] = (fEnable != FALSE);
+            already = (is_cache_enabled_locked(cls) == want);
+            cache_enabled_[cls] = want;
+            if (guid_eq(cls, GUID_DirectMusicAllTypes_)) {
+                for (auto &kv : cache_enabled_) {
+                    if (kv.second != want) already = false;
+                    kv.second = want;
+                }
+            }
         }
-        if (!fEnable) (void)ClearCache(&cls);
-        return S_OK;
+        if (!want) (void)ClearCache(&cls);
+        return already ? S_FALSE : S_OK;
     }
 
     HRESULT WINAPI EnumObject(const GUID *rguidClass, DWORD dwIndex, DMUS_OBJECTDESC_ *pDesc) override

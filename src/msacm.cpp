@@ -762,7 +762,8 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     else need = src_valid && tag && tag_info(tag) ? format_size(tag) : MAX_FORMAT_SIZE;
     if (need && cb < need) return MMSYSERR_INVALPARAM;
     if (drv && (!drv_has(drv, (WORD)s.tag) || !drv_has(drv, tag))) return ACMERR_NOTPOSSIBLE;
-    if (!tag_info(s.tag) || !tag || !tag_info(tag)) return MMSYSERR_NODRIVER;
+    if (!tag_info(s.tag)) return MMSYSERR_NODRIVER;
+    if (!tag || !tag_info(tag)) return ACMERR_NOTPOSSIBLE;
     WORD ch = flags & F_CH ? d.ch : s.ch;
     DWORD rate = flags & F_RATE ? d.rate : s.rate;
     WORD bits = flags & F_BITS ? d.bits : tag == TAG_PCM ? (s.tag == TAG_PCM ? s.bits : 16) : 0;

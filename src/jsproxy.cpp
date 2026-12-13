@@ -1315,7 +1315,6 @@ BOOL init_autoproxy_impl(DWORD version, char *tmpfile, char *mime, void *callbac
             return FALSE;
         }
     } else {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     pthread_mutex_lock(&g_pac_mu);

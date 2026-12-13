@@ -2232,9 +2232,9 @@ static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD
     if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n < 30 * sizeof(WCHAR) /* INTERNET_RFC1123_BUFSIZE, in bytes */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     tt_http_format_date(st, b); size_t i = 0; for (; b[i] && (i + 1) * 2 < n; i++) out[i] = (WCHAR)b[i]; out[i] = 0; return TRUE; }
-static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r) { (void)r; if (!s || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt_http_parse_time_api(s, st); return TRUE; }
+static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r) { (void)r; if (!s || !st || !tt_http_parse_date(s, st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_InternetTimeToSystemTime(const char *s, tt_systemtime *st, DWORD r) { return tt_InternetTimeToSystemTimeA(s, st, r); }
-static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r) { (void)r; if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return tt_InternetTimeToSystemTimeA(u8(s).c_str(), st, 0); }
+static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r) { (void)r; if (!s || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return tt_InternetTimeToSystemTimeA(u8(s).c_str(), st, 0); }
 /* the path of an absolute URL without its "." and ".." segments (RFC 3986), as Windows' InternetCanonicalizeUrl
  * unless ICU_NO_META: "http://h/a/../b" is "http://h/b" */
 static std::string drop_dot_segments(const std::string &u)
@@ -2262,7 +2262,17 @@ static std::string drop_dot_segments(const std::string &u)
 static std::string canonical_url(const std::string &in, DWORD f)
 {
     std::string s = (f & 0x08000000u /* ICU_NO_META */) ? in : drop_dot_segments(in);
-    return (f & 0x20000000u /* ICU_NO_ENCODE */) ? s : tt_http_escape_path(s);
+    if (f & 0x20000000u /* ICU_NO_ENCODE */) return s;
+    if (f & 0x00001000u /* ICU_ENCODE_PERCENT */) {
+        std::string t;
+        t.reserve(s.size());
+        for (char c : s) {
+            if (c == '%') t += "%25";
+            else t += c;
+        }
+        s.swap(t);
+    }
+    return tt_http_escape_path(s);
 }
 static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD *len, DWORD f)
 {

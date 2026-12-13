@@ -536,7 +536,7 @@ static void test_performance_segment_loader_script(void)
     IDirectMusicLoader8 *loader = NULL;
     CHECK(CoCreateInstance(&CLSID_DirectMusicLoader, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicLoader8, (void **)&loader) == S_OK && loader, "CoCreate Loader8");
     if (loader) {
-        CHECK(IDirectMusicLoader8_EnableCache(loader, &GUID_DirectMusicAllTypes, TRUE) == S_OK, "Loader EnableCache");
+        CHECK(IDirectMusicLoader8_EnableCache(loader, &GUID_DirectMusicAllTypes, TRUE) == S_FALSE, "Loader EnableCache already enabled");
         DMUS_OBJECTDESC desc;
         memset(&desc, 0, sizeof(desc));
         desc.dwSize = sizeof(desc);

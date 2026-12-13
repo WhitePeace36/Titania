@@ -2316,7 +2316,8 @@ static void conf_828_tests(HINTERNET s)
     SYSTEMTIME st;
     CHECK(InternetTimeToSystemTimeA("Fri, 07 Jan 2005 12:06:35 GMT", &st, 0) && st.wYear == 2005 && st.wMonth == 1 && st.wDay == 7 && st.wHour == 12 && st.wDayOfWeek == 5, "rfc1123");
     CHECK(InternetTimeToSystemTimeA(" fri jan 7 12 06 35 2005", &st, 0) && st.wYear == 2005 && st.wDay == 7 && st.wSecond == 35, "asctime %u-%u", st.wYear, st.wDay);
-    CHECK(InternetTimeToSystemTimeA("garbage", &st, 0), "garbage still TRUE");
+    SetLastError(0xdead);
+    CHECK(!InternetTimeToSystemTimeA("garbage", &st, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "garbage fails with ERROR_INVALID_PARAMETER");
     SetLastError(0xdead);
     CHECK(!InternetTimeFromSystemTimeA(&st, 1, buf, sizeof buf) && GetLastError() == ERROR_INVALID_PARAMETER, "rfc 1");
     SetLastError(0xdead);
