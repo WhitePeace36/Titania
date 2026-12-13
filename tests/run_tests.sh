@@ -2028,6 +2028,7 @@ run "wave_851 (Wave 851: Win26100 oracle parity for x64 dispatcher .pdata/VEH un
 run "wave_855 (Wave 855: Windows 10.0.26100 oracle parity for Passes 23-24: ESENT, HTTPAPI, MSXML/XMLLite, WinINet, UrlMon, JSProxy, MSACM, D2D1 Effect, D3D10, DirectMusic, Quartz, AVIFIL32)" "WAVE_855 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_855.exe
 run "wave_849 (Wave 849: Win26100 oracle parity for TEB.LastStatusValue core, K32 Process/VM/Sync/Wait/Job/DebugStr/DbgPrintEx, CopyContext, ProcessAppMemoryInfo, StackGuarantee & WoW64 NULL AV)" "WAVE_849 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_849.exe
 run "wave_860 (Wave 860: Win26100 surface oracle parity: API-Set Schema v6, WinRT 19/19, COM PSFactoryBuffer & Moniker QI)" "WAVE_860 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_860.exe
+run "wave_856 (Wave 856: Win26100 Pass 25 oracle parity for comdlg32, dcomp, mscms, prntvpt, propsys/mfplat, richedit, shcore, msctf, uiautomationcore)" "WAVE_856 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_856.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

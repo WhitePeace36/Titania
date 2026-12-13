@@ -790,3 +790,14 @@ src/marshal.cpp           ^(marshal|com_conformance_586|wave_860)\b
 src/ole32_ext.cpp         ^(com_conformance_586|wave_853|wave_860)\b
 src/ole32_moniker.cpp     ^(com_conformance_586|wave_853|wave_860)\b
 src/p123_com_classes.cpp  ^(p123_com_classes_489|wave_860)\b
+
+tests/wave_856.c          ^wave_856\b
+src/comdlg.cpp            ^(filedlg|wave_856)\b
+src/dcomp.cpp             ^(dcomp|wave_856)\b
+src/mscms.cpp             ^(p3_kernel_sat_445|eat_sparse_p3_470|wave_856)\b
+src/prntvpt.cpp           ^(p3_ui_print_449|wave_856)\b
+src/mfplat.cpp            ^(mfplat|propsys|wave_856)\b
+src/richedit.cpp          ^(richedit|wave_856)\b
+src/user32_display.cpp    ^(dpi|wave_856)\b
+src/msctf.cpp             ^(msctf_scard|wave_856)\b
+src/uiautomation.cpp      ^(propsys|winrt_uia_616|wave_856)\b

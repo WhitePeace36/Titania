@@ -547,7 +547,8 @@ static WINAPI HRESULT tt_PTCloseProvider(void *provider)
 
 static WINAPI HRESULT tt_PTReleaseMemory(void *p)
 {
-    if (p) tt_heap_free(p);
+    if (!p) return E_INVALIDARG;
+    tt_heap_free(p);
     return S_OK;
 }
 

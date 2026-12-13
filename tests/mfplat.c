@@ -315,7 +315,7 @@ static void test_mft_propsys(void)
     pv.pwszVal = (WCHAR *)L"true";
     CHECK(PropVariantToBoolean(&pv, &b) == S_OK && b);
     pv.pwszVal = (WCHAR *)L"x";
-    CHECK(PropVariantToInt64(&pv, &i64) == DISP_E_TYPEMISMATCH);
+    CHECK(PropVariantToInt64(&pv, &i64) == TYPE_E_TYPEMISMATCH);
     pv.vt = VT_UI8; pv.uhVal.QuadPart = 0xFFFFFFFFFFFFFFFFull;
     CHECK(PropVariantToInt64(&pv, &i64) == HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
     pv.vt = VT_I4; pv.lVal = -1;

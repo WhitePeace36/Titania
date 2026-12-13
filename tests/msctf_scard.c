@@ -487,7 +487,7 @@ static void test_msctf(void)
             ITfDocumentMgr *f = (ITfDocumentMgr *)(uintptr_t)0xdeadbeef;
             for (int tries = 0; tries < 50; tries++) {
                 f = (ITfDocumentMgr *)(uintptr_t)0xdeadbeef;
-                if (ITfThreadMgr_GetFocus(ta.leaked_tm, &f) == S_OK && f == NULL)
+                if (ITfThreadMgr_GetFocus(ta.leaked_tm, &f) == S_FALSE && f == NULL)
                     break;
                 if (f && f != (ITfDocumentMgr *)(uintptr_t)0xdeadbeef)
                     ITfDocumentMgr_Release(f);

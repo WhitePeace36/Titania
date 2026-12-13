@@ -1912,7 +1912,9 @@ public:
         pthread_mutex_lock(&lock_);
         f = focus_;
         pthread_mutex_unlock(&lock_);
-        if (f) { f->ptr->AddRef(); *ppdimFocus = f->ptr; }
+        if (!f) return S_FALSE;
+        f->ptr->AddRef();
+        *ppdimFocus = f->ptr;
         return S_OK;
     }
 
@@ -2130,7 +2132,7 @@ ThreadMgrImpl::~ThreadMgrImpl()
 
 HRESULT WINAPI ThreadMgrImpl::CreateDocumentMgr(ITfDocumentMgr_ **ppdim)
 {
-    if (!ppdim || !tt_mem_writable(ppdim, sizeof(void *))) return E_INVALIDARG;
+    if (!ppdim || !tt_mem_writable(ppdim, sizeof(void *))) return E_POINTER;
     *ppdim = nullptr;
     DocumentMgrImpl *dm = new (std::nothrow) DocumentMgrImpl(this);
     if (!dm) return E_OUTOFMEMORY;
@@ -2988,7 +2990,7 @@ public:
         if (it == g_atom_to_guid.end()) {
             pthread_mutex_unlock(&g_cat_lock);
             *pguid = GUID_NULL_;
-            return S_FALSE;
+            return E_FAIL;
         }
         *pguid = it->second;
         pthread_mutex_unlock(&g_cat_lock);

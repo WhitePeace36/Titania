@@ -1547,7 +1547,7 @@ LRESULT get_text_length_ex(re *e, const GETTEXTLENGTHEX_ *gl)
     if (!gl) return E_INVALIDARG_;
     if ((gl->flags & GTL_NUMCHARS) && (gl->flags & GTL_NUMBYTES)) return E_INVALIDARG_;
     std::u16string s = range_text(e, 0, len(e), (gl->flags & GTL_USECRLF) != 0, false);
-    if (gl->flags & GTL_NUMBYTES) {
+    if ((gl->flags & GTL_NUMBYTES) || ((gl->flags & GTL_PRECISE) && !(gl->flags & GTL_NUMCHARS))) {
         if (gl->codepage == 1200) return (LRESULT)s.size() * 2;
         return (LRESULT)cp_encode(tt_cp_resolve(gl->codepage), s).size();
     }
@@ -3288,11 +3288,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         break;
     }
     case EM_GETTEXTLENGTHEX_: {
-        const GETTEXTLENGTHEX_ *gt = (const GETTEXTLENGTHEX_ *)wp;
-        bool crlf = gt && (gt->flags & GTL_USECRLF);
-        std::u16string t = range_text(e, 0, len(e), crlf, false);
-        if (gt && gt->codepage == 1200) res = (gt->flags & GTL_NUMBYTES) ? (LRESULT)(t.size() * 2) : (LRESULT)t.size();
-        else res = (LRESULT)cp_encode(tt_cp_resolve(gt ? gt->codepage : 0), t).size();
+        res = get_text_length_ex(e, (const GETTEXTLENGTHEX_ *)wp);
         break;
     }
     case EM_GETTEXTEX_: {

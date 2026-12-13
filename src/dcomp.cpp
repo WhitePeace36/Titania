@@ -2338,7 +2338,7 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
 }
 
 /* the rendering device: an IDXGIDevice (DCompositionCreateDevice) or any IUnknown that is one (2/3); NULL: none */
-HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out)
+HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2 = false)
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
@@ -2346,6 +2346,7 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out)
     /* TITANIA_DCOMP=0: no DirectComposition, as before topic 107 (Chromium then presents to its window itself) */
     const char *env = getenv("TITANIA_DCOMP");
     if (env && !strcmp(env, "0")) return E_NOTIMPL;
+    if (is_v2 && !dev && *iid == IID_IDCompositionDevice2) return E_NOINTERFACE;
     pthread_once(&hook_once, install_factory_hook);   /* composition swapchains (made before the program needs one) */
     void *d3d = NULL;
     if (dev) {
@@ -2391,7 +2392,7 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
 }
 
 static WINAPI HRESULT tt_DCompositionCreateDevice(tt::IUnknown *dxgi_device, const GUID *iid, void **out) { return create(dxgi_device, iid, out); }
-static WINAPI HRESULT tt_DCompositionCreateDevice2(tt::IUnknown *rendering, const GUID *iid, void **out) { return create(rendering, iid, out); }
+static WINAPI HRESULT tt_DCompositionCreateDevice2(tt::IUnknown *rendering, const GUID *iid, void **out) { return create(rendering, iid, out, true); }
 static WINAPI HRESULT tt_DCompositionCreateDevice3(tt::IUnknown *rendering, const GUID *iid, void **out) { return create(rendering, iid, out); }
 struct DcompSecAttr { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
 static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, void *securityAttributes, HANDLE *surfaceHandle)

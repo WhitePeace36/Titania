@@ -436,7 +436,7 @@ static WINAPI DWORD tt_CommDlgExtendedError(void) { return dlg_error; }
 /* the file name part; 0, the buffer size needed, or -1 for an invalid name */
 static short file_title(const wstr &file, void *buf, WORD n, bool wide)
 {
-    if (file.empty() || file.back() == '\\' || file.back() == '/' || file.back() == ':' || file.find_first_of((const WCHAR *)u"*?<>|\"") != wstr::npos) return -1;
+    if (file.empty() || file.back() == '\\' || file.back() == '/' || file.back() == ':' || file.find_first_of((const WCHAR *)u"?<>|\"") != wstr::npos) return -1;
     size_t i = file.find_last_of((const WCHAR *)u"\\/:");
     wstr name = i == wstr::npos ? file : file.substr(i + 1);
     size_t need = wide ? name.size() + 1 : to_a(name.c_str()).size() + 1;

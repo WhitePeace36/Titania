@@ -1065,6 +1065,7 @@ static WINAPI LONG tt_GetDpiForMonitor(HMONITOR h, int t, UINT *x, UINT *y)
 {
     if (tt_GetDpiForMonitorInternal(h, (UINT)t, x, y)) return 0;
     DWORD e = tt_get_last_error();
+    if (e == 1461 /* ERROR_INVALID_MONITOR_HANDLE */) return (LONG)0x80070006u;   /* E_HANDLE */
     return (LONG)(0x80070000u | (e & 0xffff));   /* HRESULT_FROM_WIN32 */
 }
 /* MulDiv: rounded half away from zero, -1 for a zero divisor */

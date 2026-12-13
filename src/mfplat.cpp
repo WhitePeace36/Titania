@@ -1479,12 +1479,12 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
         return S_OK;
     }
     case VT_LPWSTR: {
-        if (!p->pwszVal) return (HRESULT)0x80020005;
+        if (!p->pwszVal) return (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
         char *s = tt_w2u(p->pwszVal, -1), *end = nullptr;
         long long v = strtoll(s, &end, 10);
         bool ok = end && end != s && !*end;
         free(s);
-        if (!ok) return (HRESULT)0x80020005;   /* DISP_E_TYPEMISMATCH */
+        if (!ok) return (HRESULT)0x80028ca0;   /* TYPE_E_TYPEMISMATCH */
         *out = v;
         return S_OK;
     }

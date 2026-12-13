@@ -3976,7 +3976,7 @@ public:
     {
         if (!areSame || !tt_mem_writable(areSame, sizeof *areSame)) return E_POINTER;
         *areSame = FALSE;
-        if (!el1 || !el2) return E_INVALIDARG;
+        if (!el1 || !el2) return E_POINTER;
         SAFEARRAY *r1 = nullptr, *r2 = nullptr;
         el1->GetRuntimeId(&r1);
         el2->GetRuntimeId(&r2);
@@ -4006,6 +4006,7 @@ public:
     {
         if (!el || !tt_mem_writable(el, sizeof *el)) return E_POINTER;
         *el = nullptr;
+        if (!is_valid_hwnd((HWND)hwnd)) return UIA_E_ELEMENTNOTAVAILABLE_;
         void *hn = nullptr;
         HRESULT hr = tt_UiaNodeFromHandle((HWND)hwnd, &hn);
         if (hr < 0 || !hn) return hr < 0 ? hr : E_FAIL;
