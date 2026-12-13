@@ -179,6 +179,7 @@ static WINAPI HRESULT tt_VarDateFromUdateEx(UDATE_ *pudateIn, LCID lcid, ULONG d
     double res = (days >= 0) ? ((double)days + frac) : ((double)days - frac);
     if (res <= -657435.0 || res >= 2958466.0) return E_INVALIDARG;
     *pdateOut = res;
+    tt_set_last_error(0);
     return S_OK;
 }
 
@@ -739,8 +740,10 @@ static WINAPI HRESULT tt_VarFormatNumber(VARIANT *pvarIn, int iNumDig, int iIncL
     (void)dwFlags;
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
     *pbstrOut = nullptr;
-    if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0)
+    if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
+        tt_set_last_error(0);
         return E_INVALIDARG;
+    }
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;
@@ -760,8 +763,10 @@ static WINAPI HRESULT tt_VarFormatPercent(VARIANT *pvarIn, int iNumDig, int iInc
     (void)dwFlags;
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
     *pbstrOut = nullptr;
-    if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0)
+    if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
+        tt_set_last_error(0);
         return E_INVALIDARG;
+    }
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;
@@ -781,8 +786,10 @@ static WINAPI HRESULT tt_VarFormatCurrency(VARIANT *pvarIn, int iNumDig, int iIn
     (void)dwFlags;
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
     *pbstrOut = nullptr;
-    if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0)
+    if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
+        tt_set_last_error(0);
         return E_INVALIDARG;
+    }
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;
@@ -2533,6 +2540,9 @@ static WINAPI HRESULT tt_OleCreatePictureIndirect(PICTDESC_ *lpPictDesc, const G
 {
     if (!riid || !lplpvObj) return E_POINTER;
     *lplpvObj = nullptr;
+    if (*riid != IID_IUnknown && *riid != IID_IPicture_ && *riid != IID_IPictureDisp_ &&
+        *riid != IID_IDispatch_ext && *riid != IID_IPersistStream_ && *riid != IID_IPersist_)
+        return E_NOINTERFACE;
     PICTDESC_ safe_desc = {};
     safe_desc.cbSizeofstruct = sizeof(safe_desc);
     safe_desc.picType = PICTYPE_NONE;
@@ -2723,30 +2733,35 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
 static WINAPI HANDLE tt_OleIconToCursor(HANDLE hinstExe, HANDLE hIcon)
 {
     (void)hinstExe;
-    if (!hIcon) return nullptr;
+    if (!hIcon) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return nullptr; }
     auto ci = ext_api<HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)>("user32", "CopyImage");
-    if (!ci) return nullptr;
-    return ci(hIcon, 2 /* IMAGE_CURSOR */, 0, 0, 0);
+    if (!ci) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return nullptr; }
+    HANDLE r = ci(hIcon, 2 /* IMAGE_CURSOR */, 0, 0, 0);
+    if (!r) tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */);
+    return r;
 }
 
 static WINAPI HRESULT tt_OleCreatePropertyFrameIndirect(OCPFIPARAMS_ *lpParams)
 {
     if (!lpParams || !tt_mem_readable(lpParams, sizeof(OCPFIPARAMS_))) return E_POINTER;
-    if (lpParams->cbStructSize != sizeof(OCPFIPARAMS_)) return E_INVALIDARG;
+    if (lpParams->cbStructSize != sizeof(OCPFIPARAMS_)) return E_FAIL;
     if (lpParams->cObjects > 65536 || lpParams->cPages > 1024) return E_INVALIDARG;
     if (lpParams->cObjects && (!lpParams->lplpUnk || !tt_mem_readable(lpParams->lplpUnk, (size_t)lpParams->cObjects * sizeof(IUnknown *)))) return E_POINTER;
     if (lpParams->cPages && (!lpParams->lpPages || !tt_mem_readable(lpParams->lpPages, (size_t)lpParams->cPages * sizeof(GUID)))) return E_POINTER;
     /* Instantiate and release requested property pages if registered, without blocking on modal UI in headless mode */
     auto cci = ext_api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    ULONG created = 0;
     if (cci && lpParams->cPages && lpParams->lpPages) {
         static const GUID IID_IPropertyPage_ = { 0xB196B28D, 0xBAB4, 0x101A, { 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07 } };
         for (ULONG i = 0; i < lpParams->cPages; i++) {
             IUnknown *page = nullptr;
             if (cci(&lpParams->lpPages[i], nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IPropertyPage_, (void **)&page) == S_OK && page) {
                 page->Release();
+                created++;
             }
         }
     }
+    if (lpParams->cPages && !created) return E_FAIL;
     return S_OK;
 }
 
@@ -2755,6 +2770,7 @@ static WINAPI HRESULT tt_OleCreatePropertyFrame(HANDLE hwndOwner, UINT x, UINT y
                                                 LCID lcid, DWORD dwReserved, void *pvReserved)
 {
     (void)dwReserved; (void)pvReserved;
+    if (!cPages || !pPageClsID) return E_FAIL;
     OCPFIPARAMS_ params = {};
     params.cbStructSize = sizeof(params);
     params.hWndOwner = hwndOwner;
@@ -3113,6 +3129,7 @@ static WINAPI HRESULT tt_CreateDispTypeInfo(INTERFACEDATA_ *pidata, LCID lcid, I
     if (!coclass) { ti->Release(); return E_OUTOFMEMORY; }
     coclass->iface = ti;
     *pptinfo = coclass;
+    tt_set_last_error(0);
     return S_OK;
 }
 
@@ -4883,10 +4900,10 @@ static WINAPI HRESULT tt_CreateTypeLib2(int syskind, const WCHAR *szFile, ICreat
 {
     if (!szFile || !ppctlib) return E_INVALIDARG;
     *ppctlib = nullptr;
-    if (syskind < 0 || syskind > 3) return E_INVALIDARG;
     CreateTypeLib2Impl *lib = new (std::nothrow) CreateTypeLib2Impl(syskind, szFile);
     if (!lib) return E_OUTOFMEMORY;
     *ppctlib = lib;
+    tt_set_last_error(0);
     return S_OK;
 }
 

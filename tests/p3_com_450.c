@@ -96,9 +96,10 @@ static void test_rpcrt4(HMODULE rpc)
     set_stack_t pSetStack = (set_stack_t)GetProcAddress(rpc, "RpcMgmtSetServerStackSize");
     CHECK(pSetStack != NULL, "RpcMgmtSetServerStackSize missing");
     if (pSetStack) {
-        CHECK(pSetStack(0) == RPC_S_INVALID_ARG, "SetServerStackSize(0) expected INVALID_ARG");
-        CHECK(pSetStack(256 * 1024) == RPC_S_OK, "SetServerStackSize(256K) failed");
-        CHECK(pSetStack(512 * 1024) == RPC_S_OK, "SetServerStackSize(512K) failed");
+        /* Win11 26100 always returns RPC_S_CANNOT_SUPPORT (1764) */
+        CHECK(pSetStack(0) == RPC_S_CANNOT_SUPPORT, "SetServerStackSize(0) expected CANNOT_SUPPORT");
+        CHECK(pSetStack(256 * 1024) == RPC_S_CANNOT_SUPPORT, "SetServerStackSize(256K) expected CANNOT_SUPPORT");
+        CHECK(pSetStack(512 * 1024) == RPC_S_CANNOT_SUPPORT, "SetServerStackSize(512K) expected CANNOT_SUPPORT");
     }
 
     /* 2. DceErrorInqTextA / W */
@@ -316,11 +317,15 @@ static void test_rpcrt4(HMODULE rpc)
             if (pISet) {
                 RPC_MESSAGE msg;
                 memset(&msg, 0, sizeof(msg));
-                msg.Handle = (RPC_BINDING_HANDLE)(uintptr_t)0x11223344u;
+                RPC_BINDING_HANDLE ah = NULL;
+                CHECK(RpcBindingFromStringBindingA((RPC_CSTR)"ncalrpc:[test_async_450]", &ah) == RPC_S_OK && ah != NULL,
+                      "RpcBindingFromStringBindingA for I_RpcAsyncSetHandle");
+                msg.Handle = ah;
                 CHECK(pISet(&msg, async_buf) == RPC_S_OK, "I_RpcAsyncSetHandle failed");
-                CHECK(msg.Handle == (RPC_BINDING_HANDLE)(uintptr_t)0x11223344u &&
+                CHECK(msg.Handle == ah &&
                       msg.ReservedForRuntime == async_buf && (msg.RpcFlags & 0x8000u),
                       "I_RpcAsyncSetHandle clobbered Handle or missed ReservedForRuntime/RPC_BUFFER_ASYNC");
+                if (ah) RpcBindingFree(&ah);
             }
             CHECK(pAStat(async_buf) == RPC_S_INVALID_BINDING, "no call runs on the handle yet");
             CHECK(pAAbrt(async_buf, RPC_S_CALL_FAILED) == RPC_S_OK, "RpcAsyncAbortCall failed");

@@ -520,7 +520,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
 {
     DWORD st = 0;
     Protseq ps = protseq_of(protseq, &st);
-    if (ps == PS_NONE) return st;
+    if (ps == PS_NONE) return RPC_S_PROTSEQ_NOT_SUPPORTED;
     std::string ep = ep_in ? *ep_in : std::string();
     if (ep_in && !endpoint_valid(ps, ep)) return RPC_S_INVALID_ENDPOINT_FORMAT;
     if (!ep_in) {   /* a dynamic endpoint, unless the server has one already */
@@ -889,19 +889,19 @@ static DWORD compose_common(const std::string &obj, const std::string &ps, const
 }
 static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
 {
-    if (!out) return RPC_S_INVALID_ARG;
     std::string s;
     DWORD st = compose_common(obj ? obj : "", ps ? ps : "", addr ? addr : "", ep ? ep : "", opt ? opt : "", &s);
     if (st) return (LONG)st;
+    if (!out) return 0;
     *out = dup_a(s);
     return *out ? 0 : RPC_S_OUT_OF_MEMORY;
 }
 static WINAPI LONG tt_RpcStringBindingComposeW(const WCHAR *obj, const WCHAR *ps, const WCHAR *addr, const WCHAR *ep, const WCHAR *opt, WCHAR **out)
 {
-    if (!out) return RPC_S_INVALID_ARG;
     std::string s;
     DWORD st = compose_common(from_w(obj), from_w(ps), from_w(addr), from_w(ep), from_w(opt), &s);
     if (st) return (LONG)st;
+    if (!out) return 0;
     *out = dup_w(s);
     return *out ? 0 : RPC_S_OUT_OF_MEMORY;
 }
@@ -924,7 +924,7 @@ static WINAPI LONG tt_RpcStringBindingParseA(const char *sb, char **obj, char **
 }
 static WINAPI LONG tt_RpcStringBindingParseW(const WCHAR *sb, WCHAR **obj, WCHAR **ps, WCHAR **addr, WCHAR **ep, WCHAR **opt)
 {
-    if (!sb) return RPC_S_INVALID_STRING_BINDING;
+    if (!sb) return RPC_S_INVALID_ARG;
     return parse_out<WCHAR>(from_w(sb), obj, ps, addr, ep, opt, dup_w);
 }
 static LONG from_string(const std::string &sb, void **out)
@@ -1015,6 +1015,7 @@ static WINAPI LONG tt_RpcBindingSetObject(void *h, const GUID *obj)
 }
 static WINAPI LONG tt_RpcBindingInqObject(void *h, GUID *obj)
 {
+    if (!h) return RPC_S_NO_CALL_ACTIVE;
     Binding *b = binding_of(h);
     if (!b) return RPC_S_INVALID_BINDING;
     if (!obj) return RPC_S_INVALID_ARG;
@@ -1025,9 +1026,9 @@ static WINAPI LONG tt_RpcBindingInqObject(void *h, GUID *obj)
 struct RPC_SECURITY_QOS_ { ULONG Version, Capabilities, IdentityTracking, ImpersonationType; };
 static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG svc, void *ident, ULONG authz, const RPC_SECURITY_QOS_ *qos)
 {
+    if (qos && (!tt_mem_readable(qos, sizeof(*qos)) || qos->Version < 1 || qos->Version > 5)) return RPC_S_INVALID_ARG;
     Binding *b = binding_of(h);
     if (!b) return RPC_S_INVALID_BINDING;
-    if (qos && (qos->Version < 1 || qos->Version > 5)) return RPC_S_INVALID_ARG;
     tt::ScopedLock l(b->lock);
     b->has_auth = (svc != 0 && level != 1);   /* RPC_C_AUTHN_NONE / RPC_C_AUTHN_LEVEL_NONE */
     b->auth_princ = princ;
@@ -1074,24 +1075,49 @@ static WINAPI LONG tt_RpcEpResolveBinding(void *h, const RPC_INTERFACE_ *itf)
 
 /* ------------------------------------------------------------------ exports: the server */
 
+static void check_sd_gle(void *sd)
+{
+    if (!sd) { tt_set_last_error(0); return; }
+    static void *ivs;
+    auto p = (BOOL (WINAPI *)(void *))tt_cached_builtin(&ivs, "advapi32", "IsValidSecurityDescriptor");
+    if (p && !p(sd)) tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */);
+}
 static WINAPI LONG tt_RpcServerUseProtseqEpA(const char *ps, unsigned max, const char *ep, void *sd)
 {
-    (void)max; (void)sd;
+    (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
-    if (!ep) return (LONG)use_protseq(ps, nullptr);
-    std::string e = ep;
-    return (LONG)use_protseq(ps, &e);
+    if (sd) check_sd_gle(sd);
+    DWORD st = ep ? ([&]() { std::string e = ep; return use_protseq(ps, &e); })() : use_protseq(ps, nullptr);
+    if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
+    return (LONG)st;
 }
 static WINAPI LONG tt_RpcServerUseProtseqEpW(const WCHAR *ps, unsigned max, const WCHAR *ep, void *sd)
 {
-    (void)max; (void)sd;
+    (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
-    if (!ep) return (LONG)use_protseq(from_w(ps), nullptr);
-    std::string e = from_w(ep);
-    return (LONG)use_protseq(from_w(ps), &e);
+    if (sd) check_sd_gle(sd);
+    DWORD st = ep ? ([&]() { std::string e = from_w(ep); return use_protseq(from_w(ps), &e); })() : use_protseq(from_w(ps), nullptr);
+    if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
+    return (LONG)st;
 }
-static WINAPI LONG tt_RpcServerUseProtseqA(const char *ps, unsigned max, void *sd) { (void)max; (void)sd; if (!ps) return RPC_S_INVALID_RPC_PROTSEQ; return (LONG)use_protseq(ps, nullptr); }
-static WINAPI LONG tt_RpcServerUseProtseqW(const WCHAR *ps, unsigned max, void *sd) { (void)max; (void)sd; if (!ps) return RPC_S_INVALID_RPC_PROTSEQ; return (LONG)use_protseq(from_w(ps), nullptr); }
+static WINAPI LONG tt_RpcServerUseProtseqA(const char *ps, unsigned max, void *sd)
+{
+    (void)max;
+    if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (sd) check_sd_gle(sd);
+    DWORD st = use_protseq(ps, nullptr);
+    if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
+    return (LONG)st;
+}
+static WINAPI LONG tt_RpcServerUseProtseqW(const WCHAR *ps, unsigned max, void *sd)
+{
+    (void)max;
+    if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (sd) check_sd_gle(sd);
+    DWORD st = use_protseq(from_w(ps), nullptr);
+    if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
+    return (LONG)st;
+}
 
 struct BindingVector { ULONG Count; void *BindingH[1]; };
 static WINAPI LONG tt_RpcServerInqBindings(BindingVector **out)
@@ -1129,7 +1155,7 @@ static WINAPI LONG tt_RpcBindingVectorFree(BindingVector **v)
 
 static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, unsigned flags, void *cb)
 {
-    if (!spec || !tt_mem_readable(spec, sizeof(*spec))) return RPC_S_UNKNOWN_IF;
+    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec)) return RPC_S_UNKNOWN_IF;
     if (mgr && !tt_mem_readable(mgr, sizeof(*mgr))) return RPC_S_INVALID_ARG;
     GUID type = mgr ? *mgr : nil_uuid;
     tt::ScopedLock l(srv_lock);
@@ -1155,15 +1181,22 @@ static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, 
 static WINAPI LONG tt_RpcServerRegisterIf(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv) { return register_if(s, mgr, epv, 0, nullptr); }
 static WINAPI LONG tt_RpcServerRegisterIfEx(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, void *cb) { return register_if(s, mgr, epv, flags, cb); }
 static WINAPI LONG tt_RpcServerRegisterIf2(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb) { return register_if(s, mgr, epv, flags, cb); }
-static WINAPI LONG tt_RpcServerRegisterIf3(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb, void *) { return register_if(s, mgr, epv, flags, cb); }
+static WINAPI LONG tt_RpcServerRegisterIf3(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb, void *sd)
+{
+    if (sd) {
+        static void *ivs;
+        auto p = (BOOL (WINAPI *)(void *))tt_cached_builtin(&ivs, "advapi32", "IsValidSecurityDescriptor");
+        if (!p || !p(sd)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return RPC_S_INVALID_ARG; }
+    }
+    return register_if(s, mgr, epv, flags, cb);
+}
 static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GUID *mgr, unsigned wait)
 {
     if (spec && !tt_mem_readable(spec, sizeof(*spec))) return RPC_S_UNKNOWN_IF;
     if (mgr && !tt_mem_readable(mgr, sizeof(*mgr))) return RPC_S_INVALID_ARG;
     tt::ScopedLock l(srv_lock);
-    if (!itfs) return RPC_S_UNKNOWN_IF;
+    if (!itfs) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
     bool found = false;
-    bool had_any = !itfs->empty();
     for (size_t k = itfs->size(); k-- > 0;) {
         Itf &i = (*itfs)[k];
         if (!spec && (i.flags & 1 /* RPC_IF_AUTOLISTEN */)) continue;
@@ -1172,16 +1205,20 @@ static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GU
         itfs->erase(itfs->begin() + (long)k);
         found = true;
     }
-    if (!found) return (!spec && had_any) ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
+    if (!found) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
     if (wait) while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
     return 0;
 }
-static WINAPI LONG tt_RpcServerUnregisterIfEx(const RPC_INTERFACE_ *spec, const GUID *mgr, int rundown) { (void)rundown; return tt_RpcServerUnregisterIf(spec, mgr, 0); }
+static WINAPI LONG tt_RpcServerUnregisterIfEx(const RPC_INTERFACE_ *spec, const GUID *mgr, int rundown)
+{
+    (void)rundown;
+    if (!spec) return RPC_S_INVALID_ARG;
+    return tt_RpcServerUnregisterIf(spec, mgr, 0);
+}
 
 static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, unsigned dontwait)
 {
-    (void)maxcalls;
-    if (!minthreads) return RPC_S_MAX_CALLS_TOO_SMALL_;
+    if (!minthreads || !maxcalls || minthreads > maxcalls) return RPC_S_MAX_CALLS_TOO_SMALL_;
     tt::ScopedLock l(srv_lock);
     if (!endpoints || endpoints->empty()) return RPC_S_NO_PROTSEQS_REGISTERED;
     if (listening) return RPC_S_ALREADY_LISTENING;
@@ -1249,8 +1286,13 @@ static WINAPI LONG tt_RpcMgmtEnableIdleCleanup(void) { return 0; }
 
 static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool replace)
 {
-    if (!spec) return RPC_S_INVALID_ARG;
-    if (!v || !v->Count) return RPC_S_NO_BINDINGS;
+    if (!v) return RPC_S_NO_BINDINGS;
+    if (!tt_mem_readable(v, sizeof(ULONG))) return RPC_S_INVALID_ARG;
+    if (!v->Count) return 0;
+    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec) || v->Count > 65536u) {
+        tt_set_last_error(0);
+        return RPC_S_INVALID_ARG;
+    }
     std::string dir = rpc_dir();
     if (dir.empty()) return RPC_S_CANT_CREATE_ENDPOINT;
     (void)replace;
@@ -1289,8 +1331,11 @@ static WINAPI LONG tt_RpcEpRegisterNoReplaceA(const RPC_INTERFACE_ *s, BindingVe
 static WINAPI LONG tt_RpcEpRegisterNoReplaceW(const RPC_INTERFACE_ *s, BindingVector *v, void *, const WCHAR *) { return ep_register(s, v, false); }
 static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector *v, void *)
 {
-    if (!spec) return RPC_S_INVALID_ARG;
-    if (!v || !v->Count) return RPC_S_NO_BINDINGS;
+    if (!v) return RPC_S_NO_BINDINGS;
+    if (!tt_mem_readable(v, sizeof(ULONG))) return RPC_S_INVALID_ARG;
+    if (!v->Count) { tt_set_last_error(0); return 0; }
+    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec) || v->Count > 65536u)
+        return RPC_S_INVALID_ARG;
     std::string dir = rpc_dir();
     bool any = false;
     for (ULONG i = 0; i < v->Count; i++) {
@@ -1341,8 +1386,8 @@ static WINAPI LONG tt_RpcRevertToSelf(void) { return tt_RpcRevertToSelfEx(nullpt
 static WINAPI LONG tt_I_RpcBindingInqLocalClientPID(void *h, ULONG *pid)
 {
     ServerCall *c = call_of(h);
-    if (!pid) return RPC_S_INVALID_ARG;
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
+    if (!pid) return RPC_S_INVALID_ARG;
     if (lower(c->binding.protseq) != "ncalrpc") return RPC_S_INVALID_BINDING;
     *pid = c->client_pid;
     return 0;
@@ -1412,6 +1457,7 @@ static WINAPI void *tt_NDRCContextBinding(void *ctx)
 static WINAPI LONG tt_I_RpcGetBuffer(RPC_MESSAGE_ *msg)
 {
     if (!msg) return RPC_S_INVALID_ARG;
+    if (!binding_of(msg->Handle)) return RPC_S_INVALID_BINDING;
     if (msg->BufferLength > 0x7FFFFFF0u) return RPC_S_OUT_OF_MEMORY;
     msg->Buffer = tt_heap_alloc((size_t)msg->BufferLength + 8, true);
     if (!msg->Buffer) return RPC_S_OUT_OF_MEMORY;
@@ -1458,6 +1504,7 @@ LONG tt_rpc_binding_inq_auth(void *h, tt_rpc_auth_snapshot *out)
 }
 LONG tt_rpc_binding_transport_type(void *h, unsigned int *type)
 {
+    if (!h) return RPC_S_NO_CALL_ACTIVE;
     if (!type) return RPC_S_INVALID_ARG;
     Binding *b = binding_of(h);
     if (!b) return RPC_S_INVALID_BINDING;

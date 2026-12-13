@@ -231,7 +231,7 @@ WINAPI HRESULT tt_rpc_cstd_buf_DebugServerQueryInterface(IRpcStubBuffer_ *This, 
     *out = nullptr;
     if (!This) return E_INVALIDARG;
     *out = __atomic_load_n(&((CStdStubBuffer_ *)This)->pvServerObject, __ATOMIC_ACQUIRE);
-    return *out ? S_OK : (HRESULT)0x8000FFFF;
+    return *out ? S_OK : (HRESULT)0x800401FD /* CO_E_OBJNOTCONNECTED */;
 }
 WINAPI void tt_rpc_cstd_buf_DebugServerRelease(IRpcStubBuffer_ *This, void *pv)
 {
@@ -776,6 +776,12 @@ static bool dll_clsid_of(const ProxyFileInfo_ **list, const GUID *clsid, GUID *o
 static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ **list, const GUID *clsid)
 {
     if (!dll) return E_HANDLE_;
+    WCHAR module[1024];
+    DWORD n = ((DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(dll, module, 1024);
+    if (!n || n >= 1024) {
+        DWORD e = tt_get_last_error();
+        return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_HANDLE_;
+    }
     if (!list || !*list) return E_NOINTERFACE;
     GUID dc;
     if (!dll_clsid_of(list, clsid, &dc)) return E_NOINTERFACE;
@@ -806,9 +812,6 @@ static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ *
             if (nm) { set_sz(nm, nullptr, num); closek(nm); }
             closek(k);
         }
-    WCHAR module[1024];
-    DWORD n = ((DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(dll, module, 1024);
-    if (!n || n >= 1024) return E_HANDLE_;
     tt_utf8_to_utf16("CLSID\\", -1, path, 64);
     memcpy(path + 6, cs, sizeof cs);
     HANDLE k = create_key(HKCR, path);
@@ -821,7 +824,13 @@ static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ *
 }
 static WINAPI HRESULT tt_NdrDllUnregisterProxy(HMODULE dll, const ProxyFileInfo_ **list, const GUID *clsid)
 {
-    (void)dll;
+    if (!dll) return E_HANDLE_;
+    WCHAR module[1024];
+    DWORD n = ((DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(dll, module, 1024);
+    if (!n || n >= 1024) {
+        DWORD e = tt_get_last_error();
+        return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_HANDLE_;
+    }
     if (!list || !*list) return E_NOINTERFACE;
     GUID dc;
     if (!dll_clsid_of(list, clsid, &dc)) return E_NOINTERFACE;

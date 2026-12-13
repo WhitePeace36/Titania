@@ -354,7 +354,9 @@ static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT ind
 {
     (void)inst;
     if (!file) return nullptr;
-    ustr f((const char16_t *)file);
+    size_t flen = 0;
+    if (!tt_safe_wcsnlen(file, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    ustr f((const char16_t *)file, flen);
     LoadedMod mod;
     if ((int)index == -1) return (HANDLE)(uintptr_t)icon_count_mod(f, &mod);
     FN("user32", GetSystemMetrics, int (WINAPI *)(int));
@@ -368,10 +370,25 @@ static WINAPI HANDLE tt_ExtractIconA(HINSTANCE inst, const char *file, UINT inde
 static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large, HANDLE *small, UINT n)
 {
     if (!file) return 0;
-    ustr f((const char16_t *)file);
+    size_t flen = 0;
+    if (!tt_safe_wcsnlen(file, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
+    ustr f((const char16_t *)file, flen);
     LoadedMod mod;
     UINT total = icon_count_mod(f, &mod);
     if (index == -1 && !large && !small) return total;
+    if (n > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul<size_t>(n, sizeof(HANDLE), &bytes) ||
+            (large && !tt_mem_writable(large, bytes)) ||
+            (small && !tt_mem_writable(small, bytes))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0xFFFFFFFFu;
+        }
+    }
+    if (total == 0) {
+        FN("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
+        if (GetFileAttributesW_ && GetFileAttributesW_(W(f)) == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    }
     FN("user32", GetSystemMetrics, int (WINAPI *)(int));
     int cl = GetSystemMetrics_(11), cs = GetSystemMetrics_(49 /* SM_CXSMICON */);
     FN("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
@@ -415,10 +432,20 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
     }
     if (count == 0) return 0;
     size_t icon_bytes = 0;
-    if (!tt::checked_mul<size_t>(count, sizeof(HANDLE), &icon_bytes) || !tt_mem_writable(icons, icon_bytes)) return 0;
+    if (!tt::checked_mul<size_t>(count, sizeof(HANDLE), &icon_bytes) || !tt_mem_writable(icons, icon_bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0xFFFFFFFFu;
+    }
     size_t id_bytes = 0;
     if (ids) {
-        if (!tt::checked_mul<size_t>(count, sizeof(UINT), &id_bytes) || !tt_mem_writable(ids, id_bytes)) return 0;
+        if (!tt::checked_mul<size_t>(count, sizeof(UINT), &id_bytes) || !tt_mem_writable(ids, id_bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0xFFFFFFFFu;
+        }
+    }
+    if (total == 0) {
+        FN("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
+        if (GetFileAttributesW_ && GetFileAttributesW_(W(f)) == 0xFFFFFFFFu) return 0xFFFFFFFFu;
     }
     memset(icons, 0, icon_bytes);
     if (ids) memset(ids, 0, id_bytes);

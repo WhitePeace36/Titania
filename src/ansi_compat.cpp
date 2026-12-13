@@ -362,6 +362,7 @@ static bool recent_safe_basename(const std::u16string &path, std::string &out_ut
 
 static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
 {
+    tt_set_last_error(0);
     if (!pv) {
         std::string dir = recent_docs_dir_unix(false);
         pthread_mutex_lock(&recent_docs_lock);

@@ -575,7 +575,7 @@ static void test_proxy_dll(void)
     CHECK(IRpcStubBuffer_Invoke(stub, &msg, NULL) == HRESULT_FROM_WIN32(RPC_S_PROCNUM_OUT_OF_RANGE));
     IRpcStubBuffer_Disconnect(stub);
     CHECK(obj.refs == 1 && ((CStdStubBuffer *)stub)->pvServerObject == NULL);
-    CHECK(IRpcStubBuffer_DebugServerQueryInterface(stub, &server) == E_UNEXPECTED);
+    CHECK(IRpcStubBuffer_DebugServerQueryInterface(stub, &server) == CO_E_OBJNOTCONNECTED);
     CHECK(IRpcStubBuffer_Connect(stub, (IUnknown *)&obj) == S_OK && obj.refs == 2);
     ITest other = { &test_vtbl, 1, 5, NULL };
     CHECK(IRpcStubBuffer_Connect(stub, (IUnknown *)&other) == S_OK && obj.refs == 1 && other.refs == 2);   /* the old server is released */

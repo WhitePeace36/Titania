@@ -138,8 +138,18 @@ static WINAPI LONG tt_UuidToStringW(const GUID *u, WCHAR **out)
 }
 static WINAPI LONG tt_UuidFromStringA(const char *s, GUID *u) { if (!u) return 87; return parse(s, u); }
 static WINAPI LONG tt_UuidFromStringW(const WCHAR *s, GUID *u) { if (!u) return 87; return parse(s, u); }
-static WINAPI LONG tt_RpcStringFreeA(char **s) { if (s && *s) { tt_heap_free(*s); *s = NULL; } return RPC_S_OK; }
-static WINAPI LONG tt_RpcStringFreeW(WCHAR **s) { if (s && *s) { tt_heap_free(*s); *s = NULL; } return RPC_S_OK; }
+static WINAPI LONG tt_RpcStringFreeA(char **s)
+{
+    if (!s) return 87; /* RPC_S_INVALID_ARG */
+    if (*s) { tt_heap_free(*s); *s = NULL; }
+    return RPC_S_OK;
+}
+static WINAPI LONG tt_RpcStringFreeW(WCHAR **s)
+{
+    if (!s) return 87; /* RPC_S_INVALID_ARG */
+    if (*s) { tt_heap_free(*s); *s = NULL; }
+    return RPC_S_OK;
+}
 /* MIDL stubs' __except filter: handle everything except the exceptions that must reach the debugger */
 static WINAPI int tt_I_RpcExceptionFilter(DWORD code)
 {
@@ -160,10 +170,8 @@ ULONG tt_rpc_get_server_stack_size(void)
 }
 static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n)
 {
-    if (!n || n > (256u << 20)) return 87;   /* RPC_S_INVALID_ARG */
-    ULONG eff = n < (64u << 10) ? (64u << 10) : (n > (16u << 20) ? (16u << 20) : n);
-    __atomic_store_n(&g_rpc_server_stack_size, eff, __ATOMIC_RELEASE);
-    return RPC_S_OK;
+    (void)n;
+    return 1764;   /* RPC_S_CANNOT_SUPPORT (Win8+ / Win11 26100) */
 }
 
 TT_EXPORTS("rpcrt4", rpcrt4,

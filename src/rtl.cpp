@@ -530,14 +530,19 @@ int tt_ipv6_format(const void *addr, ULONG scope, USHORT port, char *out) { retu
 
 /* ================================================================== Ldr */
 
+static inline NTSTATUS ldr_get_lsv(void) { return tt_thread_has_teb() ? TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) : 0; }
+static inline void ldr_set_lsv(NTSTATUS s) { if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s; }
+
 static WINAPI NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const UNICODE_STRING *name, HMODULE *out)
 {
     (void)path; (void)flags;
     if (!name || !out) return ST_INVALID_PARAMETER;
     DWORD saved = tt_get_last_error();
+    NTSTATUS saved_lsv = ldr_get_lsv();
     std::u16string n = from_us(name);
     HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("GetModuleHandleW")((const WCHAR *)n.c_str());
     tt_set_last_error(saved);
+    ldr_set_lsv(saved_lsv);
     *out = m;
     return m ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
@@ -548,12 +553,14 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULON
      * flags == 0 MUST atomically increment refcount (paired with LdrUnloadDll). */
     if ((flags & ~0x3u) || flags == 0x3u || !name || !out) return ST_INVALID_PARAMETER;
     DWORD saved = tt_get_last_error();
+    NTSTATUS saved_lsv = ldr_get_lsv();
     std::u16string n = from_us(name);
     /* GetModuleHandleExW swaps the bit positions: PIN=0x1, UNCHANGED_REFCOUNT=0x2. */
     DWORD gmh_flags = ((flags & 2u) ? 1u : 0u) | ((flags & 1u) ? 2u : 0u);
     HMODULE h = nullptr;
     BOOL ok = k32<BOOL (WINAPI *)(DWORD, const WCHAR *, HMODULE *)>("GetModuleHandleExW")(gmh_flags, (const WCHAR *)n.c_str(), &h);
     tt_set_last_error(saved);
+    ldr_set_lsv(saved_lsv);
     *out = ok ? h : nullptr;
     return ok ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
@@ -566,11 +573,13 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
     /* *flags is IMAGE_FILE_* characteristics, not LOAD_LIBRARY_*: kernelbase passes DONT_RESOLVE_DLL_REFERENCES as
      * IMAGE_FILE_EXECUTABLE_IMAGE (0x2). Always an image module; the caller's last error stays. */
     DWORD saved = tt_get_last_error();
+    NTSTATUS saved_lsv = ldr_get_lsv();
     std::u16string n = from_us(name);
     DWORD lflags = flags && (*flags & 0x2u) ? 0x1u /* DONT_RESOLVE_DLL_REFERENCES */ : 0;
     HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")((const WCHAR *)n.c_str(), nullptr, lflags);
     DWORD e = m ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
+    ldr_set_lsv(saved_lsv);
     *out = m;
     if (m) return ST_SUCCESS;
     if (DWORD st = tt_loader_init_status()) return (NTSTATUS)st;   /* STATUS_DLL_INIT_FAILED: a DllMain failed or faulted */
@@ -600,10 +609,12 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
     }
     if (!m) return ST_DLL_NOT_FOUND;
     DWORD saved = tt_get_last_error();
+    NTSTATUS saved_lsv = ldr_get_lsv();
     auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
     if (has_name) {
         if (n.empty() || memchr(n.data(), 0, n.size())) {
             tt_set_last_error(saved);
+            ldr_set_lsv(saved_lsv);
             return ST_PROCEDURE_NOT_FOUND;
         }
         /* the Wine-named exports only for the callers loader_api.cpp names (DECISIONS 46): the check here, with this
@@ -613,19 +624,23 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
         if (tt_is_wine_name(n.c_str()) && !tt_wine_name_allowed(caller)) {
             if (tt::with_module_by_addr(m, [](tt_module *tm) { return tm && tm->builtin; })) {
                 tt_set_last_error(saved);
+                ldr_set_lsv(saved_lsv);
                 return ST_PROCEDURE_NOT_FOUND;
             }
         }
         *out = gpa(m, n.c_str());
         tt_set_last_error(saved);
+        ldr_set_lsv(saved_lsv);
         return *out ? ST_SUCCESS : ST_PROCEDURE_NOT_FOUND;
     }
     if (!ord || ord > 0xFFFFu) {
         tt_set_last_error(saved);
+        ldr_set_lsv(saved_lsv);
         return ST_ORDINAL_NOT_FOUND;
     }
     *out = gpa(m, (const char *)(ULONG_PTR)ord);
     tt_set_last_error(saved);
+    ldr_set_lsv(saved_lsv);
     return *out ? ST_SUCCESS : ST_ORDINAL_NOT_FOUND;
 }
 static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out)

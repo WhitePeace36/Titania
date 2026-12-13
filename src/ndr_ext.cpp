@@ -1202,7 +1202,7 @@ static WINAPI LONG tt_MesEncodeDynBufferHandleCreate(char **pbuf, ULONG *encoded
 }
 static WINAPI LONG tt_MesDecodeBufferHandleCreate(char *buf, ULONG buf_size, void **phandle)
 {
-    if (!phandle || !buf) return RPC_S_INVALID_ARG;
+    if (!phandle || !buf || buf_size < 8u || (buf_size & 7u)) return RPC_S_INVALID_ARG;
     if ((uintptr_t)buf & 7u) return 1784 /* RPC_X_INVALID_BUFFER */;
     MesHandle *h = new (std::nothrow) MesHandle{};
     if (!h) { *phandle = nullptr; return RPC_S_OUT_OF_MEMORY; }
@@ -1751,8 +1751,8 @@ static WINAPI unsigned char *tt_NdrSendReceive(MIDL_STUB_MESSAGE_ *sm, unsigned 
 
 static WINAPI HRESULT tt_NdrProxyErrorHandler(DWORD code)
 {
+    if (!code) return S_OK;
     if ((LONG)code < 0) return (HRESULT)code;
-    if (!code) return (HRESULT)0x8000FFFF;
     return (HRESULT)(0x80070000u | (code & 0xFFFFu));
 }
 

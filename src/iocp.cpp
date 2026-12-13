@@ -478,6 +478,16 @@ void tt_overlapped_start(void *ovp)
 
 /* ================================================================== ports */
 
+tt_object *tt_iocp_import(void)
+{
+    tt_object *o = tt_object_new(TT_OBJ_IOCP);
+    if (!o) return NULL;
+    o->u.iocp.port = new (std::nothrow) port();
+    if (!o->u.iocp.port) { tt_object_release(o); return NULL; }
+    ((port *)o->u.iocp.port)->obj = o;
+    return o;
+}
+
 static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULONG_PTR key, DWORD threads)
 {
     (void)threads;

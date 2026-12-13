@@ -223,6 +223,8 @@ static bool fd_at_least(int &fd, int top)
     return true;
 }
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
+static void job_export_state(const void *data, uint64_t *a, uint64_t *b);
+static tt_object *job_import_state(uint64_t a, uint64_t b);
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
 static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
@@ -347,7 +349,18 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         e->a = (uint64_t)view;
         return true;
     }
+    case TT_OBJ_IOCP:
+        /* shortcut: cross-process IOCP handle export/import creates an independent port;
+         * upgrade to a shared memfd/eventfd queue if cross-process PostQueuedCompletionStatus is needed */
+        return true;
     case TT_OBJ_CUSTOM:
+        if (o->u.custom.kind == 'J') {
+            /* shortcut: cross-process Job handle export/import carries limits and id;
+             * upgrade to shared state if cross-process AssignProcessToJobObject tracking is needed */
+            e->flags = (uint32_t)'J';
+            job_export_state(o->u.custom.data, &e->a, &e->b);
+            return true;
+        }
         if (o->u.custom.kind == 'K') {
             extern int tt_token_export_fd(void *tok_ptr, uint32_t *size_out);
             uint32_t sz = 0;
@@ -569,8 +582,15 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         }
         break;
     }
+    case TT_OBJ_IOCP: {
+        extern tt_object *tt_iocp_import(void);
+        o = tt_iocp_import();
+        break;
+    }
     case TT_OBJ_CUSTOM:
-        if (e->flags == (uint32_t)'K') {
+        if (e->flags == (uint32_t)'J') {
+            o = job_import_state(e->a, e->b);
+        } else if (e->flags == (uint32_t)'K') {
             extern tt_object *tt_token_import_fd(int fd, uint32_t size);
             o = tt_token_import_fd(fd, (uint32_t)e->a);
             fd = -1;
@@ -1810,6 +1830,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         tt_set_last_error(spawn_job_error(jst));
         return FALSE;
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
@@ -2459,6 +2480,32 @@ void job_destroy(void *p)
     }
     delete j;
 }
+}
+static void job_export_state(const void *data, uint64_t *a, uint64_t *b)
+{
+    const job *j = (const job *)data;
+    tt::ScopedLock l(job_lock);
+    *a = ((uint64_t)j->limit_flags << 32) | (uint64_t)j->active_process_limit;
+    *b = ((uint64_t)j->ui << 32) | (uint64_t)j->id;
+}
+static tt_object *job_import_state(uint64_t a, uint64_t b)
+{
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return NULL;
+    job *j = new (std::nothrow) job();
+    if (!j) { tt_object_release(o); return NULL; }
+    j->limit_flags = (DWORD)(a >> 32);
+    j->active_process_limit = (DWORD)a;
+    j->ui = (DWORD)(b >> 32);
+    {
+        tt::ScopedLock l(job_lock);
+        j->id = (uint32_t)b ? (uint32_t)b : ++job_serial;
+        all_jobs.push_back(j);
+    }
+    o->u.custom.data = j;
+    o->u.custom.destroy = job_destroy;
+    o->u.custom.kind = 'J';
+    return o;
 }
 /* the monitor thread (native, no TEB) reports a child's end to the jobs that contain it */
 static void jobs_process_exited(tt_object *o, DWORD code)

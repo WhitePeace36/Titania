@@ -1499,14 +1499,15 @@ static WINAPI void *tt_SHSimpleIDListFromPath(const WCHAR *pszPath)
 
 static WINAPI HRESULT tt_SHGetFolderLocation(HWND hwndOwner, int nFolder, HANDLE hToken, DWORD dwReserved, void **ppidl)
 {
+    (void)dwReserved;
     if (!ppidl || !tt_shell::can_write(ppidl, sizeof(*ppidl))) return E_INVALIDARG;
     *ppidl = nullptr;
-    if (dwReserved != 0) return E_INVALIDARG;
     int id = nFolder & 0x00FF;
     tt_shell::Pidl ids;
     if (tt_shell::pidl_for_csidl(id, ids)) {
         *ppidl = tt_shell::pidl_dup(ids);
-        return *ppidl ? S_OK : E_OUTOFMEMORY;
+        if (*ppidl) { tt_set_last_error(0); return S_OK; }
+        return E_OUTOFMEMORY;
     }
     auto sgfp = TT_BUILTIN_FN("shell32", SHGetFolderPathW, HRESULT, HWND, int, HANDLE, DWORD, WCHAR *);
     if (!sgfp) return E_FAIL;
@@ -1514,7 +1515,8 @@ static WINAPI HRESULT tt_SHGetFolderLocation(HWND hwndOwner, int nFolder, HANDLE
     HRESULT hr = sgfp(hwndOwner, nFolder, hToken, 0, buf);
     if (hr < 0 || !buf[0]) return hr < 0 ? hr : E_INVALIDARG;
     *ppidl = tt_shell::pidl_dup(tt_shell::pidl_for_path(buf, 1));
-    return *ppidl ? S_OK : E_OUTOFMEMORY;
+    if (*ppidl) { tt_set_last_error(0); return S_OK; }
+    return E_OUTOFMEMORY;
 }
 
 static WINAPI void *tt_SHCloneSpecialIDList(HWND hwndOwner, int csidl, BOOL fCreate)
@@ -1564,8 +1566,19 @@ static WINAPI HRESULT tt_SHGetKnownFolderIDList(const GUID *rfid, DWORD dwFlags,
     auto fn = TT_BUILTIN_FN("shell32", SHGetKnownFolderPath, HRESULT, const GUID *, DWORD, HANDLE, WCHAR **);
     if (!fn) return E_FAIL;
     WCHAR *path = nullptr;
-    HRESULT hr = fn(rfid, dwFlags, hToken, &path);
-    if (hr < 0 || !path) return hr < 0 ? hr : E_FAIL;
+    /* Check folder GUID before hToken: unknown GUID returns ERROR_FILE_NOT_FOUND even with bad token */
+    HRESULT hr = fn(rfid, dwFlags, nullptr, &path);
+    if (hr == (HRESULT)0x80070002u) return hr;
+    if (path) { sh_free_mem(path); path = nullptr; }
+    if (hToken) {
+        hr = fn(rfid, dwFlags, hToken, &path);
+        if (hr < 0 || !path) return hr < 0 ? hr : E_FAIL;
+    } else if (hr < 0) {
+        return hr;
+    } else {
+        hr = fn(rfid, dwFlags, nullptr, &path);
+        if (hr < 0 || !path) return hr < 0 ? hr : E_FAIL;
+    }
     *ppidl = tt_shell::pidl_dup(tt_shell::pidl_for_path(path, 1));
     sh_free_mem(path);
     return *ppidl ? S_OK : E_OUTOFMEMORY;
@@ -1579,6 +1592,7 @@ static WINAPI HRESULT tt_SHGetSpecialFolderLocation(HWND hwnd, int csidl, void *
 
 static WINAPI BOOL tt_ILIsEqual(const void *a, const void *b)
 {
+    if (a == b) { if (!a) tt_set_last_error(0); return TRUE; }
     if (!safe_pidl_size(a) || !safe_pidl_size(b)) return FALSE;
     const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
     for (;;) {
@@ -2050,8 +2064,10 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
 {
     if (!ppsiItemArray || !tt_shell::can_write(ppsiItemArray, sizeof(*ppsiItemArray))) return E_POINTER;
     *ppsiItemArray = nullptr;
+    if (!cidl || !rgpidl) return E_INVALIDARG;
+    if (cidl > (1u << 20)) return E_OUTOFMEMORY;
     size_t arr_bytes = 0;
-    if (!cidl || !rgpidl || !tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(rgpidl, arr_bytes)) return E_INVALIDARG;
+    if (!tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(rgpidl, arr_bytes)) return E_INVALIDARG;
     if (!rgpidl[0]) return E_OUTOFMEMORY;
     std::vector<IShellItem_s32 *> items;
     items.reserve(cidl);
@@ -2196,6 +2212,7 @@ static WINAPI HRESULT tt_SHCreateStdEnumFmtEtc(DWORD cfmt, const FORMATETC_s32 *
 {
     if (!ppenumFormatEtc || !tt_shell::can_write(ppenumFormatEtc, sizeof(*ppenumFormatEtc))) return E_POINTER;
     *ppenumFormatEtc = nullptr;
+    if (cfmt > (1u << 20)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return E_OUTOFMEMORY; }
     if (cfmt > 0) {
         size_t bytes = 0;
         if (!afmt || !tt::checked_mul((size_t)cfmt, sizeof(FORMATETC_s32), &bytes) || !tt_shell::can_read(afmt, bytes))

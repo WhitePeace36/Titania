@@ -644,7 +644,9 @@ static WINAPI int tt_RealDriveType(int iDrive, BOOL fOKToHitNet)
 
 static WINAPI int tt_IsNetDrive(int iDrive)
 {
-    return tt_DriveType(iDrive) == 4 /* DRIVE_REMOTE */ ? 1 : 0;
+    if (tt_DriveType(iDrive) == 4 /* DRIVE_REMOTE */) return 1;
+    if (iDrive >= 0 && iDrive < 26) tt_set_last_error(2250 /* ERROR_NOT_CONNECTED */);
+    return 0;
 }
 
 static WINAPI BOOL tt_IsLFNDriveW(const WCHAR *pszPath)
@@ -793,9 +795,9 @@ static WINAPI int tt_PathCleanupSpec(const WCHAR *pszDir, WCHAR *pszSpec)
 
 static WINAPI void tt_PathGetShortPath(WCHAR *pszLongPath)
 {
-    if (!pszLongPath) return;
+    if (!pszLongPath) { tt_set_last_error(ERROR_INVALID_PARAMETER); return; }
     wstr src;
-    if (!safe_read_w(pszLongPath, src, 260) || src.empty()) return;
+    if (!safe_read_w(pszLongPath, src, 260) || src.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return; }
     auto fn = TT_BUILTIN_FN("kernel32", GetShortPathNameW, DWORD, const WCHAR *, WCHAR *, DWORD);
     if (!fn) return;
     WCHAR out[260] = { 0 };
@@ -806,7 +808,7 @@ static WINAPI void tt_PathGetShortPath(WCHAR *pszLongPath)
 
 static WINAPI BOOL tt_PathIsExe(const WCHAR *szfile)
 {
-    if (!szfile) return FALSE;
+    if (!szfile) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     wstr s;
     if (!safe_read_w(szfile, s)) return FALSE;
     return (ends_with_ci(s, (const WCHAR *)u".exe") || ends_with_ci(s, (const WCHAR *)u".com") ||
@@ -1218,12 +1220,12 @@ static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemp
     /* Skip leading spaces */
     size_t pos = 0;
     while (pos < expanded.size() && (expanded[pos] == u' ' || expanded[pos] == u'\t')) pos++;
-    if (pos >= expanded.size()) return (HRESULT)0x80070002;
+    if (pos >= expanded.size()) { tt_set_last_error(18 /* ERROR_NO_MORE_FILES */); return (HRESULT)0x800401F5u; /* CO_E_APPNOTFOUND */ }
 
     wstr app, params;
     if (expanded[pos] == u'"') {
         size_t close = expanded.find(u'"', pos + 1);
-        if (close == wstr::npos) return (HRESULT)0x80070002;
+        if (close == wstr::npos) { tt_set_last_error(18 /* ERROR_NO_MORE_FILES */); return (HRESULT)0x800401F5u; }
         app = expanded.substr(pos + 1, close - pos - 1);
         size_t pstart = close + 1;
         while (pstart < expanded.size() && (expanded[pstart] == u' ' || expanded[pstart] == u'\t')) pstart++;
@@ -1239,7 +1241,7 @@ static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemp
             params = expanded.substr(pstart);
         }
     }
-    if (app.empty()) return (HRESULT)0x80070002;
+    if (app.empty()) { tt_set_last_error(18 /* ERROR_NO_MORE_FILES */); return (HRESULT)0x800401F5u; }
 
     /* Resolve via SearchPathW if not already an absolute existing path */
     if (!file_exists_w(app)) {

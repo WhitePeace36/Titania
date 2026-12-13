@@ -599,7 +599,7 @@ static WINAPI HRESULT tt_ScriptItemize(const WCHAR *s, int n, int max, const SCR
 static WINAPI HRESULT tt_ScriptLayout(int runs, const BYTE *levels, int *v2l, int *l2v)
 {
     if (!levels || (!v2l && !l2v) || runs < 0 || runs > (1 << 20)) return E_INVALIDARG;
-    if (!runs) return S_OK;
+    if (!runs) { tt_set_last_error(0); return S_OK; }
     if (!tt_mem_readable(levels, (size_t)runs)) return E_INVALIDARG;
     if (v2l && !tt_mem_writable(v2l, (size_t)runs * sizeof(int))) return E_INVALIDARG;
     if (l2v && !tt_mem_writable(l2v, (size_t)runs * sizeof(int))) return E_INVALIDARG;
@@ -620,6 +620,7 @@ static WINAPI HRESULT tt_ScriptLayout(int runs, const BYTE *levels, int *v2l, in
         if (v2l) v2l[i] = order[i];
         if (l2v) l2v[order[i]] = i;
     }
+    tt_set_last_error(0);
     return S_OK;
 }
 
@@ -635,6 +636,7 @@ static WINAPI HRESULT tt_ScriptGetProperties(const SCRIPT_PROPERTIES_ ***props, 
 static WINAPI HRESULT tt_ScriptIsComplex(const WCHAR *s, int n, DWORD flags)
 {
     if (!s || n < 0) return E_INVALIDARG;
+    tt_set_last_error(0);
     for (int i = 0; i < n; i++) {
         WCHAR c = s[i];
         if ((flags & 2 /* SIC_ASCIIDIGIT */) && c >= '0' && c <= '9') return S_OK;
@@ -665,13 +667,14 @@ static WINAPI HRESULT tt_ScriptRecordDigitSubstitution(DWORD lcid, SCRIPT_DIGITS
     DWORD value = 1;
     if (!gli || !gli(lcid, 0x1014 /* LOCALE_IDIGITSUBSTITUTION */, buf, 8)) {
         /* locales without the value: digits as they are */
-        if (!gli || !gli(lcid, 0x2 /* LOCALE_SLANGUAGE */, buf, 8)) return E_INVALIDARG;
+        if (!gli || !gli(lcid, 0x2 /* LOCALE_SLANGUAGE */, buf, 8)) { tt_set_last_error(0); return E_INVALIDARG; }
     } else value = buf[0] >= '0' && buf[0] <= '2' ? buf[0] - '0' : 1;
     WORD lang = (WORD)(lcid & 0x3FF);
     sds->NationalDigitLanguage = lang;
     sds->TraditionalDigitLanguage = lang;
     sds->DigitSubstitute = value == 0 ? 0 /* CONTEXT */ : value == 2 ? 2 /* NATIONAL */ : 1 /* NONE */;
     sds->dwReserved = 0;
+    tt_set_last_error(0);
     return S_OK;
 }
 static WINAPI HRESULT tt_ScriptApplyDigitSubstitution(const SCRIPT_DIGITSUBSTITUTE_ *sds, SCRIPT_CONTROL_ *ctl, SCRIPT_STATE_ *st)
@@ -681,10 +684,10 @@ static WINAPI HRESULT tt_ScriptApplyDigitSubstitution(const SCRIPT_DIGITSUBSTITU
     if (!sds) { if (tt_ScriptRecordDigitSubstitution(0x400, &def) != S_OK) return E_INVALIDARG; sds = &def; }
     ctl->uDefaultLanguage = sds->NationalDigitLanguage;
     switch (sds->DigitSubstitute) {
-    case 0: ctl->fContextDigits = 1; st->fDigitSubstitute = 1; return S_OK;
-    case 1: ctl->fContextDigits = 0; st->fDigitSubstitute = 0; return S_OK;
-    case 2: ctl->fContextDigits = 0; st->fDigitSubstitute = 1; return S_OK;
-    case 3: ctl->uDefaultLanguage = sds->TraditionalDigitLanguage; ctl->fContextDigits = 0; st->fDigitSubstitute = 1; return S_OK;
+    case 0: ctl->fContextDigits = 1; st->fDigitSubstitute = 1; tt_set_last_error(0); return S_OK;
+    case 1: ctl->fContextDigits = 0; st->fDigitSubstitute = 0; tt_set_last_error(0); return S_OK;
+    case 2: ctl->fContextDigits = 0; st->fDigitSubstitute = 1; tt_set_last_error(0); return S_OK;
+    case 3: ctl->uDefaultLanguage = sds->TraditionalDigitLanguage; ctl->fContextDigits = 0; st->fDigitSubstitute = 1; tt_set_last_error(0); return S_OK;
     default: return E_INVALIDARG;
     }
 }
@@ -1060,7 +1063,7 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
     if (*psc) {
         tt::ScopedLock l(caches_lock);
         auto it = std::find(caches.begin(), caches.end(), (usp_cache *)*psc);
-        if (it == caches.end() || (*it)->refs <= 0) return E_INVALIDARG;
+        if (it == caches.end() || (*it)->refs <= 0) { tt_set_last_error(0); return E_FAIL_; }
         *out = *it;
         return S_OK;
     }
@@ -1069,7 +1072,7 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
     LOGFONT_RAW lf = {};
     TEXTMETRICW_ tm = {};
     HANDLE font = gdi.GetCurrentObject ? gdi.GetCurrentObject(hdc, 6 /* OBJ_FONT */) : nullptr;
-    if (!font || !gdi.GetObjectW(font, sizeof lf.b, lf.b) || !gdi.GetTextMetricsW(hdc, &tm)) return E_INVALIDARG;
+    if (!font || !gdi.GetObjectW(font, sizeof lf.b, lf.b) || !gdi.GetTextMetricsW(hdc, &tm)) { tt_set_last_error(0); return E_FAIL_; }
     DWORD font_id = 0;
     if (gdi.GetFontData && gdi.GetFontData(hdc, TAG('h','e','a','d'), 8, &font_id, 4) != 4) font_id = 0;
     auto same = [&](const usp_cache *c) {
@@ -1467,9 +1470,10 @@ static WINAPI HRESULT tt_ScriptShapeOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
                                              TEXTRANGE_PROPERTIES_ **range_props, int nranges, const WCHAR *chars, int n, int max, WORD *logclust,
                                              SCRIPT_CHARPROP_ *char_props, WORD *out, SCRIPT_GLYPHPROP_ *glyph_props, int *count)
 {
-    if (!psc || !psa || !chars || n <= 0 || max < 0 || !out || !char_props || !glyph_props || !count || nranges < 0) return E_INVALIDARG;
+    if (!psc) return E_INVALIDARG;
+    if (!psa || !chars || n <= 0 || max < 0 || !out || !char_props || !glyph_props || !count || nranges < 0) { tt_set_last_error(0); return E_INVALIDARG; }
     if (!logclust) { usp_cache *c; HRESULT hr = get_cache(hdc, psc, &c); return hr != S_OK ? hr : E_FAIL_; }
-    if (nranges && (!range_chars || !range_props)) return E_INVALIDARG;
+    if (nranges && (!range_chars || !range_props)) { tt_set_last_error(0); return E_INVALIDARG; }
     std::vector<range_features> ranges;
     for (int i = 0, at = 0; i < nranges; i++) {
         int len = range_chars[i];
@@ -1500,7 +1504,8 @@ static WINAPI HRESULT tt_ScriptPlaceOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
                                              SCRIPT_CHARPROP_ *char_props, int nchars, const WORD *glyphs, const SCRIPT_GLYPHPROP_ *glyph_props,
                                              int n, int *adv, GOFFSET_ *off, ABC_ *abc)
 {
-    if (!psc || !psa || !glyph_props || !adv || !off || n < 0 || (n && !glyphs)) return E_INVALIDARG;
+    if (!psc) return E_INVALIDARG;
+    if (!psa || !glyph_props || !adv || !off || n < 0 || (n && !glyphs)) { tt_set_last_error(0); return E_INVALIDARG; }
     return place(hdc, psc, glyphs, n, &glyph_props[0].sva, sizeof *glyph_props, psa, adv, off, abc);
 }
 
@@ -1649,7 +1654,9 @@ void char_edges(const std::vector<cluster> &cl, int nch, bool rtl, bool caret, s
 static WINAPI HRESULT tt_ScriptCPtoX(int cp, BOOL trailing, int nch, int ngl, const WORD *lc, const SCRIPT_VISATTR_ *va, const int *adv,
                                      const SCRIPT_ANALYSIS_ *psa, int *x)
 {
-    if (!lc || !adv || !psa || !x || nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
+    if (!lc || !adv || !psa || !x) return E_INVALIDARG;
+    tt_set_last_error(0);
+    if (nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
     if (!tt_mem_readable(psa, sizeof(*psa)) || !tt_mem_writable(x, sizeof(*x)) ||
         !tt_mem_readable(lc, (size_t)nch * sizeof(WORD)) ||
         (ngl && !tt_mem_readable(adv, (size_t)ngl * sizeof(int))))
@@ -1669,7 +1676,9 @@ static WINAPI HRESULT tt_ScriptCPtoX(int cp, BOOL trailing, int nch, int ngl, co
 static WINAPI HRESULT tt_ScriptXtoCP(int x, int nch, int ngl, const WORD *lc, const SCRIPT_VISATTR_ *va, const int *adv, const SCRIPT_ANALYSIS_ *psa,
                                      int *cp, int *trailing)
 {
-    if (!lc || !adv || !psa || !cp || !trailing || nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
+    if (!lc || !adv || !psa || !cp || !trailing) return E_INVALIDARG;
+    tt_set_last_error(0);
+    if (nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
     if (!tt_mem_readable(psa, sizeof(*psa)) || !tt_mem_writable(cp, sizeof(*cp)) || !tt_mem_writable(trailing, sizeof(*trailing)) ||
         !tt_mem_readable(lc, (size_t)nch * sizeof(WORD)) ||
         (ngl && !tt_mem_readable(adv, (size_t)ngl * sizeof(int))))
@@ -1770,7 +1779,7 @@ static WINAPI HRESULT tt_ScriptJustify(const SCRIPT_VISATTR_ *va, const int *adv
     int sum = 0;
     for (int i = 0; i < n; i++) { justify[i] = adv[i]; sum += adv[i]; }
     int extra = dx - sum;
-    if (!extra) return S_OK;
+    if (!extra) { tt_set_last_error(0); return S_OK; }
     std::vector<int> slots;
     for (int i = 0; i < n; i++) if (va[i].uJustification == SCRIPT_JUSTIFY_BLANK || va[i].uJustification == SCRIPT_JUSTIFY_ARABIC_BLANK) slots.push_back(i);
     if (slots.empty())
@@ -1783,6 +1792,7 @@ static WINAPI HRESULT tt_ScriptJustify(const SCRIPT_VISATTR_ *va, const int *adv
         justify[slots[j]] += add;
         extra -= add;
     }
+    tt_set_last_error(0);
     return S_OK;
 }
 
@@ -1846,6 +1856,7 @@ static WINAPI HRESULT tt_ScriptBreak(const WCHAR *chars, int n, const SCRIPT_ANA
             if (b > 0 && b < n && !la[b].fWhiteSpace && ubrk_getRuleStatus(li) < UBRK_LINE_HARD) la[b].fSoftBreak = 1;
     /* control characters and a lone second half of a pair are not caret stops in complex runs */
     for (int i = 0; i < n; i++) if (is_low(chars[i]) && i > 0 && is_high(chars[i - 1])) la[i].fCharStop = 0;
+    tt_set_last_error(0);
     return S_OK;
 }
 
@@ -2010,7 +2021,15 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
                                              SCRIPT_CONTROL_ *ctl, SCRIPT_STATE_ *st, const int *dx, SCRIPT_TABDEF_ *tabs, const BYTE *in_class,
                                              void **pssa)
 {
-    if (!str || n <= 0 || n > (1 << 20) || !pssa || !tt_mem_writable(pssa, sizeof(*pssa))) return E_INVALIDARG;
+    if (!str || !pssa) return E_INVALIDARG;
+    if (n <= 0 || n > (1 << 20) || !tt_mem_writable(pssa, sizeof(*pssa))) { tt_set_last_error(0); return E_INVALIDARG; }
+    if (charset != -1) {
+        pthread_once(&gdi_once, gdi_load);
+        if (charset < -1 || charset > 255 || !hdc || !gdi.GetCurrentObject || !gdi.GetCurrentObject(hdc, 6 /* OBJ_FONT */)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return E_INVALIDARG;
+        }
+    }
     size_t elem = (charset != -1) ? 1u : sizeof(WCHAR);
     size_t need = (flags & SSA_PASSWORD) ? elem : (size_t)n * elem;
     if (!tt_mem_readable(str, need)) return E_INVALIDARG;
@@ -2260,7 +2279,8 @@ static WINAPI HRESULT tt_ScriptStringValidate(void *ssa)
 static WINAPI HRESULT tt_ScriptStringOut(void *ssa, int x, int y, UINT opts, const RECT *rc, int min_sel, int max_sel, BOOL disabled)
 {
     ssa_data *d = (ssa_data *)ssa;
-    if (!d || !(d->flags & SSA_GLYPHS)) return E_INVALIDARG;
+    if (!d) return E_INVALIDARG;
+    if (!(d->flags & SSA_GLYPHS)) { tt_set_last_error(0); return E_INVALIDARG; }
     opts &= 4 /* ETO_CLIPPED */ | 2 /* ETO_OPAQUE */;
     HDC hdc = d->hdc;
     for (int v : d->visual) {
@@ -2308,7 +2328,7 @@ static WINAPI HRESULT tt_ScriptStringOut(void *ssa, int x, int y, UINT opts, con
 static pthread_mutex_t g_usp_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_usp_allocs;
 
-static WINAPI BOOL tt_LpkPresent(void) { return TRUE; }
+static WINAPI BOOL tt_LpkPresent(void) { return FALSE; }
 static WINAPI HRESULT tt_UspAllocCache(int size, void **ptr)
 {
     if (!ptr || !tt_mem_writable(ptr, sizeof(*ptr))) return (HRESULT)0x80070057; /* E_INVALIDARG */

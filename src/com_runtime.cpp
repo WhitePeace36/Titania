@@ -1222,14 +1222,16 @@ static WINAPI HRESULT tt_RegisterActiveObject(tt::IUnknown *obj, const GUID *cls
 static WINAPI HRESULT tt_RevokeActiveObject(DWORD reg, void *reserved)
 {
     (void)reserved;
+    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     return rot_revoke(reg);
 }
 static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::IUnknown **out)
 {
     (void)reserved;
-    if (!out) return E_INVALIDARG;
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     *out = nullptr;
-    if (!clsid) return E_INVALIDARG;
+    if (!clsid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     WCHAR *n = active_name(*clsid);
     HRESULT hr = rot_get(nullptr, n, out);
     tt_heap_free(n);

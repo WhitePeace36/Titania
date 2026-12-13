@@ -820,6 +820,6 @@ TT_EXPORTS("shlwapi", shlwapi,
     TT_X(SHLoadIndirectString), TT_X(SHAutoComplete),
     TT_X(SHCreateMemStream), TT_X(SHOpenRegStream2W), TT_X(SHOpenRegStream2A), TT_X(SHOpenRegStreamW), TT_X(SHOpenRegStreamA))
 /* shell32 #85 */
-TT_EXPORTS("shell32", shell32_regstream, { "OpenRegStream", (void *)tt_SHOpenRegStreamA })
+TT_EXPORTS("shell32", shell32_regstream, { "OpenRegStream", (void *)tt_SHOpenRegStream2A })
 /* user32 the wsprintf family */
 TT_EXPORTS("user32", user32_wsprintf, TT_X(wsprintfW), TT_X(wsprintfA), TT_X(wvsprintfW), TT_X(wvsprintfA))

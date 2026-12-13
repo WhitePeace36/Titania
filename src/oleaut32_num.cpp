@@ -285,11 +285,11 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
     } else if (ndate == 2) {
         have_date = true; y = now_st.wYear;
         if (ord == 1) { d = dn[0]; m = dn[1]; } else { m = dn[0]; d = dn[1]; }
-    } else if (ndate == 1) return DISP_E_TYPEMISMATCH;
+    } else if (ndate == 1) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
     /* day and month the other way round when only that is a date ("15/6/2024" in en-US is June 15, Windows 26100) */
     if (have_date && !month_name && m > 12 && d >= 1 && d <= 12) std::swap(m, d);
-    if (!have_date && !have_time) return DISP_E_TYPEMISMATCH;
-    if (have_date && (m < 1 || m > 12 || d < 1 || y < 100 || y > 9999 || d > (int64_t)month_days((long)y, (unsigned)m))) return DISP_E_TYPEMISMATCH;
+    if (!have_date && !have_time) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
+    if (have_date && (m < 1 || m > 12 || d < 1 || y < 100 || y > 9999 || d > (int64_t)month_days((long)y, (unsigned)m))) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
     double days = have_date && !(flags & 1) ? (double)(days_from_civil((long)y, (unsigned)m, (unsigned)d) - days_from_civil(1899, 12, 30)) : 0;
     double frac = (flags & 2) ? 0 : (hh * 3600.0 + mi * 60.0 + ss) / 86400.0;
     *out = days >= 0 ? days + frac : days - frac;
@@ -322,6 +322,7 @@ static WINAPI HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *o
 HRESULT tt_ole_num_from_str(const WCHAR *s, LCID lcid, ULONG flags, VARTYPE vt, VARIANT *out);
 static WINAPI HRESULT tt_VarDecFromStr(const WCHAR *s, LCID lcid, ULONG flags, DECIMAL_ *out)
 {
+    if (!s) return DISP_E_TYPEMISMATCH;
     if (!out) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = tt_ole_num_from_str(s, lcid, flags, VT_DECIMAL, &v);
@@ -330,6 +331,7 @@ static WINAPI HRESULT tt_VarDecFromStr(const WCHAR *s, LCID lcid, ULONG flags, D
 }
 static WINAPI HRESULT tt_VarCyFromStr(const WCHAR *s, LCID lcid, ULONG flags, CY_ *out)
 {
+    if (!s) return DISP_E_TYPEMISMATCH;
     if (!out) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = tt_ole_num_from_str(s, lcid, flags, VT_CY, &v);
@@ -346,7 +348,7 @@ static WINAPI HRESULT tt_VarBstrFromDec(const DECIMAL_ *x, LCID lcid, ULONG flag
 }
 static WINAPI HRESULT tt_VarBstrFromCy(CY_ c, LCID lcid, ULONG flags, BSTR *out)
 {
-    (void)flags;
+    if (flags & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!out) return E_INVALIDARG;
     *out = to_bstr(to_text(from_cy(c.int64), lcid));
     return *out ? S_OK : E_OUTOFMEMORY;

@@ -13,9 +13,30 @@
  * faulted), 0 when it did not fail there */
 static __thread DWORD load_init_status;
 DWORD tt_loader_init_status(void) { return load_init_status; }
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
+static void ldr_set_last_err(DWORD err)
+{
+    NTSTATUS st = 0;
+    switch (err) {
+    case ERROR_MOD_NOT_FOUND:               st = (NTSTATUS)0xC0000135; break; /* STATUS_DLL_NOT_FOUND */
+    case ERROR_PROC_NOT_FOUND:              st = (NTSTATUS)0xC0000139; break; /* STATUS_ENTRYPOINT_NOT_FOUND */
+    case 182 /* ERROR_INVALID_ORDINAL */:   st = (NTSTATUS)0xC0000138; break; /* STATUS_ORDINAL_NOT_FOUND */
+    case 193 /* ERROR_BAD_EXE_FORMAT */:    st = (NTSTATUS)0xC000012F; break; /* STATUS_INVALID_IMAGE_NOT_MZ */
+    case 1114 /* ERROR_DLL_INIT_FAILED */:  st = (NTSTATUS)0xC0000142; break; /* STATUS_DLL_INIT_FAILED */
+    case 577 /* ERROR_INVALID_IMAGE_HASH */:st = (NTSTATUS)0xC0000428; break; /* STATUS_INVALID_IMAGE_HASH */
+    case ERROR_INVALID_PARAMETER:           st = (NTSTATUS)0xC000000D; break; /* STATUS_INVALID_PARAMETER */
+    case ERROR_FILE_NOT_FOUND:              st = (NTSTATUS)0xC0000034; break; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    case ERROR_PATH_NOT_FOUND:              st = (NTSTATUS)0xC000003A; break; /* STATUS_OBJECT_PATH_NOT_FOUND */
+    case ERROR_ACCESS_DENIED:               st = (NTSTATUS)0xC0000022; break; /* STATUS_ACCESS_DENIED */
+    case ERROR_NOT_ENOUGH_MEMORY:           st = (NTSTATUS)0xC0000017; break; /* STATUS_NO_MEMORY */
+    default: break;
+    }
+    if (st) tt_set_last_nt_error(st);
+    else tt_set_last_error(err);
+}
 static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0)
 {
-    if (!name || !*name) { free(dir); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     DWORD err = 0;
     load_init_status = 0;
     const char *prev_dir = load_dir;
@@ -24,7 +45,7 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
     tt_module *m = tt_load_library(name, &err);
     load_dir = prev_dir; load_flags = prev_flags;
     free(dir);
-    if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); tt_set_last_error(err); return NULL; }
+    if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); ldr_set_last_err(err); return NULL; }
     pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
@@ -33,7 +54,7 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
         tt_free_library((HMODULE)m->base);
         pthread_mutex_unlock(&tt_loader_lock);
         load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
-        tt_set_last_error(1114 /* ERROR_DLL_INIT_FAILED */);
+        tt_set_last_nt_error((NTSTATUS)0xC0000142);
         return NULL;
     }
     pthread_mutex_unlock(&tt_loader_lock);
@@ -406,7 +427,15 @@ BOOL tt_free_library(HMODULE h)
     pthread_mutex_unlock(&tt_loader_lock);
     return TRUE;
 }
-static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h) { DWORD e = tt_get_last_error(); BOOL ok = tt_free_library(h); tt_set_last_error(e); return ok ? 0 : (NTSTATUS)0xC0000135 /* STATUS_DLL_NOT_FOUND */; }
+static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h)
+{
+    DWORD e = tt_get_last_error();
+    NTSTATUS lsv = tt_thread_has_teb() ? TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) : 0;
+    BOOL ok = tt_free_library(h);
+    tt_set_last_error(e);
+    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = lsv;
+    return ok ? 0 : (NTSTATUS)0xC0000135 /* STATUS_DLL_NOT_FOUND */;
+}
 /* a tagged handle that is no datafile: ERROR_BAD_EXE_FORMAT (Windows finds no image header there) */
 static WINAPI BOOL tt_FreeLibrary(HMODULE h)
 {
@@ -780,11 +809,17 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
 }
 
 /* GetProcAddress's error for a name or ordinal not found: ordinal 0 (a NULL name) ERROR_INVALID_PARAMETER, another
- * ordinal ERROR_INVALID_ORDINAL, a name ERROR_PROC_NOT_FOUND (Windows 26100 oracle p10.ldr.gpa.ord*) */
-static DWORD gpa_not_found(LPCSTR name)
+ * ordinal ERROR_INVALID_ORDINAL, a name ERROR_PROC_NOT_FOUND (Windows 26100 oracle p10.ldr.gpa.ord*, p16.lsv.ldr.*) */
+static NTSTATUS gpa_not_found_nt(LPCSTR name)
 {
     uintptr_t v = (uintptr_t)name;
-    return v >> 16 ? ERROR_PROC_NOT_FOUND : v ? 182 /* ERROR_INVALID_ORDINAL */ : ERROR_INVALID_PARAMETER;
+    return v >> 16 ? (NTSTATUS)0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */
+                   : v ? (NTSTATUS)0xC0000138 /* STATUS_ORDINAL_NOT_FOUND */
+                       : (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */;
+}
+static WINAPI __attribute__((noinline, cold)) void gpa_set_not_found(LPCSTR name)
+{
+    tt_set_last_nt_error(gpa_not_found_nt(name));
 }
 static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
 {
@@ -807,7 +842,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     if (!found) {
         bool valid_pe = false;
         FARPROC mp = manual_pe_get_proc_address(h, name, &valid_pe);
-        if (!valid_pe) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return NULL; }   /* no module there (Windows: STATUS_DLL_NOT_FOUND) */
+        if (!valid_pe) { tt_set_last_nt_error((NTSTATUS)0xC0000135); return NULL; }   /* no module there (Windows: STATUS_DLL_NOT_FOUND) */
         if (!mp) {
             if (__builtin_expect(tt_debug, 0)) {
                 if (by_name) {
@@ -828,7 +863,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
                     TT_TRACE("GetProcAddress(%p, #%u) -> NULL\n", (void *)h, (unsigned)(uintptr_t)name);
                 }
             }
-            tt_set_last_error(gpa_not_found(name));
+            tt_set_last_nt_error(gpa_not_found_nt(name));
         }
         return mp;
     }
@@ -860,7 +895,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     } else {
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
-        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return NULL; }
+        if (!m) { tt_set_last_nt_error((NTSTATUS)0xC0000135); return NULL; }
         memcpy(mod_name, m->name, sizeof mod_name);
         p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     }
@@ -868,7 +903,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         const char *null_h = h ? "" : "NULL = ";   /* a NULL handle is the main module: say which the program passed */
         if (by_name) TT_TRACE("GetProcAddress(%s%s, %s) -> NULL\n", null_h, mod_name, name);
         else TT_TRACE("GetProcAddress(%s%s, #%u) -> NULL\n", null_h, mod_name, (unsigned)(uintptr_t)name);
-        tt_set_last_error(gpa_not_found(name));
+        tt_set_last_nt_error(gpa_not_found_nt(name));
     }
     return p;
 }
@@ -1000,7 +1035,7 @@ static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
 {
     if (wine_name_denied(h, caller, ctx)) {
         TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name, caller);
-        tt_set_last_error(ERROR_PROC_NOT_FOUND);
+        tt_set_last_nt_error((NTSTATUS)0xC0000139);
         if (__builtin_expect(tt_trace_syscalls, 0))
             trace_gpa_guest(h, name, NULL, caller);
         return NULL;
@@ -1087,7 +1122,7 @@ extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
                 }
             }
             if (p == GPA_NOTFOUND) {
-                tt_set_last_error(gpa_not_found(name));
+                gpa_set_not_found(name);
                 if (__builtin_expect(tt_trace_syscalls, 0))
                     trace_gpa_guest(h, name, NULL, __builtin_return_address(0));
                 return NULL;

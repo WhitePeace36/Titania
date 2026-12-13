@@ -345,10 +345,10 @@ struct RPC_SECURITY_QOS_ { ULONG Version, Capabilities, IdentityTracking, Impers
 
 static WINAPI LONG tt_RpcBindingInqAuthInfoExA(void *h, char **princ, ULONG *level, ULONG *svc, void **ident, ULONG *authz, ULONG qos_ver, RPC_SECURITY_QOS_ *qos)
 {
-    if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
     tt_rpc_auth_snapshot s = {};
     LONG st = tt_rpc_binding_inq_auth(h, &s);
     if (st) return st;
+    if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
     if (princ) {
         *princ = rpc_dup_a(s.princ);
         if (!*princ) return RPC_S_OUT_OF_MEMORY_;
@@ -367,10 +367,10 @@ static WINAPI LONG tt_RpcBindingInqAuthInfoExA(void *h, char **princ, ULONG *lev
 }
 static WINAPI LONG tt_RpcBindingInqAuthInfoExW(void *h, WCHAR **princ, ULONG *level, ULONG *svc, void **ident, ULONG *authz, ULONG qos_ver, RPC_SECURITY_QOS_ *qos)
 {
-    if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
     tt_rpc_auth_snapshot s = {};
     LONG st = tt_rpc_binding_inq_auth(h, &s);
     if (st) return st;
+    if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
     if (princ) {
         *princ = rpc_dup_w(s.princ);
         if (!*princ) return RPC_S_OUT_OF_MEMORY_;
@@ -404,7 +404,12 @@ static WINAPI LONG tt_RpcBindingServerFromClient(void *client, void **server)
 
 static WINAPI LONG tt_RpcCancelThreadEx(void *thread_handle, LONG timeout)
 {
-    if (!thread_handle) return RPC_S_INVALID_ARG;
+    static void *gtid_slot;
+    auto pGtid = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&gtid_slot, "kernel32", "GetThreadId");
+    if (!thread_handle || !pGtid || !pGtid(thread_handle)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return ERROR_ACCESS_DENIED;
+    }
     tt::ScopedLock l(g_rpc_ext_lock);
     g_thread_cancels[thread_handle] = { timeout, true };
     return RPC_S_OK_LOCAL;
@@ -418,11 +423,11 @@ static WINAPI LONG tt_RpcCancelThread(void *thread_handle)
 
 static WINAPI LONG tt_RpcErrorStartEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
 {
-    if (!h) return RPC_S_INVALID_ARG;
     if (t_ee_records.empty()) {
-        memset(h, 0, sizeof *h);
+        if (h && tt_mem_writable(h, sizeof *h)) memset(h, 0, sizeof *h);
         return RPC_S_ENTRY_NOT_FOUND_;
     }
+    if (!h) return RPC_S_INVALID_ARG;
     EeChain *c = new (std::nothrow) EeChain{ EE_MAGIC, 0, t_ee_records };
     if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
     {
@@ -462,7 +467,7 @@ static WINAPI LONG tt_RpcErrorGetNextRecord(RPC_ERROR_ENUM_HANDLE_ *h, BOOL copy
 }
 static WINAPI LONG tt_RpcErrorEndEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
 {
-    if (!h) return RPC_S_INVALID_ARG;
+    if (!h || !tt_mem_writable(h, sizeof *h)) return RPC_S_INVALID_ARG;
     EeChain *c = nullptr;
     if (h->Head && h->Signature == EE_MAGIC) {
         tt::ScopedLock l(g_rpc_ext_lock);
@@ -473,6 +478,7 @@ static WINAPI LONG tt_RpcErrorEndEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
             c->magic = 0;
         }
     }
+    if (!c) return RPC_S_INVALID_ARG;
     delete c;
     memset(h, 0, sizeof *h);
     return RPC_S_OK_LOCAL;
@@ -747,16 +753,22 @@ static WINAPI LONG tt_RpcServerRegisterAuthInfoW(const WCHAR *princ, ULONG authn
 }
 static WINAPI LONG tt_RpcServerUseProtseqEpExA(const char *ps, unsigned max_calls, const char *ep, void *sd, void *policy)
 {
-    (void)max_calls; (void)sd; (void)policy;
+    (void)max_calls; (void)sd;
+    if (policy && (!tt_mem_readable(policy, 12) || *(const unsigned *)policy != 12u)) return 1734 /* RPC_S_INVALID_BOUND */;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
-    return tt_rpc_use_protseq_ep(ps, ep);
+    LONG st = tt_rpc_use_protseq_ep(ps, ep);
+    if (st == 1703 /* RPC_S_PROTSEQ_NOT_SUPPORTED */) tt_set_last_error(0);
+    return st;
 }
 static WINAPI LONG tt_RpcServerUseProtseqEpExW(const WCHAR *ps, unsigned max_calls, const WCHAR *ep, void *sd, void *policy)
 {
-    (void)max_calls; (void)sd; (void)policy;
+    (void)max_calls; (void)sd;
+    if (policy && (!tt_mem_readable(policy, 12) || *(const unsigned *)policy != 12u)) return 1734 /* RPC_S_INVALID_BOUND */;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
     std::string ps_u8 = rpc_from_w(ps), ep_u8 = rpc_from_w(ep);
-    return tt_rpc_use_protseq_ep(ps_u8.c_str(), ep ? ep_u8.c_str() : nullptr);
+    LONG st = tt_rpc_use_protseq_ep(ps_u8.c_str(), ep ? ep_u8.c_str() : nullptr);
+    if (st == 1703 /* RPC_S_PROTSEQ_NOT_SUPPORTED */) tt_set_last_error(0);
+    return st;
 }
 static WINAPI void tt_RpcSsDontSerializeContext(void)
 {
@@ -898,8 +910,10 @@ static WINAPI LONG tt_I_RpcAbortAsyncCall(RPC_ASYNC_STATE_ *as, ULONG code) { re
 static WINAPI LONG tt_I_RpcAsyncSetHandle(RPC_MESSAGE_ *msg, RPC_ASYNC_STATE_ *as)
 {
     if (!msg || !as || !tt_mem_writable(msg, sizeof(*msg)) ||
-        !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG)
+        !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)))
         return RPC_S_INVALID_ARG;
+    if (tt_rpc_server_is_valid_binding(msg->Handle) != 0) return RPC_S_INVALID_BINDING;
+    if (as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ARG;
     msg->ReservedForRuntime = as;
     msg->RpcFlags |= 0x00008000u; /* RPC_BUFFER_ASYNC */
     return RPC_S_OK_LOCAL;
@@ -918,7 +932,7 @@ static WINAPI LONG tt_I_RpcBindingSetAsync(void *binding, void *blocking_fn)
 static WINAPI void *tt_I_RpcGetCurrentCallHandle(void) { return tt_rpc_current_call_handle(); }
 /* Win32 RPC errors as NT statuses (sorted; every other error is STATUS_UNSUCCESSFUL) */
 static constexpr struct { uint16_t win32; uint32_t nt; } RPC_NT[] = {
-    {0, 0}, {5, 0xC0000022}, {6, 0xC0030005}, {14, 0xC0000017}, {87, 0xC000000D}, {122, 0xC0000023}, {164, 0xC0000017},
+    {0, 0}, {1, 1}, {5, 0xC0000022}, {6, 0xC0030005}, {14, 0xC0000017}, {87, 0xC000000D}, {122, 0xC0000023}, {164, 0xC0000017},
     {998, 0xC0000005}, {1130, 0xC0000205}, {1323, 0xC000006A}, {1328, 0xC000006F}, {1330, 0xC0000071},
     {1331, 0xC0000072}, {1338, 0xC0000079}, {1700, 0xC0020001}, {1701, 0xC0020002}, {1702, 0xC0020003},
     {1703, 0xC0020004}, {1704, 0xC0020005}, {1705, 0xC0020006}, {1706, 0xC0020007}, {1707, 0xC0020008},
@@ -944,7 +958,7 @@ static constexpr struct { uint16_t win32; uint32_t nt; } RPC_NT[] = {
 static WINAPI LONG tt_I_RpcMapWin32Status(LONG status)
 {
     for (const auto &e : RPC_NT) if (e.win32 == status) return (LONG)e.nt;
-    return (LONG)0xC0000001;   /* STATUS_UNSUCCESSFUL */
+    return (LONG)0xC0000001;
 }
 static WINAPI LONG tt_I_RpcNegotiateTransferSyntax(RPC_MESSAGE_ *msg)
 {

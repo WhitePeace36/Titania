@@ -1051,3 +1051,29 @@ src/p4_satellites.cpp     ^(p4_other_460|hardening_safe_cstrnlen_481|wave_872)\b
 src/msvfw32.cpp           ^(dshow|dshow_conf_600|wave_872)\b
 src/dnsapi.cpp            ^(iphlpapi|nsi_dns|wave_859|win26100_errcodes_786|wave_872)\b
 src/odbc32.cpp            ^(p4_db_459|wave_865|wave_872)\b
+
+# Wave 869 (Matrix Part 6 error-code parity + Oracle p7 IOCP/Job xproc dup + p16 Ldr LSV)
+tests/wave_869.c          ^wave_869\b
+src/ansi_compat.cpp       ^(ansicompat|wave_869)\b
+src/com_runtime.cpp       ^(comrt|oleaut32|wave_869)\b
+src/iocp.cpp              ^(iocp|wave_869)\b
+src/loader_api.cpp        ^(ntdll|unload|dllpath|wave_850|wave_869)\b
+src/misc.cpp              ^(p3_shell32_444|shelldefaults|wave_869)\b
+src/ndr_ext.cpp           ^(rpcrt4|rpcndr|wave_853|wave_869)\b
+src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_869)\b
+src/oleaut32_ext.cpp      ^(oleaut32|p3_com_oleaut_451|typelib|wave_869)\b
+src/oleaut32_num.cpp      ^(oleaut32|p3_com_oleaut_451|wave_869)\b
+src/oleaut32_var.cpp      ^(oleaut32|p3_com_oleaut_451|wave_869)\b
+src/rpc_rt.cpp            ^(rpcrt4|rpcndr|p3_com_450|wave_844|wave_869)\b
+src/rpcproxy.cpp          ^(rpcrt4|marshal|wave_869)\b
+src/rpcrt4.cpp            ^(rpcrt4|p3_com_450|wave_869)\b
+src/rpcrt4_ext.cpp        ^(rpcrt4|p3_com_450|wave_869)\b
+src/rtl.cpp               ^(rtl|ntdll|wave_850|wave_869)\b
+src/shell32_fs.cpp        ^(p3_shell32_444|shfileop|shelldefaults|wave_869)\b
+src/shell32_pidl.cpp      ^(p3_shell32_444|shellns_590|shelllink|wave_869)\b
+src/shell32_ui.cpp        ^(p3_shell32_444|shelllink|filedlg|wave_869)\b
+src/shfileinfo.cpp        ^(p3_shell32_444|shelllink|wave_869)\b
+src/shlwapi.cpp           ^(shlwapi|wave_869)\b
+src/spawn.cpp             ^(process|iocp|wave_869)\b
+src/usp10.cpp             ^(usp10|wave_869)\b
+src/winspool_ext.cpp      ^(printing|p3_ui_print_449|wave_869)\b

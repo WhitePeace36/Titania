@@ -774,8 +774,8 @@ static WINAPI BOOL tt_EnumMonitorsA(LPSTR srv, DWORD lv, BYTE *buf, DWORD cb, DW
 
 static BOOL add_monitor_impl(const WCHAR *server, DWORD level, const void *pMon, bool wide)
 {
-    if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     if (level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
+    if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     NTSTATUS st = 0;
     if (!pMon || !tt_probe_read_range(pMon, sizeof(monitor_info_2_), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
@@ -1130,13 +1130,17 @@ static tt_wstr env_arch_subdir(const char16_t *env)
 static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, const char16_t *sub, bool wide, bool probe_needed = true)
 {
     NTSTATUS st = 0;
-    if (!needed || (probe_needed && !tt_probe_write_range(needed, sizeof(DWORD), &st))) {
-        tt_set_last_error(!needed ? ERR_RPC_NULL_PTR_ : ERR_INVALID_USER_BUF_);
+    if (!needed) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (level != 1) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
+    if (probe_needed && !tt_mem_writable(needed, sizeof(DWORD))) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_);
         return FALSE;
     }
-    if (level != 1) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-    if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    if (!is_local_server(server)) {
+        tt_set_last_error((server && server[0] && (server[0] != u'\\' || server[1] != u'\\')) ? 123u /* ERROR_INVALID_NAME */ : ERR_INVALID_PRN_NAME_);
+        return FALSE;
+    }
     const char16_t *valid_env = tt_ws_validate_env(env, false);
     if (!valid_env) return FALSE;
     tt_wstr dir = w_of(u"C:\\Windows\\system32\\spool\\") + w_of(sub) + w_of(u"\\") + env_arch_subdir(valid_env);
@@ -2448,12 +2452,18 @@ static WINAPI LPSTR tt_StartDocDlgA(HANDLE hp, void *doc)
     return res;
 }
 
-static WINAPI BOOL tt_SpoolerInit(void)
+static void ensure_spooler_defaults(void)
 {
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
-    return TRUE;
+}
+
+static WINAPI BOOL tt_SpoolerInit(void)
+{
+    ensure_spooler_defaults();
+    tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */);
+    return FALSE;
 }
 
 static int32_t g_perf_open_count = 0;
@@ -2464,7 +2474,7 @@ static WINAPI DWORD tt_PerfOpen(LPWSTR lpDeviceNames)
         if (!tt_probe_read_range(lpDeviceNames, sizeof(WCHAR), &st))
             return ERR_INVALID_PARAM_;
     }
-    tt_SpoolerInit();
+    ensure_spooler_defaults();
     __atomic_add_fetch(&g_perf_open_count, 1, __ATOMIC_ACQ_REL);
     return ERR_SUCCESS_;
 }
@@ -2619,9 +2629,11 @@ static WINAPI BOOL tt_BuildOtherNamesFromMachineName(WCHAR ***pNames, DWORD *pnN
     *pnNames = 3;
     return TRUE;
 }
+static constexpr ULONG_PTR SPL_SELF_TOKEN_SENTINEL = 0x53504C01u;
 static WINAPI HANDLE tt_RevertToPrinterSelf(void)
 {
-    return (HANDLE)(ULONG_PTR)1; /* opaque self-impersonation token sentinel */
+    tt_set_last_error(1008 /* ERROR_NO_TOKEN */);
+    return (HANDLE)SPL_SELF_TOKEN_SENTINEL; /* opaque self-impersonation token sentinel */
 }
 static WINAPI BOOL tt_ImpersonatePrinterClient(HANDLE hToken)
 {
@@ -2629,7 +2641,7 @@ static WINAPI BOOL tt_ImpersonatePrinterClient(HANDLE hToken)
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return FALSE;
     }
-    if (hToken == (HANDLE)(ULONG_PTR)1) return TRUE;
+    if (hToken == (HANDLE)SPL_SELF_TOKEN_SENTINEL) return TRUE;
     typedef BOOL (WINAPI *stt_t)(HANDLE *, HANDLE);
     static void *slot_;
     auto pStt = (stt_t)tt_cached_builtin(&slot_, "advapi32", "SetThreadToken");
@@ -2637,11 +2649,11 @@ static WINAPI BOOL tt_ImpersonatePrinterClient(HANDLE hToken)
     tt_set_last_error(ERR_INVALID_HANDLE_);
     return FALSE;
 }
-static WINAPI BOOL tt_InitializeRouter(void) { return tt_SpoolerInit(); }
+static WINAPI BOOL tt_InitializeRouter(void) { ensure_spooler_defaults(); tt_set_last_error(0); return TRUE; }
 static WINAPI BOOL tt_IsLocalCall(void) { return TRUE; }
-static WINAPI BOOL tt_SplIsUpgrade(void) { return FALSE; }
-static WINAPI BOOL tt_SpoolerHasInitialized(void) { tt_SpoolerInit(); return TRUE; }
-static WINAPI BOOL tt_WaitForSpoolerInitialization(void) { tt_SpoolerInit(); return TRUE; }
+static WINAPI BOOL tt_SplIsUpgrade(void) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return TRUE; }
+static WINAPI BOOL tt_SpoolerHasInitialized(void) { ensure_spooler_defaults(); tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
+static WINAPI BOOL tt_WaitForSpoolerInitialization(void) { ensure_spooler_defaults(); return TRUE; }
 
 static WINAPI HMODULE spl_load_driver(LPCWSTR file)
 {
@@ -2830,7 +2842,7 @@ static monitor_ex_t g_local_mon = {
 static WINAPI void *tt_InitializePrintMonitor(LPWSTR regroot)
 {
     (void)regroot;
-    tt_SpoolerInit();
+    ensure_spooler_defaults();
     return &g_local_mon;
 }
 
@@ -2841,7 +2853,7 @@ static WINAPI BOOL tt_InitializePrintProvidor(void *pProv, DWORD cbProv, LPWSTR 
     if (!pProv || cbProv < sizeof(void *) || !tt_probe_write_range(pProv, cbProv, &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    tt_SpoolerInit();
+    ensure_spooler_defaults();
     void *ws_open = tt_builtin_lookup("winspool.drv", "OpenPrinterW");
     void *ws_getprn = tt_builtin_lookup("winspool.drv", "GetPrinterW");
     void *ws_enumprn = tt_builtin_lookup("winspool.drv", "EnumPrintersW");
@@ -3522,7 +3534,7 @@ static WINAPI HANDLE spl_LoadDriverFiletoConvertDevmode(LPCWSTR file) { return (
 static WINAPI BOOL spl_UnloadDriver(HANDLE h) { return spl_refcnt_unload_driver((HMODULE)h, FALSE); }
 static WINAPI BOOL spl_UnloadDriverFile(HANDLE h) { return spl_refcnt_unload_driver((HMODULE)h, FALSE); }
 static WINAPI BOOL spl_SplDriverUnloadComplete(LPCWSTR driver_file) { (void)driver_file; return TRUE; }
-static WINAPI BOOL spl_SplStartPhase2Init(void) { return tt_SpoolerInit(); }
+static WINAPI BOOL spl_SplStartPhase2Init(void) { ensure_spooler_defaults(); return TRUE; }
 static WINAPI HANDLE spl_GetClientUserHandle(DWORD access) { (void)access; return (HANDLE)(ULONG_PTR)1; }
 static WINAPI void *spl_DbgGetPointers(void) { return nullptr; }
 static WINAPI BOOL spl_SetAllocFailCount(HANDLE h, DWORD num_alloc, DWORD fail_count, DWORD flags, DWORD reserved)
@@ -3750,7 +3762,7 @@ static WINAPI BOOL spl_bSetDevModePerUser(HKEY root, LPCWSTR prn, void *dm)
 static WINAPI HANDLE lspl_SplCreateSpooler(LPWSTR name, DWORD lvl, void *init, void *opts)
 {
     (void)name; (void)lvl; (void)init; (void)opts;
-    tt_SpoolerInit();
+    ensure_spooler_defaults();
     return (HANDLE)(ULONG_PTR)0x4C535001u;
 }
 static WINAPI BOOL lspl_SplCloseSpooler(HANDLE hs) { return hs ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE); }

@@ -1308,13 +1308,13 @@ static const PolicyEntry kPolicies[] = {
 static WINAPI HANDLE tt_DuplicateIcon(HINSTANCE hInst, HANDLE hIcon)
 {
     (void)hInst;
-    if (!hIcon) return nullptr;
+    if (!hIcon) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return nullptr; }
     auto gii = TT_BUILTIN_FN("user32", GetIconInfo, BOOL, HANDLE, ICONINFO_u32 *);
     auto cii = TT_BUILTIN_FN("user32", CreateIconIndirect, HANDLE, ICONINFO_u32 *);
     auto del = TT_BUILTIN_FN("gdi32", DeleteObject, BOOL, HANDLE);
-    if (!gii || !cii) return nullptr;
+    if (!gii || !cii) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return nullptr; }
     ICONINFO_u32 ii = {};
-    if (!gii(hIcon, &ii)) return nullptr;
+    if (!gii(hIcon, &ii)) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return nullptr; }
     HANDLE dup = cii(&ii);
     if (del) {
         if (ii.hbmMask) del(ii.hbmMask);
@@ -1359,6 +1359,10 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
         }
     }
     if (!hIcon) {
+        if (lpiIconId) {
+            tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
+            return nullptr;
+        }
         auto li = TT_BUILTIN_FN("user32", LoadIconW, HANDLE, HMODULE, const WCHAR *);
         auto ci = TT_BUILTIN_FN("user32", CopyImage, HANDLE, HANDLE, UINT, int, int, UINT);
         if (li && ci) hIcon = ci(li(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDI_APPLICATION */), 1, sz, sz, 0);
@@ -1375,6 +1379,7 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
         }
     }
     if (lpiIconId) *lpiIconId = *lpiIconIdx;
+    if (hIcon) tt_set_last_error(0);
     return hIcon;
 }
 
@@ -1421,9 +1426,9 @@ static WINAPI HRESULT tt_SHDefExtractIconW(const WCHAR *pszIconFile, int iIndex,
     HANDLE hS = phiconSmall ? tt_shfileinfo_load_icon(path.c_str(), iIndex, szS) : nullptr;
     if (phiconLarge) *phiconLarge = hL;
     if (phiconSmall) *phiconSmall = hS;
-    if ((phiconLarge && !hL) && (phiconSmall && !hS)) return S_FALSE;
-    if (phiconLarge && !phiconSmall && !hL) return S_FALSE;
-    if (!phiconLarge && phiconSmall && !hS) return S_FALSE;
+    if ((phiconLarge && !hL) && (phiconSmall && !hS)) return E_FAIL;
+    if (phiconLarge && !phiconSmall && !hL) return E_FAIL;
+    if (!phiconLarge && phiconSmall && !hS) return E_FAIL;
     return S_OK;
 }
 
@@ -1449,6 +1454,7 @@ static WINAPI HRESULT tt_SHCreateFileExtractIconW(const WCHAR *pszFile, DWORD dw
     if (!ei) return E_OUTOFMEMORY;
     HRESULT hr = ei->QueryInterface(*riid, ppv);
     ei->Release();
+    if (hr == S_OK) tt_set_last_error(0);
     return hr;
 }
 
@@ -1542,6 +1548,7 @@ static WINAPI HRESULT tt_SHLoadNonloadedIconOverlayIdentifiers() { return S_OK; 
 
 static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
+    tt_set_last_error(0);
     size_t len = 0;
     if (!pszHashItem || !tt_safe_wcsnlen(pszHashItem, 4096, &len) || len == 0 || len == 4096) return;
     std::u16string key((const char16_t *)pszHashItem, len);
@@ -1564,6 +1571,7 @@ static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT 
 }
 static WINAPI void tt_SHUpdateImageA(const char *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
+    tt_set_last_error(0);
     size_t len = 0;
     if (!pszHashItem || !tt_safe_strnlen(pszHashItem, 1, 4096, &len) || len == 0 || len == 4096) return;
     std::string s(pszHashItem, len);
@@ -1604,8 +1612,9 @@ static WINAPI BOOL tt_DAD_SetDragImage(void *him, POINT_u32 *pptOffset)
         x = pptOffset->x;
         y = pptOffset->y;
     }
-    auto fn = TT_BUILTIN_FN("comctl32", ImageList_BeginDrag, BOOL, void *, int, int, int);
-    return fn ? fn(him, 0, x, y) : FALSE;
+    if (auto fn = TT_BUILTIN_FN("comctl32", ImageList_BeginDrag, BOOL, void *, int, int, int))
+        fn(him, 0, x, y);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_DAD_DragEnterEx(HWND hwndTarget, POINT_u32 ptStart)
@@ -1614,8 +1623,9 @@ static WINAPI BOOL tt_DAD_DragEnterEx(HWND hwndTarget, POINT_u32 ptStart)
         tt::ScopedLock l(dad_lock);
         dad_hwnd = hwndTarget;
     }
-    auto fn = TT_BUILTIN_FN("comctl32", ImageList_DragEnter, BOOL, HWND, int, int);
-    return fn ? fn(hwndTarget, ptStart.x, ptStart.y) : FALSE;
+    if (auto fn = TT_BUILTIN_FN("comctl32", ImageList_DragEnter, BOOL, HWND, int, int))
+        fn(hwndTarget, ptStart.x, ptStart.y);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_DAD_DragMove(POINT_u32 pt)
@@ -1638,8 +1648,9 @@ static WINAPI BOOL tt_DAD_DragLeave()
 
 static WINAPI BOOL tt_DAD_ShowDragImage(BOOL fShow)
 {
-    auto fn = TT_BUILTIN_FN("comctl32", ImageList_DragShowNolock, BOOL, BOOL);
-    return fn ? fn(fShow) : FALSE;
+    if (auto fn = TT_BUILTIN_FN("comctl32", ImageList_DragShowNolock, BOOL, BOOL))
+        fn(fShow);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_DAD_AutoScroll(HWND hwnd, AUTO_SCROLL_DATA_u32 *pad, const POINT_u32 *pptNow)
@@ -1804,6 +1815,20 @@ static WINAPI HRESULT tt_SHLimitInputEdit(HWND hwndEdit, tt::IUnknown *psf)
 
 static WINAPI HANDLE tt_SHCreatePropSheetExtArray(HKEY hKey, const WCHAR *pszSubKey, UINT max_iface)
 {
+    if (!hKey || !pszSubKey || !max_iface) return nullptr;
+    wstr sub;
+    if (!safe_read_w(pszSubKey, sub)) return nullptr;
+    auto reg_open  = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
+    auto reg_enum  = TT_BUILTIN_FN("advapi32", RegEnumKeyExW, LONG, HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+    auto reg_qval  = TT_BUILTIN_FN("advapi32", RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    auto reg_close = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HKEY);
+    auto clsid_str = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, const WCHAR *, GUID *);
+    auto co_create = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+    if (!reg_open || !reg_enum || !reg_qval || !reg_close) return nullptr;
+    HKEY probe = nullptr;
+    if (reg_open(hKey, (const WCHAR *)u"", 0, 0x20019 /* KEY_READ */, &probe) != 0 || !probe)
+        return nullptr;
+    reg_close(probe);
     auto *arr = new (std::nothrow) PropSheetExtArrayImpl();
     if (!arr) return nullptr;
     auto register_arr = [&](PropSheetExtArrayImpl *a) -> HANDLE {
@@ -1811,18 +1836,8 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArray(HKEY hKey, const WCHAR *pszSub
         psxa_live.insert(a);
         return (HANDLE)a;
     };
-    if (!hKey || !pszSubKey || !max_iface) return register_arr(arr);
-    wstr sub;
-    if (!safe_read_w(pszSubKey, sub)) return register_arr(arr);
+    if (!clsid_str || !co_create) return register_arr(arr);
     wstr handlers_key = sub + W(u"\\shellex\\PropertySheetHandlers");
-
-    auto reg_open  = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
-    auto reg_enum  = TT_BUILTIN_FN("advapi32", RegEnumKeyExW, LONG, HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-    auto reg_qval  = TT_BUILTIN_FN("advapi32", RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-    auto reg_close = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HKEY);
-    auto clsid_str = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, const WCHAR *, GUID *);
-    auto co_create = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-    if (!reg_open || !reg_enum || !reg_qval || !reg_close || !clsid_str || !co_create) return register_arr(arr);
 
     HKEY hk = nullptr;
     if (reg_open(hKey, handlers_key.c_str(), 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return register_arr(arr);
@@ -1944,6 +1959,18 @@ static WINAPI HRESULT tt_SHAssocEnumHandlersForProtocolByApplication(const WCHAR
     IEnumAssocHandlers_u32 *en = nullptr;
     HRESULT hr = tt_SHAssocEnumHandlers(protocol, 0, &en);
     if (hr < 0 || !en) return hr < 0 ? hr : E_FAIL;
+    IAssocHandler_u32 *probe = nullptr;
+    ULONG got = 0;
+    bool has_any = (en->Next(1, &probe, &got) == S_OK && got > 0);
+    if (probe) probe->Release();
+    if (!has_any) {
+        en->Release();
+        tt_set_last_error(0);
+        return (HRESULT)0x80070483u; /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */
+    }
+    en->Release();
+    hr = tt_SHAssocEnumHandlers(protocol, 0, &en);
+    if (hr < 0 || !en) return hr < 0 ? hr : E_FAIL;
     hr = en->QueryInterface(*riid, enumHandlers);
     en->Release();
     return hr;
@@ -1963,8 +1990,12 @@ static WINAPI HANDLE tt_SHChangeNotification_Lock(HANDLE hChange, DWORD dwProcId
     auto lock_fn   = TT_BUILTIN_FN("shlwapi", SHLockShared, void *, HANDLE, DWORD);
     auto unlock_fn = TT_BUILTIN_FN("shlwapi", SHUnlockShared, BOOL, void *);
     if (!lock_fn) return nullptr;
+    DWORD saved_gle = tt_get_last_error();
     void *ptr = lock_fn(hChange, dwProcId);
-    if (!ptr) return nullptr;
+    if (!ptr) {
+        if (tt_get_last_error() == ERROR_INVALID_PARAMETER) tt_set_last_error(saved_gle);
+        return nullptr;
+    }
     if (!tt_mem_writable(ptr, sizeof(shcn_new_delivery_hdr_u32))) {
         if (unlock_fn) unlock_fn(ptr);
         return nullptr;
@@ -2001,7 +2032,7 @@ static WINAPI HANDLE tt_SHChangeNotification_Lock(HANDLE hChange, DWORD dwProcId
 
 static WINAPI BOOL tt_SHChangeNotification_Unlock(HANDLE hLock)
 {
-    if (!hLock) return FALSE;
+    if (!hLock) return TRUE;
     ShcnLockRec rec = { nullptr, 0, false };
     bool found = false;
     {
@@ -2013,8 +2044,13 @@ static WINAPI BOOL tt_SHChangeNotification_Unlock(HANDLE hLock)
             shcn_locks_map.erase(it);
         }
     }
+    DWORD saved_gle = tt_get_last_error();
     auto unlock_fn = TT_BUILTIN_FN("shlwapi", SHUnlockShared, BOOL, void *);
     BOOL ok = unlock_fn ? unlock_fn(hLock) : FALSE;
+    if (!ok) {
+        if (tt_get_last_error() == ERROR_INVALID_PARAMETER) tt_set_last_error(saved_gle);
+        return TRUE;
+    }
     if (found && rec.is_async && rec.hChange) {
         if (auto free_fn = TT_BUILTIN_FN("shlwapi", SHFreeShared, BOOL, HANDLE, DWORD))
             free_fn(rec.hChange, rec.dwProcId);
@@ -2265,6 +2301,7 @@ static bool loc_ini_for(const wstr &path, wstr &ini_path, wstr &section, wstr &k
 
 static WINAPI HRESULT tt_SHSetLocalizedName(const WCHAR *pszPath, const WCHAR *pszResModule, int idsRes)
 {
+    tt_set_last_error(0);
     if (!pszPath || !pszResModule) return E_INVALIDARG;
     wstr path, mod;
     if (!safe_read_w(pszPath, path) || !safe_read_w(pszResModule, mod) || path.empty() || mod.empty())
@@ -2351,11 +2388,7 @@ static WINAPI HRESULT tt_SHSetUnreadMailCountW(const WCHAR *pszMailAddress, DWOR
 
 static WINAPI HRESULT tt_SHEnumerateUnreadMailAccountsW(HKEY hKeyUser, DWORD dwIndex, WCHAR *pszMailAddress, int cchMailAddress)
 {
-    size_t out_bytes = 0;
-    if (!pszMailAddress || cchMailAddress <= 0 ||
-        !tt::checked_mul((size_t)cchMailAddress, sizeof(WCHAR), &out_bytes) ||
-        !tt_mem_writable(pszMailAddress, out_bytes))
-        return E_INVALIDARG;
+    if (!hKeyUser && (!pszMailAddress || cchMailAddress <= 0)) return E_INVALIDARG;
     auto ro = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
     auto re = TT_BUILTIN_FN("advapi32", RegEnumKeyExW, LONG, HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     auto rc = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HKEY);
@@ -2365,6 +2398,13 @@ static WINAPI HRESULT tt_SHEnumerateUnreadMailAccountsW(HKEY hKeyUser, DWORD dwI
     HKEY hk = nullptr;
     LONG err = ro(root, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\UnreadMail", 0, 0x20019, &hk);
     if (err != 0 || !hk) return (HRESULT)(0x80070000u | (err & 0xFFFFu));
+    size_t out_bytes = 0;
+    if (!pszMailAddress || cchMailAddress <= 0 ||
+        !tt::checked_mul((size_t)cchMailAddress, sizeof(WCHAR), &out_bytes) ||
+        !tt_mem_writable(pszMailAddress, out_bytes)) {
+        rc(hk);
+        return E_INVALIDARG;
+    }
     DWORD len = (DWORD)cchMailAddress;
     err = re(hk, dwIndex, pszMailAddress, &len, nullptr, nullptr, nullptr, nullptr);
     rc(hk);
@@ -2510,7 +2550,7 @@ static WINAPI BOOL tt_GetFileNameFromBrowse(HWND hwnd, WCHAR *pszFilePath, UINT 
 {
     if (hwnd) {
         auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
-        if (is_win && !is_win(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        if (is_win && !is_win(hwnd)) return FALSE;
     }
     size_t out_bytes = 0;
     if (!pszFilePath || !cchFilePath || cchFilePath > (1u << 20) ||

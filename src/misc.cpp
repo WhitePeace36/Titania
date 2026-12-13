@@ -159,11 +159,12 @@ static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, L
     (void)h; char p[MAX_PATH * 4];   /* UTF-8: up to MAX_PATH characters (review F12: cut at 260 bytes) */
     if (!path) return E_INVALIDARG;  /* review F12: wrote through NULL */
     *path = 0;
-    if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
+    if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
     if (!folder_path(csidl, p, sizeof p, f & 1)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     tt_utf8_to_utf16(p, -1, path, MAX_PATH);
     path[MAX_PATH - 1] = 0;
+    tt_set_last_error(0);
     return S_OK;
 }
 static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, LPSTR path)
@@ -171,21 +172,21 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
     (void)h; char p[MAX_PATH * 4];
     if (!path) return E_INVALIDARG;
     *path = 0;
-    if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
+    if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
     if (!folder_path(csidl, p, sizeof p, f & 1)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     tt::UA a(p);   /* the ANSI code page */
     snprintf(path, MAX_PATH, "%s", a.c_str());
+    tt_set_last_error(0);
     return S_OK;
 }
 static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, DWORD f, LPCWSTR subdir, LPWSTR path)
 {
     (void)h;
-    if (path) {
-        if (!tt_mem_writable(path, MAX_PATH * sizeof(WCHAR))) return E_INVALIDARG;
-        *path = 0;
-    }
-    if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
+    if (!path) return E_INVALIDARG;
+    if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
+    if (!tt_mem_writable(path, MAX_PATH * sizeof(WCHAR))) return E_INVALIDARG;
+    *path = 0;
     char base[MAX_PATH * 4];
     if (!folder_path(csidl, base, sizeof base, f & 1)) return E_INVALIDARG;
 
@@ -239,6 +240,7 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
     if (unix_p && stat(unix_p, &st) == 0) {
         free(unix_p);
         if (!S_ISDIR(st.st_mode)) return (LONG)0x8007010Bu; /* HRESULT_FROM_WIN32(ERROR_DIRECTORY) */
+        tt_set_last_error(0);
         return S_OK;
     }
     if (!(csidl & 0x8000 /* CSIDL_FLAG_CREATE */)) {
@@ -284,8 +286,18 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirA(HWND h, int csidl, HANDLE tok, D
     }
     return hr;
 }
-static WINAPI BOOL tt_SHGetSpecialFolderPathW(HWND h, LPWSTR p, int csidl, BOOL c) { return tt_SHGetFolderPathW(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK; }
-static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c) { return tt_SHGetFolderPathA(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK; }
+static WINAPI BOOL tt_SHGetSpecialFolderPathW(HWND h, LPWSTR p, int csidl, BOOL c)
+{
+    BOOL ok = tt_SHGetFolderPathW(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK;
+    if (!ok) tt_set_last_error(0);
+    return ok;
+}
+static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c)
+{
+    BOOL ok = tt_SHGetFolderPathA(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK;
+    if (!ok) tt_set_last_error(0);
+    return ok;
+}
 static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
 static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, LPWSTR *out)
 {
@@ -293,7 +305,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     *out = NULL;
     if (!id) return E_INVALIDARG;
     if ((f & 0x200u /* KF_FLAG_NOT_PARENT_RELATIVE */) && !(f & 0x400u /* KF_FLAG_DEFAULT_PATH */)) return E_INVALIDARG;
-    if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
+    if (!valid_shell_tok(tok)) { tt_set_last_error(0); return (LONG)0x80070006u; } /* E_HANDLE */
     static const struct { GUID id; int csidl; const char *path; const char *reg; bool always_create; bool x64_only; } kf[] = {
         { { 0x3EB685DB, 0x65F9, 0x4CF6, { 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D } }, 0x1A, NULL, NULL, false, false },   /* RoamingAppData */
         { { 0xF1B32785, 0x6FBA, 0x4FCF, { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 } }, 0x1C, NULL, NULL, false, false },   /* LocalAppData */
@@ -369,6 +381,9 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
 {
     (void)h; (void)sa;
     if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
+    bool qualified = ((p[0] && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/')) ||
+                      (p[0] == u'\\' && p[1] == u'\\'));
+    if (!qualified) { tt_set_last_error(0); return 1223 /* ERROR_CANCELLED */; }
     char *a = tt_w2u(p, -1);
     if (!a) { tt_set_last_error(8); return 8; }
     char *u = tt_win_to_unix(a); free(a);
@@ -379,7 +394,14 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
     free(u);
     return r == 0 ? 0 : (e == EEXIST ? 183 : 3);
 }
-static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p) { return (int)tt_SHCreateDirectoryExW(h, p, NULL); }   /* shell32 #165 */
+static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p)
+{
+    if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
+    bool qualified = ((p[0] && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/')) ||
+                      (p[0] == u'\\' && p[1] == u'\\'));
+    if (!qualified) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
+    return (int)tt_SHCreateDirectoryExW(h, p, NULL);
+}   /* shell32 #165 */
 static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa)
 {
     if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }

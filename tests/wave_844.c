@@ -109,7 +109,10 @@ static void test_rpcrt4(void)
     msg.BufferLength = 64;
     msg.BufferStart = (unsigned char *)0x1234;
     msg.BufferEnd = (unsigned char *)0x5678;
-    unsigned char *buf = NdrGetBuffer(&msg, 64, NULL);
+    RPC_BINDING_HANDLE nbh = NULL;
+    CHECK(RpcBindingFromStringBindingA((RPC_CSTR)"ncalrpc:[test_844_buf]", &nbh) == RPC_S_OK && nbh != NULL,
+          "RpcBindingFromStringBindingA for NdrGetBuffer");
+    unsigned char *buf = NdrGetBuffer(&msg, 64, nbh);
     CHECK(buf != NULL, "NdrGetBuffer returned NULL");
     CHECK(msg.BufferStart == (unsigned char *)0x1234 && msg.BufferEnd == (unsigned char *)0x5678,
           "NdrGetBuffer clobbered BufferStart/End");
@@ -118,6 +121,7 @@ static void test_rpcrt4(void)
     CHECK(msg.fBufferValid == 0 && msg.Buffer != NULL && rpc_msg.Buffer != NULL,
           "NdrFreeBuffer state: valid=%u buf=%p rpc=%p", (unsigned)msg.fBufferValid, msg.Buffer, rpc_msg.Buffer);
     NdrFreeBuffer(&msg); /* second free must be a safe no-op */
+    if (nbh) RpcBindingFree(&nbh);
 
     /* 4. I_RpcBindingInqLocalClientPID rejects non-ncalrpc bindings */
     typedef RPC_STATUS (RPC_ENTRY *pInqPid)(RPC_BINDING_HANDLE, unsigned long *);

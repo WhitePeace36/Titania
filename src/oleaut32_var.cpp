@@ -327,7 +327,7 @@ struct u192 {
     }
 };
 
-bool dec_valid(const DECIMAL_ *d) { return d && d->scale <= 28 && (d->sign & 0x7F) == 0; }
+bool dec_valid(const DECIMAL_ *d) { return d && d->scale <= 28; }
 bool dec_is_zero(const DECIMAL_ *d) { return d->Hi32 == 0 && d->Lo64 == 0; }
 bool dec_is_neg(const DECIMAL_ *d) { return (d->sign & 0x80) != 0; }
 
@@ -519,6 +519,7 @@ HRESULT disp_get_default(IDispatch *pdisp, LCID lcid, VARIANT *out)
 template <VARTYPE VT, class T>
 HRESULT var_from_disp_impl(IDispatch *pdisp, LCID lcid, ULONG flags, T *out)
 {
+    if (!pdisp) return DISP_E_TYPEMISMATCH;
     if (!out) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = disp_get_default(pdisp, lcid, &v);
@@ -586,12 +587,18 @@ HRESULT variant_resolve(const VARIANT *src, VARIANT *out, bool deref_byref = fal
 
 /* ================================================================== VarParseNumFromStr / VarNumFromParseNum */
 
+static HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig);
 static WINAPI HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig)
 {
     if (!pnumprs || !rgbDig) return E_INVALIDARG;
-    if (pnumprs->cDig <= 0) return E_INVALIDARG;
     if (!strIn) return DISP_E_TYPEMISMATCH;
-
+    if (pnumprs->cDig <= 0) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
+    HRESULT hr = parse_num_from_str_core(strIn, lcid, dwFlags, pnumprs, rgbDig);
+    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((dwFlags & ~0xC00000FFu) ? ERROR_INVALID_PARAMETER : 0);
+    return hr;
+}
+static HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig)
+{
     ULONG inFlags = pnumprs->dwInFlags;
     ULONG outFlags = 0;
     pnumprs->dwOutFlags = 0;
@@ -1573,6 +1580,7 @@ static WINAPI HRESULT tt_VarI1FromDec(const DECIMAL_ *v, signed char *o) { if (!
 static WINAPI HRESULT tt_VarI1FromDisp(IDispatch *d, LCID lcid, signed char *o) { return var_from_disp_impl<VT_I1>(d, lcid, 0, o); }
 static WINAPI HRESULT tt_VarI1FromStr(const WCHAR *s, LCID lcid, ULONG flags, signed char *o)
 {
+    if (!s) return DISP_E_TYPEMISMATCH;
     if (!o) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = parse_str_to_vt(s, lcid, flags, VTBIT_I1, &v);
@@ -1597,6 +1605,7 @@ static WINAPI HRESULT tt_VarUI1FromDec(const DECIMAL_ *v, BYTE *o) { if (!o) ret
 static WINAPI HRESULT tt_VarUI1FromDisp(IDispatch *d, LCID lcid, BYTE *o) { return var_from_disp_impl<VT_UI1>(d, lcid, 0, o); }
 static WINAPI HRESULT tt_VarUI1FromStr(const WCHAR *s, LCID lcid, ULONG flags, BYTE *o)
 {
+    if (!s) return DISP_E_TYPEMISMATCH;
     if (!o) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = parse_str_to_vt(s, lcid, flags, VTBIT_UI1, &v);
@@ -1621,6 +1630,7 @@ static WINAPI HRESULT tt_VarI2FromDec(const DECIMAL_ *v, SHORT *o) { if (!o) ret
 static WINAPI HRESULT tt_VarI2FromDisp(IDispatch *d, LCID lcid, SHORT *o) { return var_from_disp_impl<VT_I2>(d, lcid, 0, o); }
 static WINAPI HRESULT tt_VarI2FromStr(const WCHAR *s, LCID lcid, ULONG flags, SHORT *o)
 {
+    if (!s) return DISP_E_TYPEMISMATCH;
     if (!o) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = parse_str_to_vt(s, lcid, flags, VTBIT_I2, &v);
@@ -1645,6 +1655,7 @@ static WINAPI HRESULT tt_VarUI2FromDec(const DECIMAL_ *v, USHORT *o) { if (!o) r
 static WINAPI HRESULT tt_VarUI2FromDisp(IDispatch *d, LCID lcid, USHORT *o) { return var_from_disp_impl<VT_UI2>(d, lcid, 0, o); }
 static WINAPI HRESULT tt_VarUI2FromStr(const WCHAR *s, LCID lcid, ULONG flags, USHORT *o)
 {
+    if (!s) return DISP_E_TYPEMISMATCH;
     if (!o) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = parse_str_to_vt(s, lcid, flags, VTBIT_UI2, &v);
@@ -1712,6 +1723,7 @@ static WINAPI HRESULT tt_VarUI8FromDec(const DECIMAL_ *v, ULONGLONG *o) { if (!o
 static WINAPI HRESULT tt_VarUI8FromDisp(IDispatch *d, LCID lcid, ULONGLONG *o) { return var_from_disp_impl<VT_UI8>(d, lcid, 0, o); }
 static WINAPI HRESULT tt_VarUI8FromStr(const WCHAR *s, LCID lcid, ULONG flags, ULONGLONG *o)
 {
+    if (!s) return DISP_E_TYPEMISMATCH;
     if (!o) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = parse_str_to_vt(s, lcid, flags, VTBIT_UI8, &v);
@@ -1748,6 +1760,7 @@ static WINAPI HRESULT tt_VarR4FromDec(const DECIMAL_ *v, float *o)
 static WINAPI HRESULT tt_VarR4FromDisp(IDispatch *d, LCID lcid, float *o) { return var_from_disp_impl<VT_R4>(d, lcid, 0, o); }
 static WINAPI HRESULT tt_VarR4FromStr(const WCHAR *s, LCID lcid, ULONG flags, float *o)
 {
+    if (!s) return DISP_E_TYPEMISMATCH;
     if (!o) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = parse_str_to_vt(s, lcid, flags, VTBIT_R4, &v);
@@ -1843,7 +1856,7 @@ static WINAPI HRESULT tt_VarDecFromDisp(IDispatch *d, LCID lcid, DECIMAL_ *o) { 
 /* --- VarBstrFrom* (7; I4/I8/UI4/R8/Bool in oleaut32.cpp, Date/Dec/Cy in oleaut32_num.cpp) --- */
 static WINAPI HRESULT tt_VarBstrFromI1(signed char v, LCID lcid, ULONG flags, BSTR *o)
 {
-    (void)flags;
+    if (flags & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
     char buf[16]; snprintf(buf, sizeof buf, "%d", (int)v);
     *o = bstr_from_ascii_num(buf, lcid);
@@ -1851,7 +1864,7 @@ static WINAPI HRESULT tt_VarBstrFromI1(signed char v, LCID lcid, ULONG flags, BS
 }
 static WINAPI HRESULT tt_VarBstrFromUI1(BYTE v, LCID lcid, ULONG flags, BSTR *o)
 {
-    (void)flags;
+    if (flags & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
     char buf[16]; snprintf(buf, sizeof buf, "%u", (unsigned)v);
     *o = bstr_from_ascii_num(buf, lcid);
@@ -1859,7 +1872,7 @@ static WINAPI HRESULT tt_VarBstrFromUI1(BYTE v, LCID lcid, ULONG flags, BSTR *o)
 }
 static WINAPI HRESULT tt_VarBstrFromI2(SHORT v, LCID lcid, ULONG flags, BSTR *o)
 {
-    (void)flags;
+    if (flags & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
     char buf[16]; snprintf(buf, sizeof buf, "%d", (int)v);
     *o = bstr_from_ascii_num(buf, lcid);
@@ -1867,7 +1880,7 @@ static WINAPI HRESULT tt_VarBstrFromI2(SHORT v, LCID lcid, ULONG flags, BSTR *o)
 }
 static WINAPI HRESULT tt_VarBstrFromUI2(USHORT v, LCID lcid, ULONG flags, BSTR *o)
 {
-    (void)flags;
+    if (flags & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
     char buf[16]; snprintf(buf, sizeof buf, "%u", (unsigned)v);
     *o = bstr_from_ascii_num(buf, lcid);
@@ -1875,7 +1888,7 @@ static WINAPI HRESULT tt_VarBstrFromUI2(USHORT v, LCID lcid, ULONG flags, BSTR *
 }
 static WINAPI HRESULT tt_VarBstrFromUI8(ULONGLONG v, LCID lcid, ULONG flags, BSTR *o)
 {
-    (void)flags;
+    if (flags & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!o) return E_INVALIDARG;
     char buf[32]; snprintf(buf, sizeof buf, "%llu", (unsigned long long)v);
     *o = bstr_from_ascii_num(buf, lcid);
@@ -3173,12 +3186,12 @@ static WINAPI HRESULT tt_BstrFromVector(SAFEARRAY *psa, BSTR *pbstr)
     if (!pbstr) return E_INVALIDARG;
     *pbstr = nullptr;
     if (!psa) return E_INVALIDARG;
-    if (psa->cDims != 1) return E_INVALIDARG;
-    if (psa->cbElements != 1) return E_INVALIDARG;
+    if (psa->cDims != 1) return DISP_E_TYPEMISMATCH;
+    if (psa->cbElements != 1) return DISP_E_TYPEMISMATCH;
     VARTYPE vt = VT_EMPTY;
     auto sagvt = oa_api<HRESULT (WINAPI *)(SAFEARRAY *, VARTYPE *)>("oleaut32", "SafeArrayGetVartype");
     if (sagvt && sagvt(psa, &vt) == S_OK) {
-        if (vt != VT_UI1 && vt != VT_I1) return E_INVALIDARG;
+        if (vt != VT_UI1 && vt != VT_I1) return DISP_E_TYPEMISMATCH;
     }
     ULONG count = psa->rgsabound[0].cElements;
     auto saad = oa_api<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
