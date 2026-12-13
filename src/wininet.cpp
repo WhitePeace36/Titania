@@ -1454,10 +1454,11 @@ static std::vector<WCHAR> utf8_to_w(const std::string &s)
 }
 template <class C> static BOOL put_string(const std::string &s, void *buf, DWORD *len)
 {
-    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if constexpr (sizeof(C) == 1) {
         size_t chars = s.size(), need = chars + 1;
         if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         char *o = (char *)buf;
         if (chars) memcpy(o, s.data(), chars);
         o[chars] = 0;
@@ -1467,6 +1468,7 @@ template <class C> static BOOL put_string(const std::string &s, void *buf, DWORD
         std::vector<WCHAR> w = utf8_to_w(s);
         size_t chars = w.size(), need = (chars + 1) * sizeof(WCHAR);
         if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WCHAR *o = (WCHAR *)buf;
         if (chars) memcpy(o, w.data(), chars * sizeof(WCHAR));
         o[chars] = 0;
@@ -1826,6 +1828,7 @@ template <class C> static BOOL query_proxy_info(inet *s, void *buf, DWORD *len)
         if (buf && *len && tt_mem_writable(buf, *len)) memset(buf, 0, *len);
         *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE;
     }
+    if (!tt_mem_writable(buf, need)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     C *str = (C *)((char *)buf + sizeof(ProxyInfo));
     ProxyInfo pi = { pw.empty() ? 1u /* INTERNET_OPEN_TYPE_DIRECT */ : 3u /* INTERNET_OPEN_TYPE_PROXY */, nullptr, nullptr };
     if (!pw.empty()) { memcpy(str, pw.data(), pw.size() * sizeof(C)); pi.proxy = str; str += pw.size(); }

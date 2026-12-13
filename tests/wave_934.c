@@ -139,6 +139,30 @@ static void test_winhttp_options(void)
     SetLastError(0x55AA);
     CHECK(!pSOpt(s, 121, NULL, 0) && GetLastError() == 87);
 
+    /* Unwritable output buffer, unmapped PROXY_INFO fields, oversized WCHAR len, 0x1002/0x1003, 166..209, WS opts */
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    CHECK(ro != NULL);
+    if (ro) {
+        len = 64; SetLastError(0x55AA);
+        CHECK(!pQOpt(s, 41, ro, &len) && GetLastError() == 87);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
+    struct { DWORD access; WCHAR *proxy; WCHAR *bypass; } bad_pi = { 3, (WCHAR *)(uintptr_t)0x1000u, NULL };
+    SetLastError(0x55AA);
+    CHECK(!pSOpt(s, 38, &bad_pi, sizeof bad_pi) && GetLastError() == 87);
+    SetLastError(0x55AA);
+    CHECK(!pSOpt(s, 41, (void *)L"UA", 0x80000001u) && GetLastError() == 87);
+    SetLastError(0x55AA);
+    CHECK(pSOpt(s, 0x1002, (void *)L"puser", 5) && GetLastError() == 0);
+    SetLastError(0x55AA);
+    CHECK(pSOpt(s, 0x1003, (void *)L"ppass", 5) && GetLastError() == 0);
+    SetLastError(0x55AA);
+    CHECK(pSOpt(s, 180, &z, 4) && GetLastError() == 0);
+    SetLastError(0x55AA);
+    CHECK(!pSOpt(c, 122, &z, 4) && GetLastError() == 12018);
+    SetLastError(0x55AA);
+    CHECK(!pSOpt(c, 115, &z, 4) && GetLastError() == 12018);
+
     pClose(c);
     pClose(s);
 }
@@ -224,6 +248,17 @@ static void test_wininet_options(void)
     CHECK(!pQOpt(NULL, 70, buf, &len) && GetLastError() == 50 && len == 0);
     len = 4; SetLastError(0x55AA);
     CHECK(!pQOpt(NULL, 15, buf, &len) && GetLastError() == 120 && len == 0);
+
+    /* Unwritable output buffer on PROXY (38) and USER_AGENT (41) */
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    CHECK(ro != NULL);
+    if (ro) {
+        len = 64; SetLastError(0x55AA);
+        CHECK(!pQOpt(NULL, 38, ro, &len) && GetLastError() == 87 && len == 0);
+        len = 64; SetLastError(0x55AA);
+        CHECK(!pQOpt(h, 41, ro, &len) && GetLastError() == 87);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
 
     pClose(h);
 }
