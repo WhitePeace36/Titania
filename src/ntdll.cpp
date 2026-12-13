@@ -6109,11 +6109,16 @@ TT_EXPORTS("ntdll", ntdll_procparams,
 struct gp_notify_entry { HANDLE ev; bool machine; };
 static pthread_mutex_t gp_notify_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<gp_notify_entry> gp_notify_list;
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static WINAPI BOOL tt_RegisterGPNotification(HANDLE ev, BOOL machine)
 {
+    if (!ev) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_object *o = tt_handle_get(ev, TT_OBJ_EVENT);
     if (!o) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
         return FALSE;
     }
     tt_object_release(o);
@@ -6144,7 +6149,7 @@ static WINAPI BOOL tt_UnregisterGPNotification(HANDLE ev)
         }
     }
     pthread_mutex_unlock(&gp_notify_lock);
-    tt_set_last_error(ERROR_INVALID_HANDLE);
+    tt_set_last_nt_error((NTSTATUS)0xC0000034u /* STATUS_OBJECT_NAME_NOT_FOUND */);
     return FALSE;
 }
 static WINAPI BOOL tt_RefreshPolicy(BOOL machine) { (void)machine; return TRUE; }

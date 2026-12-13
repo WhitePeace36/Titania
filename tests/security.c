@@ -4186,7 +4186,7 @@ static void test_imagehlp_integrity(void)
         SetLastError(0);
         CHECK(!fnDigest(NULL, 0, ih_digest_cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0);
-        CHECK(!fnTouch(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!fnTouch(NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
 
         /* Empty file */
         CHECK(ih_write_file(bad_path, "", 0));

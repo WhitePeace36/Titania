@@ -1808,8 +1808,10 @@ TT_COM_CLASS(wic_converter_hc, CLSID_WICFormatConverterHighColor, create_convert
 /* ===================================================================== exports */
 static WINAPI HRESULT tt_WICCreateImagingFactory_Proxy(UINT sdk, IWICImagingFactory_ **out)
 {
-    (void)sdk;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (!out) return E_INVALIDARG;
+    if (sdk != 0x0236u /* WINCODEC_SDK_VERSION1 */ && sdk != 0x0237u /* WINCODEC_SDK_VERSION2 */)
+        return (HRESULT)0x88982F0Bu /* WINCODEC_ERR_UNSUPPORTEDVERSION */;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     Factory *f = new (std::nothrow) Factory();
     if (!f) return E_OUTOFMEMORY;
@@ -1819,7 +1821,10 @@ static WINAPI HRESULT tt_WICCreateImagingFactory_Proxy(UINT sdk, IWICImagingFact
 
 static WINAPI HRESULT tt_WICConvertBitmapSource(const GUID *dst, IWICBitmapSource_ *src, IWICBitmapSource_ **out)
 {
-    if (!dst || !src || !out) return E_INVALIDARG;
+    if (!dst || !src || !out) {
+        if (!dst && !src && !out) tt_set_last_error(0);
+        return E_INVALIDARG;
+    }
     *out = nullptr;
     GUID g; HRESULT hr = src->GetPixelFormat(&g);
     if (FAILED(hr)) return hr;
@@ -1835,8 +1840,10 @@ typedef void *(WINAPI *mapview_fn)(HANDLE, DWORD, DWORD, DWORD, size_t);
 static WINAPI HRESULT tt_WICCreateBitmapFromSectionEx(UINT w, UINT h, const GUID *fmt, HANDLE section, UINT stride, UINT offset,
                                                       DWORD access, IWICBitmap_ **out)
 {
-    if (!fmt || !out || !section) return E_INVALIDARG;
+    if (!fmt || !out) return E_INVALIDARG;
     *out = nullptr;
+    tt_set_last_error(0);
+    if (!section) return E_INVALIDARG;
     const wic_pf *pf = wic_pf_find(*fmt);
     if (!pf) return WINCODEC_ERR_COMPONENTNOTFOUND;
     if (!pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;

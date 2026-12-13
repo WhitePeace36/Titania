@@ -2840,7 +2840,7 @@ static void test_topic_422_dde_and_stubs(void)
             CHECK(ev != NULL && pRegGP(ev, FALSE));
             CHECK(pUnregGP(ev));
             SetLastError(0);
-            CHECK(!pUnregGP(ev) && GetLastError() == ERROR_INVALID_HANDLE);
+            CHECK(!pUnregGP(ev) && GetLastError() == ERROR_FILE_NOT_FOUND);
             CloseHandle(ev);
         }
     }

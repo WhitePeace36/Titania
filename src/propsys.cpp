@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "com.h"
 #include "com_server.h"
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <ctype.h>
 #include <math.h>
 #include <pthread.h>
@@ -1380,7 +1381,7 @@ static WINAPI HRESULT tt_InitPropVariantFromStringVector(const WCHAR *const *str
     PV pv = {};
     write_pv(ppropvar, pv);
     if (count > 0 && !strs) return E_INVALIDARG_;
-    if (count > (SIZE_MAX / sizeof(WCHAR *))) return E_OUTOFMEMORY_;
+    if (count > (SIZE_MAX / sizeof(WCHAR *))) return HRESULT_ARITH_OVERFLOW_;
     WCHAR **elems = (WCHAR **)co_alloc((size_t)count * sizeof(WCHAR *));
     if (!elems) return E_OUTOFMEMORY_;
     if (count > 0) {
@@ -1410,7 +1411,7 @@ static WINAPI HRESULT tt_InitPropVariantFromBuffer(const void *buf, UINT cb, PRO
     write_pv(ppropvar, pv);
     if (cb > 0 && !buf) return E_INVALIDARG_;
     BYTE *copy = (BYTE *)co_alloc(cb);
-    if (!copy) return E_OUTOFMEMORY_;
+    if (!copy) { tt_set_last_nt_error((NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */); return E_OUTOFMEMORY_; }
     if (cb > 0) memcpy(copy, buf, cb);
     pv.vt = VT_VECTOR | VT_UI1;
     pv.ca.cElems = cb;
@@ -1447,6 +1448,7 @@ static WINAPI HRESULT tt_InitVariantFromGUIDAsString(const GUID *guid, void *pva
     v.vt = VT_BSTR;
     v.bstrVal = b;
     memcpy(pvar, &v, sizeof v);
+    tt_set_last_error(0);
     return S_OK;
 }
 
@@ -1457,7 +1459,7 @@ static WINAPI HRESULT tt_InitVariantFromBuffer(const void *buf, UINT cb, void *p
     memcpy(pvar, &v, sizeof v);
     if (cb > 0 && !buf) return E_INVALIDARG_;
     void *psa = sa_create_vector(VT_UI1, 0, cb);
-    if (!psa) return E_OUTOFMEMORY_;
+    if (!psa) { tt_set_last_nt_error((NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */); return E_OUTOFMEMORY_; }
     if (cb > 0) {
         void *data = nullptr;
         HRESULT hr = sa_access(psa, &data);
@@ -1469,6 +1471,7 @@ static WINAPI HRESULT tt_InitVariantFromBuffer(const void *buf, UINT cb, void *p
     v.vt = (USHORT)(VT_ARRAY | VT_UI1);
     v.byref = psa;
     memcpy(pvar, &v, sizeof v);
+    tt_set_last_error(0);
     return S_OK;
 }
 
@@ -1631,6 +1634,7 @@ static WINAPI HRESULT tt_PSGetPropertyKeyFromName(const WCHAR *name, PROPERTYKEY
     if (!name || !pkey) return E_POINTER_;
     PROPERTYKEY zero = {};
     memcpy(pkey, &zero, sizeof zero);
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     for (const auto &e : k_sys_props) {
         if (!wcsicmp_ascii((const WCHAR *)e.name, name)) {
             memcpy(pkey, &e.key, sizeof(PROPERTYKEY));
@@ -1645,6 +1649,7 @@ static WINAPI HRESULT tt_PSGetNameFromPropertyKey(const PROPERTYKEY *pkey, WCHAR
     if (!name) return E_POINTER_;
     *name = nullptr;
     if (!pkey) return E_INVALIDARG_;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     PROPERTYKEY k = read_pkey(pkey);
     for (const auto &e : k_sys_props) {
         if (e.key == k) {
@@ -1660,7 +1665,7 @@ static WINAPI HRESULT tt_PSGetNameFromPropertyKey(const PROPERTYKEY *pkey, WCHAR
 static WINAPI HRESULT tt_PSStringFromPropertyKey(const PROPERTYKEY *pkey, WCHAR *psz, UINT cch)
 {
     if (!psz) return E_POINTER_;
-    if (cch == 0) return HRESULT_INSUFFICIENT_BUFFER_;
+    if (cch <= 40 /* GUIDSTRING_MAX + 1 */) return HRESULT_INSUFFICIENT_BUFFER_;
     if (!pkey) { psz[0] = 0; return HRESULT_INSUFFICIENT_BUFFER_; }
     PROPERTYKEY k = read_pkey(pkey);
     WCHAR gw[39];
@@ -1668,7 +1673,6 @@ static WINAPI HRESULT tt_PSStringFromPropertyKey(const PROPERTYKEY *pkey, WCHAR 
     char pid_s[16];
     int pid_n = snprintf(pid_s, sizeof pid_s, "%u", (unsigned)k.pid);
     UINT total = 38 + 1 + (UINT)pid_n;   /* "{...} <pid>" */
-    if (cch <= 40 /* GUIDSTRING_MAX + 1 */) return HRESULT_INSUFFICIENT_BUFFER_;
     if (cch < total + 1) {
         memcpy(psz, gw, 38 * sizeof(WCHAR));
         psz[38] = ' ';
@@ -1740,6 +1744,7 @@ static WINAPI HRESULT tt_PropVariantToGUID(const PROPVARIANT *ppropvar, GUID *gu
     GUID g = {};
     memcpy(guid, &g, sizeof g);
     PV v = read_pv(ppropvar);
+    if (v.vt == VT_EMPTY || v.vt == VT_NULL) return S_OK;
     if (v.vt == VT_CLSID) {
         if (!v.puuid) return E_INVALIDARG_;
         memcpy(guid, v.puuid, sizeof(GUID));
@@ -2066,7 +2071,8 @@ static WINAPI ULONG tt_PropVariantToUInt32WithDefault(const PROPVARIANT *p, ULON
 {
     if (!p) return ulDefault;
     PV pv = read_pv(p);
-    if (pv.vt == VT_EMPTY || pv.vt == VT_NULL) return ulDefault;
+    if (pv.vt == VT_EMPTY) return ulDefault;
+    if (pv.vt == VT_NULL) return 0;
     typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, ULONG *);
     static const fn_t to32 = lookup_api<fn_t>("propsys", "PropVariantToUInt32");
     ULONG v = 0;
@@ -2078,7 +2084,7 @@ static WINAPI HRESULT tt_PropVariantToFileTime(const PROPVARIANT *p, DWORD flags
     (void)flags;
     if (!p || !ftOut) return E_INVALIDARG_;
     PV v = read_pv(p);
-    if (v.vt == VT_EMPTY) return E_INVALIDARG_;
+    if (v.vt == VT_EMPTY || v.vt == VT_NULL) return E_INVALIDARG_;
     uint64_t zero = 0;
     memcpy(ftOut, &zero, sizeof zero);
     if (v.vt == VT_FILETIME_) {
@@ -2102,23 +2108,31 @@ static WINAPI HRESULT tt_PropVariantToBSTR(const PROPVARIANT *ppropvar, WCHAR **
     PV v = read_pv(ppropvar);
     if (v.vt == VT_EMPTY || v.vt == VT_NULL) {
         *pbstrOut = bstr_alloc_len((const WCHAR *)u"", 0);
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY_;
+        if (!*pbstrOut) return E_OUTOFMEMORY_;
+        tt_set_last_error(0);
+        return S_OK;
     }
     if (v.vt == VT_BSTR) {
         const WCHAR *s = v.pwszVal ? v.pwszVal : (const WCHAR *)u"";
         *pbstrOut = bstr_alloc_len(s, (UINT)tt_wcslen(s));
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY_;
+        if (!*pbstrOut) return E_OUTOFMEMORY_;
+        tt_set_last_error(0);
+        return S_OK;
     }
     if (v.vt == VT_BOOL) {
         const WCHAR *s = v.boolVal ? (const WCHAR *)u"1" : (const WCHAR *)u"0";
         *pbstrOut = bstr_alloc_len(s, 1);
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY_;
+        if (!*pbstrOut) return E_OUTOFMEMORY_;
+        tt_set_last_error(0);
+        return S_OK;
     }
     bool ok = false;
     std::u16string s = pv_to_u16(v, &ok);
     if (!ok) return DISP_E_TYPEMISMATCH_;
     *pbstrOut = bstr_alloc_len((const WCHAR *)s.c_str(), (UINT)s.size());
-    return *pbstrOut ? S_OK : E_OUTOFMEMORY_;
+    if (!*pbstrOut) return E_OUTOFMEMORY_;
+    tt_set_last_error(0);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_PropVariantToUInt32Vector(const PROPVARIANT *ppropvar, ULONG *prgn, ULONG crgn, ULONG *pcElem)
@@ -2550,11 +2564,15 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
         return S_OK;
     }
     if (vt == VT_I1 || vt == VT_I2 || vt == VT_I4 || vt == VT_INT || vt == VT_I8) {
-        typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, LONGLONG *);
-        static const fn_t to64 = lookup_api<fn_t>("propsys", "PropVariantToInt64");
         LONGLONG v = 0;
-        HRESULT hr = to64(ppropvarSrc, &v);
-        if (hr < 0) return hr;
+        if (src.vt == VT_EMPTY || src.vt == VT_NULL) {
+            v = 0;
+        } else {
+            typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, LONGLONG *);
+            static const fn_t to64 = lookup_api<fn_t>("propsys", "PropVariantToInt64");
+            HRESULT hr = to64(ppropvarSrc, &v);
+            if (hr < 0) return hr;
+        }
         PV d = {}; d.vt = vt;
         if (vt == VT_I1) { if (v < -128 || v > 127) return HRESULT_ARITH_OVERFLOW_; d.cVal = (signed char)v; }
         else if (vt == VT_I2) { if (v < -32768 || v > 32767) return HRESULT_ARITH_OVERFLOW_; d.iVal = (short)v; }
@@ -2651,8 +2669,14 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
 
 static WINAPI HRESULT tt_PropVariantChangeType(PROPVARIANT *ppropvarDest, const PROPVARIANT *ppropvarSrc, int flags, USHORT vt)
 {
-    (void)flags;
     if (!ppropvarDest || !ppropvarSrc) return E_INVALIDARG_;
+    if ((flags & ~0x1F) != 0) {
+        if (ppropvarDest != ppropvarSrc) {
+            PV empty = {};
+            write_pv(ppropvarDest, empty);
+        }
+        return E_INVALIDARG_;
+    }
     PROPVARIANT tmp = {};
     HRESULT hr = pv_change_type_staged(&tmp, ppropvarSrc, vt);
     if (ppropvarDest == ppropvarSrc) {
@@ -3355,6 +3379,8 @@ static WINAPI HRESULT tt_PSGetPropertySystem(const GUID *riid, void **ppv)
     if (!ppv) return E_POINTER_;
     *ppv = nullptr;
     if (!riid) return E_INVALIDARG_;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
+    if (!tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
     if (!ps) return E_OUTOFMEMORY_;
     HRESULT hr = ps->QueryInterface(*riid, ppv);
@@ -3367,6 +3393,7 @@ static WINAPI HRESULT tt_PSGetPropertyDescription(const PROPERTYKEY *propkey, co
     if (!ppv) return E_POINTER_;
     *ppv = nullptr;
     if (!propkey || !riid) return E_INVALIDARG_;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     return make_prop_desc(find_sys_prop_by_key(read_pkey(propkey)), riid, ppv);
 }
 
@@ -3380,11 +3407,23 @@ static WINAPI HRESULT tt_PSGetPropertyDescriptionByName(const WCHAR *pszCanonica
 
 static WINAPI HRESULT tt_PSGetPropertyDescriptionListFromString(const WCHAR *pszPropList, const GUID *riid, void **ppv)
 {
+    if (!ppv) return E_POINTER_;
+    *ppv = nullptr;
+    if (!pszPropList || !riid) return E_INVALIDARG_;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     return parse_prop_desc_list(pszPropList, riid, ppv);
 }
 
-static WINAPI HRESULT tt_PSRegisterPropertySchema(const WCHAR *pszPath) { return register_schema_impl(pszPath); }
-static WINAPI HRESULT tt_PSUnregisterPropertySchema(const WCHAR *pszPath) { return unregister_schema_impl(pszPath); }
+static WINAPI HRESULT tt_PSRegisterPropertySchema(const WCHAR *pszPath)
+{
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
+    return register_schema_impl(pszPath);
+}
+static WINAPI HRESULT tt_PSUnregisterPropertySchema(const WCHAR *pszPath)
+{
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
+    return unregister_schema_impl(pszPath);
+}
 static WINAPI HRESULT tt_PSRefreshPropertySchema()
 {
     typedef HRESULT (WINAPI *cgat_t)(int *, int *);

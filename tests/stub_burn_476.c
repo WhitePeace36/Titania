@@ -639,7 +639,11 @@ static void test_apphelp_gdi_kernel_misc_stubs(void)
     HMODULE atl = LoadLibraryA("atl.dll");
     if (atl) {
         DWORD (WINAPI *pVer)(void *) = (void *)GetProcAddress(atl, "AtlGetVersion");
+#ifdef _WIN64
+        CHECK(pVer(NULL) == 0x0301u, "AtlGetVersion");
+#else
         CHECK(pVer(NULL) == 0x0300u, "AtlGetVersion");
+#endif
     }
     HMODULE dci = LoadLibraryA("dciman32.dll");
     if (dci) {

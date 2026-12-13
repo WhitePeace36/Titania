@@ -2150,38 +2150,35 @@ static WINAPI BOOL tt_EvtCancel(HANDLE object)
 
 static WINAPI HANDLE tt_EvtOpenChannelEnum(HANDLE session, DWORD flags)
 {
-    if (!validate_session(session)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
     if (flags != 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (!validate_session(session)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
     auto obj = std::make_shared<EvtObj>(EvtKind::ChannelEnum);
     obj->items = enumerate_all_channels();
     HANDLE h = alloc_handle(std::move(obj));
     if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    else tt_set_last_error(ERROR_SUCCESS);
     return h;
 }
 
 static WINAPI BOOL tt_EvtNextChannelPath(HANDLE channel_enum, DWORD buf_size, WCHAR *buf, DWORD *buf_used)
 {
-    if (!buf_used) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (!tt_mem_writable(buf_used, sizeof(DWORD))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-    if (buf_size > 0 && !buf) {
+    if (!buf_used || (buf_size > 0 && !buf)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     auto obj = get_handle(channel_enum);
     if (!obj || obj->kind != EvtKind::ChannelEnum) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf_used, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
     std::u16string cur;
@@ -2213,12 +2210,12 @@ static WINAPI BOOL tt_EvtNextChannelPath(HANDLE channel_enum, DWORD buf_size, WC
 
 static WINAPI HANDLE tt_EvtOpenChannelConfig(HANDLE session, const WCHAR *channel_path, DWORD flags)
 {
-    if (!validate_session(session)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
     if (flags != 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (!validate_session(session)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
     std::u16string path;
@@ -2524,12 +2521,12 @@ static WINAPI BOOL tt_EvtSaveChannelConfig(HANDLE channel_cfg, DWORD flags)
 
 static WINAPI HANDLE tt_EvtOpenLog(HANDLE session, const WCHAR *path, DWORD flags)
 {
-    if (!validate_session(session)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
     if (flags != EVT_OPEN_CHANNEL_PATH && flags != EVT_OPEN_FILE_PATH) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (!validate_session(session)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
     std::u16string p;
@@ -2698,10 +2695,6 @@ static WINAPI BOOL tt_EvtClearLog(HANDLE session, const WCHAR *channel_path, con
 
 static WINAPI BOOL tt_EvtExportLog(HANDLE session, const WCHAR *path, const WCHAR *query, const WCHAR *target_file, DWORD flags)
 {
-    if (!validate_session(session)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
     DWORD src_kind = flags & (EVT_EXPORT_CHANNEL_PATH | EVT_EXPORT_FILE_PATH);
     if ((flags & ~(EVT_EXPORT_CHANNEL_PATH | EVT_EXPORT_FILE_PATH | EVT_EXPORT_TOLERATE_ERRORS)) != 0 ||
         src_kind == (EVT_EXPORT_CHANNEL_PATH | EVT_EXPORT_FILE_PATH)) {
@@ -2710,6 +2703,10 @@ static WINAPI BOOL tt_EvtExportLog(HANDLE session, const WCHAR *path, const WCHA
     }
     if (path && src_kind == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!validate_session(session)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
 
@@ -2809,10 +2806,6 @@ static WINAPI BOOL tt_EvtArchiveExportedLog(HANDLE session, const WCHAR *log_fil
 
 static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR *query, DWORD flags)
 {
-    if (!validate_session(session)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
     constexpr DWORD kValidFlags = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FILE_PATH |
                                   EVT_QUERY_FORWARD | EVT_QUERY_REVERSE | EVT_QUERY_TOLERATE_ERRORS;
     DWORD src_kind = flags & (EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FILE_PATH);
@@ -2825,6 +2818,10 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
     }
     if (path && src_kind == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (!validate_session(session)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
 
@@ -2900,6 +2897,11 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    auto obj = get_handle(result_set);
+    if (!obj || (obj->kind != EvtKind::Query && obj->kind != EvtKind::Subscription)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     if (!tt_mem_writable(returned, sizeof(DWORD))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -2915,11 +2917,6 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
     }
     if (!tt_mem_writable(event_array, (size_t)event_array_size * sizeof(HANDLE))) {
         tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-    auto obj = get_handle(result_set);
-    if (!obj || (obj->kind != EvtKind::Query && obj->kind != EvtKind::Subscription)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
 
@@ -3197,6 +3194,7 @@ static WINAPI HANDLE tt_EvtCreateBookmark(const WCHAR *bookmark_xml)
     }
     HANDLE h = alloc_handle(std::move(obj));
     if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    else tt_set_last_error(ERROR_SUCCESS);
     return h;
 }
 
@@ -3233,6 +3231,10 @@ static WINAPI BOOL tt_EvtRender(HANDLE context, HANDLE fragment, DWORD flags,
                                 DWORD buf_size, void *buf, DWORD *buf_used, DWORD *prop_count)
 {
     if (!buf_used || !prop_count || (buf_size > 0 && !buf)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (flags != EVT_RENDER_BOOKMARK && flags != EVT_RENDER_EVENT_XML && flags != EVT_RENDER_EVENT_VALUES) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3311,14 +3313,14 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const 
                                      const WCHAR *query, HANDLE bookmark, void *context,
                                      evt_subscribe_cb_t callback, DWORD flags)
 {
-    if (!validate_session(session)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
     DWORD how = flags & EVT_SUB_ORIGIN_MASK;
     constexpr DWORD kValidFlags = EVT_SUB_ORIGIN_MASK | EVT_SUB_TOLERATE_ERRORS | EVT_SUB_STRICT;
     if (!how || (flags & ~kValidFlags) != 0 || (!signal_event == !callback)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (!validate_session(session)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
     if (how == EVT_SUB_AFTER_BOOKMARK) {

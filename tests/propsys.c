@@ -277,6 +277,8 @@ static void test_property_keys(void)
     PROPERTYKEY pk = { 0 };
     CHECK(PSGetPropertyKeyFromName(NULL, &pk) == E_POINTER);
     CHECK(PSGetPropertyKeyFromName(L"System.AppUserModel.ID", NULL) == E_POINTER);
+    CHECK(PSGetPropertyKeyFromName(L"System.Title", &pk) == CO_E_NOTINITIALIZED);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(PSGetPropertyKeyFromName(L"System.NoSuch.Property", &pk) == TYPE_E_ELEMENTNOTFOUND);
 
     /* Case-insensitive lookup + reverse lookup */
@@ -291,6 +293,7 @@ static void test_property_keys(void)
 
     CHECK(PSGetPropertyKeyFromName(L"System.Title", &pk) == S_OK);
     CHECK(IsEqualPropertyKey(pk, PKEY_Title));
+    CoUninitialize();
 
     /* PSStringFromPropertyKey + PSPropertyKeyFromString */
     WCHAR str[PKEYSTR_MAX];
@@ -763,6 +766,8 @@ static void test_propsys_topic408(void)
     /* PSGetPropertySystem / PSGetPropertyDescription / ByName / ListFromString / Schema */
     IPropertySystem *sys = NULL;
     CHECK(pGetPropSys(&IID_IPropertySystem, NULL) == E_POINTER);
+    CHECK(pGetPropSys(&IID_IPropertySystem, (void **)&sys) == CO_E_NOTINITIALIZED);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(pGetPropSys(&IID_IPropertySystem, (void **)&sys) == S_OK && sys);
     if (sys) {
         IPropertyDescription *pd = NULL;
@@ -842,13 +847,11 @@ static void test_propsys_topic408(void)
     }
 
     /* CoCreateInstance(CLSID_PropertySystem) */
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
     {
         IPropertySystem *sys2 = NULL;
         CHECK(CoCreateInstance(&k_CLSID_PropertySystem, NULL, CLSCTX_INPROC_SERVER, &IID_IPropertySystem, (void **)&sys2) == S_OK && sys2);
         if (sys2) IPropertySystem_Release(sys2);
     }
-    CoUninitialize();
 
     /* Schema registration APIs */
     CHECK(pRegSchema(NULL) == E_INVALIDARG);
@@ -856,6 +859,9 @@ static void test_propsys_topic408(void)
     CHECK(pRegSchema(L"C:\\test.propdesc") == S_OK);
     CHECK(pUnregSchema(NULL) == E_INVALIDARG);
     CHECK(pUnregSchema(L"C:\\test.propdesc") == S_OK);
+    CoUninitialize();
+    CHECK(pRegSchema(NULL) == CO_E_NOTINITIALIZED);
+    CHECK(pUnregSchema(NULL) == CO_E_NOTINITIALIZED);
     CHECK(pRefreshSchema() == CO_E_NOTINITIALIZED);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     CHECK(pRefreshSchema() == S_OK);

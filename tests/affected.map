@@ -1077,3 +1077,19 @@ src/shlwapi.cpp           ^(shlwapi|wave_869)\b
 src/spawn.cpp             ^(process|iocp|wave_869)\b
 src/usp10.cpp             ^(usp10|wave_869)\b
 src/winspool_ext.cpp      ^(printing|p3_ui_print_449|wave_869)\b
+# Wave 873 (Win11 26100 matrix error-code, GLE & crash parity: propsys, schannel, windowscodecs, atl, imagehlp, uiautomationcore, bluetoothapis, psapi, wevtapi, userenv + wmi ETW)
+tests/wave_873.c          ^wave_873\b
+src/propsys.cpp           ^(propsys|runtime_av_605|wave_873)\b
+src/schannel.cpp          ^(schannel|security|wave_813|wave_873)\b
+src/wic.cpp               ^(wic|wic_conf_603|p2_ui_435|wave_873)\b
+src/atl.cpp               ^(p3_kernel_sat_445|stub_burn_476|sys_net_misc_617|wave_873)\b
+src/imagehlp.cpp          ^(security|wave_873)\b
+src/uiautomation.cpp      ^(propsys|winrt_uia_616|wave_873)\b
+src/bluetooth_bth.cpp     ^(wine_impl_sec_bt_snmp_474|wave_861|wave_873)\b
+src/wevtapi.cpp           ^(eventlog|wave_873)\b
+src/etw.cpp               ^(etw|wmi|advapi32_etw_elf_537|wave_873)\b
+src/etw_int.h             ^(etw|wmi|advapi32_etw_elf_537|wave_873)\b
+src/ntdll_trace_ext.cpp   ^(ntdll|wmi|etw|wave_873)\b
+src/kernel32_ext.cpp      ^(kernelext|p3_kernel_sat_445|xproc_vm_mapped_name_511|wave_873)\b
+src/ntdll_vm.cpp          ^(vm|addrspace|kernelext|wave_873)\b
+src/ntdll.cpp             ^(ntdll|user32ext|wave_873)\b

@@ -2314,7 +2314,7 @@ static WINAPI ULONG tt_CreateTraceInstanceId(HANDLE reg, event_instance_info_ *i
     info->id = __atomic_add_fetch(&trace_instance_seq, 1, __ATOMIC_RELAXED);
     return ERROR_SUCCESS;
 }
-static WINAPI ULONG tt_TraceEventInstance(ULONG64 logger, void *hdr, void *inst, void *parent)
+ULONG tt_etw_trace_event_instance(ULONG64 logger, const void *hdr, const void *inst, const void *parent)
 {
     (void)parent;
     if (!hdr || !inst) return ERROR_INVALID_PARAMETER;
@@ -2323,6 +2323,10 @@ static WINAPI ULONG tt_TraceEventInstance(ULONG64 logger, void *hdr, void *inst,
     if (!s) return ERROR_INVALID_HANDLE;
     s->events_written++;
     return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_TraceEventInstance(ULONG64 logger, void *hdr, void *inst, void *parent)
+{
+    return tt_etw_trace_event_instance(logger, hdr, inst, parent);
 }
 
 static WINAPI ULONG tt_SetTraceCallback(const GUID *guid, void *cb)

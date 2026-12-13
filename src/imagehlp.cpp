@@ -7,6 +7,7 @@
  * symbol functions forward to dbghelp.dll via src/loader.cpp.
  */
 #include "titania.h"
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
 #include <algorithm>
 #include <cctype>
@@ -473,18 +474,21 @@ static bool acquire_file_fd(HANDLE hFile, bool need_write, tt::Ref &ref_out, int
     fd_out = -1;
     size_out = 0;
     if (!hFile || hFile == INVALID_HANDLE_VALUE) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
     ref_out = tt::handle(hFile, TT_OBJ_FILE);
     if (!ref_out) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
     if (ref_out->u.file.fd < 0 || ref_out->u.file.is_dir || ref_out->u.file.pipe ||
         ref_out->u.file.sock || ref_out->u.file.hid || ref_out->u.file.comm || ref_out->u.file.xusb) {
         ref_out = tt::Ref();
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
     DWORD acc = tt_handle_access(hFile);
@@ -821,6 +825,11 @@ static bool walk_certs_fd(int fd, const PeInfo &pe, std::vector<CertEntry> &cert
 static WINAPI BOOL tt_ImageEnumerateCertificates(HANDLE FileHandle, WORD TypeFilter,
                                                  DWORD *CertificateCount, DWORD *Indices, DWORD IndexCount)
 {
+    tt::Ref ref;
+    int fd = -1;
+    uint64_t fsize = 0;
+    if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
+
     if (!CertificateCount || !tt_mem_writable(CertificateCount, sizeof(DWORD)))
         return fail(ERROR_INVALID_PARAMETER);
     if (Indices && IndexCount > 0) {
@@ -828,11 +837,6 @@ static WINAPI BOOL tt_ImageEnumerateCertificates(HANDLE FileHandle, WORD TypeFil
         if (!tt::checked_mul<size_t>(IndexCount, sizeof(DWORD), &bytes) || !tt_mem_writable(Indices, bytes))
             return fail(ERROR_INVALID_PARAMETER);
     }
-
-    tt::Ref ref;
-    int fd = -1;
-    uint64_t fsize = 0;
-    if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
 
     PeInfo pe;
     if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
@@ -857,13 +861,13 @@ static WINAPI BOOL tt_ImageEnumerateCertificates(HANDLE FileHandle, WORD TypeFil
 static WINAPI BOOL tt_ImageGetCertificateHeader(HANDLE FileHandle, DWORD CertificateIndex,
                                                 WIN_CERTIFICATE_ *Certificateheader)
 {
-    if (!Certificateheader || !tt_mem_writable(Certificateheader, 8))
-        return fail(ERROR_INVALID_PARAMETER);
-
     tt::Ref ref;
     int fd = -1;
     uint64_t fsize = 0;
     if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
+
+    if (!Certificateheader || !tt_mem_writable(Certificateheader, 8))
+        return fail(ERROR_INVALID_PARAMETER);
 
     PeInfo pe;
     if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
@@ -882,13 +886,13 @@ static WINAPI BOOL tt_ImageGetCertificateHeader(HANDLE FileHandle, DWORD Certifi
 static WINAPI BOOL tt_ImageGetCertificateData(HANDLE FileHandle, DWORD CertificateIndex,
                                               WIN_CERTIFICATE_ *Certificate, DWORD *RequiredLength)
 {
-    if (!RequiredLength || !tt_mem_writable(RequiredLength, sizeof(DWORD)))
-        return fail(ERROR_INVALID_PARAMETER);
-
     tt::Ref ref;
     int fd = -1;
     uint64_t fsize = 0;
     if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
+
+    if (!RequiredLength || !tt_mem_writable(RequiredLength, sizeof(DWORD)))
+        return fail(ERROR_INVALID_PARAMETER);
 
     PeInfo pe;
     if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
@@ -921,6 +925,11 @@ static WINAPI BOOL tt_ImageGetCertificateData(HANDLE FileHandle, DWORD Certifica
 
 static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *Certificate, DWORD *Index)
 {
+    tt::Ref ref;
+    int fd = -1;
+    uint64_t fsize = 0;
+    if (!acquire_file_fd(FileHandle, true, ref, fd, fsize)) return FALSE;
+
     if (!Certificate || !tt_mem_readable(Certificate, 8))
         return fail(ERROR_INVALID_PARAMETER);
     if (Index && !tt_mem_writable(Index, sizeof(DWORD)))
@@ -940,11 +949,6 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
     std::vector<uint8_t> entry(padded_len, 0);
     memcpy(entry.data(), Certificate, cert_len);
     wr32(entry.data(), cert_len);
-
-    tt::Ref ref;
-    int fd = -1;
-    uint64_t fsize = 0;
-    if (!acquire_file_fd(FileHandle, true, ref, fd, fsize)) return FALSE;
 
     PeInfo pe;
     if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
@@ -1221,12 +1225,12 @@ static void collect_debug_exclusions(int fd, const PeInfo &pe, std::vector<FileR
 static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
                                            DIGEST_FUNCTION_ DigestFunction, DIGEST_HANDLE_ DigestHandle)
 {
-    if (!DigestFunction) return fail(ERROR_INVALID_PARAMETER);
-
     tt::Ref ref;
     int fd = -1;
     uint64_t fsize = 0;
     if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
+
+    if (!DigestFunction) return fail(ERROR_INVALID_PARAMETER);
 
     PeInfo pe;
     if (!parse_pe_fd(fd, fsize, pe, true))
@@ -1371,21 +1375,27 @@ static WINAPI BOOL tt_MapAndLoad(const char *ImageName, const char *DllPath,
         return fail(ERROR_INVALID_PARAMETER);
 
     std::string img_name;
-    if (!copy_guest_cstr(ImageName, img_name) || img_name.empty())
-        return fail(ERROR_INVALID_PARAMETER);
+    if (!copy_guest_cstr(ImageName, img_name) || img_name.empty()) {
+        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
+        return FALSE;
+    }
 
     std::string dll_path;
     if (DllPath) {
-        if (!copy_guest_cstr(DllPath, dll_path))
-            return fail(ERROR_INVALID_PARAMETER);
+        if (!copy_guest_cstr(DllPath, dll_path)) {
+            tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
+            return FALSE;
+        }
     }
 
     memset(LoadedImage, 0, sizeof *LoadedImage);
     LoadedImage->hFile = INVALID_HANDLE_VALUE;
 
     std::string resolved;
-    if (!resolve_image_path(img_name.c_str(), DllPath ? dll_path.c_str() : nullptr, DotDll != FALSE, resolved))
-        return fail(ERROR_FILE_NOT_FOUND);
+    if (!resolve_image_path(img_name.c_str(), DllPath ? dll_path.c_str() : nullptr, DotDll != FALSE, resolved)) {
+        tt_set_last_nt_error((NTSTATUS)0xC000000Fu /* STATUS_NO_SUCH_FILE */);
+        return FALSE;
+    }
 
     DWORD access = ReadOnly ? GENERIC_READ_ : (GENERIC_READ_ | GENERIC_WRITE_);
     DWORD share = ReadOnly ? (FILE_SHARE_READ_ | FILE_SHARE_WRITE_) : FILE_SHARE_READ_;
@@ -1496,6 +1506,8 @@ static WINAPI BOOL tt_UnMapAndLoad(LOADED_IMAGE_ *LoadedImage)
         }
         k32_UnmapViewOfFile(LoadedImage->MappedAddress);
         LoadedImage->MappedAddress = nullptr;
+    } else {
+        tt_set_last_nt_error((NTSTATUS)0xC0000019u /* STATUS_NOT_MAPPED_VIEW */);
     }
 
     if (LoadedImage->hFile && LoadedImage->hFile != INVALID_HANDLE_VALUE) {
@@ -1541,18 +1553,18 @@ static WINAPI LOADED_IMAGE_ *tt_ImageLoad(const char *DllName, const char *DllPa
 {
     std::string name_s;
     if (!copy_guest_cstr(DllName, name_s) || name_s.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
         return nullptr;
     }
     std::string path_s;
     if (DllPath && !copy_guest_cstr(DllPath, path_s)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
         return nullptr;
     }
 
     std::string resolved;
     if (!resolve_image_path(name_s.c_str(), DllPath ? path_s.c_str() : nullptr, true, resolved)) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        tt_set_last_nt_error((NTSTATUS)0xC000000Fu /* STATUS_NO_SUCH_FILE */);
         return nullptr;
     }
     std::string key = canonical_path_key(resolved);
@@ -1801,17 +1813,22 @@ static WINAPI BOOL tt_SetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
 
 static WINAPI BOOL tt_TouchFileTimes(HANDLE FileHandle, SYSTEMTIME_ *lpSystemTime)
 {
-    if (!FileHandle || FileHandle == INVALID_HANDLE_VALUE)
-        return fail(ERROR_INVALID_PARAMETER);
-
     FILETIME_ ft = {};
     if (!lpSystemTime) {
         k32_GetSystemTimeAsFileTime(&ft);
     } else {
-        if (!tt_mem_readable(lpSystemTime, sizeof(SYSTEMTIME_)))
-            return fail(ERROR_INVALID_PARAMETER);
-        if (!k32_SystemTimeToFileTime(lpSystemTime, &ft))
+        if (!tt_mem_readable(lpSystemTime, sizeof(SYSTEMTIME_))) {
+            tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
             return FALSE;
+        }
+        if (!k32_SystemTimeToFileTime(lpSystemTime, &ft)) {
+            tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
+            return FALSE;
+        }
+    }
+    if (!FileHandle || FileHandle == INVALID_HANDLE_VALUE) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
+        return FALSE;
     }
     return k32_SetFileTime(FileHandle, nullptr, nullptr, &ft);
 }
@@ -1836,13 +1853,23 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                                   const char *SymbolPath, PIMAGEHLP_STATUS_ROUTINE_ StatusRoutine)
 {
     (void)SymbolPath;
+    if (!ImageName) {
+        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
+        return FALSE;
+    }
+    if (!tt_mem_readable(ImageName, 1)) return FALSE;
     std::string img_name;
-    if (!copy_guest_cstr(ImageName, img_name) || img_name.empty())
-        return fail(ERROR_INVALID_PARAMETER);
+    if (!copy_guest_cstr(ImageName, img_name) || img_name.empty()) {
+        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
+        return FALSE;
+    }
     std::string dll_path;
     const char *dll_path_c = nullptr;
     if (DllPath) {
-        if (!copy_guest_cstr(DllPath, dll_path)) return fail(ERROR_INVALID_PARAMETER);
+        if (!copy_guest_cstr(DllPath, dll_path)) {
+            tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
+            return FALSE;
+        }
         dll_path_c = dll_path.c_str();
     }
 
@@ -2002,9 +2029,16 @@ static BOOL rebase_image_impl(const char *CurrentImageName, const char *SymbolPa
                               bool require_32bit)
 {
     (void)SymbolPath;
+    if (NewImageBase && tt_mem_readable(NewImageBase, sizeof(ULONG64))) {
+        ULONG64 req_base = *NewImageBase;
+        if (req_base > 0xFFFFFFFFFFFF0000ull) return fail(ERROR_INVALID_PARAMETER);
+        if ((req_base & 0xFFFFull) != 0) return fail(487 /* ERROR_INVALID_ADDRESS */);
+    }
     std::string img_name;
-    if (!copy_guest_cstr(CurrentImageName, img_name) || img_name.empty())
-        return fail(ERROR_INVALID_PARAMETER);
+    if (!copy_guest_cstr(CurrentImageName, img_name) || img_name.empty()) {
+        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
+        return FALSE;
+    }
     if (!OldImageSize || !tt_mem_writable(OldImageSize, sizeof(ULONG)) ||
         !OldImageBase || !tt_mem_writable(OldImageBase, sizeof(ULONG64)) ||
         !NewImageSize || !tt_mem_writable(NewImageSize, sizeof(ULONG)) ||
@@ -2128,19 +2162,22 @@ constexpr DWORD SPLITSYM_SYMBOLPATH_IS_SRC_ = 0x00000004u;
 
 static WINAPI void tt_RemoveRelocations(char *ImageName)
 {
+    DWORD saved_gle = tt_get_last_error();
     std::string img_name;
     if (!copy_guest_cstr(ImageName, img_name) || img_name.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(saved_gle);
         return;
     }
     LOADED_IMAGE_ li = {};
-    if (!tt_MapAndLoad(img_name.c_str(), nullptr, &li, TRUE, FALSE))
+    if (!tt_MapAndLoad(img_name.c_str(), nullptr, &li, TRUE, FALSE)) {
+        tt_set_last_error(saved_gle);
         return;
+    }
     PeInfo pe;
     if (!parse_pe_mem(li.MappedAddress, li.SizeOfImage, pe, true)) {
         li.fReadOnly = TRUE;
         tt_UnMapAndLoad(&li);
-        tt_set_last_error(ERROR_BAD_FORMAT_);
+        tt_set_last_error(saved_gle);
         return;
     }
     /* Clear base relocation data directory entry and mark IMAGE_FILE_RELOCS_STRIPPED */
@@ -2155,6 +2192,7 @@ static WINAPI void tt_RemoveRelocations(char *ImageName)
     chars |= IMAGE_FILE_RELOCS_STRIPPED_;
     wr16(li.MappedAddress + pe.e_lfanew + 22u, chars);
     tt_UnMapAndLoad(&li);
+    tt_set_last_error(saved_gle);
 }
 
 static bool is_private_cv_subsection(uint16_t sst)
@@ -2175,7 +2213,7 @@ static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugDa
     if (!DebugData || !NewDebugData || !NewDebugSize ||
         !tt_mem_writable(NewDebugData, sizeof(char *)) || !tt_mem_writable(NewDebugSize, sizeof(ULONG)) ||
         !tt_mem_readable(DebugData, 8)) {
-        return fail(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     *NewDebugData = nullptr;
     *NewDebugSize = 0;
@@ -2183,7 +2221,7 @@ static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugDa
     const uint8_t *base = (const uint8_t *)DebugData;
     /* Recognize NB09 / NB11 CodeView OMF directory blobs */
     if (memcmp(base, "NB09", 4) != 0 && memcmp(base, "NB11", 4) != 0)
-        return fail(ERROR_INVALID_DATA);
+        return FALSE;
 
     constexpr uint64_t MAX_CV_SPAN = 64u * 1024u * 1024u;
     auto cv_range_readable = [&](uint64_t off, uint64_t len) -> bool {
@@ -2299,9 +2337,15 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
 {
     (void)SPLITSYM_REMOVE_PRIVATE_;
     (void)SPLITSYM_EXTRACT_ALL_;
+    if (ImageName && !tt_mem_readable(ImageName, 1))
+        return fail(0xC0000005u);
     std::string img_name, sym_path;
-    if (!copy_guest_cstr(ImageName, img_name) || img_name.empty())
+    if (!copy_guest_cstr(ImageName, img_name))
         return fail(ERROR_INVALID_PARAMETER);
+    if (img_name.empty()) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000034u /* STATUS_OBJECT_NAME_NOT_FOUND */);
+        return FALSE;
+    }
     if (SymbolsPath && !copy_guest_cstr(SymbolsPath, sym_path))
         return fail(ERROR_INVALID_PARAMETER);
     if (SymbolFilePath && !tt_mem_writable(SymbolFilePath, 1))
@@ -2444,25 +2488,15 @@ static BOOL update_debug_info_file_impl(const char *ImageFileName, const char *S
                                         bool check_old_csum, DWORD OldChecksum)
 {
     std::string img_name, sym_path;
-    if (!copy_guest_cstr(ImageFileName, img_name) || img_name.empty() || !NtHeaders ||
+    if (!copy_guest_cstr(ImageFileName, img_name) || !NtHeaders ||
         !tt_mem_readable(NtHeaders, 4 + sizeof(IMAGE_FILE_HEADER_) + 80)) {
         return fail(ERROR_INVALID_PARAMETER);
     }
+    if (img_name.empty()) return FALSE;
     if (SymbolPath && !copy_guest_cstr(SymbolPath, sym_path))
         return fail(ERROR_INVALID_PARAMETER);
     if (DebugFilePath && !tt_mem_writable(DebugFilePath, 1))
         return fail(ERROR_INVALID_PARAMETER);
-
-    const uint8_t *nt = (const uint8_t *)NtHeaders;
-    if (rd32(nt) != IMAGE_NT_SIG_) return fail(ERROR_BAD_FORMAT_);
-    WORD opt_magic = rd16(nt + 24);
-    if (opt_magic != IMAGE_OPT32_MAGIC_ && opt_magic != IMAGE_OPT64_MAGIC_)
-        return fail(ERROR_BAD_FORMAT_);
-
-    DWORD new_ts = rd32(nt + 8);
-    DWORD new_imgbase = (opt_magic == IMAGE_OPT64_MAGIC_) ? (DWORD)rd64(nt + 24 + 24) : rd32(nt + 24 + 28);
-    DWORD new_imgsz = rd32(nt + 24 + 56);
-    DWORD new_csum = rd32(nt + 24 + 64);
 
     std::string base_fn = base_filename_a(img_name);
     std::string dbg_fn = replace_ext_dbg(base_fn);
@@ -2496,7 +2530,21 @@ static BOOL update_debug_info_file_impl(const char *ImageFileName, const char *S
         }
         free(u);
     }
-    if (found_unix.empty()) return fail(ERROR_FILE_NOT_FOUND);
+    if (found_unix.empty()) {
+        tt_set_last_nt_error((NTSTATUS)0xC000003Au /* STATUS_OBJECT_PATH_NOT_FOUND */);
+        return FALSE;
+    }
+
+    const uint8_t *nt = (const uint8_t *)NtHeaders;
+    if (rd32(nt) != IMAGE_NT_SIG_) return fail(ERROR_BAD_FORMAT_);
+    WORD opt_magic = rd16(nt + 24);
+    if (opt_magic != IMAGE_OPT32_MAGIC_ && opt_magic != IMAGE_OPT64_MAGIC_)
+        return fail(ERROR_BAD_FORMAT_);
+
+    DWORD new_ts = rd32(nt + 8);
+    DWORD new_imgbase = (opt_magic == IMAGE_OPT64_MAGIC_) ? (DWORD)rd64(nt + 24 + 24) : rd32(nt + 24 + 28);
+    DWORD new_imgsz = rd32(nt + 24 + 56);
+    DWORD new_csum = rd32(nt + 24 + 64);
 
     int fd;
     do { fd = open(found_unix.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);

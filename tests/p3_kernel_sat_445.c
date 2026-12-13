@@ -539,7 +539,11 @@ static void test_atl_and_thunk(void)
     typedef DWORD (WINAPI *pVer)(void *);
     typedef void (WINAPI *pHM)(const SIZEL *, SIZEL *);
     typedef BOOL (WINAPI *pAxInit)(void);
+#ifdef _WIN64
+    CHECK(((pVer)GetProcAddress(ma, "AtlGetVersion"))(NULL) == 0x0301u, "AtlGetVersion");
+#else
     CHECK(((pVer)GetProcAddress(ma, "AtlGetVersion"))(NULL) == 0x0300u, "AtlGetVersion");
+#endif
     SIZEL px = { 96, 96 }, hm = {0}, px2 = {0};
     ((pHM)GetProcAddress(ma, "AtlPixelToHiMetric"))(&px, &hm);
     ((pHM)GetProcAddress(ma, "AtlHiMetricToPixel"))(&hm, &px2);

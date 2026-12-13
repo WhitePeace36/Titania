@@ -15,3 +15,4 @@ struct tt_etw_provider_info {
 /* Snapshot of unique registered ETW providers (for TdhEnumerateProviders / Tdh* lookups). */
 std::vector<tt_etw_provider_info> tt_etw_snapshot_providers(void);
 bool tt_etw_find_provider(const GUID &guid, tt_etw_provider_info *out);
+ULONG tt_etw_trace_event_instance(ULONG64 logger, const void *hdr, const void *inst, const void *parent);

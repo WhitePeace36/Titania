@@ -1760,8 +1760,10 @@ static WINAPI void *tt_VirtualAlloc2FromApp(HANDLE process, void *base, SIZE_T s
     return tt_VirtualAlloc2(process, base, size, type, prot, params, count);
 }
 /* QueryWorkingSet (kernelbase) / K32QueryWorkingSet / psapi: NtQueryVirtualMemory(MemoryWorkingSetInformation) */
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static WINAPI BOOL tt_K32QueryWorkingSet(HANDLE process, void *buf, DWORD size)
 {
+    if (size < sizeof(ULONG_PTR)) { tt_set_last_nt_error((NTSTATUS)0xC0000004u /* STATUS_INFO_LENGTH_MISMATCH */); return FALSE; }
     API(nqvm, "ntdll", NtQueryVirtualMemory, NTSTATUS (WINAPI *NtQueryVirtualMemory_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *));
     NTSTATUS st = nqvm(process, NULL, 1 /* MemoryWorkingSetInformation */, buf, size, NULL);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }

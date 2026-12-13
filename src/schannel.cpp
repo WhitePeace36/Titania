@@ -1355,18 +1355,19 @@ static const PkgDef *find_pkg_def(const std::string &n)
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
 {
-    if (!info) return SEC_E_INVALID_PARAMETER;
+    if (!name) return SEC_E_SECPKG_NOT_FOUND;
     const PkgDef *d = find_pkg_def(u8(name));
     if (!d) return SEC_E_SECPKG_NOT_FOUND;
+    if (!info) return SEC_E_INVALID_PARAMETER;
     *info = pack_pkg_info<SecPkgInfoW, WCHAR>(d, 1);
     return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, SecPkgInfoA **info)
 {
-    if (!info) return SEC_E_INVALID_PARAMETER;
     if (!name) return SEC_E_SECPKG_NOT_FOUND;
     const PkgDef *d = find_pkg_def(name);
     if (!d) return SEC_E_SECPKG_NOT_FOUND;
+    if (!info) return SEC_E_INVALID_PARAMETER;
     *info = pack_pkg_info<SecPkgInfoA, char>(d, 1);
     return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
 }
@@ -1497,6 +1498,7 @@ static WINAPI SECURITY_STATUS tt_AcceptSecurityContext(SecHandle *cred, SecHandl
 static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
 {
     if (!h || !tt_mem_readable(h, sizeof(SecHandle)) || !tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
+    if (h->dwUpper == 0 && h->dwLower == 0) return SEC_E_OK;
     sch_ctx *c = nullptr;
     {
         tt::ScopedLock l(live_lock);
@@ -1505,8 +1507,8 @@ static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
         if (it == live_ctxs.end()) return SEC_E_INVALID_HANDLE;
         c = *it;
         live_ctxs.erase(it);
-        h->dwUpper = 0;
-        h->dwLower = 0;
+        h->dwUpper = ~(ULONG_PTR)0;
+        h->dwLower = ~(ULONG_PTR)0;
     }
     ctx_unref(c);
     return SEC_E_OK;
@@ -1551,6 +1553,7 @@ static void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
 }
 static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
 {
+    if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
     if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
     if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
         return SEC_E_INVALID_TOKEN;
@@ -1560,6 +1563,7 @@ static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBuff
 }
 static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
 {
+    if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
     if (qop) {
         if (!tt_mem_writable(qop, sizeof *qop)) return SEC_E_INVALID_PARAMETER;
         *qop = 0;
@@ -1996,20 +2000,22 @@ static WINAPI SECURITY_STATUS tt_DeleteSecurityPackageA(const char *name)
 static WINAPI BOOL tt_SslEmptyCacheW(const WCHAR *target, DWORD flags)
 {
     (void)flags;
-    if (!target) { sess_cache_clear(""); return TRUE; }
+    if (!target) { sess_cache_clear(""); tt_set_last_error(0); return TRUE; }
     size_t n = 0;
     if (!tt_safe_wcsnlen(target, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::u16string w((const char16_t *)target, n);
     sess_cache_clear(u8((const WCHAR *)w.c_str()));
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_SslEmptyCacheA(const char *target, DWORD flags)
 {
     (void)flags;
-    if (!target) { sess_cache_clear(""); return TRUE; }
+    if (!target) { sess_cache_clear(""); tt_set_last_error(0); return TRUE; }
     size_t n = 0;
     if (!tt_safe_strnlen(target, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     sess_cache_clear(std::string(target, n));
+    tt_set_last_error(0);
     return TRUE;
 }
 

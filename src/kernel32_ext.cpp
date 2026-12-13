@@ -1499,7 +1499,7 @@ static bool psapi_check_proc(HANDLE p, DWORD need = 0x0410u, bool any_of = false
 {
     if (p == (HANDLE)(LONG_PTR)-1) return true;
     tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return false; }
     DWORD granted = tt_handle_access(p);
     if (granted && (any_of ? !(granted & need) : (granted & need) != need)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -1534,7 +1534,12 @@ static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DW
 static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
     WCHAR w[256]; DWORD n = tt_K32GetModuleBaseNameW(p, h, w, 256);
-    if (!n || !len) return 0;
+    if (!n) {
+        if (!len && tt_get_last_error() == ERROR_INVALID_HANDLE)
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!len) return 0;
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     char *u = tt_w2acp(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
     memcpy(buf, u, l); buf[l] = 0; free(u);
@@ -1561,11 +1566,13 @@ static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 }
 static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
+    if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
     if (!psapi_check_proc(p)) return 0;
     return psapi_module_filename_w(p, h, buf, len);
 }
 static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
+    if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
     if (!psapi_check_proc(p)) return 0;
     extern DWORD tt_spawn_pid(HANDLE h);
     DWORD pid = p && p != (HANDLE)(LONG_PTR)-1 ? tt_spawn_pid(p) : 0;
@@ -1606,20 +1613,19 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD le
 }
 static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed, DWORD filter)
 {
-    (void)filter;
+    if (filter > 3u) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!psapi_check_proc(p)) return FALSE;
     std::vector<HMODULE> list;
     {
         tt::ModListRead rd;   /* not the loader lock: that would wait for a DllMain on another thread */
         TT_FOR_EACH_MODULE(m) list.push_back((HMODULE)m->base);
     }
-    NTSTATUS pst = 0;
     DWORD fill = std::min<DWORD>(cb / (DWORD)sizeof(HMODULE), (DWORD)list.size()) * (DWORD)sizeof(HMODULE);
     if (fill) {
-        if (!tt_probe_write_range(mods, fill, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        if (!mods || !tt_mem_writable(mods, fill)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u); return FALSE; }
         memcpy(mods, list.data(), fill);
     }
-    if (!tt_probe_write_range(needed, sizeof *needed, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (!needed || !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u); return FALSE; }
     *needed = (DWORD)(list.size() * sizeof(HMODULE));
     return TRUE;
 }
@@ -1627,6 +1633,7 @@ static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, D
 struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
 static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *mi, DWORD cb)
 {
+    if (cb < sizeof *mi) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     if (!psapi_check_proc(p)) return FALSE;
     MODULEINFO_ info = {};
     auto copy_info = [&](tt_module *m) -> bool {
@@ -1637,7 +1644,7 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
         return true;
     };
     bool found = h ? tt::with_module_by_addr(h, copy_info) : copy_info(tt_main_module);
-    if (!found || !mi || cb < sizeof *mi) return set_error_ret(found ? ERROR_INSUFFICIENT_BUFFER : ERROR_MOD_NOT_FOUND, FALSE);
+    if (!found || !mi) return set_error_ret(found ? ERROR_INSUFFICIENT_BUFFER : ERROR_MOD_NOT_FOUND, FALSE);
     *mi = info;
     return TRUE;
 }
@@ -1645,11 +1652,17 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
 {
     /* the processes toolhelp and NtQuerySystemInformation report (bug, topic 581: only this process was listed).
      * Windows fills what fits and says how much it filled: a caller grows the array while *needed == cb */
-    NTSTATUS pst = 0;
-    if (!pids || !tt_probe_write_range(needed, sizeof *needed, &pst) || !tt_probe_write_range(pids, cb, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (!pids || !needed || !tt_mem_writable(needed, sizeof *needed)) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */);
+        return FALSE;
+    }
     std::vector<DWORD> ids = tt_visible_pids();
     DWORD n = std::min<DWORD>(cb / sizeof(DWORD), (DWORD)ids.size()), filled = n * (DWORD)sizeof(DWORD);
-    memcpy(pids, ids.data(), filled);
+    if (filled && !tt_mem_writable(pids, filled)) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */);
+        return FALSE;
+    }
+    if (filled) memcpy(pids, ids.data(), filled);
     memcpy(needed, &filled, sizeof filled);
     return TRUE;
 }
@@ -1698,11 +1711,12 @@ static DWORD proc_page_faults(pid_t pid)
 extern bool tt_spawn_ended(HANDLE h);   /* spawn.cpp */
 static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_EX_ *c, DWORD cb)
 {
-    if (!c || cb < offsetof(PROCESS_MEMORY_COUNTERS_EX_, PrivateUsage)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    if (!c) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (cb < offsetof(PROCESS_MEMORY_COUNTERS_EX_, PrivateUsage)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     pid_t pid = 0;
     if (p != (HANDLE)(LONG_PTR)-1) {
         tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
-        if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return FALSE; }
         DWORD granted = tt_handle_access(p);
         if (granted && !(granted & (0x400 /* PROCESS_QUERY_INFORMATION */ | 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */)))
             return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
@@ -1731,7 +1745,7 @@ struct PERFORMANCE_INFORMATION_ { DWORD cb; SIZE_T CommitTotal, CommitLimit, Com
  * reclaimable/unreclaimable slab. */
 static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD cb)
 {
-    if (!pi || cb < sizeof *pi) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+    if (!pi || cb < sizeof *pi) { tt_set_last_nt_error((NTSTATUS)0xC0000004u /* STATUS_INFO_LENGTH_MISMATCH */); return FALSE; }
     const SIZE_T pg = 4096;
     auto pages = [](long long kb) { return kb > 0 ? (SIZE_T)(kb / 4) : (SIZE_T)0; };
     memset(pi, 0, sizeof *pi);
@@ -1759,6 +1773,10 @@ static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD 
 /* EmptyWorkingSet is SetProcessWorkingSetSizeEx(-1, -1): the same handle and PROCESS_SET_QUOTA checks (rtl.cpp) */
 static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p)
 {
+    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
+        return FALSE;
+    }
     static void *slot;
     BOOL (WINAPI *set)(HANDLE, SIZE_T, SIZE_T, DWORD) = (BOOL (WINAPI *)(HANDLE, SIZE_T, SIZE_T, DWORD))tt_cached_builtin(&slot, "kernel32", "SetProcessWorkingSetSizeEx");
     return set(p, (SIZE_T)-1, (SIZE_T)-1, 0);
@@ -1767,7 +1785,7 @@ static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p)
  * Nothing is recorded: Titania has no GetWsChanges to read the page faults back. */
 static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p)
 {
-    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
     if (!tt_process_access_ok(p, 0x200 /* PROCESS_SET_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     return TRUE;
 }
@@ -1782,23 +1800,21 @@ static_assert(sizeof(PSAPI_WS_WATCH_INFORMATION_EX_) == (TT_64 ? 32 : 16), "PSAP
 static WINAPI BOOL tt_K32EnumDeviceDrivers(void **bases, DWORD cb, DWORD *needed)
 {
     (void)bases; (void)cb;
-    if (!needed || !tt_mem_writable(needed, sizeof *needed)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (!needed || !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u); return FALSE; }
     *needed = 0;
     return TRUE;
 }
 static WINAPI DWORD tt_K32GetDeviceDriverBaseNameW(void *base, WCHAR *buf, DWORD len)
 {
     (void)base;
-    if (!buf || !len) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    buf[0] = 0;
-    return set_error_ret(ERROR_FILE_NOT_FOUND, 0);
+    if (buf && len && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0;
+    return set_error_ret(ERROR_INVALID_HANDLE, 0);
 }
 static WINAPI DWORD tt_K32GetDeviceDriverBaseNameA(void *base, char *buf, DWORD len)
 {
     (void)base;
-    if (!buf || !len) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    buf[0] = 0;
-    return set_error_ret(ERROR_FILE_NOT_FOUND, 0);
+    if (buf && len && tt_mem_writable(buf, sizeof(char))) buf[0] = 0;
+    return set_error_ret(ERROR_INVALID_HANDLE, 0);
 }
 static WINAPI DWORD tt_K32GetDeviceDriverFileNameW(void *base, WCHAR *buf, DWORD len)
 {
@@ -1839,14 +1855,20 @@ static WINAPI BOOL tt_K32EnumPageFilesA(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE
 }
 static WINAPI BOOL tt_K32GetWsChanges(HANDLE p, PSAPI_WS_WATCH_INFORMATION_ *info, DWORD cb)
 {
-    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
     if (!tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (!info || cb < sizeof *info) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
 }
 static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_ *info, DWORD *cb)
 {
-    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (cb && tt_mem_readable(cb, sizeof *cb) &&
+        *cb >= sizeof(PSAPI_WS_WATCH_INFORMATION_EX_) &&
+        (*cb % sizeof(PSAPI_WS_WATCH_INFORMATION_EX_)) != 0) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000004u /* STATUS_INFO_LENGTH_MISMATCH */);
+        return FALSE;
+    }
+    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
     if (!tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!info || *cb < sizeof *info) { *cb = sizeof *info; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
@@ -3145,6 +3167,7 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
  * for exact Windows handle validation, access checks, and cross-process support. */
 static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, DWORD size)
 {
+    if (!size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
     typedef ULONG (WINAPI *conv_t)(NTSTATUS);
     static void *conv_slot_;
     conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
@@ -3169,6 +3192,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
 }
 static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DWORD size)
 {
+    if (!size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
     WCHAR w[2048]; DWORD n = tt_K32GetMappedFileNameW(p, addr, w, 2048);
     if (!n) return 0;
     if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
@@ -3181,10 +3205,13 @@ static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DW
 /* PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress; VirtualAttributes }: bit 0 Valid (resident) */
 static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
 {
+    struct entry { void *va; ULONG_PTR attrs; };
+    if (size < sizeof(entry)) { tt_set_last_nt_error((NTSTATUS)0xC0000004u /* STATUS_INFO_LENGTH_MISMATCH */); return FALSE; }
+    if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */); return FALSE; }
     pid_t pid = 0;
     if (DWORD e = tt_vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return set_error_ret(e, FALSE);
     if (pid) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
-    struct entry { void *va; ULONG_PTR attrs; } *e = (entry *)buf;
+    entry *e = (entry *)buf;
     for (DWORD i = 0; e && i < size / sizeof *e; i++) {
         unsigned char vec = 0;
         void *page = (void *)((uintptr_t)e[i].va & ~(uintptr_t)4095);
@@ -3376,7 +3403,7 @@ static WINAPI void tt_DsRoleFreeMemory(void *p) { if (p) tt_heap_free(p); }
 
 /* ------------------------------------------------------------------ userenv */
 
-static WINAPI BOOL tt_GetProfileType(DWORD *flags) { if (!flags) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *flags = 0; /* a local profile */ return TRUE; }
+static WINAPI BOOL tt_GetProfileType(DWORD *flags) { if (!flags) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *flags = 0; tt_set_last_error(0); /* a local profile */ return TRUE; }
 /* the token a userenv call names: NULL is the caller's own user, anything else must be a token
  * (GetTokenInformation's error otherwise: a bogus handle is ERROR_INVALID_HANDLE, as on Windows) */
 static bool userenv_token_ok(HANDLE token)
@@ -3385,7 +3412,10 @@ static bool userenv_token_ok(HANDLE token)
     typedef BOOL (WINAPI *gti_t)(HANDLE, int, void *, DWORD, DWORD *);
     static void *gti_slot_; gti_t const gti = (gti_t)tt_cached_builtin(&gti_slot_, "advapi32", "GetTokenInformation");
     DWORD type = 0, n = 0;
-    return gti && gti(token, 8 /* TokenType */, &type, sizeof type, &n);
+    if (gti && gti(token, 8 /* TokenType */, &type, sizeof type, &n)) return true;
+    if (tt_get_last_error() == ERROR_INVALID_HANDLE)
+        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
+    return false;
 }
 /* the current environment as a block (CREATE_UNICODE_ENVIRONMENT), freed by DestroyEnvironmentBlock */
 static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inherit)
@@ -3559,8 +3589,9 @@ static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *nam
 static bool userenv_copy_wdir(const WCHAR *src, WCHAR *dst, DWORD *size)
 {
     if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
+    if (*size > 0x7FFF0000u) return set_error_ret(ERROR_INVALID_PARAMETER, false);
     DWORD need = (DWORD)tt_wcslen(src) + 1;
-    if (!dst || *size < need) { *size = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false); }
+    if (!dst || *size < need) { *size = need; tt_set_last_nt_error((NTSTATUS)0); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false); }
     if (!tt_mem_writable(dst, need * sizeof(WCHAR))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
     memcpy(dst, src, need * sizeof(WCHAR));
     *size = need;
@@ -3570,9 +3601,10 @@ static bool userenv_copy_wdir(const WCHAR *src, WCHAR *dst, DWORD *size)
 static bool userenv_copy_adir(const WCHAR *src, char *dst, DWORD *size)
 {
     if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
+    if (*size > 0x7FFF0000u) return false;
     int need = tt_utf16_to_acp(src, -1, nullptr, 0);
     if (need <= 0) return set_error_ret(ERROR_INVALID_DATA, false);
-    if (!dst || *size < (DWORD)need) { *size = (DWORD)need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false); }
+    if (!dst || *size < (DWORD)need) { *size = (DWORD)need; tt_set_last_nt_error((NTSTATUS)0); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false); }
     if (!tt_mem_writable(dst, (DWORD)need)) return set_error_ret(ERROR_INVALID_PARAMETER, false);
     tt_utf16_to_acp(src, -1, dst, (int)*size);
     *size = (DWORD)need;
@@ -3592,6 +3624,7 @@ static std::u16string userenv_env_or(const WCHAR *var, const char16_t *fallback)
 static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *size)
 {
     if (!buf || !size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (*size > 0x7FFF0000u) return FALSE;
     WCHAR tmp[MAX_PATH] = {};
     DWORD wlen = MAX_PATH;
     if (!tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return FALSE;
@@ -3670,7 +3703,8 @@ struct USERENV_PROFILEINFOA_ {
 
 static WINAPI BOOL tt_LoadUserProfileW(HANDLE token, USERENV_PROFILEINFOW_ *info)
 {
-    if (!token || !info || !tt_mem_writable(info, sizeof(*info)) || info->dwSize != sizeof(*info) ||
+    if (!token) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!info || !tt_mem_writable(info, sizeof(*info)) || info->dwSize != sizeof(*info) ||
         !info->lpUserName || !info->lpUserName[0])
         return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!userenv_token_ok(token)) return FALSE;
@@ -3704,20 +3738,33 @@ static WINAPI BOOL tt_LoadUserProfileA(HANDLE token, USERENV_PROFILEINFOA_ *info
 
 static WINAPI BOOL tt_UnloadUserProfile(HANDLE token, HANDLE profile)
 {
-    if (!token || !profile) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!token || !profile) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     typedef LONG (WINAPI *rc_t)(HANDLE);
     static void *rc_slot_;
     rc_t const rc = (rc_t)tt_cached_builtin(&rc_slot_, "advapi32", "RegCloseKey");
-    if (!rc) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!rc) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
     LONG err = rc(profile);
-    return err == 0 ? TRUE : set_error_ret((DWORD)err, FALSE);
+    if (err == 0) return TRUE;
+    if (err == ERROR_INVALID_HANDLE) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
+    return set_error_ret((DWORD)err, FALSE);
 }
 
 static WINAPI DWORD tt_GetAppliedGPOListW(DWORD flags, const WCHAR *machine, void *sid_user, const void *guid_ext, void **gpo_list)
 {
-    (void)flags; (void)machine; (void)sid_user;
+    (void)flags; (void)machine;
     if (!guid_ext || !gpo_list || !tt_mem_writable(gpo_list, sizeof(*gpo_list)))
         return ERROR_INVALID_PARAMETER;
+    if (sid_user) {
+        if (!tt_mem_readable(sid_user, 8)) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000078u /* STATUS_INVALID_SID */);
+            return 1337u /* ERROR_INVALID_SID */;
+        }
+        const BYTE *sb = (const BYTE *)sid_user;
+        if (sb[0] != 1u || sb[1] == 0u || sb[1] > 15u) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000078u /* STATUS_INVALID_SID */);
+            return 1337u /* ERROR_INVALID_SID */;
+        }
+    }
     *gpo_list = nullptr;
     return ERROR_SUCCESS;
 }
@@ -3752,8 +3799,18 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
                                                 void *caps, DWORD cap_count, void **pp_sid)
 {
     (void)desc;
-    if (!is_valid_appcontainer_name(name) || !display_name || !display_name[0] || !pp_sid || !tt_mem_writable(pp_sid, sizeof(*pp_sid)))
+    if (!name || !name[0] || !display_name || !display_name[0] || !pp_sid || !tt_mem_writable(pp_sid, sizeof(*pp_sid)))
         return (LONG)0x80070057u; /* E_INVALIDARG */
+    if (!is_valid_appcontainer_name(name)) {
+        /* Reject path traversal ("..") with E_INVALIDARG; invalid path chars (':' etc.) -> ERROR_INVALID_NAME */
+        size_t len = tt_wcslen(name);
+        bool has_dotdot = (len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.');
+        for (size_t i = 0; !has_dotdot && i + 1 < len; i++)
+            if (name[i] == '.' && name[i + 1] == '.') has_dotdot = true;
+        if (has_dotdot || len > 255) return (LONG)0x80070057u;
+        tt_set_last_nt_error((NTSTATUS)0xC0000033u /* STATUS_OBJECT_NAME_INVALID */);
+        return (LONG)0x8007007Bu; /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) */
+    }
     if (cap_count && !caps) return (LONG)0x80070057u;
     *pp_sid = nullptr;
     tt::U8 u(name);

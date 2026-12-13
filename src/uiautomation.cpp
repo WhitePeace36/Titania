@@ -4813,6 +4813,7 @@ static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, L
         }
         pthread_mutex_unlock(&g_uia_lock);
         for (auto *h : to_release) if (h) h->release();
+        tt_set_last_error(0);
         return 0;
     }
 
@@ -4845,16 +4846,19 @@ static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, L
 
 static WINAPI HRESULT tt_UiaHostProviderFromHwnd(HWND hwnd, IRawElementProviderSimple_ **elprov)
 {
+    tt_set_last_error(0);
     if (!elprov || !tt_mem_writable(elprov, sizeof *elprov)) return E_INVALIDARG;
     *elprov = nullptr;
-    if (!is_valid_hwnd(hwnd)) return E_INVALIDARG;
+    if (!hwnd) return E_INVALIDARG;
+    if (!is_valid_hwnd(hwnd)) return (HRESULT)0x80040201u /* UIA_E_ELEMENTNOTAVAILABLE */;
     *elprov = new (std::nothrow) UiaHwndHostProvider(hwnd);
     return *elprov ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_UiaProviderFromIAccessible(IAccessible_uia_ *acc, LONG child_id, DWORD flags, IRawElementProviderSimple_ **elprov)
 {
-    if (!elprov || !tt_mem_writable(elprov, sizeof *elprov)) return E_INVALIDARG;
+    if (!elprov) return E_POINTER;
+    if (!tt_mem_writable(elprov, sizeof *elprov)) return E_INVALIDARG;
     *elprov = nullptr;
     if (!acc || !tt_mem_readable(acc, sizeof(void *))) return E_INVALIDARG;
     if (flags != UIA_PFIA_DEFAULT_ && flags != UIA_PFIA_UNWRAP_BRIDGE_) return E_INVALIDARG;
@@ -4862,9 +4866,13 @@ static WINAPI HRESULT tt_UiaProviderFromIAccessible(IAccessible_uia_ *acc, LONG 
     return *elprov ? S_OK : E_OUTOFMEMORY;
 }
 
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static WINAPI BOOL tt_UiaHasServerSideProvider(HWND hwnd)
 {
-    if (!hwnd || !tt_window_get(hwnd)) return FALSE;
+    if (!hwnd || !tt_window_get(hwnd)) {
+        tt_set_last_nt_error((NTSTATUS)0xC000000Bu /* STATUS_INVALID_CID */);
+        return FALSE;
+    }
     IRawElementProviderSimple_ *p = query_hwnd_server_provider(hwnd);
     if (!p) return FALSE;
     int opts = 0;
@@ -4915,7 +4923,8 @@ static WINAPI HRESULT tt_UiaNodeFromHandle(HWND hwnd, void **huianode)
 {
     if (!huianode || !tt_mem_writable(huianode, sizeof *huianode)) return E_INVALIDARG;
     *huianode = nullptr;
-    if (!is_valid_hwnd(hwnd)) return E_INVALIDARG;
+    if (!hwnd) return E_INVALIDARG;
+    if (!is_valid_hwnd(hwnd)) return (HRESULT)0x80040201u /* UIA_E_ELEMENTNOTAVAILABLE */;
 
     IRawElementProviderSimple_ *main_p = query_hwnd_server_provider(hwnd);
     if (!main_p) main_p = invoke_provider_callback(hwnd, 1 /* ProviderType_Proxy */);
@@ -5483,11 +5492,17 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
 static WINAPI HRESULT tt_UiaNodeFromFocus(UiaCacheRequest_ *cache_req, SAFEARRAY **out_req, BSTR *tree_struct)
 {
     if (!cache_req || !out_req || !tree_struct ||
+        !tt_mem_readable(cache_req, sizeof *cache_req) ||
         !tt_mem_writable(out_req, sizeof *out_req) || !tt_mem_writable(tree_struct, sizeof *tree_struct))
         return E_INVALIDARG;
 
     *out_req = nullptr;
     *tree_struct = nullptr;
+
+    if (cache_req->Scope == 0 || (cache_req->Scope & ~0x1F) != 0) {
+        tt_set_last_error(0);
+        return E_INVALIDARG;
+    }
 
     HWND fh = get_focus_hwnd();
     if (!fh) fh = get_desktop_hwnd();
@@ -5662,6 +5677,7 @@ static WINAPI HRESULT tt_UiaRemoveEvent(void *huiaevent)
 static WINAPI HRESULT tt_UiaEventAddWindow(void *huiaevent, HWND hwnd)
 {
     if (!huiaevent || !hwnd) return E_INVALIDARG;
+    if (!is_valid_hwnd(hwnd)) return (HRESULT)0x80040201u /* UIA_E_ELEMENTNOTAVAILABLE */;
     uintptr_t key = (uintptr_t)huiaevent;
 
     HRESULT hr = E_INVALIDARG;
@@ -5774,7 +5790,9 @@ static WINAPI HRESULT tt_UiaRaiseTextEditTextChangedEvent(IRawElementProviderSim
 static WINAPI HRESULT tt_UiaRaiseNotificationEvent(IRawElementProviderSimple_ *provider, int notification_kind,
                                                    int notification_processing, BSTR display_str, BSTR activity_id)
 {
-    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!provider) return E_INVALIDARG;
+    if (__atomic_load_n(&g_event_listener_count, __ATOMIC_ACQUIRE) == 0) return S_OK;
+    if (!tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
     if (notification_kind < 0 || notification_kind > 4 || notification_processing < 0 || notification_processing > 4)
         return E_INVALIDARG;
 
@@ -5793,11 +5811,13 @@ static WINAPI HRESULT tt_UiaRaiseNotificationEvent(IRawElementProviderSimple_ *p
 static WINAPI HRESULT tt_UiaRaiseChangesEvent(IRawElementProviderSimple_ *provider, int event_id_count,
                                               UiaChangeInfo_ *uia_changes)
 {
-    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!provider || event_id_count <= 0) return E_INVALIDARG;
+    if (__atomic_load_n(&g_event_listener_count, __ATOMIC_ACQUIRE) == 0) return S_OK;
+    if (!tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
     size_t bytes = 0;
-    if (event_id_count < 0 || event_id_count > 1024 ||
-        (event_id_count > 0 && (__builtin_mul_overflow((size_t)event_id_count, sizeof(UiaChangeInfo_), &bytes) ||
-                                !uia_changes || !tt_mem_readable(uia_changes, bytes))))
+    if (event_id_count > 1024 ||
+        (__builtin_mul_overflow((size_t)event_id_count, sizeof(UiaChangeInfo_), &bytes) ||
+         !uia_changes || !tt_mem_readable(uia_changes, bytes)))
         return E_INVALIDARG;
 
     UiaChangesEventArgs_ args = {};

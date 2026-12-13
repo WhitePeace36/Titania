@@ -5,6 +5,7 @@
  *   - irprops.cpl       : 100% Wine .spec coverage (+ CPlApplet, legacy Bluetooth* exports)
  */
 #include "titania.h"
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -372,7 +373,7 @@ static WINAPI BOOL tt_BluetoothSdpEnumAttributes(const BYTE *pSDPStream, ULONG c
     ULONG outer_consumed = 0, outer_hdr = 0;
     if (parse_sdp_element(pSDPStream, cbStreamSize, &outer, &outer_consumed, &outer_hdr) != ERROR_SUCCESS ||
         outer.type != SDP_TYPE_SEQUENCE_) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(ERROR_INVALID_DATA);
         return FALSE;
     }
 
@@ -383,12 +384,12 @@ static WINAPI BOOL tt_BluetoothSdpEnumAttributes(const BYTE *pSDPStream, ULONG c
         ULONG c1 = 0, c2 = 0;
         if (parse_sdp_element(cur, rem, &id_el, &c1) != ERROR_SUCCESS ||
             id_el.type != SDP_TYPE_UINT_ || id_el.specificType != SDP_ST_UINT16_) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            tt_set_last_error(ERROR_INVALID_DATA);
             return FALSE;
         }
         cur += c1; rem -= c1;
         if (rem == 0 || parse_sdp_element(cur, rem, &val_el, &c2) != ERROR_SUCCESS) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            tt_set_last_error(ERROR_INVALID_DATA);
             return FALSE;
         }
         if (!pfnCallback(id_el.data.uint16, (BYTE *)cur, c2, pvParam)) break;
@@ -455,8 +456,11 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
 static WINAPI BOOL tt_BluetoothFindNextRadio(HANDLE hFind, HANDLE *phRadio)
 {
     if (phRadio && tt_mem_writable(phRadio, sizeof(*phRadio))) *phRadio = nullptr;
-    (void)hFind;
-    tt_set_last_error(ERROR_INVALID_HANDLE);
+    if (!hFind || !tt_mem_readable(hFind, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt_set_last_error(ERR_NO_MORE_ITEMS_);
     return FALSE;
 }
 
@@ -485,15 +489,15 @@ static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_P
 
 static WINAPI BOOL tt_BluetoothFindNextDevice(HANDLE hFind, BLUETOOTH_DEVICE_INFO_ *pbtdi)
 {
-    if (!hFind) {
+    if (!hFind || !tt_mem_readable(hFind, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (!pbtdi || !tt_mem_writable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)) {
+    if (!pbtdi || !tt_mem_writable(pbtdi, sizeof(*pbtdi))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_set_last_error(ERROR_INVALID_HANDLE);
+    tt_set_last_error(ERR_NO_MORE_ITEMS_);
     return FALSE;
 }
 
@@ -506,9 +510,10 @@ static WINAPI BOOL tt_BluetoothFindDeviceClose(HANDLE hFind)
 
 static WINAPI DWORD tt_BluetoothGetRadioInfo(HANDLE hRadio, BLUETOOTH_RADIO_INFO_ *pRadioInfo)
 {
-    if (!pRadioInfo || !tt_mem_writable(pRadioInfo, sizeof(*pRadioInfo)) ||
-        pRadioInfo->dwSize != sizeof(*pRadioInfo))
+    if (!pRadioInfo || !tt_mem_writable(pRadioInfo, sizeof(*pRadioInfo)))
         return ERROR_INVALID_PARAMETER;
+    if (pRadioInfo->dwSize != sizeof(*pRadioInfo))
+        return ERR_REVISION_MISMATCH_;
     if (!hRadio) return ERROR_INVALID_HANDLE;
     return ERROR_INVALID_HANDLE;
 }
@@ -521,14 +526,35 @@ static WINAPI DWORD tt_BluetoothGetDeviceInfo(HANDLE hRadio, BLUETOOTH_DEVICE_IN
     return ERR_NOT_FOUND_;
 }
 
-static WINAPI BOOL tt_BluetoothIsConnectable(HANDLE hRadio) { (void)hRadio; return FALSE; }
-static WINAPI BOOL tt_BluetoothIsDiscoverable(HANDLE hRadio) { (void)hRadio; return FALSE; }
-static WINAPI BOOL tt_BluetoothEnableDiscovery(HANDLE hRadio, BOOL fEnabled) { (void)hRadio; (void)fEnabled; return FALSE; }
-static WINAPI BOOL tt_BluetoothEnableIncomingConnections(HANDLE hRadio, BOOL fEnabled) { (void)hRadio; (void)fEnabled; return FALSE; }
+static WINAPI BOOL tt_BluetoothIsConnectable(HANDLE hRadio)
+{
+    if (!hRadio) { tt_set_last_error(ERR_NO_MORE_ITEMS_); return FALSE; }
+    tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
+    return FALSE;
+}
+static WINAPI BOOL tt_BluetoothIsDiscoverable(HANDLE hRadio)
+{
+    if (!hRadio) { tt_set_last_error(ERR_NO_MORE_ITEMS_); return FALSE; }
+    tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
+    return FALSE;
+}
+static WINAPI BOOL tt_BluetoothEnableDiscovery(HANDLE hRadio, BOOL fEnabled)
+{
+    (void)hRadio; (void)fEnabled;
+    tt_set_last_error(0x80070057u /* E_INVALIDARG */);
+    return FALSE;
+}
+static WINAPI BOOL tt_BluetoothEnableIncomingConnections(HANDLE hRadio, BOOL fEnabled)
+{
+    (void)hRadio; (void)fEnabled;
+    tt_set_last_error(0x80070057u /* E_INVALIDARG */);
+    return FALSE;
+}
 
 static WINAPI DWORD tt_BluetoothRemoveDevice(const BLUETOOTH_ADDRESS_ *pAddress)
 {
     if (!pAddress || !tt_mem_readable(pAddress, sizeof(*pAddress))) return ERROR_INVALID_PARAMETER;
+    tt_set_last_error(0);
     return ERR_NOT_FOUND_;
 }
 
@@ -588,13 +614,14 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVI
 {
     if (!phRegHandle || !tt_mem_writable(phRegHandle, sizeof(*phRegHandle)) || !pfnCallback)
         return ERROR_INVALID_PARAMETER;
-    if (pbtdi && (!tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)))
+    if (pbtdi && !tt_mem_readable(pbtdi, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
     auto &st = bth_state();
     tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_auth++);
     st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, true };
     *phRegHandle = h;
+    tt_set_last_error(0);
     return ERROR_SUCCESS;
 }
 
@@ -650,10 +677,14 @@ static WINAPI DWORD tt_BluetoothSendAuthenticationResponse(HANDLE hRadio, const 
 static WINAPI DWORD tt_BluetoothSendAuthenticationResponseEx(HANDLE hRadio, void *pauthResponse)
 {
     if (!pauthResponse || !tt_mem_readable(pauthResponse, 16)) return ERROR_INVALID_PARAMETER;
+    if (hRadio) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
+        return ERROR_INVALID_HANDLE;
+    }
     uint32_t auth_method = 0;
     memcpy(&auth_method, (const BYTE *)pauthResponse + 8, sizeof(auth_method));
     if (auth_method < 1u || auth_method > 4u) return ERROR_INVALID_PARAMETER;
-    return hRadio ? ERR_NOT_FOUND_ : ERR_NO_MORE_ITEMS_;
+    return ERR_NO_MORE_ITEMS_;
 }
 
 /* ---- 4. Services, UI, Browse/Class/Profile/Protocol Enumerations ---- */
@@ -806,6 +837,7 @@ static WINAPI HRESULT tt_BluetoothGATTGetServices(HANDLE hDevice, USHORT Service
     if (!tt_mem_writable(ServicesBufferActual, sizeof(*ServicesBufferActual))) return HR_E_INVALIDARG_;
     *ServicesBufferActual = 0;
     if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
     return HR_E_HANDLE_;
 }
 
@@ -817,17 +849,24 @@ static WINAPI HRESULT tt_BluetoothGATTGetCharacteristics(HANDLE hDevice, void *S
     if (!tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
     *Actual = 0;
     if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
     return HR_E_HANDLE_;
 }
 
 static WINAPI HRESULT tt_BluetoothGATTGetCharacteristicValue(HANDLE hDevice, void *Characteristic, ULONG DataSize,
                                                               void *ValueBuffer, USHORT *ValueSizeRequired, ULONG Flags)
 {
-    (void)Characteristic; (void)DataSize; (void)ValueBuffer; (void)Flags;
-    if (!ValueSizeRequired) return HR_E_POINTER_;
-    if (!tt_mem_writable(ValueSizeRequired, sizeof(*ValueSizeRequired))) return HR_E_INVALIDARG_;
-    *ValueSizeRequired = 0;
-    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
+    (void)Characteristic; (void)ValueBuffer; (void)Flags;
+    if (DataSize > 0 && DataSize < sizeof(ULONG)) return HR_E_INVALIDARG_;
+    if (ValueSizeRequired) {
+        if (!tt_mem_writable(ValueSizeRequired, sizeof(*ValueSizeRequired))) return HR_E_INVALIDARG_;
+        *ValueSizeRequired = 0;
+    }
+    if (!hDevice || hDevice == INVALID_HANDLE_VALUE) {
+        tt_set_last_error(0);
+        return HR_E_HANDLE_;
+    }
+    tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
     return HR_E_HANDLE_;
 }
 
