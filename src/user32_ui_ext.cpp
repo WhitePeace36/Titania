@@ -716,7 +716,10 @@ static WINAPI BOOL tt_DrawCaptionTempW(HWND hwnd, HDC hdc, const RECT *rect, HFO
     if ((uFlags & 0x0008u /* DC_TEXT */) && pDt) {
         WCHAR buf[256] = {};
         LPCWSTR txt = str;
-        if (!txt && hwnd) { tt_InternalGetWindowText(hwnd, buf, 256); txt = buf; }
+        if (txt) {
+            size_t slen = 0;
+            if (!tt_safe_cwcsnlen(txt, 65536, &slen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        } else if (hwnd) { tt_InternalGetWindowText(hwnd, buf, 256); txt = buf; }
         if (txt && txt[0]) {
             HGDIOBJ oldf = (hFont && pSo) ? pSo(hdc, hFont) : nullptr;
             int oldm = pSbm ? pSbm(hdc, 1 /* TRANSPARENT */) : 0;
@@ -732,6 +735,18 @@ static WINAPI BOOL tt_DrawCaptionTempW(HWND hwnd, HDC hdc, const RECT *rect, HFO
 
 static WINAPI BOOL tt_DrawCaptionTempA(HWND hwnd, HDC hdc, const RECT *rect, HFONT hFont, HICON hIcon, LPCSTR str, UINT uFlags)
 {
+    if (str) {
+        size_t slen = 0;
+        if (!tt_safe_cstrnlen(str, 0x100000u, &slen)) {
+            /* Match Win26100: invalid HDC fails with ERROR_INVALID_HANDLE before touching str */
+            typedef DWORD (WINAPI *got_t)(HGDIOBJ);
+            static void *s_got;
+            auto pGot = u_fn<got_t>(&s_got, "gdi32", "GetObjectType");
+            if (!hdc || (pGot && !pGot((HGDIOBJ)hdc))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+            tt_set_last_error(ERROR_NOACCESS_);
+            return FALSE;
+        }
+    }
     std::u16string w = str ? acp_to_u16(str) : u"";
     return tt_DrawCaptionTempW(hwnd, hdc, rect, hFont, hIcon, str ? (LPCWSTR)w.c_str() : nullptr, uFlags);
 }
@@ -1037,15 +1052,21 @@ static WINAPI DWORD tt_OemKeyScan(WORD wOemChar)
 static WINAPI UINT tt_PrivateExtractIconsW(LPCWSTR szFileName, int nIconIndex, int cxIcon, int cyIcon,
                                            HICON *phicon, UINT *piconid, UINT nIcons, UINT flags)
 {
-    (void)cxIcon; (void)cyIcon; (void)flags;
-    if (!szFileName || !szFileName[0]) return 0;
+    (void)flags;
+    if (!szFileName) return 0;
+    size_t fn_len = 0;
+    if (!tt_safe_cwcsnlen(szFileName, 32768, &fn_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!fn_len) return (UINT)-1;
     typedef UINT (WINAPI *eie_t)(LPCWSTR, int, HICON *, HICON *, UINT);
     static void *slot_;
     auto pEie = u_fn<eie_t>(&slot_, "shell32", "ExtractIconExW");
     if (!pEie) return 0;
-    if (!phicon || nIcons == 0) {
+    if (!phicon) {
         return pEie(szFileName, -1, nullptr, nullptr, 0);
     }
+    if (nIcons == 0) return 0;
+    bool two_sizes = ((cxIcon >> 16) != 0) || ((cyIcon >> 16) != 0);
+    if (two_sizes && (nIcons & 1u)) return 0;
     UINT cnt = pEie(szFileName, nIconIndex, phicon, nullptr, nIcons);
     if (cnt != (UINT)-1 && piconid && (size_t)cnt <= SIZE_MAX / sizeof(UINT) && tt_mem_writable(piconid, (size_t)cnt * sizeof(UINT))) {
         for (UINT i = 0; i < cnt; i++) piconid[i] = (UINT)(nIconIndex >= 0 ? nIconIndex + (int)i : (int)i);
@@ -1056,7 +1077,10 @@ static WINAPI UINT tt_PrivateExtractIconsW(LPCWSTR szFileName, int nIconIndex, i
 static WINAPI UINT tt_PrivateExtractIconsA(LPCSTR szFileName, int nIconIndex, int cxIcon, int cyIcon,
                                            HICON *phicon, UINT *piconid, UINT nIcons, UINT flags)
 {
-    if (!szFileName || !szFileName[0]) return 0;
+    if (!szFileName) return 0;
+    size_t fn_len = 0;
+    if (!tt_safe_cstrnlen(szFileName, 32768, &fn_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!fn_len) return (UINT)-1;
     std::u16string w = acp_to_u16(szFileName);
     return tt_PrivateExtractIconsW((LPCWSTR)w.c_str(), nIconIndex, cxIcon, cyIcon, phicon, piconid, nIcons, flags);
 }

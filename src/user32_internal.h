@@ -197,6 +197,8 @@ struct tt_msgq {
     int users;                 /* other threads using it now (queue_ref): a retired queue is freed at 0 */
     int xwait_fd1;             /* eventfd + 1 (0: none yet; fd 0 is valid): wakes the thread while it waits for another process's reply */
     int xwaiting;              /* 1 while it does: queue_sent writes xwait_fd */
+    uint8_t sync_keys[256];    /* thread's synchronous key state (GetKeyState / GetKeyboardState / SetKeyboardState) */
+    uint64_t sync_key_seq[256];/* last global key_async_seq[] observed or queued for this thread */
 };
 
 #define MAX_WINDOWS TT_XWIN_MAX   /* indexes of the session's HWND table (xwindow.cpp): this process's windows are filled in */
@@ -364,6 +366,8 @@ extern bool altgr_ctrl;
 extern bool alt_alone;
 extern uint8_t key_state[256];
 extern uint8_t key_pressed_async[256];   /* went down since the last GetAsyncKeyState (its bit 0) */
+extern uint64_t key_async_seq[256];      /* bumped on async key_state changes; drives lazy GetKeyState sync on other threads */
+WINAPI SHORT tt_GetKeyState(int vk);
 volatile uint64_t *last_input_word(void);
 extern __thread DWORD last_msg_time;
 bool lb_strings(tt_window *w, UINT m);

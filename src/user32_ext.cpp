@@ -59,7 +59,8 @@ static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
 {
     int len = 0;
     const WCHAR *s = find_string(inst, id, &len);
-    if (!buf || n <= 0) return 0;
+    if (!buf || n < 0) return 0;
+    if (n == 0) return -1;
     if (!s || !len) { buf[0] = 0; return 0; }
     std::u16string w((const char16_t *)s, (size_t)len);
     int r = tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, buf, n);
@@ -130,7 +131,9 @@ static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 {
     if (!a || n <= 0 || n > 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!tt_mem_readable(a, (size_t)n * sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    return new_accel(std::vector<ACCEL_>(a, a + n));
+    std::vector<ACCEL_> v(a, a + n);
+    for (ACCEL_ &e : v) e.fVirt &= 0x7Fu;
+    return new_accel(std::move(v));
 }
 static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)
 {

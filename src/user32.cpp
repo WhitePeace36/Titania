@@ -21,6 +21,10 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
         q->coalesce_mm_idx = -1;
         q->earliest_due = ~0ull;
         q->last_pump_100ns = tt_qpc_fast_100ns();
+        for (int i = 0; i < 256; i++) {
+            q->sync_key_seq[i] = __atomic_load_n(&key_async_seq[i], __ATOMIC_ACQUIRE);
+            q->sync_keys[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;
+        }
         /* (no pin: the queue goes with its thread, tt_user_thread_exit, unless a window of it is left, and every window
          * pins its thread. A late tt_thread_wake(q->owner) by a queue_ref holder of a retired queue lands on
          * type-stable tt_thread memory, process.cpp tt_thread_unref. Lookups of another thread's queue name a thread
@@ -236,6 +240,20 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
                       ((qs == QS_MOUSEMOVE_ && in_system_cursor_move) ? IMO_SYSTEM_ : IMO_HARDWARE_);
         input_src = input_src_pack(dev, org);
     }
+    if (qs == QS_KEY_ && (m == WM_KEYDOWN || m == 0x0104 /* WM_SYSKEYDOWN */ || m == WM_KEYUP || m == 0x0105 /* WM_SYSKEYUP */)) {
+        /* Target thread updates sync_keys when PeekMessage/GetMessage dequeues the key message,
+         * so suppress lazy async-pull in GetKeyState until then (Windows sync vs async key state). */
+        queue_ref qr(t);
+        if (qr.q && qr.q != &dead_queue) {
+            uint8_t vk = (uint8_t)(w & 0xFF);
+            __atomic_store_n(&qr.q->sync_key_seq[vk], __atomic_load_n(&key_async_seq[vk], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+            if (vk == 0x10 || vk == 0x11 || vk == 0x12) {
+                uint8_t lvk = vk == 0x10 ? 0xA0 : vk == 0x11 ? 0xA2 : 0xA4;
+                __atomic_store_n(&qr.q->sync_key_seq[lvk], __atomic_load_n(&key_async_seq[lvk], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+                __atomic_store_n(&qr.q->sync_key_seq[lvk + 1], __atomic_load_n(&key_async_seq[lvk + 1], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+            }
+        }
+    }
     return queue_post(t, h, m, w, l, hw, qs, xc, 0, input_src);
 }
 
@@ -253,6 +271,7 @@ HCURSOR tt_user32::current_cursor = (HCURSOR)(uintptr_t)32512;
 RECT tt_user32::clip_rect; bool tt_user32::clip_active;
 uint8_t tt_user32::key_state[256];             /* bit 7 = down, bit 0 = toggled */
 uint8_t tt_user32::key_pressed_async[256];
+uint64_t tt_user32::key_async_seq[256];
 __thread int tt_user32::thread_dpi_hosting;
 
 /* This process's live windows, in creation order: every walk over "all windows" (children, siblings,
@@ -857,6 +876,8 @@ void tt_user32::nc_calc(tt_window *w, DWORD style, DWORD ex, RECT *r)
         if (ex & 0x4000 /* WS_EX_LEFTSCROLLBAR */) r->left += 17; else r->right -= 17;
     }
     if ((style & WS_HSCROLL) && r->bottom - r->top >= 17) r->bottom -= 17;
+    if (r->right < r->left) r->right = r->left;
+    if (r->bottom < r->top) r->bottom = r->top;
 }
 
 void tt_nc_layout(tt_window *w, tt_nc_parts *p)

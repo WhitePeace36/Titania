@@ -180,9 +180,65 @@ static WINAPI SHORT tt_GetAsyncKeyState(int vk)
     SHORT tap = __atomic_load_n(&key_pressed_async[vk], __ATOMIC_RELAXED) && __atomic_exchange_n(&key_pressed_async[vk], 0, __ATOMIC_RELAXED);
     return (SHORT)(((__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) ? 0x8000 : 0) | tap);
 }
-static WINAPI SHORT tt_GetKeyState(int vk) { if ((unsigned)vk >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } uint8_t v = __atomic_load_n(&key_state[vk], __ATOMIC_RELAXED); return (SHORT)(((v & 0x80) ? 0xFF80 : 0) | (v & 1)); }
-static WINAPI BOOL tt_GetKeyboardState(BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED); return TRUE; }
-static WINAPI BOOL tt_SetKeyboardState(const BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } for (int i = 0; i < 256; i++) __atomic_store_n(&key_state[i], s[i], __ATOMIC_RELAXED); return TRUE; }
+static WINAPI __attribute__((noinline)) SHORT get_key_state_slow(int vk)
+{
+    if ((unsigned)vk >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    tt_thread *me = tt_ensure_thread();
+    bool had_queue = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) != NULL;
+    struct tt_msgq *q = my_queue();
+    if (q == &dead_queue) {
+        uint8_t v = __atomic_load_n(&key_state[vk], __ATOMIC_RELAXED);
+        return (SHORT)(((v & 0x80) ? 0xFF80 : 0) | (v & 1));
+    }
+    if (had_queue) {
+        uint64_t aseq = __atomic_load_n(&key_async_seq[vk], __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&q->sync_key_seq[vk], __ATOMIC_ACQUIRE) != aseq) {
+            q->sync_keys[vk] = __atomic_load_n(&key_state[vk], __ATOMIC_RELAXED);
+            __atomic_store_n(&q->sync_key_seq[vk], aseq, __ATOMIC_RELEASE);
+        }
+    }
+    uint8_t v = q->sync_keys[vk];
+    return (SHORT)(((v & 0x80) ? 0xFF80 : 0) | (v & 1));
+}
+WINAPI SHORT tt_user32::tt_GetKeyState(int vk)
+{
+    tt_thread *me = tt_current();
+    struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
+    if (__builtin_expect((unsigned)vk < 256 && q && q != &dead_queue, 1)) {
+        uint64_t aseq = __atomic_load_n(&key_async_seq[vk], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&q->sync_key_seq[vk], __ATOMIC_ACQUIRE) != aseq, 0)) {
+            q->sync_keys[vk] = __atomic_load_n(&key_state[vk], __ATOMIC_RELAXED);
+            __atomic_store_n(&q->sync_key_seq[vk], aseq, __ATOMIC_RELEASE);
+        }
+        uint8_t v = q->sync_keys[vk];
+        return (SHORT)(((v & 0x80) ? 0xFF80 : 0) | (v & 1));
+    }
+    return get_key_state_slow(vk);
+}
+static WINAPI BOOL tt_GetKeyboardState(BYTE *s)
+{
+    NTSTATUS pst = 0;
+    if (!s || !tt_probe_write_range(s, 256, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    tt_thread *me = tt_current();
+    struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
+    if (!q || q == &dead_queue) {
+        for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;
+        return TRUE;
+    }
+    memcpy(s, q->sync_keys, 256);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetKeyboardState(const BYTE *s)
+{
+    NTSTATUS pst = 0;
+    if (!s || !tt_probe_read_range(s, 256, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    struct tt_msgq *q = my_queue();
+    if (q == &dead_queue) return TRUE;
+    memcpy(q->sync_keys, s, 256);
+    for (int i = 0; i < 256; i++)
+        __atomic_store_n(&q->sync_key_seq[i], __atomic_load_n(&key_async_seq[i], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    return TRUE;
+}
 /* the layout functions work on the xkb keymap (kbdlayout.cpp) */
 static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return tt_kbd_map_vk(l ? l : tt_user_thread_hkl(), c, t); }
 static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_kbd_map_vk(tt_user_thread_hkl(), c, t); }
@@ -233,6 +289,8 @@ static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t);
 static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
 {
     if (n <= 0 || !buf) return 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     UINT scan = (lp >> 16) & 0xFF;
     bool ext = (lp >> 24) & 1, dont_care = (lp >> 25) & 1;
     HANDLE hkl = tt_GetKeyboardLayout(0);
@@ -258,6 +316,7 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     }
     if (len < 0) len = 0;
     if (len > n - 1) len = n - 1;
+    if (!tt_probe_write_range(buf, (size_t)(len + 1) * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, out, (size_t)len * sizeof(WCHAR));
     buf[len] = 0;
     return len;
@@ -446,7 +505,8 @@ static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, i
 #define TT_NOSP __attribute__((no_stack_protector))
 static WINAPI TT_NOSP BOOL tt_GetCursorPos(POINT *p)
 {
-    if (__builtin_expect(!p, 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *p = cursor_pos_get();
     return TRUE;
 }
@@ -672,7 +732,8 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r)
 {
-    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!r || !tt_probe_write_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     pthread_mutex_lock(&input_state_lock);
     bool ca = clip_active;
     RECT cr = clip_rect;
@@ -761,8 +822,10 @@ typedef struct { DWORD cbSize, flags; HCURSOR hCursor; POINT ptScreenPos; } CURS
  * Bug: any cbSize was accepted and a NULL pointer crashed */
 static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
 {
-    if (!ci) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!ci || !tt_probe_read_range(ci, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (ci->cbSize != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_write_range(ci, sizeof *ci, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_get(); return TRUE;
 }
 /* bitmaps from RT_BITMAP resources or .bmp files are DDBs (CreateDIBitmap) or DIB sections
@@ -959,10 +1022,8 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
         bool want_dib = (flags & 0x2000 /* LR_CREATEDIBSECTION */) != 0;
         if (want_dib) {
             struct { BIH_ h; DWORD colors[256]; } bmi = {};
-            if (want_mono) {
-                bmi.h.sz = 40; bmi.h.w = dw; bmi.h.h = dh; bmi.h.planes = 1; bmi.h.bpp = 1;
-                bmi.colors[0] = 0x00000000u; bmi.colors[1] = 0x00FFFFFFu;
-            } else if (is_dib) {
+            /* LR_MONOCHROME is ignored when LR_CREATEDIBSECTION is set (Windows 11 / Wine cursoricon.c) */
+            if (is_dib) {
                 bmi.h = ds.bih;
                 bmi.h.sz = 40;
                 bmi.h.w = dw;
@@ -981,10 +1042,19 @@ static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flag
             }
             void *bits = NULL;
             copy = ((cdibs_t)tt_builtin_lookup("gdi32", "CreateDIBSection"))(screen_dc, &bmi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0);
-        } else if (want_mono || (!is_dib && ds.bm.bpp == 1)) {
-            copy = ((cbmp_t)tt_builtin_lookup("gdi32", "CreateBitmap"))(dw, dh, 1, 1, NULL);
         } else {
-            copy = ((ccb_t)tt_builtin_lookup("gdi32", "CreateCompatibleBitmap"))(screen_dc, dw, dh);
+            bool bw_mono_dib = false;
+            if (is_dib && ds.bm.bpp == 1) {
+                DWORD cols[2] = {};
+                if (((gct_t)tt_builtin_lookup("gdi32", "GetDIBColorTable"))(src, 0, 2, cols) == 2) {
+                    DWORD c0 = cols[0] & 0xFFFFFFu, c1 = cols[1] & 0xFFFFFFu;
+                    bw_mono_dib = (c0 == 0 && c1 == 0xFFFFFFu) || (c0 == 0xFFFFFFu && c1 == 0);
+                }
+            }
+            if (want_mono || (!is_dib && ds.bm.bpp == 1) || bw_mono_dib)
+                copy = ((cbmp_t)tt_builtin_lookup("gdi32", "CreateBitmap"))(dw, dh, 1, 1, NULL);
+            else
+                copy = ((ccb_t)tt_builtin_lookup("gdi32", "CreateCompatibleBitmap"))(screen_dc, dw, dh);
         }
         if (copy) {
             HANDLE od = ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(dst, copy);
@@ -1129,6 +1199,11 @@ static WINAPI BOOL tt_GetCurrentInputMessageSource(INPUT_MESSAGE_SOURCE_ *src)
 {
     if (!src) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(src, sizeof *src, &pst)) {
+        tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
     src->deviceType = cur_input_src_device;

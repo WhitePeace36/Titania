@@ -34,6 +34,7 @@ static HMONITOR monitor_by_flags(int i, bool on_screen, DWORD f)
 }
 static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
 {
+    if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     bool on_screen;
     if (tt_window *w = tt_window_get(h)) {
         int i = window_monitor(w, &on_screen);
@@ -47,31 +48,39 @@ static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
 }
 static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
 {
-    if (!r) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+    if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
+    NTSTATUS pst = 0;
+    if (!r || !tt_probe_read_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
     bool on_screen;
     int i = monitor_from_rect(r, &on_screen);
     return monitor_by_flags(i, on_screen, f);
 }
 static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { RECT r = { p.x, p.y, p.x, p.y }; return tt_MonitorFromRect(&r, f); }
-/* MONITORINFO (40 bytes) or MONITORINFOEX: Windows accepts exactly sizeof(MONITORINFO) and the EX size of the
- * call's character set (GetMonitorInfoA also takes MONITORINFOEXW, it passes anything but MONITORINFOEXA on to the
- * W call); any other cbSize fails with nothing written (Wine's monitor tests: 0, size +-1, -1, 0xdeadbeef). Bug: any
- * cbSize was accepted and the rectangles written; programs probe with cbSize 0 (audit 3.4) */
+/* MONITORINFO (40 bytes) or MONITORINFOEX: Windows validates the monitor handle first
+ * (ERROR_INVALID_MONITOR_HANDLE), then accepts exactly sizeof(MONITORINFO) or the EX size of the
+ * call's character set (GetMonitorInfoA passes anything but MONITORINFOEXA on to the W call). */
 static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
 {
-    if (!mi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (mi->cbSize != offsetof(MONITORINFOEXW, szDevice) && mi->cbSize != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int i = monitor_index(h);
     if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DWORD sz = mi->cbSize;
+    if (sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_write_range(mi, sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     mi->rcMonitor = mi->rcWork = monitor_rect(i);
     mi->dwFlags = tt_wl_monitor(i)->primary ? 1 : 0;
-    if (mi->cbSize == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, tt_wl_monitor(i)->device, 64);
+    if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, tt_wl_monitor(i)->device, 64);
     return TRUE;
 }
 static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
 {
-    if (!mi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    int i = monitor_index(h);
+    if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (mi->cbSize != sizeof(MONITORINFOEXA)) return tt_GetMonitorInfoW(h, (MONITORINFOEXW *)mi);
+    if (!tt_probe_write_range(mi, sizeof(MONITORINFOEXA), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     MONITORINFOEXW w = { sizeof w };
     if (!tt_GetMonitorInfoW(h, &w)) return FALSE;
     mi->rcMonitor = w.rcMonitor; mi->rcWork = w.rcWork; mi->dwFlags = w.dwFlags;
@@ -373,6 +382,11 @@ DC_SIGNAL signal_of(int i, int w, int h)
 static WINAPI LONG tt_GetDisplayConfigBufferSizes(UINT f, UINT *np, UINT *nm)
 {
     if (!np || !nm) return ERROR_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(np, sizeof *np, &pst) || !tt_probe_write_range(nm, sizeof *nm, &pst)) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return ERROR_INVALID_PARAMETER;
+    }
     *np = 0;
     if (!qdc_flags_ok(f)) return ERROR_INVALID_PARAMETER;
     *np = (UINT)tt_wl_monitor_count();
@@ -594,11 +608,14 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
 
 static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
 {
-    if (!h || h->size < sizeof *h) return 31;   /* ERROR_GEN_FAILURE */
+    NTSTATUS pst = 0;
+    if (!h || !tt_probe_read_range(h, sizeof *h, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }   /* ERROR_GEN_FAILURE */
+    if (h->size < sizeof *h) return 31;
     static const struct { UINT type, size; } sizes[] = { { 1, 84 }, { 2, 420 }, { 3, 80 }, { 4, 276 }, { 6, 24 }, { 7, 24 }, { 9, 32 }, { 11, 24 }, { 12, 24 } };
     bool known = false;
     for (auto &s : sizes) if (s.type == h->type) { if (s.size != h->size) return ERROR_INVALID_PARAMETER; known = true; }
     if (!known) return ERROR_INVALID_PARAMETER;
+    if (!tt_probe_write_range(h, h->size, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
     if (h->adapterId.LowPart != dc_luid.LowPart || h->adapterId.HighPart != dc_luid.HighPart) return 31;
     int n = tt_wl_monitor_count();
     if (h->type != 4 && h->id >= (UINT)n) return ERROR_INVALID_PARAMETER;
@@ -846,7 +863,12 @@ uint32_t tt_user32::current_dpi_ctx(void) { return thread_dpi_ctx ? thread_dpi_c
  * carry the output's DPI) */
 static BOOL set_process_dpi_ctx_impl(uint32_t c, bool allow_proc_flag)
 {
-    if (!dpi_ctx_valid(c, real_system_dpi()) || (!allow_proc_flag && (c & DPI_CTX_PROCESS_FLAG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!allow_proc_flag && (c & DPI_CTX_PROCESS_FLAG)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dpi_ctx_valid(c, real_system_dpi())) {
+        /* Valid layout for another system DPI (e.g. 0x1ff11): Windows fails with ERROR_ACCESS_DENIED */
+        tt_set_last_error(dpi_ctx_valid(c, 0) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     dpi_init();
     uint32_t z = 0;
     if (!__atomic_compare_exchange_n(&proc_dpi_ctx, &z, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }

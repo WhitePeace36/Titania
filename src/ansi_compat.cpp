@@ -54,6 +54,10 @@ static int to_ansi(const WCHAR *w, int wl, LPSTR out, int n)
 }
 static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
 {
+    if (!buf || n <= 0) return 0;
+    NTSTATUS pst = 0;
+    size_t probe_len = (size_t)n < 129 ? (size_t)n : 129;
+    if (!tt_probe_write_range(buf, probe_len, &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     WCHAR w[64];
     int k = api<int (WINAPI *)(LONG, LPWSTR, int)>("user32", "GetKeyNameTextW")(lp, w, 64);
     return to_ansi(w, k, buf, n);
@@ -206,11 +210,23 @@ static DWORD syscolor(int i) { return api<DWORD (WINAPI *)(int)>("user32", "GetS
 static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, int x, int y, int cx, int cy, bool wide)
 {
     (void)br;
+    if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) return FALSE;
     if (fn) return fn(dc, data, n);
     if (!data) return FALSE;
     std::u16string w;
-    if (wide) { const WCHAR *s = (const WCHAR *)data; w.assign((const char16_t *)s, n > 0 ? (size_t)n : tt_wcslen(s)); }
-    else { const char *s = (const char *)data; tt::A16 u(s, n > 0 ? n : (int)strlen(s)); w = (const char16_t *)u.c_str(); }
+    if (wide) {
+        const WCHAR *s = (const WCHAR *)data;
+        size_t len = 0;
+        if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n * sizeof(WCHAR), &pst)) return FALSE; len = (size_t)n; }
+        else if (!tt_safe_cwcsnlen(s, 0x100000u, &len)) return FALSE;
+        w.assign((const char16_t *)s, len);
+    } else {
+        const char *s = (const char *)data;
+        size_t len = 0;
+        if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n, &pst)) return FALSE; len = (size_t)n; }
+        else if (!tt_safe_cstrnlen(s, 0x100000u, &len)) return FALSE;
+        tt::A16 u(s, (int)len); w = (const char16_t *)u.c_str();
+    }
     color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), syscolor(COLOR_GRAYTEXT_), false, cx, cy);
     return TRUE;
 }
@@ -231,12 +247,28 @@ static WINAPI BOOL tt_GrayStringA(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data,
 static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, int x, int y, int cx, int cy, UINT flags, bool wide)
 {
     UINT type = flags & 0xF;
+    if (type > DST_BITMAP) return FALSE;
     std::u16string w;
     if (type == DST_TEXT || type == DST_PREFIXTEXT) {
+        if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) {
+            tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
+            return FALSE;
+        }
         if (!l) return FALSE;
         int n = (int)wp;
-        if (wide) { const WCHAR *s = (const WCHAR *)l; w.assign((const char16_t *)s, n > 0 ? (size_t)n : tt_wcslen(s)); }
-        else { const char *s = (const char *)l; tt::A16 u(s, n > 0 ? n : (int)strlen(s)); w = (const char16_t *)u.c_str(); }
+        if (wide) {
+            const WCHAR *s = (const WCHAR *)l;
+            size_t len = 0;
+            if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n * sizeof(WCHAR), &pst)) return FALSE; len = (size_t)n; }
+            else if (!tt_safe_cwcsnlen(s, 0x100000u, &len)) return FALSE;
+            w.assign((const char16_t *)s, len);
+        } else {
+            const char *s = (const char *)l;
+            size_t len = 0;
+            if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n, &pst)) return FALSE; len = (size_t)n; }
+            else if (!tt_safe_cstrnlen(s, 0x100000u, &len)) return FALSE;
+            tt::A16 u(s, (int)len); w = (const char16_t *)u.c_str();
+        }
         if (!cx || !cy) {   /* the size from the text */
             SIZE sz = {};
             api<BOOL (WINAPI *)(HDC, LPCWSTR, int, SIZE *)>("gdi32", "GetTextExtentPoint32W")(dc, (LPCWSTR)w.c_str(), (int)w.size(), &sz);
@@ -275,7 +307,12 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
         return r;
     }
     if (type == DST_COMPLEX) {
+        if (!cx && !cy) return TRUE;
         if (!fn) return FALSE;
+        if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) {
+            tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
+            return FALSE;
+        }
         auto save = api<int (WINAPI *)(HDC)>("gdi32", "SaveDC"); auto restore = api<BOOL (WINAPI *)(HDC, int)>("gdi32", "RestoreDC");
         auto org = api<BOOL (WINAPI *)(HDC, int, int, POINT *)>("gdi32", "OffsetViewportOrgEx");
         int s = save(dc);

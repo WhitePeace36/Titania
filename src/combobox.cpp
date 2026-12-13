@@ -32,6 +32,7 @@
 #define MAKELONG_(a, b) ((LONG)(((WORD)(a)) | ((DWORD)((WORD)(b))) << 16))
 
 void tt_combo_forget(HWND h);
+extern "C" void tt_set_real_class(HWND, const char *);
 namespace {
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -170,12 +171,16 @@ RECT button_rect(Combo *c)
 int list_h(Combo *c)
 {
     if (!drops(c)) { RECT r; client(c->hwnd, &r); return r.bottom - closed_h(c) > 0 ? r.bottom - closed_h(c) : 0; }
-    int h = c->dropped_h - closed_h(c);
-    if (h < 2 * BORDER + (int)send(c->list, LB_GETITEMHEIGHT, 0, 0)) {   /* created too short: show min_visible items */
-        int n = count(c); if (n > c->min_visible) n = c->min_visible; if (n < 1) n = 1;
-        h = n * (int)send(c->list, LB_GETITEMHEIGHT, 0, 0) + 2 * BORDER;
-    }
-    return h;
+    int ih = (int)send(c->list, LB_GETITEMHEIGHT, 0, 0);
+    if (ih <= 0) ih = 16;
+    int nc = 2; /* WS_BORDER (1px top + 1px bottom) on ComboLBox */
+    int avail = c->dropped_h - closed_h(c) - nc - 1;
+    if (c->style & CBS_NOINTEGRALHEIGHT) return (avail > 0 ? avail : 0) + nc;
+    int max_n = avail > 0 ? avail / ih : 0;
+    int cnt = count(c);
+    int n = cnt < max_n ? cnt : max_n;
+    if (n < 0) n = 0;
+    return n * ih + nc;
 }
 
 void layout(Combo *c)
@@ -546,7 +551,7 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
         RECT *r = (RECT *)lp, wr;
         GetWindowRect_(c->hwnd, &wr);
         int w = width(c), lw = c->dropped_width > w ? c->dropped_width : w;
-        *r = { wr.left, wr.top, wr.left + lw, wr.top + (drops(c) ? closed_h(c) + list_h(c) : wr.bottom - wr.top) };
+        *r = { wr.left, wr.top, wr.left + lw, wr.top + (drops(c) ? c->dropped_h : wr.bottom - wr.top) };
         return TRUE;
     }
     case 0x0153:                                                                                        /* CB_SETITEMHEIGHT */
@@ -593,6 +598,8 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     FN("user32", DefWindowProcW, wndproc_t);
     tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(h);   /* the window may go during a notification */
     Combo *c = pin.get();
+    if (m == 0x0081 /* WM_NCCREATE */ || m == 0x0001 /* WM_CREATE */)
+        tt_set_real_class(h, "ComboBox");
     if (m == 0x0001 /* WM_CREATE */) return create(h, (CREATESTRUCT_ *)lp);
     if (!c) return DefWindowProcW_(h, m, wp, lp);
     bool handled;
@@ -678,8 +685,10 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             else if (c->cancel_tick && GetTickCount_() - c->cancel_tick < 250) c->cancel_tick = 0;   /* this click closed the popup list */
             else { c->pressed = true; drop(c, true); c->pressed = false; }
         }
-        return 0;
+        return 1;
     }
+    case 0x0202:                                                        /* WM_LBUTTONUP */
+        return 1;
     case 0x0111: {                                                      /* WM_COMMAND from the children */
         HWND from = (HWND)lp;
         int code = HIWORD_(wp);
@@ -714,7 +723,8 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         else { COMPAREITEMSTRUCT_ *d = (COMPAREITEMSTRUCT_ *)lp; d->CtlType = 3; d->CtlID = id; d->hwndItem = h; }
         return c->parent ? send(c->parent, m, (WPARAM)id, lp) : 0;
     }
-    case 0x0133: case 0x0134:                                           /* WM_CTLCOLOREDIT / WM_CTLCOLORLISTBOX */
+    case 0x0132: case 0x0133: case 0x0134: case 0x0135:                 /* WM_CTLCOLOR* */
+    case 0x0136: case 0x0137: case 0x0138:
         if (c->parent) return send(c->parent, m, wp, lp);
         break;
     case 0x0082: {                                                      /* WM_NCDESTROY */

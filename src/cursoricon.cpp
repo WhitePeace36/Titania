@@ -333,7 +333,8 @@ template <class E> int pick_entry(const E *e, int n, int cx, int cy, bool cursor
 
 static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int cx, int cy, UINT flags)
 {
-    if (!dir) return 0;
+    NTSTATUS pst = 0;
+    if (!dir || !tt_probe_read_range(dir, sizeof(icondir), &pst)) return 0;
     const icondir *d = (const icondir *)dir;
     /* Windows 26100 takes an unknown type (oracle p13.res.icon.lookup_bad_type: 5 finds an icon); the other kind's is refused */
     if (d->reserved || d->type == (icon ? 2 : 1) || !d->count) return 0;
@@ -342,10 +343,12 @@ static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int
     bool mono = flags & LR_MONOCHROME;
     if (icon) {
         const grpiconentry *e = (const grpiconentry *)(d + 1);
+        if (!tt_probe_read_range(e, (size_t)d->count * sizeof *e, &pst)) return 0;
         int i = pick_entry(e, d->count, cx, cy, false, mono);
         return i >= 0 ? e[i].id : 0;
     }
     const grpcursorentry *e = (const grpcursorentry *)(d + 1);
+    if (!tt_probe_read_range(e, (size_t)d->count * sizeof *e, &pst)) return 0;
     int i = pick_entry(e, d->count, cx, cy, true, mono);
     return i >= 0 ? e[i].id : 0;
 }
@@ -603,7 +606,9 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         BYTE tmp[65536]; size_t got;
         while ((got = fread(tmp, 1, sizeof tmp, f)) > 0 && buf.size() < 16 * 1024 * 1024) buf.insert(buf.end(), tmp, tmp + got);
         fclose(f);
+        tt_set_last_error(0);
         HICON h = from_file_data(buf.data(), buf.size(), icon, cx, cy, flags);
+        if (!h) tt_set_last_error(0);
         if (__builtin_expect(tt_debug, 0)) {
             icon_ref o = get_icon(h);
             log_cursor_create("LoadFromFile", h, icon, o ? o->w : cx, o ? o->h : cy, o ? o->hx : 0, o ? o->hy : 0, p ? p : u.c_str());
@@ -919,7 +924,8 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
         ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), nullptr);
         std::vector<uint32_t> c(o->argb);
         if (!o->alpha) for (uint32_t &p : c) p &= 0xFFFFFF;
-        ii->hbmColor = make_dib(o->w, o->h, c.data(), nullptr);
+        /* Windows GetIconInfo always returns a 32-bpp DDB for hbmColor, never a DIB section. */
+        ii->hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(o->w, o->h, 1, 32, c.data());
     }
     return TRUE;
 }

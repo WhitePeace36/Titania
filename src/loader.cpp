@@ -2152,6 +2152,18 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
     return hit;
 }
 
+/* user32's string bundle 1 (ids 0-15): id 2 = "Error", id 13 = "&More Windows..." (Wine user32:resource) */
+static std::vector<uint8_t> user32_core_strings()
+{
+    std::vector<uint8_t> b;
+    for (int i = 0; i < 16; i++) {
+        const char16_t *t = i == 2 ? u"Error" : i == 13 ? u"&More Windows..." : nullptr;
+        uint16_t n = t ? (uint16_t)std::char_traits<char16_t>::length(t) : 0;
+        b.insert(b.end(), (const uint8_t *)&n, (const uint8_t *)&n + 2);
+        if (n) b.insert(b.end(), (const uint8_t *)t, (const uint8_t *)(t + n));
+    }
+    return b;
+}
 /* user32's string bundle 51 (ids 800-815): the MessageBox button texts programs load with LoadString(user32, 800..810) */
 static std::vector<uint8_t> user32_button_strings()
 {
@@ -2166,12 +2178,15 @@ static std::vector<uint8_t> user32_button_strings()
 }
 /* Build a real PE .rsrc section for a base builtin DLL (RT_STRING for user32, RT_MESSAGETABLE for
  * ntdll/kernelbase/kernel32 + RT_VERSION for all base builtins), identical in memory and tt_builtin_image_file.
- * Types in ascending id order, as the resource directory needs. Never called in a signal handler. */
+ * Types and names in ascending id order, as the resource directory needs. Never called in a signal handler. */
 static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_rva)
 {
     struct rsrc_item { uint16_t type_id, name_id; std::vector<uint8_t> data; };
     std::vector<rsrc_item> items;
-    if (!strcmp(lname, "user32")) items.push_back({ 6 /* RT_STRING */, 800 / 16 + 1, user32_button_strings() });
+    if (!strcmp(lname, "user32")) {
+        items.push_back({ 6 /* RT_STRING */, 1, user32_core_strings() });
+        items.push_back({ 6 /* RT_STRING */, 800 / 16 + 1, user32_button_strings() });
+    }
     std::vector<uint8_t> mt = tt_builtin_messagetable(lname);
     if (!mt.empty()) items.push_back({ 11 /* RT_MESSAGETABLE */, 1, std::move(mt) });
     std::string dll = std::string(lname) + ".dll";
@@ -2179,28 +2194,42 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
     if (!ver.empty()) items.push_back({ 16 /* RT_VERSION */, 1, std::move(ver) });
     if (items.empty()) return {};
 
-    const uint32_t nt = (uint32_t)items.size();
+    /* Group consecutive items by type_id (already sorted in ascending type_id and name_id order). */
+    struct type_grp { uint16_t type_id; uint32_t first, count; uint32_t dir_off; };
+    std::vector<type_grp> groups;
+    for (uint32_t i = 0; i < items.size(); i++) {
+        if (groups.empty() || groups.back().type_id != items[i].type_id)
+            groups.push_back({ items[i].type_id, i, 1, 0 });
+        else groups.back().count++;
+    }
+    const uint32_t nt = (uint32_t)groups.size();
+    const uint32_t ni = (uint32_t)items.size();
     uint32_t at = 16u + 8u * nt;   /* past root directory */
-    std::vector<uint32_t> type_dir(nt), name_dir(nt), entry(nt), data_off(nt);
-    for (uint32_t i = 0; i < nt; i++) { type_dir[i] = at; at += 24; name_dir[i] = at; at += 24; }
-    for (uint32_t i = 0; i < nt; i++) { entry[i] = at; at += 16; }
-    for (uint32_t i = 0; i < nt; i++) { at = (at + 15u) & ~15u; data_off[i] = at; at += (uint32_t)items[i].data.size(); }
+    for (auto &g : groups) { g.dir_off = at; at += 16u + 8u * g.count; }
+    std::vector<uint32_t> name_dir(ni), entry(ni), data_off(ni);
+    for (uint32_t i = 0; i < ni; i++) { name_dir[i] = at; at += 24; }
+    for (uint32_t i = 0; i < ni; i++) { entry[i] = at; at += 16; }
+    for (uint32_t i = 0; i < ni; i++) { at = (at + 15u) & ~15u; data_off[i] = at; at += (uint32_t)items[i].data.size(); }
     std::vector<uint8_t> rs(at, 0);
     auto w16 = [&](uint32_t off, uint16_t v) { memcpy(&rs[off], &v, 2); };
     auto w32 = [&](uint32_t off, uint32_t v) { memcpy(&rs[off], &v, 4); };
     w16(14, (uint16_t)nt);   /* root NumberOfIdEntries */
-    for (uint32_t i = 0; i < nt; i++) {
-        w32(16u + 8u * i, items[i].type_id);
-        w32(16u + 8u * i + 4u, type_dir[i] | 0x80000000u);
-        w16(type_dir[i] + 14u, 1);
-        w32(type_dir[i] + 16u, items[i].name_id);
-        w32(type_dir[i] + 20u, name_dir[i] | 0x80000000u);
-        w16(name_dir[i] + 14u, 1);
-        w32(name_dir[i] + 16u, 0x0409);   /* en-US */
-        w32(name_dir[i] + 20u, entry[i]);
-        w32(entry[i], rsrc_rva + data_off[i]);
-        w32(entry[i] + 4u, (uint32_t)items[i].data.size());
-        if (!items[i].data.empty()) memcpy(rs.data() + data_off[i], items[i].data.data(), items[i].data.size());
+    for (uint32_t gi = 0; gi < nt; gi++) {
+        const auto &g = groups[gi];
+        w32(16u + 8u * gi, g.type_id);
+        w32(16u + 8u * gi + 4u, g.dir_off | 0x80000000u);
+        w16(g.dir_off + 14u, (uint16_t)g.count);
+        for (uint32_t k = 0; k < g.count; k++) {
+            uint32_t i = g.first + k;
+            w32(g.dir_off + 16u + 8u * k, items[i].name_id);
+            w32(g.dir_off + 20u + 8u * k, name_dir[i] | 0x80000000u);
+            w16(name_dir[i] + 14u, 1);
+            w32(name_dir[i] + 16u, 0x0409);   /* en-US */
+            w32(name_dir[i] + 20u, entry[i]);
+            w32(entry[i], rsrc_rva + data_off[i]);
+            w32(entry[i] + 4u, (uint32_t)items[i].data.size());
+            if (!items[i].data.empty()) memcpy(rs.data() + data_off[i], items[i].data.data(), items[i].data.size());
+        }
     }
     return rs;
 }

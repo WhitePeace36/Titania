@@ -862,6 +862,14 @@ static WINAPI HGDIOBJ tt_GetSysColorBrush(int i)
 }
 static WINAPI BOOL tt_SetSysColors(int n, const INT *idx, const COLORREF *c)
 {
+    if (n == 0) return TRUE;
+    NTSTATUS pst = 0;
+    if (n < 0 || n > 0x10000 || !idx || !c ||
+        !tt_probe_read_range(idx, (size_t)n * sizeof(INT), &pst) ||
+        !tt_probe_read_range(c, (size_t)n * sizeof(COLORREF), &pst)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     gdi_guard g;
     for (int k = 0; k < n; k++) if (idx[k] >= 0 && idx[k] < 31) {
         sys_colors[idx[k]] = c[k] & 0xFFFFFF;

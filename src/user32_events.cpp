@@ -8,7 +8,8 @@ void tt_nc_paint(HWND h);
 LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool tt_nc_syscommand(HWND h, WPARAM wp, LPARAM lp);
 bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp);
-void tt_menu_cancel_mode(void);                                 /* menu.cpp */
+void tt_menu_cancel_mode(HWND h);                               /* menu.cpp */
+void tt_scroll_created(HWND h, DWORD style);                    /* scrollbar.cpp */
 bool tt_menu_in_mode(void);
 /* ------------------------------------------------------------------ moving and sizing toplevels
  * Wayland clients cannot place their windows: the compositor moves and resizes them
@@ -30,7 +31,16 @@ bool tt_menu_in_mode(void);
 HWND tt_user32::set_capture(HWND h)
 {
     HWND o = __atomic_exchange_n(&capture_hwnd, h, __ATOMIC_ACQ_REL);
-    if (o && o != h && tt_window_get(o)) send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
+    if (o && o != h) {
+        if (tt_window *ow = tt_window_get(o)) {
+            window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, ow);
+            send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
+        }
+    }
+    if (h && h != o) {
+        if (tt_window *hw = tt_window_get(h))
+            window_event(0x0008 /* EVENT_SYSTEM_CAPTURESTART */, hw);
+    }
     return o;
 }
 /* Menu tracking takes capture on the owner even if the owner already holds capture (notifying it with
@@ -50,11 +60,11 @@ HWND tt_user_menu_capture(HWND h, bool enter)
 static const LPARAM TT_SC_RESTORE_FOCUS = 0x54540282;
 static void clear_mouse_buttons(void)
 {
-    __atomic_and_fetch(&key_state[1], (uint8_t)~0x80, __ATOMIC_RELAXED);
-    __atomic_and_fetch(&key_state[2], (uint8_t)~0x80, __ATOMIC_RELAXED);
-    __atomic_and_fetch(&key_state[4], (uint8_t)~0x80, __ATOMIC_RELAXED);
-    __atomic_and_fetch(&key_state[5], (uint8_t)~0x80, __ATOMIC_RELAXED);
-    __atomic_and_fetch(&key_state[6], (uint8_t)~0x80, __ATOMIC_RELAXED);
+    static const uint8_t vks[5] = { 1, 2, 4, 5, 6 };
+    for (uint8_t vk : vks) {
+        __atomic_and_fetch(&key_state[vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
+    }
 }
 void tt_user_on_pointer_buttons_lost(void)
 {
@@ -163,7 +173,10 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case 0x0085 /* WM_NCPAINT */: if (w) tt_nc_paint(h); return 0;
     case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A6:   /* WM_NCMOUSEMOVE ... */
         return tt_nc_mouse(h, m, wp, lp);
-    case WM_NCCREATE: return TRUE;
+    case WM_NCCREATE:
+        if (w && (w->style & (WS_HSCROLL | WS_VSCROLL)))
+            ::tt_scroll_created(h, w->style);
+        return TRUE;
     case WM_SHOWWINDOW: {   /* from ShowOwnedPopups (lp: SW_PARENTCLOSING / SW_PARENTOPENING), not ShowWindow (0) */
         if (!lp || !w || !w->owner || tt_is_child(w) || !w->visible == !wp) return 0;
         if (wp && !w->hidden_by_owner) return 0;   /* shown again only when hidden this way */
@@ -177,9 +190,31 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         if (LOWORD_(wp) && w && !w->minimized && !focus_within(h)) tt_SetFocus(h);
         return 0;
     case 0x001F /* WM_CANCELMODE */: {
-        ::tt_menu_cancel_mode();
+        ::tt_menu_cancel_mode(h);
         if (!::tt_menu_in_mode() && capture_hwnd == h) set_capture(NULL);
         return 0;
+    }
+    case 0x0132 /* WM_CTLCOLORMSGBOX */:
+    case 0x0133 /* WM_CTLCOLOREDIT */:
+    case 0x0134 /* WM_CTLCOLORLISTBOX */:
+    case 0x0135 /* WM_CTLCOLORBTN */:
+    case 0x0136 /* WM_CTLCOLORDLG */:
+    case 0x0137 /* WM_CTLCOLORSCROLLBAR */:
+    case 0x0138 /* WM_CTLCOLORSTATIC */: {
+        typedef DWORD (WINAPI *gsc_t)(int);
+        typedef HANDLE (WINAPI *gscb_t)(int);
+        typedef DWORD (WINAPI *stc_t)(HDC, DWORD);
+        typedef DWORD (WINAPI *sbc_t)(HDC, DWORD);
+        static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+        static gscb_t gscb = (gscb_t)tt_builtin_lookup("user32", "GetSysColorBrush");
+        static stc_t stc = (stc_t)tt_builtin_lookup("gdi32", "SetTextColor");
+        static sbc_t sbc = (sbc_t)tt_builtin_lookup("gdi32", "SetBkColor");
+        int bg = (m == 0x0137) ? 0 /* COLOR_SCROLLBAR */
+               : (m == 0x0135 || m == 0x0136 || m == 0x0138) ? 15 /* COLOR_3DFACE */
+               : 5 /* COLOR_WINDOW */;
+        int fg = (m == 0x0135 || m == 0x0136 || m == 0x0138) ? 18 /* COLOR_BTNTEXT */ : 8 /* COLOR_WINDOWTEXT */;
+        if (wp && gsc && stc && sbc) { stc((HDC)wp, gsc(fg)); sbc((HDC)wp, gsc(bg)); }
+        return gscb ? (LRESULT)gscb(bg) : 0;
     }
     case 0x0011 /* WM_QUERYENDSESSION */: return TRUE;
     case WM_PAINT: {   /* validate (and erase) like BeginPaint/EndPaint */
@@ -254,7 +289,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         tt_nc_key(h, m, wp, lp);
         return 0;
     case WM_SYSKEYUP: case WM_SYSCHAR:
-        if (m == WM_SYSKEYUP && wp == 0x79 /* VK_F10 */ && (__atomic_load_n(&key_state[0x10], __ATOMIC_RELAXED) & 0x80)) { send_message(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, (LPARAM)-1); return 0; }   /* Shift+F10 */
+        if (m == WM_SYSKEYUP && wp == 0x79 /* VK_F10 */ && (tt_GetKeyState(0x10) & 0x8000)) { send_message(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, (LPARAM)-1); return 0; }   /* Shift+F10 */
         tt_nc_key(h, m, wp, lp);   /* Alt, F10 and Alt+letter open the menu bar */
         return 0;
     case WM_KEYUP:   /* the context menu key */
@@ -646,7 +681,9 @@ static void focus_event(tt_window *w, bool focused)
             TT_TRACE("user32: focus pointer-mode update dropped (queue full)\n");
     }
     else {
-        for (uint8_t &k : key_state) __atomic_and_fetch(&k, 1, __ATOMIC_RELAXED);   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
+        for (int i = 0; i < 256; i++)   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
+            if (__atomic_fetch_and(&key_state[i], 1, __ATOMIC_RELAXED) & 0x80)
+                __atomic_add_fetch(&key_async_seq[i], 1, __ATOMIC_RELEASE);
         __atomic_store_n(&input_dead, (WCHAR)0, __ATOMIC_RELAXED);
         __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
         if (alive(w)) {
@@ -901,6 +938,7 @@ void tt_user32::set_key_state(uint8_t vk, bool down)
     } else {
         __atomic_and_fetch(&key_state[vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
     }
+    __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
     uint8_t g = generic_vk(vk);
     if (g != vk) {   /* the generic modifier VKs mirror L/R */
         uint8_t l = g == 0x10 ? 0xA0 : g == 0x11 ? 0xA2 : 0xA4;
@@ -910,6 +948,7 @@ void tt_user32::set_key_state(uint8_t vk, bool down)
         }
         else
             __atomic_and_fetch(&key_state[g], (uint8_t)~0x80, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE);
     }
 }
 static bool alt_down(void) { return (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0; }
@@ -1168,7 +1207,9 @@ void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint3
 static void locks_event(HANDLE hkl, bool caps, bool num)   /* hkl: the layout the user switched to, or NULL */
 {
     if (caps) __atomic_or_fetch(&key_state[0x14], 1, __ATOMIC_RELAXED); else __atomic_and_fetch(&key_state[0x14], (uint8_t)~1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&key_async_seq[0x14], 1, __ATOMIC_RELEASE);
     if (num) __atomic_or_fetch(&key_state[0x90], 1, __ATOMIC_RELAXED); else __atomic_and_fetch(&key_state[0x90], (uint8_t)~1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&key_async_seq[0x90], 1, __ATOMIC_RELEASE);
     if (hkl) {
         tt_window *f = tt_window_get(focus_hwnd);
         if (!f) f = tt_window_get(active_hwnd);
@@ -1323,6 +1364,7 @@ static void pointer_button(tt_window *w, const mouse_button &b, bool down)
     if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(b.msg, cursor_pos_get(), b.x)) return;
     if (down) { __atomic_store_n(&key_pressed_async[b.vk], 1, __ATOMIC_RELAXED); __atomic_or_fetch(&key_state[b.vk], 0x80, __ATOMIC_RELAXED); }
     else __atomic_and_fetch(&key_state[b.vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&key_async_seq[b.vk], 1, __ATOMIC_RELEASE);
     post_mouse(w, b.msg, (WPARAM)b.x << 16);
 }
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down)

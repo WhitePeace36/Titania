@@ -602,9 +602,26 @@ void gdi_window_destroyed(tt_window *w)
     gdi_guard g;
     for (size_t i = 0; i < own_dcs.size(); i++) if (own_dcs[i].first == w->hwnd) { if (gdi_dc *dc = gdi_get_dc(own_dcs[i].second)) dc_free(dc); own_dcs.erase(own_dcs.begin() + (long)i); break; }
     for (const auto &e : class_dcs) if (gdi_dc *dc = gdi_get_dc(e.second); dc && dc->hwnd == w->hwnd) {
-        dc->hwnd = nullptr; dc->surface = default_bitmap;
+        dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
+        dc->dcex_rgn = nullptr; dc->dcex_flags = 0;
         if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
     }
+    /* free same-thread cache DCs belonging to the destroyed window (Windows invalidates active cache DCs on DestroyWindow);
+     * detach cross-thread racing DCs so concurrent GetClipBox sees NULLREGION instead of ERROR */
+    pthread_t cur_thr = pthread_self();
+    std::vector<gdi_dc *> dead_cache;
+    for (gdi_obj *o : table)
+        if (o && o->type == G_DC) {
+            gdi_dc *dc = static_cast<gdi_dc *>(o);
+            if (dc->kind == 1 && dc->hwnd == w->hwnd) {
+                if (pthread_equal(dc->owner_thread, cur_thr)) dead_cache.push_back(dc);
+                else {
+                    dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
+                    if (dc->visrgn) pixman_region32_clear(dc->visrgn);
+                }
+            }
+        }
+    for (gdi_dc *dc : dead_cache) dc_free(dc);
     for (size_t i = 0; i < surfaces.size(); i++) if (surfaces[i].top == w->hwnd) {
         /* a DC another thread got before the window went (GetDCEx, not yet released) draws into nothing from now
          * on (bug: it kept the freed surface; GetClipBox read it, tests/repaint.c's update race under make asan) */
@@ -627,9 +644,17 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     RECT sr; tt_window_surface_rect(top, &sr);
     LONG cx, cy; tt_window_client_origin(w, &cx, &cy);   /* screen coordinates, through every ancestor */
     int cw, ch; client_size(w, &cw, &ch);
+    tt_window *pw_win = (!dc->whole_window && w->parent && (w->style & 0x40000000 /* WS_CHILD */) &&
+                         w->cls && (w->cls->style & 0x80 /* CS_PARENTDC */) && (flags & DCX_USESTYLE_))
+                        ? tt_window_get(w->parent) : nullptr;
     if (dc->whole_window) {
         dc->origin = { cx - w->client.left - sr.left, cy - w->client.top - sr.top };
         dc->vis = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    } else if (pw_win) {
+        dc->origin = { cx - sr.left, cy - sr.top };
+        LONG px, py; tt_window_client_origin(pw_win, &px, &py);
+        int pw, ph; client_size(pw_win, &pw, &ph);
+        dc->vis = { px - cx, py - cy, px - cx + pw, py - cy + ph };
     } else {
         dc->origin = { cx - sr.left, cy - sr.top };
         dc->vis = { 0, 0, cw, ch };
@@ -643,6 +668,8 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     pixman_region32_fini(dc->visrgn);
     if (w->overlay && !tt_is_child(w)) {   /* a menu drawn into its owner's surface: its own rectangle */
         pixman_region32_init_rect(dc->visrgn, dc->origin.x + dc->vis.left, dc->origin.y + dc->vis.top, (unsigned)std::max(0L, (long)(dc->vis.right - dc->vis.left)), (unsigned)std::max(0L, (long)(dc->vis.bottom - dc->vis.top)));
+    } else if (pw_win) {
+        tt_window_visible_region(pw_win, false, false, (pw_win->style & 0x04000000) != 0, dc->visrgn);
     } else tt_window_visible_region(w, dc->whole_window, flags & DCX_CLIPCHILDREN_, flags & DCX_CLIPSIBLINGS_, dc->visrgn);
     /* a window UpdateLayeredWindow shows has no surface to paint on: drawing into it (WM_PAINT, GetDC) does
      * not show, as on Windows (bug, topic 99: a WM_PAINT painted over the picture it had been handed) */
@@ -653,6 +680,17 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
         pixman_region32_translate(&u, dc->origin.x, dc->origin.y);
         pixman_region32_intersect(dc->visrgn, dc->visrgn, &u);
         pixman_region32_fini(&u);
+    }
+    if (dc->dcex_rgn && (dc->dcex_flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_))) {
+        if (gdi_region *r = get_region(dc->dcex_rgn)) {
+            pixman_region32_t u; pixman_region32_init(&u);
+            pixman_region32_copy(&u, &r->r);
+            /* GetDCEx clip region is in screen coordinates; visrgn is in toplevel surface coordinates */
+            pixman_region32_translate(&u, -sr.left, -sr.top);
+            if (dc->dcex_flags & DCX_INTERSECTRGN_) pixman_region32_intersect(dc->visrgn, dc->visrgn, &u);
+            else pixman_region32_subtract(dc->visrgn, dc->visrgn, &u);
+            pixman_region32_fini(&u);
+        }
     }
     return true;
 }
@@ -774,23 +812,66 @@ static HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     bool is_own = !whole && w->cls && (w->cls->style & 0x20);   /* CS_OWNDC */
     bool is_cls = !whole && !is_own && w->cls && (w->cls->style & 0x40);   /* CS_CLASSDC */
-    if (is_own) for (auto &e : own_dcs) if (e.first == hwnd) { if (gdi_dc *dc = gdi_get_dc(e.second)) { place_window_dc(dc, flags); return e.second; } }
-    if (is_cls) for (auto &e : class_dcs) if (e.first == w->cls->serial) { if (gdi_dc *dc = gdi_get_dc(e.second)) { dc->hwnd = hwnd; dc->whole_window = false; place_window_dc(dc, flags); return e.second; } }
+    bool rtl = (w->exstyle & 0x400000u /* WS_EX_LAYOUTRTL */) != 0;
+    if (is_own) for (auto &e : own_dcs) if (e.first == hwnd) {
+        if (gdi_dc *dc = gdi_get_dc(e.second)) {
+            if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
+            if (!dc->in_paint) place_window_dc(dc, flags);
+            return e.second;
+        }
+    }
+    if (is_cls) for (auto &e : class_dcs) if (e.first == w->cls->serial) {
+        if (gdi_dc *dc = gdi_get_dc(e.second)) {
+            if (dc->hwnd != hwnd) { dc->dcex_rgn = nullptr; dc->dcex_flags = 0; dc->in_paint = false; }
+            dc->hwnd = hwnd; dc->whole_window = false;
+            if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
+            if (!dc->in_paint) place_window_dc(dc, flags);
+            return e.second;
+        }
+    }
     gdi_dc *dc = new_dc(1);
     dc->hwnd = hwnd; dc->whole_window = whole;
+    dc->owner_thread = pthread_self();
+    if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
     place_window_dc(dc, flags);
     HDC h = (HDC)gdi_add(dc);
     if (h && is_own) own_dcs.push_back({ hwnd, h });
     else if (h && is_cls) class_dcs.push_back({ w->cls->serial, h });
     return h;
 }
+extern "C" void tt_gdi_window_resized(HWND hwnd)
+{
+    gdi_guard g;
+    /* shortcut: re-placing active window DCs on resize keeps the surface valid and expands BeginPaint's clip
+     * to the new client rect (matching dce.c:428/482), without preserving pre-resize partial update clips (dce.c:417) */
+    for (gdi_obj *o : table)
+        if (o && o->type == G_DC) {
+            gdi_dc *dc = static_cast<gdi_dc *>(o);
+            if (dc->kind == 1 && dc->hwnd == hwnd) place_window_dc(dc, DCX_USESTYLE_);
+        }
+}
 static WINAPI HDC tt_GetDC(HWND h) { return window_dc(h, false); }
 static WINAPI HDC tt_GetWindowDC(HWND h) { return window_dc(h, true); }
 static WINAPI HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
 {
-    HDC dc = window_dc(h, flags & DCX_WINDOW_, flags);
-    if (dc && clip && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_))) tt_ExtSelectClipRgn(dc, clip, (flags & DCX_INTERSECTRGN_) ? 1 /* RGN_AND */ : 4 /* RGN_DIFF */);
-    return dc;
+    HDC h_dc = window_dc(h, flags & DCX_WINDOW_, flags);
+    if (h_dc && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_))) {
+        gdi_guard g;
+        if (gdi_dc *dc = gdi_get_dc(h_dc)) {
+            if (dc->dcex_rgn && dc->dcex_rgn != clip) {
+                if (gdi_obj *o = gdi_get(dc->dcex_rgn)) destroy(o);
+            }
+            if (clip && clip != (HGDIOBJ)(uintptr_t)1 && get_region(clip)) {
+                dc->dcex_rgn = clip;
+                dc->dcex_flags = flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_);
+            } else {
+                dc->dcex_rgn = nullptr;
+                dc->dcex_flags = 0;
+            }
+            if (dc->hwnd) place_window_dc(dc, flags);
+        }
+    }
+    return h_dc;
 }
 static WINAPI int tt_ReleaseDC(HWND hwnd, HDC h)
 {
@@ -804,8 +885,12 @@ static WINAPI int tt_ReleaseDC(HWND hwnd, HDC h)
         collect_present_locked(dc, jobs);
         if (dc->kind == 1 || dc->kind == 2) {   /* memory DCs are deleted with DeleteDC */
             bool is_own = false;
-            for (auto &e : own_dcs) if (e.second == h) { place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }   /* EndPaint's clip ends with it */
-            if (!is_own) for (auto &e : class_dcs) if (e.second == h) { if (dc->hwnd) place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }
+            for (auto &e : own_dcs) if (e.second == h) { if (dc->hwnd && !dc->in_paint) place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }
+            if (!is_own) for (auto &e : class_dcs) if (e.second == h) { if (dc->hwnd && !dc->in_paint) place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }
+            if (dc->kind == 1 && !dc->hwnd) {
+                if (!is_own) dc_free(dc);   /* reclaim detached cross-thread cache DC */
+                return 0;                   /* window destroyed */
+            }
             if (!is_own) dc_free(dc);
             ret = 1;
         }
@@ -850,11 +935,15 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
     pixman_box32_t *e = pixman_region32_extents(&upd);
     if (pixman_region32_not_empty(&upd))
         ps->rcPaint = { std::max(0, e->x1), std::max(0, e->y1), std::min(cw, e->x2), std::min(ch, e->y2) };
+    bool is_parent_dc = w->parent && (w->style & 0x40000000 /* WS_CHILD */) && w->cls && (w->cls->style & 0x80 /* CS_PARENTDC */);
     {
         gdi_guard g;
         if (gdi_dc *d = gdi_get_dc(dc); d && d->visrgn) {
-            pixman_region32_translate(&upd, d->origin.x, d->origin.y);
-            pixman_region32_intersect(d->visrgn, d->visrgn, &upd);
+            d->in_paint = true;
+            if (!is_parent_dc) {
+                pixman_region32_translate(&upd, d->origin.x, d->origin.y);
+                pixman_region32_intersect(d->visrgn, d->visrgn, &upd);
+            }
         }
     }
     pixman_region32_fini(&upd);
@@ -865,6 +954,10 @@ static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!ps) return FALSE;
+    {
+        gdi_guard g;
+        if (gdi_dc *d = gdi_get_dc(ps->hdc)) d->in_paint = false;
+    }
     tt_ReleaseDC(h, ps->hdc);
     return TRUE;
 }

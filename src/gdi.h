@@ -126,6 +126,10 @@ struct gdi_dc : gdi_obj {
     RECT bounds = {}; bool track_bounds = false;
     RECT dirty = {}; bool has_dirty = false;   /* window DCs: what changed, for presentation */
     pixman_region32_t *visrgn = nullptr;       /* window DCs: where they may draw (surface pixels), NULL: all of vis */
+    HGDIOBJ dcex_rgn = nullptr;                /* GetDCEx owned clip region (screen coords); deleted on release/replace/destroy */
+    DWORD dcex_flags = 0;                      /* DCX_INTERSECTRGN / DCX_EXCLUDERGN */
+    pthread_t owner_thread = 0;                /* thread that acquired this window DC */
+    bool in_paint = false;                     /* BeginPaint active: preserve paint clip on own/class DC until EndPaint */
     struct gdi_mf *mf = nullptr;               /* metafile DCs: the recording (metafile.cpp) */
     struct gdi_print *print = nullptr;         /* printer DCs and ICs: the printer, its page and job (gdi.cpp) */
     int playing = 0;                           /* metafiles being played into it (GdiIsPlayMetafileDC) */

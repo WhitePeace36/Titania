@@ -183,9 +183,12 @@ static void popup_map(struct tt_wl_window *ww)
 {
     if (!ww || !ww->win || !wl.compositor || !wl.wm_base || ww->popup || ww->xdg) return;
     if (ww->grab && ngrab && grab_stack[ngrab - 1] != ww) ww->parent = grab_stack[ngrab - 1];   /* nested menus */
-    if (!ww->parent || ww->parent == ww || !ww->parent->win || !ww->parent->shown) return;
+    if (!ww->parent || ww->parent == ww || !ww->parent->win || !ww->parent->shown || !ww->parent->configured) return;
     bool parent_layer = ww->parent->is_layer && ww->parent->layer_surf != NULL;
     if (!parent_layer && !ww->parent->xdg) return;
+    /* xdg-shell requires the parent xdg_surface to be mapped (configured + buffer attached) before get_popup;
+     * Weston 15 segfaults if get_popup references an unmapped toplevel (Wine user32:menu test_mbs_help). */
+    if (!parent_layer && !ww->parent->attached_buf && !ww->parent->vk_surface && !ww->parent->vk_extras) return;
     if (ww->parent->is_popup && !ww->parent->popup) return;
     if (!ww->surface) {
         ww->surface = wl_compositor_create_surface(wl.compositor);

@@ -1003,27 +1003,32 @@ static WINAPI BOOL tt_IsMouseInPointerEnabled(void)
 static WINAPI BOOL tt_GetPointerDevices(UINT32 *deviceCount, void *pointerDevices)
 {
     if (!deviceCount) return no_pointer();
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(deviceCount, sizeof *deviceCount, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     UINT32 cap = 0;
     memcpy(&cap, deviceCount, sizeof cap);
     pthread_mutex_lock(&pointer_lock);
-    UINT32 total = (UINT32)pointer_devices.size();
+    std::vector<PointerDevice> snap = pointer_devices;
+    pthread_mutex_unlock(&pointer_lock);
+    UINT32 total = (UINT32)snap.size();
     if (!pointerDevices) {
-        pthread_mutex_unlock(&pointer_lock);
         memcpy(deviceCount, &total, sizeof total);
         return TRUE;
     }
     if (cap < total) {
-        pthread_mutex_unlock(&pointer_lock);
         memcpy(deviceCount, &total, sizeof total);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
+    if (total && !tt_probe_write_range(pointerDevices, (size_t)total * sizeof(POINTER_DEVICE_INFO_), &pst)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     for (UINT32 i = 0; i < total; i++) {
         POINTER_DEVICE_INFO_ di;
-        fill_device_info(pointer_devices[i], &di);
+        fill_device_info(snap[i], &di);
         memcpy((uint8_t *)pointerDevices + i * sizeof(POINTER_DEVICE_INFO_), &di, sizeof di);
     }
-    pthread_mutex_unlock(&pointer_lock);
     memcpy(deviceCount, &total, sizeof total);
     return TRUE;
 }
@@ -1043,14 +1048,20 @@ static WINAPI BOOL tt_GetPointerDevice(HANDLE device, void *pointerDevice)
 
 static WINAPI BOOL tt_GetPointerDeviceProperties(HANDLE device, UINT32 *propertyCount, void *pointerProperties)
 {
-    if (!device || !propertyCount) return no_pointer();
-    UINT32 cap = 0;
-    memcpy(&cap, propertyCount, sizeof cap);
+    if (!device) return no_pointer();
     pthread_mutex_lock(&pointer_lock);
     PointerDevice *d = find_device_locked(device);
     if (!d) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
     PointerDevice snap = *d;
     pthread_mutex_unlock(&pointer_lock);
+
+    NTSTATUS pst = 0;
+    if (!propertyCount || !tt_probe_write_range(propertyCount, sizeof *propertyCount, &pst)) {
+        tt_set_last_error(propertyCount ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    UINT32 cap = 0;
+    memcpy(&cap, propertyCount, sizeof cap);
 
     std::vector<POINTER_DEVICE_PROPERTY_> props;
     build_device_properties(snap, props);
@@ -1062,6 +1073,10 @@ static WINAPI BOOL tt_GetPointerDeviceProperties(HANDLE device, UINT32 *property
     if (cap < total) {
         memcpy(propertyCount, &total, sizeof total);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+        return FALSE;
+    }
+    if (total && !tt_probe_write_range(pointerProperties, (size_t)total * sizeof(POINTER_DEVICE_PROPERTY_), &pst)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     if (total) memcpy(pointerProperties, props.data(), total * sizeof(POINTER_DEVICE_PROPERTY_));

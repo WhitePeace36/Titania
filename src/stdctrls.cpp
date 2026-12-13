@@ -23,6 +23,7 @@
 #include <vector>
 #include <wctype.h>
 
+extern "C" void tt_set_real_class(HWND, const char *);
 namespace {
 
 #define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
@@ -90,7 +91,7 @@ HANDLE default_font() { FN("gdi32", HANDLE (WINAPI *)(int), GetStockObject); ret
 HANDLE ctl_brush(HWND h, HDC dc, UINT msg, int color)
 {
     HWND p = parent_of(h);
-    HANDLE b = p ? (HANDLE)send(p, msg, (WPARAM)dc, (LPARAM)h) : nullptr;
+    HANDLE b = (HANDLE)send(p ? p : h, msg, (WPARAM)dc, (LPARAM)h);
     return b ? b : sysbrush(color);
 }
 
@@ -279,6 +280,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     int t = btype(h);
     switch (m) {
     case WM_NCCREATE_: {
+        tt_set_real_class(h, "Button");
         if (button *nb = attach<button>(h)) {
             nb->v6 = comctl_v6_active();
             nb->split_glyph = (HANDLE)(uintptr_t)0x36;
@@ -327,11 +329,12 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         [[fallthrough]];
     case WM_LBUTTONDOWN_:
         if (t == BS_GROUPBOX) return 0;
-        set_focus(h);
-        if (b->dead) return 0;
         set_capture(h);
         if (b->dead) return 0;
-        b->mouse = true; b->state |= BST_PUSHED; invalidate(h);
+        set_focus(h);
+        if (b->dead) return 0;
+        b->mouse = true;
+        send(h, 0x00F3 /* BM_SETSTATE */, TRUE, 0);
         return 0;
     case WM_MOUSEMOVE_:
         if (!b->hot && (is_check(t) || is_radio(t))) {   /* hot until WM_MOUSELEAVE */
@@ -341,13 +344,17 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         if (b->mouse) { UINT before = b->state; if (inside(h, lp)) b->state |= BST_PUSHED; else b->state &= ~BST_PUSHED; if (before != b->state) invalidate(h); }
         return 0;
-    case WM_LBUTTONUP_:
+    case WM_LBUTTONUP_: {
         if (!b->mouse) return 0;
+        bool pushed = (b->state & BST_PUSHED) != 0;
         b->mouse = false;
+        if (pushed) send(h, 0x00F3 /* BM_SETSTATE */, FALSE, 0);
+        if (b->dead) return 0;
         release_capture();
         if (b->dead) return 0;
-        if (b->state & BST_PUSHED) { b->state &= ~BST_PUSHED; invalidate(h); if (inside(h, lp)) button_click(h); }
+        if (pushed && inside(h, lp)) button_click(h);
         return 0;
+    }
     case 0x02A3:   /* WM_MOUSELEAVE */
         if (b->hot) { b->hot = false; invalidate(h); }
         return 0;
@@ -740,6 +747,8 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     ctl_ref<stat_> sr(state<stat_>(h));
     stat_ *s = sr.get();
+    if (m == 0 || m == WM_NCCREATE_ || m == 0x0001 /* WM_CREATE */)
+        tt_set_real_class(h, "Static");
     if (!s && m != WM_NCCREATE_) return def(h, m, wp, lp);
     int t = (int)(style_of(h) & SS_TYPEMASK);
     switch (m) {
@@ -1275,6 +1284,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (!e && m != WM_NCCREATE_) return def(h, m, wp, lp);
     switch (m) {
     case WM_NCCREATE_: {
+        tt_set_real_class(h, "Edit");
         LRESULT r = def(h, m, wp, lp);
         if ((e = attach<edit>(h))) {
             e->text = title(h);
@@ -1549,8 +1559,20 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!multiline(h)) return 0;
         if (lp) {
             if (!tt_mem_readable((const void *)lp, sizeof(RECT))) return 0;
-            memcpy(&e->fmt_rect, (const void *)lp, sizeof(RECT));
-            e->has_fmt_rect = true;
+            RECT nr;
+            memcpy(&nr, (const void *)lp, sizeof(RECT));
+            measure mm(h, e);
+            FN("gdi32", BOOL (WINAPI *)(HDC, TEXTMETRICW_ *), GetTextMetricsW);
+            TEXTMETRICW_ tm = {};
+            GetTextMetricsW_(mm.g.dc, &tm);
+            int lh = tm.tmHeight > 0 ? tm.tmHeight : 16;
+            int min_w = std::max<int>(tm.tmAveCharWidth > 0 ? tm.tmAveCharWidth * 2 : 12, tm.tmMaxCharWidth);
+            if ((nr.right - nr.left) < min_w || (nr.bottom - nr.top) < lh) {
+                e->has_fmt_rect = false;
+            } else {
+                e->fmt_rect = nr;
+                e->has_fmt_rect = true;
+            }
         } else {
             client(h, &e->fmt_rect);
             e->has_fmt_rect = false;
@@ -1636,7 +1658,8 @@ static WINAPI BOOL tt_SetCaretPos(int x, int y)
 }
 static WINAPI BOOL tt_GetCaretPos(POINT *pt)
 {
-    if (!pt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!pt || !tt_probe_write_range(pt, sizeof *pt, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     pt->x = caret.x; pt->y = caret.y;                         /* (0, 0) without a caret */
     return TRUE;
 }

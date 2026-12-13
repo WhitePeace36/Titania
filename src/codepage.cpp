@@ -844,6 +844,11 @@ static BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    NTSTATUS pst = 0;
+    size_t src_bytes = (to_oem && wide) ? wbytes : (size_t)n;
+    size_t dst_bytes = (!to_oem && wide) ? wbytes : (size_t)n;
+    if (!tt_probe_read_range(s, src_bytes, &pst) || !tt_probe_write_range(d, dst_bytes, &pst))
+        return FALSE;
     WCHAR *w = (WCHAR *)malloc(wbytes);
     if (!w) return FALSE;
     int wn;
@@ -879,7 +884,12 @@ static WINAPI BOOL tt_CharToOemA(LPCSTR s, LPSTR d)
     return oem_conv(s, d, (DWORD)len + 1, true, false);
 }
 static WINAPI BOOL tt_CharToOemBuffW(LPCWSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, true, true); }
-static WINAPI BOOL tt_CharToOemW(LPCWSTR s, LPSTR d) { return oem_conv(s, d, s ? (DWORD)tt_wcslen(s) + 1 : 0, true, true); }
+static WINAPI BOOL tt_CharToOemW(LPCWSTR s, LPSTR d)
+{
+    size_t len = 0;
+    if (!s || !tt_safe_cwcsnlen(s, 0x1000000, &len)) return FALSE;
+    return oem_conv(s, d, (DWORD)len + 1, true, true);
+}
 static WINAPI BOOL tt_OemToCharBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, false, false); }
 static WINAPI BOOL tt_OemToCharA(LPCSTR s, LPSTR d)
 {

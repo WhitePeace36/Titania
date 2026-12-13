@@ -2379,13 +2379,20 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
     TEXTMETRICW_ tm;
     DWORD le = tt_get_last_error();
     if (!tt_GetTextMetricsW(h, &tm)) { tt_set_last_error(le); return 0; }
-    int lh = tm.tmHeight + ((fmt & 0x2000 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
+    int lh = tm.tmHeight + ((fmt & 0x0200 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
     if (!rc) return 0;
     if (str[0] && n == 0) return lh;
     if (params && params->cbSize != sizeof *params) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    int y_dir = 1;
+    {
+        gdi_guard g;
+        if (gdi_dc *dc = gdi_get_dc(h)) {
+            if ((dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0)) y_dir = -1;
+        }
+    }
     std::u16string text = n < 0 ? std::u16string((const char16_t *)str) : std::u16string((const char16_t *)str, (size_t)n);
     if (text.empty()) {
-        if (fmt & DT_CALCRECT) { rc->right = rc->left; rc->bottom = rc->top + (fmt & DT_SINGLELINE ? lh : 0); }
+        if (fmt & DT_CALCRECT) { rc->right = rc->left; rc->bottom = rc->top + y_dir * (fmt & DT_SINGLELINE ? lh : 0); }
         return lh;
     }
     int tabchars = (fmt & DT_TABSTOP) && params ? params->iTabLength : 8;
@@ -2393,26 +2400,35 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
     const int lmargin = params ? params->iLeftMargin : 0, rmargin = params ? params->iRightMargin : 0;
     if (params) params->uiLengthDrawn = (UINT)text.size();
     const int left = rc->left + lmargin, right = rc->right - rmargin, maxw = right - left;
-    /* break into lines */
+    /* break into lines (track original end offset per line for uiLengthDrawn) */
     std::vector<std::u16string> lines;
-    if (fmt & DT_SINGLELINE) { std::u16string l; for (char16_t c : text) if (c != u'\r' && c != u'\n') l += c; lines.push_back(l); }
+    std::vector<size_t> line_end;
+    if (fmt & DT_SINGLELINE) { std::u16string l; for (char16_t c : text) if (c != u'\r' && c != u'\n') l += c; lines.push_back(l); line_end.push_back(text.size()); }
     else {
         std::u16string cur;
+        std::vector<size_t> raw_start;
+        size_t lstart = 0;
         for (size_t i = 0; i <= text.size(); i++) {
             if (i == text.size() || text[i] == u'\n' || text[i] == u'\r') {
-                lines.push_back(cur); cur.clear();
-                if (i < text.size() && text[i] == u'\r' && i + 1 < text.size() && text[i + 1] == u'\n') i++;
+                lines.push_back(cur); raw_start.push_back(lstart);
+                size_t next_i = i;
+                if (i < text.size() && text[i] == u'\r' && i + 1 < text.size() && text[i + 1] == u'\n') { i++; next_i = i; }
+                line_end.push_back(i < text.size() ? next_i + 1 : i);
+                cur.clear();
+                lstart = i + 1;
                 continue;
             }
             cur += text[i];
         }
-        if (fmt & DT_WORDBREAK) {   /* wrap at spaces (or inside a word too long for the line) */
+        if (fmt & DT_WORDBREAK) {   /* wrap at spaces (only split inside a word when DT_EDITCONTROL is set) */
             std::vector<std::u16string> wrapped;
-            /* one measurement per line: the characters that fit, then back to the last space among them (bug: every
-             * candidate head was measured again, cubic in the paragraph: a long text froze the UI) */
+            std::vector<size_t> wrapped_end;
             std::vector<size_t> src;
-            for (std::u16string &l : lines) {
-                std::u16string_view rest = l;   /* a view walked down the line: no copy of the rest per line */
+            auto is_break = [](char16_t c) { return c == u' ' || c == u'\t' || c == 0xF020; };
+            for (size_t li = 0; li < lines.size(); li++) {
+                std::u16string &l = lines[li];
+                std::u16string_view rest = l;
+                size_t base = raw_start[li];
                 while (!rest.empty()) {
                     std::u16string vis;
                     int fit = 0;
@@ -2424,18 +2440,42 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
                         if (!extent(h, (const WCHAR *)vis.c_str(), (int)vis.size(), false, maxw < 0 ? 0 : maxw, &fit, nullptr, &sz)) fit = (int)vis.size();
                         if ((size_t)fit < vis.size() || m == rest.size()) break;
                     }
-                    if ((size_t)fit >= vis.size()) { wrapped.emplace_back(rest); break; }
+                    if ((size_t)fit >= vis.size()) {
+                        wrapped.emplace_back(rest);
+                        wrapped_end.push_back(line_end[li]);
+                        break;
+                    }
                     size_t lim = src[(size_t)fit];   /* rest[0, lim) fits; rest[lim] does not */
                     size_t sp = lim + 1;
-                    while (sp > 0 && rest[sp - 1] != u' ') sp--;
-                    if (!sp) {   /* no space fits: cut the word after its last fitting character (a prefix '&' stays with its own) */
-                        size_t cut = src[fit ? (size_t)fit - 1 : 0] + 1;
-                        wrapped.emplace_back(rest.substr(0, cut)); rest.remove_prefix(cut);
-                    } else { wrapped.emplace_back(rest.substr(0, sp - 1)); rest.remove_prefix(sp); }
+                    while (sp > 0 && !is_break(rest[sp - 1])) sp--;
+                    if (!sp) {
+                        if (!(fmt & 0x2000 /* DT_EDITCONTROL */)) {
+                            /* Without DT_EDITCONTROL, keep the overlong word intact until the next break char */
+                            size_t nxt = lim;
+                            while (nxt < rest.size() && !is_break(rest[nxt])) nxt++;
+                            wrapped.emplace_back(rest.substr(0, nxt));
+                            size_t adv = nxt < rest.size() ? nxt + 1 : nxt;
+                            wrapped_end.push_back(adv < rest.size() ? base + adv : line_end[li]);
+                            base += adv;
+                            rest.remove_prefix(adv);
+                        } else {
+                            size_t cut = src[fit ? (size_t)fit - 1 : 0] + 1;
+                            wrapped.emplace_back(rest.substr(0, cut));
+                            wrapped_end.push_back(base + cut);
+                            base += cut;
+                            rest.remove_prefix(cut);
+                        }
+                    } else {
+                        wrapped.emplace_back(rest.substr(0, sp - 1));
+                        wrapped_end.push_back(base + sp);
+                        base += sp;
+                        rest.remove_prefix(sp);
+                    }
                 }
-                if (l.empty()) wrapped.push_back(l);
+                if (l.empty()) { wrapped.push_back(l); wrapped_end.push_back(line_end[li]); }
             }
             lines.swap(wrapped);
+            line_end.swap(wrapped_end);
         }
     }
     int total_h = (int)lines.size() * lh, widest = 0;
@@ -2458,16 +2498,27 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
     }
     if (fmt & DT_CALCRECT) {
         rc->right = rc->left + lmargin + widest + rmargin;
-        rc->bottom = rc->top + total_h;
-        return total_h;
+        int ret_h = total_h;
+        if (fmt & DT_SINGLELINE) {
+            if (fmt & DT_BOTTOM) ret_h = (rc->bottom - rc->top) * y_dir;
+            else if (fmt & DT_VCENTER) ret_h = ((rc->bottom - rc->top) * y_dir - lh) / 2 + lh;
+            if (ret_h == 0) ret_h = 1;
+        }
+        rc->bottom = rc->top + y_dir * total_h;
+        return ret_h;
     }
     int y = rc->top;
     if (fmt & DT_SINGLELINE) {
-        if (fmt & DT_VCENTER) y = rc->top + ((rc->bottom - rc->top) - lh) / 2;
-        else if (fmt & DT_BOTTOM) y = rc->bottom - lh;
+        if (fmt & DT_VCENTER) y = rc->top + y_dir * (((rc->bottom - rc->top) * y_dir - lh) / 2);
+        else if (fmt & DT_BOTTOM) y = rc->bottom - y_dir * lh;
     }
     UINT opts = (fmt & DT_NOCLIP) ? 0 : 4 /* ETO_CLIPPED */;
-    for (size_t i = 0; i < shown.size(); i++, y += lh) {
+    size_t drawn_chars = 0;
+    for (size_t i = 0; i < shown.size(); i++, y += y_dir * lh) {
+        if (!(fmt & DT_NOCLIP) && (fmt & 0x2000 /* DT_EDITCONTROL */) && i > 0) {
+            if ((y_dir > 0 && y + lh > rc->bottom) || (y_dir < 0 && y - lh < rc->bottom)) break;
+        }
+        drawn_chars = line_end[i];
         int w = text_width(h, shown[i]);
         int x = (fmt & DT_CENTER) ? left + (maxw - w) / 2 : (fmt & DT_RIGHT) ? right - w : left;
         if (!(fmt & DT_PREFIXONLY)) tt_ExtTextOutW(h, x, y, opts, rc, (LPCWSTR)shown[i].c_str(), (UINT)shown[i].size(), nullptr);
@@ -2482,13 +2533,14 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
             }
         }
     }
+    if (params && (fmt & 0x2000 /* DT_EDITCONTROL */) && !(fmt & DT_NOCLIP)) params->uiLengthDrawn = (UINT)drawn_chars;
     return total_h;
 }
 /* DrawText's format has the tab length in bits 8-15 with DT_TABSTOP (which then name no options); DrawTextEx's has not */
 struct tab_format {
     DRAWTEXTPARAMS_ p;
     UINT fmt;
-    tab_format(UINT f) : p{ sizeof p, (int)((f >> 8) & 0xFF), 0, 0, 0 }, fmt(f & (f & DT_TABSTOP ? ~(DT_MODIFYSTRING | 0xFF00u) : ~DT_MODIFYSTRING)) {}
+    tab_format(UINT f) : p{ sizeof p, (int)((f >> 8) & 0xFF), 0, 0, 0 }, fmt(f & (f & DT_TABSTOP ? ~0xFF00u : ~0u)) {}
     DRAWTEXTPARAMS_ *params() { return fmt & DT_TABSTOP ? &p : nullptr; }
 };
 static WINAPI int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return tt_DrawTextExW(h, (LPWSTR)s, n, rc, t.fmt, t.params()); }
@@ -2514,24 +2566,60 @@ static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAW
     return r;
 }
 static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return tt_DrawTextExA(h, (LPSTR)s, n, rc, t.fmt, t.params()); }
-/* tab stops: the given positions, then multiples of the last one (or of 8 average characters) */
+/* tab stops: positive stops left-align the next segment; negative stops right-align the next segment to |stop| */
 static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
 {
     TEXTMETRICW_ tm;
     if (!tt_GetTextMetricsW(h, &tm)) return 0;
-    int defw = ntabs == 1 && tabs ? tabs[0] : 8 * tm.tmAveCharWidth;
-    if (defw <= 0) defw = 8 * std::max<LONG>(1, tm.tmAveCharWidth);
+    int def_raw = (ntabs == 1 && tabs && tabs[0] != 0) ? tabs[0] : 8 * std::max<LONG>(1, tm.tmAveCharWidth);
+    bool def_right = def_raw < 0;
+    int64_t defw64 = def_raw < 0 ? -(int64_t)def_raw : (int64_t)def_raw;
+    int defw = (def_raw == INT_MIN || defw64 <= 0 || defw64 > INT_MAX) ? 8 * std::max<LONG>(1, tm.tmAveCharWidth) : (int)defw64;
     int pos = x, start = 0;
+    bool right_next = false;
+    int right_target = 0;
     for (int i = 0; i <= n; i++) {
         if (i < n && s[i] != '\t') continue;
         std::u16string seg((const char16_t *)s + start, (size_t)(i - start));
-        if (draw && !seg.empty()) tt_ExtTextOutW(h, pos, y, 0, nullptr, (LPCWSTR)seg.c_str(), (UINT)seg.size(), nullptr);
-        pos += text_width(h, seg);
+        int sw = text_width(h, seg);
+        if (right_next) {
+            if (draw && !seg.empty()) tt_ExtTextOutW(h, right_target - sw, y, 0, nullptr, (LPCWSTR)seg.c_str(), (UINT)seg.size(), nullptr);
+            pos = right_target;
+            right_next = false;
+        } else {
+            if (draw && !seg.empty()) tt_ExtTextOutW(h, pos, y, 0, nullptr, (LPCWSTR)seg.c_str(), (UINT)seg.size(), nullptr);
+            pos += sw;
+        }
         if (i < n) {
-            int next = -1;
-            for (int k = 0; ntabs > 1 && tabs && k < ntabs; k++) if (origin + tabs[k] > pos) { next = origin + tabs[k]; break; }
-            if (next < 0) next = origin + ((pos - origin) / defw + 1) * defw;
-            pos = next;
+            /* peek width of next segment for negative (right-aligned) tab stops */
+            int j = i + 1;
+            while (j < n && s[j] != '\t') j++;
+            int nw = j > i + 1 ? text_width(h, std::u16string((const char16_t *)s + i + 1, (size_t)(j - i - 1))) : 0;
+            bool found = false;
+            if (ntabs > 1 && tabs) {
+                for (int k = 0; k < ntabs; k++) {
+                    int tk = tabs[k];
+                    int64_t mag = tk < 0 ? -(int64_t)tk : (int64_t)tk;
+                    int64_t need = tk < 0 ? (int64_t)pos + nw : (int64_t)pos;
+                    if ((int64_t)origin + mag > need) {
+                        int target = (int)std::min<int64_t>((int64_t)INT_MAX, (int64_t)origin + mag);
+                        if (tk < 0) { right_next = true; right_target = target; }
+                        else pos = target;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                if (def_right) {
+                    int need = pos + nw;
+                    int next = origin + ((need - origin) / defw + 1) * defw;
+                    right_next = true;
+                    right_target = next;
+                } else {
+                    pos = origin + ((pos - origin) / defw + 1) * defw;
+                }
+            }
         }
         start = i + 1;
     }
@@ -2539,7 +2627,7 @@ static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, con
 }
 static WINAPI LONG tt_TabbedTextOutW(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, const INT *tabs, int origin)
 {
-    if (!s) return 0;
+    if (!s || n == 0) return 0;
     TEXTMETRICW_ tm;
     if (!tt_GetTextMetricsW(h, &tm)) return 0;
     int w = tab_extent(h, x, y, s, n, ntabs, tabs, origin, true);
@@ -2547,7 +2635,7 @@ static WINAPI LONG tt_TabbedTextOutW(HDC h, int x, int y, LPCWSTR s, int n, int 
 }
 static WINAPI DWORD tt_GetTabbedTextExtentW(HDC h, LPCWSTR s, int n, int ntabs, const INT *tabs)
 {
-    if (!s) return 0;
+    if (!s || n == 0) return 0;
     TEXTMETRICW_ tm;
     if (!tt_GetTextMetricsW(h, &tm)) return 0;
     int w = tab_extent(h, 0, 0, s, n, ntabs, tabs, 0, false);

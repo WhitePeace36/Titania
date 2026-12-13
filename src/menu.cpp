@@ -1097,6 +1097,8 @@ struct tracker {
     menu *bar = nullptr;
     int bar_sel = -1;
     std::vector<level> pops;       /* open popups, outermost first */
+    menu *uninit_m = nullptr;      /* popup currently in WM_UNINITMENUPOPUP (visible to GetMenuBarInfo) */
+    HWND uninit_wnd = nullptr;
     UINT flags = 0;                /* TPM_* */
     bool done = false, execute = false;
     UINT cmd = 0; menu *cmd_menu = nullptr; int cmd_pos = -1;
@@ -1172,9 +1174,17 @@ void close_from(tracker *t, size_t lv)
     while (t->pops.size() > lv) {
         level l = t->pops.back();
         t->pops.pop_back();
-        if (l.wnd) { DestroyWindow_(l.wnd); any = true; }
         l.m->wnd = nullptr;
-        if (notify_ok(t)) send(t->owner, 0x0125 /* WM_UNINITMENUPOPUP */, (WPARAM)menu_handle(l.m), 0);
+        HMENU hm = menu_handle(l.m);
+        if (l.wnd) { DestroyWindow_(l.wnd); any = true; }
+        /* Windows keeps hwndMenu visible to GetMenuBarInfo during WM_UNINITMENUPOPUP (Wine user32:menu) */
+        menu *prev_m = t->uninit_m;
+        HWND prev_w = t->uninit_wnd;
+        t->uninit_m = l.m;
+        t->uninit_wnd = l.wnd;
+        if (notify_ok(t)) send(t->owner, 0x0125 /* WM_UNINITMENUPOPUP */, (WPARAM)hm, 0);
+        t->uninit_m = prev_m;
+        t->uninit_wnd = prev_w;
     }
     if (any) repaint_under(t->owner);
 }
@@ -1523,9 +1533,9 @@ void tt_menu_owner_destroyed(HWND h)
 {
     if (cur && cur->owner == h) cur->done = true;
 }
-void tt_menu_cancel_mode(void)
+void tt_menu_cancel_mode(HWND h)
 {
-    if (cur) { cur->done = true; post(cur->owner, 0, 0, 0); }
+    if (cur && (!h || cur->owner == h || cur->barwnd == h)) { cur->done = true; post(cur->owner, 0, 0, 0); }
 }
 bool tt_menu_in_mode(void)
 {
@@ -1541,7 +1551,7 @@ DWORD tt_menu_gui_flags(DWORD tid)
 extern "C" void tt_set_real_class(HWND h, const char *cls);
 static LRESULT WINAPI menu_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == 0x0081 || m == 0x0001) tt_set_real_class(h, "#32768");
+    if (m == 0x0081) tt_set_real_class(h, "#32768");
     switch (m) {
     case 0x0081: return TRUE;                  /* WM_NCCREATE */
     case 0x0014: return 1;                     /* WM_ERASEBKGND */
@@ -1751,7 +1761,16 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
             r = { br.left + i.left, br.top + i.top, br.left + i.right, br.top + i.bottom };
         }
     } else if (!item_screen_rect(nullptr, m, id - 1, &r)) r = {};
-    mbi->rcBar = r; mbi->hMenu = menu_handle(m); mbi->hwndMenu = mwnd;
+    mbi->rcBar = r; mbi->hMenu = menu_handle(m);
+    if (obj == -3 && id > 0 && cur && cur->barwnd == h) {
+        item *im = at(m, id - 1);
+        menu *sub = im ? sub_of(*im) : nullptr;
+        if (sub) {
+            if (!cur->pops.empty() && cur->pops[0].m == sub) mwnd = cur->pops[0].wnd;
+            else if (cur->uninit_m == sub) mwnd = cur->uninit_wnd;
+        }
+    }
+    mbi->hwndMenu = mwnd;
     bool bar_focus = cur && ((obj == -3 && cur->barwnd == h) || obj == -4);
     item *mi = (id > 0) ? at(m, id - 1) : nullptr;
     bool item_focus = (id == 0) ? bar_focus

@@ -1285,10 +1285,10 @@ src/gdi.cpp               ^(gdi|oleaut32|wave_862|wave_887|wave_891)\b
 src/gdi_dc.cpp            ^(gdi|wave_862|wave_891)\b
 src/gdi_draw.cpp          ^(gdi|wave_862|wave_891)\b
 src/gdi_blit.cpp          ^(gdi|wave_854|wave_862|wave_883|wave_891)\b
-src/gdi_region.cpp        ^(gdi|wave_862|wave_891)\b
+src/gdi_region.cpp        ^(gdi|window|repaint|wave_862|wave_891|wave_890)\b
 src/gdi_misc.cpp          ^(gdi|stub_burn_476|wave_862|wave_891)\b
 src/gdi_ext.cpp           ^(gdi|gdi_opm_icm_555|stub_burn_476|wave_862|wave_891)\b
-src/gdi_text.cpp          ^(gdi|gdifont|wave_854|wave_862|wave_891)\b
+src/gdi_text.cpp          ^(gdi|gdifont|wave_854|wave_862|wave_891|wave_890)\b
 src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_862|wave_891)\b
 
 src/gdi.cpp               ^(gdi|oleaut32|wave_887)\b
@@ -1329,3 +1329,12 @@ src/stdctrls.cpp          ^(user32_585|combobox|wave_888)\b
 src/user32_xproc.cpp      ^(xwindow|user32_585|wave_888)\b
 
 tests/wave_895.c          ^wave_895\b
+
+tests/wave_890.c          ^wave_890\b
+src/wayland_popup.cpp     ^(gdiwl|wlhints|vkwsi|opengl|wave_883|wave_890)\b
+src/user32_input.cpp      ^(keyboard|rawinput|user32_hooks|wave_890)\b
+src/user32_window.cpp     ^(window|winhier|wave_890)\b
+src/dialog.cpp            ^(dialog|wave_890)\b
+src/combobox.cpp          ^(combobox|wave_890)\b
+src/stdctrls.cpp          ^(window|dialog|combobox|wave_890)\b
+src/cursoricon.cpp        ^(cursoricon|wave_890)\b

@@ -3137,6 +3137,13 @@ static WINAPI BOOL tt_NtUserModifyUserStartupInfoFlags(DWORD mask, DWORD flags)
 {
     pthread_mutex_lock(&w32_state_lock);
     w32_startup_flags = (w32_startup_flags & ~mask) | (flags & mask);
+    if (tt_peb) {
+        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+        if (pp) {
+            DWORD cur = __atomic_load_n(&pp->WindowFlags, __ATOMIC_ACQUIRE);
+            while (!__atomic_compare_exchange_n(&pp->WindowFlags, &cur, (cur & ~mask) | (flags & mask), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        }
+    }
     pthread_mutex_unlock(&w32_state_lock);
     return TRUE;
 }

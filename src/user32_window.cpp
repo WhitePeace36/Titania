@@ -314,8 +314,15 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     w->title = text;
     RECT mr = monitor_rect(0);
-    if (x == CW_USEDEFAULT) { x = mr.left + 64; y = mr.top + 64; }
-    if (cx == CW_USEDEFAULT) { cx = (mr.right - mr.left) * 3 / 4; cy = (mr.bottom - mr.top) * 3 / 4; }
+    if ((style & (WS_CHILD | WS_POPUP)) && !(ex & 0x40 /* WS_EX_MDICHILD */)) {
+        if (x == CW_USEDEFAULT) x = 0;
+        if (y == CW_USEDEFAULT) y = 0;
+        if (cx == CW_USEDEFAULT) cx = 0;
+        if (cy == CW_USEDEFAULT) cy = 0;
+    } else {
+        if (x == CW_USEDEFAULT) { x = mr.left + 64; y = mr.top + 64; }
+        if (cx == CW_USEDEFAULT) { cx = (mr.right - mr.left) * 3 / 4; cy = (mr.bottom - mr.top) * 3 / 4; }
+    }
     if (cx < 0) cx = 0;
     if (cy < 0) cy = 0;
     w->rect = (RECT){ x, y, x + cx, y + cy };
@@ -327,7 +334,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
 
     if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);
     w->in_create = true;
-    { extern void tt_scroll_created(HWND, DWORD); tt_scroll_created(w->hwnd, style); }   /* scrollbar.cpp */
+    { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* clear stale state; DefWindowProc(WM_NCCREATE) initializes WS_*SCROLL */
     CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, cs_ex };
     /* an MDI child's lpCreateParams is a structure with what the program passed, not its parameter itself (Wine
      * user32:win test_mdi dereferences it) */
@@ -811,6 +818,11 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
         return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) ? (BOOL)r : FALSE;
     }
+    if (cmd == 10 /* SW_SHOWDEFAULT */ && tt_peb) {
+        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+        if (pp && (__atomic_fetch_and(&pp->WindowFlags, ~1u, __ATOMIC_ACQ_REL) & 1u /* STARTF_USESHOWWINDOW */))
+            cmd = (int)__atomic_load_n(&pp->ShowWindowFlags, __ATOMIC_ACQUIRE);
+    }
     if (tt_debug > 1) TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
     if (hooked(WH_CBT_) && (cmd == SW_SHOWMINIMIZED || cmd == SW_SHOWMAXIMIZED || cmd == SW_MINIMIZE || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */
         || ((w->minimized || w->maximized) && (cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */)))
@@ -1054,9 +1066,16 @@ WINAPI HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
     if (f == 1 /* GA_PARENT */) { HWND p = any_parent(h); return p && any_window(p) ? p : tt_GetDesktopWindow(); }
     if (f != 2 /* GA_ROOT */ && f != 3 /* GA_ROOTOWNER */) return NULL;
     HWND r = h;
+    if (f == 3) {
+        HWND desk = tt_GetDesktopWindow();
+        for (int d = 0; d < 1024; d++) {
+            HWND o = tt_GetParent(r);
+            if (!o || o == r || (!any_window(o) && o != desk)) break;
+            r = o;
+        }
+        return r;
+    }
     for (int d = 0; d < 1024; d++) { HWND p = any_parent(r); if (!p || !any_window(p)) break; r = p; }
-    if (f == 3)
-        for (int d = 0; d < 1024; d++) { HWND o = tt_GetParent(r); if (!o || o == r || !any_window(o) || o == tt_GetDesktopWindow()) break; r = o; }
     return r;
 }
 /* SetParent across processes (a browser's window embedded in its host's, WebView2, CEF): the window's own

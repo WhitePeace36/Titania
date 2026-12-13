@@ -571,7 +571,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     DWORD style = t.style | 0x0004u /* DS_3DLOOK */, ex = t.exstyle;
     if (style & DS_MODALFRAME) ex |= WS_EX_DLGMODALFRAME;
     if (style & DS_CONTROL) { style &= ~(WS_CAPTION_ | WS_SYSMENU_); ex |= WS_EX_CONTROLPARENT; }
-    if (!(style & WS_CHILD_)) style |= WS_CLIPSIBLINGS_;
+    if (!(style & WS_CHILD_)) { style |= WS_CLIPSIBLINGS_; ex |= WS_EX_CONTROLPARENT; }
     bool show = style & WS_VISIBLE_;
     style &= ~WS_VISIBLE_;
 
@@ -686,7 +686,9 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         if (d->dead || !is_window(h)) return bail();
         if (!c) {
             if (t.style & DS_NOFAILCREATE) continue;
+            DWORD err = tt_get_last_error();
             destroy_window(h);
+            tt_set_last_error(err);
             return bail();
         }
         if (d->font) send(c, WM_SETFONT_, (WPARAM)d->font, FALSE);
@@ -803,6 +805,7 @@ const void *find_template(HINSTANCE inst, LPCWSTR name, bool ansi_name, size_t *
 static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     if (!is_window(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (m == 0 || m == 0x0081 /* WM_NCCREATE */ || m == 0x0001 /* WM_CREATE */) tt_set_real_class(h, "#32770");
     if (tt_window *tw = tt_window_get(h); tw && !tw->is_dialog) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     dlg_ref dr = info(h);
     extern void *tt_dlgproc_raw(HWND h);

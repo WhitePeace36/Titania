@@ -306,9 +306,11 @@ static void paint(listbox *b)
     HDC dc = BeginPaint_(b->hwnd, &ps);
     if (!dc) return;
     RECT c; client_rect(b->hwnd, &c);
+    typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
+    if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
     HANDLE old_font = b->font && SelectObject_ ? SelectObject_(dc, b->font) : nullptr;
-    /* background: the parent may supply a brush via WM_CTLCOLORLISTBOX */
-    HANDLE bg = b->parent ? (HANDLE)send(b->parent, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd) : nullptr;
+    /* background: the parent (or self if parentless, as on Windows) may supply a brush via WM_CTLCOLORLISTBOX */
+    HANDLE bg = (HANDLE)send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
     if (b->dead) { if (old_font && SelectObject_) SelectObject_(dc, old_font); EndPaint_(b->hwnd, &ps); return; }
     if (!bg && GetSysColorBrush_) bg = GetSysColorBrush_(5 /* COLOR_WINDOW */);
     if (FillRect_ && bg) FillRect_(dc, &c, bg);
@@ -569,13 +571,16 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
     }
     if (m >= 0x0180 && m <= 0x01B2) {
-        if (tt_window *w = tt_window_get(h)) b->style = (b->style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NODATA)) |
-                                                        (w->style & ~(DWORD)(LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NODATA));
+        if (tt_window *w = tt_window_get(h)) {
+            constexpr DWORD frozen = LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NODATA |
+                                     LBS_MULTIPLESEL | LBS_EXTENDEDSEL | LBS_NOSEL;
+            b->style = (b->style & frozen) | (w->style & ~frozen);
+        }
         LRESULT r = listbox_msg(b, m, wp, lp);
         if (r != -2) return r;
     }
     switch (m) {
-    case 0x0081: return TRUE;                                                      /* WM_NCCREATE */
+    case 0x0081: return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : TRUE;    /* WM_NCCREATE */
     case 0x0001: return 0;                                                         /* WM_CREATE */
     case 0x000F: paint(b); return 0;                                               /* WM_PAINT */
     case 0x0014: return 1;                                                         /* WM_ERASEBKGND: painted with the items */

@@ -3,6 +3,7 @@
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags);
+extern "C" void tt_gdi_window_resized(HWND hwnd);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
     for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
@@ -324,6 +325,8 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     bool frame_changed = (flags & SWP_FRAMECHANGED) != 0 || w->frame_dirty || custom_changed;
     w->frame_dirty = false;
     bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) != 0;
+    if (resized || memcmp(&old_client, &w->client, sizeof old_client) != 0)
+        tt_gdi_window_resized(h);
     bool show_size = false, was_visible = w->visible;
     if (flags & SWP_SHOWWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
     else if (flags & SWP_HIDEWINDOW) show_window(h, SW_HIDE, true, nullptr);
@@ -569,7 +572,10 @@ static HWND release_own_capture(void)
         HWND o = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
         if (!o || !own_input_queue(tt_window_get(o))) return NULL;
         if (__atomic_compare_exchange_n(&capture_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (tt_window_get(o)) send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
+            if (tt_window *ow = tt_window_get(o)) {
+                window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, ow);
+                send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
+            }
             embed_capture_note(o);
             return o;
         }

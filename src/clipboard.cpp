@@ -1431,7 +1431,8 @@ static WINAPI int tt_GetPriorityClipboardFormat(UINT *list, int n)
 }
 static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
 {
-    if (!count) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!count || !tt_probe_write_range(count, sizeof *count, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     std::vector<UINT> f;
     {
         tt::ScopedLock l(clip_lock);
@@ -1440,6 +1441,7 @@ static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
     }
     *count = (UINT)f.size();
     if (f.size() > n || (!out && !f.empty())) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
+    if (!f.empty() && !tt_probe_write_range(out, f.size() * sizeof(UINT), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     for (size_t k = 0; k < f.size(); k++) out[k] = f[k];
     return TRUE;
 }

@@ -860,7 +860,55 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         uint32_t hooks = __atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_GETMESSAGE_) | HOOK_BIT(WH_KEYBOARD_) | HOOK_BIT(WH_MOUSE_));
         /* (src: input, not a message a program posted) */
         if (__builtin_expect(hooks, 0) && src && !hw && input_hook_eats(m, flags & PM_REMOVE, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }
-        if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; msg_src_stash(m, src); }
+        if (flags & PM_REMOVE) {
+            last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; msg_src_stash(m, src);
+            struct tt_msgq *dq = my_queue();
+            if (src && dq != &dead_queue) {
+                if (m->message == WM_KEYDOWN || m->message == 0x0104 /* WM_SYSKEYDOWN */ ||
+                    m->message == WM_KEYUP || m->message == 0x0105 /* WM_SYSKEYUP */) {
+                    bool down = (m->message == WM_KEYDOWN || m->message == 0x0104);
+                    uint8_t vk = (uint8_t)(m->wParam & 0xFF);
+                    auto upd = [&](uint8_t k) {
+                        if (down) {
+                            bool was = (dq->sync_keys[k] & 0x80) != 0;
+                            dq->sync_keys[k] |= 0x80;
+                            if (!was && !(m->lParam & 0x40000000) && (k == 0x14 || k == 0x90 || k == 0x91))
+                                dq->sync_keys[k] ^= 1;
+                        } else {
+                            dq->sync_keys[k] &= (uint8_t)~0x80;
+                        }
+                    };
+                    if (vk == 0x10 || vk == 0x11 || vk == 0x12) {
+                        uint8_t sc = (uint8_t)((m->lParam >> 16) & 0xFF);
+                        bool ext = (m->lParam & (1L << 24)) != 0;
+                        uint8_t lvk = vk == 0x10 ? 0xA0 : vk == 0x11 ? 0xA2 : 0xA4;
+                        uint8_t side;
+                        if (vk == 0x10) {
+                            if (sc == 0x36) side = 0xA1;
+                            else if (sc == 0x2A) side = 0xA0;
+                            else {
+                                bool r_async = (__atomic_load_n(&key_state[0xA1], __ATOMIC_RELAXED) & 0x80) != 0;
+                                bool r_sync = (dq->sync_keys[0xA1] & 0x80) != 0;
+                                side = (r_async == down && r_sync != down) ? 0xA1 : 0xA0;
+                            }
+                        } else {
+                            side = ext ? (uint8_t)(lvk + 1) : lvk;
+                        }
+                        upd(side);
+                        if ((dq->sync_keys[lvk] | dq->sync_keys[lvk + 1]) & 0x80) dq->sync_keys[vk] |= 0x80;
+                        else dq->sync_keys[vk] &= (uint8_t)~0x80;
+                    } else {
+                        upd(vk);
+                    }
+                } else if (m->message == WM_LBUTTONDOWN || m->message == WM_LBUTTONUP) {
+                    if (m->message == WM_LBUTTONDOWN) dq->sync_keys[0x01] |= 0x80; else dq->sync_keys[0x01] &= (uint8_t)~0x80;
+                } else if (m->message == WM_RBUTTONDOWN || m->message == WM_RBUTTONUP) {
+                    if (m->message == WM_RBUTTONDOWN) dq->sync_keys[0x02] |= 0x80; else dq->sync_keys[0x02] &= (uint8_t)~0x80;
+                } else if (m->message == WM_MBUTTONDOWN || m->message == WM_MBUTTONUP) {
+                    if (m->message == WM_MBUTTONDOWN) dq->sync_keys[0x04] |= 0x80; else dq->sync_keys[0x04] &= (uint8_t)~0x80;
+                }
+            }
+        }
         if (__builtin_expect(hooks, 0)) call_hooks(WH_GETMESSAGE_, 0 /* HC_ACTION */, flags & PM_REMOVE, (LPARAM)m);   /* it may change the message */
         if (__builtin_expect(!dst, 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* the message is gone all the same */
         *dst = msg;
@@ -1070,7 +1118,17 @@ WINAPI BOOL tt_user32::tt_TranslateMessage(const MSG *m)
         if ((m->wParam >> 16) & 0xFFFF) { c[0] = (WCHAR)(m->wParam >> 16); n = 1; }   /* a program's VK_PACKET: the character in the high word */
     } else {
         BYTE st[256];
-        for (int i = 0; i < 256; i++) st[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
+        struct tt_msgq *tq = my_queue();
+        if (tq != &dead_queue) {
+            for (int i = 0; i < 256; i++) {
+                uint64_t aseq = __atomic_load_n(&key_async_seq[i], __ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&tq->sync_key_seq[i], __ATOMIC_ACQUIRE) != aseq) {
+                    tq->sync_keys[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
+                    __atomic_store_n(&tq->sync_key_seq[i], aseq, __ATOMIC_RELEASE);
+                }
+            }
+            memcpy(st, tq->sync_keys, 256);
+        } else for (int i = 0; i < 256; i++) st[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
         WCHAR b[4];
         int r = to_unicode_ex_impl((UINT)(m->wParam & 0xFF), (UINT)((m->lParam >> 16) & 0xFF), st, b, 4, 0, NULL);
         if (r < 0) { c[0] = b[0]; n = 1; dead = true; }

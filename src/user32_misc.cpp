@@ -23,7 +23,7 @@ bool tt_msgbox_auto(void)
     if (!k) if (const char *h = getenv("TITANIA_MSGBOX")) k = strdup(h);
     int v = !k ? -1 : !strcmp(k, "auto") ? 1 : !strcmp(k, "dialog") ? 0 : -1;
     free(k);
-    return v >= 0 ? v == 1 : (!tt_wl_available() && !hooked(WH_CBT_));
+    return (v >= 0 ? v == 1 : !tt_wl_available()) && !hooked(WH_CBT_);
 }
 static WINAPI BOOL tt_MessageBeep(UINT uType)
 {
@@ -192,10 +192,20 @@ void tt_user32::desktop_thread_exit(tt_thread *t)
 }
 static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
 {
-    uint64_t ser = tt_ensure_thread()->serial;
+    tt_thread *me = tt_ensure_thread();
+    uint64_t ser = me->serial;
+    bool has_wnd = false;
+    pthread_mutex_lock(&win_lock);
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        tt_window *w = windows[i];
+        if (w && !w->destroyed && w->thread == me) { has_wnd = true; break; }
+    }
+    pthread_mutex_unlock(&win_lock);
     tt::ScopedLock l(user_objects_lock);
     user_object *o = user_obj_locked(h);
     if (!o || !o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    HANDLE cur_desk = thread_desktop_locked(ser);
+    if (has_wnd && cur_desk != h) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
     for (auto &e : thread_desktops) if (e.first == ser) { e.second = h; return TRUE; }
     thread_desktops.push_back({ ser, h });
     return TRUE;
@@ -968,6 +978,7 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     for (auto &b : bt) {
         if (wp & b.mk) { if (!(__atomic_fetch_or(&key_state[b.vk], 0x80, __ATOMIC_RELAXED) & 0x80)) __atomic_store_n(&key_pressed_async[b.vk], 1, __ATOMIC_RELAXED); }
         else __atomic_and_fetch(&key_state[b.vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&key_async_seq[b.vk], 1, __ATOMIC_RELEASE);
     }
     bool wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
     LONG ox, oy; client_origin(e, &ox, &oy);
@@ -1292,7 +1303,11 @@ static bool thread_exists(DWORD tid)
 }
 static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
 {
-    if (!gi || gi->cbSize != sizeof *gi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!gi) { tt_set_last_error(tid ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS_); return FALSE; }
+    if (!tt_probe_read_range(gi, sizeof(DWORD), &pst)) { tt_set_last_error(tid && !thread_exists(tid) ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS_); return FALSE; }
+    if (gi->cbSize != sizeof *gi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_write_range(gi, sizeof *gi, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     HWND act_h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     tt_window *act = tt_window_get(act_h);
     if (!tid) tid = act && act->thread ? (DWORD)act->thread->tid : 0;   /* 0: the foreground thread */

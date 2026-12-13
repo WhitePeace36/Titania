@@ -61,6 +61,7 @@ using namespace tt_ui;
 enum { SB_LINEUP, SB_LINEDOWN, SB_PAGEUP, SB_PAGEDOWN, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_BOTTOM, SB_ENDSCROLL };
 enum { HIT_NOWHERE, HIT_TOP_ARROW, HIT_TOP_RECT, HIT_THUMB, HIT_BOTTOM_RECT, HIT_BOTTOM_ARROW };
 
+extern "C" void tt_set_real_class(HWND, const char *);
 namespace {
 struct sb_info { int min = 0, max = 100, page = 0, pos = 0; UINT flags = 0; };
 struct sb_win { sb_info bar[3]; bool std = false, ctl = false; };
@@ -232,6 +233,7 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
     bool enable_window = false, disable_window = false;
     {
         tt::ScopedLock l(sb_lock);
+        bool fresh = info_of(h, bar, false) == nullptr;
         sb_info *s = info_of(h, bar, true);
         if (!s) return 0;
         int prev = s->pos;
@@ -252,7 +254,7 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
                 else if (bar != SB_CTL && (action & 1)) action = 2;
             } else if (si->fMask != SIF_PAGE) {
                 new_flags = 0;
-                if (bar != SB_CTL && (action & 1)) action |= 4;
+                if (bar != SB_CTL && (fresh || (action & 1))) action |= 4;
             }
             if (bar == SB_CTL && redraw_now && w->visible) { if (new_flags == 0) enable_window = true; else if (new_flags == ESB_DISABLE_BOTH) disable_window = true; }
             if (s->flags != new_flags) { s->flags = new_flags; action |= 1; }
@@ -599,7 +601,8 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     if ((scroll && !tt_mem_readable(scroll, sizeof(RECT))) || (clip && !tt_mem_readable(clip, sizeof(RECT))) ||
         (upd && !tt_mem_writable(upd, sizeof(RECT)))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     RECT box;
-    if (!dc || GetClipBox_(dc, &box) == 0 /* ERROR */) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (GetClipBox_(dc, &box) == 0 /* ERROR */) return FALSE;
     RECT src = scroll ? *scroll : box, cl = clip ? *clip : src;
     RECT moved; if (!IntersectRect_(&moved, &src, &cl)) moved = {};
     RECT dst = { moved.left + dx, moved.top + dy, moved.right + dx, moved.bottom + dy };
@@ -624,6 +627,7 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case 0x0081: return TRUE;   /* WM_NCCREATE */
     case 0x0001: {   /* WM_CREATE: aligned bars take the standard thickness */
+        tt_set_real_class(h, "ScrollBar");
         CREATESTRUCTW_ *cs = (CREATESTRUCTW_ *)lp;
         tt_window *win = tt_window_get(h);
         if (!win || win->wnd_extra < (int)sizeof(void *)) return 0;

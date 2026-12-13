@@ -329,6 +329,10 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
         if (getenv("TITANIA_RELAY")) tt_relay_dump(300);   /* the calls that led to the message */
     }
     if (tt_msgbox_auto()) return auto_answer(p->dwStyle);
+    if (tt_peb) {
+        RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+        if (pp) __atomic_and_fetch(&pp->WindowFlags, ~1u, __ATOMIC_ACQ_REL);   /* STARTF_USESHOWWINDOW: MessageBox consumes it even if creation is cancelled */
+    }
 
     DWORD type = p->dwStyle;
     bool sysmodal = (type & MB_MODEMASK_) == MB_SYSTEMMODAL_;

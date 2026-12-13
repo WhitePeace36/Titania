@@ -138,13 +138,20 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
 }
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
 {
-    if (sz != sizeof(RAWINPUTDEVICE) || !n || (d && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    if (sz != sizeof(RAWINPUTDEVICE) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(n, sizeof *n, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    UINT cap = *n;
+    if (d && !cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
     pthread_mutex_lock(&raw_lock);
     const std::vector<RAWINPUTDEVICE> regs = raw_regs;   /* (a fault in the program's buffers must not happen under the lock) */
     pthread_mutex_unlock(&raw_lock);
-    UINT cap = *n, count = (UINT)regs.size();
+    UINT count = (UINT)regs.size();
     *n = count;
-    if (d && cap >= count && count) memcpy(d, regs.data(), count * sizeof *d);
+    if (d && cap >= count && count) {
+        if (!tt_probe_write_range(d, (size_t)count * sizeof *d, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+        memcpy(d, regs.data(), count * sizeof *d);
+    }
     if (!d) return 0;
     if (cap < count) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
     return count;
@@ -441,11 +448,13 @@ static std::vector<tt_joy_info> raw_joysticks(void)
 static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT sz)
 {
     if (sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
-    if (!n) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    NTSTATUS pst = 0;
+    if (!n || !tt_probe_write_range(n, sizeof *n, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     std::vector<tt_joy_info> js = raw_joysticks();
     UINT count = 2 + (UINT)js.size();
     if (!l) { *n = count; return 0; }
     if (*n < count) { *n = count; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    if (!tt_probe_write_range(l, (size_t)count * sizeof *l, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     l[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
     l[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
     for (size_t i = 0; i < js.size(); i++) l[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
@@ -589,10 +598,14 @@ void tt_user32::track_pointer_left(void)                    /* the pointer left 
 }
 static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
 {
-    if (!arg || arg->cbSize != sizeof *arg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!arg || !tt_probe_read_range(arg, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (arg->cbSize != sizeof *arg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_read_range(arg, sizeof *arg, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     TRACKMOUSEEVENT_ req = *arg;   /* program memory only without track_lock: a fault would leave it locked */
     const TRACKMOUSEEVENT_ *t = &req;
     if (req.dwFlags & TME_QUERY) {
+        if (!tt_probe_write_range(arg, sizeof *arg, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         pthread_mutex_lock(&track_lock);
         req.dwFlags = track.flags; req.hwndTrack = track.flags ? track.hwnd : NULL; req.dwHoverTime = track.flags & TME_HOVER ? track.hover_ms : 0;
         pthread_mutex_unlock(&track_lock);

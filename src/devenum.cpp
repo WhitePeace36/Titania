@@ -5850,13 +5850,15 @@ static WINAPI CONFIGRET tt_CM_Unregister_Notification(HANDLE h)
 struct DEV_BROADCAST_DEVICEINTERFACE_ { DWORD dbcc_size, dbcc_devicetype, dbcc_reserved; GUID dbcc_classguid; };
 static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE recipient, void *filter, DWORD flags)
 {
-    if (!filter) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    NTSTATUS pst = 0;
+    if (!filter || !tt_probe_read_range(filter, 12, &pst)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD hdr[3]; memcpy(hdr, filter, sizeof hdr);
     if (hdr[0] < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     Notif *n = new (std::nothrow) Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, -1, NULL, NULL, (HWND)recipient, false, 0, 0 };
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (hdr[1] == 5 /* DBT_DEVTYP_DEVICEINTERFACE */) {
         if (hdr[0] < sizeof(DEV_BROADCAST_DEVICEINTERFACE_)) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
+        if (!tt_probe_read_range(filter, sizeof(DEV_BROADCAST_DEVICEINTERFACE_), &pst)) { delete n; tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         n->all = flags & 4 /* DEVICE_NOTIFY_ALL_INTERFACE_CLASSES */;
         DEV_BROADCAST_DEVICEINTERFACE_ dbi; memcpy(&dbi, filter, sizeof dbi);
         n->guid = dbi.dbcc_classguid;
