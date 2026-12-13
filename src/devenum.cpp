@@ -5156,7 +5156,7 @@ static CONFIGRET get_iface_list(const GUID *g, const std::string &dev, void *buf
     if (!buf) return CR_INVALID_POINTER;
     if (!g) return CR_FAILURE;
     if (flags & ~1u) return CR_INVALID_FLAG;
-    if (!len) return CR_BUFFER_SMALL;
+    if (!len) return CR_INVALID_POINTER;
     GUID gg = load_guid(g);
     bool synced = false;
     if (!dev.empty()) {

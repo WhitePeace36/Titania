@@ -280,9 +280,13 @@ static std::string make_relpath(const object &o)
     if (o.cls.empty()) return "";
     if (o.genus == WBEM_GENUS_CLASS) return o.cls;
     if (!o.relpath_override.empty()) return o.relpath_override;
+    bool has_key_schema = primary_key_prop(o.cls) != nullptr;
+    bool missing_key = false;
     std::string keys;
     for (const prop &p : o.props) {
-        if (!is_key_prop(o.cls, p.name) || p.null) continue;
+        if (!is_key_prop(o.cls, p.name)) continue;
+        has_key_schema = true;
+        if (p.null) { missing_key = true; continue; }
         if (!keys.empty()) keys += ",";
         keys += p.name + "=";
         if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE)
@@ -290,6 +294,7 @@ static std::string make_relpath(const object &o)
         else if (p.cim == CIM_UINT64) keys += p.s;
         else keys += std::to_string(p.n);
     }
+    if (has_key_schema) return (keys.empty() || missing_key) ? "" : o.cls + "." + keys;
     return keys.empty() ? o.cls + "=@" : o.cls + "." + keys;
 }
 
@@ -3429,11 +3434,12 @@ class Services final : public tt::Com<Services, IWbemServices> {
             o.ns = ns_;
             if (!matches(o, q.where)) continue;
             if (!q.props.empty()) {   /* projected SELECT: keep class schema properties with unselected ones set to VT_NULL (Windows WMI parity) */
-                o.relpath_override = make_relpath(o);
                 auto is_selected = [&](const std::string &name) {
                     for (const auto &sel : q.props) if (ieq(sel, name)) return true;
                     return false;
                 };
+                if (is_selected("__RELPATH") || is_selected("__PATH"))
+                    o.relpath_override = make_relpath(o);
                 for (prop &p : o.props) {
                     if (!is_selected(p.name)) {
                         p.null = true;
@@ -3552,6 +3558,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
         }
         std::vector<object> objs;
         HRESULT hr = run_objects(q, objs);
+        if (hr == WBEM_E_INVALID_CLASS) return WBEM_E_NOT_FOUND;
         if (hr != S_OK) return hr;
         if (implied_unknown_key) return WBEM_E_INVALID_OBJECT_PATH;
         if (objs.empty()) return WBEM_E_NOT_FOUND;

@@ -538,7 +538,12 @@ static void fill_row(IF_ROW2 *r, const ifc &i)
 }
 static WINAPI DWORD tt_GetIfTable2(void **table)
 {
-    if (!table) return ERR_INVALID_PARAMETER;
+    if (!table) {
+        static void *re;
+        ULONG_PTR info[2] = { 1 /* write */, 0 };
+        ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_cached_builtin(&re, "kernel32", "RaiseException"))(0xC0000005u, 0, 2, info);
+        return ERR_INVALID_PARAMETER;
+    }
     std::vector<ifc> list = interfaces();
     char *t = (char *)calloc(1, 8 + list.size() * sizeof(IF_ROW2));
     if (!t) return 8;
@@ -726,7 +731,7 @@ static DWORD match_if_name(const char *name, ULONG64 *luid)
         uint64_t lv = luid_of(i);
         if (luid_name(lv) == name || i.name == name) { *luid = lv; return NO_ERROR_; }
     }
-    return ERR_INVALID_PARAMETER;
+    return 123 /* ERROR_INVALID_NAME */;
 }
 static WINAPI DWORD tt_ConvertInterfaceNameToLuidA(const char *name, ULONG64 *luid)
 {
@@ -1325,10 +1330,17 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
             tt::ScopedLock l(note_lock);
             sub_unref_locked(s);
         } else {
+            /* Deliver MibInitialNotification on a worker thread and wait so it is observed before returning (Win26100 parity). */
             typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+            typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
             HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, initial_thread, s, 0, nullptr);
-            if (th) tt_handle_close(th);
-            else { tt::ScopedLock l(note_lock); sub_unref_locked(s); }
+            if (th) {
+                ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(th, 0xFFFFFFFFu);
+                tt_handle_close(th);
+            } else {
+                tt::ScopedLock l(note_lock);
+                sub_unref_locked(s);
+            }
         }
     }
     return NO_ERROR_;
@@ -1342,7 +1354,7 @@ static bool iph26_cancel_notify(HANDLE h);
 
 static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
 {
-    if (!h) return ERR_INVALID_PARAMETER;
+    if (!h) return 6 /* ERROR_INVALID_HANDLE */;
     if (iph26_cancel_notify(h)) return NO_ERROR_;
     tt::ScopedLock l(note_lock);
     for (size_t k = 0; k < subs.size(); k++)
@@ -1360,7 +1372,7 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
             sub_unref_locked(s);
             return NO_ERROR_;
         }
-    return ERR_INVALID_PARAMETER;
+    return 6 /* ERROR_INVALID_HANDLE */;
 }
 
 /* SendARP(dest, src, mac, len): from /proc/net/arp (no packet is sent; the kernel table is current
@@ -2045,7 +2057,8 @@ struct IPSTATS_ { DWORD Forwarding, DefaultTTL, InReceives, InHdrErrors, InAddrE
 static_assert(sizeof(IPSTATS_) == 92, "MIB_IPSTATS layout");
 static WINAPI DWORD tt_GetIpStatisticsEx(IPSTATS_ *st, ULONG family)
 {
-    if (!st || (family != AF_INET && family != WS_AF_INET6)) return ERR_INVALID_PARAMETER;
+    if (!st) return ERR_INVALID_PARAMETER;
+    if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
     snmp_vals s = read_snmp();
     memset(st, 0, sizeof *st);
     std::vector<ifc> list = interfaces();
@@ -2081,7 +2094,8 @@ static WINAPI DWORD tt_GetIpStatistics(IPSTATS_ *st) { return tt_GetIpStatistics
 struct TCPSTATS_ { DWORD RtoAlgorithm, RtoMin, RtoMax, MaxConn, ActiveOpens, PassiveOpens, AttemptFails, EstabResets, CurrEstab, InSegs, OutSegs, RetransSegs, InErrs, OutRsts, NumConns; };
 static WINAPI DWORD tt_GetTcpStatisticsEx(TCPSTATS_ *st, ULONG family)
 {
-    if (!st || (family != AF_INET && family != WS_AF_INET6)) return ERR_INVALID_PARAMETER;
+    if (!st) return ERR_INVALID_PARAMETER;
+    if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
     snmp_vals s = read_snmp();   /* Linux counts TCP for both families together */
     memset(st, 0, sizeof *st);
     st->RtoAlgorithm = (DWORD)s["Tcp.RtoAlgorithm"]; st->RtoMin = (DWORD)s["Tcp.RtoMin"]; st->RtoMax = (DWORD)s["Tcp.RtoMax"];
@@ -2098,7 +2112,8 @@ static WINAPI DWORD tt_GetTcpStatistics(TCPSTATS_ *st) { return tt_GetTcpStatist
 struct UDPSTATS_ { DWORD InDatagrams, NoPorts, InErrors, OutDatagrams, NumAddrs; };
 static WINAPI DWORD tt_GetUdpStatisticsEx(UDPSTATS_ *st, ULONG family)
 {
-    if (!st || (family != AF_INET && family != WS_AF_INET6)) return ERR_INVALID_PARAMETER;
+    if (!st) return ERR_INVALID_PARAMETER;
+    if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
     snmp_vals s = read_snmp();
     bool v6 = family != AF_INET;
     st->InDatagrams = (DWORD)s[v6 ? "Udp6InDatagrams" : "Udp.InDatagrams"]; st->NoPorts = (DWORD)s[v6 ? "Udp6NoPorts" : "Udp.NoPorts"];
@@ -2120,7 +2135,8 @@ static WINAPI DWORD tt_GetIcmpStatistics(ICMPSTATS_ *st)   /* MIB_ICMP: in, then
 struct ICMPSTATS_EX_ { DWORD Msgs, Errors, TypeCount[256]; };
 static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /* MIB_ICMP_EX: in, then out */
 {
-    if (!st || (family != AF_INET && family != WS_AF_INET6)) return ERR_INVALID_PARAMETER;
+    if (!st) return ERR_INVALID_PARAMETER;
+    if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
     snmp_vals s = read_snmp();
     memset(st, 0, 2 * sizeof *st);
     bool v6 = family != AF_INET;
@@ -2767,7 +2783,7 @@ static WINAPI HANDLE tt_Icmp6CreateFile(void) { icmp_h *h = new (std::nothrow) i
 static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
 {
     icmp_h *i = (icmp_h *)h;
-    if (!h || h == (HANDLE)(LONG_PTR)-1 || i->magic != ICMP_MAGIC) { tt_set_last_error(6); return FALSE; }
+    if (!h || h == (HANDLE)(LONG_PTR)-1 || i->magic != ICMP_MAGIC) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
     tt::kill_magic(i->magic); delete i;
     return TRUE;
 }
@@ -2783,7 +2799,7 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
                      is_v2 ? "2" : "", ip, (unsigned)reqlen, (unsigned)size, (unsigned)timeout, (event || apc) ? 1 : 0, (unsigned)ret, (unsigned)err);
         }
     };
-    if (!icmp_get(h, fam)) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); trace_echo(0, 6); return 0; }
+    if (!icmp_get(h, fam)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     if (!reply || !size || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     if (fam == AF_INET && !((const sockaddr_in *)&dst)->sin_addr.s_addr) { tt_set_last_error(1214 /* ERROR_INVALID_NETNAME */); trace_echo(0, 1214); return 0; }
     if (fam == AF_INET && src && ((const sockaddr_in *)src)->sin_addr.s_addr) {
@@ -2795,6 +2811,9 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         if (!has_src) { tt_set_last_error(1214 /* ERROR_INVALID_NETNAME */); trace_echo(0, 1214); return 0; }
     }
     DWORD hdr = fam == AF_INET ? (DWORD)sizeof(ICMP_REPLY_) : (DWORD)sizeof(ICMPV6_REPLY_);
+    if (size < hdr) {
+        tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0;
+    }
     uint64_t min_sz = (uint64_t)hdr + (uint64_t)reqlen + ((is_v2 && fam == AF_INET) ? 8ull : 0ull);
     if ((uint64_t)size < min_sz) {
         tt_set_last_error(IP_BUF_TOO_SMALL_); trace_echo(0, IP_BUF_TOO_SMALL_); return 0;

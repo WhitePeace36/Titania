@@ -607,13 +607,10 @@ static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, voi
     }
     case 5: { /* SystemBatteryState */
         if (!out) return (LONG)0xC000000Du;
-        if (outl) {
-            memset(out, 0, outl);
-            if (outl >= 4) {
-                BYTE hdr[2] = { 1, (BYTE)on_battery_machine() };
-                memcpy(out, hdr, sizeof hdr);
-            }
-        }
+        if (outl < 32) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+        memset(out, 0, 32);
+        BYTE hdr[2] = { 1, (BYTE)on_battery_machine() };
+        memcpy(out, hdr, sizeof hdr);
         return 0;
     }
     }

@@ -67,7 +67,7 @@ static void test_notify_cancel(void)
     CHECK(NotifyRouteChange2(0xFFFF, (PIPFORWARD_CHANGE_CALLBACK)slow_cb, NULL, FALSE, &h) == ERROR_INVALID_PARAMETER);
     CHECK(NotifyIpInterfaceChange(AF_INET, NULL, NULL, FALSE, &h) == ERROR_INVALID_PARAMETER);
     CHECK(NotifyIpInterfaceChange(AF_INET, (PIPINTERFACE_CHANGE_CALLBACK)slow_cb, NULL, FALSE, NULL) == ERROR_INVALID_PARAMETER);
-    CHECK(CancelMibChangeNotify2(NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(CancelMibChangeNotify2(NULL) == ERROR_INVALID_HANDLE);
     h = NULL;
     memset(&st, 0, sizeof st);
     CHECK(NotifyRouteChange2(AF_INET6, (PIPFORWARD_CHANGE_CALLBACK)slow_cb, &st, FALSE, &h) == NO_ERROR && h);
@@ -277,7 +277,7 @@ static void statistics(void)
     CHECK(GetIpStatistics(&ip) == NO_ERROR && ip.dwDefaultTTL > 0 && ip.dwNumIf > 0 && ip.dwNumAddr > 0 && ip.dwInReceives > 0);
     CHECK(GetIpStatisticsEx(&ip, AF_INET6) == NO_ERROR && ip.dwNumIf > 0);
     CHECK(GetIpStatistics(NULL) == ERROR_INVALID_PARAMETER);
-    CHECK(GetIpStatisticsEx(&ip, 1234) == ERROR_INVALID_PARAMETER);
+    CHECK(GetIpStatisticsEx(&ip, 1234) == ERROR_NOT_SUPPORTED);
     /* a connection shows up in the TCP counters */
     MIB_TCPSTATS before, after;
     CHECK(GetTcpStatistics(&before) == NO_ERROR);
@@ -289,7 +289,7 @@ static void statistics(void)
     CHECK(GetTcpStatisticsEx(&after, AF_INET) == NO_ERROR && after.dwActiveOpens > before.dwActiveOpens && after.dwCurrEstab >= 2 && after.dwNumConns >= 3);
     CHECK(GetTcpStatisticsEx(NULL, AF_INET) == ERROR_INVALID_PARAMETER);
     MIB_UDPSTATS us;
-    CHECK(GetUdpStatistics(&us) == NO_ERROR && GetUdpStatisticsEx(&us, AF_INET6) == NO_ERROR && GetUdpStatisticsEx(&us, 99) == ERROR_INVALID_PARAMETER);
+    CHECK(GetUdpStatistics(&us) == NO_ERROR && GetUdpStatisticsEx(&us, AF_INET6) == NO_ERROR && GetUdpStatisticsEx(&us, 99) == ERROR_NOT_SUPPORTED);
     MIB_ICMP icmp; MIB_ICMP_EX icmpx;
     CHECK(GetIcmpStatistics(&icmp) == NO_ERROR && GetIcmpStatisticsEx(&icmpx, AF_INET) == NO_ERROR && GetIcmpStatisticsEx(&icmpx, AF_INET6) == NO_ERROR);
     CHECK(GetIcmpStatistics(NULL) == ERROR_INVALID_PARAMETER);
@@ -438,11 +438,12 @@ static void icmp(void)
         ULONG hops = 0, rtt = 0;
         CHECK(GetRTTAndHopCount(htonl(INADDR_LOOPBACK), &hops, 30, &rtt) && hops == 1);
     }
-    /* failing cases */
-    CHECK(IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, 8, 1000) == 0 && GetLastError() == IP_BUF_TOO_SMALL);
-    CHECK(IcmpSendEcho(INVALID_HANDLE_VALUE, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 1000) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    /* failing cases (Win10 26100 parity: size < sizeof(ICMP_ECHO_REPLY) and invalid handle -> ERROR_INVALID_PARAMETER) */
+    CHECK(IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, 8, 1000) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof(ICMP_ECHO_REPLY), 1000) == 0 && GetLastError() == IP_BUF_TOO_SMALL);
+    CHECK(IcmpSendEcho(INVALID_HANDLE_VALUE, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 1000) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(IcmpCloseHandle(h));
-    CHECK(!IcmpCloseHandle(INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!IcmpCloseHandle(INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
 /* a loopback DNS responder: titania-test.example A -> CNAME alias.example + A 192.0.2.7, NODATA for other

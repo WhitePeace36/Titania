@@ -712,3 +712,17 @@ src/session.cpp           ^(wtsapi|wave_854)\b
 src/winmm_wave.cpp        ^(winmm|wave_854)\b
 src/odbc32.cpp            ^(p4_db_459|wave_854)\b
 src/winscard.cpp          ^(msctf_scard|wave_854)\b
+# Wave 853 (Win26100 oracle parity: COM, RPC MES, WMI, iphlpapi/ICMP/DNS, powrprof, CfgMgr32)
+tests/wave_853.c          ^wave_853\b
+src/com_runtime.cpp       ^wave_853\b
+src/ole32_ext.cpp         ^wave_853\b
+src/misc.cpp              ^wave_853\b
+src/ole32_moniker.cpp     ^wave_853\b
+src/oleaut32_ext.cpp      ^wave_853\b
+src/oleaut32_typelib.cpp  ^wave_853\b
+src/ndr_ext.cpp           ^wave_853\b
+src/wmi.cpp               ^wave_853\b
+src/iphlpapi.cpp          ^wave_853\b
+src/ws2_32_dns.cpp        ^wave_853\b
+src/powrprof.cpp          ^wave_853\b
+src/devenum.cpp           ^wave_853\b

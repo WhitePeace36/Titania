@@ -2930,9 +2930,14 @@ struct DispTypeInfoImpl final : ITypeInfo {
                     tt_VariantInit(&pass[i]);
                     /* DISPPARAMS::rgvarg is in reverse order */
                     VARIANT &src = pDispParams->rgvarg[n - 1 - i];
+                    const VARIANT *src_eff = (src.vt == (VT_BYREF | VT_VARIANT) && src.pvarVal) ? src.pvarVal : &src;
                     VARTYPE target = m.params[i].vt;
                     HRESULT hr = S_OK;
-                    if (target == VT_VARIANT) {
+                    if (src_eff->vt == VT_ERROR && src_eff->scode == (HRESULT)0x80020004 &&
+                        target != VT_VARIANT && target != (VT_BYREF | VT_VARIANT) &&
+                        target != VT_ERROR && target != (VT_BYREF | VT_ERROR)) {
+                        hr = (HRESULT)0x8002000F; /* DISP_E_PARAMNOTOPTIONAL */
+                    } else if (target == VT_VARIANT) {
                         const VARIANT *eff = (src.vt == (VT_BYREF | VT_VARIANT) && src.pvarVal) ? src.pvarVal : &src;
                         hr = tt_VariantCopy(&coerced[i], eff);
                         argp[i] = &coerced[i];

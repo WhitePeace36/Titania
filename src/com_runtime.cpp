@@ -139,34 +139,39 @@ void unpin_class(DWORD cookie)
     pthread_mutex_unlock(&classes_lock);
     if (drop) disconnect_and_release(drop);
 }
-/* a registered class object visible to apartment `apt` for `ctx`, referenced outside classes_lock */
-tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt)
-{
-    tt::IUnknown *obj = nullptr;
-    DWORD cookie = 0;
-    pthread_mutex_lock(&classes_lock);
-    for (reg_class &c : classes) {
-        if (c.revoked || !(c.clsid == clsid) || !(c.ctx & ctx) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
-        bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) && !local_suspended;
-        if (c.apt != apt && !local) continue;               /* in-process activation stays in the apartment */
-        if (local && c.flags == REGCLS_SINGLEUSE && !(c.ctx & ctx & CLSCTX_INPROC_SERVER)) c.used = true;
-        c.in_use++;
-        obj = c.obj;
-        cookie = c.cookie;
-        break;
-    }
-    pthread_mutex_unlock(&classes_lock);
-    if (!obj) return nullptr;
-    obj->AddRef();
-    unpin_class(cookie);
-    return obj;
-}
 /* whether another live local-server registration of clsid remains; classes_lock held */
 bool local_registered_locked(const GUID &clsid)
 {
     for (reg_class &c : classes)
         if (!c.revoked && c.clsid == clsid && (c.ctx & CLSCTX_LOCAL_SERVER) && !(c.flags & REGCLS_SUSPENDED) && !c.used) return true;
     return false;
+}
+/* a registered class object visible to apartment `apt` for `ctx`, referenced outside classes_lock */
+tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt)
+{
+    tt::IUnknown *obj = nullptr;
+    DWORD cookie = 0;
+    bool unpublish = false;
+    pthread_mutex_lock(&classes_lock);
+    for (reg_class &c : classes) {
+        if (c.revoked || !(c.clsid == clsid) || !(c.ctx & ctx) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
+        bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) && !local_suspended;
+        if (c.apt != apt && !local) continue;               /* in-process activation stays in the apartment */
+        if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) {
+            c.used = true;
+            if ((c.ctx & CLSCTX_LOCAL_SERVER) && !local_registered_locked(clsid)) unpublish = true;
+        }
+        c.in_use++;
+        obj = c.obj;
+        cookie = c.cookie;
+        break;
+    }
+    pthread_mutex_unlock(&classes_lock);
+    if (unpublish) orpc::publish_class(clsid, false);
+    if (!obj) return nullptr;
+    obj->AddRef();
+    unpin_class(cookie);
+    return obj;
 }
 }
 
@@ -182,7 +187,7 @@ tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt,
     if (!local_suspended)
         for (reg_class &c : classes) {
             if (c.revoked || !(c.clsid == clsid) || !(c.ctx & CLSCTX_LOCAL_SERVER) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
-            if (c.flags == REGCLS_SINGLEUSE) c.used = true;
+            if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) c.used = true;
             c.in_use++;
             obj = c.obj; cookie = c.cookie; *apt = c.apt;
             unpublish = !local_registered_locked(clsid);
@@ -267,7 +272,7 @@ static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
         return S_OK;
     }
     pthread_mutex_unlock(&classes_lock);
-    return E_INVALIDARG;
+    return S_OK;
 }
 static WINAPI HRESULT tt_CoResumeClassObjects(void)
 {

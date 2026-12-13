@@ -1033,9 +1033,80 @@ HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **o
     f->Release();
     return hr;
 }
-static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n) { return tt_heap_alloc(n ? n : 1, false); }
-static WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n) { return tt_heap_realloc(p, n ? n : 1, false); }
-static WINAPI void tt_CoTaskMemFree(void *p) { tt_heap_free(p); }
+namespace tt_misc_com {
+struct IMallocSpy_ : tt::IUnknown {
+    virtual SIZE_T WINAPI PreAlloc(SIZE_T cbRequest) = 0;
+    virtual void *WINAPI PostAlloc(void *pActual) = 0;
+    virtual void *WINAPI PreFree(void *pRequest, BOOL fSpyed) = 0;
+    virtual void WINAPI PostFree(BOOL fSpyed) = 0;
+    virtual SIZE_T WINAPI PreRealloc(void *pRequest, SIZE_T cbRequest, void **ppNewRequest, BOOL fSpyed) = 0;
+    virtual void *WINAPI PostRealloc(void *pActual, BOOL fSpyed) = 0;
+    virtual void *WINAPI PreGetSize(void *pRequest, BOOL fSpyed) = 0;
+    virtual SIZE_T WINAPI PostGetSize(SIZE_T cbActual, BOOL fSpyed) = 0;
+    virtual void *WINAPI PreDidAlloc(void *pRequest, BOOL fSpyed) = 0;
+    virtual int WINAPI PostDidAlloc(void *pRequest, BOOL fSpyed, int fActual) = 0;
+    virtual void WINAPI PreHeapMinimize() = 0;
+    virtual void WINAPI PostHeapMinimize() = 0;
+};
+} // namespace tt_misc_com
+tt::IUnknown *tt_ole32_pin_malloc_spy(void);
+void tt_ole32_unpin_malloc_spy(tt::IUnknown *);
+static thread_local bool t_in_malloc_spy = false;
+static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n)
+{
+    tt::IUnknown *raw = t_in_malloc_spy ? nullptr : tt_ole32_pin_malloc_spy();
+    if (!raw) return tt_heap_alloc(n ? n : 1, false);
+    auto *spy = static_cast<tt_misc_com::IMallocSpy_ *>(raw);
+    t_in_malloc_spy = true;
+    SIZE_T req = spy->PreAlloc(n);
+    void *p = (n && !req) ? nullptr : tt_heap_alloc(req ? req : 1, false);
+    p = spy->PostAlloc(p);
+    t_in_malloc_spy = false;
+    tt_ole32_unpin_malloc_spy(raw);
+    return p;
+}
+static WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
+{
+    tt::IUnknown *raw = t_in_malloc_spy ? nullptr : tt_ole32_pin_malloc_spy();
+    if (!raw) {
+        if (p && n == 0) { tt_heap_free(p); return nullptr; }
+        return tt_heap_realloc(p, n ? n : 1, false);
+    }
+    auto *spy = static_cast<tt_misc_com::IMallocSpy_ *>(raw);
+    t_in_malloc_spy = true;
+    void *actual = p;
+    BOOL sp = p ? TRUE : FALSE;
+    SIZE_T req = spy->PreRealloc(p, n, &actual, sp);
+    void *res = nullptr;
+    if (actual && n == 0) {
+        tt_heap_free(actual);
+        res = nullptr;
+    } else if (actual && req == 0) {
+        tt_heap_free(actual);
+        res = nullptr;
+    } else if (!actual && n && !req) {
+        res = nullptr;
+    } else {
+        res = tt_heap_realloc(actual, req ? req : 1, false);
+    }
+    res = spy->PostRealloc(res, sp);
+    t_in_malloc_spy = false;
+    tt_ole32_unpin_malloc_spy(raw);
+    return res;
+}
+static WINAPI void tt_CoTaskMemFree(void *p)
+{
+    if (!p) return;
+    tt::IUnknown *raw = t_in_malloc_spy ? nullptr : tt_ole32_pin_malloc_spy();
+    if (!raw) { tt_heap_free(p); return; }
+    auto *spy = static_cast<tt_misc_com::IMallocSpy_ *>(raw);
+    t_in_malloc_spy = true;
+    void *actual = spy->PreFree(p, TRUE);
+    tt_heap_free(actual);
+    spy->PostFree(TRUE);
+    t_in_malloc_spy = false;
+    tt_ole32_unpin_malloc_spy(raw);
+}
 static WINAPI LONG tt_CoCreateGuid(GUID *g)
 {
     if (!g) return E_INVALIDARG;

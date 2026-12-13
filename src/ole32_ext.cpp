@@ -2628,6 +2628,9 @@ thread_local DWORD t_wow_param1 = 0, t_wow_param2 = 0;
 pthread_mutex_t g_com_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 tt::IUnknown *g_activation_filter = nullptr;
 tt::IUnknown *g_malloc_spy = nullptr;
+int g_malloc_spy_active = 0;
+int g_malloc_spy_in_use = 0;
+std::vector<tt::IUnknown *> g_malloc_spy_drops;
 tt::IUnknown *g_surrogate = nullptr;
 GUID g_surrogate_pid = {};
 struct GuidHash {
@@ -3007,14 +3010,20 @@ static WINAPI HRESULT tt_CoRegisterChannelHook(const GUID *ext_uuid, tt::IUnknow
 static WINAPI HRESULT tt_CoRegisterMallocSpy(tt::IUnknown *spy)
 {
     if (!spy) return E_INVALIDARG;
-    spy->AddRef();
+    static const GUID IID_IMallocSpy_ = { 0x0000001d, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    void *im = nullptr;
+    if (spy->QueryInterface(IID_IMallocSpy_, &im) < 0 || !im) return E_INVALIDARG;
+    tt::IUnknown *ms = (tt::IUnknown *)im;
     bool already = false;
     {
         tt::ScopedLock l(g_com_ext_lock);
         if (g_malloc_spy) already = true;
-        else g_malloc_spy = spy;
+        else {
+            g_malloc_spy = ms;
+            __atomic_store_n(&g_malloc_spy_active, 1, __ATOMIC_RELEASE);
+        }
     }
-    if (already) { spy->Release(); return CO_E_OBJISREG_; }
+    if (already) { ms->Release(); return CO_E_OBJISREG_; }
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
@@ -3025,9 +3034,33 @@ static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
         if (!g_malloc_spy) return CO_E_OBJNOTREG_;
         old = g_malloc_spy;
         g_malloc_spy = nullptr;
+        __atomic_store_n(&g_malloc_spy_active, 0, __ATOMIC_RELEASE);
+        if (g_malloc_spy_in_use > 0) {
+            g_malloc_spy_drops.push_back(old);
+            old = nullptr;
+        }
     }
-    old->Release();
+    if (old) old->Release();
     return S_OK;
+}
+tt::IUnknown *tt_ole32_pin_malloc_spy(void)
+{
+    if (!__atomic_load_n(&g_malloc_spy_active, __ATOMIC_ACQUIRE)) return nullptr;
+    tt::ScopedLock l(g_com_ext_lock);
+    if (!g_malloc_spy) return nullptr;
+    g_malloc_spy_in_use++;
+    return g_malloc_spy;
+}
+void tt_ole32_unpin_malloc_spy(tt::IUnknown *s)
+{
+    if (!s) return;
+    std::vector<tt::IUnknown *> drops;
+    {
+        tt::ScopedLock l(g_com_ext_lock);
+        if (--g_malloc_spy_in_use == 0 && !g_malloc_spy_drops.empty())
+            drops.swap(g_malloc_spy_drops);
+    }
+    for (tt::IUnknown *d : drops) d->Release();
 }
 
 static WINAPI HRESULT tt_CoRegisterSurrogate(tt::IUnknown *surrogate)

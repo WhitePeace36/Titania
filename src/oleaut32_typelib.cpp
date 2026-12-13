@@ -1798,11 +1798,15 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         }
         VARIANT missing; tt_VariantInit(&missing);
         VARIANT *sv = src[a] >= 0 ? &dp->rgvarg[src[a]] : nullptr;
-        bool omitted = !sv || (sv->vt == VT_ERROR && sv->scode == DISP_E_PARAMNOTFOUND && (p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)));
+        const VARIANT *sv_eff = (sv && sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) ? sv->pvarVal : sv;
+        bool is_missing_sentinel = sv_eff && sv_eff->vt == VT_ERROR && sv_eff->scode == DISP_E_PARAMNOTFOUND;
+        bool accepts_missing = (p.td.vt == VT_VARIANT || p.td.vt == VT_ERROR ||
+                                (p.td.vt == VT_PTR && p.td.lptdesc && (p.td.lptdesc->vt == VT_VARIANT || p.td.lptdesc->vt == VT_ERROR)));
+        bool omitted = !sv || (is_missing_sentinel && ((p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)) || !accepts_missing));
         if (omitted) {
             if ((p.flags & PARAMFLAG_FHASDEFAULT) && p.def.vt != VT_EMPTY) sv = const_cast<VARIANT *>(&p.def);
             else if (p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)) { missing.vt = VT_ERROR; missing.scode = DISP_E_PARAMNOTFOUND; sv = &missing; }
-            else { hr = DISP_E_PARAMNOTOPTIONAL; break; }
+            else { if (argerr && src[a] >= 0) *argerr = (UINT)src[a]; hr = DISP_E_PARAMNOTOPTIONAL; break; }
         }
         if ((hr = coerce(ti, p.td, p.flags, sv, s, vts[a], omitted)) < 0 && argerr && src[a] >= 0) *argerr = (UINT)src[a];
     }

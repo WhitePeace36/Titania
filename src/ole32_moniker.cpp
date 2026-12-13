@@ -466,6 +466,45 @@ public:
         }
         return api<HRESULT (WINAPI *)(const WCHAR *, IMoniker **)>("ole32", "CreateFileMoniker")((const WCHAR *)common.c_str(), out);
     }
+    HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
+        FileMoniker *o = ours<FileMoniker>(other);
+        if (!o) { other->AddRef(); *out = other; return MK_S_HIM; }
+        auto split_segs = [](const ustr &p, bool &is_unc) {
+            std::vector<ustr> v;
+            size_t i = 0;
+            is_unc = (p.size() >= 2 && (p[0] == u'\\' || p[0] == u'/') && (p[1] == u'\\' || p[1] == u'/'));
+            while (i < p.size()) {
+                while (i < p.size() && (p[i] == u'\\' || p[i] == u'/')) i++;
+                if (i >= p.size()) break;
+                size_t j = i;
+                while (j < p.size() && p[j] != u'\\' && p[j] != u'/') j++;
+                v.push_back(p.substr(i, j - i));
+                i = j;
+            }
+            return v;
+        };
+        if (anti || o->anti) { other->AddRef(); *out = other; return MK_S_HIM; }
+        bool unc_a = false, unc_b = false;
+        std::vector<ustr> a = split_segs(path, unc_a), b = split_segs(o->path, unc_b);
+        if (unc_a != unc_b) { other->AddRef(); *out = other; return MK_S_HIM; }
+        size_t k = 0;
+        while (k < a.size() && k < b.size() && ieq(a[k], b[k])) k++;
+        size_t min_prefix = unc_a ? 2 : 1;
+        if (k < min_prefix) { other->AddRef(); *out = other; return MK_S_HIM; }
+        FileMoniker *m = new (std::nothrow) FileMoniker();
+        if (!m) return E_OUTOFMEMORY;
+        m->anti = (WORD)(a.size() - k);
+        for (size_t i = k; i < b.size(); i++) {
+            if (!m->path.empty()) m->path += u'\\';
+            m->path += b[i];
+        }
+        *out = m;
+        return S_OK;
+    }
     ustr display() const
     {
         ustr d;
@@ -951,7 +990,8 @@ public:
             AddRef(); *out = static_cast<IMoniker *>(this);
             return S_OK;
         }
-        return MonikerBase<CompositeMoniker>::ComposeWith(right, only_not_generic, out);
+        if (only_not_generic && sys_of(right) != MKSYS_ANTIMONIKER) return MK_E_NEEDGENERIC;
+        return make_composite(static_cast<IMoniker *>(this), right, out);
     }
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {

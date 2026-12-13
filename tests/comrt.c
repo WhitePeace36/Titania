@@ -272,7 +272,7 @@ static void test_registered_class_objects(void)
 
     CHECK_HR(CoRevokeClassObject(cookie), S_OK);
     CHECK(my_refs == base);
-    CHECK_HR(CoRevokeClassObject(cookie), E_INVALIDARG);
+    CHECK_HR(CoRevokeClassObject(cookie), S_OK); /* Win10 26100: revoking unknown/already-revoked cookie returns S_OK */
     CHECK_HR(CoGetClassObject(&CLSID_Mine, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf), REGDB_E_CLASSNOTREG);
 
     /* suspended until CoResumeClassObjects */

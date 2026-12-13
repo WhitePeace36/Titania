@@ -951,8 +951,13 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
                                     ws_addrinfoexw **result, WS_GAI_TIMEVAL *timeout, WSAOV *ov, gai_cb cb, HANDLE *cancel)
 {
     if (not_started()) return WSANOTINITIALISED;
-    (void)ns; (void)nsid;
+    (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
+    if (ns != 0 /* NS_ALL */ && ns != 12 /* NS_DNS */) {
+        *result = nullptr;
+        set_wsa(10108 /* WSASERVICE_NOT_FOUND */);
+        return 10108;
+    }
     if (!ov) {
         int r = gai_ex(name, service, hints, result);
         set_wsa(r);   /* 0 on success, as Windows */
@@ -1007,10 +1012,14 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
                                     ws_addrinfoexw **result, WS_GAI_TIMEVAL *timeout, WSAOV *ov, void *cb, HANDLE *cancel)
 {
     if (not_started()) return WSANOTINITIALISED;
-    (void)ns; (void)nsid;
+    (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
     *result = nullptr;
     if (ov || timeout || cb || cancel) { set_wsa(WSAEINVAL); return WSAEINVAL; }
+    if (ns != 0 /* NS_ALL */ && ns != 12 /* NS_DNS */) {
+        set_wsa(10108 /* WSASERVICE_NOT_FOUND */);
+        return 10108;
+    }
     tt::A16 n(name), s(service);
     ws_addrinfoexw *w = nullptr;
     int r = gai_ex(name ? n.c_str() : nullptr, service ? s.c_str() : nullptr, hints, &w);
