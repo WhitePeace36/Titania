@@ -1016,6 +1016,7 @@ static void probe_nt_section(const WCHAR *work_dir, void *unmapped, HANDLE h_bad
                 emit_nt_aux(key, _exc, _exc_code, st, "aux=-", 0);
                 SW_TRY_DONE();
             }
+            if (v2) pUV(GetCurrentProcess(), v2);
             if (priv_va) VirtualFree(priv_va, 0, MEM_RELEASE);
         }
 
@@ -1457,9 +1458,10 @@ static void probe_nt_wait(void *unmapped, HANDLE h_bad)
     fn_NtWaitForMultipleObjects pWMO = (fn_NtWaitForMultipleObjects)gpa("ntdll.dll", "NtWaitForMultipleObjects");
     if (!pWSO || !pWMO) return;
 
-    HANDLE h_sig   = CreateEventW(NULL, TRUE, TRUE, NULL);
-    HANDLE h_sig2  = CreateEventW(NULL, TRUE, TRUE, NULL);
-    HANDLE h_unsig = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE h_sig    = CreateEventW(NULL, TRUE, TRUE, NULL);
+    HANDLE h_sig2   = CreateEventW(NULL, TRUE, TRUE, NULL);
+    HANDLE h_unsig  = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE h_unsig2 = CreateEventW(NULL, TRUE, FALSE, NULL);
     LARGE_INTEGER zto;
     zto.QuadPart = 0;
 
@@ -1543,7 +1545,7 @@ static void probe_nt_wait(void *unmapped, HANDLE h_bad)
             { "sig_sig2",    h_sig,   h_sig2 },
             { "sig_unsig",   h_sig,   h_unsig },
             { "unsig_sig",   h_unsig, h_sig },
-            { "unsig_unsig", h_unsig, h_unsig },
+            { "unsig_unsig", h_unsig, h_unsig2 },
             { "sig_bad",     h_sig,   h_bad },
             { "dup_sig",     h_sig,   h_sig },
             { "dup_unsig",   h_unsig, h_unsig }
@@ -1629,9 +1631,10 @@ static void probe_nt_wait(void *unmapped, HANDLE h_bad)
         }
     }
 
-    if (h_sig)   CloseHandle(h_sig);
-    if (h_sig2)  CloseHandle(h_sig2);
-    if (h_unsig) CloseHandle(h_unsig);
+    if (h_sig)    CloseHandle(h_sig);
+    if (h_sig2)   CloseHandle(h_sig2);
+    if (h_unsig)  CloseHandle(h_unsig);
+    if (h_unsig2) CloseHandle(h_unsig2);
 }
 
 /* =========================================================================
