@@ -111,6 +111,13 @@ typedef struct _SW_WINTRUST_DATA {
     void   *pSignatureSettings;
 } SW_WINTRUST_DATA;
 
+_Static_assert(sizeof(SW_SP_DEVINFO_DATA) == (sizeof(void *) == 8 ? 32u : 28u),
+               "SW_SP_DEVINFO_DATA ABI size mismatch");
+_Static_assert(sizeof(SW_WINTRUST_FILE_INFO) == (sizeof(void *) == 8 ? 32u : 16u),
+               "SW_WINTRUST_FILE_INFO ABI size mismatch");
+_Static_assert(sizeof(SW_WINTRUST_DATA) == (sizeof(void *) == 8 ? 88u : 52u),
+               "SW_WINTRUST_DATA ABI size mismatch");
+
 #define RL_SENTINEL  0xDEADBEEFu
 #define GLE_SENTINEL 0x55AA1234u
 #define FILL_BYTE    0xA5u
@@ -1252,13 +1259,15 @@ static void run_sec5_ntstatus_heap(void)
                         BOOL ok = FALSE;
                         DWORD gle = GLE_SENTINEL;
                         int check_mut = (v > 0);
-                        if (check_mut) memset(hbuf, FILL_BYTE, lens[v]);
+                        /* Zero-fill cls >= 2 so IN/OUT classes (e.g. 2, 5) never see 0xA5 pointers. */
+                        unsigned char fill = (cls >= 2) ? 0u : FILL_BYTE;
+                        if (check_mut) memset(hbuf, fill, lens[v]);
                         SetLastError(GLE_SENTINEL);
                         SW_TRY_BEGIN();
                             ok = pHQI(hs[h], cls, ptrs[v], lens[v], &rl);
                             gle = GetLastError();
                         SW_TRY_END();
-                        int mut = check_mut ? buf_mutated(hbuf, lens[v], FILL_BYTE) : 0;
+                        int mut = check_mut ? buf_mutated(hbuf, lens[v], fill) : 0;
                         emit_w32(key, _exc, _exc_code, ok, gle, (ULONG_PTR)rl, 0, mut);
                         SW_TRY_DONE();
                     }
@@ -1313,7 +1322,7 @@ static void run_sec6_anticheat(void)
         }
     }
 
-    /* 6b. GetExtendedTcpTable & GetExtendedUdpTable: cls 0..10 x {AF_INET, AF_INET6, AF_BAD} x {null0, buf4} */
+    /* 6b. GetExtendedTcpTable & GetExtendedUdpTable: cls 0..10 x {AF_INET, AF_INET6, AF_BAD} x {null0, buf2} */
     {
         typedef DWORD (WINAPI *fn_GETT)(PVOID, PDWORD, BOOL, ULONG, ULONG, ULONG);
         fn_GETT pTCP = (fn_GETT)gpa("iphlpapi.dll", "GetExtendedTcpTable");
@@ -1322,9 +1331,9 @@ static void run_sec6_anticheat(void)
         fn_GETT fns[2] = { pTCP, pUDP };
         const char *afnames[3] = { "af4", "af6", "af99" };
         ULONG afs[3] = { 2u, 23u, 99u };
-        const char *vnames[2] = { "null0", "buf4" };
+        const char *vnames[2] = { "null0", "buf2" };
         void *ptrs[2] = { NULL, buf };
-        DWORD lens[2] = { 0, 4 };
+        DWORD lens[2] = { 0, 2 };
 
         for (int f = 0; f < 2; f++) {
             if (!fns[f]) continue;
@@ -1526,7 +1535,7 @@ static void run_sec6_anticheat(void)
                 wd.dwUnionChoice = 1u;         /* WTD_CHOICE_FILE */
                 wd.u.pFile = &fi;
                 wd.dwStateAction = (c == 6) ? 1u /*VERIFY*/ : (c == 7) ? 2u /*CLOSE*/ : 0u /*IGNORE*/;
-                wd.dwProvFlags = 0x00001000u;  /* WTD_CACHE_ONLY_URL_RETRIEVAL */
+                wd.dwProvFlags = 0x00001010u;  /* WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE */
 
                 GUID *pg = (c == 1 || c == 2) ? &act_bad : (c == 3) ? NULL : &act_v2;
                 void *pd = (c == 0 || c == 2 || c == 3) ? NULL : &wd;
