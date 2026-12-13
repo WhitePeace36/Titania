@@ -204,6 +204,19 @@ static void test_cfgmgr32(void)
         HRESULT hr = fn_dgo(1 /* DeviceInterface */, 0, 0, NULL, 1, &flt, &cnt, &objs);
         CHECK(hr == S_OK && cnt > 0 && objs != NULL, "DevGetObjects EMPTY NOT_EQUALS hr=0x%lx cnt=%lu", hr, cnt);
         if (objs) fn_dfo(cnt, objs);
+
+        /* DEVPROP_OPERATOR_LIST_CONTAINS (0x1000) is accepted, not rejected with E_INVALIDARG */
+        WCHAR needle[] = L"HID";
+        memset(&flt, 0, sizeof(flt));
+        flt.Operator = 0x00001000u; /* DEVPROP_OPERATOR_LIST_CONTAINS */
+        flt.Property.CompKey.Key = PKEY_INSTANCE_ID;
+        flt.Property.Type = 0x12; /* DEVPROP_TYPE_STRING */
+        flt.Property.Buffer = needle;
+        flt.Property.BufferSize = sizeof(needle);
+        cnt = 0; objs = NULL;
+        hr = fn_dgo(1 /* DeviceInterface */, 0, 0, NULL, 1, &flt, &cnt, &objs);
+        CHECK(hr == S_OK, "DevGetObjects LIST_CONTAINS hr=0x%lx expected S_OK", hr);
+        if (objs) fn_dfo(cnt, objs);
     }
 }
 
@@ -224,10 +237,21 @@ static void test_setupapi(void)
         typedef BOOL (WINAPI *pSetDevPropW)(HDEVINFO, PSP_DEVINFO_DATA, const MY_DEVPROPKEY *, DWORD, const BYTE *, DWORD, DWORD);
         pSetDevPropW fn_sdp = (pSetDevPropW)GetProcAddress(GetModuleHandleA("setupapi.dll"), "SetupDiSetDevicePropertyW");
         if (fn_sdp) {
+            /* Deleting an unset registry-backed property must return FALSE + ERROR_NOT_FOUND */
+            SetLastError(0xdeadbeef);
+            CHECK(!fn_sdp(set, &dev, &PKEY_DEV_DRIVER, 0 /* DEVPROP_TYPE_EMPTY */, NULL, 0, 0) &&
+                  GetLastError() == ERROR_NOT_FOUND,
+                  "Delete unset Driver err=0x%lx", GetLastError());
             WCHAR drv[] = L"dummy_drv";
             SetLastError(0xdeadbeef);
             CHECK(fn_sdp(set, &dev, &PKEY_DEV_DRIVER, 0x12 /* STRING */, (const BYTE *)drv, sizeof(drv), 0) && GetLastError() == 0,
                   "SetDevicePropertyW(Driver) err=%lu", GetLastError());
+            CHECK(fn_sdp(set, &dev, &PKEY_DEV_DRIVER, 0 /* DEVPROP_TYPE_EMPTY */, NULL, 0, 0) && GetLastError() == 0,
+                  "Delete existing Driver err=%lu", GetLastError());
+            SetLastError(0xdeadbeef);
+            CHECK(!fn_sdp(set, &dev, &PKEY_DEV_DRIVER, 0 /* DEVPROP_TYPE_EMPTY */, NULL, 0, 0) &&
+                  GetLastError() == ERROR_NOT_FOUND,
+                  "Re-delete Driver err=0x%lx", GetLastError());
             CHECK(fn_sdp(set, &dev, &PKEY_DEV_CLASSGUID, 0x0D /* GUID */, (const BYTE *)&cls, sizeof(cls), 0) && GetLastError() == 0,
                   "SetDevicePropertyW(ClassGuid) err=%lu", GetLastError());
             SetLastError(0xdeadbeef);

@@ -728,6 +728,7 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
             tt::ScopedLock l(b->lock);
             b->idle.push_back(fd);
         }
+        rpc_buf_free(msg->Buffer);
         if (r.type == T_FAULT) { tt_heap_free(p); *fault = r.status ? r.status : RPC_S_CALL_FAILED; msg->Buffer = nullptr; msg->BufferLength = 0; return 0; }
         rpc_buf_track(p);
         msg->Buffer = p;

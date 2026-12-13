@@ -4311,9 +4311,12 @@ BOOL collect_inf_file_list(const ustr *dir_in, DWORD style, std::vector<ustr> &o
         return FALSE;
     }
     struct dirent *de;
+    int dfd = dirfd(d);
     while ((de = readdir(d))) {
         size_t nl = strlen(de->d_name);
         if (nl < 5 || strcasecmp(de->d_name + nl - 4, ".inf") != 0) continue;
+        struct stat est;
+        if (dfd < 0 || fstatat(dfd, de->d_name, &est, 0) != 0 || !S_ISREG(est.st_mode)) continue;
         WCHAR *wn = tt_u2w(de->d_name, -1);
         if (!wn) continue;
         ustr fname = wz(wn);

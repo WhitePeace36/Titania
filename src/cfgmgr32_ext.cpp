@@ -2636,11 +2636,15 @@ static bool copy_filters_from_guest(ULONG count, const DEVPROP_FILTER_EXPRESSION
             continue;
         }
         /* Validate leaf operator and buffer size against property type */
-        DWORD base_op = fe.Operator & 0x0000FFFFu;
-        DWORD mods = fe.Operator & 0xFFFF0000u;
-        if (mods & ~0x00030000u) return false; /* only MODIFIER_NOT (0x10000) and MODIFIER_IGNORE_CASE (0x20000) */
-        if (base_op > 11u) return false;
-        if (base_op != 0 /* NONE */ && base_op != 1 /* EXISTS */) {
+        DWORD eval_op  = fe.Operator & DP_OP_MASK_EVAL;
+        DWORD list_op  = fe.Operator & DP_OP_MASK_LIST;
+        DWORD array_op = fe.Operator & DP_OP_MASK_ARRAY;
+        DWORD mods     = fe.Operator & 0x000F0000u;
+        if (mods & ~(DP_OP_MOD_NOT | DP_OP_MOD_ICASE)) return false;
+        if (eval_op > 11u) return false;
+        if (list_op > 0x4000u || (list_op & 0x0FFFu)) return false;
+        if (array_op != 0 && array_op != 0x10000000u) return false;
+        if ((eval_op != 0 /* NONE */ && eval_op != 1 /* EXISTS */) || list_op || array_op) {
             DWORD pt = fe.Property.Type;
             if (pt == 0 /* DEVPROP_TYPE_EMPTY */ || pt == 1 /* DEVPROP_TYPE_NULL */) {
                 if (fe.Property.BufferSize != 0 || fe.Property.Buffer != nullptr) return false;

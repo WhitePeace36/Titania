@@ -322,6 +322,8 @@ std::string pad_position(const tt_joy_info &j)
 }
 
 void seed_builtin_nodes(const std::vector<int> &nis);
+pthread_mutex_t seed_lock = PTHREAD_MUTEX_INITIALIZER;
+int seed_inflight = 0;
 /* rescan and bring the tree up to date (cached via watcher inotify dirty gen, or 50 ms TTL when watcher isn't running) */
 void sync_nodes(bool force = false)
 {
@@ -329,6 +331,7 @@ void sync_nodes(bool force = false)
     if (!force) {
         uint32_t d = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&sync_clean_gen, __ATOMIC_ACQUIRE) == d) {
+            if (__atomic_load_n(&seed_inflight, __ATOMIC_ACQUIRE)) { tt::ScopedLock l(seed_lock); }
             if (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE)) return;
             uint64_t last = __atomic_load_n(&sync_last_ms, __ATOMIC_ACQUIRE);
             if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
@@ -436,7 +439,11 @@ void sync_nodes(bool force = false)
         }
     }
     }
-    if (!to_seed.empty()) seed_builtin_nodes(to_seed);
+    if (!to_seed.empty()) {
+        __atomic_add_fetch(&seed_inflight, 1, __ATOMIC_RELEASE);
+        seed_builtin_nodes(to_seed);
+        __atomic_sub_fetch(&seed_inflight, 1, __ATOMIC_RELEASE);
+    }
     uint64_t now = sync_now_ms();
     __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
     __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
@@ -722,15 +729,17 @@ bool reg_read_val(HANDLE root, const std::string &path, const char *val_name, DW
     ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
     return ok;
 }
-LONG reg_delete_val(HANDLE root, const std::string &path, const char *val_name)
+LONG reg_delete_val(HANDLE root, const std::string &path, const char *val_name, bool *existed = nullptr)
 {
+    if (existed) *existed = false;
     tt::U16 wn(val_name);
     HANDLE k = NULL;
     LONG r = reg_open_or_create(root, path, 0x20006 /* KEY_WRITE */, true, &k);
-    if (r == 2) return 0;   /* already absent */
+    if (r == 2 || r == 3) return 0;   /* already absent */
     if (r) return r;
     r = ((reg_delval_t)tt_builtin_lookup("advapi32", "RegDeleteValueW"))(k, wn);
     ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+    if (r == 0 && existed) *existed = true;
     return r == 2 ? 0 : r;
 }
 LONG reg_write_val(HANDLE root, const std::string &path, const char *val_name, DWORD type, const BYTE *data, DWORD size)
@@ -887,6 +896,7 @@ int class_ordinal(int ni)
 }
 void seed_builtin_nodes(const std::vector<int> &nis)
 {
+    tt::ScopedLock sl(seed_lock);
     tt_reg_system reg_sys_;
     auto write_sz = [](const std::string &path, const char *name, const std::string &val) {
         DWORD n = put_w(val, NULL, 0);
@@ -2714,8 +2724,9 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
         if (is_inbuilt_ro) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         bool deleted = false;
         if (reg_sp) {
-            LONG r = reg_delete_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name);
-            if (r == 0) deleted = true;
+            bool existed = false;
+            LONG r = reg_delete_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, &existed);
+            if (r == 0) deleted = existed;
             else if (r != 2 /* ERROR_FILE_NOT_FOUND */ && r != 3) { tt_set_last_error((DWORD)r); return FALSE; }
         }
         {
