@@ -127,7 +127,13 @@ std::string icu_locale(const std::string &tag)
 bool no_visual(UChar32 c)
 {
     int t = u_charType(c);
-    return t == U_CONTROL_CHAR || t == U_LINE_SEPARATOR || t == U_PARAGRAPH_SEPARATOR;
+    if (t == U_CONTROL_CHAR || t == U_LINE_SEPARATOR || t == U_PARAGRAPH_SEPARATOR) return true;
+    if (t == U_FORMAT_CHAR) {
+        if (c == 0x00AD || c == 0x200C || c == 0x200D) return false;
+        if ((c >= 0x0600 && c <= 0x0605) || c == 0x06DD || c == 0x070F || c == 0x0890 || c == 0x0891 || c == 0x08E2) return false;
+        return true;
+    }
+    return false;
 }
 bool weak_script(int sc) { return sc == USCRIPT_COMMON || sc == USCRIPT_INHERITED || sc == USCRIPT_UNKNOWN; }
 
@@ -135,33 +141,19 @@ struct ScriptRun { UINT32 start, len; int script; bool novisual; };
 std::vector<ScriptRun> script_runs(const char16_t *s, UINT32 n)
 {
     std::vector<ScriptRun> runs;
-    struct Bracket { UChar32 close; size_t run; };
-    std::vector<Bracket> brackets;
     UINT32 i = 0;
     auto open_run = [&](UINT32 at, int sc, bool nv) { runs.push_back({ at, 0, sc, nv }); };
     while (i < n) {
         UINT32 at = i; UChar32 c;
         U16_NEXT(s, i, n, c);
         if (no_visual(c)) {
-            if (runs.empty() || !runs.back().novisual) open_run(at, USCRIPT_COMMON, true);
+            if (runs.empty() || !runs.back().novisual) open_run(at, USCRIPT_INHERITED, true);
             runs.back().len = i - runs.back().start;
-            if (c != '\t') brackets.clear();   /* line ends close the bracket context */
             continue;
         }
         UErrorCode err = U_ZERO_ERROR;
         int sc = uscript_getScript(c, &err);
         if (U_FAILURE(err)) sc = USCRIPT_UNKNOWN;
-        int bpt = u_getIntPropertyValue(c, UCHAR_BIDI_PAIRED_BRACKET_TYPE);
-        if (bpt == U_BPT_CLOSE) {
-            /* a closing bracket takes its opening bracket's run script */
-            for (size_t k = brackets.size(); k-- > 0;)
-                if (brackets[k].close == c) {
-                    int bsc = runs[brackets[k].run].script;
-                    if (!weak_script(bsc)) sc = bsc;
-                    brackets.resize(k);
-                    break;
-                }
-        }
         if (runs.empty() || runs.back().novisual) open_run(at, weak_script(sc) ? USCRIPT_COMMON : sc, false);
         ScriptRun &r = runs.back();
         if (!weak_script(sc) && sc != r.script) {
@@ -176,60 +168,41 @@ std::vector<ScriptRun> script_runs(const char16_t *s, UINT32 n)
             }
         }
         runs.back().len = i - runs.back().start;
-        if (bpt == U_BPT_OPEN && brackets.size() < 64) brackets.push_back({ u_getBidiPairedBracket(c), runs.size() - 1 });
     }
     return runs;
 }
 
 /* ================================================================== bidi */
 
-/* explicit embedding levels (UAX #9 X1-X8); controls get the level around them */
+/* explicit embedding levels (DirectWrite UBA 5.2 X1-X8: LRE/RLE/LRO/RLO take the new pushed level; PDF takes the popped level) */
 void explicit_levels(const char16_t *s, UINT32 n, UBiDiLevel para, std::vector<UINT8> &out)
 {
     out.assign(n, para);
-    struct Entry { UBiDiLevel level; bool isolate; };
-    Entry stack[128]; int depth = 0;
-    stack[0] = { para, false };
-    int overflow_isolates = 0, overflow_embeddings = 0;
+    UBiDiLevel stack[128]; int depth = 0;
+    stack[0] = para;
+    int overflow_embeddings = 0;
     for (UINT32 i = 0; i < n;) {
         UINT32 at = i; UChar32 c;
         U16_NEXT(s, i, n, c);
-        UBiDiLevel cur = stack[depth].level;
-        for (UINT32 k = at; k < i; k++) out[k] = cur;
         UCharDirection d = u_charDirection(c);
-        bool isolate = d == U_RIGHT_TO_LEFT_ISOLATE || d == U_LEFT_TO_RIGHT_ISOLATE || d == U_FIRST_STRONG_ISOLATE;
-        if (d == U_RIGHT_TO_LEFT_EMBEDDING || d == U_RIGHT_TO_LEFT_OVERRIDE || d == U_LEFT_TO_RIGHT_EMBEDDING || d == U_LEFT_TO_RIGHT_OVERRIDE || isolate) {
-            bool rtl = d == U_RIGHT_TO_LEFT_EMBEDDING || d == U_RIGHT_TO_LEFT_OVERRIDE || d == U_RIGHT_TO_LEFT_ISOLATE;
-            if (d == U_FIRST_STRONG_ISOLATE) {   /* the first strong character up to the matching PDI */
-                int nest = 0;
-                for (UINT32 j = i; j < n;) {
-                    UChar32 x; U16_NEXT(s, j, n, x);
-                    UCharDirection xd = u_charDirection(x);
-                    if (xd == U_RIGHT_TO_LEFT_ISOLATE || xd == U_LEFT_TO_RIGHT_ISOLATE || xd == U_FIRST_STRONG_ISOLATE) nest++;
-                    else if (xd == U_POP_DIRECTIONAL_ISOLATE) { if (!nest--) break; }
-                    else if (!nest && (xd == U_LEFT_TO_RIGHT || xd == U_RIGHT_TO_LEFT || xd == U_RIGHT_TO_LEFT_ARABIC)) { rtl = xd != U_LEFT_TO_RIGHT; break; }
-                    else if (xd == U_BLOCK_SEPARATOR) break;
-                }
-            }
+        if (d == U_RIGHT_TO_LEFT_EMBEDDING || d == U_RIGHT_TO_LEFT_OVERRIDE || d == U_LEFT_TO_RIGHT_EMBEDDING || d == U_LEFT_TO_RIGHT_OVERRIDE) {
+            bool rtl = d == U_RIGHT_TO_LEFT_EMBEDDING || d == U_RIGHT_TO_LEFT_OVERRIDE;
+            UBiDiLevel cur = stack[depth];
             int next = rtl ? (cur + 1) | 1 : (cur + 2) & ~1;
-            if (next <= UBIDI_MAX_EXPLICIT_LEVEL && !overflow_isolates && !overflow_embeddings && depth < 127) stack[++depth] = { (UBiDiLevel)next, isolate };
-            else if (isolate) overflow_isolates++;
-            else if (!overflow_isolates) overflow_embeddings++;
-        } else if (d == U_POP_DIRECTIONAL_ISOLATE) {
-            if (overflow_isolates) overflow_isolates--;
-            else {
-                int k = depth;
-                while (k > 0 && !stack[k].isolate) k--;
-                if (k > 0) { overflow_embeddings = 0; depth = k - 1; }
-            }
-            for (UINT32 k = at; k < i; k++) out[k] = stack[depth].level;
+            if (next <= 61 && !overflow_embeddings && depth < 127) stack[++depth] = (UBiDiLevel)next;
+            else overflow_embeddings++;
+            for (UINT32 k = at; k < i; k++) out[k] = stack[depth];
         } else if (d == U_POP_DIRECTIONAL_FORMAT) {
-            if (overflow_isolates) {}
-            else if (overflow_embeddings) overflow_embeddings--;
-            else if (depth > 0 && !stack[depth].isolate) depth--;
+            UBiDiLevel cur = stack[depth];
+            for (UINT32 k = at; k < i; k++) out[k] = cur;
+            if (overflow_embeddings) overflow_embeddings--;
+            else if (depth > 0) depth--;
         } else if (d == U_BLOCK_SEPARATOR) {
-            depth = 0; overflow_isolates = overflow_embeddings = 0;
+            depth = 0; overflow_embeddings = 0;
             for (UINT32 k = at; k < i; k++) out[k] = para;
+        } else {
+            UBiDiLevel cur = stack[depth];
+            for (UINT32 k = at; k < i; k++) out[k] = cur;
         }
     }
 }
@@ -318,7 +291,7 @@ bool hb_shape_run(FaceData *d, const ShapeArgs &a, Shaped &out)
     hb_buffer_t *b = hb.buffer_create();
     hb.buffer_add_utf16(b, (const uint16_t *)a.text, (int)a.len, 0, (int)a.len);
     hb.buffer_set_direction(b, a.rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
-    hb.buffer_set_flags(b, (hb_buffer_flags_t)(HB_BUFFER_FLAG_BOT | HB_BUFFER_FLAG_EOT));
+    hb.buffer_set_flags(b, (hb_buffer_flags_t)(HB_BUFFER_FLAG_BOT | HB_BUFFER_FLAG_EOT | HB_BUFFER_FLAG_PRESERVE_DEFAULT_IGNORABLES));
     hb.buffer_set_cluster_level(b, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
     if (int tag = ot_script_of(a.script)) hb.buffer_set_script(b, hb.script_from_iso15924_tag((hb_tag_t)tag));
     if (!a.lang.empty()) hb.buffer_set_language(b, hb.language_from_string(a.lang.c_str(), -1));
@@ -401,11 +374,52 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
     }
     size_t n = cps.size();
     out.cluster.resize(n); out.adv.assign(n, 0); out.dx.assign(n, 0); out.dy.assign(n, 0); out.mark.resize(n); out.unsafe.assign(n, 0);
+    /* Check OpenType GDEF GlyphClassDef when available (matches HarfBuzz path on i386 builds without libharfbuzz). */
+    const uint8_t *gdef = nullptr; UINT32 gdef_sz = 0; void *gdef_ctx = nullptr; BOOL gdef_ok = FALSE;
+    UINT32 cd_off = 0;
+    if (!FAILED(face->TryGetFontTable(0x46454447u /* 'GDEF' */, (const void **)&gdef, &gdef_sz, &gdef_ctx, &gdef_ok)) && gdef_ok && gdef && gdef_sz >= 12) {
+        cd_off = ((UINT32)gdef[4] << 8) | gdef[5];
+        if (cd_off == 0 || cd_off + 4 > gdef_sz) cd_off = 0;
+    }
+    auto gdef_class = [&](UINT16 gid) -> UINT16 {
+        if (!cd_off) return 0;
+        const uint8_t *p = gdef + cd_off;
+        UINT32 rem = gdef_sz - cd_off;
+        UINT16 fmt = (UINT16)(((UINT16)p[0] << 8) | p[1]);
+        if (fmt == 1 && rem >= 6) {
+            UINT16 start = (UINT16)(((UINT16)p[2] << 8) | p[3]);
+            UINT16 cnt = (UINT16)(((UINT16)p[4] << 8) | p[5]);
+            if (gid >= start && (UINT32)(gid - start) < cnt && 6u + ((UINT32)(gid - start) + 1u) * 2u <= rem) {
+                UINT32 off = 6u + (UINT32)(gid - start) * 2u;
+                return (UINT16)(((UINT16)p[off] << 8) | p[off + 1]);
+            }
+        } else if (fmt == 2 && rem >= 4) {
+            UINT16 nrec = (UINT16)(((UINT16)p[2] << 8) | p[3]);
+            if (4u + (UINT32)nrec * 6u <= rem) {
+                UINT32 lo = 0, hi = nrec;
+                while (lo < hi) {
+                    UINT32 mid = lo + (hi - lo) / 2;
+                    const uint8_t *r = p + 4u + mid * 6u;
+                    UINT16 s = (UINT16)(((UINT16)r[0] << 8) | r[1]);
+                    UINT16 e = (UINT16)(((UINT16)r[2] << 8) | r[3]);
+                    if (gid < s) hi = mid;
+                    else if (gid > e) lo = mid + 1;
+                    else return (UINT16)(((UINT16)r[4] << 8) | r[5]);
+                }
+            }
+        }
+        return 0;
+    };
     for (size_t k = 0; k < n; k++) {
         out.cluster[k] = cluster_of[at[k]];
-        int t = u_charType((UChar32)cps[k]);
-        out.mark[k] = t == U_NON_SPACING_MARK || t == U_ENCLOSING_MARK;
+        if (cd_off) {
+            out.mark[k] = gdef_class(out.glyphs[k]) == 3 /* GDEF_CLASS_MARK */;
+        } else {
+            int t = u_charType((UChar32)cps[k]);
+            out.mark[k] = t == U_NON_SPACING_MARK || t == U_ENCLOSING_MARK;
+        }
     }
+    if (gdef_ctx) face->ReleaseFontTable(gdef_ctx);
     out.positioned = false;
     return S_OK;
 }
@@ -542,12 +556,37 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
         std::vector<UINT8> expl, res(n, para);
         explicit_levels(t.data(), n, para, expl);
         UErrorCode err = U_ZERO_ERROR;
+        /* DirectWrite AnalyzeBidi uses UBA 5.2 (no UBA 6.3 isolates); neutralize LRI/RLI/FSI/PDI for ICU. */
+        ws bt = t;
+        for (char16_t &ch : bt) if (ch >= 0x2066 && ch <= 0x2069) ch = 0x200B;
         UBiDi *bidi = ubidi_openSized((int32_t)n, 0, &err);
-        if (U_SUCCESS(err)) ubidi_setPara(bidi, (const UChar *)t.data(), (int32_t)n, para, NULL, &err);
+        if (U_SUCCESS(err)) ubidi_setPara(bidi, (const UChar *)bt.data(), (int32_t)n, para, NULL, &err);
         const UBiDiLevel *lv = U_SUCCESS(err) ? ubidi_getLevels(bidi, &err) : NULL;
         if (U_SUCCESS(err) && lv) memcpy(res.data(), lv, n);
         if (bidi) ubidi_close(bidi);
         if (U_FAILURE(err)) return E_FAIL;
+        /* DirectWrite resolves leading boundary-neutral chars (ZWNJ, LRE/PDF) to paragraph level rather than following run. */
+        for (UINT32 i = 0; i < n; i++) {
+            UCharDirection d = u_charDirection((UChar32)t[i]);
+            if (d == U_BOUNDARY_NEUTRAL || d == U_LEFT_TO_RIGHT_EMBEDDING || d == U_RIGHT_TO_LEFT_EMBEDDING ||
+                d == U_LEFT_TO_RIGHT_OVERRIDE || d == U_RIGHT_TO_LEFT_OVERRIDE || d == U_POP_DIRECTIONAL_FORMAT) {
+                res[i] = para;
+            } else break;
+        }
+        /* ICU's all-LTR fast path leaves res==0 inside even explicit embeddings (e.g. LRE "ab" PDF). */
+        for (UINT32 i = 0; i < n; i++) {
+            if (expl[i] > para && res[i] < expl[i]) {
+                UCharDirection d = u_charDirection((UChar32)t[i]);
+                if (d != U_LEFT_TO_RIGHT_EMBEDDING && d != U_RIGHT_TO_LEFT_EMBEDDING &&
+                    d != U_LEFT_TO_RIGHT_OVERRIDE && d != U_RIGHT_TO_LEFT_OVERRIDE) {
+                    if (d == U_POP_DIRECTIONAL_FORMAT) {
+                        if (i > 0 && res[i - 1] >= expl[i]) res[i] = expl[i];
+                    } else if (!(expl[i] & 1)) {
+                        res[i] = expl[i];
+                    }
+                }
+            }
+        }
         for (UINT32 i = 0; i < n;) {
             UINT32 j = i + 1;
             while (j < n && expl[j] == expl[i] && res[j] == res[i]) j++;
@@ -643,7 +682,22 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
             UINT32 cend = next < n ? s.cluster[next] : len;
             for (; c < cend && c < len; c++) clusters[c] = (UINT16)g;
         }
-        bool arabic = sa->script == USCRIPT_ARABIC || sa->script == USCRIPT_SYRIAC;
+        bool has_armenian = false;
+        if (sa->script == USCRIPT_ARMENIAN /* 3: collides with Win DirectWrite Script_Arabic */) {
+            for (UINT32 ci = 0; ci < len;) {
+                UChar32 cp; U16_NEXT(t.data(), ci, len, cp);
+                UErrorCode serr = U_ZERO_ERROR;
+                if (uscript_getScript(cp, &serr) == USCRIPT_ARMENIAN) { has_armenian = true; break; }
+            }
+        }
+        bool arabic = sa->script == USCRIPT_ARABIC || sa->script == USCRIPT_SYRIAC || (sa->script == 3 && !has_armenian);
+        auto ar_join = [](UChar32 c) -> int {
+            if (c == 0x0640) return 3; /* CAUSAL/KASHIDA (dual) */
+            int jt = u_getIntPropertyValue(c, UCHAR_JOINING_TYPE);
+            if (jt == U_JT_DUAL_JOINING || jt == U_JT_JOIN_CAUSING) return 2;
+            if (jt == U_JT_RIGHT_JOINING) return 1;
+            return 0;
+        };
         for (UINT32 g = 0; g < n; g++) {
             DWRITE_SHAPING_GLYPH_PROPERTIES_ &p = glyph_props[g];
             p = {};
@@ -654,10 +708,22 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
             bool single = i >= c1;
             p.isClusterStart = start;
             p.isDiacritic = s.mark[g];
-            p.isZeroWidthSpace = p.isDiacritic || (sa->shapes & 1) || (single && (u_hasBinaryProperty(ch, UCHAR_DEFAULT_IGNORABLE_CODE_POINT) || ch == 0x200B));
+            p.isZeroWidthSpace = p.isDiacritic || (single && ch == 0x200B) || u_charType(ch) == U_CONTROL_CHAR;
             if (single && is_blank(ch)) p.justification = arabic ? 1 /* ARABIC_BLANK */ : 4 /* BLANK */;
             else if (p.isDiacritic) p.justification = 5 /* DIACRITIC */;
-            else if (start) p.justification = arabic ? 7 /* ARABIC_NORMAL */ : 2 /* CHARACTER */;
+            else if (start && arabic) {
+                int jcur = ar_join(ch);
+                bool prev_dual = c0 > 0 && ar_join(t[c0 - 1]) >= 2;
+                bool next_joins = c1 < len && ar_join(t[c1]) >= 1;
+                if (ch == 0x0640) p.justification = 8 /* ARABIC_KASHIDA */;
+                else if (!jcur) p.justification = 0 /* NONE */;
+                else if (ch == 0x0622 || ch == 0x0623 || ch == 0x0625 || ch == 0x0627) p.justification = prev_dual ? 9 /* ARABIC_ALEF */ : 0;
+                else if (ch == 0x0647) p.justification = prev_dual ? 10 /* ARABIC_HA */ : 0;
+                else if (ch == 0x0631 || ch == 0x0632) p.justification = prev_dual ? 13 /* ARABIC_BARA */ : 0;
+                else if (ch >= 0x0633 && ch <= 0x0636) p.justification = prev_dual ? (next_joins ? 15 /* ARABIC_SEEN_M */ : 14 /* ARABIC_SEEN */) : (next_joins ? 14 /* ARABIC_SEEN */ : 0);
+                else if (prev_dual) p.justification = 7 /* ARABIC_NORMAL */;
+                else p.justification = 0 /* NONE */;
+            } else if (start) p.justification = 2 /* CHARACTER */;
             glyphs[g] = s.glyphs[g];
         }
         for (UINT32 c = 0; c < len; c++) {

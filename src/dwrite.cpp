@@ -924,10 +924,13 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
         double ppem = em * (t ? axis_scale(ppd, t->m21, t->m22) : ppd);
         if (!(em > 0) || !(ppd > 0) || !isfinite(ppem)) return E_INVALIDARG;
         GetMetrics(m);
-        double scale = ppem / m->base.designUnitsPerEm;
+        float scale = (float)ppem / (float)m->base.designUnitsPerEm;
+        if (!(scale > 0.0f) || !isfinite(scale)) return E_INVALIDARG;
         auto fit = [scale](auto &v) {
             typedef std::remove_reference_t<decltype(v)> T;
-            double r = floor(floor(v * scale + 0.5) / scale + 0.5);
+            float px = (float)floor((double)((float)v * scale) + 0.5);
+            double r = floor((double)(px / scale) + 0.5);
+            if (!isfinite(r)) r = 0.0;
             v = (T)std::clamp(r, (double)std::numeric_limits<T>::min(), (double)std::numeric_limits<T>::max());
         };
         fit(m->base.ascent); fit(m->base.descent); fit(m->base.lineGap); fit(m->base.capHeight); fit(m->base.xHeight);
@@ -1248,15 +1251,41 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
 TT_GUID(IID_TitaniaFont, 0x7469746e, 0x6466, 0x6f6e, 0x74, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
 std::atomic<const void *> font_vtable{ nullptr };
 struct Collection;
+struct Factory;
+void factory_detach_sys_coll(Factory *f, Collection *c);
+void factory_release(Factory *f);
 struct Font final : tt::Com<Font, IDWriteFont3> {
-    tt::ComPtr<IDWriteFontCollection> coll; const CollectionData *data; int fi; int sims;
+    tt::ComPtr<IDWriteFontCollection> coll;
+    tt::ComPtr<IDWriteFontFamily> fam;
+    const CollectionData *data; int fi; int sims;
     std::shared_ptr<FaceData> held;   /* a custom-loaded file's face, from its first use (custom_face_lock) */
     Font() { font_vtable.store(*(void *const *)static_cast<IDWriteFont *>(this), std::memory_order_relaxed); }
     const FontEntry &e() const { return data->fonts[fi]; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFont, &IID_IDWriteFont1, &IID_IDWriteFont2, &IID_TitaniaFont }); }
     HRESULT WINAPI GetFontFamily(IDWriteFontFamily **family) override;
-    int WINAPI GetWeight() override { return (sims & 1) ? 700 : e().weight; }
-    int WINAPI GetStretch() override { return e().stretch; }
+    int WINAPI GetWeight() override
+    {
+        if (sims & 1) return 700;
+        if (data == system_collection()) {
+            if (auto d = face_data()) {
+                int w = 400;
+                dwrite_face_style_props(d.get(), &w, nullptr, nullptr);
+                return w;
+            }
+        }
+        return e().weight;
+    }
+    int WINAPI GetStretch() override
+    {
+        if (data == system_collection()) {
+            if (auto d = face_data()) {
+                int st = 5;
+                dwrite_face_style_props(d.get(), nullptr, &st, nullptr);
+                return st;
+            }
+        }
+        return e().stretch;
+    }
     int WINAPI GetStyle() override
     {
         if (sims & 2) return 1;
@@ -1395,26 +1424,33 @@ BOOL WINAPI Font::Equals(IDWriteFont *other)
     if (!e().path.empty() || !o->e().path.empty()) return e().path == o->e().path;
     return dwrite_font_files_equal(e().file.get(), o->e().file.get()) ? TRUE : FALSE;
 }
-Font *new_font_obj(IDWriteFontCollection *c, const CollectionData *d, int fi, int sims)
+Font *new_font_obj(IDWriteFontCollection *c, const CollectionData *d, int fi, int sims, IDWriteFontFamily *fam = nullptr)
 {
     auto *f = new Font();
-    c->AddRef(); f->coll = tt::ComPtr<IDWriteFontCollection>(c); f->data = d; f->fi = fi; f->sims = sims;
+    if (fam) { fam->AddRef(); f->fam = tt::ComPtr<IDWriteFontFamily>(fam); }
+    else { c->AddRef(); f->coll = tt::ComPtr<IDWriteFontCollection>(c); }
+    f->data = d; f->fi = fi; f->sims = sims;
     return f;
 }
-IDWriteFont *new_font(IDWriteFontCollection *c, const CollectionData *d, int fi, int sims) { return new_font_obj(c, d, fi, sims); }
+IDWriteFont *new_font(IDWriteFontCollection *c, const CollectionData *d, int fi, int sims, IDWriteFontFamily *fam = nullptr) { return new_font_obj(c, d, fi, sims, fam); }
 
 /* Pure font list (returned by IDWriteFontFamily::GetMatchingFonts): implements IDWriteFontList1. */
 struct FontListObj final : tt::Com<FontListObj, IDWriteFontList1> {
-    tt::ComPtr<IDWriteFontCollection> coll; const CollectionData *data; std::vector<int> fonts;
+    tt::ComPtr<IDWriteFontFamily> fam;
+    const CollectionData *data; std::vector<int> fonts;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontList, &IID_IDWriteFontList1 }); }
-    HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override { if (!c) return E_INVALIDARG; *c = coll.get(); (*c)->AddRef(); return S_OK; }
+    HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
+    {
+        if (!c) return E_INVALIDARG;
+        return fam ? fam->GetFontCollection(c) : E_FAIL;
+    }
     UINT32 WINAPI GetFontCount() override { return (UINT32)fonts.size(); }
     HRESULT WINAPI GetFont(UINT32 i, IDWriteFont **font) override
     {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
-        *font = new_font(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims);
+        *font = new_font(nullptr, data, fonts[i], data->fonts[fonts[i]].sims, fam.get());
         return S_OK;
     }
     int WINAPI GetFontLocality(UINT32 i) override { return i < fonts.size() ? DWRITE_LOCALITY_LOCAL_ : DWRITE_LOCALITY_REMOTE_; }
@@ -1423,7 +1459,7 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList1> {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
-        *font = new_font_obj(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims);
+        *font = new_font_obj(nullptr, data, fonts[i], data->fonts[fonts[i]].sims, fam.get());
         return S_OK;
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
@@ -1470,7 +1506,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
-        *font = new_font(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims);
+        *font = new_font(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims, this);
         return S_OK;
     }
     HRESULT WINAPI GetFamilyNames(IDWriteLocalizedStrings **names) override { if (!names) return E_INVALIDARG; *names = strings_of(data->families[family].name); return S_OK; }
@@ -1482,9 +1518,13 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         if (fi < 0) return DWRITE_E_NOFONT;
         const FontEntry &e = data->fonts[fi];
         int sims = e.sims;
-        if (weight >= 600 && e.weight <= 500) sims |= 1;                       /* bold simulation */
+        int ew = e.weight;
+        if (data == system_collection() && !e.path.empty()) {
+            if (auto d = open_face_file(e.path, e.index)) dwrite_face_style_props(d.get(), &ew, nullptr, nullptr);
+        }
+        if (weight >= 600 && ew <= 500) sims |= 1;                             /* bold simulation */
         if (style != 0 && e.style == 0) sims |= 2;                             /* oblique simulation */
-        *font = new_font(coll.get(), data, fi, sims);
+        *font = new_font(coll.get(), data, fi, sims, this);
         return S_OK;
     }
     HRESULT WINAPI GetMatchingFonts(int weight, int stretch, int style, IDWriteFontList **out) override
@@ -1493,7 +1533,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         *out = NULL;
         auto *l = new (std::nothrow) FontListObj();
         if (!l) return E_OUTOFMEMORY;
-        coll->AddRef(); l->coll = tt::ComPtr<IDWriteFontCollection>(coll.get()); l->data = data;
+        AddRef(); l->fam = tt::ComPtr<IDWriteFontFamily>(this); l->data = data;
         /* best matches first */
         std::vector<std::pair<int64_t, int>> scored;
         for (int fi : fonts) {
@@ -1512,7 +1552,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
-        *font = new_font_obj(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims);
+        *font = new_font_obj(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims, this);
         return S_OK;
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
@@ -1550,6 +1590,8 @@ std::vector<DWriteFontDesc> descs_from_collection_data(const CollectionData *d)
 
 struct Collection final : tt::Com<Collection, IDWriteFontCollection1> {
     CollectionData *data; bool owned = false;
+    Factory *owner_factory = nullptr;
+    LONG c_refs = 1;
     pthread_mutex_t fontset_lock = PTHREAD_MUTEX_INITIALIZER;
     tt::ComPtr<IDWriteFontSet> fontset;
     ~Collection()
@@ -1557,6 +1599,27 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection1> {
         fontset = tt::ComPtr<IDWriteFontSet>();
         pthread_mutex_destroy(&fontset_lock);
         if (owned) delete data;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&c_refs, __ATOMIC_RELAXED);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&c_refs, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&c_refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&c_refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            Factory *f = owner_factory;
+            owner_factory = nullptr;
+            if (f) factory_detach_sys_coll(f, this);
+            delete this;
+            if (f) factory_release(f);
+        }
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontCollection, &IID_IDWriteFontCollection1 }); }
     UINT32 WINAPI GetFontFamilyCount() override { return (UINT32)data->families.size(); }
@@ -1641,7 +1704,12 @@ Collection *get_eudc_coll(void)
     static Collection *c = [] { auto *n = new Collection(); n->data = new CollectionData(); n->owned = true; return n; }();
     return c;
 }
-HRESULT WINAPI Font::GetFontFamily(IDWriteFontFamily **family) { return coll->GetFontFamily((UINT32)e().family_idx, family); }
+HRESULT WINAPI Font::GetFontFamily(IDWriteFontFamily **family)
+{
+    if (!family) return E_INVALIDARG;
+    if (fam) { *family = fam.get(); (*family)->AddRef(); return S_OK; }
+    return coll ? coll->GetFontFamily((UINT32)e().family_idx, family) : E_FAIL;
+}
 
 /* ---- glyph run analysis: FreeType rendering with the run's transform ---- */
 struct GlyphBitmap { int x, y, w, h; std::vector<uint8_t> a; };
@@ -2002,7 +2070,32 @@ static void fill_logfont_from_face(FaceData *d, int sims, int style, const ws &f
     lf->lfFaceName[k] = 0;
 }
 
+struct GdiInterop;
+void factory_detach_gdi_interop(Factory *f, GdiInterop *g);
 struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
+    Factory *owner_factory = nullptr;
+    LONG g_refs = 1;
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&g_refs, __ATOMIC_RELAXED);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&g_refs, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&g_refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&g_refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            Factory *f = owner_factory;
+            owner_factory = nullptr;
+            if (f) factory_detach_gdi_interop(f, this);
+            delete this;
+            if (f) factory_release(f);
+        }
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteGdiInterop, &IID_IDWriteGdiInterop1 }); }
     HRESULT WINAPI CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFont **font) override
     {
@@ -2172,6 +2265,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     std::vector<tt::IUnknown *> collection_loaders;   /* registered collection loaders (AddRef'd outside lock) */
     std::vector<tt::IUnknown *> file_loaders;         /* registered file loaders (AddRef'd outside lock) */
     tt::ComPtr<IDWriteFontDownloadQueue> download_queue;
+    Collection *sys_coll_cached = nullptr;            /* weak pointer; Collection holds ref to Factory */
+    GdiInterop *gdi_interop_cached = nullptr;         /* weak pointer; GdiInterop holds ref to Factory */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Factory()
     {
@@ -2192,8 +2287,20 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     {
         (void)check;
         if (!c) return E_INVALIDARG;
-        Collection *sc = get_system_coll();
-        *c = sc; sc->AddRef();
+        *c = NULL;
+        CollectionData *sd = system_collection();
+        tt::ScopedLock g(lock);
+        if (sys_coll_cached && sys_coll_cached->try_addref()) {
+            *c = sys_coll_cached;
+            return S_OK;
+        }
+        auto *sc = new (std::nothrow) Collection();
+        if (!sc) return E_OUTOFMEMORY;
+        sc->data = sd;
+        sc->owner_factory = this;
+        AddRef();
+        sys_coll_cached = sc;
+        *c = sc;
         return S_OK;
     }
     HRESULT WINAPI CreateCustomFontCollection(IDWriteFontCollectionLoader *l, const void *key, UINT32 size, IDWriteFontCollection **out) override
@@ -2376,9 +2483,20 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     HRESULT WINAPI GetGdiInterop(IDWriteGdiInterop **g) override
     {
         if (!g) return E_INVALIDARG;
+        *g = NULL;
         get_system_coll();
-        *g = new (std::nothrow) GdiInterop();
-        return *g ? S_OK : E_OUTOFMEMORY;
+        tt::ScopedLock lg(lock);
+        if (gdi_interop_cached && gdi_interop_cached->try_addref()) {
+            *g = gdi_interop_cached;
+            return S_OK;
+        }
+        auto *gi = new (std::nothrow) GdiInterop();
+        if (!gi) return E_OUTOFMEMORY;
+        gi->owner_factory = this;
+        AddRef();
+        gdi_interop_cached = gi;
+        *g = gi;
+        return S_OK;
     }
     HRESULT WINAPI CreateTextLayout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, void **l) override
     { return dwrite_create_text_layout(s, len, format, w, h, 0, 1.0f, NULL, l); }
@@ -2459,11 +2577,12 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     }
     HRESULT WINAPI GetSystemFontCollection(BOOL include_downloadable, IDWriteFontCollection1 **collection, BOOL check_for_updates) override
     {
-        (void)include_downloadable; (void)check_for_updates;
+        (void)include_downloadable;
         if (!collection) return E_INVALIDARG;
-        Collection *sc = get_system_coll();
-        *collection = sc; sc->AddRef();
-        return S_OK;
+        IDWriteFontCollection *base = NULL;
+        HRESULT hr = GetSystemFontCollection(&base, check_for_updates);
+        *collection = static_cast<IDWriteFontCollection1 *>(base);
+        return hr;
     }
     HRESULT WINAPI GetFontDownloadQueue(IDWriteFontDownloadQueue **queue) override
     {
@@ -2481,6 +2600,17 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         return S_OK;
     }
 };
+void factory_detach_sys_coll(Factory *f, Collection *c)
+{
+    tt::ScopedLock g(f->lock);
+    if (f->sys_coll_cached == c) f->sys_coll_cached = nullptr;
+}
+void factory_detach_gdi_interop(Factory *f, GdiInterop *gi)
+{
+    tt::ScopedLock g(f->lock);
+    if (f->gdi_interop_cached == gi) f->gdi_interop_cached = nullptr;
+}
+void factory_release(Factory *f) { f->Release(); }
 } // namespace
 
 /* ---- shared DirectWrite 3 helpers for src/dwrite_fontset.cpp ---- */

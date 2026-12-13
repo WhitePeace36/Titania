@@ -232,7 +232,7 @@ struct re {
     std::vector<snapshot> undo, redo;
     int undo_limit = 100;
     bool undo_disabled = false, undo_suspended = false;
-    bool last_undo_status = false, last_redo_status = false;
+    bool last_undo_status = false, last_redo_status = false, undo_fresh = true;
     bool typing = false;
     int text_mode = TM_RICHTEXT | TM_MULTILEVELUNDO | TM_MULTICODEPAGE;
     void *wordbreak = nullptr;
@@ -458,7 +458,7 @@ bool wraps(re *e)
 {
     if (!is_multiline(e)) return false;
     if (e->target_set) return !e->no_wrap_device;
-    if (e->windowless) return (e->wl_props & 0x8 /* TXTBIT_WORDWRAP */) != 0;
+    if (e->windowless) return (e->wl_props & 0x400 /* TXTBIT_WORDWRAP */) != 0;
     DWORD st = style_of(e->hwnd);
     return !(e->want_hscroll || (st & ES_AUTOHSCROLL));
 }
@@ -2220,12 +2220,12 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_REDO_: return do_undo(e, true);
     case EM_CANUNDO_: return !e->undo.empty();
     case EM_CANREDO_: return !e->redo.empty();
-    case EM_EMPTYUNDOBUFFER_: re_ole_clear_undo(e); e->typing = false; return 0;
+    case EM_EMPTYUNDOBUFFER_: re_ole_clear_undo(e); e->typing = false; e->undo_fresh = false; return 0;
     case EM_STOPGROUPTYPING_: e->typing = false; return 0;
     case EM_SETUNDOLIMIT_: {
         e->undo_limit = (int)std::min<WPARAM>(wp, 0x7FFFFFFF);
         if (e->undo_limit > 0) { e->undo_disabled = false; e->last_undo_status = true; }
-        if (!e->undo_limit) { e->last_undo_status = e->last_redo_status = false; re_ole_clear_undo(e); e->typing = false; }
+        if (!e->undo_limit) { e->last_undo_status = e->last_redo_status = false; e->undo_fresh = false; re_ole_clear_undo(e); e->typing = false; }
         else re_ole_trim_undo(e);
         return e->undo_limit;
     }
@@ -2260,8 +2260,32 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         return copy_out(e, s, tr->text, 0x7FFFFFFF, !unicode_window(h));
     }
     case EM_REPLACESEL_: {
+        if ((e->text_mode & TM_RICHTEXT) && lp) {
+            bool is_u = unicode_window(h);
+            if (!is_u) {
+                const char *raw = (const char *)lp;
+                if (is_rtf(raw, strnlen(raw, 6))) {
+                    int r = load_rtf(e, raw, strlen(raw), true, wp != 0);
+                    if (!wp) { std::vector<re_ole_item> dead; re_ole_clear_undo(e, &dead); re_ole_release_items(dead); }
+                    if (r >= 0) return (LRESULT)r;
+                }
+            } else {
+                const WCHAR *ws = (const WCHAR *)lp;
+                bool rtf_u = ws[0] == '{' && ws[1] == '\\' && ws[2] == 'u' && ws[3] == 'r' && ws[4] == 't' && ws[5] == 'f';
+                bool rtf_a = ws[0] == '{' && ws[1] == '\\' && ws[2] == 'r' && ws[3] == 't' && ws[4] == 'f';
+                if (rtf_u || rtf_a) {
+                    std::u16string u((const char16_t *)ws);
+                    std::string enc = cp_encode(rtf_u ? 65001u : 0u, u);
+                    int r = load_rtf(e, enc.data(), enc.size(), true, wp != 0);
+                    if (!wp) { std::vector<re_ole_item> dead; re_ole_clear_undo(e, &dead); re_ole_release_items(dead); }
+                    if (r >= 0) return (LRESULT)r;
+                }
+            }
+        }
         std::u16string s = from_param(e, (const void *)lp);
         int old_lo = std::min(sel_lo(e), len(e));
+        int old_hi = std::min(sel_hi(e), len(e));
+        long room = (e->limit >= 0) ? std::max<long>(0, e->limit - (len(e) - (old_hi - old_lo))) : (long)s.size();
         if (wp) {
             insert_text(e, s, true, false, true);
         } else {
@@ -2270,7 +2294,9 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             insert_text(e, s, false, false, true);
             re_ole_release_items(dead);
         }
-        return (LRESULT)std::max(0, e->caret - old_lo);
+        int inserted = std::max(0, e->caret - old_lo);
+        /* Win32 EM_REPLACESEL returns the un-normalized input length when not truncated by EM_LIMITTEXT. */
+        return (LRESULT)((e->limit >= 0 && (long)s.size() > room) ? inserted : (int)s.size());
     }
     case EM_SETTEXTEX_: return set_text_ex(e, (const SETTEXTEX_ *)wp, (const void *)lp);
     case EM_GETTEXTEX_: return get_text_ex(e, (const GETTEXTEX_ *)wp, (void *)lp);
@@ -2284,16 +2310,41 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_SETFONTSIZE_: {
         if (!(e->text_mode & TM_RICHTEXT)) return FALSE;
         int64_t delta = (int)(INT_PTR)wp;
+        auto step_pt = [](int64_t pt, int64_t d) -> int {
+            if (d == 0) return (int)std::clamp<int64_t>(pt, 1, 1638);
+            int64_t t = pt + d;
+            if (d > 0) {
+                if (t <= 12) {}
+                else if (t <= 28) t = (t + 1) & ~1ll;
+                else if (t <= 36) t = 36;
+                else if (t <= 48) t = 48;
+                else if (t <= 72) t = 72;
+                else if (t < 80) t = 80;
+                else t = ((t + 9) / 10) * 10;
+            } else {
+                if (t < 1) t = 1;
+                else if (t <= 12) {}
+                else if (t <= 28) t = t & ~1ll;
+                else if (t < 36) t = 28;
+                else if (t < 48) t = 36;
+                else if (t < 72) t = 48;
+                else if (t < 80) t = 72;
+                else t = (t / 10) * 10;
+            }
+            return (int)std::clamp<int64_t>(t, 1, 1638);
+        };
         int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
-        for (int i = lo; i < hi; i++) {
-            CF c = e->d.char_cf(i);
-            int64_t pt = (int64_t)(c.height / 20) + delta;
-            c.height = (int)(std::max<int64_t>(1, std::min<int64_t>(1638, pt)) * 20);
-            e->d.cf[(size_t)i] = e->d.cf_index(c);
-        }
-        if (lo == hi) {
-            int64_t pt = (int64_t)(e->ins_cf.height / 20) + delta;
-            e->ins_cf.height = (int)(std::max<int64_t>(1, std::min<int64_t>(1638, pt)) * 20);
+        if (lo < hi) {
+            std::vector<re_ole_item> dead;
+            push_undo(e, false, &dead);
+            for (int i = lo; i < hi; i++) {
+                CF c = e->d.char_cf(i);
+                c.height = step_pt(c.height / 20, delta) * 20;
+                e->d.cf[(size_t)i] = e->d.cf_index(c);
+            }
+            re_ole_release_items(dead);
+        } else {
+            e->ins_cf.height = step_pt(e->ins_cf.height / 20, delta) * 20;
         }
         doc_changed(e, false);
         return TRUE;
@@ -3176,7 +3227,6 @@ ULONG WINAPI ts_inner_release(re_IUnknown *iface)
         re_ole_cleanup(&s->editor);
         tom_doc_destroy(s->doc_iface);
         free_fonts(&s->editor);
-        if (s->host && s->host->lpVtbl && s->host->lpVtbl->Release) s->host->lpVtbl->Release(s->host);
         delete s;
     }
     return (ULONG)r;
@@ -3250,10 +3300,19 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         break;
     }
     case EM_SETSEL_: {
+        int old_lo = sel_lo(e), old_hi = sel_hi(e);
         int a = (int)(LONG)wp, b = (int)(LONG)lp;
         if (a == -1) a = b = sel_hi(e);
         else { if (a < 0) a = 0; if (b < 0) b = len(e) + 1; }
         set_sel_raw(e, a, b);
+        if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
+        if ((sel_lo(e) != old_lo || sel_hi(e) != old_hi) && len(e) > 0 && (e->event_mask & ENM_SELCHANGE) &&
+            s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify) {
+            SELCHANGE_ sc = {};
+            sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
+            sc.seltyp = (WORD)re_selection_type(e);
+            s->host->lpVtbl->TxNotify(s->host, EN_SELCHANGE, &sc);
+        }
         res = 0;
         break;
     }
@@ -3263,12 +3322,21 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         break;
     }
     case EM_EXSETSEL_: {
+        int old_lo = sel_lo(e), old_hi = sel_hi(e);
         const CHARRANGE_ *cr = (const CHARRANGE_ *)lp;
         if (cr) {
             int a = cr->cpMin, b = cr->cpMax;
             if (a == 0 && b == -1) { a = 0; b = len(e) + 1; }
             else { if (a < 0) a = len(e) + 1; if (b < 0) b = len(e) + 1; }
             set_sel_raw(e, a, b);
+        }
+        if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
+        if ((sel_lo(e) != old_lo || sel_hi(e) != old_hi) && len(e) > 0 && (e->event_mask & ENM_SELCHANGE) &&
+            s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify) {
+            SELCHANGE_ sc = {};
+            sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
+            sc.seltyp = (WORD)re_selection_type(e);
+            s->host->lpVtbl->TxNotify(s->host, EN_SELCHANGE, &sc);
         }
         res = sel_hi(e);
         break;
@@ -3286,6 +3354,15 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
         e->modified = true;
         e->dirty = true;
+        if (s->in_place_active && s->host && s->host->lpVtbl) {
+            RECT rc = e->user_rect;
+            if (s->host->lpVtbl->TxGetClientRect) s->host->lpVtbl->TxGetClientRect(s->host, &rc);
+            int prev_y = e->yscroll;
+            layout(e);
+            scroll_to(e, e->caret);
+            if (e->yscroll != prev_y && s->host->lpVtbl->TxScrollWindowEx)
+                s->host->lpVtbl->TxScrollWindowEx(s->host, 0, prev_y - e->yscroll, &rc, &rc, nullptr, nullptr, 0);
+        }
         if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
         re_ole_release_items(dead);
         res = (LRESULT)norm.size();
@@ -3374,11 +3451,11 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case EM_GETLIMITTEXT_: res = e->limit; break;
     case EM_CANUNDO_: res = !e->undo.empty(); break;
     case EM_CANREDO_: res = !e->redo.empty(); break;
-    case EM_EMPTYUNDOBUFFER_: re_ole_clear_undo(e); e->typing = false; break;
+    case EM_EMPTYUNDOBUFFER_: re_ole_clear_undo(e); e->typing = false; e->undo_fresh = false; break;
     case EM_SETUNDOLIMIT_:
         e->undo_limit = std::max(0, (int)wp);
         if (e->undo_limit > 0) { e->undo_disabled = false; e->last_undo_status = true; }
-        if (!e->undo_limit) { e->last_undo_status = e->last_redo_status = false; re_ole_clear_undo(e); e->typing = false; }
+        if (!e->undo_limit) { e->last_undo_status = e->last_redo_status = false; e->undo_fresh = false; re_ole_clear_undo(e); e->typing = false; }
         else re_ole_trim_undo(e);
         res = e->undo_limit;
         break;
@@ -3406,6 +3483,43 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         re_ole_set_callback(&s->editor, (void *)lp);
         res = TRUE;
         break;
+    case EM_GETCHARFORMAT_: res = get_char_format(e, wp, (void *)lp); break;
+    case EM_SETCHARFORMAT_: res = set_char_format(e, wp, (const void *)lp); break;
+    case EM_GETPARAFORMAT_: res = get_para_format(e, (PARAFORMAT2_ *)lp); break;
+    case EM_SETPARAFORMAT_: res = set_para_format(e, (const PARAFORMAT2_ *)lp); break;
+    case 0x00B7: /* EM_SCROLLCARET */
+        scroll_to(e, e->caret);
+        res = 0;
+        break;
+    case 0x0115: { /* WM_VSCROLL */
+        WORD code = (WORD)(wp & 0xFFFFu);
+        layout(e);
+        RECT fr = format_rect(e);
+        int page = std::max(1, (int)(fr.bottom - fr.top));
+        int maxy = std::max(0, e->doc_h - page);
+        int ny = e->yscroll;
+        if (code == 0 /* SB_LINEUP */) ny -= 16;
+        else if (code == 1 /* SB_LINEDOWN */) ny += 16;
+        else if (code == 2 /* SB_PAGEUP */) ny -= page;
+        else if (code == 3 /* SB_PAGEDOWN */) ny += page;
+        else if (code == 4 || code == 5 /* THUMBPOSITION/TRACK */) ny = (int)((wp >> 16) & 0xFFFFu);
+        else if (code == 6 /* SB_TOP */) ny = 0;
+        else if (code == 7 /* SB_BOTTOM */) ny = maxy;
+        e->yscroll = std::clamp(ny, 0, maxy);
+        if (code != 4 && code != 5 && code != 8 && (e->event_mask & ENM_SCROLL) &&
+            s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify)
+            s->host->lpVtbl->TxNotify(s->host, EN_VSCROLL, nullptr);
+        res = 0;
+        break;
+    }
+    case 0x0114: { /* WM_HSCROLL */
+        WORD code = (WORD)(wp & 0xFFFFu);
+        if (code != 4 && code != 5 && code != 8 && (e->event_mask & ENM_SCROLL) &&
+            s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify)
+            s->host->lpVtbl->TxNotify(s->host, EN_HSCROLL, nullptr);
+        res = 0;
+        break;
+    }
     case EM_SELECTIONTYPE_:
         res = re_selection_type(&s->editor);
         break;
@@ -3422,39 +3536,55 @@ HRESULT RE_THISCALL ts_TxDraw(re_ITextServices *iface, DWORD aspect, LONG lindex
                               RECT *lprcUpdate, BOOL (WINAPI *pfnContinue)(DWORD), DWORD dwContinue, LONG lViewId)
 {
     (void)aspect; (void)lindex; (void)pvAspect; (void)ptd; (void)hicTargetDev; (void)lprcWBounds;
-    (void)lprcUpdate; (void)pfnContinue; (void)dwContinue; (void)lViewId;
-    if (!hdcDraw) return (HRESULT)0x80070057; /* E_INVALIDARG */
+    (void)lprcUpdate; (void)pfnContinue; (void)dwContinue;
     text_services *s = ts_from_ts(iface);
+    if (s->editor.freeze_count > 0 && lViewId == 0 /* TXTVIEW_ACTIVE */) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
+    if (!s->in_place_active) {
+        if (!lprcBounds) return (HRESULT)0x80070057; /* E_INVALIDARG */
+        if (!hdcDraw) return (HRESULT)0x80004005; /* E_FAIL */
+    }
     if (lprcBounds) ts_sync_host_rect(s, lprcBounds);
-    paint(&s->editor, hdcDraw);
+    if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify)
+        s->host->lpVtbl->TxNotify(s->host, EN_UPDATE, nullptr);
+    if (hdcDraw) paint(&s->editor, hdcDraw);
     return 0;
 }
 
 HRESULT RE_THISCALL ts_TxGetHScroll(re_ITextServices *iface, LONG *plMin, LONG *plMax, LONG *plPos, LONG *plPage, BOOL *pfEnabled)
 {
     text_services *s = ts_from_ts(iface);
+    if (!s->in_place_active) {
+        if (plMin) *plMin = 0; if (plMax) *plMax = 0; if (plPos) *plPos = 0; if (plPage) *plPage = 0; if (pfEnabled) *pfEnabled = FALSE;
+        return 0;
+    }
     layout(&s->editor);
     RECT fr = format_rect(&s->editor);
-    LONG page = std::max<LONG>(1, fr.right - fr.left);
+    LONG page = std::max<LONG>(0, fr.right - fr.left);
+    bool over = s->editor.doc_w > page;
     if (plMin) *plMin = 0;
-    if (plMax) *plMax = std::max<LONG>(0, s->editor.doc_w);
+    if (plMax) *plMax = over ? s->editor.doc_w : 0;
     if (plPos) *plPos = s->editor.xscroll;
     if (plPage) *plPage = page;
-    if (pfEnabled) *pfEnabled = s->editor.want_hscroll && s->editor.doc_w > page;
+    if (pfEnabled) *pfEnabled = s->editor.want_hscroll && over;
     return 0;
 }
 
 HRESULT RE_THISCALL ts_TxGetVScroll(re_ITextServices *iface, LONG *plMin, LONG *plMax, LONG *plPos, LONG *plPage, BOOL *pfEnabled)
 {
     text_services *s = ts_from_ts(iface);
+    if (!s->in_place_active) {
+        if (plMin) *plMin = 0; if (plMax) *plMax = 0; if (plPos) *plPos = 0; if (plPage) *plPage = 0; if (pfEnabled) *pfEnabled = FALSE;
+        return 0;
+    }
     layout(&s->editor);
     RECT fr = format_rect(&s->editor);
-    LONG page = std::max<LONG>(1, fr.bottom - fr.top);
+    LONG page = std::max<LONG>(0, fr.bottom - fr.top);
+    bool over = s->editor.doc_h > page;
     if (plMin) *plMin = 0;
-    if (plMax) *plMax = std::max<LONG>(0, s->editor.doc_h);
+    if (plMax) *plMax = over ? s->editor.doc_h : 0;
     if (plPos) *plPos = s->editor.yscroll;
     if (plPage) *plPage = page;
-    if (pfEnabled) *pfEnabled = s->editor.want_vscroll && s->editor.doc_h > page;
+    if (pfEnabled) *pfEnabled = s->editor.want_vscroll && over;
     return 0;
 }
 
@@ -3534,6 +3664,10 @@ HRESULT RE_THISCALL ts_TxSetText(re_ITextServices *iface, LPCWSTR pszText)
     s->editor.modified = false;
     s->editor.dirty = true;
     if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
+    if ((s->editor.event_mask & ENM_CHANGE) && s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify) {
+        struct { DWORD dwChangeType; void *pvCookieData; } cn = { 0, nullptr };
+        s->host->lpVtbl->TxNotify(s->host, EN_CHANGE, &cn);
+    }
     return 0;
 }
 
@@ -3588,6 +3722,13 @@ HRESULT RE_THISCALL ts_OnTxPropertyBitsChange(re_ITextServices *iface, DWORD dwM
     text_services *s = ts_from_ts(iface);
     s->editor.wl_props = (s->editor.wl_props & ~dwMask) | (dwBits & dwMask);
     if (dwMask & 0x100000 /* TXTBIT_CLIENTRECTCHANGE */) ts_sync_host_rect(s, nullptr);
+    if ((dwMask & 0x010000 /* TXTBIT_SCROLLBARCHANGE */) && s->host && s->host->lpVtbl && s->host->lpVtbl->TxGetScrollBars) {
+        DWORD sb = 0;
+        if (s->host->lpVtbl->TxGetScrollBars(s->host, &sb) == 0) {
+            s->editor.want_vscroll = (sb & (WS_VSCROLL | ES_AUTOVSCROLL)) != 0;
+            s->editor.want_hscroll = (sb & (WS_HSCROLL | ES_AUTOHSCROLL)) != 0;
+        }
+    }
     s->editor.dirty = true;
     return 0;
 }
@@ -3785,7 +3926,16 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (pb) *pb = (f == static_cast<tt_tom::ITextFont_ *>(this)) ? -1 : 0;
         return S_OK;
     }
-    HRESULT WINAPI Reset(LONG) override { if (!live()) return E_CO_RELEASED; cf = ed ? ed->def_cf : CF(); return S_OK; }
+    HRESULT WINAPI Reset(LONG) override
+    {
+        if (!live()) return E_CO_RELEASED;
+        cf = ed ? ed->def_cf : CF();
+        if (!cf.face) cf.face = intern(u"System");
+        style = 0; anim = 0; lang = 0x0409;
+        weight = (cf.effects & CFE_BOLD) ? 700 : 400;
+        kern = 0.0f; pos = 0.0f; spacing = 0.0f;
+        return S_OK;
+    }
     HRESULT get_eff(DWORD bit, LONG *v) const { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (cf.effects & bit) ? -1 : 0; return S_OK; }
     HRESULT set_eff(DWORD bit, LONG v)
     {
@@ -4431,12 +4581,12 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         DWORD share = 3u; /* FILE_SHARE_READ | FILE_SHARE_WRITE */
         if (flags & 0x200 /* tomShareDenyRead */) share &= ~1u;
         if (flags & 0x400 /* tomShareDenyWrite */) share &= ~2u;
-        DWORD disp = 3u; /* OPEN_EXISTING */
+        DWORD disp = 4u; /* default: OPEN_ALWAYS */
         switch (flags & 0xF0) {
-        case 0x10: disp = 3u; break; /* tomOpenExisting -> OPEN_EXISTING */
-        case 0x20: disp = 4u; break; /* tomOpenAlways -> OPEN_ALWAYS */
-        case 0x30: disp = 1u; break; /* tomCreateNew -> CREATE_NEW */
-        case 0x40: disp = 2u; break; /* tomCreateAlways -> CREATE_ALWAYS */
+        case 0x10: disp = 1u; break; /* tomCreateNew -> CREATE_NEW */
+        case 0x20: disp = 2u; break; /* tomCreateAlways -> CREATE_ALWAYS */
+        case 0x30: disp = 3u; break; /* tomOpenExisting -> OPEN_EXISTING */
+        case 0x40: disp = 4u; break; /* tomOpenAlways -> OPEN_ALWAYS */
         case 0x50: disp = 5u; break; /* tomTruncateExisting -> TRUNCATE_EXISTING */
         default: break;
         }
@@ -4499,6 +4649,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             ed->undo_suspended = false;
             ed->last_undo_status = false;
             ed->last_redo_status = false;
+            ed->undo_fresh = false;
             re_ole_clear_undo(ed);
             ed->typing = false;
             if (prop) *prop = 0;
@@ -4528,7 +4679,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         LONG done = 0;
         if (cnt > 0 && !ed->undo_disabled && !ed->undo_suspended) {
             if (ed->undo.empty()) {
-                if (ed->last_undo_status) done = 1;
+                if (ed->last_undo_status || ed->undo_fresh) done = cnt;
             } else {
                 for (LONG i = 0; i < cnt && !ed->undo.empty() && do_undo(ed, false); i++) done++;
             }
@@ -4548,7 +4699,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             }
         }
         if (prop) *prop = done;
-        return (cnt > 0 && done == cnt) ? S_OK : S_FALSE;
+        return (cnt >= 0 && done == cnt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Range(LONG cp1, LONG cp2, tt_tom::ITextRange_ **range) override
     {
@@ -5038,7 +5189,6 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     s->doc_iface = new (std::nothrow) TomDocAdapter(&s->editor, s->outer_unk);
     if (!s->doc_iface) { delete s; return (LONG)0x8007000E; }
     s->host = th;
-    if (s->host->lpVtbl->AddRef) s->host->lpVtbl->AddRef(s->host);
     s->ref = 1;
     s->in_place_active = false;
     s->ui_active = false;
@@ -5048,17 +5198,33 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     s->editor.def_cf = CF();
     s->editor.def_cf.face = intern(u"MS Shell Dlg");
     s->editor.def_cf.height = 200;
+    if (tt_mem_readable(s->host->lpVtbl, sizeof(re_ITextHostVtbl)) && s->host->lpVtbl->TxGetCharFormat) {
+        const void *hcf = nullptr;
+        if (s->host->lpVtbl->TxGetCharFormat(s->host, &hcf) == 0 && hcf && tt_mem_readable(hcf, sizeof(CHARFORMAT_HEAD))) {
+            const CHARFORMAT_HEAD *hh = (const CHARFORMAT_HEAD *)hcf;
+            if (cf_size_ok(hh->cbSize) && tt_mem_readable(hcf, hh->cbSize)) cf_apply(s->editor.def_cf, hcf);
+        }
+    }
     s->editor.d = doc();
     s->editor.d.cfs[0] = s->editor.def_cf;
     s->editor.ins_cf = s->editor.def_cf;
     s->editor.def_pf = PF();
-    s->editor.wl_props = 0x1 | 0x2 | 0x8; /* TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_WORDWRAP */
+    s->editor.wl_props = 0x1 | 0x2 | 0x400; /* TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_WORDWRAP */
     s->editor.user_rect = { 0, 0, 400, 200 };
     s->editor.use_user_rect = true;
-    if (tt_mem_readable(s->host->lpVtbl, sizeof(re_ITextHostVtbl)) && s->host->lpVtbl->TxGetPropertyBits) {
-        DWORD bits = 0;
-        if (s->host->lpVtbl->TxGetPropertyBits(s->host, 0xFFFFFFFFu, &bits) == 0)
-            s->editor.wl_props = bits;
+    if (tt_mem_readable(s->host->lpVtbl, sizeof(re_ITextHostVtbl))) {
+        if (s->host->lpVtbl->TxGetPropertyBits) {
+            DWORD bits = 0;
+            if (s->host->lpVtbl->TxGetPropertyBits(s->host, 0xFFFFFFFFu, &bits) == 0)
+                s->editor.wl_props = bits;
+        }
+        if (s->host->lpVtbl->TxGetScrollBars) {
+            DWORD sb = 0;
+            if (s->host->lpVtbl->TxGetScrollBars(s->host, &sb) == 0) {
+                s->editor.want_vscroll = (sb & (WS_VSCROLL | ES_AUTOVSCROLL)) != 0;
+                s->editor.want_hscroll = (sb & (WS_HSCROLL | ES_AUTOHSCROLL)) != 0;
+            }
+        }
     }
     ts_sync_host_rect(s, nullptr);
     *out = &s->inner_unk;

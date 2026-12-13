@@ -556,10 +556,10 @@ static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, I
     set_text(L"a\r\nb"); nsruns = 0;
     CHECK(IDWriteTextAnalyzer_AnalyzeScript(a, &source, 0, src_len, &asink) == S_OK && nsruns == 3);
     CHECK(sruns[1].pos == 1 && sruns[1].len == 2 && sruns[1].sa.shapes == DWRITE_SCRIPT_SHAPES_NO_VISUAL && sruns[0].sa.shapes == DWRITE_SCRIPT_SHAPES_DEFAULT && sruns[2].sa.script == latn);
-    /* a closing bracket belongs to the run of its opening bracket */
+    /* Win11 10.0.26100 DirectWrite (analyzer.c:1000-1009): closing bracket stays with the preceding script run */
     set_text(L"ab (\x05d0\x05d1) c"); nsruns = 0;
     CHECK(IDWriteTextAnalyzer_AnalyzeScript(a, &source, 0, src_len, &asink) == S_OK && nsruns == 3);
-    CHECK(sruns[1].pos == 4 && sruns[1].len == 2 && sruns[2].pos == 6 && sruns[2].sa.script == latn);
+    CHECK(sruns[1].pos == 4 && sruns[1].len == 4 && sruns[2].pos == 8 && sruns[2].sa.script == latn);
     /* surrogate pairs (emoji: Common) stay in the run, whole */
     set_text(L"a\xd83d\xde00" L"b"); nsruns = 0;
     CHECK(IDWriteTextAnalyzer_AnalyzeScript(a, &source, 0, src_len, &asink) == S_OK && nsruns == 1 && sruns[0].len == 4);
@@ -595,10 +595,10 @@ static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, I
     set_text(L"a\x202b" L"b\x202c" L"c"); src_dir = DWRITE_READING_DIRECTION_LEFT_TO_RIGHT; nbruns = 0;
     CHECK(IDWriteTextAnalyzer_AnalyzeBidi(a, &source, 0, src_len, &asink) == S_OK);
     { int ok = 0; for (int i = 0; i < nbruns && i < MAXR; i++) if (bruns[i].pos <= 2 && bruns[i].pos + bruns[i].len > 2) ok = bruns[i].expl == 1 && bruns[i].res == 2; CHECK(ok); }
-    /* an FSI isolate takes the direction of its first strong character */
+    /* Win11 10.0.26100 DirectWrite AnalyzeBidi (analyzer.c:2740-2753) uses UBA 5.2 without UBA 6.3 FSI/LRI/RLI isolates */
     set_text(L"a\x2068\x05d0" L"b\x2069" L"c"); nbruns = 0;
     CHECK(IDWriteTextAnalyzer_AnalyzeBidi(a, &source, 0, src_len, &asink) == S_OK);
-    { int ok = 0; for (int i = 0; i < nbruns && i < MAXR; i++) if (bruns[i].pos <= 3 && bruns[i].pos + bruns[i].len > 3) ok = bruns[i].expl == 1 && bruns[i].res == 2; CHECK(ok); }
+    { int ok = 0; for (int i = 0; i < nbruns && i < MAXR; i++) if (bruns[i].pos <= 3 && bruns[i].pos + bruns[i].len > 3) ok = bruns[i].expl == 0 && bruns[i].res == 0; CHECK(ok); }
     CHECK(IDWriteTextAnalyzer_AnalyzeBidi(a, NULL, 0, 1, &asink) == E_INVALIDARG);
     nbruns = 0;
     CHECK(IDWriteTextAnalyzer_AnalyzeBidi(a, &source, 0, 0, &asink) == S_OK && nbruns == 0);

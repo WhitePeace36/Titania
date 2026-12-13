@@ -406,8 +406,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
     template <class F> HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply)
     {
         LockGuard g(mu);
+        if (r.length > UINT32_MAX - r.startPosition) return E_INVALIDARG;
         if (!r.length) return S_OK;
-        UINT32 end = r.length > UINT32_MAX - r.startPosition ? UINT32_MAX : r.startPosition + r.length;
+        UINT32 end = r.startPosition + r.length;
         split(r.startPosition); split(end);
         for (Span &s : spans) if (s.start >= r.startPosition && s.start < end) apply(s.p);
         merge();
@@ -816,8 +817,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
                 else empty_line_metrics(&asc, &desc, &gap);
             }
             if (fd.spacing_method == 1) { l.height = fd.spacing; l.baseline = fd.baseline; }
-            else if (fd.spacing_method == 2) { l.height = (asc + desc + gap) * fd.spacing; l.baseline = asc * fd.baseline; }
-            else { l.height = asc + desc + gap; l.baseline = asc; }
+            else if (fd.spacing_method == 2) { l.height = (asc + desc + gap) * fd.spacing; l.baseline = (asc + gap) * fd.baseline; }
+            else { l.height = asc + desc + gap; l.baseline = asc + gap; }
             l.top = y;
             y += l.height;
             l.visible_end = l.c1;
@@ -1008,7 +1009,12 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
                 FLOAT p1 = floorf(m.m22 * v1 + m.dy + 0.5f);
                 return ((-m.m12 * p0 + m.m11 * p1 - (m.m11 * m.dy - m.m12 * m.dx)) / det) / dpp;
             }
-            return floorf(y * dpp + 0.5f) / dpp;
+            return y;
+        };
+        auto lower_loc = [](const ws &loc) -> ws {
+            ws out = loc;
+            for (char16_t &c : out) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + (u'a' - u'A'));
+            return out;
         };
         int reading = L->reading, flow = L->flow;
         for (const Line &l : lines) {
@@ -1034,33 +1040,58 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
                 std::vector<UINT16> cmap(t1 - t0);
                 for (UINT32 t = t0; t < t1; t++) cmap[t - t0] = (UINT16)(run.clusters[t - run.start] - g0);
                 if (g1 > g0) {
+                    ws lloc = lower_loc(p.locale);
                     DWRITE_GLYPH_RUN_ gr = { run.face.get(), p.size, g1 - g0, run.glyphs.data() + g0, adv.data(), run.off.data() + g0, FALSE, s.level };
-                    DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)p.locale.c_str(), (const WCHAR *)text.data() + t0, t1 - t0, cmap.data(), t0 };
+                    DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)lloc.c_str(), (const WCHAR *)text.data() + t0, t1 - t0, cmap.data(), t0 };
                     hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, &gr, &desc, p.effect.get());
                     if (FAILED(hr)) return hr;
                 }
             }
-            for (const Seg &s : l.segs) {
+            for (size_t si = 0; si < l.segs.size(); ) {
+                const Seg &s = l.segs[si];
                 const Run &run = runs[s.run];
-                if (run.inline_obj) continue;
+                if (run.inline_obj || !spans[run.props].p.underline) { si++; continue; }
                 const Props &p = spans[run.props].p;
-                if (!p.underline) continue;
-                FLOAT sx = ox + s.x;
                 bool rtl = s.level & 1;
-                DWRITE_UNDERLINE_ u = { s.width, run.ul_thick, run.ul_pos, run.cap_height, rtl ? 1 : 0, flow, (const WCHAR *)p.locale.c_str(), mode };
-                hr = r->DrawUnderline(ctx, rtl ? sx + s.width : sx, by, &u, p.effect.get());
+                ws lloc = lower_loc(p.locale);
+                FLOAT sx0 = ox + s.x, w = s.width;
+                size_t sj = si + 1;
+                while (sj < l.segs.size()) {
+                    const Seg &ns = l.segs[sj];
+                    const Run &nr = runs[ns.run];
+                    if (nr.inline_obj) break;
+                    const Props &np = spans[nr.props].p;
+                    if (!np.underline || ((ns.level & 1) != rtl) || np.effect.get() != p.effect.get() || lower_loc(np.locale) != lloc) break;
+                    w += ns.width;
+                    sj++;
+                }
+                DWRITE_UNDERLINE_ u = { w, run.ul_thick, run.ul_pos, run.cap_height, rtl ? 1 : 0, flow, (const WCHAR *)lloc.c_str(), mode };
+                hr = r->DrawUnderline(ctx, rtl ? sx0 + w : sx0, by, &u, p.effect.get());
                 if (FAILED(hr)) return hr;
+                si = sj;
             }
-            for (const Seg &s : l.segs) {
+            for (size_t si = 0; si < l.segs.size(); ) {
+                const Seg &s = l.segs[si];
                 const Run &run = runs[s.run];
-                if (run.inline_obj) continue;
+                if (run.inline_obj || !spans[run.props].p.strike) { si++; continue; }
                 const Props &p = spans[run.props].p;
-                if (!p.strike) continue;
-                FLOAT sx = ox + s.x;
                 bool rtl = s.level & 1;
-                DWRITE_STRIKETHROUGH_ st = { s.width, run.st_thick, run.st_pos, rtl ? 1 : 0, flow, (const WCHAR *)p.locale.c_str(), mode };
-                hr = r->DrawStrikethrough(ctx, rtl ? sx + s.width : sx, by, &st, p.effect.get());
+                ws lloc = lower_loc(p.locale);
+                FLOAT sx0 = ox + s.x, w = s.width;
+                size_t sj = si + 1;
+                while (sj < l.segs.size()) {
+                    const Seg &ns = l.segs[sj];
+                    const Run &nr = runs[ns.run];
+                    if (nr.inline_obj) break;
+                    const Props &np = spans[nr.props].p;
+                    if (!np.strike || ((ns.level & 1) != rtl) || np.effect.get() != p.effect.get() || lower_loc(np.locale) != lloc) break;
+                    w += ns.width;
+                    sj++;
+                }
+                DWRITE_STRIKETHROUGH_ st = { w, run.st_thick, run.st_pos, rtl ? 1 : 0, flow, (const WCHAR *)lloc.c_str(), mode };
+                hr = r->DrawStrikethrough(ctx, rtl ? sx0 + w : sx0, by, &st, p.effect.get());
                 if (FAILED(hr)) return hr;
+                si = sj;
             }
             if (l.sign && L->sign) {
                 DWRITE_INLINE_OBJECT_METRICS_ sm = {};
