@@ -910,9 +910,14 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
     }
     ws d = parent(p);
     if (func != FO_COPY) {   /* review 227 L13: never everything in $HOME or a folder that contains it ($HOME\*) */
+        bool match_all = leaf(p).find_first_not_of(u"*?.") == ws::npos;
         std::string u = ux(d);
-        if (!u.empty() && !stat(u.c_str(), &st) && guarded(o, st)) return ERROR_ACCESS_DENIED;
-        if (leaf(p).find_first_not_of(u"*?.") == ws::npos && tt_host_protected(W(d))) return ERROR_ACCESS_DENIED;   /* everything in it */
+        if (!u.empty() && !stat(u.c_str(), &st)) {
+            bool is_root_or_home = (o.guard.size() >= 1 && st.st_dev == o.guard[0].first && st.st_ino == o.guard[0].second)
+                                || (o.guard.size() >= 2 && st.st_dev == o.guard[1].first && st.st_ino == o.guard[1].second);
+            if ((match_all || is_root_or_home) && guarded(o, st)) return ERROR_ACCESS_DENIED;
+        }
+        if (match_all && tt_host_protected(W(d))) return ERROR_ACCESS_DENIED;   /* everything in it */
     }
     find_data fd;
     HANDLE h = K().FindFirstFileW(W(p), &fd);

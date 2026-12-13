@@ -57,6 +57,9 @@
 #include <vector>
 
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp */
+
+LRESULT tt_call_proc_raw(LRESULT (WINAPI *p)(HWND, UINT, WPARAM, LPARAM), HWND h, UINT m, WPARAM wp, LPARAM lp);
 
 namespace tt_p2_ui {
 
@@ -6768,7 +6771,27 @@ struct IAutoCompleteDropDown_ : tt::IUnknown {
     virtual HRESULT WINAPI ResetEnumerator() = 0;
 };
 
+struct IEnumString_ac : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, WCHAR **rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumString_ac **ppenum) = 0;
+};
+
+struct IACList_ac : tt::IUnknown {
+    virtual HRESULT WINAPI Expand(const WCHAR *pszExpand) = 0;
+};
+
+class AutoCompleteImpl;
+static pthread_mutex_t g_ac_map_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, AutoCompleteImpl *> g_ac_map;
+
 class AutoCompleteImpl final : public IAutoComplete2_ {
+    struct MatchEntry {
+        std::u16string full;
+        std::u16string tail;
+        std::u16string tail_low;
+    };
     struct DropDownTearOff final : public IAutoCompleteDropDown_ {
         AutoCompleteImpl *owner_;
         explicit DropDownTearOff(AutoCompleteImpl *o) : owner_(o) {}
@@ -6787,6 +6810,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
             }
             if (ppwszString) {
                 if (!probe_out_ptr((void **)ppwszString)) return E_POINTER;
+                *ppwszString = nullptr;
                 if (flags && !sel.empty()) {
                     auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
                     WCHAR *buf = alloc ? (WCHAR *)alloc((sel.size() + 1) * sizeof(WCHAR)) : nullptr;
@@ -6801,7 +6825,12 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         {
             pthread_mutex_lock(&owner_->mu_);
             owner_->dd_visible_ = false;
+            owner_->dd_sel_ = -1;
             owner_->dd_selected_.clear();
+            owner_->matches_.clear();
+            owner_->items_.clear();
+            owner_->needs_reset_ = true;
+            owner_->enumerated_ = false;
             pthread_mutex_unlock(&owner_->mu_);
             return S_OK;
         }
@@ -6812,20 +6841,357 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
     DropDownTearOff dd_{ this };
     P2NullDispatchTearOff<AutoCompleteImpl> disp_{ this };
     HWND edit_ = nullptr;
+    void *orig_proc_ = nullptr;
+    bool edit_unicode_ = true;
     bool inited_ = false;
     tt::IUnknown *acl_ = nullptr;
+    ComBox *enum_box_ = nullptr;
+    ComBox *ac_box_ = nullptr;
     std::u16string reg_path_;
     std::u16string quick_;
     BOOL enabled_ = TRUE;
     DWORD options_ = 1; /* ACO_AUTOSUGGEST */
     bool dd_visible_ = false;
+    int dd_sel_ = -1;
     std::u16string dd_selected_;
+    std::u16string user_text_;
+    std::vector<std::u16string> items_;
+    std::vector<MatchEntry> matches_;
+    std::u16string last_expand_;
+    bool has_expand_ = false;
+    bool enumerated_ = false;
+    bool needs_reset_ = true;
+
+    void detach_subclass()
+    {
+        HWND hw = nullptr;
+        void *orig = nullptr;
+        bool is_u = true;
+        pthread_mutex_lock(&g_ac_map_mu);
+        if (edit_) {
+            auto it = g_ac_map.find(edit_);
+            if (it != g_ac_map.end() && it->second == this) {
+                g_ac_map.erase(it);
+                hw = edit_;
+                orig = orig_proc_;
+                is_u = edit_unicode_;
+            }
+        }
+        pthread_mutex_unlock(&g_ac_map_mu);
+        if (hw && orig) {
+            auto iw  = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
+            auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", is_u ? "GetWindowLongPtrW" : "GetWindowLongPtrA");
+            auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", is_u ? "SetWindowLongPtrW" : "SetWindowLongPtrA");
+            if ((!iw || iw(hw)) && gwl && swl) {
+                void *cur = (void *)gwl(hw, -4 /* GWLP_WNDPROC */);
+                if (cur == (void *)ac_edit_wndproc || tt_builtin_thunk_target(cur) == (void *)ac_edit_wndproc)
+                    swl(hw, -4, (LONG_PTR)orig);
+            }
+        }
+    }
+
+    void enumerate_items(const std::u16string &text)
+    {
+        ComBox *es_box = nullptr;
+        ComBox *al_box = nullptr;
+        std::u16string expand_arg;
+        bool do_expand = false;
+        bool do_enum = false;
+
+        size_t bs = text.rfind(u'\\');
+        bool cur_has_bs = (bs != std::u16string::npos);
+        std::u16string cur_prefix = cur_has_bs ? text.substr(0, bs + 1) : std::u16string();
+
+        pthread_mutex_lock(&mu_);
+        if (cur_has_bs) {
+            if (!has_expand_ || to_lower_u16(cur_prefix) != to_lower_u16(last_expand_) || needs_reset_) {
+                last_expand_ = cur_prefix;
+                has_expand_ = true;
+                expand_arg = cur_prefix;
+                do_expand = true;
+                do_enum = true;
+            }
+        } else {
+            if (has_expand_ || !enumerated_ || needs_reset_) {
+                last_expand_.clear();
+                has_expand_ = false;
+                do_enum = true;
+            }
+        }
+        if (do_enum) {
+            needs_reset_ = false;
+            enumerated_ = true;
+            es_box = enum_box_;
+            if (es_box) es_box->pin();
+            if (do_expand && ac_box_) { al_box = ac_box_; al_box->pin(); }
+        }
+        pthread_mutex_unlock(&mu_);
+
+        if (!do_enum) return;
+        if (al_box) {
+            if (al_box->ptr) static_cast<IACList_ac *>(al_box->ptr)->Expand((const WCHAR *)expand_arg.c_str());
+            al_box->unpin();
+        }
+        std::vector<std::u16string> fetched_items;
+        if (es_box) {
+            auto *es = static_cast<IEnumString_ac *>(es_box->ptr);
+            if (es) {
+                es->Reset();
+                auto cfree = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree");
+                for (int guard = 0; guard < 4096; ++guard) {
+                    WCHAR *s = nullptr;
+                    ULONG got = 0;
+                    HRESULT hr = es->Next(1, &s, &got);
+                    if (hr != S_OK) {
+                        if (s && cfree) cfree(s);
+                        break;
+                    }
+                    if (s) {
+                        std::u16string u;
+                        if (probe_wstr_strict(s, u)) fetched_items.push_back(std::move(u));
+                        if (cfree) cfree(s);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            es_box->unpin();
+        }
+        pthread_mutex_lock(&mu_);
+        items_ = std::move(fetched_items);
+        pthread_mutex_unlock(&mu_);
+    }
+
+    static bool match_item(const std::u16string &full, const std::u16string &t_low, bool filter_prefixes, std::u16string &out_tail)
+    {
+        if (t_low.empty()) return false;
+        std::u16string f_low = to_lower_u16(full);
+        if (!filter_prefixes) {
+            if (f_low.size() >= t_low.size() && f_low.compare(0, t_low.size(), t_low) == 0) {
+                out_tail = full;
+                return true;
+            }
+            return false;
+        }
+        static const char16_t *const kStrippable[] = {
+            u"https://www.", u"http://www.", u"https://", u"http://", u"www."
+        };
+        /* Determine longest strippable prefix of full */
+        size_t full_strip = 0;
+        for (const char16_t *p : kStrippable) {
+            size_t pl = std::char_traits<char16_t>::length(p);
+            if (f_low.size() >= pl && f_low.compare(0, pl, p) == 0) {
+                full_strip = pl;
+                break;
+            }
+        }
+        /* Direct match at offset 0: allowed unless t_low is strictly shorter than the item's scheme/www prefix */
+        if (f_low.size() >= t_low.size() && f_low.compare(0, t_low.size(), t_low) == 0) {
+            /* Check shortest strippable prefix of full (e.g. "http://" or "www.") */
+            size_t min_strip = 0;
+            static const char16_t *const kBase[] = { u"https://", u"http://", u"www." };
+            for (const char16_t *p : kBase) {
+                size_t pl = std::char_traits<char16_t>::length(p);
+                if (f_low.size() >= pl && f_low.compare(0, pl, p) == 0) { min_strip = pl; break; }
+            }
+            if (min_strip == 0 || t_low.size() >= min_strip) {
+                out_tail = full;
+                return true;
+            }
+        }
+        /* Match after stripping scheme and/or www. */
+        if (full_strip > 0) {
+            /* Try stripping just scheme ("https://" / "http://") first if full starts with scheme + "www." */
+            static const char16_t *const kSchemes[] = { u"https://", u"http://" };
+            for (const char16_t *sc : kSchemes) {
+                size_t sl = std::char_traits<char16_t>::length(sc);
+                if (f_low.size() > sl && f_low.compare(0, sl, sc) == 0) {
+                    std::u16string rem = f_low.substr(sl);
+                    bool rem_www = (rem.size() >= 4 && rem.compare(0, 4, u"www.") == 0);
+                    if (rem.size() >= t_low.size() && rem.compare(0, t_low.size(), t_low) == 0) {
+                        if (!rem_www || t_low.size() >= 4) {
+                            out_tail = full.substr(sl);
+                            return true;
+                        }
+                    }
+                    break;
+                }
+            }
+            /* Try full stripped prefix (e.g. "https://www.", "http://www.", "www.") */
+            if (f_low.size() > full_strip && f_low.compare(full_strip, t_low.size(), t_low) == 0) {
+                out_tail = full.substr(full_strip);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void handle_char(HWND hwnd, WPARAM wp)
+    {
+        auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
+        auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "CallWindowProcW");
+        pthread_mutex_lock(&mu_);
+        BOOL en = enabled_;
+        DWORD opts = options_;
+        void *orig = orig_proc_;
+        pthread_mutex_unlock(&mu_);
+        if (!en || !smw || !cwp || !orig) return;
+        if (wp < 0x20 || wp == 0x7F) {
+            pthread_mutex_lock(&mu_);
+            dd_visible_ = false;
+            dd_sel_ = -1;
+            dd_selected_.clear();
+            matches_.clear();
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        WCHAR buf[1024] = {};
+        LRESULT len = smw(hwnd, 0x000D /* WM_GETTEXT */, 1024, (LPARAM)buf);
+        std::u16string text((const char16_t *)buf, len > 0 ? (size_t)len : 0);
+        if (text.empty()) {
+            pthread_mutex_lock(&mu_);
+            dd_visible_ = false;
+            dd_sel_ = -1;
+            dd_selected_.clear();
+            matches_.clear();
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        enumerate_items(text);
+        std::u16string t_low = to_lower_u16(text);
+        bool filter_pfx = (opts & 0x8u /* ACO_FILTERPREFIXES */) != 0;
+
+        pthread_mutex_lock(&mu_);
+        std::vector<std::u16string> snap = items_;
+        pthread_mutex_unlock(&mu_);
+
+        std::vector<MatchEntry> found;
+        for (const auto &it : snap) {
+            std::u16string tail;
+            if (match_item(it, t_low, filter_pfx, tail))
+                found.push_back({ it, tail, to_lower_u16(tail) });
+        }
+        std::sort(found.begin(), found.end(), [](const MatchEntry &a, const MatchEntry &b) {
+            if (a.tail_low != b.tail_low) return a.tail_low < b.tail_low;
+            return a.full < b.full;
+        });
+
+        DWORD sel_start = 0, sel_end = 0;
+        cwp(orig, hwnd, 0x00B0 /* EM_GETSEL */, (WPARAM)&sel_start, (LPARAM)&sel_end);
+        bool at_end = (sel_start == sel_end && sel_end == text.size());
+
+        if (!found.empty() && (opts & 0x2u /* ACO_AUTOAPPEND */) && at_end) {
+            std::u16string comp = found[0].tail;
+            if (comp.size() > text.size()) {
+                cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)comp.c_str());
+                cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)text.size(), (LPARAM)comp.size());
+            }
+        }
+        pthread_mutex_lock(&mu_);
+        user_text_ = text;
+        matches_ = std::move(found);
+        dd_visible_ = ((opts & 0x1u /* ACO_AUTOSUGGEST */) != 0) && !matches_.empty();
+        dd_sel_ = -1;
+        dd_selected_.clear();
+        pthread_mutex_unlock(&mu_);
+    }
+
     ~AutoCompleteImpl()
     {
+        detach_subclass();
+        if (ac_box_) ac_box_->unpin();
+        if (enum_box_) enum_box_->unpin();
         if (acl_) acl_->Release();
         pthread_mutex_destroy(&mu_);
     }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
 public:
+    static LRESULT WINAPI ac_edit_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        using wproc_t = LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM);
+        auto def = (wproc_t)tt_builtin_lookup("user32", "DefWindowProcW");
+        AutoCompleteImpl *self = nullptr;
+        void *orig = nullptr;
+        pthread_mutex_lock(&g_ac_map_mu);
+        auto it = g_ac_map.find(hwnd);
+        if (it != g_ac_map.end()) {
+            AutoCompleteImpl *cand = it->second;
+            if (cand && cand->orig_proc_ && cand->try_addref()) {
+                self = cand;
+                orig = cand->orig_proc_;
+            }
+        }
+        pthread_mutex_unlock(&g_ac_map_mu);
+        if (!self || !orig) return def ? def(hwnd, msg, wp, lp) : 0;
+
+        if (msg == 0x0082 /* WM_NCDESTROY */) {
+            self->detach_subclass();
+            LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+            self->Release();
+            return r;
+        }
+        if (msg == 0x000C /* WM_SETTEXT */) {
+            LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+            pthread_mutex_lock(&self->mu_);
+            self->dd_visible_ = false;
+            self->dd_sel_ = -1;
+            self->dd_selected_.clear();
+            pthread_mutex_unlock(&self->mu_);
+            self->Release();
+            return r;
+        }
+        if (msg == 0x0100 /* WM_KEYDOWN */ && (wp == 0x28 /* VK_DOWN */ || wp == 0x26 /* VK_UP */)) {
+            bool handled = false;
+            std::u16string set_txt;
+            pthread_mutex_lock(&self->mu_);
+            if (self->dd_visible_ && !self->matches_.empty()) {
+                int n = (int)self->matches_.size();
+                if (wp == 0x28) {
+                    self->dd_sel_ = (self->dd_sel_ + 1 >= n) ? -1 : (self->dd_sel_ + 1);
+                } else {
+                    self->dd_sel_ = (self->dd_sel_ <= -1) ? (n - 1) : (self->dd_sel_ - 1);
+                }
+                if (self->dd_sel_ >= 0 && self->dd_sel_ < n) {
+                    self->dd_selected_ = self->matches_[self->dd_sel_].full;
+                    set_txt = self->matches_[self->dd_sel_].tail;
+                } else {
+                    self->dd_selected_.clear();
+                    set_txt = self->user_text_;
+                }
+                handled = true;
+            }
+            pthread_mutex_unlock(&self->mu_);
+            if (handled) {
+                auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "CallWindowProcW");
+                if (cwp) {
+                    cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)set_txt.c_str());
+                    cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)set_txt.size(), (LPARAM)set_txt.size());
+                }
+                self->Release();
+                return 0;
+            }
+            self->Release();
+            return ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+        }
+        if (msg == 0x0102 /* WM_CHAR */) {
+            LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+            self->handle_char(hwnd, wp);
+            self->Release();
+            return r;
+        }
+        LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+        self->Release();
+        return r;
+    }
+
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -6857,18 +7223,57 @@ public:
         reg_path_ = std::move(rp);
         quick_ = std::move(qc);
         pthread_mutex_unlock(&mu_);
+
+        static const GUID kIID_IEnumString = { 0x00000101, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        static const GUID kIID_IACList     = { 0x77A130B0, 0x94FD, 0x11D0, { 0xA5, 0x44, 0x00, 0xC0, 0x4F, 0xD7, 0xD0, 0x62 } };
+        IEnumString_ac *es = nullptr;
+        IACList_ac *al = nullptr;
+        punkACL->QueryInterface(kIID_IEnumString, (void **)&es);
+        punkACL->QueryInterface(kIID_IACList, (void **)&al);
         punkACL->AddRef();
+
+        ComBox *es_box = es ? new (std::nothrow) ComBox(es) : nullptr;
+        if (es && !es_box) es->Release();
+        ComBox *al_box = al ? new (std::nothrow) ComBox(al) : nullptr;
+        if (al && !al_box) al->Release();
+
         pthread_mutex_lock(&mu_);
         tt::IUnknown *old = acl_;
+        ComBox *old_es = enum_box_;
+        ComBox *old_al = ac_box_;
         acl_ = punkACL;
+        enum_box_ = es_box;
+        ac_box_ = al_box;
         pthread_mutex_unlock(&mu_);
+        if (old_es) old_es->unpin();
+        if (old_al) old_al->unpin();
         if (old) old->Release();
+
+        auto iwu = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindowUnicode");
+        bool is_u = iwu ? (iwu(hwndEdit) != 0) : true;
+        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", is_u ? "SetWindowLongPtrW" : "SetWindowLongPtrA");
+        pthread_mutex_lock(&g_ac_map_mu);
+        auto it = g_ac_map.find(hwndEdit);
+        if (it != g_ac_map.end() && it->second != this) {
+            orig_proc_ = it->second->orig_proc_;
+            edit_unicode_ = it->second->edit_unicode_;
+            it->second = this;
+        } else {
+            void *prev = swl ? (void *)swl(hwndEdit, -4 /* GWLP_WNDPROC */, (LONG_PTR)ac_edit_wndproc) : nullptr;
+            if (prev != (void *)ac_edit_wndproc && tt_builtin_thunk_target(prev) != (void *)ac_edit_wndproc) {
+                orig_proc_ = prev;
+                edit_unicode_ = is_u;
+            }
+            g_ac_map[hwndEdit] = this;
+        }
+        pthread_mutex_unlock(&g_ac_map_mu);
         return S_OK;
     }
     HRESULT WINAPI Enable(BOOL fEnable) override { pthread_mutex_lock(&mu_); enabled_ = fEnable; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI SetOptions(DWORD dwFlag) override { pthread_mutex_lock(&mu_); options_ = dwFlag; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetOptions(DWORD *pdwFlag) override { if (!probe_write(pdwFlag)) return E_POINTER; pthread_mutex_lock(&mu_); *pdwFlag = options_; pthread_mutex_unlock(&mu_); return S_OK; }
 };
+TT_IMAGE_PROCS("shell32", wndproc_ac_edit, (void *)AutoCompleteImpl::ac_edit_wndproc)
 
 struct FOLDERSETTINGS_ { UINT ViewMode; UINT fFlags; };
 static_assert(sizeof(FOLDERSETTINGS_) == 8);
@@ -6963,6 +7368,39 @@ struct IExplorerBrowser_ : tt::IUnknown {
     virtual HRESULT WINAPI GetCurrentView(const GUID &riid, void **ppv) = 0;
 };
 
+struct ICommDlgBrowser_p2 : tt::IUnknown {
+    virtual HRESULT WINAPI OnDefaultCommand(tt::IUnknown *ppshv) = 0;
+    virtual HRESULT WINAPI OnStateChange(tt::IUnknown *ppshv, ULONG uChange) = 0;
+    virtual HRESULT WINAPI IncludeObject(tt::IUnknown *ppshv, const void *pidl) = 0;
+};
+struct ICommDlgBrowser2_p2 : ICommDlgBrowser_p2 {
+    virtual HRESULT WINAPI Notify(tt::IUnknown *ppshv, DWORD dwNotifyType) = 0;
+    virtual HRESULT WINAPI GetDefaultMenuText(tt::IUnknown *ppshv, WCHAR *pszText, int cchMax) = 0;
+    virtual HRESULT WINAPI GetViewFlags(DWORD *pdwFlags) = 0;
+};
+struct ICommDlgBrowser3_p2 : ICommDlgBrowser2_p2 {
+    virtual HRESULT WINAPI OnColumnClicked(tt::IUnknown *ppshv, int iColumn) = 0;
+    virtual HRESULT WINAPI GetCurrentFilter(WCHAR *pszFileSpec, int cchFileSpec) = 0;
+    virtual HRESULT WINAPI OnPreviewCreated(tt::IUnknown *ppshv) = 0;
+};
+struct IServiceProvider_p2 : tt::IUnknown {
+    virtual HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) = 0;
+};
+struct IExplorerBrowserEvents_p2 : tt::IUnknown {
+    virtual HRESULT WINAPI OnNavigationPending(const void *pidlFolder) = 0;
+    virtual HRESULT WINAPI OnViewCreated(tt::IUnknown *psv) = 0;
+    virtual HRESULT WINAPI OnNavigationComplete(const void *pidlFolder) = 0;
+    virtual HRESULT WINAPI OnNavigationFailed(const void *pidlFolder) = 0;
+};
+struct IExplorerPaneVisibility_p2 : tt::IUnknown {
+    virtual HRESULT WINAPI GetPaneState(const GUID &ep, DWORD *peps) = 0;
+};
+struct IPersistFolder2_eb : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI Initialize(const void *pidl) = 0;
+    virtual HRESULT WINAPI GetCurFolder(void **ppidl) = 0;
+};
+
 class ExplorerBrowserImpl final : public IExplorerBrowser_ {
     struct ShellBrowserTearOff final : public IShellBrowser_p2 {
         ExplorerBrowserImpl *owner_;
@@ -6974,24 +7412,75 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         {
             if (!probe_write(phwnd)) return E_POINTER;
             pthread_mutex_lock(&owner_->mu_);
-            *phwnd = owner_->hwnd_;
+            HWND hw = owner_->hwnd_;
             pthread_mutex_unlock(&owner_->mu_);
+            if (!hw) return E_FAIL;
+            *phwnd = hw;
             return S_OK;
         }
-        HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+        HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
         HRESULT WINAPI InsertMenusSB(HANDLE, void *) override { return E_NOTIMPL; }
         HRESULT WINAPI SetMenuSB(HANDLE, HANDLE, HWND) override { return E_NOTIMPL; }
         HRESULT WINAPI RemoveMenusSB(HANDLE) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetStatusTextSB(const WCHAR *) override { return E_NOTIMPL; }
-        HRESULT WINAPI EnableModelessSB(BOOL) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetStatusTextSB(const WCHAR *) override { return S_OK; }
+        HRESULT WINAPI EnableModelessSB(BOOL) override { return S_OK; }
         HRESULT WINAPI TranslateAcceleratorSB(void *, WORD) override { return E_NOTIMPL; }
         HRESULT WINAPI BrowseObject(const void *pidl, UINT wFlags) override { return owner_->BrowseToIDList(pidl, wFlags); }
         HRESULT WINAPI GetViewStateStream(DWORD, void **ppStrm) override { if (probe_out_ptr(ppStrm)) *ppStrm = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI GetControlWindow(UINT, HWND *phwnd) override { if (!probe_write(phwnd)) return E_POINTER; *phwnd = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *) override { return E_NOTIMPL; }
+        HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *pret) override
+        {
+            if (pret && probe_write(pret)) *pret = 0;
+            return S_OK;
+        }
         HRESULT WINAPI QueryActiveShellView(tt::IUnknown **ppshv) override { return owner_->GetCurrentView(IID_IShellView_p2, (void **)ppshv); }
         HRESULT WINAPI OnViewWindowActive(tt::IUnknown *) override { return S_OK; }
-        HRESULT WINAPI SetToolbarItems(void *, UINT, UINT) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetToolbarItems(void *, UINT, UINT) override { return S_OK; }
+    };
+    struct CommDlgTearOff final : public ICommDlgBrowser3_p2 {
+        ExplorerBrowserImpl *owner_;
+        explicit CommDlgTearOff(ExplorerBrowserImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI OnDefaultCommand(tt::IUnknown *) override { return S_FALSE; }
+        HRESULT WINAPI OnStateChange(tt::IUnknown *, ULONG) override { return S_OK; }
+        HRESULT WINAPI IncludeObject(tt::IUnknown *, const void *) override { return S_OK; }
+        HRESULT WINAPI Notify(tt::IUnknown *, DWORD) override { return S_OK; }
+        HRESULT WINAPI GetDefaultMenuText(tt::IUnknown *, WCHAR *, int) override { return S_FALSE; }
+        HRESULT WINAPI GetViewFlags(DWORD *pdw) override { if (pdw && probe_write(pdw)) *pdw = 0; return S_OK; }
+        HRESULT WINAPI OnColumnClicked(tt::IUnknown *, int) override { return S_OK; }
+        HRESULT WINAPI GetCurrentFilter(WCHAR *psz, int cch) override { if (psz && cch > 0) psz[0] = 0; return S_OK; }
+        HRESULT WINAPI OnPreviewCreated(tt::IUnknown *) override { return S_OK; }
+    };
+    struct ServiceProviderTearOff final : public IServiceProvider_p2 {
+        ExplorerBrowserImpl *owner_;
+        explicit ServiceProviderTearOff(ExplorerBrowserImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppv) override
+        {
+            if (!probe_out_ptr(ppv)) return E_POINTER;
+            *ppv = nullptr;
+            GUID svc, id;
+            if (!probe_guid_ref(guidService, &svc) || !probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            pthread_mutex_lock(&owner_->mu_);
+            ComBox *b = owner_->site_;
+            if (b) b->pin();
+            pthread_mutex_unlock(&owner_->mu_);
+            HRESULT hr = E_NOINTERFACE;
+            if (b && b->ptr) {
+                static const GUID kIID_SP = { 0x6d5140c1, 0x7436, 0x11ce, { 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa } };
+                IServiceProvider_p2 *sp = nullptr;
+                if (b->ptr->QueryInterface(kIID_SP, (void **)&sp) == S_OK && sp) {
+                    hr = sp->QueryService(svc, id, ppv);
+                    sp->Release();
+                }
+            }
+            if (b) b->unpin();
+            return hr;
+        }
     };
     struct SiteTearOff final : public IObjectWithSite_p2 {
         ExplorerBrowserImpl *owner_;
@@ -7091,6 +7580,8 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ShellBrowserTearOff sb_{ this };
+    CommDlgTearOff cdb_{ this };
+    ServiceProviderTearOff sp_{ this };
     SiteTearOff site_if_{ this };
     InputTearOff input_if_{ this };
     CpcTearOff cpc_if_{ this };
@@ -7098,16 +7589,116 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
     HWND parent_ = nullptr;
     HWND hwnd_ = nullptr;
     RECT_ rect_ = { 0, 0, 0, 0 };
-    FOLDERSETTINGS_ fs_ = { 1 /* FVM_ICON */, 0x40000000u | 0x00200000u | 0x08000000u };
+    FOLDERSETTINGS_ fs_ = { 1 /* FVM_ICON */, 0x40200200u /* FWF_USESEARCHFOLDER|FWF_FULLROWSELECT|FWF_NOCLIENTEDGE */ };
     bool has_fs_ = false;
+    bool ever_inited_ = false;
+    bool destroyed_ = false;
+    bool has_browsed_ = false;
     int32_t opts_ = 0;
     bool focused_ = false;
     std::u16string propbag_;
     std::u16string empty_text_;
     DWORD next_cookie_ = 1;
-    std::map<DWORD, tt::IUnknown *> sinks_;
+    std::map<DWORD, ComBox *> sinks_;
     ComBox *site_ = nullptr;
     ComBox *view_ = nullptr;
+    std::vector<std::vector<uint8_t>> history_;
+    int hist_idx_ = -1;
+
+    static std::vector<uint8_t> copy_pidl_bytes(const void *pidl)
+    {
+        if (!pidl) return { 0, 0 };
+        auto ilsz = (UINT (WINAPI *)(const void *))tt_builtin_lookup("shell32", "ILGetSize");
+        UINT sz = ilsz ? ilsz(pidl) : 0;
+        if (sz < 2 || sz > 65536) return { 0, 0 };
+        std::vector<uint8_t> out(sz);
+        memcpy(out.data(), pidl, sz);
+        return out;
+    }
+    static bool pidl_bytes_equal(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b)
+    {
+        if (a.size() == b.size() && memcmp(a.data(), b.data(), a.size()) == 0) return true;
+        auto ileq = (BOOL (WINAPI *)(const void *, const void *))tt_builtin_lookup("shell32", "ILIsEqual");
+        return ileq && !a.empty() && !b.empty() && ileq(a.data(), b.data());
+    }
+    static std::vector<uint8_t> parent_pidl_bytes(const std::vector<uint8_t> &cur)
+    {
+        std::vector<uint8_t> p = cur;
+        if (p.size() <= 2) return p;
+        auto rl = (BOOL (WINAPI *)(void *))tt_builtin_lookup("shell32", "ILRemoveLastID");
+        if (rl && rl(p.data())) return copy_pidl_bytes(p.data());
+        return { 0, 0 };
+    }
+    static std::vector<uint8_t> combine_pidl_bytes(const std::vector<uint8_t> &base, const void *rel)
+    {
+        auto ilc = (void *(WINAPI *)(const void *, const void *))tt_builtin_lookup("shell32", "ILCombine");
+        auto ilf = (void (WINAPI *)(void *))tt_builtin_lookup("shell32", "ILFree");
+        if (!ilc) return copy_pidl_bytes(rel);
+        void *comb = ilc(base.data(), rel);
+        if (!comb) return {};
+        auto res = copy_pidl_bytes(comb);
+        if (ilf) ilf(comb);
+        return res;
+    }
+
+    std::vector<ComBox *> snap_sinks()
+    {
+        std::vector<ComBox *> out;
+        pthread_mutex_lock(&mu_);
+        for (auto &kv : sinks_) {
+            if (!kv.second) continue;
+            kv.second->pin();
+            out.push_back(kv.second);
+        }
+        pthread_mutex_unlock(&mu_);
+        return out;
+    }
+
+    void notify_site_on_browse(IShellView_p2 *sv, IShellFolder_p2 *sf)
+    {
+        pthread_mutex_lock(&mu_);
+        ComBox *b = site_;
+        if (b) b->pin();
+        pthread_mutex_unlock(&mu_);
+        if (!b || !b->ptr) { if (b) b->unpin(); return; }
+
+        static const GUID kIID_SP   = { 0x6d5140c1, 0x7436, 0x11ce, { 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa } };
+        static const GUID kIID_CDB  = { 0x000214f1, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        static const GUID kIID_CDB3 = { 0xc8ad25a1, 0x3294, 0x41ee, { 0x81, 0x65, 0x71, 0x17, 0x4b, 0xd0, 0x1c, 0x57 } };
+        static const GUID kIID_EPV  = { 0xe07010ec, 0xbc17, 0x44c0, { 0x97, 0xb0, 0x46, 0xc7, 0xc9, 0x5b, 0x9e, 0xdc } };
+        IServiceProvider_p2 *sp = nullptr;
+        if (b->ptr->QueryInterface(kIID_SP, (void **)&sp) == S_OK && sp) {
+            ICommDlgBrowser3_p2 *cdb3 = nullptr;
+            if (sp->QueryService(kIID_CDB, kIID_CDB3, (void **)&cdb3) == S_OK && cdb3) {
+                DWORD vf = 0;
+                cdb3->GetViewFlags(&vf);
+                BYTE dummy_pidl[2] = { 0, 0 };
+                cdb3->IncludeObject(sv, dummy_pidl);
+                cdb3->OnPreviewCreated(sv);
+                cdb3->OnStateChange(sv, 2 /* CDBOSC_SELCHANGE */);
+                cdb3->Release();
+            }
+            IExplorerPaneVisibility_p2 *epv = nullptr;
+            if (sp->QueryService(kIID_EPV, kIID_EPV, (void **)&epv) == S_OK && epv) {
+                static const GUID kPanes[] = {
+                    { 0xCB316B22, 0x25F7, 0x42B8, { 0x8A, 0x09, 0x54, 0x0D, 0x23, 0xA4, 0x3C, 0x2F } }, /* EP_NavPane */
+                    { 0xD9745868, 0xCA5F, 0x4A76, { 0x91, 0xCD, 0xF5, 0xA1, 0x29, 0xFB, 0xB0, 0x76 } }, /* EP_Commands */
+                    { 0x72E81700, 0xE3EC, 0x4660, { 0xBF, 0x24, 0x3C, 0x3B, 0x7B, 0x64, 0x88, 0x06 } }, /* EP_Commands_Organize */
+                    { 0x21F7C32D, 0xEEAA, 0x439B, { 0xBB, 0x51, 0x37, 0xB9, 0x6F, 0xD6, 0xA9, 0x43 } }, /* EP_Commands_View */
+                    { 0x43ABF98B, 0x89B8, 0x472D, { 0xB9, 0xCE, 0xE6, 0x9B, 0x82, 0x29, 0xF0, 0x19 } }, /* EP_DetailsPane */
+                    { 0x893C63D1, 0x45C8, 0x4D17, { 0xBE, 0x19, 0x22, 0x3B, 0xE7, 0x1B, 0xE3, 0x65 } }, /* EP_PreviewPane */
+                };
+                for (const auto &pg : kPanes) {
+                    DWORD st = 0;
+                    epv->GetPaneState(pg, &st);
+                }
+                epv->Release();
+            }
+            sp->Release();
+        }
+        (void)sf;
+        b->unpin();
+    }
 
 public:
     static LRESULT WINAPI eb_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -7139,7 +7730,7 @@ private:
         if (dw) dw(hw);
     }
 
-    HRESULT create_view_for_folder(IShellFolder_p2 *sf)
+    HRESULT create_view_for_folder(IShellFolder_p2 *sf, IShellView_p2 **out_sv = nullptr)
     {
         if (!sf) return E_FAIL;
         pthread_mutex_lock(&mu_);
@@ -7155,6 +7746,7 @@ private:
             RECT_ vrc = { 0, 0, rc.right - rc.left, rc.bottom - rc.top };
             sv->CreateViewWindow(nullptr, &fs, static_cast<IShellBrowser_p2 *>(&sb_), &vrc, &vh);
         }
+        if (out_sv) { sv->AddRef(); *out_sv = sv; }
         ComBox *nb = new ComBox(sv);
         pthread_mutex_lock(&mu_);
         ComBox *old = view_;
@@ -7185,6 +7777,16 @@ public:
         if (id == IID_IShellBrowser_p2 || id == IID_IOleWindow_) {
             AddRef(); *ppv = static_cast<IShellBrowser_p2 *>(&sb_); return S_OK;
         }
+        static const GUID kIID_CDB  = { 0x000214f1, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        static const GUID kIID_CDB2 = { 0x10339516, 0x2894, 0x11d2, { 0x90, 0x39, 0x00, 0xc0, 0x4f, 0x8e, 0xeb, 0x3e } };
+        static const GUID kIID_CDB3 = { 0xc8ad25a1, 0x3294, 0x41ee, { 0x81, 0x65, 0x71, 0x17, 0x4b, 0xd0, 0x1c, 0x57 } };
+        static const GUID kIID_SP   = { 0x6d5140c1, 0x7436, 0x11ce, { 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa } };
+        if (id == kIID_CDB || id == kIID_CDB2 || id == kIID_CDB3) {
+            AddRef(); *ppv = static_cast<ICommDlgBrowser3_p2 *>(&cdb_); return S_OK;
+        }
+        if (id == kIID_SP) {
+            AddRef(); *ppv = static_cast<IServiceProvider_p2 *>(&sp_); return S_OK;
+        }
         if (id == IID_IObjectWithSite_p2) {
             AddRef(); *ppv = static_cast<IObjectWithSite_p2 *>(&site_if_); return S_OK;
         }
@@ -7207,6 +7809,12 @@ public:
         if (pfs && !probe_read(pfs)) return E_INVALIDARG;
         auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
         if (iw && !iw(hwndParent)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (ever_inited_) { pthread_mutex_unlock(&mu_); return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */ }
+        ever_inited_ = true;
+        int32_t opts = opts_;
+        pthread_mutex_unlock(&mu_);
+
         static const WCHAR cls[] = { 'E','x','p','l','o','r','e','r','B','r','o','w','s','e','r','C','o','n','t','r','o','l',0 };
         static bool ef_loaded_eb;
         if (!__atomic_load_n(&ef_loaded_eb, __ATOMIC_ACQUIRE)) {
@@ -7224,15 +7832,12 @@ public:
         typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
         auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-        pthread_mutex_lock(&mu_);
-        int32_t opts = opts_;
-        pthread_mutex_unlock(&mu_);
         HWND hw = nullptr;
         if (cw) {
             int w = prc->right - prc->left, h = prc->bottom - prc->top;
             DWORD st = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u | 0x02000000u;
             if (!(opts & 0x00000040 /* EBO_NOBORDER */)) st |= 0x00800000u /* WS_BORDER */;
-            hw = cw(0, cls, (const WCHAR *)u"", st, prc->left, prc->top, w, h, hwndParent, nullptr, nullptr, nullptr);
+            hw = cw(0x00010000u /* WS_EX_CONTROLPARENT */, cls, (const WCHAR *)u"", st, prc->left, prc->top, w, h, hwndParent, nullptr, nullptr, nullptr);
             if (hw && swl) swl(hw, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
         }
         pthread_mutex_lock(&mu_);
@@ -7247,10 +7852,11 @@ public:
     }
     HRESULT WINAPI Destroy() override
     {
-        std::vector<tt::IUnknown *> drop;
+        std::vector<ComBox *> drop;
         ComBox *old_view = nullptr;
         HWND hw = nullptr;
         pthread_mutex_lock(&mu_);
+        destroyed_ = true;
         for (auto &kv : sinks_) drop.push_back(kv.second);
         sinks_.clear();
         old_view = view_;
@@ -7265,10 +7871,35 @@ public:
             old_view->unpin();
         }
         if (hw) destroy_eb_hwnd(hw);
-        for (auto *p : drop) if (p) p->Release();
+        for (auto *b : drop) if (b) b->unpin();
         return S_OK;
     }
-    HRESULT WINAPI SetRect(HANDLE *, RECT_ rc) override { pthread_mutex_lock(&mu_); rect_ = rc; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetRect(HANDLE *phdwp, RECT_ rc) override
+    {
+        if (phdwp && !probe_write(phdwp)) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        HWND hw = hwnd_;
+        pthread_mutex_unlock(&mu_);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        if (w < 0) w = 0;
+        if (h < 0) h = 0;
+        if (hw) {
+            if (phdwp && *phdwp) {
+                auto dwp = (HANDLE (WINAPI *)(HANDLE, HWND, HWND, int, int, int, int, UINT))tt_builtin_lookup("user32", "DeferWindowPos");
+                if (!dwp) return E_FAIL;
+                HANDLE nh = dwp(*phdwp, hw, nullptr, rc.left, rc.top, w, h, 0x0014u /* SWP_NOZORDER|SWP_NOACTIVATE */);
+                if (!nh) return E_FAIL;
+                *phdwp = nh;
+            } else {
+                auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))tt_builtin_lookup("user32", "SetWindowPos");
+                if (swp) swp(hw, nullptr, rc.left, rc.top, w, h, 0x0014u /* SWP_NOZORDER|SWP_NOACTIVATE */);
+            }
+        }
+        pthread_mutex_lock(&mu_);
+        rect_ = rc;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI SetPropertyBag(const WCHAR *s) override
     {
         std::u16string tmp;
@@ -7286,17 +7917,24 @@ public:
     HRESULT WINAPI SetFolderSettings(const FOLDERSETTINGS_ *pfs) override
     {
         if (!probe_read(pfs)) return E_INVALIDARG;
-        if (pfs->ViewMode == 0) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         ComBox *vb = view_;
-        if (!vb) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        if (!vb) {
+            if (pfs->ViewMode != 0) {
+                fs_.ViewMode = (pfs->ViewMode == (UINT)-1) ? 1u : pfs->ViewMode;
+                fs_.fFlags = pfs->fFlags | 0x40200200u; /* FWF_USESEARCHFOLDER|FWF_FULLROWSELECT|FWF_NOCLIENTEDGE */
+                has_fs_ = true;
+            }
+            pthread_mutex_unlock(&mu_);
+            return E_INVALIDARG;
+        }
         vb->pin();
-        fs_ = *pfs;
-        if (fs_.ViewMode == (UINT)-1 /* FVM_AUTO */) fs_.ViewMode = 1 /* FVM_ICON */;
+        if (pfs->ViewMode == (UINT)-1 /* FVM_AUTO */) fs_.ViewMode = 1 /* FVM_ICON */;
+        else if (pfs->ViewMode >= 1 && pfs->ViewMode <= 8 /* FVM_LAST */) fs_.ViewMode = pfs->ViewMode;
+        fs_.fFlags = pfs->fFlags;
         has_fs_ = true;
         FOLDERSETTINGS_ applied = fs_;
         pthread_mutex_unlock(&mu_);
-        /* Update active view's mode & flags if it supports IFolderView2. */
         static const GUID IID_FV2 = { 0x1af3a467, 0x214f, 0x4298, { 0x90, 0x8e, 0x06, 0xb0, 0x3e, 0x0b, 0x39, 0xf9 } };
         IFolderView2Min_p2 *fv2 = nullptr;
         if (vb->ptr && vb->ptr->QueryInterface(IID_FV2, (void **)&fv2) == S_OK && fv2) {
@@ -7313,68 +7951,168 @@ public:
         *pdwCookie = 0;
         if (!psbe) return E_INVALIDARG;
         psbe->AddRef();
+        ComBox *box = new (std::nothrow) ComBox(psbe);
+        if (!box) { psbe->Release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
         DWORD c = next_cookie_++;
-        sinks_[c] = psbe;
+        sinks_[c] = box;
         pthread_mutex_unlock(&mu_);
         *pdwCookie = c;
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD dwCookie) override
     {
-        tt::IUnknown *old = nullptr;
+        ComBox *old = nullptr;
         pthread_mutex_lock(&mu_);
         auto it = sinks_.find(dwCookie);
         if (it == sinks_.end()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         old = it->second;
         sinks_.erase(it);
         pthread_mutex_unlock(&mu_);
-        if (old) old->Release();
+        if (old) old->unpin();
         return S_OK;
     }
     HRESULT WINAPI SetOptions(int32_t dwFlag) override { pthread_mutex_lock(&mu_); opts_ = dwFlag; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetOptions(int32_t *pdwFlag) override { if (!probe_write(pdwFlag)) return E_POINTER; pthread_mutex_lock(&mu_); *pdwFlag = opts_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI BrowseToIDList(const void *pidl, UINT) override
+    HRESULT WINAPI BrowseToIDList(const void *pidl, UINT uFlags) override
     {
-        IShellFolder_p2 *sf = nullptr;
-        auto sgdf = (HRESULT (WINAPI *)(void **))tt_builtin_lookup("shell32", "SHGetDesktopFolder");
-        if (!sgdf || sgdf((void **)&sf) < 0 || !sf) return E_FAIL;
-        if (pidl) {
-            auto sbo = (HRESULT (WINAPI *)(void *, const void *, void *, const GUID *, void **))tt_builtin_lookup("shell32", "SHBindToObject");
-            IShellFolder_p2 *target = nullptr;
-            if (sbo && sbo(sf, pidl, nullptr, &IID_IShellFolder_p2, (void **)&target) == S_OK && target) {
-                sf->Release();
-                sf = target;
+        pthread_mutex_lock(&mu_);
+        bool dead = destroyed_;
+        bool browsed = has_browsed_;
+        int32_t opts = opts_;
+        int cur_idx = hist_idx_;
+        std::vector<uint8_t> cur_pidl = (cur_idx >= 0 && cur_idx < (int)history_.size()) ? history_[cur_idx] : std::vector<uint8_t>();
+        size_t hist_sz = history_.size();
+        pthread_mutex_unlock(&mu_);
+
+        if (dead) return (HRESULT)0x800700AAu; /* HRESULT_FROM_WIN32(ERROR_BUSY) */
+        if (uFlags & 0x0020u /* SBSP_EXPLOREMODE */) return E_INVALIDARG;
+        if ((opts & 0x00000001 /* EBO_NAVIGATEONCE */) && browsed) return E_FAIL;
+
+        UINT nav_mode = uFlags & 0xF000u; /* SBSP_RELATIVE|SBSP_PARENT|SBSP_NAVIGATEBACK|SBSP_NAVIGATEFORWARD */
+        std::vector<uint8_t> target_pidl;
+        bool is_hist_nav = false;
+        int new_hist_idx = cur_idx;
+
+        if (nav_mode == 0x4000u /* SBSP_NAVIGATEBACK */) {
+            if (!browsed) return E_FAIL;
+            if (cur_idx <= 0) return S_OK;
+            is_hist_nav = true;
+            new_hist_idx = cur_idx - 1;
+            pthread_mutex_lock(&mu_);
+            if (new_hist_idx >= 0 && new_hist_idx < (int)history_.size()) target_pidl = history_[new_hist_idx];
+            pthread_mutex_unlock(&mu_);
+        } else if (nav_mode == 0x8000u /* SBSP_NAVIGATEFORWARD */) {
+            if (!browsed) return E_FAIL;
+            if (cur_idx + 1 >= (int)hist_sz) return S_OK;
+            is_hist_nav = true;
+            new_hist_idx = cur_idx + 1;
+            pthread_mutex_lock(&mu_);
+            if (new_hist_idx >= 0 && new_hist_idx < (int)history_.size()) target_pidl = history_[new_hist_idx];
+            pthread_mutex_unlock(&mu_);
+        } else if (nav_mode == 0x2000u /* SBSP_PARENT */) {
+            if (!browsed) return E_FAIL;
+            target_pidl = parent_pidl_bytes(cur_pidl);
+        } else if (nav_mode == 0x1000u /* SBSP_RELATIVE */) {
+            if (!browsed || !pidl) return E_FAIL;
+            target_pidl = combine_pidl_bytes(cur_pidl, pidl);
+            if (target_pidl.empty()) return E_FAIL;
+        } else if (nav_mode != 0) {
+            return E_FAIL;
+        } else {
+            /* SBSP_ABSOLUTE (0) */
+            if (!pidl) {
+                return browsed ? S_OK : E_INVALIDARG;
+            }
+            target_pidl = copy_pidl_bytes(pidl);
+        }
+
+        auto sinks = snap_sinks();
+        for (auto *b : sinks) {
+            if (b->ptr && static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationPending(target_pidl.data()) < 0) {
+                for (auto *b2 : sinks) b2->unpin();
+                return (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
             }
         }
-        HRESULT hr = create_view_for_folder(sf);
-        sf->Release();
-        return hr;
-    }
-    HRESULT WINAPI BrowseToObject(tt::IUnknown *punk, UINT) override
-    {
+
+        bool same_loc = browsed && !cur_pidl.empty() && pidl_bytes_equal(cur_pidl, target_pidl);
+        IShellView_p2 *new_sv = nullptr;
         IShellFolder_p2 *sf = nullptr;
-        if (punk) punk->QueryInterface(IID_IShellFolder_p2, (void **)&sf);
-        if (!sf) {
+        if (!same_loc) {
             auto sgdf = (HRESULT (WINAPI *)(void **))tt_builtin_lookup("shell32", "SHGetDesktopFolder");
-            if (!sgdf || sgdf((void **)&sf) < 0 || !sf) return E_FAIL;
+            if (!sgdf || sgdf((void **)&sf) < 0 || !sf) {
+                for (auto *b : sinks) if (b->ptr) static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationFailed(target_pidl.data());
+                for (auto *b : sinks) b->unpin();
+                return E_FAIL;
+            }
+            if (target_pidl.size() > 2) {
+                auto sbo = (HRESULT (WINAPI *)(void *, const void *, void *, const GUID *, void **))tt_builtin_lookup("shell32", "SHBindToObject");
+                IShellFolder_p2 *target_sf = nullptr;
+                if (sbo && sbo(sf, target_pidl.data(), nullptr, &IID_IShellFolder_p2, (void **)&target_sf) == S_OK && target_sf) {
+                    sf->Release();
+                    sf = target_sf;
+                }
+            }
+            HRESULT hr = create_view_for_folder(sf, &new_sv);
+            if (hr < 0) {
+                sf->Release();
+                for (auto *b : sinks) if (b->ptr) static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationFailed(target_pidl.data());
+                for (auto *b : sinks) b->unpin();
+                return hr;
+            }
         }
-        HRESULT hr = create_view_for_folder(sf);
-        sf->Release();
-        return hr;
+
+        pthread_mutex_lock(&mu_);
+        has_browsed_ = true;
+        if (is_hist_nav) {
+            hist_idx_ = new_hist_idx;
+        } else if (!same_loc) {
+            if (hist_idx_ + 1 < (int)history_.size()) history_.resize((size_t)(hist_idx_ + 1));
+            history_.push_back(target_pidl);
+            hist_idx_ = (int)history_.size() - 1;
+        }
+        pthread_mutex_unlock(&mu_);
+
+        if (new_sv) {
+            for (auto *b : sinks) if (b->ptr) static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnViewCreated(new_sv);
+            notify_site_on_browse(new_sv, sf);
+            new_sv->Release();
+        }
+        if (sf) sf->Release();
+        for (auto *b : sinks) if (b->ptr) static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationComplete(target_pidl.data());
+        for (auto *b : sinks) b->unpin();
+        return S_OK;
+    }
+    HRESULT WINAPI BrowseToObject(tt::IUnknown *punk, UINT uFlags) override
+    {
+        if (!punk) return BrowseToIDList(nullptr, uFlags);
+        static const GUID kIID_PF2 = { 0x1ac3d9f0, 0x175c, 0x11d1, { 0x95, 0xbe, 0x00, 0x60, 0x97, 0x97, 0xea, 0x4f } };
+        IPersistFolder2_eb *pf2 = nullptr;
+        if (punk->QueryInterface(kIID_PF2, (void **)&pf2) == S_OK && pf2) {
+            void *pidl = nullptr;
+            if (pf2->GetCurFolder(&pidl) == S_OK && pidl) {
+                HRESULT hr = BrowseToIDList(pidl, uFlags);
+                if (auto ilf = (void (WINAPI *)(void *))tt_builtin_lookup("shell32", "ILFree")) ilf(pidl);
+                pf2->Release();
+                return hr;
+            }
+            pf2->Release();
+        }
+        BYTE desk[2] = { 0, 0 };
+        return BrowseToIDList(desk, uFlags);
     }
     HRESULT WINAPI FillFromObject(tt::IUnknown *, int32_t) override { return S_OK; }
     HRESULT WINAPI RemoveAll() override { return S_OK; }
     HRESULT WINAPI GetCurrentView(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
-        GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         ComBox *vb = view_;
         if (vb) vb->pin();
         pthread_mutex_unlock(&mu_);
         if (!vb) return E_FAIL;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) { vb->unpin(); return E_INVALIDARG; }
         HRESULT hr = vb->ptr ? vb->ptr->QueryInterface(id, ppv) : E_FAIL;
         vb->unpin();
         return hr;
@@ -7591,14 +8329,35 @@ struct IFileOperation_ : tt::IUnknown {
     virtual HRESULT WINAPI GetAnyOperationsAborted(BOOL *pfAnyOperationsAborted) = 0;
 };
 
+struct IFileOperationProgressSink_ : tt::IUnknown {
+    virtual HRESULT WINAPI StartOperations() = 0;
+    virtual HRESULT WINAPI FinishOperations(HRESULT hrResult) = 0;
+    virtual HRESULT WINAPI PreRenameItem(DWORD dwFlags, IShellItem_ *psiItem, const WCHAR *pszNewName) = 0;
+    virtual HRESULT WINAPI PostRenameItem(DWORD dwFlags, IShellItem_ *psiItem, const WCHAR *pszNewName, HRESULT hrRename, IShellItem_ *psiNewlyCreated) = 0;
+    virtual HRESULT WINAPI PreMoveItem(DWORD dwFlags, IShellItem_ *psiItem, IShellItem_ *psiDestinationFolder, const WCHAR *pszNewName) = 0;
+    virtual HRESULT WINAPI PostMoveItem(DWORD dwFlags, IShellItem_ *psiItem, IShellItem_ *psiDestinationFolder, const WCHAR *pszNewName, HRESULT hrMove, IShellItem_ *psiNewlyCreated) = 0;
+    virtual HRESULT WINAPI PreCopyItem(DWORD dwFlags, IShellItem_ *psiItem, IShellItem_ *psiDestinationFolder, const WCHAR *pszNewName) = 0;
+    virtual HRESULT WINAPI PostCopyItem(DWORD dwFlags, IShellItem_ *psiItem, IShellItem_ *psiDestinationFolder, const WCHAR *pszNewName, HRESULT hrCopy, IShellItem_ *psiNewlyCreated) = 0;
+    virtual HRESULT WINAPI PreDeleteItem(DWORD dwFlags, IShellItem_ *psiItem) = 0;
+    virtual HRESULT WINAPI PostDeleteItem(DWORD dwFlags, IShellItem_ *psiItem, HRESULT hrDelete, IShellItem_ *psiNewlyCreated) = 0;
+    virtual HRESULT WINAPI PreNewItem(DWORD dwFlags, IShellItem_ *psiDestinationFolder, const WCHAR *pszNewName) = 0;
+    virtual HRESULT WINAPI PostNewItem(DWORD dwFlags, IShellItem_ *psiDestinationFolder, const WCHAR *pszNewName, const WCHAR *pszTemplateName, DWORD dwFileAttributes, HRESULT hrNew, IShellItem_ *psiNewItem) = 0;
+    virtual HRESULT WINAPI UpdateProgress(UINT iWorkTotal, UINT iWorkSoFar) = 0;
+    virtual HRESULT WINAPI ResetTimer() = 0;
+    virtual HRESULT WINAPI PauseTimer() = 0;
+    virtual HRESULT WINAPI ResumeTimer() = 0;
+};
+
 class FileOperationImpl final : public IFileOperation_ {
     enum OpKind { OP_COPY, OP_MOVE, OP_DELETE, OP_RENAME, OP_NEW };
     struct QueuedOp {
         OpKind kind;
-        IShellItem_ *src = nullptr;
+        std::u16string src_path;
+        std::u16string dst_path;
         IShellItem_ *dst_folder = nullptr;
         std::u16string name;
         DWORD attrs = 0;
+        IFileOperationProgressSink_ *sink = nullptr;
     };
 
     LONG refs_ = 1;
@@ -7610,8 +8369,9 @@ class FileOperationImpl final : public IFileOperation_ {
     tt::IUnknown *progress_dlg_ = nullptr;
     tt::IUnknown *props_ = nullptr;
     DWORD next_cookie_ = 1;
-    std::map<DWORD, tt::IUnknown *> sinks_;
+    std::map<DWORD, ComBox *> sinks_;
     std::vector<QueuedOp> queue_;
+    std::vector<IShellItem_ *> cached_dsts_;
 
     static HRESULT last_err_hr()
     {
@@ -7629,6 +8389,37 @@ class FileOperationImpl final : public IFileOperation_ {
         tt_heap_free(p);
         while (ok && out.size() > 3 && (out.back() == u'\\' || out.back() == u'/')) out.pop_back();
         return ok;
+    }
+
+    static IShellItem_ *make_item_for_path(const std::u16string &path)
+    {
+        if (path.empty()) return nullptr;
+        auto fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, void *, const GUID *, void **)>("shell32", "SHCreateItemFromParsingName");
+        IShellItem_ *si = nullptr;
+        if (fn && fn((const WCHAR *)path.c_str(), nullptr, &IID_IShellItem_, (void **)&si) == S_OK && si)
+            return si;
+        /* Fallback for nonexistent paths: create ShellItem via PIDL (ILCreateFromPath/SHSimpleIDListFromPath) */
+        auto simp = lookup_api<void *(WINAPI *)(const WCHAR *)>("shell32", "SHSimpleIDListFromPath");
+        auto from_il = lookup_api<HRESULT (WINAPI *)(const void *, const GUID *, void **)>("shell32", "SHCreateItemFromIDList");
+        auto ilfree = lookup_api<void (WINAPI *)(void *)>("shell32", "ILFree");
+        if (simp && from_il) {
+            void *pidl = simp((const WCHAR *)path.c_str());
+            if (pidl) {
+                if (from_il(pidl, &IID_IShellItem_, (void **)&si) != S_OK) si = nullptr;
+                if (ilfree) ilfree(pidl);
+            }
+        }
+        return si;
+    }
+
+    static IFileOperationProgressSink_ *qi_sink(tt::IUnknown *u)
+    {
+        if (!u) return nullptr;
+        static const GUID kIID_FOPS = { 0x04B0F1A7, 0x9490, 0x44BC, { 0x96, 0xE1, 0x42, 0x96, 0xA3, 0x12, 0x52, 0xE2 } };
+        IFileOperationProgressSink_ *s = nullptr;
+        if (u->QueryInterface(kIID_FOPS, (void **)&s) == S_OK && s) return s;
+        u->AddRef();
+        return static_cast<IFileOperationProgressSink_ *>(u);
     }
 
     static std::u16string path_leaf(const std::u16string &p)
@@ -7701,8 +8492,8 @@ class FileOperationImpl final : public IFileOperation_ {
     void release_ops(std::vector<QueuedOp> &ops)
     {
         for (auto &op : ops) {
-            if (op.src) op.src->Release();
             if (op.dst_folder) op.dst_folder->Release();
+            if (op.sink) op.sink->Release();
         }
         ops.clear();
     }
@@ -7710,9 +8501,11 @@ class FileOperationImpl final : public IFileOperation_ {
     ~FileOperationImpl()
     {
         release_ops(queue_);
+        for (auto *d : cached_dsts_) if (d) d->Release();
+        cached_dsts_.clear();
         if (progress_dlg_) progress_dlg_->Release();
         if (props_) props_->Release();
-        for (auto &kv : sinks_) if (kv.second) kv.second->Release();
+        for (auto &kv : sinks_) if (kv.second) kv.second->unpin();
         pthread_mutex_destroy(&mu_);
     }
 
@@ -7735,24 +8528,27 @@ public:
         if (!probe_write(pdwCookie)) return E_POINTER;
         *pdwCookie = 0;
         if (!pfops) return E_INVALIDARG;
-        pfops->AddRef();
+        IFileOperationProgressSink_ *s = qi_sink(pfops);
+        ComBox *box = s ? new (std::nothrow) ComBox(s) : nullptr;
+        if (s && !box) { s->Release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
         DWORD c = next_cookie_++;
-        sinks_[c] = pfops;
+        sinks_[c] = box;
         pthread_mutex_unlock(&mu_);
         *pdwCookie = c;
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD dwCookie) override
     {
-        tt::IUnknown *old = nullptr;
+        ComBox *old = nullptr;
         pthread_mutex_lock(&mu_);
         auto it = sinks_.find(dwCookie);
-        if (it == sinks_.end()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        old = it->second;
-        sinks_.erase(it);
+        if (it != sinks_.end()) {
+            old = it->second;
+            sinks_.erase(it);
+        }
         pthread_mutex_unlock(&mu_);
-        if (old) old->Release();
+        if (old) old->unpin();
         return S_OK;
     }
     HRESULT WINAPI SetOperationFlags(DWORD f) override { pthread_mutex_lock(&mu_); flags_ = f; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -7781,14 +8577,15 @@ public:
     HRESULT WINAPI ApplyPropertiesToItem(IShellItem_ *it) override { return it ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI ApplyPropertiesToItems(tt::IUnknown *it) override { return it ? S_OK : E_INVALIDARG; }
 
-    HRESULT WINAPI RenameItem(IShellItem_ *psiItem, const WCHAR *pszNewName, tt::IUnknown *) override
+    HRESULT WINAPI RenameItem(IShellItem_ *psiItem, const WCHAR *pszNewName, tt::IUnknown *pfopsItem) override
     {
         if (!psiItem) return E_INVALIDARG;
-        std::u16string nm;
+        std::u16string sp, nm;
+        if (!extract_item_path(psiItem, sp)) return E_INVALIDARG;
         if (!probe_wstr_strict(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
-        psiItem->AddRef();
+        IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         pthread_mutex_lock(&mu_);
-        queue_.push_back({ OP_RENAME, psiItem, nullptr, std::move(nm), 0 });
+        queue_.push_back({ OP_RENAME, std::move(sp), {}, nullptr, std::move(nm), 0, s });
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7799,69 +8596,99 @@ public:
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(pUnkItems, items);
         if (hr < 0) return hr;
+        std::vector<QueuedOp> pending;
+        for (auto *it : items) {
+            std::u16string sp;
+            if (extract_item_path(it, sp)) pending.push_back({ OP_RENAME, std::move(sp), {}, nullptr, nm, 0, nullptr });
+            it->Release();
+        }
         pthread_mutex_lock(&mu_);
-        for (auto *it : items) queue_.push_back({ OP_RENAME, it, nullptr, nm, 0 });
+        for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI MoveItem(IShellItem_ *psiItem, IShellItem_ *psiDest, const WCHAR *pszNewName, tt::IUnknown *) override
+    HRESULT WINAPI MoveItem(IShellItem_ *psiItem, IShellItem_ *psiDest, const WCHAR *pszNewName, tt::IUnknown *pfopsItem) override
     {
         if (!psiItem || !psiDest) return E_INVALIDARG;
-        std::u16string nm;
+        std::u16string sp, dp, nm;
+        if (!extract_item_path(psiItem, sp) || !extract_item_path(psiDest, dp)) return E_INVALIDARG;
         if (pszNewName) {
             if (!probe_wstr_strict(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         }
-        psiItem->AddRef();
         psiDest->AddRef();
+        IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         pthread_mutex_lock(&mu_);
-        queue_.push_back({ OP_MOVE, psiItem, psiDest, std::move(nm), 0 });
+        queue_.push_back({ OP_MOVE, std::move(sp), std::move(dp), psiDest, std::move(nm), 0, s });
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI MoveItems(tt::IUnknown *punkItems, IShellItem_ *psiDest) override
     {
         if (!psiDest) return E_INVALIDARG;
+        std::u16string dp;
+        if (!extract_item_path(psiDest, dp)) return E_INVALIDARG;
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(punkItems, items);
         if (hr < 0) return hr;
-        for (size_t i = 0; i < items.size(); i++) psiDest->AddRef();
+        std::vector<QueuedOp> pending;
+        for (auto *it : items) {
+            std::u16string sp;
+            if (extract_item_path(it, sp)) {
+                psiDest->AddRef();
+                pending.push_back({ OP_MOVE, std::move(sp), dp, psiDest, {}, 0, nullptr });
+            }
+            it->Release();
+        }
         pthread_mutex_lock(&mu_);
-        for (auto *it : items) queue_.push_back({ OP_MOVE, it, psiDest, {}, 0 });
+        for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI CopyItem(IShellItem_ *psiItem, IShellItem_ *psiDest, const WCHAR *pszCopyName, tt::IUnknown *) override
+    HRESULT WINAPI CopyItem(IShellItem_ *psiItem, IShellItem_ *psiDest, const WCHAR *pszCopyName, tt::IUnknown *pfopsItem) override
     {
         if (!psiItem || !psiDest) return E_INVALIDARG;
-        std::u16string nm;
+        std::u16string sp, dp, nm;
+        if (!extract_item_path(psiItem, sp) || !extract_item_path(psiDest, dp)) return E_INVALIDARG;
         if (pszCopyName) {
             if (!probe_wstr_strict(pszCopyName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         }
-        psiItem->AddRef();
         psiDest->AddRef();
+        IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         pthread_mutex_lock(&mu_);
-        queue_.push_back({ OP_COPY, psiItem, psiDest, std::move(nm), 0 });
+        queue_.push_back({ OP_COPY, std::move(sp), std::move(dp), psiDest, std::move(nm), 0, s });
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI CopyItems(tt::IUnknown *punkItems, IShellItem_ *psiDest) override
     {
         if (!psiDest) return E_INVALIDARG;
+        std::u16string dp;
+        if (!extract_item_path(psiDest, dp)) return E_INVALIDARG;
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(punkItems, items);
         if (hr < 0) return hr;
-        for (size_t i = 0; i < items.size(); i++) psiDest->AddRef();
+        std::vector<QueuedOp> pending;
+        for (auto *it : items) {
+            std::u16string sp;
+            if (extract_item_path(it, sp)) {
+                psiDest->AddRef();
+                pending.push_back({ OP_COPY, std::move(sp), dp, psiDest, {}, 0, nullptr });
+            }
+            it->Release();
+        }
         pthread_mutex_lock(&mu_);
-        for (auto *it : items) queue_.push_back({ OP_COPY, it, psiDest, {}, 0 });
+        for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI DeleteItem(IShellItem_ *psiItem, tt::IUnknown *) override
+    HRESULT WINAPI DeleteItem(IShellItem_ *psiItem, tt::IUnknown *pfopsItem) override
     {
         if (!psiItem) return E_INVALIDARG;
-        psiItem->AddRef();
+        std::u16string sp;
+        if (!extract_item_path(psiItem, sp)) return E_INVALIDARG;
+        IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         pthread_mutex_lock(&mu_);
-        queue_.push_back({ OP_DELETE, psiItem, nullptr, {}, 0 });
+        queue_.push_back({ OP_DELETE, std::move(sp), {}, nullptr, {}, 0, s });
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7870,37 +8697,59 @@ public:
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(punkItems, items);
         if (hr < 0) return hr;
+        std::vector<QueuedOp> pending;
+        for (auto *it : items) {
+            std::u16string sp;
+            if (extract_item_path(it, sp)) pending.push_back({ OP_DELETE, std::move(sp), {}, nullptr, {}, 0, nullptr });
+            it->Release();
+        }
         pthread_mutex_lock(&mu_);
-        for (auto *it : items) queue_.push_back({ OP_DELETE, it, nullptr, {}, 0 });
+        for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI NewItem(IShellItem_ *psiDest, DWORD dwFileAttributes, const WCHAR *pszName, const WCHAR *, tt::IUnknown *) override
+    HRESULT WINAPI NewItem(IShellItem_ *psiDest, DWORD dwFileAttributes, const WCHAR *pszName, const WCHAR *, tt::IUnknown *pfopsItem) override
     {
         if (!psiDest) return E_INVALIDARG;
-        std::u16string nm;
+        std::u16string dp, nm;
+        if (!extract_item_path(psiDest, dp)) return E_INVALIDARG;
         if (!probe_wstr_strict(pszName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         psiDest->AddRef();
+        IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         pthread_mutex_lock(&mu_);
-        queue_.push_back({ OP_NEW, nullptr, psiDest, std::move(nm), dwFileAttributes });
+        queue_.push_back({ OP_NEW, {}, std::move(dp), psiDest, std::move(nm), dwFileAttributes, s });
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI PerformOperations() override
     {
         std::vector<QueuedOp> ops;
+        std::vector<ComBox *> global_sink_boxes;
         DWORD op_flags = 0;
         HWND owner = nullptr;
         pthread_mutex_lock(&mu_);
+        if (queue_.empty()) {
+            pthread_mutex_unlock(&mu_);
+            return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */
+        }
         ops.swap(queue_);
         op_flags = flags_;
         owner = owner_;
-        aborted_ = FALSE;
+        for (auto &kv : sinks_) {
+            if (kv.second) { kv.second->pin(); global_sink_boxes.push_back(kv.second); }
+        }
         pthread_mutex_unlock(&mu_);
+        std::vector<IFileOperationProgressSink_ *> global_sinks;
+        for (auto *b : global_sink_boxes) {
+            if (b->ptr) global_sinks.push_back(static_cast<IFileOperationProgressSink_ *>(b->ptr));
+        }
 
-        /* Route copy/move/rename/delete through SHFileOperationW so IFileOperation inherits recursive
-         * folder operations, Recycle Bin (FOF_ALLOWUNDO / FOFX_RECYCLEONDELETE), symlink safety,
-         * and all tt_host_protected / drive-root / mount-point guards (rev-590 L6). */
+        static constexpr DWORD kDefaultTsf = 0x200u | 0x20u | 0x10u | 0x2u; /* TSF_COPY_LOCALIZED_NAME|COPY_WRITE_TIME|COPY_CREATION_TIME|OVERWRITE_EXIST */
+        static constexpr DWORD kMergeTsf   = 0x20u | 0x10u | 0x2u;
+        static constexpr HRESULT kCopyEngineNotHandled = (HRESULT)0x00270003u;
+        static constexpr HRESULT kCopyEngineDontProcessChildren = (HRESULT)0x00270008u;
+        static constexpr HRESULT kCopyEngineFldIsFileDest = (HRESULT)0x8027000Bu;
+
 #if defined(__i386__)
 #pragma pack(push, 1)
 #endif
@@ -7921,9 +8770,17 @@ public:
         static_assert(sizeof(SHFILEOPSTRUCTW_) == 56 && offsetof(SHFILEOPSTRUCTW_, fAnyOperationsAborted) == 36);
 #endif
         auto fn_shfo = lookup_api<int (WINAPI *)(SHFILEOPSTRUCTW_ *)>("shell32", "SHFileOperationW");
+        auto fn_gfa  = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
         auto fn_mkd  = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+        auto fn_rmd  = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
         auto fn_cf   = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
         auto fn_ch   = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto fn_fff  = lookup_api<HANDLE (WINAPI *)(const WCHAR *, void *)>("kernel32", "FindFirstFileW");
+        auto fn_fnf  = lookup_api<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "FindNextFileW");
+        auto fn_fc   = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
+
+        for (auto *s : global_sinks) s->StartOperations();
+        for (auto *s : global_sinks) s->ResetTimer();
 
         BOOL any_aborted = FALSE;
         auto run_shfo = [&](UINT func, const std::u16string &src, const std::u16string *dst) -> HRESULT {
@@ -7935,10 +8792,10 @@ public:
             if (src.empty() || has_wild(src)) return E_INVALIDARG;
             if (dst && (dst->empty() || has_wild(*dst))) return E_INVALIDARG;
             std::u16string from = src;
-            from.push_back(0);   /* SHFileOperationW expects double-NUL terminated lists */
+            from.push_back(0);
             std::u16string to;
             if (dst) { to = *dst; to.push_back(0); }
-            WORD fl = (WORD)((op_flags & 0xBFDFu /* strip FOF_WANTMAPPINGHANDLE | FOF_WANTNUKEWARNING */) |
+            WORD fl = (WORD)((op_flags & 0xBFDFu) |
                              0x0004u /* FOF_SILENT */ | 0x0010u /* FOF_NOCONFIRMATION */ |
                              0x0200u /* FOF_NOCONFIRMMKDIR */ | 0x0400u /* FOF_NOERRORUI */);
             if (op_flags & 0x00080000u /* FOFX_RECYCLEONDELETE */) fl |= 0x0040u /* FOF_ALLOWUNDO */;
@@ -7957,33 +8814,134 @@ public:
             return hresult_from_win32_err((DWORD)r);
         };
 
+        auto notify_pre_move = [&](DWORD tsf, IShellItem_ *src_it, IShellItem_ *dst_it, const WCHAR *new_name, IFileOperationProgressSink_ *item_sink) {
+            for (auto *s : global_sinks) s->PreMoveItem(tsf, src_it, dst_it, new_name);
+            if (item_sink) item_sink->PreMoveItem(tsf, src_it, dst_it, new_name);
+        };
+        auto notify_post_move = [&](DWORD tsf, IShellItem_ *src_it, IShellItem_ *dst_it, const WCHAR *new_name, HRESULT hr, IShellItem_ *created, IFileOperationProgressSink_ *item_sink) {
+            if (item_sink) item_sink->PostMoveItem(tsf, src_it, dst_it, new_name, hr, created);
+            for (auto *s : global_sinks) s->PostMoveItem(tsf, src_it, dst_it, new_name, hr, created);
+        };
+
+        auto do_move_item = [&](const std::u16string &sp, const std::u16string &dp, IShellItem_ *dst_folder_it,
+                                const std::u16string &req_name, DWORD tsf, bool is_merge_child, IFileOperationProgressSink_ *item_sink, int depth, auto &&self) -> HRESULT {
+            std::u16string leaf = req_name.empty() ? path_leaf(sp) : req_name;
+            std::u16string target = path_join(dp, leaf);
+            IShellItem_ *src_it = make_item_for_path(sp);
+            IShellItem_ *dst_it = dst_folder_it ? (dst_folder_it->AddRef(), dst_folder_it) : make_item_for_path(dp);
+            const WCHAR *pre_name = (const WCHAR *)req_name.c_str();
+            const WCHAR *post_name = (const WCHAR *)leaf.c_str();
+            DWORD post_tsf = is_merge_child ? (tsf | 0x1000u) : tsf;
+            notify_pre_move(tsf, src_it, dst_it, pre_name, item_sink);
+
+            DWORD sa = fn_gfa ? fn_gfa((const WCHAR *)sp.c_str()) : 0xFFFFFFFFu;
+            if (sa == 0xFFFFFFFFu) {
+                any_aborted = TRUE;
+                notify_post_move(post_tsf, src_it, dst_it, post_name, HRESULT_ERROR_FILE_NOT_FOUND_, nullptr, item_sink);
+                if (src_it) src_it->Release();
+                if (dst_it) dst_it->Release();
+                return S_OK;
+            }
+            DWORD ta = fn_gfa ? fn_gfa((const WCHAR *)target.c_str()) : 0xFFFFFFFFu;
+            bool src_dir = (sa & 0x10u) != 0;
+            bool tgt_exists = (ta != 0xFFFFFFFFu);
+            bool tgt_dir = tgt_exists && (ta & 0x10u) != 0;
+            if (src_dir && tgt_exists && !tgt_dir) {
+                any_aborted = TRUE;
+                notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineFldIsFileDest, nullptr, item_sink);
+                if (src_it) src_it->Release();
+                if (dst_it) dst_it->Release();
+                return S_OK;
+            }
+            if (src_dir && tgt_dir) {
+                /* Guard against host-protected dirs, symlinks/reparse points, target-inside-source, and runaway recursion */
+                auto norm_cmp = [](std::u16string s) {
+                    for (char16_t &c : s) if (c == u'/') c = u'\\';
+                    while (s.size() > 3 && s.back() == u'\\') s.pop_back();
+                    return to_lower_u16(s);
+                };
+                std::u16string nsrc = norm_cmp(sp), ntgt = norm_cmp(target);
+                bool tgt_in_src = !nsrc.empty() && !ntgt.empty() &&
+                    (ntgt == nsrc || (ntgt.size() > nsrc.size() && ntgt.compare(0, nsrc.size(), nsrc) == 0 &&
+                                      (nsrc.back() == u'\\' || ntgt[nsrc.size()] == u'\\')));
+                if (depth > 64 || tt_host_protected((const WCHAR *)sp.c_str()) ||
+                    (sa & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) ||
+                    (ta & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) || tgt_in_src) {
+                    any_aborted = TRUE;
+                    notify_post_move(post_tsf, src_it, dst_it, post_name, (HRESULT)0x80070005u /* E_ACCESSDENIED */, nullptr, item_sink);
+                    if (src_it) src_it->Release();
+                    if (dst_it) dst_it->Release();
+                    return S_OK;
+                }
+                /* Directory merge: PostMoveItem with COPYENGINE_S_NOT_HANDLED, then move children (files before subdirs, sorted) */
+                IShellItem_ *tgt_it = make_item_for_path(target);
+                notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineNotHandled, tgt_it, item_sink);
+                if (fn_fff && fn_fnf && fn_fc) {
+                    struct FindDataW_ {
+                        DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
+                    } fd = {};
+                    std::u16string pat = sp + u"\\*";
+                    std::vector<std::pair<bool, std::u16string>> kids;
+                    HANDLE h = fn_fff((const WCHAR *)pat.c_str(), &fd);
+                    if (h != INVALID_HANDLE_VALUE) {
+                        do {
+                            std::u16string nm((const char16_t *)fd.name);
+                            if (nm != u"." && nm != u"..") kids.push_back({ (fd.attrs & 0x10u) != 0, nm });
+                        } while (fn_fnf(h, &fd));
+                        fn_fc(h);
+                    }
+                    std::sort(kids.begin(), kids.end());
+                    for (const auto &k : kids)
+                        self(path_join(sp, k.second), target, tgt_it, std::u16string(), kMergeTsf, true, item_sink, depth + 1, self);
+                }
+                if (fn_rmd) fn_rmd((const WCHAR *)sp.c_str());
+                if (tgt_it) tgt_it->Release();
+                if (src_it) src_it->Release();
+                if (dst_it) dst_it->Release();
+                return S_OK;
+            }
+            HRESULT hr = run_shfo(1u /* FO_MOVE */, sp, &target);
+            if (hr < 0) {
+                any_aborted = TRUE;
+                notify_post_move(post_tsf, src_it, dst_it, post_name, hr, nullptr, item_sink);
+            } else {
+                IShellItem_ *created = make_item_for_path(target);
+                notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineDontProcessChildren, created, item_sink);
+                if (created) created->Release();
+            }
+            if (src_it) src_it->Release();
+            if (dst_it) dst_it->Release();
+            return S_OK;
+        };
+
         HRESULT final_hr = S_OK;
         for (auto &op : ops) {
-            if (op.kind == OP_COPY || op.kind == OP_MOVE) {
-                std::u16string sp, dp;
-                if (!extract_item_path(op.src, sp) || !extract_item_path(op.dst_folder, dp)) { final_hr = E_FAIL; break; }
-                std::u16string leaf = op.name.empty() ? path_leaf(sp) : op.name;
+            if (op.dst_folder) {
+                op.dst_folder->AddRef();
+                pthread_mutex_lock(&mu_);
+                cached_dsts_.push_back(op.dst_folder);
+                pthread_mutex_unlock(&mu_);
+            }
+            if (op.kind == OP_MOVE) {
+                final_hr = do_move_item(op.src_path, op.dst_path, op.dst_folder, op.name, kDefaultTsf, false, op.sink, 0, do_move_item);
+                if (final_hr < 0) break;
+            } else if (op.kind == OP_COPY) {
+                std::u16string leaf = op.name.empty() ? path_leaf(op.src_path) : op.name;
                 if (leaf.empty()) { final_hr = E_INVALIDARG; break; }
-                std::u16string target = path_join(dp, leaf);
-                final_hr = run_shfo(op.kind == OP_COPY ? 2u /* FO_COPY */ : 1u /* FO_MOVE */, sp, &target);
+                std::u16string target = path_join(op.dst_path, leaf);
+                final_hr = run_shfo(2u /* FO_COPY */, op.src_path, &target);
                 if (final_hr < 0) break;
             } else if (op.kind == OP_RENAME) {
-                std::u16string sp;
-                if (!extract_item_path(op.src, sp)) { final_hr = E_FAIL; break; }
-                std::u16string par = path_parent(sp);
+                std::u16string par = path_parent(op.src_path);
                 if (par.empty()) { final_hr = E_INVALIDARG; break; }
                 std::u16string target = path_join(par, op.name);
-                final_hr = run_shfo(4u /* FO_RENAME */, sp, &target);
+                final_hr = run_shfo(4u /* FO_RENAME */, op.src_path, &target);
                 if (final_hr < 0) break;
             } else if (op.kind == OP_DELETE) {
-                std::u16string sp;
-                if (!extract_item_path(op.src, sp)) { final_hr = E_FAIL; break; }
-                final_hr = run_shfo(3u /* FO_DELETE */, sp, nullptr);
+                final_hr = run_shfo(3u /* FO_DELETE */, op.src_path, nullptr);
                 if (final_hr < 0) break;
             } else if (op.kind == OP_NEW) {
-                std::u16string dp;
-                if (!extract_item_path(op.dst_folder, dp)) { final_hr = E_FAIL; break; }
-                std::u16string target = path_join(dp, op.name);
+                std::u16string target = path_join(op.dst_path, op.name);
                 if (op.attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) {
                     if (!fn_mkd || !fn_mkd((const WCHAR *)target.c_str(), nullptr)) {
                         final_hr = fn_mkd ? last_err_hr() : E_FAIL;
@@ -8004,6 +8962,8 @@ public:
             aborted_ = TRUE;
             pthread_mutex_unlock(&mu_);
         }
+        for (auto *s : global_sinks) s->FinishOperations(final_hr);
+        for (auto *b : global_sink_boxes) b->unpin();
         release_ops(ops);
         return final_hr;
     }
@@ -8063,56 +9023,315 @@ struct KnownFolderDesc {
     int32_t csidl; /* -1 if none */
     int32_t category; /* 1=VIRTUAL, 2=FIXED, 3=COMMON, 4=PERUSER */
     const char16_t *name;
+    const char16_t *rel_path;
+    const char16_t *parsing_name;
+    DWORD attrs;
+    GUID parent;
 };
 
+static const GUID kKF_Null             = {};
+static const GUID kKF_Profile          = { 0x5E6C858F, 0x0E22, 0x4760, { 0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73 } };
+static const GUID kKF_RoamingAppData   = { 0x3EB685DB, 0x65F9, 0x4CF6, { 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D } };
+static const GUID kKF_LocalAppData     = { 0xF1B32785, 0x6FBA, 0x4FCF, { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 } };
+static const GUID kKF_ProgramData      = { 0x62AB5D82, 0xFDC1, 0x4DC3, { 0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97 } };
+static const GUID kKF_Public           = { 0xDFDF76A2, 0xC82A, 0x4D63, { 0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85 } };
+static const GUID kKF_StartMenu        = { 0x625B53C3, 0xAB48, 0x4EC1, { 0xBA, 0x1F, 0xA1, 0xEF, 0x41, 0x46, 0xFC, 0x19 } };
+static const GUID kKF_CommonStartMenu  = { 0xA4115719, 0xD62E, 0x491D, { 0xAA, 0x7C, 0xE7, 0x4B, 0x8B, 0xE3, 0xB0, 0x67 } };
+static const GUID kKF_Programs         = { 0xA77F5D77, 0x2E2B, 0x44C3, { 0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51 } };
+static const GUID kKF_CommonPrograms   = { 0x0139D44E, 0x6AFE, 0x49F2, { 0x86, 0x90, 0x3D, 0xAF, 0xCA, 0xE6, 0xFF, 0xB8 } };
+static const GUID kKF_UserProgramFiles = { 0x5CD7AEE2, 0x2219, 0x4A67, { 0xB8, 0x5D, 0x6C, 0x9C, 0xE1, 0x56, 0x60, 0xCB } };
+
 static const KnownFolderDesc kKnownFolders[] = {
-    { { 0xB4BFCC3A, 0xDB2C, 0x424C, { 0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41 } }, 0x10, 4, u"Desktop" },
-    { { 0xFDD39AD0, 0x238F, 0x46AF, { 0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7 } }, 0x05, 4, u"Personal" },
-    { { 0x3EB685DB, 0x65F9, 0x4CF6, { 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D } }, 0x1A, 4, u"AppData" },
-    { { 0xF1B32785, 0x6FBA, 0x4FCF, { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 } }, 0x1C, 4, u"Local AppData" },
-    { { 0xA520A1A4, 0x1780, 0x4FF6, { 0xBD, 0x18, 0x16, 0x73, 0x43, 0xC5, 0xAF, 0x16 } }, -1,   4, u"LocalAppDataLow" },
-    { { 0x4C5C32FF, 0xBB9D, 0x43B0, { 0xB5, 0xB4, 0x2D, 0x72, 0xE5, 0x4E, 0xAA, 0xA4 } }, -1,   4, u"SavedGames" },
-    { { 0x62AB5D82, 0xFDC1, 0x4DC3, { 0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97 } }, 0x23, 2, u"Common AppData" },
-    { { 0x5E6C858F, 0x0E22, 0x4760, { 0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73 } }, 0x28, 2, u"Profile" },
-    { { 0x374DE290, 0x123F, 0x4565, { 0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B } }, -1,   4, u"Downloads" },
-    { { 0x905E63B6, 0xC1BF, 0x494E, { 0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A } }, 0x26, 2, u"ProgramFiles" },
-    { { 0x7C5A40EF, 0xA0FB, 0x4BFC, { 0x87, 0x4A, 0xC0, 0xF2, 0xE0, 0xB9, 0xFA, 0x8E } }, 0x2A, 2, u"ProgramFilesX86" },
-    { { 0x6D809377, 0x6AF0, 0x444B, { 0x89, 0x57, 0xA3, 0x77, 0x3F, 0x02, 0x20, 0x0E } }, -1,   2, u"ProgramFilesX64" },
-    { { 0xF7F1ED05, 0x9F6D, 0x47A2, { 0xAA, 0xAE, 0x29, 0xD3, 0x17, 0xC6, 0xF0, 0x66 } }, 0x2B, 2, u"ProgramFilesCommon" },
-    { { 0xDE974D24, 0xD9C6, 0x4D3E, { 0xBF, 0x91, 0xF4, 0x45, 0x51, 0x20, 0xB9, 0x17 } }, 0x2C, 2, u"ProgramFilesCommonX86" },
-    { { 0x6365D5A7, 0x0F0D, 0x45E5, { 0x87, 0xF6, 0x0D, 0xA5, 0x6B, 0x6A, 0x4F, 0x7D } }, -1,   2, u"ProgramFilesCommonX64" },
-    { { 0xF38BF404, 0x1D43, 0x42F2, { 0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23 } }, 0x24, 2, u"Windows" },
-    { { 0x1AC14E77, 0x02E7, 0x4E5D, { 0xB7, 0x44, 0x2E, 0xB1, 0xAE, 0x51, 0x98, 0xB7 } }, 0x25, 2, u"System" },
-    { { 0xD65231B0, 0xB2F1, 0x4857, { 0xA4, 0xCE, 0xA8, 0xE7, 0xC6, 0xEA, 0x7D, 0x27 } }, -1,   2, u"SystemX86" },
-    { { 0x33E28130, 0x4E1E, 0x4676, { 0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB } }, 0x27, 4, u"My Pictures" },
-    { { 0x4BD8D571, 0x6D19, 0x48D3, { 0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43 } }, 0x0D, 4, u"My Music" },
-    { { 0x18989B1D, 0x99B5, 0x455B, { 0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC } }, 0x0E, 4, u"My Video" },
-    { { 0xFD228CB7, 0xAE11, 0x4AE3, { 0x86, 0x4C, 0x16, 0xF3, 0x91, 0x0A, 0xB8, 0xFE } }, 0x14, 2, u"Fonts" },
-    { { 0xA77F5D77, 0x2E2B, 0x44C3, { 0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51 } }, 0x02, 4, u"Programs" },
-    { { 0x0139D44E, 0x6AFE, 0x49F2, { 0x86, 0x90, 0x3D, 0xAF, 0xCA, 0xE6, 0xFF, 0xB8 } }, 0x17, 3, u"Common Programs" },
-    { { 0x625B53C3, 0xAB48, 0x4EC1, { 0xBA, 0x1F, 0xA1, 0xEF, 0x41, 0x46, 0xFC, 0x19 } }, 0x0B, 4, u"Start Menu" },
-    { { 0xA4115719, 0xD62E, 0x491D, { 0xAA, 0x7C, 0xE7, 0x4B, 0x8B, 0xE3, 0xB0, 0x67 } }, 0x16, 3, u"Common Start Menu" },
-    { { 0xB97D20BB, 0xF46A, 0x4C97, { 0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54 } }, 0x07, 4, u"Startup" },
-    { { 0x82A5EA35, 0xD9CD, 0x47C5, { 0x96, 0x29, 0xE1, 0x5D, 0x2F, 0x71, 0x4E, 0x6E } }, 0x18, 3, u"Common Startup" },
-    { { 0xC4AA340D, 0xF20F, 0x4863, { 0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25 } }, 0x19, 3, u"Common Desktop" },
-    { { 0xED4824AF, 0xDCE4, 0x45A8, { 0x81, 0xE2, 0xFC, 0x79, 0x65, 0x08, 0x36, 0x34 } }, 0x2E, 3, u"Common Documents" },
-    { { 0xDFDF76A2, 0xC82A, 0x4D63, { 0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85 } }, -1,   2, u"Public" },
-    { { 0x0762D272, 0xC50A, 0x4BB0, { 0xA3, 0x82, 0x69, 0x7D, 0xCD, 0x72, 0x9B, 0x80 } }, -1,   2, u"UserProfiles" },
-    { { 0x5CD7AEE2, 0x2219, 0x4A67, { 0xB8, 0x5D, 0x6C, 0x9C, 0xE1, 0x56, 0x60, 0xCB } }, -1,   4, u"UserProgramFiles" },
-    { { 0xBCBD3057, 0xCA5C, 0x4622, { 0xB4, 0x2D, 0xBC, 0x56, 0xDB, 0x0A, 0xE5, 0x16 } }, -1,   4, u"UserProgramFilesCommon" },
+    { { 0xB4BFCC3A, 0xDB2C, 0x424C, { 0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41 } }, 0x00, 4, u"Desktop", u"Desktop", nullptr, 0x1, kKF_Profile },
+    { { 0xFDD39AD0, 0x238F, 0x46AF, { 0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7 } }, 0x05, 4, u"Personal", u"Documents", u"::{59031a47-3f72-44a7-89c5-5595fe6b30ee}\\{FDD39AD0-238F-46AF-ADB4-6C85480369C7}", 0x1, kKF_Profile },
+    { { 0x3EB685DB, 0x65F9, 0x4CF6, { 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D } }, 0x1A, 4, u"AppData", u"AppData\\Roaming", nullptr, 0x0, kKF_Profile },
+    { { 0xF1B32785, 0x6FBA, 0x4FCF, { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 } }, 0x1C, 4, u"Local AppData", u"AppData\\Local", nullptr, 0x0, kKF_Profile },
+    { { 0xA520A1A4, 0x1780, 0x4FF6, { 0xBD, 0x18, 0x16, 0x73, 0x43, 0xC5, 0xAF, 0x16 } }, -1,   4, u"LocalAppDataLow", u"AppData\\LocalLow", nullptr, 0x2000, kKF_Profile },
+    { { 0x4C5C32FF, 0xBB9D, 0x43B0, { 0xB5, 0xB4, 0x2D, 0x72, 0xE5, 0x4E, 0xAA, 0xA4 } }, -1,   4, u"SavedGames", u"Saved Games", u"::{59031a47-3f72-44a7-89c5-5595fe6b30ee}\\{4C5C32FF-BB9D-43b0-B5B4-2D72E54EAAA4}", 0x1, kKF_Profile },
+    { { 0x62AB5D82, 0xFDC1, 0x4DC3, { 0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97 } }, 0x23, 2, u"Common AppData", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0x5E6C858F, 0x0E22, 0x4760, { 0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73 } }, 0x28, 2, u"Profile", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0x374DE290, 0x123F, 0x4565, { 0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B } }, -1,   4, u"Downloads", u"Downloads", nullptr, 0x1, kKF_Profile },
+    { { 0x905E63B6, 0xC1BF, 0x494E, { 0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A } }, 0x26, 2, u"ProgramFiles", nullptr, nullptr, 0x1, kKF_Null },
+    { { 0x7C5A40EF, 0xA0FB, 0x4BFC, { 0x87, 0x4A, 0xC0, 0xF2, 0xE0, 0xB9, 0xFA, 0x8E } }, 0x2A, 2, u"ProgramFilesX86", nullptr, nullptr, 0x1, kKF_Null },
+    { { 0x6D809377, 0x6AF0, 0x444B, { 0x89, 0x57, 0xA3, 0x77, 0x3F, 0x02, 0x20, 0x0E } }, -1,   2, u"ProgramFilesX64", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0xF7F1ED05, 0x9F6D, 0x47A2, { 0xAA, 0xAE, 0x29, 0xD3, 0x17, 0xC6, 0xF0, 0x66 } }, 0x2B, 2, u"ProgramFilesCommon", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0xDE974D24, 0xD9C6, 0x4D3E, { 0xBF, 0x91, 0xF4, 0x45, 0x51, 0x20, 0xB9, 0x17 } }, 0x2C, 2, u"ProgramFilesCommonX86", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0x6365D5A7, 0x0F0D, 0x45E5, { 0x87, 0xF6, 0x0D, 0xA5, 0x6B, 0x6A, 0x4F, 0x7D } }, -1,   2, u"ProgramFilesCommonX64", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0xF38BF404, 0x1D43, 0x42F2, { 0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23 } }, 0x24, 2, u"Windows", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0x1AC14E77, 0x02E7, 0x4E5D, { 0xB7, 0x44, 0x2E, 0xB1, 0xAE, 0x51, 0x98, 0xB7 } }, 0x25, 2, u"System", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0xD65231B0, 0xB2F1, 0x4857, { 0xA4, 0xCE, 0xA8, 0xE7, 0xC6, 0xEA, 0x7D, 0x27 } }, 0x29, 2, u"SystemX86", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0x33E28130, 0x4E1E, 0x4676, { 0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB } }, 0x27, 4, u"My Pictures", u"Pictures", u"::{59031a47-3f72-44a7-89c5-5595fe6b30ee}\\{33E28130-4E1E-4676-835A-98395C3BC3BB}", 0x1, kKF_Profile },
+    { { 0x4BD8D571, 0x6D19, 0x48D3, { 0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43 } }, 0x0D, 4, u"My Music", u"Music", u"::{59031a47-3f72-44a7-89c5-5595fe6b30ee}\\{4BD8D571-6D19-48D3-BE97-422220080E43}", 0x1, kKF_Profile },
+    { { 0x18989B1D, 0x99B5, 0x455B, { 0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC } }, 0x0E, 4, u"My Video", u"Videos", u"::{59031a47-3f72-44a7-89c5-5595fe6b30ee}\\{18989B1D-99B5-455B-841C-AB7C74E4DDFC}", 0x1, kKF_Profile },
+    { { 0xFD228CB7, 0xAE11, 0x4AE3, { 0x86, 0x4C, 0x16, 0xF3, 0x91, 0x0A, 0xB8, 0xFE } }, 0x14, 2, u"Fonts", nullptr, nullptr, 0x0, kKF_Null },
+    { { 0xA77F5D77, 0x2E2B, 0x44C3, { 0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51 } }, 0x02, 4, u"Programs", u"Programs", nullptr, 0x1, kKF_StartMenu },
+    { { 0x0139D44E, 0x6AFE, 0x49F2, { 0x86, 0x90, 0x3D, 0xAF, 0xCA, 0xE6, 0xFF, 0xB8 } }, 0x17, 3, u"Common Programs", u"Programs", nullptr, 0x1, kKF_CommonStartMenu },
+    { { 0x625B53C3, 0xAB48, 0x4EC1, { 0xBA, 0x1F, 0xA1, 0xEF, 0x41, 0x46, 0xFC, 0x19 } }, 0x0B, 4, u"Start Menu", u"Microsoft\\Windows\\Start Menu", nullptr, 0x1, kKF_RoamingAppData },
+    { { 0xA4115719, 0xD62E, 0x491D, { 0xAA, 0x7C, 0xE7, 0x4B, 0x8B, 0xE3, 0xB0, 0x67 } }, 0x16, 3, u"Common Start Menu", u"Microsoft\\Windows\\Start Menu", nullptr, 0x1, kKF_ProgramData },
+    { { 0xB97D20BB, 0xF46A, 0x4C97, { 0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54 } }, 0x07, 4, u"Startup", u"StartUp", nullptr, 0x1, kKF_Programs },
+    { { 0x82A5EA35, 0xD9CD, 0x47C5, { 0x96, 0x29, 0xE1, 0x5D, 0x2F, 0x71, 0x4E, 0x6E } }, 0x18, 3, u"Common Startup", u"StartUp", nullptr, 0x1, kKF_CommonPrograms },
+    { { 0xC4AA340D, 0xF20F, 0x4863, { 0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25 } }, 0x19, 3, u"Common Desktop", u"Desktop", nullptr, 0x3, kKF_Public },
+    { { 0xED4824AF, 0xDCE4, 0x45A8, { 0x81, 0xE2, 0xFC, 0x79, 0x65, 0x08, 0x36, 0x34 } }, 0x2E, 3, u"Common Documents", u"Documents", nullptr, 0x1, kKF_Public },
+    { { 0xDFDF76A2, 0xC82A, 0x4D63, { 0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85 } }, -1,   2, u"Public", nullptr, nullptr, 0x1, kKF_Null },
+    { { 0x0762D272, 0xC50A, 0x4BB0, { 0xA3, 0x82, 0x69, 0x7D, 0xCD, 0x72, 0x9B, 0x80 } }, -1,   2, u"UserProfiles", nullptr, nullptr, 0x1, kKF_Null },
+    { { 0x5CD7AEE2, 0x2219, 0x4A67, { 0xB8, 0x5D, 0x6C, 0x9C, 0xE1, 0x56, 0x60, 0xCB } }, -1,   4, u"UserProgramFiles", u"Programs", nullptr, 0x0, kKF_LocalAppData },
+    { { 0xBCBD3057, 0xCA5C, 0x4622, { 0xB4, 0x2D, 0xBC, 0x56, 0xDB, 0x0A, 0xE5, 0x16 } }, -1,   4, u"UserProgramFilesCommon", u"Common", nullptr, 0x0, kKF_UserProgramFiles },
 };
+
+struct CustomKnownFolderEntry {
+    int32_t category = 4;
+    std::u16string name;
+    std::u16string desc;
+    GUID fid_parent = {};
+    std::u16string rel_path;
+    std::u16string parsing_name;
+    DWORD attrs = 0;
+    std::u16string current_path;   /* explicit path set via SetPath / Redirect */
+    std::u16string verified_parent;/* cached parent path when child dir was verified to exist */
+    std::u16string verified_path;  /* cached resolved path for child */
+};
+
+static pthread_mutex_t g_kf_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::map<GuidKey, CustomKnownFolderEntry> g_custom_kfs;
+
+static bool guid_is_zero(const GUID &g)
+{
+    static const GUID z = {};
+    return memcmp(&g, &z, sizeof(GUID)) == 0;
+}
+
+static bool kf_dir_exists(const std::u16string &p)
+{
+    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    if (!gfa || p.empty()) return false;
+    DWORD a = gfa((const WCHAR *)p.c_str());
+    return a != 0xFFFFFFFFu && (a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0;
+}
+
+static void kf_ensure_dir(const std::u16string &p)
+{
+    auto cdw = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+    if (!cdw || p.empty()) return;
+    for (size_t i = 3; i < p.size(); i++) {
+        if (p[i] == u'\\' || p[i] == u'/') {
+            std::u16string sub = p.substr(0, i);
+            cdw((const WCHAR *)sub.c_str(), nullptr);
+        }
+    }
+    cdw((const WCHAR *)p.c_str(), nullptr);
+}
+
+static std::u16string kf_norm_path(std::u16string s)
+{
+    for (char16_t &c : s) if (c == u'/') c = u'\\';
+    while (s.size() > 3 && s.back() == u'\\') s.pop_back();
+    return to_lower_u16(s);
+}
+
+static bool kf_path_is_subpath(const std::u16string &child, const std::u16string &parent)
+{
+    std::u16string c = kf_norm_path(child), p = kf_norm_path(parent);
+    if (c.empty() || p.empty()) return false;
+    if (c == p) return true;
+    if (p.back() == u'\\') return c.size() > p.size() && c.compare(0, p.size(), p) == 0;
+    return c.size() > p.size() && c.compare(0, p.size(), p) == 0 && c[p.size()] == u'\\';
+}
+
+static bool kf_copy_tree(const std::u16string &src, const std::u16string &dst, int depth = 0)
+{
+    if (depth > 64 || src.empty() || dst.empty()) return false;
+    if (tt_host_protected((const WCHAR *)src.c_str()) || tt_host_protected((const WCHAR *)dst.c_str())) return false;
+    if (kf_path_is_subpath(dst, src)) return false;
+    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    DWORD sa = gfa ? gfa((const WCHAR *)src.c_str()) : 0xFFFFFFFFu;
+    if (sa == 0xFFFFFFFFu || !(sa & 0x10u) || (sa & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) return false;
+    auto fff = lookup_api<HANDLE (WINAPI *)(const WCHAR *, void *)>("kernel32", "FindFirstFileW");
+    auto fnf = lookup_api<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "FindNextFileW");
+    auto fc  = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
+    auto cfw = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
+    auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+    kf_ensure_dir(dst);
+    if (!kf_dir_exists(dst)) return false;
+    if (!fff || !fnf || !fc) return false;
+    struct FindDataW_ {
+        DWORD attrs; DWORD ft[6]; DWORD sz_hi, sz_lo, r0, r1; WCHAR name[260]; WCHAR alt[14];
+    } fd = {};
+    std::u16string pat = src + u"\\*";
+    HANDLE h = fff((const WCHAR *)pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return gle && gle() == 2u /* ERROR_FILE_NOT_FOUND */;
+    bool ok = true;
+    do {
+        std::u16string nm((const char16_t *)fd.name);
+        if (nm == u"." || nm == u"..") continue;
+        if (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) { ok = false; continue; }
+        std::u16string sp = src + u"\\" + nm;
+        std::u16string dp = dst + u"\\" + nm;
+        if (fd.attrs & 0x10u) {
+            if (!kf_copy_tree(sp, dp, depth + 1)) ok = false;
+        } else {
+            if (!cfw || !cfw((const WCHAR *)sp.c_str(), (const WCHAR *)dp.c_str(), FALSE)) ok = false;
+        }
+    } while (fnf(h, &fd));
+    fc(h);
+    return ok;
+}
+
+static void kf_delete_tree(const std::u16string &dir)
+{
+    if (dir.empty() || tt_host_protected((const WCHAR *)dir.c_str())) return;
+    auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    DWORD a = gfa ? gfa((const WCHAR *)dir.c_str()) : 0xFFFFFFFFu;
+    if (a == 0xFFFFFFFFu || (a & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) return;
+#if defined(__i386__)
+#pragma pack(push, 1)
+#endif
+    struct ShfoW_ {
+        HWND hwnd;
+        UINT wFunc;
+        const WCHAR *pFrom;
+        const WCHAR *pTo;
+        WORD fFlags;
+        BOOL fAnyOperationsAborted;
+        void *hNameMappings;
+        const WCHAR *lpszProgressTitle;
+    };
+#if defined(__i386__)
+#pragma pack(pop)
+#endif
+    auto fn_shfo = lookup_api<int (WINAPI *)(ShfoW_ *)>("shell32", "SHFileOperationW");
+    if (!fn_shfo) return;
+    std::u16string from = dir;
+    from.push_back(0);
+    from.push_back(0);
+    ShfoW_ op = {};
+    op.wFunc = 3u /* FO_DELETE */;
+    op.pFrom = (const WCHAR *)from.c_str();
+    op.fFlags = 0x0004u | 0x0010u | 0x0400u /* FOF_SILENT|FOF_NOCONFIRMATION|FOF_NOERRORUI */;
+    fn_shfo(&op);
+}
+
+static HRESULT kf_resolve_path_locked(const GUID &id, DWORD flags, std::u16string &out, int depth = 0)
+{
+    if (depth > 8) return HRESULT_ERROR_FILE_NOT_FOUND_;
+    auto it = g_custom_kfs.find(GuidKey{ id });
+    if (it == g_custom_kfs.end()) {
+        /* Try builtin via SHGetKnownFolderPath (unlock around external call) */
+        pthread_mutex_unlock(&g_kf_mu);
+        auto fn = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
+        WCHAR *p = nullptr;
+        HRESULT hr = fn ? fn(&id, flags, nullptr, &p) : E_FAIL;
+        if (hr >= 0 && p) { out = (const char16_t *)p; tt_heap_free(p); }
+        pthread_mutex_lock(&g_kf_mu);
+        return hr;
+    }
+    if (!it->second.current_path.empty()) {
+        out = it->second.current_path;
+        if (flags & 0x8000u /* KF_FLAG_CREATE */) kf_ensure_dir(out);
+        return S_OK;
+    }
+    if (!guid_is_zero(it->second.fid_parent)) {
+        GUID fid_parent = it->second.fid_parent;
+        std::u16string rel_path = it->second.rel_path;
+        std::u16string parent;
+        HRESULT phr = kf_resolve_path_locked(fid_parent, flags & ~0x8000u, parent, depth + 1);
+        if (phr < 0 || parent.empty()) return phr < 0 ? phr : HRESULT_ERROR_FILE_NOT_FOUND_;
+        /* Re-lookup after recursive call that may have unlocked g_kf_mu */
+        it = g_custom_kfs.find(GuidKey{ id });
+        if (it == g_custom_kfs.end()) return HRESULT_ERROR_FILE_NOT_FOUND_;
+        CustomKnownFolderEntry &e = it->second;
+        std::u16string combined = parent;
+        if (!rel_path.empty()) {
+            if (!combined.empty() && combined.back() != u'\\' && combined.back() != u'/') combined.push_back(u'\\');
+            combined += rel_path;
+        }
+        if (flags & 0x8000u /* KF_FLAG_CREATE */) {
+            kf_ensure_dir(combined);
+            e.verified_parent = parent;
+            e.verified_path = combined;
+            out = combined;
+            return S_OK;
+        }
+        /* Windows caches verified child path per parent location; if parent moved and child doesn't exist, fail with ERROR_FILE_NOT_FOUND */
+        if (!e.verified_path.empty() && e.verified_parent == parent) {
+            out = e.verified_path;
+            return S_OK;
+        }
+        if (!(flags & 0x4000u /* KF_FLAG_DONT_VERIFY */) && !kf_dir_exists(combined))
+            return HRESULT_ERROR_FILE_NOT_FOUND_;
+        e.verified_parent = parent;
+        e.verified_path = combined;
+        out = combined;
+        return S_OK;
+    }
+    if (!it->second.rel_path.empty()) {
+        out = it->second.rel_path;
+        if (flags & 0x8000u) kf_ensure_dir(out);
+        return S_OK;
+    }
+    return HRESULT_ERROR_FILE_NOT_FOUND_;
+}
+
+static void kf_invalidate_children_locked(const GUID &parent_id)
+{
+    for (auto &kv : g_custom_kfs) {
+        if (kv.second.fid_parent == parent_id) {
+            kv.second.verified_parent.clear();
+            kv.second.verified_path.clear();
+        }
+    }
+}
+
+extern "C" bool tt_custom_kf_get_path(const GUID *id, DWORD flags, WCHAR **out, HRESULT *out_hr)
+{
+    if (!id || !out || !out_hr) return false;
+    pthread_mutex_lock(&g_kf_mu);
+    auto it = g_custom_kfs.find(GuidKey{ *id });
+    if (it == g_custom_kfs.end()) { pthread_mutex_unlock(&g_kf_mu); return false; }
+    std::u16string path;
+    HRESULT hr = kf_resolve_path_locked(*id, flags, path);
+    pthread_mutex_unlock(&g_kf_mu);
+    if (hr < 0) { *out = nullptr; *out_hr = hr; return true; }
+    *out = co_alloc_wstr(path);
+    *out_hr = *out ? S_OK : E_OUTOFMEMORY;
+    return true;
+}
+
+extern "C" bool tt_custom_kf_set_path(const GUID *id, DWORD, const WCHAR *pszPath, HRESULT *out_hr)
+{
+    if (!id || !out_hr) return false;
+    std::u16string s;
+    if (!probe_wstr_strict(pszPath, s) || s.empty()) { *out_hr = E_INVALIDARG; return true; }
+    pthread_mutex_lock(&g_kf_mu);
+    auto it = g_custom_kfs.find(GuidKey{ *id });
+    if (it == g_custom_kfs.end()) { pthread_mutex_unlock(&g_kf_mu); return false; }
+    if (it->second.category == 1 || it->second.category == 2) {
+        pthread_mutex_unlock(&g_kf_mu);
+        *out_hr = E_INVALIDARG;
+        return true;
+    }
+    it->second.current_path = std::move(s);
+    kf_invalidate_children_locked(*id);
+    pthread_mutex_unlock(&g_kf_mu);
+    *out_hr = S_OK;
+    return true;
+}
 
 class KnownFolderImpl final : public IKnownFolder_ {
     LONG refs_ = 1;
-    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     GUID id_;
     int32_t category_;
     std::u16string name_;
-    std::u16string custom_path_;
-    ~KnownFolderImpl() { pthread_mutex_destroy(&mu_); }
+    std::u16string rel_path_;
+    std::u16string parsing_name_;
+    DWORD attrs_;
+    GUID parent_;
+    bool is_custom_;
+    ~KnownFolderImpl() = default;
 public:
-    KnownFolderImpl(const GUID &id, int32_t cat, std::u16string nm, std::u16string custom = {})
-        : id_(id), category_(cat), name_(std::move(nm)), custom_path_(std::move(custom)) {}
+    KnownFolderImpl(const GUID &id, int32_t cat, std::u16string nm, std::u16string rel = {},
+                    std::u16string parsing = {}, DWORD attrs = 0, const GUID &parent = {}, bool is_custom = false)
+        : id_(id), category_(cat), name_(std::move(nm)), rel_path_(std::move(rel)),
+          parsing_name_(std::move(parsing)), attrs_(attrs), parent_(parent), is_custom_(is_custom) {}
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -8142,22 +9361,26 @@ public:
     HRESULT WINAPI GetPath(DWORD dwFlags, WCHAR **ppszPath) override
     {
         if (!probe_out_ptr((void **)ppszPath)) return E_POINTER;
-        pthread_mutex_lock(&mu_);
-        std::u16string cp = custom_path_;
-        pthread_mutex_unlock(&mu_);
-        if (!cp.empty()) {
-            *ppszPath = co_alloc_wstr(cp);
-            return *ppszPath ? S_OK : E_OUTOFMEMORY;
+        *ppszPath = nullptr;
+        if (is_custom_) {
+            HRESULT hr = HRESULT_ERROR_FILE_NOT_FOUND_;
+            tt_custom_kf_get_path(&id_, dwFlags, ppszPath, &hr);
+            return hr;
         }
         auto fn = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
         if (!fn) return E_FAIL;
         return fn(&id_, dwFlags, nullptr, ppszPath);
     }
-    HRESULT WINAPI SetPath(DWORD, const WCHAR *pszPath) override
+    HRESULT WINAPI SetPath(DWORD dwFlags, const WCHAR *pszPath) override
     {
+        if (category_ == 1 || category_ == 2) return E_INVALIDARG;
         std::u16string s;
         if (!probe_wstr_strict(pszPath, s) || s.empty()) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); custom_path_ = std::move(s); pthread_mutex_unlock(&mu_);
+        if (is_custom_) {
+            HRESULT hr = E_FAIL;
+            tt_custom_kf_set_path(&id_, dwFlags, pszPath, &hr);
+            return hr;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetShellItem(DWORD dwFlags, const GUID &riid, void **ppv) override
@@ -8188,7 +9411,7 @@ public:
     HRESULT WINAPI GetRedirectionCapabilities(DWORD *pCaps) override
     {
         if (!probe_write(pCaps)) return E_POINTER;
-        *pCaps = 0x1u; /* KF_REDIRECTION_CAPABILITIES_ALLOW_ALL */
+        *pCaps = (category_ == 3 || category_ == 4) ? 0x1u /* KF_REDIRECTION_CAPABILITIES_ALLOW_ALL */ : 0u;
         return S_OK;
     }
     HRESULT WINAPI GetFolderDefinition(KNOWNFOLDER_DEFINITION_ *pKFD) override
@@ -8202,21 +9425,35 @@ public:
         pKFD->category = category_;
         pKFD->pszName = nm;
         pKFD->pszDescription = desc;
-        pKFD->dwAttributes = 0x10u; /* FILE_ATTRIBUTE_DIRECTORY */
+        if (!rel_path_.empty()) pKFD->pszRelativePath = co_alloc_wstr(rel_path_);
+        if (!parsing_name_.empty()) pKFD->pszParsingName = co_alloc_wstr(parsing_name_);
+        pKFD->dwAttributes = attrs_;
+        pKFD->fidParent = parent_;
+        if (is_custom_) {
+            pthread_mutex_lock(&g_kf_mu);
+            auto it = g_custom_kfs.find(GuidKey{ id_ });
+            if (it != g_custom_kfs.end()) pKFD->fidParent = it->second.fid_parent;
+            pthread_mutex_unlock(&g_kf_mu);
+        }
         return S_OK;
     }
 };
 
 class KnownFolderManagerImpl final : public IKnownFolderManager_ {
-    struct CustomFolder {
-        int32_t category;
-        std::u16string name;
-        std::u16string rel_path;
-    };
     LONG refs_ = 1;
-    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::map<GuidKey, CustomFolder> custom_;
-    ~KnownFolderManagerImpl() { pthread_mutex_destroy(&mu_); }
+    ~KnownFolderManagerImpl() = default;
+    static KnownFolderImpl *make_builtin(const KnownFolderDesc &kf)
+    {
+        return new (std::nothrow) KnownFolderImpl(
+            kf.id, kf.category, kf.name,
+            kf.rel_path ? std::u16string(kf.rel_path) : std::u16string(),
+            kf.parsing_name ? std::u16string(kf.parsing_name) : std::u16string(),
+            kf.attrs, kf.parent, false);
+    }
+    static KnownFolderImpl *make_custom(const GUID &id, const CustomKnownFolderEntry &cf)
+    {
+        return new (std::nothrow) KnownFolderImpl(id, cf.category, cf.name, cf.rel_path, cf.parsing_name, cf.attrs, cf.fid_parent, true);
+    }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -8235,6 +9472,7 @@ public:
     {
         if (!probe_write(pfid)) return E_POINTER;
         int32_t base = nCsidl & 0x00FF;
+        if (base == 0x10) base = 0x00; /* CSIDL_DESKTOPDIRECTORY -> FOLDERID_Desktop */
         for (const auto &kf : kKnownFolders) {
             if (kf.csidl >= 0 && kf.csidl == base) {
                 *pfid = kf.id;
@@ -8263,9 +9501,9 @@ public:
         std::vector<GUID> ids;
         ids.reserve(sizeof(kKnownFolders) / sizeof(kKnownFolders[0]));
         for (const auto &kf : kKnownFolders) ids.push_back(kf.id);
-        pthread_mutex_lock(&mu_);
-        for (const auto &kv : custom_) ids.push_back(kv.first.g);
-        pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&g_kf_mu);
+        for (const auto &kv : g_custom_kfs) ids.push_back(kv.first.g);
+        pthread_mutex_unlock(&g_kf_mu);
         size_t bytes = 0;
         if (!tt::checked_mul(ids.size(), sizeof(GUID), &bytes)) return E_OUTOFMEMORY;
         GUID *arr = (GUID *)tt_heap_alloc(bytes ? bytes : sizeof(GUID), false);
@@ -8282,23 +9520,23 @@ public:
         if (!probe_guid_ref(rfid, &id)) return E_INVALIDARG;
         for (const auto &kf : kKnownFolders) {
             if (kf.id == id) {
-                auto *obj = new (std::nothrow) KnownFolderImpl(kf.id, kf.category, kf.name);
+                auto *obj = make_builtin(kf);
                 if (!obj) return E_OUTOFMEMORY;
                 *ppkf = obj;
                 return S_OK;
             }
         }
-        pthread_mutex_lock(&mu_);
-        auto it = custom_.find(GuidKey{ id });
-        if (it != custom_.end()) {
+        pthread_mutex_lock(&g_kf_mu);
+        auto it = g_custom_kfs.find(GuidKey{ id });
+        if (it != g_custom_kfs.end()) {
             auto cf = it->second;
-            pthread_mutex_unlock(&mu_);
-            auto *obj = new (std::nothrow) KnownFolderImpl(id, cf.category, cf.name, cf.rel_path);
+            pthread_mutex_unlock(&g_kf_mu);
+            auto *obj = make_custom(id, cf);
             if (!obj) return E_OUTOFMEMORY;
             *ppkf = obj;
             return S_OK;
         }
-        pthread_mutex_unlock(&mu_);
+        pthread_mutex_unlock(&g_kf_mu);
         return HRESULT_ERROR_FILE_NOT_FOUND_;
     }
     HRESULT WINAPI GetFolderByName(const WCHAR *pszCanonicalName, IKnownFolder_ **ppkf) override
@@ -8309,46 +9547,56 @@ public:
         std::u16string low = to_lower_u16(nm);
         for (const auto &kf : kKnownFolders) {
             if (to_lower_u16(kf.name) == low || (low == u"documents" && kf.csidl == 0x05)) {
-                auto *obj = new (std::nothrow) KnownFolderImpl(kf.id, kf.category, kf.name);
+                auto *obj = make_builtin(kf);
                 if (!obj) return E_OUTOFMEMORY;
                 *ppkf = obj;
                 return S_OK;
             }
         }
-        pthread_mutex_lock(&mu_);
-        for (const auto &kv : custom_) {
+        pthread_mutex_lock(&g_kf_mu);
+        for (const auto &kv : g_custom_kfs) {
             if (to_lower_u16(kv.second.name) == low) {
                 GUID id = kv.first.g;
                 auto cf = kv.second;
-                pthread_mutex_unlock(&mu_);
-                auto *obj = new (std::nothrow) KnownFolderImpl(id, cf.category, cf.name, cf.rel_path);
+                pthread_mutex_unlock(&g_kf_mu);
+                auto *obj = make_custom(id, cf);
                 if (!obj) return E_OUTOFMEMORY;
                 *ppkf = obj;
                 return S_OK;
             }
         }
-        pthread_mutex_unlock(&mu_);
+        pthread_mutex_unlock(&g_kf_mu);
         return HRESULT_ERROR_FILE_NOT_FOUND_;
     }
     HRESULT WINAPI RegisterFolder(const GUID &rfid, const KNOWNFOLDER_DEFINITION_ *pKFD) override
     {
         GUID id;
         if (!probe_guid_ref(rfid, &id) || !probe_read(pKFD)) return E_INVALIDARG;
-        std::u16string nm, rp;
+        std::u16string nm, desc, rp, pn;
         if (!probe_wstr_strict(pKFD->pszName, nm) || nm.empty()) return E_INVALIDARG;
+        if (pKFD->pszDescription && !probe_wstr_strict(pKFD->pszDescription, desc)) return E_INVALIDARG;
         if (pKFD->pszRelativePath && !probe_wstr_strict(pKFD->pszRelativePath, rp)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        custom_[GuidKey{ id }] = { pKFD->category, std::move(nm), std::move(rp) };
-        pthread_mutex_unlock(&mu_);
+        if (pKFD->pszParsingName && !probe_wstr_strict(pKFD->pszParsingName, pn)) return E_INVALIDARG;
+        CustomKnownFolderEntry entry;
+        entry.category = pKFD->category;
+        entry.name = std::move(nm);
+        entry.desc = std::move(desc);
+        entry.fid_parent = pKFD->fidParent;
+        entry.rel_path = std::move(rp);
+        entry.parsing_name = std::move(pn);
+        entry.attrs = pKFD->dwAttributes;
+        pthread_mutex_lock(&g_kf_mu);
+        g_custom_kfs[GuidKey{ id }] = std::move(entry);
+        pthread_mutex_unlock(&g_kf_mu);
         return S_OK;
     }
     HRESULT WINAPI UnregisterFolder(const GUID &rfid) override
     {
         GUID id;
         if (!probe_guid_ref(rfid, &id)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        size_t n = custom_.erase(GuidKey{ id });
-        pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&g_kf_mu);
+        size_t n = g_custom_kfs.erase(GuidKey{ id });
+        pthread_mutex_unlock(&g_kf_mu);
         return n ? S_OK : HRESULT_ERROR_FILE_NOT_FOUND_;
     }
     static std::u16string normalize_kf_path(std::u16string s)
@@ -8370,9 +9618,9 @@ public:
 
         bool has_best = false;
         size_t best_len = 0;
-        GUID best_id = {};
-        int32_t best_cat = 0;
-        std::u16string best_name, best_custom;
+        const KnownFolderDesc *best_builtin = nullptr;
+        GUID best_custom_id = {};
+        CustomKnownFolderEntry best_custom;
 
         if (fn) {
             for (const auto &kf : kKnownFolders) {
@@ -8382,7 +9630,7 @@ public:
                     tt_heap_free(p);
                     std::u16string lkp = normalize_kf_path(std::move(kp));
                     if (lkp == ltarget) {
-                        auto *obj = new (std::nothrow) KnownFolderImpl(kf.id, kf.category, kf.name);
+                        auto *obj = make_builtin(kf);
                         if (!obj) return E_OUTOFMEMORY;
                         *ppkf = obj;
                         return S_OK;
@@ -8391,22 +9639,28 @@ public:
                         ltarget.compare(0, lkp.size(), lkp) == 0 && ltarget[lkp.size()] == u'\\') {
                         if (lkp.size() > best_len) {
                             has_best = true; best_len = lkp.size();
-                            best_id = kf.id; best_cat = kf.category; best_name = kf.name; best_custom.clear();
+                            best_builtin = &kf;
                         }
                     }
                 }
             }
         }
 
-        std::vector<std::pair<GUID, CustomFolder>> custom_snap;
-        pthread_mutex_lock(&mu_);
-        for (const auto &kv : custom_) custom_snap.push_back({ kv.first.g, kv.second });
-        pthread_mutex_unlock(&mu_);
+        std::vector<std::pair<GUID, CustomKnownFolderEntry>> custom_entries;
+        std::vector<std::pair<GUID, std::pair<CustomKnownFolderEntry, std::u16string>>> custom_snap;
+        pthread_mutex_lock(&g_kf_mu);
+        custom_entries.reserve(g_custom_kfs.size());
+        for (const auto &kv : g_custom_kfs) custom_entries.push_back({ kv.first.g, kv.second });
+        for (const auto &ce : custom_entries) {
+            std::u16string resolved;
+            if (kf_resolve_path_locked(ce.first, 0x4000u /* KF_FLAG_DONT_VERIFY */, resolved) >= 0 && !resolved.empty())
+                custom_snap.push_back({ ce.first, { ce.second, resolved } });
+        }
+        pthread_mutex_unlock(&g_kf_mu);
         for (const auto &kv : custom_snap) {
-            if (kv.second.rel_path.empty()) continue;
-            std::u16string lkp = normalize_kf_path(kv.second.rel_path);
+            std::u16string lkp = normalize_kf_path(kv.second.second);
             if (lkp == ltarget) {
-                auto *obj = new (std::nothrow) KnownFolderImpl(kv.first, kv.second.category, kv.second.name, kv.second.rel_path);
+                auto *obj = make_custom(kv.first, kv.second.first);
                 if (!obj) return E_OUTOFMEMORY;
                 *ppkf = obj;
                 return S_OK;
@@ -8415,14 +9669,15 @@ public:
                 ltarget.compare(0, lkp.size(), lkp) == 0 && ltarget[lkp.size()] == u'\\') {
                 if (lkp.size() > best_len) {
                     has_best = true; best_len = lkp.size();
-                    best_id = kv.first; best_cat = kv.second.category;
-                    best_name = kv.second.name; best_custom = kv.second.rel_path;
+                    best_builtin = nullptr;
+                    best_custom_id = kv.first;
+                    best_custom = kv.second.first;
                 }
             }
         }
 
         if (has_best) {
-            auto *obj = new (std::nothrow) KnownFolderImpl(best_id, best_cat, best_name, best_custom);
+            auto *obj = best_builtin ? make_builtin(*best_builtin) : make_custom(best_custom_id, best_custom);
             if (!obj) return E_OUTOFMEMORY;
             *ppkf = obj;
             return S_OK;
@@ -8438,12 +9693,46 @@ public:
         if (fn && fn(pidl, buf) && buf[0]) return FindFolderFromPath(buf, 0, ppkf);
         return HRESULT_ERROR_FILE_NOT_FOUND_;
     }
-    HRESULT WINAPI Redirect(const GUID &rfid, HWND, DWORD, const WCHAR *, UINT, const GUID *, WCHAR **ppszError) override
+    HRESULT WINAPI Redirect(const GUID &rfid, HWND, DWORD flags, const WCHAR *pszTargetPath, UINT, const GUID *, WCHAR **ppszError) override
     {
-        if (ppszError && !probe_out_ptr((void **)ppszError)) return E_POINTER;
+        if (ppszError) {
+            if (!probe_out_ptr((void **)ppszError)) return E_POINTER;
+            *ppszError = nullptr;
+        }
         GUID id;
         if (!probe_guid_ref(rfid, &id)) return E_INVALIDARG;
-        return E_NOTIMPL;
+        std::u16string target;
+        if (!probe_wstr_strict(pszTargetPath, target) || target.empty()) return E_INVALIDARG;
+
+        pthread_mutex_lock(&g_kf_mu);
+        auto it = g_custom_kfs.find(GuidKey{ id });
+        if (it == g_custom_kfs.end()) {
+            pthread_mutex_unlock(&g_kf_mu);
+            return HRESULT_ERROR_FILE_NOT_FOUND_;
+        }
+        if (it->second.category == 1 || it->second.category == 2) {
+            pthread_mutex_unlock(&g_kf_mu);
+            return E_INVALIDARG;
+        }
+        std::u16string old_path;
+        kf_resolve_path_locked(id, 0x4000u /* KF_FLAG_DONT_VERIFY */, old_path);
+        pthread_mutex_unlock(&g_kf_mu);
+
+        if ((flags & 0x200u /* KF_REDIRECT_COPY_CONTENTS */) && !old_path.empty() &&
+            normalize_kf_path(old_path) != normalize_kf_path(target)) {
+            if (kf_dir_exists(old_path)) {
+                if (kf_copy_tree(old_path, target) && (flags & 0x400u /* KF_REDIRECT_DEL_SOURCE_CONTENTS */))
+                    kf_delete_tree(old_path);
+            }
+        }
+        pthread_mutex_lock(&g_kf_mu);
+        it = g_custom_kfs.find(GuidKey{ id });
+        if (it != g_custom_kfs.end()) {
+            it->second.current_path = target;
+            kf_invalidate_children_locked(id);
+        }
+        pthread_mutex_unlock(&g_kf_mu);
+        return S_OK;
     }
 };
 
@@ -9834,9 +11123,31 @@ struct IShellFolder_ : tt::IUnknown {
     virtual HRESULT WINAPI GetDisplayNameOf(const void *pidl, DWORD uFlags, void *pName) = 0;
     virtual HRESULT WINAPI SetNameOf(HWND hwnd, const void *pidl, const WCHAR *pszName, DWORD uFlags, void **ppidlOut) = 0;
 };
+struct IShellFolder2_vsf : IShellFolder_ {
+    virtual HRESULT WINAPI GetDefaultSearchGUID(GUID *pguid) = 0;
+    virtual HRESULT WINAPI EnumSearches(void **ppenum) = 0;
+    virtual HRESULT WINAPI GetDefaultColumn(DWORD dwRes, ULONG *pSort, ULONG *pDisplay) = 0;
+    virtual HRESULT WINAPI GetDefaultColumnState(UINT iColumn, DWORD *pcsFlags) = 0;
+    virtual HRESULT WINAPI GetDetailsEx(const void *pidl, const void *pscid, void *pv) = 0;
+    virtual HRESULT WINAPI GetDetailsOf(const void *pidl, UINT iColumn, void *psd) = 0;
+    virtual HRESULT WINAPI MapColumnToSCID(UINT iColumn, void *pscid) = 0;
+};
+struct IPersistFolder3_vsf : IPersistFolder2_ {
+    virtual HRESULT WINAPI InitializeEx(void *pbc, const void *pidlRoot, const void *ppfti) = 0;
+    virtual HRESULT WINAPI GetFolderTargetInfo(void *ppfti) = 0;
+};
+struct IPropertyBag_vsf : tt::IUnknown {
+    virtual HRESULT WINAPI Read(const WCHAR *pszPropName, VARIANT *pVar, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Write(const WCHAR *pszPropName, VARIANT *pVar) = 0;
+};
+struct IPersistPropertyBag_vsf : IPersist_ {
+    virtual HRESULT WINAPI InitNew() = 0;
+    virtual HRESULT WINAPI Load(IPropertyBag_vsf *pPropBag, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Save(IPropertyBag_vsf *pPropBag, BOOL fClearDirty, BOOL fSaveAllProperties) = 0;
+};
 
-class VirtualShellFolderImpl final : public IShellFolder_ {
-    struct PersistTearOff final : public IPersistFolder2_ {
+class VirtualShellFolderImpl final : public IShellFolder2_vsf {
+    struct PersistTearOff final : public IPersistFolder3_vsf {
         VirtualShellFolderImpl *owner_;
         explicit PersistTearOff(VirtualShellFolderImpl *o) : owner_(o) {}
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
@@ -9865,6 +11176,7 @@ class VirtualShellFolderImpl final : public IShellFolder_ {
         HRESULT WINAPI GetCurFolder(void **ppidl) override
         {
             if (!probe_out_ptr(ppidl)) return E_POINTER;
+            *ppidl = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             void *p = owner_->pidl_;
             auto fn_clone = lookup_api<void *(WINAPI *)(const void *)>("shell32", "ILClone");
@@ -9874,18 +11186,84 @@ class VirtualShellFolderImpl final : public IShellFolder_ {
             *ppidl = cloned;
             return S_OK;
         }
+        HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *) override { return Initialize(pidlRoot); }
+        HRESULT WINAPI GetFolderTargetInfo(void *) override { return E_NOTIMPL; }
+    };
+    struct PropBagTearOff final : public IPersistPropertyBag_vsf {
+        VirtualShellFolderImpl *owner_;
+        explicit PropBagTearOff(VirtualShellFolderImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = owner_->clsid_; return S_OK; }
+        HRESULT WINAPI InitNew() override { return S_OK; }
+        HRESULT WINAPI Load(IPropertyBag_vsf *pPropBag, void *pErrorLog) override
+        {
+            if (!pPropBag) return E_INVALIDARG;
+            VARIANT v{};
+            v.vt = 8 /* VT_BSTR */;
+            static const WCHAR kTarget[] = { 'T','a','r','g','e','t',0 };
+            HRESULT hr = pPropBag->Read(kTarget, &v, pErrorLog);
+            if (hr >= 0 && v.vt == 8 && v.bstrVal) {
+                std::u16string path;
+                if (probe_wstr_strict(v.bstrVal, path)) {
+                    IShellFolder_ *tsf = nullptr;
+                    auto sgdf = lookup_api<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
+                    auto ilf  = lookup_api<void (WINAPI *)(void *)>("shell32", "ILFree");
+                    IShellFolder_ *desk = nullptr;
+                    if (sgdf && sgdf((void **)&desk) == S_OK && desk) {
+                        void *pidl = nullptr;
+                        if (desk->ParseDisplayName(nullptr, nullptr, (WCHAR *)path.c_str(), nullptr, &pidl, nullptr) == S_OK && pidl) {
+                            desk->BindToObject(pidl, nullptr, IID_IShellFolder_, (void **)&tsf);
+                            if (ilf) ilf(pidl);
+                        }
+                        desk->Release();
+                    }
+                    ComBox *nb = tsf ? new (std::nothrow) ComBox(tsf) : nullptr;
+                    if (tsf && !nb) tsf->Release();
+                    pthread_mutex_lock(&owner_->mu_);
+                    owner_->target_path_ = std::move(path);
+                    ComBox *old = owner_->target_sf_box_;
+                    owner_->target_sf_box_ = nb;
+                    pthread_mutex_unlock(&owner_->mu_);
+                    if (old) old->unpin();
+                }
+                auto sfs = lookup_api<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
+                if (sfs) sfs(v.bstrVal);
+                return S_OK;
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI Save(IPropertyBag_vsf *, BOOL, BOOL) override { return S_OK; }
     };
 
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     PersistTearOff persist_;
+    PropBagTearOff propbag_;
     GUID clsid_;
     P2PersistStreamTearOff<VirtualShellFolderImpl> pstm_;
     P2PersistFileTearOff<VirtualShellFolderImpl> pfile_;
     void *pidl_ = nullptr;
+    std::u16string target_path_;
+    ComBox *target_sf_box_ = nullptr;
+
+    IShellFolder_ *get_target_sf()
+    {
+        pthread_mutex_lock(&mu_);
+        ComBox *b = target_sf_box_;
+        if (b) b->pin();
+        pthread_mutex_unlock(&mu_);
+        if (!b) return nullptr;
+        IShellFolder_ *sf = static_cast<IShellFolder_ *>(b->ptr);
+        if (sf) sf->AddRef();
+        b->unpin();
+        return sf;
+    }
 
     ~VirtualShellFolderImpl()
     {
+        if (target_sf_box_) target_sf_box_->unpin();
         if (pidl_) {
             auto fn_free = lookup_api<void (WINAPI *)(void *)>("shell32", "ILFree");
             if (fn_free) fn_free(pidl_);
@@ -9894,20 +11272,24 @@ class VirtualShellFolderImpl final : public IShellFolder_ {
     }
 
 public:
-    explicit VirtualShellFolderImpl(const GUID &c) : persist_(this), clsid_(c), pstm_(this, &clsid_), pfile_(this, &clsid_) {}
+    explicit VirtualShellFolderImpl(const GUID &c) : persist_(this), propbag_(this), clsid_(c), pstm_(this, &clsid_), pfile_(this, &clsid_) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IShellFolder_) {
-            AddRef(); *ppv = static_cast<IShellFolder_ *>(this); return S_OK;
+        static const GUID kIID_SF2 = { 0x93f2f68c, 0x1d1b, 0x11d3, { 0xa3, 0x0e, 0x00, 0xc0, 0x4f, 0x79, 0xab, 0xd1 } };
+        static const GUID kIID_PF3 = { 0xcef04fdf, 0xfe72, 0x11d2, { 0x87, 0xa5, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xcf } };
+        static const GUID kIID_PPB = { 0x37d84f60, 0x42cb, 0x11ce, { 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51 } };
+        if (id == IID_IUnknown || id == IID_IShellFolder_ || id == kIID_SF2) {
+            AddRef(); *ppv = static_cast<IShellFolder2_vsf *>(this); return S_OK;
         }
-        if (id == IID_IPersistFolder_ || id == IID_IPersistFolder2_ ||
+        if (id == IID_IPersistFolder_ || id == IID_IPersistFolder2_ || id == kIID_PF3 ||
             (id == IID_IPersist_ && !(clsid_ == CLSID_Printers_))) {
-            AddRef(); *ppv = static_cast<IPersistFolder2_ *>(&persist_); return S_OK;
+            AddRef(); *ppv = static_cast<IPersistFolder3_vsf *>(&persist_); return S_OK;
         }
         if (clsid_ == CLSID_FolderShortcut_) {
+            if (id == kIID_PPB)            { AddRef(); *ppv = static_cast<IPersistPropertyBag_vsf *>(&propbag_); return S_OK; }
             if (id == IID_IPersistStream_) { AddRef(); *ppv = static_cast<IPersistStream_ *>(&pstm_); return S_OK; }
             if (id == IID_IPersistFile_)   { AddRef(); *ppv = static_cast<IPersistFile_ *>(&pfile_); return S_OK; }
         }
@@ -9915,16 +11297,130 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI ParseDisplayName(HWND, void *, WCHAR *, ULONG *, void **ppidl, ULONG *) override { if (probe_out_ptr(ppidl)) return E_NOTIMPL; return E_POINTER; }
-    HRESULT WINAPI EnumObjects(HWND, DWORD, void **ppenum) override { if (probe_out_ptr(ppenum)) return S_FALSE; return E_POINTER; }
-    HRESULT WINAPI BindToObject(const void *, void *, const GUID &, void **ppv) override { if (probe_out_ptr(ppv)) return E_NOTIMPL; return E_POINTER; }
-    HRESULT WINAPI BindToStorage(const void *, void *, const GUID &, void **ppv) override { if (probe_out_ptr(ppv)) return E_NOTIMPL; return E_POINTER; }
-    HRESULT WINAPI CompareIDs(LPARAM, const void *a, const void *b) override { return (a == b) ? S_OK : (a < b ? (HRESULT)0x0000FFFFu : (HRESULT)1); }
-    HRESULT WINAPI CreateViewObject(HWND, const GUID &, void **ppv) override { if (probe_out_ptr(ppv)) return E_NOTIMPL; return E_POINTER; }
-    HRESULT WINAPI GetAttributesOf(UINT, const void **, ULONG *rgf) override { if (!probe_write(rgf)) return E_POINTER; *rgf = 0; return S_OK; }
-    HRESULT WINAPI GetUIObjectOf(HWND, UINT, const void **, const GUID &, UINT *, void **ppv) override { if (probe_out_ptr(ppv)) return E_NOTIMPL; return E_POINTER; }
-    HRESULT WINAPI GetDisplayNameOf(const void *, DWORD, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetNameOf(HWND, const void *, const WCHAR *, DWORD, void **ppidlOut) override { if (ppidlOut && !probe_out_ptr(ppidlOut)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI ParseDisplayName(HWND hwnd, void *pbc, WCHAR *name, ULONG *eaten, void **ppidl, ULONG *attrs) override
+    {
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->ParseDisplayName(hwnd, pbc, name, eaten, ppidl, attrs); tsf->Release(); return hr; }
+        if (probe_out_ptr(ppidl)) return E_NOTIMPL;
+        return E_POINTER;
+    }
+    HRESULT WINAPI EnumObjects(HWND hwnd, DWORD flags, void **ppenum) override
+    {
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->EnumObjects(hwnd, flags, ppenum); tsf->Release(); return hr; }
+        if (probe_out_ptr(ppenum)) return S_FALSE;
+        return E_POINTER;
+    }
+    HRESULT WINAPI BindToObject(const void *pidl, void *pbc, const GUID &riid, void **ppv) override
+    {
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->BindToObject(pidl, pbc, riid, ppv); tsf->Release(); return hr; }
+        if (probe_out_ptr(ppv)) return E_NOTIMPL;
+        return E_POINTER;
+    }
+    HRESULT WINAPI BindToStorage(const void *pidl, void *pbc, const GUID &riid, void **ppv) override
+    {
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->BindToStorage(pidl, pbc, riid, ppv); tsf->Release(); return hr; }
+        if (probe_out_ptr(ppv)) return E_NOTIMPL;
+        return E_POINTER;
+    }
+    HRESULT WINAPI CompareIDs(LPARAM l, const void *a, const void *b) override
+    {
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->CompareIDs(l, a, b); tsf->Release(); return hr; }
+        return (a == b) ? S_OK : (a < b ? (HRESULT)0x0000FFFFu : (HRESULT)1);
+    }
+    HRESULT WINAPI CreateViewObject(HWND hwnd, const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        *ppv = nullptr;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        static const GUID kIID_CM = { 0x000214e4, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (clsid_ == CLSID_MyDocuments_ && id == kIID_CM) {
+            auto sgdf = lookup_api<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
+            IShellFolder_ *desk = nullptr;
+            if (sgdf && sgdf((void **)&desk) == S_OK && desk) {
+                HRESULT hr = desk->CreateViewObject(hwnd, id, ppv);
+                desk->Release();
+                return hr;
+            }
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetAttributesOf(UINT n, const void **apidl, ULONG *rgf) override
+    {
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->GetAttributesOf(n, apidl, rgf); tsf->Release(); return hr; }
+        if (!probe_write(rgf)) return E_POINTER;
+        *rgf = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetUIObjectOf(HWND hwnd, UINT n, const void **apidl, const GUID &riid, UINT *res, void **ppv) override
+    {
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->GetUIObjectOf(hwnd, n, apidl, riid, res, ppv); tsf->Release(); return hr; }
+        if (probe_out_ptr(ppv)) return E_NOTIMPL;
+        return E_POINTER;
+    }
+    HRESULT WINAPI GetDisplayNameOf(const void *pidl, DWORD flags, void *pName) override
+    {
+        struct StrRetOut { UINT uType; WCHAR *pOleStr; };
+        if (!pidl && clsid_ == CLSID_FolderShortcut_ && pName && tt_mem_writable(pName, sizeof(StrRetOut))) {
+            pthread_mutex_lock(&mu_);
+            std::u16string tp = target_path_;
+            pthread_mutex_unlock(&mu_);
+            if (!tp.empty()) {
+                auto alloc = lookup_api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
+                WCHAR *buf = alloc ? (WCHAR *)alloc((tp.size() + 1) * sizeof(WCHAR)) : nullptr;
+                if (!buf) return E_OUTOFMEMORY;
+                memcpy(buf, tp.c_str(), (tp.size() + 1) * sizeof(WCHAR));
+                auto *sr = (StrRetOut *)pName;
+                sr->uType = 0 /* STRRET_WSTR */;
+                sr->pOleStr = buf;
+                return S_OK;
+            }
+        }
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->GetDisplayNameOf(pidl, flags, pName); tsf->Release(); return hr; }
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI SetNameOf(HWND hwnd, const void *pidl, const WCHAR *name, DWORD flags, void **ppidlOut) override
+    {
+        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->SetNameOf(hwnd, pidl, name, flags, ppidlOut); tsf->Release(); return hr; }
+        if (ppidlOut && !probe_out_ptr(ppidlOut)) return E_POINTER;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetDefaultSearchGUID(GUID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI EnumSearches(void **pp) override { if (probe_out_ptr(pp)) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *, ULONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDefaultColumnState(UINT iColumn, DWORD *pcsFlags) override
+    {
+        if (clsid_ == CLSID_Printers_) {
+            if (iColumn >= 6) return E_INVALIDARG;
+            if (!probe_write(pcsFlags)) return E_POINTER;
+            *pcsFlags = (iColumn == 1) ? 0x12u /* SHCOLSTATE_TYPE_INT|SHCOLSTATE_ONBYDEFAULT */
+                                       : 0x11u /* SHCOLSTATE_TYPE_STR|SHCOLSTATE_ONBYDEFAULT */;
+            return S_OK;
+        }
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetDetailsEx(const void *, const void *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDetailsOf(const void *, UINT iColumn, void *psd) override
+    {
+        if (clsid_ == CLSID_Printers_) {
+            if (iColumn >= 6) return E_NOTIMPL;
+            static const char16_t *const kCols[6] = { u"Name", u"Documents", u"Status", u"Comments", u"Location", u"Model" };
+            struct ShellDetailsOut { int fmt; int cxChar; UINT uType; union { WCHAR *pOleStr; UINT uOffset; char cStr[260]; }; };
+            if (!psd || !tt_mem_writable(psd, sizeof(ShellDetailsOut))) return E_INVALIDARG;
+            auto alloc = lookup_api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
+            size_t len = std::char_traits<char16_t>::length(kCols[iColumn]);
+            WCHAR *buf = alloc ? (WCHAR *)alloc((len + 1) * sizeof(WCHAR)) : nullptr;
+            if (!buf) return E_OUTOFMEMORY;
+            memcpy(buf, kCols[iColumn], (len + 1) * sizeof(WCHAR));
+            auto *d = (ShellDetailsOut *)psd;
+            d->fmt = 0; /* LVCFMT_LEFT */
+            d->cxChar = 20;
+            d->uType = 0; /* STRRET_WSTR */
+            d->pOleStr = buf;
+            return S_OK;
+        }
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI MapColumnToSCID(UINT, void *) override { return E_NOTIMPL; }
 };
 
 class GenericPersistObjectImpl final : public IPersist_ {

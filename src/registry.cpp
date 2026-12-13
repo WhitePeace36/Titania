@@ -2019,6 +2019,12 @@ void seed_defaults()
             }
     }
     walk(m, u"Software\\Classes\\CLSID", true);
+    for (const char16_t *sfp : { u"Software\\Classes\\CLSID\\{450D8FBA-AD25-11D0-98A8-0800361B1103}\\ShellFolder",
+                                 u"Software\\Classes\\Wow6432Node\\CLSID\\{450D8FBA-AD25-11D0-98A8-0800361B1103}\\ShellFolder" }) {
+        Key *mydoc = walk(m, sfp, true);
+        if (!has(mydoc, u"Attributes")) set_dword(mydoc, u"Attributes", 0xf080017du);
+        if (!has(mydoc, u"CallForAttributes")) set_dword(mydoc, u"CallForAttributes", 0x00000040u);
+    }
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage", true);
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", true);

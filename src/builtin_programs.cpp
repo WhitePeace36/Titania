@@ -61,6 +61,54 @@ extern int tt_regedit_main(void);     /* regedit.cpp: .reg import and export */
 extern int tt_reg_main(void);         /* reg_exe.cpp */
 extern int tt_cmd_main(void);         /* cmd_exe.cpp */
 
+static int tt_rundll32_main(void)
+{
+    auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
+    auto llw = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "LoadLibraryW");
+    auto gpa = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
+    auto fl  = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary");
+    if (!gcl || !llw || !gpa) return 0;
+    const WCHAR *p = gcl();
+    if (!p) return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p == '"') p++; }
+    else { while (*p && *p != ' ' && *p != '\t') p++; }
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return 0;
+    std::u16string dll;
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') dll.push_back(*p++);
+        if (*p == '"') p++;
+    } else {
+        while (*p && *p != ',' && *p != ' ' && *p != '\t') dll.push_back(*p++);
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == ',') { p++; while (*p == ' ' || *p == '\t') p++; }
+    std::string ep;
+    while (*p && *p != ' ' && *p != '\t') { ep.push_back(*p < 0x80 ? (char)*p : '?'); p++; }
+    while (*p == ' ' || *p == '\t') p++;
+    if (dll.empty() || ep.empty()) return 0;
+    HMODULE mod = llw((const WCHAR *)dll.c_str());
+    if (!mod) return 1;
+    std::string epW = ep + "W";
+    if (auto fn = (void (WINAPI *)(HWND, HINSTANCE, const WCHAR *, int))gpa(mod, epW.c_str())) {
+        fn(nullptr, (HINSTANCE)mod, p, 1 /* SW_SHOWNORMAL */);
+    } else {
+        std::string epA = ep + "A";
+        void *f = gpa(mod, epA.c_str());
+        if (!f) f = gpa(mod, ep.c_str());
+        if (f) {
+            char *args_a = tt_w2u(p, -1);
+            ((void (WINAPI *)(HWND, HINSTANCE, const char *, int))f)(nullptr, (HINSTANCE)mod, args_a ? args_a : "", 1);
+            free(args_a);
+        }
+    }
+    if (fl) fl(mod);
+    return 0;
+}
+static int tt_notepad_main(void) { return 0; }
+
 namespace {
 /* A stub carries no marker: it is recognised by its bytes (stub_of), which nothing but Titania writes: the headers
  * stub_pe makes, one .rsrc section with the three-level version resource tree, nothing else (no code). The name
@@ -152,7 +200,7 @@ struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "OpenWith", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
                              { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
-                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "winver", tt_winver_main } };
+                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };

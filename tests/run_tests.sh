@@ -2063,6 +2063,7 @@ run "wave_887 (Wave 887: Combined Wine Conformance Pass for oleaut32 — Win11 2
 run "wave_892 (Wave 892: combined comctl32 Wine conformance Win11 26100 pass)" "WAVE_892 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_892.exe
 run "wave_891 (Wave 891: gdi32 Wine conformance + Win11 26100 matrix OK->EXC zero-kill)" "WAVE_891 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_891.exe
 run "wave_893 (Wave 893: advapi32 Wine conformance Win11 26100 parity + advapi32 Matrix OK->EXC zero-kill)" "WAVE_893 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_893.exe
+run "wave_888 (Wave 888: Combined shell32 Wine conformance pass - Win11 26100 verified)" "WAVE_888 OK" env WAYLAND_DISPLAY=titania-none-$$ DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania wave_888.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

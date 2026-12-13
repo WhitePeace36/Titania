@@ -511,7 +511,21 @@ wstr last_name(const Loc &l, const void *pidl, DWORD shgdn)
     }
     case Item::Drive: return wstr(W(u"Local Disk (")) + it.name.substr(0, 2) + W(u")");
     case Item::Share: return it.name;
-    default: return it.name;
+    default:
+        if (l.kind == Ns::Fs && l.dir && !l.path.empty()) {
+            DWORD fa = file_attrs(l.path);
+            if (fa != NO_ATTRS && (fa & (1 /* FILE_ATTRIBUTE_READONLY */ | 4 /* FILE_ATTRIBUTE_SYSTEM */))) {
+                wstr ini = join(l.path, W(u"desktop.ini"));
+                WCHAR raw[512] = {}, res[512] = {};
+                auto gpps = TT_BUILTIN_FN("kernel32", GetPrivateProfileStringW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *);
+                auto lis  = TT_BUILTIN_FN("shlwapi", SHLoadIndirectString, HRESULT, const WCHAR *, WCHAR *, UINT, void **);
+                if (gpps && gpps(W(u".ShellClassInfo"), W(u"LocalizedResourceName"), W(u""), raw, 512, ini.c_str()) > 0 && raw[0]) {
+                    if (lis && lis(raw, res, 512, nullptr) == S_OK && res[0]) return res;
+                    if (raw[0] != u'@') return raw;
+                }
+            }
+        }
+        return it.name;
     }
 }
 
@@ -592,6 +606,7 @@ static DWORD answer(const Loc &l, DWORD asked)
     if (!asked) return 0;
     if (l.kind == Ns::Computer) return a;
     if (l.kind != Ns::Fs) return a & asked;
+    if (!l.file && l.path.size() > 3) return a & asked;
     if (!(asked & (a | SFGAO_LINK | SFGAO_READONLY | SFGAO_STREAM))) return 0;
     if (asked & (SFGAO_CANDELETE | SFGAO_CANMOVE)) asked |= SFGAO_CANDELETE | SFGAO_CANMOVE;
     return a & (asked | SFGAO_CANCOPY | SFGAO_CANLINK | SFGAO_STORAGE | SFGAO_HASPROPSHEET | SFGAO_DROPTARGET | SFGAO_STORAGEANCESTOR |
@@ -718,8 +733,9 @@ static HRESULT parse_below(const Loc &base, const wstr &name, void *pbc, Pidl &o
         if (!from || from(part.c_str() + 2, &g) < 0 || g == GUID{}) return E_INVALIDARG;
         const Virtual *v = find_virtual(g);
         if (!v) {
-            if (!class_registered(g)) return HR_FILE_NOT_FOUND;
-            if (l.kind == Ns::Desktop && !in_desktop_namespace(g)) return E_INVALIDARG;
+            bool in_ns = (l.kind == Ns::Desktop) && in_desktop_namespace(g);
+            if (!in_ns && !class_registered(g)) return HR_FILE_NOT_FOUND;
+            if (l.kind == Ns::Desktop && !in_ns) return E_INVALIDARG;
         }
         out.resize(out.size() - 2);
         if (l.kind == Ns::Desktop && v) put_virtual(out, *v);
@@ -845,7 +861,7 @@ public:
 
 class ShellFolderImpl;
 
-class ShellFolderPersist final : public tt::Com<ShellFolderPersist, IPersistFolder2_s32> {
+class ShellFolderPersist final : public tt::Com<ShellFolderPersist, IPersistFolder3_s32> {
     ShellFolderImpl *owner_;
 public:
     explicit ShellFolderPersist(ShellFolderImpl *owner);
@@ -854,6 +870,8 @@ public:
     HRESULT WINAPI GetClassID(GUID *clsid) override;
     HRESULT WINAPI Initialize(const void *pidl) override;
     HRESULT WINAPI GetCurFolder(void **out) override;
+    HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *) override { return Initialize(pidlRoot); }
+    HRESULT WINAPI GetFolderTargetInfo(void *) override { return E_NOTIMPL; }
 };
 
 /* the columns a folder has ([fmtid, pid], title, width, state) */
@@ -880,10 +898,12 @@ static bool dup_text(const wstr &s, STRRET_s32 *out)
 
 class ShellFolderImpl final : public tt::Com<ShellFolderImpl, IShellFolder2_s32> {
     Place place_;
+    bool docobj_ = false;
 public:
-    explicit ShellFolderImpl(Pidl abs) : place_(std::move(abs)) {}
+    explicit ShellFolderImpl(Pidl abs, bool docobj = false) : place_(std::move(abs)), docobj_(docobj) {}
     const Pidl &abs() const { return place_.abs(); }
     const Loc &loc() const { return place_.loc(); }
+    bool docobj() const { return docobj_; }
     void assign(Pidl abs) { place_.set(std::move(abs)); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -897,10 +917,10 @@ public:
             *out = static_cast<IShellFolder2_s32 *>(this);
             return S_OK;
         }
-        if (*piid == IID_IPersist_s32 || *piid == IID_IPersistFolder_s32 || *piid == IID_IPersistFolder2_s32) {
+        if (*piid == IID_IPersist_s32 || *piid == IID_IPersistFolder_s32 || *piid == IID_IPersistFolder2_s32 || *piid == IID_IPersistFolder3_s32) {
             auto *p = new (std::nothrow) ShellFolderPersist(this);
             if (!p) return E_OUTOFMEMORY;
-            *out = static_cast<IPersistFolder2_s32 *>(p);
+            *out = static_cast<IPersistFolder3_s32 *>(p);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -985,10 +1005,18 @@ public:
             return hr;
         }
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
-        /* a folder that is gone can be bound to, a file cannot */
-        if (l.kind == Ns::Fs && !l.dir) return riid == IID_IUnknown ? E_NOTIMPL : E_FAIL;
+        /* a folder that is gone can be bound to, a file cannot (except HTML doc-objects) */
+        bool is_docobj = false;
+        if (l.kind == Ns::Fs && !l.dir) {
+            if ((l.path.size() > 5 && !icmp(l.path.substr(l.path.size() - 5), W(u".html"))) ||
+                (l.path.size() > 4 && !icmp(l.path.substr(l.path.size() - 4), W(u".htm")))) {
+                is_docobj = true;
+            } else {
+                return riid == IID_IUnknown ? E_NOTIMPL : E_FAIL;
+            }
+        }
         Pidl full = pidl_concat(abs(), pidl);
-        auto *f = new (std::nothrow) ShellFolderImpl(std::move(full));
+        auto *f = new (std::nothrow) ShellFolderImpl(std::move(full), is_docobj);
         if (!f) return E_OUTOFMEMORY;
         HRESULT hr = f->QueryInterface(riid, out);
         f->Release();
@@ -1077,8 +1105,8 @@ public:
         if (!n) return E_INVALIDARG;
         Loc l = child(pidl);
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
-        /* more than one item: the name that leads there from here is the whole path */
-        if (n > 2 && last_item(pidl) != pidl && (flags & SHGDN_FORPARSING)) flags &= ~SHGDN_INFOLDER;
+        /* more than one item: for filesystem items, the name that leads there from here is the whole path */
+        if (l.kind == Ns::Fs && n > 2 && last_item(pidl) != pidl && (flags & SHGDN_FORPARSING)) flags &= ~SHGDN_INFOLDER;
         wstr s = last_name(l, n > 2 ? pidl : abs().data(), flags);
         return dup_text(s, out) ? S_OK : E_OUTOFMEMORY;
     }
@@ -1123,11 +1151,9 @@ public:
         if (out && can_write(out, sizeof(*out))) *out = nullptr;
         return E_NOTIMPL;
     }
-    HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *sort, ULONG *display) override
+    HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *, ULONG *) override
     {
-        if (sort && can_write(sort, sizeof(*sort))) *sort = 0;
-        if (display && can_write(display, sizeof(*display))) *display = 0;
-        return S_OK;
+        return E_NOTIMPL;
     }
     HRESULT WINAPI GetDefaultColumnState(UINT i, DWORD *state) override
     {
@@ -1247,6 +1273,7 @@ HRESULT WINAPI ShellFolderPersist::QueryInterface(const GUID &iid, void **out) {
 HRESULT WINAPI ShellFolderPersist::GetClassID(GUID *clsid)
 {
     if (!clsid || !can_write(clsid, sizeof(*clsid))) return E_POINTER;
+    if (owner_->docobj()) { *clsid = CLSID_ShellDocObjView_; return S_OK; }
     const Loc &l = owner_->loc();
     *clsid = l.kind == Ns::Desktop ? CLSID_ShellDesktop_s32 : l.kind == Ns::Computer ? CLSID_MyComputer_
              : l.kind == Ns::Virtual ? l.guid : CLSID_ShellFSFolder_s32;

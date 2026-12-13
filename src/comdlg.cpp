@@ -451,17 +451,241 @@ static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n) { retu
 
 namespace {
 struct BROWSEINFO_ { HWND hwndOwner; const void *pidlRoot; void *pszDisplayName; const void *lpszTitle; UINT ulFlags; void *lpfn; LPARAM lParam; int iImage; };
+enum : UINT { BIF_NEWDIALOGSTYLE_ = 0x40, BFFM_INITIALIZED_ = 1, BFFM_SETSELECTIONA_ = 0x466, BFFM_SETSELECTIONW_ = 0x467, IDD_MAKENEWFOLDER_ = 0x3746 };
+struct BrowseDlgState {
+    wstr root_path;
+    wstr sel_path;
+    void *sel_pidl = nullptr;
+    HWND edit_hwnd = nullptr;
+    wstr pending_folder;
+    bool renaming = false;
+    bool done = false;
+    bool ok = false;
+    bool destroyed = false;
+};
+
+static void browse_free_pidl(void *p)
+{
+    if (!p) return;
+    if (auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree")) fn(p);
+}
+
+static void browse_commit_rename(BrowseDlgState *st)
+{
+    if (!st || !st->renaming) return;
+    st->renaming = false;
+    if (!st->edit_hwnd || st->pending_folder.empty()) return;
+    auto gwt = (int (WINAPI *)(HWND, WCHAR *, int))tt_builtin_lookup("user32", "GetWindowTextW");
+    auto mfw = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *))tt_builtin_lookup("kernel32", "MoveFileW");
+    WCHAR buf[260] = {};
+    int n = gwt ? gwt(st->edit_hwnd, buf, 260) : 0;
+    wstr new_name(buf, n > 0 ? (size_t)n : 0);
+    if (!new_name.empty() && new_name != name_part(st->pending_folder)) {
+        wstr parent = dir_part(st->pending_folder);
+        wstr dst = parent;
+        if (!dst.empty() && dst.back() != '\\' && dst.back() != '/') dst.push_back('\\');
+        dst += new_name;
+        if (mfw && mfw(st->pending_folder.c_str(), dst.c_str())) {
+            st->pending_folder = dst;
+            st->sel_path = dst;
+            browse_free_pidl(st->sel_pidl);
+            st->sel_pidl = pidl_for(dst);
+        }
+    }
+}
+
+static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    BrowseDlgState *st = gwl ? (BrowseDlgState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
+    if (st) {
+        if (msg == BFFM_SETSELECTIONA_ || msg == BFFM_SETSELECTIONW_) {
+            if (!lp) return 0;
+            if (wp) {
+                wstr p = (msg == BFFM_SETSELECTIONW_) ? wstr((const WCHAR *)lp) : to_wa((const char *)lp);
+                if (!p.empty()) {
+                    wstr cand = p;
+                    if (!exists(cand) && !st->root_path.empty()) {
+                        wstr joined = st->root_path;
+                        if (joined.back() != '\\' && joined.back() != '/') joined.push_back('\\');
+                        joined += p;
+                        if (exists(joined)) cand = joined;
+                    }
+                    if (exists(cand)) {
+                        st->sel_path = full_path(cand.c_str());
+                        browse_free_pidl(st->sel_pidl);
+                        st->sel_pidl = pidl_for(st->sel_path);
+                    }
+                }
+            } else {
+                void *cl = tt_ILClone((const void *)lp);
+                if (cl) {
+                    browse_free_pidl(st->sel_pidl);
+                    st->sel_pidl = cl;
+                    st->sel_path = pidl_path(cl);
+                }
+            }
+            return 0;
+        } else if (msg == 0x0007 /* WM_SETFOCUS */) {
+            browse_commit_rename(st);
+            return 0;
+        } else if (msg == 0x0111 /* WM_COMMAND */) {
+            WORD id = (WORD)(wp & 0xFFFFu);
+            WORD code = (WORD)((wp >> 16) & 0xFFFFu);
+            if (id == IDD_MAKENEWFOLDER_) {
+                browse_commit_rename(st);
+                wstr parent = !st->sel_path.empty() ? st->sel_path : st->root_path;
+                if (!parent.empty()) {
+                    if (parent.back() == '\\' || parent.back() == '/') {
+                        if (!(parent.size() == 3 && parent[1] == ':')) parent.pop_back();
+                    }
+                    auto cdw = (BOOL (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "CreateDirectoryW");
+                    wstr name = (const WCHAR *)u"New Folder";
+                    wstr full;
+                    for (int idx = 1; idx < 1000; idx++) {
+                        wstr n = idx == 1 ? name : (name + (const WCHAR *)u" (" + to_w(std::to_string(idx)) + (const WCHAR *)u")");
+                        wstr cand = parent;
+                        if (cand.back() != '\\' && cand.back() != '/') cand.push_back('\\');
+                        cand += n;
+                        if (cdw && cdw(cand.c_str(), nullptr)) { name = n; full = cand; break; }
+                    }
+                    if (!full.empty()) {
+                        st->pending_folder = full;
+                        st->sel_path = full;
+                        browse_free_pidl(st->sel_pidl);
+                        st->sel_pidl = pidl_for(full);
+                        auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))tt_builtin_lookup("user32", "CreateWindowExW");
+                        auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW");
+                        auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
+                        auto sf = (HWND (WINAPI *)(HWND))tt_builtin_lookup("user32", "SetFocus");
+                        if (!st->edit_hwnd && cw) {
+                            st->edit_hwnd = cw(0, (const WCHAR *)u"Edit", name.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */, 0, 0, 200, 24, hwnd, (HMENU)(intptr_t)0x3747, nullptr, nullptr);
+                        } else if (st->edit_hwnd && swt) {
+                            swt(st->edit_hwnd, name.c_str());
+                        }
+                        if (st->edit_hwnd) {
+                            st->renaming = true;
+                            if (smw) smw(st->edit_hwnd, 0x00B1 /* EM_SETSEL */, 0, (LPARAM)-1);
+                            if (sf) sf(st->edit_hwnd);
+                        }
+                    }
+                }
+                return 0;
+            } else if (id == 0x3747 && code == 0x0200 /* EN_KILLFOCUS */) {
+                browse_commit_rename(st);
+                return 0;
+            } else if (id == 1 /* IDOK */) {
+                browse_commit_rename(st);
+                st->done = true; st->ok = true; return 0;
+            } else if (id == 2 /* IDCANCEL */) {
+                st->done = true; st->ok = false; return 0;
+            }
+        } else if (msg == 0x0010 /* WM_CLOSE */) {
+            st->done = true; st->ok = false; return 0;
+        } else if (msg == 0x0002 /* WM_DESTROY */) {
+            st->destroyed = true;
+            if (!st->done) { st->done = true; st->ok = false; }
+        }
+    }
+    return def ? def(hwnd, msg, wp, lp) : 0;
+}
+TT_IMAGE_PROCS("comdlg32", wndproc_browse_headless, (void *)browse_dlg_wndproc)
+
+void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, bool wide)
+{
+    auto cw   = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))tt_builtin_lookup("user32", "CreateWindowExW");
+    auto dw   = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
+    auto swl  = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+    auto pm   = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageW");
+    auto tm   = (BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage");
+    auto dm   = (LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageW");
+    auto mwmo = (DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, DWORD))tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
+    auto gtc  = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetTickCount");
+    auto pqm  = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
+    if (!cw || !dw || !pm || !dm) return nullptr;
+
+    wstr title = str_in(bi->lpszTitle, wide);
+    HWND w = cw(0, (const WCHAR *)u"Static", title.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 320, 240, bi->hwndOwner, nullptr, nullptr, nullptr);
+    if (!w) return nullptr;
+    BrowseDlgState st;
+    st.root_path = root;
+    st.sel_path = root;
+    if (root_pidl) st.sel_pidl = tt_ILClone(root_pidl);
+    else if (!root.empty()) st.sel_pidl = pidl_for(root);
+    else {
+        BYTE desk[2] = { 0, 0 };
+        st.sel_pidl = tt_ILClone(desk);
+    }
+    if (swl) {
+        swl(w, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
+        swl(w, -4 /* GWLP_WNDPROC */, (LONG_PTR)browse_dlg_wndproc);
+    }
+    typedef int (WINAPI *bff_cb_t)(HWND, UINT, LPARAM, LPARAM);
+    ((bff_cb_t)bi->lpfn)(w, BFFM_INITIALIZED_, 0, bi->lParam);
+
+    DWORD start_ms = gtc ? gtc() : 0;
+    for (;;) {
+        struct { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; } msg = {};
+        while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+            if (msg.m == 0x0012 /* WM_QUIT */) {
+                if (pqm) pqm((int)msg.wp);
+                st.done = true; st.ok = false;
+                break;
+            }
+            if (tm) tm(&msg);
+            dm(&msg);
+            if (st.done) break;
+        }
+        if (st.done) break;
+        DWORD now_ms = gtc ? gtc() : start_ms + 2000;
+        if (now_ms - start_ms >= 2000) { st.ok = false; break; }
+        if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
+    }
+    if (!st.destroyed) {
+        if (swl) swl(w, -21 /* GWLP_USERDATA */, 0);
+        dw(w);
+    }
+    if (!st.ok) { browse_free_pidl(st.sel_pidl); return nullptr; }
+    void *res = st.sel_pidl;
+    st.sel_pidl = nullptr;
+    if (!res && !st.sel_path.empty()) res = pidl_for(st.sel_path);
+    if (bi->pszDisplayName) {
+        wstr n = !st.sel_path.empty() ? name_part(st.sel_path) : wstr();
+        if (n.empty()) n = st.sel_path;
+        if (n.size() >= 260) n.resize(259);
+        str_out(bi->pszDisplayName, 260, n, wide, nullptr);
+    }
+    bi->iImage = 0;
+    return res;
+}
+
 void *browse(BROWSEINFO_ *bi, bool wide)
 {
     if (!bi) return nullptr;
+    const void *effective_root = bi->pidlRoot;
+    void *resolved_csidl = nullptr;
+    if (bi->pidlRoot && ((uintptr_t)bi->pidlRoot >> 16) == 0) {
+        if (bi->ulFlags & BIF_NEWDIALOGSTYLE_) return nullptr;
+        auto shgsfl = (HRESULT (WINAPI *)(HWND, int, void **))tt_builtin_lookup("shell32", "SHGetSpecialFolderLocation");
+        if (!shgsfl || shgsfl(bi->hwndOwner, (int)((uintptr_t)bi->pidlRoot & 0xff), &resolved_csidl) < 0 || !resolved_csidl)
+            return nullptr;
+        effective_root = resolved_csidl;
+    }
     tt_portal_request req;
     req.kind = tt_portal_request::FOLDER;
     req.owner = bi->hwndOwner;
     req.title = to_u(str_in(bi->lpszTitle, wide).c_str());
-    wstr root = pidl_is_desktop(bi->pidlRoot) ? wstr() : pidl_path(bi->pidlRoot);
+    wstr root = pidl_is_desktop(effective_root) ? wstr() : pidl_path(effective_root);
     if (!root.empty()) req.current_folder = unix_of(root);
     std::vector<std::string> paths;
-    if (tt_portal_choose(req, &paths, nullptr) != TT_PORTAL_OK) return nullptr;
+    int pr = tt_portal_choose(req, &paths, nullptr);
+    if (pr != TT_PORTAL_OK) {
+        void *ret = (pr != TT_PORTAL_CANCELLED && bi->lpfn) ? browse_headless(bi, effective_root, root, wide) : nullptr;
+        browse_free_pidl(resolved_csidl);
+        return ret;
+    }
+    browse_free_pidl(resolved_csidl);
     wstr p = win_of(paths[0]);
     if (bi->pszDisplayName) {
         wstr n = name_part(p);

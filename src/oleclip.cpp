@@ -136,7 +136,18 @@ HANDLE copy_global(HANDLE h)
     if (d) GlobalUnlock_(r);
     return r;
 }
-/* a medium from the data object -> a handle the clipboard can own */
+void free_clip_handle(DWORD tymed, HANDLE h)
+{
+    if (!h) return;
+    if (tymed == TYMED_GDI_) {
+        if (auto fn = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")) fn(h);
+    } else if (tymed == TYMED_ENHMF_) {
+        if (auto fn = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteEnhMetaFile")) fn(h);
+    } else {
+        if (auto fn = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")) fn(h);
+    }
+}
+/* a medium from the data object -> a handle the clipboard can own (caller retains STGMEDIUM ownership) */
 HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
 {
     HANDLE h = nullptr;
@@ -179,7 +190,6 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
         break;
     }
     }
-    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
     return h;
 }
 /* asks src for one format and gives it to the open clipboard */
@@ -191,10 +201,14 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
     HRESULT hr = src->GetData(&f, &m);
     if (hr < 0 && (f.tymed & TYMED_HGLOBAL_)) { f.tymed = TYMED_HGLOBAL_; hr = src->GetData(&f, &m); }
     if (hr < 0) return false;
+    DWORD tymed = m.tymed;
     HANDLE h = medium_to_clip(f.cfFormat, m);
+    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
     if (!h) return false;
     U32(SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
-    return SetClipboardData_(f.cfFormat, h) != nullptr;
+    if (SetClipboardData_(f.cfFormat, h)) return true;
+    free_clip_handle(tymed, h);
+    return false;
 }
 void release_src_locked(ClipBox **out) { *out = clip_src; clip_src = nullptr; clip_wnd = nullptr; clip_fmts.clear(); }
 
@@ -356,7 +370,55 @@ public:
         *out = *in; out->ptd = nullptr;
         return DATA_S_SAMEFORMATETC;
     }
-    HRESULT WINAPI SetData(FORMATETC_ *, STGMEDIUM_ *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL release) override
+    {
+        if (!f || !m) return E_INVALIDARG;
+        if (f->dwAspect != 1 /* DVASPECT_CONTENT */) return DV_E_DVASPECT;
+        if (f->lindex != -1) return DV_E_LINDEX;
+        if (!(m->tymed & (TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_))) return DV_E_TYMED;
+        HANDLE h = nullptr;
+        BOOL rel = release;
+        DWORD orig_tymed = m->tymed;
+        if (orig_tymed == TYMED_HGLOBAL_ || orig_tymed == TYMED_MFPICT_) {
+            h = copy_global(m->h);
+            if (!h) return E_OUTOFMEMORY;
+        } else {
+            if (!rel) return E_NOTIMPL;
+            h = medium_to_clip(f->cfFormat, *m);
+            if (!h) return E_OUTOFMEMORY;
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
+            rel = FALSE;
+        }
+        pthread_mutex_lock(&clip_lock);
+        ClipBox *box = clip_src;
+        if (box) box->pin();
+        HWND w = clip_wnd;
+        pthread_mutex_unlock(&clip_lock);
+        U32(OpenClipboard, BOOL (WINAPI *)(HWND));
+        U32(SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
+        U32(CloseClipboard, BOOL (WINAPI *)(void));
+        U32(GetClipboardOwner, HWND (WINAPI *)(void));
+        if (box && w && GetClipboardOwner_() == w) {
+            ClipRef ref(box);
+            if (rel || orig_tymed == TYMED_HGLOBAL_ || orig_tymed == TYMED_MFPICT_) {
+                if (box->p->SetData(f, m, rel) < 0 && rel)
+                    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
+            }
+            if (OpenClipboard_(w)) {
+                if (SetClipboardData_(f->cfFormat, h)) h = nullptr;
+                CloseClipboard_();
+            }
+        } else {
+            if (box) box->unpin();
+            if (open_clipboard()) {
+                if (SetClipboardData_(f->cfFormat, h)) h = nullptr;
+                CloseClipboard_();
+            }
+            if (rel) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(m);
+        }
+        if (h) free_clip_handle(orig_tymed, h);
+        return S_OK;
+    }
     HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override
     {
         if (!out) return E_INVALIDARG;

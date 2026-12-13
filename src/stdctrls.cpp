@@ -52,7 +52,7 @@ DWORD exstyle_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->exstyl
 int sys_metric(int i) { FN("user32", int (WINAPI *)(int), GetSystemMetrics); return GetSystemMetrics_ ? GetSystemMetrics_(i) : 0; }
 void set_style(HWND h, DWORD s) { FN("user32", LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), SetWindowLongPtrW); SetWindowLongPtrW_(h, -16 /* GWL_STYLE */, (LONG_PTR)s); }
 bool enabled(HWND h) { tt_window *w = tt_window_get(h); return w && w->enabled; }
-HWND parent_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->parent : nullptr; }
+HWND parent_of(HWND h) { tt_window *w = tt_window_get(h); return w ? (w->parent ? w->parent : w->owner) : nullptr; }
 UINT id_of(HWND h) { tt_window *w = tt_window_get(h); return w ? (UINT)w->id : 0; }
 void notify(HWND h, UINT code) { if (HWND p = parent_of(h)) send(p, 0x0111 /* WM_COMMAND */, (WPARAM)MAKELONG_(id_of(h), code), (LPARAM)h); }
 std::u16string title(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? std::u16string((const char16_t *)w->title) : std::u16string(); }

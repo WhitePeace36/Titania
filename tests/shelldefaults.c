@@ -123,7 +123,7 @@ static void test_redirect(const char *exe)
     CHECK(RegSetValueExW(k, L"My Music", 0, REG_EXPAND_SZ, (const BYTE *)redir, (DWORD)(wcslen(redir) + 1) * 2) == ERROR_SUCCESS);
     WCHAR want[MAX_PATH], path[MAX_PATH], *p = NULL;
     ExpandEnvironmentStringsW(redir, want, MAX_PATH);
-    CHECK(SHGetFolderPathW(NULL, CSIDL_MYMUSIC, NULL, SHGFP_TYPE_CURRENT, path) == S_OK && !wcscmp(path, want));
+    CHECK(SHGetFolderPathW(NULL, CSIDL_MYMUSIC | CSIDL_FLAG_DONT_VERIFY, NULL, SHGFP_TYPE_CURRENT, path) == S_OK && !wcscmp(path, want));
     CHECK(SHGetKnownFolderPath(&FOLDERID_Music, 0, NULL, &p) == S_OK && p && !wcscmp(p, want));
     CoTaskMemFree(p);
     /* a new process refreshes the cache */
@@ -152,7 +152,7 @@ static void test_redirect(const char *exe)
         wcscpy(longp, L"C:\\");
         for (int i = 0; i < 200; i++) wcscat(longp, L"\x00e4");
         CHECK(RegSetValueExW(k, L"My Music", 0, REG_SZ, (const BYTE *)longp, (DWORD)(wcslen(longp) + 1) * 2) == ERROR_SUCCESS);
-        CHECK(SHGetFolderPathW(NULL, CSIDL_MYMUSIC, NULL, SHGFP_TYPE_CURRENT, path) == S_OK && !wcscmp(path, longp));
+        CHECK(SHGetFolderPathW(NULL, CSIDL_MYMUSIC | CSIDL_FLAG_DONT_VERIFY, NULL, SHGFP_TYPE_CURRENT, path) == S_OK && !wcscmp(path, longp));
     }
     /* misuse: a DWORD where the path should be is not a path; the default applies */
     DWORD d = 5;
@@ -387,8 +387,15 @@ static void test_shellexecute_verbs(void)
     h = CreateFileW(file2, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
     swprintf(want, 2 * MAX_PATH, L"ExtVerb \"%ls\"", file2);
     got = run_verb(0, NULL, file2, NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, want));
-    /* a URL: its scheme's class, %1 the URL */
+    /* a URL: its scheme's class (with URL Protocol per Win11), %1 the URL */
     swprintf(want, 2 * MAX_PATH, L"\"%ls\" record Proto \"%%1\"", selfw);
+    {
+        HKEY pk = NULL;
+        if (RegCreateKeyExW(HKEY_CLASSES_ROOT, L"ttproto", 0, NULL, 0, KEY_WRITE, NULL, &pk, NULL) == ERROR_SUCCESS) {
+            RegSetValueExW(pk, L"URL Protocol", 0, REG_SZ, (const BYTE *)L"", 2);
+            RegCloseKey(pk);
+        }
+    }
     RegSetValueW(HKEY_CLASSES_ROOT, L"ttproto\\shell\\open\\command", REG_SZ, want, 0);
     got = run_verb(0, NULL, L"ttproto:some/thing?a=b", NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, L"Proto \"ttproto:some/thing?a=b\""));
     /* %V %D the file, %W the working directory, %S the show command, %H 0 (review F7: they lost
@@ -429,6 +436,13 @@ static void test_shellexecute_verbs(void)
     CHECK(got && !wcscmp(got, L"Proto \"ttproto:x%22%20--injected%20%22y\""));
     /* HKCU\Software\Classes is part of HKCR and wins over HKLM (review F5: per-user handlers ignored) */
     swprintf(want, 2 * MAX_PATH, L"\"%ls\" record UserProto \"%%1\"", selfw);
+    {
+        HKEY pk = NULL;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\ttuproto", 0, NULL, 0, KEY_WRITE, NULL, &pk, NULL) == ERROR_SUCCESS) {
+            RegSetValueExW(pk, L"URL Protocol", 0, REG_SZ, (const BYTE *)L"", 2);
+            RegCloseKey(pk);
+        }
+    }
     RegSetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\ttuproto\\shell\\open\\command", REG_SZ, want, 0);
     got = run_verb(0, NULL, L"ttuproto:abc", NULL, NULL, &rc, &err); CHECK(got && !wcscmp(got, L"UserProto \"ttuproto:abc\""));
     swprintf(want, 2 * MAX_PATH, L"\"%ls\" record UserFile \"%%1\"", selfw);

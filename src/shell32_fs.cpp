@@ -879,16 +879,37 @@ static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags
     if (!safe_read_w(pszPath, p, 260) || p.empty()) return FALSE;
     if (!tt_mem_writable(pszPath, 260 * sizeof(WCHAR))) return FALSE;
 
-    static const WCHAR *const exts[] = {
+    bool qualified = (p.size() >= 2 && p[1] == u':') || (p.size() >= 2 && p[0] == u'\\' && p[1] == u'\\');
+    /* Without PRF_VERIFYEXISTS (which PRF_TRYPROGRAMEXTENSIONS includes), PathResolve does not touch disk */
+    if (!(fFlags & 0x0001 /* PRF_VERIFYEXISTS */)) {
+        if (qualified) return TRUE;
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    /* Normalize trailing dots on filename components (e.g. "shellpath.lnk." -> "shellpath.lnk") */
+    while (p.size() > 1 && p.back() == u'.' && p[p.size() - 2] != u'\\' && p[p.size() - 2] != u'/' && p[p.size() - 2] != u'.')
+        p.pop_back();
+
+    bool no_lnk = (fFlags & 0x0008 /* PRF_DONTFINDLNK */) != 0;
+    static const WCHAR *const exts_all[] = {
         (const WCHAR *)u"", (const WCHAR *)u".pif", (const WCHAR *)u".com",
         (const WCHAR *)u".exe", (const WCHAR *)u".bat", (const WCHAR *)u".lnk", (const WCHAR *)u".cmd"
     };
+    /* Windows PRF_DONTFINDLNK skips .lnk and .cmd */
+    static const WCHAR *const exts_nolnk[] = {
+        (const WCHAR *)u"", (const WCHAR *)u".pif", (const WCHAR *)u".com",
+        (const WCHAR *)u".exe", (const WCHAR *)u".bat"
+    };
+    const WCHAR *const *exts = no_lnk ? exts_nolnk : exts_all;
+    size_t ext_cnt = no_lnk ? (sizeof(exts_nolnk) / sizeof(exts_nolnk[0])) : (sizeof(exts_all) / sizeof(exts_all[0]));
+
     auto try_candidate = [&](const wstr &base) -> bool {
         bool has_ext = false;
         size_t sl = base.find_last_of(W(u"\\/"));
         size_t dt = base.rfind(u'.');
         if (dt != wstr::npos && (sl == wstr::npos || dt > sl)) has_ext = true;
-        size_t limit = has_ext ? 1 : (sizeof(exts) / sizeof(exts[0]));
+        size_t limit = has_ext ? 1 : ext_cnt;
         for (size_t i = 0; i < limit; i++) {
             wstr c = base + exts[i];
             if (file_exists_w(c) && c.size() < 260) {
@@ -899,14 +920,14 @@ static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags
         return false;
     };
 
-    /* 1. Fully qualified or direct hit */
-    if ((p.size() >= 2 && p[1] == u':') || (p.size() >= 2 && p[0] == u'\\' && p[1] == u'\\')) {
+    /* 1. Fully qualified path */
+    if (qualified) {
         if (try_candidate(p)) return TRUE;
-        if (fFlags & 0x0001 /* PRF_VERIFYEXISTS */) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
 
-    /* 2. Explicit search dirs */
+    /* 2. Explicit search dirs (never implicitly search current directory) */
     if (dirs) {
         for (size_t i = 0; i < 64 && tt_mem_readable(dirs + i, sizeof(void *)) && dirs[i]; i++) {
             wstr d;
@@ -916,19 +937,7 @@ static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags
         }
     }
 
-    /* 3. Current directory */
-    auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
-    if (gcd) {
-        WCHAR cwd[260] = { 0 };
-        DWORD n = gcd(260, cwd);
-        if (n > 0 && n < 260) {
-            wstr d(cwd, n);
-            if (!d.empty() && d.back() != u'\\') d.push_back(u'\\');
-            if (try_candidate(d + p)) return TRUE;
-        }
-    }
-
-    /* 4. PATH environment variable if PRF_TRYPROGRAMEXTENSIONS or PRF_DONTFINDLNK not blocking */
+    /* 3. PATH environment variable */
     auto ge = TT_BUILTIN_FN("kernel32", GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD);
     if (ge) {
         DWORD need = ge((const WCHAR *)u"PATH", nullptr, 0);
@@ -952,7 +961,7 @@ static WINAPI int tt_PathResolve(WCHAR *pszPath, const WCHAR **dirs, UINT fFlags
         }
     }
 
-    if (fFlags & 0x0001) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return FALSE;
 }
 
@@ -980,6 +989,9 @@ static WINAPI HRESULT tt_SHPathPrepareForWriteW(HWND hwnd, tt::IUnknown *punkEna
         return (HRESULT)0x8007010B /* HRESULT_FROM_WIN32(ERROR_DIRECTORY) */;
     }
     if (dwFlags & 0x00000001 /* SHPPFW_DIRCREATE */) {
+        bool qualified = (p.size() >= 3 && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/')) ||
+                         (p.size() >= 2 && p[0] == u'\\' && p[1] == u'\\');
+        if (!qualified) return (HRESULT)0x80070003 /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */;
         auto scd = TT_BUILTIN_FN("shell32", SHCreateDirectoryExW, int, HWND, const WCHAR *, void *);
         if (!scd) return E_FAIL;
         int rc = scd(hwnd, p.c_str(), nullptr);

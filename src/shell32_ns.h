@@ -23,6 +23,10 @@ TT_GUID(IID_IEnumFORMATETC_s32,  0x00000103, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0
 TT_GUID(IID_IPersist_s32,        0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistFolder_s32,  0x000214ea, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistFolder2_s32, 0x1ac3d9f0, 0x175c, 0x11d1, 0x95, 0xbe, 0x00, 0x60, 0x97, 0x97, 0xea, 0x4f);
+TT_GUID(IID_IPersistFolder3_s32, 0xcef04fdf, 0xfe72, 0x11d2, 0x87, 0xa5, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xcf);
+TT_GUID(IID_IShellItemImageFactory_s32, 0xbcc18b79, 0xba16, 0x442f, 0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b);
+TT_GUID(IID_IParentAndItem_s32,  0xb3a4b685, 0xb685, 0x4805, 0x99, 0xd9, 0x5d, 0xea, 0xd2, 0x87, 0x32, 0x36);
+TT_GUID(IID_IFolderView_s32,     0xcde725b0, 0xccc9, 0x4519, 0x91, 0x7e, 0x32, 0x5d, 0x72, 0xfa, 0xb4, 0xce);
 TT_GUID(IID_IPersistIDList_s32,  0x1079acfc, 0x29bd, 0x11d3, 0x8e, 0x0d, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5);
 TT_GUID(IID_IEnumIDList_s32,     0x000214f2, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellFolder_s32,    0x000214e6, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -112,6 +116,23 @@ struct IPersistFolder_s32 : IPersist_s32 {
 };
 struct IPersistFolder2_s32 : IPersistFolder_s32 {
     virtual HRESULT WINAPI GetCurFolder(void **ppidl) = 0;
+};
+struct IPersistFolder3_s32 : IPersistFolder2_s32 {
+    virtual HRESULT WINAPI InitializeEx(void *pbc, const void *pidlRoot, const void *ppfti) = 0;
+    virtual HRESULT WINAPI GetFolderTargetInfo(void *ppfti) = 0;
+};
+struct SIZE_s32 { LONG cx; LONG cy; };
+struct IShellItemImageFactory_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI GetImage(SIZE_s32 size, int flags, HANDLE *phbm) = 0;
+};
+struct IParentAndItem_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI SetParentAndItem(const void *pidlParent, void *psf, const void *pidlChild) = 0;
+    virtual HRESULT WINAPI GetParentAndItem(void **ppidlParent, void **ppsf, void **ppidlChild) = 0;
+};
+struct IFolderView_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI GetCurrentViewMode(UINT *pViewMode) = 0;
+    virtual HRESULT WINAPI SetCurrentViewMode(UINT ViewMode) = 0;
+    virtual HRESULT WINAPI GetFolder(const GUID &riid, void **ppv) = 0;
 };
 struct IPersistIDList_s32 : IPersist_s32 {
     virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;

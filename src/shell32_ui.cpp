@@ -42,6 +42,9 @@ TT_GUID(IID_IDropSource_u32,        0x00000121, 0x0000, 0x0000, 0xc0, 0x00, 0x00
 TT_GUID(IID_IDropTarget_u32,        0x00000122, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleWindow_u32,         0x00000114, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellView_u32,         0x000214e3, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IShellView2_u32,        0x88e39e80, 0x3578, 0x11cf, 0xae, 0x69, 0x08, 0x00, 0x2b, 0x2e, 0x12, 0x62);
+TT_GUID(IID_IPersist_u32,           0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistFolder_u32,     0x000214ea, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_CDefView_u32,           0x4434ff80, 0xef4c, 0x11ce, 0xae, 0x65, 0x08, 0x00, 0x2b, 0x2e, 0x12, 0x62);
 TT_GUID(IID_IFolderView_u32,        0xcde725b0, 0xccc9, 0x4519, 0x91, 0x7e, 0x32, 0x5d, 0x72, 0xfa, 0xb4, 0xce);
 TT_GUID(IID_IFolderView2_u32,       0x1af3a467, 0x214f, 0x4298, 0x90, 0x8e, 0x06, 0xb0, 0x3e, 0x0b, 0x39, 0xf9);
@@ -303,6 +306,18 @@ struct IShellView_u32 : IOleWindow_u32 {
     virtual HRESULT WINAPI SaveViewState() = 0;
     virtual HRESULT WINAPI SelectItem(const void *pidlItem, UINT uFlags) = 0;
     virtual HRESULT WINAPI GetItemObject(UINT uItem, const GUID &riid, void **ppv) = 0;
+};
+
+struct IShellView2_u32 : IShellView_u32 {
+    virtual HRESULT WINAPI GetView(GUID *pvid, ULONG uView) = 0;
+    virtual HRESULT WINAPI CreateViewWindow2(void *lpParams) = 0;
+    virtual HRESULT WINAPI HandleRename(const void *pidlNew) = 0;
+    virtual HRESULT WINAPI SelectAndPositionItem(const void *pidlItem, UINT uFlags, POINT_u32 *ppt) = 0;
+};
+
+struct IPersistFolder_u32 : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI Initialize(const void *pidl) = 0;
 };
 
 struct IDropTarget_u32 : tt::IUnknown {
@@ -787,9 +802,10 @@ public:
     HRESULT WINAPI GiveFeedback(DWORD) override { return (HRESULT)0x00040102 /* DRAGDROP_S_USEDEFAULTCURSORS */; }
 };
 
-/* ---- IShellView for SHCreateShellFolderView / SHCreateShellFolderViewEx ---- */
-class ShellFolderViewImpl final : public IShellView_u32, public IDropTarget_u32,
-                                  public IOleCommandTarget_u32, public IFolderView2_u32 {
+/* ---- IShellView / IShellView2 for SHCreateShellFolderView / SHCreateShellFolderViewEx ---- */
+class ShellFolderViewImpl final : public IShellView2_u32, public IDropTarget_u32,
+                                  public IOleCommandTarget_u32, public IFolderView2_u32,
+                                  public IPersistFolder_u32 {
     LONG refs_ = 1;
     tt::IUnknown *psf_;
     HWND view_hwnd_ = nullptr;
@@ -827,8 +843,11 @@ public:
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p) return E_INVALIDARG;
-        if (*p == IID_IUnknown_u32 || *p == IID_IShellView_u32 || *p == IID_CDefView_u32) {
-            AddRef(); *out = static_cast<IShellView_u32 *>(this); return S_OK;
+        if (*p == IID_IUnknown_u32 || *p == IID_IShellView_u32 || *p == IID_IShellView2_u32 || *p == IID_CDefView_u32) {
+            AddRef(); *out = static_cast<IShellView2_u32 *>(this); return S_OK;
+        }
+        if (*p == IID_IPersist_u32 || *p == IID_IPersistFolder_u32) {
+            AddRef(); *out = static_cast<IPersistFolder_u32 *>(this); return S_OK;
         }
         if (*p == IID_IDropTarget_u32) {
             AddRef(); *out = static_cast<IDropTarget_u32 *>(this); return S_OK;
@@ -921,6 +940,26 @@ public:
     HRESULT WINAPI AddPropertySheetPages(DWORD, void *, LPARAM) override { return S_OK; }
     HRESULT WINAPI SaveViewState() override { return S_OK; }
     HRESULT WINAPI SelectItem(const void *, UINT) override { return S_OK; }
+
+    /* IShellView2 */
+    HRESULT WINAPI GetView(GUID *pvid, ULONG) override
+    {
+        if (!pvid || !tt_mem_writable(pvid, sizeof(*pvid))) return E_POINTER;
+        memset(pvid, 0, sizeof(*pvid));
+        return S_OK;
+    }
+    HRESULT WINAPI CreateViewWindow2(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI HandleRename(const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SelectAndPositionItem(const void *pidl, UINT flags, POINT_u32 *) override { return SelectItem(pidl, flags); }
+
+    /* IPersistFolder */
+    HRESULT WINAPI GetClassID(GUID *pClassID) override
+    {
+        if (!pClassID || !tt_mem_writable(pClassID, sizeof(*pClassID))) return E_POINTER;
+        *pClassID = CLSID_ShellFolderView_u32;
+        return S_OK;
+    }
+    HRESULT WINAPI Initialize(const void *) override { return S_OK; }
     HRESULT WINAPI GetItemObject(UINT uItem, const GUID &riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
@@ -1746,8 +1785,9 @@ static UINT merge_menus_impl(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDA
             }
         }
         if (!(mii.fType & 0x0800 /* MFT_SEPARATOR */) && !mii.hSubMenu) {
-            UINT new_id = 0;
-            if (!tt::checked_add(mii.wID, uIDAdjust, &new_id) || new_id >= uIDAdjustMax) continue;
+            /* Windows wraps UINT addition (uIDAdjust == -1) and includes uIDAdjustMax */
+            UINT new_id = mii.wID + uIDAdjust;
+            if (new_id > uIDAdjustMax) continue;
             mii.wID = new_id;
             if (new_id < UINT32_MAX && new_id + 1 > max_id) max_id = new_id + 1;
         }
@@ -1807,7 +1847,7 @@ static WINAPI LRESULT tt_SHShellFolderView_Message(HWND hwndCabinet, UINT uMessa
 
 static WINAPI HRESULT tt_SHLimitInputEdit(HWND hwndEdit, tt::IUnknown *psf)
 {
-    if (!hwndEdit || !tt_window_get(hwndEdit) || !psf) return E_INVALIDARG;
+    if (!hwndEdit || !tt_window_get(hwndEdit) || !psf) return E_FAIL;
     return S_OK;
 }
 
@@ -2428,6 +2468,8 @@ static WINAPI BOOL tt_SHGetNewLinkInfoW(const WCHAR *pszLinkTo, const WCHAR *psz
         target = pbuf;
     } else {
         if (!safe_read_w(pszLinkTo, target, 260) || target.empty()) return FALSE;
+        auto gfa = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
+        if (gfa && gfa(target.c_str()) == 0xFFFFFFFFu) return FALSE;
     }
     wstr dir;
     if (!safe_read_w(pszDir, dir, 260) || dir.empty()) return FALSE;

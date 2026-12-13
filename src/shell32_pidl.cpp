@@ -487,6 +487,80 @@ public:
     }
 };
 
+struct ITransferSource_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI Advise(void *, DWORD *) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD) = 0;
+    virtual HRESULT WINAPI SetProperties(void *) = 0;
+    virtual HRESULT WINAPI OpenItem(void *, DWORD, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI MoveItem(void *, void *, const WCHAR *, DWORD, void **) = 0;
+    virtual HRESULT WINAPI RecycleItem(void *, void *, DWORD, void **) = 0;
+    virtual HRESULT WINAPI RemoveItem(void *, DWORD) = 0;
+    virtual HRESULT WINAPI RenameItem(void *, const WCHAR *, DWORD, void **) = 0;
+    virtual HRESULT WINAPI LinkItem(void *, void *, const WCHAR *, DWORD, void **) = 0;
+    virtual HRESULT WINAPI ApplyPropertiesToItem(void *, void **) = 0;
+    virtual HRESULT WINAPI GetDefaultDestinationName(void *, void *, WCHAR **) = 0;
+    virtual HRESULT WINAPI EnterFolder(void *) = 0;
+    virtual HRESULT WINAPI LeaveFolder(void *) = 0;
+};
+
+struct ITransferDestination_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI Advise(void *, DWORD *) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD) = 0;
+    virtual HRESULT WINAPI CreateItem(const WCHAR *, DWORD, uint64_t, DWORD, const GUID &, void **, const GUID &, void **) = 0;
+};
+
+static const GUID IID_ITransferSource_s32 = { 0x00adb003, 0xbde9, 0x45c6, { 0x8e, 0x29, 0xd0, 0x9f, 0x93, 0x53, 0xe1, 0x08 } };
+static const GUID IID_ITransferDestination_s32 = { 0x48addd32, 0x3ca5, 0x4124, { 0xab, 0xe3, 0xb5, 0xa7, 0x25, 0x31, 0xb2, 0x07 } };
+
+class TransferStub_s32 final : public ITransferSource_s32, public ITransferDestination_s32 {
+    LONG refs_ = 1;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_ITransferSource_s32) {
+            AddRef();
+            *out = static_cast<ITransferSource_s32 *>(this);
+            return S_OK;
+        }
+        if (*piid == IID_ITransferDestination_s32) {
+            AddRef();
+            *out = static_cast<ITransferDestination_s32 *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Advise(void *, DWORD *c) override { if (c && tt_shell::can_write(c, sizeof(*c))) *c = 0; return E_NOTIMPL; }
+    HRESULT WINAPI Unadvise(DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetProperties(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI OpenItem(void *, DWORD, const GUID &, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI MoveItem(void *, void *, const WCHAR *, DWORD, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI RecycleItem(void *, void *, DWORD, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI RemoveItem(void *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI RenameItem(void *, const WCHAR *, DWORD, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI LinkItem(void *, void *, const WCHAR *, DWORD, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ApplyPropertiesToItem(void *, void **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetDefaultDestinationName(void *, void *, WCHAR **p) override { if (p && tt_shell::can_write(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnterFolder(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI LeaveFolder(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateItem(const WCHAR *, DWORD, uint64_t, DWORD, const GUID &, void **p1, const GUID &, void **p2) override
+    {
+        if (p1 && tt_shell::can_write(p1, sizeof(*p1))) *p1 = nullptr;
+        if (p2 && tt_shell::can_write(p2, sizeof(*p2))) *p2 = nullptr;
+        return E_NOTIMPL;
+    }
+};
+
 } /* namespace tt_shell32_pidl_com */
 
 namespace {
@@ -533,6 +607,36 @@ public:
             *out = static_cast<IPersistIDList_s32 *>(p);
             return p ? S_OK : E_OUTOFMEMORY;
         }
+        if (*piid == IID_IShellItemImageFactory_s32) {
+            struct ImgFactory final : public tt::Com<ImgFactory, IShellItemImageFactory_s32> {
+                ShellItem2Impl *owner_;
+                explicit ImgFactory(ShellItem2Impl *o) : owner_(o) { owner_->AddRef(); }
+                ~ImgFactory() { owner_->Release(); }
+                HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return owner_->QueryInterface(r, p); }
+                HRESULT WINAPI GetImage(SIZE_s32 sz, int, HANDLE *phbm) override
+                {
+                    if (!phbm || !tt_shell::can_write(phbm, sizeof(*phbm))) return E_INVALIDARG;
+                    *phbm = nullptr;
+                    if (sz.cx <= 0 || sz.cy <= 0) return E_INVALIDARG;
+                    struct { DWORD sz; LONG w, h; WORD pl, bpp; DWORD comp, img; LONG x, y; DWORD clr, imp; } bmi = {};
+                    bmi.sz = sizeof(bmi);
+                    bmi.w = sz.cx;
+                    bmi.h = -sz.cy;
+                    bmi.pl = 1;
+                    bmi.bpp = 32;
+                    bmi.comp = 0 /* BI_RGB */;
+                    void *bits = nullptr;
+                    auto cds = TT_BUILTIN_FN("gdi32", CreateDIBSection, HANDLE, HANDLE, const void *, UINT, void **, HANDLE, DWORD);
+                    HANDLE hbm = cds ? cds(nullptr, &bmi, 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0) : nullptr;
+                    if (!hbm) return E_OUTOFMEMORY;
+                    *phbm = hbm;
+                    return S_OK;
+                }
+            };
+            auto *f = new (std::nothrow) ImgFactory(this);
+            *out = static_cast<IShellItemImageFactory_s32 *>(f);
+            return f ? S_OK : E_OUTOFMEMORY;
+        }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -565,7 +669,7 @@ public:
             parent->Release();
             return hr;
         }
-        static const GUID BHID_SFViewObject_s32 = { 0x3981e225, 0xf559, 0x11d3, { 0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5 } };
+        static const GUID BHID_SFViewObject_s32 = { 0x3981e226, 0xf559, 0x11d3, { 0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5 } };
         if (bhid == BHID_SFViewObject_s32) {
             IShellFolder_s32 *sf = nullptr;
             HRESULT hr = BindToHandler(pbc, BHID_SFObject_s32, IID_IShellFolder_s32, (void **)&sf);
@@ -574,7 +678,7 @@ public:
             sf->Release();
             return hr;
         }
-        static const GUID BHID_Storage_s32 = { 0x3981e226, 0xf559, 0x11d3, { 0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5 } };
+        static const GUID BHID_Storage_s32 = { 0x3981e227, 0xf559, 0x11d3, { 0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5 } };
         static const GUID BHID_Stream_s32 = { 0x1cebb3ab, 0x7c10, 0x499a, { 0xa4, 0x17, 0x92, 0xca, 0x16, 0xc4, 0xcb, 0x83 } };
         static const GUID BHID_StorageEnum_s32 = { 0x4621a4e3, 0xf0d6, 0x4773, { 0x8a, 0x9c, 0x46, 0xe7, 0x7b, 0x17, 0x48, 0x40 } };
         static const GUID BHID_EnumItems_s32 = { 0x94f60519, 0x2850, 0x4924, { 0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39 } };
@@ -582,6 +686,8 @@ public:
         static const GUID BHID_ThumbnailHandler_s32 = { 0x7b2e650a, 0x8e20, 0x4f4a, { 0xb0, 0x9e, 0x65, 0x97, 0xaf, 0xc7, 0x2f, 0xb0 } };
         static const GUID BHID_AssociationArray_s32 = { 0xbea9ef17, 0x82f1, 0x4f60, { 0x92, 0x84, 0x4f, 0x8d, 0xb7, 0x5c, 0x3b, 0xe9 } };
         static const GUID BHID_EnumAssocHandlers_s32 = { 0xb8ab0b9c, 0xc2ec, 0x4f7a, { 0x91, 0x8d, 0x31, 0x49, 0x00, 0xe6, 0x28, 0x0a } };
+        static const GUID BHID_Transfer_s32 = { 0xd5e346a1, 0xf753, 0x4932, { 0xb4, 0x03, 0x45, 0x74, 0x80, 0x0e, 0x24, 0x98 } };
+        static const GUID BHID_Filter_s32 = { 0x38d08778, 0xf557, 0x4690, { 0x9e, 0xbf, 0xba, 0x54, 0x70, 0x6a, 0xd8, 0xf7 } };
         if (bhid == BHID_Stream_s32 && !eff_path().empty()) {
             auto gfa = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
             DWORD a = gfa ? gfa(eff_path().c_str()) : 0xFFFFFFFFu;
@@ -635,11 +741,26 @@ public:
         }
         if (bhid == BHID_LinkTargetItem_s32 || bhid == BHID_EnumAssocHandlers_s32) return E_NOINTERFACE;
         if (bhid == BHID_ThumbnailHandler_s32) return E_INVALIDARG;
+        if (bhid == BHID_Transfer_s32) {
+            auto *stub = new (std::nothrow) tt_shell32_pidl_com::TransferStub_s32();
+            if (!stub) return E_OUTOFMEMORY;
+            HRESULT hr = stub->QueryInterface(riid, ppv);
+            stub->Release();
+            return hr;
+        }
+        if (bhid == BHID_Filter_s32) {
+            if (riid == IID_IUnknown) {
+                AddRef();
+                *ppv = static_cast<IShellItem2_s32 *>(this);
+                return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
         if (bhid == BHID_PropertyStore_s32) {
             if (loc().kind == tt_shell::Ns::Desktop) return E_NOINTERFACE;
             return GetPropertyStore(0, riid, ppv);
         }
-        return E_NOTIMPL;
+        return (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
     }
 
     HRESULT WINAPI GetParent(IShellItem_s32 **ppsi) override
@@ -1581,8 +1702,8 @@ static WINAPI HRESULT tt_SHGetKnownFolderIDList(const GUID *rfid, DWORD dwFlags,
 
 static WINAPI HRESULT tt_SHGetSpecialFolderLocation(HWND hwnd, int csidl, void **ppidl)
 {
-    HRESULT hr = tt_SHGetFolderLocation(hwnd, csidl | 0x8000 /* CSIDL_FLAG_CREATE */, nullptr, 0, ppidl);
-    return hr < 0 ? E_INVALIDARG : hr;
+    HRESULT hr = tt_SHGetFolderLocation(hwnd, csidl, nullptr, 0, ppidl);
+    return hr;
 }
 
 static WINAPI BOOL tt_ILIsEqual(const void *a, const void *b)
@@ -1879,6 +2000,30 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
         if (hr >= 0) hr = items.size() != 1 ? E_NOINTERFACE : tt_SHGetIDListFromObject(items[0], ppidl);
         for (auto *i : items) i->Release();
         return hr;
+    }
+    IParentAndItem_s32 *pai = nullptr;
+    if (obj->QueryInterface(IID_IParentAndItem_s32, (void **)&pai) >= 0 && pai) {
+        void *p_parent = nullptr, *p_child = nullptr;
+        HRESULT hr = pai->GetParentAndItem(&p_parent, nullptr, &p_child);
+        pai->Release();
+        if (hr >= 0) {
+            auto comb = TT_BUILTIN_FN("shell32", ILCombine, void *, const void *, const void *);
+            void *res = comb ? comb(p_parent, p_child) : nullptr;
+            if (p_parent) sh_free_mem(p_parent);
+            if (p_child) sh_free_mem(p_child);
+            if (res) { *ppidl = res; return S_OK; }
+        }
+    }
+    IFolderView_s32 *fv = nullptr;
+    if (obj->QueryInterface(IID_IFolderView_s32, (void **)&fv) >= 0 && fv) {
+        IPersistFolder2_s32 *fpf = nullptr;
+        HRESULT hr = fv->GetFolder(IID_IPersistFolder2_s32, (void **)&fpf);
+        fv->Release();
+        if (hr >= 0 && fpf) {
+            hr = fpf->GetCurFolder(ppidl);
+            fpf->Release();
+            if (hr >= 0) return hr;
+        }
     }
     return E_NOINTERFACE;
 }
@@ -2365,11 +2510,14 @@ static WINAPI HRESULT tt_SHSetFolderPathA(int csidl, HANDLE hToken, DWORD dwFlag
     if (!pszPath || !tt_shell::can_read(pszPath, 1)) return E_INVALIDARG;
     return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
 }
+extern "C" bool tt_custom_kf_set_path(const GUID *id, DWORD flags, const WCHAR *path, HRESULT *out_hr);
 static WINAPI HRESULT tt_SHSetKnownFolderPath(const GUID *rfid, DWORD dwFlags, HANDLE hToken, const WCHAR *pszPath)
 {
-    (void)dwFlags; (void)hToken;
+    (void)hToken;
     if (!rfid || !tt_shell::can_read(rfid, sizeof(GUID)) || !pszPath || !tt_shell::can_read(pszPath, sizeof(WCHAR)))
         return E_INVALIDARG;
+    HRESULT hr = (HRESULT)0x80070005u;
+    if (tt_custom_kf_set_path(rfid, dwFlags, pszPath, &hr)) return hr;
     return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
 }
 

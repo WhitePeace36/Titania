@@ -429,7 +429,37 @@ static WINAPI LONG tt_SHLoadIndirectString(const WCHAR *src, WCHAR *out, UINT ca
 {
     (void)reserved;
     if (!src || !out || !cap) return E_INVALIDARG;
-    if (src[0] == '@') { out[0] = 0; return E_FAIL; }
+    if (src[0] == '@') {
+        out[0] = 0;
+        shl::wstr s(src + 1);
+        size_t comma = s.rfind(u',');
+        if (comma == shl::wstr::npos || comma == 0) return E_FAIL;
+        shl::wstr mod = s.substr(0, comma);
+        shl::wstr id_s = s.substr(comma + 1);
+        uint64_t res_id = 0;
+        bool neg = false;
+        size_t i = 0;
+        if (i < id_s.size() && id_s[i] == u'-') { neg = true; i++; }
+        if (i >= id_s.size() || id_s[i] < u'0' || id_s[i] > u'9') return E_FAIL;
+        for (; i < id_s.size() && id_s[i] >= u'0' && id_s[i] <= u'9'; i++) {
+            res_id = res_id * 10 + (uint64_t)(id_s[i] - u'0');
+            if (res_id > 0xFFFFu) return E_FAIL;
+        }
+        if (!neg || res_id == 0) return E_FAIL;
+        if (mod.find(u'%') != shl::wstr::npos) {
+            WCHAR exp[1024] = {};
+            auto ees = SHL_API("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
+            if (ees && ees(mod.c_str(), exp, 1024) > 0) mod = exp;
+        }
+        auto lle = SHL_API("kernel32", LoadLibraryExW, HANDLE, const WCHAR *, HANDLE, DWORD);
+        auto fl  = SHL_API("kernel32", FreeLibrary, BOOL, HANDLE);
+        auto ls  = SHL_API("user32", LoadStringW, int, HANDLE, UINT, WCHAR *, int);
+        HANDLE hmod = lle ? lle(mod.c_str(), nullptr, 0x00000022u /* LOAD_LIBRARY_AS_DATAFILE|LOAD_LIBRARY_AS_IMAGE_RESOURCE */) : nullptr;
+        if (!hmod) return E_FAIL;
+        int n = ls ? ls(hmod, (UINT)res_id, out, (int)cap) : 0;
+        if (fl) fl(hmod);
+        return n > 0 ? S_OK : E_FAIL;
+    }
     put(out, W(src), cap);
     return S_OK;
 }

@@ -28,6 +28,7 @@
 #include <signal.h>
 #include <new>
 extern "C" void tt_com_safe_release(void *);
+extern "C" bool tt_custom_kf_get_path(const GUID *id, DWORD flags, WCHAR **out, HRESULT *out_hr);
 
 /* ------------------------------------------------------------------ shell32: known folders */
 
@@ -81,8 +82,9 @@ static const char *shell_folder_name(int csidl, bool *common)
 }
 /* CSIDL -> default Windows location; base: an environment variable (or a literal path) plus a suffix */
 /* def: the default location (SHGFP_TYPE_DEFAULT), not a redirection in User Shell Folders */
-static bool folder_path(int csidl, char *out, size_t n, bool def = false)
+static bool folder_path(int csidl, char *out, size_t n, bool def = false, bool *out_redirected = nullptr)
 {
+    if (out_redirected) *out_redirected = false;
     /* a 32-bit program on 64-bit Windows (WOW64) gets the (x86) folders for the plain CSIDLs */
 #define PF_NATIVE (sizeof(void *) == 4 ? "C:\\Program Files (x86)" : "C:\\Program Files")
     static const struct { int id; const char *base, *sub; } map[] = {
@@ -134,16 +136,28 @@ static bool folder_path(int csidl, char *out, size_t n, bool def = false)
         if (e.id != (csidl & 0xFF)) continue;
         bool common = false;
         const char *name = shell_folder_name(e.id, &common);
+        char def_buf[MAX_PATH * 4] = {};
+        char *v = e.base[1] == ':' ? strdup(e.base) : tt_env_get(e.base);
+        if (v) { snprintf(def_buf, sizeof def_buf, "%s%s", v, e.sub); free(v); }
         if (!name || def || !shell_folder_value(common, name, out, n)) {
-            char *v = e.base[1] == ':' ? strdup(e.base) : tt_env_get(e.base);
-            if (!v) return false;
-            snprintf(out, n, "%s%s", v, e.sub);
-            free(v);
+            if (!def_buf[0]) return false;
+            snprintf(out, n, "%s", def_buf);
+        } else if (out_redirected && def_buf[0] && strcasecmp(out, def_buf) != 0) {
+            *out_redirected = true;
         }
         if (e.id == 0x00 || e.id == 0x05 || e.id == 0x10) ensure_dir(out);   /* Desktop and Documents always exist */
         return true;
     }
     return false;
+}
+static bool dir_exists_win(const char *winpath)
+{
+    char *u = tt_win_to_unix(winpath);
+    if (!u) return false;
+    struct stat st = {};
+    bool ok = (stat(u, &st) == 0 && S_ISDIR(st.st_mode));
+    free(u);
+    return ok;
 }
 /* the path is NUL-terminated even on failure; a CSIDL without a file system path (virtual folders,
  * unknown numbers) are E_INVALIDARG; of the flags only SHGFP_TYPE_DEFAULT (bit 0) counts (Windows: 2 is current) */
@@ -160,8 +174,11 @@ static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, L
     if (!path) return E_INVALIDARG;  /* review F12: wrote through NULL */
     *path = 0;
     if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
-    if (!folder_path(csidl, p, sizeof p, f & 1)) return E_INVALIDARG;
+    bool redirected = false;
+    if (!folder_path(csidl, p, sizeof p, f & 1, &redirected)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
+    else if (redirected && !(f & 1) && !(csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) && !dir_exists_win(p))
+        return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     tt_utf8_to_utf16(p, -1, path, MAX_PATH);
     path[MAX_PATH - 1] = 0;
     tt_set_last_error(0);
@@ -173,8 +190,11 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
     if (!path) return E_INVALIDARG;
     *path = 0;
     if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
-    if (!folder_path(csidl, p, sizeof p, f & 1)) return E_INVALIDARG;
+    bool redirected = false;
+    if (!folder_path(csidl, p, sizeof p, f & 1, &redirected)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
+    else if (redirected && !(f & 1) && !(csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) && !dir_exists_win(p))
+        return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     tt::UA a(p);   /* the ANSI code page */
     snprintf(path, MAX_PATH, "%s", a.c_str());
     tt_set_last_error(0);
@@ -367,7 +387,11 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
         if (found && (k.always_create || create)) ensure_dir(p);
         break;
     }
-    if (!found) return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+    if (!found) {
+        HRESULT chr = E_FAIL;
+        if (tt_custom_kf_get_path(id, f, out, &chr)) return chr;
+        return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+    }
     WCHAR *w = tt_u2w(p, -1);
     if (!w) return E_OUTOFMEMORY;
     size_t l = (tt_wcslen(w) + 1) * 2;

@@ -10,6 +10,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "shell32_ns.h"
+#include "lnk.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -561,7 +562,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     e->hProcess = nullptr;
     return 30; /* SE_ERR_DDEFAIL */
 }
-static int shell_execute(SEIW *e)
+static int shell_execute(SEIW *e, int depth = 0)
 {
     /* no file name: the item lpIDList names (SEE_MASK_IDLIST / INVOKEIDLIST; audit2 3.5: "open the install folder"
      * of launchers built on PIDLs failed with SE_ERR_FNF). A PIDL without a file system path: not found. */
@@ -637,12 +638,76 @@ static int shell_execute(SEIW *e)
         if (!url) prog = program_class(cname);   /* exefile & co. run the file itself, whatever HKCR says */
         if (!prog && !cname.empty()) {
             std::u16string progid;
-            found = (cr_str(cname, nullptr, &progid) && !progid.empty() && cr_verb(progid, verb, &cmd, &verb_key)) ||
-                    cr_verb(cname, verb, &cmd, &verb_key);
+            /* Only file extensions (starting with '.') redirect through their default value to a ProgID;
+             * a ProgID name like "qqqq" is looked up directly without dereferencing its default value. */
+            if (cname[0] == u'.' && cr_str(cname, nullptr, &progid) && !progid.empty()) {
+                if (!url) prog = program_class(progid);
+                if (!prog) found = cr_verb(progid, verb, &cmd, &verb_key);
+            }
+            if (!prog && !found) found = cr_verb(cname, verb, &cmd, &verb_key);
         }
     } else if (url) {
-        found = cr_verb(scheme_of(file), verb, &cmd, &verb_key);
+        std::u16string scheme = scheme_of(file), proto_mark;
+        found = cr_str(scheme, u"URL Protocol", &proto_mark) && cr_verb(scheme, verb, &cmd, &verb_key);
     } else {
+        if (depth == 0 && ieq(ext, ".lnk")) {
+            tt::U8 f8((const WCHAR *)file.c_str());
+            char *up = tt_win_to_unix(f8.c_str());
+            std::vector<uint8_t> bytes;
+            if (up) {
+                int fd = open(up, O_RDONLY | O_CLOEXEC);
+                free(up);
+                if (fd >= 0) {
+                    struct stat st = {};
+                    if (!fstat(fd, &st) && st.st_size > 0 && st.st_size <= 4 * 1024 * 1024) {
+                        bytes.resize((size_t)st.st_size);
+                        size_t got = 0;
+                        while (got < bytes.size()) {
+                            ssize_t r = read(fd, bytes.data() + got, bytes.size() - got);
+                            if (r < 0 && errno == EINTR) continue;
+                            if (r <= 0) break;
+                            got += (size_t)r;
+                        }
+                        bytes.resize(got);
+                    }
+                    close(fd);
+                }
+            }
+            tt_lnk lnk;
+            if (!bytes.empty() && tt_lnk_parse(bytes.data(), bytes.size(), lnk)) {
+                std::u16string tgt((const char16_t *)lnk.path.c_str());
+                if (tgt.empty() && !lnk.env_target.empty()) {
+                    typedef DWORD (WINAPI *ees_t)(LPCWSTR, LPWSTR, DWORD);
+                    WCHAR exp[2048] = {};
+                    DWORD en = k32<ees_t>("ExpandEnvironmentStringsW") ? k32<ees_t>("ExpandEnvironmentStringsW")(lnk.env_target.c_str(), exp, 2048) : 0;
+                    if (en && en < 2048) tgt.assign((const char16_t *)exp);
+                }
+                if (tgt.empty() && !lnk.relpath.empty()) {
+                    size_t sl = file.find_last_of(u"\\/");
+                    if (sl != std::u16string::npos)
+                        tgt = file.substr(0, sl + 1) + std::u16string((const char16_t *)lnk.relpath.c_str());
+                }
+                if (!tgt.empty()) {
+                    std::u16string lnk_args((const char16_t *)lnk.args.c_str());
+                    std::u16string comb_params = (!lnk_args.empty() && !a.params.empty())
+                        ? (lnk_args + u" " + a.params)
+                        : (!lnk_args.empty() ? lnk_args : a.params);
+                    std::u16string wd = has_dir ? a.dir : std::u16string((const char16_t *)lnk.workdir.c_str());
+                    SEIW e2 = *e;
+                    e2.fMask &= ~(SEE_MASK_IDLIST | 0x200u /* SEE_MASK_DOENVSUBST */);
+                    e2.lpIDList = nullptr;
+                    e2.lpFile = (LPCWSTR)tgt.c_str();
+                    e2.lpParameters = comb_params.empty() ? nullptr : (LPCWSTR)comb_params.c_str();
+                    e2.lpDirectory = wd.empty() ? nullptr : (LPCWSTR)wd.c_str();
+                    if (lnk.show > 0 && !e->nShow) e2.nShow = lnk.show;
+                    e2.hProcess = nullptr;
+                    int rr = shell_execute(&e2, depth + 1);
+                    e->hProcess = e2.hProcess;
+                    return rr;
+                }
+            }
+            return 31;
+        }
         for (int i = 0; i < 5; i++) if (ieq(ext, program_exts[i])) prog = i + 1;
         if (!prog && !ext.empty()) {
             std::u16string progid;
@@ -1460,7 +1525,103 @@ static WINAPI void tt_ILFree(void *pidl) { if (pidl) if (auto fn = TT_BUILTIN_FN
 #define SHELL_NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { return E_NOTIMPL_; }
 extern HRESULT tt_shell32_get_desktop_folder(void **out);   /* shell32_pidl.cpp */
 static WINAPI HRESULT tt_SHGetDesktopFolder(void **out) { return tt_shell32_get_desktop_folder(out); }
-SHELL_NOTIMPL(SHOpenFolderAndSelectItems, const void *folder, UINT n, const void **items, DWORD flags)
+struct OpenFolderCtx {
+    std::u16string title;
+    HANDLE ready_ev;
+    LONG refs;
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (ready_ev) {
+                if (auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))
+                    ch(ready_ev);
+            }
+            delete this;
+        }
+    }
+};
+static LRESULT WINAPI cabinet_folder_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
+    if (msg == 0x0002 /* WM_DESTROY */) { if (pqm) pqm(0); return 0; }
+    return def ? def(hwnd, msg, wp, lp) : 0;
+}
+TT_IMAGE_PROCS("shell32", wndproc_cabinet_folder, (void *)cabinet_folder_wndproc)
+
+static DWORD WINAPI open_folder_thread(void *arg)
+{
+    OpenFolderCtx *ctx = (OpenFolderCtx *)arg;
+    std::u16string title = std::move(ctx->title);
+
+    static const WCHAR cls[] = { 'C','a','b','i','n','e','t','W','C','l','a','s','s',0 };
+    static pthread_once_t reg_once = PTHREAD_ONCE_INIT;
+    pthread_once(&reg_once, [] {
+        struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
+        wc.proc = (void *)cabinet_folder_wndproc;
+        wc.name = cls;
+        if (auto rfn = (WORD (WINAPI *)(const void *))tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
+    });
+    typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
+    auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
+    auto se = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+    HWND hw = cw ? cw(0, cls, (const WCHAR *)title.c_str(), 0x00CF0000u /* WS_OVERLAPPEDWINDOW */, 0, 0, 400, 300, nullptr, nullptr, nullptr, nullptr) : nullptr;
+    if (se && ctx->ready_ev) se(ctx->ready_ev);
+    ctx->release();
+    if (!hw) return 0;
+
+    struct { HWND h; UINT m; WPARAM w; LPARAM l; DWORD t; int x, y; } msg = {};
+    auto gm = (BOOL (WINAPI *)(void *, HWND, UINT, UINT))tt_builtin_lookup("user32", "GetMessageW");
+    auto tm = (BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage");
+    auto dm = (LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageW");
+    while (gm && gm(&msg, nullptr, 0, 0) > 0) {
+        if (tm) tm(&msg);
+        if (dm) dm(&msg);
+    }
+    return 0;
+}
+
+static WINAPI HRESULT tt_SHOpenFolderAndSelectItems(const void *folder, UINT n, const void **items, DWORD flags)
+{
+    (void)items; (void)flags;
+    if (!folder) return E_INVALIDARG_;
+    WCHAR path[1024] = {};
+    auto gp = TT_BUILTIN_FN("shell32", SHGetPathFromIDListW, BOOL, const void *, WCHAR *);
+    std::u16string title = u"Explorer";
+    if (gp && gp(folder, path) && path[0]) {
+        std::u16string p((const char16_t *)path);
+        while (p.size() > 3 && (p.back() == u'\\' || p.back() == u'/')) p.pop_back();
+        if (n == 0) {
+            size_t sep = p.find_last_of(u"\\/");
+            if (sep != std::u16string::npos && sep > 0) p.resize(sep);
+            while (p.size() > 3 && (p.back() == u'\\' || p.back() == u'/')) p.pop_back();
+        }
+        size_t sep = p.find_last_of(u"\\/");
+        title = (sep != std::u16string::npos && sep + 1 < p.size()) ? p.substr(sep + 1) : p;
+    }
+    auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+    auto ct = (HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *))tt_builtin_lookup("kernel32", "CreateThread");
+    auto wf = (DWORD (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "WaitForSingleObject");
+    auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    if (ce && ct) {
+        HANDLE ev = ce(nullptr, TRUE, FALSE, nullptr);
+        auto *ctx = new (std::nothrow) OpenFolderCtx{ title, ev, 2 };
+        if (ctx) {
+            HANDLE th = ct(nullptr, 0, open_folder_thread, ctx, 0, nullptr);
+            if (th) {
+                if (wf && ev) wf(ev, 2000);
+                if (ch) ch(th);
+                ctx->release();
+            } else {
+                ctx->release();
+                ctx->release();
+            }
+        } else if (ch && ev) {
+            ch(ev);
+        }
+    }
+    return 0;
+}
 SHELL_NOTIMPL(SHOpenWithDialog, HWND h, const void *info)
 SHELL_NOTIMPL(SHCreateAssociationRegistration, const GUID *iid, void **out)
 extern int tt_shfileinfo_stock_index(UINT res);   /* shfileinfo.cpp */

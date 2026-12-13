@@ -314,11 +314,15 @@ typedef struct { HANDLE hIcon; int iIcon; DWORD dwAttributes; char szDisplayName
 static WINAPI DWORD_PTR tt_SHGetFileInfoA(LPCSTR path, DWORD attrs, SHFILEINFOA_ *info, UINT n, UINT flags)
 {
     SHFILEINFOW_ w = {};
-    if (info && n >= sizeof *info) w.dwAttributes = info->dwAttributes;
+    if (info && n >= sizeof *info) {
+        w.hIcon = info->hIcon;
+        w.iIcon = info->iIcon;
+        w.dwAttributes = info->dwAttributes;
+    }
     tt::A16 p((flags & SHGFI_PIDL_) || !path ? "" : path);
     LPCWSTR wp = (flags & SHGFI_PIDL_) ? (LPCWSTR)path : path ? p.c_str() : nullptr;
     DWORD_PTR r = api<DWORD_PTR (WINAPI *)(LPCWSTR, DWORD, SHFILEINFOW_ *, UINT, UINT)>("shell32", "SHGetFileInfoW")(wp, attrs, info ? &w : nullptr, info ? sizeof w : 0, flags);
-    if (info && n >= sizeof *info) {
+    if (r && info && n >= sizeof *info) {
         info->hIcon = w.hIcon; info->iIcon = w.iIcon; info->dwAttributes = w.dwAttributes;
         to_ansi(w.szDisplayName, -1, info->szDisplayName, sizeof info->szDisplayName);
         to_ansi(w.szTypeName, -1, info->szTypeName, sizeof info->szTypeName);
