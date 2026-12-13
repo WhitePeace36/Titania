@@ -179,6 +179,31 @@ static void test_apiset_win26100(void)
             if (m) FreeLibrary(m);
         }
     }
+
+    /* Verify GetProcAddress resolves real exports through redirected API-sets (including gdi32full -> usp10) */
+    static const struct { const char *dll, *sym; } proc_checks[] = {
+        { "ext-ms-win-usp10-l1-1-0.dll",               "ScriptItemize" },
+        { "ext-ms-win-usp10-l1-1-0.dll",               "ScriptShape" },
+        { "ext-ms-win-usp10-l1-1-0.dll",               "LpkPresent" },
+        { "gdi32full.dll",                             "ScriptItemize" },
+        { "ext-ms-win-gdi-draw-l1-1-3.dll",            "BitBlt" },
+        { "api-ms-win-appmodel-runtime-l1-1-7.dll",    "GetCurrentPackageFullName" },
+        { "api-ms-win-core-com-l2-1-1.dll",            "StgCreateDocfile" },
+        { "api-ms-win-core-slapi-l1-1-0.dll",          "SLGetWindowsInformation" },
+        { "api-ms-win-core-winrt-robuffer-l1-1-0.dll", "RoGetBufferMarshaler" },
+        { "api-ms-win-mm-misc-l1-1-1.dll",             "waveOutGetNumDevs" },
+        { "api-ms-win-mm-time-l1-1-0.dll",             "timeGetTime" },
+        { "api-ms-win-ro-typeresolution-l1-1-1.dll",   "RoParseTypeName" },
+        { "api-ms-win-shell-namespace-l1-1-1.dll",     "SHCreateItemFromParsingName" },
+        { "api-ms-win-security-provider-l1-1-0.dll",   "GetNamedSecurityInfoW" },
+    };
+    for (size_t i = 0; i < sizeof(proc_checks) / sizeof(proc_checks[0]); i++) {
+        HMODULE m = LoadLibraryA(proc_checks[i].dll);
+        FARPROC p = m ? GetProcAddress(m, proc_checks[i].sym) : NULL;
+        CHECK(m != NULL && p != NULL, "GetProcAddress(%s!%s) failed err=%lu",
+              proc_checks[i].dll, proc_checks[i].sym, (unsigned long)GetLastError());
+        if (m) FreeLibrary(m);
+    }
 }
 
 /* ---- 2. WinRT 19/19 ---- */
@@ -319,6 +344,38 @@ static void test_winrt_19(void)
     if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     CHECK(sta_hr == S_OK, "InputPane in STA expected S_OK, got 0x%08lx", (unsigned long)sta_hr);
 
+    /* Bonus: CryptographicBuffer::DecodeFromBase64String invalid Base64 -> NTE_BAD_DATA (0x80090005) */
+    {
+        static const GUID kIID_ICryptoBufStatics = { 0x320B7E22, 0x3CB0, 0x4CDF, { 0x86,0x63,0x1D,0x28,0x91,0x00,0x65,0xEB } };
+        typedef struct {
+            IInspVtbl base;
+            void *Compare, *GenerateRandom, *GenerateRandomNumber, *CreateFromByteArray, *CopyToByteArray;
+            void *DecodeFromHexString, *EncodeToHexString;
+            HRESULT (WINAPI *DecodeFromBase64String)(void *, HSTRING_, void **);
+        } ICryptoBufStaticsVtbl;
+        typedef struct { ICryptoBufStaticsVtbl *v; } ICryptoBufStatics;
+        const WCHAR *cn = L"Windows.Security.Cryptography.CryptographicBuffer";
+        HSTRING_ hs = NULL;
+        wcs(cn, (UINT32)wcslen(cn), &hs);
+        ICryptoBufStatics *cs = NULL;
+        CHECK(ro_af(hs, &kIID_ICryptoBufStatics, (void **)&cs) == S_OK && cs, "CryptographicBuffer statics");
+        if (cs) {
+            static const WCHAR *const bad_b64[] = { L"abc", L"!!!!", L"A=AA" };
+            for (size_t i = 0; i < sizeof(bad_b64) / sizeof(bad_b64[0]); i++) {
+                HSTRING_ b = NULL;
+                void *buf = (void *)0x1234;
+                wcs(bad_b64[i], (UINT32)wcslen(bad_b64[i]), &b);
+                HRESULT hr = cs->v->DecodeFromBase64String(cs, b, &buf);
+                CHECK(hr == (HRESULT)0x80090005 && buf == NULL,
+                      "DecodeFromBase64String(%ls) expected 0x80090005, got 0x%08lx buf=%p",
+                      bad_b64[i], (unsigned long)hr, buf);
+                wds(b);
+            }
+            cs->v->base.Release(cs);
+        }
+        wds(hs);
+    }
+
     if (ro_uninit) ro_uninit();
 }
 
@@ -367,6 +424,15 @@ static void test_com_surface(DWORD coinit)
         if (u) {
             CHECK(IUnknown_QueryInterface(u, &kIID_IPSFactoryBuffer, &psf) == S_OK && psf, "PSFactoryBuffer QI IPSFactoryBuffer");
             CHECK(IUnknown_QueryInterface(u, &IID_IClassFactory, (void **)&cf) == S_OK && cf, "PSFactoryBuffer QI IClassFactory");
+            /* Canonical IUnknown identity across Ole32PSFactoryBuffer::ClassFactoryTearOff */
+            if (psf && cf) {
+                IUnknown *u_psf = NULL, *u_cf = NULL;
+                CHECK(IUnknown_QueryInterface((IUnknown *)psf, &IID_IUnknown, (void **)&u_psf) == S_OK &&
+                      IClassFactory_QueryInterface(cf, &IID_IUnknown, (void **)&u_cf) == S_OK &&
+                      u_psf == u && u_cf == u, "PSFactoryBuffer canonical IUnknown identity");
+                if (u_psf) IUnknown_Release(u_psf);
+                if (u_cf) IUnknown_Release(u_cf);
+            }
             if (psf) IUnknown_Release((IUnknown *)psf);
             if (cf) IClassFactory_Release(cf);
             IUnknown_Release(u);
@@ -405,13 +471,19 @@ static void test_com_surface(DWORD coinit)
         if (inst) IUnknown_Release(inst);
     }
 
-    /* Verify ClassMoniker IMarshal roundtrip */
+    /* Verify ClassMoniker IMarshal identity + full CoMarshalInterface/CoUnmarshalInterface/CoReleaseMarshalData roundtrip */
     {
         IMoniker *cm = NULL;
         CHECK(CreateClassMoniker(&kCLSID_FileMoniker, &cm) == S_OK && cm, "CreateClassMoniker");
         if (cm) {
             IMarshal *m = NULL;
+            IUnknown *u_cm = NULL, *u_m = NULL;
             CHECK(IMoniker_QueryInterface(cm, &IID_IMarshal, (void **)&m) == S_OK && m, "ClassMoniker QI IMarshal");
+            CHECK(IMoniker_QueryInterface(cm, &IID_IUnknown, (void **)&u_cm) == S_OK &&
+                  m && IMarshal_QueryInterface(m, &IID_IUnknown, (void **)&u_m) == S_OK &&
+                  u_cm == u_m, "ClassMoniker canonical IUnknown identity");
+            if (u_cm) IUnknown_Release(u_cm);
+            if (u_m) IUnknown_Release(u_m);
             if (m) {
                 CLSID uc = { 0 };
                 DWORD sz = 0;
@@ -419,9 +491,92 @@ static void test_com_surface(DWORD coinit)
                       IsEqualCLSID(&uc, &kCLSID_ClassMoniker), "ClassMoniker GetUnmarshalClass");
                 CHECK(IMarshal_GetMarshalSizeMax(m, &IID_IMoniker, cm, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &sz) == S_OK && sz >= 20,
                       "ClassMoniker GetMarshalSizeMax");
+                CHECK(IMarshal_GetUnmarshalClass(m, &IID_IMoniker, cm, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, NULL) == E_POINTER,
+                      "ClassMoniker GetUnmarshalClass(NULL)");
                 IMarshal_Release(m);
             }
+            IStream *stm = NULL;
+            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "ClassMoniker CreateStreamOnHGlobal");
+            if (stm) {
+                LARGE_INTEGER z = { { 0, 0 } };
+                CHECK(CoMarshalInterface(stm, &IID_IMoniker, (IUnknown *)cm, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK,
+                      "ClassMoniker CoMarshalInterface");
+                IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+                IMoniker *cm2 = NULL;
+                CHECK(CoUnmarshalInterface(stm, &IID_IMoniker, (void **)&cm2) == S_OK && cm2,
+                      "ClassMoniker CoUnmarshalInterface");
+                if (cm2) {
+                    CHECK(IMoniker_IsEqual(cm, cm2) == S_OK, "ClassMoniker roundtrip IsEqual");
+                    IMoniker_Release(cm2);
+                }
+                IStream_Release(stm);
+            }
             IMoniker_Release(cm);
+        }
+    }
+
+    /* Verify DefaultHandler IMarshal identity + CoMarshalInterface/Unmarshal/ReleaseMarshalData/CoDisconnectObject */
+    {
+        IUnknown *dh = NULL;
+        CHECK(CoCreateInstance(&kCLSID_PSFactoryBuffer, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&dh) == S_OK && dh,
+              "DefaultHandler CoCreateInstance");
+        if (dh) {
+            IMarshal *m = NULL;
+            IUnknown *u_m = NULL;
+            CHECK(IUnknown_QueryInterface(dh, &IID_IMarshal, (void **)&m) == S_OK && m, "DefaultHandler QI IMarshal");
+            if (m) {
+                CHECK(IMarshal_QueryInterface(m, &IID_IUnknown, (void **)&u_m) == S_OK && u_m == dh,
+                      "DefaultHandler canonical IUnknown identity");
+                if (u_m) IUnknown_Release(u_m);
+                CHECK(IMarshal_GetUnmarshalClass(m, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, NULL) == E_POINTER,
+                      "DefaultHandler GetUnmarshalClass(NULL)");
+                CHECK(IMarshal_GetMarshalSizeMax(m, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, NULL) == E_POINTER,
+                      "DefaultHandler GetMarshalSizeMax(NULL)");
+                IMarshal_Release(m);
+            }
+            /* Roundtrip 1: Marshal + Unmarshal */
+            IStream *stm = NULL;
+            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 1");
+            if (stm) {
+                LARGE_INTEGER z = { { 0, 0 } };
+                CHECK(CoMarshalInterface(stm, &IID_IOleObject, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK,
+                      "DefaultHandler CoMarshalInterface 1");
+                IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+                IUnknown *dh2 = NULL;
+                CHECK(CoUnmarshalInterface(stm, &IID_IOleObject, (void **)&dh2) == S_OK && dh2,
+                      "DefaultHandler CoUnmarshalInterface 1");
+                if (dh2) IUnknown_Release(dh2);
+                IStream_Release(stm);
+            }
+            /* Roundtrip 2: Marshal + CoReleaseMarshalData (must succeed cleanly on StdMarshal wire format) */
+            stm = NULL;
+            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 2");
+            if (stm) {
+                LARGE_INTEGER z = { { 0, 0 } };
+                CHECK(CoMarshalInterface(stm, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK,
+                      "DefaultHandler CoMarshalInterface 2");
+                IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+                CHECK(CoReleaseMarshalData(stm) == S_OK, "DefaultHandler CoReleaseMarshalData");
+                IStream_Release(stm);
+            }
+            /* Roundtrip 3: TABLESTRONG Marshal + CoDisconnectObject must evict entry so Unmarshal fails */
+            stm = NULL;
+            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 3");
+            if (stm) {
+                LARGE_INTEGER z = { { 0, 0 } };
+                CHECK(CoMarshalInterface(stm, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG) == S_OK,
+                      "DefaultHandler CoMarshalInterface TABLESTRONG");
+                CHECK(CoDisconnectObject(dh, 0) == S_OK, "DefaultHandler CoDisconnectObject");
+                IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+                IUnknown *dh3 = NULL;
+                HRESULT uhr = CoUnmarshalInterface(stm, &IID_IUnknown, (void **)&dh3);
+                CHECK(FAILED(uhr) && dh3 == NULL,
+                      "DefaultHandler CoUnmarshalInterface after CoDisconnectObject expected failure, got 0x%08lx",
+                      (unsigned long)uhr);
+                if (dh3) IUnknown_Release(dh3);
+                IStream_Release(stm);
+            }
+            IUnknown_Release(dh);
         }
     }
 

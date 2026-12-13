@@ -873,8 +873,8 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
         if (!fn && kernelbase_msvcrt_name(func))
             fn = builtin_lookup_own_only("msvcrt", func);
     }
-    /* Windows 8+ Uniscribe in gdi32, BCrypt* in ncrypt, mswsock exports in wsock32, propsys exports in urlmon */
-    if (!fn && !strcmp(lname, "gdi32") && (!strncmp(func, "Script", 6) || !strcmp(func, "LpkPresent"))) fn = builtin_lookup_own_only("usp10", func);
+    /* Windows 8+ Uniscribe in gdi32/gdi32full, BCrypt* in ncrypt, mswsock exports in wsock32, propsys exports in urlmon */
+    if (!fn && (!strcmp(lname, "gdi32") || !strcmp(lname, "gdi32full")) && (!strncmp(func, "Script", 6) || !strcmp(func, "LpkPresent"))) fn = builtin_lookup_own_only("usp10", func);
     if (!fn && !strcmp(lname, "ncrypt") && !strncmp(func, "BCrypt", 6)) fn = builtin_lookup_own_only("bcrypt", func);
     if (!fn && !strcmp(lname, "wsock32") && func[0] != '#' && !is_per_dll_export(func)) fn = builtin_lookup_own_only("mswsock", func);
     if (!fn && !strcmp(lname, "urlmon") &&

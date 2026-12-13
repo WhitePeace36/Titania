@@ -755,7 +755,7 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "atiadlxy")) fn("atiadlxx", nullptr);
     else if (!strcmp(lname, "winevulkan")) fn("vulkan-1", nullptr);
     else if (!strcmp(lname, "winspool")) fn("winspool.drv", nullptr);
-    else if (!strcmp(lname, "gdi32")) fn("usp10", gdi32_usp10_name);
+    else if (!strcmp(lname, "gdi32") || !strcmp(lname, "gdi32full")) fn("usp10", gdi32_usp10_name);
     else if (!strcmp(lname, "ncrypt")) fn("bcrypt", ncrypt_bcrypt_name);
     else if (!strcmp(lname, "comctl32")) fn("shlwapi", comctl32_shlwapi_name);
     else if (!strcmp(lname, "wsock32")) { fn("ws2_32", nullptr); fn("mswsock", wsock32_mswsock_name); }

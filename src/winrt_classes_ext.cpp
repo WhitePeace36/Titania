@@ -3030,20 +3030,21 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
                 *buffer = b;
                 return S_OK;
             }
-            if ((clean.size() & 3u) != 0) return E_INVALIDARG;
+            constexpr HRESULT NTE_BAD_DATA_ = (HRESULT)0x80090005;
+            if ((clean.size() & 3u) != 0) return NTE_BAD_DATA_;
             std::vector<uint8_t> data;
             data.reserve((clean.size() / 4) * 3);
             for (size_t i = 0; i < clean.size(); i += 4) {
                 int v0 = b64_val(clean[i]);
                 int v1 = b64_val(clean[i + 1]);
-                if (v0 < 0 || v1 < 0) return E_INVALIDARG;
+                if (v0 < 0 || v1 < 0) return NTE_BAD_DATA_;
                 bool p2 = (clean[i + 2] == '=');
                 bool p3 = (clean[i + 3] == '=');
-                if (p2 && !p3) return E_INVALIDARG;
-                if ((p2 || p3) && i + 4 != clean.size()) return E_INVALIDARG;
+                if (p2 && !p3) return NTE_BAD_DATA_;
+                if ((p2 || p3) && i + 4 != clean.size()) return NTE_BAD_DATA_;
                 int v2 = p2 ? 0 : b64_val(clean[i + 2]);
                 int v3 = p3 ? 0 : b64_val(clean[i + 3]);
-                if (v2 < 0 || v3 < 0) return E_INVALIDARG;
+                if (v2 < 0 || v3 < 0) return NTE_BAD_DATA_;
                 uint32_t triple = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) | ((uint32_t)v2 << 6) | (uint32_t)v3;
                 data.push_back((uint8_t)((triple >> 16) & 0xFF));
                 if (!p2) data.push_back((uint8_t)((triple >> 8) & 0xFF));
@@ -9794,7 +9795,6 @@ public:
 TT_GUID(IID_IHolographicSpaceStatics2_,     0x0e777088, 0x75fc, 0x48af, 0x87,0x58, 0x06,0x52,0xf6,0xf0,0x7c,0x59);
 TT_GUID(IID_IHolographicSpaceStatics3_,     0x3b00de3d, 0xb1a3, 0x4dfe, 0x8e,0x79, 0xfe,0xc5,0x90,0x9e,0x6d,0xf8);
 TT_GUID(IID_ISpatialAnchorExporterStatics_, 0xed2507b8, 0x2475, 0x439c, 0x85,0xff, 0x7f,0xed,0x34,0x1f,0xdc,0x88);
-TT_GUID(IID_ISpatialSurfaceObserver_,       0x10b69819, 0xddca, 0x3483, 0xac,0x3a, 0x74,0x8f,0xe8,0xc8,0x6d,0xf5);
 TT_GUID(IID_ISpatialSurfaceObserverStatics_,0x165951ed, 0x2108, 0x4168, 0x91,0x75, 0x87,0xe0,0x27,0xbc,0x92,0x85);
 TT_GUID(IID_ISpatialSurfaceObserverStatics2_,0x0f534261, 0xc55d, 0x4e6b, 0xa8,0x95, 0xa1,0x9d,0xe6,0x9a,0x42,0xe3);
 
@@ -9990,43 +9990,11 @@ public:
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
-struct ISpatialSurfaceObserver_ : tt::IInspectable {
-    virtual HRESULT WINAPI GetObservedSurfaces(tt::IInspectable **v) = 0;
-    virtual HRESULT WINAPI SetBoundingVolume(tt::IInspectable *b) = 0;
-    virtual HRESULT WINAPI SetBoundingVolumes(tt::IInspectable *b) = 0;
-    virtual HRESULT WINAPI add_ObservedSurfacesChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
-    virtual HRESULT WINAPI remove_ObservedSurfacesChanged(EventRegistrationToken t) = 0;
-};
 struct ISpatialSurfaceObserverStatics_ : tt::IInspectable {
     virtual HRESULT WINAPI RequestAccessAsync(IAsyncOperation_<int32_t> **r) = 0;
 };
 struct ISpatialSurfaceObserverStatics2_ : tt::IInspectable {
     virtual HRESULT WINAPI IsSupported(uint8_t *v) = 0;
-};
-
-class SpatialSurfaceObserverImpl final : public ISpatialSurfaceObserver_ {
-    LONG refs_ = 1;
-    ~SpatialSurfaceObserverImpl() = default;
-public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
-        GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_ISpatialSurfaceObserver_) {
-            AddRef(); *ppv = static_cast<ISpatialSurfaceObserver_ *>(this); return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISpatialSurfaceObserver_ }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Perception.Spatial.Surfaces.SpatialSurfaceObserver", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI GetObservedSurfaces(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
-    HRESULT WINAPI SetBoundingVolume(tt::IInspectable *) override { return S_OK; }
-    HRESULT WINAPI SetBoundingVolumes(tt::IInspectable *) override { return S_OK; }
-    HRESULT WINAPI add_ObservedSurfacesChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!probe_out_val(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_ObservedSurfacesChanged(EventRegistrationToken) override { return S_OK; }
 };
 
 class SpatialSurfaceObserverFactory final : public tt::IActivationFactory {
