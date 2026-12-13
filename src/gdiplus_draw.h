@@ -164,7 +164,7 @@ struct RNode {
     int op = 0;               /* RN_COMBINE: a op b */
     RTree a, b;
     UINT size = 1;            /* nodes in this tree (saturating): rn_combine keeps the larger operand on the left */
-    bool swapped = false;     /* RN_COMBINE: a and b (and Exclude/Complement) swapped against the call that made it */
+    bool swapped = false, neg_rect = false;   /* swapped: RN_COMBINE operands swapped; neg_rect: untransformed negative clip rect */
     /* a CombineRegion chain is a left-deep tree as deep as the number of combines: destruction is iterative */
     RNode() = default;
     RNode(RNode &&) = default;
@@ -201,8 +201,12 @@ struct GpGraphics {
     GpState st;
     struct Saved { UINT id; bool container; GpState st; };   /* container: BeginContainer, else SaveGraphics */
     std::vector<Saved> saved;
-    UINT next_state = 1;
     REAL dpix = 96, dpiy = 96;
+    bool printer = false;     /* GetDeviceCaps(TECHNOLOGY) == DT_RASPRINTER: UnitDisplay = 1/100 inch */
+    HANDLE hdc_dib = nullptr; /* DIB section selected in hdc at GdipCreateFromHDC */
+    bool hdc_clip_valid = false;
+    INT hdc_clip[4] = {};     /* initial HDC clip box in device coords cached at GdipCreateFromHDC */
+    GpMatrix dc_xform;        /* HDC GDI transform captured at GdipCreateFromHDC */
     /* the HDC staging DIB */
     HDC memdc = nullptr;
     HANDLE dib = nullptr, olddib = nullptr;
@@ -292,6 +296,12 @@ void arc_beziers(REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep, std::ve
 bool path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r);
 /* a type sequence GdipCreatePath2 accepts (else it makes an empty path) */
 bool path_types_valid(const BYTE *t, INT n);
+
+/* globally unique save/container state token (src/gdiplus_draw.cpp) */
+UINT next_state_id();
+
+/* design metrics (gdiplus_text.cpp) */
+bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4]);
 
 /* regions (gdiplus_region.cpp) */
 RTree rn_rect(REAL x, REAL y, REAL w, REAL h);

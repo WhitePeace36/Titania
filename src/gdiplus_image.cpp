@@ -468,6 +468,9 @@ static WINAPI GpStatus tt_GdipImageRotateFlip(GpImage *img, INT type)
     b->own = b->bits = dst;
     b->stride = (INT)dstride;
     b->w = dw; b->h = dh;
+    if (b->dec) { b->dec->Release(); b->dec = nullptr; }
+    b->frames = 1; b->active = 0;
+    b->raw = ImageFormatMemoryBMP;
     if (r & 1) std::swap(b->dpix, b->dpiy);
     b->dirty();
     return Ok;
@@ -478,6 +481,10 @@ typedef BOOL (WINAPI *ThumbAbort)(void *);
 static WINAPI GpStatus tt_GdipGetImageThumbnail(GpImage *img, UINT w, UINT h, GpImage **out, ThumbAbort, void *)
 {
     if (!img || !out) return InvalidParameter;
+    if (img->type == ImageTypeBitmap) {
+        PixelFormat fmt = ((GpBitmap *)img)->fmt;
+        if (fmt == PF_16bppGrayScale || fmt == PF_32bppCMYK) return OutOfMemory;
+    }
     if (!w) w = 120;
     if (!h) h = 120;
     if (w > 0x7fffffff || h > 0x7fffffff) return InvalidParameter;
@@ -1309,14 +1316,11 @@ static WINAPI GpStatus tt_GdipCreateStreamOnFile(const WCHAR *name, UINT access,
     (void)name; (void)access; (void)out;
     return NotImplemented;
 }
-/* multi-frame saving: Windows needs a TIFF or GIF encoder for it, which Titania's WIC lacks; without a multi-frame
- * save in progress (GdipSaveImageToFile with EncoderSaveFlag MultiFrame) Windows returns Win32Error */
 static WINAPI GpStatus tt_GdipSaveAddImage(GpImage *img, GpImage *add, const void *params)
 {
-    if (!img || !add || !params) return InvalidParameter;
-    return Win32Error;
+    return gp_save_add((GpBitmap *)img, (GpBitmap *)add, params);
 }
-static WINAPI GpStatus tt_GdipSaveAdd(GpImage *img, const void *params) { return tt_GdipSaveAddImage(img, img, params); }
+static WINAPI GpStatus tt_GdipSaveAdd(GpImage *img, const void *params) { return gp_save_add((GpBitmap *)img, (GpBitmap *)img, params); }
 
 TT_EXPORTS("gdiplus", gdiplus_image_more,
     TT_X(GdipGetPropertyCount), TT_X(GdipGetPropertyIdList), TT_X(GdipGetPropertyItemSize), TT_X(GdipGetPropertyItem),

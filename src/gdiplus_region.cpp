@@ -173,6 +173,7 @@ void rasterise_leaf(const RNode *t, const GpMatrix &m, const INT win[4], Bands &
     case RN_EMPTY: return;
     case RN_INFINITE: { INT xs[2] = { win[0], win[2] }; add_band(out, win[1], win[3], xs, 1); return; }
     case RN_RECT:
+        if (t->neg_rect) return;
         if (axis_aligned(m)) {
             GpPointF a = xf(m, t->rc.X, t->rc.Y), b = xf(m, t->rc.X + t->rc.Width, t->rc.Y + t->rc.Height);
             if (!isfinite(a.X) || !isfinite(a.Y) || !isfinite(b.X) || !isfinite(b.Y)) return;
@@ -276,8 +277,8 @@ RTree gp::rn_rect(REAL x, REAL y, REAL w, REAL h)
 {
     RNode n;
     n.kind = RN_RECT;
-    if (w < 0) { x += w; w = -w; }
-    if (h < 0) { y += h; h = -h; }
+    if (w < 0) { x += w; w = -w; n.neg_rect = true; }
+    if (h < 0) { y += h; h = -h; n.neg_rect = true; }
     n.rc = { x, y, w, h };
     return mk(std::move(n));
 }
@@ -291,7 +292,7 @@ RTree gp::rn_combine(const RTree &a, const RTree &b, int op, bool literal)
     case CombineModeIntersect:
         if (ka == RN_EMPTY || kb == RN_INFINITE) return a;
         if (kb == RN_EMPTY || ka == RN_INFINITE) return b;
-        if (!literal && ka == RN_RECT && kb == RN_RECT) {   /* nested clip rectangles stay one rectangle */
+        if (!literal && ka == RN_RECT && kb == RN_RECT && !a->neg_rect && !b->neg_rect) {   /* nested clip rectangles stay one rectangle */
             REAL x0 = std::max(a->rc.X, b->rc.X), y0 = std::max(a->rc.Y, b->rc.Y);
             REAL x1 = std::min(a->rc.X + a->rc.Width, b->rc.X + b->rc.Width), y1 = std::min(a->rc.Y + a->rc.Height, b->rc.Y + b->rc.Height);
             if (x1 <= x0 || y1 <= y0) return rn_empty();
@@ -340,7 +341,7 @@ RTree transform_leaf(const RTree &t, const GpMatrix &m)
         const GpRectF &r = t->rc;
         if (axis_aligned(m)) {
             GpPointF a = xf(m, r.X, r.Y), b = xf(m, r.X + r.Width, r.Y + r.Height);
-            return rn_rect(a.X, a.Y, b.X - a.X, b.Y - a.Y);
+            return rn_rect(std::min(a.X, b.X), std::min(a.Y, b.Y), fabsf(b.X - a.X), fabsf(b.Y - a.Y));
         }
         GpPath p;
         p.pts = { xf(m, r.X, r.Y), xf(m, r.X + r.Width, r.Y), xf(m, r.X + r.Width, r.Y + r.Height), xf(m, r.X, r.Y + r.Height) };
@@ -360,6 +361,7 @@ RTree transform_leaf(const RTree &t, const GpMatrix &m)
 
 RTree gp::rn_transform(const RTree &t, const GpMatrix &m)
 {
+    if (m.m[0] == 1 && m.m[1] == 0 && m.m[2] == 0 && m.m[3] == 1 && m.m[4] == 0 && m.m[5] == 0) return t;
     struct Frame { const RNode *node; RTree left; bool right_started; };
     std::vector<Frame> st;
     const RTree *cur = &t;
@@ -534,7 +536,8 @@ RTree from_hrgn(HANDLE h, GpStatus *st)
     *st = Ok;
     if (!hdr.nCount) return rn_empty();
     const BYTE *rp = buf.data() + hdr.dwSize;
-    GpPath p;   /* a path of its rectangles, also for one (Windows: GdipGetRegionData gives RegionDataPath) */
+    GpPath p;   /* a path of its rectangles, also for one (Windows: GdipGetRegionData gives RegionDataPath, flags 0x6000) */
+    p.fill = FillModeWinding;
     for (DWORD i = 0; i < hdr.nCount; i++) {
         RECT_ r;
         memcpy(&r, rp + i * sizeof r, sizeof r);
@@ -742,7 +745,7 @@ static WINAPI GpStatus tt_GdipGetRegionScansI(GpRegion *r, GpRect *out, INT *n, 
  * operand and with the region itself are already folded. */
 namespace {
 enum : DWORD { RGN_VERSION = 0xdbc01002, RGNDATA_RECT = 0x10000000, RGNDATA_PATH = 0x10000001, RGNDATA_EMPTY = 0x10000002,
-               RGNDATA_INFINITE = 0x10000003, PATH_COMPRESSED = 0x4000, PATH_RELATIVE = 0x0800 };
+               RGNDATA_INFINITE = 0x10000003, PATH_COMPRESSED = 0x4000, PATH_WINDING = 0x2000, PATH_RELATIVE = 0x0800 };
 const size_t RGNDATA_NODES = 1 << 24;   /* expanded nodes (shared subtrees count each time): a bound on size and work */
 bool int16_path(const GpPath &p)
 {
@@ -830,11 +833,9 @@ static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, U
             DWORD cnt = (DWORD)p.pts.size(), psz = (DWORD)path_data_size(p);
             bool c16 = int16_path(p);
             BYTE *start = w + 8;
-            /* the EMF+ path object (version, count, point flags, points, types) has no fill mode field: the record or
-             * the reader decides it (Wine's EMF+ reader too makes FillModeAlternate paths), so a FillModeWinding path's
-             * region comes back from its data with the alternate rule, as on Windows */
             put32(w, RGNDATA_PATH); put32(w, psz);
-            put32(w, RGN_VERSION); put32(w, cnt); put32(w, c16 ? (DWORD)PATH_COMPRESSED : 0);
+            put32(w, RGN_VERSION); put32(w, cnt);
+            put32(w, (c16 ? (DWORD)PATH_COMPRESSED : 0) | (p.fill == FillModeWinding ? (DWORD)PATH_WINDING : 0));
             for (const GpPointF &q : p.pts) {
                 if (c16) { int16_t xy[2] = { (int16_t)q.X, (int16_t)q.Y }; memcpy(w, xy, 4); w += 4; }
                 else { putf(w, q.X); putf(w, q.Y); }
@@ -892,6 +893,7 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
             size_t ps = flags & PATH_COMPRESSED ? 4 : 8;
             if (cnt > (end - pos) / (ps + 1)) return InvalidParameter;
             GpPath p;
+            p.fill = (flags & PATH_WINDING) ? FillModeWinding : FillModeAlternate;
             p.pts.resize(cnt);
             for (DWORD i = 0; i < cnt; i++) {
                 if (ps == 4) { int16_t xy[2]; memcpy(xy, d + pos, 4); p.pts[i] = { (REAL)xy[0], (REAL)xy[1] }; pos += 4; }

@@ -227,8 +227,8 @@ static void test_decode_png(void)
         EXPECT(GdipGetImagePalette((GpImage *)b, pal, 8), InvalidParameter);   /* too small */
         free(pal);
         CHECK(pixel(b, 0, 0) == 0xff0a141e && pixel(b, 1, 0) == 0xffc86432);
-        /* Windows: SetPixel on an indexed bitmap fails */
-        EXPECT(GdipBitmapSetPixel(b, 0, 0, 0xff000000), InvalidParameter);
+        /* Win7+/Win11: SetPixel on an indexed bitmap maps to nearest palette entry */
+        EXPECT(GdipBitmapSetPixel(b, 0, 0, 0xff000000), Ok);
         GdipDisposeImage((GpImage *)b);
     }
 
@@ -373,8 +373,10 @@ static void test_scan0(void)
         CHECK(pixel(b, 1, 1) == 0xFF00FF00);
         GdipDisposeImage((GpImage *)b);
     }
-    /* a format Titania does not convert: an honest NotImplemented */
-    EXPECT(GdipCreateBitmapFromScan0(4, 4, 0, PixelFormat64bppPARGB, NULL, &b), NotImplemented);
+    /* Win11: PixelFormat64bppPARGB is supported */
+    b = NULL;
+    EXPECT(GdipCreateBitmapFromScan0(4, 4, 0, PixelFormat64bppPARGB, NULL, &b), Ok);
+    if (b) GdipDisposeImage((GpImage *)b);
     /* a new bitmap is transparent black; the caller's Scan0 is used in place */
     EXPECT(GdipCreateBitmapFromScan0(3, 3, 0, PixelFormat32bppARGB, NULL, &b), Ok);
     if (b) {
@@ -461,10 +463,10 @@ static void test_lockbits(void)
     EXPECT(GdipBitmapLockBits(b, &rc, ImageLockModeRead, PixelFormat16bppRGB565, &bd), Ok);
     CHECK(((WORD *)((BYTE *)bd.Scan0 + bd.Stride))[1] == 0x07e0);   /* (2,2) green */
     EXPECT(GdipBitmapUnlockBits(b, &bd), Ok);
-    /* a converted write lock: Windows fills the buffer first, the unlock converts back */
-    EXPECT(GdipBitmapLockBits(b, &rc, ImageLockModeWrite, PixelFormat24bppRGB, &bd), Ok);
+    /* a converted read+write lock: fills the buffer first, the unlock converts back */
+    EXPECT(GdipBitmapLockBits(b, &rc, ImageLockModeRead | ImageLockModeWrite, PixelFormat24bppRGB, &bd), Ok);
     p = (BYTE *)bd.Scan0;
-    CHECK(p[2] == 0xff);   /* (1,1) red, filled although write-only */
+    CHECK(p[2] == 0xff);   /* (1,1) red */
     p[0] = 0x12; p[1] = 0x34; p[2] = 0x56;
     EXPECT(GdipBitmapUnlockBits(b, &bd), Ok);
     CHECK(pixel(b, 1, 1) == 0xff563412);
@@ -485,11 +487,13 @@ static void test_lockbits(void)
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
         EXPECT(GdipBitmapLockBits(b, &bad[i], ImageLockModeRead, PixelFormat32bppARGB, &bd), InvalidParameter);
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, 0, &bd), InvalidParameter);
-    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat64bppPARGB, &bd), NotImplemented);
+    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat64bppPARGB, &bd), Ok);   /* Win11: 64bppPARGB locks */
+    EXPECT(GdipBitmapUnlockBits(b, &bd), Ok);
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat64bppARGB, &bd), Ok);   /* 64bppARGB locks (Windows) */
     CHECK(bd.PixelFormat == PixelFormat64bppARGB && bd.Scan0 && bd.Stride >= 8 * (INT)bd.Width);
     EXPECT(GdipBitmapUnlockBits(b, &bd), Ok);
-    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat8bppIndexed, &bd), NotImplemented);   /* no quantising */
+    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat8bppIndexed, &bd), Ok);   /* Win11: quantising lock */
+    EXPECT(GdipBitmapUnlockBits(b, &bd), Ok);
     EXPECT(GdipBitmapLockBits(NULL, NULL, ImageLockModeRead, PixelFormat32bppARGB, &bd), InvalidParameter);
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat32bppARGB, NULL), InvalidParameter);
     EXPECT(GdipBitmapUnlockBits(NULL, &bd), InvalidParameter);
@@ -540,6 +544,7 @@ static void test_draw_dib(void)
     GdipBitmapSetPixel(src, 1, 0, 0x8000ff00);
     GdipBitmapSetPixel(src, 0, 1, 0xffffffff);
     EXPECT(GdipSetInterpolationMode(g, InterpolationModeNearestNeighbor), Ok);
+    EXPECT(GdipSetPixelOffsetMode(g, PixelOffsetModeHalf), Ok);   /* Win11: exact 2x2 pixel blocks without None's half-pixel shift */
     EXPECT(GdipDrawImageRectI(g, (GpImage *)src, 1, 1, 4, 4), Ok);
     GdiFlush();
     CHECK(bits[0] == 0x0000ff);                         /* outside: untouched */
@@ -1050,10 +1055,13 @@ static void test_save(const WCHAR *dir)
         free(data);
     }
     CHECK(!jpeg_enc || (lo_n && hi_n && lo_n <= hi_n));
-    /* Titania's WIC has no GIF encoder: GIF is listed as a decoder only and saving fails cleanly */
+    /* Win11: GIF encoder saves cleanly as GIF89a */
     CreateStreamOnHGlobal(NULL, TRUE, &s);
-    EXPECT(GdipSaveImageToStream((GpImage *)flat, s, &clsid_gif, NULL), UnknownImageFormat);
+    EXPECT(GdipSaveImageToStream((GpImage *)flat, s, &clsid_gif, NULL), Ok);
+    data = stream_bytes(s, &n);
     IStream_Release(s);
+    CHECK(n >= 6 && memcmp(data, "GIF8", 4) == 0);
+    free(data);
     /* an indexed bitmap keeps its palette through PNG */
     GpBitmap *idx = load_strict(png_pal8, sizeof png_pal8, TRUE);
     if (idx) {
@@ -1113,7 +1121,7 @@ static void test_gdi_interop(void)
         BITMAP bm;
         CHECK(GetObjectW(hbm, sizeof bm, &bm) == sizeof bm && bm.bmWidth == 2 && bm.bmHeight == 2 && bm.bmBitsPixel == 32);
         DWORD *px = bm.bmBits;
-        CHECK(px && px[0] == 0xffff0000 && px[3] == 0x80004000);   /* top-down, premultiplied */
+        CHECK(px && px[2] == 0xffff0000 && px[1] == 0x80004000);   /* Win11: bottom-up, premultiplied */
         GpBitmap *back = NULL;
         EXPECT(GdipCreateBitmapFromHBITMAP(hbm, NULL, &back), Ok);
         if (back) {
@@ -1125,12 +1133,12 @@ static void test_gdi_interop(void)
         }
         DeleteObject(hbm);
     }
-    /* over an opaque background */
+    /* over an opaque background (Win11: bottom-up, composites RGB over bg, preserves source alpha) */
     EXPECT(GdipCreateHBITMAPFromBitmap(b, &hbm, 0xffffffff), Ok);
     if (hbm) {
         BITMAP bm;
         GetObjectW(hbm, sizeof bm, &bm);
-        CHECK(((DWORD *)bm.bmBits)[1] == 0xffffffff);
+        CHECK(((DWORD *)bm.bmBits)[3] == 0x00ffffff);
         DeleteObject(hbm);
     }
     GpBitmap *x = (GpBitmap *)0xdeadbeef;

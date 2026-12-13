@@ -95,6 +95,7 @@ struct GpMeta {
     /* recording: EMF DC created while ref HDC is alive (caller may DeleteDC(ref) before ending recording) */
     bool recording = false;
     HDC rec_dc = nullptr;
+    REAL rec_dpix = 96, rec_dpiy = 96;
     RECTL_ frame{};               /* 0.01 mm */
     IStream_ *stream = nullptr;
     UINT dl_limit = 96;
@@ -230,6 +231,7 @@ GpStatus from_wmf_bits(const BYTE *bits, UINT n, const WmfPlaceable_ *pl, GpBitm
     }
     GpStatus st = new_metafile(emf, h, MetafileTypeWmf, out);
     if (st != Ok) gdi().DeleteEnhMetaFile(emf);
+    else (*out)->raw = ImageFormatEMF;   /* Win11: non-placeable WMF reports ImageFormatEMF */
     return st;
 }
 /* EMF, placeable WMF or WMF bytes */
@@ -355,6 +357,15 @@ void gp_meta_end_recording(GpBitmap *b)
     b->dirty();
 }
 bool gp_meta_recording(const GpBitmap *b) { return b->meta && b->meta->recording; }
+REAL gp_meta_rec_dpix(const GpBitmap *b) { return b->meta ? b->meta->rec_dpix : b->dpix; }
+REAL gp_meta_rec_dpiy(const GpBitmap *b) { return b->meta ? b->meta->rec_dpiy : b->dpiy; }
+bool gp_meta_bounds(const GpImage *img, GpRectF *r)
+{
+    if (!img || img->type != ImageTypeMetafile || !((const GpBitmap *)img)->meta) return false;
+    const MetafileHeader_ &h = ((const GpBitmap *)img)->meta->hdr;
+    *r = GpRectF{ (REAL)h.X, (REAL)h.Y, (REAL)h.Width, (REAL)h.Height };
+    return true;
+}
 
 /* ================================================================== creation */
 static WINAPI GpStatus tt_GdipCreateMetafileFromEmf(HANDLE emf, BOOL del, GpBitmap **out)
@@ -470,6 +481,8 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
     if (!rec_dc) { delete b; return InvalidParameter; }
     GpMeta *m = b->meta;
     m->recording = true; m->rec_dc = rec_dc; m->frame = frame;
+    INT lpx = g.GetDeviceCaps(ref, 88 /* LOGPIXELSX */), lpy = g.GetDeviceCaps(ref, 90 /* LOGPIXELSY */);
+    m->rec_dpix = lpx > 0 ? (REAL)lpx : dpix; m->rec_dpiy = lpy > 0 ? (REAL)lpy : dpiy;
     if (stream) { stream->AddRef(); m->stream = stream; }
     b->flags &= ~0x40000u;
     *out = b;

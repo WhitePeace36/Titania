@@ -465,7 +465,7 @@ static WINAPI GpStatus tt_GdipGetNearestColor(GpGraphics *g, ARGB *c)
 /* ================================================================== containers */
 static GpStatus begin_container(GpGraphics *g, UINT *state)
 {
-    *state = g->next_state++;
+    *state = next_state_id();
     g->saved.push_back({ *state, true, g->st });
     /* the container starts with an identity world transform and default quality settings; its drawing composes with
      * the outer transform and stays inside the outer clip */
@@ -493,7 +493,6 @@ static WINAPI GpStatus tt_GdipBeginContainer(GpGraphics *g, const GpRectF *dst, 
     if (src->Width != 0 && src->Height != 0) {
         m.m[0] = dst->Width / (src->Width * sx); m.m[3] = dst->Height / (src->Height * sy);
         m.m[4] = dst->X - src->X * sx * m.m[0]; m.m[5] = dst->Y - src->Y * sy * m.m[3];
-        m.m[0] *= sx; m.m[3] *= sy;
     }
     g->st.world = m;
     return Ok;

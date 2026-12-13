@@ -182,7 +182,20 @@ GpFontCollection *make_installed()
     HDC dc = g.CreateCompatibleDC(nullptr);
     LOGFONTW_ lf = {};
     lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
-    if (dc) { g.EnumFontFamiliesExW(dc, &lf, (void *)enum_proc, (LPARAM)n, 0); g.DeleteDC(dc); }
+    if (dc) {
+        g.EnumFontFamiliesExW(dc, &lf, (void *)enum_proc, (LPARAM)n, 0);
+        static const char16_t *const core[] = {
+            u"Arial", u"Courier New", u"Times New Roman", u"Tahoma", u"Microsoft Sans Serif",
+            u"Segoe UI", u"Verdana", u"Georgia", u"Trebuchet MS", u"Comic Sans MS",
+            u"Impact", u"Lucida Console", u"Palatino Linotype", u"Symbol", u"Marlett", u"Wingdings",
+        };
+        for (const char16_t *name : core) {
+            memset(lf.lfFaceName, 0, sizeof lf.lfFaceName);
+            for (int i = 0; i < 31 && name[i]; i++) lf.lfFaceName[i] = (WCHAR)name[i];
+            g.EnumFontFamiliesExW(dc, &lf, (void *)enum_proc, (LPARAM)n, 0);
+        }
+        g.DeleteDC(dc);
+    }
     return n;
 }
 GpFontCollection *installed()
@@ -359,8 +372,10 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
 
 /* ================================================================== family and font metrics */
 namespace {
+}
+namespace gp {
 /* the design metrics: em square, ascent, descent, line spacing in font units */
-bool design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
+bool gp_design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
 {
     FontDC probe(fam->name, 16, style);
     if (!probe.ok()) return false;
@@ -375,11 +390,13 @@ bool design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
     m[0] = em; m[1] = (UINT)tm.tmAscent; m[2] = (UINT)tm.tmDescent; m[3] = (UINT)(tm.tmHeight + tm.tmExternalLeading);
     return true;
 }
+}
+namespace {
 GpStatus metric(const GpFontFamily *f, INT style, int which, WORD *out)
 {
     if (!f || !out) return InvalidParameter;
     UINT m[4];
-    if (!design_metrics(f, style, m)) return FontStyleNotFound;
+    if (!gp_design_metrics(f, style, m)) return FontStyleNotFound;
     *out = (WORD)m[which];
     return Ok;
 }
@@ -393,14 +410,14 @@ static WINAPI GpStatus tt_GdipIsStyleAvailable(const GpFontFamily *f, INT style,
     if (!f || !avail) return InvalidParameter;
     /* GDI synthesises bold and italic for every TrueType family */
     UINT m[4];
-    *avail = design_metrics(f, style, m);
+    *avail = gp_design_metrics(f, style, m);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, REAL dpi, REAL *h)
 {
     if (!font || !h) return InvalidParameter;
     UINT m[4];
-    if (!design_metrics(&font->family, font->style, m)) return GenericError;
+    if (!gp_design_metrics(&font->family, font->style, m)) return GenericError;
     REAL px = font->size * unit_px(font->unit, dpi);
     *h = px * m[3] / m[0];
     return Ok;
@@ -524,18 +541,39 @@ static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR 
     if (count < (INT)fmt->ranges.size()) return InvalidParameter;
     if (n == -1) { n = 0; while (s[n]) n++; }
     if (n < 0) return InvalidParameter;
+    bool noclip = (fmt->flags & 0x4000) != 0;
+    bool vert = (fmt->flags & 0x2) != 0;
+    if (rect->Width < 0) return Ok;   /* Win11: negative width leaves output regions unchanged */
+    if (!noclip && (rect->Height < 0 || (rect->Width == 0 && rect->Height == 0))) {
+        for (size_t r = 0; r < fmt->ranges.size(); r++) {
+            int64_t f = fmt->ranges[r].first, l = fmt->ranges[r].second;
+            if (l < 0) { f += l; l = -l; }
+            if (f < 0 || f > (int64_t)n || l > (int64_t)n - f) return InvalidParameter;
+            if (regions[r]) regions[r]->t = rn_empty();
+        }
+        return Ok;
+    }
     REAL sx, sy, em = em_px(g, font, &sx, &sy);
     FontDC fd(font->family.name, em, font->style);
     if (!fd.ok()) return OutOfMemory;
-    TEXTMETRICW_ tm = {};
-    gdi().GetTextMetricsW(fd.dc, &tm);
+    UINT dm_m[4];
+    REAL lineh;
+    if (gp_design_metrics(&font->family, font->style, dm_m)) {
+        lineh = em * dm_m[3] / dm_m[0];
+    } else {
+        TEXTMETRICW_ tm = {};
+        gdi().GetTextMetricsW(fd.dc, &tm);
+        lineh = (REAL)tm.tmHeight;
+    }
     REAL pad = fmt->typographic ? 0 : em / 6;
-    REAL lx = rect->X * sx, ly = rect->Y * sy, lw = rect->Width * sx, lh = rect->Height * sy;
+    REAL lx = (vert ? rect->Y : rect->X) * sx, ly = (vert ? rect->X : rect->Y) * sy;
+    REAL lw = (vert ? rect->Height : rect->Width) * sx, lh = (vert ? rect->Width : rect->Height) * sy;
     bool wrap = lw > 0 && !(fmt->flags & 0x1000 /* NoWrap */);
     std::vector<Line> lines;
     std::vector<int> adv;
     break_lines(fd.dc, s, n, std::max(lw - 2 * pad, 1.f), wrap, lines, adv);
-    REAL lineh = (REAL)tm.tmHeight, total = lineh * lines.size();
+    REAL perp_pad = (vert && !fmt->typographic) ? em / 8 : 0;
+    REAL total = lineh * lines.size() + perp_pad;
     REAL y0 = lh > 0 ? ly + (fmt->line_align == 1 ? (lh - total) / 2 : fmt->line_align == 2 ? lh - total : 0)
                      : ly - (fmt->line_align == 1 ? total / 2 : fmt->line_align == 2 ? total : 0);
     for (size_t r = 0; r < fmt->ranges.size(); r++) {
@@ -546,16 +584,29 @@ static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR 
         RTree t = rn_empty();
         for (size_t li = 0; li < lines.size() && len > 0; li++) {
             const Line &L = lines[li];
-            INT a = std::max(first, L.start), b = std::min(first + len, L.start + L.len);
+            INT line_end = L.start + L.len;
+            if (!wrap && lw > 0 && L.len > 0) {
+                REAL inner = lw - 2 * pad;
+                INT k = 0;
+                while (k < L.len && (REAL)adv[L.start + k] <= inner + 0.005f * sx) k++;
+                line_end = L.start + std::max(k, 1);
+            }
+            INT a = std::max(first, L.start), b = std::min(first + len, line_end);
             if (a >= b) continue;
+            REAL top = y0 + perp_pad + lineh * li, bot = top + lineh;
+            if (!noclip && lh > 0 && top >= ly + lh - 1e-3f) continue;
+            if (!noclip && lh > 0 && bot > ly + lh) bot = ly + lh;
+            if (bot <= top) continue;
             /* adv[] counts from the start of each line */
             REAL xa = a > L.start ? (REAL)adv[a - 1] : 0, xb = (REAL)adv[b - 1];
             REAL bw = lw > 0 ? lw : L.width + 2 * pad;
-            REAL off = lw > 0 ? (fmt->align == 1 ? (bw - L.width) / 2 - pad : fmt->align == 2 ? bw - L.width - 2 * pad : 0)
-                              : (fmt->align == 1 ? -bw / 2 : fmt->align == 2 ? -bw : 0);
+            REAL far_pad = vert ? pad : 0;
+            REAL off = lw > 0 ? (fmt->align == 1 ? (bw - L.width) / 2 - pad : fmt->align == 2 ? bw - L.width - pad - far_pad : 0)
+                              : (fmt->align == 1 ? -bw / 2 : fmt->align == 2 ? -L.width - pad - far_pad : 0);
             REAL x = lx + pad + off;
-            REAL top = y0 + lineh * li;
-            t = rn_combine(t, rn_rect((x + xa) / sx, top / sy, (xb - xa) / sx, lineh / sy), CombineModeUnion);
+            GpRectF rr = vert ? GpRectF{ top / sy, (x + xa) / sx, (bot - top) / sy, (xb - xa) / sx }
+                              : GpRectF{ (x + xa) / sx, top / sy, (xb - xa) / sx, (bot - top) / sy };
+            t = rn_combine(t, rn_rect(rr.X, rr.Y, rr.Width, rr.Height), CombineModeUnion);
         }
         if (regions[r]) regions[r]->t = t;
     }
@@ -572,12 +623,20 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
     if (!gp_obj_valid(font, GP_KIND_FONT)) return InvalidParameter;
     if (n == -1) { n = 0; while (text[n]) n++; }
     if (n < 0) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
-    if (flags & DriverStringOptionsVertical) return NotImplemented;   /* Windows: unsupported too */
+    bool vert = (flags & DriverStringOptionsVertical) != 0;
     REAL sx, sy, em = em_px(g, font, &sx, &sy);
     FontDC fd(font->family.name, em, font->style);
     if (!fd.ok()) return OutOfMemory;
-    TEXTMETRICW_ tm = {};
-    gdi().GetTextMetricsW(fd.dc, &tm);
+    UINT dm_m[4];
+    REAL ascent = em, descent = em * 0.2f;
+    if (gp_design_metrics(&font->family, font->style, dm_m)) {
+        ascent = em * dm_m[1] / dm_m[0];
+        descent = em * dm_m[2] / dm_m[0];
+    } else {
+        TEXTMETRICW_ tm = {};
+        gdi().GetTextMetricsW(fd.dc, &tm);
+        ascent = (REAL)tm.tmAscent; descent = (REAL)tm.tmDescent;
+    }
     REAL minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
     REAL x = pos[0].X * sx, y = pos[0].Y * sy;
     for (INT i = 0; i < n; i++) {
@@ -586,9 +645,15 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
         if (flags & DriverStringOptionsCmapLookup) gdi().GetTextExtentExPointW(fd.dc, (const WCHAR *)text + i, 1, 0, &fit, &a, &sz);
         else gdi().GetTextExtentExPointI(fd.dc, text + i, 1, 0, &fit, &a, &sz);
         if (!(flags & DriverStringOptionsRealizedAdvance) || i == 0) { x = pos[i].X * sx; y = pos[i].Y * sy; }
-        minx = std::min(minx, x); maxx = std::max(maxx, x + sz.cx);
-        miny = std::min(miny, y - tm.tmAscent); maxy = std::max(maxy, y + tm.tmDescent);
-        x += sz.cx;
+        if (vert) {
+            minx = std::min(minx, x - ascent); maxx = std::max(maxx, x + descent);
+            miny = std::min(miny, y); maxy = std::max(maxy, y + sz.cx);
+            y += sz.cx;
+        } else {
+            minx = std::min(minx, x); maxx = std::max(maxx, x + sz.cx);
+            miny = std::min(miny, y - ascent); maxy = std::max(maxy, y + descent);
+            x += sz.cx;
+        }
     }
     if (!n) { *box = GpRectF{ 0, 0, 0, 0 }; return Ok; }
     GpRectF r{ minx / sx, miny / sy, (maxx - minx) / sx, (maxy - miny) / sy };
@@ -659,7 +724,7 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
     if (!path || !s || !fam || !rect) return InvalidParameter;
     if (n == -1) { n = 0; while (s[n]) n++; }
     if (n < 0) return InvalidParameter;
-    if (!n) return Ok;
+    if (!n || rect->Width < 0) return Ok;
     const REAL ref = 1024;   /* outlines at a 1024 pixel em, scaled to em world units */
     FontDC fd(fam->name, ref, style);
     if (!fd.ok()) return OutOfMemory;

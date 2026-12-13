@@ -79,6 +79,10 @@ struct GpBitmap : GpImage {
     IWICBitmapDecoder_ *dec = nullptr;
     IStream_ *src_stream = nullptr;
     UINT frames = 1, active = 0;
+    /* active multi-frame save session (GdipSaveImageToFile/Stream with EncoderValueMultiFrame) */
+    IWICBitmapEncoder_ *enc = nullptr;
+    IStream_ *enc_stream = nullptr;
+    GUID enc_container{};
     /* drawing source cache: the pixels as premultiplied BGRA (invalid after a write) */
     BYTE *pbgra = nullptr;
     bool pbgra_valid = false;
@@ -105,6 +109,9 @@ GpMeta *gp_meta_clone(const GpMeta *m);
 void gp_meta_free(GpMeta *m);
 void gp_meta_end_recording(GpBitmap *b);
 bool gp_meta_recording(const GpBitmap *b);
+REAL gp_meta_rec_dpix(const GpBitmap *b);
+REAL gp_meta_rec_dpiy(const GpBitmap *b);
+bool gp_meta_bounds(const GpImage *img, GpRectF *r);
 /* a bitmap of w x h in fmt with zeroed pixels (Windows: transparent black) */
 GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out);
 /* copies rc of b converted to dst (a WIC format) into d */
@@ -119,6 +126,7 @@ GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b);
 /* the property items of frame index (src/gdiplus_image.cpp): replaces b->props */
 void gp_read_props(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b);
 GpStatus gp_encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const void *params);
+GpStatus gp_save_add(GpBitmap *b, GpBitmap *add, const void *params);
 /* a codec CLSID GDI+ can encode with: its WIC container (NULL: none) */
 const GUID *gp_encoder_container(const GUID &clsid);
 TT_GUID(ImageFormatMemoryBMP, 0xb96b3caa, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);

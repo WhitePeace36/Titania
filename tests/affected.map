@@ -1395,3 +1395,13 @@ src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_898)\b
 src/misc.cpp              ^(dwm|wave_898)\b
 src/shell_ext.cpp         ^(p3_shell_443|wave_898)\b
 src/gdi.cpp               ^(gdi|cursoricon|wave_891|wave_898)\b
+
+tests/wave_900.c          ^wave_900\b
+src/gdiplus.cpp           ^(gdiplus|gdiplusext|wave_886a|wave_900)\b
+src/gdiplus_brush.cpp     ^(gdiplus|gdiplusext|wave_886a|wave_900)\b
+src/gdiplus_draw.cpp      ^(gdiplus|gdiplusext|wave_886a|wave_900)\b
+src/gdiplus_image.cpp     ^(gdiplus|gdiplusext|wave_900)\b
+src/gdiplus_metafile.cpp  ^(gdiplus|gdiplusext|wave_900)\b
+src/gdiplus_path.cpp      ^(gdiplus|gdiplusext|wave_886a|wave_900)\b
+src/gdiplus_region.cpp    ^(gdiplus|gdiplusext|wave_900)\b
+src/gdiplus_text.cpp      ^(gdiplus|gdiplusext|wave_900)\b

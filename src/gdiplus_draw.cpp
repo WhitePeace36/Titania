@@ -17,6 +17,9 @@ using namespace gp;
 
 namespace {
 struct RECT_ { LONG left, top, right, bottom; };
+struct POINT_ { LONG x, y; };
+struct SIZE_ { LONG cx, cy; };
+struct XFORM_ { float eM11, eM12, eM21, eM22, eDx, eDy; };
 struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet,
                    lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
 struct LOGFONTA_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet,
@@ -29,6 +32,8 @@ struct TEXTMETRIC_ {   /* TEXTMETRICW */
 };
 static_assert(sizeof(TEXTMETRIC_) == 60 && offsetof(TEXTMETRIC_, tmCharSet) == 56, "TEXTMETRICW layout");
 struct BIH { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG xppm, yppm; DWORD biClrUsed, biClrImportant; };
+struct BITMAP_ { LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bmBitsPixel; void *bmBits; };
+struct DIBSECTION_ { BITMAP_ dsBm; BIH dsBmih; DWORD dsBitfields[3]; HANDLE dshSection; DWORD dsOffset; };
 
 struct Gdi {
     HDC (WINAPI *CreateCompatibleDC)(HDC);
@@ -43,6 +48,7 @@ struct Gdi {
     DWORD (WINAPI *SetTextColor)(HDC, DWORD);
     int (WINAPI *SetBkMode)(HDC, int);
     int (WINAPI *DrawTextW)(HDC, const WCHAR *, int, RECT_ *, UINT);
+    BOOL (WINAPI *GetTextExtentExPointW)(HDC, const WCHAR *, int, int, int *, int *, SIZE_ *);
     BOOL (WINAPI *GetTextMetricsW)(HDC, TEXTMETRIC_ *);
     int (WINAPI *GetTextFaceW)(HDC, int, WCHAR *);
     HANDLE (WINAPI *GetCurrentObject)(HDC, UINT);
@@ -50,6 +56,20 @@ struct Gdi {
     BOOL (WINAPI *GdiFlush)(void);
     HDC (WINAPI *GetDC)(HWND);
     int (WINAPI *ReleaseDC)(HWND, HDC);
+    BOOL (WINAPI *GetViewportOrgEx)(HDC, POINT_ *);
+    BOOL (WINAPI *GetWindowOrgEx)(HDC, POINT_ *);
+    BOOL (WINAPI *GetViewportExtEx)(HDC, SIZE_ *);
+    BOOL (WINAPI *GetWindowExtEx)(HDC, SIZE_ *);
+    BOOL (WINAPI *GetWorldTransform)(HDC, XFORM_ *);
+    BOOL (WINAPI *LPtoDP)(HDC, POINT_ *, int);
+    int (WINAPI *SaveDC)(HDC);
+    BOOL (WINAPI *RestoreDC)(HDC, int);
+    int (WINAPI *SetGraphicsMode)(HDC, int);
+    int (WINAPI *SetMapMode)(HDC, int);
+    BOOL (WINAPI *SetViewportOrgEx)(HDC, int, int, POINT_ *);
+    BOOL (WINAPI *SetWindowOrgEx)(HDC, int, int, POINT_ *);
+    BOOL (WINAPI *ModifyWorldTransform)(HDC, const XFORM_ *, DWORD);
+    int (WINAPI *SelectClipRgn)(HDC, HANDLE);
 };
 Gdi G;
 bool gdi_ready;
@@ -60,8 +80,12 @@ const Gdi &gdi()
     L("gdi32", CreateCompatibleDC); L("gdi32", CreateDIBSection); L("gdi32", SelectObject); L("gdi32", DeleteDC);
     L("gdi32", DeleteObject); L("gdi32", BitBlt); L("gdi32", GetClipBox); L("gdi32", GetDeviceCaps);
     L("gdi32", CreateFontIndirectW); L("gdi32", SetTextColor); L("gdi32", SetBkMode); L("user32", DrawTextW);
-    L("gdi32", GetTextMetricsW); L("gdi32", GetTextFaceW); L("gdi32", GetCurrentObject); L("gdi32", GetObjectW);
+    L("gdi32", GetTextExtentExPointW); L("gdi32", GetTextMetricsW); L("gdi32", GetTextFaceW); L("gdi32", GetCurrentObject); L("gdi32", GetObjectW);
     L("gdi32", GdiFlush); L("user32", GetDC); L("user32", ReleaseDC);
+    L("gdi32", GetViewportOrgEx); L("gdi32", GetWindowOrgEx); L("gdi32", GetViewportExtEx); L("gdi32", GetWindowExtEx);
+    L("gdi32", GetWorldTransform); L("gdi32", LPtoDP); L("gdi32", SaveDC); L("gdi32", RestoreDC);
+    L("gdi32", SetGraphicsMode); L("gdi32", SetMapMode); L("gdi32", SetViewportOrgEx); L("gdi32", SetWindowOrgEx);
+    L("gdi32", ModifyWorldTransform); L("gdi32", SelectClipRgn);
 #undef L
     __atomic_store_n(&gdi_ready, true, __ATOMIC_RELEASE);
     return G;
@@ -72,15 +96,20 @@ const DWORD SRCCOPY = 0x00CC0020;
 
 namespace gp {
 __thread long lock_tag;   /* its address identifies the thread holding a GraphicsLock */
+static UINT g_state_seq = 1;
+UINT next_state_id() { return __atomic_fetch_add(&g_state_seq, 1u, __ATOMIC_RELAXED); }
 /* world -> device */
 GpMatrix device_matrix(const GpGraphics *g)
 {
     GpMatrix page;
     REAL ps = g->st.page_unit == UnitDisplay ? 1.0f : g->st.page_scale;
-    REAL sx = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpix)) * ps;
-    REAL sy = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpiy)) * ps;
-    page.m[0] = sx; page.m[3] = sy;
-    return mul(is_identity(g->st.base) ? g->st.world : mul(g->st.world, g->st.base), page);
+    REAL ux = g->st.page_unit == UnitDisplay ? (g->printer ? g->dpix / 100.0f : 1.0f)
+            : g->st.page_unit == UnitPixel ? 1.0f : unit_px(g->st.page_unit, g->dpix);
+    REAL uy = g->st.page_unit == UnitDisplay ? (g->printer ? g->dpiy / 100.0f : 1.0f)
+            : g->st.page_unit == UnitPixel ? 1.0f : unit_px(g->st.page_unit, g->dpiy);
+    page.m[0] = ux * ps; page.m[3] = uy * ps;
+    GpMatrix m = mul(is_identity(g->st.base) ? g->st.world : mul(g->st.world, g->st.base), page);
+    return is_identity(g->dc_xform) ? m : mul(m, g->dc_xform);
 }
 bool antialias(const GpGraphics *g) { INT s = g->st.smoothing; return s == 2 || s >= 4; }
 /* pixel centres at integer device coordinates unless PixelOffsetModeHalf / HighQuality (GDI+'s default) */
@@ -92,11 +121,21 @@ struct Surf { BYTE *p = nullptr; INT stride = 0, x0 = 0, y0 = 0, w = 0, h = 0; s
 bool target_rect(GpGraphics *g, INT r[4])
 {
     if (g->bmp) { r[0] = 0; r[1] = 0; r[2] = (INT)g->bmp->w; r[3] = (INT)g->bmp->h; }
-    else {
+    else if (g->hdc_clip_valid) {
+        memcpy(r, g->hdc_clip, sizeof g->hdc_clip);
+    } else {
         RECT_ rc;
-        int t = gdi().GetClipBox(g->hdc, &rc);
+        const Gdi &f = gdi();
+        int t = f.GetClipBox(g->hdc, &rc);
         if (t == 1 /* NULLREGION */) return false;
-        if (t > 1) { r[0] = rc.left; r[1] = rc.top; r[2] = rc.right; r[3] = rc.bottom; }
+        if (t > 1) {
+            if (!is_identity(g->dc_xform) && f.LPtoDP) {
+                POINT_ pts[2] = { { rc.left, rc.top }, { rc.right, rc.bottom } };
+                f.LPtoDP(g->hdc, pts, 2);
+                r[0] = std::min(pts[0].x, pts[1].x); r[1] = std::min(pts[0].y, pts[1].y);
+                r[2] = std::max(pts[0].x, pts[1].x); r[3] = std::max(pts[0].y, pts[1].y);
+            } else { r[0] = rc.left; r[1] = rc.top; r[2] = rc.right; r[3] = rc.bottom; }
+        }
         else { r[0] = r[1] = RGN_INF_MIN; r[2] = r[3] = RGN_INF_MAX; }
     }
     return r[0] < r[2] && r[1] < r[3];
@@ -145,7 +184,32 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
         if (g->dib) f.DeleteObject(g->dib); else g->olddib = old;
         g->dib = dib; g->dibbits = (BYTE *)bits; g->dibw = w; g->dibh = h;
     }
-    f.BitBlt(g->memdc, 0, 0, s.w, s.h, g->hdc, x0, y0, SRCCOPY);
+    /* If the DIB section selected at GdipCreateFromHDC was later deselected, blit against it directly */
+    HDC src_dc = g->hdc, tmp_dc = nullptr;
+    HANDLE tmp_old = nullptr;
+    if (g->hdc_dib && f.GetCurrentObject && f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) != g->hdc_dib) {
+        DIBSECTION_ ds = {};
+        if (f.GetObjectW(g->hdc_dib, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) {
+            tmp_dc = f.CreateCompatibleDC(nullptr);
+            if (tmp_dc) {
+                tmp_old = f.SelectObject(tmp_dc, g->hdc_dib);
+                if (tmp_old) src_dc = tmp_dc;
+                else { f.DeleteDC(tmp_dc); tmp_dc = nullptr; }
+            }
+        }
+    }
+    bool has_xf = src_dc == g->hdc && !is_identity(g->dc_xform);
+    int saved = has_xf && f.SaveDC ? f.SaveDC(g->hdc) : 0;
+    if (saved) {
+        if (f.ModifyWorldTransform) f.ModifyWorldTransform(g->hdc, nullptr, 1 /* MWT_IDENTITY */);
+        if (f.SetGraphicsMode) f.SetGraphicsMode(g->hdc, 1 /* GM_COMPATIBLE */);
+        if (f.SetMapMode) f.SetMapMode(g->hdc, 1 /* MM_TEXT */);
+        if (f.SetViewportOrgEx) f.SetViewportOrgEx(g->hdc, 0, 0, nullptr);
+        if (f.SetWindowOrgEx) f.SetWindowOrgEx(g->hdc, 0, 0, nullptr);
+    }
+    f.BitBlt(g->memdc, 0, 0, s.w, s.h, src_dc, x0, y0, SRCCOPY);
+    if (saved && f.RestoreDC) f.RestoreDC(g->hdc, saved);
+    if (tmp_dc) { f.SelectObject(tmp_dc, tmp_old); f.DeleteDC(tmp_dc); }
     s.p = g->dibbits; s.stride = g->dibw * 4;
     /* Preserve destination alpha: 32 bpp DIBs carry premultiplied ARGB (e.g. transparent layered windows via
      * UpdateLayeredWindow with AC_SRC_ALPHA); blend() computes RGB independent of dst alpha, and non-32 bpp DCs
@@ -159,7 +223,51 @@ GpStatus surf_end(GpGraphics *g, Surf &s)
         g->bmp->dirty();
         return Ok;
     }
-    gdi().BitBlt(g->hdc, s.x0, s.y0, s.w, s.h, g->memdc, 0, 0, SRCCOPY);
+    const Gdi &f = gdi();
+    HDC dst_dc = g->hdc, tmp_dc = nullptr;
+    HANDLE tmp_old = nullptr;
+    HANDLE cur_bm = f.GetCurrentObject ? f.GetCurrentObject(g->hdc, 7 /* OBJ_BITMAP */) : nullptr;
+    if (g->hdc_dib && cur_bm != g->hdc_dib) {
+        DIBSECTION_ ds = {};
+        if (f.GetObjectW(g->hdc_dib, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) {
+            tmp_dc = f.CreateCompatibleDC(nullptr);
+            if (tmp_dc) {
+                tmp_old = f.SelectObject(tmp_dc, g->hdc_dib);
+                if (tmp_old) dst_dc = tmp_dc;
+                else { f.DeleteDC(tmp_dc); tmp_dc = nullptr; }
+            }
+        }
+    }
+    /* A 1 bpp monochrome DDB matches against memdc's 0x00ffffff bk_color (alpha 0); clear alpha and threshold */
+    if (dst_dc == g->hdc && cur_bm) {
+        BITMAP_ bm = {};
+        if (f.GetObjectW(cur_bm, sizeof bm, &bm) >= (int)sizeof bm && bm.bmBitsPixel == 1 && !bm.bmBits) {
+            for (INT y = 0; y < s.h; y++) {
+                uint32_t *row = (uint32_t *)(s.p + (size_t)y * s.stride);
+                for (INT x = 0; x < s.w; x++) {
+                    uint32_t p = row[x];
+                    UINT lum = (((p >> 16) & 0xff) * 77 + ((p >> 8) & 0xff) * 150 + (p & 0xff) * 29) >> 8;
+                    row[x] = lum >= 128 ? 0x00ffffffu : 0u;
+                }
+            }
+        }
+    }
+    bool has_xf = dst_dc == g->hdc && !is_identity(g->dc_xform);
+    bool bypass_clip = dst_dc == g->hdc && g->hdc_clip_valid;
+    int saved = (has_xf || bypass_clip) && f.SaveDC ? f.SaveDC(g->hdc) : 0;
+    if (saved) {
+        if (bypass_clip && f.SelectClipRgn) f.SelectClipRgn(g->hdc, nullptr);
+        if (has_xf) {
+            if (f.ModifyWorldTransform) f.ModifyWorldTransform(g->hdc, nullptr, 1 /* MWT_IDENTITY */);
+            if (f.SetGraphicsMode) f.SetGraphicsMode(g->hdc, 1 /* GM_COMPATIBLE */);
+            if (f.SetMapMode) f.SetMapMode(g->hdc, 1 /* MM_TEXT */);
+            if (f.SetViewportOrgEx) f.SetViewportOrgEx(g->hdc, 0, 0, nullptr);
+            if (f.SetWindowOrgEx) f.SetWindowOrgEx(g->hdc, 0, 0, nullptr);
+        }
+    }
+    f.BitBlt(dst_dc, s.x0, s.y0, s.w, s.h, g->memdc, 0, 0, SRCCOPY);
+    if (saved && f.RestoreDC) f.RestoreDC(g->hdc, saved);
+    if (tmp_dc) { f.SelectObject(tmp_dc, tmp_old); f.DeleteDC(tmp_dc); }
     return Ok;
 }
 
@@ -173,7 +281,7 @@ inline uint32_t premul(ARGB c)
 inline void blend(BYTE *d, uint32_t s, UINT cov /* 0..256 */, bool copy)
 {
     UINT sb = s & 0xff, sg = (s >> 8) & 0xff, sr = (s >> 16) & 0xff, sa = s >> 24;
-    if (cov < 256) { sb = sb * cov >> 8; sg = sg * cov >> 8; sr = sr * cov >> 8; sa = sa * cov >> 8; }
+    if (cov < 256) { sb = (sb * cov + 128) >> 8; sg = (sg * cov + 128) >> 8; sr = (sr * cov + 128) >> 8; sa = (sa * cov + 128) >> 8; }
     if (copy) {
         /* SourceCopy: the coverage interpolates between the destination and the source */
         UINT k = 256 - cov;
@@ -568,7 +676,7 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
     std::vector<REAL> cov(w + 1);
     std::vector<uint32_t> src(w);
     std::vector<std::pair<REAL, int>> xs;
-    int nsub = aa ? 4 : 1;
+    int nsub = !aa ? 1 : g->st.smoothing == 5 ? 8 : 4;
     REAL wsub = 1.0f / nsub;
     /* an active-edge list: the edges sorted by their top, entering when the sample line reaches it and leaving below
      * their bottom, so a scanline costs its crossing edges, not all of them (a long polyline's stroke has thousands) */
@@ -579,7 +687,7 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
         std::fill(cov.begin(), cov.end(), 0.f);
         bool any = false;
         for (int k = 0; k < nsub; k++) {
-            REAL sy = aa ? y + (k + 0.5f) * wsub : y + 0.5f;   /* increases monotonically */
+            REAL sy = aa ? y + k * wsub : y + 0.5f;   /* Windows 8x4 / 8x8 grid */
             while (next < edges.size() && edges[next].y0 <= sy) active.push_back(&edges[next++]);
             size_t keep = 0;
             for (const Edge *e : active)
@@ -602,11 +710,14 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
                     for (INT px = std::max(pa, x0); px < std::min(pb, x1); px++) cov[px - x0] = 1;
                     continue;
                 }
-                INT ia = (INT)floorf(a), ib = (INT)floorf(b);
-                if (ia == ib) { cov[ia - x0] += (b - a) * wsub; continue; }
-                cov[ia - x0] += (ia + 1 - a) * wsub;
-                for (INT px = ia + 1; px < ib; px++) cov[px - x0] += wsub;
-                if (ib < x1) cov[ib - x0] += (b - ib) * wsub;
+                INT sa = (INT)ceilf(a * 8.0f), sb = (INT)ceilf(b * 8.0f);
+                if (sa >= sb) continue;
+                INT ia = sa >> 3, ib = sb >> 3;
+                REAL hstep = wsub * 0.125f;
+                if (ia == ib) { if (ia >= x0 && ia < x1) cov[ia - x0] += (sb - sa) * hstep; continue; }
+                if (ia >= x0 && ia < x1) cov[ia - x0] += ((ia + 1) * 8 - sa) * hstep;
+                for (INT px = std::max(ia + 1, x0); px < std::min(ib, x1); px++) cov[px - x0] += wsub;
+                if (ib >= x0 && ib < x1 && (sb & 7)) cov[ib - x0] += (sb - ib * 8) * hstep;
             }
         }
         if (!any) continue;
@@ -648,6 +759,7 @@ REAL pen_width(const GpGraphics *g, const GpPen *pen, const GpMatrix &dm)
     REAL w = pen->unit == UnitWorld ? pen->width * scale : pen->width * unit_px(pen->unit, g->dpix);
     /* the pen transform scales the nib (its mean scale: a non-uniform one would make it elliptic) */
     if (!is_identity(pen->xform)) w *= sqrtf(fabsf(pen->xform.m[0] * pen->xform.m[3] - pen->xform.m[1] * pen->xform.m[2]));
+    if (antialias(g) && w < 1.5f) return 1.0f;   /* Win11: AA thin strokes draw at nominal 1 px */
     return w < 1 ? 1 : w;   /* GDI+: a pen is at least one device pixel wide */
 }
 /* a segment as a quad of width w, ends extended by ext (joins) */
@@ -774,7 +886,7 @@ void line_join(std::vector<Poly> &out, GpPointF p, GpPointF din, GpPointF dout, 
     Poly q;
     double c2 = (1 + dot) / 2;   /* cos^2 of half the angle between the outer edges' normals */
     double ratio = c2 > 1e-12 ? 1 / sqrt(c2) : HUGE_VAL;   /* miter length / pen width */
-    if (join == LineJoinBevel || (join == LineJoinMiterClipped && ratio > limit)) {
+    if (join == LineJoinBevel || (w <= 1.0f && join == LineJoinMiter) || (join == LineJoinMiterClipped && ratio > limit)) {
         q = { p, a, b };
     } else if (ratio <= limit) {
         double k = hw / (1 + dot);
@@ -1199,6 +1311,41 @@ GpGraphics *new_hdc_graphics(HDC hdc)
     const Gdi &f = gdi();
     INT dx = f.GetDeviceCaps(hdc, 88 /* LOGPIXELSX */), dy = f.GetDeviceCaps(hdc, 90 /* LOGPIXELSY */);
     g->dpix = dx > 0 ? (REAL)dx : 96; g->dpiy = dy > 0 ? (REAL)dy : 96;
+    g->printer = f.GetDeviceCaps(hdc, 2 /* TECHNOLOGY */) == 2 /* DT_RASPRINTER */;
+    if (f.GetCurrentObject) {
+        HANDLE cur_bm = f.GetCurrentObject(hdc, 7 /* OBJ_BITMAP */);
+        if (cur_bm) {
+            DIBSECTION_ ds = {};
+            if (f.GetObjectW(cur_bm, sizeof ds, &ds) == (int)sizeof ds && ds.dsBm.bmBits) g->hdc_dib = cur_bm;
+        }
+    }
+    POINT_ vorg = { 0, 0 }, worg = { 0, 0 };
+    SIZE_ vext = { 1, 1 }, wext = { 1, 1 };
+    XFORM_ xf = { 1, 0, 0, 1, 0, 0 };
+    if (f.GetViewportOrgEx) f.GetViewportOrgEx(hdc, &vorg);
+    if (f.GetWindowOrgEx) f.GetWindowOrgEx(hdc, &worg);
+    if (f.GetViewportExtEx) f.GetViewportExtEx(hdc, &vext);
+    if (f.GetWindowExtEx) f.GetWindowExtEx(hdc, &wext);
+    if (f.GetWorldTransform) f.GetWorldTransform(hdc, &xf);
+    REAL sx = wext.cx ? (REAL)vext.cx / (REAL)wext.cx : 1.0f;
+    REAL sy = wext.cy ? (REAL)vext.cy / (REAL)wext.cy : 1.0f;
+    GpMatrix wt, wv;
+    wt.m[0] = xf.eM11; wt.m[1] = xf.eM12; wt.m[2] = xf.eM21; wt.m[3] = xf.eM22; wt.m[4] = xf.eDx; wt.m[5] = xf.eDy;
+    wv.m[0] = sx; wv.m[3] = sy; wv.m[4] = (REAL)vorg.x - (REAL)worg.x * sx; wv.m[5] = (REAL)vorg.y - (REAL)worg.y * sy;
+    g->dc_xform = mul(wt, wv);
+    RECT_ crc;
+    int ct = f.GetClipBox(hdc, &crc);
+    if (ct == 2 /* SIMPLEREGION */) {
+        if (!is_identity(g->dc_xform) && f.LPtoDP) {
+            POINT_ pts[2] = { { crc.left, crc.top }, { crc.right, crc.bottom } };
+            f.LPtoDP(hdc, pts, 2);
+            g->hdc_clip[0] = std::min(pts[0].x, pts[1].x); g->hdc_clip[1] = std::min(pts[0].y, pts[1].y);
+            g->hdc_clip[2] = std::max(pts[0].x, pts[1].x); g->hdc_clip[3] = std::max(pts[0].y, pts[1].y);
+        } else {
+            g->hdc_clip[0] = crc.left; g->hdc_clip[1] = crc.top; g->hdc_clip[2] = crc.right; g->hdc_clip[3] = crc.bottom;
+        }
+        g->hdc_clip_valid = true;
+    }
     gp_obj_reg(g, GP_KIND_GRAPHICS);
     return g;
 }
@@ -1236,7 +1383,9 @@ static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics *
     *out = nullptr;
     GpGraphics *g = new (std::nothrow) GpGraphics();
     if (!g) return OutOfMemory;
-    g->bmp = b; g->dpix = b->dpix; g->dpiy = b->dpiy;
+    g->bmp = b;
+    g->dpix = gp_meta_recording(b) ? gp_meta_rec_dpix(b) : b->dpix;
+    g->dpiy = gp_meta_recording(b) ? gp_meta_rec_dpiy(b) : b->dpiy;
     g->st.page_unit = UnitDisplay;
     gp_obj_reg(g, GP_KIND_GRAPHICS);
     *out = g;
@@ -1276,18 +1425,21 @@ static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
     GpBitmap *b = g->bmp;
     if (b->locked) return WrongState;
     const Gdi &f = gdi();
-    BIH bi = { sizeof bi, (LONG)b->w, -(LONG)b->h, 1, 32, 0, 0, 0, 0, 0, 0 };
-    void *bits = nullptr;
-    HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
-    HDC dc = dib ? f.CreateCompatibleDC(nullptr) : nullptr;
-    if (!dc || !bits) { if (dc) f.DeleteDC(dc); if (dib) f.DeleteObject(dib); return OutOfMemory; }
+    if (!g->outdc || g->outw != b->w || g->outh != b->h) {
+        if (g->outdc) { f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib); g->outdc = nullptr; g->outdib = nullptr; g->outbits = nullptr; }
+        BIH bi = { sizeof bi, (LONG)b->w, -(LONG)b->h, 1, 32, 0, 0, 0, 0, 0, 0 };
+        void *bits = nullptr;
+        HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
+        HDC dc = dib ? f.CreateCompatibleDC(nullptr) : nullptr;
+        if (!dc || !bits) { if (dc) f.DeleteDC(dc); if (dib) f.DeleteObject(dib); return OutOfMemory; }
+        g->outold = f.SelectObject(dc, dib);
+        g->outdc = dc; g->outdib = dib; g->outbits = (BYTE *)bits; g->outw = b->w; g->outh = b->h;
+    }
     size_t npix = (size_t)b->w * b->h;
-    uint32_t *px = (uint32_t *)bits;
+    uint32_t *px = (uint32_t *)g->outbits;
     for (size_t i = 0; i < npix; i++) px[i] = 0x000d0b0cu;
-    g->outold = f.SelectObject(dc, dib);
-    g->outdc = dc; g->outdib = dib; g->outbits = (BYTE *)bits; g->outw = b->w; g->outh = b->h;
     gp_lock_.hold_dc(); __atomic_store_n(&b->busy, 1, __ATOMIC_RELEASE);
-    *out = dc;
+    *out = g->outdc;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
@@ -1300,7 +1452,6 @@ static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
     if (!__atomic_compare_exchange_n(&g->lockw, &w, self, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return ObjectBusy;
     gp::GraphicsLock held(g, gp::GraphicsLock::Adopt{});   /* its end releases the lock */
     if (g->hdc) return Ok;
-    const Gdi &f = gdi();
     GpBitmap *b = g->bmp;
     GpStatus st = Ok;
     /* Only touch b->bits if GDI actually drew pixels different from the 0x0c0b0d sentinel */
@@ -1333,8 +1484,7 @@ static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
             }
         }
     }
-    f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib);
-    g->outdc = nullptr; g->outdib = nullptr; g->outbits = nullptr;
+    /* Keep g->outdc alive across GdipReleaseDC so GDI state (e.g. ViewportOrg) persists across GdipGetDC calls */
     __atomic_store_n(&b->busy, 0, __ATOMIC_RELEASE);
     return st;
 }
@@ -1394,7 +1544,7 @@ static WINAPI GpStatus tt_GdipGetRenderingOrigin(GpGraphics *g, INT *x, INT *y) 
 static WINAPI GpStatus tt_GdipSaveGraphics(GpGraphics *g, UINT *state)
 {
     if (!g || !state) return InvalidParameter; GP_LOCK(g);
-    *state = g->next_state++;
+    *state = next_state_id();
     g->saved.push_back({ *state, false, g->st });
     return Ok;
 }
@@ -1872,9 +2022,9 @@ static WINAPI GpStatus tt_GdipGraphicsClear(GpGraphics *g, ARGB c)
     GP_LOCK(g);
     INT x0 = -100000000, y0 = -100000000, x1 = 100000000, y1 = 100000000;
     if (!g->bmp) {
-        RECT_ rc;
-        if (gdi().GetClipBox(g->hdc, &rc) <= 1) return Ok;
-        x0 = rc.left; y0 = rc.top; x1 = rc.right; y1 = rc.bottom;
+        INT tr[4];
+        if (!target_rect(g, tr)) return Ok;
+        x0 = tr[0]; y0 = tr[1]; x1 = tr[2]; y1 = tr[3];
     }
     ClipCursor cc;
     if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
@@ -1955,10 +2105,10 @@ static WINAPI GpStatus tt_GdipFillPolygon2I(GpGraphics *g, GpBrush *b, const GpP
 
 static WINAPI GpStatus tt_GdipDrawLines(GpGraphics *g, GpPen *pen, const GpPointF *p, INT n)
 {
-    GpStatus st = check(g, pen);
-    if (st != Ok) return st;
+    if (!g || !pen || !gp_obj_valid(pen, GP_KIND_PEN)) return InvalidParameter;
     if (!p || n < 2 || n > (1 << 20) || !tt_mem_readable(p, (size_t)n * sizeof(*p))) return InvalidParameter;
     GP_LOCK(g);
+    if (pen->unit == UnitPixel && pen->width <= 0.0f) return Ok;
     return stroke_world(g, pen, p, n, false);
 }
 static WINAPI GpStatus tt_GdipDrawLinesI(GpGraphics *g, GpPen *pen, const GpPoint *p, INT n)
@@ -2147,29 +2297,40 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
         }
         return surf_end(g, s);
     }
+    bool half = g->st.pixel_offset == 2 || g->st.pixel_offset == 4;
+    REAL off = half ? 0.5f : 0.0f;
+    INT lo_x = (INT)u0, hi_x = std::min((INT)ceilf(u1) - 1, iw - 1);
+    INT lo_y = (INT)v0, hi_y = std::min((INT)ceilf(v1) - 1, ih - 1);
     for (INT y = y0; y < y1; y++) {
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
         cc.row(y, x0, x1, [&](INT ra, INT rb) {
-        REAL cx = ra + 0.5f, cy = y + 0.5f;
+        REAL cx = ra + off, cy = y + off;
         REAL u = cx * inv.m[0] + cy * inv.m[2] + inv.m[4], v = cx * inv.m[1] + cy * inv.m[3] + inv.m[5];
         for (INT x = ra; x < rb; x++, u += inv.m[0], v += inv.m[1]) {
-            if (u < u0 || u >= u1 || v < v0 || v >= v1) continue;
+            if (u < u0 - (half ? 0.f : 1e-5f) || u >= u1 || v < v0 - (half ? 0.f : 1e-5f) || v >= v1) continue;
             uint32_t p;
-            if (nearest || (m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 && u - floorf(u) == 0.5f && v - floorf(v) == 0.5f)) {
-                p = *(const uint32_t *)(src + (intptr_t)(INT)v * ss + (size_t)(INT)u * 4);
+            if (nearest || (m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 && fabsf(u - floorf(u) - off) < 1e-5f && fabsf(v - floorf(v) - off) < 1e-5f)) {
+                INT ix = (INT)floorf(half ? u : u + 0.5f + 1e-5f), iy = (INT)floorf(half ? v : v + 0.5f + 1e-5f);
+                if (ix < lo_x || ix > hi_x || iy < lo_y || iy > hi_y) continue;
+                p = *(const uint32_t *)(src + (intptr_t)iy * ss + (size_t)ix * 4);
             } else {
-                /* bilinear, edges clamped to the source rect */
-                REAL fu = u - 0.5f, fv = v - 0.5f;
+                REAL fu = half ? u - 0.5f : u, fv = half ? v - 0.5f : v;
                 INT ix = (INT)floorf(fu), iy = (INT)floorf(fv);
-                UINT ax = (UINT)((fu - ix) * 256), ay = (UINT)((fv - iy) * 256);
-                INT lo_x = (INT)u0, hi_x = std::min((INT)ceilf(u1) - 1, iw - 1), lo_y = (INT)v0, hi_y = std::min((INT)ceilf(v1) - 1, ih - 1);
-                INT xa = std::clamp(ix, lo_x, hi_x), xb = std::clamp(ix + 1, lo_x, hi_x), ya = std::clamp(iy, lo_y, hi_y), yb = std::clamp(iy + 1, lo_y, hi_y);
-                const BYTE *r0 = src + (intptr_t)ya * ss, *r1 = src + (intptr_t)yb * ss;
+                UINT ax = (UINT)((fu - ix) * 256.f + 0.5f), ay = (UINT)((fv - iy) * 256.f + 0.5f);
+                if (ax > 256) ax = 256;
+                if (ay > 256) ay = 256;
+                auto tap = [&](INT px, INT py) -> uint32_t {
+                    if (half) { px = std::clamp(px, lo_x, hi_x); py = std::clamp(py, lo_y, hi_y); }
+                    else if (px < lo_x || px > hi_x || py < lo_y || py > hi_y) return 0u;
+                    return *(const uint32_t *)(src + (intptr_t)py * ss + (size_t)px * 4);
+                };
+                uint32_t p00 = tap(ix, iy), p10 = tap(ix + 1, iy), p01 = tap(ix, iy + 1), p11 = tap(ix + 1, iy + 1);
                 p = 0;
                 for (int c = 0; c < 32; c += 8) {
-                    UINT t = (((r0[xa * 4 + c / 8] * (256 - ax) + r0[xb * 4 + c / 8] * ax) >> 8) * (256 - ay)
-                            + ((r1[xa * 4 + c / 8] * (256 - ax) + r1[xb * 4 + c / 8] * ax) >> 8) * ay) >> 8;
-                    p |= (t > 255 ? 255 : t) << c;
+                    UINT t0 = (((p00 >> c) & 0xff) * (256 - ax) + ((p10 >> c) & 0xff) * ax + 128) >> 8;
+                    UINT t1 = (((p01 >> c) & 0xff) * (256 - ax) + ((p11 >> c) & 0xff) * ax + 128) >> 8;
+                    UINT t = (t0 * (256 - ay) + t1 * ay + 128) >> 8;
+                    p |= (t > 255 ? 255u : t) << c;
                 }
             }
             if (!simple) p = color_matrix(p, *adj);
@@ -2386,8 +2547,37 @@ HANDLE make_font(const GpFont *f, REAL px, INT quality)
     memcpy(lf.lfFaceName, f->family.name, sizeof lf.lfFaceName);
     return gdi().CreateFontIndirectW(&lf);
 }
+bool wname_ieq(const WCHAR *a, const char *b)
+{
+    while (*a && *b) {
+        WCHAR ca = *a >= 'A' && *a <= 'Z' ? (WCHAR)(*a + 32) : *a;
+        WCHAR cb = (WCHAR)(unsigned char)(*b >= 'A' && *b <= 'Z' ? *b + 32 : *b);
+        if (ca != cb) return false;
+        a++; b++;
+    }
+    return *a == 0 && *b == 0;
+}
+void copy_ascii_name(WCHAR dst[32], const char *src)
+{
+    size_t i = 0;
+    for (; i < 31 && src[i]; i++) dst[i] = (WCHAR)(unsigned char)src[i];
+    dst[i] = 0;
+}
+bool is_bitmap_font_name(const WCHAR *name)
+{
+    static const char *const bm[] = { "MS Sans Serif", "System", "Fixedsys", "Terminal", "Small Fonts", "Courier", "Roman", "Script", "Modern" };
+    for (const char *s : bm) if (wname_ieq(name, s)) return true;
+    return false;
+}
+bool is_symbol_font_name(const WCHAR *name)
+{
+    static const char *const sym[] = { "Symbol", "Marlett", "Wingdings", "Wingdings 2", "Wingdings 3", "Webdings" };
+    for (const char *s : sym) if (wname_ieq(name, s)) return true;
+    return false;
+}
 bool family_exists(const WCHAR *name)
 {
+    if (!name || !name[0] || is_bitmap_font_name(name)) return false;
     const Gdi &f = gdi();
     LOGFONTW_ lf = {};
     lf.lfHeight = -12; lf.lfCharSet = 1;
@@ -2403,6 +2593,21 @@ bool family_exists(const WCHAR *name)
     auto lower = [](WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; };
     for (size_t i = 0; i <= n; i++) if (lower(face[i]) != lower(lf.lfFaceName[i])) return false;
     return true;
+}
+bool substitute_font_name(const WCHAR *in, WCHAR out[32])
+{
+    if (wname_ieq(in, "MS Shell Dlg")) {
+        copy_ascii_name(out, "Microsoft Sans Serif");
+        if (!family_exists(out)) copy_ascii_name(out, "Tahoma");
+        if (!family_exists(out)) copy_ascii_name(out, "Arial");
+        return true;
+    }
+    if (wname_ieq(in, "MS Shell Dlg 2")) {
+        copy_ascii_name(out, "Tahoma");
+        if (!family_exists(out)) copy_ascii_name(out, "Arial");
+        return true;
+    }
+    return false;
 }
 }
 bool gp_collection_has(const GpFontCollection *c, const WCHAR *name, WCHAR canon[32]);
@@ -2423,8 +2628,10 @@ static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, const 
         *out = gp_collection_family(collection, canon);
         return *out ? Ok : OutOfMemory;
     }
-    if (!name[0] || !family_exists(name)) return FontFamilyNotFound;
-    *out = gp_collection_family(nullptr, name);
+    WCHAR sub[32];
+    const WCHAR *want = substitute_font_name(name, sub) ? sub : name;
+    if (!want[0] || !family_exists(want)) return FontFamilyNotFound;
+    *out = gp_collection_family(nullptr, want);
     return *out ? Ok : OutOfMemory;
 }
 static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
@@ -2457,7 +2664,8 @@ static WINAPI GpStatus tt_GdipDeleteFontFamily(GpFontFamily *f) { if (!gp_obj_va
 static WINAPI GpStatus tt_GdipGetFamilyName(const GpFontFamily *f, WCHAR *name, WORD lang)
 {
     (void)lang;
-    if (!f || !name) return InvalidParameter;
+    if (!f) return InvalidParameter;
+    if (!name) return Ok;   /* Win11: returns Ok when name is NULL */
     memcpy(name, f->name, sizeof f->name);
     return Ok;
 }
@@ -2478,11 +2686,38 @@ static WINAPI GpStatus tt_GdipCreateFontFromLogfontW(HDC hdc, const LOGFONTW_ *l
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!hdc || !lf || !out) return InvalidParameter;
     *out = nullptr;
+    WCHAR face[32] = {};
+    for (int i = 0; i < 31 && lf->lfFaceName[i]; i++) face[i] = lf->lfFaceName[i];
+    if (is_bitmap_font_name(face)) return NotTrueTypeFont;
+    WCHAR resolved[32] = {};
+    if (substitute_font_name(face, resolved)) {
+        memcpy(face, resolved, sizeof face);
+    } else if (!face[0] || !family_exists(face)) {
+        /* Windows GDI maps unknown/empty face with lfWeight==0 && ANSI_CHARSET to the raster System font */
+        if (lf->lfWeight == 0 && lf->lfCharSet == 0) return NotTrueTypeFont;
+        copy_ascii_name(face, "Arial");
+    }
+    REAL size = 12.0f;
+    if (lf->lfHeight < 0) {
+        size = (REAL)(-(int64_t)lf->lfHeight);
+    } else {
+        const Gdi &g = gdi();
+        LOGFONTW_ q = *lf;
+        memcpy(q.lfFaceName, face, sizeof q.lfFaceName);
+        HANDLE hf = g.CreateFontIndirectW(&q);
+        if (hf) {
+            HANDLE old = g.SelectObject(hdc, hf);
+            TEXTMETRIC_ tm = {};
+            if (g.GetTextMetricsW(hdc, &tm) && tm.tmHeight > tm.tmInternalLeading)
+                size = (REAL)(tm.tmHeight - tm.tmInternalLeading);
+            g.SelectObject(hdc, old);
+            g.DeleteObject(hf);
+        }
+    }
     GpFont *f = new (std::nothrow) GpFont();
     if (!f) return OutOfMemory;
-    memcpy(f->family.name, lf->lfFaceName, sizeof f->family.name);
-    f->family.name[31] = 0;
-    f->size = (REAL)(lf->lfHeight < 0 ? -lf->lfHeight : lf->lfHeight ? lf->lfHeight * 0.85f : 13);   /* positive: the cell height */
+    memcpy(f->family.name, face, sizeof f->family.name);
+    f->size = size;
     f->unit = UnitWorld;
     f->style = (lf->lfWeight >= 600 ? 1 : 0) | (lf->lfItalic ? 2 : 0) | (lf->lfUnderline ? 4 : 0) | (lf->lfStrikeOut ? 8 : 0);
     gp_obj_reg(f, GP_KIND_FONT);
@@ -2566,25 +2801,32 @@ struct TextLayout { REAL x, y, w, h; INT lines; };
 REAL clamp_dev(REAL v) { return v > 1e8f ? 1e8f : v >= -1e8f ? v : -1e8f; }
 bool rect_finite(const GpRectF *r) { return isfinite(r->X) && isfinite(r->Y) && isfinite(r->Width) && isfinite(r->Height); }
 /* lays the text out in device pixels: the text block's position and size inside the layout rect */
-bool layout_text(HDC dc, const WCHAR *s, INT n, REAL lx, REAL ly, REAL lw, REAL lh, REAL em, const GpStringFormat *fmt, UINT *dtf, TextLayout *out)
+bool layout_text(HDC dc, const WCHAR *s, INT n, REAL lx, REAL ly, REAL lw, REAL lh, REAL em, REAL lineh_exact, const GpStringFormat *fmt, UINT *dtf, TextLayout *out)
 {
     const Gdi &f = gdi();
-    REAL pad = fmt && fmt->typographic ? 0 : em / 6;   /* GDI+'s default formats leave 1/6 em on both sides */
+    REAL pad = fmt && fmt->typographic ? 0 : em / 6;   /* GDI+'s default formats leave 1/6 em horizontally */
+    REAL pady = fmt && fmt->typographic ? 0 : em / 8;  /* and 1/8 em vertically */
     bool wrap = lw > 0;
     *dtf = dt_flags(fmt, wrap);
     REAL inner = lw > 0 ? std::max(lw - 2 * pad, 1.f) : 0;
+    INT eff_n = n;
+    if (eff_n > 1 && s[eff_n - 1] == '\n') {
+        eff_n--;
+        if (eff_n > 1 && s[eff_n - 1] == '\r') eff_n--;
+    }
     RECT_ rc = { 0, 0, wrap ? (LONG)lrintf(std::min(inner, (REAL)0x3fffff00)) : 0x3fffffff, 0 };
-    f.DrawTextW(dc, s, n, &rc, *dtf | 0x400 /* DT_CALCRECT */);
+    f.DrawTextW(dc, s, eff_n, &rc, *dtf | 0x400 /* DT_CALCRECT */);
     TEXTMETRIC_ tm = {};
     f.GetTextMetricsW(dc, &tm);
     REAL tw = (REAL)(rc.right - rc.left), th = (REAL)(rc.bottom - rc.top);
     out->lines = tm.tmHeight > 0 ? (INT)((th + tm.tmHeight - 1) / tm.tmHeight) : 1;
-    out->w = tw + 2 * pad; out->h = th + pad;
+    REAL exact_th = lineh_exact > 0 ? lineh_exact * out->lines : th;
+    out->w = tw + 2 * pad; out->h = exact_th + pady;
     REAL bw = lw > 0 ? lw : out->w;
     INT align = fmt ? fmt->align : 0, lalign = fmt ? fmt->line_align : 0;
     out->x = lw > 0 || align == 0 ? lx : align == 1 ? lx - out->w / 2 : lx - out->w;
     if (lw > 0) out->x = lx + (align == 1 ? (bw - out->w) / 2 : align == 2 ? bw - out->w : 0);
-    out->y = lh > 0 ? ly + (lalign == 1 ? (lh - th) / 2 : lalign == 2 ? lh - th : 0) : ly - (lalign == 1 ? th / 2 : lalign == 2 ? th : 0);
+    out->y = lh > 0 ? ly + (lalign == 1 ? (lh - out->h) / 2 : lalign == 2 ? lh - out->h : 0) : ly - (lalign == 1 ? out->h / 2 : lalign == 2 ? out->h : 0);
     return true;
 }
 }
@@ -2599,6 +2841,8 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
     if (n == -1) { n = 0; while (s[n]) n++; }
     if (n < 0) return InvalidParameter;
     if (!n) return Ok;
+    bool noclip = fmt && (fmt->flags & 0x4000);
+    if (!noclip && ((rect->Width < 0 && rect->Height != 0) || (rect->Height < 0 && rect->Width > 0))) return Ok;
     GpMatrix dm = device_matrix(g);
     if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;   /* rotated text */
     REAL scale, em = font_px(g, font, &scale);
@@ -2612,12 +2856,13 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
     REAL lw = rect->Width * fabsf(dm.m[0]), lh = rect->Height * fabsf(dm.m[3]);
     UINT dtf;
     TextLayout tl;
-    layout_text(dc, s, n, o.X, o.Y, lw, lh, em, fmt, &dtf, &tl);
+    UINT dm_m[4];
+    REAL lineh_px = gp_design_metrics(&font->family, font->style, dm_m) ? em * dm_m[3] / dm_m[0] : 0;
+    layout_text(dc, s, n, o.X, o.Y, lw, lh, em, lineh_px, fmt, &dtf, &tl);
     REAL pad = fmt && fmt->typographic ? 0 : em / 6;
     /* the text block, clipped to the layout rect unless NoClip */
     INT x0 = (INT)floorf(clamp_dev(tl.x)), y0 = (INT)floorf(clamp_dev(tl.y));
     INT x1 = (INT)ceilf(clamp_dev(tl.x + tl.w)) + 1, y1 = (INT)ceilf(clamp_dev(tl.y + tl.h)) + 1;
-    bool noclip = fmt && (fmt->flags & 0x4000);
     if (!noclip && lw > 0 && lh > 0) {
         x0 = std::max(x0, (INT)floorf(clamp_dev(o.X))); y0 = std::max(y0, (INT)floorf(clamp_dev(o.Y)));
         x1 = std::min(x1, (INT)ceilf(clamp_dev(o.X + lw))); y1 = std::min(y1, (INT)ceilf(clamp_dev(o.Y + lh)));
@@ -2765,9 +3010,9 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
     if (n == -1) { n = 0; while (s[n]) n++; }
     if (n < 0) return InvalidParameter;
     GpMatrix dm = device_matrix(g);
-    if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;
     REAL scale, em = font_px(g, font, &scale);
-    REAL sy = fabsf(dm.m[3]) > 0 ? fabsf(dm.m[3]) : 1;
+    REAL sy = hypotf(dm.m[2], dm.m[3]);
+    if (!(sy > 0)) sy = 1;
     const Gdi &f = gdi();
     HDC dc = f.CreateCompatibleDC(nullptr);
     if (!dc) return OutOfMemory;
@@ -2775,14 +3020,43 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
     HANDLE oldf = f.SelectObject(dc, hf);
     TextLayout tl = { 0, 0, 0, 0, 0 };
     UINT dtf;
-    if (n) layout_text(dc, s, n, rect->X * sy, rect->Y * sy, rect->Width * sy, rect->Height * sy, em, fmt, &dtf, &tl);
-    else { tl.x = rect->X * sy; tl.y = rect->Y * sy; }
+    UINT dm_m[4];
+    REAL lineh_px = gp_design_metrics(&font->family, font->style, dm_m) ? em * dm_m[3] / dm_m[0] : 0;
+    bool vert = fmt && (fmt->flags & 0x2 /* DirectionVertical */);
+    bool noclip = fmt && (fmt->flags & 0x4000 /* NoClip */);
+    bool nowrap = fmt && (fmt->flags & 0x1000 /* NoWrap */);
+    REAL lx = (vert ? rect->Y : rect->X) * sy, ly = (vert ? rect->X : rect->Y) * sy;
+    REAL lw = (vert ? rect->Height : rect->Width) * sy, lh = (vert ? rect->Width : rect->Height) * sy;
+    INT fit_n = n;
+    if (n) {
+        if (nowrap && lw > 0 && f.GetTextExtentExPointW) {
+            REAL pad = fmt && fmt->typographic ? 0 : em / 6;
+            REAL inner = lw - 2 * pad;
+            std::vector<int> adv((size_t)n);
+            SIZE_ sz = {}; int gf = 0;
+            f.GetTextExtentExPointW(dc, s, n, 0, &gf, adv.data(), &sz);
+            INT k = 0;
+            while (k < n && (REAL)adv[k] <= inner + 0.005f * sy) k++;
+            fit_n = std::max(k, 1);
+            if (inner <= 0) fit_n = 1;
+        }
+        layout_text(dc, s, fit_n, lx, ly, nowrap ? 0 : lw, lh, em, lineh_px, fmt, &dtf, &tl);
+        if (nowrap && lw > 0) {
+            INT align = fmt ? fmt->align : 0;
+            tl.x = lx + (align == 1 ? (lw - tl.w) / 2 : align == 2 ? lw - tl.w : 0);
+        }
+    } else { tl.x = lx; tl.y = ly; }
     f.SelectObject(dc, oldf);
     if (hf) f.DeleteObject(hf);
     f.DeleteDC(dc);
-    *bounds = GpRectF{ tl.x / sy, tl.y / sy, tl.w / sy, tl.h / sy };
-    if (rect->Height > 0 && bounds->Height > rect->Height) bounds->Height = rect->Height;
-    if (fitted) *fitted = n;
+    if (vert) {
+        *bounds = GpRectF{ tl.y / sy, tl.x / sy, tl.h / sy, tl.w / sy };
+        if (!noclip && rect->Width > 0 && bounds->Width > rect->Width) bounds->Width = rect->Width;
+    } else {
+        *bounds = GpRectF{ tl.x / sy, tl.y / sy, tl.w / sy, tl.h / sy };
+        if (!noclip && rect->Height > 0 && bounds->Height > rect->Height) bounds->Height = rect->Height;
+    }
+    if (fitted) *fitted = n ? fit_n : 0;
     if (lines) *lines = n ? tl.lines : 0;
     return Ok;
 }
@@ -2805,6 +3079,24 @@ static bool font_tm(const GpFont *font, REAL em, TEXTMETRIC_ *tm)
 static WINAPI GpStatus tt_GdipGetFontHeight(const GpFont *font, const GpGraphics *g, REAL *h)
 {
     if (!font || !h) return InvalidParameter; GP_LOCK((GpGraphics *)g);
+    UINT m[4];
+    if (gp_design_metrics(&font->family, font->style, m)) {
+        REAL dpi = g ? g->dpiy : 96.f;
+        REAL sz;
+        if (!g) {
+            sz = font->size * unit_px(font->unit, 96.f);
+        } else if (font->unit == UnitWorld) {
+            sz = font->size;
+        } else {
+            REAL px = font->size * unit_px(font->unit, dpi);
+            REAL ps = g->st.page_unit == UnitDisplay ? 1.0f : g->st.page_scale;
+            REAL page_sy = (g->st.page_unit == UnitDisplay ? (g->printer ? dpi / 100.0f : 1.0f)
+                          : g->st.page_unit == UnitPixel ? 1.0f : unit_px(g->st.page_unit, dpi)) * ps;
+            sz = page_sy > 0 ? px / page_sy : px;
+        }
+        *h = sz * m[3] / m[0];
+        return Ok;
+    }
     REAL scale = 1, em = g ? font_px(g, font, &scale) : font_px_dc(nullptr, font);
     TEXTMETRIC_ tm;
     if (!font_tm(font, em, &tm)) return OutOfMemory;
@@ -2815,17 +3107,28 @@ static WINAPI GpStatus tt_GdipGetFontHeight(const GpFont *font, const GpGraphics
 static WINAPI GpStatus tt_GdipGetLogFontW(GpFont *font, GpGraphics *g, LOGFONTW_ *lf)
 {
     if (!font || !g || !lf) return InvalidParameter; GP_LOCK(g);
-    REAL scale, em = font_px(g, font, &scale);
-    memset(lf, 0, sizeof *lf);
-    lf->lfHeight = -(LONG)lrintf(em);
-    /* the baseline's direction on the device (world transform), as GDI's tenths of a degree counter-clockwise */
     GpMatrix dm = device_matrix(g);
+    REAL det = dm.m[0] * dm.m[3] - dm.m[1] * dm.m[2];
+    REAL bx = hypotf(dm.m[0], dm.m[1]);
+    REAL sy_perp = bx > 0 ? det / bx : 1.0f;
+    REAL em_signed;
+    if (font->unit == UnitWorld || font->unit == UnitPixel) {
+        em_signed = font->size * sy_perp;
+    } else {
+        REAL scale, em = font_px(g, font, &scale);
+        REAL ratio = scale > 0 ? sy_perp / scale : 1.0f;
+        em_signed = em * ratio;
+    }
+    memset(lf, 0, sizeof *lf);
+    lf->lfHeight = -(LONG)lrintf(em_signed);
+    /* the baseline's direction on the device (world transform), as GDI's tenths of a degree counter-clockwise */
     LONG esc = (LONG)lrint(-atan2((double)dm.m[1], (double)dm.m[0]) / M_PI * 1800.0);
     lf->lfEscapement = lf->lfOrientation = esc < 0 ? esc + 3600 : esc;
     lf->lfWeight = font->style & 1 ? 700 : 400;
     lf->lfItalic = (font->style & 2) != 0; lf->lfUnderline = (font->style & 4) != 0; lf->lfStrikeOut = (font->style & 8) != 0;
     TEXTMETRIC_ tm;
-    lf->lfCharSet = font_tm(font, em, &tm) ? tm.tmCharSet : 1;   /* the face's own (Windows: SYMBOL_CHARSET for Symbol) */
+    if (is_symbol_font_name(font->family.name)) lf->lfCharSet = 2 /* SYMBOL_CHARSET */;
+    else lf->lfCharSet = font_tm(font, fabsf(em_signed) > 1 ? fabsf(em_signed) : 1, &tm) ? tm.tmCharSet : 1;
     memcpy(lf->lfFaceName, font->family.name, sizeof lf->lfFaceName);
     return Ok;
 }

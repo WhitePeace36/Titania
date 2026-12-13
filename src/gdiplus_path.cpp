@@ -109,27 +109,22 @@ void curve_beziers(const GpPointF *p, INT n, INT off, INT nseg, REAL tension, bo
 }
 
 
-/* flattens the cubic a b c d to within tol (squared distance of the control points from the chord) */
-void flatten_bezier(GpPointF a, GpPointF b, GpPointF c, GpPointF d, REAL tol2, int depth, Poly &out)
+/* flattens the cubic a b c d to within tol (Windows GDI+: max second difference <= tol; tol <= 0: chord only) */
+void flatten_bezier(GpPointF a, GpPointF b, GpPointF c, GpPointF d, REAL tol, int depth, Poly &out)
 {
     /* non-finite or huge points (beyond any device, where float steps exceed pixels) never meet the tolerance: they
      * would subdivide to the full depth, 65536 points per Bezier (review 239 M2) */
     const REAL huge = 1e9f;
     auto sane = [&](GpPointF p) { return fabsf(p.X) <= huge && fabsf(p.Y) <= huge; };   /* false for NaN too */
-    if (depth >= 16 || !sane(a) || !sane(b) || !sane(c) || !sane(d)) { out.push_back(d); return; }
-    double dx = (double)d.X - a.X, dy = (double)d.Y - a.Y, l2 = dx * dx + dy * dy;
-    auto dist2 = [&](GpPointF p) {
-        double ex = (double)p.X - a.X, ey = (double)p.Y - a.Y;
-        if (l2 < 1e-12) return ex * ex + ey * ey;
-        double cr = ex * dy - ey * dx;
-        return cr * cr / l2;
-    };
-    if (dist2(b) <= tol2 && dist2(c) <= tol2) { out.push_back(d); return; }
+    if (tol <= 0 || depth >= 16 || !sane(a) || !sane(b) || !sane(c) || !sane(d)) { out.push_back(d); return; }
+    double d2x1 = fabs((double)a.X - 2.0 * b.X + c.X), d2y1 = fabs((double)a.Y - 2.0 * b.Y + c.Y);
+    double d2x2 = fabs((double)b.X - 2.0 * c.X + d.X), d2y2 = fabs((double)b.Y - 2.0 * c.Y + d.Y);
+    if (std::max({ d2x1, d2y1, d2x2, d2y2 }) <= (double)tol) { out.push_back(d); return; }
     GpPointF ab = { (a.X + b.X) / 2, (a.Y + b.Y) / 2 }, bc = { (b.X + c.X) / 2, (b.Y + c.Y) / 2 }, cd = { (c.X + d.X) / 2, (c.Y + d.Y) / 2 };
     GpPointF abc = { (ab.X + bc.X) / 2, (ab.Y + bc.Y) / 2 }, bcd = { (bc.X + cd.X) / 2, (bc.Y + cd.Y) / 2 };
     GpPointF m = { (abc.X + bcd.X) / 2, (abc.Y + bcd.Y) / 2 };
-    flatten_bezier(a, ab, abc, m, tol2, depth + 1, out);
-    flatten_bezier(m, bcd, cd, d, tol2, depth + 1, out);
+    flatten_bezier(a, ab, abc, m, tol, depth + 1, out);
+    flatten_bezier(m, bcd, cd, d, tol, depth + 1, out);
 }
 }
 
@@ -168,7 +163,6 @@ void gp::arc_beziers(REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep, std
 void gp::flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly> &figs, std::vector<bool> *closed)
 {
     FpMaskGuard fp_guard;
-    REAL tol2 = tol * tol;
     size_t n = p.pts.size();
     for (size_t i = 0; i < n;) {
         Poly f;
@@ -179,7 +173,7 @@ void gp::flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly>
             BYTE t = p.types[i] & PathPointTypePathTypeMask;
             if (t == PathPointTypeBezier && i + 2 < n) {
                 GpPointF a = f.back(), b = xf(m, p.pts[i].X, p.pts[i].Y), c = xf(m, p.pts[i + 1].X, p.pts[i + 1].Y), d = xf(m, p.pts[i + 2].X, p.pts[i + 2].Y);
-                flatten_bezier(a, b, c, d, tol2, 0, f);
+                flatten_bezier(a, b, c, d, tol, 0, f);
                 cl = p.types[i + 2] & PathPointTypeCloseSubpath;
                 i += 3;
             } else {
@@ -582,7 +576,7 @@ static WINAPI GpStatus tt_GdipFlattenPath(GpPath *p, GpMatrix *m, REAL flatness)
     FpMaskGuard fp_guard;
     std::vector<Poly> figs;
     std::vector<bool> closed;
-    flatten(*p, m ? *m : GpMatrix(), safe_flatness(flatness), figs, &closed);
+    flatten(*p, m ? *m : GpMatrix(), flatness > 0 ? safe_flatness(flatness) : 0.0f, figs, &closed);
     bool nf = p->newfig;
     *p = figs_to_path(figs, closed, p->fill);
     p->newfig = nf;
@@ -595,8 +589,8 @@ void offset_side(const Poly &d, bool closed, REAL hw, Poly &out)
 {
     size_t n = d.size();
     auto dir = [&](size_t i, size_t j) {
-        REAL dx = d[j].X - d[i].X, dy = d[j].Y - d[i].Y, l = sqrtf(dx * dx + dy * dy);
-        return GpPointF{ dx / l, dy / l };
+        REAL dx = d[j].X - d[i].X, dy = d[j].Y - d[i].Y, l = hypotf(dx, dy);
+        return l > 0 ? GpPointF{ dx / l, dy / l } : GpPointF{ 1, 0 };
     };
     for (size_t i = 0; i < n; i++) {
         bool has_in = closed || i > 0, has_out = closed || i + 1 < n;
@@ -605,8 +599,10 @@ void offset_side(const Poly &d, bool closed, REAL hw, Poly &out)
         if (!has_in) { out.push_back({ d[i].X + nout.X, d[i].Y + nout.Y }); continue; }
         if (!has_out) { out.push_back({ d[i].X + nin.X, d[i].Y + nin.Y }); continue; }
         REAL c = din.X * dout.X + din.Y * dout.Y;
+        REAL cr = din.X * dout.Y - din.Y * dout.X;
         if (c > 0.9999f) { out.push_back({ d[i].X + nout.X, d[i].Y + nout.Y }); continue; }
-        if (1 + c > 2.0f / 100) {   /* the miter length hw / cos(a/2) within the default limit 10 */
+        /* outer corner within miter limit: miter; inner (concave) corner or past limit: bevel pair */
+        if (cr * hw > 0 && 1 + c > 2.0f / 100) {
             REAL k = 1 / (1 + c);
             out.push_back({ d[i].X + (nin.X + nout.X) * k, d[i].Y + (nin.Y + nout.Y) * k });
         } else {
@@ -615,28 +611,124 @@ void offset_side(const Poly &d, bool closed, REAL hw, Poly &out)
         }
     }
 }
-/* the outline of a stroke as closed figures (Windows' Widen for flat caps and miter joins) */
-void widen_figs(const std::vector<Poly> &figs, const std::vector<bool> &closed, REAL w, std::vector<Poly> &out)
+REAL cap_inset_dist(INT cap, const GpCustomLineCap *custom, REAL w)
 {
-    REAL hw = w / 2;
-    for (size_t f = 0; f < figs.size(); f++) {
-        Poly d;
-        for (const GpPointF &q : figs[f]) if (d.empty() || !same(d.back(), q)) d.push_back(q);
-        if (closed[f] && d.size() > 1 && same(d.front(), d.back())) d.pop_back();
-        if (d.size() < 2) continue;
-        Poly left, right;
-        offset_side(d, closed[f], hw, left);
-        offset_side(d, closed[f], -hw, right);
-        if (closed[f]) {
-            out.push_back(left);
-            std::reverse(right.begin(), right.end());
-            out.push_back(right);
-        } else {
-            std::reverse(right.begin(), right.end());
-            left.insert(left.end(), right.begin(), right.end());
-            out.push_back(left);
+    if (cap == LineCapArrowAnchor) return w > 2.0f ? w : 2.0f;
+    if (cap == LineCapCustom && custom && custom->base_inset > 0) return custom->base_inset * w;
+    return 0;
+}
+void shorten_poly_end(Poly &d, bool at_start, REAL dist)
+{
+    if (!(dist > 0) || d.size() < 2) return;
+    if (at_start) std::reverse(d.begin(), d.end());
+    REAL rem = dist;
+    while (d.size() >= 2 && rem > 0) {
+        GpPointF a = d[d.size() - 2], b = d.back();
+        REAL dx = b.X - a.X, dy = b.Y - a.Y, l = hypotf(dx, dy);
+        if (l > rem) { d.back() = { b.X - dx * (rem / l), b.Y - dy * (rem / l) }; rem = 0; }
+        else { d.pop_back(); rem -= l; }
+    }
+    if (at_start) std::reverse(d.begin(), d.end());
+}
+void add_anchor_cap(GpPath &dst, GpPointF P, GpPointF u, INT cap, const GpCustomLineCap *custom, REAL cw)
+{
+    GpPointF v = { -u.Y, u.X };
+    auto map = [&](REAL lu, REAL lv) -> GpPointF { return { P.X + lu * u.X + lv * v.X, P.Y + lu * u.Y + lv * v.Y }; };
+    if (cap == LineCapSquareAnchor) {
+        REAL s = cw * 0.70710678f;
+        GpPointF q[4] = { map(-s, s), map(-s, -s), map(s, -s), map(s, s) };
+        add_closed(&dst, q, 4, PathPointTypeLine);
+    } else if (cap == LineCapRoundAnchor) {
+        const REAL k = 0.5522847498f * cw;
+        REAL r = cw;
+        GpPointF q[13] = {
+            map(0, -r), map(k, -r), map(r, -k), map(r, 0),
+            map(r, k), map(k, r), map(0, r),
+            map(-k, r), map(-r, k), map(-r, 0),
+            map(-r, -k), map(-k, -r), map(0, -r)
+        };
+        add_closed(&dst, q, 13, PathPointTypeBezier);
+    } else if (cap == LineCapDiamondAnchor) {
+        REAL r = cw;
+        GpPointF q[4] = { map(r, 0), map(0, r), map(-r, 0), map(0, -r) };
+        add_closed(&dst, q, 4, PathPointTypeLine);
+    } else if (cap == LineCapArrowAnchor) {
+        REAL h = cw * 1.73205081f, r = cw;
+        GpPointF q[3] = { P, map(-h, r), map(-h, -r) };
+        add_closed(&dst, q, 3, PathPointTypeLine);
+    } else if (cap == LineCapCustom && custom) {
+        REAL sc = cw * custom->width_scale;
+        if (custom->type == CustomLineCapTypeAdjustableArrow) {
+            REAL ah = custom->arrow_h * sc, aw = custom->arrow_w * sc * 0.5f, am = (custom->arrow_h - custom->arrow_mid) * sc;
+            if (custom->arrow_mid != 0) {
+                GpPointF q[4] = { map(-ah, -aw), P, map(-ah, aw), map(-am, 0) };
+                add_closed(&dst, q, 4, PathPointTypeLine);
+            } else {
+                GpPointF q[3] = { map(-ah, -aw), P, map(-ah, aw) };
+                add_closed(&dst, q, 3, PathPointTypeLine);
+            }
+        } else if (custom->fill && !custom->fill->pts.empty()) {
+            /* custom cap path: +y is along outward u, +x is along v */
+            for (size_t i = 0; i < custom->fill->pts.size(); i++) {
+                GpPointF cp = custom->fill->pts[i];
+                push(&dst, map(cp.Y * sc, cp.X * sc), custom->fill->types[i]);
+            }
+            dst.newfig = true;
         }
     }
+}
+void add_inline_open(GpPath &dst, const Poly &d, REAL hw, INT scap, INT ecap)
+{
+    Poly left, right;
+    offset_side(d, false, hw, left);
+    offset_side(d, false, -hw, right);
+    auto udir = [](GpPointF a, GpPointF b) {
+        REAL dx = b.X - a.X, dy = b.Y - a.Y, l = hypotf(dx, dy);
+        return l > 0 ? GpPointF{ dx / l, dy / l } : GpPointF{ 1, 0 };
+    };
+    GpPointF t0 = udir(d[0], d[1]), t1 = udir(d[d.size() - 2], d.back());
+    if (scap == LineCapSquare) {
+        left.front().X -= t0.X * hw; left.front().Y -= t0.Y * hw;
+        right.front().X -= t0.X * hw; right.front().Y -= t0.Y * hw;
+    }
+    if (ecap == LineCapSquare) {
+        left.back().X += t1.X * hw; left.back().Y += t1.Y * hw;
+        right.back().X += t1.X * hw; right.back().Y += t1.Y * hw;
+    }
+    for (size_t i = 0; i < left.size(); i++) push(&dst, left[i], i ? PathPointTypeLine : PathPointTypeStart);
+    if (ecap == LineCapTriangle) {
+        push(&dst, { d.back().X + t1.X * hw, d.back().Y + t1.Y * hw }, PathPointTypeLine);
+        push(&dst, right.back(), PathPointTypeLine);
+    } else if (ecap == LineCapRound) {
+        const REAL k = 0.5522847498f * hw;
+        GpPointF p = d.back(), n = { t1.Y, -t1.X };
+        GpPointF tip = { p.X + t1.X * hw, p.Y + t1.Y * hw };
+        push(&dst, { left.back().X + t1.X * k, left.back().Y + t1.Y * k }, PathPointTypeBezier);
+        push(&dst, { tip.X + n.X * k, tip.Y + n.Y * k }, PathPointTypeBezier);
+        push(&dst, tip, PathPointTypeBezier);
+        push(&dst, { tip.X - n.X * k, tip.Y - n.Y * k }, PathPointTypeBezier);
+        push(&dst, { right.back().X + t1.X * k, right.back().Y + t1.Y * k }, PathPointTypeBezier);
+        push(&dst, right.back(), PathPointTypeBezier);
+    } else {
+        push(&dst, right.back(), PathPointTypeLine);
+    }
+    for (size_t i = right.size() - 1; i > 0; i--) push(&dst, right[i - 1], PathPointTypeLine);
+    if (scap == LineCapTriangle) {
+        push(&dst, { d[0].X - t0.X * hw, d[0].Y - t0.Y * hw }, PathPointTypeLine);
+        push(&dst, left.front(), PathPointTypeLine);
+    } else if (scap == LineCapRound) {
+        const REAL k = 0.5522847498f * hw;
+        GpPointF p = d[0], n = { t0.Y, -t0.X };
+        GpPointF tip = { p.X - t0.X * hw, p.Y - t0.Y * hw };
+        push(&dst, { right.front().X - t0.X * k, right.front().Y - t0.Y * k }, PathPointTypeBezier);
+        push(&dst, { tip.X - n.X * k, tip.Y - n.Y * k }, PathPointTypeBezier);
+        push(&dst, tip, PathPointTypeBezier);
+        push(&dst, { tip.X + n.X * k, tip.Y + n.Y * k }, PathPointTypeBezier);
+        push(&dst, { left.front().X - t0.X * k, left.front().Y - t0.Y * k }, PathPointTypeBezier);
+        push(&dst, left.front(), PathPointTypeBezier);
+    }
+    dst.types.back() |= PathPointTypeCloseSubpath;
+    dst.newfig = true;
 }
 REAL widen_width(const GpPen *pen)
 {
@@ -710,16 +802,69 @@ void dash_figs(const GpPen *pen, REAL w, std::vector<Poly> &figs, std::vector<bo
 
 static WINAPI GpStatus tt_GdipWidenPath(GpPath *p, GpPen *pen, GpMatrix *m, REAL flatness)
 {
-    if (!p || !pen) return InvalidParameter;
+    if (!p || !pen || (m && !tt_mem_readable(m, sizeof(*m)))) return InvalidParameter;
     if (p->pts.empty()) return OutOfMemory;   /* Windows */
     FpMaskGuard fp_guard;
-    std::vector<Poly> figs, outline;
+    /* UnitPixel pens widen in device space (after m); UnitWorld pens widen in world space (before m) */
+    bool world_pen = pen->unit != UnitPixel;
+    GpMatrix pre_m;
+    if (!world_pen && m) pre_m = *m;
+    std::vector<Poly> figs;
     std::vector<bool> closed;
-    flatten(*p, m ? *m : GpMatrix(), safe_flatness(flatness), figs, &closed);
-    REAL w = widen_width(pen);
-    dash_figs(pen, w, figs, closed);
-    widen_figs(figs, closed, w, outline);
-    *p = figs_to_path(outline, std::vector<bool>(outline.size(), true), p->fill);
+    flatten(*p, pre_m, safe_flatness(flatness), figs, &closed);
+    bool zero_px_pen = (pen->unit == UnitPixel && pen->width <= 0.0f);
+    REAL w = zero_px_pen ? 0.0f : widen_width(pen);
+    REAL cw = w > 2.0f ? w : 2.0f;
+    struct EndCapRec { GpPointF p, u; INT cap; const GpCustomLineCap *custom; };
+    std::vector<EndCapRec> anchors;
+    auto udir = [](GpPointF a, GpPointF b) {
+        REAL dx = b.X - a.X, dy = b.Y - a.Y, l = hypotf(dx, dy);
+        return l > 0 ? GpPointF{ dx / l, dy / l } : GpPointF{ 1, 0 };
+    };
+    REAL s_inset = cap_inset_dist(pen->start_cap, pen->custom_start.get(), w);
+    REAL e_inset = cap_inset_dist(pen->end_cap, pen->custom_end.get(), w);
+    for (size_t f = 0; f < figs.size(); f++) {
+        Poly d;
+        for (const GpPointF &q : figs[f]) if (d.empty() || !same(d.back(), q)) d.push_back(q);
+        if (closed[f] && d.size() > 1 && same(d.front(), d.back())) d.pop_back();
+        figs[f] = std::move(d);
+        if (figs[f].size() < 2 || closed[f]) continue;
+        GpPointF t0 = udir(figs[f][0], figs[f][1]), t1 = udir(figs[f][figs[f].size() - 2], figs[f].back());
+        if ((pen->start_cap & 0x10) || pen->start_cap == LineCapCustom)
+            anchors.push_back({ figs[f].front(), { -t0.X, -t0.Y }, pen->start_cap, pen->custom_start.get() });
+        if ((pen->end_cap & 0x10) || pen->end_cap == LineCapCustom)
+            anchors.push_back({ figs[f].back(), t1, pen->end_cap, pen->custom_end.get() });
+        if (!zero_px_pen) {
+            if (s_inset > 0) shorten_poly_end(figs[f], true, s_inset);
+            if (e_inset > 0) shorten_poly_end(figs[f], false, e_inset);
+        }
+    }
+    GpPath res;
+    res.fill = p->fill;
+    if (!zero_px_pen) {
+        dash_figs(pen, w, figs, closed);
+        REAL hw = w / 2;
+        for (size_t f = 0; f < figs.size(); f++) {
+            Poly d;
+            for (const GpPointF &q : figs[f]) if (d.empty() || !same(d.back(), q)) d.push_back(q);
+            if (closed[f] && d.size() > 1 && same(d.front(), d.back())) d.pop_back();
+            if (d.size() < 2) continue;
+            if (closed[f]) {
+                Poly left, right;
+                offset_side(d, true, hw, left);
+                offset_side(d, true, -hw, right);
+                add_closed(&res, left.data(), (INT)left.size(), PathPointTypeLine);
+                std::reverse(right.begin(), right.end());
+                add_closed(&res, right.data(), (INT)right.size(), PathPointTypeLine);
+            } else {
+                add_inline_open(res, d, hw, pen->start_cap, pen->end_cap);
+            }
+        }
+    }
+    for (const EndCapRec &a : anchors) add_anchor_cap(res, a.p, a.u, a.cap, a.custom, cw);
+    if (world_pen && m) for (GpPointF &q : res.pts) q = xf(*m, q.X, q.Y);
+    res.newfig = true;
+    *p = std::move(res);
     return Ok;
 }
 
@@ -781,15 +926,17 @@ struct ScopedGpPath {
 
 static WINAPI GpStatus tt_GdipIsOutlineVisiblePathPoint(GpPath *p, REAL x, REAL y, GpPen *pen, GpGraphics *g, BOOL *res)
 {
-    (void)g;
     if (!gp_obj_valid(p, GP_KIND_PATH) || !pen || !res) return InvalidParameter;
+    GP_LOCK(g);
     *res = FALSE;
     if (p->pts.empty()) return Ok;
     ScopedGpPath sw(*p);
-    GpStatus st = tt_GdipWidenPath(&sw.p, pen, nullptr, FlatnessDefault);
+    GpMatrix dm = g ? device_matrix(g) : GpMatrix();
+    GpPointF pt = g ? xf(dm, x, y) : GpPointF{ x, y };
+    GpStatus st = tt_GdipWidenPath(&sw.p, pen, g ? &dm : nullptr, FlatnessDefault);
     if (st != Ok) return st;
     sw.p.fill = FillModeWinding;
-    *res = path_hit(sw.p, x, y);
+    *res = path_hit(sw.p, pt.X, pt.Y);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsOutlineVisiblePathPointI(GpPath *p, INT x, INT y, GpPen *pen, GpGraphics *g, BOOL *res)
@@ -1106,8 +1253,8 @@ static WINAPI GpStatus tt_GdipPathIterEnumerate(GpPathIterator *it, INT *res, Gp
  * WarpModePerspective (0): a projective map; WarpModeBilinear (1): bilinear interpolation. */
 static WINAPI GpStatus tt_GdipWarpPath(GpPath *p, GpMatrix *m, const GpPointF *pts, INT n, REAL x, REAL y, REAL w, REAL h, INT mode, REAL flatness)
 {
-    if (!gp_obj_valid(p, GP_KIND_PATH) || (m && !gp_obj_valid(m, GP_KIND_MATRIX)) || !pts || n < 1) return InvalidParameter;
-    if (n != 3 && n != 4) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PATH) || (m && !gp_obj_valid(m, GP_KIND_MATRIX)) || !pts || n < 1 || n > 4) return InvalidParameter;
+    if (!tt_mem_readable(pts, (size_t)(n == 4 ? 4 : 3) * sizeof(*pts))) return InvalidParameter;
     if (mode != 0 && mode != 1) return InvalidParameter;
     if (p->pts.empty()) return Ok;
     FpMaskGuard fp_guard;
