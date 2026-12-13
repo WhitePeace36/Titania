@@ -661,9 +661,8 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
 
 /* ------------------------------------------------------------------ exports */
 
-static WINAPI HRESULT tt_XAudio2Create(IXAudio2 **out, UINT32 flags, UINT32 processor) { (void)processor; return xa2_create(out, flags, false); }
-static WINAPI HRESULT tt_XAudio2Create28(IXAudio2 **out, UINT32 flags, UINT32 processor) { (void)processor; return xa2_create(out, flags, true); }
-static WINAPI HRESULT tt_XAudio2CreateWithVersionInfo(IXAudio2 **out, UINT32 flags, UINT32 processor, DWORD ntddi) { (void)processor; (void)ntddi; return xa2_create(out, flags, false); }
+static WINAPI HRESULT tt_XAudio2Create(IXAudio2 **out, UINT32 flags, UINT32 processor) { (void)processor; return xa2_create(out, flags); }
+static WINAPI HRESULT tt_XAudio2CreateWithVersionInfo(IXAudio2 **out, UINT32 flags, UINT32 processor, DWORD ntddi) { (void)processor; (void)ntddi; return xa2_create(out, flags); }
 static WINAPI HRESULT tt_CreateAudioVolumeMeter(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
@@ -714,7 +713,7 @@ static CDECL HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const vo
 
 TT_EXPORTS("xaudio2_9", xaudio2_9, XA2_29_EXPORTS)
 TT_EXPORTS("xaudio2_9redist", xaudio2_9redist, XA2_29_EXPORTS)
-TT_EXPORTS("xaudio2_8", xaudio2_8, { "XAudio2Create", (void *)tt_XAudio2Create28 }, TT_X(CreateAudioVolumeMeter), TT_X(CreateAudioReverb),
-    TT_X(CreateFX), TT_X(X3DAudioInitialize), TT_X(X3DAudioCalculate), { "#1", (void *)tt_XAudio2Create28 }, { "#2", (void *)tt_CreateAudioReverb },
+TT_EXPORTS("xaudio2_8", xaudio2_8, TT_X(XAudio2Create), TT_X(CreateAudioVolumeMeter), TT_X(CreateAudioReverb),
+    TT_X(CreateFX), TT_X(X3DAudioInitialize), TT_X(X3DAudioCalculate), { "#1", (void *)tt_XAudio2Create }, { "#2", (void *)tt_CreateAudioReverb },
     { "#3", (void *)tt_CreateAudioVolumeMeter }, { "#4", (void *)tt_CreateFX }, { "#5", (void *)tt_X3DAudioCalculate },
     { "#6", (void *)tt_X3DAudioInitialize })

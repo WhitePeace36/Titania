@@ -298,7 +298,7 @@ struct Voice;
 HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate);
 bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f);
 DWORD default_mask(unsigned ch);
-HRESULT xa2_create(IXAudio2 **out, UINT32 flags, bool v28);
+HRESULT xa2_create(IXAudio2 **out, UINT32 flags);
 UINT32 buffer_frames(const SrcFormat &f, UINT32 bytes, const XAUDIO2_BUFFER_WMA *wma = nullptr);
 void default_matrix(UINT32 sch, DWORD smask, UINT32 dch, DWORD dmask, float *m);
 bool filter_ok(const XAUDIO2_FILTER_PARAMETERS *p);

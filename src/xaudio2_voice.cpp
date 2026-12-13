@@ -537,9 +537,8 @@ public:
 class XAudio2Ext;
 class XAudio2 final : public tt::Com<XAudio2, IXAudio2> {
     Core c_;
-    bool v28_;
 public:
-    explicit XAudio2(bool v28) : v28_(v28) {}
+    XAudio2() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI RegisterForCallbacks(IXAudio2EngineCallback *cb) override { return c_.register_cb(cb); }
     void WINAPI UnregisterForCallbacks(IXAudio2EngineCallback *cb) override { c_.unregister_cb(cb); }
@@ -580,16 +579,16 @@ HRESULT WINAPI XAudio2::QueryInterface(const GUID &iid, void **out)
     if (!out) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *out = nullptr; return E_POINTER; }
-    if (!v28_ && *piid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new (std::nothrow) XAudio2Ext(this)); return *out ? S_OK : E_OUTOFMEMORY; }
-    return qi(*piid, out, { v28_ ? &IID_IXAudio2_28 : &IID_IXAudio2_29 });
+    if (*piid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new (std::nothrow) XAudio2Ext(this)); return *out ? S_OK : E_OUTOFMEMORY; }
+    return qi(*piid, out, { &IID_IXAudio2_29, &IID_IXAudio2_28 });
 }
 
-HRESULT xa2_create(IXAudio2 **out, UINT32 flags, bool v28)
+HRESULT xa2_create(IXAudio2 **out, UINT32 flags)
 {
     if (!out) return XAUDIO2_E_INVALID_CALL;
     *out = nullptr;
     if (flags & ~XAUDIO2_DEBUG_ENGINE) return XAUDIO2_E_INVALID_CALL;
-    *out = new (std::nothrow) XAudio2(v28);
+    *out = new (std::nothrow) XAudio2();
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 } // namespace tt_xa2

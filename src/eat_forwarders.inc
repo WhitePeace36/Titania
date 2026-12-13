@@ -66,7 +66,7 @@
 { "advapi32", "TraceQueryInformation", "api-ms-win-eventing-controller-l1-1-0." },
 { "advapi32", "UnregisterTraceGuids", "ntdll.EtwUnregisterTraceGuids" },
 { "bthprops.cpl", "BluetoothDisconnectDevice", "ext-ms-win-bluetooth-apis-internal-l1-1-0." },
-{ "bthprops.cpl", "BluetoothEnableDiscovery", "ext-ms-win-bluetooth-apis-l1-1-0.bluetoothenablediscovery." },
+{ "bthprops.cpl", "BluetoothEnableDiscovery", "ext-ms-win-bluetooth-apis-l1-1-0." },
 { "bthprops.cpl", "BluetoothEnableIncomingConnections", "ext-ms-win-bluetooth-apis-l1-1-0." },
 { "bthprops.cpl", "BluetoothEnumerateInstalledServices", "ext-ms-win-bluetooth-apis-l1-1-0." },
 { "bthprops.cpl", "BluetoothFindBrowseGroupClose", "ext-ms-win-bluetooth-apis-internal-l1-1-0." },
@@ -119,7 +119,6 @@
 { "gdi32", "D3DKMTCreateDCFromMemory", "win32u.NtGdiDdDDICreateDCFromMemory" },
 { "gdi32", "D3DKMTDestroyDCFromMemory", "win32u.NtGdiDdDDIDestroyDCFromMemory" },
 { "gdi32", "D3DKMTQueryRemoteVidPnSourceFromGdiDisplayName", "win32u.NtGdiDdDDIQueryRemoteVidPnSourceFromGdiDisplayName" },
-{ "gdi32", "DeviceCapabilitiesExW", "ext-ms-win-gdi-desktop-l1-1-0.DeviceCapabilitiesExA" },
 { "icuin", "u_formatMessage", "icu." },
 { "icuin", "u_formatMessageWithError", "icu." },
 { "icuin", "u_parseMessage", "icu." },
@@ -141,26 +140,12 @@
 { "imm32", "ImmSetHotKey", "user32.CliImmSetHotKey" },
 #ifndef __x86_64__
 { "iprop", "FmtIdToPropStgName", "ole32." },
-#endif
-#ifndef __x86_64__
 { "iprop", "FreePropVariantArray", "ole32." },
-#endif
-#ifndef __x86_64__
 { "iprop", "PropStgNameToFmtId", "ole32." },
-#endif
-#ifndef __x86_64__
 { "iprop", "PropVariantClear", "ole32." },
-#endif
-#ifndef __x86_64__
 { "iprop", "PropVariantCopy", "ole32." },
-#endif
-#ifndef __x86_64__
 { "iprop", "StgCreatePropSetStg", "ole32." },
-#endif
-#ifndef __x86_64__
 { "iprop", "StgCreatePropStg", "ole32." },
-#endif
-#ifndef __x86_64__
 { "iprop", "StgOpenPropStg", "ole32." },
 #endif
 { "kernel32", "AddDllDirectory", "api-ms-win-core-libraryloader-l1-1-0." },
@@ -208,10 +193,6 @@
 { "kernel32", "TzSpecificLocalTimeToSystemTimeEx", "api-ms-win-core-timezone-l1-1-0." },
 { "kernel32", "UnmapViewOfFileEx", "api-ms-win-core-memory-l1-1-1." },
 { "kernel32", "WaitForDebugEventEx", "api-ms-win-core-debug-l1-1-2." },
-{ "kernelbase", "DecodeRemotePointer", "ntdll.RtlDecodeRemotePointer" },
-{ "kernelbase", "EncodeRemotePointer", "ntdll.RtlEncodeRemotePointer" },
-{ "kernelbase", "GetFeatureToggleConfiguration", "ntdll.RtlGetFeatureToggleConfiguration" },
-{ "kernelbase", "GetFeatureTogglesChangeToken", "ntdll.RtlGetFeatureTogglesChangeToken" },
 { "kernelbase", "NotifyFeatureToggleUsage", "ntdll.RtlNotifyFeatureToggleUsage" },
 #ifdef __x86_64__
 { "kernelbase", "__misaligned_access", "ntdll." },
@@ -257,1475 +238,497 @@
 { "mfplat", "MFUnregisterPlatformFromMMCSS", "rtworkq.RtwqUnregisterPlatformFromMMCSS" },
 #ifdef __x86_64__
 { "mscat32", "CryptCATAdminAcquireContext", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATAdminAddCatalog", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATAdminCalcHashFromFileHandle", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATAdminEnumCatalogFromHash", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATAdminReleaseCatalogContext", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATAdminReleaseContext", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATCDFClose", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATCDFEnumAttributesWithCDFTag", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATCDFEnumCatAttributes", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATCDFEnumMembersByCDFTag", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATCDFEnumMembersByCDFTagEx", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATCDFOpen", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATCatalogInfoFromContext", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATClose", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATEnumerateAttr", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATEnumerateCatAttr", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATEnumerateMember", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATGetAttrInfo", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATGetCatAttrInfo", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATGetMemberInfo", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATHandleFromStore", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATOpen", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATPersistStore", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATPutAttrInfo", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATPutCatAttrInfo", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATPutMemberInfo", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "CryptCATStoreFromHandle", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mscat32", "DllRegisterServer", "wintrust.mscat32DllRegisterServer" },
-#endif
-#ifdef __x86_64__
 { "mscat32", "DllUnregisterServer", "wintrust.mscat32DllUnregisterServer" },
-#endif
-#ifdef __x86_64__
 { "mscat32", "IsCatalogFile", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mssip32", "CryptSIPCreateIndirectData", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mssip32", "CryptSIPGetInfo", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mssip32", "CryptSIPGetRegWorkingFlags", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mssip32", "CryptSIPGetSignedDataMsg", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mssip32", "CryptSIPPutSignedDataMsg", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mssip32", "CryptSIPRemoveSignedDataMsg", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mssip32", "CryptSIPVerifyIndirectData", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "mssip32", "DllRegisterServer", "wintrust.mssip32DllRegisterServer" },
-#endif
-#ifdef __x86_64__
 { "mssip32", "DllUnregisterServer", "wintrust.mssip32DllUnregisterServer" },
 #endif
 #ifndef __x86_64__
 { "msvcrt40", "??0Iostream_init@@QAE@AAVios@@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0Iostream_init@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0filebuf@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0filebuf@@QAE@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0filebuf@@QAE@HPADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0filebuf@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0fstream@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0fstream@@QAE@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0fstream@@QAE@HPADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0fstream@@QAE@PBDHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0fstream@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ifstream@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ifstream@@QAE@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ifstream@@QAE@HPADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ifstream@@QAE@PBDHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ifstream@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ios@@IAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ios@@IAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ios@@QAE@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0iostream@@IAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0iostream@@IAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0iostream@@QAE@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istream@@IAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istream@@IAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istream@@QAE@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istream_withassign@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istream_withassign@@QAE@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istream_withassign@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istrstream@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istrstream@@QAE@PAD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0istrstream@@QAE@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0logic_error@@QAE@ABQBD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0logic_error@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ofstream@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ofstream@@QAE@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ofstream@@QAE@HPADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ofstream@@QAE@PBDHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ofstream@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostream@@IAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostream@@IAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostream@@QAE@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostream_withassign@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostream_withassign@@QAE@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostream_withassign@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostrstream@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostrstream@@QAE@PADHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0ostrstream@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0stdiobuf@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0stdiobuf@@QAE@PAU_iobuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0stdiostream@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0stdiostream@@QAE@PAU_iobuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0streambuf@@IAE@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0streambuf@@IAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0streambuf@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0strstream@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0strstream@@QAE@PADHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0strstream@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0strstreambuf@@QAE@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0strstreambuf@@QAE@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0strstreambuf@@QAE@P6APAXJ@ZP6AXPAX@Z@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0strstreambuf@@QAE@PADH0@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??0strstreambuf@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1Iostream_init@@QAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1filebuf@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1fstream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1ifstream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1ios@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1iostream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1istream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1istream_withassign@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1istrstream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1logic_error@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1ofstream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1ostream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1ostream_withassign@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1ostrstream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1stdiobuf@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1stdiostream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1streambuf@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1strstream@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??1strstreambuf@@UAE@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4Iostream_init@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4filebuf@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4fstream@@QAEAAV0@AAV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ifstream@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ios@@IAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4iostream@@IAEAAV0@AAV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4iostream@@IAEAAV0@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4istream@@IAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4istream@@IAEAAV0@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4istream_withassign@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4istream_withassign@@QAEAAVistream@@ABV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4istream_withassign@@QAEAAVistream@@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4istrstream@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4logic_error@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ofstream@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ostream@@IAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ostream@@IAEAAV0@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ostream_withassign@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ostream_withassign@@QAEAAVostream@@ABV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ostream_withassign@@QAEAAVostream@@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4ostrstream@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4stdiobuf@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4stdiostream@@QAEAAV0@AAV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4streambuf@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4strstream@@QAEAAV0@AAV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??4strstreambuf@@QAEAAV0@ABV0@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAC@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAE@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAF@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAG@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAJ@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAK@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAM@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAN@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@AAO@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@P6AAAV0@AAV0@@Z@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@P6AAAVios@@AAV1@@Z@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@PAC@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@PAD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@PAE@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??5istream@@QAEAAV0@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@C@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@D@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@E@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@F@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@G@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@I@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@J@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@K@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@M@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@N@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@O@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@P6AAAV0@AAV0@@Z@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@P6AAAVios@@AAV1@@Z@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@PAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@PBC@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@PBD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@PBE@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??6ostream@@QAEAAV0@PBX@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??7ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??Bios@@QBEPAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7filebuf@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7fstream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7ifstream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7ios@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7iostream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7istream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7istream_withassign@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7istrstream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7logic_error@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7ofstream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7ostream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7ostream_withassign@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7ostrstream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7stdiobuf@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7stdiostream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7streambuf@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7strstream@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_7strstreambuf@@6B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8fstream@@7Bistream@@@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8fstream@@7Bostream@@@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8ifstream@@7B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8iostream@@7Bistream@@@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8iostream@@7Bostream@@@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8istream@@7B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8istream_withassign@@7B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8istrstream@@7B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8ofstream@@7B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8ostream@@7B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8ostream_withassign@@7B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8ostrstream@@7B@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8stdiostream@@7Bistream@@@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8stdiostream@@7Bostream@@@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8strstream@@7Bistream@@@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_8strstream@@7Bostream@@@", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Dfstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Difstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Diostream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Distream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Distream_withassign@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Distrstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Dofstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Dostream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Dostream_withassign@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Dostrstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Dstdiostream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Dstrstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Efilebuf@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Efstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eifstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eios@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eiostream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eistream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eistream_withassign@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eistrstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Elogic_error@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eofstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eostream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eostream_withassign@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Eostrstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Estdiobuf@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Estdiostream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Estreambuf@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Estrstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Estrstreambuf@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gfilebuf@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gfstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gifstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gios@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Giostream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gistream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gistream_withassign@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gistrstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Glogic_error@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gofstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gostream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gostream_withassign@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gostrstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gstdiobuf@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gstdiostream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gstreambuf@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gstrstream@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "??_Gstrstreambuf@@UAEPAXI@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?adjustfield@ios@@2JB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?allocate@streambuf@@IAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?attach@filebuf@@QAEPAV1@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?attach@fstream@@QAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?attach@ifstream@@QAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?attach@ofstream@@QAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?bad@ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?base@streambuf@@IBEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?basefield@ios@@2JB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?binary@filebuf@@2HB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?bitalloc@ios@@SAJXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?blen@streambuf@@IBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?cerr@@3Vostream_withassign@@A", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?cin@@3Vistream_withassign@@A", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?clear@ios@@QAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?clog@@3Vostream_withassign@@A", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?close@filebuf@@QAEPAV1@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?close@fstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?close@ifstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?close@ofstream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?clrlock@ios@@QAAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?clrlock@streambuf@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?cout@@3Vostream_withassign@@A", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?dbp@streambuf@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?dec@@YAAAVios@@AAV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?delbuf@ios@@QAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?delbuf@ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?doallocate@streambuf@@MAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?doallocate@strstreambuf@@MAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?eatwhite@istream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?eback@streambuf@@IBEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?ebuf@streambuf@@IBEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?egptr@streambuf@@IBEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?endl@@YAAAVostream@@AAV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?ends@@YAAAVostream@@AAV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?eof@ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?epptr@streambuf@@IBEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?fLockcInit@ios@@0HA", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?fail@ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?fd@filebuf@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?fd@fstream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?fd@ifstream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?fd@ofstream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?fill@ios@@QAEDD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?fill@ios@@QBEDXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?flags@ios@@QAEJJ@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?flags@ios@@QBEJXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?floatfield@ios@@2JB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?flush@@YAAAVostream@@AAV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?flush@ostream@@QAEAAV1@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?freeze@strstreambuf@@QAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?gbump@streambuf@@IAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?gcount@istream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@IAEAAV1@PADHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@QAEAAV1@AAC@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@QAEAAV1@AAD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@QAEAAV1@AAE@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@QAEAAV1@AAVstreambuf@@D@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@QAEAAV1@PACHD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@QAEAAV1@PADHD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@QAEAAV1@PAEHD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?get@istream@@QAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?getdouble@istream@@AAEHPADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?getint@istream@@AAEHPAD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?getline@istream@@QAEAAV1@PACHD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?getline@istream@@QAEAAV1@PADHD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?getline@istream@@QAEAAV1@PAEHD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?good@ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?gptr@streambuf@@IBEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?hex@@YAAAVios@@AAV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?ignore@istream@@QAEAAV1@HH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?in_avail@streambuf@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?init@ios@@IAEXPAVstreambuf@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?ipfx@istream@@QAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?is_open@filebuf@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?is_open@fstream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?is_open@ifstream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?is_open@ofstream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?isfx@istream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?iword@ios@@QBEAAJH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?lock@ios@@QAAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?lock@streambuf@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?lockbuf@ios@@QAAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?lockc@ios@@KAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?lockptr@ios@@IAEPAU_CRT_CRITICAL_SECTION@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?lockptr@streambuf@@IAEPAU_CRT_CRITICAL_SECTION@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?oct@@YAAAVios@@AAV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?open@filebuf@@QAEPAV1@PBDHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?open@fstream@@QAEXPBDHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?open@ifstream@@QAEXPBDHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?open@ofstream@@QAEXPBDHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?openprot@filebuf@@2HB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?opfx@ostream@@QAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?osfx@ostream@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?out_waiting@streambuf@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?overflow@filebuf@@UAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?overflow@stdiobuf@@UAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?overflow@strstreambuf@@UAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?pbackfail@stdiobuf@@UAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?pbackfail@streambuf@@UAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?pbase@streambuf@@IBEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?pbump@streambuf@@IAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?pcount@ostrstream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?pcount@strstream@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?peek@istream@@QAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?pptr@streambuf@@IBEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?precision@ios@@QAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?precision@ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?put@ostream@@QAEAAV1@C@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?put@ostream@@QAEAAV1@D@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?put@ostream@@QAEAAV1@E@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?putback@istream@@QAEAAV1@D@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?pword@ios@@QBEAAPAXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdbuf@fstream@@QBEPAVfilebuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdbuf@ifstream@@QBEPAVfilebuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdbuf@ios@@QBEPAVstreambuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdbuf@istrstream@@QBEPAVstrstreambuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdbuf@ofstream@@QBEPAVfilebuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdbuf@ostrstream@@QBEPAVstrstreambuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdbuf@stdiostream@@QBEPAVstdiobuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdbuf@strstream@@QBEPAVstrstreambuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?rdstate@ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?read@istream@@QAEAAV1@PACH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?read@istream@@QAEAAV1@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?read@istream@@QAEAAV1@PAEH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sbumpc@streambuf@@QAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekg@istream@@QAEAAV1@J@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekg@istream@@QAEAAV1@JW4seek_dir@ios@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekoff@filebuf@@UAEJJW4seek_dir@ios@@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekoff@stdiobuf@@UAEJJW4seek_dir@ios@@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekoff@streambuf@@UAEJJW4seek_dir@ios@@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekoff@strstreambuf@@UAEJJW4seek_dir@ios@@H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekp@ostream@@QAEAAV1@J@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekp@ostream@@QAEAAV1@JW4seek_dir@ios@@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?seekpos@streambuf@@UAEJJH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setb@streambuf@@IAEXPAD0H@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setbuf@filebuf@@UAEPAVstreambuf@@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setbuf@fstream@@QAEPAVstreambuf@@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setbuf@ifstream@@QAEPAVstreambuf@@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setbuf@ofstream@@QAEPAVstreambuf@@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setbuf@streambuf@@UAEPAV1@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setbuf@strstreambuf@@UAEPAVstreambuf@@PADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setf@ios@@QAEJJ@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setf@ios@@QAEJJJ@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setg@streambuf@@IAEXPAD00@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setlock@ios@@QAAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setlock@streambuf@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setmode@filebuf@@QAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setmode@fstream@@QAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setmode@ifstream@@QAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setmode@ofstream@@QAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setp@streambuf@@IAEXPAD0@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?setrwbuf@stdiobuf@@QAEHHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sgetc@streambuf@@QAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sgetn@streambuf@@QAEHPADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sh_none@filebuf@@2HB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sh_read@filebuf@@2HB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sh_write@filebuf@@2HB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?snextc@streambuf@@QAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sputbackc@streambuf@@QAEHD@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sputc@streambuf@@QAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sputn@streambuf@@QAEHPBDH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?stdiofile@stdiobuf@@QAEPAU_iobuf@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?stossc@streambuf@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?str@istrstream@@QAEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?str@ostrstream@@QAEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?str@strstream@@QAEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?str@strstreambuf@@QAEPADXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sunk_with_stdio@ios@@0HA", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sync@filebuf@@UAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sync@istream@@QAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sync@stdiobuf@@UAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sync@streambuf@@UAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sync@strstreambuf@@UAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?sync_with_stdio@ios@@SAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?tellg@istream@@QAEJXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?tellp@ostream@@QAEJXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?text@filebuf@@2HB", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?tie@ios@@QAEPAVostream@@PAV2@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?tie@ios@@QBEPAVostream@@XZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?unbuffered@streambuf@@IAEXH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?unbuffered@streambuf@@IBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?underflow@filebuf@@UAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?underflow@stdiobuf@@UAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?underflow@strstreambuf@@UAEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?unlock@ios@@QAAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?unlock@streambuf@@QAEXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?unlockbuf@ios@@QAAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?unlockc@ios@@KAXXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?unsetf@ios@@QAEJJ@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?width@ios@@QAEHH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?width@ios@@QBEHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?write@ostream@@QAEAAV1@PBCH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?write@ostream@@QAEAAV1@PBDH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?write@ostream@@QAEAAV1@PBEH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?writepad@ostream@@AAEAAV1@PBD0@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?ws@@YAAAVistream@@AAV1@@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?x_curindex@ios@@0HA", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?x_lockc@ios@@0U_CRT_CRITICAL_SECTION@@A", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?x_maxbit@ios@@0JA", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?x_statebuf@ios@@0PAJA", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?xalloc@ios@@SAHXZ", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?xsgetn@streambuf@@UAEHPADH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "?xsputn@streambuf@@UAEHPBDH@Z", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdiv_m16i", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdiv_m32", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdiv_m32i", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdiv_m64", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdiv_r", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdivr_m16i", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdivr_m32", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdivr_m32i", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fdivr_m64", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fpatan", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fprem", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fprem1", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_adj_fptan", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_longjmpex", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_mtlock", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_mtunlock", "msvcirt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_safe_fdiv", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_safe_fdivr", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_safe_fprem", "msvcrt." },
-#endif
-#ifndef __x86_64__
 { "msvcrt40", "_safe_fprem1", "msvcrt." },
 #endif
 { "ncrypt", "BCryptAddContextFunction", "bcrypt." },
@@ -2033,7 +1036,6 @@
 { "ole32", "CoGetPSClsid", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoGetStandardMarshal", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoGetTreatAsClass", "api-ms-win-core-com-l1-1-0." },
-{ "ole32", "CoHandlePriorityEventsFromMessagePump", "combase.#111" },
 { "ole32", "CoImpersonateClient", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoIncrementMTAUsage", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoInitializeEx", "api-ms-win-core-com-l1-1-0." },
@@ -2048,7 +1050,6 @@
 { "ole32", "CoQueryClientBlanket", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoQueryProxyBlanket", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoRegisterActivationFilter", "api-ms-win-core-com-l1-1-0." },
-{ "ole32", "CoRegisterChannelHook", "combase.#112" },
 { "ole32", "CoRegisterClassObject", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoRegisterInitializeSpy", "api-ms-win-core-com-private-l1-1-1." },
 { "ole32", "CoRegisterMallocSpy", "api-ms-win-core-com-private-l1-1-1." },
@@ -2061,7 +1062,6 @@
 { "ole32", "CoRevokeClassObject", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoRevokeInitializeSpy", "api-ms-win-core-com-private-l1-1-1." },
 { "ole32", "CoRevokeMallocSpy", "api-ms-win-core-com-private-l1-1-1." },
-{ "ole32", "CoSetMessageDispatcher", "combase.#110" },
 { "ole32", "CoSetProxyBlanket", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoSuspendClassObjects", "api-ms-win-core-com-l1-1-0." },
 { "ole32", "CoSwitchCallContext", "api-ms-win-core-com-l1-1-0." },
@@ -2376,74 +1376,28 @@
 { "slc", "SLpGetGenuineLocal", "sppc." },
 #ifdef __x86_64__
 { "softpub", "AddPersonalTrustDBPages", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "DllRegisterServer", "wintrust.SoftpubDllRegisterServer" },
-#endif
-#ifdef __x86_64__
 { "softpub", "DllUnregisterServer", "wintrust.SoftpubDllUnregisterServer" },
-#endif
-#ifdef __x86_64__
 { "softpub", "DriverCleanupPolicy", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "DriverFinalPolicy", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "DriverInitializePolicy", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "FindCertsByIssuer", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "GenericChainCertificateTrust", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "GenericChainFinalProv", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "HTTPSCertificateTrust", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "HTTPSFinalProv", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "OfficeCleanupPolicy", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "OfficeInitializePolicy", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "OpenPersonalTrustDBDialog", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubAuthenticode", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubCheckCert", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubCleanup", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubDefCertInit", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubDumpStructure", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubFreeDefUsageCallData", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubInitialize", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubLoadDefUsageCallData", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubLoadMessage", "wintrust." },
-#endif
-#ifdef __x86_64__
 { "softpub", "SoftpubLoadSignature", "wintrust." },
 #endif
 { "usp10", "LpkPresent", "gdi32." },
@@ -2791,14 +1745,8 @@
 { "shlwapi", 490, "kernel32.GlobalFindAtomW" },
 #ifdef __x86_64__
 { "shlwapi", 500, "shcore.#210" },
-#endif
-#ifdef __x86_64__
 { "shlwapi", 501, "shcore.#211" },
-#endif
-#ifdef __x86_64__
 { "shlwapi", 502, "shcore.#212" },
-#endif
-#ifdef __x86_64__
 { "shlwapi", 503, "shcore.#213" },
 #endif
 { "shlwapi", 543, "gdi32.CreateColorSpaceW" },

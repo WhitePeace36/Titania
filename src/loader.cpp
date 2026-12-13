@@ -1541,12 +1541,12 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     constexpr size_t PTR = sizeof(void *);
     size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u);
     uint32_t ds = (uint32_t)((dir_bytes + 0xFFFu) & ~(size_t)0xFFFu);
-    uint32_t ts = (uint32_t)((n_thunks * LAZY_THUNK + 0xFFFu) & ~(size_t)0xFFFu);
+    uint32_t ts = n_thunks ? (uint32_t)((n_thunks * LAZY_THUNK + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000u;
     uint32_t ps = 0;
 #ifdef __x86_64__
     if (non_fwd > 0) ps = (uint32_t)((non_fwd * sizeof(RUNTIME_FUNCTION) + 0xFFFu) & ~(size_t)0xFFFu);
 #endif
-    uint32_t tbs = (uint32_t)((n_thunks * PTR + 0xFFFu) & ~(size_t)0xFFFu);
+    uint32_t tbs = n_thunks ? (uint32_t)((n_thunks * PTR + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000u;
     uint32_t rs = 0;
 #ifndef __x86_64__
     if (non_fwd > 0) {
@@ -1791,8 +1791,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 f = is_ntdll ? (L.data_rva + NT_DATA_WOW64_OFF) : L.data_rva;
 #endif
             } else if (!is_code(fn)) {
-                /* Non-code DATA export backed by a host global: emit RVA in non-executable .data table slot
-                 * (holding the exact host pointer in memory and 0 on disk); find_export dereferences it. */
+                /* shortcut: host-backed DATA exports store the host pointer at L.table_rva + i * PTR
+                 * (dereferenced by find_export for GetProcAddress/IAT; 0 on disk); promote specific globals
+                 * to true in-image .data pages if a caller walks the PE EAT directly to read/write raw bytes. */
                 emit_pad(i);
                 if (table && !sentinel_table) memcpy(table + PTR * i, &fn, PTR);
                 f = L.table_rva + (uint32_t)(i * PTR);
@@ -4299,7 +4300,6 @@ tt_module *tt_load_library(const char *name, DWORD *err)
 
 /* ------------------------------------------------------------------ exports */
 
-extern "C" void *tt_crtdll_data_lookup(const char *func);
 static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth);
 
 /* "dll.name" / "dll.#ord" exported by m. As on Windows the target DLL becomes a dependency of m: loaded
@@ -5103,7 +5103,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                         if (f >= ld->layout.dir_rva && f < ld->layout.dir_end)
                             return resolve_forwarder(m, (const char *)(ld->base + f), depth);
                         if (f >= ld->layout.table_rva && f < ld->layout.table_rva + ld->layout.table_span) {
-                            if (!strcmp(mlname, "crtdll") && lookup) {
+                            if (!strcmp(mlname, "crtdll")) {
                                 if (void *d = tt_crtdll_data_lookup(lookup)) return d;
                             }
                             void *data_ptr = nullptr;
@@ -5137,9 +5137,6 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                         if (f >= ld->layout.dir_rva && f < ld->layout.dir_end)
                             return resolve_forwarder(m, (const char *)(ld->base + f), depth);
                         if (f >= ld->layout.table_rva && f < ld->layout.table_rva + ld->layout.table_span) {
-                            if (!strcmp(mlname, "crtdll") && lookup) {
-                                if (void *d = tt_crtdll_data_lookup(lookup)) return d;
-                            }
                             void *data_ptr = nullptr;
                             memcpy(&data_ptr, ld->base + f, sizeof data_ptr);
                             return data_ptr;

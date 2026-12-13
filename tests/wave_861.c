@@ -231,6 +231,7 @@ static void test_forwarders(void)
         { "lz32.dll",      "LZClose",                      "kernel32.dll",   "LZClose" },
         { "xaudio2_8.dll", "XAudio2Create",                "xaudio2_9.dll",  "XAudio2Create" },
         { "bthprops.cpl",  "BluetoothFindFirstRadio",      "bluetoothapis.dll", "BluetoothFindFirstRadio" },
+        { "bthprops.cpl",  "BluetoothEnableDiscovery",     "bluetoothapis.dll", "BluetoothEnableDiscovery" },
     };
     for (size_t i = 0; i < sizeof(named_fwds) / sizeof(named_fwds[0]); i++) {
         HMODULE sm = LoadLibraryA(named_fwds[i].src_dll);
