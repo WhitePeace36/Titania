@@ -366,6 +366,36 @@ static void test_advapi32(void)
     SetLastError(0);
     CHECK(!AdjustTokenPrivileges(NULL, TRUE, (PTOKEN_PRIVILEGES)(ULONG_PTR)0x1, 0, NULL, NULL) &&
           GetLastError() != ERROR_NOACCESS, "AdjustTokenPrivileges DisableAll=TRUE ignores NewState");
+
+    /* AddMandatoryAce: non-NULL unmapped ACL + unmapped SID -> ERROR_INVALID_SID (1337) */
+    typedef BOOL (WINAPI *add_mand_t)(PACL, DWORD, DWORD, DWORD, PSID);
+    add_mand_t pAddMand = (add_mand_t)gpa("advapi32.dll", "AddMandatoryAce");
+    if (pAddMand) {
+        SetLastError(0);
+        CHECK(!pAddMand((PACL)(ULONG_PTR)0x1, ACL_REVISION, 0, 0, (PSID)(ULONG_PTR)0x1) &&
+              GetLastError() == ERROR_INVALID_SID, "AddMandatoryAce(0x1, ..., 0x1) -> 1337");
+    }
+
+    /* SetSecurityInfoExW with owner name (exercises internal host-stack SID into SetSecurityInfo on i386!) */
+    typedef DWORD (WINAPI *ssie_w_t)(HANDLE, int, DWORD, LPCWSTR, void *, void *, LPCWSTR, LPCWSTR, void *);
+    ssie_w_t pSsieW = (ssie_w_t)gpa("advapi32.dll", "SetSecurityInfoExW");
+    if (pSsieW) {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(ev != NULL, "CreateEventW for SetSecurityInfoExW");
+        if (ev) {
+            CHECK(pSsieW(ev, 6 /* SE_KERNEL_OBJECT */, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL,
+                         L"CURRENT_USER", NULL, NULL) == ERROR_SUCCESS,
+                  "SetSecurityInfoExW owner succeeds on both arches");
+            CloseHandle(ev);
+        }
+    }
+    typedef DWORD (WINAPI *snsie_w_t)(LPCWSTR, int, DWORD, LPCWSTR, void *, void *, LPCWSTR, LPCWSTR, void *);
+    snsie_w_t pSnsieW = (snsie_w_t)gpa("advapi32.dll", "SetNamedSecurityInfoExW");
+    if (pSnsieW) {
+        CHECK(pSnsieW(L"Wave865TestSvc", 2 /* SE_SERVICE */, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL,
+                      L"CURRENT_USER", NULL, NULL) == ERROR_SUCCESS,
+              "SetNamedSecurityInfoExW owner succeeds on both arches");
+    }
 }
 
 int main(void)

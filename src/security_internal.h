@@ -232,6 +232,14 @@ bool sid_eq(const void *a, const void *b);
 DWORD sid_len(const void *s);
 char *sid_string(const void *s);
 bool sid_valid(const void *s);
+static inline bool sid_readable_valid(const void *s)
+{
+    return s && tt_mem_readable(s, 8) && sid_valid(s) && tt_mem_readable(s, sid_len(s));
+}
+static inline bool acl_readable_ok(const ACL_ *a)
+{
+    return a && tt_mem_readable(a, sizeof(ACL_)) && a->AclSize >= sizeof(ACL_) && tt_mem_readable(a, a->AclSize) && acl_ok(a);
+}
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;
 token *token_copy(token *src, DWORD kind);

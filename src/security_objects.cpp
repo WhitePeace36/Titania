@@ -646,9 +646,7 @@ static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, 
 {
     if (!h) return ERROR_INVALID_HANDLE;
     if (!handle_type_ok(type)) return ERROR_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    if (((what & 1) && o && (!probe_sid_read(o, &pst) || !sid_valid(o))) ||
-        ((what & 2) && g && (!probe_sid_read(g, &pst) || !sid_valid(g))))
+    if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)))
         return ERROR_INVALID_PARAMETER;
     SD_ sd = sd_from_parts(what, o, g, d, s);
     DWORD e = set_handle_sd(h, type, what, &sd, true);
@@ -660,9 +658,7 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
     if (!n) return ERROR_INVALID_PARAMETER;
     if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
     if (type == 3 /* SE_PRINTER */) { tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */); return 1801u; }
-    NTSTATUS pst = 0;
-    if (((what & 1) && o && (!probe_sid_read(o, &pst) || !sid_valid(o))) ||
-        ((what & 2) && g && (!probe_sid_read(g, &pst) || !sid_valid(g))))
+    if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)))
         return ERROR_INVALID_PARAMETER;
     SD_ sd = sd_from_parts(what, o, g, d, s);
     if (is_registry_type(type)) {

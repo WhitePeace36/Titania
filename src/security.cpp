@@ -1158,8 +1158,7 @@ static DWORD account_rid(int type)
 static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid, DWORD *len)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    NTSTATUS pst = 0;
-    if (domain && (!probe_sid_read(domain, &pst) || !sid_valid(domain))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (domain && !sid_readable_valid(domain)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     sid_buf b;
     bool found = false;
     if (DWORD rid = account_rid(type)) {
