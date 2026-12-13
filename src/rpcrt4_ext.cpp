@@ -576,12 +576,21 @@ static WINAPI LONG tt_RpcIfInqId(const RPC_INTERFACE_ *if_handle, RPC_IF_ID_ *if
 
 struct EpInqCtx { uint32_t magic; ULONG inquiry_type; ULONG vers_option; GUID obj; RPC_IF_ID_ ifid; bool has_ifid; };
 static std::vector<EpInqCtx *> g_ep_inq_ctxs;
+static bool ep_inq_valid(void *ctx)
+{
+    if (!ctx) return false;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    for (EpInqCtx *p : g_ep_inq_ctxs) if (p == ctx) return true;
+    return false;
+}
 static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type, const RPC_IF_ID_ *if_id, ULONG vers_opt, const GUID *obj_uuid, void **ctx_out)
 {
     if (!ctx_out || !tt_mem_writable(ctx_out, sizeof(void *))) return RPC_S_INVALID_ARG;
     *ctx_out = nullptr;
     if (ep_binding && tt_rpc_server_is_valid_binding(ep_binding) != 0) return RPC_S_INVALID_BINDING;
     if (inquiry_type > 3) return RPC_S_INVALID_ARG;
+    if (obj_uuid && !tt_mem_readable(obj_uuid, sizeof(GUID))) return RPC_S_INVALID_ARG;
+    if (if_id && !tt_mem_readable(if_id, sizeof(RPC_IF_ID_))) return RPC_S_INVALID_ARG;
     EpInqCtx *c = new (std::nothrow) EpInqCtx{};
     if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
     c->magic = 0x51495045u;
@@ -589,14 +598,13 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
     c->vers_option = vers_opt;
     if (obj_uuid) c->obj = *obj_uuid;
     if (if_id) { c->ifid = *if_id; c->has_ifid = true; }
+    bool full = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_ep_inq_ctxs.size() >= 256) {
-            delete g_ep_inq_ctxs.front();
-            g_ep_inq_ctxs.erase(g_ep_inq_ctxs.begin());
-        }
-        g_ep_inq_ctxs.push_back(c);
+        if (g_ep_inq_ctxs.size() >= 256) full = true;
+        else g_ep_inq_ctxs.push_back(c);
     }
+    if (full) { delete c; return (LONG)RPC_S_OUT_OF_MEMORY_; }
     *ctx_out = c;
     return RPC_S_OK_LOCAL;
 }
@@ -1398,13 +1406,29 @@ static WINAPI LONG tt_RpcIfIdVectorFree(void **vec)
 static WINAPI LONG tt_RpcMgmtEpEltInqDone(void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return RPC_S_INVALID_ARG;
-    if (*ctx) { tt_heap_free(*ctx); *ctx = nullptr; }
+    void *p = *ctx;
+    if (!p) return RPC_S_OK_LOCAL;
+    EpInqCtx *found = nullptr;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        for (auto it = g_ep_inq_ctxs.begin(); it != g_ep_inq_ctxs.end(); ++it) {
+            if (*it == p) {
+                found = *it;
+                g_ep_inq_ctxs.erase(it);
+                break;
+            }
+        }
+    }
+    if (!found) return RPC_S_INVALID_ARG;
+    found->magic = 0;
+    delete found;
+    *ctx = nullptr;
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcMgmtEpEltInqNextW(void *ctx, void *if_id, void **binding, GUID *obj_uuid, WCHAR **annot)
 {
     (void)if_id; (void)obj_uuid;
-    if (!ctx) return RPC_S_INVALID_ARG;
+    if (!ep_inq_valid(ctx)) return RPC_S_INVALID_ARG;
     if (binding && tt_mem_writable(binding, sizeof(void *))) *binding = nullptr;
     if (annot && tt_mem_writable(annot, sizeof(WCHAR *))) *annot = nullptr;
     return (LONG)RPC_S_NO_MORE_ENTRIES_;
@@ -1412,7 +1436,7 @@ static WINAPI LONG tt_RpcMgmtEpEltInqNextW(void *ctx, void *if_id, void **bindin
 static WINAPI LONG tt_RpcMgmtEpEltInqNextA(void *ctx, void *if_id, void **binding, GUID *obj_uuid, char **annot)
 {
     (void)if_id; (void)obj_uuid;
-    if (!ctx) return RPC_S_INVALID_ARG;
+    if (!ep_inq_valid(ctx)) return RPC_S_INVALID_ARG;
     if (binding && tt_mem_writable(binding, sizeof(void *))) *binding = nullptr;
     if (annot && tt_mem_writable(annot, sizeof(char *))) *annot = nullptr;
     return (LONG)RPC_S_NO_MORE_ENTRIES_;

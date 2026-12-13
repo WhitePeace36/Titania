@@ -593,7 +593,7 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         }
         tt::U8 u(name);
         char *p = tt_win_to_unix(u.c_str());
-        FILE *f = p ? fopen(p, "rb") : nullptr;
+        FILE *f = p ? fopen(p, "rbe") : nullptr;
         if (!f) {
             if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
             free(p);

@@ -247,7 +247,7 @@ DWORD_PTR exe_type(const ustr &path)
 {
     tt::U8 u((const WCHAR *)path.c_str());
     char *p = tt_win_to_unix(u.c_str());
-    FILE *f = p ? fopen(p, "rb") : nullptr;
+    FILE *f = p ? fopen(p, "rbe") : nullptr;
     free(p);
     if (!f) return 0;
     unsigned char h[512] = {};

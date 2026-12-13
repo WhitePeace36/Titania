@@ -657,7 +657,7 @@ public:
         tt::U8 u(fileName);
         char *up = tt_win_to_unix(u.c_str());
         if (!up) return (HRESULT)0x80070002u;
-        FILE *f = fopen(up, "rb");
+        FILE *f = fopen(up, "rbe");
         free(up);
         if (!f) return (HRESULT)0x80070002u;
         fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
@@ -672,7 +672,7 @@ public:
         tt::U8 u(fileName);
         char *up = tt_win_to_unix(u.c_str());
         if (!up) return (HRESULT)0x80070002u;
-        FILE *f = fopen(up, "rb");
+        FILE *f = fopen(up, "rbe");
         free(up);
         if (!f) return (HRESULT)0x80070002u;
         fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);

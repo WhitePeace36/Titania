@@ -849,7 +849,7 @@ static std::string key(const std::string &path)
 TaskState load_state(const std::string &path)
 {
     TaskState s;
-    FILE *f = fopen((state_dir("state") + "/" + key(path)).c_str(), "r");
+    FILE *f = fopen((state_dir("state") + "/" + key(path)).c_str(), "re");
     if (!f) return s;
     char *line = nullptr;
     size_t cap = 0;
@@ -912,7 +912,7 @@ std::vector<Instance> instances(const std::string &path)
     size_t cap = 0;
     while (dirent *e = readdir(dir)) {
         if (e->d_name[0] != '{') continue;
-        FILE *f = fopen((d + "/" + e->d_name).c_str(), "r");
+        FILE *f = fopen((d + "/" + e->d_name).c_str(), "re");
         if (!f) continue;
         Instance in; in.guid = e->d_name;
         ssize_t n;

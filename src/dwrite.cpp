@@ -351,7 +351,7 @@ void build_system(void)
         if (!strcmp(wf, "Segoe UI Emoji")) {
             bool has_cpal = false;
             for (int fi : c->families[target].fonts) {
-                FILE *fp = fopen(c->fonts[fi].path.c_str(), "rb");
+                FILE *fp = fopen(c->fonts[fi].path.c_str(), "rbe");
                 if (!fp) continue;
                 uint8_t hdr[12];
                 if (fread(hdr, 1, 12, fp) == 12) {

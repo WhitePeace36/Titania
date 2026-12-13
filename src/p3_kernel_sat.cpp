@@ -1911,7 +1911,7 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
         return ERROR_FILE_NOT_FOUND;
     }
     /* Inspect VHD ("conectix" at EOF-512) or VHDX ("vhdxfile" at offset 0) */
-    FILE *f = fopen(up, "rb");
+    FILE *f = fopen(up, "rbe");
     free(up);
     if (!f) return ERROR_ACCESS_DENIED;
     BYTE hdr[8] = {}, ftr[8] = {};

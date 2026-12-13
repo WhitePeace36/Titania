@@ -722,7 +722,7 @@ int netsh_main()
         else if (ieq(a[0], "-r")) { say("\nThe RPC server is unavailable.\n\n"); flush_out(); return 1; }
         else {
             char *x = tt_win_to_unix(a[1].c_str());
-            FILE *f = x ? fopen(x, "r") : nullptr; free(x);
+            FILE *f = x ? fopen(x, "re") : nullptr; free(x);
             if (!f) { say("The system cannot find the file specified.\n\n"); flush_out(); return 1; }
             a.clear();
             /* a script: one command per line */

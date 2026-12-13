@@ -677,7 +677,7 @@ std::string log_path(int hive) { return hive_path(hive) + ".log"; }
 /* read a hive file into root (offline when live == false: touches no globals or watches); its epoch */
 uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd = nullptr, bool *saw_link = nullptr)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "re");
     if (!f) return 0;
     uint64_t epoch = 0;
     Key *cur = nullptr;
@@ -749,7 +749,7 @@ uint64_t load_file(Key *root, int hive) { return load_text(root, hive_path(hive)
 uint64_t file_epoch(int hive)
 {
     char line[64] = "";
-    FILE *f = fopen(hive_path(hive).c_str(), "r");
+    FILE *f = fopen(hive_path(hive).c_str(), "re");
     if (!f) return 0;
     uint64_t epoch = 0;
     for (int keys = 0; fgets(line, sizeof line, f);) {
@@ -1448,7 +1448,7 @@ void seed_volatile(Key *m)
     struct cpu_vals { std::string model, vendor, ident; uint32_t mhz; };
     static const cpu_vals cv = [] {
         cpu_vals r{ "Unknown CPU", "GenuineIntel", tt_fp::cpu_identifier(), tt_fp::cpu_mhz_host() };
-        if (FILE *f = fopen("/proc/cpuinfo", "r")) {
+        if (FILE *f = fopen("/proc/cpuinfo", "re")) {
             char l[512];
             while (fgets(l, sizeof l, f)) {
                 char *c = strchr(l, ':');
@@ -2060,7 +2060,7 @@ void ensure_loaded()
     reg.users.name = u"USER"; reg.users.hive = 1;
     reg.current_user = walk(&reg.users, u".Default", true);
     reg.current_user->hive = 1;
-    if (FILE *b = fopen("/proc/sys/kernel/random/boot_id", "r")) {
+    if (FILE *b = fopen("/proc/sys/kernel/random/boot_id", "re")) {
         if (!fgets(reg.boot_id, sizeof reg.boot_id, b)) reg.boot_id[0] = 0;
         reg.boot_id[strcspn(reg.boot_id, "\n")] = 0;
         fclose(b);
@@ -3578,7 +3578,7 @@ bool save_tree(Key *k, const std::string &path, bool keep_vol)
 /* a hive file into a private tree (safe outside reg.lock: touches no global state): ERROR_SUCCESS, ERROR_FILE_NOT_FOUND or ERROR_BADDB */
 LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool *saw_link = nullptr)
 {
-    FILE *f = fopen(path.c_str(), "r");
+    FILE *f = fopen(path.c_str(), "re");
     if (!f) return ERROR_FILE_NOT_FOUND;
     char head[32] = "";
     bool ours = fgets(head, sizeof head, f) && !strncmp(head, "TITANIA REGISTRY 1", 18);

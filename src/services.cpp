@@ -407,7 +407,7 @@ void write_atomic(const std::string &path, const std::string &data)
 {
     static uint64_t seq;
     std::string tmp = path + ".tmp" + std::to_string(getpid()) + "-" + std::to_string(__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
-    FILE *f = fopen(tmp.c_str(), "w");
+    FILE *f = fopen(tmp.c_str(), "we");
     if (!f) return;
     fwrite(data.data(), 1, data.size(), f);
     fclose(f);
@@ -417,7 +417,7 @@ std::string escape(const std::string &s) { std::string r; for (char c : s) { if 
 std::string unescape(const std::string &s) { std::string r; for (size_t i = 0; i < s.size(); i++) { if (s[i] == '\\' && i + 1 < s.size()) { r += s[i + 1] == 'n' ? '\n' : s[i + 1]; i++; } else r += s[i]; } return r; }
 bool load_config(const std::string &name, config &c)
 {
-    FILE *f = fopen(conf_path(name).c_str(), "r");
+    FILE *f = fopen(conf_path(name).c_str(), "re");
     if (!f) return false;
     char line[8192];
     while (fgets(line, sizeof line, f)) {
@@ -459,7 +459,7 @@ bool alive(const status &s)
 status read_status(const std::string &name)
 {
     status s;
-    FILE *f = fopen(state_path(name).c_str(), "r");
+    FILE *f = fopen(state_path(name).c_str(), "re");
     if (f) {
         unsigned v[9] = { 0x10, SVC_STOPPED, 0, 0, 0, 0, 0, 0, 0 };
         unsigned long long start = 0;
@@ -723,7 +723,7 @@ std::vector<BYTE> sddl_bytes(const char *sddl)
 std::string read_text(const std::string &path)
 {
     std::string h;
-    if (FILE *f = fopen(path.c_str(), "r")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) h.append(b, n); fclose(f); }
+    if (FILE *f = fopen(path.c_str(), "re")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) h.append(b, n); fclose(f); }
     while (!h.empty() && (h.back() == '\n' || h.back() == ' ')) h.pop_back();
     return h;
 }
@@ -1730,7 +1730,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     r->st.type = c.type ? c.type : 0x10; r->st.state = SVC_START_PENDING; r->st.pid = (DWORD)getpid(); r->st.connected = 1;
     /* ServiceMain's arguments: the service name, then StartService's */
     std::vector<std::string> args = { me };
-    if (FILE *f = fopen(args_path(me).c_str(), "r")) {
+    if (FILE *f = fopen(args_path(me).c_str(), "re")) {
         char line[4096];
         while (fgets(line, sizeof line, f)) { std::string l = line; if (!l.empty() && l.back() == '\n') l.pop_back(); args.push_back(l); }
         fclose(f);

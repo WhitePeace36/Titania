@@ -190,7 +190,7 @@ static ini_file &load(const std::string &key, const struct stat &st, HANDLE h)
         DWORD n = 0;
         k32<sfp_t>("SetFilePointer")(h, 0, nullptr, 0 /* FILE_BEGIN */);
         if (!data.empty() && k32<rf_t>("ReadFile")(h, &data[0], (DWORD)data.size(), &n, nullptr)) got = n;
-    } else if (FILE *fp = fopen(key.c_str(), "rb")) {
+    } else if (FILE *fp = fopen(key.c_str(), "rbe")) {
         got = data.empty() ? 0 : fread(&data[0], 1, data.size(), fp);
         fclose(fp);
     }

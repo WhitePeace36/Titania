@@ -334,28 +334,30 @@ bool SummaryInfo::load(const std::vector<uint8_t> &d)
     if (d.size() < 48 || rd16(d.data()) != 0xFFFE) return false;
     uint32_t nsec = rd32(d.data() + 24);
     for (uint32_t k = 0; k < nsec; k++) {
-        size_t fo = 28 + (size_t)k * 20;   /* offsets in size_t: a 32-bit sum wrapped the checks */
-        if (fo + 20 > d.size()) return false;
+        size_t fk = 0, fo = 0;
+        if (!tt::checked_mul((size_t)k, (size_t)20, &fk) || !tt::checked_add((size_t)28, fk, &fo) ||
+            fo > d.size() || d.size() - fo < 20) return false;
         if (memcmp(d.data() + fo, FMTID_SummaryInformation, 16)) continue;
         uint32_t so = rd32(d.data() + fo + 16);
-        if ((size_t)so + 8 > d.size()) return false;
+        if ((size_t)so > d.size() || d.size() - (size_t)so < 8) return false;
         uint32_t count = rd32(d.data() + so + 4);
         for (uint32_t i = 0; i < count; i++) {
-            size_t po = (size_t)so + 8 + (size_t)i * 8;
-            if (po + 8 > d.size()) return false;
+            size_t ii = 0, po = 0;
+            if (!tt::checked_mul((size_t)i, (size_t)8, &ii) || !tt::checked_add((size_t)so + 8, ii, &po) ||
+                po > d.size() || d.size() - po < 8) return false;
             uint32_t pid = rd32(d.data() + po), off = rd32(d.data() + po + 4);
-            size_t vo = (size_t)so + off;
-            if (vo + 8 > d.size()) continue;
+            size_t vo = 0;
+            if (!tt::checked_add((size_t)so, (size_t)off, &vo) || vo > d.size() || d.size() - vo < 8) continue;
             Prop p;
             p.type = rd32(d.data() + vo) & 0xFFFF;
             const uint8_t *v = d.data() + vo + 4;
             switch (p.type) {
             case 2: p.i = (int16_t)rd16(v); break;
             case 3: case 19: p.i = (int32_t)rd32(v); break;
-            case 64: if (vo + 12 > d.size()) continue; p.ft = rd32(v) | (uint64_t)rd32(v + 4) << 32; break;   /* 8 bytes of FILETIME */
+            case 64: if (d.size() - vo < 12) continue; p.ft = rd32(v) | (uint64_t)rd32(v + 4) << 32; break;   /* 8 bytes of FILETIME */
             case 30: {
                 uint32_t len = rd32(v);
-                if (vo + 8 + (size_t)len > d.size()) continue;
+                if ((size_t)len > d.size() - vo - 8) continue;
                 p.s.assign((const char *)v + 4, len);
                 while (!p.s.empty() && !p.s.back()) p.s.pop_back();
                 break;

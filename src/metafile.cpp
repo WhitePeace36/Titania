@@ -559,7 +559,7 @@ bool write_file(const std::u16string &file, const bytes &d)
     if (file.empty()) return true;
     tt::U8 u((const WCHAR *)file.c_str());
     char *p = tt_win_to_unix(u.c_str());
-    FILE *f = p ? fopen(p, "wb") : nullptr;
+    FILE *f = p ? fopen(p, "wbe") : nullptr;
     free(p);
     if (!f) return false;
     bool ok = fwrite(d.data(), 1, d.size(), f) == d.size();
@@ -569,7 +569,7 @@ bool read_file(const WCHAR *file, bytes *out)
 {
     tt::U8 u(file);
     char *p = tt_win_to_unix(u.c_str());
-    FILE *f = p ? fopen(p, "rb") : nullptr;
+    FILE *f = p ? fopen(p, "rbe") : nullptr;
     free(p);
     if (!f) return false;
     uint8_t buf[65536]; size_t n;

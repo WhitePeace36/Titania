@@ -292,7 +292,7 @@ static int host_open_path(const std::u16string &win, int depth)
     }
     if (S_ISREG(st.st_mode) && !strcasecmp(ext, ".url")) {
         if (depth) return 1155;   /* a shortcut to a shortcut */
-        FILE *f = fopen(target.c_str(), "rb");
+        FILE *f = fopen(target.c_str(), "rbe");
         char line[4096]; bool sect = false; std::string url;
         while (f && fgets(line, sizeof line, f)) {
             char *s = line; while (*s == ' ' || *s == '\t') s++;

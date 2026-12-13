@@ -315,7 +315,7 @@ static bool nvidia_gpu(void)
     }
     for (int i = 0; i < 8; i++) {
         char p[4096]; snprintf(p, sizeof p, "%s/card%d/device/vendor", root, i);
-        FILE *f = fopen(p, "r");
+        FILE *f = fopen(p, "re");
         if (!f) continue;
         unsigned v = 0; if (fscanf(f, "%x", &v) != 1) v = 0;
         fclose(f);

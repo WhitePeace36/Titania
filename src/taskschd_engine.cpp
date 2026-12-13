@@ -203,7 +203,7 @@ void record(const Inst *in)
     std::string d = "path=" + in->path + "\npid=" + std::to_string(in->pid) + "\nstart=" + std::to_string((long long)in->start) +
                     "\naction=" + (in->action < 32 ? std::to_string(in->action + 1) : "") + "\n";
     std::string tmp = f + ".tt";
-    if (FILE *o = fopen(tmp.c_str(), "w")) { fwrite(d.data(), 1, d.size(), o); fclose(o); rename(tmp.c_str(), f.c_str()); }
+    if (FILE *o = fopen(tmp.c_str(), "we")) { fwrite(d.data(), 1, d.size(), o); fclose(o); rename(tmp.c_str(), f.c_str()); }
 }
 std::string expand(const std::string &s)
 {

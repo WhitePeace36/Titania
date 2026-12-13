@@ -451,7 +451,7 @@ bool probe_synthetic(Pad &p)
             p.ff_max = 16;
         }
     }
-    if (p.ff) p.fflog = fopen((p.path + ".ff").c_str(), "a");
+    if (p.ff) p.fflog = fopen((p.path + ".ff").c_str(), "ae");
     return true;
 }
 

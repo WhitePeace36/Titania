@@ -302,7 +302,7 @@ static std::string make_relpath(const object &o)
 static std::string read_line(const char *path)
 {
     char buf[512] = "";
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "re");
     if (!f) return "";
     if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
     fclose(f);
@@ -380,7 +380,7 @@ static long long reg_nt_dword(const char16_t *v)
 }
 static long long boot_time()   /* /proc/stat btime */
 {
-    FILE *f = fopen("/proc/stat", "r");
+    FILE *f = fopen("/proc/stat", "re");
     long long t = -1; char line[256];
     while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "btime ", 6)) { t = atoll(line + 6); break; }
     if (f) fclose(f);
@@ -422,7 +422,7 @@ static std::string proc_creation_date(DWORD pid)
     long long bt = cached_boot_time();
     char spath[64];
     snprintf(spath, sizeof spath, "/proc/%u/stat", (unsigned)pid);
-    FILE *f = fopen(spath, "r");
+    FILE *f = fopen(spath, "re");
     if (f) {
         char buf[1024];
         size_t n = fread(buf, 1, sizeof buf - 1, f);
@@ -459,7 +459,7 @@ static std::string proc_creation_date(DWORD pid)
  * every query of the class collects the value, also one that does not select it) */
 static bool cpu_times(unsigned long long *total, unsigned long long *idle)
 {
-    FILE *f = fopen("/proc/stat", "r");
+    FILE *f = fopen("/proc/stat", "re");
     if (!f) return false;
     unsigned long long v[8] = {};
     int n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
@@ -805,7 +805,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         }
         if (ifas) freeifaddrs(ifas);
     } else if (ieq(cls, "Win32_IP4RouteTable")) {
-        FILE *f = fopen(tt_fp::host_path("/proc/net/route").c_str(), "r");
+        FILE *f = fopen(tt_fp::host_path("/proc/net/route").c_str(), "re");
         if (f) {
             char line[512];
             if (fgets(line, sizeof line, f)) {

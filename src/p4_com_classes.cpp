@@ -860,7 +860,7 @@ struct DxDiagNode {
 
 static std::string detect_cpu_brand()
 {
-    FILE *f = fopen("/proc/cpuinfo", "r");
+    FILE *f = fopen("/proc/cpuinfo", "re");
     if (f) {
         char line[512];
         while (fgets(line, sizeof(line), f)) {

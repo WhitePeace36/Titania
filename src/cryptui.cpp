@@ -363,7 +363,7 @@ static bool read_host_file(const WCHAR *win_path, std::vector<BYTE> &out)
     if (!read_wstr_utf8(win_path, u8)) return false;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return false;
-    FILE *f = fopen(up, "rb");
+    FILE *f = fopen(up, "rbe");
     free(up);
     if (!f) return false;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
@@ -382,7 +382,7 @@ static bool write_host_file(const WCHAR *win_path, const BYTE *data, size_t len)
     if (!read_wstr_utf8(win_path, u8)) return false;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return false;
-    FILE *f = fopen(up, "wb");
+    FILE *f = fopen(up, "wbe");
     free(up);
     if (!f) return false;
     size_t wr = len ? fwrite(data, 1, len, f) : 0;

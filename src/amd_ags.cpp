@@ -226,7 +226,7 @@ unsigned game_version(void)
     uint32_t ms, ls;
     if (tt_pe_file_version(path, &ms, &ls)) return AGS_MAKE_VERSION(ms >> 16, ms & 0xFFFF, ls >> 16);
     std::vector<uint8_t> f;
-    if (FILE *fp = fopen(path, "rb")) {
+    if (FILE *fp = fopen(path, "rbe")) {
         uint8_t buf[65536]; size_t r;
         while ((r = fread(buf, 1, sizeof buf, fp)) > 0 && f.size() < (64u << 20)) f.insert(f.end(), buf, buf + r);
         fclose(fp);

@@ -854,7 +854,7 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
     if (flags & 0x10 /* LR_LOADFROMFILE */) {
         tt::U8 u(name);
         char *p = tt_win_to_unix(u.c_str());
-        FILE *f = p ? fopen(p, "rb") : NULL;
+        FILE *f = p ? fopen(p, "rbe") : NULL;
         free(p);
         if (!f) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
         tt_set_last_error(0);

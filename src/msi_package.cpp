@@ -212,7 +212,7 @@ static void log_write(bool raw, const char *text)
         path = ui.log_path;
     }
     if (path.empty()) return;
-    FILE *f = fopen(path.c_str(), "a");
+    FILE *f = fopen(path.c_str(), "ae");
     if (!f) return;
     time_t t = time(nullptr);
     struct tm tm;
@@ -1466,29 +1466,39 @@ static NetAsmInfo net_asm_info(const ustr &file)
 {
     NetAsmInfo r;
     std::string u = unix_path(file);
-    FILE *f = u.empty() ? nullptr : fopen(u.c_str(), "rb");
+    FILE *f = u.empty() ? nullptr : fopen(u.c_str(), "rbe");
     if (!f) return r;
     std::vector<uint8_t> d;
     uint8_t buf[65536];
     size_t n;
     while ((n = fread(buf, 1, sizeof buf, f)) > 0 && d.size() < (64u << 20)) d.insert(d.end(), buf, buf + n);
     fclose(f);
-    auto rd16 = [&](size_t o) -> uint32_t { return o + 2 <= d.size() ? (uint32_t)(d[o] | d[o + 1] << 8) : 0; };
-    auto rd32 = [&](size_t o) -> uint32_t { return o + 4 <= d.size() ? (uint32_t)(d[o] | d[o + 1] << 8 | d[o + 2] << 16 | (uint32_t)d[o + 3] << 24) : 0; };
+    auto rd16 = [&](size_t o) -> uint32_t { return o <= d.size() && d.size() - o >= 2 ? (uint32_t)(d[o] | d[o + 1] << 8) : 0; };
+    auto rd32 = [&](size_t o) -> uint32_t { return o <= d.size() && d.size() - o >= 4 ? (uint32_t)(d[o] | d[o + 1] << 8 | d[o + 2] << 16 | (uint32_t)d[o + 3] << 24) : 0; };
     if (rd16(0) != 0x5A4D) return r;
     size_t pe = rd32(0x3C);
-    if (rd32(pe) != 0x4550) return r;
+    if (pe > d.size() || d.size() - pe < 24 || rd32(pe) != 0x4550) return r;
     uint32_t machine = rd16(pe + 4), nsec = rd16(pe + 6), ohs = rd16(pe + 20);
     size_t oh = pe + 24;
     bool pe64 = rd16(oh) == 0x20B;
-    size_t dirs = oh + (pe64 ? 112 : 96);
+    size_t oh_min = pe64 ? 112 : 96;
+    if (oh > d.size() || d.size() - oh < oh_min) return r;
+    size_t dirs = oh + oh_min;
     if (rd32(oh + (pe64 ? 108 : 92)) <= 14) return r;
+    if (d.size() - dirs < 15 * 8) return r;
     uint32_t cor_rva = rd32(dirs + 14 * 8);
     auto off = [&](uint32_t rva) -> size_t {
+        size_t sh0 = 0;
+        if (!tt::checked_add(oh, (size_t)ohs, &sh0)) return (size_t)-1;
         for (uint32_t i = 0; i < nsec; i++) {
-            size_t sh = oh + ohs + (size_t)i * 40;
+            size_t sh = 0;
+            if (!tt::checked_add(sh0, (size_t)i * 40, &sh) || sh > d.size() || d.size() - sh < 40) break;
             uint32_t vs = rd32(sh + 8), va = rd32(sh + 12), rs = rd32(sh + 16), rp = rd32(sh + 20);
-            if (rva >= va && rva < va + std::max(vs, rs)) return (size_t)rva - va + rp;
+            uint32_t span = std::max(vs, rs);
+            if (rva >= va && (rva - va) < span) {
+                size_t res = 0;
+                return tt::checked_add((size_t)(rva - va), (size_t)rp, &res) ? res : (size_t)-1;
+            }
         }
         return (size_t)-1;
     };

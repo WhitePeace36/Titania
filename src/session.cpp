@@ -1132,7 +1132,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         DWORD pid = p.pid;
         char path[64];
         snprintf(path, sizeof path, "/proc/%u/status", (unsigned)pid);
-        FILE *f = fopen_eintr(path, "r");
+        FILE *f = fopen_eintr(path, "re");
 
         ProcEntry pe;
         pe.pid = pid;
@@ -1181,7 +1181,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
             pe.peak_pagefile = clamp_kb_to_bytes_dw(vmpeak >= pf ? vmpeak : pf);
 
             snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)pid);
-            if (FILE *sf = fopen_eintr(path, "r")) {
+            if (FILE *sf = fopen_eintr(path, "re")) {
                 char sb[1024];
                 if (fgets_eintr(sb, sizeof sb, sf)) {
                     char *rp = strrchr(sb, ')');

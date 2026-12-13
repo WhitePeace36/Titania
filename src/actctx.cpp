@@ -319,7 +319,7 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len)
 {
     tt::U8 u(path);
     char *p = tt_win_to_unix(u.c_str());
-    FILE *f = p ? fopen(p, "rb") : nullptr;
+    FILE *f = p ? fopen(p, "rbe") : nullptr;
     free(p);
     if (!f) return nullptr;
     char head[2] = {};

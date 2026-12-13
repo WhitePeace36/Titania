@@ -477,7 +477,7 @@ std::string recycle_scope_unix_prefix(const wstr &root_str)
 
 bool read_trashinfo_orig_path(const std::string &info_path, std::string &orig_path)
 {
-    FILE *f = fopen(info_path.c_str(), "rb");
+    FILE *f = fopen(info_path.c_str(), "rbe");
     if (!f) return false;
     char line[4096];
     bool found = false;

@@ -893,7 +893,7 @@ public:
         std::string wpath(fn, slen);
         char *upath = tt_win_to_unix(wpath.c_str());
         if (!upath) { if (rm_i1) rm_i1->Release(); return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_; }
-        FILE *fp = fopen(upath, "rb");
+        FILE *fp = fopen(upath, "rbe");
         free(upath);
         if (!fp) { if (rm_i1) rm_i1->Release(); return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_; }
         if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); if (rm_i1) rm_i1->Release(); return D3DRMERR_BADFILE_; }
@@ -1569,7 +1569,7 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
         std::string wpath((const char *)source, slen);
         char *upath = tt_win_to_unix(wpath.c_str());
         if (!upath) return D3DRMERR_NOTFOUND_;
-        FILE *fp = fopen(upath, "rb");
+        FILE *fp = fopen(upath, "rbe");
         free(upath);
         if (!fp) return D3DRMERR_NOTFOUND_;
         if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return D3DRMERR_BADFILE_; }

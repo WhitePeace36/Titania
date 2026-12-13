@@ -889,7 +889,7 @@ static CDECL PcapHandle *tt_pcap_open_offline(const char *fname, char *errbuf)
     std::string fcopy(fname, flen);
     char *upath = tt_win_to_unix(fcopy.c_str());
     const char *path = upath ? upath : fcopy.c_str();
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = fopen(path, "rbe");
     free(upath);
     if (!fp) { set_err(errbuf, strerror(errno)); return nullptr; }
     uint32_t hdr[6];
@@ -1461,7 +1461,7 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
     std::string fcopy(fname, flen);
     char *upath = (fcopy != "-") ? tt_win_to_unix(fcopy.c_str()) : nullptr;
     const char *path = upath ? upath : fcopy.c_str();
-    FILE *fp = (strcmp(path, "-") == 0) ? stdout : fopen(path, "wb");
+    FILE *fp = (strcmp(path, "-") == 0) ? stdout : fopen(path, "wbe");
     int e = fp ? 0 : errno;
     free(upath);
     if (!fp) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }

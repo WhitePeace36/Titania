@@ -253,6 +253,7 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     spki_of_pkey(k, spki_der);
     DWORD err = 0;
     SPKI *spki = (SPKI *)decode_alloc(x509_type(8), spki_der.data(), spki_der.size(), &err);
+    if (!spki) { EVP_PKEY_free(k); cleanup(); return (const CERT_CONTEXT *)(intptr_t)fail(err ? err : NTE_FAIL_); }
     BYTE serial[16]; RAND_bytes(serial, 16); serial[15] &= 0x7f;
     CERT_INFO ci; memset(&ci, 0, sizeof ci);
     ci.dwVersion = 2;
@@ -458,7 +459,15 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
         if (has_key) {
             keycert = x;
             std::vector<BYTE> fn;
-            if (cert_get_prop(c, 11, fn) && fn.size() >= 2) friendly = w2u((const WCHAR *)fn.data());
+            if (cert_get_prop(c, 11, fn) && fn.size() >= 2) {
+                size_t wc = fn.size() / 2;
+                const WCHAR *wp = (const WCHAR *)fn.data();
+                while (wc > 0 && wp[wc - 1] == 0) wc--;
+                if (wc > 0) {
+                    tt::U8 fu(wp, (int)wc);
+                    if (fu.c_str()) friendly = fu.c_str();
+                }
+            }
         } else if (x) sk_X509_push(ca, x);
     }
     std::vector<BYTE> der;

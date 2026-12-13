@@ -1230,3 +1230,14 @@ src/pipe.cpp              ^(pipe|wave_882)\b
 src/uring.cpp             ^(files|wave_879|wave_882)\b
 src/spawn.cpp             ^(process|wave_882)\b
 src/loader.cpp            ^(unload|dllpath|wave_882)\b
+
+tests/wave_884.c          ^wave_884\b
+src/rpcrt4_ext.cpp        ^(rpcrt4|wave_869|wave_877|wave_884)\b
+src/crypto_capi_rsa.inc   ^(crypt32|bcrypt|security|wave_884)\b
+src/http.cpp              ^(wininet|winhttp|wave_884)\b
+src/wininet.cpp           ^(wininet|winhttp|wave_884)\b
+src/msi_db.cpp            ^(msi|wave_884)\b
+src/msi_package.cpp       ^(msi|msi_patch|wave_884)\b
+src/crypt_keys.cpp        ^(crypt32|wave_884)\b
+src/crypt_cmsg_param.cpp  ^(crypt32|wave_884)\b
+src/crypt_msg.cpp         ^(crypt32|wintrust_cryptnet|wave_884)\b

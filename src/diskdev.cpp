@@ -107,7 +107,7 @@ bool device_ids(const tt_fp::disk &d, std::vector<uint8_t> *out)
         else if (e.size() == 8 && nonzero(e)) ids.push_back({ 1, 2, 0, e });
     } else {
         std::string p = tt_fp::host_path((base + "/device/vpd_pg83").c_str());
-        if (FILE *f = fopen(p.c_str(), "rb")) {
+        if (FILE *f = fopen(p.c_str(), "rbe")) {
             uint8_t v[1024]; size_t got = fread(v, 1, sizeof v, f); fclose(f);
             if (got >= 4 && v[1] == 0x83) {
                 size_t end = 4 + ((size_t)v[2] << 8 | v[3]); if (end > got) end = got;

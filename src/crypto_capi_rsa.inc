@@ -212,8 +212,9 @@ EVP_PKEY *rsa_from_pubkeyblob(const BYTE *d, size_t n)
 {
     if (n < 20) return nullptr;
     DWORD magic, bits, exp; memcpy(&magic, d + 8, 4); memcpy(&bits, d + 12, 4); memcpy(&exp, d + 16, 4);
-    size_t ml = (bits + 7) / 8;
-    if ((magic != 0x31415352 && magic != 0x32415352) || !bits || 20 + ml > n) return nullptr;
+    if ((magic != 0x31415352 && magic != 0x32415352) || bits < 8 || bits > 16384) return nullptr;
+    size_t ml = ((size_t)bits + 7) / 8;
+    if (20 + ml > n) return nullptr;
     std::vector<BYTE> N = rev(d + 20, ml);
     BYTE E[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
     return rsa_from(E, 4, N.data(), (ULONG)ml, nullptr, 0, nullptr, 0);
@@ -768,8 +769,9 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     if (k->algid != CALG_RSA_KEYX_) return fail(NTE_BAD_KEY);
     if (!fin) return fail(NTE_BAD_DATA_);
     DWORD ml = (rsa_bits(k->pk) + 7) / 8;
-    bool oaep = f & 0x40;
-    if (*l > ml - (oaep ? 42 : 11)) return fail(NTE_BAD_LEN_);
+    bool oaep = (f & 0x40) != 0;
+    DWORD pad = oaep ? 42u : 11u;
+    if (ml <= pad || *l > ml - pad) return fail(NTE_BAD_LEN_);
     if (!d) { *l = ml; return TRUE; }
     if (bl < ml) { *l = ml; return fail(ERROR_MORE_DATA); }
     if (ml && !tt_mem_writable(d, ml)) return fail(ERROR_INVALID_PARAMETER);

@@ -57,7 +57,7 @@ std::string read_line(const std::string &abs)
 {
     std::string p = fp_root() + abs;
     char buf[512] = "";
-    FILE *f = fopen(p.c_str(), "r");
+    FILE *f = fopen(p.c_str(), "re");
     if (!f) return "";
     if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
     fclose(f);
@@ -134,7 +134,7 @@ std::string disk_serial(const std::string &n)
     if (s.empty()) s = trim(read_line(base + "/serial"));
     if (s.empty()) {
         std::string p = fp_root() + base + "/device/vpd_pg80";
-        if (FILE *f = fopen(p.c_str(), "rb")) {
+        if (FILE *f = fopen(p.c_str(), "rbe")) {
             unsigned char b[260]; size_t got = fread(b, 1, sizeof b, f); fclose(f);
             if (got > 4 && b[1] == 0x80) { size_t len = b[3]; if (len > got - 4) len = got - 4; s = trim(std::string((const char *)b + 4, len)); }
         }
@@ -143,7 +143,7 @@ std::string disk_serial(const std::string &n)
         std::string dev = read_line(base + "/dev");   /* "major:minor" */
         if (!dev.empty()) {
             std::string p = fp_root() + "/run/udev/data/b" + dev;
-            if (FILE *f = fopen(p.c_str(), "r")) {
+            if (FILE *f = fopen(p.c_str(), "re")) {
                 char line[512];
                 while (fgets(line, sizeof line, f)) if (!strncmp(line, "E:ID_SERIAL_SHORT=", 18)) { s = trim(line + 18); break; }
                 fclose(f);
@@ -188,7 +188,7 @@ static std::string disk_of_block(std::string name, int depth)
  * (`fake`: TITANIA_FP_ROOT's, for the tests) */
 static bool mount_of(const std::string &target, std::string *src, std::string *type, bool fake)
 {
-    FILE *f = fopen(fake ? host_path("/proc/self/mountinfo").c_str() : "/proc/self/mountinfo", "r");
+    FILE *f = fopen(fake ? host_path("/proc/self/mountinfo").c_str() : "/proc/self/mountinfo", "re");
     if (!f) return false;
     std::string best_mp; bool found = false; char line[4096];
     while (fgets(line, sizeof line, f)) {
@@ -373,7 +373,7 @@ unsigned cpu_mhz_host()
         }
         v = atoll(read_line("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").c_str());
         if (v > 0) return (unsigned)(v / 1000);
-        if (FILE *f = fopen(host_path("/proc/cpuinfo").c_str(), "r")) {
+        if (FILE *f = fopen(host_path("/proc/cpuinfo").c_str(), "re")) {
             char l[512]; double m = 0;
             while (fgets(l, sizeof l, f)) if (!strncmp(l, "cpu MHz", 7)) { const char *c2 = strchr(l, ':'); if (c2) m = atof(c2 + 1); break; }
             fclose(f);
@@ -573,7 +573,7 @@ static bool fs_uuid(dev_t dev, std::string *out)
         if (found) return true;
     }
     char p[64]; snprintf(p, sizeof p, "/run/udev/data/b%u:%u", major(dev), minor(dev));
-    if (FILE *f = fopen(host_path(p).c_str(), "r")) {
+    if (FILE *f = fopen(host_path(p).c_str(), "re")) {
         char line[512]; bool found = false;
         while (fgets(line, sizeof line, f)) if (!strncmp(line, "E:ID_FS_UUID=", 13)) { *out = trim(line + 13); found = !out->empty(); break; }
         fclose(f);

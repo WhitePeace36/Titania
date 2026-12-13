@@ -858,7 +858,7 @@ static WINAPI BOOL tt_DnsGetCacheDataTable(DNS_CACHE_ENTRY_ **out)
     if (!out) return FALSE;
     *out = nullptr;
     std::vector<std::pair<std::string, WORD>> names;
-    if (FILE *f = fopen("/etc/hosts", "r")) {
+    if (FILE *f = fopen("/etc/hosts", "re")) {
         char line[1024];
         while (fgets(line, sizeof line, f)) {
             char *h = strchr(line, '#'); if (h) *h = 0;
@@ -1256,7 +1256,7 @@ LONG config_deliver_str(DWORD flag, void *buf, DWORD *buflen, const std::string 
 std::vector<std::string> resolv_search_list()
 {
     std::vector<std::string> out;
-    FILE *f = fopen("/etc/resolv.conf", "r");
+    FILE *f = fopen("/etc/resolv.conf", "re");
     if (!f) return out;
     char line[512];
     while (fgets(line, sizeof line, f)) {
@@ -4424,7 +4424,7 @@ DNS_ADAPTER_INFORMATION_ *alloc_adapter_info(const std::string &guid_name, const
 
 bool name_in_hosts_file(const std::string &canon_name)
 {
-    FILE *f = fopen("/etc/hosts", "r");
+    FILE *f = fopen("/etc/hosts", "re");
     if (!f) return false;
     char line[1024];
     bool found = false;

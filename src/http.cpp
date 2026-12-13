@@ -1428,7 +1428,7 @@ template <class C> bool tt_url_split(const C *u, size_t n, tt_url_parts &p)
 {
     memset(&p, 0, sizeof p);
     size_t i = 0;
-    while (i < n && (isalnum((unsigned)u[i]) || u[i] == '+' || u[i] == '-' || u[i] == '.')) i++;
+    while (i < n && (((unsigned)u[i] < 128u && isalnum((int)(unsigned)u[i])) || u[i] == '+' || u[i] == '-' || u[i] == '.')) i++;
     if (!i || i >= n || u[i] != ':') return false;
     p.scheme[0] = 0; p.scheme[1] = i;
     i++;

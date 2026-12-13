@@ -87,7 +87,7 @@ static bool has_invariant_tsc(void)
 static bool clocksource_is_tsc(void)
 {
     char buf[32] = "";
-    FILE *f = fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r");
+    FILE *f = fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "re");
     if (!f) return false;
     bool ok = fgets(buf, sizeof buf, f) != nullptr && (!strcmp(buf, "tsc\n") || !strcmp(buf, "tsc"));
     fclose(f);
@@ -430,7 +430,7 @@ void tt_kuser_init(void)
     /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */
     uint32_t cookie = 0;
     {
-        char id[64] = ""; FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+        char id[64] = ""; FILE *f = fopen("/proc/sys/kernel/random/boot_id", "re");
         if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }
         uint64_t h = tt_fp::fnv(id, tt_fp::fnv("kuser-cookie"));
         cookie = id[0] ? (uint32_t)(h ^ (h >> 32)) : 0;

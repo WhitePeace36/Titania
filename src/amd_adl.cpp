@@ -287,13 +287,13 @@ static bool has_battery(void)
     if (DIR *d = opendir("/sys/class/power_supply")) {
         while (dirent *e = readdir(d)) {
             char p[300]; snprintf(p, sizeof p, "/sys/class/power_supply/%s/scope", e->d_name);
-            if (FILE *f = fopen(p, "r")) {                          /* "Device": a peripheral's battery, not the machine's */
+            if (FILE *f = fopen(p, "re")) {                          /* "Device": a peripheral's battery, not the machine's */
                 char t[32] = ""; bool dev = fgets(t, sizeof t, f) && !strncmp(t, "Device", 6);
                 fclose(f);
                 if (dev) continue;
             }
             snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
-            if (FILE *f = fopen(p, "r")) {
+            if (FILE *f = fopen(p, "re")) {
                 char t[32] = ""; if (fgets(t, sizeof t, f) && !strncmp(t, "Battery", 7)) r = true;
                 fclose(f);
             }
@@ -612,7 +612,7 @@ static int temperature_mc(const tt_gpu &g)   /* millidegrees Celsius, -1 unknown
         while (dirent *e = readdir(d)) {
             if (strncmp(e->d_name, "hwmon", 5)) continue;
             char p[800]; snprintf(p, sizeof p, "%s/%s/temp1_input", dir, e->d_name);
-            if (FILE *f = fopen(p, "r")) { if (fscanf(f, "%d", &r) != 1) r = -1; fclose(f); }
+            if (FILE *f = fopen(p, "re")) { if (fscanf(f, "%d", &r) != 1) r = -1; fclose(f); }
             if (r >= 0) break;
         }
         closedir(d);
@@ -625,7 +625,7 @@ static int current_clock(const tt_gpu &g, const char *file)
     char p[512]; tt_gpu_sysfs(g, p, sizeof p);
     if (!*p) return -1;
     strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(p, "re");
     if (!f) return -1;
     char line[128]; int r = -1;
     while (fgets(line, sizeof line, f)) {
@@ -926,7 +926,7 @@ static bool dpm_levels(const tt_gpu &g, const char *file, int *lo, int *hi, int 
     char p[512]; tt_gpu_sysfs(g, p, sizeof p);
     if (!*p) return false;
     strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(p, "re");
     if (!f) return false;
     char line[128]; bool any = false;
     while (fgets(line, sizeof line, f)) {

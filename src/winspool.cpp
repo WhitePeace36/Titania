@@ -545,7 +545,7 @@ tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, co
         char *up = u.c_str() ? tt_win_to_unix(u.c_str()) : nullptr;
         if (!up) { delete j; tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return nullptr; }
         j->path = up; free(up);
-        j->f = fopen(j->path.c_str(), "w+b");
+        j->f = fopen(j->path.c_str(), "w+be");
         if (!j->f) { DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr; }
     }
     j->pdf.f = j->f;
@@ -1385,7 +1385,7 @@ static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
         std::string spl = h->added_jobs[i].path;
         h->added_jobs.erase(h->added_jobs.begin() + i);
         tt_ext_job_remove(id);
-        FILE *in = fopen(spl.c_str(), "rb");
+        FILE *in = fopen(spl.c_str(), "rbe");
         if (!in) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
         tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, nullptr, nullptr, true);
         bool ok = j != nullptr;

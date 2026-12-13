@@ -1520,7 +1520,15 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
             return FALSE;
         }
     }
-    else if (t == 2 /* CERT_QUERY_OBJECT_BLOB */ && o) { const BLOB_ *b = (const BLOB_ *)o; data.assign(b->pbData, b->pbData + b->cbData); }
+    else if (t == 2 /* CERT_QUERY_OBJECT_BLOB */ && o) {
+        if (!tt_mem_readable(o, sizeof(BLOB_))) { tt_set_last_error(E_INVALIDARG_); return FALSE; }
+        const BLOB_ *b = (const BLOB_ *)o;
+        if (b->cbData && (!b->pbData || !tt_mem_readable(b->pbData, b->cbData))) {
+            tt_set_last_error(E_INVALIDARG_);
+            return FALSE;
+        }
+        if (b->cbData) data.assign(b->pbData, b->pbData + b->cbData);
+    }
     else {
         if (tt_debug) TT_TRACE("CryptQueryObject: invalid args type=%u obj=%p\n", (unsigned)t, o);
         tt_set_last_error(E_INVALIDARG_);

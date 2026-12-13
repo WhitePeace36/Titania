@@ -895,14 +895,14 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     char *dst_u = tt_win_to_unix(dst_win.c_str());
     if (!src_u || !dst_u) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
 
-    FILE *fs = fopen(src_u, "rb");
+    FILE *fs = fopen(src_u, "rbe");
     if (!fs) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
     std::string tmp_name = dst_fn_u8 + ".tmp";
     std::string tmp_win = join_utf8(dst_dir_u8, tmp_name);
     char *tmp_u = tt_win_to_unix(tmp_win.c_str());
     if (!tmp_u) { fclose(fs); free(src_u); free(dst_u); return VIF_CANNOTCREATE_; }
 
-    FILE *ft = fopen(tmp_u, "wb");
+    FILE *ft = fopen(tmp_u, "wbe");
     if (!ft) { fclose(fs); free(src_u); free(dst_u); free(tmp_u); return VIF_CANNOTCREATE_; }
     BYTE buf[8192];
     bool write_ok = true;

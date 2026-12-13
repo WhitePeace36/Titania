@@ -536,7 +536,9 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     }
     case 16: {  /* CMSG_CTRL_KEY_TRANS_DECRYPT */
         const KEY_TRANS_DECRYPT_PARA_ *d = (const KEY_TRANS_DECRYPT_PARA_ *)para;
-        if (!d || d->cbSize != sizeof *d || !d->pKeyTrans) return fail(E_INVALIDARG_);
+        if (!d || !tt_mem_readable(d, sizeof *d) || d->cbSize != sizeof *d ||
+            !d->pKeyTrans || !tt_mem_readable(d->pKeyTrans, sizeof *d->pKeyTrans))
+            return fail(E_INVALIDARG_);
         if (m->type != M_ENVELOPED || !m->started) return fail(E_INVALID_MSG_TYPE);
         if (!m->done && !m->have_recipients) return fail(E_STREAM_NOT_READY);
         if (d->dwRecipientIndex >= m->recipients.size()) return fail(E_INVALID_INDEX);
@@ -544,8 +546,14 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (!d->hCryptProv) return fail(ERROR_INVALID_PARAMETER);
         algid_t ka; ka.oid = d->pKeyTrans->KeyEncryptionAlgorithm.pszObjId ? d->pKeyTrans->KeyEncryptionAlgorithm.pszObjId : "";
         const BLOB &kp = d->pKeyTrans->KeyEncryptionAlgorithm.Parameters;   /* the OAEP parameters */
-        if (kp.cbData && kp.pbData) ka.par.assign(kp.pbData, kp.pbData + kp.cbData);
-        bytes ek(d->pKeyTrans->EncryptedKey.pbData, d->pKeyTrans->EncryptedKey.pbData + d->pKeyTrans->EncryptedKey.cbData);
+        if (kp.cbData) {
+            if (!kp.pbData || !tt_mem_readable(kp.pbData, kp.cbData)) return fail(E_INVALIDARG_);
+            ka.par.assign(kp.pbData, kp.pbData + kp.cbData);
+        }
+        const BLOB &ekb = d->pKeyTrans->EncryptedKey;
+        if (ekb.cbData && (!ekb.pbData || !tt_mem_readable(ekb.pbData, ekb.cbData))) return fail(E_INVALIDARG_);
+        bytes ek;
+        if (ekb.cbData) ek.assign(ekb.pbData, ekb.pbData + ekb.cbData);
         if (!decrypt_with(m, d->hCryptProv, d->dwKeySpec, ka, ek, d->dwRecipientIndex)) return FALSE;
         if (flags & F_RELEASE) m->release_provs.push_back(d->hCryptProv);
         return TRUE;

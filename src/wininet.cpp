@@ -98,7 +98,7 @@ static bool host_has_live_interface(void)
 static bool host_online(void)
 {
     char line[256];
-    if (FILE *f = fopen("/proc/net/route", "r")) {
+    if (FILE *f = fopen("/proc/net/route", "re")) {
         bool ok = false;
         while (fgets(line, sizeof line, f)) {
             char ifc[64]; unsigned dst, gw, flags;
@@ -107,7 +107,7 @@ static bool host_online(void)
         fclose(f);
         if (ok) return true;
     }
-    if (FILE *f = fopen("/proc/net/ipv6_route", "r")) {
+    if (FILE *f = fopen("/proc/net/ipv6_route", "re")) {
         bool ok = false;
         while (fgets(line, sizeof line, f)) {
             char dst[40], ifc[64]; unsigned plen;
@@ -2077,7 +2077,9 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
         return ERROR_INVALID_PARAMETER;
     tt_url_parts p;
     if (!tt_url_split(url, n, p)) return winhttp ? 12006 : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
-    std::string scheme; for (size_t i = p.scheme[0]; i < p.scheme[1]; i++) scheme += (char)tolower((int)(unsigned)url[i]);
+    std::string scheme;
+    for (size_t i = p.scheme[0]; i < p.scheme[1]; i++)
+        scheme += (unsigned)url[i] < 128u ? (char)tolower((int)(unsigned)url[i]) : (char)url[i];
     int sid = scheme_id(scheme, winhttp);
     if (winhttp && !sid) return 12006;   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
     /* a scheme that names a server, without one ("http://", "http:///x"): a failure that writes nothing */
@@ -2111,7 +2113,8 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
         if (decode && may_decode) {
             std::vector<C> d;
             for (size_t i = 0; i < v.size(); i++) {
-                if (v[i] == '%' && i + 2 < v.size() + 0 && isxdigit((int)(unsigned)v[i + 1]) && isxdigit((int)(unsigned)v[i + 2])) {
+                if (v[i] == '%' && i + 2 < v.size() && (unsigned)v[i + 1] < 128u && (unsigned)v[i + 2] < 128u &&
+                    isxdigit((int)(unsigned)v[i + 1]) && isxdigit((int)(unsigned)v[i + 2])) {
                     char hx[3] = { (char)v[i + 1], (char)v[i + 2], 0 }; d.push_back((C)strtol(hx, nullptr, 16)); i += 2;
                 } else d.push_back(v[i]);
             }

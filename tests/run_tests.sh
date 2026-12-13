@@ -2056,6 +2056,7 @@ run "wave_880b (Wave 880B: zero-syscall memprobe + concurrent IsBadWritePtr + lo
 run "wave_881 (Wave 881: Schannel lock-free atomic slot table + Class B Tier 2 mutex probe lifts)" "WAVE_881 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_881.exe
 run "wave_883 (Wave 883: filtered GetMessage no-spin, WM_INPUT headroom/merge wake, GdiAlphaBlend 1:1 direct row + TLS scratch, winmm TIME_PERIODIC hitch rebase)" "WAVE_883 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_883.exe
 run "wave_882 (Wave 882: core runtime stability, async-signal-safety, handle exhaustion & mmap/O_CLOEXEC hardening)" "WAVE_882 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_882.exe
+run "wave_884 (Wave 884: Audit #5 memory-safety & parser hardening + disjoint fopen O_CLOEXEC sweep)" "WAVE_884 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_884.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

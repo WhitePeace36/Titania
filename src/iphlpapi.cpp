@@ -62,7 +62,7 @@ namespace {
 std::string sysfs(const std::string &ifname, const char *attr)
 {
     std::string p = "/sys/class/net/" + ifname + "/" + attr;
-    FILE *f = fopen(p.c_str(), "r");
+    FILE *f = fopen(p.c_str(), "re");
     if (!f) return "";
     char buf[256]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f);
     buf[n] = 0;
@@ -82,7 +82,7 @@ int prefix_len(const sockaddr *mask)
 }
 void gateways(std::vector<ifc> &list)
 {
-    if (FILE *f = fopen("/proc/net/route", "r")) {   /* Iface Destination Gateway Flags ... (hex, network order) */
+    if (FILE *f = fopen("/proc/net/route", "re")) {   /* Iface Destination Gateway Flags ... (hex, network order) */
         char line[512];
         if (fgets(line, sizeof line, f))
             while (fgets(line, sizeof line, f)) {
@@ -92,7 +92,7 @@ void gateways(std::vector<ifc> &list)
             }
         fclose(f);
     }
-    if (FILE *f = fopen("/proc/net/ipv6_route", "r")) {   /* dest plen src plen nexthop metric refcnt use flags iface */
+    if (FILE *f = fopen("/proc/net/ipv6_route", "re")) {   /* dest plen src plen nexthop metric refcnt use flags iface */
         char d[33], dp[3], s[33], sp[3], nh[33], name[64]; unsigned metric, ref, use, flags;
         while (fscanf(f, "%32s %2s %32s %2s %32s %x %x %x %x %63s", d, dp, s, sp, nh, &metric, &ref, &use, &flags, name) == 10) {
             if (strcmp(dp, "00") || strspn(d, "0") != 32 || strspn(nh, "0") == 32) continue;
@@ -193,7 +193,7 @@ std::vector<ifc> tt_net::interfaces()
 std::vector<sockaddr_storage> tt_net::dns_servers()
 {
     std::vector<sockaddr_storage> out;
-    FILE *f = fopen("/etc/resolv.conf", "r");
+    FILE *f = fopen("/etc/resolv.conf", "re");
     if (!f) return out;
     char line[256];
     while (fgets(line, sizeof line, f)) {
@@ -1379,7 +1379,7 @@ static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
     if (!mac || !len) return ERROR_INVALID_PARAMETER;
     tt_set_last_error(0);
     if ((dest & 0xFFu) == 0 && dest != 0) return 1231 /* ERROR_NETWORK_UNREACHABLE */;
-    FILE *f = fopen("/proc/net/arp", "r");
+    FILE *f = fopen("/proc/net/arp", "re");
     if (!f) return 31;   /* ERROR_GEN_FAILURE */
     char line[256]; DWORD r = ERR_NOT_FOUND;
     unsigned char ip[4]; memcpy(ip, &dest, 4);
@@ -1421,7 +1421,7 @@ void hex_addr(const char *h, bool v6, uint8_t *out)
 }
 void read_proc_net(const char *file, bool v6, bool tcp, std::vector<conn> &out)
 {
-    FILE *f = fopen(file, "r");
+    FILE *f = fopen(file, "re");
     if (!f) return;
     char line[512];
     if (!fgets(line, sizeof line, f)) { fclose(f); return; }
@@ -1802,7 +1802,7 @@ static WINAPI DWORD tt_GetIpNetTable(void *buf, ULONG *size, BOOL order)
     if (!size) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     std::vector<NETROW> rows;
-    if (FILE *f = fopen("/proc/net/arp", "r")) {
+    if (FILE *f = fopen("/proc/net/arp", "re")) {
         char line[256];
         if (fgets(line, sizeof line, f))
             while (fgets(line, sizeof line, f)) {
@@ -1938,7 +1938,7 @@ static WINAPI DWORD tt_GetAnycastIpAddressTable(ULONG family, void **table)
     if (!table || !family_arg(family)) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces();
     std::vector<ANYROW> rows;
-    FILE *f = family_ok(family, AF_INET6) ? fopen("/proc/net/anycast6", "r") : nullptr;   /* ifindex name address refcount */
+    FILE *f = family_ok(family, AF_INET6) ? fopen("/proc/net/anycast6", "re") : nullptr;   /* ifindex name address refcount */
     char line[256];
     while (f && fgets(line, sizeof line, f)) {
         unsigned idx; char name[64], hex[40];
@@ -1970,7 +1970,7 @@ static_assert(sizeof(IPIFROW) == 168 && alignof(IPIFROW) == 8 && offsetof(IPIFRO
 unsigned tt_net::proc_sys_uint(const char *fmt, const std::string &ifname, unsigned dflt)
 {
     char p[256]; snprintf(p, sizeof p, fmt, ifname.c_str());
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(p, "re");
     if (!f) return dflt;
     unsigned v = dflt; if (fscanf(f, "%u", &v) != 1) v = dflt;
     fclose(f);
@@ -2039,7 +2039,7 @@ snmp_vals tt_net::read_snmp()
 {
     snmp_vals out;
     out.m.reserve(256);
-    FILE *f = fopen("/proc/net/snmp", "r");
+    FILE *f = fopen("/proc/net/snmp", "re");
     if (f) {
         char names[4096], vals[4096];
         while (fgets(names, sizeof names, f) && fgets(vals, sizeof vals, f)) {
@@ -2055,7 +2055,7 @@ snmp_vals tt_net::read_snmp()
         }
         fclose(f);
     }
-    if ((f = fopen("/proc/net/snmp6", "r"))) {
+    if ((f = fopen("/proc/net/snmp6", "re"))) {
         char k[128]; unsigned long long v;
         while (fscanf(f, "%127s %llu", k, &v) == 2) out.m.emplace(k, (uint64_t)v);
         fclose(f);
@@ -3140,7 +3140,7 @@ static WINAPI DWORD tt_GetAnycastIpAddressEntry(ANYROW *row)
     std::vector<ifc> list = interfaces(); const ifc *want = nullptr;
     if (!find_if(list, in.InterfaceLuid, in.InterfaceIndex, &want)) return ERR_FILE_NOT_FOUND;
     if (fam == AF_INET6) {
-        if (FILE *f = fopen("/proc/net/anycast6", "r")) {
+        if (FILE *f = fopen("/proc/net/anycast6", "re")) {
             char line[256];
             while (fgets(line, sizeof line, f)) {
                 unsigned idx; char name[64], hex[40];
@@ -3361,7 +3361,7 @@ static std::vector<MCASTROW> list_multicast(ULONG family, const std::vector<ifc>
 {
     std::vector<MCASTROW> rows;
     if (family_ok(family, AF_INET)) {
-        if (FILE *f = fopen("/proc/net/igmp", "r")) {
+        if (FILE *f = fopen("/proc/net/igmp", "re")) {
             char line[256];
             unsigned cur_idx = 0;
             if (fgets(line, sizeof line, f)) {
@@ -3393,7 +3393,7 @@ static std::vector<MCASTROW> list_multicast(ULONG family, const std::vector<ifc>
         }
     }
     if (family_ok(family, AF_INET6)) {
-        if (FILE *f = fopen("/proc/net/igmp6", "r")) {
+        if (FILE *f = fopen("/proc/net/igmp6", "re")) {
             char line[256];
             while (fgets(line, sizeof line, f)) {
                 unsigned idx; char name[64], hex[40];

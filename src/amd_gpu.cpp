@@ -71,7 +71,7 @@ bool tt_amd_gpu_installed(void)
                 while (dirent *e = readdir(d)) {
                     if (strncmp(e->d_name, "card", 4) || strchr(e->d_name, '-')) continue;
                     char p[300]; snprintf(p, sizeof p, "/sys/class/drm/%s/device/vendor", e->d_name);
-                    FILE *f = fopen(p, "r");
+                    FILE *f = fopen(p, "re");
                     if (!f) continue;
                     unsigned v = 0; if (fscanf(f, "%x", &v) != 1) v = 0;
                     fclose(f);
@@ -94,7 +94,7 @@ long long tt_gpu_sysfs_int(const tt_gpu &g, const char *rel, long long fallback)
     char p[512]; tt_gpu_sysfs(g, p, sizeof p);
     if (!*p) return fallback;
     size_t l = strlen(p); snprintf(p + l, sizeof p - l, "/%s", rel);
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(p, "re");
     if (!f) return fallback;
     long long v;
     if (fscanf(f, "%lli", &v) != 1) v = fallback;
@@ -383,7 +383,7 @@ static int drm_vrr_capable(const char *connector)
     if (!*connector || !dash || dash - connector > 16) return -1;
     char p[160];
     snprintf(p, sizeof p, "/sys/class/drm/%s/connector_id", connector);
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(p, "re");
     if (!f) return -1;
     unsigned id = 0;
     if (fscanf(f, "%u", &id) != 1) id = 0;
