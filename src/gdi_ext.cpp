@@ -617,10 +617,13 @@ static WINAPI BOOL tt_GdiGetDevmodeForPage(HANDLE SpoolFileHandle, DWORD dwPageN
 {
     (void)dwPageNumber;
     if (!SpoolFileHandle) return FALSE;
-    tt::ScopedLock l(gdi_ext_lock);
-    auto it = spool_table.find(SpoolFileHandle);
-    if (it == spool_table.end()) return FALSE;
-    void *dm = it->second->devmode_bytes.empty() ? nullptr : it->second->devmode_bytes.data();
+    void *dm = nullptr;
+    {
+        tt::ScopedLock l(gdi_ext_lock);
+        auto it = spool_table.find(SpoolFileHandle);
+        if (it == spool_table.end()) return FALSE;
+        dm = it->second->devmode_bytes.empty() ? nullptr : it->second->devmode_bytes.data();
+    }
     if (pCurrDM && tt_mem_writable(pCurrDM, sizeof(void *))) *pCurrDM = dm;
     if (pLastDM && tt_mem_writable(pLastDM, sizeof(void *))) *pLastDM = dm;
     return TRUE;

@@ -3624,8 +3624,10 @@ static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE
     if (!hdc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     (void)crKey;
     HANDLE h = eng_alloc_handle();
-    tt::ScopedLock l(g_eng_lock);
-    g_dd_sprites[h] = { hdc, nullptr, 0 };
+    {
+        tt::ScopedLock l(g_eng_lock);
+        g_dd_sprites[h] = { hdc, nullptr, 0 };
+    }
     if (phSprite && tt_mem_writable(phSprite, sizeof(HANDLE))) *phSprite = h;
     if (phdcSprite && tt_mem_writable(phdcSprite, sizeof(HDC))) *phdcSprite = hdc;
     return h;

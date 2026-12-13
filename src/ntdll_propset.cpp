@@ -933,62 +933,101 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
         if (rgpropid && !tt_probe_write_range(rgpropid, (size_t)cprop * sizeof(ULONG), &pst)) return pst;
     }
 
-    tt::ScopedLock l(g_propset_lock);
-    NtPropSetObj *obj = lookup_propset_locked(np);
-    if (!obj) return ST_INVALID_HANDLE;
-
+    struct SetItem {
+        bool is_propid = false;
+        ULONG propid = 0;
+        std::u16string name;
+        bool is_empty = false;
+        PROPVARIANT_ cloned = {};
+        NTSTATUS err = ST_SUCCESS;
+    };
+    std::vector<SetItem> items;
+    items.reserve(cprop);
+    auto free_items = [&]() {
+        for (auto &it : items) pv_free_owned(it.cloned);
+    };
     for (ULONG i = 0; i < cprop; i++) {
         PROPSPEC_ spec = {};
         memcpy(&spec, &rgpspec[i], sizeof(spec));
         PROPVARIANT_ val = {};
         memcpy(&val, &rgpropvar[i], sizeof(val));
-
-        ULONG pid = 0;
-        bool named_miss = false;
-        bool new_name = false;
-        std::u16string pending_name;
+        SetItem item;
         if (spec.ulKind == PRSPEC_PROPID_) {
-            pid = spec.propid;
+            item.is_propid = true;
+            item.propid = spec.propid;
         } else if (spec.ulKind == PRSPEC_LPWSTR_) {
-            if (!spec.lpwstr) return ST_INVALID_PARAMETER;
+            if (!spec.lpwstr) { item.err = ST_INVALID_PARAMETER; items.push_back(std::move(item)); break; }
             size_t wlen = 0;
-            if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) return ST_ACCESS_VIOLATION;
-            std::u16string nm(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
-            pid = obj->find_name_id(nm);
-            if (pid == 0) {
-                if (val.vt == VT_EMPTY_) {
-                    named_miss = true;
-                } else {
-                    pid = obj->alloc_propid(propidNameFirst);
-                    if (pid == 0) return ST_NO_MEMORY;
-                    pending_name = std::move(nm);
-                    new_name = true;
-                }
-            }
+            if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) { item.err = ST_ACCESS_VIOLATION; items.push_back(std::move(item)); break; }
+            item.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
         } else {
-            return ST_INVALID_PARAMETER;
+            item.err = ST_INVALID_PARAMETER;
+            items.push_back(std::move(item));
+            break;
         }
-
         if (val.vt == VT_EMPTY_) {
-            if (!named_miss) {
-                auto it = obj->props.find(pid);
-                if (it != obj->props.end()) {
-                    pv_free_owned(it->second);
-                    obj->props.erase(it);
-                }
-            }
-        } else {
-            PROPVARIANT_ cloned = {};
-            if (!pv_clone(val, cloned)) return ST_NO_MEMORY;
-            if (new_name) obj->names[pid] = std::move(pending_name);
-            auto it = obj->props.find(pid);
-            if (it != obj->props.end()) pv_free_owned(it->second);
-            obj->props[pid] = cloned;
+            item.is_empty = true;
+        } else if (!pv_clone(val, item.cloned)) {
+            item.err = ST_NO_MEMORY;
+            items.push_back(std::move(item));
+            break;
         }
-
-        if (rgpropid) memcpy(&rgpropid[i], &pid, sizeof(pid));
+        items.push_back(std::move(item));
     }
-    return ST_SUCCESS;
+
+    std::vector<ULONG> out_ids;
+    if (rgpropid) out_ids.reserve(items.size());
+    NTSTATUS res = ST_SUCCESS;
+    {
+        tt::ScopedLock l(g_propset_lock);
+        NtPropSetObj *obj = lookup_propset_locked(np);
+        if (!obj) {
+            res = ST_INVALID_HANDLE;
+        } else {
+            for (auto &item : items) {
+                if (item.err != ST_SUCCESS) { res = item.err; break; }
+                ULONG pid = 0;
+                bool named_miss = false;
+                bool new_name = false;
+                if (item.is_propid) {
+                    pid = item.propid;
+                } else {
+                    pid = obj->find_name_id(item.name);
+                    if (pid == 0) {
+                        if (item.is_empty) {
+                            named_miss = true;
+                        } else {
+                            pid = obj->alloc_propid(propidNameFirst);
+                            if (pid == 0) { res = ST_NO_MEMORY; break; }
+                            new_name = true;
+                        }
+                    }
+                }
+                if (item.is_empty) {
+                    if (!named_miss) {
+                        auto it = obj->props.find(pid);
+                        if (it != obj->props.end()) {
+                            pv_free_owned(it->second);
+                            obj->props.erase(it);
+                        }
+                    }
+                } else {
+                    if (new_name) obj->names[pid] = std::move(item.name);
+                    auto it = obj->props.find(pid);
+                    if (it != obj->props.end()) pv_free_owned(it->second);
+                    obj->props[pid] = item.cloned;
+                    memset(&item.cloned, 0, sizeof(item.cloned));
+                }
+                if (rgpropid) out_ids.push_back(pid);
+            }
+        }
+    }
+    free_items();
+    if (rgpropid) {
+        for (size_t i = 0; i < out_ids.size(); i++)
+            memcpy(&rgpropid[i], &out_ids[i], sizeof(ULONG));
+    }
+    return res;
 }
 
 static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSPEC_ *rgpspec,
@@ -1008,47 +1047,173 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
         if (rgpropid && !tt_probe_write_range(rgpropid, (size_t)cprop * sizeof(ULONG), &pst)) return pst;
     }
 
-    tt::ScopedLock l(g_propset_lock);
-    NtPropSetObj *obj = lookup_propset_locked(np);
-    if (!obj) return ST_INVALID_HANDLE;
-
-    auto cleanup_partial = [&](ULONG done) {
-        for (ULONG j = 0; j < done; j++) {
-            PROPVARIANT_ prev = {};
-            memcpy(&prev, &rgpropvar[j], sizeof(prev));
-            pv_free_owned(prev);
-            memcpy(&rgpropvar[j], &prev, sizeof(prev));
-        }
+    struct QueryReq {
+        bool is_propid = false;
+        ULONG propid = 0;
+        std::u16string name;
+        NTSTATUS err = ST_SUCCESS;
     };
-
-    ULONG found = 0;
+    std::vector<QueryReq> reqs;
+    reqs.reserve(cprop);
     for (ULONG i = 0; i < cprop; i++) {
         PROPSPEC_ spec = {};
         memcpy(&spec, &rgpspec[i], sizeof(spec));
-        PROPVARIANT_ out = {};
-
-        ULONG pid = 0;
+        QueryReq q;
         if (spec.ulKind == PRSPEC_PROPID_) {
-            pid = spec.propid;
+            q.is_propid = true;
+            q.propid = spec.propid;
         } else if (spec.ulKind == PRSPEC_LPWSTR_) {
-            if (!spec.lpwstr) { cleanup_partial(i); return ST_INVALID_PARAMETER; }
+            if (!spec.lpwstr) { q.err = ST_INVALID_PARAMETER; reqs.push_back(std::move(q)); break; }
             size_t wlen = 0;
-            if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) { cleanup_partial(i); return ST_ACCESS_VIOLATION; }
-            std::u16string nm(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
-            pid = obj->find_name_id(nm);
+            if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) { q.err = ST_ACCESS_VIOLATION; reqs.push_back(std::move(q)); break; }
+            q.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
         } else {
-            cleanup_partial(i);
-            return ST_INVALID_PARAMETER;
+            q.err = ST_INVALID_PARAMETER;
+            reqs.push_back(std::move(q));
+            break;
         }
+        reqs.push_back(std::move(q));
+    }
 
-        if (rgpropid) memcpy(&rgpropid[i], &pid, sizeof(pid));
+    struct QuerySnap {
+        ULONG pid = 0;
+        bool present = false;
+        PROPVARIANT_ raw = {};
+        GUID guid = {};
+        std::string astr;
+        std::u16string wstr;
+        std::vector<BYTE> blob;
+        bool has_ptr = false;
+    };
+    std::vector<QuerySnap> snaps;
+    snaps.reserve(reqs.size());
+    NTSTATUS res = ST_SUCCESS;
+    {
+        tt::ScopedLock l(g_propset_lock);
+        NtPropSetObj *obj = lookup_propset_locked(np);
+        if (!obj) return ST_INVALID_HANDLE;
 
-        auto it = obj->props.find(pid);
-        if (it != obj->props.end()) {
-            if (!pv_clone(it->second, out)) { cleanup_partial(i); return ST_NO_MEMORY; }
+        for (const auto &q : reqs) {
+            if (q.err != ST_SUCCESS) { res = q.err; break; }
+            QuerySnap s;
+            s.pid = q.is_propid ? q.propid : obj->find_name_id(q.name);
+            auto it = obj->props.find(s.pid);
+            if (it != obj->props.end()) {
+                s.present = true;
+                s.raw = it->second;
+                switch (s.raw.vt) {
+                case VT_CLSID_:
+                    if (s.raw.puuid) { memcpy(&s.guid, s.raw.puuid, sizeof(GUID)); s.has_ptr = true; }
+                    break;
+                case VT_LPSTR_:
+                    if (s.raw.pszVal) { s.astr.assign(s.raw.pszVal); s.has_ptr = true; }
+                    break;
+                case VT_LPWSTR_:
+                    if (s.raw.pwszVal) {
+                        size_t n = 0;
+                        while (s.raw.pwszVal[n]) n++;
+                        s.wstr.assign(reinterpret_cast<const char16_t *>(s.raw.pwszVal), n);
+                        s.has_ptr = true;
+                    }
+                    break;
+                case VT_BLOB_:
+                    if (s.raw.blob.cb > 0 && s.raw.blob.p) {
+                        s.blob.assign(s.raw.blob.p, s.raw.blob.p + s.raw.blob.cb);
+                        s.has_ptr = true;
+                    }
+                    break;
+                case VT_BSTR_:
+                    if (s.raw.pwszVal) {
+                        UINT blen = 0;
+                        memcpy(&blen, reinterpret_cast<const BYTE *>(s.raw.pwszVal) - 4u, sizeof(blen));
+                        s.wstr.assign(reinterpret_cast<const char16_t *>(s.raw.pwszVal), blen / 2u);
+                        s.has_ptr = true;
+                    }
+                    break;
+                default: break;
+                }
+            }
+            snaps.push_back(std::move(s));
+        }
+    }
+    if (res != ST_SUCCESS) {
+        if (rgpropid) {
+            for (size_t i = 0; i < snaps.size(); i++) memcpy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG));
+        }
+        PROPVARIANT_ zero = {};
+        for (size_t i = 0; i < snaps.size(); i++) memcpy(&rgpropvar[i], &zero, sizeof(zero));
+        return res;
+    }
+
+    std::vector<PROPVARIANT_> out_vars(snaps.size());
+    ULONG found = 0;
+    for (size_t i = 0; i < snaps.size(); i++) {
+        const auto &s = snaps[i];
+        PROPVARIANT_ out = {};
+        if (s.present) {
+            out.vt = s.raw.vt;
+            bool ok = true;
+            switch (s.raw.vt) {
+            case VT_EMPTY_: case VT_NULL_: break;
+            case VT_I1_: case VT_UI1_: out.bVal = s.raw.bVal; break;
+            case VT_I2_: case VT_UI2_: case VT_BOOL_: out.iVal = s.raw.iVal; break;
+            case VT_I4_: case VT_UI4_: case VT_R4_: case VT_ERROR_: case VT_INT_: case VT_UINT_:
+                out.lVal = s.raw.lVal; break;
+            case VT_CLSID_:
+                if (s.has_ptr) {
+                    auto *p = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+                    if (!p) ok = false; else { memcpy(p, &s.guid, sizeof(GUID)); out.puuid = p; }
+                }
+                break;
+            case VT_LPSTR_:
+                if (s.has_ptr) {
+                    auto *p = static_cast<char *>(tt_heap_alloc(s.astr.size() + 1, false));
+                    if (!p) ok = false; else { memcpy(p, s.astr.data(), s.astr.size()); p[s.astr.size()] = '\0'; out.pszVal = p; }
+                }
+                break;
+            case VT_LPWSTR_:
+                if (s.has_ptr) {
+                    auto *p = static_cast<WCHAR *>(tt_heap_alloc((s.wstr.size() + 1) * sizeof(WCHAR), false));
+                    if (!p) ok = false; else { memcpy(p, s.wstr.data(), s.wstr.size() * sizeof(WCHAR)); p[s.wstr.size()] = 0; out.pwszVal = p; }
+                }
+                break;
+            case VT_BLOB_:
+                out.blob.cb = s.raw.blob.cb;
+                if (s.has_ptr) {
+                    auto *p = static_cast<BYTE *>(tt_heap_alloc(s.blob.size(), false));
+                    if (!p) ok = false; else { memcpy(p, s.blob.data(), s.blob.size()); out.blob.p = p; }
+                }
+                break;
+            case VT_BSTR_:
+                if (s.has_ptr) {
+                    API(salloc, "oleaut32", SysAllocStringLen, WCHAR *(WINAPI *SysAllocStringLen_t)(const WCHAR *, UINT));
+                    if (!salloc) ok = false;
+                    else {
+                        out.pwszVal = salloc(reinterpret_cast<const WCHAR *>(s.wstr.data()), (UINT)s.wstr.size());
+                        if (!out.pwszVal) ok = false;
+                    }
+                }
+                break;
+            default:
+                out.uhVal = s.raw.uhVal;
+                break;
+            }
+            if (!ok) {
+                for (size_t j = 0; j < i; j++) pv_free_owned(out_vars[j]);
+                if (rgpropid) {
+                    for (size_t j = 0; j <= i; j++) memcpy(&rgpropid[j], &snaps[j].pid, sizeof(ULONG));
+                }
+                PROPVARIANT_ zero = {};
+                for (size_t j = 0; j < i; j++) memcpy(&rgpropvar[j], &zero, sizeof(zero));
+                return ST_NO_MEMORY;
+            }
             found++;
         }
-        memcpy(&rgpropvar[i], &out, sizeof(out));
+        out_vars[i] = out;
+    }
+    for (size_t i = 0; i < snaps.size(); i++) {
+        if (rgpropid) memcpy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG));
+        memcpy(&rgpropvar[i], &out_vars[i], sizeof(PROPVARIANT_));
     }
     if (pcpropFound) memcpy(pcpropFound, &found, sizeof(found));
     return ST_SUCCESS;
@@ -1066,40 +1231,57 @@ static WINAPI NTSTATUS tt_RtlEnumerateProperties(void *np, ULONG Flags, ULONG *p
     if (want > MAX_PROP_BATCH) return ST_INVALID_PARAMETER;
     if (want > 0 && rgstat && !tt_probe_write_range(rgstat, (size_t)want * sizeof(STATPROPSTG_), &pst)) return pst;
 
-    tt::ScopedLock l(g_propset_lock);
-    NtPropSetObj *obj = lookup_propset_locked(np);
-    if (!obj) return ST_INVALID_HANDLE;
+    struct EnumSnap {
+        ULONG propid = 0;
+        WORD vt = 0;
+        bool has_name = false;
+        std::u16string name;
+    };
+    std::vector<EnumSnap> snaps;
+    ULONG got = 0;
+    {
+        tt::ScopedLock l(g_propset_lock);
+        NtPropSetObj *obj = lookup_propset_locked(np);
+        if (!obj) return ST_INVALID_HANDLE;
 
-    ULONG idx = 0, got = 0;
-    for (const auto &kv : obj->props) {
-        if (idx < key) { idx++; continue; }
-        if (got >= want) break;
-        if (rgstat) {
-            STATPROPSTG_ st = {};
-            st.propid = kv.first;
-            st.vt = kv.second.vt;
-            auto nit = obj->names.find(kv.first);
-            if (nit != obj->names.end()) {
-                size_t n = nit->second.size();
+        ULONG idx = 0;
+        for (const auto &kv : obj->props) {
+            if (idx < key) { idx++; continue; }
+            if (got >= want) break;
+            if (rgstat) {
+                EnumSnap es;
+                es.propid = kv.first;
+                es.vt = kv.second.vt;
+                auto nit = obj->names.find(kv.first);
+                if (nit != obj->names.end()) { es.has_name = true; es.name = nit->second; }
+                snaps.push_back(std::move(es));
+            }
+            got++;
+            idx++;
+        }
+    }
+    if (rgstat) {
+        std::vector<STATPROPSTG_> out(snaps.size());
+        for (size_t i = 0; i < snaps.size(); i++) {
+            out[i].propid = snaps[i].propid;
+            out[i].vt = snaps[i].vt;
+            if (snaps[i].has_name) {
+                size_t n = snaps[i].name.size();
                 auto *ws = static_cast<WCHAR *>(tt_heap_alloc((n + 1) * sizeof(WCHAR), false));
                 if (!ws) {
-                    for (ULONG j = 0; j < got; j++) {
-                        STATPROPSTG_ prev = {};
-                        memcpy(&prev, &rgstat[j], sizeof(prev));
-                        if (prev.lpwstrName) tt_heap_free(prev.lpwstrName);
-                        memset(&prev, 0, sizeof(prev));
-                        memcpy(&rgstat[j], &prev, sizeof(prev));
+                    for (size_t j = 0; j < i; j++) {
+                        if (out[j].lpwstrName) tt_heap_free(out[j].lpwstrName);
                     }
+                    STATPROPSTG_ zero = {};
+                    for (size_t j = 0; j < i; j++) memcpy(&rgstat[j], &zero, sizeof(zero));
                     return ST_NO_MEMORY;
                 }
-                memcpy(ws, nit->second.data(), n * sizeof(WCHAR));
+                memcpy(ws, snaps[i].name.data(), n * sizeof(WCHAR));
                 ws[n] = 0;
-                st.lpwstrName = ws;
+                out[i].lpwstrName = ws;
             }
-            memcpy(&rgstat[got], &st, sizeof(st));
         }
-        got++;
-        idx++;
+        for (size_t i = 0; i < out.size(); i++) memcpy(&rgstat[i], &out[i], sizeof(STATPROPSTG_));
     }
     ULONG next_key = key + got;
     memcpy(pkey, &next_key, sizeof(next_key));
@@ -1118,22 +1300,41 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
         if (!tt_probe_read_range(rglpwstrName, (size_t)cprop * sizeof(WCHAR *), &pst)) return pst;
     }
 
+    struct NameItem {
+        ULONG pid = 0;
+        bool erase = false;
+        std::u16string name;
+        NTSTATUS err = ST_SUCCESS;
+    };
+    std::vector<NameItem> items;
+    items.reserve(cprop);
+    for (ULONG i = 0; i < cprop; i++) {
+        NameItem item;
+        memcpy(&item.pid, &rgpropid[i], sizeof(item.pid));
+        const WCHAR *ws = nullptr;
+        memcpy(&ws, &rglpwstrName[i], sizeof(ws));
+        if (!ws) {
+            item.erase = true;
+        } else {
+            size_t wlen = 0;
+            if (!tt_safe_wcsnlen(ws, 4096, &wlen)) {
+                item.err = ST_ACCESS_VIOLATION;
+                items.push_back(std::move(item));
+                break;
+            }
+            item.name.assign(reinterpret_cast<const char16_t *>(ws), wlen);
+        }
+        items.push_back(std::move(item));
+    }
+
     tt::ScopedLock l(g_propset_lock);
     NtPropSetObj *obj = lookup_propset_locked(np);
     if (!obj) return ST_INVALID_HANDLE;
 
-    for (ULONG i = 0; i < cprop; i++) {
-        ULONG pid = 0;
-        memcpy(&pid, &rgpropid[i], sizeof(pid));
-        const WCHAR *ws = nullptr;
-        memcpy(&ws, &rglpwstrName[i], sizeof(ws));
-        if (!ws) {
-            obj->names.erase(pid);
-        } else {
-            size_t wlen = 0;
-            if (!tt_safe_wcsnlen(ws, 4096, &wlen)) return ST_ACCESS_VIOLATION;
-            obj->names[pid] = std::u16string(reinterpret_cast<const char16_t *>(ws), wlen);
-        }
+    for (auto &item : items) {
+        if (item.err != ST_SUCCESS) return item.err;
+        if (item.erase) obj->names.erase(item.pid);
+        else obj->names[item.pid] = std::move(item.name);
     }
     return ST_SUCCESS;
 }
@@ -1148,33 +1349,42 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
         if (!tt_probe_write_range(rglpwstrName, (size_t)cprop * sizeof(WCHAR *), &pst)) return pst;
     }
 
-    tt::ScopedLock l(g_propset_lock);
-    NtPropSetObj *obj = lookup_propset_locked(np);
-    if (!obj) return ST_INVALID_HANDLE;
+    std::vector<ULONG> pids(cprop);
+    for (ULONG i = 0; i < cprop; i++) memcpy(&pids[i], &rgpropid[i], sizeof(ULONG));
 
+    std::vector<std::pair<bool, std::u16string>> found_names(cprop);
+    {
+        tt::ScopedLock l(g_propset_lock);
+        NtPropSetObj *obj = lookup_propset_locked(np);
+        if (!obj) return ST_INVALID_HANDLE;
+        for (ULONG i = 0; i < cprop; i++) {
+            auto it = obj->names.find(pids[i]);
+            if (it != obj->names.end()) {
+                found_names[i].first = true;
+                found_names[i].second = it->second;
+            }
+        }
+    }
+
+    std::vector<WCHAR *> outs(cprop, nullptr);
     for (ULONG i = 0; i < cprop; i++) {
-        ULONG pid = 0;
-        memcpy(&pid, &rgpropid[i], sizeof(pid));
-        WCHAR *out = nullptr;
-        auto it = obj->names.find(pid);
-        if (it != obj->names.end()) {
-            size_t n = it->second.size();
-            out = static_cast<WCHAR *>(tt_heap_alloc((n + 1) * sizeof(WCHAR), false));
+        if (found_names[i].first) {
+            size_t n = found_names[i].second.size();
+            WCHAR *out = static_cast<WCHAR *>(tt_heap_alloc((n + 1) * sizeof(WCHAR), false));
             if (!out) {
                 for (ULONG j = 0; j < i; j++) {
-                    WCHAR *prev = nullptr;
-                    memcpy(&prev, &rglpwstrName[j], sizeof(prev));
-                    if (prev) tt_heap_free(prev);
+                    if (outs[j]) tt_heap_free(outs[j]);
                     WCHAR *nil = nullptr;
                     memcpy(&rglpwstrName[j], &nil, sizeof(nil));
                 }
                 return ST_NO_MEMORY;
             }
-            memcpy(out, it->second.data(), n * sizeof(WCHAR));
+            memcpy(out, found_names[i].second.data(), n * sizeof(WCHAR));
             out[n] = 0;
+            outs[i] = out;
         }
-        memcpy(&rglpwstrName[i], &out, sizeof(out));
     }
+    for (ULONG i = 0; i < cprop; i++) memcpy(&rglpwstrName[i], &outs[i], sizeof(WCHAR *));
     return ST_SUCCESS;
 }
 

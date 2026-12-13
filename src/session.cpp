@@ -2418,22 +2418,30 @@ static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cm
         return (HRESULT)0x80070490;          /* another process's registration: not visible here (ERROR_NOT_FOUND) */
     DWORD avail = 0;
     memcpy(&avail, size, sizeof avail);
+    bool reg = false;
+    std::vector<WCHAR> cmd_copy;
+    DWORD flags_copy = 0;
     pthread_mutex_lock(&restart_lock);
+    reg = restart_registered;
+    if (reg) {
+        cmd_copy = restart_cmd;
+        flags_copy = restart_flags;
+    }
+    pthread_mutex_unlock(&restart_lock);
     HRESULT hr = 0;
-    if (!restart_registered) hr = (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    if (!reg) hr = (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     else {
-        DWORD need = (DWORD)restart_cmd.size();
+        DWORD need = (DWORD)cmd_copy.size();
         if (cmd && avail < need) hr = (HRESULT)0x8007007A;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
         else if (cmd) {
             if (!tt_mem_writable(cmd, (size_t)need * sizeof(WCHAR))) hr = (HRESULT)0x800703E6;
-            else memcpy(cmd, restart_cmd.data(), (size_t)need * sizeof(WCHAR));
+            else memcpy(cmd, cmd_copy.data(), (size_t)need * sizeof(WCHAR));
         }
         if (hr != (HRESULT)0x800703E6) {
             memcpy(size, &need, sizeof need);
-            if (flags) memcpy(flags, &restart_flags, sizeof restart_flags);
+            if (flags) memcpy(flags, &flags_copy, sizeof flags_copy);
         }
     }
-    pthread_mutex_unlock(&restart_lock);
     return hr;
 }
 /* the handle limit of the 16-bit file API: Win32 has none, the count asked for is the count available */

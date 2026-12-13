@@ -1023,9 +1023,13 @@ static WINAPI NTSTATUS tt_RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN re
     }
     if (read_mode) {
         if (!tt_probe_write_range(buffer, desc.size, &st)) { tt_object_release(o); return st; }
-        tt::ScopedLock lk(g_bsd_lock);
-        bsd_init_defaults_locked();
-        memcpy(buffer, g_bsd_data + desc.offset, desc.size);
+        BYTE tmp[64];
+        {
+            tt::ScopedLock lk(g_bsd_lock);
+            bsd_init_defaults_locked();
+            memcpy(tmp, g_bsd_data + desc.offset, desc.size);
+        }
+        memcpy(buffer, tmp, desc.size);
     } else {
         if (!tt_probe_read_range(buffer, desc.size, &st)) { tt_object_release(o); return st; }
         BYTE tmp[64];

@@ -655,7 +655,7 @@ static WINAPI NTSTATUS tt_LdrGetProcedureAddressForCaller(HMODULE m, const ANSI_
 {
     return ldr_get_proc_impl(m, name, ord, out, flags, caller ? caller : __builtin_return_address(0));
 }
-static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size);
+static void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size, bool probe_size);
 /* a module's export by name, without load side effects or LastError clobber (NULL if absent or forwarded) */
 static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
 {
@@ -670,7 +670,7 @@ static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
     /* Reject forwarded exports: RtlFindExportedRoutineByName inspects the module's own EAT only. */
     ULONG exp_size = 0;
     const BYTE *base = (const BYTE *)m;
-    const BYTE *exp = (const BYTE *)tt_RtlImageDirectoryEntryToData(m, TRUE, 0, &exp_size);
+    const BYTE *exp = (const BYTE *)rtl_image_dir_to_data_impl(m, TRUE, 0, &exp_size, false);
     if (exp && exp_size >= 40 && tt_mem_readable(exp, 40)) {
         DWORD num_funcs, num_names, rva_funcs, rva_names, rva_ords;
         memcpy(&num_funcs, exp + 20, 4);
@@ -907,11 +907,11 @@ static WINAPI BOOLEAN tt_RtlTimeFieldsToTime(const TIME_FIELDS *f, LARGE_INTEGER
 
 /* ================================================================== PE images */
 
-static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size)
+static void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size, bool probe_size)
 {
     NTSTATUS pst = 0;
     if (size) {
-        if (!tt_probe_write_range(size, sizeof(*size), &pst)) return nullptr;
+        if (probe_size && !tt_probe_write_range(size, sizeof(*size), &pst)) return nullptr;
         *size = 0;
     }
     const uint8_t *nt = nt_hdr(base);
@@ -936,6 +936,10 @@ static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image,
     if (image || (tt_peek_u32(nt + 24u + 60u, &hdrs) && rva < hdrs)) return (uint8_t *)base + rva;
     const section *s = rva_section(nt, rva);                         /* a file mapping: sections at their raw offsets */
     return s ? (uint8_t *)base + (rva - s->va + s->rawptr) : nullptr;
+}
+static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size)
+{
+    return rtl_image_dir_to_data_impl(base, image, dir, size, true);
 }
 static WINAPI void *tt_RtlImageRvaToSection(const void *nt, HMODULE base, ULONG rva)
 {

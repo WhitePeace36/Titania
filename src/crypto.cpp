@@ -2791,21 +2791,33 @@ static WINAPI NTSTATUS_ tt_BCryptProcessMultiOperations(void *hHash, ULONG opTyp
     }
     if (!mh) return ST_INVALID_HANDLE;
 
-    tt::ScopedLock op_lk(mh->op_mu);
     const ULONG count = cbOperations / (ULONG)sizeof(BCRYPT_MULTI_HASH_OPERATION_);
-    const auto *ops = (const BCRYPT_MULTI_HASH_OPERATION_ *)pOperations;
+    std::vector<BCRYPT_MULTI_HASH_OPERATION_> local_ops(count);
+    if (cbOperations > 0) memcpy(local_ops.data(), pOperations, cbOperations);
+    std::vector<BYTE> scratch;
     for (ULONG i = 0; i < count; i++) {
-        BCRYPT_MULTI_HASH_OPERATION_ op{};
-        memcpy(&op, &ops[i], sizeof op);
+        const auto &op = local_ops[i];
         if (op.iHash >= mh->hashes.size()) return ST_INVALID_PARAMETER;
         if (op.hashOperation == BCRYPT_HASH_OPERATION_HASH_DATA_) {
             if (op.cbBuffer && (!op.pbBuffer || !tt_mem_readable(op.pbBuffer, op.cbBuffer))) return ST_INVALID_PARAMETER;
-            NTSTATUS_ st = tt_BCryptHashData(mh->hashes[op.iHash], op.pbBuffer, op.cbBuffer, 0);
+            scratch.resize(op.cbBuffer);
+            if (op.cbBuffer) memcpy(scratch.data(), op.pbBuffer, op.cbBuffer);
+            NTSTATUS_ st;
+            {
+                tt::ScopedLock op_lk(mh->op_mu);
+                st = tt_BCryptHashData(mh->hashes[op.iHash], op.cbBuffer ? scratch.data() : nullptr, op.cbBuffer, 0);
+            }
             if (st != ST_OK) return st;
         } else if (op.hashOperation == BCRYPT_HASH_OPERATION_FINISH_HASH_) {
             if (!op.pbBuffer || op.cbBuffer != mh->hash_len || !tt_mem_writable(op.pbBuffer, op.cbBuffer)) return ST_INVALID_PARAMETER;
-            NTSTATUS_ st = tt_BCryptFinishHash(mh->hashes[op.iHash], op.pbBuffer, op.cbBuffer, 0);
+            scratch.resize(op.cbBuffer);
+            NTSTATUS_ st;
+            {
+                tt::ScopedLock op_lk(mh->op_mu);
+                st = tt_BCryptFinishHash(mh->hashes[op.iHash], scratch.data(), op.cbBuffer, 0);
+            }
             if (st != ST_OK) return st;
+            memcpy(op.pbBuffer, scratch.data(), op.cbBuffer);
         } else {
             return ST_INVALID_PARAMETER;
         }

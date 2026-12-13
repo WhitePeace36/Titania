@@ -1223,34 +1223,43 @@ static WINAPI DWORD tt_NetDfsSetInfo(LPWSTR dfs_entry_path, LPWSTR server_name, 
         !read_guest_wstr(share_name, shr, 256))
         return ERROR_NOACCESS;
 
+    DWORD parse_err = NERR_Success_;
+    std::u16string cmt;
+    DWORD st_val = 0, timeout_val = 0;
+    if (level == 100) {
+        if (!tt_mem_readable(buffer, sizeof(DFS_INFO_100_)) ||
+            !read_guest_wstr(((const DFS_INFO_100_ *)buffer)->Comment, cmt, 1024))
+            parse_err = ERROR_NOACCESS;
+    } else if (level == 101) {
+        if (!tt_mem_readable(buffer, sizeof(DFS_INFO_101_))) parse_err = ERROR_NOACCESS;
+        else st_val = ((const DFS_INFO_101_ *)buffer)->State;
+    } else if (level == 102) {
+        if (!tt_mem_readable(buffer, sizeof(DFS_INFO_102_))) parse_err = ERROR_NOACCESS;
+        else timeout_val = ((const DFS_INFO_102_ *)buffer)->Timeout;
+    } else {
+        parse_err = ERR_INVALID_LEVEL_;
+    }
+
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
     DfsEntryRec *e = es.find_dfs_locked(path);
     if (!e) return ERR_NOT_FOUND_;
+    if (parse_err != NERR_Success_) return parse_err;
     if (level == 100) {
-        if (!tt_mem_readable(buffer, sizeof(DFS_INFO_100_))) return ERROR_NOACCESS;
-        std::u16string cmt;
-        if (!read_guest_wstr(((const DFS_INFO_100_ *)buffer)->Comment, cmt, 1024)) return ERROR_NOACCESS;
         e->comment = std::move(cmt);
         return NERR_Success_;
     }
     if (level == 101) {
-        if (!tt_mem_readable(buffer, sizeof(DFS_INFO_101_))) return ERROR_NOACCESS;
-        DWORD st = ((const DFS_INFO_101_ *)buffer)->State;
         if (!srv.empty() && !shr.empty()) {
             for (auto &s : e->storages)
-                if (ieq_u16(s.server, srv) && ieq_u16(s.share, shr)) { s.state = st; return NERR_Success_; }
+                if (ieq_u16(s.server, srv) && ieq_u16(s.share, shr)) { s.state = st_val; return NERR_Success_; }
             return ERR_NOT_FOUND_;
         }
-        e->state = st;
+        e->state = st_val;
         return NERR_Success_;
     }
-    if (level == 102) {
-        if (!tt_mem_readable(buffer, sizeof(DFS_INFO_102_))) return ERROR_NOACCESS;
-        e->timeout = ((const DFS_INFO_102_ *)buffer)->Timeout;
-        return NERR_Success_;
-    }
-    return ERR_INVALID_LEVEL_;
+    e->timeout = timeout_val;
+    return NERR_Success_;
 }
 
 static WINAPI DWORD tt_NetDfsRemove(LPWSTR dfs_entry_path, LPWSTR server_name, LPWSTR share_name)

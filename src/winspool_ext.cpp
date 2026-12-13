@@ -70,14 +70,12 @@ static tt_wstr lower_w(const tt_wstr &s)
 }
 static bool non_empty_wstr(const WCHAR *s)
 {
-    NTSTATUS st = 0;
-    return s && tt_probe_read_range(s, sizeof(WCHAR), &st) && *s != 0;
+    return s && tt_mem_readable(s, sizeof(WCHAR)) && *s != 0;
 }
 static bool is_local_server(const WCHAR *name)
 {
     if (!name) return true;
-    NTSTATUS st = 0;
-    if (!tt_probe_read_range(name, sizeof(WCHAR), &st)) return false;
+    if (!tt_mem_readable(name, sizeof(WCHAR))) return false;
     if (!*name) return true;
     size_t n = 0;
     if (!tt_safe_wcsnlen(name, 260, &n) || n < 3) return false;

@@ -2067,12 +2067,12 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
     LONG st = lsa_check_policy_ext(pol, req);
     if (st) return st;
 
-    tt::ScopedLock lk(lsa_ext_lock);
     switch (info_class) {
     case 1: { /* PolicyAuditLogInformation */
         if (!tt_mem_readable(buf, sizeof(POLICY_AUDIT_LOG_INFO_))) return ST_INVALID_PARAMETER_;
         POLICY_AUDIT_LOG_INFO_ in{};
         memcpy(&in, buf, sizeof in);
+        tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_log_size = in.MaximumLogSize;
         g_lsa_policy.audit_retention = in.AuditRetentionPeriod;
         g_lsa_policy.audit_shut_down = in.AuditLogFullShutdownInProgress != FALSE;
@@ -2084,11 +2084,15 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
         POLICY_AUDIT_EVENTS_INFO_ in{};
         memcpy(&in, buf, sizeof in);
         if (in.MaximumAuditEventCount > 64) return ST_INVALID_PARAMETER_;
-        if (in.MaximumAuditEventCount > 0 &&
-            (!in.EventAuditingOptions || !tt_mem_readable(in.EventAuditingOptions, in.MaximumAuditEventCount * sizeof(DWORD))))
-            return ST_INVALID_PARAMETER_;
+        std::vector<DWORD> opts;
+        if (in.MaximumAuditEventCount > 0) {
+            if (!in.EventAuditingOptions || !tt_mem_readable(in.EventAuditingOptions, in.MaximumAuditEventCount * sizeof(DWORD)))
+                return ST_INVALID_PARAMETER_;
+            opts.assign(in.EventAuditingOptions, in.EventAuditingOptions + in.MaximumAuditEventCount);
+        }
+        tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_enabled = in.AuditingMode != FALSE;
-        g_lsa_policy.audit_options.assign(in.EventAuditingOptions, in.EventAuditingOptions + in.MaximumAuditEventCount);
+        g_lsa_policy.audit_options = std::move(opts);
         g_lsa_policy.mod_id++;
         return ST_SUCCESS_;
     }
@@ -2096,13 +2100,16 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
         if (!tt_mem_readable(buf, sizeof(POLICY_LSA_SERVER_ROLE_INFO_))) return ST_INVALID_PARAMETER_;
         POLICY_LSA_SERVER_ROLE_INFO_ in{};
         memcpy(&in, buf, sizeof in);
+        tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.server_role = in.LsaServerRole;
         g_lsa_policy.mod_id++;
         return ST_SUCCESS_;
     }
     case 10: { /* PolicyAuditFullSetInformation */
         if (!tt_mem_readable(buf, sizeof(BOOLEAN))) return ST_INVALID_PARAMETER_;
-        g_lsa_policy.audit_shut_down = (*(const BOOLEAN *)buf) != FALSE;
+        BOOLEAN shut = *(const BOOLEAN *)buf;
+        tt::ScopedLock lk(lsa_ext_lock);
+        g_lsa_policy.audit_shut_down = shut != FALSE;
         g_lsa_policy.mod_id++;
         return ST_SUCCESS_;
     }
@@ -3337,29 +3344,44 @@ static WINAPI BOOL tt_SaferIdentifyLevel(DWORD count, SAFER_CODE_PROPERTIES_ *pr
 
 static WINAPI BOOL tt_SaferSetLevelInformation(void *handle, DWORD info_class, void *buf, DWORD bufsz)
 {
+    bool buf_ok = buf && bufsz > 0 && tt_mem_readable(buf, bufsz);
+    std::u16string str_val;
+    sid_buf owner_sid{};
+    DWORD owner_len = 0;
+    bool owner_ok = false;
+    if (buf_ok) {
+        if ((info_class == 3 || info_class == 4) && bufsz <= 65536u) {
+            str_val.assign((const char16_t *)buf, bufsz / sizeof(WCHAR));
+        } else if (info_class == 10 && bufsz >= 8 && sid_valid(buf)) {
+            owner_len = sid_len(buf);
+            if (owner_len <= bufsz) {
+                memcpy(owner_sid.b, buf, owner_len);
+                owner_ok = true;
+            }
+        }
+    }
+
     tt::ScopedLock lk(safer_lock);
     safer_level_obj *obj = nullptr;
     for (auto *x : g_safer_levels) if (x == handle) { obj = x; break; }
     if (!obj) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    if (!buf || bufsz == 0 || !tt_mem_readable(buf, bufsz)) {
+    if (!buf_ok) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     if (info_class == 3 /* SaferObjectFriendlyName */) {
         if (bufsz > 65536u) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-        size_t chars = bufsz / sizeof(WCHAR);
-        obj->friendly_name.assign((const char16_t *)buf, chars);
+        obj->friendly_name = std::move(str_val);
         return TRUE;
     }
     if (info_class == 4 /* SaferObjectDescription */) {
         if (bufsz > 65536u) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-        size_t chars = bufsz / sizeof(WCHAR);
-        obj->description.assign((const char16_t *)buf, chars);
+        obj->description = std::move(str_val);
         return TRUE;
     }
     if (info_class == 10 /* SaferObjectDefaultOwner */) {
-        if (bufsz < 8 || !sid_valid(buf) || sid_len(buf) > bufsz) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
-        memcpy(obj->default_owner.b, buf, sid_len(buf));
+        if (!owner_ok) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
+        memcpy(obj->default_owner.b, owner_sid.b, owner_len);
         obj->has_default_owner = true;
         return TRUE;
     }

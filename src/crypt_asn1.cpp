@@ -3137,8 +3137,8 @@ static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, con
     size_t nlen = 0;
     if (!name || !tt_safe_strnlen(name, 1, 512, &nlen) || nlen == 0 || nlen >= 512) return fail(E_INVALIDARG_);
     if (n && (!entries || n > 4096 || !tt_mem_readable(entries, (size_t)n * sizeof(OID_FUNC_ENTRY_)))) return fail(E_INVALIDARG_);
-    oid_set *s = find_set(name, true);
-    tt::ScopedLock l(oid_lock);
+    std::vector<oid_func> staged;
+    staged.reserve(n);
     for (DWORD i = 0; i < n; i++) {
         oid_func f{};
         f.enc = enc; f.fn = entries[i].pvFuncAddr; f.id = 0; f.mod = mod;
@@ -3149,7 +3149,13 @@ static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, con
         } else {
             f.id = (uintptr_t)entries[i].pszOID;
         }
-        if (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) s->funcs.insert(s->funcs.begin(), f); else s->funcs.push_back(f);
+        staged.push_back(std::move(f));
+    }
+    oid_set *s = find_set(name, true);
+    tt::ScopedLock l(oid_lock);
+    for (auto &f : staged) {
+        if (flags & 1 /* CRYPT_INSTALL_OID_FUNC_BEFORE_FLAG */) s->funcs.insert(s->funcs.begin(), std::move(f));
+        else s->funcs.push_back(std::move(f));
     }
     return TRUE;
 }

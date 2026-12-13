@@ -2973,7 +2973,10 @@ static WINAPI BOOL tt_cGetTTFFromFOT(DWORD cwc, const WCHAR *pwszFOT, DWORD cwcT
 {
     (void)cwc; (void)pfl; (void)cjDesc; (void)pwszDesc;
     if (pbRemote && tt_mem_writable(pbRemote, sizeof(BOOL))) *pbRemote = FALSE;
-    if (!pwszFOT || !pwszTTF || cwcTTF == 0 || !tt_mem_writable(pwszTTF, (size_t)cwcTTF * sizeof(WCHAR))) {
+    size_t bytes = 0;
+    if (!pwszFOT || !pwszTTF || cwcTTF == 0 ||
+        !tt::checked_mul((size_t)cwcTTF, sizeof(WCHAR), &bytes) ||
+        !tt_mem_writable(pwszTTF, bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

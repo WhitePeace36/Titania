@@ -3721,11 +3721,22 @@ __thread DWORD tt_loader::load_flags;
 /* system: a path into the system directory; only where Titania keeps what Windows has there (TITANIA_DLL_PATH,
  * its own and Proton's DXVK etc., the prefix's system directory), never load_dir or the program's directories, and
  * whatever the LoadLibraryEx flags */
-bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool system)
+bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool system, bool skip_stub)
 {
     char fname[128];
     snprintf(fname, sizeof fname, "%s", name);
     if (!strchr(fname, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
+    auto real_hit = [&](bool found) {
+        if (!found || !skip_stub) return found;
+        if (in_system_dir(out)) return !tt_builtin_stub_file(out);
+        if (out[0] != '/') {
+            char *rp = realpath(out, NULL);
+            bool stub = rp && in_system_dir(rp) && tt_builtin_stub_file(rp);
+            free(rp);
+            if (stub) return false;
+        }
+        return true;
+    };
     DWORD lf = load_flags & 0x1f00;
     /* no LOAD_LIBRARY_SEARCH_* flags: SetDefaultDllDirectories' choice, for all three kinds of directory (Windows) */
     if (!lf && !(load_flags & 8)) lf = tt_default_dll_dirs() & 0x1e00;
@@ -3735,21 +3746,21 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
     bool app_dir = lf ? (lf & 0x200) : !(load_flags & 8), user_dirs = lf & 0x400,
          set_dir = !lf || user_dirs, sys_dirs = !lf || (lf & 0x800);
     if (system) app_dir = user_dirs = set_dir = false, sys_dirs = true;
-    if (!system && load_dir && file_exists_ci(load_dir, fname, out, outsz)) return true;
+    if (!system && load_dir && real_hit(file_exists_ci(load_dir, fname, out, outsz))) return true;
     if (tt_main_module && tt_main_module->unix_path && app_dir) {
         char dir[4096]; snprintf(dir, sizeof dir, "%s", tt_main_module->unix_path);
         char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
-        if (file_exists_ci(dir, fname, out, outsz)) return true;
+        if (real_hit(file_exists_ci(dir, fname, out, outsz))) return true;
     }
     if (user_dirs)
         for (int i = user_dll_newest(~0u); i >= 0; i = user_dll_newest(user_dll_seq[i]))
-            if (file_exists_ci(user_dll_dirs[i], fname, out, outsz)) return true;
-    if (set_dir && set_dll_dir && file_exists_ci(set_dll_dir, fname, out, outsz)) return true;
+            if (real_hit(file_exists_ci(user_dll_dirs[i], fname, out, outsz))) return true;
+    if (set_dir && set_dll_dir && real_hit(file_exists_ci(set_dll_dir, fname, out, outsz))) return true;
     if (!sys_dirs) return false;
     if (tt_dll_path) {
         char *copy = strdup(tt_dll_path), *save = NULL;
         for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
-            if (file_exists_ci(d, fname, out, outsz)) { free(copy); return true; }
+            if (real_hit(file_exists_ci(d, fname, out, outsz))) { free(copy); return true; }
         free(copy);
     }
     switch (tt_proton_search(fname, out, outsz)) {   /* DXVK, VKD3D-Proton, dxvk-nvapi, d7vk of an installed Proton */
@@ -3763,7 +3774,7 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
     char sys[4096]; prefix_sys_dir(sys, sizeof sys);
     char wine_hit[4096] = "";   /* the first Wine builtin file skipped: the last resort (wine_fallback_ok) */
     auto take = [&](bool found) {
-        if (!found) return false;
+        if (!real_hit(found)) return false;
         if (native_hit(fname, out)) return true;
         if (!*wine_hit) snprintf(wine_hit, sizeof wine_hit, "%s", out);
         return false;

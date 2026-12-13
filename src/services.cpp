@@ -2113,7 +2113,13 @@ void *svc_watch_thread(void *)
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) return nullptr;
         usleep(10000);
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) return nullptr;
-        std::vector<std::pair<tt_object *, std::pair<void (WINAPI *)(ULONG_PTR), ULONG_PTR>>> fire;
+        struct FiredWatch {
+            tt_object *th_obj;
+            SERVICE_NOTIFY_2W_ *notify;
+            DWORD status[9];
+            DWORD bit;
+        };
+        std::vector<FiredWatch> fire;
         {
             tt::ScopedLock lk(g_svc_lock);
             if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || g_svc_watches.empty()) {
@@ -2136,19 +2142,15 @@ void *svc_watch_thread(void *)
                 }
                 DWORD bit = svc_state_bit(v.st.state);
                 if (v.st.state != w.last_state && (w.mask & bit)) {
-                    if (!tt_mem_writable(w.notify, sizeof(*w.notify))) {
-                        tt_object_release(w.th_obj);
-                        g_svc_watches.erase(g_svc_watches.begin() + (long)i);
-                        continue;
-                    }
                     w.sh->last_notify_state = v.st.state;
-                    w.notify->dwNotificationStatus = 0;
-                    fill_status(v.st, w.notify->ServiceStatus);
-                    w.notify->ServiceStatus[7] = status_pid(v);
-                    w.notify->ServiceStatus[8] = 0;
-                    w.notify->dwNotificationTriggered = bit;
-                    w.notify->pszServiceNames = nullptr;
-                    fire.push_back({ w.th_obj, { (void (WINAPI *)(ULONG_PTR))(void *)w.notify->pfnNotifyCallback, (ULONG_PTR)w.notify } });
+                    FiredWatch fw{};
+                    fw.th_obj = w.th_obj;
+                    fw.notify = w.notify;
+                    fill_status(v.st, fw.status);
+                    fw.status[7] = status_pid(v);
+                    fw.status[8] = 0;
+                    fw.bit = bit;
+                    fire.push_back(fw);
                     g_svc_watches.erase(g_svc_watches.begin() + (long)i);
                 } else {
                     i++;
@@ -2157,9 +2159,17 @@ void *svc_watch_thread(void *)
         }
         for (auto &f : fire) {
             if (!__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) &&
-                f.first->u.thread.t && !f.first->u.thread.t->finished)
-                tt_queue_apc(f.first->u.thread.t, f.second.first, f.second.second);
-            tt_object_release(f.first);
+                f.th_obj->u.thread.t && !f.th_obj->u.thread.t->finished &&
+                tt_mem_writable(f.notify, sizeof(*f.notify))) {
+                f.notify->dwNotificationStatus = 0;
+                memcpy(f.notify->ServiceStatus, f.status, sizeof(f.status));
+                f.notify->dwNotificationTriggered = f.bit;
+                f.notify->pszServiceNames = nullptr;
+                tt_queue_apc(f.th_obj->u.thread.t,
+                             (void (WINAPI *)(ULONG_PTR))(void *)f.notify->pfnNotifyCallback,
+                             (ULONG_PTR)f.notify);
+            }
+            tt_object_release(f.th_obj);
         }
     }
 }

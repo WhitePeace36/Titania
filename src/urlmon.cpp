@@ -9106,7 +9106,9 @@ static WINAPI HRESULT tt_GetLabelsFromNamedHost(const WCHAR *host, DWORD host_le
 static WINAPI HRESULT tt_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_len, WCHAR *out, DWORD *out_len)
 {
     if (!out_len || !tt_mem_writable(out_len, sizeof *out_len)) return E_POINTER;
-    if (!in || (in_len && !tt_mem_readable(in, (size_t)in_len * sizeof(WCHAR)))) return E_INVALIDARG_;
+    if (!in) return E_INVALIDARG_;
+    if (in_len > (16u << 20)) return E_OUTOFMEMORY;
+    if (in_len && !tt_mem_readable(in, (size_t)in_len * sizeof(WCHAR))) return E_INVALIDARG_;
     std::u16string res;
     res.reserve(in_len);
     static const char hx[] = "0123456789ABCDEF";

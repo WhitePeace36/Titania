@@ -1318,50 +1318,47 @@ static WINAPI BOOL tt_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
     if (!k) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
 
-    tt::ScopedLock klk(k->mtx);
-    switch (dwParam) {
-    case KP_ALGID_:
-        return copy_out_param(pbData, pdwDataLen, &k->algid, sizeof(DWORD));
-    case KP_KEYLEN_:
-        return copy_out_param(pbData, pdwDataLen, &k->bitlen, sizeof(DWORD));
-    case KP_EFFECTIVE_KEYLEN_: {
-        DWORD v = k->eff_bitlen ? k->eff_bitlen : k->bitlen;
-        return copy_out_param(pbData, pdwDataLen, &v, sizeof(DWORD));
+    std::vector<BYTE> out;
+    {
+        tt::ScopedLock klk(k->mtx);
+        auto put_dw = [&](DWORD v) {
+            out.resize(sizeof(DWORD));
+            memcpy(out.data(), &v, sizeof(DWORD));
+        };
+        switch (dwParam) {
+        case KP_ALGID_:             put_dw(k->algid); break;
+        case KP_KEYLEN_:            put_dw(k->bitlen); break;
+        case KP_EFFECTIVE_KEYLEN_:  put_dw(k->eff_bitlen ? k->eff_bitlen : k->bitlen); break;
+        case KP_BLOCKLEN_:          put_dw(sym_block_bytes(k->algid) * 8u); break;
+        case KP_MODE_:              put_dw(k->mode); break;
+        case KP_PADDING_:           put_dw(k->padding); break;
+        case KP_PERMISSIONS_:       put_dw(k->permissions); break;
+        case KP_IV_: {
+            DWORD blk = sym_block_bytes(k->algid);
+            if (blk == 0) return fail(NTE_BAD_TYPE_);
+            out = k->iv.size() == blk ? k->iv : std::vector<BYTE>(blk, 0);
+            break;
+        }
+        case KP_P_:
+        case KP_Q_:
+        case KP_G_: {
+            if (!k->pkey) return fail(NTE_BAD_TYPE_);
+            const char *pname = (dwParam == KP_P_) ? OSSL_PKEY_PARAM_FFC_P :
+                                (dwParam == KP_Q_) ? OSSL_PKEY_PARAM_FFC_Q : OSSL_PKEY_PARAM_FFC_G;
+            BIGNUM *bn = nullptr;
+            if (EVP_PKEY_get_bn_param(k->pkey, pname, &bn) != 1 || !bn) return fail_ossl(NTE_BAD_TYPE_);
+            size_t sz = (dwParam == KP_Q_) ? 20u : (size_t)(k->bitlen / 8u);
+            out.assign(sz, 0);
+            bool ok = bn_to_le_padded(bn, out.data(), sz);
+            BN_free(bn);
+            if (!ok) return fail_ossl(NTE_FAIL_);
+            break;
+        }
+        default:
+            return fail(NTE_BAD_TYPE_);
+        }
     }
-    case KP_BLOCKLEN_: {
-        DWORD bl = sym_block_bytes(k->algid) * 8u;
-        return copy_out_param(pbData, pdwDataLen, &bl, sizeof(DWORD));
-    }
-    case KP_MODE_:
-        return copy_out_param(pbData, pdwDataLen, &k->mode, sizeof(DWORD));
-    case KP_PADDING_:
-        return copy_out_param(pbData, pdwDataLen, &k->padding, sizeof(DWORD));
-    case KP_PERMISSIONS_:
-        return copy_out_param(pbData, pdwDataLen, &k->permissions, sizeof(DWORD));
-    case KP_IV_: {
-        DWORD blk = sym_block_bytes(k->algid);
-        if (blk == 0) return fail(NTE_BAD_TYPE_);
-        std::vector<BYTE> iv = k->iv.size() == blk ? k->iv : std::vector<BYTE>(blk, 0);
-        return copy_out_param(pbData, pdwDataLen, iv.data(), blk);
-    }
-    case KP_P_:
-    case KP_Q_:
-    case KP_G_: {
-        if (!k->pkey) return fail(NTE_BAD_TYPE_);
-        const char *pname = (dwParam == KP_P_) ? OSSL_PKEY_PARAM_FFC_P :
-                            (dwParam == KP_Q_) ? OSSL_PKEY_PARAM_FFC_Q : OSSL_PKEY_PARAM_FFC_G;
-        BIGNUM *bn = nullptr;
-        if (EVP_PKEY_get_bn_param(k->pkey, pname, &bn) != 1 || !bn) return fail_ossl(NTE_BAD_TYPE_);
-        size_t sz = (dwParam == KP_Q_) ? 20u : (size_t)(k->bitlen / 8u);
-        std::vector<BYTE> buf(sz, 0);
-        bool ok = bn_to_le_padded(bn, buf.data(), sz);
-        BN_free(bn);
-        if (!ok) return fail_ossl(NTE_FAIL_);
-        return copy_out_param(pbData, pdwDataLen, buf.data(), (DWORD)buf.size());
-    }
-    default:
-        return fail(NTE_BAD_TYPE_);
-    }
+    return copy_out_param(pbData, pdwDataLen, out.data(), (DWORD)out.size());
 }
 
 static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwParam, const BYTE *pbData, DWORD dwFlags)
@@ -1373,13 +1370,19 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
     if (!k) return FALSE;
     if (!pbData) return fail(ERROR_INVALID_PARAMETER);
 
-    tt::ScopedLock klk(k->mtx);
     switch (dwParam) {
     case KP_IV_: {
-        DWORD blk = sym_block_bytes(k->algid);
+        DWORD blk = 0;
+        {
+            tt::ScopedLock klk(k->mtx);
+            blk = sym_block_bytes(k->algid);
+        }
         if (blk == 0) return fail(NTE_BAD_TYPE_);
         if (!tt_mem_readable(pbData, blk)) return fail(ERROR_INVALID_PARAMETER);
-        k->iv.assign(pbData, pbData + blk);
+        std::vector<BYTE> iv(pbData, pbData + blk);
+        tt::ScopedLock klk(k->mtx);
+        if (sym_block_bytes(k->algid) != blk) return fail(NTE_BAD_TYPE_);
+        k->iv = std::move(iv);
         k->enc_active = k->dec_active = false;
         k->enc_buffered = 0;
         return TRUE;
@@ -1390,6 +1393,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         memcpy(&m, pbData, sizeof(DWORD));
         if (m != CRYPT_MODE_CBC_ && m != CRYPT_MODE_ECB_ && m != CRYPT_MODE_CFB_)
             return fail(ERROR_INVALID_PARAMETER);
+        tt::ScopedLock klk(k->mtx);
         k->mode = m;
         k->enc_active = k->dec_active = false;
         k->enc_buffered = 0;
@@ -1397,19 +1401,28 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
     }
     case KP_PADDING_: {
         if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-        memcpy(&k->padding, pbData, sizeof(DWORD));
+        DWORD v = 0;
+        memcpy(&v, pbData, sizeof(DWORD));
+        tt::ScopedLock klk(k->mtx);
+        k->padding = v;
         k->enc_active = k->dec_active = false;
         k->enc_buffered = 0;
         return TRUE;
     }
     case KP_PERMISSIONS_: {
         if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-        memcpy(&k->permissions, pbData, sizeof(DWORD));
+        DWORD v = 0;
+        memcpy(&v, pbData, sizeof(DWORD));
+        tt::ScopedLock klk(k->mtx);
+        k->permissions = v;
         return TRUE;
     }
     case KP_EFFECTIVE_KEYLEN_: {
         if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-        memcpy(&k->eff_bitlen, pbData, sizeof(DWORD));
+        DWORD v = 0;
+        memcpy(&v, pbData, sizeof(DWORD));
+        tt::ScopedLock klk(k->mtx);
+        k->eff_bitlen = v;
         k->enc_active = k->dec_active = false;
         k->enc_buffered = 0;
         return TRUE;
@@ -1421,6 +1434,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         if (!is_sym_alg(new_alg)) return fail(NTE_BAD_ALGID_);
         DWORD def_bits = sym_default_bits(new_alg);
         DWORD need_bytes = sym_key_bytes(new_alg, def_bits);
+        tt::ScopedLock klk(k->mtx);
         if (need_bytes == 0 || k->raw_key.size() < need_bytes) return fail(NTE_BAD_LEN_);
         k->algid = new_alg;
         k->bitlen = def_bits;
@@ -1621,31 +1635,34 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     memcpy(&in_len, pdwDataLen, sizeof(DWORD));
     if (in_len > 0x3FFFFFFFu) return fail(NTE_BAD_LEN_);
 
-    /* Lock order: h->mtx (if present) before k->mtx */
-    if (h) pthread_mutex_lock(&h->mtx);
-    tt::ScopedLock klk(k->mtx);
-    struct HUnlock { DssHash *hp; ~HUnlock() { if (hp) pthread_mutex_unlock(&hp->mtx); } } hu{ h.get() };
-
-    if (!is_sym_alg(k->algid) || k->raw_key.empty()) return fail(NTE_BAD_KEY_);
-    DWORD blk = sym_block_bytes(k->algid);
-    size_t total_in = 0;
-    if (!tt::checked_add(k->enc_buffered, (size_t)in_len, &total_in)) return fail(NTE_BAD_LEN_);
-
-    size_t out_need_sz = (size_t)in_len;
-    if (blk > 0) {
-        if (Final) {
-            if (k->padding == 0) {
-                if ((total_in % blk) != 0) return fail(NTE_BAD_DATA_);
-                out_need_sz = total_in;
+    auto calc_need = [&]() -> DWORD {
+        if (!is_sym_alg(k->algid) || k->raw_key.empty()) { fail(NTE_BAD_KEY_); return 0xFFFFFFFFu; }
+        DWORD blk = sym_block_bytes(k->algid);
+        size_t total_in = 0;
+        if (!tt::checked_add(k->enc_buffered, (size_t)in_len, &total_in)) { fail(NTE_BAD_LEN_); return 0xFFFFFFFFu; }
+        size_t out_need_sz = (size_t)in_len;
+        if (blk > 0) {
+            if (Final) {
+                if (k->padding == 0) {
+                    if ((total_in % blk) != 0) { fail(NTE_BAD_DATA_); return 0xFFFFFFFFu; }
+                    out_need_sz = total_in;
+                } else {
+                    out_need_sz = ((total_in / blk) + 1u) * (size_t)blk;
+                }
             } else {
-                out_need_sz = ((total_in / blk) + 1u) * (size_t)blk;
+                out_need_sz = (total_in / blk) * (size_t)blk;
             }
-        } else {
-            out_need_sz = (total_in / blk) * (size_t)blk;
         }
+        if (out_need_sz > 0x7FFFFFFFu) { fail(NTE_BAD_LEN_); return 0xFFFFFFFFu; }
+        return (DWORD)out_need_sz;
+    };
+
+    DWORD out_need = 0;
+    {
+        tt::ScopedLock klk(k->mtx);
+        out_need = calc_need();
+        if (out_need == 0xFFFFFFFFu) return FALSE;
     }
-    if (out_need_sz > 0x7FFFFFFFu) return fail(NTE_BAD_LEN_);
-    DWORD out_need = (DWORD)out_need_sz;
 
     if (!pbData) {
         memcpy(pdwDataLen, &out_need, sizeof(DWORD));
@@ -1658,68 +1675,97 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
     if (in_len > 0 && !tt_mem_readable(pbData, in_len)) return fail(ERROR_INVALID_PARAMETER);
     if (out_need > 0 && !tt_mem_writable(pbData, out_need)) return fail(ERROR_INVALID_PARAMETER);
 
-    /* Optional hash before encryption (per CryptoAPI spec) */
-    if (h) {
-        if (h->finished) return fail(NTE_BAD_HASH_STATE_);
-        if (in_len > 0) {
-            if (h->is_hmac) h->hmac_buf.insert(h->hmac_buf.end(), pbData, pbData + in_len);
-            else if (EVP_DigestUpdate(h->md_ctx, pbData, in_len) != 1) return fail_ossl(NTE_FAIL_);
-        }
-    }
+    std::vector<BYTE> in_buf(in_len);
+    if (in_len > 0) memcpy(in_buf.data(), pbData, in_len);
+    struct WipeVec { std::vector<BYTE> &v; ~WipeVec() { if (!v.empty()) explicit_bzero(v.data(), v.size()); } } wipe_in{ in_buf };
 
-    if (!k->enc_active) {
-        if (k->enc_ctx) EVP_CIPHER_CTX_free(k->enc_ctx);
-        if (k->enc_cipher) EVP_CIPHER_free(k->enc_cipher);
-        k->enc_cipher = fetch_sym_cipher(k->algid, k->mode);
-        k->enc_ctx = EVP_CIPHER_CTX_new();
-        if (!k->enc_cipher || !k->enc_ctx) return fail_ossl(NTE_FAIL_);
-        if (EVP_EncryptInit_ex(k->enc_ctx, k->enc_cipher, nullptr, nullptr, nullptr) != 1)
-            return fail_ossl(NTE_FAIL_);
-        if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
-            int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
-            if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
-                EVP_CIPHER_CTX_set_key_length(k->enc_ctx, klen) != 1)
-                return fail_ossl(NTE_BAD_KEY_);
-            if (k->algid == CALG_RC2_) {
-                int eff = (int)(k->eff_bitlen ? k->eff_bitlen : k->bitlen);
-                if (EVP_CIPHER_CTX_ctrl(k->enc_ctx, EVP_CTRL_SET_RC2_KEY_BITS, eff, nullptr) != 1)
-                    return fail_ossl(NTE_BAD_KEY_);
-            }
+    std::vector<BYTE> out;
+    DWORD total = 0;
+    bool more_data = false;
+    {
+        /* Lock order: h->mtx (if present) before k->mtx */
+        if (h) pthread_mutex_lock(&h->mtx);
+        tt::ScopedLock klk(k->mtx);
+        struct HUnlock { DssHash *hp; ~HUnlock() { if (hp) pthread_mutex_unlock(&hp->mtx); } } hu{ h.get() };
+
+        out_need = calc_need();
+        if (out_need == 0xFFFFFFFFu) return FALSE;
+        if (dwBufLen < out_need) {
+            total = out_need;
+            more_data = true;
         } else {
-            int req_kl = EVP_CIPHER_get_key_length(k->enc_cipher);
-            if (req_kl <= 0 || k->raw_key.size() < (size_t)req_kl) return fail(NTE_BAD_KEY_);
-        }
-        if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
-        const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
-        if (EVP_EncryptInit_ex(k->enc_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
-            return fail_ossl(NTE_FAIL_);
-        if (blk) EVP_CIPHER_CTX_set_padding(k->enc_ctx, k->padding ? 1 : 0);
-        k->enc_active = true;
-        k->enc_buffered = 0;
-    }
+            DWORD blk = sym_block_bytes(k->algid);
+            size_t total_in = k->enc_buffered + (size_t)in_len;
 
-    size_t buf_sz = 0;
-    if (!tt::checked_add(out_need_sz, (size_t)blk + 16u, &buf_sz)) return fail(NTE_BAD_LEN_);
-    std::vector<BYTE> out(buf_sz, 0);
-    int len1 = 0, len2 = 0;
-    bool ok = true;
-    if (in_len > 0) ok = EVP_EncryptUpdate(k->enc_ctx, out.data(), &len1, pbData, (int)in_len) == 1;
-    if (ok && Final) {
-        ok = EVP_EncryptFinal_ex(k->enc_ctx, out.data() + len1, &len2) == 1;
-        k->enc_active = false;
-        k->enc_buffered = 0;
-    } else if (ok) {
-        k->enc_buffered = blk ? (total_in % blk) : 0;
+            /* Optional hash before encryption (per CryptoAPI spec) */
+            if (h) {
+                if (h->finished) return fail(NTE_BAD_HASH_STATE_);
+                if (in_len > 0) {
+                    if (h->is_hmac) h->hmac_buf.insert(h->hmac_buf.end(), in_buf.begin(), in_buf.end());
+                    else if (EVP_DigestUpdate(h->md_ctx, in_buf.data(), in_len) != 1) return fail_ossl(NTE_FAIL_);
+                }
+            }
+
+            if (!k->enc_active) {
+                if (k->enc_ctx) EVP_CIPHER_CTX_free(k->enc_ctx);
+                if (k->enc_cipher) EVP_CIPHER_free(k->enc_cipher);
+                k->enc_cipher = fetch_sym_cipher(k->algid, k->mode);
+                k->enc_ctx = EVP_CIPHER_CTX_new();
+                if (!k->enc_cipher || !k->enc_ctx) return fail_ossl(NTE_FAIL_);
+                if (EVP_EncryptInit_ex(k->enc_ctx, k->enc_cipher, nullptr, nullptr, nullptr) != 1)
+                    return fail_ossl(NTE_FAIL_);
+                if (k->algid == CALG_RC4_ || k->algid == CALG_RC2_) {
+                    int klen = (int)std::min<size_t>(k->raw_key.size(), (size_t)((k->bitlen + 7u) / 8u));
+                    if (klen <= 0 || (size_t)klen > k->raw_key.size() ||
+                        EVP_CIPHER_CTX_set_key_length(k->enc_ctx, klen) != 1)
+                        return fail_ossl(NTE_BAD_KEY_);
+                    if (k->algid == CALG_RC2_) {
+                        int eff = (int)(k->eff_bitlen ? k->eff_bitlen : k->bitlen);
+                        if (EVP_CIPHER_CTX_ctrl(k->enc_ctx, EVP_CTRL_SET_RC2_KEY_BITS, eff, nullptr) != 1)
+                            return fail_ossl(NTE_BAD_KEY_);
+                    }
+                } else {
+                    int req_kl = EVP_CIPHER_get_key_length(k->enc_cipher);
+                    if (req_kl <= 0 || k->raw_key.size() < (size_t)req_kl) return fail(NTE_BAD_KEY_);
+                }
+                if (blk && k->iv.size() < blk) k->iv.assign(blk, 0);
+                const BYTE *ivp = (blk && !k->iv.empty()) ? k->iv.data() : nullptr;
+                if (EVP_EncryptInit_ex(k->enc_ctx, nullptr, nullptr, k->raw_key.data(), ivp) != 1)
+                    return fail_ossl(NTE_FAIL_);
+                if (blk) EVP_CIPHER_CTX_set_padding(k->enc_ctx, k->padding ? 1 : 0);
+                k->enc_active = true;
+                k->enc_buffered = 0;
+            }
+
+            size_t buf_sz = 0;
+            if (!tt::checked_add((size_t)out_need, (size_t)blk + 16u, &buf_sz)) return fail(NTE_BAD_LEN_);
+            out.assign(buf_sz, 0);
+            int len1 = 0, len2 = 0;
+            bool ok = true;
+            if (in_len > 0) ok = EVP_EncryptUpdate(k->enc_ctx, out.data(), &len1, in_buf.data(), (int)in_len) == 1;
+            if (ok && Final) {
+                ok = EVP_EncryptFinal_ex(k->enc_ctx, out.data() + len1, &len2) == 1;
+                k->enc_active = false;
+                k->enc_buffered = 0;
+            } else if (ok) {
+                k->enc_buffered = blk ? (total_in % blk) : 0;
+            }
+            if (!ok) {
+                if (!out.empty()) explicit_bzero(out.data(), out.size());
+                return fail_ossl(NTE_FAIL_);
+            }
+            total = (DWORD)(len1 + len2);
+            if (total > dwBufLen) more_data = true;
+        }
     }
-    if (!ok) {
-        if (!out.empty()) explicit_bzero(out.data(), out.size());
-        return fail_ossl(NTE_FAIL_);
-    }
-    DWORD total = (DWORD)(len1 + len2);
-    if (total > dwBufLen) {
+    if (more_data) {
         if (!out.empty()) explicit_bzero(out.data(), out.size());
         memcpy(pdwDataLen, &total, sizeof(DWORD));
         return fail(ERR_MORE_DATA_);
+    }
+    if (total > 0 && !tt_mem_writable(pbData, total)) {
+        if (!out.empty()) explicit_bzero(out.data(), out.size());
+        return fail(ERROR_INVALID_PARAMETER);
     }
     if (total > 0) memcpy(pbData, out.data(), total);
     if (!out.empty()) explicit_bzero(out.data(), out.size());
@@ -1974,23 +2020,40 @@ static WINAPI BOOL tt_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
     if (!h) return FALSE;
     if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
 
-    tt::ScopedLock hlk(h->mtx);
     switch (dwParam) {
-    case HP_ALGID_:
-        return copy_out_param(pbData, pdwDataLen, &h->algid, sizeof(DWORD));
+    case HP_ALGID_: {
+        DWORD alg = 0;
+        { tt::ScopedLock hlk(h->mtx); alg = h->algid; }
+        return copy_out_param(pbData, pdwDataLen, &alg, sizeof(DWORD));
+    }
     case HP_HASHSIZE_: {
-        const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
-        DWORD sz = md ? (DWORD)EVP_MD_size(md) : 20u;
+        DWORD sz = 0;
+        {
+            tt::ScopedLock hlk(h->mtx);
+            const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
+            sz = md ? (DWORD)EVP_MD_size(md) : 20u;
+        }
         return copy_out_param(pbData, pdwDataLen, &sz, sizeof(DWORD));
     }
     case HP_HASHVAL_: {
-        const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
-        DWORD sz = h->finished ? (DWORD)h->digest.size() : (md ? (DWORD)EVP_MD_size(md) : 20u);
+        DWORD cap = 0;
+        memcpy(&cap, pdwDataLen, sizeof(DWORD));
+        DWORD sz = 0;
+        {
+            tt::ScopedLock hlk(h->mtx);
+            const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
+            sz = h->finished ? (DWORD)h->digest.size() : (md ? (DWORD)EVP_MD_size(md) : 20u);
+        }
         if (!pbData) { *pdwDataLen = sz; return TRUE; }
-        if (*pdwDataLen < sz) { *pdwDataLen = sz; return fail(ERR_MORE_DATA_); }
+        if (cap < sz) { *pdwDataLen = sz; return fail(ERR_MORE_DATA_); }
         if (!tt_mem_writable(pbData, sz)) return fail(ERROR_INVALID_PARAMETER);
-        if (!finalize_hash(*h)) return fail_ossl(NTE_BAD_HASH_);
-        return copy_out_param(pbData, pdwDataLen, h->digest.data(), (DWORD)h->digest.size());
+        std::vector<BYTE> dig;
+        {
+            tt::ScopedLock hlk(h->mtx);
+            if (!finalize_hash(*h)) return fail_ossl(NTE_BAD_HASH_);
+            dig = h->digest;
+        }
+        return copy_out_param(pbData, pdwDataLen, dig.data(), (DWORD)dig.size());
     }
     default:
         return fail(NTE_BAD_TYPE_);
@@ -2006,22 +2069,30 @@ static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
     if (!h) return FALSE;
     if (!pbData) return fail(ERROR_INVALID_PARAMETER);
 
-    tt::ScopedLock hlk(h->mtx);
     switch (dwParam) {
     case HP_HASHVAL_: {
-        const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
-        DWORD sz = md ? (DWORD)EVP_MD_size(md) : 20u;
+        DWORD sz = 0;
+        {
+            tt::ScopedLock hlk(h->mtx);
+            const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
+            sz = md ? (DWORD)EVP_MD_size(md) : 20u;
+        }
         if (!tt_mem_readable(pbData, sz)) return fail(ERROR_INVALID_PARAMETER);
-        h->digest.assign(pbData, pbData + sz);
+        std::vector<BYTE> dig(pbData, pbData + sz);
+        tt::ScopedLock hlk(h->mtx);
+        h->digest = std::move(dig);
         h->finished = true;
         return TRUE;
     }
     case HP_HMAC_INFO_: {
-        if (!h->is_hmac) return fail(NTE_BAD_TYPE_);
+        bool is_hmac = false;
+        { tt::ScopedLock hlk(h->mtx); is_hmac = h->is_hmac; }
+        if (!is_hmac) return fail(NTE_BAD_TYPE_);
         if (!tt_mem_readable(pbData, sizeof(HMAC_INFO_))) return fail(ERROR_INVALID_PARAMETER);
         HMAC_INFO_ hi{};
         memcpy(&hi, pbData, sizeof(hi));
         if (!get_evp_md(hi.HashAlgid)) return fail(NTE_BAD_ALGID_);
+        tt::ScopedLock hlk(h->mtx);
         h->hmac_algid = hi.HashAlgid;
         return TRUE;
     }

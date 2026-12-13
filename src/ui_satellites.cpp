@@ -625,11 +625,17 @@ static WINAPI int tt_MagGetWindowFilterList(HWND hwnd, DWORD *pdwFilterMode, int
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
-    tt::ScopedLock g(mag_mu);
-    auto it = mag_windows.find(hwnd);
-    DWORD mode = (it != mag_windows.end()) ? it->second.filter_mode : 0;
-    const auto *list = (it != mag_windows.end()) ? &it->second.filter_hwnds : nullptr;
-    int total = list ? (int)list->size() : 0;
+    DWORD mode = 0;
+    std::vector<HWND> list;
+    {
+        tt::ScopedLock g(mag_mu);
+        auto it = mag_windows.find(hwnd);
+        if (it != mag_windows.end()) {
+            mode = it->second.filter_mode;
+            list = it->second.filter_hwnds;
+        }
+    }
+    int total = (int)list.size();
     if (pdwFilterMode) *pdwFilterMode = mode;
     if (count == 0) return total;
     int n = count < total ? count : total;
@@ -638,7 +644,7 @@ static WINAPI int tt_MagGetWindowFilterList(HWND hwnd, DWORD *pdwFilterMode, int
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return -1;
         }
-        memcpy(pHWND, list->data(), (size_t)n * sizeof(HWND));
+        memcpy(pHWND, list.data(), (size_t)n * sizeof(HWND));
     }
     return n;
 }

@@ -698,8 +698,12 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
             *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
         return SEC_I_CONTINUE_NEEDED;
     }
-    tt::ScopedLock l(c->lock);
-    if (c->ntlm_server || c->ntlm_stage != 1) return SEC_E_INVALID_HANDLE;
+    uint32_t ntlm_flags = 0;
+    {
+        tt::ScopedLock l(c->lock);
+        if (c->ntlm_server || c->ntlm_stage != 1) return SEC_E_INVALID_HANDLE;
+        ntlm_flags = c->ntlm_flags;
+    }
     const uint8_t *tok = nullptr; size_t tlen = 0;
     SECURITY_STATUS st = ntlm_read_in_token(in, &tok, &tlen);
     if (st != SEC_E_OK) return st;
@@ -731,7 +735,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
     wr_le16(msg3 + 20, 16u); wr_le16(msg3 + 22, 16u); wr_le32(msg3 + 24, 72u); /* NtChallengeResponse */
     wr_le32(msg3 + 32, 88u); wr_le32(msg3 + 40, 88u); wr_le32(msg3 + 48, 88u); /* Domain/User/Workstation */
     wr_le16(msg3 + 52, 16u); wr_le16(msg3 + 54, 16u); wr_le32(msg3 + 56, 88u); /* EncryptedRandomSessionKey */
-    wr_le32(msg3 + 60, c->ntlm_flags | 0x02004000u);
+    wr_le32(msg3 + 60, ntlm_flags | 0x02004000u);
     uint8_t ver[8] = { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 };
     memcpy(msg3 + 64, ver, 8);
     memcpy(msg3 + 72, proof, 16);
@@ -740,10 +744,14 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
 
     st = ntlm_write_out_token(out, req, msg3, sizeof msg3);
     if (st != SEC_E_OK) { explicit_bzero(sess_key, sizeof sess_key); return st; }
-    memcpy(c->sign_key, sess_key, sizeof c->sign_key);
+    {
+        tt::ScopedLock l(c->lock);
+        if (c->ntlm_server || c->ntlm_stage != 1) { explicit_bzero(sess_key, sizeof sess_key); return SEC_E_INVALID_HANDLE; }
+        memcpy(c->sign_key, sess_key, sizeof c->sign_key);
+        c->ntlm_stage = 2;
+        c->done = true;
+    }
     explicit_bzero(sess_key, sizeof sess_key);
-    c->ntlm_stage = 2;
-    c->done = true;
     if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) {
         newctx->dwLower = (ULONG_PTR)c.get(); newctx->dwUpper = CTX_MAGIC;
     }
@@ -802,8 +810,12 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
         return SEC_I_CONTINUE_NEEDED;
     }
     if (!c->ntlm) return SEC_E_UNSUPPORTED_FUNCTION;
-    tt::ScopedLock l(c->lock);
-    if (!c->ntlm_server || c->ntlm_stage != 1) return SEC_E_INVALID_HANDLE;
+    uint8_t chal[8] = {};
+    {
+        tt::ScopedLock l(c->lock);
+        if (!c->ntlm_server || c->ntlm_stage != 1) return SEC_E_INVALID_HANDLE;
+        memcpy(chal, c->ntlm_challenge, sizeof chal);
+    }
     const uint8_t *tok = nullptr; size_t tlen = 0;
     SECURITY_STATUS st = ntlm_read_in_token(in, &tok, &tlen);
     if (st != SEC_E_OK) return st;
@@ -816,9 +828,9 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
     if (!ntlm_secret_ok) return SEC_E_INTERNAL_ERROR;
     uint8_t sess_key[32] = {}, expected[32] = {};
     if (!hmac_sha256_parts(ntlm_loopback_secret, sizeof ntlm_loopback_secret,
-                           { { "NTLM-KEY", 8 }, { c->ntlm_challenge, 8 }, { tok + sk_off, 16 } }, sess_key) ||
+                           { { "NTLM-KEY", 8 }, { chal, 8 }, { tok + sk_off, 16 } }, sess_key) ||
         !hmac_sha256_parts(sess_key, sizeof sess_key,
-                           { { "NTLM-L3", 7 }, { c->ntlm_challenge, 8 }, { tok + sk_off, 16 } }, expected)) {
+                           { { "NTLM-L3", 7 }, { chal, 8 }, { tok + sk_off, 16 } }, expected)) {
         explicit_bzero(sess_key, sizeof sess_key);
         explicit_bzero(expected, sizeof expected);
         return SEC_E_INTERNAL_ERROR;
@@ -826,10 +838,14 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
     int diff = CRYPTO_memcmp(expected, tok + nt_off, 16);
     explicit_bzero(expected, sizeof expected);
     if (diff != 0) { explicit_bzero(sess_key, sizeof sess_key); return SEC_E_LOGON_DENIED; }
-    memcpy(c->sign_key, sess_key, sizeof c->sign_key);
+    {
+        tt::ScopedLock l(c->lock);
+        if (!c->ntlm_server || c->ntlm_stage != 1) { explicit_bzero(sess_key, sizeof sess_key); return SEC_E_INVALID_HANDLE; }
+        memcpy(c->sign_key, sess_key, sizeof c->sign_key);
+        c->ntlm_stage = 2;
+        c->done = true;
+    }
     explicit_bzero(sess_key, sizeof sess_key);
-    c->ntlm_stage = 2;
-    c->done = true;
     if (out && tt_mem_readable(out, sizeof(SecBufferDesc)) && out->cBuffers <= 64 &&
         out->pBuffers && tt_mem_readable(out->pBuffers, (size_t)out->cBuffers * sizeof(SecBuffer))) {
         if (SecBuffer *tout = find(out, SECBUFFER_TOKEN)) {
@@ -1250,9 +1266,14 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     if (!buf) return SEC_E_INVALID_PARAMETER;
-    tt::ScopedLock l(c->lock);
-    if (c->ntlm) {
-        if (!c->done) return SEC_E_INVALID_HANDLE;
+    bool is_ntlm = false, is_done = false;
+    {
+        tt::ScopedLock l(c->lock);
+        is_ntlm = c->ntlm;
+        is_done = c->done;
+    }
+    if (is_ntlm) {
+        if (!is_done) return SEC_E_INVALID_HANDLE;
         if (attr == 0 /* SECPKG_ATTR_SIZES */) {
             if (!tt_mem_writable(buf, 16)) return SEC_E_INVALID_PARAMETER;
             ULONG s[4] = { 2888, SSPI_SIG_SIZE, 1, NTLM_TRAILER_SIZE };
@@ -1271,31 +1292,41 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
     }
     switch (attr) {
     case 4: {   /* SECPKG_ATTR_STREAM_SIZES */
-        if (!c->done) return SEC_E_INVALID_HANDLE;
         StreamSizes s = {};
-        record_overhead(c->ssl, &s.cbHeader, &s.cbTrailer);
+        {
+            tt::ScopedLock l(c->lock);
+            if (!c->done) return SEC_E_INVALID_HANDLE;
+            record_overhead(c->ssl, &s.cbHeader, &s.cbTrailer);
+        }
         s.cbMaximumMessage = 16384; s.cBuffers = 4; s.cbBlockSize = 1;
         memcpy(buf, &s, sizeof s);
         return SEC_E_OK;
     }
     case 0x5a: {   /* SECPKG_ATTR_CONNECTION_INFO */
-        if (!c->done) return SEC_E_INVALID_HANDLE;
         ConnectionInfo ci = {};
-        int v = SSL_version(c->ssl);
-        ci.dwProtocol = v == TLS1_3_VERSION ? SP_PROT_TLS1_3_CLIENT : v == TLS1_2_VERSION ? SP_PROT_TLS1_2_CLIENT : v == TLS1_1_VERSION ? SP_PROT_TLS1_1_CLIENT : SP_PROT_TLS1_0_CLIENT;
-        const SSL_CIPHER *cp = SSL_get_current_cipher(c->ssl);
-        int bits = cp ? SSL_CIPHER_get_bits(cp, nullptr) : 0;
-        const char *name = cp ? SSL_CIPHER_get_name(cp) : "";
-        ci.aiCipher = strstr(name, "CHACHA") ? 0 : bits == 256 ? 0x6610 /* CALG_AES_256 */ : 0x660e /* CALG_AES_128 */;
-        ci.dwCipherStrength = (DWORD)bits;
-        ci.aiHash = strstr(name, "SHA384") ? 0x800d : 0x800c; ci.dwHashStrength = strstr(name, "SHA384") ? 384 : 256;
-        ci.aiExch = strstr(name, "ECDHE") || v == TLS1_3_VERSION ? 0xae06 /* CALG_ECDH_EPHEM */ : strstr(name, "DHE") ? 0xaa02 : 0xa400;
-        ci.dwExchStrength = 256;
+        {
+            tt::ScopedLock l(c->lock);
+            if (!c->done) return SEC_E_INVALID_HANDLE;
+            int v = SSL_version(c->ssl);
+            ci.dwProtocol = v == TLS1_3_VERSION ? SP_PROT_TLS1_3_CLIENT : v == TLS1_2_VERSION ? SP_PROT_TLS1_2_CLIENT : v == TLS1_1_VERSION ? SP_PROT_TLS1_1_CLIENT : SP_PROT_TLS1_0_CLIENT;
+            const SSL_CIPHER *cp = SSL_get_current_cipher(c->ssl);
+            int bits = cp ? SSL_CIPHER_get_bits(cp, nullptr) : 0;
+            const char *name = cp ? SSL_CIPHER_get_name(cp) : "";
+            ci.aiCipher = strstr(name, "CHACHA") ? 0 : bits == 256 ? 0x6610 /* CALG_AES_256 */ : 0x660e /* CALG_AES_128 */;
+            ci.dwCipherStrength = (DWORD)bits;
+            ci.aiHash = strstr(name, "SHA384") ? 0x800d : 0x800c; ci.dwHashStrength = strstr(name, "SHA384") ? 384 : 256;
+            ci.aiExch = strstr(name, "ECDHE") || v == TLS1_3_VERSION ? 0xae06 /* CALG_ECDH_EPHEM */ : strstr(name, "DHE") ? 0xaa02 : 0xa400;
+            ci.dwExchStrength = 256;
+        }
         memcpy(buf, &ci, sizeof ci);
         return SEC_E_OK;
     }
     case 0x53: case 0x54: {   /* SECPKG_ATTR_REMOTE_CERT_CONTEXT, LOCAL_CERT_CONTEXT */
-        void *cert = (attr == 0x54) ? nullptr : remote_cert(c.get());
+        void *cert = nullptr;
+        if (attr != 0x54) {
+            tt::ScopedLock l(c->lock);
+            cert = remote_cert(c.get());
+        }
         memcpy(buf, &cert, sizeof cert);
         return cert ? SEC_E_OK : SEC_E_NO_CREDENTIALS;
     }

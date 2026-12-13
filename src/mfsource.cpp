@@ -1519,10 +1519,17 @@ public:
     HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
     {
         if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
-        tt::ScopedLock l(s->lock_);
-        if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
-        if (thin && tt_mem_writable(thin, sizeof(*thin))) *thin = s->thin_ ? TRUE : FALSE;
-        *rate = s->rate_;
+        bool write_thin = thin && tt_mem_writable(thin, sizeof(*thin));
+        bool t = false;
+        float r = 0.0f;
+        {
+            tt::ScopedLock l(s->lock_);
+            if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
+            t = s->thin_;
+            r = s->rate_;
+        }
+        if (write_thin) *thin = t ? TRUE : FALSE;
+        *rate = r;
         return S_OK;
     }
 };

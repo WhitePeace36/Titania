@@ -1282,9 +1282,16 @@ static WINAPI NTSTATUS tt_RtlRegisterFeatureConfigurationChangeNotification(void
     NTSTATUS pst = 0;
     if (!reg) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(reg, sizeof *reg, &pst)) return pst;
-    tt::ScopedLock l(g_feat_mu);
-    if (stamp && tt_probe_write_range(stamp, sizeof *stamp, &pst)) *stamp = g_feat_stamp;
-    *reg = (void *)((g_feat_sub_next += 4u) | 2u);
+    bool write_stamp = stamp && tt_probe_write_range(stamp, sizeof *stamp, &pst);
+    ULONG64 st_val = 0;
+    void *reg_val = nullptr;
+    {
+        tt::ScopedLock l(g_feat_mu);
+        st_val = g_feat_stamp;
+        reg_val = (void *)((g_feat_sub_next += 4u) | 2u);
+    }
+    if (write_stamp) *stamp = st_val;
+    *reg = reg_val;
     return ST_SUCCESS;
 }
 

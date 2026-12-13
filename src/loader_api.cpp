@@ -84,10 +84,10 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             tt::ScopedLock l(tt_loader_lock);   /* search_dll reads user_dll_dirs under tt_loader_lock */
             DWORD prev_flags = load_flags;
             load_flags = flags & 0x1f00u;
-            ok = search_dll(name, found, sizeof found, false);
+            ok = search_dll(name, found, sizeof found, false, false);
             if (!ok && !strchr(name, '.')) {
                 std::string with_ext = std::string(name) + ".dll";
-                ok = search_dll(with_ext.c_str(), found, sizeof found, false);
+                ok = search_dll(with_ext.c_str(), found, sizeof found, false, false);
             }
             load_flags = prev_flags;
         }

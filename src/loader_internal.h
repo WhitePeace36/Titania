@@ -145,7 +145,7 @@ void notify_dll(tt_module *m, ULONG reason);
 void protect_sections(tt_module *m);
 void release_module(tt_module *m);
 bool resolve_imports(tt_module *m, DWORD *err = nullptr);
-bool search_dll(const char *name, char *out, size_t outsz, bool system = false);
+bool search_dll(const char *name, char *out, size_t outsz, bool system = false, bool skip_stub = true);
 bool steam_redirect(tt_module *m, const char *path);
 bool tls_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *td);
 extern tt_module *tls_modules[64];

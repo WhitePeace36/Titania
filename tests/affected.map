@@ -1148,3 +1148,31 @@ src/ws2_32_ext.cpp        ^(sockets|sockasync|sockext|sockmsg|sockrobust|wave_86
 src/ws2_32_afd.cpp        ^(sockets|sockasync|sockext|sockmsg|sockrobust|afd|wave_879)\b
 src/uring.cpp             ^(iocp|files|pipe|wave_879)\b
 src/user32_rawinput.cpp   ^(rawinput|window|winhier|wave_879)\b
+# Wave 877 (whole-codebase systemic safety siblings + gdiplus order proton fix)
+tests/wave_877.c          ^wave_877\b
+src/rtl.cpp               ^(rtl|ntdll|wave_877)\b
+src/winspool_ext.cpp      ^(printing|wave_869|wave_877)\b
+src/gdi_font_emf_ext.cpp  ^(gdi_font_emf_558|wave_877)\b
+src/shlwapi_ext.cpp       ^(shlwapi|wave_868|wave_877)\b
+src/urlmon.cpp            ^(urlmon|wave_868|wave_877)\b
+src/ntdll_propset.cpp     ^(ntdll|p3_ntdll_452|wave_877)\b
+src/ntdll_proc_rtl.cpp    ^(ntdll|ntdll_wave1_530|wave_877)\b
+src/ntdll_rtl_str_ext.cpp ^(ntdll|ntdll_wave2_529|wave_877)\b
+src/session.cpp           ^(services|process|wave_877)\b
+src/services.cpp          ^(services|wave_877)\b
+src/advapi32_ext.cpp      ^(security|wave_865|wave_877)\b
+src/crypt_asn1.cpp        ^(crypt32|security|wave_868|wave_877)\b
+src/crypto.cpp            ^(bcrypt|crypt32|security|wave_874|wave_877)\b
+src/schannel.cpp          ^(schannel|wave_873|wave_877)\b
+src/dssenh.cpp            ^(dssenh|crypt32|security|wave_877)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_868|wave_877)\b
+src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|wave_877)\b
+src/gdi_ext.cpp           ^(gdi|printing|wave_877)\b
+src/ui_satellites.cpp     ^(user32_mag_desk_ime_562|wave_877)\b
+src/rpcrt4_ext.cpp        ^(rpcrt4|wave_869|wave_877)\b
+src/netapi32.cpp          ^(netapi32|wave_865|wave_877)\b
+src/netapi32_ext.cpp      ^(netapi32|wave_865|wave_877)\b
+src/mf_ext.cpp            ^(mfplat|mfsession|mfwriter|wave_874|wave_877)\b
+src/mf_ext_asf.cpp        ^(mfplat|mfsession|wave_877)\b
+src/mfsource.cpp          ^(mfplat|mfsession|wave_877)\b
+src/loader.cpp            ^(gdiplus order|unload|dllpath|wave_877)\b

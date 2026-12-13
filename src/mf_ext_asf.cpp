@@ -326,9 +326,12 @@ public:
     }
     HRESULT WINAPI GetPayloadExtension(WORD i, GUID *id, WORD *data_size, BYTE *info, DWORD *info_size) override
     {
-        tt::ScopedLock l(lock_);
-        if (i >= exts_.size()) return MF_E_INVALIDINDEX;
-        const PayloadExt &e = exts_[i];
+        PayloadExt e;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= exts_.size()) return MF_E_INVALIDINDEX;
+            e = exts_[i];
+        }
         if (id) *id = e.id;
         if (data_size) *data_size = e.data_size;
         if (!info_size) return S_OK;
@@ -462,9 +465,12 @@ public:
     HRESULT WINAPI GetStreamsForRecord(DWORD rec, WORD *nums, DWORD *n) override
     {
         if (!n) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (rec >= records_.size()) return MF_E_INVALIDINDEX;
-        const std::vector<WORD> &r = records_[rec];
+        std::vector<WORD> r;
+        {
+            tt::ScopedLock l(lock_);
+            if (rec >= records_.size()) return MF_E_INVALIDINDEX;
+            r = records_[rec];
+        }
         DWORD need = (DWORD)r.size();
         if (!nums || *n < need) { *n = need; return nums ? MF_E_BUFFERTOOSMALL : S_OK; }
         if (need && !tt_mem_writable(nums, need * sizeof(WORD))) return E_INVALIDARG;
@@ -1882,12 +1888,16 @@ public:
     HRESULT WINAPI GetSelectedStreams(WORD *nums, WORD *n) override
     {
         if (!n) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!init_) return MF_E_NOT_INITIALIZED;
-        WORD need = (WORD)selected_.size();
+        std::vector<WORD> sel;
+        {
+            tt::ScopedLock l(lock_);
+            if (!init_) return MF_E_NOT_INITIALIZED;
+            sel = selected_;
+        }
+        WORD need = (WORD)sel.size();
         if (!nums || *n < need) { *n = need; return nums ? MF_E_BUFFERTOOSMALL : S_OK; }
         if (need && !tt_mem_writable(nums, need * sizeof(WORD))) return E_INVALIDARG;
-        if (need) memcpy(nums, selected_.data(), need * sizeof(WORD));
+        if (need) memcpy(nums, sel.data(), need * sizeof(WORD));
         *n = need;
         return S_OK;
     }
@@ -2213,19 +2223,26 @@ public:
         HRESULT hr = check_id(id);
         if (hr < 0) return hr;
         if (!indexed) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!init_) return MF_E_NOT_INITIALIZED;
-        if (!known(id->wStreamNumber)) return MF_E_INVALIDSTREAMNUMBER;
-        Index *ix = find(id->wStreamNumber);
-        *indexed = ix && (!ix->entries.empty() || ix->generate);
+        ASF_INDEX_IDENTIFIER_ id_copy = *id;
+        BOOL is_indexed = FALSE;
+        uint64_t interval = 10000000;
+        {
+            tt::ScopedLock l(lock_);
+            if (!init_) return MF_E_NOT_INITIALIZED;
+            if (!known(id_copy.wStreamNumber)) return MF_E_INVALIDSTREAMNUMBER;
+            Index *ix = find(id_copy.wStreamNumber);
+            is_indexed = (ix && (!ix->entries.empty() || ix->generate)) ? TRUE : FALSE;
+            if (ix) interval = ix->interval;
+        }
+        *indexed = is_indexed;
         if (!cb) return S_OK;
         if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
         if (!desc || *cb < sizeof(ASF_INDEX_DESCRIPTOR_)) { DWORD had = *cb; *cb = sizeof(ASF_INDEX_DESCRIPTOR_); return desc || had ? MF_E_BUFFERTOOSMALL : S_OK; }
         if (!tt_mem_writable(desc, sizeof(ASF_INDEX_DESCRIPTOR_))) return E_INVALIDARG;
         ASF_INDEX_DESCRIPTOR_ d = {};
-        d.Identifier = *id;
+        d.Identifier = id_copy;
         d.cPerEntryBytes = 6;
-        d.dwInterval = (DWORD)((ix ? ix->interval : 10000000) / 10000);
+        d.dwInterval = (DWORD)(interval / 10000);
         memcpy(desc, &d, sizeof d);
         *cb = sizeof d;
         return S_OK;

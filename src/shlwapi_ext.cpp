@@ -23,7 +23,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
-#include <mutex>
+#include <pthread.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -176,7 +176,7 @@ bool reg_query_wstr(HKEY root, const WCHAR *subkey, const WCHAR *val_name, wstr 
 
 /* ------------------------------------------------------------------ MUI module loader */
 struct MlState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<uintptr_t, uint32_t> refs;
 };
 
@@ -189,14 +189,14 @@ MlState &ml_state()
 void ml_record_add(HMODULE m)
 {
     if (!m) return;
-    std::lock_guard<std::mutex> g(ml_state().mu);
+    tt::ScopedLock g(ml_state().mu);
     ml_state().refs[(uintptr_t)m]++;
 }
 
 void ml_record_dec(HMODULE m)
 {
     if (!m) return;
-    std::lock_guard<std::mutex> g(ml_state().mu);
+    tt::ScopedLock g(ml_state().mu);
     auto it = ml_state().refs.find((uintptr_t)m);
     if (it != ml_state().refs.end()) {
         if (it->second <= 1) ml_state().refs.erase(it);
@@ -283,14 +283,15 @@ const InverseCmapTables &inverse_cmap()
 
 /* ------------------------------------------------------------------ SHCreateStreamWrapper */
 struct WrapperStreamBuf {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<BYTE> data;
+    ~WrapperStreamBuf() { pthread_mutex_destroy(&mu); }
 };
 
 struct WrapperStream final : IStream_ {
     std::atomic<LONG> refs{1};
     std::shared_ptr<WrapperStreamBuf> shared;
-    std::mutex pos_mu;
+    pthread_mutex_t pos_mu = PTHREAD_MUTEX_INITIALIZER;
     uint64_t pos = 0;
 
     WrapperStream(const BYTE *init, DWORD len) : shared(std::make_shared<WrapperStreamBuf>())
@@ -299,6 +300,7 @@ struct WrapperStream final : IStream_ {
     }
     WrapperStream(std::shared_ptr<WrapperStreamBuf> buf, uint64_t start_pos)
         : shared(std::move(buf)), pos(start_pos) {}
+    ~WrapperStream() { pthread_mutex_destroy(&pos_mu); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -328,7 +330,7 @@ struct WrapperStream final : IStream_ {
             *pcbRead = 0;
         }
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        std::scoped_lock lk(pos_mu, shared->mu);
+        tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
         if (pos >= shared->data.size()) return cb ? S_FALSE : S_OK;
         uint64_t avail = shared->data.size() - pos;
         ULONG take = (ULONG)((uint64_t)cb < avail ? cb : avail);
@@ -345,7 +347,7 @@ struct WrapperStream final : IStream_ {
             *pcbWritten = 0;
         }
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        std::scoped_lock lk(pos_mu, shared->mu);
+        tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
         uint64_t end = 0;
         if (!tt::checked_add(pos, (uint64_t)cb, &end) || end > 0x10000000ULL /* 256 MiB cap */)
             return E_OUTOFMEMORY;
@@ -360,7 +362,7 @@ struct WrapperStream final : IStream_ {
     {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t)))
             return STG_E_INVALIDPOINTER_;
-        std::scoped_lock lk(pos_mu, shared->mu);
+        tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
         int64_t base = 0;
         if (dwOrigin == 0 /* STREAM_SEEK_SET */) base = 0;
         else if (dwOrigin == 1 /* STREAM_SEEK_CUR */) base = (int64_t)pos;
@@ -377,7 +379,7 @@ struct WrapperStream final : IStream_ {
     HRESULT WINAPI SetSize(uint64_t libNewSize) override
     {
         if (libNewSize > 0x10000000ULL) return E_OUTOFMEMORY;
-        std::lock_guard<std::mutex> g(shared->mu);
+        tt::ScopedLock g(shared->mu);
         shared->data.resize((size_t)libNewSize, 0);
         return S_OK;
     }
@@ -389,7 +391,7 @@ struct WrapperStream final : IStream_ {
         if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
         std::vector<BYTE> chunk;
         {
-            std::scoped_lock lk(pos_mu, shared->mu);
+            tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
             if (pos < shared->data.size()) {
                 uint64_t avail = shared->data.size() - pos;
                 uint64_t take = cb < avail ? cb : avail;
@@ -425,8 +427,12 @@ struct WrapperStream final : IStream_ {
         memset(pstatstg, 0, sizeof(STATSTG_));
         pstatstg->type = 2 /* STGTY_STREAM */;
         pstatstg->grfMode = STGM_READWRITE_;
-        std::lock_guard<std::mutex> g(shared->mu);
-        pstatstg->cbSize = (uint64_t)shared->data.size();
+        uint64_t sz = 0;
+        {
+            tt::ScopedLock g(shared->mu);
+            sz = (uint64_t)shared->data.size();
+        }
+        pstatstg->cbSize = sz;
         return S_OK;
     }
 
@@ -434,8 +440,12 @@ struct WrapperStream final : IStream_ {
     {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
         *ppstm = nullptr;
-        std::lock_guard<std::mutex> g(pos_mu);
-        *ppstm = new (std::nothrow) WrapperStream(shared, pos);
+        uint64_t cur = 0;
+        {
+            tt::ScopedLock g(pos_mu);
+            cur = pos;
+        }
+        *ppstm = new (std::nothrow) WrapperStream(shared, cur);
         return *ppstm ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -443,7 +453,7 @@ struct WrapperStream final : IStream_ {
 /* ------------------------------------------------------------------ PropertyBag (Memory & Registry) */
 struct PropertyBag final : IPropertyBag_ {
     std::atomic<LONG> refs{1};
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     HKEY reg_key = nullptr;
     DWORD mode = STGM_READWRITE_;
     std::map<wstr, VARIANT> mem;
@@ -453,6 +463,7 @@ struct PropertyBag final : IPropertyBag_ {
     {
         for (auto &kv : mem) tt_VariantClear(&kv.second);
         if (reg_key) ADV(RegCloseKey, LONG, HKEY)(reg_key);
+        pthread_mutex_destroy(&mu);
     }
 
     bool can_read() const { return (mode & 3u) != STGM_WRITE_; }
@@ -553,7 +564,7 @@ struct PropertyBag final : IPropertyBag_ {
         if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
         if (!can_read()) return E_ACCESSDENIED_;
         VARTYPE want = pVar->vt;
-        std::lock_guard<std::mutex> g(mu);
+        tt::ScopedLock g(mu);
         if (reg_key) {
             VARIANT res;
             memset(&res, 0, sizeof(res));
@@ -581,7 +592,7 @@ struct PropertyBag final : IPropertyBag_ {
         wstr name;
         if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
         if (!can_write()) return E_ACCESSDENIED_;
-        std::lock_guard<std::mutex> g(mu);
+        tt::ScopedLock g(mu);
         if (reg_key) {
             LONG rc = 0;
             if (pVar->vt == VT_EMPTY || pVar->vt == VT_NULL) {
@@ -803,7 +814,7 @@ static WINAPI BOOL tt_MLFreeLibrary(HMODULE mod)
 static WINAPI BOOL tt_MLIsMLHInstance(HMODULE mod)
 {
     if (!mod) return FALSE;
-    std::lock_guard<std::mutex> g(ml_state().mu);
+    tt::ScopedLock g(ml_state().mu);
     return ml_state().refs.find((uintptr_t)mod) != ml_state().refs.end() ? TRUE : FALSE;
 }
 
@@ -1431,7 +1442,7 @@ static WINAPI DWORD tt_GetPerfTime(void)
 namespace {
 struct StopWatchEntry { DWORD id, type, time, extra; };
 struct StopWatchState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     DWORD mode = 0;
     std::vector<StopWatchEntry> entries;
 };
@@ -1444,13 +1455,13 @@ StopWatchState &sw_state()
 
 static WINAPI DWORD tt_StopWatchMode(void)
 {
-    std::lock_guard<std::mutex> g(sw_state().mu);
+    tt::ScopedLock g(sw_state().mu);
     return sw_state().mode;
 }
 
 static WINAPI DWORD tt_StopWatchFlush(void)
 {
-    std::lock_guard<std::mutex> g(sw_state().mu);
+    tt::ScopedLock g(sw_state().mu);
     sw_state().entries.clear();
     return 0;
 }
@@ -1459,7 +1470,7 @@ static WINAPI DWORD tt_StopWatchA(DWORD id, const char *desc, DWORD type, DWORD 
 {
     if (desc) { size_t n = 0; (void)tt_safe_strnlen(desc, 1, 256, &n); }
     auto &st = sw_state();
-    std::lock_guard<std::mutex> g(st.mu);
+    tt::ScopedLock g(st.mu);
     if (st.mode && st.entries.size() < 1024)
         st.entries.push_back({ id, type, tt_GetPerfTime(), flags });
     return 0;
@@ -1469,7 +1480,7 @@ static WINAPI DWORD tt_StopWatchW(DWORD id, const WCHAR *desc, DWORD type, DWORD
 {
     if (desc) { size_t n = 0; (void)tt_safe_wcsnlen(desc, 256, &n); }
     auto &st = sw_state();
-    std::lock_guard<std::mutex> g(st.mu);
+    tt::ScopedLock g(st.mu);
     if (st.mode && st.entries.size() < 1024)
         st.entries.push_back({ id, type, tt_GetPerfTime(), flags });
     return 0;
@@ -1492,7 +1503,9 @@ static WINAPI WCHAR *tt_StrChrNIW(const WCHAR *pszStart, WCHAR wMatch, UINT cchM
 static WINAPI HRESULT tt_SHPackDispParamsV(DISPPARAMS *params, VARIANT *vars, UINT n, void *va)
 {
     if (!params || !tt_mem_writable(params, sizeof(DISPPARAMS))) return E_INVALIDARG;
-    if (n && (!vars || !va || !tt_mem_writable(vars, (size_t)n * sizeof(VARIANT)))) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (n && (!vars || !va || !tt::checked_mul((size_t)n, sizeof(VARIANT), &bytes) || !tt_mem_writable(vars, bytes)))
+        return E_INVALIDARG;
     params->cArgs = n;
     params->cNamedArgs = 0;
     params->rgdispidNamedArgs = nullptr;

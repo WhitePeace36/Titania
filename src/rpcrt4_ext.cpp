@@ -1795,9 +1795,14 @@ static WINAPI void tt_I_RpcDeleteMutex(void *m)
 }
 static WINAPI LONG tt_I_RpcConnectionInqSockBuffSize(ULONG *recv_sz, ULONG *send_sz)
 {
-    tt::ScopedLock l(g_rpc_ext_lock);
-    if (recv_sz && tt_mem_writable(recv_sz, sizeof(ULONG))) *recv_sz = g_sock_recv_buf;
-    if (send_sz && tt_mem_writable(send_sz, sizeof(ULONG))) *send_sz = g_sock_send_buf;
+    ULONG r = 0, s = 0;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        r = g_sock_recv_buf;
+        s = g_sock_send_buf;
+    }
+    if (recv_sz && tt_mem_writable(recv_sz, sizeof(ULONG))) *recv_sz = r;
+    if (send_sz && tt_mem_writable(send_sz, sizeof(ULONG))) *send_sz = s;
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcConnectionSetSockBuffSize(ULONG recv_sz, ULONG send_sz)

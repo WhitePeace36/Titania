@@ -2531,8 +2531,10 @@ class NetCredential final : public tt::Com<NetCredential, IMFNetCredential_> {
     HRESULT set(std::vector<BYTE> &field, bool &have, const BYTE *data, DWORD cb)
     {
         if (cb > MAX_CREDENTIAL_BYTES || (cb && (!data || !tt_mem_readable(data, cb)))) return E_INVALIDARG;
+        std::vector<BYTE> tmp;
+        if (cb) tmp.assign(data, data + cb);
         tt::ScopedLock l(lock_);
-        field.assign(data, data + cb);
+        field = std::move(tmp);
         have = true;
         return S_OK;
     }
@@ -2540,12 +2542,17 @@ class NetCredential final : public tt::Com<NetCredential, IMFNetCredential_> {
     {
         if (!cb) return E_POINTER;
         if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        DWORD need = (DWORD)field.size();
+        DWORD cap = *cb;
+        std::vector<BYTE> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap = field;
+        }
+        DWORD need = (DWORD)snap.size();
         if (!data) { *cb = need; return S_OK; }
-        if (*cb < need) { *cb = need; return E_NOT_SUFFICIENT_BUFFER; }
+        if (cap < need) { *cb = need; return E_NOT_SUFFICIENT_BUFFER; }
         if (need && !tt_mem_writable(data, need)) return E_INVALIDARG;
-        if (need) memcpy(data, field.data(), need);
+        if (need) memcpy(data, snap.data(), need);
         *cb = need;
         return S_OK;
     }
@@ -2708,11 +2715,15 @@ public:
     {
         if (!cch) return E_POINTER;
         if (!tt_mem_writable(cch, sizeof *cch)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        if (list_.empty()) return MF_E_INVALIDREQUEST;   /* FindFirstProxy first */
-        const std::u16string &p = list_[current_];
+        DWORD cap = *cch;
+        std::u16string p;
+        {
+            tt::ScopedLock l(lock_);
+            if (list_.empty()) return MF_E_INVALIDREQUEST;   /* FindFirstProxy first */
+            p = list_[current_];
+        }
         DWORD need = (DWORD)p.size() + 1;
-        if (!buf || *cch < need) { *cch = need; return E_NOT_SUFFICIENT_BUFFER; }
+        if (!buf || cap < need) { *cch = need; return E_NOT_SUFFICIENT_BUFFER; }
         if (!tt_mem_writable(buf, (size_t)need * sizeof(WCHAR))) return E_INVALIDARG;
         memcpy(buf, p.c_str(), (size_t)need * sizeof(WCHAR));
         *cch = need;
