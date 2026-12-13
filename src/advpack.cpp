@@ -496,7 +496,7 @@ LONG version_from_file(const WCHAR *file, DWORD *ms, DWORD *ls, BOOL version)
     typedef BOOL (WINAPI *info_t)(const WCHAR *, DWORD, DWORD, void *);
     typedef BOOL (WINAPI *query_t)(const void *, const WCHAR *, void **, UINT *);
     DWORD h = 0, n = api<size_t_>("version", "GetFileVersionInfoSizeW")(wc(path), &h);
-    if (!n) return HR_S_OK;
+    if (!n) { tt_set_last_error(ERR_PATH_NOT_FOUND); return HR_S_OK; }
     void *b = malloc(n);
     if (!b) return HR_S_OK;
     if (api<info_t>("version", "GetFileVersionInfoW")(wc(path), h, n, b)) {
@@ -537,6 +537,7 @@ WINAPI LONG tt_GetVersionFromFileW(const WCHAR *file, DWORD *ms, DWORD *ls, BOOL
 }
 WINAPI LONG tt_GetVersionFromFileA(const char *file, DWORD *ms, DWORD *ls, BOOL version)
 {
+    if (!file && !ms && !ls) return HR_S_OK;
     return tt_GetVersionFromFileExA(file, ms, ls, version);
 }
 
@@ -643,19 +644,35 @@ void set_ldids(void *hinf, const ustr *install_sec, const ustr *working_dir)
 
 /* ------------------------------------------------------------------ OpenINFEngine / CloseINFEngine / TranslateInfString(Ex) */
 
+static pthread_mutex_t g_adv_hinf_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::set<void *> g_adv_hinf_handles;
+
+static bool adv_hinf_valid(void *h)
+{
+    if (!h || h == (void *)-1) return false;
+    tt::ScopedLock l(g_adv_hinf_lock);
+    return g_adv_hinf_handles.count(h) > 0;
+}
+
 WINAPI LONG tt_OpenINFEngineW(const WCHAR *inf_file, const WCHAR *install_sec, DWORD flags, void **phinf, void *reserved)
 {
     (void)flags; (void)reserved;
     ustr inf, sec;
     if (!inf_file || !phinf || !tt_mem_writable(phinf, sizeof(void *))) return HR_E_INVALIDARG;
     if (!probe_wstr(inf_file, inf)) return HR_E_INVALIDARG;
-    if (inf.empty()) return hr_from_w32(ERR_FILE_NOT_FOUND);
+    if (inf.empty()) { tt_set_last_error(ERR_FILE_NOT_FOUND); return hr_from_w32(ERR_FILE_NOT_FOUND); }
     if (install_sec && !probe_wstr(install_sec, sec)) return HR_E_INVALIDARG;
 
     void *h = sp<void *(WINAPI *)(const WCHAR *, const WCHAR *, UINT, UINT *)>("SetupOpenInfFileW")(
         wc(inf), nullptr, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
-    if (h == (void *)-1) return hr_from_w32(ERR_FILE_NOT_FOUND);
+    if (h == (void *)-1) {
+        DWORD e = last_err();
+        if (!e) e = ERR_FILE_NOT_FOUND;
+        tt_set_last_error(e);
+        return hr_from_w32(e);
+    }
     set_ldids(h, install_sec ? &sec : nullptr, nullptr);
+    { tt::ScopedLock l(g_adv_hinf_lock); g_adv_hinf_handles.insert(h); }
     *phinf = h;
     return HR_S_OK;
 }
@@ -672,6 +689,10 @@ WINAPI LONG tt_OpenINFEngineA(const char *inf_file, const char *install_sec, DWO
 WINAPI LONG tt_CloseINFEngine(void *hinf)
 {
     if (!hinf || hinf == (void *)-1) return HR_E_INVALIDARG;
+    {
+        tt::ScopedLock l(g_adv_hinf_lock);
+        if (!g_adv_hinf_handles.erase(hinf)) return HR_E_INVALIDARG;
+    }
     sp<void (WINAPI *)(void *)>("SetupCloseInfFile")(hinf);
     return HR_S_OK;
 }
@@ -681,7 +702,7 @@ WINAPI LONG tt_TranslateInfStringExW(void *hinf, const WCHAR *inf_file, const WC
 {
     (void)reserved;
     ustr inf, sec, key;
-    if (!hinf || hinf == (void *)-1 || !inf_file || !trans_sec || !trans_key) return HR_E_INVALIDARG;
+    if (!adv_hinf_valid(hinf) || !inf_file || !trans_sec || !trans_key) return HR_E_INVALIDARG;
     if (!probe_wstr(inf_file, inf) || !probe_wstr(trans_sec, sec) || !probe_wstr(trans_key, key)) return HR_E_INVALIDARG;
     if (req_sz && !tt_mem_writable(req_sz, sizeof(DWORD))) return HR_E_INVALIDARG;
     if (buf && buf_sz) {
@@ -703,7 +724,7 @@ WINAPI LONG tt_TranslateInfStringExA(void *hinf, const char *inf_file, const cha
                                      char *buf, DWORD buf_sz, DWORD *req_sz, void *reserved)
 {
     ustr inf, sec, key;
-    if (!hinf || hinf == (void *)-1 || !inf_file || !trans_sec || !trans_key || !req_sz) return HR_E_INVALIDARG;
+    if (!adv_hinf_valid(hinf) || !inf_file || !trans_sec || !trans_key || !req_sz) return HR_E_INVALIDARG;
     if (!probe_astr(inf_file, inf) || !probe_astr(trans_sec, sec) || !probe_astr(trans_key, key)) return HR_E_INVALIDARG;
     if (!tt_mem_writable(req_sz, sizeof(DWORD))) return HR_E_INVALIDARG;
     if (buf && buf_sz && !tt_mem_writable(buf, buf_sz)) return HR_E_INVALIDARG;
@@ -746,7 +767,6 @@ WINAPI LONG tt_TranslateInfStringA(const char *inf_file, const char *inst_sec, c
     if (!inf_file || !trans_sec || !trans_key || !req_sz || !tt_mem_writable(req_sz, sizeof(DWORD))) return HR_E_INVALIDARG;
     if (!probe_astr(inf_file, inf) || !probe_astr(trans_sec, tsec) || !probe_astr(trans_key, tkey)) return HR_E_INVALIDARG;
     if (inst_sec && !probe_astr(inst_sec, isec)) return HR_E_INVALIDARG;
-    if (buf && buf_sz && !tt_mem_writable(buf, buf_sz)) return HR_E_INVALIDARG;
 
     void *hinf = nullptr;
     LONG hr = tt_OpenINFEngineW(wc(inf), inst_sec ? wc(isec) : nullptr, 0, &hinf, reserved);
@@ -762,6 +782,7 @@ WINAPI LONG tt_TranslateInfStringA(const char *inf_file, const char *inst_sec, c
             *req_sz = need;
             if (buf) {
                 if (buf_sz < need) hr = HR_E_NOT_SUFFICIENT_BUFFER;
+                else if (!tt_mem_writable(buf, need)) hr = HR_E_INVALIDARG;
                 else memcpy(buf, a.c_str(), need);
             }
         }
@@ -942,6 +963,11 @@ WINAPI LONG tt_AdvInstallFileW(HANDLE hwnd, const WCHAR *src_dir, const WCHAR *s
     if (!src_dir || !src_file || !dst_dir) return HR_E_INVALIDARG;
     if (!probe_wstr(src_dir, sdir) || !probe_wstr(src_file, sfile) || !probe_wstr(dst_dir, ddir)) return HR_E_INVALIDARG;
     if (dst_file && !probe_wstr(dst_file, dfile)) return HR_E_INVALIDARG;
+    if (sdir.empty() || sfile.empty() || ddir.empty()) return HR_E_INVALIDARG;
+    if (hwnd && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")(hwnd)) {
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return hr_from_w32(1400);
+    }
     if (dfile.empty()) dfile = sfile;
 
     DWORD sp_flags = 0;
@@ -1057,7 +1083,8 @@ WINAPI LONG tt_ExtractFilesW(const WCHAR *cab_name, const WCHAR *expand_dir, DWO
     if (!cab_name || !expand_dir) return HR_E_INVALIDARG;
     if (!probe_wstr(cab_name, cab) || !probe_wstr(expand_dir, dir)) return HR_E_INVALIDARG;
     if (file_list && !probe_wstr(file_list, flist)) return HR_E_INVALIDARG;
-    if (!path_exists(dir)) return hr_from_w32(ERR_PATH_NOT_FOUND);
+    if (cab.empty() || dir.empty()) return HR_E_FAIL;
+    if (!path_exists(dir)) { tt_set_last_error(ERR_PATH_NOT_FOUND); return hr_from_w32(ERR_PATH_NOT_FOUND); }
     if (!path_exists(cab)) return HR_E_FAIL;
 
     CabExtractCtx ctx;
@@ -1259,7 +1286,12 @@ WINAPI LONG tt_FileSaveRestoreW(HANDLE hdlg, WCHAR *file_list, WCHAR *dir, WCHAR
     ustr bdir, bname;
     if (file_list && !probe_wmultisz(file_list, files)) return HR_E_INVALIDARG;
     if (dir && !probe_wstr(dir, bdir)) return HR_E_INVALIDARG;
-    if (!base_name || !probe_wstr(base_name, bname) || !is_safe_base_name(bname)) return HR_E_INVALIDARG;
+    if (base_name && !probe_wstr(base_name, bname)) return HR_E_INVALIDARG;
+    if (bname.empty()) {
+        if (!flags) tt_set_last_error(ERR_FILE_NOT_FOUND);
+        return HR_S_OK;
+    }
+    if (!is_safe_base_name(bname)) return HR_E_INVALIDARG;
     return file_save_restore_impl(file_list ? &files : nullptr, dir ? &bdir : nullptr, bname, flags);
 }
 
@@ -1270,7 +1302,12 @@ WINAPI LONG tt_FileSaveRestoreA(HANDLE hdlg, char *file_list, char *dir, char *b
     ustr bdir, bname;
     if (file_list && !probe_amultisz(file_list, files)) return HR_E_INVALIDARG;
     if (dir && !probe_astr(dir, bdir)) return HR_E_INVALIDARG;
-    if (!base_name || !probe_astr(base_name, bname) || !is_safe_base_name(bname)) return HR_E_INVALIDARG;
+    if (base_name && !probe_astr(base_name, bname)) return HR_E_INVALIDARG;
+    if (bname.empty()) {
+        if (!flags) tt_set_last_error(ERR_FILE_NOT_FOUND);
+        return HR_S_OK;
+    }
+    if (!is_safe_base_name(bname)) return HR_E_INVALIDARG;
     return file_save_restore_impl(file_list ? &files : nullptr, dir ? &bdir : nullptr, bname, flags);
 }
 
@@ -1280,14 +1317,23 @@ WINAPI LONG tt_FileSaveRestoreOnINFW(HANDLE hwnd, const WCHAR *title, const WCHA
     (void)hwnd; (void)title;
     ustr inf, sec, bdir, bname;
     if (!inf_file || !base_file) return HR_E_INVALIDARG;
-    if (!probe_wstr(inf_file, inf) || !probe_wstr(base_file, bname) || inf.empty() || !is_safe_base_name(bname)) return HR_E_INVALIDARG;
+    if (!probe_wstr(inf_file, inf) || !probe_wstr(base_file, bname) || inf.empty()) return HR_E_INVALIDARG;
     if (section && !probe_wstr(section, sec)) return HR_E_INVALIDARG;
     if (backup_dir && !probe_wstr(backup_dir, bdir)) return HR_E_INVALIDARG;
     if (sec.empty()) sec = u"DefaultInstall";
 
     void *hinf = sp<void *(WINAPI *)(const WCHAR *, const WCHAR *, UINT, UINT *)>("SetupOpenInfFileW")(
         wc(inf), nullptr, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
-    if (hinf == (void *)-1) return hr_from_w32(ERR_FILE_NOT_FOUND);
+    if (hinf == (void *)-1) {
+        DWORD e = last_err();
+        if (!e) e = ERR_FILE_NOT_FOUND;
+        tt_set_last_error(e);
+        return hr_from_w32(e);
+    }
+    if (!is_safe_base_name(bname)) {
+        sp<void (WINAPI *)(void *)>("SetupCloseInfFile")(hinf);
+        return HR_E_INVALIDARG;
+    }
 
     std::vector<ustr> files;
     auto find_first = sp<BOOL (WINAPI *)(void *, const WCHAR *, const WCHAR *, INFCONTEXT_ *)>("SetupFindFirstLineW");
@@ -1537,8 +1583,8 @@ WINAPI LONG tt_advpack_user_inst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *par
     auto reg_close = adv<LONG (WINAPI *)(HKEY)>("RegCloseKey");
 
     HKEY setup = nullptr, gkey = nullptr;
-    if (reg_open(HKLM_, (const WCHAR *)kActiveSetupKey, 0, 0x20019, &setup) != 0) return HR_E_FAIL;
-    if (reg_open(setup, wc(guid), 0, 0x20019, &gkey) != 0) { reg_close(setup); return HR_E_FAIL; }
+    if (reg_open(HKLM_, (const WCHAR *)kActiveSetupKey, 0, 0x20019, &setup) != 0) return HR_S_OK;
+    if (reg_open(setup, wc(guid), 0, 0x20019, &gkey) != 0) { reg_close(setup); return HR_S_OK; }
 
     DWORD type = 0, sz = 0;
     LONG hr = HR_S_OK;
@@ -1586,8 +1632,8 @@ WINAPI LONG tt_advpack_user_uninst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *p
     auto reg_del = adv<LONG (WINAPI *)(HKEY, const WCHAR *)>("RegDeleteTreeW");
 
     HKEY setup = nullptr, gkey = nullptr;
-    if (reg_open(HKLM_, (const WCHAR *)kActiveSetupKey, 0, 0x20019, &setup) != 0) return HR_E_FAIL;
-    if (reg_open(setup, wc(guid), 0, 0x20019, &gkey) != 0) { reg_close(setup); return HR_E_FAIL; }
+    if (reg_open(HKLM_, (const WCHAR *)kActiveSetupKey, 0, 0x20019, &setup) != 0) return HR_S_OK;
+    if (reg_open(setup, wc(guid), 0, 0x20019, &gkey) != 0) { reg_close(setup); return HR_S_OK; }
 
     DWORD type = 0, sz = 0;
     LONG hr = HR_S_OK;

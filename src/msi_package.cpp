@@ -3808,8 +3808,8 @@ static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
 }
 static WINAPI UINT tt_MsiOpenPackageW(const WCHAR *path, DWORD *ph) { if (!path) return ERROR_INVALID_PARAMETER; return open_package(wz(path), ph, false); }
 static WINAPI UINT tt_MsiOpenPackageA(const char *path, DWORD *ph) { if (!path) return ERROR_INVALID_PARAMETER; return open_package(ansi_to_u16(path), ph, false); }
-static WINAPI UINT tt_MsiOpenPackageExW(const WCHAR *path, DWORD opts, DWORD *ph) { if (!path) return ERROR_INVALID_PARAMETER; return open_package(wz(path), ph, opts & 1); }
-static WINAPI UINT tt_MsiOpenPackageExA(const char *path, DWORD opts, DWORD *ph) { if (!path) return ERROR_INVALID_PARAMETER; return open_package(ansi_to_u16(path), ph, opts & 1); }
+static WINAPI UINT tt_MsiOpenPackageExW(const WCHAR *path, DWORD opts, DWORD *ph) { if (!path || (opts & ~1u)) return ERROR_INVALID_PARAMETER; return open_package(wz(path), ph, opts & 1); }
+static WINAPI UINT tt_MsiOpenPackageExA(const char *path, DWORD opts, DWORD *ph) { if (!path || (opts & ~1u)) return ERROR_INVALID_PARAMETER; return open_package(ansi_to_u16(path), ph, opts & 1); }
 static WINAPI DWORD tt_MsiGetActiveDatabase(DWORD h)
 {
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_active_db(rh);
@@ -3846,16 +3846,29 @@ static WINAPI UINT tt_MsiGetPropertyA(DWORD h, const char *name, char *buf, DWOR
 }
 static UINT set_property(DWORD h, const ustr &name, const ustr &v)
 {
-    if (name.empty()) return ERROR_INVALID_PARAMETER;
-    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_set_property(rh, name, v);
+    if (DWORD rh = remote_of(h, O_PACKAGE)) {
+        if (name.empty()) return ERROR_INVALID_PARAMETER;
+        return r_set_property(rh, name, v);
+    }
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
+    if (name.empty()) return ERROR_INVALID_PARAMETER;
     if (p->in_deferred) return E_FUNCTION_FAILED;
     p->set_prop(name, v);
     return ERROR_SUCCESS;
 }
-static WINAPI UINT tt_MsiSetPropertyW(DWORD h, const WCHAR *name, const WCHAR *v) { if (!name) return ERROR_INVALID_PARAMETER; return set_property(h, wz(name), wz(v)); }
-static WINAPI UINT tt_MsiSetPropertyA(DWORD h, const char *name, const char *v) { if (!name) return ERROR_INVALID_PARAMETER; return set_property(h, ansi_to_u16(name), ansi_to_u16(v)); }
+static WINAPI UINT tt_MsiSetPropertyW(DWORD h, const WCHAR *name, const WCHAR *v)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    return set_property(h, wz(name), wz(v));
+}
+static WINAPI UINT tt_MsiSetPropertyA(DWORD h, const char *name, const char *v)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    return set_property(h, ansi_to_u16(name), ansi_to_u16(v));
+}
 
 static int evaluate(DWORD h, const ustr &c)
 {
@@ -3864,29 +3877,50 @@ static int evaluate(DWORD h, const ustr &c)
     if (!p) return 3;   /* MSICONDITION_ERROR */
     return p->eval_condition(c);
 }
-static WINAPI int tt_MsiEvaluateConditionW(DWORD h, const WCHAR *c) { return c ? evaluate(h, wz(c)) : 2; }
-static WINAPI int tt_MsiEvaluateConditionA(DWORD h, const char *c) { return c ? evaluate(h, ansi_to_u16(c)) : 2; }
+static WINAPI int tt_MsiEvaluateConditionW(DWORD h, const WCHAR *c)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return 3;
+    return c ? evaluate(h, wz(c)) : 2;
+}
+static WINAPI int tt_MsiEvaluateConditionA(DWORD h, const char *c)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return 3;
+    return c ? evaluate(h, ansi_to_u16(c)) : 2;
+}
 
 static UINT do_action(DWORD h, const ustr &a)
 {
-    if (a.empty()) return ERROR_INVALID_PARAMETER;
-    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_do_action(rh, a);
+    if (DWORD rh = remote_of(h, O_PACKAGE)) {
+        if (a.empty()) return ERROR_INVALID_PARAMETER;
+        return r_do_action(rh, a);
+    }
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
+    if (a.empty()) return ERROR_INVALID_PARAMETER;
     if (a == u"INSTALL") return p->sequence(u"InstallExecuteSequence");
     return p->do_action(a);
 }
-static WINAPI UINT tt_MsiDoActionW(DWORD h, const WCHAR *a) { if (!a) return ERROR_INVALID_PARAMETER; return do_action(h, wz(a)); }
-static WINAPI UINT tt_MsiDoActionA(DWORD h, const char *a) { if (!a) return ERROR_INVALID_PARAMETER; return do_action(h, ansi_to_u16(a)); }
+static WINAPI UINT tt_MsiDoActionW(DWORD h, const WCHAR *a)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!a) return ERROR_INVALID_PARAMETER;
+    return do_action(h, wz(a));
+}
+static WINAPI UINT tt_MsiDoActionA(DWORD h, const char *a)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!a) return ERROR_INVALID_PARAMETER;
+    return do_action(h, ansi_to_u16(a));
+}
 static WINAPI UINT tt_MsiSequenceW(DWORD h, const WCHAR *t, int mode)
 {
-    if (!t) return ERROR_INVALID_PARAMETER;
+    if (!t || !*t || mode != 0) return ERROR_INVALID_PARAMETER;
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_sequence(rh, wz(t), mode);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     return p->sequence(wz(t));
 }
-static WINAPI UINT tt_MsiSequenceA(DWORD h, const char *t, int mode) { if (!t) return ERROR_INVALID_PARAMETER; ustr w = ansi_to_u16(t); return tt_MsiSequenceW(h, wc(w), mode); }
+static WINAPI UINT tt_MsiSequenceA(DWORD h, const char *t, int mode) { if (!t || !*t || mode != 0) return ERROR_INVALID_PARAMETER; ustr w = ansi_to_u16(t); return tt_MsiSequenceW(h, wc(w), mode); }
 
 static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
 {
@@ -3933,10 +3967,13 @@ static WINAPI UINT tt_MsiGetSourcePathA(DWORD h, const char *d, char *buf, DWORD
 }
 static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
 {
-    if (dir.empty() || path.empty()) return ERROR_INVALID_PARAMETER;
-    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_set_target(rh, dir, path);
+    if (DWORD rh = remote_of(h, O_PACKAGE)) {
+        if (dir.empty() || path.empty()) return ERROR_INVALID_PARAMETER;
+        return r_set_target(rh, dir, path);
+    }
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
+    if (dir.empty() || path.empty()) return ERROR_INVALID_PARAMETER;
     if (!p->dirs.count(dir)) return E_DIRECTORY;
     tt::ScopedLock l(p->lock);
     p->props[dir] = with_bs(full_path(path));
@@ -3953,8 +3990,18 @@ static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
     }
     return ERROR_SUCCESS;
 }
-static WINAPI UINT tt_MsiSetTargetPathW(DWORD h, const WCHAR *d, const WCHAR *path) { if (!d || !path) return ERROR_INVALID_PARAMETER; return set_target(h, wz(d), wz(path)); }
-static WINAPI UINT tt_MsiSetTargetPathA(DWORD h, const char *d, const char *path) { if (!d || !path) return ERROR_INVALID_PARAMETER; return set_target(h, ansi_to_u16(d), ansi_to_u16(path)); }
+static WINAPI UINT tt_MsiSetTargetPathW(DWORD h, const WCHAR *d, const WCHAR *path)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!d || !path) return ERROR_INVALID_PARAMETER;
+    return set_target(h, wz(d), wz(path));
+}
+static WINAPI UINT tt_MsiSetTargetPathA(DWORD h, const char *d, const char *path)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!d || !path) return ERROR_INVALID_PARAMETER;
+    return set_target(h, ansi_to_u16(d), ansi_to_u16(path));
+}
 
 static UINT comp_state(DWORD h, const ustr &c, int *inst, int *act, bool feature)
 {
@@ -3975,16 +4022,42 @@ static UINT comp_state(DWORD h, const ustr &c, int *inst, int *act, bool feature
     }
     return ERROR_SUCCESS;
 }
-static WINAPI UINT tt_MsiGetComponentStateW(DWORD h, const WCHAR *c, int *i, int *a) { if (!c) return ERROR_INVALID_PARAMETER; return comp_state(h, wz(c), i, a, false); }
-static WINAPI UINT tt_MsiGetComponentStateA(DWORD h, const char *c, int *i, int *a) { if (!c) return ERROR_INVALID_PARAMETER; return comp_state(h, ansi_to_u16(c), i, a, false); }
-static WINAPI UINT tt_MsiGetFeatureStateW(DWORD h, const WCHAR *c, int *i, int *a) { if (!c) return ERROR_INVALID_PARAMETER; return comp_state(h, wz(c), i, a, true); }
-static WINAPI UINT tt_MsiGetFeatureStateA(DWORD h, const char *c, int *i, int *a) { if (!c) return ERROR_INVALID_PARAMETER; return comp_state(h, ansi_to_u16(c), i, a, true); }
+static WINAPI UINT tt_MsiGetComponentStateW(DWORD h, const WCHAR *c, int *i, int *a)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!c) return ERROR_INVALID_PARAMETER;
+    return comp_state(h, wz(c), i, a, false);
+}
+static WINAPI UINT tt_MsiGetComponentStateA(DWORD h, const char *c, int *i, int *a)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!c) return ERROR_INVALID_PARAMETER;
+    return comp_state(h, ansi_to_u16(c), i, a, false);
+}
+static WINAPI UINT tt_MsiGetFeatureStateW(DWORD h, const WCHAR *c, int *i, int *a)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!c) return ERROR_INVALID_PARAMETER;
+    return comp_state(h, wz(c), i, a, true);
+}
+static WINAPI UINT tt_MsiGetFeatureStateA(DWORD h, const char *c, int *i, int *a)
+{
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
+    if (!c) return ERROR_INVALID_PARAMETER;
+    return comp_state(h, ansi_to_u16(c), i, a, true);
+}
 static UINT set_state(DWORD h, const ustr &c, int state, bool feature)
 {
+    if (feature) {
+        if (state != IS_LOCAL && state != IS_ABSENT && state != IS_SOURCE && state != IS_ADVERTISED && state != IS_UNKNOWN && state != IS_DEFAULT)
+            return ERROR_INVALID_PARAMETER;
+    } else {
+        if (state != IS_LOCAL && state != IS_ABSENT && state != IS_SOURCE && state != IS_UNKNOWN && state != IS_DEFAULT)
+            return ERROR_INVALID_PARAMETER;
+    }
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_set_state(rh, c, state, feature);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (state != IS_LOCAL && state != IS_ABSENT && state != IS_SOURCE && state != IS_ADVERTISED && state != IS_UNKNOWN && state != IS_DEFAULT) return ERROR_INVALID_PARAMETER;
     if (state == IS_DEFAULT) state = IS_LOCAL;
     tt::ScopedLock l(p->lock);
     if (feature) {
@@ -4006,9 +4079,9 @@ static WINAPI UINT tt_MsiSetFeatureStateW(DWORD h, const WCHAR *c, int s) { if (
 static WINAPI UINT tt_MsiSetFeatureStateA(DWORD h, const char *c, int s) { if (!c) return ERROR_INVALID_PARAMETER; return set_state(h, ansi_to_u16(c), s, true); }
 static UINT set_feature_attributes_impl(DWORD h, const ustr &feat, DWORD attrs)
 {
-    if (feat.empty()) return E_UNKNOWN_FEATURE;
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
+    if (feat.empty()) return E_UNKNOWN_FEATURE;
     tt::ScopedLock l(p->lock);
     if (p->prop(u"CostingComplete") == u"1")
         return E_FUNCTION_FAILED;
@@ -4026,6 +4099,7 @@ static UINT set_feature_attributes_impl(DWORD h, const ustr &feat, DWORD attrs)
 }
 static WINAPI UINT tt_MsiSetFeatureAttributesW(DWORD h, const WCHAR *feat, DWORD attrs)
 {
+    if (!pkg(h)) return ERROR_INVALID_HANDLE;
     ustr fw;
     if (!feat) return E_UNKNOWN_FEATURE;
     if (!probe_wstr(feat, fw)) return ERROR_INVALID_PARAMETER;
@@ -4033,6 +4107,7 @@ static WINAPI UINT tt_MsiSetFeatureAttributesW(DWORD h, const WCHAR *feat, DWORD
 }
 static WINAPI UINT tt_MsiSetFeatureAttributesA(DWORD h, const char *feat, DWORD attrs)
 {
+    if (!pkg(h)) return ERROR_INVALID_HANDLE;
     std::string fa;
     if (!feat) return E_UNKNOWN_FEATURE;
     if (!probe_astr(feat, fa)) return ERROR_INVALID_PARAMETER;
@@ -4078,7 +4153,7 @@ static WINAPI WORD tt_MsiGetLanguage(DWORD h)
 {
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_language(rh);
     Ptr<Package> p = pkg(h);
-    if (!p) return 0;
+    if (!p) return ERROR_INVALID_HANDLE;
     int v = 0;
     stoi_strict(p->prop(u"ProductLanguage"), v);
     return (WORD)v;
@@ -4109,6 +4184,7 @@ static int comp_cost_sectors(const Package *p, const ustr &comp)
 }
 static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int state, int *cost)
 {
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
     ustr fw;
     if (!probe_wstr(f, fw) || !cost || !tt_mem_writable(cost, sizeof(int))) return ERROR_INVALID_PARAMETER;
     if (state < IS_UNKNOWN || state > IS_DEFAULT) return ERROR_INVALID_PARAMETER;
@@ -4148,6 +4224,7 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
 }
 static WINAPI UINT tt_MsiGetFeatureCostA(DWORD h, const char *f, int tree, int state, int *cost)
 {
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
     std::string fa;
     if (!probe_astr(f, fa) || !cost || !tt_mem_writable(cost, sizeof(int))) return ERROR_INVALID_PARAMETER;
     ustr w = ansi_to_u16(fa.c_str());
@@ -4155,9 +4232,9 @@ static WINAPI UINT tt_MsiGetFeatureCostA(DWORD h, const char *f, int tree, int s
 }
 static UINT enum_comp_costs(DWORD h, const ustr *comp, DWORD idx, int state, ustr &drive_out, int *cost, int *temp)
 {
-    if (state < IS_UNKNOWN || state > IS_DEFAULT) return ERROR_INVALID_PARAMETER;
     Ptr<Package> p = pkg(h);
     if (!p && !remote_of(h, O_PACKAGE)) return ERROR_INVALID_HANDLE;
+    if (state < IS_UNKNOWN || state > IS_DEFAULT) return ERROR_INVALID_PARAMETER;
     if (p && !p->cost_initialized) return E_INVALID_HANDLE_STATE;
     if (p && (!p->costed || !p->install_validated)) return E_FUNCTION_NOT_CALLED;
     if (p && comp && !comp->empty()) {
@@ -4203,14 +4280,15 @@ static WINAPI UINT tt_MsiEnumComponentCostsA(DWORD h, const char *c, DWORD idx, 
 }
 static WINAPI UINT tt_MsiGetFeatureInfoW(DWORD h, const WCHAR *f, DWORD *attrs, WCHAR *title, DWORD *tlen, WCHAR *help, DWORD *hlen)
 {
-    Ptr<Package> p = pkg(h);
-    if (!p) return ERROR_INVALID_HANDLE;
     ustr fw;
-    if (!probe_wstr(f, fw)) return ERROR_INVALID_PARAMETER;
+    if (!probe_wstr(f, fw) || fw.empty()) return ERROR_INVALID_PARAMETER;
     if (attrs && !tt_mem_writable(attrs, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if ((title && !tlen) || (help && !hlen)) return ERROR_INVALID_PARAMETER;
     if (tlen && !tt_mem_writable(tlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if (hlen && !tt_mem_writable(hlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if ((title && tlen && *tlen == 0) || (help && hlen && *hlen == 0)) return ERROR_INVALID_PARAMETER;
+    Ptr<Package> p = pkg(h);
+    if (!p) return ERROR_INVALID_HANDLE;
     tt::ScopedLock l(p->lock);
     auto it = p->features.find(fw);
     if (it == p->features.end()) return E_UNKNOWN_FEATURE;
@@ -4221,14 +4299,15 @@ static WINAPI UINT tt_MsiGetFeatureInfoW(DWORD h, const WCHAR *f, DWORD *attrs, 
 }
 static WINAPI UINT tt_MsiGetFeatureInfoA(DWORD h, const char *f, DWORD *attrs, char *title, DWORD *tlen, char *help, DWORD *hlen)
 {
-    Ptr<Package> p = pkg(h);
-    if (!p) return ERROR_INVALID_HANDLE;
     std::string fa;
-    if (!probe_astr(f, fa)) return ERROR_INVALID_PARAMETER;
+    if (!probe_astr(f, fa) || fa.empty()) return ERROR_INVALID_PARAMETER;
     if (attrs && !tt_mem_writable(attrs, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if ((title && !tlen) || (help && !hlen)) return ERROR_INVALID_PARAMETER;
     if (tlen && !tt_mem_writable(tlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if (hlen && !tt_mem_writable(hlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if ((title && tlen && *tlen == 0) || (help && hlen && *hlen == 0)) return ERROR_INVALID_PARAMETER;
+    Ptr<Package> p = pkg(h);
+    if (!p) return ERROR_INVALID_HANDLE;
     tt::ScopedLock l(p->lock);
     auto it = p->features.find(ansi_to_u16(fa.c_str()));
     if (it == p->features.end()) return E_UNKNOWN_FEATURE;
@@ -4256,6 +4335,7 @@ static WINAPI UINT tt_MsiGetFeatureValidStatesW(DWORD h, const WCHAR *f, DWORD *
 }
 static WINAPI UINT tt_MsiGetFeatureValidStatesA(DWORD h, const char *f, DWORD *states)
 {
+    if (!pkg(h)) return ERROR_INVALID_HANDLE;
     std::string fa;
     if (!probe_astr(f, fa)) return ERROR_INVALID_PARAMETER;
     ustr w = ansi_to_u16(fa.c_str());
@@ -4278,6 +4358,7 @@ static ustr read_product_property_val(Package *p, const ustr &name)
 }
 static WINAPI UINT tt_MsiGetProductPropertyW(DWORD h, const WCHAR *prop, WCHAR *buf, DWORD *len)
 {
+    if (!prop) return ERROR_INVALID_PARAMETER;
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     ustr name;
@@ -4289,6 +4370,7 @@ static WINAPI UINT tt_MsiGetProductPropertyW(DWORD h, const WCHAR *prop, WCHAR *
 }
 static WINAPI UINT tt_MsiGetProductPropertyA(DWORD h, const char *prop, char *buf, DWORD *len)
 {
+    if (!prop) return ERROR_INVALID_PARAMETER;
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     std::string pa;

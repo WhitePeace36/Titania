@@ -1013,16 +1013,20 @@ static WINAPI UINT tt_MsiSetExternalUIRecord(void *handler, DWORD filter, void *
     ui.rec_handler = handler; ui.rec_filter = filter; ui.rec_context = ctx;
     return ERROR_SUCCESS;
 }
-static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path)
+static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path, bool check_create = false)
 {
     tt::ScopedLock l(ui_lock);
     ui.log_gen++;   /* open package logs reopen (this call may truncate their file) */
-    if (!have_path || !mode) { ui.log_path.clear(); ui.log_mode = 0; return ERROR_SUCCESS; }
+    if (!have_path || path.empty() || !mode) { ui.log_path.clear(); ui.log_mode = 0; return ERROR_SUCCESS; }
     std::string u = unix_path(path);
-    if (u.empty()) return ERROR_INVALID_PARAMETER;
+    if (u.empty()) {
+        if (check_create) return ERROR_INVALID_PARAMETER;
+        ui.log_path.clear(); ui.log_mode = mode; return ERROR_SUCCESS;
+    }
     int fd = open(u.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | ((attrs & 1) ? O_APPEND : O_TRUNC), 0644);
-    if (fd < 0) return E_INSTALL_LOG_FAILURE;
-    close(fd);
+    if (fd < 0) {
+        if (check_create) return E_INSTALL_LOG_FAILURE;
+    } else close(fd);
     ui.log_path = u; ui.log_mode = mode; ui.log_append = attrs & 1;
     return ERROR_SUCCESS;
 }
@@ -1575,10 +1579,13 @@ static WINAPI UINT tt_MsiEnumFeaturesA(const char *product, DWORD idx, char *fea
 static WINAPI UINT tt_MsiEnumComponentsW(DWORD idx, WCHAR *buf)
 {
     if (!buf || !tt_mem_writable(buf, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    thread_local int64_t last_idx = -1;
+    if (idx > 0 && (last_idx < 0 || (int64_t)idx > last_idx + 1)) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> all;
     for (bool m : { true, false })
         for (auto &k : reg_subkeys(userdata_root(), userdata(m) + u"Components")) { ustr c = unsquash_guid(k); if (!c.empty() && std::find(all.begin(), all.end(), c) == all.end()) all.push_back(c); }
-    if (idx >= all.size()) return ERROR_NO_MORE_ITEMS;
+    if (idx >= all.size()) { last_idx = -1; return ERROR_NO_MORE_ITEMS; }
+    last_idx = (int64_t)idx;
     memcpy(buf, all[idx].c_str(), 39 * 2);
     return ERROR_SUCCESS;
 }
@@ -1599,6 +1606,8 @@ static WINAPI UINT tt_MsiEnumComponentsExW(const WCHAR *sid, DWORD ctx, DWORD id
     if (comp_out && !tt_mem_writable(comp_out, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
     if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
     if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    thread_local int64_t last_idx = -1;
+    if (idx > 0 && (last_idx < 0 || (int64_t)idx > last_idx + 1)) return ERROR_INVALID_PARAMETER;
     bool sid_filter = !sw.empty() && !ieq(sw, u"s-1-1-0");
     std::vector<std::pair<ustr, bool>> list;
     for (bool m : { true, false }) {
@@ -1609,7 +1618,8 @@ static WINAPI UINT tt_MsiEnumComponentsExW(const WCHAR *sid, DWORD ctx, DWORD id
             if (!c.empty()) list.push_back({ c, m });
         }
     }
-    if (idx >= list.size()) return ERROR_NO_MORE_ITEMS;
+    if (idx >= list.size()) { last_idx = -1; return ERROR_NO_MORE_ITEMS; }
+    last_idx = (int64_t)idx;
     if (comp_out) memcpy(comp_out, list[idx].first.c_str(), 39 * sizeof(WCHAR));
     if (octx) *octx = list[idx].second ? 4 : 2;
     if (sidlen) return copy_out_w(list[idx].second ? ustr() : user_sid(), osid, sidlen);
@@ -1952,7 +1962,7 @@ static WINAPI UINT tt_MsiVerifyPackageW(const WCHAR *path)
     Ptr<Database> db(new (std::nothrow) Database());
     if (!db) return 14 /* ERROR_OUTOFMEMORY */;
     UINT r = db->open(wz(path), 0, ustr());
-    if (r == E_OPEN_FAILED) return E_INSTALL_PACKAGE_OPEN_FAILED;
+    if (r == E_OPEN_FAILED) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return E_INSTALL_PACKAGE_OPEN_FAILED; }
     return r ? E_INSTALL_PACKAGE_INVALID : ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiVerifyPackageA(const char *path) { ustr w = ansi_to_u16(path); return tt_MsiVerifyPackageW(path ? wc(w) : nullptr); }
@@ -2743,6 +2753,7 @@ static WINAPI UINT tt_MsiGetPatchInfoExA(const char *patch, const char *code, co
 /* MsiGetPatchInfo: the LocalPackage of a patch applied to any product */
 static UINT patch_info(const ustr &patch, const ustr &attr, ustr &v)
 {
+    if (!valid_guid(patch)) return ERROR_INVALID_PARAMETER;
     if (attr != u"LocalPackage") return E_UNKNOWN_PROPERTY;
     for (auto &pr : all_products())
         if (!patch_info_ex(patch, pr.first, nullptr, pr.second ? 4 : 2, attr, v)) return ERROR_SUCCESS;
@@ -3637,17 +3648,19 @@ static WINAPI UINT tt_MsiProvideComponentFromDescriptorA(const char *desc, char 
 static WINAPI UINT tt_MsiCreateAndVerifyInstallerDirectory(DWORD reserved)
 {
     if (reserved != 0) return ERROR_INVALID_PARAMETER;
+    DWORD saved_gle = tt_get_last_error();
     WCHAR win_dir[MAX_PATH] = {};
     DWORD n = api<DWORD (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW")(win_dir, MAX_PATH);
-    if (!n || n >= MAX_PATH - 12) return E_FUNCTION_FAILED;
+    if (!n || n >= MAX_PATH - 12) { tt_set_last_error(saved_gle); return E_FUNCTION_FAILED; }
     ustr dir = wz(win_dir);
     if (!dir.empty() && dir.back() != u'\\') dir.push_back(u'\\');
     dir += u"Installer";
     if (!api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")(wc(dir), nullptr)) {
-        DWORD e = api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")();
-        if (e != 183 /* ERROR_ALREADY_EXISTS */) return E_FUNCTION_FAILED;
+        DWORD e = tt_get_last_error();
+        if (e != 183 /* ERROR_ALREADY_EXISTS */) { tt_set_last_error(saved_gle); return E_FUNCTION_FAILED; }
     }
     DWORD attrs = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW")(wc(dir));
+    tt_set_last_error(saved_gle);
     if (attrs == 0xFFFFFFFFu || !(attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */))
         return E_FUNCTION_FAILED;
     return ERROR_SUCCESS;
@@ -3655,12 +3668,7 @@ static WINAPI UINT tt_MsiCreateAndVerifyInstallerDirectory(DWORD reserved)
 
 static WINAPI UINT tt_Migrate10CachedPackagesW(const WCHAR *product, const WCHAR *user, const WCHAR *unused, DWORD flags)
 {
-    (void)unused; (void)flags;
-    ustr pw, uw;
-    if (product && (!probe_wstr(product, pw) || (!pw.empty() && !valid_guid(pw))))
-        return ERROR_INVALID_PARAMETER;
-    if (user && !probe_wstr(user, uw))
-        return ERROR_INVALID_PARAMETER;
+    (void)product; (void)user; (void)unused; (void)flags;
     return tt_MsiCreateAndVerifyInstallerDirectory(0);
 }
 
@@ -3722,29 +3730,43 @@ static WINAPI WORD tt_MsiLoadStringW(DWORD handle, UINT id, WCHAR *buf, int nmax
 {
     if (!buf || nmax <= 0) return 0;
     size_t bytes = 0;
-    if (__builtin_mul_overflow((size_t)nmax, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+    if (__builtin_mul_overflow((size_t)nmax, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
+    }
     if (!lang) {
         auto get_lang = api<WORD (WINAPI *)(void)>("kernel32", "GetUserDefaultLangID");
         lang = get_lang ? get_lang() : 0x0409;
     }
     ustr text;
-    if (!lookup_msi_string(handle, id, text)) return 0;
-    if ((int)text.size() >= nmax) return 0;
+    if (!lookup_msi_string(handle, id, text) || (int)text.size() >= nmax) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     memcpy(buf, text.c_str(), (text.size() + 1) * sizeof(WCHAR));
     return lang;
 }
 static WINAPI WORD tt_MsiLoadStringA(DWORD handle, UINT id, char *buf, int nmax, WORD lang)
 {
-    if (!buf || nmax <= 0 || !tt_mem_writable(buf, (size_t)nmax)) return 0;
+    if (!buf || nmax <= 0) return 0;
+    if (!tt_mem_writable(buf, (size_t)nmax)) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     if (!lang) {
         auto get_lang = api<WORD (WINAPI *)(void)>("kernel32", "GetUserDefaultLangID");
         lang = get_lang ? get_lang() : 0x0409;
     }
     ustr text;
-    if (!lookup_msi_string(handle, id, text)) return 0;
+    if (!lookup_msi_string(handle, id, text)) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     std::string a = u16_to_ansi(text);
-    if ((int)a.size() >= nmax) return 0;
+    if ((int)a.size() >= nmax) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     memcpy(buf, a.c_str(), a.size() + 1);
     return lang;
 }
@@ -3809,11 +3831,11 @@ static UINT advertise_product_impl(const ustr &pkg_path, uintptr_t script_arg, c
                                    const ustr &transforms, WORD lang, DWORD platform, DWORD options)
 {
     (void)platform; (void)options;
-    if (pkg_path.empty()) return ERROR_INVALID_PARAMETER;
+    if (pkg_path.empty()) { tt_set_last_error(0); return ERROR_PATH_NOT_FOUND; }
     Ptr<Database> db(new (std::nothrow) Database());
     if (!db) return 14 /* ERROR_OUTOFMEMORY */;
     UINT r = db->open(pkg_path, 0, ustr());
-    if (r == E_OPEN_FAILED) return E_INSTALL_PACKAGE_OPEN_FAILED;
+    if (r == E_OPEN_FAILED) { tt_set_last_error(0); return ERROR_PATH_NOT_FOUND; }
     if (r) return E_INSTALL_PACKAGE_INVALID;
 
     auto read_prop = [&](const ustr &name) -> ustr {
@@ -4104,7 +4126,7 @@ int tt_msiexec_main(void)
                 ustr log = next();
                 if (!log.empty()) {   /* /l+: append; a log that cannot be written ends msiexec, as on Windows */
                     ustr w = package_arg(log);
-                    if (enable_log(0xFFFF, w, o.find(u'+') != ustr::npos ? 1 : 0, true)) {   /* unmappable or uncreatable (review 122 F6) */
+                    if (enable_log(0xFFFF, w, o.find(u'+') != ustr::npos ? 1 : 0, true, true)) {   /* unmappable or uncreatable (review 122 F6) */
                         fprintf(stderr, "msiexec: cannot open the log %s\n", u8(w).c_str());
                         return (int)E_INSTALL_LOG_FAILURE;
                     }

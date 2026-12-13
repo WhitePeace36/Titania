@@ -978,9 +978,10 @@ static WINAPI DWORD tt_RasEnumDevicesA(rasdevinfo<char> *d, DWORD *cb, DWORD *n)
 /* look up connection status in the active RAS connection table */
 template <typename C> static DWORD conn_status(HANDLE h, rasconnstatus<C> *s)
 {
+    if (!h) return ERROR_INVALID_HANDLE;
     if (!s) return ERROR_INVALID_PARAMETER;
     if (!status_size<C>(s->dwSize)) return ERROR_INVALID_SIZE;
-    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    if (h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     pthread_mutex_lock(&ras_conn_lock);
     for (const auto &c : ras_conns) {
         if (c.handle == h) {
@@ -1011,7 +1012,15 @@ static WINAPI DWORD tt_RasGetConnectionStatistics(HANDLE h, ras_stats *s)
     return s->dwSize != sizeof *s ? ERROR_INVALID_SIZE : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_RasGetLinkStatistics(HANDLE h, DWORD sub, ras_stats *s) { (void)sub; return tt_RasGetConnectionStatistics(h, s); }
-static WINAPI DWORD tt_RasGetProjectionInfoW(HANDLE h, DWORD proj, void *buf, DWORD *cb) { (void)h; (void)proj; (void)buf; return cb ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; }
+static WINAPI DWORD tt_RasGetProjectionInfoW(HANDLE h, DWORD proj, void *buf, DWORD *cb)
+{
+    if (!h) return ERROR_INVALID_HANDLE;
+    if (!cb) return ERROR_INVALID_PARAMETER;
+    if (buf && *cb == 0) return ERROR_INVALID_SIZE;
+    if (proj != 0x8021u && proj != 0x803Fu && proj != 0x802Bu && proj != 0x8057u && proj != 0xC021u && proj != 0x8029u)
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_INVALID_HANDLE;
+}
 static WINAPI DWORD tt_RasGetProjectionInfoA(HANDLE h, DWORD proj, void *buf, DWORD *cb) { return tt_RasGetProjectionInfoW(h, proj, buf, cb); }
 static WINAPI DWORD tt_RasGetProjectionInfoEx(HANDLE h, void *buf, DWORD *cb) { (void)h; (void)buf; return cb ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; }
 static WINAPI DWORD tt_RasGetSubEntryHandleW(HANDLE h, DWORD sub, HANDLE *out) { (void)h; (void)sub; return out ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; }
@@ -1020,6 +1029,7 @@ static WINAPI DWORD tt_RasGetSubEntryHandleA(HANDLE h, DWORD sub, HANDLE *out) {
  * ras_conns and record its notification event/flags. RASCN_BandwidthAdded/Removed require a specific connection. */
 static DWORD notification(HANDLE conn, HANDLE event, DWORD flags)
 {
+    if (!conn) return ERROR_INVALID_HANDLE;
     if (!event || !flags || (flags & ~0x7Fu)) return ERROR_INVALID_PARAMETER;
     if (conn == INVALID_HANDLE_VALUE) {
         if (flags & 0xCu /* RASCN_BandwidthAdded | RASCN_BandwidthRemoved */) return ERROR_INVALID_PARAMETER;
@@ -1029,7 +1039,6 @@ static DWORD notification(HANDLE conn, HANDLE event, DWORD flags)
         pthread_mutex_unlock(&ras_conn_lock);
         return 0;
     }
-    if (!conn) return ERROR_INVALID_HANDLE;
     pthread_mutex_lock(&ras_conn_lock);
     for (auto &c : ras_conns) {
         if (c.handle == conn) {
@@ -1084,6 +1093,8 @@ template <typename C> static DWORD get_entry_props(const C *book, const C *entry
     if (!cb || !writable(cb, sizeof *cb) || (devcb && !writable(devcb, sizeof *devcb))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
     if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (book && wb.w && !*wb.w) return ERROR_CANNOT_OPEN_PHONEBOOK;
+    if (e && *cb < sizeof(DWORD)) return ERROR_INVALID_SIZE;
     std::vector<pbk::line> lines;
     std::vector<std::string> alts;
     bool named = we.w && *we.w;
@@ -1169,11 +1180,12 @@ static WINAPI DWORD tt_RasSetEntryPropertiesA(const char *book, const char *entr
 template <typename C> static DWORD entry_dial_params(const C *book, rasdialparams<C> *p, BOOL *pw, BOOL remove, bool set)
 {
     if (!p || (!set && !pw) || !readable(p, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    wstr wb(book);
+    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (book && wb.w && !*wb.w) return ERROR_CANNOT_OPEN_PHONEBOOK;
     DWORD s = p->dwSize;
     if (!dialparams_size<C>(s)) return ERROR_INVALID_SIZE;
     if (!(set ? readable(p, s) : writable(p, s)) || (pw && !writable(pw, sizeof *pw))) return ERROR_INVALID_PARAMETER;
-    wstr wb(book);
-    if (wb.invalid) return ERROR_INVALID_PARAMETER;
     std::string name8 = u8_of(p->szEntryName, MAX_ENTRY + 1);
     std::vector<WCHAR> name = c_of<WCHAR>(name8);
     name.push_back(0);
@@ -1410,6 +1422,7 @@ static WINAPI DWORD tt_RasRenameEntryA(const char *book, const char *from, const
 /* a well-formed name no entry of the phonebook (NULL: of either system phonebook) has */
 static WINAPI DWORD tt_RasValidateEntryNameW(const WCHAR *book, const WCHAR *entry)
 {
+    if (book && !*book) { tt_set_last_error(ERROR_INVALID_NAME); return ERROR_CANNOT_OPEN_PHONEBOOK; }
     std::vector<pbk::file> books;
     if (DWORD r = open_books(book, &books)) return r;
     if (!name_valid(entry)) return ERROR_INVALID_NAME;
@@ -1421,17 +1434,13 @@ static WINAPI DWORD tt_RasValidateEntryNameA(const char *book, const char *entry
 {
     wstr wb(book), we(entry);
     if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (book && !*book) { tt_set_last_error(ERROR_INVALID_NAME); return ERROR_CANNOT_OPEN_PHONEBOOK; }
     if (we.invalid) return ERROR_INVALID_NAME;
     return tt_RasValidateEntryNameW(wb, we);
 }
-/* the phonebook dialogs: rasdlg has no entry editor to show */
-static WINAPI DWORD tt_RasCreatePhonebookEntryW(HANDLE hwnd, const WCHAR *book) { (void)hwnd; return book_check(book) ? ERROR_CANNOT_OPEN_PHONEBOOK : ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RasCreatePhonebookEntryA(HANDLE hwnd, const char *book)
-{
-    wstr wb(book);
-    if (wb.invalid) return ERROR_CANNOT_OPEN_PHONEBOOK;
-    return tt_RasCreatePhonebookEntryW(hwnd, wb);
-}
+/* the phonebook dialogs: Titania has no dial-up entry editor UI */
+static WINAPI DWORD tt_RasCreatePhonebookEntryW(HANDLE hwnd, const WCHAR *book) { (void)hwnd; wstr wb(book); if (wb.invalid) return ERROR_INVALID_PARAMETER; if (DWORD r = book_check(wb)) return r; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_RasCreatePhonebookEntryA(HANDLE hwnd, const char *book) { (void)hwnd; wstr wb(book); if (wb.invalid) return ERROR_INVALID_PARAMETER; if (DWORD r = book_check(wb)) return r; return ERROR_NOT_SUPPORTED; }
 /* an operation Titania does not offer on an existing entry (the entry is looked up first, as Windows does) */
 static DWORD unsupported_for_entry(const wstr &book, const wstr &entry)
 {
@@ -1525,9 +1534,11 @@ static bool error_text(UINT code, WCHAR *w)
             }
         return false;
     }
+    DWORD saved_gle = tt_get_last_error();
     typedef DWORD (WINAPI *fm_t)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *);
     DWORD n = ((fm_t)tt_builtin_lookup("kernel32", "FormatMessageW"))(0x1200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, code,
         0, w, 512, nullptr);
+    tt_set_last_error(saved_gle);
     while (n && (w[n - 1] == '\r' || w[n - 1] == '\n' || w[n - 1] == ' ')) n--;
     w[n] = 0;
     return n != 0;

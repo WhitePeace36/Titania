@@ -115,14 +115,18 @@ static UINT open_database(const ustr &path, const WCHAR *persist, DWORD *ph)
 static WINAPI UINT tt_MsiOpenDatabaseW(const WCHAR *path, const WCHAR *persist, DWORD *ph)
 {
     if (!path) return ERROR_INVALID_PARAMETER;
-    return open_database(wz(path), persist, ph);
+    UINT r = open_database(wz(path), persist, ph);
+    if (r == ERROR_SUCCESS || r == E_OPEN_FAILED) tt_set_last_error(0);
+    return r;
 }
 static WINAPI UINT tt_MsiOpenDatabaseA(const char *path, const char *persist, DWORD *ph)
 {
     if (!path) return ERROR_INVALID_PARAMETER;
-    if ((uintptr_t)persist < 0x10000) return open_database(ansi_to_u16(path), (const WCHAR *)persist, ph);
-    ustr p = ansi_to_u16(persist);
-    return open_database(ansi_to_u16(path), wc(p), ph);
+    UINT r;
+    if ((uintptr_t)persist < 0x10000) r = open_database(ansi_to_u16(path), (const WCHAR *)persist, ph);
+    else { ustr p = ansi_to_u16(persist); r = open_database(ansi_to_u16(path), wc(p), ph); }
+    if (r == ERROR_SUCCESS || r == E_OPEN_FAILED) tt_set_last_error(0);
+    return r;
 }
 static WINAPI UINT tt_MsiDatabaseCommit(DWORD h)
 {
@@ -172,11 +176,13 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewW(DWORD hdb, const WCHAR *q, DWORD *ph)
 {
+    if (!ph) return ERROR_INVALID_PARAMETER;
     if (!q) return E_BAD_QUERY_SYNTAX;
     return open_view(hdb, wz(q), ph);
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
 {
+    if (!ph) return ERROR_INVALID_PARAMETER;
     if (!q) return E_BAD_QUERY_SYNTAX;
     return open_view(hdb, ansi_to_u16(q), ph);
 }
@@ -236,10 +242,13 @@ static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
 {
     if (!phrec) return ERROR_INVALID_PARAMETER;
     *phrec = 0;
-    if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
-    if (DWORD rh = remote_of(hv, O_VIEW)) return r_view_colinfo(rh, kind, phrec);
+    if (DWORD rh = remote_of(hv, O_VIEW)) {
+        if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
+        return r_view_colinfo(rh, kind, phrec);
+    }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
+    if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> names, types;
     {
         tt::ScopedLock l(v->db->lock);
@@ -255,9 +264,9 @@ static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
 {
     DWORD rh = remote_of(hv, O_VIEW);
     Ptr<View> v = get<View>(hv, O_VIEW);
-    if (!v && !rh) return ERROR_INVALID_HANDLE;
+    if (!v && !rh) return (mode < -1 || mode > 11) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE;
     Ptr<Record> rec = get<Record>(hrec, O_RECORD);
-    if (!rec) return ERROR_INVALID_HANDLE;
+    if (!rec) return (mode < -1 || mode > 11) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE;
     if (mode < -1 || mode > 11) return ERROR_INVALID_DATA;
     if (rh) return r_view_modify(rh, mode, rec.get());
     if ((mode == 0 || mode == 2) && !rec->row && rec->join_rows.empty()) return E_FUNCTION_FAILED;   /* not a fetched record */
@@ -274,7 +283,7 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
         return cr == ERROR_MORE_DATA ? -2 : cr ? -3 : e;
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
-    if (!v) return -1;     /* MSIDBERROR_FUNCTIONERROR */
+    if (!v) return -3;     /* MSIDBERROR_INVALIDARG */
     int err = 0;
     ustr col;
     {
@@ -306,7 +315,7 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
         return cr == ERROR_MORE_DATA ? -2 : cr ? -3 : e;
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
-    if (!v) return -1;
+    if (!v) return -3;
     int err = 0;
     ustr col;
     {
@@ -373,6 +382,7 @@ static WINAPI int tt_MsiDatabaseIsTablePersistentA(DWORD hdb, const char *table)
 /* MsiDatabaseApplyTransform: a transform file (src/msi_patch.cpp); cond: MSITRANSFORM_ERROR_* to suppress */
 static WINAPI UINT tt_MsiDatabaseApplyTransformW(DWORD hdb, const WCHAR *path, int cond)
 {
+    if (cond & ~0x13F) return ERROR_INVALID_PARAMETER;
     Ptr<Database> db = db_of(hdb);
     if (!db) return ERROR_INVALID_HANDLE;
     if (!path || !*path) return ERROR_INVALID_PARAMETER;
@@ -422,6 +432,7 @@ static UINT record_string(DWORD h, UINT i, ustr &s)
 }
 static WINAPI UINT tt_MsiRecordGetStringW(DWORD h, UINT i, WCHAR *buf, DWORD *len)
 {
+    if (!len) return ERROR_INVALID_PARAMETER;
     ustr s;
     UINT e = record_string(h, i, s);
     if (e) return e;
@@ -429,6 +440,7 @@ static WINAPI UINT tt_MsiRecordGetStringW(DWORD h, UINT i, WCHAR *buf, DWORD *le
 }
 static WINAPI UINT tt_MsiRecordGetStringA(DWORD h, UINT i, char *buf, DWORD *len)
 {
+    if (!len) return ERROR_INVALID_PARAMETER;
     ustr s;
     UINT e = record_string(h, i, s);
     if (e) return e;

@@ -472,7 +472,13 @@ static WINAPI LPSTR tt_StrFormatKBSizeA(LONGLONG v, LPSTR buf, UINT cap)
     return buf;
 }
 /* no visual styles: the theme colour is the system colour */
-static WINAPI DWORD tt_GetThemeSysColor(HANDLE theme, int i) { (void)theme; return syscolor(i); }
+extern int tt_ux_theme_class(HANDLE h);
+static WINAPI DWORD tt_GetThemeSysColor(HANDLE theme, int i)
+{
+    if (theme && !tt_ux_theme_class(theme)) { tt_set_last_error(0x80070006u /* E_HANDLE */); return 0; }
+    if (!theme) tt_set_last_error(0);
+    return syscolor(i);
+}
 
 TT_EXPORTS("user32", ansi_compat_user,
     TT_X(CharUpperBuffA), TT_X(CharLowerBuffA), TT_X(IsCharLowerA), TT_X(IsCharUpperA), TT_X(IsCharAlphaA), TT_X(IsCharAlphaNumericA),

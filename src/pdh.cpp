@@ -1612,7 +1612,13 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryW(const WCHAR *src, DWORD_PTR user, void
     if (src) {
         std::string s;
         if (!read_guest_str_w(src, s)) return PDH_INVALID_ARGUMENT_;
-        if (!s.empty()) return PDH_CSTATUS_NO_MACHINE_; /* log files not supported */
+        if (!s.empty()) {
+            if (s.find('\\') != std::string::npos || s.find('/') != std::string::npos || s.find(':') != std::string::npos) {
+                tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+                return (PDH_STATUS)0xC0000BCAu /* PDH_LOG_FILE_OPEN_ERROR */;
+            }
+            return PDH_CSTATUS_NO_MACHINE_;
+        }
     }
     query *q = new (std::nothrow) query();
     if (!q) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
@@ -1632,7 +1638,13 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryA(const char *src, DWORD_PTR user, void 
     if (src) {
         std::string s;
         if (!read_guest_str_a(src, s)) return PDH_INVALID_ARGUMENT_;
-        if (!s.empty()) return PDH_CSTATUS_NO_MACHINE_;
+        if (!s.empty()) {
+            if (s.find('\\') != std::string::npos || s.find('/') != std::string::npos || s.find(':') != std::string::npos) {
+                tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+                return (PDH_STATUS)0xC0000BCAu /* PDH_LOG_FILE_OPEN_ERROR */;
+            }
+            return PDH_CSTATUS_NO_MACHINE_;
+        }
     }
     query *q = new (std::nothrow) query();
     if (!q) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
@@ -1646,10 +1658,15 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryA(const char *src, DWORD_PTR user, void 
     return PDH_CSTATUS_VALID_DATA_;
 }
 
-static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_PTR user, void **out)
+static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_PTR user, void **out, bool check_syntax_first = false)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
     *out = nullptr;
+    if (path_str.empty()) return PDH_INVALID_ARGUMENT_;
+    if (check_syntax_first) {
+        parsed_path tmp_pp;
+        if (!parse_counter_path_syntax(path_str, tmp_pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
+    }
     tt::ScopedLock l(pdh_lock);
     query *q = as_query_locked(hq);
     if (!q) return PDH_INVALID_HANDLE_;
@@ -1706,12 +1723,16 @@ static WINAPI PDH_STATUS tt_PdhAddCounterA(void *q, const char *path, DWORD_PTR 
 
 static WINAPI PDH_STATUS tt_PdhAddEnglishCounterW(void *q, const WCHAR *path, DWORD_PTR user, void **out)
 {
-    return tt_PdhAddCounterW(q, path, user, out);
+    std::string s;
+    if (!read_guest_str_w(path, s)) return PDH_INVALID_ARGUMENT_;
+    return add_counter_impl(q, s, user, out, true);
 }
 
 static WINAPI PDH_STATUS tt_PdhAddEnglishCounterA(void *q, const char *path, DWORD_PTR user, void **out)
 {
-    return tt_PdhAddCounterA(q, path, user, out);
+    std::string s;
+    if (!read_guest_str_a(path, s)) return PDH_INVALID_ARGUMENT_;
+    return add_counter_impl(q, s, user, out, true);
 }
 
 static WINAPI PDH_STATUS tt_PdhValidatePathW(const WCHAR *path)
@@ -1730,14 +1751,22 @@ static WINAPI PDH_STATUS tt_PdhValidatePathA(const char *path)
 
 static WINAPI PDH_STATUS tt_PdhValidatePathExW(void *hDataSource, const WCHAR *path)
 {
+    std::string s;
+    if (!read_guest_str_w(path, s) || s.empty()) return PDH_INVALID_ARGUMENT_;
+    parsed_path pp;
+    if (!parse_counter_path_syntax(s, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
     if (hDataSource != nullptr && hDataSource != (void *)(LONG_PTR)-1) return PDH_INVALID_HANDLE_;
-    return tt_PdhValidatePathW(path);
+    return validate_path_str(s, nullptr, nullptr, nullptr, false);
 }
 
 static WINAPI PDH_STATUS tt_PdhValidatePathExA(void *hDataSource, const char *path)
 {
+    std::string s;
+    if (!read_guest_str_a(path, s) || s.empty()) return PDH_INVALID_ARGUMENT_;
+    parsed_path pp;
+    if (!parse_counter_path_syntax(s, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
     if (hDataSource != nullptr && hDataSource != (void *)(LONG_PTR)-1) return PDH_INVALID_HANDLE_;
-    return tt_PdhValidatePathA(path);
+    return validate_path_str(s, nullptr, nullptr, nullptr, false);
 }
 
 static WINAPI PDH_STATUS tt_PdhBindInputDataSourceA(void **phDataSource, const char *log_list)
@@ -1777,7 +1806,10 @@ static WINAPI PDH_STATUS tt_PdhConnectMachineA(const char *machine)
     bool present = false;
     std::string s;
     if (!read_opt_guest_str_a(machine, present, s)) return PDH_INVALID_ARGUMENT_;
-    return is_local_machine(s) ? PDH_CSTATUS_VALID_DATA_ : PDH_CSTATUS_NO_MACHINE_;
+    if (present && s.empty()) return PDH_INVALID_ARGUMENT_;
+    if (is_local_machine(s)) return PDH_CSTATUS_VALID_DATA_;
+    tt_set_last_error(53 /* ERROR_BAD_NETPATH */);
+    return PDH_CSTATUS_NO_MACHINE_;
 }
 
 static WINAPI PDH_STATUS tt_PdhConnectMachineW(const WCHAR *machine)
@@ -1785,7 +1817,10 @@ static WINAPI PDH_STATUS tt_PdhConnectMachineW(const WCHAR *machine)
     bool present = false;
     std::string s;
     if (!read_opt_guest_str_w(machine, present, s)) return PDH_INVALID_ARGUMENT_;
-    return is_local_machine(s) ? PDH_CSTATUS_VALID_DATA_ : PDH_CSTATUS_NO_MACHINE_;
+    if (present && s.empty()) return PDH_INVALID_ARGUMENT_;
+    if (is_local_machine(s)) return PDH_CSTATUS_VALID_DATA_;
+    tt_set_last_error(53 /* ERROR_BAD_NETPATH */);
+    return PDH_CSTATUS_NO_MACHINE_;
 }
 
 static WINAPI PDH_STATUS tt_PdhSetDefaultRealTimeDataSource(DWORD src_id)
@@ -1963,7 +1998,8 @@ static WINAPI PDH_STATUS tt_PdhEnumObjectsA(const char *src, const char *machine
     bool hs = false, hm = false;
     std::string s, m;
     if (!read_opt_guest_str_a(src, hs, s) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
-    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (hs && s.empty()) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) { tt_set_last_error(3); return (PDH_STATUS)0xC0000BCAu; }
     if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
     std::vector<std::string> objs;
     for (const auto &o : kObjects) objs.emplace_back(o.name);
@@ -1976,7 +2012,8 @@ static WINAPI PDH_STATUS tt_PdhEnumObjectsW(const WCHAR *src, const WCHAR *machi
     bool hs = false, hm = false;
     std::string s, m;
     if (!read_opt_guest_str_w(src, hs, s) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
-    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (hs && s.empty()) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) { tt_set_last_error(3); return (PDH_STATUS)0xC0000BCAu; }
     if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
     std::vector<std::string> objs;
     for (const auto &o : kObjects) objs.emplace_back(o.name);
@@ -1988,13 +2025,12 @@ static WINAPI PDH_STATUS tt_PdhEnumObjectItemsA(const char *src, const char *mac
                                                 DWORD detail, DWORD flags)
 {
     (void)detail;
-    if (flags != 0 || (ctr_list && !ctr_len) || (inst_list && !inst_len)) return PDH_INVALID_ARGUMENT_;
     bool hs = false, hm = false;
     std::string s, m, on;
-    if (!read_opt_guest_str_a(src, hs, s) || !read_opt_guest_str_a(machine, hm, m) ||
-        !read_guest_str_a(obj_name, on) || on.empty())
-        return PDH_INVALID_ARGUMENT_;
-    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!read_opt_guest_str_a(src, hs, s) || !read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) { tt_set_last_error(3); return (PDH_STATUS)0xC0000BCAu; }
+    if (flags != 0 || (ctr_list && !ctr_len) || (inst_list && !inst_len)) return PDH_INVALID_ARGUMENT_;
+    if (!read_guest_str_a(obj_name, on) || on.empty()) return PDH_INVALID_ARGUMENT_;
     if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
     const object_desc *obj = find_object(on);
     if (!obj) return PDH_CSTATUS_NO_OBJECT_;
@@ -2028,13 +2064,12 @@ static WINAPI PDH_STATUS tt_PdhEnumObjectItemsW(const WCHAR *src, const WCHAR *m
                                                 DWORD detail, DWORD flags)
 {
     (void)detail;
-    if (flags != 0 || (ctr_list && !ctr_len) || (inst_list && !inst_len)) return PDH_INVALID_ARGUMENT_;
     bool hs = false, hm = false;
     std::string s, m, on;
-    if (!read_opt_guest_str_w(src, hs, s) || !read_opt_guest_str_w(machine, hm, m) ||
-        !read_guest_str_w(obj_name, on) || on.empty())
-        return PDH_INVALID_ARGUMENT_;
-    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (!read_opt_guest_str_w(src, hs, s) || !read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
+    if (hs && !s.empty()) { tt_set_last_error(3); return (PDH_STATUS)0xC0000BCAu; }
+    if (flags != 0 || (ctr_list && !ctr_len) || (inst_list && !inst_len)) return PDH_INVALID_ARGUMENT_;
+    if (!read_guest_str_w(obj_name, on) || on.empty()) return PDH_INVALID_ARGUMENT_;
     if (!is_local_machine(m)) return PDH_CSTATUS_NO_MACHINE_;
     const object_desc *obj = find_object(on);
     if (!obj) return PDH_CSTATUS_NO_OBJECT_;
@@ -2114,7 +2149,8 @@ static WINAPI PDH_STATUS tt_PdhExpandWildCardPathA(const char *src, const char *
     bool hs = false;
     std::string s, w;
     if (!read_opt_guest_str_a(src, hs, s) || !read_guest_str_a(wild, w) || !pcch) return PDH_INVALID_ARGUMENT_;
-    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (hs && !s.empty()) { tt_set_last_error(3); return (PDH_STATUS)0xC0000BCAu; }
+    if (w.empty()) return PDH_INVALID_ARGUMENT_;
     std::vector<std::string> expanded;
     PDH_STATUS st = expand_wildcard_paths(w, flags, expanded);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
@@ -2126,7 +2162,8 @@ static WINAPI PDH_STATUS tt_PdhExpandWildCardPathW(const WCHAR *src, const WCHAR
     bool hs = false;
     std::string s, w;
     if (!read_opt_guest_str_w(src, hs, s) || !read_guest_str_w(wild, w) || !pcch) return PDH_INVALID_ARGUMENT_;
-    if (hs && !s.empty()) return PDH_INVALID_DATASOURCE_;
+    if (hs && !s.empty()) { tt_set_last_error(3); return (PDH_STATUS)0xC0000BCAu; }
+    if (w.empty()) return PDH_INVALID_ARGUMENT_;
     std::vector<std::string> expanded;
     PDH_STATUS st = expand_wildcard_paths(w, flags, expanded);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
@@ -2135,11 +2172,17 @@ static WINAPI PDH_STATUS tt_PdhExpandWildCardPathW(const WCHAR *src, const WCHAR
 
 static WINAPI PDH_STATUS tt_PdhExpandCounterPathA(const char *wild, char *out_list, DWORD *pcch)
 {
+    std::string w;
+    if (!read_guest_str_a(wild, w) || !pcch || w.empty()) return PDH_INVALID_ARGUMENT_;
+    if (w[0] != '\\') return (PDH_STATUS)0xC0000BC4u /* PDH_INVALID_PATH */;
     return tt_PdhExpandWildCardPathA(nullptr, wild, out_list, pcch, 0);
 }
 
 static WINAPI PDH_STATUS tt_PdhExpandCounterPathW(const WCHAR *wild, WCHAR *out_list, DWORD *pcch)
 {
+    std::string w;
+    if (!read_guest_str_w(wild, w) || !pcch || w.empty()) return PDH_INVALID_ARGUMENT_;
+    if (w[0] != '\\') return (PDH_STATUS)0xC0000BC4u /* PDH_INVALID_PATH */;
     return tt_PdhExpandWildCardPathW(nullptr, wild, out_list, pcch, 0);
 }
 
@@ -2217,7 +2260,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, 
 
 static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWORD *type, PDH_FMT_COUNTERVALUE_ *v)
 {
-    if (!v || !tt_mem_writable(v, sizeof(*v))) return PDH_INVALID_ARGUMENT_;
+    if (!v || !valid_fmt_type(fmt) || !tt_mem_writable(v, sizeof(*v))) return PDH_INVALID_ARGUMENT_;
     if (type && !tt_mem_writable(type, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
@@ -2253,7 +2296,7 @@ static WINAPI PDH_STATUS tt_PdhGetRawCounterValue(void *hc, DWORD *type, PDH_RAW
 static WINAPI PDH_STATUS tt_PdhCalculateCounterFromRawValue(void *hc, DWORD fmt, PDH_RAW_COUNTER_ *raw1,
                                                            PDH_RAW_COUNTER_ *raw2, PDH_FMT_COUNTERVALUE_ *fmtv)
 {
-    if (!raw1 || !fmtv || !tt_mem_readable(raw1, sizeof(*raw1)) || !tt_mem_writable(fmtv, sizeof(*fmtv)))
+    if (!raw1 || !fmtv || !valid_fmt_type(fmt) || !tt_mem_readable(raw1, sizeof(*raw1)) || !tt_mem_writable(fmtv, sizeof(*fmtv)))
         return PDH_INVALID_ARGUMENT_;
     if (raw2 && !tt_mem_readable(raw2, sizeof(*raw2))) return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
@@ -2328,12 +2371,13 @@ template <class C>
 static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, DWORD *item_cnt,
                                            PDH_FMT_COUNTERVALUE_ITEM_T<C> *items)
 {
-    if (!hc || !buf_sz || !item_cnt || !valid_fmt_type(fmt) ||
+    if (!hc || !buf_sz || !item_cnt || (fmt & ~0x0003FF00u) ||
         !tt_mem_writable(buf_sz, sizeof(DWORD)) || !tt_mem_writable(item_cnt, sizeof(DWORD)))
         return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
+    if (!valid_fmt_type(fmt)) return PDH_INVALID_ARGUMENT_;
     if (c->instances.empty()) {
         *buf_sz = 0;
         *item_cnt = 0;

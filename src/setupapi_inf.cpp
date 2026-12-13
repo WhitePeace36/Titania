@@ -698,7 +698,7 @@ WINAPI void tt_SetupCloseInfFile(void *h)
     Inf *f;
     {
         tt::ScopedLock l(infs_lock);
-        if (!infs.erase((Inf *)h)) return;
+        if (!infs.erase((Inf *)h)) { if (!h) set_error(0); return; }
         f = (Inf *)h;
     }
     while (f) { Inf *n = f->next; delete f; f = n; }
@@ -797,6 +797,7 @@ BOOL find_next_match(const INFCONTEXT *in, const ustr *key, INFCONTEXT *out)
 }
 WINAPI BOOL tt_SetupFindFirstLineW(void *h, const WCHAR *section, const WCHAR *key, INFCONTEXT *ctx)
 {
+    if (!inf_of(h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     ustr k = key ? wz(key) : ustr();
     return find_first(h, wz(section), key ? &k : nullptr, ctx);
@@ -863,10 +864,11 @@ WINAPI BOOL tt_SetupGetLineTextA(INFCONTEXT *ctx, void *h, const char *section, 
 }
 WINAPI DWORD tt_SetupGetFieldCount(INFCONTEXT *ctx)
 {
-    if (!ctx) return 0;
+    if (!ctx || !tt_mem_readable(ctx, sizeof *ctx)) { set_error(ERR_INVALID_PARAMETER); return 0; }
     const Inf *f = ctx_file(ctx);
     const Line *l = f ? f->line(ctx->Section, ctx->Line) : nullptr;
-    return l ? (DWORD)l->fields.size() : 0;
+    if (!l) { set_error(ERR_INVALID_PARAMETER); return 0; }
+    return (DWORD)l->fields.size();
 }
 const ustr *ctx_field(INFCONTEXT *ctx, DWORD i, const Inf **file)
 {
@@ -1890,6 +1892,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
 WINAPI BOOL tt_SetupCommitFileQueueW(HANDLE owner, void *q, file_cb cb, void *ctx) { return commit(q, cb, ctx, owner); }
 WINAPI BOOL tt_SetupCommitFileQueueA(HANDLE owner, void *q, file_cb cb, void *ctx)
 {
+    if (!queue_of(q)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (!cb) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     WtoA w = { cb, ctx };
     return commit(q, wtoa_cb, &w, owner);
@@ -1914,6 +1917,7 @@ WINAPI void *tt_SetupInitDefaultQueueCallbackEx(HANDLE owner, HANDLE progress, U
     c->owner = owner;
     c->progress = progress;
     c->msg = msg;
+    set_error(0);
     return c;
 }
 WINAPI void *tt_SetupInitDefaultQueueCallback(HANDLE owner) { return tt_SetupInitDefaultQueueCallbackEx(owner, nullptr, 0, 0, nullptr); }
@@ -1944,8 +1948,21 @@ UINT default_cb(UINT n, UINT_PTR p1, UINT_PTR p2, bool wide)
     }
     return 0;
 }
-WINAPI UINT tt_SetupDefaultQueueCallbackW(void *, UINT n, UINT_PTR p1, UINT_PTR p2) { return default_cb(n, p1, p2, true); }
-WINAPI UINT tt_SetupDefaultQueueCallbackA(void *, UINT n, UINT_PTR p1, UINT_PTR p2) { return default_cb(n, p1, p2, false); }
+static UINT default_cb_checked(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2, bool wide)
+{
+    if (ctx) {
+        if (!tt_mem_readable(ctx, sizeof(DWORD)) || ((DefCtx *)ctx)->magic != 0x43515053) {
+            set_error(ERR_INVALID_PARAMETER);
+            return 0;
+        }
+    } else if (n == 0) {
+        set_error(ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    return default_cb(n, p1, p2, wide);
+}
+WINAPI UINT tt_SetupDefaultQueueCallbackW(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2) { return default_cb_checked(ctx, n, p1, p2, true); }
+WINAPI UINT tt_SetupDefaultQueueCallbackA(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2) { return default_cb_checked(ctx, n, p1, p2, false); }
 
 /* ------------------------------------------------------------------ installing sections */
 
@@ -2700,8 +2717,7 @@ bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &ac
 }
 WINAPI BOOL tt_SetupDiGetActualSectionToInstallExW(void *h, const WCHAR *section, void *alt, WCHAR *out, DWORD size, DWORD *req, WCHAR **ext, void *reserved)
 {
-    (void)reserved;
-    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (reserved || !section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!out && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
     ustr actual; size_t ext_pos = 0; bool has_ext = false;
     if (!resolve_actual_section(h, wz(section), alt, actual, ext_pos, has_ext)) return FALSE;
@@ -2712,8 +2728,7 @@ WINAPI BOOL tt_SetupDiGetActualSectionToInstallExW(void *h, const WCHAR *section
 }
 WINAPI BOOL tt_SetupDiGetActualSectionToInstallExA(void *h, const char *section, void *alt, char *out, DWORD size, DWORD *req, char **ext, void *reserved)
 {
-    (void)reserved;
-    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (reserved || !section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!out && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
     ustr actual; size_t ext_pos = 0; bool has_ext = false;
     if (!resolve_actual_section(h, from_a(section), alt, actual, ext_pos, has_ext)) return FALSE;
@@ -2977,6 +2992,7 @@ BOOL dsl_add_file(void *h, const ustr &target_in, int64_t file_size, UINT op, vo
 
 WINAPI BOOL tt_SetupAddToDiskSpaceListW(void *h, const WCHAR *target, int64_t size, UINT op, void *r1, UINT r2)
 {
+    { tt::ScopedLock l(dsl_lock); if (!dsl_of_locked(h)) { set_error(ERR_INVALID_HANDLE); return FALSE; } }
     ustr t;
     if (!probe_wstr_in(target, t)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return dsl_add_file(h, t, size, op, r1, r2);
@@ -3138,6 +3154,7 @@ WINAPI BOOL tt_SetupAddInstallSectionToDiskSpaceListW(void *d, void *hi, void *h
 }
 WINAPI BOOL tt_SetupAddInstallSectionToDiskSpaceListA(void *d, void *hi, void *hl, const char *sec, void *r1, UINT r2)
 {
+    { tt::ScopedLock l(dsl_lock); if (!dsl_of_locked(d)) { set_error(ERR_INVALID_HANDLE); return FALSE; } }
     ustr s;
     if (!probe_astr_in(sec, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return dsl_install_section_op(d, hi, hl, s, true, r1, r2);
@@ -4165,7 +4182,7 @@ WINAPI BOOL tt_SetupGetFileCompressionInfoExW(const WCHAR *src, WCHAR *actual_bu
                                               DWORD *src_sz, DWORD *dst_sz, UINT *comp_type)
 {
     ustr s;
-    if (!probe_wstr_in(src, s) || s.empty() ||
+    if (!probe_wstr_in(src, s) ||
         (src_sz && !tt_mem_writable(src_sz, sizeof(DWORD))) ||
         (dst_sz && !tt_mem_writable(dst_sz, sizeof(DWORD))) ||
         (comp_type && !tt_mem_writable(comp_type, sizeof(UINT))) ||
@@ -4173,6 +4190,7 @@ WINAPI BOOL tt_SetupGetFileCompressionInfoExW(const WCHAR *src, WCHAR *actual_bu
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (s.empty()) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
     ustr actual;
     DWORD ssz = 0, dsz = 0, err = 0;
     UINT ct = 0;
@@ -4194,7 +4212,7 @@ WINAPI BOOL tt_SetupGetFileCompressionInfoExA(const char *src, char *actual_buf,
                                               DWORD *src_sz, DWORD *dst_sz, UINT *comp_type)
 {
     ustr s;
-    if (!probe_astr_in(src, s) || s.empty() ||
+    if (!probe_astr_in(src, s) ||
         (src_sz && !tt_mem_writable(src_sz, sizeof(DWORD))) ||
         (dst_sz && !tt_mem_writable(dst_sz, sizeof(DWORD))) ||
         (comp_type && !tt_mem_writable(comp_type, sizeof(UINT))) ||
@@ -4202,6 +4220,7 @@ WINAPI BOOL tt_SetupGetFileCompressionInfoExA(const char *src, char *actual_buf,
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (s.empty()) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
     ustr actual;
     DWORD ssz = 0, dsz = 0, err = 0;
     UINT ct = 0;
@@ -4223,16 +4242,17 @@ WINAPI BOOL tt_SetupGetFileCompressionInfoExA(const char *src, char *actual_buf,
 WINAPI DWORD tt_SetupGetFileCompressionInfoW(const WCHAR *src, WCHAR **actual_out, DWORD *src_sz, DWORD *dst_sz, UINT *comp_type)
 {
     ustr s;
-    if (!probe_wstr_in(src, s) || s.empty() ||
+    if (!probe_wstr_in(src, s) ||
         !actual_out || !tt_mem_writable(actual_out, sizeof(*actual_out)) ||
         !src_sz || !tt_mem_writable(src_sz, sizeof(DWORD)) ||
         !dst_sz || !tt_mem_writable(dst_sz, sizeof(DWORD)) ||
         !comp_type || !tt_mem_writable(comp_type, sizeof(UINT)))
         return ERR_INVALID_PARAMETER;
+    if (s.empty()) { set_error(ERR_FILE_NOT_FOUND); return ERR_FILE_NOT_FOUND; }
     ustr actual;
     DWORD ssz = 0, dsz = 0, err = 0;
     UINT ct = 0;
-    if (!probe_compression_info(s, actual, ssz, dsz, ct, err)) return err;
+    if (!probe_compression_info(s, actual, ssz, dsz, ct, err)) { set_error(err); return err; }
     typedef void *(WINAPI *la_t)(UINT, SIZE_T);
     size_t bytes = (actual.size() + 1) * sizeof(WCHAR);
     WCHAR *p = (WCHAR *)k32<la_t>("LocalAlloc")(0 /* LMEM_FIXED */, bytes);
@@ -4248,16 +4268,17 @@ WINAPI DWORD tt_SetupGetFileCompressionInfoW(const WCHAR *src, WCHAR **actual_ou
 WINAPI DWORD tt_SetupGetFileCompressionInfoA(const char *src, char **actual_out, DWORD *src_sz, DWORD *dst_sz, UINT *comp_type)
 {
     ustr s;
-    if (!probe_astr_in(src, s) || s.empty() ||
+    if (!probe_astr_in(src, s) ||
         !actual_out || !tt_mem_writable(actual_out, sizeof(*actual_out)) ||
         !src_sz || !tt_mem_writable(src_sz, sizeof(DWORD)) ||
         !dst_sz || !tt_mem_writable(dst_sz, sizeof(DWORD)) ||
         !comp_type || !tt_mem_writable(comp_type, sizeof(UINT)))
         return ERR_INVALID_PARAMETER;
+    if (s.empty()) { set_error(ERR_FILE_NOT_FOUND); return ERR_FILE_NOT_FOUND; }
     ustr actual;
     DWORD ssz = 0, dsz = 0, err = 0;
     UINT ct = 0;
-    if (!probe_compression_info(s, actual, ssz, dsz, ct, err)) return err;
+    if (!probe_compression_info(s, actual, ssz, dsz, ct, err)) { set_error(err); return err; }
     std::string a = u16_to_ansi(actual);
     typedef void *(WINAPI *la_t)(UINT, SIZE_T);
     char *p = (char *)k32<la_t>("LocalAlloc")(0, a.size() + 1);
@@ -4915,9 +4936,18 @@ void install_hinf_section_impl(HANDLE hwnd, const ustr &cmdline)
     tt_SetupCloseInfFile(h);
 }
 
+static bool valid_opt_hwnd(HANDLE hwnd)
+{
+    if (!hwnd) return true;
+    auto is_win = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("user32", "IsWindow");
+    if (is_win && !is_win(hwnd)) { set_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return false; }
+    return true;
+}
+
 WINAPI void tt_InstallHinfSectionW(HANDLE hwnd, HANDLE hinst, const WCHAR *cmdline, INT show)
 {
     (void)hinst; (void)show;
+    if (!valid_opt_hwnd(hwnd)) return;
     ustr c;
     if (!probe_wstr_in(cmdline, c)) return;
     install_hinf_section_impl(hwnd, c);
@@ -4951,9 +4981,9 @@ WINAPI BOOL tt_SetupSetNonInteractiveMode(BOOL flag)
 
 WINAPI BOOL tt_SetupGetFileQueueFlags(void *h, DWORD *flags_out)
 {
-    if (!flags_out || !tt_mem_writable(flags_out, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(queues_lock);
     if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    if (!flags_out || !tt_mem_writable(flags_out, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     *flags_out = ((Queue *)h)->flags.load(std::memory_order_acquire);
     set_error(0);
     return TRUE;
@@ -4983,7 +5013,12 @@ WINAPI UINT tt_SetupCopyErrorW(HANDLE hwnd, const WCHAR *title, const WCHAR *dis
                                const WCHAR *src_file, const WCHAR *dst_file, UINT win32_err, DWORD style,
                                WCHAR *path_buf, DWORD path_len, DWORD *path_req)
 {
-    (void)hwnd; (void)title; (void)disk; (void)src_path; (void)src_file; (void)dst_file; (void)win32_err; (void)style;
+    (void)title; (void)disk; (void)dst_file; (void)win32_err; (void)style;
+    if (!valid_opt_hwnd(hwnd)) return DPROMPT_CANCEL;
+    if (!src_path || !src_file || !tt_mem_readable(src_path, sizeof(WCHAR)) || !tt_mem_readable(src_file, sizeof(WCHAR))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return DPROMPT_CANCEL;
+    }
     if (!probe_wbuf_out(path_buf, path_len, path_req)) return DPROMPT_CANCEL;
     return DPROMPT_CANCEL;
 }
@@ -4992,14 +5027,21 @@ WINAPI UINT tt_SetupCopyErrorA(HANDLE hwnd, const char *title, const char *disk,
                                const char *src_file, const char *dst_file, UINT win32_err, DWORD style,
                                char *path_buf, DWORD path_len, DWORD *path_req)
 {
-    (void)hwnd; (void)title; (void)disk; (void)src_path; (void)src_file; (void)dst_file; (void)win32_err; (void)style;
+    (void)title; (void)disk; (void)dst_file; (void)win32_err; (void)style;
+    if (!valid_opt_hwnd(hwnd)) return DPROMPT_CANCEL;
+    if (!src_path || !src_file || !tt_mem_readable(src_path, 1) || !tt_mem_readable(src_file, 1)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return DPROMPT_CANCEL;
+    }
     if (!probe_abuf_out(path_buf, path_len, path_req)) return DPROMPT_CANCEL;
     return DPROMPT_CANCEL;
 }
 
 WINAPI UINT tt_SetupDeleteErrorW(HANDLE hwnd, const WCHAR *title, const WCHAR *file, UINT win32_err, DWORD style)
 {
-    (void)hwnd; (void)title; (void)file;
+    (void)title;
+    if (!valid_opt_hwnd(hwnd)) return 0 /* DPROMPT_SUCCESS */;
+    if (!file || !tt_mem_readable(file, sizeof(WCHAR))) { set_error(ERR_INVALID_PARAMETER); return DPROMPT_CANCEL; }
     if ((win32_err == ERR_FILE_NOT_FOUND || win32_err == ERR_PATH_NOT_FOUND) && !(style & IDF_NOSKIP))
         return DPROMPT_SKIPFILE;
     return DPROMPT_CANCEL;
@@ -5007,7 +5049,9 @@ WINAPI UINT tt_SetupDeleteErrorW(HANDLE hwnd, const WCHAR *title, const WCHAR *f
 
 WINAPI UINT tt_SetupDeleteErrorA(HANDLE hwnd, const char *title, const char *file, UINT win32_err, DWORD style)
 {
-    (void)hwnd; (void)title; (void)file;
+    (void)title;
+    if (!valid_opt_hwnd(hwnd)) return 0 /* DPROMPT_SUCCESS */;
+    if (!file || !tt_mem_readable(file, 1)) { set_error(ERR_INVALID_PARAMETER); return DPROMPT_CANCEL; }
     if ((win32_err == ERR_FILE_NOT_FOUND || win32_err == ERR_PATH_NOT_FOUND) && !(style & IDF_NOSKIP))
         return DPROMPT_SKIPFILE;
     return DPROMPT_CANCEL;
@@ -5151,6 +5195,7 @@ WINAPI void *tt_MyMalloc(DWORD size)
 }
 WINAPI void *tt_MyRealloc(void *ptr, DWORD size)
 {
+    if (!ptr && !size) { set_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     HANDLE h = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
     if (!ptr) return k32<void *(WINAPI *)(HANDLE, DWORD, SIZE_T)>("HeapAlloc")(h, 0, size);
     return k32<void *(WINAPI *)(HANDLE, DWORD, void *, SIZE_T)>("HeapReAlloc")(h, 0, ptr, size);
@@ -5874,13 +5919,15 @@ WINAPI BOOL tt_IsUserAdmin(void)
     struct { BYTE rev, count, auth[6]; DWORD sub[2]; } sid = { 1, 2, { 0, 0, 0, 0, 0, 5 }, { 32, 544 } };
     BOOL member = FALSE;
     if (!adv<BOOL (WINAPI *)(HANDLE, const void *, BOOL *)>("CheckTokenMembership")(nullptr, &sid, &member)) return FALSE;
+    set_error(0);
     return member;
 }
 
 WINAPI BOOL tt_DoesUserHavePrivilege(const WCHAR *priv_name)
 {
     ustr pn;
-    if (!priv_name || !probe_wstr_in(priv_name, pn)) return FALSE;
+    if (!priv_name) { set_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
+    if (!probe_wstr_in(priv_name, pn)) return FALSE;
     LUID_ luid = {};
     if (!adv<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, LUID_ *)>("LookupPrivilegeValueW")(nullptr, wc(pn), &luid)) return FALSE;
     HANDLE tok = nullptr;

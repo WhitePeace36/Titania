@@ -217,10 +217,10 @@ bool parse_idt_type(const std::string &spec, int &out_type)
 
 UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const ustr &filename)
 {
-    if (table_name.empty() || folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
-    if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
     Ptr<Database> db = get_obj<Database>(hdb, O_DB);
     if (!db) return ERROR_INVALID_HANDLE;
+    if (table_name.empty() || folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
+    if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
 
     tt::ScopedLock lock(db->lock);
     if (table_name == u"_ForceCodepage") {
@@ -326,10 +326,10 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
 
 UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
 {
-    if (folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
-    if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
     Ptr<Database> db = get_obj<Database>(hdb, O_DB);
     if (!db) return ERROR_INVALID_HANDLE;
+    if (folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
+    if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
 
     tt::ScopedLock lock(db->lock);
     if (db->read_only) return E_FUNCTION_FAILED;
@@ -527,10 +527,10 @@ bool field_equal(const Field &a, const Field &b, int type)
 
 UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
 {
-    if (err_table && err_table->empty()) return E_INVALID_TABLE;
     Ptr<Database> dst = get_obj<Database>(hdb, O_DB);
     Ptr<Database> src = get_obj<Database>(hmerge, O_DB);
     if (!dst || !src) return ERROR_INVALID_HANDLE;
+    if (err_table && err_table->empty()) return E_INVALID_TABLE;
 
     DualDbLock lock(dst.get(), src.get());
     if (dst->read_only) return E_FUNCTION_FAILED;
@@ -713,10 +713,10 @@ ustr db_get_prop_locked(Database *db, const ustr &prop)
 
 UINT db_generate_transform_impl(DWORD hmod, DWORD href, const ustr *xform_path, int r1, int r2)
 {
-    if (r1 != 0 || r2 != 0) return ERROR_INVALID_PARAMETER;
     Ptr<Database> mod = get_obj<Database>(hmod, O_DB);
     Ptr<Database> ref = get_obj<Database>(href, O_DB);
     if (!mod || !ref) return ERROR_INVALID_HANDLE;
+    if (r1 != 0 || r2 != 0) return ERROR_INVALID_PARAMETER;
 
     DualDbLock lock(mod.get(), ref.get());
 
@@ -1060,9 +1060,9 @@ UINT preview_dialog_impl(DWORD hprev, const ustr *dlg_name)
 
 UINT preview_billboard_impl(DWORD hprev, const ustr &ctrl, const ustr *bb)
 {
-    if (ctrl.empty()) return ERROR_INVALID_PARAMETER;
     Ptr<Preview> pv = get_obj<Preview>(hprev, O_PREVIEW);
     if (!pv) return ERROR_INVALID_HANDLE;
+    if (ctrl.empty()) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(pv->lock);
     if (pv->dialog.empty()) return E_INVALID_HANDLE_STATE;
     if (!bb || bb->empty()) {
@@ -1331,6 +1331,7 @@ HRESULT get_file_sig_info_impl(const ustr &path, DWORD flags, const void **pp_ce
 
 static WINAPI UINT tt_MsiDatabaseExportW(DWORD hdb, const WCHAR *table, const WCHAR *folder, const WCHAR *file)
 {
+    if (!get_obj<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     ustr t, f, fn;
     if (!probe_wstr(table, t) || !probe_wstr(folder, f) || !probe_wstr(file, fn))
         return ERROR_INVALID_PARAMETER;
@@ -1338,6 +1339,7 @@ static WINAPI UINT tt_MsiDatabaseExportW(DWORD hdb, const WCHAR *table, const WC
 }
 static WINAPI UINT tt_MsiDatabaseExportA(DWORD hdb, const char *table, const char *folder, const char *file)
 {
+    if (!get_obj<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     std::string t, f, fn;
     if (!probe_astr(table, t) || !probe_astr(folder, f) || !probe_astr(file, fn))
         return ERROR_INVALID_PARAMETER;
@@ -1346,6 +1348,7 @@ static WINAPI UINT tt_MsiDatabaseExportA(DWORD hdb, const char *table, const cha
 
 static WINAPI UINT tt_MsiDatabaseImportW(DWORD hdb, const WCHAR *folder, const WCHAR *file)
 {
+    if (!get_obj<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     ustr f, fn;
     if (!probe_wstr(folder, f) || !probe_wstr(file, fn))
         return ERROR_INVALID_PARAMETER;
@@ -1353,6 +1356,7 @@ static WINAPI UINT tt_MsiDatabaseImportW(DWORD hdb, const WCHAR *folder, const W
 }
 static WINAPI UINT tt_MsiDatabaseImportA(DWORD hdb, const char *folder, const char *file)
 {
+    if (!get_obj<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     std::string f, fn;
     if (!probe_astr(folder, f) || !probe_astr(file, fn))
         return ERROR_INVALID_PARAMETER;
@@ -1361,12 +1365,14 @@ static WINAPI UINT tt_MsiDatabaseImportA(DWORD hdb, const char *folder, const ch
 
 static WINAPI UINT tt_MsiDatabaseMergeW(DWORD hdb, DWORD hmerge, const WCHAR *err_table)
 {
+    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(hmerge, O_DB)) return ERROR_INVALID_HANDLE;
     ustr et;
     if (err_table && !probe_wstr(err_table, et)) return ERROR_INVALID_PARAMETER;
     return db_merge_impl(hdb, hmerge, err_table ? &et : nullptr);
 }
 static WINAPI UINT tt_MsiDatabaseMergeA(DWORD hdb, DWORD hmerge, const char *err_table)
 {
+    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(hmerge, O_DB)) return ERROR_INVALID_HANDLE;
     std::string et;
     if (err_table && !probe_astr(err_table, et)) return ERROR_INVALID_PARAMETER;
     ustr etw = err_table ? ansi_to_u16(et.c_str()) : ustr();
@@ -1375,12 +1381,14 @@ static WINAPI UINT tt_MsiDatabaseMergeA(DWORD hdb, DWORD hmerge, const char *err
 
 static WINAPI UINT tt_MsiDatabaseGenerateTransformW(DWORD hdb, DWORD href, const WCHAR *xform, int r1, int r2)
 {
+    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(href, O_DB)) return ERROR_INVALID_HANDLE;
     ustr x;
     if (xform && !probe_wstr(xform, x)) return ERROR_INVALID_PARAMETER;
     return db_generate_transform_impl(hdb, href, xform ? &x : nullptr, r1, r2);
 }
 static WINAPI UINT tt_MsiDatabaseGenerateTransformA(DWORD hdb, DWORD href, const char *xform, int r1, int r2)
 {
+    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(href, O_DB)) return ERROR_INVALID_HANDLE;
     std::string xa;
     if (xform && !probe_astr(xform, xa)) return ERROR_INVALID_PARAMETER;
     ustr x = xform ? ansi_to_u16(xa.c_str()) : ustr();
@@ -1427,6 +1435,7 @@ static WINAPI UINT tt_MsiPreviewDialogA(DWORD hprev, const char *dlg)
 }
 static WINAPI UINT tt_MsiPreviewBillboardW(DWORD hprev, const WCHAR *ctrl, const WCHAR *bb)
 {
+    if (!get_obj<Preview>(hprev, O_PREVIEW)) return ERROR_INVALID_HANDLE;
     ustr c, b;
     if (!probe_wstr(ctrl, c)) return ERROR_INVALID_PARAMETER;
     if (bb && !probe_wstr(bb, b)) return ERROR_INVALID_PARAMETER;
@@ -1434,6 +1443,7 @@ static WINAPI UINT tt_MsiPreviewBillboardW(DWORD hprev, const WCHAR *ctrl, const
 }
 static WINAPI UINT tt_MsiPreviewBillboardA(DWORD hprev, const char *ctrl, const char *bb)
 {
+    if (!get_obj<Preview>(hprev, O_PREVIEW)) return ERROR_INVALID_HANDLE;
     std::string ca, ba;
     if (!probe_astr(ctrl, ca)) return ERROR_INVALID_PARAMETER;
     if (bb && !probe_astr(bb, ba)) return ERROR_INVALID_PARAMETER;
@@ -1455,8 +1465,7 @@ static WINAPI UINT tt_MsiBeginTransactionA(const char *name, DWORD attrs, DWORD 
 }
 static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_event)
 {
-    (void)attrs;
-    if (!ph_event || !tt_mem_writable(ph_event, sizeof(HANDLE))) return ERROR_INVALID_PARAMETER;
+    if ((attrs & ~1u) || !ph_event || !tt_mem_writable(ph_event, sizeof(HANDLE))) return ERROR_INVALID_PARAMETER;
     *ph_event = nullptr;
     Ptr<Transaction> tx = get_obj<Transaction>(h_tx, O_TRANSACTION);
     if (!tx) return ERROR_INVALID_HANDLE;

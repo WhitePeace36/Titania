@@ -1972,6 +1972,10 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
         return nullptr;
     }
     tt_window *w = h ? tt_window_get(h) : nullptr;
+    if (h && !w) {
+        tt_set_last_error(0x80070006u /* E_HANDLE */);
+        return nullptr;
+    }
     bool disabled = false, has_subapp = false;
     {
         tt::ScopedLock l(ux_theme_lock);
@@ -2695,7 +2699,13 @@ uint64_t ux_now_ms()
 
 static WINAPI HANDLE tt_OpenThemeData(HWND h, LPCWSTR classes) { HANDLE r = ux_open_theme(h, classes, 0, 96); if (r) tt_set_last_error(0); return r; }
 static WINAPI HANDLE tt_OpenThemeDataEx(HWND h, LPCWSTR classes, DWORD flags) { HANDLE r = ux_open_theme(h, classes, flags, 96); if (r) tt_set_last_error(0); return r; }
-static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi) { HANDLE r = ux_open_theme(h, classes, 0, dpi ? dpi : 96u); if (r) tt_set_last_error(0); return r; }
+static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi)
+{
+    if (dpi > 9600u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    HANDLE r = ux_open_theme(h, classes, 0, dpi ? dpi : 96u);
+    if (r) tt_set_last_error(0);
+    return r;
+}
 static WINAPI HRESULT tt_CloseThemeData(HANDLE h)
 {
     if (!h) return E_HANDLE_;
@@ -2917,8 +2927,8 @@ static paint_buffer *paint_buf(HANDLE h, bool take = false)
     pthread_mutex_unlock(&paint_lock);
     return b;
 }
-static WINAPI HRESULT tt_BufferedPaintInit(void) { return 0; }
-static WINAPI HRESULT tt_BufferedPaintUnInit(void) { return 0; }
+static WINAPI HRESULT tt_BufferedPaintInit(void) { tt_set_last_error(0); return 0; }
+static WINAPI HRESULT tt_BufferedPaintUnInit(void) { tt_set_last_error(0); return 0; }
 struct BP_PAINTPARAMS_ { DWORD cbSize, dwFlags; const RECT *prcExclude; const UXBLEND *pBlendFunction; };
 static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int format, const void *params, HDC *out)
 {
@@ -2932,9 +2942,10 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     UXAPI("gdi32", GetCurrentObject, UXOBJ (WINAPI *)(HDC, UINT));
     if (out) *out = nullptr;
     const BP_PAINTPARAMS_ *pp = (const BP_PAINTPARAMS_ *)params;
-    if (!target || !rc || !out || format < 0 || format > 3 || !pGetObjectType(target)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!target && !rc && !out && !format && !params) return nullptr;
+    if (!target || !rc || !out || format < 0 || format > 3 || !pGetObjectType(target)) { tt_set_last_error(0); return nullptr; }
     int w = rc->right - rc->left, h = rc->bottom - rc->top;
-    if (w <= 0 || h <= 0 || w > 32767 || h > 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (w <= 0 || h <= 0 || w > 32767 || h > 32767) { tt_set_last_error(0); return nullptr; }
     paint_buffer *b = new (std::nothrow) paint_buffer{};
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     b->target = target; b->rc = *rc; b->w = w; b->h = h; b->format = format;
@@ -2968,7 +2979,7 @@ static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update)
     UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", ExcludeClipRect, int (WINAPI *)(HDC, int, int, int, int));
     paint_buffer *b = paint_buf(h, true);
-    if (!b) return E_INVALIDARG_;
+    if (!b) { tt_set_last_error(0); return (HRESULT)0x80004005u /* E_FAIL */; }
     const RECT &r = b->rc;
     if (update) {
         /* the excluded rectangle (target coordinates) keeps what the target has: clipped out around the copy, and the
@@ -2990,11 +3001,12 @@ static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update)
     delete b;
     return 0;
 }
-static WINAPI HDC tt_GetBufferedPaintDC(HANDLE h) { paint_buffer *b = paint_buf(h); return b ? b->mem : nullptr; }
-static WINAPI HDC tt_GetBufferedPaintTargetDC(HANDLE h) { paint_buffer *b = paint_buf(h); return b ? b->target : nullptr; }
+static WINAPI HDC tt_GetBufferedPaintDC(HANDLE h) { tt_set_last_error(0); paint_buffer *b = paint_buf(h); return b ? b->mem : nullptr; }
+static WINAPI HDC tt_GetBufferedPaintTargetDC(HANDLE h) { tt_set_last_error(0); paint_buffer *b = paint_buf(h); return b ? b->target : nullptr; }
 static WINAPI HRESULT tt_GetBufferedPaintTargetRect(HANDLE h, RECT *r)
 {
     if (!r) return (HRESULT)0x80004003u;   /* E_POINTER */
+    tt_set_last_error(0);
     paint_buffer *b = paint_buf(h);
     if (!b) return (HRESULT)0x80004005u;   /* E_FAIL */
     *r = b->rc;
@@ -3004,7 +3016,13 @@ static WINAPI HRESULT tt_GetBufferedPaintTargetRect(HANDLE h, RECT *r)
 static WINAPI HRESULT tt_GetBufferedPaintBits(HANDLE h, void **bits, int *row)
 {
     paint_buffer *b = paint_buf(h);
-    if (!b) return (!bits || !row) ? (HRESULT)0x80004003u : (HRESULT)0x80004005u; /* E_POINTER / E_FAIL; leaves *bits untouched */
+    if (!b) {
+        if (!bits || !row) return (HRESULT)0x80004003u;
+        if (tt_mem_writable(bits, sizeof(*bits))) *bits = nullptr;
+        if (tt_mem_writable(row, sizeof(*row))) *row = 0;
+        tt_set_last_error(0);
+        return (HRESULT)0x80004005u;
+    }
     if (!bits || !row) return (HRESULT)0x80004003u;                               /* E_POINTER */
     if (b->format == 0 /* BPBF_COMPATIBLEBITMAP */) { *bits = nullptr; *row = 0; return (HRESULT)0x80004005u; }
     *bits = b->bits; *row = b->w;
@@ -3022,6 +3040,7 @@ static bool paint_span(const paint_buffer *b, const RECT *r, RECT *o)
 static uint32_t *paint_row(const paint_buffer *b, int y) { return b->bits + (size_t)(b->format == 1 ? b->h - 1 - y : y) * b->w; }
 static WINAPI HRESULT tt_BufferedPaintClear(HANDLE h, const RECT *r)
 {
+    tt_set_last_error(0);
     paint_buffer *b = paint_buf(h); RECT o;
     if (!b) return (HRESULT)0x80004005u;   /* E_FAIL */
     if (paint_span(b, r, &o))
@@ -3030,8 +3049,9 @@ static WINAPI HRESULT tt_BufferedPaintClear(HANDLE h, const RECT *r)
 }
 static WINAPI HRESULT tt_BufferedPaintSetAlpha(HANDLE h, const RECT *r, BYTE a)
 {
+    tt_set_last_error(0);
     paint_buffer *b = paint_buf(h); RECT o;
-    if (!b) return E_INVALIDARG_;
+    if (!b) return (HRESULT)0x80004005u;   /* E_FAIL */
     if (paint_span(b, r, &o))
         for (int y = o.top; y < o.bottom; y++)
             for (int x = o.left; x < o.right; x++) { uint32_t &p = paint_row(b, y)[x]; p = (p & 0x00FFFFFFu) | (uint32_t)a << 24; }
@@ -3098,13 +3118,11 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
     if (!ux_is_window(w) || !target || !rc || !ap || ap->cbSize != sizeof(BP_ANIMATIONPARAMS_) ||
         (bpp && bpp->cbSize != sizeof(BP_PAINTPARAMS_)) ||
         fmt < 0 || fmt > 3 || (!from && !to) || !pGetObjectType(target)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     int64_t bw64 = (int64_t)rc->right - (int64_t)rc->left;
     int64_t bh64 = (int64_t)rc->bottom - (int64_t)rc->top;
     if (bw64 <= 0 || bh64 <= 0 || bw64 > 32767 || bh64 > 32767) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     int bw = (int)bw64, bh = (int)bh64;
@@ -3166,7 +3184,7 @@ static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
     {
         tt::ScopedLock l(anim_lock);
         auto it = std::find(anim_live.begin(), anim_live.end(), (paint_anim *)h);
-        if (it == anim_live.end() || (*it)->ended) return E_INVALIDARG_;
+        if (it == anim_live.end() || (*it)->ended) { tt_set_last_error(0); return (HRESULT)0x80004005u /* E_FAIL */; }
         a = *it;
         if (!update || a->duration_ms == 0) {
             anim_live.erase(it);
@@ -3217,6 +3235,7 @@ static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc)
     UXAPI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
     UXAPI("gdi32", GdiAlphaBlend, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, UXBLEND));
     UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
+    tt_set_last_error(0);
     if (!ux_is_window(w) || !dc || !pGetObjectType(dc)) return FALSE;
     tt_window *win = tt_window_get(w);
     paint_anim *a = nullptr;
@@ -3257,7 +3276,8 @@ static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc)
 }
 static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w)
 {
-    if (!ux_is_window(w)) return E_HANDLE_;
+    tt_set_last_error(0);
+    if (!ux_is_window(w)) return 0;
     std::vector<paint_anim *> dead;
     {
         tt::ScopedLock l(anim_lock);
@@ -3347,9 +3367,9 @@ static WINAPI HRESULT tt_GetThemeTextExtent(HANDLE h, HDC dc, int part, int stat
 }
 static WINAPI HRESULT tt_GetThemeColor(HANDLE h, int part, int state, int prop, DWORD *c)
 {
+    if (!c) return (HRESULT)0x80004003; /* E_POINTER */
     ux_theme *t = ux_theme_ref(h);
     if (!t) return E_HANDLE_;
-    if (!c) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
     DWORD val = 0;
     bool ok = ux_get_color(t->cls, part, state, prop, &val);
     ux_theme_unref(t);
@@ -3361,7 +3381,7 @@ static WINAPI BOOL tt_IsThemeBackgroundPartiallyTransparent(HANDLE h, int part, 
 {
     (void)state;
     ux_theme *t = ux_theme_ref(h);
-    if (!t) return FALSE;
+    if (!t) { tt_set_last_error(0x80070006u /* E_HANDLE */); return FALSE; }
     bool transp = false;
     switch (t->cls) {
     case UX_BUTTON:
@@ -3488,9 +3508,15 @@ static DWORD ux_dlg_brush_mode(DWORD flags)
 }
 static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
 {
-    if (!ux_is_window(w)) return (HRESULT)0x80070578;
+    if (!ux_is_window(w)) {
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return (f & 1u /* ETDT_DISABLE */) ? 0 : (HRESULT)0x80070578;
+    }
     tt_window *win = tt_window_get(w);
-    if (!win) return (HRESULT)0x80070578;
+    if (!win) {
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return (f & 1u /* ETDT_DISABLE */) ? 0 : (HRESULT)0x80070578;
+    }
     if (!f || (f & ~0xFu /* ~ETDT_VALIDBITS */)) return 0;
     struct ux_brush_pair { HANDLE br, bmp; };
     std::vector<ux_brush_pair> stale;
@@ -3712,7 +3738,7 @@ static WINAPI HANDLE tt_GetWindowTheme(HWND w)
     }
     return nullptr;
 }
-static WINAPI BOOL tt_IsCompositionActive(void) { return FALSE; }
+static WINAPI BOOL tt_IsCompositionActive(void) { return TRUE; }
 static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, int nc, LPWSTR size, int ns)
 {
     auto copy_w = [](LPWSTR dst, int cap, const WCHAR *src) -> bool {

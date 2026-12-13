@@ -2154,6 +2154,9 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
 {
     if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
     if (!g && !(flags & DIGCF_ALLCLASSES)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if ((flags & 1u /* DIGCF_DEFAULT */) && !(flags & DIGCF_DEVICEINTERFACE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return INVALID_HANDLE_VALUE; }
+    if (flags & ~0x1Fu) { tt_set_last_error(0xE000021Au /* ERROR_INVALID_FILTER_DRIVER / invalid flags */); return INVALID_HANDLE_VALUE; }
+    if (g && !tt_mem_readable(g, sizeof(GUID))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (has_enum && !(flags & DIGCF_DEVICEINTERFACE)) {
         if (enumerator.empty() || enumerator.back() == '\\' || enumerator.front() == '\\') {
             tt_set_last_error(ERROR_INVALID_DATA);
@@ -2205,14 +2208,15 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
 }   /* namespace */
 
 static WINAPI HANDLE tt_SetupDiGetClassDevsExW(const GUID *g, const WCHAR *e, HWND p, DWORD f, HANDLE set, const WCHAR *m, void *r)
-{ (void)p; (void)r; return get_class_devs(g, w2s(e), e != nullptr, set, f, w2s(m)); }
+{ (void)p; if (r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; } return get_class_devs(g, w2s(e), e != nullptr, set, f, w2s(m)); }
 static WINAPI HANDLE tt_SetupDiGetClassDevsExA(const GUID *g, const char *e, HWND p, DWORD f, HANDLE set, const char *m, void *r)
-{ (void)p; (void)r; return get_class_devs(g, a2s(e), e != nullptr, set, f, a2s(m)); }
+{ (void)p; if (r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; } return get_class_devs(g, a2s(e), e != nullptr, set, f, a2s(m)); }
 static WINAPI HANDLE tt_SetupDiGetClassDevsW(const GUID *g, const WCHAR *e, HWND p, DWORD f) { return tt_SetupDiGetClassDevsExW(g, e, p, f, NULL, NULL, NULL); }
 static WINAPI HANDLE tt_SetupDiGetClassDevsA(const GUID *g, const char *e, HWND p, DWORD f) { return tt_SetupDiGetClassDevsExA(g, e, p, f, NULL, NULL, NULL); }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExW(const GUID *g, HWND p, const WCHAR *m, void *r)
 {
-    (void)p; (void)r;
+    (void)p;
+    if (r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!is_local_machine(w2s(m))) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
     HANDLE h = (HANDLE)new_set(g);
     if (h != INVALID_HANDLE_VALUE) tt_set_last_error(0);
@@ -2220,7 +2224,8 @@ static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExW(const GUID *g, HWND p, co
 }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExA(const GUID *g, HWND p, const char *m, void *r)
 {
-    (void)p; (void)r;
+    (void)p;
+    if (r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!is_local_machine(a2s(m))) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
     HANDLE h = (HANDLE)new_set(g);
     if (h != INVALID_HANDLE_VALUE) tt_set_last_error(0);
@@ -2277,10 +2282,10 @@ static WINAPI BOOL tt_SetupDiGetDeviceInfoListDetailA(HANDLE h, SP_DEVINFO_LIST_
 }
 static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, const std::string &desc, DWORD flags, SP_DEVINFO_DATA *out)
 {
+    if (flags & ~3u /* DICD_GENERATE_ID | DICD_INHERIT_CLASSDRVS */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     if (name.empty() || !cls) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags & ~3u /* DICD_GENERATE_ID | DICD_INHERIT_CLASSDRVS */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     GUID c = load_guid(cls);
     if (ref->has_cls && !guid_eq(ref->cls, c)) { tt_set_last_error(ERROR_CLASS_MISMATCH); return FALSE; }
     if (flags & 1 /* DICD_GENERATE_ID */) {
@@ -2407,7 +2412,8 @@ static BOOL register_devinfo_locked(DevSet *s, SP_DEVINFO_DATA *dev, SP_DEVINFO_
 }
 static WINAPI BOOL tt_SetupDiRegisterDeviceInfo(HANDLE h, SP_DEVINFO_DATA *dev, DWORD flags, void *cmp_proc, void *cmp_ctx, SP_DEVINFO_DATA *dup)
 {
-    (void)flags; (void)cmp_proc; (void)cmp_ctx;
+    (void)cmp_proc; (void)cmp_ctx;
+    if (flags & ~1u /* SPRDI_FIND_DUPS */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     return register_devinfo_locked(ref.get(), dev, dup);
@@ -2476,13 +2482,13 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev
 }
 static BOOL create_dev_iface(HANDLE h, SP_DEVINFO_DATA *dev, const GUID *cls, const std::string &ref_str, DWORD flags, SP_DEVICE_INTERFACE_DATA *out)
 {
+    if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     int ni = devinfo_node(ref.get(), dev);
     if (ni < 0) return FALSE;
     if (!cls) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (!valid_ref_string(ref_str)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     GUID c = load_guid(cls);
     if (out) { DWORD cb = 0; memcpy(&cb, out, 4); if (cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; } }
     ULONG_PTR tok = 0;
@@ -2563,15 +2569,15 @@ static BOOL iface_detail(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, void *detail, 
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    IfaceRef ir;
-    if (!iface_lookup(ref.get(), ifd, ir)) return FALSE;
     DWORD hdr = wide ? DETAIL_W_SIZE : DETAIL_A_SIZE;
+    if (!detail && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (detail) {
-        if (size < hdr) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+        if (size < hdr || !tt_mem_readable(detail, 4)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
         DWORD cb = 0; memcpy(&cb, detail, 4);
         if (cb != hdr) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     }
-    if (!detail && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    IfaceRef ir;
+    if (!iface_lookup(ref.get(), ifd, ir)) return FALSE;
     if (dev) { DWORD cb = 0; memcpy(&cb, dev, 4); if (cb != sizeof *dev) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; } }
     std::string path = iface_path_for(node_copy(ir.ni), ir.cls, ir.ref);
     for (char &ch : path) if ((unsigned char)ch < 128) ch = (char)tolower((unsigned char)ch);
@@ -2645,6 +2651,7 @@ static WINAPI BOOL tt_SetupDiSetDeviceRegistryPropertyA(HANDLE h, SP_DEVINFO_DAT
 
 static BOOL custom_device_property(HANDLE h, SP_DEVINFO_DATA *dev, const char *name_a, const WCHAR *name_w, DWORD flags, DWORD *type, BYTE *buf, DWORD size, DWORD *req, bool wide)
 {
+    if (flags & ~1u /* DICUSTOMDEVPROP_MERGE_MULTISZ */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     int ni;
     {
         SetRef ref(h);
@@ -2919,20 +2926,21 @@ static BOOL set_class_reg_prop(const GUID *cls, DWORD prop, const BYTE *buf, DWO
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiGetClassRegistryPropertyW(const GUID *c, DWORD p, DWORD *t, BYTE *b, DWORD s, DWORD *r, const WCHAR *m, void *res)
-{ (void)res; return get_class_reg_prop(c, p, t, b, s, r, w2s(m), true); }
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } if (!c) { tt_set_last_error(0xE0000209u /* ERROR_INVALID_REG_PROPERTY */); return FALSE; } return get_class_reg_prop(c, p, t, b, s, r, w2s(m), true); }
 static WINAPI BOOL tt_SetupDiGetClassRegistryPropertyA(const GUID *c, DWORD p, DWORD *t, BYTE *b, DWORD s, DWORD *r, const char *m, void *res)
-{ (void)res; return get_class_reg_prop(c, p, t, b, s, r, a2s(m), false); }
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } if (!c) { tt_set_last_error(0xE0000209u /* ERROR_INVALID_REG_PROPERTY */); return FALSE; } return get_class_reg_prop(c, p, t, b, s, r, a2s(m), false); }
 static WINAPI BOOL tt_SetupDiSetClassRegistryPropertyW(const GUID *c, DWORD p, const BYTE *b, DWORD s, const WCHAR *m, void *res)
-{ (void)res; return set_class_reg_prop(c, p, b, s, w2s(m), true); }
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return set_class_reg_prop(c, p, b, s, w2s(m), true); }
 static WINAPI BOOL tt_SetupDiSetClassRegistryPropertyA(const GUID *c, DWORD p, const BYTE *b, DWORD s, const char *m, void *res)
-{ (void)res; return set_class_reg_prop(c, p, b, s, a2s(m), false); }
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return set_class_reg_prop(c, p, b, s, a2s(m), false); }
 
 static BOOL open_devinfo(HANDLE h, const std::string &id, DWORD flags, SP_DEVINFO_DATA *out)
 {
+    if (flags & ~6u /* DIOD_INHERIT_CLASSDRVS | DIOD_CANCEL_REMOVE */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (!h && id.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     if (out) { DWORD cb = 0; memcpy(&cb, out, 4); if (cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; } }
-    (void)flags;
     sync_nodes();
     int ni = find_id(id.c_str());
     if (ni < 1 || !node_copy(ni).registered) { tt_set_last_error(ERROR_NO_SUCH_DEVINST); return FALSE; }
@@ -2957,8 +2965,18 @@ static BOOL open_iface(HANDLE h, const std::string &path, SP_DEVICE_INTERFACE_DA
     }
     return TRUE;
 }
-static WINAPI BOOL tt_SetupDiOpenDeviceInterfaceW(HANDLE h, const WCHAR *path, DWORD f, SP_DEVICE_INTERFACE_DATA *out) { (void)f; return open_iface(h, w2s(path), out); }
-static WINAPI BOOL tt_SetupDiOpenDeviceInterfaceA(HANDLE h, const char *path, DWORD f, SP_DEVICE_INTERFACE_DATA *out) { (void)f; return open_iface(h, a2s(path), out); }
+static WINAPI BOOL tt_SetupDiOpenDeviceInterfaceW(HANDLE h, const WCHAR *path, DWORD f, SP_DEVICE_INTERFACE_DATA *out)
+{
+    if (f & ~1u /* DIODI_NO_ADD */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return open_iface(h, w2s(path), out);
+}
+static WINAPI BOOL tt_SetupDiOpenDeviceInterfaceA(HANDLE h, const char *path, DWORD f, SP_DEVICE_INTERFACE_DATA *out)
+{
+    if (f & ~1u /* DIODI_NO_ADD */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return open_iface(h, a2s(path), out);
+}
 static WINAPI BOOL tt_SetupDiGetDeviceInterfaceAlias(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, const GUID *alias_class, SP_DEVICE_INTERFACE_DATA *alias)
 {
     if (!h || h == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3065,13 +3083,13 @@ static WINAPI BOOL tt_SetupDiDeleteDevRegKey(HANDLE h, SP_DEVINFO_DATA *dev, DWO
 }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInterfaceRegKeyW(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, DWORD res, DWORD access, HANDLE inf, const WCHAR *sect)
 {
+    if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     IfaceRef ir;
     {
         SetRef ref(h);
         if (!ref) return INVALID_HANDLE_VALUE;
         if (!iface_lookup(ref.get(), ifd, ir)) return INVALID_HANDLE_VALUE;
     }
-    if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     HANDLE key = NULL;
     LONG r = reg_open_or_create(HKEY_LOCAL_MACHINE_, iface_reg_key_path(ir), access, false, &key);
     if (r) { tt_set_last_error((DWORD)r); return INVALID_HANDLE_VALUE; }
@@ -3080,6 +3098,7 @@ static WINAPI HANDLE tt_SetupDiCreateDeviceInterfaceRegKeyW(HANDLE h, SP_DEVICE_
 }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInterfaceRegKeyA(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, DWORD res, DWORD access, HANDLE inf, const char *sect)
 {
+    if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     WCHAR *ws = sect ? tt_acp2w(sect, -1) : NULL;
     HANDLE k = tt_SetupDiCreateDeviceInterfaceRegKeyW(h, ifd, res, access, inf, ws);
     free(ws);
@@ -3087,13 +3106,13 @@ static WINAPI HANDLE tt_SetupDiCreateDeviceInterfaceRegKeyA(HANDLE h, SP_DEVICE_
 }
 static WINAPI HANDLE tt_SetupDiOpenDeviceInterfaceRegKey(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, DWORD res, DWORD access)
 {
+    if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     IfaceRef ir;
     {
         SetRef ref(h);
         if (!ref) return INVALID_HANDLE_VALUE;
         if (!iface_lookup(ref.get(), ifd, ir)) return INVALID_HANDLE_VALUE;
     }
-    if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     HANDLE key = NULL;
     LONG r = reg_open_or_create(HKEY_LOCAL_MACHINE_, iface_reg_key_path(ir), access, true, &key);
     if (r) { tt_set_last_error(r == 2 ? ERROR_KEY_DOES_NOT_EXIST : (DWORD)r); return INVALID_HANDLE_VALUE; }
@@ -3101,13 +3120,13 @@ static WINAPI HANDLE tt_SetupDiOpenDeviceInterfaceRegKey(HANDLE h, SP_DEVICE_INT
 }
 static WINAPI BOOL tt_SetupDiDeleteDeviceInterfaceRegKey(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, DWORD res)
 {
+    if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     IfaceRef ir;
     {
         SetRef ref(h);
         if (!ref) return FALSE;
         if (!iface_lookup(ref.get(), ifd, ir)) return FALSE;
     }
-    if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     LONG r = reg_delete_tree(HKEY_LOCAL_MACHINE_, iface_reg_key_path(ir));
     if (r) { tt_set_last_error((DWORD)r); return FALSE; }
     return TRUE;
@@ -3129,8 +3148,10 @@ static HANDLE open_class_reg_key(const GUID *cls, DWORD access, DWORD flags, con
     if (r) { tt_set_last_error(r == 2 ? ERROR_INVALID_CLASS : (DWORD)r); return INVALID_HANDLE_VALUE; }
     return key;
 }
-static WINAPI HANDLE tt_SetupDiOpenClassRegKeyExW(const GUID *c, DWORD a, DWORD f, const WCHAR *m, void *r) { (void)r; return open_class_reg_key(c, a, f, w2s(m)); }
-static WINAPI HANDLE tt_SetupDiOpenClassRegKeyExA(const GUID *c, DWORD a, DWORD f, const char *m, void *r) { (void)r; return open_class_reg_key(c, a, f, a2s(m)); }
+static WINAPI HANDLE tt_SetupDiOpenClassRegKeyExW(const GUID *c, DWORD a, DWORD f, const WCHAR *m, void *r)
+{ if (r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; } return open_class_reg_key(c, a, f, w2s(m)); }
+static WINAPI HANDLE tt_SetupDiOpenClassRegKeyExA(const GUID *c, DWORD a, DWORD f, const char *m, void *r)
+{ if (r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; } return open_class_reg_key(c, a, f, a2s(m)); }
 static WINAPI HANDLE tt_SetupDiOpenClassRegKey(const GUID *c, DWORD a) { return open_class_reg_key(c, a, 1, ""); }
 
 static BOOL build_class_info_list(DWORD flags, GUID *list, DWORD cap, DWORD *req, const std::string &machine)
@@ -3143,10 +3164,13 @@ static BOOL build_class_info_list(DWORD flags, GUID *list, DWORD cap, DWORD *req
     *req = n;
     if (cap < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (DWORD i = 0; i < n; i++) store_guid(&list[i], classes[i].guid);
+    tt_set_last_error(0);
     return TRUE;
 }
-static WINAPI BOOL tt_SetupDiBuildClassInfoListExW(DWORD f, GUID *l, DWORD c, DWORD *r, const WCHAR *m, void *res) { (void)res; return build_class_info_list(f, l, c, r, w2s(m)); }
-static WINAPI BOOL tt_SetupDiBuildClassInfoListExA(DWORD f, GUID *l, DWORD c, DWORD *r, const char *m, void *res) { (void)res; return build_class_info_list(f, l, c, r, a2s(m)); }
+static WINAPI BOOL tt_SetupDiBuildClassInfoListExW(DWORD f, GUID *l, DWORD c, DWORD *r, const WCHAR *m, void *res)
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return build_class_info_list(f, l, c, r, w2s(m)); }
+static WINAPI BOOL tt_SetupDiBuildClassInfoListExA(DWORD f, GUID *l, DWORD c, DWORD *r, const char *m, void *res)
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return build_class_info_list(f, l, c, r, a2s(m)); }
 static WINAPI BOOL tt_SetupDiBuildClassInfoList(DWORD f, GUID *l, DWORD c, DWORD *r) { return build_class_info_list(f, l, c, r, ""); }
 
 static BOOL class_guids_from_name(const std::string &name, GUID *out, DWORD size, DWORD *req, const std::string &machine)
@@ -3159,19 +3183,20 @@ static BOOL class_guids_from_name(const std::string &name, GUID *out, DWORD size
     for (DWORD i = 0; i < n && i < size && out; i++) store_guid(&out[i], gs[i]);
     *req = n;
     if (n > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiClassGuidsFromNameExW(const WCHAR *n, GUID *g, DWORD s, DWORD *r, const WCHAR *m, void *res)
-{ (void)res; if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return class_guids_from_name(w2s(n), g, s, r, w2s(m)); }
+{ if (res || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return class_guids_from_name(w2s(n), g, s, r, w2s(m)); }
 static WINAPI BOOL tt_SetupDiClassGuidsFromNameExA(const char *n, GUID *g, DWORD s, DWORD *r, const char *m, void *res)
-{ (void)res; if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return class_guids_from_name(a2s(n), g, s, r, a2s(m)); }
+{ if (res || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return class_guids_from_name(a2s(n), g, s, r, a2s(m)); }
 static WINAPI BOOL tt_SetupDiClassGuidsFromNameW(const WCHAR *n, GUID *g, DWORD s, DWORD *r) { return tt_SetupDiClassGuidsFromNameExW(n, g, s, r, NULL, NULL); }
 static WINAPI BOOL tt_SetupDiClassGuidsFromNameA(const char *n, GUID *g, DWORD s, DWORD *r) { return tt_SetupDiClassGuidsFromNameExA(n, g, s, r, NULL, NULL); }
 
 static BOOL class_str_from_guid(const GUID *g, void *out, DWORD size, DWORD *req, const std::string &machine, bool desc, bool wide)
 {
     if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return FALSE; }
-    if (!g) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!g) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (!out && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     GUID gg = load_guid(g);
     std::string val;
@@ -3185,12 +3210,16 @@ static BOOL class_str_from_guid(const GUID *g, void *out, DWORD size, DWORD *req
     tt_set_last_error(ERROR_INVALID_CLASS);
     return FALSE;
 }
-static WINAPI BOOL tt_SetupDiClassNameFromGuidExW(const GUID *g, WCHAR *n, DWORD s, DWORD *r, const WCHAR *m, void *res) { (void)res; return class_str_from_guid(g, n, s, r, w2s(m), false, true); }
-static WINAPI BOOL tt_SetupDiClassNameFromGuidExA(const GUID *g, char *n, DWORD s, DWORD *r, const char *m, void *res) { (void)res; return class_str_from_guid(g, n, s, r, a2s(m), false, false); }
+static WINAPI BOOL tt_SetupDiClassNameFromGuidExW(const GUID *g, WCHAR *n, DWORD s, DWORD *r, const WCHAR *m, void *res)
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return class_str_from_guid(g, n, s, r, w2s(m), false, true); }
+static WINAPI BOOL tt_SetupDiClassNameFromGuidExA(const GUID *g, char *n, DWORD s, DWORD *r, const char *m, void *res)
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return class_str_from_guid(g, n, s, r, a2s(m), false, false); }
 static WINAPI BOOL tt_SetupDiClassNameFromGuidW(const GUID *g, WCHAR *n, DWORD s, DWORD *r) { return class_str_from_guid(g, n, s, r, "", false, true); }
 static WINAPI BOOL tt_SetupDiClassNameFromGuidA(const GUID *g, char *n, DWORD s, DWORD *r) { return class_str_from_guid(g, n, s, r, "", false, false); }
-static WINAPI BOOL tt_SetupDiGetClassDescriptionExW(const GUID *g, WCHAR *d, DWORD s, DWORD *r, const WCHAR *m, void *res) { (void)res; return class_str_from_guid(g, d, s, r, w2s(m), true, true); }
-static WINAPI BOOL tt_SetupDiGetClassDescriptionExA(const GUID *g, char *d, DWORD s, DWORD *r, const char *m, void *res) { (void)res; return class_str_from_guid(g, d, s, r, a2s(m), true, false); }
+static WINAPI BOOL tt_SetupDiGetClassDescriptionExW(const GUID *g, WCHAR *d, DWORD s, DWORD *r, const WCHAR *m, void *res)
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return class_str_from_guid(g, d, s, r, w2s(m), true, true); }
+static WINAPI BOOL tt_SetupDiGetClassDescriptionExA(const GUID *g, char *d, DWORD s, DWORD *r, const char *m, void *res)
+{ if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return class_str_from_guid(g, d, s, r, a2s(m), true, false); }
 static WINAPI BOOL tt_SetupDiGetClassDescriptionW(const GUID *g, WCHAR *d, DWORD s, DWORD *r) { return class_str_from_guid(g, d, s, r, "", true, true); }
 static WINAPI BOOL tt_SetupDiGetClassDescriptionA(const GUID *g, char *d, DWORD s, DWORD *r) { return class_str_from_guid(g, d, s, r, "", true, false); }
 
@@ -3267,7 +3296,8 @@ static bool read_inf_class_info(const WCHAR *inf_path, HANDLE *out_hinf, GUID &o
 }
 static BOOL get_inf_class_common(const WCHAR *inf_name, GUID *cls_guid, void *cls_name, DWORD cls_size, DWORD *req, bool wide)
 {
-    if (!inf_name || !*inf_name || !cls_guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!inf_name || !cls_guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!*inf_name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     if (!cls_name && cls_size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     GUID g{};
     std::string name;
@@ -3285,7 +3315,8 @@ static WINAPI BOOL tt_SetupDiGetINFClassW(const WCHAR *inf, GUID *g, WCHAR *n, D
 { return get_inf_class_common(inf, g, n, s, r, true); }
 static WINAPI BOOL tt_SetupDiGetINFClassA(const char *inf, GUID *g, char *n, DWORD s, DWORD *r)
 {
-    if (!inf || !*inf || !g) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!inf || !g) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!*inf) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     WCHAR *wi = tt_acp2w(inf, -1);
     if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = get_inf_class_common(wi, g, n, s, r, false);
@@ -3294,7 +3325,12 @@ static WINAPI BOOL tt_SetupDiGetINFClassA(const char *inf, GUID *g, char *n, DWO
 }
 static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD flags, HANDLE queue)
 {
-    if (!inf || !*inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & ~0x018000C8u /* DI_NOVCP | DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY */) {
+        tt_set_last_error(ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
+    if (!inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!*inf) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     bool novcp = (flags & 0x00000008u /* DI_NOVCP */) != 0;
     if (novcp ? (!queue || queue == INVALID_HANDLE_VALUE) : (queue != NULL)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -3354,7 +3390,9 @@ static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD fl
 }
 static WINAPI BOOL tt_SetupDiInstallClassA(HWND hwnd, const char *inf, DWORD flags, HANDLE queue)
 {
-    if (!inf || !*inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & ~0x018000C8u) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (!inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!*inf) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     WCHAR *wi = tt_acp2w(inf, -1);
     if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = tt_SetupDiInstallClassW(hwnd, wi, flags, queue);
@@ -3411,7 +3449,7 @@ static WINAPI BOOL tt_SetupDiGetClassBitmapIndex(const GUID *cls, INT *out)
     int idx = class_icon_index_of(cls);
     if (idx < 0) {
         *out = 0;
-        tt_set_last_error(ERROR_NO_ASSOCIATED_CLASS);
+        tt_set_last_error(cls ? 0xE0000229u /* ERROR_NO_SUCH_CLASS_ICON */ : ERROR_NO_ASSOCIATED_CLASS);
         return FALSE;
     }
     *out = idx;
@@ -3419,8 +3457,7 @@ static WINAPI BOOL tt_SetupDiGetClassBitmapIndex(const GUID *cls, INT *out)
 }
 static WINAPI BOOL tt_SetupDiLoadClassIcon(const GUID *cls, HANDLE *large_icon, INT *mini_idx)
 {
-    if (!cls) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    int idx = class_icon_index_of(cls);
+    int idx = cls ? class_icon_index_of(cls) : 0;
     int effective = idx < 0 ? 0 : idx;
     if (large_icon) {
         HANDLE h = create_class_icon(effective, 32);
@@ -3428,6 +3465,7 @@ static WINAPI BOOL tt_SetupDiLoadClassIcon(const GUID *cls, HANDLE *large_icon, 
         *large_icon = h;
     }
     if (mini_idx) *mini_idx = effective;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI INT tt_SetupDiDrawMiniIcon(HDC hdc, RECT rc, INT idx, DWORD flags)
@@ -3471,7 +3509,7 @@ static WINAPI INT tt_SetupDiDrawMiniIcon(HDC hdc, RECT rc, INT idx, DWORD flags)
 }
 static WINAPI BOOL tt_SetupDiGetClassImageList(SP_CLASSIMAGELIST_DATA *data)
 {
-    if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!data) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     DWORD cb = 0; memcpy(&cb, data, 4);
     if (cb != sizeof *data) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     typedef HANDLE (WINAPI *ilc_t)(int, int, UINT, int, int);
@@ -3513,7 +3551,7 @@ static WINAPI BOOL tt_SetupDiGetClassImageList(SP_CLASSIMAGELIST_DATA *data)
 }
 static WINAPI BOOL tt_SetupDiDestroyClassImageList(SP_CLASSIMAGELIST_DATA *data)
 {
-    if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!data) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     SP_CLASSIMAGELIST_DATA copy;
     memcpy(&copy, data, sizeof copy);
     if (copy.cbSize != sizeof copy) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
@@ -3538,7 +3576,7 @@ static WINAPI BOOL tt_SetupDiDestroyClassImageList(SP_CLASSIMAGELIST_DATA *data)
 }
 static WINAPI BOOL tt_SetupDiGetClassImageIndex(SP_CLASSIMAGELIST_DATA *data, const GUID *cls, INT *out)
 {
-    if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!data) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     SP_CLASSIMAGELIST_DATA copy;
     memcpy(&copy, data, sizeof copy);
     if (copy.cbSize != sizeof copy) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
@@ -3616,8 +3654,9 @@ static WINAPI BOOL tt_SetupDiSetDeviceInstallParamsW(HANDLE h, SP_DEVINFO_DATA *
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    DWORD cb = 0; if (in) memcpy(&cb, in, 4);
-    if (!in || cb != sizeof *in) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!in || !tt_mem_readable(in, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cb = 0; memcpy(&cb, in, 4);
+    if (cb != sizeof *in) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     InstallParams *ip = get_install_params_slot(ref.get(), dev);
     if (!ip) return FALSE;
     SP_DEVINSTALL_PARAMS_W p; memcpy(&p, in, sizeof p);
@@ -3632,8 +3671,9 @@ static WINAPI BOOL tt_SetupDiSetDeviceInstallParamsA(HANDLE h, SP_DEVINFO_DATA *
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    DWORD cb = 0; if (in) memcpy(&cb, in, 4);
-    if (!in || cb != sizeof *in) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!in || !tt_mem_readable(in, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cb = 0; memcpy(&cb, in, 4);
+    if (cb != sizeof *in) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     InstallParams *ip = get_install_params_slot(ref.get(), dev);
     if (!ip) return FALSE;
     SP_DEVINSTALL_PARAMS_A p; memcpy(&p, in, sizeof p);
@@ -3677,6 +3717,12 @@ static WINAPI BOOL tt_SetupDiSetClassInstallParamsW(HANDLE h, SP_DEVINFO_DATA *d
 {
     SetRef ref(h);
     if (!ref) return FALSE;
+    if ((!in && size) || (in && size < sizeof(SP_CLASSINSTALL_HEADER))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (in) {
+        if (!tt_mem_readable(in, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        DWORD cb = 0; memcpy(&cb, in, 4);
+        if (cb != sizeof(SP_CLASSINSTALL_HEADER)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     int ni = -1;
     if (dev && (ni = devinfo_node(ref.get(), dev)) < 0) return FALSE;
     std::vector<uint8_t> *slot = dev ? &ref->dev_cls_params[ni] : &ref->set_cls_params;
@@ -3687,9 +3733,6 @@ static WINAPI BOOL tt_SetupDiSetClassInstallParamsW(HANDLE h, SP_DEVINFO_DATA *d
         else if (auto it = ref->dev_params.find(ni); it != ref->dev_params.end()) it->second.Flags &= ~DI_CLASSINSTALLPARAMS_;
         return TRUE;
     }
-    if (!in || size < sizeof(SP_CLASSINSTALL_HEADER)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD cb = 0; memcpy(&cb, in, 4);
-    if (cb != sizeof(SP_CLASSINSTALL_HEADER)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     slot->assign((const uint8_t *)in, (const uint8_t *)in + size);
     InstallParams &ip = dev ? ref->dev_params[ni] : ref->set_params;
     ip.Flags |= DI_CLASSINSTALLPARAMS_;
@@ -3812,8 +3855,9 @@ static BOOL get_selected_driver(HANDLE h, SP_DEVINFO_DATA *dev, void *out, bool 
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    DWORD cb = 0; if (out) memcpy(&cb, out, 4);
-    if (!out || !valid_drvinfo_cb(cb, wide)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!out || !tt_mem_readable(out, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cb = 0; memcpy(&cb, out, 4);
+    if (!valid_drvinfo_cb(cb, wide)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     const DriverState *ds = find_driver_state(ref.get(), dev);
     if (!ds) return FALSE;
     if (ds->sel_type == SPDIT_NODRIVER) { tt_set_last_error(ERROR_NO_DRIVER_SELECTED); return FALSE; }
@@ -3851,11 +3895,11 @@ static BOOL get_driver_info_detail(HANDLE h, SP_DEVINFO_DATA *dev, const void *d
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    const DriverState *ds = find_driver_state(ref.get(), dev);
-    if (!ds) return FALSE;
-    if (!drv) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!drv || !tt_mem_readable(drv, 4)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     DWORD dcb = 0; memcpy(&dcb, drv, 4);
     if (!valid_drvinfo_cb(dcb, wide)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    const DriverState *ds = find_driver_state(ref.get(), dev);
+    if (!ds) return FALSE;
     DWORD dtype = 0; ULONG_PTR res = 0;
     memcpy(&dtype, (const char *)drv + 4, 4);
     memcpy(&res, (const char *)drv + 8, sizeof(ULONG_PTR));
@@ -3981,6 +4025,7 @@ static WINAPI BOOL tt_SetupDiSelectBestCompatDrv(HANDLE h, SP_DEVINFO_DATA *dev)
 }
 static WINAPI BOOL tt_SetupDiInstallDevice(HANDLE h, SP_DEVINFO_DATA *dev)
 {
+    if (!h && !dev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     int ni = devinfo_node(ref.get(), dev);
@@ -3997,6 +4042,7 @@ static WINAPI BOOL tt_SetupDiInstallDevice(HANDLE h, SP_DEVINFO_DATA *dev)
 }
 static WINAPI BOOL tt_SetupDiInstallDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev)
 {
+    if (!h && !dev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     int ni = devinfo_node(ref.get(), dev);
@@ -4007,6 +4053,7 @@ static WINAPI BOOL tt_SetupDiInstallDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *
 }
 static WINAPI BOOL tt_SetupDiInstallDriverFiles(HANDLE h, SP_DEVINFO_DATA *dev)
 {
+    if (!h && !dev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     if (dev && devinfo_node(ref.get(), dev) < 0) return FALSE;
@@ -4021,6 +4068,7 @@ static WINAPI BOOL tt_SetupDiInstallDriverFiles(HANDLE h, SP_DEVINFO_DATA *dev)
 }
 static WINAPI BOOL tt_SetupDiRegisterCoDeviceInstallers(HANDLE h, SP_DEVINFO_DATA *dev)
 {
+    if (!h && !dev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     if (devinfo_node(ref.get(), dev) < 0) return FALSE;
@@ -4028,6 +4076,7 @@ static WINAPI BOOL tt_SetupDiRegisterCoDeviceInstallers(HANDLE h, SP_DEVINFO_DAT
 }
 static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_DATA *dev)
 {
+    if (!dif && !h && !dev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SetRef ref(h);
     if (!ref) return FALSE;
     if (dev && devinfo_node(ref.get(), dev) < 0) return FALSE;

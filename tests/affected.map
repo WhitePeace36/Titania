@@ -933,3 +933,20 @@ src/security_aclapi.cpp   ^(security|wave_859)\b
 src/wininet.cpp           ^(wininet|wave_859)\b
 src/winspool_ext.cpp      ^(printing|wave_859)\b
 src/wlanapi.cpp           ^(wave_859)\b
+
+tests/wave_863.c          ^wave_863\b
+src/wininet.cpp           ^(wininet|wave_863)\b
+src/msi_api.cpp           ^(msi|msi_patch|wave_842|wave_863)\b
+src/msi_ext.cpp           ^(msi|msi_patch|wave_842|wave_863)\b
+src/msi_package.cpp       ^(msi|msi_patch|wave_842|wave_863)\b
+src/msi_product.cpp       ^(msi|msi_patch|wave_842|wave_863)\b
+src/setupapi_inf.cpp      ^(setupapi|setupapi_and_stubs_477|wave_863)\b
+src/devenum.cpp           ^(setupapi|setupapi_and_stubs_477|wave_863)\b
+src/wldap32.cpp           ^(wldap32|wave_857|wave_863)\b
+src/iphlpapi.cpp          ^(iphlpapi|wave_841|wave_853|wave_863)\b
+src/uxtheme_ext.cpp       ^(p3_ui_core_446|wave_845|wave_863)\b
+src/shell_ext.cpp         ^(p3_ui_core_446|wave_845|wave_863)\b
+src/ansi_compat.cpp       ^(ansicompat|wave_863)\b
+src/advpack.cpp           ^(p2_inst_440|wave_863)\b
+src/rasapi32.cpp          ^(rasapi32|wave_863)\b
+src/pdh.cpp               ^(dbghelp|wave_863)\b

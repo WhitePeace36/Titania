@@ -2128,11 +2128,12 @@ static bool extract_mods_w(LDAPModW_ **mods, std::vector<ModItem> &out)
 }
 
 static ULONG do_add(LDAP_ *ld, const std::string &dn, const std::vector<ModItem> &mods,
-                    const std::vector<ParsedControl> &ctrls, bool sync, ULONG *out_msgid)
+                    const std::vector<ParsedControl> &ctrls, bool sync, ULONG *out_msgid, bool is_ext = false)
 {
+    tt_set_last_error(0);
     if (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     SessionRef s = session_acquire(ld);
-    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return sync ? LDAP_PARAM_ERROR : (out_msgid ? LDAP_PARAM_ERROR : ~0u); }
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     tt::ScopedLock l(s->lock);
     ULONG msgid = s->next_msgid++;
     s->pub.ld_msgid = msgid;
@@ -2162,11 +2163,11 @@ static ULONG do_add(LDAP_ *ld, const std::string &dn, const std::vector<ModItem>
 }
 
 static ULONG do_modify(LDAP_ *ld, const std::string &dn, const std::vector<ModItem> &mods,
-                       const std::vector<ParsedControl> &ctrls, bool sync, ULONG *out_msgid)
+                       const std::vector<ParsedControl> &ctrls, bool sync, ULONG *out_msgid, bool is_ext = false)
 {
     if (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     SessionRef s = session_acquire(ld);
-    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return sync ? LDAP_PARAM_ERROR : (out_msgid ? LDAP_PARAM_ERROR : ~0u); }
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     tt::ScopedLock l(s->lock);
     ULONG msgid = s->next_msgid++;
     s->pub.ld_msgid = msgid;
@@ -2196,11 +2197,11 @@ static ULONG do_modify(LDAP_ *ld, const std::string &dn, const std::vector<ModIt
 }
 
 static ULONG do_delete(LDAP_ *ld, const std::string &dn, const std::vector<ParsedControl> &ctrls,
-                       bool sync, ULONG *out_msgid)
+                       bool sync, ULONG *out_msgid, bool is_ext = false)
 {
     if (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     SessionRef s = session_acquire(ld);
-    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return sync ? LDAP_PARAM_ERROR : (out_msgid ? LDAP_PARAM_ERROR : ~0u); }
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     tt::ScopedLock l(s->lock);
     ULONG msgid = s->next_msgid++;
     s->pub.ld_msgid = msgid;
@@ -2223,11 +2224,11 @@ static ULONG do_delete(LDAP_ *ld, const std::string &dn, const std::vector<Parse
 
 static ULONG do_rename(LDAP_ *ld, const std::string &dn, const std::string &newrdn, const std::string &newparent,
                        bool has_parent, bool delete_old, const std::vector<ParsedControl> &ctrls,
-                       bool sync, ULONG *out_msgid)
+                       bool sync, ULONG *out_msgid, bool is_ext = false)
 {
     if (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     SessionRef s = session_acquire(ld);
-    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return sync ? LDAP_PARAM_ERROR : (out_msgid ? LDAP_PARAM_ERROR : ~0u); }
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     tt::ScopedLock l(s->lock);
     ULONG msgid = s->next_msgid++;
     s->pub.ld_msgid = msgid;
@@ -2254,11 +2255,11 @@ static ULONG do_rename(LDAP_ *ld, const std::string &dn, const std::string &newr
 
 static ULONG do_compare(LDAP_ *ld, const std::string &dn, const std::string &attr,
                         const std::vector<uint8_t> &val, const std::vector<ParsedControl> &ctrls,
-                        bool sync, ULONG *out_msgid)
+                        bool sync, ULONG *out_msgid, bool is_ext = false)
 {
     if (out_msgid && !probe_write(out_msgid, sizeof(*out_msgid))) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     SessionRef s = session_acquire(ld);
-    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return sync ? LDAP_PARAM_ERROR : (out_msgid ? LDAP_PARAM_ERROR : ~0u); }
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return (sync || is_ext) ? LDAP_PARAM_ERROR : ~0u; }
     tt::ScopedLock l(s->lock);
     ULONG msgid = s->next_msgid++;
     s->pub.ld_msgid = msgid;
@@ -2382,7 +2383,7 @@ static CDECL BerElement_ *tt_ber_alloc_t(INT options)
 
 static CDECL BerElement_ *tt_ber_init(BERVAL_ *bv)
 {
-    if (!probe_read(bv, sizeof(*bv)) || bv->bv_len > BER_MAX_BYTES) return nullptr;
+    if (!probe_read(bv, sizeof(*bv)) || !bv->bv_val || bv->bv_len > BER_MAX_BYTES) return nullptr;
     if (bv->bv_len && !probe_read(bv->bv_val, bv->bv_len)) return nullptr;
     BerImpl *b = new (std::nothrow) BerImpl();
     if (!b) return nullptr;
@@ -2432,6 +2433,7 @@ static CDECL INT tt_ber_flatten(BerElement_ *ber, BERVAL_ **out)
 
 static CDECL ULONG tt_ber_peek_tag(BerElement_ *ber, ULONG *len)
 {
+    if (!ber) return LDAP_PARAM_ERROR;
     BerImpl *b = ber_impl(ber);
     if (!b || (len && !probe_write(len, sizeof(*len)))) return LBER_DEFAULT_VAL;
     ULONG tag = 0;
@@ -2444,6 +2446,7 @@ static CDECL ULONG tt_ber_peek_tag(BerElement_ *ber, ULONG *len)
 
 static CDECL ULONG tt_ber_skip_tag(BerElement_ *ber, ULONG *len)
 {
+    if (!ber) return LDAP_PARAM_ERROR;
     BerImpl *b = ber_impl(ber);
     if (!b || (len && !probe_write(len, sizeof(*len)))) return LBER_DEFAULT_VAL;
     ULONG tag = 0;
@@ -2457,6 +2460,7 @@ static CDECL ULONG tt_ber_skip_tag(BerElement_ *ber, ULONG *len)
 
 static CDECL ULONG tt_ber_first_element(BerElement_ *ber, ULONG *len, char **cookie)
 {
+    if (!ber) return LDAP_PARAM_ERROR;
     BerImpl *b = ber_impl(ber);
     if (!b || !probe_write(cookie, sizeof(*cookie)) || (len && !probe_write(len, sizeof(*len))))
         return LBER_DEFAULT_VAL;
@@ -2482,6 +2486,7 @@ static CDECL ULONG tt_ber_first_element(BerElement_ *ber, ULONG *len, char **coo
  * ber_next_element checks container end and peeks tag/length at current b->pos without skipping. */
 static CDECL ULONG tt_ber_next_element(BerElement_ *ber, ULONG *len, char *cookie)
 {
+    if (!ber) return LDAP_PARAM_ERROR;
     BerImpl *b = ber_impl(ber);
     if (!b || (len && !probe_write(len, sizeof(*len)))) return LBER_DEFAULT_VAL;
     size_t end_off = std::min((size_t)(uintptr_t)cookie, b->buf.size());
@@ -2859,7 +2864,7 @@ done:
  * Exported WinLDAP functions (all CDECL)
  * ============================================================================ */
 
-static CDECL ULONG tt_LdapGetLastError(void) { return tls_last_error; }
+static CDECL ULONG tt_LdapGetLastError(void) { tt_set_last_error(0); return tls_last_error; }
 
 static CDECL ULONG tt_LdapMapErrorToWin32(ULONG err)
 {
@@ -2889,7 +2894,7 @@ static CDECL INT tt_LdapUTF8ToUnicode(LPCSTR src, INT cch_src, LPWSTR dst, INT c
         }
         slen = cch_src;
     }
-    if (slen == 0) return 0;
+    if (slen == 0) { tt_set_last_error(87); return 0; }
     if (cch_dst == 0) return tt_utf8_to_utf16(src, slen, nullptr, 0);
     size_t dst_bytes = 0;
     if (!tt::checked_mul((size_t)cch_dst, sizeof(WCHAR), &dst_bytes) || !probe_write(dst, dst_bytes)) {
@@ -2924,7 +2929,7 @@ static CDECL INT tt_LdapUnicodeToUTF8(LPCWSTR src, INT cch_src, LPSTR dst, INT c
         }
         wlen = cch_src;
     }
-    if (wlen == 0) return 0;
+    if (wlen == 0) { tt_set_last_error(87); return 0; }
     if (cch_dst == 0) return tt_utf16_to_utf8(src, wlen, nullptr, 0);
     if (!probe_write(dst, (size_t)cch_dst)) {
         tt_set_last_error(87);
@@ -3128,21 +3133,34 @@ static CDECL LDAP_ *tt_ldap_openW(WCHAR *host, ULONG port)
     return &s->pub;
 }
 
+static bool cldap_host_valid(const std::string &h)
+{
+    if (h.empty()) return true;
+    for (unsigned char c : h)
+        if (c == '\\' || c == '/' || c < 0x20) return false;
+    return true;
+}
 static CDECL LDAP_ *tt_cldap_openA(char *host, ULONG port)
 {
+    if (!host) { set_ldap_err(nullptr, LDAP_SERVER_DOWN); tt_set_last_error(58 /* ERROR_BAD_NET_RESP */); return nullptr; }
     bool ok = true;
     std::string h = acp_to_utf8_safe(host, &ok);
     if (!ok) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return nullptr; }
+    if (!cldap_host_valid(h)) { set_ldap_err(nullptr, LDAP_SERVER_DOWN); tt_set_last_error(58); return nullptr; }
     LdapSession *s = session_create(h, port, false, true);
+    if (s) tt_set_last_error(0);
     return s ? &s->pub : nullptr;
 }
 
 static CDECL LDAP_ *tt_cldap_openW(WCHAR *host, ULONG port)
 {
+    if (!host) { set_ldap_err(nullptr, LDAP_SERVER_DOWN); tt_set_last_error(58 /* ERROR_BAD_NET_RESP */); return nullptr; }
     bool ok = true;
     std::string h = wide_to_utf8_safe(host, &ok);
     if (!ok) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return nullptr; }
+    if (!cldap_host_valid(h)) { set_ldap_err(nullptr, LDAP_SERVER_DOWN); tt_set_last_error(58); return nullptr; }
     LdapSession *s = session_create(h, port, false, true);
+    if (s) tt_set_last_error(0);
     return s ? &s->pub : nullptr;
 }
 
@@ -3188,10 +3206,13 @@ static CDECL ULONG tt_ldap_unbind_s(LDAP_ *ld) { return tt_ldap_unbind(ld); }
 static CDECL ULONG tt_ldap_startup(LDAP_VERSION_INFO_ *version, HANDLE *instance)
 {
     if (version) {
-        if (!probe_read(version, sizeof(*version)) || !probe_write(version, sizeof(*version)) ||
-            version->lv_size < sizeof(LDAP_VERSION_INFO_)) {
+        if (!probe_read(version, sizeof(*version)) || !probe_write(version, sizeof(*version))) {
             set_ldap_err(nullptr, LDAP_PARAM_ERROR);
             return LDAP_PARAM_ERROR;
+        }
+        if (version->lv_size != sizeof(LDAP_VERSION_INFO_)) {
+            set_ldap_err(nullptr, LDAP_OPERATIONS_ERROR);
+            return LDAP_OPERATIONS_ERROR;
         }
         version->lv_major = 1;
         version->lv_minor = 1;
@@ -3208,13 +3229,13 @@ static CDECL ULONG tt_ldap_cleanup(HANDLE instance)
 {
     (void)instance;
     set_ldap_err(nullptr, LDAP_SUCCESS);
+    tt_set_last_error(0);
     return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_set_dbg_flags(ULONG flags)
 {
-    g_dbg_flags.store(flags, std::memory_order_relaxed);
-    return LDAP_SUCCESS;
+    return g_dbg_flags.exchange(flags, std::memory_order_relaxed);
 }
 
 /* L6: exact void return matching winldap.h */
@@ -3258,7 +3279,7 @@ static ULONG get_option_common(LDAP_ *ld, INT option, void *outvalue, bool wide)
         if (wide) {
             if (!probe_read(outvalue, sizeof(LDAPAPIInfoW_)) || !probe_write(outvalue, sizeof(LDAPAPIInfoW_))) return LDAP_PARAM_ERROR;
             auto *ai = (LDAPAPIInfoW_ *)outvalue;
-            if (ai->ldapai_info_version != 1) return LDAP_PARAM_ERROR;
+            if (ai->ldapai_info_version != 1) return LDAP_UNWILLING_TO_PERFORM;
             ai->ldapai_api_version = 2004;
             ai->ldapai_protocol_version = LDAP_VERSION3_;
             ai->ldapai_extensions = nullptr;
@@ -3267,7 +3288,7 @@ static ULONG get_option_common(LDAP_ *ld, INT option, void *outvalue, bool wide)
         } else {
             if (!probe_read(outvalue, sizeof(LDAPAPIInfoA_)) || !probe_write(outvalue, sizeof(LDAPAPIInfoA_))) return LDAP_PARAM_ERROR;
             auto *ai = (LDAPAPIInfoA_ *)outvalue;
-            if (ai->ldapai_info_version != 1) return LDAP_PARAM_ERROR;
+            if (ai->ldapai_info_version != 1) return LDAP_UNWILLING_TO_PERFORM;
             ai->ldapai_api_version = 2004;
             ai->ldapai_protocol_version = LDAP_VERSION3_;
             ai->ldapai_extensions = nullptr;
@@ -3448,50 +3469,58 @@ static CDECL ULONG tt_ldap_set_optionW(LDAP_ *ld, INT option, void *invalue)  { 
 
 static CDECL ULONG tt_ldap_bindA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 {
+    tt_set_last_error(0);
+    SessionRef s = session_acquire(ld);
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
     if (method != LDAP_AUTH_SIMPLE_) {
-        SessionRef s = session_acquire(ld);
-        set_ldap_err(s ? &s->pub : nullptr, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+        set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
         return ~0u;
     }
     bool ok1 = true, ok2 = true;
     std::string d = acp_to_utf8_safe(dn, &ok1), c = acp_to_utf8_safe(cred, &ok2);
-    if (!ok1 || !ok2) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
+    if (!ok1 || !ok2) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return ~0u; }
     return do_bind(ld, d, c, LDAP_AUTH_SIMPLE_, "", nullptr, {}, false, nullptr, nullptr);
 }
 static CDECL ULONG tt_ldap_bindW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method)
 {
+    tt_set_last_error(0);
+    SessionRef s = session_acquire(ld);
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
     if (method != LDAP_AUTH_SIMPLE_) {
-        SessionRef s = session_acquire(ld);
-        set_ldap_err(s ? &s->pub : nullptr, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+        set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
         return ~0u;
     }
     bool ok1 = true, ok2 = true;
     std::string d = wide_to_utf8_safe(dn, &ok1), c = wide_to_utf8_safe(cred, &ok2);
-    if (!ok1 || !ok2) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
+    if (!ok1 || !ok2) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return ~0u; }
     return do_bind(ld, d, c, LDAP_AUTH_SIMPLE_, "", nullptr, {}, false, nullptr, nullptr);
 }
 static CDECL ULONG tt_ldap_bind_sA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 {
+    tt_set_last_error(0);
+    SessionRef s = session_acquire(ld);
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     if (method != LDAP_AUTH_SIMPLE_) {
-        SessionRef s = session_acquire(ld);
-        set_ldap_err(s ? &s->pub : nullptr, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+        set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
         return LDAP_AUTH_METHOD_NOT_SUPPORTED;
     }
     bool ok1 = true, ok2 = true;
     std::string d = acp_to_utf8_safe(dn, &ok1), c = acp_to_utf8_safe(cred, &ok2);
-    if (!ok1 || !ok2) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!ok1 || !ok2) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     return do_bind(ld, d, c, LDAP_AUTH_SIMPLE_, "", nullptr, {}, true, nullptr, nullptr);
 }
 static CDECL ULONG tt_ldap_bind_sW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method)
 {
+    tt_set_last_error(0);
+    SessionRef s = session_acquire(ld);
+    if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     if (method != LDAP_AUTH_SIMPLE_) {
-        SessionRef s = session_acquire(ld);
-        set_ldap_err(s ? &s->pub : nullptr, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+        set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
         return LDAP_AUTH_METHOD_NOT_SUPPORTED;
     }
     bool ok1 = true, ok2 = true;
     std::string d = wide_to_utf8_safe(dn, &ok1), c = wide_to_utf8_safe(cred, &ok2);
-    if (!ok1 || !ok2) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!ok1 || !ok2) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     return do_bind(ld, d, c, LDAP_AUTH_SIMPLE_, "", nullptr, {}, true, nullptr, nullptr);
 }
 static CDECL ULONG tt_ldap_simple_bindA(LDAP_ *ld, char *dn, char *passwd)
@@ -3670,32 +3699,32 @@ static CDECL ULONG tt_ldap_search_ext_sW(LDAP_ *ld, WCHAR *base, ULONG scope, WC
 
 /* ---- Add / Modify / Delete / Rename / Compare ---- */
 
-static CDECL ULONG tt_ldap_addA(LDAP_ *ld, char *dn, LDAPModA_ *attrs[]) { bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_a(attrs, m)) ? do_add(ld, d, m, {}, false, nullptr) : ~0u; }
-static CDECL ULONG tt_ldap_addW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *attrs[]) { bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_w(attrs, m)) ? do_add(ld, d, m, {}, false, nullptr) : ~0u; }
-static CDECL ULONG tt_ldap_add_sA(LDAP_ *ld, char *dn, LDAPModA_ *attrs[]) { bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_a(attrs, m)) ? do_add(ld, d, m, {}, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_add_sW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *attrs[]) { bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_w(attrs, m)) ? do_add(ld, d, m, {}, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_add_extA(LDAP_ *ld, char *dn, LDAPModA_ *attrs[], LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_a(attrs, m) && extract_controls_a(sc, c)) ? do_add(ld, d, m, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_add_extW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *attrs[], LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_w(attrs, m) && extract_controls_w(sc, c)) ? do_add(ld, d, m, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_add_ext_sA(LDAP_ *ld, char *dn, LDAPModA_ *attrs[], LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_a(attrs, m) && extract_controls_a(sc, c)) ? do_add(ld, d, m, c, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_add_ext_sW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *attrs[], LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_w(attrs, m) && extract_controls_w(sc, c)) ? do_add(ld, d, m, c, true, nullptr) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_addA(LDAP_ *ld, char *dn, LDAPModA_ *attrs[]) { tt_set_last_error(0); bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_a(attrs, m)) ? do_add(ld, d, m, {}, false, nullptr) : ~0u; }
+static CDECL ULONG tt_ldap_addW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *attrs[]) { tt_set_last_error(0); bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_w(attrs, m)) ? do_add(ld, d, m, {}, false, nullptr) : ~0u; }
+static CDECL ULONG tt_ldap_add_sA(LDAP_ *ld, char *dn, LDAPModA_ *attrs[]) { tt_set_last_error(0); bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_a(attrs, m)) ? do_add(ld, d, m, {}, true, nullptr) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_add_sW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *attrs[]) { tt_set_last_error(0); bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_w(attrs, m)) ? do_add(ld, d, m, {}, true, nullptr) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_add_extA(LDAP_ *ld, char *dn, LDAPModA_ *attrs[], LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; tt_set_last_error(0); bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_a(attrs, m) && extract_controls_a(sc, c)) ? do_add(ld, d, m, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_add_extW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *attrs[], LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; tt_set_last_error(0); bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_w(attrs, m) && extract_controls_w(sc, c)) ? do_add(ld, d, m, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_add_ext_sA(LDAP_ *ld, char *dn, LDAPModA_ *attrs[], LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; tt_set_last_error(0); bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_a(attrs, m) && extract_controls_a(sc, c)) ? do_add(ld, d, m, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_add_ext_sW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *attrs[], LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; tt_set_last_error(0); bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_w(attrs, m) && extract_controls_w(sc, c)) ? do_add(ld, d, m, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
 
 static CDECL ULONG tt_ldap_modifyA(LDAP_ *ld, char *dn, LDAPModA_ *mods[]) { bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_a(mods, m)) ? do_modify(ld, d, m, {}, false, nullptr) : ~0u; }
 static CDECL ULONG tt_ldap_modifyW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *mods[]) { bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_w(mods, m)) ? do_modify(ld, d, m, {}, false, nullptr) : ~0u; }
 static CDECL ULONG tt_ldap_modify_sA(LDAP_ *ld, char *dn, LDAPModA_ *mods[]) { bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_a(mods, m)) ? do_modify(ld, d, m, {}, true, nullptr) : LDAP_PARAM_ERROR; }
 static CDECL ULONG tt_ldap_modify_sW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *mods[]) { bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; return (ok && extract_mods_w(mods, m)) ? do_modify(ld, d, m, {}, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_modify_extA(LDAP_ *ld, char *dn, LDAPModA_ *mods[], LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_a(mods, m) && extract_controls_a(sc, c)) ? do_modify(ld, d, m, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_modify_extW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *mods[], LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_w(mods, m) && extract_controls_w(sc, c)) ? do_modify(ld, d, m, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_modify_ext_sA(LDAP_ *ld, char *dn, LDAPModA_ *mods[], LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_a(mods, m) && extract_controls_a(sc, c)) ? do_modify(ld, d, m, c, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_modify_ext_sW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *mods[], LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_w(mods, m) && extract_controls_w(sc, c)) ? do_modify(ld, d, m, c, true, nullptr) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_modify_extA(LDAP_ *ld, char *dn, LDAPModA_ *mods[], LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_a(mods, m) && extract_controls_a(sc, c)) ? do_modify(ld, d, m, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_modify_extW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *mods[], LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_w(mods, m) && extract_controls_w(sc, c)) ? do_modify(ld, d, m, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_modify_ext_sA(LDAP_ *ld, char *dn, LDAPModA_ *mods[], LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_a(mods, m) && extract_controls_a(sc, c)) ? do_modify(ld, d, m, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_modify_ext_sW(LDAP_ *ld, WCHAR *dn, LDAPModW_ *mods[], LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ModItem> m; std::vector<ParsedControl> c; return (ok && extract_mods_w(mods, m) && extract_controls_w(sc, c)) ? do_modify(ld, d, m, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
 
 static CDECL ULONG tt_ldap_deleteA(LDAP_ *ld, char *dn) { bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); return ok ? do_delete(ld, d, {}, false, nullptr) : ~0u; }
 static CDECL ULONG tt_ldap_deleteW(LDAP_ *ld, WCHAR *dn) { bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); return ok ? do_delete(ld, d, {}, false, nullptr) : ~0u; }
 static CDECL ULONG tt_ldap_delete_sA(LDAP_ *ld, char *dn) { bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); return ok ? do_delete(ld, d, {}, true, nullptr) : LDAP_PARAM_ERROR; }
 static CDECL ULONG tt_ldap_delete_sW(LDAP_ *ld, WCHAR *dn) { bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); return ok ? do_delete(ld, d, {}, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_delete_extA(LDAP_ *ld, char *dn, LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ParsedControl> c; return (ok && extract_controls_a(sc, c)) ? do_delete(ld, d, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_delete_extW(LDAP_ *ld, WCHAR *dn, LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ParsedControl> c; return (ok && extract_controls_w(sc, c)) ? do_delete(ld, d, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_delete_ext_sA(LDAP_ *ld, char *dn, LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ParsedControl> c; return (ok && extract_controls_a(sc, c)) ? do_delete(ld, d, c, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_delete_ext_sW(LDAP_ *ld, WCHAR *dn, LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ParsedControl> c; return (ok && extract_controls_w(sc, c)) ? do_delete(ld, d, c, true, nullptr) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_delete_extA(LDAP_ *ld, char *dn, LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ParsedControl> c; return (ok && extract_controls_a(sc, c)) ? do_delete(ld, d, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_delete_extW(LDAP_ *ld, WCHAR *dn, LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ParsedControl> c; return (ok && extract_controls_w(sc, c)) ? do_delete(ld, d, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_delete_ext_sA(LDAP_ *ld, char *dn, LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool ok = true; std::string d = acp_to_utf8_safe(dn, &ok); std::vector<ParsedControl> c; return (ok && extract_controls_a(sc, c)) ? do_delete(ld, d, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_delete_ext_sW(LDAP_ *ld, WCHAR *dn, LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool ok = true; std::string d = wide_to_utf8_safe(dn, &ok); std::vector<ParsedControl> c; return (ok && extract_controls_w(sc, c)) ? do_delete(ld, d, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
 
 static CDECL ULONG tt_ldap_modrdnA(LDAP_ *ld, char *dn, char *newrdn) { bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), r = acp_to_utf8_safe(newrdn, &o2); return (o1 && o2) ? do_rename(ld, d, r, "", false, true, {}, false, nullptr) : ~0u; }
 static CDECL ULONG tt_ldap_modrdnW(LDAP_ *ld, WCHAR *dn, WCHAR *newrdn) { bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), r = wide_to_utf8_safe(newrdn, &o2); return (o1 && o2) ? do_rename(ld, d, r, "", false, true, {}, false, nullptr) : ~0u; }
@@ -3705,10 +3734,10 @@ static CDECL ULONG tt_ldap_modrdn2A(LDAP_ *ld, char *dn, char *newrdn, INT del) 
 static CDECL ULONG tt_ldap_modrdn2W(LDAP_ *ld, WCHAR *dn, WCHAR *newrdn, INT del) { bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), r = wide_to_utf8_safe(newrdn, &o2); return (o1 && o2) ? do_rename(ld, d, r, "", false, del != 0, {}, false, nullptr) : ~0u; }
 static CDECL ULONG tt_ldap_modrdn2_sA(LDAP_ *ld, char *dn, char *newrdn, INT del) { bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), r = acp_to_utf8_safe(newrdn, &o2); return (o1 && o2) ? do_rename(ld, d, r, "", false, del != 0, {}, true, nullptr) : LDAP_PARAM_ERROR; }
 static CDECL ULONG tt_ldap_modrdn2_sW(LDAP_ *ld, WCHAR *dn, WCHAR *newrdn, INT del) { bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), r = wide_to_utf8_safe(newrdn, &o2); return (o1 && o2) ? do_rename(ld, d, r, "", false, del != 0, {}, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_rename_extA(LDAP_ *ld, char *dn, char *newrdn, char *newparent, INT del, LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool o1 = true, o2 = true, o3 = true; std::string d = acp_to_utf8_safe(dn, &o1), r = acp_to_utf8_safe(newrdn, &o2), p = acp_to_utf8_safe(newparent, &o3); std::vector<ParsedControl> c; return (o1 && o2 && o3 && extract_controls_a(sc, c)) ? do_rename(ld, d, r, p, newparent != nullptr, del != 0, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_rename_extW(LDAP_ *ld, WCHAR *dn, WCHAR *newrdn, WCHAR *newparent, INT del, LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool o1 = true, o2 = true, o3 = true; std::string d = wide_to_utf8_safe(dn, &o1), r = wide_to_utf8_safe(newrdn, &o2), p = wide_to_utf8_safe(newparent, &o3); std::vector<ParsedControl> c; return (o1 && o2 && o3 && extract_controls_w(sc, c)) ? do_rename(ld, d, r, p, newparent != nullptr, del != 0, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_rename_ext_sA(LDAP_ *ld, char *dn, char *newrdn, char *newparent, INT del, LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool o1 = true, o2 = true, o3 = true; std::string d = acp_to_utf8_safe(dn, &o1), r = acp_to_utf8_safe(newrdn, &o2), p = acp_to_utf8_safe(newparent, &o3); std::vector<ParsedControl> c; return (o1 && o2 && o3 && extract_controls_a(sc, c)) ? do_rename(ld, d, r, p, newparent != nullptr, del != 0, c, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_rename_ext_sW(LDAP_ *ld, WCHAR *dn, WCHAR *newrdn, WCHAR *newparent, INT del, LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool o1 = true, o2 = true, o3 = true; std::string d = wide_to_utf8_safe(dn, &o1), r = wide_to_utf8_safe(newrdn, &o2), p = wide_to_utf8_safe(newparent, &o3); std::vector<ParsedControl> c; return (o1 && o2 && o3 && extract_controls_w(sc, c)) ? do_rename(ld, d, r, p, newparent != nullptr, del != 0, c, true, nullptr) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_rename_extA(LDAP_ *ld, char *dn, char *newrdn, char *newparent, INT del, LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool o1 = true, o2 = true, o3 = true; std::string d = acp_to_utf8_safe(dn, &o1), r = acp_to_utf8_safe(newrdn, &o2), p = acp_to_utf8_safe(newparent, &o3); std::vector<ParsedControl> c; return (o1 && o2 && o3 && extract_controls_a(sc, c)) ? do_rename(ld, d, r, p, newparent != nullptr, del != 0, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_rename_extW(LDAP_ *ld, WCHAR *dn, WCHAR *newrdn, WCHAR *newparent, INT del, LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool o1 = true, o2 = true, o3 = true; std::string d = wide_to_utf8_safe(dn, &o1), r = wide_to_utf8_safe(newrdn, &o2), p = wide_to_utf8_safe(newparent, &o3); std::vector<ParsedControl> c; return (o1 && o2 && o3 && extract_controls_w(sc, c)) ? do_rename(ld, d, r, p, newparent != nullptr, del != 0, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_rename_ext_sA(LDAP_ *ld, char *dn, char *newrdn, char *newparent, INT del, LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool o1 = true, o2 = true, o3 = true; std::string d = acp_to_utf8_safe(dn, &o1), r = acp_to_utf8_safe(newrdn, &o2), p = acp_to_utf8_safe(newparent, &o3); std::vector<ParsedControl> c; return (o1 && o2 && o3 && extract_controls_a(sc, c)) ? do_rename(ld, d, r, p, newparent != nullptr, del != 0, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_rename_ext_sW(LDAP_ *ld, WCHAR *dn, WCHAR *newrdn, WCHAR *newparent, INT del, LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool o1 = true, o2 = true, o3 = true; std::string d = wide_to_utf8_safe(dn, &o1), r = wide_to_utf8_safe(newrdn, &o2), p = wide_to_utf8_safe(newparent, &o3); std::vector<ParsedControl> c; return (o1 && o2 && o3 && extract_controls_w(sc, c)) ? do_rename(ld, d, r, p, newparent != nullptr, del != 0, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
 
 static bool cmp_val_a(const char *v, const BERVAL_ *bv, std::vector<uint8_t> &out)
 {
@@ -3750,15 +3779,16 @@ static CDECL ULONG tt_ldap_compareA(LDAP_ *ld, char *dn, char *attr, char *val) 
 static CDECL ULONG tt_ldap_compareW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val) { bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; return (o1 && o2 && cmp_val_w(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, false, nullptr) : ~0u; }
 static CDECL ULONG tt_ldap_compare_sA(LDAP_ *ld, char *dn, char *attr, char *val) { bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), a = acp_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; return (o1 && o2 && cmp_val_a(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, true, nullptr) : LDAP_PARAM_ERROR; }
 static CDECL ULONG tt_ldap_compare_sW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val) { bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; return (o1 && o2 && cmp_val_w(val, nullptr, v)) ? do_compare(ld, d, a, v, {}, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_compare_extA(LDAP_ *ld, char *dn, char *attr, char *val, BERVAL_ *data, LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), a = acp_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; std::vector<ParsedControl> c; return (o1 && o2 && cmp_val_a(val, data, v) && extract_controls_a(sc, c)) ? do_compare(ld, d, a, v, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_compare_extW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val, BERVAL_ *data, LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; std::vector<ParsedControl> c; return (o1 && o2 && cmp_val_w(val, data, v) && extract_controls_w(sc, c)) ? do_compare(ld, d, a, v, c, false, id) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_compare_ext_sA(LDAP_ *ld, char *dn, char *attr, char *val, BERVAL_ *data, LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), a = acp_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; std::vector<ParsedControl> c; return (o1 && o2 && cmp_val_a(val, data, v) && extract_controls_a(sc, c)) ? do_compare(ld, d, a, v, c, true, nullptr) : LDAP_PARAM_ERROR; }
-static CDECL ULONG tt_ldap_compare_ext_sW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val, BERVAL_ *data, LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; std::vector<ParsedControl> c; return (o1 && o2 && cmp_val_w(val, data, v) && extract_controls_w(sc, c)) ? do_compare(ld, d, a, v, c, true, nullptr) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_compare_extA(LDAP_ *ld, char *dn, char *attr, char *val, BERVAL_ *data, LDAPControlA_ **sc, LDAPControlA_ **cc, ULONG *id) { (void)cc; bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), a = acp_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; std::vector<ParsedControl> c; return (o1 && o2 && cmp_val_a(val, data, v) && extract_controls_a(sc, c)) ? do_compare(ld, d, a, v, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_compare_extW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val, BERVAL_ *data, LDAPControlW_ **sc, LDAPControlW_ **cc, ULONG *id) { (void)cc; bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; std::vector<ParsedControl> c; return (o1 && o2 && cmp_val_w(val, data, v) && extract_controls_w(sc, c)) ? do_compare(ld, d, a, v, c, false, id, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_compare_ext_sA(LDAP_ *ld, char *dn, char *attr, char *val, BERVAL_ *data, LDAPControlA_ **sc, LDAPControlA_ **cc) { (void)cc; bool o1 = true, o2 = true; std::string d = acp_to_utf8_safe(dn, &o1), a = acp_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; std::vector<ParsedControl> c; return (o1 && o2 && cmp_val_a(val, data, v) && extract_controls_a(sc, c)) ? do_compare(ld, d, a, v, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
+static CDECL ULONG tt_ldap_compare_ext_sW(LDAP_ *ld, WCHAR *dn, WCHAR *attr, WCHAR *val, BERVAL_ *data, LDAPControlW_ **sc, LDAPControlW_ **cc) { (void)cc; bool o1 = true, o2 = true; std::string d = wide_to_utf8_safe(dn, &o1), a = wide_to_utf8_safe(attr, &o2); std::vector<uint8_t> v; std::vector<ParsedControl> c; return (o1 && o2 && cmp_val_w(val, data, v) && extract_controls_w(sc, c)) ? do_compare(ld, d, a, v, c, true, nullptr, true) : LDAP_PARAM_ERROR; }
 
 /* ---- Abandon / Extended Op / StartTLS / StopTLS ---- */
 
 static CDECL ULONG tt_ldap_abandon(LDAP_ *ld, ULONG msgid)
 {
+    if (!ld) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); tt_set_last_error(0); return ~0u; }
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     tt::ScopedLock l(s->lock);
@@ -3929,20 +3959,24 @@ static CDECL ULONG tt_ldap_msgfree(LDAPMessage_ *res)
 
 static CDECL ULONG tt_ldap_result2error(LDAP_ *ld, LDAPMessage_ *res, ULONG freeit)
 {
+    if (!ld && !res) { set_ldap_err(nullptr, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
     SessionRef s = session_acquire(ld);
-    if (!probe_read(res, sizeof(*res))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!s || !res || !track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res))) {
+        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
     LDAPMessage_ *cur = res;
     while (cur->lm_chain && (cur->lm_msgtype == LDAP_RES_SEARCH_ENTRY_ || cur->lm_msgtype == LDAP_RES_REFERRAL_))
         cur = cur->lm_chain;
     ULONG rc = cur->lm_returncode;
-    set_ldap_err(s ? &s->pub : nullptr, rc);
+    set_ldap_err(&s->pub, rc);
     if (freeit) free_ldap_msg_chain_tracked(res);
     return rc;
 }
 
 static CDECL LDAP_ *tt_ldap_conn_from_msg(LDAP_ *ld, LDAPMessage_ *res)
 {
-    if (!probe_read(res, sizeof(*res))) {
+    if (!res || !track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res))) {
         SessionRef s = session_acquire(ld);
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return nullptr;
@@ -4151,7 +4185,10 @@ static CDECL ULONG tt_ldap_parse_resultA(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
                                          char **errmsg, char ***referrals, LDAPControlA_ ***sctrls, BOOLEAN freeit)
 {
     SessionRef s = session_acquire(ld);
-    if (!probe_read(res, sizeof(*res))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!s || !res || !track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res))) {
+        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
     if ((retcode && !probe_write(retcode, sizeof(*retcode))) ||
         (matched && !probe_write(matched, sizeof(*matched))) ||
         (errmsg && !probe_write(errmsg, sizeof(*errmsg))) ||
@@ -4200,7 +4237,10 @@ static CDECL ULONG tt_ldap_parse_resultW(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
                                          WCHAR **errmsg, WCHAR ***referrals, LDAPControlW_ ***sctrls, BOOLEAN freeit)
 {
     SessionRef s = session_acquire(ld);
-    if (!probe_read(res, sizeof(*res))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!s || !res || !track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res))) {
+        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
     if ((retcode && !probe_write(retcode, sizeof(*retcode))) ||
         (matched && !probe_write(matched, sizeof(*matched))) ||
         (errmsg && !probe_write(errmsg, sizeof(*errmsg))) ||
@@ -4332,7 +4372,7 @@ static CDECL WCHAR **tt_ldap_explode_dnW(WCHAR *dn, ULONG notypes)
     if (!dn) return nullptr;
     bool ok = true;
     std::string u = wide_to_utf8_safe(dn, &ok);
-    if (!ok) return nullptr;
+    if (!ok || u.empty() || u.find('=') == std::string::npos) return nullptr;
     auto parts = split_dn_utf8(u, notypes != 0);
     WCHAR **arr = (WCHAR **)calloc(parts.size() + 1, sizeof(WCHAR *));
     if (!arr) return nullptr;
@@ -4443,22 +4483,33 @@ static CDECL ULONG tt_ldap_escape_filter_elementW(char *src, ULONG srclen, WCHAR
 
 static CDECL ULONG tt_ldap_check_filterA(LDAP_ *ld, char *filter)
 {
-    SessionRef s = session_acquire(ld);
+    SessionRef s = ld ? session_acquire(ld) : SessionRef();
+    if (ld && !s) {
+        bool ok0 = true;
+        std::string f0 = acp_to_utf8_safe(filter, &ok0);
+        if (ok0 && filter && f0.empty()) tt_set_last_error(87);
+        set_ldap_err(nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
+    if (!filter) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     bool ok = true;
     std::string f = acp_to_utf8_safe(filter, &ok);
+    if (!ok || f.empty()) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::vector<uint8_t> tmp;
-    ULONG rc = (ok && filter && encode_ldap_filter(f, tmp)) ? LDAP_SUCCESS : LDAP_FILTER_ERROR;
+    ULONG rc = encode_ldap_filter(f, tmp) ? LDAP_SUCCESS : LDAP_FILTER_ERROR;
     set_ldap_err(s ? &s->pub : nullptr, rc);
     return rc;
 }
 
 static CDECL ULONG tt_ldap_check_filterW(LDAP_ *ld, WCHAR *filter)
 {
-    SessionRef s = session_acquire(ld);
+    SessionRef s = ld ? session_acquire(ld) : SessionRef();
+    if ((ld && !s) || !filter) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     bool ok = true;
     std::string f = wide_to_utf8_safe(filter, &ok);
+    if (!ok || f.empty()) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::vector<uint8_t> tmp;
-    ULONG rc = (ok && filter && encode_ldap_filter(f, tmp)) ? LDAP_SUCCESS : LDAP_FILTER_ERROR;
+    ULONG rc = encode_ldap_filter(f, tmp) ? LDAP_SUCCESS : LDAP_FILTER_ERROR;
     set_ldap_err(s ? &s->pub : nullptr, rc);
     return rc;
 }
@@ -4483,9 +4534,9 @@ static bool encode_page_control_val(ULONG page_size, const BERVAL_ *cookie, std:
 static CDECL ULONG tt_ldap_create_page_controlA(LDAP_ *ld, ULONG page_size, BERVAL_ *cookie, UCHAR is_crit, LDAPControlA_ **ctrl)
 {
     SessionRef s = session_acquire(ld);
-    if (!probe_write(ctrl, sizeof(*ctrl))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!s || !probe_write(ctrl, sizeof(*ctrl))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::vector<uint8_t> val;
-    if (!encode_page_control_val(page_size, cookie, val)) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!encode_page_control_val(page_size, cookie, val)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     *ctrl = make_control_a(OID_PAGED_RESULT, val, is_crit);
     return *ctrl ? LDAP_SUCCESS : LDAP_NO_MEMORY;
 }
@@ -4493,9 +4544,9 @@ static CDECL ULONG tt_ldap_create_page_controlA(LDAP_ *ld, ULONG page_size, BERV
 static CDECL ULONG tt_ldap_create_page_controlW(LDAP_ *ld, ULONG page_size, BERVAL_ *cookie, UCHAR is_crit, LDAPControlW_ **ctrl)
 {
     SessionRef s = session_acquire(ld);
-    if (!probe_write(ctrl, sizeof(*ctrl))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!s || !probe_write(ctrl, sizeof(*ctrl))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::vector<uint8_t> val;
-    if (!encode_page_control_val(page_size, cookie, val)) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!encode_page_control_val(page_size, cookie, val)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     *ctrl = make_control_w(OID_PAGED_RESULT, val, is_crit);
     return *ctrl ? LDAP_SUCCESS : LDAP_NO_MEMORY;
 }
@@ -4521,7 +4572,7 @@ static ULONG parse_page_control_val(const uint8_t *data, size_t len, ULONG *tota
 static CDECL ULONG tt_ldap_parse_page_controlA(LDAP_ *ld, LDAPControlA_ **sctrls, ULONG *total_count, BERVAL_ **cookie)
 {
     SessionRef s = session_acquire(ld);
-    if ((total_count && !probe_write(total_count, sizeof(*total_count))) ||
+    if (!s || (total_count && !probe_write(total_count, sizeof(*total_count))) ||
         (cookie && !probe_write(cookie, sizeof(*cookie)))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
@@ -4541,7 +4592,7 @@ static CDECL ULONG tt_ldap_parse_page_controlA(LDAP_ *ld, LDAPControlA_ **sctrls
 static CDECL ULONG tt_ldap_parse_page_controlW(LDAP_ *ld, LDAPControlW_ **sctrls, ULONG *total_count, BERVAL_ **cookie)
 {
     SessionRef s = session_acquire(ld);
-    if ((total_count && !probe_write(total_count, sizeof(*total_count))) ||
+    if (!s || (total_count && !probe_write(total_count, sizeof(*total_count))) ||
         (cookie && !probe_write(cookie, sizeof(*cookie)))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
@@ -4604,7 +4655,7 @@ static CDECL ULONG tt_ldap_create_sort_controlA(LDAP_ *ld, LDAPSortKeyA_ **keys,
 {
     SessionRef s = session_acquire(ld);
     std::vector<uint8_t> val;
-    if (!keys || !probe_write(ctrl, sizeof(*ctrl)) || !encode_sort_keys_a(keys, val)) {
+    if (!s || !keys || !probe_write(ctrl, sizeof(*ctrl)) || !encode_sort_keys_a(keys, val)) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
@@ -4616,7 +4667,7 @@ static CDECL ULONG tt_ldap_create_sort_controlW(LDAP_ *ld, LDAPSortKeyW_ **keys,
 {
     SessionRef s = session_acquire(ld);
     std::vector<uint8_t> val;
-    if (!keys || !probe_write(ctrl, sizeof(*ctrl)) || !encode_sort_keys_w(keys, val)) {
+    if (!s || !keys || !probe_write(ctrl, sizeof(*ctrl)) || !encode_sort_keys_w(keys, val)) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
@@ -4629,7 +4680,7 @@ static CDECL ULONG tt_ldap_encode_sort_controlA(LDAP_ *ld, LDAPSortKeyA_ **keys,
 {
     SessionRef s = session_acquire(ld);
     std::vector<uint8_t> val;
-    if (!keys || !probe_write(ctrl, sizeof(*ctrl)) || !encode_sort_keys_a(keys, val)) {
+    if (!s || !keys || !probe_write(ctrl, sizeof(*ctrl)) || !encode_sort_keys_a(keys, val)) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
@@ -4658,7 +4709,7 @@ static CDECL ULONG tt_ldap_encode_sort_controlW(LDAP_ *ld, LDAPSortKeyW_ **keys,
 {
     SessionRef s = session_acquire(ld);
     std::vector<uint8_t> val;
-    if (!keys || !probe_write(ctrl, sizeof(*ctrl)) || !encode_sort_keys_w(keys, val)) {
+    if (!s || !keys || !probe_write(ctrl, sizeof(*ctrl)) || !encode_sort_keys_w(keys, val)) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
@@ -4706,7 +4757,7 @@ static ULONG parse_sort_control_val(const uint8_t *data, size_t len, ULONG *resu
 static CDECL ULONG tt_ldap_parse_sort_controlA(LDAP_ *ld, LDAPControlA_ **ctrls, ULONG *result, char **attr)
 {
     SessionRef s = session_acquire(ld);
-    if ((result && !probe_write(result, sizeof(*result))) || (attr && !probe_write(attr, sizeof(*attr)))) {
+    if (!s || (result && !probe_write(result, sizeof(*result))) || (attr && !probe_write(attr, sizeof(*attr)))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
@@ -4729,7 +4780,7 @@ static CDECL ULONG tt_ldap_parse_sort_controlA(LDAP_ *ld, LDAPControlA_ **ctrls,
 static CDECL ULONG tt_ldap_parse_sort_controlW(LDAP_ *ld, LDAPControlW_ **ctrls, ULONG *result, WCHAR **attr)
 {
     SessionRef s = session_acquire(ld);
-    if ((result && !probe_write(result, sizeof(*result))) || (attr && !probe_write(attr, sizeof(*attr)))) {
+    if (!s || (result && !probe_write(result, sizeof(*result))) || (attr && !probe_write(attr, sizeof(*attr)))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
@@ -4780,7 +4831,7 @@ static CDECL INT tt_ldap_create_vlv_controlA(LDAP_ *ld, LDAPVLVInfo_ *info, UCHA
 {
     SessionRef s = session_acquire(ld);
     std::vector<uint8_t> val;
-    if (!probe_write(ctrl, sizeof(*ctrl)) || !encode_vlv_val(info, val)) {
+    if (!s || !probe_write(ctrl, sizeof(*ctrl)) || !encode_vlv_val(info, val)) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return (INT)LDAP_PARAM_ERROR;
     }
@@ -4792,7 +4843,7 @@ static CDECL INT tt_ldap_create_vlv_controlW(LDAP_ *ld, LDAPVLVInfo_ *info, UCHA
 {
     SessionRef s = session_acquire(ld);
     std::vector<uint8_t> val;
-    if (!probe_write(ctrl, sizeof(*ctrl)) || !encode_vlv_val(info, val)) {
+    if (!s || !probe_write(ctrl, sizeof(*ctrl)) || !encode_vlv_val(info, val)) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return (INT)LDAP_PARAM_ERROR;
     }
@@ -4828,7 +4879,7 @@ static INT parse_vlv_val(const uint8_t *data, size_t len, ULONG *target_pos, ULO
 static CDECL INT tt_ldap_parse_vlv_controlA(LDAP_ *ld, LDAPControlA_ **ctrls, ULONG *target_pos, ULONG *list_count, BERVAL_ **context, INT *errcode)
 {
     SessionRef s = session_acquire(ld);
-    if ((target_pos && !probe_write(target_pos, sizeof(*target_pos))) ||
+    if (!s || (target_pos && !probe_write(target_pos, sizeof(*target_pos))) ||
         (list_count && !probe_write(list_count, sizeof(*list_count))) ||
         (context && !probe_write(context, sizeof(*context))) ||
         (errcode && !probe_write(errcode, sizeof(*errcode)))) {
@@ -4849,7 +4900,7 @@ static CDECL INT tt_ldap_parse_vlv_controlA(LDAP_ *ld, LDAPControlA_ **ctrls, UL
 static CDECL INT tt_ldap_parse_vlv_controlW(LDAP_ *ld, LDAPControlW_ **ctrls, ULONG *target_pos, ULONG *list_count, BERVAL_ **context, INT *errcode)
 {
     SessionRef s = session_acquire(ld);
-    if ((target_pos && !probe_write(target_pos, sizeof(*target_pos))) ||
+    if (!s || (target_pos && !probe_write(target_pos, sizeof(*target_pos))) ||
         (list_count && !probe_write(list_count, sizeof(*list_count))) ||
         (context && !probe_write(context, sizeof(*context))) ||
         (errcode && !probe_write(errcode, sizeof(*errcode)))) {
