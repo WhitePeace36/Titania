@@ -402,8 +402,8 @@ UINT r_si_get(DWORD rh, UINT pid, UINT *type, int *iv, DWORD ft[2], ustr *s, boo
     UINT e = a.gu(), t = a.gu(); int i = a.gi(); DWORD lo = a.gu(), hi = a.gu(); ustr v = a.gs();
     if (e) return e;
     if (type) *type = t;
-    if (t == 2 || t == 3) { if (iv) *iv = i; }
-    else if (t == 64) { if (ft) { ft[0] = lo; ft[1] = hi; } }
+    if (iv) *iv = (t == 2 || t == 3 || t == 19) ? i : 0;
+    if (t == 64) { if (ft) { ft[0] = lo; ft[1] = hi; } }
     else if (t == 30) { is_str = true; *s = v; }
     return e;
 }

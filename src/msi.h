@@ -137,6 +137,7 @@ struct Record : Obj {
     struct Row *row = nullptr;
     std::shared_ptr<struct Row> row_keep;
     struct Table *table = nullptr;
+    std::vector<std::pair<struct Table *, std::shared_ptr<struct Row>>> join_rows;
     DWORD host = 0;                       /* custom action server: the installer's handle of the fetched record */
     explicit Record(size_t n = 0) : Obj(O_RECORD), f(n + 1) {}
     ~Record() override { if (host && record_host_release) record_host_release(host); }
@@ -206,7 +207,7 @@ struct Database : Obj {
     ustr path;                  /* Windows path as opened */
     std::string unix_path, out_path;
     int mode = 0;               /* MSIDBOPEN_* */
-    bool read_only = true, dirty = false;
+    bool read_only = true, dirty = false, committed = false, created_new = false;
     Storage stg;
     UINT codepage = 0;
     bool long_refs = false;
@@ -215,6 +216,7 @@ struct Database : Obj {
     std::map<ustr, uint32_t> tstream_index;              /* table name -> directory index of its stream */
     std::map<ustr, std::unique_ptr<Table>> virtuals;    /* _Tables, _Columns, _Streams as last built */
     std::vector<ustr> strings;                           /* string pool, id -> string */
+    std::unordered_map<ustr, uint32_t> str_ids;          /* live string -> pool id (for Windows ORDER BY / _Tables order) */
     /* streams: decoded name -> directory index (stored) or in-memory data (new or changed) */
     std::map<ustr, uint32_t> stored_streams;
     std::map<ustr, std::shared_ptr<Blob>> new_streams;
@@ -232,7 +234,9 @@ struct Database : Obj {
     uint8_t clsid[16] = {};
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     Database() : Obj(O_DB) {}
+    ~Database() override;
 
+    uint32_t intern(const ustr &s);
     UINT open(const ustr &path, int mode, const ustr &out);
     Table *table(const ustr &name);          /* loads on first use; null when it does not exist */
     bool has_table(const ustr &name) { return table(name) != nullptr; }
@@ -288,6 +292,7 @@ UINT sql_prepare(Database *db, const ustr &sql, std::shared_ptr<Query> &q);
 UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<Record>> *out);
 /* column names and type strings of a prepared SELECT ("s72", "I2", ...) */
 bool sql_columns(Database *db, Query &q, std::vector<ustr> &names, std::vector<ustr> &types);
+bool sql_is_select(const Query &q);
 bool sql_single_table(Query &q, Table **t, Database *db);
 UINT view_modify(View *v, int mode, Record *rec);
 ustr type_string(int type);
@@ -387,7 +392,7 @@ struct Package : Obj {
     std::map<ustr, Comp> comps;
     std::vector<File> files;
     std::map<ustr, size_t> file_index;
-    bool cost_initialized = false, costed = false, dirs_resolved = false, script_mode = false, in_deferred = false, rollback_mode = false, commit_mode = false;
+    bool cost_initialized = false, costed = false, install_validated = false, dirs_resolved = false, script_mode = false, in_deferred = false, rollback_mode = false, commit_mode = false;
     std::vector<std::function<UINT()>> script, commit_script;
     std::map<ustr, ustr> deferred_props;     /* CustomActionData, ProductCode, UserSID while a deferred action runs */
     ustr package_path;                       /* Windows path of the database file */

@@ -183,11 +183,11 @@ static void test_records(void)
     CHECK(MsiRecordGetInteger(r, 2) == MSI_NULL_INTEGER);
     CHECKR(MsiRecordSetStringA(r, 3, ""), 0);
     CHECK(MsiRecordIsNull(r, 3));                 /* "" is null */
-    /* MsiFormatRecord without a package */
+    /* MsiFormatRecord without a package ([\[] is literal without a package handle on Windows) */
     MsiRecordSetStringA(r, 0, "a [1] b [2] c [3]{ x[3]x}{ y[1]y}[\\[]");
     n = sizeof buf;
     CHECKR(MsiFormatRecordA(0, r, buf, &n), 0);
-    CHECK(!strcmp(buf, "a 42 b hello c  y42y["));
+    CHECK(!strcmp(buf, "a 42 b hello c  y42y[\\[]"));
     MsiRecordSetStringA(r, 0, NULL);
     n = sizeof buf;
     CHECKR(MsiFormatRecordA(0, r, buf, &n), 0);   /* no template: "1: v 2: v " */
@@ -4928,6 +4928,9 @@ static void test_msi_p2_3_apis(const char *pkg)
         CHECK(fcost >= 0);
 
         char drv[16] = {}; DWORD drvl = sizeof drv; int c1 = -1, c2 = -1;
+        CHECKR(MsiDoActionA(hpkg, "CostInitialize"), 0);
+        CHECKR(MsiDoActionA(hpkg, "CostFinalize"), 0);
+        CHECKR(MsiDoActionA(hpkg, "InstallValidate"), 0);
         CHECKR(MsiEnumComponentCostsA(hpkg, NULL, 0, INSTALLSTATE_LOCAL, drv, &drvl, &c1, &c2), 0);
         CHECK(!strcmp(drv, "C:"));
         MsiCloseHandle(hpkg);

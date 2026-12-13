@@ -207,8 +207,8 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
     if (DWORD rh = remote_of(hv, O_VIEW)) return r_view_fetch(rh, phrec);
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
-    if (!v->executed) return E_FUNCTION_FAILED;
-    if (v->pos >= v->results.size()) return ERROR_NO_MORE_ITEMS;
+    if (!v->executed || !v->q || !sql_is_select(*v->q)) return E_FUNCTION_FAILED;
+    if (v->pos >= v->results.size()) { v->pos = 0; return ERROR_NO_MORE_ITEMS; }
     Record *rec = v->results[v->pos++].get();
     if (rec && rec->f[0].k == Field::NUL) rec->f[0] = Field::of((int)v->pos);
     *phrec = handle_new(rec);
@@ -252,13 +252,14 @@ static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
     if (!rec) return ERROR_INVALID_HANDLE;
     if (mode < -1 || mode > 11) return ERROR_INVALID_DATA;
     if (rh) return r_view_modify(rh, mode, rec.get());
-    if ((mode == 0 || mode == 2) && !rec->row) return E_FUNCTION_FAILED;   /* not a fetched record */
+    if ((mode == 0 || mode == 2) && !rec->row && rec->join_rows.empty()) return E_FUNCTION_FAILED;   /* not a fetched record */
     return view_modify(v.get(), mode, rec.get());
 }
 static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
 {
-    if (!len) return -3;   /* MSIDBERROR_INVALIDARG */
+    if (!len || !hv) return -3;   /* MSIDBERROR_INVALIDARG */
     if (DWORD rh = remote_of(hv, O_VIEW)) {
+        if (!buf || *len == 0) return -1;
         ustr col;
         int e = r_view_error(rh, col);
         if (e < 0) return e;
@@ -276,16 +277,17 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
             if (sql_single_table(*v->q, &t, v->db.get()) && v->last_error_col < (int)t->cols.size())
                 col = t->cols[v->last_error_col].name;
         }
-        if (copy_out_w(col, buf, len) == ERROR_MORE_DATA) return -2;   /* MSIDBERROR_MOREDATA */
         v->last_error = 0;
         v->last_error_col = -1;
+        if (copy_out_w(col, buf, len) == ERROR_MORE_DATA) return -2;   /* MSIDBERROR_MOREDATA */
     }
     return err;
 }
 static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
 {
-    if (!len) return -3;
+    if (!len || !hv) return -3;
     if (DWORD rh = remote_of(hv, O_VIEW)) {
+        if (!buf || *len == 0) return -1;
         ustr col;
         int e = r_view_error(rh, col);
         if (e < 0) return e;
@@ -303,9 +305,9 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
             if (sql_single_table(*v->q, &t, v->db.get()) && v->last_error_col < (int)t->cols.size())
                 col = t->cols[v->last_error_col].name;
         }
-        if (copy_out_a(col, buf, len) == ERROR_MORE_DATA) return -2;
         v->last_error = 0;
         v->last_error_col = -1;
+        if (copy_out_a(col, buf, len) == ERROR_MORE_DATA) return -2;
     }
     return err;
 }
@@ -356,11 +358,7 @@ static WINAPI int tt_MsiDatabaseIsTablePersistentA(DWORD hdb, const char *table)
 static WINAPI UINT tt_MsiDatabaseApplyTransformW(DWORD hdb, const WCHAR *path, int cond)
 {
     Ptr<Database> db = db_of(hdb);
-    if (!db) {
-        if (!remote_of(hdb, O_DB)) return ERROR_INVALID_HANDLE;
-        TT_FIXME("msi: transforms on a custom action server's database are not supported\n");
-        return E_INSTALL_TRANSFORM_FAILURE;
-    }
+    if (!db) return ERROR_INVALID_HANDLE;
     if (!path || !*path) return ERROR_INVALID_PARAMETER;
     return transform_apply_file(db.get(), wz(path), cond);
 }
@@ -662,6 +660,7 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_set(rh, pid, type, iv, (const DWORD *)ft, s);
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
+    if (!si->updates) return E_FUNCTION_FAILED;
     if (pid == 0) return E_DATATYPE_MISMATCH;
     UINT want = suminfo_type(pid);
     if (!want) return E_UNKNOWN_PROPERTY;
@@ -669,7 +668,6 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     else if (type != want) return E_DATATYPE_MISMATCH;
     if (want == 64 && !ft) return ERROR_INVALID_PARAMETER;
     if (want == 30 && !s) return ERROR_INVALID_PARAMETER;
-    if (!si->updates) return E_FUNCTION_FAILED;
     if (!si->si->props.count(pid)) {
         size_t base = 0;
         {

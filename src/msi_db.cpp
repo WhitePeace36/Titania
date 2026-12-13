@@ -453,7 +453,7 @@ void Table::ensure_index() const
     }
     pk_built = true;
 }
-static bool table_pk_less(const Table &t, const std::vector<size_t> &keys, const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b)
+static bool table_pk_less(const Table &t, const std::vector<size_t> &keys, const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b, Database *db = nullptr)
 {
     for (size_t c : keys) {
         const Field &x = a->v[c], &y = b->v[c];
@@ -463,17 +463,37 @@ static bool table_pk_less(const Table &t, const std::vector<size_t> &keys, const
             int xi = x.integer(), yi = y.integer();
             if (xi != yi) return xi < yi;
         } else if (x.s != y.s) {
+            if (db) {
+                uint32_t ix = db->intern(x.s), iy = db->intern(y.s);
+                if (ix != iy) return ix < iy;
+            }
             return x.s < y.s;
         }
     }
     return false;
 }
-static void table_sort_int_pk(Table &t)
+static void table_sort_pk(Table &t, Database *db = nullptr)
 {
     std::vector<size_t> keys;
     for (size_t c = 0; c < t.cols.size(); c++) if (t.cols[c].type & T_KEY) keys.push_back(c);
-    if (!keys.empty() && !is_string(t.cols[keys[0]].type))
-        std::stable_sort(t.rows.begin(), t.rows.end(), [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b); });
+    if (!keys.empty())
+        std::stable_sort(t.rows.begin(), t.rows.end(), [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b, db); });
+}
+static void table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> &r)
+{
+    for (size_t c = 0; c < t.cols.size() && c < r->v.size(); c++)
+        if (is_string(t.cols[c].type) && !is_binary(t.cols[c].type) && !r->v[c].null())
+            db->intern(r->v[c].s);
+    std::vector<size_t> keys;
+    for (size_t c = 0; c < t.cols.size(); c++) if (t.cols[c].type & T_KEY) keys.push_back(c);
+    size_t pos = t.rows.size();
+    if (!keys.empty()) {
+        auto it = std::upper_bound(t.rows.begin(), t.rows.end(), r,
+            [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b, db); });
+        pos = (size_t)(it - t.rows.begin());
+    }
+    t.rows.insert(t.rows.begin() + (ptrdiff_t)pos, r);
+    if (t.pk_built && !t.pk_cols.empty()) t.pk_index.emplace(encode_row_key(*r, t.pk_cols), r);
 }
 void Table::add_row(const std::shared_ptr<Row> &r)
 {
@@ -558,6 +578,26 @@ bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint
     return true;
 }
 
+Database::~Database()
+{
+    if (created_new && !committed) {
+        const std::string &dest = out_path.empty() ? unix_path : out_path;
+        if (!dest.empty()) unlink(dest.c_str());
+    }
+}
+
+uint32_t Database::intern(const ustr &s)
+{
+    if (s.empty()) return 0;
+    auto it = str_ids.find(s);
+    if (it != str_ids.end()) return it->second;
+    if (strings.empty()) strings.push_back(ustr());
+    uint32_t id = (uint32_t)strings.size();
+    strings.push_back(s);
+    str_ids[s] = id;
+    return id;
+}
+
 UINT Database::open(const ustr &wpath, int m, const ustr &out)
 {
     path = wpath;
@@ -571,16 +611,22 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     if (m == 3 || m == 4) {   /* MSIDBOPEN_CREATE / CREATEDIRECT */
         codepage = 0;
         strings.assign(1, ustr());
+        str_ids.clear();
         suminfo = std::make_shared<SummaryInfo>();
         /* {000C1084-0000-0000-C000-000000000046}: an installer package */
         static const uint8_t pkg[16] = { 0x84, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
         memcpy(clsid, pkg, 16);
         dirty = true;
+        if (m == 3) created_new = true;
         return ERROR_SUCCESS;
     }
     if (!stg.open(unix_path.c_str())) {
         struct stat st;
         return stat(unix_path.c_str(), &st) ? E_OPEN_FAILED : E_INSTALL_PACKAGE_INVALID;
+    }
+    if (!out_path.empty()) {
+        int fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) { close(fd); created_new = true; }
     }
     memcpy(clsid, stg.root_clsid(), 16);
     std::map<ustr, uint32_t> tstreams;
@@ -599,6 +645,8 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     std::vector<uint8_t> pool, data;
     if (!read_tab(u"_StringPool", pool) || !read_tab(u"_StringData", data) || !string_pool_decode(pool, data, strings, long_refs, codepage))
         return E_INSTALL_PACKAGE_INVALID;
+    str_ids.clear();
+    for (size_t i = 1; i < strings.size(); i++) if (!strings[i].empty()) str_ids.emplace(strings[i], (uint32_t)i);
     size_t ref = long_refs ? 3 : 2;
     auto str_at = [&](const uint8_t *p) -> ustr {
         uint32_t id = p[0] | p[1] << 8 | (ref == 3 ? p[2] << 16 : 0);
@@ -640,18 +688,33 @@ Table *Database::table(const ustr &name)
         t->temporary = true;
         if (name == u"_Tables") {
             t->cols = { { u"Name", T_VALID | T_STRING | T_KEY | 64 } };
-            for (auto &n : table_order) { auto r = std::make_shared<Row>(); r->v = { Field::of(n) }; t->rows.push_back(r); }
-            if (has_pkg_property && std::find(table_order.begin(), table_order.end(), u"_Property") == table_order.end()) {
+            std::vector<ustr> names = table_order;
+            for (auto &kv : tables) {
+                if (kv.second->temporary && kv.second->hold > 0 &&
+                    std::find(names.begin(), names.end(), kv.first) == names.end())
+                    names.push_back(kv.first);
+            }
+            std::stable_sort(names.begin(), names.end(), [&](const ustr &a, const ustr &b) {
+                return intern(a) < intern(b);
+            });
+            for (auto &n : names) { auto r = std::make_shared<Row>(); r->v = { Field::of(n) }; t->rows.push_back(r); }
+            if (has_pkg_property && std::find(names.begin(), names.end(), u"_Property") == names.end()) {
                 auto r = std::make_shared<Row>(); r->v = { Field::of(ustr(u"_Property")) }; t->rows.push_back(r);
             }
         } else if (name == u"_Columns") {
             t->cols = { { u"Table", T_VALID | T_STRING | T_KEY | 64 }, { u"Number", T_VALID | T_KEY | 2 }, { u"Name", T_VALID | T_STRING | 64 }, { u"Type", T_VALID | 2 } };
-            for (auto &n : table_order) {
+            std::vector<ustr> names = table_order;
+            std::stable_sort(names.begin(), names.end(), [&](const ustr &a, const ustr &b) {
+                return intern(a) < intern(b);
+            });
+            for (auto &n : names) {
                 Table *x = table(n);
                 if (!x) continue;
+                int colnum = 1;
                 for (size_t i = 0; i < x->cols.size(); i++) {
+                    if (x->cols[i].type & T_TEMPORARY) continue;
                     auto r = std::make_shared<Row>();
-                    r->v = { Field::of(n), Field::of((int)i + 1), Field::of(x->cols[i].name), Field::of(x->cols[i].type) };
+                    r->v = { Field::of(n), Field::of(colnum++), Field::of(x->cols[i].name), Field::of(x->cols[i].type) };
                     t->rows.push_back(r);
                 }
             }
@@ -953,6 +1016,7 @@ UINT Database::commit()
     const std::string &dest = out_path.empty() ? unix_path : out_path;
     if (!storage_write(dest.c_str(), list, clsid, subs.empty() ? nullptr : &subs)) return E_FUNCTION_FAILED;
     dirty = false;
+    committed = true;
     return ERROR_SUCCESS;
 }
 
@@ -962,12 +1026,20 @@ namespace {
 enum Tok { T_END, T_ID, T_STR, T_INT, T_SYM, T_PARAM };
 struct Token { Tok t; ustr s; long long i = 0; bool quoted = false; };
 
+bool is_unquoted_id_char(char16_t c)
+{
+    if (c <= 0x20 && c != u' ' && c != u'\t' && c != u'\r' && c != u'\n') return true; /* e.g. \5 */
+    if (c == u' ' || c == u'\t' || c == u'\r' || c == u'\n') return false;
+    if (c < 0x80 && strchr("`'\"=<>(),.*?!/+", (int)c)) return false;
+    return true;
+}
+
 bool tokenize(const ustr &q, std::vector<Token> &out)
 {
     size_t i = 0;
     while (i < q.size()) {
         char16_t c = q[i];
-        if (c == u' ' || c == u'\t' || c == u'\r' || c == u'\n') { i++; continue; }
+        if (c == u' ' || c == u'\t' || c == u'\n') { i++; continue; }
         Token t;
         if (c == u'`') {
             size_t e = q.find(u'`', i + 1);
@@ -984,15 +1056,17 @@ bool tokenize(const ustr &q, std::vector<Token> &out)
             int v;
             if (!stoi_strict(t.s, v)) return false;
             t.i = v;
-        } else if ((c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || c == u'_' || c >= 0x80) {
+        } else if (is_unquoted_id_char(c)) {
             size_t s = i;
-            while (i < q.size() && ((q[i] >= u'a' && q[i] <= u'z') || (q[i] >= u'A' && q[i] <= u'Z') || (q[i] >= u'0' && q[i] <= u'9') || q[i] == u'_' || q[i] >= 0x80)) i++;
+            while (i < q.size() && is_unquoted_id_char(q[i])) i++;
             t.t = T_ID; t.s = q.substr(s, i - s);
+            /* MSI SQL tolerates a stray trailing backtick after an unquoted identifier (e.g. `c`.b`) */
+            if (i < q.size() && q[i] == u'`') i++;
         } else if (c == u'?') { t.t = T_PARAM; i++; }
         else if (c == u'<' && i + 1 < q.size() && (q[i + 1] == u'>' || q[i + 1] == u'=')) { t.t = T_SYM; t.s = q.substr(i, 2); i += 2; }
         else if (c == u'>' && i + 1 < q.size() && q[i + 1] == u'=') { t.t = T_SYM; t.s = u">="; i += 2; }
         else if (c == u'!' && i + 1 < q.size() && q[i + 1] == u'=') { t.t = T_SYM; t.s = u"<>"; i += 2; }
-        else if (strchr("=<>(),.*", (int)c)) { t.t = T_SYM; t.s = ustr(1, c); i++; }
+        else if (c < 0x80 && strchr("=<>(),.*", (int)c)) { t.t = T_SYM; t.s = ustr(1, c); i++; }
         else return false;
         out.push_back(t);
     }
@@ -1001,7 +1075,7 @@ bool tokenize(const ustr &q, std::vector<Token> &out)
     return true;
 }
 
-struct ColRef { ustr table, name; int ti = -1, ci = -1; bool literal = false; };
+struct ColRef { ustr table, name; int ti = -1, ci = -1; bool literal = false, star = false; };
 enum Op { X_AND, X_OR, X_NOT, X_CMP, X_ISNULL, X_NOTNULL, X_COL, X_INT, X_STR, X_PARAM };
 struct Expr {
     Op op;
@@ -1067,9 +1141,27 @@ struct Parser {
         p++;
         return true;
     }
+    static bool is_keyword(const ustr &s)
+    {
+        static const char *const kws[] = {
+            "SELECT", "DISTINCT", "FROM", "WHERE", "ORDER", "BY", "INSERT", "INTO", "VALUES",
+            "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "DROP", "ALTER", "ADD", "PRIMARY",
+            "KEY", "NULL", "NOT", "AND", "OR", "IS", "HOLD", "FREE", "TEMPORARY", "LOCALIZABLE",
+            "CHAR", "CHARACTER", "LONGCHAR", "SHORT", "INT", "INTEGER", "LONG", "OBJECT"
+        };
+        for (const char *k : kws) {
+            size_t n = strlen(k);
+            if (s.size() != n) continue;
+            bool eq = true;
+            for (size_t i = 0; i < n; i++) if (up(s[i]) != (char16_t)k[i]) { eq = false; break; }
+            if (eq) return true;
+        }
+        return false;
+    }
     bool ident(ustr &out)
     {
         if (t[p].t != T_ID) return false;
+        if (!t[p].quoted && is_keyword(t[p].s)) return false;
         out = t[p].s; p++;
         return true;
     }
@@ -1124,6 +1216,7 @@ struct Parser {
         static const char *const ops[] = { "<>", "<=", ">=", "=", "<", ">" };
         for (const char *o : ops)
             if (sym(o)) {
+                if (l->op == X_STR) return nullptr;
                 auto e = std::make_unique<Expr>();
                 e->op = X_CMP; e->cmp = ustr(o, o + strlen(o)); e->l = std::move(l); e->r = value();
                 return e->r ? std::move(e) : nullptr;
@@ -1176,10 +1269,10 @@ struct Parser {
         if (kw("SELECT")) {
             q->kind = Query::SELECT;
             q->distinct = kw("DISTINCT");
-            if (sym("*")) q->star = true;
-            else do {
+            do {
                 ColRef c;
-                if (peek().t == T_STR) { c.literal = true; c.name = t[p++].s; }
+                if (sym("*")) { c.star = true; }
+                else if (peek().t == T_STR) { c.literal = true; c.name = t[p++].s; }
                 else if (!colref(c)) return false;
                 q->sel.push_back(c);
             } while (sym(","));
@@ -1278,15 +1371,30 @@ bool resolve_expr(Database *db, Query &q, Expr *root)
 {
     if (!root) return true;
     std::vector<Expr *> st = { root };
+    std::vector<Expr *> cmps;
     while (!st.empty()) {
         Expr *e = st.back();
         st.pop_back();
         if (e->op == X_COL) {
             if (!resolve_col(db, q, e->col)) return false;
         } else {
+            if (e->op == X_CMP) cmps.push_back(e);
             if (e->r) st.push_back(e->r.get());
             if (e->l) st.push_back(e->l.get());
         }
+    }
+    for (Expr *e : cmps) {
+        if (e->cmp == u"=" || e->cmp == u"<>") continue;
+        auto is_str_expr = [&](const Expr *x) -> bool {
+            if (!x) return false;
+            if (x->op == X_STR) return true;
+            if (x->op == X_COL && x->col.ti >= 0 && x->col.ci >= 0) {
+                Table *t = db->table(q.from[x->col.ti]);
+                if (t && is_string(t->cols[x->col.ci].type)) return true;
+            }
+            return false;
+        };
+        if (is_str_expr(e->l.get()) || is_str_expr(e->r.get())) return false;
     }
     return true;
 }
@@ -1542,12 +1650,35 @@ bool resolve(Database *db, Query &q)
 {
     for (auto &n : q.from) if (!db->table(n)) return false;
     if (q.kind == Query::SELECT) {
-        if (q.star) {
-            q.sel.clear();
-            for (size_t i = 0; i < q.from.size(); i++) {
-                Table *t = db->table(q.from[i]);
-                for (size_t c = 0; c < t->cols.size(); c++) { ColRef r; r.table = q.from[i]; r.name = t->cols[c].name; r.ti = (int)i; r.ci = (int)c; q.sel.push_back(r); }
+        bool has_star = q.star;
+        for (auto &c : q.sel) if (c.star) { has_star = true; break; }
+        if (has_star) {
+            std::vector<ColRef> expanded;
+            for (auto &c : q.sel) {
+                if (c.star) {
+                    for (size_t i = 0; i < q.from.size(); i++) {
+                        Table *t = db->table(q.from[i]);
+                        for (size_t ci = 0; ci < t->cols.size(); ci++) {
+                            ColRef r; r.table = q.from[i]; r.name = t->cols[ci].name; r.ti = (int)i; r.ci = (int)ci;
+                            expanded.push_back(r);
+                        }
+                    }
+                } else {
+                    if (!c.literal && !resolve_col(db, q, c)) return false;
+                    expanded.push_back(c);
+                }
             }
+            if (q.star && expanded.empty()) {
+                for (size_t i = 0; i < q.from.size(); i++) {
+                    Table *t = db->table(q.from[i]);
+                    for (size_t ci = 0; ci < t->cols.size(); ci++) {
+                        ColRef r; r.table = q.from[i]; r.name = t->cols[ci].name; r.ti = (int)i; r.ci = (int)ci;
+                        expanded.push_back(r);
+                    }
+                }
+            }
+            q.sel = std::move(expanded);
+            q.star = false;
         } else for (auto &c : q.sel) if (!c.literal && !resolve_col(db, q, c)) return false;
         for (auto &c : q.order) if (!resolve_col(db, q, c)) return false;
     }
@@ -1618,24 +1749,35 @@ UINT sql_prepare(Database *db, const ustr &sql, std::shared_ptr<Query> &q)
         }
     }
     if ((q->kind == Query::DROP || q->kind == Query::ALTER) && !db->table(q->from[0])) return E_BAD_QUERY_SYNTAX;
+    if (q->kind == Query::ALTER && !q->create.empty()) {
+        Table *t = db->table(q->from[0]);
+        if (t && t->col(q->create[0].name) >= 0) return E_BAD_QUERY_SYNTAX;
+    }
     return ERROR_SUCCESS;
 }
 
 ustr type_string(int type)
 {
     char b[16];
-    bool nul = type & T_NULLABLE;
+    bool nul = (type & T_NULLABLE) != 0;
+    bool tmp = (type & T_TEMPORARY) != 0;
     if (is_binary(type)) snprintf(b, sizeof b, "%c0", nul ? 'V' : 'v');
-    else if (is_string(type)) snprintf(b, sizeof b, "%c%d", (type & T_LOCALIZABLE) ? (nul ? 'L' : 'l') : (nul ? 'S' : 's'), type & 0xFF);
-    else snprintf(b, sizeof b, "%c%d", nul ? 'I' : 'i', (type & 0xFF) <= 2 ? 2 : 4);
+    else if (is_string(type)) {
+        char ch = tmp ? (nul ? 'G' : 'g') : ((type & T_LOCALIZABLE) ? (nul ? 'L' : 'l') : (nul ? 'S' : 's'));
+        snprintf(b, sizeof b, "%c%d", ch, type & 0xFF);
+    } else {
+        char ch = tmp ? (nul ? 'J' : 'j') : (nul ? 'I' : 'i');
+        snprintf(b, sizeof b, "%c%d", ch, (type & 0xFF) <= 2 ? 2 : 4);
+    }
     return ustr(b, b + strlen(b));
 }
 
 bool sql_columns(Database *db, Query &q, std::vector<ustr> &names, std::vector<ustr> &types)
 {
+    if (q.kind == Query::CREATE) return true;
     if (q.kind != Query::SELECT) return false;
     for (auto &c : q.sel) {
-        if (c.literal) { names.push_back(c.name); types.push_back(u"s0"); continue; }
+        if (c.literal) { names.push_back(c.name); types.push_back(u"f0"); continue; }
         Table *t = db->table(q.from[c.ti]);
         if (!t) return false;
         names.push_back(t->cols[c.ci].name);
@@ -1643,6 +1785,7 @@ bool sql_columns(Database *db, Query &q, std::vector<ustr> &names, std::vector<u
     }
     return true;
 }
+bool sql_is_select(const Query &q) { return q.kind == Query::SELECT; }
 bool sql_single_table(Query &q, Table **t, Database *db)
 {
     if (q.from.size() != 1) return false;
@@ -1662,11 +1805,18 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         if (!q.order.empty()) {
             std::stable_sort(rows.begin(), rows.end(), [&](const auto &a, const auto &b) {
                 for (auto &c : q.order) {
-                    bool ok;
                     const Field &x = a[c.ti]->v[c.ci], &y = b[c.ti]->v[c.ci];
                     if (x.null() != y.null()) return x.null();
-                    int r = fcmp(x, y, ok);
-                    if (r) return r < 0;
+                    if (x.null()) continue;
+                    Table *ot = db->table(q.from[c.ti]);
+                    if (ot && is_string(ot->cols[c.ci].type) && !is_binary(ot->cols[c.ci].type)) {
+                        uint32_t ix = db->intern(x.str()), iy = db->intern(y.str());
+                        if (ix != iy) return ix < iy;
+                    } else {
+                        bool ok;
+                        int r = fcmp(x, y, ok);
+                        if (r) return r < 0;
+                    }
                 }
                 return false;
             });
@@ -1689,6 +1839,10 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
                 } else rec->f[i + 1] = f;
             }
             if (q.from.size() == 1) { rec->table = db->table(q.from[0]); rec->row_keep = tu[0]; rec->row = tu[0].get(); }
+            else {
+                rec->join_rows.reserve(q.from.size());
+                for (size_t j = 0; j < q.from.size(); j++) rec->join_rows.push_back({ db->table(q.from[j]), tu[j] });
+            }
             if (q.distinct) {
                 ustr dk;
                 for (size_t i = 1; i < rec->f.size(); i++) encode_key_field(dk, rec->f[i]);
@@ -1745,7 +1899,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         if (t->find(keys)) return E_FUNCTION_FAILED;
         r->temporary = q.temporary || t->temporary;
         commit_streams(db, t, *r);
-        t->add_row(r);
+        table_insert_row(db, *t, r);
         db->dirty = true;
         return ERROR_SUCCESS;
     }
@@ -1756,6 +1910,19 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         if (!select_rows(db, q, params, rows)) return E_BAD_QUERY_SYNTAX;
         Table *t = db->table(q.from[0]);
         if (!t) return E_BAD_QUERY_SYNTAX;
+        if (t->name == u"_Streams") {
+            for (auto &tu : rows) {
+                ustr name = tu[0]->v[0].str();
+                for (size_t i = 0; i < q.set_cols.size(); i++) {
+                    if (q.set_cols[i].ci == 1) {
+                        Field f = param_or_const(q.values[i].get(), params);
+                        if (f.k != Field::STREAM || !f.blob) return E_FUNCTION_FAILED;
+                        db->set_stream(name, f.blob);
+                    }
+                }
+            }
+            return ERROR_SUCCESS;
+        }
         bool touches_key = false;
         for (size_t i = 0; i < q.set_cols.size(); i++)
             if (t->cols[q.set_cols[i].ci].type & T_KEY) touches_key = true;
@@ -1778,9 +1945,16 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         if (touches_key) {
             t->invalidate_index();
             if (!t->keys_unique()) { undo(); return E_FUNCTION_FAILED; }
-            table_sort_int_pk(*t);
+            table_sort_pk(*t, db);
         }
-        for (auto &tu : rows) commit_streams(db, t, *tu[0]);
+        for (auto &tu : rows) {
+            for (size_t i = 0; i < q.set_cols.size(); i++) {
+                size_t c = (size_t)q.set_cols[i].ci;
+                if (is_string(t->cols[c].type) && !is_binary(t->cols[c].type) && !tu[0]->v[c].null())
+                    db->intern(tu[0]->v[c].s);
+            }
+            commit_streams(db, t, *tu[0]);
+        }
         db->dirty = true;
         return ERROR_SUCCESS;
     }
@@ -1814,15 +1988,22 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         auto t = std::make_unique<Table>();
         t->name = n;
         t->cols = q.create;
-        for (auto &k : q.keys) {
-            int ci = t->col(k);
-            if (ci < 0) return E_BAD_QUERY_SYNTAX;
-            t->cols[ci].type |= T_KEY;
-        }
         bool all_temp = true;
         for (auto &c : t->cols) if (!(c.type & T_TEMPORARY)) all_temp = false;
+        /* Mark primary keys and swap each nth PK into slot n (Windows MSI column-order rule) */
+        for (size_t kidx = 0; kidx < q.keys.size(); kidx++) {
+            int ci = t->col(q.keys[kidx]);
+            if (ci < 0) return E_BAD_QUERY_SYNTAX;
+            if (!all_temp && (t->cols[ci].type & T_TEMPORARY)) return E_FUNCTION_FAILED;
+            t->cols[ci].type |= T_KEY;
+            if ((size_t)ci != kidx && kidx < t->cols.size())
+                std::swap(t->cols[kidx], t->cols[ci]);
+        }
         t->temporary = all_temp;
         t->hold = q.hold ? 1 : 0;
+        if (all_temp && !q.hold) return ERROR_SUCCESS;   /* unheld temp table is immediately freed */
+        db->intern(n);
+        for (auto &c : t->cols) db->intern(c.name);
         if (!all_temp) { db->table_order.push_back(n); db->columns[n] = t->cols; }
         db->tables[n] = std::move(t);
         db->dirty = true;
@@ -1847,11 +2028,29 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             t->cols.push_back(q.create[0]);
             for (auto &r : t->rows) r->v.emplace_back();
             if (q.create[0].type & T_KEY) t->invalidate_index();
-            if (db->columns.count(t->name) && !(q.create[0].type & T_TEMPORARY)) db->columns[t->name] = t->cols;
+            if (!(q.create[0].type & T_TEMPORARY)) {
+                db->intern(q.create[0].name);
+                if (db->columns.count(t->name)) db->columns[t->name] = t->cols;
+            }
             db->dirty = true;
         }
         if (q.hold) t->hold++;
-        if (q.free_) { if (t->hold > 0) t->hold--; }
+        if (q.free_) {
+            if (t->hold > 0) t->hold--;
+            if (t->hold == 0) {
+                if (t->temporary) {
+                    db->tables.erase(q.from[0]);
+                } else {
+                    for (size_t c = t->cols.size(); c-- > 0;) {
+                        if (t->cols[c].type & T_TEMPORARY) {
+                            t->cols.erase(t->cols.begin() + (ptrdiff_t)c);
+                            for (auto &r : t->rows) if (c < r->v.size()) r->v.erase(r->v.begin() + (ptrdiff_t)c);
+                        }
+                    }
+                    t->invalidate_index();
+                }
+            }
+        }
         return ERROR_SUCCESS;
     }
     }
@@ -1873,9 +2072,45 @@ UINT view_modify(View *v, int mode, Record *rec)
     tt::ScopedLock l(db->lock);
     v->last_error = 0;
     v->last_error_col = -1;
-    Table *t;
-    if (!sql_single_table(*v->q, &t, db)) return E_FUNCTION_FAILED;
+    Table *t = nullptr;
     Query &q = *v->q;
+    if (!sql_single_table(*v->q, &t, db)) {
+        /* Joined views only support REFRESH and UPDATE of fetched records (non-key columns). */
+        if (rec->join_rows.size() != q.from.size() || (mode != 0 && mode != 2)) return E_FUNCTION_FAILED;
+        if (mode == 0) {
+            for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
+                if (q.sel[i].literal) { rec->f[i + 1] = Field::of(q.sel[i].name); continue; }
+                const auto &jr = rec->join_rows[q.sel[i].ti];
+                rec->f[i + 1] = jr.second->v[q.sel[i].ci];
+            }
+            return ERROR_SUCCESS;
+        }
+        /* mode == 2: UPDATE — reject primary-key changes first */
+        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
+            if (q.sel[i].literal || q.sel[i].ci < 0) continue;
+            Table *jt = rec->join_rows[q.sel[i].ti].first;
+            Row *jr = rec->join_rows[q.sel[i].ti].second.get();
+            if (!jt || !jr) return E_FUNCTION_FAILED;
+            if (jt->cols[q.sel[i].ci].type & T_KEY) {
+                Row probe = *jr;
+                if (store_field(db, jt, probe, q.sel[i].ci, rec->f[i + 1])) return E_FUNCTION_FAILED;
+                if (probe.v[q.sel[i].ci].str() != jr->v[q.sel[i].ci].str() ||
+                    probe.v[q.sel[i].ci].null() != jr->v[q.sel[i].ci].null())
+                    return E_FUNCTION_FAILED;
+            }
+        }
+        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
+            if (q.sel[i].literal || q.sel[i].ci < 0) continue;
+            Table *jt = rec->join_rows[q.sel[i].ti].first;
+            Row *jr = rec->join_rows[q.sel[i].ti].second.get();
+            if (store_field(db, jt, *jr, q.sel[i].ci, rec->f[i + 1])) return E_FUNCTION_FAILED;
+            if (is_string(jt->cols[q.sel[i].ci].type) && !is_binary(jt->cols[q.sel[i].ci].type) && !jr->v[q.sel[i].ci].null())
+                db->intern(jr->v[q.sel[i].ci].s);
+            commit_streams(db, jt, *jr);
+        }
+        db->dirty = true;
+        return ERROR_SUCCESS;
+    }
     bool streams = t->name == u"_Streams";
     bool storages = t->name == u"_Storages";
     auto to_rec_field = [&](int ci, const Field &f) -> Field {
@@ -1926,7 +2161,14 @@ UINT view_modify(View *v, int mode, Record *rec)
                 for (size_t c = 0; c < t->cols.size(); c++) if (!(t->cols[c].type & T_KEY) && old->v[c].str() != r->v[c].str() && !is_binary(t->cols[c].type)) return E_FUNCTION_FAILED;
                 return ERROR_SUCCESS;
             }
-            if (to_row(*old)) return E_FUNCTION_FAILED;
+            if (mode == 3) {
+                for (size_t c = 0; c < t->cols.size(); c++)
+                    if (!(t->cols[c].type & T_NULLABLE) && r->v[c].null()) {
+                        v->last_error = 2 /* MSIDBERROR_REQUIRED */; v->last_error_col = (int)c;
+                        return E_FUNCTION_FAILED;
+                    }
+                old->v = r->v;
+            } else if (to_row(*old)) return E_FUNCTION_FAILED;
             commit_streams(db, t, *old);
             rec->row = old.get(); rec->row_keep = old; rec->table = t;
         } else {
@@ -1938,7 +2180,7 @@ UINT view_modify(View *v, int mode, Record *rec)
                 }
             r->temporary = mode == 7 || t->temporary;
             commit_streams(db, t, *r);
-            t->add_row(r);
+            table_insert_row(db, *t, r);
             rec->row = r.get(); rec->row_keep = r; rec->table = t;
         }
         db->dirty = true;
@@ -1967,6 +2209,7 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case -1: {  /* SEEK */
+        if (rec->count() < q.sel.size()) return E_INVALID_DATA;
         Row probe; probe.v.resize(t->cols.size());
         if (!keys_selected() || to_row(probe)) return E_FUNCTION_FAILED;
         auto r = t->find(keys_of(probe));
@@ -1976,8 +2219,27 @@ UINT view_modify(View *v, int mode, Record *rec)
         rec->row = r.get(); rec->row_keep = r; rec->table = t;
         return ERROR_SUCCESS;
     }
-    case 8: case 9: case 10: case 11:   /* VALIDATE*: no _Validation checks */
+    case 8: case 9: case 10: case 11: {  /* VALIDATE, VALIDATE_NEW, VALIDATE_FIELD, VALIDATE_DELETE */
+        Row probe; probe.v.resize(t->cols.size());
+        if (to_row(probe)) return E_INVALID_DATA;
+        if (mode == 9 /* VALIDATE_NEW */) {
+            if (t->find(keys_of(probe))) {
+                v->last_error = 1 /* MSIDBERROR_DUPLICATEKEY */;
+                v->last_error_col = first_key_col();
+                return E_INVALID_DATA;
+            }
+        }
+        if (mode == 8 || mode == 9) {
+            for (size_t c = 0; c < t->cols.size(); c++) {
+                if (!(t->cols[c].type & T_NULLABLE) && probe.v[c].null()) {
+                    v->last_error = 2 /* MSIDBERROR_REQUIRED */;
+                    v->last_error_col = (int)c;
+                    return E_INVALID_DATA;
+                }
+            }
+        }
         return ERROR_SUCCESS;
+    }
     }
     return ERROR_INVALID_PARAMETER;
 }

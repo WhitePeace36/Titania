@@ -149,7 +149,8 @@ std::string idt_unescape(const std::string &s)
     for (unsigned char c : s) {
         if (c == 0x10) out.push_back('\t');
         else if (c == 0x11) out.push_back('\r');
-        else if (c == 0x19) out.push_back('\n');
+        else if (c == 0x19 || c == 0x00) out.push_back('\n');
+        else if (c == '\r') continue;
         else out.push_back((char)c);
     }
     return out;
@@ -217,11 +218,21 @@ bool parse_idt_type(const std::string &spec, int &out_type)
 UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const ustr &filename)
 {
     if (table_name.empty() || folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
-    if (!is_safe_table_name(table_name) || !is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
+    if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
     Ptr<Database> db = get_obj<Database>(hdb, O_DB);
     if (!db) return ERROR_INVALID_HANDLE;
 
     tt::ScopedLock lock(db->lock);
+    if (table_name == u"_ForceCodepage") {
+        std::string file_unix = unix_path(join_win_path(folder, filename));
+        if (file_unix.empty()) return E_FUNCTION_FAILED;
+        char buf[64];
+        int n = snprintf(buf, sizeof buf, "\r\n\r\n%u\t_ForceCodepage\r\n", (unsigned)db->codepage);
+        if (n <= 0 || !tt_write_file_atomic(file_unix.c_str(), buf, (size_t)n, 0644, true))
+            return E_FUNCTION_FAILED;
+        return ERROR_SUCCESS;
+    }
+    if (!is_safe_table_name(table_name)) return E_FUNCTION_FAILED;
     Table *t = db->table(table_name);
     if (!t) return E_FUNCTION_FAILED;
 
@@ -347,6 +358,11 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     if (header_parts.size() >= 2 && header_parts[1] == "_ForceCodepage") {
         if (!is_all_digits(header_parts[0])) return E_FUNCTION_FAILED;
         unsigned long cp = strtoul(header_parts[0].c_str(), nullptr, 10);
+        if (cp != 0) {
+            typedef BOOL (WINAPI *ivcp_t)(UINT);
+            auto ivcp = api<ivcp_t>("kernel32", "IsValidCodePage");
+            if (ivcp && !ivcp((UINT)cp)) return E_FUNCTION_FAILED;
+        }
         db->codepage = (UINT)cp;
         db->dirty = true;
         return ERROR_SUCCESS;
@@ -360,6 +376,43 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
         tname_idx = 1;
     }
     ustr table_name = cp_decode(header_parts[tname_idx], cp);
+    /* Handle _SummaryInformation special IDT */
+    if (table_name == u"_SummaryInformation") {
+        if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
+        db->suminfo->props.clear();
+        for (size_t li = 3; li < lines.size(); li++) {
+            if (lines[li].empty()) continue;
+            auto fields = split_tabs(lines[li]);
+            if (fields.size() != 2) return E_FUNCTION_FAILED;
+            int pid = 0;
+            if (!stoi_strict(cp_decode(fields[0], cp), pid) || pid < 1 || pid > 19) return E_FUNCTION_FAILED;
+            std::string val = idt_unescape(fields[1]);
+            SummaryInfo::Prop sp;
+            if (pid == 1) {
+                int v = 0; if (!stoi_strict(cp_decode(val, cp), v)) return E_FUNCTION_FAILED;
+                sp.type = 2 /* VT_I2 */; sp.i = (int16_t)v;
+            } else if (pid == 14 || pid == 15 || pid == 16 || pid == 19) {
+                int v = 0; if (!stoi_strict(cp_decode(val, cp), v)) return E_FUNCTION_FAILED;
+                sp.type = 3 /* VT_I4 */; sp.i = v;
+            } else if (pid >= 10 && pid <= 13) {
+                struct ST { WORD y, m, dow, d, h, mi, s, ms; } st{};
+                unsigned y = 0, mo = 0, da = 0, hr = 0, mi = 0, sc = 0;
+                if (sscanf(val.c_str(), "%u/%u/%u %u:%u:%u", &y, &mo, &da, &hr, &mi, &sc) != 6) return E_FUNCTION_FAILED;
+                st.y = (WORD)y; st.m = (WORD)mo; st.d = (WORD)da; st.h = (WORD)hr; st.mi = (WORD)mi; st.s = (WORD)sc;
+                DWORD ft[2] = { 0, 0 };
+                typedef BOOL (WINAPI *st2ft_t)(const void *, void *);
+                auto st2ft = api<st2ft_t>("kernel32", "SystemTimeToFileTime");
+                if (!st2ft || !st2ft(&st, ft)) return E_FUNCTION_FAILED;
+                sp.type = 64 /* VT_FILETIME */;
+                sp.ft = (uint64_t)ft[0] | ((uint64_t)ft[1] << 32);
+            } else {
+                sp.type = 30 /* VT_LPSTR */; sp.s = val;
+            }
+            db->suminfo->props[(UINT)pid] = sp;
+        }
+        db->dirty = true;
+        return ERROR_SUCCESS;
+    }
     if (!is_safe_table_name(table_name)) return E_FUNCTION_FAILED;
 
     std::set<ustr> key_names;
@@ -388,11 +441,13 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
 
     std::vector<std::pair<ustr, std::shared_ptr<Blob>>> pending_streams;
     size_t total_stream_bytes = 0;
+    ustr file_stem = filename;
+    size_t dot = file_stem.rfind(u'.');
+    if (dot != ustr::npos && dot > 0) file_stem.resize(dot);
     for (size_t li = 3; li < lines.size(); li++) {
         if (lines[li].empty()) continue;
         auto fields = split_tabs(lines[li]);
-        if (fields.size() > nt->cols.size()) return E_FUNCTION_FAILED;
-        fields.resize(nt->cols.size());
+        if (fields.size() != nt->cols.size()) return E_FUNCTION_FAILED;
         auto row = std::make_shared<Row>();
         row->v.resize(nt->cols.size());
         for (size_t c = 0; c < nt->cols.size(); c++) {
@@ -406,9 +461,11 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
                 if (!is_safe_filename_component(fname)) return E_FUNCTION_FAILED;
                 size_t budget = MAX_IDT_BYTES - total_stream_bytes;
                 std::vector<uint8_t> sbytes;
+                std::string p0 = unix_path(join_win_path(join_win_path(folder, file_stem), fname));
                 std::string p1 = unix_path(join_win_path(join_win_path(folder, table_name), fname));
                 std::string p2 = unix_path(join_win_path(folder, fname));
-                if (!read_unix_file_safe(p1, sbytes, budget) &&
+                if (!read_unix_file_safe(p0, sbytes, budget) &&
+                    !read_unix_file_safe(p1, sbytes, budget) &&
                     !read_unix_file_safe(p2, sbytes, budget))
                     return E_FUNCTION_FAILED;
                 total_stream_bytes += sbytes.size();
@@ -467,8 +524,9 @@ bool field_equal(const Field &a, const Field &b, int type)
     return a.integer() == b.integer();
 }
 
-UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr &err_table)
+UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
 {
+    if (err_table && err_table->empty()) return E_INVALID_TABLE;
     Ptr<Database> dst = get_obj<Database>(hdb, O_DB);
     Ptr<Database> src = get_obj<Database>(hmerge, O_DB);
     if (!dst || !src) return ERROR_INVALID_HANDLE;
@@ -517,22 +575,23 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr &err_table)
             continue;
         }
 
-        /* Existing table: check schema compatibility */
+        /* Existing table: check schema compatibility on common column prefix and PK count */
         std::vector<size_t> dcols;
         for (size_t c = 0; c < dt->cols.size(); c++) {
             if (!(dt->cols[c].type & T_TEMPORARY)) dcols.push_back(c);
         }
-        bool schema_ok = (scols.size() == dcols.size());
-        for (size_t i = 0; schema_ok && i < scols.size(); i++) {
+        size_t snk = 0, dnk = 0;
+        for (size_t c : scols) if (st->cols[c].type & T_KEY) snk++;
+        for (size_t c : dcols) if (dt->cols[c].type & T_KEY) dnk++;
+        size_t common = std::min(scols.size(), dcols.size());
+        bool schema_ok = (snk == dnk);
+        for (size_t i = 0; schema_ok && i < common; i++) {
             const Column &sc = st->cols[scols[i]], &dc = dt->cols[dcols[i]];
             if (sc.name != dc.name || ((sc.type & T_KEY) != (dc.type & T_KEY)) ||
                 (is_binary(sc.type) != is_binary(dc.type)) || (is_string(sc.type) != is_string(dc.type)))
                 schema_ok = false;
         }
-        if (!schema_ok) {
-            conflicts.push_back({ tname, -1 });
-            continue;
-        }
+        if (!schema_ok) return E_DATATYPE_MISMATCH;
 
         int row_conflicts = 0;
         for (const auto &sr : st->rows) {
@@ -543,8 +602,8 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr &err_table)
             if (!existing) {
                 auto nr = std::make_shared<Row>();
                 nr->v.resize(dt->cols.size());
-                for (size_t i = 0; i < scols.size(); i++) nr->v[dcols[i]] = sr->v[scols[i]];
-                for (size_t i = 0; i < scols.size(); i++) {
+                for (size_t i = 0; i < common; i++) nr->v[dcols[i]] = sr->v[scols[i]];
+                for (size_t i = 0; i < common; i++) {
                     if (is_binary(dt->cols[dcols[i]].type) && !nr->v[dcols[i]].null()) {
                         ustr sn = src->binary_stream_name(*st, *sr);
                         auto blob = src->stream(sn);
@@ -555,7 +614,7 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr &err_table)
                 dst->dirty = true;
             } else {
                 bool same = true;
-                for (size_t i = 0; i < scols.size(); i++) {
+                for (size_t i = 0; i < common; i++) {
                     if (st->cols[scols[i]].type & T_KEY) continue;
                     if (!field_equal(sr->v[scols[i]], existing->v[dcols[i]], st->cols[scols[i]].type)) {
                         same = false;
@@ -569,18 +628,19 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr &err_table)
     }
 
     if (!conflicts.empty()) {
-        if (!err_table.empty()) {
-            Table *et = dst->table(err_table);
+        if (err_table && !err_table->empty()) {
+            Table *et = dst->table(*err_table);
             if (!et) {
                 auto nt = std::make_unique<Table>();
-                nt->name = err_table;
+                nt->name = *err_table;
                 nt->temporary = true;
+                nt->hold = 1;
                 nt->cols = {
                     { u"Table", T_VALID | T_STRING | T_KEY | 255 },
-                    { u"NumRowMergeConflicts", T_VALID | 4 }
+                    { u"NumRowMergeConflicts", T_VALID | T_SHORT | 2 }
                 };
                 et = nt.get();
-                dst->tables[err_table] = std::move(nt);
+                dst->tables[*err_table] = std::move(nt);
             }
             for (const auto &cf : conflicts) {
                 std::vector<Field> k = { Field::of(cf.first) };
@@ -1276,13 +1336,14 @@ static WINAPI UINT tt_MsiDatabaseMergeW(DWORD hdb, DWORD hmerge, const WCHAR *er
 {
     ustr et;
     if (err_table && !probe_wstr(err_table, et)) return ERROR_INVALID_PARAMETER;
-    return db_merge_impl(hdb, hmerge, et);
+    return db_merge_impl(hdb, hmerge, err_table ? &et : nullptr);
 }
 static WINAPI UINT tt_MsiDatabaseMergeA(DWORD hdb, DWORD hmerge, const char *err_table)
 {
     std::string et;
     if (err_table && !probe_astr(err_table, et)) return ERROR_INVALID_PARAMETER;
-    return db_merge_impl(hdb, hmerge, err_table ? ansi_to_u16(et.c_str()) : ustr());
+    ustr etw = err_table ? ansi_to_u16(et.c_str()) : ustr();
+    return db_merge_impl(hdb, hmerge, err_table ? &etw : nullptr);
 }
 
 static WINAPI UINT tt_MsiDatabaseGenerateTransformW(DWORD hdb, DWORD href, const WCHAR *xform, int r1, int r2)

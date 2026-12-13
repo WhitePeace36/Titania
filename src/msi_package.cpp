@@ -23,10 +23,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <climits>
 
 namespace msi {
 
-UIState ui;
+UIState ui{ 1 };   /* INSTALLUILEVEL_DEFAULT */
 pthread_mutex_t ui_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* ------------------------------------------------------------------ small helpers */
@@ -189,9 +190,9 @@ void Package::set_prop(const ustr &n, const ustr &v)
     if (in_deferred) return;
     if (v.empty()) props.erase(n);
     else props[n] = v;
-    /* a directory property set after costing moves the directory (and what is below it) */
+    /* a directory property (or SourceDir/SOURCEDIR) set after costing moves the directory */
     if (dirs.count(n)) dir_set[n] = !v.empty();
-    if (dirs_resolved && dirs.count(n)) {
+    if (dirs_resolved && (dirs.count(n) || n == u"SourceDir" || n == u"SOURCEDIR")) {
         for (auto &d : dirs) d.second.resolved = false;
         resolve_dirs();
     }
@@ -320,6 +321,10 @@ UINT log_failure(UINT e, const ustr &what)
 int Package::message(int type, Record *rec)
 {
     int kind = type & 0xFF000000;
+    if (kind == 0x0B000000 /* COMMONDATA */ && rec) {
+        int sub = rec->integer(1);
+        if (sub == 1) return -1;
+    }
     void *h, *ctx, *rh, *rctx; DWORD filter, rfilter; bool ansi; int level;
     {
         tt::ScopedLock l(ui_lock);
@@ -342,8 +347,12 @@ int Package::message(int type, Record *rec)
         if (r) return r;
     }
     /* internal UI: silent and basic UI show no dialogs; errors go to the log and stderr */
-    if ((kind == 0x01000000 || kind == 0x00000000) && (level & 0xF) > 2) fprintf(stderr, "msiexec: %s\n", u8(text).c_str());
-    if (kind == 0x01000000 || kind == 0x00000000) return 1;   /* IDOK */
+    int base = level & 0xF;
+    bool prog_only = (level & 0x40 /* INSTALLUILEVEL_PROGRESSONLY */) != 0;
+    if ((kind == 0x01000000 || kind == 0x00000000) && base > 2 && !prog_only) fprintf(stderr, "msiexec: %s\n", u8(text).c_str());
+    if (kind == 0x01000000 || kind == 0x00000000) return prog_only ? 0 : 1;   /* IDOK unless PROGRESSONLY */
+    if (base >= 3 && (kind == 0x08000000 /* ACTIONSTART */ || kind == 0x0A000000 /* PROGRESS */ || kind == 0x0B000000 /* COMMONDATA */))
+        return 1;   /* IDOK */
     return 0;
 }
 
@@ -369,61 +378,112 @@ namespace {
 struct Formatter {
     Package *p;
     const Record *rec;
-    bool empty_sub = false;     /* a [property] in the current {group} was empty */
-    ustr key(const ustr &k)
+    bool pkg_pass;      /* false: pass 1 (record fields [1]..); true: pass 2 (properties, escapes, files, comps) */
+    int valid_keys = 0;
+    int empty_keys = 0;
+    int bad_keys = 0;
+
+    static bool is_field_idx(const ustr &k, int &n)
     {
-        if (k.empty()) return u"[]";
-        if (k[0] == u'\\') return k.size() > 1 ? ustr(1, k[1]) : ustr();
-        if (k == u"~") return ustr(1, u'\0');
-        bool digits = true;
-        for (char16_t c : k) if (c < u'0' || c > u'9') digits = false;
-        ustr v;
-        if (digits && rec) {
-            int n = 0; stoi_strict(k, n);
-            v = rec->str((UINT)n);
-            if (p && !v.empty() && (v.find(u'[') != ustr::npos || v.find(u'{') != ustr::npos))
-                v = p->format(v);
-        }
-        else if (!p) v = digits ? ustr() : u"[" + k + u"]";
-        else if (k[0] == u'%') v = env(k.substr(1));
-        else if (k[0] == u'#' || k[0] == u'!') {
-            auto it = p->file_index.find(k.substr(1));
-            if (it != p->file_index.end()) v = p->files[it->second].target;
-        } else if (k[0] == u'$') {
-            auto it = p->comps.find(k.substr(1));
-            if (it != p->comps.end())
-                v = it->second.action == IS_SOURCE ? p->source_path(it->second.dir) : p->target_path(it->second.dir);
-        } else v = p->prop(k);
-        if (v.empty()) empty_sub = true;
-        return v;
+        if (k.empty()) return false;
+        for (char16_t c : k) if (c < u'0' || c > u'9') return false;
+        return stoi_strict(k, n) && n >= 0;
     }
-    ustr run(const ustr &s)
+
+    int eval_key(const ustr &k, ustr &v)
+    {
+        if (k.empty()) return 0;
+        int n = 0;
+        if (!pkg_pass) {
+            if (!rec || !is_field_idx(k, n)) return 0;
+            v = rec->str((UINT)n);
+            return 1;
+        }
+        if (k[0] == u'\\') { v = k.size() > 1 ? ustr(1, k[1]) : ustr(); return 1; }
+        if (k == u"~") { v = ustr(1, u'\0'); return 1; }
+        if (is_field_idx(k, n)) return 0;   /* [digits] are only record fields, not properties */
+        if (k[0] == u'%') { v = env(k.substr(1)); return 1; }
+        if (k[0] == u'#' || k[0] == u'!') {
+            auto it = p->file_index.find(k.substr(1));
+            v = it != p->file_index.end() ? p->files[it->second].target : ustr();
+            return 1;
+        }
+        if (k[0] == u'$') {
+            auto it = p->comps.find(k.substr(1));
+            v = it != p->comps.end()
+                ? (it->second.action == IS_SOURCE ? p->source_path(it->second.dir) : p->target_path(it->second.dir))
+                : ustr();
+            return 1;
+        }
+        v = p->prop(k);
+        return 1;
+    }
+
+    ustr run(const ustr &s, bool in_group = false)
     {
         ustr out;
+        bool raw_braces = in_group;
         for (size_t i = 0; i < s.size(); i++) {
             char16_t c = s[i];
             if (c == u'[') {
+                /* package pass escape [\x...]: emit the char after '\' and jump to first ']' */
+                if (pkg_pass && i + 2 < s.size() && s[i + 1] == u'\\') {
+                    size_t j = s.find(u']', i + 3);
+                    if (j != ustr::npos) {
+                        out += s[i + 2];
+                        valid_keys++;
+                        i = j;
+                        continue;
+                    }
+                    out += s.substr(i);
+                    break;
+                }
                 int depth = 0; size_t j = i;
                 for (; j < s.size(); j++) {
-                    if (s[j] == u'\\' && j + 1 < s.size() && j > i) { j++; continue; }   /* [\[] is a literal [ */
+                    if (pkg_pass && s[j] == u'\\' && j + 1 < s.size() && j > i && s[j - 1] == u'[') { j++; continue; }
                     if (s[j] == u'[') depth++;
                     else if (s[j] == u']' && !--depth) break;
                 }
                 if (j >= s.size()) { out += s.substr(i); break; }
+                /* if a '{' appears inside [...], emit up to '{' literally and resume at '{' */
+                size_t brace = s.find(u'{', i + 1);
+                if (brace != ustr::npos && brace < j) {
+                    out += s.substr(i, brace - i);
+                    i = brace - 1;
+                    continue;
+                }
                 ustr inner = s.substr(i + 1, j - i - 1);
-                if (!inner.empty() && inner[0] != u'\\' && inner.find(u'[') != ustr::npos) inner = run(inner);
-                out += key(inner);
+                if (!inner.empty() && inner.find(u'[') != ustr::npos) {
+                    Formatter sub{ p, rec, pkg_pass };
+                    inner = sub.run(inner, true);
+                }
+                ustr v;
+                if (eval_key(inner, v)) {
+                    valid_keys++;
+                    if (v.empty()) empty_keys++;
+                    out += v;
+                } else {
+                    bad_keys++;
+                    out += u"[" + inner + u"]";
+                }
                 i = j;
-            } else if (c == u'{' && i + 1 < s.size() && s[i + 1] != u'{') {
+            } else if (c == u'{' && i + 1 < s.size() && s[i + 1] == u'{') {
+                size_t j = s.find(u"}}", i + 2);
+                if (j != ustr::npos) {
+                    i = j + 1;
+                } else {
+                    raw_braces = true;
+                    out += u"{{";
+                    i++;
+                }
+            } else if (!raw_braces && c == u'{') {
+                if (i + 1 < s.size() && s[i + 1] == u'}') { i++; continue; }
                 size_t j = s.find(u'}', i + 1);
-                if (j == ustr::npos) { out += s.substr(i); break; }
-                bool saved = empty_sub;
-                empty_sub = false;
-                ustr inner = run(s.substr(i + 1, j - i - 1));
-                bool had_key = s.substr(i + 1, j - i - 1).find(u'[') != ustr::npos;
-                if (!had_key) out += u"{" + inner + u"}";
-                else if (!empty_sub) out += inner;
-                empty_sub = saved;
+                if (j == ustr::npos) { out += c; continue; }
+                Formatter sub{ p, rec, pkg_pass };
+                ustr inner = sub.run(s.substr(i + 1, j - i - 1), true);
+                if (sub.valid_keys == 0 || sub.bad_keys > 0) out += u"{" + inner + u"}";
+                else if (sub.empty_keys == 0) out += inner;
                 i = j;
             } else out += c;
         }
@@ -435,7 +495,7 @@ struct Formatter {
 ustr Package::format(const ustr &s)
 {
     if (s.find(u'[') == ustr::npos && s.find(u'{') == ustr::npos) return s;
-    Formatter f{ this, nullptr };
+    Formatter f{ this, nullptr, true };
     return f.run(s);
 }
 
@@ -446,8 +506,10 @@ ustr format_record(Package *p, const Record &rec)
         for (UINT i = 1; i <= rec.count(); i++) o += itos(i) + u": " + (p ? p->format(rec.str(i)) : rec.str(i)) + u" ";
         return o;
     }
-    Formatter f{ p, &rec };
-    return f.run(rec.str(0));
+    Formatter f1{ nullptr, &rec, false };
+    ustr s = f1.run(rec.str(0));
+    if (!p) return s;
+    return p->format(s);
 }
 
 /* ------------------------------------------------------------------ conditions */
@@ -642,7 +704,7 @@ void Package::resolve_dirs()
         else d.source.clear();
         d.resolved = true;
         d.busy = false;
-        props[id] = d.target;
+        if (costed) props[id] = d.target;
     };
     for (auto &kv : dirs) res(kv.first);
     dirs_resolved = true;
@@ -754,6 +816,8 @@ UINT Package::costing()
 {
     tt::ScopedLock l(lock);
     cost_initialized = true;
+    costed = true;
+    for (auto &dk : dirs) dk.second.resolved = false;
     resolve_dirs();
     ustr pc = product_code(this);
     bool installed = !prop(u"Installed").empty();
@@ -826,7 +890,8 @@ UINT Package::costing()
         Feature &f = features[n];
         f.action = IS_UNKNOWN;
         if (f.request != IS_UNKNOWN) { f.action = f.request; continue; }   /* MsiSetFeatureState */
-        int def_act = (f.attrs & 0x01 /* FavorSource */) ? IS_SOURCE : IS_LOCAL;
+        int def_act = (f.attrs & 0x01 /* FavorSource */) ? IS_SOURCE
+            : (f.attrs & 0x04 /* FavorAdvertise */) ? IS_ADVERTISED : IS_LOCAL;
         bool f_inst = f.installed == IS_LOCAL || f.installed == IS_SOURCE;
         if (listed(remove, n)) f.action = f_inst ? IS_ABSENT : IS_UNKNOWN;
         else if (listed(addlocal, n)) f.action = IS_LOCAL;
@@ -836,7 +901,7 @@ UINT Package::costing()
         else if (listed(reinstall, n) && patch_added_features.count(n) && f.level > 0 && f.level <= install_level) f.action = def_act;
         else if (!installed && !explicit_sel) f.action = (f.level > 0 && f.level <= install_level) ? def_act : IS_UNKNOWN;
         else if (!installed && explicit_sel && remove.empty() && addlocal.empty() && !reinstall.empty()) f.action = IS_UNKNOWN;
-        if (f.level <= 0 && (f.action == IS_LOCAL || f.action == IS_SOURCE) && !listed(addlocal, n) && !listed(addsource, n)) f.action = IS_UNKNOWN;
+        if (f.level <= 0 && (f.action == IS_LOCAL || f.action == IS_SOURCE)) f.action = IS_UNKNOWN;
         if (f.action == IS_SOURCE) {
             bool has_comp = false, any_sourceable = false;
             for (const auto &ckv : comps) {
@@ -1506,37 +1571,135 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
         return (UINT)ERROR_SUCCESS;
     });
 }
+static ustr encode_base85_guid(const ustr &guid)
+{
+    static const char ENC85[86] = "!$%&'()*+,-.0123456789=?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{}~";
+    if (guid.size() != 38 || guid[0] != u'{' || guid[37] != u'}') return ustr();
+    auto hx = [](char16_t c) -> int {
+        if (c >= u'0' && c <= u'9') return c - u'0';
+        if (c >= u'A' && c <= u'F') return c - u'A' + 10;
+        if (c >= u'a' && c <= u'f') return c - u'a' + 10;
+        return -1;
+    };
+    auto rd_hex = [&](size_t pos, int n, uint32_t &out) -> bool {
+        out = 0;
+        for (int i = 0; i < n; i++) { int d = hx(guid[pos + i]); if (d < 0) return false; out = (out << 4) | (uint32_t)d; }
+        return true;
+    };
+    if (guid[9] != u'-' || guid[14] != u'-' || guid[19] != u'-' || guid[24] != u'-') return ustr();
+    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
+    if (!rd_hex(1, 8, d1) || !rd_hex(10, 4, d2) || !rd_hex(15, 4, d3)) return ustr();
+    uint8_t raw[16];
+    raw[0] = (uint8_t)(d1 & 0xFF); raw[1] = (uint8_t)((d1 >> 8) & 0xFF);
+    raw[2] = (uint8_t)((d1 >> 16) & 0xFF); raw[3] = (uint8_t)((d1 >> 24) & 0xFF);
+    raw[4] = (uint8_t)(d2 & 0xFF); raw[5] = (uint8_t)((d2 >> 8) & 0xFF);
+    raw[6] = (uint8_t)(d3 & 0xFF); raw[7] = (uint8_t)((d3 >> 8) & 0xFF);
+    static const size_t pos8[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
+    for (int i = 0; i < 8; i++) { if (!rd_hex(pos8[i], 2, b)) return ustr(); raw[8 + i] = (uint8_t)b; }
+    ustr out;
+    out.reserve(20);
+    for (int g = 0; g < 4; g++) {
+        uint32_t v = (uint32_t)raw[g * 4] | ((uint32_t)raw[g * 4 + 1] << 8) |
+                     ((uint32_t)raw[g * 4 + 2] << 16) | ((uint32_t)raw[g * 4 + 3] << 24);
+        for (int j = 0; j < 5; j++) { out.push_back((char16_t)ENC85[v % 85]); v /= 85; }
+    }
+    return out;
+}
+
+static void delete_key_if_empty(HKEY_ root, ustr key, DWORD view);
+
 static UINT act_assemblies(Package *p, bool remove)
 {
     if (!has_table(p, "MsiAssembly") || !has_table(p, "MsiAssemblyName")) return ERROR_SUCCESS;
     std::vector<Ptr<Record>> rows;
-    query(p, "SELECT `Component_`, `File_Manifest`, `File_Application`, `Attributes` FROM `MsiAssembly`", rows);
-    ustr win = p->prop(u"WindowsFolder");
-    if (win.empty()) { if (!rows.empty()) p->log("No WindowsFolder: side-by-side assemblies not published"); return ERROR_SUCCESS; }
+    query(p, "SELECT `Component_`, `Feature_`, `File_Manifest`, `File_Application`, `Attributes` FROM `MsiAssembly`", rows);
     if (rows.empty()) return ERROR_SUCCESS;
-    /* Pre-index MsiAssemblyName and Package::files by Component_ in O(M + F) to avoid O(A*(F+M)) scans. */
+    /* Pre-index MsiAssemblyName (both lowercased lookup and string-pool PK order) and Package::files by Component_. */
     std::unordered_map<ustr, std::map<ustr, ustr>> asm_names;
+    std::unordered_map<ustr, std::vector<std::pair<ustr, ustr>>> asm_names_ord;
     {
         std::vector<Ptr<Record>> all_names;
-        if (!p->db->run(u"SELECT `Component_`, `Name`, `Value` FROM `MsiAssemblyName`", nullptr, &all_names))
-            for (auto &n : all_names) asm_names[n->str(1)][lower_ascii(n->str(2))] = n->str(3);
+        if (!p->db->run(u"SELECT `Component_`, `Name`, `Value` FROM `MsiAssemblyName`", nullptr, &all_names)) {
+            for (auto &n : all_names) {
+                asm_names[n->str(1)][lower_ascii(n->str(2))] = n->str(3);
+                asm_names_ord[n->str(1)].emplace_back(n->str(2), n->str(3));
+            }
+        }
+        tt::ScopedLock dl(p->db->lock);
+        for (auto &kv : asm_names_ord) {
+            std::stable_sort(kv.second.begin(), kv.second.end(), [&](const auto &a, const auto &b) {
+                return p->db->intern(a.first) < p->db->intern(b.first);
+            });
+        }
     }
     std::unordered_map<ustr, std::vector<const File *>> files_by_comp;
     files_by_comp.reserve(p->files.size() * 2 + 8);
     for (const auto &f : p->files) files_by_comp[f.comp].push_back(&f);
     static const std::map<ustr, ustr> empty_names;
     static const std::vector<const File *> empty_files;
-    ustr sxs = with_bs(win) + u"winsxs\\";
+    ustr win = p->prop(u"WindowsFolder");
+    ustr sxs = win.empty() ? ustr() : with_bs(win) + u"winsxs\\";
+    ustr prod_b85 = encode_base85_guid(p->prop(u"ProductCode"));
+    bool multi_feat = p->features.size() > 1;
+    bool pm = p->per_machine();
+    HKEY_ reg_r = pm ? reg_root(2) : reg_root(1);
+    ustr reg_base = pm ? u"Software\\Classes\\Installer\\" : u"Software\\Microsoft\\Installer\\";
     for (auto &r : rows) {
         auto c = p->comps.find(r->str(1));
-        if (c == p->comps.end() || !r->null(3)) continue;
+        if (c == p->comps.end()) continue;
         if (remove ? !really_remove(p, c->second) : c->second.action != IS_LOCAL) continue;
+        ustr feat = r->str(2), mkey = r->str(3), app_key = r->str(4);
+        int attrs = r->null(5) ? 0 : r->integer(5);
+        if (attrs != 0 && attrs != 1) continue;
+        /* Build MSI assembly registry publication name & key */
+        ustr reg_subkey;
+        bool local_app = !app_key.empty();
+        if (local_app) {
+            auto fi = p->file_index.find(app_key);
+            if (fi == p->file_index.end()) continue;   /* No registration when File_Application has no matching File */
+            ustr ap = p->files[fi->second].target;
+            if (ap.empty()) continue;
+            for (auto &ch : ap) if (ch == u'\\') ch = u'|';
+            reg_subkey = ap;
+        } else {
+            reg_subkey = u"Global";
+        }
+        auto oit = asm_names_ord.find(c->first);
+        ustr val_name;
+        if (oit != asm_names_ord.end() && !oit->second.empty()) {
+            for (const auto &kv : oit->second)
+                if (ieq(kv.first, u"Name")) { val_name = kv.second; break; }
+            for (const auto &kv : oit->second) {
+                if (ieq(kv.first, u"Name")) continue;
+                val_name += u"," + kv.first + u"=\"" + kv.second + u"\"";
+            }
+        }
+        ustr comp_b85 = encode_base85_guid(c->second.id);
+        ustr reg_key = reg_base + (attrs == 1 ? u"Win32Assemblies\\" : u"Assemblies\\") + reg_subkey;
+        if (!val_name.empty() && !prod_b85.empty() && !comp_b85.empty()) {
+            ustr desc = prod_b85 + (multi_feat ? feat : ustr()) + u">" + comp_b85;
+            if (remove) {
+                schedule(p, [reg_r, reg_key, val_name, local_app]() {
+                    reg_delete_value(reg_r, reg_key, val_name);
+                    if (local_app) delete_key_if_empty(reg_r, reg_key, 0);
+                    return (UINT)ERROR_SUCCESS;
+                });
+            } else {
+                schedule(p, [reg_r, reg_key, val_name, desc]() {
+                    ustr msz = desc;
+                    msz.push_back(u'\0');
+                    msz.push_back(u'\0');
+                    reg_set(reg_r, reg_key, val_name, 7 /* REG_MULTI_SZ */, msz.data(), (DWORD)(msz.size() * 2));
+                    return (UINT)ERROR_SUCCESS;
+                });
+            }
+        }
+        if (local_app || win.empty()) continue;
         auto nit = asm_names.find(c->first);
         const std::map<ustr, ustr> &id_map = nit == asm_names.end() ? empty_names : nit->second;
         auto fit = files_by_comp.find(c->first);
         const std::vector<const File *> &comp_files = fit == files_by_comp.end() ? empty_files : fit->second;
-        if (r->null(4) || r->integer(4) == 0) { net_assembly(p, c->first, r->str(2), remove, id_map, comp_files); continue; }
-        if (r->integer(4) != 1) continue;
+        if (attrs == 0) { net_assembly(p, c->first, mkey, remove, id_map, comp_files); continue; }
         auto get_id = [&](const char16_t *k) -> ustr { auto it = id_map.find(k); return it == id_map.end() ? ustr() : it->second; };
         ustr id_name = get_id(u"name"), id_ver = get_id(u"version"), id_pkt = get_id(u"publickeytoken"),
              id_arch = get_id(u"processorarchitecture"), id_lang = get_id(u"language");
@@ -1567,7 +1730,6 @@ static UINT act_assemblies(Package *p, bool remove)
             key = stem + S(hex);
         }
         ustr adir = sxs + key + u"\\", manifest = sxs + u"Manifests\\" + key + u".manifest";
-        ustr mkey = r->str(2);
         std::vector<std::pair<ustr, ustr>> copies;   /* installed file -> its place in the assembly directory */
         ustr msrc;
         for (const File *fp : comp_files) {
@@ -1980,6 +2142,33 @@ static UINT registry_error(Package *p, const ustr &key, const ustr &name)
     p->log("Registry: writing %s\\%s failed", u8(key).c_str(), u8(name).c_str());
     return fail(p, u"Error 1406. Could not write value " + name + u" to key " + key + u". Verify that you have sufficient access to that key, or contact your support personnel.");
 }
+static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
+{
+    std::vector<ustr> out;
+    HKEY_ h = nullptr;
+    typedef LONG (WINAPI *open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
+    typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HKEY_);
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
+    DWORD type = 0, size = 0;
+    LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
+    if (!e && type == 7 /* REG_MULTI_SZ */ && size >= 2) {
+        std::vector<uint8_t> d(size + 2);
+        if (!api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &size)) {
+            const char16_t *w = (const char16_t *)d.data();
+            size_t len = size / 2, i = 0;
+            while (i < len && w[i]) {
+                size_t j = i;
+                while (j < len && w[j]) j++;
+                out.emplace_back(w + i, j - i);
+                i = j + 1;
+            }
+        }
+    }
+    api<close_t>("advapi32", "RegCloseKey")(h);
+    return out;
+}
+
 static UINT act_write_registry(Package *p)
 {
     if (!has_table(p, "Registry")) return ERROR_SUCCESS;
@@ -1996,6 +2185,62 @@ static UINT act_write_registry(Package *p)
         if (!has_value && (name == u"+" || name == u"-" || name == u"*" || name.empty())) {
             if (name == u"-") continue;
             schedule(p, [p, root, key, view]() { return reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view) ? (UINT)ERROR_SUCCESS : registry_error(p, key, ustr()); });
+            continue;
+        }
+        /* REG_MULTI_SZ with [~] prepend/append/merge semantics */
+        if (value.find(u'\0') != ustr::npos &&
+            !(value.size() >= 2 && value[0] == u'#' && (value[1] == u'#' || value[1] == u'%' || value[1] == u'x' || value[1] == u'X')) &&
+            !(!value.empty() && value[0] == u'#')) {
+            bool lead = value.front() == u'\0';
+            bool trail = value.back() == u'\0';
+            std::vector<ustr> items;
+            for (size_t i = 0; i < value.size();) {
+                while (i < value.size() && value[i] == u'\0') i++;
+                size_t j = i;
+                while (j < value.size() && value[j] != u'\0') j++;
+                if (j > i) items.push_back(value.substr(i, j - i));
+                i = j;
+            }
+            p->log("Registry (MULTI_SZ): %s\\%s", u8(key).c_str(), u8(name).c_str());
+            schedule(p, [p, root, key, name, view, lead, trail, items]() {
+                std::vector<ustr> res;
+                if (lead || trail) {
+                    std::vector<ustr> cur = reg_read_multi_sz(root, key, name, view);
+                    if (lead && trail) {
+                        res = cur;
+                        for (auto &it : items) {
+                            bool dup = false;
+                            for (auto &e : res) if (ieq(e, it)) { dup = true; break; }
+                            if (!dup) res.push_back(it);
+                        }
+                    } else if (lead) {
+                        res = cur;
+                        for (auto &it : items) {
+                            bool dup = false;
+                            for (auto &e : res) if (ieq(e, it)) { dup = true; break; }
+                            if (!dup) res.push_back(it);
+                        }
+                    } else {
+                        for (auto &it : items) {
+                            bool dup = false;
+                            for (auto &e : res) if (ieq(e, it)) { dup = true; break; }
+                            if (!dup) res.push_back(it);
+                        }
+                        for (auto &e : cur) {
+                            bool dup = false;
+                            for (auto &r2 : res) if (ieq(r2, e)) { dup = true; break; }
+                            if (!dup) res.push_back(e);
+                        }
+                    }
+                } else {
+                    res = items;
+                }
+                ustr buf;
+                for (auto &it : res) { buf += it; buf.push_back(u'\0'); }
+                buf.push_back(u'\0');
+                return reg_set(root, key, name, 7, buf.c_str(), (DWORD)(buf.size() * 2), view)
+                    ? (UINT)ERROR_SUCCESS : registry_error(p, key, name);
+            });
             continue;
         }
         DWORD type; std::vector<uint8_t> data;
@@ -2140,6 +2385,10 @@ static UINT act_environment(Package *p, bool remove)
                 continue;
             }
             if (!has_set && del_on_remove) continue;   /* '-' alone: delete on uninstall only */
+            if (value.empty()) {
+                schedule(p, [root, key, name]() { reg_delete_value(root, key, name); return (UINT)ERROR_SUCCESS; });
+                continue;
+            }
             schedule(p, [root, key, name, value, part, append, prepend, is_part, create_only]() {
                 ustr old, v = value;
                 bool had = reg_get_str(root, key, name, old);
@@ -2896,10 +3145,72 @@ static bool all_features_gone(Package *p)
     return true;
 }
 
+static UINT act_move_files(Package *p)
+{
+    if (!has_table(p, "MoveFile")) return ERROR_SUCCESS;
+    std::vector<Ptr<Record>> rows;
+    query(p, "SELECT `Component_`, `SourceName`, `DestName`, `SourceFolder`, `DestFolder`, `Options` FROM `MoveFile`", rows);
+    for (auto &r : rows) {
+        auto c = p->comps.find(r->str(1));
+        if (c == p->comps.end() || c->second.action != IS_LOCAL) continue;
+        ustr sname = long_name(r->str(2)), dname = long_name(r->str(3));
+        ustr sprop = r->str(4), dprop = r->str(5);
+        int opts = r->integer(6);
+        ustr sdir = p->prop(sprop);
+        if (sdir.empty() && ieq(sprop, u"SourceDir")) sdir = p->source_path(u"TARGETDIR");
+        ustr ddir = p->prop(dprop);
+        if (ddir.empty()) ddir = p->target_path(dprop);
+        if (sdir.empty() || ddir.empty()) continue;
+        ddir = with_bs(ddir);
+        bool do_move = (opts & 1) != 0;
+        schedule(p, [p, sname, dname, sdir, ddir, do_move]() {
+            auto copy = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW");
+            auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
+            auto transfer = [&](const ustr &from, const ustr &to) {
+                if (!file_exists(from) || dir_exists(from) || !under_drive_c(to)) return;
+                make_dirs(ddir);
+                if (do_move) move(wc(from), wc(to), 3 /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED */);
+                else copy(wc(from), wc(to), FALSE);
+            };
+            if (sname.empty()) {
+                ustr from = sdir;
+                while (ends_with_bs(from)) from.pop_back();
+                if (dir_exists(from)) return (UINT)ERROR_SUCCESS;
+                ustr fn = dname;
+                if (fn.empty()) { size_t sl = from.find_last_of(u'\\'); fn = sl == ustr::npos ? from : from.substr(sl + 1); }
+                if (!fn.empty() && safe_component(fn)) transfer(from, ddir + fn);
+                return (UINT)ERROR_SUCCESS;
+            }
+            if (sname.find(u'*') != ustr::npos || sname.find(u'?') != ustr::npos) {
+                ustr pat = with_bs(sdir) + sname;
+                struct { DWORD attr; DWORD ct[2], at[2], wt[2], szh, szl, r0, r1; WCHAR name[260]; WCHAR alt[14]; } fd = {};
+                void *hf = k32<void *(WINAPI *)(const WCHAR *, void *)>("FindFirstFileW")(wc(pat), &fd);
+                if (hf && hf != (void *)(intptr_t)-1) {
+                    do {
+                        if (fd.attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) continue;
+                        ustr fn = wz(fd.name);
+                        if (fn == u"." || fn == u"..") continue;
+                        ustr out = dname.empty() ? fn : dname;
+                        if (safe_component(out)) transfer(with_bs(sdir) + fn, ddir + out);
+                        if (!dname.empty()) break;
+                    } while (k32<BOOL (WINAPI *)(void *, void *)>("FindNextFileW")(hf, &fd));
+                    k32<BOOL (WINAPI *)(void *)>("FindClose")(hf);
+                }
+                return (UINT)ERROR_SUCCESS;
+            }
+            ustr from = with_bs(sdir) + sname;
+            ustr out = dname.empty() ? sname : dname;
+            if (safe_component(out)) transfer(from, ddir + out);
+            return (UINT)ERROR_SUCCESS;
+        });
+    }
+    return ERROR_SUCCESS;
+}
+
 static UINT act_register_product(Package *p)
 {
     if (all_features_gone(p)) {
-        if (!p->prop(u"Installed").empty()) schedule(p, [p]() { unregister_product(p); return (UINT)ERROR_SUCCESS; });
+        schedule(p, [p]() { unregister_product(p); return (UINT)ERROR_SUCCESS; });
         return ERROR_SUCCESS;
     }
     schedule(p, [p]() { register_product(p); return (UINT)ERROR_SUCCESS; });
@@ -2907,12 +3218,19 @@ static UINT act_register_product(Package *p)
 }
 static UINT act_publish_features(Package *p)
 {
-    if (!all_features_gone(p)) schedule(p, [p]() { publish_features(p); return (UINT)ERROR_SUCCESS; });
+    if (!p->prop(u"REMOVE").empty() && all_features_gone(p)) return ERROR_SUCCESS;
+    schedule(p, [p]() { publish_features(p); return (UINT)ERROR_SUCCESS; });
     return ERROR_SUCCESS;
 }
 static UINT act_publish_product(Package *p)
 {
-    if (!all_features_gone(p)) schedule(p, [p]() { publish_product(p); return (UINT)ERROR_SUCCESS; });
+    if (!p->prop(u"REMOVE").empty() && all_features_gone(p)) return ERROR_SUCCESS;
+    schedule(p, [p]() { publish_product(p); return (UINT)ERROR_SUCCESS; });
+    return ERROR_SUCCESS;
+}
+static UINT act_unpublish_product(Package *p)
+{
+    if (all_features_gone(p)) schedule(p, [p]() { unregister_product(p); return (UINT)ERROR_SUCCESS; });
     return ERROR_SUCCESS;
 }
 
@@ -2929,7 +3247,7 @@ UINT Package::do_action(const ustr &a)
         "InstallAdminPackage", "SetODBCFolders", "InstallODBC", "RemoveODBC",
         "MsiConfigureServices", "RegisterComPlus", "UnregisterComPlus", "RegisterClassInfo", "UnregisterClassInfo", "RegisterProgIdInfo", "UnregisterProgIdInfo",
         "RegisterExtensionInfo", "UnregisterExtensionInfo", "RegisterMIMEInfo", "UnregisterMIMEInfo", "RegisterTypeLibraries", "UnregisterTypeLibraries",
-        "SelfRegModules", "SelfUnregModules", "MoveFiles", "PatchFiles", "InstallFiles_", "CreateRegistryValues", "SetODBCFolders",
+        "SelfRegModules", "SelfUnregModules", "PatchFiles", "InstallFiles_", "CreateRegistryValues", "SetODBCFolders",
         "LaunchConditions_", "MsiProcessDrivers", "MsiRemoveDrivers", "ScheduleReboot_", "Rollback", "RollbackCleanup", "ForceReboot_", "SelfRegModules_",
         "RemoveDuplicateFiles_", "InstallExecuteAgain_", "SxsInstallCA", nullptr };
     ustr pc;
@@ -2966,7 +3284,30 @@ UINT Package::do_action(const ustr &a)
     if (a == u"LaunchConditions") return act_launch_conditions(this);
     if (a == u"FindRelatedProducts") return act_find_related(this);
     if (a == u"CostInitialize") { tt::ScopedLock l(lock); cost_initialized = true; resolve_dirs(); return ERROR_SUCCESS; }
+    if (a == u"ResolveSource") {
+        tt::ScopedLock l(lock);
+        ustr sd = with_bs(prop(u"SourceDir"));
+        if (sd.empty()) sd = with_bs(prop(u"SOURCEDIR"));
+        if (sd.empty()) {
+            ustr bp = !package_path.empty() ? package_path : (db ? db->path : ustr());
+            if (!bp.empty()) {
+                ustr fp = full_path(bp);
+                size_t sl = fp.find_last_of(u'\\');
+                if (sl != ustr::npos) sd = fp.substr(0, sl + 1);
+            }
+            if (sd.empty()) {
+                WCHAR cwd[1024];
+                DWORD n = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetCurrentDirectoryW")(1024, cwd);
+                if (n && n < 1024) sd = with_bs(wz(cwd));
+            }
+        }
+        if (!sd.empty()) { props[u"SourceDir"] = sd; props[u"SOURCEDIR"] = sd; }
+        for (auto &dk : dirs) dk.second.resolved = false;
+        resolve_dirs();
+        return ERROR_SUCCESS;
+    }
     if (a == u"CostFinalize") return costing();
+    if (a == u"InstallValidate") { tt::ScopedLock l(lock); install_validated = true; return ERROR_SUCCESS; }
     if (a == u"InstallInitialize") {
         script_mode = true;
         if (!script_depth) script_depth = seq_depth;
@@ -2982,6 +3323,7 @@ UINT Package::do_action(const ustr &a)
         UINT r = run_script(this);
         script_mode = false;
         if (r) return r;
+        if (!prop(u"REMOVE").empty() && all_features_gone(this)) unregister_product(this);
         rb_commit(rb, this);   /* the installation stands: commit actions run, rollback is over */
         std::vector<std::function<UINT()>> c;
         c.swap(commit_script);
@@ -2998,6 +3340,7 @@ UINT Package::do_action(const ustr &a)
     if (a == u"ProcessComponents") return act_process_components(this);
     if (a == u"InstallFiles") return act_install_files(this);
     if (a == u"RemoveFiles") return act_remove_files(this);
+    if (a == u"MoveFiles") return act_move_files(this);
     if (a == u"DuplicateFiles") return act_duplicate_files(this, false);
     if (a == u"RemoveDuplicateFiles") return act_duplicate_files(this, true);
     if (a == u"MsiPublishAssemblies") return act_assemblies(this, false);
@@ -3021,6 +3364,7 @@ UINT Package::do_action(const ustr &a)
     if (a == u"RegisterProduct") return act_register_product(this);
     if (a == u"PublishFeatures") return act_publish_features(this);
     if (a == u"PublishProduct") return act_publish_product(this);
+    if (a == u"UnpublishProduct") return act_unpublish_product(this);
     if (a == u"RemoveExistingProducts") return act_remove_existing(this);
     if (a == u"ScheduleReboot") { if (!reboot) reboot = 1; return ERROR_SUCCESS; }
     if (a == u"ForceReboot") { reboot = 2; return ERROR_SUCCESS; }
@@ -3306,6 +3650,56 @@ UINT install_package(const ustr &path, const ustr &cmdline)
     log_end(r);
     return r;
 }
+/* Validate SummaryInfo PID_TEMPLATE ("<platforms>;<languages>") against current OS platform & language */
+static UINT validate_package_template(Database *db)
+{
+    if (!db || !db->suminfo) return ERROR_SUCCESS;
+    ustr tmpl = db->suminfo->str(7 /* PID_TEMPLATE */);
+    if (tmpl.empty()) return ERROR_SUCCESS;
+    size_t semi = tmpl.find(u';');
+    ustr plats = (semi == ustr::npos) ? tmpl : tmpl.substr(0, semi);
+    ustr langs = (semi == ustr::npos) ? ustr() : tmpl.substr(semi + 1);
+    if (!plats.empty()) {
+        bool plat_ok = false, any_tok = false;
+        size_t i = 0;
+        while (i <= plats.size()) {
+            size_t c = plats.find(u',', i);
+            ustr tok = (c == ustr::npos) ? plats.substr(i) : plats.substr(i, c - i);
+            if (!tok.empty()) {
+                any_tok = true;
+                if (ieq(tok, u"Intel") || ieq(tok, u"x64") || ieq(tok, u"AMD64")) plat_ok = true;
+            }
+            if (c == ustr::npos) break;
+            i = c + 1;
+        }
+        if (!plat_ok || !any_tok) return E_INSTALL_PLATFORM_UNSUPPORTED;
+    }
+    if (!langs.empty()) {
+        typedef WORD (WINAPI *gl_t)(void);
+        WORD sys_lang = k32<gl_t>("GetSystemDefaultLangID")();
+        WORD usr_lang = k32<gl_t>("GetUserDefaultLangID")();
+        bool lang_ok = false;
+        size_t i = 0;
+        while (i <= langs.size()) {
+            size_t c = langs.find(u',', i);
+            ustr tok = (c == ustr::npos) ? langs.substr(i) : langs.substr(i, c - i);
+            int lid = -1;
+            if (!tok.empty() && stoi_strict(tok, lid)) {
+                if (lid == 0 || lid == (int)sys_lang || lid == (int)usr_lang ||
+                    lid == (int)(sys_lang & 0x3FF) || lid == (int)(usr_lang & 0x3FF) ||
+                    lid == 1024 /* LOCALE_USER_DEFAULT */ || lid == 2048 /* LOCALE_SYSTEM_DEFAULT */) {
+                    lang_ok = true;
+                    break;
+                }
+            }
+            if (c == ustr::npos) break;
+            i = c + 1;
+        }
+        if (!lang_ok) return E_INSTALL_LANGUAGE_UNSUPPORTED;
+    }
+    return ERROR_SUCCESS;
+}
+
 static UINT install_package_run(const ustr &path, const ustr &cmdline)
 {
     Ptr<Database> db(new Database());
@@ -3316,6 +3710,10 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
         r = r == E_OPEN_FAILED ? E_INSTALL_PACKAGE_OPEN_FAILED : E_INSTALL_PACKAGE_INVALID;
         log_error(r, full);
         return r;
+    }
+    if (UINT tr = validate_package_template(db.get())) {
+        log_error(tr, full);
+        return tr;
     }
     Ptr<Package> p;
     r = package_create(db.get(), full, cmdline, p);
@@ -3394,8 +3792,13 @@ static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
         db = Ptr<Database>(static_cast<Database *>(handle_get((DWORD)h, O_DB)));
         if (!db) return ERROR_INVALID_HANDLE;
         full.clear();
+    } else if (path.empty()) {
+        db = Ptr<Database>(new Database());
+        db->read_only = false;
+        db->strings.assign(1, ustr());
+        db->suminfo = std::make_shared<SummaryInfo>();
+        full.clear();
     } else {
-        if (path.empty()) return ERROR_INVALID_PARAMETER;
         db = Ptr<Database>(new Database());
         full = full_path(path);
         UINT r = db->open(full, 0, ustr());
@@ -3495,8 +3898,13 @@ static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (!p->cost_initialized) return E_DIRECTORY;
-    if (source && dir == u"SourceDir" && !p->dirs.count(dir) && p->dirs.count(u"TARGETDIR")) {
-        v = p->source_path(u"TARGETDIR");
+    if (source && dir == u"SourceDir" && !p->dirs.count(dir)) {
+        if (p->dirs.count(u"TARGETDIR")) v = p->source_path(u"TARGETDIR");
+        else v = with_bs(p->prop(u"SourceDir"));
+        if (v.empty()) return E_DIRECTORY;
+        tt::ScopedLock l(p->lock);
+        if (p->props[u"SourceDir"].empty()) p->props[u"SourceDir"] = v;
+        if (p->props[u"SOURCEDIR"].empty()) p->props[u"SOURCEDIR"] = v;
         return ERROR_SUCCESS;
     }
     if (!p->dirs.count(dir)) return E_DIRECTORY;
@@ -3681,16 +4089,27 @@ static WINAPI WORD tt_MsiGetLanguage(DWORD h)
 }
 static WINAPI int tt_MsiProcessMessage(DWORD h, int type, DWORD hrec)
 {
+    int kind = type & 0xFF000000;
+    if (kind == 0x0C000000 /* INITIALIZE */ || kind == 0x0D000000 /* TERMINATE */) return -1;
     if (DWORD rh = remote_of(h, O_PACKAGE)) {
         Ptr<Record> r(static_cast<Record *>(handle_get(hrec, O_RECORD)));
-        if (!r && (type & 0xFF000000) != 0x0C000000 && (type & 0xFF000000) != 0x0D000000) return -1;
+        if (!r) return -1;
         return r_process_message(rh, type, r.get());
     }
     Ptr<Package> p = pkg(h);
     if (!p) return -1;
     Ptr<Record> r(static_cast<Record *>(handle_get(hrec, O_RECORD)));
-    if (!r && (type & 0xFF000000) != 0x0C000000 /* INITIALIZE */ && (type & 0xFF000000) != 0x0D000000 /* TERMINATE */) return -1;
+    if (!r) return -1;
     return p->message(type, r.get());
+}
+static int comp_cost_sectors(const Package *p, const ustr &comp)
+{
+    int64_t total = 0;
+    for (const auto &fl : p->files) {
+        if (fl.comp != comp || fl.size <= 0) continue;
+        total += (((int64_t)fl.size + 4095) / 4096) * 8;
+    }
+    return total > INT_MAX ? INT_MAX : (int)total;
 }
 static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int state, int *cost)
 {
@@ -3701,7 +4120,31 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
     if (!p) return ERROR_INVALID_HANDLE;
     tt::ScopedLock l(p->lock);
     if (!p->features.count(fw)) return E_UNKNOWN_FEATURE;
-    *cost = 0;
+    std::set<ustr> feats;
+    feats.insert(fw);
+    if (tree == 1 /* MSICOSTTREE_CHILDREN */) {
+        bool added = true;
+        while (added) {
+            added = false;
+            for (const auto &kv : p->features)
+                if (!kv.second.parent.empty() && feats.count(kv.second.parent) && feats.insert(kv.first).second) added = true;
+        }
+    } else if (tree == 2 /* MSICOSTTREE_PARENTS */) {
+        ustr cur = fw;
+        for (int depth = 0; depth < 32; depth++) {
+            auto it = p->features.find(cur);
+            if (it == p->features.end() || it->second.parent.empty()) break;
+            cur = it->second.parent;
+            if (!feats.insert(cur).second) break;
+        }
+    }
+    int64_t total = 0;
+    for (const auto &ckv : p->comps) {
+        bool in_feat = false;
+        for (const auto &fn : ckv.second.features) if (feats.count(fn)) { in_feat = true; break; }
+        if (in_feat) total += comp_cost_sectors(p.get(), ckv.first);
+    }
+    *cost = total > INT_MAX ? INT_MAX : (int)total;
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiGetFeatureCostA(DWORD h, const char *f, int tree, int state, int *cost)
@@ -3711,29 +4154,53 @@ static WINAPI UINT tt_MsiGetFeatureCostA(DWORD h, const char *f, int tree, int s
     ustr w = ansi_to_u16(fa.c_str());
     return tt_MsiGetFeatureCostW(h, wc(w), tree, state, cost);
 }
-static WINAPI UINT tt_MsiEnumComponentCostsW(DWORD h, const WCHAR *c, DWORD idx, int state, WCHAR *drive, DWORD *len, int *cost, int *temp)
+static UINT enum_comp_costs(DWORD h, const ustr *comp, DWORD idx, int state, ustr &drive_out, int *cost, int *temp)
 {
-    if (c) { ustr cw; if (!probe_wstr(c, cw)) return ERROR_INVALID_PARAMETER; }
-    if ((cost && !tt_mem_writable(cost, sizeof(int))) || (temp && !tt_mem_writable(temp, sizeof(int))))
-        return ERROR_INVALID_PARAMETER;
+    if (state < IS_UNKNOWN || state > IS_DEFAULT) return ERROR_INVALID_PARAMETER;
     Ptr<Package> p = pkg(h);
     if (!p && !remote_of(h, O_PACKAGE)) return ERROR_INVALID_HANDLE;
+    if (p && !p->cost_initialized) return E_INVALID_HANDLE_STATE;
+    if (p && (!p->costed || !p->install_validated)) return E_FUNCTION_NOT_CALLED;
+    if (p && comp && !comp->empty()) {
+        tt::ScopedLock l(p->lock);
+        if (!p->comps.count(*comp)) return E_UNKNOWN_COMPONENT;
+    }
     if (idx) return ERROR_NO_MORE_ITEMS;
-    if (cost) *cost = 0;
-    if (temp) *temp = 0;
-    return copy_out_w(u"C:", drive, len);
+    drive_out = u"C:";
+    if (p && comp && !comp->empty()) {
+        tt::ScopedLock l(p->lock);
+        *cost = comp_cost_sectors(p.get(), *comp);
+        *temp = 0;
+    } else {
+        *cost = 0;
+        *temp = 8;
+    }
+    return ERROR_SUCCESS;
+}
+static WINAPI UINT tt_MsiEnumComponentCostsW(DWORD h, const WCHAR *c, DWORD idx, int state, WCHAR *drive, DWORD *len, int *cost, int *temp)
+{
+    if (!drive || !len || !cost || !temp) return ERROR_INVALID_PARAMETER;
+    ustr cw;
+    if (c && !probe_wstr(c, cw)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(len, sizeof(DWORD)) || !tt_mem_writable(cost, sizeof(int)) || !tt_mem_writable(temp, sizeof(int)))
+        return ERROR_INVALID_PARAMETER;
+    ustr drv;
+    UINT r = enum_comp_costs(h, c ? &cw : nullptr, idx, state, drv, cost, temp);
+    if (r) return r;
+    return copy_out_w(drv, drive, len);
 }
 static WINAPI UINT tt_MsiEnumComponentCostsA(DWORD h, const char *c, DWORD idx, int state, char *drive, DWORD *len, int *cost, int *temp)
 {
-    if (c) { std::string ca; if (!probe_astr(c, ca)) return ERROR_INVALID_PARAMETER; }
-    if ((cost && !tt_mem_writable(cost, sizeof(int))) || (temp && !tt_mem_writable(temp, sizeof(int))))
+    if (!drive || !len || !cost || !temp) return ERROR_INVALID_PARAMETER;
+    std::string ca;
+    if (c && !probe_astr(c, ca)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(len, sizeof(DWORD)) || !tt_mem_writable(cost, sizeof(int)) || !tt_mem_writable(temp, sizeof(int)))
         return ERROR_INVALID_PARAMETER;
-    Ptr<Package> p = pkg(h);
-    if (!p && !remote_of(h, O_PACKAGE)) return ERROR_INVALID_HANDLE;
-    if (idx) return ERROR_NO_MORE_ITEMS;
-    if (cost) *cost = 0;
-    if (temp) *temp = 0;
-    return copy_out_a(u"C:", drive, len);
+    ustr cw = c ? ansi_to_u16(ca.c_str()) : ustr();
+    ustr drv;
+    UINT r = enum_comp_costs(h, c ? &cw : nullptr, idx, state, drv, cost, temp);
+    if (r) return r;
+    return copy_out_a(drv, drive, len);
 }
 static WINAPI UINT tt_MsiGetFeatureInfoW(DWORD h, const WCHAR *f, DWORD *attrs, WCHAR *title, DWORD *tlen, WCHAR *help, DWORD *hlen)
 {
@@ -3815,9 +4282,10 @@ static WINAPI UINT tt_MsiGetProductPropertyW(DWORD h, const WCHAR *prop, WCHAR *
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     ustr name;
-    if (!probe_wstr(prop, name) || name.empty()) return ERROR_INVALID_PARAMETER;
+    if (!probe_wstr(prop, name)) return ERROR_INVALID_PARAMETER;
     if (buf && !len) return ERROR_INVALID_PARAMETER;
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (name.empty()) return copy_out_w(ustr(), buf, len);
     return copy_out_w(read_product_property_val(p.get(), name), buf, len);
 }
 static WINAPI UINT tt_MsiGetProductPropertyA(DWORD h, const char *prop, char *buf, DWORD *len)
@@ -3825,9 +4293,10 @@ static WINAPI UINT tt_MsiGetProductPropertyA(DWORD h, const char *prop, char *bu
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     std::string pa;
-    if (!probe_astr(prop, pa) || pa.empty()) return ERROR_INVALID_PARAMETER;
+    if (!probe_astr(prop, pa)) return ERROR_INVALID_PARAMETER;
     if (buf && !len) return ERROR_INVALID_PARAMETER;
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (pa.empty()) return copy_out_a(ustr(), buf, len);
     return copy_out_a(read_product_property_val(p.get(), ansi_to_u16(pa.c_str())), buf, len);
 }
 

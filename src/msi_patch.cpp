@@ -353,13 +353,164 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
     return ERROR_SUCCESS;
 }
 
+static UINT transform_view_apply(Database *db, const Storage &stg, uint32_t sidx, std::string &why)
+{
+    StgStreams ss = scan(stg, sidx);
+    std::vector<ustr> pool;
+    bool long_refs = false;
+    UINT cp = 0;
+    {
+        auto ip = ss.tables.find(u"_StringPool"), id = ss.tables.find(u"_StringData");
+        std::vector<uint8_t> p, d;
+        if (ip == ss.tables.end() || id == ss.tables.end() || !stg.read_stream(ip->second, p) || !stg.read_stream(id->second, d) ||
+            !string_pool_decode(p, d, pool, long_refs, cp)) { why = "no string pool"; return E_INSTALL_TRANSFORM_FAILURE; }
+    }
+    size_t ref = long_refs ? 3 : 2;
+    Table *tv = db->table(u"_TransformView");
+    if (!tv) {
+        auto nt = std::make_unique<Table>();
+        nt->name = u"_TransformView";
+        nt->temporary = true;
+        nt->hold = 1;
+        int g0 = T_VALID | T_STRING | T_SHORT | T_TEMPORARY;
+        nt->cols = {
+            { u"Table",   g0 | T_KEY },
+            { u"Column",  g0 | T_KEY },
+            { u"Row",     g0 | T_NULLABLE | T_KEY },
+            { u"Data",    g0 | T_NULLABLE },
+            { u"Current", g0 | T_NULLABLE },
+        };
+        tv = nt.get();
+        db->tables[u"_TransformView"] = std::move(nt);
+    } else {
+        tv->hold++;
+    }
+    auto emit = [&](const ustr &tab, const ustr &col, const ustr &row, const ustr &data, const ustr &cur) {
+        auto r = std::make_shared<Row>();
+        r->temporary = true;
+        r->v = { Field::of(tab), Field::of(col), Field::of(row), Field::of(data), Field::of(cur) };
+        tv->add_row(r);
+    };
+    std::map<ustr, std::vector<Column>> vcols;
+    auto get_cols = [&](const ustr &name) -> std::vector<Column> * {
+        auto it = vcols.find(name);
+        if (it != vcols.end()) return &it->second;
+        Table *t = db->table(name);
+        if (!t || t->temporary) return nullptr;
+        std::vector<Column> c;
+        for (auto &x : t->cols) if (!(x.type & T_TEMPORARY)) c.push_back(x);
+        return &(vcols[name] = std::move(c));
+    };
+    std::vector<ustr> order;
+    for (const char16_t *n : { u"_Tables", u"_Columns" }) if (ss.tables.count(n)) order.push_back(n);
+    for (auto &kv : ss.tables)
+        if (kv.first != u"_Tables" && kv.first != u"_Columns" && kv.first != u"_StringPool" && kv.first != u"_StringData") order.push_back(kv.first);
+    for (const ustr &name : order) {
+        std::vector<uint8_t> d;
+        if (!stg.read_stream(ss.tables[name], d)) return malformed(why, "unreadable stream");
+        bool is_tables = name == u"_Tables", is_columns = name == u"_Columns";
+        std::vector<Column> cols;
+        Table *t = nullptr;
+        if (is_tables) cols = { { u"Name", T_VALID | T_STRING | T_KEY | 64 } };
+        else if (is_columns) cols = { { u"Table", T_VALID | T_STRING | T_KEY | 64 }, { u"Number", T_VALID | T_KEY | 2 }, { u"Name", T_VALID | T_STRING | T_KEY | 64 }, { u"Type", T_VALID | 2 } };
+        else {
+            auto *vc = get_cols(name);
+            if (!vc) continue;
+            cols = *vc;
+            t = db->table(name);
+            if (t && t->temporary) t = nullptr;
+        }
+        size_t n = 0;
+        for (; n + 2 <= d.size();) {
+            uint32_t mask = rd16(&d[n]);
+            size_t ncols = (mask & 1) ? (mask >> 8) : cols.size();
+            if (ncols > cols.size()) return malformed(why, "too many columns in " + u8(name));
+            std::vector<bool> present(cols.size());
+            size_t sz = 2;
+            for (size_t i = 0; i < ncols; i++) {
+                present[i] = (mask & 1) || (cols[i].type & T_KEY) || (i < 16 && ((mask >> i) & 1));
+                if (present[i]) sz += col_width(cols[i].type, ref);
+            }
+            if (sz > d.size() - n) return malformed(why, "truncated record");
+            std::vector<Field> rec(cols.size());
+            size_t off = n + 2;
+            for (size_t i = 0; i < ncols; i++) {
+                if (!present[i]) continue;
+                int type = cols[i].type;
+                const uint8_t *p = &d[off];
+                off += col_width(type, ref);
+                if (is_binary(type)) {
+                    ustr sn = name;
+                    for (size_t k = 0; k < cols.size(); k++) if (cols[k].type & T_KEY) { sn += u'.'; sn += rec[k].str(); }
+                    if (ss.streams.count(sn)) rec[i] = Field::of(sn);
+                } else if (is_string(type)) {
+                    uint32_t v = p[0] | p[1] << 8 | (ref == 3 ? p[2] << 16 : 0);
+                    if (v >= pool.size()) return malformed(why, "bad string id");
+                    if (v) rec[i] = Field::of(pool[v]);
+                } else if (col_width(type, ref) == 2) {
+                    uint32_t v = rd16(p);
+                    if (v) rec[i] = Field::of((int)v - 0x8000);
+                } else {
+                    uint32_t v = rd32(p);
+                    if (v) rec[i] = Field::of((int)(v ^ 0x80000000u));
+                }
+            }
+            n += sz;
+            if (is_tables) {
+                ustr tn = rec[0].str();
+                if (!mask) emit(tn, u"DROP", ustr(), ustr(), ustr());
+                else { vcols[tn] = {}; emit(tn, u"CREATE", ustr(), ustr(), ustr()); }
+                continue;
+            }
+            if (is_columns) {
+                if (!mask) continue;
+                ustr tn = rec[0].str();
+                auto *vc = get_cols(tn);
+                if (!vc) vc = &vcols[tn];
+                int num = rec[1].null() ? (int)vc->size() + 1 : rec[1].integer();
+                int type = rec[3].integer();
+                if (num >= 1 && (size_t)num == vc->size() + 1) {
+                    vc->push_back(Column{ rec[2].str(), type });
+                    emit(tn, rec[2].str(), ustr(), itos(type), itos(num));
+                }
+                continue;
+            }
+            std::vector<Field> keys;
+            ustr rk;
+            for (size_t c = 0; c < cols.size(); c++) {
+                if (cols[c].type & T_KEY) {
+                    keys.push_back(rec[c]);
+                    if (!rk.empty()) rk.push_back(u'\t');
+                    rk += rec[c].str();
+                }
+            }
+            if (!mask) { emit(name, u"DELETE", rk, ustr(), ustr()); continue; }
+            std::shared_ptr<Row> cur = t ? t->find(keys) : nullptr;
+            if (mask & 1) {
+                for (size_t c = 0; c < cols.size(); c++)
+                    if (present[c] && !(cols[c].type & T_KEY) && !rec[c].null())
+                        emit(name, cols[c].name, rk, rec[c].str(), ustr());
+                emit(name, u"INSERT", rk, ustr(), ustr());
+            } else {
+                for (size_t c = 0; c < cols.size(); c++) {
+                    if (!present[c] || (cols[c].type & T_KEY)) continue;
+                    ustr oldv;
+                    if (cur && t) {
+                        int tc = t->col(cols[c].name);
+                        if (tc >= 0 && (size_t)tc < cur->v.size()) oldv = cur->v[tc].str();
+                    }
+                    emit(name, cols[c].name, rk, rec[c].str(), oldv);
+                }
+            }
+        }
+        if (n != d.size()) return malformed(why, "truncated stream");
+    }
+    return ERROR_SUCCESS;
+}
+
 /* MsiDatabaseApplyTransform */
 UINT transform_apply_file(Database *db, const ustr &path, int cond)
 {
-    if (cond & XE_VIEWTRANSFORM) {
-        TT_FIXME("msi: MSITRANSFORM_ERROR_VIEWTRANSFORM (_TransformView) is not supported\n");
-        return E_INSTALL_TRANSFORM_FAILURE;
-    }
     std::string u = unix_path(path);
     struct stat st;
     if (u.empty() || stat(u.c_str(), &st)) return E_OPEN_FAILED;
@@ -367,6 +518,7 @@ UINT transform_apply_file(Database *db, const ustr &path, int cond)
     if (!stg.open(u.c_str()) || memcmp(stg.root_clsid(), CLSID_MSI_TRANSFORM, 16)) return E_INSTALL_TRANSFORM_FAILURE;
     std::string why;
     tt::ScopedLock l(db->lock);
+    if (cond & XE_VIEWTRANSFORM) return transform_view_apply(db, stg, 0, why);
     UINT r = transform_apply(db, stg, 0, cond, nullptr, why);
     if (r) TT_TRACE("msi: transform %s: %s\n", u.c_str(), why.c_str());
     return r;

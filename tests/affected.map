@@ -647,3 +647,13 @@ src/uxtheme_ext.cpp       ^wave_845\b
 tests/wave_841.c          ^wave_841\b
 src/ws2_32*               ^wave_841\b
 src/iphlpapi*             ^wave_841\b
+# Wave 842 (MSI Wine conformance pass): DB/SQL, format, SourceList, package/costing/actions, product queries
+tests/wave_842.c          ^wave_842\b
+src/msi.h                 ^(msi|msi_patch|wave_842)\b
+src/msi_api.cpp           ^(msi|msi_patch|wave_842)\b
+src/msi_db.cpp            ^(msi|msi_patch|wave_842)\b
+src/msi_ext.cpp           ^(msi|msi_patch|wave_842)\b
+src/msi_package.cpp       ^(msi|msi_patch|wave_842)\b
+src/msi_patch.cpp         ^(msi|msi_patch|wave_842)\b
+src/msi_product.cpp       ^(msi|msi_patch|wave_842)\b
+src/msi_remote.cpp        ^(msi|msi_patch|wave_842)\b
