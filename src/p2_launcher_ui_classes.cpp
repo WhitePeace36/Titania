@@ -4462,6 +4462,8 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
     HWND parent_ = nullptr;
     HWND hwnd_host_ = nullptr;
     HWND hwnd_tv_ = nullptr;
+    void *orig_tv_proc_ = nullptr;
+    HANDLE last_caret_hti_ = nullptr;
     RECT_ rect_ = { 0, 0, 0, 0 };
     DWORD style_ = 0;
     DWORD style2_ = 0;
@@ -4503,19 +4505,103 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         return a->Compare(b, 0 /* SICHINT_DISPLAY */, &cmp) == S_OK && cmp == 0;
     }
 
+    static pthread_mutex_t &tv_map_mu() { static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; return m; }
+    static std::unordered_map<HWND, NameSpaceTreeControlImpl *> &tv_map()
+    {
+        static std::unordered_map<HWND, NameSpaceTreeControlImpl *> m;
+        return m;
+    }
+    static NameSpaceTreeControlImpl *acquire_tv_owner(HWND hwnd)
+    {
+        pthread_mutex_lock(&tv_map_mu());
+        auto it = tv_map().find(hwnd);
+        NameSpaceTreeControlImpl *r = (it != tv_map().end()) ? it->second : nullptr;
+        if (r) __atomic_add_fetch(&r->refs_, 1, __ATOMIC_ACQ_REL);
+        pthread_mutex_unlock(&tv_map_mu());
+        return r;
+    }
+    static void erase_tv_owner(NameSpaceTreeControlImpl *owner, HWND keep_tv = nullptr)
+    {
+        pthread_mutex_lock(&tv_map_mu());
+        for (auto it = tv_map().begin(); it != tv_map().end(); ) {
+            if (it->second == owner && it->first != keep_tv) it = tv_map().erase(it);
+            else ++it;
+        }
+        pthread_mutex_unlock(&tv_map_mu());
+    }
+
 public:
+    static LRESULT WINAPI nstc_tv_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "CallWindowProcW");
+        auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+        NameSpaceTreeControlImpl *self = acquire_tv_owner(hwnd);
+        void *orig = nullptr;
+        if (self) {
+            pthread_mutex_lock(&self->mu_);
+            orig = self->orig_tv_proc_;
+            pthread_mutex_unlock(&self->mu_);
+            if (msg == 0x0100 || msg == 0x0101 || msg == 0x0102 ||
+                msg == 0x0104 || msg == 0x0105 || msg == 0x0106) {
+                ComBox *evb = self->acquire_events();
+                if (evb) {
+                    auto *ev = static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr);
+                    if (ev) ev->OnKeyboardInput(msg, wp, lp);
+                    evb->unpin();
+                }
+            }
+            if (msg == 0x0082 /* WM_NCDESTROY */) {
+                pthread_mutex_lock(&tv_map_mu());
+                tv_map().erase(hwnd);
+                pthread_mutex_unlock(&tv_map_mu());
+            }
+            LRESULT res = (orig && cwp) ? cwp(orig, hwnd, msg, wp, lp) : (def ? def(hwnd, msg, wp, lp) : 0);
+            self->Release();
+            return res;
+        }
+        return def ? def(hwnd, msg, wp, lp) : 0;
+    }
+
     static LRESULT WINAPI nstc_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
         auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
-        if (msg == 0x0082 /* WM_NCDESTROY */ && gwl) {
-            NameSpaceTreeControlImpl *self = (NameSpaceTreeControlImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */);
-            if (self) {
-                if (swl) swl(hwnd, -21, 0);
-                pthread_mutex_lock(&self->mu_);
-                if (self->hwnd_host_ == hwnd) { self->hwnd_host_ = nullptr; self->hwnd_tv_ = nullptr; }
-                pthread_mutex_unlock(&self->mu_);
+        NameSpaceTreeControlImpl *self = gwl ? (NameSpaceTreeControlImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
+        if (msg == 0x004E /* WM_NOTIFY */ && self && lp) {
+            struct NMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
+            struct TVITEMW_n { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };
+            struct NMTREEVIEWW_n { NMHDR_ hdr; UINT action; TVITEMW_n itemOld, itemNew; POINT_ ptDrag; };
+            if (!tt_mem_readable((const void *)lp, sizeof(NMHDR_))) return 0;
+            const NMHDR_ *hdr = (const NMHDR_ *)lp;
+            if (hdr->hwndFrom != self->get_tv_hwnd()) return def ? def(hwnd, msg, wp, lp) : 0;
+            if (hdr->code == (UINT)-454 /* TVN_ITEMEXPANDINGW */ ||
+                hdr->code == (UINT)-455 /* TVN_ITEMEXPANDEDW */ ||
+                hdr->code == (UINT)-451 /* TVN_SELCHANGEDW */) {
+                if (!tt_mem_readable((const void *)lp, sizeof(NMTREEVIEWW_n))) return 0;
+                const NMTREEVIEWW_n *nm = (const NMTREEVIEWW_n *)lp;
+                self->AddRef();
+                if (hdr->code == (UINT)-454) {
+                    if ((nm->action & 3u) == 2u /* TVE_EXPAND */) self->handle_tv_expanding(nm->itemNew.hItem);
+                } else if (hdr->code == (UINT)-455) {
+                    if ((nm->action & 3u) == 2u /* TVE_EXPAND */) self->handle_tv_expanded(nm->itemNew.hItem);
+                    else if ((nm->action & 3u) == 1u /* TVE_COLLAPSE */) self->handle_tv_collapsed(nm->itemNew.hItem);
+                } else {
+                    self->handle_tv_selchanged(nm->itemNew.hItem);
+                }
+                self->Release();
+            }
+            return 0;
+        }
+        if (msg == 0x0082 /* WM_NCDESTROY */ && self) {
+            if (swl) swl(hwnd, -21, 0);
+            bool drop_ref = false;
+            pthread_mutex_lock(&self->mu_);
+            if (self->hwnd_host_ == hwnd) { self->hwnd_host_ = nullptr; self->hwnd_tv_ = nullptr; drop_ref = true; }
+            pthread_mutex_unlock(&self->mu_);
+            if (drop_ref) {
+                erase_tv_owner(self);
+                self->Release();
             }
         }
         return def ? def(hwnd, msg, wp, lp) : 0;
@@ -4541,7 +4627,7 @@ private:
         return tv;
     }
 
-    HANDLE tv_insert(HANDLE parent_hti, const std::u16string &text)
+    HANDLE tv_insert(HANDLE parent_hti, const std::u16string &text, HANDLE insert_after = (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */, int cChildren = 0)
     {
         HWND tv = get_tv_hwnd();
         if (!tv) return nullptr;
@@ -4551,10 +4637,133 @@ private:
         struct TVINSERTSTRUCTW_ { HANDLE hParent, hInsertAfter; TVITEMW_ item; };
         TVINSERTSTRUCTW_ tvis = {};
         tvis.hParent = parent_hti ? parent_hti : (HANDLE)(uintptr_t)-0x10000 /* TVI_ROOT */;
-        tvis.hInsertAfter = (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */;
-        tvis.item.mask = 0x0001 /* TVIF_TEXT */;
+        tvis.hInsertAfter = insert_after;
+        tvis.item.mask = 0x0001 /* TVIF_TEXT */ | (cChildren ? 0x0040u /* TVIF_CHILDREN */ : 0u);
         tvis.item.pszText = (WCHAR *)text.c_str();
+        tvis.item.cChildren = cChildren;
         return (HANDLE)(uintptr_t)sm(tv, 0x1132 /* TVM_INSERTITEMW */, 0, (LPARAM)&tvis);
+    }
+
+    void handle_tv_expanding(HANDLE hti)
+    {
+        if (!hti) return;
+        ComBox *cb = nullptr;
+        bool need_pop = false;
+        pthread_mutex_lock(&mu_);
+        for (auto &n : nodes_) {
+            if (n.hti == hti) {
+                if (!n.populated) {
+                    n.populated = true;
+                    need_pop = true;
+                    cb = n.box;
+                    if (cb) cb->pin();
+                }
+                n.expanded = true;
+                n.state |= 0x0002u;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (need_pop && cb && cb->ptr) {
+            IShellItem_ *psi = static_cast<IShellItem_ *>(cb->ptr);
+            ComBox *evb = acquire_events();
+            auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+            if (ev) ev->OnBeforeExpand(psi);
+            int nkids = populate_children(cb, psi, false);
+            HWND tv = get_tv_hwnd();
+            if (tv) {
+                if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW")) {
+                    struct TVITEMEXW_ { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; int iIntegral; UINT uStateEx; HWND hwnd; int iExpandedImage; int iReserved; };
+                    TVITEMEXW_ tvi = {};
+                    tvi.mask = 0x0050u; /* TVIF_HANDLE | TVIF_CHILDREN */
+                    tvi.hItem = hti;
+                    tvi.cChildren = nkids > 0 ? 1 : 0;
+                    sm(tv, 0x113F /* TVM_SETITEMW */, 0, (LPARAM)&tvi);
+                }
+            }
+            if (evb) evb->unpin();
+        }
+        if (cb) cb->unpin();
+    }
+
+    void handle_tv_expanded(HANDLE hti)
+    {
+        if (!hti) return;
+        ComBox *cb = nullptr;
+        bool any_sel = false;
+        bool is_root = false;
+        pthread_mutex_lock(&mu_);
+        for (auto &n : nodes_) {
+            if (n.state & 0x0001u) any_sel = true;
+            if (n.hti == hti) {
+                n.expanded = true;
+                n.state |= 0x0002u;
+                is_root = (n.parent == -1);
+                cb = n.box;
+                if (cb) cb->pin();
+            }
+        }
+        bool no_caret = (last_caret_hti_ == nullptr);
+        pthread_mutex_unlock(&mu_);
+        if (cb && cb->ptr) {
+            ComBox *evb = acquire_events();
+            auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+            if (ev) ev->OnAfterExpand(static_cast<IShellItem_ *>(cb->ptr));
+            if (evb) evb->unpin();
+            if (is_root && !any_sel && no_caret) {
+                HWND tv = get_tv_hwnd();
+                if (tv) {
+                    if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
+                        sm(tv, 0x110B /* TVM_SELECTITEM */, 9 /* TVGN_CARET */, (LPARAM)hti);
+                }
+            }
+        }
+        if (cb) cb->unpin();
+    }
+
+    void handle_tv_collapsed(HANDLE hti)
+    {
+        if (!hti) return;
+        pthread_mutex_lock(&mu_);
+        for (auto &n : nodes_) {
+            if (n.hti == hti) { n.expanded = false; n.state &= ~0x0002u; break; }
+        }
+        pthread_mutex_unlock(&mu_);
+    }
+
+    void handle_tv_selchanged(HANDLE new_hti)
+    {
+        bool changed = false;
+        pthread_mutex_lock(&mu_);
+        for (auto &n : nodes_) {
+            if (n.hti == new_hti && (n.state & 0x0008u /* NSTCIS_DISABLED */)) {
+                pthread_mutex_unlock(&mu_);
+                return;
+            }
+        }
+        last_caret_hti_ = new_hti;
+        for (auto &n : nodes_) {
+            bool want = (new_hti != nullptr && n.hti == new_hti);
+            bool had = (n.state & 0x0001u) != 0;
+            if (want != had) {
+                if (want) n.state |= 0x0001u;
+                else n.state &= ~0x0001u;
+                changed = true;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (changed && new_hti) {
+            ComBox *evb = acquire_events();
+            auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+            if (ev) {
+                IShellItemArray_ *arr = nullptr;
+                if (GetSelectedItems(&arr) == S_OK && arr) {
+                    ev->OnSelectionChanged(arr);
+                    arr->Release();
+                }
+            }
+            if (evb) evb->unpin();
+        }
     }
 
     void tv_clear()
@@ -4565,9 +4774,9 @@ private:
             sm(tv, 0x1101 /* TVM_DELETEITEM */, 0, (LPARAM)(uintptr_t)-0x10000 /* TVI_ROOT */);
     }
 
-    void populate_children(ComBox *parent_box, IShellItem_ *parent_item)
+    int populate_children(ComBox *parent_box, IShellItem_ *parent_item, bool send_expand = true)
     {
-        if (!parent_box || !parent_item) return;
+        if (!parent_box || !parent_item) return 0;
         std::vector<std::pair<std::u16string, ComBox *>> kids;
         IEnumShellItems_nstc_ *es = nullptr;
         if (parent_item->BindToHandler(nullptr, BHID_EnumItems_nstc_, IID_IEnumShellItems_nstc_, (void **)&es) == S_OK && es) {
@@ -4621,7 +4830,7 @@ private:
                 }
             }
         }
-        if (kids.empty()) return;
+        if (kids.empty()) return 0;
 
         /* Re-resolve parent_box under mu_ to avoid TOCTOU stale parent_idx or self-cycle. */
         HANDLE parent_hti = nullptr;
@@ -4663,10 +4872,11 @@ private:
             k.second->unpin();
         }
         if (evb) evb->unpin();
-        if (tv && parent_hti) {
+        if (send_expand && tv && parent_hti) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
                 sm(tv, 0x1102 /* TVM_EXPAND */, 2 /* TVE_EXPAND */, (LPARAM)parent_hti);
         }
+        return (int)tv_pending.size();
     }
 
     int find_node_index(IShellItem_ *psi)
@@ -4704,6 +4914,13 @@ private:
 
     ~NameSpaceTreeControlImpl()
     {
+        if (hwnd_tv_ && orig_tv_proc_) {
+            auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
+            auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+            if (swl && (!iw || iw(hwnd_tv_)))
+                swl(hwnd_tv_, -4 /* GWLP_WNDPROC */, (LONG_PTR)orig_tv_proc_);
+        }
+        erase_tv_owner(this);
         destroy_host_hwnd(hwnd_host_);
         hwnd_host_ = nullptr;
         hwnd_tv_ = nullptr;
@@ -4760,16 +4977,33 @@ public:
         typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
         auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+        auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
+        auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
         HWND host = nullptr, tv = nullptr;
         if (cw) {
             int w = rc.right - rc.left, h = rc.bottom - rc.top;
             DWORD hstyle = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u /* WS_CLIPSIBLINGS */ | 0x02000000u /* WS_CLIPCHILDREN */;
             host = cw(0, host_cls, (const WCHAR *)u"", hstyle, rc.left, rc.top, w, h, hwndParent, nullptr, nullptr, nullptr);
             if (host) {
+                /* Hold the host-window COM ref before publishing `this` in GWLP_USERDATA. */
+                AddRef();
                 if (swl) swl(host, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
                 DWORD tvstyle = hstyle | 0x00010000u /* WS_TABSTOP */ | 0x8000u /* TVS_NOHSCROLL */ | 0x4000u /* TVS_NONEVENHEIGHT */ |
                                 0x0800u /* TVS_INFOTIP */ | 0x0200u /* TVS_TRACKSELECT */ | 0x0008u /* TVS_EDITLABELS */;
                 tv = cw(0, tv_cls, (const WCHAR *)u"", tvstyle, 0, 0, w, h, host, (HANDLE)100, nullptr, nullptr);
+                if (tv) {
+                    if (sm) sm(tv, 0x112C /* TVM_SETEXTENDEDSTYLE */, 0x0415u, 0x0415u);
+                    if (swl) {
+                        void *orig = gwl ? (void *)gwl(tv, -4 /* GWLP_WNDPROC */) : nullptr;
+                        pthread_mutex_lock(&mu_);
+                        orig_tv_proc_ = orig;
+                        pthread_mutex_unlock(&mu_);
+                        pthread_mutex_lock(&tv_map_mu());
+                        tv_map()[tv] = this;
+                        pthread_mutex_unlock(&tv_map_mu());
+                        swl(tv, -4 /* GWLP_WNDPROC */, (LONG_PTR)nstc_tv_wndproc);
+                    }
+                }
             }
         }
         pthread_mutex_lock(&mu_);
@@ -4777,10 +5011,15 @@ public:
         parent_ = hwndParent;
         hwnd_host_ = host;
         hwnd_tv_ = tv;
+        last_caret_hti_ = nullptr;
         rect_ = rc;
         style_ = nsctsFlags;
         pthread_mutex_unlock(&mu_);
-        if (old_host && old_host != host) destroy_host_hwnd(old_host);
+        if (old_host && old_host != host) {
+            destroy_host_hwnd(old_host);
+            erase_tv_owner(this, tv);
+            Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI TreeAdvise(tt::IUnknown *punk, DWORD *pdwCookie) override
@@ -4821,48 +5060,92 @@ public:
         if (old) old->unpin();
         return S_OK;
     }
-    HRESULT WINAPI AppendRoot(IShellItem_ *psiRoot, DWORD, DWORD grfRootStyle, tt::IUnknown *) override
+    HRESULT insert_root_at(int32_t iIndex, bool append, IShellItem_ *psiRoot, DWORD grfRootStyle)
     {
         if (!psiRoot) return E_POINTER;
+        if (!get_tv_hwnd()) return E_FAIL;
         psiRoot->AddRef();
         ComBox *cb = new (std::nothrow) ComBox(psiRoot);
         if (!cb) { psiRoot->Release(); return E_OUTOFMEMORY; }
         std::u16string name = item_display_name(psiRoot, 0 /* SIGDN_NORMALDISPLAY */);
-        HANDLE hti = tv_insert(nullptr, name);
+
+        HANDLE insert_after = (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */;
+        size_t insert_pos = 0;
+        pthread_mutex_lock(&mu_);
+        std::vector<size_t> root_idxs;
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            if (nodes_[i].parent == -1) root_idxs.push_back(i);
+        }
+        if (append || iIndex >= (int32_t)root_idxs.size()) {
+            insert_pos = nodes_.size();
+            insert_after = (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */;
+        } else if (iIndex <= 0) {
+            insert_pos = root_idxs.empty() ? nodes_.size() : root_idxs[0];
+            insert_after = (HANDLE)(uintptr_t)-0x0FFFF /* TVI_FIRST */;
+        } else {
+            insert_pos = root_idxs[(size_t)iIndex];
+            insert_after = nodes_[root_idxs[(size_t)iIndex - 1]].hti;
+            if (!insert_after) insert_after = (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */;
+        }
+        pthread_mutex_unlock(&mu_);
+
+        HANDLE hti = tv_insert(nullptr, name, insert_after, 1);
         bool expand = (grfRootStyle & 0x0002u /* NSTCRS_EXPANDED */) != 0;
         if (expand) cb->pin();
+        bool select_expanded = false;
         pthread_mutex_lock(&mu_);
+        if (insert_pos > nodes_.size()) insert_pos = nodes_.size();
+        bool any_sel = false;
+        for (auto &en : nodes_) if (en.state & 0x0001u) any_sel = true;
+        select_expanded = expand && !any_sel && (last_caret_hti_ == nullptr);
         TreeNode n;
         n.box = cb;
         n.parent = -1;
         n.hti = hti;
-        n.expanded = expand;
-        n.populated = expand;
-        n.state = expand ? 0x0002u : 0u;
-        nodes_.push_back(n);
+        n.expanded = false;
+        n.populated = false;
+        n.state = 0;
+        nodes_.insert(nodes_.begin() + (ptrdiff_t)insert_pos, n);
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            if (nodes_[i].parent >= (int)insert_pos) nodes_[i].parent++;
+        }
         pthread_mutex_unlock(&mu_);
+
         ComBox *evb = acquire_events();
         auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
         if (ev) ev->OnItemAdded(psiRoot, TRUE);
+        if (evb) evb->unpin();
         if (expand) {
-            if (ev) ev->OnBeforeExpand(psiRoot);
-            populate_children(cb, psiRoot);
-            if (ev) ev->OnAfterExpand(psiRoot);
+            HWND tv = get_tv_hwnd();
+            if (tv && hti) {
+                if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW")) {
+                    sm(tv, 0x1102 /* TVM_EXPAND */, 2 /* TVE_EXPAND */, (LPARAM)hti);
+                    if (select_expanded) {
+                        bool now_sel = false;
+                        pthread_mutex_lock(&mu_);
+                        for (auto &nd : nodes_) if (nd.hti == hti && (nd.state & 0x0001u)) now_sel = true;
+                        pthread_mutex_unlock(&mu_);
+                        if (!now_sel) sm(tv, 0x110B /* TVM_SELECTITEM */, 9 /* TVGN_CARET */, (LPARAM)hti);
+                    }
+                }
+            }
             cb->unpin();
         }
-        if (evb) evb->unpin();
         return S_OK;
     }
-    HRESULT WINAPI InsertRoot(int32_t iIndex, IShellItem_ *psiRoot, DWORD grfEnumFlags, DWORD grfRootStyle, tt::IUnknown *pif) override
+    HRESULT WINAPI AppendRoot(IShellItem_ *psiRoot, DWORD, DWORD grfRootStyle, tt::IUnknown *) override
     {
-        (void)iIndex;
-        return AppendRoot(psiRoot, grfEnumFlags, grfRootStyle, pif);
+        return insert_root_at(0, true, psiRoot, grfRootStyle);
+    }
+    HRESULT WINAPI InsertRoot(int32_t iIndex, IShellItem_ *psiRoot, DWORD, DWORD grfRootStyle, tt::IUnknown *) override
+    {
+        return insert_root_at(iIndex, false, psiRoot, grfRootStyle);
     }
     HRESULT WINAPI RemoveRoot(IShellItem_ *psiRoot) override
     {
-        if (!psiRoot) return E_POINTER;
+        if (!psiRoot) return E_NOINTERFACE;
         int idx = find_node_index(psiRoot);
-        if (idx < 0) return HRESULT_ERROR_NOT_FOUND_;
+        if (idx < 0) return E_FAIL;
         std::vector<ComBox *> drop;
         HANDLE del_hti = nullptr;
         HWND tv = nullptr;
@@ -4886,8 +5169,10 @@ public:
             std::vector<TreeNode> keep;
             keep.reserve(nodes_.size());
             for (size_t i = 0; i < nodes_.size(); i++) {
-                if (rm[i]) drop.push_back(nodes_[i].box);
-                else {
+                if (rm[i]) {
+                    if (nodes_[i].hti && nodes_[i].hti == last_caret_hti_) last_caret_hti_ = nullptr;
+                    drop.push_back(nodes_[i].box);
+                } else {
                     remap[i] = (int)keep.size();
                     keep.push_back(nodes_[i]);
                 }
@@ -4909,19 +5194,22 @@ public:
             if (drop[i]) drop[i]->unpin();
         }
         if (evb) evb->unpin();
-        return drop.empty() ? HRESULT_ERROR_NOT_FOUND_ : S_OK;
+        return drop.empty() ? E_FAIL : S_OK;
     }
     HRESULT WINAPI RemoveAllRoots() override
     {
+        if (!get_tv_hwnd()) return E_INVALIDARG;
         std::vector<TreeNode> drop;
         pthread_mutex_lock(&mu_);
+        if (nodes_.empty()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         drop.swap(nodes_);
+        last_caret_hti_ = nullptr;
         pthread_mutex_unlock(&mu_);
         tv_clear();
         ComBox *evb = acquire_events();
         auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
         for (auto &n : drop) {
-            if (ev && n.box && n.box->ptr) ev->OnItemDeleted(static_cast<IShellItem_ *>(n.box->ptr), n.parent == -1 ? TRUE : FALSE);
+            if (ev && n.parent == -1 && n.box && n.box->ptr) ev->OnItemDeleted(static_cast<IShellItem_ *>(n.box->ptr), TRUE);
             if (n.box) n.box->unpin();
         }
         if (evb) evb->unpin();
@@ -4936,7 +5224,7 @@ public:
             if (n.parent == -1 && n.box) { n.box->pin(); snap.push_back(n.box); }
         }
         pthread_mutex_unlock(&mu_);
-        if (snap.empty()) return E_FAIL;
+        if (snap.empty()) return E_INVALIDARG;
         std::vector<IShellItem_ *> roots;
         roots.reserve(snap.size());
         for (auto *b : snap) {
@@ -4953,52 +5241,119 @@ public:
     {
         if (!psi) return E_POINTER;
         int idx = find_node_index(psi);
-        if (idx < 0) return E_INVALIDARG;
-        DWORD eff_mask = mask & 0x000Fu; /* SELECTED(1) | EXPANDED(2) | BOLD(4) | DISABLED(8) */
-        DWORD eff_flags = flags & 0x000Fu;
-        if ((mask & 0x0010u /* NSTCIS_SELECTEDNOEXPAND */) && (flags & 0x0010u)) {
-            eff_mask |= 0x0001u;
-            eff_flags |= 0x0001u;
+        if (idx < 0) {
+            /* If psi is a descendant of an unexpanded root, populate that ancestor first. */
+            std::u16string target_path = item_display_name(psi, 0x80058000 /* SIGDN_FILESYSPATH */);
+            auto path_is_ancestor = [](const std::u16string &anc, const std::u16string &child) -> bool {
+                size_t n = anc.size();
+                while (n > 0 && (anc[n - 1] == u'\\' || anc[n - 1] == u'/')) n--;
+                if (n == 0 || child.size() <= n) return false;
+                for (size_t i = 0; i < n; i++) {
+                    char16_t a = anc[i], b = child[i];
+                    if (a == u'/') a = u'\\';
+                    if (b == u'/') b = u'\\';
+                    if (a >= u'A' && a <= u'Z') a = (char16_t)(a + 32);
+                    if (b >= u'A' && b <= u'Z') b = (char16_t)(b + 32);
+                    if (a != b) return false;
+                }
+                return child[n] == u'\\' || child[n] == u'/';
+            };
+            if (!target_path.empty()) {
+                for (int pass = 0; pass < 4 && idx < 0; pass++) {
+                    std::vector<std::pair<ComBox *, HANDLE>> cands;
+                    pthread_mutex_lock(&mu_);
+                    for (size_t i = 0; i < nodes_.size(); i++) {
+                        if (!nodes_[i].populated && nodes_[i].box) {
+                            nodes_[i].box->pin();
+                            cands.push_back({ nodes_[i].box, nodes_[i].hti });
+                        }
+                    }
+                    pthread_mutex_unlock(&mu_);
+                    HANDLE anc_hti = nullptr;
+                    for (auto &c : cands) {
+                        if (!anc_hti && c.first->ptr) {
+                            std::u16string ap = item_display_name(static_cast<IShellItem_ *>(c.first->ptr), 0x80058000);
+                            if (path_is_ancestor(ap, target_path)) anc_hti = c.second;
+                        }
+                        c.first->unpin();
+                    }
+                    if (!anc_hti) break;
+                    handle_tv_expanding(anc_hti);
+                    idx = find_node_index(psi);
+                }
+            }
         }
-        ComBox *expand_box = nullptr;
-        bool did_expand = false, sel_changed = false;
+        if (idx < 0) return E_INVALIDARG;
+
+        HANDLE hti = nullptr;
+        HWND tv = nullptr;
         pthread_mutex_lock(&mu_);
         if (idx >= (int)nodes_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        DWORD old_state = nodes_[idx].state;
-        DWORD new_state = (old_state & ~eff_mask) | (eff_flags & eff_mask);
-        if (new_state & 0x0008u /* NSTCIS_DISABLED */) new_state &= ~0x0001u;
-        nodes_[idx].state = new_state;
-        sel_changed = ((old_state & 0x0001u) != (new_state & 0x0001u));
-        if ((new_state & 0x0002u) && !(old_state & 0x0002u)) {
-            nodes_[idx].expanded = true;
-            did_expand = true;
-            if (!nodes_[idx].populated) {
-                nodes_[idx].populated = true;
-                expand_box = nodes_[idx].box;
-                if (expand_box) expand_box->pin();
-            }
-        } else if (!(new_state & 0x0002u) && (old_state & 0x0002u)) {
-            nodes_[idx].expanded = false;
-        }
+        hti = nodes_[idx].hti;
+        tv = hwnd_tv_;
         pthread_mutex_unlock(&mu_);
-        ComBox *evb = acquire_events();
-        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
-        if (did_expand) {
-            if (ev) ev->OnBeforeExpand(psi);
-            if (expand_box) {
-                populate_children(expand_box, psi);
-                expand_box->unpin();
+
+        auto sm = tv ? (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW") : nullptr;
+        if (sm && tv && hti) {
+            if ((mask & flags) & 0x0001u /* NSTCIS_SELECTED */) {
+                sm(tv, 0x110B /* TVM_SELECTITEM */, 9 /* TVGN_CARET */, (LPARAM)hti);
+                sm(tv, 0x1114 /* TVM_ENSUREVISIBLE */, 0, (LPARAM)hti);
             }
-            if (ev) ev->OnAfterExpand(psi);
-        } else if (expand_box) {
-            expand_box->unpin();
+            if ((mask & flags) & 0x0010u /* NSTCIS_SELECTEDNOEXPAND */) {
+                sm(tv, 0x110B /* TVM_SELECTITEM */, 9 /* TVGN_CARET */, (LPARAM)hti);
+            }
+            if ((mask | flags) & 0x0002u /* NSTCIS_EXPANDED */) {
+                WPARAM tve = ((mask & flags) & 0x0002u) ? 2u /* TVE_EXPAND */ : 1u /* TVE_COLLAPSE */;
+                sm(tv, 0x1102 /* TVM_EXPAND */, tve, (LPARAM)hti);
+                pthread_mutex_lock(&mu_);
+                for (auto &n : nodes_) {
+                    if (n.hti == hti) {
+                        if (tve == 2u) { n.expanded = true; n.state |= 0x0002u; }
+                        else { n.expanded = false; n.state &= ~0x0002u; }
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&mu_);
+            }
+            struct TVITEMEXW_ { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; int iIntegral; UINT uStateEx; HWND hwnd; int iExpandedImage; int iReserved; };
+            TVITEMEXW_ tvi = {};
+            if (mask & 0x0008u /* NSTCIS_DISABLED */)
+                tvi.mask = 0x0008u /* TVIF_STATE */ | 0x0100u /* TVIF_STATEEX */;
+            else if (((mask ^ flags) & (0x0001u | 0x0002u | 0x0010u)) ||
+                     ((mask | flags) & 0x0004u /* NSTCIS_BOLD */) ||
+                     (flags & 0x0008u /* NSTCIS_DISABLED */))
+                tvi.mask = 0x0008u /* TVIF_STATE */;
+            if (tvi.mask) {
+                tvi.hItem = hti;
+                tvi.stateMask = (((mask ^ flags) & 0x0001u) ? 0x0002u /* TVIS_SELECTED */ : 0u) |
+                                (((mask | flags) & 0x0004u) ? 0x0010u /* TVIS_BOLD */ : 0u);
+                tvi.state = ((mask & flags) & 0x0004u) ? 0x0010u /* TVIS_BOLD */ : 0u;
+                if ((mask & 0x0002u) ^ (flags & 0x0002u)) tvi.stateMask = 0;
+                tvi.uStateEx = ((flags & mask) & 0x0008u) ? 0x0002u /* TVIS_EX_DISABLED */ : 0u;
+                sm(tv, 0x113F /* TVM_SETITEMW */, 0, (LPARAM)&tvi);
+                pthread_mutex_lock(&mu_);
+                for (auto &n : nodes_) {
+                    if (n.hti == hti) {
+                        if (tvi.mask & 0x0008u) {
+                            if (tvi.stateMask & 0x0002u /* TVIS_SELECTED */) {
+                                if (tvi.state & 0x0002u) n.state |= 0x0001u;
+                                else n.state &= ~0x0001u;
+                            }
+                            if (tvi.stateMask & 0x0010u /* TVIS_BOLD */) {
+                                if (tvi.state & 0x0010u) n.state |= 0x0004u;
+                                else n.state &= ~0x0004u;
+                            }
+                        }
+                        if (tvi.mask & 0x0100u /* TVIF_STATEEX */) {
+                            if (tvi.uStateEx & 0x0002u) { n.state |= 0x0008u; n.state &= ~0x0001u; }
+                            else n.state &= ~0x0008u;
+                        }
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&mu_);
+            }
         }
-        if (sel_changed && ev) {
-            IShellItemArray_ *arr = nullptr;
-            if (GetSelectedItems(&arr) != S_OK || !arr) arr = new (std::nothrow) NstcItemArrayImpl({});
-            if (arr) { ev->OnSelectionChanged(arr); arr->Release(); }
-        }
-        if (evb) evb->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetItemState(IShellItem_ *psi, DWORD mask, DWORD *pFlags) override
@@ -5047,7 +5402,7 @@ public:
     {
         if (!psi) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        item_custom_[(uintptr_t)psi] = iState;
+        item_custom_[(uintptr_t)psi] = iState & 0xF;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -5198,6 +5553,7 @@ public:
     }
 };
 TT_IMAGE_PROCS("explorerframe", wndproc_nstc_host, (void *)NameSpaceTreeControlImpl::nstc_host_wndproc)
+TT_IMAGE_PROCS("explorerframe", wndproc_nstc_tv,   (void *)NameSpaceTreeControlImpl::nstc_tv_wndproc)
 
 /* ============================================================================
  * 6. thumbcache.dll (2 COM classes)

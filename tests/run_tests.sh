@@ -2134,6 +2134,7 @@ out2=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DEBUG=1 ../t
 echo "$out2" | grep -q "real TEB stack .*wave_925.exe+" || { echo "FAIL diag-offteb trace: $out2"; exit 1; }
 echo "WAVE_925_DIAG OK"
 '
+run "wave_924 (Wave 924: wldap32 + wmvcore + credui + explorerframe + oledb32 Win11 26100 conformance)" "WAVE_924 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_924.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

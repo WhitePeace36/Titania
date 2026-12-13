@@ -85,7 +85,7 @@ static constexpr HRESULT SPERR_DEVICE_BUSY_          = (HRESULT)0x80045006;
 static constexpr HRESULT SP_AUDIO_STOPPED_           = (HRESULT)0x00045065;
 static constexpr HRESULT E_HANDLE_                   = (HRESULT)0x80070006;
 static constexpr HRESULT DISP_E_BADINDEX_            = (HRESULT)0x8002000B;
-static constexpr HRESULT DB_E_BADRECORDNUM_          = (HRESULT)0x80040E74;
+static constexpr HRESULT DB_E_BADRECORDNUM_          = (HRESULT)0x80040E42;
 static constexpr HRESULT DB_E_NOTFOUND_              = (HRESULT)0x80040E19;
 static constexpr HRESULT E_IDENTITY_NOT_FOUND_       = (HRESULT)0x80007114;
 static constexpr HRESULT AD_ERR_OBJECTCLOSED_        = (HRESULT)0x800A0E78;
@@ -6012,6 +6012,93 @@ struct ISourcesRowset_ : IUnknown {
                                             void *rgProperties, IUnknown **ppSourcesRowset) = 0;
 };
 
+struct OleDbInitPropDef_ { DWORD id; VARTYPE vt; const char16_t *name; };
+static const OleDbInitPropDef_ kOleDbInitProps_[] = {
+    { 0x0009 /* DBPROP_AUTH_PASSWORD */,                   VT_BSTR,                u"Password" },
+    { 0x000B /* DBPROP_AUTH_PERSIST_SENSITIVE_AUTHINFO */, VT_BOOL,                u"Persist Security Info" },
+    { 0x000C /* DBPROP_AUTH_USERID */,                     VT_BSTR,                u"User ID" },
+    { 0x003B /* DBPROP_INIT_DATASOURCE */,                 VT_BSTR,                u"Data Source" },
+    { 0x003C /* DBPROP_INIT_HWND */,                       TT_64 ? VT_I8 : VT_I4,  u"Window Handle" },
+    { 0x003E /* DBPROP_INIT_LOCATION */,                   VT_BSTR,                u"Location" },
+    { 0x003F /* DBPROP_INIT_MODE */,                       VT_I4,                  u"Mode" },
+    { 0x0040 /* DBPROP_INIT_PROMPT */,                     VT_I2,                  u"Prompt" },
+    { 0x0042 /* DBPROP_INIT_TIMEOUT */,                    VT_I4,                  u"Connect Timeout" },
+    { 0x00A0 /* DBPROP_INIT_PROVIDERSTRING */,             VT_BSTR,                u"Extended Properties" },
+    { 0x00BA /* DBPROP_INIT_LCID */,                       VT_I4,                  u"Locale Identifier" },
+    { 0x00E9 /* DBPROP_INIT_CATALOG */,                    VT_BSTR,                u"Initial Catalog" },
+    { 0x00F8 /* DBPROP_INIT_OLEDBSERVICES */,              VT_I4,                  u"OLE DB Services" },
+    { 0x011C /* DBPROP_INIT_GENERALTIMEOUT */,             VT_I4,                  u"General Timeout" },
+};
+
+static std::u16string oledb_trim(const std::u16string &s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == u' ' || s[a] == u'\t' || s[a] == u'\r' || s[a] == u'\n')) a++;
+    while (b > a && (s[b - 1] == u' ' || s[b - 1] == u'\t' || s[b - 1] == u'\r' || s[b - 1] == u'\n')) b--;
+    return s.substr(a, b - a);
+}
+
+static bool oledb_ieq(const std::u16string &a, const char16_t *b)
+{
+    size_t n = std::char_traits<char16_t>::length(b);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; i++) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool oledb_parse_i64(const std::u16string &s, int64_t *out)
+{
+    if (s.empty()) return false;
+    size_t i = 0;
+    bool neg = false;
+    if (s[i] == u'-') { neg = true; i++; }
+    else if (s[i] == u'+') { i++; }
+    if (i >= s.size()) return false;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1u) : (uint64_t)INT64_MAX;
+    uint64_t v = 0;
+    for (; i < s.size(); i++) {
+        if (s[i] < u'0' || s[i] > u'9') return false;
+        uint64_t d = (uint64_t)(s[i] - u'0');
+        if (v > (limit - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    *out = neg ? (int64_t)(0u - v) : (int64_t)v;
+    return true;
+}
+
+static bool oledb_parse_mode(const std::u16string &val, LONG *out)
+{
+    LONG mask = 0;
+    size_t pos = 0;
+    bool any = false;
+    while (pos <= val.size()) {
+        size_t bar = val.find(u'|', pos);
+        std::u16string tok = oledb_trim(bar == std::u16string::npos ? val.substr(pos) : val.substr(pos, bar - pos));
+        if (tok.empty()) return false;
+        any = true;
+        int64_t num = 0;
+        if (oledb_ieq(tok, u"Read")) mask |= 1;
+        else if (oledb_ieq(tok, u"Write")) mask |= 2;
+        else if (oledb_ieq(tok, u"ReadWrite")) mask |= 3;
+        else if (oledb_ieq(tok, u"Share Deny Read")) mask |= 4;
+        else if (oledb_ieq(tok, u"Share Deny Write")) mask |= 8;
+        else if (oledb_ieq(tok, u"Share Exclusive")) mask |= 12;
+        else if (oledb_ieq(tok, u"Share Deny None")) mask |= 16;
+        else if (oledb_parse_i64(tok, &num) && num >= INT32_MIN && num <= INT32_MAX) mask |= (LONG)num;
+        else return false;
+        if (bar == std::u16string::npos) break;
+        pos = bar + 1;
+    }
+    if (!any) return false;
+    *out = mask;
+    return true;
+}
+
 static HRESULT datainit_get_data_source(IUnknown *pUnkOuter, const WCHAR *initStr,
                                         const GUID &riid, IUnknown **ppDataSource)
 {
@@ -6020,17 +6107,223 @@ static HRESULT datainit_get_data_source(IUnknown *pUnkOuter, const WCHAR *initSt
     if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
     std::u16string s;
     if (!safe_read_wstr(initStr, &s, true)) return E_INVALIDARG;
-    *ppDataSource = nullptr;
-    return tt_com_create(CLSID_MSDASQL_, riid, reinterpret_cast<void **>(ppDataSource));
+
+    struct ParsedProp { DWORD id; VARTYPE vt; std::u16string val; LONG mode_val = 0; };
+    std::vector<ParsedProp> parsed;
+    std::u16string extra_prov;
+    auto upsert = [&](DWORD id, VARTYPE vt, const std::u16string &val, LONG mode_val = 0) {
+        for (auto &p : parsed) {
+            if (p.id == id) { p.val = val; p.mode_val = mode_val; return; }
+        }
+        parsed.push_back({ id, vt, val, mode_val });
+    };
+
+    size_t pos = 0;
+    while (pos < s.size()) {
+        while (pos < s.size() && (s[pos] == u' ' || s[pos] == u'\t' || s[pos] == u';')) pos++;
+        if (pos >= s.size()) break;
+        size_t eq = s.find(u'=', pos);
+        size_t semi = s.find(u';', pos);
+        if (semi != std::u16string::npos && (eq == std::u16string::npos || semi < eq)) {
+            pos = semi + 1;
+            continue;
+        }
+        if (eq == std::u16string::npos) break;
+        std::u16string key = oledb_trim(s.substr(pos, eq - pos));
+        pos = eq + 1;
+        while (pos < s.size() && (s[pos] == u' ' || s[pos] == u'\t')) pos++;
+        std::u16string val;
+        if (pos < s.size() && (s[pos] == u'"' || s[pos] == u'\'')) {
+            char16_t q = s[pos++];
+            while (pos < s.size()) {
+                if (s[pos] == q) {
+                    if (pos + 1 < s.size() && s[pos + 1] == q) { val.push_back(q); pos += 2; continue; }
+                    pos++;
+                    break;
+                }
+                val.push_back(s[pos++]);
+            }
+            while (pos < s.size() && s[pos] != u';') pos++;
+            if (pos < s.size() && s[pos] == u';') pos++;
+        } else {
+            size_t semi = s.find(u';', pos);
+            if (semi == std::u16string::npos) { val = oledb_trim(s.substr(pos)); pos = s.size(); }
+            else { val = oledb_trim(s.substr(pos, semi - pos)); pos = semi + 1; }
+        }
+        if (key.empty() || oledb_ieq(key, u"Provider")) continue;
+        const OleDbInitPropDef_ *def = nullptr;
+        for (const auto &d : kOleDbInitProps_) {
+            if (oledb_ieq(key, d.name)) { def = &d; break; }
+        }
+        if (!def) {
+            if (!extra_prov.empty()) extra_prov.push_back(u';');
+            extra_prov += key + u"=" + val;
+            continue;
+        }
+        if (def->id == 0x003F /* DBPROP_INIT_MODE */) {
+            LONG m = 0;
+            if (!oledb_parse_mode(val, &m)) return E_INVALIDARG;
+            upsert(def->id, def->vt, val, m);
+        } else {
+            upsert(def->id, def->vt, val);
+        }
+    }
+    if (!extra_prov.empty()) {
+        bool merged = false;
+        for (auto &p : parsed) {
+            if (p.id == 0x00A0 /* DBPROP_INIT_PROVIDERSTRING */) {
+                if (!p.val.empty() && p.val.back() != u';') p.val.push_back(u';');
+                p.val += extra_prov;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) parsed.push_back({ 0x00A0, VT_BSTR, extra_prov, 0 });
+    }
+
+    IUnknown *ds = *ppDataSource;
+    bool created = false;
+    if (ds) {
+        if (!probe_com_ptr(ds)) return E_INVALIDARG;
+    } else {
+        HRESULT hr = tt_com_create(CLSID_MSDASQL_, riid, reinterpret_cast<void **>(&ds));
+        if (hr < 0) return hr;
+        created = true;
+    }
+
+    if (!parsed.empty()) {
+        IDBProperties_ *props = nullptr;
+        HRESULT hr = ds->QueryInterface(IID_IDBProperties_, reinterpret_cast<void **>(&props));
+        if (hr >= 0 && props) {
+            std::vector<DBPROP_> dbprops(parsed.size());
+            bool bad_val = false;
+            for (size_t i = 0; i < parsed.size(); i++) {
+                memset(&dbprops[i], 0, sizeof(DBPROP_));
+                dbprops[i].dwPropertyID = parsed[i].id;
+                dbprops[i].dwOptions = 0; /* DBPROPOPTIONS_REQUIRED */
+                dbprops[i].dwStatus = 0;
+                tt_VariantInit(&dbprops[i].vValue);
+                if (parsed[i].vt == VT_BSTR) {
+                    dbprops[i].vValue.vt = VT_BSTR;
+                    dbprops[i].vValue.bstrVal = alloc_bstr(parsed[i].val);
+                } else if (parsed[i].vt == VT_BOOL) {
+                    dbprops[i].vValue.vt = VT_BOOL;
+                    if (oledb_ieq(parsed[i].val, u"True") || parsed[i].val == u"1")
+                        dbprops[i].vValue.boolVal = VARIANT_TRUE;
+                    else if (oledb_ieq(parsed[i].val, u"False") || parsed[i].val == u"0")
+                        dbprops[i].vValue.boolVal = VARIANT_FALSE;
+                    else
+                        bad_val = true;
+                } else if (parsed[i].id == 0x003F) {
+                    dbprops[i].vValue.vt = VT_I4;
+                    dbprops[i].vValue.lVal = parsed[i].mode_val;
+                } else {
+                    int64_t num = 0;
+                    if (!oledb_parse_i64(parsed[i].val, &num)) { bad_val = true; }
+                    else if (parsed[i].vt == VT_I2) {
+                        if (num < INT16_MIN || num > INT16_MAX) bad_val = true;
+                        else { dbprops[i].vValue.vt = VT_I2; dbprops[i].vValue.iVal = (SHORT)num; }
+                    } else if (parsed[i].vt == VT_I8) {
+                        dbprops[i].vValue.vt = VT_I8; dbprops[i].vValue.llVal = num;
+                    } else {
+                        if (num < INT32_MIN || num > INT32_MAX) bad_val = true;
+                        else { dbprops[i].vValue.vt = VT_I4; dbprops[i].vValue.lVal = (LONG)num; }
+                    }
+                }
+            }
+            if (!bad_val) {
+                DBPROPSET_ set;
+                set.rgProperties = dbprops.data();
+                set.cProperties = (ULONG)dbprops.size();
+                set.guidPropertySet = DBPROPSET_DBINIT_;
+                hr = props->SetProperties(1, &set);
+            } else {
+                hr = E_INVALIDARG;
+            }
+            for (auto &dp : dbprops) tt_VariantClear(&dp.vValue);
+            props->Release();
+            if (hr < 0) {
+                if (created) ds->Release();
+                return hr;
+            }
+        }
+    }
+
+    if (created) *ppDataSource = ds;
+    return S_OK;
 }
 
-static HRESULT datainit_get_init_string(IUnknown *pDataSource, WCHAR **ppwszInitString)
+static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePassword, WCHAR **ppwszInitString)
 {
     if (!pDataSource || !probe_com_ptr(pDataSource)) return E_INVALIDARG;
     if (!ppwszInitString || !tt_mem_writable(ppwszInitString, sizeof(WCHAR *))) return E_INVALIDARG;
-    WCHAR *s = alloc_cotask_wstr(u"Provider=MSDASQL.1");
-    if (!s) return E_OUTOFMEMORY;
-    *ppwszInitString = s;
+    std::u16string out = u"Provider=MSDASQL.1";
+
+    IDBProperties_ *props = nullptr;
+    if (pDataSource->QueryInterface(IID_IDBProperties_, reinterpret_cast<void **>(&props)) >= 0 && props) {
+        ULONG cSets = 0;
+        void *rawSets = nullptr;
+        if (props->GetProperties(0, nullptr, &cSets, &rawSets) >= 0 && rawSets &&
+            cSets > 0 && cSets <= 1024 && tt_mem_readable(rawSets, cSets * sizeof(DBPROPSET_))) {
+            DBPROPSET_ *sets = (DBPROPSET_ *)rawSets;
+            for (ULONG s = 0; s < cSets; s++) {
+                bool valid_props = sets[s].rgProperties && sets[s].cProperties <= 4096 &&
+                                   (sets[s].cProperties == 0 ||
+                                    tt_mem_writable(sets[s].rgProperties, sets[s].cProperties * sizeof(DBPROP_)));
+                if (sets[s].guidPropertySet == DBPROPSET_DBINIT_ && valid_props) {
+                    for (ULONG i = 0; i < sets[s].cProperties; i++) {
+                        const DBPROP_ &dp = sets[s].rgProperties[i];
+                        DWORD pid = dp.dwPropertyID;
+                        if (pid == 0x003C || pid == 0x0040 || pid == 0x0042 ||
+                            pid == 0x011C || pid == 0x00F8 || pid == 0x00BA) continue;
+                        if (pid == 0x0009 && !fIncludePassword) continue;
+                        if (dp.vValue.vt == VT_EMPTY || dp.vValue.vt == VT_NULL) continue;
+                        const char16_t *pname = nullptr;
+                        for (const auto &d : kOleDbInitProps_) {
+                            if (d.id == pid) { pname = d.name; break; }
+                        }
+                        if (!pname) continue;
+                        if (dp.vValue.vt == VT_BSTR && dp.vValue.bstrVal) {
+                            std::u16string v;
+                            if (!safe_read_wstr(dp.vValue.bstrVal, &v, false) || v.empty()) continue;
+                            bool need_quote = (v.front() == u' ' || v.back() == u' ' ||
+                                               v.find(u';') != std::u16string::npos ||
+                                               v.find(u'"') != std::u16string::npos ||
+                                               v.find(u'\'') != std::u16string::npos);
+                            out.push_back(u';');
+                            out += pname;
+                            out.push_back(u'=');
+                            if (need_quote) {
+                                out.push_back(u'"');
+                                for (char16_t ch : v) {
+                                    if (ch == u'"') out.push_back(u'"');
+                                    out.push_back(ch);
+                                }
+                                out.push_back(u'"');
+                            } else {
+                                out += v;
+                            }
+                        } else if (dp.vValue.vt == VT_BOOL) {
+                            out.push_back(u';');
+                            out += pname;
+                            out += (dp.vValue.boolVal ? u"=True" : u"=False");
+                        }
+                    }
+                }
+                if (valid_props) {
+                    for (ULONG i = 0; i < sets[s].cProperties; i++)
+                        tt_VariantClear(&sets[s].rgProperties[i].vValue);
+                    tt_heap_free(sets[s].rgProperties);
+                }
+            }
+            tt_heap_free(sets);
+        }
+        props->Release();
+    }
+
+    WCHAR *res = alloc_cotask_wstr(out);
+    if (!res) return E_OUTOFMEMORY;
+    *ppwszInitString = res;
     return S_OK;
 }
 
@@ -6084,9 +6377,9 @@ public:
     {
         return datainit_get_data_source(pUnkOuter, initStr, riid, ppDataSource);
     }
-    HRESULT WINAPI GetInitializationString(IUnknown *pDataSource, BYTE, WCHAR **ppwszInitString) override
+    HRESULT WINAPI GetInitializationString(IUnknown *pDataSource, BYTE fIncludePassword, WCHAR **ppwszInitString) override
     {
-        return datainit_get_init_string(pDataSource, ppwszInitString);
+        return datainit_get_init_string(pDataSource, fIncludePassword, ppwszInitString);
     }
     HRESULT WINAPI CreateDBInstance(const GUID &clsidProvider, IUnknown *pUnkOuter, DWORD,
                                     WCHAR *, const GUID &riid, IUnknown **ppDataSource) override
@@ -6143,9 +6436,9 @@ class DataLinksObj final : public tt::Com<DataLinksObj, IDataSourceLocator_> {
         {
             return datainit_get_data_source(o, s, r, pp);
         }
-        HRESULT WINAPI GetInitializationString(IUnknown *d, BYTE, WCHAR **s) override
+        HRESULT WINAPI GetInitializationString(IUnknown *d, BYTE fIncludePassword, WCHAR **s) override
         {
-            return datainit_get_init_string(d, s);
+            return datainit_get_init_string(d, fIncludePassword, s);
         }
         HRESULT WINAPI CreateDBInstance(const GUID &clsid, IUnknown *o, DWORD, WCHAR *, const GUID &r, IUnknown **pp) override
         {
@@ -7588,10 +7881,10 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetGUID(GUID *g) override { return p_->get_record_guid(0, g); }
-        HRESULT WINAPI GetSource(BSTR *s) override { return copy_bstr_out(u"OLE DB", s); }
-        HRESULT WINAPI GetDescription(BSTR *s) override { return copy_bstr_out(u"OLE DB Error", s); }
-        HRESULT WINAPI GetHelpFile(BSTR *s) override { return copy_bstr_out(u"", s); }
-        HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER; *c = 0; return S_OK; }
+        HRESULT WINAPI GetSource(BSTR *s) override { return p_->get_record_source(0, s); }
+        HRESULT WINAPI GetDescription(BSTR *s) override { return p_->get_record_description(0, s); }
+        HRESULT WINAPI GetHelpFile(BSTR *s) override { return p_->get_record_help_file(0, s); }
+        HRESULT WINAPI GetHelpContext(DWORD *c) override { return p_->get_record_help_context(0, c); }
     };
 
     class RecordErrInfoObj final : public tt::Com<RecordErrInfoObj, IErrorInfo_> {
@@ -7616,10 +7909,22 @@ class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRe
         {
             return (owner_ && owner_->ptr) ? owner_->ptr->get_record_guid(rec_num_, g) : E_FAIL;
         }
-        HRESULT WINAPI GetSource(BSTR *s) override { return copy_bstr_out(u"OLE DB", s); }
-        HRESULT WINAPI GetDescription(BSTR *s) override { return copy_bstr_out(u"OLE DB Error", s); }
-        HRESULT WINAPI GetHelpFile(BSTR *s) override { return copy_bstr_out(u"", s); }
-        HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER; *c = 0; return S_OK; }
+        HRESULT WINAPI GetSource(BSTR *s) override
+        {
+            return (owner_ && owner_->ptr) ? owner_->ptr->get_record_source(rec_num_, s) : E_FAIL;
+        }
+        HRESULT WINAPI GetDescription(BSTR *s) override
+        {
+            return (owner_ && owner_->ptr) ? owner_->ptr->get_record_description(rec_num_, s) : E_FAIL;
+        }
+        HRESULT WINAPI GetHelpFile(BSTR *s) override
+        {
+            return (owner_ && owner_->ptr) ? owner_->ptr->get_record_help_file(rec_num_, s) : E_FAIL;
+        }
+        HRESULT WINAPI GetHelpContext(DWORD *c) override
+        {
+            return (owner_ && owner_->ptr) ? owner_->ptr->get_record_help_context(rec_num_, c) : E_FAIL;
+        }
     };
 
     ErrInfoTearOff errinfo_{ this };
@@ -7628,12 +7933,44 @@ public:
 
     HRESULT get_record_guid(ULONG ulRecordNum, GUID *g)
     {
-        if (!g || !tt_mem_writable(g, sizeof(GUID))) return E_POINTER;
+        if (!g) return E_INVALIDARG;
+        if (!tt_mem_writable(g, sizeof(GUID))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         if (ulRecordNum < recs_.size()) *g = recs_[recs_.size() - 1 - ulRecordNum].info.iid;
         else memset(g, 0, sizeof(GUID));
         pthread_mutex_unlock(&mu_);
         return S_OK;
+    }
+    HRESULT get_record_source(ULONG, BSTR *s)
+    {
+        if (!s) return E_INVALIDARG;
+        if (!tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
+        *s = nullptr;
+        return E_FAIL;
+    }
+    HRESULT get_record_description(ULONG ulRecordNum, BSTR *s)
+    {
+        if (!s) return E_INVALIDARG;
+        if (!tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        bool has = (ulRecordNum < recs_.size());
+        pthread_mutex_unlock(&mu_);
+        if (!has) { *s = nullptr; return E_FAIL; }
+        return copy_bstr_out(u"OLE DB Error", s);
+    }
+    HRESULT get_record_help_file(ULONG, BSTR *s)
+    {
+        if (!s) return E_INVALIDARG;
+        if (!tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
+        *s = nullptr;
+        return E_FAIL;
+    }
+    HRESULT get_record_help_context(ULONG, DWORD *c)
+    {
+        if (!c) return E_INVALIDARG;
+        if (!tt_mem_writable(c, sizeof(DWORD))) return E_POINTER;
+        *c = 0;
+        return E_FAIL;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -7864,28 +8201,8 @@ public:
 };
 
 class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
-    struct DbInitPropMeta { DWORD id; VARTYPE vt; const char16_t *name; };
-    static constexpr ULONG kDbInitCount = 14;
-    static const DbInitPropMeta *dbinit_table()
-    {
-        static const DbInitPropMeta kProps[kDbInitCount] = {
-            { 0x0009 /* DBPROP_AUTH_PASSWORD */,                   VT_BSTR,                u"Password" },
-            { 0x000B /* DBPROP_AUTH_PERSIST_SENSITIVE_AUTHINFO */, VT_BOOL,                u"Persist Security Info" },
-            { 0x000C /* DBPROP_AUTH_USERID */,                     VT_BSTR,                u"User ID" },
-            { 0x003B /* DBPROP_INIT_DATASOURCE */,                 VT_BSTR,                u"Data Source" },
-            { 0x003C /* DBPROP_INIT_HWND */,                       TT_64 ? VT_I8 : VT_I4,  u"Window Handle" },
-            { 0x003E /* DBPROP_INIT_LOCATION */,                   VT_BSTR,                u"Location" },
-            { 0x003F /* DBPROP_INIT_MODE */,                       VT_I4,                  u"Mode" },
-            { 0x0040 /* DBPROP_INIT_PROMPT */,                     VT_I2,                  u"Prompt" },
-            { 0x0042 /* DBPROP_INIT_TIMEOUT */,                    VT_I4,                  u"Connect Timeout" },
-            { 0x00A0 /* DBPROP_INIT_PROVIDERSTRING */,             VT_BSTR,                u"Extended Properties" },
-            { 0x00BA /* DBPROP_INIT_LCID */,                       VT_I4,                  u"Locale Identifier" },
-            { 0x00E9 /* DBPROP_INIT_CATALOG */,                    VT_BSTR,                u"Initial Catalog" },
-            { 0x00F8 /* DBPROP_INIT_OLEDBSERVICES */,              VT_I4,                  u"OLE DB Services" },
-            { 0x011C /* DBPROP_INIT_GENERALTIMEOUT */,             VT_I4,                  u"General Timeout" },
-        };
-        return kProps;
-    }
+    static constexpr ULONG kDbInitCount = (ULONG)(sizeof(kOleDbInitProps_) / sizeof(kOleDbInitProps_[0]));
+    static const OleDbInitPropDef_ *dbinit_table() { return kOleDbInitProps_; }
     static void init_default_prop_value(DWORD id, VARIANT *v)
     {
         tt_VariantInit(v);
@@ -7909,13 +8226,13 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         MsdasqlObj *p_;
         static int find_prop_idx(DWORD id)
         {
-            const DbInitPropMeta *tbl = dbinit_table();
+            const OleDbInitPropDef_ *tbl = dbinit_table();
             for (ULONG i = 0; i < kDbInitCount; i++) if (tbl[i].id == id) return (int)i;
             return -1;
         }
         HRESULT fill_prop_value(int idx, VARIANT *out)
         {
-            const DbInitPropMeta *tbl = dbinit_table();
+            const OleDbInitPropDef_ *tbl = dbinit_table();
             pthread_mutex_lock(&p_->mu_);
             VarBox b = p_->prop_vals_[idx];
             pthread_mutex_unlock(&p_->mu_);
@@ -7937,7 +8254,7 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             if (!tt_mem_writable(pc, sizeof(ULONG)) || !tt_mem_writable(prg, sizeof(void *))) return E_POINTER;
             *pc = 0;
             *prg = nullptr;
-            const DbInitPropMeta *tbl = dbinit_table();
+            const OleDbInitPropDef_ *tbl = dbinit_table();
 
             if (cPropIDSets == 0) {
                 DBPROPSET_ *set = (DBPROPSET_ *)tt_heap_alloc(sizeof(DBPROPSET_), true);
@@ -8041,7 +8358,7 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             *prg = nullptr;
             if (desc) *desc = nullptr;
 
-            const DbInitPropMeta *kProps = dbinit_table();
+            const OleDbInitPropDef_ *kProps = dbinit_table();
             DBPROPINFOSET_ *set = (DBPROPINFOSET_ *)tt_heap_alloc(sizeof(DBPROPINFOSET_), true);
             DBPROPINFO_ *infos = (DBPROPINFO_ *)tt_heap_alloc(sizeof(DBPROPINFO_) * kDbInitCount, true);
             WCHAR *desc_buf = nullptr;

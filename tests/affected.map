@@ -1577,3 +1577,9 @@ src/ntdll.cpp             ^(wave_925|ntdll|ntdll_pe_cls30_512|game_p0_563|proces
 src/ntdll_vm.cpp          ^(wave_925|ntdll|vm)\b
 src/kernel32_vm.cpp       ^(wave_925|vm)\b
 src/loader.cpp            ^(wave_925|ntdll)\b
+tests/wave_924.c          ^wave_924\b
+src/wldap32.cpp           ^(wldap32|wave_924)\b
+src/wmvcore.cpp           ^(wmvcore|wave_924)\b
+src/credui.cpp            ^(credman|wave_924)\b
+src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_924)\b
+src/p4_com_classes.cpp    ^(p4_com_classes_490|wave_924)\b

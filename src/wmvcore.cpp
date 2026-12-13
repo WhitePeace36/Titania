@@ -255,6 +255,118 @@ struct IWMReaderAdvanced2_ : IWMReaderAdvanced_ {
     virtual HRESULT WINAPI StopBuffering() = 0;
     virtual HRESULT WINAPI OpenStream(IStream_ *stream, IWMReaderCallback_ *cb, void *ctx) = 0;
 };
+struct IWMReaderAdvanced3_ : IWMReaderAdvanced2_ {
+    virtual HRESULT WINAPI StopNetStreaming() = 0;
+    virtual HRESULT WINAPI StartAtPosition(WORD stream, void *start, void *dur, int fmt, float rate, void *ctx) = 0;
+};
+struct IWMReaderAdvanced4_ : IWMReaderAdvanced3_ {
+    virtual HRESULT WINAPI GetLanguageCount(DWORD out, WORD *count) = 0;
+    virtual HRESULT WINAPI GetLanguage(DWORD out, WORD lang, WCHAR *str, WORD *len) = 0;
+    virtual HRESULT WINAPI GetMaxSpeedFactor(double *factor) = 0;
+    virtual HRESULT WINAPI IsUsingFastCache(BOOL *fast) = 0;
+    virtual HRESULT WINAPI AddLogParam(const WCHAR *ns, const WCHAR *name, const WCHAR *val) = 0;
+    virtual HRESULT WINAPI SendLogParams() = 0;
+    virtual HRESULT WINAPI CanSaveFileAs(BOOL *can) = 0;
+    virtual HRESULT WINAPI CancelSaveFileAs() = 0;
+    virtual HRESULT WINAPI GetURL(WCHAR *url, DWORD *len) = 0;
+};
+struct IWMReaderAdvanced5_ : IWMReaderAdvanced4_ {
+    virtual HRESULT WINAPI SetPlayerHook(DWORD out, tt::IUnknown *hook) = 0;
+};
+struct IWMReaderAdvanced6_ : IWMReaderAdvanced5_ {
+    virtual HRESULT WINAPI SetProtectStreamSamples(BYTE *cert, DWORD cert_len, DWORD cert_type, DWORD flags, BYTE *iv, DWORD *iv_len) = 0;
+};
+struct IReferenceClock_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetTime(LONGLONG *t) = 0;
+    virtual HRESULT WINAPI AdviseTime(LONGLONG base, LONGLONG off, HANDLE ev, DWORD_PTR *cookie) = 0;
+    virtual HRESULT WINAPI AdvisePeriodic(LONGLONG start, LONGLONG period, HANDLE sem, DWORD_PTR *cookie) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD_PTR cookie) = 0;
+};
+struct IWMLanguageList_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetLanguageCount(WORD *count) = 0;
+    virtual HRESULT WINAPI GetLanguageDetails(WORD idx, WCHAR *lang, WORD *len) = 0;
+    virtual HRESULT WINAPI AddLanguageByRFC1766String(const WCHAR *lang, WORD *idx) = 0;
+};
+struct IWMPacketSize_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetMaxPacketSize(DWORD *size) = 0;
+    virtual HRESULT WINAPI SetMaxPacketSize(DWORD size) = 0;
+};
+struct IWMPacketSize2_ : IWMPacketSize_ {
+    virtual HRESULT WINAPI GetMinPacketSize(DWORD *size) = 0;
+    virtual HRESULT WINAPI SetMinPacketSize(DWORD size) = 0;
+};
+struct IWMReaderPlaylistBurn_ : tt::IUnknown {
+    virtual HRESULT WINAPI InitPlaylistBurn(DWORD count, const WCHAR **files, tt::IUnknown *cb, void *ctx) = 0;
+    virtual HRESULT WINAPI GetInitResults(DWORD count, HRESULT *stat) = 0;
+    virtual HRESULT WINAPI Cancel() = 0;
+    virtual HRESULT WINAPI EndPlaylistBurn(HRESULT hr) = 0;
+};
+struct IWMReaderTimecode_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetTimecodeRangeCount(WORD num, WORD *count) = 0;
+    virtual HRESULT WINAPI GetTimecodeRangeBounds(WORD stream, WORD range, DWORD *start, DWORD *end) = 0;
+};
+struct IWMReaderAccelerator_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCodecInterface(DWORD out, const GUID &riid, void **codec) = 0;
+    virtual HRESULT WINAPI Notify(DWORD out, WM_MEDIA_TYPE_ *mt) = 0;
+};
+struct IWMReaderStreamClock_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetTime(QWORD *now) = 0;
+    virtual HRESULT WINAPI SetTimer(QWORD when, void *param, DWORD *id) = 0;
+    virtual HRESULT WINAPI KillTimer(DWORD id) = 0;
+};
+struct IWMReaderTypeNegotiation_ : tt::IUnknown {
+    virtual HRESULT WINAPI TryOutputProps(DWORD out, IWMOutputMediaProps_ *props) = 0;
+};
+struct IWMReaderNetworkConfig_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetBufferingTime(QWORD *t) = 0;
+    virtual HRESULT WINAPI SetBufferingTime(QWORD t) = 0;
+    virtual HRESULT WINAPI GetUDPPortRanges(void *arr, DWORD *n) = 0;
+    virtual HRESULT WINAPI SetUDPPortRanges(void *arr, DWORD n) = 0;
+    virtual HRESULT WINAPI GetProxySettings(const WCHAR *proto, int *proxy) = 0;
+    virtual HRESULT WINAPI SetProxySettings(const WCHAR *proto, int proxy) = 0;
+    virtual HRESULT WINAPI GetProxyHostName(const WCHAR *proto, WCHAR *host, DWORD *sz) = 0;
+    virtual HRESULT WINAPI SetProxyHostName(const WCHAR *proto, const WCHAR *host) = 0;
+    virtual HRESULT WINAPI GetProxyPort(const WCHAR *proto, DWORD *port) = 0;
+    virtual HRESULT WINAPI SetProxyPort(const WCHAR *proto, DWORD port) = 0;
+    virtual HRESULT WINAPI GetProxyExceptionList(const WCHAR *proto, WCHAR *exc, DWORD *cnt) = 0;
+    virtual HRESULT WINAPI SetProxyExceptionList(const WCHAR *proto, const WCHAR *exc) = 0;
+    virtual HRESULT WINAPI GetProxyBypassForLocal(const WCHAR *proto, BOOL *bypass) = 0;
+    virtual HRESULT WINAPI SetProxyBypassForLocal(const WCHAR *proto, BOOL bypass) = 0;
+    virtual HRESULT WINAPI GetForceRerunAutoProxyDetection(BOOL *det) = 0;
+    virtual HRESULT WINAPI SetForceRerunAutoProxyDetection(BOOL det) = 0;
+    virtual HRESULT WINAPI GetEnableMulticast(BOOL *m) = 0;
+    virtual HRESULT WINAPI SetEnableMulticast(BOOL m) = 0;
+    virtual HRESULT WINAPI GetEnableHTTP(BOOL *e) = 0;
+    virtual HRESULT WINAPI SetEnableHTTP(BOOL e) = 0;
+    virtual HRESULT WINAPI GetEnableUDP(BOOL *e) = 0;
+    virtual HRESULT WINAPI SetEnableUDP(BOOL e) = 0;
+    virtual HRESULT WINAPI GetEnableTCP(BOOL *e) = 0;
+    virtual HRESULT WINAPI SetEnableTCP(BOOL e) = 0;
+    virtual HRESULT WINAPI ResetProtocolRollover() = 0;
+    virtual HRESULT WINAPI GetConnectionBandwidth(DWORD *bw) = 0;
+    virtual HRESULT WINAPI SetConnectionBandwidth(DWORD bw) = 0;
+    virtual HRESULT WINAPI GetNumProtocolsSupported(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetSupportedProtocolName(DWORD i, WCHAR *p, DWORD *sz) = 0;
+    virtual HRESULT WINAPI AddLoggingUrl(const WCHAR *url) = 0;
+    virtual HRESULT WINAPI GetLoggingUrl(DWORD i, WCHAR *url, DWORD *sz) = 0;
+    virtual HRESULT WINAPI GetLoggingUrlCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI ResetLoggingUrlList() = 0;
+};
+struct IWMReaderNetworkConfig2_ : IWMReaderNetworkConfig_ {
+    virtual HRESULT WINAPI GetEnableContentCaching(BOOL *e) = 0;
+    virtual HRESULT WINAPI SetEnableContentCaching(BOOL e) = 0;
+    virtual HRESULT WINAPI GetEnableFastCache(BOOL *e) = 0;
+    virtual HRESULT WINAPI SetEnableFastCache(BOOL e) = 0;
+    virtual HRESULT WINAPI GetAcceleratedStreamingDuration(QWORD *d) = 0;
+    virtual HRESULT WINAPI SetAcceleratedStreamingDuration(QWORD d) = 0;
+    virtual HRESULT WINAPI GetAutoReconnectLimit(DWORD *l) = 0;
+    virtual HRESULT WINAPI SetAutoReconnectLimit(DWORD l) = 0;
+    virtual HRESULT WINAPI GetEnableResends(BOOL *e) = 0;
+    virtual HRESULT WINAPI SetEnableResends(BOOL e) = 0;
+    virtual HRESULT WINAPI GetEnableThinning(BOOL *e) = 0;
+    virtual HRESULT WINAPI SetEnableThinning(BOOL e) = 0;
+    virtual HRESULT WINAPI GetMaxNetPacketSize(DWORD *sz) = 0;
+};
 struct IWMProfileManager_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateEmptyProfile(int version, IWMProfile_ **profile) = 0;
     virtual HRESULT WINAPI LoadProfileByID(const GUID &id, IWMProfile_ **profile) = 0;
@@ -334,6 +446,21 @@ TT_GUID(IID_IWMProfile3, 0x00ef96cc, 0xa461, 0x4546, 0x8b, 0xcd, 0xc9, 0xa2, 0x8
 TT_GUID(IID_IWMProfileManager, 0xd16679f2, 0x6ca0, 0x472d, 0x8d, 0x31, 0x2f, 0x5d, 0x55, 0xae, 0xe1, 0x55);
 TT_GUID(IID_IWMProfileManager2, 0x7a924e51, 0x73c1, 0x494d, 0x80, 0x19, 0x23, 0xd3, 0x7e, 0xd9, 0xb8, 0x9a);
 TT_GUID(IID_IWMReaderAdvanced2, 0xae14a945, 0xb90c, 0x4d0d, 0x91, 0x27, 0x80, 0xd6, 0x65, 0xf7, 0xd7, 0x3e);
+TT_GUID(IID_IWMReaderAdvanced3, 0x5dc0674b, 0xf04b, 0x4a4e, 0x9f, 0x2a, 0xb1, 0xaf, 0xde, 0x2c, 0x81, 0x00);
+TT_GUID(IID_IWMReaderAdvanced4, 0x945a76a2, 0x12ae, 0x4d48, 0xbd, 0x3c, 0xcd, 0x1d, 0x90, 0x39, 0x9b, 0x85);
+TT_GUID(IID_IWMReaderAdvanced5, 0x24c44db0, 0x55d1, 0x49ae, 0xa5, 0xcc, 0xf1, 0x38, 0x15, 0xe3, 0x63, 0x63);
+TT_GUID(IID_IWMReaderAdvanced6, 0x18a2e7f8, 0x428f, 0x4acd, 0x8a, 0x00, 0xe6, 0x46, 0x39, 0xbc, 0x93, 0xde);
+TT_GUID(IID_IReferenceClock, 0x56a86897, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+TT_GUID(IID_IWMLanguageList, 0xdf683f00, 0x2d49, 0x4d8e, 0x92, 0xb7, 0xfb, 0x19, 0xf6, 0xa0, 0xdc, 0x57);
+TT_GUID(IID_IWMPacketSize, 0xcdfb97ab, 0x188f, 0x40b3, 0xb6, 0x43, 0x5b, 0x79, 0x03, 0x97, 0x5c, 0x59);
+TT_GUID(IID_IWMPacketSize2, 0x8bfc2b9e, 0xb646, 0x4233, 0xa8, 0x77, 0x1c, 0x6a, 0x07, 0x96, 0x69, 0xdc);
+TT_GUID(IID_IWMReaderPlaylistBurn, 0xf28c0300, 0x9baa, 0x4477, 0xa8, 0x46, 0x17, 0x44, 0xd9, 0xcb, 0xf5, 0x33);
+TT_GUID(IID_IWMReaderTimecode, 0xf369e2f0, 0xe081, 0x4fe6, 0x84, 0x50, 0xb8, 0x10, 0xb2, 0xf4, 0x10, 0xd1);
+TT_GUID(IID_IWMReaderAccelerator, 0xbddc4d08, 0x944d, 0x4d52, 0xa6, 0x12, 0x46, 0xc3, 0xfd, 0xa0, 0x7d, 0xd4);
+WM_IID(IID_IWMReaderNetworkConfig, 0x96406bec);
+TT_GUID(IID_IWMReaderNetworkConfig2, 0xd979a853, 0x042b, 0x4050, 0x83, 0x87, 0xc9, 0x39, 0xdb, 0x22, 0x01, 0x3f);
+WM_IID(IID_IWMReaderStreamClock, 0x96406bed);
+TT_GUID(IID_IWMReaderTypeNegotiation, 0xfdbe5592, 0x81a1, 0x41ea, 0x93, 0xbd, 0x73, 0x5c, 0xad, 0x1a, 0xdc, 0x05);
 TT_GUID(IID_IWMSyncReader, 0x9397f121, 0x7705, 0x4dc9, 0xb0, 0x49, 0x98, 0xb6, 0x98, 0x18, 0x84, 0x14);
 TT_GUID(IID_IWMSyncReader2, 0xfaed3d21, 0x1b6b, 0x4af7, 0x8c, 0xb6, 0x3e, 0x18, 0x9b, 0xbc, 0x18, 0x7b);
 TT_GUID(IID_IWMHeaderInfo2, 0x15cf9781, 0x454e, 0x482e, 0xb3, 0x93, 0x85, 0xfa, 0xe4, 0x87, 0xa8, 0x10);
@@ -399,7 +526,6 @@ struct VideoFormat { const GUID *sub, *mf; WORD bits; DWORD fourcc; bool rgb; };
 const VideoFormat video_formats[] = {
     { &MFVideoFormat_YV12, &MFVideoFormat_YV12, 12, 0x32315659, false },
     { &MFVideoFormat_YUY2, &MFVideoFormat_YUY2, 16, 0x32595559, false },
-    { &MFVideoFormat_NV12, &MFVideoFormat_NV12, 12, 0x3231564e, false },
     { &MFVideoFormat_I420, &MFVideoFormat_I420, 12, 0x30323449, false },
     { &MFVideoFormat_IYUV, &MFVideoFormat_IYUV, 12, 0x56555949, false },
     { &MEDIASUBTYPE_RGB32, &MFVideoFormat_RGB32, 32, 0, true },
@@ -424,28 +550,38 @@ DWORD video_size(const VideoFormat &f, int w, int h)
 
 /* ================================================================== output settings */
 
-/* per output kind: 1 supported, 0 E_INVALIDARG, -1 NS_E_INVALID_REQUEST on the synchronous reader
- * (supported on the asynchronous one); defaults as Windows reports them (Wine's tests) */
-struct SettingDef { const char *name; int type; signed char audio, video; DWORD def_audio, def_video; };
+/* per output kind and direction (get/set); defaults as Windows reports them */
+struct SettingDef { const char *name; int type; signed char get_a, get_v, set_a, set_v; DWORD def_audio, def_video; };
+/* codes: 1=ok, 0=E_INVALIDARG, -1=sync:NS_E_INVALID_REQUEST/async:ok, -2=NS_E_INVALID_REQUEST, -3=sync:NS_E_INVALID_REQUEST/async:E_INVALIDARG */
 const SettingDef setting_defs[] = {
-    { "AllowInterlacedOutput", T_BOOL, 0, 1, 0, 0 },
-    { "DedicatedDeliveryThread", T_BOOL, -1, -1, 0, 0 },
-    { "DeliverOnReceive", T_BOOL, 1, 1, 0, 0 },
-    { "EnableDiscreteOutput", T_BOOL, 1, 0, 0, 0 },
-    { "EnableFrameInterpolation", T_BOOL, 0, 1, 0, 0 },
-    { "JustInTimeDecode", T_BOOL, -1, -1, 0, 0 },
-    { "NeedsPreviousSample", T_BOOL, 0, -1, 0, 0 },
-    { "SingleOutputBuffer", T_BOOL, -1, -1, 0, 0 },
-    { "SoftwareScaling", T_BOOL, 0, 1, 0, 1 },
-    { "VideoSampleDurations", T_BOOL, 0, 1, 0, 0 },
-    { "EnableWMAProSPDIFOutput", T_BOOL, 1, 0, 0, 0 },
-    { "StreamLanguage", T_WORD, 1, 1, 0, 0 },
-    { "DynamicRangeControl", T_DWORD, 1, 0, 0xFFFFFFFF, 0 },
-    { "EarlyDataDelivery", T_DWORD, 1, 1, 0, 0 },
-    { "SpeakerConfig", T_DWORD, 1, 0, 0xFFFFFFFF, 0 },
+    { "AllowInterlacedOutput",    T_BOOL,   0,  1,  0,  1, 0, 0 },
+    { "DedicatedDeliveryThread",  T_BOOL,  -3, -3, -1, -1, 0, 0 },
+    { "DeliverOnReceive",         T_BOOL,   1,  1,  1,  1, 0, 0 },
+    { "EnableDiscreteOutput",     T_BOOL,   1,  0,  1,  0, 0, 0 },
+    { "EnableFrameInterpolation", T_BOOL,   0,  1,  0,  1, 0, 0 },
+    { "JustInTimeDecode",         T_BOOL,  -1, -1, -1, -1, 0, 0 },
+    { "NeedsPreviousSample",      T_BOOL,   0, -2,  0,  0, 0, 0 },
+    { "SingleOutputBuffer",       T_BOOL,  -1, -1, -1, -1, 0, 0 },
+    { "SoftwareScaling",          T_BOOL,   0,  1,  0,  1, 0, 1 },
+    { "VideoSampleDurations",     T_BOOL,   0,  1,  0,  1, 0, 0 },
+    { "EnableWMAProSPDIFOutput",  T_BOOL,   0,  0,  1,  0, 0, 0 },
+    { "StreamLanguage",           T_WORD,  -2, -2,  1,  1, 0, 0 },
+    { "DynamicRangeControl",      T_DWORD,  1,  0,  1,  0, 0xFFFFFFFF, 0 },
+    { "EarlyDataDelivery",        T_DWORD,  1,  1,  1,  1, 0, 0 },
+    { "SpeakerConfig",            T_DWORD,  1,  0,  1,  0, 0xFFFFFFFF, 0 },
 };
+constexpr size_t SETTING_VIDEO_SAMPLE_DURATIONS = 9;
 constexpr size_t NSETTINGS = sizeof setting_defs / sizeof setting_defs[0];
 WORD setting_size(int type) { return type == T_WORD ? 2 : 4; }
+static HRESULT setting_access_hr(signed char code, bool async)
+{
+    if (code == 1) return S_OK;
+    if (code == 0) return E_INVALIDARG;
+    if (code == -1) return async ? S_OK : NS_E_INVALID_REQUEST;
+    if (code == -2) return NS_E_INVALID_REQUEST;
+    if (code == -3) return async ? E_INVALIDARG : NS_E_INVALID_REQUEST;
+    return E_INVALIDARG;
+}
 
 /* ================================================================== stream and attribute tables */
 
@@ -609,6 +745,7 @@ public:
     LONGLONG duration = 0, range_start = 0, range_end = -1;
     bool seekable = false, async = false;
     bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
+    bool alloc_locked = false;       /* sync reader: allocator cannot be changed once samples have been read */
 
     ~WmCore() { close(); }
     bool is_open() const { return mf != nullptr; }
@@ -625,7 +762,7 @@ public:
         streams.clear(); outputs.clear(); attrs.clear(); markers.clear();
         if (mf) mf->Release();
         mf = nullptr;
-        duration = range_start = 0; range_end = -1; seekable = false; moved = false;
+        duration = range_start = 0; range_end = -1; seekable = false; moved = false; alloc_locked = false;
     }
 
     /* a path (Unix, from tt_mf_unix_url) or an application stream; `decode` sets up the default outputs */
@@ -653,7 +790,7 @@ public:
     {
         WM_MEDIA_TYPE_ m{};
         std::vector<BYTE> f;
-        make_video(s, video_formats[6], false, &m, &f);   /* RGB24, bottom-up */
+        make_video(s, video_formats[5], false, &m, &f);   /* RGB24, bottom-up */
         m.pbFormat = f.data();
         s.output.set(m);
         derive(s);
@@ -707,11 +844,11 @@ public:
         s.out_size = f ? video_size(*f, s.width, s.height) : 0;
     }
     /* checks an output type for a stream: S_OK or the error SetOutputProps returns */
-    static HRESULT check_output(const WmStream &s, const MediaType &t)
+    static HRESULT check_output(const WmStream &s, const MediaType &t, bool async)
     {
         bool tv = t.mt.majortype == MFMediaType_Video, ta = t.mt.majortype == MFMediaType_Audio;
         if (s.video && ta) return NS_E_INCOMPATIBLE_FORMAT;
-        if (!s.video && tv) return ASF_E_BADMEDIATYPE;
+        if (!s.video && tv) return async ? NS_E_INVALID_REQUEST : ASF_E_BADMEDIATYPE;
         if (!tv && !ta) return ASF_E_BADMEDIATYPE;
         if (s.video) {
             const VIDEOINFOHEADER_ *v = t.format<VIDEOINFOHEADER_>();
@@ -769,7 +906,7 @@ public:
         if ((hr = props->GetMediaType((WM_MEDIA_TYPE_ *)buf.data(), &size)) < 0) return hr;
         MediaType t;
         t.set(*(WM_MEDIA_TYPE_ *)buf.data());
-        if ((hr = check_output(*s, t)) < 0) return hr;
+        if ((hr = check_output(*s, t, async)) < 0) return hr;
         MediaType old = s->output;
         s->output = t;
         derive(*s);
@@ -897,6 +1034,8 @@ public:
             if (!s) return NS_E_NO_MORE_SAMPLES;
         }
         out->smp = s->take_peek(); out->s = s; out->ts = s->peek_ts; out->dur = s->peek_dur; out->gen = s->peek_gen;
+        if (s->video && !s->settings[SETTING_VIDEO_SAMPLE_DURATIONS]) out->dur = 10000;
+        else if (!s->video && out->dur > 0) out->dur = (out->dur / 10000) * 10000;
         s->next_ts = s->peek_ts + (s->peek_dur > 0 ? s->peek_dur : 1);
         out->flags = s->compressed ? (s->peek_key ? (DWORD)WM_SF_CLEANPOINT : 0u) : (DWORD)WM_SF_CLEANPOINT;
         if (s->discont) { out->flags |= WM_SF_DISCONTINUITY; s->discont = false; }
@@ -961,9 +1100,8 @@ public:
         for (size_t k = 0; k < NSETTINGS; k++) {
             const SettingDef &d = setting_defs[k];
             if (strcmp(d.name, n.c_str())) continue;
-            int v = s->video ? d.video : d.audio;
-            if (!v) return E_INVALIDARG;
-            if (v < 0 && !async) return NS_E_INVALID_REQUEST;
+            HRESULT ahr = setting_access_hr(s->video ? d.get_v : d.get_a, async);
+            if (ahr < 0) return ahr;
             WORD sz = setting_size(d.type);
             if (value && *len < sz) { *len = sz; return ASF_E_BUFFERTOOSMALL; }
             *type = d.type;
@@ -982,9 +1120,8 @@ public:
         for (size_t k = 0; k < NSETTINGS; k++) {
             const SettingDef &d = setting_defs[k];
             if (strcmp(d.name, n.c_str())) continue;
-            int v = s->video ? d.video : d.audio;
-            if (!v) return E_INVALIDARG;
-            if (v < 0 && !async) return NS_E_INVALID_REQUEST;
+            HRESULT ahr = setting_access_hr(s->video ? d.set_v : d.set_a, async);
+            if (ahr < 0) return ahr;
             if (type != d.type || len < setting_size(d.type)) return E_INVALIDARG;
             if (len == 2 || d.type == T_WORD) { WORD w; memcpy(&w, value, 2); s->settings[k] = w; }
             else memcpy(&s->settings[k], value, 4);
@@ -1039,7 +1176,7 @@ private:
                 GUID sub = fcc ? fourcc_guid(fcc) : tt_av_video_subtype(cp->codec_id, 0);
                 VIDEOINFOHEADER_ v{};
                 v.rcSource = v.rcTarget = { 0, 0, s.width, s.height };
-                v.dwBitRate = s.bitrate; v.AvgTimePerFrame = s.frame_dur;
+                v.dwBitRate = s.bitrate; v.AvgTimePerFrame = 0;
                 v.bmiHeader.biSize = (DWORD)(sizeof(BITMAPINFOHEADER_) + nextra);
                 v.bmiHeader.biWidth = s.width; v.bmiHeader.biHeight = s.height; v.bmiHeader.biPlanes = 1;
                 v.bmiHeader.biBitCount = (WORD)(cp->bits_per_coded_sample ? cp->bits_per_coded_sample : 24);
@@ -1506,19 +1643,129 @@ struct ReaderCommon {
     }
 };
 
+class LangListStub final : public TearOff<IWMLanguageList_> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetLanguageCount(WORD *n) override { if (!n) return E_INVALIDARG; *n = 0; return S_OK; }
+    HRESULT WINAPI GetLanguageDetails(WORD, WCHAR *, WORD *) override { return E_INVALIDARG; }
+    HRESULT WINAPI AddLanguageByRFC1766String(const WCHAR *, WORD *) override { return E_NOTIMPL; }
+};
+class PacketSizeStub final : public TearOff<IWMPacketSize2_> {
+    DWORD max_sz_ = 0, min_sz_ = 0;
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetMaxPacketSize(DWORD *s) override { if (!s) return E_POINTER; *s = max_sz_; return S_OK; }
+    HRESULT WINAPI SetMaxPacketSize(DWORD s) override { max_sz_ = s; return S_OK; }
+    HRESULT WINAPI GetMinPacketSize(DWORD *s) override { if (!s) return E_POINTER; *s = min_sz_; return S_OK; }
+    HRESULT WINAPI SetMinPacketSize(DWORD s) override { min_sz_ = s; return S_OK; }
+};
+class PlaylistBurnStub final : public TearOff<IWMReaderPlaylistBurn_> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI InitPlaylistBurn(DWORD, const WCHAR **, tt::IUnknown *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetInitResults(DWORD, HRESULT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Cancel() override { return S_OK; }
+    HRESULT WINAPI EndPlaylistBurn(HRESULT) override { return S_OK; }
+};
+class TimecodeStub final : public TearOff<IWMReaderTimecode_> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetTimecodeRangeCount(WORD, WORD *c) override { if (!c) return E_POINTER; *c = 0; return S_OK; }
+    HRESULT WINAPI GetTimecodeRangeBounds(WORD, WORD, DWORD *, DWORD *) override { return E_NOTIMPL; }
+};
+class RefClockStub final : public TearOff<IReferenceClock_> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetTime(LONGLONG *t) override { if (!t) return E_POINTER; *t = 0; return S_OK; }
+    HRESULT WINAPI AdviseTime(LONGLONG, LONGLONG, HANDLE, DWORD_PTR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI AdvisePeriodic(LONGLONG, LONGLONG, HANDLE, DWORD_PTR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Unadvise(DWORD_PTR) override { return S_OK; }
+};
+class AcceleratorStub final : public TearOff<IWMReaderAccelerator_> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetCodecInterface(DWORD, const GUID &, void **p) override { if (p) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI Notify(DWORD, WM_MEDIA_TYPE_ *) override { return E_NOTIMPL; }
+};
+class StreamClockStub final : public TearOff<IWMReaderStreamClock_> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetTime(QWORD *t) override { if (!t) return E_POINTER; *t = 0; return S_OK; }
+    HRESULT WINAPI SetTimer(QWORD, void *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI KillTimer(DWORD) override { return E_NOTIMPL; }
+};
+class TypeNegStub final : public TearOff<IWMReaderTypeNegotiation_> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI TryOutputProps(DWORD, IWMOutputMediaProps_ *) override { return E_NOTIMPL; }
+};
+class NetConfigStub final : public TearOff<IWMReaderNetworkConfig2_> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetBufferingTime(QWORD *t) override { if (!t) return E_POINTER; *t = 50000000; return S_OK; }
+    HRESULT WINAPI SetBufferingTime(QWORD) override { return S_OK; }
+    HRESULT WINAPI GetUDPPortRanges(void *, DWORD *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI SetUDPPortRanges(void *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetProxySettings(const WCHAR *, int *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetProxySettings(const WCHAR *, int) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetProxyHostName(const WCHAR *, WCHAR *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetProxyHostName(const WCHAR *, const WCHAR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetProxyPort(const WCHAR *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetProxyPort(const WCHAR *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetProxyExceptionList(const WCHAR *, WCHAR *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetProxyExceptionList(const WCHAR *, const WCHAR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetProxyBypassForLocal(const WCHAR *, BOOL *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetProxyBypassForLocal(const WCHAR *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetForceRerunAutoProxyDetection(BOOL *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetForceRerunAutoProxyDetection(BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetEnableMulticast(BOOL *m) override { if (!m) return E_POINTER; *m = FALSE; return S_OK; }
+    HRESULT WINAPI SetEnableMulticast(BOOL) override { return S_OK; }
+    HRESULT WINAPI GetEnableHTTP(BOOL *e) override { if (!e) return E_POINTER; *e = TRUE; return S_OK; }
+    HRESULT WINAPI SetEnableHTTP(BOOL) override { return S_OK; }
+    HRESULT WINAPI GetEnableUDP(BOOL *e) override { if (!e) return E_POINTER; *e = FALSE; return S_OK; }
+    HRESULT WINAPI SetEnableUDP(BOOL) override { return S_OK; }
+    HRESULT WINAPI GetEnableTCP(BOOL *e) override { if (!e) return E_POINTER; *e = TRUE; return S_OK; }
+    HRESULT WINAPI SetEnableTCP(BOOL) override { return S_OK; }
+    HRESULT WINAPI ResetProtocolRollover() override { return S_OK; }
+    HRESULT WINAPI GetConnectionBandwidth(DWORD *b) override { if (!b) return E_POINTER; *b = 0; return S_OK; }
+    HRESULT WINAPI SetConnectionBandwidth(DWORD) override { return S_OK; }
+    HRESULT WINAPI GetNumProtocolsSupported(DWORD *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetSupportedProtocolName(DWORD, WCHAR *, DWORD *) override { return E_INVALIDARG; }
+    HRESULT WINAPI AddLoggingUrl(const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI GetLoggingUrl(DWORD, WCHAR *, DWORD *) override { return E_INVALIDARG; }
+    HRESULT WINAPI GetLoggingUrlCount(DWORD *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI ResetLoggingUrlList() override { return S_OK; }
+    HRESULT WINAPI GetEnableContentCaching(BOOL *e) override { if (!e) return E_POINTER; *e = FALSE; return S_OK; }
+    HRESULT WINAPI SetEnableContentCaching(BOOL) override { return S_OK; }
+    HRESULT WINAPI GetEnableFastCache(BOOL *e) override { if (!e) return E_POINTER; *e = FALSE; return S_OK; }
+    HRESULT WINAPI SetEnableFastCache(BOOL) override { return S_OK; }
+    HRESULT WINAPI GetAcceleratedStreamingDuration(QWORD *d) override { if (!d) return E_POINTER; *d = 0; return S_OK; }
+    HRESULT WINAPI SetAcceleratedStreamingDuration(QWORD) override { return S_OK; }
+    HRESULT WINAPI GetAutoReconnectLimit(DWORD *l) override { if (!l) return E_POINTER; *l = 0; return S_OK; }
+    HRESULT WINAPI SetAutoReconnectLimit(DWORD) override { return S_OK; }
+    HRESULT WINAPI GetEnableResends(BOOL *e) override { if (!e) return E_POINTER; *e = FALSE; return S_OK; }
+    HRESULT WINAPI SetEnableResends(BOOL) override { return S_OK; }
+    HRESULT WINAPI GetEnableThinning(BOOL *e) override { if (!e) return E_POINTER; *e = FALSE; return S_OK; }
+    HRESULT WINAPI SetEnableThinning(BOOL) override { return S_OK; }
+    HRESULT WINAPI GetMaxNetPacketSize(DWORD *s) override { if (!s) return E_POINTER; *s = 0; return S_OK; }
+};
+
 /* ================================================================== IWMSyncReader2 */
 
 class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
     WmCore core_;
     Profile profile_{ this, &core_ };
     HeaderInfo header_{ this, &core_ };
+    LangListStub lang_{ this };
+    PacketSizeStub pkt_size_{ this };
+    PlaylistBurnStub burn_{ this };
+    TimecodeStub timecode_{ this };
 
-    static HRESULT alloc(void *ctx, const OutFmt &f, const RawSample &r, DWORD size, INSSBuffer_ **out)
+    static HRESULT alloc(void *ctx, const OutFmt &f, const RawSample &, DWORD size, INSSBuffer_ **out)
     {
         IWMReaderAllocatorEx_ *a = (IWMReaderAllocatorEx_ *)ctx;
-        QWORD t = (QWORD)r.ts, d = (QWORD)std::max<LONGLONG>(r.dur, 0);
-        if (f.compressed) return a->AllocateForStreamEx(f.number, size, out, r.flags, t, d, nullptr);
-        return a->AllocateForOutputEx(f.out_num, size, out, r.flags, t, d, nullptr);
+        if (f.compressed) return a->AllocateForStreamEx(f.number, size, out, 0, 0, 0, nullptr);
+        return a->AllocateForOutputEx(f.out_num, size, out, 0, 0, 0, nullptr);
     }
     HRESULT open(const WCHAR *path, IStream_ *stm)
     {
@@ -1539,6 +1786,10 @@ public:
         GUID g; memcpy(&g, p, sizeof g);
         if (g == IID_IWMProfile || g == IID_IWMProfile2 || g == IID_IWMProfile3) { AddRef(); *out = static_cast<IWMProfile3_ *>(&profile_); return S_OK; }
         if (g == IID_IWMHeaderInfo || g == IID_IWMHeaderInfo2 || g == IID_IWMHeaderInfo3) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
+        if (g == IID_IWMLanguageList) { AddRef(); *out = static_cast<IWMLanguageList_ *>(&lang_); return S_OK; }
+        if (g == IID_IWMPacketSize || g == IID_IWMPacketSize2) { AddRef(); *out = static_cast<IWMPacketSize2_ *>(&pkt_size_); return S_OK; }
+        if (g == IID_IWMReaderPlaylistBurn) { AddRef(); *out = static_cast<IWMReaderPlaylistBurn_ *>(&burn_); return S_OK; }
+        if (g == IID_IWMReaderTimecode) { AddRef(); *out = static_cast<IWMReaderTimecode_ *>(&timecode_); return S_OK; }
         return qi(g, out, { &IID_IWMSyncReader, &IID_IWMSyncReader2 });
     }
     HRESULT WINAPI Open(const WCHAR *path) override { if (!path) return E_INVALIDARG; return open(path, nullptr); }
@@ -1601,6 +1852,7 @@ public:
             }
             HRESULT hr = core_.read(want, &r);
             if (hr < 0) return hr;
+            core_.alloc_locked = true;
             f = WmCore::out_fmt(*r.s);
             app_box = f.compressed ? r.s->alloc_stream : r.s->alloc_output;
             if (app_box) app_box->retain();
@@ -1610,7 +1862,7 @@ public:
         HRESULT hr = WmCore::make_buffer(r, f, app ? &a : nullptr, sample);
         if (app_box) app_box->release();
         r.smp->Release();
-        if (hr < 0) return hr;
+        if (hr < 0) return app ? NS_E_NO_MORE_SAMPLES : hr;
         *time = (QWORD)r.ts; *duration = (QWORD)std::max<LONGLONG>(r.dur, 0); *flags = r.flags;
         if (output) *output = f.out_num;
         if (stream_out) *stream_out = f.number;
@@ -1660,19 +1912,20 @@ public:
         AllocBox *nb = a ? AllocBox::make(a) : nullptr;
         if (a && !nb) return E_OUTOFMEMORY;
         AllocBox *old = nullptr;
-        bool ok = false;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(core_.lock);
             WmStream *s = core_.by_output(o);
-            if (s) {
+            if (!s) hr = E_INVALIDARG;
+            else if (core_.alloc_locked) hr = NS_E_INVALID_REQUEST;
+            else {
                 old = s->alloc_output;
                 s->alloc_output = nb;
-                ok = true;
             }
         }
-        if (!ok) {
+        if (hr < 0) {
             if (nb) nb->release();
-            return E_INVALIDARG;
+            return hr;
         }
         if (old) old->release();
         return S_OK;
@@ -1699,19 +1952,20 @@ public:
         AllocBox *nb = a ? AllocBox::make(a) : nullptr;
         if (a && !nb) return E_OUTOFMEMORY;
         AllocBox *old = nullptr;
-        bool ok = false;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(core_.lock);
             WmStream *s = n <= 0xFFFF ? core_.by_number((WORD)n) : nullptr;
-            if (s) {
+            if (!s) hr = E_INVALIDARG;
+            else if (core_.alloc_locked) hr = NS_E_INVALID_REQUEST;
+            else {
                 old = s->alloc_stream;
                 s->alloc_stream = nb;
-                ok = true;
             }
         }
-        if (!ok) {
+        if (hr < 0) {
             if (nb) nb->release();
-            return E_INVALIDARG;
+            return hr;
         }
         if (old) old->release();
         return S_OK;
@@ -1818,7 +2072,8 @@ struct AsyncState {
     std::deque<Op> ops;
     IWMReaderCallback_ *cb = nullptr;
     IWMReaderCallbackAdvanced_ *cba = nullptr;
-    void *ctx = nullptr;                     /* Open's, then the last Start's */
+    void *open_ctx = nullptr;                /* Open's context (for WMT_OPENED) */
+    void *ctx = nullptr;                     /* Start's context (for WMT_STARTED/STOPPED/CLOSED/samples) */
     bool opening = false;                    /* Open is in progress */
     bool thread = false;                     /* a delivery thread runs for this open */
     bool closing = false;                    /* Close was called; the thread is ending */
@@ -1886,7 +2141,7 @@ struct AsyncState {
     bool handle(const Op &op)
     {
         switch (op.type) {
-        case OP_OPENED: status(WMT_OPENED, ctx); break;
+        case OP_OPENED: status(WMT_OPENED, open_ctx); break;
         case OP_START: {
             /* WM_START_CURRENTPOSITION goes on where playback stopped: the clock starts at that position
              * and the sample already read (pending) is kept */
@@ -2073,7 +2328,7 @@ __thread AsyncState *AsyncState::tl_state;
 
 class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
     AsyncState *st_ = new AsyncState;
-    class Advanced final : public TearOff<IWMReaderAdvanced2_> {
+    class Advanced final : public TearOff<IWMReaderAdvanced6_> {
         AsyncState *s_;
         BOOL manual_ = 0, sel_callbacks_ = 0, log_ = 0;
         int mode_ = 0;
@@ -2098,6 +2353,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             tt::ScopedLock l(s_->lock);
             if (!s_->user_clock || !s_->thread || s_->closing) return E_UNEXPECTED_;
             if ((LONGLONG)t < 0) t = (QWORD)INT64_MAX;
+            else if (t <= (QWORD)INT64_MAX - 9999) t = ((t + 9999) / 10000) * 10000;
             Op op{ OP_DELIVER };
             op.pos = (LONGLONG)t;
             s_->ops.push_back(op);
@@ -2114,6 +2370,9 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         HRESULT WINAPI GetReceiveStreamSamples(WORD n, BOOL *r) override { return ReaderCommon::get_compressed(s_->core, n, r); }
         HRESULT WINAPI SetAllocateForOutput(DWORD o, BOOL a) override
         {
+            bool busy = false;
+            { tt::ScopedLock sl(s_->lock); busy = s_->running && !s_->eof; }
+            if (busy) return E_UNEXPECTED_;
             tt::ScopedLock l(s_->core.lock);
             WmStream *s = s_->core.by_output(o);
             if (!s) return E_INVALIDARG;
@@ -2130,6 +2389,9 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         }
         HRESULT WINAPI SetAllocateForStream(WORD n, BOOL a) override
         {
+            bool busy = false;
+            { tt::ScopedLock sl(s_->lock); busy = s_->running && !s_->eof; }
+            if (busy) return E_UNEXPECTED_;
             tt::ScopedLock l(s_->core.lock);
             WmStream *s = s_->core.by_number(n);
             if (!s) return E_INVALIDARG;
@@ -2201,9 +2463,32 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         HRESULT WINAPI GetLogClientID(BOOL *l) override { if (!l) return E_INVALIDARG; *l = log_; return S_OK; }
         HRESULT WINAPI StopBuffering() override { return S_OK; }
         HRESULT WINAPI OpenStream(IStream_ *stm, IWMReaderCallback_ *cb, void *ctx) override;
+        /* IWMReaderAdvanced3..6 */
+        HRESULT WINAPI StopNetStreaming() override { return E_NOTIMPL; }
+        HRESULT WINAPI StartAtPosition(WORD, void *, void *, int, float, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetLanguageCount(DWORD, WORD *c) override { if (!c) return E_POINTER; *c = 0; return S_OK; }
+        HRESULT WINAPI GetLanguage(DWORD, WORD, WCHAR *, WORD *) override { return E_INVALIDARG; }
+        HRESULT WINAPI GetMaxSpeedFactor(double *f) override { if (!f) return E_POINTER; *f = 1.0; return S_OK; }
+        HRESULT WINAPI IsUsingFastCache(BOOL *b) override { if (!b) return E_POINTER; *b = FALSE; return S_OK; }
+        HRESULT WINAPI AddLogParam(const WCHAR *, const WCHAR *, const WCHAR *) override { return S_OK; }
+        HRESULT WINAPI SendLogParams() override { return S_OK; }
+        HRESULT WINAPI CanSaveFileAs(BOOL *b) override { if (!b) return E_POINTER; *b = FALSE; return S_OK; }
+        HRESULT WINAPI CancelSaveFileAs() override { return S_OK; }
+        HRESULT WINAPI GetURL(WCHAR *, DWORD *) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetPlayerHook(DWORD, tt::IUnknown *) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetProtectStreamSamples(BYTE *, DWORD, DWORD, DWORD, BYTE *, DWORD *) override { return E_NOTIMPL; }
     } adv_{ this, st_ };
     Profile profile_{ this, &st_->core };
     HeaderInfo header_{ this, &st_->core };
+    RefClockStub ref_clock_{ this };
+    LangListStub lang_{ this };
+    PacketSizeStub pkt_size_{ this };
+    PlaylistBurnStub burn_{ this };
+    TimecodeStub timecode_{ this };
+    AcceleratorStub accel_{ this };
+    StreamClockStub stream_clock_{ this };
+    TypeNegStub type_neg_{ this };
+    NetConfigStub net_cfg_{ this };
 
 public:
     HRESULT open(const WCHAR *url, IStream_ *stm, IWMReaderCallback_ *cb, void *ctx)
@@ -2239,7 +2524,7 @@ public:
         cb->AddRef();
         {
             tt::ScopedLock l(st_->lock);
-            st_->cb = cb; st_->cba = cba; st_->ctx = ctx;
+            st_->cb = cb; st_->cba = cba; st_->open_ctx = ctx; st_->ctx = nullptr;
             st_->running = st_->paused = st_->eof = false;
             st_->user_time = -1; st_->ontime_due = false;
             st_->ops.clear();
@@ -2307,9 +2592,19 @@ public:
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
         GUID g; memcpy(&g, p, sizeof g);
-        if (g == IID_IWMReaderAdvanced || g == IID_IWMReaderAdvanced2) { AddRef(); *out = static_cast<IWMReaderAdvanced2_ *>(&adv_); return S_OK; }
+        if (g == IID_IWMReaderAdvanced || g == IID_IWMReaderAdvanced2 || g == IID_IWMReaderAdvanced3 ||
+            g == IID_IWMReaderAdvanced4 || g == IID_IWMReaderAdvanced5 || g == IID_IWMReaderAdvanced6) { AddRef(); *out = static_cast<IWMReaderAdvanced6_ *>(&adv_); return S_OK; }
         if (g == IID_IWMProfile || g == IID_IWMProfile2 || g == IID_IWMProfile3) { AddRef(); *out = static_cast<IWMProfile3_ *>(&profile_); return S_OK; }
         if (g == IID_IWMHeaderInfo || g == IID_IWMHeaderInfo2 || g == IID_IWMHeaderInfo3) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
+        if (g == IID_IReferenceClock) { AddRef(); *out = static_cast<IReferenceClock_ *>(&ref_clock_); return S_OK; }
+        if (g == IID_IWMLanguageList) { AddRef(); *out = static_cast<IWMLanguageList_ *>(&lang_); return S_OK; }
+        if (g == IID_IWMPacketSize || g == IID_IWMPacketSize2) { AddRef(); *out = static_cast<IWMPacketSize2_ *>(&pkt_size_); return S_OK; }
+        if (g == IID_IWMReaderPlaylistBurn) { AddRef(); *out = static_cast<IWMReaderPlaylistBurn_ *>(&burn_); return S_OK; }
+        if (g == IID_IWMReaderTimecode) { AddRef(); *out = static_cast<IWMReaderTimecode_ *>(&timecode_); return S_OK; }
+        if (g == IID_IWMReaderAccelerator) { AddRef(); *out = static_cast<IWMReaderAccelerator_ *>(&accel_); return S_OK; }
+        if (g == IID_IWMReaderStreamClock) { AddRef(); *out = static_cast<IWMReaderStreamClock_ *>(&stream_clock_); return S_OK; }
+        if (g == IID_IWMReaderTypeNegotiation) { AddRef(); *out = static_cast<IWMReaderTypeNegotiation_ *>(&type_neg_); return S_OK; }
+        if (g == IID_IWMReaderNetworkConfig || g == IID_IWMReaderNetworkConfig2) { AddRef(); *out = static_cast<IWMReaderNetworkConfig2_ *>(&net_cfg_); return S_OK; }
         return qi(g, out, { &IID_IWMReader });
     }
     HRESULT WINAPI Open(const WCHAR *url, IWMReaderCallback_ *cb, void *ctx) override { if (!url) return E_INVALIDARG; return open(url, nullptr, cb, ctx); }

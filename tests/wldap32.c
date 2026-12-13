@@ -386,9 +386,10 @@ static void test_controls_and_options(void)
         CHECK(ldap_get_option(ld, LDAP_OPT_REFERRALS, &opt.val) == LDAP_SUCCESS && opt.val == LDAP_CHASE_EXTERNAL_REFERRALS && opt.canary == 0xCAFEBABEu);
     }
 
-    /* C3 + L4: LDAP_OPT_HOST_NAME direct string in set_option, session-owned string in get_option */
+    /* C3 + L4: LDAP_OPT_HOST_NAME takes PCHAR* in set_option on Windows, session-owned string in get_option */
     {
-        CHECK(ldap_set_option(ld, LDAP_OPT_HOST_NAME, (void *)"ldap.example.test") == LDAP_SUCCESS);
+        char *host_in = "ldap.example.test";
+        CHECK(ldap_set_option(ld, LDAP_OPT_HOST_NAME, &host_in) == LDAP_SUCCESS);
         char *h1 = NULL, *h2 = NULL;
         CHECK(ldap_get_option(ld, LDAP_OPT_HOST_NAME, &h1) == LDAP_SUCCESS && h1 && strcmp(h1, "ldap.example.test") == 0);
         CHECK(ldap_get_option(ld, LDAP_OPT_HOST_NAME, &h2) == LDAP_SUCCESS && h2 == h1);

@@ -628,7 +628,7 @@ static void test_video_frames(IWMSyncReader *r)
 
     CHECK_HR(IWMSyncReader_GetNextSample(r, 1, &s, &t, &d, &f, &o, &sn), S_OK);
     base = t;
-    CHECK(t < 1000000 && d == 1000000 && f == (WM_SF_CLEANPOINT | WM_SF_DISCONTINUITY) && o == 1 && sn == 1);
+    CHECK(t < 1000000 && d == 10000 && f == (WM_SF_CLEANPOINT | WM_SF_DISCONTINUITY) && o == 1 && sn == 1);
     CHECK_HR(INSSBuffer_GetBufferAndLength(s, &data, &len), S_OK);
     CHECK_HR(INSSBuffer_GetBuffer(s, &data2), S_OK);
     CHECK(data == data2 && len == 64 * 48 * 3);
@@ -850,8 +850,8 @@ static void test_allocator(IWMSyncReader *r)
     CHECK_HR(IWMSyncReader2_SetRange(r2, 0, 0), S_OK);
     CHECK_HR(IWMSyncReader2_GetNextSample(r2, 1, &s, &t, &d, &f, NULL, &sn), S_OK);
     CHECK(alloc.out_calls == 1 && alloc.last_output == 1 && alloc.last_size == 64 * 48 * 3);
-    /* the sample's time, duration and flags (review: they were 0) */
-    CHECK(alloc.last_time == t && alloc.last_dur == d && alloc.last_flags == f && t == base && d == 1000000);
+    /* Win11 IWMSyncReader2 passes 0 for reserved flags/time/duration; default VideoSampleDurations=0 yields 10000 */
+    CHECK(alloc.last_time == 0 && alloc.last_dur == 0 && alloc.last_flags == 0 && t == base && d == 10000);
     CHECK(s->lpVtbl == &app_buffer_vtbl);
     INSSBuffer_GetBufferAndLength(s, &data, &len);
     CHECK(len == 64 * 48 * 3 && near_rgb(data + 45 * 64 * 3, 255, 0, 0));
@@ -876,17 +876,28 @@ static void test_allocator(IWMSyncReader *r)
         video_mt(&m, &v, &MEDIASUBTYPE_RGB24_, 24, BI_RGB, 64, 48);
         CHECK_HR(set_type(r, 1, &m), S_OK);
     }
-    /* compressed samples through the stream allocator */
-    CHECK_HR(IWMSyncReader2_SetAllocateForStream(r2, 2, &alloc.iface), S_OK);
-    CHECK_HR(IWMSyncReader2_SetReadStreamSamples(r2, 2, TRUE), S_OK);
-    CHECK_HR(IWMSyncReader2_GetNextSample(r2, 2, &s, &t, &d, &f, NULL, &sn), S_OK);
-    CHECK(alloc.stream_calls == 1 && s->lpVtbl == &app_buffer_vtbl);
-    INSSBuffer_Release(s);
-    IWMSyncReader2_SetReadStreamSamples(r2, 2, FALSE);
-    CHECK_HR(IWMSyncReader2_SetAllocateForOutput(r2, 1, NULL), S_OK);
-    CHECK_HR(IWMSyncReader2_SetAllocateForStream(r2, 2, NULL), S_OK);
-    CHECK(alloc.refs == 1);
+    /* compressed samples through the stream allocator (open a fresh reader because allocators lock after first read on Win11) */
+    CHECK_HR(IWMSyncReader2_SetAllocateForOutput(r2, 1, NULL), NS_E_INVALID_REQUEST);
+    CHECK_HR(IWMSyncReader2_SetAllocateForStream(r2, 2, &alloc.iface), NS_E_INVALID_REQUEST);
     IWMSyncReader2_Release(r2);
+    {
+        IWMSyncReader *r_cmp = NULL;
+        IWMSyncReader2 *r2_cmp = NULL;
+        CHECK_HR(pWMCreateSyncReader(NULL, 0, &r_cmp), S_OK);
+        CHECK_HR(IWMSyncReader_QueryInterface(r_cmp, &IID_IWMSyncReader2, (void **)&r2_cmp), S_OK);
+        CHECK_HR(IWMSyncReader2_Open(r2_cmp, clip), S_OK);
+        CHECK_HR(IWMSyncReader2_SetAllocateForStream(r2_cmp, 2, &alloc.iface), S_OK);
+        CHECK_HR(IWMSyncReader2_SetReadStreamSamples(r2_cmp, 2, TRUE), S_OK);
+        CHECK_HR(IWMSyncReader2_GetNextSample(r2_cmp, 2, &s, &t, &d, &f, NULL, &sn), S_OK);
+        CHECK(alloc.stream_calls == 1 && s->lpVtbl == &app_buffer_vtbl);
+        INSSBuffer_Release(s);
+        CHECK_HR(IWMSyncReader2_SetAllocateForStream(r2_cmp, 2, NULL), NS_E_INVALID_REQUEST);
+        IWMSyncReader2_Release(r2_cmp);
+        IWMSyncReader_Release(r_cmp);
+    }
+    CHECK_HR(IWMSyncReader_Close(r), S_OK);
+    CHECK(alloc.refs == 1);
+    CHECK_HR(IWMSyncReader_Open(r, clip), S_OK);
 }
 
 static void test_sync(void)
@@ -912,6 +923,9 @@ static void test_sync(void)
     test_video_frames(r);
     test_seek_and_order(r);
     test_selection_compressed(r);
+    /* Win11 IWMSyncReader2 locks allocators after the first read; reopen cleanly for allocator tests */
+    CHECK_HR(IWMSyncReader_Close(r), S_OK);
+    CHECK_HR(IWMSyncReader_Open(r, clip), S_OK);
     test_allocator(r);
     CHECK_HR(IWMSyncReader_Close(r), S_OK);
     CHECK_HR(IWMSyncReader_Close(r), NS_E_INVALID_REQUEST);
@@ -1203,7 +1217,7 @@ static void test_async(void)
      * without losing a sample (review: the clock counted from the last seek, so the first sample waited
      * about 1 s, and the sample already read was dropped) */
     {
-        QWORD end[2], pos;
+        QWORD end[2], last_vid, pos;
         int before[2];
         cb_reset();
         CHECK_HR(IWMReader_Start(r, 0, 0, 1.0f, NULL), S_OK);
@@ -1212,7 +1226,8 @@ static void test_async(void)
         CHECK_HR(IWMReader_Stop(r), S_OK);
         CHECK(wait_status(WMT_STOPPED, 1, 3000));
         EnterCriticalSection(&cb.cs);
-        end[0] = cb.end_time[0]; end[1] = cb.end_time[1]; before[0] = cb.samples[0]; before[1] = cb.samples[1];
+        end[0] = cb.end_time[0]; end[1] = cb.end_time[1]; last_vid = cb.last_time[1];
+        before[0] = cb.samples[0]; before[1] = cb.samples[1];
         LeaveCriticalSection(&cb.cs);
         CHECK(end[1] > base + 5000000 && end[1] < base + 15000000);
         cb_reset();
@@ -1223,7 +1238,8 @@ static void test_async(void)
         printf("async resume: first sample %.3f s after Start, at %.3f s (stopped at %.3f s)\n", cb.first_sample - t0,
                (double)pos / 1e7, (double)min(end[0], end[1]) / 1e7);
         CHECK(cb.first_sample - t0 < 0.25);
-        CHECK(cb.first_time[1] == end[1] && cb.first_time[0] + 10000 >= end[0] && cb.first_time[0] <= end[0] + 10000);
+        /* Win11 VideoSampleDurations=0 defaults video dur to 10000 (1 ms), so next 10 fps frame is last_vid + 1000000 */
+        CHECK(cb.first_time[1] == last_vid + 1000000 && cb.first_time[0] + 10000 >= end[0] && cb.first_time[0] <= end[0] + 10000);
         CHECK(before[1] + cb.samples[1] >= 19 && before[1] + cb.samples[1] <= 21 && cb.order_ok);
         CHECK(cb.eof_at - t0 >= 0.6 && cb.eof_at - t0 < 2.0);   /* the rest of the 2 s clip, paced */
         CHECK_HR(IWMReader_Stop(r), S_OK);
@@ -1317,7 +1333,7 @@ static void test_async(void)
         CHECK(cb.order_ok && cb.samples[1] >= 17 && cb.samples[0] == 0);
         CHECK_HR(IWMReader_Stop(r), S_OK);
         CHECK(wait_status(WMT_STOPPED, 1, 3000));
-        CHECK_HR(IWMReader_GetOutputFormat(r, 1, 6, &props), S_OK);   /* RGB24 again */
+        CHECK_HR(IWMReader_GetOutputFormat(r, 1, 5, &props), S_OK);   /* RGB24 again */
         CHECK_HR(IWMReader_SetOutputProps(r, 1, props), S_OK);
         IWMOutputMediaProps_Release(props);
         sel[0] = WMT_ON;
