@@ -389,7 +389,7 @@ bool save_database_to_disk(DatabaseData &db)
             }
         }
     }
-    FILE *f = fopen(db.unix_path.c_str(), "wb");
+    FILE *f = fopen(db.unix_path.c_str(), "wbe");
     if (!f) return false;
     bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
     fclose(f);
@@ -399,7 +399,7 @@ bool save_database_to_disk(DatabaseData &db)
 
 LONG load_database_from_disk(const std::string &unix_path, DatabaseData &db)
 {
-    FILE *f = fopen(unix_path.c_str(), "rb");
+    FILE *f = fopen(unix_path.c_str(), "rbe");
     if (!f) return JET_errFileNotFound;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);

@@ -1682,8 +1682,9 @@ static void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
 }
 static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
 {
-    if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
+    if (!h || !tt_mem_readable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
     if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
+    if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
     if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
         return SEC_E_INVALID_TOKEN;
     SECURITY_STATUS st = encrypt(h, qop, d, seq);
@@ -1692,12 +1693,13 @@ static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBuff
 }
 static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
 {
+    if (!h || !tt_mem_readable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
+    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
     if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
     if (qop) {
         if (!tt_mem_writable(qop, sizeof *qop)) return SEC_E_INVALID_PARAMETER;
         *qop = 0;
     }
-    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
     if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
         return SEC_E_INVALID_TOKEN;
     if (tt_debug > 1) trace_bufs("DecryptMessage in", d, 0);

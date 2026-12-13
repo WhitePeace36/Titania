@@ -797,7 +797,10 @@ static void full_path(const char *in, char *out, size_t n)
  * by character */
 static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *file)
 {
-    if (!in || !*in) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
+    if (!in) return 0;
+    size_t in_len = 0;
+    if (!tt_safe_cstrnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     tt::AU u(in, tt_file_cp());
     WCHAR *fpw = NULL, *w = tt_u2w(u, -1), *f = w ? full_path_w(w, &fpw) : NULL;
     free(w);
@@ -817,7 +820,10 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
 /* RtlGetFullPathName_U in characters */
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
 {
-    if (!in || !*in) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
+    if (!in) return 0;
+    size_t in_len = 0;
+    if (!tt_safe_cwcsnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     ULONG bytes = n > 0x7FFFFFFE ? 0xFFFFFFFC : n * 2;
     DWORD r = tt_rtl_full_path(in, bytes, buf, file, NULL) / 2;
     if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }

@@ -318,7 +318,7 @@ void init_power_state_locked()
 
 long read_sysfs_long(const std::string &p)
 {
-    FILE *f = fopen(p.c_str(), "r");
+    FILE *f = fopen(p.c_str(), "re");
     if (!f) return -1;
     long v = -1;
     if (fscanf(f, "%ld", &v) != 1) v = -1;
@@ -334,12 +334,12 @@ bool on_battery_machine()
     while (dirent *e = readdir(d)) {
         std::string base = std::string("/sys/class/power_supply/") + e->d_name;
         char b[32] = "";
-        if (FILE *f = fopen((base + "/scope").c_str(), "r")) {      /* "Device": a peripheral's battery, not the machine's */
+        if (FILE *f = fopen((base + "/scope").c_str(), "re")) {      /* "Device": a peripheral's battery, not the machine's */
             bool dev = fgets(b, sizeof b, f) && !strncmp(b, "Device", 6);
             fclose(f);
             if (dev) continue;
         }
-        FILE *f = fopen((base + "/type").c_str(), "r");
+        FILE *f = fopen((base + "/type").c_str(), "re");
         if (!f) continue;
         if (fgets(b, sizeof b, f) && !strncmp(b, "Battery", 7)) bat = true;
         fclose(f);

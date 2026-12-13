@@ -2032,7 +2032,7 @@ static void test_helpers(const char *dir)
     CHECK(prot);
     SetLastError(0xdeadbeef);
     CHECK(!prot(NULL, L"C:\\windows\\system32\\d3dx9_43.dll") && GetLastError() == ERROR_FILE_NOT_FOUND);
-    CHECK(!prot(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!prot(NULL, NULL) && GetLastError() == ERROR_BAD_ARGUMENTS);
 
     /* ---- regsvr32.exe ---- */
     RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSetupapiTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);

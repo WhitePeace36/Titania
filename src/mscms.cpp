@@ -339,7 +339,7 @@ std::string basename_win(const std::string &s)
 
 bool read_file_raw(const char *path, std::vector<BYTE> &out)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen(path, "rbe");
     if (!f) return false;
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
@@ -355,7 +355,7 @@ bool read_file_raw(const char *path, std::vector<BYTE> &out)
 
 bool write_file_raw(const char *path, const std::vector<BYTE> &data)
 {
-    FILE *f = fopen(path, "wb");
+    FILE *f = fopen(path, "wbe");
     if (!f) return false;
     bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
     fclose(f);

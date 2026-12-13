@@ -520,7 +520,7 @@ static std::string file_url_path(std::string u)
  * device behind a mapped drive would block or never end. */
 static FILE *open_regular(const char *path)
 {
-    FILE *f = path ? fopen(path, "rb") : NULL;
+    FILE *f = path ? fopen(path, "rbe") : NULL;
     struct stat st;
     if (f && (fstat(fileno(f), &st) || !S_ISREG(st.st_mode))) { fclose(f); f = NULL; }
     return f;
@@ -4995,7 +4995,7 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
             if (!save_bytes(&crlf)) return E_OUTOFMEMORY;
         }
         char *u = tt_win_to_unix(utf8(dst.bstrVal).c_str());
-        FILE *f = u ? fopen(u, "wb") : NULL;
+        FILE *f = u ? fopen(u, "wbe") : NULL;
         free(u);
         if (!f) return E_ACCESSDENIED_;
         bool ok = fwrite(crlf.data(), 1, crlf.size(), f) == crlf.size();
