@@ -2739,7 +2739,6 @@ void raise_rpc(DWORD st)
 thread_local LONG t_cancel_count = 0;
 thread_local GUID t_logical_tid = {};
 thread_local bool t_logical_tid_set = false;
-thread_local tt::IUnknown *t_ole_state = nullptr;
 thread_local DWORD t_wow_param1 = 0, t_wow_param2 = 0;
 
 pthread_mutex_t g_com_ext_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2878,17 +2877,17 @@ static WINAPI HRESULT tt_CoCopyProxy(tt::IUnknown *proxy, tt::IUnknown **out)
 static WINAPI HRESULT tt_CoCreateInstanceFromApp(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, void *reserved, DWORD count, MULTI_QI_ *results)
 {
     if (reserved != nullptr || !clsid || !count || !results || count > SIZE_MAX / sizeof(MULTI_QI_) ||
-        !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(results, (size_t)count * sizeof(MULTI_QI_))) {
+        !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(results, (size_t)count * sizeof(MULTI_QI_)) ||
+        (ctx & ~0x87FFFFFFu) != 0) {
         tt_set_last_error(0);
         return E_INVALIDARG;
     }
+    for (DWORD i = 0; i < count; i++) {
+        if (!results[i].pIID) { tt_set_last_error(0); return E_INVALIDARG; }
+    }
     if (tt_com_apartment() < 0) {
         tt_set_last_error(0);
-        /* Win11 26100 validates ctx/outer/results before CO_E_NOTINITIALIZED */
-        if (outer != nullptr || (ctx & ~0x87FFFFFFu) != 0) return E_INVALIDARG;
-        for (DWORD i = 0; i < count; i++) {
-            if (!results[i].pIID) return E_INVALIDARG;
-        }
+        if (outer != nullptr) return E_INVALIDARG;
         return (HRESULT)0x800401F0;
     }
     return api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, MULTI_QI_ *)>("ole32", "CoCreateInstanceEx")(
@@ -3302,22 +3301,11 @@ static WINAPI DWORD tt_OleBuildVersion(void) { return (23u << 16) | 824u; }
 static WINAPI HRESULT tt_CoGetState(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
-    *out = t_ole_state;
-    if (t_ole_state) { t_ole_state->AddRef(); return S_OK; }
+    *out = nullptr;
     return S_FALSE;
 }
-static WINAPI BOOL tt_IsValidInterface(tt::IUnknown *u);
-static WINAPI HRESULT tt_CoSetState(tt::IUnknown *u)
-{
-    if (tt_com_apartment() < 0) return S_OK;
-    if (u) {
-        if (!tt_IsValidInterface(u)) return S_OK;
-        u->AddRef();
-    }
-    if (t_ole_state) t_ole_state->Release();
-    t_ole_state = u;
-    return S_OK;
-}
+/* Win11 26100 CoSetState is a no-op returning S_OK without AddRef/Release. */
+static WINAPI HRESULT tt_CoSetState(tt::IUnknown *) { return S_OK; }
 static WINAPI HRESULT tt_DestroyRunningObjectTable(void)
 {
     /* Process ROT stays valid until process teardown; enumerate & report clean status */

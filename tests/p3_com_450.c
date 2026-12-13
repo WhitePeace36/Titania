@@ -558,10 +558,9 @@ static void test_ole32(HMODULE ole)
         typedef BOOL (WINAPI *ihc_t)(IUnknown *);
         ihc_t pIHC = (ihc_t)GetProcAddress(ole, "CoIsHandlerConnected");
         CHECK(pIHC && pIHC((IUnknown *)(uintptr_t)0x1234) == FALSE, "CoIsHandlerConnected(badptr) failed");
-        CHECK(pSetSt((IUnknown *)&du) == S_OK, "CoSetState failed");
-        IUnknown *st = NULL;
-        CHECK(pGetSt(&st) == S_OK && st == (IUnknown *)&du, "CoGetState failed");
-        if (st) st->lpVtbl->Release(st);
+        CHECK(pSetSt((IUnknown *)&du) == S_OK && du.refs == 1, "CoSetState no-op failed");
+        IUnknown *st = (IUnknown *)(uintptr_t)0x1;
+        CHECK(pGetSt(&st) == S_FALSE && st == NULL, "CoGetState failed");
         CHECK(pSetSt(NULL) == S_OK, "CoSetState(NULL) failed");
         CHECK(pValid((IUnknown *)&du) == TRUE, "IsValidInterface(valid) failed");
         CHECK(pValid(NULL) == FALSE, "IsValidInterface(NULL) failed");

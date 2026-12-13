@@ -379,7 +379,7 @@ static int win_to_prot(DWORD p)
     case 0x01: return PROT_NONE;
     case 0x02: return PROT_READ;
     case 0x04: case 0x08: return PROT_READ | PROT_WRITE;
-    case 0x10: return PROT_EXEC;
+    case 0x10: return PROT_READ | PROT_EXEC;   /* x86/x64 PAGE_EXECUTE is readable on Windows; Linux PKU makes bare PROT_EXEC unreadable */
     case 0x20: return PROT_READ | PROT_EXEC;
     case 0x40: case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC;
     default: return PROT_READ | PROT_WRITE;
@@ -2528,7 +2528,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
      * it, an invalid or guard-page pointer was a fatal fault in the runtime; Windows: ERROR_NOACCESS).
      * Internal callers (probe_user == false) pass host-stack &old, which on i386 non-LAA may sit above user_max. */
     NTSTATUS old_st = 0;
-    if (probe_user && old && !tt_probe_write_range(old, sizeof *old, &old_st)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION (a guard page too) */
+    if (probe_user && old && !tt_probe_write_range(old, sizeof *old, &old_st)) return old_st;   /* STATUS_ACCESS_VIOLATION or STATUS_GUARD_PAGE_VIOLATION */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     mem_lock_enter();
@@ -2706,6 +2706,7 @@ DWORD tt_protect_nt_to_win(NTSTATUS st)
 {
     switch ((uint32_t)st) {
     case 0: return 0;
+    case 0x80000001u: return 0x80000001u;               /* STATUS_GUARD_PAGE_VIOLATION */
     case 0xC0000005u: return 998;                       /* ERROR_NOACCESS */
     case 0xC0000018u: case 0xC000002Du: return 487;     /* ERROR_INVALID_ADDRESS */
     case 0xC0000045u: case 0xC000004Eu: case 0xC000000Du: return ERROR_INVALID_PARAMETER;
@@ -2731,7 +2732,8 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
     if (!pid) return tt_VirtualProtect(a, s, pr, o);
     NTSTATUS pst = 0;
-    if (!o || !tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (!tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     uint64_t old = 0;
     if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
     DWORD old32 = (DWORD)old;

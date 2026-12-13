@@ -2068,6 +2068,7 @@ run "wave_895 (Wave 895: O(1) HeapWalk/RtlWalkHeap across 500+ LFH slabs & multi
 run "wave_890 (Wave 890: user32 Wine conformance burn-down + Matrix OK->EXC zero-kill)" "WAVE_890 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_890.exe
 run "wave_894 (Wave 894: on-disk driver/kernel/service stubs synced with SCM, SystemModuleInformation, WMI & DxDiag + tt_builtin_own_file .sys fix)" "WAVE_894 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_894.exe
 run "wave_897 (Wave 897: O(N^2)/O(N^3) anti-cheat & runtime iterator freeze killers)" "WAVE_897 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_897.exe
+run "wave_889 (Wave 889: Win11 26100 Oracle Pass 28 parity across vm/rtl/kernelbase/ole32/codepage/wininet/wintrust)" "WAVE_889 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_889.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

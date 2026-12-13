@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "codepage.h"
 #include "fingerprint.h"
+#include "module_lookup.h"
 #include "timezones.h"
 #include "user.h"
 
@@ -1166,6 +1167,12 @@ static WINAPI BOOL enum_type_stop_a(HMODULE, LPSTR, LONG_PTR) { return FALSE; }
 static WINAPI BOOL enum_name_stop_w(HMODULE, LPCWSTR, LPWSTR, LONG_PTR) { return FALSE; }
 static WINAPI BOOL enum_name_stop_a(HMODULE, LPCSTR, LPSTR, LONG_PTR) { return FALSE; }
 
+static bool is_builtin_mod(HMODULE h)
+{
+    if (!h || ((uintptr_t)h & 3u)) return false;
+    return tt::with_module_by_addr(h, [](tt_module *m) { return m && m->builtin; });
+}
+
 static WINAPI BOOL tt_EnumResourceTypesExW(HMODULE h, ENUMRESTYPEPROCW_ fn, LONG_PTR lp, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu /* RESOURCE_ENUM_LN | MUI | VALIDATE */) {
@@ -1177,9 +1184,11 @@ static WINAPI BOOL tt_EnumResourceTypesExW(HMODULE h, ENUMRESTYPEPROCW_ fn, LONG
     auto pERT = k32_fn<BOOL (WINAPI *)(HMODULE, ENUMRESTYPEPROCW_, LONG_PTR)>(&s_ert, "EnumResourceTypesW");
     if (!pERT) return FALSE;
     if (!fn) {
-        if (!pERT(h, enum_type_stop_w, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */)
+        if (!pERT(h, enum_type_stop_w, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */) {
+            if (is_builtin_mod(h)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
             return map_enum_res_err(FALSE);
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        }
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     if (!lang) return map_enum_res_err(pERT(h, fn, lp));
@@ -1250,9 +1259,11 @@ static WINAPI BOOL tt_EnumResourceTypesExA(HMODULE h, ENUMRESTYPEPROCA_ fn, LONG
     auto pERT = k32_fn<BOOL (WINAPI *)(HMODULE, ENUMRESTYPEPROCA_, LONG_PTR)>(&s_ert, "EnumResourceTypesA");
     if (!pERT) return FALSE;
     if (!fn) {
-        if (!pERT(h, enum_type_stop_a, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */)
+        if (!pERT(h, enum_type_stop_a, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */) {
+            if (is_builtin_mod(h)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
             return map_enum_res_err(FALSE);
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        }
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     if (!lang) return map_enum_res_err(pERT(h, fn, lp));
@@ -1268,9 +1279,14 @@ static WINAPI BOOL tt_EnumResourceNamesExW(HMODULE h, LPCWSTR type, ENUMRESNAMEP
     auto pERN = k32_fn<BOOL (WINAPI *)(HMODULE, LPCWSTR, ENUMRESNAMEPROCW_, LONG_PTR)>(&s_ern, "EnumResourceNamesW");
     if (!pERN) return FALSE;
     if (!fn) {
-        if (!pERN(h, type, enum_name_stop_w, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */)
+        if (!pERN(h, type, enum_name_stop_w, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */) {
+            if (is_builtin_mod(h) && (uintptr_t)type == 16u /* RT_VERSION */) {
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+                return FALSE;
+            }
             return map_enum_res_err(FALSE);
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        }
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     if (!lang) return map_enum_res_err(pERN(h, type, fn, lp));
@@ -1286,9 +1302,14 @@ static WINAPI BOOL tt_EnumResourceNamesExA(HMODULE h, LPCSTR type, ENUMRESNAMEPR
     auto pERN = k32_fn<BOOL (WINAPI *)(HMODULE, LPCSTR, ENUMRESNAMEPROCA_, LONG_PTR)>(&s_ern, "EnumResourceNamesA");
     if (!pERN) return FALSE;
     if (!fn) {
-        if (!pERN(h, type, enum_name_stop_a, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */)
+        if (!pERN(h, type, enum_name_stop_a, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */) {
+            if (is_builtin_mod(h) && (uintptr_t)type == 16u /* RT_VERSION */) {
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+                return FALSE;
+            }
             return map_enum_res_err(FALSE);
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        }
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     if (!lang) return map_enum_res_err(pERN(h, type, fn, lp));

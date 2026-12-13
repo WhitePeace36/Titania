@@ -550,8 +550,11 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULON
 {
     (void)path; (void)chars;
     /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT (0x1) and _PIN (0x2) are mutually exclusive;
-     * flags == 0 MUST atomically increment refcount (paired with LdrUnloadDll). */
-    if ((flags & ~0x3u) || flags == 0x3u || !name || !out) return ST_INVALID_PARAMETER;
+     * flags == 0 MUST atomically increment refcount (paired with LdrUnloadDll).
+     * DllHandle (out) is optional on Win11 26100 (e.g. existence check / PIN without handle out). */
+    if ((flags & ~0x3u) || flags == 0x3u || !name) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (out && !tt_probe_write_range(out, sizeof *out, &pst)) return pst;
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
     std::u16string n = from_us(name);
@@ -561,7 +564,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULON
     BOOL ok = k32<BOOL (WINAPI *)(DWORD, const WCHAR *, HMODULE *)>("GetModuleHandleExW")(gmh_flags, (const WCHAR *)n.c_str(), &h);
     tt_set_last_error(saved);
     ldr_set_lsv(saved_lsv);
-    *out = ok ? h : nullptr;
+    if (out) *out = ok ? h : nullptr;
     return ok ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
 DWORD tt_loader_init_status(void);   /* loader_api.cpp */

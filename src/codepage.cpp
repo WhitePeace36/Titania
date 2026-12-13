@@ -783,7 +783,8 @@ static WINAPI BOOL tt_GetCPInfoExW(UINT cp, DWORD flags, CPINFOEXW_ *out)
 {
     CPINFOEXW_ ci;
     if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    /* Win11 26100 ignores dwFlags on UTF-8 / UTF-7 fast path (GetCPInfoExW(CP_UTF8, 1, &ci) -> TRUE). */
+    if (flags && ci.CodePage != 65001 && ci.CodePage != 65000) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     *out = ci;
     return TRUE;
 }
@@ -791,7 +792,7 @@ static WINAPI BOOL tt_GetCPInfoExA(UINT cp, DWORD flags, CPINFOEXA_ *out)
 {
     CPINFOEXW_ ci;
     if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (flags && ci.CodePage != 65001 && ci.CodePage != 65000) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     memcpy(out, &ci, offsetof(CPINFOEXA_, CodePageName));
     for (int i = 0; i < 260; i++) out->CodePageName[i] = (char)ci.CodePageName[i];   /* the names are ASCII */
     return TRUE;

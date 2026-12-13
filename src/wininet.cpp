@@ -2067,7 +2067,7 @@ static int scheme_id(const std::string &s, bool winhttp)
 }
 template <class C> static int url_cmp_ascii(const C *a, const char *b) { for (; *b; a++, b++) if ((unsigned)*a != (unsigned char)*b) return 1; return 0; }
 /* shared with winhttp.cpp: 0 ok, else a Windows error */
-template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp)
+template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp, DWORD *soft_gle)
 {
     if (!url || !uc || ((winhttp || sizeof(C) == 1) && uc->dwStructSize != sizeof *uc)) return ERROR_INVALID_PARAMETER;
     if (!n) n = (DWORD)clen(url);
@@ -2110,19 +2110,50 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
             ptr = (C *)(url + c[0]); len = (DWORD)k; return;
         }
         std::vector<C> v(url + c[0], url + c[1]);
+        bool utf8_fail = false;
         if (decode && may_decode) {
             std::vector<C> d;
+            bool pct_nonascii = false;
             for (size_t i = 0; i < v.size(); i++) {
                 if (v[i] == '%' && i + 2 < v.size() && (unsigned)v[i + 1] < 128u && (unsigned)v[i + 2] < 128u &&
                     isxdigit((int)(unsigned)v[i + 1]) && isxdigit((int)(unsigned)v[i + 2])) {
-                    char hx[3] = { (char)v[i + 1], (char)v[i + 2], 0 }; d.push_back((C)strtol(hx, nullptr, 16)); i += 2;
+                    char hx[3] = { (char)v[i + 1], (char)v[i + 2], 0 };
+                    unsigned b = (unsigned)strtol(hx, nullptr, 16);
+                    if (b >= 0x80u) pct_nonascii = true;
+                    d.push_back((C)b);
+                    i += 2;
                 } else d.push_back(v[i]);
+            }
+            if constexpr (sizeof(C) == 2) {
+                if (!winhttp && (flags & 0x10000000u /* ICU_DECODE */) && pct_nonascii) {
+                    /* Win11 wininet!InternetCrackUrlW converts percent-decoded bytes via MB2WC(CP_UTF8, MB_ERR_INVALID_CHARS);
+                     * on invalid UTF-8 it keeps raw decoded bytes in buffer, preserves pre-decode dw*Length, and sets GLE=0x459. */
+                    bool all_bytes = true;
+                    std::string raw;
+                    raw.reserve(d.size());
+                    for (C ch : d) { if ((uint16_t)ch > 0xFFu) { all_bytes = false; break; } raw.push_back((char)(uint8_t)ch); }
+                    if (all_bytes) {
+                        auto mb2wc = (int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int))
+                            tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+                        if (mb2wc) {
+                            int wn = mb2wc(65001 /* CP_UTF8 */, 8 /* MB_ERR_INVALID_CHARS */, raw.data(), (int)raw.size(), nullptr, 0);
+                            if (wn > 0) {
+                                std::vector<C> w((size_t)wn);
+                                mb2wc(65001, 8, raw.data(), (int)raw.size(), (WCHAR *)w.data(), wn);
+                                d.swap(w);
+                            } else {
+                                utf8_fail = true;
+                                if (soft_gle) *soft_gle = 1113u; /* ERROR_NO_UNICODE_TRANSLATION */
+                            }
+                        }
+                    }
+                }
             }
             v.swap(d);
         }
         if (len < v.size() + 1) { len = (DWORD)v.size() + 1; shortbuf = true; return; }
         for (size_t i = 0; i < v.size(); i++) ptr[i] = v[i];
-        ptr[v.size()] = 0; len = (DWORD)v.size();
+        ptr[v.size()] = 0; len = utf8_fail ? (DWORD)k : (DWORD)v.size();
     };
     put(uc->lpszScheme, uc->dwSchemeLength, p.scheme, false);
     /* WinINet "file://C:/x" and "file:///C:/x": no host; the path is all after "file://" (pointers), as a DOS path
@@ -2165,14 +2196,19 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
     if (shortbuf) return ERROR_INSUFFICIENT_BUFFER;
     return 0;
 }
+template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp)
+{
+    return crack_url_impl(url, n, flags, uc, winhttp, nullptr);
+}
 template DWORD tt_crack_url<WCHAR>(const WCHAR *, DWORD, DWORD, tt_url_components<WCHAR> *, bool);
 template DWORD tt_crack_url<char>(const char *, DWORD, DWORD, tt_url_components<char> *, bool);
 static WINAPI BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, url_components<WCHAR> *uc)
 {
     if (flags & ~0x90000000u /* ICU_DECODE | ICU_ESCAPE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD e = tt_crack_url(url, n, flags, uc, false);
+    DWORD soft_gle = 0;
+    DWORD e = crack_url_impl(url, n, flags, uc, false, &soft_gle);
     if (e) { tt_set_last_error(e); return FALSE; }
-    tt_set_last_error(0);
+    tt_set_last_error(soft_gle);
     return TRUE;
 }
 static WINAPI BOOL tt_InternetCrackUrlA(const char *url, DWORD n, DWORD flags, url_components<char> *uc)

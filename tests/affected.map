@@ -1350,3 +1350,14 @@ src/crypt32.cpp           ^(crypt32|wave_897)\b
 src/msi_product.cpp       ^(msi|wave_897)\b
 src/registry.cpp          ^(registry|msi|wave_897)\b
 src/hbroker.cpp           ^(process|xproc_vm_mapped_name_511|wave_897)\b
+
+src/kernelbase_p3_ext.cpp ^(kernelbase_nls_549|oleaut32|wave_887|wave_889)\b
+src/gdi.cpp               ^(gdi|oleaut32|wave_887)\b
+
+tests/wave_889.c          ^wave_889\b
+src/kernel32_vm.cpp       ^(vm|wave_880a|wave_880b|wave_889)\b
+src/rtl.cpp               ^(rtl|sibling_sweep_455|wave_889)\b
+src/ole32_ext.cpp         ^(p3_com_450|wave_875|wave_889)\b
+src/codepage.cpp          ^(codepage|rtl|wave_875|wave_889)\b
+src/wininet.cpp           ^(wininet|wave_884|wave_889)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_889)\b

@@ -3053,7 +3053,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
     if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    if (cbSIPIndirectData > 0 && (!pbSIPIndirectData || !tt_mem_readable(pbSIPIndirectData, cbSIPIndirectData))) {
+    if (cbSIPIndirectData > 0 && (!pbSIPIndirectData || !tt_mem_readable(pbSIPIndirectData, 1))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
 
@@ -3068,12 +3068,18 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
     m->enc_memberinfo = encode_cat_memberinfo(m->pub.gSubjectType, m->pub.dwCertVersion);
 
     if (pbSIPIndirectData && cbSIPIndirectData > 0) {
-        /* Accept either DER-encoded SpcIndirectDataContent or a SIP_INDIRECT_DATA struct */
+        /* Accept either DER-encoded SpcIndirectDataContent or a SIP_INDIRECT_DATA struct;
+         * only probe the bytes actually read (Win11 allows oversized cbSIPIndirectData when
+         * pbSIPIndirectData points to a SIP_INDIRECT_DATA struct). */
         auto oid_data = std::make_unique<OwnedIndirectData>();
-        if (pbSIPIndirectData[0] == 0x30 && decode_spc_indirect(pbSIPIndirectData, cbSIPIndirectData, *oid_data)) {
+        if (pbSIPIndirectData[0] == 0x30 && tt_mem_readable(pbSIPIndirectData, cbSIPIndirectData) &&
+            decode_spc_indirect(pbSIPIndirectData, cbSIPIndirectData, *oid_data)) {
             m->enc_indirect.assign(pbSIPIndirectData, pbSIPIndirectData + cbSIPIndirectData);
             m->indirect = std::move(oid_data);
         } else if (cbSIPIndirectData >= sizeof(SIP_INDIRECT_DATA_)) {
+            if (!tt_mem_readable(pbSIPIndirectData, sizeof(SIP_INDIRECT_DATA_))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+            }
             SIP_INDIRECT_DATA_ tmp{};
             memcpy(&tmp, pbSIPIndirectData, sizeof tmp);
             size_t olen = 0;

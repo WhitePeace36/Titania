@@ -378,7 +378,7 @@ static void test_kernel32_kernelbase(void *unmapped)
         CHK(!pCSEx || pCSEx(L"", 0, L"abc", -3, L"abc", -7, NULL, NULL, 0) == CSTR_EQUAL, "CompareStringEx neg lengths");
     }
 
-    /* R2: EnumResourceTypesExW with NULL callback on a resource-bearing module -> ERROR_INVALID_PARAMETER */
+    /* R2: EnumResourceTypesExW with NULL callback on a resource-bearing module -> ERROR_NOACCESS (Win11 26100) */
     {
         typedef BOOL (WINAPI *fn_ERTExW)(HMODULE, void *, LONG_PTR, DWORD, WORD);
         fn_ERTExW pERT = (fn_ERTExW)GetProcAddress(kb, "EnumResourceTypesExW");
@@ -387,7 +387,7 @@ static void test_kernel32_kernelbase(void *unmapped)
             SetLastError(0);
             BOOL ok = pERT(sh, NULL, 0, 1u, 0);
             DWORD gle = GetLastError();
-            CHK(!ok && (gle == ERROR_INVALID_PARAMETER || gle == ERROR_RESOURCE_DATA_NOT_FOUND || gle == ERROR_RESOURCE_TYPE_NOT_FOUND),
+            CHK(!ok && gle == ERROR_NOACCESS,
                 "EnumResourceTypesExW(shell32,NULL) gle=%lu", (unsigned long)gle);
         }
     }

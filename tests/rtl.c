@@ -3386,7 +3386,7 @@ int main(int argc, char **argv)
         SetLastError(0);
         CHECK(!pGetCPInfoExW(12345, 0, &ci) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0);
-        CHECK(!pGetCPInfoExW(65001, 1, &ci) && GetLastError() == ERROR_INVALID_FLAGS);             /* Win11 26100: reserved flags -> ERROR_INVALID_FLAGS */
+        CHECK(pGetCPInfoExW(65001, 1, &ci) && ci.CodePage == 65001);                               /* Win11 26100: UTF-8 ignores dwFlags */
         CHECK(pGetCPInfoExW(65001, 0, &ci) && ci.CodePage == 65001 && ci.MaxCharSize == 4 && !wcscmp(ci.CodePageName, L"65001 (UTF-8)"));
         CHECK(pGetCPInfoExA(1252, 0, &ca) && ca.CodePage == 1252 && ca.MaxCharSize == 1 && ca.DefaultChar[0] == '?');
         CHECK(pGetCPInfoExA(CP_ACP, 0, &ca) && ca.CodePage == GetACP());
