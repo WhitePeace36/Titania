@@ -30,7 +30,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -1889,7 +1888,7 @@ static CDECL DWORD tt_ICCompress(HANDLE hic, DWORD dwFlags, BITMAPINFOHEADER_ *l
 /* ================================================================== DrawDib state & table */
 
 struct DrawDibState {
-    std::recursive_mutex op_mtx;
+    pthread_mutex_t      op_mtx;
     HANDLE               h = nullptr;
     bool                 closing = false;
     int                  inflight = 0;
@@ -1909,6 +1908,18 @@ struct DrawDibState {
     HANDLE               hpal = nullptr;
     bool                 own_pal = false;
     DRAWDIBTIME_         timing{};
+
+    DrawDibState()
+    {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&op_mtx, &a);
+        pthread_mutexattr_destroy(&a);
+    }
+    ~DrawDibState() { pthread_mutex_destroy(&op_mtx); }
+    DrawDibState(const DrawDibState &) = delete;
+    DrawDibState &operator=(const DrawDibState &) = delete;
 };
 
 static pthread_mutex_t g_dd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3000,7 +3011,7 @@ static WINAPI BOOL tt_DrawDibEnd(HANDLE hdd)
     bool old_hic_begun = false;
     HANDLE old_pal = nullptr;
     {
-        std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+        tt::ScopedLock op(ref.ptr->op_mtx);
         DrawDibState *dd = ref.ptr;
         old_hic = dd->hic; old_hic_begun = dd->hic_begun;
         dd->hic = nullptr; dd->hic_begun = false;
@@ -3101,7 +3112,7 @@ static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BI
     HANDLE old_pal = nullptr;
     BOOL ok = FALSE;
     {
-        std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+        tt::ScopedLock op(ref.ptr->op_mtx);
         ok = drawdib_begin_locked(ref.ptr, hdc, dxDst, dyDst, lpbi, dxSrc, dySrc, wFlags,
                                   &old_hic, &old_hic_begun, &old_pal);
     }
@@ -3136,7 +3147,7 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
     BOOL result = FALSE;
 
     {
-        std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+        tt::ScopedLock op(ref.ptr->op_mtx);
         DrawDibState *dd = ref.ptr;
 
         auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
@@ -3304,7 +3315,7 @@ static WINAPI void *tt_DrawDibGetBuffer(HANDLE hdd, BITMAPINFOHEADER_ *lpbi, DWO
     (void)dwFlags;
     DdRef ref(hdd);
     if (!ref.ptr) return nullptr;
-    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    tt::ScopedLock op(ref.ptr->op_mtx);
     DrawDibState *dd = ref.ptr;
     if (!dd->has_frame || dd->frame_buf.empty()) return nullptr;
     if (lpbi && dwSize >= sizeof(BITMAPINFOHEADER_) && !dd->bi_out_buf.empty()) {
@@ -3318,7 +3329,7 @@ static WINAPI HANDLE tt_DrawDibGetPalette(HANDLE hdd)
 {
     DdRef ref(hdd);
     if (!ref.ptr) return nullptr;
-    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    tt::ScopedLock op(ref.ptr->op_mtx);
     return ref.ptr->hpal;
 }
 
@@ -3328,7 +3339,7 @@ static WINAPI BOOL tt_DrawDibSetPalette(HANDLE hdd, HANDLE hpal)
     if (!ref.ptr) return FALSE;
     HANDLE old_pal = nullptr;
     {
-        std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+        tt::ScopedLock op(ref.ptr->op_mtx);
         DrawDibState *dd = ref.ptr;
         if (dd->own_pal && dd->hpal && dd->hpal != hpal) old_pal = dd->hpal;
         dd->hpal = hpal;
@@ -3346,7 +3357,7 @@ static WINAPI BOOL tt_DrawDibChangePalette(HANDLE hdd, int iStart, int iLen, PAL
     if (!hdd || !lppe || iStart < 0 || iLen < 0 || iStart > 256 || iLen > 256 - iStart) return FALSE;
     DdRef ref(hdd);
     if (!ref.ptr) return FALSE;
-    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    tt::ScopedLock op(ref.ptr->op_mtx);
     DrawDibState *dd = ref.ptr;
     if (dd->bi_out_buf.size() >= sizeof(BITMAPINFOHEADER_)) {
         auto *bi = (BITMAPINFOHEADER_ *)dd->bi_out_buf.data();
@@ -3373,7 +3384,7 @@ static WINAPI UINT tt_DrawDibRealize(HANDLE hdd, HDC hdc, BOOL fBackground)
     if (!hdd || !hdc) return 0;
     DdRef ref(hdd);
     if (!ref.ptr) return 0;
-    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    tt::ScopedLock op(ref.ptr->op_mtx);
     if (!ref.ptr->hpal) return 0;
     auto sel_pal = lookup_api<HANDLE (WINAPI *)(HDC, HANDLE, BOOL)>("gdi32", "SelectPalette");
     auto real_pal = lookup_api<UINT (WINAPI *)(HDC)>("gdi32", "RealizePalette");
@@ -3385,7 +3396,7 @@ static WINAPI BOOL tt_DrawDibStart(HANDLE hdd, DWORD rate)
 {
     DdRef ref(hdd);
     if (!ref.ptr) return FALSE;
-    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    tt::ScopedLock op(ref.ptr->op_mtx);
     ref.ptr->started = true;
     ref.ptr->rate = rate;
     return TRUE;
@@ -3395,7 +3406,7 @@ static WINAPI BOOL tt_DrawDibStop(HANDLE hdd)
 {
     DdRef ref(hdd);
     if (!ref.ptr) return FALSE;
-    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    tt::ScopedLock op(ref.ptr->op_mtx);
     ref.ptr->started = false;
     return TRUE;
 }
@@ -3405,7 +3416,7 @@ static WINAPI BOOL tt_DrawDibTime(HANDLE hdd, DRAWDIBTIME_ *lpddtime)
     if (!lpddtime) return FALSE;
     DdRef ref(hdd);
     if (!ref.ptr) return FALSE;
-    std::lock_guard<std::recursive_mutex> op(ref.ptr->op_mtx);
+    tt::ScopedLock op(ref.ptr->op_mtx);
     *lpddtime = ref.ptr->timing;
     ref.ptr->timing = {};
     return TRUE;

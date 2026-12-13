@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <string>
 #include <vector>
@@ -1215,8 +1214,8 @@ void reg_load_firewall(LoadedFirewall &out)
  * registry I/O or program (COM) code; registry writes run under reg_io_lock and re-read the state they write,
  * so the registry ends up with the latest state whatever order concurrent writers get there in. */
 struct FwState {
-    std::mutex lock;
-    std::mutex reg_io_lock;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t reg_io_lock = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<bool> loaded{ false };
     uint64_t next_id = 1;
     /* 0 = Domain, 1 = Private/Standard, 2 = Public */
@@ -1255,11 +1254,11 @@ struct FwState {
     void ensure_loaded()
     {
         if (loaded.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> io(reg_io_lock);
+        tt::ScopedLock io(reg_io_lock);
         if (loaded.load(std::memory_order_acquire)) return;
         LoadedFirewall lf;
         reg_load_firewall(lf);
-        std::lock_guard<std::mutex> g(lock);
+        tt::ScopedLock g(lock);
         for (int i = 0; i < 3; i++)
             for (int j = 0; j < PROFILE_DWORDS; j++)
                 if (lf.have[i][j]) profile_apply_dword(profiles[i], j, lf.val[i][j]);
@@ -1274,13 +1273,13 @@ struct FwState {
     void persist_rules(const std::vector<std::u16string> &reg_ids)
     {
         if (reg_ids.empty()) return;
-        std::lock_guard<std::mutex> io(reg_io_lock);
+        tt::ScopedLock io(reg_io_lock);
         for (const auto &id : reg_ids) {
             if (id.empty()) continue;
             std::u16string data;
             bool exists = false;
             {
-                std::lock_guard<std::mutex> g(lock);
+                tt::ScopedLock g(lock);
                 for (const auto &r : main_rules) {
                     if (r.reg_id == id) { data = serialize_rule(r); exists = true; break; }
                 }
@@ -1293,12 +1292,12 @@ struct FwState {
     /* Writes the persisted DWORDs of the profiles in mask (bit i = profile index i) */
     void persist_profiles(int mask)
     {
-        std::lock_guard<std::mutex> io(reg_io_lock);
+        tt::ScopedLock io(reg_io_lock);
         for (int i = 0; i < 3; i++) {
             if (!(mask & (1 << i))) continue;
             DWORD vals[PROFILE_DWORDS];
             {
-                std::lock_guard<std::mutex> g(lock);
+                tt::ScopedLock g(lock);
                 profile_to_dwords(profiles[i], vals);
             }
             reg_write_profile(i, vals);
@@ -1312,7 +1311,7 @@ struct FwState {
         std::vector<RuleData> old_main, old_restr;
         SharedVariant old_excluded[3];
         {
-            std::lock_guard<std::mutex> g(lock);
+            tt::ScopedLock g(lock);
             old_main.swap(main_rules);
             old_restr.swap(restriction_rules);
             restricted_services.clear();
@@ -1335,9 +1334,9 @@ FwState &fw_state()
 }
 
 /* runs fn under m and returns its result (the lock is released before the caller stores it anywhere) */
-template <class M, class Fn> auto locked(M &m, Fn &&fn)
+template <class Fn> auto locked(pthread_mutex_t &m, Fn &&fn)
 {
-    std::lock_guard<M> g(m);
+    tt::ScopedLock g(m);
     return fn();
 }
 
@@ -1346,7 +1345,7 @@ template <class M, class Fn> auto locked(M &m, Fn &&fn)
  * field at a time, so changes made through other objects or EnableRuleGroup are kept). A CLSID_NetFwRule
  * object, or a bound one whose rule has since been removed, works on its own copy (data_). */
 class FwRule final : public tt::Com<FwRule, INetFwRule3> {
-    std::mutex local_lock_;
+    pthread_mutex_t local_lock_ = PTHREAD_MUTEX_INITIALIZER;
     RuleData data_;
     bool bound_ = false;
     bool is_restriction_ = false;
@@ -1356,10 +1355,10 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
     {
         if (bound_) {
             FwState &st = fw_state();
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             if (const RuleData *r = st.find_rule_locked(is_restriction_, bound_id_)) return fn(*r);
         }
-        std::lock_guard<std::mutex> g(local_lock_);
+        tt::ScopedLock g(local_lock_);
         return fn((const RuleData &)data_);
     }
     template <class Fn> HRESULT mutate(Fn &&fn)
@@ -1369,7 +1368,7 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
             std::u16string reg_id;
             bool live = false;
             {
-                std::lock_guard<std::mutex> g(st.lock);
+                tt::ScopedLock g(st.lock);
                 if (RuleData *r = st.find_rule_locked(is_restriction_, bound_id_)) {
                     HRESULT hr = fn(*r);
                     if (hr < 0) return hr;
@@ -1382,7 +1381,7 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
                 return S_OK;
             }
         }
-        std::lock_guard<std::mutex> g(local_lock_);
+        tt::ScopedLock g(local_lock_);
         return fn(data_);
     }
     template <class T> HRESULT get_val(T *v, T RuleData::*m)
@@ -1407,6 +1406,7 @@ public:
     FwRule() = default;
     FwRule(RuleData &&d, bool bound, bool restriction)
         : data_(std::move(d)), bound_(bound), is_restriction_(restriction), bound_id_(data_.id) {}
+    ~FwRule() { pthread_mutex_destroy(&local_lock_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1620,7 +1620,7 @@ public:
         RuleData displaced;   /* a replaced rule, released after the lock */
         std::u16string reg_id;
         {
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             auto &vec = vec_locked(st);
             bool replaced = false;
             for (auto &existing : vec) {
@@ -1652,7 +1652,7 @@ public:
         st.ensure_loaded();
         std::vector<RuleData> removed;   /* released after the lock */
         {
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             auto &vec = vec_locked(st);
             for (auto it = vec.begin(); it != vec.end(); ) {
                 if (ieq_u16(it->name.val, target)) {
@@ -1681,7 +1681,7 @@ public:
         RuleData snap;
         bool found = false;
         {
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             for (const auto &r : vec_locked(st)) {
                 if (ieq_u16(r.name.val, target)) { snap = r; found = true; break; }
             }
@@ -1727,7 +1727,7 @@ public:
         if (!serviceName || !*serviceName || !appName || !*appName) return E_INVALIDARG;
         std::u16string svc = bstr_to_u16(serviceName), app = bstr_to_u16(appName);
         FwState &st = fw_state();
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         for (auto &e : st.restricted_services) {
             if (ieq_u16(e.service_name, svc) && ieq_u16(e.app_name, app)) {
                 e.restricted = (restrictService != VARIANT_FALSE);
@@ -1779,7 +1779,7 @@ template <class Fn> HRESULT set_profiles(int mask, Fn &&fn)
     FwState &st = fw_state();
     st.ensure_loaded();
     {
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         for (int i = 0; i < 3; i++) if (mask & (1 << i)) fn(st.profiles[i]);
     }
     st.persist_profiles(mask);
@@ -1836,7 +1836,7 @@ public:
         SharedVariant olds[3];   /* replaced values, released after the lock */
         FwState &st = fw_state();
         st.ensure_loaded();
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         for (int i = 0; i < 3; i++) {
             if (mask & (1 << i)) {
                 olds[i] = std::move(st.profiles[i].excluded_interfaces);
@@ -1896,7 +1896,7 @@ public:
         st.ensure_loaded();
         std::vector<std::u16string> changed;
         {
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             for (auto &r : st.main_rules) {
                 if (r.grouping.set && ieq_u16(r.grouping.val, grp) && (normalize_profile2_mask(r.profiles) & mask)) {
                     r.enabled = (enable != VARIANT_FALSE);
@@ -1919,7 +1919,7 @@ public:
         st.ensure_loaded();
         size_t total = 0, on = 0;
         {
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             for (const auto &r : st.main_rules) {
                 if (r.grouping.set && ieq_u16(r.grouping.val, grp) && (normalize_profile2_mask(r.profiles) & mask)) {
                     total++;
@@ -1968,7 +1968,7 @@ public:
 
 /* ---- FwOpenPort & FwOpenPorts ---- */
 class FwOpenPort final : public tt::Com<FwOpenPort, INetFwOpenPort> {
-    std::mutex lock_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     OpenPortData d_;
     template <class T> HRESULT get_val(T *v, T OpenPortData::*m)
     {
@@ -1979,33 +1979,34 @@ class FwOpenPort final : public tt::Com<FwOpenPort, INetFwOpenPort> {
 public:
     FwOpenPort() = default;
     explicit FwOpenPort(OpenPortData &&d) : d_(std::move(d)) {}
+    ~FwOpenPort() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwOpenPort }); }
     FW_DISPATCH_IMPL
 
     HRESULT WINAPI get_Name(BSTR *v) override { return locked(lock_, [&] { return d_.name; }).to_bstr(v); }
-    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; s.assign_bstr(v); std::lock_guard<std::mutex> g(lock_); d_.name = std::move(s); return S_OK; }
+    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; s.assign_bstr(v); tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
     HRESULT WINAPI get_IpVersion(NET_FW_IP_VERSION *v) override { return get_val(v, &OpenPortData::ip_version); }
     HRESULT WINAPI put_IpVersion(NET_FW_IP_VERSION v) override
     {
         if (v < NET_FW_IP_VERSION_V4 || v >= NET_FW_IP_VERSION_MAX) return E_INVALIDARG;
-        std::lock_guard<std::mutex> g(lock_); d_.ip_version = v; return S_OK;
+        tt::ScopedLock g(lock_); d_.ip_version = v; return S_OK;
     }
     HRESULT WINAPI get_Protocol(NET_FW_IP_PROTOCOL *v) override { return get_val(v, &OpenPortData::protocol); }
     HRESULT WINAPI put_Protocol(NET_FW_IP_PROTOCOL v) override
     {
         if (v != NET_FW_IP_PROTOCOL_TCP && v != NET_FW_IP_PROTOCOL_UDP) return E_INVALIDARG;
-        std::lock_guard<std::mutex> g(lock_); d_.protocol = v; return S_OK;
+        tt::ScopedLock g(lock_); d_.protocol = v; return S_OK;
     }
     HRESULT WINAPI get_Port(LONG *v) override { return get_val(v, &OpenPortData::port); }
     HRESULT WINAPI put_Port(LONG v) override
     {
         if (v <= 0 || v > 65535) return E_INVALIDARG;
-        std::lock_guard<std::mutex> g(lock_); d_.port = v; return S_OK;
+        tt::ScopedLock g(lock_); d_.port = v; return S_OK;
     }
     HRESULT WINAPI get_Scope(NET_FW_SCOPE *v) override { return get_val(v, &OpenPortData::scope); }
     HRESULT WINAPI put_Scope(NET_FW_SCOPE v) override
     {
-        std::lock_guard<std::mutex> g(lock_);
+        tt::ScopedLock g(lock_);
         if (v == NET_FW_SCOPE_ALL) { d_.scope = v; d_.remote_addrs = OptStr(u"*"); return S_OK; }
         if (v == NET_FW_SCOPE_LOCAL_SUBNET) { d_.scope = v; d_.remote_addrs = OptStr(u"LocalSubNet"); return S_OK; }
         return E_INVALIDARG;
@@ -2015,7 +2016,7 @@ public:
     {
         if (!v || !*v) return E_INVALIDARG;
         std::u16string s = bstr_to_u16(v);
-        std::lock_guard<std::mutex> g(lock_);
+        tt::ScopedLock g(lock_);
         d_.remote_addrs.set = true; d_.remote_addrs.val = s;
         if (s == u"*") d_.scope = NET_FW_SCOPE_ALL;
         else if (ieq_u16(s, u"LocalSubNet")) d_.scope = NET_FW_SCOPE_LOCAL_SUBNET;
@@ -2028,7 +2029,7 @@ public:
         *v = vbool(locked(lock_, [&] { return d_.enabled; }));
         return S_OK;
     }
-    HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override { std::lock_guard<std::mutex> g(lock_); d_.enabled = (v != VARIANT_FALSE); return S_OK; }
+    HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override { tt::ScopedLock g(lock_); d_.enabled = (v != VARIANT_FALSE); return S_OK; }
     HRESULT WINAPI get_BuiltIn(VARIANT_BOOL *v) override
     {
         if (!v) return E_POINTER;
@@ -2079,7 +2080,7 @@ public:
 
         FwState &st = fw_state();
         st.ensure_loaded();
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         auto &v = vec_locked(st);
         for (auto &e : v) {
             if (e.port == d.port && e.protocol == d.protocol) { e = std::move(d); return S_OK; }
@@ -2093,7 +2094,7 @@ public:
         if (proto != NET_FW_IP_PROTOCOL_TCP && proto != NET_FW_IP_PROTOCOL_UDP) return E_INVALIDARG;
         FwState &st = fw_state();
         st.ensure_loaded();
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         auto &v = vec_locked(st);
         for (auto it = v.begin(); it != v.end(); ++it) {
             if (it->port == portNumber && it->protocol == proto) { v.erase(it); break; }
@@ -2140,7 +2141,7 @@ public:
 
 /* ---- FwAuthorizedApplication & FwAuthorizedApplications ---- */
 class FwAuthApp final : public tt::Com<FwAuthApp, INetFwAuthorizedApplication> {
-    std::mutex lock_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     AuthAppData d_;
     template <class T> HRESULT get_val(T *v, T AuthAppData::*m)
     {
@@ -2151,6 +2152,7 @@ class FwAuthApp final : public tt::Com<FwAuthApp, INetFwAuthorizedApplication> {
 public:
     FwAuthApp() = default;
     explicit FwAuthApp(AuthAppData &&d) : d_(std::move(d)) {}
+    ~FwAuthApp() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwAuthorizedApplication });
@@ -2158,13 +2160,13 @@ public:
     FW_DISPATCH_IMPL
 
     HRESULT WINAPI get_Name(BSTR *v) override { return locked(lock_, [&] { return d_.name; }).to_bstr(v); }
-    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; s.assign_bstr(v); std::lock_guard<std::mutex> g(lock_); d_.name = std::move(s); return S_OK; }
+    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; s.assign_bstr(v); tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
     HRESULT WINAPI get_ProcessImageFileName(BSTR *v) override { return locked(lock_, [&] { return d_.image_file; }).to_bstr(v); }
     HRESULT WINAPI put_ProcessImageFileName(BSTR v) override
     {
         if (!v || !*v) return E_INVALIDARG;
         std::u16string norm = normalize_image_path(bstr_to_u16(v));
-        std::lock_guard<std::mutex> g(lock_);
+        tt::ScopedLock g(lock_);
         d_.image_file.set = true;
         d_.image_file.val = std::move(norm);
         return S_OK;
@@ -2173,12 +2175,12 @@ public:
     HRESULT WINAPI put_IpVersion(NET_FW_IP_VERSION v) override
     {
         if (v < NET_FW_IP_VERSION_V4 || v >= NET_FW_IP_VERSION_MAX) return E_INVALIDARG;
-        std::lock_guard<std::mutex> g(lock_); d_.ip_version = v; return S_OK;
+        tt::ScopedLock g(lock_); d_.ip_version = v; return S_OK;
     }
     HRESULT WINAPI get_Scope(NET_FW_SCOPE *v) override { return get_val(v, &AuthAppData::scope); }
     HRESULT WINAPI put_Scope(NET_FW_SCOPE v) override
     {
-        std::lock_guard<std::mutex> g(lock_);
+        tt::ScopedLock g(lock_);
         if (v == NET_FW_SCOPE_ALL) { d_.scope = v; d_.remote_addrs = OptStr(u"*"); return S_OK; }
         if (v == NET_FW_SCOPE_LOCAL_SUBNET) { d_.scope = v; d_.remote_addrs = OptStr(u"LocalSubNet"); return S_OK; }
         return E_INVALIDARG;
@@ -2188,7 +2190,7 @@ public:
     {
         if (!v || !*v) return E_INVALIDARG;
         std::u16string s = bstr_to_u16(v);
-        std::lock_guard<std::mutex> g(lock_);
+        tt::ScopedLock g(lock_);
         d_.remote_addrs.set = true; d_.remote_addrs.val = s;
         if (s == u"*") d_.scope = NET_FW_SCOPE_ALL;
         else if (ieq_u16(s, u"LocalSubNet")) d_.scope = NET_FW_SCOPE_LOCAL_SUBNET;
@@ -2201,7 +2203,7 @@ public:
         *v = vbool(locked(lock_, [&] { return d_.enabled; }));
         return S_OK;
     }
-    HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override { std::lock_guard<std::mutex> g(lock_); d_.enabled = (v != VARIANT_FALSE); return S_OK; }
+    HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override { tt::ScopedLock g(lock_); d_.enabled = (v != VARIANT_FALSE); return S_OK; }
 };
 
 class FwAuthApps final : public tt::Com<FwAuthApps, INetFwAuthorizedApplications> {
@@ -2241,7 +2243,7 @@ public:
 
         FwState &st = fw_state();
         st.ensure_loaded();
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         auto &v = st.profiles[prof_idx_].auth_apps;
         for (auto &e : v) {
             if (ieq_u16(e.image_file.val, d.image_file.val)) { e = std::move(d); return S_OK; }
@@ -2256,7 +2258,7 @@ public:
         std::u16string norm = normalize_image_path(raw);
         FwState &st = fw_state();
         st.ensure_loaded();
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         auto &v = st.profiles[prof_idx_].auth_apps;
         for (auto it = v.begin(); it != v.end(); ++it) {
             if (ieq_u16(it->image_file.val, norm) || ieq_u16(it->image_file.val, raw)) { v.erase(it); break; }
@@ -2315,7 +2317,7 @@ class FwIcmpSettings final : public tt::Com<FwIcmpSettings, INetFwIcmpSettings> 
     HRESULT put_f(bool IcmpData::*m, VARIANT_BOOL v)
     {
         FwState &st = fw_state();
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         st.profiles[prof_idx_].icmp.*m = (v != VARIANT_FALSE);
         return S_OK;
     }
@@ -2371,7 +2373,7 @@ public:
     HRESULT WINAPI put_IpVersion(NET_FW_IP_VERSION v) override
     {
         if (v < NET_FW_IP_VERSION_V4 || v >= NET_FW_IP_VERSION_MAX) return E_INVALIDARG;
-        FwState &st = fw_state(); std::lock_guard<std::mutex> g(st.lock);
+        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         st.profiles[prof_idx_].remote_admin.ip_version = v; return S_OK;
     }
     HRESULT WINAPI get_Scope(NET_FW_SCOPE *v) override
@@ -2382,7 +2384,7 @@ public:
     }
     HRESULT WINAPI put_Scope(NET_FW_SCOPE v) override
     {
-        FwState &st = fw_state(); std::lock_guard<std::mutex> g(st.lock);
+        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         auto &ra = st.profiles[prof_idx_].remote_admin;
         if (v == NET_FW_SCOPE_ALL) { ra.scope = v; ra.remote_addrs = OptStr(u"*"); return S_OK; }
         if (v == NET_FW_SCOPE_LOCAL_SUBNET) { ra.scope = v; ra.remote_addrs = OptStr(u"LocalSubNet"); return S_OK; }
@@ -2396,7 +2398,7 @@ public:
     {
         if (!v || !*v) return E_INVALIDARG;
         std::u16string s = bstr_to_u16(v);
-        FwState &st = fw_state(); std::lock_guard<std::mutex> g(st.lock);
+        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         auto &ra = st.profiles[prof_idx_].remote_admin;
         ra.remote_addrs.set = true; ra.remote_addrs.val = s;
         ra.scope = (s == u"*") ? NET_FW_SCOPE_ALL : (ieq_u16(s, u"LocalSubNet") ? NET_FW_SCOPE_LOCAL_SUBNET : NET_FW_SCOPE_CUSTOM);
@@ -2410,7 +2412,7 @@ public:
     }
     HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override
     {
-        FwState &st = fw_state(); std::lock_guard<std::mutex> g(st.lock);
+        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         st.profiles[prof_idx_].remote_admin.enabled = (v != VARIANT_FALSE); return S_OK;
     }
 };
@@ -2457,7 +2459,7 @@ public:
     HRESULT WINAPI put_IpVersion(NET_FW_IP_VERSION v) override
     {
         if (v < NET_FW_IP_VERSION_V4 || v >= NET_FW_IP_VERSION_MAX) return E_INVALIDARG;
-        FwState &st = fw_state(); std::lock_guard<std::mutex> g(st.lock);
+        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         st.profiles[prof_idx_].services[svc_idx_].ip_version = v;
         st.profiles[prof_idx_].services[svc_idx_].customized = true;
         return S_OK;
@@ -2470,7 +2472,7 @@ public:
     }
     HRESULT WINAPI put_Scope(NET_FW_SCOPE v) override
     {
-        FwState &st = fw_state(); std::lock_guard<std::mutex> g(st.lock);
+        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         auto &s = st.profiles[prof_idx_].services[svc_idx_];
         if (v == NET_FW_SCOPE_ALL) { s.scope = v; s.remote_addrs = OptStr(u"*"); s.customized = true; return S_OK; }
         if (v == NET_FW_SCOPE_LOCAL_SUBNET) { s.scope = v; s.remote_addrs = OptStr(u"LocalSubNet"); s.customized = true; return S_OK; }
@@ -2484,7 +2486,7 @@ public:
     {
         if (!v || !*v) return E_INVALIDARG;
         std::u16string str = bstr_to_u16(v);
-        FwState &st = fw_state(); std::lock_guard<std::mutex> g(st.lock);
+        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         auto &s = st.profiles[prof_idx_].services[svc_idx_];
         s.remote_addrs.set = true; s.remote_addrs.val = str;
         s.scope = (str == u"*") ? NET_FW_SCOPE_ALL : (ieq_u16(str, u"LocalSubNet") ? NET_FW_SCOPE_LOCAL_SUBNET : NET_FW_SCOPE_CUSTOM);
@@ -2499,7 +2501,7 @@ public:
     }
     HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override
     {
-        FwState &st = fw_state(); std::lock_guard<std::mutex> g(st.lock);
+        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
         st.profiles[prof_idx_].services[svc_idx_].enabled = (v != VARIANT_FALSE);
         return S_OK;
     }
@@ -2699,7 +2701,7 @@ public:
         FwState &st = fw_state();
         st.ensure_loaded();
         {
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             const ProfileData &p = st.profiles[1];
             if (!p.firewall_enabled) {
                 is_allowed = true;
@@ -2745,7 +2747,7 @@ public:
         FwState &st = fw_state();
         st.ensure_loaded();
         {
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             const ProfileData &p = st.profiles[1];
             if (!p.firewall_enabled) {
                 is_allowed = true;
@@ -2772,7 +2774,7 @@ public:
 
 /* ---- FwProduct & FwProducts ---- */
 class FwProduct final : public tt::Com<FwProduct, INetFwProduct> {
-    std::mutex lock_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     OptStr display_name_;
     SharedVariant categories_;
     OptStr exe_path_;
@@ -2780,6 +2782,7 @@ public:
     FwProduct() = default;
     explicit FwProduct(ProductEntry &&e)
         : display_name_(std::move(e.display_name)), categories_(std::move(e.categories)), exe_path_(std::move(e.exe_path)) {}
+    ~FwProduct() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwProduct }); }
     FW_DISPATCH_IMPL
 
@@ -2793,12 +2796,12 @@ public:
         SharedVariant nv;
         HRESULT hr = capture_value_variant(v, nv);
         if (hr < 0) return hr;
-        std::lock_guard<std::mutex> g(lock_);
+        tt::ScopedLock g(lock_);
         categories_.swap(nv);   /* nv (the old value) is released after the lock */
         return S_OK;
     }
     HRESULT WINAPI get_DisplayName(BSTR *v) override { return locked(lock_, [&] { return display_name_; }).to_bstr(v); }
-    HRESULT WINAPI put_DisplayName(BSTR v) override { OptStr s; s.assign_bstr(v); std::lock_guard<std::mutex> g(lock_); display_name_ = std::move(s); return S_OK; }
+    HRESULT WINAPI put_DisplayName(BSTR v) override { OptStr s; s.assign_bstr(v); tt::ScopedLock g(lock_); display_name_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_PathToSignedProductExe(BSTR *v) override { return locked(lock_, [&] { return exe_path_; }).to_bstr(v); }
 };
 
@@ -2810,7 +2813,7 @@ public:
     {
         ProductEntry removed;   /* its stored values are released after the lock */
         FwState &st = fw_state();
-        std::lock_guard<std::mutex> g(st.lock);
+        tt::ScopedLock g(st.lock);
         for (auto it = st.products.begin(); it != st.products.end(); ++it) {
             if (it->reg_id == reg_id_) { removed = std::move(*it); st.products.erase(it); break; }
         }
@@ -2850,7 +2853,7 @@ public:
         uint64_t id;
         {
             FwState &st = fw_state();
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             id = st.next_id++;
         }
         auto *reg = new (std::nothrow) ProductRegistration(id);
@@ -2858,7 +2861,7 @@ public:
         entry.reg_id = id;
         {
             FwState &st = fw_state();
-            std::lock_guard<std::mutex> g(st.lock);
+            tt::ScopedLock g(st.lock);
             st.products.push_back(std::move(entry));
         }
         *registration = reg;
@@ -2914,7 +2917,7 @@ struct StaticPortMappingData {
 };
 
 class StaticPortMapping final : public tt::Com<StaticPortMapping, IStaticPortMapping> {
-    std::mutex lock_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     StaticPortMappingData d_;
     HRESULT get_long(LONG *v, LONG StaticPortMappingData::*m)
     {
@@ -2924,6 +2927,7 @@ class StaticPortMapping final : public tt::Com<StaticPortMapping, IStaticPortMap
     }
 public:
     explicit StaticPortMapping(const StaticPortMappingData &d) : d_(d) {}
+    ~StaticPortMapping() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_IStaticPortMapping }); }
     FW_DISPATCH_IMPL
 
@@ -2943,19 +2947,19 @@ public:
     {
         if (!client || !*client) return E_INVALIDARG;
         OptStr s; s.assign_bstr(client);
-        std::lock_guard<std::mutex> g(lock_); d_.int_client = std::move(s); return S_OK;
+        tt::ScopedLock g(lock_); d_.int_client = std::move(s); return S_OK;
     }
-    HRESULT WINAPI Enable(VARIANT_BOOL enable) override { std::lock_guard<std::mutex> g(lock_); d_.enabled = (enable != VARIANT_FALSE); return S_OK; }
-    HRESULT WINAPI EditDescription(BSTR desc) override { OptStr s; s.assign_bstr(desc); std::lock_guard<std::mutex> g(lock_); d_.description = std::move(s); return S_OK; }
+    HRESULT WINAPI Enable(VARIANT_BOOL enable) override { tt::ScopedLock g(lock_); d_.enabled = (enable != VARIANT_FALSE); return S_OK; }
+    HRESULT WINAPI EditDescription(BSTR desc) override { OptStr s; s.assign_bstr(desc); tt::ScopedLock g(lock_); d_.description = std::move(s); return S_OK; }
     HRESULT WINAPI EditInternalPort(LONG port) override
     {
         if (port <= 0 || port > 65535) return E_INVALIDARG;
-        std::lock_guard<std::mutex> g(lock_); d_.int_port = port; return S_OK;
+        tt::ScopedLock g(lock_); d_.int_port = port; return S_OK;
     }
 };
 
 class StaticPortMappingCollection final : public tt::Com<StaticPortMappingCollection, IStaticPortMappingCollection> {
-    std::mutex lock_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<StaticPortMappingData> entries_;
 
     static bool valid_proto(BSTR p)
@@ -2965,6 +2969,7 @@ class StaticPortMappingCollection final : public tt::Com<StaticPortMappingCollec
         return s == u"TCP" || s == u"UDP";
     }
 public:
+    ~StaticPortMappingCollection() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_IStaticPortMappingCollection });
@@ -3012,7 +3017,7 @@ public:
     {
         if (port < 0 || port > 65535 || !valid_proto(protocol)) return E_INVALIDARG;
         std::u16string proto = bstr_to_u16(protocol);
-        std::lock_guard<std::mutex> g(lock_);
+        tt::ScopedLock g(lock_);
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->ext_port == port && it->protocol.val == proto) { entries_.erase(it); return S_OK; }
         }
@@ -3035,7 +3040,7 @@ public:
         auto *m = new (std::nothrow) StaticPortMapping(d);
         if (!m) return E_OUTOFMEMORY;
         {
-            std::lock_guard<std::mutex> g(lock_);
+            tt::ScopedLock g(lock_);
             bool replaced = false;
             for (auto &e : entries_) {
                 if (e.ext_port == d.ext_port && e.protocol.val == d.protocol.val) { e = d; replaced = true; break; }
@@ -3050,7 +3055,7 @@ public:
 /* Holds the program's callbacks as raw references: AddRef happens before and Release after the lock, so a
  * callback whose AddRef/Release re-enters this manager cannot deadlock it. */
 class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> {
-    std::mutex lock_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IUnknown *ext_ip_cb_ = nullptr;
     IUnknown *num_entries_cb_ = nullptr;
 
@@ -3059,7 +3064,7 @@ class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> 
         if (unk) unk->AddRef();
         IUnknown *old;
         {
-            std::lock_guard<std::mutex> g(lock_);
+            tt::ScopedLock g(lock_);
             old = this->*slot;
             this->*slot = unk;
         }
@@ -3071,6 +3076,7 @@ public:
     {
         if (ext_ip_cb_) ext_ip_cb_->Release();
         if (num_entries_cb_) num_entries_cb_->Release();
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INATEventManager }); }
     FW_DISPATCH_IMPL

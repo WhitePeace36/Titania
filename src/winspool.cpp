@@ -24,7 +24,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <atomic>
-#include <mutex>
 #include <set>
 #include <stdio.h>
 #include <stdlib.h>
@@ -622,7 +621,7 @@ bool tt_print_job_end(tt_print_job *j)
 namespace {
 struct prn_handle {
     std::atomic<int> refs { 1 };   /* the open handle, plus one per call in progress */
-    std::recursive_mutex mu;       /* held for the body of every call on the handle (recursive: the save
+    pthread_mutex_t mu;            /* held for the body of every call on the handle (recursive: the save
                                       dialog of StartDocPrinter pumps messages) */
     bool closed = false;           /* ClosePrinter ran: calls that waited on mu fail */
     bool server = false;
@@ -632,6 +631,17 @@ struct prn_handle {
     bool in_page = false;
     struct added { int id; std::string path; };
     std::vector<added> added_jobs;   /* AddJob, waiting for ScheduleJob */
+    prn_handle()
+    {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&mu, &a);
+        pthread_mutexattr_destroy(&a);
+    }
+    ~prn_handle() { pthread_mutex_destroy(&mu); }
+    prn_handle(const prn_handle &) = delete;
+    prn_handle &operator=(const prn_handle &) = delete;
 };
 pthread_mutex_t handles_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<prn_handle *> handles;
@@ -647,10 +657,10 @@ public:
             if (hp && handles.count((prn_handle *)hp)) { p = (prn_handle *)hp; p->refs.fetch_add(1, std::memory_order_relaxed); }
         }
         if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return; }
-        p->mu.lock();
-        if (p->closed) { p->mu.unlock(); unref(p); p = nullptr; tt_set_last_error(ERROR_INVALID_HANDLE); }
+        pthread_mutex_lock(&p->mu);
+        if (p->closed) { pthread_mutex_unlock(&p->mu); unref(p); p = nullptr; tt_set_last_error(ERROR_INVALID_HANDLE); }
     }
-    ~handle_use() { if (p) { p->mu.unlock(); unref(p); } }
+    ~handle_use() { if (p) { pthread_mutex_unlock(&p->mu); unref(p); } }
     handle_use(const handle_use &) = delete;
     handle_use &operator=(const handle_use &) = delete;
     explicit operator bool() const { return p != nullptr; }
@@ -692,7 +702,7 @@ static WINAPI BOOL tt_ClosePrinter(HANDLE hp)
         handles.erase(h);   /* new calls fail; calls in progress finish first (mu) */
     }
     {
-        std::lock_guard<std::recursive_mutex> g(h->mu);
+        tt::ScopedLock g(h->mu);
         h->closed = true;
         if (h->job) {
             DWORD jid = (DWORD)tt_print_job_id(h->job);

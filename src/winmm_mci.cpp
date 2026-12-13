@@ -27,13 +27,11 @@
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
-#include <condition_variable>
-#include <mutex>
+#include <time.h>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 
 namespace {
 
@@ -327,8 +325,8 @@ struct Device {
     std::atomic<bool> muted{false};
     std::atomic<DWORD> vol_l{1000}, vol_r{1000};
     /* playback: a player thread owns the output device while it runs */
-    std::mutex lock;
-    std::condition_variable cv;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv;
     HANDLE thread = nullptr;
     HANDLE out = nullptr, out_event = nullptr;   /* the waveOut/midiOut handle, opened before the thread starts */
     bool stop_req = false, running = false, paused = false, repeat = false;
@@ -345,7 +343,23 @@ struct Device {
     int video_w = 0, video_h = 0;
     HWND video_hwnd = nullptr;
 
-    ~Device() { delete src; if (end_event) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(end_event); }
+    Device()
+    {
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&cv, &a);
+        pthread_condattr_destroy(&a);
+    }
+    ~Device()
+    {
+        delete src;
+        if (end_event) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(end_event);
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&lock);
+    }
+    Device(const Device &) = delete;
+    Device &operator=(const Device &) = delete;
     const WAVEFORMATEX_ *wfx() const { return fmt.size() >= 16 ? (const WAVEFORMATEX_ *)fmt.data() : nullptr; }
     bool pcm() const { return devtype != MCI_DEVTYPE_SEQUENCER; }
     double speed() const { return !pcm() && tempo_bpm && tempo ? tempo_bpm / (60000000.0 / tempo) : 1.0; }
@@ -357,7 +371,7 @@ struct Device {
     }
     double position()
     {
-        std::lock_guard<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         if (running && !paused) {
             double p = pos_ms + (double)(tt_monotonic_100ns() - started_at) / 10000.0 * speed();
             return p < to_ms ? p : to_ms;
@@ -366,8 +380,20 @@ struct Device {
     }
 };
 
-std::mutex cmd_lock;   /* every command (released while "play ... wait" waits); the player threads never take it */
+pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;   /* every command (released while "play ... wait" waits); the player threads never take it */
 std::vector<Device *> devices;
+
+void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
+{
+    if (us < 0) us = 0;
+    if (us > 1000000000LL) us = 1000000000LL;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += (time_t)(us / 1000000LL);
+    ts.tv_nsec += (long)((us % 1000000LL) * 1000LL);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_clockwait(cv, m, CLOCK_MONOTONIC, &ts);
+}
 
 void post_notify(HWND h, WPARAM status, UINT id)
 {
@@ -594,7 +620,7 @@ void wave_play(Device *d)
     auto byte_of = [&](double ms) { uint64_t bpos = (uint64_t)(ms * f->nAvgBytesPerSec / 1000.0); bpos -= bpos % align; return std::min<uint64_t>(bpos, d->data_len); };
     uint64_t cur, end;
     {
-        std::lock_guard<std::mutex> l(d->lock);
+        tt::ScopedLock l(d->lock);
         cur = byte_of(d->pos_ms); end = byte_of(d->to_ms);
         d->started_at = tt_monotonic_100ns();
     }
@@ -602,7 +628,7 @@ void wave_play(Device *d)
     DWORD applied = 0xFFFFFFFF;
     while (mem) {
         bool stop;
-        { std::lock_guard<std::mutex> l(d->lock); stop = d->stop_req; }
+        { tt::ScopedLock l(d->lock); stop = d->stop_req; }
         if (stop) break;
         DWORD vol = d->muted ? 0 : (d->vol_l * 65535 / 1000) | (d->vol_r * 65535 / 1000) << 16;   /* set audio / setaudio, at once */
         if (vol != applied) { wvol(wo, vol); applied = vol; }
@@ -612,7 +638,7 @@ void wave_play(Device *d)
             if (h.dwFlags & 0x10 /* INQUEUE */) { busy = true; continue; }
             if (h.dwFlags & 2) wunprep(wo, &h, sizeof h);
             if (cur >= end && d->repeat) {
-                std::lock_guard<std::mutex> l(d->lock);
+                tt::ScopedLock l(d->lock);
                 cur = byte_of(d->from_ms);
                 d->src->seek(cur);
                 d->pos_ms = d->from_ms; d->started_at = tt_monotonic_100ns();   /* approximate: earlier buffers may still play */
@@ -652,7 +678,7 @@ void midi_play(Device *d)
         ((UINT (WINAPI *)(HANDLE, MIDIHDR_ *, UINT))wapi("midiOutUnprepareHeader"))(mo, &h, sizeof h);
     };
     auto notes_off = [&] { for (unsigned c = 0; c < 16; c++) mshort(mo, 0xB0 | c | 123 << 8); };
-    std::unique_lock<std::mutex> l(d->lock);
+    pthread_mutex_lock(&d->lock);
     for (;;) {
         double from = d->pos_ms, to = d->to_ms, sp = d->speed();
         size_t i = 0;
@@ -671,7 +697,7 @@ void midi_play(Device *d)
             const MidiEv &e = d->events[i];
             double now = now_ms();
             if (e.ms > now) {
-                d->cv.wait_for(l, std::chrono::microseconds((int64_t)(std::min(e.ms - now, 20.0) * 1000.0 / sp) + 1));
+                cond_wait_us(&d->cv, &d->lock, (int64_t)(std::min(e.ms - now, 20.0) * 1000.0 / sp) + 1);
                 continue;
             }
             if (!d->muted || e.kind != 0 || (e.msg & 0xF0) != 0x90) {
@@ -685,12 +711,12 @@ void midi_play(Device *d)
         while (!d->stop_req) {
             double now = now_ms();
             if (now >= to) break;
-            d->cv.wait_for(l, std::chrono::microseconds((int64_t)((to - now) * 1000.0 / sp) + 1));
+            cond_wait_us(&d->cv, &d->lock, (int64_t)((to - now) * 1000.0 / sp) + 1);
         }
         if (d->stop_req || !d->repeat) break;
         d->pos_ms = d->from_ms;
     }
-    l.unlock();
+    pthread_mutex_unlock(&d->lock);
     ((UINT (WINAPI *)(HANDLE))wapi("midiOutReset"))(mo);
     ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(mo);
     d->out = nullptr;
@@ -702,7 +728,7 @@ DWORD WINAPI player(void *arg)
     if (d->pcm()) wave_play(d); else midi_play(d);
     HWND notify = nullptr;
     {
-        std::lock_guard<std::mutex> l(d->lock);
+        tt::ScopedLock l(d->lock);
         bool natural = !d->stop_req;
         d->running = false;
         if (natural) {
@@ -712,7 +738,7 @@ DWORD WINAPI player(void *arg)
         }
         K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(d->end_event);
     }
-    d->cv.notify_all();
+    pthread_cond_broadcast(&d->cv);
     if (notify) post_notify(notify, MCI_NOTIFY_SUCCESSFUL, d->id);
     return 0;
 }
@@ -722,16 +748,16 @@ void stop_player(Device *d, bool abort_notify = true)
 {
     HANDLE t;
     {
-        std::lock_guard<std::mutex> l(d->lock);
+        tt::ScopedLock l(d->lock);
         if (!d->thread) return;
         if (d->running && !d->paused) d->pos_ms = std::min(d->to_ms, d->pos_ms + (double)(tt_monotonic_100ns() - d->started_at) / 10000.0 * d->speed());
         d->stop_req = true;
         t = d->thread;
     }
-    d->cv.notify_all();
+    pthread_cond_broadcast(&d->cv);
     K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(t, 0xFFFFFFFF);   /* joined: never freed under it */
     K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(t);
-    std::lock_guard<std::mutex> l(d->lock);
+    tt::ScopedLock l(d->lock);
     d->thread = nullptr;
     d->running = false;
     d->stop_req = false;
@@ -740,7 +766,7 @@ void stop_player(Device *d, bool abort_notify = true)
 MCIERROR start_player(Device *d)
 {
     if (MCIERROR r = open_output(d)) return r;
-    std::lock_guard<std::mutex> l(d->lock);
+    tt::ScopedLock l(d->lock);
     d->running = true; d->paused = false; d->stop_req = false;
     d->started_at = tt_monotonic_100ns();
     if (!d->end_event) d->end_event = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
@@ -757,15 +783,15 @@ MCIERROR start_player(Device *d)
     return 0;
 }
 
-void destroy_video_hwnd(HWND vh, std::unique_lock<std::mutex> *lk)
+void destroy_video_hwnd(HWND vh, pthread_mutex_t *lk)
 {
     if (!vh) return;
-    if (lk) lk->unlock();
+    if (lk) pthread_mutex_unlock(lk);
     if (auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) dw(vh);
-    if (lk) lk->lock();
+    if (lk) pthread_mutex_lock(lk);
 }
 /* closes a device; a thread waiting in "play ... wait" frees it when it wakes */
-void destroy(Device *d, std::unique_lock<std::mutex> *lk = nullptr)
+void destroy(Device *d, pthread_mutex_t *lk = nullptr)
 {
     stop_player(d);
     devices.erase(std::remove(devices.begin(), devices.end(), d), devices.end());
@@ -780,10 +806,10 @@ void destroy(Device *d, std::unique_lock<std::mutex> *lk = nullptr)
     destroy_video_hwnd(vh, lk);
 }
 /* auto-opened devices whose playback ended */
-void reap(std::unique_lock<std::mutex> *lk = nullptr)
+void reap(pthread_mutex_t *lk = nullptr)
 {
     std::vector<Device *> z;
-    for (auto *d : devices) { std::lock_guard<std::mutex> l(d->lock); if (d->zombie && !d->waiters) z.push_back(d); }
+    for (auto *d : devices) { tt::ScopedLock l(d->lock); if (d->zombie && !d->waiters) z.push_back(d); }
     for (auto *d : z) {
         if (std::find(devices.begin(), devices.end(), d) != devices.end()) destroy(d, lk);
     }
@@ -824,7 +850,7 @@ DWORD from_ms(Device *d, double ms)
 struct Ctx {
     bool wide;                   /* string buffers in the parameter blocks are WCHAR */
     str *ret = nullptr;          /* mciSendString: the textual result instead of the parameter block's buffer */
-    std::unique_lock<std::mutex> *lk = nullptr;   /* cmd_lock, released while "play ... wait" waits */
+    pthread_mutex_t *lk = nullptr;   /* cmd_lock, released while "play ... wait" waits */
 };
 
 /* where a notification goes, and what pending one it replaces */
@@ -833,13 +859,13 @@ void notify_done(Device *d, DWORD flags, DWORD_PTR param, MCIERROR r)
     if (r || !(flags & MCI_NOTIFY) || !param) return;
     HWND h = (HWND)((GENERIC_PARMS *)param)->dwCallback;
     if (d) {
-        std::lock_guard<std::mutex> l(d->lock);
+        tt::ScopedLock l(d->lock);
         if (d->notify_pending) { post_notify(d->notify_hwnd, MCI_NOTIFY_SUPERSEDED, d->id); d->notify_pending = false; }
     }
     post_notify(h, MCI_NOTIFY_SUCCESSFUL, d ? d->id : 0);
 }
 
-MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem, const str &alias_in, Device **out, std::unique_lock<std::mutex> *lk = nullptr)
+MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem, const str &alias_in, Device **out, pthread_mutex_t *lk = nullptr)
 {
     if (flags & MCI_OPEN_SHAREABLE) {
         if (type_in.empty() || ieq(type_in, "waveaudio") || ieq(type_in, "sequencer") || ieq(type_in, "mpegvideo") || ieq(type_in, "avivideo"))
@@ -887,19 +913,19 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
         RECT rc = { 0, 0, d->video_w, d->video_h };
         static const WCHAR kCls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
         static const WCHAR kEmpty[] = { 0 };
-        if (lk) lk->unlock();
+        if (lk) pthread_mutex_unlock(lk);
         if (auto adj = api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD)>("user32", "AdjustWindowRectEx"))
             adj(&rc, style, FALSE, 0);
         int w = rc.right - rc.left, h = rc.bottom - rc.top;
         HWND vh = nullptr;
         if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *)>("user32", "CreateWindowExW"))
             vh = cw(0, kCls, kEmpty, style, 0, 0, w, h, parent, nullptr, nullptr, nullptr);
-        if (lk) lk->lock();
+        if (lk) pthread_mutex_lock(lk);
         if (by_alias(alias)) {
             if (vh) {
-                if (lk) lk->unlock();
+                if (lk) pthread_mutex_unlock(lk);
                 if (auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) dw(vh);
-                if (lk) lk->lock();
+                if (lk) pthread_mutex_lock(lk);
             }
             delete d;
             return !element.empty() && !(flags & MCI_OPEN_ALIAS) ? MCIERR_DEVICE_OPEN : MCIERR_DUPLICATE_ALIAS;
@@ -1006,13 +1032,13 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (from >= len && !(flags & MCI_FROM)) from = 0;   /* at the end: a new play starts over (Windows) */
         stop_player(d);
         {
-            std::lock_guard<std::mutex> l(d->lock);
+            tt::ScopedLock l(d->lock);
             d->pos_ms = d->from_ms = from; d->to_ms = to;
             d->repeat = flags & MCI_DGV_PLAY_REPEAT && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO;
             if ((flags & MCI_NOTIFY) && p) { d->notify_hwnd = (HWND)p->dwCallback; d->notify_pending = true; }
         }
         if (MCIERROR r2 = start_player(d)) {
-            std::lock_guard<std::mutex> l(d->lock);
+            tt::ScopedLock l(d->lock);
             d->notify_pending = false;
             return r2;
         }
@@ -1022,9 +1048,9 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             HANDLE ev = d->end_event;
             uint64_t gen = d->play_gen;
             d->waiters++;
-            if (cx.lk) cx.lk->unlock();
+            if (cx.lk) pthread_mutex_unlock(cx.lk);
             K32(DWORD (WINAPI *)(HANDLE, DWORD), "WaitForSingleObject")(ev, 0xFFFFFFFF);
-            if (cx.lk) cx.lk->lock();
+            if (cx.lk) pthread_mutex_lock(cx.lk);
             d->waiters--;
             if (d->closed) {
                 if (!d->waiters) {
@@ -1036,7 +1062,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             }   /* closed meanwhile by another thread */
             if (d->play_gen != gen) return 0;   /* superseded by another play: that one keeps playing (bug: the waiter stopped it) */
             bool z, paused;
-            { std::lock_guard<std::mutex> l(d->lock); z = d->zombie; paused = d->paused; }
+            { tt::ScopedLock l(d->lock); z = d->zombie; paused = d->paused; }
             if (!paused) stop_player(d, false);
             if (z) destroy(d, cx.lk);
         }
@@ -1047,22 +1073,22 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if (needs_media) return MCIERR_UNSUPPORTED_FUNCTION;
         if (msg == MCI_PAUSE) {
             bool was = false;
-            { std::lock_guard<std::mutex> l(d->lock); was = d->running; }
+            { tt::ScopedLock l(d->lock); was = d->running; }
             if (was) {
                 stop_player(d, false);
-                std::lock_guard<std::mutex> l(d->lock);
+                tt::ScopedLock l(d->lock);
                 d->paused = true;
             }
         } else {
             stop_player(d);
-            { std::lock_guard<std::mutex> l(d->lock); d->paused = false; }
+            { tt::ScopedLock l(d->lock); d->paused = false; }
             if (d->auto_open) { destroy(d, cx.lk); return 0; }
         }
         break;
     case MCI_RESUME: {
         if (needs_media) return MCIERR_UNSUPPORTED_FUNCTION;
         bool p;
-        { std::lock_guard<std::mutex> l(d->lock); p = d->paused; }
+        { tt::ScopedLock l(d->lock); p = d->paused; }
         if (p) if (MCIERROR r2 = start_player(d)) return r2;
         break;
     }
@@ -1075,7 +1101,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         double len = d->length(), to = flags & MCI_SEEK_TO_END ? len : 0;
         if (flags & MCI_TO) { if (!p) return MCIERR_NULL_PARAMETER_BLOCK; to = to_ms(d, p->dwTo); if (to > len + 0.5) return MCIERR_OUTOFRANGE; }
         stop_player(d);
-        std::lock_guard<std::mutex> l(d->lock);
+        tt::ScopedLock l(d->lock);
         d->pos_ms = to; d->paused = false;
         break;
     }
@@ -1105,7 +1131,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         case MCI_STATUS_NUMBER_OF_TRACKS: v = 1; break;
         case MCI_STATUS_CURRENT_TRACK: v = 1; break;
         case MCI_STATUS_MODE: {
-            std::lock_guard<std::mutex> l(d->lock);
+            tt::ScopedLock l(d->lock);
             v = !media && d->devtype != MCI_DEVTYPE_WAVEFORM_AUDIO ? MCI_MODE_STOP : d->paused ? MCI_MODE_PAUSE : d->running ? MCI_MODE_PLAY : MCI_MODE_STOP;
             break;
         }
@@ -1205,7 +1231,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if ((flags & MCI_SEQ_SET_TEMPO) && d->devtype == MCI_DEVTYPE_SEQUENCER) {   /* beats per minute (bug: accepted and ignored) */
             if (!p->dwTempo || p->dwTempo > 10000) return MCIERR_OUTOFRANGE;
             bool was;
-            { std::lock_guard<std::mutex> l(d->lock); was = d->running && !d->paused; }
+            { tt::ScopedLock l(d->lock); was = d->running && !d->paused; }
             if (was) stop_player(d, false);
             d->tempo_bpm = p->dwTempo;
             if (was) if (MCIERROR r2 = start_player(d)) return r2;
@@ -1253,9 +1279,9 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             if (d->video_hwnd) {
                 HWND vh = d->video_hwnd;
                 RECT rc = { 0, 0, d->video_w, d->video_h };
-                if (cx.lk) cx.lk->unlock();
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
                 if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *)>("user32", "GetClientRect")) gcr(vh, &rc);
-                if (cx.lk) cx.lk->lock();
+                if (cx.lk) pthread_mutex_lock(cx.lk);
                 p->rc = rc;
                 d = by_id(id);
             } else if (d->video_w > 0 && d->video_h > 0) {
@@ -1287,11 +1313,11 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 /* mciSendCommand: MCI_OPEN's strings come from the parameter block */
 MCIERROR send_command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, bool wide)
 {
-    std::unique_lock<std::mutex> l(cmd_lock);
+    tt::ScopedLock l(cmd_lock);
     Ctx cx{ wide };
-    cx.lk = &l;
+    cx.lk = &cmd_lock;
     if (msg == MCI_OPEN) {
-        reap(&l);
+        reap(&cmd_lock);
         OPEN_PARMS *p = (OPEN_PARMS *)param;
         if (!p) return MCIERR_NULL_PARAMETER_BLOCK;
         auto s = [&](const void *v) { return wide ? from_w((const WCHAR *)v) : from_a((const char *)v); };
@@ -1303,7 +1329,7 @@ MCIERROR send_command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, bool wide
         if (flags & MCI_OPEN_ELEMENT) { if (flags & MCI_OPEN_ELEMENT_ID) return MCIERR_UNSUPPORTED_FUNCTION; elem = s(p->lpstrElementName); }
         if (flags & MCI_OPEN_ALIAS) { if (!p->lpstrAlias) return MCIERR_NULL_PARAMETER_BLOCK; alias = s(p->lpstrAlias); }
         Device *d = nullptr;
-        MCIERROR r = do_open(flags, p, type, elem, alias, &d, &l);
+        MCIERROR r = do_open(flags, p, type, elem, alias, &d, &cmd_lock);
         if (!r && (flags & MCI_NOTIFY)) post_notify((HWND)p->dwCallback, MCI_NOTIFY_SUCCESSFUL, d->id);
         return r;
     }
@@ -1378,8 +1404,8 @@ const char *format_name(DWORD f)
 
 MCIERROR send_string(const str &cmd, str *result, HWND cb)
 {
-    std::unique_lock<std::mutex> l(cmd_lock);
-    reap(&l);
+    tt::ScopedLock l(cmd_lock);
+    reap(&cmd_lock);
     Parser ps{};
     if (MCIERROR r = tokenize(cmd, &ps.t)) return r;
     if (ps.t.empty()) return MCIERR_MISSING_COMMAND_STRING;
@@ -1403,7 +1429,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
     pb.gen.dwCallback = (DWORD_PTR)cb;
     DWORD flags = 0;
     Ctx cx{ true };
-    cx.lk = &l;
+    cx.lk = &cmd_lock;
 
     if (msg == MCI_SOUND) {
         str name;
@@ -1439,7 +1465,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
         if (!(flags & MCI_OPEN_TYPE) && type_by_name(dev)) { type = dev; flags |= MCI_OPEN_TYPE; }
         else flags |= MCI_OPEN_ELEMENT;
         Device *d = nullptr;
-        MCIERROR r = do_open(flags, &pb.open, type, flags & MCI_OPEN_ELEMENT ? dev : str(), alias, &d, &l);
+        MCIERROR r = do_open(flags, &pb.open, type, flags & MCI_OPEN_ELEMENT ? dev : str(), alias, &d, &cmd_lock);
         if (r) return r;
         if (result) *result = std::to_string(d->id);
         if (flags & MCI_NOTIFY) post_notify(cb, MCI_NOTIFY_SUCCESSFUL, d->id);
@@ -1474,7 +1500,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             bool type = type_by_name(dev) != nullptr;
             if (!type && !type_by_ext(ext_of(dev))) return MCIERR_INVALID_DEVICE_NAME;
             for (size_t k = ps.i; k < ps.t.size(); k++) if (!ps.t[k].quoted && ieq(ps.t[k].s, "notify")) return MCIERR_NOTIFY_ON_AUTO_OPEN;
-            MCIERROR r = do_open(type ? MCI_OPEN_TYPE : MCI_OPEN_ELEMENT, nullptr, type ? dev : str(), type ? str() : dev, str(), &d, &l);
+            MCIERROR r = do_open(type ? MCI_OPEN_TYPE : MCI_OPEN_ELEMENT, nullptr, type ? dev : str(), type ? str() : dev, str(), &d, &cmd_lock);
             if (r) return r;
             id = d->id;
             if (msg == MCI_PLAY) d->auto_open = true;
@@ -1676,7 +1702,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
     }
     if (autoclose) {
         Device *ad = by_id(id);
-        if (ad) destroy(ad, &l);
+        if (ad) destroy(ad, &cmd_lock);
     }
     return r;
 }
@@ -1813,8 +1839,8 @@ static UINT device_id(const str &name)
 {
     if (name.empty()) return 0;
     if (ieq(name, "all")) return MCI_ALL_DEVICE_ID;
-    std::unique_lock<std::mutex> l(cmd_lock);
-    reap(&l);
+    tt::ScopedLock l(cmd_lock);
+    reap(&cmd_lock);
     Device *d = by_alias(name);
     return d ? d->id : 0;
 }
@@ -1826,8 +1852,8 @@ static WINAPI UINT tt_mciGetDeviceIDFromElementIDW(DWORD elem, const WCHAR *type
     if (!type || !tt_safe_wcsnlen(type, 256, &len) || len == 0 || len == 256) return 0;
     std::u16string wtype((const char16_t *)type, len);
     str tname = from_w((const WCHAR *)wtype.c_str());
-    std::unique_lock<std::mutex> l(cmd_lock);
-    reap(&l);
+    tt::ScopedLock l(cmd_lock);
+    reap(&cmd_lock);
     for (Device *d : devices) {
         if (!d->closed && d->has_element_id && d->element_id == elem && ieq(d->type, tname))
             return d->id;
@@ -1847,7 +1873,7 @@ static WINAPI UINT tt_mciGetDeviceIDFromElementIDA(DWORD elem, const char *type)
 }
 static WINAPI BOOL tt_mciSetYieldProc(UINT id, void *proc, DWORD data)
 {
-    std::unique_lock<std::mutex> l(cmd_lock);
+    tt::ScopedLock l(cmd_lock);
     Device *d = by_id(id);
     if (!d) return FALSE;
     d->yield_proc = proc; d->yield_data = data;
@@ -1855,7 +1881,7 @@ static WINAPI BOOL tt_mciSetYieldProc(UINT id, void *proc, DWORD data)
 }
 static WINAPI void *tt_mciGetYieldProc(UINT id, DWORD *data)
 {
-    std::unique_lock<std::mutex> l(cmd_lock);
+    tt::ScopedLock l(cmd_lock);
     Device *d = by_id(id);
     if (!d) return nullptr;
     if (data) *data = d->yield_data;
@@ -1863,7 +1889,7 @@ static WINAPI void *tt_mciGetYieldProc(UINT id, DWORD *data)
 }
 static WINAPI HANDLE tt_mciGetCreatorTask(UINT id)
 {
-    std::unique_lock<std::mutex> l(cmd_lock);
+    tt::ScopedLock l(cmd_lock);
     return by_id(id) ? (HANDLE)(ULONG_PTR)K32(DWORD (WINAPI *)(void), "GetCurrentThreadId")() : nullptr;
 }
 static WINAPI BOOL tt_mciExecute(const char *cmd)
@@ -1888,7 +1914,7 @@ static WINAPI BOOL tt_mciDriverNotify(HWND cb, UINT id, UINT status)
 static WINAPI UINT tt_mciDriverYield(UINT id)
 {
     void *proc; DWORD data;
-    { std::unique_lock<std::mutex> l(cmd_lock); Device *d = by_id(id); proc = d ? d->yield_proc : nullptr; data = d ? d->yield_data : 0; }
+    { tt::ScopedLock l(cmd_lock); Device *d = by_id(id); proc = d ? d->yield_proc : nullptr; data = d ? d->yield_data : 0; }
     if (!proc) {   /* no procedure: deliver pending sent messages, so a waiting driver keeps its windows answering */
         char msg[48];
         api<BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW")(msg, nullptr, 0, 0, 1 /* PM_REMOVE */ | 0x400000 /* PM_QS_SENDMESSAGE */);
@@ -1898,13 +1924,13 @@ static WINAPI UINT tt_mciDriverYield(UINT id)
 }
 static WINAPI DWORD_PTR tt_mciGetDriverData(UINT id)
 {
-    std::unique_lock<std::mutex> l(cmd_lock);
+    tt::ScopedLock l(cmd_lock);
     Device *d = by_id(id);
     return d ? d->driver_data : 0;
 }
 static WINAPI BOOL tt_mciSetDriverData(UINT id, DWORD_PTR data)
 {
-    std::unique_lock<std::mutex> l(cmd_lock);
+    tt::ScopedLock l(cmd_lock);
     Device *d = by_id(id);
     if (!d) return FALSE;
     d->driver_data = data;
@@ -1922,14 +1948,14 @@ static WINAPI UINT tt_mciLoadCommandResource(HMODULE inst, const WCHAR *name, UI
     HANDLE g = rs ? K32(HANDLE (WINAPI *)(HMODULE, HANDLE), "LoadResource")(inst, rs) : nullptr;
     const void *t = g ? K32(const void *(WINAPI *)(HANDLE), "LockResource")(g) : nullptr;
     if (!t) return MCI_NO_COMMAND_TABLE;
-    std::unique_lock<std::mutex> l(cmd_lock);
+    tt::ScopedLock l(cmd_lock);
     for (UINT i = 1; i < MAX_TABLES; i++) if (!cmd_tables[i])   /* 0 is the core table */
         { cmd_tables[i] = t; return i; }
     return MCI_NO_COMMAND_TABLE;
 }
 static WINAPI BOOL tt_mciFreeCommandResource(UINT table)
 {
-    std::unique_lock<std::mutex> l(cmd_lock);
+    tt::ScopedLock l(cmd_lock);
     if (!table || table >= MAX_TABLES || !cmd_tables[table]) return FALSE;
     cmd_tables[table] = nullptr;
     return TRUE;

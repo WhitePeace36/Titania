@@ -37,12 +37,10 @@
 #include "midi_synth.h"
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <deque>
-#include <mutex>
 #include <vector>
-#include <chrono>
 #include <fcntl.h>
+#include <time.h>
 #include <unistd.h>
 
 using namespace tt_wmm;
@@ -90,8 +88,8 @@ enum : uint8_t { EV_SHORT = 1, EV_SYSEX = 2, EV_NOTES_OFF = 3, EV_VOLUME = 4, EV
 constexpr uint32_t RING = 1u << 20, MAX_SYSEX = 1u << 16, EV_HDR = 12;   /* events wait in it for their frame: room for ~65000 */
 
 struct Synth {
-    std::mutex lock;                     /* handle table and producers (never taken by the render thread) */
-    std::mutex life;                     /* start/stop of the render thread */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* handle table and producers (never taken by the render thread) */
+    pthread_mutex_t life = PTHREAD_MUTEX_INITIALIZER;   /* start/stop of the render thread */
     int users = 0;
     tt_midi::Engine *engine = nullptr;   /* created by the first render thread, kept for the process */
     unsigned rate = 0;
@@ -104,14 +102,14 @@ struct Synth {
     /* render thread */
     HANDLE thread = nullptr, event = nullptr;
     std::atomic<bool> quit{false};
-    std::condition_variable cv;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     bool ready = false;
     HRESULT init_hr = S_OK;
 };
 Synth g;
 
 /* appends one event; false when the render thread has not made room within 200 ms. Called with g.lock held. */
-bool ring_push(std::unique_lock<std::mutex> &l, uint8_t type, const void *data, uint32_t len, uint64_t when = 0)
+bool ring_push(uint8_t type, const void *data, uint32_t len, uint64_t when = 0)
 {
     uint32_t need = EV_HDR + ((len + 3) & ~3u);
     for (int tries = 0; ; tries++) {
@@ -136,7 +134,6 @@ bool ring_push(std::unique_lock<std::mutex> &l, uint8_t type, const void *data, 
          * server takes nothing). Windows never blocks here: give up after ~30 ms, holding the lock
          * (bug: up to a second per message, the lock dropped meanwhile) */
         if (tries >= 30) return false;
-        (void)l;
         api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(1);
     }
 }
@@ -280,11 +277,11 @@ DWORD WINAPI render_thread(void *)
     }
     uint32_t vol_cur = g.volume.load();   /* midiOutSetVolume: from here on its events, applied at their frames */
     {
-        std::lock_guard<std::mutex> l(g.life);
+        tt::ScopedLock l(g.life);
         g.init_hr = hr;
         g.ready = true;
     }
-    g.cv.notify_all();
+    pthread_cond_broadcast(&g.cv);
     if (hr != S_OK) return 1;
     /* the dump is a timeline of what is heard: time the server did not take (a stall, an underrun, a
      * process that was not scheduled, a stopped idle stream) is written as silence, so dump frame n is
@@ -529,14 +526,14 @@ DWORD WINAPI render_thread(void *)
  * returned while the first was still starting the thread, and kept a handle after a failed start) */
 MMRESULT synth_acquire()
 {
-    std::unique_lock<std::mutex> l(g.life);
+    tt::ScopedLock l(g.life);
     if (g.users++ == 0) {
         g.quit = false; g.ready = false; g.idle = false;
         g.event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         g.thread = g.event ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, render_thread, nullptr, 0, nullptr) : nullptr;
         if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; }
     }
-    g.cv.wait(l, [] { return g.ready; });
+    while (!g.ready) pthread_cond_wait(&g.cv, &g.life);
     if (g.init_hr == S_OK) return MMSYSERR_NOERROR;
     if (--g.users == 0) {
         tt_log("midi: no audio stream for the synthesiser (hr %#x)\n", (unsigned)g.init_hr);
@@ -550,7 +547,7 @@ MMRESULT synth_acquire()
 }
 void synth_release()
 {
-    std::lock_guard<std::mutex> l(g.life);
+    tt::ScopedLock l(g.life);
     if (--g.users) return;
     g.quit = true;
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(g.event);
@@ -580,20 +577,20 @@ struct MidiOut {
     bool closing = false; /* g.lock: close_handle claimed this handle */
 };
 std::vector<MidiOut *> handles;   /* under g.lock */
-std::condition_variable handles_idle;
+pthread_cond_t handles_idle = PTHREAD_COND_INITIALIZER;
 MidiOut *find_locked(HANDLE h) { for (auto *o : handles) if ((HANDLE)o == h && !o->closing) return o; return nullptr; }
 struct MidiOutUse {
     MidiOut *o = nullptr;
     explicit MidiOutUse(HANDLE h)
     {
-        std::lock_guard<std::mutex> l(g.lock);
+        tt::ScopedLock l(g.lock);
         if (MidiOut *x = find_locked(h)) { o = x; o->users++; }
     }
     ~MidiOutUse()
     {
         if (!o) return;
-        std::lock_guard<std::mutex> l(g.lock);
-        if (!--o->users && o->closing) handles_idle.notify_all();
+        tt::ScopedLock l(g.lock);
+        if (!--o->users && o->closing) pthread_cond_broadcast(&handles_idle);
     }
     MidiOutUse(const MidiOutUse &) = delete;
     MidiOutUse &operator=(const MidiOutUse &) = delete;
@@ -619,8 +616,8 @@ void callback(MidiOut *o, UINT msg, DWORD_PTR p1)
     fire_cb({ (HANDLE)o, o->cb_type, o->cb, o->inst }, msg, p1);
 }
 
-/* a short message with running status resolved; system common/realtime messages do nothing on a synth */
-MMRESULT send_short(std::unique_lock<std::mutex> &l, MidiOut *o, BYTE *running, DWORD msg, uint64_t when = 0)
+/* a short message with running status resolved; system common/realtime messages do nothing on a synth. Called with g.lock held. */
+MMRESULT send_short(MidiOut *o, BYTE *running, DWORD msg, uint64_t when = 0)
 {
     BYTE st = msg & 0xFF;
     if (st < 0x80) {
@@ -634,7 +631,7 @@ MMRESULT send_short(std::unique_lock<std::mutex> &l, MidiOut *o, BYTE *running, 
     msg &= 0x7F7FFF;
     /* the handle's notes change only once the message is queued (bug: a dropped note-off left the
      * note unreleasable by close/reset) */
-    if (!ring_push(l, EV_SHORT, &msg, 4, when)) return MIDIERR_NOTREADY;
+    if (!ring_push(EV_SHORT, &msg, 4, when)) return MIDIERR_NOTREADY;
     unsigned c = msg & 0xF, d1 = (msg >> 8) & 0x7F, d2 = (msg >> 16) & 0x7F;
     switch (msg & 0xF0) {
     case 0x90: if (d2) { o->on[c][d1 >> 3] |= (uint8_t)(1 << (d1 & 7)); break; } [[fallthrough]];
@@ -647,8 +644,8 @@ MMRESULT send_short(std::unique_lock<std::mutex> &l, MidiOut *o, BYTE *running, 
     }
     return MMSYSERR_NOERROR;
 }
-/* note-offs for what this handle has sounding, sustain off where it held the pedal */
-void release_owned(std::unique_lock<std::mutex> &l, MidiOut *o)
+/* note-offs for what this handle has sounding, sustain off where it held the pedal. Called with g.lock held. */
+void release_owned(MidiOut *o)
 {
     /* one event however many notes (bug: one blocking push per note on close/reset) */
     uint8_t bits[16 * 16 + 2];
@@ -656,12 +653,12 @@ void release_owned(std::unique_lock<std::mutex> &l, MidiOut *o)
     bits[256] = (uint8_t)o->sustain; bits[257] = (uint8_t)(o->sustain >> 8);
     bool any = o->sustain;
     for (unsigned i = 0; i < 256 && !any; i++) any = bits[i];
-    if (!any || ring_push(l, EV_RELEASE, bits, sizeof bits)) { memset(o->on, 0, sizeof o->on); o->sustain = 0; }
+    if (!any || ring_push(EV_RELEASE, bits, sizeof bits)) { memset(o->on, 0, sizeof o->on); o->sustain = 0; }
     o->running = 0;
 }
 /* raw MIDI bytes of a long message: complete SysEx messages go to the synthesiser, a message cut at
- * the end of the buffer is kept for the next one; SysEx too long for the ring is ignored */
-MMRESULT send_long(std::unique_lock<std::mutex> &l, MidiOut *o, const BYTE *p, DWORD n, uint64_t when = 0)
+ * the end of the buffer is kept for the next one; SysEx too long for the ring is ignored. Called with g.lock held. */
+MMRESULT send_long(MidiOut *o, const BYTE *p, DWORD n, uint64_t when = 0)
 {
     for (DWORD i = 0; i < n; i++) {
         BYTE b = p[i];
@@ -672,7 +669,7 @@ MMRESULT send_long(std::unique_lock<std::mutex> &l, MidiOut *o, const BYTE *p, D
         if (o->sysex.size() < MAX_SYSEX) o->sysex.push_back(b);
         if (b == 0xF7) {
             bool fits = o->sysex.size() < MAX_SYSEX;   /* bug: SysEx too long for the ring answered MIDIERR_NOTREADY */
-            bool ok = !fits || ring_push(l, EV_SYSEX, o->sysex.data(), (uint32_t)o->sysex.size(), when);
+            bool ok = !fits || ring_push(EV_SYSEX, o->sysex.data(), (uint32_t)o->sysex.size(), when);
             o->sysex.clear();
             if (!ok) return MIDIERR_NOTREADY;
         }
@@ -689,7 +686,7 @@ bool check_callback(DWORD_PTR cb, DWORD flags)
 bool resolve(HANDLE h, UINT *dev)
 {
     {
-        std::lock_guard<std::mutex> l(g.lock);
+        tt::ScopedLock l(g.lock);
         if (MidiOut *o = find_locked(h)) { *dev = o->dev; return true; }
     }
     UINT_PTR v = (UINT_PTR)h;
@@ -701,8 +698,8 @@ bool resolve(HANDLE h, UINT *dev)
 /* ================================================================ streams */
 struct Stream {
     MidiOut *out = nullptr;
-    std::mutex lock;
-    std::condition_variable cv;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv;
     std::deque<MIDIHDR_ *> q;
     DWORD off = 0;                 /* next event in q.front() */
     bool playing = false, quit = false, idle = true, self_close = false;
@@ -712,6 +709,18 @@ struct Stream {
     BYTE running = 0;
     HANDLE thread = nullptr;
     DWORD tid = 0;
+
+    Stream()
+    {
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&cv, &a);
+        pthread_condattr_destroy(&a);
+    }
+    ~Stream() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&lock); }
+    Stream(const Stream &) = delete;
+    Stream &operator=(const Stream &) = delete;
 
     bool smpte() const { return timediv & 0x8000; }
     double us_per_tick() const   /* tempo is never 0 (MEVT_TEMPO 0 ignored, MIDIPROP_SET 0 refused) */
@@ -729,15 +738,27 @@ struct Stream {
     uint64_t wall_of(double tick) const { double d = (tick - base_ticks) * us_per_tick() * 10.0; return base_time + (uint64_t)(d > 0 ? d : 0); }
 };
 
+void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
+{
+    if (us < 0) us = 0;
+    if (us > 1000000000LL) us = 1000000000LL;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += (time_t)(us / 1000000LL);
+    ts.tv_nsec += (long)((us % 1000000LL) * 1000LL);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_clockwait(cv, m, CLOCK_MONOTONIC, &ts);
+}
+
 DWORD WINAPI player(void *arg)
 {
     Stream *s = (Stream *)arg;
     tt_mmcss_scope mmcss("Audio");
-    std::unique_lock<std::mutex> l(s->lock);
+    pthread_mutex_lock(&s->lock);
     while (!s->quit) {
         if (!s->playing || s->q.empty()) {
             if (s->q.empty()) s->idle = true;
-            s->cv.wait(l);
+            pthread_cond_wait(&s->cv, &s->lock);
             continue;
         }
         MIDIHDR_ *h = s->q.front();
@@ -745,9 +766,9 @@ DWORD WINAPI player(void *arg)
             s->q.pop_front();
             s->off = 0;
             h->dwFlags = (h->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE;
-            l.unlock();
+            pthread_mutex_unlock(&s->lock);
             callback(s->out, MOM_DONE, (DWORD_PTR)h);
-            l.lock();
+            pthread_mutex_lock(&s->lock);
             continue;
         }
         const BYTE *e = (const BYTE *)h->lpData + s->off;
@@ -758,7 +779,7 @@ DWORD WINAPI player(void *arg)
         double due = s->last_tick + delta;
         if (el < due) {
             double us = (due - el) * s->us_per_tick();
-            s->cv.wait_for(l, std::chrono::microseconds((int64_t)(us < 1e6 ? us : 1e6) + 1));
+            cond_wait_us(&s->cv, &s->lock, (int64_t)(us < 1e6 ? us : 1e6) + 1);
             continue;
         }
         s->last_tick = due;
@@ -768,31 +789,31 @@ DWORD WINAPI player(void *arg)
         s->off = whole ? s->off + size : h->dwBytesRecorded;
         BYTE type = (BYTE)(ev >> 24) & ~0x40;
         if (type == MEVT_SHORTMSG) {
-            std::unique_lock<std::mutex> gl(g.lock);
-            send_short(gl, s->out, &s->running, ev & 0xFFFFFF, when);
+            tt::ScopedLock gl(g.lock);
+            send_short(s->out, &s->running, ev & 0xFFFFFF, when);
         } else if (type == MEVT_TEMPO) {
             /* a tempo of 0 is ignored (bug: it made the clock inf/NaN for the rest of the stream) */
             if (ev & 0xFFFFFF) { s->rebase(when > now ? now : when); s->tempo = ev & 0xFFFFFF; }
         } else if (type == MEVT_LONGMSG && whole) {
-            std::unique_lock<std::mutex> gl(g.lock);
-            send_long(gl, s->out, e + 12, ev & 0xFFFFFF, when);
+            tt::ScopedLock gl(g.lock);
+            send_long(s->out, e + 12, ev & 0xFFFFFF, when);
         }
         if (ev & MEVT_F_CALLBACK) {
             h->dwOffset = at;
-            l.unlock();
+            pthread_mutex_unlock(&s->lock);
             callback(s->out, MOM_POSITIONCB, (DWORD_PTR)h);
-            l.lock();
+            pthread_mutex_lock(&s->lock);
         }
     }
     bool self = s->self_close;
     MidiOut *o = s->out;
-    l.unlock();
+    pthread_mutex_unlock(&s->lock);
     if (self) {
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
         delete s;
         {
-            std::unique_lock<std::mutex> gl(g.lock);
-            release_owned(gl, o);
+            tt::ScopedLock gl(g.lock);
+            release_owned(o);
         }
         callback(o, MOM_CLOSE, 0);
         tt::kill_magic(o->magic);
@@ -808,7 +829,7 @@ void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
     std::vector<MIDIHDR_ *> local_done;
     std::vector<MIDIHDR_ *> &done = done_out ? *done_out : local_done;
     {
-        std::lock_guard<std::mutex> l(s->lock);
+        tt::ScopedLock l(s->lock);
         for (auto *h : s->q) { h->dwFlags = (h->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE; done.push_back(h); }
         s->q.clear();
         s->off = 0;
@@ -816,10 +837,10 @@ void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
         s->base_ticks = s->base_ms = s->last_tick = 0;
         s->idle = true;
     }
-    s->cv.notify_all();
+    pthread_cond_broadcast(&s->cv);
     {
-        std::unique_lock<std::mutex> l(g.lock);
-        release_owned(l, s->out);
+        tt::ScopedLock l(g.lock);
+        release_owned(s->out);
     }
     if (!done_out) for (auto *h : done) callback(s->out, MOM_DONE, (DWORD_PTR)h);
 }
@@ -844,7 +865,7 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
         }
     }
     {
-        std::lock_guard<std::mutex> l(g.lock);
+        tt::ScopedLock l(g.lock);
         handles.push_back(o);
     }
     *out = (HANDLE)o;
@@ -853,7 +874,7 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
 }
 
 /* Active midiConnect handle pairs (lock order: MidiOutUse ref held before g_midi_conn_lock; never take g.lock under g_midi_conn_lock) */
-static std::mutex g_midi_conn_lock;
+static pthread_mutex_t g_midi_conn_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<HANDLE, HANDLE>> g_midi_conns;
 
 MMRESULT close_handle(HANDLE h, bool is_stream = false)
@@ -865,20 +886,20 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         MidiOut *chk = u.get();
         if (!chk) return MMSYSERR_INVALHANDLE;
         if (chk->strm) {
-            std::lock_guard<std::mutex> sl(chk->strm->lock);
+            tt::ScopedLock sl(chk->strm->lock);
             if (!chk->strm->q.empty()) return MIDIERR_STILLPLAYING;
         }
     }
     MidiOut *o = nullptr;
     {
-        std::unique_lock<std::mutex> l(g.lock);
+        tt::ScopedLock l(g.lock);
         o = find_locked(h);
         if (!o || (is_stream && !o->strm)) return MMSYSERR_INVALHANDLE;
         o->closing = true;
-        handles_idle.wait(l, [o] { return o->users == 0; });
+        while (o->users != 0) pthread_cond_wait(&handles_idle, &g.lock);
     }
     {
-        std::lock_guard<std::mutex> lk(g_midi_conn_lock);
+        tt::ScopedLock lk(g_midi_conn_lock);
         g_midi_conns.erase(std::remove_if(g_midi_conns.begin(), g_midi_conns.end(),
                                           [h](const std::pair<HANDLE, HANDLE> &p) { return p.first == h || p.second == h; }),
                            g_midi_conns.end());
@@ -889,37 +910,37 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         } else {
             bool busy = false;
             {
-                std::lock_guard<std::mutex> sl(o->strm->lock);
+                tt::ScopedLock sl(o->strm->lock);
                 busy = !o->strm->q.empty();
             }
             if (busy) {
-                std::lock_guard<std::mutex> l(g.lock);
+                tt::ScopedLock l(g.lock);
                 o->closing = false;
                 return MIDIERR_STILLPLAYING;
             }
         }
     }
     {
-        std::lock_guard<std::mutex> l(g.lock);
+        tt::ScopedLock l(g.lock);
         auto it = std::find(handles.begin(), handles.end(), o);
         if (it != handles.end()) handles.erase(it);
     }
     if (Stream *s = o->strm) {
         bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == s->tid;
         {
-            std::lock_guard<std::mutex> l(s->lock);
+            tt::ScopedLock l(s->lock);
             s->quit = true;
             if (self) s->self_close = true;
         }
-        s->cv.notify_all();
+        pthread_cond_broadcast(&s->cv);
         if (self) return MMSYSERR_NOERROR;
         api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(s->thread, 0xFFFFFFFF);   /* never free under the player */
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
         delete s;
     }
     {
-        std::unique_lock<std::mutex> l(g.lock);
-        release_owned(l, o);
+        tt::ScopedLock l(g.lock);
+        release_owned(o);
     }
     callback(o, MOM_CLOSE, 0);
     tt::kill_magic(o->magic);
@@ -992,10 +1013,10 @@ static WINAPI MMRESULT tt_midiOutOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_
 static WINAPI MMRESULT tt_midiOutClose(HANDLE h) { return close_handle(h); }
 static WINAPI MMRESULT tt_midiOutShortMsg(HANDLE h, DWORD msg)
 {
-    std::unique_lock<std::mutex> l(g.lock);
+    tt::ScopedLock l(g.lock);
     MidiOut *o = find_locked(h);
     if (!o) return MMSYSERR_INVALHANDLE;
-    return send_short(l, o, &o->running, msg);
+    return send_short(o, &o->running, msg);
 }
 static WINAPI MMRESULT tt_midiOutPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
@@ -1022,13 +1043,13 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
     if (!(hdr->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     CbInfo cb;
     {
-        std::unique_lock<std::mutex> l(g.lock);
+        tt::ScopedLock l(g.lock);
         MidiOut *o = find_locked(h);
         if (MMRESULT r = check_hdr(o, hdr, size)) return r;
         if (hdr->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
         if (!hdr->lpData && hdr->dwBufferLength) return MMSYSERR_INVALPARAM;
         hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
-        MMRESULT r = send_long(l, o, (const BYTE *)hdr->lpData, hdr->dwBufferLength);
+        MMRESULT r = send_long(o, (const BYTE *)hdr->lpData, hdr->dwBufferLength);
         hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | (r ? 0 : MHDR_DONE);
         if (r) return r;
         cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
@@ -1048,9 +1069,9 @@ static WINAPI MMRESULT tt_midiOutReset(HANDLE h)
             cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
             stream_stop(o->strm, &done);
         } else {
-            std::unique_lock<std::mutex> l(g.lock);
+            tt::ScopedLock l(g.lock);
             o->sysex.clear();
-            release_owned(l, o);   /* this handle's notes: other handles keep theirs */
+            release_owned(o);   /* this handle's notes: other handles keep theirs */
             return MMSYSERR_NOERROR;
         }
     }
@@ -1062,7 +1083,7 @@ static WINAPI MMRESULT tt_midiOutGetVolume(HANDLE h, DWORD *v)
     UINT dev;
     if (!resolve(h, &dev)) return MMSYSERR_INVALHANDLE;
     if (!v) return MMSYSERR_INVALPARAM;
-    std::lock_guard<std::mutex> l(g.lock);
+    tt::ScopedLock l(g.lock);
     *v = dev == MIDI_MAPPER ? g.mapper_volume : g.volume.load();
     return MMSYSERR_NOERROR;
 }
@@ -1070,11 +1091,11 @@ static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v)
 {
     UINT dev;
     if (!resolve(h, &dev)) return MMSYSERR_INVALHANDLE;
-    std::unique_lock<std::mutex> ul(g.lock);
+    tt::ScopedLock ul(g.lock);
     if (dev == MIDI_MAPPER) g.mapper_volume = v;   /* the mapper forwards to the synth */
     g.volume.store(v);
     /* in step with the notes around it (it takes effect at the same latency) */
-    bool ok = g.users ? ring_push(ul, EV_VOLUME, &v, 4) : true;
+    bool ok = g.users ? ring_push(EV_VOLUME, &v, 4) : true;
     return ok ? MMSYSERR_NOERROR : MIDIERR_NOTREADY;
 }
 static WINAPI MMRESULT tt_midiOutGetID(HANDLE h, UINT *id)
@@ -1114,7 +1135,7 @@ static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
     MidiOutUse u_out(out), u_in(in);
     if (!u_out.get() || !u_in.get()) return MMSYSERR_INVALHANDLE;
     if (reserved != nullptr) return MMSYSERR_INVALPARAM;
-    std::lock_guard<std::mutex> lk(g_midi_conn_lock);
+    tt::ScopedLock lk(g_midi_conn_lock);
     for (const auto &p : g_midi_conns) {
         if (p.first == in && p.second == out) return MMSYSERR_NOERROR;
     }
@@ -1127,7 +1148,7 @@ static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
     MidiOutUse u_out(out), u_in(in);
     if (!u_out.get() || !u_in.get()) return MMSYSERR_INVALHANDLE;
     if (reserved != nullptr) return MMSYSERR_INVALPARAM;
-    std::lock_guard<std::mutex> lk(g_midi_conn_lock);
+    tt::ScopedLock lk(g_midi_conn_lock);
     auto it = std::find(g_midi_conns.begin(), g_midi_conns.end(), std::make_pair(in, out));
     if (it == g_midi_conns.end()) return MMSYSERR_INVALHANDLE;
     g_midi_conns.erase(it);
@@ -1159,12 +1180,12 @@ static WINAPI MMRESULT tt_midiStreamOut(HANDLE h, MIDIHDR_ *hdr, UINT size)
     if (!(hdr->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     Stream *s = o->strm;
     {
-        std::lock_guard<std::mutex> l(s->lock);
+        tt::ScopedLock l(s->lock);
         if (hdr->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
         hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE | MHDR_ISSTRM;
         s->q.push_back(hdr);
     }
-    s->cv.notify_all();
+    pthread_cond_broadcast(&s->cv);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiStreamPause(HANDLE h)
@@ -1172,14 +1193,14 @@ static WINAPI MMRESULT tt_midiStreamPause(HANDLE h)
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
-    std::lock_guard<std::mutex> l(o->strm->lock);
+    tt::ScopedLock l(o->strm->lock);
     if (o->strm->playing) {
         o->strm->rebase(tt_monotonic_100ns());
         o->strm->playing = false;
         /* the stream's sounding notes end, as Wine's winmm (which follows Windows' stream player)
          * does: a paused stream must not leave a chord hanging (lock order: stream, then synth) */
-        std::unique_lock<std::mutex> gl(g.lock);
-        release_owned(gl, o);
+        tt::ScopedLock gl(g.lock);
+        release_owned(o);
     }
     return MMSYSERR_NOERROR;
 }
@@ -1189,10 +1210,10 @@ static WINAPI MMRESULT tt_midiStreamRestart(HANDLE h)
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
     {
-        std::lock_guard<std::mutex> l(o->strm->lock);
+        tt::ScopedLock l(o->strm->lock);
         if (!o->strm->playing) { o->strm->base_time = tt_monotonic_100ns(); o->strm->playing = true; }
     }
-    o->strm->cv.notify_all();
+    pthread_cond_broadcast(&o->strm->cv);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiStreamStop(HANDLE h)
@@ -1216,7 +1237,7 @@ static WINAPI MMRESULT tt_midiStreamPosition(HANDLE h, MMTIME_ *t, UINT size)
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
     if (!t || size != sizeof(MMTIME_)) return MMSYSERR_INVALPARAM;
     Stream *s = o->strm;
-    std::lock_guard<std::mutex> l(s->lock);
+    tt::ScopedLock l(s->lock);
     uint64_t now = tt_monotonic_100ns();
     double ticks = s->ticks(now), ms = s->ms(now);
     switch (t->wType) {
@@ -1253,7 +1274,7 @@ static WINAPI MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD prop)
     MIDIPROP_ *p = (MIDIPROP_ *)data;
     if (p->cbStruct != sizeof(MIDIPROP_)) return MMSYSERR_INVALPARAM;
     Stream *s = o->strm;
-    std::lock_guard<std::mutex> l(s->lock);
+    tt::ScopedLock l(s->lock);
     if (what == MIDIPROP_TEMPO) {
         if (get) p->value = s->tempo;
         else {
@@ -1267,7 +1288,7 @@ static WINAPI MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD prop)
             s->timediv = p->value;
         }
     }
-    s->cv.notify_all();
+    pthread_cond_broadcast(&s->cv);
     return MMSYSERR_NOERROR;
 }
 
@@ -1282,8 +1303,8 @@ TT_EXPORTS("winmm", winmm_midi,
 /* for the MCI sequencer: a short message played at its due time (100 ns, not in the future) */
 UINT tt_midi_short_at(HANDLE h, DWORD msg, uint64_t when)
 {
-    std::unique_lock<std::mutex> l(g.lock);
+    tt::ScopedLock l(g.lock);
     MidiOut *o = find_locked(h);
     if (!o) return MMSYSERR_INVALHANDLE;
-    return send_short(l, o, &o->running, msg, when);
+    return send_short(o, &o->running, msg, when);
 }

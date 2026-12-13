@@ -20,7 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <mutex>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -570,15 +570,26 @@ public:
 
 class WsdUdpMsgParamsImpl final : public IWSDUdpMessageParametersObj {
     std::atomic<ULONG> refs_{1};
-    std::recursive_mutex mu_;
-    IWSDUdpAddressObj *local_ = nullptr;
-    IWSDUdpAddressObj *remote_ = nullptr;
+    pthread_mutex_t mu_;
+    std::shared_ptr<IWSDUdpAddressObj> local_;
+    std::shared_ptr<IWSDUdpAddressObj> remote_;
     WSDUdpRetransmitParams_T retransmit_{ 0, 1, 50, 250, 450 };
+    static void release_addr(IWSDUdpAddressObj *p) { if (p) p->Release(); }
 public:
-    ~WsdUdpMsgParamsImpl() {
-        if (local_) local_->Release();
-        if (remote_) remote_->Release();
+    WsdUdpMsgParamsImpl() {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&mu_, &a);
+        pthread_mutexattr_destroy(&a);
     }
+    ~WsdUdpMsgParamsImpl() {
+        local_.reset();
+        remote_.reset();
+        pthread_mutex_destroy(&mu_);
+    }
+    WsdUdpMsgParamsImpl(const WsdUdpMsgParamsImpl &) = delete;
+    WsdUdpMsgParamsImpl &operator=(const WsdUdpMsgParamsImpl &) = delete;
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
         *ppv = nullptr;
@@ -598,44 +609,54 @@ public:
     }
     HRESULT WINAPI GetLocalAddress(IWSDUdpAddressObj **ppAddr) override {
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
-        std::lock_guard<std::recursive_mutex> lk(mu_);
-        *ppAddr = local_;
-        if (local_) local_->AddRef();
-        return local_ ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
+        std::shared_ptr<IWSDUdpAddressObj> cur;
+        {
+            tt::ScopedLock lk(mu_);
+            cur = local_;
+        }
+        *ppAddr = cur.get();
+        if (cur) cur->AddRef();
+        return cur ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUdpAddressObj *pAddr) override {
+        std::shared_ptr<IWSDUdpAddressObj> next;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
             pAddr->AddRef();
+            next.reset(pAddr, release_addr);
         }
-        IWSDUdpAddressObj *old = nullptr;
+        std::shared_ptr<IWSDUdpAddressObj> old;
         {
-            std::lock_guard<std::recursive_mutex> lk(mu_);
-            old = local_;
-            local_ = pAddr;
+            tt::ScopedLock lk(mu_);
+            old = std::move(local_);
+            local_ = std::move(next);
         }
-        if (old) old->Release();
         return HR_OK_;
     }
     HRESULT WINAPI GetRemoteAddress(IWSDUdpAddressObj **ppAddr) override {
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
-        std::lock_guard<std::recursive_mutex> lk(mu_);
-        *ppAddr = remote_;
-        if (remote_) remote_->AddRef();
-        return remote_ ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
+        std::shared_ptr<IWSDUdpAddressObj> cur;
+        {
+            tt::ScopedLock lk(mu_);
+            cur = remote_;
+        }
+        *ppAddr = cur.get();
+        if (cur) cur->AddRef();
+        return cur ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUdpAddressObj *pAddr) override {
+        std::shared_ptr<IWSDUdpAddressObj> next;
         if (pAddr) {
             if (!com_ptr_readable(pAddr)) return HR_E_INVALIDARG_;
             pAddr->AddRef();
+            next.reset(pAddr, release_addr);
         }
-        IWSDUdpAddressObj *old = nullptr;
+        std::shared_ptr<IWSDUdpAddressObj> old;
         {
-            std::lock_guard<std::recursive_mutex> lk(mu_);
-            old = remote_;
-            remote_ = pAddr;
+            tt::ScopedLock lk(mu_);
+            old = std::move(remote_);
+            remote_ = std::move(next);
         }
-        if (old) old->Release();
         return HR_OK_;
     }
     HRESULT WINAPI GetLowerParameters(IWSDUdpMessageParametersObj **ppLower) override {
@@ -645,13 +666,13 @@ public:
     }
     HRESULT WINAPI SetRetransmitParams(const WSDUdpRetransmitParams_T *pParams) override {
         if (!pParams || !tt_mem_readable(pParams, sizeof(*pParams))) return HR_E_INVALIDARG_;
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         retransmit_ = *pParams;
         return HR_OK_;
     }
     HRESULT WINAPI GetRetransmitParams(WSDUdpRetransmitParams_T *pParams) override {
         if (!pParams || !tt_mem_writable(pParams, sizeof(*pParams))) return HR_E_POINTER_;
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         *pParams = retransmit_;
         return HR_OK_;
     }

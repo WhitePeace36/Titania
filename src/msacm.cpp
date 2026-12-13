@@ -15,8 +15,6 @@
  * winmm's wave mapper decodes with the same code (winmm_wave.cpp).
  */
 #include "acm.h"
-#include <condition_variable>
-#include <mutex>
 #include <set>
 #include <vector>
 #include <new>
@@ -282,10 +280,14 @@ struct Stream {
     unsigned users = 0, converting = 0;
     bool closing = false;   /* acmStreamClose is waiting: new calls see an invalid handle */
     HANDLE drvh = nullptr;  /* the HACMDRIVER it was opened on (acmDriverClose: ACMERR_BUSY while it is open) */
-    std::mutex convert_lock;   /* conversions on one stream from several threads take turns */
+    pthread_mutex_t convert_lock = PTHREAD_MUTEX_INITIALIZER;   /* conversions on one stream from several threads take turns */
+    Stream() = default;
+    ~Stream() { pthread_mutex_destroy(&convert_lock); }
+    Stream(const Stream &) = delete;
+    Stream &operator=(const Stream &) = delete;
 };
-std::mutex lock;
-std::condition_variable idle;   /* a stream's last user left (acmStreamClose waits for it) */
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t idle = PTHREAD_COND_INITIALIZER;   /* a stream's last user left (acmStreamClose waits for it) */
 std::set<Stream *> streams;
 /* a stream handle in use: the stream stays alive until this goes out of scope
  * (bug: a bare pointer lookup let a concurrent acmStreamClose free the stream mid-call) */
@@ -294,14 +296,14 @@ class StreamUse {
 public:
     explicit StreamUse(HANDLE h)
     {
-        std::lock_guard<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         if (streams.count((Stream *)h) && !((Stream *)h)->closing) { st_ = (Stream *)h; st_->users++; }
     }
     ~StreamUse()
     {
         if (!st_) return;
-        std::lock_guard<std::mutex> l(lock);
-        if (!--st_->users && st_->closing) idle.notify_all();
+        tt::ScopedLock l(lock);
+        if (!--st_->users && st_->closing) pthread_cond_broadcast(&idle);
     }
     StreamUse(const StreamUse &) = delete;
     StreamUse &operator=(const StreamUse &) = delete;
@@ -309,14 +311,14 @@ public:
 };
 bool stream_valid(HANDLE h)
 {
-    std::lock_guard<std::mutex> l(lock);
+    tt::ScopedLock l(lock);
     return streams.count((Stream *)h) != 0 && !((Stream *)h)->closing;
 }
 /* a conversion in progress, for acmStreamClose's ACMERR_BUSY */
 struct Converting {
     Stream *st;
-    explicit Converting(Stream *s) : st(s) { std::lock_guard<std::mutex> l(lock); st->converting++; }
-    ~Converting() { std::lock_guard<std::mutex> l(lock); st->converting--; }
+    explicit Converting(Stream *s) : st(s) { tt::ScopedLock l(lock); st->converting++; }
+    ~Converting() { tt::ScopedLock l(lock); st->converting--; }
 };
 
 bool pcm16_or_8(const Format &f) { return f.tag == TAG_PCM && (f.bits == 8 || f.bits == 16) && f.channels <= 2; }
@@ -583,14 +585,14 @@ class FuncDrvUse {
 public:
     explicit FuncDrvUse(HANDLE h)
     {
-        std::lock_guard<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         if (func_drvs.count((FuncDrv *)h) && !((FuncDrv *)h)->removing) { fd_ = (FuncDrv *)h; fd_->users++; }
     }
     ~FuncDrvUse()
     {
         if (!fd_) return;
-        std::lock_guard<std::mutex> l(lock);
-        if (!--fd_->users && fd_->removing) idle.notify_all();
+        tt::ScopedLock l(lock);
+        if (!--fd_->users && fd_->removing) pthread_cond_broadcast(&idle);
     }
     FuncDrvUse(const FuncDrvUse &) = delete;
     FuncDrvUse &operator=(const FuncDrvUse &) = delete;
@@ -601,7 +603,7 @@ struct Notify { uint32_t magic = 0x4E4F5446; HANDLE hwnd; UINT msg; };
 std::set<Notify *> notifies;     /* acmDriverAdd(ACM_DRIVERADDF_NOTIFYHWND), under `lock` */
 
 Drv *drv_id(HANDLE h) { for (auto &d : drvs) if ((HANDLE)&d == h) return &d; return nullptr; }
-Drv *drv_open(HANDLE h) { std::lock_guard<std::mutex> l(lock); return open_drvs.count((OpenDrv *)h) ? ((OpenDrv *)h)->drv : nullptr; }
+Drv *drv_open(HANDLE h) { tt::ScopedLock l(lock); return open_drvs.count((OpenDrv *)h) ? ((OpenDrv *)h)->drv : nullptr; }
 bool drv_has(const Drv *d, WORD tag) { for (unsigned i = 0; i < d->ntags; i++) if (d->tags[i] == tag) return true; return false; }
 /* the driver that makes a conversion */
 Drv *drv_for(Kind k, WORD stag, WORD dtag)
@@ -651,7 +653,7 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
     Stream *st = new (std::nothrow) Stream;
     if (!st) return MMSYSERR_NOMEM;
     st->src = s; st->dst = d; st->kind = k; st->drvh = had;
-    { std::lock_guard<std::mutex> l(lock); streams.insert(st); }
+    { tt::ScopedLock l(lock); streams.insert(st); }
     *phas = (HANDLE)st;
     return MMSYSERR_NOERROR;
 }
@@ -659,14 +661,14 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
 {
     Stream *st;
     {
-        std::unique_lock<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         st = streams.count((Stream *)has) ? (Stream *)has : nullptr;
         if (!st || st->closing) return MMSYSERR_INVALHANDLE;
         if (flags) return MMSYSERR_INVALFLAG;
         if (st->converting) return ACMERR_BUSY;   /* a conversion on another thread is in progress */
         /* other calls (size, reset, prepare...) are short: wait for them (bug: ACMERR_BUSY for those too) */
         st->closing = true;
-        idle.wait(l, [st] { return !st->users; });
+        while (st->users) pthread_cond_wait(&idle, &lock);
         streams.erase(st);
     }
     delete st;
@@ -742,7 +744,7 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
     if (h->fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
     if (h->cbSrcLength > h->dwReservedDriver[0] || h->cbDstLength > h->dwReservedDriver[1]) return MMSYSERR_INVALPARAM;   /* grown since prepared */
     Converting busy(st);
-    std::lock_guard<std::mutex> cl(st->convert_lock);
+    tt::ScopedLock cl(st->convert_lock);
     h->fdwStatus &= ~STATUS_DONE;
     convert(st, h, flags);
     h->fdwStatus |= STATUS_DONE;
@@ -1128,13 +1130,13 @@ static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
     OpenDrv *o = new (std::nothrow) OpenDrv;
     if (!o) return MMSYSERR_NOMEM;
     o->drv = d;
-    { std::lock_guard<std::mutex> l(lock); open_drvs.insert(o); }
+    { tt::ScopedLock l(lock); open_drvs.insert(o); }
     *phad = (HANDLE)o;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
 {
-    std::lock_guard<std::mutex> l(lock);
+    tt::ScopedLock l(lock);
     OpenDrv *o = (OpenDrv *)had;
     if (!open_drvs.count(o)) return MMSYSERR_INVALHANDLE;
     if (flags) return MMSYSERR_INVALFLAG;
@@ -1149,7 +1151,7 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
     Drv *d = drv_id(hao);
     if (!d) d = drv_open(hao);
     if (!d && stream_valid(hao)) {
-        std::lock_guard<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         Stream *st = (Stream *)hao;
         d = drv_for(st->kind, st->src.tag, st->dst.tag);
     }
@@ -1171,7 +1173,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         Notify *n = new (std::nothrow) Notify;
         if (!n) return MMSYSERR_NOMEM;
         n->hwnd = (HANDLE)lp; n->msg = prio;
-        { std::lock_guard<std::mutex> l(lock); notifies.insert(n); }
+        { tt::ScopedLock l(lock); notifies.insert(n); }
         *phadid = (HANDLE)n;
         return MMSYSERR_NOERROR;
     }
@@ -1215,7 +1217,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
             delete fd;
             return dr;
         }
-        { std::lock_guard<std::mutex> l(lock); func_drvs.insert(fd); }
+        { tt::ScopedLock l(lock); func_drvs.insert(fd); }
         *phadid = (HANDLE)fd;
         return MMSYSERR_NOERROR;
     }
@@ -1231,7 +1233,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
 {
     FuncDrv *fd = nullptr;
     {
-        std::unique_lock<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         if (notifies.count((Notify *)hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
             Notify *n = (Notify *)hadid; notifies.erase(n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR;
@@ -1240,7 +1242,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
             if (flags) return MMSYSERR_INVALFLAG;
             fd = (FuncDrv *)hadid;
             fd->removing = true;
-            idle.wait(l, [fd] { return !fd->users; });
+            while (fd->users) pthread_cond_wait(&idle, &lock);
             func_drvs.erase(fd);
         } else if (drv_id(hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
@@ -1265,11 +1267,11 @@ static WINAPI MMRESULT tt_acmDriverPriority(HANDLE hadid, DWORD prio, DWORD flag
     if (flags & (P_BEGIN | P_END)) return hadid || prio || (flags & ~(P_BEGIN | P_END)) ? MMSYSERR_INVALPARAM : MMSYSERR_NOERROR;
     Drv *d = drv_id(hadid);
     if (!d) {
-        std::lock_guard<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         return notifies.count((Notify *)hadid) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
     }
     if (prio > NDRV) return MMSYSERR_INVALPARAM;   /* 0 keeps the place, 1..n moves (the order is fixed here) */
-    std::lock_guard<std::mutex> l(lock);
+    tt::ScopedLock l(lock);
     if (flags & P_DISABLE) d->disabled = true;
     if (flags & P_ENABLE) d->disabled = false;
     return MMSYSERR_NOERROR;

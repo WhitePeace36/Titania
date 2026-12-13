@@ -14,7 +14,6 @@
 #include "titania.h"
 #include "com.h"
 #include <algorithm>
-#include <mutex>
 #include <vector>
 
 namespace {
@@ -42,7 +41,7 @@ struct Driver {
 };
 
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;              /* the list and the fields above; never held while a driver runs */
-std::recursive_mutex seq;     /* open and close sequences (recursive: a DriverProc may open or close drivers) */
+pthread_mutex_t seq = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;  /* open and close sequences (recursive: a DriverProc may open or close drivers) */
 std::vector<Driver *> drivers;   /* includes instances being opened or closed: they hold the module */
 ULONG_PTR next_handle = 0x1000;
 
@@ -78,7 +77,7 @@ bool lib_name(const WCHAR *name, const WCHAR *section, WCHAR *out, DWORD n)
 /* DRV_CLOSE, and DRV_DISABLE + DRV_FREE for the module's last instance, then its reference; under seq */
 void teardown(Driver *d)
 {
-    std::lock_guard<std::recursive_mutex> s(seq);
+    tt::ScopedLock s(seq);
     d->proc(d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
     bool last;
     { tt::ScopedLock l(lock); last = !module_in_use(d->mod, d); }
@@ -105,7 +104,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     Driver *d = new Driver{ nullptr, m, proc };
     /* one sequence at a time: a failed DRV_LOAD fails openers that waited for it, and no DRV_LOAD runs
      * between another instance's DRV_DISABLE and DRV_FREE */
-    std::lock_guard<std::recursive_mutex> s(seq);
+    tt::ScopedLock s(seq);
     bool first;
     {
         tt::ScopedLock l(lock);
