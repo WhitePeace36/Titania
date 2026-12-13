@@ -1980,9 +1980,8 @@ static UINT sl_copy_out_w(const ustr &s, WCHAR *buf, DWORD *len)
     *len = n;
     return ERROR_SUCCESS;
 }
-static UINT sl_copy_out_a(const ustr &s, char *buf, DWORD *len)
+static UINT sl_copy_out_a_str(const std::string &a, char *buf, DWORD *len)
 {
-    std::string a = u16_to_ansi(s);
     if (!len) { if (buf) return ERROR_INVALID_PARAMETER; return ERROR_SUCCESS; }
     if (!tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD n = (DWORD)a.size();
@@ -1994,6 +1993,10 @@ static UINT sl_copy_out_a(const ustr &s, char *buf, DWORD *len)
     *len = n;
     return ERROR_SUCCESS;
 }
+static UINT sl_copy_out_a(const ustr &s, char *buf, DWORD *len)
+{
+    return sl_copy_out_a_str(u16_to_ansi(s), buf, len);
+}
 
 static bool sl_reg_get_msi_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v)
 {
@@ -2003,8 +2006,9 @@ static bool sl_reg_get_msi_str(HKEY_ root, const ustr &key, const ustr &name, us
     typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
-    std::vector<uint8_t> d(size + 2);
-    if (!e) e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &size);
+    if (e || size > 64u * 1024u * 1024u) { close_key(h); return false; }
+    std::vector<uint8_t> d((size_t)size + 2);
+    e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &size);
     close_key(h);
     if (e) return false;
     if (type == 4 && size >= 4) { DWORD x; memcpy(&x, d.data(), 4); v = u"#" + itos(x); return true; }
@@ -2018,7 +2022,9 @@ static UINT sl_resolve_key(const ustr &code, const ustr &sid, int ctx, DWORD opt
     if (!valid_guid(code)) return ERROR_INVALID_PARAMETER;
     if (ctx != 1 && ctx != 2 && ctx != 4) return ERROR_INVALID_PARAMETER;
     if (ctx == 4 && !sid.empty()) return ERROR_INVALID_PARAMETER;
-    bool is_patch = (opts & SL_CODE_PATCH) != 0;
+    DWORD code_bits = opts & SL_CODE_MASK;
+    if (code_bits != SL_CODE_PRODUCT && code_bits != SL_CODE_PATCH) return ERROR_INVALID_PARAMETER;
+    bool is_patch = (code_bits == SL_CODE_PATCH);
     bool machine = (ctx == 4);
     ustr sq = squash_guid(code);
     root = root_of(machine);
@@ -2081,13 +2087,13 @@ static std::vector<std::pair<DWORD, ustr>> sl_read_numbered(HKEY_ root, const us
     std::vector<std::pair<DWORD, ustr>> out;
     for (const ustr &vname : reg_values(root, subkey)) {
         int n = 0;
-        if (!stoi_strict(vname, n) || n <= 0) continue;
+        if (!stoi_strict(vname, n) || (!msi_dword && n <= 0)) continue;
         ustr val;
         bool ok = msi_dword ? sl_reg_get_msi_str(root, subkey, vname, val)
                             : reg_get_str(root, subkey, vname, val);
         if (ok) out.push_back({ (DWORD)n, val });
     }
-    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return (int)a.first < (int)b.first; });
     return out;
 }
 
@@ -2440,11 +2446,10 @@ static UINT sl_enum_sources_impl(const ustr &code, const ustr &sid, int ctx, DWO
     UINT r = sl_resolve_key(code, sid, ctx, opts, root, sl_key);
     if (r) { tl_sl_enum_src_next = 0; return r; }
     ustr sub = sl_key + (stype == SL_TYPE_NETWORK ? u"\\Net" : u"\\URL");
-    if (!reg_get_str(root, sub, itos((long long)(idx + 1)), out)) {
+    if (!reg_get_str(root, sub, itos((long long)((uint64_t)idx + 1)), out)) {
         tl_sl_enum_src_next = 0;
         return ERROR_NO_MORE_ITEMS;
     }
-    tl_sl_enum_src_next = idx + 1;
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSourceListEnumSourcesW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD opts, DWORD idx, WCHAR *buf, DWORD *len)
@@ -2457,7 +2462,9 @@ static WINAPI UINT tt_MsiSourceListEnumSourcesW(const WCHAR *code, const WCHAR *
     ustr out;
     UINT r = sl_enum_sources_impl(cw, sw, ctx, opts, idx, out);
     if (r) return r;
-    return len ? sl_copy_out_w(out, buf, len) : ERROR_SUCCESS;
+    UINT cr = len ? sl_copy_out_w(out, buf, len) : ERROR_SUCCESS;
+    if (cr == ERROR_SUCCESS && (buf || !len)) tl_sl_enum_src_next = idx + 1;
+    return cr;
 }
 static WINAPI UINT tt_MsiSourceListEnumSourcesA(const char *code, const char *sid, int ctx, DWORD opts, DWORD idx, char *buf, DWORD *len)
 {
@@ -2469,7 +2476,9 @@ static WINAPI UINT tt_MsiSourceListEnumSourcesA(const char *code, const char *si
     ustr out;
     UINT r = sl_enum_sources_impl(ansi_to_u16(ca.c_str()), sid ? ansi_to_u16(sa.c_str()) : ustr(), ctx, opts, idx, out);
     if (r) return r;
-    return len ? sl_copy_out_a(out, buf, len) : ERROR_SUCCESS;
+    UINT cr = len ? sl_copy_out_a(out, buf, len) : ERROR_SUCCESS;
+    if (cr == ERROR_SUCCESS && (buf || !len)) tl_sl_enum_src_next = idx + 1;
+    return cr;
 }
 
 static UINT sl_enum_media_disks_impl(const ustr &code, const ustr &sid, int ctx, DWORD opts, DWORD idx,
@@ -2494,7 +2503,6 @@ static UINT sl_enum_media_disks_impl(const ustr &code, const ustr &sid, int ctx,
         vol_out = raw.substr(0, semi);
         prompt_out = raw.substr(semi + 1);
     }
-    tl_sl_enum_disk_next = idx + 1;
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSourceListEnumMediaDisksW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD opts, DWORD idx,
@@ -2519,7 +2527,10 @@ static WINAPI UINT tt_MsiSourceListEnumMediaDisksW(const WCHAR *code, const WCHA
     }
     UINT r1 = vol_len ? sl_copy_out_w(vo, vol, vol_len) : ERROR_SUCCESS;
     UINT r2 = prompt_len ? sl_copy_out_w(po, prompt, prompt_len) : ERROR_SUCCESS;
-    return r1 ? r1 : r2;
+    UINT cr = r1 ? r1 : r2;
+    bool len_query = (!vol && vol_len) || (!prompt && prompt_len);
+    if (cr == ERROR_SUCCESS && !len_query) tl_sl_enum_disk_next = idx + 1;
+    return cr;
 }
 static WINAPI UINT tt_MsiSourceListEnumMediaDisksA(const char *code, const char *sid, int ctx, DWORD opts, DWORD idx,
                                                     DWORD *pdisk_id, char *vol, DWORD *vol_len, char *prompt, DWORD *prompt_len)
@@ -2542,9 +2553,12 @@ static WINAPI UINT tt_MsiSourceListEnumMediaDisksA(const char *code, const char 
         if (prompt_len) *prompt_len = (DWORD)pa.size();
         return ERROR_MORE_DATA;
     }
-    UINT r1 = vol_len ? sl_copy_out_a(vo, vol, vol_len) : ERROR_SUCCESS;
-    UINT r2 = prompt_len ? sl_copy_out_a(po, prompt, prompt_len) : ERROR_SUCCESS;
-    return r1 ? r1 : r2;
+    UINT r1 = vol_len ? sl_copy_out_a_str(va, vol, vol_len) : ERROR_SUCCESS;
+    UINT r2 = prompt_len ? sl_copy_out_a_str(pa, prompt, prompt_len) : ERROR_SUCCESS;
+    UINT cr = r1 ? r1 : r2;
+    bool len_query = (!vol && vol_len) || (!prompt && prompt_len);
+    if (cr == ERROR_SUCCESS && !len_query) tl_sl_enum_disk_next = idx + 1;
+    return cr;
 }
 
 static UINT sl_force_resolution_impl(const ustr &code, const ustr &user, DWORD reserved)

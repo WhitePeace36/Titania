@@ -378,8 +378,7 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     ustr table_name = cp_decode(header_parts[tname_idx], cp);
     /* Handle _SummaryInformation special IDT */
     if (table_name == u"_SummaryInformation") {
-        if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
-        db->suminfo->props.clear();
+        std::map<UINT, SummaryInfo::Prop> parsed;
         for (size_t li = 3; li < lines.size(); li++) {
             if (lines[li].empty()) continue;
             auto fields = split_tabs(lines[li]);
@@ -408,8 +407,10 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
             } else {
                 sp.type = 30 /* VT_LPSTR */; sp.s = val;
             }
-            db->suminfo->props[(UINT)pid] = sp;
+            parsed[(UINT)pid] = std::move(sp);
         }
+        if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
+        db->suminfo->props.swap(parsed);
         db->dirty = true;
         return ERROR_SUCCESS;
     }
@@ -534,6 +535,32 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
     DualDbLock lock(dst.get(), src.get());
     if (dst->read_only) return E_FUNCTION_FAILED;
     if (dst.get() == src.get()) return ERROR_SUCCESS;
+
+    /* Read-only schema pre-check across all source tables so mismatch leaves dst untouched */
+    for (const ustr &tname : src->table_order) {
+        Table *st = src->table(tname);
+        if (!st || st->temporary) continue;
+        Table *dt = dst->table(tname);
+        if (!dt) continue;
+        std::vector<size_t> scols, dcols;
+        for (size_t c = 0; c < st->cols.size(); c++) if (!(st->cols[c].type & T_TEMPORARY)) scols.push_back(c);
+        for (size_t c = 0; c < dt->cols.size(); c++) if (!(dt->cols[c].type & T_TEMPORARY)) dcols.push_back(c);
+        size_t snk = 0, dnk = 0;
+        for (size_t c : scols) if (st->cols[c].type & T_KEY) snk++;
+        for (size_t c : dcols) if (dt->cols[c].type & T_KEY) dnk++;
+        if (snk != dnk) return E_DATATYPE_MISMATCH;
+        size_t common = std::min(scols.size(), dcols.size());
+        for (size_t i = 0; i < common; i++) {
+            const Column &sc = st->cols[scols[i]], &dc = dt->cols[dcols[i]];
+            if (sc.name != dc.name || ((sc.type & T_KEY) != (dc.type & T_KEY)) ||
+                (is_binary(sc.type) != is_binary(dc.type)) || (is_string(sc.type) != is_string(dc.type)))
+                return E_DATATYPE_MISMATCH;
+            if (!is_binary(sc.type) && !is_string(sc.type) && (((sc.type & 0xFF) <= 2) != ((dc.type & 0xFF) <= 2)))
+                return E_DATATYPE_MISMATCH;
+        }
+        for (size_t i = scols.size(); i < dcols.size(); i++)
+            if (!(dt->cols[dcols[i]].type & T_NULLABLE)) return E_DATATYPE_MISMATCH;
+    }
 
     std::vector<std::pair<ustr, int>> conflicts;
 

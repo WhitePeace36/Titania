@@ -379,6 +379,7 @@ struct Formatter {
     Package *p;
     const Record *rec;
     bool pkg_pass;      /* false: pass 1 (record fields [1]..); true: pass 2 (properties, escapes, files, comps) */
+    bool has_pkg = false;
     int valid_keys = 0;
     int empty_keys = 0;
     int bad_keys = 0;
@@ -419,8 +420,9 @@ struct Formatter {
         return 1;
     }
 
-    ustr run(const ustr &s, bool in_group = false)
+    ustr run(const ustr &s, bool in_group = false, int depth = 0)
     {
+        if (depth >= 32) return s;
         ustr out;
         bool raw_braces = in_group;
         for (size_t i = 0; i < s.size(); i++) {
@@ -454,8 +456,8 @@ struct Formatter {
                 }
                 ustr inner = s.substr(i + 1, j - i - 1);
                 if (!inner.empty() && inner.find(u'[') != ustr::npos) {
-                    Formatter sub{ p, rec, pkg_pass };
-                    inner = sub.run(inner, true);
+                    Formatter sub{ p, rec, pkg_pass, has_pkg };
+                    inner = sub.run(inner, true, depth + 1);
                 }
                 ustr v;
                 if (eval_key(inner, v)) {
@@ -480,9 +482,11 @@ struct Formatter {
                 if (i + 1 < s.size() && s[i + 1] == u'}') { i++; continue; }
                 size_t j = s.find(u'}', i + 1);
                 if (j == ustr::npos) { out += c; continue; }
-                Formatter sub{ p, rec, pkg_pass };
-                ustr inner = sub.run(s.substr(i + 1, j - i - 1), true);
-                if (sub.valid_keys == 0 || sub.bad_keys > 0) out += u"{" + inner + u"}";
+                Formatter sub{ p, rec, pkg_pass, has_pkg };
+                ustr inner = sub.run(s.substr(i + 1, j - i - 1), true, depth + 1);
+                if (has_pkg && sub.empty_keys > 0) {
+                    /* with a package, any empty evaluated field/property inside {...} drops the group */
+                } else if (sub.valid_keys == 0 || sub.bad_keys > 0) out += u"{" + inner + u"}";
                 else if (sub.empty_keys == 0) out += inner;
                 i = j;
             } else out += c;
@@ -495,7 +499,7 @@ struct Formatter {
 ustr Package::format(const ustr &s)
 {
     if (s.find(u'[') == ustr::npos && s.find(u'{') == ustr::npos) return s;
-    Formatter f{ this, nullptr, true };
+    Formatter f{ this, nullptr, true, true };
     return f.run(s);
 }
 
@@ -506,7 +510,7 @@ ustr format_record(Package *p, const Record &rec)
         for (UINT i = 1; i <= rec.count(); i++) o += itos(i) + u": " + (p ? p->format(rec.str(i)) : rec.str(i)) + u" ";
         return o;
     }
-    Formatter f1{ nullptr, &rec, false };
+    Formatter f1{ nullptr, &rec, false, p != nullptr };
     ustr s = f1.run(rec.str(0));
     if (!p) return s;
     return p->format(s);
@@ -2152,8 +2156,8 @@ static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const us
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
-    if (!e && type == 7 /* REG_MULTI_SZ */ && size >= 2) {
-        std::vector<uint8_t> d(size + 2);
+    if (!e && type == 7 /* REG_MULTI_SZ */ && size >= 2 && size <= 64u * 1024u * 1024u) {
+        std::vector<uint8_t> d((size_t)size + 2);
         if (!api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &size)) {
             const char16_t *w = (const char16_t *)d.data();
             size_t len = size / 2, i = 0;
@@ -2188,9 +2192,7 @@ static UINT act_write_registry(Package *p)
             continue;
         }
         /* REG_MULTI_SZ with [~] prepend/append/merge semantics */
-        if (value.find(u'\0') != ustr::npos &&
-            !(value.size() >= 2 && value[0] == u'#' && (value[1] == u'#' || value[1] == u'%' || value[1] == u'x' || value[1] == u'X')) &&
-            !(!value.empty() && value[0] == u'#')) {
+        if (value.find(u'\0') != ustr::npos && (value.empty() || value[0] != u'#')) {
             bool lead = value.front() == u'\0';
             bool trail = value.back() == u'\0';
             std::vector<ustr> items;
@@ -2206,14 +2208,7 @@ static UINT act_write_registry(Package *p)
                 std::vector<ustr> res;
                 if (lead || trail) {
                     std::vector<ustr> cur = reg_read_multi_sz(root, key, name, view);
-                    if (lead && trail) {
-                        res = cur;
-                        for (auto &it : items) {
-                            bool dup = false;
-                            for (auto &e : res) if (ieq(e, it)) { dup = true; break; }
-                            if (!dup) res.push_back(it);
-                        }
-                    } else if (lead) {
+                    if (lead) {
                         res = cur;
                         for (auto &it : items) {
                             bool dup = false;
@@ -3156,10 +3151,10 @@ static UINT act_move_files(Package *p)
         ustr sname = long_name(r->str(2)), dname = long_name(r->str(3));
         ustr sprop = r->str(4), dprop = r->str(5);
         int opts = r->integer(6);
-        ustr sdir = p->prop(sprop);
-        if (sdir.empty() && ieq(sprop, u"SourceDir")) sdir = p->source_path(u"TARGETDIR");
         ustr ddir = p->prop(dprop);
         if (ddir.empty()) ddir = p->target_path(dprop);
+        ustr sdir = sprop.empty() ? ddir : p->prop(sprop);
+        if (sdir.empty() && ieq(sprop, u"SourceDir")) sdir = p->source_path(u"TARGETDIR");
         if (sdir.empty() || ddir.empty()) continue;
         ddir = with_bs(ddir);
         bool do_move = (opts & 1) != 0;
@@ -3167,7 +3162,7 @@ static UINT act_move_files(Package *p)
             auto copy = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW");
             auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
             auto transfer = [&](const ustr &from, const ustr &to) {
-                if (!file_exists(from) || dir_exists(from) || !under_drive_c(to)) return;
+                if (!under_drive_c(from) || !under_drive_c(to) || !file_exists(from) || dir_exists(from)) return;
                 make_dirs(ddir);
                 if (do_move) move(wc(from), wc(to), 3 /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED */);
                 else copy(wc(from), wc(to), FALSE);
@@ -3181,6 +3176,7 @@ static UINT act_move_files(Package *p)
                 if (!fn.empty() && safe_component(fn)) transfer(from, ddir + fn);
                 return (UINT)ERROR_SUCCESS;
             }
+            if (!safe_component(sname)) return (UINT)ERROR_SUCCESS;
             if (sname.find(u'*') != ustr::npos || sname.find(u'?') != ustr::npos) {
                 ustr pat = with_bs(sdir) + sname;
                 struct { DWORD attr; DWORD ct[2], at[2], wt[2], szh, szl, r0, r1; WCHAR name[260]; WCHAR alt[14]; } fd = {};
@@ -4115,6 +4111,7 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
 {
     ustr fw;
     if (!probe_wstr(f, fw) || !cost || !tt_mem_writable(cost, sizeof(int))) return ERROR_INVALID_PARAMETER;
+    if (state < IS_UNKNOWN || state > IS_DEFAULT) return ERROR_INVALID_PARAMETER;
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_feature_cost(rh, fw, tree, state, cost);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
@@ -4142,7 +4139,9 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
     for (const auto &ckv : p->comps) {
         bool in_feat = false;
         for (const auto &fn : ckv.second.features) if (feats.count(fn)) { in_feat = true; break; }
-        if (in_feat) total += comp_cost_sectors(p.get(), ckv.first);
+        if (!in_feat) continue;
+        if (ckv.second.installed != IS_LOCAL && state != IS_LOCAL && state != IS_DEFAULT) continue;
+        total += comp_cost_sectors(p.get(), ckv.first);
     }
     *cost = total > INT_MAX ? INT_MAX : (int)total;
     return ERROR_SUCCESS;

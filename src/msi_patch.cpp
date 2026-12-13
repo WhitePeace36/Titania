@@ -366,30 +366,12 @@ static UINT transform_view_apply(Database *db, const Storage &stg, uint32_t sidx
             !string_pool_decode(p, d, pool, long_refs, cp)) { why = "no string pool"; return E_INSTALL_TRANSFORM_FAILURE; }
     }
     size_t ref = long_refs ? 3 : 2;
-    Table *tv = db->table(u"_TransformView");
-    if (!tv) {
-        auto nt = std::make_unique<Table>();
-        nt->name = u"_TransformView";
-        nt->temporary = true;
-        nt->hold = 1;
-        int g0 = T_VALID | T_STRING | T_SHORT | T_TEMPORARY;
-        nt->cols = {
-            { u"Table",   g0 | T_KEY },
-            { u"Column",  g0 | T_KEY },
-            { u"Row",     g0 | T_NULLABLE | T_KEY },
-            { u"Data",    g0 | T_NULLABLE },
-            { u"Current", g0 | T_NULLABLE },
-        };
-        tv = nt.get();
-        db->tables[u"_TransformView"] = std::move(nt);
-    } else {
-        tv->hold++;
-    }
+    std::vector<std::shared_ptr<Row>> emitted;
     auto emit = [&](const ustr &tab, const ustr &col, const ustr &row, const ustr &data, const ustr &cur) {
         auto r = std::make_shared<Row>();
         r->temporary = true;
         r->v = { Field::of(tab), Field::of(col), Field::of(row), Field::of(data), Field::of(cur) };
-        tv->add_row(r);
+        emitted.push_back(std::move(r));
     };
     std::map<ustr, std::vector<Column>> vcols;
     auto get_cols = [&](const ustr &name) -> std::vector<Column> * {
@@ -412,7 +394,7 @@ static UINT transform_view_apply(Database *db, const Storage &stg, uint32_t sidx
         std::vector<Column> cols;
         Table *t = nullptr;
         if (is_tables) cols = { { u"Name", T_VALID | T_STRING | T_KEY | 64 } };
-        else if (is_columns) cols = { { u"Table", T_VALID | T_STRING | T_KEY | 64 }, { u"Number", T_VALID | T_KEY | 2 }, { u"Name", T_VALID | T_STRING | T_KEY | 64 }, { u"Type", T_VALID | 2 } };
+        else if (is_columns) cols = { { u"Table", T_VALID | T_STRING | T_KEY | 64 }, { u"Number", T_VALID | T_KEY | 2 }, { u"Name", T_VALID | T_STRING | 64 }, { u"Type", T_VALID | 2 } };
         else {
             auto *vc = get_cols(name);
             if (!vc) continue;
@@ -505,6 +487,26 @@ static UINT transform_view_apply(Database *db, const Storage &stg, uint32_t sidx
         }
         if (n != d.size()) return malformed(why, "truncated stream");
     }
+    Table *tv = db->table(u"_TransformView");
+    if (!tv) {
+        auto nt = std::make_unique<Table>();
+        nt->name = u"_TransformView";
+        nt->temporary = true;
+        nt->hold = 1;
+        int g0 = T_VALID | T_STRING | T_SHORT | T_TEMPORARY;
+        nt->cols = {
+            { u"Table",   g0 | T_KEY },
+            { u"Column",  g0 | T_KEY },
+            { u"Row",     g0 | T_NULLABLE | T_KEY },
+            { u"Data",    g0 | T_NULLABLE },
+            { u"Current", g0 | T_NULLABLE },
+        };
+        tv = nt.get();
+        db->tables[u"_TransformView"] = std::move(nt);
+    } else {
+        tv->hold++;
+    }
+    for (auto &r : emitted) tv->add_row(r);
     return ERROR_SUCCESS;
 }
 

@@ -50,10 +50,11 @@ static void test_db_sql(void)
     DWORD sz;
     UINT r;
 
-    /* Uncommitted MSIDBOPEN_CREATE file is unlinked on close */
+    /* Uncommitted MSIDBOPEN_CREATE file is unlinked on close (Windows db.c:146-155) */
     mkpath(db1, "uncommitted.msi");
     DeleteFileA(db1);
     CHECKR(MsiOpenDatabaseA(db1, MSIDBOPEN_CREATE, &hdb), ERROR_SUCCESS);
+    CHECK(GetFileAttributesA(db1) != INVALID_FILE_ATTRIBUTES);
     CHECKR(MsiCloseHandle(hdb), ERROR_SUCCESS);
     CHECK(GetFileAttributesA(db1) == INVALID_FILE_ATTRIBUTES);
 
@@ -61,6 +62,17 @@ static void test_db_sql(void)
     mkpath(db1, "w842_db1.msi");
     DeleteFileA(db1);
     CHECKR(MsiOpenDatabaseA(db1, MSIDBOPEN_CREATEDIRECT, &hdb), ERROR_SUCCESS);
+    CHECKR(MsiDatabaseCommit(hdb), ERROR_SUCCESS);
+    MsiCloseHandle(hdb);
+
+    /* Same-file MsiOpenDatabase(path, path) must fail ERROR_OPEN_FAILED without corrupting file */
+    CHECKR(MsiOpenDatabaseA(db1, db1, &hdb), ERROR_OPEN_FAILED);
+    CHECK(GetFileAttributesA(db1) != INVALID_FILE_ATTRIBUTES);
+
+    CHECKR(MsiOpenDatabaseA(db1, MSIDBOPEN_DIRECT, &hdb), ERROR_SUCCESS);
+
+    /* Duplicate PK column name in CREATE TABLE rejected */
+    CHECKR(run_sql(hdb, "CREATE TABLE `DupPK` (`A` INT NOT NULL, `B` CHAR(16) PRIMARY KEY `A`, `A`)"), ERROR_BAD_QUERY_SYNTAX);
 
     /* CR outside backticks is rejected as syntax error */
     CHECKR(run_sql(hdb, "CREATE TABLE `Bad`\r (`A` CHAR(16) NOT NULL PRIMARY KEY `A`)"), ERROR_BAD_QUERY_SYNTAX);
@@ -102,13 +114,28 @@ static void test_db_sql(void)
     CHECKR(MsiViewFetch(hv, &hr), ERROR_FUNCTION_FAILED);
     MsiViewClose(hv); MsiCloseHandle(hv);
 
-    /* MsiViewFetch wraparound & MsiViewModify(ASSIGN) clearing unselected columns */
+    /* MsiViewFetch wraparound (no aliasing of pass-1 mutations) & MsiViewGetError MOREDATA retry */
     CHECKR(run_sql(hdb, "INSERT INTO `T1` (`Id`, `Val`) VALUES (1, 'one')"), ERROR_SUCCESS);
     CHECKR(MsiDatabaseOpenViewA(hdb, "SELECT `Id`, `Val` FROM `T1`", &hv), ERROR_SUCCESS);
     CHECKR(MsiViewExecute(hv, 0), ERROR_SUCCESS);
-    CHECKR(MsiViewFetch(hv, &hr), ERROR_SUCCESS); MsiCloseHandle(hr);
-    CHECKR(MsiViewFetch(hv, &hr), ERROR_NO_MORE_ITEMS);
-    CHECKR(MsiViewFetch(hv, &hr), ERROR_SUCCESS); MsiCloseHandle(hr); /* wrapped around */
+    CHECKR(MsiViewFetch(hv, &hr), ERROR_SUCCESS);
+    MsiRecordSetStringA(hr, 2, "mutated");
+    CHECKR(MsiViewFetch(hv, &hr2), ERROR_NO_MORE_ITEMS);
+    CHECKR(MsiViewFetch(hv, &hr2), ERROR_SUCCESS); /* wrapped around */
+    sz = sizeof(buf); CHECKR(MsiRecordGetStringA(hr2, 2, buf, &sz), ERROR_SUCCESS);
+    CHECK(strcmp(buf, "one") == 0);
+    /* Validate duplicate PK -> MOREDATA returns required size & consumes error (Windows db.c:9345-9375) */
+    CHECKR(MsiViewModify(hv, MSIMODIFY_VALIDATE_NEW, hr2), ERROR_INVALID_DATA);
+    sz = 1;
+    CHECK(MsiViewGetErrorA(hv, buf, &sz) == MSIDBERROR_MOREDATA);
+    CHECK(sz == 2);
+    sz = sizeof(buf);
+    CHECK(MsiViewGetErrorA(hv, buf, &sz) == MSIDBERROR_NOERROR);
+    CHECKR(MsiViewModify(hv, MSIMODIFY_VALIDATE_NEW, hr2), ERROR_INVALID_DATA);
+    sz = sizeof(buf);
+    CHECK(MsiViewGetErrorA(hv, buf, &sz) == MSIDBERROR_DUPLICATEKEY);
+    CHECK(strcmp(buf, "Id") == 0);
+    MsiCloseHandle(hr); MsiCloseHandle(hr2);
     MsiViewClose(hv); MsiCloseHandle(hv);
 
     CHECKR(MsiDatabaseOpenViewA(hdb, "SELECT `Id` FROM `T1`", &hv), ERROR_SUCCESS);
@@ -181,10 +208,12 @@ static void test_db_sql(void)
     CHECKR(MsiViewFetch(hv, &hr2), ERROR_SUCCESS);
     MsiCloseHandle(hr2); MsiViewClose(hv); MsiCloseHandle(hv);
 
-    /* Merge with incompatible column type returns ERROR_DATATYPE_MISMATCH */
+    /* Merge atomic schema pre-check: earlier new table NOT created when a later table has schema mismatch */
+    CHECKR(run_sql(hdb2, "CREATE TABLE `NewOnly` (`N` INT NOT NULL PRIMARY KEY `N`)"), ERROR_SUCCESS);
     CHECKR(run_sql(hdb2, "CREATE TABLE `T1` (`Id` CHAR(16) NOT NULL, `Val` INT PRIMARY KEY `Id`)"), ERROR_SUCCESS);
     CHECKR(MsiDatabaseMergeA(hdb, hdb2, "MergeErr"), ERROR_DATATYPE_MISMATCH);
     CHECK(MsiDatabaseIsTablePersistentA(hdb, "MergeErr") == MSICONDITION_NONE);
+    CHECK(MsiDatabaseIsTablePersistentA(hdb, "NewOnly") == MSICONDITION_NONE);
 
     MsiCloseHandle(hdb2);
     MsiCloseHandle(hdb);
@@ -215,6 +244,13 @@ static void test_format_and_message(void)
     CHECKR(MsiFormatRecordA(0, hr, buf, &sz), ERROR_SUCCESS);
     CHECK(strcmp(buf, "keep B") == 0);
 
+    /* Mixed {[1] [PROP]} group: empty [1] drops group even when [PROP] is set */
+    CHECKR(MsiSetPropertyA(hpkg, "MYPROP", "VAL"), ERROR_SUCCESS);
+    MsiRecordSetStringA(hr, 0, "pre{[2] [MYPROP]}post");
+    sz = sizeof(buf);
+    CHECKR(MsiFormatRecordA(hpkg, hr, buf, &sz), ERROR_SUCCESS);
+    CHECK(strcmp(buf, "prepost") == 0);
+
     /* MsiProcessMessage rejecting INITIALIZE/TERMINATE */
     CHECK(MsiProcessMessage(hpkg, INSTALLMESSAGE_INITIALIZE, hr) == -1);
     CHECK(MsiProcessMessage(hpkg, INSTALLMESSAGE_TERMINATE, hr) == -1);
@@ -243,6 +279,13 @@ static void test_sourcelist(void)
     CHECKR(RegCreateKeyExA(HKEY_CURRENT_USER, keypath, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL), ERROR_SUCCESS);
     RegCloseKey(hk);
 
+    /* Invalid MSICODE_* high bits rejected */
+    sz = sizeof(buf);
+    CHECKR(MsiSourceListGetInfoA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED, 0x80000000u,
+                                 "PackageName", buf, &sz), ERROR_INVALID_PARAMETER);
+    CHECKR(MsiSourceListGetInfoA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED, 0xC0000000u,
+                                 "PackageName", buf, &sz), ERROR_INVALID_PARAMETER);
+
     /* Missing SourceList key -> ERROR_BAD_CONFIGURATION */
     sz = sizeof(buf);
     CHECKR(MsiSourceListGetInfoA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED, MSICODE_PRODUCT,
@@ -270,6 +313,11 @@ static void test_sourcelist(void)
     CHECKR(MsiSourceListEnumSourcesA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED,
                                      MSICODE_PRODUCT | MSISOURCETYPE_NETWORK, 0, buf, &sz), ERROR_SUCCESS);
     CHECK(strcmp(buf, "C:\\w842\\one\\") == 0);
+    /* ERROR_MORE_DATA at idx > 0 must permit retrying at idx == 1 */
+    sz = 3; strcpy(buf, "YY");
+    CHECKR(MsiSourceListEnumSourcesA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED,
+                                     MSICODE_PRODUCT | MSISOURCETYPE_NETWORK, 1, buf, &sz), ERROR_MORE_DATA);
+    CHECK(strcmp(buf, "YY") == 0);
     sz = sizeof(buf);
     CHECKR(MsiSourceListEnumSourcesA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED,
                                      MSICODE_PRODUCT | MSISOURCETYPE_NETWORK, 1, buf, &sz), ERROR_SUCCESS);
@@ -282,12 +330,21 @@ static void test_sourcelist(void)
                                      MSICODE_PRODUCT | MSISOURCETYPE_URL, 0, buf, &sz), ERROR_SUCCESS);
     CHECK(strcmp(buf, "http://example.com/w842/") == 0);
 
-    /* Media disks: signed DiskId + enumeration */
+    /* Media disks: signed negative DiskId + ERROR_MORE_DATA retry at idx > 0 */
+    CHECKR(MsiSourceListAddMediaDiskA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED,
+                                      MSICODE_PRODUCT, (DWORD)-5, "NegVol", "NegPrompt"), ERROR_SUCCESS);
     CHECKR(MsiSourceListAddMediaDiskA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED,
                                       MSICODE_PRODUCT, 1, "Vol1", "Prompt1"), ERROR_SUCCESS);
     disk_id = 0; sz = sizeof(buf); psz = sizeof(prompt);
     CHECKR(MsiSourceListEnumMediaDisksA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED,
                                         MSICODE_PRODUCT, 0, &disk_id, buf, &sz, prompt, &psz), ERROR_SUCCESS);
+    CHECK((int)disk_id == -5 && strcmp(buf, "NegVol") == 0 && strcmp(prompt, "NegPrompt") == 0);
+    sz = 2; psz = sizeof(prompt);
+    CHECKR(MsiSourceListEnumMediaDisksA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED,
+                                        MSICODE_PRODUCT, 1, &disk_id, buf, &sz, prompt, &psz), ERROR_MORE_DATA);
+    disk_id = 0; sz = sizeof(buf); psz = sizeof(prompt);
+    CHECKR(MsiSourceListEnumMediaDisksA(prod, NULL, MSIINSTALLCONTEXT_USERUNMANAGED,
+                                        MSICODE_PRODUCT, 1, &disk_id, buf, &sz, prompt, &psz), ERROR_SUCCESS);
     CHECK(disk_id == 1 && strcmp(buf, "Vol1") == 0 && strcmp(prompt, "Prompt1") == 0);
 
     RegDeleteTreeA(HKEY_CURRENT_USER, keypath);
@@ -387,6 +444,10 @@ static void test_package_costing_and_ui(void)
     cost = -1;
     CHECKR(MsiGetFeatureCostA(hpkg, "F1", MSICOSTTREE_SELFONLY, INSTALLSTATE_LOCAL, &cost), ERROR_SUCCESS);
     CHECK(cost == 16);
+    cost = -1;
+    CHECKR(MsiGetFeatureCostA(hpkg, "F1", MSICOSTTREE_SELFONLY, INSTALLSTATE_ABSENT, &cost), ERROR_SUCCESS);
+    CHECK(cost == 0);
+    CHECKR(MsiGetFeatureCostA(hpkg, "F1", MSICOSTTREE_SELFONLY, (INSTALLSTATE)99, &cost), ERROR_INVALID_PARAMETER);
 
     MsiCloseHandle(hpkg);
     MsiCloseHandle(hdb);

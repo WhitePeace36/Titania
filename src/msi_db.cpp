@@ -617,7 +617,12 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         static const uint8_t pkg[16] = { 0x84, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
         memcpy(clsid, pkg, 16);
         dirty = true;
-        if (m == 3) created_new = true;
+        if (m == 3) {
+            int fd = ::open(unix_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd < 0) return E_OPEN_FAILED;
+            close(fd);
+            created_new = true;
+        }
         return ERROR_SUCCESS;
     }
     if (!stg.open(unix_path.c_str())) {
@@ -625,8 +630,14 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         return stat(unix_path.c_str(), &st) ? E_OPEN_FAILED : E_INSTALL_PACKAGE_INVALID;
     }
     if (!out_path.empty()) {
+        struct stat in_st{}, out_st{};
+        if (stg.fd >= 0 && !fstat(stg.fd, &in_st) && !stat(out_path.c_str(), &out_st) &&
+            in_st.st_dev == out_st.st_dev && in_st.st_ino == out_st.st_ino)
+            return E_OPEN_FAILED;
         int fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd >= 0) { close(fd); created_new = true; }
+        if (fd < 0) return E_OPEN_FAILED;
+        close(fd);
+        created_new = true;
     }
     memcpy(clsid, stg.root_clsid(), 16);
     std::map<ustr, uint32_t> tstreams;
@@ -1742,9 +1753,11 @@ UINT sql_prepare(Database *db, const ustr &sql, std::shared_ptr<Query> &q)
         for (size_t i = 0; i < q->create.size(); i++)
             for (size_t j = i + 1; j < q->create.size(); j++)
                 if (q->create[i].name == q->create[j].name) return E_BAD_QUERY_SYNTAX;
-        for (auto &k : q->keys) {
+        for (size_t i = 0; i < q->keys.size(); i++) {
+            for (size_t j = i + 1; j < q->keys.size(); j++)
+                if (q->keys[i] == q->keys[j]) return E_BAD_QUERY_SYNTAX;
             bool ok = false;
-            for (auto &c : q->create) if (c.name == k) { ok = true; break; }
+            for (auto &c : q->create) if (c.name == q->keys[i]) { ok = true; break; }
             if (!ok) return E_BAD_QUERY_SYNTAX;
         }
     }
@@ -1841,7 +1854,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             if (q.from.size() == 1) { rec->table = db->table(q.from[0]); rec->row_keep = tu[0]; rec->row = tu[0].get(); }
             else {
                 rec->join_rows.reserve(q.from.size());
-                for (size_t j = 0; j < q.from.size(); j++) rec->join_rows.push_back({ db->table(q.from[j]), tu[j] });
+                for (size_t j = 0; j < q.from.size(); j++) rec->join_rows.push_back({ q.from[j], tu[j] });
             }
             if (q.distinct) {
                 ustr dk;
@@ -2077,40 +2090,56 @@ UINT view_modify(View *v, int mode, Record *rec)
     if (!sql_single_table(*v->q, &t, db)) {
         /* Joined views only support REFRESH and UPDATE of fetched records (non-key columns). */
         if (rec->join_rows.size() != q.from.size() || (mode != 0 && mode != 2)) return E_FUNCTION_FAILED;
+        for (size_t j = 0; j < q.from.size(); j++)
+            if (rec->join_rows[j].first != q.from[j] || !rec->join_rows[j].second) return E_FUNCTION_FAILED;
         if (mode == 0) {
             for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
                 if (q.sel[i].literal) { rec->f[i + 1] = Field::of(q.sel[i].name); continue; }
-                const auto &jr = rec->join_rows[q.sel[i].ti];
-                rec->f[i + 1] = jr.second->v[q.sel[i].ci];
+                int ti = q.sel[i].ti, ci = q.sel[i].ci;
+                if (ti < 0 || (size_t)ti >= rec->join_rows.size() || ci < 0) return E_FUNCTION_FAILED;
+                const auto &jr = rec->join_rows[ti];
+                if ((size_t)ci >= jr.second->v.size()) return E_FUNCTION_FAILED;
+                rec->f[i + 1] = jr.second->v[ci];
             }
             return ERROR_SUCCESS;
         }
-        /* mode == 2: UPDATE — reject primary-key changes first */
+        /* mode == 2: UPDATE — look up tables fresh under db->lock, reject virtual tables and PK changes */
+        std::vector<Table *> jtabs(q.from.size(), nullptr);
+        for (size_t j = 0; j < q.from.size(); j++) {
+            Table *jt = db->table(q.from[j]);
+            if (!jt || (!jt->name.empty() && jt->name[0] == u'_')) return E_FUNCTION_FAILED;
+            jtabs[j] = jt;
+        }
         for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
             if (q.sel[i].literal || q.sel[i].ci < 0) continue;
-            Table *jt = rec->join_rows[q.sel[i].ti].first;
-            Row *jr = rec->join_rows[q.sel[i].ti].second.get();
-            if (!jt || !jr) return E_FUNCTION_FAILED;
-            if (jt->cols[q.sel[i].ci].type & T_KEY) {
+            int ti = q.sel[i].ti, ci = q.sel[i].ci;
+            if (ti < 0 || (size_t)ti >= jtabs.size()) return E_FUNCTION_FAILED;
+            Table *jt = jtabs[ti];
+            Row *jr = rec->join_rows[ti].second.get();
+            if ((size_t)ci >= jt->cols.size() || (size_t)ci >= jr->v.size()) return E_FUNCTION_FAILED;
+            if (jt->cols[ci].type & T_KEY) {
                 Row probe = *jr;
-                if (store_field(db, jt, probe, q.sel[i].ci, rec->f[i + 1])) return E_FUNCTION_FAILED;
-                if (probe.v[q.sel[i].ci].str() != jr->v[q.sel[i].ci].str() ||
-                    probe.v[q.sel[i].ci].null() != jr->v[q.sel[i].ci].null())
+                if (store_field(db, jt, probe, ci, rec->f[i + 1])) return E_FUNCTION_FAILED;
+                if (probe.v[ci].str() != jr->v[ci].str() ||
+                    probe.v[ci].null() != jr->v[ci].null())
                     return E_FUNCTION_FAILED;
             }
         }
         for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
             if (q.sel[i].literal || q.sel[i].ci < 0) continue;
-            Table *jt = rec->join_rows[q.sel[i].ti].first;
-            Row *jr = rec->join_rows[q.sel[i].ti].second.get();
-            if (store_field(db, jt, *jr, q.sel[i].ci, rec->f[i + 1])) return E_FUNCTION_FAILED;
-            if (is_string(jt->cols[q.sel[i].ci].type) && !is_binary(jt->cols[q.sel[i].ci].type) && !jr->v[q.sel[i].ci].null())
-                db->intern(jr->v[q.sel[i].ci].s);
+            int ti = q.sel[i].ti, ci = q.sel[i].ci;
+            Table *jt = jtabs[ti];
+            Row *jr = rec->join_rows[ti].second.get();
+            if (store_field(db, jt, *jr, ci, rec->f[i + 1])) return E_FUNCTION_FAILED;
+            if (is_string(jt->cols[ci].type) && !is_binary(jt->cols[ci].type) && !jr->v[ci].null())
+                db->intern(jr->v[ci].s);
             commit_streams(db, jt, *jr);
         }
         db->dirty = true;
         return ERROR_SUCCESS;
     }
+    for (const auto &c : q.sel)
+        if (!c.literal && (c.ci < 0 || (size_t)c.ci >= t->cols.size())) return E_FUNCTION_FAILED;
     bool streams = t->name == u"_Streams";
     bool storages = t->name == u"_Storages";
     auto to_rec_field = [&](int ci, const Field &f) -> Field {
@@ -2146,8 +2175,11 @@ UINT view_modify(View *v, int mode, Record *rec)
     switch (mode) {
     case 0: {   /* MSIMODIFY_REFRESH */
         if (!rec->row) return E_FUNCTION_FAILED;
-        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++)
-            rec->f[i + 1] = q.sel[i].literal ? Field::of(q.sel[i].name) : to_rec_field(q.sel[i].ci, rec->row->v[q.sel[i].ci]);
+        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
+            if (q.sel[i].literal) { rec->f[i + 1] = Field::of(q.sel[i].name); continue; }
+            if ((size_t)q.sel[i].ci >= rec->row->v.size()) return E_FUNCTION_FAILED;
+            rec->f[i + 1] = to_rec_field(q.sel[i].ci, rec->row->v[q.sel[i].ci]);
+        }
         return ERROR_SUCCESS;
     }
     case 1: case 7: case 3: case 4: case 5: {   /* INSERT, INSERT_TEMPORARY, ASSIGN, REPLACE, MERGE */

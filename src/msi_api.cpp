@@ -209,9 +209,17 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
     if (!v) return ERROR_INVALID_HANDLE;
     if (!v->executed || !v->q || !sql_is_select(*v->q)) return E_FUNCTION_FAILED;
     if (v->pos >= v->results.size()) { v->pos = 0; return ERROR_NO_MORE_ITEMS; }
-    Record *rec = v->results[v->pos++].get();
-    if (rec && rec->f[0].k == Field::NUL) rec->f[0] = Field::of((int)v->pos);
-    *phrec = handle_new(rec);
+    Record *src = v->results[v->pos++].get();
+    if (!src) return E_FUNCTION_FAILED;
+    Ptr<Record> rec(new (std::nothrow) Record(src->count()));
+    if (!rec) return 14 /* ERROR_OUTOFMEMORY */;
+    rec->f = src->f;
+    rec->row = src->row;
+    rec->row_keep = src->row_keep;
+    rec->table = src->table;
+    rec->join_rows = src->join_rows;
+    if (rec->f[0].k == Field::NUL) rec->f[0] = Field::of((int)v->pos);
+    *phrec = handle_new(rec.get());
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiViewClose(DWORD hv)
@@ -257,13 +265,13 @@ static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
 }
 static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
 {
-    if (!len || !hv) return -3;   /* MSIDBERROR_INVALIDARG */
+    if (!len || !hv || !tt_mem_writable(len, sizeof(DWORD))) return -3;   /* MSIDBERROR_INVALIDARG */
     if (DWORD rh = remote_of(hv, O_VIEW)) {
-        if (!buf || *len == 0) return -1;
         ustr col;
         int e = r_view_error(rh, col);
         if (e < 0) return e;
-        return copy_out_w(col, buf, len) == ERROR_MORE_DATA ? -2 : e;
+        UINT cr = copy_out_w(col, buf, len);
+        return cr == ERROR_MORE_DATA ? -2 : cr ? -3 : e;
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return -1;     /* MSIDBERROR_FUNCTIONERROR */
@@ -277,21 +285,25 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
             if (sql_single_table(*v->q, &t, v->db.get()) && v->last_error_col < (int)t->cols.size())
                 col = t->cols[v->last_error_col].name;
         }
-        v->last_error = 0;
-        v->last_error_col = -1;
-        if (copy_out_w(col, buf, len) == ERROR_MORE_DATA) return -2;   /* MSIDBERROR_MOREDATA */
+        UINT cr = copy_out_w(col, buf, len);
+        if (cr == ERROR_MORE_DATA || cr == ERROR_SUCCESS) {
+            v->last_error = 0;
+            v->last_error_col = -1;
+        }
+        if (cr == ERROR_MORE_DATA) return -2;   /* MSIDBERROR_MOREDATA */
+        if (cr) return -3;
     }
     return err;
 }
 static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
 {
-    if (!len || !hv) return -3;
+    if (!len || !hv || !tt_mem_writable(len, sizeof(DWORD))) return -3;
     if (DWORD rh = remote_of(hv, O_VIEW)) {
-        if (!buf || *len == 0) return -1;
         ustr col;
         int e = r_view_error(rh, col);
         if (e < 0) return e;
-        return copy_out_a(col, buf, len) == ERROR_MORE_DATA ? -2 : e;
+        UINT cr = copy_out_a(col, buf, len);
+        return cr == ERROR_MORE_DATA ? -2 : cr ? -3 : e;
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return -1;
@@ -305,9 +317,13 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
             if (sql_single_table(*v->q, &t, v->db.get()) && v->last_error_col < (int)t->cols.size())
                 col = t->cols[v->last_error_col].name;
         }
-        v->last_error = 0;
-        v->last_error_col = -1;
-        if (copy_out_a(col, buf, len) == ERROR_MORE_DATA) return -2;
+        UINT cr = copy_out_a(col, buf, len);
+        if (cr == ERROR_MORE_DATA || cr == ERROR_SUCCESS) {
+            v->last_error = 0;
+            v->last_error_col = -1;
+        }
+        if (cr == ERROR_MORE_DATA) return -2;
+        if (cr) return -3;
     }
     return err;
 }

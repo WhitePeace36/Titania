@@ -137,7 +137,7 @@ struct Record : Obj {
     struct Row *row = nullptr;
     std::shared_ptr<struct Row> row_keep;
     struct Table *table = nullptr;
-    std::vector<std::pair<struct Table *, std::shared_ptr<struct Row>>> join_rows;
+    std::vector<std::pair<ustr, std::shared_ptr<struct Row>>> join_rows;
     DWORD host = 0;                       /* custom action server: the installer's handle of the fetched record */
     explicit Record(size_t n = 0) : Obj(O_RECORD), f(n + 1) {}
     ~Record() override { if (host && record_host_release) record_host_release(host); }
