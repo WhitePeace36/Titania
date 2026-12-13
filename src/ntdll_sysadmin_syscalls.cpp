@@ -1012,10 +1012,9 @@ static WINAPI NTSTATUS tt_NtSetSystemEnvironmentValueEx(const US_ *name, const v
     NTSTATUS st = 0;
     std::u16string n;
     if (!read_us(name, n, &st)) return st;
-    if (!vendor) return ST_INVALID_PARAMETER;
     if (!rd(vendor, 16, sizeof(ULONG), &st)) return st;
-    if (value_len && !rd(value, value_len, 1, &st)) return st;
     if (priv_missing(SE_SYSTEM_ENVIRONMENT)) return ST_PRIVILEGE_NOT_HELD;
+    if (value_len && !rd(value, value_len, 1, &st)) return st;
     if (n.empty() || (attrs & ~EFI_VARIABLE_VALID_ATTRS)) return ST_INVALID_PARAMETER;
     if (!uefi()) return ST_NOT_IMPLEMENTED;
     return ST_ACCESS_DENIED;

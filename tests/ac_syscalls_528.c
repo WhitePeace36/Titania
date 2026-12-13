@@ -345,20 +345,29 @@ static void test_debug_control(void)
     adj_t adj = (adj_t)ntp("RtlAdjustPrivilege");
     BOOLEAN was = FALSE;
     NTSTATUS off = adj(20 /* SeDebugPrivilege */, FALSE, FALSE, &was);
-    /* Win11 26100: cmd 0 -> STATUS_DEBUGGER_INACTIVE (x64) / STATUS_NOT_IMPLEMENTED (WoW64); cmd 29 -> STATUS_INFO_LENGTH_MISMATCH */
+    /* Win11 26100: x64 checks !KdDebuggerEnabled (cmd != 29/37) and SeDebugPrivilege (cmd 29/37) before probing;
+     * WoW64 checks cmd 29 in_len == 28 in thunk, forwards cmds 6 and 21..36 -> DEBUGGER_INACTIVE, else NOT_IMPLEMENTED. */
 #ifdef _WIN64
     CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
-    CHECKX(sdc(0, (void *)(ULONG_PTR)0x10, 16, NULL, 0, NULL), ST_AV);
-    CHECKX(sdc(0, NULL, 0, ro_page, 16, NULL), ST_AV);
-    arm_guard(guard_page);
-    CHECKX(sdc(0, guard_page, 16, NULL, 0, NULL), ST_GUARD);
+    CHECKX(sdc(0, (void *)(ULONG_PTR)0x10, 16, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
+    CHECKX(sdc(0, NULL, 0, ro_page, 16, NULL), ST_DEBUGGER_INACTIVE);
     CHECKX(sdc(1, NULL, 0, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
     CHECKX(sdc(5, NULL, 0, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
     CHECKX(sdc(37, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);
+    CHECKX(zsdc(29, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);
+    if (adj(20 /* SeDebugPrivilege */, TRUE, FALSE, &was) == 0) {
+        BYTE b48[48] = { 0 };
+        CHECKX(zsdc(29, NULL, 0, NULL, 0, NULL), (NTSTATUS)0xC0000004);
+        CHECKX(sdc(29, (void *)(ULONG_PTR)0x10, 48, NULL, 0, NULL), ST_AV);
+        CHECKX(sdc(29, b48, 48, ro_page, 16, NULL), ST_AV);
+        arm_guard(guard_page);
+        CHECKX(sdc(29, guard_page, 48, NULL, 0, NULL), ST_GUARD);
+        adj(20, FALSE, FALSE, &was);
+    }
 #else
     CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), (NTSTATUS)0xC0000002);
-#endif
     CHECKX(zsdc(29, NULL, 0, NULL, 0, NULL), (NTSTATUS)0xC0000004);
+#endif
     (void)off;
 }
 

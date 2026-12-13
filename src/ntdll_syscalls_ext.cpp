@@ -89,6 +89,7 @@ constexpr NTSTATUS ST_PRIVILEGE_NOT_HELD       = (NTSTATUS)0xC0000061;
 constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
 constexpr NTSTATUS ST_VARIABLE_NOT_FOUND       = (NTSTATUS)0xC0000100;
 constexpr NTSTATUS ST_INVALID_LDT_DESCRIPTOR   = (NTSTATUS)0xC000011A;
+constexpr NTSTATUS ST_INVALID_BUFFER_SIZE      = (NTSTATUS)0xC0000206;
 constexpr NTSTATUS ST_DEBUGGER_INACTIVE        = (NTSTATUS)0xC0000354;
 
 constexpr int KIND_MAILSLOT    = 0x4D534C54; /* 'MSLT' - mailslot server handle */
@@ -1986,8 +1987,8 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
     if (!tt_probe_read_val(len, &blen, &st)) return st;
     if (!tt_probe_write_range(len, sizeof *len, &st)) return st;
     if (buf && blen && !tt_probe_write_range(buf, blen, &st)) return st;
-    if (info_class != 1 && info_class != 2) return ST_INVALID_PARAMETER;
     if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+    if (info_class != 1 && info_class != 2) return ST_INVALID_PARAMETER;
 
     if (access("/sys/firmware/efi/efivars", F_OK) != 0) return ST_NOT_IMPLEMENTED;
     DIR *d = opendir("/sys/firmware/efi/efivars");
@@ -2109,10 +2110,12 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValue(const UNICODE_STRING *na
 static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *name, const void *vendor_guid,
                                                            void *buf, ULONG *len, ULONG *attribs)
 {
+    /* Win11 26100 checks SeSystemEnvironmentPrivilege before probing user pointers */
+    if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
     NTSTATUS st = 0;
     std::u16string s;
     if (!read_us(name, s, &st)) return st;
-    if (!vendor_guid || !probe_rd(vendor_guid, 16, &st)) return vendor_guid ? st : ST_INVALID_PARAMETER;
+    if (!vendor_guid || !probe_rd(vendor_guid, 16, &st)) return vendor_guid ? st : ST_ACCESS_VIOLATION;
     if (!len || !probe_rd(len, sizeof *len, &st) || !probe_wr(len, sizeof *len, &st)) return len ? st : ST_ACCESS_VIOLATION;
     ULONG blen = 0;
     memcpy(&blen, len, sizeof blen);
@@ -2126,7 +2129,6 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
         if (c == 0 || c == u'/' || c == u'\\') return ST_INVALID_PARAMETER;
         if (c == u'.' && i + 1 < s.size() && s[i + 1] == u'.') return ST_INVALID_PARAMETER;
     }
-    if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
     if (access("/sys/firmware/efi/efivars", F_OK) != 0) return ST_NOT_IMPLEMENTED;
 
     /* Try reading Linux efivarfs (/sys/firmware/efi/efivars/<Name>-<GUID>) if present */
@@ -2197,42 +2199,114 @@ static WINAPI NTSTATUS tt_NtQueryIntervalProfile(ULONG source, ULONG *interval)
 
 static WINAPI NTSTATUS tt_NtSetSystemInformation(ULONG cls, const void *info, ULONG len)
 {
-    /* Validate settable info class and fixed length before probing / privilege refusal; never mutate host kernel state */
-    DWORD priv = 0;
-    bool deny_if_held = false;
-    switch (cls) {
-    case 28: /* SystemTimeAdjustmentInformation: SYSTEM_TIME_ADJUSTMENT (8 bytes) */
-        if (len != 8) return ST_INFO_LENGTH_MISMATCH;
-        priv = 12; /* SeSystemtimePrivilege */
-        break;
-    case 21: /* SystemFileCacheInformation */
-    case 40: /* SystemRegistryQuotaInformation */
-        priv = 5;  /* SeIncreaseQuotaPrivilege */
-        deny_if_held = true;
-        break;
-    case 26: /* SystemLoadGdiDriverInformation */
-    case 27: /* SystemUnloadGdiDriverInformation */
-    case 38: /* SystemLoadAndCallImage */
-    case 41: /* SystemExtendServiceTableInformation */
-    case 54: /* SystemLoadGdiDriverInSystemSpace */
-        priv = 10; /* SeLoadDriverPrivilege */
-        deny_if_held = true;
-        break;
-    case 42: /* SystemPrioritySeperation */
-        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
-        priv = 7;  /* SeTcbPrivilege */
-        break;
-    case 80: /* SystemMemoryListInformation */
-        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
-        priv = 13; /* SeProfileSingleProcessPrivilege */
-        break;
-    default:
-        return ST_INVALID_INFO_CLASS;
-    }
+    /* Win11 10.0.26100 settable class table (cls 0..255); never mutates host kernel state */
+    enum : uint8_t {
+        INV, UNS, NIM, PRM, DNY, PRV, NOS, IBS, OK0,
+        L8P, L4P, L4D, L4H, P31, G68, G77, G90, G91,
+    };
+    static const uint8_t cls_kind[256] = {
+#if TT_64
+        /*   0 */ INV, INV, INV, INV, INV, INV, INV, INV, INV, L4D, INV, INV, INV, INV, INV, INV,
+        /*  16 */ INV, INV, INV, INV, INV, L8P, INV, INV, L8P, INV, L8P, L8P, L8P, INV, PRV, P31,
+        /*  32 */ INV, INV, PRV, INV, INV, L8P, L8P, L4H, L8P, L8P, INV, INV, INV, INV, L8P, NIM,
+        /*  48 */ NIM, INV, INV, DNY, INV, INV, L8P, INV, L8P, INV, INV, L4P, INV, INV, INV, INV,
+        /*  64 */ INV, INV, INV, INV, INV, NOS, INV, NOS, PRM, INV, NIM, PRV, INV, INV, INV, DNY,
+        /*  80 */ L4P, L8P, L8P, INV, INV, INV, DNY, DNY, INV, PRV, INV, DNY, DNY, L8P, DNY, NOS,
+        /*  96 */ INV, L8P, INV, INV, INV, INV, L8P, INV, L4P, INV, INV, INV, INV, IBS, NIM, L4D,
+        /* 112 */ INV, UNS, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, PRV, L8P,
+        /* 128 */ INV, DNY, L8P, DNY, L4P, INV, L8P, INV, INV, INV, INV, INV, INV, INV, L8P, INV,
+        /* 144 */ INV, INV, INV, INV, INV, INV, PRV, PRV, L8P, INV, INV, OK0, INV, INV, INV, NOS,
+        /* 160 */ INV, DNY, INV, INV, L8P, INV, INV, INV, G68, INV, L8P, INV, INV, INV, INV, INV,
+        /* 176 */ L8P, G77, INV, INV, INV, INV, INV, INV, INV, INV, INV, L8P, INV, INV, G90, G91,
+        /* 192 */ INV, INV, G91, INV, INV, INV, INV, L8P, INV, INV, INV, INV, L8P, INV, L8P, L4D,
+        /* 208 */ INV, INV, L4P, INV, L4P, INV, INV, INV, INV, DNY, DNY, L8P, L8P, INV, INV, PRV,
+        /* 224 */ L4P, L4P, PRV, INV, L8P, L8P, INV, INV, INV, NOS, INV, DNY, INV, INV, INV, INV,
+        /* 240 */ INV, INV, INV, NOS, INV, L4H, L4H, INV, INV, INV, INV, INV, INV, INV, INV, INV,
+#else
+        /*   0 */ INV, INV, INV, INV, INV, INV, INV, INV, INV, L4D, INV, INV, INV, INV, INV, INV,
+        /*  16 */ INV, INV, INV, INV, INV, L8P, INV, INV, L8P, INV, PRV, PRV, L8P, INV, PRV, P31,
+        /*  32 */ INV, INV, PRV, INV, INV, L8P, L8P, L4H, L8P, L8P, INV, INV, INV, INV, L4P, NIM,
+        /*  48 */ NIM, INV, INV, DNY, INV, INV, PRV, INV, L8P, INV, INV, L4P, INV, INV, INV, INV,
+        /*  64 */ INV, INV, INV, INV, INV, INV, INV, INV, PRM, INV, INV, PRV, INV, INV, INV, INV,
+        /*  80 */ L4P, L8P, L8P, INV, L8P, INV, L8P, DNY, INV, PRV, INV, DNY, L8P, L8P, DNY, L8P,
+        /*  96 */ INV, L8P, INV, INV, INV, INV, L8P, INV, L4P, INV, INV, INV, INV, INV, L8P, INV,
+        /* 112 */ INV, UNS, INV, INV, INV, INV, INV, L8P, L8P, INV, INV, INV, INV, INV, INV, INV,
+        /* 128 */ INV, INV, INV, INV, L4P, INV, L8P, INV, INV, INV, INV, INV, INV, INV, INV, INV,
+        /* 144 */ INV, INV, INV, INV, INV, INV, INV, INV, L4P, INV, INV, INV, INV, INV, INV, INV,
+        /* 160 */ INV, INV, INV, INV, L8P, INV, INV, INV, G68, INV, INV, INV, INV, INV, INV, INV,
+        /* 176 */ L8P, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, L8P, INV, INV, INV, INV,
+        /* 192 */ INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, L8P, L4D,
+        /* 208 */ INV, INV, L4P, INV, L4P, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV,
+        /* 224 */ INV, INV, INV, INV, L8P, L8P, INV, INV, INV, INV, INV, INV, INV, INV, INV, INV,
+        /* 240 */ INV, INV, INV, INV, INV, INV, L4H, INV, INV, INV, INV, INV, INV, INV, INV, INV,
+#endif
+    };
+    if (cls >= 256) return ST_INVALID_INFO_CLASS;
     NTSTATUS st = 0;
-    if (len && !probe_rd(info, len, &st)) return st;
-    if (!tt_privilege_enabled(priv)) return ST_PRIVILEGE_NOT_HELD;
-    return deny_if_held ? ST_ACCESS_DENIED : ST_OK;
+    switch (cls_kind[cls]) {
+    case INV: return ST_INVALID_INFO_CLASS;
+    case UNS: return ST_UNSUCCESSFUL;
+    case NIM: return ST_NOT_IMPLEMENTED;
+    case PRM: return ST_INVALID_PARAMETER;
+    case DNY: return ST_ACCESS_DENIED;
+    case NOS: return ST_NOT_SUPPORTED;
+    case IBS: return ST_INVALID_BUFFER_SIZE;
+    case OK0: return ST_OK;
+    case PRV: {
+        DWORD priv = (cls == 26 || cls == 27 || cls == 54) ? 10u /* SeLoadDriverPrivilege */ : 7u /* SeTcbPrivilege */;
+        return tt_privilege_enabled(priv) ? ST_ACCESS_DENIED : ST_PRIVILEGE_NOT_HELD;
+    }
+    case L8P:
+        if (cls == 28) { /* SystemTimeAdjustmentInformation: SYSTEM_TIME_ADJUSTMENT (8 bytes) */
+            if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+            if (!probe_rd(info, 8, &st)) return st;
+            return tt_privilege_enabled(12 /* SeSystemtimePrivilege */) ? ST_OK : ST_PRIVILEGE_NOT_HELD;
+        }
+        if (len < 8) return ST_INFO_LENGTH_MISMATCH;
+        if (!probe_rd(info, len, &st)) return st;
+        {
+            DWORD priv = (cls == 21 || cls == 40) ? 5u /* SeIncreaseQuotaPrivilege */ :
+                         (cls == 26 || cls == 27 || cls == 38 || cls == 41 || cls == 54) ? 10u /* SeLoadDriverPrivilege */ : 7u;
+            return tt_privilege_enabled(priv) ? ST_ACCESS_DENIED : ST_PRIVILEGE_NOT_HELD;
+        }
+    case L4P:
+        if (cls == 80) { /* SystemMemoryListInformation (4 bytes) */
+            if (len != 4) return ST_INFO_LENGTH_MISMATCH;
+            if (!probe_rd(info, 4, &st)) return st;
+            return tt_privilege_enabled(13 /* SeProfileSingleProcessPrivilege */) ? ST_OK : ST_PRIVILEGE_NOT_HELD;
+        }
+        if (len < 4) return ST_INFO_LENGTH_MISMATCH;
+        if (!probe_rd(info, len, &st)) return st;
+        return tt_privilege_enabled(7) ? ST_ACCESS_DENIED : ST_PRIVILEGE_NOT_HELD;
+    case L4D:
+        if (len < 4) return ST_INFO_LENGTH_MISMATCH;
+        return ST_ACCESS_DENIED;
+    case L4H:
+        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
+        if (!tt_privilege_enabled(7 /* SeTcbPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+        if (!probe_rd(info, 4, &st)) return st;
+        return cls == 39 /* SystemPrioritySeperation */ ? ST_OK : ST_ACCESS_DENIED;
+    case P31:
+        if (len < 4) return ST_INVALID_PARAMETER;
+        if (!probe_rd(info, len, &st)) return st;
+        return tt_privilege_enabled(7) ? ST_ACCESS_DENIED : ST_PRIVILEGE_NOT_HELD;
+    case G68:
+        if (len == 0) return ST_ACCESS_DENIED;
+        if (len < 8) return ST_INFO_LENGTH_MISMATCH;
+        if (!probe_rd(info, len, &st)) return st;
+        return ST_ACCESS_DENIED;
+    case G77:
+        if (len == 0) return ST_OK;
+        if (len < 8) return ST_INFO_LENGTH_MISMATCH;
+        if (!probe_rd(info, len, &st)) return st;
+        return ST_ACCESS_DENIED;
+    case G90:
+        return len == 0 ? ST_INFO_LENGTH_MISMATCH : ST_ACCESS_DENIED;
+    case G91:
+        if (len == 0) return tt_privilege_enabled(7) ? ST_ACCESS_DENIED : ST_PRIVILEGE_NOT_HELD;
+        return ST_INVALID_PARAMETER;
+    }
+    return ST_INVALID_INFO_CLASS;
 }
 
 static WINAPI NTSTATUS tt_NtSetSystemTime(const int64_t *new_time, int64_t *old_time)
@@ -2296,21 +2370,27 @@ static WINAPI NTSTATUS tt_NtShutdownSystem(ULONG action)
 static WINAPI NTSTATUS tt_NtSystemDebugControl(ULONG cmd, const void *in_buf, ULONG in_len,
                                                void *out_buf, ULONG out_len, ULONG *ret_len)
 {
-    /* Win11 26100: cmd 29 (SysDbgGetTriageDump) validates input length -> STATUS_INFO_LENGTH_MISMATCH;
-     * WoW64 rejects all other commands with STATUS_NOT_IMPLEMENTED. On x64, every command except 29 and
-     * 37 (SysDbgGetLiveKernelDump) checks !KdDebuggerEnabled before SeDebugPrivilege -> STATUS_DEBUGGER_INACTIVE. */
-    if (cmd == 29 && in_len < (TT_64 ? 48u : 28u)) return ST_INFO_LENGTH_MISMATCH;
-#if !TT_64
-    if (cmd != 29) return ST_NOT_IMPLEMENTED;
+    /* Win11 26100: x64 checks !KdDebuggerEnabled (cmd != 29/37 -> STATUS_DEBUGGER_INACTIVE) and SeDebugPrivilege
+     * (cmd 29/37 -> STATUS_ACCESS_DENIED) before length/probing; WoW64 checks cmd 29 in_len == 28 in the thunk,
+     * forwards cmds 6 and 21..36 -> STATUS_DEBUGGER_INACTIVE, and rejects others with STATUS_NOT_IMPLEMENTED. */
+#if TT_64
+    if (cmd != 29 && cmd != 37) return ST_DEBUGGER_INACTIVE;
+    if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_ACCESS_DENIED;
+    if (cmd == 29 && in_len != 48u) return ST_INFO_LENGTH_MISMATCH;
+#else
+    if (cmd == 29) {
+        if (in_len != 28u) return ST_INFO_LENGTH_MISMATCH;
+        if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_ACCESS_DENIED;
+    } else if (cmd == 6 || (cmd >= 21 && cmd <= 36)) {
+        return ST_DEBUGGER_INACTIVE;
+    } else {
+        return ST_NOT_IMPLEMENTED;
+    }
 #endif
     NTSTATUS st = 0;
     if (in_len && !probe_rd(in_buf, in_len, &st)) return st;
     if (out_len && !probe_wr(out_buf, out_len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
-#if TT_64
-    if (cmd != 29 && cmd != 37) return ST_DEBUGGER_INACTIVE;
-#endif
-    if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_ACCESS_DENIED;
     return ST_DEBUGGER_INACTIVE;
 }
 
@@ -2783,7 +2863,7 @@ static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoFreeList(CROSS_PROCESS_
     if (!list || !entry || !tt_mem_writable(list, sizeof *list) || !tt_mem_writable(entry, sizeof *entry)) return FALSE;
     if ((uintptr_t)entry <= (uintptr_t)list) return FALSE;
     uintptr_t diff = (uintptr_t)entry - (uintptr_t)list;
-    if (diff > 0x7FFFFFFFu || (diff & CP_LIST_FLUSH) != 0) return FALSE;
+    if (diff > 0x7FFFFFFFu || (diff & (CP_LIST_FLUSH | 1u)) != 0) return FALSE;
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};
     uint32_t off = (uint32_t)diff;
     do {
@@ -2800,7 +2880,7 @@ static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoWorkList(CROSS_PROCESS_
     if (!list || !entry || !tt_mem_writable(list, sizeof *list) || !tt_mem_writable(entry, sizeof *entry)) return FALSE;
     if ((uintptr_t)entry <= (uintptr_t)list) return FALSE;
     uintptr_t diff = (uintptr_t)entry - (uintptr_t)list;
-    if (diff > 0x7FFFFFFFu || (diff & CP_LIST_FLUSH) != 0) return FALSE;
+    if (diff > 0x7FFFFFFFu || (diff & (CP_LIST_FLUSH | 1u)) != 0) return FALSE;
     if (unknown && tt_mem_writable(unknown, sizeof *unknown)) *unknown = nullptr;
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};
     uint32_t off = (uint32_t)diff;

@@ -69,11 +69,11 @@ static void test_system_debug_control(void)
     for (ULONG cmd = 0; cmd < 40; cmd++) {
         NTSTATUS st = pSDC(cmd, NULL, 0, NULL, 0, NULL);
 #ifdef _WIN64
-        if (cmd == 29) CHECKX(st, ST_INFO_LENGTH_MISMATCH);
-        else if (cmd == 37) CHECKX(st, ST_ACCESS_DENIED);
+        if (cmd == 29 || cmd == 37) CHECKX(st, ST_ACCESS_DENIED);
         else CHECKX(st, ST_DEBUGGER_INACTIVE);
 #else
         if (cmd == 29) CHECKX(st, ST_INFO_LENGTH_MISMATCH);
+        else if (cmd == 6 || (cmd >= 21 && cmd <= 36)) CHECKX(st, ST_DEBUGGER_INACTIVE);
         else CHECKX(st, ST_NOT_IMPLEMENTED);
 #endif
     }
@@ -128,9 +128,10 @@ static void test_sys_env_privs(void)
 
     CHECKX(pQSEV(&nm, wbuf, sizeof wbuf, &rlen), ST_PRIVILEGE_NOT_HELD);
     CHECKX(pQSEVX(&nm, &g, wbuf, &elen, NULL), ST_PRIVILEGE_NOT_HELD);
-    CHECKX(pQSEVX(&trav, &g, wbuf, &elen, NULL), ST_INVALID_PARAMETER);
+    CHECKX(pQSEVX(&trav, &g, wbuf, &elen, NULL), ST_PRIVILEGE_NOT_HELD);
 
     if (set_priv(22, TRUE)) {
+        CHECKX(pQSEVX(&trav, &g, wbuf, &elen, NULL), ST_INVALID_PARAMETER);
         NTSTATUS st1 = pQSEV(&nm, wbuf, sizeof wbuf, &rlen);
         NTSTATUS st2 = pQSEVX(&nm, &g, wbuf, &elen, NULL);
         CHECK(st1 == ST_VARIABLE_NOT_FOUND || st1 == ST_NOT_IMPLEMENTED);

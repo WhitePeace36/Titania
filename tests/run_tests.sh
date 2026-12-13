@@ -2141,6 +2141,7 @@ run "wave_923 (Wave 923: propsys/d2d1/mmdevapi/dsound/netapi32/mstask Win11 2610
 run "wave_927 (Wave 927: carryover sweep qedit/rpcrt4/usp10/file/dbghelp/msxml3/msi)" "WAVE_927 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_927.exe
 run "wave_928 (Wave 928: Final 17-DLL Matrix OK->EXC zero-kill)" "WAVE_928 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_928.exe
 run "wave_932 (Wave 932: NtQueryInformationToken Win11 26100 parity + rtworkq periodic release race)" "WAVE_932 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_932.exe
+run "wave_931 (Wave 931: Anti-cheat syscall sweep Win11 26100 parity: NtSystemDebugControl, NtSetSystemInformation, UEFI/SystemEnv)" "WAVE_931 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_931.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

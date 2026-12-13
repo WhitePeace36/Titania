@@ -818,13 +818,22 @@ static void test_ntdll_subsystems(void)
     CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000002, "NtSystemDebugControl cmd 0 wow64 -> STATUS_NOT_IMPLEMENTED");
 #endif
 
-    /* H2: NtQuerySystemEnvironmentValueEx path traversal rejected */
+    /* H2: NtQuerySystemEnvironmentValueEx privilege-first + path traversal rejected */
     typedef NTSTATUS (WINAPI *qsevx_t)(UNICODE_STRING *, GUID *, void *, ULONG *, ULONG *);
+    typedef NTSTATUS (WINAPI *adj_t)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *);
     qsevx_t pQSEVX = (qsevx_t)GetProcAddress(nt, "NtQuerySystemEnvironmentValueEx");
+    adj_t pAdjPriv = (adj_t)GetProcAddress(nt, "RtlAdjustPrivilege");
     WCHAR trav_nm[] = L"../../etc/passwd";
     UNICODE_STRING trav_us = { (USHORT)(wcslen(trav_nm) * 2), (USHORT)(wcslen(trav_nm) * 2 + 2), trav_nm };
     GUID zero_g = { 0 }; ULONG ev_len = 16; BYTE ev_buf[16];
-    CHECK(pQSEVX(&trav_us, &zero_g, ev_buf, &ev_len, NULL) == (NTSTATUS)0xC000000D, "H2 NtQuerySystemEnvironmentValueEx traversal rejected");
+    CHECK(pQSEVX(&trav_us, &zero_g, ev_buf, &ev_len, NULL) == (NTSTATUS)0xC0000061, "H2 NtQuerySystemEnvironmentValueEx unpriv -> PRIVILEGE_NOT_HELD");
+    if (pAdjPriv) {
+        BOOLEAN was_env = FALSE;
+        if (pAdjPriv(22 /* SeSystemEnvironmentPrivilege */, TRUE, FALSE, &was_env) == 0) {
+            CHECK(pQSEVX(&trav_us, &zero_g, ev_buf, &ev_len, NULL) == (NTSTATUS)0xC000000D, "H2 NtQuerySystemEnvironmentValueEx traversal rejected");
+            pAdjPriv(22, was_env, FALSE, &was_env);
+        }
+    }
 
     /* Topic 523: NtEnumerateSystemEnvironmentValuesEx / ZwEnumerateSystemEnvironmentValuesEx */
     {
@@ -842,10 +851,18 @@ static void test_ntdll_subsystems(void)
             elen = 64;
             CHECK(pESEVX(1, NULL, &elen) == (NTSTATUS)0xC0000061, "523 NtESEVX NULL buf nonzero len -> PRIVILEGE_NOT_HELD");
             CHECK(pESEVX(1, (void *)(uintptr_t)0x1000, &elen) == (NTSTATUS)0xC0000005, "523 NtESEVX bad buf -> ACCESS_VIOLATION");
-            /* Invalid info_class -> STATUS_INVALID_PARAMETER */
+            /* Win11 26100: privilege checked before info_class validation */
             elen = 0;
-            CHECK(pESEVX(0, NULL, &elen) == (NTSTATUS)0xC000000D, "523 NtESEVX class 0 -> INVALID_PARAMETER");
-            CHECK(pESEVX(3, ebuf, &elen) == (NTSTATUS)0xC000000D, "523 NtESEVX class 3 -> INVALID_PARAMETER");
+            CHECK(pESEVX(0, NULL, &elen) == (NTSTATUS)0xC0000061, "523 NtESEVX class 0 unpriv -> PRIVILEGE_NOT_HELD");
+            CHECK(pESEVX(3, ebuf, &elen) == (NTSTATUS)0xC0000061, "523 NtESEVX class 3 unpriv -> PRIVILEGE_NOT_HELD");
+            if (pAdjPriv) {
+                BOOLEAN was_env = FALSE;
+                if (pAdjPriv(22, TRUE, FALSE, &was_env) == 0) {
+                    CHECK(pESEVX(0, NULL, &elen) == (NTSTATUS)0xC000000D, "523 NtESEVX class 0 priv -> INVALID_PARAMETER");
+                    CHECK(pESEVX(3, ebuf, &elen) == (NTSTATUS)0xC000000D, "523 NtESEVX class 3 priv -> INVALID_PARAMETER");
+                    pAdjPriv(22, was_env, FALSE, &was_env);
+                }
+            }
             /* Valid info_class (1 & 2) without SeSystemEnvironmentPrivilege -> STATUS_PRIVILEGE_NOT_HELD */
             elen = 0;
             CHECK(pESEVX(1, NULL, &elen) == (NTSTATUS)0xC0000061, "523 NtESEVX class 1 -> PRIVILEGE_NOT_HELD");

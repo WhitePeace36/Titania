@@ -427,11 +427,19 @@ static void test_ac_peb_ldr_sysdbg_rtl(HMODULE nt)
     {
         NtSystemDebugControl_t pSDC = (NtSystemDebugControl_t)(void *)GetProcAddress(nt, "NtSystemDebugControl");
 #ifdef _WIN64
+        typedef NTSTATUS (NTAPI *RtlAdjustPrivilege_t)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *);
+        RtlAdjustPrivilege_t pAdj = (RtlAdjustPrivilege_t)(void *)GetProcAddress(nt, "RtlAdjustPrivilege");
+        BOOLEAN was = FALSE;
         CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000354);
+        CHECK(pSDC(29, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000022);
+        if (pAdj && pAdj(20 /* SeDebugPrivilege */, TRUE, FALSE, &was) == 0) {
+            CHECK(pSDC(29, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000004);
+            pAdj(20, was, FALSE, &was);
+        }
 #else
         CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000002);
-#endif
         CHECK(pSDC(29, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000004);
+#endif
     }
 
     /* RtlIsNameInExpression DOS_STAR (<) and DOS_QM (>) */

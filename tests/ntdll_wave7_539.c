@@ -648,10 +648,10 @@ static void test_boot(void)
     ULONG agbuf[8];
     BYTE *gbuf = (BYTE *)agbuf;
     memcpy(gbuf + 2, &g, sizeof g);
-    CHECKX(pSevx(&nm, NULL, NULL, 0, 7), ST_INVALID_PARAMETER);
+    CHECKX(pSevx(&nm, NULL, NULL, 0, 7), ST_AV);
     CHECKX(pSevx(&nm, (GUID *)(gbuf + 2), NULL, 0, 7), ST_MISALIGNED);
     arm_guard(guard_page);
-    CHECKX(pSevx(&nm, &g, guard_page, 4, 7), ST_GUARD);
+    CHECKX(pSevx(&nm, &g, guard_page, 4, 7), ST_PRIVILEGE_NOT_HELD);
 
     /* the gate that never opens for a program: SeTcbPrivilege */
     CHECKX(((v0_t)ntn("SerializeBoot"))(), ST_PRIVILEGE_NOT_HELD);
@@ -682,6 +682,9 @@ static void test_boot(void)
         CHECKX(pSevx(&nm, &g, NULL, 0, 7), ST_PRIVILEGE_NOT_HELD);
         return;
     }
+    /* NtSetSystemEnvironmentValueEx probes value after SeSystemEnvironmentPrivilege is held */
+    arm_guard(guard_page);
+    CHECKX(pSevx(&nm, &g, guard_page, 4, 7), ST_GUARD);
     /* NtTranslateFilePath works without firmware: the same form is copied */
     olen = 4;
     CHECKX(pTfp(fp, 3, out, &olen), ST_BUFFER_TOO_SMALL);

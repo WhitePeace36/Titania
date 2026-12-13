@@ -1618,6 +1618,10 @@ src/dhcpcsvc.cpp          ^(iphlpapi|wave_928)\b
 src/rasapi32.cpp          ^(rasapi32|wave_928)\b
 src/t2embed.cpp           ^(p3_ui_print_449|wave_928)\b
 src/coremessaging.cpp     ^(wave_928)\b
+# Wave 931: Anti-cheat syscall sweep parity (NtSystemDebugControl, NtSetSystemInformation, UEFI/SystemEnv)
+tests/wave_931.c          ^wave_931\b
+src/ntdll_syscalls_ext.cpp ^(wave_931|wave_925|ac_syscalls_528|wave_850|wave_830|ntdll_ext_433)\b
+src/ntdll_sysadmin_syscalls.cpp ^(wave_931|ntdll_wave7_539)\b
 src/sensapi.cpp           ^(netprofm|wave_928)\b
 src/shell_ext.cpp         ^(wave_928)\b
 src/xaudio2_fx.cpp        ^(xaudio2|wave_928)\b
