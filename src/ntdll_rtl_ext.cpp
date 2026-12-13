@@ -209,7 +209,6 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         if (!hdr) goto done;
         ULONG csz = (hdr & 0xFFFu) + 1u;
         if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
-        if (is_fragment && !(hdr & 0x8000u) && csz != 0x1000u) return ST_BAD_COMPRESSION_BUFFER;
         sc += csz;
         offset -= 0x1000u;
     }
@@ -268,10 +267,9 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         }
         if (dc >= de) goto done;
         if (hdr & 0x8000u) {
-            dc = lznt1_decompress_chunk(dc, (ULONG)(de - dc), sc, csz, !is_fragment);
+            dc = lznt1_decompress_chunk(dc, (ULONG)(de - dc), sc, csz, false);
             if (!dc) return ST_BAD_COMPRESSION_BUFFER;
         } else {
-            if (!is_fragment && csz > (ULONG)(de - dc)) return ST_BAD_COMPRESSION_BUFFER;
             ULONG cp = csz < (ULONG)(de - dc) ? csz : (ULONG)(de - dc);
             memcpy(dc, sc, cp);
             dc += cp;
@@ -1863,6 +1861,8 @@ static WINAPI NTSTATUS tt_RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED_ *cpu, ULONG 
     ULONG align = 0, ctx_sz = 0, flag_off = 0, cflag = 0;
     if (c.Machine == 0x014C) { align = 4; ctx_sz = 0x2CC; flag_off = 0; cflag = 0x00010040u; }
     else if (c.Machine == 0x8664) { align = 16; ctx_sz = 0x4D0; flag_off = 0x30; cflag = 0x00100000u; }
+    else if (c.Machine == 0x01C4) { align = 8; ctx_sz = 0x1A0; flag_off = 0; cflag = 0x00200000u; }
+    else if (c.Machine == 0xAA64) { align = 16; ctx_sz = 0x390; flag_off = 0; cflag = 0x00400000u; }
     else return ST_INVALID_PARAMETER;
     auto align_up = [](uintptr_t p, ULONG a) -> void * { return (void *)((p + a - 1u) & ~(uintptr_t)(a - 1u)); };
     info->Context = align_up((uintptr_t)(cpu + 1), align);

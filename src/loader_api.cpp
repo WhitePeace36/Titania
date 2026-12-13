@@ -1149,25 +1149,54 @@ typedef void *(WINAPI *delay_sys_hook_t)(LPCSTR dll, LPCSTR proc);
 static LONG_PTR WINAPI delay_failed_proc(void) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return 0; }
 static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
 {
-    if ((uintptr_t)proc >> 16) tt_log("delay load failed: %s!%s\n", dll, proc);
-    else tt_log("delay load failed: %s!#%u\n", dll, (unsigned)(uintptr_t)proc);
+    size_t n = 0;
+    if ((dll && !tt_safe_cstrnlen(dll, 4096, &n)) || (((uintptr_t)proc >> 16) && !tt_safe_cstrnlen(proc, 4096, &n)))
+        return nullptr;
+    if ((uintptr_t)proc >> 16) tt_log("delay load failed: %s!%s\n", dll ? dll : "(null)", proc);
+    else tt_log("delay load failed: %s!#%u\n", dll ? dll : "(null)", (unsigned)(uintptr_t)proc);
     return (void *)delay_failed_proc;
 }
 static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, delay_hook_t dll_hook, delay_sys_hook_t sys_hook, void **thunk, ULONG flags)
 {
-    (void)flags;
-    if (!base || !d || !thunk) return nullptr;
-    uint8_t *b = (uint8_t *)base;
-    void **iat = (void **)(b + d->iat);
-    const ULONG_PTR *names = (const ULONG_PTR *)(b + d->int_);
-    size_t idx = (size_t)(thunk - iat);
+    if (!base || !d || !thunk || flags) return nullptr;
+    delay_desc desc{};
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(d, &desc, &pst) || !tt_probe_write_range(thunk, sizeof(*thunk), &pst))
+        return nullptr;
+    if (!tt_mem_readable(base, 2)) return nullptr;
+    uintptr_t b = (uintptr_t)base;
+    uintptr_t iat_addr = b + (uintptr_t)desc.iat;
+    uintptr_t int_addr = b + (uintptr_t)desc.int_;
+    uintptr_t dll_addr = b + (uintptr_t)desc.dll_name;
+    if (iat_addr < b || int_addr < b || dll_addr < b) return nullptr;
+    uintptr_t t_addr = (uintptr_t)thunk;
+    if (t_addr < iat_addr || ((t_addr - iat_addr) % sizeof(void *)) != 0) return nullptr;
+    size_t idx = (t_addr - iat_addr) / sizeof(void *);
+    if (idx > (UINTPTR_MAX - int_addr) / sizeof(ULONG_PTR)) return nullptr;
+    ULONG_PTR n = 0;
+    if (!tt_probe_read_val((const ULONG_PTR *)(int_addr + idx * sizeof(ULONG_PTR)), &n, &pst))
+        return nullptr;
+    size_t slen = 0;
+    const char *dll_name = (const char *)dll_addr;
+    if (!tt_safe_cstrnlen(dll_name, 4096, &slen)) return nullptr;
     delay_info info = {};
-    info.size = sizeof info; info.desc = d; info.thunk = thunk; info.dll = (LPCSTR)(b + d->dll_name);
-    ULONG_PTR n = names[idx];
+    info.size = sizeof info; info.desc = d; info.thunk = thunk; info.dll = dll_name;
     if (n & ((ULONG_PTR)1 << (sizeof(ULONG_PTR) * 8 - 1))) { info.proc.by_name = FALSE; info.proc.ordinal = (DWORD)(n & 0xFFFF); }
-    else { info.proc.by_name = TRUE; info.proc.name = (LPCSTR)(b + (DWORD)n + 2); }   /* IMAGE_IMPORT_BY_NAME: Hint, Name */
+    else {
+        uintptr_t name_off = (uintptr_t)(DWORD)n + 2;
+        uintptr_t name_addr = b + name_off;
+        if (name_off < 2 || name_addr < b || !tt_safe_cstrnlen((const char *)name_addr, 4096, &slen))
+            return nullptr;
+        info.proc.by_name = TRUE; info.proc.name = (LPCSTR)name_addr;
+    }   /* IMAGE_IMPORT_BY_NAME: Hint, Name */
     LPCSTR proc = info.proc.by_name ? info.proc.name : (LPCSTR)(uintptr_t)info.proc.ordinal;
-    HMODULE *slot = d->module_handle ? (HMODULE *)(b + d->module_handle) : nullptr;
+    HMODULE *slot = nullptr;
+    if (desc.module_handle) {
+        uintptr_t slot_addr = b + (uintptr_t)desc.module_handle;
+        if (slot_addr < b || !tt_probe_write_range((void *)slot_addr, sizeof(HMODULE), &pst))
+            return nullptr;
+        slot = (HMODULE *)slot_addr;
+    }
     HMODULE m = slot ? *slot : nullptr;
     if (!m) {
         m = u8_LoadLibrary(info.dll);

@@ -287,7 +287,7 @@ bool wild_match(const std::u16string &mask, const std::string &name)
         } else if (mc == u'<') {
             bool trailing_dos_dot = true;
             for (size_t k = j + 1; k < mask.size(); k++) if (mask[k] != u'"') { trailing_dos_dot = false; break; }
-            bool match_all = leading_dots_only && trailing_dos_dot;
+            bool match_all = (j == 0) && leading_dots_only && trailing_dos_dot;
             bool seen = false;
             for (size_t i = 0; i <= n; i++) {
                 if (cur[i]) seen = true;
@@ -1406,6 +1406,13 @@ static std::string make_short_name(const std::string &name)
             ext.push_back((char)c);
         }
     }
+    if (base.size() < 2) {
+        uint32_t h = 2166136261u;
+        for (unsigned char c : name) h = (h ^ c) * 16777619u;
+        char hex[5];
+        snprintf(hex, sizeof hex, "%04X", (unsigned)(h & 0xFFFFu));
+        base += hex;
+    }
     std::string sn = base + "~1";
     if (!ext.empty()) { sn.push_back('.'); sn += ext; }
     return sn;
@@ -1440,8 +1447,8 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     case 2: fixed = 68; min_len = 72; break;
     case 3: fixed = 94; min_len = 96; break;
     case 12: fixed = 12; min_len = 16; break;
-    case 29: fixed = 64; min_len = 64; break;
-    case 32: fixed = 40; min_len = 40; break;
+    case 29: fixed = 72; min_len = 72; break;
+    case 32: fixed = 56; min_len = 56; break;
     case 33: fixed = 16; min_len = 16; break;
     case 37: fixed = 104; min_len = 112; break;
     case 38: fixed = 80; min_len = 88; break;
@@ -1465,7 +1472,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     if (!c.started || restart) {
         std::u16string prev_mask = c.mask;
         c = dir_cursor(); c.started = true;
-        c.mask = has_mask ? mask_str : std::move(prev_mask);
+        c.mask = (has_mask && !mask_str.empty()) ? mask_str : std::move(prev_mask);
         if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
             if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) return io->Status = ST_NOT_A_DIRECTORY;
             for (const char *n : { ".", ".." }) if (wild_match(c.mask, n)) c.names.push_back(n);
@@ -1498,9 +1505,11 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             closedir(d);
         }
         dir_sort(c.names);
-        first = true;
     }
-    if (c.pos >= c.names.size()) return io->Status = first && c.names.empty() ? ST_NO_SUCH_FILE : ST_NO_MORE_FILES;
+    if (c.pos >= c.names.size()) {
+        if (first && c.names.empty()) return ST_NO_SUCH_FILE;
+        return io->Status = ST_NO_MORE_FILES;
+    }
     uint8_t *p = (uint8_t *)buf; ULONG used = 0, last_end = 0, prev = (ULONG)-1;
     auto fill_dir_entry = [&](uint8_t *e, const std::string &name, const std::u16string &wn, ULONG nbytes) {
         std::string full = std::string(dirp.get()) + "/" + name;
@@ -2186,6 +2195,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         ULONG expect = 0;
         switch (cls) {
         case 0: if (len != pbi_min && len != (TT_64 ? 64u : 32u)) expect = pbi_min; break;
+        case 1: break;   /* ProcessQuotaLimits: validates handle before buffer/length (Win11) */
         case 2: if (len != 48u) expect = 48u; break;
         case 3: if (len != vmc_sz && len != vmc_ex_sz && len != vmc_ex2_sz) expect = vmc_sz; break;
         case 4: if (len != 32u) expect = 32u; break;
@@ -2229,7 +2239,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         return pre;
     }
-    if (probe_guest && cls != 27 && cls != 43) {
+    if (probe_guest && cls != 1 && cls != 27 && cls != 43) {
         NTSTATUS pst = 0;
         size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
                          : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
@@ -2277,6 +2287,29 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         memcpy(b, &o, sizeof o);
         if (ret) { ULONG sz = sizeof(PBI); memcpy(ret, &sz, sizeof sz); }
+        return ST_SUCCESS;
+    }
+    case 1: {   /* ProcessQuotaLimits: QUOTA_LIMITS */
+        struct QL {
+            SIZE_T PagedPoolLimit, NonPagedPoolLimit, MinimumWorkingSetSize, MaximumWorkingSetSize, PagefileLimit;
+            alignas(8) int64_t TimeLimit;
+        };
+        static_assert(sizeof(QL) == (TT_64 ? 48 : 32), "QUOTA_LIMITS");
+        ULONG sz = sizeof(QL);
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len != sz) return ST_INFO_LENGTH_MISMATCH;
+        if (probe_guest) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(buf, sz, &pst)) return (NTSTATUS_)pst;
+        } else if (!b) return ST_ACCESS_VIOLATION;
+        QL o = {};
+        o.PagedPoolLimit = ~(SIZE_T)0;
+        o.NonPagedPoolLimit = ~(SIZE_T)0;
+        o.MinimumWorkingSetSize = 204800;
+        o.MaximumWorkingSetSize = 1413120;
+        o.PagefileLimit = ~(SIZE_T)0;
+        o.TimeLimit = -1;
+        memcpy(b, &o, sizeof o);
         return ST_SUCCESS;
     }
     case 2: {   /* ProcessIoCounters: IO_COUNTERS (48 bytes) */
@@ -2748,6 +2781,9 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         if (TT_64 && len && ((uintptr_t)buf & 7u)) return (NTSTATUS_)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
         if (len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
         break;
+    case 41:
+        if (!buf || (len != 3u * sizeof(SIZE_T) && len != 16u + 3u * sizeof(SIZE_T))) return ST_INFO_LENGTH_MISMATCH;
+        break;
     case 52: case 97: if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH; break;
     case 77: if (!buf || len != 12) return ST_INFO_LENGTH_MISMATCH; break;
     case 0: case 2: case 3: case 4: case 7: case 20: case 24: case 26: case 27: case 30: case 36: case 37: case 38:
@@ -2828,6 +2864,27 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         uint8_t d[24] = {}; uint64_t v = (uint64_t)(uintptr_t)cb; memcpy(d, &v, 8);
         bool reached; NTSTATUS_ st = tt_process_info_remote(h, true, cls, d, &reached);
         return reached ? st : ST_NOT_SUPPORTED;   /* not a Titania process (or one that does not answer) */
+    }
+    case 41: {   /* ProcessThreadStackAllocation: reserve a stack region and write StackBase back */
+        struct PSAI { SIZE_T ReserveSize; SIZE_T ZeroBits; void *StackBase; };
+        struct PSAI_EX { ULONG PreferredNode, Reserved0, Reserved1, Reserved2; PSAI AllocInfo; };
+        static_assert(sizeof(PSAI) == (TT_64 ? 24 : 12), "PROCESS_STACK_ALLOCATION_INFORMATION");
+        static_assert(sizeof(PSAI_EX) == (TT_64 ? 40 : 28), "PROCESS_STACK_ALLOCATION_INFORMATION_EX");
+        if (!buf || (len != sizeof(PSAI) && len != sizeof(PSAI_EX))) return ST_INFO_LENGTH_MISMATCH;
+        if (probe_guest) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        }
+        size_t off = len == sizeof(PSAI_EX) ? offsetof(PSAI_EX, AllocInfo) : 0;
+        PSAI ai = {};
+        memcpy(&ai, (uint8_t *)buf + off, sizeof ai);
+        void *base = nullptr;
+        SIZE_T rsz = ai.ReserveSize;
+        NTSTATUS st = tt_nt_allocate_virtual_memory_internal(h, &base, ai.ZeroBits, &rsz, 0x2000 /* MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
+        if (st) return (NTSTATUS_)st;
+        ai.StackBase = base;
+        memcpy((uint8_t *)buf + off, &ai, sizeof ai);
+        return ST_SUCCESS;
     }
     case 31:   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) or 0 (NoDebugInherit), read back by the query */
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
@@ -2960,7 +3017,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             DWORD a = tt_handle_access(h);
             if (a && (a & 0x18u) != 0x18u) return ST_ACCESS_DENIED;
         } else {
-            DWORD want = (cls == 0 || cls == 1 || cls == 9 || cls == 20 || cls == 23 || cls == 30 || cls == 33 || cls == 38 || cls == 41)
+            DWORD want = (cls == 0 || cls == 1 || cls == 20 || cls == 23 || cls == 30 || cls == 33 || cls == 38 || cls == 41)
                          ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */
                          : 0x0040u /* THREAD_QUERY_INFORMATION */;
             if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;   /* (every class above) */
@@ -3330,7 +3387,15 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     }
     /* the rest: accepted Windows classes Titania has no state for (never altering host Linux thread priorities) */
     switch (cls) {
-    case 2: case 10: case 14: case 18: case 22:
+    case 2: {   /* ThreadPriority: 1..31; realtime band (>= 16) requires SeIncreaseBasePriorityPrivilege on non-realtime process */
+        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        LONG p = 0; memcpy(&p, buf, 4);
+        if (p <= 0 || p > 31) return ST_INVALID_PARAMETER;
+        if (p >= 16) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+        return ST_SUCCESS;
+    }
+    case 10: case 14: case 18: case 22:
     case 36: case 43: case 50: case 53:
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
@@ -3461,8 +3526,8 @@ static const nt_obj_type_desc nt_object_types[] = {
     { "Type",          0x00020000, 0x00020000, 0x00020000, 0x000F0001, 0x001F0001 },
     { "Directory",     0x00020003, 0x0002000C, 0x00020003, 0x000F000F, 0x000F000F },
     { "SymbolicLink",  0x00020001, 0x00020000, 0x00020001, 0x000F0001, 0x000F0001 },
-    { "Token",         0x00020008, 0x000200E0, 0x00020000, 0x000F01FF, 0x001F01FF },
-    { "Job",           0x00020004, 0x0002000B, 0x00020010, 0x001F001F, 0x001F001F },
+    { "Token",         0x0002001A, 0x000201E0, 0x00020005, 0x000F01FF, 0x001F01FF },
+    { "Job",           0x00020004, 0x0002000B, 0x00120000, 0x001F003F, 0x001F003F },
     { "Process",       TT_PROCESS_GENERIC_READ, TT_PROCESS_GENERIC_WRITE, TT_PROCESS_GENERIC_EXECUTE, 0x001FFFFF, 0x001FFFFF },
     { "Thread",        0x00020048, 0x00020437, 0x00121800, 0x001FFFFF, 0x001FFFFF },
     { "DebugObject",   0x00020001, 0x00020002, 0x00120000, 0x001F000F, 0x001F000F },
@@ -3473,14 +3538,16 @@ static const nt_obj_type_desc nt_object_types[] = {
     { "IRTimer",       0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
     { "KeyedEvent",    0x00020001, 0x00020002, 0x00020000, 0x000F0003, 0x001F0003 },
     { "IoCompletion",  0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
+    { "IoCompletionReserve", 0x00020001, 0x00020002, 0x00020000, 0x000F0003, 0x000F0003 },
+    { "UserApcReserve", 0x00020001, 0x00020002, 0x00020000, 0x000F0003, 0x000F0003 },
     { "WaitCompletionPacket", 0x00020001, 0x00020001, 0x00020000, 0x000F0001, 0x001F0001 },
     { "File",          0x00120089, 0x00120116, 0x001200A0, 0x001F01FF, 0x001F01FF },
     { "Section",       0x00020005, 0x00020002, 0x00020008, 0x000F001F, 0x001F001F },
-    { "Key",           0x00020019, 0x00020006, 0x00020019, 0x000F003F, 0x001F003F },
+    { "Key",           0x00020019, 0x00020006, 0x00020039, 0x000F003F, 0x001F003F },
     { "Device",        0x00120089, 0x00120116, 0x001200A0, 0x001F01FF, 0x001F01FF },
-    { "WindowStation", 0x0002037F, 0x0002001C, 0x00020000, 0x000F037F, 0x000F037F },
+    { "WindowStation", 0x00020303, 0x0002001C, 0x00020060, 0x000F037F, 0x000F037F },
     { "Desktop",       0x00020041, 0x000200BE, 0x00020100, 0x000F01FF, 0x000F01FF },
-    { "ALPC Port",     0x00020001, 0x00020001, 0x00020001, 0x001F0001, 0x001F0001 },
+    { "ALPC Port",     0x00020001, 0x00010001, 0x00000000, 0x001F0001, 0x001F0001 },
     { "EventPair",     0x00020000, 0x00020000, 0x00120000, 0x001F0000, 0x001F0000 },
     { "Profile",       0x00020001, 0x00020001, 0x00020001, 0x000F0001, 0x000F0001 },
     { "Session",       0x00020001, 0x00020002, 0x00020000, 0x000F0003, 0x000F0003 },
@@ -4047,7 +4114,14 @@ static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, 
     } else {
         DWORD o = 0;
         NTSTATUS st = tt_virtual_protect_nt((void *)aligned_base, aligned_size, prot, &o);
-        if (st) return (NTSTATUS_)st;
+        if (st) {
+            if (st == (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ ||
+                st == (NTSTATUS)0xC000002D /* STATUS_NOT_COMMITTED */) {
+                ULONG noacc = 1 /* PAGE_NOACCESS */;
+                memcpy(old, &noacc, sizeof noacc);
+            }
+            return (NTSTATUS_)st;
+        }
         out_old = (ULONG)o;
     }
     /* the outputs were probed up front; one on a page just made read-only or PAGE_GUARD is skipped: the protection
@@ -4774,6 +4848,7 @@ static WINAPI NTSTATUS_ tt_NtRenameKey(HANDLE k, UNICODE_STRING *name)
     if (!name) return ST_ACCESS_VIOLATION;
     if (!tt_probe_unicode_string(name, n, &pst)) return (NTSTATUS_)pst;
     if (NTSTATUS_ st = key_ref(k)) return st;
+    if (n.empty()) return ST_INVALID_PARAMETER;
     tt_reg_counted_name(&n);
     extern LONG tt_reg_rename(HANDLE h, const char16_t *to);   /* registry.cpp */
     LONG e = tt_reg_rename(k, n.c_str());
@@ -6368,6 +6443,7 @@ static WINAPI NTSTATUS_ tt_RtlSetThreadErrorMode(DWORD mode, DWORD *old)
     FN(stem, "kernel32", SetThreadErrorMode, BOOL (WINAPI *SetThreadErrorMode_t)(DWORD, DWORD *));
     DWORD prev_w = 0;
     if (stem) stem(rtl_err_to_win32(mode), &prev_w);
+    if (tt_thread_has_teb()) TEB_FIELD(DWORD, TT_64 ? 0x16B0 : 0x0F28) = mode;
     if (old) {
         DWORD prev_r = win32_err_to_rtl(prev_w);
         memcpy(old, &prev_r, sizeof prev_r);

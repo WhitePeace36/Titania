@@ -3800,7 +3800,7 @@ static void test_thread_process_io_syscalls(void)
     HANDLE out = NULL;
     CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0, 0, NULL) == ST_ACC_VIOL);
     CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0, 0, (HANDLE *)(ULONG_PTR)0x100) == ST_ACC_VIOL);
-    CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0, 1, &out) == ST_BAD_PARAM);
+    CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0, 2, &out) == ST_BAD_PARAM);
     CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0xFFFF0000u, 0, &out) == ST_BAD_PARAM);
     CHECK(pNtGetNextThread(NULL, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_BAD_HANDLE);
     CHECK(pNtGetNextThread(ev, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_TYPE_MIS);
@@ -3942,7 +3942,7 @@ static void test_thread_process_io_syscalls(void)
     /* ---- NtGetNextProcess ---- */
     SetLastError(0xABCDEF01);
     CHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, NULL) == ST_ACC_VIOL);
-    CHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 1, &out) == ST_BAD_PARAM);
+    CHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 2, &out) == ST_BAD_PARAM);
     CHECK(pNtGetNextProcess((HANDLE)(ULONG_PTR)0x77770, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &out) == ST_BAD_HANDLE);
     CHECK(pNtGetNextProcess(ev, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &out) == ST_TYPE_MIS);
 
@@ -5978,7 +5978,8 @@ static void test_topic372_parity(void)
         }
         if (h_qlim) {
             CHECK(pNtQueryInformationThread(h_qlim, 0, buf, sizeof(void *) == 8 ? 48 : 28, NULL) == 0);
-            CHECK(pNtQueryInformationThread(h_qlim, 9, buf, sizeof(void *), NULL) == 0);
+            /* Win11 10.0.26100 (p28.ac.qit_win32start_limited): ThreadQuerySetWin32StartAddress requires THREAD_QUERY_INFORMATION */
+            CHECK(pNtQueryInformationThread(h_qlim, 9, buf, sizeof(void *), NULL) == ST_DENIED);
             CHECK(pNtQueryInformationThread(h_qlim, 20, buf, 4, NULL) == 0);
             CHECK(pNtQueryInformationThread(h_qlim, 12, buf, 4, NULL) == ST_DENIED);
             CHECK(pNtQueryInformationThread(h_qlim, 17, buf, 1, NULL) == ST_DENIED);

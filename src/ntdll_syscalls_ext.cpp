@@ -2441,7 +2441,7 @@ struct CROSS_PROCESS_WORK_ENTRY_ {
     uint32_t arg3;
 };
 
-constexpr uint32_t CP_LIST_FLUSH = 1u;
+constexpr uint32_t CP_LIST_FLUSH = 0x80000000u;
 
 struct WOW64INFO_ {
     ULONG NativeSystemPageSize;
@@ -2698,6 +2698,10 @@ static WINAPI CROSS_PROCESS_WORK_ENTRY_ *tt_RtlWow64PopAllCrossProcessWorkFromWo
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};
     do {
         prev.hdr = __atomic_load_n(&list->hdr, __ATOMIC_ACQUIRE);
+        if (!prev.first) {
+            if (flush_out) *flush_out = 0;
+            return nullptr;
+        }
         next.first = 0;
         next.counter = prev.counter + 1;
     } while (!__atomic_compare_exchange_n(&list->hdr, &prev.hdr, next.hdr, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
@@ -2742,7 +2746,7 @@ static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoFreeList(CROSS_PROCESS_
     if (!list || !entry || !tt_mem_writable(list, sizeof *list) || !tt_mem_writable(entry, sizeof *entry)) return FALSE;
     if ((uintptr_t)entry <= (uintptr_t)list) return FALSE;
     uintptr_t diff = (uintptr_t)entry - (uintptr_t)list;
-    if (diff > 0xFFFFFFFEu || (diff & CP_LIST_FLUSH) != 0) return FALSE;
+    if (diff > 0x7FFFFFFFu || (diff & CP_LIST_FLUSH) != 0) return FALSE;
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};
     uint32_t off = (uint32_t)diff;
     do {
@@ -2759,7 +2763,7 @@ static WINAPI BOOLEAN tt_RtlWow64PushCrossProcessWorkOntoWorkList(CROSS_PROCESS_
     if (!list || !entry || !tt_mem_writable(list, sizeof *list) || !tt_mem_writable(entry, sizeof *entry)) return FALSE;
     if ((uintptr_t)entry <= (uintptr_t)list) return FALSE;
     uintptr_t diff = (uintptr_t)entry - (uintptr_t)list;
-    if (diff > 0xFFFFFFFEu || (diff & CP_LIST_FLUSH) != 0) return FALSE;
+    if (diff > 0x7FFFFFFFu || (diff & CP_LIST_FLUSH) != 0) return FALSE;
     if (unknown && tt_mem_writable(unknown, sizeof *unknown)) *unknown = nullptr;
     CROSS_PROCESS_WORK_HDR_ prev{}, next{};
     uint32_t off = (uint32_t)diff;

@@ -220,6 +220,8 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     } else if (!out) {
         return ST_ACCESS_VIOLATION;
     }
+    HANDLE null_h = nullptr;
+    memcpy(out, &null_h, sizeof null_h);
     if (flags & ~0x7Fu) return (NTSTATUS)0xC00000F5u;   /* STATUS_INVALID_PARAMETER_7 */
     ULONG oa_attrs = 0;
     if (oa) {
@@ -332,6 +334,8 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     } else if (!out) {
         return ST_ACCESS_VIOLATION;
     }
+    HANDLE null_h = nullptr;
+    memcpy(out, &null_h, sizeof null_h);
     CLIENT_ID_ c = {};
     if (cid) {
         if (probe_in) {
@@ -456,7 +460,10 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
+    HANDLE zero_h = NULL;
+    memcpy(out, &zero_h, sizeof zero_h);
+    if ((flags & ~1u) || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
+    const bool rev = (flags & 1u) != 0;
     tt::Ref pr; bool self = false;
     if (NTSTATUS st = process_ref(process, pr, &self)) return st;
     if (process != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(process, 0x0400 /* PROCESS_QUERY_INFORMATION */))
@@ -486,7 +493,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     if (pid == getpid()) {
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next)
-            if (!t->finished && t->tid) tids.push_back((DWORD)t->tid);
+            if (t->tid) tids.push_back((DWORD)t->tid);
         pthread_mutex_unlock(&tt_threads_lock);
     } else {
         uint32_t skip = 0;
@@ -501,10 +508,11 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     }
     std::sort(tids.begin(), tids.end());
     tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
+    if (rev) std::reverse(tids.begin(), tids.end());
 
     DWORD granted = tt_thread_rights(access);
     for (DWORD tid : tids) {
-        if (have_prev && tid <= prev_tid) continue;
+        if (have_prev && (rev ? tid >= prev_tid : tid <= prev_tid)) continue;
         HANDLE h = NULL;
         if (pid == getpid()) {
             tt_object *obj = tt_thread_object_by_id(tid);
@@ -531,7 +539,10 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
+    HANDLE zero_h = NULL;
+    memcpy(out, &zero_h, sizeof zero_h);
+    if ((flags & ~1u) || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
+    const bool rev = (flags & 1u) != 0;
     bool have_prev = false;
     DWORD prev_pid = 0;
     if (process) {
@@ -545,10 +556,11 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     for (DWORD pid : tt_visible_pids()) pids.push_back(pid);
     std::sort(pids.begin(), pids.end());
     pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
+    if (rev) std::reverse(pids.begin(), pids.end());
 
     KeepLastError keep;
     for (DWORD pid : pids) {
-        if (have_prev && pid <= prev_pid) continue;
+        if (have_prev && (rev ? pid >= prev_pid : pid <= prev_pid)) continue;
         DWORD rights = tt_process_rights(access);
         if (access && !tt_open_process_mic((pid_t)pid, &rights, (access & 0x02000000 /* MAXIMUM_ALLOWED */) != 0))
             continue;   /* access denied by MIC */

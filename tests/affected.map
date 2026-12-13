@@ -1427,3 +1427,17 @@ src/ole32_ole.cpp         ^(comrt|wave_904)\b
 src/oleclip.cpp           ^(clipboard|wave_904)\b
 src/oledrag.cpp           ^(oledrag|wave_904)\b
 src/marshal.cpp           ^(marshal|wave_875|wave_904)\b
+
+tests/wave_905.c          ^wave_905\b
+src/ntdll.cpp             ^(ntdll|wave_886b|wave_905)\b
+src/ntdll_obj.cpp         ^(ntdll|wave_905)\b
+src/ntdll_rtl_ext.cpp     ^(ntdll|rtl|wave_905)\b
+src/ntdll_syscalls_ext.cpp ^(ntdll|wave_905)\b
+src/ntdll_sysinfo.cpp     ^(ntdll|wave_905)\b
+src/ntdll_thread.cpp      ^(ntdll|threads|wave_905)\b
+src/ntdll_vm.cpp          ^(ntdll|addrspace|wave_905)\b
+src/proton_ntdll.cpp      ^(ntdll|wave_886b|wave_905)\b
+src/atom.cpp              ^(atom|ntdll|wave_905)\b
+src/loader_api.cpp        ^(ntdll|wave_905)\b
+src/seh.cpp               ^(seh|wave_905)\b
+src/seh_asm.S             ^(seh|wave_905)\b

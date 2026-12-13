@@ -212,8 +212,7 @@ static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *
     }
     NTSTATUS pst = 0;
     if (probe_guest) {
-        if (!len || !tt_probe_write_range(len, sizeof *len, &pst))
-            return (NTST)(pst ? pst : STATUS_ACCESS_VIOLATION);
+        if (len && !tt_probe_write_range(len, sizeof *len, &pst)) return (NTST)pst;
         if (ref && !tt_probe_write_range(ref, sizeof *ref, &pst)) return (NTST)pst;
         if (pin && !tt_probe_write_range(pin, sizeof *pin, &pst)) return (NTST)pst;
     }

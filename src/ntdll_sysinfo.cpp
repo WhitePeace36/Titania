@@ -544,9 +544,12 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
-    ULONG zero = 0;
+    ULONG zero = 0, min_sz = (ULONG)sizeof(ULONG);
+    if (len < sizeof(ULONG)) {
+        if (ret) memcpy(ret, &min_sz, sizeof min_sz);
+        return ST_INFO_LENGTH_MISMATCH;
+    }
     if (ret) memcpy(ret, &zero, sizeof zero);
-    if (len < sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
     struct ga_t { ULONG_PTR mask; WORD group, reserved[3]; } ga = {};
     static_assert(sizeof(ga_t) == (TT_64 ? 16 : 12), "GROUP_AFFINITY ABI size");
     unsigned long long avail = 0;
@@ -557,7 +560,6 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
     if (n > sizeof(ULONG)) {
         if (memory) { tt_mem m; tt_mem_snapshot(&m); avail = m.avail; }
         else { int c = tt_ncpus(); ga.mask = c >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << c) - 1; }
-        memcpy((char *)buf + 4, &zero, sizeof zero);   /* Reserved */
         memcpy((char *)buf + 8, memory ? (const void *)&avail : (const void *)&ga, entry);
     }
     if (ret) memcpy(ret, &n, sizeof n);
@@ -639,6 +641,13 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         return ST_SUCCESS;
     }
     case 55: return numa_info(false, buf, len, ret);
+    case 58: {   /* SystemRecommendedSharedDataAlignment: cache line size (64 on x86/x64) */
+        ULONG sz = 4, val = 64;
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len != sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        memcpy(buf, &val, sizeof val);
+        return ST_SUCCESS;
+    }
     case 60: return numa_info(true, buf, len, ret);
     case 62: { typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *); return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(0, buf, len, ret); }
     case 73: {

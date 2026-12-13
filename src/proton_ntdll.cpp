@@ -85,6 +85,7 @@ NTSTATUS utf16_to_utf8(char *dst, ULONG dstlen, ULONG *res, const WCHAR *src, UL
 {
     if (!src) return ST_INVALID_PARAMETER_4;
     if (!res) return ST_INVALID_PARAMETER;
+    if (dst && (src_bytes & 1)) return (NTSTATUS)0xC00000F3; /* STATUS_INVALID_PARAMETER_5 */
     size_t n = src_bytes / 2, out = 0, cap = dst ? dstlen : (size_t)-1;
     bool bad = false, small = false;
     for (size_t i = 0; i < n; i++) {

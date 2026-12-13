@@ -446,8 +446,12 @@ tt_RtlRaiseException:
     .globl tt_RtlUnwindEx
     .type tt_RtlUnwindEx, @function
 tt_RtlUnwindEx:
+    .cfi_startproc      /* as tt_RtlRaiseException: lets host_raise_caller unwind out of direct __C_specific_handler calls */
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     andq $-16, %rsp
     subq $0x510, %rsp
     leaq 0x40(%rsp), %rax
@@ -466,14 +470,20 @@ tt_RtlUnwindEx:
     call tt_rtl_unwind_impl
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
 
 /* void RtlUnwind(PVOID frame, PVOID ip, EXCEPTION_RECORD *rec, PVOID retval) */
     .globl tt_RtlUnwind
     .type tt_RtlUnwind, @function
 tt_RtlUnwind:
+    .cfi_startproc
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     andq $-16, %rsp
     subq $0x510, %rsp
     leaq 0x40(%rsp), %rax
@@ -490,7 +500,9 @@ tt_RtlUnwind:
     call tt_rtl_unwind_impl
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
 
 /* ntdll!KiUserExceptionDispatcher: entered from the fault handler (by rewriting the signal frame; seh.cpp) with
  * Windows' layout, the CONTEXT at rsp (16-byte aligned) and the EXCEPTION_RECORD at rsp + 0x4f0. SysV C call.

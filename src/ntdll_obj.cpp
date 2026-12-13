@@ -1001,9 +1001,10 @@ static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool c
     return ST_SUCCESS;
 }
 
-static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy, int *out_dir, std::u16string *out_target, int *out_link_id = nullptr)
+static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy, int *out_dir, std::u16string *out_target, int *out_link_id = nullptr, bool *out_reopen_root = nullptr)
 {
     if (out_link_id) *out_link_id = -1;
+    if (out_reopen_root) *out_reopen_root = false;
     std::u16string raw;
     bool has_name = false;
     if (NTSTATUS st = probe_oa_open(oa, oa_copy, raw, has_name)) return st;
@@ -1026,6 +1027,7 @@ static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy
         if (raw.empty()) {
             if (want_symlink) return ST_OBJECT_TYPE_MISMATCH;
             *out_dir = start_dir;
+            if (out_reopen_root) *out_reopen_root = true;
             return ST_SUCCESS;
         }
         return walk_namespace(start_dir, raw, ci, want_symlink, out_dir, out_target, 0, out_link_id);
@@ -1297,12 +1299,16 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
     HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     OA oa_copy = {};
     int dir = DIR_ROOT;
-    if (NTSTATUS st = resolve_open_target(oa, false, oa_copy, &dir, nullptr)) return st;
+    bool reopen_root = false;
+    if (NTSTATUS st = resolve_open_target(oa, false, oa_copy, &dir, nullptr, nullptr, &reopen_root)) return st;
     if (dir >= 100) {
         tt::ScopedLock l(dyn_ns_lock);
         bool found = false;
         for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == dir) { n.open_handles++; found = true; break; }
-        if (!found) return ST_OBJECT_NAME_NOT_FOUND;
+        /* An anonymous directory (created without a name) isn't in dyn_ns_nodes(),
+         * so reopening it via RootDirectory + empty ObjectName must still succeed. */
+        if (!found && !reopen_root)
+            return ST_OBJECT_NAME_NOT_FOUND;
     }
     tt_object *o = dir_object_new(dir);
     if (!o) { dyn_ns_release_handle(dir, true); return ST_NO_MEMORY; }

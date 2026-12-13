@@ -1503,9 +1503,9 @@ static int growable_and_chain_unwind_tests(void)
     RUNTIME_FUNCTION child_fe = { 0x1000, 0x1100, child_off };
     DWORD64 stk[16];
     memset(stk, 0, sizeof stk);
-    stk[2] = 0xBADBADBADBADBADBULL; /* old buggy offset: initial Rsp + 0x10 */
+    stk[2] = 0xCAFEBABE12345678ULL; /* Win11 RtlVirtualUnwind: EstablisherFrame stays at primary frame (initial Rsp = stk+0) across UNW_FLAG_CHAININFO */
     stk[4] = 0x7777777700001234ULL; /* return address at Rsp + 0x20 */
-    stk[6] = 0xCAFEBABE12345678ULL; /* saved Rbx at updated Rsp (stk+4) + 0x10 */
+    stk[6] = 0xBADBADBADBADBADBULL;
     CONTEXT ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.Rip = (DWORD64)(ULONG_PTR)(img + 0x1010);
@@ -1516,11 +1516,11 @@ static int growable_and_chain_unwind_tests(void)
     PEXCEPTION_ROUTINE h = RtlVirtualUnwind(1 /* UNW_FLAG_EHANDLER */, (DWORD64)(ULONG_PTR)img,
                                             ctx.Rip, &child_fe, &ctx, &hdata, &eframe, NULL);
     if (ctx.Rbx != 0xCAFEBABE12345678ULL || ctx.Rip != 0x7777777700001234ULL ||
-        ctx.Rsp != (DWORD64)(ULONG_PTR)&stk[5] || eframe != (DWORD64)(ULONG_PTR)&stk[4] ||
+        ctx.Rsp != (DWORD64)(ULONG_PTR)&stk[5] || eframe != (DWORD64)(ULONG_PTR)&stk[0] ||
         h != (PEXCEPTION_ROUTINE)(ULONG_PTR)(img + handler_off)) {
         printf("chain_unwind fail: rbx=%#llx rip=%#llx eframe=%#llx want=%#llx h=%p want=%p\n",
                (unsigned long long)ctx.Rbx, (unsigned long long)ctx.Rip,
-               (unsigned long long)eframe, (unsigned long long)(ULONG_PTR)&stk[4],
+               (unsigned long long)eframe, (unsigned long long)(ULONG_PTR)&stk[0],
                (void *)h, (void *)(img + handler_off));
         ok = 0;
     }
