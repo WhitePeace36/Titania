@@ -793,8 +793,7 @@ struct EVENT_INSTANCE_INFO_T_ {
 
 static WINAPI ULONG tt_EtwCreateTraceInstanceId(HANDLE reg_h, void *inst_info)
 {
-    NTSTATUS pst = 0;
-    if (!reg_h || !inst_info || !tt_probe_write_range(inst_info, sizeof(EVENT_INSTANCE_INFO_T_), &pst)) {
+    if (!reg_h || !inst_info || !tt_mem_writable(inst_info, sizeof(EVENT_INSTANCE_INFO_T_))) {
         tt_set_last_error(87);
         return 87;
     }
@@ -811,13 +810,13 @@ static WINAPI ULONG tt_EtwCreateTraceInstanceId(HANDLE reg_h, void *inst_info)
 static WINAPI ULONG tt_EtwTraceEventInstance(ULONG64 trace_h, const void *ev_hdr,
                                              const void *inst_info, const void *parent_info)
 {
-    NTSTATUS pst = 0;
     if (!ev_hdr || !inst_info) return 87;
-    if (!tt_probe_read_range(ev_hdr, 8, &pst) ||
-        !tt_probe_read_range(inst_info, sizeof(EVENT_INSTANCE_INFO_T_), &pst)) return 87;
+    if (!tt_mem_readable(ev_hdr, sizeof(USHORT)) ||
+        !tt_mem_readable(inst_info, sizeof(EVENT_INSTANCE_INFO_T_))) return 87;
     USHORT hdr_size = 0;
     memcpy(&hdr_size, ev_hdr, sizeof hdr_size);
-    if (hdr_size < 48 /* sizeof(EVENT_INSTANCE_HEADER) */) return 87;
+    if (hdr_size < 48 /* sizeof(EVENT_INSTANCE_HEADER) */ || !tt_mem_readable(ev_hdr, 48)) return 87;
+    if (parent_info && !tt_mem_readable(parent_info, sizeof(EVENT_INSTANCE_INFO_T_))) return 87;
     return tt_etw_trace_event_instance(trace_h, ev_hdr, inst_info, parent_info);
 }
 

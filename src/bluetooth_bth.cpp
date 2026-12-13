@@ -617,9 +617,12 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVI
     if (pbtdi && !tt_mem_readable(pbtdi, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
     auto &st = bth_state();
-    tt::ScopedLock lk(st.mu);
-    HANDLE h = (HANDLE)(st.next_auth++);
-    st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, true };
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock lk(st.mu);
+        h = (HANDLE)(st.next_auth++);
+        st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, true };
+    }
     *phRegHandle = h;
     tt_set_last_error(0);
     return ERROR_SUCCESS;

@@ -297,12 +297,14 @@ static void test_psapi(void)
     typedef BOOL (WINAPI *gmi_t)(HANDLE, HMODULE, void *, DWORD);
     typedef BOOL (WINAPI *qwse_t)(HANDLE, void *, DWORD);
     typedef BOOL (WINAPI *ep_t)(DWORD *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *epmx_t)(HANDLE, HMODULE *, DWORD, DWORD *, DWORD);
     typedef BOOL (WINAPI *gpmi_t)(HANDLE, void *, DWORD);
 
     dd_t pDd = (dd_t)gpa(m, "GetDeviceDriverBaseNameA");
     gmi_t pGmi = (gmi_t)gpa(m, "GetModuleInformation");
     qwse_t pQwse = (qwse_t)gpa(m, "QueryWorkingSetEx");
     ep_t pEp = (ep_t)gpa(m, "EnumProcesses");
+    epmx_t pEpmx = (epmx_t)gpa(m, "EnumProcessModulesEx");
     gpmi_t pGpmi = (gpmi_t)gpa(m, "GetProcessMemoryInfo");
 
     SetLastError(0);
@@ -317,6 +319,15 @@ static void test_psapi(void)
     DWORD pids[256], needed = 0;
     CHECK(pEp(pids, 0xFFFFFFFFu, &needed) == TRUE && needed >= sizeof(DWORD),
           "EnumProcesses oversized cb succeeds");
+    HMODULE mods[4]; DWORD mneed = 0;
+    SetLastError(0);
+    CHECK(!pEpmx(GetCurrentProcess(), mods, sizeof mods, &mneed, 0x40u) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "EnumProcessModulesEx filter=0x40 -> GLE=87");
+    SetLastError(0);
+    CHECK(!pEpmx((HANDLE)(uintptr_t)0xfff4, mods, sizeof mods, &mneed, 0x7f55aa55u) && GetLastError() == ERROR_INVALID_HANDLE,
+          "EnumProcessModulesEx filter=0x7f55aa55 passes filter check -> GLE=6");
+    CHECK(pEpmx(GetCurrentProcess(), mods, sizeof mods, &mneed, 0x7f55aa55u) == TRUE && mneed >= sizeof(HMODULE),
+          "EnumProcessModulesEx filter=0x7f55aa55 succeeds on current process");
     SetLastError(0);
     CHECK(!pGpmi(NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
           "GetProcessMemoryInfo(NULL, NULL, 0) -> GLE=87");
@@ -363,6 +374,8 @@ static void test_wevtapi_and_etw(void)
         BYTE hdr[48]; memset(hdr, 0, sizeof hdr);
         *(USHORT *)hdr = 48;
         CHECK(pTei(0x1234, hdr, &einfo, NULL) == ERROR_INVALID_HANDLE, "wmi!TraceEventInstance bad logger -> 6");
+        CHECK(pTei(0x1234, hdr, &einfo, (void *)(uintptr_t)0x40) == ERROR_INVALID_PARAMETER,
+              "wmi!TraceEventInstance unmapped parent_info -> 87");
         *(USHORT *)hdr = 4;
         CHECK(pTei(0x1234, hdr, &einfo, NULL) == ERROR_INVALID_PARAMETER, "wmi!TraceEventInstance tiny hdr -> 87");
         FreeLibrary(wmi);

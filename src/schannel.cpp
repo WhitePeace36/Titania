@@ -431,9 +431,10 @@ cred_ref get_cred(SecHandle *h)
 ctx_ref get_ctx(SecHandle *h)
 {
     if (!h || !tt_mem_readable(h, sizeof(SecHandle))) return {};
+    SecHandle copy = *h;
+    if (copy.dwUpper != CTX_MAGIC) return {};
     tt::ScopedLock l(live_lock);
-    if (h->dwUpper != CTX_MAGIC) return {};
-    auto it = live_ctxs.find((sch_ctx *)h->dwLower);
+    auto it = live_ctxs.find((sch_ctx *)copy.dwLower);
     if (it == live_ctxs.end()) return {};
     (*it)->refs.fetch_add(1, std::memory_order_relaxed);
     return ctx_ref(*it);
@@ -1498,18 +1499,19 @@ static WINAPI SECURITY_STATUS tt_AcceptSecurityContext(SecHandle *cred, SecHandl
 static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
 {
     if (!h || !tt_mem_readable(h, sizeof(SecHandle)) || !tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
-    if (h->dwUpper == 0 && h->dwLower == 0) return SEC_E_OK;
+    SecHandle copy = *h;
+    if (copy.dwUpper == 0 && copy.dwLower == 0) return SEC_E_OK;
+    if (copy.dwUpper != CTX_MAGIC) return SEC_E_INVALID_HANDLE;
     sch_ctx *c = nullptr;
     {
         tt::ScopedLock l(live_lock);
-        if (h->dwUpper != CTX_MAGIC) return SEC_E_INVALID_HANDLE;
-        auto it = live_ctxs.find((sch_ctx *)h->dwLower);
+        auto it = live_ctxs.find((sch_ctx *)copy.dwLower);
         if (it == live_ctxs.end()) return SEC_E_INVALID_HANDLE;
         c = *it;
         live_ctxs.erase(it);
-        h->dwUpper = ~(ULONG_PTR)0;
-        h->dwLower = ~(ULONG_PTR)0;
     }
+    h->dwUpper = ~(ULONG_PTR)0;
+    h->dwLower = ~(ULONG_PTR)0;
     ctx_unref(c);
     return SEC_E_OK;
 }

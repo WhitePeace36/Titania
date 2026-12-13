@@ -3284,29 +3284,24 @@ static WINAPI BOOL tt_EvtRender(HANDLE context, HANDLE fragment, DWORD flags,
         return TRUE;
     }
 
-    if (flags == EVT_RENDER_EVENT_VALUES) {
-        auto rc = get_handle(context);
-        if (!rc || rc->kind != EvtKind::RenderContext) {
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return FALSE;
-        }
-        auto ev = get_handle(fragment);
-        if (!ev || ev->kind != EvtKind::Event) {
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return FALSE;
-        }
-        pthread_mutex_lock(&ev->lock);
-        EvtEventData ev_snap = ev->ev_data;
-        pthread_mutex_unlock(&ev->lock);
-        if (!render_event_values(*rc, ev_snap, buf_size, buf, buf_used, prop_count, &err)) {
-            tt_set_last_error(err);
-            return FALSE;
-        }
-        return TRUE;
+    auto rc = get_handle(context);
+    if (!rc || rc->kind != EvtKind::RenderContext) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
     }
-
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
-    return FALSE;
+    auto ev = get_handle(fragment);
+    if (!ev || ev->kind != EvtKind::Event) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    pthread_mutex_lock(&ev->lock);
+    EvtEventData ev_snap = ev->ev_data;
+    pthread_mutex_unlock(&ev->lock);
+    if (!render_event_values(*rc, ev_snap, buf_size, buf, buf_used, prop_count, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const WCHAR *channel_path,

@@ -1613,7 +1613,7 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD le
 }
 static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed, DWORD filter)
 {
-    if (filter > 3u) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (filter != 0 && (filter & 3u) == 0) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!psapi_check_proc(p)) return FALSE;
     std::vector<HMODULE> list;
     {
@@ -3778,21 +3778,26 @@ static WINAPI BOOL tt_FreeGPOListW(void *gpo_list)
 static pthread_mutex_t g_appcontainer_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::string> g_appcontainers;
 
-static bool is_valid_appcontainer_name(const WCHAR *name)
+static LONG validate_appcontainer_name(const WCHAR *name)
 {
-    if (!name || !name[0]) return false;
+    if (!name || !name[0]) return (LONG)0x80070057u;
     size_t len = 0;
+    bool bad_char = false;
     for (; name[len]; len++) {
         WCHAR c = name[len];
-        if (c <= 0x1Fu || c == '\\' || c == '/' || c == ':') return false;
-        if (len > 255) return false;
+        if (len > 255) return (LONG)0x80070057u;
+        if (c <= 0x1Fu || c == '\\' || c == '/' || c == ':') bad_char = true;
     }
     if ((len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.'))
-        return false;
+        return (LONG)0x80070057u;
     for (size_t i = 0; i + 1 < len; i++) {
-        if (name[i] == '.' && name[i + 1] == '.') return false;
+        if (name[i] == '.' && name[i + 1] == '.') return (LONG)0x80070057u;
     }
-    return true;
+    if (bad_char) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000033u /* STATUS_OBJECT_NAME_INVALID */);
+        return (LONG)0x8007007Bu; /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) */
+    }
+    return 0;
 }
 
 static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *display_name, const WCHAR *desc,
@@ -3801,16 +3806,7 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
     (void)desc;
     if (!name || !name[0] || !display_name || !display_name[0] || !pp_sid || !tt_mem_writable(pp_sid, sizeof(*pp_sid)))
         return (LONG)0x80070057u; /* E_INVALIDARG */
-    if (!is_valid_appcontainer_name(name)) {
-        /* Reject path traversal ("..") with E_INVALIDARG; invalid path chars (':' etc.) -> ERROR_INVALID_NAME */
-        size_t len = tt_wcslen(name);
-        bool has_dotdot = (len == 1 && name[0] == '.') || (len == 2 && name[0] == '.' && name[1] == '.');
-        for (size_t i = 0; !has_dotdot && i + 1 < len; i++)
-            if (name[i] == '.' && name[i + 1] == '.') has_dotdot = true;
-        if (has_dotdot || len > 255) return (LONG)0x80070057u;
-        tt_set_last_nt_error((NTSTATUS)0xC0000033u /* STATUS_OBJECT_NAME_INVALID */);
-        return (LONG)0x8007007Bu; /* HRESULT_FROM_WIN32(ERROR_INVALID_NAME) */
-    }
+    if (LONG nerr = validate_appcontainer_name(name)) return nerr;
     if (cap_count && !caps) return (LONG)0x80070057u;
     *pp_sid = nullptr;
     tt::U8 u(name);
