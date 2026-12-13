@@ -350,28 +350,28 @@ DWORD validate_driver_pe(const std::string &unix_path)
  * runs it in its own svchost; it reports running while it is not (a trigger-start service) */
 struct std_svc { const char *name, *display; DWORD type, start; bool running; const char *binary; const char *host = nullptr; const char *group = nullptr; DWORD controls = 1; const char *description = nullptr; };
 const std_svc builtins[] = {
-    { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p" },
-    { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */,
+    { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
+    { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
+    { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k rpcss -p" },
+    { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */,
       "This service manages events and event logs. It supports logging events, querying events, subscribing to events, archiving event logs, and managing event metadata. It can display events in both XML and plain text format. Stopping this service may compromise security and reliability of the system." },
-    { "Spooler", "Print Spooler", 0x10, 3, false, "C:\\windows\\System32\\spoolsv.exe" },
-    { "WSearch", "Windows Search", 0x10, 2, true, "C:\\windows\\system32\\SearchIndexer.exe /Embedding" },
-    { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
-    { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p",
-      "C:\\windows\\system32\\svchost.exe -k netsvcs -p -s Schedule" },   /* src/taskschd_engine.cpp */
-    { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
-    { "Dnscache", "DNS Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
-    { "Dhcp", "DHCP Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
-    { "nsi", "Network Store Interface Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k LocalService -p" },
-    { "LanmanWorkstation", "Workstation", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k NetworkService -p" },
-    { "W32Time", "Windows Time", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k LocalService" },
-    { "Themes", "Themes", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k netsvcs -p" },
-    { "ProfSvc", "User Profile Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
-    { "PlugPlay", "Plug and Play", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
-    { "Power", "Power", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
+    { "Spooler", "Print Spooler", 0x10, 3, false, "C:\\Windows\\System32\\spoolsv.exe" },
+    { "WSearch", "Windows Search", 0x10, 2, false, "C:\\Windows\\System32\\SearchIndexer.exe /Embedding" },
+    { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
+    { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p",
+      "C:\\Windows\\System32\\svchost.exe -k netsvcs -p -s Schedule" },   /* src/taskschd_engine.cpp */
+    { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
+    { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
+    { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k NetworkService -p" },
+    { "Dnscache", "DNS Client", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k NetworkService -p" },
+    { "Dhcp", "DHCP Client", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
+    { "nsi", "Network Store Interface Service", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k LocalService -p" },
+    { "LanmanWorkstation", "Workstation", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k NetworkService -p" },
+    { "W32Time", "Windows Time", 0x20, 3, true, "C:\\Windows\\System32\\svchost.exe -k LocalService" },
+    { "Themes", "Themes", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
+    { "ProfSvc", "User Profile Service", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k netsvcs -p" },
+    { "PlugPlay", "Plug and Play", 0x20, 3, true, "C:\\Windows\\System32\\svchost.exe -k DcomLaunch -p" },
+    { "Power", "Power", 0x20, 2, true, "C:\\Windows\\System32\\svchost.exe -k DcomLaunch -p" },
     /* Standard kernel/FS drivers so EnumServicesStatusEx(SERVICE_DRIVER) reports realistic entries */
     { "ACPI", "Microsoft ACPI Driver", 0x01, 0, true, "System32\\drivers\\ACPI.sys" },
     { "AFD", "Ancillary Function Driver for Winsock", 0x01, 1, true, "System32\\drivers\\afd.sys" },
@@ -661,7 +661,7 @@ bool view_of(const svc_handle &h, view &v)
         v.st.type = b.type;
         bool run = b.running || builtin_started[h.builtin];
         v.st.state = run ? SVC_RUNNING : SVC_STOPPED; v.st.controls = run ? b.controls : 0;
-        v.shared = run && !is_driver_type(b.type);
+        v.shared = run && (b.type & 0x20u) != 0;
         if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; v.shared = false; } }
         /* svchost split (Windows 10 1703+): a running shared service has its own svchost and reports
          * OWN | SHARE (Windows 26100 EventLog: 0x30, oracle p13.scm.evlog_status) */
@@ -1650,7 +1650,7 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
         view v;
         if (!view_of(h, v)) return;
         if (group && !group->empty() && !strcasecmp(v.group.c_str(), group->c_str())) group_known = true;
-        if (!(v.type & type)) return;
+        if (!((v.type | v.st.type) & type)) return;
         if (group && strcasecmp(v.group.c_str(), group->c_str())) return;
         bool active = v.st.state != SVC_STOPPED;
         if ((state == 1 && active) || (state == 2 && !active) || state == 3) pick.push_back(v);   /* SERVICE_ACTIVE / INACTIVE / STATE_ALL */

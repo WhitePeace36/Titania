@@ -2515,12 +2515,50 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
     NTSTATUS st = 0;
     if (tt_probe_write_range(dst, n, &st)) memcpy(dst, src, n);
 }
-static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra)
+static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra, bool is_private)
 {
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
     TT_TRACE("VirtualProtect(%p, %#zx): %#x -> %#x (exec granted) from %s\n", addr, (size_t)sz, (unsigned)old_prot, (unsigned)prot, c);
+    if (!is_private || !tt_thread_has_teb()) return;
+    uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit), hi = TEB_FIELD(uintptr_t, TEB_StackBase);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
+    if (!lo || hi <= lo) return;
+    const size_t MAX_SCAN = 65536;
+    uintptr_t start = (sp >= lo && sp < hi) ? sp : (hi - lo > MAX_SCAN ? hi - MAX_SCAN : lo);
+    uintptr_t end = (sp >= lo && sp < hi && hi - start > MAX_SCAN) ? start + MAX_SCAN : hi;
+    const void *buf[1024 / sizeof(void *)], *prev = nullptr;
+    char frames[768];
+    size_t pos = 0;
+    int found = 0;
+    for (uintptr_t cur = start; cur < end && found < 8; ) {
+        size_t chunk = std::min<size_t>(sizeof buf, end - cur);
+        size_t to_page = 0x1000 - (cur & 0xFFF);
+        if (chunk > to_page) chunk = to_page;
+        struct iovec lv = { buf, chunk }, rv = { (void *)cur, chunk };
+        ssize_t got = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+        if (got <= 0) break;
+        size_t nw = (size_t)got / sizeof(void *);
+        for (size_t i = 0; i < nw && found < 8; i++) {
+            const void *v = buf[i];
+            if ((uintptr_t)v < 0x10000 || v == prev) continue;
+            if (!tt::with_module_by_addr(v, [](tt_module *m) { return m && !m->builtin; })) continue;
+            MEMORY_BASIC_INFORMATION mbi = {};
+            DWORD err = 0;
+            if (!tt_virtual_query(v, &mbi, sizeof mbi, &err) || mbi.State != MEM_COMMIT || !(mbi.Protect & 0xF0)) continue;
+            char fn[96];
+            tt_code_name(v, fn, sizeof fn);
+            int w = snprintf(frames + pos, sizeof frames - pos, " %s", fn);
+            if (w > 0 && pos + (size_t)w < sizeof frames) pos += (size_t)w;
+            prev = v;
+            found++;
+        }
+        cur += (size_t)got;
+        if ((size_t)got < chunk) break;
+    }
+    if (found)
+        TT_TRACE("  vp stack (%d frames, sp=%p teb=%p..%p):%s\n", found, (void *)sp, (void *)lo, (void *)hi, frames);
 }
 static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller = nullptr)
 {
@@ -2628,7 +2666,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         }
         mem_lock_leave();
         if (__builtin_expect(tt_debug >= 2 && caller && (np & 0xF0) && !(cur & 0xF0), 0))
-            trace_vp_exec(addr, size, cur, np, caller);
+            trace_vp_exec(addr, size, cur, np, caller, true);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
@@ -2657,7 +2695,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         mem_lock_leave();
         return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     }
-    DWORD old_prot = n->r.prot;   /* (written to the caller's pointer once mem_lock is dropped) */
+    DWORD old_prot = n->r.prot, rtype = n->r.type;   /* (written to the caller's pointer once mem_lock is dropped) */
     if (tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08)
         TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
     /* under the lock: apply per sub-region so spanning COW-dirty + clean pages uses each slice's own flags */
@@ -2711,7 +2749,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     region_ensure_slack_locked();
     mem_lock_leave();
     if (__builtin_expect(tt_debug >= 2 && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
-        trace_vp_exec(addr, size, old_prot, prot, caller);
+        trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     else *old = old_prot;
     return 0;

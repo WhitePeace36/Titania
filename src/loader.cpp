@@ -4930,13 +4930,20 @@ static bool in_exec_section(tt_module *m, const void *v, exec_ranges &x)
     for (unsigned i = 0; i < x.n; i++) if (rva >= x.lo[i] && rva < x.hi[i]) return true;
     return false;
 }
+static bool is_exec_page(const void *v)
+{
+    struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; } mbi;
+    DWORD err;
+    return (uintptr_t)v >= 0x10000 && tt_virtual_query(v, &mbi, sizeof mbi, &err) &&
+           mbi.State == 0x1000 /* MEM_COMMIT */ && (mbi.Protect & 0xF0 /* PAGE_EXECUTE* */) != 0;
+}
 /* TITANIA_DEBUG=1: who ends the process (ExitProcess, TerminateProcess or NtTerminateProcess on itself, RtlExitUserProcess):
  * the caller as module+offset, the return addresses into program modules found on the calling thread's stack (a scan,
  * so frames of functions that already returned can show up), and with TITANIA_RELAY=1 the recent calls of this thread and
  * of every other one. Once per process: the outer function (NtTerminateProcess) reports, not the kernel32 one it calls.
  * A protector that ends the process silently leaves only this. */
 static const void *trace_exit_off_teb[4096 / sizeof(void *)];   /* tt_trace_exit's copy of an off-TEB stack (once) */
-static const void *trace_exit_teb_copy[8192 / sizeof(void *)];  /* real TEB stack copy when exiting from an off-TEB trampoline */
+static const void *trace_exit_teb_copy[4096 / sizeof(void *)];  /* page chunk buffer for real TEB stack scan */
 void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code)
 {
     static int done;
@@ -4973,8 +4980,13 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
         x.base = nullptr;
         for (size_t i = 0; i < nw && found < 24; i++) {
             const void *v = w[i];
-            bool mod = false;
-            bool pe = tt::with_module_by_addr(v, [&](tt_module *m) { mod = m; return m && !m->builtin && in_exec_section(m, v, x); });
+            bool mod = false, non_builtin = false;
+            bool pe = tt::with_module_by_addr(v, [&](tt_module *m) {
+                mod = (m != nullptr);
+                non_builtin = m && !m->builtin;
+                return non_builtin && in_exec_section(m, v, x);
+            });
+            if (!pe && non_builtin && is_exec_page(v)) pe = true;
             if (pe) tt_code_name(v, c, sizeof c);
             else {
                 /* executable memory of no module (BO4's trampolines on the heap): with its region; not the runtime's code */
@@ -4989,39 +5001,74 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
             found++;
         }
         tt_log("%s\n", line.c_str());
-        if (w == trace_exit_off_teb && lo && hi > lo) {
-            /* Also scan up to 8 KiB of the thread's real TEB stack (preferring a saved RSP in [lo, hi), else top 8 KiB) */
-            uintptr_t saved_sp = 0;
-            for (size_t i = 0; i < nw; i++) {
-                uintptr_t a = (uintptr_t)w[i];
-                if (a >= lo && a < hi && !(a & (sizeof(void *) - 1)) && (!saved_sp || a < saved_sp)) saved_sp = a;
-            }
-            auto scan_teb = [&](uintptr_t start, size_t max_bytes, std::string &out_line) -> int {
-                size_t len = std::min(max_bytes, (size_t)(hi - start));
-                len = std::min(len, sizeof trace_exit_teb_copy);
-                struct iovec lv = { trace_exit_teb_copy, len }, rv = { (void *)start, len };
-                ssize_t tgot = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
-                if (tgot <= 0) return 0;
-                size_t tnw = (size_t)tgot / sizeof(void *);
-                int tfound = 0;
-                for (size_t i = 0; i < tnw && tfound < 24; i++) {
-                    const void *v = trace_exit_teb_copy[i];
-                    if (!tt::with_module_by_addr(v, [&](tt_module *m) { return m && !m->builtin && in_exec_section(m, v, x); })) continue;
-                    tt_code_name(v, c, sizeof c);
-                    out_line += ' '; out_line += c;
-                    tfound++;
-                }
-                return tfound;
-            };
+        if (w == trace_exit_off_teb) {
+            /* Also scan up to 128 KiB of the thread's real TEB stack (preferring a saved RSP in [lo, hi), else top 128 KiB) */
+            const size_t MAX_TEB_SCAN = 128 * 1024;
+            uintptr_t saved_sp = 0, scanned_lo = 0, scanned_hi = 0;
+            int tfound = 0;
             std::string teb_line;
-            uintptr_t teb_start = saved_sp ? saved_sp : hi - std::min<size_t>(sizeof trace_exit_teb_copy, hi - lo);
-            int tfound = scan_teb(teb_start, sizeof trace_exit_teb_copy, teb_line);
-            if (!tfound && saved_sp) {
-                uintptr_t top_start = hi - std::min<size_t>(sizeof trace_exit_teb_copy, hi - lo);
-                if (top_start != teb_start) { teb_start = top_start; tfound = scan_teb(teb_start, sizeof trace_exit_teb_copy, teb_line); }
+            if (lo && hi > lo) {
+                for (size_t i = 0; i < nw; i++) {
+                    uintptr_t a = (uintptr_t)w[i];
+                    if (a >= lo && a < hi && !(a & (sizeof(void *) - 1)) && (!saved_sp || a < saved_sp)) saved_sp = a;
+                }
+                auto scan_range = [&](uintptr_t start, uintptr_t end, std::string &out_line, uintptr_t &out_hi) -> int {
+                    int n = 0;
+                    uintptr_t cur = start;
+                    while (cur < end && n < 24) {
+                        if (!tt_mem_readable((const void *)cur, 1)) break;
+                        size_t chunk = std::min<size_t>(sizeof trace_exit_teb_copy, end - cur);
+                        size_t to_page = 0x1000 - (cur & 0xFFF);
+                        if (chunk > to_page) chunk = to_page;
+                        struct iovec lv = { trace_exit_teb_copy, chunk }, rv = { (void *)cur, chunk };
+                        ssize_t tgot = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+                        if (tgot <= 0) break;
+                        size_t tnw = (size_t)tgot / sizeof(void *);
+                        for (size_t i = 0; i < tnw && n < 24; i++) {
+                            const void *v = trace_exit_teb_copy[i];
+                            bool non_builtin = false;
+                            bool pe = tt::with_module_by_addr(v, [&](tt_module *m) {
+                                non_builtin = m && !m->builtin;
+                                return non_builtin && in_exec_section(m, v, x);
+                            });
+                            if (!pe && non_builtin && is_exec_page(v)) pe = true;
+                            if (!pe) continue;
+                            tt_code_name(v, c, sizeof c);
+                            out_line += ' '; out_line += c;
+                            n++;
+                        }
+                        cur += (size_t)tgot;
+                        if ((size_t)tgot < chunk) break;
+                    }
+                    out_hi = cur;
+                    return n;
+                };
+                if (saved_sp) {
+                    scanned_lo = saved_sp;
+                    uintptr_t end = (hi - saved_sp > MAX_TEB_SCAN) ? (saved_sp + MAX_TEB_SCAN) : hi;
+                    tfound = scan_range(saved_sp, end, teb_line, scanned_hi);
+                }
+                if (!tfound) {
+                    uintptr_t limit = (hi - lo > MAX_TEB_SCAN) ? (hi - MAX_TEB_SCAN) : lo;
+                    uintptr_t top_lo = hi;
+                    uintptr_t p = (hi - 1) & ~(uintptr_t)0xFFF;
+                    for (;;) {
+                        uintptr_t probe = p < limit ? limit : p;
+                        if (!tt_mem_readable((const void *)probe, 1)) break;
+                        top_lo = probe;
+                        if (probe <= limit || p < 0x1000) break;
+                        p -= 0x1000;
+                    }
+                    top_lo = (top_lo + sizeof(void *) - 1) & ~(uintptr_t)(sizeof(void *) - 1);
+                    if (top_lo < hi && top_lo != saved_sp) {
+                        scanned_lo = top_lo;
+                        tfound = scan_range(top_lo, hi, teb_line, scanned_hi);
+                    }
+                }
             }
-            if (tfound)
-                tt_log("  real TEB stack (%p..%p, %d frames):%s\n", (void *)teb_start, (void *)std::min<uintptr_t>(hi, teb_start + sizeof trace_exit_teb_copy), tfound, teb_line.c_str());
+            tt_log("  real TEB stack (lo=%p hi=%p saved_sp=%p scanned=%p..%p, %d frames):%s\n",
+                   (void *)lo, (void *)hi, (void *)saved_sp, (void *)scanned_lo, (void *)scanned_hi,
+                   tfound, tfound ? teb_line.c_str() : " (none)");
         }
     }
     if (relay) { tt_relay_dump(80); tt_relay_dump_all(40); }

@@ -137,13 +137,13 @@ struct KernelStub { const char *file; bool native; };
 const KernelStub kernel_stubs[] = {
     { "ntoskrnl.exe", true }, { "hal.dll", true }, { "kd.dll", true }, { "ci.dll", true },
     { "CLFS.SYS", true }, { "win32k.sys", true }, { "win32kbase.sys", true }, { "win32kfull.sys", true },
-    { "spoolsv.exe", false }, { "userinit.exe", false },
+    { "spoolsv.exe", false }, { "userinit.exe", false }, { "SearchIndexer.exe", false },
 };
 /* Standard kernel drivers advertised by WMI Win32_SystemDriver, SCM, SystemModuleInformation, and DxDiag */
 const char *const driver_stubs[] = {
-    "ACPI.sys", "afd.sys", "BasicDisplay.sys", "cng.sys", "disk.sys", "dxgkrnl.sys",
+    "ACPI.sys", "afd.sys", "BasicDisplay.sys", "cdfs.sys", "cng.sys", "disk.sys", "dxgkrnl.sys",
     "fltmgr.sys", "hdaudio.sys", "kbdhid.sys", "mouhid.sys", "ndis.sys", "ntfs.sys",
-    "null.sys", "partmgr.sys", "pci.sys", "tcpip.sys", "volmgr.sys", "Wdf01000.sys",
+    "null.sys", "partmgr.sys", "pci.sys", "serial.sys", "tcpip.sys", "volmgr.sys", "Wdf01000.sys",
 };
 bool is_kernel_stub_file(const char *file)
 {

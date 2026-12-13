@@ -20,6 +20,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <winsvc.h>
 #include <winternl.h>
 #include <tlhelp32.h>
 #include <setjmp.h>
@@ -46,6 +47,7 @@ static NTSTATUS (NTAPI *pNtCreateFile)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES 
 static NTSTATUS (NTAPI *pNtOpenFile)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG);
 static NTSTATUS (NTAPI *pNtOpenProcess)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, CLIENT_ID *);
 static NTSTATUS (NTAPI *pNtQueryInformationProcess)(HANDLE, ULONG, void *, ULONG, ULONG *);
+static NTSTATUS (NTAPI *pNtQuerySystemInformation)(ULONG, void *, ULONG, ULONG *);
 static NTSTATUS (NTAPI *pNtClose)(HANDLE);
 static NTSTATUS (NTAPI *pRtlGetLastNtStatus)(void);
 
@@ -127,6 +129,157 @@ static void test_backing_files(void)
     }
     CHECK(mods >= (int)(sizeof sweep / sizeof *sweep), "%d modules in the loader's list", mods);
     printf("backing files: %d modules\n", mods);
+}
+
+/* ---- 1b: kernel modules & SCM service/driver on-disk stubs + OWN_PROCESS PID consistency ---- */
+typedef struct {
+    void *Section, *MappedBase, *ImageBase;
+    ULONG ImageSize, Flags;
+    USHORT LoadOrderIndex, InitOrderIndex, LoadCount, OffsetToFileName;
+    char FullPathName[256];
+} RTL_PROC_MOD_INFO;
+typedef struct {
+    ULONG NumberOfModules;
+    RTL_PROC_MOD_INFO Modules[1];
+} RTL_PROC_MODS;
+
+static void resolve_service_binary(const WCHAR *bp, WCHAR *out, size_t cap)
+{
+    WCHAR raw[MAX_PATH] = { 0 }, norm[MAX_PATH] = { 0 };
+    while (*bp == L' ' || *bp == L'\t') bp++;
+    size_t n = 0;
+    if (*bp == L'"') {
+        bp++;
+        while (*bp && *bp != L'"' && n + 1 < MAX_PATH) raw[n++] = *bp++;
+    } else {
+        while (*bp && *bp != L' ' && *bp != L'\t' && n + 1 < MAX_PATH) raw[n++] = *bp++;
+    }
+    raw[n] = 0;
+    const WCHAR *p = raw;
+    if (!_wcsnicmp(p, L"\\??\\", 4)) p += 4;
+    if (!_wcsnicmp(p, L"\\SystemRoot\\", 12))
+        _snwprintf(norm, MAX_PATH, L"C:\\Windows\\%ls", p + 12);
+    else if (!_wcsnicmp(p, L"System32\\", 9))
+        _snwprintf(norm, MAX_PATH, L"C:\\Windows\\%ls", p);
+    else
+        _snwprintf(norm, MAX_PATH, L"%ls", p);
+#ifndef _WIN64
+    if (!_wcsnicmp(norm, L"C:\\Windows\\System32\\", 20))
+        _snwprintf(out, cap, L"C:\\Windows\\Sysnative\\%ls", norm + 20);
+    else
+#endif
+        _snwprintf(out, cap, L"%ls", norm);
+}
+
+static void test_scm_and_kmod_stubs(void)
+{
+    ULONG kmod_count = 0;
+    ULONG need = 0;
+    NTSTATUS st = pNtQuerySystemInformation(11 /* SystemModuleInformation */, NULL, 0, &need);
+    CHECK(st == (NTSTATUS)0xC0000004 && need > 0, "QSI(11) size query st=%#lx need=%lu", (unsigned long)st, need);
+    if (need > 0) {
+        RTL_PROC_MODS *mods = (RTL_PROC_MODS *)calloc(1, need);
+        ULONG ret = 0;
+        CHECK(mods && pNtQuerySystemInformation(11, mods, need, &ret) == 0, "QSI(11) full query failed");
+        if (mods) {
+            kmod_count = mods->NumberOfModules;
+            CHECK(kmod_count > 0, "QSI(11) returned 0 kernel modules");
+            for (ULONG i = 0; i < kmod_count; i++) {
+                const char *fp = mods->Modules[i].FullPathName;
+                CHECK(!_strnicmp(fp, "\\SystemRoot\\", 12), "QSI(11) unexpected path '%s'", fp);
+                if (!_strnicmp(fp, "\\SystemRoot\\", 12)) {
+                    const char *rel = fp + 12;
+                    WCHAR wpath[MAX_PATH] = { 0 };
+#ifndef _WIN64
+                    if (!_strnicmp(rel, "system32\\", 9))
+                        _snwprintf(wpath, MAX_PATH, L"C:\\Windows\\Sysnative\\%hs", rel + 9);
+                    else
+#endif
+                        _snwprintf(wpath, MAX_PATH, L"C:\\Windows\\%hs", rel);
+                    DWORD a = GetFileAttributesW(wpath);
+                    CHECK(a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY),
+                          "QSI(11) module '%s' missing on disk (%ls) err=%lu", fp, wpath, GetLastError());
+                }
+            }
+            free(mods);
+        }
+    }
+
+    DWORD svc_count = 0;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+    CHECK(scm != NULL, "OpenSCManagerW failed err=%lu", GetLastError());
+    if (scm) {
+        DWORD bytes = 0, resume = 0;
+        EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32 | SERVICE_DRIVER, SERVICE_STATE_ALL,
+                              NULL, 0, &bytes, &svc_count, &resume, NULL);
+        CHECK(bytes > 0, "EnumServicesStatusExW(WIN32|DRIVER) bytes=0 err=%lu", GetLastError());
+        if (bytes > 0) {
+            BYTE *buf = (BYTE *)calloc(1, bytes);
+            CHECK(buf && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32 | SERVICE_DRIVER, SERVICE_STATE_ALL,
+                                               buf, bytes, &bytes, &svc_count, &resume, NULL),
+                  "EnumServicesStatusExW(WIN32|DRIVER) failed err=%lu", GetLastError());
+            if (buf) {
+                ENUM_SERVICE_STATUS_PROCESSW *svcs = (ENUM_SERVICE_STATUS_PROCESSW *)buf;
+                CHECK(svc_count > 0, "EnumServicesStatusExW returned 0 services");
+                for (DWORD i = 0; i < svc_count; i++) {
+                    SC_HANDLE s = OpenServiceW(scm, svcs[i].lpServiceName, SERVICE_QUERY_CONFIG);
+                    CHECK(s != NULL, "OpenServiceW(%ls) failed err=%lu", svcs[i].lpServiceName, GetLastError());
+                    WCHAR wpath[MAX_PATH] = { 0 };
+                    if (s) {
+                        BYTE cbuf[4096];
+                        DWORD cneed = 0;
+                        BOOL ok = QueryServiceConfigW(s, (QUERY_SERVICE_CONFIGW *)cbuf, sizeof cbuf, &cneed);
+                        CHECK(ok, "QueryServiceConfigW(%ls) failed err=%lu", svcs[i].lpServiceName, GetLastError());
+                        if (ok) {
+                            const WCHAR *bp = ((QUERY_SERVICE_CONFIGW *)cbuf)->lpBinaryPathName;
+                            resolve_service_binary(bp ? bp : L"", wpath, MAX_PATH);
+                            DWORD a = GetFileAttributesW(wpath);
+                            CHECK(a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY),
+                                  "SCM %ls binary '%ls' missing on disk (%ls) err=%lu",
+                                  svcs[i].lpServiceName, bp ? bp : L"", wpath, GetLastError());
+                        }
+                        CloseServiceHandle(s);
+                    }
+                    DWORD state = svcs[i].ServiceStatusProcess.dwCurrentState;
+                    DWORD stype = svcs[i].ServiceStatusProcess.dwServiceType;
+                    DWORD pid = svcs[i].ServiceStatusProcess.dwProcessId;
+                    if (state == SERVICE_RUNNING && (stype & SERVICE_WIN32) == SERVICE_WIN32_OWN_PROCESS) {
+                        CHECK(pid != 0, "OWN_PROCESS service %ls is SERVICE_RUNNING with pid 0", svcs[i].lpServiceName);
+                        if (pid != 0) {
+                            for (DWORD j = 0; j < svc_count; j++) {
+                                if (j == i) continue;
+                                CHECK(!(svcs[j].ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING &&
+                                        svcs[j].ServiceStatusProcess.dwProcessId == pid),
+                                      "OWN_PROCESS service %ls shares pid %lu with %ls",
+                                      svcs[i].lpServiceName, pid, svcs[j].lpServiceName);
+                            }
+                            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                            CHECK(hp != NULL, "OWN_PROCESS service %ls pid %lu OpenProcess failed err=%lu",
+                                  svcs[i].lpServiceName, pid, GetLastError());
+                            if (hp) {
+                                WCHAR img[MAX_PATH] = { 0 };
+                                DWORD ilen = MAX_PATH;
+                                BOOL qok = QueryFullProcessImageNameW(hp, 0, img, &ilen);
+                                CloseHandle(hp);
+                                CHECK(qok && ilen > 0, "OWN_PROCESS service %ls pid %lu QueryFullProcessImageNameW failed",
+                                      svcs[i].lpServiceName, pid);
+                                if (qok && wpath[0]) {
+                                    const WCHAR *pbase = wcsrchr(img, L'\\'); pbase = pbase ? pbase + 1 : img;
+                                    const WCHAR *cbase = wcsrchr(wpath, L'\\'); cbase = cbase ? cbase + 1 : wpath;
+                                    CHECK(!_wcsicmp(pbase, cbase),
+                                          "OWN_PROCESS service %ls pid %lu image '%ls' != config '%ls'",
+                                          svcs[i].lpServiceName, pid, pbase, cbase);
+                                }
+                            }
+                        }
+                    }
+                }
+                free(buf);
+            }
+        }
+        CloseServiceHandle(scm);
+    }
+    printf("scm & kmod stubs: %lu kmods, %lu services\n", (unsigned long)kmod_count, (unsigned long)svc_count);
 }
 
 /* ---- 2: the parent ---- */
@@ -486,9 +639,10 @@ int main(int argc, char **argv)
     pNtOpenFile = (void *)GetProcAddress(nt, "NtOpenFile");
     pNtOpenProcess = (void *)GetProcAddress(nt, "NtOpenProcess");
     pNtQueryInformationProcess = (void *)GetProcAddress(nt, "NtQueryInformationProcess");
+    pNtQuerySystemInformation = (void *)GetProcAddress(nt, "NtQuerySystemInformation");
     pNtClose = (void *)GetProcAddress(nt, "NtClose");
     pRtlGetLastNtStatus = (void *)GetProcAddress(nt, "RtlGetLastNtStatus");
-    if (!pNtCreateFile || !pNtOpenFile || !pNtOpenProcess || !pNtQueryInformationProcess || !pNtClose || !pRtlGetLastNtStatus) {
+    if (!pNtCreateFile || !pNtOpenFile || !pNtOpenProcess || !pNtQueryInformationProcess || !pNtQuerySystemInformation || !pNtClose || !pRtlGetLastNtStatus) {
         printf("FAIL: ntdll exports\n");
         return 1;
     }
@@ -506,6 +660,7 @@ int main(int argc, char **argv)
         return fails != 0;
     }
     test_backing_files();
+    test_scm_and_kmod_stubs();
     test_parent();
     test_dispatch();
     test_devices();
