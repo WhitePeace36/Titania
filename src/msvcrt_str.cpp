@@ -1030,38 +1030,39 @@ CDECL int tt_crt::tt_wctomb(char *d, WCHAR c) { return wctomb_l(d, c, nullptr); 
 static __thread uint32_t mbr_internal_state;
 constexpr int CRT_EILSEQ = 42;                         /* Windows' value (the host's is 84) */
 static int utf8_seq_len(unsigned char c) { return c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0; }
-static size_t mbr_fail(uint32_t *st) { *st = 0; errno = CRT_EILSEQ; return (size_t)-1; }
-static size_t utf8_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st)
+static size_t mbr_fail(uint32_t *st, WCHAR *d = nullptr, bool ucrt = false) { if (ucrt && d) wr16(d, 0); *st = 0; errno = CRT_EILSEQ; return (size_t)-1; }
+static size_t utf8_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt)
 {
     if (!s) { *st = 0; return 0; }                       /* mbrtowc(d, NULL, n, st): mbrtowc(NULL, "", 1, st) */
-    if (!n) return (size_t)-2;
+    if (!n) { if (ucrt && d) wr16(d, 0); return ucrt ? 0 : (size_t)-2; }
     unsigned char b[4];
     int have = (int)(*st >> 24);
-    if (*st && (have < 1 || have > 3)) return mbr_fail(st);
+    if (*st && (have < 1 || have > 3)) return mbr_fail(st, d, ucrt);
     for (int i = 0; i < have; i++) b[i] = (unsigned char)(*st >> (8 * i));
-    if (have && (utf8_seq_len(b[0]) <= have)) return mbr_fail(st);   /* not a lead byte, or nothing missing */
-    for (int i = 1; i < have; i++) if ((b[i] & 0xC0) != 0x80) return mbr_fail(st);
+    if (have && (utf8_seq_len(b[0]) <= have)) return mbr_fail(st, d, ucrt);   /* not a lead byte, or nothing missing */
+    for (int i = 1; i < have; i++) if ((b[i] & 0xC0) != 0x80) return mbr_fail(st, d, ucrt);
     size_t used = 0;
     if (!have) {
         unsigned char c = (unsigned char)s[0];
         if (c < 0x80) { if (d) wr16(d, c); return c ? 1 : 0; }
-        if (!utf8_seq_len(c)) return mbr_fail(st);
+        if (!utf8_seq_len(c)) return mbr_fail(st, d, ucrt);
         b[have++] = c; used = 1;
     }
     int need = utf8_seq_len(b[0]);
     while (have < need && used < n) {
         unsigned char c = (unsigned char)s[used];
-        if ((c & 0xC0) != 0x80) return mbr_fail(st);
+        if ((c & 0xC0) != 0x80) return mbr_fail(st, d, ucrt);
         b[have++] = c; used++;
     }
     if (have < need) {                                   /* all n bytes taken: the rest comes with the next call */
         *st = (uint32_t)have << 24 | (uint32_t)b[0] | (uint32_t)(have > 1 ? b[1] : 0) << 8 | (uint32_t)(have > 2 ? b[2] : 0) << 16;
+        if (ucrt && d) wr16(d, 0);
         return (size_t)-2;
     }
     uint32_t cp = need == 2 ? (b[0] & 0x1Fu) << 6 | (b[1] & 0x3F) : need == 3 ? (b[0] & 0x0Fu) << 12 | (b[1] & 0x3Fu) << 6 | (b[2] & 0x3F)
                 : (b[0] & 0x07u) << 18 | (b[1] & 0x3Fu) << 12 | (b[2] & 0x3Fu) << 6 | (b[3] & 0x3F);
     *st = 0;
-    if ((need == 3 && (cp < 0x800 || (cp >= 0xD800 && cp < 0xE000))) || (need == 4 && (cp < 0x10000 || cp > 0x10FFFF))) return mbr_fail(st);
+    if ((need == 3 && (cp < 0x800 || (cp >= 0xD800 && cp < 0xE000))) || (need == 4 && (cp < 0x10000 || cp > 0x10FFFF))) return mbr_fail(st, d, ucrt);
     if (d) wr16(d, (WCHAR)(cp > 0xFFFF ? 0xFFFD : cp));
     return used;
 }
@@ -1073,26 +1074,26 @@ static const cp_table *mb_table(void *loc)
 static size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt)
 {
     if (!s) { *st = 0; return 0; }
-    if (!n) return (size_t)-2;
+    if (!n) { if (ucrt && d) wr16(d, 0); return ucrt ? 0 : (size_t)-2; }
     char b[2]; int len = 1; size_t used = 1;
     if (*st) {                                           /* the trail byte of a waiting lead byte (accepts zero- or sign-extended char) */
         bool valid_byte = *st <= 0xFFu || (*st & 0xFFFFFF80u) == 0xFFFFFF80u;
-        if (!valid_byte || t->maxchar != 2 || !tt_cp_lead(t, (unsigned char)*st)) return mbr_fail(st);
+        if (!valid_byte || t->maxchar != 2 || !tt_cp_lead(t, (unsigned char)*st)) return mbr_fail(st, d, ucrt);
         b[0] = (char)*st; b[1] = s[0]; len = 2;
         used = ucrt ? 1 : 2;                             /* msvcrt.dll returns total char width (2) */
         *st = 0;
-        if (!b[1]) return mbr_fail(st);
+        if (!b[1]) return mbr_fail(st, d, ucrt);
     } else {
         b[0] = s[0];
         if (t->maxchar == 2 && tt_cp_lead(t, (unsigned char)s[0])) {
             if (n == 1) { *st = (unsigned char)s[0]; if (d) wr16(d, 0); return (size_t)-2; }
-            if (!s[1]) return mbr_fail(st);
+            if (!s[1]) return mbr_fail(st, d, ucrt);
             b[1] = s[1]; len = 2; used = 2;
         } else if (!b[0]) { if (d) wr16(d, 0); return 0; }
     }
     WCHAR w;
     DWORD flags = (!ucrt && len == 2) ? 0 : 8 /* MB_ERR_INVALID_CHARS */;
-    if (tt_cp_mbstowcs(t, flags, b, len, &w, 1) != 1) return mbr_fail(st);
+    if (tt_cp_mbstowcs(t, flags, b, len, &w, 1) != 1) return mbr_fail(st, d, ucrt);
     if (d) wr16(d, w);
     return used;
 }
@@ -1103,15 +1104,15 @@ static size_t mbr(WCHAR *d, const char *s, size_t n, void *stp, bool ucrt)
     uint32_t local_st = 0;
     uint32_t *st = stp ? (uint32_t *)stp : ((!ucrt && t) ? &local_st : &mbr_internal_state);
     if (t) return table_mbr(t, d, s, n, st, ucrt);
-    if (*st & 0x80000000u) return mbr_fail(st);          /* a double-byte state outside such a locale */
+    if (*st & 0x80000000u) return mbr_fail(st, d, ucrt); /* a double-byte state outside such a locale */
     if (!crt_ctype_cp(nullptr)) {                        /* the "C" locale: one byte, one character */
-        if (*st) return mbr_fail(st);
+        if (*st) return mbr_fail(st, d, ucrt);
         if (!s) return 0;
-        if (!n) return (size_t)-2;
+        if (!n) { if (ucrt && d) wr16(d, 0); return ucrt ? 0 : (size_t)-2; }
         if (d) wr16(d, (unsigned char)*s);
         return *s ? 1 : 0;
     }
-    return utf8_mbr(d, s, n, st);
+    return utf8_mbr(d, s, n, st, ucrt);
 }
 static CDECL size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { return mbr(d, s, n, st, false); }
 static CDECL size_t tt_mbrlen(const char *s, size_t n, void *st) { return mbr(nullptr, s, n, st, false); }

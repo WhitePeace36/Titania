@@ -60,7 +60,9 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m);
  * but a root), the UCRT accepts it. */
 template <class T, bool big_size, bool big_time> static int stat_to(const char *p, const WCHAR *w, int fd, T *out, bool ucrt, bool by_fd = false)
 {
-    if ((!by_fd && !p && !w) || !out) return invalid(EINVAL_), -1;
+    if (!out) return invalid(EINVAL_), -1;
+    memset(out, 0, sizeof *out);
+    if (!by_fd && !p && !w) return invalid(EINVAL_), -1;
     ms_stat64 s;
     int r;
     if (by_fd) r = tt_crt_stat_fd(fd, &s);
@@ -69,7 +71,6 @@ template <class T, bool big_size, bool big_time> static int stat_to(const char *
     if (r) return -1;
     if ((!big_size && s.size > 0x7FFFFFFF) || (!big_time && (s.mtime_ > 0x7FFFFFFF || s.atime_ > 0x7FFFFFFF || s.ctime_ > 0x7FFFFFFF)))
         return fail(132 /* EOVERFLOW */), -1;
-    memset(out, 0, sizeof *out);
     hdr(out, s);
     out->size = (decltype(out->size))s.size;
     out->atime_ = (decltype(out->atime_))s.atime_; out->mtime_ = (decltype(out->mtime_))s.mtime_; out->ctime_ = (decltype(out->ctime_))s.ctime_;
@@ -639,10 +640,34 @@ static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size
     std::u16string w;
     unsigned cp = crt_ctype_cp(loc);
     if (cp == 65001) {
-        int k = tt_utf8_to_utf16(src, (int)slen, nullptr, 0);
-        if (k < 0) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
-        w.resize((size_t)k);
-        if (k) tt_utf8_to_utf16(src, (int)slen, (WCHAR *)w.data(), k);
+        size_t lim = (!dst || count == (size_t)-1) ? (size_t)-1 : count;
+        for (size_t i = 0; src[i] && w.size() < lim; ) {
+            unsigned char c = (unsigned char)src[i];
+            uint32_t u = c;
+            size_t len = c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0;
+            if (!len) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
+            for (size_t k = 1; k < len; k++) {
+                unsigned char t = (unsigned char)src[i + k];
+                if ((t & 0xC0) != 0x80) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
+            }
+            if (len == 2) u = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)src[i + 1] & 0x3Fu);
+            else if (len == 3) {
+                u = ((uint32_t)(c & 0x0F) << 12) | (((unsigned char)src[i + 1] & 0x3Fu) << 6) | ((unsigned char)src[i + 2] & 0x3Fu);
+                if (u < 0x800 || (u >= 0xD800 && u <= 0xDFFF)) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
+            } else if (len == 4) {
+                u = ((uint32_t)(c & 0x07) << 18) | (((unsigned char)src[i + 1] & 0x3Fu) << 12) |
+                    (((unsigned char)src[i + 2] & 0x3Fu) << 6) | ((unsigned char)src[i + 3] & 0x3Fu);
+                if (u < 0x10000 || u > 0x10FFFF) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
+            }
+            if (u <= 0xFFFF) w.push_back((char16_t)u);
+            else {
+                if (w.size() + 2 > lim) break;
+                u -= 0x10000;
+                w.push_back((char16_t)(0xD800 + (u >> 10)));
+                w.push_back((char16_t)(0xDC00 + (u & 0x3FF)));
+            }
+            i += len;
+        }
     } else {
         for (size_t i = 0; i < slen;) {
             WCHAR c; int l = crt_mb_char(cp, src + i, slen - i, &c);

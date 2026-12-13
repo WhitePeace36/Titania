@@ -154,7 +154,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
             std::u16string token;
             while (token.size() < width) {
                 c = in.get();
-                if (c == EOF_) break;
+                if (c == EOF_) { if (!token.empty()) in.unget(c); break; }
                 bool ok = is_c ? true : type == '[' ? in_set(set, c) : !is_space(c);
                 if (!ok) { in.unget(c); break; }
                 token += (char16_t)c;
@@ -193,7 +193,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
         if (strchr("eEfFgGaA", type) && type) {
             if (c == '+' || c == '-') take(c);
             int hexf = 0;
-            if (c == '0' && num.size() < width) { take(c); if ((c == 'x' || c == 'X') && num.size() < width) { take(c); hexf = 1; } }
+            if (!(opt & SCANF_MSVCRT) && c == '0' && num.size() < width) { take(c); if ((c == 'x' || c == 'X') && num.size() < width) { take(c); hexf = 1; } }
             bool digits = num.size() && num.back() == '0';
             auto isd = [&](int ch) { return hexf ? digit_val(ch) < 16 : (ch >= '0' && ch <= '9'); };
             if ((c | 0x20) == 'i' || (c | 0x20) == 'n') {        /* "inf", "infinity", "nan": the longest complete one */

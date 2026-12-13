@@ -2154,6 +2154,7 @@ run "wave_938 (Wave 938: Win11 26100 sweep parity for DWM/User32/GDI/SetupAPI/Cf
 run "wave_943 (Wave 943: Win11 26100 sweep 6 parity for LSA/SID/privileges/ACL/NetAPI/NCrypt/CryptoAPI/SSPI/RPC)" "WAVE_943 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_943.exe
 run "wave_941 (Wave 941: OBJECT_ATTRIBUTES.RootDirectory DIR_KIND siblings, \\??\\Nsi / \\Device\\Nsi, NtQueryObject dir name)" "WAVE_941 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_941.exe
 run "wave_944 (Wave 944: Win11 26100 sweep 7 parity for WinSta/Desktop/Hooks/Clipboard/RawInput/HID/SxS/Paths/Env/FormatMessage/waveOutOpen)" "WAVE_944 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_944.exe
+run "wave_945 (Wave 945: Win11 26100 Sweep Pack 8 Core CRT ucrtbase+msvcrt parity)" "WAVE_945 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_945.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

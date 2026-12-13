@@ -61,6 +61,7 @@ static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); WCHAR *w 
 static int u8_access(const char *p, int m)
 {
     if (!p) return crt_null();
+    int saved = errno;
     char dev[8];
     if (int k = tt_path_device(p, dev)) return k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(ERROR_PATH_NOT_FOUND) : 0;
     char *u = tt_win_to_unix(p);
@@ -78,7 +79,9 @@ static int u8_access(const char *p, int m)
         if (n > 0) { v[n] = 0; ro = strtoul(v, nullptr, 0) & 1 /* FILE_ATTRIBUTE_READONLY */; }
     }
     free(u);
-    return ro ? crt_dosmaperr(ERROR_ACCESS_DENIED) : 0;
+    if (ro) return crt_dosmaperr(ERROR_ACCESS_DENIED);
+    errno = saved;   /* getxattr ENODATA must not leak into CRT errno on success */
+    return 0;
 }
 static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p) return crt_null(); char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
 static CDECL int tt__access(const char *p, int m) { return crt_ctype_cp(nullptr) == 65001 ? u8_access(p, m) : u8_access(tt::AU(p), m); }
@@ -543,7 +546,9 @@ int64_t tt_crt::ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 3
  * a trailing slash except on a root ("C:\"). st_dev and st_rdev are the drive number (C: = 2). */
 extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
 {
-    if (!path || !m) { crt_einval(); return -1; }
+    if (!m) { crt_einval(); return -1; }
+    memset(m, 0, sizeof *m);
+    if (!path) { crt_einval(); return -1; }
     size_t n = 0; while (path[n]) n++;
     while (n && path[n - 1] == ' ') n--;
     if (n == 2 && path[1] == ':') { errno = ENOENT; return -1; }
@@ -603,7 +608,7 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     return 0;
 }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }
-static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!p) { crt_einval(); return -1; } WCHAR *w = crt_path_to_w(p); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
+static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!m) { crt_einval(); return -1; } memset(m, 0, sizeof *m); if (!p) { crt_einval(); return -1; } WCHAR *w = crt_path_to_w(p); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
 CDECL int tt_crt::tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
 /* _fstat32i64: 32-bit times, 64-bit size */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;

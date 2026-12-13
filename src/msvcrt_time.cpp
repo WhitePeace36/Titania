@@ -265,18 +265,24 @@ ms_tm *tt_crt::crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out)
     if (local) local_breakdown(t, out); else gm_breakdown(t, out);
     return out;
 }
-static int crt_time_conv_s(ms_tm *o, const int64_t *t, int64_t min_t, int64_t max, bool local)
+static int crt_time_conv_s(ms_tm *o, const int64_t *t, int64_t min_t, int64_t max, bool local, bool ucrt_gm = false)
 {
     if (!o) return crt_einval();
     if (!t) { memset(o, 0xFF, sizeof *o); return crt_einval(); }
     if (*t < min_t || *t > max) { memset(o, 0xFF, sizeof *o); errno = EINVAL; return CRT_EINVAL; }
-    if (local) local_breakdown(*t, o); else gm_breakdown(*t, o);
+    if (local) local_breakdown(*t, o);
+    else {
+        gm_breakdown(*t, o);
+        /* Win11 UCRT common_gmtime_s computes tm_wday using C truncating division (*t / 86400 + 4) % 7 */
+        if (ucrt_gm && *t < 0) o->tm_wday = (int)((*t / 86400 + 4) % 7);
+    }
     return 0;
 }
-static ms_tm *crt_gmtime_range(int64_t t, int64_t min_t, int64_t max, ms_tm *out)
+static ms_tm *crt_gmtime_range(int64_t t, int64_t min_t, int64_t max, ms_tm *out, bool ucrt_gm = false)
 {
     if (t < min_t || t > max) { errno = EINVAL; return NULL; }
     gm_breakdown(t, out);
+    if (ucrt_gm && t < 0) out->tm_wday = (int)((t / 86400 + 4) % 7);
     return out;
 }
 static const int64_t UCRT_GMTIME_MIN = -43200LL;
@@ -287,8 +293,8 @@ static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_co
 CDECL ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME32, true, &tm_buf); }
 static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME32, false, &tm_buf); }
 static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return crt_time_conv_s(o, t ? &v : NULL, 0, MAX_TIME32, false); }
-static CDECL ms_tm *ucrt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, &tm_buf); }
-static CDECL int ucrt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, false); }
+static CDECL ms_tm *ucrt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, &tm_buf, true); }
+static CDECL int ucrt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, false, true); }
 static CDECL ms_tm *ucrt__gmtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MAX_TIME32, &tm_buf); }
 static CDECL int ucrt__gmtime32_s(ms_tm *o, const int32_t *t)
 {
@@ -344,6 +350,18 @@ static CDECL int64_t tt__mktime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, t
 static CDECL int32_t tt__mktime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, true); }
 static CDECL int64_t tt__mkgmtime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, false); }
 static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, false); }
+static CDECL int64_t ucrt__mktime64(ms_tm *t) { return crt_mktime(t, UCRT_GMTIME64_MAX, true); }
+static CDECL int64_t ucrt__mkgmtime64(ms_tm *t)
+{
+    if (!t) { crt_einval(); return -1; }
+    int64_t r = fields_to_utc(t);
+    if (r < UCRT_GMTIME_MIN || r > UCRT_GMTIME64_MAX) return -1;
+    ms_tm n;
+    gm_breakdown(r, &n);
+    if (r < 0) n.tm_wday = (int)((r / 86400 + 4) % 7);
+    *t = n;
+    return r < 0 ? -1 : r;
+}
 /* strftime with the LC_TIME names and pictures of td (NULL: the current locale's) as UTF-8; c99: the UCRT */
 static bool format_time(std::string &out, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, bool own)
 {
@@ -456,7 +474,8 @@ TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (vo
 TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
     { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp },
     { "_gmtime64", (void *)ucrt__gmtime64 }, { "_gmtime64_s", (void *)ucrt__gmtime64_s },
-    { "_gmtime32", (void *)ucrt__gmtime32 }, { "_gmtime32_s", (void *)ucrt__gmtime32_s })
+    { "_gmtime32", (void *)ucrt__gmtime32 }, { "_gmtime32_s", (void *)ucrt__gmtime32_s },
+    { "_mktime64", (void *)ucrt__mktime64 }, { "_mkgmtime64", (void *)ucrt__mkgmtime64 })
 
 /* _Strftime/_Wcsftime: the C++ library passes the time names it got from _Gettnames, or a block of its own. The
    UCRT formats in wide characters and reads only the block's wide strings (a caller may leave the narrow ones NULL):

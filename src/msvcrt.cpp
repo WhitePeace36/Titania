@@ -163,7 +163,7 @@ struct ms_math_exception { int type; char *name; double arg1, arg2, retval; };
 static_assert(offsetof(ms_math_exception, arg1) == (TT_64 ? 16 : 8));
 typedef int (CDECL *matherr_fn)(ms_math_exception *);
 static matherr_fn crt_matherr_func;
-static double crt_math_error(int type, const char *name, double arg1, double arg2, double retval, int saved_errno)
+static double crt_math_error(int type, const char *name, double arg1, double arg2, double retval, int saved_errno, bool underflow_erange = false)
 {
     ms_math_exception ex = { type, (char *)name, arg1, arg2, retval };
     matherr_fn fn = __atomic_load_n(&crt_matherr_func, __ATOMIC_ACQUIRE);
@@ -175,7 +175,7 @@ static double crt_math_error(int type, const char *name, double arg1, double arg
     case 1: /* _DOMAIN */ errno = EDOM; break;
     case 2: /* _SING */
     case 3: /* _OVERFLOW */ errno = ERANGE; break;
-    case 4: /* _UNDERFLOW: reported to the handler only */ errno = saved_errno; break;
+    case 4: /* _UNDERFLOW: reported to the handler only, except x64 UCRT pow */ errno = underflow_erange ? ERANGE : saved_errno; break;
     default: break;
     }
     return ex.retval;
@@ -754,6 +754,19 @@ static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n)
     gfpn(spec, (DWORD)n, b, NULL);
     return b;
 }
+static int utf16_to_u8_one(const WCHAR *&p, char out[4])
+{
+    uint32_t c = *p++;
+    if (c >= 0xD800 && c <= 0xDBFF) {
+        if (*p < 0xDC00 || *p > 0xDFFF) return -1;
+        c = 0x10000u + ((c - 0xD800u) << 10) + (*p++ - 0xDC00u);
+    } else if (c >= 0xDC00 && c <= 0xDFFF) return -1;
+    if (c < 0x80) { out[0] = (char)c; return 1; }
+    if (c < 0x800) { out[0] = (char)(0xC0 | (c >> 6)); out[1] = (char)(0x80 | (c & 0x3F)); return 2; }
+    if (c < 0x10000) { out[0] = (char)(0xE0 | (c >> 12)); out[1] = (char)(0x80 | ((c >> 6) & 0x3F)); out[2] = (char)(0x80 | (c & 0x3F)); return 3; }
+    out[0] = (char)(0xF0 | (c >> 18)); out[1] = (char)(0x80 | ((c >> 12) & 0x3F)); out[2] = (char)(0x80 | ((c >> 6) & 0x3F)); out[3] = (char)(0x80 | (c & 0x3F));
+    return 4;
+}
 static int wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t n, void *loc)
 {
     if (conv) *conv = 0;
@@ -766,8 +779,8 @@ static int wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t
             return 0;
         }
         size_t total = 0;
-        for (const WCHAR *p = s; *p; p++) {
-            char b[4]; int l = crt_wc_char(cp, *p, b);
+        for (const WCHAR *p = s; *p; ) {
+            char b[4]; int l = cp == 65001 ? utf16_to_u8_one(p, b) : crt_wc_char(cp, *p++, b);
             if (l < 0) { errno = 42; return 42 /* EILSEQ */; }
             total += (size_t)l;
         }
@@ -775,8 +788,8 @@ static int wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t
         return 0;
     }
     std::string u; std::vector<size_t> starts;   /* the locale's encoding (bug: always UTF-8) */
-    for (const WCHAR *p = s; *p; p++) {
-        char b[4]; int l = crt_wc_char(cp, *p, b);
+    for (const WCHAR *p = s; *p; ) {
+        char b[4]; int l = cp == 65001 ? utf16_to_u8_one(p, b) : crt_wc_char(cp, *p++, b);
         if (l < 0) { d[0] = 0; errno = 42; return 42 /* EILSEQ */; }
         starts.push_back(u.size()); u.append(b, (size_t)l);
     }
@@ -915,6 +928,15 @@ static CDECL double tt_m_rint(double x)
     return copysign((double)r, x);
 }
 M2(pow) M2(atan2) M2(fmod) M2(hypot) M2(fmin) M2(fmax) M2(copysign) M2(remainder) M2(nextafter) M2(fdim)
+#ifdef __x86_64__
+static CDECL double ucrt_m_pow(double x, double y)
+{
+    int s = errno;
+    double r = pow(x, y);
+    if (r == 0.0 && x != 0.0 && isfinite(x) && isfinite(y)) return crt_math_error(4 /* _UNDERFLOW */, "pow", x, y, r, s, true);
+    return math_check2("pow", x, y, r, s);
+}
+#endif
 M1F(sinf) M1F(cosf) M1F(tanf) M1F(asinf) M1F(acosf) M1F(atanf) M1F(expf) M1F(exp2f) M1F(logf) M1F(log10f) M1F(log2f)
 M1F(sqrtf) M1F(floorf) M1F(ceilf) M1F(roundf) M1F(truncf) M1F(fabsf) M1F(sinhf) M1F(coshf) M1F(tanhf) M1F(cbrtf)
 static CDECL float tt_m_rintf(float x)
@@ -933,7 +955,7 @@ static CDECL double tt_ldexp(double x, int e)
     if (x != 0.0 && isfinite(x) && r == 0.0) return crt_math_error(4 /* _UNDERFLOW */, "ldexp", x, (double)e, r, saved);
     return r;
 }
-static CDECL double tt_frexp(double x, int *e) { return frexp(x, e); }
+static CDECL double tt_frexp(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
 static CDECL double tt_modf(double x, double *i) { return modf(x, i); }
 static CDECL float tt_modff(float x, float *i) { return modff(x, i); }
 static CDECL float tt_ldexpf(float x, int e)
@@ -944,7 +966,7 @@ static CDECL float tt_ldexpf(float x, int e)
     if (x != 0.0f && isfinite(x) && r == 0.0f) return (float)crt_math_error(4 /* _UNDERFLOW */, "ldexpf", (double)x, (double)e, (double)r, saved);
     return r;
 }
-static CDECL float tt_frexpf(float x, int *e) { return frexpf(x, e); }
+static CDECL float tt_frexpf(float x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexpf(x, e); }
 static CDECL double tt__scalb(double x, LONG e) { return tt_ldexp(x, (int)e); }
 static int crt_sse2_enabled = 1;
 static CDECL int tt__set_SSE2_enable(int flag)
@@ -1492,6 +1514,9 @@ static CDECL int tt___fpe_flt_rounds(void)
 TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
     { "asctime", (void *)ucrt_asctime }, { "_wasctime", (void *)ucrt__wasctime },
     { "asctime_s", (void *)ucrt_asctime_s }, { "_wasctime_s", (void *)ucrt__wasctime_s },
+#ifdef __x86_64__
+    { "pow", (void *)ucrt_m_pow },
+#endif
     { "exp", (void *)ucrt_m_exp })
 
 TT_EXPORTS("msvcrt", crt_find,

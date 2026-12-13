@@ -1755,3 +1755,15 @@ src/pathcch.cpp           ^(pathcch|wave_944)\b
 src/process_env.cpp       ^(process|wave_944)\b
 src/formatmsg.cpp         ^(formatmsg|wave_944)\b
 src/winmm_wave.cpp        ^(winmm|wave_868|wave_944)\b
+
+# Wave 945: Win11 26100 Sweep Pack 8 Core CRT (ucrtbase + msvcrt) parity
+tests/wave_945.c          ^wave_945\b
+src/crt_c99.cpp           ^(crt|crtext|crtconf|p3_crt_456|wave_945)\b
+src/crt_locale.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
+src/msvcrt.cpp            ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
+src/msvcrt_extra.cpp      ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
+src/msvcrt_file.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
+src/msvcrt_io.cpp         ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
+src/msvcrt_scanf.cpp      ^(crt|crtext|crtconf|p3_crt_456|wave_945)\b
+src/msvcrt_str.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
+src/msvcrt_time.cpp       ^(crt|crtext|crtconf|p3_crt_456|wave_945)\b

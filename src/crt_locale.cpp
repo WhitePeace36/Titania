@@ -473,6 +473,7 @@ bool resolve(const char *s, cat_spec *out, bool ucrt)
     size_t dot = base.rfind('.');
     bool cp_given = dot != std::string::npos;
     if (cp_given) { suffix = base.substr(dot); base.resize(dot); }
+    if (!strcasecmp(base.c_str(), "POSIX")) return false;
     /* msvcrt.dll rejects UTF-8 codepage and BCP-47 tags; UCRT accepts both */
     const char *alias = crt_alias_bcp47(base);
     bool bcp = !alias && is_bcp47_like(base);
@@ -668,7 +669,7 @@ int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w)
 }
 int crt_wc_char(unsigned cp, WCHAR c, char *out)
 {
-    if (cp == 65001) return tt_utf16_to_utf8(&c, 1, out, 4);
+    if (cp == 65001) return (c >= 0xD800 && c <= 0xDFFF) ? -1 : tt_utf16_to_utf8(&c, 1, out, 4);
     const cp_table *t = cp ? tt_cp_find(cp) : nullptr;
     if (!t) { if (c > 0xFF) return -1; out[0] = (char)c; return 1; }
     BOOL used = FALSE;

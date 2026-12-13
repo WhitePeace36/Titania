@@ -436,6 +436,23 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
         } else if (access & 0x80000000) oflags = check_bom(h, oflags, true);
     }
     wx |= type_flags(h);
+    /* Text-mode O_RDWR disk files: Windows UCRT strips trailing Ctrl-Z (0x1A); seeking -1 from EOF on an
+     * empty file hits ERROR_NEGATIVE_SEEK -> EINVAL (22), which UCRT ignores without restoring errno. */
+    if ((wx & WX_TEXT) && !(wx & (WX_TTY | WX_PIPE)) && (oflags & 3) == O_RDWR_ && !unicode) {
+        int64_t pos = 0;
+        if (!KCALL(SetFilePointerEx, h, (int64_t)-1, &pos, (DWORD)2 /* FILE_END */)) {
+            if (GetLastError_p()() == 131 /* ERROR_NEGATIVE_SEEK */) set_errno_dos(131);
+        } else {
+            char ch = 0;
+            DWORD nr = 0;
+            if (KCALL(ReadFile, h, &ch, 1, &nr, nullptr) && nr == 1 && ch == 0x1A) {
+                int64_t p2 = 0;
+                if (KCALL(SetFilePointerEx, h, pos, &p2, (DWORD)0 /* FILE_BEGIN */)) KCALL(SetEndOfFile, h);
+            }
+            int64_t p0 = 0;
+            KCALL(SetFilePointerEx, h, (int64_t)0, &p0, (DWORD)0 /* FILE_BEGIN */);
+        }
+    }
     *fd = alloc_fd(h, wx);
     if (*fd == -1) { int e = errno; KCALL(CloseHandle, h); errno = e; return e; }
     if (!(oflags & O_BINARY_)) {

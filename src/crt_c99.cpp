@@ -50,7 +50,7 @@ static CDECL double tt_fmal(double a, double b, double c) { return fma(a, b, c);
 static CDECL double tt_fmaxl(double x, double y) { return fmax(x, y); }
 static CDECL double tt_fminl(double x, double y) { return fmin(x, y); }
 static CDECL double tt_fmodl(double x, double y) { return fmod(x, y); }
-static CDECL double tt_frexpl(double x, int *e) { return frexp(x, e); }
+static CDECL double tt_frexpl(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
 static CDECL double tt_hypotl(double x, double y) { return hypot(x, y); }
 static CDECL double tt_ldexpl(double x, int e) { return checked(ldexp(x, e), x); }
 static CDECL double tt_modfl(double x, double *i) { return modf(x, i); }
