@@ -599,7 +599,8 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
     src_info si;
-    if (!dc || !sdc || sdc->mf || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dc || !sdc || sdc->mf || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0 ||
+        bf.BlendOp != 0 /* AC_SRC_OVER */ || (bf.AlphaFormat & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     double ax0, ay0, ax1, ay1;
     gdi_lp_to_dp(sdc, sx, sy, &ax0, &ay0);
     gdi_lp_to_dp(sdc, sx + sw, sy + sh, &ax1, &ay1);
@@ -663,7 +664,8 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
     src_info si;
-    if (!dc || !sdc || !source_of(dc, sdc, &si) || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return FALSE;
+    if (!dc || !sdc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!source_of(dc, sdc, &si) || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return FALSE;
     double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
     RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
     int dw = d.right - d.left, dh = d.bottom - d.top;

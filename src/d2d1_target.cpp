@@ -2470,13 +2470,20 @@ HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES
     *out = o;
     return S_OK;
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out)
 {
-    FLock l(this);
     if (!out) return E_POINTER;
     *out = nullptr;
+    if (!bmp) {
+        /* Windows 10.0.26100 dereferences bmp before checking it (0xC0000005); raise before locking */
+        ULONG_PTR info[2] = { 0, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return E_INVALIDARG;
+    }
+    FLock l(this);
     float dx, dy;
-    if (!bmp || !p || !rt_props(p, &dx, &dy)) return E_INVALIDARG;
+    if (!p || !rt_props(p, &dx, &dy)) return E_INVALIDARG;
     GUID fmt;
     UINT w = 0, h = 0;
     HRESULT hr = bmp->GetPixelFormat(&fmt);

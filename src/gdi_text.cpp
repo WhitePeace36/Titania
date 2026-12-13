@@ -955,7 +955,8 @@ static WINAPI BOOL tt_GetTextExtentExPointI(HDC h, const WORD *gi, int n, int ma
 static WINAPI BOOL tt_GetCharWidth32W(HDC h, UINT first, UINT last, int *out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!out || last < first || !dc_font(h, &dc, &font, &f)) return FALSE;
+    if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!out || last < first) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (UINT c = first; c <= last; c++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, c, &gi); out[c - first] = dev_to_log_x(dc, render(*fi, gi).adv); }
     return TRUE;
 }
@@ -1010,7 +1011,7 @@ static bool a_range_ok(UINT first, UINT last, UINT cp)
 static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
 {
     UINT cp = font_cp_of(h);
-    if (!out || !a_range_ok(first, last, cp)) return FALSE;
+    if (!out || !a_range_ok(first, last, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (tt_cp_is_utf8(cp)) return tt_GetCharWidth32W(h, first, last, out);
     for (UINT c = first; c <= last; c++) { UINT u = cp_char_to_u16(cp, c); if (!tt_GetCharWidth32W(h, u, u, out + (c - first))) return FALSE; }
     return TRUE;
@@ -1018,14 +1019,16 @@ static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
 static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, int *out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!out || !dc_font(h, &dc, &font, &f)) return FALSE;
+    if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (UINT i = 0; i < n; i++) out[i] = dev_to_log_x(dc, render(f->main, gis ? gis[i] : first + i).adv);
     return TRUE;
 }
 static WINAPI BOOL tt_GetCharWidthFloatW(HDC h, UINT first, UINT last, float *out)
 {
-    std::vector<int> w(last >= first ? last - first + 1 : 0);
-    if (w.empty() || !out || !tt_GetCharWidth32W(h, first, last, w.data())) return FALSE;
+    if (!out || last < first) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<int> w(last - first + 1);
+    if (!tt_GetCharWidth32W(h, first, last, w.data())) return FALSE;
     for (size_t i = 0; i < w.size(); i++) out[i] = (float)w[i] / 16.0f;
     return TRUE;
 }
@@ -1040,14 +1043,15 @@ static void abc_of(gdi_dc *dc, gdi_face_impl &fi, FT_UInt gi, ABC_ *abc)
 static WINAPI BOOL tt_GetCharABCWidthsW(HDC h, UINT first, UINT last, ABC_ *out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!out || last < first || !dc_font(h, &dc, &font, &f)) return FALSE;
+    if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!out || last < first) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (UINT c = first; c <= last; c++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, c, &gi); abc_of(dc, *fi, gi, &out[c - first]); }
     return TRUE;
 }
 static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 {
     UINT cp = font_cp_of(h);
-    if (!out || !a_range_ok(first, last, cp)) return FALSE;
+    if (!out || !a_range_ok(first, last, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (tt_cp_is_utf8(cp)) return tt_GetCharABCWidthsW(h, first, last, out);
     for (UINT c = first; c <= last; c++) { UINT u = cp_char_to_u16(cp, c); if (!tt_GetCharABCWidthsW(h, u, u, out + (c - first))) return FALSE; }
     return TRUE;
@@ -1055,15 +1059,17 @@ static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!out || !dc_font(h, &dc, &font, &f)) return FALSE;
+    if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (UINT i = 0; i < n; i++) abc_of(dc, f->main, gis ? gis[i] : first + i, &out[i]);
     return TRUE;
 }
 typedef struct { float A, B, C; } ABCFLOAT_;
 static WINAPI BOOL tt_GetCharABCWidthsFloatW(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
 {
-    std::vector<ABC_> a(last >= first ? last - first + 1 : 0);
-    if (a.empty() || !out || !tt_GetCharABCWidthsW(h, first, last, a.data())) return FALSE;
+    if (!out || last < first) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<ABC_> a(last - first + 1);
+    if (!tt_GetCharABCWidthsW(h, first, last, a.data())) return FALSE;
     for (size_t i = 0; i < a.size(); i++) out[i] = { (float)a[i].abcA, (float)a[i].abcB, (float)a[i].abcC };
     return TRUE;
 }
@@ -1480,7 +1486,11 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     if ((double)(x1 - x0 + 2) * (double)(y1 - y0 + 2) > 4096.0 * 4096.0) return 0xFFFFFFFF;
     if (FT_Render_Glyph(s, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return 0xFFFFFFFF;
     FT_Bitmap &b = s->bitmap;
-    int bw = std::max<int>(1, (int)b.width), bh = std::max<int>(1, (int)b.rows);
+    if (!b.width || !b.rows) {
+        gm->gmBlackBoxX = 1; gm->gmBlackBoxY = 1; gm->gmptGlyphOrigin = { 0, 0 };
+        return 0;
+    }
+    int bw = (int)b.width, bh = (int)b.rows;
     gm->gmBlackBoxX = (UINT)bw; gm->gmBlackBoxY = (UINT)bh; gm->gmptGlyphOrigin = { s->bitmap_left, s->bitmap_top };
     int pitch = mono ? ((bw + 31) / 32) * 4 : ((bw + 3) / 4) * 4;
     DWORD size = (DWORD)(pitch * bh);
@@ -2261,7 +2271,7 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
     int lh = tm.tmHeight + ((fmt & 0x2000 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
     if (!rc) return 0;
     if (str[0] && n == 0) return lh;
-    if (params && params->cbSize != sizeof *params) return 0;
+    if (params && params->cbSize != sizeof *params) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     std::u16string text = n < 0 ? std::u16string((const char16_t *)str) : std::u16string((const char16_t *)str, (size_t)n);
     if (text.empty()) {
         if (fmt & DT_CALCRECT) { rc->right = rc->left; rc->bottom = rc->top + (fmt & DT_SINGLELINE ? lh : 0); }
@@ -2551,7 +2561,7 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
 static WINAPI BOOL tt_GetCharWidthFloatA(HDC h, UINT first, UINT last, float *out)
 {
     UINT cp = font_cp_of(h);
-    if (!out || !a_range_ok(first, last, cp)) return FALSE;
+    if (!out || !a_range_ok(first, last, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (UINT c = first; c <= last; c++) {
         UINT u = c < 0x80 ? c : cp_char_to_u16(cp, c);
         if (!tt_GetCharWidthFloatW(h, u, u, out + (c - first))) return FALSE;
@@ -2561,7 +2571,7 @@ static WINAPI BOOL tt_GetCharWidthFloatA(HDC h, UINT first, UINT last, float *ou
 static WINAPI BOOL tt_GetCharABCWidthsFloatA(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
 {
     UINT cp = font_cp_of(h);
-    if (!out || !a_range_ok(first, last, cp)) return FALSE;
+    if (!out || !a_range_ok(first, last, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (UINT c = first; c <= last; c++) {
         UINT u = c < 0x80 ? c : cp_char_to_u16(cp, c);
         if (!tt_GetCharABCWidthsFloatW(h, u, u, out + (c - first))) return FALSE;

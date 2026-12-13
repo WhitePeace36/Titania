@@ -953,7 +953,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         return SQL_SUCCESS_;
     }
     default:
-        return SQL_ERROR_;
+        return SQL_INVALID_HANDLE_;
     }
 }
 
@@ -1043,12 +1043,12 @@ static WINAPI SQLRETURN tt_SQLSetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
     OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
     if (!env) return SQL_INVALID_HANDLE_;
     clear_diags(env);
+    if (!env->children.empty()) {
+        return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
+    }
     uintptr_t v = reinterpret_cast<uintptr_t>(Value);
     switch (Attribute) {
     case SQL_ATTR_ODBC_VERSION_:
-        if (!env->children.empty()) {
-            return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
-        }
         if (v != 2 && v != 3 && v != 380) {
             return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute value");
         }

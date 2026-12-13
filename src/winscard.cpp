@@ -888,10 +888,10 @@ static const SCARD_IO_REQUEST_ g_rgSCardRawPci_data = { SCARD_PROTOCOL_RAW_, siz
 static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserved1,
                                             const void *pvReserved2, SCARDCONTEXT_ *phContext)
 {
-    (void)pvReserved1;
-    (void)pvReserved2;
     if (!phContext || !tt_mem_writable(phContext, sizeof(SCARDCONTEXT_)))
         return SCARD_E_INVALID_PARAMETER_;
+    if (pvReserved1 || pvReserved2)
+        return SCARD_E_INVALID_VALUE_;
     if (dwScope != SCARD_SCOPE_USER_ && dwScope != SCARD_SCOPE_TERMINAL_ &&
         dwScope != SCARD_SCOPE_SYSTEM_)
         return SCARD_E_INVALID_VALUE_;
@@ -911,6 +911,7 @@ static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserve
 
 static LONG WINAPI tt_SCardReleaseContext(SCARDCONTEXT_ hContext)
 {
+    if (!hContext) return ERROR_INVALID_HANDLE;
     ContextObj *to_delete = nullptr;
     std::vector<CardHandleObj *> dead_cards;
 
@@ -949,6 +950,7 @@ static LONG WINAPI tt_SCardReleaseContext(SCARDCONTEXT_ hContext)
 
 static LONG WINAPI tt_SCardIsValidContext(SCARDCONTEXT_ hContext)
 {
+    if (!hContext) return ERROR_INVALID_HANDLE;
     pthread_mutex_lock(&g_scard_lock);
     bool ok = context_valid_locked(hContext, false);
     pthread_mutex_unlock(&g_scard_lock);

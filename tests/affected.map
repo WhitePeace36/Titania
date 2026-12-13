@@ -694,3 +694,21 @@ src/schannel.cpp          ^wave_852\b
 src/crypto_cng.inc        ^wave_852\b
 src/crypto_cng_props.inc  ^wave_852\b
 src/crypt_msg.cpp         ^wave_852\b
+# Wave 854 (Windows 10.0.26100 oracle parity: D2D1, GDI, User32, WIC, D3DCompiler, MF, WTS, WinMM, ODBC, WinSCard)
+tests/wave_854.c          ^wave_854\b
+src/d2d1_geom.cpp         ^(d2d1|d2d1_geom|wave_854)\b
+src/d2d1_target.cpp       ^(d2d1|wave_854)\b
+src/gdi_blit.cpp          ^(gdi|wave_854)\b
+src/gdi_text.cpp          ^(gdi|gdifont|wave_854)\b
+src/shell_fileop.cpp      ^(dialog|shfileop|wave_854)\b
+src/dialog.cpp            ^(dialog|wave_854)\b
+src/user32_ext.cpp        ^(user32ext|wave_854)\b
+src/scrollbar.cpp         ^(nonclient|wave_854)\b
+src/user32_rawinput.cpp   ^(rawinput|wave_854)\b
+src/wic_codecs.cpp        ^(wic|wave_854)\b
+src/d3dcompiler.cpp       ^(d3dcompiler|wave_854)\b
+src/mfplat.cpp            ^(mfplat|wave_854)\b
+src/session.cpp           ^(wtsapi|wave_854)\b
+src/winmm_wave.cpp        ^(winmm|wave_854)\b
+src/odbc32.cpp            ^(p4_db_459|wave_854)\b
+src/winscard.cpp          ^(msctf_scard|wave_854)\b

@@ -1873,6 +1873,67 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
         tags.push_back({ 296, 3, 1, 2 });   /* inch */
         if (has_cmap) tags.push_back({ 320, 3, cmap_cnt, cmap_off });
         if (has_extra) tags.push_back({ 338, 3, 1, extra });
+        if (f.meta) {
+            std::vector<std::pair<std::u16string, PROPVARIANT>> items;
+            wic_query_writer_items(f.meta, items);
+            auto emit_bytes = [&](uint16_t tid, uint16_t ttype, uint32_t cnt, const BYTE *src, size_t nbytes) {
+                uint32_t val = 0;
+                if (nbytes <= 4) {
+                    for (size_t k = 0; k < nbytes; k++) val |= (uint32_t)src[k] << (8 * k);
+                } else {
+                    if (out.size() & 1) out.push_back(0);
+                    if ((uint64_t)out.size() + (uint64_t)nbytes + 4096ull > 0xffffffffull) return;
+                    val = (uint32_t)out.size();
+                    out.insert(out.end(), src, src + nbytes);
+                }
+                for (auto &ex : tags) if (ex.id == tid) return;
+                tags.push_back({ tid, ttype, cnt, val });
+            };
+            for (auto &it : items) {
+                const std::u16string &n = it.first;
+                /* Match /ifd/{ushort=<id>} (case-insensitive prefix) */
+                auto lc = [](char16_t c) -> char16_t { return (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c; };
+                std::u16string low; low.reserve(n.size());
+                for (char16_t c : n) low += lc(c);
+                const std::u16string pre = u"/ifd/{ushort=";
+                if (low.size() > pre.size() + 1 && low.compare(0, pre.size(), pre) == 0 && low.back() == u'}') {
+                    uint32_t tid = 0; bool ok = true;
+                    for (size_t k = pre.size(); k + 1 < low.size(); k++) {
+                        if (low[k] < u'0' || low[k] > u'9') { ok = false; break; }
+                        tid = tid * 10u + (uint32_t)(low[k] - u'0');
+                        if (tid > 0xFFFFu) { ok = false; break; }
+                    }
+                    if (ok) {
+                        const PROPVARIANT &v = it.second;
+                        if (v.vt == VT_LPSTR && v.pwszVal) {
+                            const char *s = (const char *)v.pwszVal;
+                            size_t sl = strlen(s) + 1;
+                            emit_bytes((uint16_t)tid, 2, (uint32_t)sl, (const BYTE *)s, sl);
+                        } else if (v.vt == VT_UI1) {
+                            BYTE b = (BYTE)v.ulVal;
+                            emit_bytes((uint16_t)tid, 1, 1, &b, 1);
+                        } else if (v.vt == VT_UI2 || v.vt == VT_I2) {
+                            BYTE b[2] = { (BYTE)v.ulVal, (BYTE)(v.ulVal >> 8) };
+                            emit_bytes((uint16_t)tid, v.vt == VT_UI2 ? 3 : 8, 1, b, 2);
+                        } else if (v.vt == VT_UI4 || v.vt == VT_I4) {
+                            uint32_t u = v.ulVal;
+                            BYTE b[4] = { (BYTE)u, (BYTE)(u >> 8), (BYTE)(u >> 16), (BYTE)(u >> 24) };
+                            emit_bytes((uint16_t)tid, v.vt == VT_UI4 ? 4 : 9, 1, b, 4);
+                        } else if (v.vt == VT_UI8 || v.vt == VT_I8) {
+                            uint64_t u = v.uhVal;
+                            BYTE b[8];
+                            for (int k = 0; k < 8; k++) b[k] = (BYTE)(u >> (8 * k));
+                            emit_bytes((uint16_t)tid, v.vt == VT_UI8 ? 5 : 10, 1, b, 8);
+                        } else if (v.vt == VT_BLOB && v.blob.pBlobData && v.blob.cbSize) {
+                            emit_bytes((uint16_t)tid, 7, v.blob.cbSize, v.blob.pBlobData, v.blob.cbSize);
+                        }
+                    }
+                }
+                wic_pv_clear(&it.second);
+            }
+        }
+        std::sort(tags.begin(), tags.end(), [](const Tag &a, const Tag &b) { return a.id < b.id; });
+        if (out.size() & 1) out.push_back(0);
         uint32_t ifd_off = (uint32_t)out.size();
         patch32(prev_next_off, ifd_off);
         put16(out, (uint16_t)tags.size());

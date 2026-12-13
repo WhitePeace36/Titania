@@ -492,9 +492,9 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
 static WINAPI UINT tt_waveOutGetNumDevs(void) { return num_devs(eRender_); }
 static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, UINT size)
 {
+    if (!caps) return MMSYSERR_INVALPARAM;
     { WaveOutUse u((HANDLE)id); if (wave_out *w = u.get()) id = w->dev; }               /* a handle stands for its device */
     if ((UINT)id != WAVE_MAPPER && (UINT)id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;
-    if (!caps) return MMSYSERR_INVALPARAM;
     WAVEOUTCAPSW_ c = {};
     c.wMid = 0xFF; c.wPid = 0xFFFF;                                                    /* MM_UNMAPPED / MM_PID_UNMAPPED */
     c.vDriverVersion = 0x0100;
@@ -1791,12 +1791,12 @@ static WINAPI UINT tt_mixerGetNumDevs(void) { return mixer_count(nullptr); }
 
 static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT size)
 {
+    if (!caps) return MMSYSERR_INVALPARAM;
     UINT nout, n = mixer_count(&nout), m;
     if (id < n) m = (UINT)id;
     else if (mixer *h = mixer_from_handle((HANDLE)id)) m = h->id;   /* a handle stands for its device */
     else return MMSYSERR_BADDEVICEID;
     if (m >= n) return MMSYSERR_NODRIVER;
-    if (!caps) return MMSYSERR_INVALPARAM;
     if (!size) return MMSYSERR_NOERROR;
     MIXERCAPSW_ c = {};
     c.wMid = 0xFF; c.wPid = 0xFFFF;   /* as waveOut/waveIn: MM_UNMAPPED / MM_PID_UNMAPPED */
@@ -1808,7 +1808,7 @@ static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT 
 }
 static WINAPI MMRESULT tt_mixerGetDevCapsA(UINT_PTR id, MIXERCAPSA_ *caps, UINT size)
 {
-    if (!caps) return mixer_from_handle((HANDLE)id) || id < mixer_count(nullptr) ? MMSYSERR_INVALPARAM : MMSYSERR_BADDEVICEID;
+    if (!caps) return MMSYSERR_INVALPARAM;
     MIXERCAPSW_ w;
     if (MMRESULT r = tt_mixerGetDevCapsW(id, &w, sizeof w)) return r;
     MIXERCAPSA_ a = {};

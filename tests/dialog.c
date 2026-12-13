@@ -9,6 +9,15 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
+static volatile DWORD g_dlg_exc = 0;
+static volatile int g_dlg_expect = 0;
+static LONG WINAPI dlg_null_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_dlg_expect) return EXCEPTION_CONTINUE_SEARCH;
+    g_dlg_exc = ep->ExceptionRecord->ExceptionCode;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
 static HINSTANCE inst;
 static int clicked_id, clicked_code, change_count, maxtext_count;
 
@@ -528,8 +537,14 @@ int main(int argc, char **argv)
     SetLastError(0);
     /* an invalid owner: 0, not -1 (Wine user32 dialog.c test_DialogBoxParam: -1 is broken()) */
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), (HWND)(ULONG_PTR)0xdead0, end_in_init, 0) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
-    SetLastError(0);
-    CHECK(DialogBoxIndirectParamW(inst, NULL, top, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
+    {
+        PVOID veh = AddVectoredExceptionHandler(1, dlg_null_veh);
+        g_dlg_exc = 0; g_dlg_expect = 1;
+        DialogBoxIndirectParamW(inst, NULL, top, end_in_init, 0);
+        g_dlg_expect = 0;
+        if (veh) RemoveVectoredExceptionHandler(veh);
+        CHECK(g_dlg_exc == 0xC0000005u);
+    }
     /* review 300 H1: unmapped, invalid-version EX, or truncated templates fail cleanly instead of crashing */
     SetLastError(0);
     CHECK(DialogBoxIndirectParamW(inst, (const DLGTEMPLATE *)(ULONG_PTR)0xdead0000, top, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);

@@ -1092,6 +1092,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     {
         if (!check_open()) return;
         fig().closed = end == D2D1_FIGURE_END_CLOSED;
+        if (fig().closed) segments++;
         in_figure = false;
     }
     HRESULT WINAPI Close() override;

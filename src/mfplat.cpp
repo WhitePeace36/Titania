@@ -946,8 +946,11 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     if (!type || !out) return E_INVALIDARG;
     *out = nullptr;
     GUID major, sub;
-    if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Audio)) return E_INVALIDARG;
-    if (type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return E_INVALIDARG;
+    HRESULT hr = type->GetGUID(MF_MT_MAJOR_TYPE, &major);
+    if (hr < 0) return hr;
+    if (!guid_eq(major, MFMediaType_Audio)) return E_INVALIDARG;
+    hr = type->GetGUID(MF_MT_SUBTYPE, &sub);
+    if (hr < 0) return hr;
     UINT ch = 0, rate = 0, bits = 0, align = 0, bytes = 0, mask = 0, valid = 0;
     type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
     type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);

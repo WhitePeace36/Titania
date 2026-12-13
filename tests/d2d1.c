@@ -200,7 +200,7 @@ static void test_geometry(void)
     hr = ID2D1PathGeometry_GetFigureCount(pg, &n);
     ok(hr == S_OK && n == 1, "figure count %#lx %u", hr, n);
     hr = ID2D1PathGeometry_GetSegmentCount(pg, &n);
-    ok(hr == S_OK && n == 3, "segment count %#lx %u", hr, n);
+    ok(hr == S_OK && n == 4, "segment count %#lx %u", hr, n);
     /* the arc bulges down to y = 60 (clockwise from (40,40) to (0,40), radius 20) */
     hr = ID2D1Geometry_GetBounds((ID2D1Geometry *)pg, NULL, &b);
     ok(hr == S_OK && fabsf(b.bottom - 60) < 0.1f && b.right == 40, "arc bounds %f %f %f %f", b.left, b.top, b.right, b.bottom);

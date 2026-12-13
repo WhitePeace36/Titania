@@ -836,9 +836,11 @@ static WINAPI HWND tt_CreateDialogParamW(HINSTANCE inst, LPCWSTR name, HWND owne
 static WINAPI HWND tt_CreateDialogParamA(HINSTANCE inst, LPCSTR name, HWND owner, DLGPROC proc, LPARAM param)
 { size_t sz = 0; const void *t = find_template(inst, (LPCWSTR)name, true, &sz); return t ? create(inst, t, sz, owner, proc, param, false, true) : nullptr; }
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static WINAPI INT_PTR tt_DialogBoxIndirectParamW(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
 {
     if (owner && !is_window(owner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!tpl) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return -1; }
     bool ended = false; INT_PTR res = -1;
     HWND h = create(inst, tpl, SIZE_MAX, owner, proc, param, true, false, &ended, &res);
     return h ? modal_loop(h, owner) : (ended ? res : -1);
@@ -846,6 +848,7 @@ static WINAPI INT_PTR tt_DialogBoxIndirectParamW(HINSTANCE inst, const void *tpl
 static WINAPI INT_PTR tt_DialogBoxIndirectParamA(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
 {
     if (owner && !is_window(owner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!tpl) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return -1; }
     bool ended = false; INT_PTR res = -1;
     HWND h = create(inst, tpl, SIZE_MAX, owner, proc, param, true, true, &ended, &res);
     return h ? modal_loop(h, owner) : (ended ? res : -1);

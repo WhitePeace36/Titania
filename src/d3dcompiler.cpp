@@ -675,12 +675,15 @@ template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char
 {
     if (shader) *shader = nullptr;
     if (errors) *errors = nullptr;
-    if (!target || !shader) return E_INVALIDARG_;
+    if (!target) return E_INVALIDARG_;
     if (!data) return E_FAIL_;
     if (!load()) return no_compiler(errors);
     std_include si;
     if (inc == STANDARD_INCLUDE) { si.base = dir_of(widen(file)); inc = &si; }
-    HRESULT hr = vk.compile2(data, size, file, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, shader, errors, V);
+    ID3DBlob_ *discard = nullptr;
+    ID3DBlob_ **out_shader = shader ? shader : &discard;
+    HRESULT hr = vk.compile2(data, size, file, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, out_shader, errors, V);
+    if (discard) discard->Release();
     if (hr == E_NOTIMPL) hr = D3DERR_INVALIDCALL_;
     if (hr >= 0 && shader && *shader) fix_dxbc_sig_masks(*shader);
     return hr;

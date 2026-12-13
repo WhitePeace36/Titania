@@ -403,7 +403,9 @@ static WINAPI int tt_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL 
 }
 static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
 {
-    if (!si || (si->cbSize != sizeof *si && si->cbSize != sizeof *si - 4)) return FALSE;
+    if (!si) return FALSE;
+    UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
+    if (h == GetDesktopWindow_()) return FALSE;
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;

@@ -1477,6 +1477,13 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
         tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
         return FALSE;
     }
+    auto num = [&](DWORD v, DWORD sz) -> BOOL {
+        *out = (WCHAR *)wts_alloc(8);
+        if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        memcpy(*out, &v, sz); *bytes = sz; return TRUE;
+    };
+    /* WTSSessionId echoes an explicit session ID without querying the terminal server (Windows 10.0.26100) */
+    if (cls == 4) return num(session == 0xFFFFFFFFu ? (tt_session0 ? 0u : 1u) : session, 4);
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     bool is_sess0 = (session == 0) || (session == 0xFFFFFFFFu && tt_session0);
     auto str = [&](const std::string &s) -> BOOL {
@@ -1484,11 +1491,6 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
         *out = (WCHAR *)wts_alloc(n);
         if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(*out, w.c_str(), n); *bytes = (DWORD)n; return TRUE;
-    };
-    auto num = [&](DWORD v, DWORD sz) -> BOOL {
-        *out = (WCHAR *)wts_alloc(8);
-        if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        memcpy(*out, &v, sz); *bytes = sz; return TRUE;
     };
     switch (cls) {
     case 0: return str("");                                         /* WTSInitialProgram */
@@ -1535,7 +1537,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
         tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
         return FALSE;
     }
-    if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
+    if (cls != 4 && !wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     if (cls == 24 /* WTSSessionInfo */) {
         bool is_sess0 = (session == 0) || (session == 0xFFFFFFFFu && tt_session0);
         WTSINFOA_ *info = (WTSINFOA_ *)wts_alloc(sizeof(WTSINFOA_));

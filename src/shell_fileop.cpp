@@ -74,11 +74,21 @@ static WINAPI UINT tt_GetDlgItemInt(HWND dlg, int id, BOOL *ok, BOOL sign)
     WCHAR b[64];
     if (ok) *ok = FALSE;
     if (!tt_GetDlgItemTextW(dlg, id, b, 64)) return 0;
-    char a[64]; int i = 0; for (; b[i] && i < 63; i++) a[i] = (char)b[i]; a[i] = 0;
-    char *e; long long v = sign ? strtoll(a, &e, 10) : (long long)strtoull(a, &e, 10);
-    if (e == a || *e) return 0;
+    const WCHAR *p = b;
+    while (*p == ' ' || *p == '\t') p++;
+    bool neg = false;
+    if (sign && *p == '-') { neg = true; p++; }
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t acc = 0;
+    const uint64_t lim = sign ? (neg ? 0x80000000ull : 0x7FFFFFFFull) : 0xFFFFFFFFull;
+    while (*p >= '0' && *p <= '9') {
+        acc = acc * 10 + (uint64_t)(*p - '0');
+        if (acc > lim) return 0;
+        p++;
+    }
+    if (*p) return 0;
     if (ok) *ok = TRUE;
-    return (UINT)v;
+    return sign && neg ? (UINT)(-(int64_t)acc) : (UINT)acc;
 }
 static WINAPI BOOL tt_SetDlgItemInt(HWND dlg, int id, UINT v, BOOL sign)
 {

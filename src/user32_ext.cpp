@@ -287,6 +287,7 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!(w->exstyle & WS_EX_LAYERED_) || w->lw_state == 1 || (flags & ~(DWORD)(ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_ | ULW_EX_NORESIZE_)) ||
         ((flags & ULW_EX_NORESIZE_) && !indirect)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((flags & ULW_ALPHA_) && !bf) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
     int cur_w = (int)(w->rect.right - w->rect.left), cur_h = (int)(w->rect.bottom - w->rect.top);
     if ((flags & ULW_EX_NORESIZE_) && sz && (sz->cx != cur_w || sz->cy != cur_h)) { tt_set_last_error(1462 /* ERROR_INCORRECT_SIZE */); return FALSE; }
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);

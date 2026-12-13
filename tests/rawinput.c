@@ -82,7 +82,10 @@ static void test_register(void)
             VirtualFree(noacc, 0, MEM_RELEASE);
         }
     }
-    CHECK(RegisterRawInputDevices(NULL, 0, sizeof d[0]));       /* nothing to do */
+    SetLastError(0);
+    CHECK(!RegisterRawInputDevices(NULL, 0, sizeof d[0]) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!RegisterRawInputDevices(d, 0, sizeof d[0]) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(RegisterRawInputDevices(d, 2, sizeof d[0]));
 
     /* GetRegisteredRawInputDevices: sorted by usage (joystick before gamepad), size errors (bug: a stub that said 0) */
