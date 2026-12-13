@@ -85,7 +85,7 @@ static pthread_mutex_t dw_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t dw_drain_lock = PTHREAD_MUTEX_INITIALIZER; /* lock order: dw_drain_lock -> dw_lock */
 static std::map<uint64_t, tt_dirwatch *> live;
 static uint32_t live_count = 0;
-static std::map<HANDLE, tt_dirwatch *> notify_handles;   /* FindFirstChangeNotification handles */
+static std::map<tt_object *, tt_dirwatch *> notify_handles;   /* FindFirstChangeNotification event objects */
 static uint64_t next_id = 1;
 static int ep = -1;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -554,7 +554,8 @@ static std::string dir_path(tt_object *o)
     snprintf(link, sizeof link, "/proc/self/fd/%d", o->u.file.fd);
     ssize_t n = readlink(link, p, sizeof p - 1);
     if (n > 0) { p[n] = 0; return p; }
-    return o->u.file.path ? o->u.file.path : "";
+    tt::Malloc<char> fp(tt_file_path_dup(o));
+    return fp ? std::string(fp.get()) : "";
 }
 
 static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL subtree, DWORD filter, DWORD *ret,
@@ -743,7 +744,7 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     pthread_mutex_lock(&dw_lock);
     watch_register_locked(w);
     HANDLE h = tt_handle_alloc(ev);
-    if (h) notify_handles[h] = w; else watch_free_locked(w, &comps, &ev_rel);
+    if (h) notify_handles[ev] = w; else watch_free_locked(w, &comps, &ev_rel);
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev_rel) tt_object_release(ev_rel);
@@ -758,8 +759,10 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationA(const char *path, BOOL subt
 }
 static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)
 {
+    tt::Ref ev = tt::handle(h, TT_OBJ_EVENT);
+    if (!ev) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     pthread_mutex_lock(&dw_lock);
-    auto it = notify_handles.find(tt_handle_untag(h));   /* (bug: a tagged handle, h|1, was ERROR_INVALID_HANDLE) */
+    auto it = notify_handles.find(ev.get());
     if (it == notify_handles.end()) { pthread_mutex_unlock(&dw_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_dirwatch *w = it->second;
     if (w->again) w->again = false;   /* changed again since the last wait: stays signaled */
@@ -772,19 +775,12 @@ static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)
 }
 static WINAPI BOOL tt_FindCloseChangeNotification(HANDLE h)
 {
-    tt::Ref ev_ref;
-    HANDLE uh = tt_handle_untag(h);
+    tt::Ref ev_ref = tt::handle(h, TT_OBJ_EVENT);
+    if (!ev_ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     pthread_mutex_lock(&dw_lock);
-    auto it = notify_handles.find(uh);
-    if (it == notify_handles.end() || !it->second || !it->second->event) {
-        pthread_mutex_unlock(&dw_lock);
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    tt_object *ev_obj = it->second->event;
-    __atomic_add_fetch(&ev_obj->refs, 1, __ATOMIC_ACQ_REL);
-    ev_ref = tt::Ref(ev_obj);
+    bool is_notify = notify_handles.find(ev_ref.get()) != notify_handles.end();
     pthread_mutex_unlock(&dw_lock);
+    if (!is_notify) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
 
     if (!tt_handle_close_if(h, ev_ref.get())) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -794,10 +790,12 @@ static WINAPI BOOL tt_FindCloseChangeNotification(HANDLE h)
     std::vector<dw_completion> comps;
     tt_object *ev = nullptr;
     pthread_mutex_lock(&dw_lock);
-    auto it2 = notify_handles.find(uh);
-    if (it2 != notify_handles.end() && it2->second && it2->second->event == ev_ref.get()) {
-        watch_free_locked(it2->second, &comps, &ev);
-        notify_handles.erase(it2);
+    if (__atomic_load_n(&ev_ref->handles, __ATOMIC_ACQUIRE) == 0) {
+        auto it = notify_handles.find(ev_ref.get());
+        if (it != notify_handles.end()) {
+            watch_free_locked(it->second, &comps, &ev);
+            notify_handles.erase(it);
+        }
     }
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);

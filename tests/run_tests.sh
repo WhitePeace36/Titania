@@ -2018,6 +2018,7 @@ run "wave_844 (Wave 844 Wine rpcrt4/cfgmgr32/setupapi conformance: NDR full poin
 run "wave_845 (Wave 845: rev-824/830/832/836 follow-ups + reg/regedit/uxtheme Wine conformance burn-down)" "WAVE_845 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_845.exe
 run "wave_841 (Wave 841: ws2_32 and iphlpapi Wine conformance pass: unified WSAGetLastError, socket options/bind/SO_EXCLUSIVEADDRUSE, shutdown/getpeername/TCP RST persistence, AcceptEx/WSAIoctl/WSARecv/select/WSAPoll, iphlpapi NDIS names/routes/owner module/ICMP/notifications)" "WAVE_841 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_841.exe
 run "wave_842 (Wave 842: MSI Wine conformance pass: SQL PK/temp/HOLD/FREE/CR/string-cmp/_Streams/ASSIGN/join-modify/_TransformView/merge, two-pass MsiFormatRecord/MsiProcessMessage, MsiSourceList parity, CostInitialize vs CostFinalize, MsiEnumComponentCosts/MsiGetFeatureCost, MsiPublishAssemblies, MoveFiles, PID_TEMPLATE)" "WAVE_842 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_842.exe
+run "wave_848 (Wave 848: Domain C concurrency fixes: crypt32 collection add_target/RESYNC, CryptMsgUpdate reset vs Dup/Close, DataAdviseHolder/OleAdviseHolder locking, dirwatch handle-slot churn, oleclip owner_window, file_reparse rebind vs share/path readers)" "WAVE_848 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_848.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

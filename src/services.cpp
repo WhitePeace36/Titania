@@ -397,7 +397,8 @@ std::string args_path(const std::string &n) { return dir() + "/" + lower(n) + ".
 std::string sd_path(const std::string &n) { return dir() + "/" + lower(n) + ".sd"; }
 void write_atomic(const std::string &path, const std::string &data)
 {
-    std::string tmp = path + ".tmp" + std::to_string(getpid());
+    static uint64_t seq;
+    std::string tmp = path + ".tmp" + std::to_string(getpid()) + "-" + std::to_string(__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     FILE *f = fopen(tmp.c_str(), "w");
     if (!f) return;
     fwrite(data.data(), 1, data.size(), f);

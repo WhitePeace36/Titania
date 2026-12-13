@@ -666,3 +666,13 @@ src/http.cpp              ^wave_846\b
 src/mf_attr.h             ^wave_846\b
 src/mfsession.cpp         ^wave_846\b
 src/vulkan.cpp            ^vk_rswap_timing_504\b|^wave_846\b
+# Wave 848: Domain C concurrency & race-condition fixes
+tests/wave_848.c          ^wave_848\b
+src/crypt32.cpp           ^wave_848\b
+src/crypt_cmsg_encode.cpp ^wave_848\b
+src/file_reparse.cpp      ^wave_848\b
+src/share.cpp             ^wave_848\b
+src/ole32_ole.cpp         ^wave_848\b
+src/oleclip.cpp           ^wave_848\b
+src/dirwatch.cpp          ^wave_848\b
+src/builtin_programs.cpp  ^wave_848\b

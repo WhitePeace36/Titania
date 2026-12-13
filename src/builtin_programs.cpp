@@ -369,6 +369,11 @@ bool place_new(const char *tmp, const char *path);
 /* write want to path unless it is there already or a real file (installed by something else) has that name. As
  * write_image (review 578 F5): regular files only and nothing through a symbolic link (Z: is the host's root), a
  * temporary file of our own making, no rename over a file that is not a stub of ours. */
+void temp_path(char *out, size_t n, const char *path)
+{
+    static uint64_t seq;
+    snprintf(out, n, "%s.tt-%d-%llu", path, (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+}
 bool write_file(const char *path, const std::vector<uint8_t> &want, const char *file, bool dll)
 {
     bool ours = false;   /* a file of that name to replace: one of ours */
@@ -386,7 +391,7 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
         ours = true;
     }
     char tmp[4200];
-    snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
+    temp_path(tmp, sizeof tmp, path);
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
     if (fd < 0) return false;
@@ -426,7 +431,7 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
     struct stat st;
     if (!lstat(path, &st)) return true;
     char tmp[4200];
-    snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
+    temp_path(tmp, sizeof tmp, path);
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
@@ -527,7 +532,7 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         ours = true;
     }
     char tmp[4200];
-    snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
+    temp_path(tmp, sizeof tmp, path);
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
@@ -633,7 +638,7 @@ void tt_builtin_programs_install(const char *prefix)
     snprintf(p, sizeof p, "%s/stdole2.tlb", sys32);
     all &= write_missing(p, tt_stdole2_w32, (size_t)(tt_stdole2_w32_end - tt_stdole2_w32));
     if (!key[0] || !all) return;   /* a stub that could not be written: tried again at the next start */
-    snprintf(p, sizeof p, "%s.tt-%d", stamp, (int)getpid());
+    temp_path(p, sizeof p, stamp);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
     bool ok = write(fd, key, strlen(key)) == (ssize_t)strlen(key);
@@ -688,7 +693,7 @@ void tt_builtin_images_install(const char *prefix)
         all &= tt_builtin_image_file(d, img) && write_image(p, img);
     }
     if (!key[0] || !all) return;
-    snprintf(p, sizeof p, "%s.tt-%d", stamp, (int)getpid());
+    temp_path(p, sizeof p, stamp);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
     bool ok = write(fd, key, strlen(key)) == (ssize_t)strlen(key);

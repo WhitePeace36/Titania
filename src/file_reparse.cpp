@@ -37,20 +37,24 @@ void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 std::u16string u16(const char *s) { WCHAR *w = tt_u2w(s, -1); std::u16string r((const char16_t *)w); free(w); return r; }
 
 /* the handle now names what is at path: an O_PATH link, or (open_flags) the new directory or file */
+pthread_mutex_t rebind_lock = PTHREAD_MUTEX_INITIALIZER;
 NTSTATUS rebind(tt_object *o, const std::string &path, int nfd, bool link, bool dir)
 {
     if (nfd < 0) return errno_status(errno);
-    bool doc = o->u.file.delete_on_close, pd = o->u.file.posix_delete;
-    o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the share state of the replaced name goes, no delete */
-    tt_share_close(o);
-    int r = dup3(nfd, o->u.file.fd, O_CLOEXEC);
-    close(nfd);
-    if (r < 0) return errno_status(errno);
-    o->u.file.delete_on_close = doc; o->u.file.posix_delete = pd;
-    o->u.file.link = link ? TT_FILE_LINK : 0;
-    o->u.file.is_dir = dir;
-    free(o->u.file.path); o->u.file.path = strdup(path.c_str());
-    if (!link) tt_share_open(o, o->u.file.access, 7, false);   /* a new file: no other open of it */
+    {
+        tt::ScopedLock l(rebind_lock);
+        bool doc = o->u.file.delete_on_close, pd = o->u.file.posix_delete;
+        o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the share state of the replaced name goes, no delete */
+        tt_share_close(o);
+        int r = dup3(nfd, o->u.file.fd, O_CLOEXEC);
+        close(nfd);
+        if (r < 0) return errno_status(errno);
+        o->u.file.delete_on_close = doc; o->u.file.posix_delete = pd;
+        o->u.file.link = link ? TT_FILE_LINK : 0;
+        o->u.file.is_dir = dir;
+        tt_file_path_set(o, strdup(path.c_str()));
+        if (!link) tt_share_open(o, o->u.file.access, 7, false);   /* a new file: no other open of it */
+    }
     tt_shortcuts_changed_unix(path.c_str());
     return ST_OK;
 }
@@ -218,6 +222,9 @@ bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void 
     else if (code == FSCTL_GET) *st = get_reparse(o, out, outl, ret);
     else if (code == FSCTL_SET) *st = set_reparse(o, in, inl);
     else *st = delete_reparse(o, in, inl);
-    if (*st) TT_TRACE("reparse FSCTL %#x on %s: status %#x\n", (unsigned)code, o->type == TT_OBJ_FILE && o->u.file.path ? o->u.file.path : "?", (unsigned)*st);
+    if (*st) {
+        tt::Malloc<char> fp(o->type == TT_OBJ_FILE ? tt_file_path_dup(o) : nullptr);
+        TT_TRACE("reparse FSCTL %#x on %s: status %#x\n", (unsigned)code, fp ? fp.get() : "?", (unsigned)*st);
+    }
     return true;
 }

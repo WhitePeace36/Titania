@@ -457,7 +457,7 @@ std::string current_unix_path(tt_object *o)
     ssize_t n = readlink(p, target, sizeof target - 1);
     std::string unix_path;
     if (n > 0 && target[0] == '/') { target[n] = 0; unix_path = target; }
-    else if (o->u.file.path) unix_path = o->u.file.path;
+    else { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) unix_path = fp.get(); }
     const char del[] = " (deleted)";   /* the kernel's mark for an unlinked file; a real name may end so too (bug) */
     struct stat st;
     if (unix_path.size() > sizeof del - 1 && !unix_path.compare(unix_path.size() - (sizeof del - 1), sizeof del - 1, del) &&
@@ -548,7 +548,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
     tt_object *n = tt_object_new(TT_OBJ_FILE);
     n->u.file.fd = fd;
-    n->u.file.path = o->u.file.path ? strdup(o->u.file.path) : nullptr;
+    n->u.file.path = tt_file_path_dup(o.get());
     n->u.file.access = rights;
     n->u.file.link = o->u.file.link;   /* a delete through the new handle removes the link too, never its target */
     if (DWORD e = tt_share_open(n, rights, share, del)) { tt_object_release(n); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }

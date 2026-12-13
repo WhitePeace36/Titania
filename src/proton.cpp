@@ -471,14 +471,16 @@ static void nvngx_link(const std::string &sys, const std::string &drv)
             else now += std::string(cur) + "\n";
             continue;
         }
-        char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", link.c_str(), (int)getpid());
+        static uint64_t link_seq;
+        char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", link.c_str(), (int)getpid(), (unsigned long long)__atomic_add_fetch(&link_seq, 1, __ATOMIC_RELAXED));
         unlink(tmp);
         if (symlink(want.c_str(), tmp) || rename(tmp, link.c_str())) { int e = errno; unlink(tmp); tt_log("nvngx: cannot update %s: %s\n", link.c_str(), strerror(e)); now += std::string(cur) + "\n"; }
         else now += want + "\n";
     }
     if (now == had) return;
     if (now.empty()) { unlink(rec.c_str()); return; }
-    char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", rec.c_str(), (int)getpid());
+    static uint64_t rec_seq;
+    char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", rec.c_str(), (int)getpid(), (unsigned long long)__atomic_add_fetch(&rec_seq, 1, __ATOMIC_RELAXED));
     if (FILE *f = fopen(tmp, "we")) {
         bool ok = fputs(now.c_str(), f) >= 0;
         if (fclose(f) || !ok || rename(tmp, rec.c_str())) unlink(tmp);

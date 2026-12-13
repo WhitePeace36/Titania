@@ -519,6 +519,31 @@ void decode_finish(msg_t *m)
 {
     if (m->type == M_SIGNED || m->type == M_HASHED) content_end(m);
 }
+/* Reset mutable decoder fields after a failed final update without touching magic, refs, or open options. */
+void reset_decoder_state(msg_t *m)
+{
+    m->type = m->open_type; m->st = S_INIT;
+    m->inner.clear(); m->content.clear(); m->header_out = false;
+    m->hash_alg = {};
+    if (m->hash.c) { EVP_MD_CTX_free(m->hash.c); m->hash.c = nullptr; }
+    m->hash.md = nullptr; m->hash.value.clear(); m->hash.done = false;
+    m->digest.clear(); m->version = 0;
+    for (auto &s : m->signers) delete s.h;
+    m->signers.clear(); m->certs.clear(); m->crls.clear(); m->attr_certs.clear(); m->digest_algs.clear();
+    for (auto &d : m->digests) delete d.second;
+    m->digests.clear();
+    m->encap.clear(); m->modified = false; m->content_tlv = false;
+    m->ce_alg = {}; m->recipients.clear(); m->unprotected.clear(); m->cc = {};
+    OPENSSL_cleanse(m->ce_key.data(), m->ce_key.size()); m->ce_key.clear(); m->ce_iv.clear();
+    if (m->cx) { EVP_CIPHER_CTX_free(m->cx); m->cx = nullptr; }
+    m->encrypted.clear();
+    OPENSSL_cleanse(m->pending_key.data(), m->pending_key.size()); m->pending_key.clear();
+    m->decrypted = m->have_ce = m->have_recipients = false; m->recipient_index = 0;
+    m->inner_hdr.clear(); m->inner_hdr_done = true;
+    m->raw.clear(); m->in.clear(); m->pos = 0;
+    m->abs = m->encap_start = 0; m->had_ci = false;
+    m->stack.clear(); m->started = m->done = m->content_seen = m->content_ended = m->has_content = false;
+}
 bool decode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
 {
     if (n && !d) return fail(E_INVALIDARG_);
@@ -547,11 +572,7 @@ bool decode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
     if (!walk(m, true)) {
         /* a failed final update leaves the message as it was opened (a later one may succeed) */
         DWORD e = tt_get_last_error();
-        LONG refs = m->refs; DWORD flags = m->flags, type = m->open_type; bool streamed = m->streamed; STREAM_INFO_ si = m->si;
-        ULONG_PTR rp = m->release_prov; std::vector<ULONG_PTR> rps; rps.swap(m->release_provs);
-        m->~msg_t();
-        new (m) msg_t;
-        m->refs = refs; m->flags = flags; m->type = m->open_type = type; m->streamed = streamed; m->si = si; m->release_prov = rp; m->release_provs.swap(rps);
+        reset_decoder_state(m);
         tt_set_last_error(e);
         return FALSE;
     }

@@ -588,8 +588,17 @@ public:
     }
 };
 constexpr DWORD ADVF_NODATA = 1, ADVF_PRIMEFIRST = 2, ADVF_ONLYONCE = 4;
+/* Refcounted sink wrapper so advise holders never invoke guest COM AddRef/Release/callbacks under lock_. */
+struct SinkBox {
+    STATDATA_ sd;
+    LONG refs;
+    explicit SinkBox(const STATDATA_ &s) : sd(s), refs(1) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void unpin() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) { sd.pAdvSink->Release(); delete this; } }
+};
 class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolder_> {
-    std::vector<STATDATA_> s_; DWORD next_ = 1;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<SinkBox *> s_; DWORD next_ = 1;
     static void notify(IDataObject_ *data, const STATDATA_ &sd)
     {
         FORMATETC_ f = sd.formatetc;
@@ -601,73 +610,140 @@ class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolde
         } else sd.pAdvSink->OnDataChange(&f, &m);
     }
 public:
-    ~DataAdviseHolder() { for (auto &s : s_) s.pAdvSink->Release(); }
+    ~DataAdviseHolder() { for (auto *b : s_) b->unpin(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataAdviseHolder_ }); }
     HRESULT WINAPI Advise(IDataObject_ *data, FORMATETC_ *f, DWORD advf, IAdviseSink_ *sink, DWORD *conn) override
     {
         if (conn) *conn = 0;
         if (!f || !sink) return E_INVALIDARG_;
-        STATDATA_ sd = { *f, advf, sink, next_++ };
+        STATDATA_ sd = { *f, advf, sink, 0 };
         sd.formatetc.ptd = nullptr;
         sink->AddRef();
-        s_.push_back(sd);
-        if (conn) *conn = sd.dwConnection;
-        if ((advf & ADVF_PRIMEFIRST) && data) {
-            notify(data, sd);
-            if (advf & ADVF_ONLYONCE) { Unadvise(sd.dwConnection); }
+        SinkBox *b = new (std::nothrow) SinkBox(sd);
+        if (!b) { sink->Release(); return E_OUTOFMEMORY_; }
+        bool prime = (advf & ADVF_PRIMEFIRST) && data;
+        if (prime) b->pin();
+        DWORD id;
+        {
+            tt::ScopedLock l(lock_);
+            id = b->sd.dwConnection = next_++;
+            s_.push_back(b);
+        }
+        if (conn) *conn = id;
+        if (prime) {
+            notify(data, b->sd);
+            b->unpin();
+            if (advf & ADVF_ONLYONCE) Unadvise(id);
         }
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD conn) override
     {
-        for (size_t i = 0; i < s_.size(); i++) if (s_[i].dwConnection == conn) { IAdviseSink_ *k = s_[i].pAdvSink; s_.erase(s_.begin() + (long)i); k->Release(); return S_OK; }
-        return OLE_E_NOCONNECTION;
+        SinkBox *b = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < s_.size(); i++)
+                if (s_[i]->sd.dwConnection == conn) { b = s_[i]; s_.erase(s_.begin() + (long)i); break; }
+        }
+        if (!b) return OLE_E_NOCONNECTION;
+        b->unpin();
+        return S_OK;
     }
     HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override
     {
         if (!out) return E_INVALIDARG_;
-        *out = new (std::nothrow) StatEnum(s_);
+        *out = nullptr;
+        std::vector<SinkBox *> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap = s_;
+            for (auto *b : snap) b->pin();
+        }
+        std::vector<STATDATA_> v;
+        v.reserve(snap.size());
+        for (auto *b : snap) v.push_back(b->sd);
+        *out = new (std::nothrow) StatEnum(std::move(v));
+        for (auto *b : snap) b->unpin();
         return *out ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI SendOnDataChange(IDataObject_ *data, DWORD reserved, DWORD advf) override
     {
         (void)reserved; (void)advf;
-        std::vector<STATDATA_> now = s_;
-        for (auto &s : now) s.pAdvSink->AddRef();
-        for (auto &s : now) {
-            notify(data, s);
-            if (s.advf & ADVF_ONLYONCE) Unadvise(s.dwConnection);
+        std::vector<SinkBox *> now;
+        {
+            tt::ScopedLock l(lock_);
+            now = s_;
+            for (auto *b : now) b->pin();
         }
-        for (auto &s : now) s.pAdvSink->Release();
+        for (auto *b : now) {
+            notify(data, b->sd);
+            if (b->sd.advf & ADVF_ONLYONCE) Unadvise(b->sd.dwConnection);
+        }
+        for (auto *b : now) b->unpin();
         return S_OK;
     }
 };
 class OleAdviseHolder final : public tt::Com<OleAdviseHolder, IOleAdviseHolder_> {
-    std::vector<STATDATA_> s_; DWORD next_ = 1;
-    template <class F> void each(F f) { std::vector<IAdviseSink_ *> v; for (auto &s : s_) { s.pAdvSink->AddRef(); v.push_back(s.pAdvSink); } for (auto *k : v) { f(k); k->Release(); } }
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<SinkBox *> s_; DWORD next_ = 1;
+    template <class F> void each(F f)
+    {
+        std::vector<SinkBox *> v;
+        {
+            tt::ScopedLock l(lock_);
+            v = s_;
+            for (auto *b : v) b->pin();
+        }
+        for (auto *b : v) { f(b->sd.pAdvSink); b->unpin(); }
+    }
 public:
-    ~OleAdviseHolder() { for (auto &s : s_) s.pAdvSink->Release(); }
+    ~OleAdviseHolder() { for (auto *b : s_) b->unpin(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOleAdviseHolder_ }); }
     HRESULT WINAPI Advise(IAdviseSink_ *sink, DWORD *conn) override
     {
         if (!conn) return E_INVALIDARG_;
         *conn = 0;
         if (!sink) return E_INVALIDARG_;
+        STATDATA_ sd = { { 0, nullptr, 1, -1, 0 }, 0, sink, 0 };
         sink->AddRef();
-        STATDATA_ sd = { { 0, nullptr, 1, -1, 0 }, 0, sink, next_++ };
-        s_.push_back(sd);
-        *conn = sd.dwConnection;
+        SinkBox *b = new (std::nothrow) SinkBox(sd);
+        if (!b) { sink->Release(); return E_OUTOFMEMORY_; }
+        DWORD id;
+        {
+            tt::ScopedLock l(lock_);
+            id = b->sd.dwConnection = next_++;
+            s_.push_back(b);
+        }
+        *conn = id;
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD conn) override
     {
-        for (size_t i = 0; i < s_.size(); i++) if (s_[i].dwConnection == conn) { IAdviseSink_ *k = s_[i].pAdvSink; s_.erase(s_.begin() + (long)i); k->Release(); return S_OK; }
-        return OLE_E_NOCONNECTION;
+        SinkBox *b = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < s_.size(); i++)
+                if (s_[i]->sd.dwConnection == conn) { b = s_[i]; s_.erase(s_.begin() + (long)i); break; }
+        }
+        if (!b) return OLE_E_NOCONNECTION;
+        b->unpin();
+        return S_OK;
     }
     HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override
     {
         if (!out) return E_INVALIDARG_;
-        *out = new (std::nothrow) StatEnum(s_);
+        *out = nullptr;
+        std::vector<SinkBox *> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap = s_;
+            for (auto *b : snap) b->pin();
+        }
+        std::vector<STATDATA_> v;
+        v.reserve(snap.size());
+        for (auto *b : snap) v.push_back(b->sd);
+        *out = new (std::nothrow) StatEnum(std::move(v));
+        for (auto *b : snap) b->unpin();
         return *out ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI SendOnRename(void *mk) override { if (!mk) return E_INVALIDARG_; each([&](IAdviseSink_ *k) { k->OnRename(mk); }); return S_OK; }

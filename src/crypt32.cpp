@@ -330,14 +330,22 @@ void persist_change(store *s, context *c, bool removed)
         if (s->tls_trust) tls_trust_changed();
     } else if (s->kind == SK_FILE) { s->dirty = true; trust_changed(); }
 }
-/* the store a collection adds to: its first sibling that allows adding */
+/* the store a collection adds to: its first sibling that allows adding (returns a referenced store) */
 store *add_target(store *s)
 {
-    if (s->kind != SK_COLLECTION) return s;
-    std::vector<sibling> sibs;
-    { tt::ScopedLock l(s->lock); sibs = s->sibs; }
-    for (auto &sb : sibs) if (sb.flags & 1 /* CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG */) return add_target(sb.s);
-    return nullptr;
+    if (s->kind != SK_COLLECTION) { store_addref(s); return s; }
+    std::vector<store *> cand;
+    {
+        tt::ScopedLock l(s->lock);
+        for (auto &sb : s->sibs)
+            if (sb.flags & 1 /* CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG */) { store_addref(sb.s); cand.push_back(sb.s); }
+    }
+    store *found = nullptr;
+    for (store *sub : cand) {
+        if (!found) found = add_target(sub);
+        store_release(sub);
+    }
+    return found;
 }
 constexpr DWORD ADD_NEW = 1, ADD_USE_EXISTING = 2, ADD_REPLACE = 3, ADD_ALWAYS = 4, ADD_REPLACE_INHERIT = 5, ADD_NEWER = 6, ADD_NEWER_INHERIT = 7;
 /* add data (with these properties) to s under the disposition; *out gets the stored context (referenced) */
@@ -347,6 +355,7 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
     if (disp < ADD_NEW || disp > ADD_NEWER_INHERIT) return fail(E_INVALIDARG_);
     store *s = add_target(s0);
     if (!s) return fail(E_ACCESSDENIED_);
+    struct StoreRef { store *s; ~StoreRef() { store_release(s); } } sref{s};
     if (s->readonly && !loading) return fail(E_ACCESSDENIED_);
     context probe; probe.d = d; probe.magic = 0;
     context *existing = nullptr;
@@ -390,11 +399,12 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
         }
         c->in_store = true; c->seq = s->next_seq++;
         s->items.push_back(c);
+        ctx_addref(c);   /* pin before unlocking so concurrent delete/RESYNC cannot free c during persist_change */
     }
     if (!loading && existing && disp != ADD_ALWAYS) persist_change(s, existing, true);
     if (existing) ctx_release(existing);
     if (!loading) persist_change(s, c, false);
-    if (out) *out = ctx_addref(c);
+    if (out) *out = c; else ctx_release(c);
     return TRUE;
 }
 /* remove one context from its store; the caller still holds its reference */
@@ -1051,7 +1061,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
         if (s->kind == SK_REG) {
             std::vector<context *> old;
             { tt::ScopedLock l(s->lock); old.swap(s->items); }
-            for (context *c : old) { bool f; { tt::ScopedLock l(s->lock); c->in_store = false; f = !c->ext; } if (f) ctx_free(c); }
+            for (context *c : old) { bool f; { tt::ScopedLock l(s->lock); c->in_store = false; f = !__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE); } if (f) ctx_free(c); }
             reg_load(s);
             trust_changed();
             if (s->tls_trust) tls_trust_changed();

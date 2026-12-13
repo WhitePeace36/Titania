@@ -151,8 +151,9 @@ int open_dir(int root, const std::vector<std::string> &c, size_t n, bool create,
 bool write_missing_at(int dfd, const std::string &name, const char *data, size_t len)
 {
     if (!find_ci(dfd, name, false).empty()) return true;
+    static uint64_t seq;
     char tmp[64];
-    snprintf(tmp, sizeof tmp, ".tt-skel-%d.tmp", (int)getpid());
+    snprintf(tmp, sizeof tmp, ".tt-skel-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     unlinkat(dfd, tmp, 0);   /* ours, left by a process of this pid that died */
     int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return lasting_error(errno);
@@ -251,7 +252,8 @@ void tt_skeleton_prefix_init(const char *prefix)
     }
     close(root);
     if (failed) return;   /* tried again at the next start (not for lasting_error: those stay missing) */
-    std::string tmp = sp + ".tt-" + std::to_string((int)getpid());
+    static uint64_t stamp_seq;
+    std::string tmp = sp + ".tt-" + std::to_string((int)getpid()) + "-" + std::to_string(__atomic_add_fetch(&stamp_seq, 1, __ATOMIC_RELAXED));
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return;
     bool ok = write(fd, stamp.data(), stamp.size()) == (ssize_t)stamp.size();

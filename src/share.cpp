@@ -232,11 +232,11 @@ bool tt_fd_path(int fd, std::string *out)
 static bool link_name(tt_object *o, std::string *out)
 {
     struct stat ls, fs, ts;
-    const char *p = o->u.file.path;
+    tt::Malloc<char> p(tt_file_path_dup(o));
     if (!p || o->u.file.fd < 0 || lstat(p, &ls) || !S_ISLNK(ls.st_mode) || fstat(o->u.file.fd, &fs)) return false;
     if (o->u.file.link == TT_FILE_LINK ? (ls.st_dev != fs.st_dev || ls.st_ino != fs.st_ino)
                                        : (stat(p, &ts) || ts.st_dev != fs.st_dev || ts.st_ino != fs.st_ino)) return false;
-    *out = p;
+    *out = p.get();
     return true;
 }
 bool tt_dir_is_empty(const char *path);   /* file_path.cpp */
@@ -255,7 +255,11 @@ static int remove_link(tt_object *o)
 bool tt_handle_name(tt_object *o, std::string *out)
 {
     if (o->u.file.link) return link_name(o, out);
-    return tt_fd_path(o->u.file.fd, out) || (o->u.file.path && (*out = o->u.file.path, true));
+    if (tt_fd_path(o->u.file.fd, out)) return true;
+    tt::Malloc<char> p(tt_file_path_dup(o));
+    if (!p) return false;
+    *out = p.get();
+    return true;
 }
 namespace {
 struct Locked { Locked() { tt_nosuspend_enter(); pthread_mutex_lock(&share_lock); } ~Locked() { pthread_mutex_unlock(&share_lock); tt_nosuspend_leave(); } };
@@ -320,8 +324,9 @@ DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share)
 void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny)
 {
     struct stat st;
-    if (o->u.file.share || o->u.file.fd < 0 || fstat(o->u.file.fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
+    if (o->u.file.fd < 0 || fstat(o->u.file.fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
     Locked l;
+    if (o->u.file.share) return;
     entry *e = attach(st.st_dev, st.st_ino);
     if (!e) return;
     count(e, B_OPEN, 1);
@@ -331,6 +336,7 @@ void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny)
 }
 bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny)
 {
+    Locked l;
     tt_share *s = o->u.file.share;
     if (!s) return false;
     *acc = s->acc; *deny = s->deny;
@@ -342,36 +348,41 @@ bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny)
  * a delete-pending file. Objects without share state (no lock file possible) delete as before. */
 void tt_share_close(tt_object *o)
 {
-    tt_share *s = o->u.file.share;
     int fd = o->u.file.fd;
     if (o->u.file.link && (o->u.file.delete_on_close || o->u.file.posix_delete)) {   /* the link goes, never its target */
         remove_link(o);
         o->u.file.delete_on_close = o->u.file.posix_delete = false;
     }
-    if (!s) {
-        if (o->u.file.delete_on_close && o->u.file.path) {
-            if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path);
-            tt_shortcuts_changed_unix(o->u.file.path);
+    {
+        Locked l;
+        tt_share *s = o->u.file.share;
+        if (s) {
+            entry *e = s->e;
+            guard(e->fd);
+            std::string name;
+            if (o->u.file.posix_delete) {
+                if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);
+                set_pending(e, false);   /* done: the name is gone, the other handles keep the file */
+            } else if (o->u.file.delete_on_close) set_pending(e, true);
+            count(e, B_OPEN, -1);
+            for (int b = 0; b < 3; b++) { if (s->acc >> b & 1) count(e, B_ACC + b, -1); if (s->deny >> b & 1) count(e, B_DENY + b, -1); }
+            if (!e->cnt[B_OPEN] && !others(e->fd, B_OPEN) && pending(e)) {
+                if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);   /* a non-empty directory stays */
+                set_pending(e, false);
+            }
+            o->u.file.share = NULL;
+            delete s;
+            release(e);
+            return;
         }
-        return;
     }
-    Locked l;
-    entry *e = s->e;
-    guard(e->fd);
-    std::string name;
-    if (o->u.file.posix_delete) {
-        if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);
-        set_pending(e, false);   /* done: the name is gone, the other handles keep the file */
-    } else if (o->u.file.delete_on_close) set_pending(e, true);
-    count(e, B_OPEN, -1);
-    for (int b = 0; b < 3; b++) { if (s->acc >> b & 1) count(e, B_ACC + b, -1); if (s->deny >> b & 1) count(e, B_DENY + b, -1); }
-    if (!e->cnt[B_OPEN] && !others(e->fd, B_OPEN) && pending(e)) {
-        if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);   /* a non-empty directory stays */
-        set_pending(e, false);
+    if (o->u.file.delete_on_close) {
+        tt::Malloc<char> p(tt_file_path_dup(o));
+        if (p) {
+            if (o->u.file.is_dir) rmdir(p); else unlink(p);
+            tt_shortcuts_changed_unix(p);
+        }
     }
-    o->u.file.share = NULL;
-    delete s;
-    release(e);
 }
 /* FileStandardInformation.DeletePending */
 bool tt_share_delete_pending(tt_object *o)
@@ -379,9 +390,9 @@ bool tt_share_delete_pending(tt_object *o)
     if (o->u.file.link) return o->u.file.delete_on_close;   /* the link's delete, this handle's alone */
     struct stat st;
     if (o->u.file.fd >= 0 && !fstat(o->u.file.fd, &st) && st.st_nlink == 0) return true;   /* POSIX-deleted: the name is gone */
+    Locked l;
     tt_share *s = o->u.file.share;
     if (!s) return false;
-    Locked l;
     guard(s->e->fd);
     bool r = pending(s->e) || o->u.file.posix_delete;
     unguard(s->e->fd);
@@ -448,20 +459,17 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
         if (!(flags & 0x10) && named && readonly_file(st, name.c_str())) return ST_CANNOT_DELETE;
         if (S_ISDIR(st.st_mode) && named && !dir_empty(name.c_str())) return ST_DIRECTORY_NOT_EMPTY;
     }
+    Locked l;
     tt_share *s = o->u.file.share;
-    if ((flags & 1) && s) {   /* a running image */
-        Locked l;
-        guard(s->e->fd);
-        bool image = held(s->e, B_IMAGE);
-        unguard(s->e->fd);
-        if (image) return ST_CANNOT_DELETE;
-    }
     if (!s) {   /* no shared state: this handle alone decides */
         o->u.file.delete_on_close = flags & 1;
         return 0;
     }
-    Locked l;
     guard(s->e->fd);
+    if ((flags & 1) && held(s->e, B_IMAGE)) {   /* a running image */
+        unguard(s->e->fd);
+        return ST_CANNOT_DELETE;
+    }
     if (flags & 1) {
         if (flags & 2) o->u.file.posix_delete = true;   /* the name goes when this handle closes */
         set_pending(s->e, true);

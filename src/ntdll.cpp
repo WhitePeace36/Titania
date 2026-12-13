@@ -130,8 +130,9 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa, std::u16string &out)
             out = std::u16string(1, l) + u":\\" + n;
             return ST_SUCCESS;
         }
-        if (!r->u.file.path) return ST_INVALID_HANDLE;
-        char *w = tt_unix_to_win(r->u.file.path);
+        tt::Malloc<char> fp(tt_file_path_dup(r.get()));
+        if (!fp) return ST_INVALID_HANDLE;
+        char *w = tt_unix_to_win(fp);
         out = wide(w); free(w);
         if (!out.empty() && out.back() != u'\\' && !n.empty()) out += u'\\';
         out += n;
@@ -221,10 +222,11 @@ file_info stat_handle(HANDLE h)
     file_info fi{}; fi.ok = false;
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o) return fi;
+    tt::Malloc<char> fp(tt_file_path_dup(o.get()));
     if (o->u.file.fd >= 0 ? tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, &fi.st, &fi.birth) == 0
-                          : (o->u.file.path && tt_stat_birth(AT_FDCWD, o->u.file.path, 0, &fi.st, &fi.birth) == 0)) fi.ok = true;
+                          : (fp && tt_stat_birth(AT_FDCWD, fp, 0, &fi.st, &fi.birth) == 0)) fi.ok = true;
     fi.reparse = fi.ok && o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &fi.st) : 0;   /* the link itself */
-    if (o->u.file.path) fi.path = o->u.file.path;
+    if (fp) fi.path = fp.get();
     return fi;
 }
 /* the serial of the volume the file is on, as GetVolumeInformation and GetFileInformationByHandle say */
@@ -1214,7 +1216,8 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         struct timespec ts[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
         auto set = [](int64_t ft, struct timespec &t) { if (ft > 0) { ft -= 116444736000000000LL; t.tv_sec = ft / 10000000; t.tv_nsec = (ft % 10000000) * 100; } };
         set(bi.Access, ts[0]); set(bi.Write, ts[1]);
-        if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) futimens(o->u.file.fd, ts); else if (o->u.file.path) utimensat(AT_FDCWD, o->u.file.path, ts, 0);
+        if (o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) futimens(o->u.file.fd, ts);
+        else { tt::Malloc<char> fp(tt_file_path_dup(o.get())); if (fp) utimensat(AT_FDCWD, fp, ts, 0); }
         if (bi.Attributes && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock && o->u.file.link != TT_FILE_LINK) {   /* 0: unchanged; a link opened as itself has none of its own (its target's are not its) */
             extern bool tt_fd_path(int fd, std::string *out);
             std::string cur;
@@ -1258,7 +1261,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
         NTSTATUS_ s = tt_share_rename(src.c_str(), o.get(), ux, flags);
         if (s) { free(ux); return io->Status = s; }
-        free(o->u.file.path); o->u.file.path = ux;
+        tt_file_path_set(o.get(), ux);
         break;
     }
     default: return io->Status = ST_INVALID_INFO_CLASS;
@@ -1428,7 +1431,8 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     }
     if (len < min_len) return ST_INFO_LENGTH_MISMATCH;
     if (cls == 29 || cls == 32 || cls == 33) return ST_INVALID_INFO_CLASS;
-    if (!o->u.file.path) return io->Status = ST_INVALID_HANDLE;
+    tt::Malloc<char> dirp(tt_file_path_dup(o.get()));
+    if (!dirp) return io->Status = ST_INVALID_HANDLE;
     io->Information = 0;
     tt::ScopedLock l(dir_lock);
     if (!dirs) {
@@ -1450,21 +1454,21 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                    c.mask != u"." && c.mask != u".." && !(lit = utf8(c.mask)).empty() &&
                    [&] {
                        extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
-                       int dfd = open(o->u.file.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
+                       int dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
                        bool exact = tt_dir_case_exact(dfd);
                        if (dfd >= 0) close(dfd);
                        struct stat ls;
-                       return exact && !lstat((std::string(o->u.file.path) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
+                       return exact && !lstat((std::string(dirp.get()) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
             /* a literal name that exists in this case (not a link: a case alias is left out of listings): the entry
              * itself, one stat instead of reading the whole directory; any other case takes the scan */
             c.names.push_back(lit);
         } else {
-            DIR *d = opendir(o->u.file.path);
+            DIR *d = opendir(dirp);
             if (!d && errno == ENOTDIR) return ST_INVALID_PARAMETER;   /* a file: the IOSB stays (Windows) */
             if (!d) return io->Status = ST_NOT_A_DIRECTORY;
             extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
             for (struct dirent *e; (e = readdir(d));) {
-                if (strchr(e->d_name, '\\') || tt_dir_case_alias(o->u.file.path, e)) continue;
+                if (strchr(e->d_name, '\\') || tt_dir_case_alias(dirp, e)) continue;
                 bool matched = wild_match(c.mask, e->d_name);
                 if (!matched && !c.mask.empty()) {
                     std::string sn = make_short_name(e->d_name);
@@ -1480,7 +1484,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     if (c.pos >= c.names.size()) return io->Status = first && c.names.empty() ? ST_NO_SUCH_FILE : ST_NO_MORE_FILES;
     uint8_t *p = (uint8_t *)buf; ULONG used = 0, last_end = 0, prev = (ULONG)-1;
     auto fill_dir_entry = [&](uint8_t *e, const std::string &name, const std::u16string &wn, ULONG nbytes) {
-        std::string full = std::string(o->u.file.path) + "/" + name;
+        std::string full = std::string(dirp.get()) + "/" + name;
         struct stat st; struct timespec birth;
         if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
         ULONG rp = 0;   /* a directory or dangling symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
@@ -3600,7 +3604,9 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             if (LONG e = tt_reg_key_names(h, &kname, &kcls, &kpath, &khive, NULL)) return reg_status(e);
             s = khive == 4 ? u"\\REGISTRY" : (khive == 0 ? u"\\REGISTRY\\MACHINE" : khive == 3 ? u"\\REGISTRY\\A" : u"\\REGISTRY\\USER") + (khive == 1 ? u"\\" + wide(user_sid_string()) : u"") + kpath;
         }
-        else if (o && o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
+        else if (tt::Malloc<char> fp(o && o->type == TT_OBJ_FILE ? tt_file_path_dup(o.get()) : nullptr); fp) {
+            std::u16string w = win_name(fp.get()); s = w.size() > 2 ? tt_fp::nt_path(w) : w;
+        }
         else if (o && o->type == TT_OBJ_FILE && o->u.file.pipe) {
             std::string pn; bool pdir = false;
             if (tt_pipe_nt_root(h, "", &pn, &pdir)) {

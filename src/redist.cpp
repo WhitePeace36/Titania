@@ -199,7 +199,8 @@ bool read_text(const std::string &path, std::string &out)
 }
 bool write_atomic(const std::string &path, const std::string &data)
 {
-    std::string tmp = path + ".tmp-" + std::to_string(getpid());
+    static uint64_t seq;
+    std::string tmp = path + ".tmp-" + std::to_string(getpid()) + "-" + std::to_string(__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     bool ok = write_all(fd, data.data(), data.size());

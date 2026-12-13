@@ -242,7 +242,7 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         }
         src = o->u.file.fd;
         e->flags |= (uint32_t)o->u.file.link << 16;   /* the receiver's deletes and renames act on the link too */
-        if (o->u.file.path) *path = o->u.file.path;
+        { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) *path = fp.get(); }
         extern bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny);
         uint8_t acc, deny;   /* the receiver registers the open's share state too (share.cpp) */
         if (tt_share_info(o, &acc, &deny)) e->flags |= 0x8000u | (uint32_t)acc << 8 | (uint32_t)deny << 11;
@@ -3961,9 +3961,10 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         free(x);
     } else if (pp.CurrentDirectory.Handle) {
         tt::Ref r = tt::handle(pp.CurrentDirectory.Handle, TT_OBJ_FILE);
-        if (r && r->u.file.path) {
+        tt::Malloc<char> fp(tt_file_path_dup(r.get()));
+        if (fp) {
             struct stat st;
-            if (stat(r->u.file.path, &st) == 0 && S_ISDIR(st.st_mode)) opt.cwd = r->u.file.path;
+            if (stat(fp, &st) == 0 && S_ISDIR(st.st_mode)) opt.cwd = fp.get();
         }
     }
 

@@ -1368,6 +1368,23 @@ bool tt_named_section_unbundle(int sock, int *data_fd, int *hold, int *slot);
  * semantics). All of this is plain futex code: native threads without a TEB may call it. */
 void tt_obj_lock(tt_object *o);
 void tt_obj_unlock(tt_object *o);
+static inline char *tt_file_path_dup(tt_object *o)
+{
+    if (!o) return NULL;
+    tt_obj_lock(o);
+    char *p = o->u.file.path ? strdup(o->u.file.path) : NULL;
+    tt_obj_unlock(o);
+    return p;
+}
+static inline void tt_file_path_set(tt_object *o, char *p)
+{
+    tt_obj_lock(o);
+    char *old = o->u.file.path;
+    if (old && p && !strcmp(old, p)) { tt_obj_unlock(o); free(p); return; }
+    o->u.file.path = p;
+    tt_obj_unlock(o);
+    free(old);
+}
 void tt_obj_wake_locked(tt_object *o);
 void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */

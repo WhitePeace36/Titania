@@ -318,7 +318,8 @@ void tt_file_created(HANDLE h, const void *sa)
     if (!sa_sd(sa)) return;
     tt::Ref r = tt::handle(h, TT_OBJ_FILE);
     if (!r || r->u.file.fd < 0 || r->u.file.pipe || r->u.file.sock) return;
-    file_created(r->u.file.fd, fd_path(r->u.file.fd, r->u.file.path), r->u.file.is_dir, sa);
+    tt::Malloc<char> fp(tt_file_path_dup(r.get()));
+    file_created(r->u.file.fd, fd_path(r->u.file.fd, fp), r->u.file.is_dir, sa);
 }
 void tt_dir_created(const char *upath, const void *sa) { if (sa_sd(sa) && upath) file_created(-1, upath, true, sa); }
 /* a new kernel object: the creator's descriptor over the token's defaults */
@@ -568,7 +569,7 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
     if (r && r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, false)) { *err = e; return {}; }
-    if (is_file_object(r)) return file_sd(r->u.file.fd, r->u.file.path, what, err, r->u.file.is_dir);
+    if (is_file_object(r)) { tt::Malloc<char> fp(tt_file_path_dup(r.get())); return file_sd(r->u.file.fd, fp, what, err, r->u.file.is_dir); }
     if (r && r->type == TT_OBJ_KEY) return tt_key_sd(h, what, err);
     if (is_token(h)) { sid_buf il = token_integrity(process_token()); return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, &il); }   /* a token object's label: the integrity of the process that made it (a linked token too) */
     return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, nullptr);

@@ -198,9 +198,10 @@ DWORD tt_file_link_stat(tt_object *o, struct stat *st)
 {
     if (o->type != TT_OBJ_FILE || o->u.file.link != TT_FILE_LINK) return 0;
     bool dir = o->u.file.is_dir;
-    if (!dir && o->u.file.path) {
+    if (!dir) {
+        tt::Malloc<char> fp(tt_file_path_dup(o));
         struct stat t;
-        if (!stat(o->u.file.path, &t) && S_ISDIR(t.st_mode)) dir = true;
+        if (fp && !stat(fp, &t) && S_ISDIR(t.st_mode)) dir = true;
     }
     if (st) { st->st_mode = (dir ? S_IFDIR : S_IFREG) | (st->st_mode & 07777); st->st_size = 0; st->st_blocks = 0; }
     return 0x400 | (dir ? 0x10 : 0);
@@ -982,7 +983,7 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
     struct stat st;
     if (fstat(fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (name && nl) name[0] = 0;
-    if (serial) *serial = tt_fp::volume_serial(st.st_dev, fd, o->u.file.path);
+    if (serial) { tt::Malloc<char> fp(tt_file_path_dup(o.get())); *serial = tt_fp::volume_serial(st.st_dev, fd, fp); }
     if (maxc) *maxc = 255;
     if (flags) *flags = 0x3;   /* FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES, as GetVolumeInformationW */
     if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
@@ -1539,12 +1540,13 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) return FALSE;
     struct stat st; struct timespec birth;
-    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
+    tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(fp, errno)); return FALSE; }
     if (!fi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself */
-    fi->dwFileAttributes = attrs_from_stat(&st, o->u.file.path) | rp;
+    fi->dwFileAttributes = attrs_from_stat(&st, fp) | rp;
     unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
-    fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, o->u.file.path); fi->nFileSizeHigh = (DWORD)(st.st_size >> 32); fi->nFileSizeLow = (DWORD)st.st_size;
+    fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(st.st_size >> 32); fi->nFileSizeLow = (DWORD)st.st_size;
     fi->nNumberOfLinks = (DWORD)st.st_nlink; fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
 }
@@ -1611,20 +1613,21 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     if (cls < 19 && min_size[cls] && size < min_size[cls]) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     if (cls < 19 && min_size[cls] && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct stat st; struct timespec birth;
-    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
+    tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(fp, errno)); return FALSE; }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself: REPARSE_POINT */
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
         unix_to_ft(&birth, &ft); memcpy(b, &ft, 8); unix_to_ft(&st.st_atim, &ft); memcpy(b + 8, &ft, 8);
         unix_to_ft(&st.st_mtim, &ft); memcpy(b + 16, &ft, 8);
         unix_to_ft(&st.st_ctim, &ft); memcpy(b + 24, &ft, 8);   /* ChangeTime: the inode change time (bug: the write time) */
-        *(DWORD *)(b + 32) = attrs_from_stat(&st, o->u.file.path) | rp;
+        *(DWORD *)(b + 32) = attrs_from_stat(&st, fp) | rp;
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
         *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)st.st_nlink;
         extern bool tt_share_delete_pending(tt_object *o); b[20] = tt_share_delete_pending(o.get()); b[21] = S_ISDIR(st.st_mode);
     } else if (cls == 2 && size >= 8) {    /* FileNameInfo */
-        char *wp = o->u.file.path ? tt_unix_to_win(o->u.file.path) : strdup("\\");
+        char *wp = fp ? tt_unix_to_win(fp) : strdup("\\");
         char *np = wp[1] == ':' ? wp + 2 : wp;
         WCHAR *w = tt_u2w(np, -1); size_t l = tt_wcslen(w) * 2;
         *(DWORD *)buf = (DWORD)l;
@@ -1632,9 +1635,9 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         else memcpy((uint8_t *)buf + 4, w, l);
         free(w); free(wp);
     } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself, else 0 */
-        ((DWORD *)buf)[0] = attrs_from_stat(&st, o->u.file.path) | rp; ((DWORD *)buf)[1] = rp ? TT_REPARSE_TAG_SYMLINK : 0;
+        ((DWORD *)buf)[0] = attrs_from_stat(&st, fp) | rp; ((DWORD *)buf)[1] = rp ? TT_REPARSE_TAG_SYMLINK : 0;
     } else if (cls == 18 && size >= 24) {  /* FileIdInfo */
-        memset(buf, 0, 24); *(ULONGLONG *)buf = tt_fp::volume_serial(st.st_dev, o->u.file.fd, o->u.file.path); *(ULONGLONG *)((uint8_t *)buf + 8) = st.st_ino;
+        memset(buf, 0, 24); *(ULONGLONG *)buf = tt_fp::volume_serial(st.st_dev, o->u.file.fd, fp); *(ULONGLONG *)((uint8_t *)buf + 8) = st.st_ino;
     } else if (cls == 7) {                 /* FileStreamInfo: a file's one unnamed data stream; a directory has none */
         static const char16_t name[] = u"::$DATA";
         if (S_ISDIR(st.st_mode)) { ok = FALSE; tt_set_last_error(38 /* ERROR_HANDLE_EOF */); }

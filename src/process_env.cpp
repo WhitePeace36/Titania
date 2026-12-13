@@ -648,8 +648,9 @@ static bool migrate_copy(int from, const char *name, int to, mode_t mode)
 {
     int in = openat(from, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (in < 0) return false;
+    static uint64_t seq;
     char tmp[NAME_MAX + 32];
-    snprintf(tmp, sizeof tmp, ".tt-wow64-%d.tmp", (int)getpid());
+    snprintf(tmp, sizeof tmp, ".tt-wow64-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     int out = openat(to, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
     if (out < 0) { close(in); return false; }
     bool ok = true;
@@ -1094,8 +1095,9 @@ static void ssl_ca_bundle_init(const char *prefix)
         /* Fallback for filesystems without symlink support: atomic copy */
         int in = open(host_ca, O_RDONLY | O_CLOEXEC);
         if (in >= 0) {
+            static uint64_t cert_seq;
             char tmp[64];
-            snprintf(tmp, sizeof tmp, ".tt-cert-%d.tmp", (int)getpid());
+            snprintf(tmp, sizeof tmp, ".tt-cert-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&cert_seq, 1, __ATOMIC_RELAXED));
             unlinkat(dfd, tmp, 0);
             int out = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (out >= 0) {

@@ -98,18 +98,19 @@ public:
 /* Raw ClipBox* so process exit never runs COM Release() from a global destructor. */
 ClipBox *clip_src;                 /* the object OleSetClipboard put on the clipboard (boxed reference) */
 std::vector<FORMATETC_> clip_fmts; /* its formats, as enumerated */
-HWND clip_wnd;                     /* the owner window (thread of the last OleSetClipboard) */
-DWORD clip_wnd_thread;
+HWND clip_wnd;                     /* the owner window of clip_src (guarded by clip_lock) */
 UINT cf_ole_private;
 
 UINT ole_private_format()
 {
-    if (!cf_ole_private) {
+    UINT cf = __atomic_load_n(&cf_ole_private, __ATOMIC_ACQUIRE);
+    if (!cf) {
         static const WCHAR n[] = { 'O', 'l', 'e', ' ', 'P', 'r', 'i', 'v', 'a', 't', 'e', ' ', 'D', 'a', 't', 'a', 0 };
         U32(RegisterClipboardFormatW, UINT (WINAPI *)(const WCHAR *));
-        cf_ole_private = RegisterClipboardFormatW_(n);
+        cf = RegisterClipboardFormatW_(n);
+        __atomic_store_n(&cf_ole_private, cf, __ATOMIC_RELEASE);
     }
-    return cf_ole_private;
+    return cf;
 }
 DWORD tymed_for(UINT cf)
 {
@@ -235,10 +236,9 @@ TT_IMAGE_PROCS("ole32", wndproc_clip, (void *)clip_wndproc)
 TT_IMAGE_PROCS("combase", wndproc_clip_cb, (void *)clip_wndproc)
 HWND owner_window()
 {
-    K32(GetCurrentThreadId, DWORD (WINAPI *)(void));
-    DWORD tid = GetCurrentThreadId_();
+    static __thread HWND tls_wnd = nullptr;
     U32(IsWindow, BOOL (WINAPI *)(HWND));
-    if (clip_wnd && clip_wnd_thread == tid && IsWindow_(clip_wnd)) return clip_wnd;
+    if (tls_wnd && IsWindow_(tls_wnd)) return tls_wnd;
     static const WCHAR cls[] = { 'C', 'L', 'I', 'P', 'B', 'R', 'D', 'W', 'N', 'D', 'C', 'L', 'A', 'S', 'S', 0 };
     struct WNDCLASSW_ { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     static bool ole32_loaded;
@@ -253,7 +253,7 @@ HWND owner_window()
     });
     HWND w = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *)>(
         "user32", "CreateWindowExW")(0, cls, cls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
-    if (w) { clip_wnd = w; clip_wnd_thread = tid; }
+    if (w) tls_wnd = w;
     return w;
 }
 
@@ -391,7 +391,9 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     /* NULL: only empty the clipboard if we own it */
     if (!data) {
         HRESULT hr = S_OK;
-        if (GetClipboardOwner_() == w && !EmptyClipboard_()) hr = CLIPBRD_E_CANT_EMPTY;
+        pthread_mutex_lock(&clip_lock); HWND ow = clip_wnd; pthread_mutex_unlock(&clip_lock);
+        HWND cur = GetClipboardOwner_();
+        if ((cur == w || (ow && cur == ow)) && !EmptyClipboard_()) hr = CLIPBRD_E_CANT_EMPTY;
         ClipBox *old;
         pthread_mutex_lock(&clip_lock); release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
         if (old) old->unpin();
@@ -430,7 +432,7 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     if (!box) { data->Release(); CloseClipboard_(); return E_OUTOFMEMORY; }
     pthread_mutex_lock(&clip_lock);
     ClipBox *old = clip_src;
-    clip_src = box; clip_fmts = fmts;
+    clip_src = box; clip_fmts = fmts; clip_wnd = w;
     pthread_mutex_unlock(&clip_lock);
     if (old) old->unpin();
     return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
