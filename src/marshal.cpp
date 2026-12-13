@@ -26,6 +26,7 @@
 
 TT_GUID(IID_IMarshal_,        0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMarshal2_m,      0x000001CF, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IAgileObject_m,   0x94EA2B94, 0xE9CC, 0x49E0, 0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90);
 TT_GUID(IID_IClassFactory_m,  0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IClientSecurity_m,0x0000013D, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMultiQI_m,       0x00000020, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -724,7 +725,7 @@ struct InprocProxyManager {
     }
     HRESULT qi(const GUID &iid, void **out)
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
@@ -869,10 +870,72 @@ HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)
     return S_OK;
 }
 
-/* ---- the free-threaded marshaller: an aggregatable object; IMarshal delegates to the outer unknown ---- */
+/* ---- the free-threaded marshaller: an aggregatable object; IMarshal/IAgileObject delegate to the outer unknown ---- */
 #pragma pack(push, 4)
 struct FtmData { DWORD flags; void *object; DWORD reserved; GUID reserved2; };
 #pragma pack(pop)
+
+HRESULT ftm_get_unmarshal_class(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid)
+{
+    if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
+    if (ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX) { *clsid = CLSID_InProcFreeMarshaler_; return S_OK; }
+    StdMarshal std(nullptr);
+    return std.GetUnmarshalClass(iid, pv, ctx, pvctx, flags, clsid);
+}
+HRESULT ftm_get_marshal_size_max(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size)
+{
+    if (!size || !tt_mem_writable(size, sizeof(DWORD))) return E_POINTER;
+    if (ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX) { *size = sizeof(FtmData); return S_OK; }
+    StdMarshal std(nullptr);
+    return std.GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size);
+}
+HRESULT ftm_marshal_interface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags)
+{
+    if (!st || !pv) return E_INVALIDARG;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID local_iid = *piid;
+    if (ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX) {
+        StdMarshal *std = new (std::nothrow) StdMarshal(nullptr);
+        if (!std) return E_OUTOFMEMORY;
+        HRESULT hr = std->MarshalInterface(st, local_iid, pv, ctx, pvctx, flags);
+        std->Release();
+        return hr;
+    }
+    tt::IUnknown *itf = nullptr;
+    HRESULT hr = ((tt::IUnknown *)pv)->QueryInterface(local_iid, (void **)&itf);
+    if (hr < 0) return hr;
+    FtmData d = { flags, itf, 0, {} };
+    hr = write_all(st, &d, sizeof d);
+    if (hr < 0 || (flags & MSHLFLAGS_TABLEWEAK)) itf->Release();   /* the data holds a reference, except weak */
+    return hr;
+}
+HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    if (!st) return E_INVALIDARG;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID local_iid = *piid;
+    FtmData d;
+    HRESULT hr = read_all(st, &d, sizeof d);
+    if (hr < 0) return hr;
+    if (!d.object) return CO_E_OBJNOTCONNECTED;
+    tt::IUnknown *itf = (tt::IUnknown *)d.object;
+    hr = itf->QueryInterface(local_iid, out);
+    if (d.flags == MSHLFLAGS_NORMAL) itf->Release();   /* normal data is consumed */
+    return hr;
+}
+HRESULT ftm_release_marshal_data(IStream_ *st)
+{
+    if (!st) return E_INVALIDARG;
+    FtmData d;
+    HRESULT hr = read_all(st, &d, sizeof d);
+    if (hr < 0) return hr;
+    if (d.object && !(d.flags & MSHLFLAGS_TABLEWEAK)) ((tt::IUnknown *)d.object)->Release();
+    return S_OK;
+}
 
 struct Ftm;
 struct FtmInner final : tt::IUnknown {   /* the non-delegating IUnknown the aggregator keeps */
@@ -887,75 +950,38 @@ struct FtmMarshal final : IMarshal_ {
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
-    {
-        if (!clsid) return E_POINTER;
-        if (ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX) { *clsid = CLSID_InProcFreeMarshaler_; return S_OK; }
-        StdMarshal std(nullptr);
-        return std.GetUnmarshalClass(iid, pv, ctx, pvctx, flags, clsid);
-    }
+    { return ftm_get_unmarshal_class(iid, pv, ctx, pvctx, flags, clsid); }
     HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
-    {
-        if (!size) return E_POINTER;
-        if (ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX) { *size = sizeof(FtmData); return S_OK; }
-        StdMarshal std(nullptr);
-        return std.GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size);
-    }
+    { return ftm_get_marshal_size_max(iid, pv, ctx, pvctx, flags, size); }
     HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
-    {
-        if (!st || !pv) return E_INVALIDARG;
-        if (ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX) {
-            StdMarshal *std = new (std::nothrow) StdMarshal(nullptr);
-            if (!std) return E_OUTOFMEMORY;
-            HRESULT hr = std->MarshalInterface(st, iid, pv, ctx, pvctx, flags);
-            std->Release();
-            return hr;
-        }
-        tt::IUnknown *itf = nullptr;
-        HRESULT hr = ((tt::IUnknown *)pv)->QueryInterface(iid, (void **)&itf);
-        if (hr < 0) return hr;
-        FtmData d = { flags, itf, 0, {} };
-        hr = write_all(st, &d, sizeof d);
-        if (hr < 0 || (flags & MSHLFLAGS_TABLEWEAK)) itf->Release();   /* the data holds a reference, except weak */
-        return hr;
-    }
+    { return ftm_marshal_interface(st, iid, pv, ctx, pvctx, flags); }
     HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
-    {
-        if (!st || !out) return E_INVALIDARG;
-        *out = nullptr;
-        FtmData d;
-        HRESULT hr = read_all(st, &d, sizeof d);
-        if (hr < 0) return hr;
-        if (!d.object) return CO_E_OBJNOTCONNECTED;
-        tt::IUnknown *itf = (tt::IUnknown *)d.object;
-        hr = itf->QueryInterface(iid, out);
-        if (d.flags == MSHLFLAGS_NORMAL) itf->Release();   /* normal data is consumed */
-        return hr;
-    }
-    HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override
-    {
-        if (!st) return E_INVALIDARG;
-        FtmData d;
-        HRESULT hr = read_all(st, &d, sizeof d);
-        if (hr < 0) return hr;
-        if (d.object && !(d.flags & MSHLFLAGS_TABLEWEAK)) ((tt::IUnknown *)d.object)->Release();
-        return S_OK;
-    }
+    { return ftm_unmarshal_interface(st, iid, out); }
+    HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override { return ftm_release_marshal_data(st); }
     HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
+};
+struct FtmAgile final : tt::IUnknown {   /* Win8+ FTM also exposes IAgileObject (empty marker interface) */
+    Ftm *ftm;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
 };
 struct Ftm {
     LONG refs = 1;
     tt::IUnknown *outer;
     FtmInner inner;
     FtmMarshal marshal;
+    FtmAgile agile;
 };
 HRESULT WINAPI FtmInner::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_IUnknown) { *out = this; AddRef(); return S_OK; }
-    if (*piid == IID_IMarshal_) { *out = &ftm->marshal; ftm->marshal.AddRef(); return S_OK; }
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (*piid == IID_IUnknown) { *out = this; AddRef(); return S_OK; }
+    if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) { *out = &ftm->marshal; ftm->marshal.AddRef(); return S_OK; }
+    if (*piid == IID_IAgileObject_m) { *out = &ftm->agile; ftm->agile.AddRef(); return S_OK; }
     return E_NOINTERFACE;
 }
 ULONG WINAPI FtmInner::AddRef() { return (ULONG)__atomic_add_fetch(&ftm->refs, 1, __ATOMIC_ACQ_REL); }
@@ -968,16 +994,58 @@ ULONG WINAPI FtmInner::Release()
 HRESULT WINAPI FtmMarshal::QueryInterface(const GUID &iid, void **out) { return ftm->outer->QueryInterface(iid, out); }
 ULONG WINAPI FtmMarshal::AddRef() { return ftm->outer->AddRef(); }
 ULONG WINAPI FtmMarshal::Release() { return ftm->outer->Release(); }
+HRESULT WINAPI FtmAgile::QueryInterface(const GUID &iid, void **out) { return ftm->outer->QueryInterface(iid, out); }
+ULONG WINAPI FtmAgile::AddRef() { return ftm->outer->AddRef(); }
+ULONG WINAPI FtmAgile::Release() { return ftm->outer->Release(); }
+
+/* Stateless tear-off FTM IMarshal for builtin COM classes: holds one strong ref on `outer` and delegates
+ * QueryInterface back to `outer`, preserving canonical IUnknown identity with zero per-class fields. */
+class FtmTearOff final : public IMarshal_ {
+    LONG refs_ = 1;
+    tt::IUnknown *outer_;
+public:
+    explicit FtmTearOff(tt::IUnknown *outer) : outer_(outer) { outer_->AddRef(); }
+    ~FtmTearOff() { outer_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) {
+            AddRef();
+            *out = static_cast<IMarshal_ *>(this);
+            return S_OK;
+        }
+        return outer_->QueryInterface(*piid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
+    { return ftm_get_unmarshal_class(iid, pv ? pv : (void *)outer_, ctx, pvctx, flags, clsid); }
+    HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
+    { return ftm_get_marshal_size_max(iid, pv ? pv : (void *)outer_, ctx, pvctx, flags, size); }
+    HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
+    { return ftm_marshal_interface(st, iid, pv ? pv : (void *)outer_, ctx, pvctx, flags); }
+    HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
+    { return ftm_unmarshal_interface(st, iid, out); }
+    HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override { return ftm_release_marshal_data(st); }
+    HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
+};
 
 Ftm *new_ftm(tt::IUnknown *outer)
 {
     Ftm *f = new Ftm;
-    f->inner.ftm = f; f->marshal.ftm = f;
+    f->inner.ftm = f; f->marshal.ftm = f; f->agile.ftm = f;
     f->outer = outer ? outer : &f->inner;
     return f;
 }
 HRESULT create_ftm(const GUID &iid, void **out) { Ftm *f = new_ftm(nullptr); HRESULT hr = f->inner.QueryInterface(iid, out); f->inner.Release(); return hr; }
-HRESULT create_std(const GUID &iid, void **out) { StdMarshal *m = new StdMarshal(nullptr); HRESULT hr = m->QueryInterface(iid, out); m->Release(); return hr; }
 
 /* the IMarshal that marshals `unk`: its own, else the standard one */
 IMarshal_ *marshaller_for(tt::IUnknown *unk)
@@ -1006,7 +1074,58 @@ HRESULT read_header(IStream_ *st, ObjrefCustom *h)
 }   /* namespace */
 
 TT_COM_CLASS(InProcFreeMarshaler, CLSID_InProcFreeMarshaler_, create_ftm)
-TT_COM_CLASS(StdMarshal, CLSID_StdMarshal_, create_std)
+
+HRESULT tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (!outer) return E_INVALIDARG;
+    if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) {
+        auto *t = new (std::nothrow) FtmTearOff(outer);
+        if (!t) return E_OUTOFMEMORY;
+        *out = static_cast<IMarshal_ *>(t);
+        return S_OK;
+    }
+    if (with_agile && *piid == IID_IAgileObject_m) {
+        outer->AddRef();
+        *out = outer;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (!obj) return E_INVALIDARG;
+    GUID local_iid = *piid;
+    bool proxy_iid = (local_iid == IID_IUnknown || local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m ||
+                      local_iid == IID_IClientSecurity_m || local_iid == IID_IMultiQI_m || local_iid == IID_IClassFactory_m);
+    if (!proxy_iid) return obj->QueryInterface(local_iid, out);
+    /* Objects that already implement IMarshal handle their own cross-apartment marshaling. */
+    IMarshal_ *own_m = nullptr;
+    if (obj->QueryInterface(IID_IMarshal_, (void **)&own_m) >= 0 && own_m) {
+        own_m->Release();
+        return obj->QueryInterface(local_iid, out);
+    }
+    tt::IUnknown *canon = nullptr;
+    HRESULT hr = obj->QueryInterface(IID_IUnknown, (void **)&canon);
+    if (hr < 0 || !canon) return hr < 0 ? hr : E_NOINTERFACE;
+    /* Synthetic host-STA apartment ID (1 != 0 MTA) so re-marshaling carries STA origin. */
+    auto *pm = new (std::nothrow) InprocProxyManager(canon, nullptr, 1);
+    if (!pm) {
+        canon->Release();
+        return E_OUTOFMEMORY;
+    }
+    hr = pm->qi(local_iid, out);
+    pm->release();
+    return hr;
+}
 
 /* ---- standard ole32 IPSFactoryBuffer (CLSID_PSFactoryBuffer = {00000320-...}) ---- */
 namespace tt_marshal_ps {

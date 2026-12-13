@@ -27,6 +27,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "com.h"
+#include "com_server.h"
 #include "oleauto.h"
 #include "oaidl.h"
 #include <pthread.h>
@@ -1979,7 +1980,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IAutomaticUpdates_) {
             AddRef(); *out = static_cast<IAutomaticUpdates_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<IAutomaticUpdates_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -2037,7 +2038,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_ISystemInformation_) {
             AddRef(); *out = static_cast<ISystemInformation_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<ISystemInformation_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -2083,7 +2084,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IWindowsUpdateAgentInfo_) {
             AddRef(); *out = static_cast<IWindowsUpdateAgentInfo_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<IWindowsUpdateAgentInfo_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -2169,7 +2170,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IUpdateInstaller_) {
             AddRef(); *out = static_cast<IUpdateInstaller_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<IUpdateInstaller_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -2544,7 +2545,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IUpdateSession_) {
             AddRef(); *out = static_cast<IUpdateSession_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<IUpdateSession_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -3064,6 +3065,63 @@ public:
     HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override
     {
         if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
+        return S_OK;
+    }
+};
+
+template <class Owner>
+class P4NullDispatchTearOff final : public IDispatch {
+    Owner *p_;
+public:
+    explicit P4NullDispatchTearOff(Owner *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return p_->AddRef(); }
+    ULONG WINAPI Release() override { return p_->Release(); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER;
+        *n = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override
+    {
+        if (!ti || !tt_mem_writable(ti, sizeof(ITypeInfo *))) return E_POINTER;
+        *ti = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return (HRESULT)0x80020006; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003; }
+};
+
+struct IPersistStream_p4 : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(IUnknown *pStm) = 0;
+    virtual HRESULT WINAPI Save(IUnknown *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) = 0;
+};
+
+template <class Owner, const GUID *Clsid>
+class P4PersistStreamTearOff final : public IPersistStream_p4 {
+    Owner *p_;
+public:
+    explicit P4PersistStreamTearOff(Owner *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return p_->AddRef(); }
+    ULONG WINAPI Release() override { return p_->Release(); }
+    HRESULT WINAPI GetClassID(GUID *pclsid) override
+    {
+        if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_POINTER;
+        *pclsid = *Clsid;
+        return S_OK;
+    }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(IUnknown *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI Save(IUnknown *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
+    {
+        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
+        *pcbSize = 0;
         return S_OK;
     }
 };
@@ -4158,6 +4216,7 @@ class ADORecordsetObj final : public tt::Com<ADORecordsetObj, _Recordset_> {
         release_accessor_out_of_lock(old_raw, old_acc);
         return S_OK;
     }
+    P4PersistStreamTearOff<ADORecordsetObj, &CLSID_ADORecordset_> persist_stm_{ this };
 public:
     ~ADORecordsetObj()
     {
@@ -4168,6 +4227,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        static const GUID kIID_IPersistStream = { 0x00000109, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
@@ -4182,7 +4242,10 @@ public:
         if (*riid == IID_ISupportErrorInfo_) {
             AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_); return S_OK;
         }
-        return E_NOINTERFACE;
+        if (*riid == kIID_IPersistStream) {
+            AddRef(); *out = static_cast<IPersistStream_p4 *>(&persist_stm_); return S_OK;
+        }
+        return tt_com_qi_ftm(static_cast<_Recordset_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -4662,7 +4725,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ || *riid == IID__Parameter_) {
             AddRef(); *out = static_cast<_Parameter_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<_Parameter_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -4832,7 +4895,7 @@ public:
         if (*riid == IID_ISupportErrorInfo_) {
             AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<_Connection_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -5011,7 +5074,7 @@ public:
         if (*riid == IID_ADOCommandConstruction_) {
             AddRef(); *out = static_cast<ADOCommandConstruction_ *>(&construction_to_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<_Command_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -5189,7 +5252,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ || *riid == IID__Record_) {
             AddRef(); *out = static_cast<_Record_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<_Record_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -5334,7 +5397,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__Stream_) {
             AddRef(); *out = static_cast<_Stream_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<_Stream_ *>(this), *riid, out);
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
@@ -6752,7 +6815,7 @@ public:
         if (*riid == IID_IDCInfo_) {
             AddRef(); *out = static_cast<IDCInfo_ *>(&dcinfo_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<IDataConvert_ *>(this), *riid, out);
     }
     static HRESULT convert_to_bstr(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
                                    void *pSrc, void *pDst, DBLENGTH_ cbDstMaxLength, DBSTATUS_ *pdbsDstStatus,
@@ -7746,7 +7809,7 @@ public:
         if (*riid == IID_IConnectionPointContainer_) {
             AddRef(); *out = static_cast<IConnectionPointContainer_ *>(&cpc_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<IRowPosition_ *>(this), *riid, out);
     }
     HRESULT WINAPI ClearRowPosition() override
     {
@@ -8057,6 +8120,16 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             *pclsid = CLSID_MSDASQL_;
             return S_OK;
         }
+        virtual HRESULT WINAPI IsDirty() { return S_FALSE; }
+        virtual HRESULT WINAPI Load(const WCHAR *, DWORD) { return S_OK; }
+        virtual HRESULT WINAPI Save(const WCHAR *, BOOL) { return S_OK; }
+        virtual HRESULT WINAPI SaveCompleted(const WCHAR *) { return S_OK; }
+        virtual HRESULT WINAPI GetCurFile(WCHAR **pp)
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(WCHAR *))) return E_POINTER;
+            *pp = nullptr;
+            return S_FALSE;
+        }
     };
 
     PropsTearOff props_{ this };
@@ -8067,6 +8140,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         static const GUID kIID_IPersist = { 0x0000010c, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+        static const GUID kIID_IPersistFile = { 0x0000010b, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
@@ -8076,7 +8150,7 @@ public:
         if (*riid == IID_IDBProperties_) {
             AddRef(); *out = static_cast<IDBProperties_ *>(&props_); return S_OK;
         }
-        if (*riid == kIID_IPersist) {
+        if (*riid == kIID_IPersist || *riid == kIID_IPersistFile) {
             AddRef(); *out = static_cast<PersistTearOff *>(&persist_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -9243,7 +9317,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IRealTimeStylus_) {
             AddRef(); *out = static_cast<IRealTimeStylus_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<IRealTimeStylus_ *>(this), *riid, out);
     }
     HRESULT WINAPI get_Enabled(BOOL *p) override
     {
@@ -10404,6 +10478,7 @@ class SpDataKeyObj final : public tt::Com<SpDataKeyObj, ISpRegDataKey_> {
     HANDLE hkey_ = nullptr;
     bool read_only_ = false;
     std::shared_ptr<SpDataKeyNode> node_;
+    P4NullDispatchTearOff<SpDataKeyObj> disp_{ this };
 
     bool get_backing(HANDLE *hk, bool *ro, std::shared_ptr<SpDataKeyNode> *nd)
     {
@@ -10444,7 +10519,10 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_ISpDataKey_ || *riid == IID_ISpRegDataKey_) {
             AddRef(); *out = static_cast<ISpRegDataKey_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        if (*riid == IID_IDispatch_) {
+            AddRef(); *out = static_cast<IDispatch *>(&disp_); return S_OK;
+        }
+        return tt_com_qi_ftm(static_cast<ISpRegDataKey_ *>(this), *riid, out);
     }
     HRESULT WINAPI SetData(const WCHAR *nm, ULONG cb, const BYTE *p) override
     {
@@ -10912,7 +10990,9 @@ class SpObjectTokenEnumObj final : public tt::Com<SpObjectTokenEnumObj, ISpObjec
         }
     };
     SpeechTokensTearOff disp_{ this };
+    bool expose_disp_ = true;
 public:
+    explicit SpObjectTokenEnumObj(bool expose_disp = true) : expose_disp_(expose_disp) {}
     ~SpObjectTokenEnumObj() { pthread_mutex_destroy(&mu_); }
 
     void mark_initialized()
@@ -10928,10 +11008,10 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IEnumSpObjectTokens_ || *riid == IID_ISpObjectTokenEnumBuilder_) {
             AddRef(); *out = static_cast<ISpObjectTokenEnumBuilder_ *>(this); return S_OK;
         }
-        if (*riid == IID_IDispatch_ || *riid == IID_ISpeechObjectTokens_) {
+        if (expose_disp_ && (*riid == IID_IDispatch_ || *riid == IID_ISpeechObjectTokens_)) {
             AddRef(); *out = static_cast<ISpeechObjectTokens_ *>(&disp_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<ISpObjectTokenEnumBuilder_ *>(this), *riid, out);
     }
     HRESULT WINAPI Next(ULONG celt, ISpObjectToken_ **pelt, ULONG *pceltFetched) override
     {
@@ -11137,6 +11217,7 @@ class SpObjectTokenCategoryObj final : public tt::Com<SpObjectTokenCategoryObj, 
     std::u16string cat_id_;
     std::u16string def_tok_id_;
     SpDataKeyObj key_{};
+    P4NullDispatchTearOff<SpObjectTokenCategoryObj> disp_{ this };
 public:
     ~SpObjectTokenCategoryObj() { pthread_mutex_destroy(&mu_); }
 
@@ -11148,7 +11229,10 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_ISpDataKey_ || *riid == IID_ISpObjectTokenCategory_) {
             AddRef(); *out = static_cast<ISpObjectTokenCategory_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        if (*riid == IID_IDispatch_) {
+            AddRef(); *out = static_cast<IDispatch *>(&disp_); return S_OK;
+        }
+        return tt_com_qi_ftm(static_cast<ISpObjectTokenCategory_ *>(this), *riid, out);
     }
     HRESULT WINAPI SetData(const WCHAR *a, ULONG b, const BYTE *c) override { return key_.SetData(a, b, c); }
     HRESULT WINAPI GetData(const WCHAR *a, ULONG *b, BYTE *c) override { return key_.GetData(a, b, c); }
@@ -11506,7 +11590,7 @@ public:
         if (*riid == IID_IDispatch_ || *riid == IID_ISpeechObjectToken_) {
             AddRef(); *out = static_cast<ISpeechObjectToken_ *>(&disp_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<ISpObjectToken_ *>(this), *riid, out);
     }
     HRESULT WINAPI SetData(const WCHAR *a, ULONG b, const BYTE *c) override { return key_.SetData(a, b, c); }
     HRESULT WINAPI GetData(const WCHAR *a, ULONG *b, BYTE *c) override { return key_.GetData(a, b, c); }
@@ -11718,7 +11802,7 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IServiceProvider_ || *riid == IID_ISpResourceManager_) {
             AddRef(); *out = static_cast<ISpResourceManager_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<ISpResourceManager_ *>(this), *riid, out);
     }
     HRESULT WINAPI QueryService(const GUID &svc, const GUID &riid, void **out) override
     {
@@ -11895,7 +11979,7 @@ public:
         if (is_file_stream_ && (*riid == IID_IDispatch_ || *riid == IID_ISpeechBaseStream_ || *riid == IID_ISpeechFileStream_)) {
             AddRef(); *out = static_cast<ISpeechFileStream_ *>(&file_disp_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<ISpStream_ *>(this), *riid, out);
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
@@ -12217,6 +12301,7 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
     EvSrcTearOff ev_src_{ this };
     EvSinkTearOff ev_sink_{ this };
     WithTokTearOff with_tok_{ this };
+    P4NullDispatchTearOff<SpMMAudioObj> disp_{ this };
 public:
     explicit SpMMAudioObj(bool is_in = false) : is_in_(is_in) {}
     ~SpMMAudioObj()
@@ -12255,7 +12340,10 @@ public:
         if (*riid == IID_ISpObjectWithToken_) {
             AddRef(); *out = static_cast<ISpObjectWithToken_ *>(&with_tok_); return S_OK;
         }
-        return E_NOINTERFACE;
+        if (*riid == IID_IDispatch_) {
+            AddRef(); *out = static_cast<IDispatch *>(&disp_); return S_OK;
+        }
+        return tt_com_qi_ftm(static_cast<ISpMMSysAudio_ *>(this), *riid, out);
     }
     HRESULT WINAPI Read(void *, ULONG, ULONG *r) override
     {
@@ -13377,7 +13465,7 @@ public:
         if (*riid == kIID_ICPC) {
             AddRef(); *out = static_cast<ConnPtContainerTearOff *>(&cpc_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<ISpVoice_ *>(this), *riid, out);
     }
     HRESULT WINAPI SetNotifySink(IUnknown *) override { return S_OK; }
     HRESULT WINAPI SetNotifyWindowMessage(HANDLE, UINT, WPARAM, LPARAM) override { return S_OK; }
@@ -13651,6 +13739,7 @@ class SpSharedRecognizerObj final : public tt::Com<SpSharedRecognizerObj, ISpRec
     ComBox<ISpStreamFormat_> in_stream_;
     std::vector<std::pair<std::u16string, LONG>> num_props_;
     std::vector<std::pair<std::u16string, std::u16string>> str_props_;
+    P4NullDispatchTearOff<SpSharedRecognizerObj> disp_{ this };
 public:
     ~SpSharedRecognizerObj() { pthread_mutex_destroy(&mu_); }
 
@@ -13662,7 +13751,10 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_ISpProperties_ || *riid == IID_ISpRecognizer_) {
             AddRef(); *out = static_cast<ISpRecognizer_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        if (*riid == IID_IDispatch_) {
+            AddRef(); *out = static_cast<IDispatch *>(&disp_); return S_OK;
+        }
+        return tt_com_qi_ftm(static_cast<ISpRecognizer_ *>(this), *riid, out);
     }
     HRESULT WINAPI SetPropertyNum(const WCHAR *nm, LONG v) override
     {
@@ -14217,7 +14309,7 @@ static HRESULT create_mmc_ver(const GUID &i, void **o) { return create_com_obj<M
 /* sapi (12) */
 static HRESULT create_sp_datakey(const GUID &i, void **o) { return create_com_obj<SpDataKeyObj>(i, o); }
 static HRESULT create_sp_filestream(const GUID &i, void **o) { return create_com_obj<SpStreamObj>(i, o, true); }
-static HRESULT create_sp_mmaudio_enum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o); }
+static HRESULT create_sp_mmaudio_enum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o, false); }
 static HRESULT create_sp_mmaudio_in(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o, true); }
 static HRESULT create_sp_mmaudio_out(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o, false); }
 static HRESULT create_sp_obj_token(const GUID &i, void **o) { return create_com_obj<SpObjectTokenObj>(i, o); }

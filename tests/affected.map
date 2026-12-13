@@ -817,6 +817,17 @@ src/tdh.cpp               ^wave_857\b
 src/wldap32.cpp           ^wave_857\b
 src/netapi32_ext.cpp      ^wave_857\b
 src/mpr.cpp               ^wave_857\b
+
+# Wave 864 (Win26100 COM surface parity: FTM IMarshal/IAgileObject, STA-in-MTA proxy, QI parity)
+tests/wave_864.c          ^wave_864\b
+src/com_server.h          ^(comrt|com_conformance_586|marshal|wave_860|wave_864)\b
+src/marshal.cpp           ^(marshal|com_conformance_586|wave_860|wave_864)\b
+src/com_runtime.cpp       ^(comrt|com_conformance_586|wave_853|wave_864)\b
+src/p123_com_classes.cpp  ^(p123_com_classes_489|wave_860|wave_864)\b
+src/p4_com_classes.cpp    ^(p4_com_classes_490|wave_864)\b
+src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_864)\b
+src/p2_web_mshtml_classes.cpp  ^(p2_2_web_mshtml_487|wave_864)\b
+src/p2_web_script_classes.cpp  ^(p2_2_web_xml_script_486|wave_864)\b
 src/credui.cpp            ^wave_857\b
 src/imagehlp.cpp          ^wave_857\b
 src/lzexpand.cpp          ^wave_857\b

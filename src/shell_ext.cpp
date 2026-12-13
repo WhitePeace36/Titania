@@ -8,6 +8,7 @@
 #include "user.h"
 #include "nls.h"
 #include "com.h"
+#include "com_server.h"
 #include "shell32_ns.h"
 #include <fcntl.h>
 #include <signal.h>
@@ -5056,7 +5057,11 @@ TT_GUID(CLSID_VirtualDesktopManager_, 0xaa509086, 0x5ca9, 0x4c25, 0x8f, 0x95, 0x
 TT_GUID(IID_IVirtualDesktopManager_, 0xa5cd92ff, 0x29be, 0x454c, 0x8d, 0x04, 0xd8, 0x28, 0x79, 0xfb, 0x3f, 0x1b);
 TT_GUID(desktop_id, 0x7469746e, 0x6961, 0x4400, 0x80, 0x00, 0x64, 0x65, 0x73, 0x6b, 0x00, 0x01);   /* the one desktop */
 struct VirtualDesktops final : tt::Com<VirtualDesktops, IVirtualDesktopManager_> {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IVirtualDesktopManager_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = qi(iid, out, { &IID_IVirtualDesktopManager_ });
+        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out, true) : hr;
+    }
     HRESULT WINAPI IsWindowOnCurrentVirtualDesktop(HWND h, BOOL *on) override
     {
         if (!on) return (HRESULT)0x80004003;

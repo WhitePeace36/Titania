@@ -2035,6 +2035,7 @@ run "wave_858 (Wave 858: Pass 26 KTM + NT Deep Win26100 parity: per-tx TxF file 
 run "wave_862 (Wave 862: Win11 26100 matrix error-code parity for tapi32, winscard, gdi32, user32)" "WAVE_862 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_862.exe
 run "wave_859 (Wave 859: x86 abi_delta stack balance + matrix host-crash & hang safety across shlwapi/threadpool/gdiplus/usp10/winsqlite3/dnsapi/rpcrt4/etw/huge-allocs)" "WAVE_859 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_859.exe
 run "wave_866 (Wave 866: Pass 27 Win26100 invariants: kernel32 EAT ordinals #1/#97, DuplicateHandle/NtDuplicateObject -4/-5/-6 rejection, RtlIsNameInExpression mid DOS_STAR, RtlQueryAtomInAtomTable NULL name len preservation, WNF well-known unwritten 0xC0000034, C:\\:evil ERROR_FILE_NOT_FOUND, RichEdit GTL_NUMBYTES CP_ACP, ProcessAppMemoryInfo/GetExitCodeThread AV & LSV, WinRT DecodeFromBase64String empty/unpadded)" "WAVE_866 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_866.exe
+run "wave_864 (Wave 864: Win26100 COM surface parity: FTM IMarshal/IAgileObject, cross-apartment STA-in-MTA proxy activation, QI & CLSID registration)" "WAVE_864 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_864.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

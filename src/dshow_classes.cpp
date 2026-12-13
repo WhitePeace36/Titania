@@ -3056,11 +3056,6 @@ public:
             *out = static_cast<ICreateDevEnum_ *>(this);
             return S_OK;
         }
-        if (g == IID_IPersist) {
-            AddRef();
-            *out = static_cast<IPersist_ *>(&persist_);
-            return S_OK;
-        }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI CreateClassEnumerator(const GUID &clsidDeviceClass, ttcom::IEnumMoniker **ppEnumMoniker, DWORD dwFlags) override
@@ -4089,9 +4084,28 @@ public:
     DWORD fcc_handler_ = 0;
     FilterPersistPropBagTearOff ppb_;
     MpegSplitStreamSelectTearOff sel_{ this };
+    struct PersistStreamTearOff final : tt::IUnknown {
+        TransformFilter *owner_;
+        explicit PersistStreamTearOff(TransformFilter *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        virtual HRESULT WINAPI GetClassID(GUID *clsid) { return owner_->GetClassID(clsid); }
+        virtual HRESULT WINAPI IsDirty() { return S_FALSE; }
+        virtual HRESULT WINAPI Load(void *pStm) { return pStm ? S_OK : E_INVALIDARG; }
+        virtual HRESULT WINAPI Save(void *pStm, BOOL) { return pStm ? S_OK : E_INVALIDARG; }
+        virtual HRESULT WINAPI GetSizeMax(uint64_t *pcbSize)
+        {
+            if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(*pcbSize))) return E_POINTER;
+            *pcbSize = 0;
+            return S_OK;
+        }
+    };
+    PersistStreamTearOff ps_{ this };
     bool expose_misc_;
     bool expose_ppb_;
     bool expose_sel_;
+    bool expose_pstream_;
     /* AudioRecord capture state: held samples while paused + streaming thread while running. */
     std::vector<IMediaSample_ *> rec_held_;
     HANDLE rec_thread_ = nullptr;
@@ -4195,7 +4209,8 @@ public:
                clsid == CLSID_AVICo ? &fcc_handler_ : nullptr),
           expose_misc_(misc_flags != 0),
           expose_ppb_(clsid == CLSID_AudioRecord || clsid == CLSID_AVICo || clsid == CLSID_ACMWrapper),
-          expose_sel_(clsid == CLSID_MPEG1Splitter)
+          expose_sel_(clsid == CLSID_MPEG1Splitter),
+          expose_pstream_(clsid == CLSID_AudioRecord || clsid == CLSID_ACMWrapper)
     {
         uint8_t in_fk = (clsid == CLSID_AVIDec) ? 1 : (clsid == CLSID_Colour) ? 2 :
                         (clsid == CLSID_CMpegAudioCodec || clsid == CLSID_MPEGLayer3Decoder) ? 3 :
@@ -4323,6 +4338,14 @@ public:
             AddRef();
             *out = static_cast<IAMStreamSelect_ *>(&sel_);
             return S_OK;
+        }
+        if (expose_pstream_) {
+            static const GUID kIID_IPersistStream = { 0x00000109, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+            if (iid == kIID_IPersistStream) {
+                AddRef();
+                *out = static_cast<PersistStreamTearOff *>(&ps_);
+                return S_OK;
+            }
         }
         *out = nullptr;
         return E_NOINTERFACE;
@@ -4561,11 +4584,6 @@ public:
         if (g == IID_IVMRWindowlessControl) {
             AddRef();
             *out = static_cast<IVMRWindowlessControl_ap *>(&windowless_);
-            return S_OK;
-        }
-        if (g == IID_IPersist) {
-            AddRef();
-            *out = static_cast<IPersist_ *>(&persist_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -5362,7 +5380,7 @@ public:
             *out = static_cast<IMediaSeeking_ *>(&seeking_);
             return S_OK;
         }
-        if (g == IID_IMediaPosition || g == IID_IDispatch_) {
+        if (g == IID_IMediaPosition) {
             AddRef();
             *out = static_cast<IMediaPosition_ *>(&pos_);
             return S_OK;
@@ -7289,7 +7307,7 @@ public:
             *out = static_cast<IAMMultiMediaStream_ *>(this);
             return S_OK;
         }
-        if (g == IID_IDirectShowStream_ || g == IID_IDispatch_) {
+        if (g == IID_IDirectShowStream_) {
             AddRef();
             *out = static_cast<IDirectShowStream_ *>(&dss_);
             return S_OK;
@@ -8159,6 +8177,24 @@ public:
     AviMuxInterleavingTearOff ilv_{ this };
     AviMuxSeekingTearOff seek_{ this };
     AviMuxPersistBagTearOff pbag_{ this };
+    struct AviDestPersistStream final : IPersistStream_ {
+        AviDestFilter *owner_;
+        explicit AviDestPersistStream(AviDestFilter *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *clsid) override { return owner_->GetClassID(clsid); }
+        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
+        HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
+        HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
+        {
+            if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(*pcbSize))) return E_POINTER;
+            *pcbSize = 0;
+            return S_OK;
+        }
+    };
+    AviDestPersistStream pstream_{ this };
     AviMuxPagesTearOff pages_{ this };
     LONG master_stream_ = -1;
     BOOL old_index_ = TRUE;
@@ -8196,6 +8232,11 @@ public:
         if (iid == IID_IPersistMediaPropertyBag_) {
             AddRef();
             *out = static_cast<IPersistMediaPropertyBag_ *>(&pbag_);
+            return S_OK;
+        }
+        if (iid == IID_IPersistStream_) {
+            AddRef();
+            *out = static_cast<IPersistStream_ *>(&pstream_);
             return S_OK;
         }
         if (iid == IID_ISpecifyPropertyPages_) {

@@ -591,6 +591,29 @@ public:
      * a lost device, and deadlocked against Run: lock_ -> started()). All the renderless state is
      * under it alone */
     pthread_mutex_t present_lock_;
+    struct PersistStreamTearOff final : IPersistStream_ {
+        VideoRenderer *owner_;
+        explicit PersistStreamTearOff(VideoRenderer *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *clsid) override
+        {
+            if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
+            *clsid = owner_->clsid_;
+            return S_OK;
+        }
+        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
+        HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
+        HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
+        {
+            if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
+            *pcbSize = 0;
+            return S_OK;
+        }
+    };
+    PersistStreamTearOff ps_{ this };
     bool warned_mt_ = false;
 
     VideoRenderer(const GUID &clsid, Kind k)
@@ -633,6 +656,10 @@ public:
         else if (iid == IID_IEVRFilterConfig && kind_ == KIND_EVR) p = static_cast<IEVRFilterConfig_ *>(&evc_);
         else if (iid == IID_IMFVideoRenderer && kind_ == KIND_EVR) p = static_cast<IMFVideoRenderer_ *>(&evr_);
         else if (iid == IID_IMediaEventSink && kind_ == KIND_EVR) p = static_cast<IMediaEventSink_ *>(&eve_);
+        else if (kind_ != KIND_VR) {
+            static const GUID kIID_IPersistStream = { 0x00000109, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+            if (iid == kIID_IPersistStream) p = static_cast<PersistStreamTearOff *>(&ps_);
+        }
         if (!p) return Renderer::query_extra(iid, out);
         AddRef();
         *out = p;

@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "com_server.h"
 #include "com_moniker.h"
 #include <cstring>
 #include <memory>
@@ -1324,6 +1325,20 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
         return S_OK;
     }
 
+    struct PersistTearOff final : IPersistStream_hl {
+        StdHlinkBrowseContext *owner_;
+        explicit PersistTearOff(StdHlinkBrowseContext *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *c) override { if (!c || !tt_mem_writable(c, sizeof(GUID))) return E_POINTER; *c = CLSID_StdHlinkBrowseCtx_; return S_OK; }
+        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI Load(IStream_hl *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Save(IStream_hl *, BOOL) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetSizeMax(uint64_t *cb) override { if (!cb || !tt_mem_writable(cb, sizeof(*cb))) return E_POINTER; *cb = 0; return S_OK; }
+    };
+    PersistTearOff persist_{ this };
+
 public:
     StdHlinkBrowseContext() { __atomic_add_fetch(&g_hlink_locks, 1, __ATOMIC_RELAXED); }
     ~StdHlinkBrowseContext()
@@ -1336,7 +1351,16 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IHlinkBrowseContext_hl });
+        HRESULT hr = qi(iid, out, { &IID_IHlinkBrowseContext_hl });
+        if (hr != E_NOINTERFACE) return hr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IPersist_hl) {
+            AddRef();
+            *out = static_cast<IPersistStream_hl *>(&persist_);
+            return S_OK;
+        }
+        return tt_com_qi_ftm(this, *piid, out);
     }
 
     HRESULT WINAPI Register(DWORD reserved, tt::IUnknown *piunk, ttcom::IMoniker *pimk, DWORD *pdwRegister) override

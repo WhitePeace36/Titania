@@ -369,6 +369,30 @@ static uint32_t other_bit(LONG code)
     return 0;
 }
 
+TT_GUID(IID_IPersistStream_q, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+class GraphPersistStream final : public IPersistStream_ {
+    tt::IUnknown *outer_;
+public:
+    explicit GraphPersistStream(tt::IUnknown *o) : outer_(o) {}
+    DS_DELEGATE_UNKNOWN(outer_)
+    HRESULT WINAPI GetClassID(GUID *clsid) override
+    {
+        if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
+        *clsid = CLSID_FilterGraph;
+        return S_OK;
+    }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
+    {
+        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
+        *pcbSize = 0;
+        return S_OK;
+    }
+};
+
 class Graph final : public tt::AggCom<Graph, IFilterGraph2_> {
 public:
     pthread_mutex_t lock_;
@@ -387,6 +411,7 @@ public:
     GraphVersionImpl gv_{ this, this };
     GraphVideoFrameStep vfs_{ this, this };
     GraphConfigImpl gc_{ this, this };
+    GraphPersistStream ps_{ this };
     ComBoxQ *site_ = nullptr;
     tt::IUnknown *mapper_unk_ = nullptr;
     LONG version_ = 0;
@@ -476,7 +501,8 @@ public:
         else if (iid == IID_IGraphVersion_) p = static_cast<IGraphVersion_ *>(&gv_);
         else if (iid == IID_IVideoFrameStep_) p = static_cast<IVideoFrameStep_ *>(&vfs_);
         else if (iid == IID_IGraphConfig_) p = static_cast<IGraphConfig_ *>(&gc_);
-        if (!p) { *out = nullptr; return E_NOINTERFACE; }
+        else if (iid == IID_IPersistStream_q) p = static_cast<IPersistStream_ *>(&ps_);
+        if (!p) return tt_com_qi_ftm(controlling_unknown(), iid, out);
         AddRef();
         *out = p;
         return S_OK;

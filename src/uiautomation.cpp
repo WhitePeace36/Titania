@@ -22,6 +22,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "com_server.h"
 #include "oleauto.h"
 #include "user.h"
 extern HWND tt_user_focus_window(void);
@@ -3969,8 +3970,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        if (is_v8_) return qi(iid, out, { &IID_IUIAutomation_, &IID_IUIAutomation2_ });
-        return qi(iid, out, { &IID_IUIAutomation_ });
+        HRESULT hr = is_v8_ ? qi(iid, out, { &IID_IUIAutomation_, &IID_IUIAutomation2_ })
+                            : qi(iid, out, { &IID_IUIAutomation_ });
+        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
     HRESULT WINAPI CompareElements(IUIAutomationElement_ *el1, IUIAutomationElement_ *el2, BOOL *areSame) override
     {

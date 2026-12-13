@@ -945,6 +945,40 @@ public:
     }
 };
 
+struct IPersistStream_ds : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *pStm) = 0;
+    virtual HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) = 0;
+};
+TT_GUID(IID_IPersist_ds,       0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStream_ds, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+class DmoPersistStream final : public IPersistStream_ds {
+public:
+    DmoState *st;
+    explicit DmoPersistStream(DmoState *s) : st(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->outer->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->outer->AddRef(); }
+    ULONG WINAPI Release() override { return st->outer->Release(); }
+    HRESULT WINAPI GetClassID(GUID *pClassID) override
+    {
+        if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER;
+        *pClassID = st->clsid;
+        return S_OK;
+    }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
+    {
+        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
+        *pcbSize = (ULONGLONG)st->nparams * sizeof(uint32_t);
+        return S_OK;
+    }
+};
+
 /* the DMO sub-objects of an effect; QueryInterface of the effect hands them out */
 struct DmoParts {
     DmoState st;
@@ -952,10 +986,12 @@ struct DmoParts {
     DmoInPlace mip{ &st };
     DmoParams mp{ &st };
     DmoParamInfo mpi{ &st };
+    DmoPersistStream ps{ &st };
     bool answer(const GUID &iid, void **out)
     {
         tt::IUnknown *r = iid == IID_IMediaObject_ ? static_cast<tt::IUnknown *>(&mo) : iid == IID_IMediaObjectInPlace_ ? static_cast<tt::IUnknown *>(&mip)
-                        : iid == IID_IMediaParams_ ? static_cast<tt::IUnknown *>(&mp) : iid == IID_IMediaParamInfo_ ? static_cast<tt::IUnknown *>(&mpi) : nullptr;
+                        : iid == IID_IMediaParams_ ? static_cast<tt::IUnknown *>(&mp) : iid == IID_IMediaParamInfo_ ? static_cast<tt::IUnknown *>(&mpi)
+                        : (iid == IID_IPersist_ds || iid == IID_IPersistStream_ds) ? static_cast<tt::IUnknown *>(&ps) : nullptr;
         if (!r) return false;
         st.outer->AddRef();
         *out = r;

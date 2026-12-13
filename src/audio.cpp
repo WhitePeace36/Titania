@@ -3098,7 +3098,11 @@ public:
         }
         return 1;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMMDeviceEnumerator }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = qi(iid, out, { &IID_IMMDeviceEnumerator });
+        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
+    }
     HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection **out) override
     {
         if (!out) return E_POINTER;

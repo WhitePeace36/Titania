@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "com_server.h"
 #include <ctype.h>
 #include <math.h>
 #include <pthread.h>
@@ -63,6 +64,14 @@ struct IPersistSerializedPropStorage_ : tt::IUnknown {
 struct IClassFactory_ps : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
+struct IPersistStream_ps : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *pStm) = 0;
+    virtual HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) = 0;
 };
 
 struct IPropertyDescription_ : tt::IUnknown {
@@ -652,8 +661,26 @@ std::vector<std::u16string> registered_schemas;
 /* ---- In-memory property store (IPropertyStore + IPropertyStoreCache + INamedPropertyStore + IPersistSerializedPropStorage) */
 
 const GUID IID_IPersistSerializedPropStorage_ = { 0xE318AD57, 0x0AA0, 0x450F, { 0xAC, 0xA5, 0x6F, 0xAB, 0x71, 0x03, 0xD9, 0x17 } };
+const GUID IID_IPersistStream_ps = { 0x00000109, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 
 class MemoryPropertyStore;
+struct PersistStreamTearOff final : IPersistStream_ps {
+    MemoryPropertyStore *owner;
+    explicit PersistStreamTearOff(MemoryPropertyStore *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetClassID(GUID *pClassID) override;
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *pStm) override { return pStm ? (HRESULT)0x80004001 : E_INVALIDARG_; }
+    HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? (HRESULT)0x80004001 : E_INVALIDARG_; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
+    {
+        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(*pcbSize))) return E_POINTER_;
+        *pcbSize = 0;
+        return S_OK;
+    }
+};
 struct SerializedStoreTearOff final : IPersistSerializedPropStorage_ {
     MemoryPropertyStore *owner;
     explicit SerializedStoreTearOff(MemoryPropertyStore *o) : owner(o) {}
@@ -693,6 +720,7 @@ class MemoryPropertyStore final : public IPropertyStoreCache_ {
     DWORD persist_flags_ = 0;
     SerializedStoreTearOff serialized_iface_{ this };
     NamedStoreTearOff named_iface_{ this };
+    PersistStreamTearOff persist_stream_iface_{ this };
 
     ~MemoryPropertyStore()
     {
@@ -733,8 +761,12 @@ public:
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
-        return E_NOINTERFACE_;
+        if (g == IID_IPersistStream_ps) {
+            *out = static_cast<IPersistStream_ps *>(&persist_stream_iface_);
+            AddRef();
+            return S_OK;
+        }
+        return tt_com_qi_ftm(static_cast<IPersistSerializedPropStorage_ *>(&serialized_iface_), g, out, true);
     }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1028,6 +1060,16 @@ HRESULT WINAPI NamedStoreTearOff::GetNamedValue(const WCHAR *pszName, PROPVARIAN
 HRESULT WINAPI NamedStoreTearOff::SetNamedValue(const WCHAR *pszName, const PROPVARIANT *pv) { return owner->set_named_value(pszName, pv); }
 HRESULT WINAPI NamedStoreTearOff::GetNameCount(DWORD *pdwCount) { return owner->get_name_count(pdwCount); }
 HRESULT WINAPI NamedStoreTearOff::GetNameAt(DWORD iProp, WCHAR **pbstrName) { return owner->get_name_at(iProp, pbstrName); }
+
+HRESULT WINAPI PersistStreamTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+ULONG WINAPI PersistStreamTearOff::AddRef() { return owner->AddRef(); }
+ULONG WINAPI PersistStreamTearOff::Release() { return owner->Release(); }
+HRESULT WINAPI PersistStreamTearOff::GetClassID(GUID *pClassID)
+{
+    if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER_;
+    *pClassID = CLSID_InMemoryPropertyStore_;
+    return S_OK;
+}
 
 class MemStoreFactory final : public IClassFactory_ps {
     LONG refs_ = 1;
@@ -3034,8 +3076,7 @@ public:
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
-        return E_NOINTERFACE_;
+        return tt_com_qi_ftm(this, g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override

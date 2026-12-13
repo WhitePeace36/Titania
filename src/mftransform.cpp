@@ -1428,7 +1428,10 @@ HRESULT Transform::inner_qi(const GUID &iid, void **out)
         }
         return tt_mf_ifaces::qi_videoproc_ext(vp, *piid, out);
     }
-    return qi(*piid, out, { &IID_IMFTransform });
+    HRESULT hr = qi(*piid, out, { &IID_IMFTransform });
+    if (hr == E_NOINTERFACE && info_->clsid == &CLSID_MSH264DecoderMFT)
+        return tt_com_qi_ftm(controlling_unknown(), *piid, out);
+    return hr;
 }
 }   /* namespace */
 

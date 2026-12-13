@@ -14,6 +14,7 @@
  * Value types follow WMI: strings and uint64 as VT_BSTR, uint16 and (u)int32 as VT_I4, sint8/16 VT_I2, booleans VT_BOOL.
  */
 #include "wmi_internal.h"
+#include "com_server.h"
 #include "proclist.h"
 #include "user.h"
 #include "fingerprint.h"
@@ -2123,7 +2124,11 @@ public:
     explicit Context(std::vector<entry> e) : entries_(std::move(e)) { init_recursive_mutex(&lock_); }
     ~Context() { pthread_mutex_destroy(&lock_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemContext }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = qi(iid, out, { &IID_IWbemContext });
+        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
+    }
     HRESULT WINAPI Clone(IWbemContext **copy) override
     {
         if (!copy) return WBEM_E_INVALID_PARAMETER;
@@ -2338,7 +2343,8 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IWbemClassObject, &IID_IWbemObjectAccess });
+        HRESULT hr = qi(iid, out, { &IID_IWbemClassObject, &IID_IWbemObjectAccess });
+        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
     HRESULT WINAPI GetQualifierSet(IWbemQualifierSet **q) override
     {

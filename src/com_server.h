@@ -4,6 +4,12 @@
 #include "com.h"
 HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out);   /* a builtin DLL's DllGetClassObject */
 HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out);   /* also where Windows loads the server itself (MFT activation) */
+/* Reusable FTM tear-off QueryInterface helper (marshal.cpp): handles IID_IMarshal / IID_IMarshal2
+ * (and IID_IAgileObject when with_agile is true) while preserving outer's canonical IUnknown identity. */
+HRESULT tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool with_agile = false);
+/* Wraps an STA-only object activated from an MTA thread in InprocProxyManager (marshal.cpp). */
+HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out);
+bool tt_com_is_builtin(const GUID &clsid);   /* misc.cpp */
 /* Keeps the multithreaded apartment alive: threads that never call CoInitialize are in it meanwhile, as beside the
  * Windows components that hold it (Media Foundation, DirectSound, the installer). The program's own CoInitialize still
  * returns S_OK on them. */

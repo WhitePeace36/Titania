@@ -217,6 +217,12 @@ struct IPin_ : tt::IUnknown {
     virtual HRESULT WINAPI NewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) = 0;
 };
 struct IPersist_ : tt::IUnknown { virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0; };
+struct IPersistStream_ : IPersist_ {
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *pStm) = 0;
+    virtual HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) = 0;
+};
 struct IMediaFilter_ : IPersist_ {
     virtual HRESULT WINAPI Stop() = 0;
     virtual HRESULT WINAPI Pause() = 0;

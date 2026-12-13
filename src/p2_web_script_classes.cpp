@@ -21299,11 +21299,94 @@ class HHCtrlObj final : public IHHCtrl_ {
         }
     };
 
+    struct PersistTearOff final : public IPersist_ {
+        HHCtrlObj *p_;
+        explicit PersistTearOff(HHCtrlObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *pclsid) override
+        {
+            if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_POINTER;
+            *pclsid = p_->clsid_;
+            return S_OK;
+        }
+    };
+    struct OleObjTearOff final : public IOleObject_SC_ {
+        struct SiteBox {
+            LONG refs = 1;
+            IUnknown *ptr;
+            explicit SiteBox(IUnknown *p) : ptr(p) {}
+            void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+            void unpin() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { if (ptr) ptr->Release(); delete this; } }
+        };
+        HHCtrlObj *p_;
+        pthread_mutex_t site_mu_ = PTHREAD_MUTEX_INITIALIZER;
+        SiteBox *site_ = nullptr;
+        explicit OleObjTearOff(HHCtrlObj *p) : p_(p) {}
+        ~OleObjTearOff() { if (site_) site_->unpin(); pthread_mutex_destroy(&site_mu_); }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI SetClientSite(IUnknown *s) override
+        {
+            SiteBox *nb = nullptr;
+            if (s) {
+                s->AddRef();
+                nb = new (std::nothrow) SiteBox(s);
+                if (!nb) { s->Release(); return E_OUTOFMEMORY; }
+            }
+            pthread_mutex_lock(&site_mu_);
+            SiteBox *old = site_;
+            site_ = nb;
+            pthread_mutex_unlock(&site_mu_);
+            if (old) old->unpin();
+            return S_OK;
+        }
+        HRESULT WINAPI GetClientSite(IUnknown **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            *pp = nullptr;
+            pthread_mutex_lock(&site_mu_);
+            SiteBox *b = site_;
+            if (b) b->pin();
+            pthread_mutex_unlock(&site_mu_);
+            if (b) {
+                if (b->ptr) { b->ptr->AddRef(); *pp = b->ptr; }
+                b->unpin();
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI SetHostNames(const WCHAR *, const WCHAR *) override { return S_OK; }
+        HRESULT WINAPI Close(DWORD) override { return S_OK; }
+        HRESULT WINAPI SetMoniker(DWORD, IUnknown *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetMoniker(DWORD, DWORD, IUnknown **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI InitFromData(IUnknown *, BOOL, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetClipboardData(DWORD, IUnknown **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI DoVerb(LONG, void *, IUnknown *, LONG, HWND, const void *) override { return S_OK; }
+        HRESULT WINAPI EnumVerbs(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI Update() override { return S_OK; }
+        HRESULT WINAPI IsUpToDate() override { return S_OK; }
+        HRESULT WINAPI GetUserClassID(GUID *pclsid) override { if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_POINTER; *pclsid = p_->clsid_; return S_OK; }
+        HRESULT WINAPI GetUserType(DWORD, WCHAR **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI SetExtent(DWORD, void *) override { return S_OK; }
+        HRESULT WINAPI GetExtent(DWORD, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Advise(IUnknown *, DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER; *c = 1; return S_OK; }
+        HRESULT WINAPI Unadvise(DWORD) override { return S_OK; }
+        HRESULT WINAPI EnumAdvise(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMiscStatus(DWORD, DWORD *st) override { if (!st || !tt_mem_writable(st, sizeof(DWORD))) return E_POINTER; *st = 0; return S_OK; }
+        HRESULT WINAPI SetColorScheme(void *) override { return S_OK; }
+    };
+
     LONG refs_ = 1;
     DWORD safety_ = 0;
+    GUID clsid_;
     SafetyTearOff safety_to_{ this };
+    PersistTearOff persist_to_{ this };
+    OleObjTearOff ole_to_{ this };
     ~HHCtrlObj() = default;
 public:
+    explicit HHCtrlObj(const GUID &c = CLSID_HHCtrl_) : clsid_(c) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
@@ -21314,6 +21397,12 @@ public:
         }
         if (*riid == IID_IObjectSafety_) {
             AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to_); return S_OK;
+        }
+        if (*riid == IID_IPersist_) {
+            AddRef(); *out = static_cast<IPersist_ *>(&persist_to_); return S_OK;
+        }
+        if (*riid == IID_IOleObject_) {
+            AddRef(); *out = static_cast<IOleObject_SC_ *>(&ole_to_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -22244,9 +22333,20 @@ TT_COM_CLASS(itss_MSFSStore,           CLSID_MSFSStore_,         create_simple<M
 TT_COM_CLASS(itss_MSITStore,           CLSID_MSITStore_,         create_simple<MSITStoreObj>);
 
 /* hhctrl.ocx (3) */
-TT_COM_CLASS(hhctrl_HHCtrl,            CLSID_HHCtrl_,            create_simple<HHCtrlObj>);
-TT_COM_CLASS(hhctrl_OldHHCtrl1,        CLSID_OldHHCtrl1_,        create_simple<HHCtrlObj>);
-TT_COM_CLASS(hhctrl_OldHHCtrl2,        CLSID_OldHHCtrl2_,        create_simple<HHCtrlObj>);
+template <const GUID *Clsid>
+static HRESULT create_hhctrl(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    auto *o = new (std::nothrow) HHCtrlObj(*Clsid);
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+TT_COM_CLASS(hhctrl_HHCtrl,            CLSID_HHCtrl_,            create_hhctrl<&CLSID_HHCtrl_>);
+TT_COM_CLASS(hhctrl_OldHHCtrl1,        CLSID_OldHHCtrl1_,        create_hhctrl<&CLSID_OldHHCtrl1_>);
+TT_COM_CLASS(hhctrl_OldHHCtrl2,        CLSID_OldHHCtrl2_,        create_hhctrl<&CLSID_OldHHCtrl2_>);
 
 /* scrobj (1) */
 TT_COM_CLASS(scrobj_TypeLib,           CLSID_ScriptletTypeLib_,  create_simple<ScriptletTypeLibObj>);

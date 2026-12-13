@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "com_server.h"
 #include "oleauto.h"
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
@@ -5411,7 +5412,7 @@ public:
                                                     200, nullptr, nullptr, *piid, out);
             if (hr == S_OK) return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(this, *piid, out);
     }
 
     HRESULT WINAPI GetClassID(GUID *c) override

@@ -13,6 +13,7 @@
  */
 #include "oleauto.h"
 #include "istream.h"
+#include "com_server.h"
 #include "p2_web_ifaces.h"
 #include "com_server.h"
 #include <cmath>
@@ -1350,6 +1351,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             *out = static_cast<::IStream_ *>(s);
             return true;
         }
+        if ((free_threaded || ver >= 6) && tt_com_qi_ftm(this, iid, out, ver >= 6) == S_OK) return true;
         return false;
     }
     void set_version(int v, bool ft)
@@ -2679,6 +2681,7 @@ struct ParseError final : IXMLDOMParseError2 {
             AddRef(); *out = this; return S_OK;
         }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -3327,6 +3330,7 @@ struct Implementation final : IXMLDOMImplementation {
         GUID g{}; memcpy(&g, piid, sizeof(GUID));
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Implementation)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -5048,6 +5052,7 @@ struct XslTemplate final : IXSLTemplate {
         GUID g{}; memcpy(&g, piid, sizeof(GUID));
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLTemplate)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -5150,6 +5155,7 @@ struct XslProcessor final : IXSLProcessor {
         GUID g{}; memcpy(&g, piid, sizeof(GUID));
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLProcessor)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -5426,6 +5432,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
             (ver >= 6 && same(g, clsid60))) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+        if (HRESULT fhr = tt_com_qi_ftm(this, g, out); fhr != E_NOINTERFACE) return fhr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }

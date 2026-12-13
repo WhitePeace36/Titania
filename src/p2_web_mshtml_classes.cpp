@@ -2325,8 +2325,33 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
     };
 
+    struct PersistFileSub final : public IPersistFile_m {
+        HtmlDocumentObj *o_;
+        explicit PersistFileSub(HtmlDocumentObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *pClassID) override
+        {
+            if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER;
+            *pClassID = o_->clsid_;
+            return S_OK;
+        }
+        HRESULT WINAPI IsDirty() override { return o_->persist_stream_.IsDirty(); }
+        HRESULT WINAPI Load(const WCHAR *pszFileName, DWORD) override { return pszFileName ? S_OK : E_POINTER; }
+        HRESULT WINAPI Save(const WCHAR *, BOOL) override { return S_OK; }
+        HRESULT WINAPI SaveCompleted(const WCHAR *) override { return S_OK; }
+        HRESULT WINAPI GetCurFile(WCHAR **ppszFileName) override
+        {
+            if (!ppszFileName || !tt_mem_writable(ppszFileName, sizeof(WCHAR *))) return E_POINTER;
+            *ppszFileName = nullptr;
+            return S_FALSE;
+        }
+    };
+
     MarkupServicesSub     markup_;
     PersistHistorySub     persist_history_;
+    PersistFileSub        persist_file_;
     ConnPointSub          conn_point_;
     ConnPointContainerSub cpc_;
     bool                  is_xmlview_ = false;
@@ -2337,7 +2362,7 @@ public:
     explicit HtmlDocumentObj(const GUID &clsid, bool xmlview = false)
         : clsid_(clsid), doc3_(this), persist_stream_(this), persist_moniker_(this),
           ole_obj_(this), ole_cmd_(this), site_sub_(this), markup_(this),
-          persist_history_(this), conn_point_(this), cpc_(this), is_xmlview_(xmlview) {}
+          persist_history_(this), persist_file_(this), conn_point_(this), cpc_(this), is_xmlview_(xmlview) {}
 
     ~HtmlDocumentObj()
     {
@@ -2417,8 +2442,11 @@ public:
         if (giid == IID_IHTMLDocument3_m) {
             AddRef(); *ppv = static_cast<IHTMLDocument3_m *>(&doc3_); return S_OK;
         }
-        if (giid == IID_IPersist_m || giid == IID_IPersistStreamInit_m) {
+        if (giid == IID_IPersistStreamInit_m || (giid == IID_IPersist_m && !(clsid_ == CLSID_Scriptlet))) {
             AddRef(); *ppv = static_cast<IPersistStreamInit_m *>(&persist_stream_); return S_OK;
+        }
+        if (giid == IID_IPersistFile_m && !(clsid_ == CLSID_Scriptlet) && !is_xmlview_) {
+            AddRef(); *ppv = static_cast<IPersistFile_m *>(&persist_file_); return S_OK;
         }
         if (giid == IID_IPersistMoniker_m) {
             AddRef(); *ppv = static_cast<IPersistMoniker_m *>(&persist_moniker_); return S_OK;
@@ -4390,23 +4418,29 @@ class PropertyPageObj final : public IPropertyPage_m {
     bool active_ = false;
     bool dirty_ = false;
 
-    struct PersistSub final : public IPersist_m {
+    struct DispSub final : public IDispatch {
         PropertyPageObj *o_;
-        explicit PersistSub(PropertyPageObj *o) : o_(o) {}
+        explicit DispSub(PropertyPageObj *o) : o_(o) {}
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
-        HRESULT WINAPI GetClassID(GUID *pClassID) override
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER; *ti = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT c, LCID, DISPID *rg) override
         {
-            if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER;
-            *pClassID = o_->clsid_;
-            return S_OK;
+            if (c) {
+                size_t bytes = 0;
+                if (!rg || !tt::checked_mul((size_t)c, sizeof(DISPID), &bytes) || !tt_mem_writable(rg, bytes)) return E_POINTER;
+                for (UINT i = 0; i < c; i++) rg[i] = -1;
+            }
+            return (HRESULT)0x80020006;
         }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003; }
     };
-    PersistSub persist_;
+    DispSub disp_;
 
 public:
-    PropertyPageObj(const GUID &clsid, const WCHAR *title) : clsid_(clsid), title_(title), persist_(this) {}
+    PropertyPageObj(const GUID &clsid, const WCHAR *title) : clsid_(clsid), title_(title), disp_(this) {}
     ~PropertyPageObj()
     {
         page_site_.reset();
@@ -4422,8 +4456,8 @@ public:
         if (giid == IID_IUnknown || giid == IID_IPropertyPage_m) {
             AddRef(); *ppv = static_cast<IPropertyPage_m *>(this); return S_OK;
         }
-        if (giid == IID_IPersist_m) {
-            AddRef(); *ppv = static_cast<IPersist_m *>(&persist_); return S_OK;
+        if (giid == IID_IDispatch_m) {
+            AddRef(); *ppv = static_cast<IDispatch *>(&disp_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -4672,12 +4706,31 @@ class GenericWebObj final : public IDispatch {
             return OLECMDERR_E_NOTSUPPORTED_m;
         }
     };
-    PersistSub persist_;
-    SiteSub    site_sub_;
-    CmdSub     cmd_sub_;
+    struct IClassFactory_m : tt::IUnknown {
+        virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **ppv) = 0;
+        virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
+    };
+    struct ClassFactorySub final : public IClassFactory_m {
+        GenericWebObj *o_;
+        explicit ClassFactorySub(GenericWebObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+            *ppv = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+    };
+    PersistSub      persist_;
+    SiteSub         site_sub_;
+    CmdSub          cmd_sub_;
+    ClassFactorySub cf_sub_;
 
 public:
-    explicit GenericWebObj(const GUID &clsid) : clsid_(clsid), persist_(this), site_sub_(this), cmd_sub_(this) {}
+    explicit GenericWebObj(const GUID &clsid) : clsid_(clsid), persist_(this), site_sub_(this), cmd_sub_(this), cf_sub_(this) {}
     ~GenericWebObj() { site_.reset(); pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -4685,10 +4738,19 @@ public:
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
         if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_m) {
+        const bool no_disp = (clsid_ == CLSID_IEFrame_Internet || clsid_ == CLSID_IntDitherer ||
+                              clsid_ == CLSID_CRecalcEngine || clsid_ == CLSID_TridentAPI ||
+                              clsid_ == CLSID_CoBMPFilter || clsid_ == CLSID_CHtmlComponentConstructor);
+        const bool no_persist = (clsid_ == CLSID_IntDitherer || clsid_ == CLSID_CRecalcEngine ||
+                                 clsid_ == CLSID_TridentAPI || clsid_ == CLSID_CoBMPFilter ||
+                                 clsid_ == CLSID_CHtmlComponentConstructor);
+        if (giid == IID_IUnknown || (!no_disp && giid == IID_IDispatch_m)) {
             AddRef(); *ppv = static_cast<IDispatch *>(this); return S_OK;
         }
-        if (giid == IID_IPersist_m) {
+        if (giid == IID_IClassFactory && clsid_ == CLSID_CHtmlComponentConstructor) {
+            AddRef(); *ppv = static_cast<IClassFactory_m *>(&cf_sub_); return S_OK;
+        }
+        if (!no_persist && giid == IID_IPersist_m) {
             AddRef(); *ppv = static_cast<IPersist_m *>(&persist_); return S_OK;
         }
         if (giid == IID_IObjectWithSite_m) {

@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "com.h"
+#include "com_server.h"
 #include "oleauto.h"
 #include "oaidl.h"
 #include <libxml/parser.h>
@@ -4960,10 +4961,82 @@ struct IOleLink_ : IUnknown {
     virtual HRESULT WINAPI Update(IUnknown *pbc) = 0;
 };
 
-/* 8.1 DfMarshal: delegates directly to Titania's existing StdMarshal (IMarshal) */
+/* 8.1 DfMarshal: delegates IMarshal to CoGetStandardMarshal and exposes IClassFactory (Win26100 qi=0x085) */
+struct IMarshal_p123 : IUnknown {
+    virtual HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) = 0;
+    virtual HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) = 0;
+    virtual HRESULT WINAPI MarshalInterface(void *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) = 0;
+    virtual HRESULT WINAPI UnmarshalInterface(void *st, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI ReleaseMarshalData(void *st) = 0;
+    virtual HRESULT WINAPI DisconnectObject(DWORD reserved) = 0;
+};
+struct IClassFactory_df : IUnknown {
+    virtual HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+static HRESULT create_df_marshal(const GUID &iid, void **out);
+class DfMarshalObj final : public IMarshal_p123 {
+    struct CfTearOff final : IClassFactory_df {
+        DfMarshalObj *owner_;
+        explicit CfTearOff(DfMarshalObj *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+            *out = nullptr;
+            if (outer) return CLASS_E_NOAGGREGATION;
+            const GUID *riid = tt_refiid_ptr(iid);
+            if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+            return create_df_marshal(*riid, out);
+        }
+        HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+    };
+    LONG refs_ = 1;
+    IMarshal_p123 *inner_;
+    CfTearOff cf_;
+public:
+    explicit DfMarshalObj(IMarshal_p123 *inner) : inner_(inner), cf_(this) {}
+    ~DfMarshalObj() { if (inner_) inner_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+        static const GUID kIID_IMarshal = { 0x00000003, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (*riid == IID_IUnknown || *riid == kIID_IMarshal) {
+            AddRef(); *out = static_cast<IMarshal_p123 *>(this); return S_OK;
+        }
+        if (*riid == IID_IClassFactory) {
+            AddRef(); *out = static_cast<IClassFactory_df *>(&cf_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override { return inner_->GetUnmarshalClass(iid, pv, ctx, pvctx, flags, clsid); }
+    HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override { return inner_->GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size); }
+    HRESULT WINAPI MarshalInterface(void *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override { return inner_->MarshalInterface(st, iid, pv, ctx, pvctx, flags); }
+    HRESULT WINAPI UnmarshalInterface(void *st, const GUID &iid, void **out) override { return inner_->UnmarshalInterface(st, iid, out); }
+    HRESULT WINAPI ReleaseMarshalData(void *st) override { return inner_->ReleaseMarshalData(st); }
+    HRESULT WINAPI DisconnectObject(DWORD reserved) override { return inner_->DisconnectObject(reserved); }
+};
 static HRESULT create_df_marshal(const GUID &iid, void **out)
 {
-    return tt_com_create(CLSID_StdMarshal_Ref_, iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    auto gsm = api_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, void *, DWORD, IMarshal_p123 **)>("ole32", "CoGetStandardMarshal");
+    if (!gsm) return E_UNEXPECTED_;
+    IMarshal_p123 *inner = nullptr;
+    HRESULT hr = gsm(&IID_IUnknown, nullptr, 0, nullptr, 0, &inner);
+    if (hr < 0 || !inner) return hr < 0 ? hr : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) DfMarshalObj(inner);
+    if (!obj) { inner->Release(); return E_OUTOFMEMORY; }
+    hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
 }
 
 /* 8.2 PackagerMoniker */
@@ -5090,14 +5163,20 @@ public:
     }
 };
 
-/* 8.3 & 8.4 Picture_Dib & Picture_Metafile: delegate to OleCreatePictureIndirect */
+/* 8.3 & 8.4 Picture_Dib & Picture_Metafile: OLE static picture handlers (OleCreateDefaultHandler qi=0x0c9;
+ * falls back to OleCreatePictureIndirect when IPicture is requested directly) */
+template <const GUID *Clsid>
 static HRESULT create_static_picture(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    auto fn = api_fn<HRESULT (WINAPI *)(void *, const GUID *, BOOL, void **)>("oleaut32", "OleCreatePictureIndirect");
-    if (!fn) return E_UNEXPECTED_;
-    return fn(nullptr, &iid, FALSE, out);
+    static const GUID kIID_IPicture = { 0x7BF80980, 0xBF32, 0x101A, { 0x8B, 0xBB, 0x00, 0xAA, 0x00, 0x30, 0x0C, 0xAB } };
+    if (iid == kIID_IPicture) {
+        auto fn = api_fn<HRESULT (WINAPI *)(void *, const GUID *, BOOL, void **)>("oleaut32", "OleCreatePictureIndirect");
+        return fn ? fn(nullptr, &iid, FALSE, out) : E_UNEXPECTED_;
+    }
+    auto odh = api_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler");
+    return odh ? odh(Clsid, nullptr, &iid, out) : E_UNEXPECTED_;
 }
 
 /* 8.5 StdOleLink */
@@ -5344,10 +5423,13 @@ struct IPSFactoryBuffer_ : IUnknown {
 
 class OleAutPSFactoryObj final : public IPSFactoryBuffer_ {
     LONG refs_ = 1;
+    bool ftm_ = false;
 public:
+    explicit OleAutPSFactoryObj(bool ftm = false) : ftm_(ftm) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IPSFactoryBuffer_ });
+        HRESULT hr = safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IPSFactoryBuffer_ });
+        return (hr == E_NOINTERFACE && ftm_) ? tt_com_qi_ftm(this, iid, out) : hr;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -5752,7 +5834,7 @@ public:
         if (*riid == IID_IParseDisplayName_ && !is_parsed_) {
             AddRef(); *out = static_cast<IParseDisplayName_ *>(&parse_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(static_cast<IMoniker_ *>(this), *riid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -6334,7 +6416,8 @@ class SharedPropertyGroupManagerObj final : public ISharedPropertyGroupManager_ 
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_ISharedPropertyGroupManager_ });
+        HRESULT hr = safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_ISharedPropertyGroupManager_ });
+        return hr == E_NOINTERFACE ? tt_com_qi_ftm(this, iid, out) : hr;
     }
     void grab_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -6847,12 +6930,22 @@ TT_COM_CLASS(adsldp_LDAP,                        CLSID_LDAP_,                   
 /* 8. ole32 (5) */
 TT_COM_CLASS(ole32_DfMarshal,                    CLSID_DfMarshal_,                  create_df_marshal);
 TT_COM_CLASS(ole32_PackagerMoniker,              CLSID_PackagerMoniker_,            create_simple<PackagerMonikerObj>);
-TT_COM_CLASS(ole32_Picture_Dib,                  CLSID_Picture_Dib_,                create_static_picture);
-TT_COM_CLASS(ole32_Picture_Metafile,             CLSID_Picture_Metafile_,           create_static_picture);
+TT_COM_CLASS(ole32_Picture_Dib,                  CLSID_Picture_Dib_,                create_static_picture<&CLSID_Picture_Dib_>);
+TT_COM_CLASS(ole32_Picture_Metafile,             CLSID_Picture_Metafile_,           create_static_picture<&CLSID_Picture_Metafile_>);
 TT_COM_CLASS(ole32_StdOleLink,                   CLSID_StdOleLink_,                 create_simple<StdOleLinkObj>);
 
 /* 9. oleaut32 (6) */
-TT_COM_CLASS(oleaut32_CLSID_RecordInfo,          CLSID_RecordInfo_,                 create_simple<OleAutPSFactoryObj>);
+static HRESULT create_record_info_factory(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    auto *obj = new (std::nothrow) OleAutPSFactoryObj(true);
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+TT_COM_CLASS(oleaut32_CLSID_RecordInfo,          CLSID_RecordInfo_,                 create_record_info_factory);
 TT_COM_CLASS(oleaut32_OldFont,                   CLSID_OldFont_,                    create_old_font);
 TT_COM_CLASS(oleaut32_PSEnumVariant,             CLSID_PSEnumVariant_,              create_simple<OleAutPSFactoryObj>);
 TT_COM_CLASS(oleaut32_PSTypeComp,                CLSID_PSTypeComp_,                 create_simple<OleAutPSFactoryObj>);

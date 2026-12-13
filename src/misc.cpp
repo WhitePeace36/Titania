@@ -1020,6 +1020,13 @@ void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj)
     custom_class_objs = e;
 }
 
+bool tt_com_is_builtin(const GUID &clsid)
+{
+    for (custom_class_obj_entry *e = custom_class_objs; e; e = e->next)
+        if (*e->clsid == clsid) return true;
+    return com_find(clsid) != nullptr;
+}
+
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
     for (custom_class_obj_entry *e = custom_class_objs; e; e = e->next)

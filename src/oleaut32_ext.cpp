@@ -7,6 +7,7 @@
  * (ICreateTypeLib2 / ICreateTypeInfo2 with MSFT .tlb writer round-tripping through LoadTypeLib).
  */
 #include "oaidl.h"
+#include "com_server.h"
 #include "nls.h"
 #include "istream.h"
 #include "snap_enum.h"
@@ -1285,6 +1286,28 @@ struct OleFontDispTearOff final : IDispatch {
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override;
 };
 
+struct OleFontPersistTearOff final : IPersistStream_pic {
+    OleFontImpl *o;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetClassID(GUID *pClassID) override
+    {
+        if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER;
+        *pClassID = CLSID_StdFont_;
+        return S_OK;
+    }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(IStream_ *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI Save(IStream_ *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
+    {
+        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
+        *pcbSize = 32;
+        return S_OK;
+    }
+};
+
 TT_GUID(IID_IConnectionPointContainer_, 0xB196B284, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
 TT_GUID(IID_IConnectionPoint_,   0xB196B286, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
 TT_GUID(IID_IEnumConnections_, 0xB196B287, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
@@ -1435,10 +1458,11 @@ struct OleFontImpl final : IFont_ {
     HANDLE hfont = nullptr;   /* realized HFONT (one internal cache reference) */
     bool dirty = true;        /* attributes changed since hfont was realized */
     OleFontDispTearOff disp;
+    OleFontPersistTearOff persist;
     FontPoints points;
     void changed(LONG dispid);   /* tells the sinks, after a property was set; no lock held */
 
-    OleFontImpl() { disp.o = points.o = points.events.o = points.notify.o = this; points.events.iid = &IID_IFontEventsDisp_; points.notify.iid = &IID_IPropertyNotifySink_; hfont_font_created(); }
+    OleFontImpl() { disp.o = persist.o = points.o = points.events.o = points.notify.o = this; points.events.iid = &IID_IFontEventsDisp_; points.notify.iid = &IID_IPropertyNotifySink_; hfont_font_created(); }
     ~OleFontImpl()
     {
         hfont_font_destroyed(hfont);
@@ -1485,6 +1509,9 @@ struct OleFontImpl final : IFont_ {
         }
         if (*piid == IID_IFontDisp_ || *piid == IID_IDispatch_ext) {
             AddRef(); *out = static_cast<IDispatch *>(&disp); return S_OK;
+        }
+        if (*piid == IID_IPersist_ || *piid == IID_IPersistStream_) {
+            AddRef(); *out = static_cast<IPersistStream_pic *>(&persist); return S_OK;
         }
         if (*piid == IID_IConnectionPointContainer_) { AddRef(); *out = &points; return S_OK; }
         *out = nullptr;
@@ -1721,6 +1748,9 @@ void OleFontImpl::changed(LONG dispid)
 HRESULT WINAPI OleFontDispTearOff::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 ULONG WINAPI OleFontDispTearOff::AddRef() { return o->AddRef(); }
 ULONG WINAPI OleFontDispTearOff::Release() { return o->Release(); }
+HRESULT WINAPI OleFontPersistTearOff::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
+ULONG WINAPI OleFontPersistTearOff::AddRef() { return o->AddRef(); }
+ULONG WINAPI OleFontPersistTearOff::Release() { return o->Release(); }
 HRESULT WINAPI OleFontDispTearOff::GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids)
 {
     if (!names || !ids || !n) return E_INVALIDARG;
@@ -2090,11 +2120,10 @@ struct OlePictureImpl final : IPicture_ {
         if (*piid == IID_IPictureDisp_ || *piid == IID_IDispatch_ext) {
             AddRef(); *out = static_cast<IDispatch *>(&disp); return S_OK;
         }
-        if (*piid == IID_IPersist_ || *piid == IID_IPersistStream_) {
+        if (*piid == IID_IPersistStream_) {
             AddRef(); *out = static_cast<IPersistStream_pic *>(&persist); return S_OK;
         }
-        *out = nullptr;
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(this, *piid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override

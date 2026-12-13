@@ -9,6 +9,7 @@
  * shortcuts changed.
  */
 #include "com.h"
+#include "com_server.h"
 #include "istream.h"
 #include "lnk.h"
 #include "nls.h"
@@ -312,8 +313,8 @@ public:
         else if (id == IID_IPersistStream_) r = static_cast<IPersistStream_ *>(&ps);
         else if (id == IID_IShellLinkDataList_) r = static_cast<IShellLinkDataList_ *>(&dl);
         else if (id == IID_IPropertyStore_) r = static_cast<IPropertyStore_sl *>(&props);
+        if (!r) return tt_com_qi_ftm(static_cast<IShellLinkW_ *>(this), id, out);
         *out = r;
-        if (!r) return E_NOINTERFACE;
         AddRef();
         return S_OK;
     }

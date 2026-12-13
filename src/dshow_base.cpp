@@ -1472,6 +1472,20 @@ HRESULT Renderer::new_segment(InputPin *, REFERENCE_TIME, REFERENCE_TIME, double
 
 namespace {
 class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
+    struct PersistTearOff final : IPersist_ {
+        SystemClock *owner_;
+        explicit PersistTearOff(SystemClock *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *clsid) override
+        {
+            if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
+            *clsid = CLSID_SystemClock;
+            return S_OK;
+        }
+    };
+    PersistTearOff persist_{ this };
     struct Advise { DWORD_PTR id; REFERENCE_TIME due, period; HANDLE h; };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
@@ -1533,7 +1547,16 @@ public:
         pthread_mutex_unlock(&lock_);
         thread_join(thread_);
     }
-    HRESULT inner_qi(const GUID &iid, void **out) { return qi(iid, out, { &IID_IReferenceClock }); }
+    HRESULT inner_qi(const GUID &iid, void **out)
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IPersist) {
+            AddRef();
+            *out = static_cast<IPersist_ *>(&persist_);
+            return S_OK;
+        }
+        return qi(iid, out, { &IID_IReferenceClock });
+    }
     HRESULT WINAPI GetTime(REFERENCE_TIME *t) override
     {
         if (!t) return E_POINTER;

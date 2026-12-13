@@ -34,6 +34,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "com_server.h"
 #include "winrt.h"
 #include "oleauto.h"
 #include "fingerprint.h"
@@ -225,6 +226,9 @@ TT_GUID(IID_IDispatch_,       0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00
 TT_GUID(IID_IEnumUnknown_,    0x00000100, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumString_,     0x00000101, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersist_,        0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStream_,  0x00000109, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistFile_,    0x0000010b, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IOleObject_,      0x00000112, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleWindow_,      0x00000114, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistFolder_,  0x000214ea, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistFolder2_, 0x1ac3d9f0, 0x175c, 0x11d1, 0x95, 0xbe, 0x00, 0x60, 0x97, 0x97, 0xea, 0x4f);
@@ -250,6 +254,169 @@ struct IPersistFolder2_ : IPersistFolder_ {
 struct IPersistIDList_ : IPersist_ {
     virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;
     virtual HRESULT WINAPI GetIDList(void **ppidl) = 0;
+};
+
+struct IPersistStream_ : IPersist_ {
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *pStm) = 0;
+    virtual HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) = 0;
+};
+
+struct IPersistFile_ : IPersist_ {
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(const WCHAR *pszFileName, DWORD dwMode) = 0;
+    virtual HRESULT WINAPI Save(const WCHAR *pszFileName, BOOL fRemember) = 0;
+    virtual HRESULT WINAPI SaveCompleted(const WCHAR *pszFileName) = 0;
+    virtual HRESULT WINAPI GetCurFile(WCHAR **ppszFileName) = 0;
+};
+
+struct IOleObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetClientSite(tt::IUnknown *pClientSite) = 0;
+    virtual HRESULT WINAPI GetClientSite(tt::IUnknown **ppClientSite) = 0;
+    virtual HRESULT WINAPI SetHostNames(const WCHAR *, const WCHAR *) = 0;
+    virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
+    virtual HRESULT WINAPI SetMoniker(DWORD, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI GetMoniker(DWORD, DWORD, tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI InitFromData(tt::IUnknown *, BOOL, DWORD) = 0;
+    virtual HRESULT WINAPI GetClipboardData(DWORD, tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI DoVerb(LONG, void *, tt::IUnknown *, LONG, HWND, const void *) = 0;
+    virtual HRESULT WINAPI EnumVerbs(void **) = 0;
+    virtual HRESULT WINAPI Update() = 0;
+    virtual HRESULT WINAPI IsUpToDate() = 0;
+    virtual HRESULT WINAPI GetUserClassID(GUID *pClsid) = 0;
+    virtual HRESULT WINAPI GetUserType(DWORD, WCHAR **) = 0;
+    virtual HRESULT WINAPI SetExtent(DWORD, void *) = 0;
+    virtual HRESULT WINAPI GetExtent(DWORD, void *) = 0;
+    virtual HRESULT WINAPI Advise(tt::IUnknown *, DWORD *) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD) = 0;
+    virtual HRESULT WINAPI EnumAdvise(void **) = 0;
+    virtual HRESULT WINAPI GetMiscStatus(DWORD, DWORD *) = 0;
+    virtual HRESULT WINAPI SetColorScheme(void *) = 0;
+};
+
+template <class Owner>
+struct P2PersistTearOff final : public IPersist_ {
+    Owner *owner_;
+    const GUID *clsid_;
+    P2PersistTearOff(Owner *o, const GUID *c) : owner_(o), clsid_(c) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = *clsid_; return S_OK; }
+};
+
+template <class Owner>
+struct P2PersistStreamTearOff final : public IPersistStream_ {
+    Owner *owner_;
+    const GUID *clsid_;
+    P2PersistStreamTearOff(Owner *o, const GUID *c) : owner_(o), clsid_(c) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = *clsid_; return S_OK; }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_POINTER; }
+    HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetSizeMax(uint64_t *pcb) override { if (!probe_write(pcb)) return E_POINTER; *pcb = 0; return S_OK; }
+};
+
+template <class Owner>
+struct P2PersistFileTearOff final : public IPersistFile_ {
+    Owner *owner_;
+    const GUID *clsid_;
+    P2PersistFileTearOff(Owner *o, const GUID *c) : owner_(o), clsid_(c) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI GetClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = *clsid_; return S_OK; }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(const WCHAR *p, DWORD) override { return p ? S_OK : E_POINTER; }
+    HRESULT WINAPI Save(const WCHAR *, BOOL) override { return S_OK; }
+    HRESULT WINAPI SaveCompleted(const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI GetCurFile(WCHAR **pp) override { if (!probe_out_ptr((void **)pp)) return E_POINTER; return S_FALSE; }
+};
+
+template <class Owner>
+struct P2NullDispatchTearOff final : public IDispatch {
+    Owner *owner_;
+    explicit P2NullDispatchTearOff(Owner *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!probe_write(n)) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return probe_out_ptr((void **)ti) ? E_NOTIMPL : E_POINTER; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, LCID, DISPID *rg) override
+    {
+        if (cNames) {
+            size_t bytes = 0;
+            if (!rg || !tt::checked_mul((size_t)cNames, sizeof(DISPID), &bytes) || !tt_mem_writable(rg, bytes))
+                return E_POINTER;
+            for (UINT i = 0; i < cNames; i++) rg[i] = -1;
+        }
+        return (HRESULT)0x80020006 /* DISP_E_UNKNOWNNAME */;
+    }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003; }
+};
+
+template <class Owner>
+struct P2OleObjectTearOff final : public IOleObject_ {
+    Owner *owner_;
+    const GUID *clsid_;
+    pthread_mutex_t site_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    ComBox *site_ = nullptr;
+    P2OleObjectTearOff(Owner *o, const GUID *c) : owner_(o), clsid_(c) {}
+    ~P2OleObjectTearOff() { if (site_) site_->unpin(); pthread_mutex_destroy(&site_mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI SetClientSite(tt::IUnknown *s) override
+    {
+        ComBox *nb = nullptr;
+        if (s) {
+            s->AddRef();
+            nb = new (std::nothrow) ComBox(s);
+            if (!nb) { s->Release(); return E_OUTOFMEMORY; }
+        }
+        pthread_mutex_lock(&site_mu_);
+        ComBox *old = site_;
+        site_ = nb;
+        pthread_mutex_unlock(&site_mu_);
+        if (old) old->unpin();
+        return S_OK;
+    }
+    HRESULT WINAPI GetClientSite(tt::IUnknown **pp) override
+    {
+        if (!probe_out_ptr((void **)pp)) return E_POINTER;
+        pthread_mutex_lock(&site_mu_);
+        ComBox *b = site_;
+        if (b) b->pin();
+        pthread_mutex_unlock(&site_mu_);
+        if (b) {
+            if (b->ptr) { b->ptr->AddRef(); *pp = b->ptr; }
+            b->unpin();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI SetHostNames(const WCHAR *, const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI Close(DWORD) override { return S_OK; }
+    HRESULT WINAPI SetMoniker(DWORD, tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMoniker(DWORD, DWORD, tt::IUnknown **pp) override { if (probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI InitFromData(tt::IUnknown *, BOOL, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetClipboardData(DWORD, tt::IUnknown **pp) override { if (probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI DoVerb(LONG, void *, tt::IUnknown *, LONG, HWND, const void *) override { return S_OK; }
+    HRESULT WINAPI EnumVerbs(void **pp) override { if (probe_out_ptr(pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI Update() override { return S_OK; }
+    HRESULT WINAPI IsUpToDate() override { return S_OK; }
+    HRESULT WINAPI GetUserClassID(GUID *p) override { if (!probe_write(p)) return E_POINTER; *p = *clsid_; return S_OK; }
+    HRESULT WINAPI GetUserType(DWORD, WCHAR **pp) override { if (probe_out_ptr((void **)pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI SetExtent(DWORD, void *) override { return S_OK; }
+    HRESULT WINAPI GetExtent(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Advise(tt::IUnknown *, DWORD *c) override { if (!probe_write(c)) return E_POINTER; *c = 1; return S_OK; }
+    HRESULT WINAPI Unadvise(DWORD) override { return S_OK; }
+    HRESULT WINAPI EnumAdvise(void **pp) override { if (probe_out_ptr(pp)) {} return E_NOTIMPL; }
+    HRESULT WINAPI GetMiscStatus(DWORD, DWORD *st) override { if (!probe_write(st)) return E_POINTER; *st = 0; return S_OK; }
+    HRESULT WINAPI SetColorScheme(void *) override { return S_OK; }
 };
 
 struct IOleWindow_ : tt::IUnknown {
@@ -2774,7 +2941,7 @@ public:
             *ppv = static_cast<IDirectManipulationCompositor_ *>(this);
             return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(this, id, ppv, true);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3487,7 +3654,7 @@ public:
             *ppv = static_cast<IUIAutomationRegistrar_ *>(this);
             return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(this, id, ppv);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3802,6 +3969,7 @@ class ACLMultiImpl final : public IACList_ {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ObjMgrTearOff objmgr_;
     EnumTearOff enumstr_;
+    P2PersistTearOff<ACLMultiImpl> persist_;
     std::vector<ComBox *> items_;
     size_t cur_idx_ = 0;
 
@@ -3812,7 +3980,7 @@ class ACLMultiImpl final : public IACList_ {
     }
 
 public:
-    ACLMultiImpl() : objmgr_(this), enumstr_(this) {}
+    ACLMultiImpl() : objmgr_(this), enumstr_(this), persist_(this, &CLSID_ACLMulti_) {}
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -3832,6 +4000,11 @@ public:
         if (id == IID_IEnumString_) {
             AddRef();
             *ppv = static_cast<IEnumString_ *>(&enumstr_);
+            return S_OK;
+        }
+        if (id == IID_IPersist_) {
+            AddRef();
+            *ppv = static_cast<IPersist_ *>(&persist_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -5094,7 +5267,7 @@ public:
             *ppv = static_cast<ISharedBitmap_ *>(this);
             return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_com_qi_ftm(this, id, ppv);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -5777,6 +5950,7 @@ class ShellNameSpaceImpl final : public IShellNameSpace_ {
     ULONG tv_flags_ = 0;
     std::u16string cols_;
     VariantBox *root_ = nullptr;
+    P2OleObjectTearOff<ShellNameSpaceImpl> ole_obj_{ this, &CLSID_ShellNameSpace_ };
     ~ShellNameSpaceImpl() { if (root_) root_->unpin(); pthread_mutex_destroy(&mu_); }
 public:
     ShellNameSpaceImpl() = default;
@@ -5787,6 +5961,9 @@ public:
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellFavoritesNameSpace_ || id == IID_IShellNameSpace_) {
             AddRef(); *ppv = static_cast<IShellNameSpace_ *>(this); return S_OK;
+        }
+        if (id == IID_IOleObject_) {
+            AddRef(); *ppv = static_cast<IOleObject_ *>(&ole_obj_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -6633,6 +6810,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     DropDownTearOff dd_{ this };
+    P2NullDispatchTearOff<AutoCompleteImpl> disp_{ this };
     HWND edit_ = nullptr;
     bool inited_ = false;
     tt::IUnknown *acl_ = nullptr;
@@ -6658,6 +6836,9 @@ public:
         }
         if (id == IID_IAutoCompleteDropDown_) {
             AddRef(); *ppv = static_cast<IAutoCompleteDropDown_ *>(&dd_); return S_OK;
+        }
+        if (id == IID_IDispatch_) {
+            AddRef(); *ppv = static_cast<IDispatch *>(&disp_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -6913,6 +7094,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
     SiteTearOff site_if_{ this };
     InputTearOff input_if_{ this };
     CpcTearOff cpc_if_{ this };
+    P2PersistTearOff<ExplorerBrowserImpl> persist_if_{ this, &CLSID_ExplorerBrowser_ };
     HWND parent_ = nullptr;
     HWND hwnd_ = nullptr;
     RECT_ rect_ = { 0, 0, 0, 0 };
@@ -7011,6 +7193,9 @@ public:
         }
         if (id == IID_IConnectionPointContainer_p2) {
             AddRef(); *ppv = static_cast<IConnectionPointContainer_p2 *>(&cpc_if_); return S_OK;
+        }
+        if (id == IID_IPersist_) {
+            AddRef(); *ppv = static_cast<IPersist_ *>(&persist_if_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -9449,8 +9634,12 @@ struct IShellFolderViewDual_ : IDispatch {
 
 class ShellFolderViewDualImpl final : public IShellFolderViewDual_ {
     LONG refs_ = 1;
+    bool is_oc_ = false;
+    P2PersistTearOff<ShellFolderViewDualImpl> persist_{ this, &CLSID_ShellFolderViewOC_ };
+    P2OleObjectTearOff<ShellFolderViewDualImpl> ole_obj_{ this, &CLSID_ShellFolderViewOC_ };
     ~ShellFolderViewDualImpl() = default;
 public:
+    explicit ShellFolderViewDualImpl(bool is_oc = false) : is_oc_(is_oc) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -9459,6 +9648,12 @@ public:
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellFolderViewDual_ ||
             id == IID_IShellFolderViewDual2_ || id == IID_IShellFolderViewDual3_) {
             AddRef(); *ppv = static_cast<IShellFolderViewDual_ *>(this); return S_OK;
+        }
+        if (is_oc_ && id == IID_IPersist_) {
+            AddRef(); *ppv = static_cast<IPersist_ *>(&persist_); return S_OK;
+        }
+        if (is_oc_ && id == IID_IOleObject_) {
+            AddRef(); *ppv = static_cast<IOleObject_ *>(&ole_obj_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -9558,6 +9753,7 @@ class ShellItemComImpl final : public IShellItem_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     PersistTearOff persist_;
+    P2PersistStreamTearOff<ShellItemComImpl> pstm_;
     void *pidl_ = nullptr;
 
     ~ShellItemComImpl()
@@ -9570,7 +9766,7 @@ class ShellItemComImpl final : public IShellItem_ {
     }
 
 public:
-    ShellItemComImpl() : persist_(this) {}
+    ShellItemComImpl() : persist_(this), pstm_(this, &CLSID_ShellItem_) {}
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -9583,7 +9779,10 @@ public:
         if (id == IID_IPersist_ || id == IID_IPersistIDList_) {
             AddRef(); *ppv = static_cast<IPersistIDList_ *>(&persist_); return S_OK;
         }
-        return E_NOINTERFACE;
+        if (id == IID_IPersistStream_) {
+            AddRef(); *ppv = static_cast<IPersistStream_ *>(&pstm_); return S_OK;
+        }
+        return tt_com_qi_ftm(this, id, ppv);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -9681,6 +9880,8 @@ class VirtualShellFolderImpl final : public IShellFolder_ {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     PersistTearOff persist_;
     GUID clsid_;
+    P2PersistStreamTearOff<VirtualShellFolderImpl> pstm_;
+    P2PersistFileTearOff<VirtualShellFolderImpl> pfile_;
     void *pidl_ = nullptr;
 
     ~VirtualShellFolderImpl()
@@ -9693,7 +9894,7 @@ class VirtualShellFolderImpl final : public IShellFolder_ {
     }
 
 public:
-    explicit VirtualShellFolderImpl(const GUID &c) : persist_(this), clsid_(c) {}
+    explicit VirtualShellFolderImpl(const GUID &c) : persist_(this), clsid_(c), pstm_(this, &clsid_), pfile_(this, &clsid_) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -9702,8 +9903,13 @@ public:
         if (id == IID_IUnknown || id == IID_IShellFolder_) {
             AddRef(); *ppv = static_cast<IShellFolder_ *>(this); return S_OK;
         }
-        if (id == IID_IPersist_ || id == IID_IPersistFolder_ || id == IID_IPersistFolder2_) {
+        if (id == IID_IPersistFolder_ || id == IID_IPersistFolder2_ ||
+            (id == IID_IPersist_ && !(clsid_ == CLSID_Printers_))) {
             AddRef(); *ppv = static_cast<IPersistFolder2_ *>(&persist_); return S_OK;
+        }
+        if (clsid_ == CLSID_FolderShortcut_) {
+            if (id == IID_IPersistStream_) { AddRef(); *ppv = static_cast<IPersistStream_ *>(&pstm_); return S_OK; }
+            if (id == IID_IPersistFile_)   { AddRef(); *ppv = static_cast<IPersistFile_ *>(&pfile_); return S_OK; }
         }
         return E_NOINTERFACE;
     }
@@ -10664,8 +10870,18 @@ TT_COM_CLASS(Printers,                           CLSID_Printers_,               
 TT_COM_CLASS(RecycleBin,                         CLSID_RecycleBin_,                         (create_com_obj_clsid<VirtualShellFolderImpl, &CLSID_RecycleBin_>))
 TT_COM_CLASS(Shell,                              CLSID_Shell_,                              create_com_obj<ShellDispatchImpl>)
 TT_COM_CLASS(ShellDispatchInproc,                CLSID_ShellDispatchInproc_,                create_com_obj<ShellDispatchImpl>)
+static HRESULT create_shell_folder_view_oc(const GUID &iid, void **out)
+{
+    if (!probe_out_ptr(out)) return E_POINTER;
+    auto *obj = new (std::nothrow) ShellFolderViewDualImpl(true);
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+
 TT_COM_CLASS(ShellFolderView,                    CLSID_ShellFolderView_,                    create_com_obj<ShellFolderViewDualImpl>)
-TT_COM_CLASS(ShellFolderViewOC,                  CLSID_ShellFolderViewOC_,                  create_com_obj<ShellFolderViewDualImpl>)
+TT_COM_CLASS(ShellFolderViewOC,                  CLSID_ShellFolderViewOC_,                  create_shell_folder_view_oc)
 TT_COM_CLASS(ShellImageDataFactory,              CLSID_ShellImageDataFactory_,              (create_com_obj_clsid<GenericPersistObjectImpl, &CLSID_ShellImageDataFactory_>))
 TT_COM_CLASS(ShellItem,                          CLSID_ShellItem_,                          create_com_obj<ShellItemComImpl>)
 TT_COM_CLASS(UnixDosFolder,                      CLSID_UnixDosFolder_,                      (create_com_obj_clsid<VirtualShellFolderImpl, &CLSID_UnixDosFolder_>))
