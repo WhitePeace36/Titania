@@ -252,14 +252,15 @@ static void test_remote_qip(HANDLE child, DWORD child_pid)
     CHECK(pui_child.TimeSinceCreation < pui_self.TimeSinceCreation);
     CHECK(pui_child.Uptime < pui_self.Uptime);
 
-    /* cls=36 (ProcessCookie): self succeeds, remote rejected with STATUS_INVALID_PARAMETER */
+    /* cls=36 (ProcessCookie): Win11 10.0.26100 (p30.nt.process_cookie_remote) succeeds on remote handle with PROCESS_ALL_ACCESS,
+     * returning a distinct non-zero per-process cookie (never leaking self's cookie) */
     ULONG cookie = 0;
     CHECKX(pQIP(self, 36, &cookie, sizeof cookie, &rl), ST_SUCCESS);
     CHECK(cookie != 0 && rl == 4);
-    ULONG rcookie = 0x55AA55AAu;
+    ULONG rcookie = 0;
     rl = 0xDEADu;
-    CHECKX(pQIP(child, 36, &rcookie, sizeof rcookie, &rl), ST_INVALID_PARAMETER);
-    CHECK(rcookie == 0x55AA55AAu && rl == 0xDEADu);
+    CHECKX(pQIP(child, 36, &rcookie, sizeof rcookie, &rl), ST_SUCCESS);
+    CHECK(rcookie != 0 && rcookie != cookie && rl == 4);
 
     /* cls=26 (ProcessWow64Information): OpenProcess(self) matches pseudo-handle; remote 32-bit child returns real PEB */
     HANDLE hself = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());

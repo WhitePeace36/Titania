@@ -1580,7 +1580,8 @@ src/mftransform.cpp       ^(mfplat|mfsession|mfwriter|mfengine|p1_4_video_mf_482
 # Wave 925: THE FINALS NtSystemDebugControl + anti-debug/remote-QIP siblings + BO4 diagnostics
 tests/wave_925.c          ^wave_925\b
 src/ntdll_syscalls_ext.cpp ^(wave_925|ac_syscalls_528|wave_850|wave_830|ntdll_ext_433)\b
-src/ntdll.cpp             ^(wave_925|ntdll|ntdll_pe_cls30_512|game_p0_563|process|threads)\b
+src/ntdll.cpp             ^(wave_930|wave_925|ntdll|ntdll_pe_cls30_512|game_p0_563|process|threads)\b
+tests/wave_930.c          ^wave_930\b
 src/ntdll_vm.cpp          ^(wave_925|ntdll|vm)\b
 src/kernel32_vm.cpp       ^(wave_925|vm)\b
 src/loader.cpp            ^(wave_925|ntdll)\b
