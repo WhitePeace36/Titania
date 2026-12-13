@@ -294,7 +294,8 @@ static WINAPI BOOL tt_CertRemoveEnhancedKeyUsageIdentifier(const CERT_CONTEXT *c
 static WINAPI BOOL tt_CertGetValidUsages(DWORD n, const CERT_CONTEXT **certs, int *count, char **oids, DWORD *len)
 {
     if (!count || !len) return fail(ERROR_INVALID_PARAMETER);
-    if (n && (!certs || !tt_mem_readable(certs, n * sizeof(CERT_CONTEXT *)))) return fail(ERROR_INVALID_PARAMETER);
+    size_t bytes = 0;
+    if (n && (!certs || !tt::checked_mul((size_t)n, sizeof(CERT_CONTEXT *), &bytes) || !tt_mem_readable(certs, bytes))) return fail(ERROR_INVALID_PARAMETER);
     bool all = true;
     std::vector<std::string> set;
     for (DWORD i = 0; i < n; i++) {

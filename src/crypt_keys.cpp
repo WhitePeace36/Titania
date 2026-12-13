@@ -424,7 +424,7 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
 static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *pw, void *res, DWORD flags)
 {
     (void)res;
-    if (!out || (flags & ~0x7u)) return fail(ERROR_INVALID_PARAMETER);
+    if (!out || (flags & ~0x33F7u)) return fail(ERROR_INVALID_PARAMETER);
     if (!store_is(store)) return fail(E_INVALIDARG_);
     std::string u = pw ? w2u(pw) : "";
     std::vector<const CERT_CONTEXT *> certs = store_certs(store);

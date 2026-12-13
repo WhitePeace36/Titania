@@ -491,7 +491,7 @@ static void test_str_family(void)
     CHECK(StrCmpCA("a", "B") > 0 && StrCmpCW(L"B", L"a") < 0 && StrCmpCA("same", "same") == 0);    /* 'a' (0x61) > 'B' */
     CHECK(StrCmpICA("abc", "ABC") == 0 && StrCmpICW(L"_", L"a") > 0 && StrCmpNCA("abX", "abY", 2) == 0 && StrCmpNCW(L"abX", L"abY", 3) < 0);
     CHECK(StrCmpNICA("ABx", "aby", 2) == 0 && StrCmpNICW(L"ABx", L"aby", 3) < 0 && StrCmpNICA("a", "b", 0) == 0);
-    CHECK(StrCmpW(NULL, L"a") < 0 && StrCmpW(L"a", NULL) > 0 && StrCmpCW(NULL, NULL) == 0);
+    CHECK(StrCmpW(NULL, L"a") == -2 && StrCmpW(L"a", NULL) == -2 && StrCmpCW(NULL, NULL) == 0);
     CHECK(StrIsIntlEqualA(FALSE, "ABCD", "abcx", 3) && !StrIsIntlEqualA(TRUE, "ABCD", "abcx", 3) && StrIsIntlEqualW(TRUE, L"ab", L"ab", -1));
     CHECK(!StrIsIntlEqualW(TRUE, NULL, L"a", 1) && pIntlA && pIntlA(FALSE, "Xy", "xY", 2));
     CHECK(!ChrCmpIA('a', 'A') && ChrCmpIA('a', 'b') && !ChrCmpIW(0xe4, 0xc4) && ChrCmpIW('x', 'y'));

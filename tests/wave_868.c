@@ -210,8 +210,11 @@ static void test_shlwapi(void)
 
     if (pUrlCmpA) {
         SetLastError(0);
-        CHECK(pUrlCmpA(NULL, "a", FALSE) == -2 && GetLastError() == ERROR_INVALID_PARAMETER,
-              "UrlCompareA(NULL) gle=%lu", (unsigned long)GetLastError());
+        CHECK(pUrlCmpA(NULL, "a", FALSE) == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+              "UrlCompareA(NULL, a) gle=%lu", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(pUrlCmpA(NULL, NULL, FALSE) == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+              "UrlCompareA(NULL, NULL) gle=%lu", (unsigned long)GetLastError());
     }
     if (pUrlCmpW) {
         SetLastError(0);
@@ -219,9 +222,18 @@ static void test_shlwapi(void)
               "UrlCompareW(NULL) gle=%lu", (unsigned long)GetLastError());
     }
     if (pStrCmpW) {
+        int (WINAPI *pStrCmpIW)(LPCWSTR, LPCWSTR) = gp(m, "StrCmpIW");
         SetLastError(0);
         CHECK(pStrCmpW(NULL, L"a") == -2 && GetLastError() == ERROR_INVALID_PARAMETER,
-              "StrCmpW(NULL) gle=%lu", (unsigned long)GetLastError());
+              "StrCmpW(NULL, a) gle=%lu", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(pStrCmpW(L"a", NULL) == -2 && GetLastError() == ERROR_INVALID_PARAMETER,
+              "StrCmpW(a, NULL) gle=%lu", (unsigned long)GetLastError());
+        if (pStrCmpIW) {
+            SetLastError(0);
+            CHECK(pStrCmpIW(L"a", NULL) == -2 && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "StrCmpIW(a, NULL) gle=%lu", (unsigned long)GetLastError());
+        }
     }
     if (pUrlApplyA) {
         char out[16];
@@ -240,6 +252,10 @@ static void test_shlwapi(void)
     if (pRegGetW) {
         CHECK(pRegGetW(NULL, L"sub", L"val", 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER,
               "SHRegGetValueW(NULL key) -> ERROR_INVALID_PARAMETER");
+        CHECK(pRegGetW(HKEY_CURRENT_USER, L"Software\\__NoSuchWave868Key__", L"v",
+                       0x40000000u /* SRRF_NOVIRT */ | 0x0000FFFFu /* SRRF_RT_ANY */,
+                       NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND,
+              "SHRegGetValueW(SRRF_NOVIRT) accepted -> ERROR_FILE_NOT_FOUND");
     }
     FreeLibrary(m);
 }
@@ -499,6 +515,103 @@ static void test_urlmon(void)
     FreeLibrary(m);
 }
 
+static void test_rev868_regressions(void)
+{
+    /* 1. crypt32: CertGetValidUsages 32-bit overflow guard, PKCS12_EXPORT_PBES2_PARAMS, CryptRegisterOIDFunction NULL oid */
+    {
+        HMODULE c32 = LoadLibraryA("crypt32.dll");
+        if (c32) {
+            BOOL (WINAPI *pValidUsages)(DWORD, const void **, int *, char **, DWORD *) = gp(c32, "CertGetValidUsages");
+            BOOL (WINAPI *pPfxExport)(void *, void *, LPCWSTR, void *, DWORD) = gp(c32, "PFXExportCertStoreEx");
+            void *(WINAPI *pOpenStore)(LPCSTR, DWORD, ULONG_PTR, DWORD, const void *) = gp(c32, "CertOpenStore");
+            BOOL (WINAPI *pCloseStore)(void *, DWORD) = gp(c32, "CertCloseStore");
+            BOOL (WINAPI *pRegOid)(DWORD, LPCSTR, LPCSTR, LPCWSTR, LPCSTR) = gp(c32, "CryptRegisterOIDFunction");
+            if (pValidUsages) {
+                const void *dummy = NULL;
+                int cnt = 0; DWORD len = 0;
+                SetLastError(0);
+                CHECK(!pValidUsages(0x40000001u, &dummy, &cnt, NULL, &len) && GetLastError() == ERROR_INVALID_PARAMETER,
+                      "CertGetValidUsages(0x40000001u) overflow guard -> ERROR_INVALID_PARAMETER");
+            }
+            if (pPfxExport && pOpenStore && pCloseStore) {
+                void *st = pOpenStore((LPCSTR)(ULONG_PTR)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, NULL);
+                if (st) {
+                    struct { DWORD cbData; BYTE *pbData; } blob = { 0, NULL };
+                    SetLastError(0);
+                    BOOL ok = pPfxExport(st, &blob, L"pw", NULL, 0x00000080u /* PKCS12_EXPORT_PBES2_PARAMS */);
+                    CHECK(ok || GetLastError() != ERROR_INVALID_PARAMETER,
+                          "PFXExportCertStoreEx accepts PKCS12_EXPORT_PBES2_PARAMS (gle=%lu)", (unsigned long)GetLastError());
+                    pCloseStore(st, 0);
+                }
+            }
+            if (pRegOid) {
+                SetLastError(0);
+                CHECK(!pRegOid(1 /* X509_ASN_ENCODING */, "foo", NULL, L"bogus.dll", NULL) &&
+                      GetLastError() == (DWORD)E_INVALIDARG,
+                      "CryptRegisterOIDFunction(NULL oid) -> E_INVALIDARG (gle=%#lx)", (unsigned long)GetLastError());
+            }
+            FreeLibrary(c32);
+        }
+    }
+    /* 2. winmm: waveInAddBuffer param/WHDR_PREPARED precedence + midiInGetID / auxGetVolume / auxGetDevCaps */
+    {
+        HMODULE wm = LoadLibraryA("winmm.dll");
+        if (wm) {
+            UINT (WINAPI *pWaveInAdd)(HANDLE, void *, UINT) = gp(wm, "waveInAddBuffer");
+            UINT (WINAPI *pMidiInId)(HANDLE, UINT *) = gp(wm, "midiInGetID");
+            UINT (WINAPI *pAuxVol)(UINT, DWORD *) = gp(wm, "auxGetVolume");
+            UINT (WINAPI *pAuxCaps)(UINT_PTR, void *, UINT) = gp(wm, "auxGetDevCapsW");
+            if (pWaveInAdd) {
+                WAVEHDR unprep;
+                memset(&unprep, 0, sizeof unprep);
+                CHECK(pWaveInAdd(NULL, NULL, 0) == MMSYSERR_INVALPARAM,
+                      "waveInAddBuffer(NULL, NULL, 0) -> MMSYSERR_INVALPARAM");
+                CHECK(pWaveInAdd((HANDLE)(ULONG_PTR)0xdead0, &unprep, sizeof unprep) == WAVERR_UNPREPARED,
+                      "waveInAddBuffer(bad_h, unprepared) -> WAVERR_UNPREPARED");
+            }
+            if (pMidiInId) {
+                UINT id = 0;
+                CHECK(pMidiInId((HANDLE)(ULONG_PTR)0xdead0, &id) == MMSYSERR_INVALHANDLE,
+                      "midiInGetID(bad_h) -> MMSYSERR_INVALHANDLE");
+            }
+            if (pAuxVol) {
+                DWORD v = 0;
+                CHECK(pAuxVol(99, &v) == MMSYSERR_BADDEVICEID, "auxGetVolume(99) -> MMSYSERR_BADDEVICEID");
+            }
+            if (pAuxCaps) {
+                BYTE buf[64];
+                CHECK(pAuxCaps(99, buf, sizeof buf) == MMSYSERR_BADDEVICEID, "auxGetDevCapsW(99) -> MMSYSERR_BADDEVICEID");
+            }
+            FreeLibrary(wm);
+        }
+    }
+    /* 3. dbghelp: SymGetModuleInfo64 / SymSetContext lock-free probes on bad pointers */
+    {
+        HMODULE dh = LoadLibraryA("dbghelp.dll");
+        if (dh) {
+            BOOL (WINAPI *pInit)(HANDLE, LPCSTR, BOOL) = gp(dh, "SymInitialize");
+            BOOL (WINAPI *pClean)(HANDLE) = gp(dh, "SymCleanup");
+            BOOL (WINAPI *pModInfo)(HANDLE, DWORD64, void *) = gp(dh, "SymGetModuleInfo64");
+            BOOL (WINAPI *pSetCtx)(HANDLE, void *, void *) = gp(dh, "SymSetContext");
+            HANDLE h = (HANDLE)(ULONG_PTR)0x8681;
+            if (pInit && pClean && pInit(h, NULL, FALSE)) {
+                if (pModInfo) {
+                    SetLastError(0);
+                    CHECK(!pModInfo(h, 0x1000, (void *)(ULONG_PTR)0x10) && GetLastError() == ERROR_INVALID_PARAMETER,
+                          "SymGetModuleInfo64(unmapped mi) -> ERROR_INVALID_PARAMETER");
+                }
+                if (pSetCtx) {
+                    SetLastError(0);
+                    CHECK(!pSetCtx(h, (void *)(ULONG_PTR)0x10, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                          "SymSetContext(unmapped frame) -> ERROR_INVALID_PARAMETER");
+                }
+                pClean(h);
+            }
+            FreeLibrary(dh);
+        }
+    }
+}
+
 int main(void)
 {
     test_dbghelp();
@@ -509,6 +622,7 @@ int main(void)
     test_wintrust();
     test_comctl32();
     test_urlmon();
+    test_rev868_regressions();
     printf("wave_868: %d passed, %d failed\n", g_pass, g_fail);
     if (!g_fail) printf("WAVE_868 OK\n");
     return g_fail ? 1 : 0;

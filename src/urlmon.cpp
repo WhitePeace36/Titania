@@ -6416,14 +6416,18 @@ static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void
 
 /* ---- IUri & IUriBuilder ---- */
 
+static bool uri_has_exclusive_conflict(DWORD dwFlags)
+{
+    return ((dwFlags & Uri_CREATE_CANONICALIZE_) && (dwFlags & Uri_CREATE_NO_CANONICALIZE_)) ||
+           ((dwFlags & Uri_CREATE_DECODE_EXTRA_INFO_) && (dwFlags & Uri_CREATE_NO_DECODE_EXTRA_INFO_)) ||
+           ((dwFlags & Uri_CREATE_CRACK_UNKNOWN_SCHEMES_) && (dwFlags & Uri_CREATE_NO_CRACK_UNKNOWN_SCHEMES_)) ||
+           ((dwFlags & Uri_CREATE_PRE_PROCESS_HTML_URI_) && (dwFlags & Uri_CREATE_NO_PRE_PROCESS_HTML_URI_)) ||
+           ((dwFlags & Uri_CREATE_IE_SETTINGS_) && (dwFlags & Uri_CREATE_NO_IE_SETTINGS_));
+}
+
 static WINAPI HRESULT tt_CreateUri(const WCHAR *pwzURI, DWORD dwFlags, ULONG_PTR dwReserved, IUri_ **ppURI)
 {
-    bool bad_excl = ((dwFlags & Uri_CREATE_CANONICALIZE_) && (dwFlags & Uri_CREATE_NO_CANONICALIZE_)) ||
-                    ((dwFlags & Uri_CREATE_DECODE_EXTRA_INFO_) && (dwFlags & Uri_CREATE_NO_DECODE_EXTRA_INFO_)) ||
-                    ((dwFlags & Uri_CREATE_CRACK_UNKNOWN_SCHEMES_) && (dwFlags & Uri_CREATE_NO_CRACK_UNKNOWN_SCHEMES_)) ||
-                    ((dwFlags & Uri_CREATE_PRE_PROCESS_HTML_URI_) && (dwFlags & Uri_CREATE_NO_PRE_PROCESS_HTML_URI_)) ||
-                    ((dwFlags & Uri_CREATE_IE_SETTINGS_) && (dwFlags & Uri_CREATE_NO_IE_SETTINGS_));
-    if (!bad_excl) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    if (!uri_has_exclusive_conflict(dwFlags)) tt_set_last_error(ERROR_FILE_NOT_FOUND);
     if (!ppURI || !tt_mem_writable(ppURI, sizeof(IUri_ *))) return E_INVALIDARG_;
     *ppURI = nullptr;
     if (dwReserved != 0 || !pwzURI) return E_INVALIDARG_;
@@ -6440,12 +6444,7 @@ static WINAPI HRESULT tt_CreateUri(const WCHAR *pwzURI, DWORD dwFlags, ULONG_PTR
 
 static WINAPI HRESULT tt_CreateUriWithFragment(const WCHAR *pwzURI, const WCHAR *pwzFragment, DWORD dwFlags, ULONG_PTR dwReserved, IUri_ **ppURI)
 {
-    bool bad_excl = ((dwFlags & Uri_CREATE_CANONICALIZE_) && (dwFlags & Uri_CREATE_NO_CANONICALIZE_)) ||
-                    ((dwFlags & Uri_CREATE_DECODE_EXTRA_INFO_) && (dwFlags & Uri_CREATE_NO_DECODE_EXTRA_INFO_)) ||
-                    ((dwFlags & Uri_CREATE_CRACK_UNKNOWN_SCHEMES_) && (dwFlags & Uri_CREATE_NO_CRACK_UNKNOWN_SCHEMES_)) ||
-                    ((dwFlags & Uri_CREATE_PRE_PROCESS_HTML_URI_) && (dwFlags & Uri_CREATE_NO_PRE_PROCESS_HTML_URI_)) ||
-                    ((dwFlags & Uri_CREATE_IE_SETTINGS_) && (dwFlags & Uri_CREATE_NO_IE_SETTINGS_));
-    if (!bad_excl) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    if (!uri_has_exclusive_conflict(dwFlags)) tt_set_last_error(ERROR_FILE_NOT_FOUND);
     if (!ppURI || !tt_mem_writable(ppURI, sizeof(IUri_ *))) return E_INVALIDARG_;
     *ppURI = nullptr;
     if (dwReserved != 0 || !pwzURI) return E_INVALIDARG_;
@@ -6680,7 +6679,7 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
     if (hr == INET_E_DEFAULT_ACTION_) { tt_set_last_error(saved_gle); return E_FAIL_; }
     if (hr == STRSAFE_E_INSUFFICIENT_BUFFER_) {
         if (*pcchResult < UINT32_MAX) (*pcchResult)++;
-        if (ParseAction != 1 || cchResult != 1) tt_set_last_error(saved_gle);
+        tt_set_last_error(saved_gle);
         return E_POINTER;
     }
     tt_set_last_error(saved_gle);

@@ -3393,7 +3393,8 @@ static WINAPI BOOL tt_CryptUnregisterDefaultOIDFunction(DWORD enc, const char *f
 }
 static WINAPI BOOL tt_CryptRegisterOIDFunction(DWORD enc, const char *name, const char *oid, const WCHAR *dll, const char *fn)
 {
-    if (!name || !oid) return TRUE;
+    if (!name) return TRUE;
+    if (!oid) return fail(E_INVALIDARG_);
     size_t nlen = 0, dlen = 0, flen = 0;
     if (!tt_safe_strnlen(name, 1, 512, &nlen) || nlen >= 512) return fail(E_INVALIDARG_);
     if (((uintptr_t)oid >> 16)) {

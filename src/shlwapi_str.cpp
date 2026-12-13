@@ -336,17 +336,9 @@ enum { C1_SPACE_ = 8, C1_PUNCT_ = 0x10, C1_CNTRL_ = 0x20, C1_BLANK_ = 0x40, C1_X
 /* ------------------------------------------------------------------ exports */
 
 static WINAPI int tt_StrCmpA(const char *a, const char *b) { return locale_cmp(a, b, -1, false); }
-static WINAPI int tt_StrCmpW(const WCHAR *a, const WCHAR *b)
-{
-    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return !a ? -2 : 1; }
-    return locale_cmp(a, b, -1, false);
-}
+static WINAPI int tt_StrCmpW(const WCHAR *a, const WCHAR *b) { return bounded_cmp(a, b, -1, false); }
 static WINAPI int tt_StrCmpIA(const char *a, const char *b) { return locale_cmp(a, b, -1, true); }
-static WINAPI int tt_StrCmpIW(const WCHAR *a, const WCHAR *b)
-{
-    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return !a ? -2 : 1; }
-    return locale_cmp(a, b, -1, true);
-}
+static WINAPI int tt_StrCmpIW(const WCHAR *a, const WCHAR *b) { return bounded_cmp(a, b, -1, true); }
 static WINAPI int tt_StrCmpNA(const char *a, const char *b, int n)
 {
     if (!a || !b || n <= 0) return 0;

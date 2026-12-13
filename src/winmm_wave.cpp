@@ -1122,11 +1122,11 @@ static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT si
 }
 static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
+    if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
+    if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     WaveInUse u(h);
     wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
-    if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     std::lock_guard<std::mutex> l(w->lock);
     hdr->dwFlags = (hdr->dwFlags & ~WHDR_DONE) | WHDR_INQUEUE;
@@ -1362,11 +1362,15 @@ static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, void *hdr_p, UINT size)
 static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id)
 {
     if (!id) return MMSYSERR_INVALPARAM;
-    tt::ScopedLock lk(g_midiin_lock);
-    MidiInDevice *d = find_midiin_locked(h);
-    if (!d) return MMSYSERR_INVALHANDLE;
+    UINT dev_id = 0;
+    {
+        tt::ScopedLock lk(g_midiin_lock);
+        MidiInDevice *d = find_midiin_locked(h);
+        if (!d) return MMSYSERR_INVALHANDLE;
+        dev_id = d->dev_id;
+    }
     if (!tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
-    *id = d->dev_id;
+    *id = dev_id;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
@@ -1388,18 +1392,24 @@ static WINAPI MMRESULT tt_auxGetDevCaps(UINT_PTR id, void *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
-    tt::ScopedLock lk(g_aux_lock);
-    if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+    {
+        tt::ScopedLock lk(g_aux_lock);
+        if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+    }
     if (!tt_mem_writable(caps, size)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_auxGetVolume(UINT id, DWORD *v)
 {
     if (!v) return MMSYSERR_INVALPARAM;
-    tt::ScopedLock lk(g_aux_lock);
-    if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+    DWORD vol = 0;
+    {
+        tt::ScopedLock lk(g_aux_lock);
+        if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+        vol = g_aux_volumes[id];
+    }
     if (!tt_mem_writable(v, sizeof(*v))) return MMSYSERR_INVALPARAM;
-    *v = g_aux_volumes[id];
+    *v = vol;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_auxSetVolume(UINT id, DWORD v)

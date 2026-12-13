@@ -828,7 +828,7 @@ template <class C> static int url_compare(const C *a, const C *b, BOOL ignore_sl
 }
 static WINAPI int tt_UrlCompareA(const char *a, const char *b, BOOL i)
 {
-    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -2; }
+    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return url_compare(a, b, i);
 }
 static WINAPI int tt_UrlCompareW(const WCHAR *a, const WCHAR *b, BOOL i)

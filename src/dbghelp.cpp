@@ -540,28 +540,35 @@ void put(WCHAR *d, const std::string &s, size_t n) { tt_utf8_to_utf16(s.c_str(),
 template <class C> BOOL module_info_t(HANDLE process, DWORD64 addr, IMAGEHLP_MODULE64_T<C> *mi)
 {
     if (!mi) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    /* older layouts end before CVSig (V2) or before PdbUnmatched (V3) */
-    DWORD sz = mi->SizeOfStruct;
-    if (sz != sizeof *mi && sz != offsetof(IMAGEHLP_MODULE64_T<C>, CVSig) && sz != offsetof(IMAGEHLP_MODULE64_T<C>, PdbUnmatched)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE;
-    }
-    module_info *m = module_at(p, addr);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_symbols(*m);
-    memset((char *)mi + sizeof(DWORD), 0, sz - sizeof(DWORD));
-    mi->BaseOfImage = m->base; mi->ImageSize = m->size; mi->TimeDateStamp = m->timestamp; mi->CheckSum = m->checksum;
-    mi->NumSyms = (DWORD)m->syms.size(); mi->SymType = m->syms.empty() ? 0 /* SymNone */ : 4 /* SymExport */;
-    put(mi->ModuleName, m->name, 32); put(mi->ImageName, m->image, 256); put(mi->LoadedImageName, m->image, 256);
-    if (sz == sizeof *mi) { mi->GlobalSymbols = FALSE; mi->Publics = !m->syms.empty(); mi->LineNumbers = !m->lines.empty();
+    bool mi_readable = tt_mem_readable(mi, sizeof(DWORD));
+    DWORD sz = mi_readable ? mi->SizeOfStruct : 0;
+    IMAGEHLP_MODULE64_T<C> out{};
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        /* older layouts end before CVSig (V2) or before PdbUnmatched (V3) */
+        if (!mi_readable || (sz != sizeof *mi && sz != offsetof(IMAGEHLP_MODULE64_T<C>, CVSig) && sz != offsetof(IMAGEHLP_MODULE64_T<C>, PdbUnmatched))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE;
+        }
+        module_info *m = module_at(p, addr);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_symbols(*m);
+        out.SizeOfStruct = sz;
+        out.BaseOfImage = m->base; out.ImageSize = m->size; out.TimeDateStamp = m->timestamp; out.CheckSum = m->checksum;
+        out.NumSyms = (DWORD)m->syms.size(); out.SymType = m->syms.empty() ? 0 /* SymNone */ : 4 /* SymExport */;
+        put(out.ModuleName, m->name, 32); put(out.ImageName, m->image, 256); put(out.LoadedImageName, m->image, 256);
+        if (sz == sizeof *mi) {
+            out.GlobalSymbols = FALSE; out.Publics = !m->syms.empty(); out.LineNumbers = !m->lines.empty();
 #ifdef __x86_64__
-        mi->MachineType = 0x8664;
+            out.MachineType = 0x8664;
 #else
-        mi->MachineType = 0x14C;
+            out.MachineType = 0x14C;
 #endif
+        }
     }
+    if (!tt_mem_writable(mi, sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    memcpy(mi, &out, sz);
     return TRUE;
 }
 }
@@ -3805,28 +3812,31 @@ static WINAPI BOOL tt_SymSetScopeFromInlineContext(HANDLE process, ULONG64 addr,
 static WINAPI BOOL tt_SymSetContext(HANDLE process, IMAGEHLP_STACK_FRAME_ *frame, void *ctx)
 {
     (void)ctx;
+    bool ok = frame && tt_mem_readable(frame, sizeof(*frame));
+    IMAGEHLP_STACK_FRAME_ f{};
+    if (ok) f = *frame;
     tt::ScopedLock l(sym_lock);
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
-    if (!frame || !tt_mem_readable(frame, sizeof(*frame))) {
+    if (!ok) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
     if (p->has_ctx_frame &&
-        p->ctx_frame.ReturnOffset == frame->ReturnOffset &&
-        p->ctx_frame.FrameOffset == frame->FrameOffset &&
-        p->ctx_frame.StackOffset == frame->StackOffset &&
-        p->ctx_frame.InstructionOffset == frame->InstructionOffset) {
+        p->ctx_frame.ReturnOffset == f.ReturnOffset &&
+        p->ctx_frame.FrameOffset == f.FrameOffset &&
+        p->ctx_frame.StackOffset == f.StackOffset &&
+        p->ctx_frame.InstructionOffset == f.InstructionOffset) {
         tt_set_last_error(0);
         return FALSE;
     }
-    if (!frame->InstructionOffset) {
+    if (!f.InstructionOffset) {
         tt_set_last_error(0);
         return FALSE;
     }
-    if (!tt_SymSetScopeFromAddr(process, frame->InstructionOffset))
+    if (!tt_SymSetScopeFromAddr(process, f.InstructionOffset))
         return FALSE;
-    p->ctx_frame = *frame;
+    p->ctx_frame = f;
     p->has_ctx_frame = true;
     return TRUE;
 }

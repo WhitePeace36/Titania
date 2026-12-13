@@ -1302,6 +1302,7 @@ int main(int argc, char **argv)
     if (devices_mode) { test_wavein(); test_wavein_alaw(); }
     else {
         HWAVEIN wi = (HWAVEIN)1; WAVEINCAPSW ic; WAVEHDR hd = { 0 };
+        hd.dwFlags = WHDR_PREPARED;
         CHECK(waveInGetNumDevs() == 0);
         CHECK(waveInGetDevCapsW(0, NULL, sizeof ic) == MMSYSERR_INVALPARAM && waveInGetDevCapsW(0, &ic, sizeof ic) == MMSYSERR_BADDEVICEID);
         CHECK(waveInOpen(&wi, 0, NULL, 0, 0, 0) == MMSYSERR_INVALPARAM);
