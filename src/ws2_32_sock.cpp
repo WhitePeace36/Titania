@@ -28,6 +28,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
 {
     if (not_started()) return INVALID_SOCKET;
     (void)g;
+    if (info && !user_readable(info, offsetof(WSAPROTOCOL_INFOW_, szProtocol))) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
     if (info && info->dwProviderReserved) {
         /* WSADuplicateSocket already made the handle in this process (it goes with this
          * WSAPROTOCOL_INFO, which can be used once), whatever af/type/protocol say: FROM_PROTOCOL_INFO
@@ -59,7 +60,6 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
 }
 static WINAPI SOCKET tt_WSASocketA(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
-    if (info && !user_readable(info, offsetof(WSAPROTOCOL_INFOW_, szProtocol))) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
     /* the A layout differs only in szProtocol (at the end): the fields used here are shared */
     return tt_WSASocketW(af, type, proto, info, g, flags);
 }
@@ -139,6 +139,8 @@ static void sock_teardown(tt_object *o)
     bool fin = false;
     if (!c.empty()) { finishing_begin(); fin = true; }
     cancel_accepted_locked(s, nullptr, nullptr, c, fin);
+    tt_object *acc_ls = s->accept_listener;
+    s->accept_listener = nullptr;
     std::vector<afd_poll *> pc;
     if (s->afd_polls) afd_closed(s, pc);
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->in_epoll = false; s->armed = 0; defer_release(o); }
@@ -155,6 +157,27 @@ static void sock_teardown(tt_object *o)
     if (fin) {
         for (sock_op *op : c) finish(op, S_CANCELLED, false);
         finishing_end();
+    }
+    if (acc_ls) {
+        if (tt_sock *ls = acc_ls->u.file.sock) {
+            std::vector<sock_op *> ac;
+            pthread_mutex_lock(&ls->m);
+            for (auto it = ls->rq.begin(); it != ls->rq.end(); ) {
+                if ((*it)->kind == OP_ACCEPT && (*it)->acc == o) { ac.push_back(*it); it = ls->rq.erase(it); }
+                else ++it;
+            }
+            if (!ac.empty()) {
+                __atomic_store_n(&ls->rq_len, (uint32_t)ls->rq.size(), __ATOMIC_RELEASE);
+                finishing_begin();
+                update_interest(ls);
+            }
+            pthread_mutex_unlock(&ls->m);
+            if (!ac.empty()) {
+                for (sock_op *op : ac) finish(op, S_CANCELLED, false);
+                finishing_end();
+            }
+        }
+        tt_object_release(acc_ls);
     }
     afd_finish(pc);
     if (nr) notify_removed(s, nr);   /* the closed socket's registration ends with SOCK_NOTIFY_EVENT_REMOVE */
@@ -760,7 +783,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         } else if (len < 0 && level == 0xFFFF && !byte_bool && (dword_only || opt == 0x0080 /* SO_LINGER */)) {
             return 0; /* Windows ignores negative optlen on SOL_SOCKET 4-byte options (sock.c:1596) */
         } else {
-            if (len < 0) { set_wsa(TT_64 ? WSAENOBUFS : WSAEFAULT); return SOCKET_ERROR; }
+            if (len < 0) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             return fault();
         }
     } else {
@@ -1666,7 +1689,8 @@ static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, 
     /* bug: any handle value was accepted. Only the handle's kind is checked: adopting a file handle as a
        socket here would make Titania's pipes (Unix sockets) non-blocking */
     if (!tt::handle((HANDLE)h, TT_OBJ_FILE)) { set_wsa(WSAENOTSOCK); return FALSE; }
-    if (!ov || !bytes || !user_readable(ov, sizeof *ov) || !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }   /* only read here: the reactor may be storing the result */
+    if (!ov || !bytes || !user_readable(ov, sizeof *ov) || !user_writable(bytes, sizeof *bytes) ||
+        (flags && !user_writable(flags, sizeof *flags))) { set_wsa(WSAEFAULT); return FALSE; }   /* only read here: the reactor may be storing the result */
     ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
     if (cur == S_PENDING) {
         if (!wait) { set_wsa(WSA_IO_INCOMPLETE); return FALSE; }

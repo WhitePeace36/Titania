@@ -692,6 +692,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     s->peer_len = 0;
     __atomic_store_n(&s->reset_err, 0, __ATOMIC_RELEASE);
     excl_bind_remove(s);
+    if (s->accept_listener) { tt_object_release(s->accept_listener); s->accept_listener = nullptr; }
     if (s->deferred_reenable) {
         __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
         if (s->ev) __atomic_sub_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
@@ -1123,6 +1124,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         put_addr_block(op->abuf + op->rlen, op->llen, &local, ll);
         put_addr_block(op->abuf + op->rlen + op->llen, op->rmlen, &peer, pl);
         op->accepted = true;
+        reenable_locked(s, WS_FD_ACCEPT, true, true);
         if (!op->rlen) { update_interest(as); pthread_mutex_unlock(&as->m); *st = 0; return 1; }
         ssize_t r;
         do r = recv(nfd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
@@ -1257,16 +1259,43 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
 }
 
 WINAPI void tt_ws2::apc_tramp(ULONG_PTR p) { apc_args *a = (apc_args *)p; a->cb(a->err, a->bytes, a->ov, 0); free(a); }
+void tt_ws2::op_mark_busy(sock_op *op)
+{
+    if (!op->cb && op->ov && !tt_is_nt_req(op->ov) &&
+        !((uintptr_t)op->ov->hEvent & ~(uintptr_t)1) &&
+        !(__atomic_load_n(&op->owner->port_flags, __ATOMIC_ACQUIRE) & 2)) {
+        op->busy_owner = true;
+        __atomic_add_fetch(&op->owner->nt_busy, 1, __ATOMIC_RELEASE);
+    }
+}
+void tt_ws2::op_clear_busy(sock_op *op)
+{
+    if (!op->busy_owner) return;
+    op->busy_owner = false;
+    tt_object *f = op->owner;
+    tt_obj_lock(f);
+    if (__atomic_sub_fetch(&f->nt_busy, 1, __ATOMIC_ACQ_REL) == 0) tt_obj_wake_locked(f);
+    tt_obj_unlock(f);
+}
 static void release_op_acc(sock_op *op)
 {
     if (!op->acc) return;
     tt_object *acc = op->acc;
     op->acc = nullptr;
-    if (tt_sock *as = acc->u.file.sock) __atomic_store_n(&as->accept_pending, false, __ATOMIC_RELEASE);
+    tt_object *lo = nullptr;
+    if (tt_sock *as = acc->u.file.sock) {
+        pthread_mutex_lock(&as->m);
+        __atomic_store_n(&as->accept_pending, false, __ATOMIC_RELEASE);
+        lo = as->accept_listener;
+        as->accept_listener = nullptr;
+        pthread_mutex_unlock(&as->m);
+    }
+    if (lo) tt_object_release(lo);
     tt_object_release(acc);
 }
 void tt_ws2::discard(sock_op *op)
 {
+    op_clear_busy(op);
     if (op->thread) tt_object_release(op->thread);
     release_op_acc(op);
     tt_object_release(op->owner);
@@ -1393,6 +1422,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (tolen) { op->to = *to; op->tolen = tolen; }
         if (ctl_len) op->ctl.assign(ctl, ctl + ctl_len);
         s->wq.push_back(op);
+        op_mark_busy(op);
         __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
         reenable_locked(s, WS_FD_WRITE, true, false);
         return queued_unlock(s);
@@ -1437,6 +1467,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     if (tolen) { op->to = *to; op->tolen = tolen; }
     if (ctl_len) op->ctl.assign(ctl, ctl + ctl_len);
     s->wq.push_back(op);
+    op_mark_busy(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     reenable_locked(s, WS_FD_WRITE, true, false);
     return queued_unlock(s);
@@ -1533,6 +1564,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         set_bufs(op, bufs, n);
         op->from = from; op->fromlen = fromlen; op->msg = msg;
         s->rq.push_back(op);
+        op_mark_busy(op);
         __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
         reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
         return queued_unlock(s);
@@ -1627,6 +1659,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 op->done = got;
                 op->from = from; op->fromlen = fromlen; op->msg = msg;
                 s->rq.push_back(op);
+                op_mark_busy(op);
                 __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
                 return queued_unlock(s);
@@ -1690,6 +1723,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     set_bufs(op, bufs, n);
     op->from = from; op->fromlen = fromlen; op->msg = msg;
     s->rq.push_back(op);
+    op_mark_busy(op);
     __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
     reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
     return queued_unlock(s);
@@ -1706,6 +1740,11 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
         tt_sock *as = op->acc->u.file.sock;
         pthread_mutex_lock(&as->m);
         bool dead_acc = as->closed;
+        if (!dead_acc) {
+            if (as->accept_listener) tt_object_release(as->accept_listener);
+            as->accept_listener = op->owner;
+            __atomic_add_fetch(&op->owner->refs, 1, __ATOMIC_ACQ_REL);
+        }
         pthread_mutex_unlock(&as->m);
         if (dead_acc) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     }
@@ -1714,6 +1753,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
     if (!op->cb) tt_overlapped_start(ov);
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+    op_mark_busy(op);
     std::deque<sock_op *> &q = read_side ? s->rq : s->wq;
     if (q.empty()) {
         DWORD st = 0;
@@ -1798,6 +1838,7 @@ void tt_sock_destroy(tt_object *o)
     tt_sock *s = o->u.file.sock;
     o->u.file.sock = nullptr;
     excl_bind_remove(s);
+    if (s->accept_listener) { tt_object_release(s->accept_listener); s->accept_listener = nullptr; }
     if (s->ev) {
         tt_object *old = ev_bind_set_locked(s, nullptr);
         if (old) tt_object_release(old);
@@ -2440,6 +2481,25 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
     if (r.s->type == SOCK_DGRAM && !tl && r.s->state != ST_CONNECTED) { errno = ENOTCONN; return -1; }
     size_t total = 0, sent = 0;
     for (int i = 0; i < niov; i++) total += iov[i].iov_len;
+    /* Windows succeeds on UDP sendto to port 0 (auto-binding if unbound); Linux returns EINVAL. */
+    if (r.s->type == SOCK_DGRAM && to && tl && to->sa_family == r.s->family &&
+        ((to->sa_family == AF_INET && tl >= (socklen_t)sizeof(sockaddr_in) && !((const sockaddr_in *)to)->sin_port) ||
+         (to->sa_family == AF_INET6 && tl >= (socklen_t)sizeof(sockaddr_in6) && !((const sockaddr_in6 *)to)->sin6_port))) {
+        for (int i = 0; i < niov; i++)
+            if (iov[i].iov_len && (!iov[i].iov_base || !user_readable(iov[i].iov_base, iov[i].iov_len))) { errno = EFAULT; return -1; }
+        if (to->sa_family == AF_INET && ((const sockaddr_in *)to)->sin_addr.s_addr == INADDR_BROADCAST) {
+            int bc = 0; socklen_t bl = sizeof bc;
+            if (getsockopt(r.fd, SOL_SOCKET, SO_BROADCAST, &bc, &bl) || !bc) { errno = EACCES; return -1; }
+        }
+        if (total > 65507) { errno = EMSGSIZE; return -1; }
+        if (unbound(r.s, r.fd)) {
+            sockaddr_storage lb = {};
+            lb.ss_family = (sa_family_t)r.s->family;
+            socklen_t lbl = r.s->family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+            if (!bind(r.fd, (const sockaddr *)&lb, lbl)) mark_bound(r.s, r.fd);
+        }
+        return (ssize_t)total;
+    }
     for (;;) {
         iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
         slice_iov(iov, (size_t)niov, sent, v, 64, vheap, &vp, &vn);

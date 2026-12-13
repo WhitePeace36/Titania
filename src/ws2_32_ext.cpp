@@ -147,6 +147,7 @@ static int submit_pending(tt_sock *s, sock_op *op)
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     s->wq.push_back(op);
+    op_mark_busy(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     return queued_unlock(s);
 }
@@ -232,7 +233,7 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
 {
     (void)per_send;
     sref r; if (!r.get(h)) return FALSE;
-    if (count && !els) { set_wsa(WSAEFAULT); return FALSE; }
+    if (count && (!els || count > UINT32_MAX / sizeof *els || !user_readable(els, (size_t)count * sizeof *els))) { set_wsa(WSAEFAULT); return FALSE; }
     if (!xmit_connected(r)) return FALSE;
     if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
@@ -280,9 +281,10 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
 /* recv that reports a datagram cut short as MSG_PARTIAL with the bytes received, not WSAEMSGSIZE */
 static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
 {
-    if (!flags) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!flags || !user_writable(flags, sizeof *flags)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (r.s->type == SOCK_STREAM) { int n = tt_recv(h, b, len, *flags); if (n >= 0) *flags = 0; return n; }
+    if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     iovec v = { b, (size_t)(len > 0 ? len : 0) };
@@ -416,22 +418,24 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             rows.insert(rows.end(), row, row + sizeof row);
         }
         freeifaddrs(ifs);
-        if (!out || outl < rows.size()) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        if (!rows.empty()) memcpy(out, rows.data(), rows.size());
-        if (ov) {
-            /* the driver answers it asynchronously: with an OVERLAPPED pending, the count untouched, the size to the
-             * port or event, or to the completion routine (Wine's ws2_32 tests; bug: 0 at once, as if synchronous) */
-            DWORD n = (DWORD)rows.size();
+        if (!out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        auto complete_async = [&](DWORD st, DWORD wsa_err, DWORD n) {
             *ret = ret_in;
             if (cb) {
-                ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_SEQ_CST);
+                ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
                 tt_ov_wake_if_needed(ov);
                 apc_args *a = (apc_args *)malloc(sizeof *a);
-                if (a) { *a = { (ws_cb)cb, 0, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
-            } else tt_overlapped_complete(r.o.get(), ov, 0, n, false);
+                if (a) { *a = { (ws_cb)cb, wsa_err, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+            } else tt_overlapped_complete(r.o.get(), ov, st, n, false);
             set_wsa(WSA_IO_PENDING);
             return SOCKET_ERROR;
+        };
+        if (outl < rows.size()) {
+            if (ov) return complete_async(0xC0000023u /* STATUS_BUFFER_TOO_SMALL */, WSAEFAULT, 0);
+            set_wsa(WSAEFAULT); return SOCKET_ERROR;
         }
+        if (!rows.empty()) memcpy(out, rows.data(), rows.size());
+        if (ov) return complete_async(0, 0, (DWORD)rows.size());
         return done((DWORD)rows.size());
     }
     case 0xC8000019: {   /* SIO_ADDRESS_LIST_SORT: reachable destinations first, otherwise in the given order */
@@ -552,6 +556,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
             r.s->notes.push_back(op);
+            op_mark_busy(op);
             pthread_mutex_unlock(&r.s->m);
             set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
         }
@@ -570,6 +575,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
             r.s->notes.push_back(op);
+            op_mark_busy(op);
             bool arm = !r.s->note_armed; r.s->note_armed = true;
             pthread_mutex_unlock(&r.s->m);
             if (arm) { __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL); tt_iphlp_on_addr_change(addr_changed, r.o.get()); }
@@ -628,8 +634,8 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         int e = errno;
         if (u >= 0) close(u);
         if (!ok) { errno = e; return fail(); }
-        int ol = (int)outl; addr_out(&loc, ll, out, &ol);
-        if (ol > (int)outl) { *ret = (DWORD)ol; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        int ol = outl > (DWORD)INT_MAX ? INT_MAX : (int)outl; addr_out(&loc, ll, out, &ol);
+        if ((DWORD)ol > outl) { *ret = (DWORD)ol; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         return done((DWORD)ol);
     }
     }
@@ -747,7 +753,7 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
         if (k > 0) { f |= WS_FD_READ; s->errs[0] = 0; }
         else if (k < 0 && errno != EAGAIN && errno != EINTR) { int pe = errno; note_stream_rst(s, pe); if (!s->peek_err) s->peek_err = pe; }
         post_events(s, f);
-    } else memset(s->errs, 0, sizeof s->errs);
+    } else { int ce = (s->rd_eof || s->dead) ? s->errs[5] : 0; memset(s->errs, 0, sizeof s->errs); s->errs[5] = ce; }
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     if (old) tt_object_release(old);
@@ -757,6 +763,7 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!ne) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (!user_writable(ne, sizeof *ne)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     static BOOL (WINAPI *pResetEvent)(HANDLE);
     auto reset_ev = __atomic_load_n(&pResetEvent, __ATOMIC_ACQUIRE);
     if (!reset_ev) { reset_ev = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&pResetEvent, reset_ev, __ATOMIC_RELEASE); }

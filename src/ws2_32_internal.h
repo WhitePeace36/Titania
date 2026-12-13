@@ -2,6 +2,7 @@
 #pragma once
 
 #include "titania.h"
+#include "nt_io.h"
 #include "fingerprint.h"
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -128,6 +129,7 @@ struct sock_op {
     sockaddr_storage to; socklen_t tolen = 0;          /* WSASendTo */
     tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false, tracked = false;   /* AcceptEx */
     bool late = false;   /* completes through the OVERLAPPED even when it is done at once (AcceptEx taking a deferred connection) */
+    bool busy_owner = false;   /* incremented owner->nt_busy for event-less overlapped I/O */
     WSAMSG_ *msg = nullptr; std::vector<char> ctl, send_buf;   /* WSARecvMsg/WSASendMsg control data; ConnectEx initial payload */
     std::vector<xmit_seg> segs; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
     ~sock_op() { for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
@@ -168,6 +170,7 @@ struct alignas(64) tt_sock {
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
     bool rd_shut = false;                      /* shutdown(SD_RECEIVE) */
     bool accept_pending = false;               /* atomic: targeted as accept socket by an in-flight AcceptEx */
+    tt_object *accept_listener = nullptr;      /* listener holding an in-flight AcceptEx targeting this socket (m; holds ref) */
     int reset_err = 0;                         /* atomic: TCP RST seen (persists past Linux SO_ERROR/EOF clear) */
     sockaddr_storage peer = {}; socklen_t peer_len = 0;   /* saved connected peer address (m; persists after peer closes) */
     uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
@@ -274,6 +277,8 @@ int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
 extern __thread FARPROC blocking_hook;
 void close_retired_locked(tt_sock *s);
 void close_sock_fd(int fd, bool may_block);
+void op_mark_busy(sock_op *op);
+void op_clear_busy(sock_op *op);
 void cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin);
 bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out);
 bool ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<char> &heap, const char **data_out, size_t *len_out);
@@ -352,7 +357,7 @@ extern __thread int wsa_error;
  * stale WSAEWOULDBLOCK of an earlier call it spun for ever). Two stores, no trace: cheap enough for send/recv. */
 inline int wsa_ok(int rc) { if (rc != SOCKET_ERROR) { wsa_error = 0; tt_set_last_error(0); } return rc; }
 extern int wsa_started;
-int wsa_swap_check(SOCKET s, const void *out);
+int wsa_swap_check(SOCKET s, const void *out, size_t sz = sizeof(USHORT));
 WINAPI int tt_bind(SOCKET h, const void *a, int len);
 WINAPI int tt_closesocket(SOCKET h);
 tt_thread *tt_current_or_null();

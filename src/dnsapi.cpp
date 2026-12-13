@@ -816,8 +816,8 @@ static WINAPI LONG tt_DnsValidateName_W(const WCHAR *name, int format)
     if (wlen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_NAME_; }
     return (LONG)validate((const char16_t *)name, format);
 }
-static WINAPI LONG tt_DnsValidateName_A(const char *name, int format) { if (!name) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_ANSI).c_str(), format); }
-static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format) { if (!name) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_UTF8).c_str(), format); }
+static WINAPI LONG tt_DnsValidateName_A(const char *name, int format) { size_t n = 0; if (!name || !tt_safe_cstrnlen(name, 512, &n)) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_ANSI).c_str(), format); }
+static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format) { size_t n = 0; if (!name || !tt_safe_cstrnlen(name, 512, &n)) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_UTF8).c_str(), format); }
 /* case-insensitive, trailing dots ignored; NULL equals only NULL; identical pointers match without deref */
 static WINAPI BOOL tt_DnsNameCompare_W(const WCHAR *a, const WCHAR *b)
 {
@@ -838,11 +838,12 @@ static WINAPI BOOL tt_DnsNameCompare_A(const char *a, const char *b)
 /* the resolver cache is Winsock's getaddrinfo cache (ws2_32_dns.cpp); flushing it always works. DNS names are
  * ASCII (punycode), so the ANSI, UTF-8 and UTF-16 forms of a cached name are the same bytes */
 static WINAPI BOOL tt_DnsFlushResolverCache(void) { tt_dns_cache_flush(nullptr); return TRUE; }
-static WINAPI BOOL tt_DnsFlushResolverCacheEntry_A(const char *name) { if (name) tt_dns_cache_flush(name); return name != nullptr; }
-static WINAPI BOOL tt_DnsFlushResolverCacheEntry_UTF8(const char *name) { if (name) tt_dns_cache_flush(name); return name != nullptr; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_A(const char *name) { size_t n = 0; if (!name || !tt_safe_cstrnlen(name, 512, &n)) return FALSE; tt_dns_cache_flush(name); return TRUE; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_UTF8(const char *name) { size_t n = 0; if (!name || !tt_safe_cstrnlen(name, 512, &n)) return FALSE; tt_dns_cache_flush(name); return TRUE; }
 static WINAPI BOOL tt_DnsFlushResolverCacheEntry_W(const WCHAR *name)
 {
-    if (!name) return FALSE;
+    size_t wn = 0;
+    if (!name || !tt_safe_cwcsnlen(name, 512, &wn)) return FALSE;
     char a[256]; size_t n = 0;
     for (; name[n] && n < sizeof a - 1; n++) a[n] = name[n] < 0x80 ? (char)name[n] : '?';   /* a non-ASCII name is never cached */
     a[n] = 0;
@@ -6961,7 +6962,9 @@ static WINAPI int tt_Socket_RecvFrom(int s, void *buf, int len, void *sa, int *s
 {
     (void)a6; (void)a7; (void)a8; (void)a9; (void)a10;
     if (!dns26_sock_owned(s) || !buf || len <= 0 || !tt_mem_writable(buf, (size_t)len)) return -1;
-    socklen_t sl = (salen && tt_mem_readable(salen, sizeof *salen)) ? (socklen_t)*salen : 0;
+    int sl_in = (salen && tt_mem_readable(salen, sizeof *salen)) ? *salen : 0;
+    if (sl_in < 0) return -1;
+    socklen_t sl = (socklen_t)sl_in;
     if (sa && sl && !tt_mem_writable(sa, sl)) return -1;
     ssize_t r = recvfrom(s, buf, (size_t)len, 0, (struct sockaddr *)sa, sa && salen ? &sl : nullptr);
     if (salen && tt_mem_writable(salen, sizeof *salen)) *salen = (int)sl;

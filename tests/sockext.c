@@ -1119,9 +1119,10 @@ static void ioctl_codes(void)
         n = 0xdeadbeef;
         CHECK(GetQueuedCompletionStatus(port, &n, &key, &po, 1000) && n == sync && key == 247 && po == (OVERLAPPED *)&ov);
         CHECK(ov.Internal == 0 && ov.InternalHigh == sync && ii[0].iiAddress.AddressIn.sin_family == AF_INET);
-        /* a short buffer fails at once: no packet */
+        /* a short non-NULL buffer with OVERLAPPED pends and completes with STATUS_BUFFER_TOO_SMALL (Win11 26100); NULL fails at once */
         n = 0xdeadbeef;
-        CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, ii, sizeof ii[0] - 1, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+        CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, ii, sizeof ii[0] - 1, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING && n == 0xdeadbeef);
+        CHECK(!GetQueuedCompletionStatus(port, &n, &key, &po, 1000) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && po == (OVERLAPPED *)&ov && (DWORD)ov.Internal == 0xC0000023u);
         CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, NULL, sizeof ii, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
         CHECK(!GetQueuedCompletionStatus(port, &n, &key, &po, 0) && GetLastError() == WAIT_TIMEOUT);
         /* the completion routine: an APC with the size, no packet */

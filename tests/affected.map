@@ -1515,3 +1515,8 @@ src/pipe.cpp              ^(pipe|ntdll|files|wave_911)\b
 src/file.cpp              ^(files|pipe|process|wave_906|wave_911)\b
 src/file_path.cpp         ^(files|pipe|wave_906|wave_911)\b
 src/gdi.cpp               ^(gdi|cursoricon|wave_891|wave_898|wave_911)\b
+
+tests/wave_914.c          ^wave_914\b
+src/ws2_32*               ^wave_914\b
+src/iphlpapi.cpp          ^wave_914\b
+src/dnsapi.cpp            ^wave_914\b

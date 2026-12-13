@@ -802,6 +802,7 @@ uint64_t tt_netlist_route_speed(const sockaddr *dst, unsigned dstlen)
 static WINAPI DWORD tt_GetBestInterface(DWORD dst, DWORD *idx)
 {
     if (!idx) return ERR_INVALID_PARAMETER;
+    if (!tt_mem_writable(idx, sizeof *idx)) return 998 /* ERROR_NOACCESS */;
     tt_set_last_error(0);
     if ((dst & 0xFFu) == 0 && dst != 0) return 1231 /* ERROR_NETWORK_UNREACHABLE */;
     sockaddr_storage s = {}; sockaddr_in *a = (sockaddr_in *)&s; a->sin_family = AF_INET; a->sin_port = htons(9); a->sin_addr.s_addr = dst;
@@ -936,7 +937,6 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
     const uint8_t *s = nullptr;
     const ifc *src_if = nullptr;
     static const uint8_t zero[16] = {};
-    if (source && source->family && source->family != dest->family) return ERR_INVALID_PARAMETER;
     if (source && source->family == dest->family) {
         const uint8_t *cand = fam == AF_INET ? source->u.v4.a4 : source->u.v6.a6;
         if (memcmp(cand, zero, fam == AF_INET ? 4 : 16)) {
@@ -2068,7 +2068,7 @@ static_assert(sizeof(IPSTATS_) == 92, "MIB_IPSTATS layout");
 static WINAPI DWORD tt_GetIpStatisticsEx(IPSTATS_ *st, ULONG family)
 {
     if (!st) return ERR_INVALID_PARAMETER;
-    if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
+    if (family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     snmp_vals s = read_snmp();
     memset(st, 0, sizeof *st);
@@ -2150,7 +2150,7 @@ struct ICMPSTATS_EX_ { DWORD Msgs, Errors, TypeCount[256]; };
 static WINAPI DWORD tt_GetIcmpStatisticsEx(ICMPSTATS_EX_ *st, ULONG family)   /* MIB_ICMP_EX: in, then out */
 {
     if (!st) return ERR_INVALID_PARAMETER;
-    if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
+    if (family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;
     snmp_vals s = read_snmp();
     memset(st, 0, 2 * sizeof *st);
     bool v6 = family != AF_INET;

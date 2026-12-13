@@ -90,14 +90,14 @@ static WINAPI int tt_WSApSetPostRoutine(void *routine)
 static WINAPI int tt_WEP(void) { return 0; }
 
 /* WSAHtonl & co. check the socket like Windows (its provider defines the byte order) */
-int tt_ws2::wsa_swap_check(SOCKET s, const void *out)
+int tt_ws2::wsa_swap_check(SOCKET s, const void *out, size_t sz)
 {
     sref r; if (!r.get(s)) return SOCKET_ERROR;
-    if (!out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!out || !user_writable((void *)out, sz)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     return 0;
 }
-static WINAPI int tt_WSAHtonl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(s, o)) return SOCKET_ERROR; *o = __builtin_bswap32(v); return 0; }
-static WINAPI int tt_WSANtohl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(s, o)) return SOCKET_ERROR; *o = __builtin_bswap32(v); return 0; }
+static WINAPI int tt_WSAHtonl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(s, o, sizeof *o)) return SOCKET_ERROR; *o = __builtin_bswap32(v); return 0; }
+static WINAPI int tt_WSANtohl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(s, o, sizeof *o)) return SOCKET_ERROR; *o = __builtin_bswap32(v); return 0; }
 
 static WINAPI int tt_GetNameInfoW(const void *sa, int salen, WCHAR *host, DWORD hl, WCHAR *serv, DWORD sl, int flags)
 {

@@ -355,9 +355,21 @@ static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *
     if (!out) return WSAEFAULT;
     *out = nullptr;
     if (!__atomic_load_n(&wsa_started, __ATOMIC_RELAXED)) return WSANOTINITIALISED;
-    if (hints && (hints->ai_flags & 0x00080000 /* AI_DISABLE_IDN_ENCODING */) && node) {
-        for (const WCHAR *p = node; *p; p++)
-            if (*p > 0x7F) return WSAHOST_NOT_FOUND;
+    WCHAR idn_buf[512];
+    if (node) {
+        bool non_ascii = false;
+        for (const WCHAR *p = node; *p; p++) if (*p > 0x7F) { non_ascii = true; break; }
+        if (non_ascii) {
+            if (hints && (hints->ai_flags & 0x00080000 /* AI_DISABLE_IDN_ENCODING */)) return WSAHOST_NOT_FOUND;
+            if (tt_thread_has_teb()) {
+                auto idn = (int (WINAPI *)(DWORD, const WCHAR *, int, WCHAR *, int))tt_builtin_lookup("normaliz", "IdnToAscii");
+                if (idn) {
+                    int n = idn(0, node, -1, idn_buf, 512);
+                    if (n <= 0) return WSAHOST_NOT_FOUND;
+                    node = idn_buf;
+                }
+            }
+        }
     }
     tt::U8 n(node), s(service);
     ws_addrinfo h = {}, *res = nullptr;
@@ -429,6 +441,8 @@ static __thread __attribute__((aligned(sizeof(void *)))) uint8_t host_buf[1024];
 static WINAPI ws_hostent *tt_gethostbyname(const char *name)
 {
     if (not_started()) return nullptr;
+    size_t nlen = 0;
+    if (name && !tt_safe_cstrnlen(name, 1024, &nlen)) { set_wsa(WSAEFAULT); return nullptr; }
     const char *q = (name && *name) ? name : "localhost";
     addrinfo h = {}, *res = nullptr;
     h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
@@ -514,7 +528,7 @@ static WINAPI ws_servent *tt_getservbyname(const char *name, const char *proto)
     if (not_started()) return nullptr;
     if (!name) { set_wsa(proto ? WSANO_DATA : WSAEINVAL); return nullptr; }
     size_t n = 0;
-    if (!tt_safe_strnlen(name, 1, 256, &n) || (proto && !tt_safe_strnlen(proto, 1, 256, &n))) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!tt_safe_cstrnlen(name, 256, &n) || (proto && !tt_safe_cstrnlen(proto, 256, &n))) { set_wsa(WSAEFAULT); return nullptr; }
     struct servent *s = nullptr;
     if (getservbyname_r(name, proto, &serv_tls.se, serv_tls.buf, sizeof serv_tls.buf, &s)) s = nullptr;
     return serv_fill(s);
@@ -522,6 +536,8 @@ static WINAPI ws_servent *tt_getservbyname(const char *name, const char *proto)
 static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
 {
     if (not_started()) return nullptr;
+    size_t n = 0;
+    if (proto && !tt_safe_cstrnlen(proto, 256, &n)) { set_wsa(WSAEFAULT); return nullptr; }
     struct servent *s = nullptr;
     if (getservbyport_r(port, proto, &serv_tls.se, serv_tls.buf, sizeof serv_tls.buf, &s)) s = nullptr;   /* port in network byte order on both sides */
     return serv_fill(s);
@@ -533,7 +549,7 @@ NTSTATUS tt_ipv4_parse_a(const char *s, bool strict, const char **term, uint32_t
 WINAPI ULONG tt_ws2::tt_inet_addr(const char *s)
 {
     size_t n = 0;
-    if (!s || !tt_safe_strnlen(s, 1, 256, &n)) { set_wsa(WSAEFAULT); return 0xFFFFFFFFu; }
+    if (!s || !tt_safe_cstrnlen(s, 256, &n)) { set_wsa(WSAEFAULT); return 0xFFFFFFFFu; }
     if (s[0] == ' ' && !s[1]) return 0;   /* Windows: a lone space is 0.0.0.0 */
     const char *t; uint32_t a;
     if (tt_ipv4_parse_a(s, false, &t, &a) || (*t && !(*t == ' ' || (*t >= '\t' && *t <= '\r')))) return 0xFFFFFFFFu;
@@ -552,11 +568,11 @@ int tt_ipv6_format(const void *addr, ULONG scope, USHORT port, char *out);
 static WINAPI int tt_inet_pton(int af, const char *src, void *dst)
 {
     if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
+    if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
+    size_t n = 0;
+    if (!tt_safe_cstrnlen(src, 256, &n) || !user_writable(dst, af == AF_INET ? 4 : 16)) { set_wsa(WSAEFAULT); return -1; }
     const char *t = nullptr;
-    NTSTATUS st;
-    if (af == AF_INET) st = tt_ipv4_parse_a(src, true, &t, (uint32_t *)dst);
-    else if (af == WS_AF_INET6) st = tt_ipv6_parse_a(src, &t, dst);
-    else { set_wsa(WSAEAFNOSUPPORT); return -1; }
+    NTSTATUS st = af == AF_INET ? tt_ipv4_parse_a(src, true, &t, (uint32_t *)dst) : tt_ipv6_parse_a(src, &t, dst);
     return !st && t && !*t;
 }
 #define WS_STATUS_INVALID_PARAMETER 0xC000000D   /* what Windows 8+ leaves in WSAGetLastError for these */
@@ -566,7 +582,7 @@ static WINAPI int tt_inet_pton(int af, const char *src, void *dst)
 static int ntop_text(int af, const void *src, char *b /* 64 */)
 {
     if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
-    if (!src) { set_wsa(WS_STATUS_INVALID_PARAMETER); return -1; }
+    if (!src || !user_readable(src, af == AF_INET ? 4 : 16)) { set_wsa(WS_STATUS_INVALID_PARAMETER); return -1; }
     if (af == AF_INET) { const BYTE *a = (const BYTE *)src; return snprintf(b, 64, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]); }
     return tt_ipv6_format(src, 0, 0, b);
 }
@@ -575,7 +591,7 @@ static WINAPI const char *tt_inet_ntop(int af, const void *src, char *dst, size_
     char b[64];
     int l = ntop_text(af, src, b);
     if (l < 0) return nullptr;
-    if (!dst || n < (size_t)l + 1) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
+    if (!dst || n < (size_t)l + 1 || !user_writable(dst, (size_t)l + 1)) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
     memcpy(dst, b, (size_t)l + 1);
     return dst;
 }
@@ -584,7 +600,7 @@ static WINAPI int tt_InetPtonW(int af, LPCWSTR src, void *dst)
     if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
     if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
     size_t n = 0;
-    if (!tt_safe_wcsnlen(src, 256, &n) || !user_writable(dst, af == AF_INET ? 4 : 16)) { set_wsa(WSAEFAULT); return -1; }
+    if (!tt_safe_cwcsnlen(src, 256, &n) || !user_writable(dst, af == AF_INET ? 4 : 16)) { set_wsa(WSAEFAULT); return -1; }
     tt::U8 s(src);
     int r = tt_inet_pton(af, s.c_str(), dst);
     if (!r) set_wsa(WSAEINVAL);   /* the W form says why, inet_pton does not */
@@ -595,7 +611,7 @@ static WINAPI LPCWSTR tt_InetNtopW(int af, const void *src, LPWSTR dst, size_t n
     char b[64];
     int l = ntop_text(af, src, b);
     if (l < 0) return nullptr;
-    if (!dst || n < (size_t)l + 1) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
+    if (!dst || n < (size_t)l + 1 || !user_writable(dst, ((size_t)l + 1) * sizeof(WCHAR))) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
     for (int i = 0; i <= l; i++) dst[i] = (WCHAR)(unsigned char)b[i];
     return dst;
 }
@@ -638,7 +654,7 @@ static WINAPI ws_protoent *tt_getprotobyname(const char *name)
     if (not_started()) return nullptr;
     if (!name) { set_wsa(WSAEINVAL); return nullptr; }
     size_t n = 0;
-    if (!tt_safe_strnlen(name, 1, 256, &n)) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!tt_safe_cstrnlen(name, 256, &n)) { set_wsa(WSAEFAULT); return nullptr; }
     return proto_result(proto_find(name, 0));
 }
 static WINAPI ws_protoent *tt_getprotobynumber(int num) { if (not_started()) return nullptr; return proto_result(proto_find(nullptr, num)); }
@@ -1008,7 +1024,8 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     HANDLE th = pr ? nullptr : k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(nullptr, 0, gai_thread, q, 0, nullptr);
     if (!th) {
         { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_RELEASE);
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
         if (pr) delete q;
         else { pthread_mutex_lock(&q->m); q->abandoned = true; pthread_mutex_unlock(&q->m); gai_unref(q); }
         set_wsa(WSAENOBUFS);
@@ -1048,7 +1065,12 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
     *result = w;
     return 0;
 }
-static WINAPI int tt_GetAddrInfoExOverlappedResult(WSAOV *ov) { return ov ? (int)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) : WSAEINVAL; }
+static WINAPI int tt_GetAddrInfoExOverlappedResult(WSAOV *ov)
+{
+    if (!ov) return WSAEINVAL;
+    if (!user_readable(ov, sizeof *ov)) return WSAEFAULT;
+    return (int)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+}
 
 /* ------------------------------------------------------------------ address strings */
 
@@ -1116,7 +1138,7 @@ static WINAPI int tt_WSAStringToAddressA(const char *str, int af, void *info, vo
     size_t sn = 0;
     if (!out || !len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (!str) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (!tt_safe_strnlen(str, 1, 256, &sn)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!tt_safe_cstrnlen(str, 256, &sn)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (af == AF_INET) {
         if (*len < 16) { *len = 16; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         if (!user_writable(out, 16)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
@@ -1142,7 +1164,7 @@ static WINAPI int tt_WSAStringToAddressW(const WCHAR *str, int af, void *info, v
     if (not_started()) return SOCKET_ERROR;
     if (!str) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     size_t sn = 0;
-    if (!tt_safe_wcsnlen(str, 256, &sn) || !out || !len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!tt_safe_cwcsnlen(str, 256, &sn) || !out || !len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     tt::A8 s(str);   /* Windows converts with the ANSI code page */
     return tt_WSAStringToAddressA(s.c_str(), af, info, out, len);
 }

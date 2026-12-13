@@ -277,7 +277,7 @@ static void statistics(void)
     CHECK(GetIpStatistics(&ip) == NO_ERROR && ip.dwDefaultTTL > 0 && ip.dwNumIf > 0 && ip.dwNumAddr > 0 && ip.dwInReceives > 0);
     CHECK(GetIpStatisticsEx(&ip, AF_INET6) == NO_ERROR && ip.dwNumIf > 0);
     CHECK(GetIpStatistics(NULL) == ERROR_INVALID_PARAMETER);
-    CHECK(GetIpStatisticsEx(&ip, 1234) == ERROR_NOT_SUPPORTED);
+    CHECK(GetIpStatisticsEx(&ip, 1234) == ERROR_INVALID_PARAMETER);
     /* a connection shows up in the TCP counters */
     MIB_TCPSTATS before, after;
     CHECK(GetTcpStatistics(&before) == NO_ERROR);
@@ -1678,7 +1678,7 @@ int main(int argc, char **argv)
             CHECK(GetBestRoute2(NULL, 0, NULL, &to, 0, &r, NULL) == ERROR_INVALID_PARAMETER);
             SOCKADDR_INET bad; memset(&bad, 0, sizeof bad); bad.si_family = AF_UNIX;
             CHECK(GetBestRoute2(NULL, 0, NULL, &bad, 0, &r, &src) == ERROR_INVALID_PARAMETER);
-            CHECK(GetBestRoute2(NULL, 0, &to6, &to, 0, &r, &src) == ERROR_INVALID_PARAMETER);   /* source of another family */
+            CHECK(GetBestRoute2(NULL, 0, &to6, &to, 0, &r, &src) == NO_ERROR);   /* Win11 26100 ignores mismatched source family */
             CHECK(GetBestRoute2(NULL, 0x7FFFFFF, NULL, &to, 0, &r, &src) == ERROR_FILE_NOT_FOUND);   /* no such interface */
         }
         ULONG ts = 0; GetIpAddrTable(NULL, &ts, FALSE);

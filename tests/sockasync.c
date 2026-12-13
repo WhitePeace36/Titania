@@ -541,16 +541,13 @@ static void overlapped_event_reset(void)
                 /* 2. Invalid/read-only buf -> WSAEFAULT */
                 CHECK(!pAcceptEx(l3, as3, (void *)(ULONG_PTR)1, 0, 32, 32, &n, &aov2) && WSAGetLastError() == WSAEFAULT);
                 if (ro) CHECK(!pAcceptEx(l3, as3, ro, 0, 32, 32, &n, &aov2) && WSAGetLastError() == WSAEFAULT);
-                /* 3. Accept socket closed before peer connects -> completes with WSA_OPERATION_ABORTED (no leak/hang) */
+                /* 3. Accept socket closed before peer connects -> immediately completes with WSA_OPERATION_ABORTED (Win11 26100) */
                 CHECK(!pAcceptEx(l3, as3, abuf2, 0, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &n, &aov2)
                       && WSAGetLastError() == WSA_IO_PENDING);
                 closesocket(as3);
-                SOCKET cl3 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-                CHECK(connect(cl3, (struct sockaddr *)&a3, sizeof a3) == 0);
                 CHECK(WaitForSingleObject(aov2.hEvent, 3000) == WAIT_OBJECT_0);
                 DWORD got3 = 0, fl3 = 0;
                 CHECK(!WSAGetOverlappedResult(l3, &aov2, &got3, FALSE, &fl3) && WSAGetLastError() == WSA_OPERATION_ABORTED);
-                closesocket(cl3);
                 /* 4. rlen > 0 waiting for first data on accepted socket: CancelIo(listen_sock) cancels it! */
                 SOCKET as4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
                 char rbuf4[64 + 2 * (sizeof(struct sockaddr_in) + 16)];
