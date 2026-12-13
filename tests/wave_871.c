@@ -229,9 +229,17 @@ static void test_bad_sd_revision(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     ULONG (WINAPI *pGetLsv)(void) = (void *)GetProcAddress(nt, "RtlGetLastNtStatus");
-    typedef struct { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor; void *SecurityQualityOfService; } OA_;
+    typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR_;
+    typedef struct { ULONG Length; HANDLE RootDirectory; USTR_ *ObjectName; ULONG Attributes; void *SecurityDescriptor; void *SecurityQualityOfService; } OA_;
+    typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB_;
     LONG (WINAPI *pNtCreateEvent)(HANDLE *, ACCESS_MASK, OA_ *, ULONG, BOOLEAN) =
         (void *)GetProcAddress(nt, "NtCreateEvent");
+    LONG (WINAPI *pNtCreateKey)(HANDLE *, ACCESS_MASK, OA_ *, ULONG, USTR_ *, ULONG, ULONG *) =
+        (void *)GetProcAddress(nt, "NtCreateKey");
+    LONG (WINAPI *pNtCreateFile)(HANDLE *, ACCESS_MASK, OA_ *, IOSB_ *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG) =
+        (void *)GetProcAddress(nt, "NtCreateFile");
+    LONG (WINAPI *pNtCreateSection)(HANDLE *, ACCESS_MASK, OA_ *, LARGE_INTEGER *, ULONG, ULONG, HANDLE) =
+        (void *)GetProcAddress(nt, "NtCreateSection");
 
     SECURITY_DESCRIPTOR sd;
     memset(&sd, 0, sizeof sd);
@@ -261,6 +269,38 @@ static void test_bad_sd_revision(void)
         HANDLE he = NULL;
         LONG st = pNtCreateEvent(&he, EVENT_ALL_ACCESS, &oa, 1, FALSE);
         CHECK((ULONG)st == 0xC0000058u && he == NULL, "NtCreateEvent(rev=7) st=%#lx", (ULONG)st);
+    }
+    if (pNtCreateKey) {
+        HKEY hk_sw = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_ALL_ACCESS, &hk_sw) == ERROR_SUCCESS) {
+            WCHAR kn[] = L"TitaniaW871BadSd";
+            USTR_ us = { (USHORT)(sizeof(kn) - 2), (USHORT)sizeof(kn), kn };
+            OA_ oa = { sizeof oa, hk_sw, &us, 0x40 /* OBJ_CASE_INSENSITIVE */, &sd, NULL };
+            HANDLE hk = NULL; ULONG disp = 0;
+            LONG st = pNtCreateKey(&hk, KEY_ALL_ACCESS, &oa, 0, NULL, 0, &disp);
+            CHECK((ULONG)st == 0xC0000058u && hk == NULL, "NtCreateKey(rev=7) st=%#lx", (ULONG)st);
+            if (hk) CloseHandle(hk);
+            RegCloseKey(hk_sw);
+        }
+    }
+    if (pNtCreateFile) {
+        WCHAR fn[] = L"\\??\\C:\\titania_w871_badsd.tmp";
+        USTR_ us = { (USHORT)(sizeof(fn) - 2), (USHORT)sizeof(fn), fn };
+        OA_ oa = { sizeof oa, NULL, &us, 0x40 /* OBJ_CASE_INSENSITIVE */, &sd, NULL };
+        IOSB_ iosb; memset(&iosb, 0, sizeof iosb);
+        HANDLE hf = NULL;
+        LONG st = pNtCreateFile(&hf, GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb, NULL,
+                                FILE_ATTRIBUTE_NORMAL, 0, 2 /* FILE_CREATE */, 0x60 /* NON_DIR|SYNC */, NULL, 0);
+        CHECK((ULONG)st == 0xC0000058u && hf == NULL, "NtCreateFile(rev=7) st=%#lx", (ULONG)st);
+        if (hf) CloseHandle(hf);
+    }
+    if (pNtCreateSection) {
+        OA_ oa = { sizeof oa, NULL, NULL, 0, &sd, NULL };
+        LARGE_INTEGER maxsz; maxsz.QuadPart = 4096;
+        HANDLE hs = NULL;
+        LONG st = pNtCreateSection(&hs, SECTION_ALL_ACCESS, &oa, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL);
+        CHECK((ULONG)st == 0xC0000058u && hs == NULL, "NtCreateSection(rev=7) st=%#lx", (ULONG)st);
+        if (hs) CloseHandle(hs);
     }
 }
 

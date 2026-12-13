@@ -86,6 +86,11 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 123: return ST_OBJECT_NAME_INVALID;
     case 145: return ST_DIRECTORY_NOT_EMPTY;
     case 267: return ST_NOT_A_DIRECTORY;
+    case 1305: return (NTSTATUS_)0xC0000058;   /* ERROR_UNKNOWN_REVISION */
+    case 1307: return (NTSTATUS_)0xC000005A;   /* ERROR_INVALID_OWNER */
+    case 1314: return (NTSTATUS_)0xC0000061;   /* ERROR_PRIVILEGE_NOT_HELD */
+    case 1336: return (NTSTATUS_)0xC0000077;   /* ERROR_INVALID_ACL */
+    case 1338: return (NTSTATUS_)0xC0000079;   /* ERROR_INVALID_SECURITY_DESCR */
     default: return ST_UNSUCCESSFUL;
     }
 }
@@ -444,6 +449,9 @@ NTSTATUS_ reg_status(LONG e)
     case 122: return ST_BUFFER_TOO_SMALL;
     case 998: return ST_ACCESS_VIOLATION;      /* ERROR_NOACCESS */
     case 1010: return ST_INVALID_HANDLE;       /* ERROR_BADKEY */
+    case 1305: return (NTSTATUS_)0xC0000058;   /* ERROR_UNKNOWN_REVISION */
+    case 1307: return (NTSTATUS_)0xC000005A;   /* ERROR_INVALID_OWNER */
+    case 1336: return (NTSTATUS_)0xC0000077;   /* ERROR_INVALID_ACL */
     case 1338: return (NTSTATUS_)0xC0000079;   /* ERROR_INVALID_SECURITY_DESCR */
     case 161: return (NTSTATUS_)0xC000003B;    /* ERROR_BAD_PATHNAME: STATUS_OBJECT_PATH_SYNTAX_BAD */
     case 183: return ST_OBJECT_NAME_COLLISION;

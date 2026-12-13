@@ -2101,7 +2101,7 @@ static WINAPI DWORD tt_GetIpStatisticsEx(IPSTATS_ *st, ULONG family)
     }
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_GetIpStatistics(IPSTATS_ *st) { if (st) tt_set_last_error(0); return tt_GetIpStatisticsEx(st, AF_INET); }
+static WINAPI DWORD tt_GetIpStatistics(IPSTATS_ *st) { return tt_GetIpStatisticsEx(st, AF_INET); }
 struct TCPSTATS_ { DWORD RtoAlgorithm, RtoMin, RtoMax, MaxConn, ActiveOpens, PassiveOpens, AttemptFails, EstabResets, CurrEstab, InSegs, OutSegs, RetransSegs, InErrs, OutRsts, NumConns; };
 static WINAPI DWORD tt_GetTcpStatisticsEx(TCPSTATS_ *st, ULONG family)
 {
@@ -2120,7 +2120,7 @@ static WINAPI DWORD tt_GetTcpStatisticsEx(TCPSTATS_ *st, ULONG family)
     st->NumConns = (DWORD)c.size();
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_GetTcpStatistics(TCPSTATS_ *st) { if (st) tt_set_last_error(0); return tt_GetTcpStatisticsEx(st, AF_INET); }
+static WINAPI DWORD tt_GetTcpStatistics(TCPSTATS_ *st) { return tt_GetTcpStatisticsEx(st, AF_INET); }
 struct UDPSTATS_ { DWORD InDatagrams, NoPorts, InErrors, OutDatagrams, NumAddrs; };
 static WINAPI DWORD tt_GetUdpStatisticsEx(UDPSTATS_ *st, ULONG family)
 {
@@ -2134,7 +2134,7 @@ static WINAPI DWORD tt_GetUdpStatisticsEx(UDPSTATS_ *st, ULONG family)
     st->NumAddrs = (DWORD)connections(false, v6, false).size();
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_GetUdpStatistics(UDPSTATS_ *st) { if (st) tt_set_last_error(0); return tt_GetUdpStatisticsEx(st, AF_INET); }
+static WINAPI DWORD tt_GetUdpStatistics(UDPSTATS_ *st) { return tt_GetUdpStatisticsEx(st, AF_INET); }
 struct ICMPSTATS_ { DWORD Msgs, Errors, DestUnreachs, TimeExcds, ParmProbs, SrcQuenchs, Redirects, Echos, EchoReps, Timestamps, TimestampReps, AddrMasks, AddrMaskReps; };
 static WINAPI DWORD tt_GetIcmpStatistics(ICMPSTATS_ *st)   /* MIB_ICMP: in, then out */
 {
