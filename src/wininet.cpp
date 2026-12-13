@@ -1593,14 +1593,23 @@ static bool valid_per_conn_option(DWORD opt)
 
 template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *len)
 {
-    if (!buf || *len < sizeof(PerConnOptionList_)) {
-        *len = (DWORD)sizeof(PerConnOptionList_);
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    if (!buf) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (*len < sizeof(PerConnOptionList_)) {
+        tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH);
         return FALSE;
     }
     if (!tt_mem_writable(buf, sizeof(PerConnOptionList_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     PerConnOptionList_ list = {};
     memcpy(&list, buf, sizeof list);
+    if (!list.dwOptionCount && (!list.dwSize || list.dwSize == sizeof(PerConnOptionList_))) {
+        if (list.dwOptionError) { list.dwOptionError = 0; memcpy(buf, &list, sizeof list); }
+        *len = (DWORD)sizeof(PerConnOptionList_);
+        tt_set_last_error(0);
+        return TRUE;
+    }
     if (list.dwSize != sizeof(PerConnOptionList_) || (list.dwOptionCount && !list.pOptions)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1686,6 +1695,7 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
     list.dwOptionError = 0;
     memcpy(buf, &list, sizeof list);
     *len = (DWORD)sizeof(PerConnOptionList_);
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -1812,89 +1822,197 @@ template <class C> static BOOL query_proxy_info(inet *s, void *buf, DWORD *len)
     };
     conv(px, pw); conv(bp, bw);
     DWORD need = (DWORD)(sizeof(ProxyInfo) + (pw.size() + bw.size()) * sizeof(C));
-    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!buf || *len < need) {
+        if (buf && *len && tt_mem_writable(buf, *len)) memset(buf, 0, *len);
+        *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE;
+    }
     C *str = (C *)((char *)buf + sizeof(ProxyInfo));
     ProxyInfo pi = { pw.empty() ? 1u /* INTERNET_OPEN_TYPE_DIRECT */ : 3u /* INTERNET_OPEN_TYPE_PROXY */, nullptr, nullptr };
     if (!pw.empty()) { memcpy(str, pw.data(), pw.size() * sizeof(C)); pi.proxy = str; str += pw.size(); }
     if (!bw.empty()) { memcpy(str, bw.data(), bw.size() * sizeof(C)); pi.bypass = str; }
     memcpy(buf, &pi, sizeof pi);
     *len = need;
+    tt_set_last_error(0);
     return TRUE;
 }
+enum IqOpt : uint8_t {
+    IQ_H_INVAL = 0, IQ_ZERO, IQ_G_DWORD, IQ_G_VER, IQ_G_PROXY, IQ_G_PERCONN, IQ_G_AUTODIAL,
+    IQ_G_ONLY_4, IQ_G_ONLY_0, IQ_G_NOSUP, IQ_G_NOIMPL, IQ_G_INVAL,
+    IQ_H_DWORD, IQ_H_PTR, IQ_H_UA, IQ_H_OPT61, IQ_H_OPT157, IQ_H_NOSUP, IQ_H_NOIMPL,
+    IQ_REQ_0, IQ_REQ_STR, IQ_REQ_4, IQ_REQ_PTR, IQ_REQ_8, IQ_REQ_BIG,
+    IQ_REQ_LEN4, IQ_REQ_LENPTR, IQ_REQ_LENBIG
+};
+struct IqOptTab { uint8_t v[161]; };
+static constexpr IqOptTab k_iq_opt = [] {
+    IqOptTab t{};
+    t.v[0] = IQ_ZERO;
+    for (int o : { 2, 3, 4, 5, 6, 7, 8, 24, 50, 51, 52, 63, 64, 82 }) t.v[o] = IQ_G_DWORD;
+    for (int o : { 40, 59 }) t.v[o] = IQ_G_VER;
+    t.v[38] = IQ_G_PROXY;
+    t.v[75] = IQ_G_PERCONN;
+    t.v[83] = IQ_G_AUTODIAL;
+    for (int o : { 73, 103 }) t.v[o] = IQ_G_ONLY_4;
+    t.v[74] = IQ_G_ONLY_0;
+    t.v[70] = IQ_G_NOSUP;
+    for (int o : { 15, 78 }) t.v[o] = IQ_G_NOIMPL;
+    for (int o : { 37, 39, 42, 49, 60, 76, 79, 80, 81, 91, 92, 93, 95, 106, 107,
+                   113, 114, 121, 123, 125, 133, 135, 138, 141, 142, 154, 158, 160 }) t.v[o] = IQ_G_INVAL;
+    for (int o : { 9, 65, 68, 100, 101, 102, 155 }) t.v[o] = IQ_H_DWORD;
+    for (int o : { 1, 10, 21, 45 }) t.v[o] = IQ_H_PTR;
+    t.v[41] = IQ_H_UA;
+    t.v[61] = IQ_H_OPT61;
+    t.v[157] = IQ_H_OPT157;
+    for (int o : { 54, 55, 56, 57 }) t.v[o] = IQ_H_NOSUP;
+    for (int o : { 16, 26, 30 }) t.v[o] = IQ_H_NOIMPL;
+    for (int o : { 12, 13, 22, 31, 32, 35, 36, 58, 66, 67, 69, 71, 86, 97, 98, 139, 143, 144 }) t.v[o] = IQ_REQ_0;
+    for (int o : { 28, 29, 33, 34, 43, 44, 53 }) t.v[o] = IQ_REQ_STR;
+    t.v[23] = IQ_REQ_4;
+    for (int o : { 27, 105 }) t.v[o] = IQ_REQ_PTR;
+    t.v[147] = IQ_REQ_8;
+    t.v[109] = IQ_REQ_BIG;
+    for (int o : { 94, 110, 117, 129, 149, 151 }) t.v[o] = IQ_REQ_LEN4;
+    t.v[153] = IQ_REQ_LENPTR;
+    for (int o : { 120, 156 }) t.v[o] = IQ_REQ_LENBIG;
+    return t;
+}();
+
 template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWORD *len)
 {
-    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    auto dword = [&](DWORD v) -> BOOL {
-        if (!buf || *len < 4) { *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        *(DWORD *)buf = v; *len = 4; return TRUE;
+    if (!len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto fail0 = [&](DWORD err) -> BOOL { *len = 0; tt_set_last_error(err); return FALSE; };
+    auto put_bytes = [&](const void *src, DWORD n) -> BOOL {
+        if (!buf || *len < n) { *len = n; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, n)) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(buf, src, n); *len = n; tt_set_last_error(0); return TRUE;
     };
-    if (opt == 75 /* INTERNET_OPTION_PER_CONNECTION_OPTION */) {
-        if (!hh) return query_per_conn_option<C>(nullptr, buf, len);
-        href h = get(hh);
+    auto dword = [&](DWORD v) -> BOOL { return put_bytes(&v, 4); };
+    auto ptrval = [&](uintptr_t v) -> BOOL { return put_bytes(&v, (DWORD)sizeof(void *)); };
+
+    if (opt > 160) {
+        if (hh) { href h = get(hh); if (!h) return FALSE; }
+        return fail0(ERROR_INTERNET_INVALID_OPTION);
+    }
+    uint8_t cls = k_iq_opt.v[opt];
+    href h;
+    if (hh) {
+        h = get(hh);
         if (!h) return FALSE;
-        return query_per_conn_option<C>(session_of(h.get()), buf, len);
     }
-    if (opt == 50 /* CONNECTED_STATE */) {
-        if (!buf || *len < 8) { *len = 8; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        ((DWORD *)buf)[0] = host_online() ? 1 : 2; ((DWORD *)buf)[1] = 0; *len = 8; return TRUE;
-    }
-    if (opt == 40 /* VERSION */ || opt == 59 /* HTTP_VERSION */) {
-        if (!buf || *len < 8) { *len = 8; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        ((DWORD *)buf)[0] = 1; ((DWORD *)buf)[1] = opt == 40 ? 2 : 1; *len = 8; return TRUE;
-    }
-    if (opt == 48 /* POLICY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (opt == 73 || opt == 74) {   /* MAX_CONNS_PER_(1_0_)SERVER: process-wide only */
-        if (hh) { tt_set_last_error(ERROR_INTERNET_INVALID_OPERATION); return FALSE; }
-        pthread_mutex_lock(&g_opt_mu); DWORD v = g_max_conns[opt - 73]; pthread_mutex_unlock(&g_opt_mu);
+    switch (cls) {
+    case IQ_ZERO: return fail0(h ? ERROR_INVALID_PARAMETER : ERROR_INTERNET_INVALID_OPTION);
+    case IQ_G_DWORD: {
+        int ti = tmo_index(opt);
+        if (ti >= 0) {
+            if (h) return dword((DWORD)*tmo_slot(h.get(), ti));
+            pthread_mutex_lock(&g_opt_mu); long v = g_tmo[ti]; pthread_mutex_unlock(&g_opt_mu);
+            return dword((DWORD)v);
+        }
+        DWORD v = opt == 3 ? 5u : opt == 4 ? 1000u : opt == 50 ? (host_online() ? 1u : 0x10u) : opt == 63 ? 5000u : 0u;
         return dword(v);
     }
-    int ti = tmo_index(opt);
-    if (!hh) {
-        if (ti >= 0) { pthread_mutex_lock(&g_opt_mu); long v = g_tmo[ti]; pthread_mutex_unlock(&g_opt_mu); return dword((DWORD)v); }
-        if (opt == 38 /* PROXY */) return query_proxy_info<C>(nullptr, buf, len);
-        if (opt == 23 /* REQUEST_FLAGS */ || opt == 41 /* USER_AGENT */) *len = 0;
-        /* per-handle options need a handle; numbers past the documented ones are unknown */
-        tt_set_last_error(opt && opt < 256 ? ERROR_INTERNET_INCORRECT_HANDLE_TYPE : ERROR_INTERNET_INVALID_OPTION);
+    case IQ_G_VER: { DWORD ver[2] = { 1u, opt == 40 ? 2u : 1u }; return put_bytes(ver, 8); }
+    case IQ_G_PROXY:
+        if (h && h->kind != K_SESSION) return fail0(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return query_proxy_info<C>(h ? h.get() : nullptr, buf, len);
+    case IQ_G_PERCONN: return query_per_conn_option<C>(h ? session_of(h.get()) : nullptr, buf, len);
+    case IQ_G_AUTODIAL: { BOOL r = put_string<C>("", buf, len); if (r) tt_set_last_error(0); return r; }
+    case IQ_G_ONLY_4:
+        if (h) { *len = 4; tt_set_last_error(ERROR_INTERNET_INVALID_OPERATION); return FALSE; }
+        if (opt == 73) { pthread_mutex_lock(&g_opt_mu); DWORD v = g_max_conns[0]; pthread_mutex_unlock(&g_opt_mu); return dword(v); }
+        return dword(2);
+    case IQ_G_ONLY_0:
+        if (h) return fail0(ERROR_INTERNET_INVALID_OPERATION);
+        { pthread_mutex_lock(&g_opt_mu); DWORD v = g_max_conns[1]; pthread_mutex_unlock(&g_opt_mu); return dword(v); }
+    case IQ_G_NOSUP: return fail0(50 /* ERROR_NOT_SUPPORTED */);
+    case IQ_G_NOIMPL: return fail0(ERROR_CALL_NOT_IMPLEMENTED);
+    case IQ_G_INVAL: return fail0(ERROR_INVALID_PARAMETER);
+    case IQ_H_UA:
+        if (!h) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+        if (h->kind != K_SESSION) return fail0(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        {
+            std::string ag;
+            pthread_mutex_lock(&h->mu); ag = h->agent; pthread_mutex_unlock(&h->mu);
+            BOOL r = put_string<C>(sizeof(C) == 1 ? ua8(ag) : ag, buf, len);
+            if (r) tt_set_last_error(0);
+            return r;
+        }
+    case IQ_REQ_STR:
+        if (!h || (h->kind != K_REQUEST && !(opt == 34 && (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE)))) {
+            tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+            return FALSE;
+        }
+        if (opt == 34) {
+            std::string u = h->req && h->req->started ? tt_http_effective_url(h->req) : h->url;
+            BOOL r = put_string<C>(sizeof(C) == 1 ? ua8(u) : u, buf, len);
+            if (r) tt_set_last_error(0);
+            return r;
+        }
+        { BOOL r = put_string<C>("", buf, len); if (r) tt_set_last_error(0); return r; }
+    default:
+        break;
+    }
+
+    if (!h) return fail0(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+    switch (cls) {
+    case IQ_H_DWORD:
+        if (opt == 9) {
+            DWORD ht = 13;
+            if (h->kind == K_SESSION) ht = 1;
+            else if (h->kind == K_CONNECT) ht = (h->service == 1) ? 2 : (h->service == 2) ? 3 : 4;
+            else if (h->kind == K_FTP_FIND) ht = 5;
+            else if (h->kind == K_FTP_FILE) ht = 7;
+            else if (h->kind == K_GOPHER_FIND) ht = 9;
+            else if (h->kind == K_GOPHER_FILE) ht = 11;
+            return dword(ht);
+        }
+        if (opt == 65) return dword(h->decoding);
+        return dword(opt == 68 || opt == 100 || opt == 101 ? 65001u : 0u);
+    case IQ_H_PTR:
+        if (opt == 1) { status_cb cb; pthread_mutex_lock(&h->mu); cb = h->cb; pthread_mutex_unlock(&h->mu); return ptrval((uintptr_t)cb); }
+        if (opt == 21) return ptrval((uintptr_t)(h->parent ? h->parent->self : nullptr));
+        if (opt == 45) { DWORD_PTR cv; pthread_mutex_lock(&h->mu); cv = h->ctx; pthread_mutex_unlock(&h->mu); return ptrval((uintptr_t)cv); }
+        return ptrval(0);
+    case IQ_H_OPT61:
+        if (!buf || !*len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        *len = 0; tt_set_last_error(0); return TRUE;
+    case IQ_H_OPT157: {
+        DWORD old = *len; *len = 4;
+        if (!buf || old < 4) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
+        if (!tt_mem_writable(buf, 4)) return fail0(ERROR_INVALID_PARAMETER);
+        DWORD z = 0; memcpy(buf, &z, 4); tt_set_last_error(0); return TRUE;
+    }
+    case IQ_H_NOSUP: return fail0(50 /* ERROR_NOT_SUPPORTED */);
+    case IQ_H_NOIMPL: return fail0(ERROR_CALL_NOT_IMPLEMENTED);
+    case IQ_H_INVAL: return fail0(ERROR_INVALID_PARAMETER);
+    case IQ_REQ_0:
+        if (h->kind != K_REQUEST) return fail0(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        if (opt == 31) return dword((h->secure ? 1u | 0x20000000u : 0u) | h->sec_flags);
+        return fail0(ERROR_INTERNET_INVALID_OPTION);
+    case IQ_REQ_4:
+        if (h->kind != K_REQUEST) { *len = 4; tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+        return dword(0);
+    case IQ_REQ_PTR:
+        *len = (DWORD)sizeof(void *);
+        tt_set_last_error(h->kind != K_REQUEST ? ERROR_INTERNET_INCORRECT_HANDLE_TYPE : ERROR_INTERNET_INVALID_OPTION);
+        return FALSE;
+    case IQ_REQ_8:
+        *len = 8;
+        tt_set_last_error(h->kind != K_REQUEST ? ERROR_INTERNET_INCORRECT_HANDLE_TYPE : ERROR_INTERNET_INVALID_OPTION);
+        return FALSE;
+    case IQ_REQ_BIG:
+        *len = 32;
+        tt_set_last_error(h->kind != K_REQUEST ? ERROR_INTERNET_INCORRECT_HANDLE_TYPE : ERROR_INTERNET_INVALID_OPTION);
+        return FALSE;
+    case IQ_REQ_LEN4: case IQ_REQ_LENPTR: case IQ_REQ_LENBIG: {
+        DWORD need = cls == IQ_REQ_LEN4 ? 4u : cls == IQ_REQ_LENPTR ? (DWORD)sizeof(void *) : 128u;
+        DWORD old = *len; *len = need;
+        if (!buf || old < need) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
+        tt_set_last_error(h->kind != K_REQUEST ? ERROR_INTERNET_INCORRECT_HANDLE_TYPE : ERROR_INTERNET_INVALID_OPTION);
         return FALSE;
     }
-    href h = get(hh);
-    if (!h) return FALSE;
-    if (ti >= 0) return dword((DWORD)*tmo_slot(h.get(), ti));
-    switch (opt) {
-    case 9: {
-        DWORD ht = 13; /* INTERNET_HANDLE_TYPE_HTTP_REQUEST */
-        if (h->kind == K_SESSION) ht = 1;
-        else if (h->kind == K_CONNECT) ht = (h->service == 1) ? 2 : (h->service == 2) ? 3 : 4;
-        else if (h->kind == K_FTP_FIND) ht = 5;
-        else if (h->kind == K_FTP_FILE) ht = 7;
-        else if (h->kind == K_GOPHER_FIND) ht = 9;
-        else if (h->kind == K_GOPHER_FILE) ht = 11;
-        return dword(ht);
+    default:
+        return fail0(ERROR_INVALID_PARAMETER);
     }
-    case 23:   /* REQUEST_FLAGS: request handles only */
-        if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
-        return dword(0);
-    case 31: return dword((h->secure ? 1 /* SECURE */ | 0x20000000 /* STRENGTH_STRONG */ : 0) | h->sec_flags);
-    case 45: if (!buf || *len < sizeof(DWORD_PTR)) { *len = sizeof(DWORD_PTR); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-             { DWORD_PTR cv; pthread_mutex_lock(&h->mu); cv = h->ctx; pthread_mutex_unlock(&h->mu); *(DWORD_PTR *)buf = cv; }
-             *len = sizeof(DWORD_PTR); return TRUE;
-    case 34: { std::string u = h->kind == K_REQUEST ? (h->req && h->req->started ? tt_http_effective_url(h->req) : h->url) : ""; return put_string<C>(sizeof(C) == 1 ? ua8(u) : u, buf, len); }
-    case 38:
-        if (h->kind != K_SESSION) break;
-        return query_proxy_info<C>(h.get(), buf, len);
-    case 41: {   /* USER_AGENT: session handles only */
-        if (h->kind != K_SESSION) { *len = 0; tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
-        std::string ag;
-        pthread_mutex_lock(&h->mu);
-        ag = h->agent;
-        pthread_mutex_unlock(&h->mu);
-        return put_string<C>(sizeof(C) == 1 ? ua8(ag) : ag, buf, len);
-    }
-    case 62: return dword(h->error_mask);
-    case 65: return dword(h->decoding);
-    }
-    tt_set_last_error(ERROR_INTERNET_INVALID_OPTION);
-    return FALSE;
 }
 static WINAPI BOOL tt_InternetQueryOptionW(HANDLE h, DWORD opt, void *buf, DWORD *len) { return query_option<WCHAR>(h, opt, buf, len); }
 static WINAPI BOOL tt_InternetQueryOptionA(HANDLE h, DWORD opt, void *buf, DWORD *len) { return query_option<char>(h, opt, buf, len); }

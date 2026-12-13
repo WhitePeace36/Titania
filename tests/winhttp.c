@@ -1517,13 +1517,12 @@ static void test_topic_432_winhttp_proxy_and_tls13(void)
     HINTERNET s = WinHttpOpen(L"TitaniaProxy432/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
     CHECK(s != NULL, "432 open async session");
 
-    /* TLS 1.3 option parity */
+    /* TLS 1.3 option parity (WINHTTP_OPTION_SECURE_PROTOCOLS is write-only on Win11 26100) */
     DWORD proto = 0, plen = sizeof proto;
-    CHECK(WinHttpQueryOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, &plen) && (proto & WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3), "default includes TLS 1.3");
+    SetLastError(0);
+    CHECK(!WinHttpQueryOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, &plen) && GetLastError() == ERROR_INVALID_PARAMETER, "secure protocols query write-only");
     DWORD tls13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     CHECK(WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls13, sizeof tls13), "set TLS 1.2|1.3");
-    proto = 0; plen = sizeof proto;
-    CHECK(WinHttpQueryOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, &plen) && proto == tls13, "query TLS 1.2|1.3");
     DWORD all_tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     CHECK(WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &all_tls, sizeof all_tls), "set TLS 1.0..1.3");
     DWORD bad_proto = 0x40000u;

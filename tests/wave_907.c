@@ -643,9 +643,9 @@ static void test_winhttp(HMODULE hWinhttp)
     sz = sizeof(v);
     CHECK(pQOpt(req, 6 /* RECEIVE_TIMEOUT */, &v, &sz) && v == 4444, "K_REQUEST inherits recv_ms=%lu", v);
 
-    /* WORKER_THREAD_COUNT (101) */
+    /* WORKER_THREAD_COUNT (80; 101 is USE_GLOBAL_SERVER_CREDENTIALS) */
     sz = sizeof(v);
-    CHECK(pQOpt(NULL, 101, &v, &sz) && v == 0, "WORKER_THREAD_COUNT(101) query");
+    CHECK(pQOpt(NULL, 80, &v, &sz) && v == 0, "WORKER_THREAD_COUNT(80) query");
 
     /* SECURITY_FLAGS initial 0 + invalid mask */
     v = 0xDEADBEEF; sz = sizeof(v);

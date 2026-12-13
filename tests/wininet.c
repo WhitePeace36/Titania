@@ -2352,7 +2352,10 @@ static void conf_828_tests(HINTERNET s)
     CHECK(!InternetSetOptionA(s, INTERNET_OPTION_ERROR_MASK, &v, 4) && GetLastError() == ERROR_INVALID_PARAMETER, "error mask bits");
     len = sizeof buf;
     SetLastError(0xdead);
-    CHECK(!InternetQueryOptionA(NULL, INTERNET_OPTION_POLICY, buf, &len) && GetLastError() == ERROR_INVALID_PARAMETER, "policy");
+    CHECK(!InternetQueryOptionA(s, INTERNET_OPTION_POLICY, buf, &len) && GetLastError() == ERROR_INVALID_PARAMETER, "policy");
+    len = sizeof buf;
+    SetLastError(0xdead);
+    CHECK(!InternetQueryOptionA(NULL, INTERNET_OPTION_POLICY, buf, &len) && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_TYPE, "policy NULL");
     HINTERNET ss = InternetOpenA("t828", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
     v = 1234;
     SetLastError(0xdead);

@@ -1655,3 +1655,7 @@ src/richedit.cpp          ^(richedit|wave_918|wave_929)\b
 tests/wave_933.c          ^wave_933\b
 src/ws2_32_sock.cpp       ^(wave_933|wave_841|sockets|sockasync|sockmsg|sockext|sockrobust|afd)\b
 src/ws2_32_ext.cpp        ^(wave_933|wave_841|sockets|sockasync|sockmsg|sockext|sockrobust|afd)\b
+# Wave 934: WinHTTP & WinINet option validation & precedence Win11 26100 parity
+tests/wave_934.c          ^wave_934\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_934)\b
+src/wininet.cpp           ^(wininet|wave_934)\b
