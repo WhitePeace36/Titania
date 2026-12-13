@@ -282,6 +282,19 @@ int main(int argc, char **argv)
     CHECKX(iosb.Information, 28u);
     CHECKX(pQVIF(hf, &iosb, buf, 256, 14), ST_OK);
     CHECKX(iosb.Information, 96u);
+    CHECK(*(ULONG *)(buf + 88) > 0 && *(ULONG *)(buf + 92) >= 512);
+    /* Self-handle with only PROCESS_QUERY_LIMITED_INFORMATION must fail cls=36 with ACCESS_DENIED */
+    HANDLE self_lim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    if (self_lim) {
+        ULONG c = 0;
+        CHECKX(pQIP(self_lim, 36, &c, 4, &rl), ST_ACCESS_DENIED);
+        CloseHandle(self_lim);
+    }
+#ifdef _WIN64
+    /* QSI cls=169 must not write past len < 4 */
+    CHECKX(pQSI(169, buf, 2, &rl), ST_INFO_LENGTH_MISMATCH);
+    CHECKX(rl, 4u);
+#endif
     iosb.Information = 0x7777u;
     CHECKX(pQVIF(hp_r, &iosb, buf, 256, 11), ST_NOT_SUPPORTED);
     CHECKX(iosb.Information, 0x7777u);

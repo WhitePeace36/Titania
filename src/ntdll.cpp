@@ -1558,7 +1558,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         q[0] = (uint64_t)vs.f_blocks; q[1] = (uint64_t)vs.f_bavail;
         q[3] = (uint64_t)vs.f_blocks; q[4] = (uint64_t)vs.f_bavail;
         q[6] = (uint64_t)vs.f_bfree;  q[7] = (uint64_t)vs.f_bfree;
-        *(ULONG *)(b + 80) = per; *(ULONG *)(b + 84) = sector;
+        *(ULONG *)(b + 88) = per; *(ULONG *)(b + 92) = sector;
         io->Information = 96;
         return io->Status = ST_SUCCESS;
     }
@@ -2069,18 +2069,23 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         if (cls == 188) {
             if (len != 4u) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; }
             if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
+            else if (!buf) return ST_ACCESS_VIOLATION;
             memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         }
         if (cls == 50 && len != 4u) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; }
     }
-    if (probe_guest && len && (TT_64 || (cls != 5 && cls != 57 && cls != 77 && cls != 62))) {
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(buf, len, &pst)) {
-            if (!TT_64 && ret) {
-                if (cls == 11) { ULONG need = 4u + 20u * 284u; memcpy(ret, &need, sizeof need); }
-                else if (cls == 8 || cls == 98 || cls == 99 || qk == 7) { ULONG need = 16u; memcpy(ret, &need, sizeof need); }
+    if (len && (TT_64 || (cls != 5 && cls != 57 && cls != 77 && cls != 62))) {
+        if (probe_guest) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(buf, len, &pst)) {
+                if (!TT_64 && ret) {
+                    if (cls == 11) { ULONG need = 4u + 20u * 284u; memcpy(ret, &need, sizeof need); }
+                    else if (cls == 8 || cls == 98 || cls == 99 || qk == 7) { ULONG need = 16u; memcpy(ret, &need, sizeof need); }
+                }
+                return (NTSTATUS_)pst;
             }
-            return (NTSTATUS_)pst;
+        } else if (!buf) {
+            return ST_ACCESS_VIOLATION;
         }
     }
     if (qk != 1) {
@@ -2131,7 +2136,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             case 134: if (len) set_rl(16u); return ST_ACCESS_VIOLATION;
             case 139: set_rl(0u); return !len ? (NTSTATUS_)0xC0000206 : (NTSTATUS_)0xC00000EF;
             case 150: if (!len) { set_rl(0u); return ST_SUCCESS; } return (NTSTATUS_)0xC0000061;
-            case 169: if (!len) { set_rl(0u); return (NTSTATUS_)0xC00000F0; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
+            case 169: if (!len) { set_rl(0u); return (NTSTATUS_)0xC00000F0; } if (len < 4u || !buf) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
             case 174: if (len < 16u) { set_rl(0u); return ST_BUFFER_TOO_SMALL; } memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;
             case 179: set_rl(0u); return (NTSTATUS_)0xC0EB0006;
             case 186: if (!len) return (NTSTATUS_)0x80430006; set_rl(0u); return ST_INFO_LENGTH_MISMATCH;
@@ -2670,6 +2675,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (len != 4u) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; }
             if (!self_process(h)) { set_rl(4u); return ST_ACCESS_DENIED; }
             if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, 4, &pst)) return (NTSTATUS_)pst; }
+            else if (!buf) return ST_ACCESS_VIOLATION;
             memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         }
         {
@@ -2743,11 +2749,15 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         return pre;
     }
-    if (probe_guest && cls != 1 && cls != 3 && cls != 27 && cls != 37 && cls != 43 && cls != 47 && cls != 60 && cls != 61 && cls != 64 && cls != 88) {
-        NTSTATUS pst = 0;
-        size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
-                         : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
-        if (len && !tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
+    if (len && cls != 1 && cls != 3 && cls != 27 && cls != 37 && cls != 43 && cls != 47 && cls != 60 && cls != 61 && cls != 64 && cls != 88) {
+        if (probe_guest) {
+            NTSTATUS pst = 0;
+            size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
+                             : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
+            if (!tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
+        } else if (!buf) {
+            return ST_ACCESS_VIOLATION;
+        }
     }
     /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
      * opened with SYNCHRONIZE only could query) */
@@ -2762,12 +2772,18 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return ST_ACCESS_DENIED;
     }
-    if (probe_guest && (cls == 3 || cls == 37 || cls == 47 || cls == 61 || cls == 88)) {
+    if (cls == 3 || cls == 37 || cls == 47 || cls == 61 || cls == 88) {
         if (cls == 61 && len < 1u) return ST_INFO_LENGTH_MISMATCH;
-        NTSTATUS pst = 0;
-        if (len && !tt_probe_write_range(buf, len, &pst)) {
-            if (!TT_64 && cls == 3 && ret) { ULONG w = len; memcpy(ret, &w, sizeof w); }
-            return (NTSTATUS_)pst;
+        if (len) {
+            if (probe_guest) {
+                NTSTATUS pst = 0;
+                if (!tt_probe_write_range(buf, len, &pst)) {
+                    if (!TT_64 && cls == 3 && ret) { ULONG w = len; memcpy(ret, &w, sizeof w); }
+                    return (NTSTATUS_)pst;
+                }
+            } else if (!buf) {
+                return ST_ACCESS_VIOLATION;
+            }
         }
     }
     uint8_t *b = (uint8_t *)buf;
@@ -3034,8 +3050,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     case 36: {   /* ProcessCookie: Win11 10.0.26100 allows self and remote handles with PROCESS_QUERY_INFORMATION */
         if (len != 4 || !b) return ST_INFO_LENGTH_MISMATCH;
         DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
+        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x0400 /* PROCESS_QUERY_INFORMATION */))
+            return ST_ACCESS_DENIED;
         if (!self_process(h)) {
-            if (!tt_process_access_ok(h, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return ST_ACCESS_DENIED;
             if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
         }
         if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
@@ -3610,14 +3627,8 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         if ((ls[0] & ~1u) || ls[1]) return ST_INVALID_PARAMETER;
         return set_hint(h, cls, &ls[0], 4);
     }
-    /* classes Windows only answers queries for */
-    case 0: case 2: case 3: case 4: case 7: case 20: case 24: case 26: case 27: case 30: case 36: case 37: case 38:
-    case 43: case 58: case 60: case 61:
+    default:
         return ST_INVALID_INFO_CLASS;
-    default:   /* the others (quotas, tokens, mitigations, stacks, ...) are not implemented: an honest failure */
-        if (cls < 0 || cls > 120) return ST_INVALID_INFO_CLASS;
-        TT_TRACE("NtSetInformationProcess: class %d not supported\n", cls);
-        return ST_NOT_SUPPORTED;
     }
 }
 static __attribute__((noinline, cold)) void trace_set_info_process(HANDLE h, int cls, const void *buf, ULONG len, NTSTATUS_ st, const void *ra)
@@ -3747,6 +3758,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
                 if (!tt_probe_read_range(buf, sizeof ti_hdr, &pst)) return (NTSTATUS_)pst;
                 memcpy(&ti_hdr, buf, sizeof ti_hdr);
                 if (ti_hdr.p && !tt_probe_write_range(ti_hdr.p, 1u, &pst)) return (NTSTATUS_)pst;
+            } else if (!buf) {
+                return ST_ACCESS_VIOLATION;
             }
             if (len != 12u) return ST_INVALID_PARAMETER;
         } else if (len != 16u) {
@@ -3759,6 +3772,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     case 49:
         if (!len) { set_rl(12u); return ST_INFO_LENGTH_MISMATCH; }
         if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
+        else if (!buf) return ST_ACCESS_VIOLATION;
         if (len != 12u) return ST_INVALID_PARAMETER;
         break;
     default:
@@ -3785,9 +3799,13 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         ULONG v = 0; memcpy(buf, &v, 4); set_rl(4u);
         return ST_SUCCESS;
     }
-    if (probe_guest && len && cls != 38) {
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (len && cls != 38) {
+        if (probe_guest) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        } else if (!buf) {
+            return ST_ACCESS_VIOLATION;
+        }
     }
     tt::Ref href;
     tt_thread *t = NULL;
@@ -3815,9 +3833,13 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;   /* (every class above) */
         }
     }
-    if (probe_guest && len && cls == 38) {
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (len && cls == 38) {
+        if (probe_guest) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        } else if (!buf) {
+            return ST_ACCESS_VIOLATION;
+        }
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
@@ -3912,7 +3934,6 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         memcpy(b, &info, sizeof info);
         return ST_SUCCESS;
     }
-    case 12: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = 0; memcpy(b, &v, 4); return ST_SUCCESS; }                   /* ThreadAmILastThread */
     /* the settings kernel32 keeps per thread (process_thread.cpp), read back as Windows reports them */
     case 16: case 24: case 33: case 35: case 42: {
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
@@ -4265,7 +4286,6 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         return ST_SUCCESS;
     }
     case 10: case 14: case 22:
-    case 36: case 43: case 50: case 53:
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     case 4: {   /* ThreadAffinityMask */
@@ -4276,9 +4296,6 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         extern LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m);
         return (NTSTATUS_)tt_thread_set_affinity(t, m);
     }
-    case 15:
-        if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
-        return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     case 9: {   /* ThreadQuerySetWin32StartAddress */
         if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
@@ -4292,18 +4309,9 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     case 29:   /* ThreadWow64Context */
         if (len != 716) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
-    case 41:   /* ThreadActualGroupAffinity */
-        if (len != sizeof(ULONG_PTR) + 8) return ST_INFO_LENGTH_MISMATCH;
-        return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     case 39:   /* ThreadSelectedCpuSets */
         if (len & 3u) return ST_INFO_LENGTH_MISMATCH;
         return (!len || buf) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
-    case 44:   /* ThreadWorkOnBehalfTicket */
-        if (len != 8) return ST_INFO_LENGTH_MISMATCH;
-        return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
-    case 48:   /* ThreadManageWritesToExecutableMemory */
-        if (len < 4) return ST_INFO_LENGTH_MISMATCH;
-        return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     default:
         return ST_INVALID_INFO_CLASS;
     }
@@ -5143,9 +5151,14 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     if (TT_64 && cls == 12 && base != nullptr) return ST_INVALID_PARAMETER;
     if (TT_64 && cls == 14 && base == nullptr) return ST_INVALID_PARAMETER;
 
-    if (probe_guest && len && (TT_64 || (cls != 2 && cls != 3 && cls != 6 && cls != 7 && cls != 8))) {
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    auto probe_out = [&]() -> NTSTATUS_ {
+        if (!len) return ST_SUCCESS;
+        if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
+        else if (!buf) return ST_ACCESS_VIOLATION;
+        return ST_SUCCESS;
+    };
+    if (TT_64 || (cls != 2 && cls != 3 && cls != 6 && cls != 7 && cls != 8)) {
+        if (NTSTATUS_ pst = probe_out()) return pst;
     }
     auto wow_rl = [&](SIZE_T v) { if (!TT_64 && ret) memcpy(ret, &v, sizeof v); };
     pid_t pid;
@@ -5164,10 +5177,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
 
     auto put_mri = [&](const MRI &o) -> NTSTATUS_ {
         SIZE_T n = len >= sizeof(MRI) ? sizeof(MRI) : len - (len - offsetof(MRI, PartitionId)) % sizeof(ULONG_PTR);
-        if (probe_guest && !TT_64) {
-            NTSTATUS pst = 0;
-            if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
-        }
+        if (!TT_64) if (NTSTATUS_ pst = probe_out()) return pst;
         memcpy(buf, &o, n);
         if (ret) memcpy(ret, &n, sizeof n);
         return ST_SUCCESS;
@@ -5179,7 +5189,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v), TT_VM_QUERY)) return st;
             MBI_ m;
             if (!tt_vm_mbi_native(v, &m)) return ST_INVALID_PARAMETER;
-            if (probe_guest && !TT_64 && cls == 8) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
+            if (!TT_64 && cls == 8) if (NTSTATUS_ pst = probe_out()) return pst;
             memcpy(buf, &m, sizeof m);
             if (ret) { SIZE_T r = sizeof(MBI_); memcpy(ret, &r, sizeof r); }
             return ST_SUCCESS;
@@ -5207,7 +5217,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             if ((n + 1) * sizeof(WCHAR) > 0xFFFFu) { free(ws); return ST_INVALID_PARAMETER; }
             if (len < sizeof(UNICODE_STRING)) { free(ws); if (ret) memcpy(ret, &need, sizeof need); return LENGTH_MISMATCH; }
             if (len < need) { free(ws); if (ret) memcpy(ret, &need, sizeof need); return (NTSTATUS_)0x80000005; /* STATUS_BUFFER_OVERFLOW */ }
-            if (probe_guest && !TT_64) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) { free(ws); return (NTSTATUS_)pst; } }
+            if (!TT_64) if (NTSTATUS_ pst = probe_out()) { free(ws); return pst; }
             UNICODE_STRING us = {};
             us.Length = (USHORT)(n * sizeof(WCHAR)); us.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
             us.Buffer = (WCHAR *)((char *)buf + sizeof(UNICODE_STRING));
@@ -5240,8 +5250,9 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         case 5: {   /* MemorySharedCommitInformation on remote process (x64) */
             tt_vm_region reg = {};
             SIZE_T pages = 0;
-            if (tt_hbroker_vm_region(pid, (uint64_t)(uintptr_t)base, &reg) == 0)
-                pages = (SIZE_T)(reg.commit_size >> 12);
+            NTSTATUS_ st = (NTSTATUS_)tt_hbroker_vm_region(pid, (uint64_t)(uintptr_t)base, &reg);
+            if (st == 0) pages = (SIZE_T)(reg.commit_size >> 12);
+            else if (st != INVALID_ADDRESS) return st;
             memcpy(buf, &pages, sizeof pages);
             if (ret) { SIZE_T r = sizeof pages; memcpy(ret, &r, sizeof r); }
             return ST_SUCCESS;
@@ -5252,9 +5263,16 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
                 if (!TT_64) wow_rl(sizeof(MII));
                 return st;
             }
-            if (probe_guest && !TT_64) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
+            const uint64_t top = (uint64_t)UINTPTR_MAX;
+            if (reg.alloc_base > top || reg.region_size > top ||
+                (reg.region_size && reg.region_size - 1 > top - reg.alloc_base))
+                return ST_INVALID_PARAMETER;
+            tt_vm_mbi v = {};
+            if (DWORD qerr = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v))
+                return tt_vm_status(qerr, TT_VM_QUERY);
+            if (!TT_64) if (NTSTATUS_ pst = probe_out()) return pst;
             MII o = {};
-            if (reg.region_type & 0x20u) {   /* Image */
+            if (v.type == 0x1000000 /* MEM_IMAGE */) {
                 o.ImageBase = (void *)(uintptr_t)reg.alloc_base;
                 o.SizeOfImage = (SIZE_T)reg.region_size;
             }
@@ -5275,7 +5293,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         MBI_ m;
         SIZE_T n = vq(base, &m);
         if (!n) return ST_INVALID_PARAMETER;
-        if (probe_guest && !TT_64 && cls == 8) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
+        if (!TT_64 && cls == 8) if (NTSTATUS_ pst = probe_out()) return pst;
         memcpy(buf, &m, sizeof m);
         if (ret) memcpy(ret, &n, sizeof n);
         return ST_SUCCESS;
@@ -5292,7 +5310,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         if (ret) memcpy(ret, &need, sizeof need);
         if (len < sizeof(UNICODE_STRING)) return LENGTH_MISMATCH;
         if (len < need) return (NTSTATUS_)0x80000005;   /* STATUS_BUFFER_OVERFLOW */
-        if (probe_guest && !TT_64) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
+        if (!TT_64) if (NTSTATUS_ pst = probe_out()) return pst;
         UNICODE_STRING us = {};
         us.Length = (USHORT)(n * sizeof(WCHAR)); us.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
         us.Buffer = (WCHAR *)((char *)buf + sizeof(UNICODE_STRING));
@@ -5345,7 +5363,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             if (!TT_64) wow_rl(sizeof(MII));
             return INVALID_ADDRESS;
         }
-        if (probe_guest && !TT_64) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
+        if (!TT_64) if (NTSTATUS_ pst = probe_out()) return pst;
         MII o = {};
         if (tp == 0x1000000 /* MEM_IMAGE */) {
             o.ImageBase = ab;

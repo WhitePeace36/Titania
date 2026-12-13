@@ -265,7 +265,11 @@ static void test_thread_classes(void)
     ULONG_PTR all = ga.Mask;
     GA_ one = { 1, 0, { 0, 0, 0 } };
     CHECK(sit(cur, 30, &one, sizeof one) == ST_OK);
+#ifdef _WIN64
     CHECK(qit(cur, 41, &ga, sizeof ga, &ret) == ST_OK && ga.Mask == 1);
+#else
+    CHECK(qit(cur, 41, &ga, sizeof ga, &ret) == ST_INVALID_INFO_CLASS);
+#endif
     CHECK(SetThreadAffinityMask(cur, all) == 1);
     one.Group = 1;
     CHECK(sit(cur, 30, &one, sizeof one) == ST_INVALID_PARAMETER);
@@ -343,8 +347,13 @@ static void test_process_classes(void)
     ULONG ret = 0, v = 7;
     BYTE prot = 0xCC;
     CHECK(qip(me, 61, &prot, 1, &ret) == ST_OK && prot == 0 && ret == 1);   /* ProcessProtectionInformation */
-    CHECK(qip(me, 61, &v, 4, &ret) == ST_INFO_LENGTH_MISMATCH);
-    CHECK(qip(me, 75, &v, 4, &ret) == ST_OK && v == 0);                    /* ProcessSubsystemInformation: Win32 */
+    CHECK(qip(me, 61, &v, 0, &ret) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(qip(me, 61, &v, 4, &ret) == ST_OK && ret == 1);                   /* Win11 26100 accepts >= 1 byte */
+#ifdef _WIN64
+    CHECK(qip(me, 75, &v, 4, &ret) == ST_OK && v == 0);                     /* ProcessSubsystemInformation: Win32 */
+#else
+    CHECK(qip(me, 75, &v, 4, &ret) == ST_INVALID_INFO_CLASS);               /* WoW64 rejects cls=75 */
+#endif
     /* ProcessGroupInformation (47) and GetProcessGroupAffinity */
     USHORT g[2] = { 9, 9 };
     CHECK(qip(me, 47, g, 0, &ret) == ST_BUFFER_TOO_SMALL && ret == 2);

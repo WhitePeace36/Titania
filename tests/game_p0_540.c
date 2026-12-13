@@ -556,6 +556,7 @@ static void test_proc_cls49_and_longpaths(HMODULE nt)
 
     ULONG_PTR val = (ULONG_PTR)0x12345678u;
     ULONG ret = 0;
+#ifdef _WIN64
     CHECK(pQIP((HANDLE)(INT_PTR)-1, 49, &val, sizeof(val), &ret) == ST_SUCCESS &&
           val == 0 && ret == sizeof(val),
           "NtQueryInformationProcess(cls=49) valid");
@@ -575,6 +576,11 @@ static void test_proc_cls49_and_longpaths(HMODULE nt)
 
     CHECK(pQIP((HANDLE)(INT_PTR)-1, 49, (void *)(uintptr_t)0x1000, sizeof(ULONG_PTR), NULL) == ST_ACCESS_VIOLATION,
           "NtQueryInformationProcess(cls=49) bad ptr");
+#else
+    /* Win11 10.0.26100 WoW64 rejects ProcessConsoleHostProcess (cls=49) with STATUS_INVALID_INFO_CLASS */
+    CHECK(pQIP((HANDLE)(INT_PTR)-1, 49, &val, sizeof(val), &ret) == (NTSTATUS)0xC0000003L,
+          "NtQueryInformationProcess(cls=49) WoW64 invalid info class");
+#endif
 
     VirtualFree(pg, 0, MEM_RELEASE);
 }
