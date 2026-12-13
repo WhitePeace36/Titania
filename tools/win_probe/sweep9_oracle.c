@@ -688,13 +688,15 @@ static void probe_sec1_windowing(HINSTANCE hinst, const WCHAR *cls_name)
         }
     }
 
-    /* 1c. SetWindowPos matrix on dedicated hidden borderless WS_POPUP window */
+    /* 1c. SetWindowPos matrix on dedicated hidden borderless WS_POPUP & WS_CHILD windows */
     if (g_u32.SetWindowPos && g_u32.GetWindowRect && g_u32.GetWindowLongPtrW) {
-        HWND hs = g_u32.CreateWindowExW(0, cls_name, L"Swp", WS_POPUP,
-                                        100, 100, 200, 150, NULL, NULL, hinst, NULL);
+        HWND hs    = g_u32.CreateWindowExW(0, cls_name, L"Swp", WS_POPUP,
+                                           100, 100, 200, 150, NULL, NULL, hinst, NULL);
+        HWND hs_ch = h_par ? g_u32.CreateWindowExW(0, cls_name, L"SwpCh", WS_CHILD,
+                                                   10, 10, 80, 60, h_par, NULL, hinst, NULL) : NULL;
         typedef struct {
             const char *name;
-            int use_hs; /* 1=hs, 0=NULL, 2=bad */
+            int target_kind; /* 0=NULL, 1=hs, 2=bad, 3=hs_ch (child of hidden h_par) */
             HWND after;
             int x, y, cx, cy;
             UINT flags;
@@ -705,8 +707,8 @@ static void probe_sec1_windowing(HINSTANCE hinst, const WCHAR *cls_name)
             { "nomove",           1, NULL,               10,  20, 260, 190, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE },
             { "nomove_nosize",    1, NULL,                0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE },
             { "framechanged",     1, NULL,                0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED },
-            { "showwindow",       1, NULL,                0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW },
-            { "hidewindow",       1, NULL,                0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW },
+            { "showwindow",       3, NULL,                0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW },
+            { "hidewindow",       3, NULL,                0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW },
             { "topmost",          1, SW_HWND_TOPMOST,     0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE },
             { "notopmost",        1, SW_HWND_NOTOPMOST,   0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE },
             { "topmost_nozorder", 1, SW_HWND_TOPMOST,     0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE },
@@ -716,10 +718,13 @@ static void probe_sec1_windowing(HINSTANCE hinst, const WCHAR *cls_name)
             { "null_hwnd",        0, NULL,                0,   0,   0,   0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER }
         };
         for (size_t i = 0; i < sizeof(scases) / sizeof(scases[0]); i++) {
-            HWND target = (scases[i].use_hs == 1) ? hs : ((scases[i].use_hs == 2) ? h_bad : NULL);
-            if (scases[i].use_hs == 1 && !hs) continue;
+            int is_real = (scases[i].target_kind == 1 || scases[i].target_kind == 3);
+            HWND target = (scases[i].target_kind == 1) ? hs :
+                          ((scases[i].target_kind == 3) ? hs_ch :
+                          ((scases[i].target_kind == 2) ? h_bad : NULL));
+            if (is_real && !target) continue;
             RECT before = { 0, 0, 0, 0 }, after = { 0, 0, 0, 0 };
-            if (scases[i].use_hs == 1) g_u32.GetWindowRect(hs, &before);
+            if (is_real) g_u32.GetWindowRect(target, &before);
             BOOL ok = FALSE;
             DWORD gle = GLE_SENTINEL;
             snprintf(key, sizeof(key), "win.swp.%s", scases[i].name);
@@ -732,10 +737,10 @@ static void probe_sec1_windowing(HINSTANCE hinst, const WCHAR *cls_name)
             SW_TRY_END();
             fmt_gle(gles, sizeof(gles), gle);
             snprintf(ret_s, sizeof(ret_s), "ok=%d", ok != 0);
-            if (scases[i].use_hs == 1) {
-                g_u32.GetWindowRect(hs, &after);
-                DWORD st = (DWORD)g_u32.GetWindowLongPtrW(hs, GWL_STYLE);
-                DWORD ex = (DWORD)g_u32.GetWindowLongPtrW(hs, GWL_EXSTYLE);
+            if (is_real) {
+                g_u32.GetWindowRect(target, &after);
+                DWORD st = (DWORD)g_u32.GetWindowLongPtrW(target, GWL_STYLE);
+                DWORD ex = (DWORD)g_u32.GetWindowLongPtrW(target, GWL_EXSTYLE);
                 snprintf(aux_s, sizeof(aux_s), "dx=%ld,dy=%ld,w=%ld,h=%ld",
                          (long)(after.left - before.left), (long)(after.top - before.top),
                          (long)(after.right - after.left), (long)(after.bottom - after.top));
@@ -748,6 +753,7 @@ static void probe_sec1_windowing(HINSTANCE hinst, const WCHAR *cls_name)
             emit4(key, _exc, _exc_code, ret_s, aux_s, mut_s);
             SW_TRY_DONE();
         }
+        if (hs_ch) g_u32.DestroyWindow(hs_ch);
         if (hs) g_u32.DestroyWindow(hs);
     }
 
@@ -2258,7 +2264,7 @@ static void probe_sec5_dc_dib_blt(void)
         HBITMAP dh = make_dib32(8, 8, &db);
         HGDIOBJ so = (src_dc && sh) ? g_gdi.SelectObject(src_dc, sh) : NULL;
         HGDIOBJ do_ = (dst_dc && dh) ? g_gdi.SelectObject(dst_dc, dh) : NULL;
-        HBRUSH pbr = g_gdi.CreateSolidBrush ? g_gdi.CreateSolidBrush(RGB(0x10, 0x20, 0x40)) : NULL;
+        HBRUSH pbr = g_gdi.CreateSolidBrush ? g_gdi.CreateSolidBrush(RGB(0x30, 0x60, 0x70)) : NULL;
         HGDIOBJ obr = (dst_dc && pbr) ? g_gdi.SelectObject(dst_dc, pbr) : NULL;
 
         if (dst_dc && db && g_gdi.SetPixel && g_gdi.GetPixel) {
