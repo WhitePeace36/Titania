@@ -564,12 +564,18 @@ static WINAPI HRESULT tt_InternalIrotIsRunning(const MonikerComparisonData_ *mk_
     return S_FALSE;
 }
 
-static WINAPI HRESULT tt_InternalIrotGetObject(const MonikerComparisonData_ *mk_data, InterfaceData_ **obj, DWORD *cookie)
+static WINAPI HRESULT tt_InternalIrotGetObject(const MonikerComparisonData_ *mk_data, InterfaceData_ **obj, DWORD *cookie,
+                                               DWORD dwReserved1, DWORD dwReserved2)
 {
-    if (!mk_data || !obj) return E_INVALIDARG;
+    (void)dwReserved1; (void)dwReserved2;
+    if (!mk_data || !obj || !tt_mem_writable(obj, sizeof(*obj))) return E_INVALIDARG;
     *obj = nullptr;
-    if (cookie) *cookie = 0;
-    if (mk_data->ulCntData > (4u << 20)) return E_INVALIDARG;
+    if (cookie) {
+        if (!tt_mem_writable(cookie, sizeof(*cookie))) return E_INVALIDARG;
+        *cookie = 0;
+    }
+    if (!tt_mem_readable(mk_data, sizeof(ULONG)) || mk_data->ulCntData > (4u << 20)) return E_INVALIDARG;
+    if (mk_data->ulCntData && !tt_mem_readable(mk_data->abData, mk_data->ulCntData)) return E_INVALIDARG;
     std::vector<BYTE> data;
     DWORD ck = 0;
     bool ok = false;

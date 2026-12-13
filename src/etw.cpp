@@ -896,6 +896,9 @@ static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG
 
 static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *ctx, ULONGLONG *h)
 {
+    if (!guid || !h || !tt_mem_readable(guid, sizeof(*guid)) || !tt_mem_writable(h, sizeof(*h)))
+        return ERROR_INVALID_PARAMETER;
+    GUID g = *guid;
     std::vector<PendingCallback> pending;
     {
         tt::ScopedLock lock(etw_lock);
@@ -910,7 +913,7 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
             return ERROR_NO_SYSTEM_RESOURCES;
         }
         ProviderSlot &p = providers[slot];
-        p.guid = *guid;
+        p.guid = g;
         p.classic = classic;
         p.callback = cb;
         p.context = ctx;
@@ -919,13 +922,13 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
         for (ULONG s = 0; s < MAX_SESSIONS; s++) {
             if (!sessions[s].active) continue;
             for (const auto &e : sessions[s].enables) {
-                if (e.provider_guid == *guid) {
+                if (e.provider_guid == g) {
                     ecnt++;
                     if (cb) {
                         PendingCallback pc = {};
                         pc.slot_idx = slot;
                         pc.slot_tag = tag;
-                        pc.provider_guid = *guid;
+                        pc.provider_guid = g;
                         pc.source_id = e.source_id;
                         pc.control = ETW_CTRL_ENABLE;
                         pc.level = e.level;
@@ -1671,7 +1674,8 @@ static WINAPI ULONG tt_EventActivityIdControl(ULONG code, GUID *id)
 
 static ULONG register_trace_guids(void *cb, void *ctx, const GUID *control, ULONG n, trace_guid_reg_ *regs, ULONG64 *h)
 {
-    if (!cb || !control || !h || (n && !regs)) return ERROR_INVALID_PARAMETER;
+    if (!cb || !control || !h || (n && (!regs || n > 65536 || !tt_mem_writable(regs, (size_t)n * sizeof(*regs)))))
+        return ERROR_INVALID_PARAMETER;
     ULONG e = register_provider(control, true, cb, ctx, h);
     if (e) return e;
     for (ULONG i = 0; i < n; i++) regs[i].reg = (HANDLE)(uintptr_t)*h;
@@ -1842,35 +1846,38 @@ static WINAPI ULONG tt_EnableTraceEx2(ULONG64 session, const GUID *g, ULONG cont
 
 static WINAPI ULONG tt_EnumerateTraceGuids(etw_trace_guid_properties **arr, ULONG count, ULONG *ret)
 {
-    if (!ret || (count && !arr)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lock(etw_lock);
+    if (!ret || !tt_mem_writable(ret, sizeof(*ret)) || (count && !arr)) return ERROR_INVALID_PARAMETER;
     std::vector<etw_trace_guid_properties> list;
-    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
-        if (!providers[i].tag) continue;
-        bool dup = false;
-        for (const auto &x : list) if (x.Guid == providers[i].guid) { dup = true; break; }
-        if (dup) continue;
-        etw_trace_guid_properties gp = {};
-        gp.Guid = providers[i].guid;
-        gp.GuidType = 0;
-        for (ULONG s = 0; s < MAX_SESSIONS; s++) {
-            if (!sessions[s].active) continue;
-            for (const auto &e : sessions[s].enables) {
-                if (e.provider_guid == providers[i].guid) {
-                    gp.IsEnable = TRUE;
-                    gp.LoggerId = sessions[s].logger_id;
-                    gp.EnableLevel = e.level;
-                    gp.EnableFlags = e.flags;
-                    break;
+    {
+        tt::ScopedLock lock(etw_lock);
+        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+            if (!providers[i].tag) continue;
+            bool dup = false;
+            for (const auto &x : list) if (x.Guid == providers[i].guid) { dup = true; break; }
+            if (dup) continue;
+            etw_trace_guid_properties gp = {};
+            gp.Guid = providers[i].guid;
+            gp.GuidType = 0;
+            for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+                if (!sessions[s].active) continue;
+                for (const auto &e : sessions[s].enables) {
+                    if (e.provider_guid == providers[i].guid) {
+                        gp.IsEnable = TRUE;
+                        gp.LoggerId = sessions[s].logger_id;
+                        gp.EnableLevel = e.level;
+                        gp.EnableFlags = e.flags;
+                        break;
+                    }
                 }
+                if (gp.IsEnable) break;
             }
-            if (gp.IsEnable) break;
+            list.push_back(gp);
         }
-        list.push_back(gp);
     }
     ULONG n = (ULONG)list.size() < count ? (ULONG)list.size() : count;
+    if (n && !tt_mem_readable(arr, (size_t)n * sizeof(*arr))) return ERROR_INVALID_PARAMETER;
     for (ULONG i = 0; i < n; i++) {
-        if (!arr[i]) return ERROR_INVALID_PARAMETER;
+        if (!arr[i] || !tt_mem_writable(arr[i], sizeof(etw_trace_guid_properties))) return ERROR_INVALID_PARAMETER;
     }
     *ret = (ULONG)list.size();
     for (ULONG i = 0; i < n; i++) {
@@ -1881,7 +1888,9 @@ static WINAPI ULONG tt_EnumerateTraceGuids(etw_trace_guid_properties **arr, ULON
 
 static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size, void *out, ULONG out_size, ULONG *ret)
 {
-    if (!ret) return ERROR_INVALID_PARAMETER;
+    if (!ret || !tt_mem_writable(ret, sizeof(*ret))) return ERROR_INVALID_PARAMETER;
+    if (in && in_size && !tt_mem_readable(in, in_size > 65536 ? 65536 : in_size)) return ERROR_INVALID_PARAMETER;
+    if (out && out_size && !tt_mem_writable(out, out_size > 65536 ? 65536 : out_size)) return ERROR_INVALID_PARAMETER;
     *ret = 0;
     tt::ScopedLock lock(etw_lock);
     if (cls == 0 /* TraceGuidQueryList */ || cls == 2 /* TraceGuidQueryProcess */) {
@@ -2318,20 +2327,22 @@ static WINAPI ULONG tt_TraceEventInstance(ULONG64 logger, void *hdr, void *inst,
 
 static WINAPI ULONG tt_SetTraceCallback(const GUID *guid, void *cb)
 {
-    if (!guid || !cb) return ERROR_INVALID_PARAMETER;
+    if (!guid || !cb || !tt_mem_readable(guid, sizeof(*guid))) return ERROR_INVALID_PARAMETER;
+    GUID g = *guid;
     tt::ScopedLock lock(trace_cb_lock);
     for (auto &e : trace_cbs) {
-        if (e.guid == *guid) { e.cb = cb; return ERROR_SUCCESS; }
+        if (e.guid == g) { e.cb = cb; return ERROR_SUCCESS; }
     }
-    trace_cbs.push_back({ *guid, cb });
+    trace_cbs.push_back({ g, cb });
     return ERROR_SUCCESS;
 }
 static WINAPI ULONG tt_RemoveTraceCallback(const GUID *guid)
 {
-    if (!guid) return ERROR_INVALID_PARAMETER;
+    if (!guid || !tt_mem_readable(guid, sizeof(*guid))) return ERROR_INVALID_PARAMETER;
+    GUID g = *guid;
     tt::ScopedLock lock(trace_cb_lock);
     for (auto it = trace_cbs.begin(); it != trace_cbs.end(); ++it) {
-        if (it->guid == *guid) { trace_cbs.erase(it); return ERROR_SUCCESS; }
+        if (it->guid == g) { trace_cbs.erase(it); return ERROR_SUCCESS; }
     }
     return ERROR_WMI_GUID_NOT_FOUND;
 }

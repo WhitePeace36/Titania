@@ -128,7 +128,15 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
 {
     if (!src || srclen < -1 || dstlen < 0 || (dstlen && !dst)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     if (!srclen) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
-    int n = str_len(src, srclen), term = srclen < 0 ? 1 : 0, out = 0;
+    size_t probed = 0;
+    if (srclen < 0) {
+        if (!tt_safe_wcsnlen(src, 65536, &probed) || probed >= 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    } else {
+        if (srclen > 65536 || !tt_mem_readable(src, (size_t)srclen * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        probed = (size_t)srclen;
+    }
+    if (dstlen && (dstlen > 65536 || !tt_mem_writable(dst, (size_t)dstlen * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    int n = (int)probed, term = srclen < 0 ? 1 : 0, out = 0;
     std::vector<WCHAR> buf;
     if (ascii(src, n)) {
         /* ASCII: lowercase is not required by Windows; it returns the name unchanged unless it holds xn-- labels to decode */
@@ -173,7 +181,15 @@ static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR 
     (void)f;
     if (!s || n < -1 || dn < 0 || (dn && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     if (!n) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
-    int len = n < 0 ? (int)tt_wcslen(s) + 1 : n;
+    size_t probed = 0;
+    if (n < 0) {
+        if (!tt_safe_wcsnlen(s, 65536, &probed) || probed >= 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    } else {
+        if (n > 65536 || !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        probed = (size_t)n;
+    }
+    if (dn && (dn > 65536 || !tt_mem_writable(d, (size_t)dn * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    int len = n < 0 ? (int)probed + 1 : n;
     std::vector<WCHAR> tmp((size_t)std::max(len * 2, 64));
     DWORD err;
     int out = normalize(5, s, len, tmp.data(), (int)tmp.size(), &err);
@@ -297,6 +313,13 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
 static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char *dst, int dstlen)
 {
     if (!src || !srclen || srclen < -1 || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t probed = 0;
+    if (srclen < 0) {
+        if (!tt_safe_cstrnlen(src, 1u << 20, &probed) || probed >= (1u << 20)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    } else {
+        if (srclen > (1 << 20) || !tt_mem_readable(src, (size_t)srclen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    }
+    if (dstlen && (dstlen > (1 << 20) || !tt_mem_writable(dst, (size_t)dstlen))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     /* Preserve explicit lengths including embedded NULs and 1-byte NUL inputs (no tt_wcslen truncation). */
     int wn = tt_acp_to_utf16(src, srclen, nullptr, 0);
     if (wn <= 0) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }

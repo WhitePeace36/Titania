@@ -430,6 +430,7 @@ static bool mo_valid_unk(tt::IUnknown *u)
 static WINAPI HRESULT tt_MoInitMediaType(DMO_MEDIA_TYPE_ *pmt, DWORD cbFormat)
 {
     if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
+    if (cbFormat > (256u << 20)) return E_OUTOFMEMORY;
     memset(pmt, 0, sizeof(*pmt));
     if (cbFormat > 0) {
         BYTE *buf = (BYTE *)tt_heap_alloc(cbFormat, true);

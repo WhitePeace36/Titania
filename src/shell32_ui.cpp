@@ -1327,10 +1327,11 @@ static pthread_mutex_t g_sh_img_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::u16string, int> g_sh_img_cache;
 static constexpr size_t MAX_SH_IMG_CACHE = 4096;
 
-static WINAPI void tt_FreeIconList(DWORD dw)
+static WINAPI void tt_FreeIconList(HANDLE hIconList, int iIndex)
 {
+    (void)iIndex;
     pthread_mutex_lock(&g_sh_img_lock);
-    if (dw == 0 || g_sh_img_cache.size() > 0) g_sh_img_cache.clear();
+    if (!hIconList || g_sh_img_cache.size() > 0) g_sh_img_cache.clear();
     pthread_mutex_unlock(&g_sh_img_lock);
 }
 
@@ -2507,8 +2508,12 @@ static WINAPI BOOL tt_GetFileNameFromBrowse(HWND hwnd, WCHAR *pszFilePath, UINT 
                                             const WCHAR *pszWorkingDir, const WCHAR *pszDefExt,
                                             const WCHAR *pszFilters, const WCHAR *szTitle)
 {
+    if (hwnd) {
+        auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+        if (is_win && !is_win(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    }
     size_t out_bytes = 0;
-    if (!pszFilePath || !cchFilePath ||
+    if (!pszFilePath || !cchFilePath || cchFilePath > (1u << 20) ||
         !tt::checked_mul((size_t)cchFilePath, sizeof(WCHAR), &out_bytes) ||
         !tt_mem_writable(pszFilePath, out_bytes))
         return FALSE;

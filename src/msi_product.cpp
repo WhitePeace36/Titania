@@ -1007,6 +1007,7 @@ static WINAPI void *tt_MsiSetExternalUIA(void *handler, DWORD filter, void *ctx)
 }
 static WINAPI UINT tt_MsiSetExternalUIRecord(void *handler, DWORD filter, void *ctx, void **prev)
 {
+    if (prev && !tt_mem_writable(prev, sizeof(*prev))) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(ui_lock);
     if (prev) *prev = ui.rec_handler;
     ui.rec_handler = handler; ui.rec_filter = filter; ui.rec_context = ctx;
@@ -2669,21 +2670,36 @@ static UINT determine_sequence_product(const ustr &code, const ustr *sid, int ct
 }
 static WINAPI UINT tt_MsiDeterminePatchSequenceW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD n, PATCHSEQ_ *info)
 {
-    if (!code || !n || !info) return ERROR_INVALID_PARAMETER;
+    ustr cw, sw;
+    if (!code || !n || n > 65536 || !info || !probe_wstr(code, cw)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_wstr(sid, sw)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(info, (size_t)n * sizeof(*info))) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
-    for (DWORD i = 0; i < n; i++) { if (!info[i].data) return ERROR_INVALID_PARAMETER; d.push_back(wz(info[i].data)); t.push_back(info[i].type); }
-    ustr s = wz(sid);
-    UINT r = determine_sequence_product(wz(code), sid ? &s : nullptr, ctx, n, d, t, o.data(), st.data());
+    d.reserve(n); t.reserve(n);
+    for (DWORD i = 0; i < n; i++) {
+        ustr dw;
+        if (!info[i].data || !probe_wstr(info[i].data, dw)) return ERROR_INVALID_PARAMETER;
+        d.push_back(std::move(dw)); t.push_back(info[i].type);
+    }
+    UINT r = determine_sequence_product(cw, sid ? &sw : nullptr, ctx, n, d, t, o.data(), st.data());
     if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
     return r;
 }
 static WINAPI UINT tt_MsiDeterminePatchSequenceA(const char *code, const char *sid, int ctx, DWORD n, PATCHSEQA_ *info)
 {
-    if (!code || !n || !info) return ERROR_INVALID_PARAMETER;
+    std::string ca, sa;
+    if (!code || !n || n > 65536 || !info || !probe_astr(code, ca)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_astr(sid, sa)) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(info, (size_t)n * sizeof(*info))) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> d; std::vector<int> t; std::vector<DWORD> o(n); std::vector<UINT> st(n);
-    for (DWORD i = 0; i < n; i++) { if (!info[i].data) return ERROR_INVALID_PARAMETER; d.push_back(ansi_to_u16(info[i].data)); t.push_back(info[i].type); }
-    ustr s = ansi_to_u16(sid);
-    UINT r = determine_sequence_product(ansi_to_u16(code), sid ? &s : nullptr, ctx, n, d, t, o.data(), st.data());
+    d.reserve(n); t.reserve(n);
+    for (DWORD i = 0; i < n; i++) {
+        std::string da;
+        if (!info[i].data || !probe_astr(info[i].data, da)) return ERROR_INVALID_PARAMETER;
+        d.push_back(ansi_to_u16(da.c_str())); t.push_back(info[i].type);
+    }
+    ustr s = ansi_to_u16(sa.c_str());
+    UINT r = determine_sequence_product(ansi_to_u16(ca.c_str()), sid ? &s : nullptr, ctx, n, d, t, o.data(), st.data());
     if (!r) for (DWORD i = 0; i < n; i++) { info[i].order = o[i]; info[i].status = st[i]; }
     return r;
 }

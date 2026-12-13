@@ -648,6 +648,8 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     (void)access; (void)share; (void)data;
     /* every other flag value makes a text buffer (Windows takes 0 too); conhost has no graphics buffers */
     if (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    struct sec_attr_probe { DWORD n; void *sd; BOOL inh; };
+    if (sa && !tt_mem_readable(sa, sizeof(sec_attr_probe))) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     tt::ScopedLock l(lock);
     int w = 80, hgt = 25;
     if (primary_buf) { w = primary_buf->w; hgt = primary_buf->h; }
@@ -757,25 +759,36 @@ static void init_title()
     ((gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(nullptr, title, 1024);
     memcpy(original_title, title, sizeof title);
 }
-static DWORD get_title(const WCHAR *src, void *buf, DWORD n, bool wide)
+static DWORD get_title_safe(const WCHAR *src_field, void *buf, DWORD n, bool wide)
 {
     if (!buf || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    size_t len = tt_wcslen(src);
+    WCHAR copy[1024];
+    {
+        tt::ScopedLock l(lock);
+        init_title();
+        memcpy(copy, src_field, sizeof copy);
+    }
+    copy[1023] = 0;
     if (wide) {
+        size_t len = tt_wcslen(copy);
         size_t k = len < n - 1 ? len : n - 1;
-        memcpy(buf, src, k * 2); ((WCHAR *)buf)[k] = 0;
+        if (!tt_mem_writable(buf, (k + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(buf, copy, k * sizeof(WCHAR)); ((WCHAR *)buf)[k] = 0;
         return (DWORD)k;
     }
-    char *u = tt_w2a(src, -1, tt_console_cp(true));   /* the console output code page, as SetConsoleTitleA (bug: UTF-8) */
-    size_t k = strlen(u) < n - 1 ? strlen(u) : n - 1;
+    char *u = tt_w2a(copy, -1, tt_console_cp(true));
+    if (!u) return 0;
+    size_t ulen = strlen(u);
+    size_t k = ulen < n - 1 ? ulen : n - 1;
+    if (!tt_mem_writable(buf, k + 1)) { free(u); tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, u, k); ((char *)buf)[k] = 0;
     free(u);
     return (DWORD)k;
 }
-static WINAPI DWORD tt_GetConsoleTitleW(WCHAR *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(title, b, n, true); }
-static WINAPI DWORD tt_GetConsoleTitleA(char *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(title, b, n, false); }
-static WINAPI DWORD tt_GetConsoleOriginalTitleW(WCHAR *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(original_title, b, n, true); }
-static WINAPI DWORD tt_GetConsoleOriginalTitleA(char *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(original_title, b, n, false); }
+static WINAPI DWORD tt_GetConsoleTitleW(WCHAR *b, DWORD n) { return get_title_safe(title, b, n, true); }
+static WINAPI DWORD tt_GetConsoleTitleA(char *b, DWORD n) { return get_title_safe(title, b, n, false); }
+static WINAPI DWORD tt_GetConsoleOriginalTitleW(WCHAR *b, DWORD n) { return get_title_safe(original_title, b, n, true); }
+static WINAPI DWORD tt_GetConsoleOriginalTitleA(char *b, DWORD n) { return get_title_safe(original_title, b, n, false); }
 
 /* CONOUT$: a new handle to the active console screen buffer when one exists (even if stdout is a pipe), else NULL */
 HANDLE tt_console_open_conout(void)

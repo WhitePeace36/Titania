@@ -715,8 +715,9 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromSubtype(const GUID *sub, IMFM
 
 static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMediaType_ **out)
 {
-    if (!out) return E_INVALIDARG;
-    if (!f) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (!f || !tt_mem_readable(f, sizeof(DWORD))) return E_INVALIDARG;
+    if (f->size < sizeof(DWORD) || f->size > (16u << 20) || !tt_mem_readable(f, f->size)) return E_INVALIDARG;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
@@ -818,7 +819,8 @@ static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, cons
 static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, UINT size, const GUID *sub)
 {
     if (!t || !v) return E_POINTER;
-    if (size < sizeof *v) return E_INVALIDARG;
+    if (size < sizeof *v || size > (16u << 20) || !tt_mem_readable(v, size)) return E_INVALIDARG;
+    if (sub && !tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
     HRESULT hr = init_from_vih2(t, v, sub, 1, 1);
     if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
     return hr;
@@ -835,7 +837,8 @@ static HRESULT vih_to_vih2(const VIDEOINFOHEADER_ *v, VIDEOINFOHEADER2_ *v2)
 static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader(IMFMediaType_ *t, const VIDEOINFOHEADER_ *v, UINT size, const GUID *sub)
 {
     if (!t || !v) return E_POINTER;
-    if (size < sizeof *v) return E_INVALIDARG;
+    if (size < sizeof *v || size > (16u << 20) || !tt_mem_readable(v, size)) return E_INVALIDARG;
+    if (sub && !tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
     VIDEOINFOHEADER2_ v2;
     vih_to_vih2(v, &v2);
     HRESULT hr = init_from_vih2(t, &v2, sub, 1, 1);
@@ -847,8 +850,9 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader(IMFMediaType_ *t, co
 static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader(const VIDEOINFOHEADER_ *v, DWORD size, DWORD par_x, DWORD par_y,
                                                                     DWORD interlace, ULONGLONG flags, const GUID *sub, IMFMediaType_ **out)
 {
-    if (!out) return E_POINTER;
-    if (!v || size < sizeof *v || !par_x || !par_y) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    if (!v || size < sizeof *v || size > (16u << 20) || !par_x || !par_y || !tt_mem_readable(v, size)) return E_INVALIDARG;
+    if (sub && !tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
     VIDEOINFOHEADER2_ v2;
     vih_to_vih2(v, &v2);
     IMFMediaType_ *t = nullptr;
@@ -883,9 +887,10 @@ static void par_of(DWORD ax, DWORD ay, DWORD w, DWORD h, DWORD *px, DWORD *py)
 static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader2(const VIDEOINFOHEADER2_ *v, DWORD size, ULONGLONG flags, const GUID *sub,
                                                                      IMFMediaType_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
-    if (!v || size < sizeof *v) return E_INVALIDARG;
+    if (!v || size < sizeof *v || size > (16u << 20) || !tt_mem_readable(v, size)) return E_INVALIDARG;
+    if (sub && !tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
     DWORD h = v->bmi.biHeight < 0 ? 0u - (DWORD)v->bmi.biHeight : (DWORD)v->bmi.biHeight, px, py;
     par_of(v->aspect_x, v->aspect_y, (DWORD)v->bmi.biWidth, h, &px, &py);
     IMFMediaType_ *t = nullptr;

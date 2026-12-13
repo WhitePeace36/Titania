@@ -1823,6 +1823,7 @@ static WINAPI BOOL tt_ImmLoadIME(void *hkl)
 
 static WINAPI HANDLE tt_ImmCreateIMCC(DWORD dwSize)
 {
+    if (dwSize > (256u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     auto galloc = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
     if (!galloc) return nullptr;
     return galloc(0x0042u /* GHND = GMEM_MOVEABLE | GMEM_ZEROINIT */, dwSize < 4u ? 4u : dwSize);

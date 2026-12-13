@@ -152,7 +152,8 @@ const BYTE *page_template(page *pg)
 static constexpr size_t PSP_V1_SIZE_ = offsetof(PROPSHEETPAGE_, pszHeaderTitle);
 page *create_page(const PROPSHEETPAGE_ *src, bool ansi)
 {
-    if (!src || src->dwSize < PSP_V1_SIZE_) return nullptr;
+    if (!src || !tt_mem_readable(src, sizeof(DWORD))) return nullptr;
+    if (src->dwSize < PSP_V1_SIZE_ || src->dwSize > 65536 || !tt_mem_readable(src, src->dwSize)) return nullptr;
     page *pg = new (std::nothrow) page();
     if (!pg) return nullptr;
     pg->ansi = ansi;
@@ -173,7 +174,7 @@ page *create_page(const PROPSHEETPAGE_ *src, bool ansi)
         if (p->dwFlags & PSP_USEHEADERTITLE) pg->header_title = res_string(p->hInstance, p->pszHeaderTitle, ansi);
         if (p->dwFlags & PSP_USEHEADERSUBTITLE && src->dwSize >= offsetof(PROPSHEETPAGE_, hActCtx)) pg->header_sub = res_string(p->hInstance, p->pszHeaderSubTitle, ansi);
     }
-    if ((p->dwFlags & PSP_USEREFPARENT) && src->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent) (*p->pcRefParent)++;
+    if ((p->dwFlags & PSP_USEREFPARENT) && src->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent && tt_mem_writable(p->pcRefParent, sizeof(*p->pcRefParent))) (*p->pcRefParent)++;
     if ((p->dwFlags & PSP_USECALLBACK) && src->dwSize > PSP_V1_SIZE_ && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_ADDREF, p);
     {
         tt::ScopedLock l(g_pages_lock);

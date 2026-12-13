@@ -621,7 +621,7 @@ static void test_p1_8_game_core(HWND hwnd)
     HMODULE hSh = LoadLibraryA("shell32.dll");
     CHECK(hSh != NULL, "LoadLibrary(shell32.dll)");
     if (hSh) {
-        typedef void (WINAPI *fil_t)(DWORD);
+        typedef void (WINAPI *fil_t)(HANDLE, int);
         typedef int (WINAPI *ovw_t)(LPCWSTR, int);
         typedef int (WINAPI *ova_t)(LPCSTR, int);
         typedef void *(WINAPI *shfimp_t)(HMENU, HWND, UINT, UINT);
@@ -652,7 +652,7 @@ static void test_p1_8_game_core(HWND hwnd)
         shha_t pShhA = (shha_t)GetProcAddress(hSh, "SHHelpShortcuts_RunDLLA");
         shha_t pShh = (shha_t)GetProcAddress(hSh, "SHHelpShortcuts_RunDLL");
 
-        if (pFil) { pFil(0); g_pass++; }
+        if (pFil) { pFil(NULL, 0); g_pass++; }
         CHECK(pOvw && pOvw(NULL, 0x0FFFFFFE) == 2 && pOvw((LPCWSTR)g_bad_ptr, 0) == -1, "SHGetIconOverlayIndexW");
         CHECK(pOva && pOva(NULL, 0x0FFFFFFF) == 1 && pOva((LPCSTR)g_bad_ptr, 0) == -1, "SHGetIconOverlayIndexA");
         CHECK(pShf && pShf(NULL, hwnd, 1, 10) == NULL, "SHFind_InitMenuPopup(NULL)");

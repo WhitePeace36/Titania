@@ -693,9 +693,13 @@ IStream_ *tt_create_memory_stream(void) { IStream_ *s = NULL; tt_CreateStreamOnH
 
 static WINAPI IStream_ *tt_SHCreateMemStream(const BYTE *init, UINT n)
 {
+    if (init && n && (n > (256u << 20) || !tt_mem_readable(init, n))) return NULL;
     Stream *s = Stream::create();
     if (!s) return NULL;
-    if (init && n && s->mb->resize(n)) memcpy(s->mb->buf, init, n);
+    if (init && n) {
+        if (!s->mb->resize(n)) { s->Release(); return NULL; }
+        memcpy(s->mb->buf, init, n);
+    }
     return s;
 }
 

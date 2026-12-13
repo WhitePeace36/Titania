@@ -561,7 +561,9 @@ static WINAPI DWORD tt_GetExplicitEntriesFromAclW(ACL_ *acl, ULONG *count, EXPLI
 }
 static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, ACL_ *old, ACL_ **out)
 {
-    if (!out || (n && !entries)) return ERROR_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || n > 65536 ||
+        (n && (!entries || !tt_mem_readable(entries, (size_t)n * sizeof(*entries)))))
+        return ERROR_INVALID_PARAMETER;
     *out = NULL;
     if (!n && !old) return 0;   /* nothing at all: a NULL ACL */
     std::vector<sid_buf> sids(n);
@@ -607,7 +609,12 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
 static WINAPI DWORD tt_BuildSecurityDescriptorW(TRUSTEE_W_ *owner, TRUSTEE_W_ *group, ULONG nacc, EXPLICIT_ACCESS_W_ *acc,
                                                  ULONG naud, EXPLICIT_ACCESS_W_ *aud, SD_ *old, ULONG *size, void **out)
 {
-    if (!size || !out) return ERROR_INVALID_PARAMETER;
+    if (!size || !out || !tt_mem_writable(size, sizeof(*size)) || !tt_mem_writable(out, sizeof(*out)) ||
+        nacc > 65536 || naud > 65536)
+        return ERROR_INVALID_PARAMETER;
+    if ((owner && !tt_mem_readable(owner, sizeof(*owner))) || (group && !tt_mem_readable(group, sizeof(*group))))
+        return ERROR_INVALID_PARAMETER;
+    if (old && !tt_mem_readable(old, sizeof(*old))) return ERROR_INVALID_PARAMETER;
     SD_ sd; tt_InitializeSecurityDescriptor(&sd, 1);
     void *oo = NULL, *og = NULL, *os = NULL, *od = NULL;
     if (old) {
@@ -633,10 +640,18 @@ static WINAPI DWORD tt_BuildSecurityDescriptorW(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
 static WINAPI DWORD tt_BuildSecurityDescriptorA(TRUSTEE_W_ *owner, TRUSTEE_W_ *group, ULONG nacc, EXPLICIT_ACCESS_W_ *acc,
                                                  ULONG naud, EXPLICIT_ACCESS_W_ *aud, SD_ *old, ULONG *size, void **out)
 {
-    if (!size || !out || (nacc && !acc) || (naud && !aud)) return ERROR_INVALID_PARAMETER;
+    if (!size || !out || !tt_mem_writable(size, sizeof(*size)) || !tt_mem_writable(out, sizeof(*out)) ||
+        nacc > 65536 || naud > 65536 ||
+        (nacc && (!acc || !tt_mem_readable(acc, (size_t)nacc * sizeof(*acc)))) ||
+        (naud && (!aud || !tt_mem_readable(aud, (size_t)naud * sizeof(*aud)))))
+        return ERROR_INVALID_PARAMETER;
+    if ((owner && !tt_mem_readable(owner, sizeof(*owner))) || (group && !tt_mem_readable(group, sizeof(*group))))
+        return ERROR_INVALID_PARAMETER;
     std::vector<WCHAR *> names;
     auto conv = [&](TRUSTEE_W_ &t) -> bool {
         if (t.TrusteeForm != TRUSTEE_IS_NAME || !t.ptstrName) return true;
+        size_t slen = 0;
+        if (!tt_safe_cstrnlen((const char *)t.ptstrName, 4096, &slen)) return false;
         WCHAR *w = tt_acp2w((const char *)t.ptstrName, -1);
         if (!w) return false;
         t.ptstrName = w;
@@ -644,16 +659,19 @@ static WINAPI DWORD tt_BuildSecurityDescriptorA(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
         return true;
     };
     TRUSTEE_W_ ow = {}, gr = {};
-    if (owner) { ow = *owner; if (!conv(ow)) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; } }
-    if (group) { gr = *group; if (!conv(gr)) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; } }
-    std::vector<EXPLICIT_ACCESS_W_> wacc(acc, acc + nacc), waud(aud, aud + naud);
+    if (owner) { ow = *owner; if (!conv(ow)) { for (WCHAR *x : names) free(x); return ERROR_INVALID_PARAMETER; } }
+    if (group) { gr = *group; if (!conv(gr)) { for (WCHAR *x : names) free(x); return ERROR_INVALID_PARAMETER; } }
+    std::vector<EXPLICIT_ACCESS_W_> wacc;
+    std::vector<EXPLICIT_ACCESS_W_> waud;
+    if (nacc) wacc.assign(acc, acc + nacc);
+    if (naud) waud.assign(aud, aud + naud);
     for (EXPLICIT_ACCESS_W_ &e : wacc) {
         if (e.grfAccessMode == NOT_USED_ACCESS) continue;
-        if (!conv(e.Trustee)) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; }
+        if (!conv(e.Trustee)) { for (WCHAR *x : names) free(x); return ERROR_INVALID_PARAMETER; }
     }
     for (EXPLICIT_ACCESS_W_ &e : waud) {
         if (e.grfAccessMode == NOT_USED_ACCESS) continue;
-        if (!conv(e.Trustee)) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; }
+        if (!conv(e.Trustee)) { for (WCHAR *x : names) free(x); return ERROR_INVALID_PARAMETER; }
     }
     DWORD r = tt_BuildSecurityDescriptorW(owner ? &ow : NULL, group ? &gr : NULL,
                                           nacc, nacc ? wacc.data() : NULL, naud, naud ? waud.data() : NULL, old, size, out);
@@ -664,19 +682,24 @@ static WINAPI DWORD tt_BuildSecurityDescriptorA(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
 /* the A forms: names converted, SIDs passed through (TRUSTEE_A has the same layout) */
 static WINAPI DWORD tt_SetEntriesInAclA(ULONG n, EXPLICIT_ACCESS_W_ *entries, ACL_ *old, ACL_ **out)
 {
-    if (!out || (n && !entries)) return ERROR_INVALID_PARAMETER;
-    std::vector<EXPLICIT_ACCESS_W_> w(entries, entries + n);
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || n > 65536 ||
+        (n && (!entries || !tt_mem_readable(entries, (size_t)n * sizeof(*entries)))))
+        return ERROR_INVALID_PARAMETER;
+    std::vector<EXPLICIT_ACCESS_W_> w;
+    if (n) w.assign(entries, entries + n);
     std::vector<WCHAR *> names;
     for (EXPLICIT_ACCESS_W_ &e : w) {
         if (e.grfAccessMode == NOT_USED_ACCESS) continue;
         if (e.Trustee.TrusteeForm == TRUSTEE_IS_NAME && e.Trustee.ptstrName) {
+            size_t slen = 0;
+            if (!tt_safe_cstrnlen((const char *)e.Trustee.ptstrName, 4096, &slen)) { for (WCHAR *x : names) free(x); return ERROR_INVALID_PARAMETER; }
             WCHAR *wn = tt_acp2w((const char *)e.Trustee.ptstrName, -1);
             if (!wn) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; }
             e.Trustee.ptstrName = wn;
             names.push_back(wn);
         }
     }
-    DWORD r = tt_SetEntriesInAclW(n, w.data(), old, out);
+    DWORD r = tt_SetEntriesInAclW(n, n ? w.data() : NULL, old, out);
     for (WCHAR *x : names) free(x);
     return r;
 }

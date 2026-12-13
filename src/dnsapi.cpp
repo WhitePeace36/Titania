@@ -418,6 +418,38 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
     /* answered by the resolver itself: address literals, localhost (Windows: 127.0.0.1 and ::1) */
     in_addr a4; in6_addr a6;
     bool lit4 = inet_pton(AF_INET, nm.c_str(), &a4) == 1, lit6 = !lit4 && inet_pton(AF_INET6, nm.c_str(), &a6) == 1;
+    if (!lit4 && !lit6) {
+        for (size_t i = 0; i < nm.size(); ) {
+            unsigned char c = (unsigned char)nm[i];
+            if (c < 0x80) {
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
+                    return 9560 /* DNS_ERROR_INVALID_NAME_CHAR */;
+                i++;
+            } else {
+                /* Strict UTF-8 check: reject malformed bytes, C1 controls (U+0080..U+009F), and U+FFFD */
+                size_t rem = nm.size() - i;
+                uint32_t cp = 0;
+                size_t adv = 0;
+                if ((c & 0xE0) == 0xC0 && rem >= 2 && ((unsigned char)nm[i + 1] & 0xC0) == 0x80) {
+                    cp = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)nm[i + 1] & 0x3F);
+                    if (cp < 0x80) return 9560;
+                    adv = 2;
+                } else if ((c & 0xF0) == 0xE0 && rem >= 3 && ((unsigned char)nm[i + 1] & 0xC0) == 0x80 && ((unsigned char)nm[i + 2] & 0xC0) == 0x80) {
+                    cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((unsigned char)nm[i + 1] & 0x3F) << 6) | ((unsigned char)nm[i + 2] & 0x3F);
+                    if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return 9560;
+                    adv = 3;
+                } else if ((c & 0xF8) == 0xF0 && rem >= 4 && ((unsigned char)nm[i + 1] & 0xC0) == 0x80 && ((unsigned char)nm[i + 2] & 0xC0) == 0x80 && ((unsigned char)nm[i + 3] & 0xC0) == 0x80) {
+                    cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((unsigned char)nm[i + 1] & 0x3F) << 12) | ((uint32_t)((unsigned char)nm[i + 2] & 0x3F) << 6) | ((unsigned char)nm[i + 3] & 0x3F);
+                    if (cp < 0x10000 || cp > 0x10FFFF) return 9560;
+                    adv = 4;
+                } else {
+                    return 9560;
+                }
+                if ((cp >= 0x80 && cp <= 0xA0) || cp == 0xFFFD || (cp >= 0xFDD0 && cp <= 0xFDEF) || (cp & 0xFFFF) >= 0xFFFE) return 9560;
+                i += adv;
+            }
+        }
+    }
     bool local = !strcasecmp(nm.c_str(), "localhost");
     if (lit4 || lit6 || local) {
         if ((type == T_A_ && (lit4 || local)) || (type == T_AAAA_ && (lit6 || local))) {
@@ -500,13 +532,17 @@ DWORD query_to(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **ou
 static WINAPI LONG tt_DnsQuery_UTF8(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
-    if (!name) return ERROR_INVALID_PARAMETER;
+    size_t slen = 0;
+    if (!name || !tt_safe_cstrnlen(name, 512, &slen)) return ERROR_INVALID_PARAMETER;
+    if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     return (LONG)query_to(name, type, opts, CS_UTF8, out);
 }
 static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
-    if (!name) return ERROR_INVALID_PARAMETER;
+    size_t wlen = 0;
+    if (!name || !tt_safe_cwcsnlen(name, 512, &wlen)) return ERROR_INVALID_PARAMETER;
+    if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     return (LONG)query_to(tt::U8(name), type, opts, CS_UNICODE, out);
 }
 /* the ANSI form: the name and the strings of the records in the ANSI code page (bug: UTF-8; host
@@ -514,7 +550,9 @@ static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void 
 static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
-    if (!name) return ERROR_INVALID_PARAMETER;
+    size_t slen = 0;
+    if (!name || !tt_safe_cstrnlen(name, 512, &slen)) return ERROR_INVALID_PARAMETER;
+    if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     return (LONG)query_to(tt::AU(name), type, opts, CS_ANSI, out);
 }
 /* Forward declarations for tracked info frees & registration policy queries */
@@ -1339,9 +1377,23 @@ static WINAPI LONG tt_DnsQueryConfig(DWORD config, DWORD flag, const WCHAR *adap
     }
 }
 
+static pthread_mutex_t g_dns_svc_inst_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_dns_svc_inst_live;
+
+static void dns_svc_inst_register(DNS_SERVICE_INSTANCE_ *inst)
+{
+    if (!inst) return;
+    tt::ScopedLock l(g_dns_svc_inst_lock);
+    g_dns_svc_inst_live.insert(inst);
+}
+
 static WINAPI void tt_DnsServiceFreeInstance(DNS_SERVICE_INSTANCE_ *inst)
 {
     if (!inst) return;
+    {
+        tt::ScopedLock l(g_dns_svc_inst_lock);
+        if (g_dns_svc_inst_live.erase(inst) == 0) return;
+    }
     free(inst->pszInstanceName);
     free(inst->pszHostName);
     free(inst->ip4Address);
@@ -1362,6 +1414,7 @@ static WINAPI DNS_SERVICE_INSTANCE_ *tt_DnsServiceConstructInstance(
     if (count > 0 && (!keys || !values || count > 65536)) return nullptr;
     DNS_SERVICE_INSTANCE_ *inst = (DNS_SERVICE_INSTANCE_ *)calloc(1, sizeof *inst);
     if (!inst) return nullptr;
+    dns_svc_inst_register(inst);
 
     if (name && !(inst->pszInstanceName = dup_wstr(name))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
     if (host && !(inst->pszHostName = dup_wstr(host))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
@@ -1814,6 +1867,7 @@ DNS_SERVICE_INSTANCE_ *instance_from_service(const reg_service &svc, bool use_ef
 {
     DNS_SERVICE_INSTANCE_ *inst = (DNS_SERVICE_INSTANCE_ *)calloc(1, sizeof *inst);
     if (!inst) return nullptr;
+    dns_svc_inst_register(inst);
 
     inst->pszInstanceName = dup_u8_to_wstr(svc.instance_name);
     inst->pszHostName = dup_u8_to_wstr(svc.host_name);

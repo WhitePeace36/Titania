@@ -418,12 +418,17 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     }
     return ok;
 }
+static std::unordered_set<NDR_SCONTEXT_ *> g_live_sctx;   /* protected by srv_lock */
 void assoc_end(Assoc *a)
 {
     /* the association is over: its context handles run down (on this thread, which has a TEB) */
     std::vector<SCtx *> list;
     for (auto &k : a->ctxs) list.push_back(k.second);
     a->ctxs.clear();
+    {
+        tt::ScopedLock l(srv_lock);
+        for (SCtx *s : list) g_live_sctx.erase(&s->h);
+    }
     for (SCtx *s : list) {
         if (s->rundown && s->h.userContext) {
             struct RdArg { void (WINAPI *fn)(void *); void *ctx; };
@@ -775,10 +780,12 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal(const uint8_t *wire, bool in, DWORD *status
     *status = 0;
     ServerCall *call = t_call;
     if (!call) { *status = RPC_X_SS_CANNOT_GET_CALL_HANDLE; return nullptr; }
+    if (wire && !tt_mem_readable(wire, 20)) { *status = RPC_S_INVALID_ARG; return nullptr; }
     GUID g = {};
     if (wire) memcpy(&g, wire + 4, 16);
     if (!wire || g == nil_uuid) {
         SCtx *s = new SCtx{};
+        { tt::ScopedLock l(srv_lock); g_live_sctx.insert(&s->h); }
         return &s->h;
     }
     (void)in;
@@ -797,43 +804,60 @@ NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal(const uint8_t *wire, bool in, DWORD *status
 NDR_SCONTEXT_ *tt_rpc_sctx_alloc_standalone(void)
 {
     SCtx *s = new SCtx{};
+    { tt::ScopedLock l(srv_lock); g_live_sctx.insert(&s->h); }
     return &s->h;
 }
 /* the call is over with a context handle it received and did not send back */
 void tt_rpc_sctx_done(NDR_SCONTEXT_ *h)
 {
+    if (!h) return;
     SCtx *s = (SCtx *)h;
     bool del = false;
     {
         tt::ScopedLock l(srv_lock);
+        if (g_live_sctx.find(h) == g_live_sctx.end()) return;
         if (s->busy && !--s->busy) pthread_cond_broadcast(&srv_cond);
-        if (!s->registered && !s->busy) del = true;
+        if (!s->registered && !s->busy) { g_live_sctx.erase(h); del = true; }
     }
     if (del) delete s;
 }
 void tt_rpc_sctx_marshal(NDR_SCONTEXT_ *h, uint8_t *wire, void (WINAPI *rundown)(void *))
 {
+    if (!wire || !tt_mem_writable(wire, 20)) return;
+    memset(wire, 0, 20);
+    if (!h) return;
     SCtx *s = (SCtx *)h;
     ServerCall *call = t_call;
-    memset(wire, 0, 20);
-    tt::ScopedLock l(srv_lock);
-    if (!s->h.userContext) {   /* closed: no longer the association's */
-        if (s->registered && call) call->assoc->ctxs.erase(guid_text(s->uuid));
-        if (s->busy > 1) { s->busy--; return; }   /* the same call has it in another parameter: freed there */
-        if (s->registered) pthread_cond_broadcast(&srv_cond);   /* waiters look it up again: gone */
-        delete s;
-        return;
+    bool del = false;
+    {
+        tt::ScopedLock l(srv_lock);
+        if (g_live_sctx.find(h) == g_live_sctx.end()) return;
+        if (!s->h.userContext) {   /* closed: no longer the association's */
+            if (s->registered && call) call->assoc->ctxs.erase(guid_text(s->uuid));
+            if (s->busy > 1) { s->busy--; return; }   /* the same call has it in another parameter: freed there */
+            if (s->registered) pthread_cond_broadcast(&srv_cond);   /* waiters look it up again: gone */
+            g_live_sctx.erase(h);
+            del = true;
+        } else {
+            if (s->busy && !--s->busy) pthread_cond_broadcast(&srv_cond);
+            if (!s->registered) {
+                if (!call) {
+                    g_live_sctx.erase(h);
+                    del = true;
+                } else {
+                    typedef LONG (WINAPI *uc_t)(GUID *);
+                    fn<uc_t>("rpcrt4", "UuidCreate")(&s->uuid);
+                    s->rundown = rundown;
+                    s->registered = true;
+                    call->assoc->ctxs[guid_text(s->uuid)] = s;
+                    memcpy(wire + 4, &s->uuid, 16);
+                }
+            } else {
+                memcpy(wire + 4, &s->uuid, 16);
+            }
+        }
     }
-    if (s->busy && !--s->busy) pthread_cond_broadcast(&srv_cond);
-    if (!s->registered) {
-        if (!call) { delete s; return; }
-        typedef LONG (WINAPI *uc_t)(GUID *);
-        fn<uc_t>("rpcrt4", "UuidCreate")(&s->uuid);
-        s->rundown = rundown;
-        s->registered = true;
-        call->assoc->ctxs[guid_text(s->uuid)] = s;
-    }
-    memcpy(wire + 4, &s->uuid, 16);
+    if (del) delete s;
 }
 DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **out)
 {
@@ -1105,7 +1129,8 @@ static WINAPI LONG tt_RpcBindingVectorFree(BindingVector **v)
 
 static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, unsigned flags, void *cb)
 {
-    if (!spec) return RPC_S_UNKNOWN_IF;
+    if (!spec || !tt_mem_readable(spec, sizeof(*spec))) return RPC_S_UNKNOWN_IF;
+    if (mgr && !tt_mem_readable(mgr, sizeof(*mgr))) return RPC_S_INVALID_ARG;
     GUID type = mgr ? *mgr : nil_uuid;
     tt::ScopedLock l(srv_lock);
     srv_init_locked();
@@ -1133,6 +1158,8 @@ static WINAPI LONG tt_RpcServerRegisterIf2(const RPC_INTERFACE_ *s, const GUID *
 static WINAPI LONG tt_RpcServerRegisterIf3(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb, void *) { return register_if(s, mgr, epv, flags, cb); }
 static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GUID *mgr, unsigned wait)
 {
+    if (spec && !tt_mem_readable(spec, sizeof(*spec))) return RPC_S_UNKNOWN_IF;
+    if (mgr && !tt_mem_readable(mgr, sizeof(*mgr))) return RPC_S_INVALID_ARG;
     tt::ScopedLock l(srv_lock);
     if (!itfs) return RPC_S_UNKNOWN_IF;
     bool found = false;

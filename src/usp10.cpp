@@ -28,6 +28,7 @@
 #include <math.h>
 #include <limits.h>
 #include <algorithm>
+#include <unordered_set>
 #include <vector>
 #include <unordered_map>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -357,7 +358,8 @@ bool bidi_levels(const WCHAR *s, int n, const SCRIPT_STATE_ *st, bool override, 
 WCHAR native_zero(int lang);
 HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, const SCRIPT_STATE_ *st, SCRIPT_ITEM_ *items, ULONG *tags, int *count)
 {
-    if (!s || n <= 0 || !items || max < 2) return E_INVALIDARG;
+    if (!s || n <= 0 || n > (1 << 20) || !items || max < 2) return E_INVALIDARG;
+    if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return E_INVALIDARG;
     const WCHAR ZWSP = 0x200B, ZWNJ = 0x200C, ZWJ = 0x200D, SPACE = 0x20;
     auto joiner = [&](WCHAR c) { return c == ZWJ || c == ZWNJ || c == ZWSP; };
     std::vector<BYTE> sc((size_t)n);
@@ -596,8 +598,11 @@ static WINAPI HRESULT tt_ScriptItemize(const WCHAR *s, int n, int max, const SCR
 /* UAX #9 rule L2: reverse every run at or above each level, from the highest to the lowest odd one */
 static WINAPI HRESULT tt_ScriptLayout(int runs, const BYTE *levels, int *v2l, int *l2v)
 {
-    if (!levels || (!v2l && !l2v) || runs < 0) return E_INVALIDARG;
+    if (!levels || (!v2l && !l2v) || runs < 0 || runs > (1 << 20)) return E_INVALIDARG;
     if (!runs) return S_OK;
+    if (!tt_mem_readable(levels, (size_t)runs)) return E_INVALIDARG;
+    if (v2l && !tt_mem_writable(v2l, (size_t)runs * sizeof(int))) return E_INVALIDARG;
+    if (l2v && !tt_mem_writable(l2v, (size_t)runs * sizeof(int))) return E_INVALIDARG;
     std::vector<int> order((size_t)runs);
     int top = 0, low = 255;
     for (int i = 0; i < runs; i++) { order[i] = i; top = std::max<int>(top, levels[i]); low = std::min<int>(low, levels[i]); }
@@ -1051,7 +1056,14 @@ void destroy_cache(usp_cache *c)
 /* *psc, or the shared cache of the DC's font (created and referenced into *psc) */
 HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
 {
-    if (*psc) { *out = (usp_cache *)*psc; return S_OK; }
+    if (!psc || !tt_mem_writable(psc, sizeof(*psc))) return E_INVALIDARG;
+    if (*psc) {
+        tt::ScopedLock l(caches_lock);
+        auto it = std::find(caches.begin(), caches.end(), (usp_cache *)*psc);
+        if (it == caches.end()) return E_INVALIDARG;
+        *out = *it;
+        return S_OK;
+    }
     if (!hdc) return E_PENDING_;
     pthread_once(&gdi_once, gdi_load);
     LOGFONT_RAW lf = {};
@@ -1093,6 +1105,8 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
 void release_cache(usp_cache *c)
 {
     tt::ScopedLock l(caches_lock);
+    auto it = std::find(caches.begin(), caches.end(), c);
+    if (it == caches.end() || c->refs <= 0) return;
     if (--c->refs) return;
     idle.push_back(c);
     if (idle.size() <= IDLE_MAX) return;
@@ -1492,7 +1506,7 @@ static WINAPI HRESULT tt_ScriptPlaceOpenType(HDC hdc, void **psc, SCRIPT_ANALYSI
 
 static WINAPI HRESULT tt_ScriptFreeCache(void **psc)
 {
-    if (!psc) return E_INVALIDARG;
+    if (!psc || !tt_mem_writable(psc, sizeof(*psc))) return E_INVALIDARG;
     if (*psc) release_cache((usp_cache *)*psc);
     *psc = nullptr;
     return S_OK;
@@ -1635,7 +1649,11 @@ void char_edges(const std::vector<cluster> &cl, int nch, bool rtl, bool caret, s
 static WINAPI HRESULT tt_ScriptCPtoX(int cp, BOOL trailing, int nch, int ngl, const WORD *lc, const SCRIPT_VISATTR_ *va, const int *adv,
                                      const SCRIPT_ANALYSIS_ *psa, int *x)
 {
-    if (!lc || !adv || !psa || !x || nch <= 0 || ngl < 0) return E_INVALIDARG;
+    if (!lc || !adv || !psa || !x || nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
+    if (!tt_mem_readable(psa, sizeof(*psa)) || !tt_mem_writable(x, sizeof(*x)) ||
+        !tt_mem_readable(lc, (size_t)nch * sizeof(WORD)) ||
+        (ngl && !tt_mem_readable(adv, (size_t)ngl * sizeof(int))))
+        return E_INVALIDARG;
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     std::vector<cluster> cl; int total;
     clusters(nch, ngl, lc, adv, rtl, cl, &total);
@@ -1651,7 +1669,11 @@ static WINAPI HRESULT tt_ScriptCPtoX(int cp, BOOL trailing, int nch, int ngl, co
 static WINAPI HRESULT tt_ScriptXtoCP(int x, int nch, int ngl, const WORD *lc, const SCRIPT_VISATTR_ *va, const int *adv, const SCRIPT_ANALYSIS_ *psa,
                                      int *cp, int *trailing)
 {
-    if (!lc || !adv || !psa || !cp || !trailing || nch <= 0 || ngl < 0) return E_INVALIDARG;
+    if (!lc || !adv || !psa || !cp || !trailing || nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
+    if (!tt_mem_readable(psa, sizeof(*psa)) || !tt_mem_writable(cp, sizeof(*cp)) || !tt_mem_writable(trailing, sizeof(*trailing)) ||
+        !tt_mem_readable(lc, (size_t)nch * sizeof(WORD)) ||
+        (ngl && !tt_mem_readable(adv, (size_t)ngl * sizeof(int))))
+        return E_INVALIDARG;
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     bool caret = sc_caret(sc_clamp(psa->eScript));
     std::vector<cluster> cl; int total;
@@ -1692,7 +1714,12 @@ static WINAPI HRESULT tt_ScriptXtoCP(int x, int nch, int ngl, const WORD *lc, co
 static WINAPI HRESULT tt_ScriptGetLogicalWidths(const SCRIPT_ANALYSIS_ *psa, int nch, int ngl, const int *adv, const WORD *lc,
                                                 const SCRIPT_VISATTR_ *va, int *dx)
 {
-    if (!psa || !adv || !lc || !dx || nch <= 0 || ngl < 0) return E_INVALIDARG;
+    if (!psa || !adv || !lc || !dx || nch <= 0 || ngl < 0 || nch > (1 << 20) || ngl > (1 << 20)) return E_INVALIDARG;
+    if (!tt_mem_readable(psa, sizeof(*psa)) || !tt_mem_readable(lc, (size_t)nch * sizeof(WORD)) ||
+        !tt_mem_writable(dx, (size_t)nch * sizeof(int)) ||
+        (ngl && !tt_mem_readable(adv, (size_t)ngl * sizeof(int))) ||
+        (va && ngl && !tt_mem_readable(va, (size_t)ngl * sizeof(*va))))
+        return E_INVALIDARG;
     bool rtl = psa->fRTL && !psa->fLogicalOrder;
     std::vector<cluster> cl; int total;
     clusters(nch, ngl, lc, adv, rtl, cl, &total);
@@ -1976,11 +2003,17 @@ int item_of(ssa_data *d, int cp)
 }
 }
 
+static pthread_mutex_t g_usp_ssa_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_usp_ssa_live;
+
 static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, int nglyphs, int charset, DWORD flags, int req_width,
                                              SCRIPT_CONTROL_ *ctl, SCRIPT_STATE_ *st, const int *dx, SCRIPT_TABDEF_ *tabs, const BYTE *in_class,
                                              void **pssa)
 {
-    if (!str || n <= 0 || !pssa) return E_INVALIDARG;
+    if (!str || n <= 0 || n > (1 << 20) || !pssa || !tt_mem_writable(pssa, sizeof(*pssa))) return E_INVALIDARG;
+    size_t elem = (charset != -1) ? 1u : sizeof(WCHAR);
+    size_t need = (flags & SSA_PASSWORD) ? elem : (size_t)n * elem;
+    if (!tt_mem_readable(str, need)) return E_INVALIDARG;
     if ((flags & SSA_GLYPHS) && !hdc) return E_PENDING_;
     ssa_data *d = new (std::nothrow) ssa_data();
     if (!d) { *pssa = nullptr; return E_OUTOFMEMORY; }
@@ -2121,13 +2154,21 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
     d->size.cx = x;
     if (d->sc) d->size.cy = ((usp_cache *)d->sc)->tm.tmHeight;
     else if (hdc) { pthread_once(&gdi_once, gdi_load); TEXTMETRICW_ tm = {}; if (gdi.GetTextMetricsW(hdc, &tm)) d->size.cy = tm.tmHeight; }
+    pthread_mutex_lock(&g_usp_ssa_lock);
+    g_usp_ssa_live.insert(d);
+    pthread_mutex_unlock(&g_usp_ssa_lock);
     *pssa = d;
     return S_OK;
 }
 static WINAPI HRESULT tt_ScriptStringFree(void **pssa)
 {
-    if (!pssa || !*pssa) return E_INVALIDARG;
-    ssa_data *d = (ssa_data *)*pssa;
+    if (!pssa || !tt_mem_writable(pssa, sizeof(*pssa)) || !*pssa) return E_INVALIDARG;
+    void *p = *pssa;
+    pthread_mutex_lock(&g_usp_ssa_lock);
+    bool tracked = g_usp_ssa_live.erase(p) > 0;
+    pthread_mutex_unlock(&g_usp_ssa_lock);
+    if (!tracked) return E_INVALIDARG;
+    ssa_data *d = (ssa_data *)p;
     if (d->sc) tt_ScriptFreeCache(&d->sc);
     delete d;
     *pssa = nullptr;
@@ -2264,29 +2305,43 @@ static WINAPI HRESULT tt_ScriptStringOut(void *ssa, int x, int y, UINT opts, con
 }
 
 /* undocumented helpers of the Windows XP era LPK and Uniscribe memory allocators */
+static pthread_mutex_t g_usp_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_usp_allocs;
+
 static WINAPI BOOL tt_LpkPresent(void) { return TRUE; }
 static WINAPI HRESULT tt_UspAllocCache(int size, void **ptr)
 {
-    if (!ptr) return (HRESULT)0x80070057; /* E_INVALIDARG */
+    if (!ptr || !tt_mem_writable(ptr, sizeof(*ptr))) return (HRESULT)0x80070057; /* E_INVALIDARG */
     *ptr = nullptr;
-    if (size < 0) return (HRESULT)0x80070057;
+    if (size < 0 || size > (64 << 20)) return (HRESULT)0x80070057;
     void *p = calloc(1, size > 0 ? (size_t)size : 1u);
     if (!p) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
+    pthread_mutex_lock(&g_usp_alloc_lock);
+    g_usp_allocs.insert(p);
+    pthread_mutex_unlock(&g_usp_alloc_lock);
     *ptr = p;
     return S_OK;
 }
 static WINAPI HRESULT tt_UspAllocTemp(int size, void **ptr)
 {
-    if (!ptr) return (HRESULT)0x80070057;
+    if (!ptr || !tt_mem_writable(ptr, sizeof(*ptr))) return (HRESULT)0x80070057;
     *ptr = nullptr;
-    if (size < 0) return (HRESULT)0x80070057;
+    if (size < 0 || size > (64 << 20)) return (HRESULT)0x80070057;
     void *p = calloc(1, size > 0 ? (size_t)size : 1u);
     if (!p) return (HRESULT)0x8007000E;
+    pthread_mutex_lock(&g_usp_alloc_lock);
+    g_usp_allocs.insert(p);
+    pthread_mutex_unlock(&g_usp_alloc_lock);
     *ptr = p;
     return S_OK;
 }
 static WINAPI HRESULT tt_UspFreeMem(void *ptr)
 {
+    if (!ptr) return (HRESULT)0x80070057;
+    pthread_mutex_lock(&g_usp_alloc_lock);
+    bool tracked = g_usp_allocs.erase(ptr) > 0;
+    pthread_mutex_unlock(&g_usp_alloc_lock);
+    if (!tracked) return (HRESULT)0x80070057;
     free(ptr);
     return S_OK;
 }

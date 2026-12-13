@@ -2555,6 +2555,7 @@ static WINAPI BOOL tt_XcvDataW(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWOR
 
 static WINAPI void *tt_DllAllocSplMem(DWORD cb)
 {
+    if (cb > (256u << 20)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return nullptr; }
     return tt_heap_alloc(cb ? cb : 1, true);
 }
 static WINAPI BOOL tt_DllFreeSplMem(void *mem)

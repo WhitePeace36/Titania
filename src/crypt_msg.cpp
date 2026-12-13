@@ -364,13 +364,39 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
 }
 static WINAPI BOOL tt_CryptStringToBinaryA(const char *s, DWORD n, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
-    if (!s || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return string_to_binary(n ? std::string(s, n) : std::string(s), false, flags, out, cb, skip, used);
+    if (!s || !cb || !tt_mem_writable(cb, sizeof(*cb))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((skip && !tt_mem_writable(skip, sizeof(*skip))) || (used && !tt_mem_writable(used, sizeof(*used)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t len = 0;
+    if (n) {
+        if (n > (64u << 20) || !tt_mem_readable(s, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        len = n;
+    } else if (!tt_safe_cstrnlen(s, 64u << 20, &len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (out && *cb && (*cb > (64u << 20) || !tt_mem_writable(out, *cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return string_to_binary(std::string(s, len), false, flags, out, cb, skip, used);
 }
 static WINAPI BOOL tt_CryptStringToBinaryW(const WCHAR *s, DWORD n, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
-    if (!s || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string a; size_t len = n ? n : tt_wcslen(s);
+    if (!s || !cb || !tt_mem_writable(cb, sizeof(*cb))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((skip && !tt_mem_writable(skip, sizeof(*skip))) || (used && !tt_mem_writable(used, sizeof(*used)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t len = 0;
+    if (n) {
+        if (n > (32u << 20) || !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        len = n;
+    } else if (!tt_safe_wcsnlen(s, 32u << 20, &len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (out && *cb && (*cb > (64u << 20) || !tt_mem_writable(out, *cb))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    std::string a;
     a.reserve(len);
     for (size_t i = 0; i < len; i++) a += s[i] < 128 ? (char)s[i] : '?';
     return string_to_binary(a, true, flags, out, cb, skip, used);

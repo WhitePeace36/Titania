@@ -83,7 +83,11 @@ void copy_trunc(WCHAR *dst, size_t n, const WCHAR *src)
 } // namespace
 
 /* AllocADsMem: zeroed LocalAlloc memory (FreeADsMem, or LocalFree) */
-static WINAPI void *tt_AllocADsMem(DWORD cb) { return tt_local_alloc(cb, true); }
+static WINAPI void *tt_AllocADsMem(DWORD cb)
+{
+    if (cb > (256u << 20)) return nullptr;
+    return tt_local_alloc(cb, true);
+}
 static WINAPI BOOL tt_FreeADsMem(void *p)
 {
     return !api<void *(WINAPI *)(void *)>("kernel32", "LocalFree")(p);
@@ -92,9 +96,12 @@ static WINAPI BOOL tt_FreeADsMem(void *p)
  * on success only */
 static WINAPI void *tt_ReallocADsMem(void *old, DWORD cb_old, DWORD cb_new)
 {
+    DWORD copy_n = cb_old < cb_new ? cb_old : cb_new;
+    if (cb_new > (256u << 20)) return nullptr;
+    if (old && copy_n && !tt_mem_readable(old, copy_n)) return nullptr;
     void *n = tt_AllocADsMem(cb_new);
     if (!n) return nullptr;
-    if (old) { memcpy(n, old, cb_old < cb_new ? cb_old : cb_new); tt_FreeADsMem(old); }
+    if (old) { if (copy_n) memcpy(n, old, copy_n); tt_FreeADsMem(old); }
     return n;
 }
 static WINAPI WCHAR *tt_AllocADsStr(const WCHAR *s)

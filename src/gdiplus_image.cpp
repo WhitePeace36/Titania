@@ -702,18 +702,19 @@ static WINAPI GpStatus tt_GdipCreateCachedBitmap(GpBitmap *src, GpGraphics *g, G
     b->dpix = g->dpix; b->dpiy = g->dpiy;   /* drawn 1:1 in device pixels */
     *out = new (std::nothrow) GpCachedBitmap{ b };
     if (!*out) { delete b; return OutOfMemory; }
+    gp_obj_reg(*out, GP_KIND_CACHEDBMP);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDeleteCachedBitmap(GpCachedBitmap *c)
 {
-    if (!c) return InvalidParameter;
+    if (!gp_obj_unreg(c, GP_KIND_CACHEDBMP)) return InvalidParameter;
     delete c->b;
     delete c;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDrawCachedBitmap(GpGraphics *g, GpCachedBitmap *c, INT x, INT y)
 {
-    if (!g || !c) return InvalidParameter;
+    if (!g || !gp_obj_valid(c, GP_KIND_CACHEDBMP)) return InvalidParameter;
     GP_LOCK(g);
     /* Windows: a cached bitmap ignores every transform but the translation */
     GpMatrix saved = g->st.world;
@@ -1157,13 +1158,14 @@ static WINAPI GpStatus tt_GdipCreateEffect(GUID guid, Effect **out)
         if (!ef) return OutOfMemory;
         ef->type = e.t;
         memset(ef->params, 0, sizeof ef->params);
+        gp_obj_reg(ef, GP_KIND_EFFECT);
         *out = ef;
         return Ok;
     }
     *out = nullptr;
     return Win32Error;   /* Windows: an unknown effect GUID */
 }
-static WINAPI GpStatus tt_GdipDeleteEffect(Effect *e) { if (!e) return InvalidParameter; delete e; return Ok; }
+static WINAPI GpStatus tt_GdipDeleteEffect(Effect *e) { if (!gp_obj_unreg(e, GP_KIND_EFFECT)) return InvalidParameter; delete e; return Ok; }
 static WINAPI GpStatus tt_GdipGetEffectParameterSize(Effect *e, UINT *size)
 {
     if (!e || !size) return InvalidParameter;

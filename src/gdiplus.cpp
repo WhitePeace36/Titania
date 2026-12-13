@@ -10,8 +10,44 @@
  */
 #include "gdiplus.h"
 #include <math.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <new>
+
+static pthread_mutex_t g_gp_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const void *, uint8_t> *g_gp_live;
+void gp_obj_reg(const void *p, uint8_t kind)
+{
+    if (!p) return;
+    pthread_mutex_lock(&g_gp_live_lock);
+    if (!g_gp_live) g_gp_live = new std::unordered_map<const void *, uint8_t>();
+    (*g_gp_live)[p] = kind;
+    pthread_mutex_unlock(&g_gp_live_lock);
+}
+bool gp_obj_unreg(const void *p, uint8_t kind)
+{
+    if (!p) return false;
+    pthread_mutex_lock(&g_gp_live_lock);
+    bool ok = false;
+    if (g_gp_live) {
+        auto it = g_gp_live->find(p);
+        if (it != g_gp_live->end() && it->second == kind) { g_gp_live->erase(it); ok = true; }
+    }
+    pthread_mutex_unlock(&g_gp_live_lock);
+    return ok;
+}
+bool gp_obj_valid(const void *p, uint8_t kind)
+{
+    if (!p) return false;
+    pthread_mutex_lock(&g_gp_live_lock);
+    bool ok = false;
+    if (g_gp_live) {
+        auto it = g_gp_live->find(p);
+        ok = (it != g_gp_live->end() && it->second == kind);
+    }
+    pthread_mutex_unlock(&g_gp_live_lock);
+    return ok;
+}
 
 void *gp_api(const char *dll, const char *name) { return tt_builtin_lookup(dll, name); }
 

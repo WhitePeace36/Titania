@@ -1875,11 +1875,17 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
 static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GUID &category, const WCHAR *name, UINT32 flags,
                               UINT32 nin, const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
-    if ((nin && !in) || (nout && !out)) return E_INVALIDARG;
+    if (nin > 65536 || nout > 65536) return E_INVALIDARG;
+    if ((nin && (!in || !tt_mem_readable(in, (size_t)nin * sizeof(*in)))) ||
+        (nout && (!out || !tt_mem_readable(out, (size_t)nout * sizeof(*out)))))
+        return E_INVALIDARG;
+    size_t nlen = 0;
+    if (name && !tt_safe_wcsnlen(name, 4096, &nlen)) return E_INVALIDARG;
     Candidate c;
     c.clsid = clsid; c.category = category; c.flags = flags ? flags : 1;
-    if (name) { char *s = tt_w2u(name, -1); c.name = s; free(s); }
-    c.in.assign(in, in + nin); c.out.assign(out, out + nout);
+    if (name) { char *s = tt_w2u(name, (int)nlen); if (s) { c.name = s; free(s); } }
+    if (nin) c.in.assign(in, in + nin);
+    if (nout) c.out.assign(out, out + nout);
     if (factory) {
         c.factory = new (std::nothrow) MftBox(factory);
         if (!c.factory) return E_OUTOFMEMORY;
@@ -1909,15 +1915,16 @@ template <class F> static HRESULT unregister_local(F match)
 static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,
                                           const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
-    if (!factory) return E_POINTER;
-    if (!category) return E_INVALIDARG;
+    if (!factory || !tt_mem_readable(factory, sizeof(void *))) return E_POINTER;
+    if (!category || !tt_mem_readable(category, sizeof(*category))) return E_INVALIDARG;
     return register_local(factory, GUID{}, *category, name, flags, nin, in, nout, out);
 }
 /* activation creates the CLSID through COM (a class the program registered, or a builtin) */
 static WINAPI HRESULT tt_MFTRegisterLocalByCLSID(const GUID *clsid, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,
                                                  const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
-    if (!clsid || !category) return E_INVALIDARG;
+    if (!clsid || !category || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(category, sizeof(*category)))
+        return E_INVALIDARG;
     return register_local(nullptr, *clsid, *category, name, flags, nin, in, nout, out);
 }
 /* NULL unregisters every local MFT, by factory and by CLSID */

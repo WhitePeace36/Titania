@@ -154,6 +154,7 @@ static GpStatus new_path_gradient(const GpPath &p, ARGB center, INT wrap, GpBrus
     for (const GpPointF &q : p.pts) { sx += q.X; sy += q.Y; }
     b->center = GpPointF{ (REAL)(sx / p.pts.size()), (REAL)(sy / p.pts.size()) };
     path_bounds(p, nullptr, &b->rect);
+    gp_obj_reg(b, GP_KIND_BRUSH);
     *out = b;
     return Ok;
 }
@@ -311,7 +312,17 @@ static WINAPI GpStatus tt_GdipGetPenCompoundArray(GpPen *p, REAL *a, INT n)
 }
 /* PenType: the brush types (SolidColor 0 .. LinearGradient 4) */
 static WINAPI GpStatus tt_GdipGetPenFillType(GpPen *p, INT *t) { if (!p || !t) return InvalidParameter; *t = p->brush.type; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out) { if (!out) return InvalidParameter; *out = nullptr; if (!p) return InvalidParameter; *out = new (std::nothrow) GpBrush(p->brush); return *out ? Ok : OutOfMemory; }
+static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out)
+{
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!p) return InvalidParameter;
+    GpBrush *b = new (std::nothrow) GpBrush(p->brush);
+    if (!b) return OutOfMemory;
+    gp_obj_reg(b, GP_KIND_BRUSH);
+    *out = b;
+    return Ok;
+}
 
 /* ================================================================== matrices and coordinate spaces */
 static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt, GpMatrix **out)
@@ -325,6 +336,7 @@ static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt
     m->m[2] = (pt[2].X - pt[0].X) / r->Height; m->m[3] = (pt[2].Y - pt[0].Y) / r->Height;
     m->m[4] = pt[0].X - r->X * m->m[0] - r->Y * m->m[2];
     m->m[5] = pt[0].Y - r->X * m->m[1] - r->Y * m->m[3];
+    gp_obj_reg(m, GP_KIND_MATRIX);
     *out = m;
     return Ok;
 }

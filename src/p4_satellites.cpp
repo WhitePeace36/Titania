@@ -4978,19 +4978,20 @@ static WINAPI void tt_cdtTerm(void) { g_cards_inited = false; }
 /* ==================================================================
  * EXPORTED FUNCTIONS: 10. CRYPTEXT (4 exports + COM plumbing)
  * ================================================================== */
-static WINAPI HRESULT tt_CryptExtAddPFXW(LPCWSTR pszFile)
+static WINAPI HRESULT tt_CryptExtAddPFXW(HWND hwnd, HINSTANCE hinst, LPCWSTR pszFile, int nCmdShow)
 {
+    (void)hwnd; (void)hinst; (void)nCmdShow;
     if (!pszFile) return E_INVALIDARG;
     size_t len = 0;
     if (!tt_safe_wcsnlen(pszFile, 32768, &len) || len == 0) return E_INVALIDARG;
     return S_OK;
 }
 
-static WINAPI HRESULT tt_CryptExtAddPFX(LPCSTR pszFile)
+static WINAPI HRESULT tt_CryptExtAddPFX(HWND hwnd, HINSTANCE hinst, LPCSTR pszFile, int nCmdShow)
 {
     if (!pszFile) return E_INVALIDARG;
     auto w = a2w(pszFile);
-    return tt_CryptExtAddPFXW((LPCWSTR)w.c_str());
+    return tt_CryptExtAddPFXW(hwnd, hinst, (LPCWSTR)w.c_str(), nCmdShow);
 }
 
 static WINAPI void tt_CryptExtOpenCERW(HWND hwnd, HINSTANCE hinst, LPCWSTR pszFile, int nCmdShow)
@@ -5271,11 +5272,11 @@ MSCAT_FWD2(BOOL,   CryptCATAdminReleaseContext,         HANDLE, DWORD)
 MSCAT_FWD1(BOOL,   CryptCATCDFClose,                    void *)
 MSCAT_FWD5(void *, CryptCATCDFEnumAttributesWithCDFTag, void *, LPWSTR, void *, void *, void *)
 MSCAT_FWD3(void *, CryptCATCDFEnumCatAttributes,        void *, void *, void *)
-static WINAPI LPWSTR tt_mscat_CryptCATCDFEnumMembersByCDFTag(void *a1, LPWSTR a2, void *a3, void **a4, BOOL a5)
+static WINAPI LPWSTR tt_mscat_CryptCATCDFEnumMembersByCDFTag(void *a1, LPWSTR a2, void *a3, void **a4)
 {
     typedef LPWSTR (WINAPI *fn_t)(void *, LPWSTR, void *, void **, BOOL, void *);
     auto f = sat_api<fn_t>("wintrust", "CryptCATCDFEnumMembersByCDFTagEx");
-    return f ? f(a1, a2, a3, a4, a5, nullptr) : nullptr;
+    return f ? f(a1, a2, a3, a4, FALSE, nullptr) : nullptr;
 }
 MSCAT_FWD6(LPWSTR, CryptCATCDFEnumMembersByCDFTagEx,    void *, LPWSTR, void *, void **, BOOL, void *)
 MSCAT_FWD2(void *, CryptCATCDFOpen,                     LPWSTR, void *)

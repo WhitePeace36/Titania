@@ -598,7 +598,7 @@ static void test_wsock32(void)
     /* inet_network, getnetbyname, s_perror */
     typedef ULONG (WINAPI *pInetNet)(const char *);
     typedef void *(WINAPI *pGetNet)(const char *);
-    typedef void (WINAPI *pSPerror)(const char *);
+    typedef void (WINAPI *pSPerror)(const char *, int);
     pInetNet fnInetNet = (pInetNet)GetProcAddress(ws, "inet_network");
     pGetNet fnGetNet = (pGetNet)GetProcAddress(ws, "getnetbyname");
     pSPerror fnSPerror = (pSPerror)GetProcAddress(ws, "s_perror");
@@ -606,7 +606,7 @@ static void test_wsock32(void)
     CHECK(fnInetNet(NULL) == 0xFFFFFFFFu, "inet_network NULL");
     CHECK(fnGetNet("loopback") == NULL && WSAGetLastError() == WSANO_DATA, "getnetbyname WSANO_DATA");
     CHECK(fnGetNet(NULL) == NULL && WSAGetLastError() == WSAEFAULT, "getnetbyname NULL");
-    fnSPerror("wsock32_475_ok");
+    fnSPerror("wsock32_475_ok", 0);
 
     /* EnumProtocolsA/W size query + full query */
     typedef int (WINAPI *pEnumProto)(int *, void *, DWORD *);
@@ -720,7 +720,7 @@ static void test_wsock32(void)
             CHECK(fnGTBNW(uw256, &gTmp) == SOCKET_ERROR, "GetTypeByNameW unterminated guard page (C3)");
             char *u1024 = (char *)(gp + 4096 - 1024);
             memset(u1024, 'z', 1024);
-            fnSPerror(u1024); /* C3: must not crash */
+            fnSPerror(u1024, 0); /* C3: must not crash */
 
             /* H2: bad protos pointer in EnumProtocolsA & GetAddressByNameA */
             DWORD dlen = 64;

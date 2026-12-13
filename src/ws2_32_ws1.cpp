@@ -240,13 +240,14 @@ static WINAPI void *tt_getnetbyname(const char *name)
     set_wsa(WSANO_DATA);
     return nullptr;   /* Windows has no networks database */
 }
-static WINAPI void tt_s_perror(const char *msg)   /* one argument (Wine's spec): with two it popped 8 bytes on i386 */
+static WINAPI void tt_s_perror(const char *msg, int iError)   /* Windows wsock32!s_perror@8 takes (LPCSTR, int) */
 {
+    int err = iError ? iError : wsa_error;
     size_t len = 0;
     if (msg && tt_safe_strnlen(msg, 1, 1024, &len)) {
-        fprintf(stderr, "%.*s: Winsock error %d\n", (int)len, msg, wsa_error);
+        fprintf(stderr, "%.*s: Winsock error %d\n", (int)len, msg, err);
     } else {
-        fprintf(stderr, ": Winsock error %d\n", wsa_error);
+        fprintf(stderr, ": Winsock error %d\n", err);
     }
 }
 static WINAPI SOCKET tt_rresvport(int *port)

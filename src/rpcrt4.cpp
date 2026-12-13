@@ -46,7 +46,7 @@ const GUID nil = {};
 /* version 4 (random) UUIDs, as Windows has produced since Windows 2000 */
 static WINAPI LONG tt_UuidCreate(GUID *u)
 {
-    if (!u) return 87;
+    if (!u || !tt_mem_writable(u, sizeof *u)) return 87;
     random_bytes(u, sizeof *u);
     u->d3 = (WORD)((u->d3 & 0x0FFF) | 0x4000);
     u->d4[0] = (uint8_t)((u->d4[0] & 0x3F) | 0x80);
@@ -56,7 +56,7 @@ static WINAPI LONG tt_UuidCreate(GUID *u)
  * Windows' answer for that case applies: RPC_S_UUID_LOCAL_ONLY */
 static WINAPI LONG tt_UuidCreateSequential(GUID *u)
 {
-    if (!u) return 87;
+    if (!u || !tt_mem_writable(u, sizeof *u)) return 87;
     static uint8_t node[6]; static uint16_t clock_seq; static uint64_t last;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     tt::ScopedLock l(lock);
@@ -92,7 +92,7 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
     memcpy(u->d4 + 2, node, 6);
     return status;
 }
-static WINAPI LONG tt_UuidCreateNil(GUID *u) { if (u) *u = nil; return RPC_S_OK; }
+static WINAPI LONG tt_UuidCreateNil(GUID *u) { if (u && tt_mem_writable(u, sizeof *u)) *u = nil; return RPC_S_OK; }
 static WINAPI int tt_UuidIsNil(const GUID *u, LONG *st) { if (st) *st = RPC_S_OK; return !u || !memcmp(u, &nil, sizeof nil); }
 /* UuidCompare orders by fields, as Windows does (Data1, Data2, Data3, then Data4 bytes) */
 static WINAPI int tt_UuidCompare(const GUID *a, const GUID *b, LONG *st)

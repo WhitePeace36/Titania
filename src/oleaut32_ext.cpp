@@ -2702,10 +2702,11 @@ static WINAPI HANDLE tt_OleIconToCursor(HANDLE hinstExe, HANDLE hIcon)
 
 static WINAPI HRESULT tt_OleCreatePropertyFrameIndirect(OCPFIPARAMS_ *lpParams)
 {
-    if (!lpParams) return E_POINTER;
+    if (!lpParams || !tt_mem_readable(lpParams, sizeof(OCPFIPARAMS_))) return E_POINTER;
     if (lpParams->cbStructSize != sizeof(OCPFIPARAMS_)) return E_INVALIDARG;
-    if (lpParams->cObjects && !lpParams->lplpUnk) return E_POINTER;
-    if (lpParams->cPages && !lpParams->lpPages) return E_POINTER;
+    if (lpParams->cObjects > 65536 || lpParams->cPages > 1024) return E_INVALIDARG;
+    if (lpParams->cObjects && (!lpParams->lplpUnk || !tt_mem_readable(lpParams->lplpUnk, (size_t)lpParams->cObjects * sizeof(IUnknown *)))) return E_POINTER;
+    if (lpParams->cPages && (!lpParams->lpPages || !tt_mem_readable(lpParams->lpPages, (size_t)lpParams->cPages * sizeof(GUID)))) return E_POINTER;
     /* Instantiate and release requested property pages if registered, without blocking on modal UI in headless mode */
     auto cci = ext_api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
     if (cci && lpParams->cPages && lpParams->lpPages) {

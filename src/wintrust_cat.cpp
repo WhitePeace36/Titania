@@ -1804,9 +1804,13 @@ static WINAPI BOOL tt_WTHelperCertIsSelfSigned(DWORD dwEncoding, CERT_INFO *pCer
     return TRUE;
 }
 
-static WINAPI BOOL tt_TrustIsCertificateSelfSigned(const CERT_CONTEXT *c)
+static WINAPI BOOL tt_TrustIsCertificateSelfSigned(const CERT_CONTEXT *c, DWORD dwEncoding, DWORD dwFlags)
 {
-    if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo) return FALSE;
+    (void)dwEncoding; (void)dwFlags;
+    if (!c || !tt_mem_readable(c, sizeof *c) || !c->pCertInfo) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (!tt_WTHelperCertIsSelfSigned(c->dwCertEncodingType, c->pCertInfo)) return FALSE;
     if (c->pbCertEncoded && c->cbCertEncoded) {
         DWORD verr = 0;

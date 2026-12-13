@@ -88,6 +88,8 @@ static void *native(const char *dll, const char *fn)
 /* the device (ID3D10Device or, for the *1 variants, ID3D10Device1) and optionally a swap chain */
 static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, UINT sdk, void *sc_desc, tt::IUnknown **sc, bool v1, void **out)
 {
+    if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (sc && !tt_mem_writable(sc, sizeof(*sc))) return E_INVALIDARG;
     if (out) *out = nullptr;
     if (sc) *sc = nullptr;
     if (sdk != (v1 ? 0x20u /* D3D10_1_SDK_VERSION */ : 29u /* D3D10_SDK_VERSION */)) return E_INVALIDARG;

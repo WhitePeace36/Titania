@@ -934,6 +934,7 @@ static WINAPI void tt_NdrFullPointerXlatFree(void *tables)
 }
 static WINAPI int tt_NdrFullPointerQueryPointer(void *tables, void *ptr, unsigned char query_type, ULONG *ref_id)
 {
+    if (ref_id && !tt_mem_writable(ref_id, sizeof(*ref_id))) return 1;
     tt::ScopedLock l(g_ndr_handles_lock);
     FullPtrXlatImpl *t = fpxlat_locked(tables);
     if (!t || !ptr) { if (ref_id) *ref_id = 0; return 1; }
@@ -955,6 +956,7 @@ static WINAPI int tt_NdrFullPointerQueryPointer(void *tables, void *ptr, unsigne
 }
 static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsigned char query_type, void **pp)
 {
+    if (pp && !tt_mem_writable(pp, sizeof(*pp))) return 1;
     tt::ScopedLock l(g_ndr_handles_lock);
     FullPtrXlatImpl *t = fpxlat_locked(tables);
     if (!t || !ref_id) { if (pp) *pp = nullptr; return 1; }
@@ -1042,7 +1044,7 @@ static WINAPI void tt_NDRCContextUnmarshall(void **cctx, void *binding, void *bu
 static WINAPI void tt_NDRSContextMarshall2(void *binding, NDR_SCONTEXT_ *sctx, void *buff, void (WINAPI *rundown)(void *), void *guard, ULONG flags)
 {
     (void)binding; (void)guard; (void)flags;
-    if (!buff) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    if (!buff || !tt_mem_writable(buff, 20)) { raise_rpc(RPC_S_INVALID_ARG); return; }
     if (!sctx) { memset(buff, 0, 20); return; }
     tt_rpc_sctx_marshal(sctx, (uint8_t *)buff, rundown);
 }
@@ -1057,6 +1059,7 @@ static WINAPI void tt_NDRSContextMarshall(NDR_SCONTEXT_ *sctx, void *buff, void 
 static WINAPI NDR_SCONTEXT_ *tt_NDRSContextUnmarshall2(void *binding, void *buff, ULONG data_rep, void *guard, ULONG flags)
 {
     (void)binding; (void)data_rep; (void)guard; (void)flags;
+    if (buff && !tt_mem_readable(buff, 20)) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
     uint8_t zero[20] = {};
     DWORD st = 0;
     NDR_SCONTEXT_ *s = tt_rpc_sctx_unmarshal(buff ? (const uint8_t *)buff : zero, buff != nullptr, &st);

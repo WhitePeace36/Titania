@@ -479,7 +479,9 @@ static WINAPI LONG tt_RpcErrorEndEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
 }
 static WINAPI LONG tt_RpcErrorSaveErrorInfo(RPC_ERROR_ENUM_HANDLE_ *h, void **blob, SIZE_T *blob_size)
 {
-    if (!h || !blob || !blob_size) return RPC_S_INVALID_ARG;
+    if (!h || !blob || !blob_size || !tt_mem_readable(h, sizeof *h) ||
+        !tt_mem_writable(blob, sizeof *blob) || !tt_mem_writable(blob_size, sizeof *blob_size))
+        return RPC_S_INVALID_ARG;
     *blob = nullptr; *blob_size = 0;
     std::vector<uint8_t> buf;
     auto push_u32 = [&](uint32_t v) { const uint8_t *p = (const uint8_t *)&v; buf.insert(buf.end(), p, p + 4); };
@@ -731,8 +733,11 @@ static WINAPI LONG tt_RpcServerInqDefaultPrincNameW(ULONG authn_svc, WCHAR **pri
 static WINAPI LONG tt_RpcServerRegisterAuthInfoA(const char *princ, ULONG authn_svc, void *get_key_fn, void *arg)
 {
     if (authn_svc != 9 && authn_svc != 10 && authn_svc != 14 && authn_svc != 16) return RPC_S_UNKNOWN_AUTHN_SERVICE;   /* those and Schannel */
+    size_t plen = 0;
+    if (princ && !tt_safe_cstrnlen(princ, 4096, &plen)) return RPC_S_INVALID_ARG;
+    std::string ps = princ ? std::string(princ, plen) : std::string();
     tt::ScopedLock l(g_rpc_ext_lock);
-    g_server_auth[authn_svc] = { princ ? std::string(princ) : std::string(), get_key_fn, arg };
+    g_server_auth[authn_svc] = { std::move(ps), get_key_fn, arg };
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcServerRegisterAuthInfoW(const WCHAR *princ, ULONG authn_svc, void *get_key_fn, void *arg)

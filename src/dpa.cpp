@@ -89,13 +89,16 @@ struct dpa_IStream { const dpa_IStreamVtbl *lpVtbl; };
 
 bool dpa_reserve(DPA *d, int n)
 {
-    if (n < 0) return false;
+    if (!d || !tt_mem_writable(d, sizeof(*d)) || n < 0 || n > (1 << 24)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
     if (n <= d->max) return true;
-    int grow = d->grow > 0 ? d->grow : 8;
+    int grow = (d->grow > 0 && d->grow <= (1 << 20)) ? d->grow : 8;
     int rem = 0, nmax = 0;
     size_t bytes = 0;
     if (!tt::checked_add(n, grow - 1, &rem)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-    if (!tt::checked_mul(rem / grow, grow, &nmax) || nmax < n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (!tt::checked_mul(rem / grow, grow, &nmax) || nmax < n || nmax > (1 << 24)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     if (!tt::checked_mul((size_t)nmax, sizeof(void *), &bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     void **p = (void **)heap_realloc(d->heap, d->ptrs, bytes);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
@@ -123,7 +126,7 @@ static WINAPI DPA *tt_DPA_Create(int grow) { return tt_DPA_CreateEx(grow, nullpt
 static WINAPI BOOL tt_DPA_Destroy(DPA *d) { if (!d) return TRUE; HANDLE h = d->heap; heap_free(h, d->ptrs); heap_free(h, d); return TRUE; }
 static WINAPI BOOL tt_DPA_Grow(DPA *d, int grow)
 {
-    if (!d) return FALSE;
+    if (!d || !tt_mem_writable(d, sizeof(*d)) || grow < 0) return FALSE;
     if (grow > d->max) {
         if (!dpa_reserve(d, grow)) return FALSE;
         if (d->grow < 256) {
@@ -142,7 +145,8 @@ static WINAPI int tt_DPA_GetPtrIndex(DPA *d, const void *p)
 }
 static WINAPI BOOL tt_DPA_SetPtr(DPA *d, int i, void *p)
 {
-    if (!d || i < 0 || i == INT_MAX) return FALSE;
+    if (!d || !tt_mem_writable(d, sizeof(*d)) || i < 0 || i == INT_MAX || i >= (1 << 24)) return FALSE;
+    if (d->count < 0 || d->max < 0) return FALSE;
     if (i >= d->count) {   /* grows the array, the gap is zeroed */
         if (!dpa_reserve(d, i + 1)) return FALSE;
         for (int k = d->count; k < i; k++) d->ptrs[k] = nullptr;

@@ -965,6 +965,8 @@ static WINAPI MMRESULT tt_waveInGetDevCapsW(UINT_PTR id, WAVEINCAPSW_ *caps, UIN
 {
     { WaveInUse u((HANDLE)id); if (wave_in *w = u.get()) id = w->dev; }
     if (!caps) return MMSYSERR_INVALPARAM;
+    UINT copy_n = size < sizeof(WAVEINCAPSW_) ? size : (UINT)sizeof(WAVEINCAPSW_);
+    if (copy_n && !tt_mem_writable(caps, copy_n)) return MMSYSERR_INVALPARAM;
     UINT n = num_devs(eCapture_);
     if ((UINT)id == WAVE_MAPPER ? !n : (UINT)id >= n) return MMSYSERR_BADDEVICEID;
     WAVEINCAPSW_ c = {};
@@ -974,20 +976,23 @@ static WINAPI MMRESULT tt_waveInGetDevCapsW(UINT_PTR id, WAVEINCAPSW_ *caps, UIN
     else dev_name(eCapture_, (UINT)id, c.szPname);
     c.dwFormats = 0x000FFFFF;                                                          /* WAVE_FORMAT_1M08 ... WAVE_FORMAT_96S16 */
     c.wChannels = 2;
-    memcpy(caps, &c, size < sizeof c ? size : sizeof c);
+    if (copy_n) memcpy(caps, &c, copy_n);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *caps, UINT size)
 {
+    if (!caps) return MMSYSERR_INVALPARAM;
+    UINT copy_n = size < sizeof(WAVEINCAPSA_) ? size : (UINT)sizeof(WAVEINCAPSA_);
+    if (copy_n && !tt_mem_writable(caps, copy_n)) return MMSYSERR_INVALPARAM;
     WAVEINCAPSW_ w;
-    MMRESULT r = tt_waveInGetDevCapsW(id, caps ? &w : nullptr, sizeof w);
+    MMRESULT r = tt_waveInGetDevCapsW(id, &w, sizeof w);
     if (r) return r;
     WAVEINCAPSA_ a = {};
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
     tt_utf16_to_acp(w.szPname, -1, a.szPname, 32);
     a.szPname[31] = 0;
     a.dwFormats = w.dwFormats; a.wChannels = w.wChannels;
-    memcpy(caps, &a, size < sizeof a ? size : sizeof a);
+    if (copy_n) memcpy(caps, &a, copy_n);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)

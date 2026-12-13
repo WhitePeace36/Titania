@@ -1317,7 +1317,7 @@ static void test_combase(HMODULE cb)
         typedef HRESULT (WINAPI *ireg_t)(const void *, const void *, const void *, const FILETIME *, DWORD, DWORD *, void **);
         typedef HRESULT (WINAPI *irev_t)(DWORD, void **, void **, void **);
         typedef HRESULT (WINAPI *irun_t)(const void *);
-        typedef HRESULT (WINAPI *iget_t)(const void *, void **, DWORD *);
+        typedef HRESULT (WINAPI *iget_t)(const void *, void **, DWORD *, DWORD, DWORD);
         typedef HRESULT (WINAPI *inote_t)(DWORD, const FILETIME *);
         typedef HRESULT (WINAPI *itime_t)(const void *, FILETIME *);
         typedef HRESULT (WINAPI *ienum_t)(void **);
@@ -1342,7 +1342,7 @@ static void test_combase(HMODULE cb)
             CHECK(pReg(&key2, &obj, &mk2, &ft1, 0, &cookie2, &ctx2) == S_OK && cookie2 != 0, "InternalIrotRegister 2 failed");
             CHECK(pRun(&key) == S_OK, "IrotIsRunning expected S_OK after register");
             IFD *got_obj = NULL; DWORD got_ck = 0;
-            CHECK(pGet(&key, (void **)&got_obj, &got_ck) == S_OK && got_obj && got_obj->ulCntData == 6 && memcmp(got_obj->abData, "objdat", 6) == 0,
+            CHECK(pGet(&key, (void **)&got_obj, &got_ck, 0, 0) == S_OK && got_obj && got_obj->ulCntData == 6 && memcmp(got_obj->abData, "objdat", 6) == 0,
                   "InternalIrotGetObject mismatch");
             if (got_obj) CoTaskMemFree(got_obj);
             CHECK(pNote(cookie, &ft2) == S_OK, "InternalIrotNoteChangeTime failed");

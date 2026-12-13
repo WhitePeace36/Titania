@@ -1003,8 +1003,30 @@ static BOOL add_headers(void *r, const std::string &text, DWORD mod)
     if (!tt_http_add_headers(h->headers, text, mod)) { tt_set_last_error(mod & 0x10000000 ? ERROR_HTTP_HEADER_ALREADY_EXISTS : ERR(153)); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_HttpAddRequestHeadersW(HANDLE r, const WCHAR *hd, DWORD n, DWORD mod) { return add_headers(r, u8(hd, n == (DWORD)-1 ? -1 : (int)n), mod); }
-static WINAPI BOOL tt_HttpAddRequestHeadersA(HANDLE r, const char *hd, DWORD n, DWORD mod) { return add_headers(r, araw(hd, n == (DWORD)-1 ? -1 : (int)n), mod); }
+static WINAPI BOOL tt_HttpAddRequestHeadersW(HANDLE r, const WCHAR *hd, DWORD n, DWORD mod)
+{
+    if (!get(r, K_REQUEST)) return FALSE;
+    if (hd && n != (DWORD)-1 && (n > (16u << 20) || !tt_mem_readable(hd, (size_t)n * sizeof(WCHAR)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t slen = 0;
+    if (hd && n == (DWORD)-1 && !tt_safe_cwcsnlen(hd, 16u << 20, &slen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return add_headers(r, u8(hd, n == (DWORD)-1 ? -1 : (int)n), mod);
+}
+static WINAPI BOOL tt_HttpAddRequestHeadersA(HANDLE r, const char *hd, DWORD n, DWORD mod)
+{
+    if (!get(r, K_REQUEST)) return FALSE;
+    if (hd && n != (DWORD)-1 && (n > (16u << 20) || !tt_mem_readable(hd, n))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t slen = 0;
+    if (hd && n == (DWORD)-1 && !tt_safe_cstrnlen(hd, 16u << 20, &slen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return add_headers(r, araw(hd, n == (DWORD)-1 ? -1 : (int)n), mod);
+}
 
 static BOOL send_request(void *r, const std::string &hdrs, const void *opt, DWORD optlen)
 {
@@ -1014,8 +1036,36 @@ static BOOL send_request(void *r, const std::string &hdrs, const void *opt, DWOR
     inet *hp = h.get();
     return run(hp, [hp] { return finish_send(hp); });
 }
-static WINAPI BOOL tt_HttpSendRequestW(HANDLE r, const WCHAR *hd, DWORD n, void *opt, DWORD optlen) { return send_request(r, u8(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen); }
-static WINAPI BOOL tt_HttpSendRequestA(HANDLE r, const char *hd, DWORD n, void *opt, DWORD optlen) { return send_request(r, araw(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen); }
+static WINAPI BOOL tt_HttpSendRequestW(HANDLE r, const WCHAR *hd, DWORD n, void *opt, DWORD optlen)
+{
+    if (!get(r, K_REQUEST)) return FALSE;
+    if (hd && n != (DWORD)-1 && (n > (16u << 20) || !tt_mem_readable(hd, (size_t)n * sizeof(WCHAR)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t slen = 0;
+    if (hd && n == (DWORD)-1 && !tt_safe_cwcsnlen(hd, 16u << 20, &slen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (opt && optlen && (optlen > (256u << 20) || !tt_mem_readable(opt, optlen))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return send_request(r, u8(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen);
+}
+static WINAPI BOOL tt_HttpSendRequestA(HANDLE r, const char *hd, DWORD n, void *opt, DWORD optlen)
+{
+    if (!get(r, K_REQUEST)) return FALSE;
+    if (hd && n != (DWORD)-1 && (n > (16u << 20) || !tt_mem_readable(hd, n))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t slen = 0;
+    if (hd && n == (DWORD)-1 && !tt_safe_cstrnlen(hd, 16u << 20, &slen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (opt && optlen && (optlen > (256u << 20) || !tt_mem_readable(opt, optlen))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return send_request(r, araw(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen);
+}
 
 /* HttpSendRequestEx / InternetWriteFile / HttpEndRequest: a body written in pieces */
 template <class C> struct inet_buffers { DWORD dwStructSize; inet_buffers *Next; const C *lpcszHeader; DWORD dwHeadersLength, dwHeadersTotal; void *lpvBuffer; DWORD dwBufferLength, dwBufferTotal, dwOffsetLow, dwOffsetHigh; };
@@ -4888,6 +4938,11 @@ static WINAPI BOOL tt_CommitUrlCacheEntryW(const WCHAR *url, const WCHAR *local_
 {
     std::string h;
     if (hdrs) {
+        if (hdr_chars > (16u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t slen = 0;
+        if (hdr_chars ? !tt_mem_readable(hdrs, (size_t)hdr_chars * sizeof(WCHAR)) : !tt_safe_cwcsnlen(hdrs, 16u << 20, &slen)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
         h = hdr_chars ? u8(hdrs, (int)hdr_chars) : u8(hdrs);
         while (!h.empty() && h.back() == '\0') h.pop_back();
     }
@@ -4900,6 +4955,11 @@ static WINAPI BOOL tt_CommitUrlCacheEntryA(const char *url, const char *local_fi
 {
     std::string h;
     if (hdrs) {
+        if (hdr_bytes > (16u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t slen = 0;
+        if (hdr_bytes ? !tt_mem_readable(hdrs, hdr_bytes) : !tt_safe_cstrnlen((const char *)hdrs, 16u << 20, &slen)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
         h = hdr_bytes ? a8((const char *)hdrs, (int)hdr_bytes) : a8((const char *)hdrs);
         while (!h.empty() && h.back() == '\0') h.pop_back();
     }

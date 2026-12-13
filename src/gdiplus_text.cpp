@@ -230,13 +230,22 @@ GpFontFamily *gp_collection_family(const GpFontCollection *cc, const WCHAR *name
     f->owner = c;
     f->refs = 1;
     c->objs.push_back(f);
+    gp_obj_reg(f, GP_KIND_FAMILY);
     return f;
 }
-void gp_family_addref(GpFontFamily *f) { tt::ScopedLock lk(family_mu); f->refs++; }
+void gp_family_addref(GpFontFamily *f)
+{
+    if (!f) return;
+    tt::ScopedLock lk(family_mu);
+    if (!gp_obj_valid(f, GP_KIND_FAMILY)) return;
+    f->refs++;
+}
 void gp_family_release(GpFontFamily *f)
 {
+    if (!f) return;
     tt::ScopedLock lk(family_mu);
-    if (f->refs > 0 && !--f->refs && !f->owner) delete f;   /* an extra delete of a listed family changes nothing */
+    if (!gp_obj_valid(f, GP_KIND_FAMILY)) return;
+    if (f->refs > 0 && !--f->refs && !f->owner) { gp_obj_unreg(f, GP_KIND_FAMILY); delete f; }   /* an extra delete of a listed family changes nothing */
 }
 
 static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
@@ -268,7 +277,7 @@ static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
             auto &live = live_private();
             live.erase(std::remove(live.begin(), live.end(), *c), live.end());
             for (GpFontFamily *f : (*c)->objs) {   /* families still handed out outlive their collection */
-                if (!f->refs) delete f;
+                if (!f->refs) { gp_obj_unreg(f, GP_KIND_FAMILY); delete f; }
                 else { f->owner = nullptr; f->coll = nullptr; }
             }
         }

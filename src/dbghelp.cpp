@@ -4127,12 +4127,26 @@ static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n
 }
 static WINAPI DWORD tt_UnDecorateSymbolNameW(const WCHAR *name, WCHAR *out, DWORD n, DWORD flags)
 {
-    if (!name || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t nlen = 0;
+    if (!name || !out || !n || !tt_safe_cwcsnlen(name, 65536, &nlen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return 0;
+    }
+    DWORD cap = n > 65536u ? 65536u : n;
     tt::U8 u(name);
-    std::vector<char> b(n * 3 + 1);
+    std::vector<char> b((size_t)cap * 3 + 1);
     DWORD r = tt_UnDecorateSymbolName(u.c_str(), b.data(), (DWORD)b.size(), flags);
     if (!r) return 0;
-    tt_utf8_to_utf16(b.data(), -1, out, (int)n);
+    int need = tt_utf8_to_utf16(b.data(), -1, nullptr, 0);
+    if (need <= 0) return 0;
+    DWORD wcount = (DWORD)need < cap ? (DWORD)need : cap;
+    if (!tt_mem_writable(out, (size_t)wcount * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return 0;
+    }
+    int wrote = tt_utf8_to_utf16(b.data(), -1, out, (int)cap);
+    if (wrote <= 0) { out[0] = 0; return 0; }
+    if ((DWORD)wrote >= cap) out[cap - 1] = 0;
     return (DWORD)tt_wcslen(out);
 }
 

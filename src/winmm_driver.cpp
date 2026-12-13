@@ -220,12 +220,14 @@ static WINAPI DWORD task_main(void *p)
     /* the message queue exists before mmTaskCreate returns: a signal sent right after is not lost */
     api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT, UINT)>("user32", "PeekMessageW")(msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
     K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(s.ready);
-    s.cb(s.inst);
+    DWORD code = 0;
+    tt_seh_guard([](void *arg) { TaskStart *ts = (TaskStart *)arg; ts->cb(ts->inst); }, &s, nullptr, nullptr, &code);
     return 0;
 }
 static WINAPI UINT tt_mmTaskCreate(void (CDECL *cb)(DWORD_PTR), HANDLE *out, DWORD_PTR inst)
 {
-    if (!cb) return TASKERR_OUTOFMEMORY;
+    if (!cb || !tt_mem_readable((const void *)cb, 1)) return TASKERR_OUTOFMEMORY;
+    if (out && !tt_mem_writable(out, sizeof(*out))) return TASKERR_OUTOFMEMORY;
     TaskStart s{ cb, inst, K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr) };
     if (!s.ready) return TASKERR_OUTOFMEMORY;
     auto close = K32(BOOL (WINAPI *)(HANDLE), "CloseHandle");

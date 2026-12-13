@@ -5,6 +5,7 @@
  */
 #include "shlwapi_int.h"
 #include <new>
+#include <unordered_set>
 
 using namespace shl;
 using tt::IUnknown;
@@ -29,6 +30,8 @@ HANDLE map_handle(HANDLE h, DWORD from, DWORD to, DWORD access, DWORD options)
 }
 /* shared blocks start with their size */
 struct SharedHeader { DWORD size; DWORD pad; };
+pthread_mutex_t g_sh_views_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> g_sh_locked_views;
 
 /* the thread reference (SHSetThreadRef) of each thread and the process reference (SetProcessReference) */
 __thread IUnknown *thread_ref;
@@ -75,14 +78,15 @@ DWORD WINAPI thread_main(void *p)
 /* SHAllocShared: a block of memory (optionally initialised) another process can map with SHLockShared */
 static WINAPI HANDLE tt_SHAllocShared(const void *data, DWORD size, DWORD pid)
 {
-    if (size > 0xFFFFFFFFu - sizeof(SharedHeader)) return nullptr;
+    if (size > (256u << 20)) return nullptr;
+    if (data && size && !tt_mem_readable(data, size)) return nullptr;
     HANDLE m = K32(CreateFileMappingW, HANDLE, HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *)(
         INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE_, 0, size + (DWORD)sizeof(SharedHeader), nullptr);
     if (!m) return nullptr;
     SharedHeader *h = (SharedHeader *)K32(MapViewOfFile, void *, HANDLE, DWORD, DWORD, DWORD, size_t)(m, FILE_MAP_ALL_ACCESS_, 0, 0, 0);
     if (!h) { K32(CloseHandle, BOOL, HANDLE)(m); return nullptr; }
     h->size = size;
-    if (data) memcpy(h + 1, data, size);
+    if (data && size) memcpy(h + 1, data, size);
     K32(UnmapViewOfFile, BOOL, const void *)(h);
     HANDLE r = map_handle(m, cur_pid(), pid, FILE_MAP_ALL_ACCESS_, DUPLICATE_SAME_ACCESS_);
     K32(CloseHandle, BOOL, HANDLE)(m);   /* bug: closed only through DUPLICATE_CLOSE_SOURCE, so a bad pid leaked it */
@@ -95,11 +99,23 @@ static WINAPI void *tt_SHLockShared(HANDLE m, DWORD pid)
     if (!local) return nullptr;
     SharedHeader *h = (SharedHeader *)K32(MapViewOfFile, void *, HANDLE, DWORD, DWORD, DWORD, size_t)(local, FILE_MAP_ALL_ACCESS_, 0, 0, 0);
     K32(CloseHandle, BOOL, HANDLE)(local);
-    return h ? (void *)(h + 1) : nullptr;
+    if (!h) return nullptr;
+    void *user_ptr = (void *)(h + 1);
+    pthread_mutex_lock(&g_sh_views_lock);
+    g_sh_locked_views.insert(user_ptr);
+    pthread_mutex_unlock(&g_sh_views_lock);
+    return user_ptr;
 }
 static WINAPI BOOL tt_SHUnlockShared(void *p)
 {
     if (!p) return FALSE;
+    pthread_mutex_lock(&g_sh_views_lock);
+    bool tracked = g_sh_locked_views.erase(p) > 0;
+    pthread_mutex_unlock(&g_sh_views_lock);
+    if (!tracked) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return K32(UnmapViewOfFile, BOOL, const void *)((SharedHeader *)p - 1);
 }
 static WINAPI BOOL tt_SHFreeShared(HANDLE m, DWORD pid)
