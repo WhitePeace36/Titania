@@ -77,19 +77,21 @@ static WINAPI BOOL tt_CertComparePublicKeyInfo(DWORD enc, const SPKI *a, const S
 {
     (void)enc;
     if (!a || !b) return FALSE;
-    if (!a->Algorithm.pszObjId || !b->Algorithm.pszObjId) return FALSE;
-    /* RSA keys compare by their value (Windows ignores encoding differences of the same key) */
-    if (!strcmp(a->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && !strcmp(b->Algorithm.pszObjId, "1.2.840.113549.1.1.1")) {
-        DWORD e1, e2, s1 = 0, s2 = 0;
-        BYTE *k1 = (BYTE *)decode_alloc(x509_type(19), a->PublicKey.pbData, a->PublicKey.cbData, &e1, &s1);
-        BYTE *k2 = (BYTE *)decode_alloc(x509_type(19), b->PublicKey.pbData, b->PublicKey.cbData, &e2, &s2);
-        bool eq = k1 && k2 && s1 == s2 && !memcmp(k1, k2, s1);
-        if (k1) tt_heap_free(k1);
-        if (k2) tt_heap_free(k2);
-        if (k1 || k2) return eq;
+    if (a->Algorithm.pszObjId || b->Algorithm.pszObjId) {
+        if (!a->Algorithm.pszObjId || !b->Algorithm.pszObjId) return FALSE;
+        /* RSA keys compare by their value (Windows ignores encoding differences of the same key) */
+        if (!strcmp(a->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && !strcmp(b->Algorithm.pszObjId, "1.2.840.113549.1.1.1")) {
+            DWORD e1, e2, s1 = 0, s2 = 0;
+            BYTE *k1 = (BYTE *)decode_alloc(x509_type(19), a->PublicKey.pbData, a->PublicKey.cbData, &e1, &s1);
+            BYTE *k2 = (BYTE *)decode_alloc(x509_type(19), b->PublicKey.pbData, b->PublicKey.cbData, &e2, &s2);
+            bool eq = k1 && k2 && s1 == s2 && !memcmp(k1, k2, s1);
+            if (k1) tt_heap_free(k1);
+            if (k2) tt_heap_free(k2);
+            if (k1 || k2) return eq;
+        }
     }
-    return a->PublicKey.cbData == b->PublicKey.cbData && a->PublicKey.cUnusedBits == b->PublicKey.cUnusedBits &&
-           !memcmp(a->PublicKey.pbData, b->PublicKey.pbData, a->PublicKey.cbData);
+    if (a->PublicKey.cbData != b->PublicKey.cbData || a->PublicKey.cUnusedBits != b->PublicKey.cUnusedBits) return FALSE;
+    return !a->PublicKey.cbData || (a->PublicKey.pbData && b->PublicKey.pbData && !memcmp(a->PublicKey.pbData, b->PublicKey.pbData, a->PublicKey.cbData));
 }
 static WINAPI DWORD tt_CertGetPublicKeyLength(DWORD enc, const SPKI *k)
 {
@@ -156,6 +158,7 @@ static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
 /* CertIsRDNAttrsInCertificateName: every attribute of the RDN is in the name (CERT_UNICODE_IS_RDN_ATTRS_FLAG: values are UTF-16) */
 static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, const BLOB *name, const RDN *rdn)
 {
+    if (enc && (enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     if ((enc & 0xFFFF) != 1 || !name || !rdn) return fail(E_INVALIDARG_);
     bool unicode = flags & 1, nocase = flags & 2;
     DWORD err;
@@ -190,7 +193,8 @@ static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, co
 /* ---- key usage ---- */
 static WINAPI BOOL tt_CertGetIntendedKeyUsage(DWORD enc, const CERT_INFO *ci, BYTE *usage, DWORD n)
 {
-    if ((enc & 0xFFFF) != 1 || !ci) return fail(E_INVALIDARG_);
+    if (!enc || !ci) return fail(E_INVALIDARG_);
+    if ((enc & 0xFFFF) != 1) { tt_set_last_error(0); return FALSE; }
     if (usage && n) memset(usage, 0, n);
     const EXT *e = find_ext(ci, "2.5.29.15");
     if (!e) { tt_set_last_error(0); return FALSE; }
@@ -244,7 +248,8 @@ BOOL usage_out(const std::vector<std::string> &ids, void *out, DWORD *len)
  * cUsageIdentifier 0 and CRYPT_E_NOT_FOUND as last error (valid for every usage) */
 static WINAPI BOOL tt_CertGetEnhancedKeyUsage(const CERT_CONTEXT *c, DWORD flags, void *out, DWORD *len)
 {
-    if (!c || !len) return fail(E_INVALIDARG_);
+    if (!len) return fail(ERROR_INVALID_PARAMETER);
+    if (!c) return fail(E_INVALIDARG_);
     std::vector<std::string> ext, prop;
     bool has_ext = false, has_prop = false;
     if (!(flags & 4 /* CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG */) && !eku_ext(c, ext, &has_ext)) return FALSE;
@@ -280,11 +285,16 @@ static BOOL change_eku(const CERT_CONTEXT *c, const char *oid, bool add)
     return tt_CertSetEnhancedKeyUsage(c, &u);
 }
 static WINAPI BOOL tt_CertAddEnhancedKeyUsageIdentifier(const CERT_CONTEXT *c, const char *oid) { return change_eku(c, oid, true); }
-static WINAPI BOOL tt_CertRemoveEnhancedKeyUsageIdentifier(const CERT_CONTEXT *c, const char *oid) { return change_eku(c, oid, false); }
+static WINAPI BOOL tt_CertRemoveEnhancedKeyUsageIdentifier(const CERT_CONTEXT *c, const char *oid)
+{
+    if (!c && !oid) return fail(ERROR_INVALID_PARAMETER);
+    return change_eku(c, oid, false);
+}
 /* CertGetValidUsages: the usages all the certificates allow; -1 when every usage is allowed */
 static WINAPI BOOL tt_CertGetValidUsages(DWORD n, const CERT_CONTEXT **certs, int *count, char **oids, DWORD *len)
 {
-    if (!count || !len) return fail(E_INVALIDARG_);
+    if (!count || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (n && (!certs || !tt_mem_readable(certs, n * sizeof(CERT_CONTEXT *)))) return fail(ERROR_INVALID_PARAMETER);
     bool all = true;
     std::vector<std::string> set;
     for (DWORD i = 0; i < n; i++) {
@@ -423,6 +433,7 @@ std::vector<WCHAR> get_name(const CERT_CONTEXT *c, DWORD type, DWORD flags, void
 static WINAPI DWORD tt_CertGetNameStringW(const CERT_CONTEXT *c, DWORD type, DWORD flags, void *para, WCHAR *out, DWORD cch)
 {
     bool multi = false;
+    if (!c) tt_set_last_error(E_INVALIDARG_);
     std::vector<WCHAR> s = c ? get_name(c, type, flags, para, &multi) : std::vector<WCHAR>();
     s.push_back(0);
     if (multi) s.push_back(0);   /* a multi-string ends with two NULs */
@@ -435,6 +446,7 @@ static WINAPI DWORD tt_CertGetNameStringW(const CERT_CONTEXT *c, DWORD type, DWO
 static WINAPI DWORD tt_CertGetNameStringA(const CERT_CONTEXT *c, DWORD type, DWORD flags, void *para, char *out, DWORD cch)
 {
     bool multi = false;
+    if (!c) tt_set_last_error(E_INVALIDARG_);
     std::vector<WCHAR> w = c ? get_name(c, type, flags, para, &multi) : std::vector<WCHAR>();
     std::string a;
     size_t st = 0;
@@ -521,6 +533,8 @@ bool verify_signed_blob(const BYTE *d, size_t n, const SPKI *issuer_key, DWORD *
 static WINAPI BOOL tt_CryptVerifyCertificateSignatureEx(ULONG_PTR prov, DWORD enc, DWORD stype, void *subject, DWORD itype, void *issuer, DWORD flags, void *extra)
 {
     (void)prov; (void)flags; (void)extra;
+    if (stype < 1 || stype > 3 || itype < 1 || itype > 4) return fail(E_INVALIDARG_);
+    if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     const BYTE *d = nullptr; DWORD n = 0;
     switch (stype) {
     case 1: { const BLOB *b = (const BLOB *)subject; if (!b) return fail(E_INVALIDARG_); d = b->pbData; n = b->cbData; break; }   /* SUBJECT_BLOB */
@@ -528,7 +542,6 @@ static WINAPI BOOL tt_CryptVerifyCertificateSignatureEx(ULONG_PTR prov, DWORD en
     case 3: { const CRL_CONTEXT *c = (const CRL_CONTEXT *)subject; if (!c) return fail(E_INVALIDARG_); d = c->pbCrlEncoded; n = c->cbCrlEncoded; break; }
     default: return fail(E_INVALIDARG_);
     }
-    if ((enc & 0xFFFF) != 1 && enc) return fail(E_INVALIDARG_);
     const SPKI *key = nullptr;
     switch (itype) {
     case 1: key = (const SPKI *)issuer; break;                                            /* ISSUER_PUBKEY */
@@ -558,13 +571,19 @@ static BOOL hash_out(const EVP_MD *md, const BYTE *d, size_t n, BYTE *out, DWORD
 }
 static WINAPI BOOL tt_CryptHashCertificate(ULONG_PTR prov, DWORD algid, DWORD flags, const BYTE *d, DWORD n, BYTE *out, DWORD *len)
 {
-    (void)prov; (void)flags;
+    if (prov) {
+        DWORD sz = 0;
+        auto gp = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD)>("advapi32", "CryptGetProvParam");
+        if (!gp || !gp(prov, 4 /* PP_NAME */, nullptr, &sz, 0)) return fail(ERROR_INVALID_PARAMETER);
+    }
+    if (flags) return fail(ERROR_INVALID_PARAMETER);
     return hash_out(md_of_algid(algid ? algid : 0x8004), d, n, out, len);
 }
 static WINAPI BOOL tt_CryptHashCertificate2(const WCHAR *alg, DWORD flags, void *res, const BYTE *d, DWORD n, BYTE *out, DWORD *len)
 {
     (void)flags; (void)res;
     if (!alg) return fail(E_INVALIDARG_);
+    if (!*alg) return fail(0xC000000Du /* STATUS_INVALID_PARAMETER */);
     std::string a = w2u(alg);
     const EVP_MD *md = !strcasecmp(a.c_str(), "SHA1") ? EVP_sha1() : !strcasecmp(a.c_str(), "SHA256") ? EVP_sha256() : !strcasecmp(a.c_str(), "SHA384") ? EVP_sha384() :
                        !strcasecmp(a.c_str(), "SHA512") ? EVP_sha512() : !strcasecmp(a.c_str(), "MD5") ? EVP_md5() : nullptr;
@@ -645,7 +664,7 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx2(DWORD enc, const SPKI *spki, D
     std::vector<BYTE> blob;
     const char *alg = nullptr, *btype = nullptr;
     EVP_PKEY *k = pkey_from_spki(spki);
-    if (!k) return fail(ERROR_FILE_NOT_FOUND);
+    if (!k) return fail(0x80091002u /* CRYPT_E_UNKNOWN_ALGO */);
     if (EVP_PKEY_is_a(k, "RSA") || EVP_PKEY_is_a(k, "RSA-PSS")) {
         BIGNUM *nn = nullptr, *e = nullptr;
         EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_N, &nn); EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_E, &e);

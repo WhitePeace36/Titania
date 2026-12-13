@@ -720,7 +720,7 @@ WNDPROC tt_scrollbar_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 static WINAPI BOOL tt_InitializeFlatSB(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) return FALSE;
+    if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     DWORD st = w->style;
     {
         tt::ScopedLock l(sb_lock);
@@ -752,12 +752,24 @@ static WINAPI LONG tt_UninitializeFlatSB(HWND h)
     flat_map.erase(it);
     return 0;                                         /* S_OK */
 }
-static WINAPI int tt_FlatSB_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL r) { return tt_SetScrollInfo(h, bar, si, r); }
-static WINAPI BOOL tt_FlatSB_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si) { return tt_GetScrollInfo(h, bar, si); }
+static WINAPI int tt_FlatSB_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL r)
+{
+    if (!tt_window_get(h) || !si) return 0;
+    return tt_SetScrollInfo(h, bar, si, r);
+}
+static WINAPI BOOL tt_FlatSB_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si)
+{
+    if (!tt_window_get(h) || !si) return FALSE;
+    return tt_GetScrollInfo(h, bar, si);
+}
 static WINAPI int tt_FlatSB_SetScrollPos(HWND h, int bar, int pos, BOOL r) { return tt_SetScrollPos(h, bar, pos, r); }
 static WINAPI int tt_FlatSB_GetScrollPos(HWND h, int bar) { return tt_GetScrollPos(h, bar); }
 static WINAPI int tt_FlatSB_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL r) { return tt_SetScrollRange(h, bar, lo, hi, r); }
-static WINAPI BOOL tt_FlatSB_GetScrollRange(HWND h, int bar, int *lo, int *hi) { return tt_GetScrollRange(h, bar, lo, hi); }
+static WINAPI BOOL tt_FlatSB_GetScrollRange(HWND h, int bar, int *lo, int *hi)
+{
+    if (!lo || !hi) return FALSE;
+    return tt_GetScrollRange(h, bar, lo, hi);
+}
 static WINAPI BOOL tt_FlatSB_ShowScrollBar(HWND h, int bar, BOOL s) { return tt_ShowScrollBar(h, bar, s); }
 static WINAPI BOOL tt_FlatSB_EnableScrollBar(HWND h, int bar, UINT a) { return tt_EnableScrollBar(h, (UINT)bar, a); }
 static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)

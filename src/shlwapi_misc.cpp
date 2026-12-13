@@ -95,8 +95,12 @@ static WINAPI HANDLE tt_SHAllocShared(const void *data, DWORD size, DWORD pid)
 static WINAPI void *tt_SHLockShared(HANDLE m, DWORD pid)
 {
     if (!m) return nullptr;
+    DWORD saved = tt_get_last_error();
     HANDLE local = map_handle(m, pid, cur_pid(), FILE_MAP_ALL_ACCESS_, DUPLICATE_SAME_ACCESS_);
-    if (!local) return nullptr;
+    if (!local) {
+        if (pid != cur_pid() && tt_get_last_error() == ERROR_INVALID_PARAMETER) tt_set_last_error(saved);
+        return nullptr;
+    }
     SharedHeader *h = (SharedHeader *)K32(MapViewOfFile, void *, HANDLE, DWORD, DWORD, DWORD, size_t)(local, FILE_MAP_ALL_ACCESS_, 0, 0, 0);
     K32(CloseHandle, BOOL, HANDLE)(local);
     if (!h) return nullptr;
@@ -112,10 +116,7 @@ static WINAPI BOOL tt_SHUnlockShared(void *p)
     pthread_mutex_lock(&g_sh_views_lock);
     bool tracked = g_sh_locked_views.erase(p) > 0;
     pthread_mutex_unlock(&g_sh_views_lock);
-    if (!tracked) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    if (!tracked) return FALSE;
     return K32(UnmapViewOfFile, BOOL, const void *)((SharedHeader *)p - 1);
 }
 static WINAPI BOOL tt_SHFreeShared(HANDLE m, DWORD pid)
@@ -293,7 +294,9 @@ static WINAPI HRESULT tt_SHCreateThreadRef(LONG *count, IUnknown **out)
 static WINAPI HRESULT tt_SHGetThreadRef(IUnknown **out)
 {
     if (!out) return E_INVALIDARG;
-    return get_thread_ref(out);
+    HRESULT hr = get_thread_ref(out);
+    if (hr == E_NOINTERFACE) tt_set_last_error(0);
+    return hr;
 }
 /* SHSetThreadRef: stored without AddRef (Windows; Wine's thread.c), NULL clears it */
 static WINAPI HRESULT tt_SHSetThreadRef(IUnknown *obj)
@@ -306,6 +309,7 @@ static WINAPI HRESULT tt_SHReleaseThreadRef(void)
 {
     IUnknown *r = thread_ref;
     thread_ref = nullptr;
+    tt_set_last_error(0);
     if (r) r->Release();
     return S_OK;
 }
@@ -375,18 +379,32 @@ template <class C> static HRESULT put_accept_languages(const std::basic_string<C
 static WINAPI HRESULT tt_GetAcceptLanguagesW(WCHAR *buf, DWORD *len)
 {
     if (!len) return E_INVALIDARG;
-    if (buf && !*len) return E_INVALIDARG;
+    if (buf && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr l; bool reg;
     if (accept_languages(l, reg)) return E_FAIL;
-    return put_accept_languages(l, reg, buf, len);
+    if (buf && !*len) {
+        if (reg) return E_INVALIDARG;
+        tt_set_last_error(0x10A);
+        return (HRESULT)0x8007010A;
+    }
+    HRESULT hr = put_accept_languages(l, reg, buf, len);
+    if (hr == (HRESULT)0x8007010A) tt_set_last_error(0x10A);
+    return hr;
 }
 static WINAPI HRESULT tt_GetAcceptLanguagesA(char *buf, DWORD *len)
 {
     if (!len) return E_INVALIDARG;
-    if (buf && !*len) return E_INVALIDARG;
+    if (buf && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr l; bool reg;
     if (accept_languages(l, reg)) return E_FAIL;
-    return put_accept_languages(to_a(l.c_str()), reg, buf, len);
+    if (buf && !*len) {
+        if (reg) return E_INVALIDARG;
+        tt_set_last_error(0x10A);
+        return (HRESULT)0x8007010A;
+    }
+    HRESULT hr = put_accept_languages(to_a(l.c_str()), reg, buf, len);
+    if (hr == (HRESULT)0x8007010A) tt_set_last_error(0x10A);
+    return hr;
 }
 /* SHSetWindowBits: replace the 'mask' bits of a window long with those of 'flags'; the old value */
 static WINAPI LONG tt_SHSetWindowBits(HWND h, int index, DWORD mask, DWORD flags)

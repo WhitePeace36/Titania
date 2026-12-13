@@ -325,8 +325,12 @@ static WINAPI int tt_SHMessageBoxCheckW(HWND h, const WCHAR *text, const WCHAR *
     std::u16string t = res_or_str(text), c = caption ? res_or_str(caption) : u"Error!";
     /* the same policy as MessageBox (review F1): no compositor or TITANIA_MSGBOX=auto -> MessageBox's
      * logged automatic answer, nothing recorded; a real box only when boxes are shown */
-    if (tt_msgbox_auto())
-        return U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, (const WCHAR *)t.c_str(), (const WCHAR *)c.c_str(), type);
+    if (tt_msgbox_auto()) {
+        int r = U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, (const WCHAR *)t.c_str(), (const WCHAR *)c.c_str(), type);
+        if (r == 0 && tt_get_last_error() == 1400 /* ERROR_INVALID_WINDOW_HANDLE */)
+            tt_set_last_error((type & 0xFFFF0000u) ? (DWORD)ERROR_INVALID_PARAMETER : 0u);
+        return r;
+    }
     return msgcheck_box(h, (const WCHAR *)t.c_str(), (const WCHAR *)c.c_str(), type, id);
 }
 static WINAPI int tt_SHMessageBoxCheckA(HWND h, const char *text, const char *caption, UINT type, int def, const char *id)

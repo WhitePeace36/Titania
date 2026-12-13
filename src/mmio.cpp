@@ -45,6 +45,7 @@ typedef DWORD FOURCC;
 #define MMIOERR_CANNOTEXPAND 264
 #define MMIOERR_CHUNKNOTFOUND 265
 #define MMIOERR_UNBUFFERED 266
+#define MMSYSERR_INVALFLAG 10
 #define MMSYSERR_INVALPARAM 11
 #define MMSYSERR_INVALHANDLE 5
 #define MMSYSERR_NOTSUPPORTED 8
@@ -676,6 +677,7 @@ static WINAPI UINT tt_mmioFlush(HANDLE h, UINT flags)
 static bool rd(HANDLE h, void *p, LONG n) { return tt_mmioRead(h, (char *)p, n) == n; }
 static WINAPI UINT tt_mmioDescend(HANDLE h, MMCKINFO_ *ck, const MMCKINFO_ *parent, UINT flags)
 {
+    if (flags & ~(MMIO_FINDCHUNK | MMIO_FINDRIFF | MMIO_FINDLIST)) return MMSYSERR_INVALFLAG;
     if (!get(h) || !ck) return MMSYSERR_INVALPARAM;
     LONG end = parent ? (LONG)(parent->dwDataOffset + parent->cksize) : 0x7FFFFFFF;
     FOURCC want_id = ck->ckid, want_type = ck->fccType;
@@ -705,7 +707,7 @@ static WINAPI UINT tt_mmioDescend(HANDLE h, MMCKINFO_ *ck, const MMCKINFO_ *pare
 }
 static WINAPI UINT tt_mmioAscend(HANDLE h, MMCKINFO_ *ck, UINT flags)
 {
-    (void)flags;
+    if (flags) return MMSYSERR_INVALFLAG;
     if (!get(h) || !ck) return MMSYSERR_INVALPARAM;
     if (ck->dwFlags & MMIO_DIRTY) {   /* created chunk: write its real size */
         LONG end = tt_mmioSeek(h, 0, SEEK_CUR);
@@ -725,6 +727,7 @@ static WINAPI UINT tt_mmioAscend(HANDLE h, MMCKINFO_ *ck, UINT flags)
 }
 static WINAPI UINT tt_mmioCreateChunk(HANDLE h, MMCKINFO_ *ck, UINT flags)
 {
+    if (flags & ~(MMIO_CREATERIFF | MMIO_CREATELIST)) return MMSYSERR_INVALFLAG;
     if (!get(h) || !ck) return MMSYSERR_INVALPARAM;
     LONG start = tt_mmioSeek(h, 0, SEEK_CUR);
     if (start < 0) return MMIOERR_CANNOTSEEK;
@@ -739,8 +742,9 @@ static WINAPI UINT tt_mmioCreateChunk(HANDLE h, MMCKINFO_ *ck, UINT flags)
 }
 static WINAPI FOURCC tt_mmioStringToFOURCCA(const char *s, UINT flags)
 {
+    if (!s) return 0;
     char c[4] = { ' ', ' ', ' ', ' ' };
-    for (int i = 0; i < 4 && s && s[i]; i++) c[i] = (flags & 0x10 /* MMIO_TOUPPER */) ? (char)toupper((unsigned char)s[i]) : s[i];
+    for (int i = 0; i < 4 && s[i]; i++) c[i] = (flags & 0x10 /* MMIO_TOUPPER */) ? (char)toupper((unsigned char)s[i]) : s[i];
     return FCC(c[0], c[1], c[2], c[3]);
 }
 static WINAPI FOURCC tt_mmioStringToFOURCCW(const WCHAR *s, UINT flags)
@@ -796,9 +800,8 @@ static WINAPI void *tt_mmioInstallIOProc16(FOURCC f, void *proc, DWORD flags)
 /* user-defined messages (MMIOM_USER and up) to the file's I/O procedure */
 static WINAPI LRESULT tt_mmioSendMessage(HANDLE h, UINT msg, LPARAM a, LPARAM b)
 {
-    if (msg < MMIOM_USER) return MMSYSERR_INVALPARAM;
     mmio *m = get(h);
-    if (!m) return MMSYSERR_INVALHANDLE;
+    if (!m || msg < MMIOM_USER) return 0;
     if (!m->proc) return MMSYSERR_NOTSUPPORTED;   /* the built-in DOS and MEM procedures know no user messages */
     return send(m, msg, a, b);
 }

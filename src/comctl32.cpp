@@ -875,7 +875,7 @@ bool tt_comctl32_register(const WCHAR *name)
     return false;
 }
 static WINAPI void tt_InitCommonControls(void) { pthread_once(&classes_once, register_classes); }
-static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc) { if (!icc || icc[0] < 8) return FALSE; pthread_once(&classes_once, register_classes); return TRUE; }
+static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc) { if (!icc || !tt_mem_readable(icc, 8) || icc[0] != 8) return FALSE; pthread_once(&classes_once, register_classes); return TRUE; }
 static WORD mui_lang;
 static WINAPI void tt_InitMUILanguage(WORD lang) { __atomic_store_n(&mui_lang, lang, __ATOMIC_RELEASE); }
 static WINAPI WORD tt_GetMUILanguage(void) { return __atomic_load_n(&mui_lang, __ATOMIC_ACQUIRE); }
@@ -1325,7 +1325,7 @@ void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
 static imagelist *il_alloc_state(int cx, int cy, UINT flags, int initial, int grow)
 {
     bool ddb = (flags & 0xFEu) == 0xFEu /* ILC_COLORDDB */;
-    if (cx < 0 || cy < 0 || (!ddb && (cx == 0 || cy == 0)) || cx > 32768 || cy > 32768) return nullptr;
+    if (cx < 0 || cy < 0 || initial < 0 || grow < 0 || (!ddb && (cx == 0 || cy == 0)) || cx > 32768 || cy > 32768) return nullptr;
     int init = initial > 0 ? std::min(initial, 65534) : 0;
     int gr = grow > 0 ? std::min(grow, 65535) : 1;
     imagelist *p = new (std::nothrow) imagelist{ IL_MAGIC, cx, cy, flags, gr, {}, CLR_NONE_, {} };
@@ -1498,7 +1498,7 @@ static WINAPI BOOL tt_ImageList_GetImageRect(void *h, int i, RECT *r)
     return TRUE;
 }
 static WINAPI COLORREF tt_ImageList_SetBkColor(void *h, COLORREF c) { imagelist *p = il(h); if (!p) return CLR_NONE_; COLORREF o = p->bk; p->bk = c; return o; }
-static WINAPI COLORREF tt_ImageList_GetBkColor(void *h) { imagelist *p = il(h); return p ? p->bk : CLR_NONE_; }
+static WINAPI COLORREF tt_ImageList_GetBkColor(void *h) { imagelist *p = il(h); return p ? p->bk : 0; }
 static WINAPI UINT tt_ImageList_GetFlags(void *h) { imagelist *p = il(h); return p ? p->flags : 0; }
 static WINAPI BOOL tt_ImageList_SetFlags(void *h, UINT f) { imagelist *p = il(h); if (!p) return FALSE; p->flags = f; return TRUE; }
 /* overlay images 1..15 for INDEXTOOVERLAYMASK(n) in the drawing style */
@@ -1614,10 +1614,15 @@ static WINAPI BOOL tt_ImageList_Copy(void *dst, int id, void *src, int is, UINT 
 /* ImageList_LoadImage: a bitmap (or icon) resource or file, cut into cx-wide images */
 static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, int cx, int grow, COLORREF mask, UINT type, UINT flags)
 {
+    if (type > 2 || ((ULONG_PTR)name >= 0x10000 && !tt_mem_readable(name, sizeof(WCHAR)))) return NULL;
     typedef HANDLE (WINAPI *li_t)(HINSTANCE, const WCHAR *, UINT, int, int, UINT);
     static void *li_slot_; li_t const li = (li_t)tt_cached_builtin(&li_slot_, "user32", "LoadImageW");
+    DWORD saved = tt_get_last_error();
     HANDLE img = li(inst, name, type, 0, 0, flags | (type == 0 ? 0x2000 /* LR_CREATEDIBSECTION */ : 0));
-    if (!img) return NULL;
+    if (!img) {
+        if (tt_get_last_error() == ERROR_INVALID_PARAMETER) tt_set_last_error(saved);
+        return NULL;
+    }
     void *list = NULL;
     if (type == 0 /* IMAGE_BITMAP */) {
         BITMAP_ b;
@@ -1638,7 +1643,9 @@ static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, i
 }
 static WINAPI void *tt_ImageList_LoadImageA(HINSTANCE inst, const char *name, int cx, int grow, COLORREF mask, UINT type, UINT flags)
 {
+    if (type > 2) return NULL;
     if ((ULONG_PTR)name < 0x10000) return tt_ImageList_LoadImageW(inst, (const WCHAR *)name, cx, grow, mask, type, flags);
+    if (!tt_mem_readable(name, 1)) return NULL;
     tt::A16 w(name);
     return tt_ImageList_LoadImageW(inst, w.c_str(), cx, grow, mask, type, flags);
 }
@@ -4027,6 +4034,7 @@ static WINAPI BOOL tt_ShowHideMenuCtl(HWND hWnd, UINT_PTR uFlags, int *lpInfo)
     auto pGdi = u32<gdi_t>("GetDlgItem");
     auto pSw = u32<sw_t>("ShowWindow");
     HANDLE hmenu = pGm ? pGm(hWnd) : NULL;
+    if (!hmenu) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
     for (int *p = lpInfo + 2; p[0] || p[1]; p += 2) {
         if ((UINT_PTR)(UINT)p[0] == uFlags) {
             HWND child = pGdi ? pGdi(hWnd, p[1]) : NULL;
@@ -4089,7 +4097,7 @@ static WINAPI BOOL tt_MakeDragList(HWND hLB)
 
 static WINAPI int tt_LBItemFromPt(HWND hLB, POINT pt, BOOL bAutoScroll)
 {
-    if (!tt_window_get(hLB)) return -1;
+    if (!tt_window_get(hLB)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return -1; }
     typedef BOOL (WINAPI *stc_t)(HWND, POINT *);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
@@ -4115,7 +4123,11 @@ static WINAPI int tt_LBItemFromPt(HWND hLB, POINT pt, BOOL bAutoScroll)
 
 static WINAPI void tt_DrawInsert(HWND handParent, HWND hLB, int nItem)
 {
-    if (!tt_window_get(handParent) || !tt_window_get(hLB)) return;
+    if (!tt_window_get(handParent)) {
+        tt_set_last_error(handParent ? ERROR_INVALID_HANDLE : 1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return;
+    }
+    if (!tt_window_get(hLB)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return; }
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
     typedef int (WINAPI *mwp_t)(HWND, HWND, POINT *, UINT);
@@ -4748,8 +4760,11 @@ static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
     struct WNDCLASSW_ { UINT style; WNDPROC_ proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef BOOL (WINAPI *gci_t)(HINSTANCE, LPCWSTR, WNDCLASSW_ *);
     auto pGci = u32<gci_t>("GetClassInfoW");
+    DWORD saved = tt_get_last_error();
     WNDCLASSW_ wc = {};
-    return pGci && pGci(NULL, lpClassName, &wc) ? TRUE : FALSE;
+    if (pGci && pGci(NULL, lpClassName, &wc)) return TRUE;
+    tt_set_last_error(saved);
+    return FALSE;
 }
 
 static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }

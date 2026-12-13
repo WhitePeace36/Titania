@@ -131,13 +131,16 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
 
 static WINAPI HANDLE tt_OpenDriver(const WCHAR *name, const WCHAR *section, LPARAM lp2)
 {
-    if (!name || !name[0]) return nullptr;
+    if (!name || !name[0]) { tt_set_last_error(0); return nullptr; }
+    HANDLE h = nullptr;
     if (!section) {
-        if (HANDLE h = try_open(name, lp2)) return h;
+        if ((h = try_open(name, lp2))) return h;
         section = (const WCHAR *)u"Drivers32";
     }
     WCHAR lib[MAX_PATH];
-    return lib_name(name, section, lib, MAX_PATH) ? try_open(lib, lp2) : nullptr;
+    h = lib_name(name, section, lib, MAX_PATH) ? try_open(lib, lp2) : nullptr;
+    if (!h) tt_set_last_error(0);
+    return h;
 }
 static WINAPI HANDLE tt_OpenDriverA(const char *name, const char *section, LPARAM lp2)
 {
@@ -166,7 +169,7 @@ static WINAPI LRESULT tt_CloseDriver(HANDLE h, LPARAM lp1, LPARAM lp2)
     {
         tt::ScopedLock l(lock);
         d = find(h);
-        if (!d) return FALSE;
+        if (!d) { if (!h) tt_set_last_error(0); return FALSE; }
         d->closing = true; d->close_lp1 = lp1; d->close_lp2 = lp2;
         now = !d->inflight;
     }

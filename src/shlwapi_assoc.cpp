@@ -575,14 +575,14 @@ template <class F> static HRESULT with_assoc(DWORD flags, const WCHAR *assoc, HA
 }
 static WINAPI HRESULT tt_AssocQueryStringW(DWORD flags, int str, const WCHAR *assoc, const WCHAR *extra, WCHAR *out, DWORD *len)
 {
-    if (!len) return E_UNEXPECTED_;
     if (!assoc) return E_INVALIDARG;
+    if (!len) return E_UNEXPECTED_;
     return with_assoc(flags, assoc, nullptr, [&](QueryAssociations *q) { return q->GetString(flags, str, extra, out, len); });
 }
 static WINAPI HRESULT tt_AssocQueryStringByKeyW(DWORD flags, int str, HANDLE key, const WCHAR *extra, WCHAR *out, DWORD *len)
 {
-    if (!len) return E_UNEXPECTED_;
     if (!key) return E_INVALIDARG;
+    if (!len) return E_UNEXPECTED_;
     return with_assoc(flags, nullptr, key, [&](QueryAssociations *q) { return q->GetString(flags, str, extra, out, len); });
 }
 /* the A versions: lengths in ANSI (UTF-8) bytes */
@@ -618,22 +618,22 @@ static HRESULT query_a(DWORD flags, int str, const wstr *assoc, HANDLE key, cons
 }
 static WINAPI HRESULT tt_AssocQueryStringA(DWORD flags, int str, const char *assoc, const char *extra, char *out, DWORD *len)
 {
-    if (!len) return E_UNEXPECTED_;
     if (!assoc) return E_INVALIDARG;
+    if (!len) return E_UNEXPECTED_;
     wstr a = to_w(assoc);
     return query_a(flags, str, &a, nullptr, extra, out, len);
 }
 static WINAPI HRESULT tt_AssocQueryStringByKeyA(DWORD flags, int str, HANDLE key, const char *extra, char *out, DWORD *len)
 {
-    if (!len) return E_UNEXPECTED_;
     if (!key) return E_INVALIDARG;
+    if (!len) return E_UNEXPECTED_;
     return query_a(flags, str, nullptr, key, extra, out, len);
 }
 static WINAPI HRESULT tt_AssocQueryKeyW(DWORD flags, int what, const WCHAR *assoc, const WCHAR *extra, HANDLE *out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (!assoc) return E_INVALIDARG;
+    if (!assoc || what < 1 || what > 4) return E_INVALIDARG;
     return with_assoc(flags, assoc, nullptr, [&](QueryAssociations *q) { return q->GetKey(flags, what, extra, out); });
 }
 static WINAPI HRESULT tt_AssocQueryKeyA(DWORD flags, int what, const char *assoc, const char *extra, HANDLE *out)

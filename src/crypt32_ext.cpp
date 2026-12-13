@@ -243,8 +243,9 @@ static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreW(const WCHAR *store
 
 static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreA(const char *store_name, const BYTE *der, DWORD cb)
 {
+    if (!store_name) { tt_set_last_error(0); return FALSE; }
     size_t len = 0;
-    if (!store_name || !tt_safe_cstrnlen(store_name, 512, &len) || len == 0) return fail(E_INVALIDARG_);
+    if (!tt_safe_cstrnlen(store_name, 512, &len) || len == 0) return fail(E_INVALIDARG_);
     tt::A16 w(store_name);
     return tt_CertAddEncodedCertificateToSystemStoreW(w.c_str(), der, cb);
 }
@@ -252,10 +253,10 @@ static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreA(const char *store_
 static WINAPI BOOL tt_CertRegisterSystemStore(const void *store, DWORD flags, CERT_SYS_STORE_INFO_ *info, void *reserved)
 {
     (void)info;
-    if (reserved) return fail(E_INVALIDARG_);
+    if (reserved) return fail(ERROR_FILE_NOT_FOUND);
     HANDLE root = nullptr;
     std::string sub;
-    if (!extract_sys_store(store, flags, root, sub)) return fail(E_INVALIDARG_);
+    if (!extract_sys_store(store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
     typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *cl_t)(HANDLE);
     auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
@@ -273,7 +274,7 @@ static WINAPI BOOL tt_CertUnregisterSystemStore(const void *store, DWORD flags)
 {
     HANDLE root = nullptr;
     std::string sub;
-    if (!extract_sys_store(store, flags, root, sub)) return fail(E_INVALIDARG_);
+    if (!extract_sys_store(store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
     typedef LONG (WINAPI *rdt_t)(HANDLE, const WCHAR *);
     auto rdeltree = api<rdt_t>("advapi32", "RegDeleteTreeW");
     auto rdelkey = api<rdt_t>("advapi32", "RegDeleteKeyW");
@@ -289,12 +290,12 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
 {
     if (reserved || !phys_name || !info || !tt_mem_readable(info, sizeof(DWORD)) || info->cbSize < sizeof(CERT_PHYS_STORE_INFO_) ||
         !tt_mem_readable(info, sizeof(CERT_PHYS_STORE_INFO_)))
-        return fail(E_INVALIDARG_);
+        return fail(ERROR_FILE_NOT_FOUND);
     size_t plen = 0;
-    if (!tt_safe_cwcsnlen(phys_name, 256, &plen) || plen == 0) return fail(E_INVALIDARG_);
+    if (!tt_safe_cwcsnlen(phys_name, 256, &plen) || plen == 0) return fail(ERROR_FILE_NOT_FOUND);
     HANDLE root = nullptr;
     std::string sub;
-    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(E_INVALIDARG_);
+    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
 
     typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
@@ -338,10 +339,10 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
 static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name)
 {
     size_t plen = 0;
-    if (!phys_name || !tt_safe_cwcsnlen(phys_name, 256, &plen) || plen == 0) return fail(E_INVALIDARG_);
+    if (!phys_name || !tt_safe_cwcsnlen(phys_name, 256, &plen) || plen == 0) return fail(ERROR_FILE_NOT_FOUND);
     HANDLE root = nullptr;
     std::string sub;
-    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(E_INVALIDARG_);
+    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
     auto rdeltree = api<rd_t>("advapi32", "RegDeleteTreeW");
     auto rdel = api<rd_t>("advapi32", "RegDeleteKeyW");
@@ -358,10 +359,10 @@ typedef BOOL (WINAPI *enum_phys_cb)(const void *pvSys, DWORD dwFlags, const WCHA
 
 static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, void *arg, enum_phys_cb cb)
 {
-    if (!cb) return fail(E_INVALIDARG_);
+    if (!cb) return fail(ERROR_FILE_NOT_FOUND);
     HANDLE root = nullptr;
     std::string sub;
-    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(E_INVALIDARG_);
+    if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
 
     struct phys_rec {
         std::vector<WCHAR> name;
@@ -832,37 +833,51 @@ static WINAPI BOOL tt_I_CertUpdateStore(void *store1, void *store2, DWORD flags,
 }
 
 /* ================================================================== I_Crypt* TLS */
-
+/* Windows crypt32 hands out 1-based HCRYPTTLS handles (0 is always invalid). */
 static WINAPI DWORD tt_I_CryptAllocTls(void)
 {
     auto fn = api<DWORD (WINAPI *)(void)>("kernel32", "TlsAlloc");
-    return fn ? fn() : 0xFFFFFFFFu;
+    if (!fn) return 0;
+    DWORD idx = fn();
+    return idx == 0xFFFFFFFFu ? 0 : idx + 1;
 }
 
-static WINAPI void *tt_I_CryptGetTls(DWORD idx)
+static WINAPI void *tt_I_CryptGetTls(DWORD h)
 {
+    if (!h) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
     auto fn = api<void *(WINAPI *)(DWORD)>("kernel32", "TlsGetValue");
-    return fn ? fn(idx) : nullptr;
-}
-
-static WINAPI BOOL tt_I_CryptSetTls(DWORD idx, void *val)
-{
-    auto fn = api<BOOL (WINAPI *)(DWORD, void *)>("kernel32", "TlsSetValue");
-    return fn ? fn(idx, val) : FALSE;
-}
-
-static WINAPI void *tt_I_CryptDetachTls(DWORD idx)
-{
-    void *v = tt_I_CryptGetTls(idx);
-    tt_I_CryptSetTls(idx, nullptr);
+    if (!fn) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+    void *v = fn(h - 1);
+    if (!v && tt_get_last_error() != 0) tt_set_last_error(E_INVALIDARG_);
     return v;
 }
 
-static WINAPI BOOL tt_I_CryptFreeTls(DWORD idx, DWORD reserved)
+static WINAPI BOOL tt_I_CryptSetTls(DWORD h, void *val)
+{
+    if (!h) return fail(E_INVALIDARG_);
+    auto fn = api<BOOL (WINAPI *)(DWORD, void *)>("kernel32", "TlsSetValue");
+    if (!fn || !fn(h - 1, val)) return fail(E_INVALIDARG_);
+    tt_set_last_error(0);
+    return TRUE;
+}
+
+static WINAPI void *tt_I_CryptDetachTls(DWORD h)
+{
+    if (!h) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+    auto get = api<void *(WINAPI *)(DWORD)>("kernel32", "TlsGetValue");
+    auto set = api<BOOL (WINAPI *)(DWORD, void *)>("kernel32", "TlsSetValue");
+    void *v = get ? get(h - 1) : nullptr;
+    if (set) set(h - 1, nullptr);
+    tt_set_last_error(0);
+    return v;
+}
+
+static WINAPI BOOL tt_I_CryptFreeTls(DWORD h, DWORD reserved)
 {
     (void)reserved;
+    if (!h) return fail(E_INVALIDARG_);
     auto fn = api<BOOL (WINAPI *)(DWORD)>("kernel32", "TlsFree");
-    BOOL ok = fn ? fn(idx) : FALSE;
+    BOOL ok = fn ? fn(h - 1) : FALSE;
     if (!ok) tt_set_last_error(E_INVALIDARG_);
     return ok;
 }
@@ -1231,22 +1246,23 @@ static WINAPI BOOL tt_I_CryptReadTrustedPublisherDWORDValueFromRegistry(const WC
     if (!val || !tt_mem_writable(val, sizeof(DWORD))) return fail(E_INVALIDARG_);
     *val = 0;
     size_t nlen = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 256, &nlen) || nlen == 0) return FALSE;
+    if (!name || !tt_safe_cwcsnlen(name, 256, &nlen) || nlen == 0) return fail(ERROR_FILE_NOT_FOUND);
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
     auto ropen = api<ro_t>("advapi32", "RegOpenKeyExW");
     auto rquery = api<rq_t>("advapi32", "RegQueryValueExW");
     auto rclose = api<rc_t>("advapi32", "RegCloseKey");
-    if (!ropen || !rquery || !rclose) return FALSE;
+    if (!ropen || !rquery || !rclose) return fail(ERROR_FILE_NOT_FOUND);
     HANDLE hk = nullptr;
     if (ropen((HANDLE)(LONG_PTR)(int)0x80000002,
               (const WCHAR *)u"Software\\Policies\\Microsoft\\SystemCertificates\\TrustedPublisher\\Safer",
               0, 0x20019, &hk) != 0 || !hk)
-        return FALSE;
+        return fail(ERROR_FILE_NOT_FOUND);
     DWORD type = 0, cb = sizeof(DWORD);
     BOOL ok = rquery(hk, name, nullptr, &type, (BYTE *)val, &cb) == 0 && type == 4 && cb == sizeof(DWORD);
     rclose(hk);
+    if (!ok) tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return ok;
 }
 
@@ -1261,7 +1277,10 @@ static WINAPI DWORD tt_I_CryptInstallOssGlobal(ULONG_PTR pglobal, DWORD flags, U
 static WINAPI void *tt_I_CryptGetOssGlobal(DWORD handle)
 {
     tt::ScopedLock lk(oss_lock);
-    if (handle < kOssFirstHandle || handle - kOssFirstHandle >= g_oss_globals.size()) return nullptr;
+    if (handle < kOssFirstHandle || handle - kOssFirstHandle >= g_oss_globals.size()) {
+        tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
+        return nullptr;
+    }
     return g_oss_globals[handle - kOssFirstHandle];
 }
 
@@ -1306,7 +1325,7 @@ static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
     void *mod = nullptr;
     {
         tt::ScopedLock lk(asn1_mod_lock);
-        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) return nullptr;
+        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
         if (g_asn1_mods[h - 1].encoder) return g_asn1_mods[h - 1].encoder;
         mod = g_asn1_mods[h - 1].module;
     }
@@ -1342,7 +1361,7 @@ static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
     void *mod = nullptr;
     {
         tt::ScopedLock lk(asn1_mod_lock);
-        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) return nullptr;
+        if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
         if (g_asn1_mods[h - 1].decoder) return g_asn1_mods[h - 1].decoder;
         mod = g_asn1_mods[h - 1].module;
     }

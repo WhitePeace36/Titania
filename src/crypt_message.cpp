@@ -108,6 +108,8 @@ static WINAPI LONG tt_CryptGetMessageSignerCount(DWORD enc, const BYTE *blob, DW
 }
 static WINAPI void *tt_CryptGetMessageCertificates(DWORD enc, ULONG_PTR prov, DWORD flags, const BYTE *blob, DWORD n)
 {
+    if (flags & ~0xFFFFu) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+    if (!n) { tt_set_last_error(E_ASN1_EOD); return nullptr; }
     BLOB b = { n, (BYTE *)blob };
     return api<open_store_t>("CertOpenStore")((const char *)5 /* CERT_STORE_PROV_PKCS7 */, enc, prov, flags, &b);
 }

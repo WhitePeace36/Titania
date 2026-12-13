@@ -247,6 +247,8 @@ static WINAPI UINT tt_joyGetThreshold(UINT id, UINT *t)
     if (!t) return MMSYSERR_INVALPARAM;
     if (id >= MAX_JOY) return JOYERR_PARMS;
     tt::ScopedLock l(lock);
+    refresh();
+    if (slots[id].unplugged) return MMSYSERR_INVALPARAM;
     *t = slots[id].threshold;
     return JOYERR_NOERROR;
 }
@@ -254,6 +256,8 @@ static WINAPI UINT tt_joySetThreshold(UINT id, UINT t)
 {
     if (id >= MAX_JOY || t > 0xFFFF) return MMSYSERR_INVALPARAM;
     tt::ScopedLock l(lock);
+    refresh();
+    if (slots[id].unplugged) return MMSYSERR_INVALPARAM;
     slots[id].threshold = t;
     return JOYERR_NOERROR;
 }
@@ -262,7 +266,7 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     if (id >= 2 || !hwnd) return JOYERR_PARMS;   /* the messages exist for joysticks 1 and 2 */
     if (period < PERIOD_MIN) period = PERIOD_MIN;
     if (period > PERIOD_MAX) period = PERIOD_MAX;
-    if (!api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(hwnd)) return JOYERR_NOCANDO;
+    if (!api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(hwnd)) return JOYERR_PARMS;
     {
         tt::ScopedLock l(lock);
         if (slots[id].capture) return JOYERR_NOCANDO;
@@ -282,6 +286,8 @@ static WINAPI UINT tt_joyReleaseCapture(UINT id)
     HWND h; UINT_PTR t;
     {
         tt::ScopedLock l(lock);
+        refresh();
+        if (slots[id].unplugged && !slots[id].capture) return MMSYSERR_INVALPARAM;
         h = slots[id].capture; t = slots[id].timer;
         slots[id].capture = nullptr; slots[id].timer = 0;
     }

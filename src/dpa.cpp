@@ -89,7 +89,9 @@ struct dpa_IStream { const dpa_IStreamVtbl *lpVtbl; };
 
 bool dpa_reserve(DPA *d, int n)
 {
-    if (!d || !tt_mem_writable(d, sizeof(*d)) || n < 0 || n > (1 << 24)) {
+    if (!d || !tt_mem_writable(d, sizeof(*d)) || !d->heap || d->count < 0 || d->max < 0 || d->count > d->max || n < 0)
+        return false;
+    if (n > (1 << 24)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }

@@ -51,10 +51,10 @@ namespace {
 
 typedef UINT MMRESULT;
 constexpr MMRESULT MMSYSERR_NOERROR = 0, MMSYSERR_BADDEVICEID = 2, MMSYSERR_NOMEM = 7, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6,
-    MMSYSERR_NOTSUPPORTED = 8, MMSYSERR_INVALPARAM = 11, MIDIERR_UNPREPARED = 64, MIDIERR_STILLPLAYING = 65, MIDIERR_NOTREADY = 67;
+    MMSYSERR_NOTSUPPORTED = 8, MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11, MIDIERR_UNPREPARED = 64, MIDIERR_STILLPLAYING = 65, MIDIERR_NOTREADY = 67;
 constexpr DWORD MHDR_DONE = 1, MHDR_PREPARED = 2, MHDR_INQUEUE = 4, MHDR_ISSTRM = 8;
 constexpr UINT MOM_OPEN = 0x3C7, MOM_CLOSE = 0x3C8, MOM_DONE = 0x3C9, MOM_POSITIONCB = 0x3CA;
-constexpr DWORD CALLBACK_TYPEMASK = 0x70000, CALLBACK_WINDOW = 0x10000, CALLBACK_THREAD = 0x20000, CALLBACK_FUNCTION = 0x30000,
+constexpr DWORD CALLBACK_NULL = 0, CALLBACK_TYPEMASK = 0x70000, CALLBACK_WINDOW = 0x10000, CALLBACK_THREAD = 0x20000, CALLBACK_FUNCTION = 0x30000,
     CALLBACK_EVENT = 0x50000;
 constexpr UINT MIDI_MAPPER = 0xFFFFFFFF, NUM_DEVS = 1;
 constexpr DWORD MEVT_F_LONG = 0x80000000, MEVT_F_CALLBACK = 0x40000000;
@@ -955,6 +955,7 @@ MMRESULT check_hdr(MidiOut *o, MIDIHDR_ *h, UINT size)
 static WINAPI UINT tt_midiOutGetNumDevs(void) { return NUM_DEVS; }
 static WINAPI MMRESULT tt_midiOutGetDevCapsW(UINT_PTR id, MIDIOUTCAPSW_ *caps, UINT size)
 {
+    if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
     UINT dev;
     if (!resolve((HANDLE)id, &dev)) return MMSYSERR_BADDEVICEID;
@@ -965,6 +966,7 @@ static WINAPI MMRESULT tt_midiOutGetDevCapsW(UINT_PTR id, MIDIOUTCAPSW_ *caps, U
 }
 static WINAPI MMRESULT tt_midiOutGetDevCapsA(UINT_PTR id, MIDIOUTCAPSA_ *caps, UINT size)
 {
+    if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
     MIDIOUTCAPSW_ w;
     if (MMRESULT r = tt_midiOutGetDevCapsW(id, &w, sizeof w)) return r;
@@ -977,6 +979,10 @@ static WINAPI MMRESULT tt_midiOutGetDevCapsA(UINT_PTR id, MIDIOUTCAPSA_ *caps, U
 }
 static WINAPI MMRESULT tt_midiOutOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
+    DWORD type = flags & CALLBACK_TYPEMASK;
+    if (flags & ~CALLBACK_TYPEMASK) return MMSYSERR_INVALFLAG;
+    if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
+        return MMSYSERR_INVALFLAG;
     if (!out) return MMSYSERR_INVALPARAM;
     *out = nullptr;
     if (id >= NUM_DEVS && id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
@@ -1012,12 +1018,13 @@ static WINAPI MMRESULT tt_midiOutUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT s
 }
 static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
+    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
+    if (!(hdr->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     CbInfo cb;
     {
         std::unique_lock<std::mutex> l(g.lock);
         MidiOut *o = find_locked(h);
         if (MMRESULT r = check_hdr(o, hdr, size)) return r;
-        if (!(hdr->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
         if (hdr->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
         if (!hdr->lpData && hdr->dwBufferLength) return MMSYSERR_INVALPARAM;
         hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
@@ -1072,10 +1079,10 @@ static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v)
 }
 static WINAPI MMRESULT tt_midiOutGetID(HANDLE h, UINT *id)
 {
+    if (!id) return MMSYSERR_INVALPARAM;
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o) return MMSYSERR_INVALHANDLE;
-    if (!id) return MMSYSERR_INVALPARAM;
     *id = o->dev;
     return MMSYSERR_NOERROR;
 }
@@ -1086,15 +1093,27 @@ static WINAPI MMRESULT tt_midiOutMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_
     return MMSYSERR_NOTSUPPORTED;   /* no driver-specific messages */
 }
 /* the synth keeps every patch loaded: no MIDICAPS_CACHE, so caching is not supported (Windows) */
-static WINAPI MMRESULT tt_midiOutCachePatches(HANDLE h, UINT bank, WORD *patches, UINT flags) { return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_midiOutCacheDrumPatches(HANDLE h, UINT patch, WORD *keys, UINT flags) { return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_midiOutCachePatches(HANDLE h, UINT bank, WORD *patches, UINT flags)
+{
+    (void)bank;
+    if (flags > 4 /* MIDI_CACHE_QUERY */) return MMSYSERR_INVALFLAG;
+    if (!patches) return MMSYSERR_INVALPARAM;
+    return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+}
+static WINAPI MMRESULT tt_midiOutCacheDrumPatches(HANDLE h, UINT patch, WORD *keys, UINT flags)
+{
+    (void)patch;
+    if (flags > 4 /* MIDI_CACHE_QUERY */) return MMSYSERR_INVALFLAG;
+    if (!keys) return MMSYSERR_INVALPARAM;
+    return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+}
 /* MIDI through connections: hold MidiOutUse refs across g_midi_conn_lock to prevent close race */
 static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
 {
-    if (reserved != nullptr) return MMSYSERR_INVALPARAM;
-    if (!in || !out) return MMSYSERR_INVALHANDLE;
+    if (!in || !out) { tt_set_last_error(0); return MMSYSERR_INVALHANDLE; }
     MidiOutUse u_out(out), u_in(in);
     if (!u_out.get() || !u_in.get()) return MMSYSERR_INVALHANDLE;
+    if (reserved != nullptr) return MMSYSERR_INVALPARAM;
     std::lock_guard<std::mutex> lk(g_midi_conn_lock);
     for (const auto &p : g_midi_conns) {
         if (p.first == in && p.second == out) return MMSYSERR_NOERROR;
@@ -1104,10 +1123,10 @@ static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
 }
 static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
 {
-    if (reserved != nullptr) return MMSYSERR_INVALPARAM;
     if (!in || !out) return MMSYSERR_INVALHANDLE;
     MidiOutUse u_out(out), u_in(in);
     if (!u_out.get() || !u_in.get()) return MMSYSERR_INVALHANDLE;
+    if (reserved != nullptr) return MMSYSERR_INVALPARAM;
     std::lock_guard<std::mutex> lk(g_midi_conn_lock);
     auto it = std::find(g_midi_conns.begin(), g_midi_conns.end(), std::make_pair(in, out));
     if (it == g_midi_conns.end()) return MMSYSERR_INVALHANDLE;

@@ -557,12 +557,14 @@ static WINAPI LONG tt_SHRegQueryInfoUSKeyA(void *h, DWORD *subs, DWORD *maxsub, 
 static WINAPI DWORD tt_SHRegGetPathW(HANDLE k, const WCHAR *sub, const WCHAR *value, WCHAR *path, DWORD flags)
 {
     (void)flags;
+    if (!k || !path) return ERROR_INVALID_PARAMETER;
     static RegGetValueW_t gv = api<RegGetValueW_t>("advapi32", "RegGetValueW");
     DWORD n = 260 * 2;
     return gv(k, sub, value, 0x2 | 0x4 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, path, &n);
 }
 static WINAPI DWORD tt_SHRegGetPathA(HANDLE k, const char *sub, const char *value, char *path, DWORD flags)
 {
+    if (!k || !path) return ERROR_INVALID_PARAMETER;
     std::u16string s = w(sub), v = w(value);
     WCHAR b[260];
     DWORD r = tt_SHRegGetPathW(k, wp(sub, s), wp(value, v), b, flags);

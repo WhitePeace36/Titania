@@ -794,14 +794,15 @@ static WINAPI HRESULT tt_UrlGetPartA(const char *u, char *o, DWORD *n, DWORD par
 static WINAPI HRESULT tt_UrlGetPartW(const WCHAR *u, WCHAR *o, DWORD *n, DWORD part, DWORD f) { return get_part(u, o, n, part, f, true); }
 static WINAPI HRESULT tt_UrlApplySchemeW(const WCHAR *u, WCHAR *o, DWORD *n, DWORD f)
 {
-    if (!u || !o || !n) return E_INVALIDARG;
+    if (!u || !o || !n || !*n || (f & ~0x1Fu)) return E_INVALIDARG;
     wstr r;
     HRESULT hr = apply_scheme(u, r, f);
     return hr == S_OK ? out_str(r, o, n, S_OK) : hr;
 }
 static WINAPI HRESULT tt_UrlApplySchemeA(const char *u, char *o, DWORD *n, DWORD f)
 {
-    if (!u || !o || !n) return E_INVALIDARG;
+    if (!u || !o || !n || !*n || (f & ~0x1Fu)) return E_INVALIDARG;
+    if (*n > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr w = to_w(u), r;
     HRESULT hr = apply_scheme(w.c_str(), r, f);
     return hr == S_OK ? out_str(to_a(r.c_str()), o, n, S_OK) : hr;
@@ -825,20 +826,27 @@ template <class C> static int url_compare(const C *a, const C *b, BOOL ignore_sl
         if (a[i] != b[i]) return (std::make_unsigned_t<C>)a[i] < (std::make_unsigned_t<C>)b[i] ? -1 : 1;
     return la < lb ? -1 : la > lb ? 1 : 0;
 }
-static WINAPI int tt_UrlCompareA(const char *a, const char *b, BOOL i) { return url_compare(a, b, i); }
-static WINAPI int tt_UrlCompareW(const WCHAR *a, const WCHAR *b, BOOL i) { return url_compare(a, b, i); }
+static WINAPI int tt_UrlCompareA(const char *a, const char *b, BOOL i)
+{
+    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -2; }
+    return url_compare(a, b, i);
+}
+static WINAPI int tt_UrlCompareW(const WCHAR *a, const WCHAR *b, BOOL i)
+{
+    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -2; }
+    return url_compare(a, b, i);
+}
 static WINAPI HRESULT tt_UrlCreateFromPathW(const WCHAR *p, WCHAR *o, DWORD *n, DWORD r)
 {
-    (void)r;
-    if (!p || !o || !n) return E_INVALIDARG;
+    if (!p || !o || !n || !*n || r) return E_INVALIDARG;
     wstr s;
     HRESULT hr = create_from_path(p, s);
     return out_str(s, o, n, hr);
 }
 static WINAPI HRESULT tt_UrlCreateFromPathA(const char *p, char *o, DWORD *n, DWORD r)
 {
-    (void)r;
-    if (!p || !o || !n) return E_INVALIDARG;
+    if (!p || !o || !n || !*n || r) return E_INVALIDARG;
+    if (*n > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     std::string s;
     HRESULT hr = create_from_path(p, s);
     return out_str(s, o, n, hr);
@@ -887,6 +895,7 @@ static WINAPI HRESULT tt_UrlEscapeW(const WCHAR *url, WCHAR *out, DWORD *len, DW
 static WINAPI HRESULT tt_UrlEscapeA(const char *url, char *out, DWORD *len, DWORD flags)
 {
     if (!url || !out || !len || !*len) return E_INVALIDARG;
+    if (*len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (flags & F_AS_UTF8) return E_NOTIMPL;   /* W only */
     wstr r;
     escape_into(bytes_to_w(url).c_str(), flags, r);
@@ -897,14 +906,18 @@ template <class C> static HRESULT url_unescape(C *url, C *out, DWORD *len, DWORD
 {
     if (!url) return E_INVALIDARG;
     bool inplace = flags & F_UNESCAPE_INPLACE;
-    if (!inplace && (!out || !len)) return E_INVALIDARG;
+    if (!inplace && (!out || !len || !*len)) return E_INVALIDARG;
     std::basic_string<C> r;
     unescape_into(url, flags, utf8, r);
     if (inplace) { for (size_t i = 0; i <= r.size(); i++) url[i] = r.c_str()[i]; return S_OK; }
     return copy_out(r, out, len);
 }
 static WINAPI HRESULT tt_UrlUnescapeW(WCHAR *url, WCHAR *out, DWORD *len, DWORD flags) { return url_unescape(url, out, len, flags, flags & F_AS_UTF8); }
-static WINAPI HRESULT tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags) { return url_unescape(url, out, len, flags, false); }
+static WINAPI HRESULT tt_UrlUnescapeA(char *url, char *out, DWORD *len, DWORD flags)
+{
+    if (!(flags & F_UNESCAPE_INPLACE) && len && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    return url_unescape(url, out, len, flags, false);
+}
 
 /* UrlCanonicalize */
 static WINAPI HRESULT tt_UrlCanonicalizeW(const WCHAR *url, WCHAR *out, DWORD *len, DWORD flags)
@@ -918,6 +931,7 @@ static WINAPI HRESULT tt_UrlCanonicalizeW(const WCHAR *url, WCHAR *out, DWORD *l
 static WINAPI HRESULT tt_UrlCanonicalizeA(const char *url, char *out, DWORD *len, DWORD flags)
 {
     if (!url || !out || !len || !*len) return E_INVALIDARG;
+    if (*len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!*url) { *out = 0; *len = 0; return S_OK; }
     wstr r;
     canonicalize(bytes_to_w(url).c_str(), flags, r);
@@ -947,6 +961,7 @@ static WINAPI HRESULT tt_UrlCombineW(const WCHAR *base, const WCHAR *rel, WCHAR 
 static WINAPI HRESULT tt_UrlCombineA(const char *base, const char *rel, char *out, DWORD *len, DWORD flags)
 {
     if (!base || !rel || !len) return E_INVALIDARG;
+    if (out && *len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     wstr pre, r;
     combine(bytes_to_w(base).c_str(), bytes_to_w(rel).c_str(), flags, pre);
     HRESULT hr = combine_out(pre, flags, r, len, out != nullptr);

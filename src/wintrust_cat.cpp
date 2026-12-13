@@ -1272,7 +1272,11 @@ static WINAPI LONG tt_WintrustCertificateTrust(PROV_DATA *pd)
 }
 static WINAPI BOOL tt_SoftpubCheckCert(PROV_DATA *pd, DWORD idx, BOOL counter, DWORD cidx)
 {
-    if (!pd || !tt_mem_readable(pd, sizeof *pd) || idx >= pd->csSigners || !pd->pasSigners)
+    if (!pd || !tt_mem_readable(pd, sizeof *pd))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256)
+        return TRUE;
+    if (idx >= pd->csSigners || !pd->pasSigners)
         return fail(ERROR_INVALID_PARAMETER);
     if (counter) {
         const PROV_SGNR &s = pd->pasSigners[idx];
@@ -1283,12 +1287,14 @@ static WINAPI BOOL tt_SoftpubCheckCert(PROV_DATA *pd, DWORD idx, BOOL counter, D
 }
 static WINAPI LONG tt_SoftpubDefCertInit(PROV_DATA *pd)
 {
-    if (!pd) return (LONG)E_INVALIDARG_;
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
+    if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) return 1; /* S_FALSE */
     return 0;
 }
 static WINAPI LONG tt_SoftpubCleanup(PROV_DATA *pd)
 {
     if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
+    if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) return 1; /* S_FALSE */
     if (pd->pPDSip && pd->psPfns && tt_mem_writable(pd->pPDSip, sizeof(PROVDATA_SIP_)) &&
         tt_mem_readable(pd->psPfns, offsetof(CRYPT_PROVIDER_FUNCTIONS_, pfnFree) + sizeof(void *))) {
         PROVDATA_SIP_ *sip = (PROVDATA_SIP_ *)pd->pPDSip;
@@ -1315,7 +1321,15 @@ static WINAPI LONG tt_HTTPSFinalProv(PROV_DATA *pd) { return tt_SoftpubAuthentic
 static WINAPI LONG tt_GenericChainCertificateTrust(PROV_DATA *pd) { return tt_WintrustCertificateTrust(pd); }
 static WINAPI LONG tt_GenericChainFinalProv(PROV_DATA *pd) { return tt_SoftpubAuthenticode(pd); }
 static WINAPI LONG tt_DriverInitializePolicy(PROV_DATA *pd) { return tt_SoftpubInitialize(pd); }
-static WINAPI LONG tt_DriverFinalPolicy(PROV_DATA *pd) { return tt_SoftpubAuthenticode(pd); }
+static WINAPI LONG tt_DriverFinalPolicy(PROV_DATA *pd)
+{
+    if (!pd || !tt_mem_readable(pd, sizeof *pd)) return (LONG)E_INVALIDARG_;
+    if (pd->cbStruct < sizeof *pd || pd->cbStruct > sizeof *pd + 256) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+    return tt_SoftpubAuthenticode(pd);
+}
 static WINAPI LONG tt_DriverCleanupPolicy(PROV_DATA *pd) { return tt_SoftpubCleanup(pd); }
 static WINAPI LONG tt_OfficeInitializePolicy(PROV_DATA *pd)
 {
@@ -1405,12 +1419,13 @@ static WINAPI BOOL tt_WintrustSetRegPolicyFlags(DWORD flags)
         rclose(k);
     }
     if (r != 0) return fail((DWORD)r);
+    tt_set_last_error(0);
     return TRUE;
 }
 
 static WINAPI void tt_WintrustGetRegPolicyFlags(DWORD *pdwPolicyFlags)
 {
-    if (!pdwPolicyFlags || !tt_mem_readable(pdwPolicyFlags, sizeof *pdwPolicyFlags)) return;
+    if (!pdwPolicyFlags || !tt_mem_writable(pdwPolicyFlags, sizeof *pdwPolicyFlags)) return;
     *pdwPolicyFlags = WTPF_DEFAULT_STATE;
     auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto rquery = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
@@ -1423,6 +1438,7 @@ static WINAPI void tt_WintrustGetRegPolicyFlags(DWORD *pdwPolicyFlags)
         rclose(k);
         if (r == 0 && sz == sizeof val) {
             *pdwPolicyFlags = val;
+            tt_set_last_error(0);
             return;
         }
     }
@@ -1712,6 +1728,8 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
             f.pfnCertCheckPolicy = tt_SoftpubCheckCert;
             f.pfnFinalPolicy = tt_SoftpubAuthenticode;
             f.pfnCleanupPolicy = tt_OfficeCleanupPolicy;
+        } else {
+            return FALSE;
         }
     }
 
@@ -1822,16 +1840,19 @@ static WINAPI BOOL tt_TrustIsCertificateSelfSigned(const CERT_CONTEXT *c, DWORD 
 
 static WINAPI const WCHAR *tt_WTHelperGetFileName(WINTRUST_DATA_ *d)
 {
-    if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *)) || !d->pChoice) return nullptr;
+    if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *))) return nullptr;
+    if (!d->pChoice) return (const WCHAR *)u"";
     if (d->dwUnionChoice == 1 /* WTD_CHOICE_FILE */) {
-        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_FILE_INFO_, hFile))) return nullptr;
-        return ((WINTRUST_FILE_INFO_ *)d->pChoice)->pcwszFilePath;
+        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_FILE_INFO_, hFile))) return (const WCHAR *)u"";
+        const WCHAR *p = ((WINTRUST_FILE_INFO_ *)d->pChoice)->pcwszFilePath;
+        return p ? p : (const WCHAR *)u"";
     }
     if (d->dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */) {
-        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_CATALOG_INFO_, hMemberFile))) return nullptr;
-        return ((WINTRUST_CATALOG_INFO_ *)d->pChoice)->pcwszMemberFilePath;
+        if (!tt_mem_readable(d->pChoice, offsetof(WINTRUST_CATALOG_INFO_, hMemberFile))) return (const WCHAR *)u"";
+        const WCHAR *p = ((WINTRUST_CATALOG_INFO_ *)d->pChoice)->pcwszMemberFilePath;
+        return p ? p : (const WCHAR *)u"";
     }
-    return nullptr;
+    return (const WCHAR *)u"";
 }
 
 static WINAPI HANDLE tt_WTHelperGetFileHandle(WINTRUST_DATA_ *d)
@@ -1990,7 +2011,7 @@ static WINAPI LONG tt_FindCertsByIssuer(CERT_CHAIN_ *pCertChains, DWORD *pcbCert
     if (!pcbCertChains || !pcCertChains ||
         !tt_mem_writable(pcbCertChains, sizeof(DWORD)) || !tt_mem_writable(pcCertChains, sizeof(DWORD)))
         return (LONG)E_INVALIDARG_;
-    if (cbEncodedIssuerName > 0 && (!pbEncodedIssuerName || !tt_mem_readable(pbEncodedIssuerName, cbEncodedIssuerName)))
+    if (cbEncodedIssuerName > 0 && (!pbEncodedIssuerName || !tt_mem_readable(pbEncodedIssuerName, 1)))
         return (LONG)E_INVALIDARG_;
     std::string purpose_oid;
     if (pwszPurpose) {
@@ -2019,6 +2040,7 @@ static WINAPI LONG tt_FindCertsByIssuer(CERT_CHAIN_ *pCertChains, DWORD *pcbCert
             if (cbEncodedIssuerName > 0) {
                 const BLOB &iss = c->pCertInfo->Issuer;
                 if (iss.cbData != cbEncodedIssuerName || !iss.pbData ||
+                    !tt_mem_readable(pbEncodedIssuerName, cbEncodedIssuerName) ||
                     memcmp(iss.pbData, pbEncodedIssuerName, cbEncodedIssuerName) != 0)
                     continue;
             }
@@ -2079,6 +2101,7 @@ static WINAPI LONG tt_FindCertsByIssuer(CERT_CHAIN_ *pCertChains, DWORD *pcbCert
     if (matches.empty()) {
         *pcbCertChains = 0;
         *pcCertChains = 0;
+        tt_set_last_error(E_NOT_FOUND);
         return (LONG)E_NOT_FOUND; /* CRYPT_E_NOT_FOUND */
     }
 
@@ -2250,6 +2273,7 @@ static WINAPI LONG tt_mscat32DllRegisterServer(void)
 
 static WINAPI LONG tt_mscat32DllUnregisterServer(void)
 {
+    DWORD saved = tt_get_last_error();
     typedef BOOL (WINAPI *unreg_oid_t)(DWORD, const char *, const char *);
     auto fn_unreg = (unreg_oid_t)tt_builtin_lookup("crypt32", "CryptUnregisterOIDFunction");
     if (fn_unreg) {
@@ -2259,6 +2283,7 @@ static WINAPI LONG tt_mscat32DllUnregisterServer(void)
         fn_unreg(1, "CryptDllDecodeObject", OID_CAT_MEMBERINFO);
     }
     unregister_sip_guid(GUID_SIP_CATALOG);
+    tt_set_last_error(saved);
     return 0; /* S_OK */
 }
 
@@ -2655,8 +2680,12 @@ static WINAPI BOOL tt_IsCatalogFile(HANDLE hFile, WCHAR *pwszFileName)
 static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, ULONG_PTR hProv, DWORD dwPublicVersion, DWORD dwEncodingType)
 {
     (void)hProv;
-    if (!pwszFileName || !*pwszFileName) {
+    if (!pwszFileName) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return (HANDLE)(intptr_t)-1;
+    }
+    if (!*pwszFileName) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (HANDLE)(intptr_t)-1;
     }
     DWORD mode = fdwOpenFlags & 0xFFFF;
@@ -2679,20 +2708,24 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
         }
     }
     if (mode == 4 /* CRYPTCAT_OPEN_EXISTING */ && !file_exists) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND_);
+        std::string parent = upath;
+        size_t sl = parent.find_last_of('/');
+        struct stat pst;
+        bool parent_missing = (sl != std::string::npos && sl > 0 && stat(parent.substr(0, sl).c_str(), &pst) != 0);
+        tt_set_last_error(parent_missing ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND_);
         return (HANDLE)(intptr_t)-1;
     }
     if (mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) {
         int fd = open(upath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
+            tt_set_last_error((errno == ENOENT || errno == ENOTDIR) ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED);
             return (HANDLE)(intptr_t)-1;
         }
         close(fd);
     } else if (!file_exists) {
         int fd = open(upath.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
         if (fd < 0) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
+            tt_set_last_error((errno == ENOENT || errno == ENOTDIR) ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED);
             return (HANDLE)(intptr_t)-1;
         }
         close(fd);
@@ -3206,8 +3239,12 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
 {
     if (!pwszFilePath) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     size_t path_len = 0;
-    if (!tt_safe_wcsnlen(pwszFilePath, 32768, &path_len) || path_len == 0 || path_len >= 32768) {
+    if (!tt_safe_wcsnlen(pwszFilePath, 32768, &path_len) || path_len >= 32768) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (path_len == 0) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return nullptr;
     }
     std::vector<WCHAR> path_copy(path_len + 1, 0);
@@ -3228,7 +3265,20 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
 
     HANDLE hf = fn_create(path_copy.data(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,
                           nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (!hf || hf == (HANDLE)(intptr_t)-1) return nullptr;
+    if (!hf || hf == (HANDLE)(intptr_t)-1) {
+        if (tt_get_last_error() == ERROR_FILE_NOT_FOUND_) {
+            std::string w8 = w2u(path_copy.data());
+            if (char *u = tt_win_to_unix(w8.c_str())) {
+                std::string upath = u;
+                free(u);
+                size_t sl = upath.find_last_of('/');
+                struct stat pst;
+                if (sl != std::string::npos && sl > 0 && stat(upath.substr(0, sl).c_str(), &pst) != 0)
+                    tt_set_last_error(ERROR_PATH_NOT_FOUND);
+            }
+        }
+        return nullptr;
+    }
 
     int64_t fsz = 0;
     if (!fn_size(hf, &fsz) || fsz < 0 || (uint64_t)fsz > MAX_CDF_FILE_BYTES) {
@@ -4147,7 +4197,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATCDFEnumAttributesWithCDFTag(CRYPTCA
 /* ---- WVTAsn1* DER encoders and decoders (CryptEncodeObject / CryptDecodeObject callbacks) ---- */
 static bool wvt_valid_enc(DWORD enc)
 {
-    return (enc & 0xFFFFu) == 1u /* X509_ASN_ENCODING */ || (enc & 0xFFFF0000u) == 0x10000u /* PKCS_7_ASN_ENCODING */;
+    return (enc & 0x00010001u /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */) != 0;
 }
 
 static BOOL wvt_put_encoded(const std::vector<BYTE> &der, BYTE *pbEncoded, DWORD *pcbEncoded)
@@ -4156,6 +4206,7 @@ static BOOL wvt_put_encoded(const std::vector<BYTE> &der, BYTE *pbEncoded, DWORD
     if (der.size() > 0x7FFFFFFFu) return fail(E_ASN1_LARGE);
     if (!pbEncoded) {
         *pcbEncoded = (DWORD)der.size();
+        tt_set_last_error(0);
         return TRUE;
     }
     if (*pcbEncoded < der.size()) {
@@ -4167,6 +4218,7 @@ static BOOL wvt_put_encoded(const std::vector<BYTE> &der, BYTE *pbEncoded, DWORD
         memcpy(pbEncoded, der.data(), der.size());
     }
     *pcbEncoded = (DWORD)der.size();
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -4563,8 +4615,8 @@ static WINAPI BOOL tt_WVTAsn1SpcFinancialCriteriaInfoDecode(DWORD enc, const cha
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t1, t2;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
     if (!r.expect(0x01, t1) || !r.expect(0x01, t2)) return fail(r.err);
     if (t1.len != 1 || t2.len != 1 || r.more()) return fail(E_ASN1_CORRUPT);
@@ -4668,8 +4720,8 @@ static WINAPI BOOL tt_WVTAsn1SpcPeImageDataDecode(DWORD enc, const char *type, c
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t_bits, t_file;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
 
     bool has_flags = false;
@@ -4784,8 +4836,8 @@ static WINAPI BOOL tt_WVTAsn1SpcIndirectDataContentDecode(DWORD enc, const char 
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t_data, t_di;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
     if (!r.expect(0x30, t_data) || !r.expect(0x30, t_di)) return fail(r.err);
     if (r.more()) return fail(E_ASN1_CORRUPT);
@@ -4892,8 +4944,8 @@ static WINAPI BOOL tt_WVTAsn1SpcSpOpusInfoDecode(DWORD enc, const char *type, co
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t_prog, t_more, t_pub;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
 
     bool has_prog = false, has_more = false, has_pub = false;
@@ -4966,8 +5018,8 @@ static WINAPI BOOL tt_WVTAsn1CatMemberInfoDecode(DWORD enc, const char *type, co
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t_guid, t_ver;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
     if (!r.expect(0x1E, t_guid) || !r.expect(0x02, t_ver)) return fail(r.err);
     if (r.more()) return fail(E_ASN1_CORRUPT);
@@ -5014,8 +5066,8 @@ static WINAPI BOOL tt_WVTAsn1CatNameValueDecode(DWORD enc, const char *type, con
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t_tag, t_flags, t_val;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
     if (!r.expect(0x1E, t_tag) || !r.expect(0x02, t_flags) || !r.expect(0x04, t_val)) return fail(r.err);
     if (r.more()) return fail(E_ASN1_CORRUPT);
@@ -5109,8 +5161,8 @@ static WINAPI BOOL tt_WVTAsn1CatMemberInfo2Decode(DWORD enc, const char *type, c
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t1, t2;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
     if (!r.expect(0x02, t1) || !r.expect(0x02, t2)) return fail(r.err);
     if (r.more()) return fail(E_ASN1_CORRUPT);
@@ -5209,8 +5261,8 @@ static WINAPI BOOL tt_WVTAsn1SpcSigInfoDecode(DWORD enc, const char *type, const
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t_ver, t_guid, tr[5];
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
     if (!r.expect(0x02, t_ver) || !r.expect(0x04, t_guid)) return fail(r.err);
     if (t_guid.len != sizeof(WVT_GUID_467_)) return fail(E_ASN1_CORRUPT);
@@ -5256,8 +5308,8 @@ static WINAPI BOOL tt_WVTAsn1SpcSpAgencyInfoDecode(DWORD enc, const char *type, 
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     std::vector<WCHAR> disp_w;
     bool has_disp = false;
     WvtDerReader r(seq.v, seq.len);
@@ -5310,8 +5362,8 @@ static WINAPI BOOL tt_WVTAsn1SpcStatementTypeDecode(DWORD enc, const char *type,
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     std::vector<std::string> oids;
     WvtDerReader r(seq.v, seq.len);
     while (r.more()) {
@@ -5403,8 +5455,8 @@ static WINAPI BOOL tt_WVTAsn1SealingSignatureAttributeDecode(DWORD enc, const ch
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t_ver, t_idx, t_alg, t_dig;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
     if (!r.expect(0x02, t_ver) || !r.expect(0x02, t_idx) || !r.expect(0x30, t_alg) || !r.expect(0x04, t_dig))
         return fail(r.err);
@@ -5475,8 +5527,8 @@ static WINAPI BOOL tt_WVTAsn1SealingTimestampAttributeDecode(DWORD enc, const ch
     if (!wvt_prepare_decode_input(enc, pbEncoded, cbEncoded, dwFlags, pcbStructInfo, snap, src)) return FALSE;
     tlv seq, t_ver, t_idx, t_tok;
     DWORD err = 0;
+    if (src[0] != 0x30) return fail(E_ASN1_BADTAG);
     if (!wvt_der_read(src, cbEncoded, seq, &err)) return fail(err);
-    if (seq.tag != 0x30) return fail(E_ASN1_BADTAG);
     WvtDerReader r(seq.v, seq.len);
     if (!r.expect(0x02, t_ver) || !r.expect(0x02, t_idx) || !r.expect(0x04, t_tok)) return fail(r.err);
     if (r.more()) return fail(E_ASN1_CORRUPT);

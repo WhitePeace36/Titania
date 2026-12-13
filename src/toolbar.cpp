@@ -1152,7 +1152,11 @@ static WINAPI HANDLE tt_CreateMappedBitmap(HINSTANCE inst, INT_PTR id, UINT flag
     (void)flags;
     UI("user32", LoadImageW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *, UINT, int, int, UINT));
     HANDLE bmp = LoadImageW_(inst, (const WCHAR *)id, 0 /* IMAGE_BITMAP */, 0, 0, 0x2000 /* LR_CREATEDIBSECTION */);
-    if (!bmp) return nullptr;
+    if (!bmp) {
+        if (!inst && tt_get_last_error() == 1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */)
+            tt_set_last_error(1812 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        return nullptr;
+    }
     COLORMAP_ def[4] = { { 0x000000, syscolor(COLOR_BTNTEXT) }, { 0x808080, syscolor(COLOR_BTNSHADOW) }, { 0xC0C0C0, syscolor(COLOR_BTNFACE) },
                          { 0xFFFFFF, syscolor(COLOR_BTNHIGHLIGHT) } };
     if (!map) { map = def; nmaps = 4; }

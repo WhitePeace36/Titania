@@ -218,6 +218,8 @@ bool ctl_parse(cdata *d, DWORD *err)
 cdata *data_from_der(ctype t, const BYTE *der, size_t n, DWORD *err)
 {
     if (!der || !n) { *err = E_ASN1_EOD; return nullptr; }
+    if (!tt_mem_readable(der, n)) { *err = 0xC0000005u; return nullptr; }
+    if (der[0] != 0x30) { *err = E_ASN1_BADTAG; return nullptr; }
     tlv w;
     if (!der_read(der, n, w, err)) return nullptr;
     cdata *d = new cdata();
@@ -1030,12 +1032,17 @@ static WINAPI void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR 
 }
 static WINAPI void *tt_CertOpenSystemStoreW(ULONG_PTR prov, const WCHAR *name)
 {
-    if (!name) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    size_t nlen = 0;
+    if (!name || !tt_safe_cwcsnlen(name, 512, &nlen) || nlen == 0) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    for (size_t i = 0; i < nlen; i++) if (name[i] == '\\' || name[i] == '/') return (void *)(intptr_t)fail(E_INVALIDARG_);
     return tt_CertOpenStore((const char *)10, 0, prov, 0x10000 /* CERT_SYSTEM_STORE_CURRENT_USER */, name);
 }
 static WINAPI void *tt_CertOpenSystemStoreA(ULONG_PTR prov, const char *name)
 {
-    if (!name) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    if (!name) { tt_set_last_error(0); return nullptr; }
+    size_t nlen = 0;
+    if (!tt_safe_cstrnlen(name, 512, &nlen) || nlen == 0) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    for (size_t i = 0; i < nlen; i++) if (name[i] == '\\' || name[i] == '/') return (void *)(intptr_t)fail(E_INVALIDARG_);
     return tt_CertOpenStore((const char *)9, 0, prov, 0x10000, name);
 }
 static WINAPI void *tt_CertDuplicateStore(void *h) { store *s = as_store(h); if (s) store_addref(s); return h; }
@@ -1054,6 +1061,7 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
  * events are accepted (and signalled on our own changes only) */
 static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const void *para)
 {
+    if (ctrl < 1 || ctrl > 5) return fail(ERROR_CALL_NOT_IMPLEMENTED);
     store *s = as_store(h);
     if (!s) return fail(ERROR_INVALID_HANDLE);
     switch (ctrl) {
@@ -1127,9 +1135,13 @@ static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *
 static const void *create_ctx(ctype t, DWORD enc, const BYTE *der, DWORD n)
 {
     if (tt_debug >= 2) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u)\n", (int)t, (unsigned)enc, (unsigned)n);
+    if (n > 0 && (!der || !tt_mem_readable(der, n))) {
+        return (void *)(intptr_t)fail(0xC0000005u);
+    }
     if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) {
-        if (tt_debug) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)E_INVALIDARG_);
-        return (void *)(intptr_t)fail(E_INVALIDARG_);
+        DWORD e = (t != CT_CTL && enc != 0) ? (DWORD)ERROR_FILE_NOT_FOUND : (t == CT_CTL && enc != 0) ? (DWORD)ERROR_INVALID_DATA : (DWORD)E_INVALIDARG_;
+        if (tt_debug) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)e);
+        return (void *)(intptr_t)fail(e);
     }
     DWORD err = 0;
     cdata *d = data_from_der(t, der, n, &err);
@@ -1158,21 +1170,24 @@ static WINAPI const void *tt_CertCreateContext(DWORD type, DWORD enc, const BYTE
 static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, DWORD disp, const void **out)
 {
     if (out) *out = nullptr;
+    if (n > 0 && (!der || !tt_mem_readable(der, n))) return fail(0xC0000005u);
     store *s = h ? as_store(h) : nullptr;
-    if (h && !s) {
-        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
-        return fail(E_INVALIDARG_);
-    }
     if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) {
-        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
-        return fail(E_INVALIDARG_);
+        DWORD e = (t != CT_CTL && enc != 0) ? (DWORD)ERROR_FILE_NOT_FOUND : (t == CT_CTL && enc != 0) ? (DWORD)ERROR_INVALID_DATA : (DWORD)E_INVALIDARG_;
+        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)e);
+        return fail(e);
     }
     DWORD err = 0;
     cdata *d = data_from_der(t, der, n, &err);
     if (!d) {
-        DWORD e = err ? err : E_ASN1_CORRUPT;
+        DWORD e = (t == CT_CTL) ? (DWORD)ERROR_INVALID_DATA : (err ? err : (DWORD)E_ASN1_CORRUPT);
         if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)e);
         return fail(e);
+    }
+    if (h && !s) {
+        data_release(d);
+        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
+        return fail(E_INVALIDARG_);
     }
     if (!s) {   /* a NULL store: a detached context outside any store (Windows allows it) */
         if (disp < ADD_NEW || disp > ADD_NEWER_INHERIT) {
@@ -1202,6 +1217,12 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
     if (out) *out = nullptr;
     store *s = h ? as_store(h) : nullptr;
     context *c = as_ctx(pub);
+    if (pub && !c) {
+        if (!tt_mem_readable(pub, sizeof(CERT_CONTEXT))) return fail(0xC0000005u);
+        DWORD enc = 0;
+        memcpy(&enc, pub, sizeof(enc));
+        return fail(enc ? (DWORD)E_ASN1_EOD : 0xC0000005u);
+    }
     if ((h && !s) || (!s && link) || !c || c->d->type != t) {
         if (tt_debug) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)E_INVALIDARG_);
         return fail(E_INVALIDARG_);
@@ -1617,8 +1638,8 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
 {
     (void)para;
     DWORD loc = (flags >> 16) & 0xFF;
-    if (!cb) return fail(E_INVALIDARG_);
-    if (!loc || loc > LOC_LM_ENT) return fail(E_INVALIDARG_);
+    if (!cb) return fail(ERROR_FILE_NOT_FOUND);
+    if (!loc || loc > LOC_LM_ENT) return fail(flags ? (DWORD)ERROR_FILE_NOT_FOUND : (DWORD)E_INVALIDARG_);
     std::vector<std::string> names = { "MY", "Root", "Trust", "CA", "TrustedPublisher", "Disallowed", "AuthRoot", "TrustedPeople" };
     HANDLE k = nullptr;
     std::vector<WCHAR> base = u2w(std::string(loc_path(loc)).substr(0, strlen(loc_path(loc)) - 1));

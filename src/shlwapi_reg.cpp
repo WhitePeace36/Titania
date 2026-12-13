@@ -62,6 +62,7 @@ const WCHAR *opt(const wstr &s, const char *orig) { return orig ? s.c_str() : nu
  * the expanded one is left empty (ERROR_MORE_DATA) */
 LONG query_value(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *len)
 {
+    if (!k) return ERROR_INVALID_PARAMETER_;
     if (data && !len) return ERROR_INVALID_PARAMETER_;
     DWORD t = 0, n = 0;
     LONG r = reg_query(k, name, &t, nullptr, &n);
@@ -123,6 +124,7 @@ LONG query_value_a(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *
 }
 LONG get_value(HANDLE k, const WCHAR *sub, const WCHAR *name, DWORD *type, void *data, DWORD *len, bool ansi)
 {
+    if (!k) return ERROR_INVALID_PARAMETER_;
     Key key;
     LONG r = reg_open(k, sub, KEY_READ_, &key.h);
     if (r) return r;
@@ -275,10 +277,11 @@ static WINAPI LONG tt_SHDeleteValueA(HANDLE k, const char *sub, const char *v) {
 static WINAPI LONG tt_SHCopyKeyW(HANDLE src, const WCHAR *sub, HANDLE dst, DWORD reserved)
 {
     (void)reserved;
-    if (!dst) return ERROR_INVALID_PARAMETER_;
     Key s;
     LONG r = reg_open(src, sub, KEY_READ_, &s.h);
-    return r ? r : copy_key(s.h, dst);
+    if (r) return r;
+    if (!dst) return ERROR_INVALID_PARAMETER_;
+    return copy_key(s.h, dst);
 }
 static WINAPI LONG tt_SHCopyKeyA(HANDLE src, const char *sub, HANDLE dst, DWORD reserved) { wstr s = to_w(sub); return tt_SHCopyKeyW(src, opt(s, sub), dst, reserved); }
 static WINAPI LONG tt_SHEnumKeyExW(HANDLE k, DWORD i, WCHAR *name, DWORD *len) { return reg_enum_key(k, i, name, len); }
@@ -294,6 +297,7 @@ static WINAPI LONG tt_SHEnumValueW(HANDLE k, DWORD i, WCHAR *name, DWORD *nlen, 
 }
 static WINAPI LONG tt_SHEnumValueA(HANDLE k, DWORD i, char *name, DWORD *nlen, DWORD *t, void *d, DWORD *dlen)
 {
+    if (!k) return ERROR_INVALID_PARAMETER_;
     WCHAR w[16384]; DWORD n = 16384, type = 0, dn = 0;
     LONG r = reg_enum_value(k, i, w, &n, &type, nullptr, &dn);
     if (r) return r;
@@ -327,11 +331,13 @@ static WINAPI LONG tt_SHQueryInfoKeyA(HANDLE k, DWORD *subs, DWORD *maxsub, DWOR
  * back expanded, as REG_SZ) */
 static WINAPI LONG tt_SHRegGetValueW(HANDLE k, const WCHAR *sub, const WCHAR *v, DWORD flags, DWORD *t, void *d, DWORD *n)
 {
+    if (!k || (flags & ~0x3003FFFFu)) return ERROR_INVALID_PARAMETER_;
     if ((flags & SRRF_RT_ANY) == SRRF_RT_REG_EXPAND_SZ && !(flags & SRRF_NOEXPAND)) return ERROR_INVALID_PARAMETER_;
     return ADV(RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)(k, sub, v, flags, t, d, n);
 }
 static WINAPI LONG tt_SHRegGetValueA(HANDLE k, const char *sub, const char *v, DWORD flags, DWORD *t, void *d, DWORD *n)
 {
+    if (!k || (flags & ~0x3003FFFFu)) return ERROR_INVALID_PARAMETER_;
     if ((flags & SRRF_RT_ANY) == SRRF_RT_REG_EXPAND_SZ && !(flags & SRRF_NOEXPAND)) return ERROR_INVALID_PARAMETER_;
     return ADV(RegGetValueA, LONG, HANDLE, const char *, const char *, DWORD, DWORD *, void *, DWORD *)(k, sub, v, flags, t, d, n);
 }

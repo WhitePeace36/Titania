@@ -746,10 +746,10 @@ static WINAPI BOOL tt_CryptMsgVerifyCountersignatureEncodedEx(ULONG_PTR prov, DW
 }
 static WINAPI BOOL tt_CryptMsgVerifyCountersignatureEncoded(ULONG_PTR prov, DWORD enc, const BYTE *si, DWORD sil, const BYTE *csi, DWORD csil, CERT_INFO *ci)
 {
-    if (!ci) return fail(E_INVALIDARG_);
+    if (!(enc & 0x10000) || !si || !csi || !ci) return fail(E_INVALIDARG_);
     /* the countersigner named by the certificate info */
     tlv t; DWORD err = 0; signer_t cs;
-    if (!csi || !der_read(csi, csil, t, &err) || !read_signer(t, cs, &err)) return fail(err ? err : E_INVALIDARG_);
+    if (!der_read(csi, csil, t, &err) || !read_signer(t, cs, &err)) return fail(err ? err : E_INVALIDARG_);
     if (cs.id_choice == 1 && (cs.issuer.size() != ci->Issuer.cbData || memcmp(cs.issuer.data(), ci->Issuer.pbData, ci->Issuer.cbData) ||
                               !same_serial(cs.serial.data(), (DWORD)cs.serial.size(), ci->SerialNumber.pbData, ci->SerialNumber.cbData)))
         return fail(E_SIGNER_NOT_FOUND);

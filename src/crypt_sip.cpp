@@ -452,7 +452,7 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
     std::vector<unsigned char> data;
     bool ok = have_handle ? read_handle_all(hFileIn, data) : read_file_w(fileName, data);
     if (!ok) {
-        tt_set_last_error(have_handle ? ERROR_INVALID_HANDLE : ERROR_FILE_NOT_FOUND_);
+        tt_set_last_error(have_handle ? ERROR_INVALID_PARAMETER : ERROR_FILE_NOT_FOUND_);
         return false;
     }
 
@@ -605,7 +605,7 @@ static bool pe_get_cert_entry(const std::vector<unsigned char> &f, DWORD index,
 static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pdwEncodingType, DWORD dwIndex, DWORD *pcbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo ||
+        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096 ||
         !pdwEncodingType || !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType) ||
         !pcbSignedDataMsg || !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg))
         return fail(ERROR_INVALID_PARAMETER);
@@ -680,7 +680,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 {
     (void)dwEncodingType;
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo ||
+        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096 ||
         !pdwIndex || !tt_mem_writable(pdwIndex, sizeof *pdwIndex) ||
         !cbSignedDataMsg || cbSignedDataMsg > MAX_SIP_BLOB_BYTES ||
         !pbSignedDataMsg || !tt_mem_readable(pbSignedDataMsg, cbSignedDataMsg))
@@ -801,7 +801,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD dwIndex)
 {
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo)
+        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096)
         return fail(ERROR_INVALID_PARAMETER);
 
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
@@ -855,7 +855,7 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
 static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pcbIndirectData, SIP_INDIRECT_DATA_ *pIndirectData)
 {
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo ||
+        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096 ||
         !pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData))
         return fail(ERROR_INVALID_PARAMETER);
 
@@ -928,7 +928,7 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 {
     size_t oid_len = 0;
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        pSubjectInfo->cbSize < sizeof *pSubjectInfo ||
+        pSubjectInfo->cbSize < sizeof *pSubjectInfo || pSubjectInfo->cbSize > 4096 ||
         !pIndirectData || !tt_mem_readable(pIndirectData, sizeof *pIndirectData) ||
         !pIndirectData->DigestAlgorithm.pszObjId ||
         !tt_safe_cstrnlen(pIndirectData->DigestAlgorithm.pszObjId, 256, &oid_len) || oid_len == 0 ||

@@ -171,7 +171,8 @@ bool sign_data(EVP_PKEY *k, const char *alg_oid, const BYTE *d, size_t n, std::v
 static WINAPI BOOL tt_CryptSignCertificate(ULONG_PTR h, DWORD spec, DWORD enc, const BYTE *tbs, DWORD n, ALGID *alg, const void *extra, BYTE *sig, DWORD *len)
 {
     (void)extra;
-    if (!alg || !alg->pszObjId || !len) return fail(E_INVALIDARG_);
+    if (!alg || !len) return fail(E_INVALIDARG_);
+    if (!alg->pszObjId) return fail(NTE_BAD_ALGID_);
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     EVP_PKEY *k = key_of_handle(h, spec);
     if (!k) return fail(capi_is_prov(h) ? NTE_NO_KEY_ : ERROR_INVALID_HANDLE);
@@ -322,15 +323,16 @@ bool pfx_mac_ok(PKCS12 *p12, const WCHAR *pw, std::string &utf8, const char **us
 static WINAPI BOOL tt_PFXIsPFXBlob(BLOB *b)
 {
     PKCS12 *p12 = nullptr;
-    if (!pfx_parse(b, nullptr, &p12)) return FALSE;
+    if (!pfx_parse(b, nullptr, &p12)) { tt_set_last_error(0); return FALSE; }
     PKCS12_free(p12);
     return TRUE;
 }
 static WINAPI BOOL tt_PFXVerifyPassword(BLOB *b, const WCHAR *pw, DWORD flags)
 {
     (void)flags;
+    if (!b) return fail(ERROR_INVALID_PARAMETER);
     PKCS12 *p12 = nullptr;
-    if (!pfx_parse(b, pw, &p12)) return FALSE;
+    if (!pfx_parse(b, pw, &p12)) return fail(E_BAD_ENCODE);
     std::string u; const char *use;
     BOOL r = pfx_mac_ok(p12, pw, u, &use);
     PKCS12_free(p12);
@@ -422,7 +424,8 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
 static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *pw, void *res, DWORD flags)
 {
     (void)res;
-    if (!store_is(store) || !out) return fail(E_INVALIDARG_);
+    if (!out || (flags & ~0x7u)) return fail(ERROR_INVALID_PARAMETER);
+    if (!store_is(store)) return fail(E_INVALIDARG_);
     std::string u = pw ? w2u(pw) : "";
     std::vector<const CERT_CONTEXT *> certs = store_certs(store);
     EVP_PKEY *key = nullptr; X509 *keycert = nullptr;

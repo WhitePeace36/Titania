@@ -2503,6 +2503,7 @@ void oid_init()
 /* CryptFindOIDInfo: by OID string, name, algorithm id or CNG algorithm */
 static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWORD group)
 {
+    if (!key || keytype == 0 || keytype > 6) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
     pthread_once(&oid_once, oid_init);
     group &= 0xFFFF;   /* CRYPT_OID_INFO_OID_GROUP_BIT_LEN_MASK bits above */
     tt::ScopedLock lk(oid_info_lock);
@@ -3392,14 +3393,16 @@ static WINAPI BOOL tt_CryptUnregisterDefaultOIDFunction(DWORD enc, const char *f
 }
 static WINAPI BOOL tt_CryptRegisterOIDFunction(DWORD enc, const char *name, const char *oid, const WCHAR *dll, const char *fn)
 {
+    if (!name || !oid) return TRUE;
     size_t nlen = 0, dlen = 0, flen = 0;
-    if (!name || !oid || !tt_safe_strnlen(name, 1, 512, &nlen) || nlen == 0 || nlen >= 512) return fail(E_INVALIDARG_);
+    if (!tt_safe_strnlen(name, 1, 512, &nlen) || nlen >= 512) return fail(E_INVALIDARG_);
     if (((uintptr_t)oid >> 16)) {
         size_t olen = 0;
-        if (!tt_safe_strnlen(oid, 1, 512, &olen) || olen == 0 || olen >= 512) return fail(E_INVALIDARG_);
+        if (!tt_safe_strnlen(oid, 1, 512, &olen) || olen >= 512) return fail(E_INVALIDARG_);
     }
     if (dll && (!tt_safe_wcsnlen(dll, 1024, &dlen) || dlen >= 1024)) return fail(E_INVALIDARG_);
     if (fn && (!tt_safe_strnlen(fn, 1, 512, &flen) || flen >= 512)) return fail(E_INVALIDARG_);
+    if (nlen == 0) return TRUE;
     typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *cl_t)(HANDLE);
@@ -3425,11 +3428,12 @@ static WINAPI BOOL tt_CryptRegisterOIDFunction(DWORD enc, const char *name, cons
 static WINAPI BOOL tt_CryptUnregisterOIDFunction(DWORD enc, const char *name, const char *oid)
 {
     size_t nlen = 0;
-    if (!name || !oid || !tt_safe_strnlen(name, 1, 512, &nlen) || nlen == 0 || nlen >= 512) return fail(E_INVALIDARG_);
+    if (!name || !oid || !tt_safe_strnlen(name, 1, 512, &nlen) || nlen >= 512) return fail(E_INVALIDARG_);
     if (((uintptr_t)oid >> 16)) {
         size_t olen = 0;
-        if (!tt_safe_strnlen(oid, 1, 512, &olen) || olen == 0 || olen >= 512) return fail(E_INVALIDARG_);
+        if (!tt_safe_strnlen(oid, 1, 512, &olen) || olen >= 512) return fail(E_INVALIDARG_);
     }
+    if (nlen == 0) return TRUE;
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
     auto rdel = (rd_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
     if (!rdel) return fail(ERROR_FILE_NOT_FOUND);
@@ -3441,10 +3445,9 @@ static WINAPI BOOL tt_CryptUnregisterOIDFunction(DWORD enc, const char *name, co
 static WINAPI BOOL tt_CryptGetOIDFunctionValue(DWORD enc, const char *func, const char *oid, const WCHAR *val_name,
                                               DWORD *val_type, BYTE *val_data, DWORD *cb_data)
 {
-    if (!(enc & 0xFFFFu)) return TRUE;
+    if (!func || !oid || !val_name) return fail(E_INVALIDARG_);
     size_t flen = 0, vlen = 0;
-    if (!func || !oid || !val_name ||
-        !tt_safe_strnlen(func, 1, 512, &flen) || flen >= 512 ||
+    if (!tt_safe_strnlen(func, 1, 512, &flen) || flen >= 512 ||
         !tt_safe_wcsnlen(val_name, 512, &vlen) || vlen >= 512)
         return fail(ERROR_INVALID_PARAMETER);
     if (val_type && !tt_mem_writable(val_type, sizeof(DWORD)))
@@ -3474,18 +3477,18 @@ static WINAPI BOOL tt_CryptGetOIDFunctionValue(DWORD enc, const char *func, cons
 static WINAPI BOOL tt_CryptSetOIDFunctionValue(DWORD enc, const char *func, const char *oid, const WCHAR *val_name,
                                               DWORD val_type, const BYTE *val_data, DWORD cb_data)
 {
-    if (!(enc & 0xFFFFu)) return TRUE;
+    if (!func || !oid || !val_name) return fail(E_INVALIDARG_);
     size_t flen = 0, vlen = 0;
-    if (!func || !oid || !val_name ||
-        !tt_safe_strnlen(func, 1, 512, &flen) || flen >= 512 ||
+    if (!tt_safe_strnlen(func, 1, 512, &flen) || flen >= 512 ||
         !tt_safe_wcsnlen(val_name, 512, &vlen) || vlen >= 512)
         return fail(ERROR_INVALID_PARAMETER);
     if (cb_data > 0 && (!val_data || !tt_mem_readable(val_data, cb_data)))
-        return fail(ERROR_INVALID_PARAMETER);
+        return fail(998 /* ERROR_NOACCESS */);
     if (((uintptr_t)oid >> 16)) {
         size_t olen = 0;
         if (!tt_safe_strnlen(oid, 1, 512, &olen) || olen >= 512) return fail(ERROR_INVALID_PARAMETER);
     }
+    if (flen == 0) return TRUE;
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);

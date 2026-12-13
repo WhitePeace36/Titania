@@ -448,8 +448,8 @@ DWORD WINAPI worker(void *arg)
 
 MMRESULT check_hdr(wave_out *w, WAVEHDR_ *h, UINT size)
 {
+    if (!h || size < sizeof(WAVEHDR_) || !tt_mem_writable(h, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!h || size < sizeof(WAVEHDR_)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 
@@ -474,7 +474,8 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
         { 68, "The current MIDI Mapper setup refers to a MIDI device that is not installed on the system." },
         { 69, "The current MIDI setup is damaged. Copy the original MIDIMAP.CFG file to the Windows SYSTEM directory, and then try again." },
     };
-    if (!buf || !n) return MMSYSERR_INVALPARAM;
+    if (!buf) return MMSYSERR_INVALPARAM;
+    if (!n) return MMSYSERR_NOERROR;
     for (auto &t : texts) if (t.e == e) {
         UINT i = 0;
         for (; t.s[i] && i + 1 < n; i++) buf[i] = (C)t.s[i];
@@ -492,6 +493,7 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
 static WINAPI UINT tt_waveOutGetNumDevs(void) { return num_devs(eRender_); }
 static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, UINT size)
 {
+    if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
     { WaveOutUse u((HANDLE)id); if (wave_out *w = u.get()) id = w->dev; }               /* a handle stands for its device */
     if ((UINT)id != WAVE_MAPPER && (UINT)id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;
@@ -508,6 +510,7 @@ static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, U
 }
 static WINAPI MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, UINT size)
 {
+    if (!size) return MMSYSERR_NOERROR;
     WAVEOUTCAPSW_ w;
     MMRESULT r = tt_waveOutGetDevCapsW(id, caps ? &w : nullptr, sizeof w);
     if (r) return r;
@@ -521,14 +524,14 @@ static WINAPI MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, U
 }
 static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
-    if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
-    if (id != WAVE_MAPPER && id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;
-    if (!fmt) return MMSYSERR_INVALPARAM;
     DWORD type = flags & CALLBACK_TYPEMASK;
     if (flags & ~(CALLBACK_TYPEMASK | WAVE_FORMAT_QUERY | WAVE_ALLOWSYNC | WAVE_MAPPED | WAVE_FORMAT_DIRECT | 0x10 /* WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE */))
         return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
+    if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
+    if (id != WAVE_MAPPER && id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;
+    if (!fmt) return MMSYSERR_INVALPARAM;
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
@@ -628,6 +631,8 @@ static WINAPI MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT siz
 }
 static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
+    if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
+    if (!(hdr->dwFlags & WHDR_PREPARED)) return MMSYSERR_NOERROR;
     WaveOutUse u(h);
     if (MMRESULT r = check_hdr(u.get(), hdr, size)) return r;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
@@ -636,10 +641,11 @@ static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT s
 }
 static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
+    if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
+    if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
-    if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     {
         std::lock_guard<std::mutex> l(w->lock);
@@ -724,7 +730,7 @@ static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
     if ((ULONG_PTR)h == 0 || (ULONG_PTR)h == WAVE_MAPPER) { *vol = device_volume; return MMSYSERR_NOERROR; }
     WaveOutUse u(h);
     wave_out *w = u.get();
-    if (!w) return MMSYSERR_INVALHANDLE;
+    if (!w) return MMSYSERR_BADDEVICEID;
     std::lock_guard<std::mutex> l(w->lock);
     *vol = w->volume;
     return MMSYSERR_NOERROR;
@@ -745,10 +751,10 @@ static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
  * device's ID) */
 static WINAPI MMRESULT tt_waveOutGetID(HANDLE h, UINT *id)
 {
+    if (!id) return MMSYSERR_INVALPARAM;
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!id) return MMSYSERR_INVALPARAM;
     *id = w->dev;
     return MMSYSERR_NOERROR;
 }
@@ -796,9 +802,9 @@ MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
     }
     return MMSYSERR_NOTSUPPORTED;
 }
-static WINAPI MMRESULT tt_waveOutGetPitch(HANDLE h, DWORD *p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_waveOutGetPitch(HANDLE h, DWORD *p) { if (!p) return MMSYSERR_INVALPARAM; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_waveOutSetPitch(HANDLE h, DWORD p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_waveOutGetPlaybackRate(HANDLE h, DWORD *p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_waveOutGetPlaybackRate(HANDLE h, DWORD *p) { if (!p) return MMSYSERR_INVALPARAM; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_waveOutSetPlaybackRate(HANDLE h, DWORD p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_waveOutMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
 {
@@ -954,8 +960,8 @@ DWORD WINAPI in_worker(void *arg)
 }
 MMRESULT in_check_hdr(wave_in *w, WAVEHDR_ *h, UINT size)
 {
+    if (!h || size < sizeof(WAVEHDR_) || !tt_mem_writable(h, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!h || size < sizeof(WAVEHDR_)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 } // namespace
@@ -963,12 +969,13 @@ MMRESULT in_check_hdr(wave_in *w, WAVEHDR_ *h, UINT size)
 static WINAPI UINT tt_waveInGetNumDevs(void) { return num_devs(eCapture_); }
 static WINAPI MMRESULT tt_waveInGetDevCapsW(UINT_PTR id, WAVEINCAPSW_ *caps, UINT size)
 {
+    if (!size) return MMSYSERR_NOERROR;
     { WaveInUse u((HANDLE)id); if (wave_in *w = u.get()) id = w->dev; }
     if (!caps) return MMSYSERR_INVALPARAM;
-    UINT copy_n = size < sizeof(WAVEINCAPSW_) ? size : (UINT)sizeof(WAVEINCAPSW_);
-    if (copy_n && !tt_mem_writable(caps, copy_n)) return MMSYSERR_INVALPARAM;
     UINT n = num_devs(eCapture_);
     if ((UINT)id == WAVE_MAPPER ? !n : (UINT)id >= n) return MMSYSERR_BADDEVICEID;
+    UINT copy_n = size < sizeof(WAVEINCAPSW_) ? size : (UINT)sizeof(WAVEINCAPSW_);
+    if (copy_n && !tt_mem_writable(caps, copy_n)) return MMSYSERR_INVALPARAM;
     WAVEINCAPSW_ c = {};
     c.wMid = 0xFF; c.wPid = 0xFFFF;
     c.vDriverVersion = 0x0100;
@@ -981,12 +988,13 @@ static WINAPI MMRESULT tt_waveInGetDevCapsW(UINT_PTR id, WAVEINCAPSW_ *caps, UIN
 }
 static WINAPI MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *caps, UINT size)
 {
+    if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
-    UINT copy_n = size < sizeof(WAVEINCAPSA_) ? size : (UINT)sizeof(WAVEINCAPSA_);
-    if (copy_n && !tt_mem_writable(caps, copy_n)) return MMSYSERR_INVALPARAM;
     WAVEINCAPSW_ w;
     MMRESULT r = tt_waveInGetDevCapsW(id, &w, sizeof w);
     if (r) return r;
+    UINT copy_n = size < sizeof(WAVEINCAPSA_) ? size : (UINT)sizeof(WAVEINCAPSA_);
+    if (copy_n && !tt_mem_writable(caps, copy_n)) return MMSYSERR_INVALPARAM;
     WAVEINCAPSA_ a = {};
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
     tt_utf16_to_acp(w.szPname, -1, a.szPname, 32);
@@ -997,15 +1005,15 @@ static WINAPI MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *caps, UIN
 }
 static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
+    DWORD type = flags & CALLBACK_TYPEMASK;
+    if (flags & ~(CALLBACK_TYPEMASK | WAVE_FORMAT_QUERY | WAVE_ALLOWSYNC | WAVE_MAPPED | WAVE_FORMAT_DIRECT | 0x10)) return MMSYSERR_INVALFLAG;
+    if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
+        return MMSYSERR_INVALFLAG;
     if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
     if (out) *out = nullptr;
     UINT n = num_devs(eCapture_);
     if (!fmt) return MMSYSERR_INVALPARAM;
     if (id == WAVE_MAPPER ? !n : id >= n) return id == WAVE_MAPPER ? MMSYSERR_NODRIVER : MMSYSERR_BADDEVICEID;
-    DWORD type = flags & CALLBACK_TYPEMASK;
-    if (flags & ~(CALLBACK_TYPEMASK | WAVE_FORMAT_QUERY | WAVE_ALLOWSYNC | WAVE_MAPPED | WAVE_FORMAT_DIRECT | 0x10)) return MMSYSERR_INVALFLAG;
-    if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
-        return MMSYSERR_INVALFLAG;
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
     /* recording into ADPCM through the mapper is not available (A-law/u-law are) */
@@ -1104,6 +1112,8 @@ static WINAPI MMRESULT tt_waveInPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size
 }
 static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
+    if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
+    if (!(hdr->dwFlags & WHDR_PREPARED)) return MMSYSERR_NOERROR;
     WaveInUse u(h);
     if (MMRESULT r = in_check_hdr(u.get(), hdr, size)) return r;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
@@ -1114,7 +1124,8 @@ static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
     WaveInUse u(h);
     wave_in *w = u.get();
-    if (MMRESULT r = in_check_hdr(w, hdr, size)) return r;
+    if (!w) return MMSYSERR_INVALHANDLE;
+    if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
     if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     std::lock_guard<std::mutex> l(w->lock);
@@ -1190,10 +1201,10 @@ static WINAPI MMRESULT tt_waveInGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 }
 static WINAPI MMRESULT tt_waveInGetID(HANDLE h, UINT *id)
 {
+    if (!id) return MMSYSERR_INVALPARAM;
     WaveInUse u(h);
     wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!id) return MMSYSERR_INVALPARAM;
     *id = w->dev;   /* WAVE_MAPPER for a handle opened on it, as waveOutGetID */
     return MMSYSERR_NOERROR;
 }
@@ -1204,7 +1215,7 @@ static WINAPI MMRESULT tt_waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR
     { WaveInUse u(h); if (wave_in *w = u.get()) { dev = w->dev; got = true; } }
     if (!got) {
         if ((UINT)(ULONG_PTR)h == WAVE_MAPPER || (ULONG_PTR)h < num_devs(eCapture_)) dev = (UINT)(ULONG_PTR)h;
-        else return MMSYSERR_INVALHANDLE;
+        else return MMSYSERR_BADDEVICEID;
     }
     return dev_message(eCapture_, dev, m, a, b);
 }
@@ -1254,13 +1265,18 @@ std::vector<DWORD> g_aux_volumes; /* empty on Vista+ WDM audio stack (auxGetNumD
 static WINAPI UINT tt_midiInGetNumDevs(void) { return 0; }
 static WINAPI MMRESULT tt_midiInGetDevCaps(UINT_PTR id, void *caps, UINT size)
 {
-    (void)id; (void)size;
-    if (!caps || (size && !tt_mem_writable(caps, size))) return MMSYSERR_INVALPARAM;
+    (void)id;
+    if (!size) return MMSYSERR_NOERROR;
+    if (!caps) return MMSYSERR_INVALPARAM;
     return MMSYSERR_BADDEVICEID;
 }
 static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
-    (void)id; (void)cb; (void)inst; (void)flags;
+    (void)id; (void)cb; (void)inst;
+    DWORD type = flags & CALLBACK_TYPEMASK;
+    if (flags & ~(CALLBACK_TYPEMASK | 0x20 /* MIDI_IO_STATUS */)) return MMSYSERR_INVALFLAG;
+    if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
+        return MMSYSERR_INVALFLAG;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
     *out = nullptr;
     return MMSYSERR_BADDEVICEID;
@@ -1306,7 +1322,7 @@ static WINAPI MMRESULT tt_midiInStop(HANDLE h)
 }
 static WINAPI MMRESULT tt_midiInPrepareHeader(HANDLE h, void *hdr_p, UINT size)
 {
-    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, size)) return MMSYSERR_INVALPARAM;
+    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, MIDIIN_HDR_MIN)) return MMSYSERR_INVALPARAM;
     tt::ScopedLock lk(g_midiin_lock);
     MidiInDevice *d = find_midiin_locked(h);
     if (!d) return MMSYSERR_INVALHANDLE;
@@ -1318,25 +1334,25 @@ static WINAPI MMRESULT tt_midiInPrepareHeader(HANDLE h, void *hdr_p, UINT size)
 }
 static WINAPI MMRESULT tt_midiInUnprepareHeader(HANDLE h, void *hdr_p, UINT size)
 {
-    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, size)) return MMSYSERR_INVALPARAM;
+    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, MIDIIN_HDR_MIN)) return MMSYSERR_INVALPARAM;
+    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
+    if (!(hdr->dwFlags & MIDIIN_MHDR_PREPARED)) return MMSYSERR_NOERROR;
     tt::ScopedLock lk(g_midiin_lock);
     MidiInDevice *d = find_midiin_locked(h);
     if (!d) return MMSYSERR_INVALHANDLE;
-    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
     if (hdr->dwFlags & MIDIIN_MHDR_INQUEUE) return MIDIERR_STILLPLAYING_;
-    if (!(hdr->dwFlags & MIDIIN_MHDR_PREPARED)) return MMSYSERR_NOERROR;
     hdr->dwFlags &= ~MIDIIN_MHDR_PREPARED;
     d->prepared.erase(std::remove(d->prepared.begin(), d->prepared.end(), hdr), d->prepared.end());
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, void *hdr_p, UINT size)
 {
-    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, size)) return MMSYSERR_INVALPARAM;
+    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, MIDIIN_HDR_MIN)) return MMSYSERR_INVALPARAM;
+    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
+    if (!(hdr->dwFlags & MIDIIN_MHDR_PREPARED)) return MIDIERR_UNPREPARED_;
     tt::ScopedLock lk(g_midiin_lock);
     MidiInDevice *d = find_midiin_locked(h);
     if (!d) return MMSYSERR_INVALHANDLE;
-    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
-    if (!(hdr->dwFlags & MIDIIN_MHDR_PREPARED)) return MIDIERR_UNPREPARED_;
     if (hdr->dwFlags & MIDIIN_MHDR_INQUEUE) return MIDIERR_STILLPLAYING_;
     hdr->dwFlags = (hdr->dwFlags & ~MIDIIN_MHDR_DONE) | MIDIIN_MHDR_INQUEUE;
     hdr->dwBytesRecorded = 0;
@@ -1345,10 +1361,11 @@ static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, void *hdr_p, UINT size)
 }
 static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id)
 {
-    if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
+    if (!id) return MMSYSERR_INVALPARAM;
     tt::ScopedLock lk(g_midiin_lock);
     MidiInDevice *d = find_midiin_locked(h);
     if (!d) return MMSYSERR_INVALHANDLE;
+    if (!tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
     *id = d->dev_id;
     return MMSYSERR_NOERROR;
 }
@@ -1357,7 +1374,7 @@ static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR
     (void)a; (void)b;
     tt::ScopedLock lk(g_midiin_lock);
     MidiInDevice *d = find_midiin_locked(h);
-    if (!d) return MMSYSERR_INVALHANDLE;
+    if (!d) return MMSYSERR_BADDEVICEID;
     if (m == 0x3C3 /* MIDM_OPEN */ || m == 0x3C4 /* MIDM_CLOSE */) return MMSYSERR_NOTSUPPORTED;
     return MMSYSERR_NOTSUPPORTED;
 }
@@ -1369,16 +1386,19 @@ static WINAPI UINT tt_auxGetNumDevs(void)
 }
 static WINAPI MMRESULT tt_auxGetDevCaps(UINT_PTR id, void *caps, UINT size)
 {
-    (void)size;
-    if (!caps || (size && !tt_mem_writable(caps, size))) return MMSYSERR_INVALPARAM;
+    if (!size) return MMSYSERR_NOERROR;
+    if (!caps) return MMSYSERR_INVALPARAM;
     tt::ScopedLock lk(g_aux_lock);
-    return id < g_aux_volumes.size() ? MMSYSERR_NOERROR : MMSYSERR_BADDEVICEID;
+    if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+    if (!tt_mem_writable(caps, size)) return MMSYSERR_INVALPARAM;
+    return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_auxGetVolume(UINT id, DWORD *v)
 {
-    if (!v || !tt_mem_writable(v, sizeof(*v))) return MMSYSERR_INVALPARAM;
+    if (!v) return MMSYSERR_INVALPARAM;
     tt::ScopedLock lk(g_aux_lock);
     if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+    if (!tt_mem_writable(v, sizeof(*v))) return MMSYSERR_INVALPARAM;
     *v = g_aux_volumes[id];
     return MMSYSERR_NOERROR;
 }
@@ -1796,13 +1816,13 @@ static WINAPI UINT tt_mixerGetNumDevs(void) { return mixer_count(nullptr); }
 
 static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT size)
 {
+    if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
     UINT nout, n = mixer_count(&nout), m;
     if (id < n) m = (UINT)id;
     else if (mixer *h = mixer_from_handle((HANDLE)id)) m = h->id;   /* a handle stands for its device */
     else return MMSYSERR_BADDEVICEID;
     if (m >= n) return MMSYSERR_NODRIVER;
-    if (!size) return MMSYSERR_NOERROR;
     MIXERCAPSW_ c = {};
     c.wMid = 0xFF; c.wPid = 0xFFFF;   /* as waveOut/waveIn: MM_UNMAPPED / MM_PID_UNMAPPED */
     c.vDriverVersion = 0x0100;
@@ -1813,6 +1833,7 @@ static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT 
 }
 static WINAPI MMRESULT tt_mixerGetDevCapsA(UINT_PTR id, MIXERCAPSA_ *caps, UINT size)
 {
+    if (!size) return MMSYSERR_NOERROR;
     if (!caps) return MMSYSERR_INVALPARAM;
     MIXERCAPSW_ w;
     if (MMRESULT r = tt_mixerGetDevCapsW(id, &w, sizeof w)) return r;

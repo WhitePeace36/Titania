@@ -1873,7 +1873,16 @@ static WINAPI BOOL tt_mciExecute(const char *cmd)
     return TRUE;
 }
 /* driver-side helpers: Titania's MCI drivers are builtin, installable MCI drivers are not loaded */
-static WINAPI BOOL tt_mciDriverNotify(HWND cb, UINT id, UINT status) { post_notify(cb, status, id); return cb != nullptr; }
+static WINAPI BOOL tt_mciDriverNotify(HWND cb, UINT id, UINT status)
+{
+    if (!cb) return TRUE;
+    if (!api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(cb)) {
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return FALSE;
+    }
+    post_notify(cb, status, id);
+    return TRUE;
+}
 /* the device's yield procedure decides whether a waiting driver should break off (nonzero: break);
  * called without the lock, the procedure may send MCI commands */
 static WINAPI UINT tt_mciDriverYield(UINT id)

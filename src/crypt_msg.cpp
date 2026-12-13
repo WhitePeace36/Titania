@@ -1934,6 +1934,18 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         /* Windows preserves LastError on WTD_STATEACTION_CLOSE (Wine wintrust:softpub line 867) */
         return 0;
     }
+    if (action && tt_mem_readable(action, sizeof *action)) {
+        typedef BOOL (WINAPI *load_pfns_t)(const GUID *, void *);
+        auto fn_load = (load_pfns_t)tt_builtin_lookup("wintrust", "WintrustLoadFunctionPointers");
+        if (fn_load) {
+            struct { DWORD cb; void *pad[24]; } pf{};
+            pf.cb = sizeof(pf);
+            if (!fn_load(action, &pf)) {
+                tt_set_last_error(0);
+                return (LONG)0x800B0001; /* TRUST_E_PROVIDER_UNKNOWN */
+            }
+        }
+    }
     auto finish = [&](LONG r, const std::vector<unsigned char> &sig_or_file, bool is_catalog,
                       const std::vector<unsigned char> *verified_signer_der) -> LONG {
         if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&

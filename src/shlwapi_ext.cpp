@@ -889,6 +889,13 @@ static WINAPI LRESULT tt_SHSendMessageBroadcastA(UINT msg, WPARAM wp, LPARAM lp)
 
 static WINAPI HGDIOBJ tt_SHCreateShellPalette(HDC hdc)
 {
+    if (hdc) {
+        DWORD obj_type = GDI(GetObjectType, DWORD, HGDIOBJ)((HGDIOBJ)hdc);
+        if (obj_type != 3 /* OBJ_DC */ && obj_type != 10 /* OBJ_MEMDC */) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+    }
     return GDI(CreateHalftonePalette, HGDIOBJ, HDC)(hdc);
 }
 

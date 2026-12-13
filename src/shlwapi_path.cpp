@@ -446,6 +446,7 @@ template <class C> static bool match_mask(const C *name, const C *mask, const C 
 enum { PMSF_MULTIPLE = 1, PMSF_DONT_STRIP_SPACES = 0x10000 };
 template <class C> static HRESULT match_spec_ex(const C *name, const C *spec, DWORD flags)
 {
+    if (!name && !spec) return S_FALSE;
     if (!name || !spec) return E_INVALIDARG;
     if (!*spec) return S_OK;   /* an empty spec matches everything (Windows 10.0.26100) */
     if (!(flags & PMSF_MULTIPLE)) {
@@ -683,7 +684,9 @@ static LONG text_width(HDC dc, const WCHAR *s, size_t n)
  * name does not fit) */
 static BOOL compact_path(HDC dc, WCHAR *p, UINT dx)
 {
+    if (!dc && !p) return TRUE;
     if (!p) return FALSE;
+    DWORD saved_gle = tt_get_last_error();
     HDC own = nullptr;
     if (!dc) dc = own = SHL_API("user32", GetDC, HDC, HWND)(nullptr);
     size_t n = slen(p);
@@ -713,6 +716,7 @@ static BOOL compact_path(HDC dc, WCHAR *p, UINT dx)
         put(p, r.c_str(), r.size(), MAXP);
     }
     if (own) SHL_API("user32", ReleaseDC, int, HWND, HDC)(nullptr, own);
+    tt_set_last_error(saved_gle);
     return TRUE;
 }
 /* PathCompactPathEx: at most max-1 characters, "start...\file" or "file..." */
@@ -890,7 +894,13 @@ static WINAPI BOOL tt_PathFindOnPathExA(char *f, const char **dirs, DWORD which)
     return TRUE;
 }
 static WINAPI BOOL tt_PathFindOnPathA(char *f, const char **dirs) { return tt_PathFindOnPathExA(f, dirs, 0); }
-static WINAPI BOOL tt_PathSearchAndQualifyW(const WCHAR *p, WCHAR *buf, UINT len) { return search_and_qualify(p, buf, len); }
+static WINAPI BOOL tt_PathSearchAndQualifyW(const WCHAR *p, WCHAR *buf, UINT len)
+{
+    DWORD saved = tt_get_last_error();
+    BOOL r = search_and_qualify(p, buf, len);
+    tt_set_last_error(saved);
+    return r;
+}
 static WINAPI BOOL tt_PathSearchAndQualifyA(const char *p, char *buf, UINT len)
 {
     if (!p || !buf || !len) return FALSE;
