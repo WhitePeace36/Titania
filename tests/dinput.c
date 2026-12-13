@@ -81,7 +81,7 @@ static void test_create(void)
     CHECK_HR(DirectInput8Create(inst, 0, &IID_IDirectInput8A, (void **)&di, NULL), DIERR_NOTINITIALIZED);
     CHECK_HR(DirectInput8Create(inst, 0x0700, &IID_IDirectInput8A, (void **)&di, NULL), DIERR_BETADIRECTINPUTVERSION);
     CHECK_HR(DirectInput8Create(inst, 0x0900, &IID_IDirectInput8A, (void **)&di, NULL), DIERR_OLDDIRECTINPUTVERSION);
-    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, (IUnknown *)1), DIERR_NOAGGREGATION);
+    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, (IUnknown *)1), DIERR_INVALIDPARAM);
     CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, NULL), DI_OK);
     if (di) {
         IDirectInput8W *w = NULL; IUnknown *old = NULL;
@@ -214,7 +214,7 @@ static void test_keyboard(IDirectInput8A *di)
     CHECK(ps.wsz[0] == 'A' && ps.wsz[1] == 0);
     DIPROPDWORD sc = { { sizeof sc, sizeof(DIPROPHEADER), DIK_RCONTROL, DIPH_BYOFFSET } };
     CHECK_HR(IDirectInputDevice8_GetProperty(kb, DIPROP_SCANCODE, &sc.diph), DI_OK);
-    CHECK(sc.dwData == DIK_RCONTROL);
+    CHECK(sc.dwData == 0x1DE0);
     sc.diph.dwObj = 0xFFF;
     CHECK_HR(IDirectInputDevice8_GetProperty(kb, DIPROP_SCANCODE, &sc.diph), DIERR_NOTFOUND);
     pd.diph.dwObj = 0;
@@ -274,7 +274,7 @@ static void test_keyboard(IDirectInput8A *di)
     CHECK_HR(IDirectInputDevice8_SetProperty(kb, DIPROP_BUFFERSIZE, &pd.diph), DI_OK);
     CHECK_HR(IDirectInputDevice8_Acquire(kb), DI_OK);
     CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DIERR_NOTBUFFERED);
-    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, NULL, NULL, 0), DIERR_UNSUPPORTED);
+    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, NULL, NULL, 0), E_POINTER);
     IDirectInputEffect *eff = (IDirectInputEffect *)1;
     CHECK_HR(IDirectInputDevice8_CreateEffect(kb, &GUID_ConstantForce, NULL, &eff, NULL), DIERR_UNSUPPORTED);
     IDirectInputDevice8_Release(kb);
@@ -289,7 +289,7 @@ static void test_mouse(IDirectInput8A *di)
     if (!m) return;
     DIDEVCAPS caps = { sizeof caps };
     CHECK_HR(IDirectInputDevice8_GetCapabilities(m, &caps), DI_OK);
-    CHECK(GET_DIDEVICE_TYPE(caps.dwDevType) == DI8DEVTYPE_MOUSE && caps.dwAxes == 3 && caps.dwButtons == 8);
+    CHECK(GET_DIDEVICE_TYPE(caps.dwDevType) == DI8DEVTYPE_MOUSE && caps.dwAxes == 3 && caps.dwButtons == 5);
     CHECK_HR(IDirectInputDevice8_SetDataFormat(m, &c_dfDIMouse2), DI_OK);
     DIPROPDWORD pd = { { sizeof pd, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 0 };
     CHECK_HR(IDirectInputDevice8_GetProperty(m, DIPROP_AXISMODE, &pd.diph), DI_OK);
@@ -302,7 +302,8 @@ static void test_mouse(IDirectInput8A *di)
     pd.dwData = 5;
     CHECK_HR(IDirectInputDevice8_SetProperty(m, DIPROP_AXISMODE, &pd.diph), DIERR_INVALIDPARAM);
     DIPROPRANGE pr = { { sizeof pr, sizeof(DIPROPHEADER), DIMOFS_X, DIPH_BYOFFSET } };
-    CHECK_HR(IDirectInputDevice8_GetProperty(m, DIPROP_RANGE, &pr.diph), DIERR_UNSUPPORTED);
+    CHECK_HR(IDirectInputDevice8_GetProperty(m, DIPROP_RANGE, &pr.diph), DI_OK);
+    CHECK(pr.lMin == DIPROPRANGE_NOMIN && pr.lMax == DIPROPRANGE_NOMAX);
     CHECK_HR(IDirectInputDevice8_Acquire(m), DI_OK);
     DIMOUSESTATE2 s;
     mouse(10, -5, 0, MOUSEEVENTF_MOVE);
@@ -796,7 +797,7 @@ static void test_dinput7(void)
     if (dw7) {
         void *out = (void *)0xdeadbeef;
         CHECK_HR(IDirectInput_QueryInterface(dw7, NULL, &out), E_POINTER);
-        CHECK(out == NULL);
+        CHECK(out == (void *)0xdeadbeef);
         CHECK_HR(IDirectInput_RunControlPanel(dw7, (HWND)0xdeadbeef, 0), E_HANDLE);
         CHECK_HR(IDirectInput_RunControlPanel(dw7, (HWND)0xdeadbeef, 1), E_HANDLE);
         /* Emulated system mouse/keyboard aliases (GUID_SysMouseEm / GUID_SysKeyboardEm) */
@@ -851,42 +852,18 @@ static void test_dinput7(void)
         CHECK(sentinel == (void *)0xdeadbeef);
         CHECK_HR(DirectInputCreateEx(inst, 0x0300, NULL, &sentinel, NULL), E_POINTER);
     }
-    /* COM aggregation via DirectInputCreateW / DirectInputCreateEx / DirectInput8Create */
+    /* Win11 outer-unknown behavior: DirectInputCreateW/Ex/8Create with valid outer return DI_OK and *out = NULL */
     {
         TestOuterUnk outer = { &test_outer_vtbl, 1, 0 };
-        IDirectInputW *agg = NULL;
+        IDirectInputW *agg = (IDirectInputW *)0xdeadbeef;
         CHECK_HR(DirectInputCreateW(inst, 0x0300, &agg, (IUnknown *)&outer), DI_OK);
-        CHECK(agg != NULL);
-        if (agg) {
-            IDirectInputW *di = NULL;
-            void *dummy = NULL;
-            CHECK_HR(IUnknown_QueryInterface((IUnknown *)agg, &IID_IDirectInputW, (void **)&di), S_OK);
-            CHECK(di != NULL);
-            if (di) {
-                /* Non-delegating QI for a non-IUnknown interface AddRefs outer (refs 1 -> 2) */
-                CHECK(outer.refs == 2);
-                /* Aggregated inner interfaces delegate AddRef/Release/QI to outer */
-                CHECK(IDirectInput_AddRef(di) == 3 && outer.refs == 3);
-                CHECK(IDirectInput_Release(di) == 2 && outer.refs == 2);
-                CHECK_HR(IDirectInput_QueryInterface(di, &GUID_bogus, &dummy), E_NOINTERFACE);
-                CHECK(outer.qi_calls == 1);
-                /* Aggregated object starts uninitialized until Initialize is called */
-                CHECK_HR(IDirectInput_RunControlPanel(di, NULL, 0), DIERR_NOTINITIALIZED);
-                CHECK_HR(IDirectInput_Initialize(di, inst, 0x0300), DI_OK);
-                CHECK_HR(IDirectInput_RunControlPanel(di, NULL, 0), DI_OK);
-                CHECK(IDirectInput_Release(di) == 1 && outer.refs == 1);
-            }
-            CHECK(IUnknown_Release((IUnknown *)agg) == 0);
-        }
-        void *agg2 = NULL;
-        CHECK_HR(DirectInputCreateEx(inst, 0x0700, &IID_IUnknown, &agg2, (IUnknown *)&outer), DI_OK);
-        CHECK(agg2 != NULL);
-        if (agg2) IUnknown_Release((IUnknown *)agg2);
-        CHECK_HR(DirectInputCreateEx(inst, 0x0700, &IID_IDirectInput7W, &agg2, (IUnknown *)&outer), DIERR_NOAGGREGATION);
-        void *agg8 = NULL;
-        CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IUnknown, &agg8, (IUnknown *)&outer), DI_OK);
-        CHECK(agg8 != NULL);
-        if (agg8) IUnknown_Release((IUnknown *)agg8);
+        CHECK(agg == NULL && outer.refs == 1 && outer.qi_calls == 0);
+        void *agg2 = (void *)0xdeadbeef;
+        CHECK_HR(DirectInputCreateEx(inst, 0x0700, &IID_IDirectInput7W, &agg2, (IUnknown *)&outer), DI_OK);
+        CHECK(agg2 == NULL);
+        void *agg8 = (void *)0xdeadbeef;
+        CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8W, &agg8, (IUnknown *)&outer), DI_OK);
+        CHECK(agg8 == NULL);
     }
 }
 

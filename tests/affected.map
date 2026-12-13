@@ -1470,3 +1470,7 @@ src/dshow_base.cpp        ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\
 src/dshow_classes.cpp     ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
 src/dshow_render.cpp      ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
 src/quartz.cpp            ^(dshow|dshow_conf_600|wave_855|wave_908)\b
+# Wave 909: dinput + ddraw combined Wine conformance pass + Matrix OK->EXC zero-kill
+tests/wave_909.c          ^wave_909\b
+src/dinput.cpp            ^(dinput|wave_909)\b
+src/ddraw.cpp             ^(ddraw|DirectDraw|d7vk|wave_909)\b
