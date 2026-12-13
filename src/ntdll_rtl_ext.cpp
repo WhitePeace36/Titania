@@ -1489,6 +1489,23 @@ const uint8_t *tt_xstate_ymm_in(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
     memcpy(out, (const BYTE *)xs + kXsAvx, 256);
     return out;
 }
+/* debugger SetThreadContext on a fault CONTEXT_XSTATE: update its YMM upper halves in place */
+void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh)
+{
+    if (!(tt_xstate_flags() & TT_XS_AVX) || !c || !ymmh) return;
+    NTSTATUS st = ST_SUCCESS;
+    DWORD f = 0;
+    if (!tt_probe_read_val(&c->ContextFlags, &f, &st) || (f & kXState) != kXState) return;
+    ULONG len = 0;
+    XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, &st);
+    if (!xs || len < kXsFull) return;
+    XSAVE_AREA_HEADER_ h;
+    memcpy(&h, xs, sizeof h);
+    h.Mask |= 4;
+    if (h.CompactionMask & kCompacted) h.CompactionMask |= 4;
+    memcpy(xs, &h, sizeof h);
+    memcpy((BYTE *)xs + kXsAvx, ymmh, 256);
+}
 /* a signal frame's XSAVE image, fx its FXSAVE part (Linux' _fpx_sw_bytes at 464 tell what follows): the AVX area,
  * NULL when the frame has none (or, for reading, AVX is in its initial state). write: marks AVX as present. */
 uint8_t *tt_fx_ymmh(uint8_t *fx, bool write)
@@ -1771,6 +1788,7 @@ static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len
 static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask)
 {
     if (!c || (c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
+    /* i386: XState feature 0 (x87) and 1 (SSE) both live in FXSAVE (CONTEXT_EXTENDED_REGISTERS 0x20), matching Windows */
     if (mask & 3) c->ContextFlags |= TT_64 ? CONTEXT_ARCH | 0x8u : CONTEXT_ARCH | 0x20u;
     if ((c->ContextFlags & kXState) != kXState) return (mask & ~3ull) ? xs_fail(ST_NOT_SUPPORTED) : TRUE;
     tt_RtlSetExtendedFeaturesMask((CONTEXT_EX_ *)(c + 1), mask);

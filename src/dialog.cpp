@@ -26,6 +26,10 @@ extern "C" void tt_set_real_class(HWND h, const char *cls);
 #include <unordered_map>
 #include <vector>
 
+extern void tt_ux_dialog_erase(HWND w);
+extern void tt_ux_dialog_theme_changed(HWND w);
+extern HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child);
+
 namespace {
 
 #define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
@@ -461,6 +465,7 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
     dialog *d = dr.get();
     switch (m) {
     case WM_ERASEBKGND_: {
+        tt_ux_dialog_erase(h);
         FN("user32", int (WINAPI *)(HDC, const RECT *, HANDLE), FillRect);
         FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetClientRect);
         FN("user32", HANDLE (WINAPI *)(int), GetSysColorBrush);
@@ -471,7 +476,12 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         FillRect_((HDC)wp, &r, br);
         return 1;
     }
+    case 0x031A /* WM_THEMECHANGED */: {
+        tt_ux_dialog_theme_changed(h);
+        break;
+    }
     case WM_CTLCOLORMSGBOX_: case WM_CTLCOLORDLG_: case WM_CTLCOLORSTATIC_: case WM_CTLCOLORBTN_: {
+        if (HANDLE ubr = tt_ux_dialog_ctlcolor(h, m, (HDC)wp, (HWND)lp)) return (LRESULT)ubr;
         FN("gdi32", DWORD (WINAPI *)(HDC, DWORD), SetBkColor);
         FN("user32", DWORD (WINAPI *)(int), GetSysColor);
         FN("user32", HANDLE (WINAPI *)(int), GetSysColorBrush);
@@ -704,7 +714,10 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return bail();
     }
-    if (show && !modal && !d->ended) show_window(h, 5 /* SW_SHOW */);
+    if (show && !modal && !d->ended) {
+        show_window(h, 5 /* SW_SHOW */);
+        if (!d->dead && is_window(h)) tt_ux_dialog_erase(h);
+    }
     if (d->dead || !is_window(h)) return bail();
     return h;
 }
@@ -873,7 +886,7 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
      * it: a nested dialog that ends enables an owner an outer one had disabled (Wine user32:win test_dialog_parent) */
     d->owner_disabled = false;
     tt_window *tw = tt_window_get(h);
-    HWND reenable = tw ? (tt_is_child(tw) ? tw->parent : tw->owner) : nullptr;
+    HWND reenable = tw ? (tw->parent ? tw->parent : tw->owner) : nullptr;
     if (reenable && is_window(reenable)) enable_window(reenable, true);   /* before hiding: focus returns to the owner */
     if (!d->dead && is_window(h)) {
         show_window(h, 0 /* SW_HIDE */);

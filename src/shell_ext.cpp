@@ -1793,6 +1793,8 @@ enum UxClass : int {
     UX_MENU,
     UX_REBAR,
     UX_COMBOBOX,
+    UX_SPIN,
+    UX_TASKDIALOG,
     UX_GENERIC,
 };
 
@@ -1810,15 +1812,29 @@ struct ux_win_theme {
     ux_theme *theme;
 };
 
-struct ux_disabled_win {
+struct ux_win_subapp {
     HWND hwnd;
     tt_window *win;
+    bool disabled;
+    bool has_subapp;
+};
+
+struct ux_dlg_tex {
+    HWND hwnd;
+    tt_window *win;
+    DWORD flags;
+    bool active;
+    DWORD brush_mode;
+    HANDLE brush;
+    HANDLE bmp;
 };
 
 pthread_mutex_t ux_theme_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ux_theme *> ux_live_themes;
+std::vector<void *> ux_closed_themes;
 std::vector<ux_win_theme> ux_win_themes;
-std::vector<ux_disabled_win> ux_disabled_wins;
+std::vector<ux_win_subapp> ux_subapp_wins;
+std::vector<ux_dlg_tex> ux_dlg_textures;
 
 void ux_theme_unref(ux_theme *t)
 {
@@ -1849,17 +1865,19 @@ bool ux_ieq_w(const WCHAR *a, size_t n, const char *b)
     return true;
 }
 
-UxClass ux_match_token(const WCHAR *s, size_t n)
+UxClass ux_match_token(const WCHAR *s, size_t n, bool strip_app_prefix)
 {
     while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
     while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
     if (!n) return UX_NONE;
-    /* strip optional "AppName::" prefix (e.g. "Explorer::TreeView") */
-    for (size_t i = 0; i + 1 < n; i++) {
-        if (s[i] == ':' && s[i + 1] == ':') {
-            s += i + 2;
-            n -= i + 2;
-            i = (size_t)-1;
+    /* strip at most one leading "AppName::" prefix on token 0 when window has no SetWindowTheme subapp */
+    if (strip_app_prefix) {
+        for (size_t i = 0; i + 1 < n; i++) {
+            if (s[i] == ':' && s[i + 1] == ':') {
+                s += i + 2;
+                n -= i + 2;
+                break;
+            }
         }
     }
     if (!n) return UX_NONE;
@@ -1881,12 +1899,12 @@ UxClass ux_match_token(const WCHAR *s, size_t n)
         { "REBAR", UX_REBAR },
         { "COMBOBOX", UX_COMBOBOX },
         /* standard Windows visual-style classes mapped cleanly */
-        { "SPIN", UX_SCROLLBAR },
+        { "SPIN", UX_SPIN },
         { "LISTBOX", UX_EDIT },
         { "STATIC", UX_GENERIC },
         { "LINK", UX_GENERIC },
         { "TEXTSTYLE", UX_GENERIC },
-        { "TASKDIALOG", UX_WINDOW },
+        { "TASKDIALOG", UX_TASKDIALOG },
         { "EXPLORERBAR", UX_REBAR },
         { "COMMANDMODULE", UX_TOOLBAR },
         { "CONTROLPANEL", UX_WINDOW },
@@ -1910,48 +1928,61 @@ UxClass ux_match_token(const WCHAR *s, size_t n)
     return UX_NONE;
 }
 
-UxClass ux_parse_classes(LPCWSTR classes)
+UxClass ux_parse_classes(LPCWSTR classes, bool has_subapp)
 {
     if (!classes || !*classes) return UX_NONE;
     const WCHAR *p = classes;
+    bool first = true;
     while (*p) {
         const WCHAR *semi = p;
         while (*semi && *semi != ';') semi++;
-        UxClass c = ux_match_token(p, (size_t)(semi - p));
+        UxClass c = ux_match_token(p, (size_t)(semi - p), first && !has_subapp);
         if (c != UX_NONE) return c;
         if (!*semi) break;
         p = semi + 1;
+        first = false;
     }
     return UX_NONE;
 }
 
-bool ux_window_theme_disabled(HWND h, tt_window *w)
+void ux_window_subapp_state(HWND h, tt_window *w, bool *disabled, bool *has_subapp)
 {
-    if (!h || !w) return false;
-    for (size_t i = 0; i < ux_disabled_wins.size();) {
-        if (tt_window_get(ux_disabled_wins[i].hwnd) != ux_disabled_wins[i].win) {
-            ux_disabled_wins.erase(ux_disabled_wins.begin() + (long)i);
+    *disabled = false;
+    *has_subapp = false;
+    if (!h || !w) return;
+    for (size_t i = 0; i < ux_subapp_wins.size();) {
+        if (tt_window_get(ux_subapp_wins[i].hwnd) != ux_subapp_wins[i].win) {
+            ux_subapp_wins.erase(ux_subapp_wins.begin() + (long)i);
             continue;
         }
-        if (ux_disabled_wins[i].hwnd == h && ux_disabled_wins[i].win == w) return true;
+        if (ux_subapp_wins[i].hwnd == h && ux_subapp_wins[i].win == w) {
+            *disabled = ux_subapp_wins[i].disabled;
+            *has_subapp = ux_subapp_wins[i].has_subapp;
+            return;
+        }
         i++;
     }
-    return false;
 }
 
 HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
 {
+    if (!classes) {
+        tt_set_last_error(0x80004003u /* E_POINTER */);
+        return nullptr;
+    }
     tt_window *w = h ? tt_window_get(h) : nullptr;
+    bool disabled = false, has_subapp = false;
     {
         tt::ScopedLock l(ux_theme_lock);
-        if (w && ux_window_theme_disabled(h, w)) {
-            tt_set_last_error(0x80070490 /* E_PROP_ID_UNSUPPORTED */);
+        if (w) ux_window_subapp_state(h, w, &disabled, &has_subapp);
+        if (disabled) {
+            tt_set_last_error(0x80070490u /* E_PROP_ID_UNSUPPORTED */);
             return nullptr;
         }
     }
-    UxClass cls = ux_parse_classes(classes);
+    UxClass cls = ux_parse_classes(classes, has_subapp);
     if (cls == UX_NONE) {
-        tt_set_last_error(0x80070490 /* E_PROP_ID_UNSUPPORTED */);
+        tt_set_last_error(0x80070490u /* E_PROP_ID_UNSUPPORTED */);
         return nullptr;
     }
     UINT eff_dpi = dpi ? std::clamp(dpi, 1u, 9600u) : 96u;
@@ -1961,6 +1992,8 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
         return nullptr;
     }
     tt::ScopedLock l(ux_theme_lock);
+    auto cit = std::find(ux_closed_themes.begin(), ux_closed_themes.end(), (void *)t);
+    if (cit != ux_closed_themes.end()) ux_closed_themes.erase(cit);
     ux_live_themes.push_back(t);
     if (w) {
         bool updated = false;
@@ -2189,8 +2222,8 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
             else if (state == 4 /* DISABLED */) fill = ux_rgb(225, 225, 225);
             if (!omit_content) ux_fill_rect(dc, r, fill);
         } else if (part == 10 /* SBP_SIZEBOX */) {
+            /* SBP_SIZEBOX has a transparent background: draw only the grip lines so untouched pixels keep their alpha */
             if (!omit_content) {
-                ux_fill_rect(dc, r, c_win_bg);
                 int max_i = std::min(11, std::min(r.right - r.left, r.bottom - r.top) - 1);
                 for (int i = 3; i <= max_i; i += 4)
                     ux_line(dc, r.right - i, r.bottom - 1, r.right - 1, r.bottom - i, ux_rgb(160, 160, 160));
@@ -2199,6 +2232,16 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
             if (!omit_content) ux_fill_rect(dc, r, c_win_bg);
         }
         break;
+
+    case UX_SPIN: {
+        DWORD bg = c_win_bg, fg = c_glyph;
+        if (state == 2 /* HOT */) bg = c_hot_bg;
+        else if (state == 3 /* PRESSED */) bg = c_press_bg;
+        else if (state == 4 /* DISABLED */) fg = c_dis_glyph;
+        ux_draw_box(dc, r, bg, ux_rgb(173, 173, 173), omit_border, omit_content);
+        if (!omit_content) ux_draw_arrow(dc, r, (part >= 1 && part <= 4) ? (part - 1) : 0, fg);
+        break;
+    }
 
     case UX_PROGRESS:
         if (part == 3 || part == 4 || part == 5 || part == 6 || part == 7 || part == 8) {
@@ -2225,6 +2268,9 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
     case UX_HEADER:
         if (part == 4 /* HP_HEADERSORTARROW */) {
             if (!omit_content) ux_draw_arrow(dc, r, state == 2 ? 1 : 0, c_glyph);
+        } else if (part == 5 /* HP_HEADERDROPDOWN */) {
+            /* HP_HEADERDROPDOWN has a transparent background with a transparent glyph */
+            if (!omit_content) ux_draw_arrow(dc, r, 1, c_glyph);
         } else {
             DWORD fill = c_white;
             if (state == 2 /* HOT */) fill = ux_rgb(217, 235, 249);
@@ -2322,6 +2368,7 @@ void ux_draw_control(UxClass cls, HDC dc, int part, int state, const RECT &r, bo
         break;
 
     case UX_WINDOW:
+    case UX_TASKDIALOG:
         if (part == 15 || part == 17 || part == 18 || part == 21 || part == 23) { /* caption buttons */
             bool close_btn = (part == 18);
             DWORD bg = c_white, fg = ux_rgb(0, 0, 0);
@@ -2425,6 +2472,7 @@ void ux_part_base_size(UxClass cls, int part, int kind, int *cx, int *cy)
         else { w = 16; h = 16; }
         break;
     case UX_SCROLLBAR:
+    case UX_SPIN:
         if (part == 1 || part == 10) { w = 17; h = 17; }
         else if (part == 2) { w = (kind == 0) ? 8 : 17; h = 17; }
         else if (part == 3) { w = 17; h = (kind == 0) ? 8 : 17; }
@@ -2471,6 +2519,7 @@ void ux_part_base_size(UxClass cls, int part, int kind, int *cx, int *cy)
         w = 24; h = 20;
         break;
     case UX_WINDOW:
+    case UX_TASKDIALOG:
         if (part == 1 || part == 5) { w = 30; h = 30; }
         else if (part == 15 || part == 17 || part == 18 || part == 21 || part == 23) { w = 21; h = 21; }
         else { w = 16; h = 16; }
@@ -2530,6 +2579,7 @@ void ux_content_margins(UxClass cls, int part, int *ml, int *mt, int *mr, int *m
         else { l = 2; t = 2; r = 2; b = 2; }
         break;
     case UX_WINDOW:
+    case UX_TASKDIALOG:
         l = 4; t = 4; r = 4; b = 4;
         break;
     default:
@@ -2652,16 +2702,27 @@ static WINAPI HRESULT tt_CloseThemeData(HANDLE h)
     {
         tt::ScopedLock l(ux_theme_lock);
         auto it = std::find(ux_live_themes.begin(), ux_live_themes.end(), (ux_theme *)h);
-        if (it == ux_live_themes.end()) return E_HANDLE_;
+        if (it == ux_live_themes.end()) {
+            /* Windows returns S_OK when closing a previously-closed HTHEME handle a second time */
+            if (std::find(ux_closed_themes.begin(), ux_closed_themes.end(), h) != ux_closed_themes.end()) return 0;
+            return E_HANDLE_;
+        }
         t = *it;
         ux_live_themes.erase(it);
-        for (size_t i = 0; i < ux_win_themes.size();) {
-            if (ux_win_themes[i].theme == t) ux_win_themes.erase(ux_win_themes.begin() + (long)i);
-            else i++;
-        }
+        if (ux_closed_themes.size() >= 256) ux_closed_themes.erase(ux_closed_themes.begin());
+        ux_closed_themes.push_back(h);
+        /* Windows keeps GetWindowTheme(hwnd) returning the last opened handle even after CloseThemeData */
     }
     ux_theme_unref(t);
     return 0;
+}
+int tt_ux_theme_class(HANDLE h)
+{
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return 0;
+    int cls = (int)t->cls;
+    ux_theme_unref(t);
+    return cls;
 }
 static WINAPI BOOL tt_IsThemeActive(void) { tt_set_last_error(0); return TRUE; }
 static WINAPI BOOL tt_IsAppThemed(void) { tt_set_last_error(0); return TRUE; }
@@ -2675,27 +2736,29 @@ static WINAPI BOOL ux_theme_changed(HWND w, LPARAM l)
 }
 static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
 {
-    UXAPI("user32", EnumChildWindows, BOOL (WINAPI *)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM));
-    if (!ux_is_window(h)) return (HRESULT)0x80070578;              /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+    if (!ux_is_window(h)) return E_HANDLE_;
     if (tt_window *w = tt_window_get(h)) {
         bool disable = app && !app[0] && id && !id[0];
+        bool has_subapp = app && app[0] != 0;
         tt::ScopedLock l(ux_theme_lock);
         bool found = false;
-        for (size_t i = 0; i < ux_disabled_wins.size();) {
-            if (tt_window_get(ux_disabled_wins[i].hwnd) != ux_disabled_wins[i].win) {
-                ux_disabled_wins.erase(ux_disabled_wins.begin() + (long)i);
+        for (size_t i = 0; i < ux_subapp_wins.size();) {
+            if (tt_window_get(ux_subapp_wins[i].hwnd) != ux_subapp_wins[i].win) {
+                ux_subapp_wins.erase(ux_subapp_wins.begin() + (long)i);
                 continue;
             }
-            if (ux_disabled_wins[i].hwnd == h && ux_disabled_wins[i].win == w) {
-                if (!disable) { ux_disabled_wins.erase(ux_disabled_wins.begin() + (long)i); continue; }
+            if (ux_subapp_wins[i].hwnd == h && ux_subapp_wins[i].win == w) {
+                if (!disable && !has_subapp) { ux_subapp_wins.erase(ux_subapp_wins.begin() + (long)i); continue; }
+                ux_subapp_wins[i].disabled = disable;
+                ux_subapp_wins[i].has_subapp = has_subapp;
                 found = true;
             }
             i++;
         }
-        if (disable && !found) ux_disabled_wins.push_back({ h, w });
+        if ((disable || has_subapp) && !found) ux_subapp_wins.push_back({ h, w, disable, has_subapp });
     }
+    /* Windows sends WM_THEMECHANGED only to the target window, not its children */
     ux_theme_changed(h, 0);
-    if (ux_is_window(h)) pEnumChildWindows(h, ux_theme_changed, 0);
     return 0;
 }
 struct DTBGOPTS_ {
@@ -2732,6 +2795,30 @@ static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int s
             pIntersectClipRect(dc, opts->rcClip.left, opts->rcClip.top, opts->rcClip.right, opts->rcClip.bottom);
         }
         ux_draw_control(t->cls, dc, part, state, *r, omit_border, omit_content);
+        /* Opaque theme parts (such as Spin buttons) write opaque alpha 0xFF onto 32-bit DIB targets,
+         * discarding glyph alpha rather than leaving GDI's zeroed alpha byte */
+        if (t->cls == UX_SPIN && !omit_content) {
+            UXAPI("gdi32", GetCurrentObject, UXGDI (WINAPI *)(HDC, UINT));
+            UXAPI("gdi32", GetObjectW, int (WINAPI *)(UXGDI, int, void *));
+            UXGDI bmp = pGetCurrentObject(dc, 7 /* OBJ_BITMAP */);
+            struct UX_DIBSECTION_ {
+                LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bmBitsPixel; void *bmBits;
+                DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biComp, biImg;
+                LONG biXP, biYP; DWORD biClrUsed, biClrImp; DWORD dsBitfields[3]; HANDLE dshSection; DWORD dsOffset;
+            } ds = {};
+            if (bmp && pGetObjectW(bmp, (int)sizeof ds, &ds) >= (int)offsetof(UX_DIBSECTION_, dsBitfields) &&
+                ds.bmBits && ds.bmBitsPixel == 32 && ds.bmWidth > 0 && ds.bmHeight > 0) {
+                int x0 = std::max(0, (int)r->left), y0 = std::max(0, (int)r->top);
+                int x1 = std::min((int)ds.bmWidth, (int)r->right), y1 = std::min((int)ds.bmHeight, (int)r->bottom);
+                bool bottom_up = ds.biHeight > 0;
+                uint8_t *base = (uint8_t *)ds.bmBits;
+                for (int y = y0; y < y1; y++) {
+                    int row = bottom_up ? (ds.bmHeight - 1 - y) : y;
+                    uint32_t *px = (uint32_t *)(base + (size_t)row * (size_t)ds.bmWidthBytes);
+                    for (int x = x0; x < x1; x++) px[x] |= 0xFF000000u;
+                }
+            }
+        }
         if (use_clip) {
             pSelectClipRgn(dc, saved_clip);
             if (saved_clip) pDeleteObject(saved_clip);
@@ -2891,13 +2978,21 @@ static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update)
 }
 static WINAPI HDC tt_GetBufferedPaintDC(HANDLE h) { paint_buffer *b = paint_buf(h); return b ? b->mem : nullptr; }
 static WINAPI HDC tt_GetBufferedPaintTargetDC(HANDLE h) { paint_buffer *b = paint_buf(h); return b ? b->target : nullptr; }
-static WINAPI HRESULT tt_GetBufferedPaintTargetRect(HANDLE h, RECT *r) { paint_buffer *b = paint_buf(h); if (!b || !r) return E_INVALIDARG_; *r = b->rc; return 0; }
+static WINAPI HRESULT tt_GetBufferedPaintTargetRect(HANDLE h, RECT *r)
+{
+    if (!r) return (HRESULT)0x80004003u;   /* E_POINTER */
+    paint_buffer *b = paint_buf(h);
+    if (!b) return (HRESULT)0x80004005u;   /* E_FAIL */
+    *r = b->rc;
+    return 0;
+}
 /* the pixels (the DIB's own row order: bottom-up for BPBF_DIB), row width in pixels; a compatible-bitmap buffer has none to give (E_FAIL), as on Windows */
 static WINAPI HRESULT tt_GetBufferedPaintBits(HANDLE h, void **bits, int *row)
 {
     paint_buffer *b = paint_buf(h);
-    if (!b || !bits || !row) return E_INVALIDARG_;
-    if (b->format == 0 /* BPBF_COMPATIBLEBITMAP */) { *bits = nullptr; *row = 0; return (HRESULT)0x80004005; }
+    if (!b) return (!bits || !row) ? (HRESULT)0x80004003u : (HRESULT)0x80004005u; /* E_POINTER / E_FAIL; leaves *bits untouched */
+    if (!bits || !row) return (HRESULT)0x80004003u;                               /* E_POINTER */
+    if (b->format == 0 /* BPBF_COMPATIBLEBITMAP */) { *bits = nullptr; *row = 0; return (HRESULT)0x80004005u; }
     *bits = b->bits; *row = b->w;
     return 0;
 }
@@ -2914,7 +3009,7 @@ static uint32_t *paint_row(const paint_buffer *b, int y) { return b->bits + (siz
 static WINAPI HRESULT tt_BufferedPaintClear(HANDLE h, const RECT *r)
 {
     paint_buffer *b = paint_buf(h); RECT o;
-    if (!b) return E_INVALIDARG_;
+    if (!b) return (HRESULT)0x80004005u;   /* E_FAIL */
     if (paint_span(b, r, &o))
         for (int y = o.top; y < o.bottom; y++) memset(paint_row(b, y) + o.left, 0, (size_t)(o.right - o.left) * 4);
     return 0;
@@ -3277,7 +3372,13 @@ static WINAPI BOOL tt_IsThemeBackgroundPartiallyTransparent(HANDLE h, int part, 
         transp = (part == 11 || part == 16);
         break;
     case UX_HEADER:
-        transp = (part == 4);
+        transp = (part == 4 || part == 5 /* HP_HEADERDROPDOWN */);
+        break;
+    case UX_SCROLLBAR:
+        transp = (part == 1 /* SBP_ARROWBTN */ || part == 10 /* SBP_SIZEBOX */);
+        break;
+    case UX_SPIN:
+        transp = false;
         break;
     default:
         transp = false;
@@ -3332,8 +3433,200 @@ static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r
     dtpb_depth--;
     return 0;
 }
-/* EnableThemeDialogTexture: accepts valid windows and fails with ERROR_INVALID_WINDOW_HANDLE on invalid ones */
-static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f) { (void)f; return ux_is_window(w) ? 0 : (HRESULT)0x80070578; }
+/* EnableThemeDialogTexture: per-window ETDT_* bitmask + TABP_BODY pattern brush cached for dialog WM_CTLCOLOR* */
+static void ux_make_dlg_brush(DWORD mode, HANDLE *out_brush, HANDLE *out_bmp)
+{
+    *out_brush = nullptr;
+    *out_bmp = nullptr;
+    UXAPI("gdi32", CreateCompatibleDC, HDC (WINAPI *)(HDC));
+    UXAPI("gdi32", CreateDIBSection, UXOBJ (WINAPI *)(HDC, const UXBMI *, UINT, void **, HANDLE, DWORD));
+    UXAPI("gdi32", CreatePatternBrush, UXOBJ (WINAPI *)(UXOBJ));
+    UXAPI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
+    int w = 24, h = 20;   /* TABP_BODY TS_TRUE size (ux_part_base_size(UX_TAB, 10, TS_TRUE)) */
+    HDC dc = pCreateCompatibleDC(nullptr);
+    if (!dc) return;
+    UXBMI bi = {};
+    bi.size = 40; bi.w = w; bi.h = -h; bi.planes = 1; bi.bpp = 32;
+    void *bits = nullptr;
+    UXOBJ bmp = pCreateDIBSection(dc, &bi, 0, &bits, nullptr, 0);
+    pDeleteDC(dc);
+    if (!bmp || !bits) { if (bmp) pDeleteObject(bmp); return; }
+    uint32_t col = (mode == 10u /* ETDT_ENABLEAEROWIZARDTAB */) ? 0xFFFFFFFFu : 0xFFFCFCFCu;
+    uint32_t *px = (uint32_t *)bits;
+    for (int i = 0; i < w * h; i++) px[i] = col;
+    UXOBJ br = pCreatePatternBrush(bmp);
+    if (!br) { pDeleteObject(bmp); return; }
+    *out_brush = br;
+    *out_bmp = bmp;
+}
+static void ux_free_dlg_brush(HANDLE br, HANDLE bmp)
+{
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
+    if (br) pDeleteObject(br);
+    if (bmp) pDeleteObject(bmp);
+}
+static DWORD ux_dlg_brush_mode(DWORD flags)
+{
+    if (flags == 6u /* ETDT_ENABLETAB */) return 6u;
+    if (flags == 10u /* ETDT_ENABLEAEROWIZARDTAB */) return 10u;
+    return 0u;
+}
+static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
+{
+    if (!ux_is_window(w)) return (HRESULT)0x80070578;
+    tt_window *win = tt_window_get(w);
+    if (!win) return (HRESULT)0x80070578;
+    if (!f || (f & ~0xFu /* ~ETDT_VALIDBITS */)) return 0;
+    HANDLE old_br = nullptr, old_bmp = nullptr, new_br = nullptr, new_bmp = nullptr;
+    DWORD need_mode = 0;
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        ux_dlg_tex *e = nullptr;
+        for (size_t i = 0; i < ux_dlg_textures.size();) {
+            if (tt_window_get(ux_dlg_textures[i].hwnd) != ux_dlg_textures[i].win) {
+                ux_dlg_textures.erase(ux_dlg_textures.begin() + (long)i);
+                continue;
+            }
+            if (ux_dlg_textures[i].hwnd == w && ux_dlg_textures[i].win == win) { e = &ux_dlg_textures[i]; break; }
+            i++;
+        }
+        if (!e) {
+            ux_dlg_textures.push_back({ w, win, 0, false, 0, nullptr, nullptr });
+            e = &ux_dlg_textures.back();
+        }
+        if (f & 1u /* ETDT_DISABLE */) e->flags = 1u;
+        else e->flags = (e->flags & ~1u) | f;
+        if (e->active) {
+            DWORD m = ux_dlg_brush_mode(e->flags);
+            if (m != e->brush_mode) {
+                old_br = e->brush; old_bmp = e->bmp;
+                e->brush = nullptr; e->bmp = nullptr; e->brush_mode = 0;
+                need_mode = m;
+            }
+        }
+    }
+    if (old_br || old_bmp) ux_free_dlg_brush(old_br, old_bmp);
+    if (need_mode) {
+        ux_make_dlg_brush(need_mode, &new_br, &new_bmp);
+        tt::ScopedLock l(ux_theme_lock);
+        bool stored = false;
+        for (auto &e : ux_dlg_textures) {
+            if (e.hwnd == w && e.win == win && e.active && ux_dlg_brush_mode(e.flags) == need_mode && !e.brush) {
+                e.brush = new_br; e.bmp = new_bmp; e.brush_mode = need_mode;
+                stored = true;
+                break;
+            }
+        }
+        if (!stored) ux_free_dlg_brush(new_br, new_bmp);
+    }
+    return 0;
+}
+BOOL tt_ux_is_dialog_texture_enabled(HWND w)
+{
+    tt_window *win = w ? tt_window_get(w) : nullptr;
+    if (!win) return FALSE;
+    tt::ScopedLock l(ux_theme_lock);
+    for (const auto &e : ux_dlg_textures)
+        if (e.hwnd == w && e.win == win) return (e.flags && !(e.flags & 1u)) ? TRUE : FALSE;
+    return FALSE;
+}
+void tt_ux_dialog_erase(HWND w)
+{
+    tt_window *win = w ? tt_window_get(w) : nullptr;
+    if (!win || !win->is_dialog) return;
+    DWORD need_mode = 0;
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        for (auto &e : ux_dlg_textures) {
+            if (e.hwnd == w && e.win == win) {
+                DWORD m = ux_dlg_brush_mode(e.flags);
+                if (m) {
+                    e.active = true;
+                    if (!e.brush || e.brush_mode != m) need_mode = m;
+                }
+                break;
+            }
+        }
+    }
+    if (!need_mode) return;
+    HANDLE new_br = nullptr, new_bmp = nullptr, old_br = nullptr, old_bmp = nullptr;
+    ux_make_dlg_brush(need_mode, &new_br, &new_bmp);
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        bool stored = false;
+        for (auto &e : ux_dlg_textures) {
+            if (e.hwnd == w && e.win == win && e.active && ux_dlg_brush_mode(e.flags) == need_mode) {
+                old_br = e.brush; old_bmp = e.bmp;
+                e.brush = new_br; e.bmp = new_bmp; e.brush_mode = need_mode;
+                stored = true;
+                break;
+            }
+        }
+        if (!stored) { old_br = new_br; old_bmp = new_bmp; }
+    }
+    if (old_br || old_bmp) ux_free_dlg_brush(old_br, old_bmp);
+}
+void tt_ux_dialog_theme_changed(HWND w)
+{
+    tt_window *win = w ? tt_window_get(w) : nullptr;
+    if (!win || !win->is_dialog) return;
+    DWORD need_mode = 0;
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        for (auto &e : ux_dlg_textures) {
+            if (e.hwnd == w && e.win == win && e.active) {
+                need_mode = ux_dlg_brush_mode(e.flags);
+                break;
+            }
+        }
+    }
+    if (!need_mode) return;
+    HANDLE new_br = nullptr, new_bmp = nullptr, old_br = nullptr, old_bmp = nullptr;
+    ux_make_dlg_brush(need_mode, &new_br, &new_bmp);
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        bool stored = false;
+        for (auto &e : ux_dlg_textures) {
+            if (e.hwnd == w && e.win == win && e.active && ux_dlg_brush_mode(e.flags) == need_mode) {
+                old_br = e.brush; old_bmp = e.bmp;
+                e.brush = new_br; e.bmp = new_bmp; e.brush_mode = need_mode;
+                stored = true;
+                break;
+            }
+        }
+        if (!stored) { old_br = new_br; old_bmp = new_bmp; }
+    }
+    if (old_br || old_bmp) ux_free_dlg_brush(old_br, old_bmp);
+}
+HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child)
+{
+    (void)msg;
+    tt_window *win = dlg ? tt_window_get(dlg) : nullptr;
+    if (!win || !win->is_dialog) return nullptr;
+    HANDLE br = nullptr;
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        for (const auto &e : ux_dlg_textures) {
+            if (e.hwnd == dlg && e.win == win) {
+                if (e.active && ux_dlg_brush_mode(e.flags)) br = e.brush;
+                break;
+            }
+        }
+    }
+    if (!br) return nullptr;
+    UXAPI("user32", MapWindowPoints, int (WINAPI *)(HWND, HWND, POINT *, UINT));
+    UXAPI("user32", GetSysColor, DWORD (WINAPI *)(int));
+    UXAPI("gdi32", SetBrushOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
+    UXAPI("gdi32", SetBkMode, int (WINAPI *)(HDC, int));
+    UXAPI("gdi32", SetBkColor, DWORD (WINAPI *)(HDC, DWORD));
+    POINT pt = { 0, 0 };
+    if (child && child != dlg) pMapWindowPoints(child, dlg, &pt, 1);
+    pSetBrushOrgEx(hdc, -pt.x, -pt.y, nullptr);
+    pSetBkMode(hdc, 1 /* TRANSPARENT */);
+    pSetBkColor(hdc, pGetSysColor(15 /* COLOR_BTNFACE */));
+    return br;
+}
 
 /* Called from user32_window.cpp::destroy_window() to release per-HWND resources cleanly off-lock */
 extern "C" void tt_shell_window_destroyed(HWND h)
@@ -3362,17 +3655,26 @@ extern "C" void tt_shell_window_destroyed(HWND h)
             else i++;
         }
     }
+    std::vector<std::pair<HANDLE, HANDLE>> dead_brushes;
     {
         tt::ScopedLock l(ux_theme_lock);
         for (size_t i = 0; i < ux_win_themes.size();) {
             if (ux_win_themes[i].hwnd == h) ux_win_themes.erase(ux_win_themes.begin() + (long)i);
             else i++;
         }
-        for (size_t i = 0; i < ux_disabled_wins.size();) {
-            if (ux_disabled_wins[i].hwnd == h) ux_disabled_wins.erase(ux_disabled_wins.begin() + (long)i);
+        for (size_t i = 0; i < ux_subapp_wins.size();) {
+            if (ux_subapp_wins[i].hwnd == h) ux_subapp_wins.erase(ux_subapp_wins.begin() + (long)i);
             else i++;
         }
+        for (size_t i = 0; i < ux_dlg_textures.size();) {
+            if (ux_dlg_textures[i].hwnd == h) {
+                dead_brushes.push_back({ ux_dlg_textures[i].brush, ux_dlg_textures[i].bmp });
+                ux_dlg_textures.erase(ux_dlg_textures.begin() + (long)i);
+            } else i++;
+        }
     }
+    for (auto &db : dead_brushes)
+        if (db.first || db.second) ux_free_dlg_brush(db.first, db.second);
     std::vector<PropStoreBox *> dead_stores;
     {
         tt::ScopedLock l(win_prop_lock);
@@ -3403,9 +3705,8 @@ extern "C" void tt_shell_window_destroyed(HWND h)
 }
 static WINAPI HANDLE tt_GetWindowTheme(HWND w)
 {
-    if (!w) return nullptr;
-    tt_window *win = tt_window_get(w);
-    if (!win) return nullptr;
+    tt_window *win = w ? tt_window_get(w) : nullptr;
+    if (!win) { tt_set_last_error(0x80070006u /* E_HANDLE */); return nullptr; }
     tt::ScopedLock l(ux_theme_lock);
     for (size_t i = 0; i < ux_win_themes.size();) {
         if (tt_window_get(ux_win_themes[i].hwnd) != ux_win_themes[i].win) {
@@ -3421,8 +3722,8 @@ static WINAPI BOOL tt_IsCompositionActive(void) { return FALSE; }
 static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, int nc, LPWSTR size, int ns)
 {
     auto copy_w = [](LPWSTR dst, int cap, const WCHAR *src) -> bool {
-        if (!dst) return true;
-        if (cap <= 0) return false;
+        if (!dst || cap == 0) return true;
+        if (cap < 0) return false;
         size_t len = tt_wcslen(src);
         if (len + 1 > (size_t)cap) { dst[0] = 0; return false; }
         memcpy(dst, src, (len + 1) * sizeof(WCHAR));

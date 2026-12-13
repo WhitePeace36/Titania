@@ -818,7 +818,7 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
         struct { DWORD styleOld, styleNew; } ss = { (DWORD)old, (DWORD)v };
-        const bool notify = true;   /* Windows sends both also when the value stays (Wine user32 and comctl32 button tests) */
+        /* Windows sends WM_STYLECHANGING and WM_STYLECHANGED also when the value stays (Wine user32/comctl32) */
         send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
         w = tt_window_get(h);
         if (!w) return old;
@@ -848,7 +848,7 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         if (!w) return old;
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
         if (changed & WS_DISABLED) tt_xembed_relayout();
-        if (notify && (w = tt_window_get(h))) {
+        if ((w = tt_window_get(h))) {
             ss.styleOld = (DWORD)old;
             ss.styleNew = w->style;
             send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
@@ -859,7 +859,6 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };
         DWORD o = w->exstyle;
         struct { DWORD styleOld, styleNew; } ss = { o, (DWORD)v };
-        const bool notify = true;   /* (as for GWL_STYLE) */
         send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
         w = tt_window_get(h);
         if (!w) return old;
@@ -887,7 +886,7 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         }
         tt_layered_exstyle(w, cur_o);
         if (diff & (0x20u /* WS_EX_TRANSPARENT */ | 0x80000u /* WS_EX_LAYERED */)) embed_sync(w);
-        if (notify && (w = tt_window_get(h))) {
+        if ((w = tt_window_get(h))) {
             ss.styleOld = cur_o;
             ss.styleNew = w->exstyle;
             send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);

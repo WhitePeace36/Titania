@@ -36,12 +36,16 @@ size_t skip_ws(const ws &s, size_t i) { while (i < s.size() && (s[i] == ' ' || s
 /* nothing but blanks or a ';' comment from i on */
 bool rest_empty(const ws &s, size_t i) { i = skip_ws(s, i); return i == s.size() || s[i] == ';'; }
 
-/* a quoted string at s[i] ('"' there): unescaped into out (\\ and \"), i past the closing quote */
+/* a quoted string at s[i] ('"' there): unescaped into out (only \\ and \" are valid escapes), i past closing quote */
 bool quoted(const ws &s, size_t &i, ws &out)
 {
     out.clear();
     for (i++; i < s.size(); i++) {
-        if (s[i] == '\\' && i + 1 < s.size() && (s[i + 1] == '\\' || s[i + 1] == '"')) { out += s[++i]; continue; }
+        if (s[i] == '\\') {
+            if (i + 1 >= s.size() || (s[i + 1] != '\\' && s[i + 1] != '"')) return false;
+            out += s[++i];
+            continue;
+        }
         if (s[i] == '"') { i++; return true; }
         out += s[i];
     }
@@ -126,15 +130,41 @@ bool reg_import(const ws &text, RegImport &opt)
         if (e < text.size() && text[e] == '\r' && e + 1 < text.size() && text[e + 1] == '\n') e++;
         i = e + 1;
     }
+    if (lines.empty()) return false;
     size_t li = 0;
-    while (li < lines.size() && lines[li].find_first_not_of(u" \t") == ws::npos) li++;
-    if (li == lines.size()) return false;
-    ws head = lines[li].substr(skip_ws(lines[li], 0));
+    ws head = lines[0].substr(skip_ws(lines[0], 0));
     while (!head.empty() && (head.back() == ' ' || head.back() == '\t')) head.pop_back();
-    bool v4;
+    bool v4 = false;
     if (head == u"REGEDIT4") v4 = true;
     else if (head == u"Windows Registry Editor Version 5.00") v4 = false;
-    else return false;
+    else if (head.size() >= 7 && !head.compare(0, 7, u"REGEDIT")) {
+        /* Windows 3.1 format: lines starting at col 0 with exact "HKEY_CLASSES_ROOT\subkey [= value | value]" */
+        static const ws hkcr_pfx = u"HKEY_CLASSES_ROOT\\";
+        for (li = 1; li < lines.size(); li++) {
+            const ws &ln = lines[li];
+            if (ln.size() <= hkcr_pfx.size() || ln.compare(0, hkcr_pfx.size(), hkcr_pfx) != 0) continue;
+            size_t p = hkcr_pfx.size();
+            while (p < ln.size() && ln[p] != ' ' && ln[p] != '\t') p++;
+            ws sub = ln.substr(hkcr_pfx.size(), p - hkcr_pfx.size());
+            while (!sub.empty() && sub.back() == u'\\') sub.pop_back();
+            if (sub.empty()) continue;
+            p = skip_ws(ln, p);
+            ws val;
+            if (p < ln.size() && ln[p] == '=') {
+                p++;
+                if (p < ln.size() && ln[p] == ' ') p++;
+                val = ln.substr(p);
+            } else if (p < ln.size()) {
+                val = ln.substr(p);
+            }
+            HANDLE k = nullptr;
+            if (!RegCreateKeyExW_()((HANDLE)(uintptr_t)0x80000000, W(sub), 0, nullptr, 0, K_ALL | opt.sam, nullptr, &k, nullptr)) {
+                RegSetValueExW_()(k, W(ws()), 0, R_SZ, (const BYTE *)val.c_str(), (DWORD)((val.size() + 1) * 2));
+                RegCloseKey_()(k);
+            }
+        }
+        return true;
+    } else return false;
 
     HANDLE key = nullptr;
     auto close_key = [&] { if (key && !is_root(key)) RegCloseKey_()(key); key = nullptr; };
@@ -148,7 +178,7 @@ bool reg_import(const ws &text, RegImport &opt)
             bool del = line.size() > 1 && line[1] == '-';
             ws path = line.substr(del ? 2 : 1, e - (del ? 2 : 1)), full, rest;
             HANDLE root = parse_root(path, opt.short_roots, &full, &rest);
-            if (!root) { opt.keys_failed++; continue; }
+            if (!root) continue;   /* malformed/unknown root key lines are ignored without failing import */
             if (del) {
                 if (rest.empty()) continue;   /* a root key is never deleted */
                 ws leaf;
@@ -182,7 +212,7 @@ bool reg_import(const ws &text, RegImport &opt)
             continue;
         }
         if (istarts(v, u"dword:")) {
-            size_t j = 6, d = 0;
+            size_t j = skip_ws(v, 6), d = 0;
             uint32_t x = 0; unsigned h;
             while (j < v.size() && hexval(v[j], h)) { x = x << 4 | h; j++; d++; }
             if (!d || d > 8 || !rest_empty(v, j)) continue;
@@ -199,31 +229,41 @@ bool reg_import(const ws &text, RegImport &opt)
             type = (DWORD)t; j++;
         }
         if (j >= v.size() || v[j] != ':') continue;
-        /* hex data continues on the next line after a trailing backslash; a ';' starts a comment. Each line is cut
-         * before it is appended (bug: the whole value was rescanned per line, quadratic for a large REG_BINARY) */
-        ws data;
-        for (ws part = v.substr(j + 1);;) {
-            size_t c = part.find(u';');
-            if (c != ws::npos) part.resize(c);
-            while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.pop_back();
-            bool more = !part.empty() && part.back() == '\\' && li + 1 < lines.size();
-            if (more) part.pop_back();
-            data += part;
-            if (!more) break;
-            li++;
-            part = lines[li].substr(skip_ws(lines[li], 0));
-        }
+        /* hex data: '\' continues only at start or after ',' (with optional ';' comment); blank and ';' lines skip while continuing */
         std::vector<BYTE> bytes;
-        bool bad = false;
-        for (size_t k = 0; k < data.size() && !bad; ) {
-            k = skip_ws(data, k);
-            if (k >= data.size()) break;
-            unsigned hi, lo;
-            if (k + 1 < data.size() && hexval(data[k], hi) && hexval(data[k + 1], lo)) { bytes.push_back((BYTE)(hi << 4 | lo)); k += 2; }
-            else if (hexval(data[k], lo)) { bytes.push_back((BYTE)lo); k++; }
-            else { bad = true; break; }
-            k = skip_ws(data, k);
-            if (k < data.size()) { if (data[k] == ',') k++; else bad = true; }
+        bool bad = false, cont = false;
+        for (size_t k = j + 1;;) {
+            const ws &cur = cont ? lines[li] : v;
+            if (cont) {
+                k = skip_ws(cur, 0);
+                if (k == cur.size() || cur[k] == ';') {
+                    if (li + 1 < lines.size()) { li++; continue; }
+                    break;
+                }
+            }
+            bool want_more = false, allow_bs = !cont;
+            for (;;) {
+                k = skip_ws(cur, k);
+                if (k >= cur.size() || cur[k] == ';') break;
+                if (cur[k] == '\\') {
+                    if (!allow_bs || !rest_empty(cur, k + 1)) { bad = true; break; }
+                    want_more = true;
+                    break;
+                }
+                unsigned hi, lo;
+                if (k + 1 < cur.size() && hexval(cur[k], hi) && hexval(cur[k + 1], lo)) { bytes.push_back((BYTE)(hi << 4 | lo)); k += 2; }
+                else if (hexval(cur[k], lo)) { bytes.push_back((BYTE)lo); k++; }
+                else { bad = true; break; }
+                k = skip_ws(cur, k);
+                if (k >= cur.size() || cur[k] == ';') break;
+                if (cur[k] != ',') { bad = true; break; }
+                k++;
+                allow_bs = true;
+            }
+            if (bad || !want_more) break;
+            if (li + 1 >= lines.size()) break;
+            li++;
+            cont = true;
         }
         if (bad) continue;
         if (v4 && (type == R_SZ || type == R_EXPAND_SZ || type == R_MULTI_SZ)) {   /* REGEDIT4: strings in the ANSI code page */
@@ -231,6 +271,11 @@ bool reg_import(const ws &text, RegImport &opt)
             ws w((size_t)len, u'\0');
             if (len) MultiByteToWideChar_()(tt_acp, 0, (const char *)bytes.data(), (int)bytes.size(), (WCHAR *)&w[0], len);
             bytes.assign((const BYTE *)w.data(), (const BYTE *)(w.data() + w.size()));
+        }
+        if (!bytes.empty() && (type == R_SZ || type == R_EXPAND_SZ || type == R_MULTI_SZ) &&
+            (bytes.size() < 2 || (bytes.size() % 2 == 0 && (bytes[bytes.size() - 2] != 0 || bytes[bytes.size() - 1] != 0)))) {
+            bytes.push_back(0);
+            bytes.push_back(0);
         }
         RegSetValueExW_()(key, W(name), 0, type, bytes.data(), (DWORD)bytes.size());
     }
@@ -250,10 +295,12 @@ void export_value(ws &t, const ws &name, DWORD type, const std::vector<BYTE> &d,
 {
     ws line = name.empty() ? ws(u"@") : u"\"" + escape(name) + u"\"";
     line += u'=';
-    if (type == R_SZ && d.size() % 2 == 0) {
+    if (type == R_SZ) {
         ws s((const char16_t *)d.data(), d.size() / 2);
-        if (!s.empty() && s.back() == 0) s.pop_back();
-        if (s.find_first_of(ws(u"\r\n\0", 3)) == ws::npos) { t += line + u"\"" + escape(s) + u"\"" + NL; return; }
+        size_t z = s.find(u'\0');
+        if (z != ws::npos) s.resize(z);
+        t += line + u"\"" + escape(s) + u"\"" + NL;
+        return;
     }
     if (type == R_DWORD && d.size() == 4) {
         char b[16]; snprintf(b, sizeof b, "dword:%08x", *(const uint32_t *)d.data());

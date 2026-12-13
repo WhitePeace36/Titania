@@ -9,6 +9,9 @@
 #include <pthread.h>
 #include <unordered_map>
 
+extern int tt_ux_theme_class(HANDLE h);
+extern BOOL tt_ux_is_dialog_texture_enabled(HWND w);
+
 namespace {
 
 constexpr HRESULT UX_S_OK = 0;
@@ -47,16 +50,39 @@ template <class F> F ux_fn(void **slot, const char *dll, const char *name)
     return (F)tt_cached_builtin(slot, dll, name);
 }
 
-/* Validate an HTHEME handle against shell_ext.cpp's live ux_live_themes table via GetThemeColor. */
-bool ux_valid_theme(HANDLE h)
+/* Must match UxClass in shell_ext.cpp */
+enum {
+    UXC_NONE = 0, UXC_BUTTON = 1, UXC_EDIT = 2, UXC_SCROLLBAR = 3, UXC_PROGRESS = 4,
+    UXC_TAB = 5, UXC_HEADER = 6, UXC_LISTVIEW = 7, UXC_TREEVIEW = 8, UXC_TRACKBAR = 9,
+    UXC_TOOLBAR = 10, UXC_STATUS = 11, UXC_TOOLTIP = 12, UXC_WINDOW = 13, UXC_MENU = 14,
+    UXC_REBAR = 15, UXC_COMBOBOX = 16, UXC_SPIN = 17, UXC_TASKDIALOG = 18, UXC_GENERIC = 19,
+};
+
+bool ux_valid_theme(HANDLE h) { return h && tt_ux_theme_class(h) != UXC_NONE; }
+
+int ux_max_part(int cls)
 {
-    if (!h) return false;
-    typedef HRESULT (WINAPI *gtc_t)(HANDLE, int, int, int, DWORD *);
-    static void *slot_;
-    auto fn = ux_fn<gtc_t>(&slot_, "uxtheme", "GetThemeColor");
-    if (!fn) return false;
-    DWORD dummy = 0;
-    return fn(h, 0, 0, 3803 /* TMT_TEXTCOLOR */, &dummy) != UX_E_HANDLE;
+    switch (cls) {
+    case UXC_BUTTON: return 11;
+    case UXC_EDIT: return 9;
+    case UXC_SCROLLBAR: return 10;
+    case UXC_PROGRESS: return 12;
+    case UXC_TAB: return 11;
+    case UXC_HEADER: return 7;
+    case UXC_LISTVIEW: return 10;
+    case UXC_TREEVIEW: return 4;
+    case UXC_TRACKBAR: return 10;
+    case UXC_TOOLBAR: return 7;
+    case UXC_STATUS: return 3;
+    case UXC_TOOLTIP: return 7;
+    case UXC_WINDOW: return 37;
+    case UXC_MENU: return 26;
+    case UXC_REBAR: return 8;
+    case UXC_COMBOBOX: return 8;
+    case UXC_SPIN: return 4;
+    case UXC_TASKDIALOG: return 22;
+    default: return 16;
+    }
 }
 
 bool ux_valid_dc(HDC dc)
@@ -200,10 +226,15 @@ static WINAPI HRESULT tt_GetThemeBackgroundExtent(HANDLE hTheme, HDC hdc, int iP
 
 static WINAPI HRESULT tt_GetThemeBackgroundRegion(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pRect, HANDLE *pRegion)
 {
-    (void)hdc; (void)iPartId; (void)iStateId;
-    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
+    (void)hdc;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (!cls) return UX_E_HANDLE;
     if (!pRect || !pRegion || !tt_mem_readable(pRect, sizeof(RECT)) || !tt_mem_writable(pRegion, sizeof(HANDLE)))
         return UX_E_POINTER;
+    /* Parts with TMT_BGTYPE == BT_NONE (e.g. Rebar RP_BAND) have no region: E_UNEXPECTED without modifying *pRegion */
+    if (cls == UXC_REBAR && iPartId == 3 /* RP_BAND */)
+        return (HRESULT)0x8000FFFFu;   /* E_UNEXPECTED */
+    (void)iStateId;
     typedef HANDLE (WINAPI *crr_t)(int, int, int, int);
     static void *slot_;
     auto fn = ux_fn<crr_t>(&slot_, "gdi32", "CreateRectRgn");
@@ -254,8 +285,9 @@ static WINAPI HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId
 
 static WINAPI HRESULT tt_GetThemeBool(HANDLE hTheme, int iPartId, int iStateId, int iPropId, BOOL *pfVal)
 {
-    (void)iPartId; (void)iStateId;
-    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
+    (void)iStateId;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (!cls) return UX_E_HANDLE;
     if (!pfVal || !tt_mem_writable(pfVal, sizeof(BOOL))) return UX_E_POINTER;
     switch (iPropId) {
     case 1001 /* TMT_FLATMENUS */:
@@ -268,6 +300,14 @@ static WINAPI HRESULT tt_GetThemeBool(HANDLE hTheme, int iPartId, int iStateId, 
         *pfVal = TRUE;
         return UX_S_OK;
     case 2201 /* TMT_TRANSPARENT */:
+        if (cls == UXC_SPIN) return UX_E_PROP_NOT_FOUND;
+        if ((cls == UXC_SCROLLBAR && (iPartId == 1 /* SBP_ARROWBTN */ || iPartId == 10 /* SBP_SIZEBOX */)) ||
+            (cls == UXC_HEADER && iPartId == 5 /* HP_HEADERDROPDOWN */)) {
+            *pfVal = TRUE;
+            return UX_S_OK;
+        }
+        *pfVal = FALSE;
+        return UX_S_OK;
     case 2203 /* TMT_BORDERONLY */:
     case 2208 /* TMT_ALWAYSSHOWSIZINGBAR */:
     case 2209 /* TMT_MIRRORIMAGE */:
@@ -308,11 +348,14 @@ static WINAPI HRESULT tt_GetThemeDocumentationProperty(LPCWSTR pszThemeName, LPC
 
 static WINAPI HRESULT tt_GetThemeEnumValue(HANDLE hTheme, int iPartId, int iStateId, int iPropId, int *piVal)
 {
-    (void)iPartId; (void)iStateId;
-    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
+    (void)iStateId;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (!cls) return UX_E_HANDLE;
     if (!piVal || !tt_mem_writable(piVal, sizeof(int))) return UX_E_POINTER;
     switch (iPropId) {
-    case 4001 /* TMT_BGTYPE */:           *piVal = 1 /* BT_BORDERFILL */; return UX_S_OK;
+    case 4001 /* TMT_BGTYPE */:
+        *piVal = (cls == UXC_REBAR && iPartId == 3 /* RP_BAND */) ? 2 /* BT_NONE */ : 1 /* BT_BORDERFILL */;
+        return UX_S_OK;
     case 4002 /* TMT_BORDERTYPE */:       *piVal = 0 /* BT_RECT */; return UX_S_OK;
     case 4003 /* TMT_FILLTYPE */:         *piVal = 0 /* FT_SOLID */; return UX_S_OK;
     case 4004 /* TMT_SIZINGTYPE */:       *piVal = 1 /* ST_STRETCH */; return UX_S_OK;
@@ -323,7 +366,9 @@ static WINAPI HRESULT tt_GetThemeEnumValue(HANDLE hTheme, int iPartId, int iStat
     case 4009 /* TMT_ICONEFFECT */:       *piVal = 0 /* ICE_NONE */; return UX_S_OK;
     case 4010 /* TMT_TEXTSHADOWTYPE */:   *piVal = 0 /* TST_NONE */; return UX_S_OK;
     case 4011 /* TMT_IMAGELAYOUT */:      *piVal = 0 /* IL_VERTICAL */; return UX_S_OK;
-    case 4012 /* TMT_GLYPHTYPE */:        *piVal = 0 /* GT_NONE */; return UX_S_OK;
+    case 4012 /* TMT_GLYPHTYPE */:
+        if (cls == UXC_SCROLLBAR && iPartId == 10 /* SBP_SIZEBOX */) return UX_E_PROP_NOT_FOUND;
+        *piVal = 0 /* GT_NONE */; return UX_S_OK;
     case 4013 /* TMT_IMAGESELECTTYPE */:  *piVal = 0 /* IST_NONE */; return UX_S_OK;
     case 4014 /* TMT_GLYPHFONTSIZINGTYPE */: *piVal = 0; return UX_S_OK;
     case 4015 /* TMT_TRUESIZESCALINGTYPE */: *piVal = 0; return UX_S_OK;
@@ -343,11 +388,22 @@ static WINAPI HRESULT tt_GetThemeFilename(HANDLE hTheme, int iPartId, int iState
 
 static WINAPI HRESULT tt_GetThemeFont(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, int iPropId, LOGFONTW_ *pFont)
 {
-    (void)hdc; (void)iPartId; (void)iStateId;
-    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
+    (void)iStateId;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (!cls) return UX_E_HANDLE;
     if (!pFont || !tt_mem_writable(pFont, sizeof(LOGFONTW_))) return UX_E_POINTER;
     if (iPropId == 210 /* TMT_FONT */ || iPropId == 2601 /* TMT_GLYPHFONT */ || (iPropId >= 801 && iPropId <= 806)) {
         ux_default_logfont(pFont, (iPropId >= 801 && iPropId <= 806) ? iPropId : 805);
+        if (iPropId == 210 /* TMT_FONT */) {
+            typedef int (WINAPI *gdc_t)(HDC, int);
+            static void *slot_;
+            auto gdc = ux_fn<gdc_t>(&slot_, "gdi32", "GetDeviceCaps");
+            int dpi_y = (hdc && gdc) ? gdc(hdc, 90 /* LOGPIXELSY */) : 96;
+            if (dpi_y <= 0) dpi_y = 96;
+            int pt = ((cls == UXC_TASKDIALOG && iPartId == 2 /* TDLG_MAININSTRUCTIONPANE */) ||
+                      (cls == UXC_TOOLTIP && iPartId == 4 /* TTP_BALLOONTITLE */)) ? 12 : 9;
+            pFont->lfHeight = -((pt * dpi_y + 36) / 72);
+        }
         return UX_S_OK;
     }
     return UX_E_PROP_NOT_FOUND;
@@ -388,12 +444,24 @@ static WINAPI HRESULT tt_GetThemeInt(HANDLE hTheme, int iPartId, int iStateId, i
 
 static WINAPI HRESULT tt_GetThemeIntList(HANDLE hTheme, int iPartId, int iStateId, int iPropId, INTLIST_ *pIntList)
 {
-    (void)iPartId; (void)iStateId;
-    if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
+    (void)iStateId;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (!cls) return UX_E_HANDLE;
     if (!pIntList || !tt_mem_writable(pIntList, sizeof(int) * 2)) return UX_E_POINTER;
-    if (iPropId == 6000 /* TMT_TRANSITIONDURATIONS */) {
-        pIntList->iValueCount = 1;
-        pIntList->iValues[0] = 0;
+    if (iPropId == 6000 /* TMT_TRANSITIONDURATIONS */ && cls == UXC_BUTTON && iPartId == 1 /* BP_PUSHBUTTON */) {
+        /* 6-state Aero push-button transition duration matrix: [state_count, d(1,1)..d(6,6)] */
+        static const int kPushBtnDur[37] = {
+            6,
+            0, 100, 100, 0, 100, 0,
+            250, 0, 100, 0, 250, 0,
+            250, 100, 0, 0, 250, 0,
+            0, 0, 0, 0, 0, 0,
+            100, 100, 100, 0, 0, 0,
+            0, 0, 0, 0, 0, 0,
+        };
+        if (!tt_mem_writable(pIntList, sizeof(int) * 38)) return UX_E_POINTER;
+        pIntList->iValueCount = 37;
+        memcpy(pIntList->iValues, kPushBtnDur, sizeof kPushBtnDur);
         return UX_S_OK;
     }
     pIntList->iValueCount = 0;
@@ -620,10 +688,17 @@ static WINAPI HRESULT tt_GetThemeTextMetrics(HANDLE hTheme, HDC hdc, int iPartId
 
 static WINAPI HRESULT tt_GetThemeTransitionDuration(HANDLE hTheme, int iPartId, int iStateIdFrom, int iStateIdTo, int iPropId, DWORD *pdwDuration)
 {
-    (void)iPartId; (void)iStateIdFrom; (void)iStateIdTo; (void)iPropId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!pdwDuration || !tt_mem_writable(pdwDuration, sizeof(DWORD))) return UX_E_POINTER;
+    if (!pdwDuration || !tt_mem_writable(pdwDuration, sizeof(DWORD))) return UX_E_INVALIDARG;
+    if (iStateIdFrom <= 0 || iStateIdTo <= 0) return UX_E_INVALIDARG;
     *pdwDuration = 0;
+    INTLIST_ list = {};
+    HRESULT hr = tt_GetThemeIntList(hTheme, iPartId, 0, iPropId, &list);
+    if (hr != UX_S_OK) return hr;
+    int states = list.iValueCount > 0 ? list.iValues[0] : 0;
+    if (states <= 0 || iStateIdFrom > states || iStateIdTo > states || 1 + states * states > list.iValueCount)
+        return UX_E_INVALIDARG;
+    *pdwDuration = (DWORD)list.iValues[1 + states * (iStateIdFrom - 1) + (iStateIdTo - 1)];
     return UX_S_OK;
 }
 
@@ -671,13 +746,18 @@ static WINAPI HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, int iPar
 
 static WINAPI BOOL tt_IsThemeDialogTextureEnabled(HWND hwnd)
 {
-    return tt_window_get(hwnd) != nullptr ? TRUE : FALSE;
+    return tt_ux_is_dialog_texture_enabled(hwnd);
 }
 
 static WINAPI BOOL tt_IsThemePartDefined(HANDLE hTheme, int iPartId, int iStateId)
 {
-    (void)iStateId;
-    return ux_valid_theme(hTheme) && iPartId > 0 ? TRUE : FALSE;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (!cls) {
+        tt_set_last_error(0x80070006u /* E_HANDLE */);
+        return FALSE;
+    }
+    tt_set_last_error(0);
+    return (iStateId == 0 && iPartId > 0 && iPartId <= ux_max_part(cls)) ? TRUE : FALSE;
 }
 
 static WINAPI HRESULT tt_SetWindowThemeAttribute(HWND hwnd, DWORD eAttribute, void *pvAttribute, DWORD cbAttribute)
@@ -806,9 +886,43 @@ static WINAPI BOOL tt_IsDarkModeAllowedForApp(void)
     return (m == 1 || m == 2) ? TRUE : FALSE;
 }
 
+static const WCHAR k_imm_name0[] = { 'A','p','p','l','i','c','a','t','i','o','n','B','a','c','k','g','r','o','u','n','d',0 };
+static const WCHAR k_imm_name1[] = { 'A','p','p','l','i','c','a','t','i','o','n','T','e','x','t',0 };
+static const WCHAR k_imm_name2[] = { 'S','y','s','t','e','m','A','c','c','e','n','t',0 };
+static const WCHAR *const k_imm_names[] = { k_imm_name0, k_imm_name1, k_imm_name2 };
+
 static WINAPI DWORD tt_uxtheme_ord94_GetImmersiveColorSetCount(void) { return 50u; }
-static WINAPI UINT tt_uxtheme_ord96_notfound(ULONG_PTR) { return ~0u; }
-static WINAPI const WCHAR **tt_uxtheme_ord100_null(ULONG_PTR) { return nullptr; }
+static WINAPI UINT tt_uxtheme_ord96_GetImmersiveColorTypeFromName(const WCHAR *name)
+{
+    if (!name || !tt_mem_readable(name, sizeof(WCHAR))) return ~0u;
+    /* Color type names passed here have the "Immersive" prefix (e.g. L"ImmersiveApplicationBackground") */
+    static const char pfx[] = "Immersive";
+    for (size_t i = 0; i < 9; i++) {
+        WCHAR c = name[i];
+        if (!c) return ~0u;
+        if (c >= 'A' && c <= 'Z') c += 32;
+        char pc = pfx[i];
+        if (pc >= 'A' && pc <= 'Z') pc += 32;
+        if (c != (WCHAR)(unsigned char)pc) return ~0u;
+    }
+    const WCHAR *tail = name + 9;
+    for (UINT idx = 0; idx < (UINT)(sizeof(k_imm_names) / sizeof(k_imm_names[0])); idx++) {
+        const WCHAR *a = tail, *b = k_imm_names[idx];
+        while (*a && *b) {
+            WCHAR ca = *a++, cb = *b++;
+            if (ca >= 'A' && ca <= 'Z') ca += 32;
+            if (cb >= 'A' && cb <= 'Z') cb += 32;
+            if (ca != cb) { a = nullptr; break; }
+        }
+        if (a && !*a && !*b) return idx;
+    }
+    return ~0u;
+}
+static WINAPI const WCHAR *const *tt_uxtheme_ord100_GetImmersiveColorNamedTypeByIndex(ULONG_PTR index)
+{
+    if (index >= sizeof(k_imm_names) / sizeof(k_imm_names[0])) return nullptr;
+    return &k_imm_names[index];
+}
 static WINAPI DWORD tt_uxtheme_ord_zero(void) { return 0; }
 static WINAPI HRESULT tt_uxtheme_ord_stub(void) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_uxtheme_ord_stub1(ULONG_PTR) { return E_NOTIMPL; }
@@ -1049,8 +1163,8 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     { "#87", (void *)tt_uxtheme_ord_stub }, { "#88", (void *)tt_uxtheme_ord_stub }, { "#90", (void *)tt_uxtheme_ord_stub },
     { "#91", (void *)tt_uxtheme_ord_stub }, { "#92", (void *)tt_uxtheme_ord_stub }, { "#93", (void *)tt_uxtheme_ord_stub },
     { "#94", (void *)tt_uxtheme_ord94_GetImmersiveColorSetCount },
-    { "#96", (void *)tt_uxtheme_ord96_notfound }, { "#97", (void *)tt_uxtheme_ord_stub }, { "#99", (void *)tt_uxtheme_ord_stub },
-    { "#100", (void *)tt_uxtheme_ord100_null }, { "#101", (void *)tt_uxtheme_ord_stub }, { "#102", (void *)tt_uxtheme_ord_stub },
+    { "#96", (void *)tt_uxtheme_ord96_GetImmersiveColorTypeFromName }, { "#97", (void *)tt_uxtheme_ord_stub }, { "#99", (void *)tt_uxtheme_ord_stub },
+    { "#100", (void *)tt_uxtheme_ord100_GetImmersiveColorNamedTypeByIndex }, { "#101", (void *)tt_uxtheme_ord_stub }, { "#102", (void *)tt_uxtheme_ord_stub },
     { "#104", (void *)tt_uxtheme_ord_stub }, { "#105", (void *)tt_uxtheme_ord_stub }, { "#106", (void *)tt_uxtheme_ord_stub },
     { "#107", (void *)tt_uxtheme_ord_stub }, { "#108", (void *)tt_uxtheme_ord_stub }, { "#109", (void *)tt_uxtheme_ord_stub },
     { "#110", (void *)tt_uxtheme_ord_stub }, { "#111", (void *)tt_uxtheme_ord_stub }, { "#112", (void *)tt_uxtheme_ord_stub },

@@ -166,11 +166,11 @@ int main(void)
     CHECK(!key_exists(KEY "\\Bad"));
     regedit(cmd, sizeof cmd, "/s C:\\does\\not\\exist.reg");
     CHECK(run(cmd) == 1);
-    /* short root names are not .reg syntax: the key is not written (exit code 1) */
+    /* short root names are not .reg syntax: skipped without creating the key (exit code 0, as Windows) */
     write_str(file2, "REGEDIT4\r\n[HKCU\\" KEY "\\Short]\r\n");
     snprintf(buf, sizeof buf, "/s %s", file2);
     regedit(cmd, sizeof cmd, buf);
-    CHECK(run(cmd) == 1);
+    CHECK(run(cmd) == 0);
     CHECK(!key_exists(KEY "\\Short"));
 
     /* export (/e): UTF-16LE with a BOM, Windows' line forms */

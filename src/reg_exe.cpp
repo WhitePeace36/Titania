@@ -49,6 +49,11 @@ struct Key { HANDLE root = nullptr; ws full, rest; ws display() const { return r
 bool parse_key(const ws &arg, Key &k)
 {
     if (arg.size() >= 2 && arg[0] == '\\' && arg[1] == '\\') return false;   /* remote */
+    /* Windows reg.exe rejects trailing '\' directly after root (HKCU\) and double trailing '\\' */
+    if (!arg.empty() && arg.back() == '\\') {
+        if (arg.size() >= 2 && arg[arg.size() - 2] == '\\') return false;
+        if (arg.find('\\') == arg.size() - 1) return false;
+    }
     k.root = parse_root(arg, true, &k.full, &k.rest);
     return k.root != nullptr;
 }
@@ -295,7 +300,7 @@ int reg_add(const std::vector<ws> &a)
         uint64_t v = 0;
         if ((type != R_QWORD || have_d) && !parse_num(data, type == R_QWORD, v)) return syntax(u" Specify a valid numeric value.");
         if (type == R_QWORD) put(&v, 8);
-        else { uint32_t x = (uint32_t)v; if (type == R_DWORD_BE) x = __builtin_bswap32(x); put(&x, 4); }
+        else { uint32_t x = (uint32_t)v; put(&x, 4); }   /* Windows reg.exe stores REG_DWORD_BIG_ENDIAN in host order too */
         break;
     }
     case R_BINARY: {
@@ -343,7 +348,8 @@ int reg_add(const std::vector<ws> &a)
         return 1;
     }
     int rc = 0;
-    if (have_v || ve || have_t || have_d) {
+    /* Windows reg add always sets the value (default empty REG_SZ when no /v, /ve, /t, /d is given) */
+    {
         DWORD t; std::vector<BYTE> old;
         if (!force && get_value(k, &name, t, old) && !ask(u"Value " + (name.empty() ? ws(u"(Default)") : name) + u" exists, overwrite(Yes/No)?")) rc = -1;
         else if (RegSetValueExW_()(k, W(name), 0, type, bytes.data(), (DWORD)bytes.size())) { err(u"ERROR: Access is denied.\n"); rc = 1; }

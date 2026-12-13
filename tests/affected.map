@@ -638,3 +638,8 @@ src/rpc_rt.cpp            ^wave_844\b
 src/cfgmgr32_ext.cpp      ^wave_844\b
 src/devenum.cpp           ^wave_844\b
 src/setupapi_inf.cpp      ^wave_844\b
+# Wave 845 (reg/regedit/uxtheme conformance + rev-824/830/832/836 follow-ups)
+tests/wave_845.c          ^wave_845\b
+src/reg_exe.cpp           ^wave_845\b|^regexe\b
+src/regedit.cpp           ^wave_845\b|^regedit\b
+src/uxtheme_ext.cpp       ^wave_845\b

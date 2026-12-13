@@ -285,6 +285,11 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             nb->split_style = 2 /* BCSS_STRETCH */;
             nb->split_size = { sys_metric(72 /* SM_CYMENUCHECK */), 0 };
         }
+        /* Windows themed Button enables dialog texture on its parent at creation (ETDT_ENABLE) */
+        if (tt_window *bw = tt_window_get(h); bw && bw->parent) {
+            typedef LONG (WINAPI *etdt_t)(HWND, DWORD);
+            if (auto etdt = (etdt_t)tt_builtin_lookup("uxtheme", "EnableThemeDialogTexture")) etdt(bw->parent, 2 /* ETDT_ENABLE */);
+        }
         return def(h, m, wp, lp);
     }
     case WM_NCDESTROY_: detach<button>(h); return def(h, m, wp, lp);
@@ -750,6 +755,11 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             const unsigned char *a = (const unsigned char *)cs->name;
             if (a[0] == 0xFF) { WCHAR ord[3] = { 0xFFFF, (WCHAR)(a[1] | a[2] << 8), 0 }; static_load_image(h, s, cs->inst, ord); }
             else if (WCHAR *n = tt_acp2w((const char *)a, -1)) { static_load_image(h, s, cs->inst, n); free(n); }
+        }
+        /* Windows themed Static enables dialog texture on its parent at creation (ETDT_ENABLE) */
+        if (w && w->parent) {
+            typedef LONG (WINAPI *etdt_t)(HWND, DWORD);
+            if (auto etdt = (etdt_t)tt_builtin_lookup("uxtheme", "EnableThemeDialogTexture")) etdt(w->parent, 2 /* ETDT_ENABLE */);
         }
         return def(h, m, wp, lp);
     }

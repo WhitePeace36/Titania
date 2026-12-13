@@ -649,8 +649,8 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags */
         uint8_t flags = (opts & 4) && spid == me ? (uint8_t)(tt_handle_flags(src) & 3) : inherit ? 1 : 0;
         HANDLE nh = nullptr;
-        /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's value (Windows) */
-        if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want)) { close_src = false; nh = src; }
+        /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's canonical value (Windows) */
+        if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want)) { close_src = false; nh = (HANDLE)((uintptr_t)src & ~(uintptr_t)3); }
         if (!nh) nh = handle_alloc_flags_access(o, flags, want);
         if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         memcpy(dst, &nh, sizeof nh);

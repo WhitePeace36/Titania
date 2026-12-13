@@ -606,6 +606,9 @@ DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out)
 }
 
 /* ---- the events (the hooks check tt_dbg_on first) */
+/* OutputDebugString already delivered the event and got DBG_EXCEPTION_NOT_HANDLED: skip the duplicate
+ * OUTPUT_DEBUG_STRING_EVENT when kernel32 immediately raises DBG_PRINTEXCEPTION_C/_WIDE_C for VEH */
+static __thread const void *ods_skip_a, *ods_skip_w;
 bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3)
 {
     if (!tt_dbg_on) return false;
@@ -613,11 +616,20 @@ bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3
     m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 1; m.flags = first ? 1 : 0;   /* EXCEPTION_DEBUG_EVENT */
     /* a program's own DBG_PRINTEXCEPTION_C/_WIDE_C is an OUTPUT_DEBUG_STRING_EVENT, as Windows makes of them */
     if (first && rec->ExceptionCode == 0x40010006u && rec->NumberParameters >= 2) {
+        if (ods_skip_a && rec->ExceptionInformation[1] == (ULONG_PTR)ods_skip_a) { ods_skip_a = nullptr; return false; }
+        ods_skip_a = ods_skip_w = nullptr;
         m.code = 8; m.a[0] = rec->ExceptionInformation[1]; m.a[1] = rec->ExceptionInformation[0];
     } else if (first && rec->ExceptionCode == 0x4001000Au && rec->NumberParameters >= 4) {
+        if (ods_skip_w && rec->ExceptionInformation[1] == (ULONG_PTR)ods_skip_w) {
+            ods_skip_w = nullptr;
+            ods_skip_a = (const void *)rec->ExceptionInformation[3];
+            return false;
+        }
+        ods_skip_a = ods_skip_w = nullptr;
         m.code = 8; m.a[0] = rec->ExceptionInformation[3]; m.a[1] = rec->ExceptionInformation[2];
         m.a[2] = rec->ExceptionInformation[1]; m.a[3] = rec->ExceptionInformation[0];
     } else {
+        ods_skip_a = ods_skip_w = nullptr;
         m.exc_code = rec->ExceptionCode; m.exc_flags = rec->ExceptionFlags;
         m.exc_nparams = rec->NumberParameters > 15 ? 15 : rec->NumberParameters;
         m.exc_rec = (uint64_t)(uintptr_t)rec->ExceptionRecord; m.exc_addr = (uint64_t)(uintptr_t)rec->ExceptionAddress;
@@ -681,10 +693,17 @@ bool tt_dbg_output(const char *a, const WCHAR *w)
     m.a[0] = (uint64_t)(uintptr_t)a; m.a[1] = strlen(a) + 1;
     if (w) { m.a[2] = (uint64_t)(uintptr_t)w; size_t n = 0; while (w[n]) n++; m.a[3] = n + 1; }
     alignas(16) CONTEXT c; capture(&c);
+    ods_skip_a = ods_skip_w = nullptr;
     bool sent = false;   /* (a hidden thread or no port: no debugger took it, the string is raised) */
     uint32_t st = send_event(&m, &c, -1, &sent);
     free(conv);
-    return sent && st != 0;
+    if (!sent || !st) return false;
+    if (st == DBG_EXCEPTION_NOT_HANDLED_) {
+        if (w) ods_skip_w = w;
+        else ods_skip_a = a;
+        return false;
+    }
+    return true;
 }
 /* the start of a process created with DEBUG_PROCESS (before any DllMain): the port, then the events */
 void tt_dbg_process_start(tt_module *main)
@@ -715,27 +734,31 @@ void tt_dbg_process_start(tt_module *main)
     for (const mod_info &i : modules_now(true)) { fill_dll(&m, i, (DWORD)self->tid); capture(&c); send_event(&m, &c, image_fd(i)); }
     report_breakpoint(true);
 }
-bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set)
+bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
     pthread_mutex_lock(&state_lock);
     CONTEXT *d = __atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE);
     if (d) {
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+        extern void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh);
         DWORD f = c->ContextFlags;
         const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
         if (!set) {
             if ((f & arch) == arch) tt_context_copy(c, d, f & ~(DWORD)0x40);
             c->ContextFlags = f;
+            if (ymm) { NTSTATUS xst = 0; ymm->state = tt_xstate_ymm_in(d, ymm->h, &xst) ? 1 : 0; }
         } else if ((f & arch) == arch) {
             DWORD all = d->ContextFlags;
             DWORD sf = f & ~(DWORD)0x40;
             tt_context_copy(d, c, sf);
             d->ContextFlags = all | sf;
+            if ((f & 0x40) && ymm && ymm->state) tt_xstate_ymm_set(d, ymm->h);
         }
     }
     pthread_mutex_unlock(&state_lock);
     return d != NULL;
 }
+bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set) { return tt_dbg_thread_context_ex(t, c, set, nullptr); }
 /* this process's debug port (0: none) and DEBUG_ONLY_THIS_PROCESS, for the queries (ntdll.cpp): process h, own or
  * another Titania process (asked through its broker: not debugged when it cannot be asked). False: not a process. */
 bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this)

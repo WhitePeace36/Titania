@@ -2029,7 +2029,8 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     } temp_guard{ t };
     /* stopped at a debug event: the context of the event (the exception's; what a debugger changes there is where the
      * thread goes on), not the registers of the wait it sits in */
-    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE) && tt_dbg_thread_context(t, c, set)) return 0;
+    extern bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm);
+    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE) && tt_dbg_thread_context_ex(t, c, set, ymm)) return 0;
     /* Created suspended and not started yet: its initial context, which a SetThreadContext changes for the start
      * (thread_trampoline). (Bug: both calls failed with ERROR_NOT_SUPPORTED; before that, with a SuspendThread
      * on top, they waited 250 ms and read a context that was never allocated.) */

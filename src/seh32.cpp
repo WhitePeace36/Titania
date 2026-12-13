@@ -1477,6 +1477,7 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_rec, rec, sizeof local_rec);
     memcpy(&local_ctx, ctx, sizeof local_ctx);
+    local_ctx.ContextFlags &= ~0x40u;   /* plain stack copy has no CONTEXT_EX/XSTATE behind it */
     if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
     if (first_chance) {
         dispatch_exception(&local_rec, &local_ctx);
