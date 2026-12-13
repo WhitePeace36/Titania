@@ -676,6 +676,7 @@ SECURITY_STATUS ntlm_write_out_token(SecBufferDesc *out, ULONG req, const void *
 SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG req, SecBufferDesc *in, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
 {
     if (!c) {
+        if (ctx) return SEC_E_INVALID_HANDLE;
         if (!cr || !(cr->cred_use & 2u /* SECPKG_CRED_OUTBOUND */)) return SEC_E_NO_CREDENTIALS;
         if (!newctx || !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_TOKEN;
         struct { char sig[8]; ULONG type, flags, domain[2], workstation[2]; uint8_t version[8]; } m =
@@ -683,10 +684,10 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         static_assert(sizeof m == 40);
         if (req & (0x10000 /* INTEGRITY */ | 4 /* REPLAY_DETECT */ | 8 /* SEQUENCE_DETECT */ | 0x10 /* CONFIDENTIALITY */)) m.flags |= 0x90;   /* SIGN, LM_KEY */
         if (req & 0x10) m.flags |= 0x20;   /* SEAL */
-        SECURITY_STATUS st = ntlm_write_out_token(out, req, &m, sizeof m);
-        if (st != SEC_E_OK) return st;
         sch_ctx *nc = new (std::nothrow) sch_ctx;
         if (!nc) return SEC_E_INSUFFICIENT_MEMORY;
+        SECURITY_STATUS st = ntlm_write_out_token(out, req, &m, sizeof m);
+        if (st != SEC_E_OK) { ctx_unref(nc); return st; }
         nc->ntlm = true;
         nc->ntlm_stage = 1;
         nc->ntlm_flags = m.flags;
@@ -754,6 +755,7 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
 {
     ctx_ref c = get_ctx(ctx);
     if (!c) {
+        if (ctx) return SEC_E_INVALID_HANDLE;
         cred_ref cr = get_cred(cred);
         if (!cr) return SEC_E_INVALID_HANDLE;
         if (!cr->ntlm) { TT_FIXME("AcceptSecurityContext: TLS servers not implemented\n"); return SEC_E_UNSUPPORTED_FUNCTION; }
@@ -783,10 +785,10 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
         uint8_t ver[8] = { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 };
         memcpy(msg2 + 48, ver, 8);
 
-        st = ntlm_write_out_token(out, req, msg2, sizeof msg2);
-        if (st != SEC_E_OK) return st;
         sch_ctx *nc = new (std::nothrow) sch_ctx;
         if (!nc) return SEC_E_INSUFFICIENT_MEMORY;
+        st = ntlm_write_out_token(out, req, msg2, sizeof msg2);
+        if (st != SEC_E_OK) { ctx_unref(nc); return st; }
         nc->ntlm = true;
         nc->ntlm_server = true;
         nc->ntlm_stage = 1;
@@ -795,7 +797,7 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
         { tt::ScopedLock l(live_lock); live_ctxs.insert(nc); }
         newctx->dwLower = (ULONG_PTR)nc; newctx->dwUpper = CTX_MAGIC;
         if (attr && tt_mem_writable(attr, sizeof *attr))
-            *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
+            *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x20000 /* ASC_REQ_INTEGRITY */);
         return SEC_I_CONTINUE_NEEDED;
     }
     if (!c->ntlm) return SEC_E_UNSUPPORTED_FUNCTION;
@@ -829,15 +831,38 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
     c->done = true;
     if (out && tt_mem_readable(out, sizeof(SecBufferDesc)) && out->cBuffers <= 64 &&
         out->pBuffers && tt_mem_readable(out->pBuffers, (size_t)out->cBuffers * sizeof(SecBuffer))) {
-        if (SecBuffer *tout = find(out, SECBUFFER_TOKEN))
-            if (tt_mem_writable(tout, sizeof *tout)) tout->cbBuffer = 0;
+        if (SecBuffer *tout = find(out, SECBUFFER_TOKEN)) {
+            if (tt_mem_writable(tout, sizeof *tout)) {
+                tout->cbBuffer = 0;
+                if (req & ISC_REQ_ALLOCATE_MEMORY) tout->pvBuffer = nullptr;
+            }
+        }
     }
     if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) {
         newctx->dwLower = (ULONG_PTR)c.get(); newctx->dwUpper = CTX_MAGIC;
     }
     if (attr && tt_mem_writable(attr, sizeof *attr))
-        *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
+        *attr = req & (4 | 8 | 0x10 | 0x800 /* CONNECTION */ | 0x20000 /* ASC_REQ_INTEGRITY */);
     return SEC_E_OK;
+}
+
+bool validate_ntlm_data_bufs(SecBufferDesc *d, size_t *out_total)
+{
+    size_t total = 0;
+    for (ULONG i = 0; i < d->cBuffers; i++) {
+        const SecBuffer &b = d->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u)) continue;
+        if (b.BufferType & 0x10000000u /* SECBUFFER_READONLY_WITH_CHECKSUM */) {
+            if (b.cbBuffer > 64u * 1024u * 1024u || (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))))
+                return false;
+            continue;
+        }
+        if (b.cbBuffer > 64u * 1024u * 1024u || total + b.cbBuffer > 64u * 1024u * 1024u) return false;
+        if (b.cbBuffer && (!b.pvBuffer || !tt_mem_writable(b.pvBuffer, b.cbBuffer))) return false;
+        total += b.cbBuffer;
+    }
+    if (out_total) *out_total = total;
+    return true;
 }
 
 SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
@@ -846,6 +871,7 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     if (!tok || !tok->pvBuffer || (tok->BufferType & 0x80000000u /* SECBUFFER_READONLY */)) return SEC_E_INVALID_TOKEN;
     if (tok->cbBuffer < NTLM_TRAILER_SIZE) return SEC_E_BUFFER_TOO_SMALL;
     if (!tt_mem_writable(tok, sizeof *tok) || !tt_mem_writable(tok->pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
+    if (!validate_ntlm_data_bufs(d, nullptr)) return SEC_E_INVALID_TOKEN;
     uint8_t iv[12] = {}, tag[16] = {}, aad[8] = {};
     if (RAND_bytes(iv, sizeof iv) != 1) return SEC_E_INTERNAL_ERROR;
     wr_le32(aad, seq); wr_le32(aad + 4, qop);
@@ -856,21 +882,15 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
               EVP_CIPHER_CTX_ctrl(ec, EVP_CTRL_GCM_SET_IVLEN, sizeof iv, nullptr) == 1 &&
               EVP_EncryptInit_ex(ec, nullptr, nullptr, c->sign_key, iv) == 1 &&
               EVP_EncryptUpdate(ec, nullptr, &outl, aad, sizeof aad) == 1;
-    size_t total = 0;
     for (ULONG i = 0; ok && i < d->cBuffers; i++) {
         const SecBuffer &b = d->pBuffers[i];
-        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u)) continue;
-        if (!(b.BufferType & 0x10000000u /* SECBUFFER_READONLY_WITH_CHECKSUM */)) continue;
-        if (b.cbBuffer > 64u * 1024u * 1024u || (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer)))) { ok = false; break; }
-        if (b.cbBuffer) ok = EVP_EncryptUpdate(ec, nullptr, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u) || !(b.BufferType & 0x10000000u) || !b.cbBuffer) continue;
+        ok = EVP_EncryptUpdate(ec, nullptr, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
     }
     for (ULONG i = 0; ok && i < d->cBuffers; i++) {
         SecBuffer &b = d->pBuffers[i];
-        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u)) continue;
-        if (b.cbBuffer > 64u * 1024u * 1024u || total + b.cbBuffer > 64u * 1024u * 1024u) { ok = false; break; }
-        if (b.cbBuffer && (!b.pvBuffer || !tt_mem_writable(b.pvBuffer, b.cbBuffer))) { ok = false; break; }
-        total += b.cbBuffer;
-        if (b.cbBuffer) ok = EVP_EncryptUpdate(ec, (unsigned char *)b.pvBuffer, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u) || !b.cbBuffer) continue;
+        ok = EVP_EncryptUpdate(ec, (unsigned char *)b.pvBuffer, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
     }
     if (ok) ok = EVP_EncryptFinal_ex(ec, nullptr, &outl) == 1 &&
                  EVP_CIPHER_CTX_ctrl(ec, EVP_CTRL_GCM_GET_TAG, sizeof tag, tag) == 1;
@@ -897,13 +917,7 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     memcpy(tag, src + 16, sizeof tag);
     wr_le32(aad, seq); wr_le32(aad + 4, qop);
     size_t total = 0;
-    for (ULONG i = 0; i < d->cBuffers; i++) {
-        const SecBuffer &b = d->pBuffers[i];
-        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u)) continue;
-        if (b.cbBuffer > 64u * 1024u * 1024u || total + b.cbBuffer > 64u * 1024u * 1024u) return SEC_E_INVALID_TOKEN;
-        if (b.cbBuffer && (!b.pvBuffer || !tt_mem_writable(b.pvBuffer, b.cbBuffer))) return SEC_E_INVALID_TOKEN;
-        total += b.cbBuffer;
-    }
+    if (!validate_ntlm_data_bufs(d, &total)) return SEC_E_INVALID_TOKEN;
     std::vector<uint8_t> plain(total);
     EVP_CIPHER_CTX *dc = EVP_CIPHER_CTX_new();
     if (!dc) return SEC_E_INSUFFICIENT_MEMORY;
@@ -914,9 +928,8 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
               EVP_DecryptUpdate(dc, nullptr, &outl, aad, sizeof aad) == 1;
     for (ULONG i = 0; ok && i < d->cBuffers; i++) {
         const SecBuffer &b = d->pBuffers[i];
-        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u) || !(b.BufferType & 0x10000000u)) continue;
-        if (b.cbBuffer > 64u * 1024u * 1024u || (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer)))) { ok = false; break; }
-        if (b.cbBuffer) ok = EVP_DecryptUpdate(dc, nullptr, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u) || !(b.BufferType & 0x10000000u) || !b.cbBuffer) continue;
+        ok = EVP_DecryptUpdate(dc, nullptr, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
     }
     size_t pos = 0;
     for (ULONG i = 0; ok && i < d->cBuffers; i++) {
@@ -1315,31 +1328,18 @@ static const PkgDef k_pkgs[] = {
     { 0x000107B3u, 14, 0x6000, "Schannel",  PKG_COMMENT },
     { 0x00073BBFu, 16, 48000,  "Kerberos",  "Microsoft Kerberos V1.0" },
 };
-template <class P, class C> static P *single_pkg_info(const PkgDef &d)
+template <class P, class C> static P *pack_pkg_info(const PkgDef *defs, ULONG count)
 {
-    size_t sz = sizeof(P) + (strlen(d.name) + strlen(d.comment) + 2) * sizeof(C);
-    P *p = (P *)out_alloc(sz);
-    if (!p) return nullptr;
-    C *s = (C *)(p + 1);
-    p->fCapabilities = d.caps; p->wVersion = 1; p->wRPCID = d.rpcid; p->cbMaxToken = d.max_token;
-    p->Name = s; for (const char *q = d.name; *q; q++) *s++ = (C)*q; *s++ = 0;
-    p->Comment = s; for (const char *q = d.comment; *q; q++) *s++ = (C)*q; *s++ = 0;
-    return p;
-}
-template <class P, class C> static P *all_pkg_info(ULONG *out_count)
-{
-    constexpr ULONG count = (ULONG)(sizeof k_pkgs / sizeof k_pkgs[0]);
     size_t sz = sizeof(P) * count;
-    for (ULONG i = 0; i < count; i++) sz += (strlen(k_pkgs[i].name) + strlen(k_pkgs[i].comment) + 2) * sizeof(C);
+    for (ULONG i = 0; i < count; i++) sz += (strlen(defs[i].name) + strlen(defs[i].comment) + 2) * sizeof(C);
     P *p = (P *)out_alloc(sz);
     if (!p) return nullptr;
     C *s = (C *)(p + count);
     for (ULONG i = 0; i < count; i++) {
-        p[i].fCapabilities = k_pkgs[i].caps; p[i].wVersion = 1; p[i].wRPCID = k_pkgs[i].rpcid; p[i].cbMaxToken = k_pkgs[i].max_token;
-        p[i].Name = s; for (const char *q = k_pkgs[i].name; *q; q++) *s++ = (C)*q; *s++ = 0;
-        p[i].Comment = s; for (const char *q = k_pkgs[i].comment; *q; q++) *s++ = (C)*q; *s++ = 0;
+        p[i].fCapabilities = defs[i].caps; p[i].wVersion = 1; p[i].wRPCID = defs[i].rpcid; p[i].cbMaxToken = defs[i].max_token;
+        p[i].Name = s; for (const char *q = defs[i].name; *q; q++) *s++ = (C)*q; *s++ = 0;
+        p[i].Comment = s; for (const char *q = defs[i].comment; *q; q++) *s++ = (C)*q; *s++ = 0;
     }
-    *out_count = count;
     return p;
 }
 static const PkgDef *find_pkg_def(const std::string &n)
@@ -1355,7 +1355,7 @@ static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, Se
     if (!info) return SEC_E_INVALID_PARAMETER;
     const PkgDef *d = find_pkg_def(u8(name));
     if (!d) return SEC_E_SECPKG_NOT_FOUND;
-    *info = single_pkg_info<SecPkgInfoW, WCHAR>(*d);
+    *info = pack_pkg_info<SecPkgInfoW, WCHAR>(d, 1);
     return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, SecPkgInfoA **info)
@@ -1364,20 +1364,26 @@ static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, Sec
     if (!name) return SEC_E_SECPKG_NOT_FOUND;
     const PkgDef *d = find_pkg_def(name);
     if (!d) return SEC_E_SECPKG_NOT_FOUND;
-    *info = single_pkg_info<SecPkgInfoA, char>(*d);
+    *info = pack_pkg_info<SecPkgInfoA, char>(d, 1);
     return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
 }
 static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesW(ULONG *n, SecPkgInfoW **info)
 {
     if (!n || !info) return SEC_E_INVALID_PARAMETER;
-    *info = all_pkg_info<SecPkgInfoW, WCHAR>(n);
-    return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
+    constexpr ULONG count = (ULONG)(sizeof k_pkgs / sizeof k_pkgs[0]);
+    *info = pack_pkg_info<SecPkgInfoW, WCHAR>(k_pkgs, count);
+    if (!*info) return SEC_E_INSUFFICIENT_MEMORY;
+    *n = count;
+    return SEC_E_OK;
 }
 static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesA(ULONG *n, SecPkgInfoA **info)
 {
     if (!n || !info) return SEC_E_INVALID_PARAMETER;
-    *info = all_pkg_info<SecPkgInfoA, char>(n);
-    return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
+    constexpr ULONG count = (ULONG)(sizeof k_pkgs / sizeof k_pkgs[0]);
+    *info = pack_pkg_info<SecPkgInfoA, char>(k_pkgs, count);
+    if (!*info) return SEC_E_INSUFFICIENT_MEMORY;
+    *n = count;
+    return SEC_E_OK;
 }
 static WINAPI SECURITY_STATUS tt_FreeContextBuffer(void *p) { return ctx_buf_free(p) ? SEC_E_OK : SEC_E_INVALID_HANDLE; }
 

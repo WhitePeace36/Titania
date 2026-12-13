@@ -73,9 +73,10 @@ static void test_sspi_ntlm(void)
 
     SecBuffer b2 = { sizeof(t2), SECBUFFER_TOKEN, t2 };
     SecBufferDesc d2 = { SECBUFFER_VERSION, 1, &b2 };
-    SECURITY_STATUS l2 = AcceptSecurityContext(&sCred, NULL, &d1, req, SECURITY_NATIVE_DREP, &sCtx, &d2, &sattr, &exp);
-    CHECK(l2 == SEC_I_CONTINUE_NEEDED && b2.cbBuffer >= 48 && memcmp(t2, "NTLMSSP\0\2\0\0\0", 12) == 0,
-          "NTLM leg2 l2=%#lx len=%lu", (unsigned long)l2, (unsigned long)b2.cbBuffer);
+    ULONG sreq = ASC_REQ_CONFIDENTIALITY | ASC_REQ_INTEGRITY | ASC_REQ_REPLAY_DETECT | ASC_REQ_SEQUENCE_DETECT;
+    SECURITY_STATUS l2 = AcceptSecurityContext(&sCred, NULL, &d1, sreq, SECURITY_NATIVE_DREP, &sCtx, &d2, &sattr, &exp);
+    CHECK(l2 == SEC_I_CONTINUE_NEEDED && b2.cbBuffer >= 48 && memcmp(t2, "NTLMSSP\0\2\0\0\0", 12) == 0 && (sattr & ASC_RET_INTEGRITY),
+          "NTLM leg2 l2=%#lx len=%lu sattr=%#lx", (unsigned long)l2, (unsigned long)b2.cbBuffer, (unsigned long)sattr);
 
     SecBuffer b3 = { sizeof(t3), SECBUFFER_TOKEN, t3 };
     SecBufferDesc d3 = { SECBUFFER_VERSION, 1, &b3 };
@@ -83,10 +84,11 @@ static void test_sspi_ntlm(void)
     CHECK(l3 == SEC_E_OK && b3.cbBuffer >= 72 && memcmp(t3, "NTLMSSP\0\3\0\0\0", 12) == 0,
           "NTLM leg3 l3=%#lx len=%lu", (unsigned long)l3, (unsigned long)b3.cbBuffer);
 
-    SecBuffer bout = { 0, SECBUFFER_TOKEN, NULL };
+    SecBuffer bout = { 0, SECBUFFER_TOKEN, (void *)(uintptr_t)0x1234 };
     SecBufferDesc dout = { SECBUFFER_VERSION, 1, &bout };
-    SECURITY_STATUS l4 = AcceptSecurityContext(&sCred, &sCtx, &d3, req, SECURITY_NATIVE_DREP, &sCtx, &dout, &sattr, &exp);
-    CHECK(l4 == SEC_E_OK, "NTLM leg4 l4=%#lx", (unsigned long)l4);
+    SECURITY_STATUS l4 = AcceptSecurityContext(&sCred, &sCtx, &d3, sreq | ASC_REQ_ALLOCATE_MEMORY, SECURITY_NATIVE_DREP, &sCtx, &dout, &sattr, &exp);
+    CHECK(l4 == SEC_E_OK && (sattr & ASC_RET_INTEGRITY) && !(sattr & ASC_RET_ALLOCATED_MEMORY) && bout.pvBuffer == NULL && bout.cbBuffer == 0,
+          "NTLM leg4 l4=%#lx sattr=%#lx pv=%p cb=%lu", (unsigned long)l4, (unsigned long)sattr, bout.pvBuffer, (unsigned long)bout.cbBuffer);
 
     if (l1 == SEC_I_CONTINUE_NEEDED && l2 == SEC_I_CONTINUE_NEEDED && l3 == SEC_E_OK && l4 == SEC_E_OK) {
         CHECK(QueryContextAttributesW(&cCtx, SECPKG_ATTR_SIZES, &sz) == SEC_E_OK &&
@@ -131,10 +133,29 @@ static void test_sspi_ntlm(void)
         CHECK(EncryptMessage(&cCtx, 0, &edesc, 3) == SEC_E_OK, "EncryptMessage tamper");
         data[4] ^= 0x80;
         CHECK(DecryptMessage(&sCtx, &edesc, 3, &qop) == SEC_E_MESSAGE_ALTERED, "DecryptMessage tampered");
+
+        /* Invalid later DATA buffer must fail SEC_E_INVALID_TOKEN without modifying earlier plaintext */
+        memcpy(data, orig, 16);
+        SecBuffer bad_bufs[3] = {
+            { sz.cbSecurityTrailer <= sizeof(trl) ? sz.cbSecurityTrailer : (ULONG)sizeof(trl), SECBUFFER_TOKEN, trl },
+            { 16, SECBUFFER_DATA, data },
+            { 16, SECBUFFER_DATA, NULL }
+        };
+        SecBufferDesc bad_desc = { SECBUFFER_VERSION, 3, bad_bufs };
+        CHECK(EncryptMessage(&cCtx, 0, &bad_desc, 4) == SEC_E_INVALID_TOKEN && memcmp(data, orig, 16) == 0,
+              "EncryptMessage bad later buffer preserves earlier plaintext");
     }
 
     CHECK(DeleteSecurityContext(&cCtx) == SEC_E_OK && DeleteSecurityContext(&cCtx) == SEC_E_INVALID_HANDLE, "DeleteSecurityContext cCtx");
     CHECK(DeleteSecurityContext(&sCtx) == SEC_E_OK && DeleteSecurityContext(&sCtx) == SEC_E_INVALID_HANDLE, "DeleteSecurityContext sCtx");
+    /* Stale/non-NULL deleted phContext must fail SEC_E_INVALID_HANDLE rather than creating a fresh context */
+    CtxtHandle stale = { 0x1234, 0x5678 }, out_ctx = { 0, 0 };
+    b1.cbBuffer = sizeof(t1);
+    CHECK(InitializeSecurityContextW(&cCred, &stale, NULL, req, 0, SECURITY_NATIVE_DREP, NULL, 0, &out_ctx, &d1, &cattr, &exp) == SEC_E_INVALID_HANDLE,
+          "stale phContext in ISC");
+    b2.cbBuffer = sizeof(t2);
+    CHECK(AcceptSecurityContext(&sCred, &stale, &d1, sreq, SECURITY_NATIVE_DREP, &out_ctx, &d2, &sattr, &exp) == SEC_E_INVALID_HANDLE,
+          "stale phContext in ASC");
     CHECK(FreeCredentialsHandle(&cCred) == SEC_E_OK && FreeCredentialsHandle(&sCred) == SEC_E_OK, "FreeCredentialsHandle");
 }
 
