@@ -4504,7 +4504,7 @@ static CDECL ULONG tt_ldap_check_filterA(LDAP_ *ld, char *filter)
 static CDECL ULONG tt_ldap_check_filterW(LDAP_ *ld, WCHAR *filter)
 {
     SessionRef s = ld ? session_acquire(ld) : SessionRef();
-    if ((ld && !s) || !filter) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if ((ld && !s) || !filter) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     bool ok = true;
     std::string f = wide_to_utf8_safe(filter, &ok);
     if (!ok || f.empty()) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }

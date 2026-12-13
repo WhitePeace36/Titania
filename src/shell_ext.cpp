@@ -2978,6 +2978,7 @@ static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update)
     UXAPI("gdi32", GetClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", ExcludeClipRect, int (WINAPI *)(HDC, int, int, int, int));
+    if (!h) return E_INVALIDARG_;
     paint_buffer *b = paint_buf(h, true);
     if (!b) { tt_set_last_error(0); return (HRESULT)0x80004005u /* E_FAIL */; }
     const RECT &r = b->rc;
@@ -3017,11 +3018,8 @@ static WINAPI HRESULT tt_GetBufferedPaintBits(HANDLE h, void **bits, int *row)
 {
     paint_buffer *b = paint_buf(h);
     if (!b) {
-        if (!bits || !row) return (HRESULT)0x80004003u;
-        if (tt_mem_writable(bits, sizeof(*bits))) *bits = nullptr;
-        if (tt_mem_writable(row, sizeof(*row))) *row = 0;
-        tt_set_last_error(0);
-        return (HRESULT)0x80004005u;
+        if (bits && row) tt_set_last_error(0);
+        return (!bits || !row) ? (HRESULT)0x80004003u : (HRESULT)0x80004005u; /* E_POINTER / E_FAIL; leaves *bits untouched */
     }
     if (!bits || !row) return (HRESULT)0x80004003u;                               /* E_POINTER */
     if (b->format == 0 /* BPBF_COMPATIBLEBITMAP */) { *bits = nullptr; *row = 0; return (HRESULT)0x80004005u; }

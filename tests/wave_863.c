@@ -31,6 +31,11 @@ static void test_wininet(void)
     BOOL (WINAPI *pCrackUrlW)(const WCHAR *, DWORD, DWORD, void *) = (void *)GetProcAddress(m, "InternetCrackUrlW");
     BOOL (WINAPI *pReadFile)(void *, void *, DWORD, DWORD *) = (void *)GetProcAddress(m, "InternetReadFile");
     BOOL (WINAPI *pHttpQueryInfoW)(void *, DWORD, void *, DWORD *, DWORD *) = (void *)GetProcAddress(m, "HttpQueryInfoW");
+    void *(WINAPI *pConnectA)(void *, const char *, WORD, const char *, const char *, DWORD, DWORD, DWORD_PTR) =
+        (void *)GetProcAddress(m, "InternetConnectA");
+    BOOL (WINAPI *pCheckConnW)(const WCHAR *, DWORD, DWORD) = (void *)GetProcAddress(m, "InternetCheckConnectionW");
+    BOOL (WINAPI *pCheckConnA)(const char *, DWORD, DWORD) = (void *)GetProcAddress(m, "InternetCheckConnectionA");
+    BOOL (WINAPI *pBypass)(int, const char *, DWORD) = (void *)GetProcAddress(m, "IsHostInProxyBypassList");
     void *bogus = (void *)(uintptr_t)0xdeadbeefu;
 
     if (pClose) {
@@ -75,6 +80,29 @@ static void test_wininet(void)
         SetLastError(SENTINEL);
         BOOL r = pCrackUrlW(NULL, 0, 0, NULL);
         CHECK(!r && GetLastError() == ERROR_INVALID_PARAMETER, "InternetCrackUrlW(NULL) r=%d gle=%lu", r, GetLastError());
+    }
+    if (pConnectA) {
+        SetLastError(SENTINEL);
+        void *h = pConnectA(NULL, (const char *)(uintptr_t)0x1000u, 80, NULL, NULL, 3, 0, 0);
+        CHECK(h == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "InternetConnectA(unmapped) gle=%lu", GetLastError());
+    }
+    if (pCheckConnW && pCheckConnA) {
+        SetLastError(SENTINEL);
+        CHECK(!pCheckConnW(L"://foo", 0, 0) && GetLastError() == 12006, "InternetCheckConnectionW(://foo) gle=%lu", GetLastError());
+        SetLastError(SENTINEL);
+        CHECK(!pCheckConnA("://foo", 0, 0) && GetLastError() == 12006, "InternetCheckConnectionA(://foo) gle=%lu", GetLastError());
+    }
+    if (pBypass) {
+        /* Non-NUL-terminated buffer abutting an unmapped guard page must succeed with explicit host_len */
+        char *pages = (char *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            char *tail = pages + 4096 - 9;
+            memcpy(tail, "localhost", 9);
+            CHECK(pBypass(3 /* HTTP */, tail, 9) == TRUE, "IsHostInProxyBypassList(exact non-NUL host_len)");
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
     }
 }
 
@@ -183,6 +211,10 @@ static void test_wldap32(void)
     void *(__cdecl *pCldapOpenW)(WCHAR *, ULONG) = (void *)GetProcAddress(m, "cldap_openW");
     ULONG (__cdecl *pGetLast)(void) = (void *)GetProcAddress(m, "LdapGetLastError");
     int (__cdecl *pUtf8ToU)(const char *, int, WCHAR *, int) = (void *)GetProcAddress(m, "LdapUTF8ToUnicode");
+    void *(__cdecl *pInitW)(WCHAR *, ULONG) = (void *)GetProcAddress(m, "ldap_initW");
+    ULONG (__cdecl *pUnbind)(void *) = (void *)GetProcAddress(m, "ldap_unbind");
+    ULONG (__cdecl *pCheckFilterW)(void *, WCHAR *) = (void *)GetProcAddress(m, "ldap_check_filterW");
+    ULONG (__cdecl *pGetOptW)(void *, int, void *) = (void *)GetProcAddress(m, "ldap_get_optionW");
 
     if (pAddExtW) {
         SetLastError(SENTINEL);
@@ -221,6 +253,18 @@ static void test_wldap32(void)
         SetLastError(SENTINEL);
         int n = pUtf8ToU("abc", 0, NULL, 0);
         CHECK(n == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "LdapUTF8ToUnicode(len=0) n=%d gle=%lu", n, GetLastError());
+    }
+    if (pInitW && pUnbind && pCheckFilterW && pGetOptW) {
+        WCHAR host[] = L"localhost";
+        void *ld = pInitW(host, 389);
+        CHECK(ld != NULL, "ldap_initW(localhost)");
+        if (ld) {
+            ULONG rc = pCheckFilterW(ld, NULL);
+            ULONG ld_err = 0;
+            pGetOptW(ld, 0x31 /* LDAP_OPT_ERROR_NUMBER */, &ld_err);
+            CHECK(rc == 0x59 && ld_err == 0x59, "ldap_check_filterW(valid ld, NULL) rc=0x%lx ld_errno=0x%lx", rc, ld_err);
+            pUnbind(ld);
+        }
     }
 }
 
@@ -261,8 +305,8 @@ static void test_iphlpapi(void)
         SetLastError(SENTINEL);
         CHECK(pCreateProxy(0, 0, 0) == ERROR_FILE_NOT_FOUND && GetLastError() == 0, "CreateProxyArpEntry(0,0,0)");
         SetLastError(SENTINEL);
-        CHECK(pDelProxy(0x0100000Au, 0xFFFFFFFFu, 0x7FFFFFF0u) == ERROR_INVALID_PARAMETER && GetLastError() == 0,
-              "DeleteProxyArpEntry(0x7FFFFFF0)");
+        CHECK(pDelProxy(0x0100000Au, 0xFFFFFFFFu, 0x7FFFFFF0u) == ERROR_FILE_NOT_FOUND && GetLastError() == 0,
+              "DeleteProxyArpEntry(0x7FFFFFF0) -> ERROR_FILE_NOT_FOUND");
     }
     if (pSetComp) {
         SetLastError(SENTINEL);
@@ -286,6 +330,9 @@ static void test_uxtheme(void)
     HRESULT (WINAPI *pEndBP)(HANDLE, BOOL) = (void *)GetProcAddress(m, "EndBufferedPaint");
     HRESULT (WINAPI *pGetBits)(HANDLE, void **, int *) = (void *)GetProcAddress(m, "GetBufferedPaintBits");
     BOOL (WINAPI *pIsComp)(void) = (void *)GetProcAddress(m, "IsCompositionActive");
+    HRESULT (WINAPI *pGetInt)(HANDLE, int, int, int, int *) = (void *)GetProcAddress(m, "GetThemeInt");
+    HRESULT (WINAPI *pGetExtent)(HANDLE, HDC, int, int, const RECT *, RECT *) = (void *)GetProcAddress(m, "GetThemeBackgroundExtent");
+    HRESULT (WINAPI *pGetStream)(HANDLE, int, int, int, void **, DWORD *, HINSTANCE) = (void *)GetProcAddress(m, "GetThemeStream");
 
     if (pGetProps) {
         SetLastError(SENTINEL);
@@ -313,13 +360,27 @@ static void test_uxtheme(void)
     }
     if (pEndBP) {
         SetLastError(SENTINEL);
-        CHECK(pEndBP(NULL, FALSE) == E_FAIL && GetLastError() == 0, "EndBufferedPaint(NULL) -> E_FAIL");
+        CHECK(pEndBP(NULL, FALSE) == E_INVALIDARG && GetLastError() == SENTINEL,
+              "EndBufferedPaint(NULL) -> E_INVALIDARG, GLE unchanged (gle=%lu)", GetLastError());
+        SetLastError(SENTINEL);
+        CHECK(pEndBP((HANDLE)(uintptr_t)0xdead, FALSE) == E_FAIL && GetLastError() == 0,
+              "EndBufferedPaint(bogus) -> E_FAIL, GLE=0 (gle=%lu)", GetLastError());
     }
     if (pGetBits) {
         void *bits = (void *)(uintptr_t)0x1234; int row = 7;
         SetLastError(SENTINEL);
-        CHECK(pGetBits(NULL, &bits, &row) == E_FAIL && bits == NULL && row == 0 && GetLastError() == 0,
-              "GetBufferedPaintBits(NULL) -> E_FAIL + zeroed");
+        CHECK(pGetBits(NULL, &bits, &row) == E_FAIL && bits == (void *)(uintptr_t)0x1234 && row == 7 && GetLastError() == 0,
+              "GetBufferedPaintBits(NULL) -> E_FAIL + untouched");
+    }
+    if (pGetInt && pGetExtent && pGetStream) {
+        HANDLE bogus = (HANDLE)(uintptr_t)0xdead;
+        void *unmapped = (void *)(uintptr_t)0x1000u;
+        CHECK(pGetInt(NULL, 1, 1, 2401, NULL) == E_POINTER, "GetThemeInt(NULL, NULL) -> E_POINTER");
+        CHECK(pGetInt(bogus, 1, 1, 2401, (int *)unmapped) == E_HANDLE, "GetThemeInt(bogus, unmapped) -> E_HANDLE");
+        CHECK(pGetExtent(bogus, NULL, 1, 1, (const RECT *)unmapped, (RECT *)unmapped) == E_HANDLE,
+              "GetThemeBackgroundExtent(bogus, unmapped) -> E_HANDLE");
+        CHECK(pGetStream(bogus, 1, 1, 1, (void **)unmapped, NULL, NULL) == E_HANDLE,
+              "GetThemeStream(bogus, unmapped) -> E_HANDLE");
     }
     if (pIsComp) {
         CHECK(pIsComp() == TRUE, "IsCompositionActive() == TRUE");

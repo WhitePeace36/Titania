@@ -2571,7 +2571,6 @@ static WINAPI DWORD tt_DeleteProxyArpEntry(DWORD a, DWORD m, DWORD idx)
 {
     tt_set_last_error(0);
     if (!valid_ipv4_mask(m)) return ERR_INVALID_PARAMETER;
-    if (idx >= 0x7FFFFFF0u && idx < 0x80000000u) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces(); const ifc *want = nullptr;
     if (!idx || !find_if(list, 0, idx, &want)) return ERR_FILE_NOT_FOUND;
     if (!a) return ERR_INVALID_PARAMETER;

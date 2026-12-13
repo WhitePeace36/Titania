@@ -3719,7 +3719,7 @@ static WINAPI BOOL tt_SetupDiSetClassInstallParamsW(HANDLE h, SP_DEVINFO_DATA *d
     if (!ref) return FALSE;
     if ((!in && size) || (in && size < sizeof(SP_CLASSINSTALL_HEADER))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (in) {
-        if (!tt_mem_readable(in, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (size > (16u << 20) || !tt_mem_readable(in, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD cb = 0; memcpy(&cb, in, 4);
         if (cb != sizeof(SP_CLASSINSTALL_HEADER)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }

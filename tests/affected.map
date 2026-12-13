@@ -945,7 +945,7 @@ src/devenum.cpp           ^(setupapi|setupapi_and_stubs_477|wave_863)\b
 src/wldap32.cpp           ^(wldap32|wave_857|wave_863)\b
 src/iphlpapi.cpp          ^(iphlpapi|wave_841|wave_853|wave_863)\b
 src/uxtheme_ext.cpp       ^(p3_ui_core_446|wave_845|wave_863)\b
-src/shell_ext.cpp         ^(p3_ui_core_446|wave_845|wave_863)\b
+src/shell_ext.cpp         ^(gdi|p3_ui_core_446|wave_845|wave_863)\b
 src/ansi_compat.cpp       ^(ansicompat|wave_863)\b
 src/advpack.cpp           ^(p2_inst_440|wave_863)\b
 src/rasapi32.cpp          ^(rasapi32|wave_863)\b

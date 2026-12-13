@@ -159,15 +159,9 @@ static WINAPI DWORD tt_InternetAttemptConnect(DWORD reserved)
     if (reserved != 0) return ERROR_INVALID_PARAMETER;
     return host_online() ? 0 : ERROR_INTERNET_CANNOT_CONNECT;
 }
-static bool url_has_scheme_w(const WCHAR *u, size_t n)
+template <typename C> static bool url_has_scheme(const C *u, size_t n)
 {
-    for (size_t i = 0; i + 2 < n; i++)
-        if (u[i] == ':' && u[i + 1] == '/' && u[i + 2] == '/') return true;
-    return false;
-}
-static bool url_has_scheme_a(const char *u, size_t n)
-{
-    for (size_t i = 0; i + 2 < n; i++)
+    for (size_t i = 1; i + 2 < n; i++)
         if (u[i] == ':' && u[i + 1] == '/' && u[i + 2] == '/') return true;
     return false;
 }
@@ -177,7 +171,7 @@ static WINAPI BOOL tt_InternetCheckConnectionW(const WCHAR *url, DWORD flags, DW
     if (url) {
         size_t n = 0;
         if (!tt_safe_wcsnlen(url, 8192, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!url_has_scheme_w(url, n)) { tt_set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME); return FALSE; }
+        if (!url_has_scheme(url, n)) { tt_set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME); return FALSE; }
     }
     return tt_InternetGetConnectedState(nullptr, 0);
 }
@@ -187,7 +181,7 @@ static WINAPI BOOL tt_InternetCheckConnectionA(const char *url, DWORD flags, DWO
     if (url) {
         size_t n = 0;
         if (!tt_safe_strnlen(url, 1, 8192, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!url_has_scheme_a(url, n)) { tt_set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME); return FALSE; }
+        if (!url_has_scheme(url, n)) { tt_set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME); return FALSE; }
     }
     return tt_InternetGetConnectedState(nullptr, 0);
 }
@@ -999,7 +993,7 @@ static WINAPI HANDLE tt_InternetConnectW(HANDLE s, const WCHAR *h, WORD p, const
 }
 static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const char *u, const char *pw, DWORD sv, DWORD f, DWORD_PTR c)
 {
-    if (!h || !*h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!h || !tt_mem_readable(h, 1) || !*h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     return inet_connect(s, a8(h), p, a8(u), a8(pw), sv, f, c);
 }
 
@@ -2918,11 +2912,16 @@ static WINAPI BOOL tt_IsHostInProxyBypassList(int scheme, const char *host, DWOR
 {
     if (scheme < 1 || scheme > 4) { tt_set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME); return FALSE; }
     if (!host) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t slen = 0;
-    if (!tt_safe_strnlen(host, 1, 2048, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (host_len > slen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t n = host_len ? (size_t)host_len : slen;
-    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t n = 0;
+    if (host_len > 0) {
+        if (host_len > 2048 || !tt_mem_readable(host, host_len) || memchr(host, 0, host_len) != nullptr) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        n = (size_t)host_len;
+    } else {
+        if (!tt_safe_strnlen(host, 1, 2048, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     std::string h(host, n);
     if (h.find('\\') != std::string::npos || h.find(':') != std::string::npos) {
         if (h != "::1" && h != "[::1]") { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }

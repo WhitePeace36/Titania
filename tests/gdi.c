@@ -1212,9 +1212,9 @@ static void test_uxtheme(void)
     CHECK(!pBeginBP(dc, NULL, 1, NULL, &mem));
     CHECK(!pBeginBP(NULL, &rc, 1, NULL, &mem));
     CHECK(!pBeginBP(dc, &rc, 1, NULL, NULL));
-    CHECK(pEndBP(NULL, TRUE) == E_INVALIDARG && pEndBP((HANDLE)dc, TRUE) == E_INVALIDARG);
-    CHECK(pClear(NULL, NULL) == E_INVALIDARG && pAlpha(NULL, NULL, 0) == E_INVALIDARG && pBits(NULL, (void **)&bits, &row) == E_INVALIDARG);
-    CHECK(!pBPDC(NULL) && pTargetRect(NULL, &got) == E_INVALIDARG);
+    CHECK(pEndBP(NULL, TRUE) == E_INVALIDARG && pEndBP((HANDLE)dc, TRUE) == E_FAIL);
+    CHECK(pClear(NULL, NULL) == E_FAIL && pAlpha(NULL, NULL, 0) == E_FAIL && pBits(NULL, (void **)&bits, &row) == E_FAIL);
+    CHECK(!pBPDC(NULL) && pTargetRect(NULL, &got) == E_FAIL);
     DeleteObject(red);
     DeleteDC(dc); DeleteObject(bm);
     /* windows: theme change notice, parent background, dialog texture, animations */
@@ -1283,7 +1283,7 @@ static void test_uxtheme(void)
     DeleteDC(dc); DeleteObject(bm);
     CHECK(pDlgTex(parent, 6 /* ETDT_ENABLETAB */) == S_OK);
     CHECK(pDlgTex((HWND)(ULONG_PTR)0xdead0, 6) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
-    CHECK(pStopAnims(parent) == S_OK && pStopAnims(NULL) == E_HANDLE);
+    CHECK(pStopAnims(parent) == S_OK && pStopAnims(NULL) == S_OK);
     CHECK(pCloseTheme(NULL) == E_HANDLE);
     /* visual styles active (Topic 384): real refcounted HTHEME handles, per-HWND GetWindowTheme, GDI control drawing,
      * part metrics, content rects, palette colors, transparency, text extent, and buffered animation handles */
@@ -1423,7 +1423,7 @@ static void test_uxtheme(void)
                 DeleteObject(gb);
                 CHECK(pEndAnim(ha, TRUE) == S_OK);
                 CHECK(PX(px, 64, 5, 5) == 0x00FF00);
-                CHECK(pEndAnim(ha, TRUE) == E_INVALIDARG); /* already ended */
+                CHECK(pEndAnim(ha, TRUE) == E_FAIL); /* already ended */
             }
             ap.dur = 500;
             clear(px, 64 * 64, 0);
