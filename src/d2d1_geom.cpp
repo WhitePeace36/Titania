@@ -7,6 +7,7 @@
  */
 #include "d2d1.h"
 #include <algorithm>
+#include <float.h>
 #include <new>
 
 namespace d2d {
@@ -582,6 +583,7 @@ void poly_bounds(const std::vector<Poly> &polys, D2D1_RECT_F *r)
     for (const Poly &p : polys) for (Pt q : p.p) {
         b.left = fminf(b.left, q.x); b.top = fminf(b.top, q.y); b.right = fmaxf(b.right, q.x); b.bottom = fmaxf(b.bottom, q.y);
     }
+    if (b.left > b.right) b = { INFINITY, INFINITY, FLT_MAX, FLT_MAX };
     *r = b;
 }
 bool polys_contain(const std::vector<Poly> &polys, bool nonzero, Pt p, float tol)
@@ -594,7 +596,7 @@ bool polys_contain(const std::vector<Poly> &polys, bool nonzero, Pt p, float tol
             /* on the outline (within the tolerance): inside, as Windows */
             Pt ab = b - a;
             float L2 = dot(ab, ab), k = L2 > 0 ? std::clamp(dot(p - a, ab) / L2, 0.f, 1.f) : 0;
-            if (len(a + ab * k - p) <= tol * 0.5f) return true;
+            if (len(a + ab * k - p) < tol) return true;
             if (a.y <= p.y) { if (b.y > p.y && cross(ab, p - a) > 0) wind++; }
             else if (b.y <= p.y && cross(ab, p - a) < 0) wind--;
         }
@@ -625,12 +627,15 @@ struct GeometryImpl {
     bool ready = true;   /* a path geometry: closed without error */
     bool simple = false; /* one figure that cannot cross itself (rectangle, ellipse, rounded rectangle, also transformed) */
     uint64_t id = 0;     /* never reused: the key of cached coverage masks (the path never changes once ready) */
+    void (*sync_fn)(GeometryImpl *) = nullptr;
+    void sync() { if (sync_fn) sync_fn(this); }
 };
 static uint64_t next_geometry_id = 1;
 GeometryImpl *geometry_impl(ID2D1Geometry *g)
 {
     GeometryImpl *r = nullptr;
-    if (!safe_com_vtable(g) || FAILED(g->QueryInterface(IID_TT_D2D1Geometry, (void **)&r))) return nullptr;
+    if (!safe_com_vtable(g) || FAILED(g->QueryInterface(IID_TT_D2D1Geometry, (void **)&r)) || !r) return nullptr;
+    r->sync();
     return r;
 }
 const Path &geometry_path(GeometryImpl *g) { return g->path; }
@@ -791,15 +796,17 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory_iface(core.factory); ((tt::IUnknown *)*f)->AddRef(); }
     HRESULT WINAPI GetBounds(const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *bounds) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!bounds) return E_INVALIDARG;
         std::vector<Poly> polys;
-        flatten(core.path, xf ? *xf : IDENTITY, 0.05f, polys, true);
+        flatten(core.path, xf ? *xf : IDENTITY, 0.05f, polys, false);
         poly_bounds(polys, bounds);
         return S_OK;
     }
     HRESULT widened(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, std::vector<Poly> &out)
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         StrokeProps sp;
         if (style && !stroke_props_of(style, &sp)) return E_INVALIDARG;
@@ -826,6 +833,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         poly_bounds(polys, bounds);
         return S_OK;
     }
+    virtual float stroke_hit_tol(float tol) const { return tol > 0 ? tol : 0.25f; }
     HRESULT WINAPI StrokeContainsPoint(D2D1_POINT_2F p, FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, BOOL *contains) override
     {
         if (!contains) return E_INVALIDARG;
@@ -833,11 +841,12 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         std::vector<Poly> polys;
         HRESULT hr = widened(width, style, xf, tol, polys);
         if (FAILED(hr)) return hr;
-        *contains = polys_contain(polys, true, { p.x, p.y }, tol > 0 ? tol : 0.25f);
+        *contains = polys_contain(polys, true, { p.x, p.y }, stroke_hit_tol(tol));
         return S_OK;
     }
     HRESULT WINAPI FillContainsPoint(D2D1_POINT_2F p, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, BOOL *contains) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!contains) return E_INVALIDARG;
         std::vector<Poly> polys;
@@ -862,6 +871,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     }
     HRESULT WINAPI CompareWithGeometry(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, UINT32 *rel) override
     {
+        core.sync();
         if (rel) *rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!rel) return E_INVALIDARG;
@@ -873,6 +883,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     }
     HRESULT WINAPI Simplify(UINT32 option, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!sink || option > 1) return E_INVALIDARG;
         emit_path(core.path, xf, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
@@ -880,6 +891,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     }
     HRESULT WINAPI Tessellate(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1TessellationSink *sink) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!sink) return E_INVALIDARG;
         Filled a;
@@ -893,6 +905,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     /* nothing is written to the sink when the operation fails */
     HRESULT WINAPI CombineWithGeometry(ID2D1Geometry *g, UINT32 mode, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!sink || mode > D2D1_COMBINE_MODE_EXCLUDE) return E_INVALIDARG;
         Filled a, b;
@@ -907,6 +920,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     }
     HRESULT WINAPI Outline(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!sink) return E_INVALIDARG;
         Filled a;
@@ -919,6 +933,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     }
     HRESULT WINAPI ComputeArea(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *area) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!area) return E_INVALIDARG;
         Filled a;
@@ -937,6 +952,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     }
     HRESULT WINAPI ComputeLength(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *length) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!length) return E_INVALIDARG;
         std::vector<Poly> polys;
@@ -951,6 +967,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     }
     HRESULT WINAPI ComputePointAtLength(FLOAT length, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_2F *point, D2D1_POINT_2F *tangent) override
     {
+        core.sync();
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!point && !tangent) return E_INVALIDARG;
         std::vector<Poly> polys;
@@ -1003,6 +1020,7 @@ struct RectGeometry final : Geom<RectGeometry, ID2D1RectangleGeometry> {
     RectGeometry(Factory *f, const D2D1_RECT_F &r_) : Geom(f), r(r_) { path_rect(core.path, r); core.simple = true; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RectangleGeometry }); }
     void WINAPI GetRect(D2D1_RECT_F *out) override { *out = r; }
+    float stroke_hit_tol(float tol) const override { return fabsf(tol); }
 };
 struct RoundedRectGeometry final : Geom<RoundedRectGeometry, ID2D1RoundedRectangleGeometry> {
     D2D1_ROUNDED_RECT r;
@@ -1033,8 +1051,31 @@ struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
 struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
     ID2D1Geometry *src;
     Mat m;
-    XformGeometry(Factory *f, ID2D1Geometry *s, const Mat &m_) : Geom(f), src(s), m(m_) { src->AddRef(); }
-    ~XformGeometry() { src->Release(); }
+    pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
+    int synced = 0;
+    static void sync_cb(GeometryImpl *c)
+    {
+        auto *self = static_cast<XformGeometry *>(c->self);
+        if (__atomic_load_n(&self->synced, __ATOMIC_ACQUIRE)) return;
+        tt::ScopedLock l(self->sync_lock);
+        if (__atomic_load_n(&self->synced, __ATOMIC_RELAXED)) return;
+        GeometryImpl *gi = geometry_impl(self->src);
+        if (!gi) return;
+        if (gi->ready && !gi->path.figs.empty()) {
+            self->core.path = gi->path;
+            self->core.simple = gi->simple;
+            path_transform(self->core.path, self->m);
+            self->core.id = __atomic_fetch_add(&next_geometry_id, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&self->synced, 1, __ATOMIC_RELEASE);
+        }
+        geometry_release(gi);
+    }
+    XformGeometry(Factory *f, ID2D1Geometry *s, const Mat &m_) : Geom(f), src(s), m(m_)
+    {
+        src->AddRef();
+        core.sync_fn = sync_cb;
+    }
+    ~XformGeometry() { src->Release(); pthread_mutex_destroy(&sync_lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1TransformedGeometry }); }
     void WINAPI GetSourceGeometry(ID2D1Geometry **g) override { *g = src; src->AddRef(); }
     void WINAPI GetTransform(D2D1_MATRIX_3X2_F *out) override { *out = m; }
@@ -1064,7 +1105,15 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
         if (mode > 1) { if (error == S_OK) error = E_INVALIDARG; return; }
         path->fill_mode = mode;
     }
-    void WINAPI SetSegmentFlags(UINT32 flags) override { if (!closed) seg_flags = flags; }
+    void WINAPI SetSegmentFlags(UINT32 flags) override
+    {
+        if (closed) return;
+        if (flags & ~(D2D1_PATH_SEGMENT_FORCE_UNSTROKED | D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN)) {
+            if (error == S_OK) error = E_INVALIDARG;
+            return;
+        }
+        seg_flags = flags;
+    }
     void WINAPI BeginFigure(D2D1_POINT_2F p, UINT32 begin) override
     {
         if (closed) return;
@@ -1218,10 +1267,12 @@ HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_M
     if (!gi) return E_INVALIDARG;
     if (gi->factory != f) { geometry_release(gi); return D2DERR_WRONG_FACTORY; }
     auto *x = new XformGeometry(f, src, m);
-    x->core.path = gi->path;
-    x->core.ready = gi->ready;
-    x->core.simple = gi->simple;
-    path_transform(x->core.path, m);
+    if (gi->ready && !gi->path.figs.empty()) {
+        x->core.path = gi->path;
+        x->core.simple = gi->simple;
+        path_transform(x->core.path, m);
+        x->synced = 1;
+    }
     geometry_release(gi);
     *out = x;
     return S_OK;

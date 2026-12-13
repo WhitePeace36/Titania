@@ -1154,10 +1154,9 @@ public:
     EffectContextImpl *ectx = nullptr;
     TransformGraphImpl *graph = nullptr;
     std::vector<ID2D1Image *> inputs;
-    std::vector<std::vector<BYTE>> blobs;
 
     CustomEffect(Device *d, std::shared_ptr<CustomEffectDesc> cd, ID2D1EffectImpl_ *im, EffectContextImpl *ec, TransformGraphImpl *gr)
-        : dev(d), desc(std::move(cd)), impl(im), ectx(ec), graph(gr), inputs(desc->input_names_vec.size()), blobs(desc->props.size())
+        : dev(d), desc(std::move(cd)), impl(im), ectx(ec), graph(gr), inputs(desc->input_names_vec.size())
     {
         output.e = this;
         dev->AddRef();
@@ -1235,7 +1234,7 @@ public:
                 if (SUCCEEDED(cp.get_fn(impl, nullptr, 0, &actual))) return actual;
             }
             FLock l(dev->factory);
-            if (cp.type == T_BLOB) return (UINT32)blobs[i].size();
+            if (cp.type == T_BLOB) return 0;
             return PropsT<ID2D1Effect>::GetValueSize(i);
         }
         FLock l(dev->factory);
@@ -1247,11 +1246,8 @@ public:
         if (i < own) {
             const CustomProp &cp = desc->props[i];
             if (type != T_UNKNOWN && type != cp.type) return E_INVALIDARG;
-            if (cp.set_fn) {
-                if (cp.type != T_BLOB && cp.type != T_STRING && n != cp.size) return E_INVALIDARG;
-                return cp.set_fn(impl, v, n);
-            }
-            if (cp.has_binding) return E_INVALIDARG;
+            if (cp.set_fn) return cp.set_fn(impl, v, n);
+            return E_INVALIDARG;
         }
         tt::IUnknown *old_unk = nullptr;
         {
@@ -1259,10 +1255,6 @@ public:
             Entry *e = find(i);
             if (!e) return D2DERR_INVALID_PROPERTY;
             if (e->ro || (type != T_UNKNOWN && type != e->type)) return E_INVALIDARG;
-            if (i < own && e->type == T_BLOB) {
-                blobs[i].assign(v, v + n);
-                return S_OK;
-            }
             if (e->type == T_STRING) {
                 if (n < 2 || (n & 1u)) return E_INVALIDARG;
                 std::string utf8;
@@ -1310,8 +1302,7 @@ public:
             if (cp.has_binding) { memset(v, 0, n); return E_INVALIDARG; }
             FLock l(dev->factory);
             if (cp.type == T_BLOB) {
-                if (n != blobs[i].size()) { memset(v, 0, n); return E_INVALIDARG; }
-                if (n) memcpy(v, blobs[i].data(), n);
+                if (n) memset(v, 0, n);
                 return S_OK;
             }
             return PropsT<ID2D1Effect>::GetValue(i, type, v, n);

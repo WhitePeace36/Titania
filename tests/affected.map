@@ -1595,3 +1595,9 @@ src/devenum.cpp           ^(setupapi|setupapi_and_stubs_477|wave_922)\b
 src/setupapi_inf.cpp      ^(setupapi|setupapi_and_stubs_477|wave_922)\b
 src/dbghelp.cpp           ^(dbghelp|wave_922)\b
 src/cabinet.cpp           ^(wave_876|wave_922)\b
+
+tests/wave_923.c          ^wave_923\b
+src/mmdevapi.cpp          ^(mmdevapi|wave_923)\b
+src/audio.cpp             ^(audio|mmdevapi|wave_923)\b
+src/p2_inst_ext.cpp       ^(p2_inst_440|tasksched|wave_923)\b
+src/d2d1*                 ^(d2d1|d2d1_geom|d2d1_effect|wave_923)\b

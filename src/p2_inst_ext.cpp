@@ -2429,21 +2429,130 @@ static WINAPI DWORD tt_NetrJobGetInfo(const WCHAR *server, DWORD job_id, AT_INFO
 
 /* Task Scheduler 1.0 COM implementations */
 
+static bool mstask_valid_date(WORD y, WORD m, WORD d)
+{
+    if (y < 1601 || y > 30827 || m < 1 || m > 12 || d < 1) return false;
+    static const WORD mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    WORD maxd = mdays[m - 1];
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) maxd = 29;
+    return d <= maxd;
+}
+
+struct FILETIME_ { DWORD dwLowDateTime, dwHighDateTime; };
+
+static bool mstask_st_to_ft(const SYSTEMTIME_ &st, uint64_t *out)
+{
+    auto pSt2Ft = lookup_api<BOOL (WINAPI *)(const SYSTEMTIME_ *, FILETIME_ *)>("kernel32", "SystemTimeToFileTime");
+    FILETIME_ ft = {};
+    if (!pSt2Ft || !pSt2Ft(&st, &ft)) return false;
+    *out = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return true;
+}
+
+static bool mstask_ft_to_st(uint64_t val, SYSTEMTIME_ *out)
+{
+    auto pFt2St = lookup_api<BOOL (WINAPI *)(const FILETIME_ *, SYSTEMTIME_ *)>("kernel32", "FileTimeToSystemTime");
+    FILETIME_ ft = { (DWORD)(val & 0xFFFFFFFFu), (DWORD)(val >> 32) };
+    return pFt2St && pFt2St(&ft, out);
+}
+
+static bool mstask_trigger_next_run(const TASK_TRIGGER_ &tr, uint64_t now_ft, uint64_t *out_ft)
+{
+    constexpr uint64_t DAY_TICKS = 86400ull * 10000000ull;
+    SYSTEMTIME_ bst = {};
+    bst.wYear = tr.wBeginYear; bst.wMonth = tr.wBeginMonth; bst.wDay = tr.wBeginDay;
+    bst.wHour = tr.wStartHour; bst.wMinute = tr.wStartMinute;
+    uint64_t begin_ft = 0;
+    if (!mstask_st_to_ft(bst, &begin_ft)) return false;
+    uint64_t end_ft = UINT64_MAX;
+    if (tr.rgFlags & 1u /* TASK_TRIGGER_FLAG_HAS_END_DATE */) {
+        SYSTEMTIME_ est = {};
+        est.wYear = tr.wEndYear; est.wMonth = tr.wEndMonth; est.wDay = tr.wEndDay;
+        est.wHour = 23; est.wMinute = 59; est.wSecond = 59; est.wMilliseconds = 999;
+        if (!mstask_st_to_ft(est, &end_ft)) return false;
+    }
+    constexpr uint64_t MAX_FT = 0x7FFFFFFFFFFFFFFFull;
+    if (now_ft > MAX_FT || begin_ft > MAX_FT) return false;
+    uint64_t cand = 0;
+    if (tr.TriggerType == 0 /* TASK_TIME_TRIGGER_ONCE */) {
+        if (begin_ft < now_ft) return false;
+        cand = begin_ft;
+    } else if (tr.TriggerType == 1 /* TASK_TIME_TRIGGER_DAILY */) {
+        uint64_t step = (uint64_t)(tr.Type.Daily.DaysInterval ? tr.Type.Daily.DaysInterval : 1u) * DAY_TICKS;
+        cand = begin_ft;
+        if (cand < now_ft) {
+            uint64_t diff = now_ft - cand;
+            uint64_t k = (diff + step - 1) / step;
+            if (k > (MAX_FT - cand) / step) return false;
+            cand += k * step;
+        }
+    } else if (tr.TriggerType == 2 /* TASK_TIME_TRIGGER_WEEKLY */) {
+        WORD mask = tr.Type.Weekly.rgfDaysOfTheWeek & 0x7Fu;
+        if (!mask) return false;
+        int64_t winterval = (int64_t)(tr.Type.Weekly.WeeksInterval ? tr.Type.Weekly.WeeksInterval : 1u);
+        SYSTEMTIME_ bfull = {};
+        if (!mstask_ft_to_st(begin_ft, &bfull)) return false;
+        int64_t week0_sun = (int64_t)begin_ft - (int64_t)bfull.wDayOfWeek * (int64_t)DAY_TICKS;
+        int64_t week_step = winterval * 7ll * (int64_t)DAY_TICKS;
+        int64_t floor_ft = (int64_t)((now_ft > begin_ft) ? now_ft : begin_ft);
+        int64_t w = (floor_ft > week0_sun) ? (int64_t)(((uint64_t)floor_ft - (uint64_t)week0_sun) / (uint64_t)week_step) : 0;
+        int64_t max_off = (week0_sun > 0) ? ((int64_t)MAX_FT - week0_sun) : (int64_t)MAX_FT;
+        bool found = false;
+        for (int tries = 0; tries < 2 && !found; tries++, w++) {
+            if (w > max_off / week_step) break;
+            int64_t base = week0_sun + w * week_step;
+            for (WORD dow = 0; dow < 7; dow++) {
+                if (!(mask & (1u << dow))) continue;
+                int64_t add = (int64_t)dow * (int64_t)DAY_TICKS;
+                if (base > (int64_t)MAX_FT - add) break;
+                int64_t t = base + add;
+                if (t >= floor_ft && t >= 0) { cand = (uint64_t)t; found = true; break; }
+            }
+        }
+        if (!found) return false;
+    } else {
+        return false;
+    }
+    if (cand > MAX_FT || cand > end_ft) return false;
+    *out_ft = cand;
+    return true;
+}
+
 struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
+    ITask_ *owner_ = nullptr;
     std::shared_ptr<MsTaskRecord> rec_;
     WORD idx_ = 0;
-    MsTaskTriggerImpl(std::shared_ptr<MsTaskRecord> r, WORD i) : rec_(std::move(r)), idx_(i) { mstask_dll_refs++; }
-    ~MsTaskTriggerImpl() { mstask_dll_refs--; }
+    MsTaskTriggerImpl(ITask_ *owner, std::shared_ptr<MsTaskRecord> r, WORD i)
+        : owner_(owner), rec_(std::move(r)), idx_(i)
+    {
+        if (owner_) owner_->AddRef();
+        mstask_dll_refs++;
+    }
+    ~MsTaskTriggerImpl()
+    {
+        if (owner_) owner_->Release();
+        mstask_dll_refs--;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     { return qi(iid, out, { &IID_ITaskTrigger_ }); }
 
     HRESULT WINAPI SetTrigger(const TASK_TRIGGER_ *t) override
     {
-        if (!t || !tt_mem_readable(t, sizeof(*t)) || t->cbTriggerSize < sizeof(*t)) return E_INVALIDARG;
+        if (!t || !tt_mem_readable(t, sizeof(*t)) || t->cbTriggerSize != sizeof(*t)) return E_INVALIDARG;
+        if (!mstask_valid_date(t->wBeginYear, t->wBeginMonth, t->wBeginDay)) return E_INVALIDARG;
+        if ((t->rgFlags & 1u /* TASK_TRIGGER_FLAG_HAS_END_DATE */) &&
+            !mstask_valid_date(t->wEndYear, t->wEndMonth, t->wEndDay))
+            return E_INVALIDARG;
+        if (t->wStartHour > 23 || t->wStartMinute > 59) return E_INVALIDARG;
+        if (t->MinutesInterval > 0 && t->MinutesInterval >= t->MinutesDuration) return E_INVALIDARG;
         tt::ScopedLock l(mstask_lock);
-        if (idx_ >= rec_->triggers.size()) return E_INVALIDARG;
-        rec_->triggers[idx_] = *t;
+        if (idx_ >= rec_->triggers.size()) return E_FAIL;
+        TASK_TRIGGER_ clean = *t;
+        clean.Reserved1 = 0;
+        clean.Reserved2 = 0;
+        clean.wRandomMinutesInterval = 0;
+        rec_->triggers[idx_] = clean;
         rec_->dirty = true;
         return S_OK;
     }
@@ -2451,8 +2560,31 @@ struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
     {
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_INVALIDARG;
         tt::ScopedLock l(mstask_lock);
-        if (idx_ >= rec_->triggers.size()) return E_INVALIDARG;
-        *t = rec_->triggers[idx_];
+        if (idx_ >= rec_->triggers.size()) return E_FAIL;
+        const TASK_TRIGGER_ &src = rec_->triggers[idx_];
+        t->cbTriggerSize = sizeof(*t);
+        t->Reserved1 = 0;
+        t->wBeginYear = src.wBeginYear;
+        t->wBeginMonth = src.wBeginMonth;
+        t->wBeginDay = src.wBeginDay;
+        t->wEndYear = src.wEndYear;
+        t->wEndMonth = src.wEndMonth;
+        t->wEndDay = src.wEndDay;
+        t->wStartHour = src.wStartHour;
+        t->wStartMinute = src.wStartMinute;
+        t->MinutesDuration = src.MinutesDuration;
+        t->MinutesInterval = src.MinutesInterval;
+        t->rgFlags = src.rgFlags;
+        t->TriggerType = src.TriggerType;
+        switch (src.TriggerType) {
+        case 1: t->Type.Daily = src.Type.Daily; break;
+        case 2: t->Type.Weekly = src.Type.Weekly; break;
+        case 3: t->Type.MonthlyDate = src.Type.MonthlyDate; break;
+        case 4: t->Type.MonthlyDOW = src.Type.MonthlyDOW; break;
+        default: break; /* ONCE and event triggers leave Type union untouched on Windows */
+        }
+        t->Reserved2 = 0;
+        t->wRandomMinutesInterval = 0;
         return S_OK;
     }
     HRESULT WINAPI GetTriggerString(WCHAR **pp) override
@@ -2629,12 +2761,23 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
             return E_INVALIDARG;
         *pidx = 0;
         *pp = nullptr;
-        tt::ScopedLock l(mstask_lock);
-        if (rec_->triggers.size() >= 65535) return E_OUTOFMEMORY;
+        SYSTEMTIME_ now = {};
+        if (auto pGlt = lookup_api<void (WINAPI *)(SYSTEMTIME_ *)>("kernel32", "GetLocalTime"))
+            pGlt(&now);
         TASK_TRIGGER_ def = {};
         def.cbTriggerSize = sizeof(def);
+        def.wBeginYear = now.wYear;
+        def.wBeginMonth = now.wMonth;
+        def.wBeginDay = now.wDay;
+        def.wStartHour = now.wHour;
+        def.wStartMinute = now.wMinute;
+        def.rgFlags = 4u /* TASK_TRIGGER_FLAG_DISABLED */;
+        def.TriggerType = 1u /* TASK_TIME_TRIGGER_DAILY */;
+        def.Type.Daily.DaysInterval = 1;
+        tt::ScopedLock l(mstask_lock);
+        if (rec_->triggers.size() >= 65535) return E_OUTOFMEMORY;
         WORD idx = (WORD)rec_->triggers.size();
-        auto *tr = new (std::nothrow) MsTaskTriggerImpl(rec_, idx);
+        auto *tr = new (std::nothrow) MsTaskTriggerImpl(this, rec_, idx);
         if (!tr) return E_OUTOFMEMORY;
         rec_->triggers.push_back(def);
         rec_->dirty = true;
@@ -2663,7 +2806,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         *pp = nullptr;
         tt::ScopedLock l(mstask_lock);
         if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
-        auto *tr = new (std::nothrow) MsTaskTriggerImpl(rec_, idx);
+        auto *tr = new (std::nothrow) MsTaskTriggerImpl(this, rec_, idx);
         if (!tr) return E_OUTOFMEMORY;
         *pp = tr;
         return S_OK;
@@ -2688,7 +2831,42 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     {
         if (!st || !tt_mem_writable(st, sizeof(*st))) return E_INVALIDARG;
         memset(st, 0, sizeof(*st));
-        return (HRESULT)0x00041303u /* SCHED_S_TASK_HAS_NOT_RUN */;
+        DWORD flags = 0;
+        std::vector<TASK_TRIGGER_> trigs;
+        {
+            tt::ScopedLock l(mstask_lock);
+            flags = rec_->flags;
+            trigs = rec_->triggers;
+        }
+        if (flags & 0x0004u /* TASK_FLAG_DISABLED */)
+            return (HRESULT)0x00041302u /* SCHED_S_TASK_DISABLED */;
+        SYSTEMTIME_ now_st = {};
+        if (auto pGlt = lookup_api<void (WINAPI *)(SYSTEMTIME_ *)>("kernel32", "GetLocalTime"))
+            pGlt(&now_st);
+        uint64_t now_ft = 0;
+        if (!mstask_st_to_ft(now_st, &now_ft))
+            return (HRESULT)0x00041307u /* SCHED_S_TASK_NO_VALID_TRIGGERS */;
+        bool has_event = false;
+        bool has_best = false;
+        uint64_t best_ft = UINT64_MAX;
+        for (const auto &tr : trigs) {
+            if (tr.rgFlags & 4u /* TASK_TRIGGER_FLAG_DISABLED */) continue;
+            if (tr.TriggerType >= 5u && tr.TriggerType <= 7u) {
+                has_event = true;
+                continue;
+            }
+            uint64_t cand = 0;
+            if (mstask_trigger_next_run(tr, now_ft, &cand)) {
+                if (!has_best || cand < best_ft) { has_best = true; best_ft = cand; }
+            }
+        }
+        if (has_best) {
+            if (best_ft <= 0x7FFFFFFFFFFFFFFFull && mstask_ft_to_st(best_ft, st))
+                return S_OK;
+            memset(st, 0, sizeof(*st));
+        }
+        if (has_event) return (HRESULT)0x00041308u /* SCHED_S_EVENT_TRIGGER */;
+        return (HRESULT)0x00041307u /* SCHED_S_TASK_NO_VALID_TRIGGERS */;
     }
     HRESULT WINAPI SetIdleWait(WORD idle, WORD dl) override
     { tt::ScopedLock l(mstask_lock); rec_->idle_mins = idle; rec_->idle_deadline = dl; rec_->dirty = true; return S_OK; }
@@ -2779,7 +2957,22 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     }
 
     HRESULT WINAPI SetApplicationName(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->app_name = w; rec_->dirty = true; return S_OK; }
+    {
+        u16str w;
+        if (s && !probe_wstr(s, w)) return E_INVALIDARG;
+        if (!w.empty()) {
+            auto pSp = lookup_api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW");
+            if (pSp) {
+                WCHAR buf[1024] = {};
+                DWORD n = pSp(nullptr, (const WCHAR *)w.c_str(), (const WCHAR *)u".exe", 1024, buf, nullptr);
+                if (n > 0 && n < 1024) w.assign((const char16_t *)buf, n);
+            }
+        }
+        tt::ScopedLock l(mstask_lock);
+        rec_->app_name = std::move(w);
+        rec_->dirty = true;
+        return S_OK;
+    }
     HRESULT WINAPI GetApplicationName(WCHAR **pp) override
     { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->app_name); return *pp ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI SetParameters(const WCHAR *s) override

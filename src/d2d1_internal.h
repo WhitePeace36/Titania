@@ -771,6 +771,7 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
     D2D1_PIXEL_FORMAT pf = {};
     float dpix = 96, dpiy = 96;
     bool mapped = false;
+    bool wic_target = false;
     ColorContext *color = nullptr;
     explicit Bitmap(Device *d) : dev(d) { dev->AddRef(); }
     ~Bitmap() { if (color) color->Release(); d3d::release(rtv); d3d::release(srv); d3d::release(tex); dev->Release(); }
@@ -796,7 +797,8 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
     {
         if (!s) return E_POINTER;
         *s = nullptr;
-        if (!tex) return D2DERR_INVALID_CALL;
+        if (wic_target) return E_FAIL;
+        if (!tex || dev->own) return D2DERR_INVALID_CALL;
         return d3d::qi(tex, IID_IDXGISurface_, (void **)s);
     }
     HRESULT WINAPI Map(UINT32 opts, D2D1_MAPPED_RECT *m) override;

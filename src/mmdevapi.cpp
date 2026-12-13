@@ -16,6 +16,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "com_server.h"
 #include "winrt.h"
 #include "winmm_int.h"
 #include <string>
@@ -187,8 +188,26 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
                                                      IActivateAudioInterfaceCompletionHandler *handler,
                                                      IActivateAudioInterfaceAsyncOperation **op_out)
 {
-    if (op_out) *op_out = nullptr;
+    if (op_out) {
+        if (!tt_mem_writable(op_out, sizeof(*op_out))) return E_POINTER;
+        *op_out = nullptr;
+    }
     if (!path || !iid || !handler || !op_out) return E_POINTER;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
+    if (!tt_mem_readable(path, sizeof(WCHAR)) || !tt_mem_readable(iid, sizeof(GUID)) ||
+        !tt_mem_readable(handler, sizeof(void *)))
+        return E_POINTER;
+    size_t plen = 0;
+    while (plen < 4096) {
+        if (!tt_mem_readable(path + plen, sizeof(WCHAR))) return E_POINTER;
+        if (!path[plen]) break;
+        plen++;
+    }
+    if (plen == 4096) return E_INVALIDARG;
+    void *vtbl = nullptr;
+    memcpy(&vtbl, handler, sizeof(vtbl));
+    if (!vtbl || !tt_mem_readable(vtbl, sizeof(void *) * 4)) return E_POINTER;
+    if (params && !tt_mem_readable(params, sizeof(PROPVARIANT))) return E_POINTER;
     AsyncOp *op = new (std::nothrow) AsyncOp(path, *iid, handler);
     if (!op) return E_OUTOFMEMORY;
     if (params) {
@@ -198,10 +217,13 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
         if (params->vt == VT_BLOB) {
             op->params.blob.pBlobData = nullptr;
             if (params->blob.cbSize) {
-                if (!params->blob.pBlobData || !(op->params.blob.pBlobData = (BYTE *)malloc(params->blob.cbSize))) {
-                    HRESULT hr = params->blob.pBlobData ? E_OUTOFMEMORY : E_POINTER;
+                if (!params->blob.pBlobData || !tt_mem_readable(params->blob.pBlobData, params->blob.cbSize)) {
                     op->params.vt = VT_EMPTY; op->Release();
-                    return hr;
+                    return E_POINTER;
+                }
+                if (!(op->params.blob.pBlobData = (BYTE *)malloc(params->blob.cbSize))) {
+                    op->params.vt = VT_EMPTY; op->Release();
+                    return E_OUTOFMEMORY;
                 }
                 memcpy(op->params.blob.pBlobData, params->blob.pBlobData, params->blob.cbSize);
             }

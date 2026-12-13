@@ -301,8 +301,11 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
     *out = nullptr;
     if (!format_ok(pf)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     if (size.width > MAX_BITMAP || size.height > MAX_BITMAP) return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
+    if (options & ~0xFu) return E_INVALIDARG;
     if ((options & D2D1_BITMAP_OPTIONS_CPU_READ) && !(options & D2D1_BITMAP_OPTIONS_CANNOT_DRAW)) return E_INVALIDARG;
     if ((options & D2D1_BITMAP_OPTIONS_CPU_READ) && (options & D2D1_BITMAP_OPTIONS_TARGET)) return E_INVALIDARG;
+    if ((options & D2D1_BITMAP_OPTIONS_CANNOT_DRAW) && !(options & (D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CPU_READ))) return E_INVALIDARG;
+    if ((options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) && !(options & D2D1_BITMAP_OPTIONS_TARGET)) return E_INVALIDARG;
     if (data && pitch < size.width * bpp_of(pf.format)) return E_INVALIDARG;
     auto *b = new Bitmap(d);
     b->w = size.width; b->h = size.height; b->pf = pf; b->dpix = dx; b->dpiy = dy; b->options = options;
@@ -312,6 +315,7 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
         else {
             if (!(options & D2D1_BITMAP_OPTIONS_CANNOT_DRAW)) td.BindFlags |= d3d::BIND_SHADER_RESOURCE;
             if (options & D2D1_BITMAP_OPTIONS_TARGET) td.BindFlags |= d3d::BIND_RENDER_TARGET;
+            if (options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) td.MiscFlags |= 0x200;
         }
         d3d::SUBRESOURCE_DATA init = { data, pitch, 0 };
         HRESULT hr = d3d::create_tex2d(d->dev, &td, data ? &init : nullptr, &b->tex);
@@ -347,9 +351,10 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
 HRESULT WINAPI Bitmap::CopyFromMemory(const D2D1_RECT_U *dst, const void *data, UINT32 pitch)
 {
     FLock l(dev->factory);
+    if (!data) return E_INVALIDARG;
     D2D1_RECT_U r = dst ? *dst : D2D1_RECT_U{ 0, 0, w, h };
-    if (!data || r.left > r.right || r.top > r.bottom || r.right > w || r.bottom > h) return E_INVALIDARG;
-    if (r.left == r.right || r.top == r.bottom) return S_OK;
+    if (r.left >= r.right || r.top >= r.bottom) return S_OK;
+    if (r.right > w || r.bottom > h) return E_INVALIDARG;
     if (pitch < (r.right - r.left) * bpp_of(pf.format) && r.bottom - r.top > 1) return E_INVALIDARG;
     if (options & D2D1_BITMAP_OPTIONS_CPU_READ) return D2DERR_INVALID_CALL;   /* staging: read-only */
     d3d::BOX box = { r.left, r.top, 0, r.right, r.bottom, 1 };
@@ -372,21 +377,32 @@ HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp
     if (s->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     D2D1_RECT_U r = src ? *src : D2D1_RECT_U{ 0, 0, s->w, s->h };
     D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
-    if (r.left > r.right || r.top > r.bottom || r.right > s->w || r.bottom > s->h) return E_INVALIDARG;
-    if (p.x > w || p.y > h || r.right - r.left > w - p.x || r.bottom - r.top > h - p.y) return E_INVALIDARG;
-    if (!tex || !s->tex) return S_OK;
-    return copy_in(p.x, p.y, { r.left, r.top, 0, r.right, r.bottom, 1 }, s->tex);
+    if (r.left >= r.right || r.top >= r.bottom) return S_OK;
+    if (r.right > s->w || r.bottom > s->h || p.x > w || p.y > h) return E_INVALIDARG;
+    if (src && (r.right - r.left > w - p.x || r.bottom - r.top > h - p.y)) return E_INVALIDARG;
+    UINT32 cw = std::min(r.right - r.left, w - p.x);
+    UINT32 ch = std::min(r.bottom - r.top, h - p.y);
+    if (!cw || !ch || !tex || !s->tex) return S_OK;
+    return copy_in(p.x, p.y, { r.left, r.top, 0, r.left + cw, r.top + ch, 1 }, s->tex);
 }
 HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
 {
     FLock l(dev->factory);
     if (!m) return E_INVALIDARG;
     m->pitch = 0; m->bits = nullptr;
-    if (!(options & D2D1_BITMAP_OPTIONS_CPU_READ) || opts != D2D1_MAP_OPTIONS_READ || !tex) return E_INVALIDARG;
+    if (!(options & D2D1_BITMAP_OPTIONS_CPU_READ) || !tex) return E_INVALIDARG;
+    if (!opts || (opts & ~7u)) return E_INVALIDARG;
+    if (opts & 4u /* D2D1_MAP_OPTIONS_DISCARD */) return E_INVALIDARG;   /* staging textures do not support DISCARD */
+    d3d::TEX2D_DESC td;
+    d3d::tex_desc(tex, &td);
+    if ((opts & D2D1_MAP_OPTIONS_READ) && !(td.CPUAccessFlags & d3d::CPU_READ)) return E_INVALIDARG;
+    if ((opts & D2D1_MAP_OPTIONS_WRITE) && !(td.CPUAccessFlags & d3d::CPU_WRITE)) return E_INVALIDARG;
     if (mapped) return D2DERR_WRONG_STATE;
+    UINT d3d_map = (opts == (D2D1_MAP_OPTIONS_READ | D2D1_MAP_OPTIONS_WRITE)) ? 3u /* MAP_READ_WRITE */
+                 : (opts == D2D1_MAP_OPTIONS_WRITE) ? (UINT)d3d::MAP_WRITE : (UINT)d3d::MAP_READ;
     dev->submit();
     d3d::MAPPED mp;
-    HRESULT hr = d3d::map(dev->ctx, tex, d3d::MAP_READ, &mp);
+    HRESULT hr = d3d::map(dev->ctx, tex, d3d_map, &mp);
     if (FAILED(hr)) return hr;
     m->pitch = mp.RowPitch; m->bits = (BYTE *)mp.pData;
     mapped = true;
@@ -627,7 +643,10 @@ static WINAPI D2D1_COLOR_F tt_D2D1ConvertColorSpace(UINT32 src, UINT32 dst, cons
     D2D1_COLOR_F r = *c;
     if (src == dst) return r;
     float *ch[3] = { &r.r, &r.g, &r.b };
-    for (float *v : ch) *v = src == 1 ? srgb_to_linear(*v) : linear_to_srgb(fminf(fmaxf(*v, 0.f), 1.f));
+    for (float *v : ch) {
+        float c0 = fminf(fmaxf(*v, 0.f), 1.f);
+        *v = src == 1 ? srgb_to_linear(c0) : linear_to_srgb(c0);
+    }
     return r;
 }
 

@@ -84,7 +84,7 @@ const PROPERTYKEY *const prop_keys_capture[] = {
     &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat
 };
 
-#define STG_E_ACCESSDENIED ((HRESULT)0x80030005)
+#define E_ACCESSDENIED_ ((HRESULT)0x80070005)
 #define E_UNEXPECTED_ ((HRESULT)0x8000FFFF)
 /* HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER): what the session interfaces return for a NULL pointer
  * on Windows (they are RPC proxies there); IAudioStreamVolume and the Get*Name/IconPath strings say E_POINTER */
@@ -2975,7 +2975,7 @@ public:
     HRESULT WINAPI SetValue(const PROPERTYKEY *pk, const PROPVARIANT *pv) override
     {
         if (!pk || !pv || !tt_mem_readable(pk, sizeof *pk) || !tt_mem_readable(pv, sizeof *pv)) return E_POINTER;
-        return STG_E_ACCESSDENIED;
+        return E_ACCESSDENIED_;
     }
     HRESULT WINAPI Commit() override { return S_OK; }
 };
