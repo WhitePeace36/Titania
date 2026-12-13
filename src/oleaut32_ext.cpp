@@ -2938,8 +2938,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
                         target != VT_ERROR && target != (VT_BYREF | VT_ERROR)) {
                         hr = (HRESULT)0x8002000F; /* DISP_E_PARAMNOTOPTIONAL */
                     } else if (target == VT_VARIANT) {
-                        const VARIANT *eff = (src.vt == (VT_BYREF | VT_VARIANT) && src.pvarVal) ? src.pvarVal : &src;
-                        hr = tt_VariantCopy(&coerced[i], eff);
+                        hr = tt_VariantCopy(&coerced[i], src_eff);
                         argp[i] = &coerced[i];
                         vts[i] = VT_VARIANT;
                     } else if (target & VT_BYREF) {
@@ -2962,13 +2961,12 @@ struct DispTypeInfoImpl final : ITypeInfo {
                         argp[i] = &pass[i];
                         vts[i] = target;
                     } else if (target & VT_ARRAY) {
-                        const VARIANT *eff = (src.vt == (VT_BYREF | VT_VARIANT) && src.pvarVal) ? src.pvarVal : &src;
-                        if (eff->vt == target) {
+                        if (src_eff->vt == target) {
                             pass[i].vt = target;
-                            pass[i].parray = eff->parray;
-                        } else if (eff->vt == (VT_BYREF | target) && eff->byref) {
+                            pass[i].parray = src_eff->parray;
+                        } else if (src_eff->vt == (VT_BYREF | target) && src_eff->byref) {
                             pass[i].vt = target;
-                            pass[i].parray = *(SAFEARRAY **)eff->byref;
+                            pass[i].parray = *(SAFEARRAY **)src_eff->byref;
                         } else {
                             hr = DISP_E_TYPEMISMATCH;
                         }

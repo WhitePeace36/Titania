@@ -473,10 +473,11 @@ public:
         if (!other) return E_INVALIDARG;
         FileMoniker *o = ours<FileMoniker>(other);
         if (!o) { other->AddRef(); *out = other; return MK_S_HIM; }
-        auto split_segs = [](const ustr &p, bool &is_unc) {
+        auto split_segs = [](const ustr &p, bool &is_unc, bool &rooted) {
             std::vector<ustr> v;
             size_t i = 0;
             is_unc = (p.size() >= 2 && (p[0] == u'\\' || p[0] == u'/') && (p[1] == u'\\' || p[1] == u'/'));
+            rooted = !is_unc && !p.empty() && (p[0] == u'\\' || p[0] == u'/');
             while (i < p.size()) {
                 while (i < p.size() && (p[i] == u'\\' || p[i] == u'/')) i++;
                 if (i >= p.size()) break;
@@ -488,9 +489,9 @@ public:
             return v;
         };
         if (anti || o->anti) { other->AddRef(); *out = other; return MK_S_HIM; }
-        bool unc_a = false, unc_b = false;
-        std::vector<ustr> a = split_segs(path, unc_a), b = split_segs(o->path, unc_b);
-        if (unc_a != unc_b) { other->AddRef(); *out = other; return MK_S_HIM; }
+        bool unc_a = false, unc_b = false, rooted_a = false, rooted_b = false;
+        std::vector<ustr> a = split_segs(path, unc_a, rooted_a), b = split_segs(o->path, unc_b, rooted_b);
+        if (unc_a != unc_b || rooted_a != rooted_b) { other->AddRef(); *out = other; return MK_S_HIM; }
         size_t k = 0;
         while (k < a.size() && k < b.size() && ieq(a[k], b[k])) k++;
         size_t min_prefix = unc_a ? 2 : 1;

@@ -95,6 +95,8 @@ typedef struct {
     void **lpVtbl;
     volatile LONG refs;
     volatile LONG pre_alloc, post_alloc, pre_realloc, post_realloc, pre_free, post_free;
+    volatile LONG force_realloc_fail;
+    volatile LONG last_free_spyed;
 } TestSpy;
 static HRESULT WINAPI spy_qi(void *s, const GUID *r, void **ppv)
 {
@@ -108,12 +110,20 @@ static ULONG  WINAPI spy_ar(void *s) { return (ULONG)InterlockedIncrement(&((Tes
 static ULONG  WINAPI spy_rl(void *s) { return (ULONG)InterlockedDecrement(&((TestSpy *)s)->refs); }
 static SIZE_T WINAPI spy_pre_alloc(void *s, SIZE_T cb) { InterlockedIncrement(&((TestSpy *)s)->pre_alloc); return cb; }
 static void  *WINAPI spy_post_alloc(void *s, void *p) { InterlockedIncrement(&((TestSpy *)s)->post_alloc); return p; }
-static void  *WINAPI spy_pre_free(void *s, void *p, BOOL sp) { (void)sp; InterlockedIncrement(&((TestSpy *)s)->pre_free); return p; }
+static void  *WINAPI spy_pre_free(void *s, void *p, BOOL sp)
+{
+    TestSpy *ts = (TestSpy *)s;
+    InterlockedIncrement(&ts->pre_free);
+    InterlockedExchange(&ts->last_free_spyed, sp ? 1 : 0);
+    return p;
+}
 static void   WINAPI spy_post_free(void *s, BOOL sp) { (void)sp; InterlockedIncrement(&((TestSpy *)s)->post_free); }
 static SIZE_T WINAPI spy_pre_realloc(void *s, void *p, SIZE_T cb, void **ppn, BOOL sp)
 {
-    (void)sp; InterlockedIncrement(&((TestSpy *)s)->pre_realloc);
+    TestSpy *ts = (TestSpy *)s;
+    (void)sp; InterlockedIncrement(&ts->pre_realloc);
     if (ppn) *ppn = p;
+    if (ts->force_realloc_fail && cb > 0) return 0;
     return cb;
 }
 static void  *WINAPI spy_post_realloc(void *s, void *p, BOOL sp) { (void)sp; InterlockedIncrement(&((TestSpy *)s)->post_realloc); return p; }
@@ -169,21 +179,42 @@ static void test_com(void)
     CHECK(pn0 != NULL);
     CoTaskMemFree(pn0);
 
-    /* 4. CoRegisterMallocSpy hooks called on CoTaskMemAlloc/Realloc/Free */
-    static TestSpy spy = { g_spy_vtbl, 1, 0, 0, 0, 0, 0, 0 };
+    /* 4. CoRegisterMallocSpy hooks, fSpyed accuracy, PreRealloc->0 preservation, and deferred revoke */
+    void *pre_spy_blk = CoTaskMemAlloc(24);
+    CHECK(pre_spy_blk != NULL);
+    static TestSpy spy = { g_spy_vtbl, 1, 0, 0, 0, 0, 0, 0, 0, -1 };
     CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == S_OK);
     CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == CO_E_OBJISREG);
+    /* Free block allocated before spy registration -> fSpyed == FALSE */
+    CoTaskMemFree(pre_spy_blk);
+    CHECK(spy.last_free_spyed == 0);
+    /* Normal alloc/realloc/realloc(0) */
     void *sp = CoTaskMemAlloc(32);
     CHECK(sp != NULL);
     void *sp2 = CoTaskMemRealloc(sp, 96);
     CHECK(sp2 != NULL);
     void *sp3 = CoTaskMemRealloc(sp2, 0);
     CHECK(sp3 == NULL);
-    void *sp4 = CoTaskMemAlloc(16);
-    CoTaskMemFree(sp4);
+    /* PreRealloc returning 0 for n > 0 fails without freeing the original block */
+    char *keep = (char *)CoTaskMemAlloc(16);
+    CHECK(keep != NULL);
+    if (keep) {
+        memcpy(keep, "w853-keep", 10);
+        spy.force_realloc_fail = 1;
+        CHECK(CoTaskMemRealloc(keep, 64) == NULL);
+        spy.force_realloc_fail = 0;
+        CHECK(memcmp(keep, "w853-keep", 10) == 0);
+    }
+    /* Deferred revoke: E_ACCESSDENIED while spied block `keep` is live, auto-finalizes on free */
+    CHECK(CoRevokeMallocSpy() == E_ACCESSDENIED);
+    CoTaskMemFree(keep);
+    CHECK(spy.last_free_spyed == 1);
+    CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
+    /* Re-register and clean immediate revoke with no live spied blocks */
+    CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == S_OK);
     CHECK(spy.pre_alloc >= 2 && spy.post_alloc >= 2);
-    CHECK(spy.pre_realloc >= 2 && spy.post_realloc >= 2);
-    CHECK(spy.pre_free >= 1 && spy.post_free >= 1);
+    CHECK(spy.pre_realloc >= 3 && spy.post_realloc >= 3);
+    CHECK(spy.pre_free >= 2 && spy.post_free >= 2);
     CHECK(CoRevokeMallocSpy() == S_OK);
     CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
 
@@ -233,6 +264,18 @@ static void test_com(void)
         }
     }
     if (rel) IMoniker_Release(rel);
+    /* Rooted vs relative FileMoniker -> MK_S_HIM */
+    {
+        IMoniker *m_root = NULL, *m_rel = NULL, *m_out = NULL;
+        CHECK(CreateFileMoniker(L"\\foo\\a", &m_root) == S_OK);
+        CHECK(CreateFileMoniker(L"foo\\b", &m_rel) == S_OK);
+        if (m_root && m_rel) {
+            CHECK(IMoniker_RelativePathTo(m_root, m_rel, &m_out) == MK_S_HIM && m_out == m_rel);
+        }
+        if (m_out) IMoniker_Release(m_out);
+        if (m_rel) IMoniker_Release(m_rel);
+        if (m_root) IMoniker_Release(m_root);
+    }
     if (mr) IMoniker_Release(mr);
     if (ma) IMoniker_Release(ma);
     if (mc) IMoniker_Release(mc);

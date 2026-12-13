@@ -1724,8 +1724,7 @@ int main(int argc, char **argv)
     CloseHandle(ov.hEvent);
     HANDLE sub = NULL;
     CHECK(NotifyIpInterfaceChange(AF_UNSPEC, on_change, NULL, TRUE, &sub) == NO_ERROR && sub);
-    for (int i = 0; i < 200 && !initial_seen; i++) Sleep(10);
-    CHECK(initial_seen && initial_tid != GetCurrentThreadId());
+    CHECK(initial_seen && initial_tid == GetCurrentThreadId());
     CHECK(CancelMibChangeNotify2(sub) == NO_ERROR);
     test_notify_cancel();
 

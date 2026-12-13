@@ -27,6 +27,7 @@ extern "C" void tt_com_safe_disconnect(void *);
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <sys/syscall.h>
 
@@ -2628,8 +2629,10 @@ thread_local DWORD t_wow_param1 = 0, t_wow_param2 = 0;
 pthread_mutex_t g_com_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 tt::IUnknown *g_activation_filter = nullptr;
 tt::IUnknown *g_malloc_spy = nullptr;
+bool g_malloc_spy_revoke_pending = false;
 int g_malloc_spy_active = 0;
 int g_malloc_spy_in_use = 0;
+std::unordered_set<void *> g_malloc_spy_ptrs;
 std::vector<tt::IUnknown *> g_malloc_spy_drops;
 tt::IUnknown *g_surrogate = nullptr;
 GUID g_surrogate_pid = {};
@@ -3020,6 +3023,8 @@ static WINAPI HRESULT tt_CoRegisterMallocSpy(tt::IUnknown *spy)
         if (g_malloc_spy) already = true;
         else {
             g_malloc_spy = ms;
+            g_malloc_spy_revoke_pending = false;
+            g_malloc_spy_ptrs.clear();
             __atomic_store_n(&g_malloc_spy_active, 1, __ATOMIC_RELEASE);
         }
     }
@@ -3032,8 +3037,13 @@ static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
     {
         tt::ScopedLock l(g_com_ext_lock);
         if (!g_malloc_spy) return CO_E_OBJNOTREG_;
+        if (!g_malloc_spy_ptrs.empty()) {
+            g_malloc_spy_revoke_pending = true;
+            return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+        }
         old = g_malloc_spy;
         g_malloc_spy = nullptr;
+        g_malloc_spy_revoke_pending = false;
         __atomic_store_n(&g_malloc_spy_active, 0, __ATOMIC_RELEASE);
         if (g_malloc_spy_in_use > 0) {
             g_malloc_spy_drops.push_back(old);
@@ -3051,13 +3061,46 @@ tt::IUnknown *tt_ole32_pin_malloc_spy(void)
     g_malloc_spy_in_use++;
     return g_malloc_spy;
 }
+bool tt_ole32_malloc_spy_is_spied(void *p)
+{
+    if (!p) return false;
+    tt::ScopedLock l(g_com_ext_lock);
+    return g_malloc_spy_ptrs.find(p) != g_malloc_spy_ptrs.end();
+}
+void tt_ole32_malloc_spy_track_alloc(void *p)
+{
+    if (!p) return;
+    tt::ScopedLock l(g_com_ext_lock);
+    if (g_malloc_spy && !g_malloc_spy_revoke_pending)
+        g_malloc_spy_ptrs.insert(p);
+}
+void tt_ole32_malloc_spy_track_realloc(void *old_p, void *new_p, bool was_spied)
+{
+    tt::ScopedLock l(g_com_ext_lock);
+    if (was_spied && old_p) g_malloc_spy_ptrs.erase(old_p);
+    if (new_p && (was_spied || (g_malloc_spy && !g_malloc_spy_revoke_pending)))
+        g_malloc_spy_ptrs.insert(new_p);
+}
+void tt_ole32_malloc_spy_track_free(void *p)
+{
+    if (!p) return;
+    tt::ScopedLock l(g_com_ext_lock);
+    g_malloc_spy_ptrs.erase(p);
+}
 void tt_ole32_unpin_malloc_spy(tt::IUnknown *s)
 {
     if (!s) return;
     std::vector<tt::IUnknown *> drops;
     {
         tt::ScopedLock l(g_com_ext_lock);
-        if (--g_malloc_spy_in_use == 0 && !g_malloc_spy_drops.empty())
+        --g_malloc_spy_in_use;
+        if (g_malloc_spy && g_malloc_spy_revoke_pending && g_malloc_spy_ptrs.empty()) {
+            g_malloc_spy_drops.push_back(g_malloc_spy);
+            g_malloc_spy = nullptr;
+            g_malloc_spy_revoke_pending = false;
+            __atomic_store_n(&g_malloc_spy_active, 0, __ATOMIC_RELEASE);
+        }
+        if (g_malloc_spy_in_use == 0 && !g_malloc_spy_drops.empty())
             drops.swap(g_malloc_spy_drops);
     }
     for (tt::IUnknown *d : drops) d->Release();

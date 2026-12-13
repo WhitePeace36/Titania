@@ -1307,14 +1307,6 @@ static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
             }
     return FALSE;
 }
-static WINAPI DWORD initial_thread(void *p)   /* MibInitialNotification arrives on another thread, as on Windows */
-{
-    mib_sub *s = (mib_sub *)p;   /* with a reference of its own */
-    sub_call(s, nullptr, 3 /* MibInitialNotification */);
-    tt::ScopedLock l(note_lock);
-    sub_unref_locked(s);
-    return 0;
-}
 static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN initial, HANDLE *out)
 {
     if (!cb || !out) return ERR_INVALID_PARAMETER;
@@ -1325,23 +1317,10 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     start_monitor();
     *out = (HANDLE)s;
     if (initial) {
-        if (kind == 1) {   /* NotifyUnicastIpAddressChange delivers MibInitialNotification before returning */
-            sub_call(s, nullptr, 3 /* MibInitialNotification */);
-            tt::ScopedLock l(note_lock);
-            sub_unref_locked(s);
-        } else {
-            /* Deliver MibInitialNotification on a worker thread and wait so it is observed before returning (Win26100 parity). */
-            typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-            typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-            HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, initial_thread, s, 0, nullptr);
-            if (th) {
-                ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(th, 0xFFFFFFFFu);
-                tt_handle_close(th);
-            } else {
-                tt::ScopedLock l(note_lock);
-                sub_unref_locked(s);
-            }
-        }
+        /* Windows delivers MibInitialNotification synchronously on the calling thread before returning. */
+        sub_call(s, nullptr, 3 /* MibInitialNotification */);
+        tt::ScopedLock l(note_lock);
+        sub_unref_locked(s);
     }
     return NO_ERROR_;
 }
