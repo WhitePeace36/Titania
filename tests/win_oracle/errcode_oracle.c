@@ -16376,14 +16376,20 @@ static volatile int g_p9_sink = 0;
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
-__attribute__((noinline))
+__attribute__((noinline, noclone, optimize("no-optimize-sibling-calls")))
 #endif
 static int p9_burn_stack(int depth)
 {
     volatile char buf[4096];
     buf[0] = (char)depth;
     g_p9_sink += buf[0];
-    if (depth < 100000) return buf[0] + p9_burn_stack(depth + 1);
+    if (depth < 100000) {
+        int r = p9_burn_stack(depth + 1);
+#ifndef _MSC_VER
+        __asm__ volatile("" : "+m"(buf) : : "memory");
+#endif
+        return buf[0] + r;
+    }
     return buf[0];
 }
 

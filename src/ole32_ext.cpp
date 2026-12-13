@@ -273,6 +273,7 @@ TT_GUID(CLSID_NULL_e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 constexpr HRESULT CO_E_NOTINITIALIZED_ = (HRESULT)0x800401F0;
 constexpr HRESULT CO_E_OBJNOTREG_ = (HRESULT)0x800401FB;
 constexpr HRESULT CO_E_OBJISREG_ = (HRESULT)0x800401FC;
+constexpr HRESULT CO_E_OBJNOTCONNECTED_ = (HRESULT)0x800401FD;
 constexpr HRESULT CO_E_NOT_SUPPORTED_ = (HRESULT)0x80004021;
 constexpr HRESULT RPC_E_CALL_COMPLETE_ = (HRESULT)0x80010117;
 constexpr HRESULT MK_E_NOPREFIX_ = (HRESULT)0x800401EE;
@@ -2298,6 +2299,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
         {
             if (!clsid || !tt_mem_writable(clsid, sizeof *clsid)) return E_POINTER;
+            if (!owner_->IsRunning()) return CO_E_OBJNOTCONNECTED_;
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(iid, static_cast<IOleObject_ *>(owner_), ctx, pvctx, flags, &m);
             if (hr < 0) return hr;
@@ -2308,6 +2310,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
         {
             if (!size || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
+            if (!owner_->IsRunning()) return CO_E_OBJNOTCONNECTED_;
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(iid, static_cast<IOleObject_ *>(owner_), ctx, pvctx, flags, &m);
             if (hr < 0) return hr;
@@ -2317,6 +2320,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         }
         HRESULT WINAPI MarshalInterface(void *pstm, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
         {
+            if (!owner_->IsRunning()) return CO_E_OBJNOTCONNECTED_;
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(iid, static_cast<IOleObject_ *>(owner_), ctx, pvctx, flags, &m);
             if (hr < 0) return hr;
@@ -2346,6 +2350,7 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         }
         HRESULT WINAPI DisconnectObject(DWORD reserved) override
         {
+            if (!owner_->IsRunning()) return S_OK;
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(IID_IUnknown_e, static_cast<IOleObject_ *>(owner_), 0, nullptr, 0, &m);
             if (hr < 0) return hr;

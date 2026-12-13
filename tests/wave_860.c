@@ -534,49 +534,78 @@ static void test_com_surface(DWORD coinit)
                       "DefaultHandler GetMarshalSizeMax(NULL)");
                 IMarshal_Release(m);
             }
-            /* Roundtrip 1: Marshal + Unmarshal */
+            /* Unconnected DefaultHandler: Windows 11 26100 returns CO_E_OBJNOTCONNECTED on marshal, S_OK on disconnect */
             IStream *stm = NULL;
-            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 1");
+            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream unconnected");
             if (stm) {
-                LARGE_INTEGER z = { { 0, 0 } };
-                CHECK(CoMarshalInterface(stm, &IID_IOleObject, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK,
-                      "DefaultHandler CoMarshalInterface 1");
-                IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
-                IUnknown *dh2 = NULL;
-                CHECK(CoUnmarshalInterface(stm, &IID_IOleObject, (void **)&dh2) == S_OK && dh2,
-                      "DefaultHandler CoUnmarshalInterface 1");
-                if (dh2) IUnknown_Release(dh2);
-                IStream_Release(stm);
-            }
-            /* Roundtrip 2: Marshal + CoReleaseMarshalData (must succeed cleanly on StdMarshal wire format) */
-            stm = NULL;
-            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 2");
-            if (stm) {
-                LARGE_INTEGER z = { { 0, 0 } };
-                CHECK(CoMarshalInterface(stm, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK,
-                      "DefaultHandler CoMarshalInterface 2");
-                IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
-                CHECK(CoReleaseMarshalData(stm) == S_OK, "DefaultHandler CoReleaseMarshalData");
-                IStream_Release(stm);
-            }
-            /* Roundtrip 3: TABLESTRONG Marshal + CoDisconnectObject must evict entry so Unmarshal fails */
-            stm = NULL;
-            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 3");
-            if (stm) {
-                LARGE_INTEGER z = { { 0, 0 } };
-                CHECK(CoMarshalInterface(stm, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG) == S_OK,
-                      "DefaultHandler CoMarshalInterface TABLESTRONG");
-                CHECK(CoDisconnectObject(dh, 0) == S_OK, "DefaultHandler CoDisconnectObject");
-                IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
-                IUnknown *dh3 = NULL;
-                HRESULT uhr = CoUnmarshalInterface(stm, &IID_IUnknown, (void **)&dh3);
-                CHECK(FAILED(uhr) && dh3 == NULL,
-                      "DefaultHandler CoUnmarshalInterface after CoDisconnectObject expected failure, got 0x%08lx",
-                      (unsigned long)uhr);
-                if (dh3) IUnknown_Release(dh3);
+                CHECK(CoMarshalInterface(stm, &IID_IOleObject, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == CO_E_OBJNOTCONNECTED,
+                      "DefaultHandler unconnected CoMarshalInterface IOleObject");
+                CHECK(CoMarshalInterface(stm, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == CO_E_OBJNOTCONNECTED,
+                      "DefaultHandler unconnected CoMarshalInterface IUnknown");
+                CHECK(CoDisconnectObject(dh, 0) == S_OK, "DefaultHandler unconnected CoDisconnectObject");
                 IStream_Release(stm);
             }
             IUnknown_Release(dh);
+        }
+    }
+
+    /* Verify connected DefaultHandler (via OleCreateEmbeddingHelper + Run) marshal/unmarshal/release/disconnect roundtrips */
+    {
+        IUnknown *dh = NULL;
+        IClassFactory *cf_cmk = NULL;
+        static const GUID kCLSID_ClassMoniker = { 0x0000031A, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+        if (CoGetClassObject(&kCLSID_ClassMoniker, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf_cmk) == S_OK && cf_cmk) {
+            if (OleCreateEmbeddingHelper(&kCLSID_ClassMoniker, NULL, 0, cf_cmk, &IID_IUnknown, (void **)&dh) == S_OK && dh) {
+                IRunnableObject *ro = NULL;
+                if (IUnknown_QueryInterface(dh, &IID_IRunnableObject, (void **)&ro) == S_OK && ro) {
+                    CHECK(IRunnableObject_Run(ro, NULL) == S_OK && IRunnableObject_IsRunning(ro), "DefaultHandler Run");
+                    IRunnableObject_Release(ro);
+                }
+                /* Roundtrip 1: Marshal + Unmarshal */
+                IStream *stm = NULL;
+                CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 1");
+                if (stm) {
+                    LARGE_INTEGER z = { { 0, 0 } };
+                    CHECK(CoMarshalInterface(stm, &IID_IOleObject, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK,
+                          "DefaultHandler CoMarshalInterface 1");
+                    IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+                    IUnknown *dh2 = NULL;
+                    CHECK(CoUnmarshalInterface(stm, &IID_IOleObject, (void **)&dh2) == S_OK && dh2,
+                          "DefaultHandler CoUnmarshalInterface 1");
+                    if (dh2) IUnknown_Release(dh2);
+                    IStream_Release(stm);
+                }
+                /* Roundtrip 2: Marshal + CoReleaseMarshalData (must succeed cleanly on StdMarshal wire format) */
+                stm = NULL;
+                CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 2");
+                if (stm) {
+                    LARGE_INTEGER z = { { 0, 0 } };
+                    CHECK(CoMarshalInterface(stm, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK,
+                          "DefaultHandler CoMarshalInterface 2");
+                    IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+                    CHECK(CoReleaseMarshalData(stm) == S_OK, "DefaultHandler CoReleaseMarshalData");
+                    IStream_Release(stm);
+                }
+                /* Roundtrip 3: TABLESTRONG Marshal + CoDisconnectObject must evict entry so Unmarshal fails */
+                stm = NULL;
+                CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "DefaultHandler stream 3");
+                if (stm) {
+                    LARGE_INTEGER z = { { 0, 0 } };
+                    CHECK(CoMarshalInterface(stm, &IID_IUnknown, dh, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG) == S_OK,
+                          "DefaultHandler CoMarshalInterface TABLESTRONG");
+                    CHECK(CoDisconnectObject(dh, 0) == S_OK, "DefaultHandler CoDisconnectObject");
+                    IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+                    IUnknown *dh3 = NULL;
+                    HRESULT uhr = CoUnmarshalInterface(stm, &IID_IUnknown, (void **)&dh3);
+                    CHECK(FAILED(uhr) && dh3 == NULL,
+                          "DefaultHandler CoUnmarshalInterface after CoDisconnectObject expected failure, got 0x%08lx",
+                          (unsigned long)uhr);
+                    if (dh3) IUnknown_Release(dh3);
+                    IStream_Release(stm);
+                }
+                IUnknown_Release(dh);
+            }
+            IClassFactory_Release(cf_cmk);
         }
     }
 

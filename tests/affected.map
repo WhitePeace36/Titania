@@ -991,3 +991,7 @@ src/winhttp.cpp           ^(winhttp|winhttpws|wave_841|wave_867)\b
 src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
 src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
 src/ws2_32_sock.cpp       ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
+tests/wave_870.c          ^wave_870\b
+src/ole32_ext.cpp         ^(com_conformance_586|ole_wave1_573|marshal|p3_com_450|wave_860|wave_864|wave_870)\b
+src/ntdll.cpp             ^(ntdll|kernelext|wave_870)\b
+src/p2_web_script_classes.cpp ^(p2_web_436|p2_2_web_xml_script_486|script_task_612|wave_870)\b

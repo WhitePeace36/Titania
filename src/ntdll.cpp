@@ -1789,11 +1789,17 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     }
     case 8: {   /* SystemProcessorPerformanceInformation: one entry per CPU from /proc/stat */
         int n = tt_ncpus();
-        if (len < 48 || !b) {
-            if (ret) { ULONG need_sz = 48 * (ULONG)n; memcpy(ret, &need_sz, sizeof need_sz); }
+        ULONG need_sz = 48u * (ULONG)n;
+        ULONG eff_len = len;
+#if !TT_64
+        /* WoW64 caps the thunked SystemProcessorPerformanceInformation buffer to a 64-CPU group (3072 bytes). */
+        if (eff_len > 64u * 48u) eff_len = 64u * 48u;
+#endif
+        if (eff_len < 48 || !b || (eff_len > need_sz && (eff_len % 48u) != 0)) {
+            if (ret) memcpy(ret, &need_sz, sizeof need_sz);
             return ST_INFO_LENGTH_MISMATCH;
         }
-        int cnt = (int)(len / 48);
+        int cnt = (int)(eff_len / 48);
         if (cnt > n) cnt = n;
         ULONG written = 48 * (ULONG)cnt;
         memset(b, 0, written);

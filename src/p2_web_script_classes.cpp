@@ -11048,6 +11048,7 @@ static HRESULT script_get_prop_val(const VARIANT &base, const std::u16string &pr
                                    const std::shared_ptr<ScriptRuntimeState> &st, bool vbs, VARIANT *out)
 {
     tt_VariantInit(out);
+    if (!vbs && (base.vt == VT_EMPTY || base.vt == VT_NULL)) return (HRESULT)0x800A138Fu;
     if (base.vt == VT_BSTR) {
         if (!vbs && prop == u"length") {
             std::u16string s; if (base.bstrVal) safe_read_wstr(base.bstrVal, &s, true);
@@ -11263,8 +11264,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             if (lb != std::u16string::npos && lb > 0) {
                 VARIANT base, kv; tt_VariantInit(&base); tt_VariantInit(&kv);
-                script_eval_expr(scope, st, lhs.substr(0, lb), &base, depth + 1);
-                script_eval_expr(scope, st, lhs.substr(lb + 1, lhs.size() - lb - 2), &kv, depth + 1);
+                HRESULT bhr = script_eval_expr(scope, st, lhs.substr(0, lb), &base, depth + 1);
+                if (FAILED(bhr)) { tt_VariantClear(&base); return bhr; }
+                HRESULT khr = script_eval_expr(scope, st, lhs.substr(lb + 1, lhs.size() - lb - 2), &kv, depth + 1);
+                if (FAILED(khr)) { tt_VariantClear(&base); tt_VariantClear(&kv); return khr; }
                 HRESULT hr = script_set_prop_val(base, script_to_string(kv, false), val, st, false);
                 tt_VariantClear(&base); tt_VariantClear(&kv);
                 return hr;
@@ -11281,7 +11284,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         }
         if (dot != std::u16string::npos && dot > 0 && dot + 1 < lhs.size()) {
             VARIANT base; tt_VariantInit(&base);
-            script_eval_expr(scope, st, lhs.substr(0, dot), &base, depth + 1);
+            HRESULT bhr = script_eval_expr(scope, st, lhs.substr(0, dot), &base, depth + 1);
+            if (FAILED(bhr)) { tt_VariantClear(&base); return bhr; }
             HRESULT hr = script_set_prop_val(base, script_trim(lhs.substr(dot + 1)), val, st, vbs);
             tt_VariantClear(&base);
             return hr;
@@ -11840,8 +11844,14 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         return S_OK;
     }
     if (!vbs && t.size() > 6 && t.compare(0, 6, u"typeof") == 0 && !script_is_ident_char(t[6])) {
+        std::u16string arg = script_trim(t.substr(6));
         VARIANT v; tt_VariantInit(&v);
-        script_eval_expr(scope, st, t.substr(6), &v, depth + 1);
+        HRESULT thr = script_eval_expr(scope, st, arg, &v, depth + 1);
+        if (FAILED(thr)) {
+            bool bare_ident = !arg.empty() && script_is_ident_start(arg[0]);
+            for (size_t k = 1; bare_ident && k < arg.size(); k++) if (!script_is_ident_char(arg[k])) bare_ident = false;
+            if (!(thr == (HRESULT)0x800A1391u && bare_ident)) { tt_VariantClear(&v); return thr; }
+        }
         out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_typeof(v));
         tt_VariantClear(&v);
         return S_OK;
@@ -12486,8 +12496,11 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         if (!vbs && t.back() == ']' && last_lbrk != std::u16string::npos &&
             (last_dot == std::u16string::npos || last_lbrk > last_dot)) {
             VARIANT base, kv; tt_VariantInit(&base); tt_VariantInit(&kv);
-            script_eval_expr(scope, st, t.substr(0, last_lbrk), &base, depth + 1);
-            script_eval_expr(scope, st, t.substr(last_lbrk + 1, t.size() - last_lbrk - 2), &kv, depth + 1);
+            HRESULT bhr = script_eval_expr(scope, st, t.substr(0, last_lbrk), &base, depth + 1);
+            if (FAILED(bhr)) { tt_VariantClear(&base); return bhr; }
+            HRESULT khr = script_eval_expr(scope, st, t.substr(last_lbrk + 1, t.size() - last_lbrk - 2), &kv, depth + 1);
+            if (FAILED(khr)) { tt_VariantClear(&base); tt_VariantClear(&kv); return khr; }
+            HRESULT hr = S_OK;
             if (base.vt == VT_BSTR) {
                 std::u16string s = script_to_string(base, false);
                 double idx = 0.0;
@@ -12495,16 +12508,17 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s.substr((size_t)idx, 1));
                 }
             } else {
-                script_get_prop_val(base, script_to_string(kv, false), st, false, out);
+                hr = script_get_prop_val(base, script_to_string(kv, false), st, false, out);
             }
             tt_VariantClear(&base); tt_VariantClear(&kv);
-            return S_OK;
+            return hr;
         }
 
         /* Case C: base.prop */
         if (last_dot != std::u16string::npos && last_dot > 0 && last_dot + 1 < t.size()) {
             VARIANT base; tt_VariantInit(&base);
-            script_eval_expr(scope, st, t.substr(0, last_dot), &base, depth + 1);
+            HRESULT bhr = script_eval_expr(scope, st, t.substr(0, last_dot), &base, depth + 1);
+            if (FAILED(bhr)) { tt_VariantClear(&base); return bhr; }
             std::u16string prop = script_trim(t.substr(last_dot + 1));
             HRESULT hr = script_get_prop_val(base, prop, st, vbs, out);
             tt_VariantClear(&base);
@@ -12536,6 +12550,11 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     return bhr;
             }
             if (script_get_host_ident(st, t, out)) return S_OK;
+        }
+        if (!vbs) {
+            bool pure_ident = true;
+            for (size_t k = 1; k < t.size(); k++) if (!script_is_ident_char(t[k])) { pure_ident = false; break; }
+            if (pure_ident) return (HRESULT)0x800A1391u;   /* JS_E_UNDEFINED */
         }
     }
     return S_OK;
@@ -15679,6 +15698,15 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             bool is_expr = (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0;
             hr = rt_->is_vbscript ? vbs_validate_compile(rt_, c, is_expr) : js_validate_compile(rt_, c);
             if (SUCCEEDED(hr)) hr = script_eval_block(gd->ptr, rt_, c, is_expr, pvarResult, 0);
+            if (FAILED(hr) && !rt_->is_vbscript) {
+                pthread_mutex_lock(&rt_->mu);
+                bool already_reported = (rt_->errors_reported != reported_before);
+                pthread_mutex_unlock(&rt_->mu);
+                if (!already_reported) {
+                    hr = script_raise_error(rt_, hr, u"Microsoft JScript runtime error", true,
+                                            script_hresult_err_name(hr), true);
+                }
+            }
         } else if (!dg.ok) {
             hr = E_FAIL;
         }

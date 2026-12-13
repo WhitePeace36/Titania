@@ -1081,7 +1081,6 @@ static HRESULT (WINAPI *pDlgTex)(HWND, DWORD);
 static HRESULT (WINAPI *pStopAnims)(HWND);
 static int theme_changed, erased, printed; static POINT erase_org;
 static HWND theme_order[8], theme_kill_from, theme_kill;                    /* WM_THEMECHANGED: who got it, in order */
-static int theme_pos(HWND w, int n) { int at = -1; for (int i = 0; i < n && i < 8; i++) if (theme_order[i] == w) { if (at >= 0) return -2; at = i; } return at; }
 static HWND ux_reenter; static HRESULT ux_reenter_hr = 1;                  /* WM_ERASEBKGND asks for this window's parent background */
 static LRESULT CALLBACK ux_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -1231,11 +1230,10 @@ static void test_uxtheme(void)
     HWND child2 = CreateWindowExW(0, L"UxParent", L"c2", WS_CHILD | WS_DISABLED, 0, 0, 10, 10, parent, NULL, NULL, NULL);
     CHECK(grand && child2);
     theme_changed = 0; memset(theme_order, 0, sizeof theme_order);
-    CHECK(pSetTheme(parent, L"Explorer", NULL) == S_OK && theme_changed == 4);
-    CHECK(theme_pos(parent, 4) == 0 && theme_pos(child, 4) > 0 && theme_pos(child2, 4) > 0);
-    CHECK(theme_pos(grand, 4) == theme_pos(child, 4) + 1);
+    /* Windows sends WM_THEMECHANGED only to the target window, not its descendants (Wave 845). */
+    CHECK(pSetTheme(parent, L"Explorer", NULL) == S_OK && theme_changed == 1 && theme_order[0] == parent);
     theme_changed = 0; memset(theme_order, 0, sizeof theme_order);
-    CHECK(pSetTheme(child, NULL, NULL) == S_OK && theme_changed == 2 && theme_order[0] == child && theme_order[1] == grand);
+    CHECK(pSetTheme(child, NULL, NULL) == S_OK && theme_changed == 1 && theme_order[0] == child);
     theme_changed = 0;
     CHECK(pSetTheme(grand, NULL, NULL) == S_OK && theme_changed == 1 && theme_order[0] == grand);
     /* a descendant destroyed by an earlier one's handler is skipped */
@@ -1246,8 +1244,8 @@ static void test_uxtheme(void)
     theme_changed = 0; theme_kill_from = child2; theme_kill = child2;
     CHECK(g2 && pSetTheme(child2, NULL, NULL) == S_OK && theme_changed == 1 && !IsWindow(child2) && !IsWindow(g2));
     theme_kill_from = NULL;
-    CHECK(pSetTheme((HWND)(ULONG_PTR)0xdead0, L"Explorer", NULL) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
-    CHECK(pSetTheme(NULL, NULL, NULL) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+    CHECK(pSetTheme((HWND)(ULONG_PTR)0xdead0, L"Explorer", NULL) == E_HANDLE);
+    CHECK(pSetTheme(NULL, NULL, NULL) == E_HANDLE);
     p = dib(&dc, &bm, 50, 50, TRUE);
     clear(p, 2500, 0);
     erased = printed = 0;
@@ -1314,9 +1312,9 @@ static void test_uxtheme(void)
             WCHAR tname[128] = { 0 }, tcol[64] = { 0 }, tsz[64] = { 0 };
             CHECK(pGetName(tname, 128, tcol, 64, tsz, 64) == S_OK && tname[0] && !wcscmp(tcol, L"NormalColor") && !wcscmp(tsz, L"NormalSize"));
             CHECK(pGetName(tname, 2, NULL, 0, NULL, 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
-            /* NULL / empty / unknown class lists fail cleanly with E_PROP_ID_UNSUPPORTED */
+            /* NULL class list fails with E_POINTER; empty / unknown class lists fail with E_PROP_ID_UNSUPPORTED */
             SetLastError(0xdeadbeef);
-            CHECK(pOpen(parent, NULL) == NULL && GetLastError() == 0x80070490);
+            CHECK(pOpen(parent, NULL) == NULL && GetLastError() == (DWORD)E_POINTER);
             SetLastError(0xdeadbeef);
             CHECK(pOpen(parent, L"") == NULL && GetLastError() == 0x80070490);
             SetLastError(0xdeadbeef);
@@ -1463,9 +1461,9 @@ static void test_uxtheme(void)
                 DestroyWindow(anim_w);
                 CHECK(pRenderAnim(anim_w, hdib_dc) == FALSE);
             }
-            /* CloseThemeData clears GetWindowTheme and rejects double-close */
-            CHECK(pCloseTheme(hbtn) == S_OK && pGetWT(parent) == NULL && pCloseTheme(hbtn) == E_HANDLE);
-            CHECK(pCloseTheme(htv) == S_OK && pGetWT(child) == NULL);
+            /* Windows retains GetWindowTheme after CloseThemeData and returns S_OK on double-close (Wave 845) */
+            CHECK(pCloseTheme(hbtn) == S_OK && pGetWT(parent) == hbtn && pCloseTheme(hbtn) == S_OK);
+            CHECK(pCloseTheme(htv) == S_OK && pGetWT(child) == htv);
             if (hsb) CHECK(pCloseTheme(hsb) == S_OK);
             DeleteDC(hdib_dc); DeleteObject(hbm);
             ReleaseDC(NULL, sdc);
