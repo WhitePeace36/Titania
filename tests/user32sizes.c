@@ -75,7 +75,11 @@ static void test_spi_sizes(void)
                 if (ok) printf("%s %c GET bad size %#x accepted\n", c->name, ansi ? 'A' : 'W', sz);
                 CHECK(!ok);
                 if (c->get == SPI_GETNONCLIENTMETRICS || c->get == SPI_GETICONMETRICS ||
-                    c->get == SPI_GETMINIMIZEDMETRICS || c->get == SPI_GETHIGHCONTRAST)
+                    c->get == SPI_GETMINIMIZEDMETRICS || c->get == SPI_GETHIGHCONTRAST ||
+                    c->get == SPI_GETANIMATION || c->get == SPI_GETFILTERKEYS ||
+                    c->get == SPI_GETTOGGLEKEYS || c->get == SPI_GETMOUSEKEYS ||
+                    c->get == SPI_GETSTICKYKEYS || c->get == SPI_GETACCESSTIMEOUT ||
+                    c->get == SPI_GETSOUNDSENTRY)
                     CHECK(GetLastError() == 0xdeadbeef);
                 else
                     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);

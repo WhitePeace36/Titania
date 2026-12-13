@@ -669,7 +669,7 @@ static int caps(gdi_dc *dc, int idx)
     case 8: return w; case 10: return h;                   /* HORZRES/VERTRES */
     case 12: return bpp;                                   /* BITSPIXEL */
     case 14: return 1;                                     /* PLANES */
-    case 16: return -1; case 18: return 5; case 20: return 7; case 22: return 1;   /* NUMBRUSHES, NUMPENS, NUMMARKERS, NUMFONTS */
+    case 16: return -1; case 18: return -1; case 20: return 0; case 22: return 0;   /* NUMBRUSHES, NUMPENS, NUMMARKERS, NUMFONTS */
     case 24: return bpp == 8 ? 20 : -1;                    /* NUMCOLORS: the static colours of a palette device */
     case 28: return 0x1FF; case 30: return 0xFE; case 32: return 0xFF; case 34: return 0xFF; case 36: return 0x7;   /* CURVE/LINE/POLYGONAL/TEXT/CLIPCAPS */
     case 38: return bpp == 8 ? 0x7F99 : 0x7E99;            /* RASTERCAPS (+ RC_PALETTE at 8 bpp): BITBLT, BITMAP64, GDI20, DI_BITMAP, DIBTODEV, BIGFONT, STRETCHBLT, FLOODFILL, STRETCHDIB */
@@ -679,8 +679,8 @@ static int caps(gdi_dc *dc, int idx)
     case 116: return (m->refresh_mhz + 500) / 1000;        /* VREFRESH */
     case 117: return m->native_h; case 118: return m->native_w;   /* DESKTOPVERTRES/HORZRES */
     case 119: return 1;                                    /* BLTALIGNMENT */
-    case 120: return 0x3;                                  /* SHADEBLENDCAPS: SB_CONST_ALPHA | SB_PIXEL_ALPHA */
-    case 121: return 0x13;                                 /* COLORMGMTCAPS */
+    case 120: return 0;                                    /* SHADEBLENDCAPS (Win11 screen DC) */
+    case 121: return 0;                                    /* COLORMGMTCAPS (Win11 screen DC) */
     }
     return 0;
 }

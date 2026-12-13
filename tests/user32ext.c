@@ -484,15 +484,17 @@ static void test_gui_resources(void)
     HANDLE self = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
     CHECK(self && GetGuiResources(self, GR_GDIOBJECTS) == g0);
     if (self) CloseHandle(self);
-    DWORD bad_flags[] = { 3, 5, 8, 0x10000, 0xFFFFFFFF };
-    for (int i = 0; i < 5; i++) {
+    SetLastError(0);
+    CHECK(GetGuiResources(me, 3) == 0 && GetLastError() == 0);   /* Win11 26100 accepts flag 3 -> 0, gle=0 */
+    DWORD bad_flags[] = { 5, 8, 0x10000, 0xFFFFFFFF };
+    for (int i = 0; i < 4; i++) {
         SetLastError(0);
         CHECK(GetGuiResources(me, bad_flags[i]) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     }
     SetLastError(0);
-    CHECK(GetGuiResources(NULL, GR_GDIOBJECTS) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(GetGuiResources(NULL, GR_GDIOBJECTS) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
-    CHECK(GetGuiResources(ev, GR_USEROBJECTS) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(GetGuiResources(ev, GR_USEROBJECTS) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CloseHandle(ev);
 }
 

@@ -824,6 +824,8 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = tru
     case GWL_STYLE: return (LONG)w->style;
     case GWL_EXSTYLE: return (LONG)w->exstyle;
     case GWLP_USERDATA: return w->userdata;
+    case -2: return (LONG_PTR)(w->cls && w->cls->atom ? w->cls->atom : 1);   /* internal Win11 win32k window header slots */
+    case -1: return (LONG_PTR)(w->style | 1u);
     default:
         if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
         if (is_dlgproc_idx(w, idx, size)) {

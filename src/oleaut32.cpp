@@ -582,8 +582,8 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     case VT_EMPTY:
         if (r.vt == VT_EMPTY && s.vt == VT_ERROR) hr = DISP_E_TYPEMISMATCH;
         break;
-    case VT_NULL: {   /* numbers, VT_EMPTY, and VT_UNKNOWN can become Null; other types cannot */
-        static const VARTYPE ok_null[] = { VT_EMPTY, VT_UNKNOWN, VT_I2, VT_I4, VT_R4, VT_R8, VT_CY, VT_DATE, VT_BOOL, VT_DECIMAL, VT_I1, VT_UI1, VT_UI2, VT_UI4, VT_I8, VT_UI8, VT_INT, VT_UINT };
+    case VT_NULL: {   /* numbers, strings, VT_EMPTY, and VT_UNKNOWN can become Null on Win11 */
+        static const VARTYPE ok_null[] = { VT_EMPTY, VT_UNKNOWN, VT_BSTR, VT_I2, VT_I4, VT_R4, VT_R8, VT_CY, VT_DATE, VT_BOOL, VT_DECIMAL, VT_I1, VT_UI1, VT_UI2, VT_UI4, VT_I8, VT_UI8, VT_INT, VT_UINT };
         hr = DISP_E_TYPEMISMATCH;
         for (VARTYPE t : ok_null) if (s.vt == t) hr = S_OK;
         break;

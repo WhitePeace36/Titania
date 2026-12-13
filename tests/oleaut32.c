@@ -439,7 +439,7 @@ static void test_wave826(void)
     CHECK(VariantChangeType(&d, &s, 0, VT_NULL) == S_OK && d.vt == VT_NULL);
     s.vt = VT_BSTR; s.bstrVal = SysAllocString(L"5");
     VariantInit(&d);
-    CHECK(VariantChangeType(&d, &s, 0, VT_NULL) == DISP_E_TYPEMISMATCH && d.vt == VT_EMPTY);
+    CHECK(VariantChangeType(&d, &s, 0, VT_NULL) == S_OK && d.vt == VT_NULL);
     VariantClear(&s);
     /* no string is a type mismatch, no output pointer an invalid argument */
     signed char c = 7; DATE dt = 1;

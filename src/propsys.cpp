@@ -2536,11 +2536,13 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
         return tt_InitPropVariantFromCLSID(&g, dst);
     }
     if (vt == VT_BOOL) {
-        typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, BOOL *);
-        static const fn_t to_bool = lookup_api<fn_t>("propsys", "PropVariantToBoolean");
         BOOL b = FALSE;
-        HRESULT hr = to_bool(ppropvarSrc, &b);
-        if (hr < 0) return hr;
+        if (src.vt != VT_EMPTY && src.vt != VT_NULL) {
+            typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, BOOL *);
+            static const fn_t to_bool = lookup_api<fn_t>("propsys", "PropVariantToBoolean");
+            HRESULT hr = to_bool(ppropvarSrc, &b);
+            if (hr < 0) return hr;
+        }
         PV d = {}; d.vt = VT_BOOL; d.boolVal = b ? -1 : 0;
         write_pv(dst, d);
         return S_OK;
@@ -2632,11 +2634,13 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
         return S_OK;
     }
     if (vt == VT_R4 || vt == VT_R8) {
-        typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, double *);
-        static const fn_t tod = lookup_api<fn_t>("propsys", "PropVariantToDouble");
         double v = 0.0;
-        HRESULT hr = tod(ppropvarSrc, &v);
-        if (hr < 0) return hr;
+        if (src.vt != VT_EMPTY && src.vt != VT_NULL) {
+            typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, double *);
+            static const fn_t tod = lookup_api<fn_t>("propsys", "PropVariantToDouble");
+            HRESULT hr = tod(ppropvarSrc, &v);
+            if (hr < 0) return hr;
+        }
         PV d = {}; d.vt = vt;
         if (vt == VT_R4) d.fltVal = (float)v; else d.dblVal = v;
         write_pv(dst, d);

@@ -370,6 +370,12 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
         { { 0x82A5EA35, 0xD9CD, 0x47C5, { 0x96, 0x29, 0xE1, 0x5D, 0x2F, 0x71, 0x4E, 0x6E } }, 0x18, NULL, NULL, false, false },   /* CommonStartup */
         { { 0xC4AA340D, 0xF20F, 0x4863, { 0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25 } }, 0x19, NULL, NULL, false, false },   /* PublicDesktop */
         { { 0xED4824AF, 0xDCE4, 0x45A8, { 0x81, 0xE2, 0xFC, 0x79, 0x65, 0x08, 0x36, 0x34 } }, 0x2E, NULL, NULL, false, false },   /* PublicDocuments */
+        { { 0x3D644C9B, 0x1FB8, 0x4F30, { 0x9B, 0x45, 0xF6, 0x70, 0x23, 0x5F, 0x79, 0xC0 } }, -1, "C:\\users\\Public\\Downloads", NULL, false, false },   /* PublicDownloads */
+        { { 0x3214FAB5, 0x9757, 0x4298, { 0xBB, 0x61, 0x92, 0xA9, 0xDE, 0xAA, 0x44, 0xFF } }, 0x35, NULL, NULL, false, false },   /* PublicMusic */
+        { { 0xB6EBFB86, 0x6907, 0x413C, { 0x9A, 0xF7, 0x4F, 0xC2, 0xAB, 0xF0, 0x7C, 0xC5 } }, 0x36, NULL, NULL, false, false },   /* PublicPictures */
+        { { 0x2400183A, 0x6185, 0x49FB, { 0xA2, 0xD8, 0x4A, 0x39, 0x2A, 0x60, 0x2B, 0xA3 } }, 0x37, NULL, NULL, false, false },   /* PublicVideos */
+        { { 0x9E52AB10, 0xF80D, 0x49DF, { 0xAC, 0xB8, 0x43, 0x30, 0xF5, 0x68, 0x78, 0x55 } }, 0x3B, NULL, NULL, false, false },   /* CDBurning */
+        { { 0x8AD10C31, 0x2ADB, 0x4296, { 0xA8, 0xF7, 0xE4, 0x70, 0x12, 0x32, 0xC9, 0x72 } }, 0x38, NULL, NULL, false, false },   /* ResourceDir */
         { { 0xDFDF76A2, 0xC82A, 0x4D63, { 0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85 } }, -1, "C:\\users\\Public", NULL, false, false },   /* Public */
         { { 0x0762D272, 0xC50A, 0x4BB0, { 0xA3, 0x82, 0x69, 0x7D, 0xCD, 0x72, 0x9B, 0x80 } }, -1, "C:\\users", NULL, false, false },           /* UserProfiles */
         { { 0xA63293E8, 0x664E, 0x48DB, { 0xA0, 0x79, 0xDF, 0x75, 0x9E, 0x05, 0x09, 0xF7 } }, 0x15, NULL, NULL, false, false },   /* Templates */
@@ -1584,26 +1590,43 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
         if (!h && !a && !n) tt_set_last_error(0);
         return E_INVALIDARG;
     }
-    if (!a || (a > 39 && a != 1029)) return E_INVALIDARG;
-    if (a != 9 && ((a == 5 && n < 16) || (a != 5 && n < 4))) return E_INVALIDARG;
+    /* Win11 10.0.26100 DwmGetWindowAttribute attribute/size/handle validation order:
+     * - gettable 4-byte attrs (cb >= 4; attr 37 requires exact cb == 4): 1, 14, 15, 16, 19, 20, 33, 37, 38
+     * - gettable 16-byte RECT attrs (cb < 16 -> E_NOT_SUFFICIENT_BUFFER before HWND check): 5, 9
+     * - set-only / non-gettable attrs that validate HWND first (4-byte: 2,3,4,6,7,10,11,12,13,39; 16-byte: 40)
+     * - all other attrs -> E_INVALIDARG before HWND check */
+    bool get4 = (a == 1 || a == 14 || a == 15 || a == 16 || a == 19 || a == 20 || a == 33 || a == 37 || a == 38);
+    bool get16 = (a == 5 || a == 9);
+    bool setonly4 = (a == 2 || a == 3 || a == 4 || a == 6 || a == 7 || a == 10 || a == 11 || a == 12 || a == 13 || a == 39);
+    bool setonly16 = (a == 40);
+    if (!get4 && !get16 && !setonly4 && !setonly16) return E_INVALIDARG;
+    if (a == 37) {
+        if (n != 4) return E_INVALIDARG;
+    } else if (get16 || setonly16) {
+        if (n == 0) return E_INVALIDARG;
+        if (n < 16) return (LONG)0x8007007Au;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+    } else if (n < 4) {
+        return E_INVALIDARG;
+    }
     tt_window *w = tt_window_get(h);
     tt_xwin_info xi = {};
     bool xw = !w && !dwm_is_desktop(h) && tt_xwin_query(h, &xi);
     if (!w && !dwm_is_desktop(h) && !xw) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
+    if (setonly4 || setonly16) return E_INVALIDARG;
     if (n && !tt_mem_writable(v, n)) { tt_set_last_error(ERROR_NOACCESS); return (LONG)0x800703e6; }
     if (a == 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */) {
         if ((!w && !xw) || (w && (w->style & 0x40000000u /* WS_CHILD */)) || (xw && (xi.style & 0x40000000u))) return (LONG)0x80070006;   /* E_HANDLE */
-        if (n < 16) return (LONG)0x8007007A;   /* E_NOT_SUFFICIENT_BUFFER */
         if (w) memcpy(v, &w->rect, 16);
         else memcpy(v, &xi.window, 16);
         return S_OK;
     }
     if (a == 5 /* DWMWA_CAPTION_BUTTON_BOUNDS */) {
-        memset(v, 0, n);
+        memset(v, 0, 16);
         return S_OK;
     }
-    memset(v, 0, n);
-    if (a == 14 /* DWMWA_CLOAKED */ && w && w->dwm_cloaked) { DWORD app = 1; memcpy(v, &app, 4); }   /* DWM_CLOAKED_APP */
+    memset(v, 0, 4);
+    if (a == 1 /* DWMWA_NCRENDERING_ENABLED */) { BOOL en = TRUE; memcpy(v, &en, 4); }
+    else if (a == 14 /* DWMWA_CLOAKED */ && w && w->dwm_cloaked) { DWORD app = 1; memcpy(v, &app, 4); }   /* DWM_CLOAKED_APP */
     return S_OK;
 }
 /* Audit 5.5 (was S_OK for anything): an invalid window is E_HANDLE; an attribute that cannot be set (the get-only
@@ -1900,8 +1923,18 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
     }
-    if (plain && c == 0x2D1400) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* IOCTL_STORAGE_QUERY_PROPERTY: a volume's, not a file's */
-    if (f->type == TT_OBJ_FILE) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
+    if (plain && c == 0x90028 /* FSCTL_IS_VOLUME_MOUNTED */) {
+        tt_set_last_error(0);
+        return done(0);
+    }
+    if (plain && c == 0x90064 /* FSCTL_GET_NTFS_VOLUME_DATA */) {
+        if (!o || on < 96 /* sizeof(NTFS_VOLUME_DATA_BUFFER) */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    }
+    if (plain && c == 0x900F4 /* FSCTL_QUERY_USN_JOURNAL */) {
+        if (!o || on < 56 /* sizeof(USN_JOURNAL_DATA_V0) */) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    }
+    if (f->type == TT_OBJ_FILE && !f->u.file.pipe) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
+        if (c == 0x900A8 /* FSCTL_GET_REPARSE_POINT */ && in != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(f.get(), c, i, in, o, on, &st, &n)) {
@@ -1911,6 +1944,19 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             tt_set_last_error(((map_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st));
             return FALSE;
         }
+    }
+    if (f->type == TT_OBJ_FILE && f->u.file.pipe && (c >> 16) != 9 /* FILE_DEVICE_FILE_SYSTEM */) {
+        tt_set_last_error(ERROR_INVALID_FUNCTION);
+        return FALSE;
+    }
+    if (plain && (c >> 16) != 9 /* FILE_DEVICE_FILE_SYSTEM */) {
+        DWORD req_acc = (c >> 14) & 3u;
+        if (f->u.file.access && (((req_acc & 1u) && !(f->u.file.access & 1u)) || ((req_acc & 2u) && !(f->u.file.access & 2u)))) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     TT_TRACE("DeviceIoControl(%p, %#x, in %u, out %u): not supported\n", h, c, in, on);
     tt_set_last_error(ERROR_NOT_SUPPORTED);

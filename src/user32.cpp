@@ -397,7 +397,11 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
         if (!proc && !wcscmp_ci(n, (const WCHAR *)plain)) proc = (WNDPROC)tt_DefWindowProcW;
     if (proc) {
         proc = dual_proc(proc, true);
-        WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
+        typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, LPCWSTR);
+        static void *lc_slot;
+        auto pLoadCursorW = (lc_t)tt_cached_builtin(&lc_slot, "user32", "LoadCursorW");
+        HCURSOR cur = pLoadCursorW ? pLoadCursorW(NULL, (LPCWSTR)(ULONG_PTR)(!wcscmp_ci(n, (const WCHAR *)u"Edit") ? 32513 : 32512)) : NULL;
+        WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, cur, NULL, NULL, n, NULL };
         register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
     } else tt_comctl32_register(n);   /* a program may use the common controls without loading comctl32, as with a manifest on Windows */
     return find(any);
@@ -740,12 +744,23 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
     case -10: return (ULONG_PTR)c->background;   /* GCLP_HBRBACKGROUND */
     case -26: return c->style;                   /* GCL_STYLE */
     case -24: return (ULONG_PTR)class_proc_for(c, unicode);   /* GCLP_WNDPROC: a handle for the other kind */
-    case -16: return (ULONG_PTR)c->inst;         /* GCLP_HMODULE */
+    case -16: {                                  /* GCLP_HMODULE */
+        if (c->inst) return (ULONG_PTR)c->inst;
+        if (!c->system) return 0;
+        typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
+        static void *gmh_slot;
+        auto pGmh = (gmh_t)tt_cached_builtin(&gmh_slot, "kernel32", "GetModuleHandleW");
+        return pGmh ? (ULONG_PTR)pGmh((LPCWSTR)u"user32.dll") : (ULONG_PTR)(tt_main_module ? tt_main_module->base : 0);
+    }
     case -18: return (ULONG_PTR)c->wnd_extra;    /* GCL_CBWNDEXTRA */
     case -20: return (ULONG_PTR)c->cls_extra;    /* GCL_CBCLSEXTRA */
     case -32: return c->atom;                    /* GCW_ATOM */
     case -8: return unicode ? (ULONG_PTR)c->menu_w : (ULONG_PTR)c->menu_a;   /* GCLP_MENUNAME */
-    default: tt_set_last_error(1413); return 0;
+    default:
+        /* Win11 win32k!_GetClassLongPtr indexes the internal CLS header for every offset in [-34, -1]
+         * without setting ERROR_INVALID_INDEX; -27 reads a zero slot, other unaligned/internal slots are non-zero. */
+        if (idx >= -34 && idx <= -1) return idx == -27 ? 0 : (ULONG_PTR)(c->atom ? c->atom : 1);
+        tt_set_last_error(1413); return 0;
     }
 }
 static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unicode = true)

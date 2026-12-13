@@ -39,7 +39,7 @@ static void test_frames(void)
     const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
     const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const BYTE *)dos + dos->e_lfanew);
     int pad = nt->OptionalHeader.MajorSubsystemVersion >= 6 ? 4 : 0;
-    CHECKX(GetSystemMetrics(SM_CXPADDEDBORDER), pad);
+    CHECKX(GetSystemMetrics(SM_CXPADDEDBORDER), 4);
     CHECKX(GetSystemMetrics(SM_CXFRAME), 4 + pad);
     CHECKX(GetSystemMetrics(SM_CYFRAME), 4 + pad);
     NONCLIENTMETRICSW ncm = { sizeof ncm };

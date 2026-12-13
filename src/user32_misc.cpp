@@ -496,8 +496,9 @@ static WINAPI BOOL tt_IsImmersiveProcess(HANDLE p)
 extern DWORD gdi_object_count(bool peak);
 static WINAPI DWORD tt_GetGuiResources(HANDLE p, DWORD flags)
 {
-    if (flags != 0 && flags != 1 && flags != 2 && flags != 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (p != (HANDLE)(LONG_PTR)-2 /* GR_GLOBAL */ && !process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (flags > 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (p != (HANDLE)(LONG_PTR)-2 /* GR_GLOBAL */ && !process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (flags == 3) return 0;   /* Win11 accepts flag 3 on a valid handle and returns 0 with LastError unchanged */
     if (p != (HANDLE)(LONG_PTR)-1 && p != (HANDLE)(LONG_PTR)-2) {
         typedef DWORD (WINAPI *pid_fn)(HANDLE);
         static void *slot;

@@ -780,6 +780,7 @@ void node_info(const Node &n, Info &i)
     i.mfg = "(Standard system devices)";
     if (n.kind == K_ROOT) { i.desc = "Root"; i.cls = GUID_SYSTEM; i.cls_name = "System"; return; }
     if (n.kind == K_CUSTOM) {
+        i.mfg.clear();
         i.desc = n.custom_desc;
         i.cls = n.custom_cls;
         for (auto &c : classes) if (guid_eq(c.guid, n.custom_cls)) { i.cls_name = c.name; break; }
@@ -1164,7 +1165,7 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         case 10: prop_val(p, DEVPROP_TYPE_GUID, i.cls); return true;
         case 11: if (n.kind == K_CUSTOM) return false; prop_wstr(p, guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni))); return true;
         case 12: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
-        case 13: prop_wstr(p, i.mfg); return true;
+        case 13: if (i.mfg.empty()) return false; prop_wstr(p, i.mfg); return true;
         case 14: if (n.kind != K_MONITOR || !n.mon || !n.mon->name[0]) return false; prop_wstr(p, n.mon->name); return true;   /* FriendlyName: the EDID name */
         case 16: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_wstr(p, fmt("\\Device\\%08x", ni + 1)); return true;
         case 17: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
@@ -1458,6 +1459,11 @@ DWORD dev_reg_prop_get(int ni, DWORD spdrp, DWORD *type, BYTE *buf, DWORD cap, D
     std::vector<uint8_t> data;
     bool have = false;
     Node n = node_copy(ni);
+    if (n.kind == K_CUSTOM && !n.registered &&
+        (spdrp == 0x0E || spdrp == 0x13 || spdrp == 0x14 || spdrp == 0x15 ||
+         spdrp == 0x1E || spdrp == 0x1F || spdrp == 0x20 || spdrp == 0x22)) {
+        return ERROR_NO_SUCH_DEVINST;
+    }
     if (sp.name) have = reg_read_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(n), sp.name, &rtype, data);
     if (!have) {
         if (!sp.devprop_pid) return ERROR_INVALID_DATA;
@@ -1650,16 +1656,17 @@ DWORD class_reg_prop_get(const GUID &cls, DWORD spcrp, DWORD *type, BYTE *buf, D
     const RegPropSpec *sp = class_reg_spec(spcrp);
     if (!sp) return ERROR_INVALID_REG_PROPERTY;
     if (!buf && cap) return ERROR_INVALID_USER_BUFFER;
-    if (!class_exists(cls, false)) return ERROR_INVALID_CLASS;
+    if (!class_exists(cls, false)) return ERROR_KEY_DOES_NOT_EXIST;
     DWORD rtype = 0;
     std::vector<uint8_t> data;
     if (!reg_read_val(HKEY_LOCAL_MACHINE_, class_reg_key_path(cls, false), sp->name, &rtype, data)) {
         bool is_disp = guid_eq(cls, GUID_DISPLAYCLASS);
         bool is_hid = guid_eq(cls, GUID_HIDCLASS);
-        if ((is_disp || is_hid) && spcrp == 0x18 /* SPCRP_SECURITY_SDS */) {
+        bool is_sys = guid_eq(cls, GUID_SYSTEM);
+        if ((is_disp || is_hid || is_sys) && spcrp == 0x18 /* SPCRP_SECURITY_SDS */) {
             Prop ps; prop_wstr(ps, "D:P(A;;GA;;;SY)");
             rtype = 1; data = std::move(ps.d);
-        } else if ((is_disp || is_hid) && spcrp == 0x17 /* SPCRP_SECURITY */) {
+        } else if ((is_disp || is_hid || is_sys) && spcrp == 0x17 /* SPCRP_SECURITY */) {
             /* 0x30-byte self-relative SECURITY_DESCRIPTOR for D:P(A;;GA;;;SY) */
             static const uint8_t sd_sys[0x30] = {
                 0x01,0x00,0x04,0x90, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
@@ -3176,6 +3183,7 @@ static BOOL get_class_reg_prop(const GUID *cls, DWORD prop, DWORD *type, BYTE *b
     GUID c = load_guid(cls);
     DWORD err = class_reg_prop_get(c, prop, type, buf, size, req, wide);
     if (err) { tt_set_last_error(err); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
 }
 static BOOL set_class_reg_prop(const GUID *cls, DWORD prop, const BYTE *buf, DWORD size, const std::string &machine, bool wide)
@@ -5559,7 +5567,8 @@ static CONFIGRET map_win32_to_cr(DWORD err)
     case ERROR_INVALID_DATA: return CR_NO_SUCH_VALUE;
     case ERROR_INSUFFICIENT_BUFFER: return CR_BUFFER_SMALL;
     case ERROR_ACCESS_DENIED: return CR_ACCESS_DENIED;
-    case ERROR_INVALID_CLASS: case 2 /* ERROR_FILE_NOT_FOUND */: return CR_NO_SUCH_REGISTRY_KEY;
+    case ERROR_INVALID_CLASS: case ERROR_KEY_DOES_NOT_EXIST: case 2 /* ERROR_FILE_NOT_FOUND */: return CR_NO_SUCH_REGISTRY_KEY;
+    case ERROR_NO_SUCH_DEVINST: return CR_NO_SUCH_DEVNODE;
     default: return CR_REGISTRY_ERROR;
     }
 }
@@ -5935,7 +5944,7 @@ static CONFIGRET devnode_registry_get(DWORD dn, ULONG prop, ULONG *type, void *b
     if (err == 0 || err == ERROR_INSUFFICIENT_BUFFER) {
         if (type) *type = rt;
         *len = req;
-    } else if (err == ERROR_INVALID_DATA || err == ERROR_INVALID_CLASS) {
+    } else if (err == ERROR_INVALID_DATA || err == ERROR_INVALID_CLASS || err == ERROR_KEY_DOES_NOT_EXIST || err == ERROR_NO_SUCH_DEVINST) {
         *len = 0;
     }
     return map_win32_to_cr(err);
@@ -6299,7 +6308,7 @@ static CONFIGRET cm_class_reg_get(const GUID *cls, ULONG prop, ULONG *type, void
     if (err == 0 || err == ERROR_INSUFFICIENT_BUFFER) {
         if (type) *type = rt;
         *len = req;
-    } else if (err == ERROR_INVALID_DATA || err == ERROR_INVALID_CLASS) {
+    } else if (err == ERROR_INVALID_DATA || err == ERROR_INVALID_CLASS || err == ERROR_KEY_DOES_NOT_EXIST || err == ERROR_NO_SUCH_DEVINST) {
         *len = 0;
     }
     return map_win32_to_cr(err);

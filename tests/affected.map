@@ -1698,3 +1698,15 @@ src/crypt32.cpp           ^(crypt32|authenticode|wintrust_cryptnet|wave_936)\b
 src/crypt_cmsg_param.cpp  ^(crypt32|authenticode|wave_936)\b
 src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_936)\b
 src/wmi.cpp               ^(wmi|fingerprint|dotted_dll_wmi_515|compat|wave_936)\b
+
+# Wave 938: Win11 26100 sweep parity (DWM/User32/GDI/SetupAPI/CfgMgr32/Shell/Variant/PropVariant/IOCTL)
+tests/wave_938.c          ^wave_938\b
+src/misc.cpp              ^(dwm|shell_ui_611|wave_928|wave_938)\b
+src/user32.cpp            ^(user32ext|user32sizes|wave_832|wave_938)\b
+src/user32_display.cpp    ^(user32ext|user32sizes|wave_832|wave_938)\b
+src/user32_geom.cpp       ^(user32ext|wave_938)\b
+src/user32_misc.cpp       ^(user32ext|wave_938)\b
+src/gdi_dc.cpp            ^(gdi|wave_938)\b
+src/devenum.cpp           ^(setupapi|wave_922|wave_929|wave_938)\b
+src/oleaut32.cpp          ^(oleaut32|wave_929|wave_938)\b
+src/propsys.cpp           ^(propsys|wave_938)\b

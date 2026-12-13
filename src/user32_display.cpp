@@ -1197,18 +1197,25 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 19: return 1;                                 /* SM_MOUSEPRESENT */
     case 23: return __atomic_load_n(&::tt_mouse_buttons_swapped, __ATOMIC_RELAXED); /* SM_SWAPBUTTON */
     case 28: case 29: return 1;                        /* SM_CXMIN */
-    case 30: case 31: return 23;
+    case 30: tt_set_last_error(0); return 23;          /* SM_CXSIZE (Win11 clears LastError) */
+    case 31: return 23;
     case 32: case 33: return 4 + padded_border();      /* SM_CXFRAME: SM_CXBORDER + SM_CXDLGFRAME + the padding */
+    case 34: return 136;                               /* SM_CXMINTRACK */
+    case 35: return 39;                                /* SM_CYMINTRACK */
     case 36: case 37: return 4;                        /* double click */
     case 43: return 5;                                 /* SM_CMOUSEBUTTONS */
     case 38: case 39: return 75;                       /* SM_CXICONSPACING */
+    case 47: return 160;                               /* SM_CXMINSPACING */
+    case 48: return 28;                                /* SM_CYMINSPACING */
+    case 52: case 53: return 22;                       /* SM_CXSMSIZE, SM_CYSMSIZE */
     case 56: return 8;                                 /* SM_ARRANGE: ARW_HIDE */
     case 57: return 160;                               /* SM_CXMINIMIZED */
     case 58: return 28;
     case 63: return 3;                                 /* SM_NETWORK: present */
     case 68: case 69: return 4;                        /* SM_CXDRAG, SM_CYDRAG (bug: 0, every move was a drag) */
     case 83: case 84: return 1;                        /* SM_CXFOCUSBORDER */
-    case 91: return 1;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
+    case 85: return 1;                                 /* internal Win11 metric */
+    case 91: return 0;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
     case 49: case 50: return 16;                       /* SM_CXSMICON */
     case 59: case 60: return 32767;                    /* SM_CXMAXTRACK */
     case 61: return p.right - p.left;                  /* SM_CXMAXIMIZED */
@@ -1221,10 +1228,11 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 82: return 1;                                 /* SM_IMMENABLED */
     case 87: tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0;   /* SM_MEDIACENTER: Windows 10/11 look up the Media Center
                                                                      * registry value, which is gone; its error stays (oracle) */
-    case 92: return padded_border();                   /* SM_CXPADDEDBORDER */
+    case 92: return 4;                                 /* SM_CXPADDEDBORDER (Win11 always reports 4) */
+    case 93: return 1;                                 /* internal Win11 metric */
     case 0x1000: return 0;                             /* SM_REMOTESESSION */
     default:
-        if (i < 0 || (i > 97 && i < 0x2000) || i > 0x2007) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        if (i < 0 || (i >= 97 && i < 0x2000) || i > 0x2007) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
 }
@@ -1286,12 +1294,14 @@ static bool spi_check_size(UINT a, UINT ui, void *p, bool ansi, UINT *size)
     *size = 0;
     for (const spi_size &e : spi_sizes) {
         if (a != e.get && a != e.set) continue;
-        /* Windows 10.0.26100 leaves LastError unchanged on NULL / bad cbSize for these 4 struct GETs */
-        bool no_gle = (a == 0x29 || a == 0x2B || a == 0x2D || a == 0x42);
-        if (!p) { if (!no_gle) tt_set_last_error(ERROR_NOACCESS_); return false; }
+        /* Win11 10.0.26100 leaves LastError unchanged on bad cbSize for struct GETs (and on NULL for the non-faulting ones).
+         * Keep NULL returning FALSE + ERROR_NOACCESS for the 6 accessibility GETs where Win11 faults (EXC->OK safer). */
+        bool no_gle_null = (a == 0x29 || a == 0x2B || a == 0x2D || a == 0x42 || a == 0x48);
+        bool no_gle_size = no_gle_null || (a == 0x32 || a == 0x34 || a == 0x36 || a == 0x3A || a == 0x3C || a == 0x40);
+        if (!p) { if (!no_gle_null) tt_set_last_error(ERROR_NOACCESS_); return false; }
         if (!tt_mem_readable(p, sizeof(UINT))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         UINT sz = *(const UINT *)p, want = ansi ? e.a : e.w, old = ansi ? e.a_old : e.w_old;
-        if ((sz != want && (!old || sz != old)) || (e.get == 0x74 && ui != sz)) { if (!no_gle) tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        if ((sz != want && (!old || sz != old)) || (e.get == 0x74 && ui != sz)) { if (!no_gle_size) tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         if (a == e.get ? !tt_mem_writable(p, sz) : !tt_mem_readable(p, sz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         *size = sz;
         return true;
@@ -1402,18 +1412,25 @@ static void fill_iconmetrics_w(BYTE *o)   /* { cbSize, iHorzSpacing, iVertSpacin
 }
 static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
 {
-    if (a == 0) { tt_set_last_error(1439 /* ERROR_INVALID_SPI_VALUE */); return FALSE; }
+    if (a == 0) {
+        tt_set_last_error(sizeof(void *) == 4 ? 120 /* ERROR_CALL_NOT_IMPLEMENTED */ : 1439 /* ERROR_INVALID_SPI_VALUE */);
+        return FALSE;
+    }
     UINT sz;
     if (!spi_check_size(a, b, p, ansi, &sz)) return FALSE;
     auto maybe_broadcast = [&]() {
         if (f & 2 /* SPIF_SENDCHANGE */) spi_broadcast_change(a);
     };
-    auto spi_get_u32 = [&](auto &slot, bool require_p) -> BOOL {
+    auto spi_get_u32 = [&](auto &slot, bool) -> BOOL {
         using T = std::remove_reference_t<decltype(slot)>;
-        if (!p) { if (require_p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
-        if (!tt_mem_writable(p, sizeof(T))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!p || !tt_mem_writable(p, sizeof(T))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         pthread_mutex_lock(&access_lock); T v = slot; pthread_mutex_unlock(&access_lock);
         *(T *)p = v;
+        return TRUE;
+    };
+    auto spi_get_const = [&](DWORD v) -> BOOL {
+        if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        *(DWORD *)p = v;
         return TRUE;
     };
     switch (a) {
@@ -1425,7 +1442,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         maybe_broadcast();
         return TRUE;
     case 0x03: /* SPI_GETMOUSE */
-        if (!p || !tt_mem_writable(p, sizeof(spi_mouse))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!p || !tt_mem_writable(p, sizeof(spi_mouse))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         {
             int mv[3];
             pthread_mutex_lock(&access_lock); memcpy(mv, spi_mouse, sizeof mv); pthread_mutex_unlock(&access_lock);
@@ -1446,6 +1463,30 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         }
         maybe_broadcast();
         return TRUE;
+    case 0x05: /* SPI_GETBORDER */ return spi_get_const(1);
+    case 0x0E: /* SPI_GETSCREENSAVETIMEOUT */ return spi_get_const(0);
+    case 0x10: /* SPI_GETSCREENSAVEACTIVE */ return spi_get_const(FALSE);
+    case 0x12: /* SPI_GETGRIDGRANULARITY: writes 0 and fails with ERROR_INVALID_SPI_VALUE on Win11 */
+        if (!p || !tt_mem_writable(p, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        *(DWORD *)p = 0;
+        tt_set_last_error(1439 /* ERROR_INVALID_SPI_VALUE */);
+        return FALSE;
+    case 0x19: /* SPI_GETICONTITLEWRAP */ return spi_get_const(TRUE);
+    case 0x23: /* SPI_GETFASTTASKSWITCH */ return spi_get_const(TRUE);
+    case 0x38: /* SPI_GETSHOWSOUNDS */ return spi_get_const(FALSE);
+    case 0x44: /* SPI_GETKEYBOARDPREF */ return spi_get_const(FALSE);
+    case 0x46: /* SPI_GETSCREENREADER */ return spi_get_const(FALSE);
+    case 0x59: /* SPI_GETDEFAULTINPUTLANG */
+        if (!p || !tt_mem_writable(p, sizeof(void *))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        *(uintptr_t *)p = 0x04090409u;
+        return TRUE;
+    case 0x5E: /* SPI_GETMOUSETRAILS */ return spi_get_const(0);
+    case 0x5F: /* SPI_GETSNAPTODEFBUTTON */ return spi_get_const(FALSE);
+    case 0x70: /* SPI_GETMOUSESPEED */ return spi_get_const(10);
+    case 0x72: /* SPI_GETSCREENSAVERRUNNING */ return spi_get_const(FALSE);
+    case 0x78: /* SPI_GETHUNGAPPTIMEOUT (not thunked in WoW64 on Win11) */
+        if (sizeof(void *) == 4) { tt_set_last_error(120 /* ERROR_CALL_NOT_IMPLEMENTED */); return FALSE; }
+        return spi_get_const(5000);
     case 0x30: /* SPI_GETWORKAREA */
         if (!p || !tt_mem_writable(p, sizeof(RECT))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         *(RECT *)p = monitor_rect(0);
@@ -1579,7 +1620,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;
     default:
         if (!((a >= 0x0001u && a <= 0x00FFu) || (a >= 0x1000u && a <= 0x1055u) || (a >= 0x2000u && a <= 0x203Fu))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            tt_set_last_error(sizeof(void *) == 4 ? 120 /* ERROR_CALL_NOT_IMPLEMENTED */ : ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         /* Other SPI_SET* actions still broadcast WM_SETTINGCHANGE when SPIF_SENDCHANGE is requested */
