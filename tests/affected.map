@@ -1447,7 +1447,7 @@ src/wininet.cpp           ^(wininet|wave_884|wave_889|wave_907)\b
 src/winhttp.cpp           ^(winhttp|winhttpws|wave_907)\b
 src/http.cpp              ^(wininet|winhttp|winhttpws|urlmon|wave_907)\b
 tests/wave_906.c          ^wave_906\b
-src/sync.cpp              ^(sync|fiber|threads|wave_906)\b
+src/sync.cpp              ^(sync|fiber|threads|wave_906|wave_913)\b
 src/formatmsg.cpp         ^(formatmsg|wave_906)\b
 src/file.cpp              ^(files|process|wave_906)\b
 src/file_map.cpp          ^(files|vm|wave_906)\b
@@ -1474,3 +1474,12 @@ src/quartz.cpp            ^(dshow|dshow_conf_600|wave_855|wave_908)\b
 tests/wave_909.c          ^wave_909\b
 src/dinput.cpp            ^(dinput|wave_909)\b
 src/ddraw.cpp             ^(ddraw|DirectDraw|d7vk|wave_909)\b
+tests/wave_913.c          ^wave_913\b
+src/rtl.cpp               ^(rtl|wave_913)\b
+src/iocp.cpp              ^(iocp|Directory change|wave_913)\b
+src/dirwatch.cpp          ^(Directory change|wave_913)\b
+src/misc.cpp              ^(comrt|oledrag|wave_913)\b
+src/oledrag.cpp           ^(oledrag|wave_913)\b
+src/usrmarshal.cpp        ^(marshal|p1_stub_zero_ndrmarshal_493|wave_913)\b
+src/marshal.cpp           ^(marshal|wave_913)\b
+src/p2_web_mshtml_classes.cpp ^(p2_2_web_mshtml_487|urlmon|wave_913)\b

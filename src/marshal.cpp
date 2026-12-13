@@ -349,7 +349,7 @@ HRESULT write_all(IStream_ *st, const void *p, ULONG n)
 }
 
 /* ---- the standard marshaller: interfaces in a process table ---- */
-struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; GUID iid; DWORD flags; long apt = -1; int in_use = 0; bool removed = false; void *orig_vtbl = nullptr; };
+struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; GUID iid; DWORD flags; long apt = -1; int in_use = 0; bool removed = false; void *orig_vtbl = nullptr; int marshals = 1; };
 struct Pinner { uint64_t cookie; pthread_t tid; };
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
@@ -555,14 +555,32 @@ public:
         if (strong) tt_extconn_acquire(id, iid);
         void *orig_vtbl = tt_mem_readable(itf, sizeof(void *)) ? *(void *const *)itf : nullptr;
         StdData d = { STD_MAGIC, (DWORD)getpid(), 0 };
+        bool reused = false;
         {
             tt::ScopedLock l(table_lock);
-            uint64_t raw_cookie = next_cookie++;
-            d.cookie = strong ? raw_cookie : (raw_cookie | (1ULL << 63));
-            /* a weak table entry does not keep the object alive */
-            table.push_back({ d.cookie, itf, id, iid, flags, apt, 0, false, orig_vtbl });
+            if (flags == MSHLFLAGS_NORMAL) {
+                for (auto &e : table) {
+                    if (!e.removed && e.identity == id && e.iid == iid && e.flags == MSHLFLAGS_NORMAL && e.apt == apt) {
+                        d.cookie = e.cookie;
+                        e.marshals++;
+                        reused = true;
+                        break;
+                    }
+                }
+            }
+            if (!reused) {
+                uint64_t raw_cookie = next_cookie++;
+                d.cookie = strong ? raw_cookie : (raw_cookie | (1ULL << 63));
+                /* a weak table entry does not keep the object alive */
+                table.push_back({ d.cookie, itf, id, iid, flags, apt, 0, false, orig_vtbl, 1 });
+            }
         }
-        if (!strong) itf->Release();
+        if (reused) {
+            if (strong) tt_extconn_release(id, iid);
+            itf->Release();
+        } else if (!strong) {
+            itf->Release();
+        }
         hr = write_all(st, &d, sizeof d);
         if (hr < 0) {
             tt::IUnknown *drop = nullptr;
@@ -570,6 +588,10 @@ public:
                 tt::ScopedLock l(table_lock);
                 for (size_t i = 0; i < table.size(); i++) {
                     if (table[i].cookie != d.cookie || table[i].removed) continue;
+                    if (table[i].flags == MSHLFLAGS_NORMAL && table[i].marshals > 1) {
+                        table[i].marshals--;
+                        break;
+                    }
                     table[i].removed = true;
                     if (table[i].in_use == 0) {
                         if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop = table[i].itf;
@@ -620,9 +642,22 @@ public:
                 entry_iid = table[i].iid;
                 src_apt = table[i].apt;
                 if (table[i].flags == MSHLFLAGS_NORMAL) {
-                    /* Transfer the normal entry's existing reference directly: no AddRef needed under lock. */
-                    release_ec = true;
-                    table.erase(table.begin() + (long)i);
+                    if (table[i].marshals > 1) {
+                        table[i].marshals--;
+                        table[i].in_use++;
+                        active_pinners.push_back({ d.cookie, self });
+                        pinned = true;
+                    } else if (table[i].in_use > 0) {
+                        table[i].marshals = 0;
+                        table[i].removed = true;
+                        table[i].in_use++;
+                        active_pinners.push_back({ d.cookie, self });
+                        pinned = true;
+                    } else {
+                        /* Transfer the normal entry's existing reference directly: no AddRef needed under lock. */
+                        release_ec = true;
+                        table.erase(table.begin() + (long)i);
+                    }
                 } else {
                     table[i].in_use++;
                     active_pinners.push_back({ d.cookie, self });
@@ -690,6 +725,11 @@ public:
             tt::ScopedLock l(table_lock);
             for (size_t i = 0; i < table.size(); i++) {
                 if (table[i].cookie != d.cookie || table[i].removed) continue;
+                if (table[i].flags == MSHLFLAGS_NORMAL && table[i].marshals > 1) {
+                    table[i].marshals--;
+                    hr = S_OK;
+                    goto found;
+                }
                 table[i].removed = true;
                 if (table[i].in_use == 0) {
                     if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) { release = table[i].itf; release_id = table[i].identity; release_iid = table[i].iid; }

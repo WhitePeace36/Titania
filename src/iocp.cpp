@@ -533,7 +533,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
     int r = port_remove(port_of(o.get()), &pk, 1, &n, ms, false);
     if (r != PR_OK) { *ov = NULL; tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT); return FALSE; }
     *bytes = (DWORD)pk.bytes; *key = pk.key; *ov = (OVERLAPPED_ *)pk.ov;
-    if (pk.status && pk.status != ST_PENDING) { tt_set_last_error(status_to_error(pk.status)); return FALSE; }
+    if ((int32_t)pk.status < 0) { tt_set_last_error(status_to_error(pk.status)); return FALSE; }
     return TRUE;
 }
 struct OVERLAPPED_ENTRY_ { ULONG_PTR lpCompletionKey; OVERLAPPED_ *lpOverlapped; ULONG_PTR Internal; DWORD dwNumberOfBytesTransferred; };
@@ -1229,7 +1229,7 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
     *n = (DWORD)ov->InternalHigh;
     DWORD st = (DWORD)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
     if (st == ST_PENDING) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return TRUE; }   /* the marked handle's timeout */
-    if (st) return ov_fail_status(st);
+    if ((int32_t)st < 0) return ov_fail_status(st);
     tt_set_last_error(0);
     return TRUE;
 }
@@ -1246,7 +1246,7 @@ static inline __attribute__((always_inline)) BOOL ov_result(HANDLE h, OVERLAPPED
     }
     *n = (DWORD)ov->InternalHigh;
     DWORD st = (DWORD)cur;
-    if (__builtin_expect(st != 0, 0)) return ov_fail_status(st);
+    if (__builtin_expect((int32_t)st < 0, 0)) return ov_fail_status(st);
     tt_set_last_error(0);
     return TRUE;
 }

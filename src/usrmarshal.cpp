@@ -1311,7 +1311,7 @@ extern "C" WINAPI ULONG tt_HBITMAP_UserSize(ULONG *flags, ULONG start, HANDLE *h
             else {
                 LONG n = api<getbits_t>("gdi32", "GetBitmapBits")(*h, 0, nullptr);
                 if (n < 0) err = RPC_X_BAD_STUB_DATA;
-                else size = add_len_checked(size, 8ull + BITMAP_HEADER + (uint64_t)(ULONG)n, &err);   /* max_count + BITMAP_HEADER + cbSize + bits */
+                else size = add_len_checked(size, 4ull + BITMAP_HEADER + (uint64_t)(ULONG)n, &err);   /* cbSize + BITMAP_HEADER + bits */
             }
         }
     }
@@ -1327,14 +1327,16 @@ extern "C" WINAPI unsigned char *tt_HBITMAP_UserMarshal(ULONG *flags, unsigned c
     WireWrite ww = make_wire_write(flags, buf);
     if (!ww.align(3)) { raise(ww.err); return buf; }
     bool inproc = ctx_of(flags) == MSHCTX_INPROC;
+    DWORD h32 = (DWORD)(ULONG_PTR)*h;
+    if (!inproc && *h && !h32) h32 = 1u;
     if (!ww.put<DWORD>(inproc ? WDT_INPROC_CALL : WDT_REMOTE_CALL) ||
-        !ww.put<DWORD>(inproc ? (DWORD)(LONG)(LONG_PTR)*h : ref_id(*h))) { raise(ww.err); return ww.p; }
+        !ww.put<DWORD>(h32)) { raise(ww.err); return ww.p; }
     if (inproc || !*h) return ww.p;
     BITMAP_ bm = {};
     if (api<getobj_t>("gdi32", "GetObjectW")(*h, sizeof bm, &bm) < (int)BITMAP_HEADER) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
     LONG n = api<getbits_t>("gdi32", "GetBitmapBits")(*h, 0, nullptr);
     if (n < 0) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
-    if (!ww.put<DWORD>((DWORD)n) || !ww.write(&bm, BITMAP_HEADER) || !ww.put<DWORD>((DWORD)n) || !ww.need((size_t)n)) {
+    if (!ww.put<DWORD>((DWORD)n) || !ww.write(&bm, BITMAP_HEADER) || !ww.need((size_t)n)) {
         raise(ww.err);
         return ww.p;
     }
@@ -1368,9 +1370,6 @@ static void hbitmap_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     BITMAP_ bm = {};
     memcpy(&bm, w.p, BITMAP_HEADER);
     w.p += BITMAP_HEADER;
-    DWORD cb_size = 0;
-    if (!w.get(cb_size)) return;
-    if (cb_size != n) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.end && n > MAX_UNMARSHAL_ALLOC) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.need(n)) return;
     uint64_t bpp = bm.bmBitsPixel ? (uint64_t)bm.bmBitsPixel : 1u;

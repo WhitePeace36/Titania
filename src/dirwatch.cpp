@@ -331,9 +331,7 @@ static void complete_unlocked(const dw_completion &c)
             tt_queue_apc(c.thread->u.thread.t, apc_tramp, (ULONG_PTR)a);
         }
     } else if (c.ov) {
-        /* STATUS_NOTIFY_ENUM_DIR is an NT_SUCCESS status: GetOverlappedResult returns TRUE with 0 bytes transferred. */
-        DWORD ov_st = (c.status == ST_NOTIFY_ENUM_DIR_) ? 0u : (DWORD)c.status;
-        tt_overlapped_complete(c.owner, c.ov, ov_st, c.bytes, false);
+        tt_overlapped_complete(c.owner, c.ov, (DWORD)c.status, c.bytes, false);
     }
     if (c.thread) tt_object_release(c.thread);
     if (c.owner_ref && c.owner) tt_object_release(c.owner);

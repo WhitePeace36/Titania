@@ -3864,7 +3864,10 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
     bool slept = false;   /* a reader that has slept may enter in a readers' turn */
     for (int spin = 0;; spin += spin < 400) {   /* saturates: retries after waits never overflow it */
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
-        if (!(v & SRW_EXCL) && (!(v & SRW_WWAIT_MASK) || (slept && (v & SRW_RTURN)))) {
+        /* Windows encodes an uncontended shared SRWLOCK as (count << 4) | 1 (bit 0 + upper count, no waiters);
+         * Titania never sets SRW_EXCL and SRW_SHARED_MASK together, so both set without wait bits is shared. */
+        bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WWAIT_MASK));
+        if ((!(v & SRW_EXCL) && (!(v & SRW_WWAIT_MASK) || (slept && (v & SRW_RTURN)))) || win_shared) {
             if ((v & SRW_SHARED_MASK) == SRW_SHARED_MASK) { __builtin_ia32_pause(); continue; }
             if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;
@@ -3938,7 +3941,8 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
 static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
-    return !(v & (SRW_EXCL | SRW_WWAIT_MASK)) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
+    bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WWAIT_MASK));
+    return (!(v & (SRW_EXCL | SRW_WWAIT_MASK)) || win_shared) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
            __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 

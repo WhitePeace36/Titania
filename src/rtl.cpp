@@ -263,8 +263,15 @@ UINT locale_grouping(const tt_nls_locale *l, DWORD type)
 
 int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, const NUMBERFMTW_ *fmt, WCHAR *out, int n)
 {
-    if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!value || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!loc || !value || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!tt_safe_cwcsnlen(value, 65536, nullptr) || (n && !tt_mem_writable(out, (size_t)n * sizeof(WCHAR)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if (fmt && (!tt_mem_readable(fmt, sizeof(*fmt)) ||
+                (fmt->lpDecimalSep && !tt_safe_cwcsnlen(fmt->lpDecimalSep, 4096, nullptr)) ||
+                (fmt->lpThousandSep && !tt_safe_cwcsnlen(fmt->lpThousandSep, 4096, nullptr)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
     if (fmt && flags) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     if (flags & ~LOCALE_NOUSEROVERRIDE_) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     numfmt f = { locale_uint(loc, 0x11), locale_uint(loc, 0x12), locale_grouping(loc, 0x10), (const char16_t *)tt_nls_str(loc, 0x0E),
@@ -290,8 +297,16 @@ int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, con
 }
 int currency_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, const CURRENCYFMTW_ *fmt, WCHAR *out, int n)
 {
-    if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (!value || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!loc || !value || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!tt_safe_cwcsnlen(value, 65536, nullptr) || (n && !tt_mem_writable(out, (size_t)n * sizeof(WCHAR)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if (fmt && (!tt_mem_readable(fmt, sizeof(*fmt)) ||
+                (fmt->lpDecimalSep && !tt_safe_cwcsnlen(fmt->lpDecimalSep, 4096, nullptr)) ||
+                (fmt->lpThousandSep && !tt_safe_cwcsnlen(fmt->lpThousandSep, 4096, nullptr)) ||
+                (fmt->lpCurrencySymbol && !tt_safe_cwcsnlen(fmt->lpCurrencySymbol, 4096, nullptr)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
     if (fmt && flags) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     if (flags & ~LOCALE_NOUSEROVERRIDE_) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     numfmt f = { locale_uint(loc, 0x19), locale_uint(loc, 0x12), locale_grouping(loc, 0x18), (const char16_t *)tt_nls_str(loc, 0x16),
@@ -1297,19 +1312,40 @@ int narrow_result(const WCHAR *w, int wn, char *out, int n)
 }
 static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, const NUMBERFMTA_ *f, char *out, int n)
 {
-    if (!v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    const tt_nls_locale *loc = tt_nls_from_lcid(lcid);
+    if (!loc || !v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!tt_safe_cstrnlen(v, 65536, nullptr) || (n && !tt_mem_writable(out, (size_t)n))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if (f && (!tt_mem_readable(f, sizeof(*f)) ||
+              (f->lpDecimalSep && !tt_safe_cstrnlen(f->lpDecimalSep, 4096, nullptr)) ||
+              (f->lpThousandSep && !tt_safe_cstrnlen(f->lpThousandSep, 4096, nullptr)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if ((f && flags) || (flags & ~LOCALE_NOUSEROVERRIDE_)) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     tt::A16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr);
     NUMBERFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder };
     WCHAR w[256];
-    return narrow_result(w, tt_GetNumberFormatW(lcid, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
+    return narrow_result(w, number_format(loc, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
 }
 static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, const CURRENCYFMTA_ *f, char *out, int n)
 {
-    if (!v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    const tt_nls_locale *loc = tt_nls_from_lcid(lcid);
+    if (!loc || !v || n < 0 || (n && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!tt_safe_cstrnlen(v, 65536, nullptr) || (n && !tt_mem_writable(out, (size_t)n))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if (f && (!tt_mem_readable(f, sizeof(*f)) ||
+              (f->lpDecimalSep && !tt_safe_cstrnlen(f->lpDecimalSep, 4096, nullptr)) ||
+              (f->lpThousandSep && !tt_safe_cstrnlen(f->lpThousandSep, 4096, nullptr)) ||
+              (f->lpCurrencySymbol && !tt_safe_cstrnlen(f->lpCurrencySymbol, 4096, nullptr)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if ((f && flags) || (flags & ~LOCALE_NOUSEROVERRIDE_)) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     tt::A16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr), sym(f ? f->lpCurrencySymbol : nullptr);
     CURRENCYFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder, f->PositiveOrder, (WCHAR *)sym.c_str() };
     WCHAR w[256];
-    return narrow_result(w, tt_GetCurrencyFormatW(lcid, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
+    return narrow_result(w, currency_format(loc, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
 }
 
 TT_EXPORTS("ntdll", rtl,

@@ -613,7 +613,7 @@ static void test_ndr_usermarshal(void)
         CHECK(bmp != NULL, "CreateBitmap for HBITMAP_UserMarshal");
         if (bmp) {
             ULONG sz = pSz(&flags_local, 0, &bmp);
-            CHECK(sz == 36 + 16, "combase!HBITMAP_UserSize(local)");
+            CHECK(sz == 32 + 16, "combase!HBITMAP_UserSize(local)");
             unsigned char *em = pMa(&flags_local, wire, &bmp);
             HBITMAP bmp2 = NULL;
             unsigned char *eu = pUn(&flags_local, wire, &bmp2);

@@ -2081,6 +2081,7 @@ run "wave_907 (Wave 907: urlmon+wininet+winhttp Wine conformance & Win11 26100 M
 run "wave_906 (Wave 906: kernel32+kernelbase Wine conformance & Win11 26100 parity + Matrix OK->EXC zero-kill)" "WAVE_906 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_906.exe
 run "wave_908 (Wave 908: DirectShow quartz+qcap Wine conformance Win11 26100 pass & Matrix OK->EXC zero-kill)" "WAVE_908 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_908.exe
 run "wave_909 (Wave 909: Win11 26100 dinput + ddraw Wine conformance + Matrix OK->EXC zero-kill)" "WAVE_909 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_BUNDLED=0 TITANIA_STRICT=1 ../titania wave_909.exe
+run "wave_913 (Wave 913: Cross-DLL Matrix OK->EXC/TIMEOUT zero-kill & conformance carryovers)" "WAVE_913 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_913.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

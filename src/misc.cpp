@@ -689,7 +689,8 @@ static void leave_apartment(void)
     if (o && o->com_inits) o->com_inits--;
     if (--com_init) return;
     if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
-    if (o) o->ole_inits = 0;   /* OleInitialize ends with the apartment */
+    /* Do not clear o->ole_inits here: mismatched CoUninitialize() after OleInitialize() leaves OLE's
+     * per-thread drag-drop registration active (Wine ole32:dragdrop test_mismatched_cleanup). */
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
     if (tt::IUnknown *mf = com_msg_filter) {
         com_msg_filter = nullptr;

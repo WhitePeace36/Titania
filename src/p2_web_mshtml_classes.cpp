@@ -3701,6 +3701,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     size_t pos_ = 0;
     bool locked_ = false;
     bool aborted_ = false;
+    bool file_started_ = false;
     std::u16string last_url_;
     std::shared_ptr<IInternetProtocolSink_m> filter_sink_;
 
@@ -3989,6 +3990,113 @@ public:
             return S_OK;
         }
 
+        if (kind_ == ProtoKind::File) {
+            if (url.empty() || !starts_with_ci(url, u"file:")) return E_INVALIDARG;
+            DWORD bindf = 0;
+            if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
+                uint8_t bi[128] = {};
+                ULONG cb = TT_64 ? 128 : 84;
+                memcpy(bi, &cb, sizeof cb);
+                pOIBindInfo->GetBindInfo(&bindf, bi);
+            }
+            if (pOIProtSink && !(bindf & 0x00100000u /* BINDF_FROMURLMON */))
+                pOIProtSink->ReportProgress(30 /* BINDSTATUS_DIRECTBIND */, nullptr);
+            pthread_mutex_lock(&mu_);
+            bool already = file_started_;
+            ULONG prev_sz = (ULONG)data_.size();
+            pthread_mutex_unlock(&mu_);
+            if (already) {
+                if (pOIProtSink)
+                    pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, prev_sz, prev_sz);
+                return S_OK;
+            }
+            if (pOIProtSink) {
+                static const WCHAR kEmpty[] = { 0 };
+                pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, kEmpty);
+            }
+            std::u16string p = url.substr(5);
+            size_t hash = p.find(u'#');
+            if (hash != std::u16string::npos) p.resize(hash);
+            std::u16string dec;
+            dec.reserve(p.size());
+            auto hx = [](char16_t c) -> int {
+                if (c >= u'0' && c <= u'9') return c - u'0';
+                if (c >= u'a' && c <= u'f') return c - u'a' + 10;
+                if (c >= u'A' && c <= u'F') return c - u'A' + 10;
+                return -1;
+            };
+            for (size_t i = 0; i < p.size(); i++) {
+                if (p[i] == u'%' && i + 2 < p.size()) {
+                    int hi = hx(p[i + 1]), lo = hx(p[i + 2]);
+                    if (hi >= 0 && lo >= 0) { dec.push_back((char16_t)((hi << 4) | lo)); i += 2; continue; }
+                }
+                dec.push_back(p[i]);
+            }
+            p = std::move(dec);
+            auto is_sep = [](char16_t c) { return c == u'/' || c == u'\\'; };
+            auto is_alpha = [](char16_t c) { return (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z'); };
+            if (p.size() >= 3 && is_sep(p[0]) && is_sep(p[1]) && is_sep(p[2])) {
+                p.erase(0, 3);
+            } else if (p.size() >= 2 && is_sep(p[0]) && is_sep(p[1])) {
+                if (p.size() >= 4 && is_alpha(p[2]) && (p[3] == u':' || p[3] == u'|')) p.erase(0, 2);
+            }
+            for (char16_t &c : p) if (c == u'/') c = u'\\';
+            if (p.size() >= 2 && is_alpha(p[0]) && p[1] == u'|') p[1] = u':';
+            auto cf_w = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+            auto rf = lookup_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+            HANDLE hf = (cf_w && !p.empty())
+                ? cf_w((const WCHAR *)p.c_str(), 0x80000000u /* GENERIC_READ */, 3u /* FILE_SHARE_READ|WRITE */, nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr)
+                : INVALID_HANDLE_VALUE;
+            if (hf == INVALID_HANDLE_VALUE || !rf || !ch) {
+                DWORD err = gle ? gle() : ERROR_FILE_NOT_FOUND;
+                if (!err) err = ERROR_FILE_NOT_FOUND;
+                if (hf != INVALID_HANDLE_VALUE && ch) ch(hf);
+                if (pOIProtSink) pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, err, nullptr);
+                return INET_E_RESOURCE_NOT_FOUND_m;
+            }
+            std::vector<uint8_t> body;
+            uint8_t chunk[16384];
+            bool ok = true;
+            for (;;) {
+                DWORD got = 0;
+                if (!rf(hf, chunk, sizeof chunk, &got, nullptr)) { ok = false; break; }
+                if (got == 0) break;
+                if (body.size() + got > 64u * 1024u * 1024u) { ok = false; break; }
+                body.insert(body.end(), chunk, chunk + got);
+            }
+            ch(hf);
+            if (!ok) {
+                if (pOIProtSink) pOIProtSink->ReportResult(INET_E_DOWNLOAD_FAILURE_m, 30u /* ERROR_READ_FAULT */, nullptr);
+                return INET_E_DOWNLOAD_FAILURE_m;
+            }
+            ULONG sz = (ULONG)body.size();
+            WCHAR *mime_alloc = nullptr;
+            auto fmd = lookup_api<HRESULT (WINAPI *)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
+            auto ctf = lookup_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+            if (fmd) {
+                if (err_hr(fmd(nullptr, (const WCHAR *)p.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0)) || !mime_alloc)
+                    fmd(nullptr, (const WCHAR *)p.c_str(), body.empty() ? nullptr : body.data(), sz < 256u ? sz : 256u, nullptr, 0, &mime_alloc, 0);
+            }
+            static const WCHAR kHtmlMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
+            const WCHAR *mime = (mime_alloc && *mime_alloc) ? mime_alloc : kHtmlMime;
+            pthread_mutex_lock(&mu_);
+            data_ = std::move(body);
+            pos_ = 0;
+            aborted_ = false;
+            file_started_ = true;
+            pthread_mutex_unlock(&mu_);
+            if (pOIProtSink) {
+                pOIProtSink->ReportProgress(14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)p.c_str());
+                pOIProtSink->ReportProgress((bindf & 0x00100000u) ? 22u /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */ : BINDSTATUS_MIMETYPEAVAILABLE_m, mime);
+                pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, sz, sz);
+                pOIProtSink->ReportResult(S_OK, 0, nullptr);
+            }
+            if (mime_alloc && ctf) ctf(mime_alloc);
+            return S_OK;
+        }
+
         if (kind_ == ProtoKind::About) {
             if (!starts_with_ci(url, u"about:")) return INET_E_INVALID_URL_m;
             std::u16string body = url.substr(6);
@@ -4148,8 +4256,10 @@ public:
             memcpy(pv, data_.data() + pos_, n);
             pos_ += n;
         }
+        bool eof = (pos_ >= data_.size());
         pthread_mutex_unlock(&mu_);
         if (pcbRead) *pcbRead = (ULONG)n;
+        if (kind_ == ProtoKind::File) return (n > 0 && !(n < cb && eof)) ? S_OK : S_FALSE;
         return (n > 0) ? S_OK : S_FALSE;
     }
 

@@ -495,9 +495,9 @@ static void test_handles(void)
     CHECK(end == wire + 8 && w[0] == WDT_INPROC_CALL && w[1] == (DWORD)(ULONG_PTR)bmp);
     CHECK(HBITMAP_UserUnmarshal(&flags_inproc, wire, &bmpb) == end && bmpb == bmp);
     LONG nbits = GetBitmapBits(bmp, 0, NULL);
-    CHECK(HBITMAP_UserSize(&flags_local, 0, &bmp) == 16 + 20 + (ULONG)nbits);
+    CHECK(HBITMAP_UserSize(&flags_local, 0, &bmp) == 12 + 20 + (ULONG)nbits);
     end = HBITMAP_UserMarshal(&flags_local, wire, &bmp);
-    CHECK(w[0] == WDT_REMOTE_CALL && w[2] == (DWORD)nbits && w[8] == (DWORD)nbits);
+    CHECK(w[0] == WDT_REMOTE_CALL && w[1] == (DWORD)(ULONG_PTR)bmp && w[2] == (DWORD)nbits);
     bmpb = NULL;
     CHECK(HBITMAP_UserUnmarshal(&flags_local, wire, &bmpb) == end && bmpb && bmpb != bmp);
     BYTE got[8] = { 0 };
