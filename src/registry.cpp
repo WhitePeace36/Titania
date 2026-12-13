@@ -2046,6 +2046,13 @@ void seed_defaults()
     if (!has(desk, u"LogPixels")) set_dword(desk, u"LogPixels", 96);
     walk(reg.current_user, u"Software\\Classes", true);   /* HKCR's user half: Windows always has it */
     walk(reg.current_user, u"Software\\AppDataLow", true);   /* Low integrity processes' keys (labelled Low: key_kind) */
+    /* Standard Wine/Proton keys consistent with exposed wine_get_version (anti-cheat Proton allow-path) */
+    walk(m, u"Software\\Wine", true);
+    walk(m, u"Software\\Wow6432Node\\Wine", true);
+    walk(reg.current_user, u"Software\\Wine\\DllOverrides", true);
+    walk(reg.current_user, u"Software\\Wine\\Debug", true);
+    Key *wine_fonts = walk(reg.current_user, u"Software\\Wine\\Fonts", true);
+    if (!has(wine_fonts, u"LogPixels")) set_dword(wine_fonts, u"LogPixels", 96);
     /* the profile directory process.cpp gives USERPROFILE */
     const char *user = tt_user_name();
     std::string profile = std::string("C:\\users\\") + user;

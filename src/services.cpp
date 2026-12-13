@@ -1301,6 +1301,10 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     pid_t pid;
     char *exe = nullptr;
     int r = spawn_service_host(builtins[b].host, builtins[b].name, fd, &pid, &exe);
+    if (!r) {
+        tt::U16 cmd(builtins[b].host);
+        tt_proclist_register_child(pid, 0, exe, cmd.c_str(), true);
+    }
     free(exe);
     status st; st.type = builtins[b].type; st.state = r ? SVC_STOPPED : SVC_START_PENDING; st.wait = r ? 0 : 30000; st.pid = r ? 0 : (DWORD)pid;
     write_status(builtins[b].name, st);

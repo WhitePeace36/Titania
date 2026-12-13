@@ -114,9 +114,8 @@ static void publish_page(const std::string &f)
 /* a process's creation time (FILETIME): its start in /proc after the boot's wall-clock time (/proc/stat btime: the same
  * for every process, so a process's entry says the same whoever wrote it; bug: other processes were made "now" at
  * every query, after their own children); without a /proc of the namespace the time it is asked (an entry keeps it) */
-static uint64_t creation_time(pid_t pid)
+static uint64_t host_boot_ft(void)
 {
-    static const long hz = sysconf(_SC_CLK_TCK);
     static const uint64_t boot = [] {
         unsigned long long bt = 0;
         char line[256];
@@ -129,11 +128,49 @@ static uint64_t creation_time(pid_t pid)
         return (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull -
                ((uint64_t)up.tv_sec * 10000000ull + (uint64_t)up.tv_nsec / 100);
     }();
+    return boot;
+}
+static uint64_t creation_time(pid_t pid)
+{
+    static const long hz = sysconf(_SC_CLK_TCK);
+    uint64_t boot = host_boot_ft();
     uint64_t start = tt_proc_ours() ? tt_proc_start(pid) : 0;   /* clock ticks since boot, + 2 */
     if (start >= 2 && hz > 0) return boot + (start - 2) / (uint64_t)hz * 10000000ull + (start - 2) % (uint64_t)hz * 10000000ull / (uint64_t)hz;
     timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     return (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
+}
+static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out);
+/* Lazy-spawned session-0 service hosts (svchost.exe) must appear older than user-session processes, as on Windows. */
+static uint64_t session0_create_time(uint64_t actual_ft)
+{
+    uint64_t earliest = 0;
+    for (const tt_procinfo &p : tt_proclist()) {
+        if (p.session != 0 && p.create_time && (!earliest || p.create_time < earliest))
+            earliest = p.create_time;
+    }
+    if (!tt_session0) {
+        uint64_t self_ft = creation_time(getpid());
+        if (self_ft && (!earliest || self_ft < earliest)) earliest = self_ft;
+    }
+    if (!earliest) return actual_ft;
+    uint64_t boot = host_boot_ft();
+    constexpr uint64_t pre_game = 5ull * 10000000ull;   /* 5 seconds before earliest user-session process */
+    uint64_t target = earliest > boot + pre_game ? earliest - pre_game : boot;
+    return actual_ft < target ? actual_ft : target;
+}
+static uint64_t own_created_time(DWORD session, DWORD ppid)
+{
+    uint64_t raw = creation_time(getpid());
+    if (session == 0 && ppid == 0) {
+        uint64_t start = tt_proc_start(getpid());
+        tt_procinfo prev;
+        if (start && read_entry((DWORD)getpid(), start, prev) && prev.session == 0 && prev.ppid == 0 &&
+            prev.create_time && prev.create_time <= raw)
+            return prev.create_time;
+        return session0_create_time(raw);
+    }
+    return raw;
 }
 
 /* ------------------------------------------------------------------ the entries */
@@ -180,7 +217,7 @@ static tt_procinfo own_info(void)
     p.peb = (uint64_t)(uintptr_t)tt_peb;
     p.session = tt_session_id();
     p.wow64 = TT_64 ? 1 : 2;
-    static const uint64_t created = creation_time(getpid());
+    static const uint64_t created = own_created_time(p.session, p.ppid);
     p.create_time = created;
     return p;
 }
@@ -206,11 +243,13 @@ void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, cons
 {
     std::string f = entry_file((DWORD)pid);
     if (f.empty()) return;   /* (ended already, or no directory) */
-    /* a session-0 child of a user-session process is a service host the SCM ran for it: no parent (spawn.cpp tt_parent_pid) */
-    tt_procinfo p{ (DWORD)pid, session0 && !tt_session0 ? 0u : (DWORD)getpid(), one_line(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
+    /* a session-0 service host (from user session, or tid == 0 from spawn_service_host): no parent (spawn.cpp tt_parent_pid) */
+    DWORD ppid = session0 && (!tt_session0 || !tid) ? 0u : (DWORD)getpid();
+    tt_procinfo p{ (DWORD)pid, ppid, one_line(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
     p.main_tid = tid;
     p.session = session0 ? 0 : 1;
-    p.create_time = creation_time(pid);
+    uint64_t ct = creation_time(pid);
+    p.create_time = (p.session == 0 && p.ppid == 0) ? session0_create_time(ct) : ct;
     if (!p.image.empty()) write_entry(f, ".ptmp", p, false);
 }
 void tt_proclist_unregister(void)
@@ -596,4 +635,14 @@ std::string tt_process_image_name(DWORD pid)
     else if (!pid || !(live_member(pid, pi) || host_process(pid, &pi))) return "";
     size_t s = pi.image.find_last_of("\\/");
     return s == std::string::npos ? pi.image : pi.image.substr(s + 1);
+}
+/* Shared creation FILETIME for NtQuerySystemInformation(5), GetProcessTimes, and WMI Win32_Process. */
+uint64_t tt_proclist_create_time_ft(DWORD pid)
+{
+    if (!pid) return 0;
+    if (pid == (DWORD)getpid()) return own_info().create_time;
+    tt_procinfo pi;
+    if (live_member(pid, pi) && pi.create_time) return pi.create_time;
+    if (host_process(pid, &pi) && pi.create_time) return pi.create_time;
+    return creation_time((pid_t)pid);
 }

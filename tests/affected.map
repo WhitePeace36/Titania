@@ -1583,3 +1583,10 @@ src/wmvcore.cpp           ^(wmvcore|wave_924)\b
 src/credui.cpp            ^(credman|wave_924)\b
 src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_924)\b
 src/p4_com_classes.cpp    ^(p4_com_classes_490|wave_924)\b
+# Wave 926: AION 2 / Proton allow-path (Software\Wine registry + session-0 svchost CreateTime consistency)
+tests/wave_926.c          ^wave_926\b
+src/registry.cpp          ^(registry|presentation|skeleton|wave_926)\b
+src/proclist.cpp          ^(process|services|tasksched|procscope_581|wmi|wave_926)\b
+src/wmi.cpp               ^(wmi|dotted_dll_wmi_515|wave_926)\b
+src/kernel32_sysinfo.cpp  ^(process|wave_926)\b
+src/services.cpp          ^(services|tasksched|wave_926)\b

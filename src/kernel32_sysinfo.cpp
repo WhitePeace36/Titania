@@ -647,7 +647,8 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
     uint64_t ut = 0, kt = 0, start = 0;
     bool alive = proc_stat_times(path, &ut, &kt, &start);
     if (pid == (DWORD)getpid()) { struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
-    put_ft(c, alive ? boot_to_filetime(start) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+    extern uint64_t tt_proclist_create_time_ft(DWORD pid);
+    put_ft(c, alive ? tt_proclist_create_time_ft(pid) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
 }
 static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)

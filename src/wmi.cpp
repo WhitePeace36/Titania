@@ -386,11 +386,6 @@ static long long boot_time()   /* /proc/stat btime */
     if (f) fclose(f);
     return t;
 }
-static long long cached_boot_time()
-{
-    static const long long bt = boot_time();
-    return bt;
-}
 static std::string cim_time(long long unix_utc)   /* CIM datetime in UTC ("+000") */
 {
     if (unix_utc < 0) return "20200101000000.000000+000";
@@ -418,38 +413,11 @@ static std::string cim_time_local(long long unix_sec, long long usec)   /* CIM D
 }
 static std::string proc_creation_date(DWORD pid)
 {
-    static const long clk = sysconf(_SC_CLK_TCK);
-    long long bt = cached_boot_time();
-    char spath[64];
-    snprintf(spath, sizeof spath, "/proc/%u/stat", (unsigned)pid);
-    FILE *f = fopen(spath, "re");
-    if (f) {
-        char buf[1024];
-        size_t n = fread(buf, 1, sizeof buf - 1, f);
-        fclose(f);
-        buf[n] = '\0';
-        const char *rp = strrchr(buf, ')');   /* skip comm safely even with spaces or ')' */
-        if (rp) {
-            const char *p = rp + 1;
-            unsigned long long ticks = 0;
-            bool have_ticks = false;
-            for (int field = 3; field <= 22; field++) {
-                while (*p == ' ' || *p == '\t') p++;
-                if (!*p) break;
-                if (field == 22) {
-                    char *end = nullptr;
-                    ticks = strtoull(p, &end, 10);
-                    if (end != p) have_ticks = true;
-                }
-                while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
-            }
-            if (have_ticks && bt >= 0 && clk > 0) {
-                unsigned long long uclk = (unsigned long long)clk;
-                long long sec = bt + (long long)(ticks / uclk);
-                long long usec = (long long)(((ticks % uclk) * 1000000ull) / uclk);
-                return cim_time_local(sec, usec);
-            }
-        }
+    extern uint64_t tt_proclist_create_time_ft(DWORD pid);
+    uint64_t ft = tt_proclist_create_time_ft(pid);
+    if (ft >= 116444736000000000ull) {
+        uint64_t us = (ft - 116444736000000000ull) / 10ull;
+        return cim_time_local((long long)(us / 1000000ull), (long long)(us % 1000000ull));
     }
     return cim_time_local((long long)time(nullptr), 0);
 }

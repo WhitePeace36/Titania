@@ -295,10 +295,14 @@ static void fresh(void)
     CHECK(key_exists(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths", 0));
     CHECK(key_exists(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\NET Framework Setup\\NDP", 0));
     CHECK(key_exists(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0));
-    /* nothing Wine-specific */
-    HKEY h;
-    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wine", 0, KEY_READ, &h) == ERROR_FILE_NOT_FOUND);
-    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine", 0, KEY_READ, &h) == ERROR_FILE_NOT_FOUND);
+    /* standard Wine keys intentionally present for the Linux/Proton anti-cheat allow-path */
+    HKEY h = NULL;
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wine", 0, KEY_READ | KEY_WOW64_64KEY, &h) == ERROR_SUCCESS);
+    if (h) { RegCloseKey(h); h = NULL; }
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wine", 0, KEY_READ | KEY_WOW64_32KEY, &h) == ERROR_SUCCESS);
+    if (h) { RegCloseKey(h); h = NULL; }
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine", 0, KEY_READ, &h) == ERROR_SUCCESS);
+    if (h) { RegCloseKey(h); h = NULL; }
     /* Windows NT\CurrentVersion: the seeded build and the skeleton's values, in both views */
     for (int view = 0; view < 2; view++) {
         DWORD fl = view ? RRF_SUBKEY_WOW6432KEY : RRF_SUBKEY_WOW6464KEY;

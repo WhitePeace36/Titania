@@ -36,9 +36,9 @@
  *             (start_protected_game.exe, "Easy Anti-Cheat Bootstrapper (EOS)") starts the game with Linux
  *             system calls of its own, not CreateProcess: see tt_anticheat_launcher's caller in spawn.cpp.
  *
- * What this file does not do, on purpose: Titania does not present itself as Wine or Proton (no Wine registry
- * keys or files; ntdll resolves wine_get_version, "10.0 (Titania)", only in EOS Easy Anti-Cheat's bootstrapper and
- * the processes it starts: tt_anticheat_eos_process, loader.cpp, maintainer decisions 19 and 33), does not modify, hook or inspect anti-cheat
+ * Public Wine APIs (wine_get_version, etc.) and standard Software\Wine registry keys are intentionally
+ * exposed so anti-cheats take their official Linux/Proton allow-path; internal __wine_* exports and EOS
+ * hooks remain scoped to EOS/Wine/Proton callers. Titania does not modify, hook or inspect anti-cheat
  * code, and does not decide for the developer: without the developer's opt-in nothing is redirected.
  * Whether the anti-cheat services accept a runtime that is not Proton is their decision; online use is
  * at the user's own risk (docs/ANTICHEAT.md).
@@ -409,10 +409,10 @@ int tt_anticheat_launcher(const char *unix_exe)
 }
 
 /* ---- Easy Anti-Cheat for EOS: which processes are its, and the game process's record of its Windows process id
- * The EOS pieces (ntdll's wine_get_version, the reserved page, the run as wine64-preloader / wine-preloader, the pid record) are for the
- * bootstrapper and the processes it starts (EAC_LAUNCHERDIR in their environment) only; every other program keeps
- * "Titania is not Wine" (maintainer decisions 19, 33). process.cpp names the program's kind once, before anything is
- * set up for it. */
+ * The EOS-specific pieces (the reserved page, the run as wine64-preloader / wine-preloader, the pid record) are for the
+ * bootstrapper and the processes it starts (EAC_LAUNCHERDIR in their environment) only; public wine_get_version and
+ * Software\Wine keys are exposed globally for the Proton allow-path. process.cpp names the program's kind once, before
+ * anything is set up for it. */
 static int main_launcher;   /* tt_anticheat_launcher of this process's program */
 void tt_anticheat_main_program(int kind) { main_launcher = kind; }
 int tt_anticheat_main_launcher(void) { return main_launcher; }

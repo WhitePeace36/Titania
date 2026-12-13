@@ -128,14 +128,17 @@ static int foreign_listed(const char *dll, HMODULE m, char *first, size_t n)
         if (foreign_name(dll, (char *)b + names[i])) { if (!c++) snprintf(first, n, "%s", (char *)b + names[i]); }
     return c;
 }
-/* a key under root whose name says Wine, Proton or Titania (depth 1 and 2) */
+/* a key under root whose name says Wine (except exact Software\Wine), Proton, Titania, Linux or glibc */
 static int foreign_keys(HKEY root, const char *path, REGSAM view, char *hit, size_t hn)
 {
     HKEY k;
     if (RegOpenKeyExA(root, path, 0, KEY_READ | view, &k)) return 0;
     char name[256]; int c = 0;
-    for (DWORD i = 0, nl = sizeof name; !RegEnumKeyExA(k, i, name, &nl, NULL, NULL, NULL, NULL); i++, nl = sizeof name)
-        if (!_strnicmp(name, "Wine", 4) || has_ci(name, "Proton") || has_ci(name, "Titania")) { if (!c++) snprintf(hit, hn, "%s\\%s", path, name); }
+    for (DWORD i = 0, nl = sizeof name; !RegEnumKeyExA(k, i, name, &nl, NULL, NULL, NULL, NULL); i++, nl = sizeof name) {
+        if (!_stricmp(path, "Software") && !_stricmp(name, "Wine")) continue;
+        if (!_strnicmp(name, "Wine", 4) || has_ci(name, "Proton") || has_ci(name, "Titania") ||
+            has_ci(name, "Linux") || has_ci(name, "glibc")) { if (!c++) snprintf(hit, hn, "%s\\%s", path, name); }
+    }
     RegCloseKey(k);
     return c;
 }
@@ -182,11 +185,15 @@ static void leak(void)
     CHECK(GetProcAddress(GetModuleHandleA("opengl32.dll"), "wglGetProcAddress") != NULL);
     CHECK(GetProcAddress(GetModuleHandleA("opengl32.dll"), "wglSwapMultipleBuffers") != NULL);
     CHECK(GetProcAddress(GetModuleHandleA("msvcrt.dll"), "malloc") != NULL);
-    /* the registry: no Wine keys (programs probe HKCU/HKLM\Software\Wine to detect Wine), in both views */
-    HKEY k;
-    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
-    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wine", 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_FILE_NOT_FOUND);
-    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wine", 0, KEY_READ | KEY_WOW64_32KEY, &k) == ERROR_FILE_NOT_FOUND);
+    /* the registry: Software\Wine is intentionally present (consistent with public wine_get_version for the
+     * official Linux/Proton anti-cheat allow-path), while Titania/Proton/Linux/other Wine* keys stay absent */
+    HKEY k = NULL;
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine", 0, KEY_READ, &k) == ERROR_SUCCESS);
+    if (k) { RegCloseKey(k); k = NULL; }
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wine", 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS);
+    if (k) { RegCloseKey(k); k = NULL; }
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wine", 0, KEY_READ | KEY_WOW64_32KEY, &k) == ERROR_SUCCESS);
+    if (k) { RegCloseKey(k); k = NULL; }
     static const char *const roots[] = { "Software", "Software\\Microsoft", "Software\\Microsoft\\Windows\\CurrentVersion",
         "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "System\\CurrentControlSet\\Services", "Software\\Classes\\CLSID", NULL };
     for (int i = 0; roots[i]; i++)
