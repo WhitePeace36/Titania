@@ -20546,12 +20546,18 @@ static void probe_pass9_tables(void)
 #include "oracle_pass27.h"
 #include "oracle_pass28.h"
 #include "oracle_pass29.h"
+#include "oracle_pass30.h"
 
 static int pass_selected(int argc, char **argv, const char *tag)
 {
     if (argc <= 1) return 1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], tag) == 0 || strcmp(argv[i], "all") == 0) return 1;
+        if (strcmp(argv[i], "--pass") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (strcmp(v, tag) == 0 || strcmp(v, "all") == 0 ||
+                (tag[0] == 'p' && strcmp(v, tag + 1) == 0)) return 1;
+        }
     }
     return 0;
 }
@@ -20658,6 +20664,7 @@ int main(int argc, char **argv)
     if (pass_selected(argc, argv, "p27")) probe_pass27_all();
     if (pass_selected(argc, argv, "p28")) probe_pass28_all();
     if (pass_selected(argc, argv, "p29")) probe_pass29_all();
+    if (pass_selected(argc, argv, "p30")) probe_pass30_all();
 
     DeleteFileW(g_tmp_file);
     return 0;
