@@ -77,7 +77,8 @@ struct whandle {
     whandle *parent = nullptr;
     bool async = false, closed = false, closing_worker = false;
     status_cb cb = nullptr; DWORD mask = 0; DWORD_PTR ctx = 0;
-    long connect_ms = 60000, recv_ms = 30000; DWORD sec_flags = 0, decompress = 0, redirect_policy = 1, disabled = 0;
+    DWORD resolve_ms = 0, connect_ms = 60000, send_ms = 30000, recv_ms = 30000;
+    DWORD sec_flags = 0, decompress = 0, redirect_policy = 1, disabled = 0;
     DWORD secure_protocols = 0x0800u | 0x2000u;           /* TLS 1.2 | TLS 1.3 default */
     std::string agent, proxy, bypass; DWORD access = 0;   /* session */
     bool auto_proxy = false;
@@ -173,7 +174,8 @@ href create(int kind, whandle *parent)
         h->cb = parent->cb; h->mask = parent->mask; h->ctx = parent->ctx;
         pthread_mutex_unlock(&parent->mu);
         h->async = parent->async;
-        h->connect_ms = parent->connect_ms; h->recv_ms = parent->recv_ms; h->sec_flags = parent->sec_flags;
+        h->resolve_ms = parent->resolve_ms; h->connect_ms = parent->connect_ms;
+        h->send_ms = parent->send_ms; h->recv_ms = parent->recv_ms; h->sec_flags = parent->sec_flags;
         h->decompress = parent->decompress; h->redirect_policy = parent->redirect_policy; h->disabled = parent->disabled;
         h->secure_protocols = parent->secure_protocols;
     }
@@ -381,6 +383,7 @@ static WINAPI BOOL tt_WinHttpSetDefaultProxyConfiguration(PROXY_INFO *p)
     LONG err = 0;
     if (!write_default_proxy(flags, proxy, bypass, &err)) { tt_set_last_error((DWORD)err); return FALSE; }
     sync_default_proxy_settings(flags, proxy, bypass);
+    tt_set_last_error(0);
     return TRUE;
 }
 /* WPAD: shortcut: neither the DHCP option 252 nor a wpad.<domain> lookup is tried; upgrade when a game's network needs PAC */
@@ -1013,7 +1016,30 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
     std::string obj = object && *object ? u8(object) : "/";
     if (obj[0] != '/' && obj[0] != '*') obj = "/" + obj;
     bool def = port == (h->secure ? 443 : 80);
-    h->url = std::string(h->secure ? "https://" : "http://") + host + (def ? "" : ":" + std::to_string(port)) + ((flags & 0x40) ? obj : tt_http_escape_path(obj));
+    std::string esc_obj;
+    {
+        static const char hex[] = "0123456789ABCDEF";
+        bool esc_pct = (flags & 0x00000004u) != 0;      /* WINHTTP_FLAG_ESCAPE_PERCENT */
+        bool dis_all = (flags & 0x00000040u) != 0;      /* WINHTTP_FLAG_ESCAPE_DISABLE */
+        bool dis_qry = (flags & 0x00000080u) != 0;      /* WINHTTP_FLAG_ESCAPE_DISABLE_QUERY */
+        bool in_q = false;
+        for (unsigned char c : obj) {
+            if (c == '?' && !in_q) { in_q = true; esc_obj += '?'; continue; }
+            bool disable = dis_all || (in_q && dis_qry);
+            if (disable) {
+                if (c == '\r' || c == '\n') continue;
+                if (c == ' ' || c >= 0x80) { esc_obj += '%'; esc_obj += hex[c >> 4]; esc_obj += hex[c & 15]; }
+                else esc_obj += (char)c;
+            } else {
+                bool need = c <= 0x20 || c >= 0x7F || c == '"' || c == '#' || c == '<' || c == '>' ||
+                            c == '[' || c == '\\' || c == ']' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' ||
+                            (esc_pct && c == '%');
+                if (need) { esc_obj += '%'; esc_obj += hex[c >> 4]; esc_obj += hex[c & 15]; }
+                else esc_obj += (char)c;
+            }
+        }
+    }
+    h->url = std::string(h->secure ? "https://" : "http://") + host + (def ? "" : ":" + std::to_string(port)) + esc_obj;
     if (referrer && *referrer) h->headers.emplace_back("Referer", u8(referrer));
     std::string acc;
     for (int i = 0; accept && accept[i]; i++) { std::string t = u8(accept[i]); if (!t.empty()) acc += (acc.empty() ? "" : ", ") + t; }
@@ -1029,7 +1055,15 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
     if (!hd || !n || (mod & ~0xF1000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    if (!tt_http_add_headers(h->headers, u8(hd, n == (DWORD)-1 ? -1 : (int)n), mod)) { tt_set_last_error(mod & 0x10000000 ? ERROR_WINHTTP(155) : ERROR_WINHTTP(153)); return FALSE; }
+    std::string text = u8(hd, n == (DWORD)-1 ? -1 : (int)n);
+    if (!tt_http_add_headers(h->headers, text, mod)) {
+        DWORD err = (mod & 0x10000000u) ? ERROR_WINHTTP(155)
+                  : ((mod & 0x80000000u) && !(mod & 0x20000000u)) ? ERROR_WINHTTP_HEADER_NOT_FOUND
+                  : ERROR_WINHTTP(153);
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -1054,7 +1088,8 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->cookies = !(h->disabled & 1);
     tt_http_apply_sec_flags(r, h->sec_flags);
     r->decompress = h->decompress != 0;
-    r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms > 0 ? h->recv_ms : 0;
+    r->connect_ms = (h->connect_ms == 0 || h->connect_ms == 0xFFFFFFFFu) ? 0 : (long)h->connect_ms;
+    r->recv_ms = (h->recv_ms == 0 || h->recv_ms == 0xFFFFFFFFu) ? 0 : (long)h->recv_ms;
     r->share = s ? s->share : nullptr;
     r->websocket = h->ws_upgrade;
     r->want_tls = h->secure;
@@ -1319,13 +1354,16 @@ static WINAPI BOOL tt_WinHttpSetCredentials(void *r, DWORD target, DWORD scheme,
 /* ---- options ---- */
 static WINAPI BOOL tt_WinHttpSetTimeouts(void *hh, int resolve, int connect, int send, int receive)
 {
-    (void)resolve; (void)send;
+    if (resolve < -1 || connect < -1 || send < -1 || receive < -1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!hh) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
     href h = get(hh);
     if (!h) return FALSE;
-    if (connect < -1 || receive < -1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    h->connect_ms = connect <= 0 ? 0 : connect;
-    h->recv_ms = receive <= 0 ? 0 : receive;
+    if (h->kind == K_CONNECT) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+    h->resolve_ms = (DWORD)resolve;
+    h->connect_ms = (DWORD)connect;
+    h->send_ms = (DWORD)send;
+    h->recv_ms = (DWORD)receive;
+    tt_set_last_error(0);
     return TRUE;
 }
 /* the TLS options of a request, from the handshake its connection made (tt_http_tls) */
@@ -1471,36 +1509,47 @@ static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
 }
 static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *len)
 {
-    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    href h = get(hh);
-    if (!h) return FALSE;
+    if (!len || !opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto dword = [&](DWORD v) -> BOOL {
         if (!buf || *len < 4) { *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(buf, &v, 4); *len = 4; return TRUE;
+        memcpy(buf, &v, 4); *len = 4; tt_set_last_error(0); return TRUE;
     };
+    if (opt == 101 && !hh) return dword(0);   /* WINHTTP_OPTION_WORKER_THREAD_COUNT (global) */
+    href h = get(hh);
+    if (!h) return FALSE;
+    whandle *tmo_src = (h->kind == K_CONNECT && session_of(h.get())) ? session_of(h.get()) : h.get();
     switch (opt) {
     case 9: return dword(h->kind == K_SESSION ? 1 : h->kind == K_CONNECT ? 2 : h->kind == K_SOCKET ? 4 : 3);   /* HANDLE_TYPE (4: WEBSOCKET) */
-    case 3: return dword((DWORD)h->connect_ms);
-    case 6: case 7: return dword((DWORD)h->recv_ms);
-    case 2: case 5: return dword(0);
-    case 31: return dword((h->secure ? 1 | 0x20000000 : 0) | h->sec_flags);   /* SECURITY_FLAGS: SECURE | STRENGTH_STRONG */
+    case 2: return dword(tmo_src->resolve_ms);
+    case 3: return dword(tmo_src->connect_ms);
+    case 5: return dword(tmo_src->send_ms);
+    case 6: case 7: return dword(tmo_src->recv_ms);
+    case 31: {
+        tt_http_tls t;
+        bool tls = h->secure && h->req && h->req->started && tt_http_tls_peer(h->req, t);
+        return dword((tls ? (1u | 0x20000000u) : 0u) | h->sec_flags);
+    }
     case 45: if (!buf || *len < sizeof(DWORD_PTR)) { *len = sizeof(DWORD_PTR); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
              { DWORD_PTR cv; pthread_mutex_lock(&h->mu); cv = h->ctx; pthread_mutex_unlock(&h->mu); *(DWORD_PTR *)buf = cv; }
-             *len = sizeof(DWORD_PTR); return TRUE;
-    case 34: return put_wstring(h->kind == K_REQUEST ? (h->req && h->req->started ? tt_http_effective_url(h->req) : h->url) : "", buf, len);
+             *len = sizeof(DWORD_PTR); tt_set_last_error(0); return TRUE;
+    case 34: { BOOL r = put_wstring(h->kind == K_REQUEST ? (h->req && h->req->started ? tt_http_effective_url(h->req) : h->url) : "", buf, len); if (r) tt_set_last_error(0); return r; }
     case 41: {
         whandle *s = session_of(h.get());
         std::string ag;
         if (s) { pthread_mutex_lock(&s->mu); ag = s->agent; pthread_mutex_unlock(&s->mu); }
-        return put_wstring(ag, buf, len);
+        BOOL r = put_wstring(ag, buf, len);
+        if (r) tt_set_last_error(0);
+        return r;
     }
+    case 63: case 79: case 118: /* write-only options: DISABLE_FEATURE, ENABLE_FEATURE, DECOMPRESSION */
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     case 84: return dword(h->secure_protocols);   /* WINHTTP_OPTION_SECURE_PROTOCOLS */
     case 88: return dword(h->redirect_policy);
-    case 118: return dword(h->decompress);
+    case 101: return dword(0);   /* WINHTTP_OPTION_WORKER_THREAD_COUNT */
     case 73: return dword(16);   /* MAX_CONNS_PER_SERVER */
     case 134: return dword(0);   /* HTTP_PROTOCOL_USED: HTTP/1.1 */
-    case 0x1000: return put_wstring(h->user, buf, len);   /* USERNAME */
-    case 78: case 108: case 147: case 32: case 36: case 151: return query_tls(h.get(), opt, buf, len);   /* SERVER_CERT_CONTEXT, _CBT, _CHAIN_CONTEXT, SECURITY_CERTIFICATE_STRUCT, _KEY_BITNESS, _INFO */
+    case 0x1000: { BOOL r = put_wstring(h->user, buf, len); if (r) tt_set_last_error(0); return r; }   /* USERNAME */
+    case 78: case 108: case 147: case 32: case 36: case 151: { BOOL r = query_tls(h.get(), opt, buf, len); if (r) tt_set_last_error(0); return r; }
     }
     TT_TRACE("WinHttpQueryOption(%p, %u): not supported\n", hh, opt);
     tt_set_last_error(ERROR_WINHTTP_INVALID_OPTION);
@@ -1508,34 +1557,64 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
 }
 static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len)
 {
-    if (!opt) { tt_set_last_error(hh ? ERROR_INVALID_PARAMETER : ERROR_WINHTTP_INVALID_OPTION); return FALSE; }
+    if (!opt) { tt_set_last_error(ERROR_WINHTTP_INVALID_OPTION); return FALSE; }
     if (!buf && len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href h = get(hh);
     if (!h) return FALSE;
     DWORD v = 0;
-    if (buf && len >= 4 && tt_mem_readable(buf, 4)) memcpy(&v, buf, 4);
+    bool readable4 = buf && len >= 4 && tt_mem_readable(buf, 4);
+    if (readable4) memcpy(&v, buf, 4);
     switch (opt) {
-    case 3: h->connect_ms = v; break;
-    case 6: case 7: h->recv_ms = v; break;
-    case 31: h->sec_flags = v; break;
+    case 2: case 3: case 5: case 6: case 7:
+        if (h->kind == K_CONNECT) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+        if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (opt == 2) h->resolve_ms = v;
+        else if (opt == 3) h->connect_ms = v;
+        else if (opt == 5) h->send_ms = v;
+        else h->recv_ms = v;
+        break;
+    case 31:
+        if (!readable4 || len != sizeof(DWORD) || (v & ~0x3300u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        h->sec_flags = v;
+        break;
+    case 47:   /* WINHTTP_OPTION_CLIENT_CERT_CONTEXT */
+        if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+        if (!h->secure) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE; }
+        break;
     case 45: if (buf) {
         DWORD_PTR nc = len >= sizeof(DWORD_PTR) ? *(DWORD_PTR *)buf : v;
         pthread_mutex_lock(&h->mu);
         h->ctx = nc;
         pthread_mutex_unlock(&h->mu);
     } break;
-    case 84: { /* WINHTTP_OPTION_SECURE_PROTOCOLS: SSL2/3 + TLS 1.0/1.1/1.2/1.3 (0x2000) or 0 (OS default) */
+    case 84: { /* WINHTTP_OPTION_SECURE_PROTOCOLS: session handles only */
+        if (h->kind != K_SESSION) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
         constexpr DWORD SECURE_PROTO_VALID = 0x0008u | 0x0020u | 0x0080u | 0x0200u | 0x0800u | 0x2000u;
-        if (!buf || len != sizeof(DWORD) || !tt_mem_readable(buf, sizeof(DWORD)) || (v & ~SECURE_PROTO_VALID)) {
+        if (!readable4 || len != sizeof(DWORD) || (v & ~SECURE_PROTO_VALID)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         h->secure_protocols = v ? v : (0x0800u | 0x2000u);
     } break;
-    case 88: h->redirect_policy = v; break;
-    case 118: h->decompress = v; break;
-    case 63: h->disabled |= v; break;    /* DISABLE_FEATURE */
-    case 79: h->disabled &= ~v; break;   /* ENABLE_FEATURE */
+    case 88:
+        if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (len != sizeof(DWORD)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!readable4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        h->redirect_policy = v;
+        break;
+    case 118:
+        if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        h->decompress = v;
+        break;
+    case 63:   /* DISABLE_FEATURE: request handles only */
+        if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+        if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        h->disabled |= v;
+        break;
+    case 79:   /* ENABLE_FEATURE: request handles only, only WINHTTP_ENABLE_SSL_REVOCATION (1) */
+        if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+        if (!readable4 || len != sizeof(DWORD) || v != 1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        break;
     case 41: if (whandle *s = session_of(h.get())) {
         std::string ag = u8((const WCHAR *)buf, len ? (int)len : -1);
         pthread_mutex_lock(&s->mu);
@@ -1564,6 +1643,7 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     } break;
     default: TT_TRACE("WinHttpSetOption(%p, %u, %u bytes): ignored\n", hh, opt, len); break;   /* protocol versions, connection limits, TLS protocols, ...: libcurl's defaults */
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI void *tt_WinHttpSetStatusCallback(void *hh, void *cb, DWORD flags, DWORD_PTR reserved)

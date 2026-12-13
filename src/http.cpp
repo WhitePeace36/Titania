@@ -13,6 +13,7 @@ unsigned tt_tls_trust_generation(void);                                         
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
 #include <curl/curl.h>
 #include <dlfcn.h>
+#include <unordered_map>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -287,12 +288,15 @@ struct tt_http_share_box {
     CURL *jar = nullptr;   /* easy handle bound to sh; accessed only under owner share's jar_mu */
     pthread_mutex_t locks[SHARE_LOCK_SLOTS];
 };
+struct jar_cookie { std::string domain, path, name, value; bool subdomains, secure, httponly; long long expires; };
 struct tt_http_share {
     std::atomic<int> refs{ 1 };
     bool is_global = false;
     pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER;   /* lock order: jar_mu -> sh_mu */
     pthread_mutex_t sh_mu = PTHREAD_MUTEX_INITIALIZER;
     tt_http_share_box *box = nullptr;
+    std::unordered_map<std::string, std::string> exact_paths;   /* preserves trailing '/' stripped by libcurl */
+    std::vector<jar_cookie> long_cookies;   /* cookies too long for libcurl's COOKIELIST line cap */
     pthread_mutex_t chain_mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::vector<std::string>> chains;   /* full handshakes' peer chains (want_tls only), see share_chain */
 };
@@ -461,7 +465,6 @@ static std::string url_host(const char *url, std::string *path, bool *secure)
  * a cookie when the cookie path is a prefix of the URL path's directory; an explicit domain must cover the host;
  * HttpOnly cookies are set, replaced and read only by the INTERNET_COOKIE_HTTPONLY calls */
 static std::string path_dir(const std::string &p) { size_t e = p.rfind('/'); return e == std::string::npos ? "/" : p.substr(0, e + 1); }
-struct jar_cookie { std::string domain, path, name, value; bool subdomains, secure, httponly; long long expires; };
 static bool parse_jar_line(const char *data, jar_cookie &c)   /* Netscape format: domain, subdomains, path, secure, expiry, name, value */
 {
     std::string line = data, f[7];
@@ -491,37 +494,90 @@ static std::vector<jar_cookie> jar_list(tt_http_share *s)
     if (list) cu.slist_free_all(list);
     return r;
 }
+static bool is_public_suffix(const std::string &dom)
+{
+    size_t dot = dom.find('.');
+    if (dot == std::string::npos) return true;
+    /* Reject common 2-label ccTLD public suffixes like com.pl, co.uk, org.au, net.br */
+    size_t dot2 = dom.find('.', dot + 1);
+    if (dot2 == std::string::npos && dom.size() - dot - 1 == 2) {
+        std::string sld = dom.substr(0, dot);
+        if (sld == "com" || sld == "co" || sld == "org" || sld == "net" || sld == "gov" || sld == "edu" || sld == "ac" || sld == "mil")
+            return true;
+    }
+    return false;
+}
+static std::string cookie_path_key(const std::string &dom, const std::string &name, std::string p)
+{
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return dom + '\0' + name + '\0' + p;
+}
 DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, bool httponly_ok)
 {
     if (!s || !cu_ready()) return 0;
-    std::string path, host = url_host(url, &path, nullptr), c = cookie, name, domain;
-    bool has_path = false, httponly = false;
+    std::string path, host = url_host(url, &path, nullptr), c = cookie, name, val, domain, cpath;
+    bool has_path = false, httponly = false, secure = false, has_dom = false;
     for (size_t a = 0, i = 0; a <= c.size(); i++) {   /* "name=value; attr=x; flag" */
         size_t e = c.find(';', a); if (e == std::string::npos) e = c.size();
         std::string part = c.substr(a, e - a);
         size_t l = part.find_first_not_of(' '), r = part.find_last_not_of(' ');
         part = l == std::string::npos ? "" : part.substr(l, r - l + 1);
-        std::string key = part.substr(0, part.find('='));
+        size_t eq = part.find('=');
+        std::string key = part.substr(0, eq);
         for (char &ch : key) ch = (char)tolower((unsigned char)ch);
-        if (!i) name = part.find('=') == std::string::npos ? "" : part.substr(0, part.find('='));   /* "value" alone: nameless */
-        else if (key == "path") has_path = true;
-        else if (key == "httponly") httponly = true;
+        if (!i) {
+            if (eq == std::string::npos) { name.clear(); val = part; }
+            else { name = part.substr(0, eq); val = part.substr(eq + 1); }
+        } else if (key == "path" && eq != std::string::npos) {
+            has_path = true;
+            cpath = part.substr(eq + 1);
+        } else if (key == "httponly") httponly = true;
+        else if (key == "secure") secure = true;
         else if (key == "domain" && part.size() > 7) {
+            has_dom = true;
             domain = part.substr(7);
             for (char &ch : domain) ch = (char)tolower((unsigned char)ch);
-            if (domain[0] == '.') domain = domain.substr(1);
+            if (!domain.empty() && domain[0] == '.') domain = domain.substr(1);
         }
         a = e + 1;
     }
     if (httponly && !httponly_ok) return 4317 /* ERROR_INVALID_OPERATION */;
-    if (!domain.empty() && !domain_covers(domain, host)) return ERROR_INVALID_PARAMETER;
-    if (!httponly_ok)
+    if (!domain.empty() && (!domain_covers(domain, host) || is_public_suffix(domain))) return ERROR_INVALID_PARAMETER;
+    std::string eff_dom = domain.empty() ? host : domain;
+    std::string eff_path = has_path && !cpath.empty() ? cpath : path_dir(path);
+    if (!httponly_ok) {
         for (const jar_cookie &j : jar_list(s))
             if (j.httponly && j.name == name && domain_covers(j.domain, host)) return 4317 /* ERROR_INVALID_OPERATION */;
+        pthread_mutex_lock(&s->jar_mu);
+        bool blocked = false;
+        for (const jar_cookie &j : s->long_cookies)
+            if (j.httponly && j.name == name && domain_covers(j.domain, host)) { blocked = true; break; }
+        pthread_mutex_unlock(&s->jar_mu);
+        if (blocked) return 4317 /* ERROR_INVALID_OPERATION */;
+    }
     if (domain.empty()) c += "; domain=" + host;   /* host-only cookie: curl needs the domain without a URL */
-    if (!has_path) c += "; path=" + path_dir(path);
+    if (!has_path) c += "; path=" + eff_path;
+    std::string line = "Set-Cookie: " + c;
     pthread_mutex_lock(&s->jar_mu);
-    if (CURL *j = jar_handle(s)) cu.easy_setopt(j, CURLOPT_COOKIELIST, ("Set-Cookie: " + c).c_str());
+    if (eff_path.size() > 1 && eff_path.back() == '/')
+        s->exact_paths[cookie_path_key(eff_dom, name, eff_path)] = eff_path;
+    else
+        s->exact_paths.erase(cookie_path_key(eff_dom, name, eff_path));
+    if (line.size() > 3800) {
+        jar_cookie jc{ eff_dom, eff_path, name, val, has_dom, secure, httponly, 0 };
+        bool replaced = false;
+        for (auto &ex : s->long_cookies) {
+            if (ex.domain == jc.domain && ex.path == jc.path && ex.name == jc.name) { ex = jc; replaced = true; break; }
+        }
+        if (!replaced) s->long_cookies.push_back(std::move(jc));
+    } else {
+        s->long_cookies.erase(std::remove_if(s->long_cookies.begin(), s->long_cookies.end(),
+                                             [&](const jar_cookie &ex) {
+                                                 return ex.domain == eff_dom && ex.path == eff_path && ex.name == name;
+                                             }),
+                              s->long_cookies.end());
+        if (CURL *j = jar_handle(s)) cu.easy_setopt(j, CURLOPT_COOKIELIST, line.c_str());
+    }
     pthread_mutex_unlock(&s->jar_mu);
     return 0;
 }
@@ -530,6 +586,9 @@ void tt_http_end_session_cookies(tt_http_share *s)
     if (!s || !cu_ready()) return;
     pthread_mutex_lock(&s->jar_mu);
     if (CURL *j = jar_handle(s)) cu.easy_setopt(j, CURLOPT_COOKIELIST, "SESS");   /* drops cookies without an expiry */
+    s->long_cookies.erase(std::remove_if(s->long_cookies.begin(), s->long_cookies.end(),
+                                         [](const jar_cookie &jc) { return jc.expires == 0; }),
+                          s->long_cookies.end());
     pthread_mutex_unlock(&s->jar_mu);
 }
 std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok)
@@ -538,7 +597,22 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly
     if (!s || !cu_ready()) return r;
     bool secure; std::string path, host = url_host(url, &path, &secure), dir = path_dir(path);
     time_t now = time(nullptr);
-    for (const jar_cookie &c : jar_list(s)) {
+    std::vector<jar_cookie> all = jar_list(s);
+    pthread_mutex_lock(&s->jar_mu);
+    for (jar_cookie &c : all) {
+        auto it = s->exact_paths.find(cookie_path_key(c.domain, c.name, c.path));
+        if (it != s->exact_paths.end()) c.path = it->second;
+    }
+    if (!s->long_cookies.empty()) {
+        all.erase(std::remove_if(all.begin(), all.end(), [&](const jar_cookie &c) {
+            for (const jar_cookie &lc : s->long_cookies)
+                if (lc.domain == c.domain && lc.path == c.path && lc.name == c.name) return true;
+            return false;
+        }), all.end());
+        for (const jar_cookie &c : s->long_cookies) all.push_back(c);
+    }
+    pthread_mutex_unlock(&s->jar_mu);
+    for (const jar_cookie &c : all) {
         bool match = host == c.domain || (c.subdomains && domain_covers(c.domain, host));
         if (!match || dir.compare(0, c.path.size(), c.path) || (c.secure && !secure) || (c.httponly && !httponly_ok)) continue;
         if (c.expires && c.expires < now) continue;
@@ -563,7 +637,7 @@ tt_http_req::~tt_http_req()
 bool tt_http_available(void) { return cu_ready(); }
 
 namespace {
-struct xfer { tt_http_req *r; CURL *h; tt_http_share *sh; };
+struct xfer { tt_http_req *r; CURL *h; tt_http_share *sh; bool full_in_mem = false; };
 
 size_t on_header(char *p, size_t sz, size_t n, void *u)
 {
@@ -676,6 +750,7 @@ int on_prereq(void *u, char *, char *, int, int)
     pthread_mutex_lock(&r->mu);
     r->tls = std::move(t);   /* per request sent: after a redirect, the final server's */
     r->sent = true;   /* connected; the request goes out now */
+    if (x->full_in_mem) r->up_sent = r->upload_total;
     pthread_cond_broadcast(&r->cv);
     while (r->hold_send && !r->send_go && !r->cancel) pthread_cond_wait(&r->cv, &r->mu);
     bool cancel = r->cancel;
@@ -948,11 +1023,25 @@ void transfer_one(tt_http_req *r)
     if (strict_shared) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
     if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
     const std::string &m = r->method;
+    std::string post_buf;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
     else if (r->upload_total || m == "POST" || m == "PUT" || m == "PATCH") {
+        pthread_mutex_lock(&r->mu);
+        bool full_in_mem = r->upload_total > 0 && r->up_pos == 0 && r->up.size() == r->upload_total;
+        if (full_in_mem) {
+            post_buf = std::move(r->up);
+            r->up.clear();
+            x.full_in_mem = true;
+            if (cu_version < 0x075000) r->up_sent = r->upload_total;
+        }
+        pthread_mutex_unlock(&r->mu);
         cu.easy_setopt(h, CURLOPT_POST, 1L);
         cu.easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)r->upload_total);
-        cu.easy_setopt(h, CURLOPT_READFUNCTION, on_upload); cu.easy_setopt(h, CURLOPT_READDATA, &x);
+        if (full_in_mem) {
+            cu.easy_setopt(h, CURLOPT_POSTFIELDS, post_buf.data());
+        } else {
+            cu.easy_setopt(h, CURLOPT_READFUNCTION, on_upload); cu.easy_setopt(h, CURLOPT_READDATA, &x);
+        }
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
 
@@ -1329,7 +1418,7 @@ int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index,
         }
     }
     pthread_mutex_unlock(&r->mu);
-    if (!rc && index) (*index)++;
+    if (!rc && index && l != 18 && l != 19 && l != 20 && l != 21 && l != 22 && l != 45) (*index)++;
     return rc;
 }
 static const char *const wday[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
@@ -1390,17 +1479,24 @@ bool tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, c
     bool ok = true;
     size_t a = 0;
     while (a < text.size()) {
-        size_t e = text.find('\n', a); if (e == std::string::npos) e = text.size();
-        std::string line = trim(text.substr(a, e - a));
+        size_t e = text.find_first_of("\r\n", a); if (e == std::string::npos) e = text.size();
+        std::string raw_line = text.substr(a, e - a);
         a = e + 1;
-        if (line.empty()) continue;
-        size_t c = line.find(':');
+        if (raw_line.empty()) continue;
+        size_t c = raw_line.find(':');
         if (c == std::string::npos || !c) { ok = false; continue; }
-        std::string name = trim(line.substr(0, c)), value = trim(line.substr(c + 1));
+        bool bad_name = false;
+        for (size_t i = 0; i < c; i++) {
+            unsigned char ch = (unsigned char)raw_line[i];
+            if (ch <= 0x20 || ch >= 0x7F) { bad_name = true; break; }
+        }
+        if (bad_name) { ok = false; continue; }
+        std::string name = raw_line.substr(0, c), value = trim(raw_line.substr(c + 1));
         auto it = hv.begin();
         for (; it != hv.end(); ++it) if (!strcasecmp(it->first.c_str(), name.c_str())) break;
         bool exists = it != hv.end();
-        if (flags & 0x80000000u) {   /* REPLACE: remove; with a value, add (ADD) */
+        if (flags & 0x80000000u) {   /* REPLACE: remove; with a value, add (if ADD also set or already exists) */
+            if (!exists && !(flags & 0x20000000u)) { ok = false; continue; }
             if (exists) hv.erase(it);
             if (!value.empty()) hv.emplace_back(name, value);
         } else if (flags & 0x10000000u) {   /* ADD_IF_NEW */

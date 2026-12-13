@@ -466,7 +466,7 @@ static void test_uri_and_builder(void)
         b = NULL; check_bstr(L"ipv6.auth", IUri_GetAuthority(uri, &b), b, L"[2001:db8::1]:8443");
         IUri_Release(uri);
     }
-    CHECK(CreateUri(L"C:\\Users\\test\\doc.pdf", Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri) == S_OK && uri != NULL);
+    CHECK(CreateUri(L"C:\\Users\\test\\doc.pdf", Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME | Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri) == S_OK && uri != NULL);
     if (uri) {
         DWORD dw = 0; BSTR b = NULL;
         CHECK(IUri_GetScheme(uri, &dw) == S_OK && dw == URL_SCHEME_FILE);
@@ -709,8 +709,7 @@ static void test_format_enum_and_bindinfo(void)
         ULONG got = 0;
         CHECK(IEnumFORMATETC_Next(ef, 2, out, &got) == S_OK && got == 2);
         CHECK(out[0].cfFormat == CF_TEXT && out[0].ptd == NULL);
-        CHECK(out[1].cfFormat == CF_UNICODETEXT && out[1].ptd != NULL && out[1].ptd != &td && out[1].ptd->tdSize == sizeof(DVTARGETDEVICE));
-        CoTaskMemFree(out[1].ptd);
+        CHECK(out[1].cfFormat == CF_UNICODETEXT && out[1].ptd == &td && out[1].ptd->tdSize == sizeof(DVTARGETDEVICE));
 
         CHECK(IEnumFORMATETC_Clone(ef, &ef_clone) == S_OK && ef_clone != NULL);
         CHECK(IEnumFORMATETC_Next(ef_clone, 2, out, &got) == S_FALSE && got == 1 && out[0].cfFormat == CF_HDROP);
@@ -807,7 +806,7 @@ static void test_cointernet_url_zone_features(void)
     DWORD len = 0;
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_SCHEMA, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https") && len == 5);
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_DOMAIN, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"www.example.com"));
-    CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ROOTDOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com:8443/"));
+    CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ROOTDOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com:8443"));
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_DOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com:8443/dir/page.html?q=1"));
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ANCHOR, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"#top"));
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_SECURITY_DOMAIN, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com"));
@@ -856,7 +855,7 @@ static void test_cointernet_url_zone_features(void)
     /* CoInternetGetSecurityUrl / GetSecurityUrlEx & CompareSecurityIds */
     LPWSTR securl = NULL;
     CHECK(CoInternetGetSecurityUrl(L"https://user:pass@example.com/p#frag", &securl, PSU_DEFAULT, 0) == S_OK && securl &&
-          !wcscmp(securl, L"https://example.com/p"));
+          !wcscmp(securl, L"https:example.com"));
     CoTaskMemFree(securl);
     CHECK(CoInternetGetSecurityUrl(L"https://example.com/", &securl, 99, 0) == E_INVALIDARG);
 
@@ -1100,7 +1099,7 @@ static void test_review_regressions(void)
         IUri_Release(uri);
     }
 
-    CHECK(CreateUri(L"\\\\srv\\share\\a.txt", Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri) == S_OK && uri != NULL);
+    CHECK(CreateUri(L"\\\\srv\\share\\a.txt", Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME | Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri) == S_OK && uri != NULL);
     if (uri) {
         CHECK(CoInternetParseIUri(uri, PARSE_PATH_FROM_URL, 0, buf, 256, &len, 0) == S_OK &&
               !wcscmp(buf, L"\\\\srv\\share\\a.txt"));
@@ -1124,7 +1123,7 @@ static void test_review_regressions(void)
         IUri_Release(uri);
     }
 
-    CHECK(CreateUri(L"C:\\dir\\a.txt", Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri) == S_OK && uri != NULL);
+    CHECK(CreateUri(L"C:\\dir\\a.txt", Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME | Uri_CREATE_FILE_USE_DOS_PATH, 0, &uri) == S_OK && uri != NULL);
     if (uri) {
         CHECK(CoInternetGetSecurityUrlEx(uri, &sec, PSU_DEFAULT, 0) == S_OK && sec != NULL);
         if (sec) {

@@ -2077,6 +2077,7 @@ run "wave_900 (Wave 900: Combined gdiplus Wine conformance pass - Win11 26100 ve
 run "wave_903 (Wave 903: Combined Wine conformance pass for msvcrt + ucrtbase — Win11 26100 parity)" "WAVE_903 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_903.exe
 run "wave_904 (Wave 904: Win11 26100 ole32 Wine conformance + Matrix OK->EXC zero-kill)" "WAVE_904 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_904.exe
 run "wave_905 (Wave 905: ntdll Wine conformance Win11 26100 parity, Matrix OK->EXC zero-kill, QIT(9) & DelayLoadFailureHook)" "WAVE_905 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_905.exe
+run "wave_907 (Wave 907: urlmon+wininet+winhttp Wine conformance & Win11 26100 Matrix OK->EXC zero-kill)" "WAVE_907 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_907.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

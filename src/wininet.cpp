@@ -124,9 +124,9 @@ static WINAPI BOOL tt_InternetGetConnectedState(DWORD *flags, DWORD reserved)
     bool on = host_online();
     if (flags) {
         if (!tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        *flags = INTERNET_CONNECTION_CONFIGURED | (on ? INTERNET_CONNECTION_LAN : INTERNET_CONNECTION_OFFLINE);
+        *flags = 0x10 /* INTERNET_RAS_INSTALLED */ | INTERNET_CONNECTION_CONFIGURED | (on ? INTERNET_CONNECTION_LAN : INTERNET_CONNECTION_OFFLINE);
     }
-    tt_set_last_error(on ? 0 : ERROR_INTERNET_CANNOT_CONNECT);
+    tt_set_last_error(0);
     return on;
 }
 static WINAPI BOOL tt_InternetGetConnectedStateExW(DWORD *flags, WCHAR *name, DWORD n, DWORD reserved)
@@ -135,20 +135,31 @@ static WINAPI BOOL tt_InternetGetConnectedStateExW(DWORD *flags, WCHAR *name, DW
     if (name && n) {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_writable(name, bytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        const char *s = "LAN Connection"; DWORD i = 0;
-        for (; s[i] && i + 1 < n; i++) name[i] = (WCHAR)s[i];
-        name[i] = 0;
     }
-    return tt_InternetGetConnectedState(flags, reserved);
+    BOOL on = tt_InternetGetConnectedState(flags, reserved);
+    if (name && n) {
+        if (!on) {
+            name[0] = 0;
+        } else {
+            const char *s = "LAN Connection"; DWORD i = 0;
+            for (; s[i] && i + 1 < n; i++) name[i] = (WCHAR)s[i];
+            name[i] = 0;
+        }
+    }
+    return on;
 }
 static WINAPI BOOL tt_InternetGetConnectedStateExA(DWORD *flags, char *name, DWORD n, DWORD reserved)
 {
     if (reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (name && n) {
         if (!tt_mem_writable(name, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        snprintf(name, n, "LAN Connection");
     }
-    return tt_InternetGetConnectedState(flags, reserved);
+    BOOL on = tt_InternetGetConnectedState(flags, reserved);
+    if (name && n) {
+        if (!on) name[0] = 0;
+        else snprintf(name, n, "LAN Connection");
+    }
+    return on;
 }
 static WINAPI BOOL tt_InternetGetConnectedStateEx(DWORD *flags, char *name, DWORD n, DWORD reserved)
 {
@@ -919,9 +930,17 @@ static void *open_session(const std::string &agent, DWORD access, const std::str
 static WINAPI HANDLE tt_InternetOpenW(const WCHAR *a, DWORD t, const WCHAR *p, const WCHAR *b, DWORD f)
 {
     if (f & ~0x11000000u /* ASYNC | FROM_CACHE/OFFLINE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    return open_session(u8(a), t, u8(p), u8(b), f);
+    std::string sa, sp, sb;
+    if (!safe_u8(a, sa) || !safe_u8(p, sp) || !safe_u8(b, sb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return open_session(sa, t, sp, sb, f);
 }
-static WINAPI HANDLE tt_InternetOpenA(const char *a, DWORD t, const char *p, const char *b, DWORD f) { return open_session(a8(a), t, a8(p), a8(b), f); }
+static WINAPI HANDLE tt_InternetOpenA(const char *a, DWORD t, const char *p, const char *b, DWORD f)
+{
+    if (f & ~0x11000000u /* ASYNC | FROM_CACHE/OFFLINE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::string sa, sp, sb;
+    if (!safe_a8(a, sa) || !safe_a8(p, sp) || !safe_a8(b, sb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return open_session(sa, t, sp, sb, f);
+}
 
 static void *inet_connect(void *s, const std::string &host, WORD port, const std::string &user, const std::string &pass, DWORD service, DWORD flags, DWORD_PTR ctx)
 {
@@ -1016,29 +1035,57 @@ static href open_request_from(inet *ch, const std::string &verb, const std::stri
     TT_TRACE("WinINet: %s %s\n", h->verb.c_str(), h->url.c_str());
     return h;
 }
-static void *open_request(void *c, const std::string &verb, const std::string &object, const std::string &referrer, const std::string &accept, DWORD flags, DWORD_PTR ctx)
+template <class C> static bool safe_accept_list(const C *const *types, std::string &r)
 {
-    href ch = get(c, K_CONNECT);
-    if (!ch) return nullptr;
-    href h = open_request_from(ch.get(), verb, object, referrer, accept, flags, ctx);
-    return h ? h->self : nullptr;
-}
-template <class C> static std::string accept_list(const C *const *types)
-{
-    std::string r;
-    for (int i = 0; types && types[i]; i++) { std::string t = sizeof(C) == 1 ? a8((const char *)types[i]) : u8((const WCHAR *)types[i]); if (!t.empty()) r += (r.empty() ? "" : ", ") + t; }
-    return r;
+    r.clear();
+    if (!types) return true;
+    for (int i = 0; i < 1024; i++) {
+        if (!tt_mem_readable(&types[i], sizeof(types[i]))) return false;
+        const C *entry = types[i];
+        if (!entry) break;
+        std::string t;
+        bool ok = sizeof(C) == 1 ? safe_a8((const char *)entry, t) : safe_u8((const WCHAR *)entry, t);
+        if (!ok) return false;
+        if (!t.empty()) r += (r.empty() ? "" : ", ") + t;
+    }
+    return true;
 }
 static WINAPI HANDLE tt_HttpOpenRequestW(HANDLE c, const WCHAR *verb, const WCHAR *obj, const WCHAR *ver, const WCHAR *ref, const WCHAR **acc, DWORD f, DWORD_PTR ctx)
-{ (void)ver; return open_request(c, u8(verb), u8(obj), u8(ref), accept_list(acc), f, ctx); }
+{
+    (void)ver;
+    href ch = get(c, K_CONNECT);
+    if (!ch) return nullptr;
+    std::string sv, so, sr, sa;
+    if (!safe_u8(verb, sv) || !safe_u8(obj, so) || !safe_u8(ref, sr) || !safe_accept_list(acc, sa)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    href h = open_request_from(ch.get(), sv, so, sr, sa, f, ctx);
+    return h ? h->self : nullptr;
+}
 static WINAPI HANDLE tt_HttpOpenRequestA(HANDLE c, const char *verb, const char *obj, const char *ver, const char *ref, const char **acc, DWORD f, DWORD_PTR ctx)
-{ (void)ver; return open_request(c, a8(verb), a8(obj), a8(ref), accept_list(acc), f, ctx); }
+{
+    (void)ver;
+    href ch = get(c, K_CONNECT);
+    if (!ch) return nullptr;
+    std::string sv, so, sr, sa;
+    if (!safe_a8(verb, sv) || !safe_a8(obj, so) || !safe_a8(ref, sr) || !safe_accept_list(acc, sa)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    href h = open_request_from(ch.get(), sv, so, sr, sa, f, ctx);
+    return h ? h->self : nullptr;
+}
 
 static BOOL add_headers(void *r, const std::string &text, DWORD mod)
 {
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    if (!tt_http_add_headers(h->headers, text, mod)) { tt_set_last_error(mod & 0x10000000 ? ERROR_HTTP_HEADER_ALREADY_EXISTS : ERR(153)); return FALSE; }
+    if (!tt_http_add_headers(h->headers, text, mod)) {
+        DWORD err = (mod & 0x10000000u) ? ERROR_HTTP_HEADER_ALREADY_EXISTS
+                  : ((mod & 0x80000000u) && !(mod & 0x20000000u)) ? ERR(150)
+                  : ERR(153);
+        tt_set_last_error(err);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_HttpAddRequestHeadersW(HANDLE r, const WCHAR *hd, DWORD n, DWORD mod)
@@ -1687,11 +1734,18 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
     }
     pthread_mutex_t *mu = s ? &s->mu : &g_per_conn.mu;
     pthread_mutex_lock(mu);
+    bool has_flags = false;
+    DWORD req_flags = 0;
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
         const PerConnOption_ &o = parsed[i].o;
         switch (o.dwOption) {
         case 1: case 11:
-            if (s) s->per_conn_flags = o.Value.dwValue; else g_per_conn.flags = o.Value.dwValue;
+            if (s) {
+                has_flags = true;
+                req_flags = o.Value.dwValue;
+            } else {
+                g_per_conn.flags = o.Value.dwValue;
+            }
             break;
         case 2:
             if (s) s->proxy = std::move(parsed[i].str); else g_per_conn.proxy = std::move(parsed[i].str);
@@ -1720,6 +1774,16 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             break;
         default:
             break;
+        }
+    }
+    if (s && has_flags) {
+        if (req_flags == 1u /* PROXY_TYPE_DIRECT */) {
+            s->proxy.clear();
+            s->per_conn_flags = 1u;
+        } else if ((req_flags & 3u) == 3u && s->proxy.empty()) {
+            s->per_conn_flags = req_flags & ~2u;
+        } else {
+            s->per_conn_flags = req_flags;
         }
     }
     pthread_mutex_unlock(mu);
@@ -2071,9 +2135,12 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
 {
     if (!url || !uc || ((winhttp || sizeof(C) == 1) && uc->dwStructSize != sizeof *uc)) return ERROR_INVALID_PARAMETER;
     if (!n) n = (DWORD)clen(url);
-    if (winhttp && (flags & 0x10000000 /* ICU_DECODE */) &&
-        !uc->lpszScheme && !uc->lpszHostName && !uc->lpszUserName &&
-        !uc->lpszPassword && !uc->lpszUrlPath && !uc->lpszExtraInfo)
+    else { DWORD a = 0; while (a < n && url[a]) a++; n = a; }
+    if ((flags & 0x10000000 /* ICU_DECODE */) &&
+        ((!uc->lpszScheme && !uc->lpszHostName && !uc->lpszUserName &&
+          !uc->lpszPassword && !uc->lpszUrlPath && !uc->lpszExtraInfo) ||
+         (!winhttp && !uc->dwSchemeLength && !uc->dwHostNameLength && !uc->dwUserNameLength &&
+          !uc->dwPasswordLength && !uc->dwUrlPathLength && !uc->dwExtraInfoLength)))
         return ERROR_INVALID_PARAMETER;
     tt_url_parts p;
     if (!tt_url_split(url, n, p)) return winhttp ? 12006 : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
@@ -2170,7 +2237,7 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
     /* WinHTTP: without the extra info asked for, the path carries it (EdgeUpdate cracks its URLs into host and path
      * only and lost "?action=batchupdates": HTTP 400 from Microsoft's update service) */
     size_t path_extra[2] = { p.path[0], p.extra[1] > p.extra[0] ? p.extra[1] : p.path[1] };
-    bool merge = winhttp && !uc->lpszExtraInfo && !uc->dwExtraInfoLength;
+    bool merge = !uc->lpszExtraInfo && !uc->dwExtraInfoLength;
     if (file_drive && uc->lpszUrlPath) {
         std::vector<C> v;
         bool dec = url[fstart] == '/';
@@ -2215,23 +2282,73 @@ static WINAPI BOOL tt_InternetCrackUrlA(const char *url, DWORD n, DWORD flags, u
 { DWORD e = tt_crack_url(url, n, flags, uc, false); if (e) { tt_set_last_error(e); return FALSE; } tt_set_last_error(0); return TRUE; }
 /* InternetCreateUrl: components back into a URL */
 template <class C> static std::string comp(const C *s, DWORD n) { if (!s) return ""; if (!n) n = (DWORD)clen(s); return sizeof(C) == 1 ? a8((const char *)s, (int)n) : u8((const WCHAR *)s, (int)n); }
+template <class C> static std::vector<C> comp_raw(const C *s, DWORD n)
+{
+    std::vector<C> r;
+    if (!s) return r;
+    if (!n) {
+        size_t l = clen(s);
+        r.assign(s, s + l);
+        return r;
+    }
+    r.resize(n, 0);
+    for (DWORD i = 0; i < n && s[i]; i++) r[i] = s[i];
+    return r;
+}
+template <class C> static void append_ascii(std::vector<C> &dst, const std::string &s)
+{
+    for (unsigned char c : s) dst.push_back((C)c);
+}
 template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C *out, DWORD *len)
 {
     (void)flags;
     if (!uc || !len || uc->dwStructSize != sizeof *uc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (uc->lpszPassword && !uc->lpszUserName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    constexpr DWORD MAX_COMP_LEN = 16u << 20;
+    if (uc->dwSchemeLength > MAX_COMP_LEN || uc->dwHostNameLength > MAX_COMP_LEN ||
+        uc->dwUserNameLength > MAX_COMP_LEN || uc->dwPasswordLength > MAX_COMP_LEN ||
+        uc->dwUrlPathLength > MAX_COMP_LEN || uc->dwExtraInfoLength > MAX_COMP_LEN) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    static const char *const s_names[] = { "", "ftp", "gopher", "http", "https", "file", "news", "mailto", "socks", "javascript", "vbscript", "res" };
     std::string scheme = comp(uc->lpszScheme, uc->dwSchemeLength);
-    if (scheme.empty()) scheme = uc->nScheme == 4 ? "https" : uc->nScheme == 1 ? "ftp" : "http";
-    std::string u = scheme + "://", user = comp(uc->lpszUserName, uc->dwUserNameLength), pass = comp(uc->lpszPassword, uc->dwPasswordLength);
-    if (!user.empty()) u += user + (pass.empty() ? "" : ":" + pass) + "@";
-    u += comp(uc->lpszHostName, uc->dwHostNameLength);
-    int def = scheme == "https" ? 443 : scheme == "http" ? 80 : scheme == "ftp" ? 21 : 0;
-    if (uc->nPort && uc->nPort != def) u += ":" + std::to_string(uc->nPort);
-    std::string path = comp(uc->lpszUrlPath, uc->dwUrlPathLength);
-    if (!path.empty() && path[0] != '/') u += "/";
-    u += path + comp(uc->lpszExtraInfo, uc->dwExtraInfoLength);
+    if (scheme.empty()) {
+        if (uc->nScheme < 1 || uc->nScheme >= 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        scheme = s_names[uc->nScheme];
+    }
+    std::string lscheme = scheme;
+    for (char &ch : lscheme) ch = (char)tolower((unsigned char)ch);
+    std::vector<C> v_scheme = uc->lpszScheme ? comp_raw(uc->lpszScheme, uc->dwSchemeLength) : std::vector<C>{};
+    if (v_scheme.empty()) append_ascii(v_scheme, scheme);
+    std::vector<C> v_host = comp_raw(uc->lpszHostName, uc->dwHostNameLength);
+    std::vector<C> v_path = comp_raw(uc->lpszUrlPath, uc->dwUrlPathLength);
+    std::vector<C> v_extra = comp_raw(uc->lpszExtraInfo, uc->dwExtraInfoLength);
+    bool hier = !v_host.empty() || lscheme == "http" || lscheme == "https" || lscheme == "ftp" || lscheme == "gopher" || lscheme == "file";
     std::vector<C> w;
-    if (sizeof(C) == 1) { std::string a = ua8(u); w.assign(a.begin(), a.end()); }
-    else { tt::U16 x(u.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
+    w.insert(w.end(), v_scheme.begin(), v_scheme.end());
+    w.push_back((C)':');
+    if (hier) {
+        w.push_back((C)'/'); w.push_back((C)'/');
+        if (uc->lpszUserName) {
+            std::vector<C> v_user = comp_raw(uc->lpszUserName, uc->dwUserNameLength);
+            w.insert(w.end(), v_user.begin(), v_user.end());
+            if (uc->lpszPassword) {
+                w.push_back((C)':');
+                std::vector<C> v_pass = comp_raw(uc->lpszPassword, uc->dwPasswordLength);
+                w.insert(w.end(), v_pass.begin(), v_pass.end());
+            }
+            w.push_back((C)'@');
+        }
+        w.insert(w.end(), v_host.begin(), v_host.end());
+        int def = lscheme == "https" ? 443 : lscheme == "http" ? 80 : lscheme == "ftp" ? 21 : 0;
+        if (uc->nPort && uc->nPort != def) {
+            w.push_back((C)':');
+            append_ascii(w, std::to_string(uc->nPort));
+        }
+        if (!v_path.empty() && v_path[0] != (C)'/') w.push_back((C)'/');
+    }
+    w.insert(w.end(), v_path.begin(), v_path.end());
+    w.insert(w.end(), v_extra.begin(), v_extra.end());
     /* *len counts characters on input and on success (without the NUL), but the size it asks for is in
      * bytes, NUL included: InternetCreateUrlW wants twice the characters (MSDN; Windows' own A version
      * halves it) */
@@ -2254,13 +2371,15 @@ static DWORD set_cookie(bool url_null, const std::string &url, const std::string
 }
 static WINAPI BOOL tt_InternetSetCookieW(const WCHAR *u, const WCHAR *n, const WCHAR *d) { return !set_cookie(!u, u8(u), u8(n), d, u8(d), 0); }
 static WINAPI BOOL tt_InternetSetCookieA(const char *u, const char *n, const char *d) { return !set_cookie(!u, a8(u), a8(n), d, a8(d), 0); }
-/* COOKIE_STATE_ACCEPT (1) or COOKIE_STATE_UNKNOWN (0) on failure */
-static WINAPI DWORD tt_InternetSetCookieExW(const WCHAR *u, const WCHAR *n, const WCHAR *d, DWORD f, DWORD_PTR r) { (void)r; return set_cookie(!u, u8(u), u8(n), d, u8(d), f) ? 0 : 1; }
-static WINAPI DWORD tt_InternetSetCookieExA(const char *u, const char *n, const char *d, DWORD f, DWORD_PTR r) { (void)r; return set_cookie(!u, a8(u), a8(n), d, a8(d), f) ? 0 : 1; }
+/* COOKIE_STATE_ACCEPT (1), COOKIE_STATE_REJECT (5), or COOKIE_STATE_UNKNOWN (0) on failure */
+static WINAPI DWORD tt_InternetSetCookieExW(const WCHAR *u, const WCHAR *n, const WCHAR *d, DWORD f, DWORD_PTR r)
+{ (void)r; DWORD e = set_cookie(!u, u8(u), u8(n), d, u8(d), f); return !e ? 1 : e == 4317 ? 5 : 0; }
+static WINAPI DWORD tt_InternetSetCookieExA(const char *u, const char *n, const char *d, DWORD f, DWORD_PTR r)
+{ (void)r; DWORD e = set_cookie(!u, a8(u), a8(n), d, a8(d), f); return !e ? 1 : e == 4317 ? 5 : 0; }
 /* the cookie name is ignored, as Windows documents ("not implemented") */
 template <class C> static BOOL get_cookie(bool url_null, const std::string &url, C *out, DWORD *len, DWORD flags)
 {
-    if (url_null || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (url_null || !len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (DWORD e = url_scheme_error(url)) { tt_set_last_error(e); return FALSE; }
     std::string v = tt_http_get_cookies(tt_http_share_global(), url.c_str(), flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */);
     if (v.empty()) { *len = 0; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
@@ -2270,14 +2389,37 @@ template <class C> static BOOL get_cookie(bool url_null, const std::string &url,
      * cookie in characters, here NUL included (Windows: "A=B" gives 4, from W 8 for a NULL buffer) */
     if (!out) { *len = (DWORD)((w.size() + 1) * sizeof(C)); return TRUE; }
     if (*len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(out, (w.size() + 1) * sizeof(C))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
     out[w.size()] = 0; *len = (DWORD)(w.size() + 1);
     return TRUE;
 }
-static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len) { return get_cookie(!u, u8(u), d, len, 0); }
-static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *, char *d, DWORD *len) { return get_cookie(!u, a8(u), d, len, 0); }
-static WINAPI BOOL tt_InternetGetCookieExW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len, DWORD f, void *r) { (void)r; return get_cookie(!u, u8(u), d, len, f); }
-static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *, char *d, DWORD *len, DWORD f, void *r) { (void)r; return get_cookie(!u, a8(u), d, len, f); }
+static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len)
+{
+    std::string su;
+    if (!u || !safe_u8(u, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_cookie(false, su, d, len, 0);
+}
+static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *, char *d, DWORD *len)
+{
+    std::string su;
+    if (!u || !safe_a8(u, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_cookie(false, su, d, len, 0);
+}
+static WINAPI BOOL tt_InternetGetCookieExW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len, DWORD f, void *r)
+{
+    (void)r;
+    std::string su;
+    if (!u || !safe_u8(u, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_cookie(false, su, d, len, f);
+}
+static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *, char *d, DWORD *len, DWORD f, void *r)
+{
+    (void)r;
+    std::string su;
+    if (!u || !safe_a8(u, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_cookie(false, su, d, len, f);
+}
 
 /* ---- small things ---- */
 template <class C> static BOOL get_last_resp_impl(DWORD *err, C *buf, DWORD *len)
@@ -2357,8 +2499,8 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
             }
         }
         return 0;
-    case ERR(37): case ERR(38): case ERR(45): case ERR(55): case ERR(57): case ERR(169): case ERR(170): {
-        /* CERT_DATE_INVALID, CERT_CN_INVALID, INVALID_CA, SEC_CERT_ERRORS, SEC_CERT_REV_FAILED, SEC_INVALID_CERT, SEC_CERT_REVOKED */
+    case ERR(37): case ERR(38): case ERR(45): case ERR(55): case ERR(57): case ERR(62): case ERR(170): {
+        /* CERT_DATE_INVALID, CERT_CN_INVALID, INVALID_CA, SEC_CERT_ERRORS, SEC_CERT_REV_FAILED, SEC_CERT_WEAK_SIGNATURE, SEC_CERT_REVOKED */
         if (f & NO_UI) return CANCELLED;
         if (!h) return 6;
         if (!ask(u"There is a problem with this site's security certificate.\n\nDo you want to proceed?", 0x4 /* MB_YESNO */)) return CANCELLED;
@@ -2370,8 +2512,8 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
          * confirm; without UI it passes */
         if (f & NO_UI) return 0;
         return ask(u"The connection changes between secure and unsecure.\n\nDo you want to continue?", 0x1 /* MB_OKCANCEL */) ? 0u : (DWORD)CANCELLED;
-    case ERR(41): case ERR(52): case ERR(168):
-        /* MIXED_SECURITY, HTTPS_HTTP_SUBMIT_REDIR, REDIRECT_NEEDS_CONFIRMATION: without UI the answer is no */
+    case ERR(41): case ERR(52): case ERR(166): case ERR(167): case ERR(168):
+        /* MIXED_SECURITY, HTTPS_HTTP_SUBMIT_REDIR, BAD_AUTO_PROXY_SCRIPT, UNABLE_TO_DOWNLOAD_SCRIPT, REDIRECT_NEEDS_CONFIRMATION: without UI the answer is no */
         if (f & NO_UI) return CANCELLED;
         return ask(u"The connection changes between secure and unsecure.\n\nDo you want to continue?", 0x1 /* MB_OKCANCEL */) ? 0u : (DWORD)CANCELLED;
     case ERR(161):   /* HTTP_COOKIE_NEEDS_CONFIRMATION; shortcut: no cookie dialog, always declined */
@@ -2433,36 +2575,65 @@ static std::string drop_dot_segments(const std::string &u)
 }
 static std::string canonical_url(const std::string &in, DWORD f)
 {
-    std::string s = (f & 0x08000000u /* ICU_NO_META */) ? in : drop_dot_segments(in);
+    std::string s = in;
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+    if (!(f & 0x08000000u /* ICU_NO_META */)) s = drop_dot_segments(s);
+    if (f & 0x10000000u /* ICU_DECODE */) {
+        std::string d;
+        d.reserve(s.size());
+        for (size_t i = 0; i < s.size(); i++) {
+            if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+                char hx[3] = { s[i + 1], s[i + 2], 0 };
+                d.push_back((char)strtol(hx, nullptr, 16));
+                i += 2;
+            } else {
+                d.push_back(s[i]);
+            }
+        }
+        s.swap(d);
+        if (s.size() > 10 && !strncasecmp(s.c_str(), "file:///", 8) && isalpha((unsigned char)s[8]) && s[9] == ':') {
+            std::string fp = "file://" + s.substr(8);
+            for (size_t i = 7; i < fp.size(); i++) if (fp[i] == '/') fp[i] = '\\';
+            s.swap(fp);
+        }
+    }
     if (f & 0x20000000u /* ICU_NO_ENCODE */) return s;
+    size_t hash = s.find('#');
+    std::string head = hash == std::string::npos ? s : s.substr(0, hash);
+    std::string frag = hash == std::string::npos ? std::string() : s.substr(hash);
     if (f & 0x00001000u /* ICU_ENCODE_PERCENT */) {
         std::string t;
-        t.reserve(s.size());
-        for (char c : s) {
-            if (c == '%') t += "%25";
-            else t += c;
-        }
-        s.swap(t);
+        t.reserve(head.size());
+        for (char c : head) { if (c == '%') t += "%25"; else t += c; }
+        head.swap(t);
     }
-    return tt_http_escape_path(s);
+    if (f & 0x04000000u /* ICU_ENCODE_SPACES_ONLY */) {
+        std::string t;
+        t.reserve(head.size());
+        for (char c : head) { if (c == ' ') t += "%20"; else t += c; }
+        head.swap(t);
+    } else {
+        head = tt_http_escape_path(head);
+    }
+    return head + frag;
 }
 static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD *len, DWORD f)
 {
-    if (!in || !len || (out && *len == 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!in || !out || !len || *len == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!*in && (f & 3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string s = canonical_url(in, f);
-    if (!out || *len < s.size() + 1) { *len = (DWORD)s.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (*len < s.size() + 1) { *len = (DWORD)s.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(out, s.c_str(), s.size() + 1); *len = (DWORD)s.size();
     tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWORD *len, DWORD f)
 {
-    if (!in || !len || (out && *len == 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!in || !out || !len || *len == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string s = canonical_url(u8(in), f);
     tt::U16 w(s.c_str());
     size_t wl = w.c_str() ? tt_wcslen(w.c_str()) : 0;
-    if (!out || *len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (*len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (wl) memcpy(out, w.c_str(), wl * sizeof(WCHAR));
     out[wl] = 0;
     *len = (DWORD)wl;
@@ -4196,6 +4367,7 @@ struct CacheEntry {
     ULONGLONG last_access = 0;
     ULONGLONG last_sync = 0;
     std::string url;
+    std::string url_w;
     std::string local_file_win;
     std::string local_file_unix;
     std::string ext;
@@ -4316,6 +4488,93 @@ void safe_unlink_cache_file(const std::string &path)
 {
     if (!path.empty() && is_inside_dir(path, g_cache_dir_unix))
         unlink(path.c_str());
+}
+
+void delete_cache_file_unlocked(const std::string &win_path, const std::string &unix_path)
+{
+    if (unix_path.empty() || !is_inside_dir(unix_path, g_cache_dir_unix)) return;
+    if (!win_path.empty()) {
+        auto del_w = (BOOL (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "DeleteFileW");
+        if (del_w) {
+            tt::U16 wp(win_path.c_str());
+            if (wp.c_str()) {
+                DWORD saved_gle = tt_get_last_error();
+                del_w(wp.c_str());
+                tt_set_last_error(saved_gle);
+                return;
+            }
+        }
+    }
+    safe_unlink_cache_file(unix_path);
+}
+
+bool safe_raw_a(const char *s, std::string &out, size_t max_len = 8192)
+{
+    if (!s) { out.clear(); return true; }
+    size_t n = 0;
+    if (!tt_safe_strnlen(s, 1, max_len, &n)) return false;
+    out.assign(s, n);
+    return true;
+}
+
+bool cache_encode_url_w(const WCHAR *w, std::string &key, std::string &orig_utf8, DWORD *err_out)
+{
+    key.clear(); orig_utf8.clear();
+    if (!w || !safe_u8(w, orig_utf8, 8192)) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
+    size_t p = orig_utf8.find("://");
+    if (p != std::string::npos && (p == 4 || p == 5) &&
+        ((p == 4 && !strncasecmp(orig_utf8.c_str(), "http", 4)) ||
+         (p == 5 && !strncasecmp(orig_utf8.c_str(), "https", 5)))) {
+        size_t hstart = p + 3;
+        size_t auth_end = orig_utf8.find_first_of("/?#", hstart);
+        if (auth_end == std::string::npos) auth_end = orig_utf8.size();
+        size_t at = (auth_end > hstart) ? orig_utf8.rfind('@', auth_end - 1) : std::string::npos;
+        if (at != std::string::npos && at >= hstart) hstart = at + 1;
+        size_t hend = auth_end;
+        if (hstart < auth_end && orig_utf8[hstart] == '[') {
+            size_t rb = orig_utf8.find(']', hstart);
+            if (rb != std::string::npos && rb < auth_end) hend = rb + 1;
+        } else {
+            size_t colon = orig_utf8.find(':', hstart);
+            if (colon != std::string::npos && colon < auth_end) hend = colon;
+        }
+        if (hend == hstart) {
+            if (err_out) *err_out = ERROR_INTERNET_INVALID_URL;
+            return false;
+        }
+        std::string host = orig_utf8.substr(hstart, hend - hstart);
+        bool non_ascii = false;
+        for (unsigned char c : host) if (c >= 0x80u) { non_ascii = true; break; }
+        if (non_ascii) {
+            auto idn = (int (WINAPI *)(DWORD, const WCHAR *, int, WCHAR *, int))tt_builtin_lookup("normaliz", "IdnToAscii");
+            if (idn) {
+                tt::U16 hw(host.c_str());
+                WCHAR asc[256] = {};
+                int an = hw.c_str() ? idn(0, hw.c_str(), -1, asc, 256) : 0;
+                if (an > 0) {
+                    std::string ahost = u8(asc, an - (asc[an - 1] == 0 ? 1 : 0));
+                    key = orig_utf8.substr(0, hstart) + ahost + orig_utf8.substr(hend);
+                    return true;
+                }
+            }
+        }
+    }
+    key = orig_utf8;
+    return true;
+}
+
+std::string clean_ext_display(const std::string &ext)
+{
+    size_t start = 0;
+    while (start < ext.size() && ext[start] == '.') start++;
+    std::string out;
+    for (size_t i = start; i < ext.size() && out.size() < 64; i++) {
+        unsigned char c = (unsigned char)ext[i];
+        if (c < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+            continue;
+        out.push_back((char)c);
+    }
+    return out;
 }
 
 bool same_unix_file(const std::string &a, const std::string &b)
@@ -4569,7 +4828,11 @@ template <class C> size_t calc_entry_bytes(const CacheEntry &e,
                                            std::vector<C> &v_hdr,
                                            std::vector<C> &v_ext)
 {
-    v_url = encode_str<C>(e.url);
+    if constexpr (std::is_same_v<C, char>) {
+        v_url.assign(e.url.begin(), e.url.end());
+    } else {
+        v_url = utf8_to_w(!e.url_w.empty() ? e.url_w : e.url);
+    }
     if (!e.local_file_win.empty()) v_file = encode_str<C>(e.local_file_win);
     if (!e.headers.empty()) v_hdr = encode_str<C>(e.headers);
     if (!e.ext.empty()) v_ext = encode_str<C>(e.ext);
@@ -4717,7 +4980,7 @@ template <class C> BOOL cache_create_entry(const std::string &url, DWORD expecte
 BOOL cache_commit_entry(const std::string &url, const std::string &local_file_win,
                         CacheFT expire_ft, CacheFT mod_ft, DWORD entry_type,
                         const std::string &headers, const std::string &ext_in,
-                        const std::string &orig_url)
+                        const std::string &orig_url, const std::string &url_w = std::string())
 {
     if (url.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 
@@ -4740,9 +5003,17 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
     ensure_cache_init_locked();
 
     /* Retire or clean up any previous entry with the same URL */
+    bool had_old = false;
+    DWORD old_type = 0, old_hit = 0, old_exempt = 0;
+    std::string old_url_w;
     auto it = g_cache_entries->find(url);
     if (it != g_cache_entries->end()) {
+        had_old = true;
         CacheEntry old = std::move(it->second);
+        old_type = old.entry_type & ~0x00400000u /* PENDING_DELETE_CACHE_ENTRY */;
+        old_hit = old.hit_rate;
+        old_exempt = old.exempt_delta;
+        old_url_w = old.url_w;
         g_cache_entries->erase(it);
         if (old.lock_count > 0) {
             if (same_unix_file(old.local_file_unix, local_unix)) old.owned_file = false;
@@ -4763,17 +5034,23 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
     CacheEntry e;
     e.id = g_cache_entry_seq++;
     e.url = url;
+    e.url_w = !url_w.empty() ? url_w : old_url_w;
     e.local_file_win = local_file_win;
     e.local_file_unix = local_unix;
     e.file_size = fsz;
-    e.entry_type = entry_type ? entry_type : UC_NORMAL_ENTRY;
-    e.hit_rate = 1;
+    DWORD eff_type = entry_type ? entry_type : UC_NORMAL_ENTRY;
+    if (local_file_win.empty() && !(eff_type & 0x00000004u /* STICKY_CACHE_ENTRY */))
+        eff_type |= UC_URLHISTORY_ENTRY;
+    e.entry_type = had_old ? (old_type | eff_type) : eff_type;
+    e.hit_rate = had_old ? (old_hit + 1) : 1;
+    if (e.entry_type & 0x00000004u /* STICKY_CACHE_ENTRY */)
+        e.exempt_delta = (had_old && old_exempt) ? old_exempt : 86400u;
     e.last_modified = ft_to_u64(mod_ft);
     e.expire_time = ft_to_u64(expire_ft);
     e.last_access = now;
     e.last_sync = now;
     e.headers = headers;
-    e.ext = !ext_in.empty() ? sanitize_ext(ext_in) : extract_ext_from_path(local_file_win);
+    e.ext = !ext_in.empty() ? clean_ext_display(ext_in) : extract_ext_from_path(local_file_win);
     e.original_url = orig_url;
     e.owned_file = !local_unix.empty() && is_inside_dir(local_unix, g_cache_dir_unix);
 
@@ -4786,7 +5063,9 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
 
 template <class C> BOOL cache_get_info(const std::string &url, void *info, DWORD *cb)
 {
-    if (url.empty() || !cb || !tt_mem_writable(cb, sizeof *cb) || (info && *cb == 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (cb && !tt_mem_writable(cb, sizeof *cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (info && (!cb || *cb == 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (url.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
     auto it = g_cache_entries->find(url);
@@ -4794,6 +5073,11 @@ template <class C> BOOL cache_get_info(const std::string &url, void *info, DWORD
         pthread_mutex_unlock(&g_cache_mu);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
+    }
+    if (!info && !cb) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(0);
+        return TRUE;
     }
     BOOL ok = pack_entry_info<C>(it->second, info, cb);
     pthread_mutex_unlock(&g_cache_mu);
@@ -4848,9 +5132,13 @@ template <class C> BOOL cache_retrieve_file(const std::string &url, void *info, 
         return FALSE;
     }
     CacheEntry &e = it->second;
+    if (e.local_file_unix.empty()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(13 /* ERROR_INVALID_DATA */);
+        return FALSE;
+    }
     struct stat fst;
-    if (e.local_file_unix.empty() ||
-        (e.owned_file ? lstat(e.local_file_unix.c_str(), &fst) : stat(e.local_file_unix.c_str(), &fst)) != 0 ||
+    if ((e.owned_file ? lstat(e.local_file_unix.c_str(), &fst) : stat(e.local_file_unix.c_str(), &fst)) != 0 ||
         !S_ISREG(fst.st_mode)) {
         pthread_mutex_unlock(&g_cache_mu);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -4879,20 +5167,34 @@ BOOL cache_unlock_file(const std::string &url, DWORD reserved)
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
 
+    std::string del_win, del_unix;
     auto it = g_cache_entries->find(url);
     if (it != g_cache_entries->end() && it->second.lock_count > 0) {
         it->second.lock_count--;
+        if (it->second.lock_count == 0 && (it->second.entry_type & 0x00400000u /* PENDING_DELETE_CACHE_ENTRY */)) {
+            if (it->second.owned_file) {
+                del_win = it->second.local_file_win;
+                del_unix = it->second.local_file_unix;
+            }
+            g_cache_entries->erase(it);
+            save_index_locked();
+        }
         pthread_mutex_unlock(&g_cache_mu);
+        if (!del_unix.empty()) delete_cache_file_unlocked(del_win, del_unix);
         return TRUE;
     }
     for (auto rit = g_cache_retired->begin(); rit != g_cache_retired->end(); ++rit) {
         if (rit->url == url && rit->lock_count > 0) {
             rit->lock_count--;
             if (rit->lock_count == 0) {
-                if (rit->owned_file) safe_unlink_cache_file(rit->local_file_unix);
+                if (rit->owned_file) {
+                    del_win = rit->local_file_win;
+                    del_unix = rit->local_file_unix;
+                }
                 g_cache_retired->erase(rit);
             }
             pthread_mutex_unlock(&g_cache_mu);
+            if (!del_unix.empty()) delete_cache_file_unlocked(del_win, del_unix);
             return TRUE;
         }
     }
@@ -4975,16 +5277,18 @@ BOOL cache_delete_entry(const std::string &url)
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
+    if (it->second.lock_count > 0) {
+        it->second.entry_type |= 0x00400000u /* PENDING_DELETE_CACHE_ENTRY */;
+        save_index_locked();
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
+        return FALSE;
+    }
     CacheEntry e = std::move(it->second);
     g_cache_entries->erase(it);
-    if (e.lock_count > 0) {
-        /* Mark delete-on-unlock: keep file on disk until last Retrieve/Stream lock releases */
-        g_cache_retired->push_back(std::move(e));
-    } else if (e.owned_file) {
-        safe_unlink_cache_file(e.local_file_unix);
-    }
     save_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
+    if (e.owned_file) delete_cache_file_unlocked(e.local_file_win, e.local_file_unix);
     return TRUE;
 }
 
@@ -5074,17 +5378,25 @@ template <class C> BOOL cache_find_next(HANDLE h, void *info, DWORD *cb)
 
 static WINAPI BOOL tt_CreateUrlCacheEntryW(const WCHAR *url, DWORD expected_size, const WCHAR *ext, WCHAR *file_name, DWORD reserved)
 {
-    return cache_create_entry<WCHAR>(u8(url), expected_size, u8(ext), file_name, reserved);
+    std::string su, ow, se; DWORD err = ERROR_INVALID_PARAMETER;
+    if (!cache_encode_url_w(url, su, ow, &err) || !safe_u8(ext, se)) { tt_set_last_error(err); return FALSE; }
+    return cache_create_entry<WCHAR>(su, expected_size, se, file_name, reserved);
 }
 static WINAPI BOOL tt_CreateUrlCacheEntryA(const char *url, DWORD expected_size, const char *ext, char *file_name, DWORD reserved)
 {
-    return cache_create_entry<char>(a8(url), expected_size, a8(ext), file_name, reserved);
+    std::string su, se;
+    if (!url || !safe_raw_a(url, su) || !safe_a8(ext, se)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_create_entry<char>(su, expected_size, se, file_name, reserved);
 }
 static WINAPI BOOL tt_CommitUrlCacheEntryW(const WCHAR *url, const WCHAR *local_file,
                                            CacheFT expire_ft, CacheFT mod_ft, DWORD entry_type,
                                            const WCHAR *hdrs, DWORD hdr_chars,
                                            const WCHAR *ext, const WCHAR *orig_url)
 {
+    std::string su, ow, sf, se, so; DWORD err = ERROR_INVALID_PARAMETER;
+    if (!cache_encode_url_w(url, su, ow, &err) || !safe_u8(local_file, sf) || !safe_u8(ext, se) || !safe_u8(orig_url, so)) {
+        tt_set_last_error(err); return FALSE;
+    }
     std::string h;
     if (hdrs) {
         if (hdr_chars > (16u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -5095,13 +5407,17 @@ static WINAPI BOOL tt_CommitUrlCacheEntryW(const WCHAR *url, const WCHAR *local_
         h = hdr_chars ? u8(hdrs, (int)hdr_chars) : u8(hdrs);
         while (!h.empty() && h.back() == '\0') h.pop_back();
     }
-    return cache_commit_entry(u8(url), u8(local_file), expire_ft, mod_ft, entry_type, h, u8(ext), u8(orig_url));
+    return cache_commit_entry(su, sf, expire_ft, mod_ft, entry_type, h, se, so, ow);
 }
 static WINAPI BOOL tt_CommitUrlCacheEntryA(const char *url, const char *local_file,
                                            CacheFT expire_ft, CacheFT mod_ft, DWORD entry_type,
                                            const BYTE *hdrs, DWORD hdr_bytes,
                                            const char *ext, const char *orig_url)
 {
+    std::string su, sf, se, so;
+    if (!url || !safe_raw_a(url, su) || !safe_a8(local_file, sf) || !safe_a8(ext, se) || !safe_a8(orig_url, so)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     std::string h;
     if (hdrs) {
         if (hdr_bytes > (16u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -5112,19 +5428,21 @@ static WINAPI BOOL tt_CommitUrlCacheEntryA(const char *url, const char *local_fi
         h = hdr_bytes ? a8((const char *)hdrs, (int)hdr_bytes) : a8((const char *)hdrs);
         while (!h.empty() && h.back() == '\0') h.pop_back();
     }
-    return cache_commit_entry(a8(url), a8(local_file), expire_ft, mod_ft, entry_type, h, a8(ext), a8(orig_url));
+    return cache_commit_entry(su, sf, expire_ft, mod_ft, entry_type, h, se, so);
 }
 static WINAPI BOOL tt_GetUrlCacheEntryInfoExW(const WCHAR *url, void *info, DWORD *cb, WCHAR *redir, DWORD *cb_redir, void *reserved, DWORD flags)
 {
     (void)flags;
-    if (!url || !*url || redir || cb_redir || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return cache_get_info<WCHAR>(u8(url), info, cb);
+    std::string su, ow; DWORD err = ERROR_INVALID_PARAMETER;
+    if (!url || redir || cb_redir || reserved || !cache_encode_url_w(url, su, ow, &err)) { tt_set_last_error(err); return FALSE; }
+    return cache_get_info<WCHAR>(su, info, cb);
 }
 static WINAPI BOOL tt_GetUrlCacheEntryInfoExA(const char *url, void *info, DWORD *cb, char *redir, DWORD *cb_redir, void *reserved, DWORD flags)
 {
     (void)flags;
-    if (!url || !*url || redir || cb_redir || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return cache_get_info<char>(a8(url), info, cb);
+    std::string su;
+    if (!url || redir || cb_redir || reserved || !safe_raw_a(url, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_get_info<char>(su, info, cb);
 }
 static WINAPI BOOL tt_GetUrlCacheEntryInfoW(const WCHAR *url, void *info, DWORD *cb)
 {
@@ -5136,27 +5454,39 @@ static WINAPI BOOL tt_GetUrlCacheEntryInfoA(const char *url, void *info, DWORD *
 }
 static WINAPI BOOL tt_SetUrlCacheEntryInfoW(const WCHAR *url, const CacheEntryInfo<WCHAR> *info, DWORD fc)
 {
-    return cache_set_info<WCHAR>(u8(url), info, fc);
+    std::string su, ow; DWORD err = ERROR_INVALID_PARAMETER;
+    if (!cache_encode_url_w(url, su, ow, &err) || su.empty()) { tt_set_last_error(err); return FALSE; }
+    return cache_set_info<WCHAR>(su, info, fc);
 }
 static WINAPI BOOL tt_SetUrlCacheEntryInfoA(const char *url, const CacheEntryInfo<char> *info, DWORD fc)
 {
-    return cache_set_info<char>(a8(url), info, fc);
+    std::string su;
+    if (!url || !safe_raw_a(url, su) || su.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_set_info<char>(su, info, fc);
 }
 static WINAPI BOOL tt_RetrieveUrlCacheEntryFileW(const WCHAR *url, void *info, DWORD *cb, DWORD reserved)
 {
-    return cache_retrieve_file<WCHAR>(u8(url), info, cb, reserved);
+    std::string su, ow; DWORD err = ERROR_INVALID_PARAMETER;
+    if (!cache_encode_url_w(url, su, ow, &err) || su.empty()) { tt_set_last_error(err); return FALSE; }
+    return cache_retrieve_file<WCHAR>(su, info, cb, reserved);
 }
 static WINAPI BOOL tt_RetrieveUrlCacheEntryFileA(const char *url, void *info, DWORD *cb, DWORD reserved)
 {
-    return cache_retrieve_file<char>(a8(url), info, cb, reserved);
+    std::string su;
+    if (!url || !safe_raw_a(url, su) || su.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_retrieve_file<char>(su, info, cb, reserved);
 }
 static WINAPI BOOL tt_UnlockUrlCacheEntryFileW(const WCHAR *url, DWORD reserved)
 {
-    return cache_unlock_file(u8(url), reserved);
+    std::string su, ow; DWORD err = ERROR_INVALID_PARAMETER;
+    if (!url || reserved != 0 || !cache_encode_url_w(url, su, ow, &err) || su.empty()) { tt_set_last_error(err); return FALSE; }
+    return cache_unlock_file(su, reserved);
 }
 static WINAPI BOOL tt_UnlockUrlCacheEntryFileA(const char *url, DWORD reserved)
 {
-    return cache_unlock_file(a8(url), reserved);
+    std::string su;
+    if (!url || reserved != 0 || !safe_raw_a(url, su) || su.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_unlock_file(su, reserved);
 }
 static WINAPI BOOL tt_UnlockUrlCacheEntryFile(const char *url, DWORD reserved)
 {
@@ -5164,11 +5494,15 @@ static WINAPI BOOL tt_UnlockUrlCacheEntryFile(const char *url, DWORD reserved)
 }
 static WINAPI HANDLE tt_RetrieveUrlCacheEntryStreamW(const WCHAR *url, void *info, DWORD *cb, BOOL random_read, DWORD reserved)
 {
-    return cache_retrieve_stream<WCHAR>(u8(url), info, cb, random_read, reserved);
+    std::string su, ow; DWORD err = ERROR_INVALID_PARAMETER;
+    if (!cache_encode_url_w(url, su, ow, &err) || su.empty()) { tt_set_last_error(err); return nullptr; }
+    return cache_retrieve_stream<WCHAR>(su, info, cb, random_read, reserved);
 }
 static WINAPI HANDLE tt_RetrieveUrlCacheEntryStreamA(const char *url, void *info, DWORD *cb, BOOL random_read, DWORD reserved)
 {
-    return cache_retrieve_stream<char>(a8(url), info, cb, random_read, reserved);
+    std::string su;
+    if (!url || !safe_raw_a(url, su) || su.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return cache_retrieve_stream<char>(su, info, cb, random_read, reserved);
 }
 static WINAPI BOOL tt_ReadUrlCacheEntryStream(HANDLE h, DWORD loc, void *buf, DWORD *len, DWORD reserved)
 {
@@ -5225,9 +5559,18 @@ static WINAPI BOOL tt_UnlockUrlCacheEntryStream(HANDLE h, DWORD reserved)
     if (st->fd >= 0) close(st->fd);
 
     bool found = false;
+    std::string del_win, del_unix;
     auto eit = g_cache_entries->find(st->url);
     if (eit != g_cache_entries->end() && eit->second.id == st->entry_id && eit->second.lock_count > 0) {
         eit->second.lock_count--;
+        if (eit->second.lock_count == 0 && (eit->second.entry_type & 0x00400000u /* PENDING_DELETE_CACHE_ENTRY */)) {
+            if (eit->second.owned_file && !eit->second.local_file_unix.empty()) {
+                del_win = eit->second.local_file_win;
+                del_unix = eit->second.local_file_unix;
+            }
+            g_cache_entries->erase(eit);
+            save_index_locked();
+        }
         found = true;
     }
     if (!found) {
@@ -5235,7 +5578,10 @@ static WINAPI BOOL tt_UnlockUrlCacheEntryStream(HANDLE h, DWORD reserved)
             if (rit->id == st->entry_id && rit->lock_count > 0) {
                 rit->lock_count--;
                 if (rit->lock_count == 0) {
-                    if (rit->owned_file) safe_unlink_cache_file(rit->local_file_unix);
+                    if (rit->owned_file && !rit->local_file_unix.empty()) {
+                        del_win = rit->local_file_win;
+                        del_unix = rit->local_file_unix;
+                    }
                     g_cache_retired->erase(rit);
                 }
                 break;
@@ -5244,15 +5590,20 @@ static WINAPI BOOL tt_UnlockUrlCacheEntryStream(HANDLE h, DWORD reserved)
     }
     delete st;
     pthread_mutex_unlock(&g_cache_mu);
+    if (!del_unix.empty()) delete_cache_file_unlocked(del_win, del_unix);
     return TRUE;
 }
 static WINAPI BOOL tt_DeleteUrlCacheEntryW(const WCHAR *url)
 {
-    return cache_delete_entry(u8(url));
+    std::string su, ow; DWORD err = ERROR_INVALID_PARAMETER;
+    if (!cache_encode_url_w(url, su, ow, &err) || su.empty()) { tt_set_last_error(err); return FALSE; }
+    return cache_delete_entry(su);
 }
 static WINAPI BOOL tt_DeleteUrlCacheEntryA(const char *url)
 {
-    return cache_delete_entry(a8(url));
+    std::string su;
+    if (!url || !safe_raw_a(url, su) || su.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_delete_entry(su);
 }
 static WINAPI BOOL tt_DeleteUrlCacheEntry(const char *url) { return tt_DeleteUrlCacheEntryA(url); }
 static WINAPI HANDLE tt_FindFirstUrlCacheEntryW(const WCHAR *pattern, void *info, DWORD *cb)
@@ -5806,8 +6157,9 @@ template <class C> static BOOL get_config_info_impl(CacheConfigInfo<C> *info, DW
         if (kv.second.exempt_delta) exempt_bytes += kv.second.file_size;
     }
     ULONGLONG normal_bytes = (total_bytes >= exempt_bytes) ? (total_bytes - exempt_bytes) : 0;
+    DWORD saved_sz = info->dwStructSize;
     memset(info, 0, sizeof *info);
-    info->dwStructSize = (DWORD)sizeof *info;
+    info->dwStructSize = saved_sz;
     info->dwContainer = 0;
     info->dwQuota = g_cache_quota_kb;
     info->fPerUser = TRUE;
@@ -5816,7 +6168,13 @@ template <class C> static BOOL get_config_info_impl(CacheConfigInfo<C> *info, DW
     info->dwCacheSize = (DWORD)((total_bytes + 1023ull) / 1024ull);
     info->dwNormalUsage = (DWORD)((normal_bytes + 1023ull) / 1024ull);
     info->dwExemptUsage = (DWORD)((exempt_bytes + 1023ull) / 1024ull);
-    std::string p = g_cache_dir_win + "\\Content";
+    std::string win_parent = g_cache_dir_win;
+    size_t bsl = win_parent.rfind('\\');
+    if (bsl != std::string::npos) win_parent.resize(bsl);
+    std::string p;
+    if (fc == 0x00000200u /* CACHE_CONFIG_COOKIES_PATHS_FC */) p = win_parent + "\\INetCookies\\";
+    else if (fc == 0x00000400u /* CACHE_CONFIG_HISTORY_PATHS_FC */) p = win_parent + "\\History\\History.IE5\\";
+    else p = g_cache_dir_win + "\\IE\\";
     if constexpr (std::is_same_v<C, char>) {
         std::string a = ua8(p);
         size_t n = std::min(a.size(), (size_t)MAX_PATH - 1);
@@ -5835,6 +6193,30 @@ template <class C> static BOOL get_config_info_impl(CacheConfigInfo<C> *info, DW
 }
 static WINAPI BOOL tt_GetUrlCacheConfigInfoA(CacheConfigInfo<char> *i, DWORD *cb, DWORD fc) { return get_config_info_impl<char>(i, cb, fc); }
 static WINAPI BOOL tt_GetUrlCacheConfigInfoW(CacheConfigInfo<WCHAR> *i, DWORD *cb, DWORD fc) { return get_config_info_impl<WCHAR>(i, cb, fc); }
+static WINAPI BOOL tt_GetDiskInfoA(const char *path, DWORD *cluster_size, ULONGLONG *free_bytes, ULONGLONG *total_bytes)
+{
+    std::string ps;
+    if (!path || !safe_a8(path, ps) || ps.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((cluster_size && !tt_mem_writable(cluster_size, sizeof *cluster_size)) ||
+        (free_bytes && !tt_mem_writable(free_bytes, sizeof *free_bytes)) ||
+        (total_bytes && !tt_mem_writable(total_bytes, sizeof *total_bytes))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    auto gdfs_ex = (BOOL (WINAPI *)(const char *, ULONGLONG *, ULONGLONG *, ULONGLONG *))tt_builtin_lookup("kernel32", "GetDiskFreeSpaceExA");
+    auto gdfs = (BOOL (WINAPI *)(const char *, DWORD *, DWORD *, DWORD *, DWORD *))tt_builtin_lookup("kernel32", "GetDiskFreeSpaceA");
+    ULONGLONG avail = 0, total = 0, free_all = 0;
+    if (!gdfs_ex || !gdfs_ex(path, &avail, &total, &free_all)) {
+        if (tt_get_last_error() == 0) tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
+    DWORD spc = 8, bps = 512, fc_dummy = 0, tc_dummy = 0;
+    if (gdfs) gdfs(path, &spc, &bps, &fc_dummy, &tc_dummy);
+    if (cluster_size) *cluster_size = spc * bps;
+    if (free_bytes) *free_bytes = avail;
+    if (total_bytes) *total_bytes = total;
+    tt_set_last_error(0);
+    return TRUE;
+}
 
 template <class C> static BOOL set_config_info_impl(CacheConfigInfo<C> *info, DWORD fc)
 {
@@ -7567,7 +7949,6 @@ static WINAPI const char *tt__GetFileExtensionFromUrl(const char *url, DWORD url
 
 static WINAPI BOOL tt_wininet_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 static WINAPI BOOL tt_wininet_ord_stub2(ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-static WINAPI BOOL tt_wininet_ord_stub4(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 TT_EXPORTS("wininet", wininet,
     TT_X(FtpGetFileEx), TT_X(FtpPutFileEx), TT_X(GetUrlCacheHeaderData), TT_X(SetUrlCacheHeaderData), TT_X(InternetWriteFileExA),
@@ -7651,6 +8032,7 @@ TT_EXPORTS("wininet", wininet,
     TT_X(FindFirstUrlCacheContainerW), TT_X(FindFirstUrlCacheContainerA),
     TT_X(FindNextUrlCacheContainerW), TT_X(FindNextUrlCacheContainerA),
     TT_X(GetUrlCacheConfigInfoW), TT_X(GetUrlCacheConfigInfoA),
+    TT_X(GetDiskInfoA),
     TT_X(SetUrlCacheConfigInfoW), TT_X(SetUrlCacheConfigInfoA),
     TT_X(FreeUrlCacheSpaceW), TT_X(FreeUrlCacheSpaceA),
     TT_X(IsUrlCacheEntryExpiredW), TT_X(IsUrlCacheEntryExpiredA),
@@ -7677,7 +8059,7 @@ TT_EXPORTS("wininet", wininet,
     TT_X(UrlCacheGetGlobalLimit), TT_X(UrlCacheReadEntryStream), TT_X(UrlCacheReloadSettings), TT_X(UrlCacheRetrieveEntryFile),
     TT_X(UrlCacheRetrieveEntryStream), TT_X(UrlCacheServer), TT_X(UrlCacheSetGlobalLimit), TT_X(UrlCacheUpdateEntryExtraData),
     TT_X(_GetFileExtensionFromUrl),
-    { "#101", (void *)tt_wininet_ord_stub }, { "#102", (void *)tt_wininet_ord_stub4 }, { "#103", (void *)tt_wininet_ord_stub },
+    { "#101", (void *)tt_wininet_ord_stub }, { "#103", (void *)tt_wininet_ord_stub },
     { "#104", (void *)tt_wininet_ord_stub }, { "#105", (void *)tt_wininet_ord_stub }, { "#108", (void *)tt_wininet_ord_stub },
     { "#109", (void *)tt_wininet_ord_stub }, { "#110", (void *)tt_wininet_ord_stub }, { "#111", (void *)tt_wininet_ord_stub },
     { "#112", (void *)tt_wininet_ord_stub }, { "#116", (void *)tt_wininet_ord_stub }, { "#117", (void *)tt_wininet_ord_stub2 },

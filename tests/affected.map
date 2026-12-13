@@ -1441,3 +1441,8 @@ src/atom.cpp              ^(atom|ntdll|wave_905)\b
 src/loader_api.cpp        ^(ntdll|wave_905)\b
 src/seh.cpp               ^(seh|wave_905)\b
 src/seh_asm.S             ^(seh|wave_905)\b
+tests/wave_907.c          ^wave_907\b
+src/urlmon.cpp            ^(urlmon|wave_863|wave_907)\b
+src/wininet.cpp           ^(wininet|wave_884|wave_889|wave_907)\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_907)\b
+src/http.cpp              ^(wininet|winhttp|winhttpws|urlmon|wave_907)\b

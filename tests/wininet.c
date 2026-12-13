@@ -405,20 +405,25 @@ static void crack_tests(void)
         /* InternetCanonicalizeUrlW: WCHAR count and ICU_NO_ENCODE UTF-16 fidelity */
         const WCHAR *raw_u = L"https://example.com/caf\x00E9 bar";
         const WCHAR *esc_u = L"https://example.com/caf%C3%A9%20bar";
-        DWORD clen = 0;
+        WCHAR tiny[1] = { 0 };
+        DWORD clen = 1;
         SetLastError(0);
-        CHECK(!InternetCanonicalizeUrlW(raw_u, NULL, &clen, 0) &&
+        CHECK(!InternetCanonicalizeUrlW(raw_u, NULL, &clen, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "CanonicalizeUrlW NULL out -> ERROR_INVALID_PARAMETER");
+        clen = 1;
+        SetLastError(0);
+        CHECK(!InternetCanonicalizeUrlW(raw_u, tiny, &clen, 0) &&
               GetLastError() == ERROR_INSUFFICIENT_BUFFER && clen == (DWORD)wcslen(esc_u) + 1,
-              "CanonicalizeUrlW escaped NULL len=%lu want=%lu", clen, (unsigned long)(wcslen(esc_u) + 1));
+              "CanonicalizeUrlW escaped tiny len=%lu want=%lu", clen, (unsigned long)(wcslen(esc_u) + 1));
         WCHAR cout[128] = { 0 };
         CHECK(InternetCanonicalizeUrlW(raw_u, cout, &clen, 0) && clen == (DWORD)wcslen(esc_u) && !wcscmp(cout, esc_u),
               "CanonicalizeUrlW escaped exact len=%lu", clen);
 
-        DWORD nlen = 0;
+        DWORD nlen = 1;
         SetLastError(0);
-        CHECK(!InternetCanonicalizeUrlW(raw_u, NULL, &nlen, ICU_NO_ENCODE) &&
+        CHECK(!InternetCanonicalizeUrlW(raw_u, tiny, &nlen, ICU_NO_ENCODE) &&
               GetLastError() == ERROR_INSUFFICIENT_BUFFER && nlen == (DWORD)wcslen(raw_u) + 1,
-              "CanonicalizeUrlW NO_ENCODE NULL len=%lu want=%lu", nlen, (unsigned long)(wcslen(raw_u) + 1));
+              "CanonicalizeUrlW NO_ENCODE tiny len=%lu want=%lu", nlen, (unsigned long)(wcslen(raw_u) + 1));
         memset(cout, 0, sizeof cout);
         CHECK(InternetCanonicalizeUrlW(raw_u, cout, &nlen, ICU_NO_ENCODE) && nlen == (DWORD)wcslen(raw_u) && !wcscmp(cout, raw_u),
               "CanonicalizeUrlW NO_ENCODE exact len=%lu", nlen);
@@ -666,13 +671,14 @@ static void url_cache_tests(void)
 
         BYTE buf[2048]; DWORD cb = sizeof buf;
         CHECK(RetrieveUrlCacheEntryFileW(url2_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, 0), "RetrieveFileW locked");
-        CHECK(DeleteUrlCacheEntryW(url2_w), "DeleteEntryW while locked");
+        SetLastError(0);
+        CHECK(!DeleteUrlCacheEntryW(url2_w) && GetLastError() == ERROR_SHARING_VIOLATION, "DeleteEntryW while locked");
 
-        /* Logically deleted from index, but backing file stays on disk until Unlock */
+        /* Marked PENDING_DELETE_CACHE_ENTRY (0x400000); backing file stays on disk until Unlock */
         cb = sizeof buf;
         SetLastError(0);
-        CHECK(!GetUrlCacheEntryInfoW(url2_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb) &&
-              GetLastError() == ERROR_FILE_NOT_FOUND, "GetInfoW after locked delete");
+        CHECK(GetUrlCacheEntryInfoW(url2_w, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb) &&
+              (((LPINTERNET_CACHE_ENTRY_INFOW)buf)->CacheEntryType & 0x00400000u), "GetInfoW after locked delete");
         CHECK(GetFileAttributesW(wfile2) != INVALID_FILE_ATTRIBUTES, "locked file still exists before unlock");
 
         CHECK(UnlockUrlCacheEntryFileW(url2_w, 0), "UnlockFileW triggers physical delete");
@@ -689,7 +695,9 @@ static void url_cache_tests(void)
         HANDLE hs = RetrieveUrlCacheEntryStreamA("https://cache-test.example/locked_stream.bin",
                                                  (LPINTERNET_CACHE_ENTRY_INFOA)buf, &cb, TRUE, 0);
         CHECK(hs != NULL, "RetrieveStreamA locked");
-        CHECK(DeleteUrlCacheEntryA("https://cache-test.example/locked_stream.bin"), "DeleteEntryA while stream open");
+        SetLastError(0);
+        CHECK(!DeleteUrlCacheEntryA("https://cache-test.example/locked_stream.bin") &&
+              GetLastError() == ERROR_SHARING_VIOLATION, "DeleteEntryA while stream open");
         CHECK(GetFileAttributesA(afile2) != INVALID_FILE_ATTRIBUTES, "stream file still exists before unlock");
         char sb[32] = { 0 }; DWORD rd = 11;
         CHECK(ReadUrlCacheEntryStream(hs, 0, sb, &rd, 0) && rd == 11 && !memcmp(sb, "STREAM_KEEP", 11),
@@ -785,7 +793,8 @@ static void url_cache_tests(void)
         CHECK(CommitUrlCacheEntryW(url_m4, wfile_m4, ft_exp, ft_mod, NORMAL_CACHE_ENTRY, NULL, 0, L"dat", NULL), "M4 commit #1");
         BYTE buf[2048]; DWORD cb = sizeof buf;
         CHECK(RetrieveUrlCacheEntryFileW(url_m4, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, 0), "M4 lock #1");
-        CHECK(DeleteUrlCacheEntryW(url_m4), "M4 delete while locked");
+        SetLastError(0);
+        CHECK(!DeleteUrlCacheEntryW(url_m4) && GetLastError() == ERROR_SHARING_VIOLATION, "M4 delete while locked");
         CHECK(CommitUrlCacheEntryW(url_m4, wfile_m4, ft_exp, ft_mod, NORMAL_CACHE_ENTRY, NULL, 0, L"dat", NULL), "M4 recommit same file");
         CHECK(UnlockUrlCacheEntryFileW(url_m4, 0), "M4 unlock retired entry");
         CHECK(GetFileAttributesW(wfile_m4) != INVALID_FILE_ATTRIBUTES, "M4 live file survived retired unlock");
@@ -795,14 +804,14 @@ static void url_cache_tests(void)
         CHECK(DeleteUrlCacheEntryW(url_m4), "M4 final delete");
         CHECK(GetFileAttributesW(wfile_m4) == INVALID_FILE_ATTRIBUTES, "M4 final file deleted");
 
-        /* L2: RetrieveUrlCacheEntryFile on metadata-only entry (no local file) fails with ERROR_FILE_NOT_FOUND */
+        /* L2: RetrieveUrlCacheEntryFile on metadata-only entry (no local file) fails with ERROR_INVALID_DATA */
         const WCHAR *url_nf = L"https://cache-test.example/no-backing-file";
         DeleteUrlCacheEntryW(url_nf);
         CHECK(CommitUrlCacheEntryW(url_nf, NULL, ft_exp, ft_mod, NORMAL_CACHE_ENTRY, NULL, 0, NULL, NULL), "L2 commit no-file");
         cb = sizeof buf;
         SetLastError(0);
         CHECK(!RetrieveUrlCacheEntryFileW(url_nf, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb, 0) &&
-              GetLastError() == ERROR_FILE_NOT_FOUND, "L2 retrieve no-file err=%lu", GetLastError());
+              GetLastError() == ERROR_INVALID_DATA, "L2 retrieve no-file err=%lu", GetLastError());
         CHECK(DeleteUrlCacheEntryW(url_nf), "L2 delete no-file");
     }
 
