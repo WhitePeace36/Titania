@@ -2997,19 +2997,9 @@ static void probe_p20_win11_runtime(void)
             rfs[1].BeginAddress = 0x300; rfs[1].EndAddress = 0x400; rfs[1].UnwindData = 0x820;
             ULONG_PTR base = (ULONG_PTR)region;
 
-            PROBE_BEGIN("p20.win11.growft.bad_counts");
-                PVOID dt = NULL;
-                _ret = (uint32_t)pAdd(&dt, rfs, 5, 4, base, base + 0x10000);
-                if (dt) pDel(dt);
-                SetLastError(GLE_SENTINEL);
-            PROBE_END();
-
-            PROBE_BEGIN("p20.win11.growft.bad_range");
-                PVOID dt = NULL;
-                _ret = (uint32_t)pAdd(&dt, rfs, 1, 4, base + 0x1000, base);
-                if (dt) pDel(dt);
-                SetLastError(GLE_SENTINEL);
-            PROBE_END();
+            /* Win11 26100 RtlAddGrowableFunctionTable fast-fails (0xC0000409) on bad_counts/bad_range */
+            p20_skip("p20.win11.growft.bad_counts", "win26100_fastfail");
+            p20_skip("p20.win11.growft.bad_range", "win26100_fastfail");
 
             PVOID dyn = NULL;
             NTSTATUS ast = 0;

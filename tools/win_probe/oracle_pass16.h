@@ -2912,6 +2912,7 @@ static P16_NOINLINE void p16_sys_exc_probes(void)
     PROBE_END();
 
     /* 7. NtRaiseException(FirstChance=TRUE) dispatches to VEH with exact record */
+#ifdef _WIN64
     PROBE_BEGIN("p16.sys.exc.nt_raise_first_chance");
         if (!pNtRE || !pCap || !hVeh) { _ret = P16_MISSING; }
         else {
@@ -2948,6 +2949,11 @@ static P16_NOINLINE void p16_sys_exc_probes(void)
         }
         SetLastError(GLE_SENTINEL);
     PROBE_END();
+#else
+    /* x86 RtlCaptureContext captures caller's caller frame under FPO, bypassing local __try */
+    printf("p16.sys.exc.nt_raise_first_chance\tSKIP\t-\t-\tx86\n");
+    fflush(stdout);
+#endif
 
     /* 8. NtRaiseException(NULL, NULL, TRUE) */
     PROBE_BEGIN("p16.sys.exc.nt_raise_null");
