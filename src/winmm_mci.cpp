@@ -62,14 +62,19 @@ constexpr UINT MCI_OPEN = 0x803, MCI_CLOSE = 0x804, MCI_ESCAPE = 0x805, MCI_PLAY
     MCI_BREAK = 0x811, MCI_SAVE = 0x813, MCI_STATUS = 0x814, MCI_CUE = 0x830, MCI_REALIZE = 0x840, MCI_WINDOW = 0x841, MCI_PUT = 0x842,
     MCI_WHERE = 0x843, MCI_FREEZE = 0x844, MCI_UNFREEZE = 0x845, MCI_LOAD = 0x850, MCI_RESUME = 0x855, MCI_DELETE = 0x856, MCI_SOUND = 0x812,
     MCI_SETAUDIO = 0x873;
-constexpr DWORD MCI_NOTIFY = 1, MCI_WAIT = 2, MCI_FROM = 4, MCI_TO = 8, MCI_TRACK = 0x10, MCI_OPEN_SHAREABLE = 0x100, MCI_OPEN_ELEMENT = 0x200,
+constexpr DWORD MCI_NOTIFY = 1, MCI_WAIT = 2, MCI_FROM = 4, MCI_TO = 8, MCI_TRACK = 0x10, MCI_TEST = 0x20, MCI_OPEN_SHAREABLE = 0x100, MCI_OPEN_ELEMENT = 0x200,
     MCI_OPEN_ALIAS = 0x400, MCI_OPEN_ELEMENT_ID = 0x800, MCI_OPEN_TYPE_ID = 0x1000, MCI_OPEN_TYPE = 0x2000, MCI_SEEK_TO_START = 0x100,
     MCI_SEEK_TO_END = 0x200, MCI_STATUS_ITEM = 0x100, MCI_STATUS_START = 0x200, MCI_INFO_PRODUCT = 0x100, MCI_INFO_FILE = 0x200,
     MCI_INFO_MEDIA_UPC = 0x400, MCI_INFO_MEDIA_IDENTITY = 0x800, MCI_INFO_NAME = 0x1000, MCI_INFO_COPYRIGHT = 0x2000,
     MCI_GETDEVCAPS_ITEM = 0x100, MCI_SYSINFO_QUANTITY = 0x100, MCI_SYSINFO_OPEN = 0x200, MCI_SYSINFO_NAME = 0x400,
     MCI_SYSINFO_INSTALLNAME = 0x800, MCI_SET_DOOR_OPEN = 0x100, MCI_SET_DOOR_CLOSED = 0x200, MCI_SET_TIME_FORMAT = 0x400,
     MCI_SET_AUDIO = 0x800, MCI_SET_VIDEO = 0x1000, MCI_SET_ON = 0x2000, MCI_SET_OFF = 0x4000, MCI_SEQ_SET_TEMPO = 0x20000,
-    MCI_DGV_PLAY_REPEAT = 0x10000, MCI_WAVE_OPEN_BUFFER = 0x10000, MCI_SOUND_NAME = 0x100, MCI_WAVE_SET_FORMATTAG = 0x10000,
+    MCI_DGV_OPEN_WS = 0x10000, MCI_DGV_OPEN_PARENT = 0x20000, MCI_DGV_PLAY_REPEAT = 0x10000, MCI_WAVE_OPEN_BUFFER = 0x10000, MCI_SOUND_NAME = 0x100,
+    MCI_DGV_RECT = 0x10000, MCI_DGV_PUT_SOURCE = 0x20000, MCI_DGV_PUT_DESTINATION = 0x40000, MCI_DGV_PUT_WINDOW = 0x200000,
+    MCI_DGV_WHERE_SOURCE = 0x20000, MCI_DGV_WHERE_DESTINATION = 0x40000, MCI_DGV_WHERE_FRAME = 0x80000, MCI_DGV_WHERE_VIDEO = 0x100000, MCI_DGV_WHERE_WINDOW = 0x200000,
+    MCI_DGV_WINDOW_HWND = 0x10000, MCI_DGV_WINDOW_STATE = 0x40000, MCI_DGV_WINDOW_TEXT = 0x80000,
+    MCI_DGV_STEP_REVERSE = 0x10000, MCI_DGV_STEP_FRAMES = 0x20000,
+    MCI_WAVE_SET_FORMATTAG = 0x10000,
     MCI_WAVE_SET_CHANNELS = 0x20000, MCI_WAVE_SET_SAMPLESPERSEC = 0x40000, MCI_WAVE_SET_AVGBYTESPERSEC = 0x80000,
     MCI_WAVE_SET_BLOCKALIGN = 0x100000, MCI_WAVE_SET_BITSPERSAMPLE = 0x200000, MCI_WAVE_INPUT = 0x400000, MCI_WAVE_OUTPUT = 0x800000,
     MCI_WAVE_SET_ALL = 0x3F0000, MCI_DGV_SETAUDIO_LEFT = 0x200000, MCI_DGV_SETAUDIO_RIGHT = 0x400000, MCI_DGV_SETAUDIO_ITEM = 0x800000,
@@ -84,7 +89,7 @@ constexpr DWORD MCI_GETDEVCAPS_CAN_RECORD = 1, MCI_GETDEVCAPS_HAS_AUDIO = 2, MCI
     MCI_GETDEVCAPS_CAN_SAVE = 9;
 constexpr DWORD MCI_MODE_NOT_READY = 524, MCI_MODE_STOP = 525, MCI_MODE_PLAY = 526, MCI_MODE_RECORD = 527, MCI_MODE_SEEK = 528,
     MCI_MODE_PAUSE = 529, MCI_MODE_OPEN = 530;
-constexpr DWORD MCI_FORMAT_MILLISECONDS = 0, MCI_FORMAT_BYTES = 8, MCI_FORMAT_SAMPLES = 9, MCI_SEQ_FORMAT_SONGPTR = 0x4001;
+constexpr DWORD MCI_FORMAT_MILLISECONDS = 0, MCI_FORMAT_FRAMES = 3, MCI_FORMAT_BYTES = 8, MCI_FORMAT_SAMPLES = 9, MCI_SEQ_FORMAT_SONGPTR = 0x4001;
 constexpr UINT MCI_DEVTYPE_CD_AUDIO = 516, MCI_DEVTYPE_DIGITAL_VIDEO = 520, MCI_DEVTYPE_WAVEFORM_AUDIO = 522, MCI_DEVTYPE_SEQUENCER = 523;
 constexpr UINT MCI_ALL_DEVICE_ID = 0xFFFFFFFF, MM_MCINOTIFY = 0x3B9;   /* (MCIDEVICEID)-1 */
 constexpr WPARAM MCI_NOTIFY_SUCCESSFUL = 1, MCI_NOTIFY_SUPERSEDED = 2, MCI_NOTIFY_ABORTED = 4;
@@ -94,6 +99,8 @@ struct GENERIC_PARMS { DWORD_PTR dwCallback; };
 struct OPEN_PARMS { DWORD_PTR dwCallback; UINT wDeviceID; const void *lpstrDeviceType, *lpstrElementName, *lpstrAlias; };
 struct DGV_OPEN_PARMS { DWORD_PTR dwCallback; UINT wDeviceID; const void *lpstrDeviceType, *lpstrElementName, *lpstrAlias; DWORD dwStyle; HWND hWndParent; };
 struct DGV_RECT_PARMS { DWORD_PTR dwCallback; RECT rc; };
+struct DGV_WINDOW_PARMS { DWORD_PTR dwCallback; HWND hWnd; UINT nCmdShow; const void *lpstrText; };
+struct DGV_STEP_PARMS { DWORD_PTR dwCallback; DWORD dwFrames; };
 struct PLAY_PARMS { DWORD_PTR dwCallback; DWORD dwFrom, dwTo; };
 struct SEEK_PARMS { DWORD_PTR dwCallback; DWORD dwTo; };
 struct STATUS_PARMS { DWORD_PTR dwCallback, dwReturn; DWORD dwItem, dwTrack; };
@@ -339,9 +346,12 @@ struct Device {
     void *yield_proc = nullptr;
     DWORD yield_data = 0;
     DWORD_PTR driver_data = 0;
-    /* digital video window */
+    /* digital video window & frame rate */
     int video_w = 0, video_h = 0;
-    HWND video_hwnd = nullptr;
+    double video_fps = 0.0;
+    HWND video_hwnd = nullptr, ext_hwnd = nullptr, child_hwnd = nullptr;
+    bool video_shown = false, has_dest_rc = false;
+    RECT src_rc = {}, dest_rc = {};
 
     Device()
     {
@@ -461,6 +471,9 @@ MCIERROR load_media(Device *d)
         AVCodecParameters *cp = a->fc->streams[i]->codecpar;
         if (cp->codec_type == AVMEDIA_TYPE_VIDEO && cp->width > 0 && cp->height > 0 && !d->video_w) {
             d->video_w = cp->width; d->video_h = cp->height;
+            AVStream *vst = a->fc->streams[i];
+            AVRational fr = vst->avg_frame_rate.num > 0 && vst->avg_frame_rate.den > 0 ? vst->avg_frame_rate : vst->r_frame_rate;
+            if (fr.num > 0 && fr.den > 0) d->video_fps = (double)fr.num / fr.den;
         }
         if (cp->codec_type == AVMEDIA_TYPE_AUDIO && a->si < 0) a->si = (int)i;
     }
@@ -783,11 +796,21 @@ MCIERROR start_player(Device *d)
     return 0;
 }
 
-void destroy_video_hwnd(HWND vh, pthread_mutex_t *lk)
+void destroy_hwnd(HWND h)
 {
-    if (!vh) return;
+    if (!h) return;
+    auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow");
+    if (!dw || !dw(h)) {
+        if (auto pm = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW"))
+            pm(h, 0x0010 /* WM_CLOSE */, 0, 0);
+    }
+}
+void destroy_video_hwnds(HWND vh, HWND ch, pthread_mutex_t *lk)
+{
+    if (!vh && !ch) return;
     if (lk) pthread_mutex_unlock(lk);
-    if (auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) dw(vh);
+    destroy_hwnd(ch);
+    destroy_hwnd(vh);
     if (lk) pthread_mutex_lock(lk);
 }
 /* closes a device; a thread waiting in "play ... wait" frees it when it wakes */
@@ -795,15 +818,15 @@ void destroy(Device *d, pthread_mutex_t *lk = nullptr)
 {
     stop_player(d);
     devices.erase(std::remove(devices.begin(), devices.end(), d), devices.end());
-    HWND vh = d->video_hwnd;
-    d->video_hwnd = nullptr;
+    HWND vh = d->video_hwnd, ch = d->child_hwnd;
+    d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
     if (d->waiters) {
         d->closed = true;
-        destroy_video_hwnd(vh, lk);
+        destroy_video_hwnds(vh, ch, lk);
         return;
     }
     delete d;
-    destroy_video_hwnd(vh, lk);
+    destroy_video_hwnds(vh, ch, lk);
 }
 /* auto-opened devices whose playback ended */
 void reap(pthread_mutex_t *lk = nullptr)
@@ -822,6 +845,7 @@ bool valid_format(Device *d, DWORD f)
 {
     if (f == MCI_FORMAT_MILLISECONDS) return true;
     if (d->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO) return f == MCI_FORMAT_BYTES || f == MCI_FORMAT_SAMPLES;
+    if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO) return f == MCI_FORMAT_FRAMES;
     if (d->devtype == MCI_DEVTYPE_SEQUENCER) return f == MCI_SEQ_FORMAT_SONGPTR;
     return false;
 }
@@ -829,6 +853,7 @@ double to_ms(Device *d, DWORD v)
 {
     const WAVEFORMATEX_ *f = d->wfx();
     switch (d->time_format) {
+    case MCI_FORMAT_FRAMES: { double fps = d->video_fps > 0 ? d->video_fps : 30.0; return (double)v * 1000.0 / fps; }
     case MCI_FORMAT_BYTES: return f && f->nAvgBytesPerSec ? (double)v * 1000.0 / f->nAvgBytesPerSec : 0;
     case MCI_FORMAT_SAMPLES: return f && f->nSamplesPerSec ? (double)v * 1000.0 / f->nSamplesPerSec : 0;
     case MCI_SEQ_FORMAT_SONGPTR: return (double)v * (d->tempo / 4.0) / 1000.0;   /* sixteenth notes at the first tempo */
@@ -839,6 +864,7 @@ DWORD from_ms(Device *d, double ms)
 {
     const WAVEFORMATEX_ *f = d->wfx();
     switch (d->time_format) {
+    case MCI_FORMAT_FRAMES: { double fps = d->video_fps > 0 ? d->video_fps : 30.0; return (DWORD)(ms * fps / 1000.0 + 0.5); }
     case MCI_FORMAT_BYTES: { DWORD b = f ? (DWORD)(ms * f->nAvgBytesPerSec / 1000.0 + 0.5) : 0; return f && f->nBlockAlign ? b - b % f->nBlockAlign : b; }
     case MCI_FORMAT_SAMPLES: return f ? (DWORD)(ms * f->nSamplesPerSec / 1000.0 + 0.5) : 0;
     case MCI_SEQ_FORMAT_SONGPTR: return (DWORD)(ms * 1000.0 / (d->tempo / 4.0) + 0.5);
@@ -895,6 +921,7 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
     if (by_alias(alias)) return !element.empty() && !(flags & MCI_OPEN_ALIAS) ? MCIERR_DEVICE_OPEN : MCIERR_DUPLICATE_ALIAS;
     Device *d = new Device();
     d->type = ti->name; d->devtype = ti->devtype; d->alias = alias; d->is_new = is_new;
+    if (ieq(d->type, "avivideo")) d->time_format = MCI_FORMAT_FRAMES;
     d->element = is_new ? str() : element;
     MCIERROR r = 0;
     if (!d->element.empty()) {
@@ -907,30 +934,44 @@ MCIERROR do_open(DWORD flags, OPEN_PARMS *p, const str &type_in, const str &elem
     }
     if (r) { delete d; return r; }
     if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && d->video_w > 0 && d->video_h > 0) {
+        const bool is_mpeg = ieq(d->type, "mpegvideo");
         const auto *dp = (const DGV_OPEN_PARMS *)p;
-        DWORD style = (dp && (flags & 0x00010000u /* MCI_DGV_OPEN_WS */)) ? dp->dwStyle : 0x00CF0000u /* WS_OVERLAPPEDWINDOW */;
-        HWND parent = (dp && (flags & 0x00020000u /* MCI_DGV_OPEN_PARENT */)) ? dp->hWndParent : nullptr;
+        DWORD style = (dp && (flags & MCI_DGV_OPEN_WS)) ? dp->dwStyle : (is_mpeg ? 0x06CE0000u : 0x00CF0000u);
+        HWND parent = (dp && (flags & MCI_DGV_OPEN_PARENT)) ? dp->hWndParent : nullptr;
         RECT rc = { 0, 0, d->video_w, d->video_h };
+        RECT client_rc = rc;
         static const WCHAR kCls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
         static const WCHAR kEmpty[] = { 0 };
         if (lk) pthread_mutex_unlock(lk);
         if (auto adj = api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD)>("user32", "AdjustWindowRectEx"))
-            adj(&rc, style, FALSE, 0);
+            adj(&rc, is_mpeg ? 0x00CF0000u /* WS_OVERLAPPEDWINDOW: matches Windows mciqtz32 */ : style, FALSE, 0);
         int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        if (is_mpeg) {
+            if (auto gsm = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")) {
+                int cxmin = gsm(28 /* SM_CXMIN */);
+                if (w < cxmin) w = cxmin;
+            }
+        }
         HWND vh = nullptr;
         if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *)>("user32", "CreateWindowExW"))
             vh = cw(0, kCls, kEmpty, style, 0, 0, w, h, parent, nullptr, nullptr, nullptr);
+        if (vh) {
+            if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *)>("user32", "GetClientRect")) gcr(vh, &client_rc);
+        }
         if (lk) pthread_mutex_lock(lk);
         if (by_alias(alias)) {
-            if (vh) {
-                if (lk) pthread_mutex_unlock(lk);
-                if (auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) dw(vh);
-                if (lk) pthread_mutex_lock(lk);
-            }
+            destroy_video_hwnds(vh, nullptr, lk);
             delete d;
             return !element.empty() && !(flags & MCI_OPEN_ALIAS) ? MCIERR_DEVICE_OPEN : MCIERR_DUPLICATE_ALIAS;
         }
         d->video_hwnd = vh;
+        d->src_rc = { 0, 0, d->video_w, d->video_h };
+        if (is_mpeg) {
+            d->has_dest_rc = true;
+            d->dest_rc = (style & (0x80000000u | 0x40000000u)) ? d->src_rc : client_rc;
+        } else {
+            d->dest_rc = d->src_rc;
+        }
     }
     UINT id = 1;
     while (by_id(id)) id++;
@@ -1042,6 +1083,17 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             d->notify_pending = false;
             return r2;
         }
+        if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO) {
+            HWND show_h = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd;
+            d->video_shown = true;
+            if (show_h) {
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
+                if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(show_h, 5 /* SW_SHOW */);
+                if (cx.lk) pthread_mutex_lock(cx.lk);
+                d = by_id(id);
+                if (!d) return 0;
+            }
+        }
         if (flags & MCI_WAIT) {
             /* the wait holds no lock: other threads' MCI calls (stop/close of this device too) go on
              * (bug: cmd_lock was held for the whole play, blocking every other MCI call) */
@@ -1054,9 +1106,10 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             d->waiters--;
             if (d->closed) {
                 if (!d->waiters) {
-                    HWND vh = d->video_hwnd; d->video_hwnd = nullptr;
+                    HWND vh = d->video_hwnd, ch = d->child_hwnd;
+                    d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
                     delete d;
-                    destroy_video_hwnd(vh, cx.lk);
+                    destroy_video_hwnds(vh, ch, cx.lk);
                 }
                 return 0;
             }   /* closed meanwhile by another thread */
@@ -1163,7 +1216,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 default: return MCIERR_UNRECOGNIZED_KEYWORD;
                 }
             } else if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && p->dwItem == 0x4001 /* MCI_DGV_STATUS_HWND */) {
-                v = (DWORD_PTR)d->video_hwnd;
+                v = (DWORD_PTR)(d->ext_hwnd ? d->ext_hwnd : d->video_hwnd);
             } else if (d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO && p->dwItem == 0x4019 /* MCI_DGV_STATUS_VOLUME */) {
                 v = flags & 0x80000 /* LEFT */ ? d->vol_l.load() : flags & 0x100000 /* RIGHT */ ? d->vol_r.load() : (d->vol_l + d->vol_r) / 2;
             } else return MCIERR_UNRECOGNIZED_KEYWORD;
@@ -1274,10 +1327,11 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
     case MCI_WHERE: {
         if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
         DGV_RECT_PARMS *p = (DGV_RECT_PARMS *)param;
-        if (!p) return MCIERR_NULL_PARAMETER_BLOCK;
-        if (flags & 0x00040000u /* MCI_DGV_WHERE_DESTINATION */) {
-            if (d->video_hwnd) {
-                HWND vh = d->video_hwnd;
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return MCIERR_NULL_PARAMETER_BLOCK;
+        if (flags & MCI_DGV_WHERE_DESTINATION) {
+            if (d->has_dest_rc) {
+                p->rc = d->dest_rc;
+            } else if (HWND vh = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd) {
                 RECT rc = { 0, 0, d->video_w, d->video_h };
                 if (cx.lk) pthread_mutex_unlock(cx.lk);
                 if (auto gcr = api<BOOL (WINAPI *)(HWND, RECT *)>("user32", "GetClientRect")) gcr(vh, &rc);
@@ -1289,15 +1343,167 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             } else return MCIERR_UNSUPPORTED_FUNCTION;
             break;
         }
-        if ((flags & (0x00020000u | 0x00080000u | 0x00100000u | 0x00200000u)) && d->video_w > 0 && d->video_h > 0) {
-            p->rc = { 0, 0, d->video_w, d->video_h };
+        if (flags & MCI_DGV_WHERE_WINDOW) {
+            if (HWND vh = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd) {
+                RECT rc = { 0, 0, d->video_w, d->video_h };
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
+                if (auto gwr = api<BOOL (WINAPI *)(HWND, RECT *)>("user32", "GetWindowRect")) gwr(vh, &rc);
+                if (cx.lk) pthread_mutex_lock(cx.lk);
+                p->rc = { rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top };
+                d = by_id(id);
+                break;
+            }
+            if (d->video_w > 0 && d->video_h > 0) { p->rc = { 0, 0, d->video_w, d->video_h }; break; }
+            return MCIERR_UNSUPPORTED_FUNCTION;
+        }
+        if ((flags & (MCI_DGV_WHERE_SOURCE | MCI_DGV_WHERE_FRAME | MCI_DGV_WHERE_VIDEO)) && d->video_w > 0 && d->video_h > 0) {
+            p->rc = d->src_rc;
             break;
         }
         return MCIERR_UNSUPPORTED_FUNCTION;
     }
-    case MCI_WINDOW: case MCI_PUT: case MCI_REALIZE: case MCI_FREEZE: case MCI_UNFREEZE:
+    case MCI_PUT: {
+        if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
+        const DGV_RECT_PARMS *p = (const DGV_RECT_PARMS *)param;
+        if (!p || !tt_mem_readable(p, sizeof(*p))) return MCIERR_NULL_PARAMETER_BLOCK;
+        if (flags & MCI_DGV_PUT_DESTINATION) {
+            d->dest_rc = (flags & MCI_DGV_RECT) ? p->rc : RECT{ 0, 0, d->video_w, d->video_h };
+            d->has_dest_rc = true;
+            break;
+        }
+        if (flags & MCI_DGV_PUT_SOURCE) {
+            d->src_rc = (flags & MCI_DGV_RECT) ? p->rc : RECT{ 0, 0, d->video_w, d->video_h };
+            break;
+        }
+        if (flags & MCI_DGV_PUT_WINDOW) {
+            if (flags & MCI_DGV_RECT) {
+                if (HWND vh = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd) {
+                    RECT rc = p->rc;
+                    if (cx.lk) pthread_mutex_unlock(cx.lk);
+                    if (auto mw = api<BOOL (WINAPI *)(HWND, int, int, int, int, BOOL)>("user32", "MoveWindow"))
+                        mw(vh, rc.left, rc.top, rc.right, rc.bottom, TRUE);
+                    if (cx.lk) pthread_mutex_lock(cx.lk);
+                    d = by_id(id);
+                }
+            }
+            break;
+        }
+        return MCIERR_UNSUPPORTED_FUNCTION;
+    }
+    case MCI_WINDOW: {
+        if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
+        const DGV_WINDOW_PARMS *p = (const DGV_WINDOW_PARMS *)param;
+        if (!p || !tt_mem_readable(p, sizeof(*p))) return MCIERR_NULL_PARAMETER_BLOCK;
+        if (flags & MCI_DGV_WINDOW_HWND) {
+            HWND target = p->hWnd;
+            if (target) {
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
+                BOOL valid = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(target);
+                if (cx.lk) pthread_mutex_lock(cx.lk);
+                if (!valid) return MCIERR_NO_WINDOW;
+                d = by_id(id);
+                if (!d) return MCIERR_INVALID_DEVICE_ID;
+                if (target != d->ext_hwnd) {
+                    HWND old_child = d->child_hwnd; d->child_hwnd = nullptr;
+                    HWND def_vh = d->video_hwnd;
+                    int vw = d->video_w, vh_px = d->video_h;
+                    static const WCHAR kCls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
+                    static const WCHAR kEmpty[] = { 0 };
+                    if (cx.lk) pthread_mutex_unlock(cx.lk);
+                    destroy_hwnd(old_child);
+                    if (def_vh) if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(def_vh, 0 /* SW_HIDE */);
+                    HWND new_child = nullptr;
+                    if (auto cw = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *)>("user32", "CreateWindowExW"))
+                        new_child = cw(0, kCls, kEmpty, 0x50000000u /* WS_CHILD | WS_VISIBLE */, 0, 0, vw, vh_px, target, nullptr, nullptr, nullptr);
+                    if (cx.lk) pthread_mutex_lock(cx.lk);
+                    d = by_id(id);
+                    if (!d) {
+                        destroy_video_hwnds(nullptr, new_child, cx.lk);
+                        return MCIERR_INVALID_DEVICE_ID;
+                    }
+                    HWND displaced = d->child_hwnd;
+                    d->ext_hwnd = target;
+                    d->child_hwnd = new_child;
+                    d->dest_rc = { 0, 0, d->video_w, d->video_h };
+                    d->has_dest_rc = true;
+                    if (displaced) {
+                        destroy_video_hwnds(nullptr, displaced, cx.lk);
+                        d = by_id(id);
+                        if (!d) return MCIERR_INVALID_DEVICE_ID;
+                    }
+                }
+            } else if (d->ext_hwnd) {
+                HWND old_child = d->child_hwnd; d->child_hwnd = nullptr;
+                HWND prev_ext = d->ext_hwnd; d->ext_hwnd = nullptr;
+                HWND def_vh = d->video_hwnd;
+                bool should_show = d->video_shown;
+                d->dest_rc = { 0, 0, d->video_w, d->video_h };
+                d->has_dest_rc = true;
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
+                BOOL ext_vis = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindowVisible")(prev_ext);
+                destroy_hwnd(old_child);
+                if (def_vh && (should_show || ext_vis))
+                    if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(def_vh, 5 /* SW_SHOW */);
+                if (cx.lk) pthread_mutex_lock(cx.lk);
+                d = by_id(id);
+                if (!d) return MCIERR_INVALID_DEVICE_ID;
+            }
+        }
+        if (flags & MCI_DGV_WINDOW_STATE) {
+            HWND cur = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd;
+            int cmd_show = (int)p->nCmdShow;
+            d->video_shown = cmd_show != 0;
+            if (cur) {
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
+                if (auto sw = api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")) sw(cur, cmd_show);
+                if (cx.lk) pthread_mutex_lock(cx.lk);
+                d = by_id(id);
+                if (!d) return MCIERR_INVALID_DEVICE_ID;
+            }
+        }
+        if (flags & MCI_DGV_WINDOW_TEXT) {
+            HWND cur = d->ext_hwnd ? d->ext_hwnd : d->video_hwnd;
+            if (cur && p->lpstrText) {
+                bool ok_txt = cx.wide ? tt_safe_cwcsnlen((const WCHAR *)p->lpstrText, 4096, nullptr)
+                                      : tt_safe_cstrnlen((const char *)p->lpstrText, 4096, nullptr);
+                if (!ok_txt) return MCIERR_NULL_PARAMETER_BLOCK;
+                const void *txt = p->lpstrText;
+                if (cx.lk) pthread_mutex_unlock(cx.lk);
+                if (cx.wide) api<BOOL (WINAPI *)(HWND, const WCHAR *)>("user32", "SetWindowTextW")(cur, (const WCHAR *)txt);
+                else api<BOOL (WINAPI *)(HWND, const char *)>("user32", "SetWindowTextA")(cur, (const char *)txt);
+                if (cx.lk) pthread_mutex_lock(cx.lk);
+                d = by_id(id);
+                if (!d) return MCIERR_INVALID_DEVICE_ID;
+            }
+        }
+        break;
+    }
+    case MCI_STEP: {
+        if (d->devtype != MCI_DEVTYPE_DIGITAL_VIDEO) return MCIERR_UNRECOGNIZED_COMMAND;
+        if (needs_media) return MCIERR_UNSUPPORTED_FUNCTION;
+        const DGV_STEP_PARMS *p = (const DGV_STEP_PARMS *)param;
+        if ((flags & MCI_DGV_STEP_FRAMES) && (!p || !tt_mem_readable(p, sizeof(*p)))) return MCIERR_NULL_PARAMETER_BLOCK;
+        DWORD n = (flags & MCI_DGV_STEP_FRAMES) ? p->dwFrames : 1;
+        double fps = d->video_fps > 0 ? d->video_fps : 30.0;
+        double max_fr_d = d->length() * fps / 1000.0 + 0.5;
+        double cur_fr_d = d->position() * fps / 1000.0 + 0.5;
+        if (!(max_fr_d >= 0.0 && max_fr_d <= (double)UINT32_MAX && cur_fr_d >= 0.0 && cur_fr_d <= (double)UINT32_MAX))
+            return MCIERR_OUTOFRANGE;
+        int64_t max_fr = (int64_t)max_fr_d;
+        int64_t cur_fr = (int64_t)cur_fr_d;
+        int64_t dst_fr = (flags & MCI_DGV_STEP_REVERSE) ? (cur_fr - (int64_t)n) : (cur_fr + (int64_t)n);
+        if (dst_fr < 0 || dst_fr > max_fr) return MCIERR_OUTOFRANGE;
+        if (!(flags & MCI_TEST)) {
+            stop_player(d);
+            double dst_ms = dst_fr == max_fr ? d->length() : (double)dst_fr * 1000.0 / fps;
+            tt::ScopedLock l(d->lock);
+            d->pos_ms = dst_ms; d->paused = false;
+        }
+        break;
+    }
+    case MCI_REALIZE: case MCI_FREEZE: case MCI_UNFREEZE:
         return d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO ? MCIERR_UNSUPPORTED_FUNCTION : MCIERR_UNRECOGNIZED_COMMAND;
-    case MCI_STEP: case MCI_SPIN: case MCI_ESCAPE: case MCI_LOAD:
+    case MCI_SPIN: case MCI_ESCAPE: case MCI_LOAD:
         return MCIERR_UNRECOGNIZED_COMMAND;
     case MCI_DELETE:
         return d->devtype == MCI_DEVTYPE_WAVEFORM_AUDIO ? MCIERR_UNSUPPORTED_FUNCTION : MCIERR_UNRECOGNIZED_COMMAND;
@@ -1398,8 +1604,8 @@ const char *mode_name(DWORD m)
 }
 const char *format_name(DWORD f)
 {
-    switch (f) { case MCI_FORMAT_MILLISECONDS: return "milliseconds"; case MCI_FORMAT_BYTES: return "bytes"; case MCI_FORMAT_SAMPLES: return "samples";
-    case MCI_SEQ_FORMAT_SONGPTR: return "song pointer"; default: return "milliseconds"; }
+    switch (f) { case MCI_FORMAT_MILLISECONDS: return "milliseconds"; case MCI_FORMAT_FRAMES: return "frames"; case MCI_FORMAT_BYTES: return "bytes";
+    case MCI_FORMAT_SAMPLES: return "samples"; case MCI_SEQ_FORMAT_SONGPTR: return "song pointer"; default: return "milliseconds"; }
 }
 
 MCIERROR send_string(const str &cmd, str *result, HWND cb)
@@ -1424,7 +1630,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
     if (msg != MCI_SOUND && !ps.more()) return MCIERR_MISSING_DEVICE_NAME;
     if (!msg) return MCIERR_UNRECOGNIZED_COMMAND;
     union { GENERIC_PARMS gen; OPEN_PARMS open; PLAY_PARMS play; SEEK_PARMS seek; STATUS_PARMS status; INFO_PARMS info; GETDEVCAPS_PARMS caps;
-            SYSINFO_PARMS sys; SEQ_SET_PARMS set; WAVE_SET_PARMS wset; RECORD_PARMS rec; SETAUDIO_PARMS sa; SOUND_PARMS sound; } pb;
+            SYSINFO_PARMS sys; SEQ_SET_PARMS set; WAVE_SET_PARMS wset; RECORD_PARMS rec; SETAUDIO_PARMS sa; SOUND_PARMS sound; DGV_STEP_PARMS step; } pb;
     memset(&pb, 0, sizeof pb);
     pb.gen.dwCallback = (DWORD_PTR)cb;
     DWORD flags = 0;
@@ -1662,6 +1868,12 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             if (ps.is("from")) { if ((r = num_arg(&pb.rec.dwFrom))) break; flags |= MCI_FROM; }
             else if (ps.is("to")) { if ((r = num_arg(&pb.rec.dwTo))) break; flags |= MCI_TO; }
             else if (ps.is("insert") || ps.is("overwrite")) ps.i++;
+            else r = MCIERR_UNRECOGNIZED_KEYWORD;
+            break;
+        case MCI_STEP:
+            if (ps.is("by")) { if ((r = num_arg(&pb.step.dwFrames))) break; flags |= MCI_DGV_STEP_FRAMES; }
+            else if (ps.is("reverse")) { flags |= MCI_DGV_STEP_REVERSE; ps.i++; }
+            else if (ps.is("test")) { flags |= MCI_TEST; ps.i++; }
             else r = MCIERR_UNRECOGNIZED_KEYWORD;
             break;
         case MCI_PUT: case MCI_WHERE: case MCI_WINDOW: {

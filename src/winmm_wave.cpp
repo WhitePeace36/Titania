@@ -31,6 +31,9 @@
 #include <vector>
 
 #include "winmm_int.h"
+#ifdef TT_HAVE_FFMPEG
+#include "mf_ffmpeg.h"
+#endif
 #include <algorithm>
 #include <unordered_map>
 #include <new>
@@ -1485,6 +1488,108 @@ bool parse_wave(player *p)
     }
     return p->fmt && p->pcm;
 }
+#ifdef TT_HAVE_FFMPEG
+/* decodes compressed RIFF WAVE formats that Windows PlaySound handles via ACM (GSM 6.10, MPEG/MP2, MP3) */
+bool decode_compressed_wave(player *p)
+{
+    WORD tag = p->fmt->wFormatTag;
+    if (tag != 0x0031 /* GSM610 */ && tag != 0x0050 /* MPEG */ && tag != 0x0055 /* MPEGLAYER3 */) return false;
+    if (!tt_av_load()) return false;
+    struct MemIo { const BYTE *data; size_t len, pos; } mio{ p->data.data(), p->data.size(), 0 };
+    auto mem_read = [](void *opaque, uint8_t *buf, int sz) -> int {
+        MemIo *m = (MemIo *)opaque;
+        if (sz <= 0 || m->pos >= m->len) return AVERROR_EOF;
+        size_t n = std::min<size_t>((size_t)sz, m->len - m->pos);
+        memcpy(buf, m->data + m->pos, n);
+        m->pos += n;
+        return (int)n;
+    };
+    auto mem_seek = [](void *opaque, int64_t off, int whence) -> int64_t {
+        MemIo *m = (MemIo *)opaque;
+        if (whence & AVSEEK_SIZE) return (int64_t)m->len;
+        int w = whence & ~AVSEEK_FORCE;
+        if (w != SEEK_SET && w != SEEK_CUR && w != SEEK_END) return -1;
+        int64_t base = w == SEEK_CUR ? (int64_t)m->pos : w == SEEK_END ? (int64_t)m->len : 0;
+        if (off < -base || off > (int64_t)m->len - base) return -1;
+        int64_t np = base + off;
+        m->pos = (size_t)np;
+        return np;
+    };
+    AVFormatContext *fc = av.avformat_alloc_context();
+    unsigned char *iobuf = (unsigned char *)av.av_malloc(4096);
+    AVIOContext *io = (fc && iobuf) ? av.avio_alloc_context(iobuf, 4096, 0, &mio, mem_read, nullptr, mem_seek) : nullptr;
+    if (!fc || !io) {
+        if (io) { av.av_free(io->buffer); av.avio_context_free(&io); }
+        else if (iobuf) av.av_free(iobuf);
+        if (fc) av.avformat_free_context(fc);
+        return false;
+    }
+    fc->pb = io;
+    fc->flags |= AVFMT_FLAG_CUSTOM_IO;
+    AVCodecContext *cc = nullptr; SwrContext *swr = nullptr;
+    AVPacket *pkt = nullptr; AVFrame *fr = nullptr;
+    std::vector<BYTE> decoded;
+    int ch = 0, rate = 0;
+    bool ok = false;
+    if (av.avformat_open_input(&fc, nullptr, nullptr, nullptr) >= 0 && av.avformat_find_stream_info(fc, nullptr) >= 0) {
+        int si = -1;
+        for (unsigned i = 0; i < fc->nb_streams; i++)
+            if (fc->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) { si = (int)i; break; }
+        if (si >= 0) {
+            AVStream *st = fc->streams[si];
+            const AVCodec *codec = av.avcodec_find_decoder(st->codecpar->codec_id);
+            if (codec && (cc = av.avcodec_alloc_context3(codec)) && av.avcodec_parameters_to_context(cc, st->codecpar) >= 0 &&
+                av.avcodec_open2(cc, codec, nullptr) >= 0 && cc->sample_rate >= 1000 && cc->sample_rate <= 384000) {
+                ch = cc->ch_layout.nb_channels >= 2 ? 2 : 1;
+                rate = cc->sample_rate;
+                AVChannelLayout out_ch = {};
+                av.av_channel_layout_default(&out_ch, ch);
+                bool swr_ok = av.swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16, rate, &cc->ch_layout, cc->sample_fmt, rate, 0, nullptr) >= 0 &&
+                              av.swr_init(swr) >= 0;
+                av.av_channel_layout_uninit(&out_ch);
+                if (swr_ok && (pkt = av.av_packet_alloc()) && (fr = av.av_frame_alloc())) {
+                    constexpr size_t MAX_PCM = 128u << 20;
+                    auto drain = [&]() {
+                        while (av.avcodec_receive_frame(cc, fr) >= 0) {
+                            int max_s = av.swr_get_out_samples(swr, fr->nb_samples);
+                            size_t stride = (size_t)(ch * 2);
+                            if (max_s > 0 && (size_t)max_s <= (MAX_PCM - decoded.size()) / stride) {
+                                size_t add = (size_t)max_s * stride;
+                                size_t base = decoded.size();
+                                decoded.resize(base + add);
+                                uint8_t *dst = decoded.data() + base;
+                                int got = av.swr_convert(swr, &dst, max_s, (const uint8_t **)fr->extended_data, fr->nb_samples);
+                                decoded.resize(base + (size_t)(got > 0 ? got : 0) * stride);
+                            }
+                            av.av_frame_unref(fr);
+                        }
+                    };
+                    while (av.av_read_frame(fc, pkt) >= 0) {
+                        if (pkt->stream_index == si && av.avcodec_send_packet(cc, pkt) >= 0) drain();
+                        av.av_packet_unref(pkt);
+                    }
+                    av.avcodec_send_packet(cc, nullptr);
+                    drain();
+                    ok = !decoded.empty();
+                }
+            }
+        }
+    }
+    if (swr) av.swr_free(&swr);
+    if (cc) av.avcodec_free_context(&cc);
+    if (fr) av.av_frame_free(&fr);
+    if (pkt) av.av_packet_free(&pkt);
+    if (fc) av.avformat_close_input(&fc);
+    if (io) { av.av_free(io->buffer); av.avio_context_free(&io); }
+    if (!ok) return false;
+    p->data = std::move(decoded);
+    p->fmt_copy = { 1, (WORD)ch, (DWORD)rate, (DWORD)(rate * ch * 2), (WORD)(ch * 2), 16, 0 };
+    p->fmt = &p->fmt_copy;
+    p->pcm = p->data.data();
+    p->pcm_len = (DWORD)p->data.size();
+    return true;
+}
+#endif
 bool read_file(const WCHAR *name, std::vector<BYTE> &out)
 {
     auto create = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
@@ -1565,6 +1670,7 @@ bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, std::vector<BYTE> &
         return false;
     }
     if ((ULONG_PTR)name < 0x10000) return false;   /* an id without SND_ALIAS_ID/SND_RESOURCE names nothing (it crashed) */
+    if (!tt_safe_cwcsnlen(name, 32768, nullptr)) return false;
     if (flags & SND_ALIAS) return read_alias(name, out) || read_file(name, out);   /* an alias, else a file (Windows; bug: no fallback) */
     if (flags & SND_FILENAME) return read_file(name, out);
     return read_alias(name, out) || read_file(name, out);   /* neither: an alias, else a file name */
@@ -1613,7 +1719,11 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
             const WCHAR def[] = { 'S', 'y', 's', 't', 'e', 'm', 'D', 'e', 'f', 'a', 'u', 'l', 't', 0 };
             found = read_alias(def, p->data);
         }
-        if (!found || !parse_wave(p) || !valid_format(p->fmt)) { delete p; return FALSE; }
+        if (!found || !parse_wave(p) || (!valid_format(p->fmt)
+#ifdef TT_HAVE_FFMPEG
+            && !decode_compressed_wave(p)
+#endif
+            )) { delete p; return FALSE; }
         p->loop = (flags & SND_LOOP) && (flags & SND_ASYNC);
         p->stop = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
     }

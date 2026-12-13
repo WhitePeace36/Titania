@@ -1520,3 +1520,6 @@ tests/wave_914.c          ^wave_914\b
 src/ws2_32*               ^wave_914\b
 src/iphlpapi.cpp          ^wave_914\b
 src/dnsapi.cpp            ^wave_914\b
+tests/wave_902.c          ^wave_902\b
+src/winmm_mci.cpp         ^(mci|winmm|wave_868|wave_902)\b
+src/winmm_wave.cpp        ^(winmm|wave_868|wave_902)\b
