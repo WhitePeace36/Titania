@@ -252,7 +252,7 @@ src/uiautomation.cpp    ^(eat_sparse_p2_469|propsys|user32 resources|comrt|expor
 src/ninput.cpp          ^(propsys|export_parity|builtin)\b
 src/imagehlp.cpp        ^(security|dbghelp|rtl|Authenticode|export_parity|builtin)\b
 src/wldap32.cpp         ^(wldap32|dllpath|export_parity|builtin)\b
-src/netapi32.cpp        ^(netapi32|eat_sparse_p3_470|netapi_final_sparse_eat_479|export_parity|rtl|builtinprog)\b
+src/netapi32.cpp        ^(netapi32|p2_sec_439|eat_sparse_p3_470|netapi_final_sparse_eat_479|export_parity|rtl|builtinprog)\b
 src/netapi32_ext.cpp    ^(netapi32|eat_sparse_p3_470|netapi_final_sparse_eat_479|export_parity|rtl|builtinprog)\b
 src/netapi32_internal.h ^(netapi32|eat_sparse_p3_470|netapi_final_sparse_eat_479|export_parity|rtl|builtinprog)\b
 tests/netapi_final_sparse_eat_479.c ^netapi_final_sparse_eat_479\b

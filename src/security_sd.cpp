@@ -433,8 +433,9 @@ BYTE *tt_sec::acl_end(ACL_ *acl)
 }
 BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev)
 {
-    if (!sid_valid(sid)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
-    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
+    if (!sid || !tt_mem_readable(sid, 8) || !sid_valid(sid) || !tt_mem_readable(sid, sid_len(sid))) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclRevision < 2 || acl->AclRevision > 4 ||
+        acl->AclSize < sizeof(ACL_) || !tt_mem_readable(acl, acl->AclSize)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
     BYTE *e = acl_end(acl);
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (acl->AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
@@ -458,10 +459,11 @@ static WINAPI BOOL tt_AddAuditAccessAce(ACL_ *acl, DWORD rev, DWORD mask, void *
 /* the policy is NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP only (bug: anything was added) */
 static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD policy, void *sid)
 {
-    if (!acl) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
-    if (!sid_valid(sid)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!acl || !probe_acl_read(acl, &pst)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
+    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
     const BYTE *sb = (const BYTE *)sid;
-    if ((policy & ~7u) || sb[7] != 16 /* SECURITY_MANDATORY_LABEL_AUTHORITY */ || sb[1] != 1) {
+    if ((policy & ~7u) || memcmp(sb + 2, "\0\0\0\0\0\x10", 6) != 0 || sb[1] != 1) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -536,7 +538,8 @@ static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWOR
 }
 static WINAPI BOOL tt_IsValidAcl(const ACL_ *acl)
 {
-    if (acl && acl_ok(acl)) return TRUE;
+    NTSTATUS pst = 0;
+    if (acl && probe_acl_read(acl, &pst) && acl_ok(acl)) return TRUE;
     tt_set_last_error(1336 /* ERROR_INVALID_ACL */);
     return FALSE;
 }

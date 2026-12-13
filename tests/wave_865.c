@@ -54,6 +54,16 @@ static void test_odbc32(void)
     CHECK((short)r == -2, "SQLGetDiagRecW(0,NULL,0)=0x%lx", (unsigned long)r);
     r = pDiagA(0, NULL, 0, NULL, NULL, NULL, 0, NULL);
     CHECK((short)r == -2, "SQLGetDiagRec(0,NULL,0)=0x%lx", (unsigned long)r);
+
+    typedef DWORD (WINAPI *complete_async_t)(short, void *, short *);
+    complete_async_t pCompAsync = (complete_async_t)gpa("odbc32.dll", "SQLCompleteAsync");
+    CHECK(pCompAsync != NULL, "SQLCompleteAsync export");
+    if (pCompAsync) {
+        struct { short rc; unsigned short sentinel; } guard = { -99, 0xBEEFu };
+        r = pCompAsync(0, NULL, &guard.rc);
+        CHECK((short)r == -2 && guard.rc == 0 && guard.sentinel == 0xBEEFu,
+              "SQLCompleteAsync writes only 2 bytes (rc=%d sentinel=0x%x)", guard.rc, guard.sentinel);
+    }
 }
 
 /* 2. avifil32.dll */
@@ -170,6 +180,26 @@ static void test_mfplat(void)
     void *outp = NULL;
     CHECK(pAllocEx(&bogus, &outp) == E_INVALIDARG, "MFCreateVideoSampleAllocatorEx bogus IID -> E_INVALIDARG");
     CHECK(pRegLoc(NULL, NULL, NULL, 0, 0, NULL, 0, NULL) == E_POINTER, "MFTRegisterLocalByCLSID(NULL) -> E_POINTER");
+
+    typedef HRESULT (WINAPI *mf_startup_t)(ULONG, DWORD);
+    typedef HRESULT (WINAPI *mf_shutdown_t)(void);
+    typedef HRESULT (WINAPI *mf_reg_mmcss_t)(const WCHAR *, DWORD *, LONG);
+    mf_startup_t pStartup = (mf_startup_t)gpa("mfplat.dll", "MFStartup");
+    mf_shutdown_t pShutdown = (mf_shutdown_t)gpa("mfplat.dll", "MFShutdown");
+    mf_reg_mmcss_t pRegM = (mf_reg_mmcss_t)gpa("mfplat.dll", "MFRegisterPlatformWithMMCSS");
+    CHECK(pStartup && pShutdown && pRegM, "MFStartup/MFShutdown/MFRegisterPlatformWithMMCSS exports");
+    if (pStartup && pShutdown && pRegM) {
+        DWORD tid = 0;
+        CHECK(pStartup(0x00020070u, 0) == S_OK, "MFStartup");
+        CHECK(pRegM(L"Audio", &tid, 0) == S_OK, "MFRegisterPlatformWithMMCSS #1");
+        CHECK(pRegM(L"Audio", &tid, 0) == S_OK, "MFRegisterPlatformWithMMCSS #2 (nested)");
+        CHECK(pUnregM() == S_OK, "MFUnregisterPlatformFromMMCSS #1 (ref 2->1)");
+        CHECK(pUnregM() == S_OK, "MFUnregisterPlatformFromMMCSS #2 (ref 1->0)");
+        CHECK(pUnregM() == (HRESULT)0xC00D36B6u, "MFUnregisterPlatformFromMMCSS #3 -> MF_E_NOT_INITIALIZED");
+        CHECK(pRegM(L"Audio", &tid, 0) == S_OK, "MFRegisterPlatformWithMMCSS before shutdown");
+        CHECK(pShutdown() == S_OK, "MFShutdown resets MMCSS refcount");
+        CHECK(pUnregM() == (HRESULT)0xC00D36B6u, "MFUnregisterPlatformFromMMCSS after MFShutdown -> MF_E_NOT_INITIALIZED");
+    }
 }
 
 /* 4. netapi32.dll */
@@ -326,6 +356,16 @@ static void test_advapi32(void)
     if (pLsaQip) {
         CHECK(pLsaQip(NULL, 0, NULL) == (LONG)0xC0000008u, "LsaQueryInformationPolicy(NULL) -> STATUS_INVALID_HANDLE");
     }
+
+    /* Unmapped guest SID probing in CreateWellKnownSid & DisableAllPrivileges in AdjustTokenPrivileges */
+    BYTE sid_out[64];
+    DWORD sid_sz = sizeof sid_out;
+    SetLastError(0);
+    CHECK(!CreateWellKnownSid((WELL_KNOWN_SID_TYPE)0xFFF4, (PSID)(ULONG_PTR)0xFFF4, sid_out, &sid_sz) &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "CreateWellKnownSid unmapped domain -> 87 without crash");
+    SetLastError(0);
+    CHECK(!AdjustTokenPrivileges(NULL, TRUE, (PTOKEN_PRIVILEGES)(ULONG_PTR)0x1, 0, NULL, NULL) &&
+          GetLastError() != ERROR_NOACCESS, "AdjustTokenPrivileges DisableAll=TRUE ignores NewState");
 }
 
 int main(void)

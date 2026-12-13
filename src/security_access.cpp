@@ -527,8 +527,13 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     auto bad_sid_arr = [sa](DWORD cnt, void *arr) -> bool {
         if (!cnt || !arr) return false;
         if (!tt_mem_readable(arr, (size_t)cnt * sa)) return true;
-        const void *first = *(void *const *)arr;
-        return !first || !tt_mem_readable(first, 8);
+        for (DWORD i = 0; i < cnt; i++) {
+            const void *s = *(void *const *)((const BYTE *)arr + (size_t)i * sa);
+            if (!s || !tt_mem_readable(s, 8)) return true;
+            BYTE sub = ((const BYTE *)s)[1];
+            if (sub <= 15 && !tt_mem_readable(s, 8u + 4u * sub)) return true;
+        }
+        return false;
     };
     if (bad_sid_arr(ndis, dis) || bad_sid_arr(nres, res) || (ndel && del && !tt_mem_readable(del, (size_t)ndel * 12))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);

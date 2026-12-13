@@ -4163,10 +4163,10 @@ static WINAPI SQLRETURN tt_SQLCancelHandle(SQLSMALLINT handle_type, SQLHANDLE ha
     return SQL_INVALID_HANDLE_;
 }
 
-static WINAPI SQLRETURN tt_SQLCompleteAsync(SQLSMALLINT handle_type, SQLHANDLE handle, SQLRETURN *async_ret)
+static WINAPI SQLRETURN tt_SQLCompleteAsync(SQLSMALLINT handle_type, SQLHANDLE handle, SQLSMALLINT *async_ret)
 {
     if (!async_ret || !tt_mem_writable(async_ret, sizeof *async_ret)) return SQL_ERROR_;
-    *async_ret = SQL_SUCCESS_;
+    *async_ret = static_cast<SQLSMALLINT>(SQL_SUCCESS_);
     if (!handle || (handle_type != SQL_HANDLE_DBC_ && handle_type != SQL_HANDLE_STMT_))
         return SQL_INVALID_HANDLE_;
     pthread_mutex_lock(&g_odbc_mutex);

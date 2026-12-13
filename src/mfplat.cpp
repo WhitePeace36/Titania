@@ -30,7 +30,12 @@ static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
     if ((version >> 16) > 2) return MF_E_BAD_STARTUP_VERSION;
     return tt_rtwq_startup();
 }
-static WINAPI HRESULT tt_MFShutdown(void) { return tt_rtwq_shutdown(); }
+static WINAPI HRESULT tt_MFShutdown(void)
+{
+    HRESULT hr = tt_rtwq_shutdown();
+    if (!tt_mf_started()) __atomic_store_n(&g_mf_platform_mmcss_refs, 0, __ATOMIC_RELEASE);
+    return hr;
+}
 static WINAPI HRESULT tt_MFLockPlatform(void) { return tt_rtwq_lock_platform(); }
 static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
 
@@ -589,8 +594,10 @@ static WINAPI HRESULT tt_MFUnregisterPlatformFromMMCSS(void)
 {
     LONG cur = __atomic_load_n(&g_mf_platform_mmcss_refs, __ATOMIC_ACQUIRE);
     while (cur > 0) {
-        if (__atomic_compare_exchange_n(&g_mf_platform_mmcss_refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return tt_rtwq_unregister_platform_from_mmcss();
+        if (__atomic_compare_exchange_n(&g_mf_platform_mmcss_refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur == 1) return tt_rtwq_unregister_platform_from_mmcss();
+            return tt_mf_started() ? S_OK : MF_E_SHUTDOWN;
+        }
     }
     return MF_E_NOT_INITIALIZED;
 }

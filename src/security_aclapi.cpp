@@ -571,7 +571,8 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
         (n && (!entries || !tt_mem_readable(entries, (size_t)n * sizeof(*entries)))))
         return ERROR_INVALID_PARAMETER;
     *out = NULL;
-    if (old && !acl_ok(old)) return ERROR_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (old && (!probe_acl_read(old, &pst) || !acl_ok(old))) return ERROR_INVALID_PARAMETER;
     if (!n && !old) return 0;   /* nothing at all: a NULL ACL */
     std::vector<sid_buf> sids(n);
     for (ULONG i = 0; i < n; i++) {

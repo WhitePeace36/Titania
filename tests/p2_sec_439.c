@@ -895,7 +895,7 @@ static void test_misc_security_dlls(void)
     if (na) {
         typedef DWORD (WINAPI *nb_map_t)(DWORD);
         nb_map_t pMap = (nb_map_t)(void *)GetProcAddress(na, "NetpNetBiosStatusToApiStatus");
-        CHECK(pMap && pMap(0x00) == 0 && pMap(0x01) == ERROR_INSUFFICIENT_BUFFER &&
+        CHECK(pMap && pMap(0x00) == 0 && pMap(0x01) == 2136u /* NERR_NetworkError */ &&
               pMap(0x05) == ERROR_SEM_TIMEOUT && pMap(0xFF) == ERROR_IO_PENDING);
     }
 

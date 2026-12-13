@@ -1042,7 +1042,7 @@ DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, 
 static WINAPI BOOL tt_AdjustTokenPrivileges(HANDLE t, BOOL disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
 {
     if (!disable_all && !state) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if ((state && !tt_mem_readable(state, sizeof(DWORD))) ||
+    if ((!disable_all && state && !tt_mem_readable(state, sizeof(DWORD))) ||
         (prev && (!retlen || !tt_mem_writable(retlen, sizeof(DWORD)) || (buflen && !tt_mem_writable(prev, buflen))))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
@@ -1158,7 +1158,8 @@ static DWORD account_rid(int type)
 static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid, DWORD *len)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (domain && !sid_valid(domain)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (domain && (!probe_sid_read(domain, &pst) || !sid_valid(domain))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     sid_buf b;
     bool found = false;
     if (DWORD rid = account_rid(type)) {
