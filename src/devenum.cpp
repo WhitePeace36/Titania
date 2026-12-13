@@ -1454,6 +1454,7 @@ DWORD dev_reg_prop_get(int ni, DWORD spdrp, DWORD *type, BYTE *buf, DWORD cap, D
 {
     if (spdrp >= 0x25) return ERROR_INVALID_REG_PROPERTY;
     if (!buf && cap) return ERROR_INVALID_USER_BUFFER;
+    if ((type && !tt_mem_writable(type, sizeof(DWORD))) || (req && !tt_mem_writable(req, sizeof(DWORD)))) return ERROR_INVALID_USER_BUFFER;
     const RegPropSpec &sp = dev_reg_specs[spdrp];
     DWORD rtype = 0;
     std::vector<uint8_t> data;
@@ -1485,7 +1486,10 @@ DWORD dev_reg_prop_get(int ni, DWORD spdrp, DWORD *type, BYTE *buf, DWORD cap, D
     if (type) *type = rtype;
     if (req) *req = (DWORD)data.size();
     if (!buf || cap < data.size()) return ERROR_INSUFFICIENT_BUFFER;
-    if (!data.empty()) memcpy(buf, data.data(), data.size());
+    if (!data.empty()) {
+        if (!tt_mem_writable(buf, data.size())) return ERROR_INVALID_USER_BUFFER;
+        memcpy(buf, data.data(), data.size());
+    }
     return 0;
 }
 DWORD dev_reg_prop_set(int ni, DWORD spdrp, const BYTE *buf, DWORD size, bool wide)
@@ -1585,7 +1589,10 @@ DWORD dev_custom_prop_get(int ni, const std::string &prop_name, DWORD flags, DWO
     if (type) *type = rtype;
     if (req) *req = (DWORD)data.size();
     if (!buf || cap < data.size()) return ERROR_INSUFFICIENT_BUFFER;
-    if (!data.empty()) memcpy(buf, data.data(), data.size());
+    if (!data.empty()) {
+        if (!tt_mem_writable(buf, data.size())) return ERROR_INVALID_USER_BUFFER;
+        memcpy(buf, data.data(), data.size());
+    }
     return 0;
 }
 /* Lookup setup class name / description from built-in table OR HKLM\SYSTEM\CurrentControlSet\Control\Class\{guid} */
@@ -1656,6 +1663,7 @@ DWORD class_reg_prop_get(const GUID &cls, DWORD spcrp, DWORD *type, BYTE *buf, D
     const RegPropSpec *sp = class_reg_spec(spcrp);
     if (!sp) return ERROR_INVALID_REG_PROPERTY;
     if (!buf && cap) return ERROR_INVALID_USER_BUFFER;
+    if ((type && !tt_mem_writable(type, sizeof(DWORD))) || (req && !tt_mem_writable(req, sizeof(DWORD)))) return ERROR_INVALID_USER_BUFFER;
     if (!class_exists(cls, false)) return ERROR_KEY_DOES_NOT_EXIST;
     DWORD rtype = 0;
     std::vector<uint8_t> data;
@@ -1688,7 +1696,10 @@ DWORD class_reg_prop_get(const GUID &cls, DWORD spcrp, DWORD *type, BYTE *buf, D
     if (type) *type = rtype;
     if (req) *req = (DWORD)data.size();
     if (!buf || cap < data.size()) return ERROR_INSUFFICIENT_BUFFER;
-    if (!data.empty()) memcpy(buf, data.data(), data.size());
+    if (!data.empty()) {
+        if (!tt_mem_writable(buf, data.size())) return ERROR_INVALID_USER_BUFFER;
+        memcpy(buf, data.data(), data.size());
+    }
     return 0;
 }
 DWORD class_reg_prop_set(const GUID &cls, DWORD spcrp, const BYTE *buf, DWORD size, bool wide)
@@ -2925,12 +2936,17 @@ static WINAPI BOOL tt_SetupDiGetCustomDevicePropertyA(HANDLE h, SP_DEVINFO_DATA 
 static BOOL return_prop(bool found, Prop &p, DEVPROPTYPE *type, BYTE *buf, DWORD size, DWORD *req, DWORD flags)
 {
     if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    if (!type || (!buf && size)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!type || !tt_mem_writable(type, sizeof(DEVPROPTYPE)) || (req && !tt_mem_writable(req, sizeof(DWORD))) || (!buf && size)) {
+        tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE;
+    }
     if (!found) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     *type = p.type;
     if (req) *req = (DWORD)p.d.size();
     if (size < p.d.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!p.d.empty()) memcpy(buf, p.d.data(), p.d.size());
+    if (!p.d.empty()) {
+        if (!tt_mem_writable(buf, p.d.size())) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+        memcpy(buf, p.d.data(), p.d.size());
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2953,6 +2969,7 @@ static WINAPI BOOL tt_SetupDiGetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
         if (ni < 0) return FALSE;
     }
     if (!key) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (!tt_mem_readable(key, sizeof(DEVPROPKEY))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     DEVPROPKEY k = load_propkey(key);
     Prop p;
     return return_prop(node_prop(ni, k, p), p, type, buf, size, req, flags);
@@ -3180,6 +3197,7 @@ static BOOL get_class_reg_prop(const GUID *cls, DWORD prop, DWORD *type, BYTE *b
 {
     if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return FALSE; }
     if (!cls) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(cls, sizeof(GUID))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     GUID c = load_guid(cls);
     DWORD err = class_reg_prop_get(c, prop, type, buf, size, req, wide);
     if (err) { tt_set_last_error(err); return FALSE; }
@@ -5884,14 +5902,17 @@ static WINAPI CONFIGRET tt_CM_Get_DevNode_Status(ULONG *s, ULONG *p, DWORD dn, U
 
 static CONFIGRET cr_prop(bool found, Prop &p, DEVPROPTYPE *type, BYTE *buf, ULONG *size)
 {
-    if (!type || !size) return CR_INVALID_POINTER;
+    if (!type || !size || !tt_mem_writable(type, sizeof(DEVPROPTYPE)) || !tt_mem_writable(size, sizeof(ULONG))) return CR_INVALID_POINTER;
     if (!buf && *size) return CR_INVALID_POINTER;
     if (!found) { *size = 0; return CR_NO_SUCH_VALUE; }
     *type = p.type;
     ULONG cap = *size;
     *size = (ULONG)p.d.size();
     if (!buf || cap < p.d.size()) return CR_BUFFER_SMALL;
-    if (!p.d.empty()) memcpy(buf, p.d.data(), p.d.size());
+    if (!p.d.empty()) {
+        if (!tt_mem_writable(buf, p.d.size())) return CR_INVALID_POINTER;
+        memcpy(buf, p.d.data(), p.d.size());
+    }
     return CR_SUCCESS;
 }
 static CONFIGRET cr_prop_keys(const std::vector<DEVPROPKEY> &ks, DEVPROPKEY *out, ULONG *count)
@@ -5908,8 +5929,9 @@ static WINAPI CONFIGRET tt_CM_Get_DevNode_Property_ExW(DWORD dn, const DEVPROPKE
 {
     CM_LOCAL_ONLY(m);
     if (flags) return CR_INVALID_FLAG;
-    if (!type || !size || (*size && !buf)) return CR_INVALID_POINTER;
+    if (!type || !size || !tt_mem_writable(type, sizeof(DEVPROPTYPE)) || !tt_mem_writable(size, sizeof(ULONG)) || (*size && !buf)) return CR_INVALID_POINTER;
     if (!key) return CR_FAILURE;
+    if (!tt_mem_readable(key, sizeof(DEVPROPKEY))) return CR_INVALID_POINTER;
     int ni = node_of(dn);
     if (ni < 0) return CR_INVALID_DEVNODE;
     DEVPROPKEY k = load_propkey(key);
@@ -5934,7 +5956,7 @@ static WINAPI CONFIGRET tt_CM_Get_DevNode_Property_Keys(DWORD dn, DEVPROPKEY *k,
 static CONFIGRET devnode_registry_get(DWORD dn, ULONG prop, ULONG *type, void *buf, ULONG *len, ULONG flags, HANDLE m, bool wide)
 {
     CM_LOCAL_ONLY(m);
-    if (!len) return CR_INVALID_POINTER;
+    if (!len || !tt_mem_writable(len, sizeof(ULONG)) || (type && !tt_mem_writable(type, sizeof(ULONG)))) return CR_INVALID_POINTER;
     if (flags) return CR_INVALID_FLAG;
     int ni = node_of(dn);
     if (ni < 0) return CR_INVALID_DEVNODE;
@@ -6299,7 +6321,7 @@ static WINAPI CONFIGRET tt_CM_Get_Class_Property_Keys(const GUID *c, DEVPROPKEY 
 static CONFIGRET cm_class_reg_get(const GUID *cls, ULONG prop, ULONG *type, void *buf, ULONG *len, ULONG flags, HANDLE m, bool wide)
 {
     CM_LOCAL_ONLY(m);
-    if (!cls || !len) return CR_INVALID_POINTER;
+    if (!cls || !len || !tt_mem_readable(cls, sizeof(GUID)) || !tt_mem_writable(len, sizeof(ULONG)) || (type && !tt_mem_writable(type, sizeof(ULONG)))) return CR_INVALID_POINTER;
     if (flags) return CR_INVALID_FLAG;
     if (!prop) return CR_INVALID_PROPERTY;
     GUID c = load_guid(cls);

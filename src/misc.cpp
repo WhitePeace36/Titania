@@ -332,9 +332,9 @@ static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c
 static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
 static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, LPWSTR *out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
-    if (!id) return E_INVALIDARG;
+    if (!id || !tt_mem_readable(id, sizeof(GUID))) return E_INVALIDARG;
     if ((f & 0x200u /* KF_FLAG_NOT_PARENT_RELATIVE */) && !(f & 0x400u /* KF_FLAG_DEFAULT_PATH */)) return E_INVALIDARG;
     if (!valid_shell_tok(tok)) { tt_set_last_error(0); return (LONG)0x80070006u; } /* E_HANDLE */
     static const struct { GUID id; int csidl; const char *path; const char *reg; bool always_create; bool x64_only; } kf[] = {
@@ -1842,6 +1842,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.disk) return tt_disk_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.xusb) return tt_xusb_ioctl(f.get(), c, i, in, o, on, r, ov);
+    if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */
     auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };
     /* FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION on files and directories of C: (NTFS): the Linux
@@ -1869,7 +1870,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         memcpy(o, &fmt, 2);
         return done(2);
     }
-    bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0;
+    bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && !f->u.file.sock && !f->u.file.comm && f->u.file.fd >= 0;
     if (plain && c == 0x900C4) {   /* FSCTL_SET_SPARSE: FILE_SET_SPARSE_BUFFER (BOOLEAN SetSparse) or none (TRUE) */
         if (f->u.file.access && !(f->u.file.access & (0x2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         if (i && in && !tt_mem_readable(i, 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -1934,7 +1935,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         if (!o || on < 56 /* sizeof(USN_JOURNAL_DATA_V0) */) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
     }
     if (f->type == TT_OBJ_FILE && !f->u.file.pipe) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
-        if (c == 0x900A8 /* FSCTL_GET_REPARSE_POINT */ && in != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (plain && c == 0x900A8 /* FSCTL_GET_REPARSE_POINT */ && in != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(f.get(), c, i, in, o, on, &st, &n)) {
