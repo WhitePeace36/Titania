@@ -98,6 +98,7 @@ static WINAPI DWORD tt_CertGetPublicKeyLength(DWORD enc, const SPKI *k)
     EVP_PKEY *p = pkey_from_spki(k);
     if (!p) { tt_set_last_error(NTE_BAD_ALGID_); return 0; }
     DWORD bits = (DWORD)EVP_PKEY_get_bits(p);
+    if (EVP_PKEY_get_base_id(p) == EVP_PKEY_RSA) bits = (bits + 7u) & ~7u;
     EVP_PKEY_free(p);
     return bits;
 }

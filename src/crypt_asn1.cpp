@@ -651,8 +651,9 @@ DEC(dec_basic2)
     der_reader r(t.v, t.len); tlv x; DWORD v;
     if (r.opt(T_BOOL, x)) { if (x.len != 1) return c.fail(E_ASN1_CORRUPT); if (b) b->fCA = x.v[0] != 0; }
     if (r.opt(T_INT, x)) { if (!d_u32_value(c, x, &v)) return false; if (b) { b->fPathLenConstraint = TRUE; b->dwPathLenConstraint = v; } }
+    if (r.err) return c.fail(r.err);
     if (r.more()) return c.fail(E_ASN1_CORRUPT);
-    return !r.err || c.fail(r.err);
+    return true;
 }
 DEC(dec_bits) { if (t.tag != T_BITS) return c.fail(E_ASN1_BADTAG); return d_bits(c, t, c.pk.alloc<BITBLOB>()); }
 DEC(dec_policies)
@@ -1797,6 +1798,7 @@ ENC(enc_cms_signer_info, CMS_SIGNER_INFO)
 {
     bytes v; append(v, der_int(s.dwVersion));
     if (s.SignerId.dwIdChoice == 1) {
+        if (!s.SignerId.IssuerSerialNumber.Issuer.cbData) return c.fail(E_INVALIDARG_);
         if (!blob_ok(c, s.SignerId.IssuerSerialNumber.Issuer) || !blob_ok(c, s.SignerId.IssuerSerialNumber.SerialNumber)) return false;
         bytes is; e_blob_raw(s.SignerId.IssuerSerialNumber.Issuer, is); append(is, e_int_le(s.SignerId.IssuerSerialNumber.SerialNumber, false)); der_put(v, T_SEQ, is);
     } else if (s.SignerId.dwIdChoice == 2) {
@@ -3208,9 +3210,11 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
     }
     if (valid_encoding(enc) && (!set_name.compare("CryptDllEncodeObject") || !set_name.compare("CryptDllDecodeObject"))) {
         if (const char *wvt = find_wvt_coder(oid, set_name == "CryptDllEncodeObject")) {
-            if (void *addr = tt_builtin_lookup("wintrust", wvt)) {
+            HMODULE lib = nullptr;
+            void *addr = nullptr;
+            if (load_func_from_dll((const WCHAR *)u"wintrust.dll", wvt, &lib, &addr)) {
                 *fn = addr;
-                *hfunc = alloc_func_addr(nullptr, false);
+                *hfunc = alloc_func_addr(lib, true);
                 return TRUE;
             }
         }

@@ -263,6 +263,7 @@ struct capi_key : capi_obj {
     std::vector<unsigned char> raw_rsa_priv_blob; /* fallback for non-OpenSSL RSA keys (e.g. pubexp == 1) */
     std::vector<unsigned char> client_random, server_random, master_secret;
     DWORD schannel_enc_alg = 0, schannel_enc_bits = 0, schannel_mac_alg = 0, schannel_mac_bits = 0;
+    mutable pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     uint64_t prov_id = 0;
     capi_key() { magic = CAPI_KEY_MAGIC; }
     ~capi_key() {
@@ -272,10 +273,12 @@ struct capi_key : capi_obj {
         if (!master_secret.empty()) OPENSSL_cleanse(master_secret.data(), master_secret.size());
         OPENSSL_cleanse(S, sizeof S);
         if (pk) EVP_PKEY_free(pk);
+        pthread_mutex_destroy(&lock);
     }
     capi_key *clone() const {
         capi_key *n = new (std::nothrow) capi_key();
         if (!n) return nullptr;
+        tt::ScopedLock l(lock);
         n->key = key; n->salt = salt;
         n->algid = algid; n->mode = mode; n->flags = flags; n->eff_bits = eff_bits; n->orig_bitlen = orig_bitlen;
         n->base = base; n->enhanced = enhanced;
@@ -950,30 +953,40 @@ static bool capi_hash_finish(capi_hash *h)
     h->h.done = true;
     return true;
 }
+static size_t schannel_enc_key_bytes(DWORD alg, DWORD bits)
+{
+    if (alg == 0x6601 /* CALG_DES */) return 8u;
+    if (alg == 0x6609 /* CALG_3DES_112 */) return 16u;
+    if (alg == 0x6603 /* CALG_3DES */) return 24u;
+    return bits / 8u;
+}
 static bool tls1_p_hash(const char *md_name, const unsigned char *sec, size_t sec_len,
                         const unsigned char *seed, size_t seed_len, unsigned char *out, size_t out_len)
 {
+    static const unsigned char empty_byte = 0;
+    const unsigned char *sec_p = sec ? sec : &empty_byte;
+    const unsigned char *seed_p = seed ? seed : &empty_byte;
     EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
     if (!mac) return false;
     OSSL_PARAM prm[2] = { OSSL_PARAM_construct_utf8_string("digest", (char *)md_name, 0), OSSL_PARAM_construct_end() };
     unsigned char A[EVP_MAX_MD_SIZE]; size_t alen = 0;
     EVP_MAC_CTX *ctx = EVP_MAC_CTX_new(mac);
-    bool ok = ctx && EVP_MAC_init(ctx, sec, sec_len, prm) == 1 &&
-              EVP_MAC_update(ctx, seed, seed_len) == 1 &&
+    bool ok = ctx && EVP_MAC_init(ctx, sec_p, sec_len, prm) == 1 &&
+              EVP_MAC_update(ctx, seed_p, seed_len) == 1 &&
               EVP_MAC_final(ctx, A, &alen, sizeof A) == 1;
     size_t pos = 0;
     while (ok && pos < out_len) {
         unsigned char blk[EVP_MAX_MD_SIZE]; size_t blen = 0;
-        ok = EVP_MAC_init(ctx, sec, sec_len, prm) == 1 &&
+        ok = EVP_MAC_init(ctx, sec_p, sec_len, prm) == 1 &&
              EVP_MAC_update(ctx, A, alen) == 1 &&
-             EVP_MAC_update(ctx, seed, seed_len) == 1 &&
+             EVP_MAC_update(ctx, seed_p, seed_len) == 1 &&
              EVP_MAC_final(ctx, blk, &blen, sizeof blk) == 1;
-        if (!ok) break;
+        if (!ok || !blen) { ok = false; break; }
         size_t take = std::min(blen, out_len - pos);
         memcpy(out + pos, blk, take);
         pos += take;
         if (pos < out_len) {
-            ok = EVP_MAC_init(ctx, sec, sec_len, prm) == 1 &&
+            ok = EVP_MAC_init(ctx, sec_p, sec_len, prm) == 1 &&
                  EVP_MAC_update(ctx, A, alen) == 1 &&
                  EVP_MAC_final(ctx, A, &alen, sizeof A) == 1;
         }
@@ -1022,10 +1035,15 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
     if (algid == 0x8005 && (k->pk || !sym_block(k->algid) || k->key.empty() ||
                             (k->algid != 0x6602 && k->key.size() != sym_keylen(k->algid, 0, false)))) return fail(NTE_BAD_KEY);
     if (is_schannel_master) {
+        /* shortcut: CALG_SSL3_MASTER reuses TLS 1.0 PRF; split into SSL 3.0 MD5/SHA1 KDF if a caller needs SSLv3 */
         if (k->algid != 0x4C06 /* CALG_TLS1_MASTER */ && k->algid != 0x4C01 /* CALG_SSL3_MASTER */) return fail(NTE_BAD_KEY);
+        tt::ScopedLock l(k->lock);
         if (k->client_random.empty() || k->server_random.empty() || k->key.empty()) return fail(ERROR_INVALID_PARAMETER);
     }
-    if (is_tls1prf && k->key.empty() && k->master_secret.empty()) return fail(NTE_BAD_KEY);
+    if (is_tls1prf) {
+        tt::ScopedLock l(k->lock);
+        if (k->key.empty() && k->master_secret.empty()) return fail(NTE_BAD_KEY);
+    }
     capi_hash *h = new (std::nothrow) capi_hash();
     if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
     h->algid = algid;
@@ -1036,35 +1054,54 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
         sym_reset(h->mac_key);
     }
     if (is_schannel_master && k) {
-        if (k->master_secret.empty()) {
-            std::vector<unsigned char> seed = k->client_random;
-            seed.insert(seed.end(), k->server_random.begin(), k->server_random.end());
-            k->master_secret.resize(48);
-            if (!tls1_prf(k->key.data(), k->key.size(), (const unsigned char *)"master secret", 13,
-                          seed.data(), seed.size(), k->master_secret.data(), 48)) {
-                k->master_secret.clear();
+        std::vector<unsigned char> crand, srand, ms;
+        DWORD enc_alg = 0, enc_bits = 0, mac_alg = 0, mac_bits = 0;
+        {
+            tt::ScopedLock l(k->lock);
+            if (k->client_random.empty() || k->server_random.empty() || k->key.empty()) {
                 delete h;
-                return fail(NTE_BAD_HASH);
+                return fail(ERROR_INVALID_PARAMETER);
             }
+            if (k->master_secret.empty()) {
+                std::vector<unsigned char> seed = k->client_random;
+                seed.insert(seed.end(), k->server_random.begin(), k->server_random.end());
+                k->master_secret.resize(48);
+                if (!tls1_prf(k->key.data(), k->key.size(), (const unsigned char *)"master secret", 13,
+                              seed.data(), seed.size(), k->master_secret.data(), 48)) {
+                    k->master_secret.clear();
+                    delete h;
+                    return fail(NTE_BAD_HASH);
+                }
+            }
+            crand = k->client_random;
+            srand = k->server_random;
+            ms = k->master_secret;
+            enc_alg = k->schannel_enc_alg;
+            enc_bits = k->schannel_enc_bits;
+            mac_alg = k->schannel_mac_alg;
+            mac_bits = k->schannel_mac_bits;
         }
-        std::vector<unsigned char> kseed = k->server_random;
-        kseed.insert(kseed.end(), k->client_random.begin(), k->client_random.end());
-        size_t mac_len = k->schannel_mac_bits / 8u;
-        size_t enc_len = k->schannel_enc_bits / 8u;
-        size_t iv_len = k->schannel_enc_alg ? sym_block(k->schannel_enc_alg) : 0u;
+        std::vector<unsigned char> kseed = srand;
+        kseed.insert(kseed.end(), crand.begin(), crand.end());
+        size_t mac_len = mac_bits / 8u;
+        size_t enc_len = schannel_enc_key_bytes(enc_alg, enc_bits);
+        size_t iv_len = enc_alg ? sym_block(enc_alg) : 0u;
         size_t kb_need = std::min<size_t>(512u, std::max<size_t>(256u, 2u * (mac_len + enc_len + iv_len)));
         h->tls_key_block.resize(kb_need);
-        if (!tls1_prf(k->master_secret.data(), k->master_secret.size(), (const unsigned char *)"key expansion", 13,
-                      kseed.data(), kseed.size(), h->tls_key_block.data(), h->tls_key_block.size())) {
+        bool ok = tls1_prf(ms.data(), ms.size(), (const unsigned char *)"key expansion", 13,
+                           kseed.data(), kseed.size(), h->tls_key_block.data(), h->tls_key_block.size());
+        OPENSSL_cleanse(ms.data(), ms.size());
+        if (!ok) {
             delete h;
             return fail(NTE_BAD_HASH);
         }
-        h->schannel_enc_alg = k->schannel_enc_alg;
-        h->schannel_enc_bits = k->schannel_enc_bits;
-        h->schannel_mac_alg = k->schannel_mac_alg;
-        h->schannel_mac_bits = k->schannel_mac_bits;
+        h->schannel_enc_alg = enc_alg;
+        h->schannel_enc_bits = enc_bits;
+        h->schannel_mac_alg = mac_alg;
+        h->schannel_mac_bits = mac_bits;
         h->started = true;
     } else if (is_tls1prf && k) {
+        tt::ScopedLock l(k->lock);
         h->tls_secret = !k->master_secret.empty() ? k->master_secret : k->key;
         h->started = true;
     } else if (algid != 0x8009 && !capi_start(h)) {
@@ -1169,6 +1206,7 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
     case 2: {                                       /* HP_HASHVAL: finalizes */
         if (h->algid == 0x800A /* CALG_TLS1PRF */) {
             if (!out) return TRUE;
+            if (*len > 65536u) return fail(0x80090004 /* NTE_BAD_LEN */);
             if (*len && !tt_mem_writable(out, *len)) return fail(ERROR_INVALID_PARAMETER);
             if (!tls1_prf(h->tls_secret.data(), h->tls_secret.size(),
                           h->tls_label.data(), h->tls_label.size(),
@@ -1429,7 +1467,7 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
     else if (h->algid == 0x4C02 /* CALG_SCHANNEL_MASTER_HASH */ && (a == 0x4C07 /* CALG_SCHANNEL_ENC_KEY */ || a == 0x4C03 /* CALG_SCHANNEL_MAC_KEY */)) {
         bool is_srv = (f & 0x400u /* CRYPT_SERVER */) != 0;
         size_t mac_len = h->schannel_mac_bits / 8u;
-        size_t enc_len = h->schannel_enc_bits / 8u;
+        size_t enc_len = schannel_enc_key_bytes(h->schannel_enc_alg, h->schannel_enc_bits);
         size_t iv_len = h->schannel_enc_alg ? sym_block(h->schannel_enc_alg) : 0u;
         if (a == 0x4C07) {
             if (!h->schannel_enc_alg || !enc_len || !sym_alg(h->schannel_enc_alg) ||
@@ -1618,20 +1656,27 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
     }
     if (k->pk || !k->raw_rsa_priv_blob.empty()) return fail(NTE_BAD_TYPE);
     if (param == 21 /* KP_CLIENT_RANDOM */ || param == 22 /* KP_SERVER_RANDOM */) {
+        if (k->algid != 0x4C06 /* CALG_TLS1_MASTER */ && k->algid != 0x4C01 /* CALG_SSL3_MASTER */)
+            return fail(NTE_BAD_TYPE);
         struct CRYPT_DATA_BLOB_ { DWORD cbData; const BYTE *pbData; };
         if (!tt_mem_readable(d, sizeof(CRYPT_DATA_BLOB_))) return fail(ERROR_INVALID_PARAMETER);
         CRYPT_DATA_BLOB_ b = {}; memcpy(&b, d, sizeof b);
         if (b.cbData > 1024u || (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
             return fail(ERROR_INVALID_PARAMETER);
+        tt::ScopedLock l(k->lock);
         auto &dst = (param == 21) ? k->client_random : k->server_random;
         if (b.cbData) dst.assign(b.pbData, b.pbData + b.cbData); else dst.clear();
         if (!k->master_secret.empty()) { OPENSSL_cleanse(k->master_secret.data(), k->master_secret.size()); k->master_secret.clear(); }
         return TRUE;
     }
     if (param == 20 /* KP_SCHANNEL_ALG */) {
+        if (k->algid != 0x4C06 /* CALG_TLS1_MASTER */ && k->algid != 0x4C01 /* CALG_SSL3_MASTER */)
+            return fail(NTE_BAD_TYPE);
         struct SCHANNEL_ALG_ { DWORD dwUse; DWORD Algid; DWORD cBits; DWORD dwFlags; DWORD dwReserved; };
         if (!tt_mem_readable(d, sizeof(SCHANNEL_ALG_))) return fail(ERROR_INVALID_PARAMETER);
         SCHANNEL_ALG_ sa = {}; memcpy(&sa, d, sizeof sa);
+        if (sa.cBits == 0 || sa.cBits > 1024u || (sa.cBits % 8u) != 0) return fail(NTE_BAD_DATA_);
+        tt::ScopedLock l(k->lock);
         if (sa.dwUse == 0 /* SCHANNEL_MAC_KEY */) { k->schannel_mac_alg = sa.Algid; k->schannel_mac_bits = sa.cBits; return TRUE; }
         if (sa.dwUse == 1 /* SCHANNEL_ENC_KEY */) { k->schannel_enc_alg = sa.Algid; k->schannel_enc_bits = sa.cBits; return TRUE; }
         return fail(NTE_BAD_DATA_);
