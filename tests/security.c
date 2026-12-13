@@ -4355,7 +4355,7 @@ static void test_secur32_lsa_sspi(void)
     ULONG pkgIds[7] = { 0 };
     for (int i = 0; i < 7; i++) {
         LSA_STRING ps = { (USHORT)strlen(pkgs[i]), (USHORT)(strlen(pkgs[i]) + 1), (PCHAR)pkgs[i] };
-        CHECK(pLsaLookup(hLsa, &ps, &pkgIds[i]) == 0 && pkgIds[i] != 0);
+        CHECK(pLsaLookup(hLsa, &ps, &pkgIds[i]) == 0 && (i == 0 ? pkgIds[i] == 0 : pkgIds[i] != 0));
     }
     CHECK(pkgIds[1] == pkgIds[2]);   /* NTLM == MICROSOFT_AUTHENTICATION_PACKAGE_V1_0 */
     {

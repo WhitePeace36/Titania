@@ -731,14 +731,16 @@ const WCHAR *tt_rpc_account_name(void);   /* src/rpc_rt.cpp */
 static WINAPI LONG tt_RpcServerInqDefaultPrincNameA(ULONG authn_svc, char **princ)
 {
     if (authn_svc != 9 && authn_svc != 10 && authn_svc != 16) return RPC_S_UNKNOWN_AUTHN_SERVICE;   /* negotiate, NTLM, Kerberos */
-    if (!princ) return RPC_S_INVALID_ARG;
+    if (!princ || !tt_mem_writable(princ, sizeof(void *))) return RPC_S_INVALID_ARG;
     *princ = rpc_dup_a(rpc_from_w(tt_rpc_account_name()).c_str());
     return *princ ? RPC_S_OK_LOCAL : RPC_S_OUT_OF_MEMORY_;
 }
 static WINAPI LONG tt_RpcServerInqDefaultPrincNameW(ULONG authn_svc, WCHAR **princ)
 {
+    if (authn_svc != 9 && authn_svc != 10 && authn_svc != 16) return RPC_S_UNKNOWN_AUTHN_SERVICE;
+    if (!princ || !tt_mem_writable(princ, sizeof(void *))) return RPC_S_INVALID_ARG;
     char *a = nullptr;
-    LONG st = tt_RpcServerInqDefaultPrincNameA(authn_svc, princ ? &a : nullptr);
+    LONG st = tt_RpcServerInqDefaultPrincNameA(authn_svc, &a);
     if (st) return st;
     *princ = rpc_dup_w(a);
     tt_heap_free(a);

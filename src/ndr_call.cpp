@@ -222,14 +222,14 @@ void do_param(Eng &e, Call &c, Param &p)
                 c.allocated[&p - c.pr.p] = true;
             } else { e.fail(RPC_X_NULL_REF_POINTER); return; }
         }
-        bool save = e.must_alloc;
-        if (e.mode == M_UNMARSHAL && e.m->IsClient && !(p.attr & P_IN)) e.must_alloc = true;   /* [out]: nothing below is the caller's */
+        bool save_out = e.out_only;
+        if (e.mode == M_UNMARSHAL && e.m->IsClient && !(p.attr & P_IN)) e.out_only = true;
         std::vector<Deferred> local;
         e.defer = &local;
         e.walk(ptr, t);
         e.run_deferred(local);
         e.defer = nullptr;
-        e.must_alloc = save;
+        e.out_only = save_out;
         return;
     }
     if (p.attr & P_BYVALUE) {
@@ -248,34 +248,27 @@ void do_param(Eng &e, Call &c, Param &p)
         return;
     }
     if (*t >= FC_RP && *t <= FC_FP) {
-        bool save = e.must_alloc;
-        if (e.mode == M_UNMARSHAL && e.m->IsClient && !(p.attr & P_IN)) {
-            /* [out] T **: the top pointer is the caller's, what it points to is not (it may be garbage) */
-            void *top = *(void **)slot;
-            if (*t != FC_RP && top) *(void **)top = nullptr;
-        }
+        bool save_out = e.out_only;
+        if (e.mode == M_UNMARSHAL && e.m->IsClient && !(p.attr & P_IN)) e.out_only = true;
         if (e.mode == M_UNMARSHAL && e.m->IsClient && !(p.attr & P_IN) && *t == FC_RP) {
             uint8_t *ptr = *(uint8_t **)slot;
-            if (!ptr) { e.fail(RPC_X_NULL_REF_POINTER); return; }
-            /* contents freshly allocated below the caller's top-level memory */
+            if (!ptr) { e.out_only = save_out; e.fail(RPC_X_NULL_REF_POINTER); return; }
             const uint8_t *target = (t[1] & FC_SIMPLE_POINTER) ? t + 2 : t + 2 + (int16_t)u16(t + 2);
-            e.must_alloc = true;
             std::vector<Deferred> local;
             e.defer = &local;
             if ((t[1] & FC_SIMPLE_POINTER) && base_wire_size(*target)) e.base(ptr, *target);
             else if (*target == FC_IP) { *(void **)ptr = nullptr; e.iface(ptr, target, true); }
             else {
-                if ((*target >= FC_RP && *target <= FC_FP) || *target == FC_IP) *(void **)ptr = nullptr;
                 e.walk(ptr, target);
             }
             e.run_deferred(local);
             e.defer = nullptr;
-            e.must_alloc = save;
+            e.out_only = save_out;
             return;
         }
         e.pointer(slot, t, true);
         if (e.mode == M_UNMARSHAL && !e.m->IsClient && *(void **)slot) c.allocated[&p - c.pr.p] = true;
-        e.must_alloc = save;
+        e.out_only = save_out;
         return;
     }
     if (*t == FC_IP) { e.iface(slot, t, true); return; }

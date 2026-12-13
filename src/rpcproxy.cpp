@@ -235,7 +235,7 @@ WINAPI HRESULT tt_rpc_cstd_buf_DebugServerQueryInterface(IRpcStubBuffer_ *This, 
 }
 WINAPI void tt_rpc_cstd_buf_DebugServerRelease(IRpcStubBuffer_ *This, void *pv)
 {
-    if (!This || !pv) return;
+    if (!This || !pv || !tt_mem_readable(This, sizeof(CStdStubBuffer_))) return;
     tt::IUnknown *cur = __atomic_load_n(&((CStdStubBuffer_ *)This)->pvServerObject, __ATOMIC_ACQUIRE);
     if (cur && cur != (tt::IUnknown *)pv) TT_TRACE("CStdStubBuffer_DebugServerRelease: pv=%p differs from server=%p\n", pv, cur);
 }

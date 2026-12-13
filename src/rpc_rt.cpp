@@ -1449,7 +1449,8 @@ static WINAPI void tt_RpcSsDestroyClientContext(void **ctx)
 }
 static WINAPI LONG tt_RpcSmDestroyClientContext(void **ctx)
 {
-    if (!ctx || !cctx_of(*ctx)) return RPC_X_SS_CONTEXT_MISMATCH;
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return (LONG)0xC0000005u; /* STATUS_ACCESS_VIOLATION (Win11 SEH-caught return) */
+    if (!cctx_of(*ctx)) return RPC_X_SS_CONTEXT_MISMATCH;
     tt_RpcSsDestroyClientContext(ctx);
     return 0;
 }

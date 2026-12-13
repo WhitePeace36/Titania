@@ -273,7 +273,7 @@ int main(int argc, char **argv)
 
         /* M3 regression: cBuffers > 0 with pBuffers == NULL, and NULL pvBuffer in EncryptMessage / ISC */
         SecBufferDesc null_bufs = { SECBUFFER_VERSION, 2, NULL };
-        CHECK(ApplyControlToken(&ctx, &null_bufs) == SEC_E_UNSUPPORTED_FUNCTION, "ApplyControlToken NULL pBuffers");
+        CHECK(ApplyControlToken(&ctx, &null_bufs) == SEC_E_INVALID_TOKEN, "ApplyControlToken NULL pBuffers");
         CHECK(EncryptMessage(&ctx, 0, &null_bufs, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL pBuffers");
         CHECK(DecryptMessage(&ctx, &null_bufs, 0, NULL) == SEC_E_INVALID_TOKEN, "DecryptMessage NULL pBuffers");
         DWORD tmp_attr = 0;
@@ -361,7 +361,7 @@ int main(int argc, char **argv)
     CHECK(QueryCredentialsAttributesA(&ucred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, unal_sp + 1) == SEC_E_OK, "unaligned QueryCredentialsAttributes");
     SecPkgCred_SupportedProtocols sp_copy; memcpy(&sp_copy, unal_sp + 1, sizeof sp_copy);
     CHECK(sp_copy.grbitProtocol == SP_PROT_TLS1_2_CLIENT, "unaligned protocols %#lx", sp_copy.grbitProtocol);
-    CHECK(QueryCredentialsAttributesA(&ucred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, NULL) == SEC_E_INVALID_PARAMETER, "NULL QueryCredentialsAttributes buf");
+    CHECK(QueryCredentialsAttributesA(&ucred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, NULL) == SEC_E_INTERNAL_ERROR, "NULL QueryCredentialsAttributes buf");
     FreeCredentialsHandle(&ucred);
 
     /* automatic validation rejects the self-signed certificate */

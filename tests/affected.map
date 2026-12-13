@@ -1523,3 +1523,13 @@ src/dnsapi.cpp            ^wave_914\b
 tests/wave_902.c          ^wave_902\b
 src/winmm_mci.cpp         ^(mci|winmm|wave_868|wave_902)\b
 src/winmm_wave.cpp        ^(winmm|wave_868|wave_902)\b
+tests/wave_915.c          ^wave_915\b
+src/ndr.cpp               ^(rpcndr|rpcrt4|p1_stub_zero_ndrmarshal_493|wave_915)\b
+src/ndr_ext.cpp           ^(rpcndr|rpcrt4|p1_stub_zero_ndrmarshal_493|wave_915)\b
+src/ndr_call.cpp          ^(rpcndr|rpcrt4|wave_915)\b
+src/rpcproxy.cpp          ^(rpcndr|rpcrt4|wave_915)\b
+src/rpc_rt.cpp            ^(rpcndr|rpcrt4|wave_915)\b
+src/rpcrt4_ext.cpp        ^(rpcndr|rpcrt4|wave_915)\b
+src/orpc_types.cpp        ^(rpcndr|rpcrt4|marshal|comrt|wave_915)\b
+src/schannel.cpp          ^(schannel|p2_sec_439|wave_915)\b
+src/session.cpp           ^(security|wtsapi|wave_915)\b

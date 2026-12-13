@@ -49,6 +49,7 @@ struct Eng {
     bool dry = false;              /* sizing: marshalling that only advances Buffer (from BufferLength) */
     bool trial = false;            /* unmarshalling only to learn where the value ends on the wire: calls no program code */
     bool must_alloc = false;       /* unmarshalling: no memory below here is the caller's */
+    bool out_only = false;         /* client [out]-only param: reuse caller's writable pre-allocated pointers, never Release/free */
     DWORD err = 0;
     std::vector<Deferred> *defer = nullptr;   /* the referents of the constructed type being walked */
     std::vector<Check> *checks = nullptr;     /* conformances to compare once every parameter is in */
@@ -104,7 +105,7 @@ struct Eng {
     void user_marshal_data(uint8_t *mem, const uint8_t *f);
     void cstring(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, uint32_t mx);
     void fstring(uint8_t *mem, const uint8_t *f);
-    void pointer_layout(const uint8_t *pp, uint8_t *mem, uint8_t *wire, uint32_t count, const uint8_t *old = nullptr);
+    void pointer_layout(const uint8_t *pp, uint8_t *mem, uint8_t *wire, uint32_t count, const uint8_t *old = nullptr, size_t old_len = 0);
     void get_flat(uint8_t *mem, size_t n, const uint8_t *pp, uint32_t count);
     void free_layout(const uint8_t *pp, uint8_t *mem, uint32_t count);
     void members(uint8_t *mem, const uint8_t *p, const uint8_t *ptrs);
@@ -112,7 +113,7 @@ struct Eng {
     bool embeds(const uint8_t *p, const uint8_t *arr);
     bool hoisted_count(const uint8_t *arr, uint8_t *amem, uint8_t *mem, uint32_t *mx);
     uint64_t conformance_of(const uint8_t *arr, uint8_t *amem, uint8_t *sbase);
-    void array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, uint32_t mx);
+    void array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, uint32_t mx, uint32_t *out_act = nullptr, std::vector<uint8_t> *save_old = nullptr);
     void union_(uint8_t *mem, const uint8_t *f);
     void union_body(uint8_t *mem, const uint8_t *arms, int64_t tag);
 };

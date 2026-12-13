@@ -489,7 +489,7 @@ void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top, bool referent)
         /* same slot: the inner pointer owns (and frees) the memory; Windows visits nothing under FC_DONT_FREE */
         if (same_slot(target, attr)) { if (!(attr & FC_DONT_FREE)) pointee(slot, target, attr); return; }
         pointee(slot, target, attr);
-        if (!(attr & FC_DONT_FREE) && !top) { release(p); *(void **)slot = nullptr; }
+        if (!(attr & FC_DONT_FREE) && !top) release(p);
         return;
     }
     if (mode == M_MARSHAL) {
@@ -561,14 +561,24 @@ void Eng::unmarshal_pointee(uint8_t *slot, const uint8_t *target, uint8_t attr, 
     }
     void *p = must_alloc ? nullptr : *(void **)slot;
     /* the caller's memory is reused only where the request described it: a pointer field the request did not send
-     * (another union arm, say) holds no memory of the caller's (review 153 H1) */
-    if (p && m->IsClient && caps && !caps->count(p)) p = nullptr;
+     * (another union arm, say) holds no memory of the caller's (review 153 H1). For client [out]-only params,
+     * reuse pre-allocated caller memory when writable (Win11 MIDL memory rules) while refusing unmapped garbage. */
+    if (p && m->IsClient && caps && !caps->count(p)) {
+        bool unsized_str = (*target == FC_C_CSTRING || *target == FC_C_WSTRING) && target[1] != FC_STRING_SIZED;
+        if (out_only && !unsized_str) {
+            size_t need = (attr & FC_SIMPLE_POINTER) && base_wire_size(*target) ? base_mem_size(*target) : wire_memsize(target);
+            if (err) return;
+            if (!need || !tt_mem_writable(p, need)) p = nullptr;
+        } else {
+            p = nullptr;
+        }
+    }
     /* A server never unmarshals into memory it finds in the slot (Windows accepts an invalid pointer there,
      * rpcrt4:ndr_marshall test_pointer_marshal) but for an on-stack [pointer_deref] slot the stub itself provided. */
     if (p && !m->IsClient && !((attr & FC_POINTER_DEREF) && (attr & FC_ALLOCED_ON_STACK))) p = nullptr;
     void *old = *(void **)slot;
     bool fresh = false;
-    if (p && m->IsClient && (*target == FC_C_CSTRING || *target == FC_C_WSTRING) && target[1] != FC_STRING_SIZED) {
+    if (p && m->IsClient && !out_only && (*target == FC_C_CSTRING || *target == FC_C_WSTRING) && target[1] != FC_STRING_SIZED) {
         /* an [in,out] unsized string: overwritten in place when the reply fits the caller's string, else
          * a new allocation (the caller's string stays its own) */
         size_t cs = *target == FC_C_WSTRING ? 2 : 1, need = wire_memsize(target);
@@ -661,7 +671,7 @@ void Eng::iface(uint8_t *slot, const uint8_t *f, bool top)
         align(4); get(&id, 4);
         if (err) return;
         if (!id) {
-            if (p && m->IsClient && !must_alloc) p->Release();   /* [in,out]: the caller's reference is replaced */
+            if (p && m->IsClient && !must_alloc && !out_only) p->Release();   /* [in,out]: the caller's reference is replaced */
             *(void **)slot = nullptr;
             return;
         }
@@ -739,7 +749,7 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
     st->Release();
     if (hr < 0) { fail(RPC_X_BAD_STUB_DATA); return; }
     tt::IUnknown *old = *(tt::IUnknown **)slot;
-    if (old && m->IsClient && !must_alloc) old->Release();   /* [in,out]: the caller's reference is replaced */
+    if (old && m->IsClient && !must_alloc && !out_only) old->Release();   /* [in,out]: the caller's reference is replaced */
     *(void **)slot = out;
     if (log && out) log->push_back({ LOG_IFACE, out, (void **)slot, nullptr, nullptr });
 }
@@ -784,7 +794,7 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
         return;
     }
     if (!q.unmarshal) { fail(RPC_S_INTERNAL_ERROR); return; }
-    if (must_alloc) memset(mem, 0, msize);
+    if (must_alloc || out_only) memset(mem, 0, msize);
     if (trial) { err = ERR_TRIAL_UNKNOWN; return; }   /* nothing unmarshalled: nothing for rollback to free */
     /* register LOG_USER before unmarshal so Eng::rollback frees partial allocations on mid-stream fault */
     if (log) log->push_back({ LOG_USER, mem, nullptr, nullptr, f });
@@ -834,7 +844,7 @@ void Eng::user_marshal(uint8_t *mem, const uint8_t *f)
         if (err) return;
         if (!id) {
             if (!unique) { fail(RPC_X_NULL_REF_POINTER); return; }
-            if (!must_alloc && q.free) {
+            if (!must_alloc && !out_only && q.free) {
                 USER_MARSHAL_CB_ cb = {};
                 cb.Flags = (0x10u << 16) | (m->dwDestContext & 0xFFFF);
                 cb.pStubMsg = m;
@@ -899,7 +909,7 @@ void Eng::cstring(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, 
     } else if (m->IsClient) {
         auto it = caps ? caps->find(mem) : Caps::iterator();
         if (caps && it != caps->end()) { if (act > it->second) fail(RPC_X_BAD_STUB_DATA); }
-        else if (!must_alloc && act > str_len(mem, cs)) fail(RPC_X_BAD_STUB_DATA);   /* more than the caller's string holds */
+        else if (!must_alloc && !out_only && act > str_len(mem, cs)) fail(RPC_X_BAD_STUB_DATA);   /* more than the caller's string holds */
     }
     if (err) return;
     /* terminated exactly at its length (a string without its NUL would run past the allocation) */
@@ -943,33 +953,34 @@ void Eng::get_flat(uint8_t *mem, size_t n, const uint8_t *pp, uint32_t count)
     bool keep = pp && !must_alloc && m->IsClient;
     if (keep) old.assign(mem, mem + n);
     get(mem, n);
-    if (!err && pp) pointer_layout(pp, mem, w, count, keep ? old.data() : nullptr);
+    if (!err && pp) pointer_layout(pp, mem, w, count, keep ? old.data() : nullptr, old.size());
 }
-void Eng::pointer_layout(const uint8_t *pp, uint8_t *mem, uint8_t *wire, uint32_t count, const uint8_t *old)
+void Eng::pointer_layout(const uint8_t *pp, uint8_t *mem, uint8_t *wire, uint32_t count, const uint8_t *old, size_t old_len)
 {
     /* unmarshalling: every pointer field first gets the caller's pointer or null, so none keeps a sender's id when a
      * pointer before it fails (review 153 H2) */
     for (int pass = mode == M_UNMARSHAL ? 0 : 1; pass < 2; pass++) {
     const uint8_t *p = pp + 2;   /* FC_PP FC_PAD */
     while (*p != FC_END && !err) {
-        uint32_t iters = 1, inc = 0, start = 0, npointers = 1;
+        uint32_t iters = 1, inc = 0, npointers = 1;
         const uint8_t *entries;
         if (*p == FC_NO_REPEAT) { entries = p + 2; p += 10; }
-        else if (*p == FC_FIXED_REPEAT) { iters = u16(p + 2); inc = u16(p + 4); start = u16(p + 6); npointers = u16(p + 8); entries = p + 10; p = entries + 8 * npointers; }
-        else if (*p == FC_VARIABLE_REPEAT) { iters = count; inc = u16(p + 2); start = u16(p + 4); npointers = u16(p + 6); entries = p + 8; p = entries + 8 * npointers; }
+        else if (*p == FC_FIXED_REPEAT) { iters = u16(p + 2); inc = u16(p + 4); npointers = u16(p + 8); entries = p + 10; p = entries + 8 * npointers; }
+        else if (*p == FC_VARIABLE_REPEAT) { iters = count; inc = u16(p + 2); npointers = u16(p + 6); entries = p + 8; p = entries + 8 * npointers; }
         else { fail(RPC_S_INTERNAL_ERROR); return; }
         for (uint32_t i = 0; i < iters && !err; i++)
             for (uint32_t k = 0; k < npointers && !err; k++) {
                 const uint8_t *en = entries + 8 * k;
-                uint8_t *slot = mem + start + (size_t)i * inc + u16(en);
+                size_t moff = (size_t)i * inc + u16(en);
+                uint8_t *slot = mem + moff;
                 if (!pass) {
                     /* the flat copy put the sender's id in the field: never memory of ours (the caller's own pointer then) */
-                    *(void **)slot = old ? *(void *const *)(old + (slot - mem)) : nullptr;
+                    *(void **)slot = (old && moff + sizeof(void *) <= old_len) ? *(void *const *)(old + moff) : nullptr;
                     continue;
                 }
                 uint8_t *save = m->Buffer;
-                m->Buffer = dry ? (uint8_t *)((uintptr_t)wire + start + (size_t)i * inc + u16(en + 2))
-                                : wire + start + (size_t)i * inc + u16(en + 2);
+                size_t woff = (size_t)i * inc + u16(en + 2);
+                m->Buffer = dry ? (uint8_t *)((uintptr_t)wire + woff) : wire + woff;
                 pointer_member(slot, en + 4, mem);
                 m->Buffer = save;
             }
@@ -980,14 +991,14 @@ void Eng::free_layout(const uint8_t *pp, uint8_t *mem, uint32_t count)
 {
     const uint8_t *p = pp + 2;
     while (*p != FC_END) {
-        uint32_t iters = 1, inc = 0, start = 0, npointers = 1;
+        uint32_t iters = 1, inc = 0, npointers = 1;
         const uint8_t *entries;
         if (*p == FC_NO_REPEAT) { entries = p + 2; p += 10; }
-        else if (*p == FC_FIXED_REPEAT) { iters = u16(p + 2); inc = u16(p + 4); start = u16(p + 6); npointers = u16(p + 8); entries = p + 10; p = entries + 8 * npointers; }
-        else if (*p == FC_VARIABLE_REPEAT) { iters = count; inc = u16(p + 2); start = u16(p + 4); npointers = u16(p + 6); entries = p + 8; p = entries + 8 * npointers; }
+        else if (*p == FC_FIXED_REPEAT) { iters = u16(p + 2); inc = u16(p + 4); npointers = u16(p + 8); entries = p + 10; p = entries + 8 * npointers; }
+        else if (*p == FC_VARIABLE_REPEAT) { iters = count; inc = u16(p + 2); npointers = u16(p + 6); entries = p + 8; p = entries + 8 * npointers; }
         else return;
         for (uint32_t i = 0; i < iters; i++)
-            for (uint32_t k = 0; k < npointers; k++) pointer_member(mem + start + (size_t)i * inc + u16(entries + 8 * k), entries + 8 * k + 4, mem);
+            for (uint32_t k = 0; k < npointers; k++) pointer_member(mem + (size_t)i * inc + u16(entries + 8 * k), entries + 8 * k + 4, mem);
     }
 }
 
@@ -1102,12 +1113,27 @@ void Eng::structure(uint8_t *mem, const uint8_t *f)
         uint8_t *amem = mem + size;
         uint32_t mx;   /* the array's max count first (or before the enclosing structure), the structure, the array */
         if (!hoisted_count(arr, amem, mem, &mx)) break;
-        if (mode == M_FREE) { if (haspp) free_layout(pp, mem, 1); array(amem, arr, mem, true, mx); break; }
+        if (mode == M_FREE) {
+            uint32_t act = mx;
+            array(amem, arr, mem, true, mx, &act);
+            if (haspp) free_layout(pp, mem, act);
+            break;
+        }
         align(al);
         uint8_t *w = m->Buffer;
-        if (mode == M_MARSHAL) { put(mem, size); if (!err && haspp) pointer_layout(pp, mem, w, 1); }
-        else get_flat(mem, size, haspp ? pp : nullptr, 1);
-        array(amem, arr, mem, true, mx);
+        uint32_t act = mx;
+        if (mode == M_MARSHAL) {
+            put(mem, size);
+            array(amem, arr, mem, true, mx, &act);
+            if (!err && haspp) pointer_layout(pp, mem, w, act);
+        } else {
+            std::vector<uint8_t> old;
+            bool keep = haspp && !must_alloc && m->IsClient;
+            if (keep) old.assign(mem, mem + size);
+            get(mem, size);
+            array(amem, arr, mem, true, mx, &act, keep ? &old : nullptr);
+            if (!err && haspp) pointer_layout(pp, mem, w, act, keep ? old.data() : nullptr, old.size());
+        }
         break;
     }
     case FC_BOGUS_STRUCT: case FC_HARD_STRUCT: {
@@ -1158,7 +1184,7 @@ uint64_t Eng::conformance_of(const uint8_t *arr, uint8_t *amem, uint8_t *sbase)
 
 /* an array at mem described at f; sbase: the structure holding it or the pointer to it. hoisted: a conformant
  * structure's array whose max count (mx) went before the structure. */
-void Eng::array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, uint32_t mx)
+void Eng::array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, uint32_t mx, uint32_t *out_act, std::vector<uint8_t> *save_old)
 {
     if (err) return;
     uint8_t fc = f[0];
@@ -1192,9 +1218,10 @@ void Eng::array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, ui
         if (mode != M_UNMARSHAL) {
             if (conf) count = hoisted ? mx : (uint32_t)eval(cd, mem, sbase, nullptr, nullptr);
             act = var ? (uint32_t)eval(vd, mem, sbase, nullptr, nullptr, false, true) : count;
-            if (var && !m->StackTop) off = (uint32_t)m->Offset;
+            if (var && !m->StackTop && ((vd[0] & 0xF0) == 0x20 || (vd[0] & 0xF0) == 0x80)) off = (uint32_t)m->Offset;
             if (err) break;
             if (act > count) { if (mode == M_FREE) act = count; else { fail(RPC_X_INVALID_BOUND); break; } }
+            if (out_act) *out_act = act;
             if (mode == M_FREE) { if (haspp) free_layout(pp, mem, act); break; }
             if (conf) record_cap(mem, count);
             align(4);
@@ -1212,11 +1239,13 @@ void Eng::array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, ui
         if (var) { get(&off, 4); get(&act, 4); }
         if (err) break;
         if (off || act > count || !count_fits(act, esize)) { fail(RPC_X_BAD_STUB_DATA); break; }
+        if (out_act) *out_act = act;
         if (conf) check_corr(cd, mem, sbase, count);
         if (var) check_corr(vd, mem, sbase, act);
         if (conf && !cap_ok(mem, act, cd, sbase)) break;   /* the caller's memory: never more than its own count */
         if (err) break;
         align(al);
+        if (save_old) save_old->insert(save_old->end(), mem, mem + (size_t)act * esize);
         get_flat(mem, (size_t)act * esize, haspp ? pp : nullptr, act);
         break;
     }
@@ -1228,7 +1257,7 @@ void Eng::array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, ui
         if (mode != M_UNMARSHAL) {
             if (conf) count = hoisted ? mx : (uint32_t)eval(cd, mem, sbase, nullptr, nullptr);
             act = var ? (uint32_t)eval(vd, mem, sbase, nullptr, nullptr, false, true) : count;
-            if (var && !m->StackTop) off = (uint32_t)m->Offset;
+            if (var && !m->StackTop && ((vd[0] & 0xF0) == 0x20 || (vd[0] & 0xF0) == 0x80)) off = (uint32_t)m->Offset;
             if (err) break;
             if (act > count) { if (mode == M_FREE) act = count; else { fail(RPC_X_INVALID_BOUND); break; } }
             if (mode == M_MARSHAL) {

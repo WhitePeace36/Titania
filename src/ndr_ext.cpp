@@ -433,7 +433,14 @@ bool ctx_buf_advance_check(MIDL_STUB_MESSAGE_ *m, uint8_t **aligned_out)
     uintptr_t cur = (uintptr_t)m->Buffer;
     uintptr_t al = (cur + 3u) & ~(uintptr_t)3u;
     if (al < cur || al > (~(uintptr_t)0) - 20u) return false;
-    if (m->BufferEnd && (uint8_t *)(al + 20u) > m->BufferEnd) return false;
+    uint8_t *end = m->BufferEnd;
+    /* /Os stubs call I_RpcGetBuffer and overwrite m->Buffer without updating m->BufferEnd (still the request buffer) */
+    if (m->RpcMsg && m->RpcMsg->Buffer && m->RpcMsg->BufferLength) {
+        uintptr_t rb = (uintptr_t)m->RpcMsg->Buffer;
+        uintptr_t re = rb + m->RpcMsg->BufferLength;
+        if (re >= rb && cur >= rb && cur <= re) end = (uint8_t *)re;
+    }
+    if (end && (uint8_t *)(al + 20u) > end) return false;
     *aligned_out = (uint8_t *)al;
     return true;
 }
@@ -639,7 +646,11 @@ static WINAPI unsigned char *tt_NdrPointerUnmarshall(MIDL_STUB_MESSAGE_ *m, unsi
     if (err) raise_rpc(err);
     return nullptr;
 }
-static WINAPI void tt_NdrPointerBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, true, false); }
+static WINAPI void tt_NdrPointerBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
+{
+    if (m && f && (*f < FC_RP || *f > FC_FP)) return;
+    eng_buffersize(m, mem, f, true, false);
+}
 static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsigned char query_type, void **pp);
 static DWORD pointer_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
 {
@@ -685,8 +696,16 @@ static WINAPI void tt_NdrPointerFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, 
 
 static WINAPI unsigned char *tt_NdrSimpleStructMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
 static WINAPI unsigned char *tt_NdrSimpleStructUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma) { return eng_unmarshal(m, pp, f, ma, false, false); }
-static WINAPI void tt_NdrSimpleStructBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, false, false); }
-static WINAPI ULONG tt_NdrSimpleStructMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
+static WINAPI void tt_NdrSimpleStructBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
+{
+    if (m && f && !*f) return;
+    eng_buffersize(m, mem, f, false, false);
+}
+static WINAPI ULONG tt_NdrSimpleStructMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
+{
+    if (m && f && !m->Buffer && !*f) return m->MemorySize;
+    return eng_memsize(m, f);
+}
 static WINAPI void tt_NdrSimpleStructFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, false, false); }
 
 static WINAPI unsigned char *tt_NdrConformantStructMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
@@ -711,8 +730,16 @@ static WINAPI void tt_NdrComplexStructFree(MIDL_STUB_MESSAGE_ *m, unsigned char 
 
 static WINAPI unsigned char *tt_NdrFixedArrayMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
 static WINAPI unsigned char *tt_NdrFixedArrayUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma) { return eng_unmarshal(m, pp, f, ma, false, false); }
-static WINAPI void tt_NdrFixedArrayBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, false, false); }
-static WINAPI ULONG tt_NdrFixedArrayMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
+static WINAPI void tt_NdrFixedArrayBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
+{
+    if (m && f && !*f) return;
+    eng_buffersize(m, mem, f, false, false);
+}
+static WINAPI ULONG tt_NdrFixedArrayMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
+{
+    if (m && f && !m->Buffer && !*f) return m->MemorySize;
+    return eng_memsize(m, f);
+}
 static WINAPI void tt_NdrFixedArrayFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, false, false); }
 
 static WINAPI unsigned char *tt_NdrConformantArrayMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
@@ -797,13 +824,21 @@ static WINAPI void tt_NdrNonEncapsulatedUnionFree(MIDL_STUB_MESSAGE_ *m, unsigne
 
 static WINAPI unsigned char *tt_NdrByteCountPointerMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
 static WINAPI unsigned char *tt_NdrByteCountPointerUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma) { return eng_unmarshal(m, pp, f, ma, false, false); }
-static WINAPI void tt_NdrByteCountPointerBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, false, false); }
+static WINAPI void tt_NdrByteCountPointerBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
+{
+    if (m && f && !*f) return;
+    eng_buffersize(m, mem, f, false, false);
+}
 static WINAPI void tt_NdrByteCountPointerFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, false, false); }
 
 static WINAPI unsigned char *tt_NdrUserMarshalMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
 static WINAPI unsigned char *tt_NdrUserMarshalUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma) { return eng_unmarshal(m, pp, f, ma, false, false); }
 static WINAPI void tt_NdrUserMarshalBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, false, false); }
-static WINAPI ULONG tt_NdrUserMarshalMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
+static WINAPI ULONG tt_NdrUserMarshalMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
+{
+    if (m && f && !m->Buffer && *f != FC_USER_MARSHAL) return m->MemorySize;
+    return eng_memsize(m, f);
+}
 static WINAPI void tt_NdrUserMarshalFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, false, false); }
 
 static WINAPI unsigned char *tt_NdrInterfacePointerMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, true); }
@@ -880,8 +915,9 @@ static WINAPI void tt_NdrXmitOrRepAsBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned c
 }
 static WINAPI ULONG tt_NdrXmitOrRepAsMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
 {
-    const uint8_t *xf = nullptr;
-    if (!xmit_entry(m, f, &xf)) { raise_rpc(RPC_S_INTERNAL_ERROR); return 0; }
+    if (!m || !f) { raise_rpc(RPC_S_INVALID_ARG); return 0; }
+    if (!m->Buffer && *f != FC_TRANSMIT_AS && *f != FC_REPRESENT_AS) return m->MemorySize;
+    const uint8_t *xf = f + 8 + rd_s16(f + 8);
     uint16_t pres_sz = rd_u16(f + 4);
     ULONG sz = 0;
     DWORD err = eng_memsize_err(m, xf, &sz);

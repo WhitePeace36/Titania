@@ -662,7 +662,27 @@ Iface *builtin(const GUID &iid)
         f->m[9] = method({});                                                                   /* Revert */
         f->m[10] = method({ { &T_I8, I, 0 }, { &T_I8, I, 0 }, { &T_I4, I, 0 } });               /* LockRegion */
         f->m[11] = method({ { &T_I8, I, 0 }, { &T_I8, I, 0 }, { &T_I4, I, 0 } });               /* UnlockRegion */
-        stack_sizes(f, 12, { 12 });   /* shortcut: Stat (STATSTG with a string) has no description, its proxy returns E_NOTIMPL; describe it when a program needs a remote stream's name or size */
+        struct STATSTG_ { WCHAR *pwcsName; DWORD type; uint64_t cbSize, mtime, ctime, atime; DWORD grfMode, grfLocksSupported; GUID clsid; DWORD grfStateBits, reserved; };
+        static_assert(sizeof(STATSTG_) == (TT_64 ? 80 : 72), "STATSTG ABI size");
+        static const Field stgf[11] = {
+            { &T_WSTR, offsetof(STATSTG_, pwcsName) },
+            { &T_I4, offsetof(STATSTG_, type) },
+            { &T_I8, offsetof(STATSTG_, cbSize) },
+            { &T_I8, offsetof(STATSTG_, mtime) },
+            { &T_I8, offsetof(STATSTG_, ctime) },
+            { &T_I8, offsetof(STATSTG_, atime) },
+            { &T_I4, offsetof(STATSTG_, grfMode) },
+            { &T_I4, offsetof(STATSTG_, grfLocksSupported) },
+            { &T_GUID, offsetof(STATSTG_, clsid) },
+            { &T_I4, offsetof(STATSTG_, grfStateBits) },
+            { &T_I4, offsetof(STATSTG_, reserved) },
+        };
+        static const Type stg = [] {
+            Type t;
+            t.kind = K_STRUCT; t.mem = sizeof(STATSTG_); t.align = 8; t.count = 11; t.fields = stgf;
+            return t;
+        }();
+        f->m[12] = method({ { ptr_to(&stg), 0, O }, { &T_I4, I, 0 } });                         /* Stat */
         f->m[13] = method({ { ptr_to(iface(&IID_IStream_o)), 0, O } });                         /* Clone */
         return f;
     }

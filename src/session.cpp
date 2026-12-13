@@ -357,13 +357,14 @@ constexpr DWORD CURRENT_LOGON_LUID_LO = 0x3e7 + 0x1000; /* matches TokenStatisti
 constexpr DWORD SYSTEM_LOGON_LUID_LO  = 0x3e7;
 
 enum : ULONG {
-    LSA_PKG_NEGOTIATE = 1,
+    LSA_PKG_NEGOTIATE = 0,
     LSA_PKG_MSV1_0    = 2,
     LSA_PKG_KERBEROS  = 3,
     LSA_PKG_SCHANNEL  = 4,
     LSA_PKG_WDIGEST   = 5,
     LSA_PKG_CLOUDAP   = 6,
 };
+static bool lsa_valid_pkg(ULONG pkg) { return pkg == LSA_PKG_NEGOTIATE || (pkg >= LSA_PKG_MSV1_0 && pkg <= LSA_PKG_CLOUDAP); }
 
 constexpr size_t MAX_SESSION_HANDLES_ = 65536;
 
@@ -517,13 +518,15 @@ static WINAPI LONG tt_LsaLookupAuthenticationPackage(HANDLE h, void *pkg_name, U
     while (!name.empty() && name.back() == '\0') name.pop_back();
     if (name.empty() || name.find('\0') != std::string::npos) return ST_NO_SUCH_PACKAGE_;
     ULONG id = 0;
+    bool found = true;
     if (!strcasecmp(name.c_str(), "Negotiate")) id = LSA_PKG_NEGOTIATE;
     else if (!strcasecmp(name.c_str(), "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0") || !strcasecmp(name.c_str(), "NTLM")) id = LSA_PKG_MSV1_0;
     else if (!strcasecmp(name.c_str(), "Kerberos")) id = LSA_PKG_KERBEROS;
     else if (!strcasecmp(name.c_str(), "Schannel") || !strcasecmp(name.c_str(), "Microsoft Unified Security Protocol Provider")) id = LSA_PKG_SCHANNEL;
     else if (!strcasecmp(name.c_str(), "WDigest")) id = LSA_PKG_WDIGEST;
     else if (!strcasecmp(name.c_str(), "CloudAP")) id = LSA_PKG_CLOUDAP;
-    if (!id) return ST_NO_SUCH_PACKAGE_;
+    else found = false;
+    if (!found) return ST_NO_SUCH_PACKAGE_;
     *pkg_id = id;
     return ST_SUCCESS_;
 }
@@ -532,15 +535,15 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
                                                    void **ret_buf, ULONG *ret_len, LONG *proto_status)
 {
     if (!lsa_valid_handle(h)) return ST_INVALID_HANDLE_;
-    if (!submit || submit_len < sizeof(ULONG)) return ST_INVALID_PARAMETER_;
-    if (!tt_mem_readable(submit, submit_len)) return ST_ACCESS_VIOLATION_;
     if (ret_buf && !tt_mem_writable(ret_buf, sizeof *ret_buf)) return ST_ACCESS_VIOLATION_;
     if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ST_ACCESS_VIOLATION_;
     if (proto_status && !tt_mem_writable(proto_status, sizeof *proto_status)) return ST_ACCESS_VIOLATION_;
     if (ret_buf) *ret_buf = nullptr;
     if (ret_len) *ret_len = 0;
     if (proto_status) *proto_status = ST_SUCCESS_;
-    if (pkg < LSA_PKG_NEGOTIATE || pkg > LSA_PKG_CLOUDAP) return ST_NO_SUCH_PACKAGE_;
+    if (!lsa_valid_pkg(pkg)) return ST_NO_SUCH_PACKAGE_;
+    if (!submit || submit_len < sizeof(ULONG)) return ST_INVALID_PARAMETER_;
+    if (!tt_mem_readable(submit, submit_len)) return ST_ACCESS_VIOLATION_;
 
     ULONG msg_type = 0;
     memcpy(&msg_type, submit, sizeof msg_type);
@@ -788,7 +791,7 @@ static WINAPI LONG tt_LsaLogonUser(HANDLE h, void *origin, int type, ULONG pkg, 
 {
     (void)origin; (void)type; (void)info; (void)len; (void)groups; (void)src; (void)prof; (void)plen; (void)luid; (void)tok; (void)quotas;
     if (!lsa_valid_handle(h)) return ST_INVALID_HANDLE_;
-    if (pkg < LSA_PKG_NEGOTIATE || pkg > LSA_PKG_CLOUDAP) return ST_NO_SUCH_PACKAGE_;
+    if (!lsa_valid_pkg(pkg)) return ST_NO_SUCH_PACKAGE_;
     if (sub && tt_mem_writable(sub, sizeof *sub)) *sub = ST_NOT_SUPPORTED_;
     return ST_NOT_SUPPORTED_;
 }
