@@ -216,7 +216,8 @@ bool root_in_user_store(const CERT_CONTEXT *c);                 /* in a registry
 void trust_changed();                                           /* a persisted store or the installed roots changed */
 unsigned trust_generation();                                    /* bumped by trust_changed (verdict caches) */
 bool store_is(void *h);
-inline bool safe_store_is(void *h) { return h && tt_mem_readable(h, sizeof(DWORD)) && store_is(h); }
+bool cert_is(const CERT_CONTEXT *c);
+inline bool safe_store_is(void *h) { return store_is(h); }
 void *store_dup(void *h);
 void *store_collection();
 void store_coll_add(void *coll, void *s);
@@ -317,6 +318,7 @@ bool write_all_fd(int fd, const void *buf, size_t n);
 bool write_file_atomic(const std::string &dst, const void *buf, size_t n, unsigned default_mode = 0644);
 bool ensure_dir_unix_nofollow(const std::string &path, unsigned mode = 0755);
 bool int_eq_blob(const BLOB &a, const BLOB &b);
+bool name_eq_canon(const BLOB &a, const BLOB &b);
 bool read_reg_wstr(HANDLE key, const WCHAR *val_name, WCHAR *buf, size_t cap_chars);
 
 /* crypt_msg.cpp helpers shared with wintrust_cat.cpp and crypt_sip.cpp */

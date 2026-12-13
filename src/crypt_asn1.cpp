@@ -406,7 +406,7 @@ bool d_crl_info(dctx &c, const tlv &whole, CRL_INFO *ci)
     if (r.opt(T_INT, x) && !d_u32_value(c, x, &ver)) return false;
     if (ci) ci->dwVersion = ver;
     if (!r.expect(T_SEQ, x) || !d_algid(c, x, ci ? &ci->SignatureAlgorithm : nullptr)) return c.fail(r.err);
-    if (!r.expect(T_SEQ, x)) return c.fail(r.err);
+    if (!r.expect(T_SEQ, x)) return c.fail(r.err == E_ASN1_BADTAG ? E_ASN1_CORRUPT : r.err);
     d_raw(c, x, ci ? &ci->Issuer : nullptr);
     if (!r.next(x) || !d_time(c, x, ci ? &ci->ThisUpdate : nullptr)) return c.fail(r.err);
     if ((r.peek() == T_UTCTIME || r.peek() == T_GENTIME) && (!r.next(x) || !d_time(c, x, ci ? &ci->NextUpdate : nullptr))) return c.fail(r.err);
@@ -414,6 +414,7 @@ bool d_crl_info(dctx &c, const tlv &whole, CRL_INFO *ci)
         bool ok = d_seq_of(c, x, ci ? &ci->cCRLEntry : nullptr, ci ? &ci->rgCRLEntry : nullptr, [&](const tlv &e, CRL_ENTRY *ce) {
             der_reader re(e.v, e.len); tlv sn, tm, ex;
             if (e.tag != T_SEQ || !re.expect(T_INT, sn)) return c.fail(re.err ? re.err : E_ASN1_BADTAG);
+            if (!sn.len) return c.fail(E_ASN1_CORRUPT);
             d_int_le(c, sn, ce ? &ce->SerialNumber : nullptr, false);
             if (!re.next(tm) || !d_time(c, tm, ce ? &ce->RevocationDate : nullptr)) return c.fail(re.err);
             if (re.opt(T_SEQ, ex)) return d_exts(c, ex, ce ? &ce->cExtension : nullptr, ce ? &ce->rgExtension : nullptr);
@@ -485,7 +486,8 @@ std::vector<WCHAR> ia5_w(const tlv &t) { std::vector<WCHAR> w(t.v, t.v + t.len);
 bool d_alt_entry(dctx &c, const tlv &t, ALT_ENTRY *e)
 {
     DWORD choice = (t.tag & 0x1F) + 1;
-    if ((t.tag & 0xC0) != 0x80 || choice > 9) return c.fail(E_ASN1_BADTAG);
+    if ((t.tag & 0xC0) != 0x80) return c.fail(E_ASN1_BADTAG);
+    if (choice > 9) return c.fail(E_ASN1_CORRUPT);
     if (e) e->dwAltNameChoice = choice;
     switch (choice) {
     case 1: {   /* otherName: [0] { type-id OID, [0] EXPLICIT value } */
@@ -500,7 +502,7 @@ bool d_alt_entry(dctx &c, const tlv &t, ALT_ENTRY *e)
     }
     case 2: case 3: case 7: {
         if (t.tag & 0x20) return c.fail(E_ASN1_BADTAG);
-        for (size_t i = 0; i < t.len; i++) if (t.v[i] > 0x7F) return c.fail(E_ASN1_BADTAG);
+        for (size_t i = 0; i < t.len; i++) if (t.v[i] == 0 || t.v[i] > 0x7F) return c.fail(E_ASN1_BADTAG);
         WCHAR *w = c.pk.wstr(ia5_w(t));
         if (e) e->pwsz = w;
         return true;
@@ -511,9 +513,10 @@ bool d_alt_entry(dctx &c, const tlv &t, ALT_ENTRY *e)
         d_raw(c, n, e ? &e->blob : nullptr);
         return true;
     }
+    case 6: return c.fail(E_ASN1_BADTAG);   /* ediPartyName: unimplemented on Windows */
     case 8: d_octets(c, t, e ? &e->blob : nullptr); return true;
     case 9: { char *s = d_oid(c, t); if (e) e->pszRegisteredID = s; return true; }
-    default: d_raw(c, t, e ? &e->blob : nullptr); return true;   /* x400Address, ediPartyName: as encoded */
+    default: d_raw(c, t, e ? &e->blob : nullptr); return true;   /* x400Address: as encoded */
     }
 }
 bool d_alt_names(dctx &c, const tlv &t, ALT_INFO *ai)
@@ -818,8 +821,12 @@ DEC(dec_content_info)
     der_reader r(t.v, t.len); tlv o, x;
     if (!r.expect(T_OID, o)) return c.fail(r.err);
     char *s = d_oid(c, o); if (ci) ci->pszObjId = s;
-    if (r.opt(0xA0, x)) c.pk.blob(ci ? &ci->Content : nullptr, x.v, x.len);
-    return true;
+    if (r.opt(0xA0, x)) {
+        der_reader rc(x.v, x.len); tlv inner;
+        if (!rc.next(inner)) return c.fail(rc.err);
+        c.pk.blob(ci ? &ci->Content : nullptr, x.v, x.len);
+    }
+    return !r.err || c.fail(r.err);
 }
 DEC(dec_seq_of_any)
 {
@@ -970,14 +977,28 @@ bool d_ocsp_cert_id(dctx &c, const tlv &t, OCSP_CERT_ID *id)
 }
 bool d_ocsp_sig_fields(dctx &c, der_reader &r, OCSP_SIG_INFO *si)
 {
+    auto align8 = [&]() { c.pk.pos = (c.pk.pos + 7u) & ~(size_t)7u; };
     tlv alg, sig, certs;
-    if (!r.expect(T_SEQ, alg) || !d_algid(c, alg, si ? &si->SignatureAlgorithm : nullptr)) return c.fail(r.err ? r.err : c.err);
+    if (!r.expect(T_SEQ, alg)) return c.fail(r.err);
+    {
+        der_reader ra(alg.v, alg.len); tlv o, p;
+        if (!ra.expect(T_OID, o)) return c.fail(ra.err);
+        char *s = d_oid(c, o);
+        if (si) si->SignatureAlgorithm.pszObjId = s;
+        align8();
+        if (ra.more() && ra.next(p)) {
+            c.pk.blob(si ? &si->SignatureAlgorithm.Parameters : nullptr, p.start, p.total);
+            align8();
+        }
+        if (ra.err) return c.fail(ra.err);
+    }
     if (!r.expect(T_BITS, sig) || !d_bits(c, sig, si ? &si->Signature : nullptr)) return c.fail(r.err ? r.err : c.err);
+    align8();
     if (r.opt(0xA0, certs)) {
         der_reader rc(certs.v, certs.len); tlv seq;
         if (!rc.expect(T_SEQ, seq)) return c.fail(rc.err);
         if (!d_seq_of(c, seq, si ? &si->cCertEncoded : nullptr, si ? &si->rgCertEncoded : nullptr,
-                      [&](const tlv &x, BLOB *b) { d_raw(c, x, b); return true; })) return false;
+                      [&](const tlv &x, BLOB *b) { d_raw(c, x, b); align8(); return true; })) return false;
     }
     return !r.err || c.fail(r.err);
 }
@@ -1060,6 +1081,7 @@ DEC(dec_ocsp_basic_signed_resp)
     der_reader r(t.v, t.len); tlv tbs;
     if (!r.expect(T_SEQ, tbs)) return c.fail(r.err);
     d_raw(c, tbs, bs ? &bs->ToBeSigned : nullptr);
+    c.pk.pos = (c.pk.pos + 7u) & ~(size_t)7u;
     return d_ocsp_sig_fields(c, r, bs ? &bs->SignatureInfo : nullptr);
 }
 DEC(dec_ocsp_basic_resp)
@@ -1307,7 +1329,19 @@ bool e_unicode_value(ectx &c, DWORD type, const BLOB &val, bytes &o)
                  v.push_back((BYTE)(cp >> 24)); v.push_back((BYTE)(cp >> 16)); v.push_back((BYTE)(cp >> 8)); v.push_back((BYTE)cp); }
              der_put(o, T_UNIVERSAL, v); return true;
     case 12: for (size_t i = 0; i < n; i++) { v.push_back((BYTE)(s[i] >> 8)); v.push_back((BYTE)s[i]); } der_put(o, T_BMP, v); return true;
-    case 13: { std::vector<WCHAR> w(s, s + n); w.push_back(0); std::string u = w2u(w.data()); der_put(o, T_UTF8, (const BYTE *)u.data(), u.size()); return true; }
+    case 13: {
+        for (size_t i = 0; i < n; i++) {
+            uint32_t cp = s[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (s[++i] - 0xDC00);
+            }
+            if (cp < 0x80) v.push_back((BYTE)cp);
+            else if (cp < 0x800) { v.push_back((BYTE)(0xC0 | (cp >> 6))); v.push_back((BYTE)(0x80 | (cp & 0x3F))); }
+            else if (cp < 0x10000) { v.push_back((BYTE)(0xE0 | (cp >> 12))); v.push_back((BYTE)(0x80 | ((cp >> 6) & 0x3F))); v.push_back((BYTE)(0x80 | (cp & 0x3F))); }
+            else { v.push_back((BYTE)(0xF0 | (cp >> 18))); v.push_back((BYTE)(0x80 | ((cp >> 12) & 0x3F))); v.push_back((BYTE)(0x80 | ((cp >> 6) & 0x3F))); v.push_back((BYTE)(0x80 | (cp & 0x3F))); }
+        }
+        der_put(o, T_UTF8, v); return true;
+    }
     default: return c.fail(E_ASN1_CHOICE);
     }
 }
@@ -1452,7 +1486,7 @@ ENC(enc_cert, SIGNED_CONTENT)
 {
     if (!blob_ok(c, s.ToBeSigned) || !bitblob_ok(c, s.Signature)) return false;
     bytes v; e_blob_raw(s.ToBeSigned, v);
-    if (!e_algid(c, s.SignatureAlgorithm, v, true)) return false;
+    if (!e_algid(c, s.SignatureAlgorithm, v, s.SignatureAlgorithm.pszObjId && *s.SignatureAlgorithm.pszObjId)) return false;
     BITBLOB sig = s.Signature; bytes rev(sig.pbData, sig.pbData + sig.cbData); std::reverse(rev.begin(), rev.end()); sig.pbData = rev.data();
     append(v, e_bits(sig));
     der_put(o, T_SEQ, v);
@@ -1609,7 +1643,7 @@ ENC(enc_rsa_pub, BYTE)
     const BYTE *b = &s;
     if (!tt_mem_readable(b, 20)) return c.fail(E_ACCESS_VIOLATION);
     DWORD magic, bits, exp; memcpy(&magic, b + 8, 4); memcpy(&bits, b + 12, 4); memcpy(&exp, b + 16, 4);
-    if (b[0] != 6 /* PUBLICKEYBLOB */) return c.fail(E_ASN1_BADARGS);
+    if (b[0] != 6 /* PUBLICKEYBLOB */) return c.fail(E_INVALIDARG_);
     if (magic != 0x31415352) return c.fail(E_ASN1_BADARGS);
     size_t ml = bits / 8, total = 0;
     if (!tt::checked_add((size_t)20, ml, &total) || !tt_mem_readable(b, total)) return c.fail(E_ACCESS_VIOLATION);
@@ -1827,7 +1861,7 @@ ENC(enc_user_notice, USER_NOTICE)
         if (s.pNoticeReference->pszOrganization && !tt_safe_strnlen(s.pNoticeReference->pszOrganization, 1, 1u << 16, &orglen))
             return c.fail(E_ACCESS_VIOLATION);
         const char *org = s.pNoticeReference->pszOrganization ? s.pNoticeReference->pszOrganization : "";
-        der_put(r, T_VISIBLE, (const BYTE *)org, orglen);
+        der_put(r, T_IA5, (const BYTE *)org, orglen);
         for (DWORD i = 0; i < s.pNoticeReference->cNoticeNumbers; i++) append(n, der_int(s.pNoticeReference->rgNoticeNumbers[i]));
         der_put(r, T_SEQ, n); der_put(v, T_SEQ, r);
     }

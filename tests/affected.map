@@ -1483,3 +1483,15 @@ src/oledrag.cpp           ^(oledrag|wave_913)\b
 src/usrmarshal.cpp        ^(marshal|p1_stub_zero_ndrmarshal_493|wave_913)\b
 src/marshal.cpp           ^(marshal|wave_913)\b
 src/p2_web_mshtml_classes.cpp ^(p2_2_web_mshtml_487|urlmon|wave_913)\b
+
+tests/wave_910.c          ^wave_910\b
+src/crypt32.cpp           ^(crypt32|wave_868|wave_910)\b
+src/crypt32_ext.cpp       ^(crypt32|wave_868|wave_910)\b
+src/crypt_asn1.cpp        ^(crypt32|wave_868|wave_910)\b
+src/crypt_cert.cpp        ^(crypt32|wave_868|wave_910)\b
+src/crypt_chain.cpp       ^(crypt32|Authenticode|wave_910)\b
+src/crypt_int.h           ^(crypt32|Authenticode|wave_910)\b
+src/crypt_keys.cpp        ^(crypt32|wave_868|wave_910)\b
+src/crypt_message.cpp     ^(crypt32|wave_868|wave_910)\b
+src/crypt_msg.cpp         ^(crypt32|Authenticode|wave_910)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|Authenticode|wave_889|wave_910)\b

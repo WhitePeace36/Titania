@@ -34,9 +34,11 @@ bool blob_eq(const BLOB &a, const BLOB &b) { return a.cbData == b.cbData && (!a.
 /* Canonical X.509 Name comparison (RFC 5280 via OpenSSL X509_NAME_cmp), with byte-exact fast path.
  * Ensures CertCompareCertificateName / CertGetSubjectCertificateFromStore match OpenSSL's PKCS#7
  * signer resolution even across PrintableString/UTF8String, case, or whitespace differences. */
-bool name_eq(const BLOB &a, const BLOB &b)
+} // namespace
+namespace cr {
+bool name_eq_canon(const BLOB &a, const BLOB &b)
 {
-    if (blob_eq(a, b)) return true;
+    if (a.cbData == b.cbData && (!a.cbData || (a.pbData && b.pbData && !memcmp(a.pbData, b.pbData, a.cbData)))) return true;
     if (!a.cbData || !b.cbData || !a.pbData || !b.pbData || a.cbData > 0x100000 || b.cbData > 0x100000) return false;
     const unsigned char *pa = a.pbData, *pb = b.pbData;
     X509_NAME *na = d2i_X509_NAME(nullptr, &pa, (long)a.cbData);
@@ -49,18 +51,26 @@ bool name_eq(const BLOB &a, const BLOB &b)
     X509_NAME_free(nb);
     return eq;
 }
+} // namespace cr
+namespace {
+bool name_eq(const BLOB &a, const BLOB &b) { return cr::name_eq_canon(a, b); }
 const EXT *find_ext(const CERT_INFO *ci, const char *oid)
 {
     for (DWORD i = 0; i < ci->cExtension; i++) if (ci->rgExtension[i].pszObjId && !strcmp(ci->rgExtension[i].pszObjId, oid)) return &ci->rgExtension[i];
     return nullptr;
 }
 template <class T> T *decode_ext(const EXT *e, int type, DWORD *err) { return e ? (T *)decode_alloc(x509_type(type), e->Value.pbData, e->Value.cbData, err) : nullptr; }
-/* serial numbers compare as integers: little-endian, ignoring high (sign) zero bytes */
+/* signed little-endian integer comparison (ignoring redundant 0x00 / 0xFF sign-extension bytes) */
 bool int_eq(const BLOB &a, const BLOB &b)
 {
     DWORD na = a.cbData, nb = b.cbData;
-    while (na && !a.pbData[na - 1]) na--;
-    while (nb && !b.pbData[nb - 1]) nb--;
+    if ((na && !a.pbData) || (nb && !b.pbData)) return false;
+    while (na > 1 && a.pbData[na - 1] == 0x00 && !(a.pbData[na - 2] & 0x80)) na--;
+    while (na > 1 && a.pbData[na - 1] == 0xFF && (a.pbData[na - 2] & 0x80)) na--;
+    if (na == 1 && a.pbData[0] == 0x00) na = 0;
+    while (nb > 1 && b.pbData[nb - 1] == 0x00 && !(b.pbData[nb - 2] & 0x80)) nb--;
+    while (nb > 1 && b.pbData[nb - 1] == 0xFF && (b.pbData[nb - 2] & 0x80)) nb--;
+    if (nb == 1 && b.pbData[0] == 0x00) nb = 0;
     return na == nb && (!na || !memcmp(a.pbData, b.pbData, na));
 }
 } // namespace
@@ -72,15 +82,20 @@ static WINAPI BOOL tt_CertCompareCertificate(DWORD enc, const CERT_INFO *a, cons
     (void)enc;
     return a && b && name_eq(a->Issuer, b->Issuer) && int_eq(a->SerialNumber, b->SerialNumber);
 }
-static WINAPI BOOL tt_CertCompareCertificateName(DWORD enc, const BLOB *a, const BLOB *b) { (void)enc; return a && b && name_eq(*a, *b); }
+static WINAPI BOOL tt_CertCompareCertificateName(DWORD enc, const BLOB *a, const BLOB *b) { (void)enc; return a && b && blob_eq(*a, *b); }
 static WINAPI BOOL tt_CertComparePublicKeyInfo(DWORD enc, const SPKI *a, const SPKI *b)
 {
-    (void)enc;
-    if (!a || !b) return FALSE;
-    if (a->Algorithm.pszObjId || b->Algorithm.pszObjId) {
-        if (!a->Algorithm.pszObjId || !b->Algorithm.pszObjId) return FALSE;
-        /* RSA keys compare by their value (Windows ignores encoding differences of the same key) */
-        if (!strcmp(a->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && !strcmp(b->Algorithm.pszObjId, "1.2.840.113549.1.1.1")) {
+    if (!a || !b || !tt_mem_readable(a, sizeof(SPKI)) || !tt_mem_readable(b, sizeof(SPKI))) return FALSE;
+    if ((enc & 0xFFFF) == 1 && a->PublicKey.cbData && b->PublicKey.cbData &&
+        a->Algorithm.pszObjId && b->Algorithm.pszObjId) {
+        size_t la = 0, lb = 0;
+        if (tt_safe_cstrnlen(a->Algorithm.pszObjId, 128, &la) && tt_safe_cstrnlen(b->Algorithm.pszObjId, 128, &lb) &&
+            !strcmp(a->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && !strcmp(b->Algorithm.pszObjId, "1.2.840.113549.1.1.1")) {
+            if (!a->PublicKey.pbData || !b->PublicKey.pbData ||
+                !tt_mem_readable(a->PublicKey.pbData, a->PublicKey.cbData) ||
+                !tt_mem_readable(b->PublicKey.pbData, b->PublicKey.cbData))
+                return FALSE;
+            /* RSA keys compare by their decoded value when X509_ASN_ENCODING is requested */
             DWORD e1, e2, s1 = 0, s2 = 0;
             BYTE *k1 = (BYTE *)decode_alloc(x509_type(19), a->PublicKey.pbData, a->PublicKey.cbData, &e1, &s1);
             BYTE *k2 = (BYTE *)decode_alloc(x509_type(19), b->PublicKey.pbData, b->PublicKey.cbData, &e2, &s2);
@@ -91,18 +106,41 @@ static WINAPI BOOL tt_CertComparePublicKeyInfo(DWORD enc, const SPKI *a, const S
         }
     }
     if (a->PublicKey.cbData != b->PublicKey.cbData || a->PublicKey.cUnusedBits != b->PublicKey.cUnusedBits) return FALSE;
-    return !a->PublicKey.cbData || (a->PublicKey.pbData && b->PublicKey.pbData && !memcmp(a->PublicKey.pbData, b->PublicKey.pbData, a->PublicKey.cbData));
+    return !a->PublicKey.cbData || (a->PublicKey.pbData && b->PublicKey.pbData &&
+            tt_mem_readable(a->PublicKey.pbData, a->PublicKey.cbData) &&
+            tt_mem_readable(b->PublicKey.pbData, b->PublicKey.cbData) &&
+            !memcmp(a->PublicKey.pbData, b->PublicKey.pbData, a->PublicKey.cbData));
 }
 static WINAPI DWORD tt_CertGetPublicKeyLength(DWORD enc, const SPKI *k)
 {
     if ((enc & 0xFFFF) != 1) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
     if (!k) { tt_set_last_error(E_INVALIDARG_); return 0; }
-    EVP_PKEY *p = pkey_from_spki(k);
-    if (!p) { tt_set_last_error(NTE_BAD_ALGID_); return 0; }
-    DWORD bits = (DWORD)EVP_PKEY_get_bits(p);
-    if (EVP_PKEY_get_base_id(p) == EVP_PKEY_RSA) bits = (bits + 7u) & ~7u;
-    EVP_PKEY_free(p);
-    return bits;
+    const char *oid = k->Algorithm.pszObjId;
+    if (!k->PublicKey.cbData || !k->PublicKey.pbData) { tt_set_last_error(E_ASN1_EOD); return 0; }
+    if (oid && (!strcmp(oid, "1.2.840.10045.2.1") /* ECC */)) {
+        EVP_PKEY *p = pkey_from_spki(k);
+        if (!p) { tt_set_last_error(NTE_BAD_ALGID_); return 0; }
+        DWORD bits = (DWORD)EVP_PKEY_get_bits(p);
+        EVP_PKEY_free(p);
+        return bits;
+    }
+    if (oid && (!strcmp(oid, "1.2.840.113549.1.3.1") /* DH */ || !strcmp(oid, "1.2.840.10040.4.1") /* DSA */ || !strcmp(oid, "1.2.840.10046.2.1") /* X942 DH */)) {
+        tlv t; DWORD err = 0;
+        if (!der_read(k->PublicKey.pbData, k->PublicKey.cbData, t, &err)) { tt_set_last_error(err); return 0; }
+        if (t.tag != 0x02) { tt_set_last_error(E_ASN1_BADTAG); return 0; }
+        const BYTE *p = t.v; size_t n = t.len;
+        while (n > 1 && *p == 0) { p++; n--; }
+        return (DWORD)(n * 8);
+    }
+    /* Default (RSA and unrecognized OIDs on Windows): decode RSAPublicKey SEQUENCE { INTEGER modulus, INTEGER exponent } */
+    tlv t, mod, exp; DWORD err = 0;
+    if (!der_read(k->PublicKey.pbData, k->PublicKey.cbData, t, &err)) { tt_set_last_error(err); return 0; }
+    if (t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return 0; }
+    der_reader r(t.v, t.len);
+    if (!r.expect(0x02, mod) || !r.expect(0x02, exp)) { tt_set_last_error(r.err ? r.err : E_ASN1_BADTAG); return 0; }
+    const BYTE *p = mod.v; size_t n = mod.len;
+    while (n > 0 && *p == 0) { p++; n--; }
+    return (DWORD)(n * 8);
 }
 static WINAPI LONG tt_CertVerifyTimeValidity(const FT *t, const CERT_INFO *i)
 {
@@ -158,8 +196,8 @@ static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
 /* CertIsRDNAttrsInCertificateName: every attribute of the RDN is in the name (CERT_UNICODE_IS_RDN_ATTRS_FLAG: values are UTF-16) */
 static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, const BLOB *name, const RDN *rdn)
 {
-    if (enc && (enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
-    if ((enc & 0xFFFF) != 1 || !name || !rdn) return fail(E_INVALIDARG_);
+    if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
+    if (!name || !rdn) return fail(E_INVALIDARG_);
     bool unicode = flags & 1, nocase = flags & 2;
     DWORD err;
     NAME_INFO *ni = (NAME_INFO *)decode_alloc(x509_type(unicode ? 20 : 7), name->pbData, name->cbData, &err);
@@ -194,8 +232,8 @@ static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, co
 static WINAPI BOOL tt_CertGetIntendedKeyUsage(DWORD enc, const CERT_INFO *ci, BYTE *usage, DWORD n)
 {
     if (!enc || !ci) return fail(E_INVALIDARG_);
-    if ((enc & 0xFFFF) != 1) { tt_set_last_error(0); return FALSE; }
-    if (usage && n) memset(usage, 0, n);
+    if ((enc & 0xFFFF) != 1 || !usage || !n) { tt_set_last_error(0); return FALSE; }
+    memset(usage, 0, n);
     const EXT *e = find_ext(ci, "2.5.29.15");
     if (!e) { tt_set_last_error(0); return FALSE; }
     DWORD err;
@@ -248,18 +286,21 @@ BOOL usage_out(const std::vector<std::string> &ids, void *out, DWORD *len)
  * cUsageIdentifier 0 and CRYPT_E_NOT_FOUND as last error (valid for every usage) */
 static WINAPI BOOL tt_CertGetEnhancedKeyUsage(const CERT_CONTEXT *c, DWORD flags, void *out, DWORD *len)
 {
-    if (!len) return fail(ERROR_INVALID_PARAMETER);
-    if (!c) return fail(E_INVALIDARG_);
+    if (!len || !tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    if (!c || !cert_is(c)) return fail(ERROR_INVALID_PARAMETER);
+    if (out && *len && !tt_mem_writable(out, *len)) return fail(ERROR_INVALID_PARAMETER);
     std::vector<std::string> ext, prop;
     bool has_ext = false, has_prop = false;
     if (!(flags & 4 /* CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG */) && !eku_ext(c, ext, &has_ext)) return FALSE;
     if (!(flags & 2 /* CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG */)) eku_prop(c, prop, &has_prop);
+    if ((flags & 2) && !has_ext) return fail(E_NOT_FOUND);
+    if ((flags & 4) && !has_prop) return fail(E_NOT_FOUND);
     std::vector<std::string> ids;
     if (has_ext && has_prop) { for (auto &x : ext) if (std::find(prop.begin(), prop.end(), x) != prop.end()) ids.push_back(x); }
     else if (has_ext) ids = ext;
     else if (has_prop) ids = prop;
     if (!usage_out(ids, out, len)) return FALSE;
-    tt_set_last_error(has_ext || has_prop ? (ids.empty() ? (DWORD)E_NOT_FOUND : 0) : (DWORD)E_NOT_FOUND);
+    tt_set_last_error((has_ext || has_prop) ? 0 : (DWORD)E_NOT_FOUND);
     return TRUE;
 }
 static WINAPI BOOL tt_CertSetEnhancedKeyUsage(const CERT_CONTEXT *c, const USAGE *u)
@@ -279,7 +320,7 @@ static BOOL change_eku(const CERT_CONTEXT *c, const char *oid, bool add)
     eku_prop(c, ids, &present);
     auto it = std::find(ids.begin(), ids.end(), oid);
     if (add) { if (it != ids.end()) return TRUE; ids.push_back(oid); }
-    else { if (it == ids.end()) return TRUE; ids.erase(it); }
+    else { if (it == ids.end()) return TRUE; ids.erase(it); if (ids.empty()) return tt_CertSetEnhancedKeyUsage(c, nullptr); }
     std::vector<char *> p; for (auto &s : ids) p.push_back((char *)s.c_str());
     USAGE u = { (DWORD)p.size(), p.data() };
     return tt_CertSetEnhancedKeyUsage(c, &u);
@@ -434,21 +475,24 @@ std::vector<WCHAR> get_name(const CERT_CONTEXT *c, DWORD type, DWORD flags, void
 static WINAPI DWORD tt_CertGetNameStringW(const CERT_CONTEXT *c, DWORD type, DWORD flags, void *para, WCHAR *out, DWORD cch)
 {
     bool multi = false;
-    if (!c) tt_set_last_error(E_INVALIDARG_);
-    std::vector<WCHAR> s = c ? get_name(c, type, flags, para, &multi) : std::vector<WCHAR>();
+    bool valid = cert_is(c);
+    if (!valid) tt_set_last_error(E_INVALIDARG_);
+    std::vector<WCHAR> s = valid ? get_name(c, type, flags, para, &multi) : std::vector<WCHAR>();
     s.push_back(0);
     if (multi) s.push_back(0);   /* a multi-string ends with two NULs */
     DWORD n = (DWORD)s.size();
     if (!out || !cch) return n;
     if (n > cch) { n = cch; s[n - 1] = 0; if (multi && n >= 2) s[n - 2] = 0; }
+    if (!tt_mem_writable(out, n * sizeof(WCHAR))) { tt_set_last_error(E_INVALIDARG_); return 1; }
     memcpy(out, s.data(), n * 2);
     return n;
 }
 static WINAPI DWORD tt_CertGetNameStringA(const CERT_CONTEXT *c, DWORD type, DWORD flags, void *para, char *out, DWORD cch)
 {
     bool multi = false;
-    if (!c) tt_set_last_error(E_INVALIDARG_);
-    std::vector<WCHAR> w = c ? get_name(c, type, flags, para, &multi) : std::vector<WCHAR>();
+    bool valid = cert_is(c);
+    if (!valid) tt_set_last_error(E_INVALIDARG_);
+    std::vector<WCHAR> w = valid ? get_name(c, type, flags, para, &multi) : std::vector<WCHAR>();
     std::string a;
     size_t st = 0;
     for (size_t i = 0; i <= w.size(); i++) if (i == w.size() || !w[i]) {
@@ -460,6 +504,7 @@ static WINAPI DWORD tt_CertGetNameStringA(const CERT_CONTEXT *c, DWORD type, DWO
     if (multi) a += '\0';
     DWORD n = (DWORD)a.size();
     if (!out || !cch) return n;
+    if (!tt_mem_writable(out, n > cch ? cch : n)) { tt_set_last_error(E_INVALIDARG_); return 1; }
     /* too small: Windows' conversion fills the buffer, then the call returns an empty string (1) */
     if (n > cch) { memcpy(out, a.data(), cch); out[0] = 0; return 1; }
     memcpy(out, a.data(), n);
@@ -534,7 +579,7 @@ bool verify_signed_blob(const BYTE *d, size_t n, const SPKI *issuer_key, DWORD *
 static WINAPI BOOL tt_CryptVerifyCertificateSignatureEx(ULONG_PTR prov, DWORD enc, DWORD stype, void *subject, DWORD itype, void *issuer, DWORD flags, void *extra)
 {
     (void)prov; (void)flags; (void)extra;
-    if (stype < 1 || stype > 3 || itype < 1 || itype > 4) return fail(E_INVALIDARG_);
+    if (stype < 1 || stype > 3) return fail(E_INVALIDARG_);
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     const BYTE *d = nullptr; DWORD n = 0;
     switch (stype) {
@@ -543,6 +588,9 @@ static WINAPI BOOL tt_CryptVerifyCertificateSignatureEx(ULONG_PTR prov, DWORD en
     case 3: { const CRL_CONTEXT *c = (const CRL_CONTEXT *)subject; if (!c) return fail(E_INVALIDARG_); d = c->pbCrlEncoded; n = c->cbCrlEncoded; break; }
     default: return fail(E_INVALIDARG_);
     }
+    if (!n) return fail(E_ASN1_EOD);
+    if (!d || !tt_mem_readable(d, n)) return fail(E_ACCESS_VIOLATION);
+    if (itype < 1 || itype > 4) return fail(E_INVALIDARG_);
     const SPKI *key = nullptr;
     switch (itype) {
     case 1: key = (const SPKI *)issuer; break;                                            /* ISSUER_PUBKEY */
@@ -611,9 +659,9 @@ static WINAPI BOOL tt_CryptHashToBeSigned(ULONG_PTR prov, DWORD enc, const BYTE 
     if (!d && n) return fail(E_ACCESS_VIOLATION);
     if (!n || !d) return fail(E_ASN1_EOD);
     if (!tt_mem_readable(d, n)) return fail(E_ACCESS_VIOLATION);
+    if (d[0] != 0x30) return fail(E_ASN1_BADTAG);
     tlv t, tbs, alg, sig, oid_tlv; DWORD err;
     if (!der_read(d, n, t, &err)) return fail(err);
-    if (t.tag != 0x30) return fail(E_ASN1_BADTAG);
     der_reader r(t.v, t.len);
     if (!r.next(tbs) || !r.next(alg) || alg.tag != 0x30 || !r.next(sig) || sig.tag != 0x03)
         return fail(E_ASN1_CORRUPT);
@@ -644,7 +692,7 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx(ULONG_PTR prov, DWORD enc, cons
     }
     if (!prov) {
         tt_heap_free(blob);
-        return fail(E_INVALIDARG_);
+        return fail(ERROR_INVALID_PARAMETER);
     }
     if (algid) memcpy(blob + 4, &algid, 4);
     typedef BOOL (WINAPI *import_t)(ULONG_PTR, const BYTE *, DWORD, ULONG_PTR, DWORD, ULONG_PTR *);
@@ -856,13 +904,15 @@ static BOOL verify_subject(const CERT_CONTEXT *subject, const CERT_CONTEXT *issu
 }
 static WINAPI BOOL tt_CertVerifySubjectCertificateContext(const CERT_CONTEXT *subject, const CERT_CONTEXT *issuer, DWORD *flags)
 {
-    if (!subject || !flags) return fail(E_INVALIDARG_);
+    if (!flags || (*flags & ~7u)) return fail(E_INVALIDARG_);
+    if (!*flags) return TRUE;
+    if (!subject) return fail(E_INVALIDARG_);
     if ((*flags & 1) && !issuer) return fail(E_INVALIDARG_);
     return verify_subject(subject, issuer, flags);
 }
 static WINAPI const CERT_CONTEXT *tt_CertGetIssuerCertificateFromStore(void *s, const CERT_CONTEXT *subject, const CERT_CONTEXT *prev, DWORD *flags)
 {
-    if (!subject || !flags || (*flags & ~0x30007u)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    if (!subject || !flags || (*flags & ~7u)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
     if (!s) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_NOT_FOUND); }
     if (name_eq(subject->pCertInfo->Subject, subject->pCertInfo->Issuer) && !prev) {
         /* self-signed: no issuer to find */

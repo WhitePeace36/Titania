@@ -29,9 +29,10 @@ namespace {
 enum : DWORD {
     T_NOT_TIME_VALID = 0x1, T_REVOKED = 0x4, T_NOT_SIGNATURE_VALID = 0x8, T_NOT_VALID_FOR_USAGE = 0x10, T_UNTRUSTED_ROOT = 0x20,
     T_REV_UNKNOWN = 0x40, T_CYCLIC = 0x80, T_INVALID_EXTENSION = 0x100, T_INVALID_POLICY = 0x200, T_INVALID_BASIC_CONSTRAINTS = 0x400,
-    T_INVALID_NAME_CONSTRAINTS = 0x800, T_PARTIAL = 0x10000, T_OFFLINE_REV = 0x1000000, T_EXPLICIT_DISTRUST = 0x4000000,
+    T_INVALID_NAME_CONSTRAINTS = 0x800, T_EXCLUDED_NC = 0x2000, T_NOT_PERMITTED_NC = 0x4000,
+    T_PARTIAL = 0x10000, T_OFFLINE_REV = 0x1000000, T_EXPLICIT_DISTRUST = 0x4000000,
     T_UNSUPPORTED_CRITICAL = 0x8000000, T_HAS_WEAK_SIGNATURE = 0x100000,
-    I_EXACT = 0x1, I_KEY = 0x2, I_NAME = 0x4, I_SELF_SIGNED = 0x8, I_PREFERRED = 0x100, I_PEER_TRUSTED = 0x800, I_EXCLUSIVE = 0x2000,
+    I_EXACT = 0x1, I_KEY = 0x2, I_NAME = 0x4, I_SELF_SIGNED = 0x8, I_PREFERRED = 0x100, I_VALID_NC = 0x400, I_PEER_TRUSTED = 0x800, I_EXCLUSIVE = 0x2000,
     I_CA_TRUSTED = 0x4000,
 };
 struct TRUST_STATUS { DWORD dwErrorStatus, dwInfoStatus; };
@@ -111,15 +112,9 @@ engine *get_engine(void *h, bool use_machine, DWORD *err)
     return e;
 }
 
-bool blob_eq(const BLOB &a, const BLOB &b) { return a.cbData == b.cbData && (!a.cbData || !memcmp(a.pbData, b.pbData, a.cbData)); }
 bool name_eq(const BLOB &a, const BLOB &b)
 {
-    if (blob_eq(a, b)) return true;
-    typedef BOOL (WINAPI *cmp_name_t)(DWORD, const BLOB *, const BLOB *);
-    static cmp_name_t cmp = nullptr;
-    cmp_name_t f = __atomic_load_n(&cmp, __ATOMIC_ACQUIRE);
-    if (!f) { f = api<cmp_name_t>("crypt32", "CertCompareCertificateName"); __atomic_store_n(&cmp, f, __ATOMIC_RELEASE); }
-    return f && f(1 /* X509_ASN_ENCODING */, &a, &b) != FALSE;
+    return cr::name_eq_canon(a, b);
 }
 const EXT *find_ext(const CERT_INFO *ci, const char *oid)
 {
@@ -161,8 +156,11 @@ DWORD issuer_match(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
         return r;
     }
     DWORD r = I_NAME;
-    if (a->AuthorityCertSerialNumber.cbData) r = int_eq(a->AuthorityCertSerialNumber, cand->pCertInfo->SerialNumber) ? (DWORD)I_EXACT : 0u;
-    else if (a->KeyId.cbData) { std::vector<BYTE> k = key_id(cand); r = k.size() == a->KeyId.cbData && !memcmp(k.data(), a->KeyId.pbData, k.size()) ? (DWORD)I_KEY : 0u; }
+    if (a->AuthorityCertSerialNumber.cbData && int_eq(a->AuthorityCertSerialNumber, cand->pCertInfo->SerialNumber)) r = I_EXACT;
+    else if (a->KeyId.cbData) {
+        std::vector<BYTE> k = key_id(cand);
+        r = k.size() == a->KeyId.cbData && !memcmp(k.data(), a->KeyId.pbData, k.size()) ? (DWORD)I_KEY : 0u;
+    } else if (a->AuthorityCertSerialNumber.cbData) r = 0u;
     tt_heap_free(a);
     return r;
 }
@@ -191,7 +189,7 @@ std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const 
     }
     return v;
 }
-const char *const supported_critical[] = { "2.5.29.15", "2.5.29.19", "2.5.29.10", "2.5.29.17", "2.5.29.18", "2.5.29.32",
+const char *const supported_critical[] = { "2.5.29.15", "2.5.29.19", "2.5.29.10", "2.5.29.17", "2.5.29.18", "2.5.29.30", "2.5.29.32",
     "2.5.29.37", "2.5.29.35", "2.5.29.14", "1.3.6.1.4.1.311.21.10", "1.3.6.1.4.1.311.21.7", "1.3.6.1.4.1.311.10.2",
     "1.3.6.1.4.1.311.21.1", "2.16.840.1.113730.1.1", "1.3.6.1.5.5.7.1.1", "2.5.29.31", "2.5.29.7", "2.5.29.8" };
 bool critical_ok(const CERT_CONTEXT *c)
@@ -494,7 +492,7 @@ bool authroot_cert(const authroot_entry *a, std::vector<BYTE> &der)
  * deadline for the whole chain (the URL retrieval timeout, as Windows bounds it), tries at most three
  * roots, never asks twice for a thumbprint that failed in this process, and after an unreachable server
  * stays off the network for five minutes. True when a root was added. */
-bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_CONTEXT *> &path, uint64_t when, DWORD flags, bool network, uint64_t deadline)
+bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_CONTEXT *> &path, size_t below, uint64_t when, DWORD flags, bool network, uint64_t deadline)
 {
     BYTE md[16]; unsigned ml = 0;
     EVP_Digest(top->pCertInfo->Issuer.pbData, top->pCertInfo->Issuer.cbData, md, &ml, EVP_md5(), NULL);
@@ -504,13 +502,27 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
     int tries = 0;
     std::string base;
     for (const authroot_entry &a : authroot_entries) {
-        if (memcmp(a.name_md5, md, 16)) continue;
-        if (!kid.empty() && a.kid_len && ((size_t)a.kid_len != kid.size() || memcmp(authroot_blob + a.kid_off, kid.data(), kid.size()))) continue;
-        if (!disabled_ok(a.disabled_ft, path, path.size(), when, flags)) continue;   /* it would not anchor this chain */
+        bool md_match = !memcmp(a.name_md5, md, 16);
+        bool kid_match = !kid.empty() && a.kid_len && (size_t)a.kid_len == kid.size() &&
+                         !memcmp(authroot_blob + a.kid_off, kid.data(), kid.size());
+        if (md_match) {
+            if (!kid.empty() && a.kid_len && !kid_match) continue;
+        } else {
+            if (!kid_match) continue;
+        }
+        if (!disabled_ok(a.disabled_ft, path, below, when, flags)) continue;   /* it would not anchor this chain */
         if (!checked_policy) { if (auto_update_disabled()) return false; checked_policy = true; }
         std::vector<BYTE> der;
-        if (authroot_cert(&a, der)) { auto_install(der.data(), der.size(), &a); added = true; continue; }
-        if (!network) continue;
+        if (authroot_cert(&a, der)) {
+            const CERT_CONTEXT *cand = cert_create(der.data(), der.size());
+            bool skip = !cand || (!md_match && !name_eq(top->pCertInfo->Issuer, cand->pCertInfo->Subject)) || store_has_cert(auto_store(), cand);
+            if (cand) cert_free(cand);
+            if (skip) continue;
+            auto_install(der.data(), der.size(), &a);
+            added = true;
+            continue;
+        }
+        if (!md_match || !network) continue;
         char hex[41]; for (int i = 0; i < 20; i++) snprintf(hex + 2 * i, 3, "%02X", a.sha1[i]);
         {
             tt::ScopedLock l(auto_lock);
@@ -631,7 +643,7 @@ bool has_rev_pointers(const CERT_CONTEXT *c)
 rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, const std::vector<void *> &stores, uint64_t when)
 {
     rev_result r;
-    if (!issuer) { r.error = E_NO_REVOCATION_CHECK; return r; }
+    if (!issuer) { r.error = has_rev_pointers(c) ? E_REVOCATION_OFFLINE : E_NO_REVOCATION_CHECK; return r; }
     bool found_crl = false;
     for (void *s : stores) {
         if (!s) continue;
@@ -641,12 +653,14 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
             if (!r.checked && name_eq(ci->Issuer, issuer->pCertInfo->Subject) &&
                 verify_signed_blob(crl->pbCrlEncoded, crl->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &err)) {
                 bool fresh = !ft64(ci->NextUpdate) || when <= ft64(ci->NextUpdate);
-                if (fresh) found_crl = true;
-                for (DWORD i = 0; i < ci->cCRLEntry; i++) if (int_eq(ci->rgCRLEntry[i].SerialNumber, c->pCertInfo->SerialNumber) && ft64(ci->rgCRLEntry[i].RevocationDate) <= when) {
-                    r.error = E_REVOKED; r.checked = true;
-                    for (DWORD k = 0; k < ci->rgCRLEntry[i].cExtension; k++) if (!strcmp(ci->rgCRLEntry[i].rgExtension[k].pszObjId, "2.5.29.21")) {
-                        int *v = (int *)decode_alloc(x509_type(29), ci->rgCRLEntry[i].rgExtension[k].Value.pbData, ci->rgCRLEntry[i].rgExtension[k].Value.cbData, &err);
-                        if (v) { r.reason = (DWORD)*v; tt_heap_free(v); }
+                if (fresh) {
+                    found_crl = true;
+                    for (DWORD i = 0; i < ci->cCRLEntry; i++) if (int_eq(ci->rgCRLEntry[i].SerialNumber, c->pCertInfo->SerialNumber) && ft64(ci->rgCRLEntry[i].RevocationDate) <= when) {
+                        r.error = E_REVOKED; r.checked = true;
+                        for (DWORD k = 0; k < ci->rgCRLEntry[i].cExtension; k++) if (!strcmp(ci->rgCRLEntry[i].rgExtension[k].pszObjId, "2.5.29.21")) {
+                            int *v = (int *)decode_alloc(x509_type(29), ci->rgCRLEntry[i].rgExtension[k].Value.pbData, ci->rgCRLEntry[i].rgExtension[k].Value.cbData, &err);
+                            if (v) { r.reason = (DWORD)*v; tt_heap_free(v); }
+                        }
                     }
                 }
             }
@@ -660,12 +674,18 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
 }
 
 /* ---- the chain context ---- */
+constexpr DWORD CHAIN_MAGIC = 0x43484E43;
 struct chain_holder {
     CHAIN ctx; SIMPLE simple; SIMPLE *simple_p;
     std::vector<ELEMENT> elems; std::vector<ELEMENT *> elem_p; std::vector<REV_INFO> revs;
     LONG refs = 1;
+    DWORD magic = CHAIN_MAGIC;
 };
-chain_holder *holder_of(const CHAIN *c) { return (chain_holder *)c; }
+chain_holder *holder_of_safe(const CHAIN *c) {
+    if (!c || !tt_mem_readable(c, sizeof(chain_holder))) return nullptr;
+    chain_holder *h = (chain_holder *)c;
+    return h->magic == CHAIN_MAGIC ? h : nullptr;
+}
 
 const CERT_CONTEXT *dupc(const CERT_CONTEXT *c) { return api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext")(c); }
 
@@ -673,7 +693,6 @@ const CERT_CONTEXT *dupc(const CERT_CONTEXT *c) { return api<const CERT_CONTEXT 
 chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, void *additional, const CHAIN_PARA *para, DWORD flags)
 {
     std::vector<void *> stores = { additional && store_is(additional) ? additional : nullptr, e->exclusive_roots ? e->exclusive_roots : e->world };
-    if (leaf->hCertStore && store_is(leaf->hCertStore)) stores.push_back(leaf->hCertStore);
     void *trusted = e->exclusive_roots ? e->exclusive_roots : e->roots;
     /* automatic root update (see authroot_of): only over the default root stores */
     bool authroot = !e->exclusive_roots && e->auto_update && !(flags & 0x100 /* CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE */);
@@ -703,27 +722,28 @@ again:
     if (peers && store_has_cert(peers, leaf) && !self_issued(leaf)) peer = true;
     while (!peer && path.size() < 20) {
         const CERT_CONTEXT *cur = path.back();
-        if (self_signed_status(cur) && sig_ok(cur, cur)) break;
+        if (self_signed_status(cur)) break;
         std::vector<const CERT_CONTEXT *> cands = candidates(cur, stores);
-        const CERT_CONTEXT *best = nullptr; int best_score = -1; DWORD best_match = 0;
+        const CERT_CONTEXT *best = nullptr; int best_score = -1000; DWORD best_match = 0;
         for (const CERT_CONTEXT *c : cands) {
             DWORD m = issuer_match(cur, c);
             if (!m) continue;
             int score = 0;
-            if (sig_ok(cur, c)) score += 8;
-            if (store_has_cert(trusted, c)) score += 4;
+            if (sig_ok(cur, c)) score += 16;
+            if (store_has_cert(trusted, c) || (authroot && store_has_cert(auto_store(), c) && authroot_of(c))) score += 8;
             if (time_ok(c, when)) score += 2;
             if (m != I_NAME) score += 1;
+            if (self_signed_status(c)) score += 1;
             bool in_path = false;
             for (auto *p : path) if (cert_same(p, c)) in_path = true;
-            if (in_path) score -= 32;
+            if (in_path) score -= 64;
             if (score > best_score) { best = c; best_score = score; best_match = m; }
         }
         if (best) {
             bool in_path = false;
             for (auto *p : path) if (cert_same(p, best)) in_path = true;
             info.back() |= best_match;
-            if (in_path) { cyclic = true; }
+            if (in_path) { path.push_back(dupc(best)); info.push_back(best_match); cyclic = true; }
             else { path.push_back(dupc(best)); info.push_back(0); }
         }
         for (auto *c : cands) cert_free(c);
@@ -744,10 +764,23 @@ again:
                     if (!store_has_cert(auto_roots, top)) auto_install(top->pbCertEncoded, top->cbCertEncoded, top_entry);
                     auto_trusted = true;
                 }
-            } else if (!ss && retries < 4 && auto_retrieve_issuer(top, path, when, flags, !((flags | e->flags) & 0x4 /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL (chain or engine) */), deadline)) {
-                for (auto *c : path) cert_free(c);
-                retries++;
-                goto again;
+            } else if (!ss && retries < 4) {
+                bool allow_net = !((flags | e->flags) & 0x4 /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL (chain or engine) */);
+                bool retrieved = false;
+                /* Check compiled-in authroot_entries for every cert in the partial path (handles 3-element
+                 * cross-signed chains where [1]->Issuer is a known self-signed root while [2]->Issuer is unknown);
+                 * only perform network AIA/URL retrieval for the top element. */
+                for (size_t i = path.size(); i-- > 0; ) {
+                    if (auto_retrieve_issuer(path[i], path, i + 1, when, flags, allow_net && i == path.size() - 1, deadline)) {
+                        retrieved = true;
+                        break;
+                    }
+                }
+                if (retrieved) {
+                    for (auto *c : path) cert_free(c);
+                    retries++;
+                    goto again;
+                }
             }
         }
     }
@@ -782,6 +815,7 @@ again:
     }
     /* basic constraints and key usage of the CA certificates, with the path length limits */
     int max_path = -1;
+    size_t max_path_owner = 0;
     for (size_t k = n; k-- > 1;) {
         const CERT_CONTEXT *c = path[k];
         bool is_root = k == n - 1 && self_issued(c);
@@ -797,18 +831,162 @@ again:
         }
         if (bce && !bc) errs[k] |= T_INVALID_BASIC_CONSTRAINTS;
         else if (!ca) errs[k] |= T_INVALID_BASIC_CONSTRAINTS;
-        if (max_path == 0 && !is_root) errs[k] |= T_INVALID_BASIC_CONSTRAINTS;
+        if (max_path == 0 && !is_root) { errs[k] |= T_INVALID_BASIC_CONSTRAINTS; errs[max_path_owner] |= T_INVALID_BASIC_CONSTRAINTS; }
         if (max_path > 0 && !(self_issued(c) && !is_root)) max_path--;
-        if (bc && bc->fPathLenConstraint && (max_path < 0 || (int)bc->dwPathLenConstraint < max_path)) max_path = (int)bc->dwPathLenConstraint;
+        if (bc && bc->fPathLenConstraint && (max_path < 0 || (int)bc->dwPathLenConstraint < max_path)) { max_path = (int)bc->dwPathLenConstraint; max_path_owner = k; }
         if (bc) tt_heap_free(bc);
         if (BITBLOB *ku = decode_ext<BITBLOB>(find_ext(c->pCertInfo, "2.5.29.15"), 14)) {
             if (ku->cbData && !(ku->pbData[0] & 0x04 /* keyCertSign */)) errs[k] |= T_NOT_VALID_FOR_USAGE;
             tt_heap_free(ku);
         }
     }
-    if (n >= 1) {   /* the end certificate's basic constraints must decode */
+    if (n >= 1) {   /* the end certificate's basic constraints must decode; CA:FALSE + keyCertSign violates RFC 5280 §4.2.1.3 */
         const EXT *bce = find_ext(path[0]->pCertInfo, "2.5.29.19");
-        if (bce) { BASIC2 *b = decode_ext<BASIC2>(bce, 15); if (!b) errs[0] |= T_INVALID_BASIC_CONSTRAINTS; else tt_heap_free(b); }
+        if (bce) {
+            BASIC2 *b = decode_ext<BASIC2>(bce, 15);
+            if (!b) errs[0] |= T_INVALID_BASIC_CONSTRAINTS;
+            else {
+                if (!b->fCA) {
+                    if (BITBLOB *ku = decode_ext<BITBLOB>(find_ext(path[0]->pCertInfo, "2.5.29.15"), 14)) {
+                        if (ku->cbData && (ku->pbData[0] & 0x04 /* keyCertSign */)) errs[0] |= T_NOT_VALID_FOR_USAGE;
+                        tt_heap_free(ku);
+                    }
+                }
+                tt_heap_free(b);
+            }
+        }
+    }
+    /* RFC 5280 Name Constraints (2.5.29.30) on CA certificates */
+    auto nc_dns_match = [](const std::string &name, const std::string &sub) -> bool {
+        if (sub.empty()) return true;
+        std::string n = name, s = sub;
+        for (char &ch : n) ch = (char)tolower((unsigned char)ch);
+        for (char &ch : s) ch = (char)tolower((unsigned char)ch);
+        if (s[0] == '.') return n.size() > s.size() && !n.compare(n.size() - s.size(), s.size(), s);
+        return n == s || (n.size() > s.size() && n[n.size() - s.size() - 1] == '.' && !n.compare(n.size() - s.size(), s.size(), s));
+    };
+    auto nc_email_match = [](const std::string &email, const std::string &sub) -> bool {
+        if (sub.empty()) return true;
+        std::string e = email, s = sub;
+        for (char &ch : e) ch = (char)tolower((unsigned char)ch);
+        for (char &ch : s) ch = (char)tolower((unsigned char)ch);
+        if (s.find('@') != std::string::npos) return e == s;
+        size_t at = e.find('@');
+        if (at == std::string::npos) return false;
+        std::string dom = e.substr(at + 1);
+        if (s[0] == '.') return dom.size() > s.size() && !dom.compare(dom.size() - s.size(), s.size(), s);
+        return dom == s;
+    };
+    auto nc_url_host = [](const std::string &url) -> std::string {
+        size_t p = url.find("://");
+        if (p == std::string::npos) return "";
+        p += 3;
+        size_t e = url.find_first_of("/?#", p);
+        std::string auth = e == std::string::npos ? url.substr(p) : url.substr(p, e - p);
+        size_t at = auth.rfind('@');
+        if (at != std::string::npos) auth = auth.substr(at + 1);
+        size_t col = auth.rfind(':');
+        if (col != std::string::npos) auth = auth.substr(0, col);
+        return auth;
+    };
+    auto nc_dn_prefix = [](const BLOB &name_b, const BLOB &sub_b) -> bool {
+        DWORD err = 0;
+        NAME_INFO *ni = (NAME_INFO *)decode_alloc(x509_type(20), name_b.pbData, name_b.cbData, &err);
+        NAME_INFO *si = (NAME_INFO *)decode_alloc(x509_type(20), sub_b.pbData, sub_b.cbData, &err);
+        bool ok = false;
+        if (ni && si && si->cRDN <= ni->cRDN) {
+            ok = true;
+            for (DWORD r = 0; r < si->cRDN && ok; r++) {
+                if (si->rgRDN[r].cRDNAttr != ni->rgRDN[r].cRDNAttr) { ok = false; break; }
+                for (DWORD a = 0; a < si->rgRDN[r].cRDNAttr && ok; a++) {
+                    const RDN_ATTR &sa = si->rgRDN[r].rgRDNAttr[a], &na = ni->rgRDN[r].rgRDNAttr[a];
+                    if (strcmp(sa.pszObjId, na.pszObjId) != 0) { ok = false; break; }
+                    std::string sv = sa.Value.pbData ? w2u((const WCHAR *)sa.Value.pbData) : "";
+                    std::string nv = na.Value.pbData ? w2u((const WCHAR *)na.Value.pbData) : "";
+                    if (strcasecmp(sv.c_str(), nv.c_str()) != 0) ok = false;
+                }
+            }
+        }
+        if (ni) tt_heap_free(ni);
+        if (si) tt_heap_free(si);
+        return ok;
+    };
+    auto nc_match = [&](const ALT_ENTRY &name, const ALT_ENTRY &constr) -> bool {
+        if (name.dwAltNameChoice != constr.dwAltNameChoice) return false;
+        switch (name.dwAltNameChoice) {
+        case 2: return name.pwsz && constr.pwsz && nc_email_match(w2u(name.pwsz), w2u(constr.pwsz));
+        case 3: return name.pwsz && constr.pwsz && nc_dns_match(w2u(name.pwsz), w2u(constr.pwsz));
+        case 5: return nc_dn_prefix(name.blob, constr.blob);
+        case 7: return name.pwsz && constr.pwsz && nc_dns_match(nc_url_host(w2u(name.pwsz)), w2u(constr.pwsz));
+        case 8: {
+            DWORD l = name.blob.cbData;
+            if ((l != 4 && l != 16) || constr.blob.cbData != l * 2) return false;
+            for (DWORD i = 0; i < l; i++)
+                if ((name.blob.pbData[i] & constr.blob.pbData[l + i]) != (constr.blob.pbData[i] & constr.blob.pbData[l + i])) return false;
+            return true;
+        }
+        default: return false;
+        }
+    };
+    for (size_t k = n; k-- > 1;) {
+        const EXT *nce = find_ext(path[k]->pCertInfo, "2.5.29.30");
+        if (!nce) continue;
+        NAME_CONSTR *nc = decode_ext<NAME_CONSTR>(nce, 55);
+        if (!nc) { errs[k] |= T_INVALID_NAME_CONSTRAINTS | T_INVALID_EXTENSION; continue; }
+        bool nc_bad = false;
+        for (size_t j = 0; j < k; j++) {
+            const CERT_CONTEXT *sub = path[j];
+            std::vector<ALT_ENTRY> names;
+            std::vector<std::vector<WCHAR>> owned_w;
+            if (sub->pCertInfo->Subject.cbData > 2) {
+                ALT_ENTRY dn{}; dn.dwAltNameChoice = 5; dn.blob = sub->pCertInfo->Subject;
+                names.push_back(dn);
+            }
+            const EXT *san = find_ext(sub->pCertInfo, "2.5.29.17");
+            if (!san) san = find_ext(sub->pCertInfo, "2.5.29.7");
+            ALT_INFO *ai = nullptr;
+            if (san) {
+                ai = decode_ext<ALT_INFO>(san, 12);
+                if (!ai) { errs[k] |= T_INVALID_NAME_CONSTRAINTS | T_INVALID_EXTENSION; nc_bad = true; }
+                else {
+                    for (DWORD e = 0; e < ai->cAltEntry; e++) names.push_back(ai->rgAltEntry[e]);
+                }
+            }
+            DWORD err_dn = 0;
+            NAME_INFO *dni = (NAME_INFO *)decode_alloc(x509_type(20), sub->pCertInfo->Subject.pbData, sub->pCertInfo->Subject.cbData, &err_dn);
+            if (dni) {
+                for (DWORD r = 0; r < dni->cRDN; r++)
+                    for (DWORD a = 0; a < dni->rgRDN[r].cRDNAttr; a++) {
+                        const RDN_ATTR &ra = dni->rgRDN[r].rgRDNAttr[a];
+                        if (!strcmp(ra.pszObjId, "1.2.840.113549.1.9.1") && ra.Value.pbData && ra.Value.cbData) {
+                            const WCHAR *wp = (const WCHAR *)ra.Value.pbData;
+                            owned_w.emplace_back(wp, wp + ra.Value.cbData / 2);
+                            owned_w.back().push_back(0);
+                            ALT_ENTRY em{}; em.dwAltNameChoice = 2; em.pwsz = owned_w.back().data();
+                            names.push_back(em);
+                        }
+                    }
+                tt_heap_free(dni);
+            }
+            for (const ALT_ENTRY &nm : names) {
+                for (DWORD x = 0; x < nc->cExcludedSubtree; x++) {
+                    if (nc_match(nm, nc->rgExcludedSubtree[x].Base)) { errs[k] |= T_EXCLUDED_NC; nc_bad = true; }
+                }
+                if (nc->cPermittedSubtree > 0) {
+                    bool any_same_type = false, matched = false;
+                    for (DWORD x = 0; x < nc->cPermittedSubtree; x++) {
+                        if (nc->rgPermittedSubtree[x].Base.dwAltNameChoice == nm.dwAltNameChoice) {
+                            any_same_type = true;
+                            if (nc_match(nm, nc->rgPermittedSubtree[x].Base)) matched = true;
+                        }
+                    }
+                    if (any_same_type && !matched) { errs[k] |= T_NOT_PERMITTED_NC; nc_bad = true; }
+                }
+            }
+            if (ai) tt_heap_free(ai);
+        }
+        if (!nc_bad) info[k] |= I_VALID_NC;
+        tt_heap_free(nc);
     }
     /* the top: trusted, untrusted, partial, cyclic */
     const CERT_CONTEXT *top = path.back();
@@ -823,7 +1001,7 @@ again:
     } else {
         /* no issuer to be found: a partial chain; a trusted intermediate (CA trust) ends it too */
         if (in_trusted && !not_anchor) { trusted_top = true; info[n - 1] |= I_CA_TRUSTED; }
-        else errs[n - 1] |= T_PARTIAL;
+        else { chain_err |= T_PARTIAL; if (!info[n - 1]) info[n - 1] |= I_NAME; }
     }
     /* weak signatures (Windows' defaults since KB2862973): MD5 below a third-party root of the Microsoft
      * Root Program in chains for server authentication, code signing or time stamping; for code signing
@@ -885,7 +1063,6 @@ again:
         all_err |= errs[i];
         all_info |= info[i] & 0xFFFFFFF0;   /* the low nibble is per element */
     }
-    if (all_err & T_PARTIAL) h->elems[n - 1].TrustStatus.dwErrorStatus |= T_PARTIAL;
     memset(&h->simple, 0, sizeof h->simple);
     h->simple.cbSize = sizeof h->simple; h->simple.TrustStatus = { all_err, all_info }; h->simple.cElement = (DWORD)n; h->simple.rgpElement = h->elem_p.data();
     h->simple_p = &h->simple;
@@ -967,13 +1144,14 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
 }
 static WINAPI void tt_CertFreeCertificateChain(const CHAIN *c)
 {
-    if (!c) return;
-    chain_holder *h = holder_of(c);
+    chain_holder *h = holder_of_safe(c);
+    if (!h) return;
     if (__atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL)) return;
+    h->magic = 0;
     for (auto &el : h->elems) cert_free(el.pCertContext);
     delete h;
 }
-static WINAPI const CHAIN *tt_CertDuplicateCertificateChain(const CHAIN *c) { if (c) __atomic_add_fetch(&holder_of(c)->refs, 1, __ATOMIC_ACQ_REL); return c; }
+static WINAPI const CHAIN *tt_CertDuplicateCertificateChain(const CHAIN *c) { if (chain_holder *h = holder_of_safe(c)) __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL); return c; }
 
 /* ================================================================== policies */
 namespace {
@@ -984,8 +1162,9 @@ struct EV_EXTRA { DWORD cbSize, dwRootProgramQualifierFlags; };
 struct EV_STATUS { DWORD cbSize, dwQualifiers, dwIssuanceUsageIndex; };
 constexpr DWORD CERT_E_EXPIRED_ = 0x800B0101, CERT_E_UNTRUSTEDROOT_ = 0x800B0109, CERT_E_CHAINING_ = 0x800B010A, CERT_E_CN_NO_MATCH_ = 0x800B010F,
                 CERT_E_WRONG_USAGE_ = 0x800B0110, CERT_E_CRITICAL_ = 0x800B0105, TRUST_E_CERT_SIGNATURE_ = 0x80096004, TRUST_E_BASIC_CONSTRAINTS_ = 0x80096019,
-                TRUST_E_EXPLICIT_DISTRUST_ = 0x800B0111, CERT_E_UNTRUSTEDTESTROOT_ = 0x800B010D, CERT_E_REVOKED_ = 0x800B010C, CERT_E_UNTRUSTEDCA_ = 0x800B0112;
-constexpr DWORD F_IGNORE_TIME = 0x7, F_ALLOW_UNKNOWN_CA = 0x10, F_IGNORE_WRONG_USAGE = 0x20, F_IGNORE_END_REV = 0x100, F_IGNORE_CTL_SIGNER_REV = 0x200,
+                TRUST_E_EXPLICIT_DISTRUST_ = 0x800B0111, CERT_E_UNTRUSTEDTESTROOT_ = 0x800B010D, CERT_E_REVOKED_ = 0x800B010C, CERT_E_UNTRUSTEDCA_ = 0x800B0112,
+                CERT_E_INVALID_NAME_ = 0x800B0114;
+constexpr DWORD F_IGNORE_TIME = 0x7, F_ALLOW_UNKNOWN_CA = 0x10, F_IGNORE_WRONG_USAGE = 0x20, F_IGNORE_INVALID_NAME = 0x40, F_IGNORE_END_REV = 0x100, F_IGNORE_CTL_SIGNER_REV = 0x200,
                 F_IGNORE_CA_REV = 0x400, F_IGNORE_ROOT_REV = 0x800, F_IGNORE_CRITICAL = 0x2000, F_IGNORE_BASIC_CONSTRAINTS = 0x8 /* bug: was 0x80, IGNORE_INVALID_POLICY */,
                 F_IGNORE_EXPLICIT_DISTRUST = 0x10000, F_IGNORE_WEAK_SIGNATURE = 0x08000000;
 bool find_err(const CHAIN *c, DWORD bit, LONG *ci, LONG *ei)
@@ -1029,10 +1208,11 @@ void base_policy(const CHAIN *c, DWORD flags, POLICY_STATUS *st)
     else if ((e & T_NOT_SIGNATURE_VALID) && !((flags & F_IGNORE_WEAK_SIGNATURE) && only_weak(c))) set_err(c, st, T_NOT_SIGNATURE_VALID, TRUST_E_CERT_SIGNATURE_);
     else if (e & T_CYCLIC) { set_err(c, st, T_CYCLIC, CERT_E_CHAINING_); st->lElementIndex = -1; }
     else if ((e & T_UNTRUSTED_ROOT) && !(flags & F_ALLOW_UNKNOWN_CA)) set_err(c, st, T_UNTRUSTED_ROOT, CERT_E_UNTRUSTEDROOT_);
-    else if (e & T_PARTIAL) set_err(c, st, T_PARTIAL, CERT_E_CHAINING_);
+    else if (e & T_PARTIAL) { st->dwError = CERT_E_CHAINING_; st->lChainIndex = 0; st->lElementIndex = c->cChain && c->rgpChain[0]->cElement ? (LONG)c->rgpChain[0]->cElement - 1 : -1; }
     else if ((e & T_NOT_TIME_VALID) && !(flags & F_IGNORE_TIME)) set_err(c, st, T_NOT_TIME_VALID, CERT_E_EXPIRED_);
     else if ((e & T_NOT_VALID_FOR_USAGE) && !(flags & F_IGNORE_WRONG_USAGE)) set_err(c, st, T_NOT_VALID_FOR_USAGE, CERT_E_WRONG_USAGE_);
     else if ((e & T_INVALID_BASIC_CONSTRAINTS) && !(flags & F_IGNORE_BASIC_CONSTRAINTS)) set_err(c, st, T_INVALID_BASIC_CONSTRAINTS, TRUST_E_BASIC_CONSTRAINTS_);
+    else if ((e & (T_INVALID_NAME_CONSTRAINTS | T_EXCLUDED_NC | T_NOT_PERMITTED_NC)) && !(flags & F_IGNORE_INVALID_NAME)) set_err(c, st, T_INVALID_NAME_CONSTRAINTS | T_EXCLUDED_NC | T_NOT_PERMITTED_NC, CERT_E_INVALID_NAME_);
     else if ((e & T_UNSUPPORTED_CRITICAL) && !(flags & F_IGNORE_CRITICAL)) set_err(c, st, T_UNSUPPORTED_CRITICAL, CERT_E_CRITICAL_);
     else if (e & T_REVOKED) set_err(c, st, T_REVOKED, E_REVOKED);
     else if ((e & T_REV_UNKNOWN) && rev_unknown(c, flags, &st->lChainIndex, &st->lElementIndex)) st->dwError = E_REVOCATION_OFFLINE;
@@ -1077,23 +1257,16 @@ bool name_matches(const CERT_CONTEXT *c, const std::string &host)
     const EXT *san = find_ext(c->pCertInfo, "2.5.29.17");
     if (!san) san = find_ext(c->pCertInfo, "2.5.29.7");
     if (san) {
+        /* If a SAN extension is present (even if undecodable / NUL-injected), NEVER fall back to Subject CN. */
         ALT_INFO *a = decode_ext<ALT_INFO>(san, 12);
-        /* dNSNames with a NUL byte never match (bug: "good.com\0.evil.com" matched good.com: the decoded
-         * string ends at the NUL); the raw GeneralNames in the decoded entries' order */
-        std::vector<bool> nul;
-        tlv seq, g; DWORD err;
-        if (a && der_read(san->Value.pbData, san->Value.cbData, seq, &err)) {
-            der_reader r(seq.v, seq.len);
-            while (r.more() && r.next(g)) nul.push_back(g.tag == 0x82 && memchr(g.v, 0, g.len));
-        }
         bool m = false;
         for (DWORD i = 0; a && i < a->cAltEntry && !m; i++) {
             const ALT_ENTRY &en = a->rgAltEntry[i];
-            if (en.dwAltNameChoice == 3 && !is_ip) m = (i >= nul.size() || !nul[i]) && dns_match(w2u(en.pwsz), host);
+            if (en.dwAltNameChoice == 3 && !is_ip) m = dns_match(w2u(en.pwsz), host);
             else if (en.dwAltNameChoice == 8 && is_ip) m = en.blob.cbData == ipn && !memcmp(en.blob.pbData, ip, ipn);
         }
         if (a) tt_heap_free(a);
-        if (m || a) return m;
+        return m;
     }
     /* no alternative names: the subject's common names (or all its domain components) */
     DWORD err;
@@ -1113,17 +1286,22 @@ bool name_matches(const CERT_CONTEXT *c, const std::string &host)
     tt_heap_free(ni);
     return m;
 }
-bool is_ms_root(const CERT_CONTEXT *c)
+bool is_ms_policy_root(const CERT_CONTEXT *c, bool app_root_only)
 {
-    static const char *const ms_roots[] = {   /* SHA-1 thumbprints of Microsoft's root CAs */
-        "cdd4eeae6000ac7f40c3802c171e30148030c072", "8f43288ad272f3103b6fb1428485ea3014c0bcfe", "a43489159a520f0d93d032ccaf37e7fe20a8b419",
+    static const char *const ms_std[] = {
+        "cdd4eeae6000ac7f40c3802c171e30148030c072", "a43489159a520f0d93d032ccaf37e7fe20a8b419",
         "3b1efd3a66ea28b16697394703a72ca340a05bd5", "245c97df7514e7cf2df8be72ae957b9e04741e85", "df3c24f9bfd666761b268073fe06d1cc8d4f82a4" };
-    /* the encoding's hash, not CERT_SHA1_HASH_PROP_ID: a program can set that one */
+    static const char *const ms_app[] = { "8f43288ad272f3103b6fb1428485ea3014c0bcfe" };
     BYTE h[20]; unsigned l = 0;
     if (!c || !EVP_Digest(c->pbCertEncoded, c->cbCertEncoded, h, &l, EVP_sha1(), NULL) || l != 20) return false;
     char hex[41]; for (int i = 0; i < 20; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
-    for (const char *r : ms_roots) if (!strcmp(r, hex)) return true;
+    if (app_root_only) { for (const char *r : ms_app) if (!strcmp(r, hex)) return true; return false; }
+    for (const char *r : ms_std) if (!strcmp(r, hex)) return true;
     return false;
+}
+bool is_ms_root(const CERT_CONTEXT *c)
+{
+    return is_ms_policy_root(c, false) || is_ms_policy_root(c, true);
 }
 bool read_ssl_extra(const POLICY_PARA *para, SSL_EXTRA *out)
 {
@@ -1183,6 +1361,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         if (checks & 0x200 /* IGNORE_WRONG_USAGE */) bflags |= F_IGNORE_WRONG_USAGE;
         if (checks & 0x80 /* IGNORE_REVOCATION */) bflags |= F_IGNORE_END_REV | F_IGNORE_CA_REV | F_IGNORE_ROOT_REV;
         base_policy(c, bflags, st);
+        if (st->dwError == CERT_E_CHAINING_ && (c->TrustStatus.dwErrorStatus & T_CYCLIC)) st->dwError = CERT_E_UNTRUSTEDROOT_;
         if ((checks & 0x80) && (st->dwError == E_REVOKED || st->dwError == E_REVOCATION_OFFLINE)) { st->dwError = 0; st->lChainIndex = st->lElementIndex = -1; }
         if (st->dwError == E_REVOKED) st->dwError = E_REVOKED;
         if (!st->dwError && have_x && x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && x.pwszServerName &&
@@ -1203,9 +1382,14 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     }
     case 7: {   /* MICROSOFT_ROOT: base checks without honoring MICROSOFT_ROOT_* bits as BASE ignore flags */
         base_policy(c, 0, st);
-        if (!st->dwError && (!c->cChain || !c->rgpChain[0]->cElement ||
-            !is_ms_root(c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1]->pCertContext))) {
-            st->dwError = CERT_E_UNTRUSTEDROOT_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1;
+        bool app_root = (flags & 0x20000 /* MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG */) != 0;
+        if (!st->dwError) {
+            if (!c->cChain || !c->rgpChain[0]->cElement ||
+                !is_ms_policy_root(c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1]->pCertContext, app_root)) {
+                st->dwError = CERT_E_UNTRUSTEDROOT_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1;
+            } else if (app_root) {
+                st->lChainIndex = 0; st->lElementIndex = 0;
+            }
         }
         break;
     }
@@ -1259,15 +1443,26 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
 {
     (void)enc;
     const CERT_CONTEXT *start = nullptr;
-    if (prev) { start = dupc(prev->rgpChain[0]->rgpElement[0]->pCertContext); tt_CertFreeCertificateChain(prev); }
-    if (type != 1 /* CERT_CHAIN_FIND_BY_ISSUER */ || !para) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
+    if (prev) {
+        chain_holder *ph = holder_of_safe(prev);
+        if (!ph || !ph->ctx.cChain || !ph->ctx.rgpChain[0]->cElement)
+            return (const CHAIN *)(intptr_t)fail(!s ? E_NOT_FOUND : E_INVALIDARG_);
+        start = dupc(ph->ctx.rgpChain[0]->rgpElement[0]->pCertContext);
+        tt_CertFreeCertificateChain(prev);
+    }
+    if (!s) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND); }
+    if (type != 1 /* CERT_CHAIN_FIND_BY_ISSUER */ || !para || !tt_mem_readable(para, sizeof(DWORD))) {
+        if (start) cert_free(start);
+        return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+    }
     DWORD fbi_cb = 0;
     memcpy(&fbi_cb, para, sizeof fbi_cb);
     if (fbi_cb < offsetof(FIND_BY_ISSUER, pdwIssuerChainIndex)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
+    size_t copy_n = fbi_cb < sizeof(FIND_BY_ISSUER) ? fbi_cb : sizeof(FIND_BY_ISSUER);
+    if (!tt_mem_readable(para, copy_n)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     FIND_BY_ISSUER fbi = {};
-    memcpy(&fbi, para, fbi_cb < sizeof fbi ? fbi_cb : sizeof fbi);
+    memcpy(&fbi, para, copy_n);
     if (fbi.cIssuer && !fbi.rgIssuer) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
-    if (!s) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND); }
     if (!store_is(s)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
     enum_t en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");

@@ -45,8 +45,8 @@ struct CERT_SYS_STORE_INFO_ { DWORD cbSize; };
 static HANDLE sys_store_root(DWORD flags)
 {
     DWORD loc = flags & CERT_SYS_STORE_LOC_MASK_;
-    if (loc == CERT_SYS_STORE_LOCAL_MACHINE_ || loc == CERT_SYS_STORE_SERVICES_ ||
-        loc == CERT_SYS_STORE_LM_GP_ || loc == CERT_SYS_STORE_LM_ENT_)
+    if (loc == CERT_SYS_STORE_LOCAL_MACHINE_ || loc == CERT_SYS_STORE_CURRENT_SERVICE_ ||
+        loc == CERT_SYS_STORE_SERVICES_ || loc == CERT_SYS_STORE_LM_GP_ || loc == CERT_SYS_STORE_LM_ENT_)
         return (HANDLE)(LONG_PTR)(int)0x80000002; /* HKLM */
     if (loc == CERT_SYS_STORE_USERS_)
         return (HANDLE)(LONG_PTR)(int)0x80000003; /* HKU */
@@ -66,6 +66,8 @@ static const char *sys_store_base_path(DWORD flags)
 static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std::string &path_out)
 {
     if (!pv) return false;
+    DWORD loc = (flags >> 16) & 0xFFu;
+    if (!loc || loc > 9 || loc == 3) return false;
     if (flags & CERT_SYS_STORE_RELOCATE_FLAG_) {
         if (!tt_mem_readable(pv, sizeof(CERT_SYS_RELOC_PARA_))) return false;
         CERT_SYS_RELOC_PARA_ rp{};

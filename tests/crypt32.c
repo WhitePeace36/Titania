@@ -515,10 +515,11 @@ static void test_contexts(void)
     CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &c->pCertInfo->Subject, &e->pCertInfo->Subject));
     CHECK(!CertCompareCertificate(X509_ASN_ENCODING, c->pCertInfo, e->pCertInfo) && CertCompareCertificate(X509_ASN_ENCODING, c->pCertInfo, c->pCertInfo));
     CHECK(CertComparePublicKeyInfo(X509_ASN_ENCODING, &c->pCertInfo->SubjectPublicKeyInfo, &e->pCertInfo->SubjectPublicKeyInfo));
-    BYTE a1[] = { 1, 0x80, 0 }, a2[] = { 1, 0x80 };
-    CRYPT_INTEGER_BLOB i1 = { 3, a1 }, i2 = { 2, a2 };
+    BYTE a1[] = { 1, 0x7f, 0 }, a2[] = { 1, 0x7f }, a3[] = { 1, 0x80, 0 }, a4[] = { 1, 0x80 };
+    CRYPT_INTEGER_BLOB i1 = { 3, a1 }, i2 = { 2, a2 }, i3 = { 3, a3 }, i4 = { 2, a4 };
     CHECK(CertCompareIntegerBlob(&i1, &i2));
-    a2[1] = 0x81; CHECK(!CertCompareIntegerBlob(&i1, &i2));
+    CHECK(!CertCompareIntegerBlob(&i3, &i4));   /* Win11: signed two's complement LE (+0x8001 != -0x7fff) */
+    a2[1] = 0x7e; CHECK(!CertCompareIntegerBlob(&i1, &i2));
     CHECK(CertGetPublicKeyLength(X509_ASN_ENCODING, &c->pCertInfo->SubjectPublicKeyInfo) == 2048);
     CHECKERR(CertGetPublicKeyLength(0, &c->pCertInfo->SubjectPublicKeyInfo), ERROR_FILE_NOT_FOUND);
     /* time validity */
@@ -554,11 +555,11 @@ static void test_contexts(void)
     CHECK(CertGetEnhancedKeyUsage(c, 0, (PCERT_ENHKEY_USAGE)eb, &el) && ((CERT_ENHKEY_USAGE *)eb)->cUsageIdentifier == 1 && !strcmp(((CERT_ENHKEY_USAGE *)eb)->rgpszUsageIdentifier[0], szOID_PKIX_KP_SERVER_AUTH));
     CHECK(CertRemoveEnhancedKeyUsageIdentifier(c, szOID_PKIX_KP_SERVER_AUTH));
     el = sizeof eb;
-    CHECK(CertGetEnhancedKeyUsage(c, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG, (PCERT_ENHKEY_USAGE)eb, &el) && ((CERT_ENHKEY_USAGE *)eb)->cUsageIdentifier == 0);
+    CHECKERR(CertGetEnhancedKeyUsage(c, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG, (PCERT_ENHKEY_USAGE)eb, &el), CRYPT_E_NOT_FOUND);
     CHECK(CertSetEnhancedKeyUsage(c, NULL));
     el = 4;
     CHECKERR(CertGetEnhancedKeyUsage(c, 0, (PCERT_ENHKEY_USAGE)eb, &el), ERROR_MORE_DATA);
-    CHECKERR(CertGetEnhancedKeyUsage(NULL, 0, (PCERT_ENHKEY_USAGE)eb, &el), E_INVALIDARG);
+    CHECKERR(CertGetEnhancedKeyUsage(NULL, 0, (PCERT_ENHKEY_USAGE)eb, &el), ERROR_INVALID_PARAMETER);
     CHECKERR(CertAddEnhancedKeyUsageIdentifier(c, NULL), E_INVALIDARG);
     int nu; DWORD ol = 0;
     PCCERT_CONTEXT pair[2] = { c, inter };
@@ -806,7 +807,7 @@ static void test_serialization(void)
     BYTE pb[32]; DWORD pl = sizeof pb;
     CHECK(back && CertGetCertificateContextProperty(back, CERT_FRIENDLY_NAME_PROP_ID, pb, &pl) && !wcscmp((WCHAR *)pb, L"Fred"));
     CertFreeCertificateContext(back);
-    CHECKERR(CertAddSerializedElementToStore(NULL, buf, n, CERT_STORE_ADD_NEW, 0, CERT_STORE_CRL_CONTEXT_FLAG, &type, NULL), CRYPT_E_FILE_ERROR);   /* not a CRL */
+    CHECKERR(CertAddSerializedElementToStore(NULL, buf, n, CERT_STORE_ADD_NEW, 0, CERT_STORE_CRL_CONTEXT_FLAG, &type, NULL), E_INVALIDARG);   /* not a CRL */
     CHECKERR(CertAddSerializedElementToStore(NULL, buf, 8, CERT_STORE_ADD_NEW, 0, CERT_STORE_ALL_CONTEXT_FLAG, &type, NULL), CRYPT_E_FILE_ERROR);
     CHECKERR(CertAddSerializedElementToStore(NULL, NULL, 0, CERT_STORE_ADD_NEW, 0, CERT_STORE_ALL_CONTEXT_FLAG, &type, NULL), ERROR_END_OF_MEDIA);
     /* a serialized CERT_KEY_PROV_INFO_PROP_ID with a parameter pointing outside it (bug: data + cb wrapped
@@ -833,7 +834,7 @@ static void test_serialization(void)
     /* bug: a signedData ContentInfo without its (optional) content crashed the PKCS#7 store */
     static const BYTE no_content[] = { 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02 };
     CRYPT_DATA_BLOB nc = { sizeof no_content, (BYTE *)no_content };
-    CHECKERR(CertOpenStore(CERT_STORE_PROV_PKCS7, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, &nc), CRYPT_E_ASN1_BADTAG);
+    CHECKERR(CertOpenStore(CERT_STORE_PROV_PKCS7, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, &nc), CRYPT_E_ASN1_EOD);
     /* stores as serialized blobs and PKCS#7 */
     HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     CertAddCertificateContextToStore(s, c, CERT_STORE_ADD_NEW, NULL);
@@ -884,7 +885,7 @@ static void test_serialization(void)
     fs = CertOpenStore(CERT_STORE_PROV_FILENAME_A, 0, 0, CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, path);
     CHECK(fs && count_certs(fs) == 1);
     CHECKERR(CertAddEncodedCertificateToStore(fs, X509_ASN_ENCODING, fx_inter_der, sizeof fx_inter_der, CERT_STORE_ADD_NEW, NULL), E_ACCESSDENIED);
-    CHECKERR(CertControlStore(fs, 0, CERT_STORE_CTRL_COMMIT, NULL), E_ACCESSDENIED);
+    CHECKERR(CertControlStore(fs, 0, CERT_STORE_CTRL_COMMIT, NULL), ERROR_CALL_NOT_IMPLEMENTED);
     PCCERT_CONTEXT fc = CertEnumCertificatesInStore(fs, NULL);
     CRYPT_DATA_BLOB ffn = { 4, (BYTE *)L"F" };
     CHECK(fc != NULL);
@@ -991,7 +992,7 @@ static void test_system_and_registry_stores(void)
     RegCloseKey(myk);
     /* bug: CERT_SYSTEM_STORE_RELOCATE_FLAG (0x80000000) went unnoticed and its para was read as the name */
     CERT_SYSTEM_STORE_RELOCATE_PARA rp = { { HKEY_CURRENT_USER }, { L"MY" } };
-    CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_RELOCATE_FLAG, &rp), E_INVALIDARG);
+    CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_RELOCATE_FLAG, &rp), ERROR_FILE_NOT_FOUND);
     CHECKERR(CertOpenStore(CERT_STORE_PROV_PHYSICAL_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_SYSTEM_STORE_RELOCATE_FLAG, &rp), E_INVALIDARG);
     CHECK(again && CertDeleteCertificateFromStore(again));
     CHECKERR(CertFindCertificateInStore(my, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL), CRYPT_E_NOT_FOUND);
@@ -1021,9 +1022,9 @@ static void test_system_and_registry_stores(void)
     SetLastError(0xdeadbeef);
     CHECK(!CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_DELETE_FLAG, L"TitaniaTestStore") && GetLastError() == 0);
     CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_OPEN_EXISTING_FLAG, L"TitaniaTestStore"), ERROR_FILE_NOT_FOUND);
-    CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, NULL), E_INVALIDARG);
+    CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, NULL), ERROR_FILE_NOT_FOUND);
     CHECKERR(CertOpenSystemStoreW(0, NULL), E_INVALIDARG);
-    CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, 3 << 16, L"MY"), E_INVALIDARG);   /* no such location */
+    CHECKERR(CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, 3 << 16, L"MY"), ERROR_FILE_NOT_FOUND);   /* no such location */
     /* a registry store on our own key */
     HKEY rk;
     RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest\\CertStore", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &rk, NULL);
@@ -1177,7 +1178,7 @@ static void test_find(void)
     ia.Value.cbData = 48;   /* a prefix is no match */
     CHECKERR(CertIsRDNAttrsInCertificateName(X509_ASN_ENCODING, CERT_UNICODE_IS_RDN_ATTRS_FLAG, &leaf->pCertInfo->Issuer, &irdn), CRYPT_E_NO_MATCH);
     CHECKERR(CertIsRDNAttrsInCertificateName(X509_ASN_ENCODING, CERT_UNICODE_IS_RDN_ATTRS_FLAG, &leaf->pCertInfo->Issuer, &rdn), CRYPT_E_NO_MATCH);
-    CHECKERR(CertIsRDNAttrsInCertificateName(0, 0, &leaf->pCertInfo->Issuer, &rdn), E_INVALIDARG);
+    CHECKERR(CertIsRDNAttrsInCertificateName(0, 0, &leaf->pCertInfo->Issuer, &rdn), ERROR_FILE_NOT_FOUND);
     /* issuer of, public key, key identifier, usage */
     f = CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_ISSUER_OF, leaf, NULL);
     CHECK(f && f->cbCertEncoded == sizeof fx_inter_der); CertFreeCertificateContext(f);
@@ -1683,14 +1684,14 @@ static void test_microsoft_chain(void)
         if (added) CHECK(CertDeleteCertificateFromStore(added));
         if (dis) CertCloseStore(dis, 0);
     }
-    /* Audit High #11: unenforced critical extensions (NameConstraints, PolicyMappings, PolicyConstraints, InhibitAnyPolicy) fail closed */
+    /* Audit High #11: unenforced critical extensions (PolicyMappings, PolicyConstraints, InhibitAnyPolicy) fail closed; NameConstraints (2.5.29.30) is enforced */
     {
-        static const char *const unenforced[] = { "2.5.29.30", "2.5.29.33", "2.5.29.36", "2.5.29.54" };
+        static const char *const unenforced[] = { "2.5.29.33", "2.5.29.36", "2.5.29.54" };
         BYTE seq_empty[] = { 0x30, 0x00 };
         BYTE subj_der[256]; DWORD subj_len = sizeof subj_der;
         CHECK(CertStrToNameA(X509_ASN_ENCODING, "CN=CritExtTest", CERT_X500_NAME_STR, NULL, subj_der, &subj_len, NULL));
         CERT_NAME_BLOB subj = { subj_len, subj_der };
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 3; i++) {
             CERT_EXTENSION ext = { (LPSTR)unenforced[i], TRUE, { sizeof seq_empty, seq_empty } };
             CERT_EXTENSIONS exts = { 1, &ext };
             PCCERT_CONTEXT cc = CertCreateSelfSignCertificate(0, &subj, 0, NULL, NULL, NULL, NULL, &exts);
@@ -2469,7 +2470,7 @@ static void test_cert_keys(void)
         CHECK(nul && CertGetCertificateChain(NULL, nul, NULL, NULL, &cp, 0, NULL, &ch) && ch);
         SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl = { { sizeof ssl }, AUTHTYPE_SERVER, 0x100 /* SECURITY_FLAG_IGNORE_UNKNOWN_CA */, (WCHAR *)L"ok.tst" };
         DWORD pe = policy(CERT_CHAIN_POLICY_SSL, ch, 0, &ssl, NULL);
-        CHECK(pe == 0);
+        CHECK(pe == (DWORD)CERT_E_CN_NO_MATCH);   /* Win11 rejects entire SAN containing an embedded NUL */
         ssl.pwszServerName = (WCHAR *)L"good.test";
         CHECK(policy(CERT_CHAIN_POLICY_SSL, ch, 0, &ssl, NULL) == (DWORD)CERT_E_CN_NO_MATCH);
         if (ch) CertFreeCertificateChain(ch);
@@ -2560,10 +2561,10 @@ static void test_pfx(void)
     CertFreeCertificateContext(l2);
     CertCloseStore(s2, 0);
     DWORD full = out.cbData; out.cbData = 10;
-    CHECKERR(PFXExportCertStoreEx(s, &out, L"again", NULL, EXPORT_PRIVATE_KEYS), ERROR_MORE_DATA);
+    CHECKERR(PFXExportCertStoreEx(s, &out, L"again", NULL, EXPORT_PRIVATE_KEYS), ERROR_SUCCESS);
     CHECK(out.cbData == full);
     free(out.pbData);
-    CHECKERR(PFXExportCertStoreEx(NULL, &out, L"again", NULL, 0), E_INVALIDARG);
+    CHECKERR(PFXExportCertStoreEx(NULL, &out, L"again", NULL, 0), ERROR_INVALID_PARAMETER);
     CertFreeCertificateContext(leaf);
     CertCloseStore(s, 0);
     /* into the CNG key storage provider; and not persisted at all */
@@ -4580,8 +4581,10 @@ static void test_canonical_name_matching(void)
     CERT_NAME_BLOB b_print = { sizeof dn_print, (BYTE *)dn_print };
     CERT_NAME_BLOB b_utf8  = { sizeof dn_utf8_ws, (BYTE *)dn_utf8_ws };
     CERT_NAME_BLOB b_other = { sizeof dn_other, (BYTE *)dn_other };
-    CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &b_print, &b_utf8));
-    CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &b_utf8, &b_print));
+    /* Win11 CertCompareCertificateName is byte-exact memcmp (CertCompareCertificate / CertGetSubjectCertificateFromStore do canonical X.509 matching) */
+    CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_print, &b_utf8));
+    CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_utf8, &b_print));
+    CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &b_print, &b_print));
     CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_print, &b_other));
     /* Review 385 L1: NULL pbData with non-zero cbData, malformed DER, and trailing garbage bytes */
     {
@@ -4634,7 +4637,7 @@ static void test_canonical_name_matching(void)
             probe.Issuer.cbData = n;
             probe.Issuer.pbData = alt;
             probe.SerialNumber = leaf->pCertInfo->SerialNumber;
-            CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &probe.Issuer, &leaf->pCertInfo->Issuer));
+            CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &probe.Issuer, &leaf->pCertInfo->Issuer));
             CHECK(CertCompareCertificate(X509_ASN_ENCODING, &probe, leaf->pCertInfo));
             PCCERT_CONTEXT found = CertGetSubjectCertificateFromStore(mem, X509_ASN_ENCODING, &probe);
             CHECK(found != NULL && found->cbCertEncoded == leaf->cbCertEncoded &&

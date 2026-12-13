@@ -2476,7 +2476,10 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
 
 static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFile, DWORD flags)
 {
-    if (!catalogFile || !*catalogFile || flags) return fail(ERROR_INVALID_PARAMETER);
+    if (!catalogFile) return fail(ERROR_INVALID_PARAMETER);
+    size_t clen = 0;
+    if (!tt_safe_cwcsnlen(catalogFile, 4096, &clen)) return fail(0xC0000005u);
+    if (!clen || flags) return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     {
         tt::ScopedLock l(cat_lock);
@@ -3110,7 +3113,8 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER_ *pCatMember, WCHAR *pwszReferenceTag,
                                                          DWORD dwAttrTypeAndAction, DWORD cbData, BYTE *pbData)
 {
-    if (!pCatMember || !pwszReferenceTag || !*pwszReferenceTag) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t tl = 0;
+    if (!pCatMember || !pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || !tl) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
@@ -3119,7 +3123,6 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTC
     if (!m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
 
     auto ae = std::make_unique<CatAttrEntry>();
-    size_t tl = 0; while (pwszReferenceTag[tl]) tl++;
     ae->tag.assign(pwszReferenceTag, pwszReferenceTag + tl + 1);
     ae->pub.dwAttrTypeAndAction = dwAttrTypeAndAction;
     if (cbData && pbData) ae->val.assign(pbData, pbData + cbData);
@@ -3132,14 +3135,14 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTC
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutCatAttrInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag,
                                                             DWORD dwAttrTypeAndAction, DWORD cbData, BYTE *pbData)
 {
-    if (!pwszReferenceTag || !*pwszReferenceTag) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t tl = 0;
+    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || !tl) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
 
     auto ae = std::make_unique<CatAttrEntry>();
-    size_t tl = 0; while (pwszReferenceTag[tl]) tl++;
     ae->tag.assign(pwszReferenceTag, pwszReferenceTag + tl + 1);
     ae->pub.dwAttrTypeAndAction = dwAttrTypeAndAction;
     if (cbData && pbData) ae->val.assign(pbData, pbData + cbData);

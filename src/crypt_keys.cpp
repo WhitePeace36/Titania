@@ -104,13 +104,14 @@ static WINAPI BOOL tt_CryptAcquireCertificatePrivateKey(const CERT_CONTEXT *c, D
             return fail(0x80090015 /* NTE_BAD_PUBLIC_KEY */);
         }
     }
-    if (flags & ACQ_CACHE) {   /* the certificate keeps (and later releases) the handle */
+    if ((flags & ACQ_CACHE) || (kpi->dwFlags & 0x1 /* CERT_SET_KEY_CONTEXT_PROP_ID */)) {   /* the certificate keeps (and later releases) the handle */
         KEY_CONTEXT k = { sizeof(KEY_CONTEXT), h, spec };
         api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(c, 5, 0, &k);
         if (caller_free) *caller_free = FALSE;
     } else if (caller_free) *caller_free = TRUE;
     *out = h;
     if (spec_out) *spec_out = spec;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -168,12 +169,27 @@ bool sign_data(EVP_PKEY *k, const char *alg_oid, const BYTE *d, size_t n, std::v
     return true;
 }
 }
+static bool is_plain_hash_oid(const char *oid)
+{
+    return oid && (!strcmp(oid, "1.2.840.113549.2.5") || !strcmp(oid, "1.3.14.3.2.26") ||
+                   !strcmp(oid, "2.16.840.1.101.3.4.2.1") || !strcmp(oid, "2.16.840.1.101.3.4.2.2") ||
+                   !strcmp(oid, "2.16.840.1.101.3.4.2.3"));
+}
 static WINAPI BOOL tt_CryptSignCertificate(ULONG_PTR h, DWORD spec, DWORD enc, const BYTE *tbs, DWORD n, ALGID *alg, const void *extra, BYTE *sig, DWORD *len)
 {
     (void)extra;
     if (!alg || !len) return fail(E_INVALIDARG_);
     if (!alg->pszObjId) return fail(NTE_BAD_ALGID_);
-    if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
+    if (enc && (enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
+    if (!h && is_plain_hash_oid(alg->pszObjId)) {
+        if (n && (!tbs || !tt_mem_readable(tbs, n))) return fail(E_ACCESS_VIOLATION);
+        const EVP_MD *md = md_of_oid(alg->pszObjId);
+        BYTE hbuf[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+        if (!md || EVP_Digest(tbs, n, hbuf, &hl, md, NULL) != 1) return fail(NTE_BAD_ALGID_);
+        std::reverse(hbuf, hbuf + hl);
+        return put_bytes(hbuf, hl, sig, len);
+    }
+    if (!h) return fail(ERROR_INVALID_PARAMETER);
     EVP_PKEY *k = key_of_handle(h, spec);
     if (!k) return fail(capi_is_prov(h) ? NTE_NO_KEY_ : ERROR_INVALID_HANDLE);
     std::vector<BYTE> s; DWORD err = 0;
@@ -184,9 +200,11 @@ static WINAPI BOOL tt_CryptSignCertificate(ULONG_PTR h, DWORD spec, DWORD enc, c
 }
 static WINAPI BOOL tt_CryptSignAndEncodeCertificate(ULONG_PTR h, DWORD spec, DWORD enc, const char *type, const void *info, ALGID *alg, const void *extra, BYTE *out, DWORD *len)
 {
-    if (!type || !info || !alg || !len) return fail(E_INVALIDARG_);
+    if (!alg || !len) return fail(E_INVALIDARG_);
+    if ((enc & 0xFFFF) != 1 || !type) return fail(ERROR_FILE_NOT_FOUND);
     uintptr_t id = (uintptr_t)type;
     if (id != 2 && id != 3 && id != 4) return fail(ERROR_FILE_NOT_FOUND);
+    if (!info) return fail(E_ACCESS_VIOLATION);
     std::vector<BYTE> tbs; DWORD err = 0;
     if (!encode(type, info, tbs, &err)) return fail(err);
     DWORD sl = 0;
@@ -227,11 +245,14 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
                 DWORD err = 0;
                 h = ncrypt_open_key(kpi->pwszProvName, kpi->pwszContainerName, kpi->dwKeySpec, kpi->dwFlags & 0x20, &err);
                 if (!h) return (const CERT_CONTEXT *)(intptr_t)fail(err);
-            } else if (!acq(&h, kpi->pwszContainerName, kpi->pwszProvName, kpi->dwProvType, kpi->dwFlags & 0x60)) return nullptr;
+            } else if (!acq(&h, kpi->pwszContainerName, kpi->pwszProvName, kpi->dwProvType, kpi->dwFlags & 0x60) &&
+                       !acq(&h, kpi->pwszContainerName, kpi->pwszProvName, kpi->dwProvType, (kpi->dwFlags & 0x60) | 8 /* CRYPT_NEWKEYSET */)) {
+                return nullptr;
+            }
             spec = kpi->dwKeySpec ? kpi->dwKeySpec : AT_SIGNATURE_DEFAULT;
         } else {
             cont = u2w(guid_name());
-            pname = u2w("Microsoft Enhanced Cryptographic Provider v1.0");
+            pname = u2w("Microsoft Strong Cryptographic Provider");
             if (!acq(&h, cont.data(), pname.data(), 1, 8 /* CRYPT_NEWKEYSET */)) return nullptr;
             made = { cont.data(), pname.data(), 1, 0, 0, nullptr, AT_SIGNATURE_DEFAULT };
             kpi = &made;
@@ -245,20 +266,23 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
                 api<BOOL (WINAPI *)(ULONG_PTR)>("advapi32", "CryptDestroyKey")(key);
             } else EVP_PKEY_free(k);
         }
-    } else if (!kpi && !(flags & 2 /* CERT_CREATE_SELFSIGN_NO_KEY_INFO */) && capi_is_prov(h)) {
-        /* Windows queries PP_CONTAINER/PP_NAME/PP_PROVTYPE to attach CERT_KEY_PROV_INFO_PROP_ID;
-         * an ephemeral CRYPT_VERIFYCONTEXT handle has no container and fails unless NO_KEY_INFO is set. */
-        typedef BOOL (WINAPI *gpp_t)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD);
-        gpp_t gpp = api<gpp_t>("advapi32", "CryptGetProvParam");
-        char cname[260] = {}, pname_a[260] = {};
-        DWORD clen = sizeof cname, plen = sizeof pname_a, ptype = 1, ptlen = sizeof ptype;
-        if (!gpp || !gpp(h, 6 /* PP_CONTAINER */, (BYTE *)cname, &clen, 0)) return nullptr;
-        if (!gpp(h, 4 /* PP_NAME */, (BYTE *)pname_a, &plen, 0)) pname_a[0] = 0;
-        gpp(h, 16 /* PP_PROVTYPE */, (BYTE *)&ptype, &ptlen, 0);
-        cont = u2w(cname);
-        pname = u2w(pname_a);
-        made = { cont.data(), pname[0] ? pname.data() : nullptr, ptype, 0, 0, nullptr, spec };
-        kpi = &made;
+    } else {
+        if (kpi && kpi->dwKeySpec) spec = kpi->dwKeySpec;
+        if (!kpi && !(flags & 2 /* CERT_CREATE_SELFSIGN_NO_KEY_INFO */) && capi_is_prov(h)) {
+            /* Windows queries PP_CONTAINER/PP_NAME/PP_PROVTYPE to attach CERT_KEY_PROV_INFO_PROP_ID;
+             * an ephemeral CRYPT_VERIFYCONTEXT handle has no container and fails unless NO_KEY_INFO is set. */
+            typedef BOOL (WINAPI *gpp_t)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD);
+            gpp_t gpp = api<gpp_t>("advapi32", "CryptGetProvParam");
+            char cname[260] = {}, pname_a[260] = {};
+            DWORD clen = sizeof cname, plen = sizeof pname_a, ptype = 1, ptlen = sizeof ptype;
+            if (!gpp || !gpp(h, 6 /* PP_CONTAINER */, (BYTE *)cname, &clen, 0)) return nullptr;
+            if (!gpp(h, 4 /* PP_NAME */, (BYTE *)pname_a, &plen, 0)) pname_a[0] = 0;
+            gpp(h, 16 /* PP_PROVTYPE */, (BYTE *)&ptype, &ptlen, 0);
+            cont = u2w(cname);
+            pname = u2w(pname_a);
+            made = { cont.data(), pname[0] ? pname.data() : nullptr, ptype, 0, 0, nullptr, spec };
+            kpi = &made;
+        }
     }
     EVP_PKEY *k = key_of_handle(h, spec);
     auto cleanup = [&]() { if (own_prov) { if (ncrypt_is_key(h)) api<ncfree_t>("ncrypt", "NCryptFreeObject")(h); else api<release_t>("advapi32", "CryptReleaseContext")(h, 0); } };
@@ -408,7 +432,7 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
                 !api<imp_t>("ncrypt", "NCryptImportKey")(prov, 0, t.data(), nullptr, &nk, der, (DWORD)l, 0x400 /* NCRYPT_DO_NOT_FINALIZE */) &&
                 !api<set_t>("ncrypt", "NCryptSetProperty")(nk, ep.data(), (BYTE *)&pol, 4, 0) &&
                 !api<LONG (WINAPI *)(ULONG_PTR, DWORD)>("ncrypt", "NCryptFinalizeKey")(nk, 0)) {
-                api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */, 0, &nk);
+                api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */, 0, (const void *)nk);
             } else { if (nk) api<ncfree_t>("ncrypt", "NCryptFreeObject")(nk); ok = FALSE; }
             if (der) { OPENSSL_cleanse(der, (size_t)l); OPENSSL_free(der); }
             if (prov) api<ncfree_t>("ncrypt", "NCryptFreeObject")(prov);
@@ -419,11 +443,12 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
                 api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 2, 0, &k);
             } else ok = FALSE;
         } else {
-            std::vector<WCHAR> pn = u2w("Microsoft Enhanced Cryptographic Provider v1.0");
+            /* PROV_RSA_AES (24) supports SHA-256 signing; PROV_RSA_FULL (1) only hashes MD5/SHA-1 */
+            std::vector<WCHAR> pn = u2w("Microsoft Enhanced RSA and AES Cryptographic Provider");
             ULONG_PTR prov = 0;
-            if (api<acquire_t>("advapi32", "CryptAcquireContextW")(&prov, cont.data(), pn.data(), 1, 8 | (machine ? 0x20 : 0)) &&
+            if (api<acquire_t>("advapi32", "CryptAcquireContextW")(&prov, cont.data(), pn.data(), 24, 8 | (machine ? 0x20 : 0)) &&
                 capi_import_pkey(prov, key, 1 /* AT_KEYEXCHANGE */, exportable, &err)) {
-                KEY_PROV_INFO k = { cont.data(), pn.data(), 1, machine ? 0x20u : 0u, 0, nullptr, 1 };
+                KEY_PROV_INFO k = { cont.data(), pn.data(), 24, machine ? 0x20u : 0u, 0, nullptr, 1 };
                 api<setprop_t>("crypt32", "CertSetCertificateContextProperty")(lc, 2, 0, &k);
             } else ok = FALSE;
             if (prov) api<release_t>("advapi32", "CryptReleaseContext")(prov, 0);
@@ -440,7 +465,7 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
 {
     (void)res;
     if (!out || (flags & ~0x33F7u)) return fail(ERROR_INVALID_PARAMETER);
-    if (!store_is(store)) return fail(E_INVALIDARG_);
+    if (!store_is(store)) return fail(store ? E_INVALIDARG_ : ERROR_INVALID_PARAMETER);
     std::string u = pw ? w2u(pw) : "";
     std::vector<const CERT_CONTEXT *> certs = store_certs(store);
     EVP_PKEY *key = nullptr; X509 *keycert = nullptr;
@@ -486,8 +511,19 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
     }
     std::vector<BYTE> der;
     if (ok) {
-        PKCS12 *p12 = PKCS12_create(u.c_str(), friendly.empty() ? nullptr : friendly.c_str(), key, keycert, ca,
-                                    NID_aes_256_cbc, NID_aes_256_cbc, PKCS12_DEFAULT_ITER, -1, 0);
+        PKCS12 *p12 = nullptr;
+        if (!key && !keycert && sk_X509_num(ca) == 0) {
+            /* Empty store: build a valid empty PKCS#12 structure as Windows does */
+            p12 = PKCS12_init(NID_pkcs7_data);
+            STACK_OF(PKCS7) *empty_safes = sk_PKCS7_new_null();
+            if (p12 && empty_safes && PKCS12_pack_authsafes(p12, empty_safes)) {
+                PKCS12_set_mac(p12, u.c_str(), -1, nullptr, 0, PKCS12_DEFAULT_ITER, nullptr);
+            } else { PKCS12_free(p12); p12 = nullptr; }
+            sk_PKCS7_free(empty_safes);
+        } else {
+            p12 = PKCS12_create(u.c_str(), friendly.empty() ? nullptr : friendly.c_str(), key, keycert, ca,
+                                NID_aes_256_cbc, NID_aes_256_cbc, PKCS12_DEFAULT_ITER, -1, 0);
+        }
         unsigned char *d = NULL; int l = p12 ? i2d_PKCS12(p12, &d) : 0;
         if (l > 0) der.assign(d, d + l); else { ok = FALSE; err = NTE_FAIL_; }
         OPENSSL_free(d); PKCS12_free(p12);
@@ -497,7 +533,7 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
     for (auto *c : certs) cert_free(c);
     if (!ok) return fail(err);
     if (!out->pbData) { out->cbData = (DWORD)der.size(); return TRUE; }
-    if (out->cbData < der.size()) { out->cbData = (DWORD)der.size(); return fail(ERROR_MORE_DATA); }
+    if (out->cbData < der.size()) { out->cbData = (DWORD)der.size(); return fail(0 /* ERROR_SUCCESS on Win11 */); }
     memcpy(out->pbData, der.data(), der.size()); out->cbData = (DWORD)der.size();
     return TRUE;
 }

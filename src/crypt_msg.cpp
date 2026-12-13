@@ -1131,6 +1131,7 @@ LONG chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uin
         else if (e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */) bad = (LONG)0x800B010A;
         else if (e & 0x10 /* CERT_TRUST_IS_NOT_VALID_FOR_USAGE */) bad = (LONG)0x800B0110;   /* CERT_E_WRONG_USAGE */
         else if (e & 0x400 /* CERT_TRUST_INVALID_BASIC_CONSTRAINTS */) bad = (LONG)0x80096019;   /* TRUST_E_BASIC_CONSTRAINTS */
+        else if (e & 0x6800 /* CERT_TRUST_INVALID_NAME_CONSTRAINTS | EXCLUDED | NOT_PERMITTED */) bad = (LONG)0x800B0114;  /* CERT_E_INVALID_NAME */
         else if (e & 0x200 /* CERT_TRUST_INVALID_POLICY_CONSTRAINTS */) bad = (LONG)0x800B0113;  /* CERT_E_INVALID_POLICY */
         else if (e & 0x8000000 /* CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT */) bad = (LONG)0x800B0105;   /* CERT_E_CRITICAL */
         else if (e & 0x4 /* CERT_TRUST_IS_REVOKED */) bad = (LONG)0x800B010C;           /* CERT_E_REVOKED */
@@ -1501,11 +1502,22 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
 static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD eft, DWORD f, DWORD *et, DWORD *ct, DWORD *ft, void **s, void **m, const void **c)
 {
     (void)f;
+    if ((et && !tt_mem_writable(et, sizeof(*et))) || (ct && !tt_mem_writable(ct, sizeof(*ct))) ||
+        (ft && !tt_mem_writable(ft, sizeof(*ft))) || (s && !tt_mem_writable(s, sizeof(*s))) ||
+        (m && !tt_mem_writable(m, sizeof(*m))) || (c && !tt_mem_writable(c, sizeof(*c)))) {
+        tt_set_last_error(E_INVALIDARG_);
+        return FALSE;
+    }
     if (s) *s = NULL;
     if (m) *m = NULL;
     if (c) *c = NULL;
     std::vector<unsigned char> data;
     if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {
+        size_t olen = 0;
+        if (!o || !tt_safe_cwcsnlen((const WCHAR *)o, 4096, &olen)) {
+            tt_set_last_error(E_INVALIDARG_);
+            return FALSE;
+        }
         if (!read_file_w((const WCHAR *)o, data)) {
             if (tt_debug) {
                 char *u = o ? tt_w2u((const WCHAR *)o, -1) : nullptr;
@@ -1624,6 +1636,17 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         if (allow_b64) {
             std::vector<unsigned char> dec;
             if (decode_b64_a(dec) && try_cert(dec, 2)) return TRUE;
+        }
+    }
+    if (allow_bin && (ect & (1u << 12)) && !data.empty()) {   /* CERT_QUERY_CONTENT_FLAG_PFX */
+        typedef BOOL (WINAPI *ispfx_t)(BLOB_ *);
+        auto ispfx = (ispfx_t)tt_builtin_lookup("crypt32", "PFXIsPFXBlob");
+        BLOB_ pb = { (DWORD)data.size(), data.data() };
+        if (ispfx && ispfx(&pb)) {
+            if (et) *et = 1;    /* X509_ASN_ENCODING */
+            if (ct) *ct = 12;   /* CERT_QUERY_CONTENT_PFX */
+            if (ft) *ft = 1;    /* CERT_QUERY_FORMAT_BINARY */
+            return TRUE;
         }
     }
     if (tt_debug) {
