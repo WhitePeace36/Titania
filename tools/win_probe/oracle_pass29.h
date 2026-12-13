@@ -1969,6 +1969,27 @@ typedef struct _P29_UNINIT_COM_RES {
     HRESULT hr_grot;
 } P29_UNINIT_COM_RES;
 
+#ifndef _MSC_VER
+static volatile DWORD g_p29_wtid = 0;
+static volatile int   g_p29_warmed = 0;
+static jmp_buf        g_p29_wjmp;
+static volatile DWORD g_p29_wcode = 0;
+
+static LONG CALLBACK p29_worker_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_p29_warmed && GetCurrentThreadId() == g_p29_wtid) {
+        DWORD c = ep->ExceptionRecord->ExceptionCode;
+        if (c == EXCEPTION_ACCESS_VIOLATION || c == EXCEPTION_IN_PAGE_ERROR ||
+            c == EXCEPTION_DATATYPE_MISALIGNMENT || c == EXCEPTION_ILLEGAL_INSTRUCTION) {
+            g_p29_warmed = 0;
+            g_p29_wcode = c;
+            longjmp(g_p29_wjmp, 1);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 static DWORD WINAPI p29_uninit_com_thread(void *arg)
 {
     P29_UNINIT_COM_RES *r = (P29_UNINIT_COM_RES *)arg;
@@ -1976,8 +1997,37 @@ static DWORD WINAPI p29_uninit_com_thread(void *arg)
     typedef HRESULT (WINAPI *fn_GROT)(DWORD, void **);
     fn_CCIE pCCIE = (fn_CCIE)gpa("ole32.dll", "CoCreateInstanceEx");
     fn_GROT pGROT = (fn_GROT)gpa("ole32.dll", "GetRunningObjectTable");
-    r->hr_ccie = pCCIE ? pCCIE(&p29_bhid_bad, NULL, 1u /* CLSCTX_INPROC_SERVER */, NULL, 1, NULL) : (HRESULT)P29_MISSING;
-    r->hr_grot = pGROT ? pGROT(0, NULL) : (HRESULT)P29_MISSING;
+#ifdef _MSC_VER
+    __try {
+        r->hr_ccie = pCCIE ? pCCIE(&p29_bhid_bad, NULL, 1u /* CLSCTX_INPROC_SERVER */, NULL, 1, NULL) : (HRESULT)P29_MISSING;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        r->hr_ccie = (HRESULT)GetExceptionCode();
+    }
+    __try {
+        r->hr_grot = pGROT ? pGROT(0, NULL) : (HRESULT)P29_MISSING;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        r->hr_grot = (HRESULT)GetExceptionCode();
+    }
+#else
+    g_p29_wtid = GetCurrentThreadId();
+    PVOID wvh = AddVectoredExceptionHandler(1, p29_worker_veh);
+    if (setjmp(g_p29_wjmp) == 0) {
+        g_p29_warmed = 1;
+        r->hr_ccie = pCCIE ? pCCIE(&p29_bhid_bad, NULL, 1u /* CLSCTX_INPROC_SERVER */, NULL, 1, NULL) : (HRESULT)P29_MISSING;
+        g_p29_warmed = 0;
+    } else {
+        r->hr_ccie = (HRESULT)g_p29_wcode;
+    }
+    if (setjmp(g_p29_wjmp) == 0) {
+        g_p29_warmed = 1;
+        r->hr_grot = pGROT ? pGROT(0, NULL) : (HRESULT)P29_MISSING;
+        g_p29_warmed = 0;
+    } else {
+        r->hr_grot = (HRESULT)g_p29_wcode;
+    }
+    if (wvh) RemoveVectoredExceptionHandler(wvh);
+    g_p29_wtid = 0;
+#endif
     return 0;
 }
 
@@ -2099,8 +2149,14 @@ static void probe_pass29_com_wic_crt_net(void)
 
     PROBE_BEGIN("p29.com.uninit_before_outptr");
         P29_UNINIT_COM_RES res = { (HRESULT)P29_MISSING, (HRESULT)P29_MISSING };
+#ifndef _MSC_VER
+        g_veh_armed = 0;
+#endif
         HANDLE ht = CreateThread(NULL, 0, p29_uninit_com_thread, &res, 0, NULL);
         if (ht) { WaitForSingleObject(ht, 5000); CloseHandle(ht); }
+#ifndef _MSC_VER
+        g_veh_armed = 1;
+#endif
         _ret = (uint32_t)res.hr_ccie;
         snprintf(_extra, sizeof(_extra), "grot=0x%lx", (unsigned long)(uint32_t)res.hr_grot);
     PROBE_END();
