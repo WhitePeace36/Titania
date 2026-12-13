@@ -861,7 +861,7 @@ static void slice_iov(const iovec *iov, size_t niov, size_t skip, iovec *stk, si
 static inline int take_peek_err_locked(tt_sock *s)
 {
     int pe = s->peek_err;
-    if (pe) s->peek_err = 0;
+    if (pe) { s->peek_err = 0; note_stream_rst(s, pe); }
     return pe;
 }
 static inline int take_peek_err(tt_sock *s)
@@ -869,7 +869,7 @@ static inline int take_peek_err(tt_sock *s)
     if (!__builtin_expect(__atomic_load_n(&s->peek_err, __ATOMIC_RELAXED), 0)) return 0;
     pthread_mutex_lock(&s->m);
     int pe = s->peek_err;
-    if (pe) s->peek_err = 0;
+    if (pe) { s->peek_err = 0; note_stream_rst(s, pe); }
     pthread_mutex_unlock(&s->m);
     return pe;
 }
@@ -925,10 +925,6 @@ static int stream_eof_err_locked(tt_sock *s, ssize_t r, int e)
             if (int re = __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE)) return re;
     }
     return 0;
-}
-static void note_stream_rst(tt_sock *s, int e)
-{
-    if (e == ECONNRESET && s->type == SOCK_STREAM) __atomic_store_n(&s->reset_err, ECONNRESET, __ATOMIC_RELEASE);
 }
 static int attempt(tt_sock *s, sock_op *op, DWORD *st)
 {
@@ -1672,7 +1668,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             }
             if (errno != EAGAIN) {
                 int e = errno;
-                if (e == ECONNRESET && s->type == SOCK_STREAM) __atomic_store_n(&s->reset_err, ECONNRESET, __ATOMIC_RELEASE);
+                note_stream_rst(s, e);
                 DWORD st = errno_status(e);
                 if (e == ECONNRESET && is_udp(s)) reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
                 pthread_mutex_unlock(&s->m);

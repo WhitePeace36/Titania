@@ -371,6 +371,10 @@ WINAPI BOOL tt_WSASetEvent(HANDLE h);
 WINAPI int tt_WSCEnumProtocols(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len, int *err);
 bool unbound(int fd);
 void excl_bind_remove(tt_sock *s);
+inline void note_stream_rst(tt_sock *s, int e)
+{
+    if (e == ECONNRESET && s->type == SOCK_STREAM) __atomic_store_n(&s->reset_err, ECONNRESET, __ATOMIC_RELEASE);
+}
 }
 static inline tt_thread *sock_thread()
 {

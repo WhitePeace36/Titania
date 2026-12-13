@@ -74,6 +74,11 @@ static void test_sockopts_and_bind(void)
     CHECK(setsockopt(t, SOL_SOCKET, SO_LINGER, (const char *)&lg, sizeof lg) == 0);
     struct linger lg2 = {0}; int sz = sizeof lg2;
     CHECK(getsockopt(t, SOL_SOCKET, SO_LINGER, (char *)&lg2, &sz) == 0 && lg2.l_onoff == 0x100 && lg2.l_linger == 3);
+    /* SO_DONTLINGER updates SO_LINGER emu cache (no stale 0x100 after toggling off/on) */
+    dl = 1; CHECK(setsockopt(t, SOL_SOCKET, SO_DONTLINGER, (const char *)&dl, sizeof dl) == 0);
+    dl = 0; CHECK(setsockopt(t, SOL_SOCKET, SO_DONTLINGER, (const char *)&dl, sizeof dl) == 0);
+    sz = sizeof lg2;
+    CHECK(getsockopt(t, SOL_SOCKET, SO_LINGER, (char *)&lg2, &sz) == 0 && lg2.l_onoff == 1 && lg2.l_linger == 3);
 
     /* SO_ERROR set/get, SO_TYPE error by type */
     int ev = 12345; sz = sizeof ev;
@@ -226,6 +231,15 @@ static void test_shutdown_peername_rst_and_accept(void)
     WSAPOLLFD pf = { c, POLLRDNORM | POLLWRNORM, 0 };
     CHECK(WSAPoll(&pf, 1, 0) == 1 && (pf.revents & (POLLERR | POLLHUP)) == (POLLERR | POLLHUP));
     CloseHandle(ov.hEvent);
+    closesocket(c);
+
+    /* WSAPoll before any recv on a freshly RST-closed socket preserves WSAECONNRESET for recv */
+    tcp_pair(&c, &s, NULL);
+    CHECK(setsockopt(s, SOL_SOCKET, SO_LINGER, (const char *)&rst, sizeof rst) == 0);
+    closesocket(s);
+    pf.fd = c; pf.events = POLLRDNORM; pf.revents = 0;
+    CHECK(WSAPoll(&pf, 1, 1000) == 1 && (pf.revents & (POLLERR | POLLHUP)) == (POLLERR | POLLHUP));
+    CHECK(recv(c, buf, sizeof buf, 0) == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET);
     closesocket(c);
 }
 

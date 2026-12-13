@@ -817,7 +817,9 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         struct linger l; socklen_t n = sizeof l;
         if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail();
         l.l_onoff = !v;
-        return sso(s, SOL_SOCKET, SO_LINGER, &l, sizeof l);
+        if (sso(s, SOL_SOCKET, SO_LINGER, &l, sizeof l)) return SOCKET_ERROR;
+        emu_set(r.s, 0xFFFF, 0x0080, l.l_onoff);
+        return 0;
     }
     case 0x1003: case 0x1004: case 0x1009: case 0x2003: case 0x2004: case 0x2005: case 0x7009: case 0x700A: case 0x700C:
         set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;   /* read-only (SO_RCVLOWAT/SO_SNDLOWAT: Windows does not set them) */
@@ -1396,7 +1398,15 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
             if (h & POLLIN) {
                 if (hup && s && s->type == SOCK_STREAM && s->state == ST_CONNECTED) {
                     char c;
-                    if (recv(p[i].fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) > 0) re |= WP_RDNORM;
+                    ssize_t pk = recv(p[i].fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                    if (pk > 0) re |= WP_RDNORM;
+                    else if (pk < 0 && errno != EAGAIN && errno != EINTR) {
+                        int e = errno;
+                        note_stream_rst(s, e);
+                        pthread_mutex_lock(&s->m);
+                        if (!s->peek_err) s->peek_err = e;
+                        pthread_mutex_unlock(&s->m);
+                    }
                 } else re |= WP_RDNORM;
             }
             if (h & POLLPRI) {

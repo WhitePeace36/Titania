@@ -687,8 +687,10 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
                             fire |= WS_FD_CLOSE;
                             s->errs[5] = 0;
                         }
-                    } else if (k < 0 && errno != EAGAIN && errno != EINTR && !s->peek_err) {
-                        s->peek_err = errno;
+                    } else if (k < 0 && errno != EAGAIN && errno != EINTR) {
+                        int pe = errno;
+                        note_stream_rst(s, pe);
+                        if (!s->peek_err) s->peek_err = pe;
                     }
                 }
             }
@@ -740,7 +742,7 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
         char c; LONG f = WS_FD_CLOSE;
         ssize_t k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
         if (k > 0) { f |= WS_FD_READ; s->errs[0] = 0; }
-        else if (k < 0 && errno != EAGAIN && errno != EINTR && !s->peek_err) s->peek_err = errno;
+        else if (k < 0 && errno != EAGAIN && errno != EINTR) { int pe = errno; note_stream_rst(s, pe); if (!s->peek_err) s->peek_err = pe; }
         post_events(s, f);
     } else memset(s->errs, 0, sizeof s->errs);
     update_interest(s);
