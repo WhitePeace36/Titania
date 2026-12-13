@@ -384,7 +384,7 @@ static void test_graph(void)
     IPin *gout = find_pin(grab, PINDIR_OUTPUT, 0), *nin = find_pin(n1, PINDIR_INPUT, 0), *gin = find_pin(grab, PINDIR_INPUT, 0);
     CHECK(gout && nin && gin);
     CHECK_HR(IGraphBuilder_ConnectDirect(g, gout, nin, NULL), VFW_E_NOT_IN_GRAPH);
-    CHECK_HR(IGraphBuilder_ConnectDirect(g, nin, gout, NULL), VFW_E_INVALID_DIRECTION);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, nin, gin, NULL), VFW_E_INVALID_DIRECTION);
     CHECK_HR(IGraphBuilder_ConnectDirect(g, NULL, nin, NULL), E_POINTER);
     CHECK_HR(IGraphBuilder_AddFilter(g, grab, NULL), S_OK);
     CHECK(IBaseFilter_QueryFilterInfo(grab, &fi) == S_OK && fi.achName[0]);   /* a generated name */
@@ -571,6 +571,15 @@ static void test_filters(void)
             CHECK(IVMRWindowlessControl9_GetCurrentImage(wl, &dib) == E_FAIL && !dib);   /* no frame */
             IVMRWindowlessControl9_Release(wl);
         }
+        /* Win11 10.0.26100: SetRenderingMode cannot change mode once set (VFW_E_WRONG_STATE) */
+        CHECK_HR(IVMRFilterConfig9_SetRenderingMode(cfg, VMR9Mode_Renderless), VFW_E_WRONG_STATE);
+        IVMRFilterConfig9_Release(cfg);
+    }
+    CHECK(IBaseFilter_Release(vmr) == 0);
+
+    /* Fresh VMR-9 instance for renderless mode */
+    vmr = new_filter(&CLSID_VideoMixingRenderer9);
+    if (vmr && IBaseFilter_QueryInterface(vmr, &IID_IVMRFilterConfig9, (void **)&cfg) == S_OK) {
         CHECK_HR(IVMRFilterConfig9_SetRenderingMode(cfg, VMR9Mode_Renderless), S_OK);
         CHECK(IBaseFilter_QueryInterface(vmr, &IID_IVMRSurfaceAllocatorNotify9, (void **)&an) == S_OK);
         if (an) {
@@ -590,26 +599,25 @@ static void test_filters(void)
     }
     CHECK(IBaseFilter_Release(vmr) == 0);
 
-    /* the Video Renderer's window exists from the start */
+    /* On Win11 10.0.26100, VideoRenderer's IVideoWindow methods return VFW_E_NOT_CONNECTED until the input pin connects */
     IBaseFilter *vr = new_filter(&CLSID_VideoRenderer);
     if (vr && IBaseFilter_QueryInterface(vr, &IID_IVideoWindow, (void **)&vw) == S_OK) {
         LONG v = 5;
         BSTR cap = NULL;
-        CHECK(IVideoWindow_get_Visible(vw, &v) == S_OK && v == OAFALSE);
-        CHECK_HR(IVideoWindow_put_Visible(vw, 2), E_INVALIDARG);
-        CHECK(IVideoWindow_get_Caption(vw, &cap) == S_OK && cap && !wcscmp(cap, L"ActiveMovie Window"));
-        SysFreeString(cap);
+        CHECK_HR(IVideoWindow_get_Visible(vw, &v), VFW_E_NOT_CONNECTED);
+        CHECK_HR(IVideoWindow_put_Visible(vw, 2), VFW_E_NOT_CONNECTED);
+        CHECK_HR(IVideoWindow_get_Caption(vw, &cap), VFW_E_NOT_CONNECTED);
         CHECK_HR(IVideoWindow_get_Caption(vw, NULL), E_POINTER);
-        CHECK_HR(IVideoWindow_put_WindowStyle(vw, WS_OVERLAPPED | WS_VSCROLL), E_INVALIDARG);
-        CHECK_HR(IVideoWindow_put_AutoShow(vw, 3), E_INVALIDARG);
-        CHECK(IVideoWindow_get_AutoShow(vw, &v) == S_OK && v == OATRUE);
-        CHECK_HR(IVideoWindow_SetWindowPosition(vw, 10, 20, 200, 150), S_OK);
+        CHECK_HR(IVideoWindow_put_WindowStyle(vw, WS_OVERLAPPED | WS_VSCROLL), VFW_E_NOT_CONNECTED);
+        CHECK_HR(IVideoWindow_put_AutoShow(vw, 3), VFW_E_NOT_CONNECTED);
+        CHECK_HR(IVideoWindow_get_AutoShow(vw, &v), VFW_E_NOT_CONNECTED);
+        CHECK_HR(IVideoWindow_SetWindowPosition(vw, 10, 20, 200, 150), VFW_E_NOT_CONNECTED);
         LONG l, t, w, h;
-        CHECK(IVideoWindow_GetWindowPosition(vw, &l, &t, &w, &h) == S_OK && l == 10 && t == 20 && w == 200 && h == 150);
+        CHECK_HR(IVideoWindow_GetWindowPosition(vw, &l, &t, &w, &h), VFW_E_NOT_CONNECTED);
         CHECK_HR(IVideoWindow_GetWindowPosition(vw, NULL, &t, &w, &h), E_POINTER);
-        CHECK_HR(IVideoWindow_put_Owner(vw, (OAHWND)0x1234), E_INVALIDARG);
+        CHECK_HR(IVideoWindow_put_Owner(vw, (OAHWND)0x1234), VFW_E_NOT_CONNECTED);
         OAHWND o = 5;
-        CHECK(IVideoWindow_get_Owner(vw, &o) == S_OK && !o);
+        CHECK_HR(IVideoWindow_get_Owner(vw, &o), VFW_E_NOT_CONNECTED);
         IBasicVideo *bv = NULL;
         CHECK(IBaseFilter_QueryInterface(vr, &IID_IBasicVideo, (void **)&bv) == S_OK);
         if (bv) { CHECK_HR(IBasicVideo_get_VideoWidth(bv, &v), VFW_E_NOT_CONNECTED); IBasicVideo_Release(bv); }

@@ -611,6 +611,7 @@ public:
     IPin_ *peer_ = nullptr;
     AM_MEDIA_TYPE mt_ = {};
     PinQualityControl qc_{ this };
+    IQualityControl_ *qc_sink_ = nullptr;   /* weak ref per DirectShow CBasePin::SetSink spec */
     BasePin(BaseFilter *f, PIN_DIRECTION d, const WCHAR *name, const WCHAR *id = nullptr);
     virtual ~BasePin();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
@@ -631,6 +632,7 @@ public:
     virtual HRESULT query_extra(const GUID &iid, void **out) { (void)iid; *out = nullptr; return E_NOINTERFACE; }
     virtual HRESULT on_connect(IPin_ *peer) { (void)peer; return S_OK; }   /* the connection is being completed */
     virtual void on_disconnect() {}
+    virtual HRESULT qc_notify(IBaseFilter_ *sender, Quality_ q);
     bool connected() const { return peer_ != nullptr; }
 };
 class OutputPin : public BasePin {
@@ -689,6 +691,8 @@ public:
     HRESULT query_extra(const GUID &iid, void **out) override;
     virtual bool uses_memory() { return true; }   /* exposes IMemInputPin */
     virtual HRESULT allocator_requirements(ALLOCATOR_PROPERTIES *props) { (void)props; return E_NOTIMPL; }
+    virtual HRESULT notify_allocator(IMemAllocator_ *alloc, BOOL readonly);
+    virtual HRESULT receive_can_block() { return S_OK; }
 };
 
 class BaseFilter : public IBaseFilter_ {
@@ -807,8 +811,8 @@ public:
 class PassThruPosition final : public IMediaPosition_ {
 public:
     tt::IUnknown *outer_;
-    PassThruSeeking *seeking_;
-    PassThruPosition(tt::IUnknown *outer, PassThruSeeking *s) : outer_(outer), seeking_(s) {}
+    IMediaSeeking_ *seeking_;
+    PassThruPosition(tt::IUnknown *outer, IMediaSeeking_ *s) : outer_(outer), seeking_(s) {}
     DS_DELEGATE_UNKNOWN(outer_)
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu /* DISP_E_BADINDEX */; return create_dispatch_typeinfo(IID_IMediaPosition, ti); }
@@ -867,9 +871,14 @@ public:
     bool flushing_ = false, eos_ = false, ready_ = false, complete_sent_ = false;
     bool rendering_ = false;     /* a Receive is between its wait and its render */
     REFERENCE_TIME last_end_ = 0;  /* stream time of the end of the last sample */
+    unsigned eos_gen_ = 0;
+    HANDLE eos_thread_ = nullptr;
     explicit Renderer(const GUID &clsid, const WCHAR *pin_name = DSW("In"), const WCHAR *pin_id = nullptr);
     ~Renderer();
+    void stop_eos_thread();
+    static void eos_thread_proc(void *arg);
     HRESULT query_extra(const GUID &iid, void **out) override;
+    void destroy() override;
     HRESULT on_stop() override;
     HRESULT on_pause() override;
     HRESULT on_run() override;
@@ -889,6 +898,7 @@ public:
     virtual void render(IMediaSample_ *s) { (void)s; }       /* at its time */
     virtual void show_preroll(IMediaSample_ *s) { (void)s; } /* the first sample while paused */
     virtual REFERENCE_TIME lead() { return 0; }              /* how long before its time a sample is rendered */
+    virtual REFERENCE_TIME eos_due_time() { return last_end_; }
     virtual void started() {}                                /* running */
     virtual void paused() {}                                 /* paused from running */
     virtual void stopped() {}                                /* after a render in progress ended */
@@ -900,6 +910,7 @@ public:
     virtual bool decommit_on_stop() const { return true; }
     virtual HRESULT stopped_receive_hr() const { return E_FAIL; }
     virtual HRESULT flushing_receive_hr() const { return S_FALSE; }
+    virtual HRESULT eos_receive_hr() const { return VFW_E_SAMPLE_REJECTED_EOS; }
     /* the clock time the stream time `t` is due (state running), or -1 */
     REFERENCE_TIME stream_now();
     void wait_render();

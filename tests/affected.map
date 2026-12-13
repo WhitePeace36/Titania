@@ -1464,3 +1464,9 @@ src/process.cpp           ^(process|threads|wave_906)\b
 src/process_thread.cpp    ^(process|threads|wave_906)\b
 src/process_suspend.cpp   ^(process|threads|wave_906)\b
 src/spawn.cpp             ^(process|wave_906)\b
+tests/wave_908.c          ^wave_908\b
+src/dshow.h               ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
+src/dshow_base.cpp        ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
+src/dshow_classes.cpp     ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
+src/dshow_render.cpp      ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
+src/quartz.cpp            ^(dshow|dshow_conf_600|wave_855|wave_908)\b

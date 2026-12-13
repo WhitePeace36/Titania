@@ -81,6 +81,15 @@ struct IFilterMapper2_q : tt::IUnknown {
     virtual HRESULT WINAPI RegisterFilter(const GUID &, const WCHAR *, void **, const GUID *, const WCHAR *, const void *) = 0;
     virtual HRESULT WINAPI EnumMatchingFilters(IEnumMoniker_q **, DWORD, BOOL, DWORD, BOOL, DWORD, const GUID *, const void *, const GUID *, BOOL, BOOL, DWORD, const GUID *, const void *, const GUID *) = 0;
 };
+struct IOverlayQ_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetPalette(DWORD *, void **) = 0;
+    virtual HRESULT WINAPI SetPalette(DWORD, void *) = 0;
+    virtual HRESULT WINAPI GetDefaultColorKey(void *) = 0;
+    virtual HRESULT WINAPI GetColorKey(void *) = 0;
+    virtual HRESULT WINAPI SetColorKey(void *) = 0;
+    virtual HRESULT WINAPI GetWindowHandle(HWND *pHwnd) = 0;
+};
+static const GUID IID_IOverlayQ_ = { 0x56a868a1, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
 
 namespace {
 
@@ -272,11 +281,16 @@ public:
     VideoWindow(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
     DS_GRAPH_DISPATCH(IID_IVideoWindow)
-#define F(name, decl, args) DS_FWD(IVideoWindow_, IID_IVideoWindow, E_NOINTERFACE, name, decl, args)
+    bool in_fs() const;
+#define F(name, decl, args) HRESULT WINAPI name decl override { if (in_fs()) return (HRESULT)0x8004023B; IVideoWindow_ *i = find_iface<IVideoWindow_>(g, IID_IVideoWindow); if (!i) return E_NOINTERFACE; HRESULT hr = i->name args; i->Release(); return hr; }
 #define P(name, T) F(put_##name, (T v), (v)) F(get_##name, (T *v), (v))
     P(Caption, BSTR) P(WindowStyle, LONG) P(WindowStyleEx, LONG) P(AutoShow, LONG) P(WindowState, LONG) P(BackgroundPalette, LONG)
-    P(Visible, LONG) P(Left, LONG) P(Width, LONG) P(Top, LONG) P(Height, LONG) P(Owner, OAHWND) P(MessageDrain, OAHWND)
-    F(get_BorderColor, (LONG *v), (v)) F(put_BorderColor, (LONG v), (v)) F(get_FullScreenMode, (LONG *v), (v)) F(put_FullScreenMode, (LONG v), (v))
+    P(Visible, LONG) P(Left, LONG) P(Width, LONG) P(Top, LONG) P(Height, LONG) P(Owner, OAHWND)
+    HRESULT WINAPI put_MessageDrain(OAHWND v) override;
+    F(get_MessageDrain, (OAHWND *v), (v))
+    F(get_BorderColor, (LONG *v), (v)) F(put_BorderColor, (LONG v), (v))
+    HRESULT WINAPI get_FullScreenMode(LONG *v) override;
+    HRESULT WINAPI put_FullScreenMode(LONG v) override;
     F(SetWindowForeground, (LONG f), (f)) F(NotifyOwnerMessage, (OAHWND h, LONG m, LONG_PTR w, LONG_PTR l), (h, m, w, l))
     F(SetWindowPosition, (LONG l, LONG t, LONG w, LONG h), (l, t, w, h)) F(GetWindowPosition, (LONG *l, LONG *t, LONG *w, LONG *h), (l, t, w, h))
     F(GetMinIdealImageSize, (LONG *w, LONG *h), (w, h)) F(GetMaxIdealImageSize, (LONG *w, LONG *h), (w, h))
@@ -434,6 +448,16 @@ public:
     std::vector<IBaseFilter_ *> pending_;   /* the renderers whose EC_COMPLETE is still due (not referenced) */
     LONG completion_ = 0;            /* the code that ended playback, 0 while it runs */
     bool complete_ = false;          /* every renderer has finished */
+    struct FullscreenState {
+        bool active = false;
+        bool delegated = false;
+        LONG style = 0, style_ex = 0, cursor_hidden = 0;
+        OAHWND owner = 0, drain = 0, last_drain = 0;
+        LONG sl = 0, st = 0, sw = 0, sh = 0;
+        LONG dl = 0, dt = 0, dw = 0, dh = 0;
+        LONG rl = 0, rt = 0, rw = 0, rh = 0;
+        HRESULT def_src = S_FALSE, def_dst = S_FALSE;
+    } fs_;
 
     Graph()
     {
@@ -448,12 +472,8 @@ public:
     ~Graph()
     {
         if (state_ != State_Stopped) stop_filters();
-        /* break connections first: filters may hold pins of each other */
-        for (auto &e : filters_) {
-            std::vector<IPin_ *> pins = filter_pins(e.f, -1);
-            for (auto *p : pins) p->Disconnect();
-            release_all(pins);
-        }
+        /* break connections on both sides first: external filters may hold refs on our pins */
+        for (auto &e : filters_) disconnect_all(e.f);
         for (auto &e : filters_) { e.f->JoinFilterGraph(nullptr, nullptr); if (e.box) e.box->unpin(); }
         if (mapper_unk_) mapper_unk_->Release();
         if (site_) site_->unpin();
@@ -639,10 +659,9 @@ public:
     {
         if (!out || !in) return E_POINTER;
         tt::ScopedLock l(lock_);
-        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-        PIN_DIRECTION d;
-        if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
-        if (in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+        PIN_DIRECTION d1 = PINDIR_OUTPUT, d2 = PINDIR_INPUT;
+        if (out->QueryDirection(&d1) < 0 || in->QueryDirection(&d2) < 0) return VFW_E_INVALID_DIRECTION;
+        if (d1 == d2) return VFW_E_INVALID_DIRECTION;
         IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
         if (!fo || !fi || !find(fo) || !find(fi)) return VFW_E_NOT_IN_GRAPH;
         if (fo == fi) return VFW_E_CANNOT_CONNECT;
@@ -656,7 +675,7 @@ public:
         HRESULT hr;
         {
             tt::ScopedLock l(lock_);
-            if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+            if (state_ != State_Stopped) return VFW_E_WRONG_STATE;
             if (pin->ConnectedTo(&peer) < 0 || !peer) return VFW_E_NOT_CONNECTED;
             PIN_DIRECTION d;
             pin->QueryDirection(&d);
@@ -989,6 +1008,70 @@ public:
         if (r.failed == r.failed_video) return VFW_S_VIDEO_NOT_RENDERED;
         return VFW_S_PARTIAL_RENDER;
     }
+    static bool pin_is_hidden(IPin_ *p)
+    {
+        PIN_INFO pi{};
+        if (p->QueryPinInfo(&pi) < 0) return false;
+        if (pi.pFilter) pi.pFilter->Release();
+        return pi.achName[0] == u'~';
+    }
+    void collect_upstream(IBaseFilter_ *f, std::vector<IBaseFilter_ *> &used)
+    {
+        if (!f) return;
+        for (auto *u : used) if (u == f) return;
+        used.push_back(f);
+        std::vector<IPin_ *> ins = filter_pins(f, PINDIR_INPUT);
+        for (auto *ip : ins) {
+            IPin_ *peer = nullptr;
+            if (ip->ConnectedTo(&peer) >= 0 && peer) {
+                collect_upstream(pin_filter(peer), used);
+                peer->Release();
+            }
+        }
+        release_all(ins);
+    }
+    bool connect_via_existing(IPin_ *out, IPin_ *in, IBaseFilter_ *fo, IBaseFilter_ *fi,
+                              std::vector<IBaseFilter_ *> &used, int depth, HRESULT *out_hr)
+    {
+        if (depth > 4) return false;
+        std::vector<IBaseFilter_ *> existing;
+        existing.reserve(filters_.size());
+        for (size_t idx = filters_.size(); idx-- > 0; ) existing.push_back(filters_[idx].f);
+        for (auto *mid : existing) {
+            if (!mid || mid == fo || mid == fi || !find(mid)) continue;
+            bool seen = false;
+            for (auto *u : used) if (u == mid) { seen = true; break; }
+            if (seen) continue;
+            std::vector<IPin_ *> ins = filter_pins(mid, PINDIR_INPUT);
+            for (auto *ip : ins) {
+                if (is_connected(ip)) continue;
+                if (out->Connect(ip, nullptr) < 0) continue;
+                used.push_back(mid);
+                std::vector<IPin_ *> outs = filter_pins(mid, PINDIR_OUTPUT);
+                bool linked = false;
+                for (auto *op : outs) {
+                    if (is_connected(op) || pin_is_hidden(op)) continue;
+                    if (op->Connect(in, nullptr) >= 0) {
+                        __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
+                        *out_hr = (outs.size() > 1) ? VFW_S_PARTIAL_RENDER : S_OK;
+                        linked = true;
+                        break;
+                    }
+                    if (connect_via_existing(op, in, mid, fi, used, depth + 1, out_hr)) {
+                        linked = true;
+                        break;
+                    }
+                }
+                release_all(outs);
+                used.pop_back();
+                if (linked) { release_all(ins); return true; }
+                out->Disconnect();
+                ip->Disconnect();
+            }
+            release_all(ins);
+        }
+        return false;
+    }
     HRESULT WINAPI Connect(IPin_ *out, IPin_ *in) override
     {
         if (!out || !in) return E_POINTER;
@@ -998,45 +1081,23 @@ public:
         {
             tt::ScopedLock l(lock_);
             do {
-                if (state_ != State_Stopped) { res = VFW_E_NOT_STOPPED; break; }
-                PIN_DIRECTION d;
-                if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT || in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) { res = VFW_E_INVALID_DIRECTION; break; }
+                PIN_DIRECTION d1 = PINDIR_OUTPUT, d2 = PINDIR_INPUT;
+                if (out->QueryDirection(&d1) < 0 || in->QueryDirection(&d2) < 0 || d1 == d2) { res = VFW_E_INVALID_DIRECTION; break; }
                 if (is_connected(out) || is_connected(in)) { res = VFW_E_ALREADY_CONNECTED; break; }
+                IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
+                if (fo && fi && fo == fi) {
+                    ULONG n = 0;
+                    if (in->QueryInternalConnections(nullptr, &n) != S_OK || n != 0) { res = VFW_E_CANNOT_CONNECT; break; }
+                }
                 HRESULT dhr = out->Connect(in, nullptr);
                 if (dhr >= 0) { __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE); res = dhr; break; }
                 if (dhr == VFW_E_NOT_CONNECTED || dhr == VFW_E_NO_AUDIO_HARDWARE) { res = dhr; break; }
                 HRESULT ehr = out->EnumMediaTypes(&em);
                 if (ehr < 0) { res = ehr; break; }
-                /* try intermediate filters already in the graph (LIFO enumeration order) before creating a splitter */
-                IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
-                std::vector<IBaseFilter_ *> existing;
-                existing.reserve(filters_.size());
-                for (size_t idx = filters_.size(); idx-- > 0; ) existing.push_back(filters_[idx].f);
-                bool linked = false;
-                for (auto *mid : existing) {
-                    if (linked) break;
-                    if (!mid || mid == fo || mid == fi || !find(mid)) continue;
-                    std::vector<IPin_ *> ins = filter_pins(mid, PINDIR_INPUT);
-                    for (auto *ip : ins) {
-                        if (is_connected(ip)) continue;
-                        if (out->Connect(ip, nullptr) < 0) continue;
-                        std::vector<IPin_ *> outs = filter_pins(mid, PINDIR_OUTPUT);
-                        for (auto *op : outs) {
-                            if (!is_connected(op) && op->Connect(in, nullptr) >= 0) {
-                                __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
-                                res = S_OK;
-                                linked = true;
-                                break;
-                            }
-                        }
-                        release_all(outs);
-                        if (linked) break;
-                        out->Disconnect();
-                        ip->Disconnect();
-                    }
-                    release_all(ins);
-                }
-                if (linked) break;
+                /* try intermediate filters already in the graph (LIFO, multi-hop, cycle-free) before creating a splitter */
+                std::vector<IBaseFilter_ *> used;
+                collect_upstream(fo, used);
+                if (connect_via_existing(out, in, fo, fi, used, 0, &res)) break;
                 /* through Titania's real splitter/decoder first, then FilterMapper2 for custom types */
                 if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) >= 0) {
                     if (connect_to_filter(out, f, nullptr) >= 0) {
@@ -1223,7 +1284,7 @@ public:
         if (state_ == State_Paused) return S_OK;
         if (state_ == State_Stopped) {
             if (!clock_ && !clock_chosen_) SetDefaultSyncSource();
-            if (resume_pos_ >= 0) { seek_all(resume_pos_); seg_start_ = resume_pos_; resume_pos_ = -1; }
+            if (resume_pos_ >= 0) { seg_start_ = resume_pos_; resume_pos_ = -1; }
             pause_stream_ = 0;
             reset_completion();
         } else {
@@ -1292,6 +1353,16 @@ public:
             if (hr == VFW_S_STATE_INTERMEDIATE) ret = hr;
             else if (hr == (HRESULT)0x00040268 /* VFW_S_CANT_CUE */ && ret == S_OK) ret = hr;
             else if (hr < 0) return hr;
+            else if (fs != state_) {
+                if (state_ == State_Paused) return E_FAIL;
+                if (state_ == State_Running) {
+                    if (fs == State_Stopped) return E_FAIL;
+                    if (fs == State_Paused) ret = VFW_S_STATE_INTERMEDIATE;
+                } else if (state_ == State_Stopped) {
+                    if (fs == State_Running) return E_FAIL;
+                    if (fs == State_Paused) ret = VFW_S_STATE_INTERMEDIATE;
+                }
+            }
         }
         return ret;
     }
@@ -1833,6 +1904,185 @@ HRESULT Position::CanSeekBackward(LONG *v)
     return S_OK;
 }
 
+bool VideoWindow::in_fs() const
+{
+    tt::ScopedLock l(g->lock_);
+    return g->fs_.active;
+}
+HRESULT VideoWindow::put_MessageDrain(OAHWND v)
+{
+    if (in_fs()) return (HRESULT)0x8004023B;
+    IVideoWindow_ *i = find_iface<IVideoWindow_>(g, IID_IVideoWindow);
+    if (!i) return E_NOINTERFACE;
+    HRESULT hr = i->put_MessageDrain(v);
+    i->Release();
+    if (hr >= 0) { tt::ScopedLock l(g->lock_); g->fs_.last_drain = v; }
+    return hr;
+}
+HRESULT VideoWindow::get_FullScreenMode(LONG *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    IVideoWindow_ *vw = find_iface<IVideoWindow_>(g, IID_IVideoWindow);
+    if (!vw) return E_NOINTERFACE;
+    vw->Release();
+    tt::ScopedLock l(g->lock_);
+    *v = g->fs_.active ? -1 : 0;
+    return S_OK;
+}
+HRESULT VideoWindow::put_FullScreenMode(LONG v)
+{
+    if (v != 0 && v != -1) return E_INVALIDARG;
+    IVideoWindow_ *vw = find_iface<IVideoWindow_>(g, IID_IVideoWindow);
+    if (!vw) return E_NOINTERFACE;
+    bool want = (v != 0);
+    bool already = false;
+    {
+        tt::ScopedLock l(g->lock_);
+        already = (g->fs_.active == want);
+    }
+    if (already) { vw->Release(); return S_FALSE; }
+    IBasicVideo_ *bv = nullptr;
+    vw->QueryInterface(IID_IBasicVideo, (void **)&bv);
+    IOverlayQ_ *ov = nullptr;
+    vw->QueryInterface(IID_IOverlayQ_, (void **)&ov);
+    if (!ov) {
+        IBaseFilter_ *rf = nullptr;
+        if (vw->QueryInterface(IID_IBaseFilter, (void **)&rf) >= 0 && rf) {
+            std::vector<IPin_ *> ins = filter_pins(rf, PINDIR_INPUT);
+            for (auto *ip : ins) {
+                if (ip->QueryInterface(IID_IOverlayQ_, (void **)&ov) >= 0 && ov) break;
+            }
+            release_all(ins);
+            rf->Release();
+        }
+    }
+    auto get_monitor_rect = [](HWND hwnd, LONG &mx, LONG &my, LONG &mw, LONG &mh) {
+        typedef HANDLE (WINAPI *mfw_t)(HWND, DWORD);
+        struct MIW { DWORD cbSize; RECT rcMonitor; RECT rcWork; DWORD dwFlags; };
+        typedef BOOL (WINAPI *gmi_t)(HANDLE, MIW *);
+        auto fn_mfw = (mfw_t)tt_builtin_lookup("user32", "MonitorFromWindow");
+        auto fn_gmi = (gmi_t)tt_builtin_lookup("user32", "GetMonitorInfoW");
+        MIW mi{};
+        mi.cbSize = sizeof(mi);
+        if (fn_mfw && fn_gmi && fn_gmi(fn_mfw(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */), &mi)) {
+            mx = mi.rcMonitor.left; my = mi.rcMonitor.top;
+            mw = mi.rcMonitor.right - mi.rcMonitor.left; mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            return;
+        }
+        mx = 0; my = 0;
+        mw = w32.GetSystemMetrics ? w32.GetSystemMetrics(0) : 1024;
+        mh = w32.GetSystemMetrics ? w32.GetSystemMetrics(1) : 768;
+    };
+    HRESULT out_hr = S_OK;
+    if (want) {
+        LONG tmp = 0;
+        if (vw->get_FullScreenMode(&tmp) == S_OK) {
+            out_hr = vw->put_FullScreenMode(-1);
+            if (out_hr >= 0) {
+                tt::ScopedLock l(g->lock_);
+                g->fs_.active = true;
+                g->fs_.delegated = true;
+            }
+            if (ov) ov->Release();
+            if (bv) bv->Release();
+            vw->Release();
+            return out_hr;
+        }
+        Graph::FullscreenState fs{};
+        LONG as = 0;
+        out_hr = vw->get_AutoShow(&as);
+        if (out_hr < 0) {
+            if (ov) ov->Release();
+            if (bv) bv->Release();
+            vw->Release();
+            return out_hr;
+        }
+        vw->put_AutoShow(0);
+        LONG vid_w = 0, vid_h = 0;
+        if (bv) bv->GetVideoSize(&vid_w, &vid_h);
+        HWND hwnd = nullptr;
+        if (ov) ov->GetWindowHandle(&hwnd);
+        LONG max_w = 0, max_h = 0;
+        vw->GetMaxIdealImageSize(&max_w, &max_h);
+        vw->put_AutoShow(-1);
+        vw->put_Visible(0);
+        vw->IsCursorHidden(&fs.cursor_hidden);
+        vw->HideCursor(-1);
+        LONG mx = 0, my = 0, mw = 1024, mh = 768;
+        get_monitor_rect(hwnd, mx, my, mw, mh);
+        if (bv) {
+            bv->GetSourcePosition(&fs.sl, &fs.st, &fs.sw, &fs.sh);
+            bv->GetDestinationPosition(&fs.dl, &fs.dt, &fs.dw, &fs.dh);
+            fs.def_src = bv->IsUsingDefaultSource();
+            fs.def_dst = bv->IsUsingDefaultDestination();
+            bv->SetDefaultSourcePosition();
+            LONG dw = mw, dh = mh;
+            if (vid_w > 0 && vid_h > 0) {
+                if ((int64_t)vid_w * mh > (int64_t)mw * vid_h) {
+                    dw = mw;
+                    dh = (LONG)((int64_t)mw * vid_h / vid_w);
+                } else {
+                    dh = mh;
+                    dw = (LONG)((int64_t)mh * vid_w / vid_h);
+                }
+            }
+            bv->SetDestinationPosition((mw - dw) / 2, (mh - dh) / 2, dw, dh);
+        }
+        vw->GetRestorePosition(&fs.rl, &fs.rt, &fs.rw, &fs.rh);
+        out_hr = vw->get_WindowStyle(&fs.style);
+        if (out_hr < 0) {
+            if (ov) ov->Release();
+            if (bv) bv->Release();
+            vw->Release();
+            return out_hr;
+        }
+        vw->put_WindowStyle((LONG)0x80000000u /* WS_POPUP */);
+        vw->get_Owner(&fs.owner);
+        vw->put_Owner(0);
+        if (ov) ov->GetWindowHandle(&hwnd);
+        get_monitor_rect(hwnd, mx, my, mw, mh);
+        vw->SetWindowPosition(mx, my, mw, mh);
+        OAHWND saved_last_drain = 0;
+        { tt::ScopedLock l(g->lock_); saved_last_drain = g->fs_.last_drain; }
+        vw->get_MessageDrain(&fs.drain);
+        vw->put_MessageDrain(saved_last_drain ? saved_last_drain : (fs.drain ? fs.drain : fs.owner));
+        vw->put_Visible(-1);
+        vw->SetWindowForeground(-1);
+        vw->get_WindowStyleEx(&fs.style_ex);
+        vw->put_WindowStyleEx(0x00000008 /* WS_EX_TOPMOST */);
+        fs.last_drain = saved_last_drain;
+        fs.active = true;
+        fs.delegated = false;
+        { tt::ScopedLock l(g->lock_); g->fs_ = fs; }
+    } else {
+        Graph::FullscreenState fs{};
+        { tt::ScopedLock l(g->lock_); fs = g->fs_; g->fs_.active = false; g->fs_.delegated = false; }
+        if (fs.delegated) {
+            out_hr = vw->put_FullScreenMode(0);
+        } else {
+            vw->SetWindowPosition(0, 0, 0, 0);
+            vw->put_WindowStyleEx(fs.style_ex);
+            vw->put_Visible(0);
+            vw->put_WindowStyle(fs.style);
+            vw->put_MessageDrain(fs.drain);
+            vw->HideCursor(fs.cursor_hidden);
+            if (bv) {
+                bv->SetSourcePosition(fs.sl, fs.st, fs.sw, fs.sh);
+                bv->SetDestinationPosition(fs.dl, fs.dt, fs.dw, fs.dh);
+                if (fs.def_src == S_OK) bv->SetDefaultSourcePosition();
+                if (fs.def_dst == S_OK) bv->SetDefaultDestinationPosition();
+            }
+            vw->put_Owner(fs.owner);
+            vw->SetWindowPosition(fs.rl, fs.rt, fs.rw, fs.rh);
+            vw->put_WindowState(1 /* SW_NORMAL */);
+        }
+    }
+    if (ov) ov->Release();
+    if (bv) bv->Release();
+    vw->Release();
+    return out_hr;
+}
+
 } // namespace
 
 HRESULT GraphObjectWithSite::SetSite(tt::IUnknown *pUnkSite)
@@ -1938,19 +2188,21 @@ static const char *error_text(HRESULT hr)
 }
 static WINAPI DWORD tt_AMGetErrorTextA(HRESULT hr, char *buf, DWORD max)
 {
+    if (!buf || !max) return 0;
     const char *t = error_text(hr);
-    if (!t || !buf) return 0;
+    if (!t) return 0;
     DWORD n = (DWORD)strlen(t);
-    if (max <= n) return 0;
+    if (max <= n || !tt_mem_writable(buf, n + 1)) return 0;
     memcpy(buf, t, n + 1);
     return n;
 }
 static WINAPI DWORD tt_AMGetErrorTextW(HRESULT hr, WCHAR *buf, DWORD max)
 {
+    if (!buf || !max) return 0;
     const char *t = error_text(hr);
-    if (!t || !buf) return 0;
+    if (!t) return 0;
     DWORD n = (DWORD)strlen(t);
-    if (max <= n) return 0;
+    if (max <= n || !tt_mem_writable(buf, (size_t)(n + 1) * sizeof(WCHAR))) return 0;
     for (DWORD i = 0; i <= n; i++) buf[i] = (WCHAR)(unsigned char)t[i];
     return n;
 }
@@ -1971,8 +2223,10 @@ static WINAPI LONG tt_DBToAmpFactor(LONG db)
 static WINAPI HRESULT tt_quartz_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_quartz_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    if (!clsid || !tt_mem_readable(clsid, sizeof(GUID)) || !iid || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_POINTER;
     HRESULT hr = tt_dll_get_class_object(clsid, iid, out);
     if (hr == (HRESULT)0x80040154) hr = (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
     return hr;

@@ -276,7 +276,7 @@ static void test_pin_ids(void)
     check_transform_pins("CMpegAudioCodec",   &T_CLSID_CMpegAudioCodec,   L"XForm In", L"XForm Out");
     check_transform_pins("CMpegVideoCodec",   &T_CLSID_CMpegVideoCodec,   L"Input",    L"Output");
     check_transform_pins("MPEGLayer3Decoder", &T_CLSID_MPEGLayer3Decoder, L"XForm In", L"XForm Out");
-    check_transform_pins("Colour",            &T_CLSID_Colour,            L"XForm In", L"XForm Out");
+    check_transform_pins("Colour",            &T_CLSID_Colour,            L"Input",    L"XForm Out");
     check_transform_pins("AVICo",             &T_CLSID_AVICo,             L"Input",    L"Output");
     check_transform_pins("SampleGrabber",     &T_CLSID_SampleGrabber,     L"Input",    L"Output");
     check_transform_pins("VideoRenderer",     &CLSID_VideoRenderer,       L"Input",    NULL);
