@@ -933,7 +933,7 @@ struct ErrLogRec {
 };
 
 struct NetExtState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     bool msg_init = false;
     std::vector<DfsEntryRec> dfs_entries;
     std::map<std::u16string, std::map<std::u16string, std::u16string>> config;
@@ -1120,7 +1120,7 @@ static WINAPI DWORD tt_NetDfsAdd(LPWSTR dfs_entry_path, LPWSTR server_name, LPWS
     if (path.empty() || srv.empty() || shr.empty()) return ERROR_INVALID_PARAMETER;
 
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     DfsEntryRec *existing = es.find_dfs_locked(path);
     if (existing) {
         if (flags & 1u /* DFS_ADD_VOLUME */) return ERROR_FILE_EXISTS;
@@ -1155,7 +1155,7 @@ static WINAPI DWORD tt_NetDfsEnum(LPWSTR dfs_name, DWORD level, DWORD prefmaxlen
     std::vector<DfsEntryRec> snap;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         for (const auto &e : es.dfs_entries) {
             if (root.empty() ||
                 (e.entry_path.size() >= root.size() &&
@@ -1194,7 +1194,7 @@ static WINAPI DWORD tt_NetDfsGetInfo(LPWSTR dfs_entry_path, LPWSTR server_name, 
     DfsEntryRec copy;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         DfsEntryRec *e = es.find_dfs_locked(path);
         if (!e) return ERR_NOT_FOUND_;
         copy = *e;
@@ -1224,7 +1224,7 @@ static WINAPI DWORD tt_NetDfsSetInfo(LPWSTR dfs_entry_path, LPWSTR server_name, 
         return ERROR_NOACCESS;
 
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     DfsEntryRec *e = es.find_dfs_locked(path);
     if (!e) return ERR_NOT_FOUND_;
     if (level == 100) {
@@ -1263,7 +1263,7 @@ static WINAPI DWORD tt_NetDfsRemove(LPWSTR dfs_entry_path, LPWSTR server_name, L
         return ERROR_NOACCESS;
 
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     for (auto it = es.dfs_entries.begin(); it != es.dfs_entries.end(); ++it) {
         if (!ieq_u16(it->entry_path, path)) continue;
         if (!srv.empty() || !shr.empty()) {
@@ -1294,7 +1294,7 @@ static WINAPI DWORD tt_NetDfsRename(LPWSTR path, LPWSTR new_path)
         return ERROR_NOACCESS;
     if (oldp.empty() || newp.empty()) return ERROR_INVALID_PARAMETER;
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     DfsEntryRec *e = es.find_dfs_locked(oldp);
     if (!e) return ERR_NOT_FOUND_;
     if (!ieq_u16(oldp, newp) && es.find_dfs_locked(newp)) return ERROR_ALREADY_EXISTS;
@@ -1310,7 +1310,7 @@ static WINAPI DWORD tt_NetDfsMove(LPWSTR dfs_entry_path, LPWSTR dfs_new_entry_pa
         return ERROR_NOACCESS;
     if (oldp.empty() || newp.empty()) return ERROR_INVALID_PARAMETER;
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     DfsEntryRec *e = es.find_dfs_locked(oldp);
     if (!e) return ERR_NOT_FOUND_;
     if (!ieq_u16(oldp, newp)) {
@@ -1369,7 +1369,7 @@ static WINAPI DWORD tt_NetConfigSet(LPCWSTR server, LPCWSTR reserved1, LPCWSTR c
     if (comp.empty() || key.empty()) return ERROR_INVALID_PARAMETER;
 
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     es.config[upper_u16(comp)][upper_u16(key)] = std::move(val);
     return NERR_Success_;
 }
@@ -1387,7 +1387,7 @@ static WINAPI DWORD tt_NetConfigGet(LPCWSTR server, LPCWSTR component, LPCWSTR p
     std::u16string val;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         auto cit = es.config.find(upper_u16(comp));
         if (cit == es.config.end()) return NERR_CfgCompNotFound_;
         auto pit = cit->second.find(upper_u16(param));
@@ -1420,7 +1420,7 @@ static WINAPI DWORD tt_NetConfigGetAll(LPCWSTR server, LPCWSTR component, LPBYTE
     std::u16string multi;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         auto cit = es.config.find(upper_u16(comp));
         if (cit == es.config.end()) return NERR_CfgCompNotFound_;
         for (const auto &kv : cit->second) {
@@ -1513,7 +1513,7 @@ static WINAPI DWORD tt_NetAuditWrite(DWORD type, LPBYTE buf, DWORD numbytes, LPC
     if (numbytes > 0) rec.data.assign(buf, buf + std::min<DWORD>(numbytes, 65536u));
 
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     if (es.audits.size() >= 1024) es.audits.erase(es.audits.begin());
     es.audits.push_back(std::move(rec));
     return NERR_Success_;
@@ -1542,7 +1542,7 @@ static WINAPI DWORD tt_NetAuditRead(LPCWSTR server, LPCWSTR service, HLOG_ *audi
     std::vector<AuditRec> snap;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         snap = es.audits;
     }
     if (snap.empty()) return NERR_Success_;
@@ -1602,7 +1602,7 @@ static WINAPI DWORD tt_NetAuditClear(LPCWSTR server, LPCWSTR backupfile, LPCWSTR
     if (!read_guest_wstr(backupfile, bf, 1024) || !read_guest_wstr(service, svc, 256))
         return ERROR_NOACCESS;
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     es.audits.clear();
     return NERR_Success_;
 }
@@ -1634,7 +1634,7 @@ static WINAPI DWORD tt_NetErrorLogWrite(LPBYTE reserved1, DWORD code, LPCWSTR co
     }
 
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     if (es.errlogs.size() >= 1024) es.errlogs.erase(es.errlogs.begin());
     es.errlogs.push_back(std::move(rec));
     return NERR_Success_;
@@ -1661,7 +1661,7 @@ static WINAPI DWORD tt_NetErrorLogRead(LPCWSTR server, LPWSTR reserved1, HLOG_ *
     std::vector<ErrLogRec> snap;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         snap = es.errlogs;
     }
     if (snap.empty()) return NERR_Success_;
@@ -1714,7 +1714,7 @@ static WINAPI DWORD tt_NetErrorLogClear(LPCWSTR server, LPCWSTR backupfile, LPBY
     std::u16string bf;
     if (!read_guest_wstr(backupfile, bf, 1024)) return ERROR_NOACCESS;
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     es.errlogs.clear();
     return NERR_Success_;
 }
@@ -1734,7 +1734,7 @@ static WINAPI DWORD tt_NetMessageNameAdd(LPCWSTR servername, LPCWSTR msgname)
     if (nm.empty() || nm.size() > 15) return ERROR_INVALID_NAME;
 
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     es.ensure_msg_init_locked();
     for (const auto &m : es.msg_names)
         if (ieq_u16(m, nm)) return NERR_DuplicateName_;
@@ -1752,7 +1752,7 @@ static WINAPI DWORD tt_NetMessageNameDel(LPCWSTR servername, LPCWSTR msgname)
     if (nm.empty()) return NERR_NameNotFound_;
 
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     es.ensure_msg_init_locked();
     for (auto it = es.msg_names.begin(); it != es.msg_names.end(); ++it) {
         if (ieq_u16(*it, nm)) {
@@ -1782,7 +1782,7 @@ static WINAPI DWORD tt_NetMessageNameEnum(LPCWSTR servername, DWORD level, LPBYT
     std::vector<std::u16string> snap;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         es.ensure_msg_init_locked();
         if (start < es.msg_names.size())
             snap.assign(es.msg_names.begin() + start, es.msg_names.end());
@@ -1838,7 +1838,7 @@ static WINAPI DWORD tt_NetMessageNameGetInfo(LPCWSTR servername, LPCWSTR msgname
     if (!read_guest_wstr(msgname, nm, 256)) return ERROR_NOACCESS;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         es.ensure_msg_init_locked();
         bool ok = false;
         for (const auto &m : es.msg_names) if (ieq_u16(m, nm)) { found = m; ok = true; break; }
@@ -1879,7 +1879,7 @@ static WINAPI DWORD tt_NetMessageBufferSend(LPCWSTR servername, LPCWSTR msgname,
         return ERROR_NOACCESS;
     if (to.empty()) return ERROR_INVALID_PARAMETER;
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     es.ensure_msg_init_locked();
     for (const auto &m : es.msg_names)
         if (ieq_u16(m, to)) return NERR_Success_;
@@ -2833,7 +2833,7 @@ static WINAPI DWORD tt_NetpOpenConfigData(LPVOID *config_handle, LPCWSTR unc_ser
     if (!read_guest_wstr(section_name, sec, 256)) return ERROR_NOACCESS;
     if (sec.empty()) return ERROR_INVALID_PARAMETER;
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     uintptr_t h = (uintptr_t)(0x4E430000u + es.next_cfg_handle++);
     es.cfg_handles[h] = upper_u16(sec);
     *config_handle = (LPVOID)h;
@@ -2844,7 +2844,7 @@ static WINAPI DWORD tt_NetpCloseConfigData(LPVOID config_handle)
 {
     if (!config_handle) return ERROR_INVALID_HANDLE;
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     if (!es.cfg_handles.erase((uintptr_t)config_handle)) return ERROR_INVALID_HANDLE;
     return NERR_Success_;
 }
@@ -2859,7 +2859,7 @@ static WINAPI DWORD tt_NetpGetConfigValue(LPVOID config_handle, LPCWSTR keyword,
     std::u16string val;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         auto hit = es.cfg_handles.find((uintptr_t)config_handle);
         if (hit == es.cfg_handles.end()) return ERROR_INVALID_HANDLE;
         auto cit = es.config.find(hit->second);
@@ -2915,7 +2915,7 @@ static WINAPI DWORD tt_NetpGetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
     std::u16string val;
     {
         auto &es = ext_state();
-        std::lock_guard<std::mutex> lk(es.mu);
+        tt::ScopedLock lk(es.mu);
         auto hit = es.cfg_handles.find((uintptr_t)config_handle);
         if (hit == es.cfg_handles.end()) return ERROR_INVALID_HANDLE;
         auto cit = es.config.find(hit->second);
@@ -2948,7 +2948,7 @@ static WINAPI DWORD tt_NetpSetConfigDword(LPVOID config_handle, LPCWSTR keyword,
     std::u16string kw;
     if (!read_guest_wstr(keyword, kw, 256)) return ERROR_NOACCESS;
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     auto hit = es.cfg_handles.find((uintptr_t)config_handle);
     if (hit == es.cfg_handles.end()) return ERROR_INVALID_HANDLE;
     es.config[hit->second][upper_u16(kw)] = u8_to_u16(std::to_string(value));
@@ -2980,7 +2980,7 @@ static WINAPI DWORD tt_NetpSetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
         val.push_back(0);
     }
     auto &es = ext_state();
-    std::lock_guard<std::mutex> lk(es.mu);
+    tt::ScopedLock lk(es.mu);
     auto hit = es.cfg_handles.find((uintptr_t)config_handle);
     if (hit == es.cfg_handles.end()) return ERROR_INVALID_HANDLE;
     es.config[hit->second][upper_u16(kw)] = std::move(val);

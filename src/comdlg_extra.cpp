@@ -215,10 +215,10 @@ void end_dlg(HWND d, INT_PTR r)
     if (EndDialog_) EndDialog_(d, r);
 }
 /* Private HWND -> dialog-state map so guest hooks may freely use DWLP_USER (C4). */
-std::mutex &dlg_state_mu()
+pthread_mutex_t &dlg_state_mu()
 {
-    static std::mutex *m = new std::mutex();
-    return *m;
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    return m;
 }
 std::unordered_map<HWND, void *> &dlg_state_map()
 {
@@ -227,21 +227,21 @@ std::unordered_map<HWND, void *> &dlg_state_map()
 }
 void *get_dlg_state(HWND d)
 {
-    std::lock_guard<std::mutex> g(dlg_state_mu());
+    tt::ScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
     auto it = mp.find(d);
     return it == mp.end() ? nullptr : it->second;
 }
 void set_dlg_state(HWND d, void *p)
 {
-    std::lock_guard<std::mutex> g(dlg_state_mu());
+    tt::ScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
     if (p) mp[d] = p;
     else mp.erase(d);
 }
 void *take_dlg_state(HWND d)
 {
-    std::lock_guard<std::mutex> g(dlg_state_mu());
+    tt::ScopedLock g(dlg_state_mu());
     auto &mp = dlg_state_map();
     auto it = mp.find(d);
     if (it == mp.end()) return nullptr;

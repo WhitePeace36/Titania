@@ -654,7 +654,7 @@ struct AcmDrvStream {
 #endif
 };
 
-static std::mutex g_acm_drv_mtx;
+static pthread_mutex_t g_acm_drv_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::map<DWORD_PTR, AcmDrvStream *> g_acm_streams;
 static std::atomic<uint32_t> g_acm_next_id{ 0x1000 };
 
@@ -962,7 +962,7 @@ static MMRESULT_ acm_stream_open(AcmCodecKind k, LPARAM lp1)
 
     DWORD_PTR id = (DWORD_PTR)g_acm_next_id.fetch_add(1, std::memory_order_relaxed);
     {
-        std::lock_guard<std::mutex> l(g_acm_drv_mtx);
+        tt::ScopedLock l(g_acm_drv_mtx);
         g_acm_streams[id] = st;
     }
     si.dwDriver = id;
@@ -978,7 +978,7 @@ static MMRESULT_ acm_stream_close(LPARAM lp1)
     memcpy(&si, psi, sizeof(si));
     AcmDrvStream *st = nullptr;
     {
-        std::lock_guard<std::mutex> l(g_acm_drv_mtx);
+        tt::ScopedLock l(g_acm_drv_mtx);
         auto it = g_acm_streams.find(si.dwDriver);
         if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
         st = it->second;
@@ -994,7 +994,7 @@ static MMRESULT_ acm_stream_reset(LPARAM lp1)
     if (!psi || !tt_mem_readable(psi, sizeof(ACMDRVSTREAMINSTANCE_))) return MMSYSERR_INVALPARAM_;
     ACMDRVSTREAMINSTANCE_ si = {};
     memcpy(&si, psi, sizeof(si));
-    std::lock_guard<std::mutex> l(g_acm_drv_mtx);
+    tt::ScopedLock l(g_acm_drv_mtx);
     auto it = g_acm_streams.find(si.dwDriver);
     if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
     AcmDrvStream *st = it->second;
@@ -1020,7 +1020,7 @@ static MMRESULT_ acm_stream_size(LPARAM lp1, LPARAM lp2)
     if (si.cbStruct < sizeof(si) || ss.cbStruct < sizeof(ss)) return MMSYSERR_INVALPARAM_;
     ExtFormat s, d;
     {
-        std::lock_guard<std::mutex> l(g_acm_drv_mtx);
+        tt::ScopedLock l(g_acm_drv_mtx);
         auto it = g_acm_streams.find(si.dwDriver);
         if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
         s = it->second->src;
@@ -1078,7 +1078,7 @@ static MMRESULT_ acm_stream_convert(LPARAM lp1, LPARAM lp2)
     if (hdr.cbDstLength > 0 && (!hdr.pbDst || !tt_mem_writable(hdr.pbDst, hdr.cbDstLength)))
         return MMSYSERR_INVALPARAM_;
 
-    std::lock_guard<std::mutex> l(g_acm_drv_mtx);
+    tt::ScopedLock l(g_acm_drv_mtx);
     auto it = g_acm_streams.find(si.dwDriver);
     if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
     AcmDrvStream *st = it->second;
@@ -1297,13 +1297,13 @@ struct MidimapStream {
     DWORD     cb_flags;
 };
 
-static std::mutex g_midimap_mtx;
+static pthread_mutex_t g_midimap_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::map<DWORD_PTR, MidimapStream> g_midimap_handles;
 static std::atomic<uint32_t> g_midimap_next_id{ 0x2000 };
 
 static HANDLE midimap_lookup(DWORD_PTR id)
 {
-    std::lock_guard<std::mutex> l(g_midimap_mtx);
+    tt::ScopedLock l(g_midimap_mtx);
     auto it = g_midimap_handles.find(id);
     return it == g_midimap_handles.end() ? nullptr : it->second.hmo;
 }
@@ -1316,7 +1316,7 @@ static void WINAPI tt_midimap_modmCallback(HANDLE hmo, UINT wMsg, DWORD_PTR dwIn
     MidimapStream st = {};
     bool found = false;
     {
-        std::lock_guard<std::mutex> l(g_midimap_mtx);
+        tt::ScopedLock l(g_midimap_mtx);
         auto it = g_midimap_handles.find(dwInstance);
         if (it != g_midimap_handles.end() && (!hmo || it->second.hmo == hmo)) {
             st = it->second;
@@ -1393,7 +1393,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         if (r != MMSYSERR_NOERROR_) return r;
         DWORD_PTR id = (DWORD_PTR)g_midimap_next_id.fetch_add(1, std::memory_order_relaxed);
         {
-            std::lock_guard<std::mutex> l(g_midimap_mtx);
+            tt::ScopedLock l(g_midimap_mtx);
             g_midimap_handles[id] = MidimapStream{ hmo, desc.hMidi, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2 };
         }
         memcpy((void *)dwUser, &id, sizeof(id));
@@ -1402,7 +1402,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
     case MODM_CLOSE_: {
         HANDLE hmo = nullptr;
         {
-            std::lock_guard<std::mutex> l(g_midimap_mtx);
+            tt::ScopedLock l(g_midimap_mtx);
             auto it = g_midimap_handles.find(dwUser);
             if (it == g_midimap_handles.end()) return MMSYSERR_INVALHANDLE_;
             hmo = it->second.hmo;
@@ -1523,14 +1523,14 @@ struct WAVEINCAPSW_ {
 };
 #pragma pack(pop)
 
-static std::mutex g_wavemap_mtx;
+static pthread_mutex_t g_wavemap_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::map<DWORD_PTR, HANDLE> g_wavemap_out;
 static std::map<DWORD_PTR, HANDLE> g_wavemap_in;
 static std::atomic<uint32_t> g_wavemap_next_id{ 0x3000 };
 
 static HANDLE wavemap_lookup(std::map<DWORD_PTR, HANDLE> &tbl, DWORD_PTR id)
 {
-    std::lock_guard<std::mutex> l(g_wavemap_mtx);
+    tt::ScopedLock l(g_wavemap_mtx);
     auto it = tbl.find(id);
     return it == tbl.end() ? nullptr : it->second;
 }
@@ -1592,7 +1592,7 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         if (r != MMSYSERR_NOERROR_ || query) return r;
         DWORD_PTR id = (DWORD_PTR)g_wavemap_next_id.fetch_add(1, std::memory_order_relaxed);
         {
-            std::lock_guard<std::mutex> l(g_wavemap_mtx);
+            tt::ScopedLock l(g_wavemap_mtx);
             g_wavemap_out[id] = hwo;
         }
         memcpy((void *)dwUser, &id, sizeof(id));
@@ -1601,7 +1601,7 @@ static DWORD WINAPI tt_wavemap_wodMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
     case WODM_CLOSE_: {
         HANDLE hwo = nullptr;
         {
-            std::lock_guard<std::mutex> l(g_wavemap_mtx);
+            tt::ScopedLock l(g_wavemap_mtx);
             auto it = g_wavemap_out.find(dwUser);
             if (it == g_wavemap_out.end()) return MMSYSERR_INVALHANDLE_;
             hwo = it->second;
@@ -1719,7 +1719,7 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         if (r != MMSYSERR_NOERROR_ || query) return r;
         DWORD_PTR id = (DWORD_PTR)g_wavemap_next_id.fetch_add(1, std::memory_order_relaxed);
         {
-            std::lock_guard<std::mutex> l(g_wavemap_mtx);
+            tt::ScopedLock l(g_wavemap_mtx);
             g_wavemap_in[id] = hwi;
         }
         memcpy((void *)dwUser, &id, sizeof(id));
@@ -1728,7 +1728,7 @@ static DWORD WINAPI tt_wavemap_widMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
     case WIDM_CLOSE_: {
         HANDLE hwi = nullptr;
         {
-            std::lock_guard<std::mutex> l(g_wavemap_mtx);
+            tt::ScopedLock l(g_wavemap_mtx);
             auto it = g_wavemap_in.find(dwUser);
             if (it == g_wavemap_in.end()) return MMSYSERR_INVALHANDLE_;
             hwi = it->second;
@@ -1883,7 +1883,7 @@ struct MciAudioInst {
     DWORD        position = 0;
 };
 
-static std::mutex g_mci_audio_mtx;
+static pthread_mutex_t g_mci_audio_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::map<DWORD_PTR, MciAudioInst> g_mci_audio_insts;
 static std::atomic<uint32_t> g_mci_audio_next_id{ 0x4000 };
 
@@ -1920,20 +1920,20 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         inst.kind = kind;
         inst.dev_id = dev_id;
         {
-            std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+            tt::ScopedLock l(g_mci_audio_mtx);
             g_mci_audio_insts[id] = inst;
         }
         return (LRESULT)id;
     }
     case DRV_CLOSE_: {
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         g_mci_audio_insts.erase(dwDriverId);
         return 1;
     }
     case MCI_OPEN_DRIVER_:
         return 0;
     case MCI_CLOSE_DRIVER_: {
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it != g_mci_audio_insts.end()) it->second.mode = MCI_MODE_STOP_;
         return 0;
@@ -1984,7 +1984,7 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         if (!((DWORD)lParam1 & MCI_STATUS_ITEM_)) return MCIERR_MISSING_PARAMETER_;
         MCI_STATUS_PARMS_ p = {};
         memcpy(&p, (const void *)lParam2, sizeof(p));
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         switch (p.dwItem) {
@@ -2002,35 +2002,35 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         return 0;
     }
     case MCI_PLAY_: {
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         it->second.mode = MCI_MODE_PLAY_;
         return 0;
     }
     case MCI_STOP_: {
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         it->second.mode = MCI_MODE_STOP_;
         return 0;
     }
     case MCI_PAUSE_: {
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (it->second.mode == MCI_MODE_PLAY_) it->second.mode = MCI_MODE_PAUSE_;
         return 0;
     }
     case MCI_RESUME_: {
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (it->second.mode == MCI_MODE_PAUSE_) it->second.mode = MCI_MODE_PLAY_;
         return 0;
     }
     case MCI_SEEK_: {
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (lParam2 && tt_mem_readable((void *)lParam2, sizeof(MCI_SEEK_PARMS_))) {
@@ -2042,7 +2042,7 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         return 0;
     }
     case MCI_SET_: {
-        std::lock_guard<std::mutex> l(g_mci_audio_mtx);
+        tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (lParam2 && tt_mem_readable((void *)lParam2, sizeof(MCI_SET_PARMS_))) {
@@ -2082,7 +2082,7 @@ struct DMUS_PORTCAPS_ {
 struct EmulatedDMusicPort {
     const void *const *vtbl;
     std::atomic<LONG> ref{ 1 };
-    std::mutex mtx;
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
     HANDLE hmo = nullptr;
     UINT   dev_id = 0;
     BOOL   active = FALSE;
@@ -2168,7 +2168,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
     if (fActive) {
         UINT dev_id = 0;
         {
-            std::lock_guard<std::mutex> l(self->mtx);
+            tt::ScopedLock l(self->mtx);
             if (self->active) return S_OK;
             dev_id = self->dev_id;
         }
@@ -2177,7 +2177,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
         if (open_fn) open_fn(&opened, dev_id, 0, 0, 0);
         HANDLE dup_close = nullptr;
         {
-            std::lock_guard<std::mutex> l(self->mtx);
+            tt::ScopedLock l(self->mtx);
             if (!self->active && !self->hmo) { self->hmo = opened; self->active = TRUE; }
             else { dup_close = opened; self->active = TRUE; }
         }
@@ -2188,7 +2188,7 @@ static HRESULT WINAPI dmport_Activate(EmulatedDMusicPort *self, BOOL fActive)
     } else {
         HANDLE to_close = nullptr;
         {
-            std::lock_guard<std::mutex> l(self->mtx);
+            tt::ScopedLock l(self->mtx);
             if (!self->active) return S_OK;
             to_close = self->hmo;
             self->hmo = nullptr;

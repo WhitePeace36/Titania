@@ -1440,7 +1440,7 @@ static const FfmpegCodecDesc *find_ffmpeg_desc(DWORD fcc)
 }
 
 struct FfmpegState {
-    std::mutex             mtx;
+    pthread_mutex_t             mtx = PTHREAD_MUTEX_INITIALIZER;
     const FfmpegCodecDesc *desc = nullptr;
     AVCodecContext        *ctx = nullptr;
     AVPacket              *pkt = nullptr;
@@ -1571,12 +1571,12 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
     }
     case ICM_DECOMPRESS_BEGIN_: {
         if (!st || !st->desc) return ICERR_BADHANDLE_;
-        std::lock_guard<std::mutex> l(st->mtx);
+        tt::ScopedLock l(st->mtx);
         return ffmpeg_begin_locked(st, (const BITMAPINFOHEADER_ *)lp1, (const BITMAPINFOHEADER_ *)lp2);
     }
     case ICM_DECOMPRESS_END_:
         if (st) {
-            std::lock_guard<std::mutex> l(st->mtx);
+            tt::ScopedLock l(st->mtx);
             st->reset_decoder();
         }
         return ICERR_OK_;
@@ -1585,7 +1585,7 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         auto *icd = (const ICDECOMPRESS_ *)lp1;
         if (!icd || !icd->lpbiInput || !icd->lpInput || !icd->lpbiOutput || !icd->lpOutput)
             return ICERR_BADPARAM_;
-        std::lock_guard<std::mutex> l(st->mtx);
+        tt::ScopedLock l(st->mtx);
         /* Always validate input and output formats (even when ctx already exists) */
         LRESULT qr = ffmpeg_query_ok(st, icd->lpbiInput, icd->lpbiOutput);
         if (qr != ICERR_OK_) return qr;
@@ -1684,7 +1684,7 @@ struct HicEntry {
     std::u16string driver_name;
 };
 
-static std::mutex g_ic_lock;
+static pthread_mutex_t g_ic_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<InstalledCodec> g_installed;
 static std::vector<HicEntry *> g_hics;
 static ULONG_PTR g_next_hic = 0x40410000u;
@@ -1748,7 +1748,7 @@ static void teardown_hic(HicEntry *e)
     }
     HMODULE mod = e->mod;
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         auto it = std::find(g_hics.begin(), g_hics.end(), e);
         if (it != g_hics.end()) g_hics.erase(it);
     }
@@ -1772,7 +1772,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     e->driver_name = drv_name;
     HANDLE h = nullptr;
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         if ((g_next_hic += 4) == 0) g_next_hic = 0x40410000u;
         h = (HANDLE)g_next_hic;
         e->h = h;
@@ -1782,7 +1782,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     /* Call driver lifecycle callbacks with g_ic_lock DROPPED */
     LRESULT loaded = proc(0, h, DRV_LOAD_, 0, 0);
     if (!loaded) {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         auto it = std::find(g_hics.begin(), g_hics.end(), e);
         if (it != g_hics.end()) g_hics.erase(it);
         delete e;
@@ -1801,7 +1801,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
         proc(0, h, DRV_DISABLE_, 0, 0);
         proc(0, h, DRV_FREE_, 0, 0);
         {
-            std::lock_guard<std::mutex> l(g_ic_lock);
+            tt::ScopedLock l(g_ic_lock);
             auto it = std::find(g_hics.begin(), g_hics.end(), e);
             if (it != g_hics.end()) g_hics.erase(it);
         }
@@ -1810,7 +1810,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     }
 
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         e->drv_id = drv_id;
         e->ready = true;
     }
@@ -1907,7 +1907,7 @@ struct DrawDibState {
     DRAWDIBTIME_         timing{};
 };
 
-static std::mutex g_dd_lock;
+static pthread_mutex_t g_dd_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<DrawDibState *> g_dds;
 static ULONG_PTR g_next_dd = 0x40420000u;
 
@@ -1940,7 +1940,7 @@ static void teardown_dd(DrawDibState *dd)
 
 static DrawDibState *dd_acquire(HANDLE h)
 {
-    std::lock_guard<std::mutex> l(g_dd_lock);
+    tt::ScopedLock l(g_dd_lock);
     DrawDibState *d = find_dd_locked(h);
     if (!d) return nullptr;
     d->inflight++;
@@ -1952,7 +1952,7 @@ static void dd_release(DrawDibState *d)
     if (!d) return;
     bool destroy = false;
     {
-        std::lock_guard<std::mutex> l(g_dd_lock);
+        tt::ScopedLock l(g_dd_lock);
         if (--d->inflight == 0 && d->closing) {
             auto it = std::find(g_dds.begin(), g_dds.end(), d);
             if (it != g_dds.end()) g_dds.erase(it);
@@ -2037,7 +2037,7 @@ struct MciWndState {
     UINT   device_id = 0;
 };
 
-static std::mutex g_mciwnd_lock;
+static pthread_mutex_t g_mciwnd_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_mciwnd_registered = false;
 static std::vector<MciWndState *> g_mciwnds;
 
@@ -2061,7 +2061,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             st->styles = cp->styles;
         }
         {
-            std::lock_guard<std::mutex> l(g_mciwnd_lock);
+            tt::ScopedLock l(g_mciwnd_lock);
             g_mciwnds.push_back(st);
         }
         return 0;
@@ -2069,7 +2069,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_DESTROY_) {
         MciWndState *st = nullptr;
         {
-            std::lock_guard<std::mutex> l(g_mciwnd_lock);
+            tt::ScopedLock l(g_mciwnd_lock);
             for (auto it = g_mciwnds.begin(); it != g_mciwnds.end(); ++it) {
                 if ((*it)->hwnd == hwnd) { st = *it; g_mciwnds.erase(it); break; }
             }
@@ -2090,7 +2090,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     if (msg >= WM_USER__ && msg <= WM_USER__ + 300) {
-        std::lock_guard<std::mutex> l(g_mciwnd_lock);
+        tt::ScopedLock l(g_mciwnd_lock);
         MciWndState *st = find_mciwnd_locked(hwnd);
         if (!st) return 0;
         switch (msg) {
@@ -2184,7 +2184,7 @@ static WINAPI BOOL tt_ICInstall(DWORD fccType, DWORD fccHandler, LPARAM lParam, 
         else entry.desc = mb_to_u16(szDesc);
     }
 
-    std::lock_guard<std::mutex> l(g_ic_lock);
+    tt::ScopedLock l(g_ic_lock);
     for (auto it = g_installed.begin(); it != g_installed.end(); ++it) {
         if (it->fccType == ft && it->fccHandler == fh) {
             *it = std::move(entry);
@@ -2200,7 +2200,7 @@ static WINAPI BOOL tt_ICRemove(DWORD fccType, DWORD fccHandler, UINT wFlags)
     (void)wFlags;
     DWORD ft = fourcc_lower(fccType);
     DWORD fh = fourcc_lower(fccHandler);
-    std::lock_guard<std::mutex> l(g_ic_lock);
+    tt::ScopedLock l(g_ic_lock);
     for (auto it = g_installed.begin(); it != g_installed.end(); ++it) {
         if (it->fccType == ft && it->fccHandler == fh) {
             g_installed.erase(it);
@@ -2218,7 +2218,7 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
 
     std::vector<ICINFO_> snap;
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         for (const auto &ic : g_installed) {
             if (ft && ic.fccType != ft) continue;
             ICINFO_ info{};
@@ -2309,7 +2309,7 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
     InstalledCodec found{};
     bool has_inst = false;
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         for (const auto &ic : g_installed) {
             if (ic.fccType == ft && ic.fccHandler == fh) {
                 found = ic;
@@ -2334,7 +2334,7 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
             e->hdrv = found.hdrv;
             e->owns_hdrv = false;
             e->ready = true;
-            std::lock_guard<std::mutex> l(g_ic_lock);
+            tt::ScopedLock l(g_ic_lock);
             if ((g_next_hic += 4) == 0) g_next_hic = 0x40410000u;
             HANDLE h = (HANDLE)g_next_hic;
             e->h = h;
@@ -2368,7 +2368,7 @@ static WINAPI LRESULT tt_ICClose(HANDLE hic)
     HicEntry *e = nullptr;
     bool now = false;
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         e = find_hic_locked(hic);
         if (!e) return ICERR_BADHANDLE_;
         e->closing = true;
@@ -2385,7 +2385,7 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
     DWORD_PTR drv_id = 0;
     HANDLE hdrv = nullptr;
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         e = find_hic_locked(hic);
         if (!e) return ICERR_BADHANDLE_;
         e->inflight++;
@@ -2404,7 +2404,7 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
 
     bool finish = false;
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         e->inflight--;
         finish = (e->inflight == 0 && e->closing);
     }
@@ -2418,7 +2418,7 @@ static WINAPI LRESULT tt_ICGetInfo(HANDLE hic, ICINFO_ *picinfo, DWORD cb)
     DWORD ft = 0, fh = 0;
     std::u16string drv_name;
     {
-        std::lock_guard<std::mutex> l(g_ic_lock);
+        tt::ScopedLock l(g_ic_lock);
         HicEntry *e = find_hic_locked(hic);
         if (!e) return 0;
         ft = e->fccType;
@@ -2928,7 +2928,7 @@ static WINAPI HANDLE tt_DrawDibOpen(void)
 {
     auto *dd = new (std::nothrow) DrawDibState();
     if (!dd) return nullptr;
-    std::lock_guard<std::mutex> l(g_dd_lock);
+    tt::ScopedLock l(g_dd_lock);
     if ((g_next_dd += 4) == 0) g_next_dd = 0x40420000u;
     HANDLE h = (HANDLE)g_next_dd;
     dd->h = h;
@@ -2941,7 +2941,7 @@ static WINAPI BOOL tt_DrawDibClose(HANDLE hdd)
     DrawDibState *dd = nullptr;
     bool now = false;
     {
-        std::lock_guard<std::mutex> l(g_dd_lock);
+        tt::ScopedLock l(g_dd_lock);
         for (auto it = g_dds.begin(); it != g_dds.end(); ++it) {
             if ((*it)->h == hdd && !(*it)->closing) {
                 dd = *it;
@@ -3483,7 +3483,7 @@ static WINAPI BOOL tt_GetSaveFileNamePreviewW(void *lpofn)
 static CDECL BOOL tt_MCIWndRegisterClass(void)
 {
     {
-        std::lock_guard<std::mutex> l(g_mciwnd_lock);
+        tt::ScopedLock l(g_mciwnd_lock);
         if (g_mciwnd_registered) return TRUE;
     }
     struct WNDCLASSW_ {
@@ -3510,7 +3510,7 @@ static CDECL BOOL tt_MCIWndRegisterClass(void)
         /* ERROR_CLASS_ALREADY_EXISTS = 1410 */
         if (tt_get_last_error() != 1410) return FALSE;
     }
-    std::lock_guard<std::mutex> l(g_mciwnd_lock);
+    tt::ScopedLock l(g_mciwnd_lock);
     g_mciwnd_registered = true;
     return TRUE;
 }

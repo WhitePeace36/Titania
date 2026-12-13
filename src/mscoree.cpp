@@ -176,7 +176,7 @@ extern "C" char tt_mscoree_thunks[];
 
 /* _CorValidateImage / _CorImageUnloading: OS loader hooks for IL images. Probe the image base pointer,
  * validate DOS/PE readability, and track loaded CLR images cleanly. */
-static std::mutex g_cor_images_lock;
+static pthread_mutex_t g_cor_images_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_cor_images;
 
 static WINAPI LONG tt__CorValidateImage(void **image_base, const WCHAR *file)
@@ -191,7 +191,7 @@ static WINAPI LONG tt__CorValidateImage(void **image_base, const WCHAR *file)
         if (!tt_safe_wcsnlen(file, 32768, &flen) || flen >= 32768) return (LONG)0x80070057;
     }
     {
-        std::lock_guard<std::mutex> lk(g_cor_images_lock);
+        tt::ScopedLock lk(g_cor_images_lock);
         g_cor_images.insert(base);
     }
     return 0;
@@ -202,7 +202,7 @@ static WINAPI void tt__CorImageUnloading(void *image_base)
     if (!image_base) return;
     /* Probe pointer safely before touching tracking table (image may already be unmapped on teardown). */
     (void)tt_mem_readable(image_base, 2);
-    std::lock_guard<std::mutex> lk(g_cor_images_lock);
+    tt::ScopedLock lk(g_cor_images_lock);
     g_cor_images.erase(image_base);
 }
 

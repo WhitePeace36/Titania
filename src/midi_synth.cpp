@@ -505,8 +505,8 @@ Engine *create_engine(unsigned rate)
 {
     static std::once_flag tables_once;
     std::call_once(tables_once, init_tables);
-    static std::mutex create_mtx;
-    std::lock_guard<std::mutex> lock(create_mtx);
+    static pthread_mutex_t create_mtx = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock lock(create_mtx);
     const char *want = getenv("TITANIA_MIDI_SYNTH");
     if (!want || strcmp(want, "builtin")) {
         if (Engine *e = create_fluid(rate)) return e;

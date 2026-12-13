@@ -101,7 +101,7 @@ int tt_ktm_tx_state(HANDLE h)
     auto t = tx_get(h);
     if (!t) return -1;
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     return (int)t->state;
 }
 
@@ -149,7 +149,7 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
     /* Register BEFORE publishing handle to guest (H1) */
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (!reg_insert_locked(reg.txs, id, o)) {
             o->u.custom.destroy = nullptr;
             o->u.custom.data = nullptr;
@@ -185,7 +185,7 @@ static WINAPI HANDLE tt_OpenTransaction(DWORD desired_access, void *tx_id)
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         auto it = reg.txs.find(guid_key(g));
         if (it != reg.txs.end()) {
             tt_object *o = it->second;
@@ -214,7 +214,7 @@ static WINAPI BOOL tt_CommitTransaction(HANDLE h)
     KtmGuid tx_id{};
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (t->state == 2) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_ABORTED); return FALSE; }
         t->state = 1;
         tx_id = t->id;
@@ -230,7 +230,7 @@ static WINAPI BOOL tt_RollbackTransaction(HANDLE h)
     auto t = tx_get(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     if (t->state == 1) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_COMMITTED); return FALSE; }
     t->state = 2;
     tt_set_last_error(KTM_ERR_NOT_SUPPORTED);
@@ -274,7 +274,7 @@ static WINAPI BOOL tt_GetTransactionInformation(HANDLE h, DWORD *outcome, DWORD 
     std::u16string desc_copy;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         st_val = t->state;
         iso_val = t->iso;
         isof_val = t->isof;
@@ -304,7 +304,7 @@ static WINAPI BOOL tt_SetTransactionInformation(HANDLE h, DWORD iso, DWORD isof,
         return FALSE;
     }
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     t->iso = iso;
     t->isof = isof;
     t->timeout = timeout;
@@ -344,7 +344,7 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
     o->u.custom.destroy = tm_destroy;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         reg_insert_locked(reg.tms, m->id, o);
     }
     HANDLE h = tt_handle_alloc_sa(o, sa);
@@ -371,7 +371,7 @@ static WINAPI HANDLE tt_OpenTransactionManager(LPWSTR log_file_name, DWORD desir
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         for (auto &kv : reg.tms) {
             tt_object *o = kv.second;
             int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
@@ -408,7 +408,7 @@ static WINAPI HANDLE tt_OpenTransactionManagerById(void *tm_id, DWORD desired_ac
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         auto it = reg.tms.find(guid_key(g));
         if (it != reg.tms.end()) {
             tt_object *o = it->second;
@@ -453,7 +453,7 @@ static WINAPI BOOL tt_GetCurrentClockTransactionManager(HANDLE h, void *vclock_o
     int64_t vc = 0;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         vc = m->vclock;
     }
     memcpy(vclock_out, &vc, sizeof(vc));
@@ -465,7 +465,7 @@ static WINAPI BOOL tt_RecoverTransactionManager(HANDLE h)
     auto m = tm_get(h);
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     m->recovered = true;
     return TRUE;
 }
@@ -485,7 +485,7 @@ static WINAPI BOOL tt_RollforwardTransactionManager(HANDLE h, void *vclock_in)
         has_vc = true;
     }
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     if (has_vc && vc > m->vclock) m->vclock = vc;
     m->recovered = true;
     return TRUE;
@@ -505,7 +505,7 @@ static WINAPI BOOL tt_RenameTransactionManager(LPWSTR log_file_name, void *exist
     KtmGuid g{};
     memcpy(&g, existing_tm_guid, sizeof(g));
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     auto it = reg.tms.find(guid_key(g));
     if (it == reg.tms.end() || __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) <= 0) {
         tt_set_last_error(KTM_ERR_OBJECT_NOT_FOUND);
@@ -566,7 +566,7 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
     o->u.custom.last_close = tt_ktm::rm_last_close;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (!reg_insert_locked(reg.rms, id, o)) {
             o->u.custom.destroy = nullptr;
             o->u.custom.data = nullptr;
@@ -602,7 +602,7 @@ static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_hand
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         auto it = reg.rms.find(guid_key(g));
         if (it != reg.rms.end()) {
             tt_object *o = it->second;
@@ -629,7 +629,7 @@ static WINAPI BOOL tt_RecoverResourceManager(HANDLE h)
     auto r = rm_get(h);
     if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     r->recovered = true;
     return TRUE;
 }
@@ -748,7 +748,7 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (t->state != 0) {
             tt_set_last_error(KTM_ERR_TRANSACTION_NOT_ACTIVE);
             return INVALID_HANDLE_VALUE;
@@ -777,7 +777,7 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
     o->u.custom.destroy = enlist_destroy;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         reg_insert_locked(reg.enlists, e->id, o);
     }
     HANDLE h = tt_handle_alloc_sa(o, sa);
@@ -803,7 +803,7 @@ static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, v
     tt_object *found = nullptr;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         auto it = reg.enlists.find(guid_key(g));
         if (it != reg.enlists.end()) {
             tt_object *o = it->second;
@@ -846,7 +846,7 @@ static WINAPI BOOL tt_SetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
         return FALSE;
     }
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     e->recovery_info.resize(buf_size);
     if (buf_size) memcpy(e->recovery_info.data(), buf, buf_size);
     return TRUE;
@@ -863,7 +863,7 @@ static WINAPI BOOL tt_GetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
     std::vector<BYTE> copy;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         copy = e->recovery_info;
     }
     ULONG need = (ULONG)copy.size();
@@ -887,7 +887,7 @@ static WINAPI BOOL tt_RecoverEnlistment(HANDLE h, void *enlist_key)
     auto e = enlist_get(h);
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     e->key = enlist_key;
     return TRUE;
 }
@@ -901,7 +901,7 @@ static BOOL enlist_phase_op(HANDLE h, void *vclock, DWORD target_phase, bool req
         return FALSE;
     }
     auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     if (require_superior && !(e->create_opts & 0x00000001u)) {
         tt_set_last_error(KTM_ERR_ENLISTMENT_NOT_SUPERIOR);
         return FALSE;

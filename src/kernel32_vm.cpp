@@ -949,10 +949,14 @@ static bool cow_fault_locked(void *addr)
     if (already_private) {
         if (mprotect(page, 4096, win_to_prot(np)) != 0) return false;
     } else {
-        uint8_t saved[4096];
-        memcpy(saved, page, sizeof saved);
-        if (mmap(page, 4096, win_to_prot(np), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != page) return false;
-        memcpy(page, saved, sizeof saved);
+        /* Copy into a private anonymous page first, then swap atomically into place with mremap so
+         * concurrent threads never observe a zero-filled gap or lose writes across privatization. */
+        int prot = win_to_prot(np);
+        void *tmp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (tmp == MAP_FAILED) return false;
+        memcpy(tmp, page, 4096);
+        if (prot != (PROT_READ | PROT_WRITE) && mprotect(tmp, 4096, prot) != 0) { munmap(tmp, 4096); return false; }
+        if (mremap(tmp, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, page) != page) { munmap(tmp, 4096); return false; }
     }
     region_set(page, 4096, np, 0, 64 /* COW_DIRTY */);
     return true;

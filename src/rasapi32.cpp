@@ -2182,14 +2182,14 @@ struct RasPbNode {
     std::u16string name;
     std::u16string phone;
 };
-std::mutex g_ras_nodes_mu;
+pthread_mutex_t g_ras_nodes_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<void *, DWORD> g_ras_nodes;
 
 void *ras_node_alloc(DWORD kind, DWORD type)
 {
     auto *n = new (std::nothrow) RasPbNode{ kind, type, {}, {} };
     if (!n) return nullptr;
-    std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+    tt::ScopedLock g(g_ras_nodes_mu);
     g_ras_nodes[n] = kind;
     return n;
 }
@@ -2198,7 +2198,7 @@ void ras_node_free(void *node, DWORD kind)
     if (!node) return;
     RasPbNode *victim = nullptr;
     {
-        std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+        tt::ScopedLock g(g_ras_nodes_mu);
         auto it = g_ras_nodes.find(node);
         if (it == g_ras_nodes.end() || it->second != kind) return;
         victim = (RasPbNode *)node;
@@ -2211,14 +2211,14 @@ void *ras_node_dup(void *node, DWORD kind)
     if (!node) return nullptr;
     RasPbNode copy;
     {
-        std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+        tt::ScopedLock g(g_ras_nodes_mu);
         auto it = g_ras_nodes.find(node);
         if (it == g_ras_nodes.end() || it->second != kind) return nullptr;
         copy = *(const RasPbNode *)node;
     }
     auto *n = new (std::nothrow) RasPbNode(std::move(copy));
     if (!n) return nullptr;
-    std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+    tt::ScopedLock g(g_ras_nodes_mu);
     g_ras_nodes[n] = kind;
     return n;
 }
@@ -2239,7 +2239,7 @@ static WINAPI DWORD tt_ChangeEntryType(void *pbk, void *node, DWORD new_type)
 {
     (void)pbk;
     if (!node) return ERROR_INVALID_PARAMETER;
-    std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+    tt::ScopedLock g(g_ras_nodes_mu);
     auto it = g_ras_nodes.find(node);
     if (it == g_ras_nodes.end() || it->second != 1) return ERROR_INVALID_PARAMETER;
     ((RasPbNode *)node)->type = new_type;

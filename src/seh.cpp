@@ -3105,6 +3105,8 @@ void tt_seh_init(void)
     {
         struct sigaction sd; memset(&sd, 0, sizeof sd);
         sd.sa_sigaction = stackdump_handler; sd.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;   /* not on a stack that may be at its end */
+        sigemptyset(&sd.sa_mask);
+        sigaddset(&sd.sa_mask, SIG_SUSPEND);
         sigaction(SIG_STACKDUMP, &sd, NULL);
     }
     struct sigaction sa;
@@ -3112,6 +3114,7 @@ void tt_seh_init(void)
     sa.sa_sigaction = fault_handler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;   /* alt stack: the fault frame is built on the thread stack */
     sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIG_SUSPEND);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
 }

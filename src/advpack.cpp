@@ -2547,7 +2547,7 @@ WINAPI BOOL tt_SfpVerifyFile(const char *filename, char *err_buf, DWORD err_size
     return FALSE;
 }
 
-std::mutex g_sr_lock;
+pthread_mutex_t g_sr_lock = PTHREAD_MUTEX_INITIALIZER;
 int64_t g_sr_next_seq = 1;
 std::set<int64_t> g_sr_active;
 
@@ -2563,7 +2563,7 @@ BOOL sr_set_restore_point_impl(DWORD ev_type, DWORD rp_type, int64_t seq_in, STA
         tt_set_last_error(ERR_INVALID_DATA);
         return FALSE;
     }
-    std::lock_guard<std::mutex> l(g_sr_lock);
+    tt::ScopedLock l(g_sr_lock);
     if (ev_type == 100 /* BEGIN_SYSTEM_CHANGE */ || ev_type == 102 /* BEGIN_NESTED_SYSTEM_CHANGE */) {
         int64_t seq = g_sr_next_seq++;
         g_sr_active.insert(seq);

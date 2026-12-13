@@ -104,7 +104,7 @@ struct SsoEntry {
 };
 
 struct CredUiState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     bool controls_inited = false;
     std::vector<PendingCred> pending;
     std::unordered_map<std::string, SsoEntry> sso;
@@ -513,7 +513,7 @@ static WINAPI DWORD tt_CredUIConfirmCredentialsW(const WCHAR *pszTargetName, BOO
     bool has = false;
     {
         auto &st = credui_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         for (auto it = st.pending.begin(); it != st.pending.end(); ++it) {
             if (it->target == target) {
                 found = std::move(*it);
@@ -559,7 +559,7 @@ static WINAPI DWORD tt_CredUIStoreSSOCredW(const WCHAR *pszRealm, const WCHAR *p
     DWORD cm_err = save_to_credman(sso_target_name(realm), user, pass, true, bPersist != FALSE);
     {
         auto &st = credui_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.sso.find(key);
         if (it != st.sso.end()) it->second.wipe();
         SsoEntry e;
@@ -605,7 +605,7 @@ static WINAPI DWORD tt_CredUIReadSSOCredW(const WCHAR *pszRealm, WCHAR **ppszUse
     std::u16string found;
     {
         auto &st = credui_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.sso.find(u16_to_upper_key(realm));
         if (it == st.sso.end()) return ERR_NOT_FOUND_;
         found = it->second.username;
@@ -631,7 +631,7 @@ static WINAPI DWORD tt_CredUIReadSSOCredA(const char *pszRealm, char **ppszUsern
     std::u16string found;
     {
         auto &st = credui_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.sso.find(u16_to_upper_key(realm));
         if (it == st.sso.end()) return ERR_NOT_FOUND_;
         found = it->second.username;
@@ -651,7 +651,7 @@ static WINAPI DWORD tt_CredUIReadSSOCredA(const char *pszRealm, char **ppszUsern
 static WINAPI BOOL tt_CredUIInitControls(void)
 {
     auto &st = credui_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.controls_inited = true;
     return TRUE;
 }

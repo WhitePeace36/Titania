@@ -477,7 +477,7 @@ static WINAPI BOOL tt_SetProcessValidCallTargetsForMappedView(HANDLE Process, vo
     return set_valid_call_targets_impl(Process, VirtualAddress, RegionSize, NumberOfOffsets, OffsetInformation);
 }
 
-static std::mutex g_cet_mu;
+static pthread_mutex_t g_cet_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<ULONG_PTR> g_eh_continuation_targets;
 static std::vector<std::pair<ULONG_PTR, SIZE_T>> g_cet_enforced_ranges;
 
@@ -508,7 +508,7 @@ static WINAPI BOOL tt_SetProcessDynamicEHContinuationTargets(HANDLE Process, USH
         }
     }
     {
-        std::lock_guard<std::mutex> lk(g_cet_mu);
+        tt::ScopedLock lk(g_cet_mu);
         for (USHORT i = 0; i < NumberOfTargets; i++) {
             if (items[i].Flags & 0x1u /* DYNAMIC_EH_CONTINUATION_TARGET_ADD */) {
                 if (g_eh_continuation_targets.size() < 65536u)
@@ -552,7 +552,7 @@ static WINAPI BOOL tt_SetProcessDynamicEnforcedCetCompatibleRanges(HANDLE Proces
         }
     }
     {
-        std::lock_guard<std::mutex> lk(g_cet_mu);
+        tt::ScopedLock lk(g_cet_mu);
         for (USHORT i = 0; i < NumberOfRanges; i++) {
             auto key = std::make_pair(items[i].BaseAddress, items[i].Size);
             auto it = std::find(g_cet_enforced_ranges.begin(), g_cet_enforced_ranges.end(), key);
@@ -1063,7 +1063,7 @@ struct GuidHash_ {
     }
 };
 
-static std::mutex g_policy_mu;
+static pthread_mutex_t g_policy_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<GuidKey_, ULONG_PTR, GuidHash_> g_protected_policies;
 
 static bool read_guid_key(const void *p, GuidKey_ *out, DWORD *err_out)
@@ -1089,7 +1089,7 @@ static WINAPI BOOL tt_SetProtectedPolicy(const void *PolicyGuid, ULONG_PTR Polic
     }
     ULONG_PTR old_val = 0;
     {
-        std::lock_guard<std::mutex> lk(g_policy_mu);
+        tt::ScopedLock lk(g_policy_mu);
         auto it = g_protected_policies.find(key);
         if (it != g_protected_policies.end()) {
             old_val = it->second;
@@ -1125,7 +1125,7 @@ static WINAPI BOOL tt_QueryProtectedPolicy(const void *PolicyGuid, ULONG_PTR *Po
     ULONG_PTR val = 0;
     bool found = false;
     {
-        std::lock_guard<std::mutex> lk(g_policy_mu);
+        tt::ScopedLock lk(g_policy_mu);
         auto it = g_protected_policies.find(key);
         if (it != g_protected_policies.end()) {
             val = it->second;
@@ -1155,7 +1155,7 @@ static WINAPI BOOL tt_GetMemoryErrorHandlingCapabilities(ULONG *Capabilities)
     return TRUE;
 }
 
-static std::mutex g_badmem_mu;
+static pthread_mutex_t g_badmem_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_badmem_next_id = 1u;
 static std::unordered_map<uintptr_t, void *> g_badmem_regs;
 
@@ -1169,7 +1169,7 @@ static WINAPI void *tt_RegisterBadMemoryNotification(void *Callback)
         tt_set_last_error(ERROR_NOACCESS);
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(g_badmem_mu);
+    tt::ScopedLock lk(g_badmem_mu);
     if (g_badmem_regs.size() >= 1024u) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -1195,7 +1195,7 @@ static WINAPI BOOL tt_UnregisterBadMemoryNotification(void *RegistrationHandle)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_badmem_mu);
+    tt::ScopedLock lk(g_badmem_mu);
     auto it = g_badmem_regs.find((uintptr_t)RegistrationHandle);
     if (it == g_badmem_regs.end()) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1974,7 +1974,7 @@ static WINAPI HRESULT tt_SharedLocalIsEnabled(BOOL *isEnabled)
  * 10. EDP / Group Policy / RSoP / Decrypted Remote Destination (6 exports)
  * ============================================================================ */
 
-static std::mutex g_edp_mu;
+static pthread_mutex_t g_edp_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_edp_next_id = 1u;
 struct EdpSub_ { void *callback; void *context; };
 static std::unordered_map<uintptr_t, EdpSub_> g_edp_subs;
@@ -1991,7 +1991,7 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
         return ERROR_NOACCESS;
     uintptr_t h = 0;
     {
-        std::lock_guard<std::mutex> lk(g_edp_mu);
+        tt::ScopedLock lk(g_edp_mu);
         if (g_edp_subs.size() >= 1024u) return ERROR_NOT_ENOUGH_MEMORY;
         for (int tries = 0; tries < 2048; tries++) {
             uint32_t id = g_edp_next_id++;
@@ -2010,7 +2010,7 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
 static WINAPI LONG tt_UnsubscribeEdpEnabledStateChange(void *subscription)
 {
     if (!subscription) return ERROR_INVALID_PARAMETER;
-    std::lock_guard<std::mutex> lk(g_edp_mu);
+    tt::ScopedLock lk(g_edp_mu);
     auto it = g_edp_subs.find((uintptr_t)subscription);
     if (it == g_edp_subs.end()) return ERROR_INVALID_HANDLE;
     g_edp_subs.erase(it);

@@ -876,7 +876,7 @@ struct PkgInfoRecord {
 };
 
 static constexpr size_t MAX_PKG_HANDLES = 1024;
-static std::mutex g_pkg_mu;
+static pthread_mutex_t g_pkg_mu = PTHREAD_MUTEX_INITIALIZER;
 static PkgInfoRecord g_pkg_slots[MAX_PKG_HANDLES];
 
 static void *encode_pkg_handle(uint32_t slot, uint32_t gen, PkgHandleKind kind)
@@ -904,7 +904,7 @@ static bool snapshot_pkg_handle(void *raw, PkgHandleKind expected_kind, PkgInfoR
 {
     uint32_t slot = 0, gen = 0;
     if (!decode_pkg_handle(raw, expected_kind, &slot, &gen)) return false;
-    std::lock_guard<std::mutex> lk(g_pkg_mu);
+    tt::ScopedLock lk(g_pkg_mu);
     const PkgInfoRecord &rec = g_pkg_slots[slot];
     if (!rec.in_use || rec.gen != gen) return false;
     snap = rec;
@@ -926,7 +926,7 @@ static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved
     std::u16string path;
     if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
 
-    std::lock_guard<std::mutex> lk(g_pkg_mu);
+    tt::ScopedLock lk(g_pkg_mu);
     for (uint32_t i = 0; i < MAX_PKG_HANDLES; i++) {
         if (!g_pkg_slots[i].in_use) {
             g_pkg_slots[i].in_use = true;
@@ -955,7 +955,7 @@ static constexpr size_t MAX_AC_TOKENS_KB2         = 4096;
 static constexpr size_t MAX_PKG_STATUS_MACH_KB2   = 2048;
 static constexpr size_t MAX_PKG_STATUS_USER_KB2   = 4096;
 
-static std::mutex g_ac_mu;
+static pthread_mutex_t g_ac_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::string, AcRegEntry> g_ac_registry;
 static std::unordered_map<uint64_t, std::vector<BYTE>> g_ac_tokens;
 static std::deque<uint64_t> g_ac_token_order;
@@ -964,7 +964,7 @@ static std::deque<uint64_t> g_ac_token_order;
  * Package Status, Version & Alternate Roots State
  * ============================================================================ */
 
-static std::mutex g_status_mu;
+static pthread_mutex_t g_status_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::u16string, UINT32> g_pkg_status_machine;
 static std::unordered_map<std::string, UINT32>    g_pkg_status_user;
 static std::atomic<UINT32> g_pkg_status_version{1};
@@ -1049,7 +1049,7 @@ static WINAPI LONG tt_ClosePackageInfo(void *packageInfoReference)
     uint32_t slot = 0, gen = 0;
     if (!decode_pkg_handle(packageInfoReference, PKGH_INFO, &slot, &gen))
         return ERROR_INVALID_PARAMETER;
-    std::lock_guard<std::mutex> lk(g_pkg_mu);
+    tt::ScopedLock lk(g_pkg_mu);
     PkgInfoRecord &rec = g_pkg_slots[slot];
     if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
     rec.in_use = false;
@@ -1664,7 +1664,7 @@ static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppCont
             tt_set_last_error(err);
             return FALSE;
         }
-        std::lock_guard<std::mutex> lk(g_ac_mu);
+        tt::ScopedLock lk(g_ac_mu);
         auto it = g_ac_tokens.find(tid);
         if (it == g_ac_tokens.end()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1743,7 +1743,7 @@ static WINAPI HRESULT tt_AppContainerRegisterSid(void *sid, const WCHAR *moniker
     if (!probe_copy_wstr(displayName, disp, 512, &err)) return hr_from_win32(err);
 
     std::string key = sid_bytes_key(sid_bytes);
-    std::lock_guard<std::mutex> lk(g_ac_mu);
+    tt::ScopedLock lk(g_ac_mu);
     auto it = g_ac_registry.find(key);
     if (it != g_ac_registry.end()) {
         return hr_from_win32(ERROR_ALREADY_EXISTS_KB2);
@@ -1762,7 +1762,7 @@ static WINAPI HRESULT tt_AppContainerUnregisterSid(void *sid)
     if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
 
     std::string key = sid_bytes_key(sid_bytes);
-    std::lock_guard<std::mutex> lk(g_ac_mu);
+    tt::ScopedLock lk(g_ac_mu);
     auto it = g_ac_registry.find(key);
     if (it == g_ac_registry.end()) return hr_from_win32(ERROR_NOT_FOUND_KB2);
     g_ac_registry.erase(it);
@@ -1782,7 +1782,7 @@ static HRESULT ac_lookup_string(void *sid, WCHAR **out, bool want_display)
 
     std::u16string val;
     {
-        std::lock_guard<std::mutex> lk(g_ac_mu);
+        tt::ScopedLock lk(g_ac_mu);
         auto it = g_ac_registry.find(sid_bytes_key(sid_bytes));
         if (it == g_ac_registry.end()) return hr_from_win32(ERROR_NOT_FOUND_KB2);
         val = want_display ? it->second.display_name : it->second.moniker;
@@ -1908,7 +1908,7 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
         return FALSE;
     }
     {
-        std::lock_guard<std::mutex> lk(g_ac_mu);
+        tt::ScopedLock lk(g_ac_mu);
         if (g_ac_tokens.find(tid) == g_ac_tokens.end()) {
             while (g_ac_tokens.size() >= MAX_AC_TOKENS_KB2 && !g_ac_token_order.empty()) {
                 g_ac_tokens.erase(g_ac_token_order.front());
@@ -2338,7 +2338,7 @@ static LONG pkg_ctx_from_ref(void *pkgInfoRef, UINT32 index, void *reserved, voi
     uint32_t slot = 0, gen = 0;
     if (!decode_pkg_handle(pkgInfoRef, PKGH_INFO, &slot, &gen))
         return ERROR_INVALID_PARAMETER;
-    std::lock_guard<std::mutex> lk(g_pkg_mu);
+    tt::ScopedLock lk(g_pkg_mu);
     const PkgInfoRecord &rec = g_pkg_slots[slot];
     if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
     if (index > 0) return ERROR_NO_MORE_ITEMS_KB2;
@@ -2540,7 +2540,7 @@ static WINAPI LONG tt_GetPackageStatus(const WCHAR *packageFullName, UINT32 *pac
     if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
 
     std::u16string key = to_lower_ascii(full);
-    std::lock_guard<std::mutex> lk(g_status_mu);
+    tt::ScopedLock lk(g_status_mu);
     auto it = g_pkg_status_machine.find(key);
     *packageStatus = (it != g_pkg_status_machine.end()) ? it->second : 0u;
     return ERROR_SUCCESS;
@@ -2562,7 +2562,7 @@ static WINAPI LONG tt_GetPackageStatusForUser(void *userSid, const WCHAR *packag
     if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
 
     std::string k = user_status_key(usid, to_lower_ascii(full));
-    std::lock_guard<std::mutex> lk(g_status_mu);
+    tt::ScopedLock lk(g_status_mu);
     auto it = g_pkg_status_user.find(k);
     *packageStatus = (it != g_pkg_status_user.end()) ? it->second : 0u;
     return ERROR_SUCCESS;
@@ -2585,7 +2585,7 @@ static WINAPI LONG tt_GetEffectivePackageStatusForUser(void *userSid, const WCHA
 
     std::u16string mkey = to_lower_ascii(full);
     std::string ukey = user_status_key(usid, mkey);
-    std::lock_guard<std::mutex> lk(g_status_mu);
+    tt::ScopedLock lk(g_status_mu);
     UINT32 ms = 0, us = 0;
     auto mit = g_pkg_status_machine.find(mkey);
     if (mit != g_pkg_status_machine.end()) ms = mit->second;
@@ -2606,7 +2606,7 @@ static WINAPI LONG tt_UpdatePackageStatus(const WCHAR *packageFullName, UINT32 p
 
     std::u16string key = to_lower_ascii(full);
     {
-        std::lock_guard<std::mutex> lk(g_status_mu);
+        tt::ScopedLock lk(g_status_mu);
         if (g_pkg_status_machine.find(key) == g_pkg_status_machine.end() &&
             g_pkg_status_machine.size() >= MAX_PKG_STATUS_MACH_KB2)
             return (LONG)ERROR_OUTOFMEMORY_KB2;
@@ -2631,7 +2631,7 @@ static WINAPI LONG tt_UpdatePackageStatusForUser(void *userSid, const WCHAR *pac
 
     std::string k = user_status_key(usid, to_lower_ascii(full));
     {
-        std::lock_guard<std::mutex> lk(g_status_mu);
+        tt::ScopedLock lk(g_status_mu);
         if (g_pkg_status_user.find(k) == g_pkg_status_user.end() &&
             g_pkg_status_user.size() >= MAX_PKG_STATUS_USER_KB2)
             return (LONG)ERROR_OUTOFMEMORY_KB2;
@@ -2652,7 +2652,7 @@ static WINAPI LONG tt_RemovePackageStatus(const WCHAR *packageFullName)
 
     std::u16string key = to_lower_ascii(full);
     {
-        std::lock_guard<std::mutex> lk(g_status_mu);
+        tt::ScopedLock lk(g_status_mu);
         g_pkg_status_machine.erase(key);
     }
     g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
@@ -2673,7 +2673,7 @@ static WINAPI LONG tt_RemovePackageStatusForUser(void *userSid, const WCHAR *pac
 
     std::string k = user_status_key(usid, to_lower_ascii(full));
     {
-        std::lock_guard<std::mutex> lk(g_status_mu);
+        tt::ScopedLock lk(g_status_mu);
         g_pkg_status_user.erase(k);
     }
     g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
@@ -2805,7 +2805,7 @@ static WINAPI LONG tt_SaveAlternatePackageRootPath(const WCHAR *rootPath, UINT32
     if (!probe_copy_wstr(rootPath, root, 4096, &err)) return (LONG)err;
     if (root.empty()) return ERROR_INVALID_PARAMETER;
 
-    std::lock_guard<std::mutex> lk(g_status_mu);
+    tt::ScopedLock lk(g_status_mu);
     for (const auto &r : g_alt_pkg_roots) {
         if (eq_ascii_ci(r, root)) return ERROR_SUCCESS;
     }
@@ -2820,7 +2820,7 @@ static WINAPI LONG tt_GetAlternatePackageRoots(UINT32 *bufferLength, WCHAR *buff
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
     std::u16string joined;
     {
-        std::lock_guard<std::mutex> lk(g_status_mu);
+        tt::ScopedLock lk(g_status_mu);
         for (size_t i = 0; i < g_alt_pkg_roots.size(); i++) {
             if (i > 0) joined += u';';
             joined += g_alt_pkg_roots[i];

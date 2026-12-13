@@ -56,7 +56,7 @@ struct embedded_font {
     std::string mac_family;
 };
 
-std::mutex t2_mu;
+pthread_mutex_t t2_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<embedded_font *> t2_fonts;
 std::set<std::string> t2_disabled_faces;
 
@@ -231,7 +231,7 @@ static LONG tt_is_embedding_enabled_facename_impl(LPCSTR facename, BOOL *enabled
     if (!facename || (probe_face && !tt_probe_read_range(facename, 1, &st)) || !*facename) return T2_E_FACENAMEINVALID;
     if (!enabled || !tt_probe_write_range(enabled, sizeof(BOOL), &st)) return T2_E_PBENABLEDINVALID;
     std::string key = ascii_lower(facename);
-    std::lock_guard<std::mutex> g(t2_mu);
+    tt::ScopedLock g(t2_mu);
     *enabled = t2_disabled_faces.count(key) ? FALSE : TRUE;
     return T2_E_NONE;
 }
@@ -246,7 +246,7 @@ static WINAPI LONG tt_TTEnableEmbeddingForFacename(LPCSTR facename, BOOL enable)
     NTSTATUS st = 0;
     if (!facename || !tt_probe_read_range(facename, 1, &st) || !*facename) return T2_E_FACENAMEINVALID;
     std::string key = ascii_lower(facename);
-    std::lock_guard<std::mutex> g(t2_mu);
+    tt::ScopedLock g(t2_mu);
     if (enable) t2_disabled_faces.erase(key);
     else t2_disabled_faces.insert(key);
     return T2_E_NONE;
@@ -351,7 +351,7 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
         delete ef;
         return T2_E_NOTATRUETYPEFONT;
     }
-    { std::lock_guard<std::mutex> g(t2_mu); t2_fonts.insert(ef); }
+    { tt::ScopedLock g(t2_mu); t2_fonts.insert(ef); }
     *phFontReference = (HANDLE)ef;
     *pulPrivStatus = perm;
     *pulStatus = 0;
@@ -368,7 +368,7 @@ static WINAPI LONG tt_TTDeleteEmbeddedFont(HANDLE hFontReference, ULONG flags, U
     }
     embedded_font *ef = nullptr;
     {
-        std::lock_guard<std::mutex> g(t2_mu);
+        tt::ScopedLock g(t2_mu);
         auto it = t2_fonts.find((embedded_font *)hFontReference);
         if (it == t2_fonts.end()) return T2_E_INVALIDPARAM;
         ef = *it;
@@ -550,7 +550,7 @@ static WINAPI LONG tt_TTGetNewFontName(HANDLE *phFontReference, LPWSTR wzWinFami
     std::u16string wname;
     std::string mname;
     {
-        std::lock_guard<std::mutex> g(t2_mu);
+        tt::ScopedLock g(t2_mu);
         auto it = t2_fonts.find((embedded_font *)(*phFontReference));
         if (it == t2_fonts.end()) return T2_E_INVALIDPARAM;
         wname = (*it)->win_family;

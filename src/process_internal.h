@@ -40,7 +40,6 @@
 
 extern char *tt_dll_path;
 extern void tt_fls_thread_exit(tt_thread *t);
-#define SIG_SUSPEND (SIGRTMIN + 4)
 /* A CreateThread thread's way to its start routine, in tt_thread.resume_futex: created suspended, released
  * to start, in its start routine, or terminated before it got there. TerminateThread ends a thread that has
  * not reached its start routine by taking it to START_KILLED instead of stopping it where it is: on its way
@@ -90,6 +89,7 @@ DWORD thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm = nullptr);
 tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref);
 bool thread_from_handle_ok(HANDLE h);
 void thread_list_remove(tt_thread *t);
+void thread_teardown_subsys(tt_thread *t);
 bool tt_thread_dead_exit_code(DWORD tid, DWORD *code);
 WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code);
 int tt_log_fd(void);

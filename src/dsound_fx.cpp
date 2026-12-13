@@ -500,7 +500,7 @@ struct DmoState {
     bool in_set = false, out_set = false;
     bool attached = false;   /* on a buffer: the types are the buffer's format and stay */
     unsigned mix_rate = 0;   /* device mixing rate while attached to a buffer */
-    std::mutex pm;           /* parameter changes: SetParam's read-modify-write is atomic against SetAllParameters */
+    pthread_mutex_t pm = PTHREAD_MUTEX_INITIALIZER;           /* parameter changes: SetParam's read-modify-write is atomic against SetAllParameters */
     IMediaBuffer *held = nullptr;   /* ProcessInput's buffer until ProcessOutput used it up */
     DWORD held_pos = 0;
     std::vector<float> scratch;
@@ -870,7 +870,7 @@ public:
         if (!v) return E_POINTER;
         if (i >= st->nparams) return E_INVALIDARG;
         uint32_t w[16];
-        std::lock_guard<std::mutex> l(st->pm);
+        tt::ScopedLock l(st->pm);
         st->get(st->owner, w);
         if (st->params[i].type == MPT_FLOAT_) memcpy(v, &w[i], 4);
         else *v = (float)(int32_t)w[i];
@@ -882,7 +882,7 @@ public:
         const ParamDesc &d = st->params[i];
         if (!(v >= d.min && v <= d.max)) return E_INVALIDARG;
         uint32_t w[16];
-        std::lock_guard<std::mutex> l(st->pm);   /* bug: a SetAllParameters in between was lost */
+        tt::ScopedLock l(st->pm);   /* bug: a SetAllParameters in between was lost */
         st->get(st->owner, w);
         if (d.type == MPT_FLOAT_) memcpy(&w[i], &v, 4);
         else w[i] = (uint32_t)(int32_t)lrintf(v);
@@ -1065,7 +1065,7 @@ public:
         if (l) pthread_mutex_unlock(l);
         return S_OK;
     }
-    HRESULT WINAPI SetAllParameters(const P *p) override { std::lock_guard<std::mutex> g(dmo.st.pm); return apply(p); }
+    HRESULT WINAPI SetAllParameters(const P *p) override { tt::ScopedLock g(dmo.st.pm); return apply(p); }
     HRESULT WINAPI GetAllParameters(P *p) override
     {
         if (!p) return E_POINTER;
@@ -1157,12 +1157,12 @@ public:
         locked([&] { core.p = *p; core.update(); });
         return S_OK;
     }
-    HRESULT WINAPI SetAllParameters(const DSFXI3DL2Reverb *p) override { std::lock_guard<std::mutex> g(dmo.st.pm); return apply(p); }
+    HRESULT WINAPI SetAllParameters(const DSFXI3DL2Reverb *p) override { tt::ScopedLock g(dmo.st.pm); return apply(p); }
     HRESULT WINAPI GetAllParameters(DSFXI3DL2Reverb *p) override { if (!p) return E_POINTER; locked([&] { *p = core.p; }); return S_OK; }
     HRESULT WINAPI SetPreset(DWORD preset) override
     {
         if (preset >= sizeof i3dl2_presets / sizeof *i3dl2_presets) return E_INVALIDARG;
-        std::lock_guard<std::mutex> g(dmo.st.pm);
+        tt::ScopedLock g(dmo.st.pm);
         locked([&] { core.p = i3dl2_presets[preset]; core.preset = preset; core.update(); });
         return S_OK;
     }

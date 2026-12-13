@@ -246,7 +246,7 @@ struct regtx_state {
 };
 
 struct KtmRegistry {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     bool frozen = false;
     std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> txs;
     std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> tms;

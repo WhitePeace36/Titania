@@ -1333,6 +1333,7 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     tt_thread *t = tt_current();
     extern void tt_thread_teardown(tt_thread *t);
     tt_thread_teardown(t);
+    thread_teardown_subsys(t);
     for (;;) {
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);

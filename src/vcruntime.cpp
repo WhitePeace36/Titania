@@ -142,7 +142,7 @@ std::string undecorate_type(const char *mangled)
     return u.ok && !*u.p ? r : std::string(mangled);
 }
 
-std::mutex names_lock;
+pthread_mutex_t names_lock = PTHREAD_MUTEX_INITIALIZER;
 struct cached_name { void *list; type_info_data *owner; char *name; };
 std::vector<cached_name> name_cache;                          /* for __std_type_info_destroy_list */
 
@@ -424,7 +424,7 @@ static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
     memcpy(s, n.c_str(), n.size() + 1);
     char *expected = nullptr;
     if (!__atomic_compare_exchange_n(&d->undecorated, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_heap_free(s); return expected; }
-    std::lock_guard<std::mutex> l(names_lock);
+    tt::ScopedLock l(names_lock);
     name_cache.push_back({ nullptr, d, s });
     return s;
 }
@@ -1468,7 +1468,7 @@ static TI_THISCALL void type_info_dtor(type_info_ *self)
     if (n) {
         bool owned = false;
         {
-            std::lock_guard<std::mutex> l(names_lock);
+            tt::ScopedLock l(names_lock);
             for (size_t i = 0; i < name_cache.size(); i++) {
                 if (name_cache[i].name == n) {
                     name_cache.erase(name_cache.begin() + (long)i);

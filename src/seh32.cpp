@@ -1394,6 +1394,7 @@ void tt_seh_init(void)
     sa.sa_sigaction = fault_handler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIG_SUSPEND);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
     for (int s : sigs) sigaction(s, &sa, &prev_actions[s]);
 }

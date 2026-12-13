@@ -65,7 +65,7 @@ static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
     HMODULE out;
     return gmh(4 /* FROM_ADDRESS */ | (flags & 1 ? 1 /* PIN */ : 0), h, &out) ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
-namespace tt_loader { void *module_base_by_addr(const void *addr); }   /* loader.cpp */
+namespace tt_loader { void *module_base_by_addr(const void *addr); void release_module(tt_module *m); }   /* loader.cpp, loader_api.cpp */
 static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABLE_ENTRY **out)
 {
     if (!out) return ST_ACCESS_VIOLATION;
@@ -86,10 +86,19 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     tt::ScopedLock l(tt_loader_lock);
     PEB_LDR_DATA *ldr = *(PEB_LDR_DATA **)(tt_peb + PEB_Ldr);
     if (!ldr) return ST_SUCCESS;
-    std::vector<LDR_DATA_TABLE_ENTRY *> all;
-    for (LIST_ENTRY *e = ldr->InLoadOrderModuleList.Flink; e && e != &ldr->InLoadOrderModuleList; e = e->Flink) all.push_back((LDR_DATA_TABLE_ENTRY *)e);
+    /* Pin dynamic modules before invoking cb so re-entrant FreeLibrary inside cb cannot free LDR_DATA_TABLE_ENTRY mid-walk. */
+    struct enum_item { LDR_DATA_TABLE_ENTRY *entry; tt_module *mod; };
+    std::vector<enum_item> all;
+    for (LIST_ENTRY *e = ldr->InLoadOrderModuleList.Flink; e && e != &ldr->InLoadOrderModuleList; e = e->Flink) {
+        LDR_DATA_TABLE_ENTRY *d = (LDR_DATA_TABLE_ENTRY *)e;
+        tt_module *m = d->DllBase ? tt::find_module_by_addr_locked(d->DllBase) : nullptr;
+        if (m && m->ldr == d && !m->builtin && !m->pinned && m != tt_main_module && m->refcount > 0) m->refcount++;
+        else m = nullptr;
+        all.push_back({ d, m });
+    }
     BOOLEAN stop = FALSE;
-    for (LDR_DATA_TABLE_ENTRY *e : all) { tt::AppCall app; cb(e, ctx, &stop); if (stop) break; }
+    for (const enum_item &it : all) { tt::AppCall app; cb(it.entry, ctx, &stop); if (stop) break; }
+    for (const enum_item &it : all) if (it.mod) tt_loader::release_module(it.mod);
     return ST_SUCCESS;
 }
 /* RTL_PROCESS_MODULES { NumberOfModules; RTL_PROCESS_MODULE_INFORMATION Modules[] } */

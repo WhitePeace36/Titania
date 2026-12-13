@@ -364,7 +364,7 @@ struct WNetExtError {
 };
 
 struct MprState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<WNetConn> conns;
     uintptr_t next_enum_id = 0x4D500001u;
     std::unordered_map<HANDLE, WNetEnumState> enums;
@@ -475,7 +475,7 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
     }
 
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
 
     DWORD rflags = 0;
     if (local.empty() && (flags & CONNECT_REDIRECT_)) {
@@ -545,7 +545,7 @@ static DWORD resolve_universal_core(const std::u16string &path, std::u16string &
     if (path.size() >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':') {
         std::u16string drv = upper_u16(path.substr(0, 2));
         auto &st = mpr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         WNetConn *c = st.find_by_local_locked(drv);
         if (!c) return WN_NOT_CONNECTED_;
         conn = c->remote_name;
@@ -663,7 +663,7 @@ static DWORD cancel_connection_core(const std::u16string &name)
 {
     if (name.empty()) return wnet_ret(WN_BAD_VALUE_);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     for (auto it = st.conns.begin(); it != st.conns.end(); ++it) {
         if ((!it->local_name.empty() && ieq_u16(it->local_name, name)) || ieq_u16(it->remote_name, name)) {
             st.conns.erase(it);
@@ -705,7 +705,7 @@ static WINAPI DWORD tt_WNetClearConnections(HWND owner)
 {
     (void)owner;
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.conns.clear();
     return WN_NO_ERROR_;
 }
@@ -719,7 +719,7 @@ static WINAPI DWORD tt_WNetSetConnectionW(LPCWSTR name, DWORD property, LPVOID v
     if (!read_guest_wstr(name, s, 4096)) return wnet_ret(WN_BAD_POINTER_);
     DWORD v = *(const DWORD *)value;
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     WNetConn *c = st.find_conn_locked(s);
     if (!c) return wnet_ret(WN_NOT_CONNECTED_);
     c->persistent = (v != 0);
@@ -735,7 +735,7 @@ static WINAPI DWORD tt_WNetSetConnectionA(LPCSTR name, DWORD property, LPVOID va
     if (!read_guest_astr_as_u16(name, s, 4096)) return wnet_ret(WN_BAD_POINTER_);
     DWORD v = *(const DWORD *)value;
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     WNetConn *c = st.find_conn_locked(s);
     if (!c) return wnet_ret(WN_NOT_CONNECTED_);
     c->persistent = (v != 0);
@@ -750,7 +750,7 @@ static WINAPI DWORD tt_WNetRestoreConnectionW(HWND hwnd, LPCWSTR device)
     if (!read_guest_wstr(device, s, 256)) return wnet_ret(WN_BAD_POINTER_);
     if (s.empty()) return WN_NO_ERROR_;
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     return st.find_conn_locked(s) ? WN_NO_ERROR_ : wnet_ret(WN_NOT_CONNECTED_);
 }
 
@@ -762,7 +762,7 @@ static WINAPI DWORD tt_WNetRestoreConnectionA(HWND hwnd, LPCSTR device)
     if (!read_guest_astr_as_u16(device, s, 256)) return wnet_ret(WN_BAD_POINTER_);
     if (s.empty()) return WN_NO_ERROR_;
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     return st.find_conn_locked(s) ? WN_NO_ERROR_ : wnet_ret(WN_NOT_CONNECTED_);
 }
 
@@ -782,7 +782,7 @@ static WINAPI DWORD tt_WNetGetConnectionW(LPCWSTR localName, LPWSTR remoteName, 
     std::u16string rem;
     {
         auto &st = mpr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         WNetConn *c = st.find_by_local_locked(loc);
         if (!c) return wnet_ret(WN_NOT_CONNECTED_);
         rem = c->remote_name;
@@ -802,7 +802,7 @@ static WINAPI DWORD tt_WNetGetConnectionA(LPCSTR localName, LPSTR remoteName, LP
     std::u16string rem;
     {
         auto &st = mpr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         WNetConn *c = st.find_by_local_locked(loc);
         if (!c) return wnet_ret(WN_NOT_CONNECTED_);
         rem = c->remote_name;
@@ -918,7 +918,7 @@ static DWORD get_user_core(const std::u16string &name, std::u16string &user_out)
         return WN_NO_ERROR_;
     }
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     WNetConn *c = st.find_conn_locked(name);
     if (!c) return WN_NOT_CONNECTED_;
     user_out = c->username;
@@ -966,7 +966,7 @@ static DWORD open_enum_core(DWORD scope, DWORD type, DWORD usage, bool has_res,
 
     WNetEnumState es;
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
 
     if (scope == RESOURCE_CONNECTED_ || scope == RESOURCE_REMEMBERED_ || scope == RESOURCE_RECENT_) {
         for (const auto &c : st.conns) {
@@ -1075,7 +1075,7 @@ static WINAPI DWORD tt_WNetEnumResourceW(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
     if (cap > 0 && (!lpBuffer || !tt_mem_writable(lpBuffer, cap))) return wnet_ret(WN_BAD_POINTER_);
 
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.enums.find(hEnum);
     if (it == st.enums.end()) return wnet_ret(WN_BAD_HANDLE_);
     auto &es = it->second;
@@ -1154,7 +1154,7 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
     if (cap > 0 && (!lpBuffer || !tt_mem_writable(lpBuffer, cap))) return wnet_ret(WN_BAD_POINTER_);
 
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.enums.find(hEnum);
     if (it == st.enums.end()) return wnet_ret(WN_BAD_HANDLE_);
     auto &es = it->second;
@@ -1225,7 +1225,7 @@ static WINAPI DWORD tt_WNetCloseEnum(HANDLE hEnum)
 {
     if (!hEnum) return wnet_ret(WN_BAD_HANDLE_);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.enums.find(hEnum);
     if (it == st.enums.end()) return wnet_ret(WN_BAD_HANDLE_);
     st.enums.erase(it);
@@ -1609,7 +1609,7 @@ static WINAPI DWORD tt_WNetGetLastErrorW(LPDWORD lpError, LPWSTR lpErrorBuf, DWO
     WNetExtError ex{};
     {
         auto &st = mpr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.ext_errors.find(cur_tid_key());
         if (it != st.ext_errors.end()) ex = it->second;
     }
@@ -1639,7 +1639,7 @@ static WINAPI DWORD tt_WNetGetLastErrorA(LPDWORD lpError, LPSTR lpErrorBuf, DWOR
     WNetExtError ex{};
     {
         auto &st = mpr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.ext_errors.find(cur_tid_key());
         if (it != st.ext_errors.end()) ex = it->second;
     }
@@ -1718,7 +1718,7 @@ static DWORD conn_perf_core(const std::u16string &loc, const std::u16string &rem
     bool connected = false;
     {
         auto &st = mpr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         if (!loc.empty() && st.find_by_local_locked(upper_u16(loc))) connected = true;
         else if (!rem.empty() && st.find_conn_locked(rem)) connected = true;
     }
@@ -1866,7 +1866,7 @@ static WINAPI DWORD tt_NPSSetExtendedErrorA(DWORD netSpecificError, LPSTR lpExte
     if (lpExtendedErrorText && !read_guest_astr_as_u16(lpExtendedErrorText, text, 4096))
         return wnet_ret(WN_BAD_POINTER_);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto &ex = st.ext_errors[cur_tid_key()];
     ex.code = netSpecificError;
     ex.text = std::move(text);
@@ -1879,7 +1879,7 @@ static WINAPI void tt_NPSSetCustomTextA(LPSTR lpCustomErrorText)
     std::string text;
     if (lpCustomErrorText && !read_guest_astr_raw(lpCustomErrorText, text, 4096)) return;
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.nps_custom_text[cur_tid_key()] = std::move(text);
 }
 
@@ -1957,7 +1957,7 @@ static WINAPI DWORD tt_NPSNotifyRegisterA(DWORD notifyType, void *pfNotifyCallBa
     if (!pfNotifyCallBack) return wnet_ret(WN_BAD_POINTER_);
     if (notifyType > 3) return wnet_ret(WN_BAD_VALUE_);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.nps_notifies[pfNotifyCallBack] = notifyType;
     return WN_NO_ERROR_;
 }
@@ -1966,7 +1966,7 @@ static WINAPI void *tt_NPSNotifyGetContextA(void *pfNotifyCallBack)
 {
     if (!pfNotifyCallBack) return nullptr;
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.nps_notifies.find(pfNotifyCallBack);
     return it != st.nps_notifies.end() ? (void *)(uintptr_t)(it->second + 1u) : nullptr;
 }
@@ -1992,7 +1992,7 @@ static WINAPI DWORD tt_PwdGetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, 
     std::u16string prov;
     if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.pwd_status.find(pwd_status_key(prov, dwIndex));
     *status = (it != st.pwd_status.end()) ? it->second : 0u;
     return WN_NO_ERROR_;
@@ -2004,7 +2004,7 @@ static WINAPI DWORD tt_PwdGetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, L
     std::u16string prov;
     if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.pwd_status.find(pwd_status_key(prov, dwIndex));
     *status = (it != st.pwd_status.end()) ? it->second : 0u;
     return WN_NO_ERROR_;
@@ -2015,7 +2015,7 @@ static WINAPI DWORD tt_PwdSetPasswordStatusW(LPCWSTR lpProvider, DWORD dwIndex, 
     std::u16string prov;
     if (!read_guest_wstr(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.pwd_status[pwd_status_key(prov, dwIndex)] = status;
     return WN_NO_ERROR_;
 }
@@ -2025,7 +2025,7 @@ static WINAPI DWORD tt_PwdSetPasswordStatusA(LPCSTR lpProvider, DWORD dwIndex, D
     std::u16string prov;
     if (!read_guest_astr_as_u16(lpProvider, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.pwd_status[pwd_status_key(prov, dwIndex)] = status;
     return WN_NO_ERROR_;
 }
@@ -2071,7 +2071,7 @@ static WINAPI DWORD tt_WNetCachePassword(LPSTR pbResource, WORD cbResource, LPST
     std::vector<uint8_t> val;
     if (cbPassword) val.assign((const uint8_t *)pbPassword, (const uint8_t *)pbPassword + cbPassword);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.pw_cache.find(key);
     if (it != st.pw_cache.end() && !it->second.empty())
         explicit_bzero(it->second.data(), it->second.size());
@@ -2162,7 +2162,7 @@ static WINAPI DWORD tt_WNetGetCachedPassword(LPSTR pbResource, WORD cbResource, 
     bool found = false;
     {
         auto &st = mpr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.pw_cache.find(key);
         if (it != st.pw_cache.end()) {
             val = it->second;
@@ -2189,7 +2189,7 @@ static WINAPI UINT tt_WNetRemoveCachedPassword(LPSTR pbResource, WORD cbResource
     if (!pbResource || !tt_mem_readable(pbResource, cbResource)) return wnet_ret(WN_BAD_POINTER_);
     std::string key = pw_cache_key(pbResource, cbResource, nType);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.pw_cache.find(key);
     if (it == st.pw_cache.end()) return wnet_ret(WN_NOT_CONNECTED_);
     if (!it->second.empty()) explicit_bzero(it->second.data(), it->second.size());
@@ -2215,7 +2215,7 @@ static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYT
     std::vector<SnapEntry> snap;
     {
         auto &st = mpr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         for (const auto &kv : st.pw_cache) {
             if (kv.first.size() < 2 || kv.first[1] != ':') continue;
             BYTE etype = (BYTE)kv.first[0];
@@ -2449,7 +2449,7 @@ static WINAPI void tt_WNetSetLastErrorW(DWORD err, LPWSTR lpError, LPWSTR lpProv
     if (lpError) read_guest_wstr(lpError, ex.text, 4096);
     if (lpProviders) read_guest_wstr(lpProviders, ex.provider, 4096);
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.ext_errors[cur_tid_key()] = std::move(ex);
 }
 static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProviders)
@@ -2465,7 +2465,7 @@ static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProvid
         if (read_guest_astr(lpProviders, s, 4096)) ex.provider = acp_to_u16(s);
     }
     auto &st = mpr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.ext_errors[cur_tid_key()] = std::move(ex);
 }
 static WINAPI DWORD tt_WNetGetProviderTypeW(LPCWSTR lpProvider, LPDWORD lpNetType)

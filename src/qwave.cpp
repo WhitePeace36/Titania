@@ -34,7 +34,7 @@ const int dscp_of[TYPES] = { 0, 8, 40, 40, 56, 56 };
 struct member { SOCKET s; uint64_t serial; int old; };
 struct flow { DWORD id; int type; std::vector<member> socks; };
 struct qos { HANDLE h; DWORD next_id; std::vector<flow> flows; };
-std::mutex lock;
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<qos *> handles;
 uintptr_t handle_seq;   /* lock: handles are counted, never reused (review 117 L9: the heap pointer was the handle, so a
                          * closed one could name a later handle allocated at the same address) */
@@ -71,7 +71,7 @@ static WINAPI BOOL tt_QOSCreateHandle(QOS_VERSION *v, HANDLE *out)
     if (!v || !out || v->MajorVersion != 1 || v->MinorVersion != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     qos *q = new (std::nothrow) qos{ nullptr, 1, {} };
     if (!q) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    { std::lock_guard<std::mutex> g(lock); q->h = (HANDLE)(++handle_seq << 2); handles.push_back(q); }
+    { tt::ScopedLock g(lock); q->h = (HANDLE)(++handle_seq << 2); handles.push_back(q); }
     *out = q->h;
     return TRUE;
 }
@@ -80,7 +80,7 @@ static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
 {
     qos *q;
     {
-        std::lock_guard<std::mutex> g(lock);
+        tt::ScopedLock g(lock);
         q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         handles.erase(std::find(handles.begin(), handles.end(), q));
@@ -93,7 +93,7 @@ static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
 static WINAPI BOOL tt_QOSAddSocketToFlow(HANDLE h, SOCKET s, void *dest, int type, DWORD flags, DWORD *flow_id)
 {
     (void)dest;   /* the destination selects the flow's path for bandwidth estimation, which is not done */
-    std::lock_guard<std::mutex> g(lock);
+    tt::ScopedLock g(lock);
     qos *q = find(h);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!flow_id || type < 0 || type >= TYPES || (flags & ~(DWORD)NON_ADAPTIVE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -117,7 +117,7 @@ static WINAPI BOOL tt_QOSAddSocketToFlow(HANDLE h, SOCKET s, void *dest, int typ
 
 static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id, DWORD flags)
 {
-    std::lock_guard<std::mutex> g(lock);
+    tt::ScopedLock g(lock);
     qos *q = find(h);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (flags || (!s && !flow_id)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -150,7 +150,7 @@ enum { SET_TRAFFIC_TYPE = 0, SET_OUTGOING_RATE = 1, SET_OUTGOING_DSCP = 2 };
 static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, void *buf, DWORD flags, void *ov)
 {
     (void)ov;
-    std::lock_guard<std::mutex> g(lock);
+    tt::ScopedLock g(lock);
     qos *q = find(h);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     flow *f = find_flow(q, flow_id);
@@ -171,7 +171,7 @@ static WINAPI BOOL tt_QOSSetFlow(HANDLE h, DWORD flow_id, int op, ULONG size, vo
 /* the handle's flow ids (QOS_FLOWID each); *size: the bytes needed */
 static WINAPI BOOL tt_QOSEnumerateFlows(HANDLE h, ULONG *size, void *buf)
 {
-    std::lock_guard<std::mutex> g(lock);
+    tt::ScopedLock g(lock);
     qos *q = find(h);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -183,7 +183,7 @@ static WINAPI BOOL tt_QOSEnumerateFlows(HANDLE h, ULONG *size, void *buf)
 }
 static BOOL not_supported(HANDLE h)
 {
-    std::lock_guard<std::mutex> g(lock);
+    tt::ScopedLock g(lock);
     tt_set_last_error(find(h) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE);
     return FALSE;
 }
@@ -194,7 +194,7 @@ static WINAPI BOOL tt_QOSStopTrackingClient(HANDLE h, void *, DWORD) { return no
 /* nothing is ever pending */
 static WINAPI BOOL tt_QOSCancel(HANDLE h, void *ov)
 {
-    std::lock_guard<std::mutex> g(lock);
+    tt::ScopedLock g(lock);
     tt_set_last_error(!find(h) ? ERROR_INVALID_HANDLE : !ov ? ERROR_INVALID_PARAMETER : ERROR_NOT_FOUND);
     return FALSE;
 }
@@ -210,7 +210,7 @@ static WINAPI DWORD tt_QDLHPathDiagnostics(HANDLE h, void *path_info, DWORD flag
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return ERROR_INVALID_PARAMETER;
     }
-    std::lock_guard<std::mutex> g(lock);
+    tt::ScopedLock g(lock);
     DWORD err = (!h || !find(h)) ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED;
     tt_set_last_error(err);
     return err;
@@ -226,7 +226,7 @@ static WINAPI DWORD tt_QDLHStartDiagnosingPath(HANDLE h, void *target, void *ctx
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return ERROR_INVALID_PARAMETER;
     }
-    std::lock_guard<std::mutex> g(lock);
+    tt::ScopedLock g(lock);
     DWORD err = (!h || !find(h)) ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED;
     tt_set_last_error(err);
     return err;

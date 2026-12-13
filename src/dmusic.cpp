@@ -1238,7 +1238,7 @@ public:
 
 /* Embedded tear-off helper: delegates AddRef/Release/QI to owning DMUnknown (preserves IUnknown identity!) */
 struct DmObjectCore {
-    std::mutex mtx;
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
     GUID clsid = {};
     DMUS_OBJECTDESC_ desc = {};
     std::vector<uint8_t> raw_data;
@@ -1262,7 +1262,7 @@ struct DmObjectCore {
         if (!tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_POINTER;
         DMUS_OBJECTDESC_ snap = {};
         {
-            std::lock_guard<std::mutex> l(mtx);
+            tt::ScopedLock l(mtx);
             snap = desc;
             snap.dwSize = sizeof(DMUS_OBJECTDESC_);
             snap.guidClass = clsid;
@@ -1288,7 +1288,7 @@ struct DmObjectCore {
         DWORD keep = in.dwValidData & SUPPORTED;
         bool stripped = (in.dwValidData & ~SUPPORTED) != 0;
         {
-            std::lock_guard<std::mutex> l(mtx);
+            tt::ScopedLock l(mtx);
             if (keep & DMUS_OBJ_OBJECT_)   desc.guidObject = in.guidObject;
             if (keep & DMUS_OBJ_NAME_)     { memcpy(desc.wszName, in.wszName, sizeof(desc.wszName)); desc.wszName[DMUS_MAX_NAME_ - 1] = 0; }
             if (keep & DMUS_OBJ_CATEGORY_) { memcpy(desc.wszCategory, in.wszCategory, sizeof(desc.wszCategory)); desc.wszCategory[DMUS_MAX_CATEGORY_ - 1] = 0; }
@@ -1388,7 +1388,7 @@ struct DmObjectCore {
 
     HRESULT is_dirty()
     {
-        std::lock_guard<std::mutex> l(mtx);
+        tt::ScopedLock l(mtx);
         return dirty ? S_OK : S_FALSE;
     }
 
@@ -1402,7 +1402,7 @@ struct DmObjectCore {
         parsed.guidClass = clsid;
         parse_riff_metadata(loaded, parsed);
         {
-            std::lock_guard<std::mutex> l(mtx);
+            tt::ScopedLock l(mtx);
             raw_data = loaded;
             dirty = false;
             desc.dwValidData |= DMUS_OBJ_LOADED_;
@@ -1419,7 +1419,7 @@ struct DmObjectCore {
         if (!pStm || !tt_mem_readable(pStm, sizeof(void *))) return E_POINTER;
         std::vector<uint8_t> snap;
         {
-            std::lock_guard<std::mutex> l(mtx);
+            tt::ScopedLock l(mtx);
             snap = raw_data;
         }
         size_t off = 0;
@@ -1432,7 +1432,7 @@ struct DmObjectCore {
             off += wrote;
         }
         if (fClearDirty) {
-            std::lock_guard<std::mutex> l(mtx);
+            tt::ScopedLock l(mtx);
             dirty = false;
         }
         return S_OK;
@@ -1441,7 +1441,7 @@ struct DmObjectCore {
     HRESULT get_size_max(uint64_t *pcbSize)
     {
         if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx);
+        tt::ScopedLock l(mtx);
         *pcbSize = (uint64_t)raw_data.size();
         return S_OK;
     }
@@ -1593,7 +1593,7 @@ public:
 };
 
 class DirectMusicSynthObj final : public DMComBase<DirectMusicSynthObj, IDirectMusicSynth8_> {
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     SynthKsTearOff ks_tearoff_;
     bool open_ = false;
     bool active_ = false;
@@ -1617,7 +1617,7 @@ public:
     {
         ComRef<IDirectMusicSynthSink_> sk;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             sk = std::move(sink_);
         }
         if (sk) (void)sk.get()->Init(nullptr);
@@ -1644,19 +1644,19 @@ public:
 
     DWORD current_sample_rate()
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         return sample_rate_;
     }
 
     DWORD current_channels()
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         return audio_channels_;
     }
 
     DWORD current_channel_groups()
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         return channel_groups_;
     }
 
@@ -1691,10 +1691,10 @@ public:
             } else if (guid_eq(prop.Set, GUID_DMUS_PROP_MemorySize_)) {
                 val = DMUS_PC_SYSTEMMEMORY_;
             } else if (guid_eq(prop.Set, GUID_DMUS_PROP_Effects_)) {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 val = effect_flags_;
             } else if (guid_eq(prop.Set, GUID_DMUS_PROP_Volume_)) {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 val = (DWORD)volume_;
             } else {
                 return DMUS_E_UNKNOWN_PROPERTY_;
@@ -1709,12 +1709,12 @@ public:
             DWORD val = 0;
             memcpy(&val, PropertyData, sizeof(DWORD));
             if (guid_eq(prop.Set, GUID_DMUS_PROP_Volume_)) {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 volume_ = (LONG)val;
                 return S_OK;
             }
             if (guid_eq(prop.Set, GUID_DMUS_PROP_Effects_)) {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 effect_flags_ = val;
                 return S_OK;
             }
@@ -1725,7 +1725,7 @@ public:
 
     HRESULT WINAPI Open(DMUS_PORTPARAMS8_ *pPortParams) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (open_) return DMUS_E_ALREADYOPEN_;
         DWORD voices = 64, cgroups = 1, ch = 2, rate = 22050, fx = 0;
         bool modified = false;
@@ -1780,7 +1780,7 @@ public:
 
     HRESULT WINAPI Close() override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_ALREADYCLOSED_;
         open_ = false;
         if (engine_) { delete engine_; engine_ = nullptr; }
@@ -1792,7 +1792,7 @@ public:
     HRESULT WINAPI SetNumChannelGroups(DWORD dwGroups) override
     {
         if (dwGroups == 0 || dwGroups > 1000) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         channel_groups_ = dwGroups;
         return S_OK;
@@ -1803,7 +1803,7 @@ public:
         if (!phDownload || !tt_mem_writable(phDownload, sizeof(HANDLE))) return E_POINTER;
         if (!pbFree || !tt_mem_writable(pbFree, sizeof(BOOL))) return E_POINTER;
         if (!pvData || !tt_mem_readable(pvData, 4)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         if (downloads_.size() >= 65536) return E_OUTOFMEMORY;
         uintptr_t id = next_dl_handle_++;
@@ -1817,7 +1817,7 @@ public:
     {
         bool found = false;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
             auto it = downloads_.find((uintptr_t)hDownload);
             if (it != downloads_.end()) {
@@ -1838,7 +1838,7 @@ public:
         std::vector<BYTE> copy(cbBuffer);
         memcpy(copy.data(), pbBuffer, cbBuffer);
 
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         if (!engine_) return S_OK;
 
@@ -1875,7 +1875,7 @@ public:
         if (!tt_mem_writable(pStats, out_sz)) return E_POINTER;
         DMUS_SYNTHSTATS8_ st = {};
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             st.dwSize = (DWORD)out_sz;
             st.dwValidStats = DMUS_SYNTHSTATS_VOICES_ | DMUS_SYNTHSTATS_TOTAL_CPU_ | DMUS_SYNTHSTATS_FREE_MEMORY_;
             st.dwVoices = engine_ ? engine_->active_voices() : 0;
@@ -1905,7 +1905,7 @@ public:
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             old = std::move(master_clock_);
             master_clock_ = std::move(next);
         }
@@ -1917,7 +1917,7 @@ public:
         if (!probe_out_ptr((void **)ppClock)) return E_POINTER;
         ComRef<IDirectMusicSynthSink_> sk;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             sk = sink_;
         }
         if (!sk) return DMUS_E_NOSYNTHSINK_;
@@ -1928,7 +1928,7 @@ public:
     {
         ComRef<IDirectMusicSynthSink_> sk;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             sk = sink_;
             if (!fEnable) {
                 if (!active_) return S_FALSE;
@@ -1944,7 +1944,7 @@ public:
         HRESULT hr = sk.get()->Activate(fEnable);
         if (fEnable) {
             if (hr < 0) return DMUS_E_SYNTHNOTCONFIGURED_;
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             active_ = true;
             return S_OK;
         }
@@ -1957,7 +1957,7 @@ public:
         ComRef<IDirectMusicSynthSink_> next = ComRef<IDirectMusicSynthSink_>::retain(pSynthSink);
         ComRef<IDirectMusicSynthSink_> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             old = std::move(sink_);
             sink_ = next;
         }
@@ -1969,7 +1969,7 @@ public:
     HRESULT WINAPI Render(int16_t *pBuffer, DWORD dwLength, int64_t) override
     {
         if (dwLength == 0) return S_OK;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         if (!active_) return DMUS_E_SYNTHINACTIVE_;
         if (dwLength > 4u * 1024u * 1024u) return E_INVALIDARG;
@@ -2014,7 +2014,7 @@ public:
     HRESULT WINAPI SetChannelPriority(DWORD dwChannelGroup, DWORD dwChannel, DWORD dwPriority) override
     {
         if (dwChannel >= 16) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         chan_priority_[((uint64_t)dwChannelGroup << 4) | dwChannel] = dwPriority;
         return S_OK;
     }
@@ -2023,7 +2023,7 @@ public:
     {
         if (!pdwPriority || !tt_mem_writable(pdwPriority, sizeof(DWORD))) return E_POINTER;
         if (dwChannel >= 16) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         auto it = chan_priority_.find(((uint64_t)dwChannelGroup << 4) | dwChannel);
         *pdwPriority = (it != chan_priority_.end()) ? it->second : 0x80000000u;
         return S_OK;
@@ -2033,7 +2033,7 @@ public:
     {
         if (!pdwWaveFormatExSize || !tt_mem_writable(pdwWaveFormatExSize, sizeof(DWORD))) return E_POINTER;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         }
         DWORD in_sz = *pdwWaveFormatExSize;
@@ -2048,7 +2048,7 @@ public:
         if (!tt_mem_writable(pWaveFormatEx, sizeof(WAVEFORMATEX_dm))) return E_POINTER;
         WAVEFORMATEX_dm wf = {};
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             wf.wFormatTag = 1; /* WAVE_FORMAT_PCM */
             wf.nChannels = (WORD)audio_channels_;
             wf.nSamplesPerSec = sample_rate_;
@@ -2071,7 +2071,7 @@ public:
 
     HRESULT WINAPI PlayVoice(REFERENCE_TIME, DWORD dwVoiceId, DWORD, DWORD, DWORD, LONG, LONG, SAMPLE_TIME_ stStart, SAMPLE_TIME_, SAMPLE_TIME_) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
         active_voices_map_[dwVoiceId] = stStart;
         return S_OK;
@@ -2079,7 +2079,7 @@ public:
 
     HRESULT WINAPI StopVoice(REFERENCE_TIME, DWORD dwVoiceId) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         active_voices_map_.erase(dwVoiceId);
         return S_OK;
     }
@@ -2093,7 +2093,7 @@ public:
             return E_INVALIDARG;
         if (!dwVoice || !tt_mem_readable(dwVoice, in_bytes)) return E_POINTER;
         if (!dwVoiceState || !tt_mem_writable(dwVoiceState, out_bytes)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (DWORD i = 0; i < cbVoice; i++) {
             auto it = active_voices_map_.find(dwVoice[i]);
             DMUS_VOICE_STATE_ vs = {};
@@ -2156,7 +2156,7 @@ public:
 };
 
 class DirectMusicSynthSinkObj final : public DMComBase<DirectMusicSynthSinkObj, IDirectMusicSynthSink_> {
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     SinkKsTearOff ks_tearoff_;
     IDirectMusicSynth8_ *synth_ = nullptr; /* non-owning weak ref; Windows Init(pSynth) does not AddRef */
     ComRef<DMReferenceClock> master_clock_;
@@ -2201,7 +2201,7 @@ public:
             }
         }
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             synth_ = pSynth;
             sample_rate_ = rate;
             channels_ = ch;
@@ -2215,7 +2215,7 @@ public:
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             old = std::move(master_clock_);
             master_clock_ = std::move(next);
         }
@@ -2227,7 +2227,7 @@ public:
         if (!probe_out_ptr((void **)ppClock)) return E_POINTER;
         ComRef<DMReferenceClock> clk;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             clk = master_clock_;
         }
         if (clk) { clk.get()->AddRef(); *ppClock = clk.get(); return S_OK; }
@@ -2239,7 +2239,7 @@ public:
 
     HRESULT WINAPI Activate(BOOL fEnable) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         active_ = (fEnable != FALSE);
         return S_OK;
     }
@@ -2248,7 +2248,7 @@ public:
     {
         if (!prfTime || !tt_mem_writable(prfTime, sizeof(REFERENCE_TIME))) return E_POINTER;
         DWORD rate = 22050;
-        { std::lock_guard<std::mutex> l(mtx_); rate = sample_rate_; }
+        { tt::ScopedLock l(mtx_); rate = sample_rate_; }
         if (rate == 0) rate = 22050;
         *prfTime = mul_div_i64(llSampleTime, 10000000, (int64_t)rate);
         return S_OK;
@@ -2258,7 +2258,7 @@ public:
     {
         if (!pllSampleTime || !tt_mem_writable(pllSampleTime, sizeof(int64_t))) return E_POINTER;
         DWORD rate = 22050;
-        { std::lock_guard<std::mutex> l(mtx_); rate = sample_rate_; }
+        { tt::ScopedLock l(mtx_); rate = sample_rate_; }
         *pllSampleTime = mul_div_i64(rfTime, (int64_t)rate, 10000000);
         return S_OK;
     }
@@ -2273,7 +2273,7 @@ public:
         ComRef<DMUnknown> next_buf = ComRef<DMUnknown>::retain(buf);
         ComRef<DMUnknown> old_ds, old_buf;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             old_ds = std::move(dsound_); dsound_ = std::move(next_ds);
             old_buf = std::move(dsbuf_); dsbuf_ = std::move(next_buf);
         }
@@ -2283,7 +2283,7 @@ public:
     HRESULT WINAPI GetDesiredBufferSize(DWORD *pdwBufferSizeInSamples) override
     {
         if (!pdwBufferSizeInSamples || !tt_mem_writable(pdwBufferSizeInSamples, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         DWORD rc = 0, total = 0;
         if (!tt::checked_mul(sample_rate_, channels_, &rc) || !tt::checked_mul(rc, (DWORD)2u, &total))
             return E_INVALIDARG;
@@ -2299,7 +2299,7 @@ ULONG   WINAPI SinkKsTearOff::Release() { return outer_->Release(); }
 /* ================================================================== dmusic.dll */
 
 class DirectMusicBufferObj final : public DMComBase<DirectMusicBufferObj, IDirectMusicBuffer_> {
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     GUID format_ = KSDATAFORMAT_SUBTYPE_MIDI_;
     std::vector<BYTE> data_;
     DWORD used_ = 0;
@@ -2322,14 +2322,14 @@ public:
     }
     HRESULT WINAPI Flush() override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         used_ = 0; read_pos_ = 0;
         return S_OK;
     }
     HRESULT WINAPI TotalTime(REFERENCE_TIME *prtTime) override
     {
         if (!prtTime || !tt_mem_writable(prtTime, sizeof(REFERENCE_TIME))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         REFERENCE_TIME max_delta = 0;
         size_t pos = 0;
         while (pos + sizeof(DMUS_EVENTHEADER_) <= used_) {
@@ -2349,7 +2349,7 @@ public:
     {
         BYTE bytes[4];
         memcpy(bytes, &dwChannelMessage, 4);
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         size_t need = (sizeof(DMUS_EVENTHEADER_) + 4u + 7u) & ~size_t(7u);
         if (need > data_.size() - used_) return DMUS_E_BUFFER_FULL_;
         if (used_ == 0) start_time_ = rt;
@@ -2368,7 +2368,7 @@ public:
     {
         if (cb == 0) return S_OK;
         if (!lpb || !tt_mem_readable(lpb, cb)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         size_t total = 0;
         if (!tt::checked_add((size_t)sizeof(DMUS_EVENTHEADER_), (size_t)cb, &total) || total > SIZE_MAX - 7u)
             return DMUS_E_BUFFER_FULL_;
@@ -2388,7 +2388,7 @@ public:
     }
     HRESULT WINAPI ResetReadPtr() override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         read_pos_ = 0;
         return S_OK;
     }
@@ -2398,7 +2398,7 @@ public:
         if (pdwChannelGroup && !tt_mem_writable(pdwChannelGroup, sizeof(DWORD))) return E_POINTER;
         if (pdwLength && !tt_mem_writable(pdwLength, sizeof(DWORD))) return E_POINTER;
         if (ppData && !tt_mem_writable(ppData, sizeof(BYTE *))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (read_pos_ + sizeof(DMUS_EVENTHEADER_) > used_) return S_FALSE;
         DMUS_EVENTHEADER_ h = {};
         memcpy(&h, data_.data() + read_pos_, sizeof(h));
@@ -2420,14 +2420,14 @@ public:
     HRESULT WINAPI GetRawBufferPtr(BYTE **ppData) override
     {
         if (!probe_out_ptr((void **)ppData)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *ppData = data_.data();
         return S_OK;
     }
     HRESULT WINAPI GetStartTime(REFERENCE_TIME *prt) override
     {
         if (!prt || !tt_mem_writable(prt, sizeof(REFERENCE_TIME))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (used_ == 0) return DMUS_E_BUFFER_EMPTY_;
         *prt = start_time_;
         return S_OK;
@@ -2435,33 +2435,33 @@ public:
     HRESULT WINAPI GetUsedBytes(DWORD *pcb) override
     {
         if (!pcb || !tt_mem_writable(pcb, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pcb = used_;
         return S_OK;
     }
     HRESULT WINAPI GetMaxBytes(DWORD *pcb) override
     {
         if (!pcb || !tt_mem_writable(pcb, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pcb = (DWORD)data_.size();
         return S_OK;
     }
     HRESULT WINAPI GetBufferFormat(GUID *pGuidFormat) override
     {
         if (!pGuidFormat || !tt_mem_writable(pGuidFormat, sizeof(GUID))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pGuidFormat = format_;
         return S_OK;
     }
     HRESULT WINAPI SetStartTime(REFERENCE_TIME rt) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         start_time_ = rt;
         return S_OK;
     }
     HRESULT WINAPI SetUsedBytes(DWORD cb) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (cb > data_.size()) return DMUS_E_BUFFER_FULL_;
         used_ = cb;
         if (read_pos_ > used_) read_pos_ = used_;
@@ -2544,7 +2544,7 @@ class DirectMusicCollectionObj final : public DMComBase<DirectMusicCollectionObj
     DmObjectCore core_;
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
-    std::mutex inst_mtx_;
+    pthread_mutex_t inst_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     struct InstEntry { DWORD patch; std::u16string name; };
     std::vector<InstEntry> instruments_;
 
@@ -2595,7 +2595,7 @@ public:
         if (!probe_out_ptr((void **)ppInstrument)) return E_POINTER;
         bool found = false;
         {
-            std::lock_guard<std::mutex> l(inst_mtx_);
+            tt::ScopedLock l(inst_mtx_);
             for (const auto &e : instruments_) {
                 if (e.patch == (dwPatch & 0x7Fu) || e.patch == dwPatch) { found = true; break; }
             }
@@ -2612,7 +2612,7 @@ public:
         if (!pdwPatch || !tt_mem_writable(pdwPatch, sizeof(DWORD))) return E_POINTER;
         InstEntry e = {};
         {
-            std::lock_guard<std::mutex> l(inst_mtx_);
+            tt::ScopedLock l(inst_mtx_);
             if (dwIndex >= instruments_.size()) return S_FALSE;
             e = instruments_[dwIndex];
         }
@@ -2666,7 +2666,7 @@ public:
 };
 
 class DirectMusicPortObj final : public DMComBase<DirectMusicPortObj, IDirectMusicPort_> {
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     PortDownloadTearOff dl_tearoff_;
     PortThruTearOff thru_tearoff_;
     PortKsTearOff ks_tearoff_;
@@ -2687,7 +2687,7 @@ public:
     {
         std::map<DWORD, ComRef<IDirectMusicDownload_>> dls;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             dls.swap(downloaded_buffers_);
         }
         dls.clear();
@@ -2739,7 +2739,7 @@ public:
     HRESULT alloc_dlid(DWORD count, DWORD *out_start)
     {
         if (count == 0) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (next_dlid_ > (uint64_t)UINT32_MAX || (uint64_t)count > ((uint64_t)UINT32_MAX + 1u) - next_dlid_)
             return E_OUTOFMEMORY;
         *out_start = (DWORD)next_dlid_;
@@ -2752,7 +2752,7 @@ public:
         if (!probe_out_ptr((void **)pp)) return E_POINTER;
         ComRef<IDirectMusicDownload_> found;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if ((uint64_t)dwDLId >= next_dlid_) return DMUS_E_INVALID_DOWNLOADID_;
             auto it = downloaded_buffers_.find(dwDLId);
             if (it == downloaded_buffers_.end()) return DMUS_E_NOT_DOWNLOADED_TO_PORT_;
@@ -2777,7 +2777,7 @@ public:
         if (info.dwDLType < 1 || info.dwDLType > 6) return DMUS_E_UNKNOWNDOWNLOAD_;
         ComRef<IDirectMusicDownload_> ref = ComRef<IDirectMusicDownload_>::retain(p);
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (downloaded_buffers_.find(info.dwDLId) != downloaded_buffers_.end())
                 return DMUS_E_ALREADY_DOWNLOADED_;
             for (const auto &kv : downloaded_buffers_) {
@@ -2794,7 +2794,7 @@ public:
         if (!p || !tt_mem_readable(p, sizeof(void *))) return E_POINTER;
         ComRef<IDirectMusicDownload_> removed;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto it = downloaded_buffers_.begin(); it != downloaded_buffers_.end(); ++it) {
                 if (it->second.get() == p) {
                     removed = std::move(it->second);
@@ -2868,20 +2868,20 @@ public:
     HRESULT WINAPI SetNumChannelGroups(DWORD dwChannelGroups) override
     {
         if (dwChannelGroups == 0 || dwChannelGroups > caps_.dwMaxChannelGroups) return E_INVALIDARG;
-        { std::lock_guard<std::mutex> l(mtx_); channel_groups_ = dwChannelGroups; }
+        { tt::ScopedLock l(mtx_); channel_groups_ = dwChannelGroups; }
         if (synth_) return synth_->SetNumChannelGroups(dwChannelGroups);
         return S_OK;
     }
     HRESULT WINAPI GetNumChannelGroups(DWORD *pdwChannelGroups) override
     {
         if (!pdwChannelGroups || !tt_mem_writable(pdwChannelGroups, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pdwChannelGroups = channel_groups_;
         return S_OK;
     }
     HRESULT WINAPI Activate(BOOL fActive) override
     {
-        { std::lock_guard<std::mutex> l(mtx_); active_ = (fActive != FALSE); }
+        { tt::ScopedLock l(mtx_); active_ = (fActive != FALSE); }
         if (synth_) {
             HRESULT hr = synth_->Activate(fActive);
             if (hr == DMUS_E_NOSYNTHSINK_) return S_OK;
@@ -2952,7 +2952,7 @@ ULONG   WINAPI PortKsTearOff::Release() { return outer_->Release(); }
 HRESULT WINAPI PortKsTearOff::KsProperty(KSIDENTIFIER_ *p, ULONG pl, void *d, ULONG dl, ULONG *br) { return outer_->ks_property(p, pl, d, dl, br); }
 
 class DirectMusicObj final : public DMComBase<DirectMusicObj, IDirectMusic8_> {
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     ComRef<DMReferenceClock> master_clock_;
     GUID clock_guid_ = GUID_SystemClock_;
     ComRef<DMUnknown> dsound_;
@@ -3028,7 +3028,7 @@ public:
         }
         ComRef<DMReferenceClock> clk;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             clk = master_clock_;
         }
         auto *port = new (std::nothrow) DirectMusicPortObj(caps, std::move(clk));
@@ -3069,7 +3069,7 @@ public:
         ComRef<DMReferenceClock> clk;
         GUID cg = {};
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             cg = clock_guid_;
             clk = master_clock_;
         }
@@ -3086,14 +3086,14 @@ public:
         GUID cg = {};
         if (!read_guid(rguidClock, cg)) return E_POINTER;
         if (!guid_eq(cg, GUID_SystemClock_) && !guid_eq(cg, GUID_NULL_)) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         clock_guid_ = GUID_SystemClock_;
         return S_OK;
     }
 
     HRESULT WINAPI Activate(BOOL fEnable) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         active_ = (fEnable != FALSE);
         return S_OK;
     }
@@ -3112,7 +3112,7 @@ public:
         ComRef<DMUnknown> next = ComRef<DMUnknown>::retain(ds);
         ComRef<DMUnknown> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             old = std::move(dsound_);
             dsound_ = std::move(next);
             hwnd_ = hWnd;
@@ -3126,7 +3126,7 @@ public:
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             old = std::move(master_clock_);
             master_clock_ = std::move(next);
         }
@@ -3199,14 +3199,14 @@ struct DMUS_IO_SEQ_ITEM_ {
 static_assert(sizeof(DMUS_IO_SEQ_ITEM_) == 20, "DMUS_IO_SEQ_ITEM ABI");
 
 class DirectMusicTrackObj;
-static std::mutex g_dm_track_mu;
+static pthread_mutex_t g_dm_track_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::map<IDirectMusicTrack8_ *, DirectMusicTrackObj *> g_dm_tracks;
 
 class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectMusicTrack8_> {
     DmTrackKind kind_;
     DmObjectCore core_;
     DmPersistTearOff persist_;
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     double tempo_ = 120.0;
     MUSIC_TIME_ tempo_mt_ = 0;
     bool has_tempo_event_ = false;
@@ -3327,7 +3327,7 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
                     pos += st;
                 }
             }
-            std::lock_guard<std::mutex> l(self->mtx_);
+            tt::ScopedLock l(self->mtx_);
             self->seq_events_.swap(evs);
             return;
         }
@@ -3373,7 +3373,7 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
         } else {
             parse_chunks(0, bytes.size());
         }
-        std::lock_guard<std::mutex> l(self->mtx_);
+        tt::ScopedLock l(self->mtx_);
         self->seq_events_.swap(evs);
     }
 
@@ -3413,24 +3413,24 @@ public:
     explicit DirectMusicTrackObj(DmTrackKind k)
         : kind_(k), core_(track_clsid_for(k)), persist_(this, &core_, &on_track_loaded, this, k == DmTrackKind::Script, false)
     {
-        std::lock_guard<std::mutex> l(g_dm_track_mu);
+        tt::ScopedLock l(g_dm_track_mu);
         g_dm_tracks[static_cast<IDirectMusicTrack8_ *>(this)] = this;
     }
     ~DirectMusicTrackObj()
     {
         {
-            std::lock_guard<std::mutex> l(g_dm_track_mu);
+            tt::ScopedLock l(g_dm_track_mu);
             g_dm_tracks.erase(static_cast<IDirectMusicTrack8_ *>(this));
         }
         std::vector<BandEntry> old;
-        { std::lock_guard<std::mutex> l(mtx_); old.swap(bands_); }
+        { tt::ScopedLock l(mtx_); old.swap(bands_); }
     }
     static void append_seq_events(IDirectMusicTrack8_ *trk, std::vector<MidiSegEvent> &out)
     {
-        std::lock_guard<std::mutex> gl(g_dm_track_mu);
+        tt::ScopedLock gl(g_dm_track_mu);
         auto it = g_dm_tracks.find(trk);
         if (it == g_dm_tracks.end()) return;
-        std::lock_guard<std::mutex> sl(it->second->mtx_);
+        tt::ScopedLock sl(it->second->mtx_);
         out.insert(out.end(), it->second->seq_events_.begin(), it->second->seq_events_.end());
     }
 
@@ -3461,7 +3461,7 @@ public:
         if (!pSegSt || !pPerf) return E_POINTER;
         if (!probe_out_ptr(ppStateData)) return E_POINTER;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             play_state_ = { dwVirtualTrackID, dwFlags };
         }
         *ppStateData = &play_state_;
@@ -3480,7 +3480,7 @@ public:
 
     void set_tempo_event(MUSIC_TIME_ mt, double bpm)
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         tempo_mt_ = mt;
         tempo_ = bpm;
         has_tempo_event_ = true;
@@ -3501,7 +3501,7 @@ public:
             DMUS_TEMPO_PARAM_ tp = {};
             MUSIC_TIME_ next_t = 0;
             {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 tp.dblTempo = tempo_;
                 if (has_tempo_event_) {
                     tp.mtTime = tempo_mt_ - mtTime;
@@ -3515,7 +3515,7 @@ public:
         if (guid_eq(g, GUID_TimeSignature_)) {
             if (!pParam || !tt_mem_writable(pParam, sizeof(DMUS_TIMESIGNATURE_))) return E_POINTER;
             DMUS_TIMESIGNATURE_ ts = {};
-            { std::lock_guard<std::mutex> l(mtx_); ts = timesig_; }
+            { tt::ScopedLock l(mtx_); ts = timesig_; }
             memcpy(pParam, &ts, sizeof(ts));
             return S_OK;
         }
@@ -3526,7 +3526,7 @@ public:
             ComRef<IDirectMusicBand_> found;
             MUSIC_TIME_ phys = 0, next = 0;
             {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 if (!bands_.empty()) {
                     /* Windows dmband quirk (verified in Wine dmband.c:296-335, no todo_wine):
                      * querying before the first band returns bands_[0] with *pmtNext == 0, and
@@ -3576,14 +3576,14 @@ public:
             DMUS_TEMPO_PARAM_ tp = {};
             memcpy(&tp, pParam, sizeof(tp));
             if (tp.dblTempo >= 1.0 && tp.dblTempo <= 1000.0) {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 tempo_ = tp.dblTempo;
             }
             return S_OK;
         }
         if (guid_eq(g, GUID_TimeSignature_)) {
             if (!pParam || !tt_mem_readable(pParam, sizeof(DMUS_TIMESIGNATURE_))) return E_POINTER;
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             memcpy(&timesig_, pParam, sizeof(timesig_));
             return S_OK;
         }
@@ -3593,7 +3593,7 @@ public:
             memcpy(&bp, pParam, sizeof(bp));
             if (!bp.pBand || !tt_mem_readable(bp.pBand, sizeof(void *))) return E_POINTER;
             ComRef<IDirectMusicBand_> ref = ComRef<IDirectMusicBand_>::retain(bp.pBand);
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto pos = bands_.begin();
             while (pos != bands_.end() && pos->mtTime <= mtTime) ++pos;
             bands_.insert(pos, { mtTime, bp.mtTimePhysical, std::move(ref) });
@@ -3603,7 +3603,7 @@ public:
             if (!pParam || !tt_mem_readable(pParam, sizeof(void *))) return E_POINTER;
             IDirectMusicBand_ *b = (IDirectMusicBand_ *)pParam;
             ComRef<IDirectMusicBand_> ref = ComRef<IDirectMusicBand_>::retain(b);
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto pos = bands_.begin();
             while (pos != bands_.end() && pos->mtTime <= mtTime) ++pos;
             bands_.insert(pos, { mtTime, mtTime, std::move(ref) });
@@ -3611,11 +3611,11 @@ public:
         }
         if (guid_eq(g, GUID_Clear_All_Bands_)) {
             std::vector<BandEntry> old;
-            { std::lock_guard<std::mutex> l(mtx_); old.swap(bands_); }
+            { tt::ScopedLock l(mtx_); old.swap(bands_); }
             return S_OK;
         }
-        if (guid_eq(g, GUID_Enable_Auto_Download_))  { std::lock_guard<std::mutex> l(mtx_); auto_download_ = true;  return S_OK; }
-        if (guid_eq(g, GUID_Disable_Auto_Download_)) { std::lock_guard<std::mutex> l(mtx_); auto_download_ = false; return S_OK; }
+        if (guid_eq(g, GUID_Enable_Auto_Download_))  { tt::ScopedLock l(mtx_); auto_download_ = true;  return S_OK; }
+        if (guid_eq(g, GUID_Disable_Auto_Download_)) { tt::ScopedLock l(mtx_); auto_download_ = false; return S_OK; }
         return S_OK;
     }
 
@@ -3631,7 +3631,7 @@ public:
         if (kind_ == DmTrackKind::Script) return E_NOTIMPL;
         GUID g = {};
         if (!read_guid(rguid, g)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (const auto &x : notif_types_) if (guid_eq(x, g)) return S_FALSE;
         notif_types_.push_back(g);
         return S_OK;
@@ -3642,7 +3642,7 @@ public:
         if (kind_ == DmTrackKind::Script) return E_NOTIMPL;
         GUID g = {};
         if (!read_guid(rguid, g)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (auto it = notif_types_.begin(); it != notif_types_.end(); ++it) {
             if (guid_eq(*it, g)) { notif_types_.erase(it); return S_OK; }
         }
@@ -3655,7 +3655,7 @@ public:
         auto *c = new (std::nothrow) DirectMusicTrackObj(kind_);
         if (!c) return E_OUTOFMEMORY;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             c->tempo_ = tempo_;
             c->timesig_ = timesig_;
             c->auto_download_ = auto_download_;
@@ -3701,7 +3701,7 @@ class DirectMusicGraphObj final : public DMComBase<DirectMusicGraphObj, IDirectM
     DmObjectCore core_;
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     struct ToolEntry { ComRef<IDirectMusicTool8_> tool; std::vector<DWORD> pchannels; };
     std::vector<ToolEntry> tools_;
 public:
@@ -3730,7 +3730,7 @@ public:
         if (!pPMSG || !tt_mem_writable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
         ComRef<IDirectMusicTool8_> next_tool;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!tools_.empty()) {
                 if (!pPMSG->pTool) {
                     next_tool = tools_[0].tool;
@@ -3771,7 +3771,7 @@ public:
         }
         ComRef<IDirectMusicTool8_> ref = ComRef<IDirectMusicTool8_>::retain(pTool);
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             size_t pos = tools_.size();
             if (lIndex >= 0 && (size_t)lIndex < tools_.size()) pos = (size_t)lIndex;
             tools_.insert(tools_.begin() + (ptrdiff_t)pos, { std::move(ref), std::move(pch) });
@@ -3785,7 +3785,7 @@ public:
         if (!probe_out_ptr((void **)ppTool)) return E_POINTER;
         ComRef<IDirectMusicTool8_> t;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (dwIndex >= tools_.size()) return DMUS_E_NOT_FOUND_;
             t = tools_[dwIndex].tool;
         }
@@ -3798,7 +3798,7 @@ public:
         if (!pTool) return E_POINTER;
         ComRef<IDirectMusicTool8_> removed;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto it = tools_.begin(); it != tools_.end(); ++it) {
                 if (it->tool.get() == pTool) { removed = std::move(it->tool); tools_.erase(it); break; }
             }
@@ -3811,7 +3811,7 @@ class DirectMusicAudioPathObj final : public DMComBase<DirectMusicAudioPathObj, 
     DmObjectCore core_;
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     ComRef<IDirectMusicPerformance8_> perf_;
     ComRef<IDirectMusicGraph_> graph_;
     ComRef<IDirectMusicPort_> port_;
@@ -3834,14 +3834,14 @@ public:
     {
         ComRef<IDirectMusicPort_> next = ComRef<IDirectMusicPort_>::retain(p);
         ComRef<IDirectMusicPort_> old;
-        { std::lock_guard<std::mutex> l(mtx_); old = std::move(port_); port_ = std::move(next); }
+        { tt::ScopedLock l(mtx_); old = std::move(port_); port_ = std::move(next); }
     }
 
     void attach_buffer(DMUnknown *buf)
     {
         ComRef<DMUnknown> next = ComRef<DMUnknown>::retain(buf);
         ComRef<DMUnknown> old;
-        { std::lock_guard<std::mutex> l(mtx_); old = std::move(ds_buffer_); ds_buffer_ = std::move(next); }
+        { tt::ScopedLock l(mtx_); old = std::move(ds_buffer_); ds_buffer_ = std::move(next); }
     }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
@@ -3876,7 +3876,7 @@ public:
         ComRef<DMUnknown> buf;
         DMUnknown *target = nullptr;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (dwStage == DMUS_PATH_AUDIOPATH_GRAPH_) { gr = graph_; target = gr.get(); }
             else if (dwStage == DMUS_PATH_PERFORMANCE_) { pf = perf_; target = pf.get(); }
             else if (dwStage == DMUS_PATH_PORT_) { pt = port_; target = pt.get(); }
@@ -3888,7 +3888,7 @@ public:
 
     HRESULT WINAPI Activate(BOOL fActivate) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         active_ = (fActivate != FALSE);
         return S_OK;
     }
@@ -3896,7 +3896,7 @@ public:
     HRESULT WINAPI SetVolume(LONG lVolume, DWORD) override
     {
         if (lVolume < -9600 || lVolume > 0) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         volume_ = lVolume;
         return S_OK;
     }
@@ -3910,7 +3910,7 @@ public:
 };
 
 class DirectMusicSegmentStateObj final : public DMComBase<DirectMusicSegmentStateObj, IDirectMusicSegmentState8_> {
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     ComRef<IDirectMusicSegment8_> segment_;
     ComRef<IDirectMusicAudioPath_> audiopath_;
     DWORD repeats_ = 0;
@@ -3946,7 +3946,7 @@ public:
     HRESULT WINAPI GetRepeats(DWORD *pdwRepeats) override
     {
         if (!pdwRepeats || !tt_mem_writable(pdwRepeats, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pdwRepeats = repeats_;
         return S_OK;
     }
@@ -3954,7 +3954,7 @@ public:
     {
         if (!probe_out_ptr((void **)ppSegment)) return E_POINTER;
         ComRef<IDirectMusicSegment8_> s;
-        { std::lock_guard<std::mutex> l(mtx_); s = segment_; }
+        { tt::ScopedLock l(mtx_); s = segment_; }
         if (!s) return DMUS_E_NOT_FOUND_;
         s.get()->AddRef();
         *ppSegment = s.get();
@@ -3963,21 +3963,21 @@ public:
     HRESULT WINAPI GetStartTime(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pmtStart = start_time_;
         return S_OK;
     }
     HRESULT WINAPI GetSeek(MUSIC_TIME_ *pmtSeek) override
     {
         if (!pmtSeek || !tt_mem_writable(pmtSeek, sizeof(MUSIC_TIME_))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pmtSeek = seek_;
         return S_OK;
     }
     HRESULT WINAPI GetStartPoint(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pmtStart = start_point_;
         return S_OK;
     }
@@ -3990,7 +3990,7 @@ public:
     HRESULT WINAPI GetObjectInPath(DWORD dwPChannel, DWORD dwStage, DWORD dwBuffer, const GUID *guidObject, DWORD dwIndex, const GUID *iidInterface, void **ppObject) override
     {
         ComRef<IDirectMusicAudioPath_> ap;
-        { std::lock_guard<std::mutex> l(mtx_); ap = audiopath_; }
+        { tt::ScopedLock l(mtx_); ap = audiopath_; }
         if (!ap) {
             if (!probe_out_ptr(ppObject)) return E_POINTER;
             return DMUS_E_NO_AUDIOPATH_;
@@ -4014,14 +4014,14 @@ static bool dm_read_vlq(const uint8_t *buf, size_t end, size_t &pos, uint32_t &o
 }
 
 class DirectMusicSegmentObj;
-static std::mutex g_dm_seg_mu;
+static pthread_mutex_t g_dm_seg_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::map<IDirectMusicSegment8_ *, DirectMusicSegmentObj *> g_dm_segs;
 
 class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDirectMusicSegment8_> {
     DmObjectCore core_;
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     MUSIC_TIME_ length_ = DMUS_PPQ_ * 4;
     DWORD repeats_ = 0;
     DWORD resolution_ = 0;
@@ -4189,7 +4189,7 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
 
         std::vector<TrackEntry> old_tracks;
         {
-            std::lock_guard<std::mutex> l(self->mtx_);
+            tt::ScopedLock l(self->mtx_);
             old_tracks.swap(self->tracks_);   /* L8: reload replaces previously loaded tracks */
             self->tracks_.swap(new_tracks);
             self->midi_events_.swap(parsed_events);
@@ -4200,12 +4200,12 @@ public:
     explicit DirectMusicSegmentObj(const GUID &clsid = CLSID_DirectMusicSegment_)
         : core_(clsid), dmobj_(this, &core_), persist_(this, &core_, &on_segment_loaded, this)
     {
-        std::lock_guard<std::mutex> l(g_dm_seg_mu);
+        tt::ScopedLock l(g_dm_seg_mu);
         g_dm_segs[static_cast<IDirectMusicSegment8_ *>(this)] = this;
     }
     ~DirectMusicSegmentObj()
     {
-        std::lock_guard<std::mutex> l(g_dm_seg_mu);
+        tt::ScopedLock l(g_dm_seg_mu);
         g_dm_segs.erase(static_cast<IDirectMusicSegment8_ *>(this));
     }
     static std::vector<MidiSegEvent> copy_midi_events(IDirectMusicSegment8_ *seg, bool *std_midi = nullptr)
@@ -4214,10 +4214,10 @@ public:
         std::vector<IDirectMusicTrack8_ *> raw_trks;
         if (std_midi) *std_midi = false;
         {
-            std::lock_guard<std::mutex> gl(g_dm_seg_mu);
+            tt::ScopedLock gl(g_dm_seg_mu);
             auto it = g_dm_segs.find(seg);
             if (it != g_dm_segs.end()) {
-                std::lock_guard<std::mutex> sl(it->second->mtx_);
+                tt::ScopedLock sl(it->second->mtx_);
                 out = it->second->midi_events_;
                 if (std_midi) *std_midi = it->second->std_midi_file_;
                 for (const auto &te : it->second->tracks_)
@@ -4260,40 +4260,40 @@ public:
     HRESULT WINAPI GetLength(MUSIC_TIME_ *pmtLength) override
     {
         if (!pmtLength || !tt_mem_writable(pmtLength, sizeof(MUSIC_TIME_))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pmtLength = length_;
         return S_OK;
     }
     HRESULT WINAPI SetLength(MUSIC_TIME_ mtLength) override
     {
         if (mtLength < 0) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         length_ = mtLength;
         return S_OK;
     }
     HRESULT WINAPI GetRepeats(DWORD *pdwRepeats) override
     {
         if (!pdwRepeats || !tt_mem_writable(pdwRepeats, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pdwRepeats = repeats_;
         return S_OK;
     }
     HRESULT WINAPI SetRepeats(DWORD dwRepeats) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         repeats_ = dwRepeats;
         return S_OK;
     }
     HRESULT WINAPI GetDefaultResolution(DWORD *pdwResolution) override
     {
         if (!pdwResolution || !tt_mem_writable(pdwResolution, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pdwResolution = resolution_;
         return S_OK;
     }
     HRESULT WINAPI SetDefaultResolution(DWORD dwResolution) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         resolution_ = dwResolution;
         return S_OK;
     }
@@ -4306,7 +4306,7 @@ public:
 
         std::vector<TrackEntry> snap;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             snap = tracks_;
         }
         ComRef<IDirectMusicTrack8_> found;
@@ -4335,7 +4335,7 @@ public:
     HRESULT WINAPI GetTrackGroup(IDirectMusicTrack8_ *pTrack, DWORD *pdwGroupBits) override
     {
         if (!pTrack || !pdwGroupBits || !tt_mem_writable(pdwGroupBits, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (const auto &t : tracks_) {
             if (t.track.get() == pTrack) { *pdwGroupBits = t.group; return S_OK; }
         }
@@ -4347,7 +4347,7 @@ public:
         if (dwGroupBits == 0) return E_INVALIDARG;
         ComRef<IDirectMusicTrack8_> ref = ComRef<IDirectMusicTrack8_>::retain(pTrack);
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             tracks_.push_back({ std::move(ref), dwGroupBits, 0x38u /* DEFAULT */ });
         }
         (void)pTrack->Init(this);
@@ -4358,7 +4358,7 @@ public:
         if (!pTrack) return E_POINTER;
         ComRef<IDirectMusicTrack8_> rem;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto it = tracks_.begin(); it != tracks_.end(); ++it) {
                 if (it->track.get() == pTrack) { rem = std::move(it->track); tracks_.erase(it); break; }
             }
@@ -4377,7 +4377,7 @@ public:
     {
         if (!probe_out_ptr((void **)ppGraph)) return E_POINTER;
         ComRef<IDirectMusicGraph_> g;
-        { std::lock_guard<std::mutex> l(mtx_); g = graph_; }
+        { tt::ScopedLock l(mtx_); g = graph_; }
         if (!g) return DMUS_E_NOT_FOUND_;
         g.get()->AddRef();
         *ppGraph = g.get();
@@ -4388,14 +4388,14 @@ public:
         if (pGraph && !tt_mem_readable(pGraph, sizeof(void *))) return E_POINTER;
         ComRef<IDirectMusicGraph_> next = ComRef<IDirectMusicGraph_>::retain(pGraph);
         ComRef<IDirectMusicGraph_> old;
-        { std::lock_guard<std::mutex> l(mtx_); old = std::move(graph_); graph_ = std::move(next); }
+        { tt::ScopedLock l(mtx_); old = std::move(graph_); graph_ = std::move(next); }
         return S_OK;
     }
     HRESULT WINAPI AddNotificationType(const GUID *rguid) override
     {
         GUID g = {};
         if (!read_guid(rguid, g)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (const auto &x : notifs_) if (guid_eq(x, g)) return S_FALSE;
         notifs_.push_back(g);
         return S_OK;
@@ -4404,7 +4404,7 @@ public:
     {
         GUID g = {};
         if (!read_guid(rguid, g)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (auto it = notifs_.begin(); it != notifs_.end(); ++it) {
             if (guid_eq(*it, g)) { notifs_.erase(it); return S_OK; }
         }
@@ -4417,7 +4417,7 @@ public:
         if (pmtNext && !tt_mem_writable(pmtNext, sizeof(MUSIC_TIME_))) return E_POINTER;
         std::vector<TrackEntry> snap;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             snap = tracks_;
         }
         HRESULT hr = DMUS_E_TRACK_NOT_FOUND_;
@@ -4437,7 +4437,7 @@ public:
         if (!read_guid(rguidType, g)) return E_POINTER;
         std::vector<TrackEntry> snap;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             snap = tracks_;
             if (guid_eq(g, GUID_StandardMIDIFile_)) std_midi_file_ = true;
         }
@@ -4462,7 +4462,7 @@ public:
         auto *c = new (std::nothrow) DirectMusicSegmentObj(core_.clsid);
         if (!c) return E_OUTOFMEMORY;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             c->length_ = length_;
             c->repeats_ = repeats_;
             c->resolution_ = resolution_;
@@ -4476,21 +4476,21 @@ public:
     HRESULT WINAPI SetStartPoint(MUSIC_TIME_ mtStart) override
     {
         if (mtStart < 0) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         start_point_ = mtStart;
         return S_OK;
     }
     HRESULT WINAPI GetStartPoint(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pmtStart = start_point_;
         return S_OK;
     }
     HRESULT WINAPI SetLoopPoints(MUSIC_TIME_ mtStart, MUSIC_TIME_ mtEnd) override
     {
         if (mtStart < 0 || (mtEnd != 0 && mtEnd < mtStart)) return E_INVALIDARG;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         loop_start_ = mtStart;
         loop_end_ = mtEnd;
         return S_OK;
@@ -4499,7 +4499,7 @@ public:
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
         if (!pmtEnd || !tt_mem_writable(pmtEnd, sizeof(MUSIC_TIME_))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pmtStart = loop_start_;
         *pmtEnd = loop_end_;
         return S_OK;
@@ -4515,7 +4515,7 @@ public:
             v.resize(dwNumPChannels);
             memcpy(v.data(), paPChannels, bytes);
         }
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         pchannels_.swap(v);
         return S_OK;
     }
@@ -4593,7 +4593,7 @@ public:
 };
 
 class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceObj, IDirectMusicPerformance8_> {
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     PerfGraphTearOff graph_tearoff_;
     PerfOutputTool output_tool_;
     bool inited_ = false;
@@ -4646,7 +4646,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         std::deque<DMUS_NOTIFICATION_PMSG_ *> nq;
         std::map<void *, PMsgSlot> pmsgs;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             inited_ = false;
             audiopaths_in_use_ = false;
             dm = std::move(dmusic_);
@@ -4694,7 +4694,7 @@ public:
         if (!pPMSG || !tt_mem_writable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
         bool from_perf = (pPMSG->pGraph == static_cast<void *>(&graph_tearoff_));
         ComRef<IDirectMusicGraph_> gr;
-        { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
+        { tt::ScopedLock l(mtx_); gr = graph_; }
         if (!gr) {
             IDirectMusicTool8_ *old_t = (IDirectMusicTool8_ *)pPMSG->pTool;
             AddRef();
@@ -4733,7 +4733,7 @@ public:
         if (ppDirectMusic && !tt_mem_writable(ppDirectMusic, sizeof(void *))) return E_POINTER;
         if (pDirectSound && !tt_mem_readable(pDirectSound, sizeof(void *))) return E_POINTER;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (inited_) return DMUS_E_ALREADY_INITED_;
         }
         ComRef<IDirectMusic8_> dm;
@@ -4756,7 +4756,7 @@ public:
 
         bool won = false;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!inited_) {
                 dmusic_ = dm;
                 dsound_ = ds;
@@ -4790,7 +4790,7 @@ public:
             has_params = true;
         }
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (inited_) return DMUS_E_ALREADY_INITED_;
         }
 
@@ -4829,7 +4829,7 @@ public:
 
         /* Attach default software synth port */
         ComRef<IDirectMusic8_> dm;
-        { std::lock_guard<std::mutex> l(mtx_); dm = dmusic_; }
+        { tt::ScopedLock l(mtx_); dm = dmusic_; }
         IDirectMusicPort_ *def_port = nullptr;
         DWORD clamped_pc = std::min<DWORD>(dwPChannelCount, 16000u);
         DWORD cgroups = std::max<DWORD>(1u, (clamped_pc + 15u) / 16u);
@@ -4853,7 +4853,7 @@ public:
                 for (DWORD pc = 0; pc < pc_count; ++pc)
                     (void)AssignPChannel(pc, def_port, (pc / 16u) + 1u, pc % 16u);
             }
-            { std::lock_guard<std::mutex> l(mtx_); audiopaths_in_use_ = true; }
+            { tt::ScopedLock l(mtx_); audiopaths_in_use_ = true; }
             IDirectMusicAudioPath_ *path = nullptr;
             if (CreateStandardAudioPath(dwDefaultPathType, pc_count, TRUE, &path) == S_OK && path) {
                 if (def_port) static_cast<DirectMusicAudioPathObj *>(path)->attach_port(def_port);
@@ -4896,7 +4896,7 @@ public:
 
     bool has_notif_type(const GUID &g)
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (const GUID &x : notif_types_)
             if (guid_eq(x, g)) return true;
         return false;
@@ -4905,7 +4905,7 @@ public:
     bool graph_has_tool()
     {
         ComRef<IDirectMusicGraph_> gr;
-        { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
+        { tt::ScopedLock l(mtx_); gr = graph_; }
         if (!gr) return false;
         IDirectMusicTool8_ *first_tool = nullptr;
         if (gr.get()->GetTool(0, &first_tool) != S_OK || !first_tool) return false;
@@ -4947,7 +4947,7 @@ public:
                 HANDLE ev = nullptr;
                 bool queued = false;
                 {
-                    std::lock_guard<std::mutex> l(mtx_);
+                    tt::ScopedLock l(mtx_);
                     if (notif_queue_.size() < 4096) {
                         notif_queue_.push_back(n);
                         queued = true;
@@ -4968,7 +4968,7 @@ public:
     {
         bool has_tool = graph_has_tool();
         bool any_notif = false;
-        { std::lock_guard<std::mutex> l(mtx_); any_notif = !notif_types_.empty(); }
+        { tt::ScopedLock l(mtx_); any_notif = !notif_types_.empty(); }
         if (!has_tool && !any_notif) return;
 
         REFERENCE_TIME now_rt = 0;
@@ -5091,7 +5091,7 @@ public:
         if (!pSegment || !tt_mem_readable(pSegment, sizeof(void *))) return E_POINTER;
         ComRef<IDirectMusicAudioPath_> ap;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!inited_) return DMUS_E_NOT_INIT_;
             ap = default_ap_;
         }
@@ -5099,7 +5099,7 @@ public:
         if (!st) return E_OUTOFMEMORY;
         ComRef<DirectMusicSegmentStateObj> ref = ComRef<DirectMusicSegmentStateObj>::adopt(st);
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             playing_.push_back(ref);
         }
         dispatch_segment_events(pSegment, (MUSIC_TIME_)i64StartTime, st);
@@ -5130,7 +5130,7 @@ public:
         }
         bool is_init = false;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             is_init = inited_;
             if (is_init && !ap && !pAudioPath) ap = default_ap_;
         }
@@ -5141,7 +5141,7 @@ public:
         (void)dwFlags;
         ComRef<DirectMusicSegmentStateObj> ref = ComRef<DirectMusicSegmentStateObj>::adopt(st);
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             playing_.push_back(ref);
         }
         dispatch_segment_events(seg.get(), (MUSIC_TIME_)i64StartTime, st);
@@ -5156,7 +5156,7 @@ public:
     {
         std::vector<ComRef<DirectMusicSegmentStateObj>> to_rel;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto it = playing_.begin(); it != playing_.end(); ) {
                 bool match = (!pSegment && !pSegmentState) ||
                              (pSegmentState && static_cast<IDirectMusicSegmentState8_ *>(it->get()) == pSegmentState) ||
@@ -5210,7 +5210,7 @@ public:
         if (!probe_out_ptr((void **)ppSegmentState)) return E_POINTER;
         ComRef<DirectMusicSegmentStateObj> st;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!playing_.empty()) st = playing_.back();
         }
         if (!st) return DMUS_E_NOT_FOUND_;
@@ -5219,23 +5219,23 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI SetPrepareTime(DWORD dwMilliSeconds) override { std::lock_guard<std::mutex> l(mtx_); prepare_ms_ = dwMilliSeconds; return S_OK; }
+    HRESULT WINAPI SetPrepareTime(DWORD dwMilliSeconds) override { tt::ScopedLock l(mtx_); prepare_ms_ = dwMilliSeconds; return S_OK; }
     HRESULT WINAPI GetPrepareTime(DWORD *pdwMilliSeconds) override
     {
         if (!pdwMilliSeconds || !tt_mem_writable(pdwMilliSeconds, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_); *pdwMilliSeconds = prepare_ms_; return S_OK;
+        tt::ScopedLock l(mtx_); *pdwMilliSeconds = prepare_ms_; return S_OK;
     }
-    HRESULT WINAPI SetBumperLength(DWORD dwMilliSeconds) override { std::lock_guard<std::mutex> l(mtx_); bumper_ms_ = dwMilliSeconds; return S_OK; }
+    HRESULT WINAPI SetBumperLength(DWORD dwMilliSeconds) override { tt::ScopedLock l(mtx_); bumper_ms_ = dwMilliSeconds; return S_OK; }
     HRESULT WINAPI GetBumperLength(DWORD *pdwMilliSeconds) override
     {
         if (!pdwMilliSeconds || !tt_mem_writable(pdwMilliSeconds, sizeof(DWORD))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_); *pdwMilliSeconds = bumper_ms_; return S_OK;
+        tt::ScopedLock l(mtx_); *pdwMilliSeconds = bumper_ms_; return S_OK;
     }
     HRESULT WINAPI SendPMsg(DMUS_PMSG_ *pPMSG) override
     {
         if (!pPMSG || !tt_mem_writable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!inited_) return DMUS_E_NO_MASTER_CLOCK_;
             auto it = live_pmsgs_.find(pPMSG);
             if (it != live_pmsgs_.end() && it->second.sent) return DMUS_E_ALREADY_SENT_;
@@ -5259,7 +5259,7 @@ public:
             flags |= 0x08u /* DMUS_PMSGF_TOOL_QUEUE */;
         pPMSG->dwFlags = flags;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = live_pmsgs_.find(pPMSG);
             if (it != live_pmsgs_.end()) {
                 if (it->second.sent) return DMUS_E_ALREADY_SENT_;
@@ -5306,7 +5306,7 @@ public:
     }
     HRESULT WINAPI IsPlaying(IDirectMusicSegment8_ *pSegment, IDirectMusicSegmentState8_ *pSegState) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (const auto &st : playing_) {
             if ((!pSegment && !pSegState) ||
                 (pSegState && static_cast<IDirectMusicSegmentState8_ *>(st.get()) == pSegState) ||
@@ -5322,7 +5322,7 @@ public:
         ComRef<DMReferenceClock> clk;
         REFERENCE_TIME off = 0;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!inited_) return DMUS_E_NOT_INIT_;
             clk = clock_;
             off = time_offset_;
@@ -5340,7 +5340,7 @@ public:
         if (!probe_out_ptr((void **)ppPMSG)) return E_POINTER;
         if (cb < sizeof(DMUS_PMSG_) || cb > 65536u) return E_INVALIDARG;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (live_pmsgs_.size() >= 65536) return E_OUTOFMEMORY;
         }
         void *mem = tt_heap_alloc(cb, true);
@@ -5349,7 +5349,7 @@ public:
         m->dwSize = cb;
         bool full = false;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (live_pmsgs_.size() >= 65536) full = true;
             else live_pmsgs_[mem] = { cb, false };
         }
@@ -5364,7 +5364,7 @@ public:
     {
         if (!pPMSG || !tt_mem_readable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = live_pmsgs_.find(pPMSG);
             if (it == live_pmsgs_.end()) return E_INVALIDARG;
             if (it->second.sent) return DMUS_E_CANNOT_FREE_;
@@ -5379,7 +5379,7 @@ public:
         if (!pSrc || !tt_mem_readable(pSrc, sizeof(DMUS_PMSG_))) return E_POINTER;
         ULONG recorded_sz = 0;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = live_pmsgs_.find(pSrc);
             if (it == live_pmsgs_.end()) return E_INVALIDARG;
             recorded_sz = it->second.cb;
@@ -5401,7 +5401,7 @@ public:
     {
         if (!probe_out_ptr((void **)ppGraph)) return E_POINTER;
         ComRef<IDirectMusicGraph_> g;
-        { std::lock_guard<std::mutex> l(mtx_); g = graph_; }
+        { tt::ScopedLock l(mtx_); g = graph_; }
         if (!g) return DMUS_E_NOT_FOUND_;
         g.get()->AddRef();
         *ppGraph = g.get();
@@ -5412,19 +5412,19 @@ public:
         if (pGraph && !tt_mem_readable(pGraph, sizeof(void *))) return E_POINTER;
         ComRef<IDirectMusicGraph_> next = ComRef<IDirectMusicGraph_>::retain(pGraph);
         ComRef<IDirectMusicGraph_> old;
-        { std::lock_guard<std::mutex> l(mtx_); old = std::move(graph_); graph_ = std::move(next); }
+        { tt::ScopedLock l(mtx_); old = std::move(graph_); graph_ = std::move(next); }
         return S_OK;
     }
     HRESULT WINAPI SetNotificationHandle(HANDLE hNotification, REFERENCE_TIME) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         notif_event_ = hNotification;
         return S_OK;
     }
     HRESULT WINAPI GetNotificationPMsg(DMUS_NOTIFICATION_PMSG_ **ppMsg) override
     {
         if (!probe_out_ptr((void **)ppMsg)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (notif_queue_.empty()) return S_FALSE;
         *ppMsg = notif_queue_.front();
         notif_queue_.pop_front();
@@ -5434,7 +5434,7 @@ public:
     {
         GUID g = {};
         if (!read_guid(rguid, g)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (const GUID &x : notif_types_)
             if (guid_eq(x, g)) return S_FALSE;
         notif_types_.push_back(g);
@@ -5444,7 +5444,7 @@ public:
     {
         GUID g = {};
         if (!read_guid(rguid, g)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (auto it = notif_types_.begin(); it != notif_types_.end(); ++it) {
             if (guid_eq(*it, g)) { notif_types_.erase(it); return S_OK; }
         }
@@ -5456,7 +5456,7 @@ public:
         if (!pPort) {
             /* NULL port means add default port */
             ComRef<IDirectMusic8_> dm;
-            { std::lock_guard<std::mutex> l(mtx_); dm = dmusic_; }
+            { tt::ScopedLock l(mtx_); dm = dmusic_; }
             if (!dm) return DMUS_E_NOT_INIT_;
             DMUS_PORTPARAMS8_ pp = {}; pp.dwSize = sizeof(pp);
             IDirectMusicPort_ *defp = nullptr;
@@ -5465,7 +5465,7 @@ public:
             (void)defp->Activate(TRUE);
             ComRef<IDirectMusicPort_> ref = ComRef<IDirectMusicPort_>::adopt(defp);
             {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 ports_.push_back(ref);
                 for (DWORD ch = 0; ch < 16; ++ch) {
                     if (pchannels_.find(ch) == pchannels_.end())
@@ -5475,7 +5475,7 @@ public:
             return S_OK;
         }
         ComRef<IDirectMusicPort_> ref = ComRef<IDirectMusicPort_>::retain(pPort);
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         ports_.push_back(std::move(ref));
         return S_OK;
     }
@@ -5484,7 +5484,7 @@ public:
         if (!pPort) return E_POINTER;
         ComRef<IDirectMusicPort_> rem;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto it = ports_.begin(); it != ports_.end(); ++it) {
                 if (it->get() == pPort) { rem = std::move(*it); ports_.erase(it); break; }
             }
@@ -5494,7 +5494,7 @@ public:
     HRESULT WINAPI AssignPChannelBlock(DWORD dwBlockNum, IDirectMusicPort_ *pPort, DWORD dwGroup) override
     {
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (audiopaths_in_use_) return DMUS_E_AUDIOPATHS_IN_USE_;
         }
         if (dwBlockNum >= 0x0FFFFFFEu) return E_INVALIDARG;
@@ -5511,7 +5511,7 @@ public:
         ComRef<IDirectMusicPort_> next = ComRef<IDirectMusicPort_>::retain(pPort);
         ComRef<IDirectMusicPort_> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (audiopaths_in_use_) return DMUS_E_AUDIOPATHS_IN_USE_;
             if (next && dwPChannel < 0xFFFFFFF0u) {
                 DWORD base = dwPChannel & ~15u;
@@ -5540,7 +5540,7 @@ public:
         ComRef<IDirectMusicPort_> p;
         DWORD grp = 0, mc = 0;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = pchannels_.find(dwPChannel);
             if (it == pchannels_.end()) return E_INVALIDARG;
             p = it->second.port;
@@ -5593,7 +5593,7 @@ public:
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
         if (!pParam || dwSize == 0 || !tt_mem_writable(pParam, dwSize)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (guid_eq(g, GUID_PerfMasterTempo_)) {
             if (dwSize < sizeof(float)) return E_INVALIDARG;
             memcpy(pParam, &master_tempo_, sizeof(float));
@@ -5621,7 +5621,7 @@ public:
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
         if (!pParam || dwSize == 0 || !tt_mem_readable(pParam, dwSize)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (guid_eq(g, GUID_PerfMasterTempo_)) {
             if (dwSize < sizeof(float)) return E_INVALIDARG;
             float t = 1.0f; memcpy(&t, pParam, sizeof(float));
@@ -5662,13 +5662,13 @@ public:
         HRESULT hr = GetTime(&now, nullptr);
         if (hr < 0) return hr;
         DWORD prep = 1000;
-        { std::lock_guard<std::mutex> l(mtx_); prep = prepare_ms_; }
+        { tt::ScopedLock l(mtx_); prep = prepare_ms_; }
         *prtTime = (REFERENCE_TIME)((uint64_t)now + (uint64_t)prep * 10000ull);
         return S_OK;
     }
     HRESULT WINAPI AdjustTime(REFERENCE_TIME rtAmount) override
     {
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         time_offset_ = (REFERENCE_TIME)((uint64_t)time_offset_ + (uint64_t)rtAmount);
         return S_OK;
     }
@@ -5750,7 +5750,7 @@ public:
         if (!probe_out_ptr((void **)ppNewPath)) return E_POINTER;
         ComRef<DMUnknown> ds_unk;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (!inited_) return DMUS_E_NOT_INIT_;
             ds_unk = dsound_;
         }
@@ -5789,14 +5789,14 @@ public:
         if (pAudioPath && !tt_mem_readable(pAudioPath, sizeof(void *))) return E_POINTER;
         ComRef<IDirectMusicAudioPath_> next = ComRef<IDirectMusicAudioPath_>::retain(pAudioPath);
         ComRef<IDirectMusicAudioPath_> old;
-        { std::lock_guard<std::mutex> l(mtx_); old = std::move(default_ap_); default_ap_ = std::move(next); }
+        { tt::ScopedLock l(mtx_); old = std::move(default_ap_); default_ap_ = std::move(next); }
         return S_OK;
     }
     HRESULT WINAPI GetDefaultAudioPath(IDirectMusicAudioPath_ **ppAudioPath) override
     {
         if (!probe_out_ptr((void **)ppAudioPath)) return E_POINTER;
         ComRef<IDirectMusicAudioPath_> ap;
-        { std::lock_guard<std::mutex> l(mtx_); ap = default_ap_; }
+        { tt::ScopedLock l(mtx_); ap = default_ap_; }
         if (!ap) return S_FALSE;
         ap.get()->AddRef();
         *ppAudioPath = ap.get();
@@ -5824,7 +5824,7 @@ class DirectMusicSongObj final : public DMComBase<DirectMusicSongObj, IDirectMus
     DmObjectCore core_;
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ComRef<IDirectMusicSegment8_>> segments_;
 public:
     DirectMusicSongObj() : core_(CLSID_DirectMusicSong_), dmobj_(this, &core_), persist_(this, &core_) {}
@@ -5876,7 +5876,7 @@ public:
         if (!probe_out_ptr((void **)ppSegment)) return E_POINTER;
         ComRef<IDirectMusicSegment8_> s;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (dwIndex >= segments_.size()) return S_FALSE;
             s = segments_[dwIndex];
         }
@@ -6039,7 +6039,7 @@ class DirectMusicStyleObj final : public DMComBase<DirectMusicStyleObj, IDirectM
     DmObjectCore core_;
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     double tempo_ = 120.0;
     DMUS_TIMESIGNATURE_ timesig_ = { 0, 4, 4, 4 };
 public:
@@ -6109,7 +6109,7 @@ public:
     HRESULT WINAPI GetTimeSignature(DMUS_TIMESIGNATURE_ *pTS) override
     {
         if (!pTS || !tt_mem_writable(pTS, sizeof(DMUS_TIMESIGNATURE_))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         memcpy(pTS, &timesig_, sizeof(timesig_));
         return S_OK;
     }
@@ -6123,7 +6123,7 @@ public:
     HRESULT WINAPI GetTempo(double *pTempo) override
     {
         if (!pTempo || !tt_mem_writable(pTempo, sizeof(double))) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         *pTempo = tempo_;
         return S_OK;
     }
@@ -6256,7 +6256,7 @@ ULONG   WINAPI PatternTrackIfaceTearOff::Release() { return outer_->Release(); }
 class DirectMusicSimpleObject final : public DMComBase<DirectMusicSimpleObject, IDirectMusicObject_> {
     DmObjectCore core_;
     DmPersistTearOff persist_;
-    std::mutex wave_mtx_;
+    pthread_mutex_t wave_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     WAVEFORMATEX_dm wave_fmt_ = { 1, 2, 22050, 88200, 4, 16, 0 };
     std::vector<uint8_t> pcm_data_;
 
@@ -6282,7 +6282,7 @@ class DirectMusicSimpleObject final : public DMComBase<DirectMusicSimpleObject, 
             }
             pos += sz + (sz & 1u);
         }
-        std::lock_guard<std::mutex> l(self->wave_mtx_);
+        tt::ScopedLock l(self->wave_mtx_);
         self->wave_fmt_ = fmt;
         self->pcm_data_.swap(pcm);
     }
@@ -6323,7 +6323,7 @@ class DirectMusicScriptObj final : public DMComBase<DirectMusicScriptObj, IDirec
     DmObjectCore core_;
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     ComRef<IDirectMusicPerformance8_> perf_;
     struct VarHolder {
         enum Kind { Num, Obj, Var } kind = Num;
@@ -6377,7 +6377,7 @@ public:
         if (!pPerformance || !tt_mem_readable(pPerformance, sizeof(void *))) return E_POINTER;
         ComRef<IDirectMusicPerformance8_> next = ComRef<IDirectMusicPerformance8_>::retain(pPerformance);
         ComRef<IDirectMusicPerformance8_> old;
-        { std::lock_guard<std::mutex> l(mtx_); old = std::move(perf_); perf_ = std::move(next); }
+        { tt::ScopedLock l(mtx_); old = std::move(perf_); perf_ = std::move(next); }
         return S_OK;
     }
 
@@ -6401,7 +6401,7 @@ public:
         if (hr < 0) return hr;
         std::shared_ptr<VarHolder> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(holder); }
             else vars_.emplace(std::move(key), std::move(holder));
@@ -6418,7 +6418,7 @@ public:
         tt_VariantInit(pvarValue);
         std::shared_ptr<VarHolder> holder;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) holder = it->second;
         }
@@ -6450,7 +6450,7 @@ public:
         holder->num = lValue;
         std::shared_ptr<VarHolder> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(holder); }
             else vars_.emplace(std::move(key), std::move(holder));
@@ -6466,7 +6466,7 @@ public:
         std::u16string key = to_lower_u16(nm);
         std::shared_ptr<VarHolder> holder;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) holder = it->second;
         }
@@ -6492,7 +6492,7 @@ public:
         std::u16string key = to_lower_u16(nm);
         std::shared_ptr<VarHolder> old;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(holder); }
             else vars_.emplace(std::move(key), std::move(holder));
@@ -6510,7 +6510,7 @@ public:
         std::u16string key = to_lower_u16(nm);
         std::shared_ptr<VarHolder> holder;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) holder = it->second;
         }
@@ -6531,7 +6531,7 @@ public:
     HRESULT WINAPI EnumRoutine(DWORD dwIndex, WCHAR *pwszName) override
     {
         if (!pwszName || !tt_mem_writable(pwszName, sizeof(WCHAR) * DMUS_MAX_NAME_)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (dwIndex >= routines_.size()) return S_FALSE;
         write_wstr_safe(pwszName, DMUS_MAX_NAME_, routines_[dwIndex]);
         return S_OK;
@@ -6540,7 +6540,7 @@ public:
     HRESULT WINAPI EnumVariable(DWORD dwIndex, WCHAR *pwszName) override
     {
         if (!pwszName || !tt_mem_writable(pwszName, sizeof(WCHAR) * DMUS_MAX_NAME_)) return E_POINTER;
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         if (dwIndex >= vars_.size()) return S_FALSE;
         auto it = vars_.begin();
         std::advance(it, dwIndex);
@@ -6626,7 +6626,7 @@ class DirectMusicContainerObj final : public DMComBase<DirectMusicContainerObj, 
     DmObjectCore core_;
     DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     struct Entry { DMUS_OBJECTDESC_ desc; std::u16string alias; };
     std::vector<Entry> items_;
 public:
@@ -6658,7 +6658,7 @@ public:
             DWORD sz = 0; memcpy(&sz, pDesc, sizeof(DWORD));
             if (sz < sizeof(DMUS_OBJECTDESC_) || !tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_INVALIDARG;
         }
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         bool all = guid_eq(cls, GUID_DirectMusicAllTypes_) || guid_eq(cls, GUID_NULL_);
         DWORD n = 0;
         for (const auto &it : items_) {
@@ -6675,7 +6675,7 @@ public:
 };
 
 class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirectMusicLoader8_> {
-    std::mutex mtx_;
+    pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
     std::map<GUID, std::u16string, GuidLess> search_dirs_;
     std::map<GUID, bool, GuidLess> cache_enabled_;
     struct CacheEntry {
@@ -6730,7 +6730,7 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
         if (!full_path) {
             std::u16string dir;
             {
-                std::lock_guard<std::mutex> l(mtx_);
+                tt::ScopedLock l(mtx_);
                 auto it = search_dirs_.find(cls);
                 if (it != search_dirs_.end()) dir = it->second;
                 else {
@@ -6800,7 +6800,7 @@ public:
         DMUS_OBJECTDESC_ meta_hit = {};
         bool found_meta = false;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto &e : cache_) {
                 if (desc_matches(e.desc, d)) {
                     if (e.obj) {
@@ -6921,7 +6921,7 @@ public:
         /* 4. Cache if enabled (update matching metadata-only entry in place to avoid duplicates) */
         ComRef<IDirectMusicObject_> replaced_obj;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             if (is_cache_enabled_locked(d.guidClass)) {
                 bool updated = false;
                 for (auto &e : cache_) {
@@ -6949,7 +6949,7 @@ public:
         memcpy(&d, pDesc, sizeof(d));
         if (!(d.dwValidData & DMUS_OBJ_CLASS_) || guid_eq(d.guidClass, GUID_NULL_)) return DMUS_E_LOADER_NOCLASSID_;
         sanitize_desc(d);
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         for (auto &e : cache_) {
             if (desc_matches(e.desc, d)) { e.desc = d; return S_OK; }
         }
@@ -6967,7 +6967,7 @@ public:
         }
         std::vector<ComRef<IDirectMusicObject_>> to_rel;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             search_dirs_[cls] = path;
             if (fClear) {
                 bool all = guid_eq(cls, GUID_DirectMusicAllTypes_);
@@ -6990,7 +6990,7 @@ public:
         if (pwzExt && !read_wstr_safe(pwzExt, 64, ext)) return E_POINTER;
         std::u16string dir;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             auto it = search_dirs_.find(cls);
             if (it != search_dirs_.end()) dir = it->second;
             else {
@@ -7029,7 +7029,7 @@ public:
             std::u16string u16 = ascii_to_u16(nm.c_str());
             for (size_t i = 0; i < u16.size() && i < DMUS_MAX_FILENAME_ - 1; i++) d.wszFileName[i] = (WCHAR)u16[i];
             for (size_t i = 0; i < u16.size() && i < DMUS_MAX_NAME_ - 1; i++) d.wszName[i] = (WCHAR)u16[i];
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             bool exists = false;
             for (const auto &e : cache_) {
                 if (desc_matches(e.desc, d)) { exists = true; break; }
@@ -7053,7 +7053,7 @@ public:
         ComRef<IDirectMusicObject_> ref = ComRef<IDirectMusicObject_>::retain(pObject);
         bool dup = false;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto &e : cache_) {
                 if (e.obj.get() == pObject) { dup = true; break; }
             }
@@ -7067,7 +7067,7 @@ public:
         if (!pObject) return E_POINTER;
         ComRef<IDirectMusicObject_> rem;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto &e : cache_) {
                 if (e.obj.get() == pObject) { rem = std::move(e.obj); break; }
             }
@@ -7082,7 +7082,7 @@ public:
         bool all = guid_eq(cls, GUID_DirectMusicAllTypes_);
         std::vector<ComRef<IDirectMusicObject_>> to_rel;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             for (auto &e : cache_) {
                 if ((all || guid_eq(e.desc.guidClass, cls)) && e.obj) {
                     to_rel.push_back(std::move(e.obj));
@@ -7097,7 +7097,7 @@ public:
         GUID cls = {};
         if (!read_guid(rguidClass, cls)) return E_POINTER;
         {
-            std::lock_guard<std::mutex> l(mtx_);
+            tt::ScopedLock l(mtx_);
             cache_enabled_[cls] = (fEnable != FALSE);
         }
         if (!fEnable) (void)ClearCache(&cls);
@@ -7112,7 +7112,7 @@ public:
         DWORD sz = 0; memcpy(&sz, pDesc, sizeof(DWORD));
         if (sz < sizeof(DMUS_OBJECTDESC_) || !tt_mem_writable(pDesc, sizeof(DMUS_OBJECTDESC_))) return E_INVALIDARG;
         bool all = guid_eq(cls, GUID_DirectMusicAllTypes_) || guid_eq(cls, GUID_NULL_);
-        std::lock_guard<std::mutex> l(mtx_);
+        tt::ScopedLock l(mtx_);
         DWORD n = 0;
         for (const auto &e : cache_) {
             if (!all && !guid_eq(e.desc.guidClass, cls)) continue;

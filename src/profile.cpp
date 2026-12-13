@@ -58,7 +58,7 @@ struct ini_line {
 };
 struct ini_file { std::vector<ini_line> lines; enc encoding = ENC_ANSI; off_t size = -1; time_t mtime = 0; long mtime_ns = 0; ino_t ino = 0; bool exists = false; };
 }
-static std::mutex ini_lock;
+static pthread_mutex_t ini_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::string, ini_file> ini_cache;
 
 static ws trim(const ws &s)
@@ -510,7 +510,7 @@ void collect_subkey_section(HKEY sk, const ws &sec, const ws &file, bool keys_on
             }
         }
     } else {
-        std::lock_guard<std::mutex> l(ini_lock);
+        tt::ScopedLock l(ini_lock);
         ini_file &f = load_read(file);
         int b, e; section_range(f, sec, &b, &e);
         if (b >= 0) for (int i = b; i < e; i++)
@@ -537,7 +537,7 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
             std::vector<ws> msubs; reg_enum_subkeys(mk.h, msubs);
             for (auto &sn : msubs) add_uniq(sn);
             {
-                std::lock_guard<std::mutex> l(ini_lock);
+                tt::ScopedLock l(ini_lock);
                 ini_file &f = load_read(file);
                 for (auto &ln : f.lines) if (ln.kind == 1) add_uniq(ln.name);
             }
@@ -577,7 +577,7 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
             }
         }
     }
-    std::lock_guard<std::mutex> l(ini_lock);
+    tt::ScopedLock l(ini_lock);
     ini_file &f = load_read(file);
     if (!sec) {
         std::vector<ws> names;
@@ -635,7 +635,7 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
                 }
                 if (has_def) return TRUE;
                 /* fall through to also delete unmapped keys in the .ini file if present */
-                std::lock_guard<std::mutex> l(ini_lock);
+                tt::ScopedLock l(ini_lock);
                 ws full = win_path(file); std::string ck = cache_key(full); struct stat st;
                 if (ck.empty() || stat(ck.c_str(), &st)) return TRUE;
             } else {
@@ -647,7 +647,7 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
             }
         }
     }
-    std::lock_guard<std::mutex> l(ini_lock);
+    tt::ScopedLock l(ini_lock);
     ini_handle fh;
     ini_file *fp = load_write(file, fh);   /* the file exists from here on, as on Windows, even if nothing changes */
     if (!fp) return FALSE;
@@ -713,7 +713,7 @@ static DWORD get_section(const ws &sec, ws *out, DWORD size, const ws &file)
             return copy_keys(items, out, size);
         }
     }
-    std::lock_guard<std::mutex> l(ini_lock);
+    tt::ScopedLock l(ini_lock);
     ini_file &f = load_read(file);
     int b, e; section_range(f, sec, &b, &e);
     if (b < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); out->assign(size >= 2 ? 2 : size, u'\0'); return 0; }
@@ -747,7 +747,7 @@ static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
             return TRUE;
         }
     }
-    std::lock_guard<std::mutex> l(ini_lock);
+    tt::ScopedLock l(ini_lock);
     ini_handle fh;
     ini_file *fp = load_write(file, fh);
     if (!fp) return FALSE;

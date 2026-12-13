@@ -676,3 +676,15 @@ src/ole32_ole.cpp         ^wave_848\b
 src/oleclip.cpp           ^wave_848\b
 src/dirwatch.cpp          ^wave_848\b
 src/builtin_programs.cpp  ^wave_848\b
+# Wave 847 (Domain A core kernel/VM/SEH/sync/loader race-condition fixes)
+tests/wave_847.c          ^wave_847\b
+src/seh.cpp               ^wave_847\b
+src/seh32.cpp             ^wave_847\b
+src/kernel32_vm.cpp       ^wave_847\b
+src/process_thread.cpp    ^wave_847\b
+src/process_suspend.cpp   ^wave_847\b
+src/sync.cpp              ^wave_847\b
+src/threadpool.cpp        ^wave_847\b
+src/ntdll_ldr.cpp         ^wave_847\b
+src/ktm*                  ^wave_847\b
+src/ntdll_ktm_syscalls.cpp ^wave_847\b

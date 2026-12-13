@@ -159,7 +159,7 @@ struct AuthRegEntry {
 };
 
 struct BthState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uintptr_t next_auth = 0xB7A0001u;
     std::unordered_map<HANDLE, AuthRegEntry> auth_regs;
 };
@@ -576,7 +576,7 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthentication(const BLUETOOTH_DEVICE
     if (pbtdi && (!tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)))
         return ERROR_INVALID_PARAMETER;
     auto &st = bth_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_auth++);
     st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, false };
     *phRegHandle = h;
@@ -591,7 +591,7 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVI
     if (pbtdi && (!tt_mem_readable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)))
         return ERROR_INVALID_PARAMETER;
     auto &st = bth_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_auth++);
     st.auth_regs[h] = AuthRegEntry{ pfnCallback, pvParam, true };
     *phRegHandle = h;
@@ -601,7 +601,7 @@ static WINAPI DWORD tt_BluetoothRegisterForAuthenticationEx(const BLUETOOTH_DEVI
 static WINAPI BOOL tt_BluetoothUnregisterAuthentication(HANDLE hRegHandle)
 {
     auto &st = bth_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.auth_regs.erase(hRegHandle)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;

@@ -2303,7 +2303,7 @@ void tt_thread_finished(tt_thread *t)
  * own reference (it never runs again). */
 /* the part that takes t's wait blocks and mutexes apart: only once t no longer runs */
 void tt_thread_teardown(tt_thread *t) { cancel_wait(t); abandon_mutexes(t); }
-void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
+bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
 {
     /* A thread the suspender gave up waiting for (250 ms inside a no-suspend region, susp_in 2 or 4) still runs
      * Titania's code until it leaves the region: its wait blocks and its mutex list are its own until then, and it
@@ -2323,12 +2323,13 @@ void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     tt_afd_thread_exit(t->serial);
     tt_object *o = t->handle_obj;
-    if (!o) { t->exit_code = code; t->finished = 1; return; }
+    if (!o) { t->exit_code = code; t->finished = 1; return own; }
     olock(o);
     t->exit_code = code;
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
+    return own;
 }
 
 /* ------------------------------------------------------------------ events / mutexes / semaphores */
@@ -4584,15 +4585,6 @@ static void **fls_block_new(void)
     pthread_mutex_unlock(&fls_list_lock);
     return b->v;
 }
-static void fls_block_unlink(void **values)
-{
-    fls_block *b = fls_block_of(values);
-    pthread_mutex_lock(&fls_list_lock);
-    if (b->prev) b->prev->next = b->next; else fls_blocks = b->next;
-    if (b->next) b->next->prev = b->prev;
-    b->prev = b->next = NULL;
-    pthread_mutex_unlock(&fls_list_lock);
-}
 
 static WINAPI __attribute__((noinline, cold)) void **ms_fls_block_new(void);
 
@@ -4668,11 +4660,46 @@ static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 static WINAPI TT_NOSP BOOL tt_FlsSetValue2(DWORD i, void *v) { return tt_FlsSetValue(i, v); }
 /* fibers: each has its own FLS values; SwitchToFiber swaps the thread's pointer */
 void **tt_fls_swap(void **values) { void **old = fls_values; fls_values = values; sync_teb_fls(values); return old; }
+struct fls_cb_item { fls_cb_t cb; void *val; };
+static size_t fls_snapshot_locked(void **values, fls_cb_item *sbuf, size_t scap, fls_cb_item **heap)
+{
+    size_t n = 0, cap = scap;
+    fls_cb_item *arr = sbuf;
+    *heap = NULL;
+    for (int i = 1; i < FLS_MAX; i++) {
+        void *v = values[i];
+        if (!v) continue;
+        values[i] = NULL;
+        fls_cb_t cb = fls_used[i] ? fls_cbs[i] : NULL;
+        if (!cb) continue;
+        if (n == cap) {
+            size_t ncap = cap * 2;
+            fls_cb_item *na = (fls_cb_item *)(*heap ? realloc(*heap, ncap * sizeof *na) : malloc(ncap * sizeof *na));
+            if (!na) break;
+            if (!*heap) memcpy(na, sbuf, n * sizeof *na);
+            *heap = arr = na;
+            cap = ncap;
+        }
+        arr[n++] = { cb, v };
+    }
+    return n;
+}
 static void fls_run_callbacks(void **values)
 {
-    fls_block_unlink(values);   /* FlsFree no longer sees them */
-    for (int i = 1; i < FLS_MAX; i++) if (values[i] && fls_cbs[i]) { void *v = values[i]; values[i] = NULL; fls_cbs[i](v); }
-    free(fls_block_of(values));
+    fls_block *b = fls_block_of(values);
+    fls_cb_item sbuf[64], *heap = NULL;
+    pthread_mutex_lock(&tls_lock);
+    pthread_mutex_lock(&fls_list_lock);
+    if (b->prev) b->prev->next = b->next; else if (fls_blocks == b) fls_blocks = b->next;
+    if (b->next) b->next->prev = b->prev;
+    b->prev = b->next = NULL;
+    size_t n = fls_snapshot_locked(values, sbuf, 64, &heap);
+    pthread_mutex_unlock(&fls_list_lock);
+    pthread_mutex_unlock(&tls_lock);
+    fls_cb_item *items = heap ? heap : sbuf;
+    for (size_t k = 0; k < n; k++) items[k].cb(items[k].val);
+    free(heap);
+    free(b);
 }
 void tt_fls_destroy(void **values) { fls_run_callbacks(values); }
 /* RtlProcessFlsData(teb_fls_data, flags): flags bit 0 = run FLS callbacks, bit 1 = free block */
@@ -4683,7 +4710,10 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
     if (!values) return;
     /* Verify values is a live fls_block owned by this runtime before touching it */
     fls_block *target = fls_block_of(values);
+    fls_cb_item sbuf[64], *heap = NULL;
+    size_t n = 0;
     bool found = false;
+    pthread_mutex_lock(&tls_lock);
     pthread_mutex_lock(&fls_list_lock);
     for (fls_block *b = fls_blocks; b; b = b->next) {
         if (b == target) { found = true; break; }
@@ -4693,17 +4723,14 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
         if (target->next) target->next->prev = target->prev;
         target->prev = target->next = NULL;
     }
+    if (found && (flags & 1))
+        n = fls_snapshot_locked(values, sbuf, 64, &heap);
     pthread_mutex_unlock(&fls_list_lock);
+    pthread_mutex_unlock(&tls_lock);
     if (!found) return;
-    if (flags & 1) {
-        for (int i = 1; i < FLS_MAX; i++) {
-            void *v = values[i];
-            if (!v) continue;
-            values[i] = NULL;
-            fls_cb_t cb = fls_cbs[i];
-            if (cb) cb(v);
-        }
-    }
+    fls_cb_item *items = heap ? heap : sbuf;
+    for (size_t k = 0; k < n; k++) items[k].cb(items[k].val);
+    free(heap);
     if (flags & 2) {
         if (fls_values == values) { fls_values = NULL; sync_teb_fls(NULL); }
         free(target);

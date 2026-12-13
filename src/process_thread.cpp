@@ -366,12 +366,29 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
     WCHAR *old = t->description; t->description = copy;
     pthread_mutex_unlock(&desc_lock);
     free(old);
-    /* an ended thread keeps the name on its object only: glibc gives its pthread descriptor to new threads */
+    /* Set Linux thread comm without touching t->pthread (reap_threads may join and free it concurrently). */
     if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
         char *s = tt_w2u(d, -1);
-        if (strlen(s) > 15) s[15] = 0;
-        pthread_setname_np(t->pthread, s);
-        free(s);
+        if (s) {
+            size_t slen = strlen(s);
+            if (slen > 15) { s[15] = 0; slen = 15; }
+            if (t == tt_current()) {
+                prctl(PR_SET_NAME, s, 0, 0, 0);
+            } else {
+                pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+                if (tid > 0) {
+                    char path[64];
+                    snprintf(path, sizeof path, "/proc/self/task/%d/comm", (int)tid);
+                    int fd = open(path, O_WRONLY | O_CLOEXEC);
+                    if (fd >= 0) {
+                        ssize_t w;
+                        do { w = write(fd, s, slen + 1); } while (w < 0 && errno == EINTR);
+                        close(fd);
+                    }
+                }
+            }
+            free(s);
+        }
     }
     return S_OK_NT;
 }
@@ -773,6 +790,16 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
     drop_live(t, code);
     return TRUE;
 }
+extern void tt_xusb_thread_gone(uint64_t);
+extern void tt_hid_thread_gone(uint64_t);
+void tt_process::thread_teardown_subsys(tt_thread *t)
+{
+    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
+    ::tt_xusb_thread_gone(t->serial);   /* its device waits (xusb.cpp) */
+    ::tt_hid_thread_gone(t->serial);    /* (hid.cpp) */
+    if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
+    susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
+}
 /* everything but the drop from the live threads (no TEB needed) */
 static void terminate_thread(tt_thread *t, DWORD code)
 {
@@ -802,12 +829,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             killed_running = true;
-            tt_thread_terminated_at_exit(t, code);
-            if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
-            { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its device waits (xusb.cpp) */
-            { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }   /* (hid.cpp) */
-            if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
-            susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
+            if (!tt_thread_terminated_at_exit(t, code)) thread_teardown_subsys(t);
         }
     }
     pthread_mutex_unlock(&suspend_lock);

@@ -284,7 +284,7 @@ bool b64_decode(const std::string &in, std::vector<uint8_t> &out)
 struct sfc_file_map_enum {
     DWORD flags;
 };
-std::mutex g_sfc_mu;
+pthread_mutex_t g_sfc_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<sfc_file_map_enum *> g_sfc_enums;
 
 /* ================================================================== 2. sechost.dll state */
@@ -342,7 +342,7 @@ struct svc_change_sub {
     void *cb;
     void *ctx;
 };
-std::mutex g_svc_sub_mu;
+pthread_mutex_t g_svc_sub_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<svc_change_sub *> g_svc_subs;
 
 /* Schannel cracked certificates (exact X509Certificate layout from <schannel.h>) */
@@ -364,7 +364,7 @@ static_assert(offsetof(ssl_x509_cert, SignatureAlgorithm) == 20, "X509Certificat
 static_assert(offsetof(ssl_x509_cert, ValidFrom) == 24, "X509Certificate.ValidFrom offset");
 static_assert(offsetof(ssl_x509_cert, ValidUntil) == 32, "X509Certificate.ValidUntil offset");
 static_assert(offsetof(ssl_x509_cert, pszIssuer) == 40, "X509Certificate.pszIssuer offset");
-std::mutex g_ssl_cert_mu;
+pthread_mutex_t g_ssl_cert_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<ssl_x509_cert *> g_ssl_certs;
 
 /* shdocvw offline flag */
@@ -556,7 +556,7 @@ static WINAPI BOOL tt_BeginFileMapEnumeration(DWORD flags, const BYTE *file_map,
     auto *e = new (std::nothrow) sfc_file_map_enum{ flags };
     if (!e) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     {
-        std::lock_guard<std::mutex> g(g_sfc_mu);
+        tt::ScopedLock g(g_sfc_mu);
         g_sfc_enums.insert(e);
     }
     *enum_out = (HANDLE)e;
@@ -571,7 +571,7 @@ static WINAPI BOOL tt_GetNextFileMapContent(HANDLE enum_h, DWORD flags, WCHAR *b
         return FALSE;
     }
     {
-        std::lock_guard<std::mutex> g(g_sfc_mu);
+        tt::ScopedLock g(g_sfc_mu);
         if (!enum_h || !g_sfc_enums.count((sfc_file_map_enum *)enum_h)) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
             return FALSE;
@@ -586,7 +586,7 @@ static WINAPI BOOL tt_CloseFileMapEnumeration(HANDLE enum_h)
 {
     sfc_file_map_enum *e = nullptr;
     {
-        std::lock_guard<std::mutex> g(g_sfc_mu);
+        tt::ScopedLock g(g_sfc_mu);
         auto it = g_sfc_enums.find((sfc_file_map_enum *)enum_h);
         if (it == g_sfc_enums.end()) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
@@ -742,7 +742,7 @@ static WINAPI BOOL tt_SslCrackCertificate(BYTE *pb_cert, DWORD cb_cert, DWORD fl
         return FALSE;
     }
     {
-        std::lock_guard<std::mutex> g(g_ssl_cert_mu);
+        tt::ScopedLock g(g_ssl_cert_mu);
         g_ssl_certs.insert(out);
     }
     *pp_cert = out;
@@ -754,7 +754,7 @@ static WINAPI void tt_SslFreeCertificate(void *p_cert)
     if (!p_cert) return;
     ssl_x509_cert *c = nullptr;
     {
-        std::lock_guard<std::mutex> g(g_ssl_cert_mu);
+        tt::ScopedLock g(g_ssl_cert_mu);
         auto it = g_ssl_certs.find((ssl_x509_cert *)p_cert);
         if (it == g_ssl_certs.end()) return;
         c = *it;
@@ -2838,7 +2838,7 @@ static WINAPI DWORD tt_SubscribeServiceChangeNotifications(HANDLE svc, DWORD ev_
     auto *s = new (std::nothrow) svc_change_sub{ svc, ev_type, cb, ctx };
     if (!s) return ERR_OUTOFMEMORY_;
     {
-        std::lock_guard<std::mutex> g(g_svc_sub_mu);
+        tt::ScopedLock g(g_svc_sub_mu);
         g_svc_subs.insert(s);
     }
     *sub_out = s;
@@ -2850,7 +2850,7 @@ static WINAPI void tt_UnsubscribeServiceChangeNotifications(void *sub)
     if (!sub) return;
     svc_change_sub *s = nullptr;
     {
-        std::lock_guard<std::mutex> g(g_svc_sub_mu);
+        tt::ScopedLock g(g_svc_sub_mu);
         auto it = g_svc_subs.find((svc_change_sub *)sub);
         if (it == g_svc_subs.end()) return;
         s = *it;
@@ -3044,11 +3044,11 @@ struct IdpEnumCtx {
     size_t index;
 };
 
-std::mutex g_local_rpc_sec_mu;
+pthread_mutex_t g_local_rpc_sec_mu = PTHREAD_MUTEX_INITIALIZER;
 std::map<uintptr_t, LocalRpcSecPolicy> g_local_rpc_if_sec;
 std::map<std::pair<std::u16string, std::u16string>, LocalRpcSecPolicy> g_local_rpc_protseq_sec;
 
-std::mutex g_idp_enum_mu;
+pthread_mutex_t g_idp_enum_mu = PTHREAD_MUTEX_INITIALIZER;
 std::map<uintptr_t, IdpEnumCtx> g_idp_enum_ctxs;
 uintptr_t g_idp_enum_next_id = 0x49440001u;
 
@@ -3153,7 +3153,7 @@ static WINAPI DWORD tt_SetLocalRpcServerInterfaceSecurity(void *if_spec, void *s
     if (sd && !sechost_validate_and_copy_sd(sd, sd_bytes))
         return ERR_INVALID_SD_;
     uintptr_t key = (uintptr_t)if_spec;
-    std::lock_guard<std::mutex> lk(g_local_rpc_sec_mu);
+    tt::ScopedLock lk(g_local_rpc_sec_mu);
     if (g_local_rpc_if_sec.size() >= 1024 && !g_local_rpc_if_sec.count(key))
         g_local_rpc_if_sec.erase(g_local_rpc_if_sec.begin());
     g_local_rpc_if_sec[key] = LocalRpcSecPolicy{ std::move(sd_bytes), flags };
@@ -3176,7 +3176,7 @@ static WINAPI DWORD tt_SetLocalRpcServerProtseqSecurity(const WCHAR *protseq, co
     if (sd && !sechost_validate_and_copy_sd(sd, sd_bytes))
         return ERR_INVALID_SD_;
     auto key = std::make_pair(ascii_to_u16(ps_ascii), std::move(ep_u16));
-    std::lock_guard<std::mutex> lk(g_local_rpc_sec_mu);
+    tt::ScopedLock lk(g_local_rpc_sec_mu);
     if (g_local_rpc_protseq_sec.size() >= 1024 && !g_local_rpc_protseq_sec.count(key))
         g_local_rpc_protseq_sec.erase(g_local_rpc_protseq_sec.begin());
     g_local_rpc_protseq_sec[std::move(key)] = LocalRpcSecPolicy{ std::move(sd_bytes), flags };
@@ -3200,7 +3200,7 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
     *info_out = nullptr;
     void *cur = nullptr;
     memcpy(&cur, enum_ctx, sizeof(cur));
-    std::lock_guard<std::mutex> lk(g_idp_enum_mu);
+    tt::ScopedLock lk(g_idp_enum_mu);
     if (cur != nullptr) {
         auto it = g_idp_enum_ctxs.find((uintptr_t)cur);
         if (it == g_idp_enum_ctxs.end()) return ERR_INVALID_HANDLE_;
@@ -3248,7 +3248,7 @@ static WINAPI DWORD tt_GetIdentityProviderInfoByName(const WCHAR *name, void **i
 static WINAPI DWORD tt_ReleaseIdentityProviderEnumContext(void *ctx)
 {
     if (!ctx) return ERR_INVALID_PARAM_;
-    std::lock_guard<std::mutex> lk(g_idp_enum_mu);
+    tt::ScopedLock lk(g_idp_enum_mu);
     auto it = g_idp_enum_ctxs.find((uintptr_t)ctx);
     if (it == g_idp_enum_ctxs.end()) return ERR_INVALID_HANDLE_;
     g_idp_enum_ctxs.erase(it);
@@ -3276,7 +3276,7 @@ struct IsoContainerEntry {
     std::u16string desc;
     DWORD rid = 0;
 };
-std::mutex g_iso_mu;
+pthread_mutex_t g_iso_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<std::u16string, IsoContainerEntry> g_iso_containers;
 DWORD g_iso_next_rid = 0x1000u;
 
@@ -3326,7 +3326,7 @@ static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *
     if (desc && !read_wstr(desc, 1024, ds)) return ERR_INVALID_PARAM_;
     DWORD rid = 0;
     {
-        std::lock_guard<std::mutex> lk(g_iso_mu);
+        tt::ScopedLock lk(g_iso_mu);
         auto it = g_iso_containers.find(nm);
         if (it != g_iso_containers.end()) rid = it->second.rid;
         else {
@@ -3351,7 +3351,7 @@ static WINAPI DWORD tt_DeleteIsolationContainer(const WCHAR *name)
 {
     std::u16string nm;
     if (!read_wstr(name, 256, nm) || nm.empty()) return ERR_INVALID_PARAM_;
-    std::lock_guard<std::mutex> lk(g_iso_mu);
+    tt::ScopedLock lk(g_iso_mu);
     return g_iso_containers.erase(nm) ? ERR_OK_ : ERR_NOT_FOUND_;
 }
 

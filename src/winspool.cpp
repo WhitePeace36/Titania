@@ -112,11 +112,11 @@ struct cups_api {
 };
 struct cups_queue { tt_printer_desc d; std::string queue; bool color = true, duplex = false; int paper = 0; };
 
-std::mutex cups_mu;
+pthread_mutex_t cups_mu = PTHREAD_MUTEX_INITIALIZER;
 const cups_api *cups()
 {
     static cups_api api; static int state;   /* 0 unknown, 1 there, 2 not */
-    std::lock_guard<std::mutex> g(cups_mu);
+    tt::ScopedLock g(cups_mu);
     if (state) return state == 1 ? &api : nullptr;
     state = 2;
     const char *e = getenv("TITANIA_PRINT_CUPS");
@@ -139,7 +139,7 @@ std::vector<cups_queue> cups_queues()
     static time_t when;
     const cups_api *c = cups();
     if (!c) return {};
-    std::lock_guard<std::mutex> g(cups_mu);
+    tt::ScopedLock g(cups_mu);
     time_t now = time(nullptr);
     if (cache_p && now - when < 3) return *cache_p;
     if (!cache_p) cache_p = new std::vector<cups_queue>();
@@ -633,7 +633,7 @@ struct prn_handle {
     struct added { int id; std::string path; };
     std::vector<added> added_jobs;   /* AddJob, waiting for ScheduleJob */
 };
-std::mutex handles_mu;
+pthread_mutex_t handles_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<prn_handle *> handles;
 void unref(prn_handle *h) { if (h->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete h; }
 /* one call's use of a printer handle: counted (ClosePrinter never frees it under us) and locked */
@@ -643,7 +643,7 @@ public:
     explicit handle_use(HANDLE hp)
     {
         {
-            std::lock_guard<std::mutex> g(handles_mu);
+            tt::ScopedLock g(handles_mu);
             if (hp && handles.count((prn_handle *)hp)) { p = (prn_handle *)hp; p->refs.fetch_add(1, std::memory_order_relaxed); }
         }
         if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return; }
@@ -670,7 +670,7 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
     else {
         if (!tt_printer_devmode(name, def ? def->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) { delete h; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
     }
-    { std::lock_guard<std::mutex> g(handles_mu); handles.insert(h); }
+    { tt::ScopedLock g(handles_mu); handles.insert(h); }
     *out = (HANDLE)h;
     return TRUE;
 }
@@ -686,7 +686,7 @@ static WINAPI BOOL tt_ClosePrinter(HANDLE hp)
 {
     prn_handle *h;
     {
-        std::lock_guard<std::mutex> g(handles_mu);
+        tt::ScopedLock g(handles_mu);
         h = (prn_handle *)hp;
         if (!hp || !handles.count(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         handles.erase(h);   /* new calls fail; calls in progress finish first (mu) */
@@ -1407,7 +1407,7 @@ bool tt_ws_open_printer_handle(const tt_printer_desc &desc, const tt_devmodew *d
     h->server = false;
     h->p = desc;
     if (dm) h->dm = *dm; else default_devmode(desc, &h->dm);
-    { std::lock_guard<std::mutex> g(handles_mu); handles.insert(h); }
+    { tt::ScopedLock g(handles_mu); handles.insert(h); }
     *out = (HANDLE)h;
     return true;
 }

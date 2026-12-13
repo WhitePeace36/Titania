@@ -72,7 +72,7 @@ struct flat_sb {
     int winstyle = 0;
     INT_PTR palette = 0;
 };
-std::mutex sb_lock;
+pthread_mutex_t sb_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HWND, sb_win> sb_map;
 std::unordered_map<HWND, flat_sb> flat_map;
 
@@ -162,7 +162,7 @@ void draw(HWND h, HDC dc, int bar)
     if (!bar_rect(h, bar, &r, &vert) || rect_empty(r)) return;
     sb_info s; bool tracked;
     {
-        std::lock_guard<std::mutex> l(sb_lock);
+        tt::ScopedLock l(sb_lock);
         sb_info *i = info_of(h, bar, false);
         s = i ? *i : sb_info();
         if (!i) { s.max = bar == SB_CTL ? 0 : 100; }
@@ -231,7 +231,7 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
     UINT new_flags;
     bool enable_window = false, disable_window = false;
     {
-        std::lock_guard<std::mutex> l(sb_lock);
+        tt::ScopedLock l(sb_lock);
         sb_info *s = info_of(h, bar, true);
         if (!s) return 0;
         int prev = s->pos;
@@ -279,7 +279,7 @@ bool current(HWND h, int bar, sb_info *s, geom *g)
 {
     RECT r; bool vert;
     if (!bar_rect(h, bar, &r, &vert)) return false;
-    std::lock_guard<std::mutex> l(sb_lock);
+    tt::ScopedLock l(sb_lock);
     sb_info *i = info_of(h, bar, bar != SB_CTL);
     if (!i) return false;
     *s = *i;
@@ -300,7 +300,7 @@ void track_bar(HWND h, int bar, POINT pt)
     tt_window *w = tt_window_get(h);
     LONG cl = bar == SB_CTL ? 0 : w->client.left, ct = bar == SB_CTL ? 0 : w->client.top;   /* client -> bar coordinates */
     int grab = (g.vert ? pt.y - g.r.top : pt.x - g.r.left) - g.thumb_pos;
-    { std::lock_guard<std::mutex> l(sb_lock); track.hwnd = h; track.bar = bar; track.hit = hit; track.val = s.pos; track.pressed = true; }
+    { tt::ScopedLock l(sb_lock); track.hwnd = h; track.bar = bar; track.hit = hit; track.val = s.pos; track.pressed = true; }
     set_capture(h);
     redraw(h, bar);
     auto act = [&](int what) {
@@ -332,12 +332,12 @@ void track_bar(HWND h, int bar, POINT pt)
                     else { wide.top -= 8 * (g.r.bottom - g.r.top); wide.bottom += 8 * (g.r.bottom - g.r.top); }
                     if (!pt_in(wide, cur)) v = s.pos;
                     bool changed;
-                    { std::lock_guard<std::mutex> l(sb_lock); changed = track.val != v; track.val = v; }
+                    { tt::ScopedLock l(sb_lock); changed = track.val != v; track.val = v; }
                     if (changed && m.message == 0x0200) { scroll_msg(h, bar, SB_THUMBTRACK, v); redraw(h, bar); }
                 } else {
                     bool over = hit_test(g, cur) == hit;
                     bool changed;
-                    { std::lock_guard<std::mutex> l(sb_lock); changed = track.pressed != over; track.pressed = over; }
+                    { tt::ScopedLock l(sb_lock); changed = track.pressed != over; track.pressed = over; }
                     if (changed) redraw(h, bar);
                 }
                 if (m.message == 0x0202) done = true;
@@ -356,10 +356,10 @@ void track_bar(HWND h, int bar, POINT pt)
         wait_input(hit == HIT_THUMB ? 0xFFFFFFFF : (DWORD)(due - now));
     }
     int final_val;
-    { std::lock_guard<std::mutex> l(sb_lock); final_val = track.val; }
+    { tt::ScopedLock l(sb_lock); final_val = track.val; }
     if (hit == HIT_THUMB) scroll_msg(h, bar, SB_THUMBPOSITION, final_val);
     scroll_msg(h, bar, SB_ENDSCROLL, 0);
-    { std::lock_guard<std::mutex> l(sb_lock); track = tracking(); }
+    { tt::ScopedLock l(sb_lock); track = tracking(); }
     if (get_capture() == h) release_capture();
     redraw(h, bar);
 }
@@ -367,11 +367,11 @@ void track_bar(HWND h, int bar, POINT pt)
 
 /* ------------------------------------------------------------------ for user32 */
 
-void tt_scroll_forget(HWND h) { std::lock_guard<std::mutex> l(sb_lock); sb_map.erase(h); flat_map.erase(h); }
+void tt_scroll_forget(HWND h) { tt::ScopedLock l(sb_lock); sb_map.erase(h); flat_map.erase(h); }
 /* a window created with WS_HSCROLL or WS_VSCROLL has its bars' state from the start */
 void tt_scroll_created(HWND h, DWORD style)
 {
-    std::lock_guard<std::mutex> l(sb_lock);
+    tt::ScopedLock l(sb_lock);
     sb_map.erase(h);   /* nothing left from an earlier window with this handle */
     flat_map.erase(h);
     if (style & (WS_HSCROLL_ | WS_VSCROLL_)) info_of(h, SB_VERT, true);
@@ -411,7 +411,7 @@ static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
     sb_info now, *s = &now;
     int track_pos;
     {
-        std::lock_guard<std::mutex> l(sb_lock);
+        tt::ScopedLock l(sb_lock);
         sb_info *i = info_of(h, bar, false);
         if (!i) { tt_set_last_error(1447 /* ERROR_NO_SCROLLBARS */); return FALSE; }
         now = *i;
@@ -436,7 +436,7 @@ static WINAPI int tt_SetScrollPos(HWND h, int bar, int pos, BOOL redraw_now)
 static int get_pos(HWND h, int bar)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::lock_guard<std::mutex> l(sb_lock);
+    tt::ScopedLock l(sb_lock);
     sb_info *s = info_of(h, bar, false);
     return s ? s->pos : 0;
 }
@@ -453,7 +453,7 @@ static BOOL get_range(HWND h, int bar, int *lo, int *hi)
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     int min = 0, max = 0;   /* no state yet: 0..0 */
     {
-        std::lock_guard<std::mutex> l(sb_lock);
+        tt::ScopedLock l(sb_lock);
         if (sb_info *s = info_of(h, bar, false)) { min = s->min; max = s->max; }
     }
     if (lo) *lo = min;
@@ -479,7 +479,7 @@ static WINAPI BOOL tt_EnableScrollBar(HWND h, UINT bar, UINT arrows)
     arrows &= ESB_DISABLE_BOTH;
     bool changed = false;
     {
-        std::lock_guard<std::mutex> l(sb_lock);
+        tt::ScopedLock l(sb_lock);
         if (bar == SB_CTL && !info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (bar > SB_BOTH) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         for (int b = 0; b < 3; b++) {
@@ -504,12 +504,12 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     int bar = obj == (LONG)0xFFFFFFFB /* OBJID_VSCROLL */ ? SB_VERT : obj == (LONG)0xFFFFFFFA /* OBJID_HSCROLL */ ? SB_HORZ : obj == (LONG)0xFFFFFFFC /* OBJID_CLIENT */ ? SB_CTL : -1;
     if (bar < 0 || !o || o->cbSize != sizeof *o) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (bar == SB_CTL) { std::lock_guard<std::mutex> l(sb_lock); if (!info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } }
+    if (bar == SB_CTL) { tt::ScopedLock l(sb_lock); if (!info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } }
     memset((char *)o + 4, 0, sizeof *o - 4);
     RECT r; bool vert;
     bool has = bar_rect(h, bar, &r, &vert);
     sb_info s; geom g;
-    { std::lock_guard<std::mutex> l(sb_lock); sb_info *i = info_of(h, bar, true); s = *i; }
+    { tt::ScopedLock l(sb_lock); sb_info *i = info_of(h, bar, true); s = *i; }
     if (!has) { r = {}; vert = bar == SB_VERT; }
     g = layout(s, r, vert, bar_enabled(h, bar));
     RECT wr; window_rect(h, &wr);
@@ -619,7 +619,7 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         tt_window *win = tt_window_get(h);
         if (!win || win->wnd_extra < (int)sizeof(void *)) return 0;
         {
-            std::lock_guard<std::mutex> l(sb_lock);
+            tt::ScopedLock l(sb_lock);
             sb_win &w = sb_map[h];
             w = sb_win(); w.ctl = true; w.bar[SB_CTL].max = 0;
             if (cs->style & 0x08000000 /* WS_DISABLED */) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
@@ -649,7 +649,7 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;   /* WM_ERASEBKGND: the paint covers everything */
     case 0x0087: return 0x1; /* WM_GETDLGCODE: DLGC_WANTARROWS */
     case 0x000A: {           /* WM_ENABLE */
-        { std::lock_guard<std::mutex> l(sb_lock); if (sb_info *s = info_of(h, SB_CTL, false)) s->flags = wp ? 0 : ESB_DISABLE_BOTH; }
+        { tt::ScopedLock l(sb_lock); if (sb_info *s = info_of(h, SB_CTL, false)) s->flags = wp ? 0 : ESB_DISABLE_BOTH; }
         redraw(h, SB_CTL);
         return 0;
     }
@@ -714,7 +714,7 @@ static WINAPI BOOL tt_InitializeFlatSB(HWND h)
     if (!w) return FALSE;
     DWORD st = w->style;
     {
-        std::lock_guard<std::mutex> l(sb_lock);
+        tt::ScopedLock l(sb_lock);
         if (flat_map.find(h) != flat_map.end()) return TRUE;
     }
     flat_sb f;
@@ -728,7 +728,7 @@ static WINAPI BOOL tt_InitializeFlatSB(HWND h)
     f.vstyle = f.hstyle = 0;   /* FSB_REGULAR_MODE */
     f.winstyle = (int)(st & (WS_HSCROLL_ | WS_VSCROLL_));
     f.palette = 0;
-    std::lock_guard<std::mutex> l(sb_lock);
+    tt::ScopedLock l(sb_lock);
     if (!tt_window_get(h)) return FALSE;
     flat_map.emplace(h, f);
     return TRUE;
@@ -736,7 +736,7 @@ static WINAPI BOOL tt_InitializeFlatSB(HWND h)
 static WINAPI LONG tt_UninitializeFlatSB(HWND h)
 {
     if (!tt_window_get(h)) return (LONG)0x80004005;   /* E_FAIL */
-    std::lock_guard<std::mutex> l(sb_lock);
+    tt::ScopedLock l(sb_lock);
     if (track.hwnd == h) return (LONG)0x80004005;     /* E_FAIL: bar currently in use */
     auto it = flat_map.find(h);
     if (it == flat_map.end()) return 1;               /* S_FALSE: InitializeFlatSB not called */
@@ -764,7 +764,7 @@ static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)
         if (p & WSB_PROP_CYVTHUMB)  def_cyvt = metric(9);
     }
     {
-        std::lock_guard<std::mutex> l(sb_lock);
+        tt::ScopedLock l(sb_lock);
         auto it = flat_map.find(h);
         if (it == flat_map.end()) return FALSE;
         flat_sb &f = it->second;
@@ -789,7 +789,7 @@ static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT p, INT_PTR *v)
     if (!v || !tt_mem_writable(v, sizeof(*v)) || !tt_window_get(h)) return FALSE;
     flat_sb f;
     {
-        std::lock_guard<std::mutex> l(sb_lock);
+        tt::ScopedLock l(sb_lock);
         auto it = flat_map.find(h);
         if (it == flat_map.end()) return FALSE;
         f = it->second;

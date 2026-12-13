@@ -37,7 +37,7 @@ struct WinWatchObj {
     LPARAM notify_param = 0;
 };
 
-std::mutex dci_mu;
+pthread_mutex_t dci_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<HDC> dci_providers;
 std::set<WinWatchObj *> dci_watches;
 } /* anonymous namespace */
@@ -48,10 +48,10 @@ static WINAPI BOOL tt_DllEntryPoint(HINSTANCE hinst, DWORD reason, void *reserve
 {
     if (reason > 3u) return FALSE;
     if (reason == 1u /* DLL_PROCESS_ATTACH */) {
-        std::lock_guard<std::mutex> g(dci_mu);
+        tt::ScopedLock g(dci_mu);
         g_dci_hinst = hinst;
     } else if (reason == 0u /* DLL_PROCESS_DETACH */ && !reserved) {
-        std::lock_guard<std::mutex> g(dci_mu);
+        tt::ScopedLock g(dci_mu);
         for (WinWatchObj *w : dci_watches) delete w;
         dci_watches.clear();
     }
@@ -64,7 +64,7 @@ static WINAPI HDC tt_DCIOpenProvider(void)
     if (!CreateDCA_) { tt_set_last_error(ERROR_NOT_SUPPORTED); return nullptr; }
     HDC hdc = CreateDCA_("DISPLAY", nullptr, nullptr, nullptr);
     if (hdc) {
-        std::lock_guard<std::mutex> g(dci_mu);
+        tt::ScopedLock g(dci_mu);
         dci_providers.insert(hdc);
     }
     return hdc;
@@ -75,7 +75,7 @@ static WINAPI void tt_DCICloseProvider(HDC hdc)
     if (!hdc) return;
     bool owned = false;
     {
-        std::lock_guard<std::mutex> g(dci_mu);
+        tt::ScopedLock g(dci_mu);
         owned = dci_providers.erase(hdc) > 0;
     }
     if (owned) {
@@ -204,7 +204,7 @@ static WINAPI HANDLE tt_WinWatchOpen(HWND hwnd)
     auto *w = new (std::nothrow) WinWatchObj();
     if (!w) return nullptr;
     w->hwnd = hwnd;
-    std::lock_guard<std::mutex> g(dci_mu);
+    tt::ScopedLock g(dci_mu);
     dci_watches.insert(w);
     return (HANDLE)w;
 }
@@ -215,7 +215,7 @@ static WINAPI void tt_WinWatchClose(HANDLE hWW)
     auto *w = (WinWatchObj *)hWW;
     bool owned = false;
     {
-        std::lock_guard<std::mutex> g(dci_mu);
+        tt::ScopedLock g(dci_mu);
         owned = dci_watches.erase(w) > 0;
     }
     if (owned) delete w;
@@ -225,7 +225,7 @@ static WINAPI BOOL tt_WinWatchDidStatusChange(HANDLE hWW)
 {
     if (!hWW) return FALSE;
     auto *w = (WinWatchObj *)hWW;
-    std::lock_guard<std::mutex> g(dci_mu);
+    tt::ScopedLock g(dci_mu);
     if (!dci_watches.count(w)) return FALSE;
     BOOL c = w->changed ? TRUE : FALSE;
     w->changed = false;
@@ -239,7 +239,7 @@ static WINAPI UINT tt_WinWatchGetClipList(HANDLE hWW, RECT *prc, UINT size, void
     auto *w = (WinWatchObj *)hWW;
     HWND hwnd = nullptr;
     {
-        std::lock_guard<std::mutex> g(dci_mu);
+        tt::ScopedLock g(dci_mu);
         if (!dci_watches.count(w)) return 0;
         hwnd = w->hwnd;
     }
@@ -250,7 +250,7 @@ static WINAPI BOOL tt_WinWatchNotify(HANDLE hWW, void *NotifyCallback, LPARAM No
 {
     if (!hWW) return FALSE;
     auto *w = (WinWatchObj *)hWW;
-    std::lock_guard<std::mutex> g(dci_mu);
+    tt::ScopedLock g(dci_mu);
     if (!dci_watches.count(w)) return FALSE;
     w->notify_cb = NotifyCallback;
     w->notify_param = NotifyParam;
@@ -481,7 +481,7 @@ struct MagWindowState {
 };
 
 const WCHAR MAG_CLASS[] = { 'M','a','g','n','i','f','i','e','r', 0 };
-std::mutex mag_mu;
+pthread_mutex_t mag_mu = PTHREAD_MUTEX_INITIALIZER;
 int mag_refcount = 0;
 std::map<HWND, MagWindowState> mag_windows;
 float mag_fs_level = 1.0f;
@@ -519,7 +519,7 @@ TT_IMAGE_PROCS("magnification", wndproc_mag, (void *)mag_wndproc)
 
 static WINAPI BOOL tt_MagInitialize(void)
 {
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     if (mag_refcount > 0) { mag_refcount++; return TRUE; }
     UI("user32", RegisterClassExW, WORD (WINAPI *)(const WNDCLASSEXW_mag *));
     if (!RegisterClassExW_) return FALSE;
@@ -536,7 +536,7 @@ static WINAPI BOOL tt_MagInitialize(void)
 
 static WINAPI BOOL tt_MagUninitialize(void)
 {
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     if (mag_refcount <= 0) return FALSE;
     mag_refcount--;
     if (mag_refcount == 0) {
@@ -550,7 +550,7 @@ static WINAPI BOOL tt_MagUninitialize(void)
 static WINAPI BOOL tt_MagSetWindowSource(HWND hwnd, RECT rect)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].source = rect;
     return TRUE;
 }
@@ -563,7 +563,7 @@ static WINAPI BOOL tt_MagGetWindowSource(HWND hwnd, RECT *pRect)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     auto it = mag_windows.find(hwnd);
     *pRect = (it != mag_windows.end()) ? it->second.source : RECT{ 0, 0, 0, 0 };
     return TRUE;
@@ -577,7 +577,7 @@ static WINAPI BOOL tt_MagSetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].xform = *pTransform;
     return TRUE;
 }
@@ -590,7 +590,7 @@ static WINAPI BOOL tt_MagGetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     auto it = mag_windows.find(hwnd);
     *pTransform = (it != mag_windows.end()) ? it->second.xform : mag_identity_xform();
     return TRUE;
@@ -608,7 +608,7 @@ static WINAPI BOOL tt_MagSetWindowFilterList(HWND hwnd, DWORD dwFilterMode, int 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     auto &ws = mag_windows[hwnd];
     ws.filter_mode = dwFilterMode;
     if (count > 0) ws.filter_hwnds.assign(pHWND, pHWND + count);
@@ -625,7 +625,7 @@ static WINAPI int tt_MagGetWindowFilterList(HWND hwnd, DWORD *pdwFilterMode, int
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     auto it = mag_windows.find(hwnd);
     DWORD mode = (it != mag_windows.end()) ? it->second.filter_mode : 0;
     const auto *list = (it != mag_windows.end()) ? &it->second.filter_hwnds : nullptr;
@@ -655,7 +655,7 @@ static WINAPI BOOL tt_MagSetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
         }
         eff = *pEffect;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].color = eff;
     return TRUE;
 }
@@ -668,7 +668,7 @@ static WINAPI BOOL tt_MagGetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     auto it = mag_windows.find(hwnd);
     *pEffect = (it != mag_windows.end()) ? it->second.color : mag_identity_color();
     return TRUE;
@@ -677,7 +677,7 @@ static WINAPI BOOL tt_MagGetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
 static WINAPI BOOL tt_MagSetImageScalingCallback(HWND hwnd, void *callback)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].scaling_cb = callback;
     return TRUE;
 }
@@ -685,7 +685,7 @@ static WINAPI BOOL tt_MagSetImageScalingCallback(HWND hwnd, void *callback)
 static WINAPI void *tt_MagGetImageScalingCallback(HWND hwnd)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     auto it = mag_windows.find(hwnd);
     return (it != mag_windows.end()) ? it->second.scaling_cb : nullptr;
 }
@@ -696,7 +696,7 @@ static WINAPI BOOL tt_MagSetFullscreenTransform(float magLevel, int xOffset, int
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_fs_level = magLevel;
     mag_fs_xoff = xOffset;
     mag_fs_yoff = yOffset;
@@ -713,7 +713,7 @@ static WINAPI BOOL tt_MagGetFullscreenTransform(float *pMagLevel, int *pxOffset,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     *pMagLevel = mag_fs_level;
     *pxOffset = mag_fs_xoff;
     *pyOffset = mag_fs_yoff;
@@ -731,7 +731,7 @@ static WINAPI BOOL tt_MagSetFullscreenColorEffect(MAGCOLOREFFECT_ *pEffect)
         }
         eff = *pEffect;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_fs_color = eff;
     return TRUE;
 }
@@ -743,7 +743,7 @@ static WINAPI BOOL tt_MagGetFullscreenColorEffect(MAGCOLOREFFECT_ *pEffect)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     *pEffect = mag_fs_color;
     return TRUE;
 }
@@ -762,7 +762,7 @@ static WINAPI BOOL tt_MagSetInputTransform(BOOL fEnabled, const RECT *pRectSourc
         src = *pRectSource;
         dst = *pRectDest;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_input_enabled = fEnabled ? TRUE : FALSE;
     mag_input_src = src;
     mag_input_dst = dst;
@@ -779,7 +779,7 @@ static WINAPI BOOL tt_MagGetInputTransform(BOOL *pfEnabled, RECT *pRectSource, R
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     *pfEnabled = mag_input_enabled;
     *pRectSource = mag_input_src;
     *pRectDest = mag_input_dst;
@@ -788,14 +788,14 @@ static WINAPI BOOL tt_MagGetInputTransform(BOOL *pfEnabled, RECT *pRectSource, R
 
 static WINAPI BOOL tt_MagShowSystemCursor(BOOL fShowCursor)
 {
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_show_cursor = fShowCursor ? TRUE : FALSE;
     return TRUE;
 }
 
 static WINAPI BOOL tt_MagSetFullscreenUseBitmapSmoothing(BOOL useSmoothing)
 {
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_fs_smoothing = useSmoothing ? TRUE : FALSE;
     return TRUE;
 }
@@ -803,7 +803,7 @@ static WINAPI BOOL tt_MagSetFullscreenUseBitmapSmoothing(BOOL useSmoothing)
 static WINAPI BOOL tt_MagSetLensUseBitmapSmoothing(HWND hwnd, BOOL useSmoothing)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    std::lock_guard<std::mutex> g(mag_mu);
+    tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].bitmap_smoothing = useSmoothing != FALSE;
     return TRUE;
 }

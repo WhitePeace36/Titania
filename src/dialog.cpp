@@ -74,18 +74,18 @@ struct dialog : tt::ctl_base {
     }
 };
 using dlg_ref = tt::CtlRef<dialog>;
-std::mutex dlg_lock;
+pthread_mutex_t dlg_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HWND, dialog *> dialogs;
 dlg_ref info(HWND h)
 {
-    std::lock_guard<std::mutex> l(dlg_lock);
+    tt::ScopedLock l(dlg_lock);
     auto it = dialogs.find(h);
     return it == dialogs.end() ? dlg_ref{} : dlg_ref(it->second);
 }
 dlg_ref ensure_info(HWND h)
 {
     if (!h) return dlg_ref{};
-    std::lock_guard<std::mutex> l(dlg_lock);
+    tt::ScopedLock l(dlg_lock);
     auto it = dialogs.find(h);
     if (it != dialogs.end()) return dlg_ref(it->second);
     tt_window *w = tt_window_get(h);
@@ -542,7 +542,7 @@ void cleanup_dialog(HWND h)
 {
     dialog *d = nullptr;
     {
-        std::lock_guard<std::mutex> l(dlg_lock);
+        tt::ScopedLock l(dlg_lock);
         auto it = dialogs.find(h);
         if (it != dialogs.end()) {
             d = it->second;
@@ -608,7 +608,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     {
         dlg_ref old_dr;
         {
-            std::lock_guard<std::mutex> l(dlg_lock);
+            tt::ScopedLock l(dlg_lock);
             auto it = dialogs.find(h);
             if (it != dialogs.end()) {
                 it->second->dead = true;

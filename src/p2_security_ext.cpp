@@ -201,7 +201,7 @@ struct AuthzClientCtx {
 };
 
 struct AuthzState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uintptr_t next_id = 0x415A0001u;
     std::unordered_map<HANDLE, AuthzRM> rms;
     std::unordered_map<HANDLE, AuthzClientCtx> ctxs;
@@ -326,7 +326,7 @@ static WINAPI BOOL tt_AuthzInitializeResourceManager(DWORD flags, PFN_AUTHZ_DYNA
     rm.name = std::move(name);
 
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_id++);
     st.rms.emplace(h, std::move(rm));
     *handle = h;
@@ -337,7 +337,7 @@ static WINAPI BOOL tt_AuthzFreeResourceManager(HANDLE handle)
 {
     if (!handle) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.rms.find(handle);
     if (it == st.rms.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.rms.erase(it);
@@ -360,7 +360,7 @@ static WINAPI BOOL tt_AuthzInstallSecurityEventSource(DWORD flags, AUTHZ_SOURCE_
     std::string key = u16_to_utf8(name);
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.event_sources[key] = std::move(name);
     return TRUE;
 }
@@ -399,7 +399,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.rms.find(rm);
         if (it == st.rms.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx.access_check_cb = it->second.access_check_cb;
@@ -411,7 +411,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
     if (!populate_dynamic_groups(h, ctx, compute_cb, dynamic_group)) return FALSE;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         st.ctxs.emplace(h, std::move(ctx));
     }
     *client_context = h;
@@ -495,7 +495,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     HANDLE h = nullptr;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.rms.find(rm);
         if (it == st.rms.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx.access_check_cb = it->second.access_check_cb;
@@ -506,7 +506,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     if (!populate_dynamic_groups(h, ctx, compute_cb, dynamic_group)) return FALSE;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         st.ctxs.emplace(h, std::move(ctx));
     }
     *client_context = h;
@@ -520,7 +520,7 @@ static WINAPI BOOL tt_AuthzFreeContext(HANDLE client_context)
     SID_AND_ATTRIBUTES_A_ *p1 = nullptr, *p2 = nullptr;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.ctxs.find(client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         free_cb = it->second.free_groups_cb;
@@ -581,7 +581,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     AuthzClientCtx ctx_copy;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.ctxs.find(client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx_copy = it->second;
@@ -687,7 +687,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     }
     if (access_check_result) {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         if (st.results.size() >= 4096) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
@@ -703,7 +703,7 @@ static WINAPI BOOL tt_AuthzFreeHandle(HANDLE handle)
 {
     if (!handle) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.results.find(handle);
     if (it == st.results.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.results.erase(it);
@@ -748,7 +748,7 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
     }
 
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.ctxs.find(client_context);
     if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -790,7 +790,7 @@ static WINAPI BOOL tt_AuthzCachedAccessCheck(DWORD flags, HANDLE results_handle,
     DWORD cached = 0;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.results.find(results_handle);
         if (it == st.results.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         cached = it->second;
@@ -830,7 +830,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromAuthzContext(DWORD flags, HANDLE
         memcpy(&exp, expiration_time, sizeof(exp));
     }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.ctxs.find(client_context);
     if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -862,7 +862,7 @@ static WINAPI BOOL tt_AuthzGetInformationFromContext(HANDLE client_context, DWOR
     AuthzClientCtx ctx;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.ctxs.find(client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx = it->second;
@@ -957,7 +957,7 @@ static WINAPI BOOL tt_AuthzEvaluateSacl(HANDLE client_context, AUTHZ_ACCESS_REQU
         return FALSE;
     }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.ctxs.find(client_context) == st.ctxs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -976,7 +976,7 @@ static WINAPI BOOL tt_AuthzOpenObjectAudit(DWORD flags, HANDLE client_context, A
         return FALSE;
     }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.ctxs.find(client_context) == st.ctxs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1002,7 +1002,7 @@ static CDECL BOOL tt_AuthzInitializeObjectAccessAuditEvent(DWORD flags, HANDLE a
         return FALSE;
     }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.audit_events.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     HANDLE h = (HANDLE)(st.next_id++);
     st.audit_events.insert(h);
@@ -1025,7 +1025,7 @@ static WINAPI BOOL tt_AuthzFreeAuditEvent(HANDLE audit_event)
 {
     if (!audit_event) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.audit_events.find(audit_event);
     if (it == st.audit_events.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.audit_events.erase(it);
@@ -1043,7 +1043,7 @@ static WINAPI BOOL tt_AuthzUninstallSecurityEventSource(DWORD flags, const WCHAR
     std::string key = u16_to_utf8(name);
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.event_sources.find(key);
     if (it == st.event_sources.end()) { tt_set_last_error(4312u /* ERROR_OBJECT_NOT_FOUND */); return FALSE; }
     st.event_sources.erase(it);
@@ -1061,7 +1061,7 @@ static WINAPI BOOL tt_AuthzEnumerateSecurityEventSources(DWORD flags, AUTHZ_SOUR
     std::vector<std::u16string> names;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         names.reserve(st.event_sources.size());
         for (const auto &kv : st.event_sources) names.push_back(kv.second);
     }
@@ -1100,7 +1100,7 @@ static WINAPI BOOL tt_AuthzRegisterSecurityEventSource(DWORD flags, const WCHAR 
         return FALSE;
     }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.event_providers.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     HANDLE h = (HANDLE)(st.next_id++);
     st.event_providers.insert(h);
@@ -1115,7 +1115,7 @@ static WINAPI BOOL tt_AuthzUnregisterSecurityEventSource(DWORD flags, HANDLE *pr
         return FALSE;
     }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.event_providers.find(*provider);
     if (it == st.event_providers.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.event_providers.erase(it);
@@ -1130,7 +1130,7 @@ static CDECL BOOL tt_AuthzReportSecurityEvent(DWORD flags, HANDLE provider, DWOR
     if (!provider) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (user_sid && !probe_guest_sid_len(user_sid, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.event_providers.find(provider) == st.event_providers.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1148,7 +1148,7 @@ static WINAPI BOOL tt_AuthzReportSecurityEventFromParams(DWORD flags, HANDLE pro
     }
     if (user_sid && !probe_guest_sid_len(user_sid, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.event_providers.find(provider) == st.event_providers.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1168,7 +1168,7 @@ static WINAPI BOOL tt_AuthziAllocateAuditParams(void **ppParams, USHORT num_para
     void *mem = calloc(1, sz);
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.audit_params.insert(mem);
     *ppParams = mem;
     return TRUE;
@@ -1178,7 +1178,7 @@ static WINAPI BOOL tt_AuthziFreeAuditParams(void *pParams)
 {
     if (!pParams) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.audit_params.find(pParams);
     if (it == st.audit_params.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.audit_params.erase(it);
@@ -1201,7 +1201,7 @@ static WINAPI BOOL tt_AuthziCheckContextMembership(HANDLE client_context, void *
     AuthzClientCtx ctx;
     {
         auto &st = authz_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         auto it = st.ctxs.find(client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         ctx = it->second;
@@ -1220,7 +1220,7 @@ static WINAPI BOOL tt_AuthziInitializeAuditEventType(DWORD flags, USHORT categor
     }
     *event_type = nullptr;
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.audit_event_types.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     HANDLE h = (HANDLE)(st.next_id++);
     st.audit_event_types.insert(h);
@@ -1234,7 +1234,7 @@ static WINAPI BOOL tt_AuthziModifyAuditEventType(DWORD flags, USHORT category_id
     (void)flags; (void)category_id; (void)audit_id; (void)param_count;
     if (!event_type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.audit_event_types.find(event_type) == st.audit_event_types.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1246,7 +1246,7 @@ static WINAPI BOOL tt_AuthziFreeAuditEventType(HANDLE event_type)
 {
     if (!event_type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.audit_event_types.find(event_type);
     if (it == st.audit_event_types.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.audit_event_types.erase(it);
@@ -1262,7 +1262,7 @@ static WINAPI BOOL tt_AuthziInitializeAuditQueue(HANDLE rm, DWORD flags, DWORD h
     }
     *queue = nullptr;
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.audit_queues.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     HANDLE h = (HANDLE)(st.next_id++);
     st.audit_queues.insert(h);
@@ -1276,7 +1276,7 @@ static WINAPI BOOL tt_AuthziModifyAuditQueue(HANDLE queue, DWORD flags, DWORD hi
     (void)flags; (void)high_water; (void)low_water; (void)thread_prio; (void)reserved;
     if (!queue) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.audit_queues.find(queue) == st.audit_queues.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1288,7 +1288,7 @@ static WINAPI BOOL tt_AuthziFreeAuditQueue(HANDLE queue)
 {
     if (!queue) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.audit_queues.find(queue);
     if (it == st.audit_queues.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.audit_queues.erase(it);
@@ -1311,7 +1311,7 @@ static WINAPI BOOL tt_AuthziModifyAuditEvent(DWORD flags, HANDLE audit_event, HA
     std::u16string tmp;
     if (!read_wstr_u16(add_info, tmp, 512)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.audit_events.find(audit_event) == st.audit_events.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1332,7 +1332,7 @@ static WINAPI BOOL tt_AuthziLogAuditEvent(DWORD flags, HANDLE audit_event, void 
     (void)flags; (void)reserved;
     if (!audit_event) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto &st = authz_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.audit_events.find(audit_event) == st.audit_events.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1455,7 +1455,7 @@ struct DS_NAME_RESULTW_ {
 };
 
 struct DsAllocState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_set<void *> spn_allocs;
     std::unordered_set<void *> res_allocs;
     std::unordered_map<void *, size_t> cred_allocs;
@@ -1749,7 +1749,7 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
     }
     {
         auto &ds = ds_alloc_state();
-        std::lock_guard<std::mutex> lk(ds.mu);
+        tt::ScopedLock lk(ds.mu);
         ds.spn_allocs.insert(arr);
     }
     *pcSpn = (DWORD)spns.size();
@@ -1764,7 +1764,7 @@ static WINAPI void tt_DsFreeSpnArrayA(DWORD cSpn, char **rpszSpn)
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        std::lock_guard<std::mutex> lk(ds.mu);
+        tt::ScopedLock lk(ds.mu);
         owned = ds.spn_allocs.erase(rpszSpn) > 0;
     }
     if (owned) free(rpszSpn);
@@ -1907,7 +1907,7 @@ static WINAPI DWORD tt_DsCrackNamesW(HANDLE hDS, DWORD flags, DWORD offered, DWO
     }
     {
         auto &ds = ds_alloc_state();
-        std::lock_guard<std::mutex> lk(ds.mu);
+        tt::ScopedLock lk(ds.mu);
         ds.res_allocs.insert(res);
     }
     *ppResult = res;
@@ -1967,7 +1967,7 @@ static WINAPI DWORD tt_DsCrackNamesA(HANDLE hDS, DWORD flags, DWORD offered, DWO
     }
     {
         auto &ds = ds_alloc_state();
-        std::lock_guard<std::mutex> lk(ds.mu);
+        tt::ScopedLock lk(ds.mu);
         ds.res_allocs.insert(res);
     }
     *ppResult = res;
@@ -1980,7 +1980,7 @@ static void ds_free_name_result_ptr(void *p)
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        std::lock_guard<std::mutex> lk(ds.mu);
+        tt::ScopedLock lk(ds.mu);
         owned = ds.res_allocs.erase(p) > 0;
     }
     if (owned) free(p);
@@ -2119,7 +2119,7 @@ static WINAPI DWORD tt_DsGetSpnW(DWORD svc_type, const WCHAR *svc_class, const W
     }
     {
         auto &ds = ds_alloc_state();
-        std::lock_guard<std::mutex> lk(ds.mu);
+        tt::ScopedLock lk(ds.mu);
         ds.spn_allocs.insert(arr);
     }
     *pcSpn = (DWORD)spns.size();
@@ -2365,7 +2365,7 @@ static WINAPI DWORD tt_DsMakePasswordCredentialsW(const WCHAR *User, const WCHAR
     id->Flags = 2u; /* SEC_WINNT_AUTH_IDENTITY_UNICODE */
     {
         auto &ds = ds_alloc_state();
-        std::lock_guard<std::mutex> lk(ds.mu);
+        tt::ScopedLock lk(ds.mu);
         ds.cred_allocs[id] = total;
     }
     *pAuthIdentity = id;
@@ -2397,7 +2397,7 @@ static WINAPI void tt_DsFreePasswordCredentials(void *AuthIdentity)
     bool owned = false;
     {
         auto &ds = ds_alloc_state();
-        std::lock_guard<std::mutex> lk(ds.mu);
+        tt::ScopedLock lk(ds.mu);
         auto it = ds.cred_allocs.find(AuthIdentity);
         if (it != ds.cred_allocs.end()) {
             total_bytes = it->second;
@@ -3149,7 +3149,7 @@ static WINAPI DWORD tt_DsaopUnBind(HANDLE *phDs) { return tt_DsUnBindW(phDs); }
  * ============================================================================ */
 
 struct DavState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     DWORD next_handle = 1u;
     std::unordered_map<DWORD, void *> callbacks;
     uintptr_t next_enum = 0xDA70001u;
@@ -3164,7 +3164,7 @@ static WINAPI DWORD tt_DavRegisterAuthCallback(void *cb, ULONG version)
         return 0;
     }
     auto &st = dav_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     DWORD h = st.next_handle++;
     if (h == 0) h = st.next_handle++;
     st.callbacks[h] = cb;
@@ -3175,7 +3175,7 @@ static WINAPI void tt_DavUnregisterAuthCallback(DWORD handle)
 {
     if (!handle) return;
     auto &st = dav_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.callbacks.erase(handle);
 }
 
@@ -3275,7 +3275,7 @@ static WINAPI DWORD tt_NPOpenEnum(DWORD scope, DWORD type, DWORD usage, void *lp
     if (!lphEnum || !tt_mem_writable(lphEnum, sizeof(*lphEnum))) return ERROR_INVALID_PARAMETER;
     if (lpNetResource && !tt_mem_readable(lpNetResource, 32)) return ERROR_INVALID_PARAMETER;
     auto &st = dav_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(uintptr_t)(st.next_enum++);
     st.enums.insert(h);
     *lphEnum = h;
@@ -3291,7 +3291,7 @@ static WINAPI DWORD tt_NPEnumResource(HANDLE hEnum, DWORD *lpcCount, void *lpBuf
     bool valid = false;
     {
         auto &st = dav_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         valid = st.enums.count(hEnum) > 0;
     }
     if (!valid) return WN_BAD_HANDLE_;
@@ -3302,7 +3302,7 @@ static WINAPI DWORD tt_NPEnumResource(HANDLE hEnum, DWORD *lpcCount, void *lpBuf
 static WINAPI DWORD tt_NPCloseEnum(HANDLE hEnum)
 {
     auto &st = dav_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     return st.enums.erase(hEnum) ? WN_SUCCESS_ : WN_BAD_HANDLE_;
 }
 
@@ -3404,7 +3404,7 @@ struct SERVICE_STATUS_SC_ {
 };
 
 struct SCardSvrState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     HANDLE svc_handle = nullptr;
     HANDLE stop_event = nullptr;
     bool active = false;
@@ -3425,7 +3425,7 @@ static WINAPI DWORD scardsvr_ctrl_handler(DWORD ctrl, DWORD event_type, void *ev
     bool is_stop = (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */);
     {
         auto &st = scardsvr_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         if (!st.active) return ERROR_SUCCESS;
         if (is_stop) st.stopping = true;
         hsvc = st.svc_handle;
@@ -3469,7 +3469,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     auto &st = scardsvr_state();
     bool already_active = false;
     {
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         if (st.active) {
             already_active = true;
         } else {
@@ -3488,7 +3488,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     HANDLE svc = pRegCtrl(svc_name, (void *)scardsvr_ctrl_handler, nullptr);
     if (!svc) {
         {
-            std::lock_guard<std::mutex> lk(st.mu);
+            tt::ScopedLock lk(st.mu);
             st.active = false;
             st.stopping = false;
             st.stop_event = nullptr;
@@ -3500,7 +3500,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
 
     bool already_stopping = false;
     {
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         st.svc_handle = svc;
         already_stopping = st.stopping;
     }
@@ -3516,7 +3516,7 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     }
 
     {
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         st.active = false;
         st.stopping = false;
         st.stop_event = nullptr;
@@ -3540,7 +3540,7 @@ static WINAPI DWORD tt_InitSmartCardService(void)
 static WINAPI void tt_SvchostPushServiceGlobals(void *globals)
 {
     auto &st = scardsvr_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     g_scardsvr_svchost_globals = globals;
 }
 

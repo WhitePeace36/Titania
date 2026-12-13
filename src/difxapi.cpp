@@ -78,7 +78,7 @@ struct LogState {
     void *fn = nullptr;
     void *ctx = nullptr;
 };
-std::mutex g_log_lock;
+pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 LogState g_log;
 
 template <class F> F k32(const char *n) { return api<F>("kernel32", n); }
@@ -108,7 +108,7 @@ void emit_log(DWORD event_type, DWORD err_code, const ustr &msg)
 {
     LogState st;
     {
-        std::lock_guard<std::mutex> l(g_log_lock);
+        tt::ScopedLock l(g_log_lock);
         st = g_log;
     }
     if (!st.fn || st.kind == LogKind::None) return;
@@ -200,25 +200,25 @@ void remove_app_assoc(const ustr &staged_path, const ustr &app_id)
 
 WINAPI void tt_DIFXAPISetLogCallbackA(difxapi_log_a_t cb, void *ctx)
 {
-    std::lock_guard<std::mutex> l(g_log_lock);
+    tt::ScopedLock l(g_log_lock);
     g_log = cb ? LogState{ LogKind::ApiA, (void *)cb, ctx } : LogState{};
 }
 
 WINAPI void tt_DIFXAPISetLogCallbackW(difxapi_log_w_t cb, void *ctx)
 {
-    std::lock_guard<std::mutex> l(g_log_lock);
+    tt::ScopedLock l(g_log_lock);
     g_log = cb ? LogState{ LogKind::ApiW, (void *)cb, ctx } : LogState{};
 }
 
 WINAPI void tt_SetDifxLogCallbackA(difx_log_a_t cb, void *ctx)
 {
-    std::lock_guard<std::mutex> l(g_log_lock);
+    tt::ScopedLock l(g_log_lock);
     g_log = cb ? LogState{ LogKind::StdA, (void *)cb, ctx } : LogState{};
 }
 
 WINAPI void tt_SetDifxLogCallbackW(difx_log_w_t cb, void *ctx)
 {
-    std::lock_guard<std::mutex> l(g_log_lock);
+    tt::ScopedLock l(g_log_lock);
     g_log = cb ? LogState{ LogKind::StdW, (void *)cb, ctx } : LogState{};
 }
 

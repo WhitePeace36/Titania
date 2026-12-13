@@ -243,7 +243,7 @@ class WsdXmlContextImpl final : public IWSDXMLContextObj {
         WORD encoding = 0;
     };
     std::atomic<ULONG> refs_{1};
-    std::mutex mu_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<NsRec> ns_list_;
     WORD next_enc_ = 1;
 
@@ -328,7 +328,7 @@ public:
         if (ppNs && !tt_mem_writable(ppNs, sizeof(*ppNs))) return HR_E_POINTER_;
         NsRec rec;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            tt::ScopedLock lk(mu_);
             rec = find_or_insert_ns_locked(u, pref, true);
         }
         if (ppNs) {
@@ -345,7 +345,7 @@ public:
         if (ppName && !tt_mem_writable(ppName, sizeof(*ppName))) return HR_E_POINTER_;
         NsRec rec;
         {
-            std::lock_guard<std::mutex> lk(mu_);
+            tt::ScopedLock lk(mu_);
             rec = find_or_insert_ns_locked(u, {}, false);
         }
         if (!ppName) return HR_OK_;
@@ -372,7 +372,7 @@ public:
 
 class WsdUdpAddressImpl final : public IWSDUdpAddressObj {
     std::atomic<ULONG> refs_{1};
-    std::mutex mu_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string addr_;
     WORD port_ = 0;
     BOOL exclusive_ = FALSE;
@@ -402,7 +402,7 @@ public:
     HRESULT WINAPI Serialize(WCHAR *buf, DWORD cch, BOOL fSafe) override {
         (void)fSafe;
         if (!buf) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         size_t need = addr_.size() + 1;
         if (cch < need) return (HRESULT)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
         size_t bytes = 0;
@@ -414,18 +414,18 @@ public:
     HRESULT WINAPI Deserialize(const WCHAR *buf) override {
         std::u16string s;
         if (!buf || !read_wstr_wsd(buf, s)) return HR_E_INVALIDARG_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         addr_ = std::move(s);
         return HR_OK_;
     }
     HRESULT WINAPI GetPort(WORD *pwPort) override {
         if (!pwPort || !tt_mem_writable(pwPort, sizeof(*pwPort))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         *pwPort = port_;
         return HR_OK_;
     }
     HRESULT WINAPI SetPort(WORD wPort) override {
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         port_ = wPort;
         return HR_OK_;
     }
@@ -435,7 +435,7 @@ public:
     HRESULT WINAPI GetTransportAddressEx(BOOL fSafe, const WCHAR **ppszAddr) override {
         (void)fSafe;
         if (!ppszAddr || !tt_mem_writable(ppszAddr, sizeof(*ppszAddr))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         *ppszAddr = addr_.empty() ? nullptr : (const WCHAR *)addr_.c_str();
         return HR_OK_;
     }
@@ -486,7 +486,7 @@ public:
                 return (HRESULT)0x80072AF9u /* WSAHOST_NOT_FOUND */;
             }
         }
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         addr_ = std::move(s);
         if (got_sa) { memcpy(sockaddr_, sa, sizeof(sockaddr_)); has_sockaddr_ = true; }
         return HR_OK_;
@@ -510,7 +510,7 @@ public:
         }
         std::u16string wfmt;
         for (char ch : fmt) wfmt.push_back((char16_t)(unsigned char)ch);
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         memcpy(sockaddr_, tmp, sizeof(sockaddr_));
         has_sockaddr_ = true;
         if (!wfmt.empty()) addr_ = std::move(wfmt);
@@ -518,51 +518,51 @@ public:
     }
     HRESULT WINAPI GetSockaddr(void *pSockAddr) override {
         if (!pSockAddr || !tt_mem_writable(pSockAddr, sizeof(sockaddr_))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         if (!has_sockaddr_) return HR_E_FAIL_;
         memcpy(pSockAddr, sockaddr_, sizeof(sockaddr_));
         return HR_OK_;
     }
     HRESULT WINAPI SetExclusive(BOOL fExclusive) override {
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         exclusive_ = fExclusive ? TRUE : FALSE;
         return HR_OK_;
     }
     HRESULT WINAPI GetExclusive() override {
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         return exclusive_ ? HR_OK_ : HR_FALSE_;
     }
     HRESULT WINAPI SetMessageType(DWORD msgType) override {
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         msg_type_ = msgType;
         return HR_OK_;
     }
     HRESULT WINAPI GetMessageType(DWORD *pMsgType) override {
         if (!pMsgType || !tt_mem_writable(pMsgType, sizeof(*pMsgType))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         *pMsgType = msg_type_;
         return HR_OK_;
     }
     HRESULT WINAPI SetTTL(DWORD dwTTL) override {
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         ttl_ = dwTTL;
         return HR_OK_;
     }
     HRESULT WINAPI GetTTL(DWORD *pdwTTL) override {
         if (!pdwTTL || !tt_mem_writable(pdwTTL, sizeof(*pdwTTL))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         *pdwTTL = ttl_;
         return HR_OK_;
     }
     HRESULT WINAPI SetAlias(const GUID_WSD *pAlias) override {
         if (!pAlias || !tt_mem_readable(pAlias, sizeof(*pAlias))) return HR_E_INVALIDARG_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         alias_ = *pAlias;
         return HR_OK_;
     }
     HRESULT WINAPI GetAlias(GUID_WSD *pAlias) override {
         if (!pAlias || !tt_mem_writable(pAlias, sizeof(*pAlias))) return HR_E_POINTER_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         *pAlias = alias_;
         return HR_OK_;
     }
@@ -659,7 +659,7 @@ public:
 
 class WsdDiscoveryProviderImpl final : public IWSDiscoveryProviderObj {
     std::atomic<ULONG> refs_{1};
-    std::mutex mu_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     IWSDXMLContextObj *ctx_ = nullptr;
     DWORD af_ = 1; /* WSDAPI_ADDRESSFAMILY_IPV4 */
 public:
@@ -686,7 +686,7 @@ public:
     }
     HRESULT WINAPI SetAddressFamily(DWORD dwAf) override {
         if (dwAf == 0 || (dwAf & ~3u) != 0) return HR_E_INVALIDARG_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         af_ = dwAf;
         return HR_OK_;
     }
@@ -718,7 +718,7 @@ public:
 
 class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     std::atomic<ULONG> refs_{1};
-    std::mutex mu_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     IWSDXMLContextObj *ctx_ = nullptr;
     DWORD af_ = 1;
 public:
@@ -745,7 +745,7 @@ public:
     }
     HRESULT WINAPI SetAddressFamily(DWORD dwAf) override {
         if (dwAf == 0 || (dwAf & ~3u) != 0) return HR_E_INVALIDARG_;
-        std::lock_guard<std::mutex> lk(mu_);
+        tt::ScopedLock lk(mu_);
         af_ = dwAf;
         return HR_OK_;
     }
@@ -807,7 +807,7 @@ struct LinkedNode {
 };
 
 struct LinkedPool {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<void *, LinkedNode> nodes;
 };
 static LinkedPool &wsd_pool() { static LinkedPool p; return p; }
@@ -844,7 +844,7 @@ static void *wsd_linked_alloc(void *parent, size_t cb)
     void *mem = calloc(1, cb ? cb : 1);
     if (!mem) return nullptr;
     auto &pool = wsd_pool();
-    std::lock_guard<std::mutex> lk(pool.mu);
+    tt::ScopedLock lk(pool.mu);
     pool.nodes[mem] = LinkedNode{};
     if (parent) wsd_attach_locked(pool, parent, mem);
     return mem;
@@ -856,7 +856,7 @@ static void wsd_linked_free(void *ptr)
     std::vector<void *> to_free;
     {
         auto &pool = wsd_pool();
-        std::lock_guard<std::mutex> lk(pool.mu);
+        tt::ScopedLock lk(pool.mu);
         if (!pool.nodes.count(ptr)) return;
         wsd_detach_locked(pool, ptr);
         std::vector<void *> stack{ ptr };
@@ -876,14 +876,14 @@ static void wsd_linked_free(void *ptr)
 static void wsd_linked_attach(void *parent, void *child)
 {
     auto &pool = wsd_pool();
-    std::lock_guard<std::mutex> lk(pool.mu);
+    tt::ScopedLock lk(pool.mu);
     wsd_attach_locked(pool, parent, child);
 }
 
 static void wsd_linked_detach(void *child)
 {
     auto &pool = wsd_pool();
-    std::lock_guard<std::mutex> lk(pool.mu);
+    tt::ScopedLock lk(pool.mu);
     wsd_detach_locked(pool, child);
 }
 
@@ -1008,7 +1008,7 @@ constexpr BYTE ASN_COUNTER64_        = 0x46;
 constexpr BYTE ASN_UINTEGER32_       = 0x47;
 
 struct SnmpApiState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<uint64_t> start_ms{ monotonic_ms() };
     std::unordered_map<void *, size_t> allocs;
     DWORD log_level = 0;
@@ -1028,7 +1028,7 @@ static WINAPI void *tt_SnmpUtilMemAlloc(UINT nBytes)
         return nullptr;
     }
     auto &st = snmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.allocs[p] = sz;
     return p;
 }
@@ -1039,7 +1039,7 @@ static WINAPI void tt_SnmpUtilMemFree(void *pMem)
     bool owned = false;
     {
         auto &st = snmp_state();
-        std::lock_guard<std::mutex> lk(st.mu);
+        tt::ScopedLock lk(st.mu);
         owned = st.allocs.erase(pMem) > 0;
     }
     if (owned) free(pMem);
@@ -1050,7 +1050,7 @@ static WINAPI void *tt_SnmpUtilMemReAlloc(void *pMem, UINT nBytes)
     if (!pMem) return tt_SnmpUtilMemAlloc(nBytes);
     if (nBytes == 0) { tt_SnmpUtilMemFree(pMem); return nullptr; }
     auto &st = snmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     auto it = st.allocs.find(pMem);
     if (it == st.allocs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1418,9 +1418,9 @@ static WINAPI void tt_SnmpSvcInitUptime(void)
 }
 static WINAPI AsnObjectIdentifier_ *tt_SnmpSvcGetEnterpriseOID(void) { return &g_ms_enterprise_oid; }
 static WINAPI void tt_SnmpSvcSetLogLevel(INT level)
-{ auto &st = snmp_state(); std::lock_guard<std::mutex> lk(st.mu); st.log_level = (DWORD)level; }
+{ auto &st = snmp_state(); tt::ScopedLock lk(st.mu); st.log_level = (DWORD)level; }
 static WINAPI void tt_SnmpSvcSetLogType(INT type)
-{ auto &st = snmp_state(); std::lock_guard<std::mutex> lk(st.mu); st.log_type = (DWORD)type; }
+{ auto &st = snmp_state(); tt::ScopedLock lk(st.mu); st.log_type = (DWORD)type; }
 
 static WINAPI void tt_SnmpSvcBufRevInPlace(BYTE *buf, UINT len)
 {
@@ -1526,7 +1526,7 @@ struct smiVENDORINFO_ {
 };
 
 struct WsnmpState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     DWORD translate_mode = 0;  /* SNMPAPI_TRANSLATED */
     DWORD retransmit_mode = 1; /* SNMPAPI_ON */
     DWORD last_error = 0;
@@ -1565,7 +1565,7 @@ static WINAPI DWORD tt_SnmpStartup(DWORD *nMajor, DWORD *nMinor, DWORD *nLevel, 
         (nRetransmit && !tt_mem_writable(nRetransmit, 4)))
         return SNMPAPI_FAILURE_;
     auto &st = wsnmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (nMajor) *nMajor = 2;
     if (nMinor) *nMinor = 0;
     if (nLevel) *nLevel = 2;
@@ -1577,7 +1577,7 @@ static WINAPI DWORD tt_SnmpStartup(DWORD *nMajor, DWORD *nMinor, DWORD *nLevel, 
 static WINAPI DWORD tt_SnmpCleanup(void)
 {
     auto &st = wsnmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.sessions.clear();
     return SNMPAPI_SUCCESS_;
 }
@@ -1586,7 +1586,7 @@ static WINAPI DWORD tt_SnmpGetTranslateMode(DWORD *mode)
 {
     if (!mode || !tt_mem_writable(mode, 4)) return SNMPAPI_FAILURE_;
     auto &st = wsnmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     *mode = st.translate_mode;
     return SNMPAPI_SUCCESS_;
 }
@@ -1594,7 +1594,7 @@ static WINAPI DWORD tt_SnmpGetTranslateMode(DWORD *mode)
 static WINAPI DWORD tt_SnmpSetTranslateMode(DWORD mode)
 {
     auto &st = wsnmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (mode > 2) { st.last_error = SNMPAPI_MODE_INVALID_; return SNMPAPI_FAILURE_; }
     st.translate_mode = mode;
     return SNMPAPI_SUCCESS_;
@@ -1604,7 +1604,7 @@ static WINAPI DWORD tt_SnmpGetRetransmitMode(DWORD *mode)
 {
     if (!mode || !tt_mem_writable(mode, 4)) return SNMPAPI_FAILURE_;
     auto &st = wsnmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     *mode = st.retransmit_mode;
     return SNMPAPI_SUCCESS_;
 }
@@ -1612,7 +1612,7 @@ static WINAPI DWORD tt_SnmpGetRetransmitMode(DWORD *mode)
 static WINAPI DWORD tt_SnmpSetRetransmitMode(DWORD mode)
 {
     auto &st = wsnmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (mode > 1) { st.last_error = SNMPAPI_MODE_INVALID_; return SNMPAPI_FAILURE_; }
     st.retransmit_mode = mode;
     return SNMPAPI_SUCCESS_;
@@ -1622,7 +1622,7 @@ static WINAPI HANDLE tt_SnmpOpen(HANDLE hWnd, DWORD wMsg)
 {
     (void)hWnd; (void)wMsg;
     auto &st = wsnmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_sess++);
     st.sessions.insert(h);
     return h;
@@ -1637,7 +1637,7 @@ static WINAPI HANDLE tt_SnmpCreateSession(HANDLE hWnd, DWORD wMsg, void *cb, voi
 static WINAPI DWORD tt_SnmpClose(HANDLE sess)
 {
     auto &st = wsnmp_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.sessions.erase(sess)) return SNMPAPI_SUCCESS_;
     st.last_error = SNMPAPI_SESSION_INVALID_;
     return SNMPAPI_FAILURE_;
@@ -1662,7 +1662,7 @@ static WINAPI DWORD tt_SnmpStrToOid(const char *str, smiOID_ *dst)
         return SNMPAPI_FAILURE_;
     std::vector<uint32_t> ids;
     if (!parse_oid_str(s.c_str(), ids)) {
-        auto &st = wsnmp_state(); std::lock_guard<std::mutex> lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
+        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
         return SNMPAPI_FAILURE_;
     }
     uint32_t *buf = (uint32_t *)tt_SnmpUtilMemAlloc((UINT)(ids.size() * sizeof(uint32_t)));
@@ -1689,7 +1689,7 @@ static WINAPI DWORD tt_SnmpOidToStr(const smiOID_ *src, DWORD size, char *str)
         out += num;
     }
     if (out.size() + 1 > size) {
-        auto &st = wsnmp_state(); std::lock_guard<std::mutex> lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
+        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
         return SNMPAPI_FAILURE_;
     }
     memcpy(str, out.c_str(), out.size() + 1);
@@ -1717,7 +1717,7 @@ static WINAPI DWORD tt_SnmpOidCompare(const smiOID_ *x, const smiOID_ *y, DWORD 
 {
     if (!x || !y || !result || !tt_mem_readable(x, sizeof(*x)) || !tt_mem_readable(y, sizeof(*y)) ||
         !tt_mem_writable(result, sizeof(*result))) {
-        auto &st = wsnmp_state(); std::lock_guard<std::mutex> lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
+        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
         return SNMPAPI_FAILURE_;
     }
     uint32_t lim = maxlen ? std::min(maxlen, std::min(x->len, y->len)) : std::min(x->len, y->len);
@@ -1725,7 +1725,7 @@ static WINAPI DWORD tt_SnmpOidCompare(const smiOID_ *x, const smiOID_ *y, DWORD 
         size_t bytes = 0;
         if (!x->ptr || !y->ptr || !tt::checked_mul((size_t)lim, sizeof(uint32_t), &bytes) ||
             !tt_mem_readable(x->ptr, bytes) || !tt_mem_readable(y->ptr, bytes)) {
-            auto &st = wsnmp_state(); std::lock_guard<std::mutex> lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
+            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
             return SNMPAPI_FAILURE_;
         }
         for (uint32_t i = 0; i < lim; i++) {
@@ -1749,7 +1749,7 @@ static WINAPI DWORD tt_SnmpFreeDescriptor(DWORD syntax, void *desc)
 }
 
 static WINAPI DWORD tt_SnmpGetLastError(HANDLE sess)
-{ (void)sess; auto &st = wsnmp_state(); std::lock_guard<std::mutex> lk(st.mu); return st.last_error; }
+{ (void)sess; auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); return st.last_error; }
 
 static WINAPI DWORD tt_SnmpGetTimeout(HANDLE ent, DWORD *pol, DWORD *adj)
 {
@@ -1847,7 +1847,7 @@ static WINAPI BOOL tt_SnmpExtensionTrap(AsnObjectIdentifier_ *ent, int32_t *gen,
 { (void)ent; (void)gen; (void)spec; (void)ts; (void)vbl; return FALSE; }
 
 struct MgmtState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uintptr_t next_h = 0x4600001u;
     std::unordered_set<HANDLE> sessions;
 };
@@ -1862,7 +1862,7 @@ static WINAPI HANDLE tt_SnmpMgrOpen(const char *agent, const char *community, IN
         return nullptr;
     }
     auto &st = mgmt_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_h++);
     st.sessions.insert(h);
     return h;
@@ -1871,7 +1871,7 @@ static WINAPI HANDLE tt_SnmpMgrOpen(const char *agent, const char *community, IN
 static WINAPI BOOL tt_SnmpMgrClose(HANDLE session)
 {
     auto &st = mgmt_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.sessions.erase(session)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -1882,7 +1882,7 @@ static WINAPI BOOL tt_SnmpMgrRequest(HANDLE session, BYTE reqType, SnmpVarBindLi
     (void)reqType; (void)vbl;
     bool valid = false;
     {
-        auto &st = mgmt_state(); std::lock_guard<std::mutex> lk(st.mu);
+        auto &st = mgmt_state(); tt::ScopedLock lk(st.mu);
         valid = st.sessions.count(session) > 0;
     }
     if (!valid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1957,7 +1957,7 @@ static WINAPI BOOL tt_SnmpMgrCtl(HANDLE s, DWORD code, void *inB, DWORD inL, voi
  * 5. wsdapi.dll (45/45 Wine .spec — real linked memory pool + WSDXML + COM)
  * ============================================================================ */
 
-static std::mutex g_wsd_cfg_mu;
+static pthread_mutex_t g_wsd_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
 static DWORD g_wsd_max_inbound = 32768u;
 
 static WINAPI void *tt_WSDAllocateLinkedMemory(void *pParent, size_t cbSize)
@@ -2216,7 +2216,7 @@ static WINAPI HRESULT tt_WSDXMLCompareNames(const tt_wsd::WSDXML_NAME_T *n1, con
 static WINAPI HRESULT tt_WSDGetConfigurationOption(DWORD opt, void *buf, DWORD cb)
 {
     if (!buf || cb < 4 || !tt_mem_writable(buf, cb)) return HR_E_INVALIDARG_;
-    std::lock_guard<std::mutex> lk(g_wsd_cfg_mu);
+    tt::ScopedLock lk(g_wsd_cfg_mu);
     if (opt == 1u /* WSDAPI_OPTION_MAX_INBOUND_MESSAGE_SIZE */) {
         *(DWORD *)buf = g_wsd_max_inbound;
         return 0;
@@ -2227,7 +2227,7 @@ static WINAPI HRESULT tt_WSDGetConfigurationOption(DWORD opt, void *buf, DWORD c
 static WINAPI HRESULT tt_WSDSetConfigurationOption(DWORD opt, void *buf, DWORD cb)
 {
     if (!buf || cb < 4 || !tt_mem_readable(buf, cb)) return HR_E_INVALIDARG_;
-    std::lock_guard<std::mutex> lk(g_wsd_cfg_mu);
+    tt::ScopedLock lk(g_wsd_cfg_mu);
     if (opt == 1u) {
         g_wsd_max_inbound = *(const DWORD *)buf;
         return 0;
@@ -2339,7 +2339,7 @@ static WINAPI DWORD clus_cnt1(void *a1) { (void)a1; tt_set_last_error(ERROR_INVA
  * ============================================================================ */
 
 struct NdfState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uintptr_t next_h = 0x2DF0001u;
     std::unordered_set<HANDLE> incidents;
 };
@@ -2349,7 +2349,7 @@ static HRESULT ndf_alloc_incident(HANDLE *ph)
 {
     if (!ph || !tt_mem_writable(ph, sizeof(*ph))) return HR_E_INVALIDARG_;
     auto &st = ndf_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_h++);
     st.incidents.insert(h);
     *ph = h;
@@ -2359,7 +2359,7 @@ static HRESULT ndf_alloc_incident(HANDLE *ph)
 static bool ndf_valid(HANDLE h)
 {
     auto &st = ndf_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     return st.incidents.count(h) > 0;
 }
 
@@ -2419,7 +2419,7 @@ static WINAPI HRESULT tt_NdfCreatePnrpIncident(const WCHAR *cloud, const WCHAR *
 static WINAPI HRESULT tt_NdfCloseIncident(HANDLE h)
 {
     auto &st = ndf_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     return st.incidents.erase(h) ? 0 : HR_E_INVALIDARG_;
 }
 static WINAPI HRESULT tt_NdfCancelIncident(HANDLE h) { return ndf_valid(h) ? 0 : HR_E_INVALIDARG_; }
@@ -2511,7 +2511,7 @@ static WINAPI HRESULT qry_hr9(void *a1, void *a2, void *a3, void *a4, void *a5, 
  * ============================================================================ */
 
 struct MprState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uintptr_t next_cfg = 0x4900001u;
     std::unordered_set<HANDLE> cfg_handles;
     std::unordered_set<void *> bufs;
@@ -2547,7 +2547,7 @@ static WINAPI DWORD tt_MprConfigServerConnect(const WCHAR *server, HANDLE *phMpr
     std::u16string s;
     if (!read_wstr_u16(server, s, 512)) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_cfg++);
     st.cfg_handles.insert(h);
     *phMprConfig = h;
@@ -2557,7 +2557,7 @@ static WINAPI DWORD tt_MprConfigServerConnect(const WCHAR *server, HANDLE *phMpr
 static WINAPI void tt_MprConfigServerDisconnect(HANDLE hMprConfig)
 {
     auto &st = mprapi_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     st.cfg_handles.erase(hMprConfig);
 }
 
@@ -2565,7 +2565,7 @@ static WINAPI DWORD tt_MprAdminBufferFree(void *p)
 {
     if (!p) return ERROR_SUCCESS;
     auto &st = mprapi_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (st.bufs.erase(p)) free(p);
     return ERROR_SUCCESS;
 }
@@ -2586,7 +2586,7 @@ static WINAPI DWORD tt_MprInfoCreate(DWORD version, void **ppHeader)
     h->Version = version;
     h->Size = sizeof(RTR_INFO_BLOCK_HEADER_);
     h->TocEntriesCount = 0;
-    { auto &st = mprapi_state(); std::lock_guard<std::mutex> lk(st.mu); st.bufs.insert(h); }
+    { auto &st = mprapi_state(); tt::ScopedLock lk(st.mu); st.bufs.insert(h); }
     *ppHeader = h;
     return ERROR_SUCCESS;
 }
@@ -2608,7 +2608,7 @@ static WINAPI DWORD tt_MprInfoDuplicate(void *pSrc, void **ppDst)
     void *cp = malloc(sz);
     if (!cp) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(cp, pSrc, sz);
-    { auto &st = mprapi_state(); std::lock_guard<std::mutex> lk(st.mu); st.bufs.insert(cp); }
+    { auto &st = mprapi_state(); tt::ScopedLock lk(st.mu); st.bufs.insert(cp); }
     *ppDst = cp;
     return ERROR_SUCCESS;
 }
@@ -2641,7 +2641,7 @@ constexpr DWORD COMDB_MIN_PORTS_  = 256u;
 constexpr DWORD COMDB_MAX_PORTS_  = 4096u;
 
 struct ComDbState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uintptr_t next_h = 0xC0DB001u;
     std::unordered_set<HANDLE> handles;
     DWORD db_size = COMDB_MIN_PORTS_;
@@ -2653,7 +2653,7 @@ static WINAPI LONG tt_ComDBOpen(HANDLE *phComDB)
 {
     if (!phComDB || !tt_mem_writable(phComDB, sizeof(*phComDB))) return (LONG)ERROR_INVALID_PARAMETER;
     auto &st = comdb_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_h++);
     st.handles.insert(h);
     *phComDB = h;
@@ -2663,7 +2663,7 @@ static WINAPI LONG tt_ComDBOpen(HANDLE *phComDB)
 static WINAPI LONG tt_ComDBClose(HANDLE hComDB)
 {
     auto &st = comdb_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     return st.handles.erase(hComDB) ? ERROR_SUCCESS : (LONG)ERROR_INVALID_HANDLE;
 }
 
@@ -2673,7 +2673,7 @@ static WINAPI LONG tt_ComDBGetCurrentPortUsage(HANDLE hComDB, BYTE *Buffer, DWOR
     if (MaxPortsReported && !tt_mem_writable(MaxPortsReported, sizeof(*MaxPortsReported)))
         return (LONG)ERROR_INVALID_PARAMETER;
     auto &st = comdb_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
 
     if (!Buffer) {
@@ -2704,7 +2704,7 @@ static WINAPI LONG tt_ComDBClaimPort(HANDLE hComDB, DWORD ComNumber, BOOL ForceC
     if (Forced && !tt_mem_writable(Forced, sizeof(*Forced))) return (LONG)ERROR_INVALID_PARAMETER;
     if (Forced) *Forced = FALSE;
     auto &st = comdb_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
     if (ComNumber < 1u || ComNumber > st.db_size) return (LONG)ERROR_INVALID_PARAMETER;
     DWORD idx = ComNumber - 1u;
@@ -2720,7 +2720,7 @@ static WINAPI LONG tt_ComDBClaimPort(HANDLE hComDB, DWORD ComNumber, BOOL ForceC
 static WINAPI LONG tt_ComDBReleasePort(HANDLE hComDB, DWORD ComNumber)
 {
     auto &st = comdb_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
     if (ComNumber < 1u || ComNumber > st.db_size) return (LONG)ERROR_INVALID_PARAMETER;
     DWORD idx = ComNumber - 1u;
@@ -2733,7 +2733,7 @@ static WINAPI LONG tt_ComDBClaimNextFreePort(HANDLE hComDB, DWORD *ComNumber)
     if (!ComNumber || !tt_mem_writable(ComNumber, sizeof(*ComNumber))) return (LONG)ERROR_INVALID_PARAMETER;
     *ComNumber = 0;
     auto &st = comdb_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
     for (DWORD idx = 0; idx < st.db_size; idx++) {
         uint8_t mask = (uint8_t)(1u << (idx % 8u));
@@ -2749,7 +2749,7 @@ static WINAPI LONG tt_ComDBClaimNextFreePort(HANDLE hComDB, DWORD *ComNumber)
 static WINAPI LONG tt_ComDBResizeDatabase(HANDLE hComDB, DWORD NewSize)
 {
     auto &st = comdb_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
     if (NewSize < st.db_size || NewSize > COMDB_MAX_PORTS_ || (NewSize % 256u) != 0)
         return (LONG)ERROR_INVALID_PARAMETER;
@@ -2768,7 +2768,7 @@ static WINAPI LONG  tt_SerialDisplayAdvancedSettings(HANDLE hwnd, void *set, voi
  * ============================================================================ */
 
 struct TcState {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     uintptr_t next_client = 0x7C00001u;
     std::unordered_set<HANDLE> clients;
 };
@@ -2782,7 +2782,7 @@ static WINAPI ULONG tt_TcRegisterClient(ULONG TciVersion, HANDLE ClRegCtx, void 
     if (TciVersion != 2u /* CURRENT_TCI_VERSION */) return 7501u /* ERROR_INCOMPATIBLE_TCI_VERSION */;
     if (!HandlerList || !tt_mem_readable(HandlerList, sizeof(void *))) return ERROR_INVALID_PARAMETER;
     auto &st = tc_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     HANDLE h = (HANDLE)(st.next_client++);
     st.clients.insert(h);
     *pClientHandle = h;
@@ -2792,7 +2792,7 @@ static WINAPI ULONG tt_TcRegisterClient(ULONG TciVersion, HANDLE ClRegCtx, void 
 static WINAPI ULONG tt_TcDeregisterClient(HANDLE ClientHandle)
 {
     auto &st = tc_state();
-    std::lock_guard<std::mutex> lk(st.mu);
+    tt::ScopedLock lk(st.mu);
     return st.clients.erase(ClientHandle) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 
@@ -2802,7 +2802,7 @@ static WINAPI ULONG tt_TcEnumerateInterfaces(HANDLE ClientHandle, ULONG *pBuffer
     if (!pBufferSize || !tt_mem_writable(pBufferSize, sizeof(*pBufferSize))) return ERROR_INVALID_PARAMETER;
     bool valid = false;
     {
-        auto &st = tc_state(); std::lock_guard<std::mutex> lk(st.mu);
+        auto &st = tc_state(); tt::ScopedLock lk(st.mu);
         valid = st.clients.count(ClientHandle) > 0;
     }
     if (!valid) return ERROR_INVALID_HANDLE;
@@ -2816,7 +2816,7 @@ static WINAPI ULONG tt_TcOpenInterfaceW(const WCHAR *name, HANDLE client, HANDLE
     if (pIfc && tt_mem_writable(pIfc, sizeof(*pIfc))) *pIfc = nullptr;
     std::u16string s;
     if (!name || !read_wstr_u16(name, s) || !pIfc) return ERROR_INVALID_PARAMETER;
-    auto &st = tc_state(); std::lock_guard<std::mutex> lk(st.mu);
+    auto &st = tc_state(); tt::ScopedLock lk(st.mu);
     return st.clients.count(client) ? ERR_NOT_FOUND_ : ERROR_INVALID_HANDLE;
 }
 static WINAPI ULONG tt_TcOpenInterfaceA(const char *name, HANDLE client, HANDLE ctx, HANDLE *pIfc)
@@ -2825,7 +2825,7 @@ static WINAPI ULONG tt_TcOpenInterfaceA(const char *name, HANDLE client, HANDLE 
     if (pIfc && tt_mem_writable(pIfc, sizeof(*pIfc))) *pIfc = nullptr;
     std::string s;
     if (!name || !read_astr_std(name, s) || !pIfc) return ERROR_INVALID_PARAMETER;
-    auto &st = tc_state(); std::lock_guard<std::mutex> lk(st.mu);
+    auto &st = tc_state(); tt::ScopedLock lk(st.mu);
     return st.clients.count(client) ? ERR_NOT_FOUND_ : ERROR_INVALID_HANDLE;
 }
 static WINAPI ULONG tt_TcCloseInterface(HANDLE h) { (void)h; return ERROR_INVALID_HANDLE; }

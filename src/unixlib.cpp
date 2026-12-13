@@ -53,7 +53,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_DLL_NOT_FOUND = (NTSTATUS)0xC0000135, ST_I
 
 typedef NTSTATUS (*unixlib_entry_t)(void *args);   /* Linux ABI */
 struct unixlib { std::string path; void *so; const unixlib_entry_t *funcs; };
-std::mutex libs_lock;
+pthread_mutex_t libs_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<unixlib> libs;
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -190,7 +190,7 @@ __thread size_t cb_buf_size;
 /* ntdll.cpp: NtQueryVirtualMemory's Wine classes (1000-1004) */
 NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE_T *ret)
 {
-    std::lock_guard<std::mutex> l(libs_lock);
+    tt::ScopedLock l(libs_lock);
     switch (cls) {
     case 1000: {                                                   /* MemoryWineLoadUnixLib: addr is the module */
         if (!buf || len < sizeof(UINT64)) return ST_INFO_LENGTH_MISMATCH;

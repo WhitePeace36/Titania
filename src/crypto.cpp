@@ -2703,7 +2703,7 @@ struct BCRYPT_MULTI_HASH_OPERATION_ {
     ULONG cbBuffer;
 };
 struct cng_multihash {
-    std::mutex op_mu;
+    pthread_mutex_t op_mu = PTHREAD_MUTEX_INITIALIZER;
     ULONG hash_len = 0;
     std::vector<void *> hashes;
     ~cng_multihash() {
@@ -2711,7 +2711,7 @@ struct cng_multihash {
     }
 };
 struct MultiHashTable {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<uintptr_t> seq{0x1000u};
     std::unordered_map<void *, std::shared_ptr<cng_multihash>> map;
 };
@@ -2751,7 +2751,7 @@ static WINAPI NTSTATUS_ tt_BCryptCreateMultiHash(void *alg, void **out, ULONG nH
     auto &t = mh_table();
     void *handle = (void *)((t.seq.fetch_add(1u, std::memory_order_relaxed) << 2) | 2u);
     {
-        std::lock_guard<std::mutex> lk(t.mu);
+        tt::ScopedLock lk(t.mu);
         t.map.emplace(handle, std::move(mh));
     }
     memcpy(out, &handle, sizeof handle);
@@ -2767,13 +2767,13 @@ static WINAPI NTSTATUS_ tt_BCryptProcessMultiOperations(void *hHash, ULONG opTyp
     std::shared_ptr<cng_multihash> mh;
     {
         auto &t = mh_table();
-        std::lock_guard<std::mutex> lk(t.mu);
+        tt::ScopedLock lk(t.mu);
         auto it = t.map.find(hHash);
         if (it != t.map.end()) mh = it->second;
     }
     if (!mh) return ST_INVALID_HANDLE;
 
-    std::lock_guard<std::mutex> op_lk(mh->op_mu);
+    tt::ScopedLock op_lk(mh->op_mu);
     const ULONG count = cbOperations / (ULONG)sizeof(BCRYPT_MULTI_HASH_OPERATION_);
     const auto *ops = (const BCRYPT_MULTI_HASH_OPERATION_ *)pOperations;
     for (ULONG i = 0; i < count; i++) {
@@ -2801,7 +2801,7 @@ static WINAPI NTSTATUS_ tt_BCryptDestroyHash_wrap(void *h)
         std::shared_ptr<cng_multihash> mh;
         {
             auto &t = mh_table();
-            std::lock_guard<std::mutex> lk(t.mu);
+            tt::ScopedLock lk(t.mu);
             auto it = t.map.find(h);
             if (it != t.map.end()) {
                 mh = std::move(it->second);

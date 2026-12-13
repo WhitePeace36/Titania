@@ -1611,7 +1611,7 @@ void tt_thread_wake_msg(tt_thread *t);
 int tt_wait_spin_budget(void);   /* pause iterations a waiter spins before it sleeps (TITANIA_WAIT_SPIN_US) */
 void tt_thread_finished(tt_thread *t);
 DWORD tt_thread_id(tt_thread *t);   /* its Windows thread ID (waits for a just-created thread to start) */
-void tt_thread_terminated_at_exit(tt_thread *t, DWORD code);   /* ExitProcess stopped it for good */
+bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code);   /* ExitProcess/TerminateThread stopped it; true if teardown deferred */
 
 /* ---- child processes (spawn.cpp) ----
  * CreateProcess starts another titania. Parent and child share one page (a memfd at fd 3 in the
@@ -2225,6 +2225,7 @@ int  tt_user_atom_lookup(UINT atom, WCHAR *buf, int n); /* the same without the 
 #include <signal.h>
 #include <poll.h>
 #include <sys/types.h>
+#define SIG_SUSPEND (SIGRTMIN + 4)  /* SuspendThread / TerminateThread stop signal (process_suspend.cpp) */
 #define SIG_IOWAKE (SIGRTMIN + 7)   /* kicks a thread out of a blocking Winsock or synchronous I/O wait (no-op handler) */
 void tt_iowake_prepare(void);       /* installs its handler (idempotent) */
 extern __thread void *tt_sio_io;    /* the IO_STATUS_BLOCK of the NT I/O call in progress (tt::SyncIoBlock) */

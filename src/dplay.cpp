@@ -305,7 +305,7 @@ struct DP8AddressObj {
     const void *const *vtbl;
     DP8AddrIpSub       iface_ip;
     std::atomic<LONG>  ref{ 1 };
-    std::mutex         mtx;
+    pthread_mutex_t         mtx = PTHREAD_MUTEX_INITIALIZER;
     std::vector<DP8AddrComp> comps;
     std::vector<BYTE>  user_data;
 };
@@ -498,14 +498,14 @@ static HRESULT WINAPI dp8addr_BuildFromURLW(DP8AddressObj *self, WCHAR *url)
 {
     std::string u;
     if (!read_safe_wstr(url, 8192, u)) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     return dp8addr_parse_url_locked(self, u);
 }
 static HRESULT WINAPI dp8addr_BuildFromURLA(DP8AddressObj *self, char *url)
 {
     std::string u;
     if (!read_safe_astr(url, 8192, u)) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     return dp8addr_parse_url_locked(self, u);
 }
 static HRESULT WINAPI dp8addr_Duplicate(DP8AddressObj *self, void **ppNew)
@@ -514,7 +514,7 @@ static HRESULT WINAPI dp8addr_Duplicate(DP8AddressObj *self, void **ppNew)
     *ppNew = nullptr;
     DP8AddressObj *dup = dp8addr_create_obj();
     if (!dup) return E_OUTOFMEMORY;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     dup->comps = self->comps;
     dup->user_data = self->user_data;
     *ppNew = dup;
@@ -528,11 +528,11 @@ static HRESULT WINAPI dp8addr_SetEqual(DP8AddressObj *self, DP8AddressObj *other
     std::vector<DP8AddrComp> c;
     std::vector<BYTE> ud;
     {
-        std::lock_guard<std::mutex> l(other->mtx);
+        tt::ScopedLock l(other->mtx);
         c = other->comps;
         ud = other->user_data;
     }
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     self->comps = std::move(c);
     self->user_data = std::move(ud);
     return DPN_OK_;
@@ -543,13 +543,13 @@ static HRESULT WINAPI dp8addr_IsEqual(DP8AddressObj *self, DP8AddressObj *other)
     if (!is_our_dp8addr(other)) return E_INVALIDARG;
     if (other == self) return DPNSUCCESS_EQUAL_;
     std::string u1, u2;
-    { std::lock_guard<std::mutex> l(self->mtx); u1 = dp8addr_build_url_locked(self); }
-    { std::lock_guard<std::mutex> l(other->mtx); u2 = dp8addr_build_url_locked(other); }
+    { tt::ScopedLock l(self->mtx); u1 = dp8addr_build_url_locked(self); }
+    { tt::ScopedLock l(other->mtx); u2 = dp8addr_build_url_locked(other); }
     return (u1 == u2) ? DPNSUCCESS_EQUAL_ : DPNSUCCESS_NOTEQUAL_;
 }
 static HRESULT WINAPI dp8addr_Clear(DP8AddressObj *self)
 {
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     self->comps.clear();
     self->user_data.clear();
     return DPN_OK_;
@@ -559,7 +559,7 @@ static HRESULT WINAPI dp8addr_GetURLW(DP8AddressObj *self, WCHAR *buf, DWORD *pN
     if (!pNumChars || !tt_mem_writable(pNumChars, sizeof(DWORD))) return E_POINTER;
     if (!buf && *pNumChars) return E_POINTER;
     std::string url;
-    { std::lock_guard<std::mutex> l(self->mtx); url = dp8addr_build_url_locked(self); }
+    { tt::ScopedLock l(self->mtx); url = dp8addr_build_url_locked(self); }
     auto wv = utf8_to_wvec(url);
     DWORD need = (DWORD)wv.size();
     DWORD have = *pNumChars;
@@ -574,7 +574,7 @@ static HRESULT WINAPI dp8addr_GetURLA(DP8AddressObj *self, char *buf, DWORD *pNu
     if (!pNumChars || !tt_mem_writable(pNumChars, sizeof(DWORD))) return E_POINTER;
     if (!buf && *pNumChars) return E_POINTER;
     std::string url;
-    { std::lock_guard<std::mutex> l(self->mtx); url = dp8addr_build_url_locked(self); }
+    { tt::ScopedLock l(self->mtx); url = dp8addr_build_url_locked(self); }
     DWORD need = (DWORD)url.size() + 1u;
     DWORD have = *pNumChars;
     *pNumChars = need;
@@ -586,7 +586,7 @@ static HRESULT WINAPI dp8addr_GetURLA(DP8AddressObj *self, char *buf, DWORD *pNu
 static HRESULT WINAPI dp8addr_GetSP(DP8AddressObj *self, GUID *pguid)
 {
     if (!pguid || !tt_mem_writable(pguid, sizeof(GUID))) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     int idx = dp8addr_find_locked(self, "provider");
     if (idx < 0 || self->comps[(size_t)idx].data.size() != sizeof(GUID)) return DPNERR_DOESNOTEXIST_;
     memcpy(pguid, self->comps[(size_t)idx].data.data(), sizeof(GUID));
@@ -595,7 +595,7 @@ static HRESULT WINAPI dp8addr_GetSP(DP8AddressObj *self, GUID *pguid)
 static HRESULT WINAPI dp8addr_GetUserData(DP8AddressObj *self, void *buf, DWORD *pSize)
 {
     if (!pSize || !tt_mem_writable(pSize, sizeof(DWORD))) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (self->user_data.empty()) { *pSize = 0; return DPNERR_DOESNOTEXIST_; }
     DWORD need = (DWORD)self->user_data.size();
     DWORD have = *pSize;
@@ -608,14 +608,14 @@ static HRESULT WINAPI dp8addr_GetUserData(DP8AddressObj *self, void *buf, DWORD 
 static HRESULT WINAPI dp8addr_SetSP(DP8AddressObj *self, const GUID *pguid)
 {
     if (!pguid || !tt_mem_readable(pguid, sizeof(GUID))) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     return dp8addr_add_comp_locked(self, "provider", pguid, sizeof(GUID), DPNA_DATATYPE_GUID_);
 }
 static HRESULT WINAPI dp8addr_SetUserData(DP8AddressObj *self, const void *data, DWORD sz)
 {
     if (sz > 0x100000u) return E_INVALIDARG;
     if (sz > 0 && (!data || !tt_mem_readable(data, sz))) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (sz == 0) self->user_data.clear();
     else self->user_data.assign((const BYTE *)data, (const BYTE *)data + sz);
     return DPN_OK_;
@@ -623,7 +623,7 @@ static HRESULT WINAPI dp8addr_SetUserData(DP8AddressObj *self, const void *data,
 static HRESULT WINAPI dp8addr_GetNumComponents(DP8AddressObj *self, DWORD *pn)
 {
     if (!pn || !tt_mem_writable(pn, sizeof(DWORD))) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     *pn = (DWORD)self->comps.size();
     return DPN_OK_;
 }
@@ -634,7 +634,7 @@ static HRESULT WINAPI dp8addr_GetComponentByName(DP8AddressObj *self, const WCHA
     if (!buf && *pSize) return E_POINTER;
     std::string name;
     if (!read_safe_wstr(wname, 256, name)) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     int idx = dp8addr_find_locked(self, name);
     if (idx < 0) return DPNERR_DOESNOTEXIST_;
     const auto &c = self->comps[(size_t)idx];
@@ -655,7 +655,7 @@ static HRESULT WINAPI dp8addr_GetComponentByIndex(DP8AddressObj *self, DWORD idx
         !tt_mem_writable(pType, sizeof(DWORD)))
         return E_POINTER;
     if ((!wname && *pNameLen) || (!buf && *pBufSz)) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (idx >= self->comps.size()) return DPNERR_DOESNOTEXIST_;
     const auto &c = self->comps[idx];
     auto wv = utf8_to_wvec(c.name);
@@ -678,13 +678,13 @@ static HRESULT WINAPI dp8addr_AddComponent(DP8AddressObj *self, const WCHAR *wna
     std::string name;
     if (!read_safe_wstr(wname, 256, name)) return E_POINTER;
     if (!data || sz == 0 || sz > 0x100000u || !tt_mem_readable(data, sz)) return E_INVALIDARG;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     return dp8addr_add_comp_locked(self, name, data, sz, type);
 }
 static HRESULT WINAPI dp8addr_GetDevice(DP8AddressObj *self, GUID *pguid)
 {
     if (!pguid || !tt_mem_writable(pguid, sizeof(GUID))) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     int idx = dp8addr_find_locked(self, "device");
     if (idx < 0 || self->comps[(size_t)idx].data.size() != sizeof(GUID)) return DPNERR_DOESNOTEXIST_;
     memcpy(pguid, self->comps[(size_t)idx].data.data(), sizeof(GUID));
@@ -693,13 +693,13 @@ static HRESULT WINAPI dp8addr_GetDevice(DP8AddressObj *self, GUID *pguid)
 static HRESULT WINAPI dp8addr_SetDevice(DP8AddressObj *self, const GUID *pguid)
 {
     if (!pguid || !tt_mem_readable(pguid, sizeof(GUID))) return E_POINTER;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     return dp8addr_add_comp_locked(self, "device", pguid, sizeof(GUID), DPNA_DATATYPE_GUID_);
 }
 static HRESULT WINAPI dp8addr_BuildFromDP4(DP8AddressObj *self, void *pvAddr, DWORD sz)
 {
     if (!pvAddr || sz == 0 || !tt_mem_readable(pvAddr, sz)) return E_INVALIDARG;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     self->comps.clear();
     dp8addr_add_comp_locked(self, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);
     return DPN_OK_;
@@ -720,7 +720,7 @@ static HRESULT WINAPI dp8addrip_BuildFromSockAddr(void *iface, const void *sa)
     char ip[32];
     snprintf(ip, sizeof ip, "%u.%u.%u.%u", b[4], b[5], b[6], b[7]);
     auto wv = utf8_to_wvec(ip);
-    std::lock_guard<std::mutex> l(o->mtx);
+    tt::ScopedLock l(o->mtx);
     o->comps.clear();
     dp8addr_add_comp_locked(o, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);
     dp8addr_add_comp_locked(o, "hostname", wv.data(), (DWORD)(wv.size() * sizeof(WCHAR)), DPNA_DATATYPE_STRING_);
@@ -734,7 +734,7 @@ static HRESULT WINAPI dp8addrip_BuildAddress(void *iface, const WCHAR *wszAddr, 
     auto *o = dp8addr_from_ip(iface);
     auto wv = utf8_to_wvec(host);
     DWORD port = usPort;
-    std::lock_guard<std::mutex> l(o->mtx);
+    tt::ScopedLock l(o->mtx);
     o->comps.clear();
     dp8addr_add_comp_locked(o, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);
     dp8addr_add_comp_locked(o, "hostname", wv.data(), (DWORD)(wv.size() * sizeof(WCHAR)), DPNA_DATATYPE_STRING_);
@@ -745,7 +745,7 @@ static HRESULT WINAPI dp8addrip_BuildLocalAddress(void *iface, const GUID *pAdap
 {
     auto *o = dp8addr_from_ip(iface);
     DWORD port = usPort;
-    std::lock_guard<std::mutex> l(o->mtx);
+    tt::ScopedLock l(o->mtx);
     o->comps.clear();
     dp8addr_add_comp_locked(o, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);
     if (pAdapter && tt_mem_readable(pAdapter, sizeof(GUID)))
@@ -764,7 +764,7 @@ static HRESULT WINAPI dp8addrip_GetSockAddress(void *iface, void *sa, DWORD *pSi
     uint8_t out[16] = {};
     out[0] = 2; out[1] = 0; /* AF_INET */
     out[4] = 127; out[5] = 0; out[6] = 0; out[7] = 1;
-    std::lock_guard<std::mutex> l(o->mtx);
+    tt::ScopedLock l(o->mtx);
     int pi = dp8addr_find_locked(o, "port");
     if (pi >= 0 && o->comps[(size_t)pi].data.size() == 4) {
         DWORD p = 0; memcpy(&p, o->comps[(size_t)pi].data.data(), 4);
@@ -786,7 +786,7 @@ static HRESULT WINAPI dp8addrip_GetSockAddress(void *iface, void *sa, DWORD *pSi
 static HRESULT WINAPI dp8addrip_GetLocalAddress(void *iface, GUID *pAdapter, WORD *pPort)
 {
     auto *o = dp8addr_from_ip(iface);
-    std::lock_guard<std::mutex> l(o->mtx);
+    tt::ScopedLock l(o->mtx);
     if (pAdapter && tt_mem_writable(pAdapter, sizeof(GUID))) {
         int di = dp8addr_find_locked(o, "device");
         if (di >= 0 && o->comps[(size_t)di].data.size() == sizeof(GUID))
@@ -806,7 +806,7 @@ static HRESULT WINAPI dp8addrip_GetAddress(void *iface, WCHAR *wszAddr, DWORD *p
 {
     if (!pLen || !tt_mem_writable(pLen, sizeof(DWORD))) return E_POINTER;
     auto *o = dp8addr_from_ip(iface);
-    std::lock_guard<std::mutex> l(o->mtx);
+    tt::ScopedLock l(o->mtx);
     int hi = dp8addr_find_locked(o, "hostname");
     if (hi < 0) return DPNERR_DOESNOTEXIST_;
     DWORD need = (DWORD)(o->comps[(size_t)hi].data.size() / sizeof(WCHAR));
@@ -999,12 +999,12 @@ struct DP8HostEntry {
     DWORD port = 0;
     DP8AppDescCopy app_desc;
 };
-static std::mutex g_dp8_hosts_mtx;
+static pthread_mutex_t g_dp8_hosts_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<DP8HostEntry> g_dp8_hosts;
 
 static void dp8_host_unregister(DP8NetObj *owner)
 {
-    std::lock_guard<std::mutex> hl(g_dp8_hosts_mtx);
+    tt::ScopedLock hl(g_dp8_hosts_mtx);
     for (size_t i = 0; i < g_dp8_hosts.size(); ) {
         if (g_dp8_hosts[i].owner == owner) g_dp8_hosts.erase(g_dp8_hosts.begin() + (ptrdiff_t)i);
         else i++;
@@ -1015,7 +1015,7 @@ static DWORD dp8addr_extract_port(const void *addr_iface)
 {
     if (!is_our_dp8addr(addr_iface)) return 0;
     auto *o = (DP8AddressObj *)addr_iface;
-    std::lock_guard<std::mutex> l(o->mtx);
+    tt::ScopedLock l(o->mtx);
     int idx = dp8addr_find_locked(o, "port");
     if (idx >= 0 && o->comps[(size_t)idx].data.size() >= sizeof(DWORD)) {
         DWORD port = 0;
@@ -1029,7 +1029,7 @@ struct DP8NetObj {
     const void *const *vtbl;
     std::atomic<LONG>  ref{ 1 };
     DP8Role            role = DP8Role::Peer;
-    std::mutex         mtx;
+    pthread_mutex_t         mtx = PTHREAD_MUTEX_INITIALIZER;
     bool               initialized = false;
     bool               hosting = false;
     void              *user_ctx = nullptr;
@@ -1093,7 +1093,7 @@ static HRESULT WINAPI dp8net_Initialize(DP8NetObj *self, void *ctx, void *pfn, D
 {
     (void)flags;
     if (!pfn) return E_INVALIDARG;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (self->initialized) return DPNERR_ALREADYINITIALIZED_;
     self->initialized = true;
     self->user_ctx = ctx;
@@ -1104,7 +1104,7 @@ static HRESULT WINAPI dp8net_EnumSP(DP8NetObj *self, const GUID *sp, const GUID 
                                     DPN_SERVICE_PROVIDER_INFO_ *buf, DWORD *pcb, DWORD *pcRet, DWORD flags)
 {
     (void)app; (void)flags;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (!self->initialized) return DPNERR_UNINITIALIZED_;
     return dp8_enum_sp_common(sp, buf, pcb, pcRet);
 }
@@ -1114,7 +1114,7 @@ static HRESULT WINAPI dp8net_Close(DP8NetObj *self, DWORD)
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
     void *uctx = nullptr;
     {
-        std::lock_guard<std::mutex> l(self->mtx);
+        tt::ScopedLock l(self->mtx);
         if (!self->initialized) return DPNERR_UNINITIALIZED_;
         was_hosting = self->hosting;
         handler = (PFNDPNMESSAGEHANDLER_)self->msg_handler;
@@ -1136,7 +1136,7 @@ static HRESULT WINAPI dp8net_GetCaps(DP8NetObj *self, DPN_CAPS_ *pcaps, DWORD)
     if (!pcaps || !tt_mem_writable(pcaps, sizeof(DPN_CAPS_))) return E_POINTER;
     DPN_CAPS_ in = {};
     memcpy(&in, pcaps, sizeof(in));
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (!self->initialized) return DPNERR_UNINITIALIZED_;
     if (in.dwSize < sizeof(DPN_CAPS_)) return E_INVALIDARG;
     DPN_CAPS_ out = self->caps;
@@ -1149,7 +1149,7 @@ static HRESULT WINAPI dp8net_SetCaps(DP8NetObj *self, const DPN_CAPS_ *pcaps, DW
     if (!pcaps || !tt_mem_readable(pcaps, sizeof(DPN_CAPS_))) return E_POINTER;
     DPN_CAPS_ in = {};
     memcpy(&in, pcaps, sizeof(in));
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (!self->initialized) return DPNERR_UNINITIALIZED_;
     if (in.dwSize < sizeof(DPN_CAPS_)) return E_INVALIDARG;
     self->caps = in;
@@ -1161,7 +1161,7 @@ static HRESULT WINAPI dp8net_GetSPCaps(DP8NetObj *self, const GUID *sp, DPN_SP_C
         return E_POINTER;
     DPN_SP_CAPS_ caps = {};
     memcpy(&caps, pcaps, sizeof(caps));
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (!self->initialized) return DPNERR_UNINITIALIZED_;
     if (caps.dwSize < sizeof(DPN_SP_CAPS_)) return E_INVALIDARG;
     DPN_SP_CAPS_ out = self->sp_caps;
@@ -1176,7 +1176,7 @@ static HRESULT WINAPI dp8net_SetSPCaps(DP8NetObj *self, const GUID *sp, const DP
     DPN_SP_CAPS_ in = {};
     memcpy(&in, caps, sizeof(in));
     if (in.dwSize < sizeof(DPN_SP_CAPS_) || in.dwNumThreads == 0) return E_INVALIDARG;
-    std::lock_guard<std::mutex> l(self->mtx);
+    tt::ScopedLock l(self->mtx);
     if (!self->initialized) return DPNERR_UNINITIALIZED_;
     self->sp_caps = in;
     self->sp_caps.dwSize = sizeof(DPN_SP_CAPS_);
@@ -1186,7 +1186,7 @@ static HRESULT WINAPI dp8net_GetLocalHostAddrs(DP8NetObj *self, void **prgpAddr,
 {
     if (!pcAddr || !tt_mem_writable(pcAddr, sizeof(DWORD))) return E_POINTER;
     {
-        std::lock_guard<std::mutex> l(self->mtx);
+        tt::ScopedLock l(self->mtx);
         if (!self->initialized) return DPNERR_UNINITIALIZED_;
     }
     DWORD have = *pcAddr;
@@ -1207,7 +1207,7 @@ static HRESULT WINAPI dp8net_CancelAsync(DP8NetObj *s, DWORD hAsyncHandle, DWORD
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
     void *uctx = nullptr;
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPNERR_UNINITIALIZED_;
         handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
         uctx = s->user_ctx;
@@ -1231,7 +1231,7 @@ static HRESULT WINAPI dp8net_CancelAsync(DP8NetObj *s, DWORD hAsyncHandle, DWORD
     }
     return DPN_OK_;
 }
-static HRESULT WINAPI dp8net_ReturnBuffer(DP8NetObj *s, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_ReturnBuffer(DP8NetObj *s, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHostAddr, void *, void *, DWORD dwUserDataSize, DWORD dwEnumCount, DWORD, DWORD, void *pvUserContext, DWORD *pAsyncHandle, DWORD dwFlags)
 {
     if (!pAppDesc || !tt_mem_readable(pAppDesc, sizeof(DWORD))) return E_POINTER;
@@ -1251,7 +1251,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
     void *uctx = nullptr;
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPNERR_UNINITIALIZED_;
         handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
         uctx = s->user_ctx;
@@ -1264,7 +1264,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
     }
     DP8AppDescCopy match_desc;
     {
-        std::lock_guard<std::mutex> hl(g_dp8_hosts_mtx);
+        tt::ScopedLock hl(g_dp8_hosts_mtx);
         for (const auto &e : g_dp8_hosts) {
             if (want_port != 0 && e.port != want_port) continue;
             if (have_app && !guid_eq(e.app_guid, want_app)) continue;
@@ -1296,11 +1296,11 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
     }
     return sync ? DPN_OK_ : (HRESULT)0x0015800E; /* DPNSUCCESS_PENDING */
 }
-static HRESULT WINAPI dp8net_ConnectClient(DP8NetObj *s, const void *, void *, void *, const void *, const void *, const void *, DWORD, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_ConnectPeer(DP8NetObj *s, const void *, void *, void *, const void *, const void *, const void *, DWORD, void *, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_SendClient(DP8NetObj *s, const void *, DWORD, DWORD, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_SendTo(DP8NetObj *s, DWORD, const void *, DWORD, DWORD, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_GetSendQClient(DP8NetObj *s, DWORD *m, DWORD *b, DWORD) { std::lock_guard<std::mutex> l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; if (m && tt_mem_writable(m, 4)) *m = 0; if (b && tt_mem_writable(b, 4)) *b = 0; return DPN_OK_; }
+static HRESULT WINAPI dp8net_ConnectClient(DP8NetObj *s, const void *, void *, void *, const void *, const void *, const void *, DWORD, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_ConnectPeer(DP8NetObj *s, const void *, void *, void *, const void *, const void *, const void *, DWORD, void *, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_SendClient(DP8NetObj *s, const void *, DWORD, DWORD, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_SendTo(DP8NetObj *s, DWORD, const void *, DWORD, DWORD, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_GetSendQClient(DP8NetObj *s, DWORD *m, DWORD *b, DWORD) { tt::ScopedLock l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; if (m && tt_mem_writable(m, 4)) *m = 0; if (b && tt_mem_writable(b, 4)) *b = 0; return DPN_OK_; }
 static HRESULT WINAPI dp8net_GetSendQPeer(DP8NetObj *s, DWORD, DWORD *m, DWORD *b, DWORD) { return dp8net_GetSendQClient(s, m, b, 0); }
 static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDeviceInfo, DWORD cDeviceInfo, const void *, const void *, void *, DWORD)
 {
@@ -1316,14 +1316,14 @@ static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDevic
     PFNDPNMESSAGEHANDLER_ handler = nullptr;
     void *uctx = nullptr;
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPNERR_UNINITIALIZED_;
         if (!raw_copy.empty()) s->app_desc = std::move(raw_copy);
         s->hosting = true;
         handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
         uctx = s->user_ctx;
         if (deep.valid) {
-            std::lock_guard<std::mutex> hl(g_dp8_hosts_mtx);
+            tt::ScopedLock hl(g_dp8_hosts_mtx);
             for (size_t i = 0; i < g_dp8_hosts.size(); ) {
                 if (g_dp8_hosts[i].owner == s) g_dp8_hosts.erase(g_dp8_hosts.begin() + (ptrdiff_t)i);
                 else i++;
@@ -1341,7 +1341,7 @@ static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDevic
 static HRESULT WINAPI dp8net_GetAppDesc(DP8NetObj *s, void *buf, DWORD *pcb, DWORD)
 {
     if (!pcb || !tt_mem_writable(pcb, 4)) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNERR_UNINITIALIZED_;
     if (s->app_desc.empty()) { *pcb = 0; return DPNERR_DOESNOTEXIST_; }
     DWORD need = (DWORD)s->app_desc.size(), have = *pcb;
@@ -1354,19 +1354,19 @@ static HRESULT WINAPI dp8net_GetAppDesc(DP8NetObj *s, void *buf, DWORD *pcb, DWO
 static HRESULT WINAPI dp8net_SetAppDesc(DP8NetObj *s, const void *app, DWORD)
 {
     if (!app || !tt_mem_readable(app, 4)) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNERR_UNINITIALIZED_;
     DWORD sz = 0; memcpy(&sz, app, 4);
     if (sz >= 4 && sz <= 4096 && tt_mem_readable(app, sz))
         s->app_desc.assign((const BYTE *)app, (const BYTE *)app + sz);
     return DPN_OK_;
 }
-static HRESULT WINAPI dp8net_CreateGroup(DP8NetObj *s, const void *, void *, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->groups[s->next_id++] = {}; return DPN_OK_; }
-static HRESULT WINAPI dp8net_DestroyGroup(DP8NetObj *s, DWORD id, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->groups.erase(id); return DPN_OK_; }
-static HRESULT WINAPI dp8net_GroupOp(DP8NetObj *s, DWORD, DWORD, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_SetGroupInfo(DP8NetObj *s, DWORD, void *, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_GetGroupInfo(DP8NetObj *s, DWORD, void *, DWORD *p, DWORD) { if (p && tt_mem_writable(p, 4)) *p = 0; std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_EnumPlayersGroups(DP8NetObj *s, DWORD *, DWORD *pc, DWORD) { if (!pc || !tt_mem_writable(pc, 4)) return E_POINTER; std::lock_guard<std::mutex> l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; *pc = 0; return DPN_OK_; }
+static HRESULT WINAPI dp8net_CreateGroup(DP8NetObj *s, const void *, void *, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->groups[s->next_id++] = {}; return DPN_OK_; }
+static HRESULT WINAPI dp8net_DestroyGroup(DP8NetObj *s, DWORD id, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->groups.erase(id); return DPN_OK_; }
+static HRESULT WINAPI dp8net_GroupOp(DP8NetObj *s, DWORD, DWORD, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_SetGroupInfo(DP8NetObj *s, DWORD, void *, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_GetGroupInfo(DP8NetObj *s, DWORD, void *, DWORD *p, DWORD) { if (p && tt_mem_writable(p, 4)) *p = 0; tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_EnumPlayersGroups(DP8NetObj *s, DWORD *, DWORD *pc, DWORD) { if (!pc || !tt_mem_writable(pc, 4)) return E_POINTER; tt::ScopedLock l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; *pc = 0; return DPN_OK_; }
 static HRESULT WINAPI dp8net_EnumGroupMembers(DP8NetObj *s, DWORD, DWORD *, DWORD *pc, DWORD) { return dp8net_EnumPlayersGroups(s, nullptr, pc, 0); }
 static HRESULT WINAPI dp8net_SetPeerInfo(DP8NetObj *s, const void *pInfo, void *, DWORD *, DWORD)
 {
@@ -1377,21 +1377,21 @@ static HRESULT WINAPI dp8net_SetPeerInfo(DP8NetObj *s, const void *pInfo, void *
     if ((pi.dwInfoFlags & 2u /* DPNINFO_DATA */) && pi.dwDataSize > 0 &&
         (!pi.pvData || !tt_mem_readable(pi.pvData, pi.dwDataSize)))
         return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_;
 }
-static HRESULT WINAPI dp8net_GetPeerInfo(DP8NetObj *s, DWORD, void *, DWORD *p, DWORD) { if (p && tt_mem_writable(p, 4)) *p = 0; std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_GetPeerInfo(DP8NetObj *s, DWORD, void *, DWORD *p, DWORD) { if (p && tt_mem_writable(p, 4)) *p = 0; tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_GetServerInfo(DP8NetObj *s, void *, DWORD *p, DWORD) { return dp8net_GetPeerInfo(s, 0, nullptr, p, 0); }
-static HRESULT WINAPI dp8net_GetPeerAddr(DP8NetObj *s, DWORD, void **pp, DWORD) { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_GetPeerAddr(DP8NetObj *s, DWORD, void **pp, DWORD) { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_GetServerAddr(DP8NetObj *s, void **pp, DWORD) { return dp8net_GetPeerAddr(s, 0, pp, 0); }
-static HRESULT WINAPI dp8net_DestroyPeer(DP8NetObj *s, DWORD, const void *, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_GetCtx(DP8NetObj *s, DWORD, void **pp, DWORD) { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_GetConnInfoPeer(DP8NetObj *s, DWORD, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_GetConnInfoClient(DP8NetObj *s, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_RegisterLobby(DP8NetObj *s, DWORD, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_DestroyPeer(DP8NetObj *s, DWORD, const void *, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_GetCtx(DP8NetObj *s, DWORD, void **pp, DWORD) { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_GetConnInfoPeer(DP8NetObj *s, DWORD, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_GetConnInfoClient(DP8NetObj *s, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_RegisterLobby(DP8NetObj *s, DWORD, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_TerminateSession(DP8NetObj *s, void *, DWORD, DWORD)
 {
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNERR_UNINITIALIZED_;
     s->hosting = false;
     dp8_host_unregister(s);
@@ -1447,7 +1447,7 @@ struct DP8LobbyObj {
     const void *const *vtbl;
     std::atomic<LONG>  ref{ 1 };
     bool               is_client = false;
-    std::mutex         mtx;
+    pthread_mutex_t         mtx = PTHREAD_MUTEX_INITIALIZER;
     bool               initialized = false;
 };
 
@@ -1469,7 +1469,7 @@ static ULONG WINAPI dp8lob_Release(DP8LobbyObj *self) { LONG r = self->ref.fetch
 static HRESULT WINAPI dp8lobapp_Init(DP8LobbyObj *s, void *, void *pfn, DWORD *pConn, DWORD)
 {
     if (!pfn) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (s->initialized) return DPNERR_ALREADYINITIALIZED_;
     s->initialized = true;
     if (pConn && tt_mem_writable(pConn, 4)) *pConn = 0;
@@ -1478,29 +1478,29 @@ static HRESULT WINAPI dp8lobapp_Init(DP8LobbyObj *s, void *, void *pfn, DWORD *p
 static HRESULT WINAPI dp8lobcli_Init(DP8LobbyObj *s, void *, void *pfn, DWORD)
 {
     if (!pfn) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (s->initialized) return DPNERR_ALREADYINITIALIZED_;
     s->initialized = true;
     return DPN_OK_;
 }
-static HRESULT WINAPI dp8lob_Close(DP8LobbyObj *s, DWORD) { std::lock_guard<std::mutex> l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->initialized = false; return DPN_OK_; }
-static HRESULT WINAPI dp8lob_RegProg(DP8LobbyObj *s, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8lob_UnregProg(DP8LobbyObj *s, GUID *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8lob_Send(DP8LobbyObj *s, DWORD, BYTE *, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8lob_SetAvail(DP8LobbyObj *s, BOOL, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8lob_UpdateStatus(DP8LobbyObj *s, DWORD, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8lob_GetConnSettings(DP8LobbyObj *s, DWORD, void *, DWORD *p, DWORD) { if (p && tt_mem_writable(p, 4)) *p = 0; std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8lob_SetConnSettings(DP8LobbyObj *s, DWORD, const void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lob_Close(DP8LobbyObj *s, DWORD) { tt::ScopedLock l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->initialized = false; return DPN_OK_; }
+static HRESULT WINAPI dp8lob_RegProg(DP8LobbyObj *s, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lob_UnregProg(DP8LobbyObj *s, GUID *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lob_Send(DP8LobbyObj *s, DWORD, BYTE *, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lob_SetAvail(DP8LobbyObj *s, BOOL, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lob_UpdateStatus(DP8LobbyObj *s, DWORD, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lob_GetConnSettings(DP8LobbyObj *s, DWORD, void *, DWORD *p, DWORD) { if (p && tt_mem_writable(p, 4)) *p = 0; tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lob_SetConnSettings(DP8LobbyObj *s, DWORD, const void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8lobcli_EnumLocal(DP8LobbyObj *s, GUID *, BYTE *, DWORD *pcb, DWORD *pcItems, DWORD)
 {
     if (!pcb || !pcItems || !tt_mem_writable(pcb, 4) || !tt_mem_writable(pcItems, 4)) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNERR_UNINITIALIZED_;
     *pcb = 0; *pcItems = 0;
     return DPN_OK_;
 }
-static HRESULT WINAPI dp8lobcli_ConnectApp(DP8LobbyObj *s, void *, void *, DWORD *, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8lobcli_RelApp(DP8LobbyObj *s, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lobcli_ConnectApp(DP8LobbyObj *s, void *, void *, DWORD *, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8lobcli_RelApp(DP8LobbyObj *s, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
 
 static const void *const k_dp8lobapp_vtbl[] = {
     (const void *)dp8lob_QI, (const void *)dp8lob_AddRef, (const void *)dp8lob_Release,
@@ -1567,7 +1567,7 @@ struct DP4Obj {
     DP4SubIface        iface_a;   /* IDirectPlay2A/3A/4A (ANSI) */
     DP4SubIface        iface_dp1; /* IDirectPlay (DP1, 25 methods) */
     std::atomic<LONG>  ref{ 1 };
-    std::mutex         mtx;
+    pthread_mutex_t         mtx = PTHREAD_MUTEX_INITIALIZER;
     bool               initialized = false;
     bool               wsa_started = false;
     bool               session_open = false;
@@ -1586,13 +1586,13 @@ struct DP4Obj {
         uint16_t           host_port = 0;
     };
     std::vector<CachedSession> enum_cache;
-    std::mutex         enum_mtx;
+    pthread_mutex_t         enum_mtx = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<bool>  enum_stop{ false };
     std::atomic<bool>  enum_running{ false };
     pthread_t          enum_thread = {};
     bool               enum_thread_valid = false;
     void stop_async_enum() {
-        std::lock_guard<std::mutex> el(enum_mtx);
+        tt::ScopedLock el(enum_mtx);
         enum_stop.store(true, std::memory_order_release);
         if (enum_thread_valid) {
             pthread_join(enum_thread, nullptr);
@@ -1637,8 +1637,8 @@ static HRESULT WINAPI dp4_QI(DP4Obj *self, const GUID *riid, void **ppv)
 }
 static ULONG WINAPI dp4_AddRef(DP4Obj *self) { return (ULONG)self->ref.fetch_add(1, std::memory_order_relaxed) + 1; }
 static ULONG WINAPI dp4_Release(DP4Obj *self) { LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) delete self; return (ULONG)r; }
-static HRESULT WINAPI dp4_AddPlayerToGroup(DP4Obj *s, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->session_open ? DP_OK_ : DPERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp4_Close(DP4Obj *s) { std::lock_guard<std::mutex> l(s->mtx); s->session_open = false; s->players.clear(); s->groups.clear(); s->inbox.clear(); return DP_OK_; }
+static HRESULT WINAPI dp4_AddPlayerToGroup(DP4Obj *s, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->session_open ? DP_OK_ : DPERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp4_Close(DP4Obj *s) { tt::ScopedLock l(s->mtx); s->session_open = false; s->players.clear(); s->groups.clear(); s->inbox.clear(); return DP_OK_; }
 static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
 {
     if (!name_ptr || !tt_mem_readable(name_ptr, sizeof(DPNAME_))) return;
@@ -1688,7 +1688,7 @@ static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
 static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void *data, DWORD sz, DWORD flags, bool ansi)
 {
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if (!s->session_open) return DPERR_INVALIDPARAMS_;
     }
@@ -1699,7 +1699,7 @@ static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void
     g.flags = flags | 0x8u /* DPPLAYER_LOCAL */;
     dp_read_name(name_ptr, ansi, g);
     if (sz > 0) g.data.assign((const BYTE *)data, (const BYTE *)data + sz);
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPERR_UNINITIALIZED_;
     if (!s->session_open) return DPERR_INVALIDPARAMS_;
     DWORD id = s->next_id++;
@@ -1714,7 +1714,7 @@ static HRESULT WINAPI dp4_CreateGroup(DP4Obj *s, DWORD *pid, void *n, void *data
 static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HANDLE, void *data, DWORD sz, DWORD flags, bool ansi)
 {
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if (!s->session_open) return DPERR_INVALIDPARAMS_;
     }
@@ -1725,7 +1725,7 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
     p.flags = flags | 0x8u /* DPPLAYER_LOCAL */;
     dp_read_name(name_ptr, ansi, p);
     if (sz > 0) p.data.assign((const BYTE *)data, (const BYTE *)data + sz);
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPERR_UNINITIALIZED_;
     if (!s->session_open) return DPERR_INVALIDPARAMS_;
     DWORD id = s->next_id++;
@@ -1737,8 +1737,8 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
 static HRESULT WINAPI dp4_CreatePlayer(DP4Obj *s, DWORD *pid, void *n, HANDLE e, void *data, DWORD sz, DWORD f)
 { return dp4_create_player_impl(s, pid, n, e, data, sz, f, false); }
 static HRESULT WINAPI dp4_DelPlayerFromGroup(DP4Obj *, DWORD, DWORD) { return DP_OK_; }
-static HRESULT WINAPI dp4_DestroyGroup(DP4Obj *s, DWORD id) { std::lock_guard<std::mutex> l(s->mtx); return s->groups.erase(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
-static HRESULT WINAPI dp4_DestroyPlayer(DP4Obj *s, DWORD id) { std::lock_guard<std::mutex> l(s->mtx); return s->players.erase(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
+static HRESULT WINAPI dp4_DestroyGroup(DP4Obj *s, DWORD id) { tt::ScopedLock l(s->mtx); return s->groups.erase(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
+static HRESULT WINAPI dp4_DestroyPlayer(DP4Obj *s, DWORD id) { tt::ScopedLock l(s->mtx); return s->players.erase(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
 static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *, DWORD, GUID *, void *, void *, DWORD) { return DP_OK_; }
 
 static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool is_group, bool ansi)
@@ -1746,7 +1746,7 @@ static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, 
     if (!cb_ptr) return DPERR_INVALIDPARAMS_;
     std::vector<DPPlayer> snap;
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if (!s->session_open) return DPERR_NOSESSIONS_;
         if ((flags & 0x10u /* DPENUMPLAYERS_REMOTE */) && !(flags & 0x8u /* DPENUMPLAYERS_LOCAL */))
@@ -2053,7 +2053,7 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
 static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, void *cb_ptr, void *ctx, DWORD flags, bool ansi)
 {
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
     }
     if (!dpsd_ptr || (!cb_ptr && !(flags & 0x20u)) || !tt_mem_readable(dpsd_ptr, sizeof(DWORD))) return E_INVALIDARG;
@@ -2125,7 +2125,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
             std::vector<DP4Obj::CachedSession> batch;
             dp4_collect_tcp_replies(lsock, (int64_t)period_ms, &s->enum_stop, batch);
             if (!batch.empty()) {
-                std::lock_guard<std::mutex> l(s->mtx);
+                tt::ScopedLock l(s->mtx);
                 for (auto &cs : batch) {
                     bool dup = false;
                     for (auto &ex : s->enum_cache) {
@@ -2146,7 +2146,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
 
     if (flags & 0x10u /* DPENUMSESSIONS_ASYNC */) {
         {
-            std::lock_guard<std::mutex> el(s->enum_mtx);
+            tt::ScopedLock el(s->enum_mtx);
             if (!s->enum_running.load(std::memory_order_acquire)) {
                 if (s->enum_thread_valid) {
                     pthread_join(s->enum_thread, nullptr);
@@ -2168,7 +2168,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         }
         std::vector<DP4Obj::CachedSession> snap;
         {
-            std::lock_guard<std::mutex> l(s->mtx);
+            tt::ScopedLock l(s->mtx);
             snap = s->enum_cache;
         }
         bool stopped = false;
@@ -2196,7 +2196,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     close(lsock);
 
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         s->enum_cache = found;
     }
 
@@ -2219,7 +2219,7 @@ static HRESULT WINAPI dp4_GetCaps(DP4Obj *s, DPCAPS_ *pcaps, DWORD flags)
 {
     if (flags & ~1u /* DPGETCAPS_GUARANTEED */) return DPERR_INVALIDFLAGS_;
     if (s) {   /* (no session: the service provider's GetCaps, dpws_GetCaps) */
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
     }
     if (!pcaps || !tt_mem_writable(pcaps, sizeof(DPCAPS_))) return E_POINTER;
@@ -2242,7 +2242,7 @@ static HRESULT WINAPI dp4_GetCaps(DP4Obj *s, DPCAPS_ *pcaps, DWORD flags)
 static HRESULT WINAPI dp4_GetGroupData(DP4Obj *s, DWORD id, void *buf, DWORD *psz, DWORD)
 {
     if (!psz || !tt_mem_writable(psz, 4)) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     auto it = s->groups.find(id);
     if (it == s->groups.end()) return DPERR_INVALIDGROUP_;
     DWORD need = (DWORD)it->second.data.size(), have = *psz;
@@ -2252,14 +2252,14 @@ static HRESULT WINAPI dp4_GetGroupData(DP4Obj *s, DWORD id, void *buf, DWORD *ps
     if (need > 0) memcpy(buf, it->second.data.data(), need);
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_GetGroupName(DP4Obj *s, DWORD id, void *, DWORD *psz) { if (psz && tt_mem_writable(psz, 4)) *psz = 0; std::lock_guard<std::mutex> l(s->mtx); return s->groups.count(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
-static HRESULT WINAPI dp4_GetMsgCount(DP4Obj *s, DWORD, DWORD *pc) { if (!pc || !tt_mem_writable(pc, 4)) return E_POINTER; std::lock_guard<std::mutex> l(s->mtx); *pc = (DWORD)s->inbox.size(); return DP_OK_; }
+static HRESULT WINAPI dp4_GetGroupName(DP4Obj *s, DWORD id, void *, DWORD *psz) { if (psz && tt_mem_writable(psz, 4)) *psz = 0; tt::ScopedLock l(s->mtx); return s->groups.count(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
+static HRESULT WINAPI dp4_GetMsgCount(DP4Obj *s, DWORD, DWORD *pc) { if (!pc || !tt_mem_writable(pc, 4)) return E_POINTER; tt::ScopedLock l(s->mtx); *pc = (DWORD)s->inbox.size(); return DP_OK_; }
 static HRESULT WINAPI dp4_GetPlayerAddr(DP4Obj *, DWORD, void *, DWORD *psz) { if (psz && tt_mem_writable(psz, 4)) *psz = 0; return DP_OK_; }
 static HRESULT WINAPI dp4_GetPlayerCaps(DP4Obj *s, DWORD, DPCAPS_ *c, DWORD f) { return dp4_GetCaps(s, c, f); }
 static HRESULT WINAPI dp4_GetPlayerData(DP4Obj *s, DWORD id, void *buf, DWORD *psz, DWORD)
 {
     if (!psz || !tt_mem_writable(psz, 4)) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     auto it = s->players.find(id);
     if (it == s->players.end()) return DPERR_INVALIDPLAYER_;
     DWORD need = (DWORD)it->second.data.size(), have = *psz;
@@ -2269,11 +2269,11 @@ static HRESULT WINAPI dp4_GetPlayerData(DP4Obj *s, DWORD id, void *buf, DWORD *p
     if (need > 0) memcpy(buf, it->second.data.data(), need);
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_GetPlayerName(DP4Obj *s, DWORD id, void *, DWORD *psz) { if (psz && tt_mem_writable(psz, 4)) *psz = 0; std::lock_guard<std::mutex> l(s->mtx); return s->players.count(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
+static HRESULT WINAPI dp4_GetPlayerName(DP4Obj *s, DWORD id, void *, DWORD *psz) { if (psz && tt_mem_writable(psz, 4)) *psz = 0; tt::ScopedLock l(s->mtx); return s->players.count(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
 static HRESULT WINAPI dp4_GetSessionDesc(DP4Obj *s, void *buf, DWORD *psz)
 {
     if (!psz || !tt_mem_writable(psz, 4)) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (s->session_desc.empty()) { *psz = 0; return DPERR_UNINITIALIZED_; }
     DWORD need = (DWORD)s->session_desc.size(), have = *psz;
     *psz = need;
@@ -2287,7 +2287,7 @@ static HRESULT WINAPI dp4_Initialize(DP4Obj *s, const GUID *guid)
     GUID sp = DPSPGUID_TCPIP_;
     if (guid && tt_mem_readable(guid, sizeof(GUID))) sp = *guid;
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (s->initialized) return DPERR_ALREADYINITIALIZED_;
         s->sp_guid = sp;
         s->initialized = true;
@@ -2297,7 +2297,7 @@ static HRESULT WINAPI dp4_Initialize(DP4Obj *s, const GUID *guid)
         if (wsa_startup) {
             alignas(8) BYTE wsadata[512] = {};
             if (wsa_startup(0x0002, wsadata) == 0) {
-                std::lock_guard<std::mutex> l(s->mtx);
+                tt::ScopedLock l(s->mtx);
                 s->wsa_started = true;
             }
         }
@@ -2525,7 +2525,7 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
     bool has_match = false;
     DP4Obj::CachedSession match{};
     {
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
         if ((flags & 1u /* DPOPEN_JOIN */) && !(flags & 2u /* DPOPEN_CREATE */)) {
             static const GUID kNull = {};
@@ -2564,12 +2564,12 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
         pw_u16.push_back(0);
         HRESULT hr = dp4_open_join_wire(match, pw_u16);
         if (hr != DP_OK_) return hr;
-        std::lock_guard<std::mutex> l(s->mtx);
+        tt::ScopedLock l(s->mtx);
         s->session_desc.assign((const BYTE *)&match.sd, (const BYTE *)&match.sd + sizeof(match.sd));
         s->session_open = true;
         return DP_OK_;
     }
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     s->session_desc.assign((const BYTE *)desc, (const BYTE *)desc + sz);
     s->session_open = true;
     return DP_OK_;
@@ -2581,7 +2581,7 @@ static HRESULT WINAPI dp4_Open(DP4Obj *s, const void *desc, DWORD flags)
 static HRESULT WINAPI dp4_Receive(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD, void *buf, DWORD *psz)
 {
     if (!psz || !tt_mem_writable(psz, 4)) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (s->inbox.empty()) return DPERR_NOMESSAGES_;
     const auto &m = s->inbox.front();
     DWORD need = (DWORD)m.body.size(), have = *psz;
@@ -2598,7 +2598,7 @@ static HRESULT WINAPI dp4_Send(DP4Obj *s, DWORD from, DWORD to, DWORD, void *buf
 {
     if (sz > 0x100000u) return E_INVALIDARG;
     if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     DP4Obj::Msg m = { from, to, {} };
     if (sz > 0) m.body.assign((const BYTE *)buf, (const BYTE *)buf + sz);
     s->inbox.push_back(std::move(m));
@@ -2608,26 +2608,26 @@ static HRESULT WINAPI dp4_SetGroupData(DP4Obj *s, DWORD id, void *buf, DWORD sz,
 {
     if (sz > 0x100000u) return E_INVALIDARG;
     if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     auto it = s->groups.find(id);
     if (it == s->groups.end()) return DPERR_INVALIDGROUP_;
     if (sz == 0) it->second.data.clear();
     else it->second.data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_SetGroupName(DP4Obj *s, DWORD id, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->groups.count(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
+static HRESULT WINAPI dp4_SetGroupName(DP4Obj *s, DWORD id, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->groups.count(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
 static HRESULT WINAPI dp4_SetPlayerData(DP4Obj *s, DWORD id, void *buf, DWORD sz, DWORD)
 {
     if (sz > 0x100000u) return E_INVALIDARG;
     if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     auto it = s->players.find(id);
     if (it == s->players.end()) return DPERR_INVALIDPLAYER_;
     if (sz == 0) it->second.data.clear();
     else it->second.data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_SetPlayerName(DP4Obj *s, DWORD id, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->players.count(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
+static HRESULT WINAPI dp4_SetPlayerName(DP4Obj *s, DWORD id, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->players.count(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
 static HRESULT WINAPI dp4_SetSessionDesc(DP4Obj *s, const void *desc, DWORD) { return dp4_Open(s, desc, 0); }
 static HRESULT WINAPI dp4_AddGroupToGroup(DP4Obj *, DWORD, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_CreateGroupInGroup(DP4Obj *s, DWORD, DWORD *pid, void *n, void *d, DWORD sz, DWORD f) { return dp4_CreateGroup(s, pid, n, d, sz, f); }
@@ -2847,7 +2847,7 @@ static HRESULT WINAPI dp1_Open(void *p, const void *d)
     if (!d || !tt_mem_readable(d, 4)) return E_INVALIDARG;
     DWORD sz = 0; memcpy(&sz, d, 4);
     if (sz < 4 || sz > 4096 || !tt_mem_readable(d, sz)) return E_INVALIDARG;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPERR_UNINITIALIZED_;
     s->session_desc.assign((const BYTE *)d, (const BYTE *)d + sz);
     s->session_open = true;
@@ -3023,7 +3023,7 @@ struct DPNHPortReg {
 struct NATHelpObj {
     const void *const *vtbl;
     std::atomic<LONG>  ref{ 1 };
-    std::mutex         mtx;
+    pthread_mutex_t         mtx = PTHREAD_MUTEX_INITIALIZER;
     bool               initialized = false;
     std::map<DWORD_PTR, DPNHPortReg> regs;
     DWORD_PTR          next_reg = 1;
@@ -3045,14 +3045,14 @@ static ULONG WINAPI dpnh_AddRef(NATHelpObj *s) { return (ULONG)s->ref.fetch_add(
 static ULONG WINAPI dpnh_Release(NATHelpObj *s) { LONG r = s->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) delete s; return (ULONG)r; }
 static HRESULT WINAPI dpnh_Initialize(NATHelpObj *s, DWORD)
 {
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (s->initialized) return DPNHERR_ALREADYINITIALIZED_;
     s->initialized = true;
     return DPNH_OK_;
 }
 static HRESULT WINAPI dpnh_Close(NATHelpObj *s, DWORD)
 {
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNHERR_NOTINITIALIZED_;
     s->initialized = false;
     s->regs.clear();
@@ -3063,7 +3063,7 @@ static HRESULT WINAPI dpnh_GetCaps(NATHelpObj *s, DPNHCAPS_ *pcaps, DWORD)
     if (!pcaps || !tt_mem_writable(pcaps, sizeof(DPNHCAPS_))) return E_POINTER;
     DPNHCAPS_ caps = {};
     memcpy(&caps, pcaps, sizeof(caps));
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNHERR_NOTINITIALIZED_;
     if (caps.dwSize < sizeof(DPNHCAPS_)) return E_INVALIDARG;
     caps.dwFlags = 0;
@@ -3081,7 +3081,7 @@ static HRESULT WINAPI dpnh_RegisterPorts(NATHelpObj *s, const void *sa, DWORD sa
     uint64_t total = 0;
     if (!tt::checked_mul((uint64_t)sa_sz, (uint64_t)num_addr, &total) || total > 65536ull || !tt_mem_readable(sa, (size_t)total))
         return E_INVALIDARG;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNHERR_NOTINITIALIZED_;
     DWORD_PTR h = s->next_reg++;
     DPNHPortReg r = {};
@@ -3098,7 +3098,7 @@ static HRESULT WINAPI dpnh_GetRegisteredAddresses(NATHelpObj *s, DWORD_PTR h, vo
                                                   DWORD *pAddrType, DWORD *pLease, DWORD)
 {
     if (!pOutSz || !tt_mem_writable(pOutSz, 4)) return E_POINTER;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNHERR_NOTINITIALIZED_;
     auto it = s->regs.find(h);
     if (it == s->regs.end()) return E_INVALIDARG;
@@ -3113,7 +3113,7 @@ static HRESULT WINAPI dpnh_GetRegisteredAddresses(NATHelpObj *s, DWORD_PTR h, vo
 }
 static HRESULT WINAPI dpnh_DeregisterPorts(NATHelpObj *s, DWORD_PTR h, DWORD)
 {
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNHERR_NOTINITIALIZED_;
     return s->regs.erase(h) ? DPNH_OK_ : E_INVALIDARG;
 }
@@ -3121,16 +3121,16 @@ static HRESULT WINAPI dpnh_QueryAddress(NATHelpObj *s, const void *src, const vo
 {
     if (!src || !q || !resp || resp_sz < 16 || !tt_mem_readable(src, 16) || !tt_mem_readable(q, 16) || !tt_mem_writable(resp, resp_sz))
         return E_INVALIDARG;
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNHERR_NOTINITIALIZED_;
     memcpy(resp, q, std::min<DWORD>(resp_sz, 16));
     return DPNH_OK_;
 }
-static HRESULT WINAPI dpnh_SetAlertEvent(NATHelpObj *s, HANDLE, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNH_OK_ : DPNHERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpnh_SetAlertIOCP(NATHelpObj *s, HANDLE, DWORD_PTR, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNH_OK_ : DPNHERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpnh_SetAlertEvent(NATHelpObj *s, HANDLE, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPNH_OK_ : DPNHERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpnh_SetAlertIOCP(NATHelpObj *s, HANDLE, DWORD_PTR, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPNH_OK_ : DPNHERR_NOTINITIALIZED_; }
 static HRESULT WINAPI dpnh_ExtendLease(NATHelpObj *s, DWORD_PTR h, DWORD lease_ms, DWORD)
 {
-    std::lock_guard<std::mutex> l(s->mtx);
+    tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPNHERR_NOTINITIALIZED_;
     auto it = s->regs.find(h);
     if (it == s->regs.end()) return E_INVALIDARG;
@@ -3164,7 +3164,7 @@ struct DPVObj {
     const void *const *vtbl;
     std::atomic<LONG>  ref{ 1 };
     DPVKind            kind = DPVKind::Client;
-    std::mutex         mtx;
+    pthread_mutex_t         mtx = PTHREAD_MUTEX_INITIALIZER;
     bool               initialized = false;
 };
 
@@ -3184,15 +3184,15 @@ static HRESULT WINAPI dpv_QI(DPVObj *self, const GUID *riid, void **ppv)
 }
 static ULONG WINAPI dpv_AddRef(DPVObj *s) { return (ULONG)s->ref.fetch_add(1, std::memory_order_relaxed) + 1; }
 static ULONG WINAPI dpv_Release(DPVObj *s) { LONG r = s->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) delete s; return (ULONG)r; }
-static HRESULT WINAPI dpv_Initialize(DPVObj *s, void *, void *, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); s->initialized = true; return DV_OK_; }
-static HRESULT WINAPI dpv_Connect(DPVObj *s, void *, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpv_Disconnect(DPVObj *s, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpv_StartSession(DPVObj *s, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpv_StopSession(DPVObj *s, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpv_GetSessionDesc(DPVObj *s, void *) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpv_SetSessionDesc(DPVObj *s, void *) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpv_GetClientCfg(DPVObj *s, void *) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpv_SetClientCfg(DPVObj *s, void *) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpv_Initialize(DPVObj *s, void *, void *, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); s->initialized = true; return DV_OK_; }
+static HRESULT WINAPI dpv_Connect(DPVObj *s, void *, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpv_Disconnect(DPVObj *s, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpv_StartSession(DPVObj *s, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpv_StopSession(DPVObj *s, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpv_GetSessionDesc(DPVObj *s, void *) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpv_SetSessionDesc(DPVObj *s, void *) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpv_GetClientCfg(DPVObj *s, void *) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
+static HRESULT WINAPI dpv_SetClientCfg(DPVObj *s, void *) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
 static HRESULT WINAPI dpv_GetCaps(DPVObj *, DVCAPS_ *pcaps)
 {
     if (!pcaps || !tt_mem_writable(pcaps, sizeof(DVCAPS_))) return E_POINTER;

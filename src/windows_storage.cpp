@@ -495,7 +495,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
 
     std::atomic<ULONG> ref{1};
     uint32_t id;
-    std::mutex lock;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     IAsyncOpCompletedHandler_ *handler = nullptr;
     tt::IInspectable *result;
     AsyncInfoTearOff info_iface;
@@ -554,11 +554,16 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
         if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
+        if (h) h->AddRef();
+        bool already = false;
         {
-            std::lock_guard<std::mutex> lk(lock);
-            if (handler) return (HRESULT)0x80000018u; /* E_ILLEGAL_DELEGATE_ASSIGNMENT */
-            handler = h;
-            if (handler) handler->AddRef();
+            tt::ScopedLock lk(lock);
+            if (handler) already = true;
+            else handler = h;
+        }
+        if (already) {
+            if (h) h->Release();
+            return (HRESULT)0x80000018u; /* E_ILLEGAL_DELEGATE_ASSIGNMENT */
         }
         if (h) {
             AddRef();
@@ -572,9 +577,13 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     HRESULT WINAPI get_Completed(IAsyncOpCompletedHandler_ **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
-        std::lock_guard<std::mutex> lk(lock);
-        *h = handler;
-        if (handler) handler->AddRef();
+        IAsyncOpCompletedHandler_ *cur = nullptr;
+        {
+            tt::ScopedLock lk(lock);
+            cur = handler;
+        }
+        if (cur) cur->AddRef();
+        *h = cur;
         return S_OK;
     }
     HRESULT WINAPI GetResults(tt::IInspectable **out) override

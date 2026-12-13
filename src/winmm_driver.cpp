@@ -41,7 +41,7 @@ struct Driver {
     LPARAM close_lp1 = 0, close_lp2 = 0;
 };
 
-std::mutex lock;              /* the list and the fields above; never held while a driver runs */
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;              /* the list and the fields above; never held while a driver runs */
 std::recursive_mutex seq;     /* open and close sequences (recursive: a DriverProc may open or close drivers) */
 std::vector<Driver *> drivers;   /* includes instances being opened or closed: they hold the module */
 ULONG_PTR next_handle = 0x1000;
@@ -54,7 +54,7 @@ bool module_in_use(HMODULE m, const Driver *except)
 }
 void unlist(Driver *d)
 {
-    std::lock_guard<std::mutex> l(lock);
+    tt::ScopedLock l(lock);
     drivers.erase(std::find(drivers.begin(), drivers.end(), d));
 }
 
@@ -81,7 +81,7 @@ void teardown(Driver *d)
     std::lock_guard<std::recursive_mutex> s(seq);
     d->proc(d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
     bool last;
-    { std::lock_guard<std::mutex> l(lock); last = !module_in_use(d->mod, d); }
+    { tt::ScopedLock l(lock); last = !module_in_use(d->mod, d); }
     if (last) { d->proc(d->id, d->h, DRV_DISABLE, 0, 0); d->proc(d->id, d->h, DRV_FREE, 0, 0); }
     unlist(d);
     K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(d->mod);
@@ -108,7 +108,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     std::lock_guard<std::recursive_mutex> s(seq);
     bool first;
     {
-        std::lock_guard<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         first = !module_in_use(m, nullptr);
         d->h = (HANDLE)(next_handle += 4);
         drivers.push_back(d);
@@ -116,7 +116,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     bool ok = !first || (proc(0, d->h, DRV_LOAD, 0, 0) && (proc(0, d->h, DRV_ENABLE, 0, 0), true));
     DWORD_PTR id = ok ? (DWORD_PTR)proc(0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
     if (id) {
-        std::lock_guard<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         d->id = id; d->ready = true;
         return d->h;
     }
@@ -152,10 +152,10 @@ static WINAPI HANDLE tt_OpenDriverA(const char *name, const char *section, LPARA
 static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARAM lp2)
 {
     Driver *d;
-    { std::lock_guard<std::mutex> l(lock); d = find(h); if (!d) return 0; d->inflight++; }
+    { tt::ScopedLock l(lock); d = find(h); if (!d) return 0; d->inflight++; }
     LRESULT r = d->proc(d->id, h, msg, lp1, lp2);
     bool finish;
-    { std::lock_guard<std::mutex> l(lock); finish = !--d->inflight && d->closing; }
+    { tt::ScopedLock l(lock); finish = !--d->inflight && d->closing; }
     if (finish) teardown(d);
     return r;
 }
@@ -164,7 +164,7 @@ static WINAPI LRESULT tt_CloseDriver(HANDLE h, LPARAM lp1, LPARAM lp2)
     Driver *d;
     bool now;
     {
-        std::lock_guard<std::mutex> l(lock);
+        tt::ScopedLock l(lock);
         d = find(h);
         if (!d) return FALSE;
         d->closing = true; d->close_lp1 = lp1; d->close_lp2 = lp2;
@@ -175,13 +175,13 @@ static WINAPI LRESULT tt_CloseDriver(HANDLE h, LPARAM lp1, LPARAM lp2)
 }
 static WINAPI HMODULE tt_GetDriverModuleHandle(HANDLE h)
 {
-    std::lock_guard<std::mutex> l(lock);
+    tt::ScopedLock l(lock);
     Driver *d = find(h);
     return d ? d->mod : nullptr;
 }
 static WINAPI DWORD tt_GetDriverFlags(HANDLE h)
 {
-    std::lock_guard<std::mutex> l(lock);
+    tt::ScopedLock l(lock);
     return find(h) ? GDF_EXIST : 0;
 }
 /* what a driver answers for messages it does not handle */

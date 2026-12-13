@@ -210,18 +210,18 @@ struct Inf {
         return i - 1 < ln->fields.size() ? &ln->fields[i - 1] : nullptr;
     }
 };
-std::mutex infs_lock;
+pthread_mutex_t infs_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<Inf *> infs;   /* open handles (only the head of each appended list) */
 Inf *inf_of(void *h)
 {
-    std::lock_guard<std::mutex> l(infs_lock);
+    tt::ScopedLock l(infs_lock);
     return infs.count((Inf *)h) ? (Inf *)h : nullptr;
 }
 /* a context names the head and the file of its line; either must be one of ours */
 Inf *ctx_file(const INFCONTEXT *c)
 {
     if (!c) return nullptr;
-    std::lock_guard<std::mutex> l(infs_lock);
+    tt::ScopedLock l(infs_lock);
     if (!infs.count((Inf *)c->Inf)) return nullptr;
     for (Inf *f = (Inf *)c->Inf; f; f = f->next) if (f == c->CurrentInf) return f;
     return nullptr;
@@ -548,7 +548,7 @@ ustr csidl_dir(int csidl)
     return wz(b);
 }
 /* the path a directory id stands for; false when the id is unknown (user ids not set) */
-std::mutex g_user_dirids_lock;
+pthread_mutex_t g_user_dirids_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<int, ustr> g_user_dirids;
 
 bool dirid_path(const Inf *f, int id, ustr &out)
@@ -556,7 +556,7 @@ bool dirid_path(const Inf *f, int id, ustr &out)
     if (id == DIRID_ABSOLUTE || id == DIRID_ABSOLUTE_16BIT || id == DIRID_NULL) { out.clear(); return true; }
     if (id == DIRID_SRCPATH) { out = f ? dir_of(f->path) : ustr(); return true; }
     if (id >= DIRID_USER) {
-        std::lock_guard<std::mutex> l(g_user_dirids_lock);
+        tt::ScopedLock l(g_user_dirids_lock);
         for (const Inf *g = f; g; g = g->next) {
             auto it = g->dirids.find(id);
             if (it != g->dirids.end()) { out = it->second; return true; }
@@ -675,7 +675,7 @@ void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search
     }
     if (!f) { set_error(err); return (void *)-1; }
     {
-        std::lock_guard<std::mutex> l(infs_lock);
+        tt::ScopedLock l(infs_lock);
         infs.insert(f);
     }
     set_error(0);
@@ -697,7 +697,7 @@ WINAPI void tt_SetupCloseInfFile(void *h)
 {
     Inf *f;
     {
-        std::lock_guard<std::mutex> l(infs_lock);
+        tt::ScopedLock l(infs_lock);
         if (!infs.erase((Inf *)h)) return;
         f = (Inf *)h;
     }
@@ -725,7 +725,7 @@ BOOL append_inf(void *parent, const ustr *name, UINT *err_line)
         DWORD err = 0;
         Inf *c = parse_inf(full_path(n), INF_STYLE_WIN4 | INF_STYLE_OLDNT, err_line, err);
         if (!c) { set_error(err); return FALSE; }
-        std::lock_guard<std::mutex> l(infs_lock);
+        tt::ScopedLock l(infs_lock);
         Inf *t = p;
         while (t->next) t = t->next;
         t->next = c;
@@ -1071,13 +1071,13 @@ BOOL set_dirid(void *h, DWORD id, const ustr *dir)
     Inf *f = inf_of(h);
     if (!f) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (!id) {
-        std::lock_guard<std::mutex> l(g_user_dirids_lock);
+        tt::ScopedLock l(g_user_dirids_lock);
         f->dirids.clear();
         g_user_dirids.clear();
         return TRUE;
     }
     if (id < DIRID_USER) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(g_user_dirids_lock);
+    tt::ScopedLock l(g_user_dirids_lock);
     if (!dir) {
         f->dirids.erase((int)id);
         g_user_dirids.erase((int)id);
@@ -1332,11 +1332,11 @@ struct Queue {
         return m;
     }
 };
-std::mutex queues_lock;
+pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<Queue *> queues;
 Queue *queue_of(void *h)
 {
-    std::lock_guard<std::mutex> l(queues_lock);
+    tt::ScopedLock l(queues_lock);
     return queues.count((Queue *)h) ? (Queue *)h : nullptr;
 }
 
@@ -1344,7 +1344,7 @@ WINAPI void *tt_SetupOpenFileQueue(void)
 {
     Queue *q = new (std::nothrow) Queue;
     if (!q) { set_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    std::lock_guard<std::mutex> l(queues_lock);
+    tt::ScopedLock l(queues_lock);
     queues.insert(q);
     return q;
 }
@@ -1352,7 +1352,7 @@ WINAPI BOOL tt_SetupCloseFileQueue(void *h)
 {
     Queue *q;
     {
-        std::lock_guard<std::mutex> l(queues_lock);
+        tt::ScopedLock l(queues_lock);
         if (!queues.erase((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         q = (Queue *)h;
     }
@@ -2814,7 +2814,7 @@ struct DiskSpaceList {
     std::map<ustr, DriveSpace> drives; /* canonical uppercase drive root ("C:" or "\\server\share") */
 };
 
-std::mutex dsl_lock;
+pthread_mutex_t dsl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<DiskSpaceList *> dsl_set;
 
 DiskSpaceList *dsl_of_locked(void *h)
@@ -2867,7 +2867,7 @@ WINAPI void *tt_SetupCreateDiskSpaceListW(void *reserved1, DWORD reserved2, UINT
     if (!dsl) { set_error(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
     dsl->flags = flags;
     {
-        std::lock_guard<std::mutex> l(dsl_lock);
+        tt::ScopedLock l(dsl_lock);
         dsl_set.insert(dsl);
     }
     set_error(0);
@@ -2883,7 +2883,7 @@ WINAPI BOOL tt_SetupDestroyDiskSpaceList(void *h)
 {
     DiskSpaceList *dsl = nullptr;
     {
-        std::lock_guard<std::mutex> l(dsl_lock);
+        tt::ScopedLock l(dsl_lock);
         if (!dsl_set.erase((DiskSpaceList *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         dsl = (DiskSpaceList *)h;
     }
@@ -2898,7 +2898,7 @@ WINAPI void *tt_SetupDuplicateDiskSpaceListW(void *h, void *reserved1, DWORD res
     if (reserved1 || reserved2 || flags) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     DiskSpaceList *copy = new (std::nothrow) DiskSpaceList;
     if (!copy) { set_error(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
-    std::lock_guard<std::mutex> l(dsl_lock);
+    tt::ScopedLock l(dsl_lock);
     DiskSpaceList *orig = dsl_of_locked(h);
     if (!orig) { delete copy; set_error(ERR_INVALID_HANDLE); return nullptr; }
     copy->flags = orig->flags;
@@ -2942,14 +2942,14 @@ BOOL dsl_add_file(void *h, const ustr &target_in, int64_t file_size, UINT op, vo
     int64_t on_disk = -1;
     UINT flags = 0;
     {
-        std::lock_guard<std::mutex> l(dsl_lock);
+        tt::ScopedLock l(dsl_lock);
         DiskSpaceList *dsl = dsl_of_locked(h);
         if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         flags = dsl->flags;
     }
     if (!(flags & SPDSL_IGNORE_DISK)) on_disk = existing_file_size(fp);
 
-    std::lock_guard<std::mutex> l(dsl_lock);
+    tt::ScopedLock l(dsl_lock);
     DiskSpaceList *dsl = dsl_of_locked(h);
     if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     DriveSpace &ds = dsl->drives[drv];
@@ -2999,7 +2999,7 @@ BOOL dsl_remove_file(void *h, const ustr &target_in, UINT op, void *reserved1, U
     if (drv.empty()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
     ustr key = fold(fp);
 
-    std::lock_guard<std::mutex> l(dsl_lock);
+    tt::ScopedLock l(dsl_lock);
     DiskSpaceList *dsl = dsl_of_locked(h);
     if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     auto dit = dsl->drives.find(drv);
@@ -3045,7 +3045,7 @@ BOOL dsl_section_op(void *dsl_h, void *hinf, void *hlist, const ustr &section, U
     if (r1 || r2 || section.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (op != FILEOP_COPY && op != FILEOP_DELETE) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     {
-        std::lock_guard<std::mutex> l(dsl_lock);
+        tt::ScopedLock l(dsl_lock);
         if (!dsl_of_locked(dsl_h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     }
     Inf *h = inf_of(hinf);
@@ -3105,7 +3105,7 @@ BOOL dsl_install_section_op(void *dsl_h, void *hinf, void *hlayout, const ustr &
 {
     if (r1 || r2 || section.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     {
-        std::lock_guard<std::mutex> l(dsl_lock);
+        tt::ScopedLock l(dsl_lock);
         if (!dsl_of_locked(dsl_h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     }
     Inf *h = inf_of(hinf);
@@ -3167,7 +3167,7 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size,
     if (!probe_wbuf_out(buf, size, req)) return FALSE;
     std::vector<ustr> drives;
     {
-        std::lock_guard<std::mutex> l(dsl_lock);
+        tt::ScopedLock l(dsl_lock);
         DiskSpaceList *dsl = dsl_of_locked(h);
         if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         drives.reserve(dsl->drives.size());
@@ -3208,7 +3208,7 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListA(void *h, char *buf, DWORD size, 
     if (!probe_abuf_out(buf, size, req)) return FALSE;
     std::vector<std::string> drives;
     {
-        std::lock_guard<std::mutex> l(dsl_lock);
+        tt::ScopedLock l(dsl_lock);
         DiskSpaceList *dsl = dsl_of_locked(h);
         if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         drives.reserve(dsl->drives.size());
@@ -3260,7 +3260,7 @@ static ustr dsl_exact_drive_spec(const ustr &spec)
 
 BOOL dsl_query_space(void *h, const ustr *drive_spec, int64_t *space_req, void *r1, UINT r2)
 {
-    std::lock_guard<std::mutex> l(dsl_lock);
+    tt::ScopedLock l(dsl_lock);
     DiskSpaceList *dsl = dsl_of_locked(h);
     if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (r1 || r2 || !drive_spec) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
@@ -3304,7 +3304,7 @@ BOOL dsl_adjust(void *h, const ustr &drive_root, int64_t amount, void *r1, UINT 
     if (r1 || r2) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     ustr drv = canonical_drive_root(drive_root);
     if (drv.empty()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
-    std::lock_guard<std::mutex> l(dsl_lock);
+    tt::ScopedLock l(dsl_lock);
     DiskSpaceList *dsl = dsl_of_locked(h);
     if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if ((dsl->flags & SPDSL_DISALLOW_NEGATIVE_ADJUST) && amount < 0) {
@@ -3346,7 +3346,7 @@ enum : DWORD {
     SRCLIST_NOSTRIPPLATFORM = 0x00000400,
 };
 
-std::mutex srclist_lock;
+pthread_mutex_t srclist_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ustr> g_user_sources;
 std::vector<ustr> g_sys_sources;
 std::vector<ustr> g_temp_sources;
@@ -3384,7 +3384,7 @@ BOOL add_to_srclist_impl(DWORD flags, const ustr &src)
 {
     if (src.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     bool append = (flags & SRCLIST_APPEND) != 0;
-    std::lock_guard<std::mutex> l(srclist_lock);
+    tt::ScopedLock l(srclist_lock);
     bool any = false;
     if (flags & SRCLIST_TEMPORARY) { srclist_add_vec(g_temp_sources, src, append); g_has_temp_sources = true; any = true; }
     if (flags & (SRCLIST_SYSTEM | SRCLIST_SYSIFADMIN)) { srclist_add_vec(g_sys_sources, src, append); any = true; }
@@ -3411,7 +3411,7 @@ BOOL remove_from_srclist_impl(DWORD flags, const ustr &src)
 {
     if (src.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     bool subdirs = (flags & SRCLIST_SUBDIRS) != 0;
-    std::lock_guard<std::mutex> l(srclist_lock);
+    tt::ScopedLock l(srclist_lock);
     bool any = false;
     if (flags & SRCLIST_TEMPORARY) { srclist_remove_vec(g_temp_sources, src, subdirs); any = true; }
     if (flags & (SRCLIST_SYSTEM | SRCLIST_SYSIFADMIN)) { srclist_remove_vec(g_sys_sources, src, subdirs); any = true; }
@@ -3444,7 +3444,7 @@ BOOL set_srclist_impl(DWORD flags, const std::vector<ustr> &items)
     for (const ustr &s : items) {
         if (!s.empty()) srclist_add_vec(dedup, s, true);
     }
-    std::lock_guard<std::mutex> l(srclist_lock);
+    tt::ScopedLock l(srclist_lock);
     if (flags & SRCLIST_TEMPORARY) { g_temp_sources = std::move(dedup); g_has_temp_sources = true; }
     else if (flags & (SRCLIST_SYSTEM | SRCLIST_SYSIFADMIN)) { g_sys_sources = std::move(dedup); }
     else { g_user_sources = std::move(dedup); }
@@ -3495,7 +3495,7 @@ WINAPI BOOL tt_SetupSetSourceListA(DWORD flags, const char **list, UINT count)
 std::vector<ustr> collect_srclist(DWORD flags)
 {
     std::vector<ustr> out;
-    std::lock_guard<std::mutex> l(srclist_lock);
+    tt::ScopedLock l(srclist_lock);
     auto merge = [&](const std::vector<ustr> &v) {
         for (const ustr &s : v) srclist_add_vec(out, s, true);
     };
@@ -3549,7 +3549,7 @@ WINAPI BOOL tt_SetupQuerySourceListW(DWORD flags, const WCHAR ***list_out, UINT 
         rec.items.push_back(p);
     }
     {
-        std::lock_guard<std::mutex> l(srclist_lock);
+        tt::ScopedLock l(srclist_lock);
         g_srclist_allocs[arr] = std::move(rec);
     }
     *list_out = arr;
@@ -3597,7 +3597,7 @@ WINAPI BOOL tt_SetupQuerySourceListA(DWORD flags, const char ***list_out, UINT *
         rec.items.push_back(p);
     }
     {
-        std::lock_guard<std::mutex> l(srclist_lock);
+        tt::ScopedLock l(srclist_lock);
         g_srclist_allocs[arr] = std::move(rec);
     }
     *list_out = arr;
@@ -3616,7 +3616,7 @@ BOOL free_srclist_impl(void **list_ptr_slot)
     if (!arr) { set_error(0); return TRUE; }
     SrcListAlloc rec;
     {
-        std::lock_guard<std::mutex> l(srclist_lock);
+        tt::ScopedLock l(srclist_lock);
         auto it = g_srclist_allocs.find(arr);
         if (it == g_srclist_allocs.end()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         rec = std::move(it->second);
@@ -3647,7 +3647,7 @@ WINAPI BOOL tt_SetupFreeSourceListA(const char ***list, UINT count)
 
 WINAPI BOOL tt_SetupCancelTemporarySourceList(void)
 {
-    std::lock_guard<std::mutex> l(srclist_lock);
+    tt::ScopedLock l(srclist_lock);
     g_temp_sources.clear();
     g_has_temp_sources = false;
     set_error(0);
@@ -3667,12 +3667,12 @@ enum : UINT {
     SetupFileLogMax = 5,
 };
 
-std::mutex setup_log_lock;
+pthread_mutex_t setup_log_lock = PTHREAD_MUTEX_INITIALIZER;
 int g_setup_log_refs = 0;
 
 WINAPI BOOL tt_SetupOpenLog(BOOL erase)
 {
-    std::lock_guard<std::mutex> l(setup_log_lock);
+    tt::ScopedLock l(setup_log_lock);
     ustr logp = windows_dir() + u"\\setupapi.log";
     if (!in_drive_c(logp)) { set_error(ERR_ACCESS_DENIED); return FALSE; }
     make_dirs(windows_dir());
@@ -3692,7 +3692,7 @@ WINAPI BOOL tt_SetupOpenLog(BOOL erase)
 BOOL setup_log_error_impl(const ustr *msg, DWORD severity)
 {
     if (severity >= LogSevMaximum) return FALSE;   /* Windows preserves LastError */
-    std::lock_guard<std::mutex> l(setup_log_lock);
+    tt::ScopedLock l(setup_log_lock);
     if (g_setup_log_refs <= 0) { set_error(1006 /* ERROR_FILE_INVALID */); return FALSE; }
     if (!msg) return TRUE;
     ustr logp = windows_dir() + u"\\setupapi.log";
@@ -3730,7 +3730,7 @@ WINAPI BOOL tt_SetupLogErrorA(const char *msg, DWORD severity)
 
 WINAPI void tt_SetupCloseLog(void)
 {
-    std::lock_guard<std::mutex> l(setup_log_lock);
+    tt::ScopedLock l(setup_log_lock);
     if (g_setup_log_refs > 0) g_setup_log_refs--;
 }
 
@@ -3752,7 +3752,7 @@ struct FileLog {
     std::map<ustr, std::pair<ustr, std::map<ustr, FileLogEntry>>> sections;
 };
 
-std::mutex fl_lock;
+pthread_mutex_t fl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<FileLog *> fl_set;
 
 FileLog *fl_of_locked(void *h)
@@ -3904,7 +3904,7 @@ void *init_file_log_impl(const ustr *name, DWORD flags)
         fl_load_from_disk(fl);
     }
     {
-        std::lock_guard<std::mutex> l(fl_lock);
+        tt::ScopedLock l(fl_lock);
         fl_set.insert(fl);
     }
     set_error(0);
@@ -3931,7 +3931,7 @@ WINAPI BOOL tt_SetupTerminateFileLog(void *h)
 {
     FileLog *fl = nullptr;
     {
-        std::lock_guard<std::mutex> l(fl_lock);
+        tt::ScopedLock l(fl_lock);
         if (!fl_set.erase((FileLog *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         fl = (FileLog *)h;
     }
@@ -3947,7 +3947,7 @@ BOOL log_file_impl(void *h, const ustr &sec_in, const ustr &src, const ustr &dst
 {
     if (flags & ~SPFILELOG_OEMFILE) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (src.empty() || dst.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(fl_lock);
+    tt::ScopedLock l(fl_lock);
     FileLog *fl = fl_of_locked(h);
     if (!fl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (fl->query_only) { set_error(ERR_ACCESS_DENIED); return FALSE; }
@@ -3997,7 +3997,7 @@ WINAPI BOOL tt_SetupLogFileA(void *h, const char *sec, const char *src, const ch
 BOOL remove_file_log_entry_impl(void *h, const ustr *sec_in, const ustr *dst_in)
 {
     if (!sec_in && !dst_in) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(fl_lock);
+    tt::ScopedLock l(fl_lock);
     FileLog *fl = fl_of_locked(h);
     if (!fl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (fl->query_only) { set_error(ERR_ACCESS_DENIED); return FALSE; }
@@ -4036,7 +4036,7 @@ WINAPI BOOL tt_SetupRemoveFileLogEntryA(void *h, const char *sec, const char *ds
 BOOL query_file_log_impl(void *h, const ustr &sec_in, const ustr &dst, UINT info, ustr &val_out)
 {
     if (dst.empty() || info >= SetupFileLogMax) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(fl_lock);
+    tt::ScopedLock l(fl_lock);
     FileLog *fl = fl_of_locked(h);
     if (!fl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     ustr sec = sec_in.empty() ? u"Files.WinNt" : sec_in;
@@ -4952,7 +4952,7 @@ WINAPI BOOL tt_SetupSetNonInteractiveMode(BOOL flag)
 WINAPI BOOL tt_SetupGetFileQueueFlags(void *h, DWORD *flags_out)
 {
     if (!flags_out || !tt_mem_writable(flags_out, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(queues_lock);
+    tt::ScopedLock l(queues_lock);
     if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     *flags_out = ((Queue *)h)->flags.load(std::memory_order_acquire);
     set_error(0);
@@ -4962,7 +4962,7 @@ WINAPI BOOL tt_SetupGetFileQueueFlags(void *h, DWORD *flags_out)
 WINAPI BOOL tt_SetupSetFileQueueFlags(void *h, DWORD mask, DWORD flags)
 {
     if (mask & ~SPQ_FLAG_VALID) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(queues_lock);
+    tt::ScopedLock l(queues_lock);
     if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     Queue *q = (Queue *)h;
     DWORD cur = q->flags.load(std::memory_order_relaxed);
@@ -5293,7 +5293,7 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
     struct SnapOp { ustr src, dst; };
     std::vector<SnapOp> snap;
     {
-        std::lock_guard<std::mutex> l(queues_lock);
+        tt::ScopedLock l(queues_lock);
         if (!queues.count((Queue *)handle)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         Queue *q = (Queue *)handle;
         snap.reserve(q->copies.size());
@@ -5324,7 +5324,7 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
         if ((flags & SPQ_SCAN_PRUNE_COPY_QUEUE) && there) prune[i] = true;
     }
     if (flags & SPQ_SCAN_PRUNE_COPY_QUEUE) {
-        std::lock_guard<std::mutex> l(queues_lock);
+        tt::ScopedLock l(queues_lock);
         if (queues.count((Queue *)handle)) {
             Queue *q = (Queue *)handle;
             if (q->copies.size() == prune.size()) {
@@ -5377,7 +5377,7 @@ WINAPI BOOL tt_SetupSetFileQueueAlternatePlatformW(void *handle, SP_ALTPLATFORM_
         }
         has_plat = true;
     }
-    std::lock_guard<std::mutex> l(queues_lock);
+    tt::ScopedLock l(queues_lock);
     if (!queues.count((Queue *)handle)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     Queue *q = (Queue *)handle;
     q->has_alt_platform = has_plat;
@@ -5422,14 +5422,14 @@ WINAPI void tt_pSetupSetGlobalFlags(DWORD flags) { g_setup_global_flags.store(fl
 
 WINAPI DWORD tt_pSetupGetQueueFlags(void *h)
 {
-    std::lock_guard<std::mutex> l(queues_lock);
+    tt::ScopedLock l(queues_lock);
     if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return 0; }
     return ((Queue *)h)->flags.load(std::memory_order_acquire);
 }
 
 WINAPI BOOL tt_pSetupSetQueueFlags(void *h, DWORD flags)
 {
-    std::lock_guard<std::mutex> l(queues_lock);
+    tt::ScopedLock l(queues_lock);
     if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     ((Queue *)h)->flags.store(flags, std::memory_order_release);
     return TRUE;
@@ -5462,7 +5462,7 @@ struct SetupStringTable {
     uint32_t  max_extra_size;
     DWORD     lcid;
 };
-std::mutex g_st_lock;
+pthread_mutex_t g_st_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<SetupStringTable *> g_st_tables;
 
 uint32_t st_align16(uint32_t n) { return (n + 15u) & ~15u; }
@@ -5527,7 +5527,7 @@ WINAPI void *tt_StringTableInitializeEx(DWORD max_extra, DWORD reserved)
     t->lcid = k32<DWORD (WINAPI *)(void)>("GetThreadLocale")();
     memset(t->data, 0xff, ST_HEADER_BYTES);
     memset(t->data + ST_HEADER_BYTES, 0, init_alloc - ST_HEADER_BYTES);
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     g_st_tables.insert(t);
     return t;
 }
@@ -5539,7 +5539,7 @@ WINAPI void tt_StringTableDestroy(void *h)
     SetupStringTable *t = (SetupStringTable *)h;
     if (!t) return;
     {
-        std::lock_guard<std::mutex> l(g_st_lock);
+        tt::ScopedLock l(g_st_lock);
         if (!g_st_tables.erase(t)) return;
     }
     tt_MyFree(t->data);
@@ -5550,7 +5550,7 @@ WINAPI void *tt_StringTableDuplicate(void *h)
 {
     SetupStringTable *src = (SetupStringTable *)h;
     if (!src) return nullptr;
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     if (!g_st_tables.count(src)) return nullptr;
     SetupStringTable *dst = (SetupStringTable *)tt_MyMalloc((DWORD)sizeof(*dst));
     if (!dst) return nullptr;
@@ -5597,7 +5597,7 @@ WINAPI DWORD tt_StringTableLookUpStringEx(void *h, const WCHAR *str, DWORD flags
     size_t slen = 0;
     if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen) || slen >= MAX_SETUP_STR) return (DWORD)-1;
     if (extra && extra_size && !tt_mem_writable(extra, extra_size)) return (DWORD)-1;
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) return (DWORD)-1;
     return st_lookup_locked(t, str, flags, extra, extra_size);
@@ -5614,7 +5614,7 @@ WINAPI DWORD tt_StringTableAddStringEx(void *h, const WCHAR *str, DWORD flags, c
     size_t slen = 0;
     if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen) || slen >= MAX_SETUP_STR) return (DWORD)-1;
     if (extra && extra_size && !tt_mem_readable(extra, extra_size)) return (DWORD)-1;
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) return (DWORD)-1;
     if (extra && extra_size > t->max_extra_size) return (DWORD)-1;
@@ -5705,7 +5705,7 @@ WINAPI DWORD tt_StringTableAddString(void *h, const WCHAR *str, DWORD flags)
 WINAPI BOOL tt_StringTableGetExtraData(void *h, DWORD id, void *extra, DWORD extra_size)
 {
     if (!h || (extra_size && (!extra || !tt_mem_writable(extra, extra_size)))) return FALSE;
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) return FALSE;
     size_t wlen = 0;
@@ -5721,7 +5721,7 @@ WINAPI BOOL tt_StringTableGetExtraData(void *h, DWORD id, void *extra, DWORD ext
 WINAPI BOOL tt_StringTableSetExtraData(void *h, DWORD id, const void *extra, DWORD extra_size)
 {
     if (!h || (extra_size && (!extra || !tt_mem_readable(extra, extra_size)))) return FALSE;
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) return FALSE;
     size_t wlen = 0;
@@ -5737,7 +5737,7 @@ WINAPI WCHAR *tt_StringTableStringFromId(void *h, DWORD id)
 {
     static WCHAR empty_str[1] = { 0 };
     if (!h) return nullptr;
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) return nullptr;
     if (!st_valid_id(t, id)) return empty_str;
@@ -5749,7 +5749,7 @@ WINAPI BOOL tt_StringTableStringFromIdEx(void *h, DWORD id, WCHAR *buf, DWORD *b
     if (!buflen || !tt_mem_writable(buflen, sizeof(DWORD))) return FALSE;
     DWORD cap = *buflen;
     if (!h) { *buflen = 0; return FALSE; }
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) { *buflen = 0; return FALSE; }
     size_t wlen = 0;
@@ -5765,7 +5765,7 @@ WINAPI BOOL tt_StringTableStringFromIdEx(void *h, DWORD id, WCHAR *buf, DWORD *b
 WINAPI void tt_StringTableTrim(void *h)
 {
     if (!h) return;
-    std::lock_guard<std::mutex> l(g_st_lock);
+    tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) return;
     uint32_t target = st_align16(t->nextoffset);
@@ -6751,14 +6751,14 @@ WINAPI BOOL tt_SetupSetDirectoryIdExA(void *hinf, DWORD id, const char *dir, DWO
     return set_dirid(hinf, id, dir ? &d : nullptr);
 }
 
-static std::mutex g_plat_override_lock;
+static pthread_mutex_t g_plat_override_lock = PTHREAD_MUTEX_INITIALIZER;
 static ustr g_plat_override;
 
 WINAPI BOOL tt_SetupSetPlatformPathOverrideW(const WCHAR *override_path)
 {
     ustr s;
     if (override_path && !probe_wstr_in(override_path, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(g_plat_override_lock);
+    tt::ScopedLock l(g_plat_override_lock);
     g_plat_override = override_path ? s : ustr();
     set_error(0);
     return TRUE;
@@ -6768,7 +6768,7 @@ WINAPI BOOL tt_SetupSetPlatformPathOverrideA(const char *override_path)
 {
     ustr s;
     if (override_path && !probe_astr_in(override_path, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(g_plat_override_lock);
+    tt::ScopedLock l(g_plat_override_lock);
     g_plat_override = override_path ? s : ustr();
     set_error(0);
     return TRUE;
@@ -6832,7 +6832,7 @@ WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
     struct SnapEntry { uint32_t id; ustr str; std::vector<BYTE> extra; };
     std::vector<SnapEntry> snap;
     {
-        std::lock_guard<std::mutex> l(g_st_lock);
+        tt::ScopedLock l(g_st_lock);
         if (!g_st_tables.count(t) || !t->data) { set_error(ERR_INVALID_HANDLE); return FALSE; }
         uint32_t off = ST_HEADER_BYTES;
         while (off < t->nextoffset) {
@@ -7617,7 +7617,7 @@ WINAPI DWORD tt_UpdSpSetDynamicStringA(void *hinf, const char *key, const char *
     ustr k, v;
     if (!key || !probe_astr_in(key, k) || k.empty()) { set_error(ERR_INVALID_PARAMETER); return 0; }
     if (val && !probe_astr_in(val, v)) return 0;
-    std::lock_guard<std::mutex> l(infs_lock);
+    tt::ScopedLock l(infs_lock);
     if (!infs.count(f)) { set_error(ERR_INVALID_HANDLE); return 0; }
     if (f->strings < 0) f->strings = f->add_section(u"Strings");
     Section &sec = f->sections[f->strings];

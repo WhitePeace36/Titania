@@ -351,7 +351,7 @@ static bool copy_opt_guest_pw(const WCHAR *pw, std::vector<WCHAR> &out)
 }
 
 struct SignCtxTracker {
-    std::mutex mu;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *, BYTE *> live;
 };
 static SignCtxTracker &sign_ctx_tracker() { static SignCtxTracker s; return s; }
@@ -1146,7 +1146,7 @@ static WINAPI BOOL tt_CryptUIWizFreeDigitalSignContext(CRYPTUI_WIZ_DIGITAL_SIGN_
     BYTE *orig_blob = nullptr;
     {
         auto &tr = sign_ctx_tracker();
-        std::lock_guard<std::mutex> lk(tr.mu);
+        tt::ScopedLock lk(tr.mu);
         auto it = tr.live.find(pSignContext);
         if (it == tr.live.end()) {
             tt_set_last_error(E_INVALIDARG_U32_);
@@ -1311,7 +1311,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                         ctx->pbBlob = sig;
                         {
                             auto &tr = sign_ctx_tracker();
-                            std::lock_guard<std::mutex> lk(tr.mu);
+                            tt::ScopedLock lk(tr.mu);
                             tr.live[ctx] = sig;
                         }
                         *ppSignContext = ctx;

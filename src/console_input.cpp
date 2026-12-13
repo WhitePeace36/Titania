@@ -47,7 +47,7 @@ enum : WORD { KEY_EVENT = 1, MOUSE_EVENT = 2, WINDOW_BUFFER_SIZE_EVENT = 4 };
 constexpr DWORD RIGHT_ALT = 1, LEFT_ALT = 2, RIGHT_CTRL = 4, LEFT_CTRL = 8, SHIFT = 0x10, ENHANCED = 0x100;
 constexpr DWORD ENABLE_PROCESSED_INPUT = 1, ENABLE_LINE_INPUT = 2, ENABLE_WINDOW_INPUT = 8;
 
-std::mutex qlock;
+pthread_mutex_t qlock = PTHREAD_MUTEX_INITIALIZER;
 std::deque<INPUT_RECORD_> queue;
 std::string pending;                           /* terminal bytes not yet complete as a key */
 volatile sig_atomic_t resized;
@@ -124,7 +124,7 @@ int parse_escape(const std::string &s, size_t i)
 }
 }   /* namespace */
 /* console_output.cpp: terminal bytes read while asking for the cursor position belong to the input */
-void tt_console_input_unread(const char *bytes, size_t n) { std::lock_guard<std::mutex> l(qlock); pending.append(bytes, n); }
+void tt_console_input_unread(const char *bytes, size_t n) { tt::ScopedLock l(qlock); pending.append(bytes, n); }
 namespace {
 /* turn the pending bytes into key records; a lone ESC is a key only once nothing follows it */
 void parse_pending(bool flush_escape)
@@ -270,7 +270,7 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
     if (!input_handle(h, remove)) return FALSE;
     if (!buf || !got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n) return TRUE;
-    std::lock_guard<std::mutex> l(qlock);
+    tt::ScopedLock l(qlock);
     if (remove) {   /* ReadConsoleInput waits for an event */
         while (queue.empty()) if (!pump(-1)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
     } else pump(0);
@@ -291,7 +291,7 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
 {
     if (!input_handle(h)) return FALSE;
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(qlock);
+    tt::ScopedLock l(qlock);
     pump(0);
     *n = (DWORD)queue.size();
     return TRUE;
@@ -299,7 +299,7 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
 static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
 {
     if (!input_handle(h)) return FALSE;
-    std::lock_guard<std::mutex> l(qlock);
+    tt::ScopedLock l(qlock);
     queue.clear(); pending.clear();
     tcflush(0, TCIFLUSH);
     return TRUE;
@@ -309,7 +309,7 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
     if (done) *done = 0;
     if (!input_handle(h)) return FALSE;
     if ((!b && n) || !done) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::lock_guard<std::mutex> l(qlock);
+    tt::ScopedLock l(qlock);
     for (DWORD i = 0; i < n; i++) {
         INPUT_RECORD_ r = b[i];
         if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
@@ -343,7 +343,7 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     if (!n) return TRUE;
     bool line = tt_console_input_mode() & ENABLE_LINE_INPUT;
     {
-        std::lock_guard<std::mutex> l(qlock);
+        tt::ScopedLock l(qlock);
         if (!queue.empty()) {
             DWORD o = 0;
             while (!queue.empty() && o < n) {
@@ -362,7 +362,7 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
        keys (a cancelled read's, a character cut off) come first */
     char tmp[4096]; size_t got = 0, cap = n < sizeof tmp / 4 ? n : sizeof tmp / 4;
     {
-        std::lock_guard<std::mutex> l(qlock);
+        tt::ScopedLock l(qlock);
         got = pending.size() < cap ? pending.size() : cap;
         memcpy(tmp, pending.data(), got);
         pending.erase(0, got);
@@ -376,7 +376,7 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     while ((got < cap || utf8_cut(tmp, got)) && !(got && !utf8_cut(tmp, got) && (tmp[got - 1] == '\n' || !line))) {
         ssize_t r = sio.read(0, tmp + got, canon && got < cap ? cap - got : 1, &hint);
         if (r < 0 && errno == ECANCELED) {   /* the bytes read stay raw for the next read (its line), or a pump's keys */
-            if (got) { std::lock_guard<std::mutex> l(qlock); pending.insert(0, tmp, got); }
+            if (got) { tt::ScopedLock l(qlock); pending.insert(0, tmp, got); }
             tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
             return FALSE;
         }
@@ -384,7 +384,7 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
         got += (size_t)r;
     }
     if (size_t cut = utf8_cut(tmp, got)) {   /* the end of input cut a character off: its bytes wait for the rest */
-        std::lock_guard<std::mutex> l(qlock);
+        tt::ScopedLock l(qlock);
         got -= cut;
         pending.insert(0, tmp + got, cut);
     }

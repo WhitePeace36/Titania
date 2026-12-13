@@ -89,12 +89,12 @@ struct listbox : tt::ctl_base {
     int locale = 0x409;
 };
 }
-static std::mutex lb_lock;
+static pthread_mutex_t lb_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, listbox *> lb_map;
 using lb_ref = tt::CtlRef<listbox>;
 static lb_ref lb_get(HWND h)
 {
-    std::lock_guard<std::mutex> l(lb_lock);
+    tt::ScopedLock l(lb_lock);
     auto it = lb_map.find(h);
     if (it == lb_map.end()) return {};
     return lb_ref(it->second);
@@ -103,7 +103,7 @@ void tt_listbox_forget(HWND h)
 {
     listbox *b = nullptr;
     {
-        std::lock_guard<std::mutex> l(lb_lock);
+        tt::ScopedLock l(lb_lock);
         auto it = lb_map.find(h);
         if (it == lb_map.end()) return;
         b = it->second;
@@ -115,7 +115,7 @@ void tt_listbox_forget(HWND h)
 static bool lb_alive(HWND h, const listbox *b)
 {
     if (!b || b->dead) return false;
-    std::lock_guard<std::mutex> l(lb_lock);
+    tt::ScopedLock l(lb_lock);
     auto it = lb_map.find(h);
     return it != lb_map.end() && it->second == b;
 }
@@ -560,7 +560,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if ((b->style & LBS_OWNERDRAWVARIABLE) && (b->style & LBS_OWNERDRAWFIXED)) b->style &= ~LBS_OWNERDRAWVARIABLE;
         if (b->style & LBS_EXTENDEDSEL) b->style &= ~LBS_MULTIPLESEL;
         b->refs = 2;   /* 1 for lb_map, 1 for local br */
-        { std::lock_guard<std::mutex> l(lb_lock); lb_map[h] = b; }
+        { tt::ScopedLock l(lb_lock); lb_map[h] = b; }
         br = lb_ref(b, lb_ref::adopt_t{});
         font_height(b);
         if (b->style & LBS_OWNERDRAWFIXED) {

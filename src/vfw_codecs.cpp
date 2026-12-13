@@ -826,7 +826,7 @@ static bool vfw_fcc_matches(AvVfwKind kind, DWORD comp)
 
 struct AvVfwInst {
     AvVfwKind  kind;
-    std::mutex mtx;
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 #ifdef TT_HAVE_FFMPEG
     AVCodecContext *ctx = nullptr;
     AVPacket       *pkt = nullptr;
@@ -845,13 +845,13 @@ struct AvVfwInst {
 #endif
 };
 
-static std::mutex g_av_vfw_mtx;
+static pthread_mutex_t g_av_vfw_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::map<DWORD_PTR, std::shared_ptr<AvVfwInst>> g_av_vfw_insts;
 static std::atomic<uint32_t> g_av_vfw_next_id{ 0x5000 };
 
 static std::shared_ptr<AvVfwInst> av_vfw_lookup(DWORD_PTR id)
 {
-    std::lock_guard<std::mutex> l(g_av_vfw_mtx);
+    tt::ScopedLock l(g_av_vfw_mtx);
     auto it = g_av_vfw_insts.find(id);
     return it == g_av_vfw_insts.end() ? nullptr : it->second;
 }
@@ -905,14 +905,14 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         std::shared_ptr<AvVfwInst> inst(raw);
         inst->kind = kind;
         DWORD_PTR new_id = (DWORD_PTR)g_av_vfw_next_id.fetch_add(1, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> l(g_av_vfw_mtx);
+        tt::ScopedLock l(g_av_vfw_mtx);
         g_av_vfw_insts[new_id] = std::move(inst);
         return (LRESULT)new_id;
     }
     case DRV_CLOSE_: {
         std::shared_ptr<AvVfwInst> inst;
         {
-            std::lock_guard<std::mutex> l(g_av_vfw_mtx);
+            tt::ScopedLock l(g_av_vfw_mtx);
             auto it = g_av_vfw_insts.find(id);
             if (it != g_av_vfw_insts.end()) { inst = std::move(it->second); g_av_vfw_insts.erase(it); }
         }
@@ -961,7 +961,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
 #ifdef TT_HAVE_FFMPEG
         auto inst = av_vfw_lookup(id);
         if (!inst) return ICERR_BADHANDLE_;
-        std::lock_guard<std::mutex> il(inst->mtx);
+        tt::ScopedLock il(inst->mtx);
         return av_vfw_begin_locked(inst.get(), meta, in);
 #else
         return ICERR_UNSUPPORTED_;
@@ -970,7 +970,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
     case ICM_DECOMPRESS_END_: {
 #ifdef TT_HAVE_FFMPEG
         auto inst = av_vfw_lookup(id);
-        if (inst) { std::lock_guard<std::mutex> il(inst->mtx); inst->reset(); }
+        if (inst) { tt::ScopedLock il(inst->mtx); inst->reset(); }
 #endif
         return ICERR_OK_;
     }
@@ -992,7 +992,7 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         if (!tt_mem_readable(icd.lpInput, in.biSizeImage) || !tt_mem_writable(icd.lpOutput, dst_bytes))
             return ICERR_BADPARAM_;
 
-        std::lock_guard<std::mutex> il(inst->mtx);
+        tt::ScopedLock il(inst->mtx);
         if (!inst->ctx) {
             LRESULT br = av_vfw_begin_locked(inst.get(), meta, in);
             if (br != ICERR_OK_) return br;
@@ -1117,7 +1117,7 @@ struct MciVideoInst {
     LONG  rc[4] = { 0, 0, 320, 240 };
 };
 
-static std::mutex g_mci_vid_mtx;
+static pthread_mutex_t g_mci_vid_mtx = PTHREAD_MUTEX_INITIALIZER;
 static std::map<DWORD_PTR, MciVideoInst> g_mci_vid_insts;
 static std::atomic<uint32_t> g_mci_vid_next_id{ 0x6000 };
 
@@ -1144,19 +1144,19 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         DWORD_PTR nid = (DWORD_PTR)g_mci_vid_next_id.fetch_add(1, std::memory_order_relaxed);
         MciVideoInst inst = {};
         inst.is_quartz = is_quartz;
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         g_mci_vid_insts[nid] = inst;
         return (LRESULT)nid;
     }
     case DRV_CLOSE_: {
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         g_mci_vid_insts.erase(id);
         return 1;
     }
     case MCI_OPEN_DRIVER_:
         return 0;
     case MCI_CLOSE_DRIVER_: {
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it != g_mci_vid_insts.end()) it->second.mode = MCI_MODE_STOP_;
         return 0;
@@ -1204,7 +1204,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         if (!((DWORD)lp1 & MCI_STATUS_ITEM_)) return MCIERR_MISSING_PARAMETER_;
         MCI_STATUS_P_ p = {};
         memcpy(&p, (const void *)lp2, sizeof(p));
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         switch (p.dwItem) {
@@ -1220,35 +1220,35 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         return 0;
     }
     case MCI_PLAY_: {
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         it->second.mode = MCI_MODE_PLAY_;
         return 0;
     }
     case MCI_STOP_: {
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         it->second.mode = MCI_MODE_STOP_;
         return 0;
     }
     case MCI_PAUSE_: {
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (it->second.mode == MCI_MODE_PLAY_) it->second.mode = MCI_MODE_PAUSE_;
         return 0;
     }
     case MCI_RESUME_: {
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (it->second.mode == MCI_MODE_PAUSE_) it->second.mode = MCI_MODE_PLAY_;
         return 0;
     }
     case MCI_SEEK_: {
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (lp2 && tt_mem_readable((void *)lp2, sizeof(MCI_SEEK_P_))) {
@@ -1260,7 +1260,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
         return 0;
     }
     case MCI_SET_: {
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         if (lp2 && tt_mem_readable((void *)lp2, sizeof(MCI_SET_P_))) {
@@ -1272,7 +1272,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
     }
     case MCI_WHERE_: {
         if (!lp2 || !tt_mem_writable((void *)lp2, sizeof(MCI_RECT_P_))) return MCIERR_NULL_PARAMETER_BLOCK_;
-        std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+        tt::ScopedLock l(g_mci_vid_mtx);
         auto it = g_mci_vid_insts.find(id);
         if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
         MCI_RECT_P_ p = {};
@@ -1284,7 +1284,7 @@ static LRESULT mci_video_driver_proc(bool is_quartz, DWORD_PTR id, HANDLE hDrv, 
     }
     case MCI_PUT_: {
         if (lp2 && tt_mem_readable((void *)lp2, sizeof(MCI_RECT_P_))) {
-            std::lock_guard<std::mutex> l(g_mci_vid_mtx);
+            tt::ScopedLock l(g_mci_vid_mtx);
             auto it = g_mci_vid_insts.find(id);
             if (it == g_mci_vid_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
             MCI_RECT_P_ p = {};

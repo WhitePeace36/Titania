@@ -60,12 +60,12 @@ struct pt_provider {
     DWORD version = 1;
 };
 
-std::mutex pt_mu;
+pthread_mutex_t pt_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<pt_provider *> pt_providers;
 
 bool get_provider(void *h, tt_wstr *printer_out)
 {
-    std::lock_guard<std::mutex> g(pt_mu);
+    tt::ScopedLock g(pt_mu);
     if (!h || !pt_providers.count((pt_provider *)h)) return false;
     if (printer_out) *printer_out = ((pt_provider *)h)->printer_name;
     return true;
@@ -518,7 +518,7 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
     pt_provider *p = new pt_provider();
     p->printer_name = d.name;
     p->version = 1;
-    { std::lock_guard<std::mutex> g(pt_mu); pt_providers.insert(p); }
+    { tt::ScopedLock g(pt_mu); pt_providers.insert(p); }
     *provider = p;
     *used_version = 1;
     return S_OK;
@@ -537,7 +537,7 @@ static WINAPI HRESULT tt_PTOpenProvider(const WCHAR *printer, DWORD version, voi
 
 static WINAPI HRESULT tt_PTCloseProvider(void *provider)
 {
-    std::lock_guard<std::mutex> g(pt_mu);
+    tt::ScopedLock g(pt_mu);
     auto it = pt_providers.find((pt_provider *)provider);
     if (it == pt_providers.end()) return HR_E_HANDLE;
     delete *it;

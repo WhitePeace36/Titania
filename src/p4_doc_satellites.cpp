@@ -32,11 +32,11 @@ struct RASENTRYDLGW_ {
 static_assert(sizeof(RASENTRYDLGW_) == (TT_64 ? 560u : 548u), "RASENTRYDLGW layout mismatch");
 
 /* ---- msdrm.dll state ---- */
-static std::mutex g_msdrm_lock;
+static pthread_mutex_t g_msdrm_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_msdrm_content_refs = 0;
 
 /* ---- msctfmonitor.dll state ---- */
-static std::mutex g_ctfmon_lock;
+static pthread_mutex_t g_ctfmon_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_ctfmon_refs = 0;
 static DWORD g_ctfmon_flags = 0;
 
@@ -56,7 +56,7 @@ extern "C" {
 
 static WINAPI HRESULT tt_DRMRegisterContent(BOOL fRegister)
 {
-    std::lock_guard<std::mutex> g(g_msdrm_lock);
+    tt::ScopedLock g(g_msdrm_lock);
     if (fRegister) {
         if (g_msdrm_content_refs < UINT32_MAX) g_msdrm_content_refs++;
     } else if (g_msdrm_content_refs > 0) {
@@ -67,7 +67,7 @@ static WINAPI HRESULT tt_DRMRegisterContent(BOOL fRegister)
 
 static WINAPI HRESULT tt_msdrm_DllCanUnloadNow(void)
 {
-    std::lock_guard<std::mutex> g(g_msdrm_lock);
+    tt::ScopedLock g(g_msdrm_lock);
     return g_msdrm_content_refs == 0 ? S_OK : S_FALSE;
 }
 
@@ -137,7 +137,7 @@ static WINAPI BOOL tt_RasEntryDlgW(WCHAR *lpszPhonebook, WCHAR *lpszEntry, RASEN
 static WINAPI HRESULT tt_InitLocalMsCtfMonitor(DWORD dwFlags)
 {
     if (dwFlags & ~ILMCM_VALID_FLAGS_) return E_INVALIDARG;
-    std::lock_guard<std::mutex> g(g_ctfmon_lock);
+    tt::ScopedLock g(g_ctfmon_lock);
     if (g_ctfmon_refs < UINT32_MAX) g_ctfmon_refs++;
     g_ctfmon_flags = dwFlags;
     return S_OK;
@@ -145,7 +145,7 @@ static WINAPI HRESULT tt_InitLocalMsCtfMonitor(DWORD dwFlags)
 
 static WINAPI HRESULT tt_UnInitLocalMsCtfMonitor(void)
 {
-    std::lock_guard<std::mutex> g(g_ctfmon_lock);
+    tt::ScopedLock g(g_ctfmon_lock);
     if (g_ctfmon_refs > 0) g_ctfmon_refs--;
     if (g_ctfmon_refs == 0) g_ctfmon_flags = 0;
     return S_OK;
@@ -153,7 +153,7 @@ static WINAPI HRESULT tt_UnInitLocalMsCtfMonitor(void)
 
 static WINAPI HRESULT tt_msctfmonitor_DllCanUnloadNow(void)
 {
-    std::lock_guard<std::mutex> g(g_ctfmon_lock);
+    tt::ScopedLock g(g_ctfmon_lock);
     return g_ctfmon_refs == 0 ? S_OK : S_FALSE;
 }
 

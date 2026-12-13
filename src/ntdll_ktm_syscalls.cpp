@@ -515,7 +515,7 @@ void tx_destroy(void *p)
     auto *t = (tx_state *)p;
     if (t) {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         reg_erase_if_match_locked(reg.txs, t->id, p);
         delete t;
     }
@@ -526,7 +526,7 @@ void tm_destroy(void *p)
     auto *m = (tm_state *)p;
     if (m) {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         reg_erase_if_match_locked(reg.tms, m->id, p);
         delete m;
     }
@@ -538,7 +538,7 @@ void rm_destroy(void *p)
     if (r) {
         {
             auto &reg = ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             reg_erase_if_match_locked(reg.rms, r->id, p);
         }
         delete r;
@@ -570,7 +570,7 @@ void enlist_destroy(void *p)
     auto *e = (enlist_state *)p;
     if (e) {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         reg_erase_if_match_locked(reg.enlists, e->id, p);
         delete e;
     }
@@ -590,13 +590,13 @@ NTSTATUS validate_active_tx_or_regtx(HANDLE tx)
     if (tr->type == TT_OBJ_CUSTOM && tr->u.custom.kind == KIND_TX &&
         tr->u.custom.destroy == tx_destroy && tr->u.custom.data) {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         return ((tx_state *)tr->u.custom.data)->state == 0 ? ST_OK : ST_TRANSACTION_NOT_ACTIVE;
     }
     if (tr->type == TT_OBJ_CUSTOM && tr->u.custom.kind == KIND_REGTX &&
         tr->u.custom.destroy == regtx_destroy && tr->u.custom.data) {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         return ((regtx_state *)tr->u.custom.data)->state == 0 ? ST_OK : ST_TRANSACTION_NOT_ACTIVE;
     }
     return ST_OBJECT_TYPE_MISMATCH;
@@ -668,7 +668,7 @@ void tx_notify_enlistments(const KtmGuid &tx_id, ULONG notif_bit, int64_t vclock
     std::vector<PendingPush> pushes;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         for (auto &kv : reg.enlists) {
             tt_object *eo = kv.second;
             if (__atomic_load_n(&eo->refs, __ATOMIC_ACQUIRE) <= 0) continue;
@@ -744,7 +744,7 @@ NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const 
 
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (!reg_insert_locked(reg.txs, id, o)) {
             o->u.custom.destroy = nullptr;
             o->u.custom.data = nullptr;
@@ -765,7 +765,7 @@ NTSTATUS nt_commit_transaction(HANDLE h, BOOLEAN wait)
     int64_t vc = 1;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (t->state == 1) return ST_TRANSACTION_ALREADY_COMMITTED;
         if (t->state == 2) return ST_TRANSACTION_ALREADY_ABORTED;
         t->state = 1;
@@ -785,7 +785,7 @@ NTSTATUS nt_rollback_transaction(HANDLE h, BOOLEAN wait)
     int64_t vc = 1;
     {
         auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (t->state == 1) return ST_TRANSACTION_ALREADY_COMMITTED;
         if (t->state == 2) return ST_TRANSACTION_ALREADY_ABORTED;
         t->state = 2;
@@ -832,7 +832,7 @@ static WINAPI NTSTATUS tt_NtCreateTransactionManager(HANDLE *tm_handle, DWORD de
 
     {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (!m->log_name.empty()) {
             for (auto &kv : reg.tms) {
                 tt_object *ex = kv.second;
@@ -879,7 +879,7 @@ static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desi
     tt_object *found = nullptr;
     if (has_id) {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         auto it = reg.tms.find(tt_ktm::guid_key(want_id));
         if (it != reg.tms.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
             auto *m = (tt_ktm::tm_state *)it->second->u.custom.data;
@@ -890,7 +890,7 @@ static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desi
         if (!found) return ST_TRANSACTIONMANAGER_NOT_FOUND;
     } else if (has_lname) {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         for (auto &kv : reg.tms) {
             tt_object *o = kv.second;
             int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
@@ -933,7 +933,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
         TRANSACTIONMANAGER_BASIC_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             out.TmIdentity = m->id;
             out.VirtualClock = m->vclock;
         }
@@ -947,7 +947,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
         TRANSACTIONMANAGER_LOG_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             out.LogIdentity = m->log_id;
         }
         memcpy(info, &out, sizeof out);
@@ -957,7 +957,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
         std::u16string path;
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             path = m->log_name;
         }
         ULONG path_bytes = (ULONG)(path.size() * sizeof(WCHAR));
@@ -983,7 +983,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
         TRANSACTIONMANAGER_RECOVERY_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             out.LastRecoveredLsn = m->last_recovered_lsn;
         }
         memcpy(info, &out, sizeof out);
@@ -996,7 +996,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
         TRANSACTIONMANAGER_OLDEST_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             uint64_t best_seq = UINT64_MAX;
             for (auto &kv : reg.txs) {
                 tt_object *to = kv.second;
@@ -1034,7 +1034,7 @@ static WINAPI NTSTATUS tt_NtSetInformationTransactionManager(HANDLE tm_handle, U
         TRANSACTIONMANAGER_RECOVERY_INFORMATION_ in{};
         memcpy(&in, info, sizeof in);
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         m->last_recovered_lsn = in.LastRecoveredLsn;
         return ST_OK;
     }
@@ -1048,7 +1048,7 @@ static WINAPI NTSTATUS tt_NtRecoverTransactionManager(HANDLE tm_handle)
     tt_ktm::KtmRef<tt_ktm::tm_state> m;
     if (NTSTATUS hst = ref_tm(tm_handle, tt_ktm::TM_RECOVER, m)) return hst;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     m->recovered = true;
     return ST_OK;
 }
@@ -1065,7 +1065,7 @@ static WINAPI NTSTATUS tt_NtRenameTransactionManager(const UNICODE_STRING *log_f
     if (!read_guid(existing_tm_guid, gid, &st)) return st;
 
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     auto it = reg.tms.find(tt_ktm::guid_key(gid));
     if (it == reg.tms.end() || __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) <= 0)
         return ST_TRANSACTIONMANAGER_NOT_FOUND;
@@ -1094,7 +1094,7 @@ static WINAPI NTSTATUS tt_NtRollforwardTransactionManager(HANDLE tm_handle, cons
     tt_ktm::KtmRef<tt_ktm::tm_state> m;
     if (NTSTATUS hst = ref_tm(tm_handle, tt_ktm::TM_RECOVER, m)) return hst;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     if (has_vc && vc > m->vclock) m->vclock = vc;
     m->recovered = true;
     return ST_OK;
@@ -1151,7 +1151,7 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
     std::vector<tt_ktm::KtmGuid> matching;
     {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (query_type == 0u) {
             for (auto &kv : reg.txs) {
                 tt_object *o = kv.second;
@@ -1252,7 +1252,7 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
 
     {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (!tt_ktm::reg_insert_locked(reg.rms, id, o)) {
             o->u.custom.destroy = nullptr;
             o->u.custom.data = nullptr;
@@ -1287,7 +1287,7 @@ static WINAPI NTSTATUS tt_NtOpenResourceManager(HANDLE *rm_handle, DWORD desired
     tt_object *found = nullptr;
     if (has_id) {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         auto it = reg.rms.find(tt_ktm::guid_key(want_id));
         if (it != reg.rms.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
             auto *r = (tt_ktm::rm_state *)it->second->u.custom.data;
@@ -1330,7 +1330,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationResourceManager(HANDLE rm_handle, UL
     std::u16string desc;
     {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         gid = r->id;
         desc = r->desc;
     }
@@ -1384,7 +1384,7 @@ static WINAPI NTSTATUS tt_NtRecoverResourceManager(HANDLE rm_handle)
     tt_ktm::KtmRef<tt_ktm::rm_state> r;
     if (NTSTATUS hst = ref_rm(rm_handle, tt_ktm::RM_RECOVER, r)) return hst;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     r->recovered = true;
     return ST_OK;
 }
@@ -1543,7 +1543,7 @@ static WINAPI NTSTATUS tt_NtRegisterProtocolAddressInformation(HANDLE rm_handle,
         memcpy(blob.data(), info, info_size);
     }
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     for (auto &e : r->protocols) {
         if (tt_ktm::guid_eq(e.id, pid)) {
             e.info = std::move(blob);
@@ -1582,7 +1582,7 @@ static WINAPI NTSTATUS tt_NtOpenTransaction(HANDLE *tx_handle, DWORD desired_acc
     tt_object *found = nullptr;
     if (has_uow) {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         auto it = reg.txs.find(tt_ktm::guid_key(want_uow));
         if (it != reg.txs.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
             auto *t = (tt_ktm::tx_state *)it->second->u.custom.data;
@@ -1628,7 +1628,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
         TRANSACTION_BASIC_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             out.TransactionId = t->id;
             out.State = (t->state == 1) ? 3u /* CommittedNotify */ : 1u /* Normal */;
             out.Outcome = (t->state == 1) ? 2u /* Committed */ : (t->state == 2) ? 3u /* Aborted */ : 1u /* Undetermined */;
@@ -1641,7 +1641,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
         std::u16string desc;
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             hdr.IsolationLevel = t->iso;
             hdr.IsolationFlags = t->isof;
             hdr.Timeout = t->timeout_100ns;
@@ -1665,7 +1665,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
         std::vector<TRANSACTION_ENLISTMENT_PAIR_> pairs;
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             for (auto &kv : reg.enlists) {
                 tt_object *eo = kv.second;
                 if (__atomic_load_n(&eo->refs, __ATOMIC_ACQUIRE) <= 0) continue;
@@ -1692,7 +1692,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
         bool found = false;
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             for (auto &kv : reg.enlists) {
                 tt_object *eo = kv.second;
                 if (__atomic_load_n(&eo->refs, __ATOMIC_ACQUIRE) <= 0) continue;
@@ -1738,7 +1738,7 @@ static WINAPI NTSTATUS tt_NtSetInformationTransaction(HANDLE tx_handle, ULONG in
             memcpy(&dstr[0], (const BYTE *)info + sizeof(TRANSACTION_PROPERTIES_HEADER_), hdr.DescriptionLength);
         }
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (t->state != 0) return ST_TRANSACTION_NOT_ACTIVE;
         t->iso = hdr.IsolationLevel;
         t->isof = hdr.IsolationFlags;
@@ -1761,7 +1761,7 @@ static WINAPI NTSTATUS tt_NtSetInformationTransaction(HANDLE tx_handle, ULONG in
         tt_ktm::KtmRef<tt_ktm::tm_state> m;
         if (NTSTATUS mst = ref_tm(tm_h, tt_ktm::TM_BIND_TRANSACTION, m)) return mst;
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (t->state != 0) return ST_TRANSACTION_NOT_ACTIVE;
         t->tm_id = m->id;
         t->has_tm = true;
@@ -1779,7 +1779,7 @@ static WINAPI NTSTATUS tt_NtFreezeTransactions(const LONGLONG *freeze_timeout, c
     if (freeze_timeout && !tt_probe_read_i64(freeze_timeout, &ft, &st)) return st;
     if (thaw_timeout && !tt_probe_read_i64(thaw_timeout, &tt, &st)) return st;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     if (reg.frozen) return ST_TRANSACTION_FREEZE_IN_PROGRESS;
     reg.frozen = true;
     return ST_OK;
@@ -1788,7 +1788,7 @@ static WINAPI NTSTATUS tt_NtFreezeTransactions(const LONGLONG *freeze_timeout, c
 static WINAPI NTSTATUS tt_NtThawTransactions(void)
 {
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     if (!reg.frozen) return ST_TRANSACTIONS_NOT_FROZEN;
     reg.frozen = false;
     return ST_OK;
@@ -1804,7 +1804,7 @@ static WINAPI NTSTATUS tt_NtPropagationComplete(HANDLE rm_handle, ULONG request_
     tt_ktm::KtmRef<tt_ktm::rm_state> r;
     if (NTSTATUS hst = ref_rm(rm_handle, tt_ktm::RM_COMPLETE_PROPAGATION, r)) return hst;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     r->last_prop_cookie = request_cookie;
     r->last_prop_status = ST_OK;
     return ST_OK;
@@ -1815,7 +1815,7 @@ static WINAPI NTSTATUS tt_NtPropagationFailed(HANDLE rm_handle, ULONG request_co
     tt_ktm::KtmRef<tt_ktm::rm_state> r;
     if (NTSTATUS hst = ref_rm(rm_handle, tt_ktm::RM_COMPLETE_PROPAGATION, r)) return hst;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     r->last_prop_cookie = request_cookie;
     r->last_prop_status = prop_status;
     return ST_OK;
@@ -1858,7 +1858,7 @@ static WINAPI NTSTATUS tt_NtCreateEnlistment(HANDLE *en_handle, DWORD desired_ac
 
     {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (t->state != 0) {
             o->u.custom.destroy = nullptr;
             o->u.custom.data = nullptr;
@@ -1908,7 +1908,7 @@ static WINAPI NTSTATUS tt_NtOpenEnlistment(HANDLE *en_handle, DWORD desired_acce
     tt_object *found = nullptr;
     if (has_id) {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         auto it = reg.enlists.find(tt_ktm::guid_key(want_id));
         if (it != reg.enlists.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
             auto *e = (tt_ktm::enlist_state *)it->second->u.custom.data;
@@ -1953,7 +1953,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG i
         ENLISTMENT_BASIC_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             out.EnlistmentId = e->id;
             out.TransactionId = e->tx_id;
             out.ResourceManagerId = e->rm_id;
@@ -1965,7 +1965,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG i
         std::vector<BYTE> copy;
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             copy = e->recovery_info;
         }
         ULONG need = (ULONG)copy.size();
@@ -1981,7 +1981,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG i
         ENLISTMENT_CRM_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
-            std::lock_guard<std::mutex> lk(reg.mu);
+            tt::ScopedLock lk(reg.mu);
             out.CrmTransactionManagerId = e->tm_id;
             out.CrmResourceManagerId = e->rm_id;
             out.CrmEnlistmentId = e->id;
@@ -2013,7 +2013,7 @@ static WINAPI NTSTATUS tt_NtSetInformationEnlistment(HANDLE en_handle, ULONG inf
         memcpy(blob.data(), info, info_len);
     }
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     e->recovery_info = std::move(blob);
     return ST_OK;
 }
@@ -2023,7 +2023,7 @@ static WINAPI NTSTATUS tt_NtRecoverEnlistment(HANDLE en_handle, void *enlist_key
     tt_ktm::KtmRef<tt_ktm::enlist_state> e;
     if (NTSTATUS hst = ref_en(en_handle, tt_ktm::EN_RECOVER, e)) return hst;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     e->key = enlist_key;
     e->recovered = true;
     return ST_OK;
@@ -2063,7 +2063,7 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
 
     {
         auto &reg = tt_ktm::ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
+        tt::ScopedLock lk(reg.mu);
         if (superior_only && !(e->create_opts & tt_ktm::EN_OPT_SUPERIOR))
             return ST_ENLISTMENT_NOT_SUPERIOR;
 
@@ -2207,7 +2207,7 @@ static WINAPI NTSTATUS tt_NtCommitRegistryTransaction(HANDLE tx_handle, ULONG fl
     tt_ktm::KtmRef<tt_ktm::regtx_state> rt;
     if (NTSTATUS hst = ref_regtx(tx_handle, tt_ktm::TX_COMMIT, rt)) return hst;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     if (rt->state == 1u) return ST_TRANSACTION_ALREADY_COMMITTED;
     if (rt->state == 2u) return ST_TRANSACTION_ALREADY_ABORTED;
     rt->state = 1u;
@@ -2220,7 +2220,7 @@ static WINAPI NTSTATUS tt_NtRollbackRegistryTransaction(HANDLE tx_handle, ULONG 
     tt_ktm::KtmRef<tt_ktm::regtx_state> rt;
     if (NTSTATUS hst = ref_regtx(tx_handle, tt_ktm::TX_ROLLBACK, rt)) return hst;
     auto &reg = tt_ktm::ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::ScopedLock lk(reg.mu);
     if (rt->state == 1u) return ST_TRANSACTION_ALREADY_COMMITTED;
     if (rt->state == 2u) return ST_TRANSACTION_ALREADY_ABORTED;
     rt->state = 2u;

@@ -390,8 +390,8 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     if (kick) injector_kick();
     if (spawn) start_workers(p, spawn);
 }
-/* drop this owner's queued (not yet running) jobs */
-void cancel_queued(item_owner *o)
+/* drop this owner's queued (not yet running) jobs; returns true if o was closed, became idle, and was reaped */
+bool cancel_queued(item_owner *o)
 {
     tp_pool *p = o->pool ? o->pool : default_pool_get();
     int removed = 0;
@@ -404,13 +404,18 @@ void cancel_queued(item_owner *o)
         } else ++it;
     }
     pthread_mutex_unlock(&p->lock);
+    bool reap = false;
     if (removed) {
         pthread_mutex_lock(&o->lock);
         uint64_t after = __atomic_sub_fetch(&o->state, ST_Q_ONE * (uint64_t)removed, __ATOMIC_SEQ_CST);
-        if ((!st_outstanding(after) || (after & ST_DROP)) && o->idle_waiters > 0)
+        bool idle = !st_outstanding(after);
+        reap = idle && (after & ST_CLOSED) && !o->idle_waiters;
+        if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
             pthread_cond_broadcast(&o->idle);
         pthread_mutex_unlock(&o->lock);
+        if (reap) o->destroy(o);
     }
+    return reap;
 }
 /* queued callbacks of o never run from now on (closing for good) */
 void owner_drop(item_owner *o)
@@ -422,7 +427,7 @@ void owner_drop(item_owner *o)
 /* true: o was closed while the caller waited (by one of its callbacks) and is the caller's, the last waiter's, to free */
 bool wait_idle_keep(item_owner *o, bool cancel)
 {
-    if (cancel) cancel_queued(o);
+    if (cancel && cancel_queued(o)) return false;
     if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) return false;
     pthread_mutex_lock(&o->lock);
     if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
