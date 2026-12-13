@@ -204,6 +204,13 @@ int main(void)
         CHECK(rc == 42 && conv == 0 && wdst[0] == 0 && *p_errno() == 42,
               "UTF8 mbstowcs_s invalid: rc=%d conv=%lu w0=0x%x err=%d", rc, (unsigned long)conv, wdst[0], *p_errno());
 
+        memset(wdst, 0xA5, sizeof(wdst));
+        conv = 999; *p_errno() = 0;
+        rc = p_m2w(&conv, wdst, 3, "A\xF0\x9F\x98\x80", (size_t)-1);
+        CHECK(rc == 80 && conv == 2 && wdst[0] == L'A' && wdst[1] == 0,
+              "UTF8 mbstowcs_s _TRUNCATE mid-surrogate: rc=%d conv=%lu w0=0x%x w1=0x%x",
+              rc, (unsigned long)conv, wdst[0], wdst[1]);
+
         static const WCHAR w4b[] = { 0xD83D, 0xDE00, 0 };
         static const WCHAR wlone[] = { 0xD800, 0 };
         char cdst[16];
@@ -295,6 +302,15 @@ int main(void)
         rc = p_wstat64(NULL, &st);
         CHECK(rc == -1 && *p_errno() == 22 && st.st_size == 0 && st.st_mode == 0,
               "wstat64 null_path zeroes buf: rc=%d err=%d size=%lld", rc, *p_errno(), (long long)st.st_size);
+
+        int (__cdecl *p_fstat64)(int, ms_stat64_t *) = (int (__cdecl *)(int, ms_stat64_t *))gpa("ucrtbase.dll", "_fstat64");
+        if (p_fstat64) {
+            memset(&st, 0xA5, sizeof(st));
+            *p_errno() = 0;
+            rc = p_fstat64(-1, &st);
+            CHECK(rc == -1 && *p_errno() == 9 && st.st_size == 0 && st.st_mode == 0,
+                  "fstat64 bad fd zeroes buf: rc=%d err=%d size=%lld", rc, *p_errno(), (long long)st.st_size);
+        }
 
         DeleteFileW(f1);
     }

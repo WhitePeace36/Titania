@@ -565,7 +565,6 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     errno = saved;
     bool dir = (fa.attrs & 0x10) != 0;
     if (has_trail && !dir) { free(p); errno = ENOENT; return -1; }
-    memset(m, 0, sizeof *m);
     WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : p[0];
     m->st_dev = m->st_rdev = (n >= 2 && p[1] == ':' && d >= 'A' && d <= 'Z') ? (uint32_t)(d - 'A') : tt__getdrive() - 1;
     typedef ULONG (WINAPI *dosdev_t)(const WCHAR *);
@@ -590,10 +589,10 @@ extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *bir
 extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
 {
     if (!m) { crt_einval(); return -1; }
+    memset(m, 0, sizeof *m);
     struct stat s; struct timespec birth;
     int kind; int64_t avail;
     if (tt_crt_fd_host_stat(fd, &s, &birth, &kind, &avail)) return -1;
-    memset(m, 0, sizeof *m);
     m->st_nlink = 1;
     if (kind != 1) {   /* pipes and character devices */
         m->st_mode = kind == 2 ? 0x2000 : 0x1000;
@@ -608,16 +607,21 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     return 0;
 }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }
-static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!m) { crt_einval(); return -1; } memset(m, 0, sizeof *m); if (!p) { crt_einval(); return -1; } WCHAR *w = crt_path_to_w(p); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
+static CDECL int tt__stat64(const char *p, ms_stat64 *m)
+{
+    if (!m || !p) { if (m) memset(m, 0, sizeof *m); crt_einval(); return -1; }
+    WCHAR *w = crt_path_to_w(p); int r = tt_crt_stat_path(w, m, false); free(w); return r;
+}
 CDECL int tt_crt::tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
 /* _fstat32i64: 32-bit times, 64-bit size */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;
 static_assert(sizeof(ms_stati64) == 48, "struct _stat32i64");
 static CDECL int tt__fstat32i64(int fd, ms_stati64 *m)
 {
+    if (!m) { crt_einval(); return -1; }
+    memset(m, 0, sizeof *m);
     ms_stat64 t; int r = tt__fstat64(fd, &t);
     if (r) return r;
-    memset(m, 0, sizeof *m);
     m->st_dev = t.st_dev; m->st_ino = t.st_ino; m->st_mode = t.st_mode; m->st_nlink = t.st_nlink; m->st_uid = t.st_uid; m->st_gid = t.st_gid;
     m->st_rdev = t.st_rdev; m->st_size = t.st_size;
     m->st_atime_ = (int32_t)t.st_atime_; m->st_mtime_ = (int32_t)t.st_mtime_; m->st_ctime_ = (int32_t)t.st_ctime_;

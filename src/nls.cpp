@@ -839,7 +839,7 @@ const tt_nls_locale *tt_nls_from_crt(const char *s, UINT *cp, bool *ok)
 static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
 {
     *ok = true; *cp = 65001;
-    if (!strcmp(s, "C") || !strcmp(s, "POSIX")) { *cp = 0; return nullptr; }
+    if (!strcmp(s, "C")) { *cp = 0; return nullptr; }
     char ls[128]; snprintf(ls, sizeof ls, "%s", s);
     const tt_nls_locale *loc = nullptr;
     if (char *dot = strrchr(ls, '.')) {

@@ -636,7 +636,6 @@ static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size
 {
     if (ret) *ret = 0;
     if ((!dst && n) || (dst && !n) || !src) { if (dst && n) dst[0] = 0; return invalid(EINVAL_); }
-    size_t slen = !dst ? strlen(src) : strnlen(src, count == (size_t)-1 ? (size_t)-1 >> 1 : count);
     std::u16string w;
     unsigned cp = crt_ctype_cp(loc);
     if (cp == 65001) {
@@ -669,6 +668,7 @@ static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size
             i += len;
         }
     } else {
+        size_t slen = !dst ? strlen(src) : strnlen(src, count == (size_t)-1 ? (size_t)-1 >> 1 : count);
         for (size_t i = 0; i < slen;) {
             WCHAR c; int l = crt_mb_char(cp, src + i, slen - i, &c);
             if (l <= 0) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
@@ -680,6 +680,7 @@ static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size
     bool trunc = count == (size_t)-1;
     if ((size_t)need + 1 > n && !trunc) { dst[0] = 0; return invalid(ERANGE_); }
     size_t out = (size_t)need + 1 > n ? n - 1 : (size_t)need;
+    if (out < (size_t)need && out > 0 && w[out - 1] >= 0xD800 && w[out - 1] <= 0xDBFF) out--;
     memcpy(dst, w.data(), out * 2);
     dst[out] = 0;
     if (ret) *ret = out + 1;

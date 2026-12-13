@@ -1287,6 +1287,8 @@ static_assert(sizeof(ms_stat64i32) == 48, "struct _stat64i32");
 static_assert(sizeof(ms_stat64i32) == 48);
 static CDECL int tt__fstat64i32(int fd, ms_stat64i32 *m)
 {
+    if (!m) { crt_einval(); return -1; }
+    memset(m, 0, sizeof *m);
     ms_stat64 s;
     int r = tt__fstat64(fd, &s);
     if (r) return r;

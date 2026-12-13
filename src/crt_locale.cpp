@@ -473,7 +473,6 @@ bool resolve(const char *s, cat_spec *out, bool ucrt)
     size_t dot = base.rfind('.');
     bool cp_given = dot != std::string::npos;
     if (cp_given) { suffix = base.substr(dot); base.resize(dot); }
-    if (!strcasecmp(base.c_str(), "POSIX")) return false;
     /* msvcrt.dll rejects UTF-8 codepage and BCP-47 tags; UCRT accepts both */
     const char *alias = crt_alias_bcp47(base);
     bool bcp = !alias && is_bcp47_like(base);
