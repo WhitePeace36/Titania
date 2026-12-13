@@ -770,7 +770,7 @@ static void test_powrprof(void)
     {
         typedef DWORD (WINAPI *pUnregSR)(HANDLE);
         DWORD forged_pwr[8] = { 0x5057524Eu /* PWR_NOTIFY_MAGIC */, 1 };
-        CHECK(((pUnregSR)GetProcAddress(m, "PowerUnregisterSuspendResumeNotification"))((HANDLE)forged_pwr) == ERROR_INVALID_HANDLE,
+        CHECK(((pUnregSR)GetProcAddress(m, "PowerUnregisterSuspendResumeNotification"))((HANDLE)forged_pwr) == ERROR_INVALID_PARAMETER,
               "H6: PowerUnregisterSuspendResumeNotification rejects forged handle");
     }
 

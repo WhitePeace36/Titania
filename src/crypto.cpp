@@ -1938,7 +1938,7 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
 }
 static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseData, DWORD dwFlags, ULONG_PTR *phKey)
 {
-    if ((dwFlags & 0xFFFFu) & ~0x405Du) return fail(NTE_BAD_FLAGS);
+    if ((dwFlags & 0xFFFFu) & ~0x445Du) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hBaseData);

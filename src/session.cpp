@@ -1854,7 +1854,7 @@ static WINAPI BOOL tt_WTSShutdownSystem(HANDLE srv, DWORD flag)
 }
 static WINAPI BOOL tt_WTSStartRemoteControlSessionW(const WCHAR *srv, ULONG session, BYTE vk, USHORT mod)
 {
-    (void)session; (void)mod;
+    (void)session;
     if (srv) {
         size_t n = 0;
         if (!tt_safe_wcsnlen(srv, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -1865,7 +1865,7 @@ static WINAPI BOOL tt_WTSStartRemoteControlSessionW(const WCHAR *srv, ULONG sess
 }
 static WINAPI BOOL tt_WTSStartRemoteControlSessionA(const char *srv, ULONG session, BYTE vk, USHORT mod)
 {
-    (void)session; (void)mod;
+    (void)session;
     if (srv) {
         size_t n = 0;
         if (!tt_safe_strnlen(srv, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }

@@ -780,8 +780,7 @@ static WINAPI DWORD tt_WinHttpReadProxySettings(void *session, const WCHAR *conn
     if (defaults_returned && !tt_mem_writable(defaults_returned, sizeof *defaults_returned)) return ERROR_INVALID_PARAMETER;
     std::string conn_key;
     if (!safe_wstr_u8(connection, conn_key, 260)) return ERROR_INVALID_PARAMETER;
-    DWORD err = 0;
-    href s = get_quiet(session, K_SESSION, &err);
+    href s = get_quiet(session, K_SESSION, nullptr);
     if (!s) return ERROR_INVALID_PARAMETER;
 
     saved_proxy_settings snap;
@@ -1003,7 +1002,7 @@ static WINAPI void *tt_WinHttpConnect(void *s, const WCHAR *server, WORD port, D
 static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHAR *object, const WCHAR *version, const WCHAR *referrer, const WCHAR **accept, DWORD flags)
 {
     (void)version;
-    if (flags & ~0x008001CCu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (flags & ~0x008003CCu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     href ch = get(c, K_CONNECT);
     if (!ch) return nullptr;
     href h = create(K_REQUEST, ch.get());
@@ -1027,7 +1026,7 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
 }
 static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n, DWORD mod)
 {
-    if (!hd || !n || (mod & ~0xF0000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!hd || !n || (mod & ~0xF1000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     if (!tt_http_add_headers(h->headers, u8(hd, n == (DWORD)-1 ? -1 : (int)n), mod)) { tt_set_last_error(mod & 0x10000000 ? ERROR_WINHTTP(155) : ERROR_WINHTTP(153)); return FALSE; }
@@ -2496,14 +2495,14 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
 }
 static WINAPI BOOL tt_WinHttpTimeFromSystemTime(const tt_systemtime *st, WCHAR *out)
 {
-    if (!st || !out || !tt_mem_readable(st, sizeof *st) || !tt_mem_writable(out, 62 * sizeof(WCHAR)) ||
+    if (!st || !out || !tt_mem_readable(st, sizeof *st) || !tt_mem_writable(out, 62) ||
         st->wYear < 1601 || st->wMonth < 1 || st->wMonth > 12 || st->wDay < 1 || st->wDay > 31 ||
         st->wHour > 23 || st->wMinute > 59 || st->wSecond > 59 || st->wDayOfWeek > 6) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     char b[64]; tt_http_format_date(st, b);
-    size_t i = 0; for (; b[i] && i < 61; i++) out[i] = (WCHAR)b[i];
+    size_t i = 0; for (; b[i] && i < 30; i++) out[i] = (WCHAR)b[i];
     out[i] = 0;
     tt_set_last_error(0);   /* WinHTTP reports ERROR_SUCCESS on success */
     return TRUE;

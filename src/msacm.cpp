@@ -757,6 +757,7 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     if (!wsrc || !wdst || !tt_mem_readable(wsrc, 16) || !tt_mem_writable(wdst, cb ? cb : 16)) return MMSYSERR_INVALPARAM;
     Drv *drv = nullptr;
     if (had && !(drv = drv_open(had))) return MMSYSERR_INVALHANDLE;
+    if (cb < sizeof(WFX) - 2) return MMSYSERR_INVALPARAM;
     WFX s = {}, d = {};
     memcpy(&s, wsrc, sizeof s - 2);
     memcpy(&d, wdst, sizeof d - 2);

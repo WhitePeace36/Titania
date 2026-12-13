@@ -1035,13 +1035,13 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
 
 static WINAPI DWORD tt_PowerUnregisterSuspendResumeNotification(HANDLE h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return ERROR_INVALID_PARAMETER;
+    if (!h) return ERROR_INVALID_PARAMETER;
     auto *e = (PwrNotifyEntry *)h;
     {
         tt::ScopedLock lk(g_pwr_lock);
         auto it = g_live_pwr_notify.find(e);
-        if (it == g_live_pwr_notify.end() || e->magic != PWR_NOTIFY_MAGIC || e->kind != 1)
-            return e->magic == PWR_NOTIFY_MAGIC ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER;
+        if (it == g_live_pwr_notify.end()) return ERROR_INVALID_PARAMETER;
+        if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 1) return ERROR_INVALID_HANDLE;
         g_live_pwr_notify.erase(it);
     }
     tt::kill_magic(e->magic);
@@ -1072,13 +1072,13 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
 
 static WINAPI DWORD tt_PowerSettingUnregisterNotification(HANDLE h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return ERROR_INVALID_PARAMETER;
+    if (!h) return ERROR_INVALID_PARAMETER;
     auto *e = (PwrNotifyEntry *)h;
     {
         tt::ScopedLock lk(g_pwr_lock);
         auto it = g_live_pwr_notify.find(e);
-        if (it == g_live_pwr_notify.end() || e->magic != PWR_NOTIFY_MAGIC || e->kind != 2)
-            return e->magic == PWR_NOTIFY_MAGIC ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER;
+        if (it == g_live_pwr_notify.end()) return ERROR_INVALID_PARAMETER;
+        if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 2) return ERROR_INVALID_HANDLE;
         g_live_pwr_notify.erase(it);
     }
     tt::kill_magic(e->magic);
@@ -1106,7 +1106,7 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
     static void *vq_slot_;
     auto vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
     MBI_ mbi = {};
-    if (vq && vq((const void *)cb, &mbi, sizeof mbi) && mbi.State == 0x1000 && (mbi.Prot & 0xF0u))
+    if (vq && vq((const void *)cb, &mbi, sizeof mbi) && mbi.State == 0x1000 && (mbi.Prot & 0xF0u) && !(mbi.Prot & 0x100u))
         cb(mode, ctx);
     return S_OK;
 }

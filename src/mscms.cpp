@@ -1655,7 +1655,11 @@ static WINAPI BOOL tt_SetStandardColorSpaceProfileW(LPCWSTR machine, DWORD scs, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!profile_name || !tt_mem_readable(profile_name, sizeof(WCHAR)) || !profile_name[0]) {
+    if (profile_name && !tt_mem_readable(profile_name, sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!profile_name || !profile_name[0]) {
         tt::ScopedLock lk(g_cms_lock);
         g_standard_profiles.erase(scs);
         return TRUE;
@@ -2005,23 +2009,18 @@ static WINAPI BOOL tt_WcsGetDefaultColorProfileSize(int scope, LPCWSTR device, i
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (scope < 0 || scope > 1 || (device && dlen > 0)) {
-        std::string k = wcs_profile_key(scope, device, type, sub, id);
+    std::string k = wcs_profile_key(scope, device, type, sub, id);
+    {
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_wcs_default_profiles.find(k);
         if (it != g_wcs_default_profiles.end()) {
             *size = (DWORD)((it->second.size() + 1) * sizeof(WCHAR));
             return TRUE;
         }
+    }
+    if (scope < 0 || scope > 1 || (device && dlen > 0)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
-    }
-    std::string k = wcs_profile_key(scope, device, type, sub, id);
-    tt::ScopedLock lk(g_cms_lock);
-    auto it = g_wcs_default_profiles.find(k);
-    if (it != g_wcs_default_profiles.end()) {
-        *size = (DWORD)((it->second.size() + 1) * sizeof(WCHAR));
-        return TRUE;
     }
     *size = (DWORD)sizeof(u"" SRGB_NAME);
     return TRUE;
@@ -2035,33 +2034,25 @@ static WINAPI BOOL tt_WcsGetDefaultColorProfile(int scope, LPCWSTR device, int t
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (scope < 0 || scope > 1 || (device && dlen > 0)) {
-        std::string k = wcs_profile_key(scope, device, type, sub, id);
-        std::u16string prof;
-        bool found = false;
-        {
-            tt::ScopedLock lk(g_cms_lock);
-            auto it = g_wcs_default_profiles.find(k);
-            if (it != g_wcs_default_profiles.end()) { prof = it->second; found = true; }
-        }
-        if (!found) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-        DWORD need = (DWORD)((prof.size() + 1) * sizeof(WCHAR));
-        if (size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(buf, prof.c_str(), need);
-        return TRUE;
-    }
-    std::u16string prof = u"" SRGB_NAME;
+    std::u16string prof;
+    bool found = false;
     {
         std::string k = wcs_profile_key(scope, device, type, sub, id);
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_wcs_default_profiles.find(k);
-        if (it != g_wcs_default_profiles.end()) prof = it->second;
+        if (it != g_wcs_default_profiles.end()) { prof = it->second; found = true; }
+    }
+    if (!found) {
+        if (scope < 0 || scope > 1 || (device && dlen > 0)) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+        prof = u"" SRGB_NAME;
     }
     DWORD need = (DWORD)((prof.size() + 1) * sizeof(WCHAR));
     if (size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    free(srgb_path());
+    if (!found) free(srgb_path());
     memcpy(buf, prof.c_str(), need);
     return TRUE;
 }

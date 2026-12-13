@@ -526,6 +526,170 @@ static void test_ws2_32(void *noaccess)
     WSACleanup();
 }
 
+/* ---- 10. rev-867 regression checks (items 1-7) ---- */
+static void test_rev867_fixes(void *noaccess)
+{
+    /* 1. powrprof: register/unregister/double-unregister + cross-kind + PAGE_GUARD cb */
+    HMODULE hp = LoadLibraryA("powrprof.dll");
+    if (hp) {
+        typedef DWORD (WINAPI *fn_RegSR)(DWORD, HANDLE, HANDLE *);
+        typedef DWORD (WINAPI *fn_UnregSR)(HANDLE);
+        typedef DWORD (WINAPI *fn_UnregSet)(HANDLE);
+        typedef HRESULT (WINAPI *fn_RegEff)(ULONG, void *, void *, void **);
+        typedef HRESULT (WINAPI *fn_UnregEff)(void *);
+        fn_RegSR pRegSR = (fn_RegSR)GetProcAddress(hp, "PowerRegisterSuspendResumeNotification");
+        fn_UnregSR pUnregSR = (fn_UnregSR)GetProcAddress(hp, "PowerUnregisterSuspendResumeNotification");
+        fn_UnregSet pUnregSet = (fn_UnregSet)GetProcAddress(hp, "PowerSettingUnregisterNotification");
+        fn_RegEff pRegEff = (fn_RegEff)GetProcAddress(hp, "PowerRegisterForEffectivePowerModeNotifications");
+        fn_UnregEff pUnregEff = (fn_UnregEff)GetProcAddress(hp, "PowerUnregisterFromEffectivePowerModeNotifications");
+        if (pRegSR && pUnregSR && pUnregSet) {
+            struct { void *cb; void *ctx; } sp = { (void *)(ULONG_PTR)test_rev867_fixes, NULL };
+            HANDLE hsr = NULL;
+            CHECK(pRegSR(2 /* DEVICE_NOTIFY_CALLBACK */, &sp, &hsr) == ERROR_SUCCESS && hsr != NULL,
+                  "PowerRegisterSuspendResumeNotification succeeds");
+            if (hsr) {
+                CHECK(pUnregSet(hsr) == ERROR_INVALID_HANDLE,
+                      "PowerSettingUnregisterNotification(sr_handle) -> ERROR_INVALID_HANDLE");
+                CHECK(pUnregSR(hsr) == ERROR_SUCCESS, "PowerUnregisterSuspendResumeNotification succeeds");
+                CHECK(pUnregSR(hsr) == ERROR_INVALID_PARAMETER,
+                      "PowerUnregisterSuspendResumeNotification double-unregister -> ERROR_INVALID_PARAMETER (no UAF)");
+            }
+        }
+        if (pRegEff && pUnregEff) {
+            void *gp = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE | PAGE_GUARD);
+            if (gp) {
+                void *eh = NULL;
+                CHECK(pRegEff(1, gp, NULL, &eh) == S_OK && eh != NULL,
+                      "PowerRegisterForEffectivePowerModeNotifications skips PAGE_GUARD callback");
+                if (eh) pUnregEff(eh);
+                VirtualFree(gp, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /* 2. mscms: SetStandardColorSpaceProfileW unreadable ptr fails without erasing existing profile */
+    HMODULE hm = LoadLibraryA("mscms.dll");
+    if (hm && noaccess) {
+        typedef BOOL (WINAPI *fn_SetStdW)(LPCWSTR, DWORD, LPWSTR);
+        typedef BOOL (WINAPI *fn_GetStdW)(LPCWSTR, DWORD, LPWSTR, DWORD *);
+        fn_SetStdW pSet = (fn_SetStdW)GetProcAddress(hm, "SetStandardColorSpaceProfileW");
+        fn_GetStdW pGet = (fn_GetStdW)GetProcAddress(hm, "GetStandardColorSpaceProfileW");
+        if (pSet && pGet) {
+            WCHAR orig[MAX_PATH] = { 0 }, after[MAX_PATH] = { 0 };
+            DWORD sz = sizeof(orig);
+            CHECK(pSet(NULL, 0x73524742u /* LCS_sRGB */, (LPWSTR)L"rev867_keep.icm"),
+                  "SetStandardColorSpaceProfileW seed");
+            sz = sizeof(orig);
+            CHECK(pGet(NULL, 0x73524742u, orig, &sz), "GetStandardColorSpaceProfileW seed");
+            SetLastError(SENTINEL);
+            CHECK(!pSet(NULL, 0x73524742u, (LPWSTR)noaccess) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "SetStandardColorSpaceProfileW unreadable ptr -> ERROR_INVALID_PARAMETER");
+            sz = sizeof(after);
+            CHECK(pGet(NULL, 0x73524742u, after, &sz) && wcscmp(orig, after) == 0,
+                  "SetStandardColorSpaceProfileW unreadable ptr did not erase profile");
+            pSet(NULL, 0x73524742u, NULL);
+        }
+    }
+
+    /* 3 & 4. winhttp: COALESCE_WITH_SEMICOLON, AUTOMATIC_CHUNKING, and 62-byte guard boundary */
+    HMODULE hw = LoadLibraryA("winhttp.dll");
+    if (hw) {
+        typedef HANDLE (WINAPI *fn_Open)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+        typedef HANDLE (WINAPI *fn_Conn)(HANDLE, LPCWSTR, WORD, DWORD);
+        typedef HANDLE (WINAPI *fn_OpenReq)(HANDLE, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+        typedef BOOL (WINAPI *fn_AddHdr)(HANDLE, LPCWSTR, DWORD, DWORD);
+        typedef BOOL (WINAPI *fn_Close)(HANDLE);
+        typedef BOOL (WINAPI *fn_TimeFrom)(const SYSTEMTIME *, LPWSTR);
+        fn_Open pOpen = (fn_Open)GetProcAddress(hw, "WinHttpOpen");
+        fn_Conn pConn = (fn_Conn)GetProcAddress(hw, "WinHttpConnect");
+        fn_OpenReq pReq = (fn_OpenReq)GetProcAddress(hw, "WinHttpOpenRequest");
+        fn_AddHdr pAdd = (fn_AddHdr)GetProcAddress(hw, "WinHttpAddRequestHeaders");
+        fn_Close pClose = (fn_Close)GetProcAddress(hw, "WinHttpCloseHandle");
+        fn_TimeFrom pTime = (fn_TimeFrom)GetProcAddress(hw, "WinHttpTimeFromSystemTime");
+        if (pOpen && pConn && pReq && pAdd && pClose) {
+            HANDLE s = pOpen(L"w867", 0, NULL, NULL, 0);
+            HANDLE c = s ? pConn(s, L"example.com", 80, 0) : NULL;
+            HANDLE r = c ? pReq(c, L"POST", L"/", NULL, NULL, NULL, 0x200u /* WINHTTP_FLAG_AUTOMATIC_CHUNKING */) : NULL;
+            CHECK(r != NULL, "WinHttpOpenRequest accepts WINHTTP_FLAG_AUTOMATIC_CHUNKING");
+            if (r) {
+                CHECK(pAdd(r, L"X-Test: a", (DWORD)-1, 0x20000000u | 0x01000000u /* ADD | COALESCE_WITH_SEMICOLON */),
+                      "WinHttpAddRequestHeaders accepts COALESCE_WITH_SEMICOLON");
+                pClose(r);
+            }
+            if (c) pClose(c);
+            if (s) pClose(s);
+        }
+        if (pTime) {
+            BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (pages) {
+                DWORD oldp = 0;
+                if (VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp)) {
+                    WCHAR *exact62 = (WCHAR *)(pages + 4096 - 62);
+                    SYSTEMTIME st = { 2026, 12, 0, 13, 6, 0, 0, 0 };
+                    SetLastError(SENTINEL);
+                    CHECK(pTime(&st, exact62) && GetLastError() == 0,
+                          "WinHttpTimeFromSystemTime succeeds with exact 62-byte buffer before PAGE_NOACCESS");
+                }
+                VirtualFree(pages, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /* 5. rsaenh: CPDeriveKey accepts CRYPT_SERVER (0x0400) */
+    HMODULE hr = LoadLibraryA("rsaenh.dll");
+    if (hr) {
+        typedef BOOL (WINAPI *fn_CPDeriveKey)(ULONG_PTR, DWORD, ULONG_PTR, DWORD, ULONG_PTR *);
+        fn_CPDeriveKey pDer = (fn_CPDeriveKey)GetProcAddress(hr, "CPDeriveKey");
+        if (pDer) {
+            ULONG_PTR out = 0;
+            SetLastError(SENTINEL);
+            CHECK(!pDer(0, 0, 0, 0x0400u /* CRYPT_SERVER */, &out) && GetLastError() == 0x80090001u /* NTE_BAD_UID */,
+                  "CPDeriveKey accepts CRYPT_SERVER flag -> reaches NTE_BAD_UID");
+        }
+    }
+
+    /* 6. msacm32: acmFormatSuggest short cb (1 <= cb < 16) before guard page */
+    HMODULE ha = LoadLibraryA("msacm32.dll");
+    if (ha) {
+        typedef UINT (WINAPI *fn_Suggest)(HANDLE, const void *, void *, DWORD, DWORD);
+        fn_Suggest pSug = (fn_Suggest)GetProcAddress(ha, "acmFormatSuggest");
+        if (pSug) {
+            BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (pages) {
+                DWORD oldp = 0;
+                if (VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp)) {
+                    BYTE wsrc[18] = { 1, 0, 1, 0, 0x44, 0xac, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0, 0, 0 };
+                    void *short4 = pages + 4096 - 4;
+                    CHECK(pSug(NULL, wsrc, short4, 4, 0) == 11 /* MMSYSERR_INVALPARAM */,
+                          "acmFormatSuggest cb=4 before PAGE_NOACCESS -> INVALPARAM without over-read");
+                }
+                VirtualFree(pages, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /* 7. dwmapi: DwmSetIconicThumbnail & LivePreviewBitmap set GLE=1400 even when dwSITFlags==0 */
+    HMODULE hd = LoadLibraryA("dwmapi.dll");
+    if (hd) {
+        typedef HRESULT (WINAPI *fn_Thumb)(HWND, HANDLE, DWORD);
+        typedef HRESULT (WINAPI *fn_Live)(HWND, HANDLE, const POINT *, DWORD);
+        fn_Thumb pThumb = (fn_Thumb)GetProcAddress(hd, "DwmSetIconicThumbnail");
+        fn_Live pLive = (fn_Live)GetProcAddress(hd, "DwmSetIconicLivePreviewBitmap");
+        if (pThumb) {
+            SetLastError(SENTINEL);
+            CHECK(pThumb((HWND)(ULONG_PTR)0xdead, (HANDLE)(ULONG_PTR)1, 0) == E_INVALIDARG &&
+                  GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
+                  "DwmSetIconicThumbnail(bad_hwnd, hbmp, 0) -> E_INVALIDARG + GLE 1400");
+        }
+        if (pLive) {
+            SetLastError(SENTINEL);
+            CHECK(pLive((HWND)(ULONG_PTR)0xdead, (HANDLE)(ULONG_PTR)1, NULL, 0) == E_INVALIDARG &&
+                  GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
+                  "DwmSetIconicLivePreviewBitmap(bad_hwnd, hbmp, NULL, 0) -> E_INVALIDARG + GLE 1400");
+        }
+    }
+}
+
 int main(void)
 {
     void *noaccess = alloc_noaccess();
@@ -540,6 +704,7 @@ int main(void)
     test_wtsapi32(noaccess);
     test_winhttp(noaccess);
     test_ws2_32(noaccess);
+    test_rev867_fixes(noaccess);
 
     if (noaccess) VirtualFree(noaccess, 0, MEM_RELEASE);
 

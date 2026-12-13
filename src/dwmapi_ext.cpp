@@ -187,9 +187,9 @@ static WINAPI LONG tt_DwmUpdateThumbnailProperties(HANDLE hThumbnailId, const DW
 
 static WINAPI LONG tt_DwmSetIconicLivePreviewBitmap(HWND hwnd, HANDLE hbmp, const POINT *pptClient, DWORD dwSITFlags)
 {
-    if (!hwnd) return DWM_E_INVALIDARG;
+    if (!hwnd || !hbmp) return DWM_E_INVALIDARG;
     if (!tt_window_get(hwnd)) {
-        if (dwSITFlags) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return DWM_E_INVALIDARG;
     }
     if (!is_valid_bitmap(hbmp) || (dwSITFlags & ~1u)) return DWM_E_INVALIDARG;
@@ -209,9 +209,9 @@ static WINAPI LONG tt_DwmSetIconicLivePreviewBitmap(HWND hwnd, HANDLE hbmp, cons
 
 static WINAPI LONG tt_DwmSetIconicThumbnail(HWND hwnd, HANDLE hbmp, DWORD dwSITFlags)
 {
-    if (!hwnd) return DWM_E_INVALIDARG;
+    if (!hwnd || !hbmp) return DWM_E_INVALIDARG;
     if (!tt_window_get(hwnd)) {
-        if (dwSITFlags) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return DWM_E_INVALIDARG;
     }
     if (!is_valid_bitmap(hbmp) || (dwSITFlags & ~1u)) return DWM_E_INVALIDARG;
