@@ -326,11 +326,12 @@ static void peb_init(void)
     *(void **)(tt_peb + PEB_GdiSharedHandleTable) = tt_gdi_shared_table_init();
     HANDLE proc_heap = tt_get_process_heap();
     *(HANDLE *)(tt_peb + PEB_ProcessHeap) = proc_heap;
-    static HANDLE peb_process_heaps[16];
-    peb_process_heaps[0] = proc_heap;
+    /* shortcut: HeapCreate/HeapDestroy do not update PEB->NumberOfHeaps / ProcessHeaps yet */
+    HANDLE *peb_heaps = (HANDLE *)(tt_peb + PEB_ProcessHeapsArray);
+    peb_heaps[0] = proc_heap;
     *(ULONG *)(tt_peb + PEB_NumberOfHeaps) = 1;
-    *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = 16;
-    *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_process_heaps;
+    *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = PEB_ProcessHeapsCap;
+    *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_heaps;
     tt_crt_ioinfo_init();   /* block0 on the <8 TB process heap before tt_crt_inherit_fds */
     DWORD pp_err = 0;
     RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)tt_virtual_alloc(
@@ -597,6 +598,7 @@ void tt_thread_unref(tt_thread *t)
 {
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
     pe_thread_gone(t);
+    tt_apc_drain_free(t);
     tt_dr_clear(t);   /* its breakpoints' descriptors, also when it did not end by itself (TerminateThread; review 157 L7) */
     free(t->susp_ctx); free(t->susp_shown); free(t->init_ctx); free(t->description);
     t->susp_ctx = NULL; t->susp_shown = NULL; t->init_ctx = NULL; t->description = NULL;
@@ -736,6 +738,7 @@ static void thread_free_memory(tt_thread *t)
     free(*(void **)(t->teb + TEB_TlsExpansionSlots));
     free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;
+    __atomic_store_n(&t->teb, (uint8_t *)NULL, __ATOMIC_RELEASE);
     if (t->tls_blocks) { for (int i = 0; i < 64; i++) free(t->tls_blocks[i]); free(t->tls_blocks); t->tls_blocks = NULL; }
     free(t->init_ctx); t->init_ctx = NULL;
     if (t->owned_stack) {

@@ -1398,6 +1398,17 @@ bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR 
     if (t == tt_current()) run_special_apcs(t);
     return true;
 }
+static void free_apc_list(struct tt_apc **slot)
+{
+    struct tt_apc *a = __atomic_exchange_n(slot, (struct tt_apc *)NULL, __ATOMIC_ACQ_REL);
+    while (a) { struct tt_apc *next = a->next; free(a); a = next; }
+}
+void tt_apc_drain_free(tt_thread *t)
+{
+    if (!t) return;
+    free_apc_list(&t->apcs);
+    free_apc_list(&t->special_apcs);
+}
 void tt_alert_thread(tt_thread *t)
 {
     __atomic_store_n(&t->user_alerted, 1, __ATOMIC_RELEASE);
@@ -1893,6 +1904,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
+        if (__builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
         bool apc_first = alertable && apc_pending(me);   /* wait_core ends the wait for it before taking the object */
         if (!apc_first && obj_maybe_signaled(o, me->tid)) {
             olock(o);
@@ -1952,6 +1964,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
+        if (__builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
         bool apc_first = alertable && apc_pending(me);   /* wait_core ends the wait for it before taking the object */
         if (!apc_first && obj_maybe_signaled(o, me->tid)) {
             olock(o);
@@ -2125,20 +2138,16 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 static WINAPI __attribute__((noinline, cold)) void ms_sched_yield(void) { sched_yield(); }
 static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL alertable)
 {
-    if (alertable) {
-        DWORD err;
-        struct timespec ts;
-        DWORD r = wait_core(NULL, 0, false, ms_to_rel(ms, &ts), true, NULL, NULL, &err);
-        return r == WAIT_IO_COMPLETION ? r : 0;
+    if (!alertable && ms == 0) {
+        tt_thread *me = tt_current();
+        if (me && __builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
+        ms_sched_yield();
+        return 0;
     }
-    tt_thread *me = tt_current();
-    if (me && __builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
-    if (ms == 0) { ms_sched_yield(); return 0; }
-    if (ms == INFINITE) for (;;) pause();
-    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
-    while (nanosleep(&ts, &ts) && errno == EINTR) {}
-    if (me && __builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
-    return 0;
+    DWORD err;
+    struct timespec ts;
+    DWORD r = wait_core(NULL, 0, false, ms_to_rel(ms, &ts), alertable != 0, NULL, NULL, &err);
+    return (alertable && r == WAIT_IO_COMPLETION) ? r : 0;
 }
 static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 {
@@ -2156,37 +2165,26 @@ static WINAPI void tt_Sleep(DWORD ms) { tt_SleepEx(ms, FALSE); }
 
 /* NtDelayExecution: interval in 100ns, negative = relative. Used by games for precise sleeps. */
 /* Alertable: queued APCs run and the call returns STATUS_USER_APC (exact 100 ns precision). */
-static __attribute__((noinline)) NTSTATUS delay_alertable(int64_t v)
+static __attribute__((noinline)) NTSTATUS delay_wait(int64_t v, bool alertable)
 {
     struct timespec ts;
     const struct timespec *prel = nt_timeout_val_to_rel(v, &ts);
     DWORD err;
-    DWORD wr = wait_core(NULL, 0, false, prel, true, NULL, NULL, &err);
+    DWORD wr = wait_core(NULL, 0, false, prel, alertable, NULL, NULL, &err);
+    if (!alertable) return 0;
     return wr == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : wr == 0x101 ? 0x101 /* STATUS_ALERTED */ : 0;
 }
 static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *interval)
 {
     int64_t v = 0; NTSTATUS st = 0;
     if (!tt_probe_read_i64(interval, &v, &st)) return st;
-    if (alertable) return delay_alertable(v);
-    if (v == 0) { sched_yield(); return 0; }
-    struct timespec ts;
-    /* an interval the clock cannot hold (INT64_MIN, a far-future time) is "forever": on i386 its seconds
-     * wrapped in the 32-bit time_t and the sleep ended at once or after some unrelated time */
-    if (v < 0) {
-        uint64_t u = 0 - (uint64_t)v;
-        if (sizeof(time_t) == 4 && u / 10000000 >= 0x7FFFFFFF) for (;;) pause();
-        ts.tv_sec = (time_t)(u / 10000000); ts.tv_nsec = (long)(u % 10000000) * 100;
-        while (clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, &ts) == EINTR) {}
-    } else {
-        LONGLONG unix100 = v - 116444736000000000LL;
-        /* (i386's 32-bit time_t only, audit2 9.15: on x86-64 a legal time past 2038 slept forever) */
-        if (sizeof(time_t) == 4 && unix100 / 10000000 >= 0x7FFFFFFF) for (;;) pause();
-        if (unix100 < 0) return 0;
-        ts.tv_sec = (time_t)(unix100 / 10000000); ts.tv_nsec = (long)(unix100 % 10000000) * 100;
-        while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+    if (!alertable && v == 0) {
+        tt_thread *me = tt_current();
+        if (me && __builtin_expect(special_apc_pending(me), 0)) run_special_apcs(me);
+        sched_yield();
+        return 0;
     }
-    return 0;
+    return delay_wait(v, alertable != 0);
 }
 
 /* ------------------------------------------------------------------ thread objects */

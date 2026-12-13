@@ -492,8 +492,11 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
  * bytes of the PEB page; nothing else may use that tail. */
 struct tt_peb_bitmap { unsigned int bits; unsigned int *buf; };   /* RTL_BITMAP: 8 bytes on i386, 16 on x64 */
 #define PEB_TlsBitmapHeaders  (PEB_SIZE - 2 * sizeof(tt_peb_bitmap))
+#define PEB_ProcessHeapsCap   16
+#define PEB_ProcessHeapsArray (PEB_TlsBitmapHeaders - PEB_ProcessHeapsCap * sizeof(void *))
 static_assert(sizeof(tt_peb_bitmap) == 2 * sizeof(void *), "RTL_BITMAP layout");
-static_assert(PEB_TlsBitmapHeaders >= PEB_TlsExpansionBitmapBits + 128, "the TLS bitmap headers lie above every PEB field");
+static_assert(PEB_ProcessHeapsArray >= PEB_TlsExpansionBitmapBits + 128, "ProcessHeaps and TLS bitmap headers lie above every PEB field");
+static_assert(PEB_ProcessHeapsArray >= PEB_SessionId + 8, "ProcessHeaps lies above PEB_SessionId");
 
 #define TEB_SIZE              0x2000   /* also on 32-bit: the tt_thread pointer lives at 0x1FF8 */
 #define TEB_ExceptionList     0x000
@@ -1399,6 +1402,7 @@ bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/
 extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
 bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too; false: out of memory */
 bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
+void tt_apc_drain_free(tt_thread *t);
 void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
 void tt_run_apcs(void);                                                         /* drain calling thread's queued user APCs without touching user_alerted */
 /* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a

@@ -655,8 +655,13 @@ NTSTATUS tt_nt_set_context_thread_internal(HANDLE ht, const CONTEXT *ctx)
 {
     return nt_set_context_thread_impl(ht, ctx, false);
 }
-static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
+    if (special) {
+#if !TT_64
+        return ST_NOT_SUPPORTED;
+#endif
+    }
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
@@ -670,6 +675,11 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, void *fn, ULONG
             return ST_OBJECT_TYPE_MISMATCH;
     }
     if (!fn) return ST_INVALID_PARAMETER;
+    if (special) {
+        if (!r->u.thread.t) return ST_NOT_SUPPORTED;
+        if (__atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE))
+            return (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */;
+    }
     if (res && __atomic_exchange_n(&res->nt_busy, 1u, __ATOMIC_ACQ_REL) != 0)
         return (NTSTATUS)0xC00000F0u /* STATUS_INVALID_PARAMETER_2 */;
     apc3 *a = (apc3 *)malloc(sizeof *a);
@@ -680,6 +690,15 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, void *fn, ULONG
     a->fn = (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn;
     a->a1 = a1; a->a2 = a2; a->a3 = a3;
     a->reserve = res.get();
+    if (special) {
+        if (!tt_queue_special_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a)) {
+            if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
+            free(a);
+            return ST_NO_MEMORY;
+        }
+        res.release();
+        return ST_SUCCESS;
+    }
     API(qa, "kernel32", QueueUserAPC, DWORD (WINAPI *QueueUserAPC_t)(void *, HANDLE, ULONG_PTR));
     KeepLastError keep;
     if (!qa((void *)apc3_thunk, h, (ULONG_PTR)a)) {
@@ -693,18 +712,18 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, void *fn, ULONG
 }
 static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    return queue_apc_with_reserve(h, nullptr, fn, a1, a2, a3);
+    return queue_apc_with_reserve(h, nullptr, false, fn, a1, a2, a3);
 }
 /* reserve: a UserApc reserve object or, in Ex on Windows 10 1809+, QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (1) */
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    if ((ULONG_PTR)reserve == 1) return queue_apc_with_reserve(h, nullptr, fn, a1, a2, a3);
-    return queue_apc_with_reserve(h, reserve, fn, a1, a2, a3);
+    if ((ULONG_PTR)reserve == 1) return queue_apc_with_reserve(h, nullptr, true, fn, a1, a2, a3);
+    return queue_apc_with_reserve(h, reserve, false, fn, a1, a2, a3);
 }
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     if (flags & ~1u) return ST_INVALID_PARAMETER;
-    return queue_apc_with_reserve(h, reserve, fn, a1, a2, a3);
+    return queue_apc_with_reserve(h, reserve, (flags & 1u) != 0, fn, a1, a2, a3);
 }
 /* delivers the calling thread's queued APCs and consumes its user-mode alert flag */
 static WINAPI NTSTATUS tt_NtTestAlert(void)

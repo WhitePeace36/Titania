@@ -2892,10 +2892,15 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         t = href->u.thread.t;
         remote = !t && tt_thread_obj_remote(href.get());
         if (!t && !remote) return ST_INVALID_HANDLE;
-        DWORD want = (cls == 0 || cls == 1 || cls == 9 || cls == 20 || cls == 23 || cls == 30 || cls == 33 || cls == 38 || cls == 41)
-                     ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */
-                     : 0x0040u /* THREAD_QUERY_INFORMATION */;
-        if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;   /* (every class above) */
+        if (cls == 26) {   /* ThreadTebInformation requires BOTH THREAD_GET_CONTEXT | THREAD_SET_CONTEXT */
+            DWORD a = tt_handle_access(h);
+            if (a && (a & 0x18u) != 0x18u) return ST_ACCESS_DENIED;
+        } else {
+            DWORD want = (cls == 0 || cls == 1 || cls == 9 || cls == 20 || cls == 23 || cls == 30 || cls == 33 || cls == 38 || cls == 41)
+                         ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */
+                         : 0x0040u /* THREAD_QUERY_INFORMATION */;
+            if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;   /* (every class above) */
+        }
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
@@ -3009,15 +3014,24 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         static_assert(sizeof(TTI) == (TT_64 ? 16 : 12), "THREAD_TEB_INFORMATION");
         TTI ti = {};
         memcpy(&ti, b, sizeof ti);
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE))
+            return (NTSTATUS_)0xC000004Bu;   /* STATUS_THREAD_IS_TERMINATING */
+        uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
         constexpr ULONG teb_lim = TT_64 ? 0x1838u : 0x1000u;
-        if (!t->teb || ti.TebOffset > teb_lim || ti.BytesToRead > teb_lim - ti.TebOffset)
+        if (!teb || ti.TebOffset > teb_lim || ti.BytesToRead > teb_lim - ti.TebOffset)
             return ST_INVALID_PARAMETER;
         if (ti.BytesToRead) {
             if (probe_guest) {
                 NTSTATUS pst = 0;
                 if (!tt_probe_write_range(ti.TebInformation, ti.BytesToRead, &pst)) return (NTSTATUS_)pst;
             } else if (!ti.TebInformation) return ST_ACCESS_VIOLATION;
-            memcpy(ti.TebInformation, (const uint8_t *)t->teb + ti.TebOffset, ti.BytesToRead);
+            uint8_t *dst = (uint8_t *)ti.TebInformation;
+            for (ULONG i = 0; i < ti.BytesToRead; i++) {
+                uint8_t v = 0;
+                if (!tt_peek_u8(teb + ti.TebOffset + i, &v))
+                    return (NTSTATUS_)0xC000004Bu;   /* STATUS_THREAD_IS_TERMINATING */
+                dst[i] = v;
+            }
         }
         if (ret) { ULONG r = ti.BytesToRead; memcpy(ret, &r, sizeof r); }
         return ST_SUCCESS;
@@ -5298,9 +5312,9 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
     if (self_process(h)) {
         struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
         uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
-        uintptr_t end = (uintptr_t)addr + n;
+        uintptr_t last = (uintptr_t)addr + n - 1;
         bool retried_lazy = false;
-        for (uintptr_t cur = a; cur < end; ) {
+        for (uintptr_t cur = a; ; ) {
             MBI_ m;
             DWORD vq_err = 0;
             bool ok_q = tt_virtual_query((const void *)cur, &m, sizeof m, &vq_err) != 0;
@@ -5315,7 +5329,7 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
                 return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY */
             }
             uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
-            if (next <= cur || next >= end) break;
+            if (next <= cur || next - 1 >= last) break;
             cur = next;
         }
     }

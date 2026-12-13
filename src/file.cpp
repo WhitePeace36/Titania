@@ -275,7 +275,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    const char *dp = (!strncmp(wpath, "\\\\?\\", 4) || !strncmp(wpath, "\\\\.\\", 4)) ? wpath + 4 : wpath;
+    const char *dp = !strncmp(wpath, "\\\\?\\", 4) ? wpath + 4 : wpath;
     if (((dp[0] | 0x20) >= 'a' && (dp[0] | 0x20) <= 'z') && dp[1] == ':' && !drive_present((dp[0] | 0x20) - 'a')) {
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return INVALID_HANDLE_VALUE;

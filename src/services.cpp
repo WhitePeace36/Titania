@@ -648,14 +648,16 @@ bool view_of(const svc_handle &h, view &v)
 {
     if (h.builtin >= 0) {
         const std_svc &b = builtins[h.builtin];
-        v.name = b.name; v.display = b.display; v.binary = b.binary; v.account = builtin_account(b); v.description = b.display;
+        v.name = b.name; v.display = b.display; v.binary = b.binary;
+        v.account = is_driver_type(b.type) ? "" : builtin_account(b);
+        v.description = b.display;
         if (b.group) v.group = b.group;
         v.type = b.type; v.start = b.start; v.error = 1;
         v.st = status{};
         v.st.type = b.type;
         bool run = b.running || builtin_started[h.builtin];
         v.st.state = run ? SVC_RUNNING : SVC_STOPPED; v.st.controls = run ? b.controls : 0;
-        v.shared = run;
+        v.shared = run && !is_driver_type(b.type);
         if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; v.shared = false; } }
         /* svchost split (Windows 10 1703+): a running shared service has its own svchost and reports
          * OWN | SHARE (Windows 26100 EventLog: 0x30, oracle p13.scm.evlog_status) */

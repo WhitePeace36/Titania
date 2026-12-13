@@ -117,6 +117,8 @@ static void test_volume_and_device_opens(HMODULE nt)
     }
 }
 
+static DWORD WINAPI noop_worker(LPVOID arg) { (void)arg; return 0; }
+
 static void test_ntquery_parity(HMODULE nt)
 {
     NtQueryVirtualMemory_t pQVM = (NtQueryVirtualMemory_t)(void *)GetProcAddress(nt, "NtQueryVirtualMemory");
@@ -215,11 +217,32 @@ static void test_ntquery_parity(HMODULE nt)
 #else
         CHECK(sst == (NTSTATUS)0xC000000D && trl == 0xdead);
 #endif
+        /* Access check: handle without THREAD_GET_CONTEXT|THREAD_SET_CONTEXT -> STATUS_ACCESS_DENIED */
+        HANDLE hro = OpenThread(THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
+        if (hro) {
+            CHECK(pQIT(hro, 26, &ti, sizeof ti, &trl) == (NTSTATUS)0xC0000022);
+            CloseHandle(hro);
+        }
+        /* Exited thread -> STATUS_THREAD_IS_TERMINATING (no dangling TEB read) */
+        HANDLE hdone = CreateThread(NULL, 0, noop_worker, NULL, 0, NULL);
+        CHECK(hdone != NULL);
+        if (hdone) {
+            WaitForSingleObject(hdone, 2000);
+            CHECK(pQIT(hdone, 26, &ti, sizeof ti, &trl) == (NTSTATUS)0xC000004B);
+            CloseHandle(hdone);
+        }
     }
 }
 
 static volatile LONG g_sapc_cnt;
 static void CALLBACK sapc_cb(ULONG_PTR p) { InterlockedExchangeAdd(&g_sapc_cnt, (LONG)p); }
+static void CALLBACK sapc_set_ev(ULONG_PTR p) { SetEvent((HANDLE)p); }
+static DWORD WINAPI sapc_inf_worker(LPVOID arg)
+{
+    SetEvent((HANDLE)arg);
+    Sleep(INFINITE);
+    return 0;
+}
 static DWORD WINAPI sapc_worker(LPVOID arg)
 {
     HANDLE *evs = (HANDLE *)arg;
@@ -318,6 +341,17 @@ static void test_vm_section_rvm_direx_apc(HMODULE nt)
 #ifdef _WIN64
             CHECK(ok && g_sapc_cnt == 7);
             (void)gle;
+            /* Special APC wakes non-alertable Sleep(INFINITE) immediately */
+            HANDLE ev_r = CreateEventW(NULL, TRUE, FALSE, NULL);
+            HANDLE ev_d = CreateEventW(NULL, TRUE, FALSE, NULL);
+            HANDLE hinf = CreateThread(NULL, 0, sapc_inf_worker, ev_r, 0, NULL);
+            WaitForSingleObject(ev_r, 2000);
+            Sleep(10);
+            CHECK(pQApc2(sapc_set_ev, hinf, (ULONG_PTR)ev_d, 1u));
+            CHECK(WaitForSingleObject(ev_d, 2000) == WAIT_OBJECT_0);
+            TerminateThread(hinf, 0);
+            WaitForSingleObject(hinf, 2000);
+            CloseHandle(hinf); CloseHandle(ev_r); CloseHandle(ev_d);
 #else
             CHECK(!ok && gle == ERROR_NOT_SUPPORTED && g_sapc_cnt == 0);
 #endif
@@ -356,6 +390,9 @@ static void test_ac_peb_ldr_sysdbg_rtl(HMODULE nt)
         BYTE *buf = (BYTE *)calloc(1, need + 4096);
         DWORD sz = need + 4096; need = 0; cnt = 0; res = 0;
         CHECK(EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_STATE_ALL, buf, sz, &need, &cnt, &res, NULL) && cnt > 0);
+        const ENUM_SERVICE_STATUS_PROCESSW *ents = (const ENUM_SERVICE_STATUS_PROCESSW *)buf;
+        for (DWORD i = 0; i < cnt; i++)
+            CHECK(ents[i].ServiceStatusProcess.dwProcessId == 0);
         free(buf);
         CloseServiceHandle(scm);
     }
@@ -371,7 +408,11 @@ static void test_ac_peb_ldr_sysdbg_rtl(HMODULE nt)
         uint32_t nh = *(uint32_t *)(peb + 0x88u);
         HANDLE *phs = *(HANDLE **)(peb + 0x90u);
 #endif
-        CHECK(nh >= 1 && phs != NULL && phs[0] == GetProcessHeap());
+        MEMORY_BASIC_INFORMATION hmbi;
+        memset(&hmbi, 0, sizeof hmbi);
+        CHECK(nh >= 1 && phs != NULL && phs[0] == GetProcessHeap() &&
+              VirtualQuery(phs, &hmbi, sizeof hmbi) != 0 &&
+              hmbi.State == MEM_COMMIT && hmbi.Type == MEM_PRIVATE);
     }
 
     /* LdrGetProcedureAddress case-sensitive missing name -> 0xC0000139 */
@@ -401,6 +442,8 @@ static void test_ac_peb_ldr_sysdbg_rtl(HMODULE nt)
         CHECK(pExpr(&e, &n1, TRUE, NULL) && pExpr(&e, &n2, TRUE, NULL) && !pExpr(&e, &n3, TRUE, NULL));
         init_us(&e, L"A>.TXT"); init_us(&n1, L"ab.txt"); init_us(&n2, L"a.txt"); init_us(&n3, L"abc.txt");
         CHECK(pExpr(&e, &n1, TRUE, NULL) && pExpr(&e, &n2, TRUE, NULL) && !pExpr(&e, &n3, TRUE, NULL));
+        init_us(&e, L"A>>.C"); init_us(&n1, L"a.b.c");
+        CHECK(pExpr(&e, &n1, TRUE, NULL));
         init_us(&e, L"FOO\""); init_us(&n1, L"foo."); init_us(&n2, L"foo"); init_us(&n3, L"fooa");
         CHECK(pExpr(&e, &n1, TRUE, NULL) && pExpr(&e, &n2, TRUE, NULL) && !pExpr(&e, &n3, TRUE, NULL));
     }

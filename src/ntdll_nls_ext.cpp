@@ -838,7 +838,7 @@ bool wildcard_match(const WCHAR *expr, size_t elen, const WCHAR *name, size_t nl
             for (size_t i = 0; i <= nlen; i++) {
                 if (!cur[i]) continue;
                 if (i == nlen) nxt[nlen] = 1;
-                else if (name[i] == u'.') nxt[i] = 1;
+                else if (name[i] == u'.' && (int)i == last_dot) nxt[i] = 1;
                 else nxt[i + 1] = 1;
             }
         } else if (ec == u'"') {
