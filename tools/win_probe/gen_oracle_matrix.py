@@ -126,6 +126,21 @@ DENIED_NAME_PATTERNS = (
     'NetUseAdd', 'NCryptDeleteKey', 'NCryptCreatePersistedKey',
     'BCryptRegisterProvider', 'BCryptUnregisterProvider',
     'WSCWriteProviderOrder',
+    # Network / IP stack / Winsock catalog / WFP / RAS / ETW / volume system-wide mutators
+    # (critical on elevated GitHub Actions runners where SetIpTTL(1) severs VM network!)
+    'SetIp*', 'DeleteIp*', 'DeleteIP*', 'FlushIp*', 'CreateIp*', 'SetIf*', 'SetTcp*',
+    'SetPerTcp*', 'IpRelease*', 'IpRenew*', 'AddIPAddress', 'EnableRouter', 'UnenableRouter',
+    'DnsFlush*', 'FwpmFilterAdd*', 'FwpmSubLayerAdd*', 'WSCDeinstall*', 'WSCEnable*',
+    'WSCInstall*', 'WSCUpdate*', 'WinHttpSetDefaultProxyConfiguration',
+    'RasDelete*', 'RasHangUp*', 'RasRename*', 'RasSet*', 'WNetCancel*',
+    'Net*Del*', 'NetGroupAdd*', 'NetrJobAdd', 'NetrJobDel',
+    'ClearEventLog*', 'ControlTrace*', 'FlushTrace*', 'StopTrace*',
+    'DefineDosDevice*', 'DeleteVolumeMountPoint*', 'SetVolume*', 'SetLocaleInfo*',
+    'SetSystemFileCacheSize', 'SetSystemCursor', 'PowerSetRequest',
+    'NtSetDefaultLocale', 'ZwSetDefaultLocale', 'NtSetDefaultUILanguage', 'ZwSetDefaultUILanguage',
+    'NtSetTimerResolution', 'ZwSetTimerResolution', 'NtSetThreadExecutionState', 'ZwSetThreadExecutionState',
+    'NtSetVolumeInformationFile', 'ZwSetVolumeInformationFile',
+    'SetServiceBits', 'SetServiceObjectSecurity', 'SetServiceA', 'SetServiceW',
     # Modal UI / interactive input / display
     'MessageBox*', 'DialogBox*', 'TaskDialog*', 'ChooseColor*', 'ChooseFont*',
     'GetOpenFileName*', 'GetSaveFileName*', 'PageSetupDlg*', 'PrintDlg*',
