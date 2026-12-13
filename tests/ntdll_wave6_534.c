@@ -679,11 +679,12 @@ static void test_memstream(HMODULE ntdll)
             cb_w.QuadPart = 0;
             HRESULT phr = pstm->lpVtbl->CopyTo(pstm, (IStreamT *)&sink, req, &cb_r, &cb_w);
             CHECK(phr < 0, "Partial OOP CopyTo returns failure hr=0x%lx", (unsigned long)phr);
-            CHECK(cb_r.QuadPart == 32 && cb_w.QuadPart == 32 && sink.pos == 32 &&
-                  memcmp(sink.buf, "PARTIAL_OOP_COPY_TEST_BYTES_1234", 32) == 0,
-                  "Partial OOP CopyTo wrote 32 readable bytes (r=%llu w=%llu pos=%lu)",
+            /* Win 10.0.26100 (p21.mem.rvm.partial_cross): a single NtReadVirtualMemory spanning
+             * a readable page and PAGE_NOACCESS fails atomically with STATUS_PARTIAL_COPY, nr=0. */
+            CHECK(cb_r.QuadPart == 0 && cb_w.QuadPart == 0 && sink.pos == 0,
+                  "Partial OOP CopyTo atomic cross-page fail leaves 0 bytes (r=%llu w=%llu pos=%lu)",
                   (unsigned long long)cb_r.QuadPart, (unsigned long long)cb_w.QuadPart, (unsigned long)sink.pos);
-            CHECK(poop.Current == poop.Begin + 32, "Partial OOP Current matches BytesRead");
+            CHECK(poop.Current == poop.Begin, "Partial OOP Current unchanged on atomic cross-page fail");
             pstm->lpVtbl->Release(pstm);
             VirtualFree(two, 0, MEM_RELEASE);
         }
