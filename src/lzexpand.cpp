@@ -152,8 +152,10 @@ int lz_read(int fd, char *buf, int n)
 {
     lzstate *s = state(fd);
     if (!s) {
+        if (fd < 0) return LZERROR_BADINHANDLE;
         DWORD got = 0;
-        return read_all(H(fd), buf, n < 0 ? 0 : (DWORD)n, &got) ? (int)got : LZERROR_READ;
+        if (read_all(H(fd), buf, n < 0 ? 0 : (DWORD)n, &got)) return (int)got;
+        return tt_get_last_error() == 6 ? LZERROR_BADINHANDLE : LZERROR_READ;
     }
     if (n < 0) return LZERROR_BADVALUE;
     if (s->at > s->want) restart(s);   /* backwards: from the start */
@@ -380,8 +382,8 @@ static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
     if (r > 0) {
         size_t base = name.find_last_of("\\/:");
         base = base == std::string::npos ? 0 : base + 1;
-        bool lower = true;                                  /* the case of the name's last letter */
-        for (size_t i = name.size(); i > base; i--) if (isalpha((unsigned char)name[i - 1])) { lower = islower((unsigned char)name[i - 1]); break; }
+        bool lower = true;                                  /* Win32 MakeExpandedName: lowercase only if no uppercase letters in path */
+        for (char c : name) if (isupper((unsigned char)c)) { lower = false; break; }
         if (isalpha((unsigned char)last)) last = (char)(lower ? tolower((unsigned char)last) : toupper((unsigned char)last));
         size_t dot = name.rfind('.');
         if (dot != std::string::npos && dot >= base) {
@@ -405,7 +407,10 @@ static WINAPI int tt_GetExpandedNameW(const WCHAR *in, WCHAR *out)
     std::string a((size_t)n, '\0'), o((size_t)n + 1, '\0');
     api<w2m_t>("WideCharToMultiByte")(0, 0, in, -1, &a[0], n, nullptr, nullptr);
     int r = tt_GetExpandedNameA(a.c_str(), &o[0]);
-    if (r > 0) api<m2w_t>("MultiByteToWideChar")(0, 0, o.c_str(), -1, out, n + 1);
+    if (r > 0) {
+        api<m2w_t>("MultiByteToWideChar")(0, 0, o.c_str(), -1, out, n + 1);
+        return 0; /* Win NT/10/11 GetExpandedNameW returns 0 on success */
+    }
     return r;
 }
 static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share, DWORD disp, WCHAR *out_name)

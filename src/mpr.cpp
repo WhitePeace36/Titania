@@ -815,7 +815,7 @@ static WINAPI DWORD tt_WNetGetUniversalNameW(LPCWSTR localPath, DWORD infoLevel,
     if (!localPath || !bufSize) return wnet_ret(WN_BAD_POINTER_);
     if (!tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     if (infoLevel != UNIVERSAL_NAME_INFO_LEVEL_ && infoLevel != REMOTE_NAME_INFO_LEVEL_)
-        return wnet_ret(WN_BAD_VALUE_);
+        return wnet_ret(124 /* ERROR_INVALID_LEVEL */);
 
     std::u16string path;
     if (!read_guest_wstr(localPath, path, 32768)) return wnet_ret(WN_BAD_POINTER_);
@@ -864,7 +864,7 @@ static WINAPI DWORD tt_WNetGetUniversalNameA(LPCSTR localPath, DWORD infoLevel, 
     if (!localPath || !bufSize) return wnet_ret(WN_BAD_POINTER_);
     if (!tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     if (infoLevel != UNIVERSAL_NAME_INFO_LEVEL_ && infoLevel != REMOTE_NAME_INFO_LEVEL_)
-        return wnet_ret(WN_BAD_VALUE_);
+        return wnet_ret(124 /* ERROR_INVALID_LEVEL */);
 
     std::u16string path;
     if (!read_guest_astr_as_u16(localPath, path, 32768)) return wnet_ret(WN_BAD_POINTER_);

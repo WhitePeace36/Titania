@@ -1256,22 +1256,33 @@ static LONG query_ctx_attr_ex_common(void *ctx, ULONG attr, void *buf, ULONG cb,
     return st;
 }
 
+static ULONG cred_attr_required_size(ULONG attr)
+{
+    struct SupportedAlgs_ { DWORD count; DWORD *algs; };
+    switch (attr) {
+    case 1:    return (ULONG)sizeof(void *);          /* SECPKG_CRED_ATTR_NAMES */
+    case 0x56: return (ULONG)sizeof(SupportedAlgs_);  /* SECPKG_ATTR_SUPPORTED_ALGS */
+    case 0x57: return (ULONG)(2 * sizeof(DWORD));     /* SECPKG_ATTR_CIPHER_STRENGTHS */
+    case 0x58: return (ULONG)sizeof(DWORD);           /* SECPKG_ATTR_SUPPORTED_PROTOCOLS */
+    default:   return 0;
+    }
+}
+
 static LONG query_cred_attr_ex_common(void *cred, ULONG attr, void *buf, ULONG cb, bool wide)
 {
     if (!buf || cb == 0 || !tt_mem_writable(buf, cb)) return SEC_INVALID_PARAM_;
-    if (attr != 0x58 /* SECPKG_ATTR_SUPPORTED_PROTOCOLS */) {
-        /* Validate handle before reporting unsupported */
-        DWORD dummy = 0;
-        auto qca = wide ? SAT_API("secur32", QueryCredentialsAttributesW, LONG, void *, ULONG, void *)
-                        : SAT_API("secur32", QueryCredentialsAttributesA, LONG, void *, ULONG, void *);
-        return qca ? qca(cred, attr, &dummy) : SEC_UNSUPPORTED_;
-    }
-    if (cb < sizeof(DWORD)) return SEC_BUFFER_TOO_SMALL_;
-    DWORD val = 0;
+    ULONG req = cred_attr_required_size(attr);
+    uint8_t scratch[32] = {};
     auto qca = wide ? SAT_API("secur32", QueryCredentialsAttributesW, LONG, void *, ULONG, void *)
                     : SAT_API("secur32", QueryCredentialsAttributesA, LONG, void *, ULONG, void *);
-    LONG st = qca ? qca(cred, attr, &val) : SEC_UNSUPPORTED_;
-    if (st == SEC_OK_) memcpy(buf, &val, sizeof(val));
+    if (req == 0) {
+        /* Validate handle before reporting unsupported */
+        return qca ? qca(cred, attr, scratch) : SEC_UNSUPPORTED_;
+    }
+    if (cb < req) return SEC_BUFFER_TOO_SMALL_;
+    if (req > sizeof(scratch)) return SEC_UNSUPPORTED_;
+    LONG st = qca ? qca(cred, attr, scratch) : SEC_UNSUPPORTED_;
+    if (st == SEC_OK_) memcpy(buf, scratch, req);
     return st;
 }
 

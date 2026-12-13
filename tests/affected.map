@@ -801,3 +801,19 @@ src/richedit.cpp          ^(richedit|wave_856)\b
 src/user32_display.cpp    ^(dpi|wave_856)\b
 src/msctf.cpp             ^(msctf_scard|wave_856)\b
 src/uiautomation.cpp      ^(propsys|winrt_uia_616|wave_856)\b
+
+tests/wave_857.c          ^wave_857\b
+src/schannel.cpp          ^wave_857\b
+src/eat_grouped_sat.cpp   ^wave_857\b
+src/security_objects.cpp  ^wave_857\b
+src/security_access.cpp   ^wave_857\b
+src/advapi32_lsa_efs_safer.cpp ^wave_857\b
+src/advapi32_ext.cpp      ^wave_857\b
+src/tdh.cpp               ^wave_857\b
+src/wldap32.cpp           ^wave_857\b
+src/netapi32_ext.cpp      ^wave_857\b
+src/mpr.cpp               ^wave_857\b
+src/credui.cpp            ^wave_857\b
+src/imagehlp.cpp          ^wave_857\b
+src/lzexpand.cpp          ^wave_857\b
+src/apphelp.cpp           ^wave_857\b

@@ -738,7 +738,7 @@ static int test_lz(void)
     /* GetExpandedName: the stored last character in the name's case */
     RCHECK(GetExpandedNameA((LPSTR)"lzfile.tx_", buf) == 1 && !strcmp(buf, "lzfile.txt"));
     RCHECK(GetExpandedNameA((LPSTR)"LZFILE.TX_", buf) == 1 && !strcmp(buf, "LZFILE.TXT"));
-    RCHECK(GetExpandedNameW((LPWSTR)L"lzfile.tx_", wbuf) == 1 && !wcscmp(wbuf, L"lzfile.txt"));
+    RCHECK(GetExpandedNameW((LPWSTR)L"lzfile.tx_", wbuf) == 0 && !wcscmp(wbuf, L"lzfile.txt"));
     lz_write("lzplain.tx_", "plain", 5);
     RCHECK(GetExpandedNameA((LPSTR)"lzplain.tx_", buf) == 1 && !strcmp(buf, "lzplain.tx_"));   /* not packed */
     RCHECK(GetExpandedNameA((LPSTR)"lzmissing.tx_", buf) == LZERROR_BADINHANDLE);

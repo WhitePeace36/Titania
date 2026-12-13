@@ -450,14 +450,11 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferW(DWORD dwFlags, void *pAuth
         return FALSE;
     }
 
-    /* When caller omits domain out-params, Windows combines "DOMAIN\User" into pszUserName */
-    std::u16string out_user = usr;
-    if (!pcchMaxDomainName && !dom.empty()) {
-        out_user = dom + u"\\" + usr;
-    }
+    /* Windows Vista+ CredUnPackAuthenticationBuffer returns "DOMAIN\User" in pszUserName and "" in pszDomainName */
+    std::u16string out_user = dom.empty() ? usr : (dom + u"\\" + usr);
 
     DWORD need_u = (DWORD)(out_user.size() + 1);
-    DWORD need_d = (DWORD)(dom.size() + 1);
+    DWORD need_d = 1;
     DWORD need_p = (DWORD)(pwd.size() + 1);
 
     bool small = false;
@@ -488,9 +485,8 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferW(DWORD dwFlags, void *pAuth
     *pcchMaxUserName = need_u;
 
     if (pcchMaxDomainName) {
-        if (!dom.empty()) memcpy(pszDomainName, dom.data(), dom.size() * sizeof(WCHAR));
-        pszDomainName[dom.size()] = 0;
-        *pcchMaxDomainName = need_d;
+        pszDomainName[0] = 0;
+        *pcchMaxDomainName = 1;
     }
     if (pcchMaxPassword) {
         if (!pwd.empty()) memcpy(pszPassword, pwd.data(), pwd.size() * sizeof(WCHAR));

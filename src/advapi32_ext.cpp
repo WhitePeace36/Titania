@@ -3165,8 +3165,12 @@ static WINAPI LONG tt_LsaSetTrustedDomainInfoByName(HANDLE pol, LSA_US_ *name, i
 static WINAPI BOOL tt_SaferCreateLevel(DWORD scope, DWORD level, DWORD open_flags, void **handle_out, void *reserved)
 {
     if (reserved || !handle_out || !tt_mem_writable(handle_out, sizeof(void *)) ||
-        !safer_valid_scope(scope) || !safer_valid_level(level) || open_flags != 1 /* SAFER_LEVEL_OPEN */) {
+        !safer_valid_scope(scope) || open_flags != 1 /* SAFER_LEVEL_OPEN */) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (!safer_valid_level(level)) {
+        tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
         return FALSE;
     }
     auto *obj = new (std::nothrow) safer_level_obj();
@@ -3988,6 +3992,18 @@ static const char16_t *safer_default_friendly(DWORD level)
     }
 }
 
+static const char16_t *safer_default_description(DWORD level)
+{
+    switch (level) {
+    case 0x40000: return u"Software access rights are determined by the access rights of the user.";
+    case 0x20000: return u"Allows programs to execute as a user that does not have Administrator or Power User access rights, but can still access resources accessible by normal users.";
+    case 0x10000: return u"Software cannot access certain resources, such as protected registry keys and user directories.";
+    case 0x01000: return u"Software cannot access personal data or run with elevated privileges.";
+    case 0x00000: return u"Software will not run, regardless of the access rights of the user.";
+    default:      return u"";
+    }
+}
+
 BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD bufsz, DWORD *out_size)
 {
     if (!out_size || !tt_mem_writable(out_size, sizeof(DWORD))) {
@@ -4038,7 +4054,7 @@ BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD 
         return write_u16(name);
     }
     case 4: { /* SaferObjectDescription */
-        std::u16string desc = obj->description;
+        std::u16string desc = obj->description.empty() ? std::u16string(safer_default_description(obj->level)) : obj->description;
         while (!desc.empty() && desc.back() == 0) desc.pop_back();
         return write_u16(desc);
     }

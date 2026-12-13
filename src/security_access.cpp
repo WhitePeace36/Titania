@@ -1221,6 +1221,8 @@ static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HAN
             if (!tt_probe_read_range(sys.Buffer, sys.Length, &pst)) return (LONG)pst;
         }
     }
+    if ((access & ~0xF31F1FFFu) != 0)
+        return ST_LSA_ACCESS_DENIED_;
     DWORD granted = lsa_map_policy_access(access);
     *out = scm_handle('L', (intptr_t)(uintptr_t)granted);
     return 0;

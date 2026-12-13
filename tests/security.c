@@ -5186,9 +5186,9 @@ int main(int argc, char **argv)
         CHECK(!DecryptFileA("C:\\windows\\nosuchdir\\x", 0) && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND));
         CHECK(!DecryptFileW(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
         DWORD es = 0xdead;
-        CHECK(FileEncryptionStatusW(self, &es) && es == FILE_SYSTEM_NOT_SUPPORT);
+        CHECK(FileEncryptionStatusW(self, &es) && es == FILE_ENCRYPTABLE);
         es = 0xdead;
-        CHECK(FileEncryptionStatusA(dira, &es) && es == FILE_SYSTEM_NOT_SUPPORT);
+        CHECK(FileEncryptionStatusA(dira, &es) && es == FILE_ENCRYPTABLE);
         CHECK(!FileEncryptionStatusW(L"C:\\no\\such\\file.dll", &es) && GetLastError() == ERROR_FILE_NOT_FOUND);
         CHECK(!FileEncryptionStatusW(self, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     }

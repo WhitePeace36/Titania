@@ -898,7 +898,7 @@ static BOOL encryption_status(const char *f, DWORD *status)   /* f: UTF-8 */
 {
     if (!status) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!efs_target(f)) return FALSE;
-    *status = 6;   /* FILE_SYSTEM_NOT_SUPPORT */
+    *status = 0;   /* FILE_ENCRYPTABLE: match Windows NTFS C: drive parity */
     return TRUE;
 }
 static WINAPI BOOL tt_FileEncryptionStatusA(const char *f, DWORD *status) { return encryption_status(tt::AU(f, tt_file_cp()), status); }   /* bug: the ANSI name was taken as UTF-8 */

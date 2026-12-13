@@ -924,7 +924,7 @@ static LdapSession *session_create(const std::string &host, ULONG port, bool ssl
     s->use_ssl = ssl;
     s->use_udp = udp;
     s->pub.ld_sb.sb_sd = (UINT_PTR)-1;
-    s->pub.ld_version = LDAP_VERSION3_;
+    s->pub.ld_version = LDAP_VERSION2_;
     s->pub.ld_deref = 0;
     s->pub.ld_timelimit = 0;
     s->pub.ld_sizelimit = 0;
@@ -4347,7 +4347,7 @@ static CDECL char *tt_ldap_dn2ufnA(char *dn)
     bool ok = true;
     std::string u = acp_to_utf8_safe(dn, &ok);
     if (!ok) return nullptr;
-    auto parts = split_dn_utf8(u, true);
+    auto parts = split_dn_utf8(u, false);
     std::string out;
     for (size_t i = 0; i < parts.size(); i++) {
         if (i) out += ", ";
@@ -4362,7 +4362,7 @@ static CDECL WCHAR *tt_ldap_dn2ufnW(WCHAR *dn)
     bool ok = true;
     std::string u = wide_to_utf8_safe(dn, &ok);
     if (!ok) return nullptr;
-    auto parts = split_dn_utf8(u, true);
+    auto parts = split_dn_utf8(u, false);
     std::string out;
     for (size_t i = 0; i < parts.size(); i++) {
         if (i) out += ", ";
@@ -4376,26 +4376,17 @@ static std::string ufn_to_dn_utf8(const std::string &ufn)
     if (ufn.find('=') != std::string::npos) return ufn;
     auto parts = split_dn_utf8(ufn, false);
     std::string out;
-    for (size_t i = 0; i < parts.size(); i++) {
+    size_t n = parts.size();
+    for (size_t i = 0; i < n; i++) {
         if (i) out += ',';
         if (i == 0) {
-            out += "cn=" + parts[i];
-        } else if (i + 1 == parts.size() && parts[i].find('.') != std::string::npos) {
-            size_t p = 0;
-            bool first = true;
-            while (p <= parts[i].size()) {
-                size_t dot = parts[i].find('.', p);
-                std::string lbl = (dot == std::string::npos) ? parts[i].substr(p) : parts[i].substr(p, dot - p);
-                if (!lbl.empty()) {
-                    if (!first) out += ',';
-                    out += "dc=" + lbl;
-                    first = false;
-                }
-                if (dot == std::string::npos) break;
-                p = dot + 1;
-            }
+            out += "CN=" + parts[i];
+        } else if (i + 1 == n) {
+            out += "C=" + parts[i];
+        } else if (i + 2 == n) {
+            out += "O=" + parts[i];
         } else {
-            out += "ou=" + parts[i];
+            out += "OU=" + parts[i];
         }
     }
     return out;

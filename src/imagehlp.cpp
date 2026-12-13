@@ -835,7 +835,7 @@ static WINAPI BOOL tt_ImageEnumerateCertificates(HANDLE FileHandle, WORD TypeFil
     if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_DATA);
+    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);
@@ -866,7 +866,7 @@ static WINAPI BOOL tt_ImageGetCertificateHeader(HANDLE FileHandle, DWORD Certifi
     if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_DATA);
+    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);
@@ -891,7 +891,7 @@ static WINAPI BOOL tt_ImageGetCertificateData(HANDLE FileHandle, DWORD Certifica
     if (!acquire_file_fd(FileHandle, false, ref, fd, fsize)) return FALSE;
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_DATA);
+    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);
@@ -947,8 +947,8 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
     if (!acquire_file_fd(FileHandle, true, ref, fd, fsize)) return FALSE;
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, false) || !pe.has_sec_dir)
-        return fail(ERROR_INVALID_DATA);
+    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
+    if (!pe.has_sec_dir) return fail(ERROR_INVALID_DATA);
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);
@@ -1037,8 +1037,8 @@ static WINAPI BOOL tt_ImageRemoveCertificate(HANDLE FileHandle, DWORD Index)
     if (!acquire_file_fd(FileHandle, true, ref, fd, fsize)) return FALSE;
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, true) || !pe.has_sec_dir)
-        return fail(ERROR_INVALID_DATA);
+    if (!parse_pe_fd(fd, fsize, pe, true)) return fail(ERROR_INVALID_PARAMETER);
+    if (!pe.has_sec_dir) return fail(ERROR_INVALID_DATA);
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);

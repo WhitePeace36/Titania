@@ -727,6 +727,8 @@ static WINAPI LONG tt_LsaOpenPolicySce(LSA_US_ *system, LSA_OBJ_ATTRS_ *attrs, D
         LONG st = 0;
         if (!read_lsa_us(system, sys, true, &st)) return st;
     }
+    if ((access & ~0xF31F1FFFu) != 0)
+        return (LONG)0xC0000022;
     DWORD granted = map_policy_access(access);
     HANDLE h = lsa_alloc_custom_handle('L', (intptr_t)(uintptr_t)granted);
     if (!h) return ST_INSUFFICIENT_RESOURCES_;

@@ -1619,9 +1619,16 @@ static WINAPI TAG tt_SdbGetTagFromTagID(PDB pdb, TAGID ti)
     return res;
 }
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+
 static WINAPI DWORD tt_SdbGetTagDataSize(PDB pdb, TAGID ti)
 {
-    if (!pdb || ti < SDB_HEADER_SIZE_) return 0;
+    if (!pdb) {
+        ULONG_PTR info[2] = { 0, 0 };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return 0;
+    }
+    if (ti < SDB_HEADER_SIZE_) return 0;
     pthread_mutex_lock(&pdb_lock);
     auto it = pdb_handles.find((uintptr_t)pdb);
     DWORD res = 0;

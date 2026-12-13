@@ -1327,6 +1327,7 @@ static const PkgDef k_pkgs[] = {
     { 0x000107B3u, 14, 0x6000, PKG_NAME,    PKG_COMMENT },
     { 0x000107B3u, 14, 0x6000, "Schannel",  PKG_COMMENT },
     { 0x00073BBFu, 16, 48000,  "Kerberos",  "Microsoft Kerberos V1.0" },
+    { 0x00022B33u, 21, 4096,   "WDigest",   "Digest Authentication for Windows" },
 };
 template <class P, class C> static P *pack_pkg_info(const PkgDef *defs, ULONG count)
 {
@@ -1346,8 +1347,10 @@ static const PkgDef *find_pkg_def(const std::string &n)
 {
     if (is_negotiate(n)) return &k_pkgs[0];
     if (is_ntlm(n)) return &k_pkgs[1];
+    if (!strcasecmp(n.c_str(), "Schannel")) return &k_pkgs[3];
     if (is_schannel(n)) return &k_pkgs[2];
     if (is_kerberos(n)) return &k_pkgs[4];
+    if (!strcasecmp(n.c_str(), "WDigest")) return &k_pkgs[5];
     return nullptr;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
@@ -1428,8 +1431,33 @@ static SECURITY_STATUS query_cred(SecHandle *h, ULONG attr, void *buf, bool wide
         memcpy(buf, &s, sizeof s);
         return SEC_E_OK;
     }
+    if (attr == 0x56 /* SECPKG_ATTR_SUPPORTED_ALGS */ && c->ssl_ctx) {
+        struct SupportedAlgs { DWORD count; DWORD *algs; };
+        if (!buf || !tt_mem_writable(buf, sizeof(SupportedAlgs))) return SEC_E_INVALID_PARAMETER;
+        static const DWORD k_algs[] = {
+            0x660Eu /* CALG_AES_128 */, 0x6610u /* CALG_AES_256 */,
+            0x800Cu /* CALG_SHA_256 */, 0x800Du /* CALG_SHA_384 */,
+            0xA400u /* CALG_RSA_KEYX */, 0x2400u /* CALG_RSA_SIGN */,
+            0xAE06u /* CALG_ECDH_EPHEM */, 0x2203u /* CALG_ECDSA */,
+        };
+        DWORD *arr = (DWORD *)out_alloc(sizeof(k_algs));
+        if (!arr) return SEC_E_INSUFFICIENT_MEMORY;
+        memcpy(arr, k_algs, sizeof(k_algs));
+        SupportedAlgs out{};
+        out.count = (DWORD)(sizeof(k_algs) / sizeof(k_algs[0]));
+        out.algs = arr;
+        memcpy(buf, &out, sizeof(out));
+        return SEC_E_OK;
+    }
+    if (attr == 0x57 /* SECPKG_ATTR_CIPHER_STRENGTHS */ && c->ssl_ctx) {
+        struct CipherStrengths { DWORD min_bits, max_bits; };
+        if (!buf || !tt_mem_writable(buf, sizeof(CipherStrengths))) return SEC_E_INVALID_PARAMETER;
+        CipherStrengths out = { 128, 256 };
+        memcpy(buf, &out, sizeof(out));
+        return SEC_E_OK;
+    }
     if (attr == 0x58 /* SECPKG_ATTR_SUPPORTED_PROTOCOLS */ && c->ssl_ctx) {
-        if (!buf) return SEC_E_INVALID_PARAMETER;
+        if (!buf || !tt_mem_writable(buf, sizeof(DWORD))) return SEC_E_INVALID_PARAMETER;
         DWORD p = 0;
         if (c->min_ver <= TLS1_VERSION) p |= SP_PROT_TLS1_0_CLIENT;
         if (c->min_ver <= TLS1_1_VERSION && c->max_ver >= TLS1_1_VERSION) p |= SP_PROT_TLS1_1_CLIENT;
@@ -1438,7 +1466,7 @@ static SECURITY_STATUS query_cred(SecHandle *h, ULONG attr, void *buf, bool wide
         memcpy(buf, &p, sizeof p);
         return SEC_E_OK;
     }
-    return SEC_E_UNSUPPORTED_FUNCTION;
+    return c->ntlm ? SEC_E_INVALID_TOKEN : SEC_E_UNSUPPORTED_FUNCTION;
 }
 static WINAPI SECURITY_STATUS tt_QueryCredentialsAttributesW(SecHandle *h, ULONG attr, void *buf) { return query_cred(h, attr, buf, true); }
 static WINAPI SECURITY_STATUS tt_QueryCredentialsAttributesA(SecHandle *h, ULONG attr, void *buf) { return query_cred(h, attr, buf, false); }

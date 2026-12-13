@@ -325,15 +325,15 @@ static void test_utf8_and_dn_helpers(void)
     ldap_value_freeA(notypes);
 
     char *ufn = ldap_dn2ufnA("cn=Alice,ou=Eng,dc=example,dc=com");
-    CHECK(ufn && strcmp(ufn, "Alice, Eng, example, com") == 0);
+    CHECK(ufn && strcmp(ufn, "cn=Alice, ou=Eng, dc=example, dc=com") == 0);
     ldap_memfreeA(ufn);
 
     WCHAR *ufnw = ldap_dn2ufnW(L"cn=Bob,dc=test");
-    CHECK(ufnw && wcscmp(ufnw, L"Bob, test") == 0);
+    CHECK(ufnw && wcscmp(ufnw, L"cn=Bob, dc=test") == 0);
     ldap_memfreeW(ufnw);
 
     char *dn_out = NULL;
-    CHECK(ldap_ufn2dnA("Alice, Eng, example.com", &dn_out) == LDAP_SUCCESS && dn_out && strstr(dn_out, "cn=Alice") != NULL);
+    CHECK(ldap_ufn2dnA("Alice, Eng, example.com", &dn_out) == LDAP_SUCCESS && dn_out && strcmp(dn_out, "CN=Alice,O=Eng,C=example.com") == 0);
     ldap_memfreeA(dn_out);
 
     /* ldap_escape_filter_element & ldap_check_filter */

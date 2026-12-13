@@ -346,12 +346,45 @@ static ULONG write_u16_out(const std::u16string &s, ULONG *buf_size, WCHAR *buf)
 
 /* ------------------------------------------------------------------ TDH APIs */
 
+struct tdh_builtin_prov {
+    GUID guid;
+    const char *name;
+};
+
+static const tdh_builtin_prov k_builtin_provs[] = {
+    { { 0x22FB2CD6u, 0x0E7Bu, 0x422Bu, { 0xA0, 0xC7, 0x2A, 0xDF, 0x1F, 0xD0, 0x07, 0xE6 } }, "Microsoft-Windows-Kernel-Process" },
+    { { 0xEDD08927u, 0x9CC4u, 0x4E65u, { 0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89 } }, "Microsoft-Windows-Kernel-File" },
+    { { 0x70EB4F03u, 0xC1DEu, 0x4F73u, { 0xA0, 0x51, 0x33, 0xD1, 0x3D, 0x54, 0x13, 0xBD } }, "Microsoft-Windows-Kernel-Registry" },
+    { { 0x7DD42A49u, 0x5329u, 0x4832u, { 0x8D, 0xFD, 0x43, 0xD9, 0x79, 0x15, 0x3A, 0x88 } }, "Microsoft-Windows-Kernel-Network" },
+    { { 0x54849625u, 0x5478u, 0x4994u, { 0xA5, 0xBA, 0x3E, 0x3B, 0x03, 0x28, 0xC3, 0x0D } }, "Microsoft-Windows-Security-Auditing" },
+    { { 0x8C416C79u, 0xD49Bu, 0x4F01u, { 0xA4, 0x67, 0xE5, 0x6D, 0x3A, 0xA8, 0x23, 0x4C } }, "Microsoft-Windows-Win32k" },
+};
+
+static bool tdh_find_provider(const GUID &guid, tt_etw_provider_info *out)
+{
+    if (tt_etw_find_provider(guid, out)) return true;
+    for (const auto &bp : k_builtin_provs) {
+        if (memcmp(&bp.guid, &guid, sizeof(GUID)) == 0) {
+            if (out) *out = { bp.guid, bp.name, false };
+            return true;
+        }
+    }
+    return false;
+}
+
 static WINAPI ULONG tt_TdhEnumerateProviders(tdh_provider_enumeration_info *buf, ULONG *buf_size)
 {
     if (!buf_size) return ERROR_INVALID_PARAMETER;
     if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
 
     std::vector<tt_etw_provider_info> provs = tt_etw_snapshot_providers();
+    for (const auto &bp : k_builtin_provs) {
+        bool dup = false;
+        for (const auto &p : provs) {
+            if (memcmp(&p.guid, &bp.guid, sizeof(GUID)) == 0) { dup = true; break; }
+        }
+        if (!dup) provs.push_back({ bp.guid, bp.name, false });
+    }
     std::vector<std::u16string> names;
     names.reserve(provs.size());
     size_t hdr_sz = offsetof(tdh_provider_enumeration_info, TraceProviderInfoArray);
@@ -393,7 +426,7 @@ static WINAPI ULONG tt_TdhEnumerateProviderFieldInformation(GUID *guid, ULONG fi
 {
     if (!guid || !buf_size || field_type >= 5) return ERROR_INVALID_PARAMETER;
     if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
-    if (!tt_etw_find_provider(*guid, nullptr)) return ERROR_NOT_FOUND;
+    if (!tdh_find_provider(*guid, nullptr)) return ERROR_NOT_FOUND;
 
     ULONG hdr = (ULONG)offsetof(tdh_provider_field_infoarray, FieldInfoArray);
     if (!buf || *buf_size < hdr) {
@@ -426,7 +459,7 @@ static WINAPI ULONG tt_TdhGetEventInformation(const tdh_event_record *ev, ULONG 
         static const char16_t prop_name[] = u"String";
         tt_etw_provider_info pinfo;
         std::u16string prov_name = utf8_to_u16(
-            tt_etw_find_provider(ev->EventHeader.ProviderId, &pinfo) && !pinfo.name.empty()
+            tdh_find_provider(ev->EventHeader.ProviderId, &pinfo) && !pinfo.name.empty()
                 ? pinfo.name : format_guid(ev->EventHeader.ProviderId));
         size_t hdr_sz = offsetof(tdh_trace_event_info, EventPropertyInfoArray);
         size_t props_sz = sizeof(tdh_event_property_info);

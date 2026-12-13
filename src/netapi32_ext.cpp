@@ -768,7 +768,7 @@ static WINAPI DWORD tt_NetValidateName(LPCWSTR server, LPCWSTR name, LPCWSTR acc
         return NERR_Success_;
     case 2: /* NetSetupWorkgroup */
         if (name_validate_impl(name, 13, INNL_NO_WILDCARDS_) != NERR_Success_)
-            return ERROR_INVALID_NAME;
+            return 2695 /* NERR_InvalidWorkgroupName */;
         return NERR_Success_;
     case 3: /* NetSetupDomain */
         if (name_validate_impl(name, 6, INNL_NO_WILDCARDS_) != NERR_Success_ && !valid_dns_hostname(nm))

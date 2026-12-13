@@ -246,7 +246,7 @@ static void test_credui(void)
     WCHAR uo[64] = {0}, do_[64] = {0}, po[64] = {0};
     DWORD ul = 64, dl = 64, pl = 64;
     CHECK(pUnpack(0, buf, cb, uo, &ul, do_, &dl, po, &pl));
-    CHECK(!wcscmp(uo, L"jdoe") && !wcscmp(do_, L"ACME") && !wcscmp(po, L"s3cr3t!"));
+    CHECK(!wcscmp(uo, L"ACME\\jdoe") && !wcscmp(do_, L"") && !wcscmp(po, L"s3cr3t!"));
     /* Without domain out-param -> combines DOMAIN\user */
     ul = 64; pl = 64;
     CHECK(pUnpack(0, buf, cb, uo, &ul, NULL, NULL, po, &pl));
