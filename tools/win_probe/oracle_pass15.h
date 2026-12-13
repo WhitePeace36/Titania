@@ -679,17 +679,17 @@ static P15_NOINLINE void p15_dbgstr_probes(void)
     PVOID vh = AddVectoredExceptionHandler(1, p15_dbg_veh);
     if (!vh) return;
 
-    static const struct { const char *tag; LPCSTR s; const char *exp_a; int bad_ptr; } cases_a[] = {
+    static const struct { const char *tag; LPCSTR s; const char *exp_a; int disarm_veh; } cases_a[] = {
         { "empty", "",                     "",      0 },
         { "text",  "p15_a",                "p15_a", 0 },
         { "null",  NULL,                   "",      1 },
-        { "bad1",  (LPCSTR)(ULONG_PTR)1,   NULL,    1 },
+        { "bad1",  (LPCSTR)(ULONG_PTR)1,   NULL,    0 },
     };
-    static const struct { const char *tag; LPCWSTR ws; const WCHAR *exp_w; const char *exp_a; int bad_ptr; } cases_w[] = {
+    static const struct { const char *tag; LPCWSTR ws; const WCHAR *exp_w; const char *exp_a; int disarm_veh; } cases_w[] = {
         { "empty", L"",                    L"",     "",      0 },
         { "text",  L"p15_w",               L"p15_w","p15_w", 0 },
         { "null",  NULL,                   L"",     "",      1 },
-        { "bad1",  (LPCWSTR)(ULONG_PTR)1,  NULL,    NULL,    1 },
+        { "bad1",  (LPCWSTR)(ULONG_PTR)1,  NULL,    NULL,    0 },
     };
 
     for (int mode = 0; mode < 2; mode++) {
@@ -698,7 +698,7 @@ static P15_NOINLINE void p15_dbgstr_probes(void)
             char id[80];
             snprintf(id, sizeof(id), "p15.dbgstr.A.%s.%s", cases_a[i].tag, mtag);
             PROBE_BEGIN(id);
-                if (cases_a[i].bad_ptr) P10_DISARM(); /* let kernelbase SEH catch internal AV */
+                if (cases_a[i].disarm_veh) P10_DISARM(); /* disarm MinGW VEH on NULL so kernelbase SEH catches internal AV */
                 g_p15_dbg_count = 0;
                 g_p15_dbg_cont_exec = mode;
                 g_p15_dbg_exp_a = cases_a[i].exp_a;
@@ -716,7 +716,7 @@ static P15_NOINLINE void p15_dbgstr_probes(void)
             char id[80];
             snprintf(id, sizeof(id), "p15.dbgstr.W.%s.%s", cases_w[i].tag, mtag);
             PROBE_BEGIN(id);
-                if (cases_w[i].bad_ptr) P10_DISARM();
+                if (cases_w[i].disarm_veh) P10_DISARM(); /* disarm MinGW VEH on NULL; keep armed on bad1 so AV is reported as EXC */
                 g_p15_dbg_count = 0;
                 g_p15_dbg_cont_exec = mode;
                 g_p15_dbg_exp_w = cases_w[i].exp_w;

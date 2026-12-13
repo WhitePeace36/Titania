@@ -20537,6 +20537,16 @@ static void probe_pass9_tables(void)
 #include "oracle_pass24.h"
 #include "oracle_pass25.h"
 #include "oracle_pass26.h"
+#include "oracle_pass27.h"
+
+static int pass_selected(int argc, char **argv, const char *tag)
+{
+    if (argc <= 1) return 1;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], tag) == 0 || strcmp(argv[i], "all") == 0) return 1;
+    }
+    return 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -20567,62 +20577,75 @@ int main(int argc, char **argv)
     }
 
     printf("# errcode_oracle arch=%s ptr=%zu\n", sizeof(void *) == 8 ? "x64" : "x86", sizeof(void *));
-    probe_ntdll();
-    probe_kernel32();
-    probe_advapi32();
-    probe_user32_gdi32();
-    probe_com_rpc();
-    probe_net();
-    probe_crypto();
-    probe_misc_core();
-    probe_weird_windows();
-    probe_pass2_kernel();
-    probe_pass2_reg_sec_crypto();
-    probe_pass2_ui_gdi_gfx();
-    probe_pass2_com_shell_net_crt();
-    probe_pass3_syscalls_abi();
-    probe_pass3_ordinals();
-    probe_pass3_ntdll_deep();
-    probe_pass3_kernel32_deep();
-    probe_pass3_advapi_user_gdi();
-    probe_pass3_com_shell_net_dx();
-    probe_pass4_graphics();
-    probe_pass5_media_sec_net_shell();
-    probe_pass6_crt_com_ui_sys_media();
-    probe_pass7_dup_inherit();
-    probe_pass7_ntinfo_precedence();
-    probe_pass7_context_thread();
-    probe_pass7_exceptions();
-    probe_pass7_async_io_apc();
-    probe_pass7_vm_sections_exports();
-    probe_pass7_sys_wmi_ns_ldr_net();
-    probe_pass7_deep_extras();
-    probe_pass8_surface();
-    probe_pass8_proc_sync_sec();
-    probe_pass8_fs_reg();
-    probe_pass9_gui_gdi();
-    probe_pass9_com_seh();
-    probe_pass9_net_crypto();
-    probe_pass9_nls_warp_media();
-    probe_pass9_deep_matrices();
-    probe_pass9_tables();
-    probe_pass10_all();
-    probe_pass11_all();
-    probe_pass12_all();
-    probe_pass13_all();
-    probe_pass14_all();
-    probe_pass15_all();
-    probe_pass16_all();
-    probe_pass17_all();
-    probe_pass18_all();
-    probe_pass19_all();
-    probe_pass20_all();
-    probe_pass21_all();
-    probe_pass22_all();
-    probe_pass23_all();
-    probe_pass24_all();
-    probe_pass25_all();
-    probe_pass26_all();
+    if (pass_selected(argc, argv, "p1")) {
+        probe_ntdll();
+        probe_kernel32();
+        probe_advapi32();
+        probe_user32_gdi32();
+        probe_com_rpc();
+        probe_net();
+        probe_crypto();
+        probe_misc_core();
+        probe_weird_windows();
+    }
+    if (pass_selected(argc, argv, "p2")) {
+        probe_pass2_kernel();
+        probe_pass2_reg_sec_crypto();
+        probe_pass2_ui_gdi_gfx();
+        probe_pass2_com_shell_net_crt();
+    }
+    if (pass_selected(argc, argv, "p3")) {
+        probe_pass3_syscalls_abi();
+        probe_pass3_ordinals();
+        probe_pass3_ntdll_deep();
+        probe_pass3_kernel32_deep();
+        probe_pass3_advapi_user_gdi();
+        probe_pass3_com_shell_net_dx();
+    }
+    if (pass_selected(argc, argv, "p4")) probe_pass4_graphics();
+    if (pass_selected(argc, argv, "p5")) probe_pass5_media_sec_net_shell();
+    if (pass_selected(argc, argv, "p6")) probe_pass6_crt_com_ui_sys_media();
+    if (pass_selected(argc, argv, "p7")) {
+        probe_pass7_dup_inherit();
+        probe_pass7_ntinfo_precedence();
+        probe_pass7_context_thread();
+        probe_pass7_exceptions();
+        probe_pass7_async_io_apc();
+        probe_pass7_vm_sections_exports();
+        probe_pass7_sys_wmi_ns_ldr_net();
+        probe_pass7_deep_extras();
+    }
+    if (pass_selected(argc, argv, "p8")) {
+        probe_pass8_surface();
+        probe_pass8_proc_sync_sec();
+        probe_pass8_fs_reg();
+    }
+    if (pass_selected(argc, argv, "p9")) {
+        probe_pass9_gui_gdi();
+        probe_pass9_com_seh();
+        probe_pass9_net_crypto();
+        probe_pass9_nls_warp_media();
+        probe_pass9_deep_matrices();
+        probe_pass9_tables();
+    }
+    if (pass_selected(argc, argv, "p10")) probe_pass10_all();
+    if (pass_selected(argc, argv, "p11")) probe_pass11_all();
+    if (pass_selected(argc, argv, "p12")) probe_pass12_all();
+    if (pass_selected(argc, argv, "p13")) probe_pass13_all();
+    if (pass_selected(argc, argv, "p14")) probe_pass14_all();
+    if (pass_selected(argc, argv, "p15")) probe_pass15_all();
+    if (pass_selected(argc, argv, "p16")) probe_pass16_all();
+    if (pass_selected(argc, argv, "p17")) probe_pass17_all();
+    if (pass_selected(argc, argv, "p18")) probe_pass18_all();
+    if (pass_selected(argc, argv, "p19")) probe_pass19_all();
+    if (pass_selected(argc, argv, "p20")) probe_pass20_all();
+    if (pass_selected(argc, argv, "p21")) probe_pass21_all();
+    if (pass_selected(argc, argv, "p22")) probe_pass22_all();
+    if (pass_selected(argc, argv, "p23")) probe_pass23_all();
+    if (pass_selected(argc, argv, "p24")) probe_pass24_all();
+    if (pass_selected(argc, argv, "p25")) probe_pass25_all();
+    if (pass_selected(argc, argv, "p26")) probe_pass26_all();
+    if (pass_selected(argc, argv, "p27")) probe_pass27_all();
 
     DeleteFileW(g_tmp_file);
     return 0;

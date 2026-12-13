@@ -3474,9 +3474,11 @@ static P18_NOINLINE void p18_rpc_deep(void)
 
     PROBE_BEGIN("p18.rpc.mes.decode_buf_create_free");
         if (!pMesDec || !pMesFree) { _ret = P18_MISSING; } else {
-            ULONGLONG aligned_buf[8]; memset(aligned_buf, 0, sizeof(aligned_buf));
+            union { uint64_t align8; unsigned char buf[136]; } u;
+            char *aligned_buf = (char *)(((uintptr_t)u.buf + 7u) & ~(uintptr_t)7u);
+            memset(aligned_buf, 0, 128);
             void *h = NULL;
-            LONG r1 = pMesDec((char *)aligned_buf, (ULONG)sizeof(aligned_buf), &h);
+            LONG r1 = pMesDec(aligned_buf, 128u, &h);
             LONG r2 = (r1 == 0 && h) ? pMesFree(h) : -1;
             _ret = (uint32_t)r1;
             snprintf(_extra, sizeof(_extra), "h=%d f=%ld", h != NULL ? 1 : 0, (long)r2);
@@ -3485,9 +3487,11 @@ static P18_NOINLINE void p18_rpc_deep(void)
 
     PROBE_BEGIN("p18.rpc.mes.decode_buf_unaligned");
         if (!pMesDec) { _ret = P18_MISSING; } else {
-            ULONGLONG aligned_buf[8]; memset(aligned_buf, 0, sizeof(aligned_buf));
+            union { uint64_t align8; unsigned char buf[136]; } u;
+            char *aligned_buf = (char *)(((uintptr_t)u.buf + 7u) & ~(uintptr_t)7u);
+            memset(aligned_buf, 0, 128);
             void *h = NULL;
-            LONG r = pMesDec(((char *)aligned_buf) + 1, 32, &h);
+            LONG r = pMesDec(aligned_buf + 1, 32u, &h);
             if (r == 0 && h && pMesFree) pMesFree(h);
             _ret = (uint32_t)r;
         }
@@ -3496,11 +3500,12 @@ static P18_NOINLINE void p18_rpc_deep(void)
     PROBE_BEGIN("p18.rpc.mes.buffer_handle_reset");
         if (!pMesEnc || !pMesReset || !pMesFree) { _ret = P18_MISSING; } else {
             char *buf = NULL; ULONG enc = 0; void *h = NULL;
-            ULONGLONG abuf[8]; memset(abuf, 0, sizeof(abuf));
-            char *pab = (char *)abuf;
+            union { uint64_t align8; unsigned char buf[136]; } u;
+            char *pab = (char *)(((uintptr_t)u.buf + 7u) & ~(uintptr_t)7u);
+            memset(pab, 0, 128);
             LONG r1 = pMesEnc(&buf, &enc, &h);
             LONG r2 = (r1 == 0 && h) ? pMesReset(h, 2 /* MES_DYNAMIC_BUFFER_HANDLE */, 0 /* MES_ENCODE */, &buf, 0, &enc) : -1;
-            LONG r3 = (r2 == 0 && h) ? pMesReset(h, 1 /* MES_FIXED_BUFFER_HANDLE */, 1 /* MES_DECODE */, &pab, (ULONG)sizeof(abuf), NULL) : -1;
+            LONG r3 = (r2 == 0 && h) ? pMesReset(h, 1 /* MES_FIXED_BUFFER_HANDLE */, 1 /* MES_DECODE */, &pab, 128u, NULL) : -1;
             LONG r4 = h ? pMesFree(h) : -1;
             _ret = (uint32_t)(r1 ? r1 : (r2 ? r2 : (r3 ? r3 : r4)));
             snprintf(_extra, sizeof(_extra), "r=%ld,%ld,%ld,%ld", (long)r1, (long)r2, (long)r3, (long)r4);

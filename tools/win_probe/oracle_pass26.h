@@ -2123,6 +2123,11 @@ static void probe_pass26_taskschd(void)
             HRESULT hr = P26_M(def, 9, HRESULT, (void *, void **))(def, &trigs);
             if (hr == 0 && trigs) {
                 hr = P26_M(trigs, 10, HRESULT, (void *, int, void **))(trigs, 1 /* TASK_TRIGGER_TIME */, &trig);
+                if (hr == 0 && trig && pSysAlloc && pSysFree) {
+                    WCHAR *sb = pSysAlloc(L"2030-01-01T00:00:00");
+                    hr = P26_M(trig, 15, HRESULT, (void *, WCHAR *))(trig, sb); /* ITrigger::put_StartBoundary */
+                    if (sb) pSysFree(sb);
+                }
                 if (hr == 0) P26_M(trigs, 7, HRESULT, (void *, LONG *))(trigs, &cnt);
             }
             _ret = (uint32_t)hr;

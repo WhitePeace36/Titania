@@ -911,6 +911,7 @@ static void probe_p23_webservices(void)
     typedef HRESULT (WINAPI *fn_WsSetInput)(void *, const void *, const void *, const void *, ULONG, void *);
     typedef HRESULT (WINAPI *fn_WsSetInputToBuffer)(void *, void *, const void *, ULONG, void *);
     typedef HRESULT (WINAPI *fn_WsMoveReader)(void *, ULONG, BOOL *, void *);
+    typedef HRESULT (WINAPI *fn_WsReadToStartElement)(void *, const P23_WS_STR *, const P23_WS_STR *, BOOL *, void *);
     typedef HRESULT (WINAPI *fn_WsGetReaderNode)(void *, const P23_WS_XML_NODE **, void *);
     typedef HRESULT (WINAPI *fn_WsReadStartElement)(void *, void *);
     typedef HRESULT (WINAPI *fn_WsReadChars)(void *, WCHAR *, ULONG, ULONG *, void *);
@@ -942,6 +943,7 @@ static void probe_p23_webservices(void)
     fn_WsSetInput          pSetIn      = (fn_WsSetInput)gpa("webservices.dll", "WsSetInput");
     fn_WsSetInputToBuffer  pSetInBuf   = (fn_WsSetInputToBuffer)gpa("webservices.dll", "WsSetInputToBuffer");
     fn_WsMoveReader        pMoveR      = (fn_WsMoveReader)gpa("webservices.dll", "WsMoveReader");
+    fn_WsReadToStartElement pReadToStart = (fn_WsReadToStartElement)gpa("webservices.dll", "WsReadToStartElement");
     fn_WsGetReaderNode     pGetNode    = (fn_WsGetReaderNode)gpa("webservices.dll", "WsGetReaderNode");
     fn_WsReadStartElement  pRStartEl   = (fn_WsReadStartElement)gpa("webservices.dll", "WsReadStartElement");
     fn_WsReadChars         pRChars     = (fn_WsReadChars)gpa("webservices.dll", "WsReadChars");
@@ -1102,13 +1104,18 @@ static void probe_p23_webservices(void)
             WCHAR cbuf[32] = {0};
             ULONG nch = 0;
             BOOL found = FALSE;
-            HRESULT h1 = pSetIn(r, &renc, &rin, NULL, 0, err);
-            HRESULT h2 = SUCCEEDED(h1) ? pMoveR(r, 0, &found, err) : h1;
-            HRESULT h3 = SUCCEEDED(h2) ? pRStartEl(r, err) : h2;
-            HRESULT h4 = SUCCEEDED(h3) ? pRChars(r, cbuf, 31, &nch, err) : h3;
-            HRESULT h5 = SUCCEEDED(h4) ? pREndEl(r, err) : h4;
+            void *r2 = NULL;
+            HRESULT h0 = pCreateR(NULL, 0, &r2, err);
+            HRESULT h1 = SUCCEEDED(h0) ? pSetIn(r2, &renc, &rin, NULL, 0, err) : h0;
+            /* WsSetInput is forward-only; WsMoveReader fails with WS_E_INVALID_OPERATION */
+            HRESULT h2 = SUCCEEDED(h1) ? (pReadToStart ? pReadToStart(r2, NULL, NULL, &found, err) : pReadNode(r2, err)) : h1;
+            HRESULT h3 = SUCCEEDED(h2) ? pRStartEl(r2, err) : h2;
+            HRESULT h4 = SUCCEEDED(h3) ? pRChars(r2, cbuf, 31, &nch, err) : h3;
+            HRESULT h5 = SUCCEEDED(h4) ? pREndEl(r2, err) : h4;
             _ret = (uint32_t)h5;
             snprintf(_extra, sizeof(_extra), "n=%lu txt=%s", (unsigned long)nch, p23_wa(cbuf, nch));
+            if (r2) pFreeR(r2);
+            if (FAILED(h5) && err) pResetErr(err);
         PROBE_END();
 
         /* Binary XML encoding roundtrip (WS_XML_WRITER_BINARY_ENCODING) */
@@ -1130,6 +1137,7 @@ static void probe_p23_webservices(void)
             }
             _ret = (uint32_t)h6;
             snprintf(_extra, sizeof(_extra), "gt0=%d not_lt=%d", bin_len > 0, (bin_len > 0 && bin_copy[0] != '<'));
+            if (FAILED(h6) && err) pResetErr(err);
         PROBE_END();
 
         PROBE_BEGIN("p23.ws.bin_read");
@@ -1138,13 +1146,17 @@ static void probe_p23_webservices(void)
             WCHAR cbuf[32] = {0};
             ULONG nch = 0;
             BOOL found = FALSE;
-            HRESULT h1 = pSetIn(r, &renc, &rin, NULL, 0, err);
-            HRESULT h2 = SUCCEEDED(h1) ? pMoveR(r, 0, &found, err) : h1;
-            HRESULT h3 = SUCCEEDED(h2) ? pRStartEl(r, err) : h2;
-            HRESULT h4 = SUCCEEDED(h3) ? pRChars(r, cbuf, 31, &nch, err) : h3;
-            HRESULT h5 = SUCCEEDED(h4) ? pREndEl(r, err) : h4;
+            void *r2 = NULL;
+            HRESULT h0 = pCreateR(NULL, 0, &r2, err);
+            HRESULT h1 = SUCCEEDED(h0) ? pSetIn(r2, &renc, &rin, NULL, 0, err) : h0;
+            HRESULT h2 = SUCCEEDED(h1) ? (pReadToStart ? pReadToStart(r2, NULL, NULL, &found, err) : pReadNode(r2, err)) : h1;
+            HRESULT h3 = SUCCEEDED(h2) ? pRStartEl(r2, err) : h2;
+            HRESULT h4 = SUCCEEDED(h3) ? pRChars(r2, cbuf, 31, &nch, err) : h3;
+            HRESULT h5 = SUCCEEDED(h4) ? pREndEl(r2, err) : h4;
             _ret = (uint32_t)h5;
             snprintf(_extra, sizeof(_extra), "n=%lu txt=%s", (unsigned long)nch, p23_wa(cbuf, nch));
+            if (r2) pFreeR(r2);
+            if (FAILED(h5) && err) pResetErr(err);
         PROBE_END();
 
         /* Malformed text XML -> WS_E_INVALID_FORMAT */
@@ -1152,9 +1164,12 @@ static void probe_p23_webservices(void)
             static char bad[] = "<a></b>";
             P23_WS_READER_TEXT_ENC renc = { 1, 1 };
             P23_WS_READER_BUF_IN   rin  = { 1, bad, (ULONG)(sizeof(bad) - 1) };
-            HRESULT hr = pSetIn(r, &renc, &rin, NULL, 0, err);
-            for (int i = 0; i < 6 && SUCCEEDED(hr); i++) hr = pReadNode(r, err);
+            void *r2 = NULL;
+            HRESULT hr = pCreateR(NULL, 0, &r2, err);
+            if (SUCCEEDED(hr)) hr = pSetIn(r2, &renc, &rin, NULL, 0, err);
+            for (int i = 0; i < 6 && SUCCEEDED(hr); i++) hr = pReadNode(r2, err);
             _ret = (uint32_t)hr;
+            if (r2) pFreeR(r2);
             if (err) pResetErr(err);
         PROBE_END();
     }
@@ -2453,7 +2468,20 @@ static void probe_p23_httpws(void)
         PROBE_END();
 
         PROBE_BEGIN("p23.httpws.ws_srv_begin_hs");
-            HRESULT hr = pWBegS(srv, "chat", NULL, 0, cli_hdrs, cli_cnt, &srv_hdrs, &srv_cnt);
+            /* Combine client additional headers with Host/Upgrade/Connection if missing */
+            P23_WS_HDR req_hdrs[16];
+            ULONG req_cnt = 0;
+            int has_host = 0, has_upg = 0, has_conn = 0;
+            for (ULONG i = 0; i < cli_cnt && req_cnt < 13; i++) {
+                req_hdrs[req_cnt++] = cli_hdrs[i];
+                if (cli_hdrs[i].ulNameLength == 4 && _strnicmp(cli_hdrs[i].pcName, "Host", 4) == 0) has_host = 1;
+                if (cli_hdrs[i].ulNameLength == 7 && _strnicmp(cli_hdrs[i].pcName, "Upgrade", 7) == 0) has_upg = 1;
+                if (cli_hdrs[i].ulNameLength == 10 && _strnicmp(cli_hdrs[i].pcName, "Connection", 10) == 0) has_conn = 1;
+            }
+            if (!has_host) { P23_WS_HDR h = { "Host", 4, "localhost", 9 }; req_hdrs[req_cnt++] = h; }
+            if (!has_upg)  { P23_WS_HDR h = { "Upgrade", 7, "websocket", 9 }; req_hdrs[req_cnt++] = h; }
+            if (!has_conn) { P23_WS_HDR h = { "Connection", 10, "Upgrade", 7 }; req_hdrs[req_cnt++] = h; }
+            HRESULT hr = pWBegS(srv, "chat", NULL, 0, req_hdrs, req_cnt, &srv_hdrs, &srv_cnt);
             ULONG alen = 0;
             for (ULONG i = 0; SUCCEEDED(hr) && i < srv_cnt; i++) {
                 if (srv_hdrs[i].ulNameLength == 20 && _strnicmp(srv_hdrs[i].pcName, "Sec-WebSocket-Accept", 20) == 0)
@@ -2464,8 +2492,18 @@ static void probe_p23_httpws(void)
         PROBE_END();
 
         PROBE_BEGIN("p23.httpws.ws_cli_end_hs");
+            P23_WS_HDR resp_hdrs[16];
+            ULONG resp_cnt = 0;
+            int has_upg = 0, has_conn = 0;
+            for (ULONG i = 0; i < srv_cnt && resp_cnt < 14; i++) {
+                resp_hdrs[resp_cnt++] = srv_hdrs[i];
+                if (srv_hdrs[i].ulNameLength == 7 && _strnicmp(srv_hdrs[i].pcName, "Upgrade", 7) == 0) has_upg = 1;
+                if (srv_hdrs[i].ulNameLength == 10 && _strnicmp(srv_hdrs[i].pcName, "Connection", 10) == 0) has_conn = 1;
+            }
+            if (!has_upg)  { P23_WS_HDR h = { "Upgrade", 7, "websocket", 9 }; resp_hdrs[resp_cnt++] = h; }
+            if (!has_conn) { P23_WS_HDR h = { "Connection", 10, "Upgrade", 7 }; resp_hdrs[resp_cnt++] = h; }
             ULONG sel_sub = 99;
-            HRESULT hr = pWEndC(cli, srv_hdrs, srv_cnt, NULL, NULL, &sel_sub);
+            HRESULT hr = pWEndC(cli, resp_hdrs, resp_cnt, NULL, NULL, &sel_sub);
             _ret = (uint32_t)hr;
             snprintf(_extra, sizeof(_extra), "sub=%lu", (unsigned long)sel_sub);
         PROBE_END();
@@ -2782,9 +2820,21 @@ static void probe_p23_web(void)
         };
         for (size_t i = 0; i < P23_N(mime_cases); i++) {
             PROBE_BEGIN(mime_cases[i].id);
+                BYTE wbuf[64];
+                WCHAR wprop[64];
+                LPCWSTR prop = NULL;
                 LPWSTR out = NULL;
-                _ret = (uint32_t)pMime(NULL, NULL, (void *)mime_cases[i].data, mime_cases[i].len,
-                                       mime_cases[i].proposed, 0, &out, 0);
+                memset(wbuf, 0, sizeof(wbuf));
+                memcpy(wbuf, mime_cases[i].data, mime_cases[i].len);
+                if (mime_cases[i].proposed) {
+                    size_t plen = wcslen(mime_cases[i].proposed);
+                    if (plen > 63) plen = 63;
+                    memcpy(wprop, mime_cases[i].proposed, plen * sizeof(WCHAR));
+                    wprop[plen] = 0;
+                    prop = wprop;
+                }
+                _ret = (uint32_t)pMime(NULL, NULL, wbuf, mime_cases[i].len,
+                                       prop, 0, &out, 0);
                 snprintf(_extra, sizeof(_extra), "mime=%s", p23_wa(out, 32));
                 if (out) pCTMF(out);
             PROBE_END();
