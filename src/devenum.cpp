@@ -321,9 +321,8 @@ std::string pad_position(const tt_joy_info &j)
     return pos.empty() ? std::string(j.path) : pos;
 }
 
-void seed_builtin_nodes(const std::vector<int> &nis);
+void seed_builtin_nodes();
 pthread_mutex_t seed_lock = PTHREAD_MUTEX_INITIALIZER;
-int seed_inflight = 0;
 /* rescan and bring the tree up to date (cached via watcher inotify dirty gen, or 50 ms TTL when watcher isn't running) */
 void sync_nodes(bool force = false)
 {
@@ -331,7 +330,6 @@ void sync_nodes(bool force = false)
     if (!force) {
         uint32_t d = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&sync_clean_gen, __ATOMIC_ACQUIRE) == d) {
-            if (__atomic_load_n(&seed_inflight, __ATOMIC_ACQUIRE)) { tt::ScopedLock l(seed_lock); }
             if (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE)) return;
             uint64_t last = __atomic_load_n(&sync_last_ms, __ATOMIC_ACQUIRE);
             if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
@@ -361,7 +359,7 @@ void sync_nodes(bool force = false)
         int di = hid_of_input(j.syspath, n);
         if (di >= 0 && xinput_served(j)) ig[(size_t)di] = 1;
     }
-    std::vector<int> to_seed;
+    bool need_seed = false;
     {
     tt::ScopedLock l(nodes_lock);
     if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
@@ -434,16 +432,12 @@ void sync_nodes(bool force = false)
     }
     for (size_t i = 1; i < nodes.size(); i++) {
         if (nodes[i].kind != K_CUSTOM && nodes[i].registered && !nodes[i].seeded_reg) {
-            nodes[i].seeded_reg = true;
-            to_seed.push_back((int)i);
+            need_seed = true;
+            break;
         }
     }
     }
-    if (!to_seed.empty()) {
-        __atomic_add_fetch(&seed_inflight, 1, __ATOMIC_RELEASE);
-        seed_builtin_nodes(to_seed);
-        __atomic_sub_fetch(&seed_inflight, 1, __ATOMIC_RELEASE);
-    }
+    if (need_seed) seed_builtin_nodes();
     uint64_t now = sync_now_ms();
     __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
     __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
@@ -894,9 +888,17 @@ int class_ordinal(int ni)
     for (int i = 0; i < ni; i++) { Info o; node_info(node_copy(i), o); if (guid_eq(o.cls, mine.cls)) k++; }
     return k;
 }
-void seed_builtin_nodes(const std::vector<int> &nis)
+void seed_builtin_nodes()
 {
     tt::ScopedLock sl(seed_lock);
+    std::vector<std::pair<int, Node>> pending;
+    {
+        tt::ScopedLock l(nodes_lock);
+        for (size_t i = 1; i < nodes.size(); i++)
+            if (nodes[i].kind != K_CUSTOM && nodes[i].registered && !nodes[i].seeded_reg)
+                pending.push_back({ (int)i, nodes[i] });
+    }
+    if (pending.empty()) return;
     tt_reg_system reg_sys_;
     auto write_sz = [](const std::string &path, const char *name, const std::string &val) {
         DWORD n = put_w(val, NULL, 0);
@@ -904,8 +906,9 @@ void seed_builtin_nodes(const std::vector<int> &nis)
         put_w(val, w.data(), n);
         reg_write_val(HKEY_LOCAL_MACHINE_, path, name, 1 /* REG_SZ */, (const BYTE *)w.data(), n * 2);
     };
-    for (int ni : nis) {
-        Node nd = node_copy(ni);
+    for (const auto &entry : pending) {
+        int ni = entry.first;
+        const Node &nd = entry.second;
         Info inf; node_info(nd, inf);
         std::string cls_s = guid_str(inf.cls);
         std::string drv = cls_s + fmt("\\%04d", class_ordinal(ni));
@@ -927,6 +930,9 @@ void seed_builtin_nodes(const std::vector<int> &nis)
         write_sz(dp, "ProviderName", "Microsoft");
         write_sz(dp, "InfPath", nd.kind == K_ADAPTER ? "display.inf" : nd.kind == K_MONITOR ? "monitor.inf" : "input.inf");
     }
+    tt::ScopedLock l(nodes_lock);
+    for (const auto &entry : pending)
+        if ((size_t)entry.first < nodes.size()) nodes[entry.first].seeded_reg = true;
 }
 
 /* ---- unified device & class registry property tables ---- */
