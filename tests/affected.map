@@ -1266,3 +1266,17 @@ src/orpc.cpp              ^(marshal|oleaut32|wave_887)\b
 src/marshal.cpp           ^(marshal|oleaut32|wave_887)\b
 src/kernelbase_p3_ext.cpp ^(kernelbase_nls_549|oleaut32|wave_887)\b
 src/gdi.cpp               ^(gdi|oleaut32|wave_887)\b
+
+# Wave 892: combined comctl32 Wine conformance pass
+tests/wave_892.c          ^wave_892\b
+src/comctl32.cpp          ^(comctl32|comctl32_v6_520|comctl32_conf_602|wave_868|wave_881|wave_892)\b
+src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892)\b
+src/treeview.cpp          ^(comctl32|comctl32_conf_602|wave_892)\b
+src/toolbar.cpp           ^(comctl32|comctl32_conf_602|wave_892)\b
+src/tab.cpp               ^(comctl32|comctl32_conf_602|wave_892)\b
+src/tooltips.cpp          ^(comctl32|comctl32_conf_602|wave_892)\b
+src/trackbar.cpp          ^(comctl32|comctl32_conf_602|wave_892)\b
+src/updown.cpp            ^(comctl32|comctl32_conf_602|wave_892)\b
+src/monthcal.cpp          ^(comctl32|comctl32_conf_602|wave_892)\b
+src/propsheet.cpp         ^(comctl32|comctl32_conf_602|wave_892)\b
+src/syslink.cpp           ^(comctl32|comctl32_conf_602|wave_892)\b

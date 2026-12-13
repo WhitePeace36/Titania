@@ -649,7 +649,19 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         DWORD f = (DWORD)wp & (GDTR_MIN | GDTR_MAX);
         if ((f & GDTR_MIN) && !valid_date(in[0])) return FALSE;
         if ((f & GDTR_MAX) && !valid_date(in[1])) return FALSE;
-        if ((f & (GDTR_MIN | GDTR_MAX)) == (GDTR_MIN | GDTR_MAX) && cmp_date(in[0], in[1]) > 0) return FALSE;
+        auto fix_time = [&](SYSTEMTIME &st) {
+            if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59) {
+                st.wHour = m->today.wHour;
+                st.wMinute = m->today.wMinute;
+                st.wSecond = m->today.wSecond;
+                return true;
+            }
+            return false;
+        };
+        bool wb = false;
+        if (f & GDTR_MIN) wb |= fix_time(in[0]);
+        if (f & GDTR_MAX) wb |= fix_time(in[1]);
+        if (wb && tt_mem_writable((void *)lp, sizeof in)) memcpy((void *)lp, in, sizeof in);
         m->range_flags = f;
         if (f & GDTR_MIN) { m->min_date = in[0]; m->min_date.wDayOfWeek = (WORD)day_of_week(in[0].wYear, in[0].wMonth, in[0].wDay); }
         if (f & GDTR_MAX) { m->max_date = in[1]; m->max_date.wDayOfWeek = (WORD)day_of_week(in[1].wYear, in[1].wMonth, in[1].wDay); }

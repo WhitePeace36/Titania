@@ -87,11 +87,13 @@ void update_thumb(trackbar *t) { calc_thumb(t, t->pos, &t->thumb); }
 void init_thumb(trackbar *t)
 {
     DWORD st = tb_style(t);
-    t->thumb_len = (st & TBS_ENABLESELRANGE) ? 23 : 21;
-    if (!(st & TBS_FIXEDLENGTH)) {
-        RECT c; client_rect(t->hwnd, &c);
-        int size = (st & TBS_VERT) ? c.right - c.left : c.bottom - c.top;
-        if (size < (int)t->thumb_len) t->thumb_len = (UINT)(size > 9 ? size - 5 : 4);
+    if (!(st & TBS_FIXEDLENGTH) || t->thumb_len == 0) {
+        t->thumb_len = (st & TBS_ENABLESELRANGE) ? 23 : 21;
+        if (!(st & TBS_FIXEDLENGTH)) {
+            RECT c; client_rect(t->hwnd, &c);
+            int size = (st & TBS_VERT) ? c.right - c.left : c.bottom - c.top;
+            if (size < (int)t->thumb_len) t->thumb_len = (UINT)(size > 9 ? size - 5 : 4);
+        }
     }
     calc_channel(t);
     update_thumb(t);
@@ -302,12 +304,15 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if ((LONG)lp < t->lo || (LONG)lp > t->hi) return FALSE;
         t->tics.push_back((DWORD)lp); invalidate(h);
         return TRUE;
-    case 0x0400 + 5: {   /* TBM_SETPOS */
+    case 0x0400 + 5: {   /* TBM_SETPOS: Windows skips thumb recalc/redraw when pos is unchanged (even if wp!=0) */
         LONG o = t->pos; t->pos = (LONG)lp; clamp(t);
-        if (wp) {
-            RECT prev = t->thumb;
-            update_thumb(t);
-            if (o != t->pos || memcmp(&prev, &t->thumb, sizeof(RECT)) != 0) invalidate(h);
+        if (o != t->pos) {
+            UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+            if (NotifyWinEvent_) NotifyWinEvent_(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
+            if (wp) {
+                update_thumb(t);
+                invalidate(h);
+            }
         }
         return 0;
     }
@@ -361,7 +366,8 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 18: return t->sel_hi;   /* TBM_GETSELEND */
     case 0x0400 + 19: t->sel_lo = t->sel_hi = 0; if (wp) invalidate(h); return 0;   /* TBM_CLEARSEL */
     case 0x0400 + 20:   /* TBM_SETTICFREQ */
-        if (tb_style(t) & TBS_AUTOTICKS) { t->freq = (WORD)wp; recalc_tics(t); redraw(t); }
+        if (tb_style(t) & TBS_AUTOTICKS) { t->freq = (WORD)wp; recalc_tics(t); }
+        redraw(t);
         return 0;
     case 0x0400 + 21: {   /* TBM_SETPAGESIZE: -1 returns to the default */
         LONG o = t->page;

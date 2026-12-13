@@ -101,7 +101,7 @@ void parse(syslink *s)
 int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr)
 {
     gdi g(dc);
-    HANDLE of = g.select(s->font ? s->font : default_font());
+    HANDLE of = s->font ? g.select(s->font) : nullptr;
     int lh = g.line_height(), x = 0, y = 0, max_x = 0;
     DWORD st = style_of(s->hwnd);
     bool prefix = !(st & LWS_NOPREFIX);
@@ -156,7 +156,7 @@ int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr)
         }
     }
     emit(true);
-    g.select(of);
+    if (of) g.select(of);
     if (max_x_out) *max_x_out = max_x;
     return y + lh;
 }

@@ -53,6 +53,7 @@ struct tool {
     LPARAM lparam = 0;
     bool unicode_notify = true;   /* the tool window's character set for TTN_GETDISPINFO */
     bool subclassed = false;
+    bool text_null = false;
 };
 struct tooltip {
     HWND hwnd = nullptr;
@@ -96,7 +97,7 @@ bool is_res(const void *p) { return p && p != LPSTR_TEXTCALLBACK_ && (ULONG_PTR)
 
 void set_text(tool &x, const void *p, bool ansi)
 {
-    x.res = nullptr; x.text.clear();
+    x.res = nullptr; x.text.clear(); x.text_null = (p == nullptr);
     if (p == LPSTR_TEXTCALLBACK_ || is_res(p)) x.res = (void *)p;
     else if (p) x.text = text_in(p, ansi);
 }
@@ -355,7 +356,8 @@ void fill_info(tooltip *t, int i, TTTOOLINFO_ *ti, bool ansi, bool with_text)
     ti->uFlags = x.flags; ti->hwnd = x.hwnd; ti->uId = x.id; ti->rect = x.rect; ti->hinst = x.hinst;
     if (ti->cbSize >= TTTOOLINFO_V2_SIZE) ti->lParam = x.lparam;
     if (x.res) ti->lpszText = x.res;
-    else if (with_text && ti->lpszText) text_out(x.text, ti->lpszText, 80, ansi);
+    else if (x.text_null) ti->lpszText = nullptr;
+    else if (with_text && ti->lpszText) text_out(x.text, ti->lpszText, ansi ? 81 : (int)x.text.size() + 1, ansi);
 }
 
 void del_tool(tooltip *t, int i)
@@ -394,8 +396,10 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t = ctl_attach<tooltip>(h);
         if (!t) return FALSE;
         t->hwnd = h;
-        set_long(h, -16, (LONG)((style_of(h) & ~(0x40000000u /* WS_CHILD */ | 0x00800000u /* WS_BORDER */ | 0x00400000u /* WS_DLGFRAME */))
-                                | 0x80000000u /* WS_POPUP */ | 0x00800000u | 0x04000000u /* WS_CLIPSIBLINGS */));
+        DWORD orig_st = style_of(h);
+        DWORD new_st = (orig_st & ~(0x40000000u /* WS_CHILD */ | 0x01000000u /* WS_MAXIMIZE */ | 0x00800000u /* WS_BORDER */ | 0x00400000u /* WS_DLGFRAME */))
+                     | 0x80000000u /* WS_POPUP */ | 0x04000000u /* WS_CLIPSIBLINGS */;
+        set_long(h, -16, (LONG)new_st);
         set_long(h, -20, (LONG)(exstyle_of(h) | 0x80 /* WS_EX_TOOLWINDOW */));
         set_delay(t, TTDT_AUTOMATIC, -1);
         return defproc(h, m, wp, lp);
@@ -437,6 +441,7 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 5: case 0x0400 + 51: {   /* TTM_DELTOOLA/W */
         const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
         if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return 0;
+        if (m == 0x0400 + 51 && ti->cbSize > sizeof(TTTOOLINFO_)) return 0;
         del_tool(t, find_info(t, ti));
         return 0;
     }
@@ -487,8 +492,13 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!ti || !ti->lpszText) return 0;
         int i = find_info(t, ti);
         if (i < 0) return 0;
-        int n = wp ? (int)wp : 80;
-        text_out(text_of(t, i), ti->lpszText, n, ansi);
+        std::u16string s = text_of(t, i);
+        if (!(style_of(h) & TTS_NOPREFIX)) {
+            size_t tab = s.find(u'\t');
+            if (tab != std::u16string::npos) s.resize(tab);
+        }
+        int n = wp ? (int)wp : (ansi ? 81 : (int)s.size() + 1);
+        text_out(s, ti->lpszText, n, ansi);
         return 0;
     }
     case 0x0400 + 12: ansi = true; [[fallthrough]];
@@ -557,7 +567,8 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 31: {   /* TTM_ADJUSTRECT: TRUE text -> window rectangle */
         RECT *r = (RECT *)lp;
         if (!r) return FALSE;
-        int dx = PAD_X + metric(5) , dy = PAD_Y + metric(6);
+        int dx = PAD_X + metric(5), dy = PAD_Y + metric(6);
+        if (style_of(h) & TTS_BALLOON) { dx += 8; dy += 8; }
         if (wp) { r->left -= dx + t->margin.left; r->right += dx + t->margin.right; r->top -= dy + t->margin.top; r->bottom += dy + t->margin.bottom; }
         else { r->left += dx + t->margin.left; r->right -= dx + t->margin.right; r->top += dy + t->margin.top; r->bottom -= dy + t->margin.bottom; }
         return TRUE;

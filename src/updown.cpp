@@ -56,6 +56,15 @@ WCHAR thousand_sep()
 }
 bool has_buddy_border(updown *u) { return (ud_style(u) & (UDS_ALIGNLEFT | UDS_ALIGNRIGHT)) && u->buddy_type == BUDDY_EDIT; }
 
+std::u16string buddy_text(HWND b)
+{
+    WCHAR buf[64] = {};
+    LRESULT n = send(b, 0x000D /* WM_GETTEXT */, 64, (LPARAM)buf);
+    if (n <= 0) return {};
+    if (n > 63) n = 63;
+    return std::u16string((const char16_t *)buf, (size_t)n);
+}
+
 bool get_buddy_int(updown *u)
 {
     if (!u->buddy_int || !win_alive(u->buddy)) return false;
@@ -64,10 +73,10 @@ bool get_buddy_int(updown *u)
         v = (int)send(u->buddy, 0x019F /* LB_GETCARETINDEX */, 0, 0);
         if (v < 0) return false;
     } else {
-        std::u16string t = window_text(u->buddy), clean;
+        std::u16string t = buddy_text(u->buddy), clean;
         WCHAR sep = thousand_sep();
         for (char16_t c : t) if (c != sep) clean += c;
-        if (clean.size() > 30) return false;
+        if (clean.empty() || clean.size() > 30) return false;
         char buf[32]; size_t i = 0;
         for (char16_t c : clean) buf[i++] = c < 128 ? (char)c : '?';
         buf[i] = 0;
@@ -96,7 +105,7 @@ bool set_buddy_int(updown *u)
             s += (char16_t)txt[neg + i];
         }
     } else for (int i = 0; i < len; i++) s += (char16_t)txt[i];
-    if (ci_compare(window_text(u->buddy), s) == 0) return false;
+    if (ci_compare(buddy_text(u->buddy), s) == 0) return false;
     UI("user32", SetWindowTextW, BOOL (WINAPI *)(HWND, const WCHAR *));
     return SetWindowTextW_(u->buddy, (const WCHAR *)s.c_str());
 }
@@ -260,6 +269,8 @@ int set_pos(updown *u, int pos)
     int ret = u->cur;
     u->cur = clamp_val(u, pos);
     set_buddy_int(u);
+    UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+    if (NotifyWinEvent_) NotifyWinEvent_(0x800E /* EVENT_OBJECT_VALUECHANGE */, u->hwnd, -4 /* OBJID_CLIENT */, 0);
     return clamp_val(u, ret);
 }
 

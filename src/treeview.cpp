@@ -39,7 +39,7 @@ namespace {
 enum { TVIF_TEXT = 1, TVIF_IMAGE = 2, TVIF_PARAM = 4, TVIF_STATE = 8, TVIF_HANDLE = 0x10, TVIF_SELECTEDIMAGE = 0x20, TVIF_CHILDREN = 0x40, TVIF_INTEGRAL = 0x80 };
 enum { TVIS_SELECTED = 2, TVIS_CUT = 4, TVIS_DROPHILITED = 8, TVIS_BOLD = 0x10, TVIS_EXPANDED = 0x20, TVIS_EXPANDEDONCE = 0x40, TVIS_EXPANDPARTIAL = 0x80,
        TVIS_STATEIMAGEMASK = 0xF000 };
-enum { TVS_HASBUTTONS = 1, TVS_HASLINES = 2, TVS_LINESATROOT = 4, TVS_DISABLEDRAGDROP = 0x10, TVS_SHOWSELALWAYS = 0x20, TVS_CHECKBOXES = 0x100,
+enum { TVS_HASBUTTONS = 1, TVS_HASLINES = 2, TVS_LINESATROOT = 4, TVS_DISABLEDRAGDROP = 0x10, TVS_SHOWSELALWAYS = 0x20, TVS_NOTOOLTIPS = 0x80, TVS_CHECKBOXES = 0x100,
        TVS_SINGLEEXPAND = 0x400, TVS_FULLROWSELECT = 0x1000, TVS_NOSCROLL = 0x2000, TVS_NONEVENHEIGHT = 0x4000 };
 enum { TVHT_NOWHERE = 1, TVHT_ONITEMICON = 2, TVHT_ONITEMLABEL = 4, TVHT_ONITEMINDENT = 8, TVHT_ONITEMBUTTON = 0x10, TVHT_ONITEMRIGHT = 0x20,
        TVHT_ONITEMSTATEICON = 0x40, TVHT_ABOVE = 0x100, TVHT_BELOW = 0x200, TVHT_TORIGHT = 0x400, TVHT_TOLEFT = 0x800 };
@@ -47,7 +47,7 @@ enum { TVHT_NOWHERE = 1, TVHT_ONITEMICON = 2, TVHT_ONITEMLABEL = 4, TVHT_ONITEMI
 enum { TVN_BEGINLABELEDIT = -410, TVN_ENDLABELEDIT = -411, TVS_EDITLABELS = 8 };
 constexpr UINT_PTR EDIT_TIMER = 0x7F11;
 enum { TVN_SELCHANGING = -401, TVN_SELCHANGED = -402, TVN_GETDISPINFO = -403, TVN_ITEMEXPANDING = -405, TVN_ITEMEXPANDED = -406,
-       TVN_BEGINDRAG = -407, TVN_BEGINRDRAG = -408, TVN_DELETEITEM = -409, TVN_KEYDOWN = -412 };
+       TVN_BEGINDRAG = -407, TVN_BEGINRDRAG = -408, TVN_DELETEITEM = -409, TVN_KEYDOWN = -412, TVN_SINGLEEXPAND = -415 };
 enum { NM_CLICK = -2, NM_DBLCLK = -3, NM_RETURN = -4, NM_RCLICK = -5, NM_SETFOCUS = -7, NM_KILLFOCUS = -8, NM_CUSTOMDRAW = -12 };
 enum { TVC_UNKNOWN = 0, TVC_BYMOUSE = 1, TVC_BYKEYBOARD = 2 };
 
@@ -89,8 +89,9 @@ struct treeview : tt::ctl_base {
     bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, deleting = false, scroll_dirty = false;
     POINT down = {}; node *down_item = nullptr;
     std::u16string search; uint64_t search_time = 0;
-    HWND edit = nullptr; node *edit_item = nullptr, *click_item = nullptr;   /* label editing */
+    HWND edit = nullptr, tips = nullptr; node *edit_item = nullptr, *click_item = nullptr;   /* label editing & tooltips */
     node *mark = nullptr; bool mark_after = false; COLORREF mark_color = 0;   /* the insert mark */
+    UINT scroll_time = 100;
 };
 DWORD tv_style(treeview *t) { return style_of(t->hwnd); }
 node *item_of(treeview *t, void *h) { node *n = (node *)h; return n && t->live.count(n) ? n : nullptr; }
@@ -353,6 +354,25 @@ bool select(treeview *t, node *n, UINT cause)
     fill_tvitem(&nm.itemOld, old && item_of(t, old) ? old : nullptr); fill_tvitem(&nm.itemNew, n);
     if (!old || !item_of(t, old)) memset(&nm.itemOld, 0, sizeof nm.itemOld);
     tv_notify(t, &nm.hdr, (int)code(t, TVN_SELCHANGED));
+    if (!t->dead && (tv_style(t) & TVS_SINGLEEXPAND) && n != old) {
+        LRESULT sr = tv_notify(t, &nm.hdr, TVN_SINGLEEXPAND);
+        if (t->dead) return true;
+        if (!(sr & 1 /* TVNRET_SKIPOLD */) && old && item_of(t, old)) {
+            for (node *p = old; p && p != &t->root && item_of(t, p); ) {
+                if (n && item_of(t, n) && inside(n, p)) break;
+                node *parent = p->parent;
+                if (expanded(p)) {
+                    expand(t, p, 1, true);
+                    if (t->dead) return true;
+                }
+                p = parent;
+            }
+        }
+        if (!(sr & 2 /* TVNRET_SKIPNEW */) && n && item_of(t, n) && !expanded(n) && has_children(t, n)) {
+            expand(t, n, 2, true);
+            if (t->dead) return true;
+        }
+    }
     if (!t->dead) redraw(t);
     return true;
 }
@@ -727,14 +747,20 @@ void end_edit(treeview *t, bool cancel)
     if (had_focus || !get_focus()) set_focus(t->hwnd);
     if (t->dead || !item_of(t, n)) return;
     NMTVDISPINFO_ di = {};
-    di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | TVIF_TEXT; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
-    std::vector<WCHAR> wbuf(s.size() + 1); std::vector<char> abuf(s.size() * 3 + 1);
+    di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | (cancel ? 0u : (UINT)TVIF_TEXT);
+    di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
+    std::vector<WCHAR> wbuf(std::max<size_t>(s.size() + 1, 260));
+    std::vector<char> abuf(std::max<size_t>(s.size() * 3 + 1, 260));
     if (!cancel) {
         if (t->unicode_notify) { text_out(s, wbuf.data(), (int)wbuf.size(), false); di.item.pszText = wbuf.data(); di.item.cchTextMax = (int)wbuf.size(); }
         else { text_out(s, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
     }
     LRESULT r = tv_notify(t, &di.hdr, (int)code(t, TVN_ENDLABELEDIT));
-    if (!t->dead && !cancel && r && item_of(t, n) && !n->cb) { n->text = s; n->cached_w = -1; changed(t); }
+    if (!t->dead && !cancel && r && item_of(t, n) && !n->cb) {
+        if (di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_) n->text = text_in(di.item.pszText, !t->unicode_notify);
+        else n->text = s;
+        n->cached_w = -1; changed(t);
+    }
 }
 HWND edit_label(treeview *t, node *n)
 {
@@ -851,7 +877,24 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t->hwnd = h;
         return defproc(h, m, wp, lp);
     }
-    case 0x0001: t->unicode_notify = parent_unicode(h); update_scroll(t); return 0;
+    case 0x0001: {
+        t->unicode_notify = parent_unicode(h);
+        if (!(tv_style(t) & TVS_NOTOOLTIPS)) {
+            UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
+            t->tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000u | 1u | 2u,
+                                       (int)0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000, h, nullptr, nullptr, nullptr);
+        }
+        update_scroll(t);
+        return 0;
+    }
+    case 0x0002: {   /* WM_DESTROY */
+        if (t->tips) {
+            HWND tp = t->tips; t->tips = nullptr;
+            UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+            DestroyWindow_(tp);
+        }
+        return defproc(h, m, wp, lp);
+    }
     case 0x0082: {   /* WM_NCDESTROY */
         tt::ctl_detach<treeview>(h);
         t->deleting = true;
@@ -865,12 +908,31 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return defproc(h, m, wp, lp);
     }
+    case 0x0318: /* WM_PRINTCLIENT */
     case 0x000F: { if (wp) { paint(t, (HDC)wp); return 0; } painter p(h); if (p.dc) paint(t, p.dc); return 0; }
     case 0x0014: return 1;
     case 0x0005: changed(t); return 0;
     case 0x0030: t->font = (HANDLE)wp; t->cached_font_h = -1; for (node *n : t->live) n->cached_w = -1; changed(t); return 0;
     case 0x0031: return (LRESULT)t->font;
     case 0x000B: t->redraw = wp != 0; if (wp) { if (t->scroll_dirty) { t->scroll_dirty = false; update_scroll(t); } invalidate(h); } return 0;
+    case 0x007D: {   /* WM_STYLECHANGED */
+        if (wp == (WPARAM)(INT_PTR)-16 && lp && tt_mem_readable((const void *)lp, 2 * sizeof(DWORD))) {
+            const DWORD *ss = (const DWORD *)lp; /* [0]=styleOld, [1]=styleNew */
+            bool was_no = (ss[0] & TVS_NOTOOLTIPS) != 0, now_no = (ss[1] & TVS_NOTOOLTIPS) != 0;
+            if (!was_no && now_no) {
+                if (t->tips) {
+                    HWND tp = t->tips; t->tips = nullptr;
+                    UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+                    DestroyWindow_(tp);
+                }
+            } else if (was_no && !now_no) {
+                UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
+                t->tips = CreateWindowExW_(0, (const WCHAR *)u"tooltips_class32", nullptr, 0x80000000u | 1u | 2u,
+                                           (int)0x80000000, (int)0x80000000, (int)0x80000000, (int)0x80000000, h, nullptr, nullptr, nullptr);
+            }
+        }
+        return 0;
+    }
     case 0x0087: return 0x1 | 0x80;   /* DLGC_WANTARROWS | DLGC_WANTCHARS */
     case 0x0007: { t->focused = true; redraw(t); NMHDR_ nm = {}; tv_notify(t, &nm, NM_SETFOCUS); return 0; }
     case 0x0008: { t->focused = false; redraw(t); NMHDR_ nm = {}; tv_notify(t, &nm, NM_KILLFOCUS); return 0; }
@@ -1045,6 +1107,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!t->dead) changed(t);
         return TRUE;
     }
+    case 0x1118: { HWND o = t->tips; t->tips = (HWND)wp; return (LRESULT)o; }                         /* TVM_SETTOOLTIPS */
+    case 0x1119: return (LRESULT)t->tips;                                                            /* TVM_GETTOOLTIPS */
     case 0x111A: {   /* TVM_SETINSERTMARK: wParam TRUE after the item; no item removes the mark */
         node *n = item_of(t, (void *)lp);
         if (lp && !n) return FALSE;
@@ -1067,6 +1131,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x111E: { COLORREF o = t->fg; t->fg = (COLORREF)lp; redraw(t); return o == CLR_DEFAULT_ ? -1 : (LRESULT)o; }   /* TVM_SETTEXTCOLOR */
     case 0x111F: return t->bk == CLR_DEFAULT_ ? -1 : (LRESULT)t->bk;                                 /* TVM_GETBKCOLOR */
     case 0x1120: return t->fg == CLR_DEFAULT_ ? -1 : (LRESULT)t->fg;                                 /* TVM_GETTEXTCOLOR */
+    case 0x1121: { UINT o = t->scroll_time; t->scroll_time = (UINT)wp; return o; }                   /* TVM_SETSCROLLTIME */
+    case 0x1122: return t->scroll_time;                                                              /* TVM_GETSCROLLTIME */
     case 0x1127: { node *n = item_of(t, (void *)wp); return n ? (LRESULT)(n->state & (UINT)lp) : 0; }   /* TVM_GETITEMSTATE */
     case 0x1128: { COLORREF o = t->line; t->line = (COLORREF)lp; redraw(t); return (LRESULT)o; }    /* TVM_SETLINECOLOR */
     case 0x1129: return (LRESULT)t->line;                                                            /* TVM_GETLINECOLOR */

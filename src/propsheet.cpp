@@ -305,6 +305,10 @@ void query_initial_focus(sheet *s, HWND page_hwnd)
     HWND def_ctrl = GetNextDlgTabItem_(page_hwnd, nullptr, FALSE);
     HWND target = (HWND)(ULONG_PTR)page_notify(s, page_hwnd, PSN_QUERYINITIALFOCUS, (LPARAM)def_ctrl);
     if (!target) target = def_ctrl;
+    if (!target && s->wizard) {
+        LRESULT d = send(s->hwnd, 0x0400 /* DM_GETDEFID */, 0, 0);
+        if (UI_HIWORD(d) == 0x534B /* DC_HASDEFID */) target = item(s->hwnd, UI_LOWORD(d));
+    }
     if (target) SetFocus_(target);
 }
 void wizard_buttons(sheet *s, DWORD f);
@@ -392,9 +396,9 @@ void back(sheet *s)
     int idx = s->active - 1;
     if (r) for (size_t k = 0; k < s->pages.size(); k++) if ((LRESULT)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == r) idx = (int)k;
     if (idx >= 0) {
-        int from = s->active;
-        if (!set_cur_sel(s, idx, false)) return;
-        (void)from;
+        if (!set_cur_sel(s, idx, true)) return;
+        HWND bk = item(s->hwnd, IDC_BACK_BUTTON);
+        if (bk && enabled(bk)) send(s->hwnd, 0x0401 /* DM_SETDEFID */, IDC_BACK_BUTTON, 0);
     }
 }
 void next(sheet *s)
@@ -404,7 +408,11 @@ void next(sheet *s)
     if (r == -1) return;
     int idx = s->active + 1;
     if (r) for (size_t k = 0; k < s->pages.size(); k++) if ((LRESULT)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == r) idx = (int)k;
-    if (idx < (int)s->pages.size()) set_cur_sel(s, idx, false);
+    if (idx < (int)s->pages.size()) {
+        if (!set_cur_sel(s, idx, true)) return;
+        HWND nx = item(s->hwnd, IDC_NEXT_BUTTON);
+        if (nx && enabled(nx)) send(s->hwnd, 0x0401 /* DM_SETDEFID */, IDC_NEXT_BUTTON, 0);
+    }
 }
 void wiz_finish(sheet *s)
 {
@@ -497,7 +505,11 @@ void layout(sheet *s)
         bool vis[4] = { true, true, !(s->flags & PSH_NOAPPLYNOW), has_help };
         for (int k = 3; k >= 0; k--) {
             HWND b = item(s->hwnd, ids[k]);
-            if (!vis[k]) { show(b, false); continue; }
+            if (!vis[k]) {
+                show(b, false);
+                if (k == 3) set_window_pos(b, nullptr, cw, by, bw, bh, 0x0014);
+                continue;
+            }
             x -= bw;
             set_window_pos(b, nullptr, x, by, bw, bh, 0x0014);
             x -= mx;
@@ -854,7 +866,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     /* the template */
     tmpl t;
     DWORD style = 0x80000000 /* WS_POPUP */ | 0x00C00000 /* WS_CAPTION */ | 0x00080000 /* WS_SYSMENU */ | 0x80 /* DS_MODALFRAME */ | 0x40 /* DS_SETFONT */
-                | 0x4 /* DS_3DLOOK */ | 0x800 /* DS_CENTER */ | ((s->flags & PSH_NOCONTEXTHELP) || s->wizard ? 0 : 0x2000 /* DS_CONTEXTHELP */);
+                | 0x4 /* DS_3DLOOK */ | ((s->flags & PSH_NOCONTEXTHELP) || s->wizard ? 0 : 0x2000 /* DS_CONTEXTHELP */);
     t.dword(style); t.dword(0x10000 /* WS_EX_CONTROLPARENT */);
     WORD ncontrols = s->wizard ? 6 : 5;
     t.w.push_back(ncontrols); t.w.push_back(0); t.w.push_back(0); t.w.push_back(200); t.w.push_back(150);

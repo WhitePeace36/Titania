@@ -36,17 +36,17 @@ struct NMHEADER_ { NMHDR_ hdr; int iItem, iButton; HDITEMW_ *pitem; };
 struct HDLAYOUT_ { RECT *prc; struct { HWND hwnd, after; int x, y, cx, cy; UINT flags; } *pwpos; };
 struct HDHITTESTINFO_ { POINT pt; UINT flags; int iItem; };
 enum { HDI_WIDTH = 1, HDI_TEXT = 2, HDI_FORMAT = 4, HDI_LPARAM = 8, HDI_BITMAP = 0x10, HDI_IMAGE = 0x20, HDI_ORDER = 0x80 };
-enum { HDF_RIGHT = 1, HDF_CENTER = 2, HDF_SORTDOWN = 0x200, HDF_SORTUP = 0x400, HDF_IMAGE = 0x800, HDF_STRING = 0x4000 };
+enum { HDF_RIGHT = 1, HDF_CENTER = 2, HDF_SORTDOWN = 0x200, HDF_SORTUP = 0x400, HDF_IMAGE = 0x800, HDF_BITMAP = 0x2000, HDF_STRING = 0x4000 };
 enum { HHT_NOWHERE = 1, HHT_ONHEADER = 2, HHT_ONDIVIDER = 4, HHT_ONDIVOPEN = 8, HHT_ABOVE = 0x100, HHT_BELOW = 0x200, HHT_TORIGHT = 0x400, HHT_TOLEFT = 0x800 };
 
-struct hd_item { std::u16string text; int cxy = 0, fmt = 0, image = -1, order = 0; LPARAM lparam = 0; bool cb = false; };
+struct hd_item { std::u16string text; HANDLE hbm = nullptr; int cxy = 0, fmt = 0, image = -1, order = 0; LPARAM lparam = 0; bool cb = false; };
 struct header : tt::ctl_base {
     HWND hwnd;
     std::vector<hd_item> items;
     std::vector<int> order;   /* display position -> index */
     HANDLE font = nullptr, il = nullptr;
     bool unicode_notify = true;
-    int pressed = -1, track = -1, track_start_x = 0, track_start_w = 0;
+    int pressed = -1, track = -1, track_start_x = 0, track_start_w = 0, hot_div = -1, filter_timeout = 1000;
 };
 int hd_height(header *d) { return font_height(d->hwnd, d->font) + 8; }
 /* the item rectangles in display order */
@@ -74,32 +74,49 @@ void hd_fill(header *d, int i, HDITEMW_ *it, bool ansi)
     if (it->mask & HDI_WIDTH) it->cxy = x.cxy;
     if (it->mask & HDI_FORMAT) it->fmt = x.fmt;
     if (it->mask & HDI_LPARAM) it->lParam = x.lparam;
+    if (it->mask & HDI_BITMAP) it->hbm = x.hbm;
     if (it->mask & HDI_IMAGE) it->iImage = x.image;
     if (it->mask & HDI_ORDER) it->iOrder = x.order;
     if (it->mask & HDI_TEXT) { if (x.cb) it->pszText = LPSTR_TEXTCALLBACK_; else text_out(x.text, it->pszText, it->cchTextMax, ansi); }
 }
-void hd_apply(header *d, hd_item &x, const HDITEMW_ *it, bool ansi)
+void hd_apply(header *d, hd_item &x, const HDITEMW_ *it, bool ansi, bool is_insert = false)
 {
-    if (it->mask & HDI_WIDTH) x.cxy = it->cxy < 0 ? 0 : it->cxy;
-    if (it->mask & HDI_FORMAT) x.fmt = it->fmt;
-    if (it->mask & HDI_LPARAM) x.lparam = it->lParam;
+    if (is_insert || (it->mask & HDI_WIDTH)) x.cxy = it->cxy < 0 ? 0 : it->cxy;
+    if (is_insert || (it->mask & HDI_FORMAT)) x.fmt = it->fmt;
+    if (is_insert || (it->mask & HDI_LPARAM)) x.lparam = it->lParam;
+    if (it->mask & HDI_BITMAP) x.hbm = it->hbm;
     if (it->mask & HDI_IMAGE) x.image = it->iImage;
     if (it->mask & HDI_TEXT) { x.cb = it->pszText == LPSTR_TEXTCALLBACK_; x.text = text_in(it->pszText, ansi); }
+    if (is_insert) {
+        if ((it->mask & HDI_TEXT) && it->pszText) x.fmt |= HDF_STRING; else x.fmt &= ~HDF_STRING;
+        if ((it->mask & HDI_BITMAP) && it->hbm) x.fmt |= HDF_BITMAP; else x.fmt &= ~HDF_BITMAP;
+        if (it->mask & HDI_IMAGE) x.fmt |= HDF_IMAGE;
+    } else {
+        if (it->mask & HDI_TEXT) { if (it->pszText) x.fmt |= HDF_STRING; else x.fmt &= ~HDF_STRING; }
+        if (it->mask & HDI_BITMAP) { if (it->hbm) x.fmt |= HDF_BITMAP; else x.fmt &= ~HDF_BITMAP; }
+        if (it->mask & HDI_IMAGE) x.fmt |= HDF_IMAGE;
+    }
     (void)d;
+}
+void hd_winevent(HWND h, DWORD ev, int child)
+{
+    UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+    if (NotifyWinEvent_) NotifyWinEvent_(ev, h, -4 /* OBJID_CLIENT */, child);
 }
 void hd_renumber(header *d) { for (int pos = 0; pos < (int)d->order.size(); pos++) d->items[d->order[pos]].order = pos; }
 int hd_insert(header *d, int at, const HDITEMW_ *it, bool ansi)
 {
-    if (!it) return -1;
+    if (!it || !it->mask) return -1;
     if (at < 0) return -1;
     if (at > (int)d->items.size()) at = (int)d->items.size();
-    hd_item x; hd_apply(d, x, it, ansi);
+    hd_item x; hd_apply(d, x, it, ansi, true);
     d->items.insert(d->items.begin() + at, x);
     for (int &o : d->order) if (o >= at) o++;
     int pos = (it->mask & HDI_ORDER) && it->iOrder >= 0 && it->iOrder <= (int)d->order.size() ? it->iOrder : at;
     if (pos > (int)d->order.size()) pos = (int)d->order.size();
     d->order.insert(d->order.begin() + pos, at);
     hd_renumber(d);
+    hd_winevent(d->hwnd, 0x8000 /* EVENT_OBJECT_CREATE */, at + 1);
     invalidate(d->hwnd);
     return at;
 }
@@ -169,6 +186,9 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;
     case 0x0030: d->font = (HANDLE)wp; if (lp) invalidate(h); return 0;   /* WM_SETFONT */
     case 0x0031: return (LRESULT)d->font;
+    case 0x003D: /* WM_GETOBJECT */
+        if ((DWORD)lp == 0xFFFFFFF4u /* OBJID_QUERYCLASSNAMEIDX */) return 0x10011;
+        return defproc(h, m, wp, lp);
     case 0x1200: return (LRESULT)d->items.size();                       /* HDM_GETITEMCOUNT */
     case 0x1201: case 0x120A: return hd_insert(d, (int)wp, (const HDITEMW_ *)lp, m == 0x1201);   /* HDM_INSERTITEMA/W */
     case 0x1202: {                                                       /* HDM_DELETEITEM */
@@ -178,6 +198,7 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         d->order.erase(std::find(d->order.begin(), d->order.end(), i));
         for (int &o : d->order) if (o > i) o--;
         hd_renumber(d);
+        hd_winevent(h, 0x8001 /* EVENT_OBJECT_DESTROY */, i + 1);
         invalidate(h);
         return TRUE;
     }
@@ -191,10 +212,24 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int i = (int)wp;
         HDITEMW_ *it = (HDITEMW_ *)lp;
         if (!it || i < 0 || i >= (int)d->items.size()) return FALSE;
+        bool in_ansi = (m == 0x1204);
         HDITEMW_ copy = *it;
+        std::u16string wconv;
+        std::vector<char> aconv;
+        if ((copy.mask & HDI_TEXT) && copy.pszText && copy.pszText != LPSTR_TEXTCALLBACK_ && (in_ansi == d->unicode_notify)) {
+            if (d->unicode_notify) {
+                wconv = text_in(copy.pszText, true);
+                copy.pszText = (void *)wconv.c_str();
+            } else {
+                std::u16string tmp = text_in(copy.pszText, false);
+                aconv.resize(tmp.size() * 3 + 2, 0);
+                text_out(tmp, aconv.data(), (int)aconv.size(), true);
+                copy.pszText = (void *)aconv.data();
+            }
+        }
         if (hd_notify(d, (UINT)-320 /* HDN_ITEMCHANGINGW */, i, 0, &copy)) return FALSE;
         if (d->dead || i >= (int)d->items.size()) return FALSE;
-        hd_apply(d, d->items[i], it, m == 0x1204);
+        hd_apply(d, d->items[i], it, in_ansi);
         if ((it->mask & HDI_ORDER) && it->iOrder >= 0 && it->iOrder < (int)d->order.size()) {
             d->order.erase(std::find(d->order.begin(), d->order.end(), i));
             d->order.insert(d->order.begin() + it->iOrder, i);
@@ -230,18 +265,62 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1208: { HANDLE o = d->il; d->il = (HANDLE)lp; invalidate(h); return (LRESULT)o; }   /* HDM_SETIMAGELIST */
     case 0x1209: return (LRESULT)d->il;                                                       /* HDM_GETIMAGELIST */
     case 0x120F: return (int)wp >= 0 && (int)wp < (int)d->order.size() ? d->order[wp] : (LRESULT)wp;   /* HDM_ORDERTOINDEX */
+    case 0x1210: {                                                       /* HDM_CREATEDRAGIMAGE */
+        int i = (int)wp;
+        if (i < 0 || i >= (int)d->items.size()) return 0;
+        RECT r = hd_rect(d, i);
+        int w = std::max(1, (int)(r.right - r.left)), hh = std::max(1, (int)(r.bottom - r.top));
+        UI("comctl32", ImageList_Create, void *(WINAPI *)(int, int, UINT, int, int));
+        UI("comctl32", ImageList_SetImageCount, BOOL (WINAPI *)(void *, UINT));
+        void *iml = ImageList_Create_ ? ImageList_Create_(w, hh, 0x21 /* ILC_COLOR32 | ILC_MASK */, 1, 1) : nullptr;
+        if (iml && ImageList_SetImageCount_) ImageList_SetImageCount_(iml, 1);
+        return (LRESULT)iml;
+    }
     case 0x1211: {                                                       /* HDM_GETORDERARRAY */
+        int n = (int)d->order.size();
         if (!lp || (size_t)wp != d->order.size()) return FALSE;
-        for (size_t k = 0; k < d->order.size(); k++) ((int *)lp)[k] = d->order[k];
+        if (n > 0 && !tt_mem_writable((void *)lp, (size_t)n * sizeof(int))) return FALSE;
+        for (int k = 0; k < n; k++) ((int *)lp)[k] = d->order[(size_t)k];
         return TRUE;
     }
     case 0x1212: {                                                       /* HDM_SETORDERARRAY */
         if (!lp || (size_t)wp != d->order.size()) return FALSE;
-        std::vector<int> o(((int *)lp), ((int *)lp) + wp), chk = o;
-        std::sort(chk.begin(), chk.end());
-        for (size_t k = 0; k < chk.size(); k++) if (chk[k] != (int)k) return FALSE;
-        d->order = o; hd_renumber(d); invalidate(h);
+        const int *arr = (const int *)lp;
+        int n = (int)d->order.size();
+        if (n > 0 && !tt_mem_readable(arr, (size_t)n * sizeof(int))) return FALSE;
+        for (int k = 0; k < n; k++) {
+            int val = arr[k];
+            if (val >= 0 && val < n) {
+                auto it_pos = std::find(d->order.begin(), d->order.end(), val);
+                if (it_pos != d->order.end()) {
+                    d->order.erase(it_pos);
+                    d->order.insert(d->order.begin() + k, val);
+                }
+            }
+        }
+        hd_renumber(d);
+        hd_winevent(h, 0x8004 /* EVENT_OBJECT_REORDER */, 0);
+        invalidate(h);
         return TRUE;
+    }
+    case 0x1213: {                                                       /* HDM_SETHOTDIVIDER */
+        if (wp) {
+            int x = (short)UI_LOWORD(lp), div = 0, acc = 0;
+            for (int pos = 0; pos < (int)d->order.size(); pos++) {
+                int w = d->items[(size_t)d->order[(size_t)pos]].cxy;
+                if (x >= acc + w / 2) div = pos + 1;
+                acc += w;
+            }
+            d->hot_div = div;
+            return div;
+        }
+        d->hot_div = (int)lp;
+        return (LRESULT)d->hot_div;
+    }
+    case 0x1216: {                                                       /* HDM_SETFILTERCHANGETIMEOUT */
+        int old = d->filter_timeout;
+        if (lp) d->filter_timeout = (int)lp;
+        return old;
     }
     case 0x2005: { bool o = d->unicode_notify; d->unicode_notify = wp != 0; return o; }   /* CCM_SETUNICODEFORMAT */
     case 0x2006: return d->unicode_notify;                                                 /* CCM_GETUNICODEFORMAT */
@@ -738,7 +817,7 @@ bool set_state(listview *v, int i, UINT st, UINT mask, POINT pt = { 0, 0 })
     NMLISTVIEW_ nm = {};
     nm.iItem = i; nm.uNewState = nw; nm.uOldState = old; nm.uChanged = LVIF_STATE; nm.ptAction = pt;
     nm.lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
-    if (lv_notify(v, &nm.hdr, LVN_ITEMCHANGING)) return false;
+    if (!owner_data(v) && lv_notify(v, &nm.hdr, LVN_ITEMCHANGING)) return false;
     if (v->dead || !valid(v, i)) return false;
     state_ref(v, i) = nw;
     if ((nw & LVIS_FOCUSED) && !(old & LVIS_FOCUSED)) {
@@ -759,11 +838,20 @@ bool set_state(listview *v, int i, UINT st, UINT mask, POINT pt = { 0, 0 })
 void od_deselect_all(listview *v)
 {
     bool any = false;
-    int n = count(v);
+    int n = count(v), lo = n, hi = -1;
     for (int k = 0; k < n; k++) {
-        if (state_ref(v, k) & LVIS_SELECTED) { state_ref(v, k) &= ~LVIS_SELECTED; any = true; }
+        if (state_ref(v, k) & LVIS_SELECTED) {
+            state_ref(v, k) &= ~LVIS_SELECTED;
+            if (k < lo) lo = k;
+            if (k > hi) hi = k;
+            any = true;
+        }
     }
     if (!any) return;
+    struct NMLVCACHEHINT_ { NMHDR_ hdr; int iFrom, iTo; } ch = {};
+    ch.iFrom = lo; ch.iTo = hi;
+    lv_notify(v, &ch.hdr, (UINT)-113 /* LVN_ODCACHEHINT */);
+    if (v->dead) return;
     NMLISTVIEW_ nm = {};
     nm.iItem = -1; nm.uNewState = 0; nm.uOldState = LVIS_SELECTED; nm.uChanged = LVIF_STATE;
     lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
@@ -854,6 +942,7 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     NMLISTVIEW_ nm = {}; nm.iItem = at; nm.lParam = it.lparam;
     lv_notify(v, &nm.hdr, LVN_INSERTITEM);
     if (v->dead) return at;
+    hd_winevent(v->hwnd, 0x8000 /* EVENT_OBJECT_CREATE */, at + 1);
     update_scroll(v);
     redraw(v);
     return at;
@@ -869,6 +958,7 @@ bool delete_item(listview *v, int i)
     else v->items.erase(v->items.begin() + i);
     v->cached_list_cx = -1;
     shift_index(v->focus, i, -1); shift_index(v->mark, i, -1); shift_index(v->hot, i, -1);
+    hd_winevent(v->hwnd, 0x8001 /* EVENT_OBJECT_DESTROY */, i + 1);
     update_scroll(v);
     redraw(v);
     return true;
@@ -953,7 +1043,7 @@ bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
     if ((li->mask & LVIF_INDENT) && li->iIndent != it.indent) changed |= LVIF_INDENT;
     if (changed) {
         NMLISTVIEW_ nm = {}; nm.iItem = i; nm.uChanged = changed; nm.lParam = it.lparam;
-        if (lv_notify(v, &nm.hdr, LVN_ITEMCHANGING)) return false;
+        if (!owner_data(v) && lv_notify(v, &nm.hdr, LVN_ITEMCHANGING)) return false;
         if (v->dead || !valid(v, i)) return false;
         LVITEMW_ c = copy_base_lvitem(li); c.mask &= ~(UINT)LVIF_STATE;
         apply_item(v, v->items[(size_t)i], &c, ansi);
@@ -1843,11 +1933,12 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x102F: {                                                                             /* LVM_SETITEMCOUNT */
         if (!owner_data(v)) { v->items.reserve((size_t)wp); return TRUE; }
-        int n = (int)wp;
+        int n = (int)wp, prev = v->od_count;
         if (n < 0) return FALSE;
         v->od_count = n; v->od_state.resize((size_t)n, (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u);
         if (v->focus >= n) v->focus = -1;
         if (v->mark >= n) v->mark = -1;
+        if (n > prev) hd_winevent(h, 0x8000 /* EVENT_OBJECT_CREATE */, n);
         update_scroll(v); redraw(v);
         return TRUE;
     }

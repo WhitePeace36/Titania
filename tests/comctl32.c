@@ -267,7 +267,7 @@ static void test_listview_report(void)
     CHECK(ListView_SetColumnOrderArray(lv, 2, order) && ListView_GetColumnOrderArray(lv, 2, got) && got[0] == 1 && got[1] == 0);
     CHECK(ListView_GetSubItemRect(lv, 0, 1, LVIR_BOUNDS, &sr) && sr.left == 0);
     order[0] = 0; order[1] = 0;
-    CHECK(!ListView_SetColumnOrderArray(lv, 2, order));   /* not a permutation */
+    CHECK(ListView_SetColumnOrderArray(lv, 2, order) && ListView_GetColumnOrderArray(lv, 2, got) && got[0] == 1 && got[1] == 0);   /* Win11 26100 accepts duplicates */
     order[0] = 0; order[1] = 1; ListView_SetColumnOrderArray(lv, 2, order);
 
     /* the header: a click is LVN_COLUMNCLICK, dragging a divider resizes the column */
@@ -1158,8 +1158,8 @@ static void test_tooltips(void)
     HWND tt = CreateWindowExW(0, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
                               ccparent, NULL, NULL, NULL);
     CHECK(tt != NULL);
-    /* the control makes itself a bordered popup tool window */
-    CHECK((GetWindowLongW(tt, GWL_STYLE) & (WS_POPUP | WS_BORDER)) == (WS_POPUP | WS_BORDER) && (GetWindowLongW(tt, GWL_EXSTYLE) & WS_EX_TOOLWINDOW));
+    /* the control makes itself a popup tool window (comctl32 v6 strips WS_BORDER) */
+    CHECK((GetWindowLongW(tt, GWL_STYLE) & (WS_POPUP | WS_CLIPSIBLINGS)) == (WS_POPUP | WS_CLIPSIBLINGS) && (GetWindowLongW(tt, GWL_EXSTYLE) & WS_EX_TOOLWINDOW));
     CHECK(SendMessageW(tt, TTM_GETTOOLCOUNT, 0, 0) == 0);
     /* TTM_ADDTOOL: a rectangle, a callback tool, an ANSI tool; a short cbSize fails */
     TTTOOLINFOW ti = { sizeof ti };
@@ -1614,10 +1614,10 @@ static void test_tab(void)
     HWND tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 300, 150, ccparent, (HMENU)90, NULL, NULL);
     CHECK(tab != NULL);
     CHECK(SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 0 && SendMessageW(tab, TCM_GETCURSEL, 0, 0) == -1);
-    /* the first item becomes the selection (TCN_SELCHANGING/TCN_SELCHANGE) */
+    /* the first item becomes the selection (no TCN_SELCHANGING/TCN_SELCHANGE on insert) */
     CHECK(tab_insert(tab, 0, L"General", 11) == 0);
     CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 0 && SendMessageW(tab, TCM_GETCURFOCUS, 0, 0) == 0);
-    CHECK(count_cc(WM_NOTIFY, TCN_SELCHANGING) == 1 && count_cc(WM_NOTIFY, TCN_SELCHANGE) == 1);
+    CHECK(count_cc(WM_NOTIFY, TCN_SELCHANGING) == 0 && count_cc(WM_NOTIFY, TCN_SELCHANGE) == 0);
     CHECK(tab_insert(tab, 5, L"Advanced", 22) == 1);   /* past the end: appended */
     CHECK(tab_insert(tab, 0, L"First", 33) == 0);      /* before the selection: it moves on */
     CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 1);
@@ -1639,7 +1639,7 @@ static void test_tab(void)
     it.mask = TCIF_STATE; it.dwState = TCIS_HIGHLIGHTED; it.dwStateMask = TCIS_HIGHLIGHTED;
     CHECK(SendMessageW(tab, TCM_SETITEMW, 1, (LPARAM)&it));
     it.dwState = 0; it.dwStateMask = 0xFF;
-    CHECK(SendMessageW(tab, TCM_GETITEMW, 1, (LPARAM)&it) && it.dwState == TCIS_HIGHLIGHTED);
+    CHECK(SendMessageW(tab, TCM_GETITEMW, 1, (LPARAM)&it) && (it.dwState & TCIS_HIGHLIGHTED) && (it.dwState & TCIS_BUTTONPRESSED));
     CHECK(SendMessageW(tab, TCM_HIGHLIGHTITEM, 1, MAKELPARAM(FALSE, 0)) && !SendMessageW(tab, TCM_HIGHLIGHTITEM, 7, MAKELPARAM(TRUE, 0)));
     /* item rectangles: left to right, from the selected-tab offset, sized by the text */
     RECT r0, r1, r2;
@@ -2729,7 +2729,8 @@ int main(void)
         HICON dicon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
         CHECK(dil && ImageList_ReplaceIcon(dil, -1, dicon) == 0);
         CHECK(!ImageList_BeginDrag(NULL, 0, 0, 0));
-        CHECK(!ImageList_BeginDrag(dil, -1, 0, 0));
+        CHECK(ImageList_BeginDrag(dil, -1, 0, 0));   /* Win11 26100: negative index succeeds */
+        ImageList_EndDrag();
         CHECK(!ImageList_BeginDrag(dil, 1, 0, 0));
         CHECK(ImageList_BeginDrag(dil, 0, 5, 7));
         CHECK(!ImageList_BeginDrag(dil, 0, 1, 2));   /* already dragging: must fail and preserve hotspot */

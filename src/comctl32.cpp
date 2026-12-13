@@ -824,6 +824,550 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 TT_IMAGE_PROCS("comctl32", wndproc_rebar, (void *)rebar_proc)
 static WNDPROC_ tt_rebar_proc(void) { return rebar_proc; }
 
+struct ipaddr_state {
+    HWND edits[4] = {};
+    BYTE vals[4] = {};
+    BYTE min_v[4] = { 0, 0, 0, 0 };
+    BYTE max_v[4] = { 255, 255, 255, 255 };
+    bool blank[4] = { true, true, true, true };
+    HANDLE font = nullptr;
+};
+
+static LRESULT WINAPI ipaddress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    typedef LONG_PTR (WINAPI *gwl_t)(HWND, int);
+    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef BOOL (WINAPI *swt_t)(HWND, const WCHAR *);
+    typedef HWND (WINAPI *sf_t)(HWND);
+    typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
+    typedef BOOL (WINAPI *mw_t)(HWND, int, int, int, int, BOOL);
+    auto pGwl = u32<gwl_t>("GetWindowLongPtrW");
+    auto pSwl = u32<swl_t>("SetWindowLongPtrW");
+    auto pDwp = u32<dwp_t>("DefWindowProcW");
+    ipaddr_state *st = pGwl ? (ipaddr_state *)pGwl(h, 0) : nullptr;
+    if (m == 0x0081 /* WM_NCCREATE */) {
+        st = new (std::nothrow) ipaddr_state();
+        if (!st) return FALSE;
+        if (pSwl) pSwl(h, 0, (LONG_PTR)st);
+        return pDwp ? pDwp(h, m, wp, lp) : TRUE;
+    }
+    if (m == 0x0001 /* WM_CREATE */ && st) {
+        auto pCw = u32<cw_t>("CreateWindowExW");
+        auto pSm = u32<sm_t>("SendMessageW");
+        static const WCHAR kEdit[] = { 'E', 'd', 'i', 't', 0 };
+        if (pCw) {
+            for (int i = 0; i < 4; i++) {
+                st->edits[i] = pCw(0, kEdit, nullptr, 0x50002001u /* WS_CHILD|WS_VISIBLE|ES_CENTER|ES_NUMBER */,
+                                   i * 30, 0, 26, 20, h, (HANDLE)(ULONG_PTR)(100 + i), nullptr, nullptr);
+                if (st->edits[i] && pSm) pSm(st->edits[i], 0x00C5 /* EM_LIMITTEXT */, 3, 0);
+            }
+        }
+        return 0;
+    }
+    if (m == 0x0005 /* WM_SIZE */ && st) {
+        auto pGcr = u32<gcr_t>("GetClientRect");
+        auto pMw = u32<mw_t>("MoveWindow");
+        RECT rc = {};
+        if (pGcr && pMw && pGcr(h, &rc)) {
+            int w = std::max(0, (int)(rc.right - rc.left));
+            int cy = std::max(0, (int)(rc.bottom - rc.top));
+            int fw = w / 4;
+            for (int i = 0; i < 4; i++)
+                if (st->edits[i]) pMw(st->edits[i], i * fw, 0, fw > 2 ? fw - 2 : fw, cy, TRUE);
+        }
+        return 0;
+    }
+    if (m == 0x0082 /* WM_NCDESTROY */) {
+        if (pSwl) pSwl(h, 0, 0);
+        delete st;
+        return pDwp ? pDwp(h, m, wp, lp) : 0;
+    }
+    if (!st) return pDwp ? pDwp(h, m, wp, lp) : 0;
+    auto fmt_ip = [&](char *buf, size_t cap) -> int {
+        return snprintf(buf, cap, "%u.%u.%u.%u",
+                        st->blank[0] ? 0u : (unsigned)st->vals[0],
+                        st->blank[1] ? 0u : (unsigned)st->vals[1],
+                        st->blank[2] ? 0u : (unsigned)st->vals[2],
+                        st->blank[3] ? 0u : (unsigned)st->vals[3]);
+    };
+    switch (m) {
+    case 0x000D: /* WM_GETTEXT */ {
+        if (!lp || wp == 0) return 0;
+        char tmp[32];
+        int n = fmt_ip(tmp, sizeof(tmp));
+        size_t cp = std::min((size_t)std::max(0, n), (size_t)wp - 1);
+        typedef BOOL (WINAPI *iwu_t)(HWND);
+        auto pIwu = u32<iwu_t>("IsWindowUnicode");
+        if (pIwu && !pIwu(h)) {
+            char *dst = (char *)lp;
+            if (!tt_mem_writable(dst, cp + 1)) return 0;
+            if (cp) memcpy(dst, tmp, cp);
+            dst[cp] = 0;
+            return (LRESULT)cp;
+        }
+        WCHAR *dst = (WCHAR *)lp;
+        if (!tt_mem_writable(dst, (cp + 1) * sizeof(WCHAR))) return 0;
+        for (size_t i = 0; i < cp; i++) dst[i] = (WCHAR)(unsigned char)tmp[i];
+        dst[cp] = 0;
+        return (LRESULT)cp;
+    }
+    case 0x000E: /* WM_GETTEXTLENGTH */ {
+        char tmp[32];
+        return fmt_ip(tmp, sizeof(tmp));
+    }
+    case 0x0007: /* WM_SETFOCUS */ {
+        auto pSf = u32<sf_t>("SetFocus");
+        auto pSm = u32<sm_t>("SendMessageW");
+        if (st->edits[0]) {
+            if (pSf) pSf(st->edits[0]);
+            if (pSm) pSm(st->edits[0], 0x00B1 /* EM_SETSEL */, 0, -1);
+        }
+        return 0;
+    }
+    case 0x0030: /* WM_SETFONT */ {
+        st->font = (HANDLE)wp;
+        auto pSm = u32<sm_t>("SendMessageW");
+        if (pSm) for (int i = 0; i < 4; i++) if (st->edits[i]) pSm(st->edits[i], 0x0030, wp, lp);
+        return 0;
+    }
+    case 0x0031: /* WM_GETFONT */
+        return (LRESULT)st->font;
+    case 0x0464: /* IPM_CLEARADDRESS */ {
+        auto pSwt = u32<swt_t>("SetWindowTextW");
+        static const WCHAR kEmpty[] = { 0 };
+        for (int i = 0; i < 4; i++) {
+            st->blank[i] = true;
+            st->vals[i] = 0;
+            if (st->edits[i] && pSwt) pSwt(st->edits[i], kEmpty);
+        }
+        return 1;
+    }
+    case 0x0465: /* IPM_SETADDRESS */ {
+        DWORD addr = (DWORD)lp;
+        auto pSwt = u32<swt_t>("SetWindowTextW");
+        for (int i = 0; i < 4; i++) {
+            BYTE v = (BYTE)((addr >> ((3 - i) * 8)) & 0xFFu);
+            if (v < st->min_v[i]) v = st->min_v[i];
+            if (v > st->max_v[i]) v = st->max_v[i];
+            st->vals[i] = v;
+            st->blank[i] = false;
+            if (st->edits[i] && pSwt) {
+                char buf[8];
+                int n = snprintf(buf, sizeof(buf), "%u", (unsigned)v);
+                WCHAR wb[8];
+                for (int k = 0; k < n; k++) wb[k] = (WCHAR)(unsigned char)buf[k];
+                wb[n] = 0;
+                pSwt(st->edits[i], wb);
+            }
+        }
+        return 1;
+    }
+    case 0x0466: /* IPM_GETADDRESS */ {
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(DWORD))) return 0;
+        DWORD out = 0;
+        int nonblank = 0;
+        for (int i = 0; i < 4; i++) {
+            if (!st->blank[i]) nonblank++;
+            out = (out << 8) | (st->blank[i] ? 0u : (DWORD)st->vals[i]);
+        }
+        *(DWORD *)lp = out;
+        return nonblank;
+    }
+    case 0x0467: /* IPM_SETRANGE */ {
+        if (wp >= 4) return FALSE;
+        BYTE lo = (BYTE)(lp & 0xFFu), hi = (BYTE)((lp >> 8) & 0xFFu);
+        if (lo > hi) std::swap(lo, hi);
+        st->min_v[wp] = lo;
+        st->max_v[wp] = hi;
+        return TRUE;
+    }
+    case 0x0468: /* IPM_SETFOCUS */ {
+        int idx = (wp < 4) ? (int)wp : 0;
+        auto pSf = u32<sf_t>("SetFocus");
+        auto pSm = u32<sm_t>("SendMessageW");
+        if (st->edits[idx]) {
+            if (pSf) pSf(st->edits[idx]);
+            if (pSm) pSm(st->edits[idx], 0x00B1 /* EM_SETSEL */, 0, -1);
+        }
+        return 1;
+    }
+    case 0x0469: /* IPM_ISBLANK */
+        return (st->blank[0] && st->blank[1] && st->blank[2] && st->blank[3]) ? TRUE : FALSE;
+    }
+    return pDwp ? pDwp(h, m, wp, lp) : 0;
+}
+TT_IMAGE_PROCS("comctl32", wndproc_ipaddress, (void *)ipaddress_proc)
+static WNDPROC_ tt_ipaddress_proc(void) { return ipaddress_proc; }
+
+struct SYSTEMTIME_DT_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
+struct FILETIME_DT_ { DWORD dwLowDateTime, dwHighDateTime; };
+struct datetime_state {
+    SYSTEMTIME_DT_ cur = {};
+    SYSTEMTIME_DT_ min_st = {}, max_st = {};
+    DWORD range_flags = 0;
+    bool is_none = false;
+    bool has_shownone = false;
+    std::u16string fmt;
+    HANDLE font = nullptr;
+    HANDLE mc_font = nullptr;
+    COLORREF mc_colors[6] = { 0x00FFFFFF, 0x00000000, 0x00800000, 0x00FFFFFF, 0x00FFFFFF, 0x00808080 };
+};
+
+static bool dt_days_in_month(WORD y, WORD m, WORD &out_days)
+{
+    if (m < 1 || m > 12) return false;
+    static const WORD md[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    WORD d = md[m - 1];
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) d = 29;
+    out_days = d;
+    return true;
+}
+
+static bool dt_fields_valid(const SYSTEMTIME_DT_ &st)
+{
+    WORD maxd = 0;
+    if (!dt_days_in_month(st.wYear, st.wMonth, maxd)) return false;
+    if (st.wDay < 1 || st.wDay > maxd) return false;
+    if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59 || st.wMilliseconds > 999) return false;
+    return true;
+}
+
+static bool dt_to_ft(const SYSTEMTIME_DT_ &st, uint64_t &ft_out, WORD *dow_out = nullptr)
+{
+    typedef BOOL (WINAPI *st2ft_t)(const SYSTEMTIME_DT_ *, FILETIME_DT_ *);
+    typedef BOOL (WINAPI *ft2st_t)(const FILETIME_DT_ *, SYSTEMTIME_DT_ *);
+    auto pS2F = (st2ft_t)tt_builtin_lookup("kernel32", "SystemTimeToFileTime");
+    auto pF2S = (ft2st_t)tt_builtin_lookup("kernel32", "FileTimeToSystemTime");
+    if (!pS2F || st.wYear < 1601 || st.wYear > 30827) return false;
+    FILETIME_DT_ ft = {};
+    if (!pS2F(&st, &ft)) return false;
+    ft_out = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    if (dow_out && pF2S) {
+        SYSTEMTIME_DT_ rt = {};
+        if (pF2S(&ft, &rt)) *dow_out = rt.wDayOfWeek;
+    }
+    return true;
+}
+
+static std::u16string dt_format_text(HWND h, const datetime_state *st)
+{
+    typedef LONG (WINAPI *gwl_t)(HWND, int);
+    auto pGwl = u32<gwl_t>("GetWindowLongW");
+    DWORD style = pGwl ? (DWORD)pGwl(h, -16 /* GWL_STYLE */) : 0;
+    if (st->fmt.empty()) {
+        WCHAR buf[128] = {};
+        if ((style & 0x0Cu) == 0x08u /* DTS_TIMEFORMAT */) {
+            typedef int (WINAPI *gtf_t)(DWORD, DWORD, const SYSTEMTIME_DT_ *, const WCHAR *, WCHAR *, int);
+            auto pGtf = (gtf_t)tt_builtin_lookup("kernel32", "GetTimeFormatW");
+            int n = pGtf ? pGtf(0x0400 /* LOCALE_USER_DEFAULT */, 0, &st->cur, nullptr, buf, 128) : 0;
+            if (n > 1) return std::u16string((const char16_t *)buf, (size_t)(n - 1));
+        } else {
+            typedef int (WINAPI *gdf_t)(DWORD, DWORD, const SYSTEMTIME_DT_ *, const WCHAR *, WCHAR *, int);
+            auto pGdf = (gdf_t)tt_builtin_lookup("kernel32", "GetDateFormatW");
+            DWORD df = (style & 0x04u /* DTS_LONGDATEFORMAT */) ? 2u : 0u;
+            int n = pGdf ? pGdf(0x0400 /* LOCALE_USER_DEFAULT */, df, &st->cur, nullptr, buf, 128) : 0;
+            if (n > 1) return std::u16string((const char16_t *)buf, (size_t)(n - 1));
+        }
+        char fb[32];
+        int n = snprintf(fb, sizeof(fb), "%u/%u/%u", st->cur.wMonth, st->cur.wDay, st->cur.wYear);
+        std::u16string out;
+        for (int i = 0; i < n; i++) out.push_back((char16_t)(unsigned char)fb[i]);
+        return out;
+    }
+    std::u16string out;
+    const std::u16string &f = st->fmt;
+    auto push_ascii = [&](const char *s) { while (*s) out.push_back((char16_t)(unsigned char)*s++); };
+    auto push_num = [&](unsigned v, int pad) {
+        char b[16];
+        snprintf(b, sizeof(b), pad == 4 ? "%04u" : (pad == 2 ? "%02u" : "%u"), v);
+        push_ascii(b);
+    };
+    static const char *const kMonthsShort[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
+    static const char *const kMonthsLong[12] = { "January","February","March","April","May","June","July","August","September","October","November","December" };
+    static const char *const kDaysShort[7] = { "Sun","Mon","Tue","Wed","Thu","Fri","Sat" };
+    static const char *const kDaysLong[7] = { "Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday" };
+    for (size_t i = 0; i < f.size(); ) {
+        char16_t ch = f[i];
+        if (ch == u'\'') {
+            i++;
+            if (i < f.size() && f[i] == u'\'') { out.push_back(u'\''); i++; continue; }
+            while (i < f.size()) {
+                if (f[i] == u'\'') {
+                    i++;
+                    if (i < f.size() && f[i] == u'\'') { out.push_back(u'\''); i++; }
+                    else break;
+                } else {
+                    out.push_back(f[i++]);
+                }
+            }
+            continue;
+        }
+        if (ch == u'y' || ch == u'M' || ch == u'd' || ch == u'h' || ch == u'H' || ch == u'm' || ch == u's' || ch == u't') {
+            size_t j = i;
+            while (j < f.size() && f[j] == ch) j++;
+            size_t cnt = j - i;
+            i = j;
+            if (ch == u'y') {
+                if (cnt >= 4) push_num(st->cur.wYear, 4);
+                else if (cnt == 2) push_num(st->cur.wYear % 100u, 2);
+                else push_num(st->cur.wYear % 100u, 1);
+            } else if (ch == u'M') {
+                unsigned mo = (st->cur.wMonth >= 1 && st->cur.wMonth <= 12) ? st->cur.wMonth : 1;
+                if (cnt >= 4) push_ascii(kMonthsLong[mo - 1]);
+                else if (cnt == 3) push_ascii(kMonthsShort[mo - 1]);
+                else push_num(mo, cnt >= 2 ? 2 : 1);
+            } else if (ch == u'd') {
+                unsigned dow = st->cur.wDayOfWeek < 7 ? st->cur.wDayOfWeek : 0;
+                if (cnt >= 4) push_ascii(kDaysLong[dow]);
+                else if (cnt == 3) push_ascii(kDaysShort[dow]);
+                else push_num(st->cur.wDay, cnt >= 2 ? 2 : 1);
+            } else if (ch == u'h') {
+                unsigned hr = st->cur.wHour % 12u;
+                if (hr == 0) hr = 12;
+                push_num(hr, cnt >= 2 ? 2 : 1);
+            } else if (ch == u'H') {
+                push_num(st->cur.wHour, cnt >= 2 ? 2 : 1);
+            } else if (ch == u'm') {
+                push_num(st->cur.wMinute, cnt >= 2 ? 2 : 1);
+            } else if (ch == u's') {
+                push_num(st->cur.wSecond, cnt >= 2 ? 2 : 1);
+            } else if (ch == u't') {
+                bool pm = st->cur.wHour >= 12;
+                push_ascii(cnt >= 2 ? (pm ? "PM" : "AM") : (pm ? "P" : "A"));
+            }
+            continue;
+        }
+        out.push_back(ch);
+        i++;
+    }
+    return out;
+}
+
+static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    typedef LONG_PTR (WINAPI *gwl_t)(HWND, int);
+    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    auto pGwl = u32<gwl_t>("GetWindowLongPtrW");
+    auto pSwl = u32<swl_t>("SetWindowLongPtrW");
+    auto pDwp = u32<dwp_t>("DefWindowProcW");
+    datetime_state *st = pGwl ? (datetime_state *)pGwl(h, 0) : nullptr;
+    if (m == 0x0081 /* WM_NCCREATE */) {
+        st = new (std::nothrow) datetime_state();
+        if (!st) return FALSE;
+        typedef void (WINAPI *glt_t)(SYSTEMTIME_DT_ *);
+        auto pGlt = (glt_t)tt_builtin_lookup("kernel32", "GetLocalTime");
+        if (pGlt) pGlt(&st->cur);
+        struct CSW_ { void *lpCreateParams; HINSTANCE hInstance; HANDLE hMenu; HWND hwndParent; int cy, cx, y, x; LONG style; const WCHAR *lpszName; const WCHAR *lpszClass; DWORD dwExStyle; };
+        CSW_ copy = {};
+        if (lp && tt_mem_readable((const void *)lp, sizeof(CSW_))) {
+            memcpy(&copy, (const void *)lp, sizeof(CSW_));
+            st->has_shownone = (copy.style & 0x0002 /* DTS_SHOWNONE */) != 0;
+            copy.lpszName = nullptr; /* DateTimePicker does not store initial window text */
+            lp = (LPARAM)&copy;
+        }
+        if (pSwl) pSwl(h, 0, (LONG_PTR)st);
+        return pDwp ? pDwp(h, m, wp, lp) : TRUE;
+    }
+    if (m == 0x0001 /* WM_CREATE */ && st) {
+        static const WCHAR kEmpty[] = { 0 };
+        if (pDwp) pDwp(h, 0x000C /* WM_SETTEXT */, 0, (LPARAM)kEmpty);
+        return 0;
+    }
+    if (m == 0x0082 /* WM_NCDESTROY */) {
+        if (pSwl) pSwl(h, 0, 0);
+        delete st;
+        return pDwp ? pDwp(h, m, wp, lp) : 0;
+    }
+    if (!st) return pDwp ? pDwp(h, m, wp, lp) : 0;
+    switch (m) {
+    case 0x007C: /* WM_STYLECHANGING */ {
+        if (wp == (WPARAM)(INT_PTR)-16 /* GWL_STYLE */ && lp && tt_mem_writable((void *)lp, 2 * sizeof(DWORD))) {
+            DWORD *ss = (DWORD *)lp; /* [0]=styleOld, [1]=styleNew */
+            if (st->has_shownone) ss[1] |= 0x0002u;
+            else ss[1] &= ~0x0002u;
+        }
+        return 0;
+    }
+    case 0x000C: /* WM_SETTEXT */
+        return -1; /* CB_ERR */
+    case 0x000D: /* WM_GETTEXT */ {
+        if (!lp || wp == 0) return 0;
+        std::u16string s = dt_format_text(h, st);
+        typedef BOOL (WINAPI *iwu_t)(HWND);
+        auto pIwu = u32<iwu_t>("IsWindowUnicode");
+        if (pIwu && !pIwu(h)) {
+            char *a = tt_w2acp((const WCHAR *)s.c_str(), -1);
+            size_t len = a ? strlen(a) : 0;
+            size_t cp = std::min(len, (size_t)wp - 1);
+            char *dst = (char *)lp;
+            if (!tt_mem_writable(dst, cp + 1)) { free(a); return 0; }
+            if (cp) memcpy(dst, a, cp);
+            dst[cp] = 0;
+            free(a);
+            return (LRESULT)cp;
+        }
+        size_t cp = std::min(s.size(), (size_t)wp - 1);
+        WCHAR *dst = (WCHAR *)lp;
+        if (!tt_mem_writable(dst, (cp + 1) * sizeof(WCHAR))) return 0;
+        if (cp) memcpy(dst, s.data(), cp * sizeof(WCHAR));
+        dst[cp] = 0;
+        return (LRESULT)cp;
+    }
+    case 0x000E: /* WM_GETTEXTLENGTH */ {
+        std::u16string s = dt_format_text(h, st);
+        typedef BOOL (WINAPI *iwu_t)(HWND);
+        auto pIwu = u32<iwu_t>("IsWindowUnicode");
+        if (pIwu && !pIwu(h)) {
+            char *a = tt_w2acp((const WCHAR *)s.c_str(), -1);
+            LRESULT r = a ? (LRESULT)strlen(a) : 0;
+            free(a);
+            return r;
+        }
+        return (LRESULT)s.size();
+    }
+    case 0x0030: /* WM_SETFONT */
+        st->font = (HANDLE)wp;
+        return 0;
+    case 0x0031: /* WM_GETFONT */
+        return (LRESULT)st->font;
+    case 0x1001: /* DTM_GETSYSTEMTIME */ {
+        if (st->is_none) return 1 /* GDT_NONE */;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(SYSTEMTIME_DT_))) return -1 /* GDT_ERROR */;
+        memcpy((void *)lp, &st->cur, sizeof(SYSTEMTIME_DT_));
+        return 0 /* GDT_VALID */;
+    }
+    case 0x1002: /* DTM_SETSYSTEMTIME */ {
+        if (wp == 1 /* GDT_NONE */) {
+            if (!st->has_shownone) return FALSE;
+            st->is_none = true;
+            return TRUE;
+        }
+        if (wp != 0 /* GDT_VALID */ || !lp || !tt_mem_readable((const void *)lp, sizeof(SYSTEMTIME_DT_))) return FALSE;
+        SYSTEMTIME_DT_ in = {};
+        memcpy(&in, (const void *)lp, sizeof(SYSTEMTIME_DT_));
+        if (!dt_fields_valid(in)) return FALSE;
+        uint64_t ft = 0;
+        WORD dow = 0;
+        if (!dt_to_ft(in, ft, &dow)) return TRUE; /* year outside 1601..30827: out-of-range succeeds without changing cur */
+        in.wDayOfWeek = dow;
+        if (st->range_flags & 1u /* GDTR_MIN */) {
+            uint64_t mft = 0;
+            if (dt_to_ft(st->min_st, mft) && ft < mft) return TRUE;
+        }
+        if (st->range_flags & 2u /* GDTR_MAX */) {
+            uint64_t mft = 0;
+            if (dt_to_ft(st->max_st, mft) && ft > mft) return TRUE;
+        }
+        st->cur = in;
+        st->is_none = false;
+        return TRUE;
+    }
+    case 0x1003: /* DTM_GETRANGE */ {
+        if (!lp || !tt_mem_writable((void *)lp, 2 * sizeof(SYSTEMTIME_DT_))) return 0;
+        SYSTEMTIME_DT_ *out = (SYSTEMTIME_DT_ *)lp;
+        memset(out, 0, 2 * sizeof(SYSTEMTIME_DT_));
+        if (st->range_flags & 1u) out[0] = st->min_st;
+        if (st->range_flags & 2u) out[1] = st->max_st;
+        return st->range_flags;
+    }
+    case 0x1004: /* DTM_SETRANGE */ {
+        DWORD fl = (DWORD)(wp & 3u);
+        if (fl == 0) {
+            st->range_flags = 0;
+            memset(&st->min_st, 0, sizeof(SYSTEMTIME_DT_));
+            memset(&st->max_st, 0, sizeof(SYSTEMTIME_DT_));
+            return TRUE;
+        }
+        if (!lp || !tt_mem_readable((const void *)lp, 2 * sizeof(SYSTEMTIME_DT_))) return FALSE;
+        const SYSTEMTIME_DT_ *in = (const SYSTEMTIME_DT_ *)lp;
+        uint64_t ft0 = 0, ft1 = 0;
+        if ((fl & 1u) && (!dt_fields_valid(in[0]) || !dt_to_ft(in[0], ft0))) return FALSE;
+        if ((fl & 2u) && (!dt_fields_valid(in[1]) || !dt_to_ft(in[1], ft1))) return FALSE;
+        st->range_flags = fl;
+        if (fl & 1u) st->min_st = in[0]; else memset(&st->min_st, 0, sizeof(SYSTEMTIME_DT_));
+        if (fl & 2u) st->max_st = in[1]; else memset(&st->max_st, 0, sizeof(SYSTEMTIME_DT_));
+        if ((fl & 3u) == 3u && ft0 > ft1) std::swap(st->min_st, st->max_st);
+        return TRUE;
+    }
+    case 0x1005: /* DTM_SETFORMATA */ {
+        if (!lp) st->fmt.clear();
+        else {
+            const char *s = (const char *)lp;
+            size_t n = 0;
+            while (n < 512 && tt_mem_readable(s + n, 1) && s[n]) n++;
+            st->fmt.clear();
+            for (size_t i = 0; i < n; i++) st->fmt.push_back((char16_t)(unsigned char)s[i]);
+        }
+        typedef void (WINAPI *nwe_t)(DWORD, HWND, LONG, LONG);
+        if (auto pNwe = u32<nwe_t>("NotifyWinEvent")) pNwe(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
+        return TRUE;
+    }
+    case 0x1032: /* DTM_SETFORMATW */ {
+        if (!lp) st->fmt.clear();
+        else {
+            const WCHAR *s = (const WCHAR *)lp;
+            size_t n = 0;
+            while (n < 512 && tt_mem_readable(s + n, sizeof(WCHAR)) && s[n]) n++;
+            st->fmt.assign((const char16_t *)s, n);
+        }
+        typedef void (WINAPI *nwe_t)(DWORD, HWND, LONG, LONG);
+        if (auto pNwe = u32<nwe_t>("NotifyWinEvent")) pNwe(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
+        return TRUE;
+    }
+    case 0x1006: /* DTM_SETMCCOLOR */ {
+        if (wp >= 6) return (LRESULT)~0u;
+        COLORREF prev = st->mc_colors[wp];
+        st->mc_colors[wp] = (COLORREF)lp;
+        return (LRESULT)prev;
+    }
+    case 0x1007: /* DTM_GETMCCOLOR */
+        return wp < 6 ? (LRESULT)st->mc_colors[wp] : (LRESULT)~0u;
+    case 0x1008: /* DTM_GETMONTHCAL */
+        return 0;
+    case 0x1009: /* DTM_SETMCFONT */
+        st->mc_font = (HANDLE)wp;
+        return 0;
+    case 0x100A: /* DTM_GETMCFONT */
+        return (LRESULT)st->mc_font;
+    case 0x100F: /* DTM_GETIDEALSIZE */ {
+        struct SIZE_DT_ { LONG cx, cy; };
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(SIZE_DT_))) return FALSE;
+        std::u16string s = dt_format_text(h, st);
+        SIZE_DT_ sz = { (LONG)(s.size() * 8 + 24), 20 };
+        typedef HANDLE (WINAPI *gdc_t)(HWND);
+        typedef int (WINAPI *rdc_t)(HWND, HANDLE);
+        typedef HANDLE (WINAPI *so_t)(HANDLE, HANDLE);
+        typedef BOOL (WINAPI *gtep_t)(HANDLE, const WCHAR *, int, SIZE_DT_ *);
+        auto pGdc = u32<gdc_t>("GetDC");
+        auto pRdc = u32<rdc_t>("ReleaseDC");
+        auto pSo = g32<so_t>("SelectObject");
+        auto pGtep = g32<gtep_t>("GetTextExtentPoint32W");
+        if (pGdc && pRdc && pGtep) {
+            HANDLE dc = pGdc(h);
+            if (dc) {
+                HANDLE old = (st->font && pSo) ? pSo(dc, st->font) : nullptr;
+                SIZE_DT_ ts = {};
+                if (!s.empty() && pGtep(dc, (const WCHAR *)s.c_str(), (int)s.size(), &ts)) {
+                    sz.cx = ts.cx + 24;
+                    sz.cy = ts.cy + 6;
+                }
+                if (old && pSo) pSo(dc, old);
+                pRdc(h, dc);
+            }
+        }
+        *(SIZE_DT_ *)lp = sz;
+        return TRUE;
+    }
+    }
+    return pDwp ? pDwp(h, m, wp, lp) : 0;
+}
+TT_IMAGE_PROCS("comctl32", wndproc_datetime, (void *)datetime_proc)
+static WNDPROC_ tt_datetime_proc(void) { return datetime_proc; }
+
 static void register_classes(void)
 {
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
@@ -841,7 +1385,7 @@ static void register_classes(void)
         { "msctls_updown32", tt_updown_proc }, { "msctls_hotkey32", tt_hotkey_proc }, { "tooltips_class32", tt_tooltip_proc },
         { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc }, { "SysLink", tt_syslink_proc },
         { "SysMonthCal32", tt_monthcal_proc }, { "SysAnimate32", tt_animate_proc }, { "SysPager", tt_pager_proc },
-        { "ReBarWindow32", tt_rebar_proc },
+        { "ReBarWindow32", tt_rebar_proc }, { "SysIPAddress32", tt_ipaddress_proc }, { "SysDateTimePick32", tt_datetime_proc },
     };
     for (size_t i = 0; i < sizeof(class_names) / sizeof(*class_names); i++) {
         const char *n = class_names[i];
@@ -1157,7 +1701,7 @@ struct strip {
     }
 };
 /* an icon, or image `index` of a bitmap strip, drawn through its mask or with a key colour */
-struct image { HANDLE icon = nullptr; std::shared_ptr<strip> s; int index = 0; COLORREF key = 0xFFFFFFFF; int orig_cx = 0, orig_cy = 0; };
+struct image { HANDLE icon = nullptr; std::shared_ptr<strip> s; int index = 0; COLORREF key = 0xFFFFFFFF; int orig_cx = 0, orig_cy = 0; bool has_alpha = false; };
 struct imagelist { uint32_t magic; int cx, cy; UINT flags; int grow; std::vector<image> images; COLORREF bk; int overlay[16]; void *filter_fn = nullptr; LPARAM filter_lp = 0; DWORD palette[256] = {}; bool palette_set = false; int max_images = 1; };
 constexpr uint32_t IL_MAGIC = 0x534C4D49;   /* "IMLS" */
 constexpr COLORREF CLR_NONE_ = 0xFFFFFFFF, CLR_DEFAULT_ = 0xFF000000;
@@ -1187,15 +1731,18 @@ int il_effective_bpp(UINT flags)
 }
 int il_grow_aligned(int grow)
 {
-    int g = grow > 0 ? std::min(grow, 65532) : 1;
-    return (g + 3) & ~3;
+    uint16_t g = (uint16_t)(grow > 0 ? grow : 1);
+    return (int)((uint16_t)(g + 3u) & ~3u);
 }
-void il_grow_max(imagelist *p, size_t count)
+void il_grow_max(imagelist *p, size_t count, size_t added = 1)
 {
-    int step = il_grow_aligned(p->grow) + 1;
     if (p->max_images <= 0) p->max_images = 1;
-    while ((size_t)p->max_images <= count && p->max_images <= 65535 - step)
-        p->max_images += step;
+    if (count >= (size_t)p->max_images) {
+        int step = std::max((int)added, il_grow_aligned(p->grow)) + 1;
+        p->max_images = std::min(p->max_images + step, 65535);
+        if ((size_t)p->max_images <= count)
+            p->max_images = std::min((int)count + 1, 65535);
+    }
 }
 void il_init_default_palette(imagelist *p)
 {
@@ -1325,9 +1872,10 @@ void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
 static imagelist *il_alloc_state(int cx, int cy, UINT flags, int initial, int grow)
 {
     bool ddb = (flags & 0xFEu) == 0xFEu /* ILC_COLORDDB */;
-    if (cx < 0 || cy < 0 || initial < 0 || grow < 0 || (!ddb && (cx == 0 || cy == 0)) || cx > 32768 || cy > 32768) return nullptr;
+    if (cx < 0 || cy < 0 || initial < 0 || (!ddb && (cx == 0 || cy == 0)) || cx > 32768 || cy > 32768) return nullptr;
+    if ((flags & 0xFEu) == 0u) flags |= 4u /* ILC_COLOR4 */;
     int init = initial > 0 ? std::min(initial, 65534) : 0;
-    int gr = grow > 0 ? std::min(grow, 65535) : 1;
+    int gr = grow > 0 ? grow : 1;
     imagelist *p = new (std::nothrow) imagelist{ IL_MAGIC, cx, cy, flags, gr, {}, CLR_NONE_, {} };
     if (!p) return nullptr;
     p->max_images = init + 1;
@@ -1365,7 +1913,7 @@ static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n)
     if (!p || n > 65535u) return FALSE;
     for (size_t k = n; k < p->images.size(); k++) destroy_icon(p->images[k].icon);
     p->images.resize(n);
-    il_grow_max(p, n);
+    p->max_images = std::min((int)n + 1, 65535);
     return TRUE;
 }
 /* a bitmap strip adds width / cx images; the mask is a 1-bpp bitmap or a key colour */
@@ -1382,8 +1930,24 @@ static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
     if (!(p->flags & ILC_MASK)) key = CLR_NONE_;
     else if (key == CLR_DEFAULT_) key = corner_pixel(bmp);
     int first = (int)p->images.size(), n = b.width / p->cx;
-    for (int i = 0; i < (n > 0 ? n : 1); i++) { image im; im.s = st; im.index = i; im.key = key; p->images.push_back(im); }
-    il_grow_max(p, p->images.size());
+    int added = n > 0 ? n : 1;
+    bool check_alpha = ((p->flags & 0xFEu) == 0x20u /* ILC_COLOR32 */) && b.bpp == 32 && b.bits != nullptr;
+    for (int i = 0; i < added; i++) {
+        image im; im.s = st; im.index = i; im.key = key;
+        if (check_alpha) {
+            int x0 = i * p->cx, x1 = std::min(x0 + p->cx, (int)b.width);
+            int y1 = std::min(p->cy, (int)b.height);
+            const uint8_t *base = (const uint8_t *)b.bits;
+            for (int y = 0; y < y1 && !im.has_alpha; y++) {
+                const uint32_t *row = (const uint32_t *)(base + (size_t)y * (size_t)b.widthBytes);
+                for (int x = x0; x < x1; x++) {
+                    if ((row[x] & 0xFF000000u) != 0u) { im.has_alpha = true; break; }
+                }
+            }
+        }
+        p->images.push_back(im);
+    }
+    il_grow_max(p, p->images.size(), (size_t)added);
     return first;
 }
 static WINAPI int tt_ImageList_Add(void *h, HANDLE bmp, HANDLE mask) { imagelist *p = il(h); return p ? add_bitmap(p, bmp, mask, CLR_NONE_) : -1; }
@@ -1629,7 +2193,10 @@ static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, i
         if (bitmap_info(img, &b)) {
             if (cx <= 0) cx = b.height;
             int n = cx > 0 ? b.width / cx : 0;
-            list = tt_ImageList_Create(cx, b.height, (mask != CLR_NONE_ ? ILC_MASK : 0) | 0x20 /* ILC_COLOR32 */, n, grow);
+            UINT col = (flags & 0x2000u /* LR_CREATEDIBSECTION */)
+                ? (b.bpp <= 4 ? 4u : b.bpp <= 8 ? 8u : b.bpp <= 16 ? 16u : b.bpp <= 24 ? 24u : 32u)
+                : 0xFEu /* ILC_COLORDDB */;
+            list = tt_ImageList_Create(cx, b.height, (mask != CLR_NONE_ ? ILC_MASK : 0) | col, n, grow);
             if (list) { if (mask != CLR_NONE_) tt_ImageList_AddMasked(list, img, mask); else tt_ImageList_Add(list, img, NULL); }
         }
         typedef BOOL (WINAPI *do_t)(HANDLE); g32<do_t>("DeleteObject")(img);
@@ -1683,16 +2250,19 @@ drag_state drag;
 static WINAPI BOOL tt_ImageList_BeginDrag(void *h, int i, int x, int y)
 {
     imagelist *src = il(h);
-    if (!src || i < 0 || (size_t)i >= src->images.size()) return FALSE;
+    if (!src || (i >= 0 && (size_t)i >= src->images.size())) return FALSE;
     com_IImageList *tmp = (com_IImageList *)tt_ImageList_Create(src->cx, src->cy, src->flags, 1, 1);
     if (!tmp) return FALSE;
     imagelist *tp = il(tmp);
     tp->bk = src->bk;
-    image im = src->images[(size_t)i];
-    if (im.icon) {
-        typedef HANDLE (WINAPI *ci_t)(HANDLE);
-        static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
-        if (ci) im.icon = ci(im.icon);
+    image im;
+    if (i >= 0) {
+        im = src->images[(size_t)i];
+        if (im.icon) {
+            typedef HANDLE (WINAPI *ci_t)(HANDLE);
+            static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
+            if (ci) im.icon = ci(im.icon);
+        }
     }
     tp->images.push_back(im);
     bool busy = false;
@@ -2655,7 +3225,7 @@ static WINAPI LONG tt_TaskDialog(HWND parent, HINSTANCE inst, const WCHAR *title
 static WINAPI void *tt_ImageList_Merge(void *h1, int i1, void *h2, int i2, int dx, int dy)
 {
     imagelist *p1 = il(h1), *p2 = il(h2);
-    if (!p1 || !p2 || i1 < 0 || i2 < 0 || (size_t)i1 >= p1->images.size() || (size_t)i2 >= p2->images.size())
+    if (!p1 || !p2)
         return NULL;
     int64_t x0 = std::min<int64_t>(0, dx), y0 = std::min<int64_t>(0, dy);
     int64_t x1 = std::max<int64_t>(p1->cx, (int64_t)dx + p2->cx);
@@ -2681,8 +3251,10 @@ static WINAPI void *tt_ImageList_Merge(void *h1, int i1, void *h2, int i2, int d
     if (!dc || !bmp) { if (bmp) pDo(bmp); if (dc) pDd(dc); return NULL; }
     HANDLE old = pSo(dc, bmp);
     fill_bk(dc, 0, 0, w, h, p1->bk == CLR_NONE_ ? 0 : p1->bk);
-    tt_ImageList_DrawEx(h1, i1, dc, (int)(-x0), (int)(-y0), p1->cx, p1->cy, CLR_NONE_, CLR_NONE_, 1 /* ILD_TRANSPARENT */);
-    tt_ImageList_DrawEx(h2, i2, dc, (int)((int64_t)dx - x0), (int)((int64_t)dy - y0), p2->cx, p2->cy, CLR_NONE_, CLR_NONE_, 1 /* ILD_TRANSPARENT */);
+    if (i1 >= 0 && (size_t)i1 < p1->images.size())
+        tt_ImageList_DrawEx(h1, i1, dc, (int)(-x0), (int)(-y0), p1->cx, p1->cy, CLR_NONE_, CLR_NONE_, 1 /* ILD_TRANSPARENT */);
+    if (i2 >= 0 && (size_t)i2 < p2->images.size())
+        tt_ImageList_DrawEx(h2, i2, dc, (int)((int64_t)dx - x0), (int)((int64_t)dy - y0), p2->cx, p2->cy, CLR_NONE_, CLR_NONE_, 1 /* ILD_TRANSPARENT */);
     pSo(dc, old);
     pDd(dc);
 
@@ -2717,8 +3289,6 @@ static WINAPI BOOL tt_ImageList_SetDragCursorImage(void *himlDrag, int iDrag, in
         } else {
             old = drag.himl;
             drag.himl = merged;
-            drag.dx_hot = dxHotspot;
-            drag.dy_hot = dyHotspot;
         }
     }
     if (old) tt_ImageList_Destroy(old);
@@ -3010,6 +3580,8 @@ HRESULT WINAPI iml_Draw(com_IImageList *s, IMAGELISTDRAWPARAMS_ *d)
     memcpy(&cp, d, copy_sz);
     cp.cbSize = sizeof(cp);
     cp.himl = s;
+    imagelist *p = il(s);
+    if (!p || cp.i < 0 || (size_t)cp.i >= p->images.size()) return E_INVALIDARG;
     return tt_ImageList_DrawIndirect(&cp) ? S_OK : E_FAIL;
 }
 HRESULT WINAPI iml_Remove(com_IImageList *s, int i) { return tt_ImageList_Remove(s, i) ? S_OK : E_INVALIDARG; }
@@ -3109,10 +3681,12 @@ HRESULT WINAPI iml_GetDragImage(com_IImageList *, POINT *pt, POINT *hot, const G
     }
     return hr;
 }
-HRESULT WINAPI iml_GetItemFlags(com_IImageList *, int, DWORD *pf)
+HRESULT WINAPI iml_GetItemFlags(com_IImageList *s, int i, DWORD *pf)
 {
     if (pf && !tt_mem_writable(pf, sizeof(DWORD))) return E_POINTER;
-    if (pf) *pf = 0;
+    imagelist *p = il(s);
+    if (!p || i < 0 || (size_t)i >= p->images.size() || !pf) return E_INVALIDARG;
+    *pf = p->images[(size_t)i].has_alpha ? 1u /* ILIF_ALPHA */ : 0u;
     return S_OK;
 }
 HRESULT WINAPI iml_GetOverlayImage(com_IImageList *s, int ov, int *pi)
@@ -3585,9 +4159,9 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
     hdr.version = (dwFlags == ILP_DOWNLEVEL_) ? IL_STREAM_VER_V5 : IL_STREAM_VER_V6;
     hdr.count = (uint16_t)count;
     hdr.max_count = (uint16_t)max_img;
-    int grow_base = p->grow > 0 ? std::min(p->grow, 65535) : 1;
-    int grow_out = (dwFlags == ILP_DOWNLEVEL_) ? il_grow_aligned(grow_base) : ((std::min(grow_base, 65530) + 2 + 3) & ~3);
-    hdr.grow = (uint16_t)std::min(grow_out, 0xFFFF);
+    int grow_base = p->grow > 0 ? p->grow : 1;
+    int grow_out = (dwFlags == ILP_DOWNLEVEL_) ? il_grow_aligned(grow_base) : (int)((uint16_t)((uint16_t)grow_base + 5u) & ~3u);
+    hdr.grow = (uint16_t)grow_out;
     hdr.cx = (uint16_t)p->cx;
     hdr.cy = (uint16_t)p->cy;
     hdr.bk = p->bk;
@@ -3658,7 +4232,8 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
     }
 
     UINT final_flags = (has_v6_ext && dwFlags == ILP_NORMAL_) ? ext.flags : (UINT)hdr.flags;
-    void *h = tt_ImageList_Create(hdr.cx, hdr.cy, final_flags, hdr.count ? hdr.count : 1, hdr.grow ? hdr.grow : 1);
+    int init_cap = hdr.max_count > 0 ? (int)hdr.max_count - 1 : 0;
+    void *h = tt_ImageList_Create(hdr.cx, hdr.cy, final_flags, init_cap, hdr.grow ? hdr.grow : 1);
     if (!h) {
         if (mask_dib) pDo(mask_dib);
         pDo(color_dib);
@@ -3747,6 +4322,7 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
 
     if (mask_dib) pDo(mask_dib);
     pDo(color_dib);
+    if (imagelist *rp = il(h); rp && hdr.max_count > 0) rp->max_images = (int)hdr.max_count;
 
     for (int i = 0; i < 4; i++) {
         if (hdr.overlay[i] >= 0 && hdr.overlay[i] < (int)hdr.count)

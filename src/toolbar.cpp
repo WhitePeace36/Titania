@@ -549,17 +549,16 @@ int add_strings(toolbar *t, HINSTANCE inst, LPARAM lp, bool ansi)
         if (len == 1) return first;
         WCHAR delim = buf[0];
         std::u16string cur;
-        for (int i = 1; i < len; i++) {   /* the first character separates the strings; a trailing one is ignored */
+        for (int i = 1; i < len - 1; i++) {   /* buf[0] delimits strings; Windows overwrites buf[len-1] with NUL first */
             if (buf[i] == delim) { t->strings.push_back(cur); cur.clear(); }
             else cur += (char16_t)buf[i];
         }
-        if (!cur.empty()) t->strings.push_back(cur);
     } else if (ansi) {
         for (const char *p = (const char *)lp; *p; p += strlen(p) + 1) t->strings.push_back(text_in(p, true));
     } else {
         for (const char16_t *p = (const char16_t *)lp; *p; p += std::char_traits<char16_t>::length(p) + 1) t->strings.push_back(p);
     }
-    if (was_empty) calc(t);
+    if ((int)t->strings.size() > first || was_empty) { t->user_btn_w = 0; t->user_btn_h = 0; calc(t); }
     return first;
 }
 
@@ -804,7 +803,13 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0005: autosize(t); return 0;   /* WM_SIZE: keeps its place along the parent */
     case 0x0030: t->font = (HANDLE)wp; refresh(t); return TRUE;
     case 0x0031: return (LRESULT)t->font;
-    case 0x007D: if (wp == (WPARAM)-16) refresh(t); return 0;   /* WM_STYLECHANGED */
+    case 0x007D:   /* WM_STYLECHANGED */
+        if (wp == (WPARAM)-16) {
+            if (!(tb_style(t) & TBSTYLE_WRAPABLE)) for (button &b : t->buttons) b.state &= ~TBSTATE_WRAP;
+            layout(t);
+            invalidate(h);
+        }
+        return 0;
     case 0x0055: if (lp == 4 /* NF_REQUERY */) t->unicode = parent_unicode(h); return t->unicode ? 2 : 1;   /* WM_NOTIFYFORMAT */
     case 0x004E: {   /* WM_NOTIFY from our tooltip */
         NMHDR_ *nm = (NMHDR_ *)lp;
@@ -921,8 +926,9 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 30: t->struct_size = (UINT)wp; return 0;   /* TB_BUTTONSTRUCTSIZE */
     case 0x0400 + 31: {   /* TB_SETBUTTONSIZE */
         int w = UI_LOWORD(lp), hh = UI_HIWORD(lp);
-        if (!w) w = 1;
-        if (!hh) hh = 1;
+        int min_w = t->bmp_w + t->pad.cx, min_h = t->bmp_h + t->pad.cy;
+        if (w < min_w) w = min_w;
+        if (hh < min_h) hh = min_h;
         t->user_btn_w = w; t->user_btn_h = hh; t->btn_w = w; t->btn_h = hh;
         layout(t); invalidate(h);
         return TRUE;
@@ -931,6 +937,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         short w = (short)UI_LOWORD(lp), hh = (short)UI_HIWORD(lp);
         if (w < 0 || hh < 0) return FALSE;   /* fails for negative sizes */
         t->bmp_w = w ? w : 1; t->bmp_h = hh ? hh : 1;
+        t->user_btn_w = 0; t->user_btn_h = 0;
         if (t->il_own) { UI("comctl32", ImageList_SetIconSize, BOOL (WINAPI *)(HANDLE, int, int)); UI("comctl32", ImageList_GetImageCount, int (WINAPI *)(HANDLE));
                          if (!ImageList_GetImageCount_(t->il_own)) ImageList_SetIconSize_(t->il_own, t->bmp_w, t->bmp_h); }
         refresh(t);

@@ -2060,6 +2060,7 @@ run "wave_884 (Wave 884: Audit #5 memory-safety & parser hardening + disjoint fo
 run "wave_886a (Wave 886A: fresh-segment heap zero fast path, CUPS non-blocking enum, winmm exec/flag safety, gdiplus heap/handle safety)" "WAVE_886A OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_886a.exe
 run "wave_886b (Wave 886B: x86 WoW64 NtQuery* parity, Win10+ BCP-47 transient locales, CertCreateSelfSignCertificate key-info parity)" "WAVE_886B OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_886b.exe
 run "wave_887 (Wave 887: Combined Wine Conformance Pass for oleaut32 — Win11 26100 parity)" "WAVE_887 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_887.exe
+run "wave_892 (Wave 892: combined comctl32 Wine conformance Win11 26100 pass)" "WAVE_892 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_892.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

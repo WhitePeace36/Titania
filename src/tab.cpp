@@ -200,22 +200,40 @@ int hit(tabctl *t, POINT p, UINT *flags)
     return -1;
 }
 
+void tab_winevent(HWND h, DWORD ev, int child)
+{
+    UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+    if (NotifyWinEvent_) NotifyWinEvent_(ev, h, -4 /* OBJID_CLIENT */, child);
+}
 void set_cur_focus(tabctl *t, int i)
 {
+    if (tc_style(t) & TCS_BUTTONS) {
+        if (i < 0 || i >= (int)t->items.size()) return;
+        for (item &it : t->items) it.state &= ~TCIS_BUTTONPRESSED;
+        t->items[(size_t)i].state |= TCIS_BUTTONPRESSED;
+        if (t->focus != i) {
+            t->focus = i;
+            tc_notify(t, TCN_FOCUSCHANGE);
+            tab_winevent(t->hwnd, 0x8005 /* EVENT_OBJECT_FOCUS */, i + 1);
+            redraw(t);
+        }
+        return;
+    }
     if (i < 0) {
+        for (item &it : t->items) it.state &= ~TCIS_BUTTONPRESSED;
         t->focus = -1;
         if (t->sel != -1) { t->sel = -1; tc_notify(t, TCN_SELCHANGE); redraw(t); }
         return;
     }
     if (i >= (int)t->items.size()) return;
-    if (tc_style(t) & TCS_BUTTONS) {
-        if (t->focus != i) { t->focus = i; tc_notify(t, TCN_FOCUSCHANGE); redraw(t); }
-        return;
-    }
     if (t->sel != i || t->focus == -1) {   /* nothing is sent for the selected tab */
         if (tc_notify(t, TCN_SELCHANGING)) return;
+        if (i >= (int)t->items.size()) return;
+        for (item &it : t->items) it.state &= ~TCIS_BUTTONPRESSED;
+        t->items[(size_t)i].state |= TCIS_BUTTONPRESSED;
         t->focus = i; t->sel = i;
         tc_notify(t, TCN_SELCHANGE);
+        tab_winevent(t->hwnd, 0x8006 /* EVENT_OBJECT_SELECTION */, i + 1);
         redraw(t);
     }
 }
@@ -319,12 +337,13 @@ int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
     it.extra.assign(t->extra, 0);
     if ((ti->mask & TCIF_PARAM) && t->extra > 0) memcpy(it.extra.data(), &ti->lParam, t->extra);   /* the extra bytes follow iImage */
     t->items.insert(t->items.begin() + at, it);
-    if (t->items.size() == 1) t->sel = 0;
+    if (t->items.size() == 1) { t->sel = 0; t->items[0].state |= TCIS_BUTTONPRESSED; }
     else if (at <= t->sel) t->sel++;
     set_bounds(t);
     tip_sync(t);
     redraw(t);
-    if (t->focus == -1) set_cur_focus(t, at);
+    tab_winevent(t->hwnd, 0x8000 /* EVENT_OBJECT_CREATE */, at + 1);
+    if (t->focus == -1) t->focus = at;
     return at;
 }
 
@@ -476,6 +495,7 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (i == t->focus) t->focus = -1; else if (i < t->focus) t->focus--;
         if (t->leftmost >= (int)t->items.size()) t->leftmost = 0;
         set_bounds(t); tip_sync(t); redraw(t);
+        tab_winevent(h, 0x8001 /* EVENT_OBJECT_DESTROY */, i + 1);
         return TRUE;
     }
     case 0x1309: t->items.clear(); t->sel = t->focus = -1; t->leftmost = 0; set_bounds(t); tip_sync(t); redraw(t); return TRUE;   /* TCM_DELETEALLITEMS */
@@ -488,10 +508,20 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x130B: return t->sel;   /* TCM_GETCURSEL */
     case 0x130C: {   /* TCM_SETCURSEL: no notifications; the previous selection, -1 for a bad index */
         int i = (int)wp, o = t->sel;
-        if (i < 0 || i >= (int)t->items.size()) return -1;
+        if (i < 0) {
+            if (o >= 0 && o < (int)t->items.size()) t->items[(size_t)o].state &= ~TCIS_BUTTONPRESSED;
+            t->sel = -1;
+            if (!(tc_style(t) & TCS_BUTTONS)) t->focus = -1;
+            if (o != -1) redraw(t);
+            return o;
+        }
+        if (i >= (int)t->items.size()) return -1;
         if (i != o) {
+            if (o >= 0 && o < (int)t->items.size()) t->items[(size_t)o].state &= ~TCIS_BUTTONPRESSED;
+            t->items[(size_t)i].state |= TCIS_BUTTONPRESSED;
             t->sel = i; t->focus = i;
             if (t->scrolling && i < t->leftmost) { t->leftmost = i; set_bounds(t); }
+            tab_winevent(h, 0x8006 /* EVENT_OBJECT_SELECTION */, i + 1);
             redraw(t);
         }
         return o;
