@@ -2923,8 +2923,8 @@ static CDECL char *tt_sqlite3_mprintf(const char *zFormat, ...)
 static WINAPI sqlite3_uint64 tt_sqlite3_msize(void *p) { auto *h = sq(); return (h->msize && sq_valid(p, SQ_KIND_ALLOC)) ? h->msize(p) : 0; }
 static WINAPI sqlite3_mutex *tt_sqlite3_mutex_alloc(int id)
 {
-    /* Guard valid SQLITE_MUTEX_* range (0..14) so host libsqlite3 never does an OOB static array read */
-    if (id < 0 || id > 14) return nullptr;
+    /* Guard valid SQLITE_MUTEX_* range (0..13) so host libsqlite3 never does an OOB static array read */
+    if (id < 0 || id > 13) return nullptr;
     auto *h = sq();
     sqlite3_mutex *m = h->mutex_alloc ? h->mutex_alloc(id) : nullptr;
     if (m) sq_reg(m, (id == 0 || id == 1) ? SQ_KIND_MUTEX : SQ_KIND_MUTEX_STATIC);

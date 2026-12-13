@@ -2306,12 +2306,12 @@ static bool is_exec_ptr(const void *p)
         DWORD Alignment2;
 #endif
     };
-    using vq_fn = SIZE_T (WINAPI *)(const void *, MBI_ *, SIZE_T);
-    static vq_fn vq = (vq_fn)tt_builtin_lookup("kernel32", "VirtualQuery");
-    if (!vq) return tt_mem_readable(p, 1);
     MBI_ mbi{};
-    if (vq(p, &mbi, sizeof(mbi)) < sizeof(mbi)) return false;
-    return mbi.State == 0x1000u /* MEM_COMMIT */ && (mbi.Protect & 0xF0u /* PAGE_EXECUTE* */) != 0;
+    DWORD err = 0;
+    if (tt_virtual_query(p, &mbi, sizeof(mbi), &err) < sizeof(mbi)) return false;
+    return mbi.State == 0x1000u /* MEM_COMMIT */ &&
+           (mbi.Protect & 0xF0u /* PAGE_EXECUTE* */) != 0 &&
+           !(mbi.Protect & 0x100u /* PAGE_GUARD */);
 }
 
 static WINAPI HANDLE tt_ICOpenFunction(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVERPROC_ lpfnHandler)

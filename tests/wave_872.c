@@ -29,7 +29,7 @@ static void test_nddeapi(void)
     CHECK(hm != NULL, "load nddeapi.dll");
     if (!hm) return;
 
-    typedef UINT (WINAPI *fn_AddW)(LPCWSTR, UINT, LPBYTE, DWORD);
+    typedef UINT (WINAPI *fn_AddW)(LPCWSTR, UINT, void *, LPBYTE, DWORD);
     typedef UINT (WINAPI *fn_DelW)(LPCWSTR, LPCWSTR, UINT);
     typedef UINT (WINAPI *fn_EnumW)(LPCWSTR, UINT, LPBYTE, DWORD, LPDWORD, LPDWORD);
     typedef UINT (WINAPI *fn_ErrW)(UINT, LPWSTR, DWORD);
@@ -44,7 +44,7 @@ static void test_nddeapi(void)
     if (!pAdd || !pDel || !pEnum || !pErr || !pValid) return;
 
     SetLastError(SENTINEL);
-    CHECK(pAdd(NULL, 0, NULL, 0) == 14u && GetLastError() == SENTINEL, "NDdeShareAddW -> NDDE_NOT_IMPLEMENTED (14)");
+    CHECK(pAdd(NULL, 0, NULL, NULL, 0) == 14u && GetLastError() == SENTINEL, "NDdeShareAddW -> NDDE_NOT_IMPLEMENTED (14)");
     SetLastError(SENTINEL);
     CHECK(pDel(NULL, NULL, 0) == 14u && GetLastError() == SENTINEL, "NDdeShareDelW -> 14");
     SetLastError(SENTINEL);
@@ -102,7 +102,7 @@ static void test_mpr(void)
     typedef DWORD (WINAPI *fn_CloseEnum)(HANDLE);
     typedef DWORD (WINAPI *fn_EnumResW)(HANDLE, LPDWORD, void *, LPDWORD);
     typedef DWORD (WINAPI *fn_GetNetInfoW)(LPCWSTR, void *);
-    typedef DWORD (WINAPI *fn_MultiErrW)(LPWSTR, LPDWORD, DWORD);
+    typedef DWORD (WINAPI *fn_MultiErrW)(LPWSTR, LPDWORD, DWORD, DWORD);
 
     fn_Add2W pAdd2 = (fn_Add2W)GetProcAddress(hm, "WNetAddConnection2W");
     fn_Clear pClear = (fn_Clear)GetProcAddress(hm, "WNetClearConnections");
@@ -144,7 +144,7 @@ static void test_mpr(void)
           "WNetGetNetworkInformationW unknown -> 0x4b4");
 
     SetLastError(SENTINEL);
-    CHECK(pMultiErr(NULL, NULL, 0) == 0 && GetLastError() == SENTINEL, "MultinetGetErrorTextW(NULL, NULL, 0) -> 0");
+    CHECK(pMultiErr(NULL, NULL, 0, 0) == 0 && GetLastError() == SENTINEL, "MultinetGetErrorTextW(NULL, NULL, 0, 0) -> 0");
 }
 
 /* ---- 4. msvfw32.dll ---- */
@@ -161,7 +161,7 @@ static void test_msvfw32(void *noaccess)
     typedef HANDLE (WINAPI *fn_ICLocate)(DWORD, DWORD, void *, void *, WORD);
     typedef LRESULT (WINAPI *fn_ICGetInfo)(HANDLE, void *, DWORD);
     typedef LRESULT (WINAPI *fn_DrawDibProf)(void *);
-    typedef HWND (WINAPI *fn_MCIWndW)(HWND, HINSTANCE, DWORD, LPCWSTR);
+    typedef HWND (WINAPIV *fn_MCIWndW)(HWND, HINSTANCE, DWORD, LPCWSTR);
 
     fn_VfWVer pVer = (fn_VfWVer)GetProcAddress(hm, "VideoForWindowsVersion");
     fn_ICRemove pRem = (fn_ICRemove)GetProcAddress(hm, "ICRemove");
@@ -433,7 +433,7 @@ static void test_winsqlite3(void)
     CHECK(pRo(NULL) == 1, "sqlite3_stmt_readonly(NULL) -> 1");
     pRint(NULL, 42); /* must not crash */
     CHECK(pRzb(NULL, 8) == 21, "sqlite3_result_zeroblob64(NULL) -> SQLITE_MISUSE");
-    CHECK(pMtx(-1) == NULL && pMtx(999) == NULL, "sqlite3_mutex_alloc OOB id -> NULL safely");
+    CHECK(pMtx(-1) == NULL && pMtx(14) == NULL && pMtx(999) == NULL, "sqlite3_mutex_alloc OOB id -> NULL safely");
     CHECK(pVreg(NULL, 0) == 21, "sqlite3_vfs_register(NULL) -> SQLITE_MISUSE");
     CHECK(pVunreg(NULL) == 0 && pVunreg(fake) == 0, "sqlite3_vfs_unregister(NULL/unknown) -> SQLITE_OK");
     CHECK(pWal(NULL, "main") == 21 && pWal(fake, "main") == 21, "sqlite3_wal_checkpoint(NULL/fake) -> SQLITE_MISUSE");
