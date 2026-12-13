@@ -967,13 +967,27 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     do {
         cfd = open(cab_unix, O_RDONLY | O_CLOEXEC);
     } while (cfd < 0 && errno == EINTR);
-    free(cab_unix);
     if (cfd < 0) {
+        int saved_errno = errno;
+        DWORD werr = ERROR_FILE_NOT_FOUND;
+        if (saved_errno == ENOTDIR) {
+            werr = ERROR_PATH_NOT_FOUND;
+        } else if (saved_errno == ENOENT) {
+            const char *slash = strrchr(cab_unix, '/');
+            if (slash && slash > cab_unix) {
+                std::string parent(cab_unix, (size_t)(slash - cab_unix));
+                struct stat pst;
+                if (stat(parent.c_str(), &pst) != 0 || !S_ISDIR(pst.st_mode))
+                    werr = ERROR_PATH_NOT_FOUND;
+            }
+        }
+        free(cab_unix);
         dest->Error.oper = FDIERROR_CABINET_NOT_FOUND;
         dest->Error.error = TRUE;
-        tt_set_last_error(ERROR_PATH_NOT_FOUND);
-        return (LONG)0x80070003; /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
+        tt_set_last_error(werr);
+        return (LONG)(0x80070000u | werr);
     }
+    free(cab_unix);
 
     tt_cab cab;
     tt_cab_from_fd(cab, cfd);

@@ -218,9 +218,14 @@ Inf *inf_of(void *h)
     return infs.count((Inf *)h) ? (Inf *)h : nullptr;
 }
 /* a context names the head and the file of its line; either must be one of ours */
+bool probe_wstr_in(const WCHAR *s, ustr &out, size_t max_chars = 32768);
+bool probe_astr_in(const char *s, ustr &out, size_t max_chars = 32768);
+bool probe_opt_wstr(const WCHAR *s, ustr &out) { if (!s) { out.clear(); return true; } return probe_wstr_in(s, out); }
+bool probe_opt_astr(const char *s, ustr &out) { if (!s) { out.clear(); return true; } return probe_astr_in(s, out); }
+
 Inf *ctx_file(const INFCONTEXT *c)
 {
-    if (!c) return nullptr;
+    if (!c || !tt_mem_readable(c, sizeof *c)) return nullptr;
     tt::ScopedLock l(infs_lock);
     if (!infs.count((Inf *)c->Inf)) return nullptr;
     for (Inf *f = (Inf *)c->Inf; f; f = f->next) if (f == c->CurrentInf) return f;
@@ -683,15 +688,23 @@ void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search
 }
 WINAPI void *tt_SetupOpenInfFileW(const WCHAR *name, const WCHAR *cls, UINT style, UINT *err_line)
 {
-    if (!name) { set_error(ERR_INVALID_PARAMETER); return (void *)-1; }
-    (void)cls;
-    return open_inf(wz(name), style, err_line);
+    ustr n, c;
+    if (!name || !probe_wstr_in(name, n) || !probe_opt_wstr(cls, c) ||
+        (err_line && !tt_mem_writable(err_line, sizeof(UINT)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return (void *)-1;
+    }
+    return open_inf(n, style, err_line);
 }
 WINAPI void *tt_SetupOpenInfFileA(const char *name, const char *cls, UINT style, UINT *err_line)
 {
-    if (!name) { set_error(ERR_INVALID_PARAMETER); return (void *)-1; }
-    (void)cls;
-    return open_inf(from_a(name), style, err_line);
+    ustr n, c;
+    if (!name || !probe_astr_in(name, n) || !probe_opt_astr(cls, c) ||
+        (err_line && !tt_mem_writable(err_line, sizeof(UINT)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return (void *)-1;
+    }
+    return open_inf(n, style, err_line);
 }
 WINAPI void tt_SetupCloseInfFile(void *h)
 {
@@ -735,14 +748,18 @@ BOOL append_inf(void *parent, const ustr *name, UINT *err_line)
 }
 WINAPI BOOL tt_SetupOpenAppendInfFileW(const WCHAR *name, void *parent, UINT *err_line)
 {
+    if (err_line && !tt_mem_writable(err_line, sizeof(UINT))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!name) return append_inf(parent, nullptr, err_line);
-    ustr n = wz(name);
+    ustr n;
+    if (!probe_wstr_in(name, n)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return append_inf(parent, &n, err_line);
 }
 WINAPI BOOL tt_SetupOpenAppendInfFileA(const char *name, void *parent, UINT *err_line)
 {
+    if (err_line && !tt_mem_writable(err_line, sizeof(UINT))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!name) return append_inf(parent, nullptr, err_line);
-    ustr n = from_a(name);
+    ustr n;
+    if (!probe_astr_in(name, n)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return append_inf(parent, &n, err_line);
 }
 
@@ -751,7 +768,7 @@ BOOL find_first(void *h, const ustr &section, const ustr *key, INFCONTEXT *ctx)
 {
     Inf *head = inf_of(h);
     if (!head) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    if (!ctx) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!ctx || !tt_mem_writable(ctx, sizeof *ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     for (Inf *f = head; f; f = f->next) {
         int s = f->find(section);
         if (s < 0) continue;
@@ -771,7 +788,7 @@ BOOL find_first(void *h, const ustr &section, const ustr *key, INFCONTEXT *ctx)
 BOOL find_next_match(const INFCONTEXT *in, const ustr *key, INFCONTEXT *out)
 {
     Inf *f = ctx_file(in);
-    if (!f || !out) { set_error(!f ? ERR_INVALID_PARAMETER : ERR_INVALID_PARAMETER); return FALSE; }
+    if (!f || !out || !tt_mem_writable(out, sizeof *out)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (in->Section >= f->sections.size()) { set_error(E_LINE_NOT_FOUND); return FALSE; }
     const ustr name = f->sections[in->Section].name;
     const Section *sec = &f->sections[in->Section];
@@ -798,25 +815,27 @@ BOOL find_next_match(const INFCONTEXT *in, const ustr *key, INFCONTEXT *out)
 WINAPI BOOL tt_SetupFindFirstLineW(void *h, const WCHAR *section, const WCHAR *key, INFCONTEXT *ctx)
 {
     if (!inf_of(h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    ustr k = key ? wz(key) : ustr();
-    return find_first(h, wz(section), key ? &k : nullptr, ctx);
+    ustr s, k;
+    if (!section || !probe_wstr_in(section, s) || !probe_opt_wstr(key, k)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return find_first(h, s, key ? &k : nullptr, ctx);
 }
 WINAPI BOOL tt_SetupFindFirstLineA(void *h, const char *section, const char *key, INFCONTEXT *ctx)
 {
-    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    ustr k = from_a(key);
-    return find_first(h, from_a(section), key ? &k : nullptr, ctx);
+    ustr s, k;
+    if (!section || !probe_astr_in(section, s) || !probe_opt_astr(key, k)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return find_first(h, s, key ? &k : nullptr, ctx);
 }
 WINAPI BOOL tt_SetupFindNextLine(INFCONTEXT *in, INFCONTEXT *out) { return find_next_match(in, nullptr, out); }
 WINAPI BOOL tt_SetupFindNextMatchLineW(INFCONTEXT *in, const WCHAR *key, INFCONTEXT *out)
 {
-    ustr k = key ? wz(key) : ustr();
+    ustr k;
+    if (!probe_opt_wstr(key, k)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return find_next_match(in, key ? &k : nullptr, out);
 }
 WINAPI BOOL tt_SetupFindNextMatchLineA(INFCONTEXT *in, const char *key, INFCONTEXT *out)
 {
-    ustr k = from_a(key);
+    ustr k;
+    if (!probe_opt_astr(key, k)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return find_next_match(in, key ? &k : nullptr, out);
 }
 
@@ -843,9 +862,15 @@ ustr line_text(const Inf *f, const Line *l)
 WINAPI BOOL tt_SetupGetLineTextW(INFCONTEXT *ctx, void *h, const WCHAR *section, const WCHAR *key, WCHAR *buf, DWORD size, DWORD *req)
 {
     if (!ctx && !section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    ustr k = key ? wz(key) : ustr();
+    ustr s, k;
+    if ((!ctx && !probe_wstr_in(section, s)) || !probe_opt_wstr(key, k) ||
+        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (buf && size && !tt_mem_writable(buf, std::min<size_t>(size, 65536) * sizeof(WCHAR)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     const Inf *f;
-    const Line *l = resolve_line(ctx, h, ctx ? ustr() : wz(section), key ? &k : nullptr, &f);
+    const Line *l = resolve_line(ctx, h, ctx ? ustr() : s, key ? &k : nullptr, &f);
     if (!l) return FALSE;
     if (!out_w(line_text(f, l), buf, size, req)) return FALSE;
     set_error(0);
@@ -854,9 +879,15 @@ WINAPI BOOL tt_SetupGetLineTextW(INFCONTEXT *ctx, void *h, const WCHAR *section,
 WINAPI BOOL tt_SetupGetLineTextA(INFCONTEXT *ctx, void *h, const char *section, const char *key, char *buf, DWORD size, DWORD *req)
 {
     if (!ctx && !section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    ustr k = from_a(key);
+    ustr s, k;
+    if ((!ctx && !probe_astr_in(section, s)) || !probe_opt_astr(key, k) ||
+        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (buf && size && !tt_mem_writable(buf, std::min<size_t>(size, 65536)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     const Inf *f;
-    const Line *l = resolve_line(ctx, h, ctx ? ustr() : from_a(section), key ? &k : nullptr, &f);
+    const Line *l = resolve_line(ctx, h, ctx ? ustr() : s, key ? &k : nullptr, &f);
     if (!l) return FALSE;
     if (!out_a(line_text(f, l), buf, size, req)) return FALSE;
     set_error(0);
@@ -993,13 +1024,25 @@ LONG line_count(void *h, const ustr &section)
     set_error(n < 0 ? E_SECTION_NOT_FOUND : 0);
     return n;
 }
-WINAPI LONG tt_SetupGetLineCountW(void *h, const WCHAR *section) { if (!section) { set_error(ERR_INVALID_PARAMETER); return -1; } return line_count(h, wz(section)); }
-WINAPI LONG tt_SetupGetLineCountA(void *h, const char *section) { if (!section) { set_error(ERR_INVALID_PARAMETER); return -1; } return line_count(h, from_a(section)); }
+WINAPI LONG tt_SetupGetLineCountW(void *h, const WCHAR *section)
+{
+    if (!section) { set_error(ERR_INVALID_PARAMETER); return -1; }
+    if (!inf_of(h)) { set_error(ERR_INVALID_HANDLE); return -1; }
+    ustr s;
+    if (!probe_wstr_in(section, s)) { set_error(ERR_INVALID_PARAMETER); return -1; }
+    return line_count(h, s);
+}
+WINAPI LONG tt_SetupGetLineCountA(void *h, const char *section)
+{
+    ustr s;
+    if (!section || !probe_astr_in(section, s)) { set_error(ERR_INVALID_PARAMETER); return -1; }
+    return line_count(h, s);
+}
 BOOL line_by_index(void *h, const ustr &section, DWORD index, INFCONTEXT *ctx)
 {
     Inf *head = inf_of(h);
     if (!head) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    if (!ctx) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!ctx || !tt_mem_writable(ctx, sizeof *ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     bool seen = false;
     for (Inf *f = head; f; f = f->next) {
         int s = f->find(section);
@@ -1012,8 +1055,20 @@ BOOL line_by_index(void *h, const ustr &section, DWORD index, INFCONTEXT *ctx)
     set_error(E_LINE_NOT_FOUND);   /* a missing section too, as Windows says */
     return FALSE;
 }
-WINAPI BOOL tt_SetupGetLineByIndexW(void *h, const WCHAR *section, DWORD i, INFCONTEXT *ctx) { if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; } return line_by_index(h, wz(section), i, ctx); }
-WINAPI BOOL tt_SetupGetLineByIndexA(void *h, const char *section, DWORD i, INFCONTEXT *ctx) { if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; } return line_by_index(h, from_a(section), i, ctx); }
+WINAPI BOOL tt_SetupGetLineByIndexW(void *h, const WCHAR *section, DWORD i, INFCONTEXT *ctx)
+{
+    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!inf_of(h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    ustr s;
+    if (!probe_wstr_in(section, s) || !ctx || !tt_mem_writable(ctx, sizeof *ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return line_by_index(h, s, i, ctx);
+}
+WINAPI BOOL tt_SetupGetLineByIndexA(void *h, const char *section, DWORD i, INFCONTEXT *ctx)
+{
+    ustr s;
+    if (!section || !probe_astr_in(section, s) || !ctx || !tt_mem_writable(ctx, sizeof *ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return line_by_index(h, s, i, ctx);
+}
 BOOL enum_sections(void *h, UINT index, ustr &name)
 {
     Inf *head = inf_of(h);
@@ -1089,8 +1144,18 @@ BOOL set_dirid(void *h, DWORD id, const ustr *dir)
     }
     return TRUE;
 }
-WINAPI BOOL tt_SetupSetDirectoryIdW(void *h, DWORD id, const WCHAR *dir) { ustr d = dir ? wz(dir) : ustr(); return set_dirid(h, id, dir ? &d : nullptr); }
-WINAPI BOOL tt_SetupSetDirectoryIdA(void *h, DWORD id, const char *dir) { ustr d = from_a(dir); return set_dirid(h, id, dir ? &d : nullptr); }
+WINAPI BOOL tt_SetupSetDirectoryIdW(void *h, DWORD id, const WCHAR *dir)
+{
+    ustr d;
+    if (!probe_opt_wstr(dir, d)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return set_dirid(h, id, dir ? &d : nullptr);
+}
+WINAPI BOOL tt_SetupSetDirectoryIdA(void *h, DWORD id, const char *dir)
+{
+    ustr d;
+    if (!probe_opt_astr(dir, d)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return set_dirid(h, id, dir ? &d : nullptr);
+}
 
 /* SP_INF_INFORMATION: InfStyle, InfCount, then per INF a record {DWORD offset of its path, DWORD offset
  * of its [Version] data} followed by the path and the [Version] lines as "key=value" multi-string
@@ -1237,24 +1302,40 @@ WINAPI BOOL tt_SetupGetInfDriverStoreLocationA(const char *file, const void *alt
 }
 bool info_rec(const SP_INF_INFORMATION *info, UINT index, const char16_t **path, const char16_t **ver)
 {
-    if (!info || index >= info->InfCount) return false;
+    if (!info || !tt_mem_readable(info, 8) || index >= info->InfCount || index >= 65536u) return false;
+    size_t idx_off = 0;
+    if (!tt::checked_mul((size_t)index, 8u, &idx_off)) return false;
     const BYTE *b = (const BYTE *)info;
+    if (!tt_mem_readable(b + 8 + idx_off, 8)) return false;
     DWORD po, vo;
-    memcpy(&po, b + 8 + index * 8, 4); memcpy(&vo, b + 8 + index * 8 + 4, 4);
+    memcpy(&po, b + 8 + idx_off, 4); memcpy(&vo, b + 8 + idx_off + 4, 4);
+    if (!tt_mem_readable(b + po, 2) || !tt_mem_readable(b + vo, 2)) return false;
     *path = (const char16_t *)(b + po); *ver = (const char16_t *)(b + vo);
     return true;
 }
 WINAPI BOOL tt_SetupQueryInfFileInformationW(const SP_INF_INFORMATION *info, UINT index, WCHAR *buf, DWORD size, DWORD *req)
 {
+    if ((req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (buf && size && !tt_mem_writable(buf, std::min<size_t>(size, 65536) * sizeof(WCHAR)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     const char16_t *p, *v;
-    if (!info_rec(info, index, &p, &v)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return out_w(ustr(p), buf, size, req) ? (set_error(0), TRUE) : FALSE;
+    ustr ps;
+    if (!info_rec(info, index, &p, &v) || !probe_wstr_in((const WCHAR *)p, ps)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return out_w(ps, buf, size, req) ? (set_error(0), TRUE) : FALSE;
 }
 WINAPI BOOL tt_SetupQueryInfFileInformationA(const SP_INF_INFORMATION *info, UINT index, char *buf, DWORD size, DWORD *req)
 {
+    if ((req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (buf && size && !tt_mem_writable(buf, std::min<size_t>(size, 65536)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     const char16_t *p, *v;
-    if (!info_rec(info, index, &p, &v)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return out_a(ustr(p), buf, size, req) ? (set_error(0), TRUE) : FALSE;
+    ustr ps;
+    if (!info_rec(info, index, &p, &v) || !probe_wstr_in((const WCHAR *)p, ps)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return out_a(ps, buf, size, req) ? (set_error(0), TRUE) : FALSE;
 }
 /* key NULL: all of [Version] as a multi-string of keys? Windows returns the keys' "key=value" list */
 BOOL query_version(const SP_INF_INFORMATION *info, UINT index, const ustr *key, ustr &out)
@@ -1262,24 +1343,44 @@ BOOL query_version(const SP_INF_INFORMATION *info, UINT index, const ustr *key, 
     const char16_t *p, *v;
     if (!info_rec(info, index, &p, &v)) { set_error(ERR_INVALID_PARAMETER); return false; }
     out.clear();
-    for (const char16_t *e = v; *e; e += std::char_traits<char16_t>::length(e) + 1) {
-        ustr kv(e);
+    const char16_t *e = v;
+    for (size_t entries = 0; entries < 4096; entries++) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen((const WCHAR *)e, 32768, &len) || len >= 32768) {
+            set_error(ERR_INVALID_PARAMETER);
+            return false;
+        }
+        if (!len) break;
+        ustr kv(e, len);
         size_t eq = kv.find(u'=');
-        if (!key) { out += kv.substr(0, eq); out += u'\0'; continue; }
-        if (ieq(kv.substr(0, eq), *key)) { out = kv.substr(eq + 1); return true; }
+        if (!key) { out += kv.substr(0, eq); out += u'\0'; }
+        else if (ieq(kv.substr(0, eq), *key)) { out = kv.substr(eq + 1); return true; }
+        e += len + 1;
     }
     if (key) { set_error(ERR_INVALID_DATA); return false; }
     return true;
 }
 WINAPI BOOL tt_SetupQueryInfVersionInformationW(const SP_INF_INFORMATION *info, UINT index, const WCHAR *key, WCHAR *buf, DWORD size, DWORD *req)
 {
-    ustr k = key ? wz(key) : ustr(), r;
+    ustr k, r;
+    if (!probe_opt_wstr(key, k) ||
+        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (buf && size && !tt_mem_writable(buf, std::min<size_t>(size, 65536) * sizeof(WCHAR)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (!query_version(info, index, key ? &k : nullptr, r)) return FALSE;
     return out_w(r, buf, size, req) ? (set_error(0), TRUE) : FALSE;
 }
 WINAPI BOOL tt_SetupQueryInfVersionInformationA(const SP_INF_INFORMATION *info, UINT index, const char *key, char *buf, DWORD size, DWORD *req)
 {
-    ustr k = from_a(key), r;
+    ustr k, r;
+    if (!probe_opt_astr(key, k) ||
+        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (buf && size && !tt_mem_writable(buf, std::min<size_t>(size, 65536)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (!query_version(info, index, key ? &k : nullptr, r)) return FALSE;
     return out_a(r, buf, size, req) ? (set_error(0), TRUE) : FALSE;
 }
@@ -1386,14 +1487,24 @@ BOOL queue_copy(void *h, const ustr &root, const ustr &path, const ustr &file, c
 WINAPI BOOL tt_SetupQueueCopyW(void *q, const WCHAR *root, const WCHAR *path, const WCHAR *file, const WCHAR *desc, const WCHAR *tag,
                                const WCHAR *dst_dir, const WCHAR *dst_file, DWORD style)
 {
-    if (!file) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return queue_copy(q, wz(root), wz(path), wz(file), wz(desc), wz(tag), wz(dst_dir), wz(dst_file), style);
+    ustr r, p, f, d, t, dd, df;
+    if (!file || !probe_wstr_in(file, f) || !probe_opt_wstr(root, r) || !probe_opt_wstr(path, p) ||
+        !probe_opt_wstr(desc, d) || !probe_opt_wstr(tag, t) || !probe_opt_wstr(dst_dir, dd) || !probe_opt_wstr(dst_file, df)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return queue_copy(q, r, p, f, d, t, dd, df, style);
 }
 WINAPI BOOL tt_SetupQueueCopyA(void *q, const char *root, const char *path, const char *file, const char *desc, const char *tag,
                                const char *dst_dir, const char *dst_file, DWORD style)
 {
-    if (!file) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return queue_copy(q, from_a(root), from_a(path), from_a(file), from_a(desc), from_a(tag), from_a(dst_dir), from_a(dst_file), style);
+    ustr r, p, f, d, t, dd, df;
+    if (!file || !probe_astr_in(file, f) || !probe_opt_astr(root, r) || !probe_opt_astr(path, p) ||
+        !probe_opt_astr(desc, d) || !probe_opt_astr(tag, t) || !probe_opt_astr(dst_dir, dd) || !probe_opt_astr(dst_file, df)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return queue_copy(q, r, p, f, d, t, dd, df, style);
 }
 /* DestinationDirs: the section's entry, else DefaultDestDir, else system32 */
 ustr dest_dir(Inf *h, const ustr &section)
@@ -1456,8 +1567,18 @@ BOOL queue_delete(void *h, const ustr &dir, const ustr &file)
     q->deletes.push_back(op);
     return TRUE;
 }
-WINAPI BOOL tt_SetupQueueDeleteW(void *q, const WCHAR *p1, const WCHAR *p2) { if (!p1) { set_error(ERR_INVALID_PARAMETER); return FALSE; } return queue_delete(q, wz(p1), wz(p2)); }
-WINAPI BOOL tt_SetupQueueDeleteA(void *q, const char *p1, const char *p2) { if (!p1) { set_error(ERR_INVALID_PARAMETER); return FALSE; } return queue_delete(q, from_a(p1), from_a(p2)); }
+WINAPI BOOL tt_SetupQueueDeleteW(void *q, const WCHAR *p1, const WCHAR *p2)
+{
+    ustr s1, s2;
+    if (!p1 || !probe_wstr_in(p1, s1) || !probe_opt_wstr(p2, s2)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return queue_delete(q, s1, s2);
+}
+WINAPI BOOL tt_SetupQueueDeleteA(void *q, const char *p1, const char *p2)
+{
+    ustr s1, s2;
+    if (!p1 || !probe_astr_in(p1, s1) || !probe_opt_astr(p2, s2)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return queue_delete(q, s1, s2);
+}
 BOOL queue_rename(void *h, const ustr &sp, const ustr &sf, const ustr &tp, const ustr &tf)
 {
     Queue *q = queue_of(h);
@@ -1468,13 +1589,21 @@ BOOL queue_rename(void *h, const ustr &sp, const ustr &sf, const ustr &tp, const
 }
 WINAPI BOOL tt_SetupQueueRenameW(void *q, const WCHAR *sp, const WCHAR *sf, const WCHAR *tp, const WCHAR *tf)
 {
-    if (!sp || !tf) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return queue_rename(q, wz(sp), wz(sf), wz(tp), wz(tf));
+    ustr s1, s2, t1, t2;
+    if (!sp || !tf || !probe_wstr_in(sp, s1) || !probe_opt_wstr(sf, s2) || !probe_opt_wstr(tp, t1) || !probe_wstr_in(tf, t2)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return queue_rename(q, s1, s2, t1, t2);
 }
 WINAPI BOOL tt_SetupQueueRenameA(void *q, const char *sp, const char *sf, const char *tp, const char *tf)
 {
-    if (!sp || !tf) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return queue_rename(q, from_a(sp), from_a(sf), from_a(tp), from_a(tf));
+    ustr s1, s2, t1, t2;
+    if (!sp || !tf || !probe_astr_in(sp, s1) || !probe_opt_astr(sf, s2) || !probe_opt_astr(tp, t1) || !probe_astr_in(tf, t2)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return queue_rename(q, s1, s2, t1, t2);
 }
 
 /* the lines of a CopyFiles/DelFiles/RenFiles section */
@@ -1921,7 +2050,7 @@ WINAPI void *tt_SetupInitDefaultQueueCallbackEx(HANDLE owner, HANDLE progress, U
     return c;
 }
 WINAPI void *tt_SetupInitDefaultQueueCallback(HANDLE owner) { return tt_SetupInitDefaultQueueCallbackEx(owner, nullptr, 0, 0, nullptr); }
-WINAPI void tt_SetupTermDefaultQueueCallback(void *ctx) { if (ctx && ((DefCtx *)ctx)->magic == 0x43515053) { tt::kill_magic(((DefCtx *)ctx)->magic); delete (DefCtx *)ctx; } }
+WINAPI void tt_SetupTermDefaultQueueCallback(void *ctx) { if (ctx && tt_mem_readable(ctx, sizeof(DefCtx)) && ((DefCtx *)ctx)->magic == 0x43515053) { tt::kill_magic(((DefCtx *)ctx)->magic); delete (DefCtx *)ctx; } }
 UINT default_cb(UINT n, UINT_PTR p1, UINT_PTR p2, bool wide)
 {
     switch (n) {
@@ -2247,18 +2376,20 @@ BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, 
 WINAPI BOOL tt_SetupInstallFromInfSectionW(HANDLE owner, void *hinf, const WCHAR *section, UINT flags, HKEY key_root, const WCHAR *src_root,
                                            UINT copy_flags, file_cb cb, void *ctx, HANDLE devinfo, void *devinfo_data)
 {
-    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr s, r;
+    if (!section || !probe_wstr_in(section, s) || !probe_opt_wstr(src_root, r)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     (void)devinfo; (void)devinfo_data;
-    return install_section(owner, hinf, wz(section), flags, key_root, wz(src_root), copy_flags, cb, ctx);
+    return install_section(owner, hinf, s, flags, key_root, r, copy_flags, cb, ctx);
 }
 WINAPI BOOL tt_SetupInstallFromInfSectionA(HANDLE owner, void *hinf, const char *section, UINT flags, HKEY key_root, const char *src_root,
                                            UINT copy_flags, file_cb cb, void *ctx, HANDLE devinfo, void *devinfo_data)
 {
-    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr s, r;
+    if (!section || !probe_astr_in(section, s) || !probe_opt_astr(src_root, r)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     (void)devinfo; (void)devinfo_data;
-    if (!cb) return install_section(owner, hinf, from_a(section), flags, key_root, from_a(src_root), copy_flags, nullptr, ctx);
+    if (!cb) return install_section(owner, hinf, s, flags, key_root, r, copy_flags, nullptr, ctx);
     WtoA w = { cb, ctx };
-    return install_section(owner, hinf, from_a(section), flags, key_root, from_a(src_root), copy_flags, wtoa_cb, &w);
+    return install_section(owner, hinf, s, flags, key_root, r, copy_flags, wtoa_cb, &w);
 }
 
 /* ------------------------------------------------------------------ cabinets */
@@ -2406,16 +2537,18 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
 }
 WINAPI BOOL tt_SetupIterateCabinetW(const WCHAR *cab, DWORD reserved, file_cb cb, void *ctx)
 {
-    if (!cab) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr c;
+    if (!cab || !probe_wstr_in(cab, c)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     (void)reserved;
-    return iterate_cabinet(wz(cab), cb, ctx);
+    return iterate_cabinet(c, cb, ctx);
 }
 WINAPI BOOL tt_SetupIterateCabinetA(const char *cab, DWORD reserved, file_cb cb, void *ctx)
 {
-    if (!cab) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr c;
+    if (!cab || !probe_astr_in(cab, c)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     (void)reserved;
     WtoA w = { cb, ctx };
-    return iterate_cabinet(from_a(cab), cb ? wtoa_cb : nullptr, &w);
+    return iterate_cabinet(c, cb ? wtoa_cb : nullptr, &w);
 }
 
 /* SetupDecompressOrCopyFile: FILE_COMPRESSION_NONE 0 (a copy), WINLZA 1 (LZ32: an SZDD file, any other file
@@ -2477,13 +2610,19 @@ DWORD decompress_or_copy(const ustr &src, const ustr &dst, const UINT *type)
 }
 WINAPI DWORD tt_SetupDecompressOrCopyFileW(const WCHAR *src, const WCHAR *dst, UINT *type)
 {
-    if (!src || !dst) return ERR_INVALID_PARAMETER;
-    return decompress_or_copy(wz(src), wz(dst), type);
+    ustr s, d;
+    if (!src || !dst || !probe_wstr_in(src, s) || !probe_wstr_in(dst, d) ||
+        (type && !tt_mem_readable(type, sizeof(UINT))))
+        return ERR_INVALID_PARAMETER;
+    return decompress_or_copy(s, d, type);
 }
 WINAPI DWORD tt_SetupDecompressOrCopyFileA(const char *src, const char *dst, UINT *type)
 {
-    if (!src || !dst) return ERR_INVALID_PARAMETER;
-    return decompress_or_copy(from_a(src), from_a(dst), type);
+    ustr s, d;
+    if (!src || !dst || !probe_astr_in(src, s) || !probe_astr_in(dst, d) ||
+        (type && !tt_mem_readable(type, sizeof(UINT))))
+        return ERR_INVALID_PARAMETER;
+    return decompress_or_copy(s, d, type);
 }
 
 /* ------------------------------------------------------------------ SetupCopyOEMInf */
@@ -2536,11 +2675,19 @@ BOOL copy_oem_inf(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest)
 }
 WINAPI BOOL tt_SetupCopyOEMInfW(const WCHAR *src, const WCHAR *loc, DWORD media_type, DWORD style, WCHAR *dest, DWORD size, DWORD *req, WCHAR **comp)
 {
-    if (!src) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (!dest && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
-    (void)loc;
+    ustr s, l;
+    if (!src || !probe_wstr_in(src, s) || !probe_opt_wstr(loc, l) ||
+        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (comp && !tt_mem_writable(comp, sizeof(WCHAR *)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if ((!dest && size) || (dest && size && !tt_mem_writable(dest, std::min<size_t>(size, 65536) * sizeof(WCHAR)))) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
     ustr d;
-    BOOL ok = copy_oem_inf(wz(src), media_type, style, d);
+    BOOL ok = copy_oem_inf(s, media_type, style, d);
     if (!ok && last_error() != ERR_FILE_EXISTS) return FALSE;
     DWORD e = last_error();
     if (req) *req = (DWORD)d.size() + 1;
@@ -2554,11 +2701,19 @@ WINAPI BOOL tt_SetupCopyOEMInfW(const WCHAR *src, const WCHAR *loc, DWORD media_
 }
 WINAPI BOOL tt_SetupCopyOEMInfA(const char *src, const char *loc, DWORD media_type, DWORD style, char *dest, DWORD size, DWORD *req, char **comp)
 {
-    if (!src) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (!dest && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
-    (void)loc;
+    ustr s, l;
+    if (!src || !probe_astr_in(src, s) || !probe_opt_astr(loc, l) ||
+        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (comp && !tt_mem_writable(comp, sizeof(char *)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if ((!dest && size) || (dest && size && !tt_mem_writable(dest, std::min<size_t>(size, 65536)))) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
     ustr d;
-    BOOL ok = copy_oem_inf(from_a(src), media_type, style, d);
+    BOOL ok = copy_oem_inf(s, media_type, style, d);
     if (!ok && last_error() != ERR_FILE_EXISTS) return FALSE;
     DWORD e = last_error();
     std::string a = u16_to_ansi(d);
@@ -2680,6 +2835,10 @@ bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &ac
     DWORD plat = 2 /* VER_PLATFORM_WIN32_NT */, maj = 10, min = 0;
     WORD arch = TT_64 ? 9 /* PROCESSOR_ARCHITECTURE_AMD64 */ : 0 /* PROCESSOR_ARCHITECTURE_INTEL */;
     if (alt) {
+        if (!tt_mem_readable(alt, sizeof(SP_ALTPLATFORM_INFO_V1_))) {
+            set_error(ERR_INVALID_USER_BUFFER);
+            return false;
+        }
         DWORD cb = 0; memcpy(&cb, alt, 4);
         if (cb != sizeof(SP_ALTPLATFORM_INFO_V1_) && cb != sizeof(SP_ALTPLATFORM_INFO_V2_)) {
             set_error(ERR_INVALID_USER_BUFFER);
@@ -2717,10 +2876,20 @@ bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &ac
 }
 WINAPI BOOL tt_SetupDiGetActualSectionToInstallExW(void *h, const WCHAR *section, void *alt, WCHAR *out, DWORD size, DWORD *req, WCHAR **ext, void *reserved)
 {
-    if (reserved || !section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (!out && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    ustr s;
+    if (reserved || !section || !probe_wstr_in(section, s) ||
+        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (ext && !tt_mem_writable(ext, sizeof(WCHAR *)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Win11 ignores size when out == NULL (devinst.c:3648 size query with NULL, 5, &req) */
+    if (out && size && !tt_mem_writable(out, std::min<size_t>(size, 65536) * sizeof(WCHAR))) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
     ustr actual; size_t ext_pos = 0; bool has_ext = false;
-    if (!resolve_actual_section(h, wz(section), alt, actual, ext_pos, has_ext)) return FALSE;
+    if (!resolve_actual_section(h, s, alt, actual, ext_pos, has_ext)) return FALSE;
     if (!out_w(actual, out, size, req)) return FALSE;
     if (ext) *ext = (out && has_ext) ? out + ext_pos : nullptr;
     set_error(0);
@@ -2728,10 +2897,20 @@ WINAPI BOOL tt_SetupDiGetActualSectionToInstallExW(void *h, const WCHAR *section
 }
 WINAPI BOOL tt_SetupDiGetActualSectionToInstallExA(void *h, const char *section, void *alt, char *out, DWORD size, DWORD *req, char **ext, void *reserved)
 {
-    if (reserved || !section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (!out && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    ustr s;
+    if (reserved || !section || !probe_astr_in(section, s) ||
+        (req && !tt_mem_writable(req, sizeof(DWORD))) ||
+        (ext && !tt_mem_writable(ext, sizeof(char *)))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Win11 ignores size when out == NULL (devinst.c:3648 size query with NULL, 5, &req) */
+    if (out && size && !tt_mem_writable(out, std::min<size_t>(size, 65536))) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
     ustr actual; size_t ext_pos = 0; bool has_ext = false;
-    if (!resolve_actual_section(h, from_a(section), alt, actual, ext_pos, has_ext)) return FALSE;
+    if (!resolve_actual_section(h, s, alt, actual, ext_pos, has_ext)) return FALSE;
     if (!out_a(actual, out, size, req)) return FALSE;
     if (ext) {
         if (out && has_ext) {
@@ -2751,7 +2930,7 @@ WINAPI BOOL tt_SetupDiGetActualSectionToInstallA(void *h, const char *section, c
 
 constexpr size_t MAX_SETUP_STR = 32768;
 
-bool probe_wstr_in(const WCHAR *s, ustr &out, size_t max_chars = MAX_SETUP_STR)
+bool probe_wstr_in(const WCHAR *s, ustr &out, size_t max_chars)
 {
     if (!s) return false;
     size_t len = 0;
@@ -2760,7 +2939,7 @@ bool probe_wstr_in(const WCHAR *s, ustr &out, size_t max_chars = MAX_SETUP_STR)
     return true;
 }
 
-bool probe_astr_in(const char *s, ustr &out, size_t max_chars = MAX_SETUP_STR)
+bool probe_astr_in(const char *s, ustr &out, size_t max_chars)
 {
     if (!s) return false;
     size_t len = 0;

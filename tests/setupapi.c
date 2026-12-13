@@ -1800,7 +1800,7 @@ static void test_devenum_topic386(void)
 
             DWORD dreq = 0;
             BYTE detBuf[2048];
-            CHECK(!SetupDiGetDriverInfoDetailA(set, &di, &drvA, NULL, 0, &dreq) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && dreq >= sizeof(SP_DRVINFO_DETAIL_DATA_A));
+            CHECK(!SetupDiGetDriverInfoDetailA(set, &di, &drvA, NULL, 0, &dreq) && GetLastError() == ERROR_INVALID_USER_BUFFER && dreq >= sizeof(SP_DRVINFO_DETAIL_DATA_A));
             SP_DRVINFO_DETAIL_DATA_A *detA = (SP_DRVINFO_DETAIL_DATA_A *)detBuf;
             memset(detBuf, 0, sizeof detBuf);
             detA->cbSize = 4;
@@ -1891,7 +1891,7 @@ static void test_devenum_topic386(void)
         CHECK(SetupDiGetINFClassA(T "\\cls386_guidonly.inf", &g, na, sizeof na, &req) && !strcmp(na, "HIDClass") && !memcmp(&g, &g_hid, sizeof g));
         CHECK(!SetupDiGetINFClassA(T "\\nosuch386.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_FILE_NOT_FOUND);
         CHECK(!SetupDiGetINFClassA(T "\\cls386_nover.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_INVALID_DATA);
-        CHECK(!SetupDiGetINFClassA(T "\\cls386_badguid.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_INVALID_DATA);
+        CHECK(!SetupDiGetINFClassA(T "\\cls386_badguid.inf", &g, na, sizeof na, &req) && GetLastError() == ERROR_INVALID_PARAMETER);
 
         /* SetupDiInstallClassA/W + CM_Get_Class_NameA/W/_ExA/_ExW + L3: class-only INF lookup */
         CHECK(!SetupDiInstallClassA(NULL, T "\\cls386.inf", DI_NOVCP, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);

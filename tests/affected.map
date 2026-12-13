@@ -1590,3 +1590,8 @@ src/proclist.cpp          ^(process|services|tasksched|procscope_581|wmi|wave_92
 src/wmi.cpp               ^(wmi|dotted_dll_wmi_515|wave_926)\b
 src/kernel32_sysinfo.cpp  ^(process|wave_926)\b
 src/services.cpp          ^(services|tasksched|wave_926)\b
+tests/wave_922.c          ^wave_922\b
+src/devenum.cpp           ^(setupapi|setupapi_and_stubs_477|wave_922)\b
+src/setupapi_inf.cpp      ^(setupapi|setupapi_and_stubs_477|wave_922)\b
+src/dbghelp.cpp           ^(dbghelp|wave_922)\b
+src/cabinet.cpp           ^(wave_876|wave_922)\b
