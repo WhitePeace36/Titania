@@ -540,15 +540,15 @@ static void run_sec1_nt(void *unmapped, HANDLE h_file, HANDLE h_ev, HANDLE h_key
 
     /* 1b. Job Object syscalls */
     if (pQJO) {
-        const char *hnames[3] = { "job", "null", "bad" };
-        HANDLE hs[3] = { h_job, NULL, h_bad };
+        const char *hnames[2] = { "job", "bad" };
+        HANDLE hs[2] = { h_job, h_bad };
         const char *vnames[3] = { "null0", "buf4", "buf64" };
         void *ptrs[3] = { NULL, g_buf, g_buf };
         ULONG lens[3] = { 0, 4, 64 };
         for (ULONG cls = 1; cls <= 45; cls++) {
             int var = (cls == 3 || cls == 11 || cls == 14 || cls >= 25);
-            for (int h = 0; h < 3; h++) {
-                if (h == 0 && !hs[0]) continue;
+            for (int h = 0; h < 2; h++) {
+                if (!hs[h]) continue;
                 for (int v = 0; v < 3; v++) {
                     ULONG rl = RL_SENTINEL;
                     NTSTATUS st = 0;
@@ -804,7 +804,7 @@ static void run_sec1_nt(void *unmapped, HANDLE h_file, HANDLE h_ev, HANDLE h_key
                         st = pDup(cases[c].sp, cases[c].sh, GetCurrentProcess(), &hout, pmasks[m], 0, 0);
                     SW_TRY_END();
                     int got = (st >= 0 && hout != NULL) ? 1 : 0;
-                    if (hout && hout != GetCurrentProcess() && hout != GetCurrentThread()) CloseHandle(hout);
+                    if (st >= 0 && hout && hout != GetCurrentProcess() && hout != GetCurrentThread()) CloseHandle(hout);
                     emit_nt(key, _exc, _exc_code, st, (ULONG_PTR)RL_SENTINEL, 0, got);
                     SW_TRY_DONE();
                 }
@@ -1656,18 +1656,18 @@ static void run_sec5_crypto_wmi(void)
             void *loc = NULL;
             void *svc = NULL;
             HRESULT hr_c = E_FAIL;
+            WCHAR *ns = pSysAlloc(L"ROOT\\CIMV2");
             SW_TRY_BEGIN();
                 hr_c = pCoCI(&k_clsid_wbem, NULL, 1u, &k_iid_wbem, &loc);
                 if (SUCCEEDED(hr_c) && loc) {
-                    WCHAR *ns = pSysAlloc(L"ROOT\\CIMV2");
                     void **vt = *(void ***)loc;
                     hr_c = ((fn_WbemConnect)vt[3])(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &svc);
-                    pSysFree(ns);
                     if (SUCCEEDED(hr_c) && svc && pProxy) {
                         pProxy(svc, 10u, 0u, NULL, 3u, 3u, NULL, 0u);
                     }
                 }
             SW_TRY_END();
+            pSysFree(ns);
             emit_hr("WMI.Connect.ROOT_CIMV2", _exc, _exc_code, hr_c, NULL);
             SW_TRY_DONE();
 
@@ -1854,9 +1854,14 @@ int main(int argc, char **argv)
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
                     : INVALID_HANDLE_VALUE;
-    HANDLE h_dir  = CreateFileW(tmp_dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    WCHAR tmp_sub[MAX_PATH];
+    swprintf(tmp_sub, MAX_PATH, L"%ls\\tt_sweep2_dir_%lu", tmp_dir, (unsigned long)GetCurrentProcessId());
+    int created_tmp_dir = CreateDirectoryW(tmp_sub, NULL) ? 1 : 0;
+    HANDLE h_dir  = created_tmp_dir
+                    ? CreateFileW(tmp_sub, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL)
+                    : INVALID_HANDLE_VALUE;
     WCHAR pipe_name[128];
     swprintf(pipe_name, sizeof(pipe_name) / sizeof(pipe_name[0]),
              L"\\\\.\\pipe\\tt_sweep2_pipe_%lu", (unsigned long)GetCurrentProcessId());
@@ -1884,6 +1889,7 @@ int main(int argc, char **argv)
     if (h_tok) CloseHandle(h_tok);
     if (h_pipe && h_pipe != INVALID_HANDLE_VALUE) CloseHandle(h_pipe);
     if (h_dir && h_dir != INVALID_HANDLE_VALUE) CloseHandle(h_dir);
+    if (created_tmp_dir) RemoveDirectoryW(tmp_sub);
     if (h_file && h_file != INVALID_HANDLE_VALUE) CloseHandle(h_file);
     if (created_tmp_file) DeleteFileW(tmp_file);
     if (h_ev) CloseHandle(h_ev);
