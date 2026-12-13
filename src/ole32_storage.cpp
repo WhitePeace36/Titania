@@ -138,6 +138,9 @@ struct FileBacking final : cfb::Backing {
             (deny_read  && !region_free(L_READ,       L_SLOTS)) ||
             (deny_write && !region_free(L_WRITE,      L_SLOTS)))
             return conflict_hr();
+        /* Direct STGM_READ | STGM_SHARE_DENY_WRITE relies on OS file sharing and holds no byte-range locks on Windows. */
+        if (acc == 0 && sh == 0x20 && !(mode & STGM_TRANSACTED) && !(mode & 0x00200000u))
+            return S_OK;
         if (acc == 0 && sh == 0x10) {
             /* Windows STGM_READ | STGM_SHARE_EXCLUSIVE checks the full lock region outside RANGELOCK_CHECKLOCKS (0x7FFFFF92) */
             if (!region_free(0u, 0x7FFFFF92u) || !region_free(0x7FFFFF93u, 0x6Du))
@@ -225,6 +228,7 @@ struct LockBytesBacking final : cfb::Backing {
         }
         return S_OK;
     }
+    bool supports_locking() const override { return locked; }
     HRESULT read(uint64_t off, void *buf, size_t n, size_t *got) override
     {
         *got = 0;
@@ -530,8 +534,10 @@ public:
         ULONG r = tt::Com<Storage, IStorage>::Release();
         return r > (ULONG)h ? r - h : 0;
     }
+    void *propset_ = nullptr;
     ~Storage()
     {
+        if (propset_) { propset_destroy(propset_); propset_ = nullptr; }
         {
             Lock l(doc);
             if (root) close_root();
@@ -577,7 +583,21 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IPropertySetStorage) return propset_create(this, out);
+        if (*piid == IID_IPropertySetStorage) {
+            void *ps = __atomic_load_n(&propset_, __ATOMIC_ACQUIRE);
+            if (!ps) {
+                Lock l(doc);
+                ps = __atomic_load_n(&propset_, __ATOMIC_RELAXED);
+                if (!ps) {
+                    HRESULT hr = propset_create(this, &ps);
+                    if (hr < 0) return hr;
+                    __atomic_store_n(&propset_, ps, __ATOMIC_RELEASE);
+                }
+            }
+            AddRef();
+            *out = ps;
+            return S_OK;
+        }
         if (*piid == tt_stg_dwl::IID_IDirectWriterLock_ && root && (mode & STGM_DIRECT_SWMR) && can_write(mode)) {
             AddRef();
             *out = static_cast<tt_stg_dwl::IDirectWriterLock_ *>(&dw_lock_);
@@ -835,7 +855,8 @@ public:
         cfb::File &f = doc->file;
         cfb::Overlay *ov = me->ov.get();
         HRESULT hr;
-        if (doc->bk) {
+        bool check_disk = doc->bk && doc->bk->supports_locking();
+        if (check_disk) {
             static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
             uint8_t sig[8] = {};
             size_t got = 0;
@@ -843,7 +864,7 @@ public:
             if (doc->bk->read(0, sig, 8, &got) >= 0 && (got != 8 || memcmp(sig, SIG, 8) != 0))
                 return cfb::STG_E_INVALIDHEADER;
         }
-        if (f.changed_on_disk()) {
+        if (check_disk && f.changed_on_disk()) {
             /* another writer committed (STGM_SHARE_DENY_NONE): refuse, or replace its version with ours */
             if (flags & STGC_ONLYIFCURRENT) return cfb::STG_E_NOTCURRENT;
             if ((hr = ov->detach()) < 0) return hr;
@@ -851,7 +872,7 @@ public:
             if ((hr = f.reload(g)) < 0) { doc->broken = true; return hr; }
         }
         std::vector<uint32_t> gens = f.gens(), b = ov->saved();
-        f.begin_shadow();
+        if (!(flags & STGC_OVERWRITE)) f.begin_shadow();
         hr = ov->apply();
         if (hr >= 0) hr = f.flush();
         if (hr < 0) {

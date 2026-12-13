@@ -843,8 +843,8 @@ static void test_ole32(HMODULE ole)
             CHECK(pODH(&GUID_NULL, NULL, &IID_IOleObject, (void **)&oo) == S_OK && oo, "OleCreateDefaultHandler failed");
             if (oo) {
                 SIZEL s1 = { 1234, 5678 }, s2 = { 0, 0 };
-                CHECK(oo->lpVtbl->SetExtent(oo, DVASPECT_CONTENT, &s1) == S_OK, "DefaultHandler::SetExtent failed");
-                CHECK(oo->lpVtbl->GetExtent(oo, DVASPECT_CONTENT, &s2) == S_OK && s2.cx == 1234 && s2.cy == 5678, "DefaultHandler::GetExtent mismatch");
+                CHECK(oo->lpVtbl->SetExtent(oo, DVASPECT_CONTENT, &s1) == OLE_E_NOTRUNNING, "DefaultHandler::SetExtent expected OLE_E_NOTRUNNING");
+                CHECK(oo->lpVtbl->GetExtent(oo, DVASPECT_CONTENT, &s2) == OLE_E_BLANK, "DefaultHandler::GetExtent expected OLE_E_BLANK");
                 /* H3: DefaultHandler::SetClientSite self-assignment + IViewObject2::GetExtent(NULL) */
                 DummyUnk site_du = { &du_vtbl, 1 };
                 CHECK(oo->lpVtbl->SetClientSite(oo, (IOleClientSite *)&site_du) == S_OK && site_du.refs == 2, "SetClientSite 1 failed");
@@ -855,7 +855,7 @@ static void test_ole32(HMODULE ole)
                 if (vo2) {
                     CHECK(vo2->lpVtbl->GetExtent(vo2, DVASPECT_CONTENT, -1, NULL, NULL) == E_POINTER, "IViewObject2::GetExtent(NULL) expected E_POINTER (H3)");
                     SIZEL vs = {0, 0};
-                    CHECK(vo2->lpVtbl->GetExtent(vo2, DVASPECT_CONTENT, -1, NULL, &vs) == S_OK && vs.cx == 1234 && vs.cy == 5678, "IViewObject2::GetExtent mismatch");
+                    CHECK(vo2->lpVtbl->GetExtent(vo2, DVASPECT_CONTENT, -1, NULL, &vs) == OLE_E_BLANK, "IViewObject2::GetExtent expected OLE_E_BLANK");
                     vo2->lpVtbl->Release(vo2);
                 }
                 oo->lpVtbl->Release(oo);

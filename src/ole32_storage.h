@@ -81,7 +81,8 @@ struct ILockBytes : tt::IUnknown {
     virtual HRESULT WINAPI Stat(STATSTG *st, DWORD flags) = 0;
 };
 
-/* src/ole32_propset.cpp: the IPropertySetStorage tear-off of a storage (holds a reference on it) */
+/* src/ole32_propset.cpp: the IPropertySetStorage tear-off of a storage (shares its refcount) */
 HRESULT propset_create(IStorage *stg, void **out);
+void propset_destroy(void *ps);
 
 } // namespace tt_stg

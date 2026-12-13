@@ -349,6 +349,7 @@ static WINAPI HRESULT tt_CoTreatAsClass(const GUID *old, const GUID *nw)
     if (guid_eq(*nw, CLSID_NULL_) || guid_eq(*nw, *old)) {
         GUID a;
         if (get_clsid_value(*old, "AutoTreatAs", &a) >= 0 && !guid_eq(a, *old)) return set_clsid_value(*old, "TreatAs", &a);
+        if (guid_eq(*nw, *old) && get_clsid_value(*old, "TreatAs", &a) < 0) return (HRESULT)0x80040151; /* REGDB_E_WRITEREGDB */
         return set_clsid_value(*old, "TreatAs", nullptr);
     }
     return set_clsid_value(*old, "TreatAs", nw);

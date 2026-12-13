@@ -284,15 +284,19 @@ constexpr HRESULT MK_S_ME_ = (HRESULT)0x000401E4;
 constexpr HRESULT MK_S_HIM_ = (HRESULT)0x000401E5;
 constexpr HRESULT MK_S_US_ = (HRESULT)0x000401E6;
 constexpr HRESULT MK_S_REDUCED_TO_SELF_ = (HRESULT)0x000401E2;
+constexpr HRESULT OLE_E_NOTRUNNING_ = (HRESULT)0x80040005;
 constexpr HRESULT OLE_E_BLANK_ = (HRESULT)0x80040007;
 constexpr HRESULT OLE_E_NOCONNECTION_ = (HRESULT)0x80040004;
 constexpr HRESULT DV_E_FORMATETC_ = (HRESULT)0x80040064;
 constexpr HRESULT DV_E_TYMED_ = (HRESULT)0x80040069;
+constexpr HRESULT DV_E_CLIPFORMAT_ = (HRESULT)0x8004006A;
 constexpr HRESULT CACHE_S_FORMATETC_NOTSUPPORTED_ = (HRESULT)0x00040170;
 constexpr HRESULT CACHE_S_SAMECACHE_ = (HRESULT)0x00040171;
 constexpr HRESULT CACHE_E_NOCACHE_UPDATED_ = (HRESULT)0x80040170;
 constexpr HRESULT E_ABORT_ = (HRESULT)0x80004004;
+TT_GUID(CLSID_Picture_Metafile_, 0x00000315, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_Picture_Dib_, 0x00000316, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_Picture_EnhMetafile_, 0x00000319, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 constexpr HRESULT CLASS_E_NOAGGREGATION_ = (HRESULT)0x80040110;
 constexpr HRESULT E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
 constexpr HRESULT RPC_E_INVALID_HEADER_ = (HRESULT)0x80010111;
@@ -532,9 +536,7 @@ public:
         if (!right) return E_INVALIDARG;
         DWORD sys = 0;
         if (right->IsSystemMoniker(&sys) == S_OK && sys == 3 /* MKSYS_ANTIMONIKER */) {
-            DWORD n = tt_moniker_anti_count(right);
-            if (n <= 1) return S_OK;
-            return tt_moniker_anti_create(n - 1, (void **)out);
+            return S_OK;
         }
         if (only_not_generic) return (HRESULT)0x800401E2; /* MK_E_NEEDGENERIC */
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
@@ -1110,6 +1112,17 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
 
     static HRESULT validate_cache_fmt(const FORMATETC_ &fmt)
     {
+        if (fmt.dwAspect == 4 /* DVASPECT_ICON */) {
+            if (fmt.cfFormat == 0) {
+                if (fmt.tymed == 0 || (fmt.tymed & (1 | 16 | 32 | 64))) return S_OK;
+                return DV_E_TYMED_;
+            }
+            if (fmt.cfFormat == 3 /* CF_METAFILEPICT */) {
+                if (fmt.tymed == 32 /* TYMED_MFPICT */) return S_OK;
+                return DV_E_TYMED_;
+            }
+            return DV_E_FORMATETC_;
+        }
         if (fmt.cfFormat == 0) {
             /* wildcard/default presentation format */
             if (fmt.tymed == 0 || (fmt.tymed & (1 | 16 | 32 | 64))) return S_OK;
@@ -1122,6 +1135,28 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             return S_OK;
         if (fmt.tymed == 1 /* TYMED_HGLOBAL */) return CACHE_S_FORMATETC_NOTSUPPORTED_;
         return DV_E_TYMED_;
+    }
+
+    static bool static_picture_fmt(const GUID &c, WORD *cf, DWORD *tymed)
+    {
+        static const GUID CLSID_Pic_Meta    = { 0x00000315, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        static const GUID CLSID_Pic_Dib     = { 0x00000316, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        static const GUID CLSID_Pic_EnhMeta = { 0x00000319, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        if (c == CLSID_Pic_Meta)    { *cf = 3;  *tymed = 32; return true; }
+        if (c == CLSID_Pic_Dib)     { *cf = 8;  *tymed = 1;  return true; }
+        if (c == CLSID_Pic_EnhMeta) { *cf = 14; *tymed = 64; return true; }
+        return false;
+    }
+    void ensure_static_slot_locked()
+    {
+        WORD scf = 0; DWORD stym = 0;
+        if (!static_picture_fmt(clsid_, &scf, &stym)) return;
+        for (const auto &s : slots_) if (s.fmt.dwAspect == 1 && s.fmt.cfFormat == scf) return;
+        CacheSlot cs{};
+        cs.conn = next_conn_++;
+        cs.fmt = { scf, nullptr, 1 /* DVASPECT_CONTENT */, -1, stym };
+        cs.advf = 0;
+        slots_.push_back(cs);
     }
 
     static bool is_pres_fmt(WORD cf) { return cf == 0 || cf == 2 || cf == 3 || cf == 8 || cf == 14; }
@@ -1587,6 +1622,7 @@ public:
     {
         inner_.o = this;
         sink_.o = this;
+        ensure_static_slot_locked();
     }
     ~DataCache()
     {
@@ -1622,6 +1658,14 @@ public:
         }
         {
             tt::ScopedLock l(lock_);
+            WORD scf = 0; DWORD stym = 0;
+            if (static_picture_fmt(clsid_, &scf, &stym)) {
+                if (reg_fmt.dwAspect == 1 /* DVASPECT_CONTENT */) {
+                    if (reg_fmt.cfFormat != scf && reg_fmt.cfFormat != 0) return DV_E_FORMATETC_;
+                } else if (reg_fmt.dwAspect != 4 /* DVASPECT_ICON */) {
+                    return DV_E_FORMATETC_;
+                }
+            }
             for (auto &s : slots_) {
                 bool cf_match = (s.fmt.cfFormat == reg_fmt.cfFormat) ||
                                 (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(reg_fmt.cfFormat)) ||
@@ -1715,7 +1759,7 @@ public:
         *out = new (std::nothrow) EnumStatData(std::move(v));
         return *out ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI InitCache(IDataObject_ *d) override { return UpdateCache(d, 0, nullptr); }
+    HRESULT WINAPI InitCache(IDataObject_ *d) override { return UpdateCache(d, 0x7FFFFFFEu /* UPDFCACHE_ALLBUTNODATACACHE */, nullptr); }
     HRESULT WINAPI SetData(FORMATETC_ *fmt, STGMEDIUM_ *med, BOOL release) override
     {
         if (!fmt || !med) return E_INVALIDARG;
@@ -1781,23 +1825,74 @@ public:
         notify_view(fmt->dwAspect);
         return S_OK;
     }
-    HRESULT WINAPI UpdateCache(IDataObject_ *d, DWORD, void *) override
+    HRESULT WINAPI UpdateCache(IDataObject_ *d, DWORD grfUpdf, void *) override
     {
         if (!d) return E_INVALIDARG;
-        std::vector<std::pair<DWORD, FORMATETC_>> snap;
+        struct SnapSlot { DWORD conn; FORMATETC_ fmt; DWORD advf; bool has_data; };
+        std::vector<SnapSlot> snap;
         {
             tt::ScopedLock l(lock_);
-            for (const auto &s : slots_) snap.push_back({ s.conn, s.fmt });
+            for (const auto &s : slots_) snap.push_back({ s.conn, s.fmt, s.advf, s.box != nullptr });
         }
         if (snap.empty()) return S_OK;
+        /* UPDFCACHE flags: NODATACACHE=0x1, ONSAVECACHE=0x2, ONSTOPCACHE=0x4, NORMALCACHE=0x8, IFBLANK=0x10, ONLYIFBLANK=0x80000000 */
         bool any = false;
+        bool had_nonblank_kept = false;
         DWORD changed_aspects = 0;
         std::vector<MedBox *> drops;
         for (auto &it : snap) {
+            bool is_nodata = (it.advf & 0x1u /* ADVF_NODATA */) != 0;
+            bool is_ifblank = (grfUpdf & (0x10u | 0x80000000u)) != 0;
+            if (is_nodata) {
+                if (!(grfUpdf & 0x1u /* UPDFCACHE_NODATACACHE */)) continue;
+            } else if (grfUpdf && !(grfUpdf & (0x8u | 0x10u | 0x2u | 0x4u))) {
+                continue;
+            }
+            if (is_ifblank && it.has_data) { had_nonblank_kept = true; continue; }
             STGMEDIUM_ m{};
-            FORMATETC_ f = it.second;
-            if (!f.tymed) f.tymed = 1;
-            if (d->GetData(&f, &m) >= 0) {
+            FORMATETC_ f = it.fmt;
+            WORD got_cf = f.cfFormat;
+            DWORD got_tymed = f.tymed;
+            bool ok = false;
+            if (f.cfFormat == 0) {
+                static const struct { WORD cf; DWORD ty; } probes[] = {
+                    { 3 /* CF_METAFILEPICT */, 32 },
+                    { 14 /* CF_ENHMETAFILE */, 64 },
+                    { 8 /* CF_DIB */, 1 },
+                    { 2 /* CF_BITMAP */, 16 },
+                };
+                for (const auto &pr : probes) {
+                    FORMATETC_ pf = f;
+                    pf.cfFormat = pr.cf;
+                    pf.tymed = pr.ty;
+                    m = {};
+                    if (d->GetData(&pf, &m) == S_OK && m.tymed != 0) {
+                        got_cf = pr.cf;
+                        got_tymed = m.tymed;
+                        if (got_cf == 2 && m.tymed == 16 && m.u.hBitmap) {
+                            HANDLE dib = dib_from_bitmap(m.u.hBitmap);
+                            if (dib) {
+                                release_med_full(m);
+                                m = {};
+                                m.tymed = 1;
+                                m.u.hGlobal = dib;
+                                got_cf = 8;
+                                got_tymed = 1;
+                            }
+                        }
+                        ok = true;
+                        break;
+                    }
+                }
+            } else {
+                if (!f.tymed) f.tymed = 1;
+                if (d->GetData(&f, &m) == S_OK && m.tymed != 0) {
+                    got_cf = f.cfFormat;
+                    got_tymed = m.tymed;
+                    ok = true;
+                }
+            }
+            if (ok) {
                 SIZE_ ext = extent_of_med(m);
                 MedBox *nb = new (std::nothrow) MedBox{ 1, m };
                 if (!nb) {
@@ -1810,7 +1905,11 @@ public:
                 {
                     tt::ScopedLock l(lock_);
                     for (auto &s : slots_) {
-                        if (s.conn == it.first) {
+                        if (s.conn == it.conn) {
+                            if (s.fmt.cfFormat == 0 && got_cf != 0) {
+                                s.fmt.cfFormat = got_cf;
+                                s.fmt.tymed = got_tymed;
+                            }
                             if (s.box) drops.push_back(s.box);
                             s.box = nb;
                             if (ext.cx || ext.cy) s.extent = ext;
@@ -1827,7 +1926,7 @@ public:
         }
         for (auto *dm : drops) dm->release();
         if (changed_aspects) notify_view(changed_aspects);
-        return any ? S_OK : CACHE_E_NOCACHE_UPDATED_;
+        return (any || had_nonblank_kept) ? S_OK : CACHE_E_NOCACHE_UPDATED_;
     }
     HRESULT WINAPI DiscardCache(DWORD) override
     {
@@ -1967,17 +2066,33 @@ public:
     HRESULT WINAPI InitNew(IStorage *stg) override
     {
         if (!stg) return E_INVALIDARG;
+        {
+            tt::ScopedLock l(lock_);
+            if (stg_) return (HRESULT)0x800401F1; /* CO_E_ALREADYINITIALIZED */
+        }
+        STATSTG st{};
+        bool have_clsid = (stg->Stat(&st, STATFLAG_NONAME) >= 0 && !(st.clsid == CLSID_NULL_e));
         UnkBox *nb = new (std::nothrow) UnkBox{ 1, stg };
         if (!nb) return E_OUTOFMEMORY;
         stg->AddRef();
-        UnkBox *old = nullptr;
+        bool already = false;
         {
             tt::ScopedLock l(lock_);
-            old = stg_;
-            stg_ = nb;
-            dirty_ = true;
+            if (stg_) {
+                already = true;
+            } else {
+                stg_ = nb;
+                if (have_clsid) {
+                    clsid_ = st.clsid;
+                    ensure_static_slot_locked();
+                }
+                dirty_ = true;
+            }
         }
-        if (old) old->release();
+        if (already) {
+            nb->release();
+            return (HRESULT)0x800401F1; /* CO_E_ALREADYINITIALIZED */
+        }
         return S_OK;
     }
     HRESULT WINAPI Load(IStorage *stg) override
@@ -2514,16 +2629,32 @@ public:
         return S_OK;
     }
     HRESULT WINAPI SetMoniker(DWORD, IMoniker *) override { return S_OK; }
-    HRESULT WINAPI GetMoniker(DWORD, DWORD, IMoniker **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI InitFromData(IDataObject_ *d, BOOL, DWORD) override { return d ? cache_->InitCache(d) : S_FALSE; }
-    HRESULT WINAPI GetClipboardData(DWORD, IDataObject_ **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetMoniker(DWORD, DWORD, IMoniker **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return E_FAIL; }
+    HRESULT WINAPI InitFromData(IDataObject_ *d, BOOL, DWORD) override
+    {
+        if (!IsRunning()) return OLE_E_NOTRUNNING_;
+        return d ? cache_->InitCache(d) : S_FALSE;
+    }
+    HRESULT WINAPI GetClipboardData(DWORD, IDataObject_ **out) override
+    {
+        if (out) *out = nullptr;
+        if (!IsRunning()) return OLE_E_NOTRUNNING_;
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI DoVerb(LONG, void *, tt::IUnknown *, LONG, HWND, const RECT_ *) override { return S_OK; }
     HRESULT WINAPI EnumVerbs(void **out) override
     {
         return api<HRESULT (WINAPI *)(const GUID *, void **)>("ole32", "OleRegEnumVerbs")(&clsid_, out);
     }
-    HRESULT WINAPI Update() override { return S_OK; }
-    HRESULT WINAPI IsUpToDate() override { return S_OK; }
+    HRESULT WINAPI Update() override
+    {
+        if (!IsRunning()) {
+            HRESULT hr = Run(nullptr);
+            if (hr < 0) return hr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI IsUpToDate() override { return IsRunning() ? S_OK : OLE_E_NOTRUNNING_; }
     HRESULT WINAPI GetUserClassID(GUID *out) override { if (!out) return E_POINTER; *out = clsid_; return S_OK; }
     HRESULT WINAPI GetUserType(DWORD form, WCHAR **out) override
     {
@@ -2532,13 +2663,16 @@ public:
     HRESULT WINAPI SetExtent(DWORD, SIZE_ *sz) override
     {
         if (!sz) return E_INVALIDARG;
+        if (!IsRunning()) return OLE_E_NOTRUNNING_;
         tt::ScopedLock l(lock_);
         extent_ = *sz;
         return S_OK;
     }
-    HRESULT WINAPI GetExtent(DWORD, SIZE_ *sz) override
+    HRESULT WINAPI GetExtent(DWORD aspect, SIZE_ *sz) override
     {
         if (!sz) return E_POINTER;
+        if (cache_->GetExtent(aspect, -1, nullptr, sz) == S_OK) return S_OK;
+        if (!IsRunning()) { sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
         tt::ScopedLock l(lock_);
         *sz = extent_;
         return S_OK;
@@ -2585,7 +2719,7 @@ public:
     {
         return api<HRESULT (WINAPI *)(const GUID *, DWORD, DWORD *)>("ole32", "OleRegGetMiscStatus")(&clsid_, aspect, st);
     }
-    HRESULT WINAPI SetColorScheme(void *) override { return S_OK; }
+    HRESULT WINAPI SetColorScheme(void *) override { return IsRunning() ? S_OK : OLE_E_NOTRUNNING_; }
 
     /* IRunnableObject */
     HRESULT WINAPI GetRunningClass(GUID *out) override { if (!out) return E_POINTER; *out = clsid_; return S_OK; }
@@ -2655,7 +2789,12 @@ public:
     /* IDataObject / IViewObject2 / IOleCache2 (delegate to cache_) */
     HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) override { return cache_->GetData(f, m); }
     HRESULT WINAPI GetDataHere(FORMATETC_ *f, STGMEDIUM_ *m) override { return cache_->GetDataHere(f, m); }
-    HRESULT WINAPI QueryGetData(FORMATETC_ *f) override { return cache_->QueryGetData(f); }
+    HRESULT WINAPI QueryGetData(FORMATETC_ *f) override
+    {
+        HRESULT hr = cache_->QueryGetData(f);
+        if (hr < 0 && !IsRunning()) return OLE_E_NOTRUNNING_;
+        return hr;
+    }
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *i, FORMATETC_ *o) override { return cache_->GetCanonicalFormatEtc(i, o); }
     HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL r) override { return cache_->SetData(f, m, r); }
     HRESULT WINAPI EnumFormatEtc(DWORD d, IEnumFORMATETC_ **o) override { return cache_->EnumFormatEtc(d, o); }
@@ -2710,8 +2849,9 @@ public:
     HRESULT WINAPI GetAdvise(DWORD *a, DWORD *f, tt::IUnknown **s) override { return cache_->GetAdvise(a, f, s); }
     HRESULT WINAPI GetExtent(DWORD a, LONG l, void *td, SIZE_ *sz) override
     {
-        (void)a; (void)l; (void)td;
         if (!sz) return E_POINTER;
+        if (cache_->GetExtent(a, l, td, sz) == S_OK) return S_OK;
+        if (!IsRunning()) { sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
         tt::ScopedLock lk(lock_);
         *sz = extent_;
         return S_OK;
@@ -2891,7 +3031,7 @@ static WINAPI HRESULT tt_CoCreateInstanceFromApp(const GUID *clsid, tt::IUnknown
         return (HRESULT)0x800401F0;
     }
     return api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, MULTI_QI_ *)>("ole32", "CoCreateInstanceEx")(
-        clsid, outer, ctx, nullptr, count, results);
+        clsid, outer, ctx | 0x400000u /* CLSCTX_APPCONTAINER */, nullptr, count, results);
 }
 
 static WINAPI HRESULT tt_CoEnableCallCancellation(void *reserved)
@@ -2961,7 +3101,9 @@ static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, t
                                                WCHAR *name, DWORD count, MULTI_QI_ *results)
 {
     if (!name || !count || !results) return E_INVALIDARG;
+    for (DWORD i = 0; i < count; i++) if (results[i].pItf) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    for (DWORD i = 0; i < count; i++) { results[i].pItf = nullptr; results[i].hr = E_NOINTERFACE; }
     GUID c = {};
     if (clsid && !(*clsid == CLSID_NULL_e)) c = *clsid;
     else {
@@ -2972,12 +3114,24 @@ static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, t
     HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
         &c, outer, ctx, &IID_IUnknown_e, (void **)&obj);
     (void)server_info;
-    if (hr < 0) return hr;
+    if (hr < 0) {
+        for (DWORD i = 0; i < count; i++) results[i].hr = hr;
+        return hr;
+    }
     IPersistFile_ *pf = nullptr;
-    if (obj->QueryInterface(IID_IPersistFile_e, (void **)&pf) >= 0 && pf) {
-        hr = pf->Load(name, mode);
-        pf->Release();
-        if (hr < 0) { obj->Release(); return hr; }
+    hr = obj->QueryInterface(IID_IPersistFile_e, (void **)&pf);
+    if (hr < 0 || !pf) {
+        obj->Release();
+        if (hr >= 0) hr = E_NOINTERFACE;
+        for (DWORD i = 0; i < count; i++) results[i].hr = hr;
+        return hr;
+    }
+    hr = pf->Load(name, mode);
+    pf->Release();
+    if (hr < 0) {
+        obj->Release();
+        for (DWORD i = 0; i < count; i++) results[i].hr = hr;
+        return hr;
     }
     DWORD ok = 0;
     for (DWORD i = 0; i < count; i++) {
@@ -3490,13 +3644,16 @@ static WINAPI HRESULT tt_OleCreateDefaultHandler(const GUID *clsid, tt::IUnknown
 
 static WINAPI HRESULT tt_OleCreateEmbeddingHelper(const GUID *clsid, tt::IUnknown *outer, DWORD flags, IClassFactory *cf, const GUID *iid, void **out)
 {
-    (void)flags;
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
     if (outer && !(*iid == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
     DefaultHandler *h = DefaultHandler::create(*clsid, cf);
     if (!h) return E_OUTOFMEMORY;
+    if (cf && !(flags & 0x00010000u /* EMBDHLP_DELAYCREATE */)) {
+        HRESULT rhr = h->Run(nullptr);
+        if (rhr < 0) { h->Release(); return rhr; }
+    }
     HRESULT hr = h->QueryInterface(*iid, out);
     h->Release();
     return hr;
@@ -3571,7 +3728,51 @@ static WINAPI HRESULT tt_OleCreateLinkToFile(const WCHAR *file, const GUID *iid,
 }
 static WINAPI HRESULT tt_OleCreateStaticFromData(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
-    return tt_OleCreateFromData(src, iid, render, fmt, site, stg, out);
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!src || !iid || !stg) return E_INVALIDARG;
+    if (render == 2 /* OLERENDER_FORMAT */ && !fmt) return E_INVALIDARG;
+    FORMATETC_ chosen{};
+    GUID clsid = CLSID_NULL_e;
+    if (render == 2 && fmt) {
+        if (fmt->cfFormat == 3 /* CF_METAFILEPICT */) clsid = CLSID_Picture_Metafile_;
+        else if (fmt->cfFormat == 14 /* CF_ENHMETAFILE */) clsid = CLSID_Picture_EnhMetafile_;
+        else if (fmt->cfFormat == 8 /* CF_DIB */ || fmt->cfFormat == 2 /* CF_BITMAP */) clsid = CLSID_Picture_Dib_;
+        else return DV_E_CLIPFORMAT_;
+        chosen = *fmt;
+    } else {
+        static const struct { WORD cf; DWORD ty; const GUID *cid; } probes[] = {
+            { 3, 32, &CLSID_Picture_Metafile_ },
+            { 14, 64, &CLSID_Picture_EnhMetafile_ },
+            { 8, 1, &CLSID_Picture_Dib_ },
+            { 2, 16, &CLSID_Picture_Dib_ },
+        };
+        for (const auto &pr : probes) {
+            FORMATETC_ pf = { pr.cf, nullptr, 1, -1, pr.ty };
+            if (src->QueryGetData(&pf) == S_OK) { chosen = pf; clsid = *pr.cid; break; }
+        }
+        if (clsid == CLSID_NULL_e) return DV_E_CLIPFORMAT_;
+    }
+    api<HRESULT (WINAPI *)(IStorage *, const GUID *)>("ole32", "WriteClassStg")(stg, &clsid);
+    DefaultHandler *h = DefaultHandler::create(clsid, nullptr);
+    if (!h) return E_OUTOFMEMORY;
+    HRESULT hr = h->InitNew(stg);
+    if (hr >= 0 && site) h->SetClientSite(site);
+    if (hr >= 0) {
+        STGMEDIUM_ m{};
+        hr = src->GetData(&chosen, &m);
+        if (hr >= 0) {
+            hr = h->SetData(&chosen, &m, TRUE);
+            if (hr < 0) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
+        }
+        if (hr >= 0) {
+            h->Save(stg, TRUE);
+            h->SaveCompleted(nullptr);
+            hr = h->QueryInterface(*iid, out);
+        }
+    }
+    h->Release();
+    return hr;
 }
 
 static WINAPI HRESULT tt_OleDoAutoConvert(IStorage *stg, GUID *clsid_new)
@@ -4090,7 +4291,7 @@ static ULONG hmetafile_size_e(ULONG *flags, ULONG start, HANDLE *h, DWORD *err)
     sz = add_len_checked(sz, 8ull, err);
     if (!*err && h && *h) {
         UINT n = api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetMetaFileBitsEx")(*h, 0, nullptr);
-        sz = add_len_checked(sz, 4ull + (uint64_t)n, err);
+        sz = add_len_checked(sz, 8ull + (uint64_t)n, err);
     }
     return sz;
 }
@@ -4113,9 +4314,12 @@ static WINAPI unsigned char *tt_HMETAFILE_UserMarshal(ULONG *flags, unsigned cha
         return buf;
     }
     um_put<DWORD>(buf, WDT_REMOTE_CALL_);
-    um_put<DWORD>(buf, hv ? 0x52656631u : 0u);
+    DWORD ref = (DWORD)(ULONG_PTR)hv;
+    if (hv && !ref) ref = 0x52656631u;
+    um_put<DWORD>(buf, ref);
     if (!hv) return buf;
     UINT n = api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetMetaFileBitsEx")(hv, 0, nullptr);
+    um_put<DWORD>(buf, n);
     um_put<DWORD>(buf, n);
     if (n) api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetMetaFileBitsEx")(hv, n, buf);
     return buf + n;
@@ -4140,9 +4344,9 @@ static void hmetafile_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     DWORD val = 0;
     if (!w.get(val)) return;
     if (!val) { if (h) *h = nullptr; return; }
-    DWORD n = 0;
-    if (!w.get(n)) return;
-    if (n > (64u << 20) || !w.need(n)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
+    DWORD n_conf = 0, n = 0;
+    if (!w.get(n_conf) || !w.get(n)) return;
+    if (n_conf != n || n > (64u << 20) || !w.need(n)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
     HANDLE hm = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetMetaFileBitsEx")(n, w.p);
     w.p += n;
     if (h) *h = hm;
@@ -4175,7 +4379,7 @@ static ULONG hmetafilepict_size_e(ULONG *flags, ULONG start, HANDLE *h, DWORD *e
         api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(*h) >= sizeof(METAFILEPICT_)) {
         METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(*h);
         if (mp) {
-            sz = add_len_checked(sz, 12ull, err); /* mm, xExt, yExt */
+            sz = add_len_checked(sz, 16ull, err); /* mm, xExt, yExt, "User" ptr prefix */
             HANDLE hm = mp->hMF;
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(*h);
             sz = hmetafile_size_e(flags, sz, &hm, err);
@@ -4205,11 +4409,14 @@ static WINAPI unsigned char *tt_HMETAFILEPICT_UserMarshal(ULONG *flags, unsigned
     METAFILEPICT_ *mp = (hv && api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(hv) >= sizeof(METAFILEPICT_))
         ? (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hv) : nullptr;
     um_put<DWORD>(buf, WDT_REMOTE_CALL_);
-    um_put<DWORD>(buf, mp ? 0x52656632u : 0u);
+    DWORD ref = mp ? (DWORD)(ULONG_PTR)hv : 0u;
+    if (mp && !ref) ref = 0x52656631u;
+    um_put<DWORD>(buf, ref);
     if (!mp) return buf;
     um_put<LONG>(buf, mp->mm);
     um_put<LONG>(buf, mp->xExt);
     um_put<LONG>(buf, mp->yExt);
+    um_put<DWORD>(buf, 0x72657355u /* "User" USER_MARSHAL_PTR_PREFIX */);
     HANDLE hm = mp->hMF;
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hv);
     return tt_HMETAFILE_UserMarshal(flags, buf, &hm);
@@ -4234,9 +4441,10 @@ static void hmetafilepict_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     if (!w.get(val)) return;
     if (!val) { if (h) *h = nullptr; return; }
     LONG mm = 0, xe = 0, ye = 0;
-    if (!w.get(mm) || !w.get(xe) || !w.get(ye)) return;
+    DWORD hmf_ptr = 0;
+    if (!w.get(mm) || !w.get(xe) || !w.get(ye) || !w.get(hmf_ptr)) return;
     HANDLE hm = nullptr;
-    hmetafile_unmarshal_w(flags, w, &hm);
+    if (hmf_ptr) hmetafile_unmarshal_w(flags, w, &hm);
     if (w.err) {
         if (hm) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hm);
         return;
@@ -4295,7 +4503,7 @@ static ULONG henhmetafile_size_e(ULONG *flags, ULONG start, HANDLE *h, DWORD *er
     sz = add_len_checked(sz, 8ull, err);
     if (!*err && h && *h) {
         UINT n = api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetEnhMetaFileBits")(*h, 0, nullptr);
-        sz = add_len_checked(sz, 4ull + (uint64_t)n, err);
+        sz = add_len_checked(sz, 8ull + (uint64_t)n, err);
     }
     return sz;
 }
@@ -4320,9 +4528,12 @@ static WINAPI unsigned char *tt_HENHMETAFILE_UserMarshal(ULONG *flags, unsigned 
         return buf;
     }
     um_put<DWORD>(buf, WDT_REMOTE_CALL_);
-    um_put<DWORD>(buf, hv ? 0x52656633u : 0u);
+    DWORD ref = (DWORD)(ULONG_PTR)hv;
+    if (hv && !ref) ref = 0x52656631u;
+    um_put<DWORD>(buf, ref);
     if (!hv) return buf;
     UINT n = api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetEnhMetaFileBits")(hv, 0, nullptr);
+    um_put<DWORD>(buf, n);
     um_put<DWORD>(buf, n);
     if (n) api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetEnhMetaFileBits")(hv, n, buf);
     return buf + n;
@@ -4347,9 +4558,9 @@ static void henhmetafile_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     DWORD val = 0;
     if (!w.get(val)) return;
     if (!val) { if (h) *h = nullptr; return; }
-    DWORD n = 0;
-    if (!w.get(n)) return;
-    if (n > (64u << 20) || !w.need(n)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
+    DWORD n_conf = 0, n = 0;
+    if (!w.get(n_conf) || !w.get(n)) return;
+    if (n_conf != n || n > (64u << 20) || !w.need(n)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
     HANDLE hm = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetEnhMetaFileBits")(n, w.p);
     w.p += n;
     if (h) *h = hm;
@@ -4371,11 +4582,35 @@ static WINAPI void tt_HENHMETAFILE_UserFree(ULONG *flags, HANDLE *h)
 }
 
 /* ---- SNB (null-terminated array of LPOLESTR) ---- */
+static void *um_alloc(const ULONG *flags, size_t n)
+{
+    if (flags && tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) {
+        USER_MARSHAL_CB_ cb;
+        memcpy(&cb, flags, sizeof cb);
+        if (cb.Signature == 0x55535243u && cb.pStubMsg && tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_)) && cb.pStubMsg->pfnAllocate)
+            return cb.pStubMsg->pfnAllocate(n);
+    }
+    return co_alloc(n);
+}
+static void um_free(const ULONG *flags, void *p)
+{
+    if (!p) return;
+    if (flags && tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) {
+        USER_MARSHAL_CB_ cb;
+        memcpy(&cb, flags, sizeof cb);
+        if (cb.Signature == 0x55535243u && cb.pStubMsg && tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_)) && cb.pStubMsg->pfnFree) {
+            cb.pStubMsg->pfnFree(p);
+            return;
+        }
+    }
+    co_free(p);
+}
 static WINAPI ULONG tt_SNB_UserSize(ULONG *flags, ULONG start, WCHAR ***psnb)
 {
     (void)flags;
     DWORD err = 0;
-    ULONG sz = add_len_checked(align_len_checked(start, 3, &err), 4ull, &err); /* ref id */
+    /* RemSNB wire header: ulCntStr(4) + ulCntChar(4) + conformant count(4) = 12 bytes even for NULL */
+    ULONG sz = add_len_checked(align_len_checked(start, 3, &err), 12ull, &err);
     if (!err && psnb && *psnb) {
         uint64_t total_chars = 0, cnt = 0;
         for (WCHAR **p = *psnb; *p; p++) {
@@ -4383,8 +4618,7 @@ static WINAPI ULONG tt_SNB_UserSize(ULONG *flags, ULONG start, WCHAR ***psnb)
             cnt++;
             if (cnt > 65535 || total_chars > (4u << 20)) { err = ndr::RPC_S_INVALID_BOUND; break; }
         }
-        /* RemSNB: ulCntChar(4) + ulCntStr(4) + conformant count(4) + WCHAR[total_chars] */
-        sz = add_len_checked(sz, 12ull + total_chars * 2ull, &err);
+        sz = add_len_checked(sz, total_chars * 2ull, &err);
     }
     if (err) raise_rpc(err);
     return sz;
@@ -4396,6 +4630,8 @@ static WINAPI unsigned char *tt_SNB_UserMarshal(ULONG *flags, unsigned char *buf
     buf = um_align(buf, 3);
     if (!psnb || !*psnb) {
         um_put<DWORD>(buf, 0);
+        um_put<DWORD>(buf, 0);
+        um_put<DWORD>(buf, 0);
         return buf;
     }
     uint64_t total_chars = 0, cnt = 0;
@@ -4404,7 +4640,7 @@ static WINAPI unsigned char *tt_SNB_UserMarshal(ULONG *flags, unsigned char *buf
         cnt++;
         if (cnt > 65535 || total_chars > (4u << 20)) { raise_rpc(ndr::RPC_S_INVALID_BOUND); return buf; }
     }
-    um_put<DWORD>(buf, 0x534E4231u);
+    /* Windows RemSNB: ulCntStr = total WCHARs, ulCntChar = string count, then conformant WCHAR count */
     um_put<DWORD>(buf, (DWORD)total_chars);
     um_put<DWORD>(buf, (DWORD)cnt);
     um_put<DWORD>(buf, (DWORD)total_chars);
@@ -4415,19 +4651,17 @@ static WINAPI unsigned char *tt_SNB_UserMarshal(ULONG *flags, unsigned char *buf
     }
     return buf;
 }
-static void snb_unmarshal_w(Wire &w, WCHAR ***psnb)
+static void snb_unmarshal_w(const ULONG *flags, Wire &w, WCHAR ***psnb)
 {
     if (!w.align(3)) return;
-    DWORD ref = 0;
-    if (!w.get(ref)) return;
-    if (!ref) {
-        if (psnb) *psnb = nullptr;
-        return;
-    }
     DWORD cnt_char = 0, cnt_str = 0, wire_char = 0;
     if (!w.get(cnt_char) || !w.get(cnt_str) || !w.get(wire_char)) return;
     if (wire_char != cnt_char || cnt_str > 65535 || cnt_char > (4u << 20)) {
         w.fail(ndr::RPC_X_BAD_STUB_DATA);
+        return;
+    }
+    if (cnt_char == 0 && cnt_str == 0) {
+        if (psnb) *psnb = nullptr;
         return;
     }
     size_t str_bytes = (size_t)cnt_char * sizeof(WCHAR);
@@ -4438,7 +4672,7 @@ static void snb_unmarshal_w(Wire &w, WCHAR ***psnb)
         return;
     }
     size_t ptrs_bytes = ((size_t)cnt_str + 1) * sizeof(WCHAR *);
-    WCHAR **arr = (WCHAR **)co_alloc(ptrs_bytes + str_bytes);
+    WCHAR **arr = (WCHAR **)um_alloc(flags, ptrs_bytes + str_bytes);
     if (!arr) { w.fail(ndr::RPC_S_OUT_OF_MEMORY); return; }
     WCHAR *dst = (WCHAR *)((char *)arr + ptrs_bytes);
     if (str_bytes) memcpy(dst, w.p, str_bytes);
@@ -4452,19 +4686,18 @@ static void snb_unmarshal_w(Wire &w, WCHAR ***psnb)
     }
     arr[i] = nullptr;
     if (psnb) *psnb = arr;
-    else co_free(arr);
+    else um_free(flags, arr);
 }
 static WINAPI unsigned char *tt_SNB_UserUnmarshal(ULONG *flags, unsigned char *buf, WCHAR ***psnb)
 {
     Wire w = make_wire(flags, buf);
-    snb_unmarshal_w(w, psnb);
+    snb_unmarshal_w(flags, w, psnb);
     if (w.err) raise_rpc(w.err);
     return w.p;
 }
 static WINAPI void tt_SNB_UserFree(ULONG *flags, WCHAR ***psnb)
 {
-    (void)flags;
-    if (psnb && *psnb) { co_free(*psnb); *psnb = nullptr; }
+    if (psnb && *psnb) { um_free(flags, *psnb); *psnb = nullptr; }
 }
 
 /* ---- STGMEDIUM ---- */
@@ -4608,21 +4841,39 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
         break;
     default: break;
     }
+    auto release_um_payload = [&](STGMEDIUM_ &med) {
+        if (!med.tymed) return;
+        if (med.tymed == 4 /* TYMED_ISTREAM */) {
+            if (med.u.pstm) { med.u.pstm->Release(); med.u.pstm = nullptr; }
+        } else if (med.tymed == 8 /* TYMED_ISTORAGE */) {
+            if (med.u.pstg) { med.u.pstg->Release(); med.u.pstg = nullptr; }
+        } else if (med.tymed == 2 /* TYMED_FILE */) {
+            if (!med.pUnkForRelease && med.u.lpszFileName) { co_free(med.u.lpszFileName); med.u.lpszFileName = nullptr; }
+        } else if ((med.tymed == 1 || med.tymed == 16 || med.tymed == 32 || med.tymed == 64) &&
+                   um_ctx(flags) != MSHCTX_INPROC_ && !med.pUnkForRelease) {
+            STGMEDIUM_ u = med;
+            u.pUnkForRelease = nullptr;
+            release_med_full(u);
+        }
+        med.tymed = 0;
+        med.u.hGlobal = nullptr;
+    };
     if (w.err) {
-        if (um_ctx(flags) != MSHCTX_INPROC_) release_med_full(tmp);
+        release_um_payload(tmp);
         raise_rpc(w.err);
         return w.p;
     }
     if (has_unk)
         w.p = api<wdtp_unmarshal_t>("ole32", "WdtpInterfacePointer_UserUnmarshal")(flags, w.p, &tmp.pUnkForRelease, IID_IUnknown_e);
     if (m) {
-        /* The caller's pUnkForRelease is replaced by an unmarshalled one, and stays when the wire has none. */
-        if (m->tymed && um_ctx(flags) != MSHCTX_INPROC_) release_med_full(*m);
-        else if (!has_unk) tmp.pUnkForRelease = m->pUnkForRelease;
+        /* Release old payload independently of pUnkForRelease (RPC unmarshals payload and pUnkForRelease separately). */
+        release_um_payload(*m);
+        if (!has_unk) tmp.pUnkForRelease = m->pUnkForRelease;
         else if (m->pUnkForRelease) m->pUnkForRelease->Release();
         *m = tmp;
-    } else if (tmp.tymed && um_ctx(flags) != MSHCTX_INPROC_) {
-        release_med_full(tmp);
+    } else {
+        release_um_payload(tmp);
+        if (tmp.pUnkForRelease) tmp.pUnkForRelease->Release();
     }
     return w.p;
 }
@@ -4636,6 +4887,11 @@ static WINAPI void tt_STGMEDIUM_UserFree(ULONG *flags, STGMEDIUM_ *m)
     if (um_ctx(flags) == MSHCTX_INPROC_ && !m->pUnkForRelease && (m->tymed == 1 || m->tymed == 16 || m->tymed == 32 || m->tymed == 64)) {
         memset(m, 0, sizeof *m);
         return;
+    }
+    /* RPC user-free releases independently unmarshaled IStream/IStorage payloads even when pUnkForRelease is set. */
+    if (m->pUnkForRelease && (m->tymed == 4 || m->tymed == 8)) {
+        if (m->tymed == 4 && m->u.pstm) { m->u.pstm->Release(); m->u.pstm = nullptr; }
+        if (m->tymed == 8 && m->u.pstg) { m->u.pstg->Release(); m->u.pstg = nullptr; }
     }
     release_med_full(*m);
 }

@@ -249,6 +249,74 @@ public:
     HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) override { return target_->GetNameSpaceParent(ppunk); }
 };
 
+struct IPSFactoryBuffer_m : tt::IUnknown {
+    virtual HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) = 0;
+    virtual HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) = 0;
+};
+struct FORMATETC_m { WORD cfFormat; void *ptd; DWORD dwAspect; LONG lindex; DWORD tymed; };
+struct STGMEDIUM_m { DWORD tymed; union { HANDLE h; tt::IUnknown *u; }; tt::IUnknown *pUnkForRelease; };
+struct IDataObject_m : tt::IUnknown {
+    virtual HRESULT WINAPI GetData(FORMATETC_m *f, STGMEDIUM_m *m) = 0;
+    virtual HRESULT WINAPI GetDataHere(FORMATETC_m *f, STGMEDIUM_m *m) = 0;
+    virtual HRESULT WINAPI QueryGetData(FORMATETC_m *f) = 0;
+    virtual HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_m *in, FORMATETC_m *out) = 0;
+    virtual HRESULT WINAPI SetData(FORMATETC_m *f, STGMEDIUM_m *m, BOOL rel) = 0;
+    virtual HRESULT WINAPI EnumFormatEtc(DWORD dir, void **out) = 0;
+    virtual HRESULT WINAPI DAdvise(FORMATETC_m *f, DWORD advf, void *sink, DWORD *conn) = 0;
+    virtual HRESULT WINAPI DUnadvise(DWORD conn) = 0;
+    virtual HRESULT WINAPI EnumDAdvise(void **out) = 0;
+};
+TT_GUID(IID_IDataObject_m, 0x0000010E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+class DataObjectProxy final : public IDataObject_m {
+    LONG refs_ = 1;
+    IDataObject_m *target_;
+public:
+    explicit DataObjectProxy(IDataObject_m *owned) : target_(owned) {}
+    ~DataObjectProxy() { if (target_) target_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        if (*p == IID_IUnknown || *p == IID_IDataObject_m) {
+            AddRef();
+            *out = static_cast<IDataObject_m *>(this);
+            return S_OK;
+        }
+        return target_->QueryInterface(*p, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetData(FORMATETC_m *f, STGMEDIUM_m *m) override { return target_->GetData(f, m); }
+    HRESULT WINAPI GetDataHere(FORMATETC_m *f, STGMEDIUM_m *m) override
+    {
+        if (!f || !m) return E_INVALIDARG;
+        DWORD ty = m->tymed;
+        if (!(ty & (1u | 2u | 4u | 8u)) || (ty & (ty - 1u)) != 0 || !(f->tymed & ty))
+            return (HRESULT)0x80040069; /* DV_E_TYMED */
+        STGMEDIUM_m local = *m;
+        local.pUnkForRelease = nullptr;
+        if ((ty == 4u || ty == 8u) && local.u) local.u->AddRef();
+        HRESULT hr = target_->GetDataHere(f, &local);
+        if ((ty == 4u || ty == 8u) && local.u) local.u->Release();
+        return hr;
+    }
+    HRESULT WINAPI QueryGetData(FORMATETC_m *f) override { return target_->QueryGetData(f); }
+    HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_m *in, FORMATETC_m *out) override { return target_->GetCanonicalFormatEtc(in, out); }
+    HRESULT WINAPI SetData(FORMATETC_m *f, STGMEDIUM_m *m, BOOL rel) override { return target_->SetData(f, m, rel); }
+    HRESULT WINAPI EnumFormatEtc(DWORD dir, void **out) override { return target_->EnumFormatEtc(dir, out); }
+    HRESULT WINAPI DAdvise(FORMATETC_m *f, DWORD advf, void *sink, DWORD *conn) override { return target_->DAdvise(f, advf, sink, conn); }
+    HRESULT WINAPI DUnadvise(DWORD conn) override { return target_->DUnadvise(conn); }
+    HRESULT WINAPI EnumDAdvise(void **out) override { return target_->EnumDAdvise(out); }
+};
+
 }   // namespace tt_marshal_ps
 
 namespace {
@@ -279,10 +347,9 @@ HRESULT write_all(IStream_ *st, const void *p, ULONG n)
     if (hr < 0) return hr;
     return put == n ? S_OK : (HRESULT)0x8003001D /* STG_E_WRITEFAULT */;
 }
-uint64_t tell(IStream_ *st) { uint64_t pos = 0; st->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); return pos; }
 
 /* ---- the standard marshaller: interfaces in a process table ---- */
-struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; GUID iid; DWORD flags; long apt = -1; int in_use = 0; bool removed = false; };
+struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; GUID iid; DWORD flags; long apt = -1; int in_use = 0; bool removed = false; void *orig_vtbl = nullptr; };
 struct Pinner { uint64_t cookie; pthread_t tid; };
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
@@ -321,51 +388,92 @@ struct IExternalConnection_m : tt::IUnknown {
 };
 static const GUID IID_IExternalConnection_m = { 0x00000019, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 namespace {
-struct ExtConnSlot { tt::IUnknown *id; GUID iid; int refs; };
+struct ExtConnSlot { tt::IUnknown *id; GUID iid; int refs; bool has_ec; long apt; };
 pthread_mutex_t extconn_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ExtConnSlot> extconns;
+struct EcRelArg { tt::IUnknown *identity; BOOL last_closes; };
+void extconn_release_thunk(void *arg)
+{
+    EcRelArg *a = static_cast<EcRelArg *>(arg);
+    IExternalConnection_m *ec = nullptr;
+    if (a->identity->QueryInterface(IID_IExternalConnection_m, (void **)&ec) >= 0 && ec) {
+        ec->ReleaseConnection(1 /* EXTCONN_STRONG */, 0, a->last_closes);
+        ec->Release();
+    }
+}
 }
 extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid)
 {
     if (!identity) return;
+    long apt = tt_com_apartment();
     bool notify = false;
     {
         tt::ScopedLock l(extconn_lock);
         for (auto &s : extconns) if (s.id == identity && s.iid == iid) { s.refs++; return; }
-        extconns.push_back({ identity, iid, 1 });
+        extconns.push_back({ identity, iid, 1, false, apt });
         notify = true;
     }
     if (notify) {
         IExternalConnection_m *ec = nullptr;
         if (identity->QueryInterface(IID_IExternalConnection_m, (void **)&ec) >= 0 && ec) {
+            {
+                tt::ScopedLock l(extconn_lock);
+                for (auto &s : extconns) if (s.id == identity && s.iid == iid) { s.has_ec = true; break; }
+            }
             ec->AddConnection(1 /* EXTCONN_STRONG */, 0);
             ec->Release();
         }
     }
 }
-extern "C" void tt_extconn_release(tt::IUnknown *identity, const GUID &iid)
+static void disconnect_weak_if_unreferenced(tt::IUnknown *identity)
+{
+    if (!identity) return;
+    {
+        tt::ScopedLock l(extconn_lock);
+        for (const auto &s : extconns) if (s.id == identity) return;
+    }
+    tt::ScopedLock l(table_lock);
+    for (size_t i = 0; i < table.size();) {
+        if ((table[i].flags & MSHLFLAGS_TABLEWEAK) && table[i].identity == identity) {
+            table[i].removed = true;
+            if (table[i].in_use == 0) {
+                table.erase(table.begin() + (long)i);
+                continue;
+            }
+        }
+        i++;
+    }
+}
+static void extconn_release_ex(tt::IUnknown *identity, const GUID &iid, bool last_closes)
 {
     if (!identity) return;
     bool notify = false;
+    bool any_left = false;
     {
         tt::ScopedLock l(extconn_lock);
         for (size_t i = 0; i < extconns.size(); i++) {
             if (extconns[i].id == identity && extconns[i].iid == iid) {
                 if (--extconns[i].refs > 0) return;
+                notify = extconns[i].has_ec;
                 extconns.erase(extconns.begin() + (long)i);
-                notify = true;
                 break;
             }
         }
+        for (const auto &s : extconns) if (s.id == identity) { any_left = true; break; }
     }
+    if (!any_left) disconnect_weak_if_unreferenced(identity);
     if (notify) {
-        IExternalConnection_m *ec = nullptr;
-        if (identity->QueryInterface(IID_IExternalConnection_m, (void **)&ec) >= 0 && ec) {
-            ec->ReleaseConnection(1 /* EXTCONN_STRONG */, 0, TRUE);
-            ec->Release();
-        }
+        EcRelArg arg = { identity, last_closes ? TRUE : FALSE };
+        DWORD code = 0;
+        tt_seh_guard(extconn_release_thunk, &arg, av_filter, nullptr, &code);
     }
 }
+extern "C" void tt_extconn_release(tt::IUnknown *identity, const GUID &iid)
+{
+    extconn_release_ex(identity, iid, true);
+}
+bool tt_marshal_lookup_registered_ps(const GUID &iid, GUID *clsid);
+void tt_marshal_clear_registered_ps(long apt);
 extern HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid);
 namespace {
@@ -419,14 +527,40 @@ public:
         HRESULT hr = src->QueryInterface(iid, (void **)&itf);
         if (hr < 0) return hr;
         tt::IUnknown *id = identity_of(itf);                /* outside table_lock: calls QueryInterface + Release */
+        /* If the caller registered a custom PSClsid via CoRegisterPSClsid, ask its IPSFactoryBuffer::CreateStub once per (id, iid). */
+        {
+            GUID ps_clsid{};
+            if (::tt_marshal_lookup_registered_ps(iid, &ps_clsid)) {
+                bool have_entry = false;
+                {
+                    tt::ScopedLock l(table_lock);
+                    for (const auto &e : table) if (!e.removed && e.identity == id && e.iid == iid) { have_entry = true; break; }
+                }
+                if (!have_entry) {
+                    typedef HRESULT (WINAPI *cgco_t)(const GUID *, DWORD, void *, const GUID *, void **);
+                    static const GUID IID_IPSFactoryBuffer_loc = { 0xD5F569D0, 0x593B, 0x101A, { 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A } };
+                    cgco_t cgco = (cgco_t)tt_builtin_lookup("ole32", "CoGetClassObject");
+                    tt_marshal_ps::IPSFactoryBuffer_m *ps = nullptr;
+                    if (cgco && cgco(&ps_clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, &IID_IPSFactoryBuffer_loc, (void **)&ps) >= 0 && ps) {
+                        tt::IUnknown *stub = nullptr;
+                        HRESULT shr = ps->CreateStub(iid, id ? id : itf, (void **)&stub);
+                        ps->Release();
+                        if (stub) stub->Release();
+                        if (shr < 0) { itf->Release(); return shr; }
+                    }
+                }
+            }
+        }
         bool strong = !(flags & MSHLFLAGS_TABLEWEAK);
         if (strong) tt_extconn_acquire(id, iid);
+        void *orig_vtbl = tt_mem_readable(itf, sizeof(void *)) ? *(void *const *)itf : nullptr;
         StdData d = { STD_MAGIC, (DWORD)getpid(), 0 };
         {
             tt::ScopedLock l(table_lock);
-            d.cookie = next_cookie++;
+            uint64_t raw_cookie = next_cookie++;
+            d.cookie = strong ? raw_cookie : (raw_cookie | (1ULL << 63));
             /* a weak table entry does not keep the object alive */
-            table.push_back({ d.cookie, itf, id, iid, flags, apt, 0, false });
+            table.push_back({ d.cookie, itf, id, iid, flags, apt, 0, false, orig_vtbl });
         }
         if (!strong) itf->Release();
         hr = write_all(st, &d, sizeof d);
@@ -497,7 +631,7 @@ public:
                 break;
             }
         }
-        if (!itf) return CO_E_OBJNOTCONNECTED;
+        if (!itf) return (d.cookie & (1ULL << 63)) ? (HRESULT)0x800401FB /* CO_E_OBJNOTREG */ : CO_E_OBJNOTCONNECTED;
         if (pinned) {
             itf->AddRef();                                  /* outside table_lock while entry is pinned against Release/disconnect */
             tt::IUnknown *drop = nullptr;
@@ -528,7 +662,8 @@ public:
             }
         }
         hr = wrap_cross_apt_proxy(itf, src_apt, local_iid, out);
-        if (release_ec) tt_extconn_release(entry_id, entry_iid);
+        bool same_apt = (src_apt == tt_com_apartment());
+        if (release_ec) extconn_release_ex(entry_id, entry_iid, !same_apt);
         itf->Release();
         return hr;
     }
@@ -755,19 +890,24 @@ struct InprocProxyManager {
 
     tt::IUnknown *const target;  /* immutable, owns 1 ref */
     IClassFactory_m *cf_target;  /* owns 1 ref when non-null; write-once via lock + atomic release */
+    tt::IUnknown *ec_id = nullptr;
+    GUID ec_iid{};
     long src_apt;
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     DWORD authn_svc = 10 /* RPC_C_AUTHN_WINNT */, authz_svc = 0, authn_level = 2 /* CONNECT */, imp_level = 3 /* IMPERSONATE */, caps = 0;
     std::u16string princ;
 
-    InprocProxyManager(tt::IUnknown *owned_target, IClassFactory_m *owned_cf, long apt)
-        : target(owned_target), cf_target(owned_cf), src_apt(apt)
+    InprocProxyManager(tt::IUnknown *owned_target, IClassFactory_m *owned_cf, long apt, tt::IUnknown *ec_identity = nullptr, const GUID *ec_iface = nullptr)
+        : target(owned_target), cf_target(owned_cf), ec_id(ec_identity), src_apt(apt)
     {
         unk.m = this; cf.m = this; marshal.m = this; clisec.m = this; mqi.m = this;
+        if (ec_id && ec_iface) { ec_iid = *ec_iface; tt_extconn_acquire(ec_id, ec_iid); }
+        else ec_id = nullptr;
     }
     ~InprocProxyManager()
     {
+        if (ec_id) tt_extconn_release(ec_id, ec_iid);
         if (cf_target) cf_target->Release();
         if (target) target->Release();
         pthread_mutex_destroy(&lock);
@@ -846,7 +986,8 @@ HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, v
                 got->AddRef();
                 cf_ref = static_cast<IClassFactory_m *>(got);
             }
-            auto *pm = new (std::nothrow) InprocProxyManager(got, cf_ref, src_apt);
+            tt::IUnknown *ec_id = identity_of(got);
+            auto *pm = new (std::nothrow) InprocProxyManager(got, cf_ref, src_apt, ec_id, &iid);
             if (!pm) {
                 if (cf_ref) cf_ref->Release();
                 got->Release();
@@ -855,6 +996,15 @@ HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, v
             hr = pm->qi(iid, out);
             pm->release();
             return hr;
+        }
+        if (iid == tt_marshal_ps::IID_IDataObject_m) {
+            tt_marshal_ps::IDataObject_m *got = nullptr;
+            HRESULT hr = itf->QueryInterface(iid, (void **)&got);
+            if (hr < 0 || !got) return hr < 0 ? hr : E_NOINTERFACE;
+            auto *px = new (std::nothrow) tt_marshal_ps::DataObjectProxy(got);
+            if (!px) { got->Release(); return E_OUTOFMEMORY; }
+            *out = static_cast<tt_marshal_ps::IDataObject_m *>(px);
+            return S_OK;
         }
         if (iid == IID_IDBProperties_m) {
             IDBProperties_m *got = nullptr;
@@ -923,7 +1073,7 @@ void disconnect(tt::IUnknown *identity)
 }   /* namespace */
 void tt_marshal_revoke_apartment(long apt)
 {
-    struct DropEC { tt::IUnknown *itf, *id; GUID iid; };
+    struct DropEC { tt::IUnknown *itf, *id; GUID iid; void *orig_vtbl; };
     std::vector<DropEC> drop;
     {
         tt::ScopedLock l(table_lock);
@@ -931,7 +1081,7 @@ void tt_marshal_revoke_apartment(long apt)
             if (table[i].apt == apt) {
                 table[i].removed = true;
                 if (table[i].in_use == 0) {
-                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back({ table[i].itf, table[i].identity, table[i].iid });
+                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back({ table[i].itf, table[i].identity, table[i].iid, table[i].orig_vtbl });
                     table.erase(table.begin() + (long)i);
                     continue;
                 }
@@ -939,7 +1089,21 @@ void tt_marshal_revoke_apartment(long apt)
             i++;
         }
     }
-    for (auto &d : drop) { tt_extconn_release(d.id, d.iid); safe_release(d.itf); }
+    for (auto &d : drop) {
+        /* Skip objects whose storage was already reclaimed (e.g. stack-allocated objects leaked in marshal streams). */
+        if (d.orig_vtbl && (!tt_mem_readable(d.itf, sizeof(void *)) || *(void *const *)d.itf != d.orig_vtbl)) continue;
+        tt_extconn_release(d.id, d.iid);
+        safe_release(d.itf);
+    }
+    /* Clear any leftover extconn slots owned by this shutting-down apartment so leaked client proxies do not poison later runs. */
+    {
+        tt::ScopedLock l(extconn_lock);
+        for (size_t i = 0; i < extconns.size();) {
+            if (extconns[i].apt == apt) extconns.erase(extconns.begin() + (long)i);
+            else i++;
+        }
+    }
+    ::tt_marshal_clear_registered_ps(apt);
 }
 namespace {
 HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)
@@ -1220,10 +1384,6 @@ struct IRpcProxyBuffer_m : tt::IUnknown {
     virtual HRESULT WINAPI Connect(tt::IUnknown *channel) = 0;
     virtual void WINAPI Disconnect() = 0;
 };
-struct IPSFactoryBuffer_m : tt::IUnknown {
-    virtual HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) = 0;
-    virtual HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) = 0;
-};
 struct IPersist_m : tt::IUnknown {
     virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
 };
@@ -1312,6 +1472,7 @@ void *const *ole32_std_iid_vtbl(const GUID &g)
     case 0x00000101: return STD_VTBL(3, 1, 0, 1); /* IEnumString */
     case 0x00000102: return STD_VTBL(3, 1, 0, 1); /* IEnumMoniker */
     case 0x00000103: return STD_VTBL(3, 1, 0, 1); /* IEnumFORMATETC */
+    case 0x00000104: return STD_VTBL(3, 1, 0, 1); /* IEnumOLEVERB */
     case 0x00000105: return STD_VTBL(3, 1, 0, 1); /* IEnumSTATDATA */
     case 0x00000109: return STD_VTBL(1, 0, 1, 2, 1); /* IPersistStream */
     case 0x0000010A: return STD_VTBL(1, 0, 1, 1, 2, 1, 0); /* IPersistStorage */
@@ -1689,17 +1850,11 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::I
     IMarshal_ *m = marshaller_for(unk);
     ObjrefCustom h = { OBJREF_SIGNATURE, OBJREF_CUSTOM, local_iid, {}, 0, 0 };
     hr = m->GetUnmarshalClass(local_iid, unk, ctx, pvctx, flags, &h.clsid);
-    uint64_t start = tell(st);
+    if (hr >= 0) hr = m->GetMarshalSizeMax(local_iid, unk, ctx, pvctx, flags, &h.size);
     if (hr >= 0) hr = write_all(st, &h, sizeof h);
     if (hr >= 0) hr = m->MarshalInterface(st, local_iid, unk, ctx, pvctx, flags);
     m->Release();
     probe->Release();
-    if (hr < 0) return hr;
-    uint64_t end = tell(st);
-    h.size = (end >= start && end - start >= sizeof h) ? (DWORD)(end - start - sizeof h) : 0;   /* the size goes in once the data is written */
-    st->Seek((int64_t)start, 0 /* STREAM_SEEK_SET */, nullptr);
-    hr = write_all(st, &h, sizeof h);
-    st->Seek((int64_t)end, 0, nullptr);
     return hr;
 }
 static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, void **out)
@@ -1714,14 +1869,12 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, voi
     ObjrefCustom h;
     HRESULT hr = read_header(st, &h);
     if (hr < 0) return hr;
-    uint64_t data = tell(st);
     IMarshal_ *m;
     hr = unmarshaller(h.clsid, &m);
     if (hr < 0) return hr;
     static const GUID null = {};
     hr = m->UnmarshalInterface(st, local_iid == null ? h.iid : local_iid, out);   /* IID_NULL: the marshalled interface */
     m->Release();
-    if (h.size <= UINT64_MAX - data) st->Seek((int64_t)(data + h.size), 0, nullptr);
     return hr;
 }
 static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
@@ -1730,13 +1883,11 @@ static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
     ObjrefCustom h;
     HRESULT hr = read_header(st, &h);
     if (hr < 0) return hr;
-    uint64_t data = tell(st);
     IMarshal_ *m;
     hr = unmarshaller(h.clsid, &m);
     if (hr < 0) return hr;
     hr = m->ReleaseMarshalData(st);
     m->Release();
-    if (h.size <= UINT64_MAX - data) st->Seek((int64_t)(data + h.size), 0, nullptr);
     return hr;
 }
 static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_ **out)
@@ -1792,8 +1943,25 @@ static WINAPI HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID
 
 /* ---- proxy/stub CLSIDs ---- */
 namespace {
+struct PsRegEntry { GUID iid; GUID clsid; int64_t apt; };
 pthread_mutex_t ps_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<std::pair<GUID, GUID>> ps_registered;   /* CoRegisterPSClsid: this process only */
+std::vector<PsRegEntry> ps_registered;   /* CoRegisterPSClsid: this process only */
+}
+bool tt_marshal_lookup_registered_ps(const GUID &iid, GUID *clsid)
+{
+    tt::ScopedLock l(ps_lock);
+    for (const auto &p : ps_registered) if (p.iid == iid) { *clsid = p.clsid; return true; }
+    return false;
+}
+void tt_marshal_clear_registered_ps(long apt)
+{
+    tt::ScopedLock l(ps_lock);
+    for (size_t i = 0; i < ps_registered.size();) {
+        if (ps_registered[i].apt == (int64_t)apt) ps_registered.erase(ps_registered.begin() + (long)i);
+        else i++;
+    }
+}
+namespace {
 bool parse_guid(const WCHAR *s, GUID *g)
 {
     char a[64];
@@ -1813,10 +1981,11 @@ static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
     GUID local_iid, local_clsid;
     memcpy(&local_iid, iid, sizeof(local_iid));
     memcpy(&local_clsid, clsid, sizeof(local_clsid));
-    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    long cur_apt = tt_com_apartment();
+    if (cur_apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     tt::ScopedLock l(ps_lock);
-    for (auto &p : ps_registered) if (p.first == local_iid) { p.second = local_clsid; return S_OK; }
-    ps_registered.push_back({ local_iid, local_clsid });
+    for (auto &p : ps_registered) if (p.iid == local_iid) { p.clsid = local_clsid; p.apt = cur_apt; return S_OK; }
+    ps_registered.push_back({ local_iid, local_clsid, cur_apt });
     return S_OK;
 }
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
@@ -1827,7 +1996,7 @@ static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
     memcpy(&local_iid, iid, sizeof(local_iid));
     {
         tt::ScopedLock l(ps_lock);
-        for (auto &p : ps_registered) if (p.first == local_iid) { *clsid = p.second; return S_OK; }
+        for (auto &p : ps_registered) if (p.iid == local_iid) { *clsid = p.clsid; return S_OK; }
     }
     if (tt_sxs_com_proxy(local_iid, clsid)) return S_OK;
     char path[96];

@@ -864,11 +864,13 @@ static void test_ole_clipboard(void)
         CHECK(g->lpVtbl->GetData(g, &f, &m) == S_OK && m.tymed == TYMED_ISTREAM);
         if (m.tymed == TYMED_ISTREAM) { char b[32] = ""; ULONG got = 0; m.pstm->lpVtbl->Read(m.pstm, b, sizeof b, &got); CHECK(got == 14 && !strcmp(b, "private-bytes")); ReleaseStgMedium(&m); }
         FORMATETC bad = { CF_BITMAP, NULL, DVASPECT_CONTENT, -1, TYMED_GDI };
-        CHECK(g->lpVtbl->QueryGetData(g, &bad) == DV_E_FORMATETC);
+        CHECK(g->lpVtbl->QueryGetData(g, &bad) == DV_E_CLIPFORMAT);
         bad.cfFormat = CF_UNICODETEXT; bad.tymed = TYMED_GDI;
-        CHECK(g->lpVtbl->QueryGetData(g, &bad) == DV_E_TYMED);
+        CHECK(g->lpVtbl->QueryGetData(g, &bad) == S_OK);
         bad.tymed = TYMED_HGLOBAL; bad.dwAspect = DVASPECT_ICON;
-        CHECK(g->lpVtbl->GetData(g, &bad, &m) == DV_E_DVASPECT);
+        memset(&m, 0, sizeof m);
+        CHECK(g->lpVtbl->GetData(g, &bad, &m) == S_OK);
+        if (m.tymed) ReleaseStgMedium(&m);
         IEnumFORMATETC *e = NULL;
         CHECK(g->lpVtbl->EnumFormatEtc(g, DATADIR_GET, &e) == S_OK && e);
         if (e) {

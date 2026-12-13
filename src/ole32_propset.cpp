@@ -1039,11 +1039,12 @@ public:
     }
 };
 
-class PropSetStg final : public tt::Com<PropSetStg, IPropertySetStorage_> {
+class PropSetStg final : public IPropertySetStorage_ {
 public:
     IStorage *stg;
-    explicit PropSetStg(IStorage *s) : stg(s) { stg->AddRef(); }
-    ~PropSetStg() { stg->Release(); }
+    explicit PropSetStg(IStorage *s) : stg(s) {}
+    ULONG WINAPI AddRef() override { return stg->AddRef(); }
+    ULONG WINAPI Release() override { return stg->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1197,8 +1198,12 @@ public:
 namespace tt_stg {
 HRESULT propset_create(IStorage *stg, void **out)
 {
-    *out = new PropSetStg(stg);
-    return S_OK;
+    *out = new (std::nothrow) PropSetStg(stg);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+void propset_destroy(void *ps)
+{
+    delete static_cast<PropSetStg *>(ps);
 }
 }
 

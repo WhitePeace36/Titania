@@ -62,6 +62,7 @@ struct Backing {
     virtual HRESULT size(uint64_t *n) = 0;
     virtual HRESULT set_size(uint64_t n) = 0;
     virtual HRESULT flush() { return S_OK; }
+    virtual bool supports_locking() const { return true; }
 };
 /* memory the caller keeps alive; read only */
 struct MemBacking final : Backing {

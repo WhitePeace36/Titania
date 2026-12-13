@@ -2075,6 +2075,7 @@ run "wave_896 (Wave 896: PEB KernelCallbackTable, x64 TlsExpansionBitmap 0x238, 
 run "wave_898 (Wave 898: BDO WM_CREATE fullscreen, cross-process HWND siblings, SDL3 BI_ALPHABITFIELDS)" "WAVE_898 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_898.exe
 run "wave_900 (Wave 900: Combined gdiplus Wine conformance pass - Win11 26100 verified)" "WAVE_900 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_900.exe
 run "wave_903 (Wave 903: Combined Wine conformance pass for msvcrt + ucrtbase — Win11 26100 parity)" "WAVE_903 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_903.exe
+run "wave_904 (Wave 904: Win11 26100 ole32 Wine conformance + Matrix OK->EXC zero-kill)" "WAVE_904 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_904.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

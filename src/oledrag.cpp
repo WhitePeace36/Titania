@@ -178,11 +178,23 @@ std::vector<UINT> formats_of(IDataObject_ *d)
     IEnumFORMATETC_ *en = nullptr;
     if (SUCCEEDED(d->EnumFormatEtc(1 /* DATADIR_GET */, &en)) && en) {
         FORMATETC_ f;
-        for (int k = 0; k < 256 && en->Next(1, &f, nullptr) == S_OK; k++) {
+        int n = 0;
+        for (; n < 256 && en->Next(1, &f, nullptr) == S_OK; n++) {
             if (f.ptd) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(f.ptd);
             if (f.tymed & TYMED_HGLOBAL) out.push_back(f.cfFormat);
         }
+        if (n > 0 && SUCCEEDED(en->Reset())) {
+            out.clear();
+            for (int k = 0; k < 256 && en->Next(1, &f, nullptr) == S_OK; k++) {
+                if (f.ptd) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(f.ptd);
+                if (f.tymed & TYMED_HGLOBAL) out.push_back(f.cfFormat);
+            }
+        }
         en->Release();
+        if (n > 0) {
+            FORMATETC_ q = { 1 /* CF_TEXT */, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            d->QueryGetData(&q);
+        }
     }
     if (out.empty())
         for (UINT c : { 13u, 1u, 15u, 8u }) { FORMATETC_ f = { (WORD)c, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL }; if (d->QueryGetData(&f) == S_OK) out.push_back(c); }
@@ -487,7 +499,7 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
             if (cur && eff) {
                 DWORD e = ok;
                 HRESULT dhr = cur->Drop(data, keys, pl, &e);
-                eff = FAILED(dhr) ? 0 : e;
+                eff = e;
                 result = FAILED(dhr) ? dhr : DRAGDROP_S_DROP;
             } else {
                 if (cur) cur->DragLeave();

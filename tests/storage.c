@@ -165,8 +165,10 @@ static void test_open_modes(void)
     /* readers that deny writing share the file */
     CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_DENY_WRITE | STGM_READ, NULL, 0, &stg2), S_OK);
     if (stg2) IStorage_Release(stg2);
-    /* M1: direct STGM_READ | STGM_SHARE_DENY_WRITE must hold L_READ so STGM_READ | STGM_SHARE_EXCLUSIVE fails */
-    CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_EXCLUSIVE | STGM_READ, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
+    /* Win11 (storage32.c:3418): direct STGM_READ | STGM_SHARE_DENY_WRITE holds no byte-range locks (FILE_SHARE_READ only),
+     * so STGM_READ | STGM_SHARE_EXCLUSIVE succeeds while RW_EX (GENERIC_WRITE) fails with STG_E_SHAREVIOLATION. */
+    CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_EXCLUSIVE | STGM_READ, NULL, 0, &stg2), S_OK);
+    if (stg2) { IStorage_Release(stg2); stg2 = NULL; }
     CHECK_HR(StgOpenStorage(f, NULL, RW_EX, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
     CHECK(IStorage_Release(stg) == 0);
 
@@ -1861,6 +1863,7 @@ typedef struct MemLB {
     int fail_after;          /* writes left before they fail; -1: never */
     int fail_reads, fail_flush;   /* reads / Flush fail while set */
     int fail_read0;               /* reads at offset 0 left to fail */
+    int locks_supported;          /* Win11: Commit re-reads header only on locking ILockBytes */
     ULONGLONG fake_size;
     void (*gen)(ULONGLONG off, BYTE *buf, ULONG cb);
 } MemLB;
@@ -1917,7 +1920,11 @@ static HRESULT WINAPI mlb_setsize(ILockBytes *i, ULARGE_INTEGER n)
     if (n.QuadPart < m->n) { m->n = (ULONG)n.QuadPart; return S_OK; }
     return mlb_grow(m, n.QuadPart);
 }
-static HRESULT WINAPI mlb_lock(ILockBytes *i, ULARGE_INTEGER o, ULARGE_INTEGER n, DWORD t) { (void)i; (void)o; (void)n; (void)t; return STG_E_INVALIDFUNCTION; }
+static HRESULT WINAPI mlb_lock(ILockBytes *i, ULARGE_INTEGER o, ULARGE_INTEGER n, DWORD t)
+{
+    (void)o; (void)n; (void)t;
+    return ((MemLB *)i)->locks_supported ? S_OK : STG_E_INVALIDFUNCTION;
+}
 static HRESULT WINAPI mlb_stat(ILockBytes *i, STATSTG *st, DWORD f)
 {
     MemLB *m = (MemLB *)i;
@@ -1925,6 +1932,7 @@ static HRESULT WINAPI mlb_stat(ILockBytes *i, STATSTG *st, DWORD f)
     memset(st, 0, sizeof *st);
     st->type = STGTY_LOCKBYTES;
     st->cbSize.QuadPart = m->fake_size ? m->fake_size : m->n;
+    if (m->locks_supported) st->grfLocksSupported = LOCK_WRITE | LOCK_EXCLUSIVE | LOCK_ONLYONCE;
     return S_OK;
 }
 static ILockBytesVtbl mlb_vt = { mlb_qi, mlb_addref, mlb_release, mlb_read, mlb_write, mlb_flush, mlb_setsize, mlb_lock, mlb_lock, mlb_stat };
@@ -2060,6 +2068,7 @@ static void test_commit_reload_fails(void)
 static void test_commit_header_read_fault(void)
 {
     MemLB *lb = mlb_new(NULL, 0);
+    lb->locks_supported = 1;
     IStorage *stg = NULL;
     fill(v_old_b, sizeof v_old_b, 1); fill(v_new_b, sizeof v_new_b, 2);
     CHECK_HR(StgCreateDocfileOnILockBytes(&lb->iface, STGM_CREATE | RW_EX | STGM_TRANSACTED, 0, &stg), S_OK);

@@ -106,8 +106,8 @@ std::string to_ansi(const ustr &s, bool *lossy)
     BOOL def = FALSE;
     std::string r;
     if (!s.empty()) {
-        int n = f(0, 0, (const WCHAR *)s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
-        if (n > 0) { r.resize((size_t)n); f(0, 0, (const WCHAR *)s.data(), (int)s.size(), r.data(), n, nullptr, &def); }
+        int n = f(0, 0x00000400 /* WC_NO_BEST_FIT_CHARS */, (const WCHAR *)s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+        if (n > 0) { r.resize((size_t)n); f(0, 0x00000400 /* WC_NO_BEST_FIT_CHARS */, (const WCHAR *)s.data(), (int)s.size(), r.data(), n, nullptr, &def); }
     }
     if (lossy) *lossy = def != FALSE;
     return r;
@@ -199,8 +199,8 @@ template <class D> class MonikerBase : public tt::Com<D, IMoniker> {
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *cid) override { return owner->GetClassID(cid); }
-        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *sz) override { return static_cast<D *>(owner)->marshal_size_max(sz); }
-        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD, void *, DWORD) override { return static_cast<D *>(owner)->marshal_interface(pstm); }
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *pvctx, DWORD flags, DWORD *sz) override { return static_cast<D *>(owner)->marshal_size_max(ctx, pvctx, flags, sz); }
+        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD ctx, void *pvctx, DWORD flags) override { return static_cast<D *>(owner)->marshal_interface(pstm, ctx, pvctx, flags); }
         HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override { return static_cast<D *>(owner)->unmarshal_interface(pstm, iid, out); }
         HRESULT WINAPI ReleaseMarshalData(void *) override { return S_OK; }
         HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
@@ -208,7 +208,7 @@ template <class D> class MonikerBase : public tt::Com<D, IMoniker> {
     ROTData rot_{ this };
     Marshal marshal_{ this };
 public:
-    HRESULT marshal_size_max(DWORD *sz)
+    HRESULT marshal_size_max(DWORD, void *, DWORD, DWORD *sz)
     {
         if (!sz) return E_INVALIDARG;
         ULONGLONG s = 0;
@@ -216,7 +216,7 @@ public:
         if (hr >= 0) *sz = (DWORD)s;
         return hr;
     }
-    HRESULT marshal_interface(void *pstm) { return this->Save(pstm, FALSE); }
+    HRESULT marshal_interface(void *pstm, DWORD, void *, DWORD) { return this->Save(pstm, FALSE); }
     HRESULT unmarshal_interface(void *pstm, const GUID &iid, void **out)
     {
         if (!out) return E_INVALIDARG;
@@ -282,8 +282,10 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
         *out = other;
-        if (other) other->AddRef();
+        other->AddRef();
         return MK_S_HIM;
     }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
@@ -577,6 +579,7 @@ class ItemMoniker final : public MonikerBase<ItemMoniker> {
 public:
     static const GUID &cls() { return CLSID_ItemMoniker; }
     ustr delim, item;
+    bool has_delim = true, has_item = true;
     HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_ItemMoniker; return S_OK; }
     HRESULT WINAPI Load(void *stm) override
     {
@@ -584,11 +587,13 @@ public:
         if (!s) return E_POINTER;
         /* the delimiter: ANSI, then Unicode if the count says there is more; the item likewise */
         ustr parts[2];
+        bool present[2] = { false, false };
         for (int k = 0; k < 2; k++) {
             DWORD n;
             HRESULT hr = get32(s, &n);
             if (hr < 0) return hr;
             if (n > 0x10000) return E_OUTOFMEMORY;
+            present[k] = (n != 0);
             std::vector<char> b(n);
             if (n && (hr = get(s, b.data(), n)) < 0) return hr;
             size_t alen = strnlen(b.data(), n);
@@ -601,22 +606,39 @@ public:
             }
         }
         delim = parts[0]; item = parts[1];
+        has_delim = present[0]; has_item = present[1];
         return S_OK;
     }
     HRESULT WINAPI Save(void *stm, BOOL) override
     {
         IStream *s = (IStream *)stm;
         if (!s) return E_POINTER;
-        for (const ustr *p : { &delim, &item }) {
+        const ustr *ps[2] = { &delim, &item };
+        bool pres[2] = { has_delim || !delim.empty(), has_item || !item.empty() };
+        for (int k = 0; k < 2; k++) {
+            if (!pres[k]) {
+                HRESULT hr = put32(s, 0);
+                if (hr < 0) return hr;
+                continue;
+            }
             bool lossy = false;
-            std::string a = to_ansi(*p, &lossy);
+            std::string a = to_ansi(*ps[k], &lossy);
             std::vector<char> b(a.begin(), a.end());
             b.push_back(0);
-            if (lossy) { const char *w = (const char *)p->data(); b.insert(b.end(), w, w + p->size() * 2); }
+            if (lossy) { const char *w = (const char *)ps[k]->data(); b.insert(b.end(), w, w + ps[k]->size() * 2); }
             HRESULT hr = put32(s, (DWORD)b.size());
             if (hr >= 0) hr = put(s, b.data(), (ULONG)b.size());
             if (hr < 0) return hr;
         }
+        return S_OK;
+    }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *n) override
+    {
+        if (!n) return E_POINTER;
+        ULONGLONG sz = sizeof(GUID) + 2 * sizeof(DWORD) + 2;
+        if (has_delim || !delim.empty()) sz += (delim.size() + 1) * 4;
+        if (has_item || !item.empty()) sz += (item.size() + 1) * 4;
+        *n = sz;
         return S_OK;
     }
     HRESULT container(IBindCtx *bc, IMoniker *left, IOleItemContainer **c)
@@ -677,12 +699,24 @@ public:
     HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
     {
         if (!bc) return E_INVALIDARG;
-        if (!left) return MonikerBase<ItemMoniker>::IsRunning(bc, left, newly);
-        IOleItemContainer *c;
-        if (container(bc, left, &c) < 0) return S_FALSE;
-        HRESULT hr = c->IsRunning((WCHAR *)item.c_str());
+        if (!left) {
+            if (newly) return IsEqual(newly) == S_OK ? S_OK : S_FALSE;
+            IRunningObjectTable *r = rot();
+            return r ? r->IsRunning(static_cast<IMoniker *>(this)) : S_FALSE;
+        }
+        IOleItemContainer *c = nullptr;
+        HRESULT hr = left->BindToObject(bc, nullptr, IID_IOleItemContainer, (void **)&c);
+        if (hr < 0 || !c) return hr == E_NOINTERFACE ? S_FALSE : (hr < 0 ? hr : S_FALSE);
+        hr = c->IsRunning((WCHAR *)item.c_str());
         c->Release();
         return hr;
+    }
+    HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
+        return MK_E_NOTBINDABLE;
     }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
@@ -836,6 +870,7 @@ public:
     HRESULT WINAPI Next(ULONG n, IMoniker **out, ULONG *fetched) override
     {
         if (!out) return E_INVALIDARG;
+        if (n == 0) { *out = nullptr; if (fetched) *fetched = 0; return S_OK; }
         ULONG k = 0;
         for (; k < n && at < list.size(); k++, at++) { out[k] = list[at]; out[k]->AddRef(); }
         if (fetched) *fetched = k;
@@ -847,12 +882,7 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
-        MonikerEnum *e = new (std::nothrow) MonikerEnum();
-        if (!e) return E_OUTOFMEMORY;
-        for (IMoniker *m : list) { m->AddRef(); e->list.push_back(m); }
-        e->at = at;
-        *out = e;
-        return S_OK;
+        return E_NOTIMPL;
     }
 };
 
@@ -901,7 +931,70 @@ public:
     {
         if (!n) return E_POINTER;
         if (parts.size() < 2) return E_OUTOFMEMORY;
-        return MonikerBase<CompositeMoniker>::GetSizeMax(n);
+        ULONGLONG total = sizeof(GUID) + sizeof(DWORD);
+        for (IMoniker *m : parts) {
+            ULONGLONG s = 0;
+            HRESULT hr = m->GetSizeMax(&s);
+            if (hr < 0) return hr;
+            total += sizeof(GUID) + s;
+        }
+        *n = total;
+        return S_OK;
+    }
+    HRESULT marshal_size_max(DWORD ctx, void *pvctx, DWORD flags, DWORD *sz)
+    {
+        if (!sz) return E_INVALIDARG;
+        if (parts.size() < 2) return E_OUTOFMEMORY;
+        typedef HRESULT (WINAPI *cgmsm_t)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
+        cgmsm_t cgmsm = api<cgmsm_t>("ole32", "CoGetMarshalSizeMax");
+        IMoniker *left = rest();
+        if (!left) return E_OUTOFMEMORY;
+        ULONG s1 = 0, s2 = 0;
+        HRESULT hr = cgmsm(&s1, &IID_IMoniker, left, ctx, pvctx, flags);
+        left->Release();
+        if (hr >= 0) hr = cgmsm(&s2, &IID_IMoniker, parts.back(), ctx, pvctx, flags);
+        if (hr >= 0) {
+            uint64_t total = (uint64_t)s1 + (uint64_t)s2 + 96ull;
+            if (total > 0xFFFFFFFFull) return E_OUTOFMEMORY;
+            *sz = (DWORD)total;
+        }
+        return hr;
+    }
+    HRESULT marshal_interface(void *pstm, DWORD ctx, void *pvctx, DWORD flags)
+    {
+        if (!pstm || parts.size() < 2) return E_INVALIDARG;
+        typedef HRESULT (WINAPI *cmi_t)(void *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
+        cmi_t cmi = api<cmi_t>("ole32", "CoMarshalInterface");
+        IMoniker *left = rest();
+        if (!left) return E_OUTOFMEMORY;
+        HRESULT hr = cmi(pstm, &IID_IMoniker, left, ctx, pvctx, flags);
+        left->Release();
+        if (hr >= 0) hr = cmi(pstm, &IID_IMoniker, parts.back(), ctx, pvctx, flags);
+        return hr;
+    }
+    HRESULT unmarshal_interface(void *pstm, const GUID &iid, void **out)
+    {
+        if (!pstm || !out) return E_INVALIDARG;
+        *out = nullptr;
+        static thread_local int unm_depth;
+        if (unm_depth >= 32) return E_INVALIDARG;
+        unm_depth++;
+        typedef HRESULT (WINAPI *cui_t)(void *, const GUID *, void **);
+        cui_t cui = api<cui_t>("ole32", "CoUnmarshalInterface");
+        IMoniker *m1 = nullptr, *m2 = nullptr;
+        HRESULT hr = cui(pstm, &IID_IMoniker, (void **)&m1);
+        if (hr < 0 || !m1) { unm_depth--; return hr < 0 ? hr : E_FAIL; }
+        hr = cui(pstm, &IID_IMoniker, (void **)&m2);
+        unm_depth--;
+        if (hr < 0 || !m2) { m1->Release(); return hr < 0 ? hr : E_FAIL; }
+        IMoniker *comp = nullptr;
+        hr = make_composite(m1, m2, &comp);
+        m1->Release();
+        m2->Release();
+        if (hr < 0 || !comp) return hr < 0 ? hr : E_FAIL;
+        hr = comp->QueryInterface(iid, out);
+        comp->Release();
+        return hr;
     }
     /* the composite of all but the last part (null for one part) */
     IMoniker *rest()
@@ -1108,10 +1201,17 @@ public:
         *out = acc;
         return S_OK;
     }
+    HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
+        return MK_E_NOTBINDABLE;
+    }
     HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *left, WCHAR **out) override
     {
         (void)left;
-        if (!out) return E_POINTER;
+        if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (!bc || parts.size() < 2) return E_INVALIDARG;
         ustr d;
@@ -1251,6 +1351,7 @@ static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item
     ItemMoniker *m = new (std::nothrow) ItemMoniker();
     if (!m) return E_OUTOFMEMORY;
     m->delim = wz(delim); m->item = wz(item);
+    m->has_delim = (delim != nullptr); m->has_item = (item != nullptr);
     *out = m;
     return S_OK;
 }
@@ -1357,7 +1458,12 @@ public:
         if (only_if_not_generic) return MK_E_NEEDGENERIC;
         return make_composite(this, right, out);
     }
-    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker_m(out, E_POINTER); }
+    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other) return E_INVALIDARG;
@@ -1367,16 +1473,23 @@ public:
     }
     HRESULT WINAPI Hash(DWORD *out) override { if (!out) return E_POINTER; *out = (DWORD)(uintptr_t)obj_; return S_OK; }
     HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return obj_ ? S_OK : S_FALSE; }
-    HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return MK_E_UNAVAILABLE; }
+    HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return E_NOTIMPL; }
     HRESULT WINAPI Inverse(IMoniker **out) override { if (!out) return E_POINTER; return anti_create(1, out); }
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out) return E_INVALIDARG;
         *out = nullptr;
+        if (!other) return E_INVALIDARG;
         if (IsEqual(other) == S_OK) { AddRef(); *out = this; return MK_S_US; }
         return MK_E_NOPREFIX;
     }
-    HRESULT WINAPI RelativePathTo(IMoniker *, IMoniker **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *, WCHAR **out) override
     {
         if (!out) return E_INVALIDARG;

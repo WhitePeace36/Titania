@@ -1415,3 +1415,15 @@ src/msvcrt_fenv.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave
 src/msvcrt_io.cpp         ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
 src/msvcrt_mbcs.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
 src/msvcrt_str.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
+
+# Wave 904: ole32 combined Wine conformance pass + Matrix OK->EXC zero-kill
+tests/wave_904.c          ^wave_904\b
+src/com_runtime.cpp       ^(comrt|com_conformance_586|p3_com_450|wave_904)\b
+src/ole32_storage.cpp     ^(storage|wave_904)\b
+src/ole32_propset.cpp     ^(storage|wave_875|wave_904)\b
+src/ole32_moniker.cpp     ^(com_conformance_586|wave_875|wave_904)\b
+src/ole32_ext.cpp         ^(p3_com_450|wave_875|wave_889|wave_904)\b
+src/ole32_ole.cpp         ^(comrt|wave_904)\b
+src/oleclip.cpp           ^(clipboard|wave_904)\b
+src/oledrag.cpp           ^(oledrag|wave_904)\b
+src/marshal.cpp           ^(marshal|wave_875|wave_904)\b
