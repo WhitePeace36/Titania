@@ -823,7 +823,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
         BOOL mres = FALSE;
         if (::tt_mailslot_any() && ::tt_mailslot_read_win32(o.get(), buf, n, nread, ov, &mres)) return mres;
     }
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) { if (nread) *nread = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); } return FALSE; }
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
     if (fd > 2 && !o->u.file.pipe) {
         DWORD a = tt_handle_access(h);
@@ -908,7 +908,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         BOOL mres = FALSE;
         if (::tt_mailslot_any() && ::tt_mailslot_write_win32(o.get(), buf, n, written, ov, &mres)) return mres;
     }
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
     if (fd > 2 && !o->u.file.pipe) {   /* handle without write rights (metadata-only open or restricted duplicate) */
         DWORD a = tt_handle_access(h);
@@ -1109,6 +1109,7 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
 static NTSTATUS win_error_to_status(DWORD e)
 {
     switch (e) {
+    case 1: return (NTSTATUS)0xC0000010;      /* ERROR_INVALID_FUNCTION -> STATUS_INVALID_DEVICE_REQUEST */
     case 5: return (NTSTATUS)0xC0000022;      /* ERROR_ACCESS_DENIED -> STATUS_ACCESS_DENIED */
     case 33: return (NTSTATUS)0xC0000054;     /* ERROR_LOCK_VIOLATION -> STATUS_FILE_LOCK_CONFLICT */
     case 6: return (NTSTATUS)0xC0000008;      /* ERROR_INVALID_HANDLE -> STATUS_INVALID_HANDLE */
@@ -1561,7 +1562,7 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     if (o && o->u.file.pipe) return tt_pipe_flush(o.get());   /* waits until the other end has read everything */
     extern BOOL tt_comm_flush(tt_object *o);
     if (o && o->u.file.comm) return tt_comm_flush(o.get());
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     if (fd > 2) {
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) {

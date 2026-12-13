@@ -56,6 +56,8 @@ int main(void)
         (void *)GetProcAddress(nt, "NtCreateFile");
     NTSTATUS (WINAPI *pNtOpenFile)(HANDLE *, ACCESS_MASK, OA *, IOSB *, ULONG, ULONG) =
         (void *)GetProcAddress(nt, "NtOpenFile");
+    NTSTATUS (WINAPI *pNtReadFile)(HANDLE, HANDLE, PVOID, PVOID, IOSB *, PVOID, ULONG, LARGE_INTEGER *, ULONG *) =
+        (void *)GetProcAddress(nt, "NtReadFile");
     NTSTATUS (WINAPI *pNtCreateNamedPipeFile)(HANDLE *, ULONG, OA *, IOSB *, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, LARGE_INTEGER *) =
         (void *)GetProcAddress(nt, "NtCreateNamedPipeFile");
     NTSTATUS (WINAPI *pNtOpenKey)(HANDLE *, ACCESS_MASK, OA *) =
@@ -264,7 +266,26 @@ int main(void)
             NTSTATUS st = pNtCreateFile(&hn, 0x100080 /* SYNCHRONIZE|FILE_READ_ATTRIBUTES */, &oa, &io,
                                         NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, 1 /* FILE_OPEN */, 0, NULL, 0);
             CHECK(st == ST_OK && hn != NULL, "NtCreateFile(%ls) = 0x%08lx", paths[i], (unsigned long)st);
-            if (hn) pNtClose(hn);
+            if (hn) {
+                /* Stale ERROR_IO_PENDING (997) must not cause ReadFile/WriteFile/NtReadFile/FlushFileBuffers to hang or leak 997 */
+                BYTE rbuf[16]; DWORD got = 123;
+                SetLastError(997);
+                CHECK(!ReadFile(hn, rbuf, sizeof rbuf, &got, NULL) && GetLastError() == ERROR_INVALID_FUNCTION && got == 0,
+                      "ReadFile(%ls) gle=%lu got=%lu", paths[i], (unsigned long)GetLastError(), (unsigned long)got);
+                SetLastError(997);
+                CHECK(!WriteFile(hn, rbuf, sizeof rbuf, &got, NULL) && GetLastError() == ERROR_INVALID_FUNCTION && got == 0,
+                      "WriteFile(%ls) gle=%lu got=%lu", paths[i], (unsigned long)GetLastError(), (unsigned long)got);
+                SetLastError(997);
+                CHECK(!FlushFileBuffers(hn) && GetLastError() == ERROR_INVALID_FUNCTION,
+                      "FlushFileBuffers(%ls) gle=%lu", paths[i], (unsigned long)GetLastError());
+                if (pNtReadFile) {
+                    IOSB rio = {0}; LARGE_INTEGER off; off.QuadPart = 0;
+                    SetLastError(997);
+                    NTSTATUS rst = pNtReadFile(hn, NULL, NULL, NULL, &rio, rbuf, sizeof rbuf, &off, NULL);
+                    CHECK(rst == (NTSTATUS)0xC0000010, "NtReadFile(%ls, off=0) = 0x%08lx", paths[i], (unsigned long)rst);
+                }
+                pNtClose(hn);
+            }
         }
 
         /* RootDirectory-relative Nsi opens */
