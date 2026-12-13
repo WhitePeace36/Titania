@@ -4981,7 +4981,7 @@ class PackagerMonikerObj final : public IMoniker_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IPersist_, &IID_IPersistStream_, &IID_IMoniker_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IPersistStream_, &IID_IMoniker_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override

@@ -601,7 +601,17 @@ static void test_all_57_activation_and_dlls(void)
         HSTRING cls = make_hstr(kAll57Classes[i].cls);
         IActFact *af = NULL;
         HRESULT hr = fn_RoGetActivationFactory(cls, &kIID_IActivationFactory, (void **)&af);
-        CHECK(hr == S_OK && af != NULL, "RoGetActivationFactory(%ls) failed hr=0x%08lx", kAll57Classes[i].cls, (unsigned long)hr);
+        int win26100_unreg = !wcscmp(kAll57Classes[i].cls, L"Windows.Graphics.Display.AdvancedColorInfo") ||
+                             !wcscmp(kAll57Classes[i].cls, L"Windows.Security.Isolation.IsolatedWindowsEnvironmentHost");
+        int win26100_sta_only = !wcscmp(kAll57Classes[i].cls, L"Windows.UI.ViewManagement.InputPane");
+        if (win26100_unreg) {
+            CHECK(hr == REGDB_E_CLASSNOTREG && af == NULL, "RoGetActivationFactory(%ls) expected REGDB_E_CLASSNOTREG, got 0x%08lx", kAll57Classes[i].cls, (unsigned long)hr);
+        } else if (win26100_sta_only) {
+            CHECK(hr == (HRESULT)0x8000001D /* RO_E_UNSUPPORTED_FROM_MTA */ && af == NULL,
+                  "RoGetActivationFactory(%ls) expected RO_E_UNSUPPORTED_FROM_MTA, got 0x%08lx", kAll57Classes[i].cls, (unsigned long)hr);
+        } else {
+            CHECK(hr == S_OK && af != NULL, "RoGetActivationFactory(%ls) failed hr=0x%08lx", kAll57Classes[i].cls, (unsigned long)hr);
+        }
         if (af) {
             /* Verify canonical IUnknown identity + IAgileObject + GetRuntimeClassName + E_NOINTERFACE */
             void *u1 = NULL, *ag = NULL, *bad = (void *)0x1234;
@@ -612,7 +622,14 @@ static void test_all_57_activation_and_dlls(void)
                             !wcscmp(kAll57Classes[i].cls, L"Windows.Media.Transcoding.MediaTranscoder") ||
                             !wcscmp(kAll57Classes[i].cls, L"Windows.System.Profile.SystemIdentification") ||
                             !wcscmp(kAll57Classes[i].cls, L"Windows.UI.ViewManagement.AccessibilitySettings") ||
-                            !wcscmp(kAll57Classes[i].cls, L"Windows.UI.ViewManagement.UISettings");
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.UI.ViewManagement.UISettings") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.Devices.Enumeration.DeviceAccessInformation") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.Devices.Enumeration.DeviceInformation") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.Management.Deployment.PackageManager") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.Security.Authentication.OnlineId.OnlineIdServiceTicketRequest") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.Security.Credentials.UI.UserConsentVerifier") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.UI.Notifications.ToastNotification") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.UI.Notifications.ToastNotificationManager");
             if (non_agile) {
                 CHECK(af->v->base.QueryInterface(af, &kIID_IAgileObject, &ag) == E_NOINTERFACE && ag == NULL,
                       "non-agile factory QI failed for %ls", kAll57Classes[i].cls);

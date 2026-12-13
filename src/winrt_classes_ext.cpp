@@ -300,10 +300,10 @@ static inline HRESULT winrt_iids_out(ULONG *count, GUID **out, std::initializer_
     return tt_winrt_iids(count, out, iids);
 }
 
-static inline HRESULT winrt_trust_level_out(int *level)
+static inline HRESULT winrt_trust_level_out(int *level, int value = 0)
 {
     if (!level || !tt_mem_writable(level, sizeof(int))) return E_POINTER;
-    *level = 0; /* BaseTrust */
+    *level = value; /* 0=BaseTrust, 1=PartialTrust */
     return S_OK;
 }
 
@@ -2864,7 +2864,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IPropertyValueStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.PropertyValue", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */; return E_POINTER; }
 };
 
 /* ============================================================================
@@ -4702,7 +4702,7 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         if (id == IID_IToastNotificationFactory_) { AddRef(); *ppv = static_cast<IToastNotificationFactory_ *>(&factory_); return S_OK; }
@@ -4712,7 +4712,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IToastNotificationFactory_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Notifications.ToastNotification", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l, 1); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
@@ -4787,7 +4787,7 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         if (id == IID_IToastNotificationManagerStatics_) { AddRef(); *ppv = static_cast<IToastNotificationManagerStatics_ *>(&statics_); return S_OK; }
@@ -4797,7 +4797,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IToastNotificationManagerStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Notifications.ToastNotificationManager", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l, 1); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
@@ -5633,7 +5633,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IJsonValueStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Data.Json.JsonValue", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (!probe_out_ptr((void **)out)) return E_POINTER; *out = JsonValueImpl::make_null(); return *out ? S_OK : E_OUTOFMEMORY; }
 };
 
 class JsonObjectFactory final : public tt::IActivationFactory {
@@ -6583,7 +6583,7 @@ public:
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         if (id == IID_IDeviceAccessInformationStatics_) { AddRef(); *ppv = static_cast<IDeviceAccessInformationStatics_ *>(&s1_); return S_OK; }
@@ -6593,7 +6593,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDeviceAccessInformationStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Enumeration.DeviceAccessInformation", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l, 1); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
@@ -6655,7 +6655,7 @@ public:
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         if (id == IID_IDeviceInformationStatics_) { AddRef(); *ppv = static_cast<IDeviceInformationStatics_ *>(&s1_); return S_OK; }
@@ -7210,7 +7210,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IUsbDeviceStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Usb.UsbDevice", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_FAIL; return E_POINTER; }
 };
 
 /* ============================================================================
@@ -7855,7 +7855,7 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IPackageManager_, &IID_IPackageManager2_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Management.Deployment.PackageManager", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l, 1); }
     HRESULT WINAPI AddPackageAsync(tt::IInspectable *uri, tt::IInspectable *, uint32_t options, tt::IInspectable **op) override
     {
         if (!probe_out_ptr((void **)op)) return E_POINTER;
@@ -7904,7 +7904,7 @@ public:
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -7913,7 +7913,7 @@ public:
     ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Management.Deployment.PackageManager", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l, 1); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (!probe_out_ptr((void **)out)) return E_POINTER; *out = new (std::nothrow) PackageManagerImpl(); return *out ? S_OK : E_OUTOFMEMORY; }
 };
 
@@ -10076,7 +10076,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ISpatialSurfaceObserverStatics_, &IID_ISpatialSurfaceObserverStatics2_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Perception.Spatial.Surfaces.SpatialSurfaceObserver", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (!probe_out_ptr((void **)out)) return E_POINTER; *out = new (std::nothrow) SpatialSurfaceObserverImpl(); return *out ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return (HRESULT)0x80070005 /* E_ACCESSDENIED */; return E_POINTER; }
 };
 
 /* ============================================================================
@@ -10153,7 +10153,7 @@ public:
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         if (id == IID_IOnlineIdTicketReqFactory_) { AddRef(); *ppv = static_cast<IOnlineIdServiceTicketRequestFactory_ *>(&f1_); return S_OK; }
@@ -10281,7 +10281,7 @@ public:
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         if (id == IID_IUserConsentVerifierStatics_) { AddRef(); *ppv = static_cast<IUserConsentVerifierStatics_ *>(&s1_); return S_OK; }
@@ -10291,7 +10291,7 @@ public:
     ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IUserConsentVerifierStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Security.Credentials.UI.UserConsentVerifier", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l, 1); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
@@ -10482,7 +10482,7 @@ public:
     ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ISmbiosInfoStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.System.Profile.SystemManufacturers.SmbiosInformation", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l, 1); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
@@ -10928,7 +10928,7 @@ TT_WINRT_CLASS(FoundationUri,                   u"Windows.Foundation.Uri",      
 TT_WINRT_CLASS(ToastNotification,               u"Windows.UI.Notifications.ToastNotification",                                       create_obj<ToastNotificationFactory>)
 TT_WINRT_CLASS(ToastNotificationManager,        u"Windows.UI.Notifications.ToastNotificationManager",                                create_obj<ToastNotificationManagerFactory>)
 TT_WINRT_CLASS(CoreDragDropManager,             u"Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager",          create_obj<CoreDragDropManagerFactory>)
-TT_WINRT_CLASS(IsolatedWindowsEnvironmentHost,  u"Windows.Security.Isolation.IsolatedWindowsEnvironmentHost",                        get_singleton_obj<IsolatedWindowsEnvironmentHostFactory>)
+/* IsolatedWindowsEnvironmentHost (WDAG) is not registered for WinRT activation in Windows 10.0.26100 (REGDB_E_CLASSNOTREG). */
 
 /* p2-2-launcher-web.md (50) */
 TT_WINRT_CLASS(PackageManager,                  u"Windows.Management.Deployment.PackageManager",                                     get_singleton_obj<PackageManagerFactory>)
@@ -10952,7 +10952,7 @@ TT_WINRT_CLASS(ApplicationLanguages,            u"Windows.Globalization.Applicat
 TT_WINRT_CLASS(GeographicRegion,                u"Windows.Globalization.GeographicRegion",                                           get_singleton_obj<GeographicRegionFactory>)
 TT_WINRT_CLASS(GlobalizationPreferences,        u"Windows.System.UserProfile.GlobalizationPreferences",                              get_singleton_obj<GlobalizationPreferencesFactory>)
 TT_WINRT_CLASS(Language,                        u"Windows.Globalization.Language",                                                   get_singleton_obj<LanguageFactory>)
-TT_WINRT_CLASS(AdvancedColorInfo,               u"Windows.Graphics.Display.AdvancedColorInfo",                                       create_obj<AdvancedColorInfoFactory>)
+/* AdvancedColorInfo is not directly activatable in Windows 10.0.26100 (obtained via DisplayInformation5::GetAdvancedColorInfo). */
 TT_WINRT_CLASS(DisplayInformation,              u"Windows.Graphics.Display.DisplayInformation",                                      get_singleton_obj<DisplayInformationFactory>)
 TT_WINRT_CLASS(CoreWindow,                      u"Windows.UI.Core.CoreWindow",                                                       get_singleton_obj<CoreWindowFactory>)
 TT_WINRT_CLASS(ClosedCaptionProperties,         u"Windows.Media.ClosedCaptioning.ClosedCaptionProperties",                           get_singleton_obj<ClosedCaptionPropertiesFactory>)
@@ -10973,7 +10973,15 @@ TT_WINRT_CLASS(ApplicationData,                 u"Windows.Storage.ApplicationDat
 TT_WINRT_CLASS(SystemIdentification,            u"Windows.System.Profile.SystemIdentification",                                      get_singleton_obj<SystemIdentificationFactory>)
 TT_WINRT_CLASS(SmbiosInformation,               u"Windows.System.Profile.SystemManufacturers.SmbiosInformation",                     get_singleton_obj<SmbiosInformationFactory>)
 TT_WINRT_CLASS(AccessibilitySettings,           u"Windows.UI.ViewManagement.AccessibilitySettings",                                  get_singleton_obj<AccessibilitySettingsFactory>)
-TT_WINRT_CLASS(InputPane,                       u"Windows.UI.ViewManagement.InputPane",                                              get_singleton_obj<InputPaneFactory>)
+static HRESULT get_input_pane_factory(const GUID &iid, void **out)
+{
+    if (tt_com_apartment() == 0) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return (HRESULT)0x8000001D /* RO_E_UNSUPPORTED_FROM_MTA */;
+    }
+    return get_singleton_obj<InputPaneFactory>(iid, out);
+}
+TT_WINRT_CLASS(InputPane,                       u"Windows.UI.ViewManagement.InputPane",                                              get_input_pane_factory)
 TT_WINRT_CLASS(UISettings,                      u"Windows.UI.ViewManagement.UISettings",                                             get_singleton_obj<UISettingsFactory>)
 TT_WINRT_CLASS(UIViewSettings,                  u"Windows.UI.ViewManagement.UIViewSettings",                                         get_singleton_obj<UIViewSettingsFactory>)
 TT_WINRT_CLASS(CoreInputView,                   u"Windows.UI.ViewManagement.Core.CoreInputView",                                     get_singleton_obj<CoreInputViewFactory>)

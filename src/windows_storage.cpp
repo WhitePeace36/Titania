@@ -670,8 +670,7 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IActivationFactory) {
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IActivationFactory) {
             *out = static_cast<tt::IActivationFactory *>(this);
             return S_OK;
         }
@@ -791,7 +790,7 @@ struct RasRefFactory final : tt::IActivationFactory {
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
         if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
-        return E_NOTIMPL; /* Static-only runtime class */
+        return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
     }
 };
 

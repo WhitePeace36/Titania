@@ -31,7 +31,6 @@ TT_GUID(CLSID_AntiMoniker, 0x00000305, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0
 TT_GUID(CLSID_PointerMoniker, 0x00000306, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_CompositeMoniker, 0x00000309, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMoniker, 0x0000000f, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-TT_GUID(IID_IPersist, 0x0000010c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistStream, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistFile, 0x0000010b, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleItemContainer, 0x0000011c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -232,7 +231,7 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IMoniker || *piid == IID_IPersist || *piid == IID_IPersistStream || *piid == D::cls()) {   /* its own CLSID: how Windows' monikers know each other */
+        if (*piid == IID_IUnknown || *piid == IID_IMoniker || *piid == IID_IPersistStream || *piid == D::cls()) {   /* its own CLSID: how Windows' monikers know each other */
             this->AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
         }
         if (*piid == IID_IROTData) { this->AddRef(); *out = static_cast<IROTData_m *>(&rot_); return S_OK; }
@@ -1321,7 +1320,7 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IMoniker || *piid == IID_IPersistStream || *piid == IID_IPersist || *piid == CLSID_PointerMoniker) {
+        if (*piid == IID_IUnknown || *piid == IID_IMoniker || *piid == IID_IPersistStream || *piid == CLSID_PointerMoniker) {
             AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
         }
         if (*piid == IID_IMarshal_m) { AddRef(); *out = static_cast<IMarshal_m *>(&marshal_); return S_OK; }

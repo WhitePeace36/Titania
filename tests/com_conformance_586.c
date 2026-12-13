@@ -1376,7 +1376,9 @@ static void test_std_psfactory(void)
             if (psfb2) IPSFactoryBuffer_Release(psfb2);
             IUnknown_Release(unk);
         }
-        CHECK(CoGetClassObject(&clsid_psfb, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf) == E_NOINTERFACE && cf == NULL);
+        /* Win26100 parity: {00000320} (PSFactoryBuffer / CLSID_PSGenObject) exposes both IPSFactoryBuffer and IClassFactory. */
+        CHECK(CoGetClassObject(&clsid_psfb, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL);
+        if (cf) IClassFactory_Release(cf);
         /* Non-PSFactory class requested as IID_IPSFactoryBuffer must fail E_NOINTERFACE via ClassFactory */
         psfb2 = NULL;
         CHECK(CoGetClassObject(&CLSID_StdFont, CLSCTX_INPROC_SERVER, NULL, &IID_IPSFactoryBuffer, (void **)&psfb2) == E_NOINTERFACE && psfb2 == NULL);

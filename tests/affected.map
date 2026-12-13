@@ -779,3 +779,14 @@ src/sync.cpp              ^wave_849\b
 src/spawn.cpp             ^wave_849\b
 src/process_thread.cpp    ^wave_849\b
 src/process_suspend.cpp   ^wave_849\b
+# Wave 860 (Win26100 surface oracle parity: API-Set Schema v6, WinRT 19/19, COM PSFactoryBuffer & Moniker QI)
+tests/wave_860.c          ^wave_860\b
+src/apiset_schema.inc     ^(apiset_parity_447|wave_860)\b
+src/loader_builtin.cpp    ^(apiset_parity_447|wave_860)\b
+src/winrt_classes_ext.cpp ^(winrt_classes_closure_488|wave_860)\b
+src/wgi_ff.cpp            ^(gameinput|wave_860)\b
+src/windows_storage.cpp   ^(wine_impl_storage_icu_wsock_475|wave_860)\b
+src/marshal.cpp           ^(marshal|com_conformance_586|wave_860)\b
+src/ole32_ext.cpp         ^(com_conformance_586|wave_853|wave_860)\b
+src/ole32_moniker.cpp     ^(com_conformance_586|wave_853|wave_860)\b
+src/p123_com_classes.cpp  ^(p123_com_classes_489|wave_860)\b

@@ -400,9 +400,37 @@ struct MedBox {
 
 struct IROTData : tt::IUnknown { virtual HRESULT WINAPI GetComparisonData(BYTE *data, ULONG max, ULONG *got) = 0; };
 class ClassMoniker final : public IMoniker, public IROTData {
+    class MarshalTearOff final : public IMarshal_e {
+        ClassMoniker *owner_;
+    public:
+        explicit MarshalTearOff(ClassMoniker *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override { return owner_->GetClassID(clsid); }
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *size) override
+        {
+            if (!size || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
+            ULONGLONG s = 0;
+            HRESULT hr = owner_->GetSizeMax(&s);
+            if (hr >= 0) *size = (DWORD)s;
+            return hr;
+        }
+        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD, void *, DWORD) override { return owner_->Save(pstm, FALSE); }
+        HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+            *out = nullptr;
+            HRESULT hr = owner_->Load(pstm);
+            return hr < 0 ? hr : owner_->QueryInterface(iid, out);
+        }
+        HRESULT WINAPI ReleaseMarshalData(void *) override { return S_OK; }
+        HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
+    };
     LONG refs_ = 1;
     GUID clsid_;
     std::u16string data_;   /* the display name's text behind the CLSID (";extra data"); no part in comparisons */
+    MarshalTearOff marshal_{ this };
     ULONG data_bytes() const { return data_.empty() ? 0 : (ULONG)(data_.size() + 1) * sizeof(WCHAR); }
 public:
     explicit ClassMoniker(const GUID &c, std::u16string data = {}) : clsid_(c), data_(std::move(data)) {}
@@ -424,6 +452,7 @@ public:
             AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
         }
         if (*piid == IID_IROTData_) { AddRef(); *out = static_cast<IROTData *>(this); return S_OK; }
+        if (*piid == IID_IMarshal_e) { AddRef(); *out = static_cast<IMarshal_e *>(&marshal_); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -649,7 +678,7 @@ public:
         if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown_e || *piid == IID_IPersist_e || *piid == IID_IPersistStream_e || *piid == IID_IMoniker_e ||
+        if (*piid == IID_IUnknown_e || *piid == IID_IPersistStream_e || *piid == IID_IMoniker_e ||
             *piid == CLSID_PointerMoniker_e || *piid == CLSID_ObjrefMoniker_ || *piid == IID_ObjrefMonikerInternal_) {
             AddRef(); *out = this; return S_OK;
         }
@@ -2244,9 +2273,63 @@ void WINAPI DataCacheSink::OnDataChange(FORMATETC_ *fmt, STGMEDIUM_ *med)
 /* ================================================================== DefaultHandler (OleCreateDefaultHandler / EmbeddingHelper) */
 
 class DefaultHandler final : public IOleObject_, public IRunnableObject_, public IPersistStorage_, public IDataObject_, public IViewObject2_, public IOleCache2_ {
+    class MarshalTearOff final : public IMarshal_e {
+        DefaultHandler *owner_;
+        IMarshal_e *std_marshal(const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags) const
+        {
+            typedef HRESULT (WINAPI *gsm_t)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, IMarshal_e **);
+            auto gsm = api<gsm_t>("ole32", "CoGetStandardMarshal");
+            IMarshal_e *m = nullptr;
+            if (gsm && gsm(&iid, unk, ctx, pvctx, flags, &m) >= 0) return m;
+            return nullptr;
+        }
+    public:
+        explicit MarshalTearOff(DefaultHandler *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
+        {
+            IMarshal_e *m = std_marshal(iid, static_cast<IOleObject_ *>(owner_), ctx, pvctx, flags);
+            if (!m) return E_OUTOFMEMORY;
+            HRESULT hr = m->GetUnmarshalClass(iid, pv, ctx, pvctx, flags, clsid);
+            m->Release();
+            return hr;
+        }
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
+        {
+            IMarshal_e *m = std_marshal(iid, static_cast<IOleObject_ *>(owner_), ctx, pvctx, flags);
+            if (!m) return E_OUTOFMEMORY;
+            HRESULT hr = m->GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size);
+            m->Release();
+            return hr;
+        }
+        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
+        {
+            IMarshal_e *m = std_marshal(iid, static_cast<IOleObject_ *>(owner_), ctx, pvctx, flags);
+            if (!m) return E_OUTOFMEMORY;
+            HRESULT hr = m->MarshalInterface(pstm, iid, pv, ctx, pvctx, flags);
+            m->Release();
+            return hr;
+        }
+        HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
+        {
+            IMarshal_e *m = std_marshal(iid, nullptr, 0, nullptr, 0);
+            if (!m) return E_OUTOFMEMORY;
+            HRESULT hr = m->UnmarshalInterface(pstm, iid, out);
+            m->Release();
+            return hr;
+        }
+        HRESULT WINAPI ReleaseMarshalData(void *pstm) override
+        {
+            return api<HRESULT (WINAPI *)(IStream *)>("ole32", "CoReleaseMarshalData")((IStream *)pstm);
+        }
+        HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
+    };
     LONG refs_ = 1;
     GUID clsid_;
     DataCache *cache_;
+    MarshalTearOff marshal_{ this };
     UnkBox *client_site_ = nullptr;
     IClassFactory *cf_ = nullptr;
     UnkBox *delegate_ = nullptr;
@@ -2351,6 +2434,7 @@ public:
         if (*piid == IID_IDataObject_e) { AddRef(); *out = static_cast<IDataObject_ *>(this); return S_OK; }
         if (*piid == IID_IViewObject_e || *piid == IID_IViewObject2_e) { AddRef(); *out = static_cast<IViewObject2_ *>(this); return S_OK; }
         if (*piid == IID_IOleCache_e || *piid == IID_IOleCache2_e) { AddRef(); *out = static_cast<IOleCache2_ *>(this); return S_OK; }
+        if (*piid == IID_IMarshal_e) { AddRef(); *out = static_cast<IMarshal_e *>(&marshal_); return S_OK; }
         if (UnkBox *d = snap_box(delegate_)) {
             HRESULT hr = d->ptr->QueryInterface(*piid, out);
             d->release();

@@ -712,7 +712,7 @@ public:
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || (kind_iid() && *piid == IID_IAgileObject) || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
         else if (kind_iid() && *piid == *kind_iid()) *out = static_cast<IKindFactory *>(&kinds);
         else { *out = nullptr; return E_NOINTERFACE; }
         return S_OK;

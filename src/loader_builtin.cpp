@@ -71,7 +71,7 @@ const char *tt_builtin_symbol(const void *addr, const char **dll)
  * psapi!GetModuleBaseNameA finds kernel32's implementation). API sets resolve to their host. */
 static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
-    { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
+    { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "kernel.appcore", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
     { "synchronization", "kernel32" }, { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" },
     { "userenv", "userenv" }, { "profapi", "profapi" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "netapi32" },
     { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" },
@@ -83,13 +83,13 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "cryptnet" }, { "softpub", "softpub" }, { "cryptdlg", "cryptdlg" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "mssip32", "mssip32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "wevtapi" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "ktmw32" }, { "mscms", "mscms" }, { "wintrust", "wintrust" }, { "winscard", "winscard" },
     { "authz", "authz" }, { "ntdsapi", "ntdsapi" }, { "davclnt", "davclnt" }, { "scardsvr", "scardsvr" }, { "scarddlg", "scarddlg" }, { "dhcpsapi", "dhcpsapi" },
     { "kerberos", "kerberos" }, { "msv1_0", "msv1_0" },
-    { "slc", "slc" }, { "sppc", "sppc" }, { "amsi", "amsi" }, { "wldp", "wldp" }, { "apphelp", "apphelp" },
+    { "slc", "slc" }, { "clipc", "slc" }, { "sppc", "sppc" }, { "amsi", "amsi" }, { "wldp", "wldp" }, { "apphelp", "apphelp" },
     { "cryptsp", "kernel32" }, { "cryptbase", "kernel32" },   /* Windows 7+: the CryptoAPI (CryptAcquireContext &c.) and SystemFunction036 live here; advapi32 forwards */
     { "rsaenh", "rsaenh" }, { "rsabase", "rsabase" }, { "dssenh", "dssenh" },
     /* C runtime */
     { "msvcrt", "msvcrt" }, { "crtdll", "msvcrt" }, { "msvcirt", "msvcirt" },
     /* windowing, shell, COM */
-    { "user32", "user32" }, { "gdi32", "gdi32" }, { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
+    { "user32", "user32" }, { "ism", "user32" }, { "gdi32", "gdi32" }, { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "windows.storage", "windows.storage" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" }, { "olepro32", "olepro32" },
     { "iprop", "iprop" }, { "xolehlp", "xolehlp" }, { "actxprxy", "actxprxy" }, { "mtxdm", "mtxdm" }, { "rometadata", "rometadata" },
@@ -105,7 +105,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "riched20", "riched20" }, { "riched32", "riched32" }, { "msftedit", "riched20" },
     { "opengl32", "opengl32" }, { "glu32", "glu32" }, { "d3d10", "d3d10" }, { "d3d10_1", "d3d10" }, { "d3drm", "d3drm" },
     /* media and input */
-    { "winmm", "winmm" }, { "mmdevapi", "mmdevapi" }, { "audioses", "audioses" }, { "avrt", "avrt" }, { "ksuser", "ksuser" }, { "httpapi", "httpapi" }, { "msacm32", "msacm32" }, { "dsound", "dsound" }, { "quartz", "quartz" }, { "qedit", "qedit" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "hid" }, { "winusb", "winusb" }, { "xinput1_1", "xinput1_1" },
+    { "winmm", "winmm" }, { "winmmbase", "winmm" }, { "mmdevapi", "mmdevapi" }, { "audioses", "audioses" }, { "avrt", "avrt" }, { "ksuser", "ksuser" }, { "httpapi", "httpapi" }, { "msacm32", "msacm32" }, { "dsound", "dsound" }, { "quartz", "quartz" }, { "qedit", "qedit" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "hid" }, { "winusb", "winusb" }, { "xinput1_1", "xinput1_1" },
     /* DirectShow / WMP / KS proxy COM & streaming builtins (src/dshow_classes.cpp) */
     { "amstream", "amstream" }, { "devenum", "devenum" }, { "qcap", "qcap" }, { "qasf", "qasf" }, { "qdvd", "qdvd" },
     { "l3codecx.ax", "l3codecx.ax" }, { "vidreszr", "vidreszr" }, { "wmp", "wmp" }, { "ksproxy.ax", "ksproxy.ax" }, { "strmdll", "strmdll" },
@@ -123,7 +123,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "xinput1_2", "xinput1_2" }, { "xinput1_3", "xinput1_3" }, { "xinput1_4", "xinput1_4" }, { "xinput9_1_0", "xinput9_1_0" },
     { "gamingtcui", "gamingtcui" },
     /* network and web */
-    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "nsi", "nsi" }, { "winnsi", "winnsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
+    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "firewallapi", "iphlpapi" }, { "nsi", "nsi" }, { "winnsi", "winnsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
     { "wininet", "wininet" }, { "urlmon", "urlmon" }, { "url", "url" }, { "rpcrt4", "rpcrt4" },
     { "hlink", "hlink" }, { "iertutil", "iertutil" }, { "ieframe", "ieframe" },
     { "mshtml", "mshtml" }, { "npmshtml", "npmshtml" }, { "scrrun", "scrrun" }, { "bcp47langs", "bcp47langs" },
@@ -294,6 +294,11 @@ static bool apiset_lookup(const char *lname, const char **host, const char **hos
         return true;
     }
     if (rev_too_high) return false;
+    /* Contracts removed in Windows 10.0.26100 that would otherwise match a broad prefix fallback below. */
+    if (!strncmp(lname, "api-ms-win-eventlog-private-", 28) ||
+        !strncmp(lname, "api-ms-win-ntuser-dc-access-", 28) ||
+        !strncmp(lname, "ext-ms-win-oleaut32-l1-1-", 25))
+        return false;
     /* Prefix-based fallback ONLY for known Windows 10 contract families (never matching bogus or Win11-only sets). */
     auto set = [&](const char *h, const char *hd) -> bool {
         if (host) *host = h;

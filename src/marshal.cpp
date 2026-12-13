@@ -1384,7 +1384,26 @@ HRESULT proxy_iface_stub_body(Ole32ProxyIface *This)
 #endif
 
 class Ole32PSFactoryBuffer final : public IPSFactoryBuffer_m {
+    struct ClassFactoryTearOff final : IClassFactory_m {
+        Ole32PSFactoryBuffer *owner_;
+        explicit ClassFactoryTearOff(Ole32PSFactoryBuffer *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+            typedef HRESULT (WINAPI *odh_t)(const GUID *, tt::IUnknown *, const GUID *, void **);
+            auto odh = (odh_t)tt_builtin_lookup("ole32", "OleCreateDefaultHandler");
+            return odh ? odh(&CLSID_PSFactoryBuffer_, outer, piid, out) : (HRESULT)0x80040111;
+        }
+        HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+    };
     LONG refs_ = 1;
+    ClassFactoryTearOff cf_{ this };
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1392,6 +1411,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_IUnknown || *piid == IID_IPSFactoryBuffer_m) { *out = this; AddRef(); return S_OK; }
+        if (*piid == IID_IClassFactory_m) { *out = static_cast<IClassFactory_m *>(&cf_); AddRef(); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
