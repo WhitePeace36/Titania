@@ -829,10 +829,13 @@ static void test_dnsapi(void)
             fnSvcFree(inst);
         }
 
-        /* Optional NULL fields */
-        PDNS_SERVICE_INSTANCE minimal = fnSvcCtor(NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, NULL);
-        CHECK(minimal != NULL && minimal->pszInstanceName == NULL && minimal->pszHostName == NULL &&
-              minimal->ip4Address == NULL && minimal->ip6Address == NULL && minimal->dwPropertyCount == 0);
+        /* pServiceName is required (Win11 26100); remaining fields are optional */
+        CHECK(fnSvcCtor(NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, NULL) == NULL);
+        CHECK(fnSvcCtor(L"", NULL, NULL, NULL, 0, 0, 0, 0, NULL, NULL) == NULL);
+        PDNS_SERVICE_INSTANCE minimal = fnSvcCtor(sname, NULL, NULL, NULL, 0, 0, 0, 0, NULL, NULL);
+        CHECK(minimal != NULL && minimal->pszInstanceName != NULL && wcscmp(minimal->pszInstanceName, sname) == 0 &&
+              minimal->pszHostName == NULL && minimal->ip4Address == NULL && minimal->ip6Address == NULL &&
+              minimal->dwPropertyCount == 0);
         fnSvcFree(minimal);
         fnSvcFree(NULL);
 
@@ -1249,7 +1252,7 @@ static void test_dnsapi_mdns(void)
         CHECK(fnBrowse(&breq, &bad_can) == ERROR_INVALID_PARAMETER);
 
         CHECK(fnBrCan(NULL) == ERROR_INVALID_PARAMETER);
-        CHECK(fnBrCan(&bad_can) == ERROR_INVALID_PARAMETER);
+        CHECK(fnBrCan(&bad_can) == ERROR_CANCELLED);
         CHECK(fnBrCan(&junk_can) == ERROR_INVALID_PARAMETER);
 
         CHECK(fnReg(NULL, NULL) == ERROR_INVALID_PARAMETER);
@@ -1260,7 +1263,7 @@ static void test_dnsapi_mdns(void)
         rreq.pRegisterCompletionCallback = test_reg_cb;
         CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
         CHECK(fnRegCan(NULL) == ERROR_INVALID_PARAMETER);
-        CHECK(fnRegCan(&bad_can) == ERROR_INVALID_PARAMETER);
+        CHECK(fnRegCan(&bad_can) == ERROR_CANCELLED);
         CHECK(fnRegCan(&junk_can) == ERROR_INVALID_PARAMETER);
 
         CHECK(fnDeReg(NULL, NULL) == ERROR_INVALID_PARAMETER);
@@ -1279,7 +1282,7 @@ static void test_dnsapi_mdns(void)
         resreq.pResolveCompletionCallback = test_resolve_cb; resreq.Version = 2;
         CHECK(fnRes(&resreq, &bad_can) == ERROR_INVALID_PARAMETER);
         CHECK(fnResCan(NULL) == ERROR_INVALID_PARAMETER);
-        CHECK(fnResCan(&bad_can) == ERROR_INVALID_PARAMETER);
+        CHECK(fnResCan(&bad_can) == ERROR_CANCELLED);
         CHECK(fnResCan(&junk_can) == ERROR_INVALID_PARAMETER);
 
         CHECK(fnStartMdns(NULL, &bad_mh) == ERROR_INVALID_PARAMETER);

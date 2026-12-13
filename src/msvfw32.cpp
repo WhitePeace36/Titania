@@ -38,7 +38,7 @@ namespace {
 
 /* ================================================================== VFW constants & structs */
 
-constexpr DWORD VFW_VERSION = 0x0001095Au;   /* Windows standard VideoForWindowsVersion() */
+constexpr DWORD VFW_VERSION = 0x010A00BEu;   /* Win11 26100 VideoForWindowsVersion() */
 constexpr DWORD ICVERSION_  = 0x0104u;
 
 constexpr DWORD mk_fourcc(char a, char b, char c, char d)
@@ -1838,6 +1838,7 @@ static HANDLE open_dll_driver(DWORD fccType, DWORD fccHandler, UINT wMode, const
 
 static bool lookup_drivers32_registry(DWORD fccType, DWORD fccHandler, std::u16string &out_path)
 {
+    DWORD saved_gle = tt_get_last_error();
     auto reg_get = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
     char val_a[10];
     val_a[0] = (char)(fccType & 0xFF);
@@ -1859,14 +1860,17 @@ static bool lookup_drivers32_registry(DWORD fccType, DWORD fccHandler, std::u16s
                           (const WCHAR *)val_w.c_str(), 2 /* RRF_RT_REG_SZ */, nullptr, buf, &sz);
         if (rc == 0 && buf[0]) {
             out_path = (const char16_t *)buf;
+            tt_set_last_error(saved_gle);
             return true;
         }
     }
     auto get_ini = lookup_api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("kernel32", "GetPrivateProfileStringW");
     if (get_ini && get_ini((const WCHAR *)u"Drivers32", (const WCHAR *)val_w.c_str(), (const WCHAR *)u"", buf, MAX_PATH, (const WCHAR *)u"system.ini") > 0 && buf[0]) {
         out_path = (const char16_t *)buf;
+        tt_set_last_error(saved_gle);
         return true;
     }
+    tt_set_last_error(saved_gle);
     return false;
 }
 
@@ -2151,28 +2155,29 @@ static WINAPI BOOL tt_ICInstall(DWORD fccType, DWORD fccHandler, LPARAM lParam, 
     DWORD fh = fourcc_lower(fccHandler);
     if (!ft || !fh) return FALSE;
 
-    UINT kind = wFlags & 0x00FFu;
     InstalledCodec entry{};
     entry.fccType = ft;
     entry.fccHandler = fh;
     entry.flags = wFlags;
 
-    if (kind == ICINSTALL_FUNCTION_) {
+    if (wFlags & ICINSTALL_FUNCTION_) {
         if (!lParam) return FALSE;
         entry.proc = (DRIVERPROC_)lParam;
-    } else if (kind == ICINSTALL_DRIVER_) {
+    } else if (wFlags & ICINSTALL_DRIVER_) {
         if (!lParam) return FALSE;
         if (wFlags & ICINSTALL_UNICODE_) {
             const WCHAR *ws = (const WCHAR *)lParam;
-            if (!ws[0]) return FALSE;
-            entry.driver_path = (const char16_t *)ws;
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(ws, 4096, &len) || len == 0) return FALSE;
+            entry.driver_path.assign((const char16_t *)ws, len);
         } else {
             const char *as = (const char *)lParam;
-            if (!as[0]) return FALSE;
-            entry.driver_path = mb_to_u16(as);
+            size_t len = 0;
+            if (!tt_safe_cstrnlen(as, 4096, &len) || len == 0) return FALSE;
+            entry.driver_path = mb_to_u16(std::string(as, len).c_str());
             if (entry.driver_path.empty()) return FALSE;
         }
-    } else if (kind == ICINSTALL_HDRV_) {
+    } else if (wFlags & ICINSTALL_HDRV_) {
         if (!lParam) return FALSE;
         entry.hdrv = (HANDLE)lParam;
     } else {
@@ -2180,8 +2185,15 @@ static WINAPI BOOL tt_ICInstall(DWORD fccType, DWORD fccHandler, LPARAM lParam, 
     }
 
     if (szDesc) {
-        if (wFlags & ICINSTALL_UNICODE_) entry.desc = (const char16_t *)(const WCHAR *)szDesc;
-        else entry.desc = mb_to_u16(szDesc);
+        if (wFlags & ICINSTALL_UNICODE_) {
+            size_t len = 0;
+            if (tt_safe_cwcsnlen((const WCHAR *)szDesc, 4096, &len))
+                entry.desc.assign((const char16_t *)(const WCHAR *)szDesc, len);
+        } else {
+            size_t len = 0;
+            if (tt_safe_cstrnlen(szDesc, 4096, &len))
+                entry.desc = mb_to_u16(std::string(szDesc, len).c_str());
+        }
     }
 
     tt::ScopedLock l(g_ic_lock);
@@ -2204,10 +2216,10 @@ static WINAPI BOOL tt_ICRemove(DWORD fccType, DWORD fccHandler, UINT wFlags)
     for (auto it = g_installed.begin(); it != g_installed.end(); ++it) {
         if (it->fccType == ft && it->fccHandler == fh) {
             g_installed.erase(it);
-            return TRUE;
+            break;
         }
     }
-    return FALSE;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
@@ -2282,9 +2294,29 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
     return FALSE;
 }
 
+static bool is_exec_ptr(const void *p)
+{
+    if (!p) return false;
+    struct MBI_ { void *BaseAddress; void *AllocationBase; DWORD AllocationProtect;
+#if TT_64
+        DWORD Alignment1;
+#endif
+        SIZE_T RegionSize; DWORD State; DWORD Protect; DWORD Type;
+#if TT_64
+        DWORD Alignment2;
+#endif
+    };
+    using vq_fn = SIZE_T (WINAPI *)(const void *, MBI_ *, SIZE_T);
+    static vq_fn vq = (vq_fn)tt_builtin_lookup("kernel32", "VirtualQuery");
+    if (!vq) return tt_mem_readable(p, 1);
+    MBI_ mbi{};
+    if (vq(p, &mbi, sizeof(mbi)) < sizeof(mbi)) return false;
+    return mbi.State == 0x1000u /* MEM_COMMIT */ && (mbi.Protect & 0xF0u /* PAGE_EXECUTE* */) != 0;
+}
+
 static WINAPI HANDLE tt_ICOpenFunction(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVERPROC_ lpfnHandler)
 {
-    if (!lpfnHandler) return nullptr;
+    if (!is_exec_ptr((const void *)lpfnHandler)) return nullptr;
     return open_with_proc(fourcc_lower(fccType), fourcc_lower(fccHandler), wMode, lpfnHandler, nullptr, {});
 }
 
@@ -2319,14 +2351,14 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
         }
     }
     if (has_inst) {
-        UINT kind = found.flags & 0x00FFu;
-        if (kind == ICINSTALL_FUNCTION_) {
+        if (found.flags & ICINSTALL_FUNCTION_) {
+            if (!is_exec_ptr((const void *)found.proc)) return nullptr;
             return open_with_proc(ft, fh, wMode, found.proc, nullptr, {});
         }
-        if (kind == ICINSTALL_DRIVER_) {
+        if (found.flags & ICINSTALL_DRIVER_) {
             return open_dll_driver(ft, fh, wMode, found.driver_path);
         }
-        if (kind == ICINSTALL_HDRV_) {
+        if (found.flags & ICINSTALL_HDRV_) {
             auto *e = new (std::nothrow) HicEntry();
             if (!e) return nullptr;
             e->fccType = ft;
@@ -2414,13 +2446,13 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
 
 static WINAPI LRESULT tt_ICGetInfo(HANDLE hic, ICINFO_ *picinfo, DWORD cb)
 {
-    if (!picinfo || cb < sizeof(DWORD)) return 0;
+    if (!picinfo || cb < sizeof(DWORD) || !tt_mem_writable(picinfo, std::min<size_t>(cb, sizeof(ICINFO_)))) return 0;
     DWORD ft = 0, fh = 0;
     std::u16string drv_name;
     {
         tt::ScopedLock l(g_ic_lock);
         HicEntry *e = find_hic_locked(hic);
-        if (!e) return 0;
+        if (!e) return (hic && cb >= sizeof(ICINFO_)) ? ICERR_BADHANDLE_ : 0;
         ft = e->fccType;
         fh = e->fccHandler;
         drv_name = e->driver_name;
@@ -2476,6 +2508,8 @@ static HANDLE try_locate_handler(DWORD fccType, DWORD fccHandler, WORD wFlags,
 static WINAPI HANDLE tt_ICLocate(DWORD fccType, DWORD fccHandler, BITMAPINFOHEADER_ *lpbiIn,
                                  BITMAPINFOHEADER_ *lpbiOut, WORD wFlags)
 {
+    if (lpbiIn && !tt_mem_readable(lpbiIn, sizeof(BITMAPINFOHEADER_))) return nullptr;
+    if (lpbiOut && !tt_mem_readable(lpbiOut, sizeof(BITMAPINFOHEADER_))) return nullptr;
     DWORD ft = fourcc_lower(fccType);
     if (!ft) ft = ICTYPE_VIDEO_;
 
@@ -2655,7 +2689,8 @@ static CDECL DWORD tt_ICDraw(HANDLE hic, DWORD dwFlags, void *lpFormat, void *lp
 static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *lpbiIn, void *lpBits, BITMAPINFO_ *lpbiOut)
 {
     (void)uiFlags;
-    if (!lpbiIn || lpbiIn->bmiHeader.biSize < sizeof(BITMAPINFOHEADER_)) return nullptr;
+    if (!lpbiIn || !tt_mem_readable(lpbiIn, sizeof(BITMAPINFOHEADER_)) || lpbiIn->bmiHeader.biSize < sizeof(BITMAPINFOHEADER_)) return nullptr;
+    if (lpbiOut && !tt_mem_readable(lpbiOut, sizeof(BITMAPINFOHEADER_))) return nullptr;
     size_t in_hdr_sz = dib_header_bytes(&lpbiIn->bmiHeader);
     if (!in_hdr_sz) return nullptr;
     if (!lpBits) lpBits = (uint8_t *)lpbiIn + in_hdr_sz;
@@ -3380,7 +3415,7 @@ static WINAPI LRESULT tt_DrawDibProfileDisplay(BITMAPINFOHEADER_ *lpbi)
 {
     if (lpbi) {
         uint32_t w = 0, h = 0;
-        if (!dib_dims(lpbi, &w, &h)) return 0;
+        if (!dib_dims(lpbi, &w, &h)) return (LRESULT)-1;
     }
     return PD_CAN_DRAW_DIB_ | PD_CAN_STRETCHDIB_ | PD_STRETCHDIB_1_1_OK_ | PD_STRETCHDIB_1_2_OK_ | PD_STRETCHDIB_1_N_OK_;
 }
@@ -3528,7 +3563,11 @@ static CDECL HWND tt_MCIWndCreateW(HWND hwndParent, HINSTANCE hInstance, DWORD d
     }
     MciWndCreateParam param{};
     param.styles = dwStyle & 0x0000FFFFu;
-    if (szFile && szFile[0]) param.file = (const char16_t *)szFile;
+    if (szFile) {
+        size_t flen = 0;
+        if (tt_safe_cwcsnlen(szFile, 4096, &flen) && flen > 0)
+            param.file.assign((const char16_t *)szFile, flen);
+    }
     if (!hInstance) {
         auto get_mod = lookup_api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW");
         if (get_mod) hInstance = get_mod(nullptr);

@@ -532,6 +532,7 @@ DWORD query_to(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **ou
 static WINAPI LONG tt_DnsQuery_UTF8(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
+    if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
     size_t slen = 0;
     if (!name || !tt_safe_cstrnlen(name, 512, &slen)) return ERROR_INVALID_PARAMETER;
     if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
@@ -540,6 +541,7 @@ static WINAPI LONG tt_DnsQuery_UTF8(const char *name, WORD type, DWORD opts, voi
 static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
+    if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
     size_t wlen = 0;
     if (!name || !tt_safe_cwcsnlen(name, 512, &wlen)) return ERROR_INVALID_PARAMETER;
     if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
@@ -550,6 +552,7 @@ static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void 
 static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
+    if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
     size_t slen = 0;
     if (!name || !tt_safe_cstrnlen(name, 512, &slen)) return ERROR_INVALID_PARAMETER;
     if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
@@ -654,8 +657,8 @@ DWORD validate(const char16_t *name, int format)
         if (st & DOT) return ERROR_INVALID_NAME_;
         [[fallthrough]];
     case DnsNameDomain_: case DnsNameHostnameFull_:
-        if (st & (EXT | UND)) return DNS_ERROR_NON_RFC_NAME_;
         if (st & (SPACE | INV | AST)) return DNS_ERROR_INVALID_NAME_CHAR_;
+        if (st & (EXT | UND)) return DNS_ERROR_NON_RFC_NAME_;
         return 0;
     case DnsNameWildcard_:
         if (!(st & NONNUM) && (st & NUM)) return ERROR_INVALID_NAME_;
@@ -807,16 +810,29 @@ bool spawn(DWORD (WINAPI *fn)(void *), void *arg)
 
 static WINAPI LONG tt_DnsValidateName_W(const WCHAR *name, int format)
 {
-    if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 123 /* ERROR_INVALID_NAME */; }
+    if (!name) return ERROR_INVALID_NAME_;
+    size_t wlen = 0;
+    if (!tt_safe_cwcsnlen(name, 512, &wlen)) return ERROR_INVALID_NAME_;
+    if (wlen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_NAME_; }
     return (LONG)validate((const char16_t *)name, format);
 }
 static WINAPI LONG tt_DnsValidateName_A(const char *name, int format) { if (!name) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_ANSI).c_str(), format); }
 static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format) { if (!name) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_UTF8).c_str(), format); }
-/* case-insensitive, trailing dots ignored; NULL equals only NULL */
-static WINAPI BOOL tt_DnsNameCompare_W(const WCHAR *a, const WCHAR *b) { return name_eq((const char16_t *)a, (const char16_t *)b); }
+/* case-insensitive, trailing dots ignored; NULL equals only NULL; identical pointers match without deref */
+static WINAPI BOOL tt_DnsNameCompare_W(const WCHAR *a, const WCHAR *b)
+{
+    if (a == b) return TRUE;
+    if (!a || !b) return FALSE;
+    size_t la = 0, lb = 0;
+    if (!tt_safe_cwcsnlen(a, 1024, &la) || !tt_safe_cwcsnlen(b, 1024, &lb)) return FALSE;
+    return name_eq((const char16_t *)a, (const char16_t *)b);
+}
 static WINAPI BOOL tt_DnsNameCompare_A(const char *a, const char *b)
 {
-    if (!a || !b) return !a && !b;
+    if (a == b) return TRUE;
+    if (!a || !b) return FALSE;
+    size_t la = 0, lb = 0;
+    if (!tt_safe_cstrnlen(a, 1024, &la) || !tt_safe_cstrnlen(b, 1024, &lb)) return FALSE;
     return name_eq(to16(a, CS_ANSI).c_str(), to16(b, CS_ANSI).c_str());
 }
 /* the resolver cache is Winsock's getaddrinfo cache (ws2_32_dns.cpp); flushing it always works. DNS names are
@@ -874,18 +890,25 @@ static WINAPI BOOL tt_DnsGetCacheDataTable(DNS_CACHE_ENTRY_ **out)
     *out = head;
     return TRUE;
 }
-/* DnsCharSetUnicode 1, Utf8 2, Ansi 3 */
+/* DnsCharSetUnicode 1, Utf8 2, Ansi 3; Windows defaults unknown charset values rather than failing */
+static int norm_dns_charset(int cs) { return (cs >= CS_UNICODE && cs <= CS_ANSI) ? cs : CS_UNICODE; }
 static WINAPI DNS_RECORD_ *tt_DnsRecordCopyEx(DNS_RECORD_ *src, int in, int out)
 {
-    if (!src || in < CS_UNICODE || in > CS_ANSI || out < CS_UNICODE || out > CS_ANSI) return nullptr;
-    return copy_record(src, in, out);
+    if (!src || !tt_mem_readable(src, offsetof(DNS_RECORD_, Data))) return nullptr;
+    if (!tt_mem_readable(&src->Data, src->wDataLength)) return nullptr;
+    return copy_record(src, norm_dns_charset(in), norm_dns_charset(out));
 }
 static WINAPI DNS_RECORD_ *tt_DnsRecordSetCopyEx(DNS_RECORD_ *src, int in, int out)
 {
-    if (!src || in < CS_UNICODE || in > CS_ANSI || out < CS_UNICODE || out > CS_ANSI) return nullptr;
+    if (!src) return nullptr;
+    int cin = norm_dns_charset(in), cout = norm_dns_charset(out);
     DNS_RECORD_ *head = nullptr, **tail = &head;
     for (DNS_RECORD_ *s = src; s; s = s->pNext) {
-        DNS_RECORD_ *r = copy_record(s, in, out);
+        if (!tt_mem_readable(s, offsetof(DNS_RECORD_, Data)) || !tt_mem_readable(&s->Data, s->wDataLength)) {
+            free_list(head);
+            return nullptr;
+        }
+        DNS_RECORD_ *r = copy_record(s, cin, cout);
         if (!r) { free_list(head); return nullptr; }
         *tail = r; tail = &r->pNext;
     }
@@ -991,7 +1014,6 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
     if (!tt_mem_readable(msg, len) || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;
     DNS_HEADER_ h; memcpy(&h, msg, sizeof h);
-    if (!h.QuestionCount && !h.AnswerCount && !h.NameServerCount && !h.AdditionalCount) return DNS_ERROR_BAD_PACKET_;
     wire w{ msg, len };
     size_t p = sizeof h;
     std::string name;
@@ -1090,7 +1112,9 @@ static WINAPI BOOL tt_DnsWriteQuestionToBuffer_W(void *buf, DWORD *size, const W
     if (!name || !tt_safe_wcsnlen(name, 1024, &wlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (wlen >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
     std::u16string u16((const char16_t *)name, wlen);
-    return write_question((BYTE *)buf, size, to8(u16.c_str(), CS_UNICODE), type, xid, recurse);
+    BOOL ok = write_question((BYTE *)buf, size, to8(u16.c_str(), CS_UNICODE), type, xid, recurse);
+    if (ok && wlen == 0) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return ok;
 }
 static WINAPI BOOL tt_DnsWriteQuestionToBuffer_UTF8(void *buf, DWORD *size, const char *name, WORD type, WORD xid, BOOL recurse)
 {
@@ -1411,12 +1435,20 @@ static WINAPI DNS_SERVICE_INSTANCE_ *tt_DnsServiceConstructInstance(
     const WCHAR *name, const WCHAR *host, const DWORD *ip4, const void *ip6,
     WORD port, WORD priority, WORD weight, DWORD count, const WCHAR **keys, const WCHAR **values)
 {
+    size_t nlen = 0, hlen = 0;
+    if (!name || !tt_safe_cwcsnlen(name, 1024, &nlen) || nlen == 0) return nullptr;
+    if (host && !tt_safe_cwcsnlen(host, 1024, &hlen)) return nullptr;
+    if (ip4 && !tt_mem_readable(ip4, sizeof(DWORD))) return nullptr;
+    if (ip6 && !tt_mem_readable(ip6, 16)) return nullptr;
     if (count > 0 && (!keys || !values || count > 65536)) return nullptr;
+    if (count > 0 && (!tt_mem_readable(keys, (size_t)count * sizeof(WCHAR *)) ||
+                      !tt_mem_readable(values, (size_t)count * sizeof(WCHAR *))))
+        return nullptr;
     DNS_SERVICE_INSTANCE_ *inst = (DNS_SERVICE_INSTANCE_ *)calloc(1, sizeof *inst);
     if (!inst) return nullptr;
     dns_svc_inst_register(inst);
 
-    if (name && !(inst->pszInstanceName = dup_wstr(name))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
+    if (!(inst->pszInstanceName = dup_wstr(name))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
     if (host && !(inst->pszHostName = dup_wstr(host))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
     if (ip4) {
         inst->ip4Address = (DWORD *)malloc(sizeof(DWORD));
@@ -1437,8 +1469,17 @@ static WINAPI DNS_SERVICE_INSTANCE_ *tt_DnsServiceConstructInstance(
         inst->values = (WCHAR **)calloc(count, sizeof(WCHAR *));
         if (!inst->keys || !inst->values) { tt_DnsServiceFreeInstance(inst); return nullptr; }
         for (DWORD i = 0; i < count; i++) {
-            if (keys[i] && !(inst->keys[i] = dup_wstr(keys[i]))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
-            if (values[i] && !(inst->values[i] = dup_wstr(values[i]))) { tt_DnsServiceFreeInstance(inst); return nullptr; }
+            size_t klen = 0, vlen = 0;
+            if (keys[i]) {
+                if (!tt_safe_cwcsnlen(keys[i], 1024, &klen) || !(inst->keys[i] = dup_wstr(keys[i]))) {
+                    tt_DnsServiceFreeInstance(inst); return nullptr;
+                }
+            }
+            if (values[i]) {
+                if (!tt_safe_cwcsnlen(values[i], 1024, &vlen) || !(inst->values[i] = dup_wstr(values[i]))) {
+                    tt_DnsServiceFreeInstance(inst); return nullptr;
+                }
+            }
         }
     }
     return inst;
@@ -3473,6 +3514,10 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
 
 static WINAPI LONG tt_DnsServiceBrowseCancel(DNS_SERVICE_CANCEL_ *pCancelHandle)
 {
+    if (!pCancelHandle || !tt_mem_readable(pCancelHandle, sizeof *pCancelHandle)) return ERROR_INVALID_PARAMETER;
+    void *raw = nullptr;
+    memcpy(&raw, &pCancelHandle->reserved, sizeof raw);
+    if (!raw) return (LONG)ERROR_CANCELLED_;
     uint32_t tok = 0;
     if (!decode_cancel_token(pCancelHandle, SD_TAG_BROWSE_, tok)) return ERROR_INVALID_PARAMETER;
 
@@ -3590,6 +3635,10 @@ static WINAPI DWORD tt_DnsServiceRegister(DNS_SERVICE_REGISTER_REQUEST_ *pReques
 
 static WINAPI DWORD tt_DnsServiceRegisterCancel(DNS_SERVICE_CANCEL_ *pCancelHandle)
 {
+    if (!pCancelHandle || !tt_mem_readable(pCancelHandle, sizeof *pCancelHandle)) return ERROR_INVALID_PARAMETER;
+    void *raw = nullptr;
+    memcpy(&raw, &pCancelHandle->reserved, sizeof raw);
+    if (!raw) return (DWORD)ERROR_CANCELLED_;
     uint32_t tok = 0;
     if (!decode_cancel_token(pCancelHandle, SD_TAG_REGISTER_, tok)) return ERROR_INVALID_PARAMETER;
 
@@ -3847,6 +3896,10 @@ static WINAPI LONG tt_DnsServiceResolve(DNS_SERVICE_RESOLVE_REQUEST_ *pRequest, 
 
 static WINAPI LONG tt_DnsServiceResolveCancel(DNS_SERVICE_CANCEL_ *pCancelHandle)
 {
+    if (!pCancelHandle || !tt_mem_readable(pCancelHandle, sizeof *pCancelHandle)) return ERROR_INVALID_PARAMETER;
+    void *raw = nullptr;
+    memcpy(&raw, &pCancelHandle->reserved, sizeof raw);
+    if (!raw) return (LONG)ERROR_CANCELLED_;
     uint32_t tok = 0;
     if (!decode_cancel_token(pCancelHandle, SD_TAG_RESOLVE_, tok)) return ERROR_INVALID_PARAMETER;
 
@@ -4804,7 +4857,8 @@ static WINAPI const char *tt_DnsStatusString(LONG status)
 }
 static WINAPI BOOL tt_DnsNameCompare_UTF8(const char *a, const char *b)
 {
-    if (!a || !b) return (!a && !b) ? TRUE : FALSE;
+    if (a == b) return TRUE;
+    if (!a || !b) return FALSE;
     std::u16string ua, ub;
     if (!read_dns_input_str(a, 0, CS_UTF8, ua) || !read_dns_input_str(b, 0, CS_UTF8, ub)) return FALSE;
     return name_eq(ua.c_str(), ub.c_str()) ? TRUE : FALSE;

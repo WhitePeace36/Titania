@@ -1037,3 +1037,17 @@ src/sync.cpp              ^(sync|security|wave_871)\b
 src/shobj.cpp             ^(sync|security|wave_871)\b
 src/ntdll_obj.cpp         ^(ntdll|security|sync|wave_871)\b
 src/ntdll_vm.cpp          ^(ntdll|vm|security|wave_871)\b
+
+# Wave 872 (Win11 26100 matrix error-code, GLE & crash parity: winsqlite3, mpr, hid, ncrypt, nddeapi, msvfw32, dnsapi, odbccp32)
+tests/wave_872.c          ^wave_872\b
+src/winsqlite3.cpp        ^(p4_db_459|wave_859|hardening_safe_cstrnlen_481|wave_872)\b
+src/mpr.cpp               ^(netapi32|wave_857|wave_859b|wave_872)\b
+src/hid.cpp               ^(hid|wave_872)\b
+src/crypto_cng.inc        ^(bcrypt|ncrypt|security|p2_sec_439|wine_impl_cng_dbg_tapi_473|wave_872)\b
+src/crypto_cng_props.inc  ^(bcrypt|ncrypt|security|p2_sec_439|wine_impl_cng_dbg_tapi_473|wave_872)\b
+src/crypto_cng_asym.inc   ^(bcrypt|ncrypt|security|p2_sec_439|wine_impl_cng_dbg_tapi_473|wave_872)\b
+src/crypto_ncrypt.inc     ^(ncrypt|p2_sec_439|wine_impl_cng_dbg_tapi_473|wave_872)\b
+src/p4_satellites.cpp     ^(p4_other_460|hardening_safe_cstrnlen_481|wave_872)\b
+src/msvfw32.cpp           ^(dshow|dshow_conf_600|wave_872)\b
+src/dnsapi.cpp            ^(iphlpapi|nsi_dns|wave_859|win26100_errcodes_786|wave_872)\b
+src/odbc32.cpp            ^(p4_db_459|wave_865|wave_872)\b

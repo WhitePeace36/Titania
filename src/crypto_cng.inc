@@ -484,9 +484,9 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     void *z = nullptr; memcpy(out, &z, sizeof z);
     if (!id || !*id) return ST_INVALID_PARAMETER;
+    if (flags & ~(0x8u | 0x20u | 0x40u)) return ST_INVALID_PARAMETER;
     /* the primitive provider is the only one: "Microsoft Primitive Provider" (or NULL) */
     if (impl && *impl && !wieq(impl, "Microsoft Primitive Provider")) return ST_NOT_FOUND;
-    if (flags & ~(0x1u | 0x8u | 0x20u | 0x40u)) return ST_INVALID_PARAMETER;
     /* other supported flags (BCRYPT_PROV_DISPATCH, BCRYPT_MULTI_FLAG) have no effect here */
     std::string n = wstr8(id);
     /* names are matched exactly as Windows does (case-insensitive is not documented, but apps rely on
@@ -520,10 +520,13 @@ static WINAPI NTSTATUS_ tt_BCryptCloseAlgorithmProvider(void *h, ULONG flags)
 static WINAPI NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG flags)
 {
     /* BCRYPT_RNG_USE_ENTROPY_IN_BUFFER is ignored, as on Windows 8+ */
-    if (!(flags & 0x2)) {
+    if (flags & 0x2) {
+        if (alg != nullptr || (flags & ~0x3u)) return ST_INVALID_PARAMETER;
+    } else {
         ref<cng_alg> a(small_handle(alg) ? nullptr : alg_get(alg));
         cng_alg *pa = small_handle(alg) ? pseudo_alg((uintptr_t)alg) : a.get();
         if (!pa || pa->d->cls != CLS_RNG) return ST_INVALID_HANDLE;
+        if (flags & ~0x3u) return ST_INVALID_PARAMETER;
     }
     if (!buf) return ST_INVALID_PARAMETER;   /* even for 0 bytes (Wine's tests record it) */
     for (ULONG got = 0; got < n;) {   /* getrandom returns at most 32 MiB at a time */

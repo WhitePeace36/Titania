@@ -449,7 +449,6 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *nam
 {
     if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
     ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
-    if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     std::string n = KSP;
     if (name) {
         size_t nlen = 0;
@@ -467,6 +466,7 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *nam
             return NTE_DEVICE_NOT_FOUND__;
         return (LONG)0xC0000225 /* STATUS_NOT_FOUND */;
     }
+    if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     ULONG_PTR pv = (ULONG_PTR)nc_prov_new();
     memcpy(out, &pv, sizeof pv);
     return 0;
@@ -542,6 +542,7 @@ static WINAPI LONG tt_NCryptFinalizeKey(ULONG_PTR h, DWORD flags)
 static WINAPI LONG tt_NCryptOpenKey(ULONG_PTR prov, ULONG_PTR *out, const WCHAR *name, DWORD keyspec, DWORD flags)
 {
     (void)keyspec;
+    if (!prov && (!out || !name)) return NTE_INVALID_PARAMETER__;
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !name) return RPC_NULL_REF;
@@ -943,6 +944,7 @@ LONG export_allowed(const nc_key *k, const WCHAR *type, bool encrypted)
 } // namespace
 static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WCHAR *type, nc_buffer_desc *params, ULONG_PTR *out, BYTE *data, DWORD n, DWORD flags)
 {
+    if (!prov && (!out || !type || !data)) return NTE_INVALID_PARAMETER__;
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !type) return RPC_NULL_REF;
@@ -1029,6 +1031,7 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
 }
 static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR *type, nc_buffer_desc *params, BYTE *out, DWORD cb, DWORD *res, DWORD flags)
 {
+    if (!h && (!type || !res)) return NTE_INVALID_PARAMETER__;
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!type || !res) return RPC_NULL_REF;
@@ -1576,7 +1579,7 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunction(ULONG table, const WCHAR *ct
     cng_cfg_init_locked(st);
     std::string cu = cng_upper(ctx_s);
     if (st.contexts.find(cng_ctx_key(table, cu)) == st.contexts.end())
-        st.contexts[cng_ctx_key(table, cu)] = { ctx_s, 0 };
+        return (NTSTATUS_)0xC0000225u /* STATUS_NOT_FOUND */;
     auto &vec = st.ctx_funcs[{ table, cu, iface }];
     std::string fu = cng_upper(func_s);
     for (auto it = vec.begin(); it != vec.end(); ++it) {
@@ -1623,7 +1626,10 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunctionProvider(ULONG table, const W
     auto &st = cng_cfg();
     tt::ScopedLock lk(st.lock);
     cng_cfg_init_locked(st);
-    auto &vec = st.func_provs[cng_fp_key(table, cng_upper(ctx_s), iface, cng_upper(func_s))];
+    std::string cu = cng_upper(ctx_s);
+    if (st.contexts.find(cng_ctx_key(table, cu)) == st.contexts.end())
+        return (NTSTATUS_)0xC0000225u /* STATUS_NOT_FOUND */;
+    auto &vec = st.func_provs[cng_fp_key(table, cu, iface, cng_upper(func_s))];
     std::string pu = cng_upper(prov_s);
     for (auto it = vec.begin(); it != vec.end(); ++it) {
         if (cng_upper(*it) == pu) { vec.erase(it); break; }

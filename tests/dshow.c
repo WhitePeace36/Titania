@@ -2398,8 +2398,8 @@ static void test_msvfw32(void)
     DWORD (WINAPI *fn_VfwVer)(void) = (void *)GetProcAddress(mod, "VideoForWindowsVersion");
     DWORD (WINAPI *fn_ord2)(void) = (void *)GetProcAddress(mod, MAKEINTRESOURCEA(2));
     CHECK(fn_VfwVer != NULL && fn_ord2 != NULL);
-    if (fn_VfwVer) CHECK(fn_VfwVer() == 0x0001095Au);
-    if (fn_ord2) CHECK(fn_ord2() == 0x0001095Au);
+    if (fn_VfwVer) CHECK(fn_VfwVer() == 0x010A00BEu);
+    if (fn_ord2) CHECK(fn_ord2() == 0x010A00BEu);
 
     /* Resolve DrawDib* and IC* entry points */
     HDRAWDIB (WINAPI *fn_DrawDibOpen)(void) = (void *)GetProcAddress(mod, "DrawDibOpen");
@@ -2659,7 +2659,7 @@ static void test_msvfw32(void)
         if (hloc) CHECK(fn_ICClose(hloc) == ICERR_OK);
 
         CHECK(fn_ICRemove(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), 0));
-        CHECK(!fn_ICRemove(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), 0));
+        CHECK(fn_ICRemove(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), 0)); /* Win11 ICRemove returns TRUE even if absent */
         CHECK(fn_ICOpen(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), ICMODE_DECOMPRESS) == NULL);
 
         /* ICOpenFunction directly */

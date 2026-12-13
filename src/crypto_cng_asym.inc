@@ -999,6 +999,7 @@ static bool aes_wrap(cng_key *kek, bool wrap, const BYTE *in, size_t n, std::vec
 }
 static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WCHAR *type, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
+    if (!type || !res) return ST_INVALID_PARAMETER;
     std::vector<unsigned char> v;
     NTSTATUS_ st;
     ref<cng_akey> ak(akey_get(key));
@@ -1006,7 +1007,6 @@ static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WC
     ref<cng_key> wk(export_key ? key_get(export_key) : nullptr);
     if (!ak && !sk) st = ST_INVALID_HANDLE;
     else if (export_key && !wk) st = ST_INVALID_HANDLE;
-    else if (!type || !res) st = ST_INVALID_PARAMETER;
     else if (ak) st = !ak->finalized ? ST_INVALID_HANDLE : export_key ? ST_NOT_SUPPORTED : export_akey(ak.get(), type, v);
     else if (sk->d->cls != CLS_CIPHER) st = ST_NOT_SUPPORTED;
     else if (blob_is(type, "KeyDataBlob")) {   /* BCRYPT_KEY_DATA_BLOB_HEADER: 'KDBM', version 1, key length */
@@ -1226,8 +1226,9 @@ static NTSTATUS_ derive(cng_secret *s, const WCHAR *kdf, const bc_buffer_desc *p
 }
 static WINAPI NTSTATUS_ tt_BCryptDeriveKey(void *secret, const WCHAR *kdf, void *params, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
+    if (!kdf || !res) return ST_INVALID_PARAMETER;
     ref<cng_secret> s(obj_get<cng_secret>(secret, MAGIC_SECRET));
-    NTSTATUS_ st = !s ? ST_INVALID_HANDLE : !kdf ? ST_INVALID_PARAMETER : derive(s.get(), kdf, (const bc_buffer_desc *)params, out, cb, res, flags);
+    NTSTATUS_ st = !s ? ST_INVALID_HANDLE : derive(s.get(), kdf, (const bc_buffer_desc *)params, out, cb, res, flags);
     if (tt_debug) {   /* the parameter list: buffer types and sizes, the hash name; no key material */
         std::string pl;
         const bc_buffer_desc *d = (const bc_buffer_desc *)params;
@@ -1297,6 +1298,7 @@ static NTSTATUS_ key_derivation(cng_key *k, const bc_buffer_desc *params, BYTE *
 }
 static WINAPI NTSTATUS_ tt_BCryptKeyDerivation(void *key, void *params, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
+    if (!out || !cb || !res) return ST_INVALID_PARAMETER;
     ref<cng_key> k(key_get(key));
     NTSTATUS_ st;
     if (!k || k->d->cls != CLS_KDF) st = ST_INVALID_HANDLE;
@@ -1306,23 +1308,23 @@ static WINAPI NTSTATUS_ tt_BCryptKeyDerivation(void *key, void *params, BYTE *ou
 }
 static WINAPI NTSTATUS_ tt_BCryptDeriveKeyPBKDF2(void *prf, BYTE *pw, ULONG cbpw, BYTE *salt, ULONG cbsalt, ULONGLONG iter, BYTE *out, ULONG cbout, ULONG flags)
 {
+    /* dwFlags is reserved (must be 0); an empty output is invalid too */
+    if (!out || !cbout || !iter || flags || (cbpw && !pw) || (cbsalt && !salt)) return ST_INVALID_PARAMETER;
     ref<cng_alg> held(small_handle(prf) ? nullptr : alg_get(prf));
     cng_alg *a = small_handle(prf) ? pseudo_alg((uintptr_t)prf) : held.get();
     if (!a || a->d->cls != CLS_HASH || !a->hmac) return ST_INVALID_HANDLE;
-    /* dwFlags is reserved (must be 0); an empty output is invalid too */
-    if (!out || !cbout || !iter || flags || (cbpw && !pw) || (cbsalt && !salt)) return ST_INVALID_PARAMETER;
     return pbkdf2(a->d->hash, pw, cbpw, salt, cbsalt, iter, out, cbout) ? ST_OK : ST_INVALID_PARAMETER;
 }
 /* BCryptDeriveKeyCapi: CryptDeriveKey's key from a finished hash value */
 static WINAPI NTSTATUS_ tt_BCryptDeriveKeyCapi(void *hash, void *target, BYTE *out, ULONG cb, ULONG flags)
 {
+    if (!out || !cb || flags) return ST_INVALID_PARAMETER;   /* dwFlags is reserved */
     ref<cng_hash> h(hash_get(hash));
     if (!h) return ST_INVALID_HANDLE;
     if (h->hmac || h->mac || h->d->hash > H_SHA512) return ST_INVALID_PARAMETER;
     ref<cng_alg> held(target && !small_handle(target) ? alg_get(target) : nullptr);
     cng_alg *t = !target ? nullptr : small_handle(target) ? pseudo_alg((uintptr_t)target) : held.get();
     if (target && (!t || t->d->cls != CLS_CIPHER)) return ST_INVALID_HANDLE;
-    if (!out || !cb) return ST_INVALID_PARAMETER;   /* dwFlags is reserved */
     unsigned hl = h->size();
     if (cb > 2 * hl) return ST_INVALID_PARAMETER;
     unsigned char hv[64];
@@ -1386,12 +1388,12 @@ static ULONG sig_len(cng_akey *k)
 }
 static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG cbin, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
+    if (!res) return ST_INVALID_PARAMETER;
     ref<cng_akey> k(akey_get(key));
     NTSTATUS_ st = ST_OK;
     if (!k) st = ST_INVALID_HANDLE;
     else if (k->kind == AK_ECDH || k->kind == AK_DH) st = ST_NOT_SUPPORTED;
     else if (!k->finalized) st = ST_INVALID_HANDLE;
-    else if (!res) st = ST_INVALID_PARAMETER;
     else {
         ULONG need = sig_len(k.get());
         *res = need;

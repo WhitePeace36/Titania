@@ -94,85 +94,9 @@ static std::string lower_str(std::string s)
 }
 
 /* ==================================================================
- * 1. NDDEAPI (26 exports) - Real Network DDE Share & Trusted Share Table
+ * 1. NDDEAPI (26 exports) - Win11 26100 parity (NetDDE removed since Vista)
  * ================================================================== */
-static constexpr UINT NDDE_NO_ERROR              = 0;
-static constexpr UINT NDDE_ACCESS_DENIED         = 1;
-static constexpr UINT NDDE_BUF_TOO_SMALL         = 2;
-static constexpr UINT NDDE_ERROR_MORE_DATA       = 3;
-static constexpr UINT NDDE_INVALID_SERVER        = 4;
-static constexpr UINT NDDE_INVALID_SHARE         = 5;
-static constexpr UINT NDDE_INVALID_PARAMETER     = 6;
-static constexpr UINT NDDE_INVALID_LEVEL         = 7;
-static constexpr UINT NDDE_INVALID_PASSWORD      = 8;
-static constexpr UINT NDDE_INVALID_ITEMNAME      = 9;
-static constexpr UINT NDDE_INVALID_TOPIC         = 10;
-static constexpr UINT NDDE_INTERNAL_ERROR        = 11;
-static constexpr UINT NDDE_OUT_OF_MEMORY         = 12;
-static constexpr UINT NDDE_INVALID_APPNAME       = 13;
-static constexpr UINT NDDE_NOT_IMPLEMENTED       = 14;
-static constexpr UINT NDDE_SHARE_ALREADY_EXIST   = 15;
-static constexpr UINT NDDE_SHARE_NOT_EXIST       = 16;
-static constexpr UINT NDDE_INVALID_FILENAME      = 17;
-static constexpr UINT NDDE_NOT_RUNNING           = 18;
-static constexpr UINT NDDE_INVALID_WINDOW        = 19;
-static constexpr UINT NDDE_INVALID_SESSION       = 20;
-static constexpr UINT NDDE_INVALID_ITEM_LIST     = 21;
-static constexpr UINT NDDE_SHARE_DATA_CORRUPTED  = 22;
-static constexpr UINT NDDE_REGISTRY_ERROR        = 23;
-static constexpr UINT NDDE_CANT_ACCESS_SERVER    = 24;
-static constexpr UINT NDDE_INVALID_SPECIAL_COMMAND = 25;
-static constexpr UINT NDDE_INVALID_SECURITY_DESC = 26;
-static constexpr UINT NDDE_TRUST_SHARE_FAIL      = 27;
-
-struct NDDESHAREINFO_A {
-    LONG   lRevision;
-    LPSTR  lpszShareName;
-    LONG   lShareType;
-    LPSTR  lpszAppTopicList;
-    LONG   fSharedFlag;
-    LONG   fService;
-    LONG   fStartAppFlag;
-    LONG   nCmdShow;
-    LONG   qModifyId[2];
-    LONG   cNumItems;
-    LPSTR  lpszItemList;
-};
-
-struct NDDESHAREINFO_W {
-    LONG   lRevision;
-    LPWSTR lpszShareName;
-    LONG   lShareType;
-    LPWSTR lpszAppTopicList;
-    LONG   fSharedFlag;
-    LONG   fService;
-    LONG   fStartAppFlag;
-    LONG   nCmdShow;
-    LONG   qModifyId[2];
-    LONG   cNumItems;
-    LPWSTR lpszItemList;
-};
-
-struct DdeShareEntry {
-    LONG lRevision = 1;
-    std::string share_name;
-    LONG lShareType = 0;
-    std::vector<char> app_topic_list; /* double-NUL terminated ASCII pairs */
-    LONG fSharedFlag = 0;
-    LONG fService = 0;
-    LONG fStartAppFlag = 0;
-    LONG nCmdShow = 0;
-    LONG qModifyId[2] = { 1, 0 };
-    LONG cNumItems = 0;
-    std::vector<char> item_list;
-    std::vector<uint8_t> sec_desc;
-    bool trusted = false;
-    DWORD trust_options = 0;
-    DWORD serial_id[2] = { 1, 0 };
-};
-
-static pthread_mutex_t g_ndde_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::map<std::string, DdeShareEntry> g_ndde_shares;
+static constexpr UINT NDDE_NOT_IMPLEMENTED = 14;
 
 static bool ndde_valid_share_name(const std::string &name)
 {
@@ -184,81 +108,7 @@ static bool ndde_valid_share_name(const std::string &name)
     return true;
 }
 
-static bool ndde_read_str_a(LPCSTR s, std::string &out, size_t max_len = 4096)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &len)) return false;
-    out.assign(s, len);
-    return true;
-}
-
-static bool ndde_read_str_w(LPCWSTR s, std::string &out, size_t max_len = 4096)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_len, &len)) return false;
-    out.reserve(len);
-    for (size_t i = 0; i < len; i++) out.push_back(s[i] < 128 ? (char)s[i] : '?');
-    return true;
-}
-
-static bool ndde_read_items_a(LPCSTR list, std::vector<char> &out)
-{
-    out.clear();
-    if (!list) {
-        out.push_back('\0');
-        return true;
-    }
-    const char *p = list;
-    size_t total = 0;
-    bool saw_end = false;
-    while (total < 16384) {
-        size_t slen = 0;
-        if (!tt_safe_cstrnlen(p, 1024, &slen)) return false;
-        if (slen == 0) {
-            out.push_back('\0');
-            saw_end = true;
-            break;
-        }
-        if (total + slen + 1 > 16384) return false;
-        out.insert(out.end(), p, p + slen + 1);
-        p += slen + 1;
-        total += slen + 1;
-    }
-    return saw_end;
-}
-
-static bool ndde_read_items_w(LPCWSTR list, std::vector<char> &out)
-{
-    out.clear();
-    if (!list) {
-        out.push_back('\0');
-        return true;
-    }
-    const WCHAR *p = list;
-    size_t total = 0;
-    bool saw_end = false;
-    while (total < 16384) {
-        size_t slen = 0;
-        if (!tt_safe_cwcsnlen(p, 1024, &slen)) return false;
-        if (slen == 0) {
-            out.push_back('\0');
-            saw_end = true;
-            break;
-        }
-        if (total + slen + 1 > 16384) return false;
-        for (size_t i = 0; i < slen; i++) out.push_back(p[i] < 128 ? (char)p[i] : '?');
-        out.push_back('\0');
-        p += slen + 1;
-        total += slen + 1;
-    }
-    return saw_end;
-}
-
-static bool ndde_valid_apptopic_a(LPCSTR list, std::vector<char> *captured = nullptr)
+static bool ndde_valid_apptopic_a(LPCSTR list)
 {
     if (!list) return false;
     const char *p = list;
@@ -269,7 +119,6 @@ static bool ndde_valid_apptopic_a(LPCSTR list, std::vector<char> *captured = nul
         size_t slen = 0;
         if (!tt_safe_cstrnlen(p, 1024, &slen)) return false;
         if (slen == 0) {
-            total += 1;
             saw_end = true;
             break;
         }
@@ -279,24 +128,20 @@ static bool ndde_valid_apptopic_a(LPCSTR list, std::vector<char> *captured = nul
         p += slen + 1;
         total += slen + 1;
     }
-    if (!saw_end || pairs == 0) return false;
-    if (captured) captured->assign(list, list + total);
-    return true;
+    return saw_end && pairs > 0;
 }
 
-static bool ndde_valid_apptopic_w(LPCWSTR list, std::vector<char> *captured = nullptr)
+static bool ndde_valid_apptopic_w(LPCWSTR list)
 {
     if (!list) return false;
     const WCHAR *p = list;
     int pairs = 0;
-    std::vector<char> buf;
     size_t total_chars = 0;
     bool saw_end = false;
     while (total_chars < 4096) {
         size_t slen = 0;
         if (!tt_safe_cwcsnlen(p, 1024, &slen)) return false;
         if (slen == 0) {
-            buf.push_back('\0');
             saw_end = true;
             break;
         }
@@ -304,44 +149,13 @@ static bool ndde_valid_apptopic_w(LPCWSTR list, std::vector<char> *captured = nu
         for (size_t i = 0; i < slen; i++) {
             char ch = p[i] < 128 ? (char)p[i] : '?';
             if (ch == '|' && bar_pos == (size_t)-1) bar_pos = i;
-            buf.push_back(ch);
         }
-        buf.push_back('\0');
         if (bar_pos == (size_t)-1 || bar_pos == 0 || bar_pos == slen - 1) return false;
         pairs++;
         p += slen + 1;
         total_chars += slen + 1;
     }
-    if (!saw_end || pairs == 0) return false;
-    if (captured) *captured = std::move(buf);
-    return true;
-}
-
-static const char *ndde_error_text(UINT code)
-{
-    switch (code) {
-    case NDDE_NO_ERROR:              return "The operation completed successfully.";
-    case NDDE_ACCESS_DENIED:         return "Access denied.";
-    case NDDE_BUF_TOO_SMALL:         return "Buffer too small.";
-    case NDDE_ERROR_MORE_DATA:       return "More data available.";
-    case NDDE_INVALID_SERVER:        return "Invalid server name.";
-    case NDDE_INVALID_SHARE:         return "Invalid DDE share name.";
-    case NDDE_INVALID_PARAMETER:     return "Invalid parameter.";
-    case NDDE_INVALID_LEVEL:         return "Invalid info level.";
-    case NDDE_INVALID_PASSWORD:      return "Invalid password.";
-    case NDDE_INVALID_ITEMNAME:      return "Invalid item name.";
-    case NDDE_INVALID_TOPIC:         return "Invalid topic name.";
-    case NDDE_INTERNAL_ERROR:        return "Internal error.";
-    case NDDE_OUT_OF_MEMORY:         return "Out of memory.";
-    case NDDE_INVALID_APPNAME:       return "Invalid application name.";
-    case NDDE_NOT_IMPLEMENTED:       return "Function not implemented.";
-    case NDDE_SHARE_ALREADY_EXIST:   return "DDE share already exists.";
-    case NDDE_SHARE_NOT_EXIST:       return "DDE share does not exist.";
-    case NDDE_INVALID_FILENAME:      return "Invalid filename.";
-    case NDDE_NOT_RUNNING:           return "Network DDE service is not running.";
-    case NDDE_INVALID_SECURITY_DESC: return "Invalid security descriptor.";
-    default:                         return "Unknown Network DDE error.";
-    }
+    return saw_end && pairs > 0;
 }
 
 /* ==================================================================
@@ -3602,514 +3416,51 @@ static WINAPI BOOL tt_NDdeIsValidShareNameW(LPCWSTR shareName)
 static WINAPI BOOL tt_NDdeIsValidAppTopicListA(LPCSTR targetTopic) { return ndde_valid_apptopic_a(targetTopic) ? TRUE : FALSE; }
 static WINAPI BOOL tt_NDdeIsValidAppTopicListW(LPCWSTR targetTopic) { return ndde_valid_apptopic_w(targetTopic) ? TRUE : FALSE; }
 
+/* Network DDE was removed in Windows Vista; Win11 26100 returns NDDE_NOT_IMPLEMENTED (0x0E) without altering GLE. */
 static WINAPI UINT tt_NDdeGetErrorStringA(UINT uErrorCode, LPSTR lpszErrorString, DWORD cBufSize)
-{
-    if (!lpszErrorString || cBufSize == 0 || !tt_mem_writable(lpszErrorString, cBufSize))
-        return NDDE_INVALID_PARAMETER;
-    const char *msg = ndde_error_text(uErrorCode);
-    size_t need = strlen(msg) + 1;
-    if (cBufSize < need) return NDDE_BUF_TOO_SMALL;
-    memcpy(lpszErrorString, msg, need);
-    return NDDE_NO_ERROR;
-}
-
+{ (void)uErrorCode; (void)lpszErrorString; (void)cBufSize; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeGetErrorStringW(UINT uErrorCode, LPWSTR lpszErrorString, DWORD cBufSize)
-{
-    /* Windows SDK: cBufSize for NDdeGetErrorStringW is in BYTES */
-    if (!lpszErrorString || cBufSize == 0 || !tt_mem_writable(lpszErrorString, cBufSize))
-        return NDDE_INVALID_PARAMETER;
-    const char *msg = ndde_error_text(uErrorCode);
-    size_t chars = strlen(msg) + 1;
-    size_t need_bytes = chars * sizeof(WCHAR);
-    if (cBufSize < need_bytes) return NDDE_BUF_TOO_SMALL;
-    for (size_t i = 0; i < chars; i++) lpszErrorString[i] = (WCHAR)(unsigned char)msg[i];
-    return NDDE_NO_ERROR;
-}
-
-static UINT ndde_share_add_common(const DdeShareEntry &e)
-{
-    if (!ndde_valid_share_name(e.share_name)) return NDDE_INVALID_SHARE;
-    std::string key = lower_str(e.share_name);
-    pthread_mutex_lock(&g_ndde_mu);
-    if (g_ndde_shares.count(key)) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_ALREADY_EXIST; }
-    g_ndde_shares[key] = e;
-    pthread_mutex_unlock(&g_ndde_mu);
-    return NDDE_NO_ERROR;
-}
-
+{ (void)uErrorCode; (void)lpszErrorString; (void)cBufSize; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareAddA(LPSTR lpszServer, UINT nLevel, void *lpSD, BYTE *lpBuffer, DWORD cBufSize)
-{
-    (void)lpszServer; (void)lpSD;
-    if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_A) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_A)))
-        return NDDE_INVALID_PARAMETER;
-    const NDDESHAREINFO_A *si = (const NDDESHAREINFO_A *)lpBuffer;
-    std::string name;
-    if (!ndde_read_str_a(si->lpszShareName, name, 512)) return NDDE_INVALID_SHARE;
-    DdeShareEntry e;
-    e.lRevision = si->lRevision ? si->lRevision : 1;
-    e.share_name = std::move(name);
-    e.lShareType = si->lShareType;
-    if (!ndde_valid_apptopic_a(si->lpszAppTopicList, &e.app_topic_list)) return NDDE_INVALID_TOPIC;
-    e.fSharedFlag = si->fSharedFlag;
-    e.fService = si->fService;
-    e.fStartAppFlag = si->fStartAppFlag;
-    e.nCmdShow = si->nCmdShow;
-    e.cNumItems = si->cNumItems;
-    if (!ndde_read_items_a(si->lpszItemList, e.item_list)) return NDDE_INVALID_ITEM_LIST;
-    return ndde_share_add_common(e);
-}
-
+{ (void)lpszServer; (void)nLevel; (void)lpSD; (void)lpBuffer; (void)cBufSize; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareAddW(LPWSTR lpszServer, UINT nLevel, void *lpSD, BYTE *lpBuffer, DWORD cBufSize)
-{
-    (void)lpszServer; (void)lpSD;
-    if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_W) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_W)))
-        return NDDE_INVALID_PARAMETER;
-    const NDDESHAREINFO_W *si = (const NDDESHAREINFO_W *)lpBuffer;
-    std::string name;
-    if (!ndde_read_str_w(si->lpszShareName, name, 512)) return NDDE_INVALID_SHARE;
-    DdeShareEntry e;
-    e.lRevision = si->lRevision ? si->lRevision : 1;
-    e.share_name = std::move(name);
-    e.lShareType = si->lShareType;
-    if (!ndde_valid_apptopic_w(si->lpszAppTopicList, &e.app_topic_list)) return NDDE_INVALID_TOPIC;
-    e.fSharedFlag = si->fSharedFlag;
-    e.fService = si->fService;
-    e.fStartAppFlag = si->fStartAppFlag;
-    e.nCmdShow = si->nCmdShow;
-    e.cNumItems = si->cNumItems;
-    if (!ndde_read_items_w(si->lpszItemList, e.item_list)) return NDDE_INVALID_ITEM_LIST;
-    return ndde_share_add_common(e);
-}
-
+{ (void)lpszServer; (void)nLevel; (void)lpSD; (void)lpBuffer; (void)cBufSize; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareDelA(LPSTR lpszServer, LPSTR lpszShareName, UINT wReserved)
-{
-    (void)lpszServer;
-    if (wReserved != 0) return NDDE_INVALID_PARAMETER;
-    std::string nm;
-    if (!ndde_read_str_a(lpszShareName, nm, 512) || !ndde_valid_share_name(nm)) return NDDE_INVALID_SHARE;
-    std::string key = lower_str(nm);
-    pthread_mutex_lock(&g_ndde_mu);
-    size_t n = g_ndde_shares.erase(key);
-    pthread_mutex_unlock(&g_ndde_mu);
-    return n ? NDDE_NO_ERROR : NDDE_SHARE_NOT_EXIST;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)wReserved; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareDelW(LPWSTR lpszServer, LPWSTR lpszShareName, UINT wReserved)
-{
-    (void)lpszServer;
-    if (wReserved != 0) return NDDE_INVALID_PARAMETER;
-    std::string nm;
-    if (!ndde_read_str_w(lpszShareName, nm, 512) || !ndde_valid_share_name(nm)) return NDDE_INVALID_SHARE;
-    std::string key = lower_str(nm);
-    pthread_mutex_lock(&g_ndde_mu);
-    size_t n = g_ndde_shares.erase(key);
-    pthread_mutex_unlock(&g_ndde_mu);
-    return n ? NDDE_NO_ERROR : NDDE_SHARE_NOT_EXIST;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)wReserved; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareEnumA(LPSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntriesRead, DWORD *lpcbTotal)
-{
-    (void)lpszServer;
-    if (nLevel != 0) return NDDE_INVALID_LEVEL;
-    if (!lpnEntriesRead || !lpcbTotal ||
-        !tt_mem_writable(lpnEntriesRead, sizeof(DWORD)) || !tt_mem_writable(lpcbTotal, sizeof(DWORD)))
-        return NDDE_INVALID_PARAMETER;
-    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
-    std::vector<std::string> names;
-    size_t need = 1;
-    pthread_mutex_lock(&g_ndde_mu);
-    for (const auto &kv : g_ndde_shares) {
-        names.push_back(kv.second.share_name);
-        need += kv.second.share_name.size() + 1;
-    }
-    pthread_mutex_unlock(&g_ndde_mu);
-    *lpcbTotal = (DWORD)need;
-    if (!lpBuffer || cBufSize < need) {
-        *lpnEntriesRead = 0;
-        return NDDE_BUF_TOO_SMALL;
-    }
-    char *p = (char *)lpBuffer;
-    for (const auto &nm : names) {
-        memcpy(p, nm.c_str(), nm.size() + 1);
-        p += nm.size() + 1;
-    }
-    *p = '\0';
-    *lpnEntriesRead = (DWORD)names.size();
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)nLevel; (void)lpBuffer; (void)cBufSize; (void)lpnEntriesRead; (void)lpcbTotal; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareEnumW(LPWSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntriesRead, DWORD *lpcbTotal)
-{
-    (void)lpszServer;
-    if (nLevel != 0) return NDDE_INVALID_LEVEL;
-    if (!lpnEntriesRead || !lpcbTotal ||
-        !tt_mem_writable(lpnEntriesRead, sizeof(DWORD)) || !tt_mem_writable(lpcbTotal, sizeof(DWORD)))
-        return NDDE_INVALID_PARAMETER;
-    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
-    std::vector<std::string> names;
-    size_t chars = 1;
-    pthread_mutex_lock(&g_ndde_mu);
-    for (const auto &kv : g_ndde_shares) {
-        names.push_back(kv.second.share_name);
-        chars += kv.second.share_name.size() + 1;
-    }
-    pthread_mutex_unlock(&g_ndde_mu);
-    size_t need = chars * sizeof(WCHAR);
-    *lpcbTotal = (DWORD)need;
-    if (!lpBuffer || cBufSize < need) {
-        *lpnEntriesRead = 0;
-        return NDDE_BUF_TOO_SMALL;
-    }
-    WCHAR *p = (WCHAR *)lpBuffer;
-    for (const auto &nm : names) {
-        for (char c : nm) *p++ = (WCHAR)(unsigned char)c;
-        *p++ = 0;
-    }
-    *p = 0;
-    *lpnEntriesRead = (DWORD)names.size();
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)nLevel; (void)lpBuffer; (void)cBufSize; (void)lpnEntriesRead; (void)lpcbTotal; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareGetInfoA(LPSTR lpszServer, LPSTR lpszShareName, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpcbTotal, WORD *lpnItems)
-{
-    (void)lpszServer;
-    if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpcbTotal || !tt_mem_writable(lpcbTotal, sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
-    if (lpnItems && !tt_mem_writable(lpnItems, sizeof(WORD))) return NDDE_INVALID_PARAMETER;
-    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
-    std::string nm;
-    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    DdeShareEntry e;
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(nm));
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    e = it->second;
-    pthread_mutex_unlock(&g_ndde_mu);
-    size_t need = sizeof(NDDESHAREINFO_A) + e.share_name.size() + 1 + e.app_topic_list.size() + e.item_list.size();
-    *lpcbTotal = (DWORD)need;
-    if (lpnItems) *lpnItems = (WORD)e.cNumItems;
-    if (!lpBuffer || cBufSize < need) return NDDE_BUF_TOO_SMALL;
-    NDDESHAREINFO_A *si = (NDDESHAREINFO_A *)lpBuffer;
-    char *cur = (char *)(si + 1);
-    si->lRevision = e.lRevision;
-    si->lpszShareName = cur;
-    memcpy(cur, e.share_name.c_str(), e.share_name.size() + 1); cur += e.share_name.size() + 1;
-    si->lShareType = e.lShareType;
-    si->lpszAppTopicList = cur;
-    memcpy(cur, e.app_topic_list.data(), e.app_topic_list.size()); cur += e.app_topic_list.size();
-    si->fSharedFlag = e.fSharedFlag;
-    si->fService = e.fService;
-    si->fStartAppFlag = e.fStartAppFlag;
-    si->nCmdShow = e.nCmdShow;
-    si->qModifyId[0] = e.qModifyId[0]; si->qModifyId[1] = e.qModifyId[1];
-    si->cNumItems = e.cNumItems;
-    si->lpszItemList = cur;
-    memcpy(cur, e.item_list.data(), e.item_list.size());
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)nLevel; (void)lpBuffer; (void)cBufSize; (void)lpcbTotal; (void)lpnItems; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareGetInfoW(LPWSTR lpszServer, LPWSTR lpszShareName, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpcbTotal, WORD *lpnItems)
-{
-    (void)lpszServer;
-    if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpcbTotal || !tt_mem_writable(lpcbTotal, sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
-    if (lpnItems && !tt_mem_writable(lpnItems, sizeof(WORD))) return NDDE_INVALID_PARAMETER;
-    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
-    std::string nm;
-    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    DdeShareEntry e;
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(nm));
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    e = it->second;
-    pthread_mutex_unlock(&g_ndde_mu);
-    size_t need = sizeof(NDDESHAREINFO_W) + (e.share_name.size() + 1 + e.app_topic_list.size() + e.item_list.size()) * sizeof(WCHAR);
-    *lpcbTotal = (DWORD)need;
-    if (lpnItems) *lpnItems = (WORD)e.cNumItems;
-    if (!lpBuffer || cBufSize < need) return NDDE_BUF_TOO_SMALL;
-    NDDESHAREINFO_W *si = (NDDESHAREINFO_W *)lpBuffer;
-    WCHAR *cur = (WCHAR *)(si + 1);
-    si->lRevision = e.lRevision;
-    si->lpszShareName = cur;
-    for (char c : e.share_name) *cur++ = (WCHAR)(unsigned char)c; *cur++ = 0;
-    si->lShareType = e.lShareType;
-    si->lpszAppTopicList = cur;
-    for (char c : e.app_topic_list) *cur++ = (WCHAR)(unsigned char)c;
-    si->fSharedFlag = e.fSharedFlag;
-    si->fService = e.fService;
-    si->fStartAppFlag = e.fStartAppFlag;
-    si->nCmdShow = e.nCmdShow;
-    si->qModifyId[0] = e.qModifyId[0]; si->qModifyId[1] = e.qModifyId[1];
-    si->cNumItems = e.cNumItems;
-    si->lpszItemList = cur;
-    for (char c : e.item_list) *cur++ = (WCHAR)(unsigned char)c;
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)nLevel; (void)lpBuffer; (void)cBufSize; (void)lpcbTotal; (void)lpnItems; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareSetInfoA(LPSTR lpszServer, LPSTR lpszShareName, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, WORD sParmNum)
-{
-    (void)lpszServer; (void)sParmNum;
-    if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_A) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_A)))
-        return NDDE_INVALID_PARAMETER;
-    std::string nm;
-    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    const NDDESHAREINFO_A *si = (const NDDESHAREINFO_A *)lpBuffer;
-    std::vector<char> atl, items;
-    if (!ndde_valid_apptopic_a(si->lpszAppTopicList, &atl)) return NDDE_INVALID_TOPIC;
-    if (!ndde_read_items_a(si->lpszItemList, items)) return NDDE_INVALID_ITEM_LIST;
-    LONG share_type = si->lShareType, shared_flag = si->fSharedFlag, svc = si->fService;
-    LONG start_app = si->fStartAppFlag, cmd_show = si->nCmdShow, c_items = si->cNumItems;
-    std::string key = lower_str(nm);
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(key);
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    it->second.lShareType = share_type;
-    it->second.app_topic_list = std::move(atl);
-    it->second.fSharedFlag = shared_flag;
-    it->second.fService = svc;
-    it->second.fStartAppFlag = start_app;
-    it->second.nCmdShow = cmd_show;
-    it->second.cNumItems = c_items;
-    it->second.item_list = std::move(items);
-    it->second.qModifyId[0]++;
-    pthread_mutex_unlock(&g_ndde_mu);
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)nLevel; (void)lpBuffer; (void)cBufSize; (void)sParmNum; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeShareSetInfoW(LPWSTR lpszServer, LPWSTR lpszShareName, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, WORD sParmNum)
-{
-    (void)lpszServer; (void)sParmNum;
-    if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_W) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_W)))
-        return NDDE_INVALID_PARAMETER;
-    std::string nm;
-    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    const NDDESHAREINFO_W *si = (const NDDESHAREINFO_W *)lpBuffer;
-    std::vector<char> atl, items;
-    if (!ndde_valid_apptopic_w(si->lpszAppTopicList, &atl)) return NDDE_INVALID_TOPIC;
-    if (!ndde_read_items_w(si->lpszItemList, items)) return NDDE_INVALID_ITEM_LIST;
-    LONG share_type = si->lShareType, shared_flag = si->fSharedFlag, svc = si->fService;
-    LONG start_app = si->fStartAppFlag, cmd_show = si->nCmdShow, c_items = si->cNumItems;
-    std::string key = lower_str(nm);
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(key);
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    it->second.lShareType = share_type;
-    it->second.app_topic_list = std::move(atl);
-    it->second.fSharedFlag = shared_flag;
-    it->second.fService = svc;
-    it->second.fStartAppFlag = start_app;
-    it->second.nCmdShow = cmd_show;
-    it->second.cNumItems = c_items;
-    it->second.item_list = std::move(items);
-    it->second.qModifyId[0]++;
-    pthread_mutex_unlock(&g_ndde_mu);
-    return NDDE_NO_ERROR;
-}
-
-static UINT ndde_get_sec_impl(const std::string &nm, void *pSD, DWORD cbSD, DWORD *lpcbReq)
-{
-    if (!lpcbReq || !tt_mem_writable(lpcbReq, sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
-    if (pSD && cbSD && !tt_mem_writable(pSD, cbSD)) return NDDE_INVALID_PARAMETER;
-    std::vector<uint8_t> sd;
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(nm));
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    sd = it->second.sec_desc;
-    pthread_mutex_unlock(&g_ndde_mu);
-    DWORD need = (DWORD)sd.size();
-    *lpcbReq = need;
-    if (need > cbSD) return NDDE_BUF_TOO_SMALL;
-    if (need && (!pSD || !tt_mem_writable(pSD, need))) return NDDE_INVALID_PARAMETER;
-    if (need) memcpy(pSD, sd.data(), need);
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)nLevel; (void)lpBuffer; (void)cBufSize; (void)sParmNum; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeGetShareSecurityA(LPSTR lpszServer, LPSTR lpszShareName, DWORD si, void *pSD, DWORD cbSD, DWORD *lpcbReq)
-{
-    (void)lpszServer; (void)si;
-    std::string nm;
-    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    return ndde_get_sec_impl(nm, pSD, cbSD, lpcbReq);
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)si; (void)pSD; (void)cbSD; (void)lpcbReq; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeGetShareSecurityW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD si, void *pSD, DWORD cbSD, DWORD *lpcbReq)
-{
-    (void)lpszServer; (void)si;
-    std::string nm;
-    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    return ndde_get_sec_impl(nm, pSD, cbSD, lpcbReq);
-}
-
-static UINT ndde_set_sec_impl(const std::string &nm, void *pSD)
-{
-    if (!pSD || !tt_mem_readable(pSD, 20)) return NDDE_INVALID_SECURITY_DESC;
-    typedef BOOL (WINAPI *is_valid_sd_t)(void *);
-    typedef DWORD (WINAPI *get_sd_len_t)(void *);
-    auto fn_valid = sat_api<is_valid_sd_t>("advapi32", "IsValidSecurityDescriptor");
-    auto fn_len   = sat_api<get_sd_len_t>("advapi32", "GetSecurityDescriptorLength");
-    DWORD sd_len = 20;
-    if (fn_valid && !fn_valid(pSD)) return NDDE_INVALID_SECURITY_DESC;
-    if (fn_len) {
-        DWORD l = fn_len(pSD);
-        if (l < 20 || l > 65536) return NDDE_INVALID_SECURITY_DESC;
-        sd_len = l;
-    }
-    if (!tt_mem_readable(pSD, sd_len)) return NDDE_INVALID_SECURITY_DESC;
-    std::vector<uint8_t> sd(sd_len);
-    memcpy(sd.data(), pSD, sd_len);
-    std::string key = lower_str(nm);
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(key);
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    it->second.sec_desc = std::move(sd);
-    pthread_mutex_unlock(&g_ndde_mu);
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)si; (void)pSD; (void)cbSD; (void)lpcbReq; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeSetShareSecurityA(LPSTR lpszServer, LPSTR lpszShareName, DWORD si, void *pSD)
-{
-    (void)lpszServer; (void)si;
-    std::string nm;
-    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    return ndde_set_sec_impl(nm, pSD);
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)si; (void)pSD; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeSetShareSecurityW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD si, void *pSD)
-{
-    (void)lpszServer; (void)si;
-    std::string nm;
-    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    return ndde_set_sec_impl(nm, pSD);
-}
-
-static UINT ndde_set_trusted_impl(const std::string &nm, DWORD dwTrustOptions)
-{
-    std::string key = lower_str(nm);
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(key);
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    it->second.trusted = (dwTrustOptions & 0x80000000u) == 0; /* NDDE_TRUST_SHARE_DEL */
-    it->second.trust_options = dwTrustOptions;
-    pthread_mutex_unlock(&g_ndde_mu);
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)si; (void)pSD; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeSetTrustedShareA(LPSTR lpszServer, LPSTR lpszShareName, DWORD dwTrustOptions)
-{
-    (void)lpszServer;
-    std::string nm;
-    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    return ndde_set_trusted_impl(nm, dwTrustOptions);
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)dwTrustOptions; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeSetTrustedShareW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD dwTrustOptions)
-{
-    (void)lpszServer;
-    std::string nm;
-    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    return ndde_set_trusted_impl(nm, dwTrustOptions);
-}
-
-static UINT ndde_get_trusted_impl(const std::string &nm, DWORD *lpdwOpts, DWORD *lpdwId0, DWORD *lpdwId1)
-{
-    if (lpdwOpts && !tt_mem_writable(lpdwOpts, sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
-    if (lpdwId0  && !tt_mem_writable(lpdwId0,  sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
-    if (lpdwId1  && !tt_mem_writable(lpdwId1,  sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
-    std::string key = lower_str(nm);
-    DWORD opts = 0, id0 = 0, id1 = 0;
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(key);
-    if (it == g_ndde_shares.end() || !it->second.trusted) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    opts = it->second.trust_options;
-    id0 = it->second.serial_id[0];
-    id1 = it->second.serial_id[1];
-    pthread_mutex_unlock(&g_ndde_mu);
-    if (lpdwOpts) *lpdwOpts = opts;
-    if (lpdwId0)  *lpdwId0 = id0;
-    if (lpdwId1)  *lpdwId1 = id1;
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)dwTrustOptions; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeGetTrustedShareA(LPSTR lpszServer, LPSTR lpszShareName, DWORD *lpdwOpts, DWORD *lpdwId0, DWORD *lpdwId1)
-{
-    (void)lpszServer;
-    std::string nm;
-    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    return ndde_get_trusted_impl(nm, lpdwOpts, lpdwId0, lpdwId1);
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)lpdwOpts; (void)lpdwId0; (void)lpdwId1; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeGetTrustedShareW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD *lpdwOpts, DWORD *lpdwId0, DWORD *lpdwId1)
-{
-    (void)lpszServer;
-    std::string nm;
-    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
-    return ndde_get_trusted_impl(nm, lpdwOpts, lpdwId0, lpdwId1);
-}
-
+{ (void)lpszServer; (void)lpszShareName; (void)lpdwOpts; (void)lpdwId0; (void)lpdwId1; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeTrustedShareEnumA(LPSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntries, DWORD *lpcbTotal)
-{
-    (void)lpszServer;
-    if (nLevel != 0) return NDDE_INVALID_LEVEL;
-    if (!lpnEntries || !lpcbTotal ||
-        !tt_mem_writable(lpnEntries, sizeof(DWORD)) || !tt_mem_writable(lpcbTotal, sizeof(DWORD)))
-        return NDDE_INVALID_PARAMETER;
-    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
-    std::vector<std::string> names;
-    size_t need = 1;
-    pthread_mutex_lock(&g_ndde_mu);
-    for (const auto &kv : g_ndde_shares) {
-        if (kv.second.trusted) {
-            names.push_back(kv.second.share_name);
-            need += kv.second.share_name.size() + 1;
-        }
-    }
-    pthread_mutex_unlock(&g_ndde_mu);
-    *lpcbTotal = (DWORD)need;
-    if (!lpBuffer || cBufSize < need) { *lpnEntries = 0; return NDDE_BUF_TOO_SMALL; }
-    char *p = (char *)lpBuffer;
-    for (const auto &nm : names) {
-        memcpy(p, nm.c_str(), nm.size() + 1);
-        p += nm.size() + 1;
-    }
-    *p = '\0';
-    *lpnEntries = (DWORD)names.size();
-    return NDDE_NO_ERROR;
-}
-
+{ (void)lpszServer; (void)nLevel; (void)lpBuffer; (void)cBufSize; (void)lpnEntries; (void)lpcbTotal; return NDDE_NOT_IMPLEMENTED; }
 static WINAPI UINT tt_NDdeTrustedShareEnumW(LPWSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntries, DWORD *lpcbTotal)
-{
-    (void)lpszServer;
-    if (nLevel != 0) return NDDE_INVALID_LEVEL;
-    if (!lpnEntries || !lpcbTotal ||
-        !tt_mem_writable(lpnEntries, sizeof(DWORD)) || !tt_mem_writable(lpcbTotal, sizeof(DWORD)))
-        return NDDE_INVALID_PARAMETER;
-    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
-    std::vector<std::string> names;
-    size_t chars = 1;
-    pthread_mutex_lock(&g_ndde_mu);
-    for (const auto &kv : g_ndde_shares) {
-        if (kv.second.trusted) {
-            names.push_back(kv.second.share_name);
-            chars += kv.second.share_name.size() + 1;
-        }
-    }
-    pthread_mutex_unlock(&g_ndde_mu);
-    size_t need = chars * sizeof(WCHAR);
-    *lpcbTotal = (DWORD)need;
-    if (!lpBuffer || cBufSize < need) { *lpnEntries = 0; return NDDE_BUF_TOO_SMALL; }
-    WCHAR *p = (WCHAR *)lpBuffer;
-    for (const auto &nm : names) {
-        for (char c : nm) *p++ = (WCHAR)(unsigned char)c;
-        *p++ = 0;
-    }
-    *p = 0;
-    *lpnEntries = (DWORD)names.size();
-    return NDDE_NO_ERROR;
-}
+{ (void)lpszServer; (void)nLevel; (void)lpBuffer; (void)cBufSize; (void)lpnEntries; (void)lpcbTotal; return NDDE_NOT_IMPLEMENTED; }
 
 /* ==================================================================
  * EXPORTED FUNCTIONS: 2. CTL3D32 (24 exports)

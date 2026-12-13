@@ -28,6 +28,7 @@ static void trace_sym(const char *what, cng_key *k, ULONG cbin, void *pad, ULONG
 }
 static WINAPI NTSTATUS_ tt_BCryptEncrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
+    if (!res) return ST_INVALID_PARAMETER;
     if (ref<cng_akey> a{ akey_get(k) }) return rsa_crypt(a.get(), true, in, cbin, pad, out, cbout, res, flags);
     ref<cng_key> x(key_get(k));
     if (!x) return ST_INVALID_HANDLE;
@@ -39,6 +40,7 @@ static WINAPI NTSTATUS_ tt_BCryptEncrypt(void *k, BYTE *in, ULONG cbin, void *pa
 }
 static WINAPI NTSTATUS_ tt_BCryptDecrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
+    if (!res) return ST_INVALID_PARAMETER;
     if (ref<cng_akey> a{ akey_get(k) }) return rsa_crypt(a.get(), false, in, cbin, pad, out, cbout, res, flags);
     ref<cng_key> x(key_get(k));
     if (!x) return ST_INVALID_HANDLE;
@@ -273,20 +275,20 @@ NTSTATUS_ hash_property(cng_hash *h, const WCHAR *prop, BYTE *out, ULONG cb, ULO
 static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
     (void)flags;
+    size_t plen = 0;
+    if (!prop || !res || !tt_safe_cwcsnlen(prop, 256, &plen) || plen == 0) return ST_INVALID_PARAMETER;
     if (small_handle(h)) {
         cng_alg *a = pseudo_alg((uintptr_t)h);
         if (!a) return ST_INVALID_HANDLE;
-        if (!prop || !res) return ST_INVALID_PARAMETER;
         return alg_property(a, prop, out, cb, res);
     }
-    if (ref<cng_alg> a{ obj_get<cng_alg>(h, MAGIC_ALG) }) { if (!prop || !res) return ST_INVALID_PARAMETER; return alg_property(a.get(), prop, out, cb, res); }
-    if (ref<cng_key> k{ key_get(h) }) { if (!prop || !res) return ST_INVALID_PARAMETER; return key_property(k.get(), prop, out, cb, res); }
+    if (ref<cng_alg> a{ obj_get<cng_alg>(h, MAGIC_ALG) }) return alg_property(a.get(), prop, out, cb, res);
+    if (ref<cng_key> k{ key_get(h) }) return key_property(k.get(), prop, out, cb, res);
     if (ref<cng_akey> k{ akey_get(h) }) {
-        if (!prop || !res) return ST_INVALID_PARAMETER;
         tt::ScopedLock l(k->lock);   /* bits/curve/params change under it (SetProperty, FinalizeKeyPair) */
         return akey_property(k.get(), prop, out, cb, res);
     }
-    if (ref<cng_hash> x{ hash_get(h) }) { if (!prop || !res) return ST_INVALID_PARAMETER; return hash_property(x.get(), prop, out, cb, res); }
+    if (ref<cng_hash> x{ hash_get(h) }) return hash_property(x.get(), prop, out, cb, res);
     return ST_INVALID_HANDLE;
 }
 
@@ -458,13 +460,13 @@ NTSTATUS_ set_alg_property(cng_alg *a, const WCHAR *prop, const BYTE *in, ULONG 
 static NTSTATUS_ set_property(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
 {
     (void)flags;
+    if (!prop) return ST_INVALID_PARAMETER;
     if (is_pseudo(h)) return pseudo_alg((uintptr_t)h) ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* shared and fixed */
     if (small_handle(h)) return ST_INVALID_HANDLE;
-    if (ref<cng_alg> a{ obj_get<cng_alg>(h, MAGIC_ALG) }) { if (!prop) return ST_INVALID_PARAMETER; return set_alg_property(a.get(), prop, in, cb); }
-    if (ref<cng_key> k{ key_get(h) }) { if (!prop) return ST_INVALID_PARAMETER; return set_key_property(k.get(), prop, in, cb); }
-    if (ref<cng_akey> k{ akey_get(h) }) { if (!prop) return ST_INVALID_PARAMETER; tt::ScopedLock l(k->lock); return set_akey_property(k.get(), prop, in, cb); }
+    if (ref<cng_alg> a{ obj_get<cng_alg>(h, MAGIC_ALG) }) return set_alg_property(a.get(), prop, in, cb);
+    if (ref<cng_key> k{ key_get(h) }) return set_key_property(k.get(), prop, in, cb);
+    if (ref<cng_akey> k{ akey_get(h) }) { tt::ScopedLock l(k->lock); return set_akey_property(k.get(), prop, in, cb); }
     if (ref<cng_hash> x{ hash_get(h) }) {
-        if (!prop) return ST_INVALID_PARAMETER;
         if (x->d->hash == H_AES_GMAC && is(prop, "IV")) {   /* AES-GMAC's nonce, before any data */
             if (!in || cb != 12) return ST_INVALID_PARAMETER;
             memcpy(x->iv, in, cb); x->ivlen = cb;
@@ -488,8 +490,8 @@ static WINAPI NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *i
  * BCryptFreeBuffer block, names included */
 static WINAPI NTSTATUS_ tt_BCryptEnumAlgorithms(ULONG ops, ULONG *count, void **list, ULONG flags)
 {
-    (void)flags;
-    if (!count || !list || (ops & ~0x7Fu)) return ST_INVALID_PARAMETER;
+    if (flags || !count || !list || (ops & ~0x7Fu)) return ST_INVALID_PARAMETER;
+    if (!tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(list, sizeof(*list))) return ST_INVALID_PARAMETER;
     auto match = [&](const alg_desc &d) {
         static const ULONG op_of[] = { 0, 1 /* CIPHER */, 2 /* HASH */, 4 /* ASYMMETRIC_ENCRYPTION */, 8 /* SECRET_AGREEMENT */, 0x10 /* SIGNATURE */,
                                        0x20 /* RNG */, 0x40 /* KEY_DERIVATION */ };

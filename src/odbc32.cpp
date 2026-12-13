@@ -2884,8 +2884,9 @@ static bool ieq_ascii(const std::string &a, const std::string &b)
 
 static WINAPI BOOL tt_ODBCCPlApplet(LONG i, LONG j, void *p1, void *p2)
 {
-    (void)i; (void)j; (void)p1; (void)p2;
+    (void)i; (void)p1; (void)p2;
     inst_clear_errors();
+    if (j == 1 /* CPL_INIT */) return TRUE;
     return FALSE;
 }
 
@@ -3000,16 +3001,18 @@ static WINAPI SQLRETURN tt_SQLInstallerError(WORD iError, DWORD *pfErrorCode, LP
 
 static WINAPI SQLRETURN tt_SQLPostInstallerErrorW(DWORD fErrorCode, LPCWSTR szErrorMsg)
 {
+    if (fErrorCode == 0 || fErrorCode > 0xFFFFu || !szErrorMsg) return SQL_ERROR_;
     std::u16string msg;
-    if (szErrorMsg && !read_guest_wstr(szErrorMsg, SQL_NTS_, msg)) return SQL_ERROR_;
+    if (!read_guest_wstr(szErrorMsg, SQL_NTS_, msg) || msg.empty()) return SQL_ERROR_;
     inst_push_error(fErrorCode, msg);
     return SQL_SUCCESS_;
 }
 
 static WINAPI SQLRETURN tt_SQLPostInstallerError(DWORD fErrorCode, LPCSTR szErrorMsg)
 {
+    if (fErrorCode == 0 || fErrorCode > 0xFFFFu || !szErrorMsg) return SQL_ERROR_;
     std::string msg;
-    if (szErrorMsg && !read_guest_astr(szErrorMsg, SQL_NTS_, msg)) return SQL_ERROR_;
+    if (!read_guest_astr(szErrorMsg, SQL_NTS_, msg) || msg.empty()) return SQL_ERROR_;
     inst_push_error(fErrorCode, a_to_u16(msg));
     return SQL_SUCCESS_;
 }
@@ -3312,6 +3315,10 @@ static WINAPI int tt_SQLGetPrivateProfileStringW(LPCWSTR lpszSection, LPCWSTR lp
     if (lpszEntry && !read_guest_wstr(lpszEntry, SQL_NTS_, entry)) return 0;
     if (lpszDefault && !read_guest_wstr(lpszDefault, SQL_NTS_, defv)) return 0;
     if (!lpszFilename || !read_guest_wstr(lpszFilename, SQL_NTS_, file) || file.empty()) return 0;
+    if (file.find(u':') != std::u16string::npos || file.find(u'\\') != std::u16string::npos || file.find(u'/') != std::u16string::npos) {
+        tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+        return 0;
+    }
 
     return sql_get_private_profile_string_impl(
         lpszSection ? &sect : nullptr,
@@ -3331,6 +3338,10 @@ static WINAPI int tt_SQLGetPrivateProfileString(LPCSTR lpszSection, LPCSTR lpszE
     if (lpszEntry && !read_guest_astr(lpszEntry, SQL_NTS_, entry)) return 0;
     if (lpszDefault && !read_guest_astr(lpszDefault, SQL_NTS_, defv)) return 0;
     if (!lpszFilename || !read_guest_astr(lpszFilename, SQL_NTS_, file) || file.empty()) return 0;
+    if (file.find(':') != std::string::npos || file.find('\\') != std::string::npos || file.find('/') != std::string::npos) {
+        tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+        return 0;
+    }
 
     std::u16string ws = a_to_u16(sect), we = a_to_u16(entry), wd = a_to_u16(defv), wf = a_to_u16(file);
     std::vector<WCHAR> wbuf(static_cast<size_t>(cbRetBuffer) + 2, 0);
@@ -3370,13 +3381,18 @@ static WINAPI int tt_SQLGetPrivateProfileString(LPCSTR lpszSection, LPCSTR lpszE
 static BOOL sql_get_installed_drivers_impl(LPWSTR lpszBuf, WORD cbBufMax, WORD *pcbBufOut, bool probe_guest)
 {
     inst_clear_errors();
-    if (!lpszBuf || cbBufMax == 0 || (probe_guest && !probe_write(lpszBuf, static_cast<size_t>(cbBufMax) * sizeof(WCHAR)))) {
+    if (!lpszBuf || cbBufMax < 2) {
         inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
         return FALSE;
     }
     HKEY hk = nullptr;
     if (reg_open_w(HKEY_LOCAL_MACHINE_, u"SOFTWARE\\ODBC\\ODBCINST.INI\\ODBC Drivers", KEY_READ_, &hk) != ERROR_SUCCESS) {
+        if (probe_guest && !probe_write(lpszBuf, 2 * sizeof(WCHAR))) {
+            inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
+            return FALSE;
+        }
         lpszBuf[0] = 0;
+        lpszBuf[1] = 0;
         if (pcbBufOut && (!probe_guest || probe_write(pcbBufOut, sizeof(WORD)))) *pcbBufOut = 1;
         return TRUE;
     }
@@ -3384,17 +3400,22 @@ static BOOL sql_get_installed_drivers_impl(LPWSTR lpszBuf, WORD cbBufMax, WORD *
     reg_enum_sz_values_w(hk, items);
     reg_close(hk);
 
-    WORD written = 0;
+    std::vector<WCHAR> tmp;
     WORD limit = static_cast<WORD>(cbBufMax - 1);
     for (const auto &it : items) {
-        if (written >= limit) break;
-        size_t avail = static_cast<size_t>(limit - written);
+        if (tmp.size() >= limit) break;
+        size_t avail = static_cast<size_t>(limit) - tmp.size();
         size_t copy = std::min<size_t>(it.first.size(), avail > 0 ? avail - 1 : 0);
-        if (copy) memcpy(lpszBuf + written, it.first.data(), copy * sizeof(WCHAR));
-        lpszBuf[written + copy] = 0;
-        written = static_cast<WORD>(written + copy + 1);
+        tmp.insert(tmp.end(), it.first.begin(), it.first.begin() + copy);
+        tmp.push_back(0);
     }
-    lpszBuf[written++] = 0;
+    tmp.push_back(0);
+    WORD written = static_cast<WORD>(tmp.size());
+    if (probe_guest && !probe_write(lpszBuf, static_cast<size_t>(written) * sizeof(WCHAR))) {
+        inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
+        return FALSE;
+    }
+    memcpy(lpszBuf, tmp.data(), static_cast<size_t>(written) * sizeof(WCHAR));
     if (pcbBufOut && (!probe_guest || probe_write(pcbBufOut, sizeof(WORD)))) *pcbBufOut = written;
     return TRUE;
 }
@@ -3407,29 +3428,34 @@ static WINAPI BOOL tt_SQLGetInstalledDriversW(LPWSTR lpszBuf, WORD cbBufMax, WOR
 static WINAPI BOOL tt_SQLGetInstalledDrivers(LPSTR lpszBuf, WORD cbBufMax, WORD *pcbBufOut)
 {
     inst_clear_errors();
-    if (!lpszBuf || cbBufMax == 0 || !probe_write(lpszBuf, cbBufMax)) {
+    if (!lpszBuf || cbBufMax < 2) {
         inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
         return FALSE;
     }
     std::vector<WCHAR> wbuf(cbBufMax, 0);
     WORD wout = 0;
     if (!sql_get_installed_drivers_impl(wbuf.data(), cbBufMax, &wout, false)) return FALSE;
-    WORD written = 0;
+    std::vector<char> abuf;
     WORD limit = static_cast<WORD>(cbBufMax - 1);
     size_t pos = 0;
     while (pos < wout) {
         size_t len = tt_wcslen(wbuf.data() + pos);
         if (len == 0) break;
         std::string a = u16_to_a(std::u16string(reinterpret_cast<const char16_t *>(wbuf.data() + pos), len));
-        if (written >= limit) break;
-        size_t avail = static_cast<size_t>(limit - written);
+        if (abuf.size() >= limit) break;
+        size_t avail = static_cast<size_t>(limit) - abuf.size();
         size_t copy = std::min<size_t>(a.size(), avail > 0 ? avail - 1 : 0);
-        if (copy) memcpy(lpszBuf + written, a.data(), copy);
-        lpszBuf[written + copy] = '\0';
-        written = static_cast<WORD>(written + copy + 1);
+        abuf.insert(abuf.end(), a.begin(), a.begin() + copy);
+        abuf.push_back('\0');
         pos += len + 1;
     }
-    lpszBuf[written++] = '\0';
+    abuf.push_back('\0');
+    WORD written = static_cast<WORD>(abuf.size());
+    if (!probe_write(lpszBuf, written)) {
+        inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
+        return FALSE;
+    }
+    memcpy(lpszBuf, abuf.data(), written);
     if (pcbBufOut && probe_write(pcbBufOut, sizeof(WORD))) *pcbBufOut = written;
     return TRUE;
 }
@@ -3650,6 +3676,17 @@ static WINAPI BOOL tt_SQLRemoveDriverManager(DWORD *pdwUsageCount)
 
 static WINAPI BOOL tt_SQLRemoveDefaultDataSource(void);
 
+static bool odbc_check_hwnd(HWND hwnd)
+{
+    if (!hwnd) return true;
+    auto is_win = reinterpret_cast<BOOL (WINAPI *)(HWND)>(tt_builtin_lookup("user32", "IsWindow"));
+    if (is_win && !is_win(hwnd)) {
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return false;
+    }
+    return true;
+}
+
 static WINAPI BOOL tt_SQLConfigDataSourceW(HWND hwndParent, WORD fRequest, LPCWSTR lpszDriver, LPCWSTR lpszAttributes)
 {
     inst_clear_errors();
@@ -3663,6 +3700,10 @@ static WINAPI BOOL tt_SQLConfigDataSourceW(HWND hwndParent, WORD fRequest, LPCWS
     std::u16string drv;
     if (!lpszDriver || !read_guest_wstr(lpszDriver, SQL_NTS_, drv) || drv.empty()) {
         inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
+        return FALSE;
+    }
+    if (!odbc_check_hwnd(hwndParent)) {
+        inst_push_error(ODBC_ERROR_INVALID_HWND_, u"Invalid window handle");
         return FALSE;
     }
     std::vector<std::u16string> attrs;
@@ -3791,12 +3832,16 @@ static WINAPI BOOL tt_SQLConfigDataSource(HWND hwndParent, WORD fRequest, LPCSTR
 
 static WINAPI BOOL tt_SQLConfigDriverW(HWND hwndParent, WORD fRequest, LPCWSTR lpszDriver, LPCWSTR lpszArgs, LPWSTR lpszMsg, WORD cbMsgMax, WORD *pcbMsgOut)
 {
-    (void)hwndParent; (void)lpszMsg; (void)cbMsgMax;
+    (void)lpszMsg; (void)cbMsgMax;
     inst_clear_errors();
     if (pcbMsgOut && probe_write(pcbMsgOut, sizeof(WORD))) *pcbMsgOut = 0;
     std::u16string drv;
     if (!lpszDriver || !read_guest_wstr(lpszDriver, SQL_NTS_, drv) || drv.empty()) {
         inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
+        return FALSE;
+    }
+    if (fRequest >= 1 && fRequest <= 3 && !odbc_check_hwnd(hwndParent)) {
+        inst_push_error(ODBC_ERROR_INVALID_HWND_, u"Invalid window handle");
         return FALSE;
     }
     HKEY hk = nullptr;
@@ -3932,10 +3977,13 @@ static WINAPI BOOL tt_SQLInstallODBC(HWND hwndParent, LPCSTR lpszInfFile, LPCSTR
 
 static WINAPI BOOL tt_SQLManageDataSources(HWND hwnd)
 {
-    (void)hwnd;
     inst_clear_errors();
-    inst_push_error(ODBC_ERROR_USER_CANCELED_, u"User canceled");
-    return FALSE;
+    if (!hwnd) {
+        inst_push_error(ODBC_ERROR_INVALID_HWND_, u"Invalid window handle");
+        return FALSE;
+    }
+    (void)odbc_check_hwnd(hwnd);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_SQLRemoveDefaultDataSource(void)
@@ -3947,8 +3995,12 @@ static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName
 {
     inst_clear_errors();
     std::u16string fname, app, key, val;
-    if (!lpszFileName || !lpszAppName || !read_guest_wstr(lpszFileName, SQL_NTS_, fname) ||
-        !read_guest_wstr(lpszAppName, SQL_NTS_, app) || fname.empty() || app.empty()) {
+    if (!lpszFileName || !read_guest_wstr(lpszFileName, SQL_NTS_, fname)) {
+        tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+        inst_push_error(ODBC_ERROR_INVALID_STR_, u"Invalid parameter string");
+        return FALSE;
+    }
+    if (!lpszAppName || !read_guest_wstr(lpszAppName, SQL_NTS_, app) || fname.empty() || app.empty()) {
         inst_push_error(ODBC_ERROR_INVALID_STR_, u"Invalid parameter string");
         return FALSE;
     }
@@ -4017,6 +4069,7 @@ static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName
     std::string blob;
     for (const auto &ln : out) { blob += ln; blob += "\r\n"; }
     if (!tt_write_file_atomic(unix_path.get(), blob.data(), blob.size(), 0644, false)) {
+        tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
         inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to write file DSN");
         return FALSE;
     }
@@ -4027,7 +4080,12 @@ static WINAPI BOOL tt_SQLWriteFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, L
 {
     inst_clear_errors();
     std::string f, a, k, v;
-    if (!lpszFileName || !lpszAppName || !read_guest_astr(lpszFileName, SQL_NTS_, f) || !read_guest_astr(lpszAppName, SQL_NTS_, a)) return FALSE;
+    if (!lpszFileName || !read_guest_astr(lpszFileName, SQL_NTS_, f)) {
+        tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+        inst_push_error(ODBC_ERROR_INVALID_STR_, u"Invalid parameter string");
+        return FALSE;
+    }
+    if (!lpszAppName || !read_guest_astr(lpszAppName, SQL_NTS_, a)) return FALSE;
     if (lpszKeyName && !read_guest_astr(lpszKeyName, SQL_NTS_, k)) return FALSE;
     if (lpszString && !read_guest_astr(lpszString, SQL_NTS_, v)) return FALSE;
     std::u16string wf = a_to_u16(f), wa = a_to_u16(a), wk = a_to_u16(k), wv = a_to_u16(v);
@@ -4049,6 +4107,7 @@ static bool read_file_dsn_u16(const std::u16string &fname, const std::u16string 
 
     std::ifstream ifs(unix_path.get());
     if (!ifs.is_open()) {
+        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
         inst_push_error(ODBC_ERROR_INVALID_PATH_, u"File DSN not found");
         return false;
     }
@@ -4082,7 +4141,8 @@ static WINAPI BOOL tt_SQLReadFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName,
     if (!lpszFileName || !lpszAppName || !lpszKeyName ||
         !read_guest_wstr(lpszFileName, SQL_NTS_, fname) ||
         !read_guest_wstr(lpszAppName, SQL_NTS_, app) ||
-        !read_guest_wstr(lpszKeyName, SQL_NTS_, key)) {
+        !read_guest_wstr(lpszKeyName, SQL_NTS_, key) ||
+        fname.empty() || app.empty() || key.empty()) {
         inst_push_error(ODBC_ERROR_INVALID_STR_, u"Invalid parameter string");
         return FALSE;
     }
@@ -4114,7 +4174,8 @@ static WINAPI BOOL tt_SQLReadFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, LP
     inst_clear_errors();
     std::string f, a, k;
     if (!lpszFileName || !lpszAppName || !lpszKeyName ||
-        !read_guest_astr(lpszFileName, SQL_NTS_, f) || !read_guest_astr(lpszAppName, SQL_NTS_, a) || !read_guest_astr(lpszKeyName, SQL_NTS_, k)) {
+        !read_guest_astr(lpszFileName, SQL_NTS_, f) || !read_guest_astr(lpszAppName, SQL_NTS_, a) || !read_guest_astr(lpszKeyName, SQL_NTS_, k) ||
+        f.empty() || a.empty() || k.empty()) {
         inst_push_error(ODBC_ERROR_INVALID_STR_, u"Invalid parameter string");
         return FALSE;
     }

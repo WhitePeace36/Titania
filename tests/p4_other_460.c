@@ -534,8 +534,9 @@ static void test_nddeapi(void)
 
     CHECK(pValidName("TestShare$") && !pValidName("Bad\\Share"), "NDdeIsValidShareNameA");
     CHECK(pValidList("App|Topic\0\0") && !pValidList("NoPipe\0\0"), "NDdeIsValidAppTopicListA");
+    /* Win11 26100 (Vista+): NetDDE was removed; all operational NDde* APIs return NDDE_NOT_IMPLEMENTED (14) */
     char errtxt[128] = {0};
-    CHECK(pErr(0, errtxt, sizeof(errtxt)) == 0 && strlen(errtxt) > 0, "NDdeGetErrorStringA");
+    CHECK(pErr(0, errtxt, sizeof(errtxt)) == 14 /* NDDE_NOT_IMPLEMENTED */, "NDdeGetErrorStringA");
 
     NDDESHAREINFO_A_ si;
     memset(&si, 0, sizeof(si));
@@ -544,61 +545,13 @@ static void test_nddeapi(void)
     si.lShareType = 1;
     si.lpszAppTopicList = (char *)"MyApp|MyTopic\0\0";
     si.fSharedFlag = 1;
-    CHECK(pAdd(NULL, 2, NULL, (BYTE *)&si, sizeof(si)) == 0, "NDdeShareAddA");
+    CHECK(pAdd(NULL, 2, NULL, (BYTE *)&si, sizeof(si)) == 14, "NDdeShareAddA");
     BYTE buf[512];
     DWORD avail = 0, entries = 0;
     WORD items = 0;
-    CHECK(pGet(NULL, (char *)"Share460$", 2, buf, sizeof(buf), &avail, &items) == 0, "NDdeShareGetInfoA");
-    CHECK(strcmp(((NDDESHAREINFO_A_ *)buf)->lpszShareName, "Share460$") == 0, "NDdeShareGetInfoA name");
-    CHECK(pEnum(NULL, 0, buf, sizeof(buf), &entries, &avail) == 0 && entries >= 1, "NDdeShareEnumA");
-
-    /* NDDE regression tests (#12, #20): NDdeGetErrorStringW bytes, NDdeSetShareSecurityA(NULL), NDdeShareAddW item list */
-    {
-        typedef UINT (WINAPI *errw_t)(UINT, LPWSTR, DWORD);
-        typedef UINT (WINAPI *setsec_t)(LPSTR, LPSTR, DWORD, void *);
-        typedef UINT (WINAPI *addw_t)(LPWSTR, UINT, void *, BYTE *, DWORD);
-        typedef UINT (WINAPI *getw_t)(LPWSTR, LPWSTR, UINT, BYTE *, DWORD, DWORD *, WORD *);
-        typedef UINT (WINAPI *delw_t)(LPWSTR, LPWSTR, UINT);
-        errw_t pErrW = (errw_t)GetProcAddress(h, "NDdeGetErrorStringW");
-        setsec_t pSetSec = (setsec_t)GetProcAddress(h, "NDdeSetShareSecurityA");
-        addw_t pAddW = (addw_t)GetProcAddress(h, "NDdeShareAddW");
-        getw_t pGetW = (getw_t)GetProcAddress(h, "NDdeShareGetInfoW");
-        delw_t pDelW = (delw_t)GetProcAddress(h, "NDdeShareDelW");
-        if (pErrW) {
-            WCHAR werr[128] = {0};
-            /* 10 bytes is too small for "The operation completed successfully." in UTF-16 */
-            CHECK(pErrW(0, werr, 10) == 2 /* NDDE_BUF_TOO_SMALL */, "NDdeGetErrorStringW cBufSize in bytes");
-            CHECK(pErrW(0, werr, sizeof(werr)) == 0 && werr[0] == L'T', "NDdeGetErrorStringW full buffer");
-        }
-        if (pSetSec) {
-            CHECK(pSetSec(NULL, (char *)"Share460$", 0, NULL) == 26 /* NDDE_INVALID_SECURITY_DESC */, "NDdeSetShareSecurityA(NULL) rejected");
-        }
-        if (pAddW && pGetW && pDelW) {
-            struct {
-                LONG lRevision; LPWSTR lpszShareName; LONG lShareType; LPWSTR lpszAppTopicList;
-                LONG fSharedFlag, fService, fStartAppFlag, nCmdShow; LONG qModifyId[2]; LONG cNumItems; LPWSTR lpszItemList;
-            } siw;
-            memset(&siw, 0, sizeof(siw));
-            siw.lRevision = 1;
-            siw.lpszShareName = (LPWSTR)L"ShareW460$";
-            siw.lShareType = 1;
-            siw.lpszAppTopicList = (LPWSTR)L"AppW|TopicW\0";
-            siw.cNumItems = 1;
-            siw.lpszItemList = (LPWSTR)L"ItemOne\0";
-            CHECK(pAddW(NULL, 2, NULL, (BYTE *)&siw, sizeof(siw)) == 0, "NDdeShareAddW with item list");
-            BYTE wbuf[512];
-            DWORD wavail = 0; WORD witems = 0;
-            CHECK(pGetW(NULL, (LPWSTR)L"ShareW460$", 2, wbuf, sizeof(wbuf), &wavail, &witems) == 0, "NDdeShareGetInfoW");
-            typedef struct {
-                LONG lRevision; LPWSTR lpszShareName; LONG lShareType; LPWSTR lpszAppTopicList;
-                LONG fSharedFlag, fService, fStartAppFlag, nCmdShow; LONG qModifyId[2]; LONG cNumItems; LPWSTR lpszItemList;
-            } NDDESHAREINFO_W_;
-            CHECK(wcscmp(((NDDESHAREINFO_W_ *)wbuf)->lpszItemList, L"ItemOne") == 0, "NDdeShareAddW preserved item list");
-            CHECK(pDelW(NULL, (LPWSTR)L"ShareW460$", 0) == 0, "NDdeShareDelW");
-        }
-    }
-
-    CHECK(pDel(NULL, (char *)"Share460$", 0) == 0, "NDdeShareDelA");
+    CHECK(pGet(NULL, (char *)"Share460$", 2, buf, sizeof(buf), &avail, &items) == 14, "NDdeShareGetInfoA");
+    CHECK(pEnum(NULL, 0, buf, sizeof(buf), &entries, &avail) == 14, "NDdeShareEnumA");
+    CHECK(pDel(NULL, (char *)"Share460$", 0) == 14, "NDdeShareDelA");
 }
 
 /* ---- CTL3D32, CARDS, CRYPTDLL, INETCOMM, PSTOREC, TWAIN, WMINET_UTILS, SATELLITES ---- */
