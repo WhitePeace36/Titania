@@ -125,7 +125,7 @@ enum { CLS_CIPHER = 1, CLS_HASH, CLS_ASYM_ENC, CLS_AGREEMENT, CLS_SIGNATURE, CLS
 enum { AK_NONE, AK_ECDH, AK_ECDSA, AK_RSA, AK_DH, AK_DSA };
 enum { MODE_NA = 0, MODE_CBC, MODE_ECB, MODE_CFB, MODE_CCM, MODE_GCM };
 enum { C_NONE, C_AES, C_DES, C_DESX, C_3DES, C_3DES_112, C_RC2, C_RC4, C_XTS, C_CHACHA };
-enum { H_NONE, H_MD2, H_MD4, H_MD5, H_SHA1, H_SHA256, H_SHA384, H_SHA512, H_AES_CMAC, H_AES_GMAC };
+enum { H_NONE, H_MD2, H_MD4, H_MD5, H_SHA1, H_SHA256, H_SHA384, H_SHA512, H_SHA3_256, H_SHA3_384, H_SHA3_512, H_AES_CMAC, H_AES_GMAC };
 enum { K_NONE, K_PBKDF2, K_CAPI, K_SP800108, K_SP80056A, K_TLS11, K_TLS12, K_HKDF };
 #define MB(m) (1u << (m))
 struct alg_desc {
@@ -145,6 +145,9 @@ const alg_desc cng_algs[] = {
     { "SHA256", CLS_HASH, H_SHA256, 0, 0, 0, 286, 32, 64 },
     { "SHA384", CLS_HASH, H_SHA384, 0, 0, 0, 382, 48, 128 },
     { "SHA512", CLS_HASH, H_SHA512, 0, 0, 0, 382, 64, 128 },
+    { "SHA3-256", CLS_HASH, H_SHA3_256, 0, 0, 0, 286, 32, 136 },
+    { "SHA3-384", CLS_HASH, H_SHA3_384, 0, 0, 0, 382, 48, 104 },
+    { "SHA3-512", CLS_HASH, H_SHA3_512, 0, 0, 0, 382, 64, 72 },
     { "AES-CMAC", CLS_HASH, H_AES_CMAC, 0, 0, 0, 654, 16, 16, 0, 0, 0, 128, 256, 64 },
     { "AES-GMAC", CLS_HASH, H_AES_GMAC, 0, 0, 0, 654, 16, 16, 0, 0, 0, 128, 256, 64 },
     { "AES", CLS_CIPHER, 0, C_AES, 0, 0, 654, 0, 0, 16, MB(MODE_CBC) | MB(MODE_ECB) | MB(MODE_CFB) | MB(MODE_CCM) | MB(MODE_GCM), MODE_CBC, 128, 256, 64 },
@@ -275,6 +278,9 @@ const EVP_MD *md_of(int h)
     case H_SHA256: return EVP_sha256();
     case H_SHA384: return EVP_sha384();
     case H_SHA512: return EVP_sha512();
+    case H_SHA3_256: return EVP_sha3_256();
+    case H_SHA3_384: return EVP_sha3_384();
+    case H_SHA3_512: return EVP_sha3_512();
     case H_MD4: {
         static std::atomic<EVP_MD *> md4 { nullptr };
         EVP_MD *m = md4.load(std::memory_order_acquire);
@@ -289,7 +295,7 @@ const EVP_MD *md_of(int h)
 }
 int hash_from_name(const std::string &n)
 {
-    if (const alg_desc *d = alg_find(n)) if (d->cls == CLS_HASH && d->hash <= H_SHA512) return d->hash;
+    if (const alg_desc *d = alg_find(n)) if (d->cls == CLS_HASH && d->hash < H_AES_CMAC) return d->hash;
     return H_NONE;
 }
 /* cb: the buffer's size in bytes (the name need not be NUL-terminated within it); 0: NUL-terminated */
@@ -409,7 +415,8 @@ bool hmac_prepare(int h, const void *key, size_t klen, std::vector<unsigned char
 }
 bool hmac_inner_start(digest &dg, int h, const std::vector<unsigned char> &k0)
 {
-    unsigned char pad[128];
+    unsigned char pad[256];
+    if (k0.size() > sizeof pad) return false;
     for (size_t i = 0; i < k0.size(); i++) pad[i] = k0[i] ^ 0x36;
     bool ok = dg.init(h) && dg.update(pad, k0.size());
     OPENSSL_cleanse(pad, sizeof pad);
@@ -417,7 +424,8 @@ bool hmac_inner_start(digest &dg, int h, const std::vector<unsigned char> &k0)
 }
 bool hmac_outer(int h, const std::vector<unsigned char> &k0, const unsigned char *inner, unsigned char *out)
 {
-    unsigned char pad[128];
+    unsigned char pad[256];
+    if (k0.size() > sizeof pad) return false;
     for (size_t i = 0; i < k0.size(); i++) pad[i] = k0[i] ^ 0x5c;
     digest o;
     bool ok = o.init(h) && o.update(pad, k0.size()) && o.update(inner, hash_size(h)) && o.final(out);

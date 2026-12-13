@@ -631,7 +631,7 @@ static void test_ecc(void)
     blob[20] ^= 1;   /* off the curve */
     CHECK(BCryptImportKeyPair(alg, NULL, BCRYPT_ECCPUBLIC_BLOB, &b, blob, 72, 0) == STATUS_INVALID_PARAMETER);
     BCryptDestroyKey(a); BCryptDestroyKey(c);
-    CHECK(BCryptSetProperty(alg, BCRYPT_ECC_CURVE_NAME, (UCHAR *)L"nonsense", sizeof L"nonsense", 0) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptSetProperty(alg, BCRYPT_ECC_CURVE_NAME, (UCHAR *)L"nonsense", sizeof L"nonsense", 0) == STATUS_INVALID_PARAMETER);
     CHECK(BCryptSetProperty(BCRYPT_ECDH_P256_ALG_HANDLE, BCRYPT_ECC_CURVE_NAME, (UCHAR *)L"secP256r1", sizeof L"secP256r1", 0) == STATUS_ACCESS_DENIED);
     /* the curve list: BCRYPT_ECC_CURVE_NAMES with the strings in the same buffer */
     BYTE list[4096];

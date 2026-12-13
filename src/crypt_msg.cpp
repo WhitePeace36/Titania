@@ -1329,7 +1329,7 @@ LONG verify_pe_sig(const std::vector<unsigned char> &f, const std::vector<unsign
                    std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false)
 {
     p7msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m) return hash_only ? (LONG)0x800B0100 : (LONG)0x80096010;
+    if (!m) return hash_only ? (LONG)0x800B0100 : (LONG)0x8009200D;   /* CRYPT_E_BAD_MSG */
     std::vector<unsigned char> content, want, have;
     const EVP_MD *md = nullptr;
     LONG r = 0;
@@ -1427,7 +1427,7 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
     std::vector<unsigned char> sig;
     file_signature(f, &sig);
     p7msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m) return (LONG)0x80096010;
+    if (!m) return (LONG)0x8009200D;   /* CRYPT_E_BAD_MSG */
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
     PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
     X509 *signer = X509_find_by_issuer_and_serial(m->p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
@@ -1487,6 +1487,10 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
                 free(u);
             }
             tt_set_last_error(0x80070002u);   /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+            return FALSE;
+        }
+        if (data.empty()) {
+            tt_set_last_error(0x80004005u);   /* E_FAIL: empty file cannot be mapped by CryptQueryObject */
             return FALSE;
         }
     }
@@ -1599,7 +1603,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
                      (unsigned)t, (unsigned)ect, data.size());
         }
     }
-    tt_set_last_error((t == 1 && (ect & (1u << 10))) ? 0x80004005u /* E_FAIL */ : E_NO_MATCH);
+    tt_set_last_error(E_NO_MATCH);
     return FALSE;
 }
 

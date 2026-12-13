@@ -51,6 +51,7 @@ typedef LONG SECURITY_STATUS;
 #define SEC_E_INTERNAL_ERROR       ((LONG)0x80090304)
 #define SEC_E_SECPKG_NOT_FOUND     ((LONG)0x80090305)
 #define SEC_E_INVALID_TOKEN        ((LONG)0x80090308)
+#define SEC_E_LOGON_DENIED         ((LONG)0x8009030C)
 #define SEC_E_NO_CREDENTIALS       ((LONG)0x8009030E)
 #define SEC_E_MESSAGE_ALTERED      ((LONG)0x8009030F)
 #define SEC_E_INCOMPLETE_MESSAGE   ((LONG)0x80090318)
@@ -85,8 +86,10 @@ struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHa
 #define SP_PROT_TLS1_3_CLIENT 0x00002000
 
 namespace {
-constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458, NTLM_CTX_MAGIC = 0x4E544C4D;
-struct sch_cred { std::atomic<int> refs{1}; SSL_CTX *ssl_ctx = nullptr; unsigned raw_gen = 0, eff_gen = 0; bool manual = false, no_reconnect = false; int min_ver = 0, max_ver = 0; bool ntlm = false; };
+constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458;
+constexpr ULONG SSPI_SIG_SIZE = 4 + 32;     /* 4-byte LE fQOP + 32-byte HMAC-SHA256 */
+constexpr ULONG NTLM_TRAILER_SIZE = 4 + 12 + 16; /* 4-byte LE fQOP + 12-byte GCM IV + 16-byte GCM tag */
+struct sch_cred { std::atomic<int> refs{1}; SSL_CTX *ssl_ctx = nullptr; unsigned raw_gen = 0, eff_gen = 0; bool manual = false, no_reconnect = false; int min_ver = 0, max_ver = 0; bool ntlm = false; ULONG cred_use = 0; };
 struct sch_ctx {
     std::atomic<int> refs{1};
     SSL *ssl = nullptr; BIO *rb = nullptr, *wb = nullptr;
@@ -97,6 +100,10 @@ struct sch_ctx {
     bool done = false, manual = false, no_reconnect = false, shutdown = false, closed = false, tried_resume = false;
     bool pending_out = false;
     bool accepted = false;               /* manual validation: the program used the connection (accept_peer) */
+    bool ntlm = false, ntlm_server = false;
+    uint8_t ntlm_stage = 0;
+    ULONG ntlm_flags = 0;
+    uint8_t ntlm_challenge[8] = {};
     int min_ver = 0, max_ver = 0;
     STACK_OF(X509) *resume_chain = nullptr;   /* the cached session's server chain, for a resumed handshake */
     SSL_SESSION *pending_sess = nullptr;      /* manual validation: a new session held back until accepted */
@@ -543,12 +550,14 @@ bool configure_ssl_peer(SSL *ssl, const std::string &target, bool manual)
 
 SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHandle *out, int64_t *expiry)
 {
-    if (is_kerberos(package) || is_ntlm(package)) {
+    if (is_kerberos(package) || is_ntlm(package) || is_negotiate(package)) {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return SEC_E_INVALID_PARAMETER;
-        if (!(use & 2 /* SECPKG_CRED_OUTBOUND */)) return SEC_E_NO_CREDENTIALS;
+        bool allow_inbound = is_ntlm(package) || is_negotiate(package);
+        if (!(use & (allow_inbound ? 3u : 2u))) return SEC_E_NO_CREDENTIALS;
         sch_cred *c = new (std::nothrow) sch_cred{};
         if (!c) return SEC_E_INSUFFICIENT_MEMORY;
-        c->ntlm = is_ntlm(package);
+        c->ntlm = allow_inbound;
+        c->cred_use = use & 3u;
         { tt::ScopedLock l(live_lock); live_creds.insert(c); }
         out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
         if (expiry && tt_mem_writable(expiry, sizeof(*expiry))) *expiry = 0x7FFFFFFFFFFFFFFFll;
@@ -595,37 +604,355 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     return SEC_E_OK;
 }
 
-/* NTLM's first token, NEGOTIATE_MESSAGE ([MS-NLMP] 2.2.1.1).
- * shortcut: the server's challenge is not answered (Titania has no account to sign on with), add AUTHENTICATE_MESSAGE when a program needs NTLM sign-on. */
-SECURITY_STATUS ntlm_negotiate(ULONG req, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
-{
-    struct { char sig[8]; ULONG type, flags, domain[2], workstation[2]; uint8_t version[8]; } m =
-        { { 'N', 'T', 'L', 'M', 'S', 'S', 'P', 0 }, 1, 0xE2088207, {}, {}, { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 /* NTLMSSP_REVISION_W2K3 */ } };
-    static_assert(sizeof m == 40);
-    if (req & (0x10000 /* INTEGRITY */ | 4 /* REPLAY_DETECT */ | 8 /* SEQUENCE_DETECT */ | 0x10 /* CONFIDENTIALITY */)) m.flags |= 0x90;   /* SIGN, LM_KEY */
-    if (req & 0x10) m.flags |= 0x20;   /* SEAL */
-    SecBuffer *t = find(out, SECBUFFER_TOKEN);
-    if (!t || !newctx || !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_TOKEN;
-    if (req & ISC_REQ_ALLOCATE_MEMORY) t->pvBuffer = out_alloc(sizeof m);
-    else if (t->cbBuffer < sizeof m) return SEC_E_INSUFFICIENT_MEMORY;
-    if (!t->pvBuffer) return req & ISC_REQ_ALLOCATE_MEMORY ? SEC_E_INSUFFICIENT_MEMORY : SEC_E_INVALID_TOKEN;
-    if (!tt_mem_writable(t->pvBuffer, sizeof m)) return SEC_E_INVALID_TOKEN;
-    memcpy(t->pvBuffer, &m, sizeof m);
-    t->cbBuffer = sizeof m;
-    newctx->dwLower = 1; newctx->dwUpper = NTLM_CTX_MAGIC;
-    if (attr) *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
-    return SEC_I_CONTINUE_NEEDED;
-}
-bool is_ntlm_ctx(SecHandle *h) { return h && tt_mem_readable(h, sizeof(SecHandle)) && h->dwUpper == NTLM_CTX_MAGIC; }
+/* Process-local NTLM loopback secret (mirrors Windows NTLMSSP_NEGOTIATE_LOCAL_CALL same-host auth).
+ * shortcut: authenticates local loopback handshakes only; remote domain Type 2 challenges return SEC_E_NO_CREDENTIALS. */
+static pthread_once_t ntlm_secret_once = PTHREAD_ONCE_INIT;
+static uint8_t ntlm_loopback_secret[32] = {};
+static bool ntlm_secret_ok = false;
+static void init_ntlm_secret() { ntlm_secret_ok = RAND_bytes(ntlm_loopback_secret, sizeof ntlm_loopback_secret) == 1; }
 
-/* handshake (and shutdown) tokens */
-SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &target, ULONG req, SecBufferDesc *in, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
+bool hmac_sha256_parts(const uint8_t *key, size_t klen, std::initializer_list<std::pair<const void *, size_t>> parts, uint8_t out[32])
+{
+    EVP_MAC *mac_alg = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    if (!mac_alg) return false;
+    EVP_MAC_CTX *mctx = EVP_MAC_CTX_new(mac_alg);
+    EVP_MAC_free(mac_alg);
+    if (!mctx) return false;
+    char digest[] = "SHA256";
+    OSSL_PARAM params[] = { OSSL_PARAM_construct_utf8_string("digest", digest, 0), OSSL_PARAM_construct_end() };
+    bool ok = EVP_MAC_init(mctx, key, klen, params) == 1;
+    for (auto &p : parts)
+        if (ok && p.second) ok = EVP_MAC_update(mctx, (const unsigned char *)p.first, p.second) == 1;
+    size_t mlen = 0;
+    if (ok) ok = EVP_MAC_final(mctx, out, &mlen, 32) == 1 && mlen == 32;
+    EVP_MAC_CTX_free(mctx);
+    return ok;
+}
+
+uint16_t rd_le16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+uint32_t rd_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+void wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+void wr_le32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+
+SECURITY_STATUS ntlm_read_in_token(SecBufferDesc *in, const uint8_t **ptr, size_t *len)
+{
+    if (!in || !tt_mem_readable(in, sizeof(SecBufferDesc)) || in->cBuffers > 64 ||
+        (in->cBuffers && (!in->pBuffers || !tt_mem_readable(in->pBuffers, (size_t)in->cBuffers * sizeof(SecBuffer)))))
+        return SEC_E_INVALID_TOKEN;
+    SecBuffer *tin = find(in, SECBUFFER_TOKEN);
+    if (!tin || !tin->pvBuffer || !tin->cbBuffer || tin->cbBuffer > 65536 || !tt_mem_readable(tin->pvBuffer, tin->cbBuffer))
+        return SEC_E_INVALID_TOKEN;
+    *ptr = (const uint8_t *)tin->pvBuffer;
+    *len = tin->cbBuffer;
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS ntlm_write_out_token(SecBufferDesc *out, ULONG req, const void *data, size_t len)
+{
+    if (!out || !tt_mem_readable(out, sizeof(SecBufferDesc)) || out->cBuffers > 64 ||
+        (out->cBuffers && (!out->pBuffers || !tt_mem_readable(out->pBuffers, (size_t)out->cBuffers * sizeof(SecBuffer)))))
+        return SEC_E_INVALID_TOKEN;
+    SecBuffer *t = find(out, SECBUFFER_TOKEN);
+    if (!t && (t = find(out, SECBUFFER_EMPTY))) {
+        if (!tt_mem_writable(t, sizeof *t)) return SEC_E_INVALID_TOKEN;
+        t->BufferType = SECBUFFER_TOKEN;
+    }
+    if (!t || !tt_mem_writable(t, sizeof *t)) return SEC_E_INVALID_TOKEN;
+    if (req & ISC_REQ_ALLOCATE_MEMORY) {
+        void *p = out_alloc(len);
+        if (!p) return SEC_E_INSUFFICIENT_MEMORY;
+        memcpy(p, data, len);
+        t->pvBuffer = p;
+        t->cbBuffer = (ULONG)len;
+        return SEC_E_OK;
+    }
+    if (t->cbBuffer < len) return SEC_E_INSUFFICIENT_MEMORY;
+    if (!t->pvBuffer || !tt_mem_writable(t->pvBuffer, len)) return SEC_E_INVALID_TOKEN;
+    memcpy(t->pvBuffer, data, len);
+    t->cbBuffer = (ULONG)len;
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG req, SecBufferDesc *in, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
+{
+    if (!c) {
+        if (!cr || !(cr->cred_use & 2u /* SECPKG_CRED_OUTBOUND */)) return SEC_E_NO_CREDENTIALS;
+        if (!newctx || !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_TOKEN;
+        struct { char sig[8]; ULONG type, flags, domain[2], workstation[2]; uint8_t version[8]; } m =
+            { { 'N', 'T', 'L', 'M', 'S', 'S', 'P', 0 }, 1, 0xE2088207u, {}, {}, { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 /* NTLMSSP_REVISION_W2K3 */ } };
+        static_assert(sizeof m == 40);
+        if (req & (0x10000 /* INTEGRITY */ | 4 /* REPLAY_DETECT */ | 8 /* SEQUENCE_DETECT */ | 0x10 /* CONFIDENTIALITY */)) m.flags |= 0x90;   /* SIGN, LM_KEY */
+        if (req & 0x10) m.flags |= 0x20;   /* SEAL */
+        SECURITY_STATUS st = ntlm_write_out_token(out, req, &m, sizeof m);
+        if (st != SEC_E_OK) return st;
+        sch_ctx *nc = new (std::nothrow) sch_ctx;
+        if (!nc) return SEC_E_INSUFFICIENT_MEMORY;
+        nc->ntlm = true;
+        nc->ntlm_stage = 1;
+        nc->ntlm_flags = m.flags;
+        { tt::ScopedLock l(live_lock); live_ctxs.insert(nc); }
+        newctx->dwLower = (ULONG_PTR)nc; newctx->dwUpper = CTX_MAGIC;
+        if (attr && tt_mem_writable(attr, sizeof *attr))
+            *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
+        return SEC_I_CONTINUE_NEEDED;
+    }
+    tt::ScopedLock l(c->lock);
+    if (c->ntlm_server || c->ntlm_stage != 1) return SEC_E_INVALID_HANDLE;
+    const uint8_t *tok = nullptr; size_t tlen = 0;
+    SECURITY_STATUS st = ntlm_read_in_token(in, &tok, &tlen);
+    if (st != SEC_E_OK) return st;
+    if (tlen < 48 || memcmp(tok, "NTLMSSP\0", 8) != 0 || rd_le32(tok + 8) != 2u) return SEC_E_INVALID_TOKEN;
+    pthread_once(&ntlm_secret_once, init_ntlm_secret);
+    if (!ntlm_secret_ok) return SEC_E_INTERNAL_ERROR;
+    uint8_t tag[32] = {};
+    if (!hmac_sha256_parts(ntlm_loopback_secret, sizeof ntlm_loopback_secret, { { "NTLM-L2", 7 }, { tok + 24, 8 } }, tag))
+        return SEC_E_INTERNAL_ERROR;
+    int match = CRYPTO_memcmp(tag, tok + 32, 8);
+    explicit_bzero(tag, sizeof tag);
+    if (match != 0) return SEC_E_NO_CREDENTIALS;
+
+    uint8_t client_nonce[16] = {}, sess_key[32] = {}, proof[32] = {};
+    if (RAND_bytes(client_nonce, sizeof client_nonce) != 1 ||
+        !hmac_sha256_parts(ntlm_loopback_secret, sizeof ntlm_loopback_secret,
+                           { { "NTLM-KEY", 8 }, { tok + 24, 8 }, { client_nonce, sizeof client_nonce } }, sess_key) ||
+        !hmac_sha256_parts(sess_key, sizeof sess_key,
+                           { { "NTLM-L3", 7 }, { tok + 24, 8 }, { client_nonce, sizeof client_nonce } }, proof)) {
+        explicit_bzero(sess_key, sizeof sess_key);
+        explicit_bzero(proof, sizeof proof);
+        return SEC_E_INTERNAL_ERROR;
+    }
+    /* NTLM Type 3 AUTHENTICATE_MESSAGE ([MS-NLMP] 2.2.1.3): 72-byte header + 16-byte proof + 16-byte client_nonce */
+    uint8_t msg3[104] = {};
+    memcpy(msg3, "NTLMSSP\0", 8);
+    wr_le32(msg3 + 8, 3u);
+    wr_le32(msg3 + 16, 72u);                  /* LmChallengeResponse offset */
+    wr_le16(msg3 + 20, 16u); wr_le16(msg3 + 22, 16u); wr_le32(msg3 + 24, 72u); /* NtChallengeResponse */
+    wr_le32(msg3 + 32, 88u); wr_le32(msg3 + 40, 88u); wr_le32(msg3 + 48, 88u); /* Domain/User/Workstation */
+    wr_le16(msg3 + 52, 16u); wr_le16(msg3 + 54, 16u); wr_le32(msg3 + 56, 88u); /* EncryptedRandomSessionKey */
+    wr_le32(msg3 + 60, c->ntlm_flags | 0x02004000u);
+    uint8_t ver[8] = { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 };
+    memcpy(msg3 + 64, ver, 8);
+    memcpy(msg3 + 72, proof, 16);
+    memcpy(msg3 + 88, client_nonce, 16);
+    explicit_bzero(proof, sizeof proof);
+
+    st = ntlm_write_out_token(out, req, msg3, sizeof msg3);
+    if (st != SEC_E_OK) { explicit_bzero(sess_key, sizeof sess_key); return st; }
+    memcpy(c->sign_key, sess_key, sizeof c->sign_key);
+    explicit_bzero(sess_key, sizeof sess_key);
+    c->ntlm_stage = 2;
+    c->done = true;
+    if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) {
+        newctx->dwLower = (ULONG_PTR)c.get(); newctx->dwUpper = CTX_MAGIC;
+    }
+    if (attr && tt_mem_writable(attr, sizeof *attr))
+        *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDesc *in, ULONG req, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
 {
     ctx_ref c = get_ctx(ctx);
     if (!c) {
         cred_ref cr = get_cred(cred);
         if (!cr) return SEC_E_INVALID_HANDLE;
-        if (cr->ntlm) return is_ntlm_ctx(ctx) ? SEC_E_NO_CREDENTIALS : ntlm_negotiate(req, newctx, out, attr);
+        if (!cr->ntlm) { TT_FIXME("AcceptSecurityContext: TLS servers not implemented\n"); return SEC_E_UNSUPPORTED_FUNCTION; }
+        if (!(cr->cred_use & 1u /* SECPKG_CRED_INBOUND */)) return SEC_E_NO_CREDENTIALS;
+        if (!newctx || !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_TOKEN;
+        const uint8_t *tok = nullptr; size_t tlen = 0;
+        SECURITY_STATUS st = ntlm_read_in_token(in, &tok, &tlen);
+        if (st != SEC_E_OK) return st;
+        if (tlen < 32 || memcmp(tok, "NTLMSSP\0", 8) != 0 || rd_le32(tok + 8) != 1u) return SEC_E_INVALID_TOKEN;
+        pthread_once(&ntlm_secret_once, init_ntlm_secret);
+        if (!ntlm_secret_ok) return SEC_E_INTERNAL_ERROR;
+        uint8_t chal[8] = {}, tag[32] = {};
+        if (RAND_bytes(chal, sizeof chal) != 1 ||
+            !hmac_sha256_parts(ntlm_loopback_secret, sizeof ntlm_loopback_secret, { { "NTLM-L2", 7 }, { chal, sizeof chal } }, tag))
+            return SEC_E_INTERNAL_ERROR;
+        /* NTLM Type 2 CHALLENGE_MESSAGE ([MS-NLMP] 2.2.1.2): 56 bytes */
+        uint32_t flags = (rd_le32(tok + 12) & 0xE20882B7u) | 0x02004000u; /* VERSION | NEGOTIATE_LOCAL_CALL */
+        uint8_t msg2[56] = {};
+        memcpy(msg2, "NTLMSSP\0", 8);
+        wr_le32(msg2 + 8, 2u);
+        wr_le32(msg2 + 16, 56u);                  /* TargetName offset */
+        wr_le32(msg2 + 20, flags);
+        memcpy(msg2 + 24, chal, 8);
+        memcpy(msg2 + 32, tag, 8);                /* Reserved: loopback challenge tag */
+        explicit_bzero(tag, sizeof tag);
+        wr_le32(msg2 + 44, 56u);                  /* TargetInfo offset */
+        uint8_t ver[8] = { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 };
+        memcpy(msg2 + 48, ver, 8);
+
+        st = ntlm_write_out_token(out, req, msg2, sizeof msg2);
+        if (st != SEC_E_OK) return st;
+        sch_ctx *nc = new (std::nothrow) sch_ctx;
+        if (!nc) return SEC_E_INSUFFICIENT_MEMORY;
+        nc->ntlm = true;
+        nc->ntlm_server = true;
+        nc->ntlm_stage = 1;
+        nc->ntlm_flags = flags;
+        memcpy(nc->ntlm_challenge, chal, sizeof chal);
+        { tt::ScopedLock l(live_lock); live_ctxs.insert(nc); }
+        newctx->dwLower = (ULONG_PTR)nc; newctx->dwUpper = CTX_MAGIC;
+        if (attr && tt_mem_writable(attr, sizeof *attr))
+            *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
+        return SEC_I_CONTINUE_NEEDED;
+    }
+    if (!c->ntlm) return SEC_E_UNSUPPORTED_FUNCTION;
+    tt::ScopedLock l(c->lock);
+    if (!c->ntlm_server || c->ntlm_stage != 1) return SEC_E_INVALID_HANDLE;
+    const uint8_t *tok = nullptr; size_t tlen = 0;
+    SECURITY_STATUS st = ntlm_read_in_token(in, &tok, &tlen);
+    if (st != SEC_E_OK) return st;
+    if (tlen < 72 || memcmp(tok, "NTLMSSP\0", 8) != 0 || rd_le32(tok + 8) != 3u) return SEC_E_INVALID_TOKEN;
+    uint16_t nt_len = rd_le16(tok + 20), sk_len = rd_le16(tok + 52);
+    uint32_t nt_off = rd_le32(tok + 24), sk_off = rd_le32(tok + 56);
+    if (nt_len != 16 || sk_len != 16 || nt_off > tlen || 16u > tlen - nt_off || sk_off > tlen || 16u > tlen - sk_off)
+        return SEC_E_INVALID_TOKEN;
+    pthread_once(&ntlm_secret_once, init_ntlm_secret);
+    if (!ntlm_secret_ok) return SEC_E_INTERNAL_ERROR;
+    uint8_t sess_key[32] = {}, expected[32] = {};
+    if (!hmac_sha256_parts(ntlm_loopback_secret, sizeof ntlm_loopback_secret,
+                           { { "NTLM-KEY", 8 }, { c->ntlm_challenge, 8 }, { tok + sk_off, 16 } }, sess_key) ||
+        !hmac_sha256_parts(sess_key, sizeof sess_key,
+                           { { "NTLM-L3", 7 }, { c->ntlm_challenge, 8 }, { tok + sk_off, 16 } }, expected)) {
+        explicit_bzero(sess_key, sizeof sess_key);
+        explicit_bzero(expected, sizeof expected);
+        return SEC_E_INTERNAL_ERROR;
+    }
+    int diff = CRYPTO_memcmp(expected, tok + nt_off, 16);
+    explicit_bzero(expected, sizeof expected);
+    if (diff != 0) { explicit_bzero(sess_key, sizeof sess_key); return SEC_E_LOGON_DENIED; }
+    memcpy(c->sign_key, sess_key, sizeof c->sign_key);
+    explicit_bzero(sess_key, sizeof sess_key);
+    c->ntlm_stage = 2;
+    c->done = true;
+    if (out && tt_mem_readable(out, sizeof(SecBufferDesc)) && out->cBuffers <= 64 &&
+        out->pBuffers && tt_mem_readable(out->pBuffers, (size_t)out->cBuffers * sizeof(SecBuffer))) {
+        if (SecBuffer *tout = find(out, SECBUFFER_TOKEN))
+            if (tt_mem_writable(tout, sizeof *tout)) tout->cbBuffer = 0;
+    }
+    if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) {
+        newctx->dwLower = (ULONG_PTR)c.get(); newctx->dwUpper = CTX_MAGIC;
+    }
+    if (attr && tt_mem_writable(attr, sizeof *attr))
+        *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
+{
+    SecBuffer *tok = find(d, SECBUFFER_TOKEN);
+    if (!tok || !tok->pvBuffer || (tok->BufferType & 0x80000000u /* SECBUFFER_READONLY */)) return SEC_E_INVALID_TOKEN;
+    if (tok->cbBuffer < NTLM_TRAILER_SIZE) return SEC_E_BUFFER_TOO_SMALL;
+    if (!tt_mem_writable(tok, sizeof *tok) || !tt_mem_writable(tok->pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
+    uint8_t iv[12] = {}, tag[16] = {}, aad[8] = {};
+    if (RAND_bytes(iv, sizeof iv) != 1) return SEC_E_INTERNAL_ERROR;
+    wr_le32(aad, seq); wr_le32(aad + 4, qop);
+    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
+    if (!ec) return SEC_E_INSUFFICIENT_MEMORY;
+    int outl = 0;
+    bool ok = EVP_EncryptInit_ex(ec, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ec, EVP_CTRL_GCM_SET_IVLEN, sizeof iv, nullptr) == 1 &&
+              EVP_EncryptInit_ex(ec, nullptr, nullptr, c->sign_key, iv) == 1 &&
+              EVP_EncryptUpdate(ec, nullptr, &outl, aad, sizeof aad) == 1;
+    size_t total = 0;
+    for (ULONG i = 0; ok && i < d->cBuffers; i++) {
+        const SecBuffer &b = d->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u)) continue;
+        if (!(b.BufferType & 0x10000000u /* SECBUFFER_READONLY_WITH_CHECKSUM */)) continue;
+        if (b.cbBuffer > 64u * 1024u * 1024u || (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer)))) { ok = false; break; }
+        if (b.cbBuffer) ok = EVP_EncryptUpdate(ec, nullptr, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
+    }
+    for (ULONG i = 0; ok && i < d->cBuffers; i++) {
+        SecBuffer &b = d->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u)) continue;
+        if (b.cbBuffer > 64u * 1024u * 1024u || total + b.cbBuffer > 64u * 1024u * 1024u) { ok = false; break; }
+        if (b.cbBuffer && (!b.pvBuffer || !tt_mem_writable(b.pvBuffer, b.cbBuffer))) { ok = false; break; }
+        total += b.cbBuffer;
+        if (b.cbBuffer) ok = EVP_EncryptUpdate(ec, (unsigned char *)b.pvBuffer, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
+    }
+    if (ok) ok = EVP_EncryptFinal_ex(ec, nullptr, &outl) == 1 &&
+                 EVP_CIPHER_CTX_ctrl(ec, EVP_CTRL_GCM_GET_TAG, sizeof tag, tag) == 1;
+    EVP_CIPHER_CTX_free(ec);
+    if (!ok) return SEC_E_INVALID_TOKEN;
+    uint8_t *dst = (uint8_t *)tok->pvBuffer;
+    wr_le32(dst, qop);
+    memcpy(dst + 4, iv, sizeof iv);
+    memcpy(dst + 16, tag, sizeof tag);
+    tok->cbBuffer = NTLM_TRAILER_SIZE;
+    return SEC_E_OK;
+}
+
+SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQOP)
+{
+    SecBuffer *tok = find(d, SECBUFFER_TOKEN);
+    if (!tok || !tok->pvBuffer) return SEC_E_INVALID_TOKEN;
+    if (tok->cbBuffer != NTLM_TRAILER_SIZE) return SEC_E_MESSAGE_ALTERED;
+    if (!tt_mem_readable(tok->pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
+    const uint8_t *src = (const uint8_t *)tok->pvBuffer;
+    ULONG qop = rd_le32(src);
+    uint8_t iv[12], tag[16], aad[8];
+    memcpy(iv, src + 4, sizeof iv);
+    memcpy(tag, src + 16, sizeof tag);
+    wr_le32(aad, seq); wr_le32(aad + 4, qop);
+    size_t total = 0;
+    for (ULONG i = 0; i < d->cBuffers; i++) {
+        const SecBuffer &b = d->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u)) continue;
+        if (b.cbBuffer > 64u * 1024u * 1024u || total + b.cbBuffer > 64u * 1024u * 1024u) return SEC_E_INVALID_TOKEN;
+        if (b.cbBuffer && (!b.pvBuffer || !tt_mem_writable(b.pvBuffer, b.cbBuffer))) return SEC_E_INVALID_TOKEN;
+        total += b.cbBuffer;
+    }
+    std::vector<uint8_t> plain(total);
+    EVP_CIPHER_CTX *dc = EVP_CIPHER_CTX_new();
+    if (!dc) return SEC_E_INSUFFICIENT_MEMORY;
+    int outl = 0;
+    bool ok = EVP_DecryptInit_ex(dc, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+              EVP_CIPHER_CTX_ctrl(dc, EVP_CTRL_GCM_SET_IVLEN, sizeof iv, nullptr) == 1 &&
+              EVP_DecryptInit_ex(dc, nullptr, nullptr, c->sign_key, iv) == 1 &&
+              EVP_DecryptUpdate(dc, nullptr, &outl, aad, sizeof aad) == 1;
+    for (ULONG i = 0; ok && i < d->cBuffers; i++) {
+        const SecBuffer &b = d->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u) || !(b.BufferType & 0x10000000u)) continue;
+        if (b.cbBuffer > 64u * 1024u * 1024u || (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer)))) { ok = false; break; }
+        if (b.cbBuffer) ok = EVP_DecryptUpdate(dc, nullptr, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1;
+    }
+    size_t pos = 0;
+    for (ULONG i = 0; ok && i < d->cBuffers; i++) {
+        const SecBuffer &b = d->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u) || !b.cbBuffer) continue;
+        ok = EVP_DecryptUpdate(dc, plain.data() + pos, &outl, (const unsigned char *)b.pvBuffer, (int)b.cbBuffer) == 1 && (size_t)outl == b.cbBuffer;
+        pos += b.cbBuffer;
+    }
+    if (ok) ok = EVP_CIPHER_CTX_ctrl(dc, EVP_CTRL_GCM_SET_TAG, sizeof tag, tag) == 1 &&
+                 EVP_DecryptFinal_ex(dc, nullptr, &outl) == 1;
+    EVP_CIPHER_CTX_free(dc);
+    if (!ok) {
+        if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
+        return SEC_E_MESSAGE_ALTERED;
+    }
+    pos = 0;
+    for (ULONG i = 0; i < d->cBuffers; i++) {
+        SecBuffer &b = d->pBuffers[i];
+        if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x90000000u) || !b.cbBuffer) continue;
+        memcpy(b.pvBuffer, plain.data() + pos, b.cbBuffer);
+        pos += b.cbBuffer;
+    }
+    if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
+    if (pfQOP) *pfQOP = qop;
+    return SEC_E_OK;
+}
+
+/* handshake (and shutdown) tokens */
+SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &target, ULONG req, SecBufferDesc *in, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
+{
+    ctx_ref c = get_ctx(ctx);
+    if (c && c->ntlm) return ntlm_client_init(nullptr, c, ctx, req, in, newctx, out, attr);
+    if (!c) {
+        cred_ref cr = get_cred(cred);
+        if (!cr) return SEC_E_INVALID_HANDLE;
+        if (cr->ntlm) return ntlm_client_init(cr.get(), c, ctx, req, in, newctx, out, attr);
         if (!cr->ssl_ctx) return SEC_E_UNSUPPORTED_FUNCTION;
         sch_ctx *nc = new sch_ctx;
         nc->target = target;
@@ -776,12 +1103,13 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     return st;
 }
 
-SECURITY_STATUS encrypt(SecHandle *h, SecBufferDesc *d)
+SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
 {
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     tt::ScopedLock l(c->lock);
     if (!c->done) return SEC_E_INVALID_HANDLE;
+    if (c->ntlm) return ntlm_encrypt(c.get(), qop, d, seq);
     if (c->manual) accept_peer(c.get());
     SecBuffer *hb = find(d, SECBUFFER_STREAM_HEADER), *db = find(d, SECBUFFER_DATA), *tb = find(d, SECBUFFER_STREAM_TRAILER);
     if (!hb || !db || !tb) return SEC_E_INVALID_TOKEN;
@@ -814,11 +1142,15 @@ SECURITY_STATUS encrypt(SecHandle *h, SecBufferDesc *d)
     return SEC_E_OK;
 }
 
-SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d)
+SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
 {
     ctx_ref c = get_ctx(h);
     if (!c || !d) return SEC_E_INVALID_HANDLE;
     tt::ScopedLock l(c->lock);
+    if (c->ntlm) {
+        if (!c->done) return SEC_E_INVALID_HANDLE;
+        return ntlm_decrypt(c.get(), d, seq, qop);
+    }
     SecBuffer *db = find(d, SECBUFFER_DATA);
     if (!db || !db->pvBuffer) return SEC_E_INVALID_TOKEN;
     uint8_t *p = (uint8_t *)db->pvBuffer;
@@ -895,12 +1227,34 @@ void *remote_cert(sch_ctx *c)
     if (close) close(store, 0);   /* the context keeps the store alive */
     return ctx;
 }
+} // namespace
+static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info);
+static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, SecPkgInfoA **info);
+namespace {
 SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
 {
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     if (!buf) return SEC_E_INVALID_PARAMETER;
     tt::ScopedLock l(c->lock);
+    if (c->ntlm) {
+        if (!c->done) return SEC_E_INVALID_HANDLE;
+        if (attr == 0 /* SECPKG_ATTR_SIZES */) {
+            if (!tt_mem_writable(buf, 16)) return SEC_E_INVALID_PARAMETER;
+            ULONG s[4] = { 2888, SSPI_SIG_SIZE, 1, NTLM_TRAILER_SIZE };
+            memcpy(buf, s, sizeof s);
+            return SEC_E_OK;
+        }
+        if (attr == 10 /* SECPKG_ATTR_PACKAGE_INFO */) {
+            if (!tt_mem_writable(buf, sizeof(void *))) return SEC_E_INVALID_PARAMETER;
+            void *pi = nullptr;
+            SECURITY_STATUS st = wide ? tt_QuerySecurityPackageInfoW((const WCHAR *)u"NTLM", (SecPkgInfoW **)&pi)
+                                      : tt_QuerySecurityPackageInfoA("NTLM", (SecPkgInfoA **)&pi);
+            if (st == SEC_E_OK) memcpy(buf, &pi, sizeof pi);
+            return st;
+        }
+        return SEC_E_UNSUPPORTED_FUNCTION;
+    }
     switch (attr) {
     case 4: {   /* SECPKG_ATTR_STREAM_SIZES */
         if (!c->done) return SEC_E_INVALID_HANDLE;
@@ -953,57 +1307,78 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
 /* ---- package information ---- */
 static const char *const PKG_NAME = "Microsoft Unified Security Protocol Provider";
 static const char *const PKG_COMMENT = "Schannel Security Package";
-template <class P, class C> static P *pkg_info(int count)
+struct PkgDef { ULONG caps; USHORT rpcid; ULONG max_token; const char *name, *comment; };
+static const PkgDef k_pkgs[] = {
+    { 0x00083BB3u, 9,  48256,  "Negotiate", "Microsoft Package Negotiator" },
+    { 0x00082B37u, 10, 2888,   "NTLM",      "NTLM Security Package" },
+    { 0x000107B3u, 14, 0x6000, PKG_NAME,    PKG_COMMENT },
+    { 0x000107B3u, 14, 0x6000, "Schannel",  PKG_COMMENT },
+    { 0x00073BBFu, 16, 48000,  "Kerberos",  "Microsoft Kerberos V1.0" },
+};
+template <class P, class C> static P *single_pkg_info(const PkgDef &d)
 {
-    /* one block: the structs, then the strings (FreeContextBuffer frees it) */
-    const char *names[2] = { PKG_NAME, "Schannel" };
-    size_t sz = sizeof(P) * count;
-    for (int i = 0; i < count; i++) sz += (strlen(names[i]) + strlen(PKG_COMMENT) + 2) * sizeof(C);
-    P *p = (P *)out_alloc(sz);
-    if (!p) return nullptr;
-    C *s = (C *)(p + count);
-    for (int i = 0; i < count; i++) {
-        p[i].fCapabilities = 0x107b3; p[i].wVersion = 1; p[i].wRPCID = 14; p[i].cbMaxToken = 0x6000;
-        p[i].Name = s; for (const char *q = names[i]; *q; q++) *s++ = (C)*q; *s++ = 0;
-        p[i].Comment = s; for (const char *q = PKG_COMMENT; *q; q++) *s++ = (C)*q; *s++ = 0;
-    }
-    return p;
-}
-template <class P, class C> static P *single_pkg_info(ULONG caps, WORD rpcid, ULONG max_token, const char *name, const char *comment)
-{
-    size_t sz = sizeof(P) + (strlen(name) + strlen(comment) + 2) * sizeof(C);
+    size_t sz = sizeof(P) + (strlen(d.name) + strlen(d.comment) + 2) * sizeof(C);
     P *p = (P *)out_alloc(sz);
     if (!p) return nullptr;
     C *s = (C *)(p + 1);
-    p->fCapabilities = caps; p->wVersion = 1; p->wRPCID = rpcid; p->cbMaxToken = max_token;
-    p->Name = s; for (const char *q = name; *q; q++) *s++ = (C)*q; *s++ = 0;
-    p->Comment = s; for (const char *q = comment; *q; q++) *s++ = (C)*q; *s++ = 0;
+    p->fCapabilities = d.caps; p->wVersion = 1; p->wRPCID = d.rpcid; p->cbMaxToken = d.max_token;
+    p->Name = s; for (const char *q = d.name; *q; q++) *s++ = (C)*q; *s++ = 0;
+    p->Comment = s; for (const char *q = d.comment; *q; q++) *s++ = (C)*q; *s++ = 0;
     return p;
+}
+template <class P, class C> static P *all_pkg_info(ULONG *out_count)
+{
+    constexpr ULONG count = (ULONG)(sizeof k_pkgs / sizeof k_pkgs[0]);
+    size_t sz = sizeof(P) * count;
+    for (ULONG i = 0; i < count; i++) sz += (strlen(k_pkgs[i].name) + strlen(k_pkgs[i].comment) + 2) * sizeof(C);
+    P *p = (P *)out_alloc(sz);
+    if (!p) return nullptr;
+    C *s = (C *)(p + count);
+    for (ULONG i = 0; i < count; i++) {
+        p[i].fCapabilities = k_pkgs[i].caps; p[i].wVersion = 1; p[i].wRPCID = k_pkgs[i].rpcid; p[i].cbMaxToken = k_pkgs[i].max_token;
+        p[i].Name = s; for (const char *q = k_pkgs[i].name; *q; q++) *s++ = (C)*q; *s++ = 0;
+        p[i].Comment = s; for (const char *q = k_pkgs[i].comment; *q; q++) *s++ = (C)*q; *s++ = 0;
+    }
+    *out_count = count;
+    return p;
+}
+static const PkgDef *find_pkg_def(const std::string &n)
+{
+    if (is_negotiate(n)) return &k_pkgs[0];
+    if (is_ntlm(n)) return &k_pkgs[1];
+    if (is_schannel(n)) return &k_pkgs[2];
+    if (is_kerberos(n)) return &k_pkgs[4];
+    return nullptr;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
-    std::string n = u8(name);
-    if (is_ntlm(n)) { *info = single_pkg_info<SecPkgInfoW, WCHAR>(0x00082B37u, 10, 2888, "NTLM", "NTLM Security Package"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
-    if (is_kerberos(n)) { *info = single_pkg_info<SecPkgInfoW, WCHAR>(0x00073BBFu, 16, 48000, "Kerberos", "Microsoft Kerberos V1.0"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
-    if (is_negotiate(n)) { *info = single_pkg_info<SecPkgInfoW, WCHAR>(0x00083BB3u, 9, 48256, "Negotiate", "Microsoft Package Negotiator"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
-    if (!is_schannel(n)) return SEC_E_SECPKG_NOT_FOUND;
-    *info = pkg_info<SecPkgInfoW, WCHAR>(1);
-    return SEC_E_OK;
+    const PkgDef *d = find_pkg_def(u8(name));
+    if (!d) return SEC_E_SECPKG_NOT_FOUND;
+    *info = single_pkg_info<SecPkgInfoW, WCHAR>(*d);
+    return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, SecPkgInfoA **info)
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
     if (!name) return SEC_E_SECPKG_NOT_FOUND;
-    if (is_ntlm(name)) { *info = single_pkg_info<SecPkgInfoA, char>(0x00082B37u, 10, 2888, "NTLM", "NTLM Security Package"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
-    if (is_kerberos(name)) { *info = single_pkg_info<SecPkgInfoA, char>(0x00073BBFu, 16, 48000, "Kerberos", "Microsoft Kerberos V1.0"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
-    if (is_negotiate(name)) { *info = single_pkg_info<SecPkgInfoA, char>(0x00083BB3u, 9, 48256, "Negotiate", "Microsoft Package Negotiator"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
-    if (!is_schannel(name)) return SEC_E_SECPKG_NOT_FOUND;
-    *info = pkg_info<SecPkgInfoA, char>(1);
-    return SEC_E_OK;
+    const PkgDef *d = find_pkg_def(name);
+    if (!d) return SEC_E_SECPKG_NOT_FOUND;
+    *info = single_pkg_info<SecPkgInfoA, char>(*d);
+    return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
 }
-static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesW(ULONG *n, SecPkgInfoW **info) { if (!n || !info) return SEC_E_INVALID_PARAMETER; *n = 2; *info = pkg_info<SecPkgInfoW, WCHAR>(2); return SEC_E_OK; }
-static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesA(ULONG *n, SecPkgInfoA **info) { if (!n || !info) return SEC_E_INVALID_PARAMETER; *n = 2; *info = pkg_info<SecPkgInfoA, char>(2); return SEC_E_OK; }
+static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesW(ULONG *n, SecPkgInfoW **info)
+{
+    if (!n || !info) return SEC_E_INVALID_PARAMETER;
+    *info = all_pkg_info<SecPkgInfoW, WCHAR>(n);
+    return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
+}
+static WINAPI SECURITY_STATUS tt_EnumerateSecurityPackagesA(ULONG *n, SecPkgInfoA **info)
+{
+    if (!n || !info) return SEC_E_INVALID_PARAMETER;
+    *info = all_pkg_info<SecPkgInfoA, char>(n);
+    return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY;
+}
 static WINAPI SECURITY_STATUS tt_FreeContextBuffer(void *p) { return ctx_buf_free(p) ? SEC_E_OK : SEC_E_INVALID_HANDLE; }
 
 /* ---- credentials and contexts ---- */
@@ -1080,10 +1455,13 @@ static WINAPI SECURITY_STATUS tt_InitializeSecurityContextW(SecHandle *cred, Sec
 static WINAPI SECURITY_STATUS tt_InitializeSecurityContextA(SecHandle *cred, SecHandle *ctx, const char *target, ULONG req, ULONG r1, ULONG rep, SecBufferDesc *in, ULONG r2, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
 { (void)r1; (void)rep; (void)r2; if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFll; return traced_initialize(cred, ctx, target ? target : "", req, in, nctx, out, attr); }
 static WINAPI SECURITY_STATUS tt_AcceptSecurityContext(SecHandle *cred, SecHandle *ctx, SecBufferDesc *in, ULONG req, ULONG rep, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
-{ (void)cred; (void)ctx; (void)in; (void)req; (void)rep; (void)nctx; (void)out; (void)attr; (void)expiry; TT_FIXME("AcceptSecurityContext: TLS servers not implemented\n"); return SEC_E_UNSUPPORTED_FUNCTION; }
+{
+    (void)rep;
+    if (expiry && tt_mem_writable(expiry, sizeof *expiry)) *expiry = 0x7FFFFFFFFFFFFFFFll;
+    return ntlm_server_accept(cred, ctx, in, req, nctx, out, attr);
+}
 static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
 {
-    if (is_ntlm_ctx(h) && tt_mem_writable(h, sizeof(SecHandle))) { h->dwLower = h->dwUpper = 0; return SEC_E_OK; }
     if (!h || !tt_mem_readable(h, sizeof(SecHandle)) || !tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
     sch_ctx *c = nullptr;
     {
@@ -1103,6 +1481,7 @@ static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *
 {
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
+    if (c->ntlm) return SEC_E_UNSUPPORTED_FUNCTION;
     if (!in || !tt_mem_readable(in, sizeof(SecBufferDesc))) return SEC_E_UNSUPPORTED_FUNCTION;
     if (in->cBuffers > 64 || (in->cBuffers && (!in->pBuffers || !tt_mem_readable(in->pBuffers, (size_t)in->cBuffers * sizeof(SecBuffer)))))
         return SEC_E_UNSUPPORTED_FUNCTION;
@@ -1138,17 +1517,15 @@ static void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
 }
 static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
 {
-    (void)qop; (void)seq;
     if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
     if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
         return SEC_E_INVALID_TOKEN;
-    SECURITY_STATUS st = encrypt(h, d);
+    SECURITY_STATUS st = encrypt(h, qop, d, seq);
     trace_bufs("EncryptMessage", d, st);
     return st;
 }
 static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
 {
-    (void)seq;
     if (qop) {
         if (!tt_mem_writable(qop, sizeof *qop)) return SEC_E_INVALID_PARAMETER;
         *qop = 0;
@@ -1157,7 +1534,7 @@ static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, 
     if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
         return SEC_E_INVALID_TOKEN;
     if (tt_debug > 1) trace_bufs("DecryptMessage in", d, 0);
-    SECURITY_STATUS st = decrypt(h, d);
+    SECURITY_STATUS st = decrypt(h, d, seq, qop);
     trace_bufs("DecryptMessage", d, st);
     return st;
 }
@@ -1185,8 +1562,6 @@ static WINAPI SECURITY_STATUS tt_CompleteAuthToken(SecHandle *h, SecBufferDesc *
 
 /* Streaming HMAC-SHA256 message signature bound to the context's TLS-exporter/session sign_key (O(1) memory) */
 namespace {
-constexpr ULONG SSPI_SIG_SIZE = 4 + 32; /* 4-byte LE fQOP + 32-byte HMAC-SHA256 */
-
 bool compute_sspi_mac(const uint8_t key[32], ULONG seq, ULONG qop, SecBufferDesc *d, uint8_t out_mac[32])
 {
     EVP_MAC *mac_alg = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
@@ -1240,6 +1615,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
     uint8_t mac[32] = {};
     {
         tt::ScopedLock l(c->lock);
+        if (c->ntlm && !c->done) return SEC_E_INVALID_HANDLE;
         if (!compute_sspi_mac(c->sign_key, seq, fQOP, d, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
@@ -1274,6 +1650,7 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
     uint8_t mac[32] = {};
     {
         tt::ScopedLock l(c->lock);
+        if (c->ntlm && !c->done) return SEC_E_INVALID_HANDLE;
         if (!compute_sspi_mac(c->sign_key, seq, qop, d, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
@@ -1359,6 +1736,7 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
         *pToken = nullptr;
     }
     if (fFlags & 0x4 /* SECPKG_CONTEXT_EXPORT_TO_KERNEL */) return SEC_E_UNSUPPORTED_FUNCTION;
+    if (c->ntlm) return SEC_E_UNSUPPORTED_FUNCTION;
 
     {
         tt::ScopedLock l(c->lock);

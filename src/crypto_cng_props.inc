@@ -393,7 +393,8 @@ NTSTATUS_ set_akey_property(cng_akey *k, const WCHAR *prop, const BYTE *in, ULON
         if (!in) return ST_INVALID_PARAMETER;
         if (!k->generic || k->finalized) return ST_NOT_SUPPORTED;
         int c = curve_by_win((const WCHAR *)in, cb);
-        if (c < 0 || (c == CURVE_25519 && k->kind != AK_ECDH)) return ST_NOT_SUPPORTED;
+        if (c < 0) return ST_INVALID_PARAMETER;
+        if (c == CURVE_25519 && k->kind != AK_ECDH) return ST_NOT_SUPPORTED;
         k->curve = c; k->bits = curve_bits(c);
         return ST_OK;
     }
@@ -445,7 +446,8 @@ NTSTATUS_ set_alg_property(cng_alg *a, const WCHAR *prop, const BYTE *in, ULONG 
         if (!in) return ST_INVALID_PARAMETER;
         if ((d->asym != AK_ECDH && d->asym != AK_ECDSA) || d->curve) return ST_NOT_SUPPORTED;
         int c = curve_by_win((const WCHAR *)in, cb);
-        if (c < 0 || (c == CURVE_25519 && d->asym != AK_ECDH)) return ST_NOT_SUPPORTED;
+        if (c < 0) return ST_INVALID_PARAMETER;
+        if (c == CURVE_25519 && d->asym != AK_ECDH) return ST_NOT_SUPPORTED;
         a->curve.store(c + 1);
         return ST_OK;
     }

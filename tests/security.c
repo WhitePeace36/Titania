@@ -151,7 +151,7 @@ static void test_bcrypt_asym(void)
     BCryptDestroySecret(sec); BCryptDestroyKey(kpub); BCryptDestroyKey(kg);
     /* the generic ECDH provider takes its curve from BCRYPT_ECC_CURVE_NAME */
     CHECK(BCryptOpenAlgorithmProvider(&kg2, L"ECDH", NULL, 0) == 0);
-    CHECK(BCryptSetProperty(kg2, L"ECCCurveName", (PUCHAR)L"nistX", 12, 0) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptSetProperty(kg2, L"ECCCurveName", (PUCHAR)L"nistX", 12, 0) == STATUS_INVALID_PARAMETER);
     CHECK(BCryptSetProperty(kg2, L"ECCCurveName", (PUCHAR)L"nistP384", 18, 0) == 0);
     CHECK(BCryptGenerateKeyPair(kg2, &kg, 0, 0) == 0 && BCryptFinalizeKeyPair(kg, 0) == 0);
     CHECK(BCryptGetProperty(kg, BCRYPT_KEY_LENGTH, (PUCHAR)&dw, 4, &res, 0) == 0 && dw == 384);

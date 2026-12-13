@@ -688,3 +688,9 @@ src/threadpool.cpp        ^wave_847\b
 src/ntdll_ldr.cpp         ^wave_847\b
 src/ktm*                  ^wave_847\b
 src/ntdll_ktm_syscalls.cpp ^wave_847\b
+# Wave 852 (Win11 26100 Oracle Parity: SSPI NTLM loopback, BCrypt SHA3 & curve error, Authenticode error codes)
+tests/wave_852.c          ^wave_852\b
+src/schannel.cpp          ^wave_852\b
+src/crypto_cng.inc        ^wave_852\b
+src/crypto_cng_props.inc  ^wave_852\b
+src/crypt_msg.cpp         ^wave_852\b
