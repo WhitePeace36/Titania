@@ -257,6 +257,8 @@ constexpr DWORD MSHLFLAGS_NORMAL = 0, MSHLFLAGS_TABLESTRONG = 1, MSHLFLAGS_TABLE
 constexpr HRESULT CO_E_OBJNOTCONNECTED = (HRESULT)0x800401FD, RPC_E_INVALID_OBJREF = (HRESULT)0x8001011D,
                   REGDB_E_IIDNOTREG = (HRESULT)0x80040155, STG_E_READFAULT = (HRESULT)0x8003001E;
 constexpr DWORD OBJREF_SIGNATURE = 0x574f454d /* 'MEOW' */, OBJREF_CUSTOM = 4;
+/* Synthetic host-STA apartment ID (> PID_MAX_LIMIT, positive on both 32-bit and 64-bit long) */
+constexpr long kSyntheticHostStaApt = 0x7FFFFFFFl;
 
 #pragma pack(push, 4)
 struct ObjrefCustom { DWORD signature, flags; GUID iid, clsid; DWORD cbExtension, size; };
@@ -800,7 +802,8 @@ HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, v
             return S_OK;
         }
         if (is_typelib_ps(iid)) {
-            HRESULT phr = tt_orpc_wrap_inproc(itf, src_apt, iid, out);
+            long orpc_apt = (src_apt == kSyntheticHostStaApt) ? 0 : src_apt;
+            HRESULT phr = tt_orpc_wrap_inproc(itf, orpc_apt, iid, out);
             if (phr >= 0) return phr;
         }
     }
@@ -1116,8 +1119,8 @@ HRESULT tt_marshal_wrap_sta_proxy(tt::IUnknown *obj, const GUID &iid, void **out
     tt::IUnknown *canon = nullptr;
     HRESULT hr = obj->QueryInterface(IID_IUnknown, (void **)&canon);
     if (hr < 0 || !canon) return hr < 0 ? hr : E_NOINTERFACE;
-    /* Synthetic host-STA apartment ID (1 != 0 MTA) so re-marshaling carries STA origin. */
-    auto *pm = new (std::nothrow) InprocProxyManager(canon, nullptr, 1);
+    /* Synthetic host-STA apartment ID (kSyntheticHostStaApt != 0 MTA) so re-marshaling carries STA origin. */
+    auto *pm = new (std::nothrow) InprocProxyManager(canon, nullptr, kSyntheticHostStaApt);
     if (!pm) {
         canon->Release();
         return E_OUTOFMEMORY;

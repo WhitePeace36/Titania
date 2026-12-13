@@ -160,13 +160,24 @@ static void check_marshal_roundtrip(IUnknown *unk, const char *name, DWORD flags
 
 static void test_sta_suite(void)
 {
-    /* 1. CLSID_StdMarshal must return REGDB_E_CLASSNOTREG on Win26100 */
+    /* 1. CLSID_StdMarshal must return REGDB_E_CLASSNOTREG on Win26100 (and CLASS_E_CLASSNOTAVAILABLE from ole32!DllGetClassObject) */
     void *p = (void *)(uintptr_t)0x1234;
     HRESULT hr = CoGetClassObject(&W_CLSID_StdMarshal, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, &p);
     CHECK(hr == REGDB_E_CLASSNOTREG && p == NULL, "StdMarshal CoGetClassObject expected REGDB_E_CLASSNOTREG, got 0x%08lx", (unsigned long)hr);
     p = (void *)(uintptr_t)0x1234;
     hr = CoCreateInstance(&W_CLSID_StdMarshal, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, &p);
     CHECK(hr == REGDB_E_CLASSNOTREG && p == NULL, "StdMarshal CoCreateInstance expected REGDB_E_CLASSNOTREG, got 0x%08lx", (unsigned long)hr);
+    {
+        HMODULE hole32 = GetModuleHandleW(L"ole32.dll");
+        typedef HRESULT (WINAPI *dgco_t)(REFCLSID, REFIID, void **);
+        dgco_t dgco = hole32 ? (dgco_t)(void *)GetProcAddress(hole32, "DllGetClassObject") : NULL;
+        CHECK(dgco != NULL, "ole32!DllGetClassObject lookup");
+        if (dgco) {
+            p = (void *)(uintptr_t)0x1234;
+            hr = dgco(&W_CLSID_StdMarshal, &IID_IClassFactory, &p);
+            CHECK(hr == CLASS_E_CLASSNOTAVAILABLE && p == NULL, "ole32!DllGetClassObject(StdMarshal) expected CLASS_E_CLASSNOTAVAILABLE, got 0x%08lx", (unsigned long)hr);
+        }
+    }
 
     /* 2. Exact STA QI masks across FTM, Persist, OLE, and STA-only classes */
     static const struct { const char *name; const GUID *clsid; unsigned expected_sta; } cases[] = {
@@ -249,11 +260,23 @@ static void test_sta_suite(void)
         IUnknown_Release(unk);
     }
 
-    /* 4. Picture_Dib / Picture_Metafile still support CoCreateInstance(..., IID_IPicture) */
+    /* 4. Picture_Dib / Picture_Metafile still support CoCreateInstance(..., IID_IPicture) + bad REFIID probe */
     IPicture *pic = NULL;
     hr = CoCreateInstance(&W_CLSID_Picture_Dib, NULL, CLSCTX_INPROC_SERVER, &IID_IPicture, (void **)&pic);
     CHECK(hr == S_OK && pic != NULL, "Picture_Dib CoCreateInstance(IID_IPicture) 0x%08lx", (unsigned long)hr);
     if (pic) IPicture_Release(pic);
+    {
+        IClassFactory *cf_pic = NULL;
+        hr = CoGetClassObject(&W_CLSID_Picture_Dib, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf_pic);
+        CHECK(hr == S_OK && cf_pic != NULL, "Picture_Dib CoGetClassObject 0x%08lx", (unsigned long)hr);
+        if (cf_pic) {
+            void *bad_out = (void *)(uintptr_t)0xCAFE;
+            hr = IClassFactory_CreateInstance(cf_pic, NULL, (REFIID)(uintptr_t)0x1000, &bad_out);
+            CHECK(FAILED(hr) && bad_out == NULL, "Picture_Dib CF::CreateInstance(bad REFIID) expected failure & NULL, got 0x%08lx/%p",
+                  (unsigned long)hr, bad_out);
+            IClassFactory_Release(cf_pic);
+        }
+    }
 
     /* 5. DSFX_Echo IPersistStream::GetClassID */
     IPersistStream *ps = NULL;
@@ -314,7 +337,7 @@ static DWORD WINAPI mta_thread_proc(void *param)
         IUnknown_Release(unk);
     }
 
-    /* STA-in-MTA proxy exposes IClientSecurity + IMultiQI and marshals/unmarshals cleanly */
+    /* STA-in-MTA proxy exposes IClientSecurity + IMultiQI and marshals/unmarshals cleanly (both IUnknown & IDispatch!) */
     IUnknown *html_mta = NULL;
     hr = CoCreateInstance(&W_CLSID_HTMLDocument, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&html_mta);
     CHECK(hr == S_OK && html_mta != NULL, "MTA HTMLDocument create");
@@ -326,6 +349,26 @@ static DWORD WINAPI mta_thread_proc(void *param)
         CHECK(IUnknown_QueryInterface(html_mta, &IID_IMultiQI, (void **)&mqi) == S_OK && mqi, "MTA proxy QI IMultiQI");
         if (mqi) IMultiQI_Release(mqi);
         check_marshal_roundtrip(html_mta, "MTA_HTMLDocument", MSHLFLAGS_NORMAL, FALSE);
+
+        /* Re-marshal IID_IDispatch on STA-in-MTA proxy and invoke GetTypeInfoCount on unmarshaled proxy */
+        IStream *dstm = NULL;
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &dstm) == S_OK && dstm, "MTA_HTMLDocument IDispatch stream");
+        if (dstm) {
+            hr = CoMarshalInterface(dstm, &IID_IDispatch, html_mta, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL);
+            CHECK(hr == S_OK, "MTA_HTMLDocument CoMarshalInterface(IDispatch) 0x%08lx", (unsigned long)hr);
+            LARGE_INTEGER z = {{ 0, 0 }};
+            IStream_Seek(dstm, z, STREAM_SEEK_SET, NULL);
+            IDispatch *udisp = NULL;
+            hr = CoUnmarshalInterface(dstm, &IID_IDispatch, (void **)&udisp);
+            CHECK(hr == S_OK && udisp != NULL, "MTA_HTMLDocument CoUnmarshalInterface(IDispatch) 0x%08lx", (unsigned long)hr);
+            if (udisp) {
+                UINT tic = 99;
+                hr = IDispatch_GetTypeInfoCount(udisp, &tic);
+                CHECK(hr == S_OK, "MTA_HTMLDocument unmarshaled IDispatch::GetTypeInfoCount 0x%08lx", (unsigned long)hr);
+                IDispatch_Release(udisp);
+            }
+            IStream_Release(dstm);
+        }
         IUnknown_Release(html_mta);
     }
 

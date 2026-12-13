@@ -3027,21 +3027,9 @@ public:
 };
 
 /* Category class objects (devenum's 8 category CLSIDs) */
-class DevCategoryObject;
-class DevCategoryPersist final : public IPersist_ {
-public:
-    DevCategoryObject *owner_;
-    explicit DevCategoryPersist(DevCategoryObject *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override;
-    ULONG WINAPI Release() override;
-    HRESULT WINAPI GetClassID(GUID *clsid) override;
-};
-
 class DevCategoryObject final : public tt::AggCom<DevCategoryObject, ICreateDevEnum_> {
 public:
     GUID clsid_;
-    DevCategoryPersist persist_{ this };
     SystemDeviceEnumImpl *inner_ = nullptr;
 
     explicit DevCategoryObject(const GUID &c) : clsid_(c), inner_(new (std::nothrow) SystemDeviceEnumImpl()) {}
@@ -3063,16 +3051,6 @@ public:
         return inner_ ? inner_->CreateClassEnumerator(clsidDeviceClass, ppEnumMoniker, dwFlags) : E_OUTOFMEMORY;
     }
 };
-
-HRESULT WINAPI DevCategoryPersist::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
-ULONG WINAPI DevCategoryPersist::AddRef() { return owner_->AddRef(); }
-ULONG WINAPI DevCategoryPersist::Release() { return owner_->Release(); }
-HRESULT WINAPI DevCategoryPersist::GetClassID(GUID *clsid)
-{
-    if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
-    *clsid = owner_->clsid_;
-    return S_OK;
-}
 
 /* ================================================================== Generic DirectShow Filters (quartz / qcap / qasf / l3codecx.ax) */
 
@@ -4084,17 +4062,17 @@ public:
     DWORD fcc_handler_ = 0;
     FilterPersistPropBagTearOff ppb_;
     MpegSplitStreamSelectTearOff sel_{ this };
-    struct PersistStreamTearOff final : tt::IUnknown {
+    struct PersistStreamTearOff final : ::IPersistStream_ {
         TransformFilter *owner_;
         explicit PersistStreamTearOff(TransformFilter *o) : owner_(o) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        virtual HRESULT WINAPI GetClassID(GUID *clsid) { return owner_->GetClassID(clsid); }
-        virtual HRESULT WINAPI IsDirty() { return S_FALSE; }
-        virtual HRESULT WINAPI Load(void *pStm) { return pStm ? S_OK : E_INVALIDARG; }
-        virtual HRESULT WINAPI Save(void *pStm, BOOL) { return pStm ? S_OK : E_INVALIDARG; }
-        virtual HRESULT WINAPI GetSizeMax(uint64_t *pcbSize)
+        HRESULT WINAPI GetClassID(GUID *clsid) override { return owner_->GetClassID(clsid); }
+        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
+        HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
+        HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
         {
             if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(*pcbSize))) return E_POINTER;
             *pcbSize = 0;
@@ -4500,20 +4478,6 @@ struct IVMRWindowlessControl_ap : tt::IUnknown {
 };
 
 class AllocPresenterImpl;
-class AllocPresenterPersist final : public IPersist_ {
-public:
-    AllocPresenterImpl *owner_;
-    explicit AllocPresenterPersist(AllocPresenterImpl *o) : owner_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override;
-    ULONG WINAPI Release() override;
-    HRESULT WINAPI GetClassID(GUID *clsid) override
-    {
-        if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
-        *clsid = CLSID_AllocPresenter;
-        return S_OK;
-    }
-};
 class AllocPresenterImage final : public IVMRImagePresenter_ {
 public:
     AllocPresenterImpl *owner_;
@@ -4556,7 +4520,6 @@ public:
     std::shared_ptr<tt::IUnknown> surf_;
     SIZE native_size_{ 0, 0 };
     SIZE aspect_ratio_{ 0, 0 };
-    AllocPresenterPersist persist_{ this };
     AllocPresenterImage presenter_{ this };
     AllocPresenterWindowless windowless_{ this };
 
@@ -4698,9 +4661,6 @@ public:
     }
 };
 
-HRESULT WINAPI AllocPresenterPersist::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
-ULONG WINAPI AllocPresenterPersist::AddRef() { return owner_->AddRef(); }
-ULONG WINAPI AllocPresenterPersist::Release() { return owner_->Release(); }
 HRESULT WINAPI AllocPresenterImage::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI AllocPresenterImage::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI AllocPresenterImage::Release() { return owner_->Release(); }

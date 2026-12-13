@@ -696,16 +696,17 @@ static bool is_sta_only_class(const GUID &clsid)
         if (g.d1 == clsid.d1 && g == clsid) return true;
     if (tt_com_is_builtin(clsid)) return false;
     /* Non-builtin registry inproc server: check InprocServer32\ThreadingModel (missing or "Apartment" => STA-only). */
-    WCHAR path[8];
-    if (!class_value(clsid, "\\InprocServer32", path, sizeof path)) return false;
     tt_reg_system reg_sys_;
-    static reggetvalue_t rgv;
-    if (!rgv) rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
+    static const reggetvalue_t rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
+    if (!rgv) return false;
     WCHAR key[160], tm[32] = {};
     guid_key(clsid, key, "CLSID\\", "\\InprocServer32");
+    DWORD pn = 0;
+    if (rgv((HKEY)(ULONG_PTR)0x80000000, key, nullptr, 0x2, nullptr, nullptr, &pn) || pn <= sizeof(WCHAR))
+        return false;
     static const WCHAR k_tm[] = { 'T','h','r','e','a','d','i','n','g','M','o','d','e','l',0 };
     DWORD n = sizeof tm;
-    LONG rc = rgv ? rgv((HKEY)(ULONG_PTR)0x80000000, key, k_tm, 0x2, nullptr, tm, &n) : 1;
+    LONG rc = rgv((HKEY)(ULONG_PTR)0x80000000, key, k_tm, 0x2, nullptr, tm, &n);
     if (rc || !tm[0]) return true;
     return wcs_ieq_ascii(tm, "apartment");
 }

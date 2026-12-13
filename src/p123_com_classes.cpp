@@ -140,7 +140,6 @@ TT_GUID(CLSID_Package_,                    0xF20DA720, 0xC02F, 0x11CE, 0x92, 0x7
 TT_GUID(CLSID_Package_Alt_,                0x0003000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 /* Existing CLSIDs referenced for delegation / DllGetClassObject lists */
-TT_GUID(CLSID_StdMarshal_Ref_,             0x00000017, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_InProcFreeMarshaler_Ref_,    0x0000033A, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_FileMoniker_Ref_,            0x00000303, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_ItemMoniker_Ref_,            0x00000304, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -5170,13 +5169,15 @@ static HRESULT create_static_picture(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
+    const GUID *riid = tt_refiid_ptr(iid);
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     static const GUID kIID_IPicture = { 0x7BF80980, 0xBF32, 0x101A, { 0x8B, 0xBB, 0x00, 0xAA, 0x00, 0x30, 0x0C, 0xAB } };
-    if (iid == kIID_IPicture) {
+    if (*riid == kIID_IPicture) {
         auto fn = api_fn<HRESULT (WINAPI *)(void *, const GUID *, BOOL, void **)>("oleaut32", "OleCreatePictureIndirect");
-        return fn ? fn(nullptr, &iid, FALSE, out) : E_UNEXPECTED_;
+        return fn ? fn(nullptr, riid, FALSE, out) : E_UNEXPECTED_;
     }
     auto odh = api_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler");
-    return odh ? odh(Clsid, nullptr, &iid, out) : E_UNEXPECTED_;
+    return odh ? odh(Clsid, nullptr, riid, out) : E_UNEXPECTED_;
 }
 
 /* 8.5 StdOleLink */
@@ -7097,7 +7098,7 @@ static WINAPI HRESULT tt_ole32_DllGetClassObject(const GUID *clsid, const GUID *
 {
     static const GUID *const kList[] = {
         &CLSID_DfMarshal_, &CLSID_PackagerMoniker_, &CLSID_Picture_Dib_, &CLSID_Picture_Metafile_, &CLSID_StdOleLink_,
-        &CLSID_StdMarshal_Ref_, &CLSID_InProcFreeMarshaler_Ref_,
+        &CLSID_InProcFreeMarshaler_Ref_,
         &CLSID_FileMoniker_Ref_, &CLSID_ItemMoniker_Ref_, &CLSID_AntiMoniker_Ref_, &CLSID_CompositeMoniker_Ref_,
         &CLSID_PointerMoniker_Ref_, &CLSID_ClassMoniker_Ref_, &CLSID_ObjrefMoniker_Ref_,
         &CLSID_StdGlobalInterfaceTable_Ref_, &CLSID_ManualResetEvent_Ref_, &CLSID_GlobalOptions_Ref_,

@@ -1549,13 +1549,16 @@ public:
     }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IPersist) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IPersist) {
             AddRef();
             *out = static_cast<IPersist_ *>(&persist_);
             return S_OK;
         }
-        return qi(iid, out, { &IID_IReferenceClock });
+        return qi(*piid, out, { &IID_IReferenceClock });
     }
     HRESULT WINAPI GetTime(REFERENCE_TIME *t) override
     {

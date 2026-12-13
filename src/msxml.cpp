@@ -15,7 +15,6 @@
 #include "istream.h"
 #include "com_server.h"
 #include "p2_web_ifaces.h"
-#include "com_server.h"
 #include <cmath>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
