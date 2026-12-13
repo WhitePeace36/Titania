@@ -710,7 +710,7 @@ static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket
         return HR_E_HANDLE;
     }
 #if !TT_64
-    if (ticket && (DWORD)ticket_size > (256u << 20)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
+    if (ticket && ticket_size > (INT)(256u << 20)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
 #endif
     if (!caps || !caps_len ||
         !tt_mem_writable(caps, sizeof(BYTE *)) ||

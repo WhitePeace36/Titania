@@ -602,7 +602,7 @@ static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void *
     if (!path[0]) { *obj = nullptr; return E_FAIL; }
     size_t colon = 0;
     while (path[colon] && path[colon] != ':') colon++;
-    if (path[colon] == ':' && (path[colon + 1] != '/' || path[colon + 2] != '/')) {
+    if (path[colon] == ':' && path[colon + 1] == '\\') {
         *obj = nullptr;
         return E_FAIL;
     }

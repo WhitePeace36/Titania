@@ -2342,20 +2342,13 @@ static WINAPI HSDB tt_SdbInitDatabase(DWORD flags, LPCWSTR path)
     }
     if ((flags & HID_DATABASE_FULLPATH_) && db_path.empty())
         return nullptr;
-    if (!db_path.empty() && !(flags & HID_DATABASE_FULLPATH_)) {
-        DWORD saved = tt_get_last_error();
-        std::vector<BYTE> probe_data;
-        bool ok = pdb_read_file_from_disk(db_path, probe_data);
-        tt_set_last_error(saved);
-        if (!ok) return nullptr;
-    }
-
     /* If a real SDB file exists at db_path, load it into main_pdb so matching/queries work */
     PDB main_pdb = nullptr;
     if (!db_path.empty()) {
         DWORD saved = tt_get_last_error();
         std::vector<BYTE> data;
-        if (pdb_read_file_from_disk(db_path, data)) {
+        bool ok = pdb_read_file_from_disk(db_path, data);
+        if (ok) {
             PdbEntry pe;
             pe.path = db_path;
             pe.data = std::move(data);
@@ -2363,6 +2356,7 @@ static WINAPI HSDB tt_SdbInitDatabase(DWORD flags, LPCWSTR path)
             main_pdb = pdb_register(std::move(pe));
         }
         tt_set_last_error(saved);
+        if (!ok && !(flags & HID_DATABASE_FULLPATH_)) return nullptr;
     }
 
     pthread_mutex_lock(&sdb_lock);

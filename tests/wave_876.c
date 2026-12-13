@@ -73,6 +73,18 @@ static void test_nsi(void)
     CHECK(pReq(1, zero_buf, 1, zero_buf, (HANDLE *)zero_buf) == ERROR_NOT_SUPPORTED && GetLastError() == ERROR_NOT_SUPPORTED, "NsiReq(unknown mod)");
     SetLastError(0x55AA);
     CHECK(pCancel(NULL) == ERROR_NOT_FOUND && GetLastError() == 0, "NsiCancel(NULL)");
+
+    /* rev-876 #5: PAGE_READONLY NSI_ENUM_EX must return ERROR_NOACCESS instead of faulting */
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (ro) {
+        memset(ro, 0, 4096);
+        DWORD oldp = 0;
+        if (VirtualProtect(ro, 4096, PAGE_READONLY, &oldp)) {
+            SetLastError(0x55AA);
+            CHECK(pEnumEx(ro) == ERROR_NOACCESS && GetLastError() == 0, "NsiEnumEx(PAGE_READONLY)");
+        }
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
 }
 
 static void test_security_and_net(void)
@@ -138,9 +150,29 @@ static void test_security_and_net(void)
         CHECK(pReadSso(L"", &u) == ERROR_INVALID_PARAMETER, "CredUIReadSSOCredW empty realm");
         CHECK(pStoreSso(NULL, NULL, NULL, FALSE) == ERROR_GEN_FAILURE, "CredUIStoreSSOCredW all NULL");
         CHECK(pStoreSso(L"", L"", L"", FALSE) == ERROR_SUCCESS, "CredUIStoreSSOCredW empty clear");
+        /* rev-876 #1: any truthy Win32 BOOL != 0 must be accepted */
+        CHECK(pStoreSso(L"realm876", L"user876", L"pw876", 2) == ERROR_SUCCESS, "CredUIStoreSSOCredW BOOL=2");
+        CHECK(pReadSso(L"realm876", &u) == ERROR_SUCCESS && u && wcscmp(u, L"user876") == 0, "CredUIReadSSOCredW realm876");
+        if (u) LocalFree(u);
         DWORD cb = 0;
         SetLastError(0);
         CHECK(!pPack(0x7f55aa55u, (LPWSTR)L"", (LPWSTR)L"", NULL, &cb) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "CredPack size before flags");
+
+        /* rev-876 #4: wraparound BufferOffset in CredUnPackAuthenticationBufferW rejected safely */
+        typedef BOOL (WINAPI *unpack_w_t)(DWORD, void *, DWORD, LPWSTR, DWORD *, LPWSTR, DWORD *, LPWSTR, DWORD *);
+        unpack_w_t pUnpack = (unpack_w_t)gpa("credui.dll", "CredUnPackAuthenticationBufferW");
+        if (pUnpack) {
+            BYTE bad_auth[64];
+            memset(bad_auth, 0, sizeof(bad_auth));
+            *(DWORD *)bad_auth = 2u; /* KERB_INTERACTIVE_LOGON */
+            *(USHORT *)(bad_auth + sizeof(ULONG_PTR)) = 4u; /* LogonDomainName.Length */
+            *(USHORT *)(bad_auth + sizeof(ULONG_PTR) + 2) = 4u;
+            *(ULONG_PTR *)(bad_auth + sizeof(ULONG_PTR) * 2) = (ULONG_PTR)-4;
+            WCHAR ub[16]; DWORD ulen = 16;
+            SetLastError(0);
+            CHECK(!pUnpack(0, bad_auth, sizeof(bad_auth), ub, &ulen, NULL, NULL, NULL, NULL) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER, "CredUnPack wraparound offset");
+        }
     }
 
     /* wlanapi */
@@ -203,6 +235,14 @@ static void test_media_print_com_cab(void)
         SetLastError(0x55);
         CHECK(pOpen(L"", 1, &hp) == (HRESULT)0x80070709u && GetLastError() == 0, "PTOpenProvider empty");
         CHECK(pRel(&stack_dummy) == E_INVALIDARG, "PTReleaseMemory non-heap ptr");
+        /* rev-876 #2: negative ticket_size in GetPrintCapabilitiesThunk2 must return E_INVALIDARG (not E_OUTOFMEMORY on i386) */
+        typedef HRESULT (WINAPI *pt_caps2_t)(HANDLE, BYTE *, INT, BYTE **, INT *, WCHAR **);
+        pt_caps2_t pCaps2 = (pt_caps2_t)gpa("prntvpt.dll", "GetPrintCapabilitiesThunk2");
+        if (pCaps2) {
+            BYTE *caps = NULL; INT clen = 0;
+            CHECK(pCaps2((HANDLE)(uintptr_t)0x1234, (BYTE *)"<x/>", -1, &caps, &clen, NULL) == E_INVALIDARG,
+                  "GetPrintCapabilitiesThunk2 negative ticket_size");
+        }
     }
 
     /* activeds */
@@ -223,6 +263,18 @@ static void test_media_print_com_cab(void)
         HRESULT hr = pBuildStr((LPWSTR *)aliased, 3, (VARIANT *)aliased);
         CHECK(hr == S_OK && GetLastError() == 0, "ADsBuildVarArrayStr aliased no crash hr=0x%lx", (unsigned long)hr);
         if (hr == S_OK) VariantClear((VARIANT *)aliased);
+
+        /* rev-876 #3: DOS-backslash paths return E_FAIL while LDAP: root is not blocked by backslash guard */
+        typedef HRESULT (WINAPI *ads_get_t)(LPCWSTR, REFIID, void **);
+        ads_get_t pAdsGet = (ads_get_t)gpa("activeds.dll", "ADsGetObject");
+        if (pAdsGet) {
+            void *obj = (void *)1;
+            CHECK(pAdsGet(L"Z:\\__tt_no_such_path__", &IID_IUnknown, &obj) == E_FAIL && obj == NULL, "ADsGetObject DOS path -> E_FAIL");
+            obj = NULL;
+            HRESULT hr_ldap = pAdsGet(L"LDAP:", &IID_IUnknown, &obj);
+            CHECK(hr_ldap != E_FAIL, "ADsGetObject(LDAP:) not rejected as DOS path hr=0x%lx", (unsigned long)hr_ldap);
+            if (obj) ((IUnknown *)obj)->lpVtbl->Release((IUnknown *)obj);
+        }
     }
 
     /* hlink (before CoInitialize!) */

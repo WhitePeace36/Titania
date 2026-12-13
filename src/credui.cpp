@@ -399,12 +399,15 @@ static bool extract_packed_u16(const BYTE *buf, size_t cb, const UNICODE_STRING_
     if (us.Length == 0) return true;
     if ((us.Length & 1u) != 0) return false;
     size_t end = 0;
+    uintptr_t ptr = 0;
     if (us.BufferOffset < sizeof(KERB_INTERACTIVE_LOGON_PACKED_) ||
         !tt::checked_add((size_t)us.BufferOffset, (size_t)us.Length, &end) ||
-        end > cb || !tt_mem_readable(buf + us.BufferOffset, us.Length))
+        end > cb ||
+        !tt::checked_add((uintptr_t)buf, (size_t)us.BufferOffset, &ptr) ||
+        !tt_mem_readable((const void *)ptr, us.Length))
         return false;
     out.resize(us.Length / sizeof(WCHAR));
-    memcpy(&out[0], buf + us.BufferOffset, us.Length);
+    memcpy(&out[0], (const void *)ptr, us.Length);
     return true;
 }
 
@@ -542,7 +545,6 @@ static WINAPI DWORD tt_CredUIStoreSSOCredW(const WCHAR *pszRealm, const WCHAR *p
                                            const WCHAR *pszPassword, BOOL bPersist)
 {
     if (!pszRealm && !pszUsername && !pszPassword) return 31u /* ERROR_GEN_FAILURE */;
-    if (bPersist != 0 && bPersist != 1) return ERROR_INVALID_PARAMETER;
     std::u16string realm, user, pass;
     if (!read_guest_wstr(pszRealm, realm, 512) ||
         !read_guest_wstr(pszUsername, user, 512) ||

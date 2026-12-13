@@ -1517,7 +1517,9 @@ static WINAPI DWORD tt_NsiEnumerateObjectsAllParametersEx(NSI_ENUM_EX *params)
 {
     tt_set_last_error(0);
     if (!params) return NSI_ERR_INVALID_PARAM;
-    if (!tt_mem_readable(params, sizeof(*params))) return NSI_ERR_NOACCESS;
+    if (!tt_mem_readable(params, sizeof(*params)) ||
+        !tt_mem_writable(&params->count, sizeof(params->count)))
+        return NSI_ERR_NOACCESS;
     if (!params->module || !tt_mem_readable(params->module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
     if (params->first_arg > 3 || params->second_arg > 2) return NSI_ERR_INVALID_PARAM;
     uint32_t mod = identify_module(params->module);
