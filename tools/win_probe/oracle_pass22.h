@@ -272,7 +272,6 @@ static void probe_p22_input(void)
         fn_RegisterRawInputDevices      pReg  = (fn_RegisterRawInputDevices)gpa("user32.dll", "RegisterRawInputDevices");
         fn_GetRegisteredRawInputDevices pGReg = (fn_GetRegisteredRawInputDevices)gpa("user32.dll", "GetRegisteredRawInputDevices");
 
-        UINT dev_count = 0;
         P22_RAWINPUTDEVICELIST devs[64];
         UINT devs_got = 0;
 
@@ -282,7 +281,6 @@ static void probe_p22_input(void)
                 UINT n = 0xDEADu;
                 UINT rc = pList(NULL, &n, (UINT)sizeof(P22_RAWINPUTDEVICELIST));
                 DWORD gle = GetLastError();
-                if (rc == 0) dev_count = n;
                 _ret = (rc == 0) ? 1u : (uint32_t)rc;
                 SetLastError(gle);
             }
@@ -305,7 +303,6 @@ static void probe_p22_input(void)
             if (!pList) { _ret = P22_MISSING; }
             else {
                 UINT cap = (UINT)P22_N(devs);
-                if (dev_count > cap) cap = (UINT)P22_N(devs);
                 UINT rc = pList(devs, &cap, (UINT)sizeof(P22_RAWINPUTDEVICELIST));
                 int valid = 1;
                 if (rc != (UINT)-1) {
@@ -1454,7 +1451,6 @@ static volatile DWORD     g_p22_veh_tid     = 0;
 static volatile DWORD     g_p22_veh_code    = 0;
 static volatile DWORD     g_p22_veh_nparams = 0xDEADu;
 static volatile DWORD     g_p22_veh_hits    = 0;
-static volatile DWORD     g_p22_veh_mxcsr   = 0;
 static volatile DWORD     g_p22_saved_mxcsr = 0x1F80u;
 static volatile DWORD     g_p22_veh_code2   = 0;
 static volatile int       g_p22_param_match = 0;
@@ -1481,17 +1477,6 @@ static void p22_ctx_set_mxcsr(PCONTEXT ctx, DWORD val)
     ctx->FltSave.MxCsr = val;
 #else
     memcpy(ctx->ExtendedRegisters + 24, &val, sizeof(val));
-#endif
-}
-
-static DWORD p22_ctx_get_mxcsr(const CONTEXT *ctx)
-{
-#ifdef _WIN64
-    return ctx->MxCsr;
-#else
-    DWORD v = 0;
-    memcpy(&v, ctx->ExtendedRegisters + 24, sizeof(v));
-    return v;
 #endif
 }
 
@@ -1529,7 +1514,6 @@ static LONG CALLBACK p22_seh_veh(EXCEPTION_POINTERS *ep)
             if (g_p22_veh_hits == 1) {
                 g_p22_veh_code    = c;
                 g_p22_veh_nparams = ep->ExceptionRecord->NumberParameters;
-                g_p22_veh_mxcsr   = p22_ctx_get_mxcsr(ep->ContextRecord);
                 p22_ctx_set_mxcsr(ep->ContextRecord, g_p22_saved_mxcsr);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -1793,7 +1777,6 @@ static void probe_p22_seh(void)
             g_p22_veh_code    = 0;
             g_p22_veh_nparams = 0xDEADu;
             g_p22_veh_hits    = 0;
-            g_p22_veh_mxcsr   = 0;
             g_p22_veh_mode    = 2;
             p22_set_csr((orig_csr & ~0x023Fu)); /* unmask ZM (bit 9), clear sticky */
 #ifdef _MSC_VER
@@ -1834,7 +1817,6 @@ static void probe_p22_seh(void)
             g_p22_veh_code    = 0;
             g_p22_veh_nparams = 0xDEADu;
             g_p22_veh_hits    = 0;
-            g_p22_veh_mxcsr   = 0;
             g_p22_veh_mode    = 2;
             p22_set_csr((orig_csr & ~0x00BFu)); /* unmask IM (bit 7), clear sticky */
 #ifdef _MSC_VER
@@ -1996,7 +1978,7 @@ static void probe_p22_seh(void)
         if (!pLFE) { _ret = P22_MISSING; }
         else {
             DWORD64 base = 0;
-            void *rf = pLFE((DWORD64)(uintptr_t)&p22_int_div, &base, NULL);
+            void *rf = pLFE((DWORD64)(uintptr_t)&probe_p22_seh, &base, NULL);
             DWORD64 base0 = 0xDEADu;
             void *rf0 = pLFE(0u, &base0, NULL);
             _ret = (rf != NULL && base != 0 && rf0 == NULL) ? 1u : 0u;
@@ -2319,6 +2301,12 @@ static void p22_init_uc(P22_URL_COMPONENTSW *uc,
                         WCHAR *path, DWORD pathl, WCHAR *ext, DWORD extl)
 {
     memset(uc, 0, sizeof(*uc));
+    if (sch && schl)   sch[0]  = 0;
+    if (host && hostl) host[0] = 0;
+    if (usr && usrl)   usr[0]  = 0;
+    if (pwd && pwdl)   pwd[0]  = 0;
+    if (path && pathl) path[0] = 0;
+    if (ext && extl)   ext[0]  = 0;
     uc->dwStructSize     = (DWORD)sizeof(*uc);
     uc->lpszScheme       = sch;  uc->dwSchemeLength    = schl;
     uc->lpszHostName     = host; uc->dwHostNameLength  = hostl;
