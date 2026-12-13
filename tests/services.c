@@ -151,7 +151,10 @@ static void test_enum_config(SC_HANDLE svc)
         for (DWORD i = 0; i < sizeof(SERVICE_FAILURE_ACTIONSW); i++) if (fb[i]) { CHECK(!"failure actions byte left unwritten"); break; }
         SetLastError(0xdeadbeef); CHECK(!QueryServiceConfig2A(svc, SERVICE_CONFIG_FAILURE_ACTIONS, fb, sizeof(SERVICE_FAILURE_ACTIONSA) - 1, &fn) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && fn == sizeof(SERVICE_FAILURE_ACTIONSA));
         memset(fb, 0xcc, sizeof fb);
-        CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_TRIGGER_INFO, fb, sizeof fb, &fn) && fn == sizeof(trigger_info_t));
+        fn = 0x55555555u;
+        SetLastError(0xdeadbeef); CHECK(!QueryServiceConfig2W(svc, SERVICE_CONFIG_TRIGGER_INFO, fb, 4, &fn) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && fn == sizeof(trigger_info_t));
+        fn = 0x55555555u;
+        CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_TRIGGER_INFO, fb, sizeof fb, &fn) && fn == 0x55555555u);
         for (DWORD i = 0; i < sizeof(trigger_info_t); i++) if (fb[i]) { CHECK(!"trigger info byte left unwritten"); break; }
     }
     /* QueryServiceStatusEx */

@@ -1659,3 +1659,8 @@ src/ws2_32_ext.cpp        ^(wave_933|wave_841|sockets|sockasync|sockmsg|sockext|
 tests/wave_934.c          ^wave_934\b
 src/winhttp.cpp           ^(winhttp|winhttpws|wave_934)\b
 src/wininet.cpp           ^(wininet|wave_934)\b
+tests/wave_937.c          ^wave_937\b
+src/etw.cpp               ^(etw|advapi32_etw_elf_537|wave_937)\b
+src/security.cpp          ^(security|wave_932|wave_937)\b
+src/registry.cpp          ^(registry|wave_937)\b
+src/services.cpp          ^(services|wave_937)\b

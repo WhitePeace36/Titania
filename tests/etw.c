@@ -403,13 +403,15 @@ static void test_sessions_and_sechost(void)
     CHECK(FlushTraceW(sh1, NULL, &q1.p) == ERROR_SUCCESS);
     q1.p.EnableFlags = 0x123;
     CHECK(UpdateTraceW(sh1, NULL, &q1.p) == ERROR_SUCCESS && q1.p.EnableFlags == 0x123);
-    ULONG ef = 0x456, ef_out = 0, retlen = 0;
+    ULONG ef = 0x456, ef_out[8] = { 0 }, retlen = 0;
     CHECK(pSecTSet(sh1, TraceSystemTraceEnableFlagsInfo, &ef, sizeof ef) == ERROR_SUCCESS);
-    CHECK(pSecTQuery(sh1, TraceSystemTraceEnableFlagsInfo, &ef_out, sizeof ef_out, &retlen) == ERROR_SUCCESS && ef_out == 0x456);
+    CHECK(pSecTQuery(sh1, TraceSystemTraceEnableFlagsInfo, ef_out, sizeof(ULONG), &retlen) == ERROR_BAD_LENGTH && retlen == sizeof ef_out);
+    CHECK(pSecTQuery(sh1, TraceSystemTraceEnableFlagsInfo, ef_out, sizeof ef_out, &retlen) == ERROR_SUCCESS && ef_out[0] == 0x456 && retlen == sizeof ef_out);
     TRACE_VERSION_INFO tvi = { 0 };
     CHECK(pSecTQuery(0, TraceVersionInfo, &tvi, sizeof tvi, &retlen) == ERROR_SUCCESS && tvi.EtwTraceProcessingVersion >= 1);
     ULONG maxlog = 0;
-    CHECK(pSecTQuery(0, TraceMaxLoggersQuery, &maxlog, sizeof maxlog, &retlen) == ERROR_SUCCESS && maxlog == 64);
+    retlen = 0x12345678u;
+    CHECK(pSecTQuery(0, TraceMaxLoggersQuery, &maxlog, sizeof maxlog, &retlen) == ERROR_NOT_SUPPORTED && retlen == 0x12345678u);
 
     /* Register manifest provider + set traits name, enable via sechost!EnableTraceEx2 */
     static const GUID pguid = { 0xaaaa1111, 0x2222, 0x3333, { 4, 5, 6, 7, 8, 9, 10, 11 } };

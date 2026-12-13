@@ -739,11 +739,63 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         return TRUE;
     }
     case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = token_session(tk); return TRUE; }       /* TokenSessionId: its process's session, the console's for a session-0 process's console-session token */
+    case 13: {   /* TokenGroupsAndPrivileges */
+        struct tok_gp_hdr {
+            DWORD SidCount, SidLength; void *Sids;
+            DWORD RestrictedSidCount, RestrictedSidLength; void *RestrictedSids;
+            DWORD PrivilegeCount, PrivilegeLength; void *Privileges;
+            DWORD AuthIdLow; LONG AuthIdHigh;
+        };
+        const DWORD P = sizeof(void *);
+        tok_gp_hdr *hdr = (tok_gp_hdr *)reserve(o, sizeof(tok_gp_hdr), P);
+        std::vector<group_def> g(MAX_GROUPS), rg;
+        int ng = token_groups(tk, g.data());
+        int nrg = 0, np = 0;
+        struct { DWORD luid, attrs; } ps[MAX_PRIVS];
+        {
+            tt::ScopedLock l(tk->lock);
+            nrg = tk->nrestrict;
+            rg.resize(nrg);
+            for (int i = 0; i < nrg; i++) rg[i] = { tk->restrict_sids[i], 7 };
+            np = tk->nprivs;
+            if (np > MAX_PRIVS) np = MAX_PRIVS;
+            for (int i = 0; i < np; i++) { ps[i].luid = tk->p[i].luid; ps[i].attrs = tk->p[i].attrs; }
+        }
+        DWORD g_start = (o.len + P - 1) & ~(P - 1);
+        void **g_slots = ng ? (void **)reserve(o, 2 * P * (DWORD)ng, P) : nullptr;
+        for (int i = 0; i < ng; i++) {
+            void *s = put_sid(o, g[i].sid);
+            if (g_slots && s) { g_slots[2 * i] = s; g_slots[2 * i + 1] = nullptr; *(DWORD *)&g_slots[2 * i + 1] = g[i].attrs; }
+        }
+        DWORD g_len = ng ? (o.len - g_start) : 0;
+        DWORD rg_start = (o.len + P - 1) & ~(P - 1);
+        void **rg_slots = nrg ? (void **)reserve(o, 2 * P * (DWORD)nrg, P) : nullptr;
+        for (int i = 0; i < nrg; i++) {
+            void *s = put_sid(o, rg[i].sid);
+            if (rg_slots && s) { rg_slots[2 * i] = s; rg_slots[2 * i + 1] = nullptr; *(DWORD *)&rg_slots[2 * i + 1] = rg[i].attrs; }
+        }
+        DWORD rg_len = nrg ? (o.len - rg_start) : 0;
+        DWORD *privs_out = np ? (DWORD *)reserve(o, 12u * (DWORD)np, 4) : nullptr;
+        if (privs_out) {
+            for (int i = 0; i < np; i++) { privs_out[3 * i] = ps[i].luid; privs_out[3 * i + 1] = 0; privs_out[3 * i + 2] = ps[i].attrs; }
+        }
+        if (hdr) {
+            memset(hdr, 0, sizeof *hdr);
+            hdr->SidCount = (DWORD)ng; hdr->SidLength = g_len; hdr->Sids = g_slots;
+            hdr->RestrictedSidCount = (DWORD)nrg; hdr->RestrictedSidLength = rg_len; hdr->RestrictedSids = rg_slots;
+            hdr->PrivilegeCount = (DWORD)np; hdr->PrivilegeLength = 12u * (DWORD)np; hdr->Privileges = privs_out;
+            hdr->AuthIdLow = 0x13e7;
+        }
+        return TRUE;
+    }
+    case 15: case 42: case 47: case 48: {   /* TokenSandBoxInert / PrivateNameSpace / IsSandboxed / IsAppSilo */
+        DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 0; return TRUE;
+    }
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return TRUE; }   /* TokenOrigin */
     case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated ? 2 : 3; return TRUE; }   /* TokenElevationType: Full / Limited (an admin under UAC) */
     case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification; a primary token for a
                   * caller with SeTcbPrivilege (LocalSystem: here a session-0 process, a service or its child), as on Windows */
-        HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE));
+        HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE), sizeof(HANDLE));
         if (v) {   /* a fresh token: privilege changes of this one do not carry over */
             token *n = token_new(tt_session0 ? KIND_PRIMARY : imp_kind(1));
             n->elevated = !tk->elevated; n->other_session = tk->other_session;
@@ -755,7 +807,50 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         return TRUE;
     }
     case 20: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated; return TRUE; }   /* TokenElevation */
-    case 21: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) { tt::ScopedLock l(tk->lock); *v = tk->filtered; } return TRUE; }   /* TokenHasRestrictions */
+    case 21: { BYTE *v = (BYTE *)reserve(o, 1, 1); if (v) { tt::ScopedLock l(tk->lock); *v = tk->filtered ? 1 : 0; } return TRUE; }   /* TokenHasRestrictions: 1-byte BOOLEAN (Win11 26100) */
+    case 22: {   /* TokenAccessInformation */
+        struct sid_hash_ { DWORD SidCount; void *SidAttr; ULONG_PTR Hash[32]; };
+        struct tok_acc_hdr {
+            sid_hash_ *SidHash, *RestrictedSidHash;
+            void *Privileges;
+            DWORD AuthIdLow; LONG AuthIdHigh;
+            DWORD TokenType, ImpersonationLevel, MandatoryPolicy, Flags, AppContainerNumber;
+            void *PackageSid;
+            sid_hash_ *CapabilitiesHash;
+            void *TrustLevelSid, *SecurityAttributes;
+        };
+        const DWORD P = sizeof(void *);
+        tok_acc_hdr *hdr = (tok_acc_hdr *)reserve(o, sizeof(tok_acc_hdr), P);
+        sid_hash_ *sh = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
+        sid_hash_ *rh = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
+        sid_hash_ *ch = (sid_hash_ *)reserve(o, sizeof(sid_hash_), P);
+        int np = 0;
+        struct { DWORD luid, attrs; } ps[MAX_PRIVS];
+        {
+            tt::ScopedLock l(tk->lock);
+            np = tk->nprivs;
+            if (np > MAX_PRIVS) np = MAX_PRIVS;
+            for (int i = 0; i < np; i++) { ps[i].luid = tk->p[i].luid; ps[i].attrs = tk->p[i].attrs; }
+        }
+        DWORD *pbuf = (DWORD *)reserve(o, 4 + 12u * (DWORD)np, 4);
+        if (sh) memset(sh, 0, sizeof *sh);
+        if (rh) memset(rh, 0, sizeof *rh);
+        if (ch) memset(ch, 0, sizeof *ch);
+        if (pbuf) {
+            pbuf[0] = (DWORD)np;
+            for (int i = 0; i < np; i++) { pbuf[1 + 3 * i] = ps[i].luid; pbuf[2 + 3 * i] = 0; pbuf[3 + 3 * i] = ps[i].attrs; }
+        }
+        if (hdr) {
+            memset(hdr, 0, sizeof *hdr);
+            hdr->SidHash = sh; hdr->RestrictedSidHash = rh; hdr->CapabilitiesHash = ch;
+            hdr->Privileges = pbuf;
+            hdr->AuthIdLow = 0x13e7;
+            hdr->TokenType = kind >> 8 & 0xFF;
+            hdr->ImpersonationLevel = (kind >> 8 & 0xFF) == 2 ? (kind & 0xFF) : 0;
+            hdr->MandatoryPolicy = 1;
+        }
+        return TRUE;
+    }
     case 23: case 24: case 26: case 29: case 32: {                               /* Virtualization allowed/enabled, UIAccess, IsAppContainer, AppContainerNumber */
         DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 0; return TRUE;
     }
@@ -766,10 +861,31 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         if (hdr && s) { hdr[0] = s; hdr[1] = 0; *(DWORD *)&hdr[1] = 0x60; }
         return TRUE;
     }
-    case 31: { void **v = (void **)reserve(o, sizeof(void *)); if (v) *v = NULL; return TRUE; }       /* TokenAppContainerSid: none */
+    case 30: case 31: case 37: case 41: {   /* TokenCapabilities / AppContainerSid / DeviceGroups / ProcessTrustLevel */
+        void **v = (void **)reserve(o, sizeof(void *), sizeof(void *)); if (v) *v = NULL; return TRUE;
+    }
+    case 33: case 34: case 39: case 43: {   /* TokenUserClaimAttributes / DeviceClaimAttributes / SecurityAttributes / SingletonAttributes */
+        struct { WORD ver, res; DWORD cnt; void *attr; } hdr = { 1, 0, 0, nullptr };
+        void *v = reserve(o, sizeof hdr, sizeof(void *)); if (v) memcpy(v, &hdr, sizeof hdr); return TRUE;
+    }
+    case 40: {   /* TokenIsRestricted (x64; WoW64 rejected before handle check) */
+        DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) { tt::ScopedLock l(tk->lock); *v = tk->nrestrict ? 1u : 0u; } return TRUE;
+    }
+    case 44: {   /* TokenBnoIsolation */
+        void *v = reserve(o, 2 * sizeof(void *), sizeof(void *)); if (v) memset(v, 0, 2 * sizeof(void *)); return TRUE;
+    }
     default:
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
+    }
+}
+static bool is_invalid_token_info_class(int cls)
+{
+    if (cls < 1 || cls >= 49) return true;
+    switch (cls) {
+    case 14: case 35: case 36: case 38: case 45: case 46: return true;
+    case 40: return !TT_64;
+    default: return false;
     }
 }
 static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD len, DWORD *ret)
@@ -778,13 +894,50 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (cls <= 0 || cls > 51) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (is_invalid_token_info_class(cls)) {
+        if (!TT_64 && cls == 49) *ret = 0xFFFFFFF8u;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (cls == 16 /* TokenAuditPolicy */) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return FALSE;
+    }
+    if (cls == 20 /* TokenElevation */) {
+        /* Win11 10.0.26100 writes *ret = 4 and checks exact len == 4 before handle validation. */
+        *ret = 4;
+        if (len != 4) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    }
     TokRef tk(t, cls == 7 ? 0x10 /* TOKEN_QUERY_SOURCE */ : 0x8 /* TOKEN_QUERY */);
-    if (tk.fail()) return FALSE;
+    if (tk.fail()) {
+        if (!TT_64 && tt_get_last_error() == ERROR_INVALID_HANDLE) {
+            /* WoW64 whNtQueryInformationToken writes its adjusted length on error for thunked classes. */
+            switch (cls) {
+            case 1: case 25: *ret = 0xFFFFFFF8u; break;
+            case 4: case 5: case 6: case 19: case 31: case 41: *ret = 0xFFFFFFFCu; break;
+            case 10: case 13: *ret = 0; break;
+            default: break;
+            }
+        }
+        return FALSE;
+    }
+    if (cls == 20) {
+        if (!info) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        *(DWORD *)info = tk->elevated;
+        return TRUE;
+    }
+    if (cls == 19 /* TokenLinkedToken */) {
+        if (len != sizeof(HANDLE)) {
+            *ret = (DWORD)sizeof(HANDLE);
+            tt_set_last_error(ERROR_BAD_LENGTH);
+            return FALSE;
+        }
+        if (!info) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    }
     /* the DWORD classes programs ask most (elevation checks), without token_info's frame */
-    if (cls == 18 || cls == 20 || cls == 8 || cls == 12) {
-        DWORD v = cls == 18 ? (tk->elevated ? 2 : 3) : cls == 20 ? tk->elevated : cls == 8 ? (tk->kind >> 8 & 0xFF) : token_session(tk.t);
-        if (ret) *ret = 4;
+    if (cls == 18 || cls == 8 || cls == 12) {
+        DWORD v = cls == 18 ? (tk->elevated ? 2 : 3) : cls == 8 ? (tk->kind >> 8 & 0xFF) : token_session(tk.t);
+        *ret = 4;
         if (!info || len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         *(DWORD *)info = v;
         return TRUE;
@@ -792,7 +945,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     if (cls == 1 && !(tk->kind & IMP_ANONYMOUS)) {   /* TokenUser, the other common one */
         sid_buf u = user_sid();
         DWORD need = 2 * sizeof(void *) + sid_len(u.b);
-        if (ret) *ret = need;
+        *ret = need;
         if (!info || len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         void **hdr = (void **)info;
         memcpy(hdr + 2, u.b, sid_len(u.b));
@@ -805,15 +958,15 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
      * fits or nothing (TokenLinkedToken opens its handle only when it fits) */
     const DWORD P = sizeof(void *), SA = 2 * P + 4 + 68;   /* a SID_AND_ATTRIBUTES and the largest SID, aligned */
     DWORD bound = cls == 1 || cls == 25 ? SA : cls == 4 || cls == 5 ? P + 4 + 68 : cls == 28 ? P + SA : cls == 2 ? P + 10 * (2 * P + 28) /* base_groups: 10 SIDs of at most 28 bytes */ :
-                  cls == 11 || cls == 6 ? 0xFFFFFFFF : 0;
+                  cls == 11 || cls == 6 || cls == 13 || cls == 22 ? 0xFFFFFFFF : 0;
     out_buf o = { (uint8_t *)info, info ? len : 0, 0 };
     if (bound && len < bound) {
         out_buf m = { nullptr, 0, 0 };
         if (!token_info(tk.t, cls, m)) return FALSE;
-        if (m.len > len || !info) { if (ret) *ret = m.len; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (m.len > len || !info) { *ret = m.len; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     }
     if (!token_info(tk.t, cls, o)) return FALSE;
-    if (ret) *ret = o.len;
+    *ret = o.len;
     if (o.len > o.cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
 }

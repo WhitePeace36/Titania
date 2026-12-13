@@ -348,13 +348,15 @@ DWORD validate_driver_pe(const std::string &unix_path)
 /* ---- the standard services ---- */
 /* host: the command line of a builtin that is a real process, started on demand (tt_service_demand_start): Windows
  * runs it in its own svchost; it reports running while it is not (a trigger-start service) */
-struct std_svc { const char *name, *display; DWORD type, start; bool running; const char *binary; const char *host = nullptr; const char *group = nullptr; DWORD controls = 1; };
+struct std_svc { const char *name, *display; DWORD type, start; bool running; const char *binary; const char *host = nullptr; const char *group = nullptr; DWORD controls = 1; const char *description = nullptr; };
 const std_svc builtins[] = {
     { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p" },
-    { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */ },
+    { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */,
+      "This service manages events and event logs. It supports logging events, querying events, subscribing to events, archiving event logs, and managing event metadata. It can display events in both XML and plain text format. Stopping this service may compromise security and reliability of the system." },
     { "Spooler", "Print Spooler", 0x10, 3, false, "C:\\windows\\System32\\spoolsv.exe" },
+    { "WSearch", "Windows Search", 0x10, 2, true, "C:\\windows\\system32\\SearchIndexer.exe /Embedding" },
     { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
     { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p",
       "C:\\windows\\system32\\svchost.exe -k netsvcs -p -s Schedule" },   /* src/taskschd_engine.cpp */
@@ -378,6 +380,8 @@ const std_svc builtins[] = {
     { "Null", "Null", 0x01, 1, true, "System32\\drivers\\null.sys" },
     { "Tcpip", "TCP/IP Protocol Driver", 0x01, 0, true, "System32\\drivers\\tcpip.sys" },
     { "volmgr", "Volume Manager Driver", 0x01, 0, true, "System32\\drivers\\volmgr.sys" },
+    { "Serial", "Serial port driver", 0x01, 3, false, "System32\\drivers\\serial.sys" },
+    { "cdfs", "CD/DVD File System Reader", 0x02, 3, false, "System32\\drivers\\cdfs.sys" },
 };
 constexpr int NBUILTIN = sizeof builtins / sizeof builtins[0];
 bool builtin_started[NBUILTIN];
@@ -650,7 +654,7 @@ bool view_of(const svc_handle &h, view &v)
         const std_svc &b = builtins[h.builtin];
         v.name = b.name; v.display = b.display; v.binary = b.binary;
         v.account = is_driver_type(b.type) ? "" : builtin_account(b);
-        v.description = b.display;
+        v.description = b.description ? b.description : b.display;
         if (b.group) v.group = b.group;
         v.type = b.type; v.start = b.start; v.error = 1;
         v.st = status{};
@@ -1012,12 +1016,12 @@ static WINAPI BOOL tt_QueryServiceStatusEx(HANDLE h, int level, BYTE *buf, DWORD
 {
     if (level != 0 /* SC_STATUS_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     if (!need || !tt_mem_writable(need, sizeof *need)) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS (bug: a NULL size pointer was taken) */); return FALSE; }
-    *need = 36;
-    if (!buf || size < 36) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!buf || size < 36) { *need = 36; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     if (!tt_mem_writable(buf, 36)) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) return FALSE;
+    *need = 36;
     DWORD *st = (DWORD *)buf;
     fill_status(v.st, st);
     st[7] = status_pid(v); st[8] = 0;   /* dwProcessId, dwServiceFlags */
@@ -1076,30 +1080,34 @@ struct trigger_info_ { DWORD count; void *triggers; BYTE *reserved; };
 template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, DWORD size, DWORD *need)
 {
     switch (level) {
-    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 12: break;
+    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 11: case 12: break;
     default: tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE;
     }
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 1 /* SERVICE_QUERY_CONFIG */)) return FALSE;
+    if (!need) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    if (level == 9 /* SERVICE_CONFIG_PREFERRED_NODE: unconfigured returns ERROR_INVALID_PARAMETER with *need = 0 on Win11 */) {
+        *need = 0;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     const size_t P = sizeof(void *);
     size_t total;
     switch (level) {
     case 1: total = P + (v.description.empty() ? 0 : utf16_len(v.description) * 2); break;    /* SERVICE_DESCRIPTION */
     case 2: total = sizeof(failure_actions_); break;                                           /* SERVICE_FAILURE_ACTIONS: no actions */
-    case 3: case 4: case 5: case 7: case 12: total = 4; break;                                 /* delayed auto-start, failure flag, SID type, preshutdown, launch protected */
+    case 3: case 4: case 5: case 7: case 11: case 12: total = 4; break;                        /* delayed auto-start, failure flag, SID type, preshutdown, runlevel, launch protected */
     case 6: {                                                                                  /* SERVICE_REQUIRED_PRIVILEGES_INFO: a double-NUL list */
         size_t n = 1; std::string p = v.privileges; size_t a = 0;
         while (a < p.size()) { size_t e = p.find(';', a); if (e == std::string::npos) e = p.size(); if (e > a) n += utf16_len(p.substr(a, e - a)); a = e + 1; }
         total = P + n * 2; break;
     }
     case 8: total = sizeof(trigger_info_); break;                                              /* SERVICE_TRIGGER_INFO: none */
-    case 9: total = 4; break;                                                                  /* SERVICE_PREFERRED_NODE_INFO */
     default: tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE;
     }
-    if (!need) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-    *need = (DWORD)total;
-    if (!buf || size < total) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!buf || size < total) { *need = (DWORD)total; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (level != 8) *need = (DWORD)total;   /* Win11 10.0.26100 leaves *need unchanged on level 8 success */
     BYTE *p = buf;
     switch (level) {
     case 1: { BYTE *q = buf + P; *(C **)buf = v.description.empty() ? nullptr : put_text<C>(q, v.description); break; }
@@ -1108,8 +1116,8 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     case 4: *(DWORD *)p = v.failflag; break;
     case 5: *(DWORD *)p = v.sidtype; break;
     case 7: *(DWORD *)p = v.preshutdown; break;
+    case 11: *(DWORD *)p = 0; break;
     case 12: *(DWORD *)p = v.prot; break;
-    case 9: *(WORD *)p = 0; *(WORD *)(p + 2) = 0; break;
     case 8: memset(buf, 0, total); break;
     case 6: {
         BYTE *q = buf + P; *(C **)buf = (C *)q;
@@ -1631,7 +1639,7 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
     if (!need || !count || !tt_mem_writable(need, sizeof *need) || !tt_mem_writable(count, sizeof *count) ||
         (resume && !tt_mem_writable(resume, sizeof *resume))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     *need = 0; *count = 0;
-    if (!(type & 0x3B) || (type & ~0x13Fu) || state < 1 || state > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!(type & 0x3B) || (type & ~0x3FFu) || state < 1 || state > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (size && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     DWORD granted = tt_handle_access(scm);
     if (granted && !(granted & 0x4 /* SC_MANAGER_ENUMERATE_SERVICE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }

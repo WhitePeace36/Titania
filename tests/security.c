@@ -805,7 +805,7 @@ static void test_etw(void)
     /* QueryAllTraces lists no session */
     CHECK(QueryAllTracesW(arr, 2, &n) == ERROR_SUCCESS && n == 0);
     n = 77; CHECK(QueryAllTracesA(arr, 1, &n) == ERROR_SUCCESS && n == 0);
-    CHECK(QueryAllTracesW(arr, 0, &n) == ERROR_INVALID_PARAMETER);
+    CHECK(QueryAllTracesW(arr, 0, &n) == ERROR_MORE_DATA && n > 0);
     CHECK(QueryAllTracesW(NULL, 2, &n) == ERROR_INVALID_PARAMETER);
     CHECK(QueryAllTracesW(arr, 2, NULL) == ERROR_INVALID_PARAMETER);
     arr[1] = NULL; CHECK(QueryAllTracesW(arr, 2, &n) == ERROR_INVALID_PARAMETER);
@@ -841,7 +841,7 @@ static void test_etw(void)
     ULONG v = 0;
     CHECK(TraceSetInformation(1, TraceGuidQueryList, &v, sizeof v) == ERROR_INVALID_HANDLE);
     CHECK(TraceSetInformation(1, TraceGuidQueryList, NULL, 4) == ERROR_INVALID_PARAMETER);
-    CHECK(TraceQueryInformation(1, TraceGuidQueryList, &v, sizeof v, &n) == ERROR_INVALID_HANDLE);
+    CHECK(TraceQueryInformation(1, TraceGuidQueryList, &v, sizeof v, &n) == ERROR_NOT_SUPPORTED);
     /* WPP: no logger handle is ever enabled */
     CHECK(TraceMessage(1, TRACE_MESSAGE_SEQUENCE, &prov, 1, NULL) == ERROR_INVALID_HANDLE);
     CHECK(GetTraceLoggerHandle(NULL) == (TRACEHANDLE)INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
@@ -1613,7 +1613,9 @@ static void test_tokens_r2(void)
         for (DWORD i = 0; i < g->GroupCount; i++) if (EqualSid(g->Groups[i].Sid, wd)) found = g->Groups[i].Attributes;
         CHECK(found == SE_GROUP_USE_FOR_DENY_ONLY);
         CHECK(GetTokenInformation(r, TokenRestrictedSids, b, sizeof b, &l) && g->GroupCount == 1 && EqualSid(g->Groups[0].Sid, bu));
-        CHECK(tok_dword(r, TokenHasRestrictions) == 1 && tok_dword(dup, TokenHasRestrictions) == 0);
+        { BYTE hr1 = 0, hr2 = 1; DWORD hrl1 = 0, hrl2 = 0;
+          CHECK(GetTokenInformation(r, TokenHasRestrictions, &hr1, sizeof hr1, &hrl1) && hrl1 == 1 && hr1 == 1);
+          CHECK(GetTokenInformation(dup, TokenHasRestrictions, &hr2, sizeof hr2, &hrl2) && hrl2 == 1 && hr2 == 0); }
         CHECK(tok_dword(r, TokenType) == TokenImpersonation && tok_dword(r, TokenImpersonationLevel) == SecurityImpersonation);
         CloseHandle(r);
         CHECK(CreateRestrictedToken(dup, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &r));

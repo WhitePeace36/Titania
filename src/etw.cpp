@@ -1190,9 +1190,9 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
 
 static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_name, void *props_ptr, ULONG code, bool wide)
 {
-    if (code > 5) return ERROR_INVALID_PARAMETER;
     ULONG total_sz = 0;
     if (ULONG e = trace_props_check(props_ptr, &total_sz)) return e;
+    if (code > 5) return ERROR_INVALID_PARAMETER;
     if (!h && !has_name) return ERROR_INVALID_PARAMETER;
 
     etw_trace_properties upd_props = {};
@@ -1796,15 +1796,28 @@ static WINAPI ULONG tt_FlushTraceA(ULONG64 h, const char *name, void *props) { r
 
 static ULONG query_all_traces_impl(void **props, ULONG count, ULONG *ret, bool wide)
 {
-    if (!props || !count || count > MAX_SESSIONS || !ret) return ERROR_INVALID_PARAMETER;
-    for (ULONG i = 0; i < count; i++)
-        if (ULONG e = trace_props_check(props[i])) return e;
+    if (!ret || !tt_mem_writable(ret, sizeof(*ret)) || count > MAX_SESSIONS || (count && !props))
+        return ERROR_INVALID_PARAMETER;
+    if (count) {
+        if (!tt_mem_readable(props, (size_t)count * sizeof(*props))) return ERROR_NOACCESS;
+        for (ULONG i = 0; i < count; i++)
+            if (!props[i]) return ERROR_INVALID_PARAMETER;
+    }
     tt::ScopedLock lock(etw_lock);
+    if (!count) {
+        ULONG active = 0;
+        for (ULONG i = 0; i < MAX_SESSIONS; i++)
+            if (sessions[i].active) active++;
+        /* Windows always has active system ETW loggers (e.g. EventLog-System), so count == 0 reports >0 + ERROR_MORE_DATA. */
+        *ret = active ? active : 1u;
+        return ERROR_MORE_DATA;
+    }
     ULONG written = 0, total = 0;
     for (ULONG i = 0; i < MAX_SESSIONS; i++) {
         if (!sessions[i].active) continue;
         total++;
         if (written < count) {
+            if (ULONG e = trace_props_check(props[written])) { *ret = written; return e; }
             if (ULONG we = write_session_props(sessions[i], props[written], wide)) {
                 *ret = written;
                 return we;
@@ -1984,37 +1997,99 @@ static WINAPI ULONG tt_TraceSetInformation(ULONG64 h, int cls, void *info, ULONG
 static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULONG len, ULONG *ret)
 {
     if (!info && len) return ERROR_INVALID_PARAMETER;
-    if (ret) *ret = 0;
-    if (cls == 11 /* TraceVersionInfo */) {
+    if (ret && !tt_mem_writable(ret, sizeof(*ret))) return ERROR_NOACCESS;
+    if (info && len && !tt_mem_writable(info, len)) return ERROR_NOACCESS;
+
+    switch (cls) {
+    case 4: { /* TraceSystemTraceEnableFlagsInfo: PERFINFO_GROUPMASK (ULONG[8] = 32 bytes) */
+        const ULONG need = 8u * sizeof(ULONG);
+        if (ret) *ret = need;
+        if (!info || len < need) return ERROR_BAD_LENGTH;
+        tt::ScopedLock lock(etw_lock);
+        TraceSession *s = h ? find_session_by_handle_locked(h) : nullptr;
+        if (!s) return ERROR_WMI_INSTANCE_NOT_FOUND;
+        memset(info, 0, need);
+        memcpy(info, &s->enable_flags, sizeof(ULONG));
+        return ERROR_SUCCESS;
+    }
+    case 5: { /* TraceSampledProfileIntervalInfo: exact TRACE_PROFILE_INTERVAL (8 bytes), SessionHandle == 0 */
+        if (h) return ERROR_INVALID_PARAMETER;
+        struct { ULONG source; ULONG interval; } pi = { 0, 10000 };
+        if (ret) *ret = sizeof pi;
+        if (!info || len != sizeof pi) return ERROR_BAD_LENGTH;
+        memcpy(info, &pi, sizeof pi);
+        return ERROR_SUCCESS;
+    }
+    case 6: { /* TraceProfileSourceConfigInfo: SessionHandle == 0 */
+        if (h) return ERROR_INVALID_PARAMETER;
+        if (ret) *ret = 0;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    case 7: { /* TraceProfileSourceListInfo: SessionHandle == 0, PROFILE_SOURCE_INFO */
+        if (h) return ERROR_INVALID_PARAMETER;
+        struct { ULONG next_off; ULONG source; ULONG min_iv; ULONG max_iv; ULONG reserved; WCHAR desc[6]; } psi = {
+            0, 0, 1221, 10000000, 0, { 'T', 'i', 'm', 'e', 'r', 0 }
+        };
+        const ULONG need = sizeof psi;
+        if (!info || !len) { if (ret) *ret = need; return ERROR_BAD_LENGTH; }
+        if (len < need) { if (ret) *ret = 0; return ERROR_BAD_LENGTH; }
+        memcpy(info, &psi, need);
+        if (ret) *ret = need;
+        return ERROR_SUCCESS;
+    }
+    case 11: { /* TraceVersionInfo: exact TRACE_VERSION_INFO (8 bytes), SessionHandle == 0 */
+        if (h) return ERROR_INVALID_PARAMETER;
         struct { ULONG ver; ULONG res; } v = { 2, 0 };
         if (ret) *ret = sizeof v;
-        if (!info || len < sizeof v) return ERROR_BAD_LENGTH;
+        if (!info || len != sizeof v) return ERROR_BAD_LENGTH;
         memcpy(info, &v, sizeof v);
         return ERROR_SUCCESS;
     }
-    if (cls == 19 /* TraceMaxLoggersQuery */) {
-        ULONG mx = MAX_SESSIONS;
-        if (ret) *ret = sizeof mx;
-        if (!info || len < sizeof mx) return ERROR_BAD_LENGTH;
-        memcpy(info, &mx, sizeof mx);
+    case 14: { /* TraceDisallowListQuery */
+        if (ret) *ret = info ? len : 0u;
+        return ERROR_INVALID_PARAMETER;
+    }
+    case 15: /* TraceInfoReserved15 / TraceCompressionInfo */
+        return ERROR_BAD_LENGTH;
+    case 17: { /* TracePeriodicCaptureStateInfo */
+        if (!info || !len) return ERROR_INVALID_PARAMETER;
+        const ULONG need = 12u;
+        if (len < need) return 1462 /* ERROR_INCORRECT_SIZE */;
+        memset(info, 0, need);
+        if (ret) *ret = need;
         return ERROR_SUCCESS;
     }
-    if (!h && (cls == 0 || cls == 2)) {
-        ULONG dummy = 0;
-        return tt_EnumerateTraceGuidsEx((ULONG)cls, nullptr, 0, info, len, ret ? ret : &dummy);
+    case 22: { /* TraceMaxPmcCounterQuery: exact ULONG (4 bytes) */
+        if (!info || len != sizeof(ULONG)) return ERROR_INVALID_PARAMETER;
+        ULONG val = 4;
+        memcpy(info, &val, sizeof val);
+        if (ret) *ret = sizeof val;
+        return ERROR_SUCCESS;
     }
-    if (h) {
+    case 23: { /* TraceStreamCount: exact ULONG (4 bytes) */
+        if (!info || len != sizeof(ULONG)) return ERROR_INVALID_PARAMETER;
+        if (ret) *ret = 0;
         tt::ScopedLock lock(etw_lock);
-        TraceSession *s = find_session_by_handle_locked(h);
-        if (!s) return ERROR_INVALID_HANDLE;
-        if (cls == 4 /* TraceSystemTraceEnableFlagsInfo */) {
-            if (ret) *ret = sizeof(ULONG);
-            if (!info || len < sizeof(ULONG)) return ERROR_BAD_LENGTH;
-            memcpy(info, &s->enable_flags, sizeof(ULONG));
-            return ERROR_SUCCESS;
-        }
+        TraceSession *s = h ? find_session_by_handle_locked(h) : nullptr;
+        if (!s) return ERROR_INVALID_PARAMETER;
+        ULONG cnt = 1;
+        memcpy(info, &cnt, sizeof cnt);
+        if (ret) *ret = sizeof cnt;
+        return ERROR_SUCCESS;
     }
-    return ERROR_NOT_SUPPORTED;
+    case 25: { /* TracePmcCounterOwners: SessionHandle == 0 */
+        if (h || !info || len < 16u) return ERROR_INVALID_PARAMETER;
+        if (ret) *ret = 0;
+        return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    }
+    case 27: { /* TracePmcSessionInformation: SessionHandle == 0 */
+        if (h) return ERROR_INVALID_PARAMETER;
+        if (ret) *ret = 0;
+        return ERROR_SUCCESS;
+    }
+    default:
+        return ERROR_NOT_SUPPORTED;
+    }
 }
 
 /* ------------------------------------------------------------------ consumers */

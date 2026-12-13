@@ -3368,7 +3368,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         }
         return e;
     };
-    if (r != ERROR_SUCCESS) return done(r);
+    if (r != ERROR_SUCCESS) { if (type) *type = 0; return done(r); }
     LONG bad = !type_allowed(flags, t) ? ERROR_UNSUPPORTED_TYPE : 0;
     DWORD rt = flags & 0xFFFF;
     if (t == REG_BINARY && ((rt == 0x18 && n != 4) || (rt == 0x48 && n != 8))) bad = 1629 /* ERROR_DATATYPE_MISMATCH */;
@@ -3400,13 +3400,16 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     if (!len) return bad;
     DWORD need = (DWORD)v.size();
     DWORD ret_need = need;
+    bool expanded = was_expand && !(flags & 0x10000000);
     if (ansi && was_expand) {
         if (!data) ret_need = need + 1;   /* RegGetValueA asks for one byte more than it writes (Windows) */
         else if (!(flags & 0x10000000) && raw_need > ret_need) ret_need = raw_need;
     }
-    /* When data buffer is smaller than raw stored string, Windows RegGetValue cannot inspect NUL termination and adds +unit */
-    if (pad_small && data && !bad && *len < raw_stored && is_string_type(t)) {
-        DWORD pad_need = raw_stored + (ansi ? 1u : 2u);
+    /* When data is NULL or smaller than raw stored string, Windows RegGetValue cannot inspect NUL termination
+     * and adds +unit (+2*unit for REG_MULTI_SZ) unless REG_EXPAND_SZ was already expanded. */
+    if (pad_small && !expanded && is_string_type(t) && (!data || *len < raw_stored)) {
+        DWORD unit = ansi ? 1u : 2u;
+        DWORD pad_need = raw_stored + (t == REG_MULTI_SZ ? 2u * unit : unit);
         if (ret_need < pad_need) ret_need = pad_need;
     }
     if (data && *len < ret_need) { *len = ret_need; return done(bad ? bad : ERROR_MORE_DATA); }
