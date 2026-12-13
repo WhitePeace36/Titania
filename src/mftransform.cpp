@@ -167,8 +167,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     bool draining_ = false, discontinuity_ = false;
 
     size_t fifo_size() const { return fifo_.size() - fifo_head_; }
-    AVFrame *ensure_frame() { if (!frame_) frame_ = av.av_frame_alloc(); return frame_; }
-    AVPacket *ensure_pkt() { if (!pkt_) pkt_ = av.av_packet_alloc(); return pkt_; }
+    AVFrame *ensure_frame() { if (!frame_ && tt_av_load()) frame_ = av.av_frame_alloc(); return frame_; }
+    AVPacket *ensure_pkt() { if (!pkt_ && tt_av_load()) pkt_ = av.av_packet_alloc(); return pkt_; }
     bool compressed() const { return info_->decoder; }
     bool is_mp3dec() const { return guid_eq(*info_->clsid, CLSID_CMP3DecMediaObject); }
     bool is_wmadec() const { return guid_eq(*info_->clsid, CLSID_CWMADecMediaObject); }
@@ -420,6 +420,7 @@ public:
     explicit Transform(const MftInfo *info) : info_(info)
     {
         tt_mf_create_attributes(&attrs_);
+        if (attrs_) attrs_->SetGUID(MFT_TRANSFORM_CLSID_Attribute, *info->clsid);
         if (attrs_ && guid_eq(*info->clsid, CLSID_VideoProcessorMFT)) {
             static constexpr GUID MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_ = { 0x53476a11, 0x3f13, 0x49fb, { 0xac, 0x42, 0xee, 0x27, 0x33, 0xc9, 0x67, 0x41 } };
             static constexpr GUID MF_SA_D3D11_AWARE_ = { 0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 } };
@@ -749,6 +750,21 @@ public:
                             stored->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
                             stored->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
                         }
+                        if (guid_eq(*info_->clsid, CLSID_MSH264DecoderMFT)) {
+                            ULONGLONG fr = 0;
+                            if (stored->GetUINT64(MF_MT_FRAME_RATE, &fr) < 0)
+                                stored->SetUINT64(MF_MT_FRAME_RATE, ((ULONGLONG)30000 << 32) | 1001);
+                            UINT32 tmp = 0;
+                            if (type->GetUINT32(MF_MT_INTERLACE_MODE, &tmp) < 0 &&
+                                (!geometry_ || geometry_->GetUINT32(MF_MT_INTERLACE_MODE, &tmp) < 0))
+                                stored->SetUINT32(MF_MT_INTERLACE_MODE, 7 /* MFVideoInterlace_MixedInterlaceOrProgressive */);
+                            if (stored->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &tmp) < 0)
+                                stored->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, 0);
+                            stored->SetUINT32(MF_MT_COMPRESSED, 0);
+                            static constexpr GUID MF_MT_VIDEO_ROTATION_ = { 0xc380465d, 0x2271, 0x428c, { 0x9b, 0x83, 0xec, 0xea, 0x3b, 0x4a, 0x85, 0xc1 } };
+                            if (stored->GetUINT32(MF_MT_VIDEO_ROTATION_, &tmp) < 0)
+                                stored->SetUINT32(MF_MT_VIDEO_ROTATION_, 0);
+                        }
                     }
                     if (res >= 0) {
                         if (out_) drop.push_back(out_);
@@ -851,6 +867,8 @@ public:
                 if (!compressed()) {
                     raw_ = sample;
                     kept = true;
+                } else if (!dec_) {
+                    hr = E_NOTIMPL;
                 } else {
                     if (sample->ConvertToContiguousBuffer(&b) < 0) hr = E_INVALIDARG;
                     else {
@@ -1439,7 +1457,8 @@ static HRESULT create_mft_agg(const MftInfo *info, tt::IUnknown *outer, const GU
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!tt_av_load()) return (HRESULT)0x80040154;   /* REGDB_E_CLASSNOTREG: no FFmpeg */
+    if (info->decoder && !tt_av_load()) return (HRESULT)0x80040154;   /* REGDB_E_CLASSNOTREG: no FFmpeg */
+    (void)tt_av_load();
     return tt::finish_agg(new (std::nothrow) Transform(info), outer, iid, out);
 }
 static HRESULT create_mft(const MftInfo *info, const GUID &iid, void **out)

@@ -60,8 +60,9 @@ template <class R> void async_kick_locked(R *r)
 }
 }   /* namespace */
 
-#ifdef TT_HAVE_FFMPEG
 static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
+
+#ifdef TT_HAVE_FFMPEG
 namespace {
 
 constexpr size_t MAX_STREAM_QUEUE_BYTES = 32u * 1024u * 1024u;
@@ -270,8 +271,8 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             if (!s) { *sflags = RF_ENDOFSTREAM; *actual = 0; return S_OK; }
         } else {
             s = stream(index);
-            if (!s) return MF_E_INVALIDSTREAMNUMBER;
-            if (!s->selected) return MF_E_INVALIDREQUEST;
+            if (!s) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
+            if (!s->selected) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
         }
         *actual = index_of(s);
         if (flags & 1 /* MF_SOURCE_READER_CONTROLF_DRAIN */) {
@@ -795,21 +796,293 @@ public:
 };
 }   /* namespace */
 
+/* wmvcore (src/wmvcore.cpp) reads the container's details of the readers it creates */
+AVFormatContext *tt_mf_reader_format(IMFSourceReader_ *r) { return (r && tt_av_load()) ? static_cast<SourceReader *>(r)->format() : nullptr; }
+AVStream *tt_mf_reader_stream(IMFSourceReader_ *r, DWORD index) { return (r && tt_av_load()) ? static_cast<SourceReader *>(r)->av_stream(index) : nullptr; }
+#endif
+
+namespace {
+class WavSourceReader final : public tt::Com<WavSourceReader, IMFSourceReader_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    IMFByteStream_ *bs_ = nullptr;
+    IMFMediaType_ *native_ = nullptr, *current_ = nullptr;
+    std::vector<BYTE> data_;
+    size_t pos_ = 0;
+    UINT32 block_align_ = 1, avg_bps_ = 1;
+    bool selected_ = true;
+public:
+    ~WavSourceReader()
+    {
+        if (native_) native_->Release();
+        if (current_) current_->Release();
+        if (bs_) bs_->Release();
+    }
+    bool open(const std::string &url, IMFByteStream_ *bs)
+    {
+        std::vector<BYTE> raw;
+        if (bs) {
+            bs->SetCurrentPosition(0);
+            BYTE tmp[8192];
+            for (;;) {
+                ULONG got = 0;
+                if (bs->Read(tmp, sizeof tmp, &got) < 0 || !got) break;
+                raw.insert(raw.end(), tmp, tmp + got);
+                if (raw.size() > (64u << 20)) return false;
+            }
+        } else if (!url.empty()) {
+            FILE *f = fopen(url.c_str(), "rb");
+            if (!f) return false;
+            BYTE tmp[8192];
+            size_t got;
+            while ((got = fread(tmp, 1, sizeof tmp, f)) > 0) {
+                raw.insert(raw.end(), tmp, tmp + got);
+                if (raw.size() > (64u << 20)) { fclose(f); return false; }
+            }
+            fclose(f);
+        } else return false;
+        if (raw.size() < 44 || memcmp(raw.data(), "RIFF", 4) || memcmp(raw.data() + 8, "WAVE", 4)) return false;
+        WORD fmt_tag = 0, ch = 0, align = 0, bits = 0;
+        DWORD rate = 0, bps = 0;
+        bool have_fmt = false, have_data = false;
+        size_t off = 12;
+        while (off + 8 <= raw.size()) {
+            DWORD csz = 0;
+            memcpy(&csz, raw.data() + off + 4, 4);
+            size_t body = off + 8;
+            if ((size_t)csz > raw.size() - body) csz = (DWORD)(raw.size() - body);
+            if (!memcmp(raw.data() + off, "fmt ", 4) && csz >= 16) {
+                memcpy(&fmt_tag, raw.data() + body + 0, 2);
+                memcpy(&ch, raw.data() + body + 2, 2);
+                memcpy(&rate, raw.data() + body + 4, 4);
+                memcpy(&bps, raw.data() + body + 8, 4);
+                memcpy(&align, raw.data() + body + 12, 2);
+                memcpy(&bits, raw.data() + body + 14, 2);
+                have_fmt = (fmt_tag == 1 || fmt_tag == 3) && ch > 0 && rate > 0 && align > 0;
+            } else if (!memcmp(raw.data() + off, "data", 4)) {
+                data_.assign(raw.data() + body, raw.data() + body + csz);
+                have_data = true;
+            }
+            size_t step = (size_t)csz + (csz & 1);
+            if (step > raw.size() - body) break;
+            off = body + step;
+        }
+        if (!have_fmt || !have_data) return false;
+        block_align_ = align;
+        uint64_t calc = bps ? (uint64_t)bps : (uint64_t)rate * align;
+        if (!calc || calc > UINT32_MAX) return false;
+        avg_bps_ = (UINT32)calc;
+        if (tt_mf_create_media_type(&native_) < 0 || tt_mf_create_media_type(&current_) < 0) return false;
+        native_->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        native_->SetGUID(MF_MT_SUBTYPE, fmt_tag == 3 ? MFAudioFormat_Float : MFAudioFormat_PCM);
+        native_->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
+        native_->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+        native_->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avg_bps_);
+        native_->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align_);
+        native_->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
+        native_->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        native_->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+        native_->CopyAllItems(current_);
+        if (bs) { bs_ = bs; bs_->AddRef(); }
+        return true;
+    }
+    bool match_stream(DWORD idx) const { return idx == 0 || idx == FIRST_AUDIO; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSourceReader }); }
+    HRESULT WINAPI GetStreamSelection(DWORD idx, BOOL *sel) override
+    {
+        if (!sel) return E_POINTER;
+        if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
+        tt::ScopedLock l(lock_);
+        *sel = selected_ ? TRUE : FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI SetStreamSelection(DWORD idx, BOOL sel) override
+    {
+        if (idx != ALL_STREAMS && !match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
+        tt::ScopedLock l(lock_);
+        selected_ = sel != 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetNativeMediaType(DWORD idx, DWORD ti, IMFMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        *type = nullptr;
+        if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
+        if (ti != 0) return MF_E_NO_MORE_TYPES;
+        HRESULT hr = tt_mf_create_media_type(type);
+        if (hr >= 0) native_->CopyAllItems(*type);
+        return hr;
+    }
+    HRESULT WINAPI GetCurrentMediaType(DWORD idx, IMFMediaType_ **type) override
+    {
+        if (!type) return E_POINTER;
+        *type = nullptr;
+        if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
+        tt::ScopedLock l(lock_);
+        HRESULT hr = tt_mf_create_media_type(type);
+        if (hr >= 0) current_->CopyAllItems(*type);
+        return hr;
+    }
+    HRESULT WINAPI SetCurrentMediaType(DWORD idx, DWORD *res, IMFMediaType_ *type) override
+    {
+        if (res) return E_INVALIDARG;
+        if (!type) return E_POINTER;
+        if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
+        GUID maj = {}, sub = {};
+        if (type->GetGUID(MF_MT_MAJOR_TYPE, &maj) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return E_INVALIDARG;
+        if (!guid_eq(maj, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
+        if (!guid_eq(sub, MFAudioFormat_PCM) && !guid_eq(sub, MFAudioFormat_Float)) return MF_E_TOPO_CODEC_NOT_FOUND;
+        IMFMediaType_ *clone = nullptr, *old = nullptr;
+        if (tt_mf_create_media_type(&clone) < 0) return E_OUTOFMEMORY;
+        native_->CopyAllItems(clone);
+        type->CopyAllItems(clone);
+        {
+            tt::ScopedLock l(lock_);
+            old = current_;
+            current_ = clone;
+        }
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI SetCurrentPosition(const GUID &, const PROPVARIANT &pos) override
+    {
+        tt::ScopedLock l(lock_);
+        if (pos.vt == VT_I8 && pos.hVal >= 0) {
+            uint64_t secs = (uint64_t)pos.hVal / 10000000ull;
+            uint64_t rem = (uint64_t)pos.hVal % 10000000ull;
+            if (secs > data_.size() / avg_bps_) {
+                pos_ = data_.size();
+            } else {
+                uint64_t off = secs * avg_bps_ + (rem * avg_bps_) / 10000000ull;
+                off = (off / block_align_) * block_align_;
+                pos_ = off < data_.size() ? (size_t)off : data_.size();
+            }
+        } else pos_ = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI ReadSample(DWORD idx, DWORD, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample) override
+    {
+        if (!sflags || !sample) return E_POINTER;
+        if (actual) *actual = idx;
+        *sflags = 0;
+        if (ts) *ts = 0;
+        *sample = nullptr;
+        size_t off = 0, chunk = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (idx != ALL_STREAMS && !match_stream(idx)) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
+            if (!selected_) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
+            if (actual) *actual = 0;
+            if (pos_ >= data_.size()) { *sflags = RF_ENDOFSTREAM; return S_OK; }
+            off = pos_;
+            chunk = std::min<size_t>(data_.size() - pos_, std::max<size_t>(block_align_, (avg_bps_ / 20 / block_align_) * block_align_));
+            pos_ += chunk;
+        }
+        IMFSample_ *smp = nullptr;
+        IMFMediaBuffer_ *mb = nullptr;
+        if (tt_mf_create_sample(&smp) < 0 || tt_mf_create_memory_buffer((DWORD)chunk, &mb) < 0) {
+            if (smp) smp->Release();
+            return E_OUTOFMEMORY;
+        }
+        BYTE *dst = nullptr;
+        if (mb->Lock(&dst, nullptr, nullptr) >= 0) {
+            memcpy(dst, data_.data() + off, chunk);
+            mb->Unlock();
+            mb->SetCurrentLength((DWORD)chunk);
+        }
+        LONGLONG t = (LONGLONG)((uint64_t)off * 10000000ull / avg_bps_);
+        LONGLONG d = (LONGLONG)((uint64_t)chunk * 10000000ull / avg_bps_);
+        smp->AddBuffer(mb);
+        mb->Release();
+        smp->SetSampleTime(t);
+        smp->SetSampleDuration(d);
+        if (ts) *ts = t;
+        *sample = smp;
+        return S_OK;
+    }
+    HRESULT WINAPI Flush(DWORD idx) override
+    {
+        if (idx != ALL_STREAMS && !match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
+        return S_OK;
+    }
+    class WavMediaSource final : public tt::Com<WavMediaSource, IMFMediaSource_> {
+        WavSourceReader *r_;
+        IMFMediaEventQueue_ *q_ = nullptr;
+    public:
+        explicit WavMediaSource(WavSourceReader *r) : r_(r) { r_->AddRef(); tt_mf_create_event_queue(&q_); }
+        ~WavMediaSource() { if (q_) { q_->Shutdown(); q_->Release(); } r_->Release(); }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            return qi(*piid, out, { &IID_IMFMediaSource, &IID_IMFMediaEventGenerator });
+        }
+        HRESULT WINAPI GetEvent(DWORD f, IMFMediaEvent_ **ev) override { return q_ ? q_->GetEvent(f, ev) : E_FAIL; }
+        HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *st) override { return q_ ? q_->BeginGetEvent(cb, st) : E_FAIL; }
+        HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev) override { return q_ ? q_->EndGetEvent(res, ev) : E_FAIL; }
+        HRESULT WINAPI QueueEvent(DWORD t, const GUID &ext, HRESULT st, const PROPVARIANT *v) override { return q_ ? q_->QueueEventParamVar(t, ext, st, v) : E_FAIL; }
+        HRESULT WINAPI GetCharacteristics(DWORD *caps) override { if (!caps) return E_POINTER; *caps = 0x6 /* CAN_SEEK | CAN_PAUSE */; return S_OK; }
+        HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI Start(IMFPresentationDescriptor_ *, const GUID *, const PROPVARIANT *) override { return S_OK; }
+        HRESULT WINAPI Stop() override { return S_OK; }
+        HRESULT WINAPI Pause() override { return S_OK; }
+        HRESULT WINAPI Shutdown() override { if (q_) q_->Shutdown(); return S_OK; }
+    };
+    HRESULT WINAPI GetServiceForStream(DWORD idx, const GUID &service, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+        if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        static const GUID null_guid = {};
+        if (idx == MEDIASOURCE && guid_eq(*psvc, null_guid)) {
+            WavMediaSource *ms = new (std::nothrow) WavMediaSource(this);
+            if (!ms) return E_OUTOFMEMORY;
+            HRESULT hr = ms->QueryInterface(*piid, out);
+            ms->Release();
+            return hr;
+        }
+        return MF_E_UNSUPPORTED_SERVICE;
+    }
+    HRESULT WINAPI GetPresentationAttribute(DWORD idx, const GUID &attr, PROPVARIANT *out) override
+    {
+        if (!out) return E_POINTER;
+        if (idx == MEDIASOURCE && guid_eq(attr, MF_PD_DURATION)) {
+            out->vt = VT_UI8;
+            out->uhVal = (ULONGLONG)data_.size() * 10000000ull / avg_bps_;
+            return S_OK;
+        }
+        if (match_stream(idx)) return native_->GetItem(attr, out);
+        return MF_E_ATTRIBUTENOTFOUND;
+    }
+};
+
+static HRESULT create_wav_reader(const std::string &url, IMFByteStream_ *bs, IMFSourceReader_ **out)
+{
+    WavSourceReader *wr = new (std::nothrow) WavSourceReader;
+    if (!wr) return E_OUTOFMEMORY;
+    if (wr->open(url, bs)) { *out = wr; return S_OK; }
+    wr->Release();
+    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+}
+}   /* namespace */
+
 static HRESULT create_reader(const std::string &url, IMFByteStream_ *bs, IMFAttributes_ *attrs, IMFSourceReader_ **out)
 {
-    if (!tt_av_load()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    SourceReader *r = new SourceReader;
-    HRESULT hr = r->open(url, bs, attrs);
-    if (hr < 0) { r->Release(); return hr; }
-    *out = r;
-    return S_OK;
-}
-/* wmvcore (src/wmvcore.cpp) reads the container's details of the readers it creates */
-AVFormatContext *tt_mf_reader_format(IMFSourceReader_ *r) { return static_cast<SourceReader *>(r)->format(); }
-AVStream *tt_mf_reader_stream(IMFSourceReader_ *r, DWORD index) { return static_cast<SourceReader *>(r)->av_stream(index); }
+#ifdef TT_HAVE_FFMPEG
+    if (tt_av_load()) {
+        SourceReader *r = new SourceReader;
+        HRESULT hr = r->open(url, bs, attrs);
+        if (hr < 0) { r->Release(); return hr; }
+        *out = r;
+        return S_OK;
+    }
 #else
-static HRESULT create_reader(const std::string &, IMFByteStream_ *, IMFAttributes_ *, IMFSourceReader_ **) { return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
+    (void)attrs;
 #endif
+    return create_wav_reader(url, bs, out);
+}
 HRESULT tt_mf_create_reader(const char *url, IMFByteStream_ *bs, IMFSourceReader_ **out)
 {
     *out = nullptr;
@@ -1258,7 +1531,7 @@ public:
         if (nat) {
             GUID major = {}, sub = {}, nmajor = {}, nsub = {};
             if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0)
-                return MF_E_INVALIDMEDIATYPE;
+                return E_INVALIDARG;
             nat->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
             nat->GetGUID(MF_MT_SUBTYPE, &nsub);
             if (!guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
@@ -1269,7 +1542,7 @@ public:
             } else {
                 TtAvOut o;
                 HRESULT hr = tt_av_output_type(type, nat, &o, &t);
-                if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
+                if (hr < 0 || !t) return hr == MF_E_INVALIDMEDIATYPE ? MF_E_TOPO_CODEC_NOT_FOUND : (hr < 0 ? hr : E_OUTOFMEMORY);
                 want_dec_mft = true;
                 nmajor_saved = nmajor;
                 nsub_saved = nsub;
@@ -1425,6 +1698,23 @@ public:
                 MtBox *updated_cur = nullptr;
                 if (tail->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
                     if (guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(MF_MT_COMPRESSED, 0);
+                    ULONGLONG u64 = 0;
+                    UINT32 u32 = 0;
+                    if (actual_out->GetUINT64(MF_MT_FRAME_RATE, &u64) < 0 &&
+                        ((cur_ref && cur_ref->GetUINT64(MF_MT_FRAME_RATE, &u64) >= 0) ||
+                         (native_ref && native_ref->GetUINT64(MF_MT_FRAME_RATE, &u64) >= 0)))
+                        actual_out->SetUINT64(MF_MT_FRAME_RATE, u64);
+                    if (native_ref) {
+                        if (actual_out->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &u32) < 0 &&
+                            native_ref->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &u32) >= 0)
+                            actual_out->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, u32);
+                        if (native_ref->GetUINT32(MF_MT_INTERLACE_MODE, &u32) >= 0)
+                            actual_out->SetUINT32(MF_MT_INTERLACE_MODE, u32);
+                        static constexpr GUID MF_MT_VIDEO_ROTATION_ = { 0xc380465d, 0x2271, 0x428c, { 0x9b, 0x83, 0xec, 0xea, 0x3b, 0x4a, 0x85, 0xc1 } };
+                        if (actual_out->GetUINT32(MF_MT_VIDEO_ROTATION_, &u32) < 0 &&
+                            native_ref->GetUINT32(MF_MT_VIDEO_ROTATION_, &u32) >= 0)
+                            actual_out->SetUINT32(MF_MT_VIDEO_ROTATION_, u32);
+                    }
                     updated_cur = new (std::nothrow) MtBox(actual_out);
                     if (!updated_cur) actual_out->Release();
                 }
@@ -1529,7 +1819,11 @@ public:
                 }
             } else {
                 StreamInfo *s = stream_of(index, &idx);
-                if (!s) return MF_E_INVALIDSTREAMNUMBER;
+                if (!s) {
+                    if (actual) *actual = index;
+                    if (stream_flags) *stream_flags = RF_ERROR;
+                    return MF_E_INVALIDSTREAMNUMBER;
+                }
                 if (!s->selected) {
                     if (actual) *actual = idx;
                     if (stream_flags) *stream_flags = RF_ERROR;
@@ -1910,10 +2204,15 @@ public:
 
 } // namespace
 
+extern long tt_com_apartment(void); /* src/misc.cpp */
 static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *source, IMFAttributes_ *attrs, IMFSourceReader_ **out)
 {
-    if (!source || !out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!source || !out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!tt_mf_started() && tt_com_apartment() < 0) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     *out = nullptr;
+    if (!tt_mem_readable(source, sizeof(void *)) || !tt_mem_readable(*(void *const *)source, 3 * sizeof(void *)))
+        return E_INVALIDARG;
     char *url = nullptr;
     IMFByteStream_ *bs = nullptr;
     if (!tt_mf_source_origin(source, &url, &bs)) {

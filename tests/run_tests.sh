@@ -2124,6 +2124,7 @@ run "wave_915 (Wave 915: Win11 26100 rpcrt4 + secur32 + schannel conformance + M
 run "wave_919 (Wave 919: comdlg32 + msi Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_919 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_919.exe
 run "wave_917 (Wave 917: msxml3+msxml6+xmllite Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_917 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_917.exe
 run "wave_918 (Wave 918: dwrite/usp10/riched20 Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_918 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_918.exe
+run "wave_920 (Wave 920: mf+mfplat+mfreadwrite+evr Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_920 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_920.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

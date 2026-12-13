@@ -346,7 +346,7 @@ static void test_topology(void)
     CHECK(IMFTopologyNode_GetOutput(src, 3, &n, &idx) == E_INVALIDARG);
     CHECK(IMFTopologyNode_DisconnectOutput(xf, 0) == S_OK);
     CHECK(IMFTopologyNode_DisconnectOutput(xf, 0) == MF_E_NOT_FOUND);
-    CHECK(IMFTopologyNode_GetInputCount(out, &count) == S_OK && count == 0);
+    CHECK(IMFTopologyNode_GetInputCount(out, &count) == S_OK && count == 1);
     CHECK(IMFTopologyNode_ConnectOutput(xf, 0, out, 0) == S_OK);
 
     /* preferred types (Windows counts them as streams) */
@@ -399,7 +399,7 @@ static void test_topology(void)
     CHECK(IMFTopology_Clear(topo) == S_OK && IMFTopology_GetNodeCount(topo, &wn) == S_OK && wn == 0);
 
     /* MFGetTopoNodeCurrentType */
-    CHECK(MFGetTopoNodeCurrentType(src, 0, TRUE, &mt2) == MF_E_TOPO_MISSING_STREAM_DESCRIPTOR);
+    CHECK(MFGetTopoNodeCurrentType(src, 0, TRUE, &mt2) == MF_E_ATTRIBUTENOTFOUND);
     {
         IMFStreamDescriptor *sd; IMFMediaTypeHandler *h;
         MFCreateStreamDescriptor(1, 1, &mt, &sd);

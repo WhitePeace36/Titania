@@ -1562,3 +1562,11 @@ src/dwrite_fontset.cpp    ^(dwrite|dwrite2|dwrite3|text_msi_wmi_609|wave_918)\b
 src/dwrite_tables.cpp     ^(dwrite|dwrite2|dwrite3|text_msi_wmi_609|wave_918)\b
 src/richedit.cpp          ^(richedit|text_msi_wmi_609|wave_918)\b
 src/richedit_rtf.cpp      ^(richedit|text_msi_wmi_609|wave_918)\b
+tests/wave_920.c          ^wave_920\b
+src/mfav.cpp              ^(mfplat|mfsession|mfwriter|mfengine|p1_4_video_mf_482|wave_920)\b
+src/mfbuffer.cpp          ^(mfplat|mfsession|mfwriter|mfengine|p1_4_video_mf_482|wave_920)\b
+src/mfformat.cpp          ^(mfplat|mfsession|mfwriter|mfengine|p1_4_video_mf_482|wave_920)\b
+src/mfplat.cpp            ^(mfplat|mfsession|mfwriter|mfengine|p1_4_video_mf_482|wave_920)\b
+src/mfreader.cpp          ^(mfplat|mfsession|mfwriter|mfengine|p1_4_video_mf_482|wave_920)\b
+src/mfsession.cpp         ^(mfplat|mfsession|mfwriter|mfengine|p1_4_video_mf_482|wave_920)\b
+src/mftransform.cpp       ^(mfplat|mfsession|mfwriter|mfengine|p1_4_video_mf_482|wave_920)\b

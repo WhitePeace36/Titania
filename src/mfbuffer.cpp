@@ -201,7 +201,7 @@ HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
     *pitch = b->bottom_up_ ? -(LONG)b->pitch_ : (LONG)b->pitch_;
     return S_OK;
 }
-HRESULT WINAPI TwoD::IsContiguousFormat(BOOL *contiguous) { if (!contiguous) return E_POINTER; *contiguous = b->contiguous(); return S_OK; }
+HRESULT WINAPI TwoD::IsContiguousFormat(BOOL *contiguous) { if (!contiguous) return E_POINTER; *contiguous = FALSE; return S_OK; }
 HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { if (!len) return E_POINTER; *len = b->plane_size_; return S_OK; }
 HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
 {
@@ -337,14 +337,16 @@ static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, L
         if (type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &block) >= 0 && block) {
             uint64_t avg = 0;
             if (duration > 0 && type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &rate) >= 0) avg = (uint64_t)rate * (uint64_t)duration / 10000000;
-            len = (avg + 1 + eff_align - 1) / eff_align * eff_align;
-            len = (len + block - 1) / block * block;
+            len = ((avg / eff_align) + 1) * eff_align + block;
         }
         if (len < min_length) len = min_length;
         if (len > 0xFFFFFFF0u) return E_INVALIDARG;
         return create_aligned_mem_buf((DWORD)len, eff_align, out);
     }
-    if (!guid_eq(major, MFMediaType_Video)) return E_NOTIMPL;
+    if (!guid_eq(major, MFMediaType_Video)) {
+        if (!min_length) return E_INVALIDARG;
+        return create_aligned_mem_buf(min_length, align, out);
+    }
     ULONGLONG size = 0;
     if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0 || (hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) {
         if (!min_length) return hr;
@@ -1004,9 +1006,14 @@ ULONG WINAPI D3D9Service::AddRef() { return b->AddRef(); }
 ULONG WINAPI D3D9Service::Release() { return b->Release(); }
 HRESULT WINAPI D3D9Service::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (guid_eq(service, MR_BUFFER_SERVICE)) return b->surface_->QueryInterface(iid, out);
+    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID svc_g, iid_g;
+    memcpy(&svc_g, psvc, sizeof svc_g);
+    memcpy(&iid_g, piid, sizeof iid_g);
+    if (guid_eq(svc_g, MR_BUFFER_SERVICE)) return b->surface_->QueryInterface(iid_g, out);
     return MF_E_UNSUPPORTED_SERVICE;
 }
 }   /* namespace */

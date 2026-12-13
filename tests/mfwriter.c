@@ -152,10 +152,10 @@ static void test_2d_buffer(void)
     CHECK(IMF2DBuffer2_ContiguousCopyTo(b2, img, 24) == S_OK && img[16] == 0x11);   /* memory order: scanline 0 last */
     IMF2DBuffer2_Release(b2); IMFMediaBuffer_Release(b);
 
-    /* a packed row: contiguous, Lock hands out the memory itself */
+    /* a packed row: Win11 MFCreate2DMediaBuffer reports IsContiguousFormat=FALSE, Lock hands out the memory itself */
     CHECK(p2d(16, 2, D3DFMT_X8R8G8B8, FALSE, &b) == S_OK);
     IMFMediaBuffer_QueryInterface(b, &IID_IMF2DBuffer2, (void **)&b2);
-    CHECK(IMF2DBuffer2_IsContiguousFormat(b2, &contig) == S_OK && contig);
+    CHECK(IMF2DBuffer2_IsContiguousFormat(b2, &contig) == S_OK && !contig);
     CHECK(IMF2DBuffer2_Lock2D(b2, &p, &pitch) == S_OK && pitch == 64);
     IMF2DBuffer2_Unlock2D(b2);
     CHECK(IMFMediaBuffer_Lock(b, &q, &max, NULL) == S_OK && q == p && max == 128);
@@ -192,9 +192,9 @@ static void test_buffer_from_type(void)
     if (!pfromtype) return;
     IMFMediaType *a = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
     CHECK(pfromtype(NULL, 0, 0, 0, &b) == E_INVALIDARG);
-    /* 0.1 s at 176400 bytes/s, + 1, to 16 bytes, to whole blocks */
+    /* 0.1 s at 176400 bytes/s: Win11 formula ((avg / align) + 1) * align + block = 17648 + 4 = 17652 */
     CHECK(pfromtype(a, 1000000, 0, 0, &b) == S_OK && b);
-    if (b) { CHECK(IMFMediaBuffer_GetMaxLength(b, &max) == S_OK && max == 17648); IMFMediaBuffer_Release(b); b = NULL; }
+    if (b) { CHECK(IMFMediaBuffer_GetMaxLength(b, &max) == S_OK && max == 17652); IMFMediaBuffer_Release(b); b = NULL; }
     CHECK(pfromtype(a, 1000000, 50000, 0, &b) == S_OK && b);
     if (b) { CHECK(IMFMediaBuffer_GetMaxLength(b, &max) == S_OK && max == 50000); IMFMediaBuffer_Release(b); b = NULL; }
     IMFMediaType_Release(a);

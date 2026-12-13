@@ -2053,10 +2053,15 @@ HRESULT AllocNotify7::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_)
 /* ---- the EVR's display control ---- */
 HRESULT EvrService::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!(service == MR_VIDEO_RENDER_SERVICE)) return (HRESULT)0xC00D36BA;   /* MF_E_UNSUPPORTED_SERVICE */
-    if (iid == IID_IMFVideoDisplayControl) { r->AddRef(); *out = static_cast<IMFVideoDisplayControl_ *>(&r->evd_); return S_OK; }
+    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID svc_g, iid_g;
+    memcpy(&svc_g, psvc, sizeof svc_g);
+    memcpy(&iid_g, piid, sizeof iid_g);
+    if (!(svc_g == MR_VIDEO_RENDER_SERVICE)) return (HRESULT)0xC00D36BA;   /* MF_E_UNSUPPORTED_SERVICE */
+    if (iid_g == IID_IMFVideoDisplayControl) { r->AddRef(); *out = static_cast<IMFVideoDisplayControl_ *>(&r->evd_); return S_OK; }
     return E_NOINTERFACE;
 }
 HRESULT EvrDisplay::GetNativeVideoSize(SIZE *video, SIZE *ar)

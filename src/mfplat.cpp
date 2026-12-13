@@ -74,7 +74,6 @@ public:
     {
         if (!compressed) return E_POINTER;
         UINT v = 0;
-        if (GetUINT32(MF_MT_COMPRESSED, &v) >= 0) { *compressed = v != 0; return S_OK; }
         *compressed = !(GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &v) >= 0 && v);
         return S_OK;
     }
@@ -87,19 +86,22 @@ public:
         if (guid_eq(a, b)) *flags |= 1;   /* MF_MEDIATYPE_EQUAL_MAJOR_TYPES */
         bool sa = GetGUID(MF_MT_SUBTYPE, &a) >= 0, sb = other->GetGUID(MF_MT_SUBTYPE, &b) >= 0;
         if (sa == sb && (!sa || guid_eq(a, b))) *flags |= 2;   /* FORMAT_TYPES */
-        /* format data: every item but the user data matches both ways */
+        /* format data: every item except major/subtype/user-data/independence matches both ways */
         auto data_match = [&](IMFAttributes_ *x, IMFAttributes_ *y) {
             UINT n = 0; x->GetCount(&n);
             for (UINT i = 0; i < n; i++) {
                 GUID k; PROPVARIANT pv; BOOL eq = FALSE;
                 x->GetItemByIndex(i, &k, &pv);
-                if (!guid_eq(k, MF_MT_USER_DATA)) y->CompareItem(k, pv, &eq); else eq = TRUE;
+                if (!guid_eq(k, MF_MT_MAJOR_TYPE) && !guid_eq(k, MF_MT_SUBTYPE) &&
+                    !guid_eq(k, MF_MT_USER_DATA) && !guid_eq(k, MF_MT_ALL_SAMPLES_INDEPENDENT))
+                    y->CompareItem(k, pv, &eq);
+                else eq = TRUE;
                 ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv);
                 if (!eq) return false;
             }
             return true;
         };
-        if (data_match(this, other) && data_match(other, this)) *flags |= 4;   /* FORMAT_DATA */
+        if ((*flags & 1) && data_match(this, other) && data_match(other, this)) *flags |= 4;   /* FORMAT_DATA */
         UINT la = 0, lb = 0;
         bool ua = GetBlobSize(MF_MT_USER_DATA, &la) >= 0, ub = other->GetBlobSize(MF_MT_USER_DATA, &lb) >= 0;
         if (ua == ub) {
@@ -919,11 +921,15 @@ const GUID media_subtype_base = { 0, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0
 static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, const WAVEFORMATEX_ *wfx, UINT size)
 {
     if (!type) return E_POINTER;
-    if (!wfx || size < sizeof(WAVEFORMATEX_) - 2) return E_INVALIDARG;
+    if (!wfx || size < sizeof(WAVEFORMATEX_) - 2 || !tt_mem_readable(wfx, sizeof(WAVEFORMATEX_) - 2)) return E_INVALIDARG;
+    if (!tt_mem_readable(type, sizeof(void *)) || !tt_mem_readable(*(void *const *)type, 36 * sizeof(void *))) return E_INVALIDARG;
     GUID sub = media_subtype_base;
     sub.d1 = wfx->wFormatTag;
     bool ext = wfx->wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */;
-    if (ext) { if (size < sizeof(WAVEFORMATEXTENSIBLE_)) return E_INVALIDARG; memcpy(&sub, (const BYTE *)wfx + offsetof(WAVEFORMATEXTENSIBLE_, SubFormat), sizeof sub); }
+    if (ext) {
+        if (size < sizeof(WAVEFORMATEXTENSIBLE_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEXTENSIBLE_))) return E_INVALIDARG;
+        memcpy(&sub, (const BYTE *)wfx + offsetof(WAVEFORMATEXTENSIBLE_, SubFormat), sizeof sub);
+    }
     type->DeleteAllItems();
     type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     type->SetGUID(MF_MT_SUBTYPE, sub);
@@ -938,8 +944,10 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
         type->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, x->dwChannelMask);
     } else type->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1);
     if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-    size_t extra = ext ? sizeof(WAVEFORMATEXTENSIBLE_) - sizeof(WAVEFORMATEX_) : (size >= sizeof(WAVEFORMATEX_) ? wfx->cbSize : 0);
-    if (!ext && extra && size >= sizeof(WAVEFORMATEX_) + extra) type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
+    size_t extra = ext ? sizeof(WAVEFORMATEXTENSIBLE_) - sizeof(WAVEFORMATEX_)
+                       : (size >= sizeof(WAVEFORMATEX_) && tt_mem_readable(wfx, sizeof(WAVEFORMATEX_)) ? wfx->cbSize : 0);
+    if (!ext && extra && size >= sizeof(WAVEFORMATEX_) + extra && tt_mem_readable((const BYTE *)(wfx + 1), extra))
+        type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type, WAVEFORMATEX_ **out, UINT *size, UINT flags)
@@ -1057,15 +1065,16 @@ static WINAPI HRESULT tt_MFTUnregister(GUID clsid)
 namespace {
 class LegacyBuffer final : public tt::Com<LegacyBuffer, IMediaBuffer_> {
     IMFMediaBuffer_ *buf_; DWORD offset_;
+    BYTE *locked_ = nullptr;
+    bool is_locked_ = false;
 public:
     LegacyBuffer(IMFMediaBuffer_ *b, DWORD off) : buf_(b), offset_(off) { b->AddRef(); }
-    ~LegacyBuffer() { buf_->Release(); }
+    ~LegacyBuffer() { if (is_locked_) buf_->Unlock(); buf_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IMFMediaBuffer) return buf_->QueryInterface(*piid, out);
         return qi(*piid, out, { &IID_IMediaBuffer });
     }
     HRESULT WINAPI SetLength(DWORD len) override
@@ -1090,12 +1099,22 @@ public:
         if (!data && !len) return E_POINTER;
         if (data) *data = nullptr;
         if (len) *len = 0;
-        BYTE *p = nullptr; DWORD imax = 0, cur = 0;
-        HRESULT hr = buf_->Lock(&p, &imax, &cur);
-        if (hr < 0) return hr;
-        buf_->Unlock();
-        if (!p && offset_) return E_INVALIDARG;
-        if (data) *data = p + offset_;
+        if (data && !is_locked_) {
+            BYTE *p = nullptr;
+            HRESULT hr = buf_->Lock(&p, nullptr, nullptr);
+            if (hr < 0) return hr;
+            locked_ = p;
+            is_locked_ = true;
+        }
+        DWORD cur = 0;
+        if (len) {
+            HRESULT hr = buf_->GetCurrentLength(&cur);
+            if (hr < 0) return hr;
+        }
+        if (data) {
+            if (!locked_ && offset_) return E_INVALIDARG;
+            *data = locked_ + offset_;
+        }
         if (len) *len = cur > offset_ ? cur - offset_ : 0;
         return S_OK;
     }

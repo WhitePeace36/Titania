@@ -132,11 +132,15 @@ public:
     T *export_ref() const { T *p = get(); if (p) p->AddRef(); return p; }
 };
 
-ULONGLONG next_id(void)
+ULONGLONG next_node_id(void)
 {
     static ULONGLONG counter;
-    /* Windows' IDs carry the process in the high half */
-    return ((ULONGLONG)(getpid() & 0xFFFF) << 48) | __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+    return ((ULONGLONG)(DWORD)getpid() << 32) | __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+}
+ULONGLONG next_topo_id(void)
+{
+    static ULONGLONG counter;
+    return __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
 }
 
 class Node;
@@ -153,18 +157,16 @@ public:
 
     void grab_ref() { tt::Com<Node, INode>::AddRef(); }
     pthread_mutex_t &mutex() { return lock_; }
-    explicit Node(DWORD type) : type_(type), id_(next_id()) { self = this; }
+    explicit Node(DWORD type) : type_(type), id_(next_node_id()) { self = this; }
     ~Node()
     {
         for (size_t i = 0; i < outputs_.size(); i++) disconnect_output_impl((DWORD)i, false);
-        while (!inputs_.empty()) {
-            Link l = inputs_.back();
-            inputs_.pop_back();
+        for (size_t i = 0; i < inputs_.size(); i++) {
+            Link l = inputs_[i];
+            inputs_[i].node = nullptr;
             if (!l.node) continue;
-            if (l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this) {
+            if (l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this)
                 l.node->outputs_[l.index].node = nullptr;
-                while (!l.node->outputs_.empty() && !l.node->outputs_.back().node) l.node->outputs_.pop_back();
-            }
             l.node->Release();
         }
         object_.reset();
@@ -190,8 +192,6 @@ public:
             d->inputs_[idx].node = nullptr;
             had_in = true;
         }
-        while (!d->inputs_.empty() && !d->inputs_.back().node) d->inputs_.pop_back();
-        while (!outputs_.empty() && !outputs_.back().node) outputs_.pop_back();
         if (rel_self) grab_ref();
         d->Release();
         if (had_in && rel_self) this->Release();
@@ -201,20 +201,16 @@ public:
     void disconnect_all()
     {
         grab_ref();
-        while (!outputs_.empty()) {
-            size_t idx = outputs_.size() - 1;
+        for (size_t idx = 0; idx < outputs_.size(); idx++) {
             if (outputs_[idx].node) disconnect_output_impl((DWORD)idx, true);
-            else outputs_.pop_back();
         }
-        while (!inputs_.empty()) {
-            size_t idx = inputs_.size() - 1;
+        for (size_t idx = 0; idx < inputs_.size(); idx++) {
             Link l = inputs_[idx];
-            if (!l.node) { inputs_.pop_back(); continue; }
+            if (!l.node) continue;
             if (l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this) {
                 l.node->disconnect_output(l.index);
             } else {
                 inputs_[idx].node = nullptr;
-                while (!inputs_.empty() && !inputs_.back().node) inputs_.pop_back();
                 l.node->Release();
             }
         }
@@ -378,10 +374,14 @@ public:
             old_obj.swap(object_);
             object_.swap(nobj);
             id_ = nid;
-            old_in.swap(in_pref_);
-            in_pref_.swap(in_snap);
-            old_out.swap(out_pref_);
-            out_pref_.swap(out_snap);
+            if (in_snap.size() > in_pref_.size()) in_pref_.resize(in_snap.size());
+            for (size_t i = 0; i < in_snap.size(); i++) {
+                if (in_snap[i]) { old_in.push_back(std::move(in_pref_[i])); in_pref_[i] = std::move(in_snap[i]); }
+            }
+            if (out_snap.size() > out_pref_.size()) out_pref_.resize(out_snap.size());
+            for (size_t i = 0; i < out_snap.size(); i++) {
+                if (out_snap[i]) { old_out.push_back(std::move(out_pref_[i])); out_pref_[i] = std::move(out_snap[i]); }
+            }
         }
         return S_OK;
     }
@@ -391,7 +391,7 @@ class Topology;
 struct ITopology : IMFTopology_ { Topology *self; };
 class Topology final : public Attributes<Topology, ITopology> {
 public:
-    ULONGLONG id_ = next_id();
+    ULONGLONG id_ = next_topo_id();
     std::vector<Node *> nodes_;
     tt_mf_ifaces::TopoExtState *ext_ = nullptr;
     void grab_ref() { tt::Com<Topology, ITopology>::AddRef(); }
@@ -575,7 +575,7 @@ static WINAPI HRESULT tt_MFGetTopoNodeCurrentType(IMFTopologyNode_ *node, DWORD 
     if (nt == MF_TOPOLOGY_SOURCESTREAM_NODE) {
         IMFStreamDescriptor_ *sd = nullptr;
         if (!output || stream) return MF_E_INVALIDSTREAMNUMBER;
-        if (node->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0) return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR;
+        if (node->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0) return MF_E_ATTRIBUTENOTFOUND;
         IMFMediaTypeHandler_ *h;
         hr = sd->GetMediaTypeHandler(&h);
         if (hr >= 0) { hr = h->GetCurrentMediaType(type); h->Release(); }
@@ -583,6 +583,7 @@ static WINAPI HRESULT tt_MFGetTopoNodeCurrentType(IMFTopologyNode_ *node, DWORD 
         return hr;
     }
     if (nt == MF_TOPOLOGY_TEE_NODE) {
+        if (node->GetInputPrefType(0, type) >= 0 && *type) return S_OK;
         DWORD oc = 0;
         if (node->GetOutputCount(&oc) < 0 || !oc) return E_INVALIDARG;
         static constexpr GUID MF_TOPONODE_PRIMARYOUTPUT_ = { 0x6304ef99, 0x16b2, 0x4ebe, { 0x9d, 0x67, 0xe4, 0xc5, 0x39, 0xb3, 0xa2, 0xea } };
@@ -591,6 +592,7 @@ static WINAPI HRESULT tt_MFGetTopoNodeCurrentType(IMFTopologyNode_ *node, DWORD 
         if (node->GetOutputPrefType(primary, type) >= 0 && *type) return S_OK;
         return E_FAIL;
     }
+    if (nt == MF_TOPOLOGY_OUTPUT_NODE && (output || stream)) return MF_E_INVALIDSTREAMNUMBER;
     if (node->GetObject(&obj) < 0) return E_FAIL;
     if (nt == MF_TOPOLOGY_TRANSFORM_NODE) {
         IMFTransform_ *t;
@@ -821,14 +823,36 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
         Node *tn = new (std::nothrow) Node(MF_TOPOLOGY_TRANSFORM_NODE);
         if (!tn) { t->Release(); return E_OUTOFMEMORY; }
         tn->SetObject(t);
-        BOOL compressed = FALSE;
-        in_type->IsCompressedFormat(&compressed);
-        if (compressed) tn->SetUINT32(MF_TOPONODE_DECODER, 1);
-        else {
-            GUID maj = {};
-            if (in_type->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0) {
-                if (guid_eq(maj, MFMediaType_Audio)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CResamplerMediaObject);
-                else if (guid_eq(maj, MFMediaType_Video)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CColorConvertDMO);
+        static constexpr GUID MF_TOPONODE_MARKIN_HERE_ = { 0x494bbd00, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
+        static constexpr GUID MF_TOPONODE_MARKOUT_HERE_ = { 0x494bbd01, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
+        GUID mft_clsid = {};
+        bool have_clsid = false;
+        IMFAttributes_ *ta = nullptr;
+        if (t->GetAttributes(&ta) >= 0 && ta) {
+            have_clsid = ta->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &mft_clsid) >= 0;
+            ta->Release();
+        }
+        bool is_conv = have_clsid && (guid_eq(mft_clsid, CLSID_CColorConvertDMO) ||
+                                      guid_eq(mft_clsid, CLSID_CResamplerMediaObject) ||
+                                      guid_eq(mft_clsid, CLSID_VideoProcessorMFT));
+        static constexpr GUID MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK_ = { 0x1967731f, 0xcd78, 0x42fc, { 0xb0, 0x26, 0x09, 0x92, 0xa5, 0x6e, 0x56, 0x93 } };
+        UINT32 enable_xvp = 0;
+        bool xvp_on = topo_ && topo_->GetUINT32(MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK_, &enable_xvp) >= 0 && enable_xvp;
+        if (have_clsid && !(xvp_on && guid_eq(mft_clsid, CLSID_VideoProcessorMFT)))
+            tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, mft_clsid);
+        if (!is_conv) {
+            BOOL compressed = FALSE;
+            in_type->IsCompressedFormat(&compressed);
+            if (compressed || have_clsid) {
+                tn->SetUINT32(MF_TOPONODE_DECODER, 1);
+                tn->SetUINT32(MF_TOPONODE_MARKIN_HERE_, 1);
+                tn->SetUINT32(MF_TOPONODE_MARKOUT_HERE_, 1);
+            } else {
+                GUID maj = {};
+                if (in_type->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0) {
+                    if (guid_eq(maj, MFMediaType_Audio)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CResamplerMediaObject);
+                    else if (guid_eq(maj, MFMediaType_Video)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CColorConvertDMO);
+                }
             }
         }
         t->Release();
@@ -995,10 +1019,17 @@ HRESULT WINAPI TimeSourceSink::OnClockStart(LONGLONG system, LONGLONG offset)
     owner->state_ = MFCLOCK_STATE_RUNNING; owner->start_sys_ = system; owner->start_time_ = offset;
     return S_OK;
 }
-HRESULT WINAPI TimeSourceSink::OnClockStop(LONGLONG) { tt::ScopedLock l(owner->lock_); owner->state_ = MFCLOCK_STATE_STOPPED; return S_OK; }
+HRESULT WINAPI TimeSourceSink::OnClockStop(LONGLONG)
+{
+    tt::ScopedLock l(owner->lock_);
+    if (owner->state_ != MFCLOCK_STATE_INVALID) owner->state_ = MFCLOCK_STATE_STOPPED;
+    return S_OK;
+}
 HRESULT WINAPI TimeSourceSink::OnClockPause(LONGLONG system)
 {
     tt::ScopedLock l(owner->lock_);
+    if (owner->state_ == MFCLOCK_STATE_PAUSED || owner->state_ == MFCLOCK_STATE_STOPPED)
+        return MF_E_INVALIDREQUEST;
     owner->paused_time_ = owner->time_at(owner->base(system));
     owner->state_ = MFCLOCK_STATE_PAUSED;
     return S_OK;
@@ -1006,6 +1037,8 @@ HRESULT WINAPI TimeSourceSink::OnClockPause(LONGLONG system)
 HRESULT WINAPI TimeSourceSink::OnClockRestart(LONGLONG system)
 {
     tt::ScopedLock l(owner->lock_);
+    if (owner->state_ != MFCLOCK_STATE_PAUSED)
+        return MF_E_INVALIDREQUEST;
     owner->start_time_ = owner->paused_time_; owner->start_sys_ = owner->base(system);
     owner->state_ = MFCLOCK_STATE_RUNNING;
     return S_OK;
@@ -2215,7 +2248,8 @@ public:
             for (auto *s : sources_) {
                 IMFPresentationDescriptor_ *pd = nullptr;
                 for (auto &b : branches_) if (b.source == s && !pd) b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
-                HRESULT hr = pd ? s->Start(pd, nullptr, &c.pos) : MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
+                static const GUID null_fmt = {};
+                HRESULT hr = pd ? s->Start(pd, &null_fmt, &c.pos) : MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
                 if (pd) pd->Release();
                 if (hr < 0) { pending_ = P_NONE; session_event(MESessionStarted, hr); return; }
                 /* a seek, or a restart after Stop, can leave old samples queued (events wait for lock_, held here) */
@@ -2599,12 +2633,12 @@ static WINAPI HRESULT tt_MFCreateMediaSession(IMFAttributes_ *config, IMFMediaSe
 static WINAPI HRESULT tt_MFGetService(tt::IUnknown *obj, const GUID *service, const GUID *iid, void **out)
 {
     if (!obj) return E_POINTER;
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    if (!service || !iid) return E_INVALIDARG;
     IMFGetService_ *gs = nullptr;
-    if (obj->QueryInterface(IID_IMFGetService, (void **)&gs) < 0) return MF_E_UNSUPPORTED_SERVICE;
-    HRESULT hr = gs->GetService(*service, *iid, out);
+    HRESULT hr = obj->QueryInterface(IID_IMFGetService, (void **)&gs);
+    if (hr < 0 || !gs) return hr < 0 ? hr : MF_E_UNSUPPORTED_SERVICE;
+    typedef HRESULT (WINAPI *get_svc_fn)(IMFGetService_ *, const GUID *, const GUID *, void **);
+    void **vtbl = *(void ***)gs;
+    hr = ((get_svc_fn)vtbl[3])(gs, service, iid, out);
     gs->Release();
     return hr;
 }

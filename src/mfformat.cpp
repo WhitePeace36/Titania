@@ -208,6 +208,8 @@ enum : DWORD { D3DFMT_R8G8B8 = 20, D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8, D3DFMT_R5G6
 struct VideoFormat { DWORD code; BYTE bpp, align, bottom_up, yuv; };
 /* bits per pixel, row alignment mask, bottom-up (RGB), YUV */
 const VideoFormat video_formats[] = {
+    { 118 /* D3DFMT_A1 */, 1, 3, 1, 0 }, { fcc('4','P','x','x'), 4, 3, 1, 0 },
+    { 25 /* D3DFMT_A1R5G5B5 */, 16, 3, 1, 0 }, { 26 /* D3DFMT_A4R4G4B4 */, 16, 3, 1, 0 },
     { D3DFMT_R8G8B8, 24, 3, 1, 0 }, { D3DFMT_A8R8G8B8, 32, 3, 1, 0 }, { D3DFMT_X8R8G8B8, 32, 3, 1, 0 },
     { D3DFMT_R5G6B5, 16, 3, 1, 0 }, { D3DFMT_X1R5G5B5, 16, 3, 1, 0 }, { D3DFMT_A8B8G8R8, 32, 3, 1, 0 },
     { D3DFMT_A2B10G10R10, 32, 3, 1, 0 }, { D3DFMT_A2R10G10B10, 32, 3, 1, 0 }, { D3DFMT_P8, 8, 3, 1, 0 },
@@ -224,14 +226,22 @@ const VideoFormat *find_code(DWORD code)
     for (const auto &f : video_formats) if (f.code == code) return &f;
     return nullptr;
 }
-/* DirectShow's RGB subtypes ({e436eb7a..7e-524f-11ce-9f53-0020af0ba770}) answer like the MF ones */
+/* DirectShow's RGB subtypes ({e436eb78..7e-524f-11ce-9f53-0020af0ba770} and ARGB/A2) answer like the MF ones */
+static constexpr GUID MEDIASUBTYPE_ARGB1555_ = { 0x297c55af, 0xe209, 0x4cb3, { 0xb7, 0x57, 0xc7, 0x6d, 0x6b, 0x9c, 0x88, 0xa8 } };
+static constexpr GUID MEDIASUBTYPE_ARGB4444_ = { 0x6e6415e6, 0x5c24, 0x425f, { 0x93, 0xcd, 0x80, 0x10, 0x2b, 0x3d, 0x1c, 0xca } };
+static constexpr GUID MEDIASUBTYPE_A2R10G10B10_ = { 0x2f8bb76d, 0xb644, 0x4550, { 0xac, 0xf3, 0xd3, 0x0c, 0xaa, 0x65, 0xd5, 0xc5 } };
+static constexpr GUID MEDIASUBTYPE_A2B10G10R10_ = { 0x576f7893, 0xbdf6, 0x48c4, { 0x87, 0x5f, 0xae, 0x7b, 0x81, 0x83, 0x45, 0x67 } };
 const VideoFormat *find_format(const GUID &g)
 {
     if (!memcmp(&g.d2, MF_BASE_TAIL, 10) && g.d4[7] == 0x71) return find_code(g.d1);
+    if (g == MEDIASUBTYPE_ARGB1555_) return find_code(25);
+    if (g == MEDIASUBTYPE_ARGB4444_) return find_code(26);
+    if (g == MEDIASUBTYPE_A2R10G10B10_) return find_code(D3DFMT_A2R10G10B10);
+    if (g == MEDIASUBTYPE_A2B10G10R10_) return find_code(D3DFMT_A2B10G10R10);
     static const BYTE ds_tail[10] = { 0x4f, 0x52, 0xce, 0x11, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b };
-    if (!memcmp(&g.d2, ds_tail, 10) && g.d4[6] == 0xa7 && g.d4[7] == 0x70 && g.d1 >= 0xe436eb7a && g.d1 <= 0xe436eb7e) {
-        static const DWORD map[] = { D3DFMT_P8, D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_R8G8B8, D3DFMT_X8R8G8B8 };
-        return find_code(map[g.d1 - 0xe436eb7a]);
+    if (!memcmp(&g.d2, ds_tail, 10) && g.d4[6] == 0xa7 && g.d4[7] == 0x70 && g.d1 >= 0xe436eb78 && g.d1 <= 0xe436eb7e) {
+        static const DWORD map[] = { 118, fcc('4','P','x','x'), D3DFMT_P8, D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_R8G8B8, D3DFMT_X8R8G8B8 };
+        return find_code(map[g.d1 - 0xe436eb78]);
     }
     return nullptr;
 }
@@ -245,7 +255,7 @@ GUID mf_subtype(DWORD code)
 }
 uint64_t stride_for64(const VideoFormat *f, UINT width)
 {
-    if (f->bpp < 8) return (uint64_t)width * f->bpp / 8;
+    if (f->bpp < 8) return (((uint64_t)width * f->bpp + 7) / 8 + f->align) & ~(uint64_t)f->align;
     if (f->code == fcc('P','0','1','0')) return (uint64_t)width * 2;
     return ((uint64_t)width * (f->bpp / 8) + f->align) & ~(uint64_t)f->align;
 }
@@ -759,6 +769,8 @@ static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, cons
     if (!sub) {
         DWORD code;
         switch (v->bmi.biBitCount) {
+        case 1: code = 118 /* D3DFMT_A1 */; break;
+        case 4: code = fcc('4','P','x','x'); break;
         case 8: code = D3DFMT_P8; break;
         case 16: code = D3DFMT_X1R5G5B5; break;
         case 24: code = D3DFMT_R8G8B8; break;
@@ -907,6 +919,8 @@ static bool dib_subtype(const BITMAPINFOHEADER_ *b, GUID *g)
     DWORD code;
     if (b->biCompression != 0 /* BI_RGB */ && b->biCompression != 3 /* BI_BITFIELDS */) code = b->biCompression;
     else switch (b->biBitCount) {
+    case 1: code = 118 /* D3DFMT_A1 */; break;
+    case 4: code = fcc('4','P','x','x'); break;
     case 8: code = D3DFMT_P8; break;
     /* BI_RGB 16 bit is 555. shortcut: BI_BITFIELDS is taken as 565 without reading the masks after the
      * header; read them (when size covers them) once a program sends 555 bit fields */
@@ -1042,6 +1056,10 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG2VideoInfo(IMFMediaType_ *t, con
 static GUID mf_subtype_of_am(const GUID &g)
 {
     if (g == MEDIASUBTYPE_ARGB32_) return mf_subtype(D3DFMT_A8R8G8B8);
+    if (g == MEDIASUBTYPE_ARGB1555_) return mf_subtype(25);
+    if (g == MEDIASUBTYPE_ARGB4444_) return mf_subtype(26);
+    if (g == MEDIASUBTYPE_A2R10G10B10_) return mf_subtype(D3DFMT_A2R10G10B10);
+    if (g == MEDIASUBTYPE_A2B10G10R10_) return mf_subtype(D3DFMT_A2B10G10R10);
     const VideoFormat *f = find_format(g);
     return f ? mf_subtype(f->code) : g;
 }
@@ -1049,7 +1067,12 @@ static GUID mf_subtype_of_am(const GUID &g)
 static GUID am_subtype_of_mf(const GUID &g)
 {
     if (g == mf_subtype(D3DFMT_A8R8G8B8)) return MEDIASUBTYPE_ARGB32_;
+    if (g == mf_subtype(25)) return MEDIASUBTYPE_ARGB1555_;
+    if (g == mf_subtype(26)) return MEDIASUBTYPE_ARGB4444_;
+    if (g == mf_subtype(D3DFMT_A2R10G10B10)) return MEDIASUBTYPE_A2R10G10B10_;
+    if (g == mf_subtype(D3DFMT_A2B10G10R10)) return MEDIASUBTYPE_A2B10G10R10_;
     static const struct { DWORD code; DWORD ds_d1; } rgb_map[] = {
+        { 118, 0xe436eb78 }, { fcc('4','P','x','x'), 0xe436eb79 },
         { D3DFMT_P8, 0xe436eb7a }, { D3DFMT_R5G6B5, 0xe436eb7b }, { D3DFMT_X1R5G5B5, 0xe436eb7c },
         { D3DFMT_R8G8B8, 0xe436eb7d }, { D3DFMT_X8R8G8B8, 0xe436eb7e },
     };
@@ -1099,7 +1122,7 @@ static void fill_vih_common(RECT_ *src, RECT_ *dst, DWORD *bitrate, DWORD *err_r
     }
     bmi->biPlanes = 1;
     bmi->biBitCount = vf ? vf->bpp : 0;
-    if (vf && !vf->yuv) {
+    if (vf && !vf->yuv && vf->code != 26 && vf->code != D3DFMT_A2R10G10B10 && vf->code != D3DFMT_A2B10G10R10) {
         bmi->biCompression = (vf->code == D3DFMT_R5G6B5) ? 3u /* BI_BITFIELDS */ : 0u /* BI_RGB */;
     } else {
         bmi->biCompression = sub.d1;
@@ -2032,19 +2055,28 @@ public:
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
         static const GUID *subs[] = { &MFVideoFormat_RGB32, &MFVideoFormat_ARGB32 };
         if (idx >= 2) return MF_E_NO_MORE_TYPES;
+        tt::ScopedLock l(lock_);
+        if (!inputs_[0].type) return MF_E_TRANSFORM_TYPE_NOT_SET;
         IMFMediaType_ *t = nullptr;
         HRESULT hr = tt_MFCreateVideoMediaTypeFromSubtype(subs[idx], &t);
         if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
-        if (inputs_[0].type) {
-            ULONGLONG fs = 0, fps = 0, par = 0;
-            if (inputs_[0].type->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) t->SetUINT64(MF_MT_FRAME_SIZE, fs);
-            if (inputs_[0].type->GetUINT64(MF_MT_FRAME_RATE, &fps) >= 0) t->SetUINT64(MF_MT_FRAME_RATE, fps);
-            if (inputs_[0].type->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0) t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par);
-            MFVideoArea_ ga{};
-            if (inputs_[0].type->GetBlob(MF_MT_GEOMETRIC_APERTURE, (BYTE *)&ga, sizeof ga, nullptr) >= 0 && ga.cx > 0 && ga.cy > 0)
-                t->SetBlob(MF_MT_GEOMETRIC_APERTURE, (const BYTE *)&ga, sizeof ga);
+        ULONGLONG fs = 0, fps = 0, par = ((ULONGLONG)1 << 32) | 1;
+        MFVideoArea_ ga{};
+        bool has_ga = inputs_[0].type->GetBlob(MF_MT_GEOMETRIC_APERTURE, (BYTE *)&ga, sizeof ga, nullptr) >= 0 && ga.cx > 0 && ga.cy > 0;
+        if (has_ga) {
+            fs = ((ULONGLONG)(UINT)ga.cx << 32) | (UINT)ga.cy;
+            t->SetUINT64(MF_MT_FRAME_SIZE, fs);
+            t->SetBlob(MF_MT_GEOMETRIC_APERTURE, (const BYTE *)&ga, sizeof ga);
+            t->SetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (const BYTE *)&ga, sizeof ga);
+        } else if (inputs_[0].type->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) {
+            t->SetUINT64(MF_MT_FRAME_SIZE, fs);
         }
+        if (inputs_[0].type->GetUINT64(MF_MT_FRAME_RATE, &fps) >= 0) t->SetUINT64(MF_MT_FRAME_RATE, fps);
+        inputs_[0].type->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par);
+        t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par);
+        t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        t->SetUINT32(MF_MT_INTERLACE_MODE, INTERLACE_PROGRESSIVE);
+        t->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
         *type = t;
         return S_OK;
     }
@@ -2315,17 +2347,22 @@ ULONG WINAPI MixerGetService::AddRef() { return m_->AddRef(); }
 ULONG WINAPI MixerGetService::Release() { return m_->Release(); }
 HRESULT WINAPI MixerGetService::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (guid_eq(service, MR_VIDEO_MIXER_SERVICE_)) {
-        if (guid_eq(iid, IID_IMFVideoMixerControl_) || guid_eq(iid, IID_IMFVideoMixerControl2_) ||
-            guid_eq(iid, IID_IMFVideoPositionMapper_) || guid_eq(iid, IID_IMFVideoMixerBitmap_) ||
-            guid_eq(iid, IID_IMFVideoProcessor_))
-            return m_->QueryInterface(iid, out);
+    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID svc_g, iid_g;
+    memcpy(&svc_g, psvc, sizeof svc_g);
+    memcpy(&iid_g, piid, sizeof iid_g);
+    if (guid_eq(svc_g, MR_VIDEO_MIXER_SERVICE_)) {
+        if (guid_eq(iid_g, IID_IMFVideoMixerControl_) || guid_eq(iid_g, IID_IMFVideoMixerControl2_) ||
+            guid_eq(iid_g, IID_IMFVideoPositionMapper_) || guid_eq(iid_g, IID_IMFVideoMixerBitmap_) ||
+            guid_eq(iid_g, IID_IMFVideoProcessor_))
+            return m_->QueryInterface(iid_g, out);
         return E_NOINTERFACE;
     }
-    if (guid_eq(service, MR_VIDEO_ACCELERATION_SERVICE_)) {
-        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) return m_->QueryInterface(iid, out);
+    if (guid_eq(svc_g, MR_VIDEO_ACCELERATION_SERVICE_)) {
+        if (guid_eq(iid_g, IID_IDirectXVideoMemoryConfiguration_evr)) return m_->QueryInterface(iid_g, out);
         return E_NOINTERFACE;
     }
     return MF_E_UNSUPPORTED_SERVICE;
@@ -2768,36 +2805,35 @@ public:
         if (msg == 1 /* MFVP_MESSAGE_INVALIDATEMEDIATYPE */) {
             EvrComBox<IMFTransform_> *mb = nullptr;
             { tt::ScopedLock l(lock_); mb = mixer_; if (mb) mb->pin(); }
-            if (mb) {
-                IMFTransform_ *m = mb->p;
-                IMFMediaType_ *t = nullptr;
-                if (m->GetOutputAvailableType(0, 0, &t) >= 0 && t) {
-                    if (m->SetOutputType(0, t, 0) >= 0) {
-                        IMFFormatMediaType_ *vt = nullptr;
-                        if (t->QueryInterface(IID_IMFVideoMediaType, (void **)&vt) >= 0 && vt) {
-                            ULONGLONG fs = 0, par = 0;
-                            t->GetUINT64(MF_MT_FRAME_SIZE, &fs);
-                            t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par);
-                            EvrComBox<IMFFormatMediaType_> *next = new (std::nothrow) EvrComBox<IMFFormatMediaType_>(vt);
-                            if (!next) {
-                                vt->Release();
-                            } else {
-                                EvrComBox<IMFFormatMediaType_> *old = nullptr;
-                                {
-                                    tt::ScopedLock l(lock_);
-                                    old = media_type_;
-                                    media_type_ = next;
-                                    if (fs) { w_ = (UINT)(fs >> 32); h_ = (UINT)fs; }
-                                    if ((par >> 32) && (UINT)par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
-                                }
-                                if (old) old->unpin();
+            if (!mb) return MF_E_INVALIDREQUEST;
+            IMFTransform_ *m = mb->p;
+            IMFMediaType_ *t = nullptr;
+            if (m->GetOutputAvailableType(0, 0, &t) >= 0 && t) {
+                if (m->SetOutputType(0, t, 0) >= 0) {
+                    IMFFormatMediaType_ *vt = nullptr;
+                    if (t->QueryInterface(IID_IMFVideoMediaType, (void **)&vt) >= 0 && vt) {
+                        ULONGLONG fs = 0, par = 0;
+                        t->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+                        t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par);
+                        EvrComBox<IMFFormatMediaType_> *next = new (std::nothrow) EvrComBox<IMFFormatMediaType_>(vt);
+                        if (!next) {
+                            vt->Release();
+                        } else {
+                            EvrComBox<IMFFormatMediaType_> *old = nullptr;
+                            {
+                                tt::ScopedLock l(lock_);
+                                old = media_type_;
+                                media_type_ = next;
+                                if (fs) { w_ = (UINT)(fs >> 32); h_ = (UINT)fs; }
+                                if ((par >> 32) && (UINT)par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
                             }
+                            if (old) old->unpin();
                         }
                     }
-                    t->Release();
                 }
-                mb->unpin();
+                t->Release();
             }
+            mb->unpin();
         }
         if (msg == 2 /* MFVP_MESSAGE_PROCESSINPUTNOTIFY */) {
             EvrComBox<IMFTransform_> *mb = nullptr;
@@ -2924,11 +2960,34 @@ HRESULT WINAPI PresenterDisplay::GetIdealVideoSize(SIZE *min, SIZE *max)
 HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
+    if (dst) {
+        tt::ScopedLock l(p_->lock_);
+        if (!p_->hwnd_) return E_POINTER;
+    }
     if (src && (!valid_norm_rect(src) || src->left >= src->right || src->top >= src->bottom)) return E_INVALIDARG;
     if (dst && (dst->left > dst->right || dst->top > dst->bottom)) return E_INVALIDARG;
-    tt::ScopedLock l(p_->lock_);
-    if (src) p_->src_ = *src;
-    if (dst) p_->dst_ = *dst;
+    EvrComBox<IMFTransform_> *mb = nullptr;
+    MFVideoNormalizedRect_ rc{};
+    {
+        tt::ScopedLock l(p_->lock_);
+        if (dst && !p_->hwnd_) return E_POINTER;
+        if (src) {
+            p_->src_ = *src;
+            rc = *src;
+            mb = p_->mixer_;
+            if (mb) mb->pin();
+        }
+        if (dst) p_->dst_ = *dst;
+    }
+    if (mb) {
+        IMFAttributes_ *ma = nullptr;
+        if (mb->p->GetAttributes(&ma) >= 0 && ma) {
+            static constexpr GUID VIDEO_ZOOM_RECT_ = { 0x7aaa1638, 0x1b7f, 0x4c93, { 0xbd, 0x89, 0x5b, 0x9c, 0x9f, 0xb6, 0xfc, 0xf0 } };
+            ma->SetBlob(VIDEO_ZOOM_RECT_, (const BYTE *)&rc, sizeof rc);
+            ma->Release();
+        }
+        mb->unpin();
+    }
     return S_OK;
 }
 HRESULT WINAPI PresenterDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst)
@@ -3032,6 +3091,14 @@ HRESULT WINAPI PresenterLookupClient::InitServicePointers(IMFTopologyServiceLook
     if (lookup->LookupService(4 /* ALL */, 0, MR_VIDEO_RENDER_SERVICE, IID_IMFPresentationClock, (void **)&clock, &n) < 0 || !n) clock = nullptr;
     EvrComBox<IMFTransform_> *next_m = nullptr;
     if (mixer) {
+        IMFAttributes_ *ma = nullptr;
+        if (mixer->GetAttributes(&ma) >= 0 && ma) {
+            static constexpr GUID VIDEO_ZOOM_RECT_ = { 0x7aaa1638, 0x1b7f, 0x4c93, { 0xbd, 0x89, 0x5b, 0x9c, 0x9f, 0xb6, 0xfc, 0xf0 } };
+            MFVideoNormalizedRect_ rc;
+            { tt::ScopedLock l(p_->lock_); rc = p_->src_; }
+            ma->SetBlob(VIDEO_ZOOM_RECT_, (const BYTE *)&rc, sizeof rc);
+            ma->Release();
+        }
         next_m = new (std::nothrow) EvrComBox<IMFTransform_>(mixer);
         if (!next_m) { mixer->Release(); if (clock) clock->Release(); return E_OUTOFMEMORY; }
     }
@@ -3071,20 +3138,25 @@ ULONG WINAPI PresenterGetService::AddRef() { return p_->AddRef(); }
 ULONG WINAPI PresenterGetService::Release() { return p_->Release(); }
 HRESULT WINAPI PresenterGetService::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (guid_eq(service, MR_VIDEO_RENDER_SERVICE)) {
-        if (guid_eq(iid, IID_IMFVideoDisplayControl) || guid_eq(iid, IID_IMFVideoPresenter_) || guid_eq(iid, IID_IMFClockStateSink) ||
-            guid_eq(iid, IID_IMFVideoPositionMapper_) || guid_eq(iid, IID_IMFTopologyServiceLookupClient_) ||
-            guid_eq(iid, IID_IQualProp_evr) || guid_eq(iid, IID_IMFRateSupport) || guid_eq(iid, IID_IMFGetService) ||
-            guid_eq(iid, IID_IMFVideoDeviceID_) || guid_eq(iid, IID_IMFQualityAdvise_evr) ||
-            guid_eq(iid, IID_IMFQualityAdviseLimits_evr) || guid_eq(iid, IID_IDirect3DDeviceManager9_evr))
-            return p_->QueryInterface(iid, out);
+    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID svc_g, iid_g;
+    memcpy(&svc_g, psvc, sizeof svc_g);
+    memcpy(&iid_g, piid, sizeof iid_g);
+    if (guid_eq(svc_g, MR_VIDEO_RENDER_SERVICE)) {
+        if (guid_eq(iid_g, IID_IMFVideoDisplayControl) || guid_eq(iid_g, IID_IMFVideoPresenter_) || guid_eq(iid_g, IID_IMFClockStateSink) ||
+            guid_eq(iid_g, IID_IMFVideoPositionMapper_) || guid_eq(iid_g, IID_IMFTopologyServiceLookupClient_) ||
+            guid_eq(iid_g, IID_IQualProp_evr) || guid_eq(iid_g, IID_IMFRateSupport) || guid_eq(iid_g, IID_IMFGetService) ||
+            guid_eq(iid_g, IID_IMFVideoDeviceID_) || guid_eq(iid_g, IID_IMFQualityAdvise_evr) ||
+            guid_eq(iid_g, IID_IMFQualityAdviseLimits_evr) || guid_eq(iid_g, IID_IDirect3DDeviceManager9_evr))
+            return p_->QueryInterface(iid_g, out);
         return E_NOINTERFACE;
     }
-    if (guid_eq(service, MR_VIDEO_ACCELERATION_SERVICE_)) {
-        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr) || guid_eq(iid, IID_IDirect3DDeviceManager9_evr))
-            return p_->QueryInterface(iid, out);
+    if (guid_eq(svc_g, MR_VIDEO_ACCELERATION_SERVICE_)) {
+        if (guid_eq(iid_g, IID_IDirectXVideoMemoryConfiguration_evr) || guid_eq(iid_g, IID_IDirect3DDeviceManager9_evr))
+            return p_->QueryInterface(iid_g, out);
         return E_NOINTERFACE;
     }
     return MF_E_UNSUPPORTED_SERVICE;
@@ -3237,13 +3309,18 @@ static WINAPI HRESULT tt_MFCreateVideoPresenter(tt::IUnknown *owner, const GUID 
     return tt::finish_agg(new (std::nothrow) EvrVideoPresenter, owner, *riid, out);
 }
 
+extern long tt_com_apartment(void); /* src/misc.cpp */
 static WINAPI HRESULT tt_MFCreateVideoMixerAndPresenter(tt::IUnknown *mixer_owner, tt::IUnknown *presenter_owner,
                                                         const GUID *riid_mixer, void **out_mixer,
                                                         const GUID *riid_presenter, void **out_presenter)
 {
-    if (out_mixer) *out_mixer = nullptr;
-    if (out_presenter) *out_presenter = nullptr;
     if (!riid_mixer || !out_mixer || !riid_presenter || !out_presenter) return E_POINTER;
+    if (!tt_mf_started() && tt_com_apartment() < 0) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
+    if (!tt_mem_writable(out_mixer, sizeof(*out_mixer)) || !tt_mem_writable(out_presenter, sizeof(*out_presenter)) ||
+        !tt_mem_readable(riid_mixer, sizeof(*riid_mixer)) || !tt_mem_readable(riid_presenter, sizeof(*riid_presenter)))
+        return E_POINTER;
+    *out_mixer = nullptr;
+    *out_presenter = nullptr;
     void *m = nullptr, *p = nullptr;
     HRESULT hr = tt_MFCreateVideoMixer(mixer_owner, &IID_IDirect3DDevice9_evr, riid_mixer, &m);
     if (hr < 0) return hr;

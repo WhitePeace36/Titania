@@ -1127,13 +1127,18 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
 }
 HRESULT WINAPI Services::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID svc_g, iid_g;
+    memcpy(&svc_g, psvc, sizeof svc_g);
+    memcpy(&iid_g, piid, sizeof iid_g);
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
     }
-    return sink->r_->service(service, iid, out);
+    return sink->r_->service(svc_g, iid_g, out);
 }
 
 /* the activation object every sink comes with */

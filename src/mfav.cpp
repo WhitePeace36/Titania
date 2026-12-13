@@ -414,10 +414,45 @@ IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb)
 /* ---- uncompressed output ---- */
 void TtAvOut::reset()
 {
-    if (sws) { av.sws_freeContext(sws); sws = nullptr; }
-    if (swr) av.swr_free(&swr);
+    if (sws) { if (av.sws_freeContext) av.sws_freeContext(sws); sws = nullptr; }
+    if (swr) { if (av.swr_free) av.swr_free(&swr); else swr = nullptr; }
     sws_fmt = -1;
     next_ts = -1;
+}
+
+static void pix_stride_and_size(AVPixelFormat pix, UINT w, UINT h, UINT *stride_out, UINT *size_out)
+{
+    if (tt_av_load()) {
+        int lines[4] = {};
+        av.av_image_fill_linesizes(lines, pix, (int)w);
+        int sz = av.av_image_get_buffer_size(pix, (int)w, (int)h, 1);
+        *stride_out = lines[0] > 0 ? (UINT)lines[0] : 0;
+        *size_out = sz > 0 ? (UINT)sz : 0;
+        return;
+    }
+    switch (pix) {
+    case AV_PIX_FMT_NV12:
+    case AV_PIX_FMT_YUV420P:
+        *stride_out = w;
+        *size_out = w * h + ((w + 1) / 2) * ((h + 1) / 2) * 2;
+        return;
+    case AV_PIX_FMT_YUYV422:
+    case AV_PIX_FMT_UYVY422:
+    case AV_PIX_FMT_RGB565LE:
+    case AV_PIX_FMT_RGB555LE:
+        *stride_out = w * 2;
+        *size_out = w * 2 * h;
+        return;
+    case AV_PIX_FMT_BGR24:
+    case AV_PIX_FMT_RGB24:
+        *stride_out = w * 3;
+        *size_out = w * 3 * h;
+        return;
+    default:
+        *stride_out = w * 4;
+        *size_out = w * 4 * h;
+        return;
+    }
 }
 
 HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o, IMFMediaType_ **full)
@@ -440,9 +475,9 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
         if (!w || !h) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
         if (t->GetUINT64(MF_MT_FRAME_RATE, &v) < 0 && native->GetUINT64(MF_MT_FRAME_RATE, &v) >= 0) t->SetUINT64(MF_MT_FRAME_RATE, v);
         if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &v) < 0) t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)1 << 32 | 1);
-        UINT size = (UINT)av.av_image_get_buffer_size(pix, (int)w, (int)h, 1);
-        int lines[4]; av.av_image_fill_linesizes(lines, pix, (int)w);
-        t->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT)lines[0]);
+        UINT stride = 0, size = 0;
+        pix_stride_and_size(pix, w, h, &stride, &size);
+        t->SetUINT32(MF_MT_DEFAULT_STRIDE, stride);
         t->SetUINT32(MF_MT_SAMPLE_SIZE, size);
         t->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
         t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
