@@ -375,7 +375,12 @@ static void test_not_debugged(void)
     CHECK(!CheckRemoteDebuggerPresent(GetCurrentProcess(), NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     ULONG_PTR port = 1; HANDLE obj = (HANDLE)1; ULONG flags = 0, ret = 0;
     CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 7 /* ProcessDebugPort */, &port, sizeof port, NULL) == 0 && port == 0);
+#ifdef _WIN64
     CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 30 /* ProcessDebugObjectHandle */, &obj, sizeof obj, &ret) == (NTSTATUS)0xC0000353 && obj == NULL);
+#else
+    /* Win11 10.0.26100 WoW64 leaves obj untouched (mutated=0) on STATUS_PORT_NOT_SET. */
+    CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 30 /* ProcessDebugObjectHandle */, &obj, sizeof obj, &ret) == (NTSTATUS)0xC0000353 && obj == (HANDLE)1);
+#endif
     CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 30, &obj, 1, &ret) == (NTSTATUS)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
     CHECK(pNtQueryInformationProcess(GetCurrentProcess(), 31 /* ProcessDebugFlags */, &flags, sizeof flags, NULL) == 0 && flags == 1);
     /* the API without a debug object (a thread that never debugged) */
