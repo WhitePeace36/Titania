@@ -545,59 +545,54 @@ static VARIANT vbstr(const WCHAR *s) { VARIANT v; tt_VariantInit(&v); v.vt = VT_
 /* the BSTR in vbstr() is borrowed: VariantChangeType copies its source first, so it is never freed */
 static WINAPI HRESULT tt_VarI4FromStr(const WCHAR *s, LCID l, ULONG f, LONG *o)
 {
-    (void)f;
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
     HRESULT hr = var_from<VT_I4>(v, o, VOFF, l);
     tt_SysFreeString(b);
-    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xC00000FFu) ? ERROR_INVALID_PARAMETER : 0);
+    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
 static WINAPI HRESULT tt_VarI8FromStr(const WCHAR *s, LCID l, ULONG f, LONGLONG *o)
 {
-    (void)f;
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
     HRESULT hr = var_from<VT_I8>(v, o, VOFF, l);
     tt_SysFreeString(b);
-    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xC00000FFu) ? ERROR_INVALID_PARAMETER : 0);
+    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
 static WINAPI HRESULT tt_VarUI4FromStr(const WCHAR *s, LCID l, ULONG f, ULONG *o)
 {
-    (void)f;
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
     HRESULT hr = var_from<VT_UI4>(v, o, VOFF, l);
     tt_SysFreeString(b);
-    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xC00000FFu) ? ERROR_INVALID_PARAMETER : 0);
+    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
 static WINAPI HRESULT tt_VarR8FromStr(const WCHAR *s, LCID l, ULONG f, double *o)
 {
-    (void)f;
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
     HRESULT hr = var_from<VT_R8>(v, o, VOFF, l);
     tt_SysFreeString(b);
-    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xC00000FFu) ? ERROR_INVALID_PARAMETER : 0);
+    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
 static WINAPI HRESULT tt_VarBoolFromStr(const WCHAR *s, LCID l, ULONG f, VARIANT_BOOL *o)
 {
-    (void)f;
     if (!o) return E_INVALIDARG;
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
     HRESULT hr = var_from<VT_BOOL>(v, o, VOFF, l);
     tt_SysFreeString(b);
-    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xC00000FFu) ? ERROR_INVALID_PARAMETER : 0);
+    if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
 static WINAPI HRESULT bstr_from(VARIANT v, BSTR *o, LCID lcid = 0x409) { VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, lcid, 0, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
-static WINAPI HRESULT tt_VarBstrFromI4(LONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromI8(LONGLONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I8; v.llVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromUI4(ULONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_UI4; v.ulVal = x; return bstr_from(v, o, l); }
+static WINAPI HRESULT tt_VarBstrFromI4(LONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = x; return bstr_from(v, o, l); }
+static WINAPI HRESULT tt_VarBstrFromI8(LONGLONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I8; v.llVal = x; return bstr_from(v, o, l); }
+static WINAPI HRESULT tt_VarBstrFromUI4(ULONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_UI4; v.ulVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromR8(double x, LCID l, ULONG f, BSTR *o) { (void)f; VARIANT v; tt_VariantInit(&v); v.vt = VT_R8; v.dblVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { (void)l; VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeType(&r, &v, (USHORT)f, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
 static WINAPI HRESULT tt_VarR8FromI4(LONG x, double *o) { if (!o) return E_INVALIDARG; *o = x; return S_OK; }

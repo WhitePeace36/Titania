@@ -348,7 +348,7 @@ static WINAPI HRESULT tt_VarBstrFromDec(const DECIMAL_ *x, LCID lcid, ULONG flag
 }
 static WINAPI HRESULT tt_VarBstrFromCy(CY_ c, LCID lcid, ULONG flags, BSTR *out)
 {
-    if (flags & ~0xC00000FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (flags & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (!out) return E_INVALIDARG;
     *out = to_bstr(to_text(from_cy(c.int64), lcid));
     return *out ? S_OK : E_OUTOFMEMORY;

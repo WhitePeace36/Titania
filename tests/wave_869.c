@@ -24,10 +24,11 @@ static int g_fails = 0;
 /* ---- Child entry point for Part B handle duplication & inheritance ---- */
 static int run_child(int argc, char **argv)
 {
-    if (argc < 5) return 10;
+    if (argc < 6) return 10;
     HANDLE hJob = (HANDLE)(uintptr_t)strtoull(argv[2], NULL, 16);
-    int expect_inherit = atoi(argv[3]);
-    const char *ev_name = argv[4];
+    HANDLE hDataRd = (HANDLE)(uintptr_t)strtoull(argv[3], NULL, 16);
+    int expect_inherit = atoi(argv[4]);
+    const char *ev_name = argv[5];
 
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
     memset(&info, 0, sizeof(info));
@@ -38,6 +39,14 @@ static int run_child(int argc, char **argv)
         if (!ok) {
             fprintf(stderr, "child: expected inherited job to succeed, gle=%lu\n", (unsigned long)gle);
             return 11;
+        }
+        /* rev-869 #1: verify inherited pipe fd was not corrupted/stolen by inherited Job/IOCP */
+        char tok[16] = { 0 };
+        DWORD got = 0;
+        if (!ReadFile(hDataRd, tok, 5, &got, NULL) || got != 5 || memcmp(tok, "FD_OK", 5) != 0) {
+            fprintf(stderr, "child: inherited pipe fd corrupted (got=%lu tok='%.5s' gle=%lu)\n",
+                    (unsigned long)got, tok, (unsigned long)GetLastError());
+            return 15;
         }
     } else {
         if (ok || gle != ERROR_INVALID_HANDLE) {
@@ -77,8 +86,15 @@ static void test_xproc_iocp_job(void)
         CHECK(job != NULL && iocp != NULL, "create parent job/iocp (inherit=%d)", inherit);
 
         HANDLE rd = NULL, wr = NULL;
+        HANDLE data_rd = NULL, data_wr = NULL;
         CHECK(CreatePipe(&rd, &wr, &sa_inh, 0), "CreatePipe");
+        CHECK(CreatePipe(&data_rd, &data_wr, &sa_inh, 0), "CreatePipe data");
         SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(data_wr, HANDLE_FLAG_INHERIT, 0);
+        /* Also mark iocp inheritable before spawning to verify both Job+IOCP skip fd slots */
+        SetHandleInformation(iocp, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        DWORD written = 0;
+        if (inherit) CHECK(WriteFile(data_wr, "FD_OK", 5, &written, NULL) && written == 5, "WriteFile data pipe");
 
         char ev_name[64];
         snprintf(ev_name, sizeof(ev_name), "Local\\wave869_done_%lu_%d", (unsigned long)GetCurrentProcessId(), inherit);
@@ -87,9 +103,9 @@ static void test_xproc_iocp_job(void)
 
         WCHAR ev_w[64];
         MultiByteToWideChar(CP_ACP, 0, ev_name, -1, ev_w, 64);
-        WCHAR cmd[MAX_PATH + 128];
-        swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --child %llx %d %ls",
-                 exe, (unsigned long long)(uintptr_t)job, inherit, ev_w);
+        WCHAR cmd[MAX_PATH + 160];
+        swprintf(cmd, MAX_PATH + 160, L"\"%ls\" --child %llx %llx %d %ls",
+                 exe, (unsigned long long)(uintptr_t)job, (unsigned long long)(uintptr_t)data_rd, inherit, ev_w);
 
         STARTUPINFOW si;
         PROCESS_INFORMATION pi;
@@ -106,6 +122,7 @@ static void test_xproc_iocp_job(void)
         DWORD cp_gle = GetLastError();
         CHECK(cp && cp_gle == 0, "CreateProcessW inherit=%d cp=%d gle=0x%lx", inherit, cp, (unsigned long)cp_gle);
         CloseHandle(wr);
+        CloseHandle(data_rd);
 
         if (cp) {
             if (inherit) {
@@ -139,7 +156,7 @@ static void test_xproc_iocp_job(void)
                         CloseHandle(dup_iocp);
                     }
 
-                    /* Duplicate FROM child: Job */
+                    /* Duplicate FROM child: Job (rev-869 #2: must not collide with local job id) */
                     HANDLE dup_job = NULL;
                     ok = DuplicateHandle(pi.hProcess, (HANDLE)(uintptr_t)cj_val, cur, &dup_job, 0, FALSE, DUPLICATE_SAME_ACCESS);
                     CHECK(ok && dup_job != NULL, "DuplicateHandle from_child job");
@@ -148,6 +165,8 @@ static void test_xproc_iocp_job(void)
                         DWORD rlen = 0;
                         CHECK(QueryInformationJobObject(dup_job, JobObjectBasicAccountingInformation, &ji, sizeof(ji), &rlen),
                               "QueryInformationJobObject on dup job");
+                        BOOL in_job = TRUE;
+                        CHECK(IsProcessInJob(cur, dup_job, &in_job) && !in_job, "IsProcessInJob on imported dup_job");
                         CloseHandle(dup_job);
                     }
 
@@ -170,6 +189,7 @@ static void test_xproc_iocp_job(void)
         }
 
         CloseHandle(rd);
+        CloseHandle(data_wr);
         CloseHandle(ev);
         CloseHandle(iocp);
         CloseHandle(job);
@@ -273,6 +293,21 @@ static void test_oleaut32(void)
     SetLastError(SENTINEL);
     HRESULT hr = pBstrI4 ? pBstrI4(1, 0x409, 0xFFFF0000u, &bstr) : E_FAIL;
     CHECK(hr == E_INVALIDARG && GetLastError() == ERROR_INVALID_PARAMETER, "VarBstrFromI4 bad flags hr=0x%lx", (unsigned long)hr);
+    /* rev-869 #4: LOCALE_USE_NLS (0x10000000) & VAR_CALENDAR_GREGORIAN (0x100) must be accepted */
+    bstr = NULL;
+    hr = pBstrI4 ? pBstrI4(42, 0x409, 0x10000000u | 0x100u, &bstr) : E_FAIL;
+    CHECK(hr == S_OK && bstr && wcscmp(bstr, L"42") == 0, "VarBstrFromI4 LOCALE_USE_NLS hr=0x%lx", (unsigned long)hr);
+    typedef void (WINAPI *fn_SysFreeString)(WCHAR *);
+    fn_SysFreeString pSysFree = (fn_SysFreeString)GetProcAddress(hm, "SysFreeString");
+    if (bstr && pSysFree) pSysFree(bstr);
+    /* rev-869 #5: OleCreatePictureIndirect supports IID_IMarshal (Wave 864 FTM parity) */
+    typedef HRESULT (WINAPI *fn_OleCreatePictureIndirect)(void *, const GUID *, BOOL, void **);
+    fn_OleCreatePictureIndirect pPicInd = (fn_OleCreatePictureIndirect)GetProcAddress(hm, "OleCreatePictureIndirect");
+    static const GUID kIID_IMarshal = { 0x00000003, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    IUnknown *pic_m = NULL;
+    hr = pPicInd ? pPicInd(NULL, &kIID_IMarshal, TRUE, (void **)&pic_m) : E_FAIL;
+    CHECK(hr == S_OK && pic_m != NULL, "OleCreatePictureIndirect(IID_IMarshal) hr=0x%lx", (unsigned long)hr);
+    if (pic_m) pic_m->lpVtbl->Release(pic_m);
     CHECK(pSaDD && pSaDD(NULL) == S_OK, "SafeArrayDestroyData(NULL)");
     CHECK(pRevoke && pRevoke(1, NULL) == CO_E_NOTINITIALIZED, "RevokeActiveObject without CoInit");
 }
@@ -352,6 +387,15 @@ static void test_spoolss(void)
     CHECK(pSHas && pSHas() == FALSE && GetLastError() == ERROR_NOT_SUPPORTED, "SpoolerHasInitialized");
     SetLastError(SENTINEL);
     CHECK(pUpg && pUpg() == TRUE && GetLastError() == ERROR_NOT_SUPPORTED, "SplIsUpgrade");
+
+    /* rev-869 #3: unmapped server pointer in GetPrinterDriverDirectoryW must not crash */
+    typedef BOOL (WINAPI *fn_GetPrinterDriverDirectoryW)(LPWSTR, LPWSTR, DWORD, BYTE *, DWORD, DWORD *);
+    fn_GetPrinterDriverDirectoryW pDrvDir = (fn_GetPrinterDriverDirectoryW)GetProcAddress(hm, "GetPrinterDriverDirectoryW");
+    DWORD needed = 0;
+    SetLastError(SENTINEL);
+    CHECK(pDrvDir && pDrvDir((LPWSTR)(uintptr_t)0xDEAD, NULL, 1, NULL, 0, &needed) == FALSE &&
+          GetLastError() == 1801 /* ERROR_INVALID_PRINTER_NAME */,
+          "GetPrinterDriverDirectoryW(unmapped server) safe");
 }
 
 /* ---- Part A.4: rpcrt4.dll ---- */
@@ -396,6 +440,33 @@ static void test_rpcrt4(void)
     SetLastError(SENTINEL);
     CHECK(pUsePs && pUsePs("", 1, NULL) == 1703 /* RPC_S_PROTSEQ_NOT_SUPPORTED */ && GetLastError() == 0,
           "RpcServerUseProtseqA('')");
+    /* rev-869 #6: unmapped SecurityDescriptor in RpcServerUseProtseqA & RpcServerRegisterIf3 must not crash */
+    SetLastError(SENTINEL);
+    CHECK(pUsePs && pUsePs("bogus", 1, (void *)(uintptr_t)0xDEAD) == 1703 &&
+          GetLastError() == 1305 /* ERROR_UNKNOWN_REVISION */,
+          "RpcServerUseProtseqA(unmapped sd) safe");
+    typedef LONG (WINAPI *fn_RpcServerRegisterIf3)(void *, void *, void *, unsigned, unsigned, unsigned, void *, void *);
+    fn_RpcServerRegisterIf3 pRegIf3 = (fn_RpcServerRegisterIf3)GetProcAddress(hm, "RpcServerRegisterIf3");
+    SetLastError(SENTINEL);
+    CHECK(pRegIf3 && pRegIf3(NULL, NULL, NULL, 0, 0, 0, NULL, (void *)(uintptr_t)0xDEAD) == 87 &&
+          GetLastError() == 1338 /* ERROR_INVALID_SECURITY_DESCR */,
+          "RpcServerRegisterIf3(unmapped sd) safe");
+    /* rev-869 #8: truncated BindingVector at page boundary must not crash RpcEpRegisterA / RpcEpUnregister */
+    typedef LONG (WINAPI *fn_RpcEpUnregister)(void *, void *, void *);
+    fn_RpcEpUnregister pEpUnreg = (fn_RpcEpUnregister)GetProcAddress(hm, "RpcEpUnregister");
+    BYTE *guard_mem = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (guard_mem) {
+        DWORD oldp = 0;
+        VirtualProtect(guard_mem + 4096, 4096, PAGE_NOACCESS, &oldp);
+        ULONG *bad_vec = (ULONG *)(guard_mem + 4096 - sizeof(void *));
+        *bad_vec = 2; /* Count=2 readable, BindingH[0..1] in PAGE_NOACCESS */
+        struct { ULONG Length; BYTE pad[sizeof(void *) == 8 ? 92 : 64]; } fake_if;
+        memset(&fake_if, 0, sizeof(fake_if));
+        fake_if.Length = (ULONG)sizeof(fake_if);
+        CHECK(pEpReg && pEpReg(&fake_if, bad_vec, NULL, NULL) == 87, "RpcEpRegisterA(truncated BindingVector)");
+        CHECK(pEpUnreg && pEpUnreg(&fake_if, bad_vec, NULL) == 87, "RpcEpUnregister(truncated BindingVector)");
+        VirtualFree(guard_mem, 0, MEM_RELEASE);
+    }
     void *bh = NULL;
     CHECK(pFromSb && pFromSb("bogus:[1]", &bh) == 1704 /* RPC_S_INVALID_RPC_PROTSEQ */, "RpcBindingFromStringBindingA(bogus)");
     CHECK(pEpReg && pEpReg(NULL, NULL, NULL, NULL) == 1718 /* RPC_S_NO_BINDINGS */, "RpcEpRegisterA(NULL)");

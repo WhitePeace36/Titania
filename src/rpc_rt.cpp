@@ -1075,12 +1075,20 @@ static WINAPI LONG tt_RpcEpResolveBinding(void *h, const RPC_INTERFACE_ *itf)
 
 /* ------------------------------------------------------------------ exports: the server */
 
+static bool sd_is_valid_safe(void *sd)
+{
+    if (!sd || !tt_mem_readable(sd, 20)) return false;
+    uint16_t ctrl = 0;
+    memcpy(&ctrl, (const uint8_t *)sd + 2, 2);
+    if (!(ctrl & 0x8000u) && sizeof(void *) == 8 && !tt_mem_readable(sd, 40)) return false;
+    static void *ivs;
+    auto p = (BOOL (WINAPI *)(void *))tt_cached_builtin(&ivs, "advapi32", "IsValidSecurityDescriptor");
+    return p && p(sd);
+}
 static void check_sd_gle(void *sd)
 {
     if (!sd) { tt_set_last_error(0); return; }
-    static void *ivs;
-    auto p = (BOOL (WINAPI *)(void *))tt_cached_builtin(&ivs, "advapi32", "IsValidSecurityDescriptor");
-    if (p && !p(sd)) tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */);
+    if (!sd_is_valid_safe(sd)) tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */);
 }
 static WINAPI LONG tt_RpcServerUseProtseqEpA(const char *ps, unsigned max, const char *ep, void *sd)
 {
@@ -1183,11 +1191,7 @@ static WINAPI LONG tt_RpcServerRegisterIfEx(const RPC_INTERFACE_ *s, const GUID 
 static WINAPI LONG tt_RpcServerRegisterIf2(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb) { return register_if(s, mgr, epv, flags, cb); }
 static WINAPI LONG tt_RpcServerRegisterIf3(const RPC_INTERFACE_ *s, const GUID *mgr, void *epv, unsigned flags, unsigned, unsigned, void *cb, void *sd)
 {
-    if (sd) {
-        static void *ivs;
-        auto p = (BOOL (WINAPI *)(void *))tt_cached_builtin(&ivs, "advapi32", "IsValidSecurityDescriptor");
-        if (!p || !p(sd)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return RPC_S_INVALID_ARG; }
-    }
+    if (sd && !sd_is_valid_safe(sd)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return RPC_S_INVALID_ARG; }
     return register_if(s, mgr, epv, flags, cb);
 }
 static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GUID *mgr, unsigned wait)
@@ -1289,7 +1293,8 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
     if (!v) return RPC_S_NO_BINDINGS;
     if (!tt_mem_readable(v, sizeof(ULONG))) return RPC_S_INVALID_ARG;
     if (!v->Count) return 0;
-    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec) || v->Count > 65536u) {
+    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec) ||
+        v->Count > 65536u || !tt_mem_readable(v->BindingH, (size_t)v->Count * sizeof(void *))) {
         tt_set_last_error(0);
         return RPC_S_INVALID_ARG;
     }
@@ -1334,7 +1339,8 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
     if (!v) return RPC_S_NO_BINDINGS;
     if (!tt_mem_readable(v, sizeof(ULONG))) return RPC_S_INVALID_ARG;
     if (!v->Count) { tt_set_last_error(0); return 0; }
-    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec) || v->Count > 65536u)
+    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec) ||
+        v->Count > 65536u || !tt_mem_readable(v->BindingH, (size_t)v->Count * sizeof(void *)))
         return RPC_S_INVALID_ARG;
     std::string dir = rpc_dir();
     bool any = false;

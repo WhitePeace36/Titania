@@ -1569,16 +1569,11 @@ static WINAPI HRESULT tt_SHGetKnownFolderIDList(const GUID *rfid, DWORD dwFlags,
     /* Check folder GUID before hToken: unknown GUID returns ERROR_FILE_NOT_FOUND even with bad token */
     HRESULT hr = fn(rfid, dwFlags, nullptr, &path);
     if (hr == (HRESULT)0x80070002u) return hr;
-    if (path) { sh_free_mem(path); path = nullptr; }
     if (hToken) {
+        if (path) { sh_free_mem(path); path = nullptr; }
         hr = fn(rfid, dwFlags, hToken, &path);
-        if (hr < 0 || !path) return hr < 0 ? hr : E_FAIL;
-    } else if (hr < 0) {
-        return hr;
-    } else {
-        hr = fn(rfid, dwFlags, nullptr, &path);
-        if (hr < 0 || !path) return hr < 0 ? hr : E_FAIL;
     }
+    if (hr < 0 || !path) { if (path) sh_free_mem(path); return hr < 0 ? hr : E_FAIL; }
     *ppidl = tt_shell::pidl_dup(tt_shell::pidl_for_path(path, 1));
     sh_free_mem(path);
     return *ppidl ? S_OK : E_OUTOFMEMORY;

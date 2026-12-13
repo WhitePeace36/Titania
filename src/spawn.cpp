@@ -584,11 +584,13 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
     }
     case TT_OBJ_IOCP: {
         extern tt_object *tt_iocp_import(void);
+        if (fd >= 0) { close(fd); fd = -1; }
         o = tt_iocp_import();
         break;
     }
     case TT_OBJ_CUSTOM:
         if (e->flags == (uint32_t)'J') {
+            if (fd >= 0) { close(fd); fd = -1; }
             o = job_import_state(e->a, e->b);
         } else if (e->flags == (uint32_t)'K') {
             extern tt_object *tt_token_import_fd(int fd, uint32_t size);
@@ -705,7 +707,10 @@ void tt_spawn_child_init(void)
         if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
     }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
-        int ifd = e->type == TT_OBJ_KEY || ((e->type == TT_OBJ_PROCESS || e->type == TT_OBJ_THREAD) && !(e->flags & 16u)) ? -1 : 4 + (int)e->fd_slot;
+        int ifd = e->type == TT_OBJ_KEY || e->type == TT_OBJ_IOCP ||
+                  (e->type == TT_OBJ_CUSTOM && e->flags == (uint32_t)'J') ||
+                  ((e->type == TT_OBJ_PROCESS || e->type == TT_OBJ_THREAD) && !(e->flags & 16u))
+                  ? -1 : 4 + (int)e->fd_slot;
         if (ifd >= 3 && ifd < crt_count && (crt[sizeof(int) + ifd] & 0x01)) {
             int nfd = fcntl(ifd, F_DUPFD_CLOEXEC, crt_count > 256 ? crt_count : 256);
             if (nfd >= 0) { close(ifd); ifd = nfd; }
@@ -2486,7 +2491,7 @@ static void job_export_state(const void *data, uint64_t *a, uint64_t *b)
     const job *j = (const job *)data;
     tt::ScopedLock l(job_lock);
     *a = ((uint64_t)j->limit_flags << 32) | (uint64_t)j->active_process_limit;
-    *b = ((uint64_t)j->ui << 32) | (uint64_t)j->id;
+    *b = (uint64_t)j->ui << 32;
 }
 static tt_object *job_import_state(uint64_t a, uint64_t b)
 {
@@ -2499,7 +2504,7 @@ static tt_object *job_import_state(uint64_t a, uint64_t b)
     j->ui = (DWORD)(b >> 32);
     {
         tt::ScopedLock l(job_lock);
-        j->id = (uint32_t)b ? (uint32_t)b : ++job_serial;
+        j->id = ++job_serial;
         all_jobs.push_back(j);
     }
     o->u.custom.data = j;

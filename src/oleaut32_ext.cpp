@@ -2536,13 +2536,20 @@ static WINAPI HRESULT tt_OleCreateFontIndirect(FONTDESC_ *lpFontDesc, const GUID
     return hr;
 }
 
+static bool ole_picture_supports_iid(const GUID &iid)
+{
+    static constexpr GUID IID_IMarshal_pic  = { 0x00000003, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    static constexpr GUID IID_IMarshal2_pic = { 0x000001CF, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    return iid == IID_IUnknown || iid == IID_IPicture_ || iid == IID_IPictureDisp_ ||
+           iid == IID_IDispatch_ext || iid == IID_IPersistStream_ ||
+           iid == IID_IMarshal_pic || iid == IID_IMarshal2_pic;
+}
+
 static WINAPI HRESULT tt_OleCreatePictureIndirect(PICTDESC_ *lpPictDesc, const GUID *riid, BOOL fOwn, void **lplpvObj)
 {
-    if (!riid || !lplpvObj) return E_POINTER;
+    if (!riid || !lplpvObj || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
     *lplpvObj = nullptr;
-    if (*riid != IID_IUnknown && *riid != IID_IPicture_ && *riid != IID_IPictureDisp_ &&
-        *riid != IID_IDispatch_ext && *riid != IID_IPersistStream_ && *riid != IID_IPersist_)
-        return E_NOINTERFACE;
+    if (!ole_picture_supports_iid(*riid)) return E_NOINTERFACE;
     PICTDESC_ safe_desc = {};
     safe_desc.cbSizeofstruct = sizeof(safe_desc);
     safe_desc.picType = PICTYPE_NONE;

@@ -1138,7 +1138,9 @@ static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD leve
     }
     if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) {
-        tt_set_last_error((server && server[0] && (server[0] != u'\\' || server[1] != u'\\')) ? 123u /* ERROR_INVALID_NAME */ : ERR_INVALID_PRN_NAME_);
+        bool bad_name = server && tt_mem_readable(server, 2 * sizeof(WCHAR)) &&
+                        server[0] && (server[0] != u'\\' || server[1] != u'\\');
+        tt_set_last_error(bad_name ? 123u /* ERROR_INVALID_NAME */ : ERR_INVALID_PRN_NAME_);
         return FALSE;
     }
     const char16_t *valid_env = tt_ws_validate_env(env, false);
