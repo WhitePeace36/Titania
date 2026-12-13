@@ -1438,7 +1438,6 @@ TT_GUID(CLSID_PSFactoryBuffer_, 0x00000320, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x
 TT_GUID(IID_IPSFactoryBuffer_m, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IRpcStubBuffer_m,   0xD5F56AFC, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IRpcProxyBuffer_m,  0xD5F56A34, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
-TT_GUID(IID_IRpcChannelBuffer_m,0xD5F56B60, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IPersist_m,         0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ITypeLib_m,         0x00020402, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ISequentialStream_m, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
@@ -1605,11 +1604,9 @@ public:
             GUID clsid = {};
             HRESULT mhr = static_cast<IPersist_m *>(srv.get())->GetClassID(&clsid);
             srv.reset();
-            IRpcChannelBuffer_ *ch = nullptr;
-            HRESULT hr = pchan->QueryInterface(IID_IRpcChannelBuffer_m, (void **)&ch);
-            if (hr < 0 || !ch) return hr < 0 ? hr : E_NOINTERFACE;
+            auto *ch = static_cast<IRpcChannelBuffer_ *>(pchan);
             msg->BufferLength = sizeof(GUID) + sizeof(HRESULT);
-            hr = ch->GetBuffer(msg, iid_);
+            HRESULT hr = ch->GetBuffer(msg, iid_);
             if (hr >= 0) {
                 if (msg->Buffer && msg->BufferLength >= sizeof(GUID) + sizeof(HRESULT)) {
                     memcpy(msg->Buffer, &clsid, sizeof(GUID));
@@ -1618,7 +1615,6 @@ public:
                     hr = E_OUTOFMEMORY;
                 }
             }
-            ch->Release();
             return hr;
         }
         if (iid_ == IID_ITypeLib_m && (msg->ProcNum & ~0x8000u) == 3) {
@@ -1626,11 +1622,9 @@ public:
             if (!srv) return (HRESULT)0x8000FFFF;
             DWORD count = (DWORD)static_cast<ITypeLib_m *>(srv.get())->GetTypeInfoCount();
             srv.reset();
-            IRpcChannelBuffer_ *ch = nullptr;
-            HRESULT hr = pchan->QueryInterface(IID_IRpcChannelBuffer_m, (void **)&ch);
-            if (hr < 0 || !ch) return hr < 0 ? hr : E_NOINTERFACE;
+            auto *ch = static_cast<IRpcChannelBuffer_ *>(pchan);
             msg->BufferLength = sizeof(DWORD) + sizeof(HRESULT);
-            hr = ch->GetBuffer(msg, iid_);
+            HRESULT hr = ch->GetBuffer(msg, iid_);
             if (hr >= 0) {
                 if (msg->Buffer && msg->BufferLength >= sizeof(DWORD) + sizeof(HRESULT)) {
                     HRESULT mhr = S_OK;
@@ -1640,7 +1634,6 @@ public:
                     hr = E_OUTOFMEMORY;
                 }
             }
-            ch->Release();
             return hr;
         }
         return E_NOTIMPL;
@@ -1741,15 +1734,12 @@ WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid)
     if (!This || !This->owner) return (HRESULT)0x8000FFFF;
     std::shared_ptr<tt::IUnknown> raw = This->owner->snap_channel();
     if (!raw) return (HRESULT)0x80010108 /* RPC_E_DISCONNECTED */;
-    IRpcChannelBuffer_ *ch = nullptr;
-    HRESULT hr = raw->QueryInterface(IID_IRpcChannelBuffer_m, (void **)&ch);
-    raw.reset();
-    if (hr < 0 || !ch) return hr < 0 ? hr : E_NOINTERFACE;
+    auto *ch = static_cast<IRpcChannelBuffer_ *>(raw.get());
     RPCOLEMESSAGE_ msg = {};
     msg.ProcNum = 3;
     msg.BufferLength = 0;
     msg.DataRepresentation = 0x10;
-    hr = ch->GetBuffer(&msg, This->owner->iid());
+    HRESULT hr = ch->GetBuffer(&msg, This->owner->iid());
     if (hr >= 0) {
         ULONG status = 0;
         hr = ch->SendReceive(&msg, &status);
@@ -1766,7 +1756,6 @@ WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid)
         }
         if (sent && msg.Buffer) ch->FreeBuffer(&msg);
     }
-    ch->Release();
     return hr;
 }
 #if TT_64

@@ -13120,7 +13120,6 @@ public:
     HRESULT WINAPI CreateEmptyNode(IAMTimelineObj_ **obj, DWORD type) override
     {
         if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return E_POINTER;
-        *obj = nullptr;
         if (type != 1 && type != 2 && type != 4 && type != 8 && type != 16 && type != 128) return E_INVALIDARG;
         *obj = new (std::nothrow) AMTimelineObjImpl(type, nullptr);
         return *obj ? S_OK : E_OUTOFMEMORY;

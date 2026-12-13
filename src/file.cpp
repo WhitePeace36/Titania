@@ -1415,8 +1415,7 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
     } else if (p[0] && p[1] == ':') {
         int d = (p[0] | 0x20) - 'a';
         if (d < 0 || d >= 26 || !drive_present(d)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-        C drv = (p[0] >= 'a' && p[0] <= 'z') ? (C)(p[0] - 32) : p[0];
-        r = { drv, (C)':', (C)'\\' };
+        r = { p[0], (C)':', (C)'\\' };
     } else {
         char *cwd = tt_cwd_get();
         char drv = (cwd && cwd[0] && cwd[1] == ':') ? cwd[0] : 'C';
@@ -1429,6 +1428,7 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
     if (copy_len + 1 > n) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
     for (size_t i = 0; i < copy_len; i++) out[i] = r[i];
     out[copy_len] = 0;
+    tt_set_last_error(234 /* ERROR_MORE_DATA */);
     return TRUE;
 }
 /* GetVolumeNameForVolumeMountPoint: "\\\\?\\Volume{GUID}\\", the drive's GUID in HKLM\\SYSTEM\\MountedDevices, random per prefix

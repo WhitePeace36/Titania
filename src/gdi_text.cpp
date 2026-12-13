@@ -825,6 +825,20 @@ typedef struct {
 static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
 static BYTE realized_charset(gdi_face *f, BYTE requested);
 namespace { BYTE family_bits(FT_Face face); }
+static bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
+{
+    if (!face || !face[0]) return false;
+    static const struct { const char *name; bool fixed; } kRaster[] = {
+        { "System", false }, { "Fixedsys", true }, { "Terminal", true },
+        { "Small Fonts", false }, { "MS Sans Serif", false }, { "MS Serif", false }, { "Courier", true },
+    };
+    for (const auto &r : kRaster) {
+        const WCHAR *a = face; const char *b = r.name;
+        while (*a && *b && (*a < 0x80 && tolower((unsigned char)*a) == tolower((unsigned char)*b))) { a++; b++; }
+        if (!*a && !*b) { if (is_fixed) *is_fixed = r.fixed; return true; }
+    }
+    return false;
+}
 static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *tm)
 {
     memset(tm, 0, sizeof *tm);
@@ -842,7 +856,13 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     tm->tmItalic = font->lf.lfItalic ? 255 : 0; tm->tmUnderlined = font->lf.lfUnderline ? 255 : 0; tm->tmStruckOut = font->lf.lfStrikeOut ? 255 : 0;
     bool fixed = fixed_pitch(m.face);
     BYTE family = family_bits(m.face);
-    tm->tmPitchAndFamily = (BYTE)(family | (fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */) | 2 /* TMPF_VECTOR */ | 4 /* TMPF_TRUETYPE */);
+    bool raster_fixed = false;
+    bool raster = font->lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && is_raster_bitmap_face(font->lf.lfFaceName, &raster_fixed);
+    if (raster) {
+        tm->tmPitchAndFamily = (BYTE)(family | (raster_fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */));
+    } else {
+        tm->tmPitchAndFamily = (BYTE)(family | (fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */) | 2 /* TMPF_VECTOR */ | 4 /* TMPF_TRUETYPE */);
+    }
     tm->tmCharSet = realized_charset(f, font->lf.lfCharSet);
 }
 static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool set_err = true)

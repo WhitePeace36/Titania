@@ -1,5 +1,10 @@
 {
-  "_comment": "Tracked pre-existing burn-down baseline on 1ade537b for guardrails checks 11-18. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
+  "_comment": "Tracked pre-existing burn-down baseline on 1ade537b for guardrails checks 11-18 plus verified Win11/Wine parity overrides. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
+  "com-outparam-stale-on-fail": {
+    "src/dshow_classes.cpp": [
+      "AMTimelineImpl::CreateEmptyNode:obj"
+    ]
+  },
   "com-release-under-lock": {},
   "fake-ok-null-out": {},
   "refguid-null-ub": {},

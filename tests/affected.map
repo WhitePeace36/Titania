@@ -1554,6 +1554,13 @@ src/xmllite.cpp           ^(p2_web_436|msxml|wave_917)\b
 src/p2_web_script_classes.cpp ^(p2_2_web_xml_script_486|msxml|wave_917)\b
 # Wave 918: dwrite + usp10 + riched20 Win11 10.0.26100 conformance & Matrix OK->EXC zero-kill
 tests/wave_918.c          ^wave_918\b
+tests/wave_927.c          ^wave_927\b
+src/dshow_classes.cpp     ^(dshow|dshow_conf_600|wave_927)\b
+src/p123_com_classes.cpp  ^(p123_com_classes_489|msxml|msi|wave_927)\b
+src/marshal.cpp           ^(marshal|wave_927)\b
+src/gdi_text.cpp          ^(gdi|gdifont|usp10|wave_927)\b
+src/builtin_programs.cpp  ^(builtinprog|wave_894|dbghelp|wave_927)\b
+src/file.cpp              ^(files|pathcch|wave_906|wave_927)\b
 src/usp10.cpp             ^(usp10|text_msi_wmi_609|wave_918)\b
 src/dwrite.cpp            ^(dwrite|dwrite2|dwrite3|text_msi_wmi_609|wave_918)\b
 src/dwrite_text.cpp       ^(dwrite|dwrite2|dwrite3|text_msi_wmi_609|wave_918)\b

@@ -207,11 +207,59 @@ const char *const image_dlls[] = {
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };
 static int tt_winver_main(void) { return 0; }
+static WINAPI LONG_PTR msinfo32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 2 /* WM_DESTROY */) {
+        auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
+        if (pqm) pqm(0);
+        return 0;
+    }
+    auto dwp = (LONG_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    return dwp ? dwp(hwnd, msg, wp, lp) : 0;
+}
+static int tt_msinfo32_main(void)
+{
+    auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
+    const WCHAR *p = gcl ? gcl() : nullptr;
+    if (p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p == '"') p++; }
+        else { while (*p && *p != ' ' && *p != '\t') p++; }
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p) return 0;   /* batch /report, /nfo, /? flags exit cleanly */
+    }
+    auto llw = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "LoadLibraryW");
+    auto gpa = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
+    auto gmh = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetModuleHandleW");
+    HMODULE u32 = llw ? llw((const WCHAR *)u"user32.dll") : nullptr;
+    if (!u32 || !gpa) return 0;
+    auto rcw = (WORD (WINAPI *)(const void *))gpa(u32, "RegisterClassW");
+    auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HMODULE, void *))gpa(u32, "CreateWindowExW");
+    auto gm = (int (WINAPI *)(void *, HWND, UINT, UINT))gpa(u32, "GetMessageW");
+    auto tm = (BOOL (WINAPI *)(const void *))gpa(u32, "TranslateMessage");
+    auto dm = (LONG_PTR (WINAPI *)(const void *))gpa(u32, "DispatchMessageW");
+    if (!cw || !gm) return 0;
+    HMODULE inst = gmh ? gmh(nullptr) : nullptr;
+    struct { UINT style; void *proc; int cbCls, cbWnd; HMODULE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *cls; } wc = {};
+    wc.proc = (void *)msinfo32_wndproc;
+    wc.inst = inst;
+    wc.cls = (const WCHAR *)u"MSInfo32Wnd";
+    if (rcw) rcw(&wc);
+    HWND hwnd = cw(0, (const WCHAR *)u"MSInfo32Wnd", (const WCHAR *)u"System Information",
+                   0x10CF0000u /* WS_OVERLAPPEDWINDOW | WS_VISIBLE */, 0, 0, 320, 200, nullptr, nullptr, inst, nullptr);
+    if (!hwnd) return 0;
+    uint64_t msg[8] = {};
+    while (gm(msg, nullptr, 0, 0) > 0) {
+        if (tm) tm(msg);
+        if (dm) dm(msg);
+    }
+    return 0;
+}
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "OpenWith", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
                              { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
-                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main } };
+                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main }, { "msinfo32", tt_msinfo32_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };

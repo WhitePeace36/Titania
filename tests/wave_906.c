@@ -315,7 +315,7 @@ static void test_file_and_volume(void)
     char vp[MAX_PATH];
     CHECK(GetVolumePathNameA("\\\\?\\c:\\windows", vp, MAX_PATH) && strcmp(vp, "\\\\?\\c:\\") == 0,
           "GetVolumePathNameA(\\\\?\\c:\\) got '%s'", vp);
-    CHECK(GetVolumePathNameA("c:\\windows", vp, 3) && strcmp(vp, "C:") == 0,
+    CHECK(GetVolumePathNameA("c:\\windows", vp, 3) && strcmp(vp, "c:") == 0,
           "GetVolumePathNameA(n=3) got '%s'", vp);
     SetLastError(0);
     CHECK(!GetVolumePathNameA("\\\\?\\", vp, MAX_PATH) && GetLastError() == ERROR_INVALID_NAME,
