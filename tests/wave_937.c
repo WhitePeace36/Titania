@@ -219,9 +219,11 @@ static void test_registry(void)
     typ = SENTINEL; cb = sizeof buf;
     CHECK(RegGetValueW(hk, NULL, L"missing", 0, &typ, buf, &cb) == ERROR_INVALID_PARAMETER && typ == SENTINEL);
 
-    /* REG_SZ: +2 padding on NULL or undersized buf, exact 12 on sufficient buf */
+    /* REG_SZ: +2 padding on NULL or undersized buf (W), exact strlen+1 (6) on NULL (A), exact 12 on sufficient buf (W) */
     typ = SENTINEL; cb = 0;
     CHECK(RegGetValueW(hk, NULL, L"sz", RRF_RT_REG_SZ, &typ, NULL, &cb) == 0 && typ == REG_SZ && cb == 14);
+    typ = SENTINEL; cb = 0;
+    CHECK(RegGetValueA(hk, NULL, "sz", RRF_RT_REG_SZ, &typ, NULL, &cb) == 0 && typ == REG_SZ && cb == 6);
     typ = SENTINEL; cb = 2;
     CHECK(RegGetValueW(hk, NULL, L"sz", RRF_RT_REG_DWORD, &typ, buf, &cb) == ERROR_UNSUPPORTED_TYPE && typ == REG_SZ && cb == 14);
     typ = SENTINEL; cb = sizeof buf;

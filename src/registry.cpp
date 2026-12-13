@@ -3405,9 +3405,10 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         if (!data) ret_need = need + 1;   /* RegGetValueA asks for one byte more than it writes (Windows) */
         else if (!(flags & 0x10000000) && raw_need > ret_need) ret_need = raw_need;
     }
-    /* When data is NULL or smaller than raw stored string, Windows RegGetValue cannot inspect NUL termination
-     * and adds +unit (+2*unit for REG_MULTI_SZ) unless REG_EXPAND_SZ was already expanded. */
-    if (pad_small && !expanded && is_string_type(t) && (!data || *len < raw_stored)) {
+    /* When data is NULL (wide only — RegGetValueA returns strlen+1) or smaller than raw stored string,
+     * Windows RegGetValue cannot inspect NUL termination and adds +unit (+2*unit for REG_MULTI_SZ)
+     * unless REG_EXPAND_SZ was already expanded. */
+    if (pad_small && !expanded && is_string_type(t) && ((!ansi && !data) || (data && *len < raw_stored))) {
         DWORD unit = ansi ? 1u : 2u;
         DWORD pad_need = raw_stored + (t == REG_MULTI_SZ ? 2u * unit : unit);
         if (ret_need < pad_need) ret_need = pad_need;

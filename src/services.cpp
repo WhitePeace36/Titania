@@ -1086,7 +1086,7 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 1 /* SERVICE_QUERY_CONFIG */)) return FALSE;
-    if (!need) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    if (!need || !tt_mem_writable(need, sizeof *need)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     if (level == 9 /* SERVICE_CONFIG_PREFERRED_NODE: unconfigured returns ERROR_INVALID_PARAMETER with *need = 0 on Win11 */) {
         *need = 0;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1107,6 +1107,7 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     default: tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE;
     }
     if (!buf || size < total) { *need = (DWORD)total; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!tt_mem_writable(buf, total)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     if (level != 8) *need = (DWORD)total;   /* Win11 10.0.26100 leaves *need unchanged on level 8 success */
     BYTE *p = buf;
     switch (level) {
