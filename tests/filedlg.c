@@ -260,7 +260,7 @@ static void test_com_dialogs(void)
     CHECK(IFileOpenDialog_SetFileTypes(od, 2, types) == E_UNEXPECTED);
     IShellItem *folder = NULL, *res = NULL;
     SHCreateItemFromParsingName(dir, NULL, &IID_IShellItem, (void **)&folder);
-    CHECK(IFileOpenDialog_SetFolder(od, folder) == S_OK && IFileOpenDialog_SetFolder(od, NULL) == E_INVALIDARG);
+    CHECK(IFileOpenDialog_SetFolder(od, NULL) == S_OK && IFileOpenDialog_SetFolder(od, folder) == S_OK);
     CHECK(IFileOpenDialog_GetResult(od, &res) == E_UNEXPECTED && !res);
     DWORD cookie = 0;
     CHECK(IFileOpenDialog_Advise(od, &events, &cookie) == S_OK && cookie);
@@ -304,7 +304,7 @@ static void test_com_dialogs(void)
     CHECK(IFileSaveDialog_Show(sd, NULL) == S_OK && IFileSaveDialog_GetResult(sd, &res) == S_OK && IShellItem_GetDisplayName(res, SIGDN_FILESYSPATH, &s) == S_OK && path_is(s, L"out.dat"));
     CoTaskMemFree(s); IShellItem_Release(res);
     void *store = (void *)1;
-    CHECK(IFileSaveDialog_GetProperties(sd, (IPropertyStore **)&store) == E_UNEXPECTED && !store);
+    CHECK(IFileSaveDialog_GetProperties(sd, (IPropertyStore **)&store) == E_UNEXPECTED && store == (void *)1);
     CHECK(IFileSaveDialog_SetSaveAsItem(sd, NULL) == S_OK);
     IFileSaveDialog_Release(sd);
     IShellItem_Release(folder);

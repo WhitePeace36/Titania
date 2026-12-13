@@ -344,6 +344,10 @@ void rb_commit(Journal &j, Package *owner)
 
 Package::~Package()
 {
+    if (db) {
+        tt::ScopedLock l(db->lock);
+        if (db->pkg_props_owner == this) { db->pkg_props_owner = nullptr; db->pkg_props_cb = nullptr; }
+    }
     rb.parent = nullptr;
     clear(rb);
 }

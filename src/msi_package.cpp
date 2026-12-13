@@ -13,6 +13,7 @@
 #include "msi.h"
 #include "cab.h"
 #include "com_server.h"
+#include "oaidl.h"
 #include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
@@ -818,6 +819,10 @@ static void split_list(const ustr &v, std::vector<ustr> &out)
 
 UINT Package::costing()
 {
+    /* Query Condition table before acquiring pkg->lock so lock order stays strictly db->lock -> pkg->lock. */
+    std::vector<Ptr<Record>> cond_rows;
+    if (has_table(this, "Condition"))
+        query(this, "SELECT `Feature_`, `Level`, `Condition` FROM `Condition`", cond_rows);
     tt::ScopedLock l(lock);
     cost_initialized = true;
     costed = true;
@@ -860,13 +865,9 @@ UINT Package::costing()
         resolve_dirs();
     }
     /* feature levels from the Condition table */
-    if (has_table(this, "Condition")) {
-        std::vector<Ptr<Record>> rows;
-        query(this, "SELECT `Feature_`, `Level`, `Condition` FROM `Condition`", rows);
-        for (auto &r : rows) {
-            auto it = features.find(r->str(1));
-            if (it != features.end() && eval_condition(r->str(3)) == 1) it->second.level = r->integer(2);
-        }
+    for (auto &r : cond_rows) {
+        auto it = features.find(r->str(1));
+        if (it != features.end() && eval_condition(r->str(3)) == 1) it->second.level = r->integer(2);
     }
     std::set<ustr> comp_compressed;
     for (const auto &fl : files)
@@ -3213,6 +3214,11 @@ static UINT act_move_files(Package *p)
     return ERROR_SUCCESS;
 }
 
+static UINT act_register_user(Package *p)
+{
+    schedule(p, [p]() { register_user(p); return (UINT)ERROR_SUCCESS; });
+    return ERROR_SUCCESS;
+}
 static UINT act_register_product(Package *p)
 {
     if (all_features_gone(p)) {
@@ -3234,6 +3240,64 @@ static UINT act_publish_product(Package *p)
     schedule(p, [p]() { publish_product(p); return (UINT)ERROR_SUCCESS; });
     return ERROR_SUCCESS;
 }
+static UINT act_typelibs(Package *p, bool unreg)
+{
+    if (!has_table(p, "TypeLib")) return ERROR_SUCCESS;
+    std::vector<Ptr<Record>> rows;
+    query(p, "SELECT `LibID`, `Language`, `Component_`, `Version`, `Directory_` FROM `TypeLib`", rows);
+    for (auto &r : rows) {
+        auto c = p->comps.find(r->str(3));
+        if (c == p->comps.end()) continue;
+        if (unreg ? (c->second.action != IS_ABSENT)
+                  : (c->second.action != IS_LOCAL && c->second.action != IS_SOURCE)) continue;
+        auto fi = p->file_index.find(c->second.keypath);
+        if (fi == p->file_index.end()) continue;
+        ustr target = p->files[fi->second].target;
+        if (target.empty()) continue;
+        ustr help = r->str(5).empty() ? ustr() : p->target_path(r->str(5));
+        ustr libid = r->str(1);
+        int lang = r->null(2) ? 0 : r->integer(2);
+        int ver = r->null(4) ? -1 : r->integer(4);
+        bool per_user = !p->per_machine();
+        schedule(p, [target, help, libid, lang, ver, unreg, per_user]() {
+            auto load_tl = api<HRESULT (WINAPI *)(const WCHAR *, DWORD, ITypeLib **)>("oleaut32", "LoadTypeLibEx");
+            if (!load_tl) return (UINT)ERROR_SUCCESS;
+            ITypeLib *tl = nullptr;
+            HRESULT hr = load_tl(wc(target), 2 /* REGKIND_NONE */, &tl);
+            if (!unreg) {
+                if (hr >= 0 && tl) {
+                    auto reg_tl = api<HRESULT (WINAPI *)(ITypeLib *, const WCHAR *, const WCHAR *)>(
+                        "oleaut32", per_user ? "RegisterTypeLibForUser" : "RegisterTypeLib");
+                    if (reg_tl) reg_tl(tl, wc(target), help.empty() ? nullptr : wc(help));
+                    tl->Release();
+                }
+            } else {
+                auto unreg_tl = api<HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, int)>(
+                    "oleaut32", per_user ? "UnRegisterTypeLibForUser" : "UnRegisterTypeLib");
+                if (unreg_tl) {
+                    if (hr >= 0 && tl) {
+                        TLIBATTR *attr = nullptr;
+                        if (tl->GetLibAttr(&attr) >= 0 && attr) {
+                            unreg_tl(&attr->guid, attr->wMajorVerNum, attr->wMinorVerNum, attr->lcid, attr->syskind);
+                            tl->ReleaseTLibAttr(attr);
+                        }
+                        tl->Release();
+                    } else if (ver >= 0) {
+                        GUID g = {};
+                        auto clsid = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
+                        if (clsid && clsid(wc(libid), &g) >= 0) {
+                            WORD maj = (WORD)((ver >> 8) & 0xff), min = (WORD)(ver & 0xff);
+                            unreg_tl(&g, maj, min, (LCID)lang, TT_64 ? 3 /* SYS_WIN64 */ : 1 /* SYS_WIN32 */);
+                        }
+                    }
+                } else if (tl) tl->Release();
+            }
+            return (UINT)ERROR_SUCCESS;
+        });
+    }
+    return ERROR_SUCCESS;
+}
+
 static UINT act_unpublish_product(Package *p)
 {
     if (all_features_gone(p)) schedule(p, [p]() { unregister_product(p); return (UINT)ERROR_SUCCESS; });
@@ -3248,11 +3312,11 @@ UINT Package::do_action(const ustr &a)
     MachineWrites machine_(per_machine());
     static const char *const nothing[] = {
         "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
-        "MigrateFeatureStates", "RegisterUser", "UnpublishFeatures", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
+        "MigrateFeatureStates", "UnpublishFeatures", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
         "InstallSFPCatalogFile", "BindImage", "PublishComponents", "UnpublishComponents", "DisableRollback",
         "InstallAdminPackage", "SetODBCFolders", "InstallODBC", "RemoveODBC",
         "MsiConfigureServices", "RegisterComPlus", "UnregisterComPlus", "RegisterClassInfo", "UnregisterClassInfo", "RegisterProgIdInfo", "UnregisterProgIdInfo",
-        "RegisterExtensionInfo", "UnregisterExtensionInfo", "RegisterMIMEInfo", "UnregisterMIMEInfo", "RegisterTypeLibraries", "UnregisterTypeLibraries",
+        "RegisterExtensionInfo", "UnregisterExtensionInfo", "RegisterMIMEInfo", "UnregisterMIMEInfo",
         "SelfRegModules", "SelfUnregModules", "PatchFiles", "InstallFiles_", "CreateRegistryValues", "SetODBCFolders",
         "LaunchConditions_", "MsiProcessDrivers", "MsiRemoveDrivers", "ScheduleReboot_", "Rollback", "RollbackCleanup", "ForceReboot_", "SelfRegModules_",
         "RemoveDuplicateFiles_", "InstallExecuteAgain_", "SxsInstallCA", nullptr };
@@ -3365,8 +3429,11 @@ UINT Package::do_action(const ustr &a)
     if (a == u"RemoveIniValues") return act_ini(this, true);
     if (a == u"RegisterFonts") return act_fonts(this, false);
     if (a == u"UnregisterFonts") return act_fonts(this, true);
+    if (a == u"RegisterTypeLibraries") return act_typelibs(this, false);
+    if (a == u"UnregisterTypeLibraries") return act_typelibs(this, true);
     if (a == u"CreateShortcuts") return act_shortcuts(this, false);
     if (a == u"RemoveShortcuts") return act_shortcuts(this, true);
+    if (a == u"RegisterUser") return act_register_user(this);
     if (a == u"RegisterProduct") return act_register_product(this);
     if (a == u"PublishFeatures") return act_publish_features(this);
     if (a == u"PublishProduct") return act_publish_product(this);
@@ -3457,10 +3524,13 @@ bool parse_properties(const ustr &cl, std::vector<std::pair<ustr, ustr>> &out)
         ustr val;
         if (i < cl.size() && cl[i] == u'"') {
             i++;
+            bool closed = false;
             while (i < cl.size()) {
-                if (cl[i] == u'"') { if (i + 1 < cl.size() && cl[i + 1] == u'"') { val += u'"'; i += 2; continue; } i++; break; }
+                if (cl[i] == u'"') { if (i + 1 < cl.size() && cl[i + 1] == u'"') { val += u'"'; i += 2; continue; } i++; closed = true; break; }
                 val += cl[i++];
             }
+            if (!closed) return false;
+            if (i < cl.size() && cl[i] != u' ' && cl[i] != u'\t') return false;
         } else {
             while (i < cl.size() && cl[i] != u' ' && cl[i] != u'\t') val += cl[i++];
         }
@@ -3507,6 +3577,11 @@ static void system_properties(Package *p)
     if (!p->props.count(u"ROOTDRIVE")) set("ROOTDRIVE", u"C:\\");
     if (!p->props.count(u"INSTALLLEVEL")) set("INSTALLLEVEL", u"1");
     set("PackageCode", p->db->suminfo ? p->db->suminfo->str(9) : ustr());
+    ustr owner, org;
+    if (!p->props.count(u"USERNAME") && reg_get_str(reg_root(2), u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"RegisteredOwner", owner) && !owner.empty())
+        set("USERNAME", owner);
+    if (!p->props.count(u"COMPANYNAME") && reg_get_str(reg_root(2), u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"RegisteredOrganization", org) && !org.empty())
+        set("COMPANYNAME", org);
     (void)pkg64;
 }
 
@@ -3526,7 +3601,15 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
 {
     Ptr<Package> p(new Package());
     p->db = ref(db);
-    { tt::ScopedLock l(db->lock); db->has_pkg_property = true; }
+    {
+        tt::ScopedLock l(db->lock);
+        Package *raw_pkg = p.get();
+        db->pkg_props_owner = raw_pkg;
+        db->pkg_props_cb = [raw_pkg](std::vector<std::pair<ustr, ustr>> &kv) {
+            tt::ScopedLock pl(raw_pkg->lock);
+            for (auto &e : raw_pkg->props) kv.push_back(e);
+        };
+    }
     p->package_path = path.empty() ? ustr() : full_path(path);
     std::vector<std::pair<ustr, ustr>> cl;
     if (!parse_properties(cmdline, cl)) return E_INVALID_COMMAND_LINE;
@@ -3839,6 +3922,7 @@ static UINT get_property(DWORD h, const ustr &name, ustr &v)
 static WINAPI UINT tt_MsiGetPropertyW(DWORD h, const WCHAR *name, WCHAR *buf, DWORD *len)
 {
     if (!name) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
     ustr v;
     UINT r = get_property(h, wz(name), v);
     if (r) return r;
@@ -3848,6 +3932,7 @@ static WINAPI UINT tt_MsiGetPropertyW(DWORD h, const WCHAR *name, WCHAR *buf, DW
 static WINAPI UINT tt_MsiGetPropertyA(DWORD h, const char *name, char *buf, DWORD *len)
 {
     if (!name) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
     ustr v;
     UINT r = get_property(h, ansi_to_u16(name), v);
     if (r) return r;
@@ -3954,24 +4039,28 @@ static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
 static WINAPI UINT tt_MsiGetTargetPathW(DWORD h, const WCHAR *d, WCHAR *buf, DWORD *len)
 {
     if (!d) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
     ustr v; UINT r = get_target(h, wz(d), v, false);
     return r ? r : copy_out_w(v, buf, len);
 }
 static WINAPI UINT tt_MsiGetTargetPathA(DWORD h, const char *d, char *buf, DWORD *len)
 {
     if (!d) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
     ustr v; UINT r = get_target(h, ansi_to_u16(d), v, false);
     return r ? r : copy_out_a(v, buf, len);
 }
 static WINAPI UINT tt_MsiGetSourcePathW(DWORD h, const WCHAR *d, WCHAR *buf, DWORD *len)
 {
     if (!d) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
     ustr v; UINT r = get_target(h, wz(d), v, true);
     return r ? r : copy_out_w(v, buf, len);
 }
 static WINAPI UINT tt_MsiGetSourcePathA(DWORD h, const char *d, char *buf, DWORD *len)
 {
     if (!d) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
     ustr v; UINT r = get_target(h, ansi_to_u16(d), v, true);
     return r ? r : copy_out_a(v, buf, len);
 }

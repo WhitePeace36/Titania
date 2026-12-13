@@ -694,12 +694,22 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
 
 Table *Database::table(const ustr &name)
 {
-    if (name == u"_Tables" || name == u"_Columns" || name == u"_Streams" || name == u"_Storages") {
+    if (name == u"_Tables" || name == u"_Columns" || name == u"_Streams" || name == u"_Storages" ||
+        (name == u"_Property" && pkg_props_cb)) {
         /* virtual tables, rebuilt on each use */
         auto t = std::make_unique<Table>();
         t->name = name;
         t->temporary = true;
-        if (name == u"_Tables") {
+        if (name == u"_Property") {
+            t->cols = { { u"Property", T_VALID | T_STRING | T_KEY | 72 }, { u"Value", T_VALID | T_STRING | T_LOCALIZABLE | 0 } };
+            std::vector<std::pair<ustr, ustr>> kv;
+            pkg_props_cb(kv);
+            for (auto &pr : kv) {
+                auto r = std::make_shared<Row>();
+                r->v = { Field::of(pr.first), Field::of(pr.second) };
+                t->rows.push_back(r);
+            }
+        } else if (name == u"_Tables") {
             t->cols = { { u"Name", T_VALID | T_STRING | T_KEY | 64 } };
             std::vector<ustr> names = table_order;
             for (auto &kv : tables) {
@@ -711,7 +721,7 @@ Table *Database::table(const ustr &name)
                 return intern(a) < intern(b);
             });
             for (auto &n : names) { auto r = std::make_shared<Row>(); r->v = { Field::of(n) }; t->rows.push_back(r); }
-            if (has_pkg_property && std::find(names.begin(), names.end(), u"_Property") == names.end()) {
+            if (pkg_props_cb && std::find(names.begin(), names.end(), u"_Property") == names.end()) {
                 auto r = std::make_shared<Row>(); r->v = { Field::of(ustr(u"_Property")) }; t->rows.push_back(r);
             }
         } else if (name == u"_Columns") {
@@ -829,24 +839,34 @@ bool Database::stream_exists(const ustr &name)
 }
 std::shared_ptr<Blob> Database::stream(const ustr &name)
 {
+    auto track = [&](std::shared_ptr<Blob> b) -> std::shared_ptr<Blob> {
+        if (b) {
+            auto &v = live_streams[name];
+            v.erase(std::remove_if(v.begin(), v.end(), [](const std::weak_ptr<Blob> &w) { return w.expired(); }), v.end());
+            bool dup = false;
+            for (auto &w : v) if (auto s = w.lock(); s.get() == b.get()) { dup = true; break; }
+            if (!dup) v.push_back(b);
+        }
+        return b;
+    };
     auto n = new_streams.find(name);
-    if (n != new_streams.end()) return n->second;
+    if (n != new_streams.end()) return track(n->second);
     if (name == SUMINFO_NAME && suminfo && !suminfo->props.empty()) {
         auto b = std::make_shared<Blob>();
         b->data = suminfo->save();
-        return b;
+        return track(b);
     }
     auto x = ext_streams.find(name);
     if (x != ext_streams.end()) {
         auto b = std::make_shared<Blob>();
         if (!x->second.owner->stg.read_stream(x->second.idx, b->data)) return nullptr;
-        return b;
+        return track(b);
     }
     auto s = stored_streams.find(name);
     if (s == stored_streams.end() || std::count(deleted_streams.begin(), deleted_streams.end(), name)) return nullptr;
     auto b = std::make_shared<Blob>();
     if (!stg.read_stream(s->second, b->data)) return nullptr;
-    return b;
+    return track(b);
 }
 bool Database::stream_reader(const ustr &name, std::function<bool(uint64_t, void *, size_t)> &rd, uint64_t &size)
 {
@@ -871,7 +891,7 @@ bool Database::stream_reader(const ustr &name, std::function<bool(uint64_t, void
     } else b = n->second;
     if (!b) return false;
     size = b->data.size();
-    rd = [b](uint64_t off, void *buf, size_t len) { if (off > b->data.size() || len > b->data.size() - off) return false; memcpy(buf, b->data.data() + off, len); return true; };
+    rd = [b](uint64_t off, void *buf, size_t len) { if (__atomic_load_n(&b->deleted, __ATOMIC_ACQUIRE) || off > b->data.size() || len > b->data.size() - off) return false; if (len) memcpy(buf, b->data.data() + off, len); return true; };
     return true;
 }
 void Database::set_stream(const ustr &name, std::shared_ptr<Blob> b)
@@ -883,6 +903,11 @@ void Database::set_stream(const ustr &name, std::shared_ptr<Blob> b)
 }
 void Database::delete_stream(const ustr &name)
 {
+    auto li = live_streams.find(name);
+    if (li != live_streams.end()) {
+        for (auto &w : li->second) if (auto b = w.lock()) __atomic_store_n(&b->deleted, true, __ATOMIC_RELEASE);
+        live_streams.erase(li);
+    }
     new_streams.erase(name);
     ext_streams.erase(name);
     if (name == SUMINFO_NAME && suminfo) suminfo->props.clear();
@@ -1661,7 +1686,10 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
 
 bool resolve(Database *db, Query &q)
 {
-    for (auto &n : q.from) if (!db->table(n)) return false;
+    for (auto &n : q.from) {
+        if (!db->table(n)) return false;
+        if (n == u"_Property" && q.where) return false;
+    }
     if (q.kind == Query::SELECT) {
         bool has_star = q.star;
         for (auto &c : q.sel) if (c.star) { has_star = true; break; }

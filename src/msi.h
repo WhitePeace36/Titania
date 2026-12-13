@@ -83,7 +83,10 @@ enum : int {
 inline bool is_binary(int t) { return (t & ~T_NULLABLE) == (T_STRING | T_VALID); }
 inline bool is_string(int t) { return (t & T_STRING) != 0; }
 
-struct Blob { std::vector<uint8_t> data; };
+struct Blob {
+    std::vector<uint8_t> data;
+    bool deleted = false;   /* atomic: set when _Streams row deleted while a fetched Record still holds the Blob */
+};
 
 /* a field of a record or a table row */
 struct Field {
@@ -203,6 +206,7 @@ struct Table {
 };
 
 struct SummaryInfo;
+struct Package;
 struct Database : Obj {
     ustr path;                  /* Windows path as opened */
     std::string unix_path, out_path;
@@ -220,6 +224,7 @@ struct Database : Obj {
     /* streams: decoded name -> directory index (stored) or in-memory data (new or changed) */
     std::map<ustr, uint32_t> stored_streams;
     std::map<ustr, std::shared_ptr<Blob>> new_streams;
+    std::map<ustr, std::vector<std::weak_ptr<Blob>>> live_streams;
     std::vector<ustr> deleted_streams;
     /* sub-storages (_Storages): name -> directory index (stored) or in-memory CFB docfile blob (new) */
     std::map<ustr, uint32_t> stored_storages;
@@ -229,7 +234,8 @@ struct Database : Obj {
     struct ExtStream { Ptr<Database> owner; uint32_t idx; };
     std::map<ustr, ExtStream> ext_streams;
     std::shared_ptr<SummaryInfo> suminfo;
-    bool has_pkg_property = false;                       /* package active DB exposes _Property in _Tables */
+    const Package *pkg_props_owner = nullptr;
+    std::function<void(std::vector<std::pair<ustr, ustr>> &)> pkg_props_cb;
     std::map<ustr, std::vector<Column>> columns;        /* _Columns of every persistent table */
     uint8_t clsid[16] = {};
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -458,6 +464,7 @@ ustr squash_guid(const ustr &guid);              /* {12345678-...} -> packed for
 ustr unsquash_guid(const ustr &packed);
 bool valid_guid(const ustr &g);
 void register_product(Package *p);
+void register_user(Package *p);
 void publish_features(Package *p);
 void publish_product(Package *p);
 void unregister_product(Package *p);

@@ -2120,6 +2120,7 @@ run "wave_914 (Wave 914: ws2_32+iphlpapi+dnsapi+mswsock Win11 26100 conformance 
 run "wave_902 (Wave 902: winmm Win11 26100 Wine conformance — MCI video window/frames/step, PlaySound GSM610/MP2/MP3)" "WAVE_902 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_902.exe
 run "wave_916 (Wave 916: Win11 10.0.26100 Oracle Pass 29 parity & GetDesktopWindow HWND parity)" "WAVE_916 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_916.exe
 run "wave_915 (Wave 915: Win11 26100 rpcrt4 + secur32 + schannel conformance + Matrix OK->EXC zero-kill)" "WAVE_915 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_BUNDLED=0 TITANIA_STRICT=1 ../titania wave_915.exe
+run "wave_919 (Wave 919: comdlg32 + msi Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_919 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_919.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

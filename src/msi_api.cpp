@@ -177,12 +177,14 @@ static UINT open_view(DWORD hdb, const ustr &q, DWORD *ph)
 static WINAPI UINT tt_MsiDatabaseOpenViewW(DWORD hdb, const WCHAR *q, DWORD *ph)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(hdb, O_DB) && !get<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     if (!q) return E_BAD_QUERY_SYNTAX;
     return open_view(hdb, wz(q), ph);
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
+    if (!remote_of(hdb, O_DB) && !get<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
     if (!q) return E_BAD_QUERY_SYNTAX;
     return open_view(hdb, ansi_to_u16(q), ph);
 }
@@ -209,10 +211,10 @@ static WINAPI UINT tt_MsiViewExecute(DWORD hv, DWORD hrec)
 static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
 {
     if (!phrec) return ERROR_INVALID_PARAMETER;
-    *phrec = 0;
-    if (DWORD rh = remote_of(hv, O_VIEW)) return r_view_fetch(rh, phrec);
+    if (DWORD rh = remote_of(hv, O_VIEW)) { *phrec = 0; return r_view_fetch(rh, phrec); }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
+    *phrec = 0;
     if (!v->executed || !v->q || !sql_is_select(*v->q)) return E_FUNCTION_FAILED;
     if (v->pos >= v->results.size()) { v->pos = 0; return ERROR_NO_MORE_ITEMS; }
     Record *src = v->results[v->pos++].get();
@@ -241,13 +243,14 @@ static WINAPI UINT tt_MsiViewClose(DWORD hv)
 static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
 {
     if (!phrec) return ERROR_INVALID_PARAMETER;
-    *phrec = 0;
     if (DWORD rh = remote_of(hv, O_VIEW)) {
+        *phrec = 0;
         if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
         return r_view_colinfo(rh, kind, phrec);
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
+    *phrec = 0;
     if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> names, types;
     {
@@ -454,8 +457,16 @@ static UINT record_set_string(DWORD h, UINT i, const ustr &s)
     r->f[i] = Field::of(s);
     return ERROR_SUCCESS;
 }
-static WINAPI UINT tt_MsiRecordSetStringW(DWORD h, UINT i, const WCHAR *s) { return record_set_string(h, i, wz(s)); }
-static WINAPI UINT tt_MsiRecordSetStringA(DWORD h, UINT i, const char *s) { return record_set_string(h, i, ansi_to_u16(s)); }
+static WINAPI UINT tt_MsiRecordSetStringW(DWORD h, UINT i, const WCHAR *s)
+{
+    if (!get<Record>(h, O_RECORD)) return ERROR_INVALID_HANDLE;
+    return record_set_string(h, i, wz(s));
+}
+static WINAPI UINT tt_MsiRecordSetStringA(DWORD h, UINT i, const char *s)
+{
+    if (!get<Record>(h, O_RECORD)) return ERROR_INVALID_HANDLE;
+    return record_set_string(h, i, ansi_to_u16(s));
+}
 static WINAPI BOOL tt_MsiRecordIsNull(DWORD h, UINT i)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
@@ -477,7 +488,7 @@ static WINAPI UINT tt_MsiRecordDataSize(DWORD h, UINT i)
     switch (f.k) {
     case Field::INT: return sizeof(int);
     case Field::STR: return (UINT)f.s.size();
-    case Field::STREAM: return f.blob ? (UINT)f.blob->data.size() : 0;
+    case Field::STREAM: return (f.blob && !__atomic_load_n(&f.blob->deleted, __ATOMIC_ACQUIRE)) ? (UINT)f.blob->data.size() : 0;
     default: return 0;
     }
 }
@@ -491,10 +502,11 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
     if (f.null()) { *len = 0; return ERROR_SUCCESS; }   /* Windows: an empty field reads as nothing */
     if (f.k == Field::STORAGE) { *len = 0; return E_INVALID_DATA; }   /* _Storages.Data is a storage, not a readable stream */
     if (f.k != Field::STREAM || !f.blob) return 1804;      /* ERROR_INVALID_DATATYPE */
+    if (__atomic_load_n(&f.blob->deleted, __ATOMIC_ACQUIRE)) { *len = 0; return ERROR_SUCCESS; }
     size_t total = f.blob->data.size();
     if (!buf) { *len = (DWORD)(total - std::min(total, f.rpos)); return ERROR_SUCCESS; }
     size_t n = std::min<size_t>(*len, total - std::min(total, f.rpos));
-    memcpy(buf, f.blob->data.data() + f.rpos, n);
+    if (n) memcpy(buf, f.blob->data.data() + f.rpos, n);
     f.rpos += n;
     *len = (DWORD)n;
     return ERROR_SUCCESS;
@@ -719,13 +731,17 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
 }
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyW(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const WCHAR *s)
 {
-    ustr v = wz(s);
-    return suminfo_set(h, pid, type, iv, ft, s ? &v : nullptr);
+    if (!remote_of(h, O_SUMINFO) && !get<SumInfoObj>(h, O_SUMINFO)) return ERROR_INVALID_HANDLE;
+    ustr v;
+    if (s && type == 30) v = wz(s);
+    return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &v : nullptr);
 }
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyA(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const char *s)
 {
-    ustr v = ansi_to_u16(s);
-    return suminfo_set(h, pid, type, iv, ft, s ? &v : nullptr);
+    if (!remote_of(h, O_SUMINFO) && !get<SumInfoObj>(h, O_SUMINFO)) return ERROR_INVALID_HANDLE;
+    ustr v;
+    if (s && type == 30) v = ansi_to_u16(s);
+    return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &v : nullptr);
 }
 static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
 {

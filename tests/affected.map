@@ -1533,3 +1533,13 @@ src/rpcrt4_ext.cpp        ^(rpcndr|rpcrt4|wave_915)\b
 src/orpc_types.cpp        ^(rpcndr|rpcrt4|marshal|comrt|wave_915)\b
 src/schannel.cpp          ^(schannel|p2_sec_439|wave_915)\b
 src/session.cpp           ^(security|wtsapi|wave_915)\b
+# Wave 919: comdlg32 + msi Win11 26100 conformance & Matrix OK->EXC zero-kill
+tests/wave_919.c          ^wave_919\b
+src/comdlg.cpp            ^(filedlg|wave_919)\b
+src/msi.h                 ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
+src/msi_api.cpp           ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
+src/msi_db.cpp            ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
+src/msi_package.cpp       ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
+src/msi_product.cpp       ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
+src/msi_rollback.cpp      ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
+src/oleaut32_typelib.cpp  ^(typelib|oleaut32|msi|wave_919)\b

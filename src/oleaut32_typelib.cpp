@@ -409,7 +409,7 @@ bool Reader::parse()
         if (!in(o, l)) return false;
         L.seg_off[s] = o; L.seg_len[s] = l;
     }
-    if (!seg(S_TYPEINFO, 0, (int64_t)ntypes * 0x64)) return false;
+    if (ntypes > 0 && !seg(S_TYPEINFO, 0, (int64_t)ntypes * 0x64)) return false;
     int32_t pg = i32(0x08);
     if (pg != -1 && !guid(pg, &L.guid)) return false;
     L.lcid = (LCID)i32(0x10);   /* the library's LCID (0x0C: the LCID its names were hashed with) */
