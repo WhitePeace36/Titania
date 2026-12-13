@@ -526,7 +526,7 @@ static void run_sec2_sid_priv_acct(void)
         }
 
         /* ConvertSidToStringSidW error edge cases */
-        unsigned char bad_sid[12];
+        _Alignas(8) unsigned char bad_sid[12];
         memset(bad_sid, 0, sizeof(bad_sid));
         bad_sid[0] = 2; /* bad revision */
         bad_sid[1] = 1;
@@ -692,7 +692,7 @@ static void run_sec2_sid_priv_acct(void)
             { "buf2",   2,   0 },
             { "buf128", 128, 0 }
         };
-        unsigned char inv_sid[12];
+        _Alignas(8) unsigned char inv_sid[12];
         memset(inv_sid, 0, sizeof(inv_sid)); /* rev=0 invalid */
 
         for (size_t si = 0; si < sizeof(acct_sids) / sizeof(acct_sids[0]); si++) {
@@ -746,9 +746,9 @@ static void run_sec2_sid_priv_acct(void)
         pStrToSid(L"S-1-5-32-544", &s_adm);
         pStrToSid(L"S-1-5-21-1-2-3-4", &s_dom);
 
-        unsigned char bad_rev0[12] = { 0, 1, 0,0,0,0,0,1, 0,0,0,0 };
-        unsigned char bad_rev2[12] = { 2, 1, 0,0,0,0,0,1, 0,0,0,0 };
-        unsigned char bad_cnt16[76];
+        _Alignas(8) unsigned char bad_rev0[12] = { 0, 1, 0,0,0,0,0,1, 0,0,0,0 };
+        _Alignas(8) unsigned char bad_rev2[12] = { 2, 1, 0,0,0,0,0,1, 0,0,0,0 };
+        _Alignas(8) unsigned char bad_cnt16[76];
         memset(bad_cnt16, 0, sizeof(bad_cnt16));
         bad_cnt16[0] = 1;
         bad_cnt16[1] = 16; /* > SID_MAX_SUB_AUTHORITIES (15) */
@@ -851,7 +851,7 @@ static void run_sec2_sid_priv_acct(void)
         };
         for (int t = 0; t <= 80; t++) {
             for (size_t mi = 0; mi < 3; mi++) {
-                unsigned char buf[68];
+                _Alignas(8) unsigned char buf[68];
                 memset(buf, (int)FILL_BYTE, sizeof(buf));
                 DWORD cb = modes[mi].cb;
                 PSID pbuf = modes[mi].is_null ? NULL : (PSID)buf;
@@ -930,7 +930,7 @@ static void run_sec3_acl_sd_access(void)
     pStrToSid(L"S-1-1-0", &sid_ev);
     pStrToSid(L"S-1-5-18", &sid_sys);
     pStrToSid(L"S-1-5-32-544", &sid_adm);
-    unsigned char bad_sid[12] = { 2, 1, 0,0,0,0,0,1, 0,0,0,0 };
+    _Alignas(8) unsigned char bad_sid[12] = { 2, 1, 0,0,0,0,0,1, 0,0,0,0 };
 
     /* 3a. InitializeSecurityDescriptor */
     static const DWORD sd_revs[] = { 0, 1, 2, 0xFFFFu };
@@ -958,7 +958,7 @@ static void run_sec3_acl_sd_access(void)
     memset(&sd_rev2, 0, sizeof(sd_rev2));
     sd_rev2.Revision = 2;
 
-    unsigned char acl_buf[128];
+    _Alignas(8) unsigned char acl_buf[128];
     pInitAcl((PACL)acl_buf, sizeof(acl_buf), ACL_REVISION);
     pAddAllow((PACL)acl_buf, ACL_REVISION, 0x00000001u, sid_ev);
 
@@ -1122,7 +1122,8 @@ static void run_sec3_acl_sd_access(void)
 
     /* 3d. AddAccessAllowedAce / AddAccessAllowedAceEx / AddAccessDeniedAce */
     {
-        unsigned char a64[64], a8[8];
+        _Alignas(8) unsigned char a64[64];
+        _Alignas(8) unsigned char a8[8];
         struct {
             const char *tag;
             int fn_kind; /* 0=Allow, 1=AllowEx, 2=Deny */
@@ -1166,7 +1167,8 @@ static void run_sec3_acl_sd_access(void)
 
     /* 3e. GetAclInformation (classes 1, 2, 3, 99 x {null0, buf4, buf16}) + GetAce */
     {
-        unsigned char a_one[64], a_empty[64];
+        _Alignas(8) unsigned char a_one[64];
+        _Alignas(8) unsigned char a_empty[64];
         pInitAcl((PACL)a_one, sizeof(a_one), ACL_REVISION);
         pAddAllow((PACL)a_one, ACL_REVISION, 0x00000001u, sid_ev);
         pInitAcl((PACL)a_empty, sizeof(a_empty), ACL_REVISION);
@@ -1183,7 +1185,7 @@ static void run_sec3_acl_sd_access(void)
         };
         for (size_t ci = 0; ci < sizeof(classes) / sizeof(classes[0]); ci++) {
             for (size_t mi = 0; mi < 3; mi++) {
-                unsigned char out[16];
+                _Alignas(8) unsigned char out[16];
                 memset(out, (int)FILL_BYTE, sizeof(out));
                 void *pout = modes[mi].is_null ? NULL : out;
                 volatile BOOL ok = FALSE;
@@ -1255,7 +1257,9 @@ static void run_sec3_acl_sd_access(void)
             pDupTok(h_prim, SecurityIdentification, &h_ident);
         }
 
-        unsigned char acl_allow[64], acl_deny[128], acl_empty[64];
+        _Alignas(8) unsigned char acl_allow[64];
+        _Alignas(8) unsigned char acl_deny[128];
+        _Alignas(8) unsigned char acl_empty[64];
         pInitAcl((PACL)acl_allow, sizeof(acl_allow), ACL_REVISION);
         pAddAllow((PACL)acl_allow, ACL_REVISION, 0x00000001u, sid_ev);
 
@@ -1323,7 +1327,7 @@ static void run_sec3_acl_sd_access(void)
         };
 
         for (size_t i = 0; i < sizeof(ac_cases) / sizeof(ac_cases[0]); i++) {
-            unsigned char pbuf[256];
+            _Alignas(8) unsigned char pbuf[256];
             memset(pbuf, (int)FILL_BYTE, sizeof(pbuf));
             DWORD psz = ac_cases[i].priv_sz;
             DWORD granted = RL_SENTINEL;
@@ -1666,7 +1670,7 @@ static void run_sec5_ncrypt(void)
             SW_NCRYPT_HANDLE huse = (hi == 0) ? h_prov : SW_BAD_UH;
             const char *htag = (hi == 0) ? "prov" : "bad";
             for (size_t mi = 0; mi < 3; mi++) {
-                unsigned char buf[64];
+                _Alignas(8) unsigned char buf[64];
                 memset(buf, (int)FILL_BYTE, sizeof(buf));
                 DWORD res = RL_SENTINEL;
                 PBYTE pbuf = modes[mi].is_null ? NULL : buf;
@@ -1700,7 +1704,7 @@ static void run_sec5_ncrypt(void)
         SW_TRY_DONE();
     }
     {
-        unsigned char buf[64];
+        _Alignas(8) unsigned char buf[64];
         memset(buf, (int)FILL_BYTE, sizeof(buf));
         volatile SECURITY_STATUS st = 0;
         SW_TRY_BEGIN()
@@ -1832,7 +1836,7 @@ static void run_sec6_capi(void)
             DWORD flags = (pp == 1 || pp == 22 || pp == 25 || pp == 26) ? SW_CRYPT_FIRST : 0;
             int var_sz = (pp == 1 || pp == 2 || pp == 6 || pp == 8 || pp == 22 || pp == 36);
             for (size_t mi = 0; mi < 3; mi++) {
-                unsigned char buf[64];
+                _Alignas(8) unsigned char buf[64];
                 memset(buf, (int)FILL_BYTE, sizeof(buf));
                 DWORD len = modes[mi].cb;
                 BYTE *pbuf = modes[mi].is_null ? NULL : buf;
@@ -1901,7 +1905,7 @@ static void run_sec6_capi(void)
                 }
                 SW_HCRYPTHASH huse = (hi == 0) ? hh : SW_BAD_UH;
                 const char *htag = (hi == 0) ? "sha256" : "bad";
-                unsigned char buf[64];
+                _Alignas(8) unsigned char buf[64];
                 memset(buf, (int)FILL_BYTE, sizeof(buf));
                 DWORD len = modes[mi].cb;
                 BYTE *pbuf = modes[mi].is_null ? NULL : buf;
@@ -2003,7 +2007,7 @@ static void run_sec7_sspi(void)
             for (int ci = 0; ci < 2; ci++) {
                 SW_SEC_HANDLE *ctx = (ci == 0) ? &bad_ctx : &zero_ctx;
                 const char *ctag = (ci == 0) ? "bad" : "zero";
-                unsigned char out[512];
+                _Alignas(8) unsigned char out[512];
                 memset(out, (int)FILL_BYTE, sizeof(out));
                 volatile SECURITY_STATUS st = 0;
                 char key[96];
@@ -2019,7 +2023,7 @@ static void run_sec7_sspi(void)
 
         /* NULL context & NULL buffer spot-checks */
         {
-            unsigned char out[64];
+            _Alignas(8) unsigned char out[64];
             memset(out, (int)FILL_BYTE, sizeof(out));
             volatile SECURITY_STATUS st = 0;
             SW_TRY_BEGIN()
@@ -2288,7 +2292,7 @@ static void run_sec8_rpc(void)
                                (opt ? wcslen(opt) : 0);
             snprintf(aux, sizeof(aux), "mask=0x%02x:tlen=%zu", mask, total_len);
             emit_st(key, _exc, _exc_code, (uint32_t)st, aux, mask != 0);
-            if (!_exc && st == 0) {
+            if (!_exc) {
                 if (o)   pFree(&o);
                 if (p)   pFree(&p);
                 if (a)   pFree(&a);
