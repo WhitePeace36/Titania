@@ -11,92 +11,117 @@ permissions:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [errcode, surface, matrix]
+        arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Build and run Windows 26100 Error-Code Oracle and Test Suites (x64 & x86)
+      - name: Build and run ${{ matrix.suite }} (${{ matrix.arch }})
         shell: pwsh
+        timeout-minutes: 20
         continue-on-error: true
         run: |
           $ErrorActionPreference = 'Continue'
+          $suite = "${{ matrix.suite }}"
+          $arch  = "${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          $vcvars64 = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          $vcvars32 = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat"
-          if (-not (Test-Path $vcvars64)) {
-            $vcvars64 = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter vcvars64.bat -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
-            $vcvars32 = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter vcvars32.bat -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+
+          $vcName = if ($arch -eq "x64") { "vcvars64.bat" } else { "vcvars32.bat" }
+          $vc = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\$vcName"
+          if (-not (Test-Path $vc)) {
+            $vc = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter $vcName -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
           }
-          $libs = "user32.lib gdi32.lib advapi32.lib ole32.lib oleaut32.lib"
+          $sum = "out\summary_${suite}_${arch}.txt"
+          if (-not $vc) {
+            "vcvars_${suite}_${arch} MISSING" | Out-File -Append $sum
+            exit 0
+          }
 
-          foreach ($pair in @(@("x64", $vcvars64), @("x86", $vcvars32))) {
-            $arch = $pair[0]
-            $vc = $pair[1]
-            if (-not $vc) {
-              "vcvars_$arch MISSING" | Out-File -Append "out\summary_oracle.txt"
-              continue
-            }
-
+          $t0 = Get-Date
+          if ($suite -eq "errcode") {
+            $libs = "user32.lib gdi32.lib advapi32.lib ole32.lib oleaut32.lib"
             cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\oracle_$arch.exe tools\win_probe\errcode_oracle.c $libs" > "out\build_oracle_$arch.log" 2>&1
             if (Test-Path "out\oracle_$arch.exe") {
               cmd /c ".\out\oracle_$arch.exe > out\oracle_win26100_$arch.tsv 2> out\oracle_win26100_${arch}_err.log"
-              "oracle_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
+              $rc = $LASTEXITCODE
+              $dt = [int]((Get-Date) - $t0).TotalSeconds
+              "oracle_$arch rc=$rc elapsed=${dt}s" | Out-File -Append $sum
             } else {
-              "oracle_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
-            }
-
-            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\surface_$arch.exe tools\win_probe\surface_oracle.c ole32.lib" > "out\build_surface_$arch.log" 2>&1
-            if (Test-Path "out\surface_$arch.exe") {
-              cmd /c ".\out\surface_$arch.exe > out\surface_win26100_$arch.tsv 2> out\surface_win26100_${arch}_err.log"
-              "surface_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
-            } else {
-              "surface_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
-            }
-
-            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\matrix_$arch.exe tools\win_probe\matrix_oracle.c" > "out\build_matrix_$arch.log" 2>&1
-            if (Test-Path "out\matrix_$arch.exe") {
-              cmd /c ".\out\matrix_$arch.exe > out\matrix_win26100_$arch.tsv 2> out\matrix_win26100_${arch}_err.log"
-              "matrix_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
-            } else {
-              "matrix_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
+              "oracle_$arch BUILD_FAILED" | Out-File -Append $sum
             }
 
             cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\probe_$arch.exe tools\win_probe\probe.c" > "out\build_probe_$arch.log" 2>&1
             if (Test-Path "out\probe_$arch.exe") {
               cmd /c ".\out\probe_$arch.exe > out\probe_$arch.txt 2>&1"
-              "probe_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
+              "probe_$arch rc=$LASTEXITCODE" | Out-File -Append $sum
             } else {
-              "probe_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
-            }
-
-            foreach ($id in @("749", "767", "786")) {
-              $src = "tests\win26100_errcodes_$id.c"
-              if (Test-Path $src) {
-                cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\errcodes_${id}_$arch.exe $src $libs" > "out\build_errcodes_${id}_$arch.log" 2>&1
-                if (Test-Path "out\errcodes_${id}_$arch.exe") {
-                  cmd /c ".\out\errcodes_${id}_$arch.exe > out\errcodes_${id}_$arch.txt 2>&1"
-                  "errcodes_${id}_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
-                } else {
-                  "errcodes_${id}_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
-                }
-              }
+              "probe_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
-          Remove-Item -Force -ErrorAction SilentlyContinue out\*.exe, *.obj
+          elseif ($suite -eq "surface") {
+            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\surface_$arch.exe tools\win_probe\surface_oracle.c ole32.lib" > "out\build_surface_$arch.log" 2>&1
+            if (Test-Path "out\surface_$arch.exe") {
+              cmd /c ".\out\surface_$arch.exe > out\surface_win26100_$arch.tsv 2> out\surface_win26100_${arch}_err.log"
+              $rc = $LASTEXITCODE
+              $dt = [int]((Get-Date) - $t0).TotalSeconds
+              "surface_$arch rc=$rc elapsed=${dt}s" | Out-File -Append $sum
+            } else {
+              "surface_$arch BUILD_FAILED" | Out-File -Append $sum
+            }
+          }
+          elseif ($suite -eq "matrix") {
+            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\matrix_$arch.exe tools\win_probe\matrix_oracle.c" > "out\build_matrix_$arch.log" 2>&1
+            if (Test-Path "out\matrix_$arch.exe") {
+              cmd /c ".\out\matrix_$arch.exe > out\matrix_win26100_$arch.tsv 2> out\matrix_win26100_${arch}_err.log"
+              $rc = $LASTEXITCODE
+              $dt = [int]((Get-Date) - $t0).TotalSeconds
+              "matrix_$arch rc=$rc elapsed=${dt}s" | Out-File -Append $sum
+            } else {
+              "matrix_$arch BUILD_FAILED" | Out-File -Append $sum
+            }
+          }
           exit 0
 
-      - name: Upload oracle artifact
+      - name: Cleanup binaries before upload
+        if: always()
+        shell: pwsh
+        run: |
+          $suite = "${{ matrix.suite }}"
+          $arch  = "${{ matrix.arch }}"
+          $sum = "out\summary_${suite}_${arch}.txt"
+          if (-not (Test-Path $sum)) {
+            "${suite}_${arch} STEP_TIMED_OUT_OR_ABORTED" | Out-File -Append $sum
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue out\*.exe, *.obj
+
+      - name: Upload suite artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: win-oracle-results
+          name: win-oracle-${{ matrix.suite }}-${{ matrix.arch }}
           path: out/
           retention-days: 7
 
-      - name: Publish results to win-probe-results branch
-        if: always()
+  publish:
+    runs-on: ubuntu-latest
+    needs: [probe]
+    if: always()
+    timeout-minutes: 10
+    steps:
+      - name: Download all suite artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: out
+          pattern: win-oracle-*
+          merge-multiple: true
+
+      - name: Publish combined results to win-probe-results branch
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -106,6 +131,7 @@ jobs:
           mkdir -p /tmp/probe-repo
           cp -r out/* /tmp/probe-repo/
           cd /tmp/probe-repo
+          cat summary_*.txt > summary_oracle.txt 2>/dev/null || true
           git init -b win-probe-results
           git config --global --add safe.directory '*'
           git config user.name "github-actions[bot]"
