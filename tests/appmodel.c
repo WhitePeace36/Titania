@@ -220,12 +220,11 @@ int main(void)
         CHECK(!SetupDiGetDeviceInterfaceAlias((HANDLE)(ULONG_PTR)0x1234, NULL, &g, &b) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
 
-    /* the other policies of a desktop app (topic 251): codecs All (0) in kernel32 and kernelbase, file access Full (0)
-     * and lifecycle Unmanaged (0) in kernelbase only; every token, a NULL policy is ERROR_INVALID_PARAMETER */
+    /* the other policies of a desktop app (topic 251; Win11 26100 exports all AppPolicyGet* from kernel32 -> kernelbase) */
     {
         typedef LONG (WINAPI *Policy_t)(HANDLE, int *);
         static const struct { const char *name; BOOL k32; } pol[] = {
-            { "AppPolicyGetMediaFoundationCodecLoading", TRUE }, { "AppPolicyGetCreateFileAccess", FALSE }, { "AppPolicyGetLifecycleManagement", FALSE } };
+            { "AppPolicyGetMediaFoundationCodecLoading", TRUE }, { "AppPolicyGetCreateFileAccess", TRUE }, { "AppPolicyGetLifecycleManagement", TRUE } };
         for (int i = 0; i < 3; i++) {
             Policy_t f = (Policy_t)fn("kernelbase.dll", pol[i].name);
             void *k = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), pol[i].name);
@@ -253,11 +252,11 @@ int main(void)
             CHECK(GetCurrentApplicationUserModelId(&len, NULL) == ERROR_INVALID_PARAMETER);
         }
     }
-    /* AppPolicyGetClrCompat (kernelbase only; topic 231: it was missing): a desktop app is ClassicDesktop (1) */
+    /* AppPolicyGetClrCompat (kernel32 forwards to kernelbase on Win11 26100): a desktop app is ClassicDesktop (1) */
     {
         typedef LONG (WINAPI *ClrCompat_t)(HANDLE, int *);
         ClrCompat_t AppPolicyGetClrCompat = (ClrCompat_t)fn("kernelbase.dll", "AppPolicyGetClrCompat");
-        CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "AppPolicyGetClrCompat") == NULL);   /* not a kernel32 export */
+        CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "AppPolicyGetClrCompat") != NULL);
         if (AppPolicyGetClrCompat) {
             int v = -1;
             CHECK(AppPolicyGetClrCompat((HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */, &v) == ERROR_SUCCESS && v == 1);

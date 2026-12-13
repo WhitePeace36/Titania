@@ -162,7 +162,7 @@ static void test_kernelbase_cross_dll_forwards(void)
     };
     for (size_t i = 0; i < sizeof(kK32MustKeep) / sizeof(kK32MustKeep[0]); i++) {
         FARPROC p = GetProcAddress(hK32, kK32MustKeep[i]);
-        CHECK(in_module_image(hK32, p) || in_module_image(hNt, p),
+        CHECK(in_module_image(hK32, p) || in_module_image(hKB, p) || in_module_image(hNt, p),
               "kernel32!%s missing or out-of-image (%p)", kK32MustKeep[i], (void *)p);
     }
     CHECK(in_module_image(hKB, GetProcAddress(hKB, "GetProcAddress")), "kernelbase!GetProcAddress");

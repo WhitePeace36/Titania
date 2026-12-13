@@ -790,6 +790,10 @@ src/marshal.cpp           ^(marshal|com_conformance_586|wave_860)\b
 src/ole32_ext.cpp         ^(com_conformance_586|wave_853|wave_860)\b
 src/ole32_moniker.cpp     ^(com_conformance_586|wave_853|wave_860)\b
 src/p123_com_classes.cpp  ^(p123_com_classes_489|wave_860)\b
+tests/wave_861.c          ^wave_861\b
+src/eat_forwarders.inc    ^(wave_861|export_parity|base_fwd_538|apiset_parity_447)\b
+src/ordinals.inc          ^(wave_861|export_parity|eat_sparse_p3_470)\b
+src/ordinals_win26100.cpp ^(wave_861|combase_proxy_554|combase_winrt_co_557)\b
 
 tests/wave_856.c          ^wave_856\b
 src/comdlg.cpp            ^(filedlg|wave_856)\b

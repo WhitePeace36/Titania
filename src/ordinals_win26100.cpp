@@ -294,7 +294,7 @@ TT_EXPORTS("urlmon", ord26100_urlmon,
     ORD_X(605, ord_hr_0), ORD_X(606, ord_hr_0), ORD_X(607, ord_hr_0),
 )
 
-/* combase.dll: +142 x64 / +122 x86 ordinal-only exports */
+/* combase.dll: +142 x64 / +142 x86 ordinal-only exports */
 TT_EXPORTS("combase", ord26100_combase,
     ORD_X(1, ord_hr_0), ORD_X(63, ord_hr_0), ORD_X(64, ord_hr_0), ORD_X(65, ord_hr_0),
     ORD_X(66, ord_hr_0), ORD_X(67, ord_hr_0), ORD_X(68, ord_hr_0), ORD_X(69, ord_hr_0),
@@ -324,19 +324,16 @@ TT_EXPORTS("combase", ord26100_combase,
     ORD_X(191, ord_hr_0), ORD_X(192, ord_hr_0), ORD_X(193, ord_hr_0), ORD_X(194, ord_hr_0),
     ORD_X(195, ord_hr_0), ORD_X(196, ord_hr_0), ORD_X(197, ord_hr_0), ORD_X(198, ord_hr_0),
     ORD_X(199, ord_hr_0), ORD_X(200, ord_hr_0), ORD_X(201, ord_hr_0), ORD_X(202, ord_hr_0),
-    ORD_X(203, ord_hr_0), ORD_X(204, ord_hr_0), ORD_X(225, ord_hr_0), ORD_X(226, ord_hr_0),
-    ORD_X(227, ord_hr_0), ORD_X(228, ord_hr_0), ORD_X(229, ord_hr_0), ORD_X(230, ord_hr_0),
-    ORD_X(231, ord_hr_0), ORD_X(232, ord_hr_0),
-)
-#if TT_64
-TT_EXPORTS("combase", ord26100_combase_64,
+    ORD_X(203, ord_hr_0), ORD_X(204, ord_hr_0),
     ORD_X(205, ord_hr_0), ORD_X(206, ord_hr_0), ORD_X(207, ord_hr_0), ORD_X(208, ord_hr_0),
     ORD_X(209, ord_hr_0), ORD_X(210, ord_hr_0), ORD_X(211, ord_hr_0), ORD_X(212, ord_hr_0),
     ORD_X(213, ord_hr_0), ORD_X(214, ord_hr_0), ORD_X(215, ord_hr_0), ORD_X(216, ord_hr_0),
     ORD_X(217, ord_hr_0), ORD_X(218, ord_hr_0), ORD_X(219, ord_hr_0), ORD_X(220, ord_hr_0),
     ORD_X(221, ord_hr_0), ORD_X(222, ord_hr_0), ORD_X(223, ord_hr_0), ORD_X(224, ord_hr_0),
+    ORD_X(225, ord_hr_0), ORD_X(226, ord_hr_0),
+    ORD_X(227, ord_hr_0), ORD_X(228, ord_hr_0), ORD_X(229, ord_hr_0), ORD_X(230, ord_hr_0),
+    ORD_X(231, ord_hr_0), ORD_X(232, ord_hr_0),
 )
-#endif
 
 /* user32.dll: +162 x64 / +162 x86 ordinal-only exports */
 TT_EXPORTS("user32", ord26100_user32,
@@ -398,18 +395,15 @@ TT_EXPORTS("propsys", ord26100_propsys,
     ORD_X(444, ord_hr_0), ORD_X(445, ord_hr_0), ORD_X(446, ord_hr_0), ORD_X(447, ord_hr_0),
 )
 
-/* dbghelp.dll: +16 x64 / +20 x86 ordinal-only exports */
+/* dbghelp.dll: +20 x64 / +20 x86 ordinal-only exports */
 TT_EXPORTS("dbghelp", ord26100_dbghelp,
     ORD_X(1101, ord_w32_0), ORD_X(1102, ord_w32_0), ORD_X(1103, ord_w32_0), ORD_X(1104, ord_w32_0),
     ORD_X(1105, ord_w32_0), ORD_X(1106, ord_w32_0), ORD_X(1107, ord_w32_0), ORD_X(1108, ord_w32_0),
-    ORD_X(1109, ord_w32_0), ORD_X(1110, ord_w32_0), ORD_X(1115, ord_w32_0), ORD_X(1116, ord_w32_0),
+    ORD_X(1109, ord_w32_0), ORD_X(1110, ord_w32_0),
+    ORD_X(1111, ord_w32_0), ORD_X(1112, ord_w32_0), ORD_X(1113, ord_w32_0), ORD_X(1114, ord_w32_0),
+    ORD_X(1115, ord_w32_0), ORD_X(1116, ord_w32_0),
     ORD_X(1117, ord_w32_0), ORD_X(1118, ord_w32_0), ORD_X(1119, ord_w32_0), ORD_X(1120, ord_w32_0),
 )
-#if !TT_64
-TT_EXPORTS("dbghelp", ord26100_dbghelp_86,
-    ORD_X(1111, ord_w32_0), ORD_X(1112, ord_w32_0), ORD_X(1113, ord_w32_0), ORD_X(1114, ord_w32_0),
-)
-#endif
 
 /* gdi32.dll: +14 x64 / +14 x86 ordinal-only exports */
 TT_EXPORTS("gdi32", ord26100_gdi32,
