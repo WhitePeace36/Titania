@@ -3121,6 +3121,7 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         if (size != 1u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
         if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         *(BYTE *)info = 0;
         return TRUE;
     }
@@ -3128,6 +3129,7 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
         if (size != 4u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         *(DWORD *)info = 0xFFFFFFFE;   /* PROTECTION_LEVEL_NONE */
         return TRUE;
     }
@@ -3139,6 +3141,7 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         extern int tt_process_is_32bit(HANDLE h);
         int is32 = tt_process_is_32bit(p);
         if (is32 < 0) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         USHORT m = is32 ? 0x14C : 0x8664;
         ((USHORT *)info)[0] = m; ((USHORT *)info)[1] = 0; ((DWORD *)info)[1] = (DWORD)machine_attributes(m);
         return TRUE;
@@ -3146,6 +3149,7 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
     if (cls == 11 /* ProcessMaxOverridePrefetchParameter */) {
         if (size != 4u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (!TT_64 || !info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         *(DWORD *)info = 1u;
         return TRUE;
     }
@@ -3169,9 +3173,14 @@ static BOOL mitigation_nt(bool set, HANDLE p, int policy, DWORD *flags)
 static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf, SIZE_T len)
 {
     if (!buf || policy < 0 || policy > 18 || (policy == 5 ? len != 8 && len != 16 : len != (policy == 0 ? 8u : 4u))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (policy == 5) { memset(buf, 0, len); return TRUE; }         /* ProcessMitigationOptionsMask: system-wide, ignores handle */
+    if (policy == 5) {
+        if (!tt_mem_writable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        memset(buf, 0, len);
+        return TRUE;
+    }         /* ProcessMitigationOptionsMask: system-wide, ignores handle */
     if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* ProcessUserPointerAuthPolicy: ARM64 only */
+    if (!tt_mem_writable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
     memset(buf, 0, len);
     /* DEP: Enable | DisableAtlThunkEmulation (Titania emulates no ATL thunks), Permanent */
     if (policy == 0) { ((DWORD *)buf)[0] = 1 | 2; ((BOOLEAN *)buf)[4] = TRUE; return TRUE; }

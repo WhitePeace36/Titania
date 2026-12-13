@@ -1225,6 +1225,7 @@ static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD 
         v[0] = (ULONG)(t->priority == -15 || p < lo ? lo : t->priority == 15 || p > hi ? hi : p);
     }
     else if (cls == 3) { v[0] = 1; v[1] = __atomic_load_n(&t->throttle[0], __ATOMIC_RELAXED); v[2] = __atomic_load_n(&t->throttle[1], __ATOMIC_RELAXED); }
+    if (!tt_mem_writable(info, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memcpy(info, v, size);
     return TRUE;
 }
