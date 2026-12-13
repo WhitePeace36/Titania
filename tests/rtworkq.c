@@ -619,7 +619,7 @@ static void test_mmcss_join_deadline(void)
     CHECK(pRtwqBeginRegisterWorkQueueWithMMCSS(q, L"Pro Audio", 0, 2, &cb.iface, NULL) == S_OK);
     CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_res != NULL);
     DWORD tid = 0;
-    CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(NULL, &tid) == E_INVALIDARG);
+    CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(NULL, &tid) == E_POINTER);
     /* L2: unregister cannot accept a register result */
     CHECK(pRtwqEndUnregisterWorkQueueWithMMCSS(cb.last_res) == E_INVALIDARG);
     CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(cb.last_res, &tid) == S_OK && tid != 0);
@@ -647,7 +647,7 @@ static void test_mmcss_join_deadline(void)
     CHECK(pRtwqBeginUnregisterWorkQueueWithMMCSS(q, NULL, NULL) == E_INVALIDARG);
     CHECK(pRtwqBeginUnregisterWorkQueueWithMMCSS(q, &cb.iface, NULL) == S_OK);
     CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_res != NULL);
-    CHECK(pRtwqEndUnregisterWorkQueueWithMMCSS(NULL) == E_INVALIDARG);
+    CHECK(pRtwqEndUnregisterWorkQueueWithMMCSS(NULL) == E_POINTER);
     /* L2: register cannot accept an unregister result */
     CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(cb.last_res, &tid) == E_INVALIDARG);
     CHECK(pRtwqEndUnregisterWorkQueueWithMMCSS(cb.last_res) == S_OK);

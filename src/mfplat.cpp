@@ -21,8 +21,6 @@
 
 /* ================================================================== startup */
 
-static LONG g_mf_platform_mmcss_refs = 0;
-
 bool tt_mf_started(void) { return tt_rtwq_started(); }
 static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
 {
@@ -30,12 +28,7 @@ static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
     if ((version >> 16) > 2) return MF_E_BAD_STARTUP_VERSION;
     return tt_rtwq_startup();
 }
-static WINAPI HRESULT tt_MFShutdown(void)
-{
-    HRESULT hr = tt_rtwq_shutdown();
-    if (!tt_mf_started()) __atomic_store_n(&g_mf_platform_mmcss_refs, 0, __ATOMIC_RELEASE);
-    return hr;
-}
+static WINAPI HRESULT tt_MFShutdown(void) { return tt_rtwq_shutdown(); }
 static WINAPI HRESULT tt_MFLockPlatform(void) { return tt_rtwq_lock_platform(); }
 static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
 
@@ -553,59 +546,36 @@ static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMF
 }
 static WINAPI HRESULT tt_MFCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
 {
-    if (!out) return E_POINTER;
     return tt_rtwq_create_async_result(obj, cb, state, out);
 }
-static WINAPI HRESULT tt_MFInvokeCallback(IMFAsyncResult_ *result) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_invoke_callback(result); }
-static WINAPI HRESULT tt_MFPutWorkItemEx(DWORD queue, IMFAsyncResult_ *result) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_put_work_item(queue, 0, result); }
-static WINAPI HRESULT tt_MFPutWorkItemEx2(DWORD queue, LONG priority, IMFAsyncResult_ *result) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_put_work_item(queue, priority, result); }
-static WINAPI HRESULT tt_MFPutWorkItem(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_put_work_item_cb(queue, 0, cb, state); }
-static WINAPI HRESULT tt_MFPutWorkItem2(DWORD queue, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_put_work_item_cb(queue, priority, cb, state); }
-static WINAPI HRESULT tt_MFAllocateWorkQueueEx(int type, DWORD *queue) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_allocate_work_queue(type, queue); }
-static WINAPI HRESULT tt_MFAllocateWorkQueue(DWORD *queue) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_allocate_work_queue(0, queue); }
-static WINAPI HRESULT tt_MFAllocateSerialWorkQueue(DWORD target_queue, DWORD *queue) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_allocate_serial_work_queue(target_queue, queue); }
+static WINAPI HRESULT tt_MFInvokeCallback(IMFAsyncResult_ *result) { return tt_rtwq_invoke_callback(result); }
+static WINAPI HRESULT tt_MFPutWorkItemEx(DWORD queue, IMFAsyncResult_ *result) { return tt_rtwq_put_work_item(queue, 0, result); }
+static WINAPI HRESULT tt_MFPutWorkItemEx2(DWORD queue, LONG priority, IMFAsyncResult_ *result) { return tt_rtwq_put_work_item(queue, priority, result); }
+static WINAPI HRESULT tt_MFPutWorkItem(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_put_work_item_cb(queue, 0, cb, state); }
+static WINAPI HRESULT tt_MFPutWorkItem2(DWORD queue, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_put_work_item_cb(queue, priority, cb, state); }
+static WINAPI HRESULT tt_MFAllocateWorkQueueEx(int type, DWORD *queue) { return tt_rtwq_allocate_work_queue(type, queue); }
+static WINAPI HRESULT tt_MFAllocateWorkQueue(DWORD *queue) { return tt_rtwq_allocate_work_queue(0, queue); }
+static WINAPI HRESULT tt_MFAllocateSerialWorkQueue(DWORD target_queue, DWORD *queue) { return tt_rtwq_allocate_serial_work_queue(target_queue, queue); }
 static WINAPI HRESULT tt_MFLockWorkQueue(DWORD queue) { return tt_rtwq_lock_work_queue(queue); }
 static WINAPI HRESULT tt_MFUnlockWorkQueue(DWORD queue) { return tt_rtwq_unlock_work_queue(queue); }
-static WINAPI HRESULT tt_MFLockSharedWorkQueue(const WCHAR *usageclass, LONG priority, DWORD *taskid, DWORD *queue) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_lock_shared_work_queue(usageclass, priority, taskid, queue); }
-static WINAPI HRESULT tt_MFJoinWorkQueue(DWORD queue, HANDLE hFile, HANDLE *cookie) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_join_work_queue(queue, hFile, cookie); }
-static WINAPI HRESULT tt_MFUnjoinWorkQueue(DWORD queue, HANDLE cookie)
-{
-    if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    HRESULT hr = tt_rtwq_unjoin_work_queue(queue, cookie);
-    if (hr == MF_E_INVALID_WORKQUEUE && queue < 0x10000u) return MF_E_NOT_FOUND;
-    return hr;
-}
-static WINAPI HRESULT tt_MFBeginRegisterWorkQueueWithMMCSS(DWORD queue, const WCHAR *usage_class, DWORD taskid, IMFAsyncCallback_ *cb, tt::IUnknown *state) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_begin_register_work_queue_with_mmcss(queue, usage_class, taskid, 0, cb, state); }
-static WINAPI HRESULT tt_MFBeginRegisterWorkQueueWithMMCSSEx(DWORD queue, const WCHAR *usage_class, DWORD taskid, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_begin_register_work_queue_with_mmcss(queue, usage_class, taskid, priority, cb, state); }
-static WINAPI HRESULT tt_MFEndRegisterWorkQueueWithMMCSS(IMFAsyncResult_ *result, DWORD *taskid) { if (!result) return E_POINTER; return tt_rtwq_end_register_work_queue_with_mmcss(result, taskid); }
-static WINAPI HRESULT tt_MFBeginUnregisterWorkQueueWithMMCSS(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_begin_unregister_work_queue_with_mmcss(queue, cb, state); }
-static WINAPI HRESULT tt_MFEndUnregisterWorkQueueWithMMCSS(IMFAsyncResult_ *result) { if (!result) return E_POINTER; return tt_rtwq_end_unregister_work_queue_with_mmcss(result); }
-static WINAPI HRESULT tt_MFGetWorkQueueMMCSSClass(DWORD queue, WCHAR *mmcss_class, DWORD *length) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_get_work_queue_mmcss_class(queue, mmcss_class, length); }
-static WINAPI HRESULT tt_MFGetWorkQueueMMCSSPriority(DWORD queue, LONG *priority) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_get_work_queue_mmcss_priority(queue, priority); }
-static WINAPI HRESULT tt_MFGetWorkQueueMMCSSTaskId(DWORD queue, DWORD *taskid) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_get_work_queue_mmcss_task_id(queue, taskid); }
-static WINAPI HRESULT tt_MFRegisterPlatformWithMMCSS(const WCHAR *usage_class, DWORD *taskid, LONG priority)
-{
-    if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    HRESULT hr = tt_rtwq_register_platform_with_mmcss(usage_class, taskid, priority);
-    if (hr >= 0) __atomic_add_fetch(&g_mf_platform_mmcss_refs, 1, __ATOMIC_ACQ_REL);
-    return hr;
-}
-static WINAPI HRESULT tt_MFUnregisterPlatformFromMMCSS(void)
-{
-    LONG cur = __atomic_load_n(&g_mf_platform_mmcss_refs, __ATOMIC_ACQUIRE);
-    while (cur > 0) {
-        if (__atomic_compare_exchange_n(&g_mf_platform_mmcss_refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (cur == 1) return tt_rtwq_unregister_platform_from_mmcss();
-            return tt_mf_started() ? S_OK : MF_E_SHUTDOWN;
-        }
-    }
-    return MF_E_NOT_INITIALIZED;
-}
-static WINAPI HRESULT tt_MFScheduleWorkItemEx(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_schedule_work_item(result, timeout, key); }
-static WINAPI HRESULT tt_MFScheduleWorkItem(IMFAsyncCallback_ *cb, tt::IUnknown *state, LONGLONG timeout, ULONGLONG *key) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_schedule_work_item_cb(cb, state, timeout, key); }
-static WINAPI HRESULT tt_MFPutWaitingWorkItem(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key) { if (!tt_mf_started()) return MF_E_SHUTDOWN; return tt_rtwq_put_waiting_work_item(event, priority, result, key); }
+static WINAPI HRESULT tt_MFLockSharedWorkQueue(const WCHAR *usageclass, LONG priority, DWORD *taskid, DWORD *queue) { return tt_rtwq_lock_shared_work_queue(usageclass, priority, taskid, queue); }
+static WINAPI HRESULT tt_MFJoinWorkQueue(DWORD queue, HANDLE hFile, HANDLE *cookie) { return tt_rtwq_join_work_queue(queue, hFile, cookie); }
+static WINAPI HRESULT tt_MFUnjoinWorkQueue(DWORD queue, HANDLE cookie) { return tt_rtwq_unjoin_work_queue(queue, cookie); }
+static WINAPI HRESULT tt_MFBeginRegisterWorkQueueWithMMCSS(DWORD queue, const WCHAR *usage_class, DWORD taskid, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_begin_register_work_queue_with_mmcss(queue, usage_class, taskid, 0, cb, state); }
+static WINAPI HRESULT tt_MFBeginRegisterWorkQueueWithMMCSSEx(DWORD queue, const WCHAR *usage_class, DWORD taskid, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_begin_register_work_queue_with_mmcss(queue, usage_class, taskid, priority, cb, state); }
+static WINAPI HRESULT tt_MFEndRegisterWorkQueueWithMMCSS(IMFAsyncResult_ *result, DWORD *taskid) { return tt_rtwq_end_register_work_queue_with_mmcss(result, taskid); }
+static WINAPI HRESULT tt_MFBeginUnregisterWorkQueueWithMMCSS(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_begin_unregister_work_queue_with_mmcss(queue, cb, state); }
+static WINAPI HRESULT tt_MFEndUnregisterWorkQueueWithMMCSS(IMFAsyncResult_ *result) { return tt_rtwq_end_unregister_work_queue_with_mmcss(result); }
+static WINAPI HRESULT tt_MFGetWorkQueueMMCSSClass(DWORD queue, WCHAR *mmcss_class, DWORD *length) { return tt_rtwq_get_work_queue_mmcss_class(queue, mmcss_class, length); }
+static WINAPI HRESULT tt_MFGetWorkQueueMMCSSPriority(DWORD queue, LONG *priority) { return tt_rtwq_get_work_queue_mmcss_priority(queue, priority); }
+static WINAPI HRESULT tt_MFGetWorkQueueMMCSSTaskId(DWORD queue, DWORD *taskid) { return tt_rtwq_get_work_queue_mmcss_task_id(queue, taskid); }
+static WINAPI HRESULT tt_MFRegisterPlatformWithMMCSS(const WCHAR *usage_class, DWORD *taskid, LONG priority) { return tt_rtwq_register_platform_with_mmcss(usage_class, taskid, priority); }
+static WINAPI HRESULT tt_MFUnregisterPlatformFromMMCSS(void) { return tt_rtwq_unregister_platform_from_mmcss(); }
+static WINAPI HRESULT tt_MFScheduleWorkItemEx(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key) { return tt_rtwq_schedule_work_item(result, timeout, key); }
+static WINAPI HRESULT tt_MFScheduleWorkItem(IMFAsyncCallback_ *cb, tt::IUnknown *state, LONGLONG timeout, ULONGLONG *key) { return tt_rtwq_schedule_work_item_cb(cb, state, timeout, key); }
+static WINAPI HRESULT tt_MFPutWaitingWorkItem(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key) { return tt_rtwq_put_waiting_work_item(event, priority, result, key); }
 static WINAPI HRESULT tt_MFCancelWorkItem(ULONGLONG key) { return tt_rtwq_cancel_work_item(key); }
-static WINAPI HRESULT tt_MFAddPeriodicCallback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key) { if (!cb) return key ? E_INVALIDARG : E_POINTER; return tt_rtwq_add_periodic_callback(cb, ctx, key); }
+static WINAPI HRESULT tt_MFAddPeriodicCallback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key) { return tt_rtwq_add_periodic_callback(cb, ctx, key); }
 static WINAPI HRESULT tt_MFRemovePeriodicCallback(DWORD key) { return tt_rtwq_remove_periodic_callback(key); }
 static WINAPI HRESULT tt_MFGetTimerPeriodicity(DWORD *period) { if (!tt_mf_started()) return MF_E_SHUTDOWN; if (!period) return E_POINTER; *period = 10; return S_OK; }
 

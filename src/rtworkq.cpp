@@ -295,6 +295,7 @@ DWORD next_queue = 0x10000;   /* private queues: MFASYNC_CALLBACK_QUEUE_PRIVATE_
 MmcssInfo sys_mmcss[8];       /* MMCSS metadata for system queues 0..7 (under queues_lock) */
 int sys_mmcss_active[8];      /* atomic mirror of sys_mmcss[i].registered */
 MmcssInfo platform_mmcss;     /* platform-level MMCSS (under queues_lock) */
+LONG platform_mmcss_refs = 0; /* nested RegisterPlatformWithMMCSS count (under queues_lock) */
 bool sys_long_running[8];
 
 /* Priority-ordered insertion: higher priority runs first; equal priority preserves FIFO order. */
@@ -998,6 +999,7 @@ HRESULT tt_rtwq_shutdown(void)
             tt::ScopedLock l(queues_lock);
             remaining.swap(user_queues);
             platform_mmcss = {};
+            platform_mmcss_refs = 0;
             for (int i = 0; i < 8; i++) {
                 sys_mmcss[i] = {};
                 __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
@@ -1036,7 +1038,7 @@ HRESULT tt_rtwq_unlock_platform(void)
 
 HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out) return E_POINTER;
     *out = nullptr;
     AsyncResult *r = new (std::nothrow) AsyncResult(obj, cb, state);
     if (!r) return E_OUTOFMEMORY;
@@ -1075,6 +1077,7 @@ void tt_rtwq_invoke_callback_take(IMFAsyncResult_ *r)
 
 HRESULT tt_rtwq_invoke_callback(IMFAsyncResult_ *result)
 {
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_INVALIDARG;
     if (!result_callback(result)) return E_INVALIDARG;
     result->AddRef();
@@ -1084,9 +1087,9 @@ HRESULT tt_rtwq_invoke_callback(IMFAsyncResult_ *result)
 
 HRESULT tt_rtwq_put_work_item(DWORD queue, LONG priority, IMFAsyncResult_ *result)
 {
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_INVALIDARG;
     if (!result_callback(result)) return E_INVALIDARG;
-    if (!platform_active()) return RTWQ_E_SHUTDOWN;
     result->AddRef();
     HRESULT hr = put_result(queue, result, priority);
     if (hr < 0) result->Release();
@@ -1095,8 +1098,8 @@ HRESULT tt_rtwq_put_work_item(DWORD queue, LONG priority, IMFAsyncResult_ *resul
 
 HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
-    if (!cb) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!cb) return E_INVALIDARG;
     AsyncResult *r = new AsyncResult(nullptr, cb, state);
     HRESULT hr = put_result(queue, r, priority);
     if (hr < 0) r->Release();
@@ -1105,8 +1108,8 @@ HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *
 
 HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
 {
-    if (!queue) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!queue) return E_INVALIDARG;
     if (type != WQ_WINDOW && type != WQ_MULTITHREADED) type = WQ_STANDARD;
     UserQueue *q = new UserQueue;
     q->type = type;
@@ -1124,8 +1127,8 @@ HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
 
 HRESULT tt_rtwq_allocate_serial_work_queue(DWORD target_queue, DWORD *queue)
 {
-    if (!queue) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!queue) return E_INVALIDARG;
     HRESULT hr = tt_rtwq_lock_work_queue(target_queue);
     if (hr < 0) return hr;
     UserQueue *q = new UserQueue;
@@ -1170,9 +1173,9 @@ HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
 
 HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, DWORD *taskid, DWORD *queue)
 {
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!usageclass || !queue) return E_POINTER;
     if (!*usageclass && taskid) return E_INVALIDARG;
-    if (!platform_active()) return RTWQ_E_SHUTDOWN;
     tt::ScopedLock l(queues_lock);
     for (UserQueue *q : user_queues) {
         if (!q->is_shared) continue;
@@ -1206,8 +1209,8 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
 
 HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key)
 {
-    if (!result) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!result) return E_INVALIDARG;
     TimedItem *it = new TimedItem{ KEY_SCHEDULED | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1, 0 };
     result->AddRef();
     it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
@@ -1235,8 +1238,8 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
 
 HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state, LONGLONG timeout, ULONGLONG *key)
 {
-    if (!cb) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!cb) return E_INVALIDARG;
     IMFAsyncResult_ *r = new AsyncResult(nullptr, cb, state);
     HRESULT hr = tt_rtwq_schedule_work_item(r, timeout, key);
     r->Release();
@@ -1245,8 +1248,8 @@ HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state
 
 HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key)
 {
-    if (!result) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!result) return E_INVALIDARG;
     TimedItem *it = new TimedItem{ KEY_WAITING | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1, priority };
     result->AddRef();
     if (event) {
@@ -1276,7 +1279,7 @@ HRESULT tt_rtwq_cancel_work_item(ULONGLONG key)
 
 HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key)
 {
-    if (!cb) return E_INVALIDARG;
+    if (!cb) return key ? E_INVALIDARG : E_POINTER;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     DWORD seq = alloc_timed_seq();
     TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0 };
@@ -1307,8 +1310,8 @@ HRESULT tt_rtwq_remove_periodic_callback(DWORD key)
 
 HRESULT tt_rtwq_join_work_queue(DWORD queue, HANDLE hFile, HANDLE *cookie)
 {
-    if (!hFile || hFile == (HANDLE)(intptr_t)-1 || !cookie) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!hFile || hFile == (HANDLE)(intptr_t)-1 || !cookie) return E_INVALIDARG;
     HRESULT hr = tt_rtwq_lock_work_queue(queue);
     if (hr < 0) return hr;
     HANDLE tok = nullptr;
@@ -1326,9 +1329,9 @@ HRESULT tt_rtwq_join_work_queue(DWORD queue, HANDLE hFile, HANDLE *cookie)
 
 HRESULT tt_rtwq_unjoin_work_queue(DWORD queue, HANDLE cookie)
 {
-    if (!cookie) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!valid_queue_id(queue)) return RTWQ_E_INVALID_WORKQUEUE;
+    if (!cookie) return E_INVALIDARG;
+    if (!valid_queue_id(queue)) return queue < 0x10000u ? RTWQ_E_NOT_FOUND : RTWQ_E_INVALID_WORKQUEUE;
     bool found = false;
     {
         tt::ScopedLock l(aux_lock);
@@ -1347,8 +1350,8 @@ HRESULT tt_rtwq_unjoin_work_queue(DWORD queue, HANDLE cookie)
 
 HRESULT tt_rtwq_get_work_queue_mmcss_class(DWORD queue, WCHAR *mmcss_class, DWORD *length)
 {
-    if (!length) return E_POINTER;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!length) return E_POINTER;
     WCHAR tmp[MMCSS_CLASS_MAX];
     {
         tt::ScopedLock l(queues_lock);
@@ -1372,8 +1375,8 @@ HRESULT tt_rtwq_get_work_queue_mmcss_class(DWORD queue, WCHAR *mmcss_class, DWOR
 
 HRESULT tt_rtwq_get_work_queue_mmcss_priority(DWORD queue, LONG *priority)
 {
-    if (!priority) return E_POINTER;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!priority) return E_POINTER;
     tt::ScopedLock l(queues_lock);
     MmcssInfo *info = queue_mmcss_locked(queue, true);
     if (!info) return RTWQ_E_INVALID_WORKQUEUE;
@@ -1383,8 +1386,8 @@ HRESULT tt_rtwq_get_work_queue_mmcss_priority(DWORD queue, LONG *priority)
 
 HRESULT tt_rtwq_get_work_queue_mmcss_task_id(DWORD queue, DWORD *taskid)
 {
-    if (!taskid) return E_POINTER;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!taskid) return E_POINTER;
     tt::ScopedLock l(queues_lock);
     MmcssInfo *info = queue_mmcss_locked(queue, true);
     if (!info) return RTWQ_E_INVALID_WORKQUEUE;
@@ -1395,8 +1398,8 @@ HRESULT tt_rtwq_get_work_queue_mmcss_task_id(DWORD queue, DWORD *taskid)
 HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *mmcss_class, DWORD taskid, LONG priority,
                                                      IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
-    if (!mmcss_class || !cb) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!mmcss_class || !cb) return E_INVALIDARG;
     DWORD tid = *mmcss_class ? taskid : 0;
     {
         tt::ScopedLock l(queues_lock);
@@ -1421,7 +1424,7 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
 
 HRESULT tt_rtwq_end_register_work_queue_with_mmcss(IMFAsyncResult_ *result, DWORD *taskid)
 {
-    if (!result) return E_INVALIDARG;
+    if (!result) return E_POINTER;
     tt::IUnknown *obj = nullptr;
     if (result->GetObject(&obj) < 0 || !obj) return E_INVALIDARG;
     MmcssOp *op = nullptr;
@@ -1436,8 +1439,8 @@ HRESULT tt_rtwq_end_register_work_queue_with_mmcss(IMFAsyncResult_ *result, DWOR
 
 HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
-    if (!cb) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!cb) return E_INVALIDARG;
     {
         tt::ScopedLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
@@ -1456,7 +1459,7 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
 
 HRESULT tt_rtwq_end_unregister_work_queue_with_mmcss(IMFAsyncResult_ *result)
 {
-    if (!result) return E_INVALIDARG;
+    if (!result) return E_POINTER;
     tt::IUnknown *obj = nullptr;
     if (result->GetObject(&obj) < 0 || !obj) return E_INVALIDARG;
     MmcssOp *op = nullptr;
@@ -1470,8 +1473,8 @@ HRESULT tt_rtwq_end_unregister_work_queue_with_mmcss(IMFAsyncResult_ *result)
 
 HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *taskid, LONG priority)
 {
-    if (!mmcss_class || !taskid) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!mmcss_class || !taskid) return E_INVALIDARG;
     DWORD tid = *mmcss_class ? *taskid : 0;
     if (*mmcss_class && !tid) tid = alloc_mmcss_task_id();
     LONG prio = *mmcss_class ? priority : 0;
@@ -1481,6 +1484,7 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
         platform_mmcss.task_id = tid;
         platform_mmcss.priority = prio;
         platform_mmcss.registered = *mmcss_class != 0;
+        platform_mmcss_refs++;
         for (int i = 1; i <= 7; i++) {
             copy_wstr_trunc(sys_mmcss[i].cls, MMCSS_CLASS_MAX, mmcss_class);
             sys_mmcss[i].task_id = tid;
@@ -1495,14 +1499,15 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
 
 HRESULT tt_rtwq_unregister_platform_from_mmcss(void)
 {
-    if (!platform_active()) return RTWQ_E_SHUTDOWN;
     tt::ScopedLock l(queues_lock);
+    if (platform_mmcss_refs <= 0) return (HRESULT)0xC00D36B6u; /* MF_E_NOT_INITIALIZED */
+    if (--platform_mmcss_refs > 0) return platform_active() ? S_OK : RTWQ_E_SHUTDOWN;
     platform_mmcss = {};
     for (int i = 1; i <= 7; i++) {
         sys_mmcss[i] = {};
         __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
     }
-    return S_OK;
+    return platform_active() ? S_OK : RTWQ_E_SHUTDOWN;
 }
 
 HRESULT tt_rtwq_set_deadline(DWORD queue_id, LONGLONG deadline, LONGLONG predeadline, HANDLE *request)
