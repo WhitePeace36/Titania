@@ -129,7 +129,6 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     if (!out) return ST_ACCESS_VIOLATION;
     pid_t rpid = 0;
     if (NTSTATUS st = tt_vm_target_nt(process, 0x0002 /* PROCESS_CREATE_THREAD */, &rpid)) return st;
-    if (!start) return ST_ACCESS_VIOLATION;
     DWORD ct_flags = ((suspended || hide_dbg) ? 4u /* CREATE_SUSPENDED */ : 0u) |
                      (max_stack ? 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0u);
     SIZE_T req_stack = max_stack ? max_stack : stack;

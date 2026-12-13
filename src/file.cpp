@@ -289,11 +289,13 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         return h;
     }
-    if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "pipe\\", 5)) {
-        HANDLE h = tt_pipe_open_client(wpath + 9, acc, flags);
+    if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) &&
+        (!strncasecmp(wpath + 4, "pipe\\", 5) || !strcasecmp(wpath + 4, "pipe"))) {
+        const char *pname = wpath[8] ? wpath + 9 : "";
+        HANDLE h = tt_pipe_open_client(pname, acc, flags);
         if (__builtin_expect(h == INVALID_HANDLE_VALUE && tt_debug >= 2, 0)) {
             DWORD e = tt_get_last_error();
-            TT_TRACE("CreateFile pipe client '%s' failed err=%u\n", wpath + 9, (unsigned)e);
+            TT_TRACE("CreateFile pipe client '%s' failed err=%u\n", pname, (unsigned)e);
             tt_set_last_error(e);
         }
         return h;
@@ -1034,7 +1036,7 @@ typedef union { uint64_t Buffer; uint64_t Alignment; } FILE_SEGMENT_ELEMENT_;
 static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov, bool write)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!seg || !ov || reserved || !o->u.file.unbuffered || !o->u.file.overlapped || o->u.file.pipe || o->u.file.sock || !seekable(o.get(), fd) || unbuffered_misaligned(fd, ov, n)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
@@ -1083,7 +1085,7 @@ static WINAPI BOOL tt_WriteFileGather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWOR
 static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, WCHAR *fs, DWORD fl)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st;
     if (fstat(fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (name && nl) name[0] = 0;
@@ -1336,7 +1338,7 @@ TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))
 static WINAPI BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
     if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
@@ -1354,7 +1356,7 @@ static WINAPI DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD method)
 static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st; int r = fstat(fd, &st);
     if (r) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1572,7 +1574,7 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
 static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     DWORD acc = tt_handle_access(h);
     if (acc && !(acc & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!acc) {
@@ -1679,7 +1681,7 @@ typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTi
 static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORMATION *fi)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    if (fd < 0) return FALSE;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st; struct timespec birth;
     tt::Malloc<char> fp(tt_file_path_dup(o.get()));
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(fp, errno)); return FALSE; }
@@ -1737,11 +1739,9 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     if (cls < 0 || cls >= 25 || set_only[cls]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (min_size[cls] && size < min_size[cls]) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
-    extern bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok);
-    BOOL ok = TRUE;
-    if (o && o->u.file.pipe && buf && tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
-    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (cls == 10 || cls == 11 || cls == 14 || cls == 15 || cls == 19 || cls == 20) { /* FileFull/IdBoth/IdExtdDirectory(Restart)Info */
+    if (o && (cls == 10 || cls == 11 || cls == 14 || cls == 15 || cls == 19 || cls == 20)) { /* FileFull/IdBoth/IdExtdDirectory(Restart)Info */
+        extern bool tt_pipe_is_dir(const tt_object *o);
+        if (fd < 0 && !tt_pipe_is_dir(o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         typedef NTSTATUS (WINAPI *qdf_t)(HANDLE, HANDLE, void *, void *, void *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
         static void *s_qdf;
@@ -1754,6 +1754,10 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         if (st) { set_file_err(nt_error(st), st); return FALSE; }
         return TRUE;
     }
+    extern bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok);
+    BOOL ok = TRUE;
+    if (o && o->u.file.pipe && buf && tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
+    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     /* a known class with a buffer that is not there: ERROR_NOACCESS */
     if (min_size[cls] && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct stat st; struct timespec birth;

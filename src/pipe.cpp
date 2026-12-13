@@ -40,6 +40,7 @@
 #include <sys/un.h>
 #include <linux/futex.h>
 #include <time.h>
+#include <dirent.h>
 #include <limits.h>
 #include <unistd.h>
 #include <map>
@@ -54,11 +55,12 @@ namespace {
 constexpr int NSLOTS = 256;
 enum { S_FREE, S_LISTENING, S_CONNECTED, S_DISCONNECTED };
 struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, accepting /* atomic: the server's overlapped ConnectNamedPipe operations not completed yet */; uint64_t s_wr, c_rd, c_wr, s_rd; };
-struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; ns_slot slots[NSLOTS]; };
+struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; char name[256]; ns_slot slots[NSLOTS]; };
 static_assert(sizeof(ns_slot) == 80 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
               offsetof(ns_slot, s_wr) == 48 &&
-              offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, slots) == 32 && sizeof(ns_page) == 32 + NSLOTS * 80, "one layout for 32- and 64-bit processes");
-constexpr uint32_t NS_MAGIC = 0x54504E33;   /* "TPN3" */
+              offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, name) == 32 &&
+              offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 80, "one layout for 32- and 64-bit processes");
+constexpr uint32_t NS_MAGIC = 0x54504E34;   /* "TPN4" */
 constexpr DWORD ERROR_PIPE_BUSY_ = 231, ERROR_NO_DATA_ = 232, ERROR_PIPE_NOT_CONNECTED_ = 233, ERROR_PIPE_CONNECTED_ = 535,
                 ERROR_PIPE_LISTENING_ = 536, ERROR_BROKEN_PIPE_ = 109, ERROR_BAD_PIPE_ = 230, ERROR_SEM_TIMEOUT_ = 121,
                 ERROR_INVALID_NAME_ = 123, ERROR_NOT_FOUND_ = 1168, ERROR_INVALID_FUNCTION_ = 1;
@@ -726,6 +728,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         memset(pg, 0, sizeof *pg);
         pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 4;
         pg->timeout = timeout ? timeout : 50;
+        snprintf(pg->name, sizeof pg->name, "%s", name);
     } else if (open_mode & 0x00080000 /* FILE_FLAG_FIRST_PIPE_INSTANCE */) err = ERROR_ACCESS_DENIED;
     else if (pg->max_inst != 255 && (DWORD)live >= pg->max_inst) err = ERROR_PIPE_BUSY_;
     else {
@@ -756,11 +759,11 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("CreateNamedPipeW('%s') failed err=%u errno=%d inst=%d ls=%d live=%d slot=%d\n",
                      name, (unsigned)err, saved_errno, inst, ls, live, slot);
-        if (o) tt_object_release(o);
         if (inst >= 0) close(inst);
         if (ls >= 0) close(ls);
         if (!live_count(n)) unlink((n->base + ".ns").c_str());
         unguard(n); ns_release(n);
+        if (o) tt_object_release(o);
         tt_set_last_error(err);
         return INVALID_HANDLE_VALUE;
     }
@@ -957,21 +960,29 @@ void tt_pipe_set_alertable(tt_pipe *p, bool on)
     if (p) p->alertable = on;
 }
 
+static HANDLE pipe_open_dir(DWORD access, bool overlapped, bool inherit)
+{
+    DWORD granted = tt_file_access(access | 0x00100080u);
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    tt_pipe *p = new (std::nothrow) tt_pipe();
+    if (!p) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    p->dir = true;
+    o->u.file.fd = -1;
+    o->u.file.is_dir = true;
+    o->u.file.overlapped = overlapped;
+    o->u.file.access = granted;
+    o->u.file.pipe = p;
+    HANDLE h = tt_handle_alloc_access(o, granted | 0x00800000u);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (inherit) tt_handle_set_flags(h, 1, 1);
+    tt_set_last_error(0);
+    return h;
+}
+
 HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
 {
-    if (!name || !*name) {
-        DWORD granted = tt_file_access(access | 0x00100080u);
-        tt_object *o = tt_object_new(TT_OBJ_FILE);
-        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        o->u.file.fd = -1;
-        o->u.file.is_dir = true;
-        o->u.file.overlapped = (flags & 0x40000000) != 0;
-        o->u.file.access = granted;
-        HANDLE h = tt_handle_alloc_access(o, granted | 0x00800000u);
-        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        tt_set_last_error(0);
-        return h;
-    }
+    if (!name || !*name) return pipe_open_dir(access, (flags & 0x40000000) != 0, false);
     ns *n = ns_open(pipe_base(name), false);
     if (!n) {
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) ns_open missing -> err=%u\n", name, (unsigned)access, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
@@ -1207,6 +1218,7 @@ static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
+    if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((max_coll || timeout) && (!p || p->server)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* client ends of remote pipes only */
     if (mode) {
         if (*mode & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1246,6 +1258,7 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
+    if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* Not a named pipe: an anonymous one (CreatePipe: a Linux pipe; Windows makes its read end the server end of
      * a byte pipe of one instance) answers, anything else fails as the file system fails a query for pipe
      * information it has no answer to (STATUS_INVALID_PARAMETER, the FAT/NTFS default for an unknown
@@ -1271,6 +1284,7 @@ static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DW
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
+    if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* the collection count and timeout exist only for the client end of a remote pipe; the user
      * name only for a server end */
     if (max_coll || timeout || (want_user && !(p && p->server))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1543,7 +1557,7 @@ bool tt_pipe_can_impersonate(tt_object *o)
 bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags)
 {
     tt_pipe *p = o->u.file.pipe;
-    if (!p) return false;
+    if (!p || p->dir) return false;
     *flags = 16 | (p->message ? 8 : 0) | (p->server ? 32 : 0);
     if (p->server && o->u.file.fd < 0) { *fd = p->inst_fd; *flags |= 4; }
     else *fd = o->u.file.fd;
@@ -1601,8 +1615,8 @@ bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok)
     *ok = TRUE;
     uint8_t *b = (uint8_t *)buf;
     ns_slot *s = slot_of(p);
-    if (cls == 0 && size >= 40) { memset(b, 0, 40); *(DWORD *)(b + 32) = 0x80; /* FILE_ATTRIBUTE_NORMAL */ }
-    else if (cls == 1 && size >= 24) { memset(b, 0, 24); *(LONGLONG *)b = s ? s->in_size : 4096; *(DWORD *)(b + 16) = 1; }
+    if (cls == 0 && size >= 40) { memset(b, 0, 40); *(DWORD *)(b + 32) = p->dir ? 0x10u /* FILE_ATTRIBUTE_DIRECTORY */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */; }
+    else if (cls == 1 && size >= 24) { memset(b, 0, 24); *(LONGLONG *)b = p->dir ? 0 : (s ? s->in_size : 4096); *(DWORD *)(b + 16) = 1; b[21] = p->dir ? 1 : 0; }
     else if (cls == 2 && size >= 4) {
         std::string n = "\\" + p->name;
         WCHAR *w = tt_u2w(n.c_str(), -1); DWORD l = (DWORD)tt_wcslen(w) * 2;
@@ -1614,19 +1628,68 @@ bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok)
     return true;
 }
 
+bool tt_pipe_is_dir(const tt_object *o)
+{
+    return o && o->type == TT_OBJ_FILE && o->u.file.pipe && o->u.file.pipe->dir;
+}
+std::string tt_pipe_get_name(const tt_object *o)
+{
+    return (o && o->type == TT_OBJ_FILE && o->u.file.pipe) ? o->u.file.pipe->name : std::string();
+}
+void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_inst, void *ctx), void *ctx)
+{
+    if (!cb) return;
+    struct ent { std::string name; uint32_t cur_inst, max_inst; };
+    std::vector<ent> found;
+    std::string dir = pipe_dir();
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    for (struct dirent *de; (de = readdir(d));) {
+        size_t nl = strlen(de->d_name);
+        if (nl < 4 || strcmp(de->d_name + nl - 3, ".ns") != 0) continue;
+        std::string p = dir + "/" + de->d_name;
+        int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        char nm[sizeof(((ns_page *)0)->name)] = {};
+        uint32_t live = 0, max_inst = 0;
+        tt_nosuspend_enter();
+        if (lk(fd, F_OFD_SETLKW, F_RDLCK, 0)) {   /* do NOT hold ns_lock: avoids lock inversion with guard(n) */
+            struct stat st;
+            if (!fstat(fd, &st) && (size_t)st.st_size >= sizeof(ns_page)) {
+                void *m = mmap(NULL, sizeof(ns_page), PROT_READ, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    const ns_page *pg = (const ns_page *)m;
+                    if (pg->magic == NS_MAGIC && pg->name[0] != '\0' && strncmp(pg->name, "<unnamed>\\", 10) != 0) {
+                        memcpy(nm, pg->name, sizeof nm);
+                        nm[sizeof nm - 1] = '\0';
+                        max_inst = pg->max_inst;
+                        uint32_t end = pg->nslots < (uint32_t)NSLOTS ? pg->nslots : (uint32_t)NSLOTS;
+                        for (uint32_t i = 0; i < end; i++) {
+                            if (pg->slots[i].state == S_FREE) continue;
+                            struct flock f = {};
+                            f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1 + (off_t)i; f.l_len = 1;
+                            if (!fcntl(fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK) live++;
+                        }
+                    }
+                    munmap(m, sizeof(ns_page));
+                }
+            }
+            lk(fd, F_OFD_SETLK, F_UNLCK, 0);
+        }
+        close(fd);
+        tt_nosuspend_leave();
+        if (live > 0 && nm[0]) found.push_back({ nm, live, max_inst });
+    }
+    closedir(d);
+    for (const ent &e : found) cb(e.name.c_str(), e.cur_inst, e.max_inst, ctx);
+}
+
 /* ================================================================== the NT layer (ntdll.cpp) */
 
-/* \Device\NamedPipe\ opened as a directory: the root of relative pipe names, FSCTL_PIPE_WAIT */
-HANDLE tt_pipe_nt_dir(void)
+/* \Device\NamedPipe\ opened as a directory: the root of relative pipe names, FSCTL_PIPE_WAIT, enumeration */
+HANDLE tt_pipe_nt_dir(DWORD access, bool overlapped, bool inherit)
 {
-    tt_object *o = tt_object_new(TT_OBJ_FILE);
-    o->u.file.fd = -1;
-    tt_pipe *p = new tt_pipe();
-    p->dir = true;
-    o->u.file.pipe = p;
-    HANDLE h = tt_handle_alloc(o);
-    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    return h;
+    return pipe_open_dir(access, overlapped, inherit);
 }
 /* the pipe name a relative NT name stands for: under the pipe directory, or "" under a server end
  * (its own instance: how unnamed pipes get their client); false: not a pipe root */
@@ -1775,6 +1838,7 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
     tt_pipe *p = o->u.file.pipe;
     ULONG *b = (ULONG *)buf;
     *info = 0;
+    if (!p || p->dir) return ST_INVALID_PARAMETER;
     if (cls == 23) {
         if (len < 8) return (NTSTATUS)0xC0000004;
         b[0] = p->read_mode ? 1 : 0; b[1] = p->nowait ? 1 : 0;
@@ -1808,6 +1872,7 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
 NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len)
 {
     tt_pipe *p = o->u.file.pipe;
+    if (!p || p->dir) return ST_INVALID_PARAMETER;
     if (cls != 23) return (NTSTATUS)0xC0000003;
     if (len < 8) return (NTSTATUS)0xC0000004;
     ULONG *b = (ULONG *)buf;

@@ -893,6 +893,7 @@ tt_thread *tt_thread_setup(void *sb, void *sl)
     (void)sb; (void)sl;
     tt_thread *t = thread_alloc();
     if (!t) { tt_log("out of memory for a thread's TEB\n"); abort(); }
+    t->resume_futex = START_RUNNING;   /* foreign/main threads never run thread_trampoline */
     thread_bind(t);
     tt_thread_list_add(t);
     tt_tls_alloc_for_thread(t);

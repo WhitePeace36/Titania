@@ -258,7 +258,7 @@ static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
 LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m)
 {
     ULONG_PTR pm = process_mask();
-    if (m == ~(ULONG_PTR)0) m = pm;
+    if ((m & ~pm) && (uint32_t)m == ~0u) m = pm;   /* Vista+: low 32 bits all-ones requests all process CPUs */
     if (!m || (m & ~pm)) return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
     t->affinity = m;
     apply_thread(t);
@@ -275,7 +275,7 @@ static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     DWORD_PTR pm = process_mask();
-    if (m == ~(DWORD_PTR)0) m = pm;   /* Vista+: all-ones requests all process processors */
+    if ((m & ~pm) && (uint32_t)m == ~0u) m = pm;   /* Vista+: low 32 bits all-ones requests all process CPUs */
     if (!m || (m & ~pm)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     DWORD_PTR prev = t->affinity ? t->affinity : pm;
     t->affinity = m;
@@ -847,7 +847,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
     pthread_mutex_lock(&suspend_lock);
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return; }
     bool killed = false;
-    if (t->start) {   /* a CreateThread thread that has not reached its start routine ends without being stopped (thread_trampoline) */
+    if (t != main_thread) {   /* a created thread (even start==NULL) that has not reached its start routine ends without being stopped (thread_trampoline) */
         uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
         while (st != START_RUNNING && !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
     }
@@ -895,6 +895,7 @@ static DWORD terminate_for_peer(tt_thread *t, DWORD code)
     return 0;
 }
 DWORD tt_main_thread_id(void) { tt_thread *t = main_thread; return t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ? (DWORD)t->tid : 0; }
+bool tt_is_main_thread(const tt_thread *t) { return t && t == main_thread; }
 DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out)
 {
     tt_thread *t = main_thread;

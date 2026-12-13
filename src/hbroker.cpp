@@ -609,7 +609,6 @@ bool serve(int c, bool need_pidfd)
         }
         case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;
         case TT_VM_CREATE_THREAD: {
-            if (!q.addr) { err = 998 /* ERROR_NOACCESS */; a.ntst = 0xC0000005u; break; }
             if (q.hi != (uint64_t)(SIZE_T)q.hi) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; break; }
             /* Always start suspended so the thread cannot exit before the caller opens its remote handle;
              * the caller resumes it via TT_MT_RESUME once tt_rthread_open_access succeeds. */

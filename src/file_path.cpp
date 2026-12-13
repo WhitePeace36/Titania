@@ -1277,6 +1277,13 @@ static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *
 int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return stat_win(u, st, rp, birth, nullptr); }
 static __thread DWORD find_reparse;   /* the entry find_next returned: 0x400 for a directory symlink */
 static __thread struct timespec find_birth;   /* the creation time of find_next's entry */
+static __thread bool find_is_pipe;            /* true when find_next returned a \\.\pipe\ entry */
+struct find_pipe_item { std::string name; uint32_t cur_inst; };
+struct find_pipe_state { std::vector<find_pipe_item> items; size_t pos = 0; };
+static pthread_mutex_t find_pipe_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<tt_object *, find_pipe_state> *find_pipe_map;
+static uint32_t find_pipe_count = 0;
+extern void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_inst, void *ctx), void *ctx);
 /* Win32 FindFirstFile mask conversion + FsRtlIsNameInExpression DOS wildcard matcher */
 static std::string win32_find_mask(const char *pat)
 {
@@ -1403,6 +1410,24 @@ static void find_entry(tt_object *o, const char *d_name, unsigned char d_type, c
 }
 static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
 {
+    find_is_pipe = false;
+    if (__atomic_load_n(&find_pipe_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(find_pipe_lock);
+        if (find_pipe_map) {
+            auto it = find_pipe_map->find(o);
+            if (it != find_pipe_map->end()) {
+                if (it->second.pos >= it->second.items.size()) return false;
+                const find_pipe_item &item = it->second.items[it->second.pos++];
+                snprintf(name, n, "%s", item.name.c_str());
+                memset(st, 0, sizeof *st);
+                st->st_size = (off_t)item.cur_inst;
+                find_full_path[0] = 0;
+                find_reparse = 0;
+                find_is_pipe = true;
+                return true;
+            }
+        }
+    }
     struct dirent *de;
     if (!o->u.find.dir) {   /* a literal name (find_open), or a FindFirstStreamW handle */
         char *one = (char *)o->u.find.first;
@@ -1430,6 +1455,11 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
 static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
 {
     memset(fd, 0, sizeof *fd);
+    if (find_is_pipe) {
+        fd->dwFileAttributes = 0x80 /* FILE_ATTRIBUTE_NORMAL */;
+        fd->nFileSizeLow = (DWORD)st->st_size;
+        return;
+    }
     fd->dwFileAttributes = attrs_from_stat(st, name, find_full_path);
     if (find_full_path[0] && find_reparse) { fd->dwFileAttributes |= find_reparse; fd->dwReserved0 = 0xA000000C; /* IO_REPARSE_TAG_SYMLINK */ }
     unix_to_ft(find_full_path[0] ? &find_birth : &st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
@@ -1453,6 +1483,7 @@ static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct sta
 /* FindFirstFile on a device name: one entry, the name as given, the attributes of an empty file (Windows) */
 static tt_object *find_device(const char *wpat, char *name, size_t n, bool *is_dev)
 {
+    find_is_pipe = false;
     char dev[8];
     *is_dev = false;
     int kind = tt_path_device(wpat, dev);
@@ -1468,6 +1499,26 @@ static tt_object *find_device(const char *wpat, char *name, size_t n, bool *is_d
 }
 static tt_object *find_open(const char *wpat)
 {
+    if ((!strncmp(wpat, "\\\\.\\", 4) || !strncmp(wpat, "\\\\?\\", 4)) && !strncasecmp(wpat + 4, "pipe\\", 5)) {
+        std::string mask = win32_find_mask(wpat + 9);
+        find_pipe_state st;
+        struct pctx { const char *mask; std::vector<find_pipe_item> *out; };
+        pctx pc = { mask.c_str(), &st.items };
+        tt_pipe_enum([](const char *nm, uint32_t cur, uint32_t, void *v) {
+            pctx *p = (pctx *)v;
+            if (find_match_dos(p->mask, nm)) p->out->push_back({ nm, cur });
+        }, &pc);
+        std::sort(st.items.begin(), st.items.end(), [](const find_pipe_item &a, const find_pipe_item &b) {
+            return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+        });
+        tt_object *o = tt_object_new(TT_OBJ_FIND);
+        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        tt::ScopedLock l(find_pipe_lock);
+        if (!find_pipe_map) find_pipe_map = new (std::nothrow) std::unordered_map<tt_object *, find_pipe_state>();
+        if (!find_pipe_map) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        if (find_pipe_map->emplace(o, std::move(st)).second) __atomic_add_fetch(&find_pipe_count, 1, __ATOMIC_RELEASE);
+        return o;
+    }
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", wpat);
     char *sep = strrchr(tmp, '\\'); char *sep2 = strrchr(tmp, '/'); if (sep2 > sep) sep = sep2;
     const char *pat; char dir[PATH_MAX];
@@ -1585,6 +1636,10 @@ static std::unordered_map<tt_object *, find_stream_state> *find_stream_map;
 void tt_find_stream_destroy(tt_object *o)
 {
     if (!o) return;
+    if (__atomic_load_n(&find_pipe_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(find_pipe_lock);
+        if (find_pipe_map && find_pipe_map->erase(o)) __atomic_sub_fetch(&find_pipe_count, 1, __ATOMIC_RELEASE);
+    }
     tt::ScopedLock l(find_stream_lock);
     if (find_stream_map) find_stream_map->erase(o);
 }

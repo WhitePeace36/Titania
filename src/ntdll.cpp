@@ -254,7 +254,7 @@ std::u16string win_name(const std::string &unix_path)
 }
 
 /* directory enumeration state per file object (shared across duplicated handles, freed on TT_OBJ_FILE destroy) */
-struct dir_cursor { std::vector<std::string> names; size_t pos = 0; std::u16string mask; bool started = false; };
+struct dir_cursor { std::vector<std::string> names; std::vector<std::pair<uint32_t, uint32_t>> pipe_inst; size_t pos = 0; std::u16string mask; bool started = false; };
 pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<tt_object *, dir_cursor> *dirs;
 uint32_t dir_cursor_count = 0;
@@ -471,7 +471,10 @@ NTSTATUS_ reg_status(LONG e)
 
 /* ---- named pipes in the NT namespace (pipe.cpp): \Device\NamedPipe\<name>, \??\pipe\<name>, names
  * relative to the pipe directory, and "" relative to a server end (its instance: unnamed pipes) */
-extern HANDLE tt_pipe_nt_dir(void);
+extern HANDLE tt_pipe_nt_dir(DWORD access, bool overlapped, bool inherit);
+extern bool tt_pipe_is_dir(const tt_object *o);
+extern std::string tt_pipe_get_name(const tt_object *o);
+extern void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_inst, void *ctx), void *ctx);
 extern bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_dir);
 extern NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
                                   ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit);
@@ -491,11 +494,13 @@ bool nt_pipe_name_oa(const tt_oa &oa, std::string *name, bool *is_dir)
     }
     size_t skip = 0;
     if (istarts(n, "\\Device\\NamedPipe")) skip = 17;
-    else if (istarts(n, "\\??\\pipe\\") || istarts(n, "\\GLOBAL??\\pipe\\")) skip = n.find(u'\\', istarts(n, "\\??\\") ? 4 : 10) + 1;
+    else if (istarts(n, "\\??\\pipe")) skip = 8;
+    else if (istarts(n, "\\GLOBAL??\\pipe")) skip = 14;
+    else if (istarts(n, "\\DosDevices\\pipe")) skip = 16;
     else return false;
-    if (skip == 17 && n.size() > 17 && n[17] != u'\\') return false;   /* \Device\NamedPipeX */
+    if (n.size() > skip && n[skip] != u'\\') return false;   /* \Device\NamedPipeX, \??\pipeX */
     std::u16string rest = n.substr(skip);
-    if (!rest.empty() && rest[0] == u'\\' && skip == 17) rest = rest.substr(1);
+    if (!rest.empty() && rest[0] == u'\\') rest = rest.substr(1);
     *name = utf8(rest);
     *is_dir = rest.empty();
     return true;
@@ -608,7 +613,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if (nt_pipe_name_oa(oac, &pipe, &pdir)) {   /* the pipe directory, or the client end of a pipe */
             HANDLE h;
             if (pdir) {
-                h = tt_pipe_nt_dir();
+                h = tt_pipe_nt_dir(access, !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */), (oac.Attributes & 2 /* OBJ_INHERIT */) != 0);
                 if (!h || h == (HANDLE)(LONG_PTR)-1) return io->Status = (NTSTATUS_)0xC000009A;
             }
             else {
@@ -1065,16 +1070,25 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         io->Information = info;
         return io->Status = st;
     }
-    file_info fi = stat_handle(h);
-    if (!fi.ok && cls != 14 && cls != 16 && cls != 8 && cls != 41) return io->Status = ST_INVALID_HANDLE;
+    bool is_pipe = o->u.file.pipe != nullptr;
+    bool pipe_dir = is_pipe && tt_pipe_is_dir(o.get());
+    file_info fi = is_pipe ? file_info{} : stat_handle(h);
+    if (!is_pipe && !fi.ok && cls != 14 && cls != 16 && cls != 8 && cls != 41) return io->Status = ST_INVALID_HANDLE;
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (len < n) { io->Status = ST_INFO_LENGTH_MISMATCH; return false; } io->Information = n; return true; };
-    std::u16string wn = fi.path.empty() ? u"" : win_name(fi.path);
-    std::u16string rel = wn.size() > 2 && wn[1] == u':' ? wn.substr(2) : wn;   /* FileNameInformation omits the drive */
+    std::u16string rel;
+    if (is_pipe) {
+        rel = u"\\" + wide(tt_pipe_get_name(o.get()));
+    } else {
+        std::u16string wn = fi.path.empty() ? u"" : win_name(fi.path);
+        rel = wn.size() > 2 && wn[1] == u':' ? wn.substr(2) : wn;   /* FileNameInformation omits the drive */
+    }
+    auto fill_pipe_basic = [&](FBASIC *fb) { memset(fb, 0, sizeof *fb); fb->Attributes = pipe_dir ? 0x10u : 0x80u; };
+    auto fill_pipe_std = [&](FSTANDARD *fs) { memset(fs, 0, sizeof *fs); fs->NumberOfLinks = 1; fs->Directory = pipe_dir ? 1 : 0; };
     switch (cls) {
-    case 4: if (!need(40)) return io->Status; fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; break;
-    case 5: if (!need(24)) return io->Status; fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)b); break;
-    case 6: if (!need(8)) return io->Status; *(uint64_t *)b = fi.st.st_ino; break;                     /* FileInternalInformation */
+    case 4: if (!need(40)) return io->Status; if (is_pipe) fill_pipe_basic((FBASIC *)b); else { fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; } break;
+    case 5: if (!need(24)) return io->Status; if (is_pipe) fill_pipe_std((FSTANDARD *)b); else fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)b); break;
+    case 6: if (!need(8)) return io->Status; *(uint64_t *)b = is_pipe ? 0 : fi.st.st_ino; break;        /* FileInternalInformation */
     case 7: if (!need(4)) return io->Status; *(ULONG *)b = 0; break;                                    /* FileEaInformation */
     case 8: if (!need(4)) return io->Status; *(ULONG *)b = handle_granted_access(h, o.get()); break;    /* FileAccessInformation */
     case 9: case 48: {                                                                                  /* FileNameInformation / NormalizedName */
@@ -1085,7 +1099,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     }
     case 14: {                                                                                          /* FilePositionInformation */
         if (!need(8)) return io->Status;
-        off_t p = o->u.file.fd >= 0 ? lseek(o->u.file.fd, 0, SEEK_CUR) : 0;
+        off_t p = (!is_pipe && o->u.file.fd >= 0) ? lseek(o->u.file.fd, 0, SEEK_CUR) : 0;
         *(int64_t *)b = p < 0 ? 0 : p;
         break;
     }
@@ -1099,9 +1113,10 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         const ULONG fixed = 40 + 24 + 8 + 4 + 4 + 8 + 4 + 4 + 4;
         if (len < fixed) return io->Status = ST_INFO_LENGTH_MISMATCH;
         memset(b, 0, fixed);
-        fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)(b + 40));
-        *(uint64_t *)(b + 64) = fi.st.st_ino; *(ULONG *)(b + 76) = handle_granted_access(h, o.get());
-        off_t p = o->u.file.fd >= 0 ? lseek(o->u.file.fd, 0, SEEK_CUR) : 0; *(int64_t *)(b + 80) = p < 0 ? 0 : p;
+        if (is_pipe) { fill_pipe_basic((FBASIC *)b); fill_pipe_std((FSTANDARD *)(b + 40)); }
+        else { fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)(b + 40)); *(uint64_t *)(b + 64) = fi.st.st_ino; }
+        *(ULONG *)(b + 76) = handle_granted_access(h, o.get());
+        off_t p = (!is_pipe && o->u.file.fd >= 0) ? lseek(o->u.file.fd, 0, SEEK_CUR) : 0; *(int64_t *)(b + 80) = p < 0 ? 0 : p;
         *(ULONG *)(b + 88) = tt_file_get_mode_flags(o.get());
         ULONG w; NTSTATUS_ s = put_name(rel, b + fixed, len - fixed, (ULONG *)(b + 96), &w);
         io->Information = fixed + w;
@@ -1109,14 +1124,17 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     }
     case 34: {                                                                                          /* FileNetworkOpenInformation */
         if (!need(56)) return io->Status;
-        FBASIC bi; fill_basic(fi.st, fi.birth, fi.path, &bi);
-        bi.Attributes |= fi.reparse;
-        fill_network_open(fi.st, bi, b);
+        if (is_pipe) { memset(b, 0, 56); *(ULONG *)(b + 48) = pipe_dir ? 0x10u : 0x80u; }
+        else {
+            FBASIC bi; fill_basic(fi.st, fi.birth, fi.path, &bi);
+            bi.Attributes |= fi.reparse;
+            fill_network_open(fi.st, bi, b);
+        }
         break;
     }
-    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? TT_REPARSE_TAG_SYMLINK : 0; break;   /* FileAttributeTagInformation: a link opened with FILE_OPEN_REPARSE_POINT is one */
+    case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = is_pipe ? (pipe_dir ? 0x10u : 0x80u) : (attrs_of(fi.st, fi.path) | fi.reparse); ((ULONG *)b)[1] = (!is_pipe && fi.reparse) ? TT_REPARSE_TAG_SYMLINK : 0; break;   /* FileAttributeTagInformation */
     case 41: if (!need(4)) return io->Status; *(ULONG *)b = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 3u; break;   /* FileIoCompletionNotificationInformation */
-    case 59: if (!need(24)) return io->Status; *(uint64_t *)b = vol_serial(h, fi); *(uint64_t *)(b + 8) = fi.st.st_ino; *(uint64_t *)(b + 16) = 0; break;   /* FileIdInformation */
+    case 59: if (!need(24)) return io->Status; if (is_pipe) memset(b, 0, 24); else { *(uint64_t *)b = vol_serial(h, fi); *(uint64_t *)(b + 8) = fi.st.st_ino; *(uint64_t *)(b + 16) = 0; } break;   /* FileIdInformation */
     default: return io->Status = ST_INVALID_INFO_CLASS;
     }
     return io->Status = ST_SUCCESS;
@@ -1318,7 +1336,8 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     if (cls == 4) {   /* FileFsDeviceInformation: what kind of object is behind the handle */
         if (len < 8) return io->Status = ST_INFO_LENGTH_MISMATCH;
         ULONG type = 0x7 /* FILE_DEVICE_DISK */, ch = 0;
-        if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
+        if (o->type == TT_OBJ_FILE && o->u.file.pipe) type = 0x11;   /* FILE_DEVICE_NAMED_PIPE */
+        else if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
             struct stat st;
             if (!fstat(o->u.file.fd, &st)) {
                 if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) type = 0x11;   /* FILE_DEVICE_NAMED_PIPE */
@@ -1358,7 +1377,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         if (len < 12) return io->Status = ST_INFO_LENGTH_MISMATCH;
         ((ULONG *)b)[0] = 0x0000000F | 0x00040000;   /* case-preserved/sensitive, unicode, ACLs + named streams no; supports hard links */
         ((LONG *)b)[1] = 255;
-        static const char16_t fsname[] = u"NTFS";
+        std::u16string fsname = (o->type == TT_OBJ_FILE && o->u.file.pipe) ? u"NPFS" : u"NTFS";
         ULONG w; NTSTATUS_ s = put_name(fsname, b + 12, len - 12, (ULONG *)(b + 8), &w);
         io->Information = 12 + w;
         return io->Status = s;
@@ -1457,8 +1476,9 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     }
     if (len < min_len) return ST_INFO_LENGTH_MISMATCH;
     if (cls == 29 || cls == 32 || cls == 33) return ST_INVALID_INFO_CLASS;
-    tt::Malloc<char> dirp(tt_file_path_dup(o.get()));
-    if (!dirp) return io->Status = ST_INVALID_HANDLE;
+    bool is_pipe_dir = tt_pipe_is_dir(o.get());
+    tt::Malloc<char> dirp(is_pipe_dir ? nullptr : tt_file_path_dup(o.get()));
+    if (!is_pipe_dir && !dirp) return io->Status = ST_INVALID_HANDLE;
     io->Information = 0;
     tt::ScopedLock l(dir_lock);
     if (!dirs) {
@@ -1467,17 +1487,42 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     }
     auto ins = dirs->emplace(o.get(), dir_cursor{});
     if (ins.second) __atomic_add_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
-    dir_cursor &c = ins.first->second;
-    bool first = !c.started;
-    if (!c.started || restart) {
-        std::u16string prev_mask = c.mask;
-        c = dir_cursor(); c.started = true;
-        c.mask = (has_mask && !mask_str.empty()) ? mask_str : std::move(prev_mask);
-        if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
+    dir_cursor *cp = &ins.first->second;
+    bool first = !cp->started;
+    if (!cp->started || restart) {
+        std::u16string prev_mask = cp->mask;
+        *cp = dir_cursor(); cp->started = true;
+        cp->mask = (has_mask && !mask_str.empty()) ? mask_str : std::move(prev_mask);
+        if (is_pipe_dir) {
+            std::u16string snap_mask = cp->mask;
+            pthread_mutex_unlock(&dir_lock);
+            struct pe { std::string name; uint32_t cur, max; };
+            struct pctx { const std::u16string *mask; std::vector<pe> *out; };
+            std::vector<pe> entries;
+            pctx pc = { &snap_mask, &entries };
+            tt_pipe_enum([](const char *nm, uint32_t cur, uint32_t mx, void *v) {
+                pctx *p = (pctx *)v;
+                if (wild_match(*p->mask, nm)) p->out->push_back({ nm, cur, mx });
+            }, &pc);
+            std::sort(entries.begin(), entries.end(), [](const pe &a, const pe &b) {
+                return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+            });
+            pthread_mutex_lock(&dir_lock);
+            cp = &(*dirs)[o.get()];
+            cp->names.clear();
+            cp->pipe_inst.clear();
+            cp->pos = 0;
+            cp->started = true;
+            cp->mask = std::move(snap_mask);
+            for (pe &e : entries) {
+                cp->names.push_back(std::move(e.name));
+                cp->pipe_inst.push_back({ e.cur, e.max });
+            }
+        } else if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
             if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) return io->Status = ST_NOT_A_DIRECTORY;
-            for (const char *n : { ".", ".." }) if (wild_match(c.mask, n)) c.names.push_back(n);
-        } else if (std::string lit; !c.mask.empty() && c.mask.find_first_of(u"*?<>\"~\\/") == std::u16string::npos &&
-                   c.mask != u"." && c.mask != u".." && !(lit = utf8(c.mask)).empty() &&
+            for (const char *n : { ".", ".." }) if (wild_match(cp->mask, n)) cp->names.push_back(n);
+        } else if (std::string lit; !cp->mask.empty() && cp->mask.find_first_of(u"*?<>\"~\\/") == std::u16string::npos &&
+                   cp->mask != u"." && cp->mask != u".." && !(lit = utf8(cp->mask)).empty() &&
                    [&] {
                        extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
                        int dfd = open(dirp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
@@ -1487,7 +1532,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                        return exact && !lstat((std::string(dirp.get()) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
             /* a literal name that exists in this case (not a link: a case alias is left out of listings): the entry
              * itself, one stat instead of reading the whole directory; any other case takes the scan */
-            c.names.push_back(lit);
+            cp->names.push_back(lit);
         } else {
             DIR *d = opendir(dirp);
             if (!d && errno == ENOTDIR) return ST_INVALID_PARAMETER;   /* a file: the IOSB stays (Windows) */
@@ -1495,23 +1540,34 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
             for (struct dirent *e; (e = readdir(d));) {
                 if (strchr(e->d_name, '\\') || tt_dir_case_alias(dirp, e)) continue;
-                bool matched = wild_match(c.mask, e->d_name);
-                if (!matched && !c.mask.empty()) {
+                bool matched = wild_match(cp->mask, e->d_name);
+                if (!matched && !cp->mask.empty()) {
                     std::string sn = make_short_name(e->d_name);
-                    if (!sn.empty()) matched = wild_match(c.mask, sn);
+                    if (!sn.empty()) matched = wild_match(cp->mask, sn);
                 }
-                if (matched) c.names.push_back(e->d_name);
+                if (matched) cp->names.push_back(e->d_name);
             }
             closedir(d);
         }
-        dir_sort(c.names);
+        if (!is_pipe_dir) dir_sort(cp->names);
     }
+    dir_cursor &c = *cp;
     if (c.pos >= c.names.size()) {
         if (first && c.names.empty()) return ST_NO_SUCH_FILE;
         return io->Status = ST_NO_MORE_FILES;
     }
     uint8_t *p = (uint8_t *)buf; ULONG used = 0, last_end = 0, prev = (ULONG)-1;
-    auto fill_dir_entry = [&](uint8_t *e, const std::string &name, const std::u16string &wn, ULONG nbytes) {
+    auto fill_dir_entry = [&](uint8_t *e, size_t idx, const std::string &name, const std::u16string &wn, ULONG nbytes) {
+        if (is_pipe_dir) {
+            if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
+            auto inst = idx < c.pipe_inst.size() ? c.pipe_inst[idx] : std::pair<uint32_t, uint32_t>{ 1, 1 };
+            *(int64_t *)(e + 40) = (int64_t)inst.first;     /* EndOfFile: current instances */
+            *(int64_t *)(e + 48) = (int64_t)inst.second;    /* AllocationSize: maximum instances */
+            *(ULONG *)(e + 56) = 0x80u;                     /* FILE_ATTRIBUTE_NORMAL */
+            *(ULONG *)(e + 60) = nbytes;
+            memcpy(e + fixed, wn.data(), nbytes);
+            return;
+        }
         std::string full = std::string(dirp.get()) + "/" + name;
         struct stat st; struct timespec birth;
         if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
@@ -1549,7 +1605,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 uint8_t *tmp = size <= sizeof stack_buf ? stack_buf : (uint8_t *)calloc(1, size);
                 if (!tmp) return io->Status = ST_NO_MEMORY;
                 if (tmp == stack_buf) memset(tmp, 0, size);
-                fill_dir_entry(tmp, name, wn, nbytes);
+                fill_dir_entry(tmp, c.pos, name, wn, nbytes);
                 memcpy(p, tmp, len);
                 if (tmp != stack_buf) free(tmp);
                 io->Information = len;
@@ -1560,7 +1616,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         }
         uint8_t *e = p + used;
         memset(e, 0, size);
-        fill_dir_entry(e, name, wn, nbytes);
+        fill_dir_entry(e, c.pos, name, wn, nbytes);
         if (prev != (ULONG)-1) *(ULONG *)(p + prev) = used - prev;
         prev = used;
         last_end = used + size;
@@ -1921,11 +1977,15 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 self_p.name = base_u16((const char16_t *)tt_main_module->win_path);
             uint64_t min_ct = 0;
             pthread_mutex_lock(&tt_threads_lock);
+            extern bool tt_is_main_thread(const tt_thread *t);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (t->finished) continue;
                 uint64_t ct = t->create_time ? t->create_time : now_ft;
                 if (!min_ct || ct < min_ct) min_ct = ct;
-                self_p.threads.push_back({ (DWORD)t->tid, fallback_start, t->win32_start ? t->win32_start : fallback_start, t->teb, ct });
+                void *w32 = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+                if (!w32) w32 = (void *)t->start;
+                if (!w32 && tt_is_main_thread(t)) w32 = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
+                self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, t->teb, ct });
             }
             pthread_mutex_unlock(&tt_threads_lock);
             if (min_ct) self_p.create_time = min_ct;
@@ -3093,9 +3153,10 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     case 9: {
         if (!exact(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
         /* Read kernel-side ETHREAD.Win32StartAddress rather than live guest-writable PEB->Ldr->EntryPoint. */
+        extern bool tt_is_main_thread(const tt_thread *t);
         void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
         if (!sa) sa = (void *)t->start;
-        if (!sa) sa = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : tt_ntdll_rtl_user_thread_start();
+        if (!sa && tt_is_main_thread(t)) sa = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : tt_ntdll_rtl_user_thread_start();
         memcpy(b, &sa, sizeof sa);
         return ST_SUCCESS;
     }   /* ThreadQuerySetWin32StartAddress */

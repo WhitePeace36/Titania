@@ -1504,3 +1504,14 @@ src/loader.cpp            ^(wave_912|loader_reentrant|steambridge|lsteamclient_b
 src/loader_image.cpp      ^(wave_912|xproc_vm_mapped_name_511)\b
 src/kernel32_ext.cpp      ^(wave_912|xproc_vm_mapped_name_511)\b
 src/wmi.cpp               ^(wmi|wave_912)\b
+
+# Wave 911: THE FINALS packer fixes (start==NULL threads, \Device\NamedPipe\ dir enum) + PoE2 cursor GetDIBits regression
+tests/wave_911.c          ^wave_911\b
+src/ntdll_thread.cpp      ^(ntdll|process|threads|wave_911)\b
+src/hbroker.cpp           ^(process|xproc_vm_mapped_name_511|wave_911)\b
+src/process_thread.cpp    ^(process|threads|wave_906|wave_911)\b
+src/ntdll.cpp             ^(ntdll|pipe|files|process|wave_911)\b
+src/pipe.cpp              ^(pipe|ntdll|files|wave_911)\b
+src/file.cpp              ^(files|pipe|process|wave_906|wave_911)\b
+src/file_path.cpp         ^(files|pipe|wave_906|wave_911)\b
+src/gdi.cpp               ^(gdi|cursoricon|wave_891|wave_898|wave_911)\b

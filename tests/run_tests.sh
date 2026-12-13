@@ -2115,6 +2115,7 @@ out=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_BUNDLED=0 TIT
 echo "$out" | grep -q "PROBE_FAIL_OK d3d11.dll" && [ ! -e "$P/drive_c/windows/$SYS/d3d11.dll" ] || { echo "FAIL TITANIA_BUNDLED=0 isolation: $out"; exit 1; }
 echo "WAVE_912_STAGING OK"
 '
+run "wave_911 (Wave 911: THE FINALS start==NULL threads, NamedPipe dir enum & PoE2 cursor GetDIBits fix)" "WAVE_911 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_911.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
