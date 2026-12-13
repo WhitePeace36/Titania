@@ -20545,6 +20545,7 @@ static void probe_pass9_tables(void)
 #include "oracle_pass26.h"
 #include "oracle_pass27.h"
 #include "oracle_pass28.h"
+#include "oracle_pass29.h"
 
 static int pass_selected(int argc, char **argv, const char *tag)
 {
@@ -20562,6 +20563,8 @@ int main(int argc, char **argv)
     child_rc = p8_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
     child_rc = p15_run_child_mode(argc, argv);
+    if (child_rc >= 0) return child_rc;
+    child_rc = p29_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
 #ifndef _MSC_VER
     AddVectoredExceptionHandler(1, oracle_veh);
@@ -20654,6 +20657,7 @@ int main(int argc, char **argv)
     if (pass_selected(argc, argv, "p26")) probe_pass26_all();
     if (pass_selected(argc, argv, "p27")) probe_pass27_all();
     if (pass_selected(argc, argv, "p28")) probe_pass28_all();
+    if (pass_selected(argc, argv, "p29")) probe_pass29_all();
 
     DeleteFileW(g_tmp_file);
     return 0;
