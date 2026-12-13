@@ -53,7 +53,7 @@ WCHAR locale_char(LCID lcid, DWORD type, WCHAR dflt)
 }
 WCHAR dec_sep(LCID l) { return locale_char(l, 0x0E /* LOCALE_SDECIMAL */, '.'); }
 WCHAR thou_sep(LCID l) { return locale_char(l, 0x0F /* LOCALE_STHOUSAND */, ','); }
-bool space(WCHAR c) { return c == ' ' || c == '\t' || c == 0xA0 || c == 0x202F; }
+bool space(WCHAR c) { return c == ' ' || c == '\t' || c == 0xA0 || c == 0x202F || c == 0x3000; }
 
 /* digits (no leading zeros) times 10^exp10 -> dec, rounding half to even to fit 96 bits / scale 28 */
 HRESULT from_digits(std::string digits, int exp10, bool neg, dec *out)
@@ -212,9 +212,13 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
     for (int i = 0; i < 12; i++) { gli(lcid, 0x38 + i, names[i], 64); gli(lcid, 0x44 + i, names[12 + i], 64); }
     gli(lcid, 0x28 /* LOCALE_S1159 */, am, 16); gli(lcid, 0x29 /* LOCALE_S2359 */, pm, 16);
     gli(lcid, 0x21 /* LOCALE_IDATE: 0 MDY, 1 DMY, 2 YMD */, order, 4);
+    WCHAR date_sep = locale_char(lcid, 0x1D /* LOCALE_SDATE */, '/');
+    WCHAR time_sep = locale_char(lcid, 0x1E /* LOCALE_STIME */, ':');
+    bool dot_is_date = (date_sep == '.');
     static const WCHAR en_am[] = { 'A', 'M', 0 }, en_pm[] = { 'P', 'M', 0 }, en_a[] = { 'A', 0 }, en_p[] = { 'P', 0 };
-    tok t[16]; int nt = 0;
-    WCHAR ds = dec_sep(lcid);
+    /* Tokenize into numbers, month names, AM/PM, and separators (time sep vs date sep vs space) */
+    struct DTok { int kind; int64_t num; int digits; WCHAR sep; }; /* kind: 0 num, 1 month, 2 AM, 3 PM */
+    DTok t[16]; int nt = 0;
     for (const WCHAR *p = s; *p;) {
         if (space(*p) || *p == ',') { p++; continue; }
         if (nt == 16) return DISP_E_TYPEMISMATCH;
@@ -222,15 +226,21 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
             int64_t v = 0; int nd = 0;
             for (; *p >= '0' && *p <= '9'; p++, nd++) { if (nd > 9) return DISP_E_TYPEMISMATCH; v = v * 10 + (*p - '0'); }
             WCHAR sep = 0;
-            if (*p == '/' || *p == '-' || *p == ':' || *p == '.' || (*p == ds && ds != ',')) sep = *p++;
+            if (*p == '/' || *p == '-' || *p == ':' || *p == '.' || *p == date_sep || *p == time_sep) {
+                sep = *p++;
+                /* Trailing/dangling separator at end or before space/non-alnum is invalid ("0.", "1.1-") */
+                if (!*p || space(*p)) return DISP_E_TYPEMISMATCH;
+            }
             t[nt++] = { 0, v, nd, sep };
             continue;
         }
+        if (*p == '.' || *p == '/' || *p == '-' || *p == ':') return DISP_E_TYPEMISMATCH; /* leading sep like ".0", "-1.1" */
         const WCHAR *w = p;
         while (*p && !space(*p) && !(*p >= '0' && *p <= '9') && *p != ',' && *p != '/' && *p != '-' && *p != '.' && *p != ':') p++;
         size_t n = (size_t)(p - w);
+        if (!n) return DISP_E_TYPEMISMATCH;
         if (*p == '.') p++;                                   /* "Jan." */
-        if (!n) { p++; continue; }
+        else if (*p == '/' || *p == '-') p++;                 /* "Jan-35", "Jan/35" */
         int k = -1;
         for (int i = 0; i < 24 && k < 0; i++) if (ieq_prefix(w, n, names[i])) k = i % 12;
         if (k >= 0) { t[nt++] = { 1, k + 1, 0, 0 }; continue; }
@@ -238,58 +248,116 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
         if (ieq_prefix(w, n, pm) || ieq_prefix(w, n, en_pm) || ieq_prefix(w, n, en_p)) { t[nt++] = { 3, 0, 0, 0 }; continue; }
         return DISP_E_TYPEMISMATCH;
     }
-    /* time: the numbers joined by ':' (h:mm[:ss]), optionally followed by AM/PM */
+    auto is_tsep = [&](WCHAR c) { return c == ':' || c == time_sep || (!dot_is_date && c == '.'); };
+    auto is_dsep = [&](WCHAR c) { return c == '/' || c == '-' || c == date_sep; };
     int64_t hh = 0, mi = 0, ss = 0; bool have_time = false, have_date = false;
-    int64_t dn[3]; int dd[3]; int ndate = 0, month_name = 0, ampm = 0;
+    int64_t dn[3]; int dd[3]; int ndate = 0, month_name = 0, ampm = 0, time_end = -1;
+    bool date_open = false, date_closed = false;
     for (int i = 0; i < nt; i++) {
-        if (t[i].kind == 0 && t[i].sep == ':') {
+        if (t[i].kind == 0 && is_tsep(t[i].sep)) {
             if (have_time) return DISP_E_TYPEMISMATCH;
+            if (date_open) date_closed = true;
             have_time = true; hh = t[i].num;
             if (i + 1 >= nt || t[i + 1].kind) return DISP_E_TYPEMISMATCH;
             mi = t[++i].num;
-            if (t[i].sep == ':') { if (i + 1 >= nt || t[i + 1].kind) return DISP_E_TYPEMISMATCH; ss = t[++i].num; }
+            if (is_tsep(t[i].sep)) {
+                if (i + 1 >= nt || t[i + 1].kind) return DISP_E_TYPEMISMATCH;
+                ss = t[++i].num;
+                if (is_tsep(t[i].sep) || is_dsep(t[i].sep)) return DISP_E_TYPEMISMATCH;
+            } else if (is_dsep(t[i].sep)) return DISP_E_TYPEMISMATCH;
+            time_end = i;
             continue;
         }
         if (t[i].kind == 2 || t[i].kind == 3) {
             if (ampm) return DISP_E_TYPEMISMATCH;
             ampm = t[i].kind;
-            if (!have_time && i > 0 && t[i - 1].kind == 0 && ndate) { hh = dn[--ndate]; have_time = true; }   /* "3 PM" */
+            if (have_time) {
+                /* AM/PM must immediately follow the time group (rejects "1.2 3 4 am", "1.2 3 am 4") */
+                if (i != time_end + 1) return DISP_E_TYPEMISMATCH;
+            } else {
+                /* Standalone "N am/pm": must follow a single number NOT separated by date sep, and cannot split a date */
+                if (i == 0 || t[i - 1].kind != 0 || ndate <= 0 || ndate > 3) return DISP_E_TYPEMISMATCH;
+                if (ndate == 2 && i + 1 == nt) return DISP_E_TYPEMISMATCH; /* "1 2 am" */
+                if (ndate == 1 && i + 1 < nt && t[i + 1].kind == 0 && (i + 2 == nt)) return DISP_E_TYPEMISMATCH; /* "1 am 2" */
+                if (ndate >= 2 && i + 1 < nt) return DISP_E_TYPEMISMATCH; /* "1 2 am 3" */
+                hh = dn[--ndate]; have_time = true;
+                if (ndate == 0) date_open = false;
+                else date_closed = true;
+            }
             continue;
         }
-        if (t[i].kind == 1) { if (month_name) return DISP_E_TYPEMISMATCH; month_name = (int)t[i].num; continue; }
+        if (date_closed) return DISP_E_TYPEMISMATCH;
+        if (t[i].kind == 1) { if (month_name) return DISP_E_TYPEMISMATCH; month_name = (int)t[i].num; date_open = true; continue; }
         if (ndate == 3) return DISP_E_TYPEMISMATCH;
         dd[ndate] = t[i].digits; dn[ndate++] = t[i].num;
+        date_open = true;
     }
     if (ampm) {
-        if (!have_time || hh < 1 || hh > 12) return DISP_E_TYPEMISMATCH;
-        hh = ampm == 3 ? (hh == 12 ? 12 : hh + 12) : (hh == 12 ? 0 : hh);
+        if (!have_time) return DISP_E_TYPEMISMATCH;
+        if (hh == 0) hh = (ampm == 3) ? 12 : 0;
+        else if (hh <= 12) hh = ampm == 3 ? (hh == 12 ? 12 : hh + 12) : (hh == 12 ? 0 : hh);
+        /* hh > 12: Windows ignores AM/PM ("13:00 AM" -> 13:00) */
     }
-    if (hh > 23 || mi > 59 || ss > 59) return DISP_E_TYPEMISMATCH;
+    if (have_time && (hh > 23 || mi > 59 || ss > 59)) return DISP_E_TYPEMISMATCH;
     int64_t y = 1899, m = 12, d = 30;
     auto year = [](int64_t v, int digits) { return digits <= 2 ? (v <= 49 ? 2000 + v : 1900 + v) : v; };
+    auto valid_ymd = [](int64_t yy, int64_t mm, int64_t dd_) {
+        return yy >= 100 && yy <= 9999 && mm >= 1 && mm <= 12 && dd_ >= 1 && dd_ <= (int64_t)month_days((long)yy, (unsigned)mm);
+    };
     int ord = order[0] == '1' ? 1 : order[0] == '2' ? 2 : 0;
     SYSTEMTIME_ now_st = {}; api<void (WINAPI *)(SYSTEMTIME_ *)>("kernel32", "GetLocalTime")(&now_st);
     if (month_name) {
         have_date = true; m = month_name;
         if (ndate == 2) {               /* "January 5, 2024", "5 January 2024", "2024 January 5" */
-            if (dd[0] >= 3) { y = dn[0]; d = dn[1]; } else if (dd[1] >= 3 || dn[1] > 31) { d = dn[0]; y = year(dn[1], dd[1]); }
+            if (dd[0] >= 3) { y = dn[0]; d = dn[1]; }
             else { d = dn[0]; y = year(dn[1], dd[1]); }
-        } else if (ndate == 1) {        /* "January 5" (this year), "January 2024" */
-            if (dd[0] >= 3) { y = dn[0]; d = 1; } else { d = dn[0]; y = now_st.wYear; }
+        } else if (ndate == 1) {        /* "January 5" (this year), "Jan 35" (year 2035), "January 2024" */
+            if (dd[0] <= 2 && dn[0] >= 1 && dn[0] <= (int64_t)month_days(now_st.wYear, (unsigned)m)) { d = dn[0]; y = now_st.wYear; }
+            else { y = year(dn[0], dd[0]); d = 1; }
         } else return DISP_E_TYPEMISMATCH;
     } else if (ndate == 3) {
         have_date = true;
-        if (dd[0] >= 3 || ord == 2) { y = year(dn[0], dd[0]); m = dn[1]; d = dn[2]; }
-        else if (ord == 1) { d = dn[0]; m = dn[1]; y = year(dn[2], dd[2]); }
-        else { m = dn[0]; d = dn[1]; y = year(dn[2], dd[2]); }
+        int64_t a = dn[0], b = dn[1], c = dn[2];
+        bool ok = false;
+        auto try_ymd = [&](int64_t yy, int ydig, int64_t mm, int mdig, int64_t dd_, int ddig) {
+            if (ok || mdig > 2 || ddig > 2) return;
+            int64_t ry = year(yy, ydig);
+            if (valid_ymd(ry, mm, dd_)) { y = ry; m = mm; d = dd_; ok = true; }
+        };
+        if (ord == 2) {
+            try_ymd(a, dd[0], b, dd[1], c, dd[2]);
+            try_ymd(c, dd[2], a, dd[0], b, dd[1]);
+            try_ymd(c, dd[2], b, dd[1], a, dd[0]);
+        } else if (ord == 1) {
+            try_ymd(c, dd[2], b, dd[1], a, dd[0]);
+            try_ymd(c, dd[2], a, dd[0], b, dd[1]);
+            try_ymd(a, dd[0], b, dd[1], c, dd[2]);
+        } else {
+            try_ymd(c, dd[2], a, dd[0], b, dd[1]);
+            try_ymd(a, dd[0], b, dd[1], c, dd[2]);
+            try_ymd(c, dd[2], b, dd[1], a, dd[0]);
+        }
+        if (!ok) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
     } else if (ndate == 2) {
-        have_date = true; y = now_st.wYear;
-        if (ord == 1) { d = dn[0]; m = dn[1]; } else { m = dn[0]; d = dn[1]; }
+        have_date = true;
+        int64_t a = dn[0], b = dn[1];
+        bool ok = false;
+        if (ord == 1) {
+            if (dd[0] <= 2 && dd[1] <= 2 && valid_ymd(now_st.wYear, b, a)) { y = now_st.wYear; m = b; d = a; ok = true; }
+            else if (dd[0] <= 2 && dd[1] <= 2 && valid_ymd(now_st.wYear, a, b)) { y = now_st.wYear; m = a; d = b; ok = true; }
+        } else {
+            if (dd[0] <= 2 && dd[1] <= 2 && valid_ymd(now_st.wYear, a, b)) { y = now_st.wYear; m = a; d = b; ok = true; }
+            else if (dd[0] <= 2 && dd[1] <= 2 && valid_ymd(now_st.wYear, b, a)) { y = now_st.wYear; m = b; d = a; ok = true; }
+        }
+        if (!ok) {
+            /* Year + month ("30 2", "2 30" -> Feb 1, 2030) */
+            if (b >= 1 && b <= 12 && dd[1] <= 2 && a > 0 && valid_ymd(year(a, dd[0]), b, 1)) { y = year(a, dd[0]); m = b; d = 1; ok = true; }
+            else if (a >= 1 && a <= 12 && dd[0] <= 2 && b > 0 && valid_ymd(year(b, dd[1]), a, 1)) { y = year(b, dd[1]); m = a; d = 1; ok = true; }
+        }
+        if (!ok) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
     } else if (ndate == 1) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
-    /* day and month the other way round when only that is a date ("15/6/2024" in en-US is June 15, Windows 26100) */
-    if (have_date && !month_name && m > 12 && d >= 1 && d <= 12) std::swap(m, d);
     if (!have_date && !have_time) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
-    if (have_date && (m < 1 || m > 12 || d < 1 || y < 100 || y > 9999 || d > (int64_t)month_days((long)y, (unsigned)m))) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
+    if (have_date && !valid_ymd(y, m, d)) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
     double days = have_date && !(flags & 1) ? (double)(days_from_civil((long)y, (unsigned)m, (unsigned)d) - days_from_civil(1899, 12, 30)) : 0;
     double frac = (flags & 2) ? 0 : (hh * 3600.0 + mi * 60.0 + ss) / 86400.0;
     *out = days >= 0 ? days + frac : days - frac;
@@ -302,12 +370,41 @@ static WINAPI HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *o
     *out = nullptr;
     SYSTEMTIME_ st;
     if (!api<INT (WINAPI *)(DATE, SYSTEMTIME_ *)>("oleaut32", "VariantTimeToSystemTime")(v, &st)) return E_INVALIDARG;
+    bool use_nls = (flags & 0x80 /* VARIANT_USE_NLS */) != 0;
     bool date = (flags & 2) || !(flags & 1), time = (flags & 1) || !(flags & 2);
-    if (!(flags & 3)) { date = trunc(v) != 0 || (st.wHour == 0 && st.wMinute == 0 && st.wSecond == 0); time = st.wHour || st.wMinute || st.wSecond; }
+    if (!(flags & 3) && !use_nls) {
+        date = trunc(v) != 0;
+        time = st.wHour || st.wMinute || st.wSecond || !date;
+    }
     auto gdf = api<int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int)>("kernel32", "GetDateFormatW");
     auto gtf = api<int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int)>("kernel32", "GetTimeFormatW");
     WCHAR b[160]; int n = 0;
-    if (date) { int k = gdf(lcid, 1 /* DATE_SHORTDATE */, &st, nullptr, b, 80); if (k <= 0) return E_INVALIDARG; n = k - 1; }
+    if (date) {
+        SYSTEMTIME_ fmt_st = st;
+        bool pre1601 = fmt_st.wYear < 1601;
+        if (pre1601) fmt_st.wYear = leap(fmt_st.wYear) ? 2000 : 1901;
+        int k = gdf(lcid, 1 /* DATE_SHORTDATE */, &fmt_st, nullptr, b, 80);
+        if (k <= 0) return E_INVALIDARG;
+        n = k - 1;
+        if (pre1601) {
+            WCHAR ysrc[8], ydst[8];
+            int sl = snprintf((char *)ysrc, 8, "%u", (unsigned)fmt_st.wYear);
+            int dl = snprintf((char *)ydst, 8, "%u", (unsigned)st.wYear);
+            WCHAR ws[8], wd[8];
+            for (int i = 0; i < sl; i++) ws[i] = (WCHAR)((char *)ysrc)[i];
+            for (int i = 0; i < dl; i++) wd[i] = (WCHAR)((char *)ydst)[i];
+            for (int i = 0; i + sl <= n; i++) {
+                bool match = true;
+                for (int j = 0; j < sl; j++) if (b[i + j] != ws[j]) { match = false; break; }
+                if (match) {
+                    memmove(b + i + dl, b + i + sl, (size_t)(n - i - sl) * sizeof(WCHAR));
+                    memcpy(b + i, wd, (size_t)dl * sizeof(WCHAR));
+                    n += dl - sl;
+                    break;
+                }
+            }
+        }
+    }
     if (time) {
         if (n) b[n++] = ' ';
         int k = gtf(lcid, 0, &st, nullptr, b + n, 80);
@@ -407,8 +504,9 @@ static WINAPI HRESULT tt_VarI4FromDec(const DECIMAL_ *x, LONG *out)
 static WINAPI HRESULT tt_VarCyFromR8(double v, CY_ *out)
 {
     if (!out) return E_INVALIDARG;
-    double c = nearbyint(v * 10000.0);
-    if (!(fabs(c) < 9.2233720368547758e18)) return DISP_E_OVERFLOW;
+    if (!isfinite(v)) return DISP_E_OVERFLOW;
+    long double c = nearbyintl((long double)v * 10000.0L);
+    if (!(c >= -9223372036854775808.0L && c < 9223372036854775808.0L)) return DISP_E_OVERFLOW;
     out->int64 = (LONGLONG)c;
     return S_OK;
 }
@@ -418,7 +516,7 @@ static WINAPI HRESULT tt_VarR8FromCy(CY_ c, double *out) { if (!out) return E_IN
 HRESULT tt_ole_dec_from_str(const WCHAR *s, LCID l, DECIMAL_ *o) { return tt_VarDecFromStr(s, l, 0, o); }
 HRESULT tt_ole_cy_from_str(const WCHAR *s, LCID l, CY_ *o) { return tt_VarCyFromStr(s, l, 0, o); }
 HRESULT tt_ole_date_from_str(const WCHAR *s, LCID l, DATE *o) { return tt_VarDateFromStr(s, l, 0, o); }
-HRESULT tt_ole_bstr_from_date(DATE v, LCID l, BSTR *o) { return tt_VarBstrFromDate(v, l, 0, o); }
+HRESULT tt_ole_bstr_from_date(DATE v, LCID l, ULONG flags, BSTR *o) { return tt_VarBstrFromDate(v, l, flags, o); }
 HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o) { return tt_VarBstrFromDec(x, l, 0, o); }
 HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o) { return tt_VarBstrFromCy(c, l, 0, o); }
 HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o) { return tt_VarDecFromR8(v, o); }

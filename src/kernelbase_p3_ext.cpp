@@ -2401,6 +2401,23 @@ static pthread_mutex_t g_locale_ov_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, std::u16string> g_locale_overrides;
 static std::unordered_map<uint64_t, std::u16string> g_calendar_overrides;
 
+extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lctype, WCHAR *buf, int cap)
+{
+    tt::ScopedLock lk(g_locale_ov_lock);
+    if (g_locale_overrides.empty()) return -1;
+    auto it = g_locale_overrides.find(((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu));
+    if (it == g_locale_overrides.end() && lcid == user_lcid)
+        it = g_locale_overrides.find(((uint64_t)0x0400u << 32) | (uint64_t)(lctype & 0xFFFFu));
+    if (it == g_locale_overrides.end()) return -1;
+    int n = (int)it->second.size();
+    if (buf && cap > 0) {
+        int copy = n < cap - 1 ? n : cap - 1;
+        if (copy > 0) memcpy(buf, it->second.data(), (size_t)copy * sizeof(WCHAR));
+        buf[copy] = 0;
+    }
+    return n;
+}
+
 static bool is_mutable_lctype(DWORD lctype)
 {
     switch (lctype) {

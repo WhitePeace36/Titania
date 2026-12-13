@@ -282,7 +282,7 @@ HRESULT write_all(IStream_ *st, const void *p, ULONG n)
 uint64_t tell(IStream_ *st) { uint64_t pos = 0; st->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); return pos; }
 
 /* ---- the standard marshaller: interfaces in a process table ---- */
-struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; DWORD flags; long apt = -1; int in_use = 0; bool removed = false; };
+struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; GUID iid; DWORD flags; long apt = -1; int in_use = 0; bool removed = false; };
 struct Pinner { uint64_t cookie; pthread_t tid; };
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
@@ -315,6 +315,57 @@ void safe_release(tt::IUnknown *u)
 }
 
 }   /* namespace */
+struct IExternalConnection_m : tt::IUnknown {
+    virtual DWORD WINAPI AddConnection(DWORD extconn, DWORD reserved) = 0;
+    virtual DWORD WINAPI ReleaseConnection(DWORD extconn, DWORD reserved, BOOL fLastReleaseCloses) = 0;
+};
+static const GUID IID_IExternalConnection_m = { 0x00000019, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+namespace {
+struct ExtConnSlot { tt::IUnknown *id; GUID iid; int refs; };
+pthread_mutex_t extconn_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<ExtConnSlot> extconns;
+}
+extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid)
+{
+    if (!identity) return;
+    bool notify = false;
+    {
+        tt::ScopedLock l(extconn_lock);
+        for (auto &s : extconns) if (s.id == identity && s.iid == iid) { s.refs++; return; }
+        extconns.push_back({ identity, iid, 1 });
+        notify = true;
+    }
+    if (notify) {
+        IExternalConnection_m *ec = nullptr;
+        if (identity->QueryInterface(IID_IExternalConnection_m, (void **)&ec) >= 0 && ec) {
+            ec->AddConnection(1 /* EXTCONN_STRONG */, 0);
+            ec->Release();
+        }
+    }
+}
+extern "C" void tt_extconn_release(tt::IUnknown *identity, const GUID &iid)
+{
+    if (!identity) return;
+    bool notify = false;
+    {
+        tt::ScopedLock l(extconn_lock);
+        for (size_t i = 0; i < extconns.size(); i++) {
+            if (extconns[i].id == identity && extconns[i].iid == iid) {
+                if (--extconns[i].refs > 0) return;
+                extconns.erase(extconns.begin() + (long)i);
+                notify = true;
+                break;
+            }
+        }
+    }
+    if (notify) {
+        IExternalConnection_m *ec = nullptr;
+        if (identity->QueryInterface(IID_IExternalConnection_m, (void **)&ec) >= 0 && ec) {
+            ec->ReleaseConnection(1 /* EXTCONN_STRONG */, 0, TRUE);
+            ec->Release();
+        }
+    }
+}
 extern HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid);
 namespace {
@@ -368,14 +419,16 @@ public:
         HRESULT hr = src->QueryInterface(iid, (void **)&itf);
         if (hr < 0) return hr;
         tt::IUnknown *id = identity_of(itf);                /* outside table_lock: calls QueryInterface + Release */
+        bool strong = !(flags & MSHLFLAGS_TABLEWEAK);
+        if (strong) tt_extconn_acquire(id, iid);
         StdData d = { STD_MAGIC, (DWORD)getpid(), 0 };
         {
             tt::ScopedLock l(table_lock);
             d.cookie = next_cookie++;
             /* a weak table entry does not keep the object alive */
-            table.push_back({ d.cookie, itf, id, flags, apt, 0, false });
+            table.push_back({ d.cookie, itf, id, iid, flags, apt, 0, false });
         }
-        if (flags & MSHLFLAGS_TABLEWEAK) itf->Release();
+        if (!strong) itf->Release();
         hr = write_all(st, &d, sizeof d);
         if (hr < 0) {
             tt::IUnknown *drop = nullptr;
@@ -391,7 +444,10 @@ public:
                     break;
                 }
             }
-            if (drop) drop->Release();
+            if (drop) {
+                tt_extconn_release(id, iid);
+                drop->Release();
+            }
         }
         return hr;
     }
@@ -415,6 +471,9 @@ public:
         if (hr < 0) return hr;
         if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
         tt::IUnknown *itf = nullptr;
+        tt::IUnknown *entry_id = nullptr;
+        GUID entry_iid{};
+        bool release_ec = false;
         long src_apt = -1;
         bool pinned = false;
         pthread_t self = pthread_self();
@@ -423,9 +482,12 @@ public:
             for (size_t i = 0; i < table.size(); i++) {
                 if (table[i].cookie != d.cookie || table[i].removed) continue;
                 itf = table[i].itf;
+                entry_id = table[i].identity;
+                entry_iid = table[i].iid;
                 src_apt = table[i].apt;
                 if (table[i].flags == MSHLFLAGS_NORMAL) {
                     /* Transfer the normal entry's existing reference directly: no AddRef needed under lock. */
+                    release_ec = true;
                     table.erase(table.begin() + (long)i);
                 } else {
                     table[i].in_use++;
@@ -439,6 +501,8 @@ public:
         if (pinned) {
             itf->AddRef();                                  /* outside table_lock while entry is pinned against Release/disconnect */
             tt::IUnknown *drop = nullptr;
+            tt::IUnknown *drop_id = nullptr;
+            GUID drop_iid{};
             {
                 tt::ScopedLock l(table_lock);
                 for (size_t i = 0; i < active_pinners.size(); i++) {
@@ -451,16 +515,20 @@ public:
                     if (table[i].cookie != d.cookie) continue;
                     bool wake = table[i].removed;
                     if (--table[i].in_use == 0 && table[i].removed) {
-                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop = table[i].itf;
+                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) { drop = table[i].itf; drop_id = table[i].identity; drop_iid = table[i].iid; }
                         table.erase(table.begin() + (long)i);
                     }
                     if (wake) pthread_cond_broadcast(&table_cv);
                     break;
                 }
             }
-            if (drop) drop->Release();
+            if (drop) {
+                tt_extconn_release(drop_id, drop_iid);
+                drop->Release();
+            }
         }
         hr = wrap_cross_apt_proxy(itf, src_apt, local_iid, out);
+        if (release_ec) tt_extconn_release(entry_id, entry_iid);
         itf->Release();
         return hr;
     }
@@ -481,13 +549,15 @@ public:
         if (hr < 0) return hr;
         if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
         tt::IUnknown *release = nullptr;
+        tt::IUnknown *release_id = nullptr;
+        GUID release_iid{};
         {
             tt::ScopedLock l(table_lock);
             for (size_t i = 0; i < table.size(); i++) {
                 if (table[i].cookie != d.cookie || table[i].removed) continue;
                 table[i].removed = true;
                 if (table[i].in_use == 0) {
-                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) release = table[i].itf;
+                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) { release = table[i].itf; release_id = table[i].identity; release_iid = table[i].iid; }
                     table.erase(table.begin() + (long)i);
                 }
                 hr = S_OK;
@@ -496,7 +566,10 @@ public:
             return CO_E_OBJNOTCONNECTED;
         }
     found:
-        if (release) safe_release(release);
+        if (release) {
+            tt_extconn_release(release_id, release_iid);
+            safe_release(release);
+        }
         return S_OK;
     }
     HRESULT WINAPI DisconnectObject(DWORD) override;
@@ -813,7 +886,8 @@ HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, v
 /* drops every table entry of the object (CoDisconnectObject, IMarshal::DisconnectObject) */
 void disconnect(tt::IUnknown *identity)
 {
-    std::vector<tt::IUnknown *> drop;
+    struct DropEC { tt::IUnknown *itf, *id; GUID iid; };
+    std::vector<DropEC> drop;
     pthread_t self = pthread_self();
     {
         tt::ScopedLock l(table_lock);
@@ -823,7 +897,7 @@ void disconnect(tt::IUnknown *identity)
                 if (table[i].identity == identity) {
                     table[i].removed = true;
                     if (table[i].in_use == 0) {
-                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back(table[i].itf);
+                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back({ table[i].itf, table[i].identity, table[i].iid });
                         table.erase(table.begin() + (long)i);
                         continue;
                     }
@@ -844,19 +918,20 @@ void disconnect(tt::IUnknown *identity)
             pthread_cond_wait(&table_cv, &table_lock);
         }
     }
-    for (auto *u : drop) safe_release(u);
+    for (auto &d : drop) { tt_extconn_release(d.id, d.iid); safe_release(d.itf); }
 }
 }   /* namespace */
 void tt_marshal_revoke_apartment(long apt)
 {
-    std::vector<tt::IUnknown *> drop;
+    struct DropEC { tt::IUnknown *itf, *id; GUID iid; };
+    std::vector<DropEC> drop;
     {
         tt::ScopedLock l(table_lock);
         for (size_t i = 0; i < table.size();) {
             if (table[i].apt == apt) {
                 table[i].removed = true;
                 if (table[i].in_use == 0) {
-                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back(table[i].itf);
+                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back({ table[i].itf, table[i].identity, table[i].iid });
                     table.erase(table.begin() + (long)i);
                     continue;
                 }
@@ -864,7 +939,7 @@ void tt_marshal_revoke_apartment(long apt)
             i++;
         }
     }
-    for (auto *u : drop) safe_release(u);
+    for (auto &d : drop) { tt_extconn_release(d.id, d.iid); safe_release(d.itf); }
 }
 namespace {
 HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)

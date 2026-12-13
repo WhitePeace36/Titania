@@ -856,7 +856,10 @@ static void test_invoke(ITypeLib *tl)
     /* parameter count and kind errors */
     V_VT(&a[0]) = VT_I4; V_VT(&a[1]) = VT_I4; V_VT(&a[2]) = VT_I4;
     CHECK_HR(inv(itf, obj, 1, DISPATCH_METHOD, a, 3, NULL, 0, &r, NULL, &ae), DISP_E_BADPARAMCOUNT);
-    CHECK_HR(inv(itf, obj, 1, DISPATCH_METHOD, a, 1, NULL, 0, &r, NULL, &ae), DISP_E_PARAMNOTOPTIONAL);
+    CHECK_HR(inv(itf, obj, 1, DISPATCH_METHOD, a, 1, NULL, 0, &r, NULL, &ae), DISP_E_BADPARAMCOUNT);
+    V_VT(&a[0]) = VT_ERROR; V_ERROR(&a[0]) = DISP_E_PARAMNOTFOUND;
+    CHECK_HR(inv(itf, obj, 1, DISPATCH_METHOD, a, 2, NULL, 0, &r, NULL, &ae), DISP_E_PARAMNOTOPTIONAL);
+    V_VT(&a[0]) = VT_I4;
     CHECK_HR(inv(itf, obj, 77, DISPATCH_METHOD, a, 0, NULL, 0, &r, NULL, &ae), DISP_E_MEMBERNOTFOUND);
     CHECK_HR(inv(itf, obj, 1, DISPATCH_PROPERTYGET, a, 2, NULL, 0, &r, NULL, &ae), DISP_E_MEMBERNOTFOUND);
     CHECK_HR(inv(itf, NULL, 1, DISPATCH_METHOD, a, 2, NULL, 0, &r, NULL, &ae), E_INVALIDARG);
@@ -1028,8 +1031,9 @@ static void test_dispcallfunc(void)
     LONG sum = 0;
     VARTYPE va[3] = { VT_I4, VT_I4, VT_BYREF | VT_I4 };
     V_I4(&a[0]) = 40; V_I4(&a[1]) = 2; V_BYREF(&a[2]) = &sum;
-    CHECK_HR(DispCallFunc(&t.ITestDual_iface, 7 * sizeof(void *), CC_STDCALL, VT_HRESULT, 3, va, p, &r), S_OK);
-    CHECK(V_VT(&r) == VT_HRESULT && V_ERROR(&r) == S_OK && sum == 42);
+    CHECK_HR(DispCallFunc(&t.ITestDual_iface, 7 * sizeof(void *), CC_STDCALL, VT_HRESULT, 3, va, p, &r), E_INVALIDARG);
+    CHECK_HR(DispCallFunc(&t.ITestDual_iface, 7 * sizeof(void *), CC_STDCALL, VT_ERROR, 3, va, p, &r), S_OK);
+    CHECK(V_VT(&r) == VT_ERROR && V_ERROR(&r) == S_OK && sum == 42);
 }
 
 /* ------------------------------------------------------------------ damaged and hostile files */

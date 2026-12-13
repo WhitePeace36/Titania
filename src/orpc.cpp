@@ -46,6 +46,8 @@
 #include <vector>
 
 using namespace orpc;
+extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid);
+extern "C" void tt_extconn_release(tt::IUnknown *identity, const GUID &iid);
 
 long tt_com_apartment(void);   /* misc.cpp */
 void tt_orpc_put_byref_args(Wr &w, const void *dp, const Ctx &c);   /* orpc_types.cpp */
@@ -410,7 +412,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
 
 /* ------------------------------------------------------------------ exported objects */
 
-struct ExportItf { GUID iid; tt::IUnknown *itf; const Iface *desc; tt::IUnknown *stub = nullptr; /* the IRpcStubBuffer of a proxy/stub DLL's interface */ };
+struct ExportItf { GUID iid; tt::IUnknown *itf; const Iface *desc; tt::IUnknown *stub = nullptr; bool owns_itf = true; bool extconn = false; };
 struct Export {
     uint64_t oid; tt::IUnknown *identity; long apt;
     std::vector<ExportItf *> itfs;   /* stable: a running call holds one while QueryInterface adds others */
@@ -472,26 +474,28 @@ void drop_export_now(void *arg)
 {
     Export *e = (Export *)arg;
     for (ExportItf *x : e->itfs) {
+        if (x->extconn && e->identity) tt_extconn_release(e->identity, x->iid);
         if (x->stub) {
             safe_disconnect(x->stub);
             safe_release(x->stub);
         }
-        safe_release(x->itf);
+        if (x->owns_itf) safe_release(x->itf);
         delete x;
     }
     safe_release(e->identity);
     delete e;
 }
 /* the last reference went: forget the object and release it in its apartment; exp_lock held, dropped */
-void unexport_locked(Export *e)
+void unexport_locked(Export *e, bool sync_drop = false)
 {
     exports->erase(e->oid);
     by_identity->erase(e->identity);
     pthread_mutex_unlock(&exp_lock);
-    /* posted, not waited for: a dispatcher that waited for an STA that does not pump held up every later
-     * message of its connection, a call into another apartment that STA's thread waits for among them
-     * (review 103 R4 follow-up: deadlock) */
-    if (!run_async(e->apt, drop_export_now, e)) TT_TRACE("orpc: object %llu: its apartment is gone\n", (unsigned long long)e->oid);
+    /* posted unless sync_drop (M_RELEASE_SYNC): a dispatcher waiting for an unpumped STA on async M_RELEASE
+     * held up later messages (review 103 R4 follow-up) */
+    if (sync_drop) {
+        if (run_in(e->apt, drop_export_now, e) < 0) TT_TRACE("orpc: object %llu: its apartment is gone\n", (unsigned long long)e->oid);
+    } else if (!run_async(e->apt, drop_export_now, e)) TT_TRACE("orpc: object %llu: its apartment is gone\n", (unsigned long long)e->oid);
 }
 /* a call or QueryInterface keeps the object while it runs; exp_lock held */
 void hold_locked(Export *e) { e->holds++; e->total++; }
@@ -511,12 +515,12 @@ void unhold_locked(Export *e)
 }
 void watch_client(DWORD pid);
 /* count n references of pid (negative: release); exp_lock held, dropped */
-void adjust_locked(Export *e, DWORD pid, int32_t n)
+void adjust_locked(Export *e, DWORD pid, int32_t n, bool sync_drop = false)
 {
     int32_t &r = refs_of(e, pid);
     if (n < 0 && r < -n) n = -r;   /* a client never releases more than it held */
     r += n; e->total += n;
-    if (e->total <= 0) { unexport_locked(e); return; }
+    if (e->total <= 0) { unexport_locked(e, sync_drop); return; }
     pthread_mutex_unlock(&exp_lock);
     if (n > 0 && pid) watch_client(pid);
 }
@@ -546,16 +550,24 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr)
     if (!d) { id->Release(); *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *itf = nullptr;
     *hr = id->QueryInterface(iid, (void **)&itf);
-    id->Release();
-    if (*hr < 0 || !itf) { if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
+    if (*hr < 0 || !itf) { id->Release(); if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *dup = itf;
+    bool added = false;
+    tt_extconn_acquire(id, iid);
     {
         tt::ScopedLock l(exp_lock);
         bool have = false;
         for (ExportItf *x : e->itfs) if (x->iid == iid) have = true;   /* another thread added it meanwhile */
-        if (!have && !e->disconnected) { e->itfs.push_back(new ExportItf{ iid, itf, d }); dup = nullptr; }
+        if (!have && !e->disconnected) {
+            bool reuse_id = (iid == IID_IUnknown && itf == e->identity);
+            e->itfs.push_back(new ExportItf{ iid, reuse_id ? e->identity : itf, d, nullptr, !reuse_id, true });
+            if (!reuse_id) dup = nullptr;
+            added = true;
+        }
     }
+    if (!added) tt_extconn_release(id, iid);
     if (dup) dup->Release();
+    id->Release();
     return true;
 }
 
@@ -983,9 +995,20 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         if (p.t->kind == K_DISPPARAMS) { if (ptr) tt_orpc_get_byref_args(r, ptr, c); continue; }
         if (!ptr) continue;
         if (p.t->kind == K_PTR) {
-            if (p.in) release(p.t->sub, ptr); else memset(ptr, 0, p.t->sub->mem);
-            if (ptr_to_array(p.t) && r.e - r.p >= 5 && r.p[0]) { uint32_t n; memcpy(&n, r.p + 1, 4); arrays.push_back({ i, n }); }
-            get(r, p.t->sub, ptr, c);
+            if (p.in && p.out && p.t->sub->kind == K_PTR && *(void **)ptr && r.e - r.p >= 1) {
+                /* [in, out] T ** with caller-supplied non-NULL *ptr: update in-place when wire is non-NULL */
+                if (r.v<uint8_t>()) {
+                    release(p.t->sub->sub, *(void **)ptr);
+                    get(r, p.t->sub->sub, *(void **)ptr, c);
+                } else {
+                    release(p.t->sub->sub, *(void **)ptr);
+                    *(void **)ptr = nullptr;
+                }
+            } else {
+                if (p.in) release(p.t->sub, ptr); else memset(ptr, 0, p.t->sub->mem);
+                if (ptr_to_array(p.t) && r.e - r.p >= 5 && r.p[0]) { uint32_t n; memcpy(&n, r.p + 1, 4); arrays.push_back({ i, n }); }
+                get(r, p.t->sub, ptr, c);
+            }
         } else if (p.t->kind == K_CARRAY) {
             uint32_t n = r.v<uint32_t>(), cap = eval(p.t->size_is, c);
             const Type *e = p.t->sub;
@@ -1481,7 +1504,7 @@ void serve(Conn &c, DWORD client)
             if (h.aux && h.aux <= 65535 && (!h.method || h.method == client)) {
                 pthread_mutex_lock(&exp_lock);
                 Export *e = find_export_locked(h.oid);
-                if (e) adjust_locked(e, h.method, -(int32_t)h.aux); else pthread_mutex_unlock(&exp_lock);
+                if (e) adjust_locked(e, h.method, -(int32_t)h.aux, h.type == M_RELEASE_SYNC); else pthread_mutex_unlock(&exp_lock);
             }
             if (h.type == M_RELEASE_SYNC) send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, S_OK);
             break;
@@ -1936,6 +1959,7 @@ void orpc::apartment_ended(long apt)
     pthread_t self = pthread_self();
     for (Export *e : gone) {   /* released here, on the apartment's thread, as Windows does */
         std::vector<tt::IUnknown *> drop, drop_stubs;
+        std::vector<std::pair<tt::IUnknown *, GUID>> drop_ec;
         {
             tt::ScopedLock l(exp_lock);
             for (;;) {
@@ -1947,14 +1971,16 @@ void orpc::apartment_ended(long apt)
                 pthread_cond_wait(&exp_cv, &exp_lock);
             }
             for (ExportItf *x : e->itfs) {
+                if (x->extconn && e->identity) { drop_ec.push_back({ e->identity, x->iid }); x->extconn = false; }
                 if (x->stub) drop_stubs.push_back(x->stub);
                 x->stub = nullptr;
-                if (x->itf) drop.push_back(x->itf);
+                if (x->itf && x->owns_itf) drop.push_back(x->itf);
                 x->itf = nullptr;
             }
             if (e->identity) drop.push_back(e->identity);
             e->identity = nullptr;
         }
+        for (auto &ecp : drop_ec) tt_extconn_release(ecp.first, ecp.second);
         for (tt::IUnknown *s : drop_stubs) {
             safe_disconnect(s);
             safe_release(s);

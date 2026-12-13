@@ -773,12 +773,20 @@ const WCHAR *tt_nls_str(const tt_nls_locale *l, DWORD type)
 const WCHAR *tt_nls_day(const tt_nls_locale *l, int day, bool abbrev) { return tt_nls_str(l, (abbrev ? 0x31 : 0x2A) + (day + 6) % 7); }
 const WCHAR *tt_nls_month(const tt_nls_locale *l, int month, bool abbrev) { return tt_nls_str(l, (abbrev ? 0x44 : 0x38) + month); }
 
+extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lctype, WCHAR *buf, int cap);
 int tt_nls_info(const tt_nls_locale *l, DWORD type, WCHAR *buf, int len)
 {
     if (len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     DWORD t = type & 0xFFFF;
     if ((type & RETURN_NUMBER) && !is_numeric_type(t)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
-    const WCHAR *v = info_value(l, t, (type & RETURN_GENITIVE) != 0);
+    WCHAR ov[256];
+    const WCHAR *v = nullptr;
+    if (!(type & 0x80000000u /* LOCALE_NOUSEROVERRIDE */) && l &&
+        tt_nls_get_locale_override(l->lcid, tt_nls_user()->lcid, t, ov, 256) >= 0) {
+        v = ov;
+    } else {
+        v = info_value(l, t, (type & RETURN_GENITIVE) != 0);
+    }
     if (!v) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     if (type & RETURN_NUMBER) {
         int need = (int)(sizeof(DWORD) / sizeof(WCHAR));

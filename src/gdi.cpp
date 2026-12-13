@@ -1272,7 +1272,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
             ds.dsBm = bm;
             ds.dsBmih.biSize = 40; ds.dsBmih.biWidth = b->w; ds.dsBmih.biHeight = b->pitch < 0 ? b->h : -b->h; ds.dsBmih.biPlanes = 1;
             ds.dsBmih.biBitCount = (WORD)b->bpp; ds.dsBmih.biCompression = b->bitfields ? 3 : 0; ds.dsBmih.biSizeImage = (DWORD)(b->stride * b->h);
-            ds.dsBmih.biClrUsed = b->bpp <= 8 ? (DWORD)b->ncolors : 0;
+            ds.dsBmih.biClrUsed = ds.dsBmih.biClrImportant = b->bpp <= 8 ? (DWORD)b->ncolors : 0;
             memcpy(ds.dsBitfields, b->masks, 12);
             memcpy(out, &ds, sizeof ds);
             return sizeof ds;

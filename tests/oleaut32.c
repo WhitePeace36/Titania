@@ -201,10 +201,10 @@ static void test_stdole2(void)
     SysFreeString(p); p = NULL;
     CHECK(QueryPathOfRegTypeLib(&libid, 0xFFFF, 0xFFFF, 0, &p) == S_OK && p && !_wcsicmp(p, want));   /* the highest version */
     SysFreeString(p); p = NULL;
-    /* no 2.1: the highest minor of major 2, also below the one asked (review 110 R3: a minor above every registered one
-     * failed; Windows answers with the highest, Wine's test_QueryPathOfRegTypeLib 3.40 -> 3.37) */
-    CHECK(QueryPathOfRegTypeLib(&libid, 2, 1, 0, &p) == S_OK && p && !_wcsicmp(p, want));
-    SysFreeString(p); p = (BSTR)(ULONG_PTR)1;
+    /* no 2.1: Vista+/Win11 26100 requires registered minor >= requested minor (Wine typelib.c:1829 3.40 -> TYPE_E_LIBNOTREGISTERED) */
+    p = (BSTR)(ULONG_PTR)1;
+    CHECK(QueryPathOfRegTypeLib(&libid, 2, 1, 0, &p) == TYPE_E_LIBNOTREGISTERED && !p);
+    p = (BSTR)(ULONG_PTR)1;
     CHECK(QueryPathOfRegTypeLib(&libid, 3, 0, 0, &p) == TYPE_E_LIBNOTREGISTERED && !p);   /* no 3.x */
     CHECK(QueryPathOfRegTypeLib(&nolib, 1, 0, 0, &p) == TYPE_E_LIBNOTREGISTERED && !p);
     /* the shared TypeLib key; its dispinterfaces go through IDispatch in this view */

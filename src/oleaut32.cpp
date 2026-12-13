@@ -19,30 +19,96 @@
 extern "C" void tt_com_safe_release(void *);
 
 /* ------------------------------------------------------------------ BSTR */
+/* Windows BSTRs are aligned to sizeof(void *) (8 on x64, 4 on x86) with the 4-byte length immediately before
+ * the characters, and use a 4-bucket (32/64/128/256 byte, 6-slot FIFO) cache unless OANOCACHE is set. */
+static constexpr size_t BSTR_HDR = sizeof(void *);
+static constexpr size_t BSTR_BUCKETS[4] = { 32, 64, 128, 256 };
+static pthread_mutex_t g_bstr_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_bstr_cache[4][6];
+static int g_bstr_cache_cnt[4];
+static bool bstr_cache_enabled()
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        v = getenv("OANOCACHE") ? 0 : 1;
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    }
+    return v != 0;
+}
+static int bstr_bucket_for_alloc(size_t need)
+{
+    for (int i = 0; i < 4; i++) if (need <= BSTR_BUCKETS[i]) return i;
+    return -1;
+}
+static int bstr_bucket_for_free(size_t hsz)
+{
+    if (hsz == (size_t)-1 || hsz < BSTR_BUCKETS[0] || hsz > BSTR_BUCKETS[3]) return -1;
+    for (int i = 3; i >= 0; i--) if (hsz >= BSTR_BUCKETS[i]) return i;
+    return -1;
+}
 
 extern "C" WINAPI BSTR tt_SysAllocStringByteLen(const char *s, UINT bytes)
 {
-    if (bytes >= 0xffffffffu - 6) return NULL;   /* the 32-bit size with the length prefix and the NUL does not fit, on every architecture (bug: 4 GiB were read from s) */
-    uint8_t *p = (uint8_t *)tt_heap_alloc((size_t)bytes + 4 + 2, false);
+    if (bytes >= 0xffffffffu - (UINT)(BSTR_HDR + 3)) return NULL;
+    size_t zoff = ((size_t)bytes + 1u) & ~(size_t)1u;   /* WCHAR-aligned NUL terminator (vartype.c:5252) */
+    size_t need = zoff + BSTR_HDR + 2;
+    uint8_t *p = NULL;
+    int bi = bstr_cache_enabled() ? bstr_bucket_for_alloc(need) : -1;
+    if (bi >= 0) {
+        tt::ScopedLock l(g_bstr_cache_lock);
+        if (g_bstr_cache_cnt[bi] > 0) {
+            p = g_bstr_cache[bi][0];
+            for (int k = 1; k < g_bstr_cache_cnt[bi]; k++) g_bstr_cache[bi][k - 1] = g_bstr_cache[bi][k];
+            g_bstr_cache_cnt[bi]--;
+        }
+    }
+    if (!p) p = (uint8_t *)tt_heap_alloc(bi >= 0 ? BSTR_BUCKETS[bi] : need, false);
     if (!p) return NULL;
-    *(DWORD *)p = bytes;
-    if (s) memcpy(p + 4, s, bytes); else memset(p + 4, 0, bytes);
-    p[4 + bytes] = p[4 + bytes + 1] = 0;
+    *(DWORD *)(p + BSTR_HDR - 4) = bytes;
+    if (s) memcpy(p + BSTR_HDR, s, bytes); else memset(p + BSTR_HDR, 0, bytes);
+    memset(p + BSTR_HDR + bytes, 0, (zoff - bytes) + 2);
     tt_set_last_error(0);
-    return (BSTR)(p + 4);
+    return (BSTR)(p + BSTR_HDR);
 }
 extern "C" WINAPI BSTR tt_SysAllocStringLen(const WCHAR *s, UINT n)
 {
-    if (n > 0x7FFFFFFFu || (size_t)n > (SIZE_MAX - 6) / 2) return NULL;
+    if (n > 0x7FFFFFFFu || (size_t)n > (SIZE_MAX - BSTR_HDR - 2) / 2) return NULL;
     return tt_SysAllocStringByteLen((const char *)s, n * 2);
 }
 extern "C" WINAPI BSTR tt_SysAllocString(const WCHAR *s) { return s ? tt_SysAllocStringLen(s, (UINT)tt_wcslen(s)) : NULL; }
-extern "C" WINAPI void tt_SysFreeString(BSTR s) { if (s) tt_heap_free((uint8_t *)s - 4); }
+extern "C" WINAPI void tt_SysFreeString(BSTR s)
+{
+    if (!s) return;
+    uint8_t *base = (uint8_t *)s - BSTR_HDR;
+    if (bstr_cache_enabled()) {
+        size_t hsz = tt_heap_size(base);
+        int bi = bstr_bucket_for_free(hsz);
+        if (bi >= 0) {
+            tt::ScopedLock l(g_bstr_cache_lock);
+            for (int k = 0; k < g_bstr_cache_cnt[bi]; k++) if (g_bstr_cache[bi][k] == base) return;   /* already cached */
+            if (g_bstr_cache_cnt[bi] < 6) {
+                g_bstr_cache[bi][g_bstr_cache_cnt[bi]++] = base;
+                return;
+            }
+        }
+    }
+    tt_heap_free(base);
+}
 extern "C" WINAPI UINT tt_SysStringByteLen(BSTR s) { return s ? *(const DWORD *)((const uint8_t *)s - 4) : 0; }
 extern "C" WINAPI UINT tt_SysStringLen(BSTR s) { return tt_SysStringByteLen(s) / 2; }
 static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
 {
     if (!old) return FALSE;
+    if (!s && *old && n <= 0x7FFFFFFFu && (size_t)n <= (SIZE_MAX - BSTR_HDR - 2) / 2) {
+        size_t need = (size_t)n * 2 + BSTR_HDR + 2;
+        size_t hsz = tt_heap_size((uint8_t *)*old - BSTR_HDR);
+        if (hsz != (size_t)-1 && need <= hsz) {
+            *(DWORD *)((uint8_t *)*old - 4) = n * 2;
+            (*old)[n] = 0;
+            return TRUE;
+        }
+    }
     BSTR b = tt_SysAllocStringLen(s, n);   /* s may point into *old */
     if (!b) return FALSE;
     tt_SysFreeString(*old); *old = b;
@@ -60,9 +126,25 @@ static BSTR bstr_from_utf8(const char *s) { WCHAR *w = tt_u2w(s, -1); BSTR b = t
 #define VARCMP_NULL 3
 static WINAPI HRESULT tt_VarBstrCmp(BSTR a, BSTR b, LCID lcid, ULONG flags)
 {
-    (void)lcid;
-    UINT la = tt_SysStringLen(a), lb = tt_SysStringLen(b);
-    if (!a && !b) return VARCMP_EQ;
+    UINT ba = tt_SysStringByteLen(a), bb = tt_SysStringByteLen(b);
+    if (!ba && !bb) return VARCMP_EQ;
+    if (!lcid) {
+        UINT m = ba < bb ? ba : bb;
+        int c = m ? memcmp(a, b, m) : 0;
+        if (c) return c < 0 ? VARCMP_LT : VARCMP_GT;
+        return ba == bb ? VARCMP_EQ : ba < bb ? VARCMP_LT : VARCMP_GT;
+    }
+    UINT la = ba / 2, lb = bb / 2;
+    if (!la && !lb) return VARCMP_EQ;
+    if (!la) return VARCMP_LT;
+    if (!lb) return VARCMP_GT;
+    auto csw = (int (WINAPI *)(LCID, DWORD, const WCHAR *, int, const WCHAR *, int))tt_builtin_lookup("kernel32", "CompareStringW");
+    if (csw) {
+        int r = csw(lcid, flags, a, (int)la, b, (int)lb);
+        if (r == 1) return VARCMP_LT;
+        if (r == 2) return VARCMP_EQ;
+        if (r == 3) return VARCMP_GT;
+    }
     for (UINT i = 0; i < la && i < lb; i++) {
         WCHAR x = a[i], y = b[i];
         if (flags & 1 /* NORM_IGNORECASE */) { x = (WCHAR)tt_downcase16_hot(x); y = (WCHAR)tt_downcase16_hot(y); }
@@ -73,13 +155,12 @@ static WINAPI HRESULT tt_VarBstrCmp(BSTR a, BSTR b, LCID lcid, ULONG flags)
 static WINAPI HRESULT tt_VarBstrCat(BSTR a, BSTR b, BSTR *out)
 {
     if (!out) return E_INVALIDARG;
-    UINT la = tt_SysStringLen(a), lb = tt_SysStringLen(b);
-    if (lb > 0x7FFFFFFFu - la) return E_OUTOFMEMORY;
-    BSTR r = tt_SysAllocStringLen(NULL, la + lb);
+    UINT ba = tt_SysStringByteLen(a), bb = tt_SysStringByteLen(b);
+    if (bb > 0xFFFFFFF0u - ba) return E_OUTOFMEMORY;
+    BSTR r = tt_SysAllocStringByteLen(NULL, ba + bb);
     if (!r) return E_OUTOFMEMORY;
-    if (la) memcpy(r, a, (size_t)la * 2);
-    if (lb) memcpy(r + la, b, (size_t)lb * 2);
-    r[la + lb] = 0;
+    if (ba) memcpy(r, a, ba);
+    if (bb) memcpy((uint8_t *)r + ba, b, bb);
     *out = r;
     return S_OK;
 }
@@ -107,11 +188,11 @@ struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSeco
 
 static WINAPI INT tt_SystemTimeToVariantTime(const SYSTEMTIME_ *st, DATE *out)
 {
-    if (!st || !out || st->wYear > 9999 || !st->wMonth || st->wMonth > 12 || !st->wDay || st->wDay > 31 ||
+    if (!st || !out || st->wYear > 9999 || !st->wMonth || st->wMonth > 12 || st->wDay > 31 ||
         st->wHour > 23 || st->wMinute > 59 || st->wSecond > 59) return FALSE;
     /* a two-digit year is 1950..2049 (Windows 1903+ cutoff 49, as VarDateFromStr; 26100: year 29 is 2029) */
     long year = st->wYear < 100 ? st->wYear + (st->wYear <= 49 ? 2000 : 1900) : st->wYear;
-    long days = days_from_civil(year, st->wMonth, st->wDay) - OLE_EPOCH;
+    long days = days_from_civil(year, st->wMonth, 1) + (long)st->wDay - 1 - OLE_EPOCH;
     double frac = (st->wHour * 3600.0 + st->wMinute * 60.0 + st->wSecond) / 86400.0;
     *out = days >= 0 ? days + frac : days - frac;
     return TRUE;
@@ -120,10 +201,12 @@ static WINAPI INT tt_VariantTimeToSystemTime(DATE v, SYSTEMTIME_ *st)
 {
     if (!st || v < -657434.0 || v >= 2958466.0) return FALSE;   /* 100-01-01 .. 9999-12-31 */
     double ip = trunc(v), frac = fabs(v - ip);
-    long secs = lround(frac * 86400.0), days = (long)ip;
+    long long ms = (long long)(frac * 86400000.0 + 0.5);
+    long secs = (long)(ms / 1000), days = (long)ip;
     if (secs >= 86400) { secs -= 86400; days += v < 0 ? -1 : 1; }
     long y; unsigned m, d;
     civil_from_days(days + OLE_EPOCH, &y, &m, &d);
+    if (y < 100 || y > 9999) return FALSE;
     st->wYear = (WORD)y; st->wMonth = (WORD)m; st->wDay = (WORD)d;
     st->wDayOfWeek = (WORD)(((days + OLE_EPOCH) % 7 + 11) % 7);   /* 1970-01-01 was a Thursday */
     st->wHour = (WORD)(secs / 3600); st->wMinute = (WORD)(secs / 60 % 60); st->wSecond = (WORD)(secs % 60);
@@ -132,14 +215,23 @@ static WINAPI INT tt_VariantTimeToSystemTime(DATE v, SYSTEMTIME_ *st)
 }
 static WINAPI INT tt_DosDateTimeToVariantTime(USHORT dd, USHORT dt, DATE *out)
 {
-    SYSTEMTIME_ st = { (WORD)(1980 + (dd >> 9)), (WORD)((dd >> 5) & 15), 0, (WORD)(dd & 31),
-                       (WORD)(dt >> 11), (WORD)((dt >> 5) & 63), (WORD)((dt & 31) * 2), 0 };
-    return tt_SystemTimeToVariantTime(&st, out);
+    long year = 1980 + (dd >> 9);
+    long month = (dd >> 5) & 15;
+    long day = dd & 31;
+    long hour = dt >> 11;
+    long minute = (dt >> 5) & 63;
+    long second = (dt & 31) * 2;
+    if (!out || year > 2099 || month > 12 || hour > 23 || minute > 59 || second > 59) return FALSE;
+    if (month == 0) { year--; month = 12; }
+    long days = days_from_civil(year, (unsigned)month, 1) + day - 1 - OLE_EPOCH;
+    double frac = (hour * 3600.0 + minute * 60.0 + second) / 86400.0;
+    *out = days >= 0 ? days + frac : days - frac;
+    return TRUE;
 }
 static WINAPI INT tt_VariantTimeToDosDateTime(DATE v, USHORT *dd, USHORT *dt)
 {
     SYSTEMTIME_ st;
-    if (!tt_VariantTimeToSystemTime(v, &st) || st.wYear < 1980 || st.wYear > 2107) return FALSE;
+    if (!tt_VariantTimeToSystemTime(v, &st) || st.wYear < 1980 || st.wYear > 2099) return FALSE;
     if (dd) *dd = (USHORT)(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
     if (dt) *dt = (USHORT)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
     return TRUE;
@@ -205,8 +297,6 @@ extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
         default: break;
         }
     }
-    bool keep_array_payload = !(v->vt & VT_BYREF) && (v->vt & VT_ARRAY);
-    if (!keep_array_payload) memset(v, 0, sizeof *v);
     v->vt = VT_EMPTY;
     return S_OK;
 }
@@ -222,7 +312,10 @@ extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
     if (!(src->vt & VT_BYREF)) {
         if (src->vt & VT_ARRAY) { if (src->parray) { HRESULT hr = tt_SafeArrayCopy(src->parray, &tmp.parray); if (hr < 0) return hr; } }
         else switch (src->vt) {
-        case VT_BSTR: if (src->bstrVal && !(tmp.bstrVal = tt_SysAllocStringByteLen((const char *)src->bstrVal, tt_SysStringByteLen(src->bstrVal)))) return E_OUTOFMEMORY; break;
+        case VT_BSTR:
+            if (!(tmp.bstrVal = tt_SysAllocStringByteLen((const char *)src->bstrVal, src->bstrVal ? tt_SysStringByteLen(src->bstrVal) : 0)))
+                return E_OUTOFMEMORY;
+            break;
         case VT_UNKNOWN: case VT_DISPATCH: if (src->punkVal) src->punkVal->AddRef(); break;
         case VT_RECORD: { HRESULT hr = record_copy(src, &tmp); if (hr < 0) return hr; break; }
         default: break;
@@ -368,20 +461,48 @@ static const GUID IID_IUnknown_ = { 0x00000000, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 
 static const GUID IID_IDispatch_ = { 0x00020400, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 #define VARIANT_ALPHABOOL 0x2
 #define VARIANT_LOCALBOOL 0x10
-/* VarBoolFromStr's words: 1 "True"/"#TRUE#", -1 "False"/"#FALSE#" (any case, blanks around), 0 none */
-static int bool_literal(const WCHAR *s)
+static void local_bool_words(LCID lcid, const char *&t_word, const char *&f_word)
+{
+    switch (lcid & 0x3FF) {
+    case 0x0C /* LANG_FRENCH */:  t_word = "Vrai"; f_word = "Faux"; return;
+    case 0x07 /* LANG_GERMAN */:  t_word = "Wahr"; f_word = "Falsch"; return;
+    case 0x0A /* LANG_SPANISH */: t_word = "Verdadero"; f_word = "Falso"; return;
+    case 0x10 /* LANG_ITALIAN */: t_word = "Vero"; f_word = "Falso"; return;
+    case 0x13 /* LANG_DUTCH */:   t_word = "Waar"; f_word = "Onwaar"; return;
+    case 0x16 /* LANG_PORTUGUESE */: t_word = "Verdadeiro"; f_word = "Falso"; return;
+    case 0x15 /* LANG_POLISH */:  t_word = "Prawda"; f_word = "Fa\xC5\x82sz"; return;
+    default: t_word = "True"; f_word = "False"; return;
+    }
+}
+/* VarBoolFromStr's words: 1 "True"/"#TRUE#", -1 "False"/"#FALSE#" (#...# is case-sensitive!), 0 none */
+static int bool_literal(const WCHAR *s, LCID lcid = 0x409, ULONG flags = 0)
 {
     if (!s) return 0;
     while (*s == ' ' || *s == '\t') s++;
     size_t n = 0;
     while (s[n]) n++;
     while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
-    auto is = [&](const char *w) {
+    auto is_exact = [&](const char *w) {
         size_t k = 0;
-        for (; w[k] && k < n; k++) if (tt_downcase16_hot(s[k]) != (WCHAR)w[k]) return false;
+        for (; w[k] && k < n; k++) if (s[k] != (WCHAR)(unsigned char)w[k]) return false;
         return !w[k] && k == n;
     };
-    return is("true") || is("#true#") ? 1 : is("false") || is("#false#") ? -1 : 0;
+    auto is_ci = [&](const char *w) {
+        size_t k = 0;
+        for (; w[k] && k < n; k++) if (tt_downcase16_hot(s[k]) != tt_downcase16_hot((WCHAR)(unsigned char)w[k])) return false;
+        return !w[k] && k == n;
+    };
+    if (is_exact("#TRUE#")) return 1;
+    if (is_exact("#FALSE#")) return -1;
+    if (is_ci("true")) return 1;
+    if (is_ci("false")) return -1;
+    if (flags & VARIANT_LOCALBOOL) {
+        const char *tw, *fw;
+        local_bool_words(lcid, tw, fw);
+        if (is_ci(tw)) return 1;
+        if (is_ci(fw)) return -1;
+    }
+    return 0;
 }
 
 extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt);
@@ -393,7 +514,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src,
 HRESULT tt_ole_dec_from_str(const WCHAR *s, LCID l, DECIMAL_ *o);
 HRESULT tt_ole_cy_from_str(const WCHAR *s, LCID l, CY_ *o);
 HRESULT tt_ole_date_from_str(const WCHAR *s, LCID l, DATE *o);
-HRESULT tt_ole_bstr_from_date(DATE v, LCID l, BSTR *o);
+HRESULT tt_ole_bstr_from_date(DATE v, LCID l, ULONG flags, BSTR *o);
 HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o);
 HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o);
 HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o);
@@ -451,17 +572,20 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     if (s.vt == VT_BOOL && int_target) { r.llVal = s.boolVal; vt = VT_EMPTY; }
     /* same-size signed and unsigned integers convert bit for bit (-1 as VT_I1 is 255 as VT_UI1) */
     auto pair = [&](VARTYPE a, VARTYPE b) { return (s.vt == a && vt == b) || (s.vt == b && vt == a); };
-    if (pair(VT_I1, VT_UI1) || pair(VT_I2, VT_UI2) || pair(VT_I4, VT_UI4)) {
+    auto is32 = [](VARTYPE t) { return t == VT_I4 || t == VT_UI4 || t == VT_INT || t == VT_UINT; };
+    if (pair(VT_I1, VT_UI1) || pair(VT_I2, VT_UI2) || (is32(s.vt) && is32(vt))) {
         r.llVal = 0;
         memcpy(&r.llVal, &s.llVal, vt == VT_I1 || vt == VT_UI1 ? 1 : vt == VT_I2 || vt == VT_UI2 ? 2 : 4);
         vt = VT_EMPTY;
     }
     switch (vt) {
-    case VT_EMPTY: break;
-    case VT_NULL: {   /* any number can become Null; other types cannot */
-        static const VARTYPE nums[] = { VT_I2, VT_I4, VT_R4, VT_R8, VT_CY, VT_DATE, VT_BOOL, VT_DECIMAL, VT_I1, VT_UI1, VT_UI2, VT_UI4, VT_I8, VT_UI8, VT_INT, VT_UINT };
+    case VT_EMPTY:
+        if (r.vt == VT_EMPTY && s.vt == VT_ERROR) hr = DISP_E_TYPEMISMATCH;
+        break;
+    case VT_NULL: {   /* numbers, VT_EMPTY, and VT_UNKNOWN can become Null; other types cannot */
+        static const VARTYPE ok_null[] = { VT_EMPTY, VT_UNKNOWN, VT_I2, VT_I4, VT_R4, VT_R8, VT_CY, VT_DATE, VT_BOOL, VT_DECIMAL, VT_I1, VT_UI1, VT_UI2, VT_UI4, VT_I8, VT_UI8, VT_INT, VT_UINT };
         hr = DISP_E_TYPEMISMATCH;
-        for (VARTYPE t : nums) if (s.vt == t) hr = S_OK;
+        for (VARTYPE t : ok_null) if (s.vt == t) hr = S_OK;
         break;
     }
     case VT_I1: if ((hr = to_num(&s, &n, lcid)) >= 0 && (hr = num_to_int(n, -128, 127, &i)) >= 0) r.cVal = (char)i; break;
@@ -485,17 +609,22 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     case VT_DECIMAL:
         if (s.vt == VT_BSTR) { hr = tt_ole_dec_from_str(s.bstrVal, lcid, &r.decVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; }
         else if (s.vt == VT_CY) { BSTR t = nullptr; if ((hr = tt_ole_bstr_from_cy(s.cyVal, 0x409, &t)) >= 0) { hr = tt_ole_dec_from_str(t, 0x409, &r.decVal); tt_SysFreeString(t); } }
-        else if ((hr = to_num(&s, &n, lcid)) >= 0) hr = n.is_int ? tt_ole_dec_from_i8(s.vt == VT_BOOL && n.i ? -1 : n.i, &r.decVal) : tt_ole_dec_from_r8(n.d, &r.decVal);
+        else if ((hr = to_num(&s, &n, lcid)) >= 0) hr = n.is_int ? tt_ole_dec_from_i8(n.i, &r.decVal) : tt_ole_dec_from_r8(n.d, &r.decVal);
         r.vt = VT_DECIMAL;
         break;
     case VT_CY:
         if (s.vt == VT_BSTR) { hr = tt_ole_cy_from_str(s.bstrVal, lcid, &r.cyVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; break; }
         if (s.vt == VT_DECIMAL) { BSTR t = nullptr; if ((hr = tt_ole_bstr_from_dec(&s.decVal, 0x409, &t)) >= 0) { hr = tt_ole_cy_from_str(t, 0x409, &r.cyVal); tt_SysFreeString(t); } break; }
-        if ((hr = to_num(&s, &n, lcid)) >= 0) { double c = nearbyint(n.d * 10000.0); if (fabs(c) > 9.2e18) hr = DISP_E_OVERFLOW; else r.cyVal.int64 = (LONGLONG)c; } break;
+        if ((hr = to_num(&s, &n, lcid)) >= 0) {
+            long double c = nearbyintl((long double)n.d * 10000.0L);
+            if (!(c >= -9223372036854775808.0L && c < 9223372036854775808.0L)) hr = DISP_E_OVERFLOW;
+            else r.cyVal.int64 = (LONGLONG)c;
+        }
+        break;
     case VT_BOOL:
-        if (s.vt == VT_BSTR) { if (int b = bool_literal(s.bstrVal)) { r.boolVal = b > 0 ? VARIANT_TRUE : VARIANT_FALSE; break; } }
+        if (s.vt == VT_BSTR) { if (int b = bool_literal(s.bstrVal, lcid, flags)) { r.boolVal = b > 0 ? VARIANT_TRUE : VARIANT_FALSE; break; } }
         if ((hr = to_num(&s, &n, lcid)) >= 0) r.boolVal = (n.is_int ? n.i != 0 : n.d != 0) ? VARIANT_TRUE : VARIANT_FALSE; break;
-    case VT_ERROR: if (s.vt == VT_I4 || s.vt == VT_UI4) r.scode = s.lVal; else hr = DISP_E_TYPEMISMATCH; break;
+    case VT_ERROR: hr = DISP_E_TYPEMISMATCH; break;
     case VT_BSTR:
         if (s.vt == (VT_ARRAY | VT_UI1)) {
             if (!s.parray || s.parray->cDims != 1 || s.parray->cbElements != 1) hr = DISP_E_TYPEMISMATCH;
@@ -507,9 +636,12 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
         }
         else if (s.vt & VT_ARRAY) hr = DISP_E_TYPEMISMATCH;
         else if (s.vt == VT_EMPTY) r.bstrVal = tt_SysAllocStringLen(NULL, 0), r.bstrVal[0] = 0;
-        else if (s.vt == VT_BOOL && (flags & (VARIANT_ALPHABOOL | VARIANT_LOCALBOOL)))   /* otherwise its number: 1 is "1" */
-            r.bstrVal = bstr_from_utf8(s.boolVal ? "True" : "False");
-        else if (s.vt == VT_DATE) { if (tt_ole_bstr_from_date(s.date, lcid, &r.bstrVal) < 0) { hr = DISP_E_OVERFLOW; break; } }
+        else if (s.vt == VT_BOOL && (flags & (VARIANT_ALPHABOOL | VARIANT_LOCALBOOL))) {
+            const char *tw = "True", *fw = "False";
+            if (flags & VARIANT_LOCALBOOL) local_bool_words(lcid, tw, fw);
+            r.bstrVal = bstr_from_utf8(s.boolVal ? tw : fw);
+        }
+        else if (s.vt == VT_DATE) { if (tt_ole_bstr_from_date(s.date, lcid, flags, &r.bstrVal) < 0) { hr = DISP_E_OVERFLOW; break; } }
         else if (s.vt == VT_CY) hr = tt_ole_bstr_from_cy(s.cyVal, lcid, &r.bstrVal);
         else if (s.vt == VT_DECIMAL) hr = tt_ole_bstr_from_dec(&s.decVal, lcid, &r.bstrVal);
         else if ((hr = to_num(&s, &n, lcid)) >= 0) r.bstrVal = num_to_bstr(n, s.vt, lcid);
@@ -533,10 +665,10 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
 }
 
 /* Var*From* helpers games and launchers use, as thin wrappers over VariantChangeType */
-template <VARTYPE VT, class T> static HRESULT var_from(const VARIANT &in, T *out, size_t off, LCID lcid = 0x409)
+template <VARTYPE VT, class T> static HRESULT var_from(const VARIANT &in, T *out, size_t off, LCID lcid = 0x409, USHORT flags = 0)
 {
     VARIANT r; tt_VariantInit(&r);
-    HRESULT hr = tt_VariantChangeTypeEx(&r, &in, lcid, 0, VT);
+    HRESULT hr = tt_VariantChangeTypeEx(&r, &in, lcid, flags, VT);
     if (hr >= 0) memcpy(out, (uint8_t *)&r + off, sizeof(T));
     return hr;
 }
@@ -584,7 +716,7 @@ static WINAPI HRESULT tt_VarBoolFromStr(const WCHAR *s, LCID l, ULONG f, VARIANT
     if (!o) return E_INVALIDARG;
     if (!s) return DISP_E_TYPEMISMATCH;
     BSTR b = tt_SysAllocString(s); VARIANT v = vbstr(b);
-    HRESULT hr = var_from<VT_BOOL>(v, o, VOFF, l);
+    HRESULT hr = var_from<VT_BOOL>(v, o, VOFF, l, (USHORT)f);
     tt_SysFreeString(b);
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
@@ -594,7 +726,7 @@ static WINAPI HRESULT tt_VarBstrFromI4(LONG x, LCID l, ULONG f, BSTR *o) { if (f
 static WINAPI HRESULT tt_VarBstrFromI8(LONGLONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I8; v.llVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromUI4(ULONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_UI4; v.ulVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromR8(double x, LCID l, ULONG f, BSTR *o) { (void)f; VARIANT v; tt_VariantInit(&v); v.vt = VT_R8; v.dblVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { (void)l; VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeType(&r, &v, (USHORT)f, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
+static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, l, (USHORT)f, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
 static WINAPI HRESULT tt_VarR8FromI4(LONG x, double *o) { if (!o) return E_INVALIDARG; *o = x; return S_OK; }
 static WINAPI HRESULT tt_VarI4FromR8(double x, LONG *o) { num n = { false, 0, x }; int64_t i; HRESULT hr = num_to_int(n, INT32_MIN, INT32_MAX, &i); if (hr >= 0) *o = (LONG)i; return hr; }
 
@@ -672,7 +804,8 @@ static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
 }
 static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEARRAY **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!dims || dims > 65535) return E_INVALIDARG;
+    if (!out) return E_POINTER;
     HRESULT hr = tt_SafeArrayAllocDescriptor(dims, out);
     if (hr < 0) return hr;
     if (vt == VT_RECORD) (*out)->fFeatures = FADF_RECORD;
@@ -1039,7 +1172,9 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
     n->fFeatures = psa->fFeatures & ~(FADF_STATIC | FADF_EMBEDDED | FADF_AUTO | FADF_FIXEDSIZE | FADF_CREATEVECTOR_);
     n->cbElements = psa->cbElements;
     memcpy(n->rgsabound, psa->rgsabound, sizeof(SAFEARRAYBOUND) * psa->cDims);
-    if ((hr = tt_SafeArrayAllocData(n)) < 0 || (hr = tt_SafeArrayCopyData(psa, n)) < 0) { tt_SafeArrayDestroy(n); return hr; }
+    if (psa->pvData) {
+        if ((hr = tt_SafeArrayAllocData(n)) < 0 || (hr = tt_SafeArrayCopyData(psa, n)) < 0) { tt_SafeArrayDestroy(n); return hr; }
+    }
     *out = n;
     return S_OK;
 }

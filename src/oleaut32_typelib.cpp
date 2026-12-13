@@ -42,6 +42,7 @@ constexpr MEMBERID MEMBERID_NIL = -1, DISPID_PROPERTYPUT = -3;
 constexpr HRESULT TYPE_E_ELEMENTNOTFOUND = (HRESULT)0x8002802B, TYPE_E_REGISTRYACCESS = (HRESULT)0x8002801C,
     TYPE_E_BADMODULEKIND = (HRESULT)0x800288BD, TYPE_E_WRONGTYPEKIND = (HRESULT)0x8002802A, TYPE_E_TYPEMISMATCH = (HRESULT)0x80028CA0,
     DISP_E_BADPARAMCOUNT = (HRESULT)0x8002000E, DISP_E_PARAMNOTOPTIONAL = (HRESULT)0x8002000F, DISP_E_PARAMNOTFOUND = (HRESULT)0x80020004,
+    DISP_E_NONAMEDARGS = (HRESULT)0x80020007, DISP_E_NOTACOLLECTION = (HRESULT)0x80020011,
     DISP_E_EXCEPTION = (HRESULT)0x80020009, DISP_E_UNKNOWNINTERFACE = (HRESULT)0x80020001, TYPE_E_DLLFUNCTIONNOTFOUND = (HRESULT)0x8002802F;
 constexpr DWORD REGKIND_DEFAULT = 0, REGKIND_REGISTER = 1, REGKIND_NONE = 2;
 constexpr int MAX_DEPTH = 16;   /* aliases, pointers, imports */
@@ -79,7 +80,7 @@ struct Var { MEMBERID memid; int varkind; TYPEDESC td; WORD flags; ULONG oInst; 
 struct Impl { HREFTYPE href; INT flags; int32_t cust; };
 struct Type {
     int kind = 0, index = 0; GUID guid{}; WORD flags = 0, major = 0, minor = 0, vft = 0, align = 0; ULONG size = 0;
-    TYPEDESC alias{}; const WCHAR *name = nullptr, *doc = nullptr; DWORD helpctx = 0, helpstrctx = 0; int32_t cust = -1;
+    TYPEDESC alias{}; const WCHAR *name = nullptr, *doc = nullptr, *dllname = nullptr; DWORD helpctx = 0, helpstrctx = 0; int32_t cust = -1;
     USHORT hash = 0;   /* the stored hash of the name (the low word of LHashValOfNameSys) */
     std::u16string mops;
     std::vector<Func> funcs; std::vector<Var> vars; std::vector<Impl> impls;
@@ -302,6 +303,7 @@ bool Reader::type(int idx, Type &t)
     int32_t dt1 = i32(ti + 0x54);
     if (bad || !t.name) return false;
     if (t.kind == TKIND_ALIAS && !td(dt1, t.alias, 0)) return false;
+    if (t.kind == TKIND_MODULE && dt1 != -1) t.dllname = string(dt1);
     if (t.kind == TKIND_COCLASS) {   /* implemented interfaces: a chain of reference records */
         int32_t r = dt1;
         for (int i = 0; i < nimpl && r != -1; i++) {
@@ -504,8 +506,10 @@ public:
 class TypeInfoImpl final : public ITypeInfo2 {
 public:
     TypeLibImpl *lib; Type *t; int kind; WORD flags, vft; bool iface_view;   /* iface_view: the interface side of a dual */
+    LONG refs = 0;   /* own COM refcount: holds 1 ref on lib while refs > 0 (Windows) */
     TypeCompImpl comp;
     std::vector<DispFunc> disp;   /* a dual's dispatch view: inherited functions first (built on first use) */
+    std::vector<TypeInfoImpl *> disp_owners;   /* distinct base TypeInfoImpls referenced by inherited HREFTYPEs */
     std::vector<ITypeInfo *> held;  /* the bases disp refers to */
     int disp_state = 0;
     TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv);
@@ -776,7 +780,7 @@ HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out, int depth)
         bool view = h & 2;
         HREFTYPE o = h & ~3u;
         if (o % 0x64 || o / 0x64 >= infos.size()) return TYPE_E_ELEMENTNOTFOUND;
-        TypeInfoImpl *t = view ? ifaces[o / 0x64] : infos[o / 0x64];
+        TypeInfoImpl *t = (view && ifaces[o / 0x64]) ? ifaces[o / 0x64] : infos[o / 0x64];
         if (!t) return TYPE_E_ELEMENTNOTFOUND;
         t->AddRef(); *out = t;
         return S_OK;
@@ -837,7 +841,11 @@ TypeInfoImpl::TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv) : lib(l), t(ty), i
     kind = iv ? TKIND_INTERFACE : ty->kind;
     flags = ty->flags;
     vft = ty->vft;
-    if (kind == TKIND_DISPATCH) vft = (WORD)(7 * (l->L.syskind == SYS_WIN64 ? 8 : 4));   /* IDispatch's (Windows) */
+    if (kind == TKIND_DISPATCH) vft = (WORD)(7 * sizeof(void *));   /* IDispatch's (Windows) */
+    else if (kind == TKIND_INTERFACE) {
+        if (TT_64 && l->L.syskind == 1 /* SYS_WIN32 */) vft = (WORD)(ty->vft * 2u);
+        else if (!TT_64 && l->L.syskind == 3 /* SYS_WIN64 */) vft = (WORD)(ty->vft / 2u);
+    }
     comp.owner = this; comp.lib = nullptr; comp.ti = this;
 }
 HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
@@ -849,9 +857,24 @@ HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
     if (*piid == IID_ITypeComp) { AddRef(); *out = &comp; return S_OK; }
     *out = nullptr; return E_NOINTERFACE;
 }
-/* a type info lives as long as its library */
-ULONG WINAPI TypeInfoImpl::AddRef() { return lib->AddRef(); }
-ULONG WINAPI TypeInfoImpl::Release() { return lib->Release(); }
+/* each ITypeInfo has its own external refcount and holds 1 ref on its library while live */
+ULONG WINAPI TypeInfoImpl::AddRef()
+{
+    tt::ScopedLock l(lib->lock);
+    if (++refs == 1) __atomic_add_fetch(&lib->refs, 1, __ATOMIC_ACQ_REL);
+    return (ULONG)refs;
+}
+ULONG WINAPI TypeInfoImpl::Release()
+{
+    TypeLibImpl *tl = lib;
+    ULONG r;
+    {
+        tt::ScopedLock l(tl->lock);
+        r = (ULONG)--refs;
+    }
+    if (r == 0) tl->Release();
+    return r;
+}
 TypeInfoImpl *TypeInfoImpl::iface() { return dual_disp() ? lib->ifaces[(size_t)t->index] : this; }
 
 /* the functions of a dual's dispatch view: those of its bases (interface views; IUnknown and IDispatch from stdole2)
@@ -893,6 +916,9 @@ void TypeInfoImpl::build_disp()
         tt::ScopedLock l(lib->lock);
         if (!disp_state) {
             held.swap(local_held);
+            TypeInfoImpl *self_iv = iface();
+            for (TypeInfoImpl *o : chain)
+                if (o != this && o != self_iv) disp_owners.push_back(o);
             for (size_t k = chain.size(); k-- > 0;)
                 for (size_t i = 0; i < chain[k]->t->funcs.size(); i++) disp.push_back(DispFunc{ chain[k], i });
             __atomic_store_n(&disp_state, 1, __ATOMIC_RELEASE);
@@ -942,10 +968,17 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
     a->cImplTypes = (WORD)t->impls.size();
     if (kind == TKIND_DISPATCH) a->cImplTypes = 1;   /* IDispatch */
     a->cbSizeVft = vft; a->cbAlignment = t->align; a->wTypeFlags = flags;
-    if (iface_view) a->wTypeFlags = (WORD)(flags | TYPEFLAG_FOLEAUTOMATION);
+    if (iface_view) a->wTypeFlags = flags;
     else if (dual_disp()) a->wTypeFlags = (WORD)(flags & ~TYPEFLAG_FOLEAUTOMATION);   /* the dispatch side is not [oleautomation] */
     a->wMajorVerNum = t->major; a->wMinorVerNum = t->minor;
-    if (kind == TKIND_ALIAS) {
+    if (kind == TKIND_INTERFACE || kind == TKIND_DISPATCH || kind == TKIND_COCLASS) {
+        if (TT_64 && lib->L.syskind == 1 /* SYS_WIN32 */) {
+            a->cbSizeInstance = sizeof(void *);
+            if (a->cbAlignment == 4) a->cbAlignment = sizeof(void *);
+        } else if (!TT_64 && lib->L.syskind == 3 /* SYS_WIN64 */) {
+            a->cbSizeInstance = sizeof(void *);
+        }
+    } else if (kind == TKIND_ALIAS) {
         bool x32_on_64 = TT_64 && lib->L.syskind == 1 /* SYS_WIN32 */;
         bool x64_on_32 = !TT_64 && lib->L.syskind == 3 /* SYS_WIN64 */;
         if (x32_on_64 || x64_on_32) {
@@ -987,8 +1020,20 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    const Func *f = func(i);
+    TypeInfoImpl *owner = this;
+    const Func *f = func(i, &owner);
     if (!f) return TYPE_E_ELEMENTNOTFOUND;
+    HREFTYPE href_tag = 0;
+    if (owner != this && owner != iface()) {
+        for (size_t k = 0; k < disp_owners.size(); k++)
+            if (disp_owners[k] == owner) { href_tag = (HREFTYPE)((k + 1) << 26); break; }
+    }
+    auto tag_td = [&](auto &self, TYPEDESC &td, int depth) -> void {
+        if (depth > MAX_DEPTH || !href_tag) return;
+        if (td.vt == VT_USERDEFINED) td.hreftype = (td.hreftype & 0x03FFFFFFu) | href_tag;
+        else if ((td.vt == VT_PTR || td.vt == VT_SAFEARRAY) && td.lptdesc) self(self, *td.lptdesc, depth + 1);
+        else if (td.vt == VT_CARRAY && td.lpadesc) self(self, td.lpadesc->tdescElem, depth + 1);
+    };
     /* checked sums (review 110-2 F1); the parser bounds each description (MAX_DIMS, MAX_DEPTH) */
     std::vector<const Param *> shown;
     for (size_t k = 0; k < f->params.size(); k++) if (!hidden_param(*f, k)) shown.push_back(&f->params[k]);
@@ -1002,14 +1047,20 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
     uint8_t *p = (uint8_t *)d + al(sizeof(FUNCDESC));
     d->memid = f->memid; d->funckind = funckind_of(*f); d->invkind = f->invkind; d->callconv = f->callconv;
     d->cParams = (SHORT)np; d->cParamsOpt = f->nopt; d->wFuncFlags = f->flags;
-    d->oVft = kind == TKIND_DISPATCH && !has_disp_funcs() ? 0 : f->oVft;   /* a plain dispinterface has no vtable slots (Windows) */
+    SHORT ovft = f->oVft;
+    if (kind == TKIND_DISPATCH && !has_disp_funcs()) ovft = 0;   /* a plain dispinterface has no vtable slots (Windows) */
+    else if (TT_64 && owner->lib->L.syskind == 1 /* SYS_WIN32 */) ovft = (SHORT)((USHORT)ovft * 2u);
+    else if (!TT_64 && owner->lib->L.syskind == 3 /* SYS_WIN64 */) ovft = (SHORT)((USHORT)ovft / 2u);
+    d->oVft = ovft;
     d->lprgelemdescParam = np ? (ELEMDESC *)p : nullptr;
     p += al(np * sizeof(ELEMDESC));
     td_copy(d->elemdescFunc.tdesc, ret, p);
+    tag_td(tag_td, d->elemdescFunc.tdesc, 0);
     for (size_t k = 0; k < np; k++) {
         const Param &pa = *shown[k];
         ELEMDESC &e = d->lprgelemdescParam[k];
         td_copy(e.tdesc, pa.td, p);
+        tag_td(tag_td, e.tdesc, 0);
         e.paramdesc.wParamFlags = pa.flags;
         if (pa.def.vt != VT_EMPTY) {
             p = (uint8_t *)(((uintptr_t)p + 15) & ~(uintptr_t)15);
@@ -1162,7 +1213,7 @@ HRESULT WINAPI TypeInfoImpl::GetDllEntry(MEMBERID id, int ik, BSTR *dll, BSTR *n
     if (kind != TKIND_MODULE) return TYPE_E_BADMODULEKIND;
     for (const Func &f : t->funcs) {
         if (f.memid != id || !(f.invkind & ik)) continue;
-        if (dll) *dll = bstr(t->doc ? t->doc : t->name);   /* (MSFT keeps a module's DLL name as its dllname string) */
+        if (dll) *dll = bstr(t->dllname ? t->dllname : (t->doc ? t->doc : t->name));
         if (f.entry_ord >= 0) { if (ord) *ord = (WORD)f.entry_ord; }
         else if (name) *name = bstr(f.entry ? f.entry : f.name);
         return S_OK;
@@ -1174,7 +1225,7 @@ HRESULT WINAPI TypeInfoImpl::GetDllEntry(MEMBERID id, int ik, BSTR *dll, BSTR *n
 HRESULT WINAPI TypeInfoImpl::GetRefTypeOfImplType(UINT i, HREFTYPE *out)
 {
     if (!out) return E_INVALIDARG;
-    if (dual_disp() && i == (UINT)-1) { *out = (HREFTYPE)(t->index * 0x64) | 2; return S_OK; }   /* the interface view */
+    if (dual_disp() && i == (UINT)-1) { *out = (HREFTYPE)-2; return S_OK; }   /* the interface view */
     if (kind == TKIND_DISPATCH) {
         if (i) return TYPE_E_ELEMENTNOTFOUND;
         /* always IDispatch (the library's own reference to it, or the dual's base when there is none) */
@@ -1184,7 +1235,12 @@ HRESULT WINAPI TypeInfoImpl::GetRefTypeOfImplType(UINT i, HREFTYPE *out)
         return S_OK;
     }
     if (i >= t->impls.size()) return TYPE_E_ELEMENTNOTFOUND;
-    *out = t->impls[i].href;
+    HREFTYPE hr = t->impls[i].href;
+    if (kind == TKIND_INTERFACE && !(hr & 1)) {
+        HREFTYPE o = hr & ~3u;
+        if (o % 0x64 == 0 && o / 0x64 < lib->ifaces.size() && lib->ifaces[o / 0x64]) hr = o | 2;
+    }
+    *out = hr;
     return S_OK;
 }
 HRESULT WINAPI TypeInfoImpl::GetImplTypeFlags(UINT i, INT *out)
@@ -1198,6 +1254,11 @@ HRESULT WINAPI TypeInfoImpl::GetRefTypeInfo(HREFTYPE h, ITypeInfo **out)
 {
     if (!out) return E_INVALIDARG;
     if ((h == (HREFTYPE)-1 || h == (HREFTYPE)-2) && dual_disp()) { TypeInfoImpl *v = iface(); v->AddRef(); *out = v; return S_OK; }   /* (Windows) */
+    if ((h & 0xFC000000u) != 0 && has_disp_funcs()) {
+        build_disp();
+        size_t oidx = (size_t)((h >> 26) - 1);
+        if (oidx < disp_owners.size()) return disp_owners[oidx]->GetRefTypeInfo(h & 0x03FFFFFFu, out);
+    }
     return lib->ref_info(h, out, 0);
 }
 HRESULT WINAPI TypeInfoImpl::CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out)
@@ -1295,16 +1356,18 @@ HRESULT WINAPI TypeLibImpl::FindName(WCHAR *name, ULONG h, ITypeInfo **tis, MEMB
 {
     if (!name || !tis || !ids || !n || !*n) return E_INVALIDARG;
     USHORT got = 0;
+    const WCHAR *matched = nullptr;
     for (size_t i = 0; i < L.types.size() && got < *n; i++) {
         Type &t = L.types[i];
         MEMBERID id = 0; bool hit = false;
-        if (t.name && L.may(h, t.hash) && wieq(t.name, name)) { id = MEMBERID_NIL; hit = true; }
-        for (Func &f : t.funcs) if (!hit && f.name && L.may(h, f.hash) && wieq(f.name, name)) { id = f.memid; hit = true; }
-        for (Var &v : t.vars) if (!hit && v.name && L.may(h, v.hash) && wieq(v.name, name)) { id = v.memid; hit = true; }
+        if (t.name && L.may(h, t.hash) && wieq(t.name, name)) { id = MEMBERID_NIL; hit = true; if (!matched) matched = t.name; }
+        for (Func &f : t.funcs) if (!hit && f.name && L.may(h, f.hash) && wieq(f.name, name)) { id = f.memid; hit = true; if (!matched) matched = f.name; }
+        for (Var &v : t.vars) if (!hit && v.name && L.may(h, v.hash) && wieq(v.name, name)) { id = v.memid; hit = true; if (!matched) matched = v.name; }
         if (!hit) continue;
         infos[i]->AddRef();
         tis[got] = infos[i]; ids[got] = id; got++;
     }
+    if (matched) memcpy(name, matched, (tt_wcslen(matched) + 1) * sizeof(WCHAR));
     *n = got;
     return S_OK;
 }
@@ -1402,7 +1465,7 @@ asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function
 
 extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VARTYPE rvt, UINT n, VARTYPE *vts, VARIANT **args, VARIANT *res)
 {
-    if ((n && (!vts || !args)) || (cc != CC_STDCALL && cc != CC_CDECL)) return E_INVALIDARG;
+    if ((n && (!vts || !args)) || (cc != CC_STDCALL && cc != CC_CDECL) || rvt == VT_HRESULT) return E_INVALIDARG;
     if (inst && ovft % sizeof(void *)) return E_INVALIDARG;
     void *f = inst ? (*(void ***)inst)[ovft / sizeof(void *)] : (void *)ovft;
     if (!f) return E_INVALIDARG;
@@ -1411,7 +1474,7 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
     std::vector<uintptr_t> s;
     s.reserve(n * (TT_64 ? 1 : 4) + 2);
     if (inst) s.push_back((uintptr_t)inst);
-    if (hidden) { tt_VariantInit(res); s.push_back((uintptr_t)res); }
+    if (hidden) s.push_back((uintptr_t)res);
     for (UINT i = 0; i < n; i++) {
         VARIANT *a = args[i];
         VARTYPE vt = vts[i];
@@ -1429,21 +1492,26 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
         case VT_R4: { uint32_t b; memcpy(&b, &a->fltVal, 4); s.push_back(b); break; }
         case VT_I1: s.push_back((uintptr_t)(intptr_t)a->cVal); break;
         case VT_UI1: s.push_back(a->bVal); break;
-        case VT_I2: case VT_BOOL: s.push_back((uintptr_t)(intptr_t)a->iVal); break;
+        case VT_I2: s.push_back((uintptr_t)(uint32_t)a->ulVal); break;
+        case VT_BOOL: s.push_back((uintptr_t)(intptr_t)a->iVal); break;
         case VT_UI2: s.push_back(a->uiVal); break;
         case VT_I4: case VT_INT: case VT_ERROR: case VT_HRESULT: s.push_back((uintptr_t)(intptr_t)a->lVal); break;
         case VT_UI4: case VT_UINT: s.push_back(a->ulVal); break;
         case VT_RECORD: s.push_back((uintptr_t)a->rec.pvRecord); break;
-        case VT_EMPTY: s.push_back(0); break;
+        case VT_EMPTY: if (TT_64) s.push_back((uintptr_t)a->ullVal); break;
         default: s.push_back((uintptr_t)a->byref); break;   /* BSTR, interfaces, pointers, SAFEARRAY */
         }
     }
     uint64_t out[2] = { 0, 0 };
     tt_dispcall_asm(f, s.data(), s.size(), out, !TT_64 && (rvt == VT_R4 || rvt == VT_R8 || rvt == VT_DATE));
     if (!res || hidden) return S_OK;
+    if (rvt == VT_EMPTY || rvt == VT_VOID) {
+        res->vt = VT_EMPTY;
+        if (TT_64) res->llVal = (LONGLONG)out[0];
+        return S_OK;
+    }
     tt_VariantInit(res);
     switch (rvt) {
-    case VT_EMPTY: case VT_VOID: return S_OK;
     case VT_R4:
         if (TT_64) memcpy(&res->fltVal, &out[1], 4);
         else { double d; memcpy(&d, &out[1], 8); res->fltVal = (float)d; }
@@ -1701,16 +1769,26 @@ HRESULT WINAPI TypeInfoImpl::Invoke(void *inst, MEMBERID id, WORD wflags, DISPPA
 HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
     if (ei) memset(ei, 0, sizeof *ei);
-    if (!inst || !dp || dp->cNamedArgs > dp->cArgs || (dp->cArgs && !dp->rgvarg) || (dp->cNamedArgs && !dp->rgdispidNamedArgs)) return E_INVALIDARG;
+    if (!inst) return E_INVALIDARG;
     TypeInfoImpl *ti = iface();   /* a dual's dispatch view calls through its interface */
-    const Func *f = nullptr;
-    bool seen = false;
+    const Func *f = nullptr, *propget = nullptr;
+    bool seen = false, any_unrestricted = false;
     for (const Func &x : ti->t->funcs) {
         if (x.memid != id) continue;
         seen = true;
-        if (x.invkind & wflags) { f = &x; break; }
+        if (!(id >= 0 && (x.flags & 1 /* FUNCFLAG_FRESTRICTED */))) any_unrestricted = true;
+        if ((x.invkind & wflags) && !f) f = &x;
+        if ((x.invkind & INVOKE_PROPERTYGET) && !propget) propget = &x;
     }
+    if (seen && !any_unrestricted) return DISP_E_MEMBERNOTFOUND;   /* [restricted] fails before dp validation (Windows) */
+    if (!dp || dp->cNamedArgs > dp->cArgs || (dp->cArgs && !dp->rgvarg) || (dp->cNamedArgs && !dp->rgdispidNamedArgs)) return E_INVALIDARG;
     if (!f) {
+        if (propget && (wflags & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF))) {
+            size_t gnin = 0;
+            for (const Param &p : propget->params)
+                if (!(p.flags & (PARAMFLAG_FRETVAL | PARAMFLAG_FLCID))) gnin++;
+            if ((gnin == 0 && dp->cArgs <= 1) || (gnin > 0 && dp->cArgs == gnin + 1)) return DISP_E_BADPARAMCOUNT;
+        }
         BaseCall bc;
         if (bc.ok && !seen && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
             HREFTYPE h; ITypeInfo *b = nullptr;
@@ -1736,21 +1814,77 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
     auto is_in = [&](size_t a) { return !(f->params[a].flags & (PARAMFLAG_FRETVAL | PARAMFLAG_FLCID)); };
     size_t nin = 0, last_in = np;
     for (size_t a = 0; a < np; a++) if (is_in(a)) { nin++; last_in = a; }
-    if (dp->cArgs > nin) return DISP_E_BADPARAMCOUNT;
-    std::vector<int> src(np, -1);   /* the rgvarg index of each parameter */
-    for (UINT i = 0; i < dp->cNamedArgs; i++) {
-        DISPID nd = dp->rgdispidNamedArgs[i];
-        size_t a;
-        if (nd == DISPID_PROPERTYPUT && (wflags & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)) && last_in < np) a = last_in;
-        else if (nd >= 0 && (size_t)nd < np && is_in((size_t)nd)) a = (size_t)nd;
-        else { if (argerr) *argerr = i; return DISP_E_PARAMNOTFOUND; }
-        if (src[a] != -1) { if (argerr) *argerr = i; return DISP_E_PARAMNOTFOUND; }
-        src[a] = (int)i;
+    bool is_vararg = (f->nopt == -1 && nin > 0 && last_in < np);
+    if (is_vararg && dp->cNamedArgs > 0) return DISP_E_NONAMEDARGS;
+    if ((f->invkind & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF))) {
+        bool has_put = false;
+        for (UINT i = 0; i < dp->cNamedArgs; i++) if (dp->rgdispidNamedArgs[i] == DISPID_PROPERTYPUT) { has_put = true; break; }
+        if (!has_put) return DISP_E_PARAMNOTFOUND;
     }
-    UINT npos = dp->cArgs - dp->cNamedArgs, k = 0;
-    for (size_t a = 0; a < np && k < npos; a++)   /* positional arguments, last first in rgvarg */
-        if (is_in(a) && src[a] == -1) src[a] = (int)(dp->cArgs - 1 - k++);
-    if (k < npos) return DISP_E_BADPARAMCOUNT;
+    if (!is_vararg && dp->cArgs > nin) {
+        if (f->invkind == INVOKE_PROPERTYGET && nin == 0) {
+            /* Indexed property-get on an object property: invoke 0-arg getter, then forward args to DISPID_VALUE */
+            const TYPEDESC *ret_td = &f->ret;
+            for (size_t a = 0; a < np; a++)
+                if ((f->params[a].flags & PARAMFLAG_FRETVAL) && f->params[a].td.vt == VT_PTR && f->params[a].td.lptdesc) { ret_td = f->params[a].td.lptdesc; break; }
+            RType rr;
+            bool may_disp = (resolve(ti, *ret_td, rr) >= 0) &&
+                (rr.vt == VT_DISPATCH || rr.vt == VT_VARIANT || rr.vt == VT_UNKNOWN || rr.iface);
+            if (!may_disp) return DISP_E_NOTACOLLECTION;
+            DISPPARAMS empty_dp = {};
+            VARIANT obj; tt_VariantInit(&obj);
+            HRESULT ghr = invoke(inst, id, INVOKE_PROPERTYGET, &empty_dp, &obj, ei, nullptr);
+            if (ghr < 0) { tt_VariantClear(&obj); return ghr; }
+            IDispatch *sub = nullptr;
+            if (obj.vt == VT_DISPATCH && obj.pdispVal) { sub = obj.pdispVal; sub->AddRef(); }
+            else if (obj.vt == VT_UNKNOWN && obj.punkVal) obj.punkVal->QueryInterface(IID_IDispatch_, (void **)&sub);
+            tt_VariantClear(&obj);
+            if (!sub) return DISP_E_NOTACOLLECTION;
+            static const GUID null_iid{};
+            LCID call_lcid = ti->lib && ti->lib->L.lcid ? ti->lib->L.lcid : 0;
+            HRESULT dhr = sub->Invoke(0 /* DISPID_VALUE */, null_iid, call_lcid, wflags, dp, res, ei, argerr);
+            sub->Release();
+            return dhr;
+        }
+        return DISP_E_BADPARAMCOUNT;
+    }
+    std::vector<int> src(np, -1);   /* the rgvarg index of each parameter */
+    SAFEARRAY *vararg_sa = nullptr;
+    VARIANT vararg_var; tt_VariantInit(&vararg_var);
+    if (is_vararg) {
+        size_t fixed = nin - 1;
+        UINT k = 0;
+        for (size_t a = 0; a < last_in && k < dp->cArgs; a++)
+            if (is_in(a)) src[a] = (int)(dp->cArgs - 1 - k++);
+        UINT extra = dp->cArgs > fixed ? (UINT)(dp->cArgs - fixed) : 0;
+        if (!extra) {
+            HRESULT ahr = fn<HRESULT (WINAPI *)(UINT, SAFEARRAY **)>("oleaut32", "SafeArrayAllocDescriptor")(1, &vararg_sa);
+            if (ahr < 0 || !vararg_sa) return ahr < 0 ? ahr : E_OUTOFMEMORY;
+        } else {
+            vararg_sa = fn<SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector")(VT_VARIANT, 0, extra);
+            if (!vararg_sa) return E_OUTOFMEMORY;
+            for (UINT i = 0; i < extra; i++) {
+                HRESULT chr = tt_VariantCopyInd(&((VARIANT *)vararg_sa->pvData)[i], &dp->rgvarg[extra - 1 - i]);
+                if (chr < 0) { fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy")(vararg_sa); return chr; }
+            }
+        }
+        vararg_var.vt = VT_ARRAY | VT_VARIANT;
+        vararg_var.parray = vararg_sa;
+    } else {
+        for (UINT i = 0; i < dp->cNamedArgs; i++) {
+            DISPID nd = dp->rgdispidNamedArgs[i];
+            size_t a;
+            if (nd == DISPID_PROPERTYPUT && (wflags & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)) && last_in < np) a = last_in;
+            else if (nd >= 0 && (size_t)nd < np && is_in((size_t)nd)) a = (size_t)nd;
+            else { if (argerr) *argerr = i; return DISP_E_PARAMNOTFOUND; }
+            if (src[a] != -1) { if (argerr) *argerr = i; return DISP_E_PARAMNOTFOUND; }
+            src[a] = (int)i;
+        }
+        UINT npos = dp->cArgs - dp->cNamedArgs, k = 0;
+        for (size_t a = 0; a < np && k < npos; a++)   /* positional arguments, last first in rgvarg */
+            if (is_in(a) && src[a] == -1) src[a] = (int)(dp->cArgs - 1 - k++);
+        if (k < npos) return DISP_E_BADPARAMCOUNT;
+    }
     std::vector<Slot> sl(np);
     std::vector<VARTYPE> vts(np);
     std::vector<VARIANT *> ptrs(np);
@@ -1774,7 +1908,12 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
     for (size_t a = 0; a < np && hr >= 0; a++) {
         const Param &p = f->params[a];
         Slot &s = sl[a];
-        if (p.flags & PARAMFLAG_FLCID) { vts[a] = VT_I4; s.v.lVal = 0x400 /* LOCALE_USER_DEFAULT */; continue; }
+        if (p.flags & PARAMFLAG_FLCID) {
+            vts[a] = VT_I4;
+            LCID lcid_val = ti->lib && ti->lib->L.lcid ? ti->lib->L.lcid : fn<LCID (WINAPI *)()>("kernel32", "GetUserDefaultLCID")();
+            s.v.lVal = (LONG)lcid_val;
+            continue;
+        }
         if (p.flags & PARAMFLAG_FRETVAL) {
             RType r;
             if (p.td.vt != VT_PTR) { hr = DISP_E_BADVARTYPE; break; }
@@ -1797,7 +1936,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             continue;
         }
         VARIANT missing; tt_VariantInit(&missing);
-        VARIANT *sv = src[a] >= 0 ? &dp->rgvarg[src[a]] : nullptr;
+        VARIANT *sv = (is_vararg && a == last_in) ? &vararg_var : (src[a] >= 0 ? &dp->rgvarg[src[a]] : nullptr);
         const VARIANT *sv_eff = (sv && sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) ? sv->pvarVal : sv;
         bool is_missing_sentinel = sv_eff && sv_eff->vt == VT_ERROR && sv_eff->scode == DISP_E_PARAMNOTFOUND;
         bool accepts_missing = (p.td.vt == VT_VARIANT || p.td.vt == VT_ERROR ||
@@ -1806,7 +1945,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         if (omitted) {
             if ((p.flags & PARAMFLAG_FHASDEFAULT) && p.def.vt != VT_EMPTY) sv = const_cast<VARIANT *>(&p.def);
             else if (p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)) { missing.vt = VT_ERROR; missing.scode = DISP_E_PARAMNOTFOUND; sv = &missing; }
-            else { if (argerr && src[a] >= 0) *argerr = (UINT)src[a]; hr = DISP_E_PARAMNOTOPTIONAL; break; }
+            else { if (argerr && src[a] >= 0) *argerr = (UINT)src[a]; hr = src[a] < 0 ? DISP_E_BADPARAMCOUNT : DISP_E_PARAMNOTOPTIONAL; break; }
         }
         if ((hr = coerce(ti, p.td, p.flags, sv, s, vts[a], omitted)) < 0 && argerr && src[a] >= 0) *argerr = (UINT)src[a];
     }
@@ -1883,6 +2022,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         if (s.qi) s.qi->Release();
         if (s.iface_in) s.iface_in->Release();
     }
+    if (vararg_sa) fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy")(vararg_sa);
     return hr;
 }
 
@@ -2171,7 +2311,7 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
         if (*e || vma > 0xFFFF || vmi > 0xFFFF) continue;
         if (ma == 0xFFFF && mi == 0xFFFF) {
             if ((long)vma > best_ma || ((long)vma == best_ma && (long)vmi > best_mi)) { best_ma = (long)vma; best_mi = (long)vmi; }
-        } else if (vma == ma) {
+        } else if (vma == ma && vmi >= mi) {
             best_ma = (long)vma;
             if (vmi == mi) { best_mi = (long)vmi; break; }
             if ((long)vmi > best_mi) best_mi = (long)vmi;

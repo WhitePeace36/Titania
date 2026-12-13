@@ -1254,4 +1254,15 @@ src/gdiplus_brush.cpp     ^(gdiplus|gdiplusext|wave_886a)\b
 tests/wave_886b.c         ^wave_886b\b
 src/ntdll.cpp             ^(ntdll|wave_886b)\b
 src/proton_ntdll.cpp      ^(ntdll|wave_886b)\b
-src/nls.cpp               ^(kernelext|wave_886b)\b
+src/nls.cpp               ^(kernelext|wave_886b|codepage|kernelbase_nls_549|oleaut32|wave_887)\b
+
+tests/wave_887.c          ^wave_887\b
+src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_869|wave_887)\b
+src/oleaut32_ext.cpp      ^(oleaut32|p3_com_oleaut_451|typelib|wave_869|wave_887)\b
+src/oleaut32_num.cpp      ^(oleaut32|p3_com_oleaut_451|wave_869|wave_887)\b
+src/oleaut32_var.cpp      ^(oleaut32|p3_com_oleaut_451|wave_869|wave_887)\b
+src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_887)\b
+src/orpc.cpp              ^(marshal|oleaut32|wave_887)\b
+src/marshal.cpp           ^(marshal|oleaut32|wave_887)\b
+src/kernelbase_p3_ext.cpp ^(kernelbase_nls_549|oleaut32|wave_887)\b
+src/gdi.cpp               ^(gdi|oleaut32|wave_887)\b
