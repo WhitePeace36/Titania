@@ -11,7 +11,7 @@ permissions:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,6 +45,22 @@ jobs:
               "oracle_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
             } else {
               "oracle_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
+            }
+
+            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\surface_$arch.exe tools\win_probe\surface_oracle.c ole32.lib" > "out\build_surface_$arch.log" 2>&1
+            if (Test-Path "out\surface_$arch.exe") {
+              cmd /c ".\out\surface_$arch.exe > out\surface_win26100_$arch.tsv 2> out\surface_win26100_${arch}_err.log"
+              "surface_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
+            } else {
+              "surface_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
+            }
+
+            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\matrix_$arch.exe tools\win_probe\matrix_oracle.c" > "out\build_matrix_$arch.log" 2>&1
+            if (Test-Path "out\matrix_$arch.exe") {
+              cmd /c ".\out\matrix_$arch.exe > out\matrix_win26100_$arch.tsv 2> out\matrix_win26100_${arch}_err.log"
+              "matrix_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
+            } else {
+              "matrix_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
             }
 
             cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\probe_$arch.exe tools\win_probe\probe.c" > "out\build_probe_$arch.log" 2>&1

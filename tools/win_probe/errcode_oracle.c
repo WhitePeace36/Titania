@@ -20533,6 +20533,10 @@ static void probe_pass9_tables(void)
 #include "oracle_pass20.h"
 #include "oracle_pass21.h"
 #include "oracle_pass22.h"
+#include "oracle_pass23.h"
+#include "oracle_pass24.h"
+#include "oracle_pass25.h"
+#include "oracle_pass26.h"
 
 int main(int argc, char **argv)
 {
@@ -20615,6 +20619,10 @@ int main(int argc, char **argv)
     probe_pass20_all();
     probe_pass21_all();
     probe_pass22_all();
+    probe_pass23_all();
+    probe_pass24_all();
+    probe_pass25_all();
+    probe_pass26_all();
 
     DeleteFileW(g_tmp_file);
     return 0;
