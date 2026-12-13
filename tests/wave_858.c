@@ -230,6 +230,97 @@ static void test_ktm_staging_and_errors(void)
     CHECK(GetFileAttributesW(p_mv1) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(p_mv2) != INVALID_FILE_ATTRIBUTES,
           "moved staged file published at dst only");
 
+    /* 6. Invalid disposition (0 / 99) and read-only TRUNCATE_EXISTING -> ERROR_INVALID_PARAMETER */
+    HANDLE tx7 = pCreateTx(NULL, NULL, 0, 0, 0, 0, NULL);
+    SetLastError(GLE_SENTINEL);
+    CHECK(pCreateFTx(p_ow, GENERIC_WRITE, 0, NULL, 0, FILE_ATTRIBUTE_NORMAL, NULL, tx7, NULL, NULL) == INVALID_HANDLE_VALUE &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "disp=0 -> ERROR_INVALID_PARAMETER got=%lu", (unsigned long)GetLastError());
+    SetLastError(GLE_SENTINEL);
+    CHECK(pCreateFTx(p_ow, GENERIC_WRITE, 0, NULL, 99, FILE_ATTRIBUTE_NORMAL, NULL, tx7, NULL, NULL) == INVALID_HANDLE_VALUE &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "disp=99 -> ERROR_INVALID_PARAMETER got=%lu", (unsigned long)GetLastError());
+    SetLastError(GLE_SENTINEL);
+    CHECK(pCreateFTx(p_ow, GENERIC_READ, 0, NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL, tx7, NULL, NULL) == INVALID_HANDLE_VALUE &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "RO TRUNCATE_EXISTING -> ERROR_INVALID_PARAMETER got=%lu", (unsigned long)GetLastError());
+    CloseHandle(tx7);
+
+    /* 7. MoveFileTransactedW on pre-existing unstaged file: hidden before commit, preserved on rollback, applied on commit */
+    WCHAR p_pre_src[MAX_PATH], p_pre_dst[MAX_PATH];
+    swprintf(p_pre_src, MAX_PATH, L"%ls\\w858_pre_src_%lu.tmp", tmp, (unsigned long)pid);
+    swprintf(p_pre_dst, MAX_PATH, L"%ls\\w858_pre_dst_%lu.tmp", tmp, (unsigned long)pid);
+    DeleteFileW(p_pre_src); DeleteFileW(p_pre_dst);
+    hf = CreateFileW(p_pre_src, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "create pre-existing src");
+    WriteFile(hf, "preexist", 8, &nw, NULL);
+    CloseHandle(hf);
+
+    HANDLE tx8 = pCreateTx(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(pMoveFTx(p_pre_src, p_pre_dst, NULL, NULL, 0, tx8), "MoveFileTransactedW pre-existing rb");
+    CHECK(GetFileAttributesW(p_pre_dst) == INVALID_FILE_ATTRIBUTES, "pre-existing moved dst hidden before commit");
+    CHECK(GetFileAttributesW(p_pre_src) != INVALID_FILE_ATTRIBUTES, "pre-existing src still visible outside tx");
+    CHECK(pGetAttrsTx(p_pre_dst, GetFileExInfoStandard, &fad, tx8) && fad.nFileSizeLow == 8, "dst visible inside tx");
+    CHECK(!pGetAttrsTx(p_pre_src, GetFileExInfoStandard, &fad, tx8) && GetLastError() == ERROR_FILE_NOT_FOUND, "src hidden inside tx");
+    CHECK(pRoll(tx8), "rollback pre-existing move");
+    CloseHandle(tx8);
+    CHECK(GetFileAttributesW(p_pre_dst) == INVALID_FILE_ATTRIBUTES, "pre-existing dst gone after rollback");
+    hf = CreateFileW(p_pre_src, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "pre-existing src preserved after rollback");
+    if (hf != INVALID_HANDLE_VALUE) {
+        memset(rbuf, 0, sizeof(rbuf));
+        ReadFile(hf, rbuf, sizeof(rbuf), &nr, NULL);
+        CloseHandle(hf);
+        CHECK(nr == 8 && memcmp(rbuf, "preexist", 8) == 0, "pre-existing src data intact");
+    }
+
+    HANDLE tx9 = pCreateTx(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(pMoveFTx(p_pre_src, p_pre_dst, NULL, NULL, 0, tx9), "MoveFileTransactedW pre-existing commit");
+    CHECK(pCommit(tx9), "commit pre-existing move");
+    CloseHandle(tx9);
+    CHECK(GetFileAttributesW(p_pre_src) == INVALID_FILE_ATTRIBUTES, "pre-existing src removed on commit");
+    hf = CreateFileW(p_pre_dst, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "pre-existing dst published on commit");
+    if (hf != INVALID_HANDLE_VALUE) {
+        memset(rbuf, 0, sizeof(rbuf));
+        ReadFile(hf, rbuf, sizeof(rbuf), &nr, NULL);
+        CloseHandle(hf);
+        CHECK(nr == 8 && memcmp(rbuf, "preexist", 8) == 0, "pre-existing dst data matches");
+    }
+    DeleteFileW(p_pre_src); DeleteFileW(p_pre_dst);
+
+    /* 8. Relative-path CreateFileTransactedW survives SetCurrentDirectoryW before commit */
+    WCHAR orig_cwd[MAX_PATH], dir_a[MAX_PATH], dir_b[MAX_PATH], rel_expect[MAX_PATH], rel_wrong[MAX_PATH], rel_name[64];
+    GetCurrentDirectoryW(MAX_PATH, orig_cwd);
+    swprintf(dir_a, MAX_PATH, L"%ls\\w858_dir_a_%lu", tmp, (unsigned long)pid);
+    swprintf(dir_b, MAX_PATH, L"%ls\\w858_dir_b_%lu", tmp, (unsigned long)pid);
+    swprintf(rel_name, 64, L"rel_%lu.tmp", (unsigned long)pid);
+    swprintf(rel_expect, MAX_PATH, L"%ls\\%ls", dir_a, rel_name);
+    swprintf(rel_wrong, MAX_PATH, L"%ls\\%ls", dir_b, rel_name);
+    CreateDirectoryW(dir_a, NULL);
+    CreateDirectoryW(dir_b, NULL);
+    DeleteFileW(rel_expect); DeleteFileW(rel_wrong);
+
+    CHECK(SetCurrentDirectoryW(dir_a), "chdir dir_a");
+    HANDLE tx10 = pCreateTx(NULL, NULL, 0, 0, 0, 0, NULL);
+    hf = pCreateFTx(rel_name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL, tx10, NULL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "CreateFileTransactedW relative path");
+    WriteFile(hf, "relok", 5, &nw, NULL);
+    CloseHandle(hf);
+    CHECK(SetCurrentDirectoryW(dir_b), "chdir dir_b before commit");
+    CHECK(GetFileAttributesW(rel_expect) == INVALID_FILE_ATTRIBUTES, "rel file hidden before commit");
+    CHECK(pCommit(tx10), "commit after chdir");
+    CloseHandle(tx10);
+    SetCurrentDirectoryW(orig_cwd);
+    CHECK(GetFileAttributesW(rel_wrong) == INVALID_FILE_ATTRIBUTES, "rel file not published in dir_b");
+    hf = CreateFileW(rel_expect, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "rel file published in dir_a");
+    if (hf != INVALID_HANDLE_VALUE) {
+        memset(rbuf, 0, sizeof(rbuf));
+        ReadFile(hf, rbuf, sizeof(rbuf), &nr, NULL);
+        CloseHandle(hf);
+        CHECK(nr == 5 && memcmp(rbuf, "relok", 5) == 0, "rel file content intact");
+    }
+    DeleteFileW(rel_expect); DeleteFileW(rel_wrong);
+    RemoveDirectoryW(dir_a); RemoveDirectoryW(dir_b);
+
     DeleteFileW(p_rb); DeleteFileW(p_cm); DeleteFileW(p_drop); DeleteFileW(p_ow); DeleteFileW(p_mv1); DeleteFileW(p_mv2);
     FreeLibrary(ktm);
 }

@@ -214,12 +214,16 @@ void tt_wnf_foreground(bool set)
     bump(pg);
 }
 
+/* the name's lifetime (bits 4-5 of the decoded name): 0 well known (registered by Windows), 1 permanent,
+ * 2 persistent, 3 temporary (made by NtCreateWnfStateName) */
+static unsigned name_lifetime(uint64_t state) { return (unsigned)((state ^ WNF_NAME_XOR_KEY) >> 4 & 3); }
+
 /* Validate decoded WNF_STATE_NAME_INTERNAL header fields (Version==1, DataScope<=5, !Temp+Persist). */
 static bool wnf_state_name_valid(uint64_t state)
 {
     uint64_t raw = state ^ WNF_NAME_XOR_KEY;
     ULONG version = (ULONG)(raw & 0xFu);
-    ULONG lifetime = (ULONG)((raw >> 4) & 3u);
+    ULONG lifetime = name_lifetime(state);
     ULONG scope = (ULONG)((raw >> 6) & 0xFu);
     ULONG persist = (ULONG)((raw >> 10) & 1u);
     if (version != 1u || scope > 5u) return false;
@@ -245,7 +249,7 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
         auto &stmap = wnf_states();
         auto it = stmap.find((uint64_t)state_val);
         if (it == stmap.end()) {
-            if (((((uint64_t)state_val ^ WNF_NAME_XOR_KEY) >> 4) & 3u) != 0u)
+            if (name_lifetime((uint64_t)state_val) != 0u)
                 return ST_OBJECT_NAME_NOT_FOUND_;
             ULONG z = 0;
             memcpy(stamp, &z, sizeof z);
@@ -332,10 +336,6 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfStateChangeNotification(void *s) { r
 namespace {
 const NTSTATUS_ ST_INVALID_INFO_CLASS = (NTSTATUS_)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS_)0xC0000004,
                 ST_ACCESS_DENIED = (NTSTATUS_)0xC0000022, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS_)0xC0000034;
-const uint64_t WNF_NAME_XOR = 0x41C64E6DA3BC0074ull;   /* a state name is its fields XORed with this */
-/* the name's lifetime (bits 4-5 of the decoded name): 0 well known (registered by Windows), 1 permanent,
- * 2 persistent, 3 temporary (made by NtCreateWnfStateName) */
-unsigned name_lifetime(uint64_t state) { return (unsigned)((state ^ WNF_NAME_XOR) >> 4 & 3); }
 bool has_subscriber(uint64_t state)
 {
     pthread_mutex_lock(&sub_lock);

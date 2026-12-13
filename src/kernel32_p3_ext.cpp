@@ -39,6 +39,7 @@
 #include <string.h>
 #include <string>
 #include <strings.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -202,46 +203,128 @@ static bool tx_ref_active(HANDLE h, tt_ktm::KtmRef<tt_ktm::tx_state> &out)
     return true;
 }
 
+static std::string tx_normalize_abs_unix(const std::string &raw)
+{
+    std::vector<std::string> parts;
+    size_t i = 0, n = raw.size();
+    while (i < n) {
+        while (i < n && raw[i] == '/') i++;
+        if (i >= n) break;
+        size_t j = i;
+        while (j < n && raw[j] != '/') j++;
+        std::string comp = raw.substr(i, j - i);
+        if (comp == ".") {
+            /* skip */
+        } else if (comp == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else {
+            parts.push_back(std::move(comp));
+        }
+        i = j;
+    }
+    if (parts.empty()) return "/";
+    std::string out;
+    for (const auto &c : parts) {
+        out.push_back('/');
+        out += c;
+    }
+    return out;
+}
+
+static bool tx_is_device_or_pipe_path(const std::string &u8)
+{
+    std::string norm;
+    norm.reserve(u8.size());
+    for (char c : u8) {
+        char lc = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        norm.push_back(lc == '/' ? '\\' : lc);
+    }
+    if (norm.rfind("\\\\.\\", 0) == 0) return true;
+    if (norm.rfind("\\\\?\\pipe\\", 0) == 0) return true;
+    if (norm.rfind("\\\\?\\mailslot\\", 0) == 0) return true;
+    return false;
+}
+
 static bool tx_resolve_unix_path(const std::u16string &wpath, std::string &unix_out, std::string &key_out)
 {
     if (wpath.empty()) return false;
     std::string u8 = u16_to_utf8(wpath);
-    if (u8.empty()) return false;
+    if (u8.empty() || tx_is_device_or_pipe_path(u8)) return false;
     char *u = tt_win_to_unix(u8.c_str());
     if (!u || !u[0]) { free(u); return false; }
-    unix_out.assign(u);
+    std::string p(u);
     free(u);
+    if (p[0] != '/') {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return false;
+        p = std::string(cwd) + "/" + p;
+    }
+    unix_out = tx_normalize_abs_unix(p);
     key_out = to_lower_ascii(unix_out);
     return true;
 }
 
-static bool tx_copy_file_unix(const char *src, const char *dst)
+static uint64_t tx_stage_nonce()
 {
+    static std::atomic<uint64_t> nonce{0};
+    uint64_t v = nonce.load(std::memory_order_acquire);
+    if (v) return v;
+    uint64_t r = 0;
+    if (getrandom(&r, sizeof(r), 0) != (ssize_t)sizeof(r) || r == 0) {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        r = ((uint64_t)ts.tv_nsec << 24) ^ (uint64_t)ts.tv_sec ^ ((uint64_t)getpid() * 0x9e3779b97f4a7c15ULL);
+        if (!r) r = 1;
+    }
+    uint64_t zero = 0;
+    if (nonce.compare_exchange_strong(zero, r, std::memory_order_acq_rel, std::memory_order_acquire))
+        return r;
+    return zero;
+}
+
+static uint64_t tx_next_stage_seq()
+{
+    static std::atomic<uint64_t> seq{1};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+}
+
+static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = nullptr)
+{
+    if (err_out) *err_out = 0;
     int in_fd = open(src, O_RDONLY | O_CLOEXEC);
-    if (in_fd < 0) return false;
+    if (in_fd < 0) { if (err_out) *err_out = errno; return false; }
     struct stat st{};
     mode_t mode = (fstat(in_fd, &st) == 0) ? (st.st_mode & 0777u) : 0600u;
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode ? mode : 0600u);
-    if (out_fd < 0) { close(in_fd); return false; }
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode ? mode : 0600u);
+    if (out_fd < 0) {
+        int e = errno;
+        close(in_fd);
+        if (err_out) *err_out = e;
+        return false;
+    }
     char buf[16384];
     bool ok = true;
+    int copy_err = 0;
     for (;;) {
         ssize_t nr;
         do { nr = read(in_fd, buf, sizeof(buf)); } while (nr < 0 && errno == EINTR);
         if (nr == 0) break;
-        if (nr < 0) { ok = false; break; }
+        if (nr < 0) { copy_err = errno; ok = false; break; }
         ssize_t off = 0;
         while (off < nr) {
             ssize_t nw;
             do { nw = write(out_fd, buf + off, (size_t)(nr - off)); } while (nw < 0 && errno == EINTR);
-            if (nw <= 0) { ok = false; break; }
+            if (nw <= 0) { copy_err = nw < 0 ? errno : EIO; ok = false; break; }
             off += nw;
         }
         if (!ok) break;
     }
     close(in_fd);
-    if (close(out_fd) != 0) ok = false;
-    if (!ok) (void)unlink(dst);
+    if (close(out_fd) != 0) { if (!copy_err) copy_err = errno; ok = false; }
+    if (!ok) {
+        (void)unlink(dst);
+        if (err_out) *err_out = copy_err;
+    }
     return ok;
 }
 
@@ -253,9 +336,10 @@ static bool tx_make_stage_path(const std::string &target_unix, uint64_t tx_seq, 
     std::string dir = target_unix.substr(0, slash + 1);
     struct stat dst{};
     if (stat(dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode)) return false;
-    char tmp[128];
-    snprintf(tmp, sizeof(tmp), ".tt_ktm_%lu_%llu_%llu.tmp",
-             (unsigned long)getpid(), (unsigned long long)tx_seq, (unsigned long long)stage_seq);
+    char tmp[160];
+    snprintf(tmp, sizeof(tmp), ".tt_ktm_%lu_%016llx_%llu_%llu.tmp",
+             (unsigned long)getpid(), (unsigned long long)tx_stage_nonce(),
+             (unsigned long long)tx_seq, (unsigned long long)stage_seq);
     stage_unix_out = dir + tmp;
     char *win_u8 = tt_unix_to_win(stage_unix_out.c_str());
     if (!win_u8) return false;
@@ -818,13 +902,20 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
     constexpr DWORD DISP_OPEN_EXISTING     = 3u;
     constexpr DWORD DISP_OPEN_ALWAYS       = 4u;
     constexpr DWORD DISP_TRUNCATE_EXISTING = 5u;
+    if (disp < DISP_CREATE_NEW || disp > DISP_TRUNCATE_EXISTING ||
+        (disp == DISP_TRUNCATE_EXISTING && !(access & 0x40000000u /* GENERIC_WRITE */))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
     constexpr DWORD WRITE_MASK = 0x40000000u /* GENERIC_WRITE */ | 0x10000000u /* GENERIC_ALL */ |
                                  0x00000002u /* FILE_WRITE_DATA */ | 0x00000004u /* FILE_APPEND_DATA */ |
                                  0x00040000u /* WRITE_DAC */ | 0x00080000u /* WRITE_OWNER */ |
                                  0x00010000u /* DELETE */ | 0x02000000u /* MAXIMUM_ALLOWED */;
-    for (int attempt = 0; attempt < 2; attempt++) {
+    bool is_creating_disp = (disp == DISP_CREATE_NEW || disp == DISP_CREATE_ALWAYS || disp == DISP_OPEN_ALWAYS);
+    for (int attempt = 0; attempt < 8; attempt++) {
         bool was_deleted = false;
-        uint64_t tx_seq = 0, seq = 0;
+        uint64_t tx_seq = 0;
+        std::string existing_stage_unix;
         std::u16string existing_stage_win;
         bool ro_pass = false;
         {
@@ -834,6 +925,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
             auto it = t->staged_files.find(key);
             if (it != t->staged_files.end()) {
                 if (!it->second.deleted) {
+                    existing_stage_unix = it->second.stage_unix;
                     existing_stage_win = it->second.stage_win;
                 } else {
                     if (disp == DISP_OPEN_EXISTING || disp == DISP_TRUNCATE_EXISTING) {
@@ -842,7 +934,6 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                     }
                     was_deleted = true;
                     tx_seq = t->create_seq;
-                    seq = ++t->stage_seq;
                 }
             } else {
                 bool ro_open = (disp == DISP_OPEN_EXISTING) && !(access & WRITE_MASK) &&
@@ -851,14 +942,41 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                     ro_pass = true;
                 } else {
                     tx_seq = t->create_seq;
-                    seq = ++t->stage_seq;
                 }
             }
         }
         if (ro_pass)
             return pCF((const WCHAR *)wname.c_str(), access, share, sa, disp, flags, templ);
-        if (!existing_stage_win.empty())
-            return pCF((const WCHAR *)existing_stage_win.c_str(), access, share, sa, disp, flags, templ);
+        if (!existing_stage_win.empty()) {
+            HANDLE hf = pCF((const WCHAR *)existing_stage_win.c_str(), access, share, sa, disp, flags, templ);
+            if (hf == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+            if (is_creating_disp) {
+                bool tx_inactive = false, stale = false;
+                {
+                    auto &reg = tt_ktm::ktm_reg();
+                    tt::ScopedLock lk(reg.mu);
+                    if (t->state != 0) {
+                        tx_inactive = true;
+                    } else {
+                        auto it = t->staged_files.find(key);
+                        if (it == t->staged_files.end() || it->second.deleted ||
+                            it->second.stage_unix != existing_stage_unix)
+                            stale = true;
+                    }
+                }
+                if (tx_inactive) {
+                    tt_handle_close(hf);
+                    (void)unlink(existing_stage_unix.c_str());
+                    tt_set_last_error(6701);
+                    return INVALID_HANDLE_VALUE;
+                }
+                if (stale) {
+                    tt_handle_close(hf);
+                    continue;
+                }
+            }
+            return hf;
+        }
 
         bool exists = false;
         if (!was_deleted) {
@@ -875,29 +993,44 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
             }
         }
 
+        bool need_copy = (!was_deleted && exists && (disp == DISP_OPEN_EXISTING || disp == DISP_OPEN_ALWAYS));
         std::string stage_unix;
         std::u16string stage_win;
-        if (!tx_make_stage_path(target_unix, tx_seq, seq, stage_unix, stage_win))
-            return pCF((const WCHAR *)wname.c_str(), access, share, sa, disp, flags, templ);
-
-        DWORD eff_disp = DISP_CREATE_ALWAYS;
-        if (!was_deleted && exists && (disp == DISP_OPEN_EXISTING || disp == DISP_OPEN_ALWAYS)) {
-            if (!tx_copy_file_unix(target_unix.c_str(), stage_unix.c_str())) {
-                tt_set_last_error(ERROR_ACCESS_DENIED);
+        HANDLE hf = INVALID_HANDLE_VALUE;
+        for (int tries = 0; tries < 8; tries++) {
+            if (!tx_make_stage_path(target_unix, tx_seq, tx_next_stage_seq(), stage_unix, stage_win))
+                return pCF((const WCHAR *)wname.c_str(), access, share, sa, disp, flags, templ);
+            if (need_copy) {
+                int cerr = 0;
+                if (!tx_copy_file_unix(target_unix.c_str(), stage_unix.c_str(), &cerr)) {
+                    if (cerr == EEXIST) continue;
+                    tt_set_last_error(ERROR_ACCESS_DENIED);
+                    return INVALID_HANDLE_VALUE;
+                }
+                hf = pCF((const WCHAR *)stage_win.c_str(), access, share, sa, DISP_OPEN_EXISTING, flags, templ);
+                if (hf == INVALID_HANDLE_VALUE) {
+                    DWORD err = tt_get_last_error();
+                    (void)unlink(stage_unix.c_str());
+                    tt_set_last_error(err);
+                    return INVALID_HANDLE_VALUE;
+                }
+                break;
+            } else {
+                hf = pCF((const WCHAR *)stage_win.c_str(), access, share, sa, DISP_CREATE_NEW, flags, templ);
+                if (hf != INVALID_HANDLE_VALUE) break;
+                DWORD err = tt_get_last_error();
+                if (err == ERROR_FILE_EXISTS) continue;
+                tt_set_last_error(err);
                 return INVALID_HANDLE_VALUE;
             }
-            eff_disp = DISP_OPEN_EXISTING;
         }
-
-        HANDLE hf = pCF((const WCHAR *)stage_win.c_str(), access, share, sa, eff_disp, flags, templ);
         if (hf == INVALID_HANDLE_VALUE) {
-            DWORD err = tt_get_last_error();
-            (void)unlink(stage_unix.c_str());
-            tt_set_last_error(err);
+            tt_set_last_error(ERROR_FILE_EXISTS);
             return INVALID_HANDLE_VALUE;
         }
 
         bool retry = false, tx_inactive = false;
+        std::string old_stage;
         {
             auto &reg = tt_ktm::ktm_reg();
             tt::ScopedLock lk(reg.mu);
@@ -905,9 +1038,11 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                 tx_inactive = true;
             } else {
                 auto it = t->staged_files.find(key);
-                if (it != t->staged_files.end() && !it->second.deleted && attempt == 0) {
+                if (it != t->staged_files.end() && !it->second.deleted) {
                     retry = true;
                 } else {
+                    if (it != t->staged_files.end())
+                        old_stage = std::move(it->second.stage_unix);
                     t->staged_files[key] = { target_unix, stage_unix, stage_win, false };
                 }
             }
@@ -923,10 +1058,12 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
             (void)unlink(stage_unix.c_str());
             continue;
         }
+        if (!old_stage.empty()) (void)unlink(old_stage.c_str());
         if (!was_deleted && exists && (disp == DISP_CREATE_ALWAYS || disp == DISP_OPEN_ALWAYS))
             tt_set_last_error(ERROR_ALREADY_EXISTS);
         return hf;
     }
+    tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
     return INVALID_HANDLE_VALUE;
 }
 
@@ -1106,64 +1243,113 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
     }
     std::string src_unix, src_key, dst_unix, dst_key;
     if (tx_resolve_unix_path(wsrc, src_unix, src_key) && tx_resolve_unix_path(wdst, dst_unix, dst_key)) {
-        std::string src_stage;
-        uint64_t tx_seq = 0, seq = 0;
-        bool dst_staged = false, dst_deleted = false;
-        {
-            auto &reg = tt_ktm::ktm_reg();
-            tt::ScopedLock lk(reg.mu);
-            if (t->state != 0) { tt_set_last_error(6701); return FALSE; }
-            auto sit = t->staged_files.find(src_key);
-            if (sit != t->staged_files.end()) {
-                if (sit->second.deleted) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-                src_stage = sit->second.stage_unix;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            bool src_is_staged = false;
+            std::string src_stage;
+            uint64_t tx_seq = 0;
+            bool dst_staged = false, dst_deleted = false;
+            {
+                auto &reg = tt_ktm::ktm_reg();
+                tt::ScopedLock lk(reg.mu);
+                if (t->state != 0) { tt_set_last_error(6701); return FALSE; }
                 tx_seq = t->create_seq;
-                seq = ++t->stage_seq;
+                auto sit = t->staged_files.find(src_key);
+                if (sit != t->staged_files.end()) {
+                    if (sit->second.deleted) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+                    src_is_staged = true;
+                    src_stage = sit->second.stage_unix;
+                }
                 auto dit = t->staged_files.find(dst_key);
                 if (dit != t->staged_files.end()) {
                     dst_staged = !dit->second.deleted;
                     dst_deleted = dit->second.deleted;
                 }
             }
-        }
-        if (!src_stage.empty()) {
+
+            if (!src_is_staged) {
+                struct stat src_st{};
+                if (lstat(src_unix.c_str(), &src_st) != 0) {
+                    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+                    return FALSE;
+                }
+                if (S_ISDIR(src_st.st_mode))
+                    return tt_MoveFileWithProgressW((const WCHAR *)wsrc.c_str(), (const WCHAR *)wdst.c_str(), prog, data, flags);
+            }
             if (src_key == dst_key) return TRUE;
+
             struct stat dst_st{};
             bool dst_exists = dst_staged || (!dst_deleted && lstat(dst_unix.c_str(), &dst_st) == 0);
             if (dst_exists && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */)) {
                 tt_set_last_error(ERROR_ALREADY_EXISTS);
                 return FALSE;
             }
+
             std::string new_stage_unix;
             std::u16string new_stage_win;
-            if (!tx_make_stage_path(dst_unix, tx_seq, seq, new_stage_unix, new_stage_win)) {
-                tt_set_last_error(ERROR_PATH_NOT_FOUND);
-                return FALSE;
-            }
-            if (rename(src_stage.c_str(), new_stage_unix.c_str()) != 0) {
-                if (!tx_copy_file_unix(src_stage.c_str(), new_stage_unix.c_str())) {
-                    tt_set_last_error(ERROR_ACCESS_DENIED);
+            bool placed = false;
+            for (int tries = 0; tries < 8; tries++) {
+                if (!tx_make_stage_path(dst_unix, tx_seq, tx_next_stage_seq(), new_stage_unix, new_stage_win)) {
+                    tt_set_last_error(ERROR_PATH_NOT_FOUND);
                     return FALSE;
                 }
-                (void)unlink(src_stage.c_str());
+                if (src_is_staged) {
+                    if (link(src_stage.c_str(), new_stage_unix.c_str()) == 0) {
+                        placed = true;
+                        break;
+                    }
+                    int le = errno;
+                    if (le == EEXIST) continue;
+                    if (le == ENOENT) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+                    int cerr = 0;
+                    if (tx_copy_file_unix(src_stage.c_str(), new_stage_unix.c_str(), &cerr)) {
+                        placed = true;
+                        break;
+                    }
+                    if (cerr == EEXIST) continue;
+                    tt_set_last_error(cerr == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED);
+                    return FALSE;
+                } else {
+                    int cerr = 0;
+                    if (tx_copy_file_unix(src_unix.c_str(), new_stage_unix.c_str(), &cerr)) {
+                        placed = true;
+                        break;
+                    }
+                    if (cerr == EEXIST) continue;
+                    tt_set_last_error(cerr == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED);
+                    return FALSE;
+                }
             }
+            if (!placed) {
+                tt_set_last_error(ERROR_ALREADY_EXISTS);
+                return FALSE;
+            }
+
             std::string old_dst_stage;
-            bool tx_inactive = false;
+            bool tx_inactive = false, stale = false;
             {
                 auto &reg = tt_ktm::ktm_reg();
                 tt::ScopedLock lk(reg.mu);
                 if (t->state != 0) {
                     tx_inactive = true;
                 } else {
-                    auto dit = t->staged_files.find(dst_key);
-                    if (dit != t->staged_files.end() && dit->second.stage_unix != src_stage)
-                        old_dst_stage = std::move(dit->second.stage_unix);
-                    auto &sent = t->staged_files[src_key];
-                    sent.target_unix = src_unix;
-                    sent.stage_unix.clear();
-                    sent.stage_win.clear();
-                    sent.deleted = true;
-                    t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false };
+                    auto sit = t->staged_files.find(src_key);
+                    if (src_is_staged) {
+                        if (sit == t->staged_files.end() || sit->second.deleted || sit->second.stage_unix != src_stage)
+                            stale = true;
+                    } else if (sit != t->staged_files.end()) {
+                        stale = true;
+                    }
+                    if (!stale) {
+                        auto dit = t->staged_files.find(dst_key);
+                        if (dit != t->staged_files.end() && dit->second.stage_unix != src_stage)
+                            old_dst_stage = std::move(dit->second.stage_unix);
+                        auto &sent = t->staged_files[src_key];
+                        sent.target_unix = src_unix;
+                        sent.stage_unix.clear();
+                        sent.stage_win.clear();
+                        sent.deleted = true;
+                        t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false };
+                    }
                 }
             }
             if (tx_inactive) {
@@ -1171,9 +1357,16 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                 tt_set_last_error(6701);
                 return FALSE;
             }
+            if (stale) {
+                (void)unlink(new_stage_unix.c_str());
+                continue;
+            }
+            if (src_is_staged && !src_stage.empty()) (void)unlink(src_stage.c_str());
             if (!old_dst_stage.empty()) (void)unlink(old_dst_stage.c_str());
             return TRUE;
         }
+        tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
+        return FALSE;
     }
     return tt_MoveFileWithProgressW((const WCHAR *)wsrc.c_str(), (const WCHAR *)wdst.c_str(), prog, data, flags);
 }
