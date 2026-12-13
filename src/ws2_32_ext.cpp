@@ -354,7 +354,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     };
     switch (code) {
     case FIONBIO_W: case FIONREAD_W: case SIOCATMARK_W: {
-        if (code == FIONBIO_W && (!in || inl < 4)) return fault();
+        if (code == FIONBIO_W && (!in || inl < 4)) return keep_fail(WSAEFAULT);
         if (code != FIONBIO_W && (!out || outl < 4)) return keep_fail(WSAEFAULT);   /* the count as it was */
         ULONG v = in && inl >= 4 ? *(ULONG *)in : 0;
         if (tt_ioctlsocket(h, (LONG)code, &v)) return SOCKET_ERROR;
@@ -362,7 +362,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         return done(0);
     }
     case 0xC8000006: {   /* SIO_GET_EXTENSION_FUNCTION_POINTER */
-        if (!in || inl < sizeof(WS_GUID) || !out || outl < sizeof(void *)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (!in || inl < sizeof(WS_GUID) || !out || outl < sizeof(void *)) return keep_fail(WSAEFAULT);
         for (auto &e : ext_fns) if (!memcmp(&e.g, in, sizeof(WS_GUID))) { *(void **)out = e.fn; return done(sizeof(void *)); }
         return keep_fail(WSAEINVAL);   /* an unknown GUID: the count and the OVERLAPPED untouched */
     }
@@ -371,6 +371,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (!out || outl < sizeof(SOCKET)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(SOCKET *)out = h; return done(sizeof(SOCKET));
     case 0x98000004: {   /* SIO_KEEPALIVE_VALS: { onoff, keepalivetime ms, keepaliveinterval ms } */
+        if (r.s->type != SOCK_STREAM) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
         if (ov) __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
         if (!in || inl < 12) return ov ? keep_fail(WSAEFAULT) : (set_wsa(WSAEFAULT), SOCKET_ERROR);
         const ULONG *k = (const ULONG *)in;
@@ -383,11 +384,13 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         /* the flag is a BOOLEAN to the driver: one byte is enough (bug: WSAEFAULT for less than a BOOL; .NET programs
            pass "new byte[] { Convert.ToByte(false) }", BattleBit Remastered's UDPSocket threw "Bad address"); a BOOL
            is on when any of its bytes is */
-        if (!in || !inl) return fault();
+        if (!in || !inl) return keep_fail(WSAEFAULT);
+        if (r.s->type != SOCK_DGRAM) return keep_fail(WSAEINVAL);
         bool on = false;
         for (DWORD i = 0; i < inl && i < sizeof(BOOL); i++) on |= ((const BYTE *)in)[i] != 0;
-        if (r.s->type == SOCK_DGRAM) { __atomic_store_n(&r.s->udp_connreset, on, __ATOMIC_RELAXED); if (r.s->family == AF_INET || r.s->family == AF_INET6) udp_recverr(r.fd, r.s->family, on); }
-        return done(0);
+        __atomic_store_n(&r.s->udp_connreset, on, __ATOMIC_RELAXED);
+        if (r.s->family == AF_INET || r.s->family == AF_INET6) udp_recverr(r.fd, r.s->family, on);
+        return done(0, true);
     }
     case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
     case 0x28000002:   /* SIO_ENABLE_CIRCULAR_QUEUEING */
@@ -600,9 +603,8 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         /* SOCKET_ADDRESS_LIST: the count, then the array at pointer alignment (bug: at 8, so 32-bit programs read
          * the count's padding as the first pointer) */
         DWORD need = (DWORD)(sizeof(void *) + addrs.size() * (sizeof(WS_SOCKET_ADDRESS) + alen));
-        /* a buffer shorter than the header (the count and its padding): WSAEINVAL and a count of 0; else too short:
-         * WSAEFAULT with the size (bug: WSAEFAULT for both) */
-        if (outl && outl < sizeof(void *)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        /* Win11 26100 (x64 & WOW64 x86): non-zero outl < 8 returns WSAEINVAL with *ret = 0; else WSAEFAULT with need. */
+        if (outl && outl < 8) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         *ret = need;
         if (!out || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(INT *)out = (INT)addrs.size();

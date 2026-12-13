@@ -1035,12 +1035,12 @@ static void ioctl_sizes(SOCKET u, SOCKET c)
     char buf[4096]; DWORD need = 0;
     CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, NULL, 0, &need, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && need >= sizeof(void *));
     n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0);
-    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, sizeof(void *) - 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, 7, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0);
     n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == need);
     n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, NULL, sizeof buf, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == need);
-    if (need > sizeof(void *)) {   /* addresses: a buffer for the count alone is short, nothing written */
+    if (need > 8) {   /* addresses: an 8-byte buffer is short, nothing written */
         memset(buf, 0xcc, sizeof buf); n = 0xdeadbeef;
-        CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, sizeof(void *), &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == need && *(DWORD *)buf == 0xcccccccc);
+        CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, 8, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == need && *(DWORD *)buf == 0xcccccccc);
     }
     n = 0; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, sizeof buf, &n, NULL, NULL) == 0 && n == need);
     /* SIO_ROUTING_INTERFACE_QUERY: no or a short address WSAEINVAL, family 0 WSAEAFNOSUPPORT, the unspecified address

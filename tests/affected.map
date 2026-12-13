@@ -1651,3 +1651,7 @@ src/devenum.cpp           ^(setupapi|wave_922|wave_929)\b
 src/mmdevapi.cpp          ^(mmdevapi|wave_923|wave_929)\b
 src/wldap32.cpp           ^(wldap32|wave_924|wave_929)\b
 src/richedit.cpp          ^(richedit|wave_918|wave_929)\b
+# Wave 933: ws2_32 getsockopt/setsockopt/WSAIoctl/ioctlsocket Win11 26100 parity
+tests/wave_933.c          ^wave_933\b
+src/ws2_32_sock.cpp       ^(wave_933|wave_841|sockets|sockasync|sockmsg|sockext|sockrobust|afd)\b
+src/ws2_32_ext.cpp        ^(wave_933|wave_841|sockets|sockasync|sockmsg|sockext|sockrobust|afd)\b

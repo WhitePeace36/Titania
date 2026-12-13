@@ -546,6 +546,34 @@ static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
  * K_SPECIAL handled by hand in setsockopt/getsockopt. Options Windows does not know fail with
  * WSAENOPROTOOPT, as there (bug: setsockopt claimed success for everything it did not map). */
 enum { K_INT, K_TIMEO, K_LINGER, K_RAW, K_EMU, K_SPECIAL };
+enum : uint32_t {
+    OF_USER          = 0x00001, /* mswsock-handled: getsockopt failure leaves *len unchanged */
+    OF_TYPE_PREPROBE = 0x00002, /* setsockopt: type mismatch fails before unmapped optval probe */
+    OF_RO_PREPROBE   = 0x00004, /* setsockopt: read-only fails before unmapped optval probe */
+    OF_TCP_ONLY      = 0x00008, /* valid only on SOCK_STREAM */
+    OF_UDP_ONLY      = 0x00010, /* valid only on SOCK_DGRAM */
+    OF_RAW_ONLY      = 0x00020, /* valid only on SOCK_RAW */
+    OF_TYPE_NOP      = 0x00040, /* wrong socket type returns WSAENOPROTOOPT instead of WSAEINVAL */
+    OF_RO            = 0x00080, /* read-only: setsockopt fails (SOL_SOCKET UDP->INVAL else NOPROTO) */
+    OF_RO_NOP        = 0x00100, /* read-only always returns WSAENOPROTOOPT even on UDP */
+    OF_WO            = 0x00200, /* write-only: getsockopt fails (SOL_SOCKET UDP->INVAL else NOPROTO) */
+    OF_GET_BYTE      = 0x00400, /* get writes 1 byte (*len=1); set accepts >=1 byte */
+    OF_GET_BOOL      = 0x00800, /* get put_bool (1->1, 2->1, >=4->4); set accepts >=1 byte */
+    OF_GET_DWORD     = 0x01000, /* get requires >=4 (*len=4); set requires >=4 */
+    OF_GET_FLEX      = 0x02000, /* get writes 4 if *len>=4 else 1; set accepts >=1 byte */
+    OF_GET_ZERO      = 0x04000, /* get succeeds with *len=0 */
+    OF_GET_INVAL     = 0x08000, /* get returns WSAEINVAL */
+    OF_SET_INVAL     = 0x10000, /* set rejects len<4 (or unsupported) with WSAEINVAL */
+    OF_SOL_BOOL      = 0x20000, /* SOL_SOCKET bool allowing non-NULL len==0 in setsockopt (Wine sock.c) */
+    OF_TCP4_UDP1     = 0x40000, /* TCP: DWORD (4 bytes); UDP: 1-byte bool */
+    OF_SET_TCP       = 0x80000, /* setsockopt valid only on SOCK_STREAM (get allowed on both) */
+};
+struct sockopt_desc {
+    int opt;
+    int ho;
+    uint8_t kind;
+    uint32_t flags;
+};
 #define WS_UDP_SEND_MSG_SIZE 2
 #define WS_UDP_RECV_MAX_COALESCED_SIZE 3
 #ifndef UDP_SEGMENT
@@ -563,114 +591,176 @@ enum { K_INT, K_TIMEO, K_LINGER, K_RAW, K_EMU, K_SPECIAL };
 #ifndef TCP_FASTOPEN_CONNECT
 #define TCP_FASTOPEN_CONNECT 30
 #endif
-static bool map_option(int level, int opt, int *hl, int *ho, int *kind)
+
+static const sockopt_desc k_sol_opts[] = {
+    { 0x0001,  0,             K_EMU,     OF_USER | OF_GET_BOOL | OF_SOL_BOOL },                                          /* SO_DEBUG */
+    { 0x0002,  SO_ACCEPTCONN, K_INT,     OF_USER | OF_TYPE_PREPROBE | OF_TCP_ONLY | OF_TYPE_NOP | OF_RO | OF_RO_NOP | OF_GET_BOOL }, /* SO_ACCEPTCONN */
+    { 0x0004,  SO_REUSEADDR,  K_SPECIAL, OF_USER | OF_GET_BOOL | OF_SOL_BOOL },                                          /* SO_REUSEADDR */
+    { ~0x0004, 0,             K_SPECIAL, OF_USER | OF_GET_BOOL | OF_SOL_BOOL },                                          /* SO_EXCLUSIVEADDRUSE */
+    { 0x0008,  SO_KEEPALIVE,  K_INT,     OF_USER | OF_TYPE_PREPROBE | OF_TCP_ONLY | OF_TYPE_NOP | OF_GET_BYTE },         /* SO_KEEPALIVE */
+    { 0x0010,  SO_DONTROUTE,  K_INT,     OF_USER | OF_GET_BYTE },                                                        /* SO_DONTROUTE */
+    { 0x0020,  SO_BROADCAST,  K_INT,     OF_USER | OF_TYPE_PREPROBE | OF_UDP_ONLY | OF_TYPE_NOP | OF_GET_BOOL | OF_SOL_BOOL }, /* SO_BROADCAST */
+    { 0x0080,  SO_LINGER,     K_LINGER,  OF_USER | OF_TCP_ONLY | OF_TYPE_NOP | OF_GET_DWORD },                           /* SO_LINGER */
+    { ~0x0080, SO_LINGER,     K_SPECIAL, OF_USER | OF_TCP_ONLY | OF_TYPE_NOP | OF_GET_BOOL | OF_SOL_BOOL },              /* SO_DONTLINGER */
+    { 0x0100,  SO_OOBINLINE,  K_INT,     OF_USER | OF_GET_BOOL | OF_SOL_BOOL },                                          /* SO_OOBINLINE */
+    { 0x1001,  SO_SNDBUF,     K_INT,     OF_USER | OF_GET_DWORD },                                                       /* SO_SNDBUF */
+    { 0x1002,  SO_RCVBUF,     K_INT,     OF_USER | OF_GET_DWORD },                                                       /* SO_RCVBUF */
+    { 0x1005,  0,             K_TIMEO,   OF_USER | OF_GET_DWORD },                                                       /* SO_SNDTIMEO */
+    { 0x1006,  0,             K_TIMEO,   OF_USER | OF_GET_DWORD },                                                       /* SO_RCVTIMEO */
+    { 0x1007,  SO_ERROR,      K_INT,     OF_USER | OF_GET_DWORD },                                                       /* SO_ERROR */
+    { 0x1008,  SO_TYPE,       K_INT,     OF_USER | OF_RO | OF_GET_DWORD },                                               /* SO_TYPE */
+    { 0x1009,  0,             K_SPECIAL, OF_USER | OF_RO },                                                              /* SO_BSP_STATE */
+    { 0x2001,  0,             K_EMU,     OF_USER | OF_RO | OF_GET_DWORD },                                               /* SO_GROUP_ID */
+    { 0x2002,  0,             K_EMU,     OF_USER | OF_GET_DWORD },                                                       /* SO_GROUP_PRIORITY */
+    { 0x2003,  0,             K_SPECIAL, OF_USER | OF_RO | OF_GET_DWORD },                                               /* SO_MAX_MSG_SIZE */
+    { 0x2004,  0,             K_SPECIAL, OF_USER | OF_RO | OF_RO_NOP | OF_RO_PREPROBE },                                 /* SO_PROTOCOL_INFOA */
+    { 0x2005,  0,             K_SPECIAL, OF_USER | OF_RO },                                                              /* SO_PROTOCOL_INFOW */
+    { 0x3002,  0,             K_EMU,     OF_USER | OF_GET_BOOL },                                                        /* SO_CONDITIONAL_ACCEPT */
+    { 0x3003,  0,             K_EMU,     OF_TCP_ONLY | OF_GET_BYTE },                                                    /* SO_PAUSE_ACCEPT */
+    { 0x3004,  0,             K_EMU,     OF_GET_DWORD | OF_SET_INVAL },                                                  /* SO_COMPARTMENT_ID */
+    { 0x3005,  0,             K_EMU,     OF_TCP4_UDP1 },                                                                 /* SO_RANDOMIZE_PORT */
+    { 0x3006,  0,             K_EMU,     OF_TCP_ONLY | OF_GET_BYTE },                                                    /* SO_PORT_SCALABILITY */
+    { 0x3007,  0,             K_EMU,     OF_TCP_ONLY | OF_GET_BYTE },                                                    /* SO_REUSE_UNICASTPORT */
+    { 0x3008,  SO_REUSEPORT,  K_INT,     OF_WO | OF_UDP_ONLY | OF_TYPE_NOP | OF_GET_BYTE },                              /* SO_REUSE_MULTICASTPORT */
+    { 0x7000,  0,             K_EMU,     OF_GET_ZERO | OF_SET_TCP },                                                     /* SO_CONNDATA */
+    { 0x7001,  0,             K_EMU,     OF_GET_ZERO | OF_SET_TCP },                                                     /* SO_CONNOPT */
+    { 0x7002,  0,             K_EMU,     OF_GET_ZERO | OF_SET_TCP },                                                     /* SO_DISCDATA */
+    { 0x7003,  0,             K_EMU,     OF_GET_ZERO | OF_SET_TCP },                                                     /* SO_DISCOPT */
+    { 0x7004,  0,             K_EMU,     OF_WO | OF_GET_DWORD },                                                         /* SO_CONNDATALEN */
+    { 0x7005,  0,             K_EMU,     OF_WO | OF_GET_DWORD },                                                         /* SO_CONNOPTLEN */
+    { 0x7006,  0,             K_EMU,     OF_WO | OF_GET_DWORD },                                                         /* SO_DISCDATALEN */
+    { 0x7007,  0,             K_EMU,     OF_WO | OF_GET_DWORD },                                                         /* SO_DISCOPTLEN */
+    { 0x7009,  0,             K_SPECIAL, OF_USER | OF_RO | OF_GET_DWORD },                                               /* SO_MAXDG */
+    { 0x700A,  0,             K_SPECIAL, OF_USER | OF_RO | OF_GET_DWORD },                                               /* SO_MAXPATHDG */
+    { 0x700B,  0,             K_SPECIAL, OF_WO },                                                                        /* SO_UPDATE_ACCEPT_CONTEXT */
+    { 0x700C,  0,             K_SPECIAL, OF_USER | OF_RO | OF_GET_DWORD },                                               /* SO_CONNECT_TIME */
+    { 0x7010,  0,             K_SPECIAL, OF_WO },                                                                        /* SO_UPDATE_CONNECT_CONTEXT */
+};
+static const sockopt_desc k_tcp_opts[] = {
+    { 1,      TCP_NODELAY,          K_INT,     OF_GET_BYTE },                 /* TCP_NODELAY */
+    { 2,      0,                    K_EMU,     OF_GET_BYTE },                 /* TCP_EXPEDITED_1122 */
+    { 3,      TCP_KEEPIDLE,         K_SPECIAL, OF_GET_DWORD },                /* TCP_KEEPALIVE */
+    { 5,      TCP_USER_TIMEOUT,     K_SPECIAL, OF_GET_DWORD },                /* TCP_MAXRT */
+    { 6,      0,                    K_EMU,     OF_GET_BYTE },                 /* TCP_STDURG */
+    { 7,      0,                    K_EMU,     OF_GET_BYTE },                 /* TCP_NOURG */
+    { 8,      0,                    K_SPECIAL, OF_RO | OF_RO_NOP | OF_GET_BYTE }, /* TCP_ATMARK */
+    { 9,      0,                    K_EMU,     OF_GET_BYTE },                 /* TCP_NOSYNRETRIES */
+    { 10,     0,                    K_EMU,     OF_GET_BYTE },                 /* TCP_TIMESTAMPS */
+    { 12,     0,                    K_EMU,     OF_GET_DWORD },                /* TCP_CONGESTION_ALGORITHM */
+    { 13,     0,                    K_EMU,     OF_GET_BYTE },                 /* TCP_DELAY_FIN_ACK */
+    { 14,     TCP_USER_TIMEOUT,     K_SPECIAL, OF_GET_DWORD },                /* TCP_MAXRTMS */
+    { 15,     TCP_FASTOPEN_CONNECT, K_INT,     OF_GET_BYTE },                 /* TCP_FASTOPEN */
+    { 16,     TCP_KEEPCNT,          K_INT,     OF_GET_DWORD },                /* TCP_KEEPCNT */
+    { 17,     TCP_KEEPINTVL,        K_SPECIAL, OF_GET_DWORD },                /* TCP_KEEPINTVL */
+    { 18,     0,                    K_EMU,     OF_GET_BYTE },                 /* TCP_FAIL_CONNECT_ON_ICMP_ERROR */
+    { 19,     0,                    K_SPECIAL, OF_RO | OF_RO_NOP | OF_GET_DWORD }, /* TCP_ICMP_ERROR_INFO */
+    { 0x7000, 0,                    K_EMU,     OF_GET_BYTE },                 /* TCP_BSDURGENT */
+};
+static const sockopt_desc k_udp_opts[] = {
+    { 1,                              0,           K_EMU,     OF_GET_BYTE },  /* UDP_NOCHECKSUM */
+    { WS_UDP_SEND_MSG_SIZE,           UDP_SEGMENT, K_SPECIAL, OF_GET_DWORD }, /* UDP_SEND_MSG_SIZE */
+    { WS_UDP_RECV_MAX_COALESCED_SIZE, UDP_GRO,     K_SPECIAL, OF_GET_DWORD }, /* UDP_RECV_MAX_COALESCED_SIZE */
+    { 20,                             0,           K_EMU,     OF_GET_DWORD }, /* UDP_CHECKSUM_COVERAGE */
+};
+static const sockopt_desc k_ip_opts[] = {
+    { 1,  IP_OPTIONS,               K_RAW,     OF_SET_INVAL },                /* IP_OPTIONS */
+    { 2,  IP_HDRINCL,               K_INT,     OF_RAW_ONLY | OF_GET_DWORD },  /* IP_HDRINCL */
+    { 3,  IP_TOS,                   K_INT,     OF_GET_FLEX },                 /* IP_TOS */
+    { 4,  IP_TTL,                   K_INT,     OF_GET_FLEX },                 /* IP_TTL */
+    { 9,  IP_MULTICAST_IF,          K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },  /* IP_MULTICAST_IF */
+    { 10, IP_MULTICAST_TTL,         K_INT,     OF_UDP_ONLY | OF_GET_FLEX },   /* IP_MULTICAST_TTL */
+    { 11, IP_MULTICAST_LOOP,        K_INT,     OF_UDP_ONLY | OF_GET_FLEX },   /* IP_MULTICAST_LOOP */
+    { 12, IP_ADD_MEMBERSHIP,        K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_ADD_MEMBERSHIP */
+    { 13, IP_DROP_MEMBERSHIP,       K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_DROP_MEMBERSHIP */
+    { 14, IP_MTU_DISCOVER,          K_SPECIAL, OF_GET_FLEX },                 /* IP_DONTFRAGMENT */
+    { 15, IP_ADD_SOURCE_MEMBERSHIP, K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_ADD_SOURCE_MEMBERSHIP */
+    { 16, IP_DROP_SOURCE_MEMBERSHIP,K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_DROP_SOURCE_MEMBERSHIP */
+    { 17, IP_BLOCK_SOURCE,          K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_BLOCK_SOURCE */
+    { 18, IP_UNBLOCK_SOURCE,        K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_UNBLOCK_SOURCE */
+    { 19, IP_PKTINFO,               K_INT,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_PKTINFO */
+    { 21, IP_RECVTTL,               K_INT,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVTTL */
+    { 22, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECEIVE_BROADCAST */
+    { 23, 0,                        K_EMU,     OF_GET_DWORD | OF_SET_INVAL }, /* IP_PROTECTION_LEVEL */
+    { 24, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVIF */
+    { 25, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVDSTADDR */
+    { 28, 0,                        K_EMU,     OF_GET_DWORD },                /* IP_ORIGINAL_ARRIVAL_IF */
+    { 29, 0,                        K_EMU,     OF_WO | OF_SET_INVAL },        /* IP_ADD_IFLIST */
+    { 30, 0,                        K_EMU,     OF_WO | OF_SET_INVAL },        /* IP_DEL_IFLIST */
+    { 31, IP_UNICAST_IF,            K_INT,     OF_GET_DWORD },                /* IP_UNICAST_IF */
+    { 32, 0,                        K_EMU,     OF_GET_ZERO | OF_SET_INVAL },  /* IP_IFLIST */
+    { 33, 0,                        K_EMU,     OF_GET_INVAL | OF_RO | OF_RO_NOP }, /* IP_GET_IFLIST */
+    { 38, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVRTHDR */
+    { 40, IP_RECVTOS,               K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVTOS */
+    { 47, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_WFP_REDIRECT_CONTEXT */
+    { 50, IP_RECVTOS,               K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVECN */
+    { 51, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 60, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 70, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 71, IP_MTU_DISCOVER,          K_SPECIAL, OF_GET_DWORD },                /* IP_MTU_DISCOVER */
+    { 73, IP_MTU,                   K_INT,     OF_GET_DWORD },                /* IP_MTU */
+    { 75, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVERR */
+    { 76, 0,                        K_EMU,     OF_GET_DWORD },                /* IP_USER_MTU */
+};
+static const sockopt_desc k_ipv6_opts[] = {
+    { 1,  0,                    K_EMU,     OF_GET_ZERO | OF_SET_INVAL },      /* IPV6_HOPOPTS */
+    { 2,  0,                    K_EMU,     OF_RAW_ONLY | OF_GET_DWORD },      /* IPV6_HDRINCL */
+    { 3,  IPV6_TCLASS,          K_INT,     OF_GET_FLEX },                     /* IPV6_TOS */
+    { 4,  IPV6_UNICAST_HOPS,    K_INT,     OF_GET_FLEX },                     /* IPV6_UNICAST_HOPS */
+    { 9,  IPV6_MULTICAST_IF,    K_INT,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_MULTICAST_IF */
+    { 10, IPV6_MULTICAST_HOPS,  K_INT,     OF_UDP_ONLY | OF_GET_FLEX },       /* IPV6_MULTICAST_HOPS */
+    { 11, IPV6_MULTICAST_LOOP,  K_INT,     OF_UDP_ONLY | OF_GET_FLEX },       /* IPV6_MULTICAST_LOOP */
+    { 12, IPV6_ADD_MEMBERSHIP,  K_RAW,     OF_WO | OF_UDP_ONLY },             /* IPV6_ADD_MEMBERSHIP */
+    { 13, IPV6_DROP_MEMBERSHIP, K_RAW,     OF_WO | OF_UDP_ONLY },             /* IPV6_DROP_MEMBERSHIP */
+    { 14, IPV6_DONTFRAG,        K_INT,     OF_GET_FLEX },                     /* IPV6_DONTFRAG */
+    { 15, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },            /* (IPv4-only source filter) */
+    { 16, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
+    { 17, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
+    { 18, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
+    { 19, IPV6_RECVPKTINFO,     K_INT,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_PKTINFO */
+    { 21, IPV6_RECVHOPLIMIT,    K_INT,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_HOPLIMIT */
+    { 22, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 23, 0,                    K_EMU,     OF_GET_DWORD | OF_SET_INVAL },     /* IPV6_PROTECTION_LEVEL */
+    { 24, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVIF */
+    { 25, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVDSTADDR */
+    { 27, IPV6_V6ONLY,          K_SPECIAL, OF_TCP4_UDP1 },                    /* IPV6_V6ONLY */
+    { 28, 0,                    K_EMU,     OF_GET_DWORD },
+    { 29, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
+    { 30, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
+    { 31, IPV6_UNICAST_IF,      K_INT,     OF_GET_DWORD },                    /* IPV6_UNICAST_IF */
+    { 32, 0,                    K_EMU,     OF_GET_ZERO | OF_SET_INVAL },
+    { 33, 0,                    K_EMU,     OF_GET_INVAL | OF_RO | OF_RO_NOP },
+    { 38, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 39, IPV6_TCLASS,          K_INT,     OF_GET_DWORD },                    /* IPV6_TCLASS (AF_INET6 only) */
+    { 40, IPV6_RECVTCLASS,      K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVTCLASS */
+    { 47, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 50, IPV6_RECVTCLASS,      K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVECN */
+    { 51, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 60, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 70, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 71, IPV6_MTU_DISCOVER,    K_SPECIAL, OF_GET_DWORD },                    /* IPV6_MTU_DISCOVER */
+    { 72, IPV6_MTU,             K_INT,     OF_GET_DWORD },                    /* IPV6_MTU */
+    { 75, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVERR */
+    { 76, 0,                    K_EMU,     OF_GET_DWORD },                    /* IPV6_USER_MTU */
+};
+static const sockopt_desc *find_option(int level, int opt, int family, int *hl)
 {
-    *kind = K_INT; *ho = 0; *hl = level;
-    if (level == 0xFFFF) {   /* SOL_SOCKET */
-        *hl = SOL_SOCKET;
-        switch (opt) {
-        case 0x0001: *kind = K_EMU; return true;                   /* SO_DEBUG (needs CAP_NET_ADMIN on Linux) */
-        case 0x0002: *ho = SO_ACCEPTCONN; return true;
-        case 0x0004: *ho = SO_REUSEADDR; *kind = K_SPECIAL; return true;
-        case 0x0008: *ho = SO_KEEPALIVE; return true;
-        case 0x0010: *ho = SO_DONTROUTE; return true;
-        case 0x0020: *ho = SO_BROADCAST; return true;
-        case 0x0080: *ho = SO_LINGER; *kind = K_LINGER; return true;
-        case ~0x0080: *ho = SO_LINGER; *kind = K_SPECIAL; return true;   /* SO_DONTLINGER */
-        case 0x0100: *ho = SO_OOBINLINE; return true;
-        case 0x1001: *ho = SO_SNDBUF; return true;
-        case 0x1002: *ho = SO_RCVBUF; return true;
-        case 0x1003: *ho = SO_SNDLOWAT; *kind = K_SPECIAL; return true;
-        case 0x1004: *ho = SO_RCVLOWAT; *kind = K_SPECIAL; return true;
-        case 0x1005: case 0x1006: *kind = K_TIMEO; return true;
-        case 0x1007: *ho = SO_ERROR; return true;
-        case 0x1008: *ho = SO_TYPE; return true;
-        case 0x1009: *kind = K_SPECIAL; return true;                /* SO_BSP_STATE */
-        case 0x2001: case 0x2002: *kind = K_EMU; return true;       /* SO_GROUP_ID, SO_GROUP_PRIORITY */
-        case 0x2003: case 0x2004: case 0x2005: *kind = K_SPECIAL; return true;   /* SO_MAX_MSG_SIZE, SO_PROTOCOL_INFOA/W */
-        case 0x3002: case 0x3003: case 0x3005: case 0x3006: case 0x3007: *kind = K_EMU; return true;   /* CONDITIONAL_ACCEPT, PAUSE_ACCEPT, RANDOMIZE_PORT, PORT_SCALABILITY, REUSE_UNICASTPORT */
-        case 0x3008: *ho = SO_REUSEPORT; return true;               /* SO_REUSE_MULTICASTPORT */
-        case ~0x0004: *kind = K_SPECIAL; return true;               /* SO_EXCLUSIVEADDRUSE */
-        case 0x7009: case 0x700A: case 0x700B: case 0x700C: case 0x7010: *kind = K_SPECIAL; return true;   /* MAXDG, MAXPATHDG, UPDATE_ACCEPT_CONTEXT, CONNECT_TIME, UPDATE_CONNECT_CONTEXT */
-        }
-        return false;
-    }
-    if (level == IPPROTO_TCP) {
-        switch (opt) {
-        case 1: *ho = TCP_NODELAY; return true;
-        case 3: *ho = TCP_KEEPIDLE; *kind = K_SPECIAL; return true;    /* TCP_KEEPALIVE: seconds */
-        case 4: *ho = TCP_MAXSEG; return true;
-        case 5: case 14: *ho = TCP_USER_TIMEOUT; *kind = K_SPECIAL; return true;   /* TCP_MAXRT (s), TCP_MAXRTMS */
-        case 8: *kind = K_SPECIAL; return true;                        /* TCP_ATMARK */
-        case 15: *ho = TCP_FASTOPEN_CONNECT; return true;
-        case 16: *ho = TCP_KEEPCNT; return true;
-        case 17: *ho = TCP_KEEPINTVL; *kind = K_SPECIAL; return true;
-        case 2: case 6: case 7: case 9: case 10: case 11: case 12: case 13: case 18: case 0x7000:
-            *kind = K_EMU; return true;   /* EXPEDITED_1122, STDURG, NOURG, NOSYNRETRIES, TIMESTAMPS, OFFLOAD_PREFERENCE, CONGESTION_ALGORITHM, DELAY_FIN_ACK, FAIL_CONNECT_ON_ICMP_ERROR, BSDURGENT */
-        }
-        return false;
-    }
-    if (level == IPPROTO_UDP) {
-        switch (opt) {
-        case 1: case 20: *kind = K_EMU; return true;               /* UDP_NOCHECKSUM, UDP_CHECKSUM_COVERAGE */
-        case WS_UDP_SEND_MSG_SIZE: *ho = UDP_SEGMENT; *kind = K_SPECIAL; return true;
-        case WS_UDP_RECV_MAX_COALESCED_SIZE: *ho = UDP_GRO; *kind = K_SPECIAL; return true;
-        }
-        return false;
-    }
-    if (level == 0) {   /* IPPROTO_IP */
-        *hl = IPPROTO_IP;
-        switch (opt) {
-        case 1: *ho = IP_OPTIONS; *kind = K_RAW; return true;
-        case 2: *ho = IP_HDRINCL; return true;
-        case 3: *ho = IP_TOS; return true;
-        case 4: *ho = IP_TTL; return true;
-        case 9: *ho = IP_MULTICAST_IF; *kind = K_SPECIAL; return true;
-        case 10: *ho = IP_MULTICAST_TTL; return true;
-        case 11: *ho = IP_MULTICAST_LOOP; return true;
-        case 12: *ho = IP_ADD_MEMBERSHIP; *kind = K_SPECIAL; return true;
-        case 13: *ho = IP_DROP_MEMBERSHIP; *kind = K_SPECIAL; return true;
-        case 14: *ho = IP_MTU_DISCOVER; *kind = K_SPECIAL; return true;   /* IP_DONTFRAGMENT */
-        case 15: *ho = IP_ADD_SOURCE_MEMBERSHIP; *kind = K_SPECIAL; return true;
-        case 16: *ho = IP_DROP_SOURCE_MEMBERSHIP; *kind = K_SPECIAL; return true;
-        case 17: *ho = IP_BLOCK_SOURCE; *kind = K_SPECIAL; return true;
-        case 18: *ho = IP_UNBLOCK_SOURCE; *kind = K_SPECIAL; return true;
-        case 19: *ho = IP_PKTINFO; return true;
-        case 21: *ho = IP_RECVTTL; return true;                         /* IP_RECVTTL / IP_HOPLIMIT */
-        case 22: case 24: case 25: case 28: case 29: case 32: case 33: case 38: case 47:
-        case 51: case 60: case 70: case 75: case 76: *kind = K_EMU; return true; /* IP_RECEIVE_BROADCAST..IP_USER_MTU */
-        case 31: *ho = IP_UNICAST_IF; return true;                      /* an interface index in network order on both */
-        case 40: case 50: *ho = IP_RECVTOS; *kind = K_SPECIAL; return true;   /* IP_RECVTOS, IP_RECVECN */
-        case 71: *ho = IP_MTU_DISCOVER; *kind = K_SPECIAL; return true;
-        case 73: *ho = IP_MTU; return true;
-        }
-        return false;
-    }
-    if (level == 41) {   /* IPPROTO_IPV6 */
-        *hl = IPPROTO_IPV6;
-        switch (opt) {
-        case 1: case 24: case 25: case 28: case 29: case 32: case 33: case 38: case 47:
-        case 51: case 60: case 70: case 75: case 76: *kind = K_EMU; return true; /* IPV6_HOPOPTS..IPV6_USER_MTU */
-        case 2: *kind = K_EMU; return true;                             /* IPV6_HDRINCL (RAW only) */
-        case 4: *ho = IPV6_UNICAST_HOPS; return true;
-        case 9: *ho = IPV6_MULTICAST_IF; return true;
-        case 10: *ho = IPV6_MULTICAST_HOPS; return true;
-        case 11: *ho = IPV6_MULTICAST_LOOP; return true;
-        case 12: *ho = IPV6_ADD_MEMBERSHIP; *kind = K_RAW; return true;   /* ipv6_mreq: same layout */
-        case 13: *ho = IPV6_DROP_MEMBERSHIP; *kind = K_RAW; return true;
-        case 14: *ho = IPV6_DONTFRAG; return true;
-        case 19: *ho = IPV6_RECVPKTINFO; return true;
-        case 21: *ho = IPV6_RECVHOPLIMIT; return true;
-        case 23: *kind = K_EMU; return true;                            /* IPV6_PROTECTION_LEVEL */
-        case 27: *ho = IPV6_V6ONLY; return true;
-        case 31: *ho = IPV6_UNICAST_IF; return true;
-        case 39: *ho = IPV6_TCLASS; return true;
-        case 40: case 50: *ho = IPV6_RECVTCLASS; *kind = K_SPECIAL; return true;   /* IPV6_RECVTCLASS, IPV6_RECVECN */
-        case 71: *ho = IPV6_MTU_DISCOVER; *kind = K_SPECIAL; return true;
-        case 72: *ho = IPV6_MTU; return true;
-        }
-        return false;
-    }
+    const sockopt_desc *tbl = nullptr; size_t n = 0;
+    if (level == 0xFFFF)           { *hl = SOL_SOCKET;   tbl = k_sol_opts;  n = sizeof k_sol_opts / sizeof *k_sol_opts; }
+    else if (level == IPPROTO_TCP) { *hl = IPPROTO_TCP;  tbl = k_tcp_opts;  n = sizeof k_tcp_opts / sizeof *k_tcp_opts; }
+    else if (level == IPPROTO_UDP) { *hl = IPPROTO_UDP;  tbl = k_udp_opts;  n = sizeof k_udp_opts / sizeof *k_udp_opts; }
+    else if (level == 0)           { *hl = IPPROTO_IP;   tbl = k_ip_opts;   n = sizeof k_ip_opts / sizeof *k_ip_opts; }
+    else if (level == 41) {
+        if (opt == 39 && family != AF_INET6) return nullptr;
+        *hl = IPPROTO_IPV6; tbl = k_ipv6_opts; n = sizeof k_ipv6_opts / sizeof *k_ipv6_opts;
+    } else return nullptr;
+    for (size_t i = 0; i < n; i++) if (tbl[i].opt == opt) return &tbl[i];
+    return nullptr;
+}
+static bool sockopt_type_mismatch(const sockopt_desc *d, int type)
+{
+    if ((d->flags & OF_TCP_ONLY) && type != SOCK_STREAM) return true;
+    if ((d->flags & OF_UDP_ONLY) && type != SOCK_DGRAM) return true;
+    if ((d->flags & OF_RAW_ONLY) && type != SOCK_RAW) return true;
     return false;
 }
 static uint32_t emu_key(int level, int opt) { return ((uint32_t)level << 16) ^ (uint32_t)opt; }
@@ -715,26 +805,13 @@ void tt_ws2::protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int prot
 
 /* ------------------------------------------------------------------ setsockopt / getsockopt */
 
-static bool sockopt_invalid_for_type(int type, int level, int opt)
+/* Unknown option error per Windows 11 26100 (SOL_SOCKET UDP & IPPROTO_UDP & unknown levels -> WSAEINVAL). */
+static int no_option(int level, int type)
 {
-    if (level != 0 && level != 41) return false;
-    if (opt == 2) return type != SOCK_RAW; /* IP_HDRINCL / IPV6_HDRINCL */
-    if (opt == 29 || opt == 33) return true; /* IP_ADD_IFLIST / IP_GET_IFLIST */
-    if (opt == 75 && type != SOCK_DGRAM) return true; /* IP_RECVERR / IPV6_RECVERR */
-    if (type == SOCK_STREAM) {
-        switch (opt) {
-        case 9: case 10: case 11: case 19: case 21: case 22: case 24: case 25:
-        case 38: case 40: case 47: case 50: case 51: case 60: case 70: case 75:
-            return true; /* multicast & datagram pktinfo/recv* options invalid on TCP */
-        }
-    }
-    return false;
-}
-
-/* what an option map_option does not know is: an unknown level is another error than an unknown option */
-static int no_option(int level)
-{
-    set_wsa(level == 0xFFFF || level == 0 || level == IPPROTO_TCP || level == IPPROTO_UDP || level == 41 ? WSAENOPROTOOPT : WSAEINVAL);
+    int err = WSAEINVAL;
+    if (level == 0xFFFF) err = type == SOCK_DGRAM ? WSAEINVAL : WSAENOPROTOOPT;
+    else if (level == 0 || level == 41 || level == IPPROTO_TCP) err = WSAENOPROTOOPT;
+    set_wsa(err);
     return SOCKET_ERROR;
 }
 static int sso(int fd, int hl, int ho, const void *v, socklen_t n) { return setsockopt(fd, hl, ho, v, n) ? fail() : 0; }
@@ -750,32 +827,50 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int s = r.fd;
-    int hl, ho, kind;
-    if (!map_option(level, opt, &hl, &ho, &kind)) {
-        TT_TRACE("setsockopt: unknown level %d option %#x\n", level, opt);
-        return no_option(level);
-    }
-    if (level == 0xFFFF && opt == 0x0020 /* SO_BROADCAST */ && r.s->type == SOCK_STREAM) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
-    if (level == 0xFFFF && (opt == 0x0080 || opt == ~0x0080) && r.s->type == SOCK_DGRAM) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
-    if (sockopt_invalid_for_type(r.s->type, level, opt)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (level == 0xFFFF && opt == 0x7010) return 0;   /* SO_UPDATE_CONNECT_CONTEXT */
-    if (level == 41 && opt == 27 /* IPV6_V6ONLY */ && r.s->family == AF_INET) {
-        if (!val || len <= 0 || !user_readable(val, (size_t)len)) return fault();
-        if (!unbound(r.s, s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-        int bv = *(const unsigned char *)val != 0;
-        emu_set(r.s, 41, 27, bv ? 2 : 1);   /* 1=false, 2=true (0=unset -> default true) */
+    if (level == 0xFFFF && opt == 0x7010) {   /* SO_UPDATE_CONNECT_CONTEXT */
+        if (val && len > 0 && !user_readable(val, (size_t)len)) return fault();
+        if (r.s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
         return 0;
     }
-    bool sol_bool = (level == 0xFFFF && (opt == 0x0001 || opt == 0x0004 || opt == ~0x0004 ||
-                                         opt == 0x0020 || opt == ~0x0080 || opt == 0x0100));
-    bool byte_bool = ((level == 0xFFFF && (opt == 0x0008 || opt == 0x0010)) ||
-                      (level == IPPROTO_TCP && opt == 1 /* TCP_NODELAY */) ||
-                      (level == 41 /* IPPROTO_IPV6 */ && opt == 27 /* IPV6_V6ONLY */));
-    bool dword_only = ((level == 0xFFFF && (opt == 0x1001 /* SO_SNDBUF */ || opt == 0x1002 /* SO_RCVBUF */ ||
-                                            opt == 0x1005 /* SO_SNDTIMEO */ || opt == 0x1006 /* SO_RCVTIMEO */)) ||
-                       (level == IPPROTO_TCP && (opt == 3 || opt == 16 || opt == 17)) ||
-                       ((level == 0 || level == 41) && (opt == 19 || opt == 21 || opt == 40)));
+    int hl = level;
+    const sockopt_desc *d = find_option(level, opt, r.s->family, &hl);
     if (!val) return fault();
+    /* mswsock rejects these type-mismatched / read-only options before probing a non-NULL optval. */
+    if (d && (d->flags & OF_RO_PREPROBE)) {
+        if (len == 0) return fault();
+        set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
+    }
+    if (d && (d->flags & OF_TYPE_PREPROBE) && sockopt_type_mismatch(d, r.s->type)) {
+        if (len == 0) return fault();
+        set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
+    }
+    if (len > 0 && !user_readable(val, (size_t)len)) return fault();   /* bug: (char *)1 crashed */
+    if (level == IPPROTO_TCP && r.s->type != SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (level == IPPROTO_UDP && r.s->type != SOCK_DGRAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (!d) {
+        TT_TRACE("setsockopt: unknown level %d option %#x\n", level, opt);
+        return no_option(level, r.s->type);
+    }
+    if (sockopt_type_mismatch(d, r.s->type)) {
+        set_wsa((d->flags & OF_TYPE_NOP) ? WSAENOPROTOOPT : WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    if ((d->flags & OF_SET_TCP) && r.s->type != SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (d->flags & OF_RO) {
+        set_wsa((d->flags & OF_RO_NOP) || (level == 0xFFFF && r.s->type != SOCK_DGRAM) ? WSAENOPROTOOPT : WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    if (d->flags & OF_SET_INVAL) {
+        if (len > 0 && len < 4) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (len >= 4 && (level == 0 || level == 41) && (opt == 29 || opt == 30 || opt == 32 || (level == 41 && opt >= 15 && opt <= 18))) {
+            set_wsa(WSAEINVAL); return SOCKET_ERROR;
+        }
+    }
+    int ho = d->ho, kind = d->kind;
+    bool v6_emu = (level == 41 && r.s->family == AF_INET);
+    bool sol_bool = (d->flags & OF_SOL_BOOL) != 0;
+    bool byte_bool = ((d->flags & OF_GET_BYTE) != 0) || ((d->flags & OF_TCP4_UDP1) && r.s->type != SOCK_STREAM);
+    bool dword_only = ((d->flags & OF_GET_DWORD) != 0) || ((d->flags & OF_TCP4_UDP1) && r.s->type == SOCK_STREAM);
     int v = 0;
     if (len <= 0) {
         if (sol_bool || (kind == K_RAW && len == 0)) {
@@ -788,41 +883,52 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         }
     } else {
         if (dword_only && len < 4) return fault();
-        if (!user_readable(val, (size_t)len)) return fault();   /* bug: (char *)1 crashed */
         if (byte_bool) v = *(const unsigned char *)val != 0;
         else if (len >= 4) memcpy(&v, val, 4);
         else if (len >= 2) { uint16_t u16 = 0; memcpy(&u16, val, 2); v = u16; }
         else v = *(const unsigned char *)val;   /* BOOL options may be 1 byte */
     }
+    if (level == 41 && opt == 27 /* IPV6_V6ONLY */) {
+        if (v6_emu) {
+            if (!unbound(r.s, s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+            emu_set(r.s, 41, 27, v ? 2 : 1);   /* 1=false, 2=true (0=unset -> default true) */
+            return 0;
+        }
+        int bv = v != 0;
+        return sso(s, IPPROTO_IPV6, IPV6_V6ONLY, &bv, sizeof bv);
+    }
+    if (v6_emu) {
+        if (opt == 12 || opt == 13) {   /* IPV6_ADD/DROP_MEMBERSHIP */
+            if (len < 20) return fault();
+            set_wsa(WSAEINVAL); return SOCKET_ERROR;
+        }
+        if (opt == 71 && (v < 1 || v > 3)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        emu_set(r.s, level, opt, v);
+        return 0;
+    }
     switch (kind) {
     case K_TIMEO:
-        if (len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         (opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms) = (DWORD)v;
         return 0;
     case K_LINGER: {   /* struct linger { u_short l_onoff, l_linger } */
-        if (len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         USHORT onoff = ((const USHORT *)val)[0], ltime = ((const USHORT *)val)[1];
         struct linger l = { onoff, ltime };
         if (sso(s, hl, ho, &l, sizeof l)) return SOCKET_ERROR;
         emu_set(r.s, 0xFFFF, 0x0080, (int)onoff);
         return 0;
     }
-    case K_RAW: return sso(s, hl, ho, val, (socklen_t)len);
+    case K_RAW:
+        if (level == 41 && (opt == 12 || opt == 13) && len < 20) return fault();
+        return sso(s, hl, ho, val, (socklen_t)len);
     case K_EMU: emu_set(r.s, level, opt, v); return 0;
     case K_INT:
-        if (hl == SOL_SOCKET && ho == SO_TYPE) { set_wsa(r.s->type == SOCK_DGRAM ? WSAEINVAL : WSAENOPROTOOPT); return SOCKET_ERROR; }
-        if (hl == SOL_SOCKET && ho == SO_ERROR) {
-            if (len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-            emu_set(r.s, 0xFFFF, 0x1007, v);
-            return 0;
-        }
+        if (hl == SOL_SOCKET && ho == SO_ERROR) { emu_set(r.s, 0xFFFF, 0x1007, v); return 0; }
         if (hl == IPPROTO_IP && ho == IP_TOS && (v < 0 || v > 255)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if ((hl == IPPROTO_IP && ho == IP_TTL) || (hl == IPPROTO_IPV6 && ho == IPV6_UNICAST_HOPS)) {
+            if (v == 0) v = -1;   /* Windows accepts TTL/hops 0; Linux rejects 0 with EINVAL */
+        }
         if (hl == IPPROTO_IPV6 && ho == IPV6_MULTICAST_LOOP) v = v != 0;
         if (hl == SOL_SOCKET && (ho == SO_SNDBUF || ho == SO_RCVBUF)) {
-            /* Windows reports the size as set; the host clamps and doubles it. On Windows a send or a datagram
-             * larger than the size is still taken whole (SO_SNDBUF 0 only turns Winsock's copy of the data off);
-             * a smaller host buffer would make non-blocking sends partial or fail with WSAEWOULDBLOCK and drop
-             * datagrams, so the host buffer only ever grows. */
             int cur = 0; socklen_t cl = sizeof cur;
             bool keep = v >= 0 && !getsockopt(s, hl, ho, &cur, &cl) && v <= cur / 2;
             int rc = keep ? 0 : sso(s, hl, ho, &v, sizeof v);
@@ -848,41 +954,38 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         emu_set(r.s, 0xFFFF, 0x0080, l.l_onoff);
         return 0;
     }
-    case 0x1003: case 0x1004: case 0x1009: case 0x2003: case 0x2004: case 0x2005: case 0x7009: case 0x700A: case 0x700C:
-        set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;   /* read-only (SO_RCVLOWAT/SO_SNDLOWAT: Windows does not set them) */
-    case 0x700B: set_state(r.s, ST_CONNECTED); return 0;   /* SO_UPDATE_ACCEPT_CONTEXT */
+    case 0x700B:   /* SO_UPDATE_ACCEPT_CONTEXT */
+        if (len < (int)sizeof(SOCKET)) return fault();
+        set_state(r.s, ST_CONNECTED);
+        return 0;
     }
     if (level == IPPROTO_TCP) switch (opt) {
     case 3: case 17: { if (v <= 0) v = 1; return sso(s, IPPROTO_TCP, ho, &v, sizeof v); }
     case 5: case 14: {   /* TCP_MAXRT (s) / TCP_MAXRTMS (ms); -1 (and 0xFFFF for MAXRTMS): never time out */
-        /* The value is a DWORD: values past INT_MAX ms clamp instead of wrapping negative
-           (bug: v * 1000 overflowed for v > 2147483 s and Linux failed with EINVAL). */
         uint64_t ms = v == -1 || (opt == 14 && v == 0xFFFF) ? 0 : (uint64_t)(DWORD)v * (opt == 5 ? 1000 : 1);
         int hms = ms > INT_MAX ? INT_MAX : (int)ms;
         return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms);
     }
-    case 8: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
     }
     if (level == IPPROTO_UDP) {
         if (opt == WS_UDP_SEND_MSG_SIZE) { int sz = v; return sso(s, IPPROTO_UDP, UDP_SEGMENT, &sz, sizeof sz); }
-        int on = v != 0;   /* UDP_RECV_MAX_COALESCED_SIZE: coalescing on; the size is the kernel's */
+        int on = v != 0;   /* UDP_RECV_MAX_COALESCED_SIZE */
         if (sso(s, IPPROTO_UDP, UDP_GRO, &on, sizeof on)) return SOCKET_ERROR;
         emu_set(r.s, level, opt, v);
         return 0;
     }
     if (level == 0) switch (opt) {
     case 9: {   /* IP_MULTICAST_IF: an address or an index */
-        if (len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         ip_mreqn m = {}; ip_iface((uint32_t)v, &m);
         return sso(s, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof m);
     }
     case 12: case 13: {   /* ip_mreq { multiaddr, interface } */
-        if (len < 8) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (len < 8) return fault();
         ip_mreqn m = {}; memcpy(&m.imr_multiaddr, val, 4); uint32_t ifa; memcpy(&ifa, val + 4, 4); ip_iface(ifa, &m);
         return sso(s, IPPROTO_IP, ho, &m, sizeof m);
     }
     case 15: case 16: case 17: case 18: {   /* Windows' ip_mreq_source is { multiaddr, sourceaddr, interface }; Linux swaps the last two */
-        if (len < 12) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (len < 12) return fault();
         ip_mreq_source m; memcpy(&m.imr_multiaddr, val, 4); memcpy(&m.imr_sourceaddr, val + 4, 4); memcpy(&m.imr_interface, val + 8, 4);
         return sso(s, IPPROTO_IP, ho, &m, sizeof m);
     }
@@ -925,48 +1028,83 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         return 0;
     }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    int hl, ho, kind;
-    if (!map_option(level, opt, &hl, &ho, &kind)) return no_option(level);
-    if (level == 41 && (opt == 12 || opt == 13)) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
-    if (level == 0xFFFF && (opt == 0x0080 || opt == ~0x0080) && r.s->type == SOCK_DGRAM) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
-    if (sockopt_invalid_for_type(r.s->type, level, opt)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (((level == 0 && opt == 73) || (level == 41 && opt == 72)) && r.s->state != ST_CONNECTED) {
-        set_wsa(WSAENOTCONN); return SOCKET_ERROR;
-    }
-    if (!val || !len || !user_writable(len, sizeof *len) || *len < 0 || !user_writable(val, (size_t)*len)) return fault();
-    if (level == 41 && opt == 27 /* IPV6_V6ONLY */ && r.s->family == AF_INET) {
-        int ev = emu_get(r.s, 41, 27);
-        int bv = ev ? (ev == 2) : 1;
-        if (r.s->type != SOCK_STREAM) {
-            if (*len < 1) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-            *val = (char)bv; *len = 1;
-            return 0;
-        }
-        if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        *(DWORD *)val = (DWORD)bv; *len = 4;
+    if (!len || !user_writable(len, sizeof *len)) return fault();
+    if (level == 0xFFFF && opt == 0x2004) {   /* SO_PROTOCOL_INFOA writes required size even when val==NULL */
+        const int alen = 116 + 256;
+        if (!val || *len < alen) { *len = alen; return fault(); }
+        if (!user_writable(val, (size_t)alen)) return fault();
+        WSAPROTOCOL_INFOW_ p; protocol_info(&p, r.s->family, r.s->type, r.s->proto);
+        memcpy(val, &p, 116);
+        tt_utf16_to_utf8(p.szProtocol, -1, val + 116, 256);
         return 0;
     }
-    int s = r.fd;
-    auto put_dword = [&](DWORD v) { if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
-    auto put_dword_zlen = [&](DWORD v) { if (*len < 4) { *len = 0; set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
-    auto put_dword_zval = [&](DWORD v) { if (*len < 4) { memset(val, 0, (size_t)*len); set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
+    if (!val || *len <= 0 || !user_writable(val, (size_t)*len)) return fault();
+    auto kfail = [&](int e) { *len = 0; set_wsa(e); return SOCKET_ERROR; };
+    auto ufail = [&](int e) { set_wsa(e); return SOCKET_ERROR; };
+    if (level == IPPROTO_TCP && r.s->type != SOCK_STREAM) return kfail(WSAEINVAL);
+    if (level == IPPROTO_UDP && r.s->type != SOCK_DGRAM) return kfail(WSAEINVAL);
+    int hl = level;
+    const sockopt_desc *d = find_option(level, opt, r.s->family, &hl);
+    if (!d) { *len = 0; return no_option(level, r.s->type); }
+    auto ofail = [&](int e) { return (d->flags & OF_USER) ? ufail(e) : kfail(e); };
+    if (d->flags & OF_WO) return ofail(level == 0xFFFF && r.s->type == SOCK_DGRAM ? WSAEINVAL : WSAENOPROTOOPT);
+    if (sockopt_type_mismatch(d, r.s->type)) return ofail((d->flags & OF_TYPE_NOP) ? WSAENOPROTOOPT : WSAEINVAL);
+    if (d->flags & OF_GET_INVAL) return ofail(WSAEINVAL);
+    if (d->flags & OF_GET_ZERO) { *len = 0; return 0; }
+    if (((level == 0 && opt == 73) || (level == 41 && opt == 72)) && r.s->state != ST_CONNECTED) return kfail(WSAENOTCONN);
+    int s = r.fd, ho = d->ho, kind = d->kind;
+    bool v6_emu = (level == 41 && r.s->family == AF_INET);
+    auto put_dword = [&](DWORD v) { if (*len < 4) return ofail(WSAEFAULT); *(DWORD *)val = v; *len = 4; return 0; };
+    auto put_dword_zval = [&](DWORD v) { if (*len < 4) { memset(val, 0, (size_t)*len); return ofail(WSAEFAULT); } *(DWORD *)val = v; *len = 4; return 0; };
     auto put_bool = [&](bool bv) {
-        if (*len >= 4) { DWORD d = bv ? 1u : 0u; memcpy(val, &d, 4); *len = 4; return 0; }
+        if (*len >= 4) { DWORD d_ = bv ? 1u : 0u; memcpy(val, &d_, 4); *len = 4; return 0; }
         if (*len >= 2) { WORD w = bv ? 1u : 0u; memcpy(val, &w, 2); *len = 1; return 0; }
-        if (*len >= 1) { *val = bv ? 1 : 0; *len = 1; return 0; }
-        set_wsa(WSAEFAULT); return SOCKET_ERROR;
+        *val = bv ? 1 : 0; *len = 1; return 0;
+    };
+    auto put_val = [&](int v) -> int {
+        if ((d->flags & OF_GET_BYTE) || ((d->flags & OF_TCP4_UDP1) && r.s->type != SOCK_STREAM)) {
+            *val = v ? 1 : 0; *len = 1; return 0;
+        }
+        if (d->flags & OF_GET_BOOL) return put_bool(v != 0);
+        if ((d->flags & OF_GET_DWORD) || ((d->flags & OF_TCP4_UDP1) && r.s->type == SOCK_STREAM)) {
+            if (level == 0xFFFF && (opt == 0x1001 || opt == 0x1002)) return put_dword_zval((DWORD)v);
+            return put_dword((DWORD)v);
+        }
+        if (*len >= 4) { *(DWORD *)val = (DWORD)v; *len = 4; }
+        else { *val = (char)v; *len = 1; }
+        return 0;
     };
     auto host_int = [&](int hl2, int ho2, int *v) { socklen_t n = sizeof *v; *v = 0; return getsockopt(s, hl2, ho2, v, &n) ? fail() : 0; };
+    if (level == 41 && opt == 27 /* IPV6_V6ONLY */) {
+        int bv = 1;
+        if (v6_emu) { int ev = emu_get(r.s, 41, 27); bv = ev ? (ev == 2) : 1; }
+        else { if (host_int(IPPROTO_IPV6, IPV6_V6ONLY, &bv)) return SOCKET_ERROR; bv = bv != 0; }
+        return put_val(bv);
+    }
+    if (v6_emu) {
+        int ev = 0;
+        if (!emu_find(r.s, level, opt, &ev)) {
+            if (opt == 4) ev = 128;
+            else if (opt == 14) ev = r.s->type == SOCK_STREAM ? 1 : 0;
+            else if (opt == 23) ev = 10;
+        }
+        return put_val(ev);
+    }
     int v = 0;
     switch (kind) {
-    case K_TIMEO: return put_dword(opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms);
-    case K_EMU:
-        if (level == 0xFFFF && opt == 0x0001) return put_bool(emu_get(r.s, level, opt) != 0);
-        return put_dword((DWORD)emu_get(r.s, level, opt));
+    case K_TIMEO: return put_val((int)(opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms));
+    case K_EMU: {
+        int ev = 0;
+        if (!emu_find(r.s, level, opt, &ev)) {
+            if (level == 0xFFFF && opt == 0x3004) ev = 1;
+            else if ((level == 0 || level == 41) && opt == 23) ev = 10;
+        }
+        return put_val(ev);
+    }
     case K_LINGER: {
         struct linger l; socklen_t n = sizeof l;
         if (getsockopt(s, hl, ho, &l, &n)) return fail();
-        if (*len < 4) { memset(val, 0, (size_t)*len); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (*len < 4) { memset(val, 0, (size_t)*len); return ofail(WSAEFAULT); }
         int eo = 0;
         USHORT onoff = (l.l_onoff && emu_find(r.s, 0xFFFF, 0x0080, &eo) && eo) ? (USHORT)eo : (USHORT)l.l_onoff;
         ((USHORT *)val)[0] = onoff; ((USHORT *)val)[1] = (USHORT)l.l_linger; *len = 4;
@@ -974,8 +1112,6 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     case K_RAW: { socklen_t n = (socklen_t)*len; if (getsockopt(s, hl, ho, val, &n)) return fail(); *len = (int)n; return 0; }
     case K_INT: {
-        /* a UDP socket's ICMP errors are no socket error on Windows (a port unreachable is the next
-           receive's reset): taken with the error queue (bug: the read left the queue, POLLERR for good) */
         if (ho == SO_ERROR && hl == SOL_SOCKET) {
             if (is_udp(r.s)) { udp_note(r.s, udp_errq_take(s, 0).cls); v = 0; }
             else if (r.s->type == SOCK_STREAM) {
@@ -1008,52 +1144,31 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
             }
         } else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
-        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;   /* as set, else Windows' default for both (the host's sizes differ per protocol and say nothing a program can use) */
-        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF)) return put_dword_zval((DWORD)v);
-        if (hl == SOL_SOCKET && (ho == SO_ERROR || ho == SO_TYPE)) return put_dword((DWORD)v);
-        if ((hl == IPPROTO_TCP && ho == TCP_KEEPCNT) ||
-            (hl == IPPROTO_IP && (ho == IP_PKTINFO || ho == IP_RECVTTL)) ||
-            (hl == IPPROTO_IPV6 && (ho == IPV6_RECVPKTINFO || ho == IPV6_RECVHOPLIMIT)))
-            return put_dword_zlen((DWORD)v);
-        if (hl == SOL_SOCKET && (ho == SO_BROADCAST || ho == SO_OOBINLINE))
-            return put_bool(v != 0);
-        if ((hl == SOL_SOCKET && (ho == SO_KEEPALIVE || ho == SO_DONTROUTE)) ||
-            (hl == IPPROTO_TCP && ho == TCP_NODELAY) ||
-            (hl == IPPROTO_IPV6 && ho == IPV6_V6ONLY && r.s->type != SOCK_STREAM /* (a TCP socket's is a DWORD) */)) {
-            if (*len < 1) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-            *val = v ? 1 : 0; *len = 1;
-            return 0;
-        }
-        if (*len >= 4) { *(int *)val = v; *len = 4; } else if (*len >= 1) { *val = (char)v; *len = 1; } else { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        return 0;
+        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;
+        return put_val(v);
     }
     }
     /* K_SPECIAL */
     if (level == 0xFFFF) switch (opt) {
-    case 0x0004: if (host_int(SOL_SOCKET, SO_REUSEADDR, &v)) return SOCKET_ERROR; return put_bool(v != 0);
-    case ~0x0004: return put_bool(emu_get(r.s, 0xFFFF, ~0x0004) != 0);
-    case ~0x0080: { struct linger l; socklen_t n = sizeof l; if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail(); return put_bool(!l.l_onoff); }
-    case 0x1003: case 0x1004: if (host_int(SOL_SOCKET, ho, &v)) return SOCKET_ERROR; return put_dword((DWORD)v);
-    case 0x2003: return put_dword(r.s->type == SOCK_STREAM ? 0xFFFFFFFF : 65507);   /* SO_MAX_MSG_SIZE */
-    case 0x7009: case 0x700A: return put_dword(r.s->type == SOCK_STREAM ? 0 : 65467);   /* SO_MAXDG, SO_MAXPATHDG */
-    case 0x700C: return put_dword(r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED ? (DWORD)(time(nullptr) - r.s->connected_at) : 0xFFFFFFFF);   /* SO_CONNECT_TIME */
-    case 0x700B: case 0x7010: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
-    case 0x2004: case 0x2005: {   /* SO_PROTOCOL_INFOA / W */
+    case 0x0004: if (host_int(SOL_SOCKET, SO_REUSEADDR, &v)) return SOCKET_ERROR; return put_val(v != 0);
+    case ~0x0004: return put_val(emu_get(r.s, 0xFFFF, ~0x0004) != 0);
+    case ~0x0080: { struct linger l; socklen_t n = sizeof l; if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail(); return put_val(!l.l_onoff); }
+    case 0x2003: return put_val(r.s->type == SOCK_STREAM ? -1 : 65507);   /* SO_MAX_MSG_SIZE */
+    case 0x7009: case 0x700A: return put_val(r.s->type == SOCK_STREAM ? 0 : 65467);   /* SO_MAXDG, SO_MAXPATHDG */
+    case 0x700C: return put_val(r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED ? (int)(time(nullptr) - r.s->connected_at) : -1);   /* SO_CONNECT_TIME */
+    case 0x2005: {   /* SO_PROTOCOL_INFOW: does not overwrite *len on short buffer */
         WSAPROTOCOL_INFOW_ p; protocol_info(&p, r.s->family, r.s->type, r.s->proto);
-        if (opt == 0x2005) { if (*len < (int)sizeof p) { *len = sizeof p; set_wsa(WSAEFAULT); return SOCKET_ERROR; } memcpy(val, &p, sizeof p); return 0; }
-        const int alen = 116 + 256;
-        if (*len < alen) { *len = alen; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        memcpy(val, &p, 116);
-        tt_utf16_to_utf8(p.szProtocol, -1, val + 116, 256);
+        if (*len < (int)sizeof p) return ufail(WSAEFAULT);
+        memcpy(val, &p, sizeof p);
         return 0;
     }
-    case 0x1009: {   /* SO_BSP_STATE: CSADDR_INFO { local, remote, type, protocol } then the addresses */
+    case 0x1009: {   /* SO_BSP_STATE */
         struct { WS_SOCKET_ADDRESS l, r; INT type, proto; } ci = {};
         size_t hdr = sizeof ci, alen = r.s->family == AF_INET6 ? 28 : 16;
         sockaddr_storage la, ra; socklen_t ll = sizeof la, rl = sizeof ra;
         bool hl_ = !getsockname(s, (sockaddr *)&la, &ll) && !unbound_addr(&la), hr = !getpeername(s, (sockaddr *)&ra, &rl);
         size_t need = hdr + 2 * alen;
-        if ((size_t)*len < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if ((size_t)*len < need) return ufail(WSAEFAULT);
         memset(val, 0, need);
         char *a1 = val + hdr, *a2 = a1 + alen;
         if (hl_) { int n = (int)alen; addr_out(&la, ll, a1, &n); ci.l.lpSockaddr = a1; ci.l.iSockaddrLength = (INT)alen; }
@@ -1064,27 +1179,26 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     }
     if (level == IPPROTO_TCP) switch (opt) {
-    case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_dword_zlen((DWORD)v);
-    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_dword(opt == 5 ? (v ? (DWORD)(v / 1000) : 0xFFFFFFFF) : (v ? (DWORD)v : 0xFFFF));
-    case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_dword(m ? 1 : 0); }
+    case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_val(v);
+    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_val(opt == 5 ? (v ? (v / 1000) : -1) : (v ? v : 0xFFFF));
+    case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_val(m ? 1 : 0); }
+    case 19: return *len < 4 ? kfail(WSAEFAULT) : kfail(WSAEINVAL);   /* TCP_ICMP_ERROR_INFO: no ICMP error */
     }
     if (level == IPPROTO_UDP) {
-        if (opt == WS_UDP_SEND_MSG_SIZE) { if (host_int(IPPROTO_UDP, UDP_SEGMENT, &v)) return SOCKET_ERROR; return put_dword((DWORD)v); }
-        return put_dword((DWORD)emu_get(r.s, level, opt));
+        if (opt == WS_UDP_SEND_MSG_SIZE) { if (host_int(IPPROTO_UDP, UDP_SEGMENT, &v)) return SOCKET_ERROR; return put_val(v); }
+        return put_val(emu_get(r.s, level, opt));
     }
     if (level == 0) switch (opt) {
-    case 9: { in_addr a = {}; socklen_t n = sizeof a; if (getsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &a, &n)) return fail(); return put_dword(a.s_addr); }
-    case 14: if (host_int(IPPROTO_IP, IP_MTU_DISCOVER, &v)) return SOCKET_ERROR; return put_dword(r.s->type == SOCK_STREAM ? (v != IP_PMTUDISC_DONT) : (v == IP_PMTUDISC_DO || v == IP_PMTUDISC_PROBE));
-    case 71: { int ev = 0; return put_dword(emu_find(r.s, 0, 71, &ev) ? (DWORD)ev : 0u); }
-    case 12: case 13: case 15: case 16: case 17: case 18: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
+    case 9: { in_addr a = {}; socklen_t n = sizeof a; if (getsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &a, &n)) return fail(); return put_val((int)a.s_addr); }
+    case 14: if (host_int(IPPROTO_IP, IP_MTU_DISCOVER, &v)) return SOCKET_ERROR; return put_val(r.s->type == SOCK_STREAM ? (v != IP_PMTUDISC_DONT) : (v == IP_PMTUDISC_DO || v == IP_PMTUDISC_PROBE));
+    case 71: { int ev = 0; return put_val(emu_find(r.s, 0, 71, &ev) ? ev : 0); }
     }
-    if (level == 41 && opt == 71) { if (host_int(IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v)) return SOCKET_ERROR; return put_dword((DWORD)pmtud_out(v)); }
+    if (level == 41 && opt == 71) { if (host_int(IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v)) return SOCKET_ERROR; return put_val(pmtud_out(v)); }
     if ((level == 0 || level == 41) && (opt == 40 || opt == 50)) {
         uint8_t bit = level == 0 ? (opt == 40 ? 1 : 2) : (opt == 40 ? 4 : 8);
-        return opt == 40 ? put_dword_zlen((r.s->rcv_opts & bit) != 0) : put_dword((r.s->rcv_opts & bit) != 0);
+        return put_val((r.s->rcv_opts & bit) != 0);
     }
-    set_wsa(WSAENOPROTOOPT);
-    return SOCKET_ERROR;
+    return ofail(WSAENOPROTOOPT);
 }
 
 /* a successful call clears the error, as on Windows (Wine's test_so_debug and others check it) */
@@ -1100,21 +1214,21 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
     case FIONBIO_W:
         if (!*arg && selected(r.s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* WSAEventSelect/WSAAsyncSelect sockets stay non-blocking */
         r.s->nonblock = *arg != 0;
+        set_wsa(0);
         return 0;
-    case FIONREAD_W: { int n = 0; if (ioctl(r.fd, FIONREAD, &n)) return fail(); *arg = (ULONG)n; return 0; }
+    case FIONREAD_W: { int n = 0; if (ioctl(r.fd, FIONREAD, &n)) return fail(); *arg = (ULONG)n; set_wsa(0); return 0; }
     case SIOCATMARK_W: {   /* TRUE: no OOB data waiting (bug: it returned Linux's "at the mark", FALSE without any OOB data) */
-        if (r.s->type != SOCK_STREAM) { *arg = 1; return 0; }
+        if (r.s->type != SOCK_STREAM) { *arg = 1; set_wsa(0); return 0; }
         __atomic_store_n(&r.s->oob_used, true, __ATOMIC_RELAXED);
         int inl = 0; socklen_t n = sizeof inl; getsockopt(r.fd, SOL_SOCKET, SO_OOBINLINE, &inl, &n);
-        /* inline: FALSE while urgent data is anywhere ahead in the stream (bug: Linux's "at the mark" said
-           TRUE before the mark); the kernel reports pending urgent data as POLLPRI until it is read past */
-        if (inl) { pollfd p = { r.fd, POLLPRI, 0 }; if (poll(&p, 1, 0) < 0) return fail(); *arg = !(p.revents & POLLPRI); return 0; }
+        if (inl) { pollfd p = { r.fd, POLLPRI, 0 }; if (poll(&p, 1, 0) < 0) return fail(); *arg = !(p.revents & POLLPRI); set_wsa(0); return 0; }
         char c; ssize_t k = recv(r.fd, &c, 1, MSG_OOB | MSG_PEEK | MSG_DONTWAIT);
         *arg = k == 1 ? 0 : 1;
+        set_wsa(0);
         return 0;
     }
     }
-    set_wsa(WSAEINVAL);
+    set_wsa(WSAEOPNOTSUPP);
     return SOCKET_ERROR;
 }
 

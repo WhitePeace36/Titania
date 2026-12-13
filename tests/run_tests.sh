@@ -2144,6 +2144,7 @@ run "wave_932 (Wave 932: NtQueryInformationToken Win11 26100 parity + rtworkq pe
 run "wave_931 (Wave 931: Anti-cheat syscall sweep Win11 26100 parity: NtSystemDebugControl, NtSetSystemInformation, UEFI/SystemEnv)" "WAVE_931 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_931.exe
 run "wave_929 (Wave 929: Absolute 0/0 Global Matrix OK->EXC + Pass 30 Non-NT Parity)" "WAVE_929 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_929.exe
 run "wave_930 (Wave 930: Exhaustive Win11 26100 anti-cheat syscall sweep parity in ntdll)" "WAVE_930 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_930.exe
+run "wave_933 (Wave 933: ws2_32 getsockopt/setsockopt/WSAIoctl/ioctlsocket Win11 26100 parity)" "WAVE_933 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_933.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -432,7 +432,8 @@ static void udp_connreset_byte(void)
         SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
         struct sockaddr_in a = loopback(unused_udp_port());
         BYTE flag = (BYTE)on, out = 0x55; DWORD n = 77;
-        CHECK(WSAIoctl(u, SIO_UDP_CONNRESET, &flag, 1, &out, 1, &n, NULL, NULL) == 0 && n == 0 && out == 0x55);
+        /* Win11 26100: SIO_UDP_CONNRESET routes via WSHSetSocketInformation and leaves *lpcbBytesReturned unchanged. */
+        CHECK(WSAIoctl(u, SIO_UDP_CONNRESET, &flag, 1, &out, 1, &n, NULL, NULL) == 0 && n == 77 && out == 0x55);
         CHECK(!connect(u, (struct sockaddr *)&a, sizeof a));
         CHECK(!ioctlsocket(u, FIONBIO, &one));
         for (int i = 0; i < 4; i++) { CHECK(send(u, buf, 4, 0) == 4); Sleep(5); }
