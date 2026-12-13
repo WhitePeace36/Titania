@@ -240,13 +240,18 @@ static WINAPI BOOL tt_SetKeyboardState(const BYTE *s)
     return TRUE;
 }
 /* the layout functions work on the xkb keymap (kbdlayout.cpp) */
-static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return tt_kbd_map_vk(l ? l : tt_user_thread_hkl(), c, t); }
-static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_kbd_map_vk(tt_user_thread_hkl(), c, t); }
+static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l)
+{
+    UINT r = tt_kbd_map_vk(l ? l : tt_user_thread_hkl(), c, t);
+    if (!r && t == 2) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* MAPVK_VK_TO_CHAR without a character, as Windows */
+    return r;
+}
+static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_MapVirtualKeyExW(c, t, NULL); }
 static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l);
 static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_MapVirtualKeyExA(c, t, tt_user_thread_hkl()); }
 static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
 {
-    UINT r = tt_kbd_map_vk(l ? l : tt_user_thread_hkl(), c, t);
+    UINT r = tt_MapVirtualKeyExW(c, t, l);
     if (t == 2 && (r & 0xFFFF) >= 0x80) {   /* MAPVK_VK_TO_CHAR: the character in the ANSI code page */
         WCHAR w = (WCHAR)r; char a[8]; BOOL lossy = FALSE;
         typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);

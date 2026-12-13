@@ -1862,7 +1862,7 @@ static tt::Ref hid_handle(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return o; }
-    if (!o->u.file.hid) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return tt::Ref(); }
+    if (!o->u.file.hid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return tt::Ref(); }   /* a HID IOCTL on a plain file, as Windows */
     return o;
 }
 static BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len)

@@ -156,7 +156,7 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
     auto szof = k32<DWORD (WINAPI *)(HMODULE, HANDLE)>("SizeofResource");
     auto lasterr = k32<DWORD (WINAPI *)(void)>("GetLastError");
     HANDLE r = find(res_mod, (LPCWSTR)(uintptr_t)11 /* RT_MESSAGETABLE */, (LPCWSTR)(uintptr_t)1, (WORD)lang);
-    if (!r) { DWORD e = lasterr(); return e == E_RES_LANG ? E_RES_LANG : E_RES_TYPE; }
+    if (!r) { DWORD e = lasterr(); return e == E_RES_LANG || e == 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND: no resources */ ? e : E_RES_TYPE; }
     const uint8_t *d = (const uint8_t *)load(res_mod, r);
     DWORD res_size = szof ? szof(res_mod, r) : 0;
     if (!d || !res_size) return E_RES_TYPE;

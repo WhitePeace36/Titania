@@ -143,8 +143,8 @@ WCHAR *cwd_dir(void)
     return c;
 }
 
-/* the full path of name (malloc'd), 0 when it has none */
-WCHAR *full_name(const WCHAR *name, ULONG type)
+/* the full path of name (malloc'd), 0 when it has none; *raw: its length before "." and ".." are collapsed */
+WCHAR *full_name(const WCHAR *name, ULONG type, size_t *raw)
 {
     const WCHAR *q = name;
     while (*q == ' ') q++;
@@ -194,6 +194,7 @@ WCHAR *full_name(const WCHAR *name, ULONG type)
         memcpy(out, pre, prelen * sizeof(WCHAR));
         memcpy(out + prelen, name + skip, (rest + 1) * sizeof(WCHAR));
         if (mark > prelen + rest) mark = prelen + rest;
+        *raw = prelen + rest;
         collapse(out, mark);
     }
     free(cwd); free(env);
@@ -263,8 +264,9 @@ int tt_path_device(const char *p, char dev[8])
  * the server and share of "\\server\share", review 100 F10). Computed once per call: GetFullPathNameW, the DOS ->
  * NT conversion and the internal users take the string as it is (review 100 F10: sized, then filled, both with
  * their own current directory and conversions). */
-WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off)
+WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw)
 {
+    size_t raw_len = 0;
     *file_off = (size_t)-1;
     if (!name || !*name) return NULL;
     ULONG type = path_type(name);
@@ -274,10 +276,12 @@ WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off)
         if (!b) return NULL;
         b[0] = b[1] = '\\'; b[2] = '.'; b[3] = '\\';
         memcpy(b + 4, name + off / 2, len); b[4 + len / 2] = 0;
+        if (raw) *raw = 4 + len / 2;
         return b;
     }
-    WCHAR *full = full_name(name, type);
+    WCHAR *full = full_name(name, type, &raw_len);
     if (!full) return NULL;
+    if (raw) *raw = raw_len;
     size_t last = (size_t)-1;
     for (size_t i = 0; full[i]; i++) if (full[i] == '\\') last = i;
     size_t root = path_type(full) == PT_UNC ? unc_prefix(full) : 2;   /* "\\server\share\" is a root, like "C:\" */
@@ -292,11 +296,12 @@ DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_p
     if (!name || !*name) return 0;   /* buffer and file part untouched (Windows 8 on) */
     if (file_part) *file_part = NULL;
     if (type_out) *type_out = path_type(name);
-    size_t fo;
-    WCHAR *full = tt_rtl_full_alloc(name, &fo);
+    size_t fo, raw;
+    WCHAR *full = tt_rtl_full_alloc(name, &fo, &raw);
     if (!full) return 0;
     size_t n = wlen(full);
-    if (n * sizeof(WCHAR) + sizeof(WCHAR) > size) { free(full); return (DWORD)(n * sizeof(WCHAR) + sizeof(WCHAR)); }
+    /* too small: Windows sizes the path before "." and ".." are collapsed */
+    if (n * sizeof(WCHAR) + sizeof(WCHAR) > size) { free(full); return (DWORD)((raw > n ? raw : n) * sizeof(WCHAR) + sizeof(WCHAR)); }
     memcpy(buf, full, (n + 1) * sizeof(WCHAR));   /* (buf may be name: everything was read) */
     free(full);
     if (file_part && fo != (size_t)-1) *file_part = buf + fo;
@@ -343,7 +348,7 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
         }
     }
     size_t fo;
-    WCHAR *full = tt_rtl_full_alloc(dos, &fo);
+    WCHAR *full = tt_rtl_full_alloc(dos, &fo, nullptr);
     if (!full) return ST_OBJECT_NAME_INVALID;
     WCHAR *fp = fo != (size_t)-1 ? full + fo : NULL;
     size_t fl = wlen(full);

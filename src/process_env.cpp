@@ -1650,7 +1650,7 @@ static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD s
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     WCHAR *w = tt_u2w(v, -1); free(v);
     DWORD n = (DWORD)tt_wcslen(w);
-    if (n + 1 > size) { free(w); return n + 1; }
+    if (n + 1 > size) { free(w); if (buf && size) buf[0] = 0; return n + 1; }   /* too small: an empty string (Vista on) */
     if (!buf) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, w, (n + 1) * 2); free(w);
     return n;

@@ -425,7 +425,7 @@ static void test_hidd(void)
     CHECK(!HidD_GetAttributes(INVALID_HANDLE_VALUE, &a) && GetLastError() == ERROR_INVALID_HANDLE);
     HANDLE file = CreateFileW(L"hid_test.tmp", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
     SetLastError(0xdeadbeef);
-    CHECK(!HidD_GetAttributes(file, &a) && GetLastError() == ERROR_INVALID_FUNCTION);
+    CHECK(!HidD_GetAttributes(file, &a) && GetLastError() == ERROR_INVALID_PARAMETER);
 
     /* strings */
     WCHAR s[128];
@@ -435,7 +435,7 @@ static void test_hidd(void)
     memset(s, 0xff, sizeof s);
     CHECK(HidD_GetProductString(h, s, 8) && !wcsncmp(s, L"Test", 4) && s[4] == 0xffff);   /* truncated to the buffer */
     SetLastError(0xdeadbeef);
-    CHECK(!HidD_GetProductString(file, s, sizeof s) && GetLastError() == ERROR_INVALID_FUNCTION);
+    CHECK(!HidD_GetProductString(file, s, sizeof s) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!HidD_GetIndexedString(h, 1, s, sizeof s) && GetLastError() == ERROR_NOT_SUPPORTED);   /* hidraw has no string descriptors */
     SetLastError(0xdeadbeef);
@@ -456,7 +456,7 @@ static void test_hidd(void)
     SetLastError(0xdeadbeef);
     CHECK(!HidD_FreePreparsedData(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
-    CHECK(!HidD_GetPreparsedData(file, &pp) && GetLastError() == ERROR_INVALID_FUNCTION);
+    CHECK(!HidD_GetPreparsedData(file, &pp) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(HidD_FreePreparsedData(pp));
     char junk[64] = "not preparsed data";
     CHECK(!HidD_FreePreparsedData((PHIDP_PREPARSED_DATA)junk));
@@ -499,7 +499,7 @@ static void test_hidd(void)
     SetLastError(0xdeadbeef);
     CHECK(!HidD_SetNumInputBuffers(h, 513) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
-    CHECK(!HidD_GetNumInputBuffers(file, &nb) && GetLastError() == ERROR_INVALID_FUNCTION);
+    CHECK(!HidD_GetNumInputBuffers(file, &nb) && GetLastError() == ERROR_INVALID_PARAMETER);
 
     /* HidD_GetConfiguration / HidD_SetConfiguration: { cookie, HID_DRIVER_CONFIG }, the input queue length */
     HMODULE hid = GetModuleHandleA("hid.dll");
@@ -532,7 +532,7 @@ static void test_hidd(void)
     CHECK(pSetConfiguration(h, &cfg, sizeof cfg) && HidD_GetNumInputBuffers(h, &nb) && nb == 32);
     CHECK(HidD_SetNumInputBuffers(h, 16));
     SetLastError(0xdeadbeef);
-    CHECK(!pGetConfiguration(file, &cfg, sizeof cfg) && GetLastError() == ERROR_INVALID_FUNCTION);
+    CHECK(!pGetConfiguration(file, &cfg, sizeof cfg) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!pGetConfiguration(INVALID_HANDLE_VALUE, &cfg, sizeof cfg) && GetLastError() == ERROR_INVALID_HANDLE);
     HID_DRIVER_CONFIG dc;
@@ -544,7 +544,7 @@ static void test_hidd(void)
     SetLastError(0xdeadbeef);
     CHECK(!pGetMsGenreDescriptor(h, s, sizeof s) && GetLastError() == ERROR_NOT_SUPPORTED);
     SetLastError(0xdeadbeef);
-    CHECK(!pGetMsGenreDescriptor(file, s, sizeof s) && GetLastError() == ERROR_INVALID_FUNCTION);
+    CHECK(!pGetMsGenreDescriptor(file, s, sizeof s) && GetLastError() == ERROR_INVALID_PARAMETER);
 
     /* HidD_Hello: "Hello\n" with its NUL, truncated and terminated in a short buffer */
     char hb[16];

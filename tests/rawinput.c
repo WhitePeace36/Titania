@@ -94,15 +94,19 @@ static void test_register(void)
     SetLastError(0xdeadbeef);
     CHECK(GetRegisteredRawInputDevices(NULL, &n, 0) == (UINT)-1 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
-    CHECK(GetRegisteredRawInputDevices(out, NULL, sizeof out[0]) == (UINT)-1 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetRegisteredRawInputDevices(out, NULL, sizeof out[0]) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
     n = 0;
     CHECK(GetRegisteredRawInputDevices(NULL, &n, sizeof out[0]) == 0 && n == 2);
     n = 0; SetLastError(0xdeadbeef);
+#ifdef _WIN64
     CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == (UINT)-1 && GetLastError() == ERROR_INVALID_PARAMETER && n == 0);
+#else
+    CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == 0 && n == 2);   /* WoW64 passes no buffer for a count of 0 */
+#endif
     n = 1; SetLastError(0xdeadbeef);
     CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == (UINT)-1 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == 2);
     memset(out, 0xcc, sizeof out); n = 4;
-    CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == 2 && n == 2);
+    CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == 2 && n == 4);   /* a buffer that fits leaves the count alone */
     CHECK(out[0].usUsagePage == 1 && out[0].usUsage == 4 && out[1].usUsagePage == 1 && out[1].usUsage == 5 && !out[0].hwndTarget && !out[0].dwFlags);
     CHECK(out[2].usUsagePage == 0xcccc);                         /* untouched past the count */
 
@@ -168,7 +172,7 @@ static void test_register(void)
     CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == 1 && out[0].usUsage == 2);
     unreg(2);
     n = 4;
-    CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == 0 && n == 0);
+    CHECK(GetRegisteredRawInputDevices(out, &n, sizeof out[0]) == 0 && n == 4);
 }
 
 static void test_DefRawInputProc(void)

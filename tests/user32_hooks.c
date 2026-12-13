@@ -110,7 +110,7 @@ static void test_args(void)
     FAILS_WITH(SetWindowsHookExW(WH_KEYBOARD_LL, kl_proc, mod, me), ERROR_GLOBAL_ONLY_HOOK);
     FAILS_WITH(SetWindowsHookExW(WH_MOUSE_LL, ml_proc, mod, me), ERROR_GLOBAL_ONLY_HOOK);
     FAILS_WITH(SetWindowsHookExW(WH_SYSMSGFILTER, gm_proc, mod, me), ERROR_GLOBAL_ONLY_HOOK);
-    FAILS_WITH(SetWindowsHookExW(WH_JOURNALRECORD, gm_proc, mod, me), ERROR_GLOBAL_ONLY_HOOK);
+    FAILS_WITH(SetWindowsHookExW(WH_JOURNALRECORD, gm_proc, mod, me), ERROR_ACCESS_DENIED);   /* Win11: journal hooks are refused first */
     FAILS_WITH(SetWindowsHookExW(WH_JOURNALPLAYBACK, gm_proc, mod, 0), ERROR_ACCESS_DENIED);
     FAILS_WITH(SetWindowsHookExW(WH_GETMESSAGE, gm_proc, NULL, 0x7FFFFFF1), ERROR_INVALID_PARAMETER);
     FAILS_WITH(UnhookWindowsHookEx(NULL), ERROR_INVALID_HOOK_HANDLE);

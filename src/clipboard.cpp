@@ -1459,8 +1459,8 @@ static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name)
 }
 static WINAPI int tt_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int n)
 {
-    if (fmt < 0xC000 || fmt > 0xFFFF || !buf || n <= 0) { tt_set_last_error(87); return 0; }
-    return tt_user_atom_name(fmt, buf, n);
+    if (fmt < 0xC000 || fmt > 0xFFFF) { tt_set_last_error(87); return 0; }
+    return tt_user_atom_name(fmt, buf, n);   /* no buffer: 0, an unknown format still ERROR_INVALID_HANDLE */
 }
 static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
 {

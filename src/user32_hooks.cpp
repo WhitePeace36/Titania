@@ -294,36 +294,39 @@ __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t m
 /* ------------------------------------------------------------------ installing */
 
 /* the thread of this process with that id, pinned (hooks keep the pointer); NULL: none */
-static tt_thread *thread_by_id(DWORD tid)
+static tt_thread *thread_by_id(DWORD tid, bool pin = true)
 {
     pthread_mutex_lock(&tt_threads_lock);
     tt_thread *t = tt_threads;
     while (t && ((DWORD)t->tid != tid || t->finished)) t = t->next;
-    if (t) tt_thread_ref(t);
+    if (t && pin) tt_thread_ref(t);
     pthread_mutex_unlock(&tt_threads_lock);
-    if (t) { tt_thread_pin(t); tt_thread_unref(t); }
+    if (t && pin) { tt_thread_pin(t); tt_thread_unref(t); }
     return t;
 }
 static HANDLE hook_fail(DWORD err) { tt_set_last_error(err); return NULL; }
 static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
 {
+    /* Windows' order: the module, the hook type, journal hooks, the procedure, the thread, then the type's scope */
+    auto gmhe = TT_BUILTIN_FN("kernel32", GetModuleHandleExW, BOOL, DWORD, LPCWSTR, HMODULE *);
+    HMODULE ref = NULL;
+    if (mod && !gmhe(4 /* FROM_ADDRESS */ | 2 /* UNCHANGED_REFCOUNT */, (LPCWSTR)mod, &ref)) return hook_fail(ERROR_MOD_NOT_FOUND);
     if (id < WH_MSGFILTER_ || id > WH_MOUSE_LL_) return hook_fail(1426 /* ERROR_INVALID_HOOK_FILTER */);
+    if (id == 0 /* WH_JOURNALRECORD */ || id == 1 /* WH_JOURNALPLAYBACK */) return hook_fail(ERROR_ACCESS_DENIED);   /* only for UI Access programs */
     if (!fn) return hook_fail(1427 /* ERROR_INVALID_FILTER_PROC */);
-    bool journal = id == 0 /* WH_JOURNALRECORD */ || id == 1 /* WH_JOURNALPLAYBACK */;
-    if (tid && (journal || is_ll(id) || id == WH_SYSMSGFILTER_)) return hook_fail(1429 /* ERROR_GLOBAL_ONLY_HOOK */);
-    if (journal) return hook_fail(ERROR_ACCESS_DENIED);   /* Windows: only for UI Access programs */
+    bool global_only = is_ll(id) || id == WH_SYSMSGFILTER_;
+    tt_thread *target = NULL;
+    if (tid && !(target = thread_by_id(tid, !global_only))) return hook_fail(tt_thread_foreign(tid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
+    if (tid && global_only) return hook_fail(1429 /* ERROR_GLOBAL_ONLY_HOOK */);
     if (!tid && !mod && !is_ll(id)) return hook_fail(1428 /* ERROR_HOOK_NEEDS_HMOD */);
     /* Windows loads a global hook's DLL into the processes that call it, so it stays while the hook does. For a thread of
      * this process the module is documented to be NULL and the procedure the program's own: no reference, a DLL may unhook in
      * its DLL_PROCESS_DETACH. A low-level hook's DLL is not loaded anywhere either. */
-    HMODULE ref = NULL;
     bool global = !tid && !is_ll(id);
-    if (mod && !TT_BUILTIN_FN("kernel32", GetModuleHandleExW, BOOL, DWORD, LPCWSTR, HMODULE *)(4 /* FROM_ADDRESS */ | (global ? 0 : 2 /* UNCHANGED_REFCOUNT */), (LPCWSTR)mod, &ref))
-        return hook_fail(ERROR_MOD_NOT_FOUND);
+    if (global && !gmhe(4 /* FROM_ADDRESS */, (LPCWSTR)mod, &ref)) return hook_fail(ERROR_MOD_NOT_FOUND);
     if (id == 9 /* WH_DEBUG */ || id == 10 /* WH_SHELL */ || id == 11 /* WH_FOREGROUNDIDLE */) TT_FIXME("SetWindowsHookEx(%d): WH_DEBUG, WH_SHELL and WH_FOREGROUNDIDLE hooks are never called\n", id);
     hooks_reap();
-    tt_thread *me = tt_ensure_thread(), *target = NULL;
-    if (tid && !(target = thread_by_id(tid))) return hook_fail(tt_thread_foreign(tid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
+    tt_thread *me = tt_ensure_thread();
     tt_hook *h = (tt_hook *)calloc(1, sizeof *h);
     if (!h) {
         if (global) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(ref);

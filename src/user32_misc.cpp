@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "nls.h"
 #include "proclist.h"
+#include "security_internal.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -219,7 +220,11 @@ static WINAPI HANDLE tt_CreateWindowStationA(const char *name, DWORD flags, DWOR
     free(w);
     return h;
 }
-static WINAPI HANDLE tt_OpenWindowStationW(const WCHAR *name, BOOL inherit, DWORD access) { return user_obj_open(name, false, false, inherit, access); }
+static WINAPI HANDLE tt_OpenWindowStationW(const WCHAR *name, BOOL inherit, DWORD access)
+{
+    if (!name) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return NULL; }   /* no default station, as Windows */
+    return user_obj_open(name, false, false, inherit, access);
+}
 static WINAPI HANDLE tt_OpenWindowStationA(const char *name, BOOL inherit, DWORD access)
 {
     WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
@@ -252,7 +257,8 @@ static WINAPI HANDLE tt_CreateDesktopExA(const char *name, const char *dev, void
 }
 static WINAPI HANDLE tt_OpenDesktopW(const WCHAR *name, DWORD flags, BOOL inherit, DWORD access)
 {
-    if (flags & ~1u /* DF_ALLOWOTHERACCOUNTHOOK */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
+    (void)flags;   /* Windows 11 ignores unknown flags here */
+    if (!name || !*name) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     return user_obj_open(name, true, false, inherit, access);
 }
 static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access)
@@ -376,10 +382,12 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
     {
         tt::ScopedLock l(user_objects_lock);
         user_object *o = user_obj_locked(h);
-        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!o) return FALSE;   /* Windows 11: last error and *needed untouched */
         copy = *o;
         cur_input = input_desktop;
     }
+    if (!TT_64 && (index < 1 || index > 6)) return FALSE;   /* WoW64 thunk rejects unknown indices before touching last error or *needed */
+    if (needed) *needed = 0;
     BYTE tmp[256]; DWORD n = 0;
     switch (index) {
     case 1: { DWORD f[3] = { (DWORD)copy.inherit, FALSE, copy.desktop ? 0u : 1u /* WSF_VISIBLE */ }; memcpy(tmp, f, 12); n = 12; break; }
@@ -388,9 +396,16 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
         WCHAR *w = tt_u2w(s, -1); n = (DWORD)(tt_wcslen(w) + 1) * 2; memcpy(tmp, w, n < sizeof tmp ? n : sizeof tmp); free(w);
         break;
     }
-    case 4: n = 0; break;   /* no logon SID is attached */
-    case 5: *(DWORD *)tmp = 3072; n = 4; break;
-    case 6: *(DWORD *)tmp = copy.desktop && h == cur_input; n = 4; break;
+    case 4: {   /* the logon SID of the session */
+        group_def g[MAX_GROUPS];
+        for (int i = 0, k = token_groups(g); i < k; i++)
+            if ((g[i].attrs & 0xC0000000) == 0xC0000000 /* SE_GROUP_LOGON_ID */) { n = sid_len(&g[i].sid); memcpy(tmp, &g[i].sid, n); }
+        break;
+    }
+    case 5: case 6:   /* UOI_HEAPSIZE, UOI_IO: desktops only */
+        if (!copy.desktop) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+        *(DWORD *)tmp = index == 5 ? 3072 : h == cur_input; n = 4;
+        break;
     default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     if (needed) *needed = n;

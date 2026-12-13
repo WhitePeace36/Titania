@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
+#include "module_lookup.h"
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -294,7 +295,7 @@ static void ctx_release_handle(HANDLE h)
 }
 
 /* ---- manifest text: an RT_MANIFEST resource of a module, or a manifest file */
-static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len)
+static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len, DWORD *why = nullptr)
 {
     typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
     typedef void *(WINAPI *load_t)(HMODULE, HANDLE);
@@ -304,9 +305,11 @@ static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len)
     size_t_ size = (size_t_)tt_builtin_lookup("kernel32", "SizeofResource");
     if (!find || !load || !size) return nullptr;
     DWORD err = tt_get_last_error();   /* a module without a manifest is no error of the caller's */
+    tt_set_last_error(0);
     HANDLE r = find(mod, name, (LPCWSTR)(uintptr_t)24 /* RT_MANIFEST */);
     const void *data = r ? load(mod, r) : nullptr;
     DWORD n = data ? size(mod, r) : 0;
+    if (why) *why = tt_get_last_error();
     tt_set_last_error(err);
     if (!n || n > 16u * 1024u * 1024u) return nullptr;
     char *m = (char *)malloc((size_t)n + 1);
@@ -1663,8 +1666,14 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     c->source = (WCHAR *)malloc((n + 1) * 2);
     if (!c->source) { free(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     memcpy(c->source, source, (n + 1) * 2);
-    if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len);
+    DWORD why = 0;
+    if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len, &why);
     else c->manifest = file_manifest(source, resname, &c->manifest_len);
+    if (from_module && !c->manifest) {   /* no such manifest resource: FindResource's error, as Windows */
+        free(c->source); free(c);
+        tt_set_last_error(why ? why : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        return INVALID_HANDLE_VALUE;
+    }
     if (c->manifest) {   /* malformed: no context */
         xmlDocPtr d = parse_manifest(c->manifest, &c->manifest_len);
         if (!d) {
@@ -1685,15 +1694,17 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
 }
 static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
 {
-    if (!a || a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXW_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!a || a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXW_) || (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXW_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
+    if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     LPCWSTR res = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize > offsetof(ACTCTXW_, lpResourceName) ? a->lpResourceName : nullptr;
     return create(a->lpSource, mod, mod ? a->hModule : nullptr, res);
 }
 static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
-    if (!a || a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXA_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!a || a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXA_) || (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXA_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
+    if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     WCHAR *src = a->lpSource ? tt_acp2w(a->lpSource, -1) : nullptr;
     LPCSTR resa = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize > offsetof(ACTCTXA_, lpResourceName) ? a->lpResourceName : nullptr;
     WCHAR *res = resa && ((uintptr_t)resa >> 16) ? tt_acp2w(resa, -1) : (WCHAR *)resa;
@@ -1875,13 +1886,27 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
 {
     if (written && !tt_mem_writable(written, sizeof(*written))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (written) *written = 0;
-    DWORD src_flags = flags & (QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX | QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS);
-    if ((src_flags & (src_flags - 1)) != 0 || ((flags & QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX) && h)) {
+    /* 0x1 is ntdll's USE_ACTIVE flag (RtlQueryInformationActivationContext comes here too): Windows takes it as such */
+    const DWORD use_active = flags & (QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX | 1u);
+    DWORD src_flags = (use_active ? QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX : 0u) |
+                      (flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS));
+    if ((src_flags & (src_flags - 1)) != 0 || (use_active && h) || cls == 0 || cls > 6 || ((cls == 3 || cls == 4) && !sub) ||
+        ((flags & QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE) && !h)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (flags & QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE) {
+        auto loc = tt::locate_module_by_addr(h);
+        if (!loc.found || loc.base != h) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
+    }
+    /* the fixed-size classes check the buffer before the handle, as Windows */
+    if ((cls == 1 || cls == 5) && (!buf || size < (cls == 1 ? 2 * sizeof(void *) : 3 * sizeof(DWORD)))) {
+        if (written) *written = cls == 1 ? 2 * sizeof(void *) : 3 * sizeof(DWORD);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     actctx *c = nullptr;   /* a reference of ours, handed to the caller by class 1 */
-    if (flags & QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX) {
+    if (use_active) {
         c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
         if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe */
     } else if (!(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS))) {
@@ -1910,12 +1935,13 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         pthread_mutex_unlock(&sxs_lock);
         std::vector<WCHAR> w_rm = to_u16(rm), w_ad = to_u16(ad);
         SIZE_T need = sizeof(ACTCTX_DETAILED_INFO_) + w_rm.size() * sizeof(WCHAR) + w_ad.size() * sizeof(WCHAR);
-        if (written) *written = need;
+        bool any = c || asm_count || !w_rm.empty() || !w_ad.empty();
+        if (written && (any || (buf && size >= need))) *written = need;   /* no context: 0 while the buffer is too small */
         if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         memset(buf, 0, need);
         ACTCTX_DETAILED_INFO_ info = {};
-        if (c || asm_count || !w_rm.empty() || !w_ad.empty()) {
+        if (any) {
             info.ulFormatVersion = 1;
             info.ulAssemblyCount = asm_count;
             BYTE *tail = (BYTE *)buf + sizeof(ACTCTX_DETAILED_INFO_);
@@ -1943,7 +1969,6 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         return TRUE;
     }
     if (cls == 3) {
-        if (!sub) { ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt_mem_readable(sub, sizeof(DWORD))) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         DWORD idx = 0;
         memcpy(&idx, sub, sizeof idx);
@@ -1996,7 +2021,6 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
     if (cls == 4) {   /* FileInformationInAssemblyOfAssemblyInActivationContext */
         struct QUERY_INDEX_ { ULONG asm_idx, file_idx; };
         struct FILE_DETAILED_INFO_ { DWORD ulFlags, ulFilenameLength, ulPathLength; LPCWSTR lpFileName, lpFilePath; };
-        if (!sub) { ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt_mem_readable(sub, sizeof(QUERY_INDEX_))) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         QUERY_INDEX_ q = {};
         memcpy(&q, sub, sizeof q);
@@ -2043,6 +2067,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
                    !(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS))) {
             xml = default_manifest(&len);
         }
+        if (!xml) { ctx_release(c); return TRUE; }   /* no manifest: nothing, 0 bytes, as Windows */
         std::vector<COMPAT_ELEM_> elems = manifest_compat_elems(xml, len);
         SIZE_T need = sizeof(COMPAT_INFO_HDR_) + elems.size() * sizeof(COMPAT_ELEM_);
         if (written) *written = need;
@@ -2057,14 +2082,8 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         ctx_release(c);
         return TRUE;
     }
-    SIZE_T need = 0;
-    switch (cls) {
-    case 1: need = 2 * sizeof(void *); break;
-    case 5: need = 3 * sizeof(DWORD); break;
-    default: ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
-    }
+    SIZE_T need = cls == 1 ? 2 * sizeof(void *) : 3 * sizeof(DWORD);
     if (written) *written = need;
-    if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memset(buf, 0, need);
     switch (cls) {

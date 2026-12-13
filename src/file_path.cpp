@@ -776,11 +776,11 @@ static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)
  * (Bug: an own normalisation: trailing dots and spaces were kept ("foo." stayed "foo."), device names
  * ("C:\\dir\\nul", "COM1") became paths, "\\\\.\\" paths were not normalised, ".." went above a UNC share,
  * "C:foo" ignored the "=C:" variable, results were cut at 1040 bytes.) */
-WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off);   /* rtl_path.cpp */
+WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
 static WCHAR *full_path_w(const WCHAR *in, WCHAR **file_part)
 {
     size_t fo;
-    WCHAR *f = tt_rtl_full_alloc(in, &fo);
+    WCHAR *f = tt_rtl_full_alloc(in, &fo, nullptr);
     if (file_part) *file_part = f && fo != (size_t)-1 ? f + fo : NULL;
     return f;
 }
@@ -797,7 +797,7 @@ static void full_path(const char *in, char *out, size_t n)
  * by character */
 static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *file)
 {
-    if (!in) return 0;
+    if (!in) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     size_t in_len = 0;
     if (!tt_safe_cstrnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
@@ -820,12 +820,13 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
 /* RtlGetFullPathName_U in characters */
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
 {
-    if (!in) return 0;
+    if (!in) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     size_t in_len = 0;
     if (!tt_safe_cwcsnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     ULONG bytes = n > 0x7FFFFFFE ? 0xFFFFFFFC : n * 2;
     DWORD r = tt_rtl_full_path(in, bytes, buf, file, NULL) / 2;
+    if (r >= n && n && buf && buf != in) buf[0] = 0;   /* too small: an empty string, as Windows writes the buffer */
     if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
     return r;
 }

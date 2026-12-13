@@ -94,8 +94,10 @@ bool bad_flags(ULONG f)
 }
 
 /* Remove "." and ".." segments (never above the root), strip trailing dots, normalise the root
- * ("\\?\X:" and "\\?\UNC\" prefixes are dropped unless an extended path is requested). */
-HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res)
+ * ("\\?\X:" and "\\?\UNC\" prefixes are dropped unless an extended path is requested).
+ * *peak: the longest the output gets on the way (Windows builds it in the caller's buffer: a segment
+ * and its backslash are there before a ".." removes them). */
+HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res, size_t *peak = nullptr)
 {
     if (!in || bad_flags(flags)) return E_INVALIDARG;
     size_t n = wlen(in);
@@ -170,6 +172,7 @@ HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res)
         std::vector<WStr> segs;
         bool trailing = total > pos && p[total - 1] == '\\';
         bool popped_to_empty = false;
+        size_t run = root;   /* the length of the output so far */
         for (const WCHAR *s = p + pos; *s; ) {
             const WCHAR *e = seg_end(s);
             WStr seg(s, e);
@@ -177,6 +180,7 @@ HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res)
                 /* drop */
             } else if (seg.size() == 2 && seg[0] == '.' && seg[1] == '.') {
                 if (!segs.empty()) {
+                    run -= segs.back().size() + (segs.size() > 1);
                     segs.pop_back();
                     if (segs.empty() && root == 0) popped_to_empty = true;
                     else if (segs.empty() && is_unc_root && !*e) { res = { '\\' }; root = 1; }
@@ -184,6 +188,8 @@ HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res)
                     res = { '\\' }; root = 1;
                 }
             } else {
+                run += seg.size() + !segs.empty();
+                if (peak && run + (*e ? 1 : 0) > *peak) *peak = run + (*e ? 1 : 0);
                 segs.push_back(seg);
             }
             if (!*e) break;
@@ -256,8 +262,10 @@ static WINAPI HRESULT tt_PathCchCanonicalizeEx(WCHAR *out, size_t cch, const WCH
 {
     if (!out || !cch || cch > MAX_CCH) return E_INVALIDARG;
     WStr r;
-    HRESULT hr = canonicalize(in, flags, r);
+    size_t peak = 0;
+    HRESULT hr = canonicalize(in, flags, r, &peak);
     if (failed(hr)) { out[0] = 0; return hr; }
+    if (peak + 1 > cch) { out[0] = 0; return E_INSUFFICIENT; }
     return copy_out(r, out, cch);
 }
 static WINAPI HRESULT tt_PathCchCanonicalize(WCHAR *out, size_t cch, const WCHAR *in) { return tt_PathCchCanonicalizeEx(out, cch, in, 0); }

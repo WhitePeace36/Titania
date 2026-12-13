@@ -138,19 +138,25 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
 }
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
 {
-    if (sz != sizeof(RAWINPUTDEVICE) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(n, sizeof *n, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    if (!n || !tt_probe_write_range(n, sizeof *n, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     UINT cap = *n;
+    if (d && !cap && !TT_64) d = NULL;   /* the WoW64 thunk passes no buffer for a count of 0 */
     if (d && !cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
     pthread_mutex_lock(&raw_lock);
     const std::vector<RAWINPUTDEVICE> regs = raw_regs;   /* (a fault in the program's buffers must not happen under the lock) */
     pthread_mutex_unlock(&raw_lock);
     UINT count = (UINT)regs.size();
-    *n = count;
-    if (d && cap >= count && count) {
-        if (!tt_probe_write_range(d, (size_t)count * sizeof *d, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
-        memcpy(d, regs.data(), count * sizeof *d);
+    if (!d || cap < count) *n = count;   /* a buffer that fits leaves *n alone */
+    if (d && cap >= count) {
+        if (count) {
+            if (!tt_probe_write_range(d, (size_t)count * sizeof *d, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+            memcpy(d, regs.data(), count * sizeof *d);
+        } else if (!TT_64 && cap) {   /* WoW64 thunk writes back to the 32-bit buffer even for 0 devices */
+            if (!tt_probe_write_range(d, sizeof *d, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+            memset(d, 0, sizeof *d);
+        }
     }
     if (!d) return 0;
     if (cap < count) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }

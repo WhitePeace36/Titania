@@ -530,14 +530,13 @@ static WINAPI MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, U
 static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
     DWORD type = flags & CALLBACK_TYPEMASK;
-    if (flags & ~(CALLBACK_TYPEMASK | WAVE_FORMAT_QUERY | WAVE_ALLOWSYNC | WAVE_MAPPED | WAVE_FORMAT_DIRECT | 0x10 /* WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE */))
-        return MMSYSERR_INVALFLAG;
-    if ((flags & 0x10) && id != WAVE_MAPPER) return MMSYSERR_INVALFLAG;
+    /* unknown flag bits are ignored (Windows 11: 0x80000000 opens the mapper like 0) */
+    if ((flags & 0x10 /* WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE */) && id != WAVE_MAPPER) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
     if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
-    if (id != WAVE_MAPPER && id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;
     if (!fmt) return MMSYSERR_INVALPARAM;
+    if (id == WAVE_MAPPER ? !num_devs(eRender_) : id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;   /* no device: no mapper either */
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;

@@ -1739,3 +1739,19 @@ src/ntdll_ktm_syscalls.cpp ^(ntdll_wave8_541|ntdll|wave_941)\b
 src/ntdll_sysadmin_syscalls.cpp ^(ntdll_wave7_539|ntdll|wave_941)\b
 src/file.cpp              ^(files|wave_941)\b
 src/seh.cpp               ^(seh_parity_577|wave_941)\b
+
+# Wave 944: Win11 26100 sweep 7 parity (WinSta/Desktop/Hooks/Keys/Clipboard/RawInput/HID/SxS/Paths/Env/FormatMessage/WinMM)
+tests/wave_944.c          ^wave_944\b
+src/user32_misc.cpp       ^(user32ext|wave_944)\b
+src/user32_hooks.cpp      ^(user32_hooks|wave_944)\b
+src/user32_input.cpp      ^(keyboard|wave_944)\b
+src/user32_rawinput.cpp   ^(rawinput|wave_944)\b
+src/clipboard.cpp         ^(clipboard|wave_944)\b
+src/hid.cpp               ^(hid|wave_944)\b
+src/actctx.cpp            ^(sxs|wave_944)\b
+src/file_path.cpp         ^(files|wave_944)\b
+src/rtl_path.cpp          ^(files|rtl|wave_944)\b
+src/pathcch.cpp           ^(pathcch|wave_944)\b
+src/process_env.cpp       ^(process|wave_944)\b
+src/formatmsg.cpp         ^(formatmsg|wave_944)\b
+src/winmm_wave.cpp        ^(winmm|wave_868|wave_944)\b
