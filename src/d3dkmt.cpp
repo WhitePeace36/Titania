@@ -3014,12 +3014,22 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
     }
 
     bool wait_any = (d.Flags & KMT_WAIT_FLAG_WAIT_ANY) != 0;
+    auto is_dead_locked = [&]() -> bool {
+        if (dev_alive && !*dev_alive) return true;
+        bool any_dead = false, any_alive = false;
+        for (const auto &a : alives) {
+            if (!a || !*a) any_dead = true;
+            else any_alive = true;
+        }
+        return (!wait_any && any_dead) || (wait_any && !any_alive);
+    };
     if (async_ev) {
         bool met = false;
         {
             tt::ScopedLock l(st->sync_lock);
             met = kmt_sync_condition_met_locked(objs, targets, wait_any);
             if (!met) {
+                if (is_dead_locked()) return KMT_STATUS_INVALID_HANDLE;
                 kmt_async_waiter w;
                 w.objs.reserve(objs.size());
                 for (const auto &sp : objs) w.objs.push_back(sp);
@@ -3036,13 +3046,7 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
     tt::ScopedLock l(st->sync_lock);
     for (;;) {
         if (kmt_sync_condition_met_locked(objs, targets, wait_any)) return KMT_STATUS_SUCCESS;
-        if (dev_alive && !*dev_alive) return KMT_STATUS_INVALID_HANDLE;
-        bool any_dead = false, any_alive = false;
-        for (const auto &a : alives) {
-            if (!a || !*a) any_dead = true;
-            else any_alive = true;
-        }
-        if ((!wait_any && any_dead) || (wait_any && !any_alive)) return KMT_STATUS_INVALID_HANDLE;
+        if (is_dead_locked()) return KMT_STATUS_INVALID_HANDLE;
         st->sync_waiters++;
         pthread_cond_wait(&st->sync_cond, &st->sync_lock);
         st->sync_waiters--;

@@ -141,6 +141,17 @@ static void test_pipe_msg_unmap_and_race(void)
         BOOL ro = GetOverlappedResult(cli, &ov, &rbytes, FALSE);
         CHECK(!ro && (NTSTATUS)ov.Internal == ST_ACCESS_VIOLATION);
         CloseHandle(ov.hEvent);
+
+        /* Preserved dequeued message must still be readable intact after tt_poke_copy fault */
+        char saved[64];
+        memset(saved, 0, sizeof saved);
+        memset(&ov, 0, sizeof ov);
+        ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        rbytes = 0;
+        ro = ReadFile(cli, saved, sizeof saved, &rbytes, &ov);
+        if (!ro && GetLastError() == ERROR_IO_PENDING) ro = GetOverlappedResult(cli, &ov, &rbytes, TRUE);
+        CHECK(ro && rbytes == sizeof saved && saved[0] == 'A' && saved[63] == 'A');
+        CloseHandle(ov.hEvent);
     }
 
     /* Bug 2 + Bug 4: rapid small-buffer message reads (creating/clearing p->left) + concurrent FilePipeLocalInformation */

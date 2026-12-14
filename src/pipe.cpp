@@ -415,7 +415,11 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         if (r < 0) return *got ? 0 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
         if (r == 0) return *got ? 0 : eof_status(p);
         size_t k = std::min<size_t>(n - *got, (size_t)r);
-        if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) return (NTSTATUS)0xC0000005;
+        if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) {
+            p->left.assign(tmp.begin(), tmp.begin() + (ptrdiff_t)r);
+            p->loff = 0;
+            return *got ? 0 : (NTSTATUS)0xC0000005;
+        }
         *got += (DWORD)k;
         if ((size_t)r > k) {
             p->left.assign(tmp.begin() + (ptrdiff_t)k, tmp.begin() + (ptrdiff_t)r);
