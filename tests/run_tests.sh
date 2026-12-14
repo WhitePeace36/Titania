@@ -2213,6 +2213,7 @@ run "wave_973 (Wave 973: Deep Audit #8 A GDI+ INT stride / re-entrant dispose / 
 run "wave_973: an MZ whose e_lfanew wraps the startup bitness probe's bounds check is refused, not a host fault (process.cpp run_in_other_runtime)" "WAVE_973 WRAP OK" sh -c "{ printf MZ; head -c 58 /dev/zero; printf '\\360\\377\\377\\377'; head -c 448 /dev/zero; } > wave973_wrap.exe; ../titania wave973_wrap.exe >/dev/null 2>&1; rc=\$?; rm -f wave973_wrap.exe; [ \$rc -lt 128 ] && echo 'WAVE_973 WRAP OK'"
 run "wave_972 (Wave 972: CloseHandle frees FindFirstChangeNotification inotify watch, FilterGraph IMediaSeeking pointer probes)" "WAVE_972 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_972.exe
 run "wave_977 (Wave 977: Deep Audit #9 B+C SHFileOperation/StrRet probes, printf bounds, freopen lock, SetProp/SetTimer destroy race)" "WAVE_977 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_977.exe
+run "wave_976 (Wave 976: Deep Audit #9 A RPC binding/cctx refcounting, pipe buffer tracking, COM FTM secret+entries & apt revoke weak-pinner wait, IsAccelerator clamp, InternalIrot probes)" "WAVE_976 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_976.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

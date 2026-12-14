@@ -862,12 +862,17 @@ static WINAPI HRESULT tt_OleSetMenuDescriptor(HANDLE holemenu, HWND frame, HWND 
 namespace { struct ACCEL_ { BYTE fVirt; WORD key, cmd; }; }
 static WINAPI BOOL tt_IsAccelerator(HANDLE haccel, int n, const MSG *msg, WORD *cmd)
 {
-    if (!haccel || n <= 0 || !msg) return FALSE;
+    if (!haccel || n <= 0 || !msg || !tt_mem_readable(msg, sizeof(*msg))) return FALSE;
+    if (cmd && !tt_mem_writable(cmd, sizeof(*cmd))) return FALSE;
     UINT m = msg->message;
     if (m != 0x0100 && m != 0x0104 && m != 0x0102 && m != 0x0106) return FALSE;   /* WM_(SYS)KEYDOWN, WM_(SYS)CHAR */
-    std::vector<ACCEL_> t((size_t)n);
     FN("user32", CopyAcceleratorTableW, int (WINAPI *)(HANDLE, ACCEL_ *, int));
+    int actual = CopyAcceleratorTableW_(haccel, nullptr, 0);
+    if (actual <= 0) return FALSE;
+    if (n > actual) n = actual;
+    std::vector<ACCEL_> t((size_t)n);
     n = CopyAcceleratorTableW_(haccel, t.data(), n);
+    if (n <= 0) return FALSE;
     FN("user32", GetKeyState, SHORT (WINAPI *)(int));
     BYTE mods = 0;
     if (GetKeyState_(0x10) < 0) mods |= 0x04;               /* FSHIFT */
@@ -891,9 +896,10 @@ static WINAPI BOOL tt_IsAccelerator(HANDLE haccel, int n, const MSG *msg, WORD *
 namespace { struct OLEINPLACEFRAMEINFO_ { UINT cb; BOOL fMDIApp; HWND hwndFrame; HANDLE haccel; UINT cAccelEntries; }; }
 static WINAPI HRESULT tt_OleTranslateAccelerator(IOleInPlaceFrame_ *frame, const OLEINPLACEFRAMEINFO_ *info, MSG *msg)
 {
-    if (!frame || !info || !msg) return E_INVALIDARG_;
+    if (!frame || !info || !msg || !tt_mem_readable(info, sizeof(*info)) || !tt_mem_readable(msg, sizeof(*msg))) return E_INVALIDARG_;
     WORD cmd = 0;
-    if (!tt_IsAccelerator(info->haccel, (int)info->cAccelEntries, msg, &cmd)) return S_FALSE;
+    int entries = info->cAccelEntries > 0x7fffffffu ? 0x7fffffff : (int)info->cAccelEntries;
+    if (!tt_IsAccelerator(info->haccel, entries, msg, &cmd)) return S_FALSE;
     return frame->TranslateAccelerator(msg, cmd);
 }
 

@@ -21,6 +21,7 @@
 #include <new>
 #include <pthread.h>
 #include <string>
+#include <sys/random.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1115,18 +1116,34 @@ void tt_marshal_revoke_apartment(long apt)
 {
     struct DropEC { tt::IUnknown *itf, *id; GUID iid; void *orig_vtbl; };
     std::vector<DropEC> drop;
+    pthread_t self = pthread_self();
     {
         tt::ScopedLock l(table_lock);
-        for (size_t i = 0; i < table.size();) {
-            if (table[i].apt == apt) {
-                table[i].removed = true;
-                if (table[i].in_use == 0) {
-                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back({ table[i].itf, table[i].identity, table[i].iid, table[i].orig_vtbl });
-                    table.erase(table.begin() + (long)i);
-                    continue;
+        for (;;) {
+            bool wait_weak = false;
+            for (size_t i = 0; i < table.size();) {
+                if (table[i].apt == apt) {
+                    table[i].removed = true;
+                    if (table[i].in_use == 0) {
+                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back({ table[i].itf, table[i].identity, table[i].iid, table[i].orig_vtbl });
+                        table.erase(table.begin() + (long)i);
+                        continue;
+                    }
+                    if (table[i].flags & MSHLFLAGS_TABLEWEAK) {
+                        /* Weak entries hold no ref: wait for other threads' unlocked AddRef() to finish
+                         * before CoUninitialize() returns so the caller's teardown cannot UAF. */
+                        for (const Pinner &p : active_pinners) {
+                            if (p.cookie == table[i].cookie && !pthread_equal(p.tid, self)) {
+                                wait_weak = true;
+                                break;
+                            }
+                        }
+                    }
                 }
+                i++;
             }
-            i++;
+            if (!wait_weak) break;
+            pthread_cond_wait(&table_cv, &table_lock);
         }
     }
     for (auto &d : drop) {
@@ -1154,8 +1171,28 @@ HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)
 
 /* ---- the free-threaded marshaller: an aggregatable object; IMarshal/IAgileObject delegate to the outer unknown ---- */
 #pragma pack(push, 4)
-struct FtmData { DWORD flags; void *object; DWORD reserved; GUID reserved2; };
+struct FtmData { DWORD flags; uint64_t object; GUID secret; };
 #pragma pack(pop)
+static_assert(sizeof(FtmData) == 28, "FtmData wire layout must be 28 bytes");
+
+struct FtmEntry { tt::IUnknown *itf; DWORD flags; size_t count; size_t in_use; size_t pending_releases; };
+pthread_mutex_t ftm_lock = PTHREAD_MUTEX_INITIALIZER;
+bool ftm_secret_ready = false;
+GUID ftm_secret = {};
+std::vector<FtmEntry> ftm_entries;
+
+GUID ftm_get_secret_locked()
+{
+    if (!ftm_secret_ready) {
+        if (getrandom(&ftm_secret, sizeof ftm_secret, 0) != (ssize_t)sizeof ftm_secret) {
+            ftm_secret.d1 = (DWORD)getpid() ^ 0x46544D31u;
+            ftm_secret.d2 = (WORD)(uintptr_t)&ftm_secret;
+            ftm_secret.d3 = 0x976Au;
+        }
+        ftm_secret_ready = true;
+    }
+    return ftm_secret;
+}
 
 HRESULT ftm_get_unmarshal_class(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid)
 {
@@ -1187,10 +1224,23 @@ HRESULT ftm_marshal_interface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx
     tt::IUnknown *itf = nullptr;
     HRESULT hr = ((tt::IUnknown *)pv)->QueryInterface(local_iid, (void **)&itf);
     if (hr < 0) return hr;
-    FtmData d = { flags, itf, 0, {} };
+    FtmData d = { flags, (uint64_t)(uintptr_t)itf, {} };
+    {
+        tt::ScopedLock l(ftm_lock);
+        d.secret = ftm_get_secret_locked();
+    }
     hr = write_all(st, &d, sizeof d);
-    if (hr < 0 || (flags & MSHLFLAGS_TABLEWEAK)) itf->Release();   /* the data holds a reference, except weak */
-    return hr;
+    if (hr < 0) { itf->Release(); return hr; }
+    {
+        tt::ScopedLock l(ftm_lock);
+        bool found = false;
+        for (FtmEntry &e : ftm_entries) {
+            if (e.itf == itf && e.flags == flags) { e.count++; found = true; break; }
+        }
+        if (!found) ftm_entries.push_back({ itf, flags, 1, 0, 0 });
+    }
+    if (flags & MSHLFLAGS_TABLEWEAK) itf->Release();   /* the data holds a reference, except weak */
+    return S_OK;
 }
 HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
 {
@@ -1203,10 +1253,47 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
     FtmData d;
     HRESULT hr = read_all(st, &d, sizeof d);
     if (hr < 0) return hr;
-    if (!d.object) return CO_E_OBJNOTCONNECTED;
-    tt::IUnknown *itf = (tt::IUnknown *)d.object;
+    if (!d.object || (sizeof(void *) == 4 && (d.object >> 32) != 0)) return CO_E_OBJNOTCONNECTED;
+    tt::IUnknown *itf = (tt::IUnknown *)(uintptr_t)d.object;
+    bool normal = !(d.flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK));
+    {
+        tt::ScopedLock l(ftm_lock);
+        if (!ftm_secret_ready || !(d.secret == ftm_secret)) return CO_E_OBJNOTCONNECTED;
+        bool found = false;
+        for (size_t i = 0; i < ftm_entries.size(); i++) {
+            FtmEntry &e = ftm_entries[i];
+            if (e.itf != itf || e.flags != d.flags || e.count == 0) continue;
+            if (normal) {
+                e.count--;
+                if (e.count == 0 && e.in_use == 0) ftm_entries.erase(ftm_entries.begin() + (long)i);
+            } else {
+                e.in_use++;
+            }
+            found = true;
+            break;
+        }
+        if (!found) return CO_E_OBJNOTCONNECTED;
+    }
     hr = itf->QueryInterface(local_iid, out);
-    if (d.flags == MSHLFLAGS_NORMAL) itf->Release();   /* normal data is consumed */
+    if (normal) {
+        itf->Release();   /* normal data is consumed */
+    } else {
+        size_t rels = 0;
+        {
+            tt::ScopedLock l(ftm_lock);
+            for (size_t i = 0; i < ftm_entries.size(); i++) {
+                FtmEntry &e = ftm_entries[i];
+                if (e.itf != itf || e.flags != d.flags) continue;
+                if (--e.in_use == 0) {
+                    rels = e.pending_releases;
+                    e.pending_releases = 0;
+                    if (e.count == 0) ftm_entries.erase(ftm_entries.begin() + (long)i);
+                }
+                break;
+            }
+        }
+        while (rels--) itf->Release();
+    }
     return hr;
 }
 HRESULT ftm_release_marshal_data(IStream_ *st)
@@ -1215,7 +1302,28 @@ HRESULT ftm_release_marshal_data(IStream_ *st)
     FtmData d;
     HRESULT hr = read_all(st, &d, sizeof d);
     if (hr < 0) return hr;
-    if (d.object && !(d.flags & MSHLFLAGS_TABLEWEAK)) ((tt::IUnknown *)d.object)->Release();
+    if (!d.object || (sizeof(void *) == 4 && (d.object >> 32) != 0)) return CO_E_OBJNOTCONNECTED;
+    tt::IUnknown *itf = (tt::IUnknown *)(uintptr_t)d.object;
+    bool need_rel = !(d.flags & MSHLFLAGS_TABLEWEAK);
+    {
+        tt::ScopedLock l(ftm_lock);
+        if (!ftm_secret_ready || !(d.secret == ftm_secret)) return CO_E_OBJNOTCONNECTED;
+        bool found = false;
+        for (size_t i = 0; i < ftm_entries.size(); i++) {
+            FtmEntry &e = ftm_entries[i];
+            if (e.itf != itf || e.flags != d.flags || e.count == 0) continue;
+            e.count--;
+            if (e.in_use > 0) {
+                if (need_rel) { e.pending_releases++; need_rel = false; }
+            } else if (e.count == 0) {
+                ftm_entries.erase(ftm_entries.begin() + (long)i);
+            }
+            found = true;
+            break;
+        }
+        if (!found) return CO_E_OBJNOTCONNECTED;
+    }
+    if (need_rel) itf->Release();
     return S_OK;
 }
 

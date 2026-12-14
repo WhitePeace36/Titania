@@ -2060,3 +2060,10 @@ src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|msvcrt|ucrt|wave_953|wave_977)\b
 src/msvcrt_io.cpp         ^(crt|crtext|crtconf|msvcrt|ucrt|wave_903|wave_945|wave_977)\b
 src/user32_misc.cpp       ^(window|user32ext|wave_944|wave_977)\b
 src/user32_msg.cpp        ^(window|msgqueue|user32ext|wave_951|wave_977)\b
+# Wave 976: Deep Audit #9 A RPC binding/cctx, pipe buffers, COM FTM & apt revoke, IsAccelerator, InternalIrot
+tests/wave_976.c          ^wave_976\b
+src/rpc_rt.cpp            ^(rpcrt4|rpcndr|wave_976)\b
+src/rpcrt4_ext.cpp        ^(rpcrt4|rpcndr|wave_976)\b
+src/marshal.cpp           ^(marshal|comrt|comlocal|wave_958|wave_976)\b
+src/ole32_ole.cpp         ^(comrt|ole32|wave_976)\b
+src/combase_ext.cpp       ^(comrt|comlocal|combase_internal_560|wave_976)\b

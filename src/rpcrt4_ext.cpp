@@ -22,6 +22,7 @@
 #include <new>
 
 using namespace ndr;
+namespace ndr { void *rpc_alloc_buf(size_t len); void rpc_free_buf(void *p); }
 
 namespace {
 
@@ -1842,7 +1843,7 @@ static WINAPI LONG tt_I_RpcEnableWmiTrace(void *fn, void *arg) { (void)fn; (void
 static WINAPI void tt_I_RpcFreePipeBuffer(RPC_MESSAGE_ *msg)
 {
     if (msg && tt_mem_writable(msg, sizeof(*msg)) && msg->Buffer) {
-        tt_heap_free(msg->Buffer);
+        ndr::rpc_free_buf(msg->Buffer);
         msg->Buffer = nullptr;
         msg->BufferLength = 0;
     }
@@ -1850,16 +1851,17 @@ static WINAPI void tt_I_RpcFreePipeBuffer(RPC_MESSAGE_ *msg)
 static WINAPI LONG tt_I_RpcReallocPipeBuffer(RPC_MESSAGE_ *msg, unsigned int new_sz)
 {
     if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
+    if (new_sz > 0x7FFFFFF0u) return (LONG)RPC_S_OUT_OF_MEMORY_;
     unsigned int cp = 0;
     if (msg->Buffer) {
         cp = msg->BufferLength < new_sz ? msg->BufferLength : new_sz;
         if (cp && !tt_mem_readable(msg->Buffer, cp)) return RPC_S_INVALID_ARG;
     }
-    void *nb = tt_heap_alloc(new_sz ? new_sz : 1, false);
+    void *nb = ndr::rpc_alloc_buf((size_t)new_sz + 8);
     if (!nb) return (LONG)RPC_S_OUT_OF_MEMORY_;
     if (msg->Buffer) {
         if (cp) memcpy(nb, msg->Buffer, cp);
-        tt_heap_free(msg->Buffer);
+        ndr::rpc_free_buf(msg->Buffer);
     }
     msg->Buffer = nb;
     msg->BufferLength = new_sz;

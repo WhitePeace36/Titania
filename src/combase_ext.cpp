@@ -502,12 +502,22 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
 {
     if (tt_com_apartment() < 0) return (HRESULT)0x80080003u /* CO_E_OBJSRV_RPC_FAILURE */;
     if (!mk_data || !obj || !mk || !cookie) return E_INVALIDARG;
-    if (mk_data->ulCntData > (4u << 20) || obj->ulCntData > (4u << 20) || mk->ulCntData > (4u << 20))
+    if (!tt_mem_readable(mk_data, sizeof(ULONG)) || !tt_mem_readable(obj, sizeof(ULONG)) ||
+        !tt_mem_readable(mk, sizeof(ULONG)) || !tt_mem_writable(cookie, sizeof(*cookie)))
+        return E_INVALIDARG;
+    if (ft && !tt_mem_readable(ft, sizeof(*ft))) return E_INVALIDARG;
+    if (ctxt_handle && !tt_mem_writable(ctxt_handle, sizeof(*ctxt_handle))) return E_INVALIDARG;
+    ULONG klen = mk_data->ulCntData, olen = obj->ulCntData, mlen = mk->ulCntData;
+    if (klen > (4u << 20) || olen > (4u << 20) || mlen > (4u << 20))
+        return E_INVALIDARG;
+    if ((klen && !tt_mem_readable(mk_data->abData, klen)) ||
+        (olen && !tt_mem_readable(obj->abData, olen)) ||
+        (mlen && !tt_mem_readable(mk->abData, mlen)))
         return E_INVALIDARG;
     IrotEntry e{};
-    e.key.assign(mk_data->abData, mk_data->abData + mk_data->ulCntData);
-    e.object.assign(obj->abData, obj->abData + obj->ulCntData);
-    e.moniker.assign(mk->abData, mk->abData + mk->ulCntData);
+    e.key.assign(mk_data->abData, mk_data->abData + klen);
+    e.object.assign(obj->abData, obj->abData + olen);
+    e.moniker.assign(mk->abData, mk->abData + mlen);
     if (ft) e.time = *ft;
     else api<void (WINAPI *)(FILETIME_ *)>("kernel32", "GetSystemTimeAsFileTime")(&e.time);
     e.flags = flags;
@@ -527,6 +537,9 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
 static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, InterfaceData_ **obj, InterfaceData_ **mk)
 {
     if (tt_com_apartment() < 0) return (HRESULT)0x80080003u /* CO_E_OBJSRV_RPC_FAILURE */;
+    if (ctxt_handle && !tt_mem_writable(ctxt_handle, sizeof(*ctxt_handle))) return E_INVALIDARG;
+    if (obj && !tt_mem_writable(obj, sizeof(*obj))) return E_INVALIDARG;
+    if (mk && !tt_mem_writable(mk, sizeof(*mk))) return E_INVALIDARG;
     if (obj) *obj = nullptr;
     if (mk) *mk = nullptr;
     if (ctxt_handle) *ctxt_handle = nullptr;

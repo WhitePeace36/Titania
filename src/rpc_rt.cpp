@@ -138,12 +138,12 @@ static void rpc_buf_free(void *p)
 
 struct Conn { int fd = -1; };
 struct Binding {
-    uint32_t magic = 0x42435052;   /* 'RPCB' */
     bool server = false;
+    bool freed = false;            /* RpcBindingFree claimed the handle's reference */
     std::string protseq, addr, endpoint, options;
     GUID object = {};
     uint64_t assoc = 0;            /* the association's id (client) */
-    LONG refs = 1;                 /* the handle and its context handles */
+    LONG refs = 1;                 /* the handle, its context handles and calls in progress (g_bind_lock) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<int> idle;         /* open connections between calls */
     struct ServerCall *call = nullptr;   /* server binding: the call it stands for */
@@ -152,16 +152,61 @@ struct Binding {
     ULONG auth_level = 0, auth_svc = 0, authz_svc = 0;
     void *auth_identity = nullptr;
     ULONG qos_ver = 0, qos_caps = 0, qos_tracking = 0, qos_impersonation = 0;
-    ~Binding() { for (int fd : idle) close(fd); magic = 0; }
+    ~Binding() { for (int fd : idle) close(fd); }
 };
-Binding *binding_of(void *h)
+/* the handles this process gave out (leaf lock): a handle is looked up here, never dereferenced unchecked */
+pthread_mutex_t g_bind_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_bind_cv = PTHREAD_COND_INITIALIZER;
+std::unordered_set<void *> g_live_bindings, g_live_cctx;
+void *binding_publish(Binding *b) { tt::ScopedLock l(g_bind_lock); g_live_bindings.insert(b); return b; }
+void binding_release(Binding *b)
 {
-    if ((uintptr_t)h < 0x10000 || ((uintptr_t)h & (alignof(Binding) - 1))) return nullptr;
-    Binding *b = (Binding *)h;
-    if (b->magic != 0x42435052) return nullptr;
-    return b;
+    if (!b) return;
+    bool del;
+    {
+        tt::ScopedLock l(g_bind_lock);
+        del = !--b->refs && !b->server;
+        if (del) g_live_bindings.erase(b);
+        else if (b->server && b->refs == 1) pthread_cond_broadcast(&g_bind_cv);
+    }
+    if (del) delete b;
 }
-void binding_release(Binding *b) { if (b && !__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL)) delete b; }
+/* a reference to a live binding for the scope of a call */
+struct BindingRef {
+    Binding *p = nullptr;
+    BindingRef() = default;
+    explicit BindingRef(Binding *b) : p(b) {}
+    BindingRef(BindingRef &&o) : p(o.p) { o.p = nullptr; }
+    BindingRef &operator=(BindingRef &&o) { if (this != &o) { binding_release(p); p = o.p; o.p = nullptr; } return *this; }
+    ~BindingRef() { binding_release(p); }
+    Binding *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+BindingRef binding_acquire(void *h)
+{
+    tt::ScopedLock l(g_bind_lock);
+    if (!h || !g_live_bindings.count(h)) return BindingRef();
+    Binding *b = (Binding *)h;
+    b->refs++;
+    return BindingRef(b);
+}
+/* RpcBindingFree / RpcBindingVectorFree: atomically claim and drop the handle's reference once */
+bool binding_free_handle(void *h)
+{
+    Binding *b = nullptr;
+    bool del = false;
+    {
+        tt::ScopedLock l(g_bind_lock);
+        if (!h || !g_live_bindings.count(h)) return false;
+        b = (Binding *)h;
+        if (b->server || b->freed) return false;
+        b->freed = true;
+        del = !--b->refs;
+        if (del) g_live_bindings.erase(b);
+    }
+    if (del) delete b;
+    return true;
+}
 
 /* a backslash quotes the next character of a string binding's component */
 std::string unescape(const std::string &s)
@@ -372,6 +417,11 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     call.binding.object = h.object;
     call.binding.protseq = PROTSEQ_NAME[a->ps];
     call.auth = h.flags;
+    /* the call's binding is a handle while the call runs; its frame unwinds only once no other thread holds it */
+    struct Published {
+        Binding *b;
+        ~Published() { tt::ScopedLock l(g_bind_lock); g_live_bindings.erase(b); while (b->refs > 1) pthread_cond_wait(&g_bind_cv, &g_bind_lock); }
+    } published{ (Binding *)binding_publish(&call.binding) };
     if (!itf) st = RPC_S_UNKNOWN_IF;
     else if (!live) st = RPC_S_SERVER_TOO_BUSY;
     else if (!itf->spec->DispatchTable || h.procnum >= itf->spec->DispatchTable->DispatchTableCount) st = RPC_S_PROCNUM_OUT_OF_RANGE;
@@ -697,7 +747,7 @@ static void binding_drain_idle(Binding *b)
 DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
 {
     *fault = 0;
-    Binding *b = binding_of(handle);
+    BindingRef b = binding_acquire(handle);   /* RpcBindingFree on another thread must not free it under the call */
     if (!b) return RPC_S_INVALID_BINDING;
     if (b->server) return RPC_S_WRONG_KIND_OF_BINDING;
     if (msg->BufferLength > MAX_MSG - (uint32_t)sizeof(ReqHdr)) return RPC_S_OUT_OF_MEMORY;
@@ -707,7 +757,7 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
         GUID object;
         uint32_t auth;
         bool reused = false;
-        if (DWORD st = binding_connection(b, itf, &fd, &object, &auth, &reused)) return st;
+        if (DWORD st = binding_connection(b.p, itf, &fd, &object, &auth, &reused)) return st;
         ReqHdr h = {};
         h.len = (uint32_t)sizeof h + msg->BufferLength;
         h.type = T_CALL;
@@ -717,13 +767,13 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
         h.object = object;
         if (!write_all(fd, &h, sizeof h) || (msg->BufferLength && !write_all(fd, msg->Buffer, msg->BufferLength))) {
             close(fd);
-            if (reused && attempt == 0) { binding_drain_idle(b); continue; }
+            if (reused && attempt == 0) { binding_drain_idle(b.p); continue; }
             return RPC_S_SERVER_UNAVAILABLE;
         }
         RepHdr r;
         if (!read_all(fd, &r, sizeof r) || r.len < sizeof r || r.len > MAX_MSG || (r.type != T_REPLY && r.type != T_FAULT)) {
             close(fd);
-            if (reused && attempt == 0) { binding_drain_idle(b); continue; }
+            if (reused && attempt == 0) { binding_drain_idle(b.p); continue; }
             return RPC_S_CALL_FAILED;
         }
         uint32_t plen = r.len - (uint32_t)sizeof r;
@@ -745,35 +795,57 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
 }
 
 /* client context handles */
-struct CCtx { uint32_t magic; Binding *b; uint32_t attr; GUID uuid; };
-constexpr uint32_t CCTX_MAGIC = 0x58544343;   /* 'CCTX' */
-static CCtx *cctx_of(void *p) { if ((uintptr_t)p < 0x10000 || ((uintptr_t)p & (alignof(CCtx) - 1))) return nullptr; CCtx *c = (CCtx *)p; return c->magic == CCTX_MAGIC ? c : nullptr; }
+struct CCtx { Binding *b; uint32_t attr; GUID uuid; };   /* live while in g_live_cctx */
+/* frees a live context handle once: the thread that takes it out of the set */
+static bool cctx_destroy(void *p)
+{
+    {
+        tt::ScopedLock l(g_bind_lock);
+        if (!p || !g_live_cctx.erase(p)) return false;
+    }
+    CCtx *c = (CCtx *)p;
+    binding_release(c->b);
+    delete c;
+    return true;
+}
 void tt_rpc_cctx_marshal(void *ctx, uint8_t *wire)
 {
     memset(wire, 0, 20);
-    CCtx *c = cctx_of(ctx);
-    if (c) { memcpy(wire, &c->attr, 4); memcpy(wire + 4, &c->uuid, 16); }
+    tt::ScopedLock l(g_bind_lock);
+    if (ctx && g_live_cctx.count(ctx)) { CCtx *c = (CCtx *)ctx; memcpy(wire, &c->attr, 4); memcpy(wire + 4, &c->uuid, 16); }
 }
 DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
 {
     GUID g; uint32_t attr;
     memcpy(&attr, wire, 4); memcpy(&g, wire + 4, 16);
-    CCtx *old = cctx_of(*var);
+    void *old = *var;
     if (g == nil_uuid) {   /* the server closed it */
-        if (old) { old->magic = 0; binding_release(old->b); delete old; }
+        cctx_destroy(old);
         *var = nullptr;
         return 0;
     }
-    if (old && old->uuid == g) return 0;
-    Binding *b = binding_of(binding);
-    if (!b) return RPC_S_INVALID_BINDING;
-    CCtx *c = new CCtx{ CCTX_MAGIC, b, attr, g };
-    __atomic_add_fetch(&b->refs, 1, __ATOMIC_ACQ_REL);   /* the context handle keeps the association */
-    if (old) { old->magic = 0; binding_release(old->b); delete old; }
+    {
+        tt::ScopedLock l(g_bind_lock);
+        if (old && g_live_cctx.count(old) && ((CCtx *)old)->uuid == g) return 0;
+    }
+    BindingRef b = binding_acquire(binding);
+    if (!b || b->server) return RPC_S_INVALID_BINDING;
+    CCtx *c = new (std::nothrow) CCtx{ b.p, attr, g };
+    if (!c) return RPC_S_OUT_OF_MEMORY;
+    {
+        tt::ScopedLock l(g_bind_lock);
+        b->refs++;   /* the context handle keeps the association */
+        g_live_cctx.insert(c);
+    }
+    cctx_destroy(old);
     *var = c;
     return 0;
 }
-void *tt_rpc_cctx_binding(void *ctx) { CCtx *c = cctx_of(ctx); return c ? c->b : nullptr; }
+void *tt_rpc_cctx_binding(void *ctx)
+{
+    tt::ScopedLock l(g_bind_lock);
+    return ctx && g_live_cctx.count(ctx) ? ((CCtx *)ctx)->b : nullptr;
+}
 
 /* server context handles of the current call's association */
 NDR_SCONTEXT_ *tt_rpc_sctx_unmarshal(const uint8_t *wire, bool in, DWORD *status)
@@ -876,7 +948,7 @@ DWORD tt_rpc_auto_binding(const RPC_INTERFACE_ *itf, void **out)
     b->protseq = PROTSEQ_NAME[ps];
     b->endpoint = ep;
     getrandom(&b->assoc, sizeof b->assoc, 0);
-    *out = b;
+    *out = binding_publish(b);
     return 0;
 }
 
@@ -943,7 +1015,7 @@ static LONG from_string(const std::string &sb, void **out)
     b->protseq = p; b->addr = a; b->endpoint = e; b->options = x;
     if (!o.empty()) parse_guid(o, &b->object);
     getrandom(&b->assoc, sizeof b->assoc, 0);
-    *out = b;
+    *out = binding_publish(b);
     return 0;
 }
 static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(sb, out); }
@@ -955,32 +1027,30 @@ static std::string binding_text(Binding *b)
 }
 static WINAPI LONG tt_RpcBindingToStringBindingA(void *h, char **out)
 {
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
-    if (!out) return RPC_S_INVALID_ARG;
-    *out = dup_a(binding_text(b));
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return RPC_S_INVALID_ARG;
+    *out = dup_a(binding_text(b.p));
     return 0;
 }
 static WINAPI LONG tt_RpcBindingToStringBindingW(void *h, WCHAR **out)
 {
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
-    if (!out) return RPC_S_INVALID_ARG;
-    *out = dup_w(binding_text(b));
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return RPC_S_INVALID_ARG;
+    *out = dup_w(binding_text(b.p));
     return 0;
 }
 static WINAPI LONG tt_RpcBindingFree(void **h)
 {
-    if (!h) return RPC_S_INVALID_ARG;
-    Binding *b = binding_of(*h);
-    if (!b || b->server) return RPC_S_INVALID_BINDING;
-    binding_release(b);
+    if (!h || !tt_mem_writable(h, sizeof(void *))) return RPC_S_INVALID_ARG;
+    if (!binding_free_handle(*h)) return RPC_S_INVALID_BINDING;
     *h = nullptr;
     return 0;
 }
 static WINAPI LONG tt_RpcBindingCopy(void *src, void **dst)
 {
-    Binding *b = binding_of(src);
+    BindingRef b = binding_acquire(src);
     if (!dst) return RPC_S_INVALID_ARG;
     *dst = nullptr;
     if (!b) return RPC_S_INVALID_BINDING;
@@ -994,12 +1064,12 @@ static WINAPI LONG tt_RpcBindingCopy(void *src, void **dst)
         c->auth_svc = b->auth_svc; c->auth_identity = b->auth_identity; c->authz_svc = b->authz_svc;
         c->qos_ver = b->qos_ver; c->qos_caps = b->qos_caps; c->qos_tracking = b->qos_tracking; c->qos_impersonation = b->qos_impersonation;
     }
-    *dst = c;
+    *dst = binding_publish(c);
     return 0;
 }
 static WINAPI LONG tt_RpcBindingReset(void *h)
 {
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b || b->server) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(b->lock);
     b->endpoint.clear();
@@ -1009,7 +1079,7 @@ static WINAPI LONG tt_RpcBindingReset(void *h)
 }
 static WINAPI LONG tt_RpcBindingSetObject(void *h, const GUID *obj)
 {
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(b->lock);
     b->object = obj ? *obj : nil_uuid;
@@ -1018,7 +1088,7 @@ static WINAPI LONG tt_RpcBindingSetObject(void *h, const GUID *obj)
 static WINAPI LONG tt_RpcBindingInqObject(void *h, GUID *obj)
 {
     if (!h) return RPC_S_NO_CALL_ACTIVE;
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
     if (!obj) return RPC_S_INVALID_ARG;
     tt::ScopedLock l(b->lock);
@@ -1029,7 +1099,7 @@ struct RPC_SECURITY_QOS_ { ULONG Version, Capabilities, IdentityTracking, Impers
 static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG svc, void *ident, ULONG authz, const RPC_SECURITY_QOS_ *qos)
 {
     if (qos && (!tt_mem_readable(qos, sizeof(*qos)) || qos->Version < 1 || qos->Version > 5)) return RPC_S_INVALID_ARG;
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(b->lock);
     b->has_auth = (svc != 0 && level != 1);   /* RPC_C_AUTHN_NONE / RPC_C_AUTHN_LEVEL_NONE */
@@ -1065,14 +1135,14 @@ static WINAPI LONG tt_RpcBindingSetAuthInfoExW(void *h, const WCHAR *p, ULONG lv
 {
     return set_auth_info(h, from_w(p), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
 }
-static WINAPI LONG tt_RpcBindingSetOption(void *h, ULONG, ULONG_PTR) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
-static WINAPI LONG tt_RpcMgmtSetComTimeout(void *h, unsigned) { return binding_of(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI LONG tt_RpcBindingSetOption(void *h, ULONG, ULONG_PTR) { return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI LONG tt_RpcMgmtSetComTimeout(void *h, unsigned) { return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING; }
 static WINAPI LONG tt_RpcEpResolveBinding(void *h, const RPC_INTERFACE_ *itf)
 {
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b || b->server) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(b->lock);
-    return (LONG)resolve(b, itf);
+    return (LONG)resolve(b.p, itf);
 }
 
 /* ------------------------------------------------------------------ exports: the server */
@@ -1149,17 +1219,20 @@ static WINAPI LONG tt_RpcServerInqBindings(BindingVector **out)
         }
         b->protseq = (*endpoints)[i].protseq;
         b->endpoint = (*endpoints)[i].name;
-        v->BindingH[i] = b;
+        v->BindingH[i] = binding_publish(b);
     }
     *out = v;
     return 0;
 }
 static WINAPI LONG tt_RpcBindingVectorFree(BindingVector **v)
 {
-    if (!v || !*v) return RPC_S_INVALID_ARG;
-    for (ULONG i = 0; i < (*v)->Count; i++) { Binding *b = binding_of((*v)->BindingH[i]); if (b) binding_release(b); }
-    tt_heap_free(*v);
+    if (!v || !tt_mem_writable(v, sizeof(*v)) || !*v || !tt_mem_readable(*v, sizeof(ULONG))) return RPC_S_INVALID_ARG;
+    BindingVector *vec = *v;
     *v = nullptr;
+    ULONG cnt = vec->Count;
+    if (cnt <= 65536u && tt_mem_readable(vec->BindingH, (size_t)cnt * sizeof(void *)))
+        for (ULONG i = 0; i < cnt; i++) binding_free_handle(vec->BindingH[i]);
+    tt_heap_free(vec);
     return 0;
 }
 
@@ -1240,7 +1313,7 @@ static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, un
 }
 static WINAPI LONG tt_RpcMgmtStopServerListening(void *h)
 {
-    if (h) return binding_of(h) ? RPC_S_ACCESS_DENIED : RPC_S_INVALID_BINDING;   /* what a Windows server without RpcMgmtSetAuthorizationFn answers */
+    if (h) return binding_acquire(h) ? RPC_S_ACCESS_DENIED : RPC_S_INVALID_BINDING;   /* what a Windows server without RpcMgmtSetAuthorizationFn answers */
     tt::ScopedLock l(srv_lock);
     if (!listening) return RPC_S_NOT_LISTENING;
     stop_requested = true;
@@ -1261,20 +1334,20 @@ static WINAPI LONG tt_RpcMgmtWaitServerListen(void)
 static WINAPI LONG tt_RpcMgmtIsServerListening(void *h)
 {
     if (h) {
-        Binding *b = binding_of(h);
+        BindingRef b = binding_acquire(h);
         if (!b) return RPC_S_INVALID_BINDING;
         if (b->server) return RPC_S_WRONG_KIND_OF_BINDING;
         for (int attempt = 0; attempt < 2; ++attempt) {
             ReqHdr q = {};
             int fd;
             bool reused = false;
-            if (DWORD st = binding_connection(b, nullptr, &fd, &q.object, &q.flags, &reused)) return (LONG)st;
+            if (DWORD st = binding_connection(b.p, nullptr, &fd, &q.object, &q.flags, &reused)) return (LONG)st;
             q.len = (uint32_t)sizeof q;
             q.type = T_LISTENING;
             RepHdr r;
             if (!write_all(fd, &q, sizeof q) || !read_all(fd, &r, sizeof r) || r.type != T_REPLY || r.len != sizeof r) {
                 close(fd);
-                if (reused && attempt == 0) { binding_drain_idle(b); continue; }
+                if (reused && attempt == 0) { binding_drain_idle(b.p); continue; }
                 return RPC_S_SERVER_UNAVAILABLE;
             }
             tt::ScopedLock l(b->lock);
@@ -1304,7 +1377,7 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
     if (dir.empty()) return RPC_S_CANT_CREATE_ENDPOINT;
     (void)replace;
     for (ULONG i = 0; i < v->Count; i++) {
-        Binding *b = binding_of(v->BindingH[i]);
+        BindingRef b = binding_acquire(v->BindingH[i]);
         if (!b) return RPC_S_INVALID_BINDING;
         std::string protseq, endpoint;
         {
@@ -1347,7 +1420,7 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
     std::string dir = rpc_dir();
     bool any = false;
     for (ULONG i = 0; i < v->Count; i++) {
-        Binding *b = binding_of(v->BindingH[i]);
+        BindingRef b = binding_acquire(v->BindingH[i]);
         if (!b) return RPC_S_INVALID_BINDING;
         std::string protseq;
         {
@@ -1365,17 +1438,19 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
 
 /* ------------------------------------------------------------------ exports: calls in progress */
 
-static ServerCall *call_of(void *h)
+/* ref pins a handle's server binding (and so its call) for the caller's scope */
+static ServerCall *call_of(void *h, BindingRef &ref)
 {
     if (!h) return t_call;
-    Binding *b = binding_of(h);
-    return b && b->server ? b->call : nullptr;
+    ref = binding_acquire(h);
+    return ref && ref->server ? ref->call : nullptr;
 }
 /* the client is this user (the transport's peer check): the thread gets an impersonation token of the process's,
  * as ImpersonateNamedPipeClient gives (bug, review 153 M5: only a flag, OpenThreadToken found no token) */
 static WINAPI LONG tt_RpcImpersonateClient(void *h)
 {
-    ServerCall *c = call_of(h);
+    BindingRef ref;
+    ServerCall *c = call_of(h, ref);
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     static void *imp;
     if (!((BOOL (WINAPI *)(int))tt_cached_builtin(&imp, "advapi32", "ImpersonateSelf"))(2 /* SecurityImpersonation */)) return RPC_S_INTERNAL_ERROR;
@@ -1384,7 +1459,8 @@ static WINAPI LONG tt_RpcImpersonateClient(void *h)
 }
 static WINAPI LONG tt_RpcRevertToSelfEx(void *h)
 {
-    ServerCall *c = call_of(h);
+    BindingRef ref;
+    ServerCall *c = call_of(h, ref);
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     if (c->impersonating) revert_thread();
     c->impersonating = false;
@@ -1393,7 +1469,8 @@ static WINAPI LONG tt_RpcRevertToSelfEx(void *h)
 static WINAPI LONG tt_RpcRevertToSelf(void) { return tt_RpcRevertToSelfEx(nullptr); }
 static WINAPI LONG tt_I_RpcBindingInqLocalClientPID(void *h, ULONG *pid)
 {
-    ServerCall *c = call_of(h);
+    BindingRef ref;
+    ServerCall *c = call_of(h, ref);
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     if (!pid) return RPC_S_INVALID_ARG;
     if (lower(c->binding.protseq) != "ncalrpc") return RPC_S_INVALID_BINDING;
@@ -1412,7 +1489,8 @@ const WCHAR *tt_rpc_account_name(void)
 }
 static WINAPI LONG tt_RpcBindingInqAuthClientW(void *h, void **privs, WCHAR **princ, ULONG *level, ULONG *svc, ULONG *authz)
 {
-    ServerCall *c = call_of(h);
+    BindingRef ref;
+    ServerCall *c = call_of(h, ref);
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     bool lrpc = c->binding.protseq == PROTSEQ_NAME[PS_LRPC];   /* LRPC always knows its client */
     if (!lrpc && !c->auth) return RPC_S_BINDING_HAS_NO_AUTH;
@@ -1444,16 +1522,15 @@ static WINAPI int tt_RpcExceptionFilter(DWORD code)
 }
 static WINAPI void tt_RpcSsDestroyClientContext(void **ctx)
 {
-    if (!ctx) return;
-    CCtx *c = cctx_of(*ctx);
-    if (c) { c->magic = 0; binding_release(c->b); delete c; }
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return;
+    cctx_destroy(*ctx);
     *ctx = nullptr;
 }
 static WINAPI LONG tt_RpcSmDestroyClientContext(void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return (LONG)0xC0000005u; /* STATUS_ACCESS_VIOLATION (Win11 SEH-caught return) */
-    if (!cctx_of(*ctx)) return RPC_X_SS_CONTEXT_MISMATCH;
-    tt_RpcSsDestroyClientContext(ctx);
+    if (!cctx_destroy(*ctx)) return RPC_X_SS_CONTEXT_MISMATCH;
+    *ctx = nullptr;
     return 0;
 }
 static WINAPI void *tt_NDRCContextBinding(void *ctx)
@@ -1465,8 +1542,8 @@ static WINAPI void *tt_NDRCContextBinding(void *ctx)
 /* I_RpcGetBuffer / I_RpcFreeBuffer: the buffers of /Os stubs (NdrGetBuffer, NdrStubGetBuffer) */
 static WINAPI LONG tt_I_RpcGetBuffer(RPC_MESSAGE_ *msg)
 {
-    if (!msg) return RPC_S_INVALID_ARG;
-    if (!binding_of(msg->Handle)) return RPC_S_INVALID_BINDING;
+    if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
+    if (!binding_acquire(msg->Handle)) return RPC_S_INVALID_BINDING;
     if (msg->BufferLength > 0x7FFFFFF0u) return RPC_S_OUT_OF_MEMORY;
     msg->Buffer = tt_heap_alloc((size_t)msg->BufferLength + 8, true);
     if (!msg->Buffer) return RPC_S_OUT_OF_MEMORY;
@@ -1475,7 +1552,7 @@ static WINAPI LONG tt_I_RpcGetBuffer(RPC_MESSAGE_ *msg)
 }
 static WINAPI LONG tt_I_RpcFreeBuffer(RPC_MESSAGE_ *msg)
 {
-    if (!msg) return RPC_S_INVALID_ARG;
+    if (!msg || !tt_mem_readable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
     /* Track live RPC buffers so repeated/mixed frees never double-free while keeping msg->Buffer non-NULL (Windows parity) */
     if (msg->Buffer) rpc_buf_free(msg->Buffer);
     return 0;
@@ -1494,7 +1571,7 @@ void rpc_free_buf(void *p) { rpc_buf_free(p); }
 LONG tt_rpc_binding_inq_auth(void *h, tt_rpc_auth_snapshot *out)
 {
     if (!out) return RPC_S_INVALID_ARG;
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(b->lock);
     if (!b->has_auth) return RPC_S_BINDING_HAS_NO_AUTH;
@@ -1515,7 +1592,7 @@ LONG tt_rpc_binding_transport_type(void *h, unsigned int *type)
 {
     if (!h) return RPC_S_NO_CALL_ACTIVE;
     if (!type) return RPC_S_INVALID_ARG;
-    Binding *b = binding_of(h);
+    BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(b->lock);
     std::string p = lower(b->protseq);
@@ -1530,7 +1607,8 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
 {
     if (!server_out) return RPC_S_INVALID_ARG;
     *server_out = nullptr;
-    Binding *b = client_h ? binding_of(client_h) : (t_call ? &t_call->binding : nullptr);
+    BindingRef ref = binding_acquire(client_h);
+    Binding *b = client_h ? ref.p : (t_call ? &t_call->binding : nullptr);
     if (!b) return client_h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     Binding *c = new (std::nothrow) Binding;
     if (!c) return RPC_S_OUT_OF_MEMORY;
@@ -1542,7 +1620,7 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
         c->server = false;
     }
     getrandom(&c->assoc, sizeof c->assoc, 0);
-    *server_out = c;
+    *server_out = binding_publish(c);
     return 0;
 }
 void *tt_rpc_current_call_handle(void)
@@ -1577,7 +1655,7 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
 }
 LONG tt_rpc_server_is_valid_binding(void *h)
 {
-    return binding_of(h) ? 0 : RPC_S_INVALID_BINDING;
+    return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING;
 }
 LONG tt_rpc_use_protseq_ep(const char *ps, const char *ep)
 {

@@ -193,7 +193,7 @@ static void test_ftm(void)
     CHECK(IMarshal_GetUnmarshalClass(m, &IID_ITest, &obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &cls) == S_OK && IsEqualCLSID(&cls, &clsid_ftm));
     CHECK(IMarshal_GetUnmarshalClass(m, &IID_ITest, &obj, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL, &cls) == S_OK && IsEqualCLSID(&cls, &CLSID_StdMarshal));
     DWORD size = 0;
-    CHECK(IMarshal_GetMarshalSizeMax(m, &IID_ITest, &obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &size) == S_OK && size == 4 + sizeof(void *) + 4 + 16);
+    CHECK(IMarshal_GetMarshalSizeMax(m, &IID_ITest, &obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &size) == S_OK && size == 4 + 8 + 16);
     IMarshal_Release(m);
     CHECK(obj.refs == 1);
     /* the aggregating object marshals through its FTM: the pointer itself */
@@ -211,7 +211,7 @@ static void test_ftm(void)
     CHECK(CoUnmarshalInterface(st, &IID_ITest, &out) == S_OK && out == &obj && obj.refs == 2);
     IUnknown_Release((IUnknown *)out);
     ULONG max;
-    CHECK(CoGetMarshalSizeMax(&max, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK && max == 48 + 4 + sizeof(void *) + 4 + 16);
+    CHECK(CoGetMarshalSizeMax(&max, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK && max == 48 + 4 + 8 + 16);
     /* table-weak FTM data holds no reference */
     rewind_stream(st);
     CHECK(CoMarshalInterface(st, &IID_ITest, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLEWEAK) == S_OK && obj.refs == 1);
