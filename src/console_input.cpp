@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <termios.h>
@@ -51,6 +52,24 @@ pthread_mutex_t qlock = PTHREAD_MUTEX_INITIALIZER;
 std::deque<INPUT_RECORD_> queue;
 std::string pending;                           /* terminal bytes not yet complete as a key */
 volatile sig_atomic_t resized;
+int wake_efd = -1;
+pthread_once_t wake_once = PTHREAD_ONCE_INIT;
+void init_wake()
+{
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    __atomic_store_n(&wake_efd, fd, __ATOMIC_RELEASE);
+}
+int get_wake_fd() { pthread_once(&wake_once, init_wake); return __atomic_load_n(&wake_efd, __ATOMIC_ACQUIRE); }
+void signal_wake()
+{
+    int fd = get_wake_fd();
+    if (fd >= 0) { uint64_t one = 1; ssize_t r; do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR); }
+}
+void drain_wake()
+{
+    int fd = get_wake_fd();
+    if (fd >= 0) { uint64_t v; ssize_t r; do { r = read(fd, &v, sizeof v); } while (r < 0 && errno == EINTR); }
+}
 
 /* US layout: VK and scan code of a character, and whether Shift produces it */
 struct keydef { WORD vk, scan; bool shift; };
@@ -124,7 +143,7 @@ int parse_escape(const std::string &s, size_t i)
 }
 }   /* namespace */
 /* console_output.cpp: terminal bytes read while asking for the cursor position belong to the input */
-void tt_console_input_unread(const char *bytes, size_t n) { tt::ScopedLock l(qlock); pending.append(bytes, n); }
+void tt_console_input_unread(const char *bytes, size_t n) { tt::ScopedLock l(qlock); pending.append(bytes, n); signal_wake(); }
 namespace {
 /* turn the pending bytes into key records; a lone ESC is a key only once nothing follows it */
 void parse_pending(bool flush_escape)
@@ -162,7 +181,19 @@ void parse_pending(bool flush_escape)
     }
     pending.erase(0, i);
 }
-void on_winch(int) { resized = 1; }
+void on_winch(int)
+{
+    int saved = errno;
+    resized = 1;
+    int fd = __atomic_load_n(&wake_efd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) {
+        uint64_t one = 1;
+        ssize_t r;
+        do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+        (void)r;
+    }
+    errno = saved;
+}
 void ensure_winch()
 {
     static bool done;
@@ -184,45 +215,76 @@ void window_event_if_resized()
     r.Event.Size.X = (short)ws.ws_col; r.Event.Size.Y = (short)ws.ws_row;
     queue.push_back(r);
 }
-/* raw terminal while reading events (canonical input would hold keys until Enter) */
-struct raw_tty {
-    struct termios old; bool ok;
-    raw_tty() : ok(!tcgetattr(0, &old))
-    {
-        if (!ok) return;
-        struct termios t = old;
-        t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-        if (!(tt_console_input_mode() & ENABLE_PROCESSED_INPUT)) t.c_lflag &= ~(tcflag_t)ISIG;   /* Ctrl+C as a key */
-        t.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
-        t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
-        tcsetattr(0, TCSANOW, &t);
-    }
-    ~raw_tty() { if (ok) tcsetattr(0, TCSANOW, &old); }
-};
-/* read what the terminal has (waiting up to timeout_ms for the first byte) and parse it; false: CancelSynchronousIo
- * ended the wait */
-bool pump(int timeout_ms)
+/* raw terminal while reading events (canonical input would hold keys until Enter), refcounted under qlock */
+int raw_refs = 0;
+struct termios raw_saved;
+bool raw_saved_ok = false;
+void raw_tty_acquire_locked()
+{
+    if (raw_refs++ != 0) return;
+    raw_saved_ok = !tcgetattr(0, &raw_saved);
+    if (!raw_saved_ok) return;
+    struct termios t = raw_saved;
+    t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    if (!(tt_console_input_mode() & ENABLE_PROCESSED_INPUT)) t.c_lflag &= ~(tcflag_t)ISIG;   /* Ctrl+C as a key */
+    t.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
+    t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
+    tcsetattr(0, TCSANOW, &t);
+}
+void raw_tty_release_locked()
+{
+    if (--raw_refs == 0 && raw_saved_ok) tcsetattr(0, TCSANOW, &raw_saved);
+}
+/* read what the terminal has (waiting up to timeout_ms for the first byte) and parse it; called and returns with
+ * qlock held, unlocking qlock across blocking poll/read so concurrent WriteConsoleInput wakes us via wake_efd;
+ * false: CancelSynchronousIo ended the wait */
+bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
 {
     ensure_winch();
+    int wfd = get_wake_fd();
+    if (queue.empty() && timeout_ms != 0) drain_wake();
     window_event_if_resized();
-    raw_tty raw;
-    struct pollfd pf = { 0, POLLIN, 0 };
+    if (!pending.empty()) parse_pending(true);
     bool had = !queue.empty();
+    if (had && timeout_ms != 0) return true;
+    bool poll_fd0 = !(skip_fd0 && *skip_fd0);
+    if (!poll_fd0 && (had || timeout_ms == 0 || wfd < 0)) return true;
+    raw_tty_acquire_locked();
+    pthread_mutex_unlock(&qlock);
+
+    struct pollfd pf[2];
+    nfds_t nfds = 0;
+    if (poll_fd0) pf[nfds++] = { 0, POLLIN, 0 };
+    if (!had && timeout_ms != 0 && wfd >= 0) pf[nfds++] = { wfd, POLLIN, 0 };
     tt::SyncIo sio(!had && timeout_ms);
-    int pr = sio.poll(&pf, 1, had ? 0 : timeout_ms);
-    if (pr < 0 && errno == ECANCELED) return false;
-    if (pr > 0 && (pf.revents & POLLIN)) {
-        char buf[256];
-        ssize_t n;
-        for (;;) {
-            n = read(0, buf, sizeof buf);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            pending.append(buf, (size_t)n);
+    int pr = sio.poll(pf, nfds, had ? 0 : timeout_ms);
+    if (pr < 0 && errno == ECANCELED) {
+        pthread_mutex_lock(&qlock);
+        raw_tty_release_locked();
+        return false;
+    }
+    std::string chunk;
+    if (poll_fd0 && pr > 0) {
+        if (pf[0].revents & POLLIN) {
+            char buf[256];
+            ssize_t n;
+            for (;;) {
+                n = read(0, buf, sizeof buf);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                chunk.append(buf, (size_t)n);
+            }
+        } else if (skip_fd0 && (pf[0].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            *skip_fd0 = true;
         }
     }
+
+    pthread_mutex_lock(&qlock);
+    if (!chunk.empty()) pending.append(chunk);
     bool lone_esc = pending.size() == 1 && pending[0] == 0x1B;
-    if (lone_esc) {                                                       /* ESC: a key unless a sequence follows within 30 ms */
+    if (lone_esc && poll_fd0) {                                           /* ESC: a key unless a sequence follows within 30 ms */
+        pthread_mutex_unlock(&qlock);
+        struct pollfd epf = { 0, POLLIN, 0 };
         struct timespec dl = {};
         clock_gettime(CLOCK_MONOTONIC, &dl);
         int64_t end_ms = (int64_t)dl.tv_sec * 1000 + dl.tv_nsec / 1000000 + 30;
@@ -232,19 +294,21 @@ bool pump(int timeout_ms)
             clock_gettime(CLOCK_MONOTONIC, &now);
             int rem = (int)(end_ms - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000));
             if (rem < 0) rem = 0;
-            ep = poll(&pf, 1, rem);
+            ep = poll(&epf, 1, rem);
             if (ep < 0 && errno == EINTR) continue;
             break;
         }
-        if (ep > 0) {
-            char buf[64];
-            ssize_t n;
+        char buf[64];
+        ssize_t n = 0;
+        if (ep > 0 && (epf.revents & POLLIN)) {
             do { n = read(0, buf, sizeof buf); } while (n < 0 && errno == EINTR);
-            if (n > 0) pending.append(buf, (size_t)n);
         }
+        pthread_mutex_lock(&qlock);
+        if (n > 0) pending.append(buf, (size_t)n);
     }
     parse_pending(true);
     window_event_if_resized();
+    raw_tty_release_locked();
     return true;
 }
 
@@ -272,8 +336,9 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
     if (!n) return TRUE;
     tt::ScopedLock l(qlock);
     if (remove) {   /* ReadConsoleInput waits for an event */
-        while (queue.empty()) if (!pump(-1)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
-    } else pump(0);
+        bool skip_fd0 = false;
+        while (queue.empty()) if (!pump_locked(-1, &skip_fd0)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
+    } else pump_locked(0);
     DWORD k = 0;
     for (; k < n && k < queue.size(); k++) { buf[k] = queue[k]; if (ansi) to_ansi(&buf[k]); }
     if (remove) queue.erase(queue.begin(), queue.begin() + k);
@@ -292,7 +357,7 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
     if (!input_handle(h)) return FALSE;
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(qlock);
-    pump(0);
+    pump_locked(0);
     *n = (DWORD)queue.size();
     return TRUE;
 }
@@ -302,6 +367,7 @@ static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
     tt::ScopedLock l(qlock);
     queue.clear(); pending.clear();
     tcflush(0, TCIFLUSH);
+    signal_wake();
     return TRUE;
 }
 static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done, bool ansi)
@@ -315,6 +381,7 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
         if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
         queue.push_back(r);
     }
+    if (n) signal_wake();
     *done = n;
     return TRUE;
 }

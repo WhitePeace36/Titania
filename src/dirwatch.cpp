@@ -86,6 +86,7 @@ static pthread_mutex_t dw_drain_lock = PTHREAD_MUTEX_INITIALIZER; /* lock order:
 static std::map<uint64_t, tt_dirwatch *> live;
 static uint32_t live_count = 0;
 static std::map<tt_object *, tt_dirwatch *> notify_handles;   /* FindFirstChangeNotification event objects */
+static uint32_t notify_count = 0;
 static uint64_t next_id = 1;
 static int ep = -1;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -214,23 +215,28 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
         DWORD used = 0;
         bool enum_dir = w->overflow || w->zero_buf || r.zero_buf;
         if (!enum_dir) {
-            BYTE *b = (BYTE *)r.buf; DWORD *prev_next = nullptr;
-            size_t i = 0;
-            for (; i < w->queue.size(); i++) {
-                const auto &[act, name] = w->queue[i];
-                DWORD off = (used + 3u) & ~3u;
-                DWORD raw_sz = (DWORD)(12 + name.size() * 2);
-                if (off + raw_sz > r.len) break;
-                if (off > used) memset(b + used, 0, off - used);
-                DWORD *rec = (DWORD *)(b + off);
-                if (prev_next) *prev_next = (DWORD)((BYTE *)rec - (BYTE *)prev_next);
-                rec[0] = 0; rec[1] = act; rec[2] = (DWORD)(name.size() * 2);
-                memcpy(rec + 3, name.data(), name.size() * 2);
-                prev_next = rec;
-                used = off + raw_sz;
+            if (!r.buf || !tt_mem_writable(r.buf, r.len)) {
+                enum_dir = true;
+                w->queue.clear();
+            } else {
+                BYTE *b = (BYTE *)r.buf; DWORD *prev_next = nullptr;
+                size_t i = 0;
+                for (; i < w->queue.size(); i++) {
+                    const auto &[act, name] = w->queue[i];
+                    DWORD off = (used + 3u) & ~3u;
+                    DWORD raw_sz = (DWORD)(12 + name.size() * 2);
+                    if (off + raw_sz > r.len) break;
+                    if (off > used) memset(b + used, 0, off - used);
+                    DWORD *rec = (DWORD *)(b + off);
+                    if (prev_next) *prev_next = (DWORD)((BYTE *)rec - (BYTE *)prev_next);
+                    rec[0] = 0; rec[1] = act; rec[2] = (DWORD)(name.size() * 2);
+                    memcpy(rec + 3, name.data(), name.size() * 2);
+                    prev_next = rec;
+                    used = off + raw_sz;
+                }
+                if (i == 0) { used = 0; enum_dir = true; }   /* not even one fits: the caller has to rescan */
+                w->queue.erase(w->queue.begin(), i ? w->queue.begin() + i : w->queue.end());
             }
-            if (i == 0) { used = 0; enum_dir = true; }   /* not even one fits: the caller has to rescan */
-            w->queue.erase(w->queue.begin(), i ? w->queue.begin() + i : w->queue.end());
         } else w->queue.clear();
         w->queued_bytes = 0;
         for (auto &q : w->queue) w->queued_bytes += rec_size(q.second);
@@ -322,16 +328,19 @@ static void complete_unlocked(const dw_completion &c)
             }
         }
     } else if (c.cb && c.thread) {
-        c.ov->InternalHigh = c.bytes;
-        __atomic_store_n(&c.ov->Internal, (ULONG_PTR)c.status, __ATOMIC_SEQ_CST);
-        tt_ov_wake_if_needed(c.ov);
+        if (c.ov && tt_mem_writable(c.ov, sizeof(OVERLAPPED_))) {
+            c.ov->InternalHigh = c.bytes;
+            __atomic_store_n(&c.ov->Internal, (ULONG_PTR)c.status, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(c.ov);
+        }
         apc_args *a = (apc_args *)malloc(sizeof *a);
         if (a) {
             *a = { c.cb, c.status == ST_CANCELLED ? 995u /* ERROR_OPERATION_ABORTED */ : 0u, c.bytes, c.ov };
             tt_queue_apc(c.thread->u.thread.t, apc_tramp, (ULONG_PTR)a);
         }
     } else if (c.ov) {
-        tt_overlapped_complete(c.owner, c.ov, (DWORD)c.status, c.bytes, false);
+        if (tt_mem_writable(c.ov, sizeof(OVERLAPPED_)))
+            tt_overlapped_complete(c.owner, c.ov, (DWORD)c.status, c.bytes, false);
     }
     if (c.thread) tt_object_release(c.thread);
     if (c.owner_ref && c.owner) tt_object_release(c.owner);
@@ -562,6 +571,9 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
                                             OVERLAPPED_ *ov, dw_cb cb)
 {
     if (!filter || (filter & ~0x17Fu) || (len && ((uintptr_t)buf & 3))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (len && (!buf || !tt_mem_writable(buf, len))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (ret && !tt_mem_writable(ret, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
@@ -608,7 +620,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (ov) return TRUE;   /* pending or already completed: the result arrives through the OVERLAPPED */
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
     if (sstatus == ST_CANCELLED) { tt_set_last_error(995); return FALSE; }
-    if (ret) *ret = sbytes;
+    if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = sbytes;
     return TRUE;
 }
 /* ReadDirectoryChangesExW: only ReadDirectoryNotifyInformation (class 1) */
@@ -704,7 +716,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE))
         syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
     NT_IOSB_ out_io = { { sstatus }, sbytes };
-    memcpy(iosb, &out_io, sizeof out_io);
+    if (tt_mem_writable(iosb, sizeof out_io)) memcpy(iosb, &out_io, sizeof out_io);
     return sstatus;
 }
 
@@ -744,7 +756,8 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     pthread_mutex_lock(&dw_lock);
     watch_register_locked(w);
     HANDLE h = tt_handle_alloc(ev);
-    if (h) notify_handles[ev] = w; else watch_free_locked(w, &comps, &ev_rel);
+    if (h) { notify_handles[ev] = w; __atomic_add_fetch(&notify_count, 1u, __ATOMIC_RELEASE); }
+    else watch_free_locked(w, &comps, &ev_rel);
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev_rel) tt_object_release(ev_rel);
@@ -773,6 +786,23 @@ static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)
     pthread_mutex_unlock(&dw_lock);
     return TRUE;
 }
+/* sync.cpp: last handle to a FindFirstChangeNotification event closed via CloseHandle */
+void tt_dirwatch_event_last_close(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&notify_count, __ATOMIC_ACQUIRE)) return;
+    std::vector<dw_completion> comps;
+    tt_object *ev = nullptr;
+    pthread_mutex_lock(&dw_lock);
+    auto it = notify_handles.find(o);
+    if (it != notify_handles.end()) {
+        watch_free_locked(it->second, &comps, &ev);
+        notify_handles.erase(it);
+        __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&dw_lock);
+    complete_all_unlocked(comps);
+    if (ev) tt_object_release(ev);
+}
 static WINAPI BOOL tt_FindCloseChangeNotification(HANDLE h)
 {
     tt::Ref ev_ref = tt::handle(h, TT_OBJ_EVENT);
@@ -787,19 +817,8 @@ static WINAPI BOOL tt_FindCloseChangeNotification(HANDLE h)
         return FALSE;
     }
 
-    std::vector<dw_completion> comps;
-    tt_object *ev = nullptr;
-    pthread_mutex_lock(&dw_lock);
-    if (__atomic_load_n(&ev_ref->handles, __ATOMIC_ACQUIRE) == 0) {
-        auto it = notify_handles.find(ev_ref.get());
-        if (it != notify_handles.end()) {
-            watch_free_locked(it->second, &comps, &ev);
-            notify_handles.erase(it);
-        }
-    }
-    pthread_mutex_unlock(&dw_lock);
-    complete_all_unlocked(comps);
-    if (ev) tt_object_release(ev);
+    if (__atomic_load_n(&ev_ref->handles, __ATOMIC_ACQUIRE) == 0)
+        tt_dirwatch_event_last_close(ev_ref.get());
     return TRUE;
 }
 

@@ -355,7 +355,9 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
     int op = (int)m.handle;
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
     hb_tt q; memcpy(&q, m.path, sizeof q);
-    if (m.op == HB_THREAD ? !tt_spawn_thread_caller_ok(sender) : q.il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;
+    DWORD il = q.il, rec;
+    if (m.op != HB_THREAD && tt_spawn_child_il(sender, &rec) && rec < il) il = rec;
+    if (m.op == HB_THREAD ? !tt_spawn_thread_caller_ok(sender) : il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;
     else if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) r.status = ERROR_NOT_SUPPORTED;   /* the other runtime's CONTEXT */
     else if (ctx_got != (has_ctx ? sizeof *ctx : 0)) r.status = ERROR_INVALID_PARAMETER;
     else if (m.op == HB_THREAD) {
@@ -517,6 +519,8 @@ bool serve(int c, bool need_pidfd)
         /* a debugger (debugapi.cpp): attach (the port in fd), query, break in; never for a process of a lower integrity
          * level, as HB_VM. The answer in r.handle. */
         uint32_t il; memcpy(&il, m.path, sizeof il);
+        DWORD rec;
+        if (tt_spawn_child_il(sender, &rec) && rec < il) il = rec;
         uint32_t out = 0;
         if (il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;   /* (fd closed below. Bug: it was not: a lower level
                                                                        * process could take all our fds, review 157 M1) */
@@ -1299,7 +1303,9 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
     if (out) *out = r.handle;
     if (op == TT_MT_INFO && info) memcpy(info, r.path, sizeof *info);
     if (op == TT_MT_LIST && list && n) {
+        uint32_t max_k = (uint32_t)(sizeof(r.path) / sizeof(*list));
         uint32_t k = r.handle < *n ? r.handle : *n;
+        if (k > max_k) k = max_k;
         memcpy(list, r.path, k * sizeof *list);
         *n = k;
     }

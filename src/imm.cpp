@@ -687,7 +687,8 @@ static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
     }
     if (!buf || !len) return (LONG)bytes.size();
     size_t n = bytes.size() < len ? bytes.size() : len;
-    memcpy(buf, bytes.data(), n);
+    if (n && !tt_mem_writable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return IMM_ERROR_GENERAL; }
+    if (n) memcpy(buf, bytes.data(), n);
     return (LONG)n;
 }
 static WINAPI LONG tt_ImmGetCompositionStringW(void *himc, DWORD index, void *buf, DWORD len) { return get_comp(himc, index, buf, len, false); }
@@ -697,8 +698,12 @@ static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, bool
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (index != SCS_SETSTR) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (clen > (1u << 20)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string s;
-    if (comp) s = ansi ? from_acp((const char *)comp, (int)clen) : std::u16string((const char16_t *)comp, clen / 2);
+    if (comp && clen) {
+        if (!tt_mem_readable(comp, clen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        s = ansi ? from_acp((const char *)comp, (int)clen) : std::u16string((const char16_t *)comp, clen / 2);
+    }
     while (!s.empty() && !s.back()) s.pop_back();
     {
         tt::ScopedLock l(imm_lock);

@@ -2005,3 +2005,10 @@ src/sync.cpp              ^(sync|fiber|wave_942|wave_965|wave_968|bench|mtbench)
 src/spawn.cpp             ^(process|wave_935|wave_968)\b
 src/threadpool.cpp        ^(sync|iocp|kernelext|wave_948|wave_968)\b
 src/ntdll_obj.cpp         ^(ntdll|sync|keyed_event_probe_508|wave_965|wave_968)\b
+# Wave 969: Deep Codebase Audit #7 Console / DirWatch / Handle Broker / IMM32 hardening
+tests/wave_969.c          ^wave_969\b
+src/console_input.cpp     ^(console|wave_969)\b
+src/console_output.cpp    ^(console|codepage|wave_969)\b
+src/dirwatch.cpp          ^(dirwatch|wave_969)\b
+src/hbroker.cpp           ^(process|threads|wave_969)\b
+src/imm.cpp               ^(ime|wave_969)\b

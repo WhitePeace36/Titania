@@ -21,6 +21,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -42,10 +43,13 @@ constexpr int CSB_KIND = 0x43534231;   /* "CSB1": TT_OBJ_CUSTOM kind of a screen
 const DWORD default_colors[16] = { 0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
                                    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff };
 
+constexpr size_t MAX_CONSOLE_CELLS = 4u * 1024u * 1024u;
+constexpr size_t MAX_ANSI_CONVERT = 16u * 1024u * 1024u;
+
 struct Cell { WCHAR ch; WORD attr; };
 struct Buffer {
     int w = 80, h = 25;
-    std::vector<Cell> cells;   /* rows in a ring starting at row `top`: scrolling moves no memory */
+    Cell *cells = nullptr;   /* rows in a ring starting at row `top`: scrolling moves no memory */
     int top = 0;
     int cx = 0, cy = 0;
     WORD attr = 0x07, popup = 0xF5;
@@ -57,14 +61,21 @@ struct Buffer {
     int fd = -1;        /* the terminal it is drawn on while active */
     bool primary = false;
     int refs = 1;       /* handle references under console lock */
-    void resize(int nw, int nh)
+    ~Buffer() { free(cells); }
+    bool resize(int nw, int nh)
     {
-        std::vector<Cell> n((size_t)nw * nh, Cell{ ' ', attr });
+        if (nw <= 0 || nh <= 0) return false;
+        size_t total = (size_t)nw * (size_t)nh;
+        if (total > MAX_CONSOLE_CELLS) return false;
+        Cell *n = (Cell *)malloc(total * sizeof(Cell));
+        if (!n) return false;
+        for (size_t i = 0; i < total; i++) n[i] = Cell{ ' ', attr };
         for (int y = 0; y < h && y < nh; y++) for (int x = 0; x < w && x < nw; x++) n[(size_t)y * nw + x] = at(x, y);
-        cells.swap(n); w = nw; h = nh; top = 0;
+        free(cells); cells = n; w = nw; h = nh; top = 0;
         if (cx >= w) cx = w - 1;
         if (cy >= h) cy = h - 1;
         window = { 0, 0, (short)(w - 1), (short)(h - 1) };
+        return true;
     }
     Cell &at(int x, int y) { return cells[(size_t)((top + y) % h) * w + x]; }
 };
@@ -185,9 +196,14 @@ bool query_cursor(int fd, int *x, int *y)
 
 Buffer *new_buffer(int w, int h)
 {
-    Buffer *b = new Buffer;
+    if (w <= 0 || h <= 0 || (size_t)w * (size_t)h > MAX_CONSOLE_CELLS) { w = 80; h = 25; }
+    size_t total = (size_t)w * (size_t)h;
+    Buffer *b = new (std::nothrow) Buffer;
+    if (!b) return nullptr;
+    b->cells = (Cell *)malloc(total * sizeof(Cell));
+    if (!b->cells) { delete b; return nullptr; }
     memcpy(b->colors, default_colors, sizeof b->colors);
-    b->cells.assign((size_t)w * h, Cell{ ' ', b->attr });
+    for (size_t i = 0; i < total; i++) b->cells[i] = Cell{ ' ', b->attr };
     b->w = w; b->h = h;
     b->window = { 0, 0, (short)(w - 1), (short)(h - 1) };
     return b;
@@ -198,8 +214,9 @@ Buffer *primary(int fd)
     if (!primary_buf) {
         struct winsize ws = {};
         int w = 80, h = 25;
-        if (!ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) { w = ws.ws_col; h = ws.ws_row; }
+        if (!ioctl(fd, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row && (size_t)ws.ws_col * (size_t)ws.ws_row <= MAX_CONSOLE_CELLS) { w = ws.ws_col; h = ws.ws_row; }
         primary_buf = new_buffer(w, h);
+        if (!primary_buf) return nullptr;
         primary_buf->primary = true;
         primary_buf->fd = fd;
         int x, y;
@@ -296,7 +313,33 @@ bool check_count(void *count)
 /* a console A function's text, or bytes written to the terminal: the console output code page */
 /* one cell's character for a console A function (a double-byte one does not fit: '?') */
 char to_ansi_cell(WCHAR w) { char b[4]; return w < 0x80 ? (char)w : tt_utf16_to_mb(tt_console_cp(true), &w, 1, b, 4) == 1 ? b[0] : '?'; }
-std::vector<WCHAR> from_ansi(const char *s, size_t n) { std::vector<WCHAR> w(n + 1); int k = n ? tt_mb_to_utf16(tt_console_cp(true), s, (int)n, w.data(), (int)n + 1) : 0; w.resize(k > 0 ? (size_t)k : 0); return w; }
+WCHAR from_ansi_char(char ch)
+{
+    WCHAR w = 0;
+    int k = tt_mb_to_utf16(tt_console_cp(true), &ch, 1, &w, 1);
+    return k > 0 ? w : (WCHAR)(unsigned char)ch;
+}
+struct AnsiBuf {
+    WCHAR *data = nullptr;
+    size_t len = 0;
+    ~AnsiBuf() { free(data); }
+    AnsiBuf() = default;
+    AnsiBuf(const AnsiBuf &) = delete;
+    AnsiBuf &operator=(const AnsiBuf &) = delete;
+};
+/* non-throwing ANSI -> UTF-16 conversion; caps at MAX_ANSI_CONVERT so n == UINT32_MAX can never wrap or OOM */
+bool from_ansi_safe(const char *s, size_t n, AnsiBuf *out)
+{
+    out->data = nullptr; out->len = 0;
+    if (!n || !s) return true;
+    if (n > MAX_ANSI_CONVERT) n = MAX_ANSI_CONVERT;
+    WCHAR *w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!w) return false;
+    int k = tt_mb_to_utf16(tt_console_cp(true), s, (int)n, w, (int)(n + 1));
+    out->data = w;
+    out->len = k > 0 ? (size_t)k : 0;
+    return true;
+}
 
 }   /* namespace */
 
@@ -314,47 +357,66 @@ int tt_console_buffer_kind(HANDLE h) { return tt_console_buffer_kind_ref(h, null
 void tt_console_written(int fd, const void *buf, size_t n)
 {
     static int tty[3] = { -1, -1, -1 };
-    if (fd < 1 || fd > 2) return;
+    if (fd < 1 || fd > 2 || !buf || !n) return;
     if (tty[fd] < 0) tty[fd] = isatty(fd) ? 1 : 0;
     if (!tty[fd]) return;
+    if (n > MAX_ANSI_CONVERT) n = MAX_ANSI_CONVERT;
+    extern __thread bool tt_console_raw;
+    AnsiBuf w;
+    WCHAR *raw_u = nullptr;
+    const WCHAR *wdata = nullptr;
+    size_t wlen = 0;
+    if (tt_console_raw) {
+        raw_u = tt_u2w((const char *)buf, (int)n);
+        if (!raw_u) return;
+        wdata = raw_u;
+        wlen = tt_wcslen(raw_u);
+    } else {
+        if (!from_ansi_safe((const char *)buf, n, &w)) return;
+        wdata = w.data;
+        wlen = w.len;
+    }
     tt::ScopedLock l(lock);
     Buffer *b = primary(fd);
-    extern __thread bool tt_console_raw;
-    std::vector<WCHAR> w;
-    if (tt_console_raw) { WCHAR *u = tt_u2w((const char *)buf, (int)n); for (WCHAR *p = u; p && *p; p++) w.push_back(*p); free(u); }   /* WriteConsoleW's UTF-8 */
-    else w = from_ansi((const char *)buf, n);
-    int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
-    put_text(b, w.data(), w.size(), &x0, &y0, &x1, &y1);
+    if (b && wdata && wlen) {
+        int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+        put_text(b, wdata, wlen, &x0, &y0, &x1, &y1);
+    }
+    free(raw_u);
 }
 /* file.cpp: WriteFile on an off-screen buffer handle; false when h is no screen buffer */
 bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written, BOOL *ok)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != CSB_KIND) return false;
-    tt::ScopedLock l(lock);
-    Buffer *b = (Buffer *)o->u.custom.data;
-    std::vector<WCHAR> w = from_ansi((const char *)buf, n);
-    int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
-    put_text(b, w.data(), w.size(), &x0, &y0, &x1, &y1);
-    if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
-    if (written) *written = n;
+    if (written && !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); *ok = FALSE; return true; }
+    size_t conv_n = n > MAX_ANSI_CONVERT ? MAX_ANSI_CONVERT : (size_t)n;
+    if (conv_n && (!buf || !tt_mem_readable(buf, conv_n))) { tt_set_last_error(ERROR_NOACCESS); *ok = FALSE; return true; }
+    AnsiBuf w;
+    if (!from_ansi_safe((const char *)buf, conv_n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); *ok = FALSE; return true; }
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = (Buffer *)o->u.custom.data;
+        int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+        if (w.data && w.len) put_text(b, w.data, w.len, &x0, &y0, &x1, &y1);
+        if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
+    }
+    if (written) *written = (DWORD)conv_n;
     *ok = TRUE;
     return true;
 }
 
 /* ================================================================== API */
 
-static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *written, void *reserved)
+static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *written, void *reserved)
 {
     (void)reserved;
-    if (written) *written = 0;
-    if (!s && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(lock);
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (o && o->u.custom.kind == CSB_KIND) {   /* an off-screen buffer: the model only (drawn if active) */
         Buffer *b = (Buffer *)o->u.custom.data;
         int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
-        put_text(b, s, n, &x0, &y0, &x1, &y1);
+        if (n) put_text(b, s, n, &x0, &y0, &x1, &y1);
         if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
         if (written) *written = n;
         return TRUE;
@@ -370,6 +432,7 @@ static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *wr
     static wf_t wf;
     if (!wf) wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
     char *u = tt_w2u(s, (int)n);
+    if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD x;
     extern __thread bool tt_console_raw;
     tt_console_raw = true;   /* UTF-8 for the terminal as it is, whatever the console code page */
@@ -379,11 +442,40 @@ static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *wr
     if (ok && written) *written = n;
     return ok;
 }
+static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *written, void *reserved)
+{
+    if (written) {
+        if (!tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        *written = 0;
+    }
+    if (!s && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WCHAR *copy = nullptr;
+    if (n) {
+        if ((size_t)n > MAX_ANSI_CONVERT / sizeof(WCHAR)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        copy = (WCHAR *)malloc((size_t)n * sizeof(WCHAR));
+        if (!copy) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        memcpy(copy, s, (size_t)n * sizeof(WCHAR));
+    }
+    DWORD wn = 0;
+    BOOL ok = write_console_w_host(h, copy ? copy : (const WCHAR *)u"", n, &wn, reserved);
+    free(copy);
+    if (ok && written) *written = wn;
+    return ok;
+}
 static WINAPI BOOL tt_WriteConsoleA(HANDLE h, const char *s, DWORD n, DWORD *written, void *reserved)
 {
-    std::vector<WCHAR> w = from_ansi(s ? s : "", s ? n : 0);
+    if (written) {
+        if (!tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        *written = 0;
+    }
+    if (!s && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((size_t)n > MAX_ANSI_CONVERT) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (n && !tt_mem_readable(s, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    AnsiBuf w;
+    if (!from_ansi_safe(s, n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD wn = 0;
-    BOOL ok = tt_WriteConsoleW(h, w.data(), (DWORD)w.size(), &wn, reserved);
+    BOOL ok = write_console_w_host(h, w.data ? w.data : (const WCHAR *)u"", (DWORD)w.len, &wn, reserved);
     if (written) *written = ok ? n : 0;
     return ok;
 }
@@ -391,43 +483,60 @@ static WINAPI BOOL tt_WriteConsoleA(HANDLE h, const char *s, DWORD n, DWORD *wri
 static WINAPI BOOL tt_GetConsoleScreenBufferInfo(HANDLE h, CSBI_ *i)
 {
     if (!i) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
-    i->dwSize = { (short)b->w, (short)b->h };
-    i->dwCursorPosition = { (short)b->cx, (short)b->cy };
-    i->wAttributes = b->attr;
-    i->srWindow = b->window;
-    i->dwMaximumWindowSize = { (short)b->w, (short)b->h };
+    if (!tt_mem_writable(i, sizeof *i)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    CSBI_ out = {};
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        out.dwSize = { (short)b->w, (short)b->h };
+        out.dwCursorPosition = { (short)b->cx, (short)b->cy };
+        out.wAttributes = b->attr;
+        out.srWindow = b->window;
+        out.dwMaximumWindowSize = { (short)b->w, (short)b->h };
+    }
+    *i = out;
     return TRUE;
 }
 static WINAPI BOOL tt_GetConsoleScreenBufferInfoEx(HANDLE h, CSBIEX_ *i)
 {
-    if (!i || i->cbSize != sizeof *i) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
-    i->dwSize = { (short)b->w, (short)b->h };
-    i->dwCursorPosition = { (short)b->cx, (short)b->cy };
-    i->wAttributes = b->attr;
-    i->srWindow = b->window;
-    i->dwMaximumWindowSize = { (short)b->w, (short)b->h };
-    i->wPopupAttributes = b->popup;
-    i->bFullscreenSupported = FALSE;
-    memcpy(i->ColorTable, b->colors, sizeof b->colors);
+    if (!i) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(i, sizeof i->cbSize) || !tt_mem_writable(i, sizeof *i)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (i->cbSize != sizeof *i) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    CSBIEX_ out = {};
+    out.cbSize = sizeof out;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        out.dwSize = { (short)b->w, (short)b->h };
+        out.dwCursorPosition = { (short)b->cx, (short)b->cy };
+        out.wAttributes = b->attr;
+        out.srWindow = b->window;
+        out.dwMaximumWindowSize = { (short)b->w, (short)b->h };
+        out.wPopupAttributes = b->popup;
+        out.bFullscreenSupported = FALSE;
+        memcpy(out.ColorTable, b->colors, sizeof b->colors);
+    }
+    *i = out;
     return TRUE;
 }
 static WINAPI BOOL tt_SetConsoleScreenBufferInfoEx(HANDLE h, const CSBIEX_ *i)
 {
-    if (!i || i->cbSize != sizeof *i) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!i) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(i, sizeof *i)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    CSBIEX_ in = *i;
+    if (in.cbSize != sizeof in) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
-    if (i->dwSize.X <= 0 || i->dwSize.Y <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (i->dwSize.X != b->w || i->dwSize.Y != b->h) b->resize(i->dwSize.X, i->dwSize.Y);
-    if (i->dwCursorPosition.X >= 0 && i->dwCursorPosition.X < b->w && i->dwCursorPosition.Y >= 0 && i->dwCursorPosition.Y < b->h) { b->cx = i->dwCursorPosition.X; b->cy = i->dwCursorPosition.Y; }
-    b->attr = i->wAttributes; b->popup = i->wPopupAttributes;
-    memcpy(b->colors, i->ColorTable, sizeof b->colors);
+    if (in.dwSize.X <= 0 || in.dwSize.Y <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (in.dwSize.X != b->w || in.dwSize.Y != b->h) {
+        if (!b->resize(in.dwSize.X, in.dwSize.Y)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    if (in.dwCursorPosition.X >= 0 && in.dwCursorPosition.X < b->w && in.dwCursorPosition.Y >= 0 && in.dwCursorPosition.Y < b->h) { b->cx = in.dwCursorPosition.X; b->cy = in.dwCursorPosition.Y; }
+    b->attr = in.wAttributes; b->popup = in.wPopupAttributes;
+    memcpy(b->colors, in.ColorTable, sizeof b->colors);
     draw_all(b);
     return TRUE;
 }
@@ -459,20 +568,30 @@ static WINAPI BOOL tt_SetConsoleCursorPosition(HANDLE h, COORD_ c)
 }
 static WINAPI BOOL tt_GetConsoleCursorInfo(HANDLE h, CURSOR_INFO_ *ci)
 {
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
-    if (!ci) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
-    ci->dwSize = b->cursor_size; ci->bVisible = b->cursor_visible;
+    if (ci && !tt_mem_writable(ci, sizeof *ci)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    CURSOR_INFO_ out = {};
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        if (!ci) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
+        out.dwSize = b->cursor_size; out.bVisible = b->cursor_visible;
+    }
+    *ci = out;
     return TRUE;
 }
 static WINAPI BOOL tt_SetConsoleCursorInfo(HANDLE h, const CURSOR_INFO_ *ci)
 {
+    CURSOR_INFO_ in = {};
+    if (ci) {
+        if (!tt_mem_readable(ci, sizeof *ci)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        in = *ci;
+    }
     tt::ScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
-    if (!ci || ci->dwSize < 1 || ci->dwSize > 100) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    b->cursor_size = ci->dwSize; b->cursor_visible = ci->bVisible != 0;
+    if (!ci || in.dwSize < 1 || in.dwSize > 100) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    b->cursor_size = in.dwSize; b->cursor_visible = in.bVisible != 0;
     flush(b, b->cursor_visible ? "\033[?25h" : "\033[?25l");
     return TRUE;
 }
@@ -489,115 +608,215 @@ template <class F> static DWORD each_cell(Buffer *b, COORD_ c, DWORD n, F fn)
 static BOOL fill(HANDLE h, bool chars, WCHAR ch, WORD attr, DWORD n, COORD_ c, DWORD *done)
 {
     if (!check_count(done)) return FALSE;
+    if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *done = 0;
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
-    *done = each_cell(b, c, n, [&](Cell &cell, DWORD) { if (chars) cell.ch = ch; else cell.attr = attr; });
-    if (*done) { int last = c.Y * b->w + c.X + (int)*done - 1; draw(b, 0, c.Y, b->w - 1, last / b->w); }
+    DWORD wrote = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        wrote = each_cell(b, c, n, [&](Cell &cell, DWORD) { if (chars) cell.ch = ch; else cell.attr = attr; });
+        if (wrote) { int last = c.Y * b->w + c.X + (int)wrote - 1; draw(b, 0, c.Y, b->w - 1, last / b->w); }
+    }
+    *done = wrote;
     return TRUE;
 }
 static WINAPI BOOL tt_FillConsoleOutputCharacterW(HANDLE h, WCHAR ch, DWORD n, COORD_ c, DWORD *done) { return fill(h, true, ch, 0, n, c, done); }
 static WINAPI BOOL tt_FillConsoleOutputCharacterA(HANDLE h, char ch, DWORD n, COORD_ c, DWORD *done)
 {
-    std::vector<WCHAR> w = from_ansi(&ch, 1);
-    return fill(h, true, w.empty() ? (WCHAR)(unsigned char)ch : w[0], 0, n, c, done);
+    return fill(h, true, from_ansi_char(ch), 0, n, c, done);
 }
 static WINAPI BOOL tt_FillConsoleOutputAttribute(HANDLE h, WORD a, DWORD n, COORD_ c, DWORD *done) { return fill(h, false, 0, a, n, c, done); }
 
+static BOOL write_cells_host(HANDLE h, const WCHAR *chars, const WORD *attrs, DWORD n, COORD_ c, DWORD *done)
+{
+    DWORD wrote = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        wrote = each_cell(b, c, n, [&](Cell &cell, DWORD k) { if (chars) cell.ch = chars[k]; else cell.attr = attrs[k]; });
+        if (wrote) { int last = c.Y * b->w + c.X + (int)wrote - 1; draw(b, 0, c.Y, b->w - 1, last / b->w); }
+    }
+    *done = wrote;
+    return TRUE;
+}
 static BOOL write_cells(HANDLE h, const WCHAR *chars, const WORD *attrs, DWORD n, COORD_ c, DWORD *done)
 {
     if (!check_count(done)) return FALSE;
+    if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *done = 0;
     if (n && !chars && !attrs) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
-    *done = each_cell(b, c, n, [&](Cell &cell, DWORD k) { if (chars) cell.ch = chars[k]; else cell.attr = attrs[k]; });
-    if (*done) { int last = c.Y * b->w + c.X + (int)*done - 1; draw(b, 0, c.Y, b->w - 1, last / b->w); }
-    return TRUE;
+    size_t avail = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        if (c.X >= 0 && c.Y >= 0 && c.X < b->w && c.Y < b->h)
+            avail = (size_t)b->w * b->h - ((size_t)c.Y * b->w + c.X);
+    }
+    size_t count = (size_t)n < avail ? (size_t)n : avail;
+    if (!count) return TRUE;
+    const void *src = chars ? (const void *)chars : (const void *)attrs;
+    if (!tt_mem_readable(src, count * sizeof(WORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    WORD *host = (WORD *)malloc(count * sizeof(WORD));
+    if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(host, src, count * sizeof(WORD));
+    BOOL ok = write_cells_host(h, chars ? (const WCHAR *)host : nullptr, attrs ? host : nullptr, (DWORD)count, c, done);
+    free(host);
+    return ok;
 }
 static WINAPI BOOL tt_WriteConsoleOutputCharacterW(HANDLE h, const WCHAR *s, DWORD n, COORD_ c, DWORD *done)
 {
-    if (n && !s) { if (done) *done = 0; tt_set_last_error(12); return FALSE; }
+    if (!check_count(done)) return FALSE;
+    if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *done = 0;
+    if (n && !s) { tt_set_last_error(12); return FALSE; }
     return write_cells(h, s ? s : (const WCHAR *)u"", nullptr, n, c, done);
 }
 static WINAPI BOOL tt_WriteConsoleOutputCharacterA(HANDLE h, const char *s, DWORD n, COORD_ c, DWORD *done)
 {
-    if (n && !s) { if (done) *done = 0; tt_set_last_error(12); return FALSE; }
-    std::vector<WCHAR> w = from_ansi(s ? s : "", s ? n : 0);
-    BOOL ok = write_cells(h, w.data(), nullptr, (DWORD)w.size(), c, done);
-    return ok;
+    if (!check_count(done)) return FALSE;
+    if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *done = 0;
+    if (n && !s) { tt_set_last_error(12); return FALSE; }
+    size_t avail = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        if (c.X >= 0 && c.Y >= 0 && c.X < b->w && c.Y < b->h)
+            avail = (size_t)b->w * b->h - ((size_t)c.Y * b->w + c.X);
+    }
+    if (!n || !avail) return TRUE;
+    size_t max_in = avail * 4;
+    if (max_in > MAX_ANSI_CONVERT) max_in = MAX_ANSI_CONVERT;
+    size_t in_n = (size_t)n < max_in ? (size_t)n : max_in;
+    if (!tt_mem_readable(s, in_n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    AnsiBuf w;
+    if (!from_ansi_safe(s, in_n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return write_cells_host(h, w.data ? w.data : (const WCHAR *)u"", nullptr, (DWORD)w.len, c, done);
 }
 static WINAPI BOOL tt_WriteConsoleOutputAttribute(HANDLE h, const WORD *a, DWORD n, COORD_ c, DWORD *done)
 {
-    if (n && !a) { if (done) *done = 0; tt_set_last_error(12); return FALSE; }
+    if (!check_count(done)) return FALSE;
+    if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *done = 0;
+    if (n && !a) { tt_set_last_error(12); return FALSE; }
     static const WORD none = 0;
     return write_cells(h, nullptr, a ? a : &none, n, c, done);
 }
 
-static BOOL read_cells(HANDLE h, WCHAR *chars, WORD *attrs, DWORD n, COORD_ c, DWORD *done)
+static BOOL read_cells(HANDLE h, void *out, bool chars, bool ansi, DWORD n, COORD_ c, DWORD *done)
 {
     if (!check_count(done)) return FALSE;
+    if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *done = 0;
-    if (n && !chars && !attrs) { tt_set_last_error(12); return FALSE; }
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
-    *done = each_cell(b, c, n, [&](Cell &cell, DWORD k) { if (chars) chars[k] = cell.ch; else attrs[k] = cell.attr; });
+    if (n && !out) { tt_set_last_error(12); return FALSE; }
+    WORD *host = nullptr;
+    DWORD got = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        size_t avail = (c.X >= 0 && c.Y >= 0 && c.X < b->w && c.Y < b->h) ? (size_t)b->w * b->h - ((size_t)c.Y * b->w + c.X) : 0;
+        size_t count = (size_t)n < avail ? (size_t)n : avail;
+        if (count) {
+            host = (WORD *)malloc(count * sizeof(WORD));
+            if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            got = each_cell(b, c, (DWORD)count, [&](Cell &cell, DWORD k) { host[k] = chars ? (WORD)cell.ch : cell.attr; });
+        }
+    }
+    if (got) {
+        size_t bytes = ansi ? (size_t)got : (size_t)got * sizeof(WORD);
+        if (!tt_mem_writable(out, bytes)) { free(host); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (ansi) {
+            char *dst = (char *)out;
+            for (DWORD i = 0; i < got; i++) dst[i] = to_ansi_cell((WCHAR)host[i]);
+        } else {
+            memcpy(out, host, bytes);
+        }
+    }
+    free(host);
+    *done = got;
     return TRUE;
 }
-static WINAPI BOOL tt_ReadConsoleOutputCharacterW(HANDLE h, WCHAR *s, DWORD n, COORD_ c, DWORD *done)
-{
-    if (n && !s) { if (done) *done = 0; tt_set_last_error(12); return FALSE; }
-    return read_cells(h, s, nullptr, n, c, done);
-}
-static WINAPI BOOL tt_ReadConsoleOutputCharacterA(HANDLE h, char *s, DWORD n, COORD_ c, DWORD *done)
-{
-    if (n && !s) { if (done) *done = 0; tt_set_last_error(12); return FALSE; }
-    std::vector<WCHAR> w(n + 1);
-    if (!read_cells(h, w.data(), nullptr, n, c, done)) return FALSE;
-    for (DWORD i = 0; i < *done; i++) s[i] = to_ansi_cell(w[i]);
-    return TRUE;
-}
-static WINAPI BOOL tt_ReadConsoleOutputAttribute(HANDLE h, WORD *a, DWORD n, COORD_ c, DWORD *done)
-{
-    if (n && !a) { if (done) *done = 0; tt_set_last_error(12); return FALSE; }
-    return read_cells(h, nullptr, a, n, c, done);
-}
+static WINAPI BOOL tt_ReadConsoleOutputCharacterW(HANDLE h, WCHAR *s, DWORD n, COORD_ c, DWORD *done) { return read_cells(h, s, true, false, n, c, done); }
+static WINAPI BOOL tt_ReadConsoleOutputCharacterA(HANDLE h, char *s, DWORD n, COORD_ c, DWORD *done) { return read_cells(h, s, true, true, n, c, done); }
+static WINAPI BOOL tt_ReadConsoleOutputAttribute(HANDLE h, WORD *a, DWORD n, COORD_ c, DWORD *done) { return read_cells(h, a, false, false, n, c, done); }
 
 /* rectangle transfers between a CHAR_INFO array and the buffer; the region is clipped and returned */
 static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT_ *r, bool write, bool wide)
 {
     if (!ci || !r) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
+    if (!tt_mem_readable(r, sizeof *r) || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     SMALL_RECT_ want = *r;
+    int bw = 0, bh = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        bw = b->w; bh = b->h;
+    }
     int l0 = want.Left < 0 ? 0 : want.Left, t0 = want.Top < 0 ? 0 : want.Top;
-    int r0 = want.Right >= b->w ? b->w - 1 : want.Right, b0 = want.Bottom >= b->h ? b->h - 1 : want.Bottom;
+    int r0 = want.Right >= bw ? bw - 1 : want.Right, b0 = want.Bottom >= bh ? bh - 1 : want.Bottom;
     /* the part of the CHAR_INFO array available from (at) */
     r0 = r0 < l0 + (size.X - at.X) - 1 ? r0 : l0 + (size.X - at.X) - 1;
     b0 = b0 < t0 + (size.Y - at.Y) - 1 ? b0 : t0 + (size.Y - at.Y) - 1;
-    if (at.X < 0 || at.Y < 0 || at.X >= size.X || at.Y >= size.Y || r0 < l0 || b0 < t0) {
-        r->Right = (short)(r->Left - 1); r->Bottom = (short)(r->Top - 1);
+    if (size.X <= 0 || size.Y <= 0 || at.X < 0 || at.Y < 0 || at.X >= size.X || at.Y >= size.Y || r0 < l0 || b0 < t0) {
+        r->Right = (short)(want.Left - 1); r->Bottom = (short)(want.Top - 1);
         return TRUE;   /* nothing to transfer */
     }
-    for (int y = t0; y <= b0; y++)
-        for (int x = l0; x <= r0; x++) {
-            CHAR_INFO_ &c = ci[(size_t)(at.Y + y - t0) * size.X + (at.X + x - l0)];
-            Cell &cell = b->at(x, y);
-            if (write) {
-                WCHAR ch = c.Char.U;
-                if (!wide) { std::vector<WCHAR> w = from_ansi(&c.Char.A, 1); ch = w.empty() ? (WCHAR)(unsigned char)c.Char.A : w[0]; }
-                cell = Cell{ ch, c.Attributes };
-            } else {
-                if (wide) c.Char.U = cell.ch; else { c.Char.U = 0; c.Char.A = to_ansi_cell(cell.ch); }
-                c.Attributes = cell.attr;
-            }
+    size_t rw = (size_t)(r0 - l0 + 1), rh = (size_t)(b0 - t0 + 1);
+    if (rw == (size_t)size.X) {
+        CHAR_INFO_ *base = ci + (size_t)at.Y * size.X + at.X;
+        bool ok = write ? tt_mem_readable(base, rw * rh * sizeof(CHAR_INFO_)) : tt_mem_writable(base, rw * rh * sizeof(CHAR_INFO_));
+        if (!ok) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    } else {
+        for (size_t dy = 0; dy < rh; dy++) {
+            CHAR_INFO_ *row = ci + (size_t)(at.Y + dy) * size.X + at.X;
+            bool ok = write ? tt_mem_readable(row, rw * sizeof(CHAR_INFO_)) : tt_mem_writable(row, rw * sizeof(CHAR_INFO_));
+            if (!ok) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         }
+    }
+    CHAR_INFO_ *host = (CHAR_INFO_ *)malloc(rw * rh * sizeof(CHAR_INFO_));
+    if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (write) {
+        for (size_t dy = 0; dy < rh; dy++)
+            memcpy(host + dy * rw, ci + (size_t)(at.Y + dy) * size.X + at.X, rw * sizeof(CHAR_INFO_));
+    }
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) { free(host); return FALSE; }
+        if (r0 >= b->w) r0 = b->w - 1;
+        if (b0 >= b->h) b0 = b->h - 1;
+        if (r0 < l0 || b0 < t0) {
+            free(host);
+            r->Right = (short)(want.Left - 1); r->Bottom = (short)(want.Top - 1);
+            return TRUE;
+        }
+        for (int y = t0; y <= b0; y++)
+            for (int x = l0; x <= r0; x++) {
+                CHAR_INFO_ &c = host[(size_t)(y - t0) * rw + (size_t)(x - l0)];
+                Cell &cell = b->at(x, y);
+                if (write) {
+                    WCHAR ch = wide ? c.Char.U : from_ansi_char(c.Char.A);
+                    cell = Cell{ ch, c.Attributes };
+                } else {
+                    if (wide) c.Char.U = cell.ch; else { c.Char.U = 0; c.Char.A = to_ansi_cell(cell.ch); }
+                    c.Attributes = cell.attr;
+                }
+            }
+        if (write) draw(b, l0, t0, r0, b0);
+    }
+    if (!write) {
+        size_t copy_w = (size_t)(r0 - l0 + 1), copy_h = (size_t)(b0 - t0 + 1);
+        for (size_t dy = 0; dy < copy_h; dy++)
+            memcpy(ci + (size_t)(at.Y + dy) * size.X + at.X, host + dy * rw, copy_w * sizeof(CHAR_INFO_));
+    }
+    free(host);
     *r = { (short)l0, (short)t0, (short)r0, (short)b0 };
-    if (write) draw(b, l0, t0, r0, b0);
     return TRUE;
 }
 static WINAPI BOOL tt_WriteConsoleOutputW(HANDLE h, const CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT_ *r) { return rect_io(h, (CHAR_INFO_ *)ci, size, at, r, true, true); }
@@ -609,24 +828,32 @@ static WINAPI BOOL tt_ReadConsoleOutputA(HANDLE h, CHAR_INFO_ *ci, COORD_ size, 
 static BOOL scroll(HANDLE h, const SMALL_RECT_ *src, const SMALL_RECT_ *clip, COORD_ dest, const CHAR_INFO_ *fillc, bool wide)
 {
     if (!src || !fillc) { tt_set_last_error(12); return FALSE; }
+    if (!tt_mem_readable(src, sizeof *src) || !tt_mem_readable(fillc, sizeof *fillc) ||
+        (clip && !tt_mem_readable(clip, sizeof *clip))) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
+    SMALL_RECT_ s = *src;
+    SMALL_RECT_ clip_in = clip ? *clip : SMALL_RECT_{};
+    CHAR_INFO_ fill_in = *fillc;
     tt::ScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
-    SMALL_RECT_ s = *src;
     if (s.Left < 0) s.Left = 0;
     if (s.Top < 0) s.Top = 0;
     if (s.Right >= b->w) s.Right = (short)(b->w - 1);
     if (s.Bottom >= b->h) s.Bottom = (short)(b->h - 1);
     if (s.Right < s.Left || s.Bottom < s.Top) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    SMALL_RECT_ c = clip ? *clip : SMALL_RECT_{ 0, 0, (short)(b->w - 1), (short)(b->h - 1) };
+    SMALL_RECT_ c = clip ? clip_in : SMALL_RECT_{ 0, 0, (short)(b->w - 1), (short)(b->h - 1) };
     if (c.Left < 0) c.Left = 0;
     if (c.Top < 0) c.Top = 0;
     if (c.Right >= b->w) c.Right = (short)(b->w - 1);
     if (c.Bottom >= b->h) c.Bottom = (short)(b->h - 1);
-    WCHAR fch = fillc->Char.U;
-    if (!wide) { std::vector<WCHAR> w = from_ansi(&fillc->Char.A, 1); fch = w.empty() ? (WCHAR)(unsigned char)fillc->Char.A : w[0]; }
-    Cell f{ fch, fillc->Attributes };
-    std::vector<Cell> copy((size_t)b->w * b->h);
+    WCHAR fch = wide ? fill_in.Char.U : from_ansi_char(fill_in.Char.A);
+    Cell f{ fch, fill_in.Attributes };
+    size_t total = (size_t)b->w * (size_t)b->h;
+    if (total > MAX_CONSOLE_CELLS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    Cell *copy = (Cell *)malloc(total * sizeof(Cell));
+    if (!copy) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (int y = 0; y < b->h; y++) for (int x = 0; x < b->w; x++) copy[(size_t)y * b->w + x] = b->at(x, y);
     auto in = [](const SMALL_RECT_ &r, int x, int y) { return x >= r.Left && x <= r.Right && y >= r.Top && y <= r.Bottom; };
     /* clear the source (inside the clip), then place the copy at dest (inside the clip) */
@@ -637,6 +864,7 @@ static BOOL scroll(HANDLE h, const SMALL_RECT_ *src, const SMALL_RECT_ *clip, CO
             if (dx < 0 || dy < 0 || dx >= b->w || dy >= b->h || !in(c, dx, dy)) continue;
             b->at(dx, dy) = copy[(size_t)y * b->w + x];
         }
+    free(copy);
     draw(b, c.Left, c.Top, c.Right, c.Bottom);
     return TRUE;
 }
@@ -655,6 +883,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     if (primary_buf) { w = primary_buf->w; hgt = primary_buf->h; }
     else { struct winsize ws = {}; if (isatty(1) && !ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) { w = ws.ws_col; hgt = ws.ws_row; } }
     Buffer *b = new_buffer(w, hgt);
+    if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     b->mode = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;   /* a new buffer's mode: no VT processing (Windows) */
     if (isatty(1)) b->fd = 1; else if (isatty(2)) b->fd = 2;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -687,17 +916,22 @@ static WINAPI BOOL tt_SetConsoleScreenBufferSize(HANDLE h, COORD_ size)
     int ww = b->window.Right - b->window.Left + 1, wh = b->window.Bottom - b->window.Top + 1;
     if (size.X < ww || size.Y < wh) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     SMALL_RECT_ keep = b->window;
-    b->resize(size.X, size.Y);
+    if (!b->resize(size.X, size.Y)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     b->window = keep;
     return TRUE;
 }
 static WINAPI BOOL tt_SetConsoleWindowInfo(HANDLE h, BOOL absolute, const SMALL_RECT_ *r)
 {
+    SMALL_RECT_ in = {};
+    if (r) {
+        if (!tt_mem_readable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        in = *r;
+    }
     tt::ScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
     if (!r) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
-    SMALL_RECT_ n = absolute ? *r : SMALL_RECT_{ (short)(b->window.Left + r->Left), (short)(b->window.Top + r->Top), (short)(b->window.Right + r->Right), (short)(b->window.Bottom + r->Bottom) };
+    SMALL_RECT_ n = absolute ? in : SMALL_RECT_{ (short)(b->window.Left + in.Left), (short)(b->window.Top + in.Top), (short)(b->window.Right + in.Right), (short)(b->window.Bottom + in.Bottom) };
     if (n.Left < 0 || n.Top < 0 || n.Right >= b->w || n.Bottom >= b->h || n.Right < n.Left || n.Bottom < n.Top) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* a terminal's size is the user's: the window may move, not grow */
     if (b->fd >= 0 && (n.Right - n.Left != b->window.Right - b->window.Left || n.Bottom - n.Top != b->window.Bottom - b->window.Top) && b->primary) {
@@ -723,15 +957,21 @@ static void init_title();
 static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
 {
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(lock);
-    init_title();
-    size_t n = tt_wcslen(t);
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(t, 65536, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (n >= 1024) n = 1023;
-    memcpy(title, t, n * 2); title[n] = 0;
+    WCHAR copy[1024];
+    memcpy(copy, t, n * sizeof(WCHAR));
+    copy[n] = 0;
+    {
+        tt::ScopedLock l(lock);
+        init_title();
+        memcpy(title, copy, (n + 1) * sizeof(WCHAR));
+    }
     int fd = isatty(1) ? 1 : isatty(2) ? 2 : -1;
     if (fd >= 0) {
         std::string out = "\033]0;";
-        for (size_t i = 0; i < n; i++) if (t[i] >= 0x20) utf8(out, t[i]);
+        for (size_t i = 0; i < n; i++) if (copy[i] >= 0x20) utf8(out, copy[i]);
         out += "\007";
         size_t off = 0;
         while (off < out.size()) {
@@ -745,11 +985,16 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
 }
 static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
 {
+    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t len = 0;
-    if (!t || !tt_safe_cstrnlen(t, 65536, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<WCHAR> w = from_ansi(t, len);
-    w.push_back(0);
-    return tt_SetConsoleTitleW(w.data());
+    if (!tt_safe_strnlen(t, 1, 65536, &len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    AnsiBuf w;
+    if (!from_ansi_safe(t, len, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    WCHAR copy[1024];
+    size_t n = w.len < 1023 ? w.len : 1023;
+    if (n) memcpy(copy, w.data, n * sizeof(WCHAR));
+    copy[n] = 0;
+    return tt_SetConsoleTitleW(copy);
 }
 /* the title starts as the program's path (Windows' default) */
 static void init_title()
@@ -814,11 +1059,21 @@ HANDLE tt_console_open_conout(void)
 /* the output mode lives in the buffer (processed output and wrapping change how text lands) */
 bool tt_console_buffer_mode(HANDLE h, DWORD *get_mode, const DWORD *set_mode)
 {
-    tt::ScopedLock l(lock);
-    Buffer *b = buffer_of(h);
-    if (!b) return false;
-    if (get_mode) *get_mode = b->mode;
-    if (set_mode) b->mode = *set_mode;
+    if (get_mode && !tt_mem_writable(get_mode, sizeof *get_mode)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+    DWORD in = 0;
+    if (set_mode) {
+        if (!tt_mem_readable(set_mode, sizeof *set_mode)) { tt_set_last_error(ERROR_NOACCESS); return false; }
+        in = *set_mode;
+    }
+    DWORD out = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = buffer_of(h);
+        if (!b) return false;
+        out = b->mode;
+        if (set_mode) b->mode = in;
+    }
+    if (get_mode) *get_mode = out;
     return true;
 }
 

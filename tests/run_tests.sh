@@ -2195,6 +2195,11 @@ run "wave_966 (Wave 966: Path / UI Message-Loop / DirectInput / VirtualQuery / W
 
 run "wave_967 (Wave 967: Sweep Pack 18 Win11 parity across DNS/IPHlpApi/WinHTTP/WinINet/SSPI/Services/WTS/Power/Volume)" "WAVE_967 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_967.exe
 run "wave_968 (Wave 968: Sweep Pack 16 Win11 sync/timer/job/threadpool/keyed-event parity)" "WAVE_968 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_968.exe
+run "wave_969 (Wave 969: Audit #7 P0/P1 Console / DirWatch / Handle Broker / IMM32 hardening)" "WAVE_969 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_969.exe
+if command -v script >/dev/null 2>&1; then
+    run "wave_969 tty (Wave 969: concurrent ReadConsoleInput woken by WriteConsoleInput)" "WAVE_969 TTY OK" \
+        sh -c 'script -qefc "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_969.exe tty" /dev/null </dev/null'
+else skip "wave_969 tty" "script(1) not installed"; fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
