@@ -1103,7 +1103,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         /* 26 */ {  24, 8, 1, 0 },     /* MailslotQuery */
         /* 27 */ {   0, 4, 0, 0 },
         /* 28 */ {  16, 8, 1, 0 },     /* Compression */
-        /* 29 */ {  64, 4, 2, 0 },     /* ObjectId */
+        /* 29 */ {  72, 4, 2, 0 },     /* ObjectId */
         /* 30 */ {   0, 4, 0, 0 }, {   0, 4, 0, 0 },
         /* 32 */ {  40, 4, 2, 0 },     /* Quota */
         /* 33 */ {  16, 8, 2, 0 },     /* ReparsePoint */
@@ -1117,7 +1117,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         /* 44 */ {  24, 8, 3, 0 },     /* SfioReserve */
         /* 45 */ {  24, 4, 2, 0 },     /* SfioVolume */
         /* 46 */ {  24, 4, 1, 0 },     /* HardLink */
-        /* 47 */ {  16, 8, 1, 0 },     /* ProcessIdsUsingFile */
+        /* 47 */ { (uint8_t)(sizeof(ULONG_PTR) * 2), 8, 1, 0 }, /* ProcessIdsUsingFile */
         /* 48 */ {   8, 4, 1, 0 },     /* NormalizedName */
         /* 49 */ {   8, 4, 2, 0 },     /* NetworkPhysicalName */
         /* 50 */ {   0, 4, 0, 0 },
@@ -1135,10 +1135,10 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         /* 67 */ {   8, 4, 1, 0 },     /* StorageReserveId */
         /* 68 */ {  72, 8, 1, 0 },     /* Stat */
         /* 69 */ {   0, 4, 0, 0 },
-        /* 70 */ {   8, 4, 4, 0 },     /* MemoryPartition */
+        /* 70 */ {  96, 8, 1, 0 },     /* StatLx */
         /* 71 */ {   4, 4, 1, 0 },     /* CaseSensitive */
         /* 72 */ {   0, 4, 0, 0 }, {   0, 4, 0, 0 },
-        /* 74 */ {   4, 4, 1, 0 },     /* StatLx / KnownFolder */
+        /* 74 */ {   4, 4, 1, 0 },     /* KnownFolder */
         /* 75 */ {   4, 4, TT_64 ? 2 : 0, 0 }, /* CaseSensitiveForceAccessCheck (x64 only) */
     };
     if (cls < 0 || cls >= 76 || fq_tbl[cls].kind == 0) {
@@ -1174,9 +1174,6 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         io->Information = 0;
         return io->Status = o->u.file.is_dir ? ST_INVALID_PARAMETER : ST_INVALID_DEVICE_REQUEST;
     }
-    if (qd.kind == 4) {   /* FileMemoryPartitionInformation (70) */
-        return is_pipe ? ST_INVALID_PARAMETER : ST_ACCESS_DENIED;
-    }
     if (cls == 26) {   /* FileMailslotQueryInformation */
         if (o->u.file.fd < 0) {
             extern bool tt_mailslot_any(void);
@@ -1206,7 +1203,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         return io->Status = ST_SUCCESS;
     }
     if (is_pipe && (cls == 21 || cls == 22 || cls == 28 || cls == 34 || cls == 35 || cls == 46 ||
-                    cls == 48 || cls == 54 || cls == 59 || cls == 67 || cls == 68 || cls == 71 || cls == 74))
+                    cls == 48 || cls == 54 || cls == 59 || cls == 67 || cls == 68 || cls == 70 || cls == 71 || cls == 74))
         return ST_INVALID_PARAMETER;
     if (is_pipe && cls == 53) return (NTSTATUS_)0xC000000E;   /* STATUS_NO_SUCH_DEVICE */
     io->Information = 0;
@@ -1312,8 +1309,9 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         return io->Status = ST_SUCCESS;
     }
     case 47: {                                                                                          /* FileProcessIdsUsingFileInformation */
-        if (!need(16)) return io->Status;
-        memset(b, 0, 16);
+        constexpr ULONG sz47 = (ULONG)(sizeof(ULONG_PTR) * 2);
+        if (!need(sz47)) return io->Status;
+        memset(b, 0, sz47);
         *(ULONG *)b = 1;
         *(ULONG_PTR *)(b + sizeof(ULONG_PTR)) = (ULONG_PTR)getpid();
         break;
@@ -1337,9 +1335,10 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     }
     case 59: if (!need(24)) return io->Status; *(uint64_t *)b = vol_serial(h, fi); *(uint64_t *)(b + 8) = fi.st.st_ino; *(uint64_t *)(b + 16) = 0; break; /* FileIdInformation */
     case 67: if (!need(8)) return io->Status; memset(b, 0, 8); break;                                   /* FileStorageReserveIdInformation */
-    case 68: {                                                                                          /* FileStatInformation (72B) */
-        if (!need(72)) return io->Status;
-        memset(b, 0, 72);
+    case 68: case 70: {                                                                                 /* FileStatInformation (72B) / FileStatLxInformation (96B) */
+        ULONG sz = cls == 70 ? 96u : 72u;
+        if (!need(sz)) return io->Status;
+        memset(b, 0, sz);
         *(int64_t *)b = (int64_t)fi.st.st_ino;
         FBASIC bi; fill_basic(fi.st, fi.birth, fi.path, &bi);
         *(int64_t *)(b + 8) = bi.Creation; *(int64_t *)(b + 16) = bi.Access;
@@ -5263,8 +5262,11 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     }
     auto wow_rl = [&](SIZE_T v) { if (!TT_64 && ret) memcpy(ret, &v, sizeof v); };
     pid_t pid;
-    /* the working set also needs PROCESS_VM_READ (QueryWorkingSet's documented access) */
-    if (NTSTATUS_ st = vm_target(p, cls == 1 ? 0x410 : 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) {
+    /* the working set also needs PROCESS_VM_READ; MemoryBasicInformation (0) accepts QUERY_LIMITED too (Win11 26100) */
+    extern NTSTATUS tt_vm_target_nt_any(HANDLE p, DWORD need, pid_t *pid);
+    NTSTATUS_ qvm_st = cls == 0 ? (NTSTATUS_)tt_vm_target_nt_any(p, 0x1400u, &pid)
+                                : vm_target(p, cls == 1 ? 0x410 : 0x400 /* PROCESS_QUERY_INFORMATION */, &pid);
+    if (NTSTATUS_ st = qvm_st) {
         if (!TT_64) {
             if (cls == 2) wow_rl((SIZE_T)0xFFFFFFF8u);
             else if (cls == 0 || cls == 3 || cls == 7 || cls == 8) wow_rl(sizeof(MRI));

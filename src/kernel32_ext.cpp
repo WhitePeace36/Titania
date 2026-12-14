@@ -2254,7 +2254,11 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
          * PROCESS_VM_WRITE reaches NtWriteVirtualMemory and fails with STATUS_ACCESS_DENIED (ERROR_ACCESS_DENIED). */
         if (unprotect && st == (NTSTATUS)0xC0000022 && p != (HANDLE)(LONG_PTR)-1) {
             DWORD granted = tt_handle_access(p);
-            if (!granted || !(granted & 0x8 /* PROCESS_VM_OPERATION */)) st = (NTSTATUS)0xC0000005;
+            tt::Ref po = tt::handle(p, TT_OBJ_PROCESS);
+            vm_region rg;
+            bool self_writable = po && tt_process_is_self(po.get()) &&
+                                 (!n || (query_region(0, (uintptr_t)addr, rg) && writable_prot(rg.state, rg.protect)));
+            if (!self_writable && (!granted || !(granted & 0x8 /* PROCESS_VM_OPERATION */))) st = (NTSTATUS)0xC0000005;
         }
         if (nt_out) *nt_out = st;
         return tt_ntstatus_to_dos_error(st);

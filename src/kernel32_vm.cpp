@@ -2129,7 +2129,7 @@ WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD 
  * co.: Chromium's sandbox reserves thunk memory in its suspended target and patches the target's ntdll; bug: the
  * process handle was ignored and the call changed the caller's own memory). The rights are checked here, on the
  * caller's handle, as Windows does. */
-NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid)
+static NTSTATUS vm_target_nt_impl(HANDLE p, DWORD need, bool any_right, pid_t *pid)
 {
     *pid = 0;
     if (p == (HANDLE)(LONG_PTR)-1) return 0;
@@ -2139,7 +2139,7 @@ NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid)
     if (!o) return (NTSTATUS)0xC0000008;                                       /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;               /* STATUS_OBJECT_TYPE_MISMATCH */
     DWORD granted = tt_handle_access(p);
-    if (granted && (granted & need) != need) return (NTSTATUS)0xC0000022;     /* STATUS_ACCESS_DENIED */
+    if (granted && (any_right ? !(granted & need) : ((granted & need) != need))) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
     if (tt_process_is_self(o.get())) return 0;
     if (o->u.process.host) return (NTSTATUS)0xC0000022;                      /* STATUS_ACCESS_DENIED */
     extern bool tt_spawn_ended(HANDLE h);
@@ -2149,6 +2149,8 @@ NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid)
     *pid = o->u.process.pid;
     return 0;
 }
+NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid) { return vm_target_nt_impl(p, need, false, pid); }
+NTSTATUS tt_vm_target_nt_any(HANDLE p, DWORD need, pid_t *pid) { return vm_target_nt_impl(p, need, true, pid); }
 extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
 {
@@ -3750,7 +3752,7 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
     NTSTATUS pst = (NTSTATUS)0xC0000005;
     if (!m || !tt_probe_write_range(m, sizeof *m, &pst)) { tt_set_last_nt_error(pst); return 0; }
     pid_t pid;
-    if (NTSTATUS st = tt_vm_target_nt(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) { tt_set_last_nt_error(st); return 0; }
+    if (NTSTATUS st = vm_target_nt_impl(p, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, true, &pid)) { tt_set_last_nt_error(st); return 0; }
     if (!pid) {
         if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQueryEx", a, __builtin_return_address(0));
         DWORD e;

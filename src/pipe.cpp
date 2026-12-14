@@ -1581,6 +1581,11 @@ static WINAPI BOOL tt_PeekNamedPipe(HANDLE h, void *buf, DWORD n, DWORD *read, D
 {
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD hacc = tt_handle_access(h);
+    if ((ref->u.file.access && !(ref->u.file.access & 0x0001u /* FILE_READ_DATA */)) ||
+        (hacc && !(hacc & 0x0001u /* FILE_READ_DATA */))) {
+        tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE;
+    }
     if (ref->u.file.pipe) return peek_pipe(ref.get(), ref->u.file.pipe, buf, n, read, avail, left);
     return peek_fd(ref.get(), buf, n, read, avail, left);
 }
@@ -1918,6 +1923,10 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         return (NTSTATUS)0xC0000010;
     case 0x11400C: {   /* FSCTL_PIPE_PEEK: FILE_PIPE_PEEK_BUFFER { state, available, messages, message length, data } */
         if (p->dir) return ST_INVALID_PARAMETER;
+        DWORD hacc = tt_handle_access(h);
+        if ((ref->u.file.access && !(ref->u.file.access & 0x0001u /* FILE_READ_DATA */)) ||
+            (hacc && !(hacc & 0x0001u /* FILE_READ_DATA */)))
+            return (NTSTATUS)0xC0000022;
         if (outl < 16) return (NTSTATUS)0xC0000023;
         DWORD got = 0, avail = 0, left = 0;
         if (!peek_pipe(ref.get(), p, (char *)out + 16, outl - 16, &got, &avail, &left)) return fail();

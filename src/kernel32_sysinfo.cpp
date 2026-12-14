@@ -648,7 +648,15 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
 {
     DWORD pid;
     if (h == (HANDLE)(LONG_PTR)-1) pid = (DWORD)getpid();
-    else if (!(pid = ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    else {
+        tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE;
+        }
+        pid = tt_process_is_self(o.get()) ? (DWORD)getpid() : (DWORD)o->u.process.pid;
+    }
     if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     char path[64]; snprintf(path, sizeof path, "/proc/%u/stat", pid);
     uint64_t ut = 0, kt = 0, start = 0;

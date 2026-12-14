@@ -3192,8 +3192,13 @@ static void test_remote_vm(void)
     SetLastError(0xdead);
     CHECK(!VirtualFreeEx(q, want, 0, MEM_RELEASE) && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0xdead);
-    CHECK(VirtualQueryEx(q, want, &m, sizeof m) == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(VirtualQueryEx(q, want, &m, sizeof m) == sizeof m);   /* Win11 26100: QUERY_LIMITED suffices */
     CloseHandle(q);
+    HANDLE s = OpenProcess(SYNCHRONIZE, FALSE, pi.dwProcessId);
+    CHECK(s != NULL);
+    SetLastError(0xdead);
+    CHECK(VirtualQueryEx(s, want, &m, sizeof m) == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(s);
     /* an address the child does not have: free fails as on Windows */
     void *unalloc = pick_free_vm_addr(pi.hProcess, 0x30000000u, 0x10000);
     CHECK(unalloc != NULL);
