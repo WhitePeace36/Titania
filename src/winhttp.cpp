@@ -1063,10 +1063,19 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
 static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n, DWORD mod)
 {
     if (!hd || !n || (mod & ~0xF1000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t slen = 0;
+    if (n == (DWORD)-1) {
+        if (!tt_safe_cwcsnlen(hd, 16u << 20, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    } else if (n > (16u << 20) || !tt_mem_readable(hd, (size_t)n * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     std::string text = u8(hd, n == (DWORD)-1 ? -1 : (int)n);
-    if (!tt_http_add_headers(h->headers, text, mod)) {
+    pthread_mutex_lock(&h->mu);
+    bool ok = tt_http_add_headers(h->headers, text, mod);
+    pthread_mutex_unlock(&h->mu);
+    if (!ok) {
         DWORD err = (mod & 0x10000000u) ? ERROR_WINHTTP(155)
                   : ((mod & 0x80000000u) && !(mod & 0x20000000u)) ? ERROR_WINHTTP_HEADER_NOT_FOUND
                   : ERROR_WINHTTP(153);
@@ -1080,10 +1089,19 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
 static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
 {
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return false; }
+    std::string up_copy;
+    if (optlen) {
+        if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        if (optlen > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        up_copy.assign((const char *)opt, optlen);
+    }
     tt_http_req *r = h->req;
+    pthread_mutex_lock(&r->start_mu);
+    if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { pthread_mutex_unlock(&r->start_mu); tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return false; }
     tt_http_stop(r);
     whandle *s = session_of(h);
-    r->method = h->verb; r->url = h->url; r->headers = h->headers;
+    r->method = h->verb; r->url = h->url;
     if (s) {
         pthread_mutex_lock(&s->mu);
         r->agent = s->agent;
@@ -1100,18 +1118,22 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->decompress = h->decompress != 0;
     r->connect_ms = (h->connect_ms == 0 || h->connect_ms == 0xFFFFFFFFu) ? 0 : (long)h->connect_ms;
     r->recv_ms = (h->recv_ms == 0 || h->recv_ms == 0xFFFFFFFFu) ? 0 : (long)h->recv_ms;
+    r->max_resp_hdr = h->max_resp_hdr ? (h->max_resp_hdr > (16u << 20) ? (16u << 20) : (size_t)h->max_resp_hdr) : (1u << 20);
     r->share = s ? s->share : nullptr;
     r->websocket = h->ws_upgrade;
     r->want_tls = h->secure;
     {
         pthread_mutex_lock(&h->mu);
+        r->headers = h->headers;
         r->hold_send = h->cb && (h->mask & 0x10 /* SENDING_REQUEST */);   /* tt_http_send_go once the callback returned */
         pthread_mutex_unlock(&h->mu);
     }
     r->upload_total = total < optlen ? optlen : total;
-    r->up.assign(opt ? (const char *)opt : "", opt ? optlen : 0);
+    r->up = std::move(up_copy);
     r->up_pos = 0;
-    if (!tt_http_start(r)) { tt_log("WinHTTP: %s %s: %s\n", h->verb.c_str(), h->url.c_str(), r->errtext.c_str()); tt_set_last_error(ERROR_WINHTTP(4)); return false; }
+    bool ok = tt_http_start(r);
+    pthread_mutex_unlock(&r->start_mu);
+    if (!ok) { tt_log("WinHTTP: %s %s: %s\n", h->verb.c_str(), h->url.c_str(), r->errtext.c_str()); tt_set_last_error(ERROR_WINHTTP(4)); return false; }
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_http_cancel(r); tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return false; }
     return true;
 }
@@ -1119,9 +1141,27 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
 {
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
+    if (hd) {
+        size_t slen = 0;
+        if (hlen == 0 || hlen == (DWORD)-1) {
+            if (!tt_safe_cwcsnlen(hd, 16u << 20, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        } else if (hlen > (16u << 20) || !tt_mem_readable(hd, (size_t)hlen * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+    }
+    if (optlen) {
+        if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (optlen > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     /* On Windows, non-NULL lpszHeaders with dwHeadersLength == 0 (or -1) is treated as NUL-terminated
      * (Wine winhttp:test_not_modified passes dwHeadersLength = 0 for If-Modified-Since). */
-    if (hd && (hlen || *hd)) tt_http_add_headers(h->headers, u8(hd, (hlen == 0 || hlen == (DWORD)-1) ? -1 : (int)hlen), 0xA0000000u);
+    if (hd && (hlen || *hd)) {
+        std::string htext = u8(hd, (hlen == 0 || hlen == (DWORD)-1) ? -1 : (int)hlen);
+        pthread_mutex_lock(&h->mu);
+        tt_http_add_headers(h->headers, htext, 0xA0000000u);
+        pthread_mutex_unlock(&h->mu);
+    }
     if (ctx) { pthread_mutex_lock(&h->mu); h->ctx = ctx; pthread_mutex_unlock(&h->mu); }
     if (!start(h.get(), opt, optlen, total)) return FALSE;
     uint64_t first = opt ? optlen : 0;   /* the rest comes through WinHttpWriteData */
@@ -1191,8 +1231,12 @@ static WINAPI BOOL tt_WinHttpWriteData(void *r, const void *buf, DWORD n, DWORD 
 {
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    if (!h->req || !h->req->started) { tt_set_last_error(ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND); return FALSE; }
-    tt_http_write(h->req, buf, n);
+    if (written && !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (n && !tt_mem_readable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND); return FALSE; }
+    if (!tt_http_write(h->req, buf, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!h->async) { if (written) *written = n; return TRUE; }
     whandle *hp = h.get();
     if (!post_job(hp, [hp, n] { DWORD w = n; if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x100000 /* WRITE_COMPLETE */, &w, sizeof w); })) {
@@ -1206,7 +1250,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     if (reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    if (!h->req || !h->req->started) { tt_set_last_error(ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND); return FALSE; }
+    if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND); return FALSE; }
     if (!h->async) {
         notify(h.get(), 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(h->req)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
@@ -1229,13 +1273,14 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
 }
 static bool have_response(whandle *h)
 {
-    if (!h->req || !h->req->started || !tt_http_headers_done(h->req)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return false; }
+    if (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return false; }
     return true;
 }
 static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
 {
     href h = get(r, K_REQUEST);
     if (!h || !have_response(h.get())) return FALSE;
+    if (avail && !tt_mem_writable(avail, sizeof *avail)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!h->async) {
         size_t k = tt_http_avail(h->req, true);
         tt_http_err e = !k ? tt_http_get_err(h->req) : TT_HTTP_OK;
@@ -1249,7 +1294,7 @@ static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
         tt_http_err e = !k ? tt_http_get_err(hp->req) : TT_HTTP_OK;
         if (!k && e != TT_HTTP_OK) { fail_async(hp, 2 /* API_QUERY_DATA_AVAILABLE */, map_err(e)); return; }
         DWORD n = (DWORD)k;
-        if (avail) *avail = n;
+        if (avail && tt_mem_writable(avail, sizeof *avail)) *avail = n;
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x40000 /* DATA_AVAILABLE */, &n, sizeof n);
     })) {
         tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
@@ -1261,9 +1306,15 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
 {
     href h = get(r, K_REQUEST);
     if (!h || !have_response(h.get())) return FALSE;
+    if (got && !tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!h->async) {
         long k = tt_http_read(h->req, buf, n, false);
-        if (k < 0) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
+        if (k < 0) {
+            DWORD err = map_err(tt_http_get_err(h->req));
+            tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         if (got) *got = (DWORD)k;
         return TRUE;
     }
@@ -1271,7 +1322,11 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
     whandle *hp = h.get();
     if (!post_job(hp, [hp, buf, n] {
         long k = tt_http_read(hp->req, buf, n, false);
-        if (k < 0) { fail_async(hp, 3 /* API_READ_DATA */, map_err(tt_http_get_err(hp->req))); return; }
+        if (k < 0) {
+            DWORD err = map_err(tt_http_get_err(hp->req));
+            fail_async(hp, 3 /* API_READ_DATA */, err ? err : ERROR_INVALID_PARAMETER);
+            return;
+        }
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x80000 /* READ_COMPLETE */, buf, (DWORD)k);
     })) {
         tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
@@ -1303,7 +1358,13 @@ static WINAPI BOOL tt_WinHttpQueryHeaders(void *r, DWORD level, const WCHAR *nam
     bool reqh = level & 0x80000000u;
     if (!reqh && !have_response(h.get())) return FALSE;
     tt_http_req tmp, *q = h->req;
-    if (reqh) { tmp.method = h->verb; tmp.url = h->url; tmp.headers = h->headers; q = &tmp; }
+    if (reqh) {
+        tmp.method = h->verb; tmp.url = h->url;
+        pthread_mutex_lock(&h->mu);
+        tmp.headers = h->headers;
+        pthread_mutex_unlock(&h->mu);
+        q = &tmp;
+    }
     std::string custom = (level & 0xFFFF) == 0xFFFF ? u8(name) : "";
     DWORD idx = index ? *index : 0;
     std::string v;
@@ -2352,6 +2413,13 @@ static bool pac_unescape_str(const std::string &s, size_t &i, std::string &out)
 }
 static bool eval_pac_script(const std::string &script, std::string v_url, std::string v_host, std::string &out)
 {
+    constexpr size_t MAX_PAC_STR = 65536;
+    if (v_url.size() > MAX_PAC_STR || v_host.size() > MAX_PAC_STR) return false;
+    auto append_bounded = [](std::string &dst, const char *s, size_t n) -> bool {
+        if (n > MAX_PAC_STR || dst.size() > MAX_PAC_STR - n) return false;
+        dst.append(s, n);
+        return true;
+    };
     size_t fn = script.find("FindProxyForURL");
     if (fn == std::string::npos) return false;
     size_t open = script.find('{', fn);
@@ -2465,21 +2533,33 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
                                 bool done = false;
                                 for (char ch : cur) {
                                     if (!done && cls.find(ch) != std::string::npos) {
-                                        res += repl;
+                                        if (!append_bounded(res, repl.data(), repl.size())) return false;
                                         if (!global) done = true;
-                                    } else res.push_back(ch);
+                                    } else {
+                                        if (!append_bounded(res, &ch, 1)) return false;
+                                    }
                                 }
                             } else if (!pat.empty()) {
                                 size_t k = 0;
                                 while (k < cur.size()) {
                                     size_t hit = cur.find(pat, k);
-                                    if (hit == std::string::npos) { res.append(cur, k, std::string::npos); break; }
-                                    res.append(cur, k, hit - k);
-                                    res += repl;
+                                    if (hit == std::string::npos) {
+                                        if (!append_bounded(res, cur.data() + k, cur.size() - k)) return false;
+                                        break;
+                                    }
+                                    if (!append_bounded(res, cur.data() + k, hit - k) ||
+                                        !append_bounded(res, repl.data(), repl.size()))
+                                        return false;
                                     k = hit + pat.size();
-                                    if (!global) { res.append(cur, k, std::string::npos); break; }
+                                    if (!global) {
+                                        if (!append_bounded(res, cur.data() + k, cur.size() - k)) return false;
+                                        break;
+                                    }
                                 }
-                            } else res = cur;
+                            } else {
+                                if (cur.size() > MAX_PAC_STR) return false;
+                                res = cur;
+                            }
                             *target = std::move(res);
                         }
                     }
@@ -2499,14 +2579,14 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
                 if (expr[i] == '\'' || expr[i] == '"') {
                     std::string lit;
                     if (!pac_unescape_str(expr, i, lit)) { ok = false; break; }
-                    acc += lit;
+                    if (!append_bounded(acc, lit.data(), lit.size())) return false;
                 } else {
                     size_t j = i;
                     while (j < expr.size() && (isalnum((unsigned char)expr[j]) || expr[j] == '_')) j++;
                     std::string id = expr.substr(i, j - i);
                     i = j;
-                    if (id == "url") acc += v_url;
-                    else if (id == "host") acc += v_host;
+                    if (id == "url") { if (!append_bounded(acc, v_url.data(), v_url.size())) return false; }
+                    else if (id == "host") { if (!append_bounded(acc, v_host.data(), v_host.size())) return false; }
                     else { ok = false; break; }
                 }
             }

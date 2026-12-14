@@ -1950,3 +1950,12 @@ src/msi_db.cpp            ^(msi|msi_patch|wave_963)\b
 src/msi_api.cpp           ^(msi|msi_patch|wave_963)\b
 src/eventlog.cpp          ^(eventlog|wave_963)\b
 src/esent.cpp             ^(wave_963)\b
+
+# Wave 962: Deep Audit #5 P0 SEH/C++EH & HTTP/WinHTTP/WinINet hardening
+tests/wave_962.c          ^wave_962\b
+include/http.h            ^(winhttp|winhttpws|wininet|wave_934|wave_947|wave_962)\b
+src/http.cpp              ^(winhttp|winhttpws|wininet|wave_934|wave_947|wave_962)\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_934|wave_947|wave_962)\b
+src/wininet.cpp           ^(wininet|winhttp|wave_934|wave_947|wave_962)\b
+src/seh.cpp               ^(seh_parity_577|wave_962)\b
+src/cxx_eh64.cpp          ^(cxx|wave_962)\b

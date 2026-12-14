@@ -66,7 +66,7 @@ static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
 typedef struct dyn_retire { struct dyn_retire *retire_next; } dyn_retire;
 typedef struct dyn_table {
     dyn_retire retire;   /* first field: retired nodes are freed directly */
-    RUNTIME_FUNCTION *table; DWORD count; DWORD64 base, start, end;
+    RUNTIME_FUNCTION *table; DWORD count, max; DWORD64 base, start, end;
     RUNTIME_FUNCTION *(WINAPI *callback)(DWORD64 pc, void *ctx); void *ctx;
     bool unsorted, growable;
     struct dyn_table *next;
@@ -119,12 +119,12 @@ static bool dyn_publish_locked(dyn_table *added, dyn_table *removed)
 
 static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
 {
-    int lo = 0, hi = (int)n - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
+    DWORD lo = 0, hi = n;
+    while (lo < hi) {
+        DWORD mid = lo + (hi - lo) / 2;
         uint32_t beg = 0, end = 0;
         if (!tt_peek_u32(&t[mid].BeginAddress, &beg) || !tt_peek_u32(&t[mid].EndAddress, &end)) return NULL;
-        if (rva < beg) hi = mid - 1;
+        if (rva < beg) hi = mid;
         else if (rva >= end) lo = mid + 1;
         else return &t[mid];
     }
@@ -391,11 +391,10 @@ static WINAPI BOOLEAN tt_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
 }
 static WINAPI DWORD tt_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t, DWORD n, DWORD max, ULONG_PTR start, ULONG_PTR end)
 {
-    (void)max;
-    if (!h) return 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
+    if (!h || !tt_mem_writable(h, sizeof *h) || n > max || (!t && max) || start >= end) return 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
     if (!d) return 0xC0000017u;   /* STATUS_NO_MEMORY */
-    d->table = t; d->count = n; d->base = start; d->start = start; d->end = end; d->growable = true;
+    d->table = t; d->count = n; d->max = max; d->base = start; d->start = start; d->end = end; d->growable = true;
     pthread_mutex_lock(&dyn_lock);
     bool ok = dyn_publish_locked(d, NULL);
     pthread_mutex_unlock(&dyn_lock);
@@ -406,14 +405,21 @@ static WINAPI DWORD tt_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t
 static WINAPI void tt_RtlGrowFunctionTable(void *h, DWORD n)
 {
     if (!h) return;
-    __atomic_store_n(&((dyn_table *)h)->count, n, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&dyn_lock);
+    for (dyn_table *d = dyn_tables; d; d = d->next) {
+        if (d == h && d->growable) {
+            if (n <= d->max) __atomic_store_n(&d->count, n, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&dyn_lock);
 }
 static WINAPI void tt_RtlDeleteGrowableFunctionTable(void *h)
 {
     if (!h) return;
     pthread_mutex_lock(&dyn_lock);
     dyn_table *found = NULL;
-    for (dyn_table *d = dyn_tables; d; d = d->next) if (d == h) { found = d; break; }
+    for (dyn_table *d = dyn_tables; d; d = d->next) if (d == h && d->growable) { found = d; break; }
     if (found) dyn_publish_locked(NULL, found);
     pthread_mutex_unlock(&dyn_lock);
 }

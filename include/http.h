@@ -40,6 +40,8 @@ struct tt_http_tls {
     std::string suite_name;           /* IANA name, "TLS_AES_256_GCM_SHA384" */
 };
 
+constexpr size_t TT_HTTP_UPLOAD_MAX = 256u << 20;
+
 struct tt_http_req {
     /* request: set before tt_http_start */
     std::string method = "GET", url, agent, proxy, noproxy;   /* proxy "": environment, "-": none */
@@ -51,10 +53,12 @@ struct tt_http_req {
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
     long total_ms = 0;                                        /* the whole transfer, redirects included; 0: no limit */
     uint64_t upload_total = 0;                                /* request body size (tt_http_write) */
+    size_t max_resp_hdr = 1u << 20;                           /* cap on raw response header bytes (1 MiB default) */
     bool want_tls = false;                                    /* capture the TLS peer (tt_http_tls_peer); off: no cost */
     bool hold_send = false;                                   /* connected: wait for tt_http_send_go before sending */
 
     /* transfer state, under mu */
+    pthread_mutex_t start_mu;                                 /* serializes concurrent start() mutations on a handle */
     pthread_mutex_t mu; pthread_cond_t cv;
     bool started = false, joined = false;
     unsigned trust_gen = 0;                                   /* crypt32 trust generation captured at tt_http_start */
@@ -85,11 +89,12 @@ inline size_t tt_http_raw_size(tt_http_req *r) { pthread_mutex_lock(&r->mu); siz
 inline uint64_t tt_http_up_sent(tt_http_req *r) { pthread_mutex_lock(&r->mu); uint64_t n = r->up_sent; pthread_mutex_unlock(&r->mu); return n; }
 inline bool tt_http_headers_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->headers_done; pthread_mutex_unlock(&r->mu); return d; }
 inline bool tt_http_is_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->done; pthread_mutex_unlock(&r->mu); return d; }
+inline bool tt_http_is_started(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool s = r->started; pthread_mutex_unlock(&r->mu); return s; }
 inline long tt_http_status(tt_http_req *r) { pthread_mutex_lock(&r->mu); long s = r->status; pthread_mutex_unlock(&r->mu); return s; }
 
 bool tt_http_available(void);                          /* libcurl could be loaded */
 bool tt_http_start(tt_http_req *r);                    /* false: TT_HTTP_NOLIB (r->err set) */
-void tt_http_write(tt_http_req *r, const void *p, size_t n);
+bool tt_http_write(tt_http_req *r, const void *p, size_t n);
 bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes);   /* connected and `bytes` of the body sent; false: failed (r->err) */
 bool tt_http_wait_headers(tt_http_req *r);             /* final response headers here; false: failed (r->err) */
 size_t tt_http_avail(tt_http_req *r, bool wait);       /* bytes ready (wait: until > 0 or the end) */

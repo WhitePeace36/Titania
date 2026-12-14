@@ -2184,6 +2184,8 @@ run "wave_959 (Wave 959: Audit #3 Media/COM P0/P1 UAF/OOB/overflow/deadlock hard
 run "wave_960 (Wave 960: Audit #4 P0/P1 Crypto/Schannel/ActCtx hardening: BCrypt handles & probes, CCM streaming AAD, CryptMsg/ChainEngine/CertStore UAF, Schannel CBC & probes, ActCtx probes)" "WAVE_960 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_960.exe
 
 run "wave_963 (Wave 963: Audit #5 P0/P1 WMI/Direct2D/MSI/EventLog/ESENT hardening)" "WAVE_963 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_963.exe
+
+run "wave_962 (Wave 962: Deep Audit #5 P0 SEH/C++EH & HTTP/WinHTTP/WinINet hardening)" "WAVE_962 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_962.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -49,6 +49,39 @@ struct cxx_function_descr { UINT magic; UINT unwind_count; UINT unwind_table; UI
 
 template <class T> T *rva(ULONG64 base, UINT r) { return (T *)(base + r); }
 
+bool peek_bytes(const void *p, void *out, size_t n)
+{
+    if (!n) return true;
+    if (!p || (uintptr_t)p + n < (uintptr_t)p) return false;
+    uint8_t *dst = (uint8_t *)out;
+    const uint8_t *src = (const uint8_t *)p;
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint32_t v = 0;
+        if (!tt_peek_u32(src + i, &v)) return false;
+        memcpy(dst + i, &v, 4);
+    }
+    for (; i < n; i++) {
+        if (!tt_peek_u8(src + i, dst + i)) return false;
+    }
+    return true;
+}
+template <class T> bool peek_val(const void *p, T *out) { return peek_bytes(p, out, sizeof(T)); }
+size_t image_size(ULONG64 base)
+{
+    if (!base) return 0;
+    return tt::with_module_by_addr((void *)base, [base](tt_module *m) -> size_t {
+        return (m && (ULONG64)m->base == base) ? m->size : 0;
+    });
+}
+bool rva_ok(ULONG64 base, size_t mod_sz, uint64_t off, size_t len)
+{
+    if (!base) return false;
+    if (base + off < base || base + off + len < base + off) return false;
+    if (mod_sz && (off > mod_sz || len > mod_sz - off)) return false;
+    return true;
+}
+
 /* funclets: rdx = establisher frame (as Windows calls them) */
 extern "C" WINAPI void *tt_cxx_call_funclet(void *handler, ULONG64 frame, UINT flags);
 __asm__(".globl tt_cxx_call_funclet\n"
@@ -244,14 +277,31 @@ void *this_pointer(const this_ptr_offsets *off, void *obj)
 }
 const cxx_type_info *find_caught_type(const cxx_exception_type *exc, ULONG64 exc_base, const type_info_ *catch_ti, UINT catch_flags)
 {
-    const cxx_type_info_table *tbl = rva<cxx_type_info_table>(exc_base, exc->type_info_table);
-    for (UINT i = 0; i < tbl->count; i++) {
-        const cxx_type_info *t = rva<cxx_type_info>(exc_base, tbl->info[i]);
+    cxx_exception_type exc_v = {};
+    if (!exc || !peek_val(exc, &exc_v) || !exc_v.type_info_table) return nullptr;
+    size_t exc_sz = image_size(exc_base);
+    if (!rva_ok(exc_base, exc_sz, exc_v.type_info_table, sizeof(UINT))) return nullptr;
+    const cxx_type_info_table *tbl = rva<cxx_type_info_table>(exc_base, exc_v.type_info_table);
+    UINT count = 0;
+    if (!tt_peek_u32(&tbl->count, &count) || count > 4096) return nullptr;
+    if (!rva_ok(exc_base, exc_sz, (uint64_t)exc_v.type_info_table + offsetof(cxx_type_info_table, info), (uint64_t)count * sizeof(UINT))) return nullptr;
+    size_t catch_len = 0;
+    if (catch_ti && !tt_safe_cstrnlen(catch_ti->mangled, 4096, &catch_len)) return nullptr;
+    for (UINT i = 0; i < count; i++) {
+        UINT info_rva = 0;
+        if (!tt_peek_u32(&tbl->info[i], &info_rva)) return nullptr;
+        if (!rva_ok(exc_base, exc_sz, info_rva, sizeof(cxx_type_info))) return nullptr;
+        const cxx_type_info *t = rva<cxx_type_info>(exc_base, info_rva);
+        cxx_type_info tv = {};
+        if (!peek_val(t, &tv)) return nullptr;
         if (!catch_ti) return t;                                            /* catch (...) */
-        const type_info_ *ti = rva<type_info_>(exc_base, t->type_info);
+        if (!rva_ok(exc_base, exc_sz, tv.type_info, offsetof(type_info_, mangled) + 1)) continue;
+        const type_info_ *ti = rva<type_info_>(exc_base, tv.type_info);
+        size_t ti_len = 0;
+        if (!tt_safe_cstrnlen(ti->mangled, 4096, &ti_len)) continue;
         if (ti != catch_ti && strcmp(ti->mangled, catch_ti->mangled)) continue;
-        if ((exc->flags & TYPE_FLAG_CONST) && !(catch_flags & TYPE_FLAG_CONST)) continue;     /* const object, non-const catch */
-        if ((exc->flags & TYPE_FLAG_VOLATILE) && !(catch_flags & TYPE_FLAG_VOLATILE)) continue;
+        if ((exc_v.flags & TYPE_FLAG_CONST) && !(catch_flags & TYPE_FLAG_CONST)) continue;     /* const object, non-const catch */
+        if ((exc_v.flags & TYPE_FLAG_VOLATILE) && !(catch_flags & TYPE_FLAG_VOLATILE)) continue;
         return t;
     }
     return nullptr;
@@ -307,9 +357,14 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
         return r0 ? (void *)r0 : ret;
     }
     const cxx_function_descr *descr = (const cxx_function_descr *)rec->ExceptionInformation[2];
-    int *unwind_help = (int *)(frame + descr->unwind_help);
-    unwind_help[0] = -2;
-    unwind_help[1] = -1;
+    int unwind_help_off = 0;
+    if (descr && peek_val(&descr->unwind_help, &unwind_help_off)) {
+        int *unwind_help = (int *)(frame + unwind_help_off);
+        if (tt_mem_writable(unwind_help, 2 * sizeof(int))) {
+            unwind_help[0] = -2;
+            unwind_help[1] = -1;
+        }
+    }
     return ret;
 }
 bool is_consolidate(const EXCEPTION_RECORD *rec, int kind)
@@ -327,61 +382,100 @@ void resolve_rethrow(EXCEPTION_RECORD *rec)
 }
 
 /* ================================================================== FH3 */
-int ip_to_state3(const cxx_function_descr *d, ULONG64 ip, ULONG64 base)
+int ip_to_state3(const cxx_function_descr *d, ULONG64 ip, ULONG64 base, size_t mod_sz)
 {
+    if (!d->ipmap_count || !d->ipmap || d->ipmap_count > (1u << 20)) return -1;
+    if (!rva_ok(base, mod_sz, d->ipmap, (uint64_t)d->ipmap_count * sizeof(ipmap_info))) return -1;
     const ipmap_info *m = rva<ipmap_info>(base, d->ipmap);
-    UINT i = 0;
-    for (; i < d->ipmap_count; i++) if (base + m[i].ip > ip) break;
-    return i ? m[i - 1].state : -1;
+    int st = -1;
+    for (UINT i = 0; i < d->ipmap_count; i++) {
+        ipmap_info ent = {};
+        if (!peek_val(&m[i], &ent)) return -1;
+        if (base + ent.ip > ip) break;
+        st = ent.state;
+    }
+    return st;
 }
-void local_unwind3(ULONG64 frame, DISPATCHER_CONTEXT *dc, const cxx_function_descr *d, int last)
+void local_unwind3(ULONG64 frame, DISPATCHER_CONTEXT *dc, const cxx_function_descr *d, int last, size_t mod_sz)
 {
-    const unwind_info *tab = rva<unwind_info>(dc->ImageBase, d->unwind_table);
     int *help = (int *)(frame + d->unwind_help);
+    if (!tt_mem_writable(help, sizeof(int))) terminate_now();
     int level = help[0];
-    if (level == -2) level = ip_to_state3(d, dc->ControlPc, dc->ImageBase);
+    if (level == -2) level = ip_to_state3(d, dc->ControlPc, dc->ImageBase, mod_sz);
+    if (level <= last) { help[0] = level; return; }
+    if (!d->unwind_count || !d->unwind_table || d->unwind_count > (1u << 20) ||
+        !rva_ok(dc->ImageBase, mod_sz, d->unwind_table, (uint64_t)d->unwind_count * sizeof(unwind_info)))
+        terminate_now();
+    const unwind_info *tab = rva<unwind_info>(dc->ImageBase, d->unwind_table);
     while (level > last) {
         if (level < 0 || level >= (int)d->unwind_count) terminate_now();
-        int prev = tab[level].prev;
+        unwind_info ui = {};
+        if (!peek_val(&tab[level], &ui)) terminate_now();
+        int prev = ui.prev;
+        if (prev >= level) terminate_now();
         help[0] = prev;   /* before the destructor, as vcruntime: a collided unwind (it raised) goes on after it */
-        if (tab[level].handler) tt_cxx_call_funclet(rva<void>(dc->ImageBase, tab[level].handler), frame, 0x100);
+        if (ui.handler) {
+            if (!rva_ok(dc->ImageBase, mod_sz, ui.handler, 1)) terminate_now();
+            tt_cxx_call_funclet(rva<void>(dc->ImageBase, ui.handler), frame, 0x100);
+        }
         level = prev;
     }
     help[0] = level;
 }
 void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_CONTEXT *dc, const cxx_function_descr *d,
-                 const cxx_exception_type *info, ULONG64 orig_frame)
+                 const cxx_function_descr *d_guest, const cxx_exception_type *info, ULONG64 orig_frame, size_t mod_sz)
 {
     ULONG64 exc_base = rec->NumberParameters >= 4 ? rec->ExceptionInformation[3] : 0, base = dc->ImageBase;
     void *object = (void *)rec->ExceptionInformation[1];
-    int level = ip_to_state3(d, dc->ControlPc, base);
-    const tryblock_info *tb = rva<tryblock_info>(base, d->tryblock), *in_catch = nullptr;
-    for (UINT i = d->tryblock_count; i > 0; i--)
-        if (level > tb[i - 1].end_level && level <= tb[i - 1].catch_level) { in_catch = &tb[i - 1]; break; }
+    int level = ip_to_state3(d, dc->ControlPc, base, mod_sz);
+    if (!d->tryblock_count || !d->tryblock || d->tryblock_count > (1u << 16) ||
+        !rva_ok(base, mod_sz, d->tryblock, (uint64_t)d->tryblock_count * sizeof(tryblock_info)))
+        return;
+    const tryblock_info *tb = rva<tryblock_info>(base, d->tryblock);
+    tryblock_info in_catch_buf = {};
+    bool has_in_catch = false;
+    for (UINT i = d->tryblock_count; i > 0; i--) {
+        tryblock_info tv = {};
+        if (!peek_val(&tb[i - 1], &tv)) return;
+        if (level > tv.end_level && level <= tv.catch_level) { in_catch_buf = tv; has_in_catch = true; break; }
+    }
     int *help = (int *)(orig_frame + d->unwind_help);
+    if (!tt_mem_writable(help, 2 * sizeof(int))) return;
     if (level > help[1]) help[0] = help[1] = level; else level = help[1];
     eh_tls.processing_throw++;
     for (UINT i = 0; i < d->tryblock_count; i++) {
-        const tryblock_info &t = tb[i];
+        tryblock_info t = {};
+        if (!peek_val(&tb[i], &t)) break;
         if (level < t.start_level || level > t.end_level) continue;
-        if (in_catch && (t.start_level <= in_catch->end_level || t.end_level > in_catch->catch_level)) continue;
+        if (has_in_catch && (t.start_level <= in_catch_buf.end_level || t.end_level > in_catch_buf.catch_level)) continue;
+        if (!t.catchblock_count || !t.catchblock || t.catchblock_count > (1u << 16) ||
+            !rva_ok(base, mod_sz, t.catchblock, (uint64_t)t.catchblock_count * sizeof(catchblock_info)))
+            continue;
         const catchblock_info *cb = rva<catchblock_info>(base, t.catchblock);
         for (UINT j = 0; j < t.catchblock_count; j++) {
+            catchblock_info cbv = {};
+            if (!peek_val(&cb[j], &cbv)) break;
             if (info) {
-                const type_info_ *cti = cb[j].type_info ? rva<type_info_>(base, cb[j].type_info) : nullptr;
-                const cxx_type_info *ty = find_caught_type(info, exc_base, cti, cb[j].flags);
+                const type_info_ *cti = nullptr;
+                if (cbv.type_info) {
+                    if (!rva_ok(base, mod_sz, cbv.type_info, offsetof(type_info_, mangled) + 1)) continue;
+                    cti = rva<type_info_>(base, cbv.type_info);
+                }
+                const cxx_type_info *ty = find_caught_type(info, exc_base, cti, cbv.flags);
                 if (!ty) continue;
-                if (cti && cti->mangled[0] && cb[j].offset) copy_exception(object, (void **)(orig_frame + cb[j].offset), cb[j].flags, ty, exc_base);
-            } else if (cb[j].type_info) continue;                          /* not a C++ exception: catch (...) only */
+                uint8_t m0 = 0;
+                if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && cbv.offset) copy_exception(object, (void **)(orig_frame + cbv.offset), cbv.flags, ty, exc_base);
+            } else if (cbv.type_info) continue;                          /* not a C++ exception: catch (...) only */
+            if (!cbv.handler || !rva_ok(base, mod_sz, cbv.handler, 1)) continue;
             EXCEPTION_RECORD cr = {};
             cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
             cr.ExceptionFlags = 1 /* EXCEPTION_NONCONTINUABLE */;
             cr.NumberParameters = 11;
             cr.ExceptionInformation[0] = (ULONG_PTR)call_catch_block;
             cr.ExceptionInformation[1] = orig_frame;
-            cr.ExceptionInformation[2] = (ULONG_PTR)d;
+            cr.ExceptionInformation[2] = (ULONG_PTR)d_guest;
             cr.ExceptionInformation[3] = (ULONG_PTR)(LONG_PTR)t.start_level;
-            cr.ExceptionInformation[5] = (ULONG_PTR)rva<void>(base, cb[j].handler);
+            cr.ExceptionInformation[5] = (ULONG_PTR)rva<void>(base, cbv.handler);
             cr.ExceptionInformation[6] = (ULONG_PTR)rec;                    /* programs expect the record here */
             cr.ExceptionInformation[7] = (ULONG_PTR)ctx;
             cr.ExceptionInformation[9] = (ULONG_PTR)(uint32_t)t.end_level | (ULONG_PTR)(uint32_t)t.catch_level << 32;
@@ -394,29 +488,51 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
 }
 EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
-    const cxx_function_descr *d = rva<cxx_function_descr>(dc->ImageBase, *(const UINT *)dc->HandlerData);
+    if (!rec || !dc || !dc->HandlerData || !dc->ImageBase) return ExceptionContinueSearch;
+    UINT descr_rva = 0;
+    if (!tt_peek_u32(dc->HandlerData, &descr_rva)) return ExceptionContinueSearch;
+    size_t mod_sz = image_size(dc->ImageBase);
+    if (!rva_ok(dc->ImageBase, mod_sz, descr_rva, sizeof(cxx_function_descr))) return ExceptionContinueSearch;
+    const cxx_function_descr *d_guest = rva<cxx_function_descr>(dc->ImageBase, descr_rva);
+    cxx_function_descr d_val = {};
+    if (!peek_val(d_guest, &d_val)) return ExceptionContinueSearch;
+    const cxx_function_descr *d = &d_val;
     if (d->magic < MAGIC_VC6 || d->magic > MAGIC_VC8) return ExceptionContinueSearch;
     check_translator_mark(rec, frame);                                      /* also for /EHs: the mark ends here */
     check_unwind_mark(rec, frame);
     if (d->magic >= MAGIC_VC8 && (d->flags & FUNC_DESCR_SYNCHRONOUS) && rec->ExceptionCode != CXX_EXCEPTION &&
         !is_consolidate(rec, CB_FH3) && rec->ExceptionCode != STATUS_LONGJUMP)
         return ExceptionContinueSearch;                                     /* /EHs: C++ exceptions only */
-    int level = ip_to_state3(d, dc->ControlPc, dc->ImageBase), unwind_level = -1;
+    int level = ip_to_state3(d, dc->ControlPc, dc->ImageBase, mod_sz), unwind_level = -1;
     ULONG64 orig_frame = frame;
     /* inside a catch funclet: the parent function's frame is saved at catchblock.frame */
-    const tryblock_info *tb = rva<tryblock_info>(dc->ImageBase, d->tryblock);
-    void *funclet = nullptr;
-    for (UINT i = d->tryblock_count; i > 0; i--) {
-        const tryblock_info &t = tb[i - 1];
-        if (!(level > t.end_level && level <= t.catch_level)) continue;
-        if (!funclet) {
-            DWORD64 b = 0;
-            RUNTIME_FUNCTION *f = lookup_fn()(dc->ControlPc, &b, nullptr);
-            funclet = f ? (void *)(b + f->BeginAddress) : nullptr;
+    if (d->tryblock_count && d->tryblock && d->tryblock_count <= (1u << 16) &&
+        rva_ok(dc->ImageBase, mod_sz, d->tryblock, (uint64_t)d->tryblock_count * sizeof(tryblock_info))) {
+        const tryblock_info *tb = rva<tryblock_info>(dc->ImageBase, d->tryblock);
+        void *funclet = nullptr;
+        for (UINT i = d->tryblock_count; i > 0; i--) {
+            tryblock_info t = {};
+            if (!peek_val(&tb[i - 1], &t)) break;
+            if (!(level > t.end_level && level <= t.catch_level)) continue;
+            if (!funclet) {
+                DWORD64 b = 0;
+                RUNTIME_FUNCTION *f = lookup_fn()(dc->ControlPc, &b, nullptr);
+                uint32_t fbeg = 0;
+                funclet = (f && tt_peek_u32(&f->BeginAddress, &fbeg)) ? (void *)(b + fbeg) : nullptr;
+            }
+            if (!t.catchblock_count || !t.catchblock || t.catchblock_count > (1u << 16) ||
+                !rva_ok(dc->ImageBase, mod_sz, t.catchblock, (uint64_t)t.catchblock_count * sizeof(catchblock_info)))
+                continue;
+            const catchblock_info *cb = rva<catchblock_info>(dc->ImageBase, t.catchblock);
+            for (UINT j = 0; j < t.catchblock_count; j++) {
+                catchblock_info cbv = {};
+                if (!peek_val(&cb[j], &cbv)) break;
+                if (rva<void>(dc->ImageBase, cbv.handler) == funclet) {
+                    ULONG64 saved = 0;
+                    if (peek_val((const void *)(frame + cbv.frame), &saved)) { unwind_level = t.end_level; orig_frame = saved; }
+                }
+            }
         }
-        const catchblock_info *cb = rva<catchblock_info>(dc->ImageBase, t.catchblock);
-        for (UINT j = 0; j < t.catchblock_count; j++)
-            if (rva<void>(dc->ImageBase, cb[j].handler) == funclet) { unwind_level = t.end_level; orig_frame = *(ULONG64 *)(frame + cb[j].frame); }
     }
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
         /* destructors run by an unwind see __uncaught_exception TRUE, also for __except and longjmp unwinds
@@ -425,8 +541,8 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         if (count) eh_tls.processing_throw++;
         unsigned prev = push_unwind_mark((ULONG64)__builtin_frame_address(0), frame);
         if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND)
-            local_unwind3(orig_frame, dc, d, is_consolidate(rec, CB_FH3) ? (int)rec->ExceptionInformation[3] : level);
-        else local_unwind3(orig_frame, dc, d, unwind_level);
+            local_unwind3(orig_frame, dc, d, is_consolidate(rec, CB_FH3) ? (int)rec->ExceptionInformation[3] : level, mod_sz);
+        else local_unwind3(orig_frame, dc, d, unwind_level, mod_sz);
         umark_n = prev;
         if (count) eh_tls.processing_throw--;
         return ExceptionContinueSearch;
@@ -438,78 +554,124 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
     resolve_rethrow(rec);
     call_se_translator(rec, ctx, frame);
     const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
-    find_catch3(rec, ctx, frame, dc, d, info, orig_frame);
+    find_catch3(rec, ctx, frame, dc, d, d_guest, info, orig_frame, mod_sz);
     return ExceptionContinueSearch;
 }
 
 /* ================================================================== FH4 */
 struct descr4 { BYTE header; UINT unwind_count, unwind_map, tryblock_count, tryblock_map, ip_count, ip_map, frame; };
 enum { F4_IS_CATCH = 1, F4_IS_SEPARATED = 2, F4_BBT = 4, F4_UNWIND_MAP = 8, F4_TRYBLOCK_MAP = 0x10, F4_EHS = 0x20, F4_NO_EXCEPT = 0x40 };
-UINT decode_uint(const BYTE **b)
+bool read_u8_safe(const BYTE **b, const BYTE *end, BYTE *out)
+{
+    if ((end && *b >= end) || !tt_peek_u8(*b, out)) return false;
+    (*b)++;
+    return true;
+}
+bool read_u32_safe(const BYTE **b, const BYTE *end, UINT *out)
+{
+    if ((end && (size_t)(end - *b) < 4) || !tt_peek_u32(*b, out)) return false;
+    *b += 4;
+    return true;
+}
+bool decode_uint_safe(const BYTE **b, const BYTE *end, UINT *out)
 {
     const BYTE *p = *b;
-    UINT r;
-    if (!(p[0] & 1)) { r = p[0] >> 1; p += 1; }
-    else if ((p[0] & 3) == 1) { r = (p[0] >> 2) + ((UINT)p[1] << 6); p += 2; }
-    else if ((p[0] & 7) == 3) { r = (p[0] >> 3) + ((UINT)p[1] << 5) + ((UINT)p[2] << 13); p += 3; }
-    else if ((p[0] & 15) == 7) { r = (p[0] >> 4) + ((UINT)p[1] << 4) + ((UINT)p[2] << 12) + ((UINT)p[3] << 20); p += 4; }
-    else { memcpy(&r, p + 1, 4); p += 5; }                                  /* 0xF: a full 32-bit value follows */
+    BYTE b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+    if (!read_u8_safe(&p, end, &b0)) return false;
+    UINT r = 0;
+    if (!(b0 & 1)) {
+        r = b0 >> 1;
+    } else if ((b0 & 3) == 1) {
+        if (!read_u8_safe(&p, end, &b1)) return false;
+        r = (b0 >> 2) + ((UINT)b1 << 6);
+    } else if ((b0 & 7) == 3) {
+        if (!read_u8_safe(&p, end, &b1) || !read_u8_safe(&p, end, &b2)) return false;
+        r = (b0 >> 3) + ((UINT)b1 << 5) + ((UINT)b2 << 13);
+    } else if ((b0 & 15) == 7) {
+        if (!read_u8_safe(&p, end, &b1) || !read_u8_safe(&p, end, &b2) || !read_u8_safe(&p, end, &b3)) return false;
+        r = (b0 >> 4) + ((UINT)b1 << 4) + ((UINT)b2 << 12) + ((UINT)b3 << 20);
+    } else {
+        if (!read_u32_safe(&p, end, &r)) return false;
+    }
     *b = p;
-    return r;
+    *out = r;
+    return true;
 }
-UINT read_u32(const BYTE **b) { UINT r; memcpy(&r, *b, 4); *b += 4; return r; }
 struct unwind4 { UINT type; const BYTE *prev; UINT handler, object; };
-void read_unwind4(const BYTE **b, unwind4 *u)
+bool read_unwind4(const BYTE **b, const BYTE *end, unwind4 *u)
 {
     const BYTE *start = *b;
-    u->type = decode_uint(b);
-    u->prev = start - (u->type >> 2);
-    u->type &= 3;
+    UINT raw = 0;
+    if (!decode_uint_safe(b, end, &raw)) return false;
+    UINT delta = raw >> 2;
+    if (delta > (uintptr_t)start) return false;
+    u->prev = start - delta;
+    u->type = raw & 3;
     u->handler = u->object = 0;
-    if (u->type == 1 || u->type == 2) { u->handler = read_u32(b); u->object = decode_uint(b); }
-    else if (u->type == 3) u->handler = read_u32(b);
-}
-struct try4 { int start_level, end_level, catch_level; UINT catchblock_count; UINT catchblock; };
-void read_try4(const BYTE **b, try4 *t, ULONG64 base)
-{
-    t->start_level = (int)decode_uint(b); t->end_level = (int)decode_uint(b); t->catch_level = (int)decode_uint(b);
-    t->catchblock = read_u32(b);
-    t->catchblock_count = 0;
-    if (t->catchblock) {
-        const BYTE *c = rva<BYTE>(base, t->catchblock), *ce = c;
-        t->catchblock_count = decode_uint(&ce);
-        t->catchblock += (UINT)(ce - c);
-    }
-}
-struct catch4 { BYTE header; UINT flags, type_info; int offset; UINT handler, ret_addr[2]; };
-bool read_catch4(const BYTE **b, catch4 *c, DWORD func_rva)
-{
-    memset(c, 0, sizeof *c);
-    c->header = *(*b)++;
-    if (c->header & ~0x3Fu) return false;
-    BYTE ra = c->header & 0x30;
-    if (ra == 0x30) return false;
-    if (c->header & 1) c->flags = decode_uint(b);
-    if (c->header & 2) c->type_info = read_u32(b);
-    if (c->header & 4) c->offset = (int)decode_uint(b);
-    c->handler = read_u32(b);
-    if (c->header & 8) {                                                    /* separated: RVAs */
-        if (ra == 0x10 || ra == 0x20) c->ret_addr[0] = read_u32(b);
-        if (ra == 0x20) c->ret_addr[1] = read_u32(b);
-    } else {
-        if (ra == 0x10 || ra == 0x20) c->ret_addr[0] = decode_uint(b) + func_rva;
-        if (ra == 0x20) c->ret_addr[1] = decode_uint(b) + func_rva;
+    if (u->type == 1 || u->type == 2) {
+        if (!read_u32_safe(b, end, &u->handler) || !decode_uint_safe(b, end, &u->object)) return false;
+    } else if (u->type == 3) {
+        if (!read_u32_safe(b, end, &u->handler)) return false;
     }
     return true;
 }
-int ip_to_state4(const descr4 *d, DISPATCHER_CONTEXT *dc, ULONG64 ip)
+struct try4 { int start_level, end_level, catch_level; UINT catchblock_count; UINT catchblock; };
+bool read_try4(const BYTE **b, const BYTE *end, try4 *t, ULONG64 base, size_t mod_sz)
 {
+    UINT sl = 0, el = 0, cl = 0;
+    if (!decode_uint_safe(b, end, &sl) || !decode_uint_safe(b, end, &el) || !decode_uint_safe(b, end, &cl) ||
+        !read_u32_safe(b, end, &t->catchblock))
+        return false;
+    t->start_level = (int)sl; t->end_level = (int)el; t->catch_level = (int)cl;
+    t->catchblock_count = 0;
+    if (t->catchblock) {
+        if (!rva_ok(base, mod_sz, t->catchblock, 1)) return false;
+        const BYTE *c = rva<BYTE>(base, t->catchblock), *ce = c;
+        if (!decode_uint_safe(&ce, end, &t->catchblock_count) || t->catchblock_count > (1u << 16)) return false;
+        t->catchblock += (UINT)(ce - c);
+    }
+    return true;
+}
+struct catch4 { BYTE header; UINT flags, type_info; int offset; UINT handler, ret_addr[2]; };
+bool read_catch4(const BYTE **b, const BYTE *end, catch4 *c, DWORD func_rva)
+{
+    memset(c, 0, sizeof *c);
+    if (!read_u8_safe(b, end, &c->header)) return false;
+    if (c->header & ~0x3Fu) return false;
+    BYTE ra = c->header & 0x30;
+    if (ra == 0x30) return false;
+    if ((c->header & 1) && !decode_uint_safe(b, end, &c->flags)) return false;
+    if ((c->header & 2) && !read_u32_safe(b, end, &c->type_info)) return false;
+    if (c->header & 4) {
+        UINT off = 0;
+        if (!decode_uint_safe(b, end, &off)) return false;
+        c->offset = (int)off;
+    }
+    if (!read_u32_safe(b, end, &c->handler)) return false;
+    if (c->header & 8) {                                                    /* separated: RVAs */
+        if ((ra == 0x10 || ra == 0x20) && !read_u32_safe(b, end, &c->ret_addr[0])) return false;
+        if (ra == 0x20 && !read_u32_safe(b, end, &c->ret_addr[1])) return false;
+    } else {
+        UINT r0 = 0, r1 = 0;
+        if (ra == 0x10 || ra == 0x20) { if (!decode_uint_safe(b, end, &r0)) return false; c->ret_addr[0] = r0 + func_rva; }
+        if (ra == 0x20) { if (!decode_uint_safe(b, end, &r1)) return false; c->ret_addr[1] = r1 + func_rva; }
+    }
+    return true;
+}
+int ip_to_state4(const descr4 *d, DISPATCHER_CONTEXT *dc, ULONG64 ip, size_t mod_sz)
+{
+    uint32_t fn_beg = 0;
+    if (!d->ip_count || d->ip_count > (1u << 20) || !dc->FunctionEntry || !tt_peek_u32(&dc->FunctionEntry->BeginAddress, &fn_beg)) return -1;
+    if (!rva_ok(dc->ImageBase, mod_sz, d->ip_map, 1)) return -1;
     const BYTE *m = rva<BYTE>(dc->ImageBase, d->ip_map);
-    ULONG64 at = dc->ImageBase + dc->FunctionEntry->BeginAddress;
+    const BYTE *end = mod_sz ? (const BYTE *)(dc->ImageBase + mod_sz) : nullptr;
+    ULONG64 at = dc->ImageBase + fn_beg;
     int r = -1;
     for (UINT i = 0; i < d->ip_count; i++) {
-        at += decode_uint(&m);
-        int st = (int)decode_uint(&m) - 1;
+        UINT d_ip = 0, d_st = 0;
+        if (!decode_uint_safe(&m, end, &d_ip) || !decode_uint_safe(&m, end, &d_st)) break;
+        at += d_ip;
+        int st = (int)d_st - 1;
         if (ip < at) break;
         r = st;
     }
@@ -517,49 +679,80 @@ int ip_to_state4(const descr4 *d, DISPATCHER_CONTEXT *dc, ULONG64 ip)
 }
 /* FH4 has no state slot in the frame: the progress of an unwind is kept in dc->ScopeIndex (position in the unwind
  * map + 2), which a collided unwind (a destructor raised) hands back, so it goes on after that destructor */
-void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int level, int last, bool collided)
+void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int level, int last, bool collided, size_t mod_sz)
 {
-    const BYTE *map = rva<BYTE>(dc->ImageBase, d->unwind_map), *data = map, *stop = map - 1;
     bool resume = collided && dc->ScopeIndex;
     if (!resume) {
-        if (level == -2) level = ip_to_state4(d, dc, dc->ControlPc);
+        if (level == -2) level = ip_to_state4(d, dc, dc->ControlPc, mod_sz);
         if (level < -1 || level >= (int)d->unwind_count) terminate_now();
         if (level <= last) return;
-    } else level = last + 1;
+    } else {
+        if (dc->ScopeIndex == 1) return;
+        level = last + 1;
+        if (level < 0 || level > (int)d->unwind_count) terminate_now();
+    }
+    if (!d->unwind_map || !rva_ok(dc->ImageBase, mod_sz, d->unwind_map, 1)) terminate_now();
+    const BYTE *map = rva<BYTE>(dc->ImageBase, d->unwind_map), *data = map, *stop = map - 1;
+    const BYTE *end = mod_sz ? (const BYTE *)(dc->ImageBase + mod_sz) : nullptr;
     unwind4 u;
-    for (int i = 0; i < level; i++) { const BYTE *at = data; read_unwind4(&data, &u); if (i == last) stop = at; }
-    if (resume) data = map + dc->ScopeIndex - 2;
+    for (int i = 0; i < level; i++) {
+        const BYTE *at = data;
+        if (!read_unwind4(&data, end, &u)) terminate_now();
+        if (i == last) stop = at;
+    }
+    if (resume) {
+        data = map + (dc->ScopeIndex - 2);
+        if (data < map || (end && data >= end)) terminate_now();
+    }
     while (data > stop) {
-        read_unwind4(&data, &u);
+        if (data < map || (end && data >= end)) terminate_now();
+        const BYTE *cur = data;
+        if (!read_unwind4(&data, end, &u) || u.prev >= cur) terminate_now();
         data = u.prev;
         if (!u.handler) continue;
+        if (!rva_ok(dc->ImageBase, mod_sz, u.handler, 1)) terminate_now();
         dc->ScopeIndex = data < map ? 1 : (DWORD)(data - map + 2);     /* MSVC's state -1 is map-1 or map-2 (bug: 0, no resume) */
         void *obj = (void *)(frame + u.object);
-        if (u.type == 2) obj = *(void **)obj;
+        if (u.type == 2) {
+            void *deref = nullptr;
+            if (!tt_peek_ptr(obj, &deref)) terminate_now();
+            obj = deref;
+        }
         ((void (WINAPI *)(void *, ULONG64))(dc->ImageBase + u.handler))(obj, frame);
     }
 }
 void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d,
-                 const cxx_exception_type *info, ULONG64 orig_frame, int level)
+                 const cxx_exception_type *info, ULONG64 orig_frame, int level, size_t mod_sz)
 {
     ULONG64 exc_base = rec->NumberParameters >= 4 ? rec->ExceptionInformation[3] : 0, base = dc->ImageBase;
-    if (level == -2) level = ip_to_state4(d, dc, dc->ControlPc);
+    uint32_t fn_beg = 0;
+    if (!dc->FunctionEntry || !tt_peek_u32(&dc->FunctionEntry->BeginAddress, &fn_beg)) return;
+    if (!d->tryblock_count || d->tryblock_count > (1u << 16) || !rva_ok(base, mod_sz, d->tryblock_map, 1)) return;
+    if (level == -2) level = ip_to_state4(d, dc, dc->ControlPc, mod_sz);
     eh_tls.processing_throw++;
     const BYTE *tm = rva<BYTE>(base, d->tryblock_map);
+    const BYTE *end = mod_sz ? (const BYTE *)(base + mod_sz) : nullptr;
     for (UINT i = 0; i < d->tryblock_count; i++) {
         try4 t;
-        read_try4(&tm, &t, base);
+        if (!read_try4(&tm, end, &t, base, mod_sz)) break;
         if (level < t.start_level || level > t.end_level) continue;
+        if (!t.catchblock_count || !t.catchblock || !rva_ok(base, mod_sz, t.catchblock, 1)) continue;
         const BYTE *cbp = rva<BYTE>(base, t.catchblock);
         for (UINT j = 0; j < t.catchblock_count; j++) {
             catch4 c;
-            if (!read_catch4(&cbp, &c, dc->FunctionEntry->BeginAddress)) break;
+            if (!read_catch4(&cbp, end, &c, fn_beg)) break;
             if (info) {
-                const type_info_ *cti = c.type_info ? rva<type_info_>(base, c.type_info) : nullptr;
+                const type_info_ *cti = nullptr;
+                if (c.type_info) {
+                    if (!rva_ok(base, mod_sz, c.type_info, offsetof(type_info_, mangled) + 1)) continue;
+                    cti = rva<type_info_>(base, c.type_info);
+                }
                 const cxx_type_info *ty = find_caught_type(info, exc_base, cti, c.flags);
                 if (!ty) continue;
-                if (cti && cti->mangled[0] && c.offset) copy_exception((void *)rec->ExceptionInformation[1], (void **)(orig_frame + c.offset), c.flags, ty, exc_base);
+                uint8_t m0 = 0;
+                if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && c.offset) copy_exception((void *)rec->ExceptionInformation[1], (void **)(orig_frame + c.offset), c.flags, ty, exc_base);
             } else if (c.type_info) continue;
+            if (!c.handler || !rva_ok(base, mod_sz, c.handler, 1)) continue;
             EXCEPTION_RECORD cr = {};
             cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
             cr.ExceptionFlags = 1;
@@ -581,53 +774,69 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
     }
     eh_tls.processing_throw--;
 }
-bool parse_descr4(DISPATCHER_CONTEXT *dc, descr4 *d)
+bool parse_descr4(DISPATCHER_CONTEXT *dc, descr4 *d, size_t mod_sz)
 {
     memset(d, 0, sizeof *d);
-    const BYTE *p = rva<BYTE>(dc->ImageBase, *(const UINT *)dc->HandlerData);
-    d->header = *p++;
+    if (!dc || !dc->HandlerData || !dc->ImageBase) return false;
+    UINT descr_rva = 0;
+    if (!tt_peek_u32(dc->HandlerData, &descr_rva) || !rva_ok(dc->ImageBase, mod_sz, descr_rva, 1)) return false;
+    const BYTE *p = rva<BYTE>(dc->ImageBase, descr_rva);
+    const BYTE *end = mod_sz ? (const BYTE *)(dc->ImageBase + mod_sz) : nullptr;
+    if (!read_u8_safe(&p, end, &d->header)) return false;
     if (d->header & 0x80) return false;
-    if (d->header & F4_BBT) decode_uint(&p);
+    if (d->header & F4_BBT) {
+        UINT bbt = 0;
+        if (!decode_uint_safe(&p, end, &bbt)) return false;
+    }
     if (d->header & F4_UNWIND_MAP) {
-        d->unwind_map = read_u32(&p);
+        if (!read_u32_safe(&p, end, &d->unwind_map) || !rva_ok(dc->ImageBase, mod_sz, d->unwind_map, 1)) return false;
         const BYTE *c = rva<BYTE>(dc->ImageBase, d->unwind_map), *ce = c;
-        d->unwind_count = decode_uint(&ce);
+        if (!decode_uint_safe(&ce, end, &d->unwind_count) || d->unwind_count > (1u << 20)) return false;
         d->unwind_map += (UINT)(ce - c);
     }
     if (d->header & F4_TRYBLOCK_MAP) {
-        d->tryblock_map = read_u32(&p);
+        if (!read_u32_safe(&p, end, &d->tryblock_map) || !rva_ok(dc->ImageBase, mod_sz, d->tryblock_map, 1)) return false;
         const BYTE *c = rva<BYTE>(dc->ImageBase, d->tryblock_map), *ce = c;
-        d->tryblock_count = decode_uint(&ce);
+        if (!decode_uint_safe(&ce, end, &d->tryblock_count) || d->tryblock_count > (1u << 16)) return false;
         d->tryblock_map += (UINT)(ce - c);
     }
-    d->ip_map = read_u32(&p);
+    if (!read_u32_safe(&p, end, &d->ip_map)) return false;
     if (d->header & F4_IS_SEPARATED) {                                      /* one ip map per funclet */
+        uint32_t fn_beg = 0;
+        if (!dc->FunctionEntry || !tt_peek_u32(&dc->FunctionEntry->BeginAddress, &fn_beg)) return false;
+        if (!rva_ok(dc->ImageBase, mod_sz, d->ip_map, 1)) return false;
         const BYTE *m = rva<BYTE>(dc->ImageBase, d->ip_map);
-        UINT n = decode_uint(&m), i = 0;
+        UINT n = 0, i = 0;
+        if (!decode_uint_safe(&m, end, &n) || n > (1u << 16)) return false;
         for (; i < n; i++) {
-            UINT func = read_u32(&m), map = read_u32(&m);
-            if (func == dc->FunctionEntry->BeginAddress) { d->ip_map = map; break; }
+            UINT func = 0, map = 0;
+            if (!read_u32_safe(&m, end, &func) || !read_u32_safe(&m, end, &map)) return false;
+            if (func == fn_beg) { d->ip_map = map; break; }
         }
         if (i == n) return false;
     }
+    if (!rva_ok(dc->ImageBase, mod_sz, d->ip_map, 1)) return false;
     const BYTE *c = rva<BYTE>(dc->ImageBase, d->ip_map), *ce = c;
-    d->ip_count = decode_uint(&ce);
+    if (!decode_uint_safe(&ce, end, &d->ip_count) || d->ip_count > (1u << 20)) return false;
     d->ip_map += (UINT)(ce - c);
-    if (d->header & F4_IS_CATCH) d->frame = decode_uint(&p);
+    if ((d->header & F4_IS_CATCH) && !decode_uint_safe(&p, end, &d->frame)) return false;
     return true;
 }
 EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
+    if (!rec || !dc || !dc->ImageBase) return ExceptionContinueSearch;
+    size_t mod_sz = image_size(dc->ImageBase);
     descr4 d;
-    if (!parse_descr4(dc, &d)) return ExceptionContinueSearch;
+    if (!parse_descr4(dc, &d, mod_sz)) return ExceptionContinueSearch;
     check_translator_mark(rec, frame);
     check_unwind_mark(rec, frame);
     if ((d.header & F4_EHS) && rec->ExceptionCode != CXX_EXCEPTION && !is_consolidate(rec, CB_FH4) && rec->ExceptionCode != STATUS_LONGJUMP)
         return ExceptionContinueSearch;
     ULONG64 orig_frame = frame;
     int level = -2;
-    if (d.header & F4_IS_CATCH) orig_frame = *(ULONG64 *)(frame + d.frame);
-    else if (catch_entry *e = active_for(frame); e && e->fh4) {               /* leaving one of this frame's catch blocks */
+    if (d.header & F4_IS_CATCH) {
+        if (!peek_val((const void *)(frame + d.frame), &orig_frame)) return ExceptionContinueSearch;
+    } else if (catch_entry *e = active_for(frame); e && e->fh4) {               /* leaving one of this frame's catch blocks */
         level = (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) ? e->start_level : e->catch_level;
     }
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
@@ -636,11 +845,11 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && is_consolidate(rec, CB_FH4)) last = (int)rec->ExceptionInformation[3];
         else if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && rec->ExceptionCode == STATUS_LONGJUMP) {
             DISPATCHER_CONTEXT t = *dc; t.ControlPc = dc->TargetIp;
-            last = ip_to_state4(&d, &t, dc->TargetIp);
+            last = ip_to_state4(&d, &t, dc->TargetIp, mod_sz);
         }
         if (count) eh_tls.processing_throw++;
         unsigned prev = push_unwind_mark((ULONG64)__builtin_frame_address(0), frame);
-        local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND);
+        local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND, mod_sz);
         umark_n = prev;
         if (count) eh_tls.processing_throw--;
         return ExceptionContinueSearch;
@@ -652,7 +861,7 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
     resolve_rethrow(rec);
     call_se_translator(rec, ctx, frame);
     const cxx_exception_type *info = is_cxx(rec) ? (const cxx_exception_type *)rec->ExceptionInformation[2] : nullptr;
-    find_catch4(rec, ctx, frame, dc, &d, info, orig_frame, level);
+    find_catch4(rec, ctx, frame, dc, &d, info, orig_frame, level, mod_sz);
     if (!(d.header & F4_IS_CATCH) && rec->ExceptionCode == CXX_EXCEPTION && (d.header & F4_NO_EXCEPT)) terminate_now();
     return ExceptionContinueSearch;
 }
@@ -794,9 +1003,25 @@ static CDECL void *tt___GetPlatformExceptionInfo(int *bad_alloc)
     if (!is_cxx(r) || !r->ExceptionInformation[2]) return nullptr;
     const cxx_exception_type *t = (const cxx_exception_type *)r->ExceptionInformation[2];
     ULONG64 base = r->NumberParameters >= 4 ? r->ExceptionInformation[3] : 0;
-    const cxx_type_info_table *tbl = rva<cxx_type_info_table>(base, t->type_info_table);
-    for (UINT i = 0; i < tbl->count; i++)
-        if (!strcmp(rva<type_info_>(base, rva<cxx_type_info>(base, tbl->info[i])->type_info)->mangled, ".?AVbad_alloc@std@@")) *bad_alloc = 1;
+    cxx_exception_type tv = {};
+    size_t mod_sz = image_size(base);
+    if (!peek_val(t, &tv) || !tv.type_info_table || !rva_ok(base, mod_sz, tv.type_info_table, sizeof(UINT))) return nullptr;
+    const cxx_type_info_table *tbl = rva<cxx_type_info_table>(base, tv.type_info_table);
+    UINT count = 0;
+    if (!tt_peek_u32(&tbl->count, &count) || count > 4096 ||
+        !rva_ok(base, mod_sz, (uint64_t)tv.type_info_table + offsetof(cxx_type_info_table, info), (uint64_t)count * sizeof(UINT)))
+        return nullptr;
+    for (UINT i = 0; i < count; i++) {
+        UINT info_rva = 0;
+        cxx_type_info ci = {};
+        if (!tt_peek_u32(&tbl->info[i], &info_rva) || !rva_ok(base, mod_sz, info_rva, sizeof(ci)) ||
+            !peek_val(rva<cxx_type_info>(base, info_rva), &ci))
+            break;
+        if (!rva_ok(base, mod_sz, ci.type_info, offsetof(type_info_, mangled) + 1)) continue;
+        const type_info_ *ti = rva<type_info_>(base, ci.type_info);
+        size_t mlen = 0;
+        if (tt_safe_cstrnlen(ti->mangled, 4096, &mlen) && !strcmp(ti->mangled, ".?AVbad_alloc@std@@")) *bad_alloc = 1;
+    }
     return nullptr;
 }
 static CDECL void tt___NLG_Dispatch2(void) {}

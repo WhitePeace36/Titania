@@ -623,7 +623,7 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly
 }
 
 /* ---- request ---- */
-tt_http_req::tt_http_req() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
+tt_http_req::tt_http_req() { pthread_mutex_init(&start_mu, nullptr); pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
 tt_http_req::~tt_http_req()
 {
     tt_http_stop(this);
@@ -631,7 +631,7 @@ tt_http_req::~tt_http_req()
     box_unref(ws_box); ws_box = nullptr;
     share_unref(ws_share); ws_share = nullptr;
     share_unref(xfer_share); xfer_share = nullptr;
-    pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv); pthread_mutex_destroy(&start_mu);
 }
 
 bool tt_http_available(void) { return cu_ready(); }
@@ -642,10 +642,24 @@ struct xfer { tt_http_req *r; CURL *h; tt_http_share *sh; bool full_in_mem = fal
 size_t on_header(char *p, size_t sz, size_t n, void *u)
 {
     tt_http_req *r = ((xfer *)u)->r;
+    if (!sz || !n) return 0;
+    if (n > SIZE_MAX / sz) return 0;
     size_t len = sz * n;
-    std::string line(p, len);
     pthread_mutex_lock(&r->mu);
-    if (!strncmp(line.c_str(), "HTTP/", 5)) {   /* a new response (interim, redirect or final) */
+    if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
+    size_t cap = r->max_resp_hdr ? r->max_resp_hdr : (1u << 20);
+    bool is_status = len >= 5 && !memcmp(p, "HTTP/", 5);
+    bool is_blank = (len == 2 && p[0] == '\r' && p[1] == '\n') || (len == 1 && p[0] == '\n');
+    size_t cur_raw = is_status ? 0 : r->raw.size();
+    size_t add_len = is_blank ? 2 : len;
+    if (add_len > cap || cur_raw > cap - add_len) {
+        r->err = TT_HTTP_PROTOCOL;
+        r->errtext = "response headers exceed limit";
+        pthread_mutex_unlock(&r->mu);
+        return 0;
+    }
+    std::string line(p, len);
+    if (is_status) {   /* a new response (interim, redirect or final) */
         r->raw = line; r->resp.clear();
         size_t a = line.find(' ');
         r->version = trim(line.substr(0, a));
@@ -653,7 +667,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         r->status = a == std::string::npos ? 0 : atol(line.c_str() + a + 1);
         size_t b = a == std::string::npos ? std::string::npos : line.find(' ', a + 1);
         r->status_text = b == std::string::npos ? "" : trim(line.substr(b + 1));
-    } else if (line == "\r\n" || line == "\n") {
+    } else if (is_blank) {
         r->raw += "\r\n";
         bool interim = r->status >= 100 && r->status < 200 && !(r->websocket && r->status == 101);
         bool redirect = false;
@@ -666,8 +680,14 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv);
         }
     } else {
-        r->raw += line;
         size_t c = line.find(':');
+        if (c != std::string::npos && r->resp.size() >= 4096) {
+            r->err = TT_HTTP_PROTOCOL;
+            r->errtext = "too many response headers";
+            pthread_mutex_unlock(&r->mu);
+            return 0;
+        }
+        r->raw += line;
         if (c != std::string::npos) r->resp.emplace_back(trim(line.substr(0, c)), trim(line.substr(c + 1)));
         else if (!r->resp.empty() && (line[0] == ' ' || line[0] == '\t')) r->resp.back().second += " " + trim(line);   /* folded */
     }
@@ -762,6 +782,7 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
 {
     if (r->cancel) return TT_HTTP_CANCELLED;
     if (r->timed_out) return TT_HTTP_TIMEOUT;
+    if (c == CURLE_WRITE_ERROR && r->err != TT_HTTP_OK) return r->err;
     switch (c) {
     case CURLE_OK: return TT_HTTP_OK;
     case CURLE_UNSUPPORTED_PROTOCOL: return TT_HTTP_SCHEME;
@@ -1265,12 +1286,40 @@ bool tt_http_start(tt_http_req *r)
     }
     return true;
 }
-void tt_http_write(tt_http_req *r, const void *p, size_t n)
+bool tt_http_write(tt_http_req *r, const void *p, size_t n)
 {
+    if (!n) return true;
+    if (!p || n > TT_HTTP_UPLOAD_MAX) return false;
     pthread_mutex_lock(&r->mu);
-    r->up.append((const char *)p, n);
-    pthread_cond_broadcast(&r->cv);
+    if (r->up_pos && r->up_pos == r->up.size()) { r->up.clear(); r->up_pos = 0; }
+    if (r->up.size() - r->up_pos > TT_HTTP_UPLOAD_MAX - n) {
+        pthread_mutex_unlock(&r->mu);
+        return false;
+    }
     pthread_mutex_unlock(&r->mu);
+
+    char chunk[16384];
+    size_t off = 0;
+    while (off < n) {
+        size_t c = n - off;
+        if (c > sizeof(chunk)) c = sizeof(chunk);
+        if (!tt_mem_readable((const char *)p + off, c)) return false;
+        memcpy(chunk, (const char *)p + off, c);
+        pthread_mutex_lock(&r->mu);
+        if (r->up_pos > 0 && (r->up_pos == r->up.size() || (r->up_pos > (1u << 20) && r->up_pos * 2 > r->up.size()) || r->up.size() + c > TT_HTTP_UPLOAD_MAX)) {
+            r->up.erase(0, r->up_pos);
+            r->up_pos = 0;
+        }
+        if (r->up.size() - r->up_pos > TT_HTTP_UPLOAD_MAX - c) {
+            pthread_mutex_unlock(&r->mu);
+            return false;
+        }
+        r->up.append(chunk, c);
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        off += c;
+    }
+    return true;
 }
 bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes)
 {
@@ -1314,22 +1363,35 @@ size_t tt_http_avail(tt_http_req *r, bool wait)
 }
 long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
 {
+    if (!n) return 0;
+    if (!p) return -1;
+    char chunk[16384];
     size_t got = 0;
-    pthread_mutex_lock(&r->mu);
+    bool failed = false;
     while (got < n) {
+        size_t k = 0;
+        pthread_mutex_lock(&r->mu);
         while (r->body.size() == r->body_pos && !r->done) pthread_cond_wait(&r->cv, &r->mu);
-        size_t k = r->body.size() - r->body_pos;
-        if (!k) break;   /* done */
+        k = r->body.size() - r->body_pos;
+        if (!k) {
+            failed = !got && r->done && r->err != TT_HTTP_OK;
+            pthread_mutex_unlock(&r->mu);
+            break;
+        }
         if (k > n - got) k = n - got;
-        memcpy((char *)p + got, r->body.data() + r->body_pos, k);
-        r->body_pos += k; got += k;
+        if (k > sizeof(chunk)) k = sizeof(chunk);
+        memcpy(chunk, r->body.data() + r->body_pos, k);
+        r->body_pos += k;
         if (r->paused && r->body.size() - r->body_pos < BODY_MAX / 2 && r->multi && cu.multi_wakeup)
             cu.multi_wakeup((CURLM *)r->multi);
         pthread_cond_broadcast(&r->cv);
-        if (!fill) break;
+        bool more = r->body.size() > r->body_pos;
+        pthread_mutex_unlock(&r->mu);
+        if (!tt_mem_writable((char *)p + got, k)) return -1;
+        memcpy((char *)p + got, chunk, k);
+        got += k;
+        if (!fill && !more) break;
     }
-    bool failed = !got && r->done && r->err != TT_HTTP_OK && n;
-    pthread_mutex_unlock(&r->mu);
     return failed ? -1 : (long)got;
 }
 /* (r->mu) the transfer loop wakes at once, not after libcurl's idle poll; the request's connection is never touched
