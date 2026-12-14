@@ -507,7 +507,6 @@ static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
     char *a = tt_w2acp(set_dll_dir, -1);
     size_t n = a ? strlen(a) : 0;
     DWORD r;
-    tt_set_last_error(0);
     if (len < n + 1) { if (buf && len) buf[0] = 0; r = (DWORD)n + 1; }
     else { memcpy(buf, a ? a : "", n + 1); r = (DWORD)n; }
     free(a);

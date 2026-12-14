@@ -943,7 +943,7 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
     }
     if (fit) *fit = fitted;
     sz->cx = dev_to_log_x(dc, total);
-    sz->cy = dev_to_log_y(dc, f->main.ascent + f->main.descent);
+    sz->cy = n ? dev_to_log_y(dc, f->main.ascent + f->main.descent) : 0;
     return TRUE;
 }
 static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz) { return sz && extent(h, s, n, false, -1, nullptr, nullptr, sz); }

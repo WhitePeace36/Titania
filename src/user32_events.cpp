@@ -336,6 +336,23 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     }
     case 0x0240 /* WM_TOUCH */: pointer_defwndproc_touch(lp); return 0;
     case 0x024B /* WM_POINTERACTIVATE */: return 1 /* PA_ACTIVATE */;
+    case WM_WINDOWPOSCHANGING: {
+        if (w && lp && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
+            WINDOWPOS *pos = (WINDOWPOS *)lp;
+            if (!(pos->flags & SWP_NOSIZE) && !w->minimized &&
+                ((w->style & WS_THICKFRAME) || !(w->style & (WS_POPUP | WS_CHILD)))) {
+                MINMAXINFO mmi = { { 0, 0 }, { 32767, 32767 }, { 0, 0 }, { 0, 0 }, { 32767, 32767 } };
+                send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
+                if (tt_window_get(h) && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
+                    if (pos->cx > mmi.ptMaxTrackSize.x) pos->cx = mmi.ptMaxTrackSize.x;
+                    if (pos->cy > mmi.ptMaxTrackSize.y) pos->cy = mmi.ptMaxTrackSize.y;
+                    if (pos->cx < mmi.ptMinTrackSize.x) pos->cx = mmi.ptMinTrackSize.x;
+                    if (pos->cy < mmi.ptMinTrackSize.y) pos->cy = mmi.ptMinTrackSize.y;
+                }
+            }
+        }
+        return 0;
+    }
     case WM_WINDOWPOSCHANGED: {
         if (w && lp && tt_mem_readable((const void *)lp, sizeof(WINDOWPOS))) {
             WINDOWPOS pos;

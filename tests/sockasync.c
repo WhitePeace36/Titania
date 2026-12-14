@@ -121,11 +121,11 @@ static void completion_port(void)
     }
     CHECK(total == sizeof big && !bad);
     CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 5000) && got == &ov && bytes == sizeof big);
-    /* closesocket aborts what is pending */
+    /* closesocket aborts pending connected-TCP I/O with STATUS_CONNECTION_ABORTED (Win11 26100) */
     memset(&ov, 0, sizeof ov);
     CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
     closesocket(s);
-    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && got == &ov && GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 2000) && got == &ov && GetLastError() == ERROR_CONNECTION_ABORTED);
     closesocket(c); CloseHandle(port);
 }
 
@@ -367,8 +367,8 @@ static void close_handle_cancels(void)
     CHECK(CloseHandle((HANDLE)s));
     DWORD bytes = 99; ULONG_PTR key = 0; OVERLAPPED *o = NULL;
     SetLastError(0);
-    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &o, 2000) && GetLastError() == ERROR_OPERATION_ABORTED);
-    CHECK(o == (OVERLAPPED *)&ov && key == 0x5A && bytes == 0 && ov.Internal == (ULONG_PTR)STATUS_CANCELLED);
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &o, 2000) && GetLastError() == ERROR_CONNECTION_ABORTED);
+    CHECK(o == (OVERLAPPED *)&ov && key == 0x5A && bytes == 0 && ov.Internal == (ULONG_PTR)0xC0000241u /* STATUS_CONNECTION_ABORTED */);
     /* the peer sees the end of the connection; its data reaches no buffer */
     send(c, "late", 4, 0);
     char r[4]; DWORD to = 2000; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&to, sizeof to);

@@ -836,13 +836,15 @@ static WINAPI ATOM_ tt_DeleteAtom(ATOM_ a)   /* 0 for a gone atom too (ERROR_INV
 }
 static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 {
-    if (count <= 0) { tt_set_last_error(234); return 0; }
+    uint32_t ucount = (uint32_t)count;
+    if (ucount == 0) { tt_set_last_error(234); return 0; }
     if (!buf) { tt_set_last_error(87); return 0; }
     if (!tt_mem_writable(buf, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     WCHAR tmp[MAX_ATOM_LEN + 1]; ULONG len = sizeof tmp;
     if (!ok_or_error(local_query(get_local_table(), a, nullptr, nullptr, tmp, &len))) return 0;
-    if (count == 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
-    if (len > (ULONG)(count - 1) * 2) len = (ULONG)(count - 1) * 2;
+    if (ucount == 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
+    size_t max_chars = (size_t)ucount - 1;
+    if ((size_t)(len / 2) > max_chars) len = (ULONG)(max_chars * 2);
     if (!tt_mem_writable(buf, (size_t)len + sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (len) memcpy(buf, tmp, len);
     buf[len / 2] = 0;
@@ -850,18 +852,20 @@ static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 }
 static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
 {
-    if (count <= 0) { tt_set_last_error(234); return 0; }
+    uint32_t ucount = (uint32_t)count;
+    if (ucount == 0) { tt_set_last_error(234); return 0; }
     if (!buf) { tt_set_last_error(87); return 0; }
     WCHAR w[MAX_ATOM_LEN + 1];
     UINT wl = tt_GetAtomNameW(a, w, MAX_ATOM_LEN + 1);
     if (!wl) return 0;
-    if (count == 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
+    if (ucount == 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
     char t[MAX_ATOM_LEN * 3 + 1];
     int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
     if (len < 0) len = 0;
-    int c = len < count - 1 ? len : count - 1;
-    if (!tt_mem_writable(buf, (size_t)c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (c) memcpy(buf, t, (size_t)c);
+    size_t max_chars = (size_t)ucount - 1;
+    size_t c = (size_t)len < max_chars ? (size_t)len : max_chars;
+    if (!tt_mem_writable(buf, c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (c) memcpy(buf, t, c);
     buf[c] = 0;
     return (UINT)c;
 }

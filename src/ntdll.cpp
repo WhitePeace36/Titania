@@ -1562,7 +1562,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     static const FsQDesc fsq_tbl[16] = {
         /*  0 */ {  0, 0 }, { 18, 1 }, {  0, 0 }, { 24, 1 },
         /*  4 */ {  8, 0 }, { 12, 0 }, { 48, 1 }, { 32, 1 },
-        /*  8 */ { 64, 1 }, {  8, 0 }, {  4, 0 }, { 28, 0 },
+        /*  8 */ { 64, 1 }, { 12, 0 }, {  4, 0 }, { 28, 0 },
         /* 12 */ {  4, 0 }, { 16, 1 }, { 96, 1 }, { 16, 0 },
     };
     if (cls < 0 || cls >= 16 || !fsq_tbl[cls].min_len) return ST_INVALID_INFO_CLASS;
@@ -1577,7 +1577,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         struct stat pst_;
         if (!fstat(o->u.file.fd, &pst_) && S_ISFIFO(pst_.st_mode)) is_pipe = true;
     }
-    if (cls == 9) return ST_INVALID_PARAMETER;   /* FileFsDriverPathInformation: leaves io unchanged */
+    if (cls == 9) return ST_OBJECT_NAME_INVALID;   /* FileFsDriverPathInformation (0xC0000033): leaves io unchanged */
     if (is_pipe && (cls == 6 || cls == 8 || cls >= 10)) return ST_NOT_SUPPORTED;
     if (cls == 10 || cls == 13 || cls == 15) return ST_INVALID_PARAMETER;
     uint8_t *b = (uint8_t *)buf;

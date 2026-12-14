@@ -132,8 +132,10 @@ static void sock_teardown(tt_object *o)
     __atomic_store_n(&s->closed, true, __ATOMIC_SEQ_CST);
     __atomic_store_n(&o->u.file.fd, -1, __ATOMIC_SEQ_CST);
     abort_waiters_locked(s);   /* publish closed/fd=-1 before aborting waiters under wm */
+    bool connected_stream = (s->type == SOCK_STREAM && s->state == ST_CONNECTED);
     for (sock_op *op : s->rq) c.push_back(op);
     for (sock_op *op : s->wq) c.push_back(op);
+    size_t n_rw = c.size();
     for (sock_op *op : s->notes) c.push_back(op);
     s->rq.clear(); s->wq.clear(); s->notes.clear();
     __atomic_store_n(&s->rq_len, 0, __ATOMIC_RELEASE);
@@ -157,7 +159,16 @@ static void sock_teardown(tt_object *o)
     /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
     if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
     if (fin) {
-        for (sock_op *op : c) finish(op, S_CANCELLED, false);
+        /* Win11 afd.sys aborts pending connected-TCP recv/send/xmit on closesocket with
+         * STATUS_CONNECTION_ABORTED (0xC0000241 -> ERROR_CONNECTION_ABORTED 1236), while
+         * AcceptEx/ConnectEx/unconnected/notes complete with STATUS_CANCELLED (0xC0000120 -> 995). */
+        for (size_t i = 0; i < c.size(); i++) {
+            sock_op *op = c[i];
+            DWORD st = (i < n_rw && connected_stream &&
+                        (op->kind == OP_RECV || op->kind == OP_SEND || op->kind == OP_XMIT))
+                       ? 0xC0000241u : S_CANCELLED;
+            finish(op, st, false);
+        }
         finishing_end();
     }
     if (acc_ls) {

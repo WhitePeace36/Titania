@@ -155,6 +155,8 @@ static void test_local(void)
     for (int i = 0; i < 10; i++) wbuf[i] = '.';
     CHECK(GetAtomNameW(a, wbuf, 6) == 5 && wbuf[5] == 0 && wbuf[6] == '.');
     CHECK(GetAtomNameA(a, buf, 0) == 0);
+    CHECK(GetAtomNameA(a, buf, -1) == 6 && !strcmp(buf, "foobar"));
+    CHECK(GetAtomNameW(a, wbuf, -1) == 6 && !wcscmp(wbuf, L"foobar"));
     SetLastError(0xdeadbeef);
     CHECK(GetAtomNameA(123, buf, 1) == 0 && (GetLastError() == ERROR_MORE_DATA || GetLastError() == ERROR_INSUFFICIENT_BUFFER));
     SetLastError(0xdeadbeef);
