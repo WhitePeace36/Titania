@@ -188,6 +188,10 @@ static void test_printf_bounds(void)
     r = p_snprintf(buf, 16, "%.2000000000f", 1.0);
     CHECK(r == -1 && *p_errno() == ENOMEM, "snprintf huge float prec r=%d errno=%d", r, *p_errno());
 
+    *p_errno() = 0;
+    r = p_snprintf(NULL, 0, "%.*d", 64 << 20, -1);
+    CHECK(r == -1 && *p_errno() == ENOMEM, "snprintf boundary prefix+prec r=%d errno=%d", r, *p_errno());
+
     /* Normal snprintf(NULL, 0, ...) count query and %.2000000000s on short string still work */
     r = p_snprintf(NULL, 0, "%d %s", 42, "ok");
     CHECK(r == 5, "snprintf NULL,0 count r=%d", r);

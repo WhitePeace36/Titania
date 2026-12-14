@@ -186,7 +186,7 @@ template <class C> void emit_padded(out_buf<C> &o, const spec &s, const std::bas
 {
     size_t len = prefix.size() + body.size();
     size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
-    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.can_add(len + pad)) return;
+    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.can_add(len + pad)) { o.oom = true; return; }
     if (s.minus) { o.append(prefix); o.append(body); o.put(' ', pad); }
     else if (zero_pad) { o.append(prefix); o.put('0', pad); o.append(body); }
     else { o.put(' ', pad); o.append(prefix); o.append(body); }
