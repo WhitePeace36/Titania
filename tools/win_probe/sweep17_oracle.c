@@ -544,8 +544,13 @@ static void probe_sec1_loader(void)
                 }
                 probe_try_done();
             }
-            SetLastError(GLE_SENTINEL);
-            emit_bool("ldr.remdir.null", pRDD(NULL), GetLastError(), "-");
+            {
+                volatile BOOL rn = FALSE; volatile DWORD g = 0;
+                probe_try_begin(); SetLastError(GLE_SENTINEL); rn = pRDD(NULL); g = GetLastError(); probe_try_end();
+                if (_exc) emit_exc("ldr.remdir.null", _exc_code);
+                else emit_bool("ldr.remdir.null", rn, g, "-");
+                probe_try_done();
+            }
         }
 
         if (pSDDD) {
@@ -878,13 +883,28 @@ static void probe_sec3_actctx(void)
 
         SetLastError(GLE_SENTINEL);
         emit_bool("actctx.activate.invhdl", ActivateActCtx(INVALID_HANDLE_VALUE, &ck1), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL);
-        emit_bool("actctx.activate.null_cookie", ActivateActCtx(NULL, NULL), GetLastError(), "-");
+        {
+            volatile BOOL ok = FALSE; volatile DWORD g = 0;
+            probe_try_begin(); SetLastError(GLE_SENTINEL); ok = ActivateActCtx(NULL, NULL); g = GetLastError(); probe_try_end();
+            if (_exc) emit_exc("actctx.activate.null_cookie", _exc_code);
+            else emit_bool("actctx.activate.null_cookie", ok, g, "-");
+            probe_try_done();
+        }
 
-        SetLastError(GLE_SENTINEL);
-        emit_bool("actctx.deactivate.badflag_2", DeactivateActCtx(2, 0), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL);
-        emit_bool("actctx.deactivate.badflag_all", DeactivateActCtx(0xFFFFFFFFu, 0), GetLastError(), "-");
+        {
+            volatile BOOL ok = FALSE; volatile DWORD g = 0;
+            probe_try_begin(); SetLastError(GLE_SENTINEL); ok = DeactivateActCtx(2, 0); g = GetLastError(); probe_try_end();
+            if (_exc) emit_exc("actctx.deactivate.badflag_2", _exc_code);
+            else emit_bool("actctx.deactivate.badflag_2", ok, g, "-");
+            probe_try_done();
+        }
+        {
+            volatile BOOL ok = FALSE; volatile DWORD g = 0;
+            probe_try_begin(); SetLastError(GLE_SENTINEL); ok = DeactivateActCtx(0xFFFFFFFFu, 0); g = GetLastError(); probe_try_end();
+            if (_exc) emit_exc("actctx.deactivate.badflag_all", _exc_code);
+            else emit_bool("actctx.deactivate.badflag_all", ok, g, "-");
+            probe_try_done();
+        }
 
         if (hAct && hAct != INVALID_HANDLE_VALUE) {
             AddRefActCtx(hAct);
