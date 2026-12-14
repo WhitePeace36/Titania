@@ -25,15 +25,20 @@ static int fails;
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_W32;
 
 static volatile DWORD g_exc_code;
+static volatile DWORD g_exc_nargs;
+static volatile ULONG_PTR g_exc_info[2];
 static volatile int g_exc_armed;
 static LONG WINAPI veh_capture(EXCEPTION_POINTERS *ep)
 {
     if (!g_exc_armed) return EXCEPTION_CONTINUE_SEARCH;
     g_exc_code = ep->ExceptionRecord->ExceptionCode;
+    g_exc_nargs = ep->ExceptionRecord->NumberParameters;
+    g_exc_info[0] = g_exc_nargs > 0 ? ep->ExceptionRecord->ExceptionInformation[0] : (ULONG_PTR)-1;
+    g_exc_info[1] = g_exc_nargs > 1 ? ep->ExceptionRecord->ExceptionInformation[1] : (ULONG_PTR)-1;
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 #define EXPECT_EXC(want, stmt) do { \
-    g_exc_code = 0; g_exc_armed = 1; stmt; g_exc_armed = 0; \
+    g_exc_code = 0; g_exc_nargs = 0; g_exc_armed = 1; stmt; g_exc_armed = 0; \
     CHECK(g_exc_code == (DWORD)(want), "exc=%#lx want=%#lx (%s)", \
           (unsigned long)g_exc_code, (unsigned long)(want), #stmt); \
 } while (0)
@@ -116,12 +121,25 @@ static void test_win32u_pinned_atom(void)
     n = pGetAtom(0xC018u, &us);
     CHECK(n == 6 && wcscmp(buf, L"Button") == 0, "0xC018 n=%lu s=%ls", (unsigned long)n, buf);
 
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    ATOM btn_atom = (ATOM)GetClassInfoW(NULL, L"Button", &wc);
+    CHECK(btn_atom == 0xC018u, "GetClassInfoW(Button)=%#x (want 0xC018)", btn_atom);
+    memset(&wc, 0, sizeof wc);
+    ATOM cb_atom = (ATOM)GetClassInfoW(NULL, L"ComboBox", &wc);
+    CHECK(cb_atom == 0xC01Du, "GetClassInfoW(ComboBox)=%#x (want 0xC01D)", cb_atom);
+
     UINT cf = RegisterClipboardFormatW(L"Wave958ClipFormat");
-    CHECK(cf >= 0xC000u, "RegisterClipboardFormatW=%#x", cf);
+    CHECK(cf >= 0xC01Eu, "RegisterClipboardFormatW=%#x (want >= 0xC01E)", cf);
     buf[0] = 0;
     n = pGetAtom((WORD)cf, &us);
     CHECK(n == 17 && wcscmp(buf, L"Wave958ClipFormat") == 0,
           "dynamic user atom %#x n=%lu s=%ls", cf, (unsigned long)n, buf);
+
+    buf[0] = 0;
+    n = pGetAtom(0xC01Du, &us);
+    CHECK(n == 8 && wcscmp(buf, L"ComboBox") == 0,
+          "0xC01D after dynamic reg n=%lu s=%ls", (unsigned long)n, buf);
 }
 
 static void test_comctl32_ordinals(void)
@@ -174,9 +192,15 @@ static void test_usrmarshal_null(void)
 
     PVOID vh = AddVectoredExceptionHandler(1, veh_capture);
     EXPECT_EXC(STATUS_ACCESS_VIOLATION, (void)pHgUn(NULL, NULL, NULL));
+    CHECK(g_exc_nargs == 2 && g_exc_info[0] == 0 && g_exc_info[1] == 0,
+          "HGLOBAL AV info nargs=%lu [%#lx,%#lx]", (unsigned long)g_exc_nargs, (unsigned long)g_exc_info[0], (unsigned long)g_exc_info[1]);
     EXPECT_EXC(STATUS_ACCESS_VIOLATION, (void)pHbUn(NULL, NULL, NULL));
+    CHECK(g_exc_nargs == 2 && g_exc_info[0] == 0 && g_exc_info[1] == 0,
+          "HBITMAP AV info nargs=%lu", (unsigned long)g_exc_nargs);
     EXPECT_EXC(STATUS_ACCESS_VIOLATION, (void)pHpUn(NULL, NULL, NULL));
     EXPECT_EXC(STATUS_ACCESS_VIOLATION, (void)pHwUn(NULL, NULL, NULL));
+    CHECK(g_exc_nargs == 2 && g_exc_info[0] == 0 && g_exc_info[1] == 0,
+          "HWND AV info nargs=%lu", (unsigned long)g_exc_nargs);
 
     ULONG flags = 3; /* MSHCTX_INPROC */
     unsigned char wire[32] = {0};

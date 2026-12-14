@@ -395,18 +395,18 @@ struct shared_lock {
         tt_nosuspend_leave();
     }
 };
-int shared_lookup(shared_table *t, const char16_t *name, size_t len, uint32_t h)
+int shared_lookup(shared_table *t, uint32_t first, const char16_t *name, size_t len, uint32_t h)
 {
     uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
     if (used > MAX_ATOMS) used = MAX_ATOMS;
-    for (uint32_t i = 0; i < used; i++)
+    for (uint32_t i = first; i < used; i++)
         if (t->hash[i] == h && t->e[i].refs && t->e[i].len == len && same_name(t->e[i].name, name, len)) return (int)i;
     return -1;
 }
-shared_entry *shared_slot(shared_table *t, ATOM_ a)
+shared_entry *shared_slot(shared_table *t, uint32_t first, ATOM_ a)
 {
     size_t i = (size_t)a - MAXINTATOM_;
-    return a >= MAXINTATOM_ && i < MAX_ATOMS && i < t->used && t->e[i].refs ? &t->e[i] : nullptr;
+    return a >= MAXINTATOM_ && i >= first && i < MAX_ATOMS && i < t->used && t->e[i].refs ? &t->e[i] : nullptr;
 }
 }
 
@@ -440,7 +440,8 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     const char16_t *n = (const char16_t *)name;
     uint32_t h = name_hash(n, len);
     shared_lock l(f);
-    int i = shared_lookup(t, n, len, h);
+    uint32_t first = which == 1 ? 0x1Eu : 0u;
+    int i = shared_lookup(t, first, n, len, h);
     if (i >= 0) {
         shared_entry &e = t->e[i];
         if (e.refs < 0xFFFF) e.refs++; else e.pinned = 1;
@@ -448,7 +449,7 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
         return ST_SUCCESS;
     }
     uint32_t limit = which == 1 ? 0x2000u : (uint32_t)MAX_ATOMS;
-    uint32_t used = t->used < limit ? t->used : limit, k = which == 1 ? 0x1Du : 0u;
+    uint32_t used = t->used < limit ? t->used : limit, k = first;
     while (k < used && t->e[k].refs) k++;
     if (k >= limit) return ST_NO_MEMORY;
     shared_entry &e = t->e[k];
@@ -470,7 +471,7 @@ static NTST shared_find(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     if (!f) return ST_OBJECT_NAME_NOT_FOUND;
     const char16_t *n = (const char16_t *)name;
     shared_lock l(f);
-    int i = shared_lookup(&f->t[which], n, len, name_hash(n, len));
+    int i = shared_lookup(&f->t[which], which == 1 ? 0x1Eu : 0u, n, len, name_hash(n, len));
     if (i < 0) return ST_OBJECT_NAME_NOT_FOUND;
     *atom = (ATOM_)(MAXINTATOM_ + i);
     return ST_SUCCESS;
@@ -482,7 +483,7 @@ static NTST shared_delete(int which, ATOM_ a)
     shared_file *f = shared_map();
     if (!f) return ST_INVALID_HANDLE;
     shared_lock l(f);
-    shared_entry *e = shared_slot(&f->t[which], a);
+    shared_entry *e = shared_slot(&f->t[which], which == 1 ? 0x1Eu : 0u, a);
     if (!e) return ST_INVALID_HANDLE;
     if (e->pinned) return ST_WAS_LOCKED;
     __atomic_store_n(&e->refs, e->refs - 1, __ATOMIC_RELEASE);
@@ -494,7 +495,7 @@ static bool shared_info(int which, ATOM_ a, char16_t *name, size_t *len, ULONG *
     shared_file *f = shared_map();
     if (!f) return false;
     shared_lock l(f);
-    shared_entry *e = shared_slot(&f->t[which], a);
+    shared_entry *e = shared_slot(&f->t[which], which == 1 ? 0x1Eu : 0u, a);
     if (!e) return false;
     *len = e->len < 256 ? e->len : 255;
     memcpy(name, e->name, *len * 2);

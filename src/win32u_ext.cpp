@@ -2444,7 +2444,7 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         u"MSDraw", u"Ole Private Data", u"Screen Picture",
         u"OleClipboardPersistOnFlush", u"MoreOlePrivateData",
         u"AdditionalFGBoostProp",
-        u"Button", u"Edit", u"Static", u"ListBox", u"ScrollBar",
+        u"Button", u"Edit", u"Static", u"ListBox", u"ScrollBar", u"ComboBox",
     };
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -2461,7 +2461,7 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         tmp[dn] = 0;
         n = (size_t)dn;
         found = true;
-    } else if (atom >= 0xC001u && atom <= 0xC01Cu) {
+    } else if (atom >= 0xC001u && atom <= 0xC01Du) {
         const char16_t *p = pinned_user_atoms[atom - 0xC001u];
         while (p[n] && n < 255) { tmp[n] = (WCHAR)p[n]; n++; }
         tmp[n] = 0;
@@ -2472,11 +2472,6 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         int ua = tt_user_atom_lookup(atom, tmp, 256);
         if (ua > 0) {
             n = (size_t)ua;
-            found = true;
-        } else if (atom == 0xC01Du) {
-            static const char16_t cb[] = u"ComboBox";
-            while (cb[n]) { tmp[n] = (WCHAR)cb[n]; n++; }
-            tmp[n] = 0;
             found = true;
         }
     }

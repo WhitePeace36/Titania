@@ -1894,6 +1894,8 @@ src/msvcrt_file.cpp       ^wave_957\b
 tests/wave_958.c          ^wave_958\b
 src/gdi.cpp               ^(gdi|cursoricon|wave_898|wave_911|wave_946|wave_958)\b
 src/win32u_ext.cpp        ^(p4_win32u_458|wave_958)\b
+src/user32.cpp            ^(user32ext|winhier|p4_win32u_458|wave_946|wave_958)\b
+src/atom.cpp              ^(atom|p4_win32u_458|wave_958)\b
 src/comctl32.cpp          ^(comctl32|comctl32_v6_520|comctl32_conf_602|wave_953|wave_958)\b
 src/usrmarshal.cpp        ^(marshal|sibling_com_ipa_457|wave_958)\b
 src/rpcrt4.cpp            ^(rpcrt4|rpcndr|wave_958)\b
