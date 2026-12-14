@@ -377,50 +377,96 @@ public:
 
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
     {
+        if (got && !tt_mem_writable(got, sizeof(*got))) return cfb::STG_E_INVALIDPOINTER;
         if (got) *got = 0;
         if (!buf) return cfb::STG_E_INVALIDPOINTER;
-        Lock l(doc);
-        if (!e.valid()) return cfb::STG_E_REVERTED;
-        if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
-        size_t k = 0;
-        HRESULT hr = e.tree->read(e.node, pos, buf, n, &k);
-        if (hr < 0) return hr;
-        pos += k;
-        if (got) *got = (ULONG)k;
+        if (n && !tt_mem_writable(buf, 1)) return cfb::STG_E_INVALIDPOINTER;
+        size_t avail = 0;
+        {
+            Lock l(doc);
+            if (!e.valid()) return cfb::STG_E_REVERTED;
+            if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
+            if (!n) return S_OK;
+            cfb::Info in;
+            e.tree->info(e.node, in);
+            avail = in.size > pos ? (size_t)std::min<uint64_t>(n, in.size - pos) : 0;
+        }
+        if (!avail) return S_OK;
+        if (!tt_mem_writable(buf, avail)) return cfb::STG_E_INVALIDPOINTER;
+        std::vector<uint8_t> chunk(std::min<size_t>(avail, 65536));
+        size_t total = 0;
+        while (total < avail) {
+            size_t want = std::min<size_t>(avail - total, chunk.size());
+            size_t k = 0;
+            {
+                Lock l(doc);
+                if (!e.valid()) return cfb::STG_E_REVERTED;
+                if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
+                HRESULT hr = e.tree->read(e.node, pos, chunk.data(), want, &k);
+                if (hr < 0) return hr;
+                if (!k) break;
+                pos += k;
+            }
+            memcpy((uint8_t *)buf + total, chunk.data(), k);
+            total += k;
+            if (k < want) break;
+        }
+        if (got) *got = (ULONG)total;
         return S_OK;
     }
     HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *put) override
     {
+        if (put && !tt_mem_writable(put, sizeof(*put))) return cfb::STG_E_INVALIDPOINTER;
         if (put) *put = 0;
         if (!buf) return cfb::STG_E_INVALIDPOINTER;
-        Lock l(doc);
-        if (!e.valid()) return cfb::STG_E_REVERTED;
-        if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
-        if (!n) return S_OK;
-        if (doc->file.shift == 9 && pos + n > 0xFFFFFFFFull) return cfb::STG_E_DOCFILETOOLARGE;
-        HRESULT hr = e.tree->write(e.node, pos, buf, n);
-        if (hr < 0) return hr;
-        pos += n;
-        if (put) *put = n;
+        if (n && !tt_mem_readable(buf, n)) return cfb::STG_E_INVALIDPOINTER;
+        if (!n) {
+            Lock l(doc);
+            if (!e.valid()) return cfb::STG_E_REVERTED;
+            if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
+            return S_OK;
+        }
+        std::vector<uint8_t> chunk(std::min<size_t>(n, 65536));
+        size_t total = 0;
+        while (total < n) {
+            size_t want = std::min<size_t>(n - total, chunk.size());
+            memcpy(chunk.data(), (const uint8_t *)buf + total, want);
+            {
+                Lock l(doc);
+                if (!e.valid()) return cfb::STG_E_REVERTED;
+                if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
+                if (doc->file.shift == 9 && pos + (n - total) > 0xFFFFFFFFull) return cfb::STG_E_DOCFILETOOLARGE;
+                HRESULT hr = e.tree->write(e.node, pos, chunk.data(), want);
+                if (hr < 0) return hr;
+                pos += want;
+            }
+            total += want;
+        }
+        if (put) *put = (ULONG)total;
         return S_OK;
     }
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
     {
-        Lock l(doc);
-        if (!e.valid()) return cfb::STG_E_REVERTED;
-        cfb::Info in;
-        e.tree->info(e.node, in);
-        int64_t base;
-        switch (origin) {
-        case 0: base = 0; break;
-        case 1: base = (int64_t)pos; break;
-        case 2: base = (int64_t)in.size; break;
-        default: return cfb::STG_E_INVALIDFUNCTION;
+        if (newpos && !tt_mem_writable(newpos, sizeof(*newpos))) return cfb::STG_E_INVALIDPOINTER;
+        uint64_t out_pos = 0;
+        {
+            Lock l(doc);
+            if (!e.valid()) return cfb::STG_E_REVERTED;
+            cfb::Info in;
+            e.tree->info(e.node, in);
+            int64_t base;
+            switch (origin) {
+            case 0: base = 0; break;
+            case 1: base = (int64_t)pos; break;
+            case 2: base = (int64_t)in.size; break;
+            default: return cfb::STG_E_INVALIDFUNCTION;
+            }
+            int64_t np = base + move;
+            if ((move < 0 && np > base) || np < 0) return cfb::STG_E_INVALIDFUNCTION;
+            pos = (uint64_t)np;
+            out_pos = pos;
         }
-        int64_t np = base + move;
-        if ((move < 0 && np > base) || np < 0) return cfb::STG_E_INVALIDFUNCTION;
-        pos = (uint64_t)np;
-        if (newpos) *newpos = pos;
+        if (newpos) *newpos = out_pos;
         return S_OK;
     }
     HRESULT WINAPI SetSize(uint64_t n) override
@@ -434,9 +480,12 @@ public:
     }
     HRESULT WINAPI CopyTo(IStream *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
+        if (rd && !tt_mem_writable(rd, sizeof(*rd))) return cfb::STG_E_INVALIDPOINTER;
+        if (wr && !tt_mem_writable(wr, sizeof(*wr))) return cfb::STG_E_INVALIDPOINTER;
         if (rd) *rd = 0;
         if (wr) *wr = 0;
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
+        struct Pin { Stream *s; explicit Pin(Stream *x) : s(x) { s->AddRef(); } ~Pin() { s->Release(); } } pin(this);
         std::vector<uint8_t> buf(65536);
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
@@ -465,30 +514,38 @@ public:
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return cfb::STG_E_INVALIDFUNCTION; }
     HRESULT WINAPI Stat(STATSTG *st, DWORD flags) override
     {
-        if (!st) return cfb::STG_E_INVALIDPOINTER;
+        if (!st || !tt_mem_writable(st, sizeof *st)) return cfb::STG_E_INVALIDPOINTER;
         if (flags > STATFLAG_NOOPEN) return cfb::STG_E_INVALIDFLAG;
-        Lock l(doc);
-        if (!e.valid()) return cfb::STG_E_REVERTED;
-        cfb::Info in;
-        e.tree->info(e.node, in);
-        memset(st, 0, sizeof *st);
-        st->type = STGTY_STREAM;
-        st->cbSize = simple_created ? pos : in.size;
-        st->grfMode = mode;
-        st->grfStateBits = in.state;
-        memcpy(&st->clsid, in.clsid, 16);
-        if (!(flags & STATFLAG_NONAME) && !(st->pwcsName = co_name(in.name))) return cfb::STG_E_INSUFFICIENTMEMORY;
+        STATSTG tmp = {};
+        ustr name;
+        {
+            Lock l(doc);
+            if (!e.valid()) return cfb::STG_E_REVERTED;
+            cfb::Info in;
+            e.tree->info(e.node, in);
+            tmp.type = STGTY_STREAM;
+            tmp.cbSize = simple_created ? pos : in.size;
+            tmp.grfMode = mode;
+            tmp.grfStateBits = in.state;
+            memcpy(&tmp.clsid, in.clsid, 16);
+            if (!(flags & STATFLAG_NONAME)) name = in.name;
+        }
+        if (!(flags & STATFLAG_NONAME) && !(tmp.pwcsName = co_name(name))) return cfb::STG_E_INSUFFICIENTMEMORY;
+        *st = tmp;
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream **out) override
     {
-        if (!out) return cfb::STG_E_INVALIDPOINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        Lock l(doc);
-        if (!e.valid()) return cfb::STG_E_REVERTED;
-        Stream *s = new (std::nothrow) Stream(doc, e, mode);
-        if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
-        s->pos = pos;
+        Stream *s = nullptr;
+        {
+            Lock l(doc);
+            if (!e.valid()) return cfb::STG_E_REVERTED;
+            s = new (std::nothrow) Stream(doc, e, mode);
+            if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
+            s->pos = pos;
+        }
         *out = s;
         return S_OK;
     }
@@ -725,25 +782,41 @@ public:
             else { std::vector<uint32_t> k; vt->kids(n, k); for (uint32_t c : k) vt->destroy(c); }
         }
     }
-    HRESULT copy_foreign(cfb::Tree *t, uint32_t from, IStorage *dst, bool no_stg, bool no_stm, SNB exclude, int depth = 0)
+    struct Pin { Storage *s; explicit Pin(Storage *x) : s(x) { s->hold(); } ~Pin() { s->unhold(); } };
+    HRESULT copy_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t from, uint32_t from_gen,
+                         IStorage *dst, bool no_stg, bool no_stm, const std::vector<ustr> &skip_names, int depth = 0)
     {
         if (depth > cfb::MAX_DEPTH) return cfb::STG_E_INSUFFICIENTMEMORY;
-        cfb::Info in;
-        HRESULT hr = t->info(from, in);
-        if (hr < 0) return hr;
-        GUID c; memcpy(&c, in.clsid, 16);
+        struct ChildSnap { uint32_t node, gen; cfb::Info info; };
+        GUID c;
+        DWORD state = 0;
+        std::vector<ChildSnap> children;
+        {
+            Lock l(doc);
+            if (!valid() || !sc->ok() || !t->alive(from, from_gen)) return cfb::STG_E_REVERTED;
+            cfb::Info in;
+            HRESULT hr = t->info(from, in);
+            if (hr < 0) return hr;
+            memcpy(&c, in.clsid, 16);
+            state = in.state;
+            std::vector<uint32_t> k;
+            if ((hr = t->kids(from, k)) < 0) return hr;
+            for (uint32_t n : k) {
+                cfb::Info ci;
+                if ((hr = t->info(n, ci)) < 0) return hr;
+                if ((ci.type == cfb::T_STORAGE && no_stg) || (ci.type == cfb::T_STREAM && no_stm)) continue;
+                bool skip = false;
+                for (const ustr &sn : skip_names) if (!cfb::name_cmp(sn, ci.name)) { skip = true; break; }
+                if (skip) continue;
+                children.push_back({ n, t->gen(n), std::move(ci) });
+            }
+        }
+        HRESULT hr;
         if ((hr = dst->SetClass(c)) < 0) return hr;
-        dst->SetStateBits(in.state, ~0u);
-        std::vector<uint32_t> k;
-        if ((hr = t->kids(from, k)) < 0) return hr;
-        for (uint32_t n : k) {
-            cfb::Info ci;
-            if ((hr = t->info(n, ci)) < 0) return hr;
-            if ((ci.type == cfb::T_STORAGE && no_stg) || (ci.type == cfb::T_STREAM && no_stm)) continue;
-            bool skip = false;
-            if (exclude) for (WCHAR **p = exclude; *p; p++) if (!cfb::name_cmp(wstr(*p), ci.name)) skip = true;
-            if (skip) continue;
-            if ((hr = copy_one_foreign(t, n, ci, dst, (const WCHAR *)ci.name.c_str(), depth, true, no_stg, no_stm)) < 0) return hr;
+        dst->SetStateBits(state, ~0u);
+        for (const ChildSnap &ch : children) {
+            if ((hr = copy_one_foreign(sc, t, ch.node, ch.gen, ch.info, dst, (const WCHAR *)ch.info.name.c_str(), depth, true, no_stg, no_stm)) < 0)
+                return hr;
         }
         return S_OK;
     }
@@ -758,9 +831,16 @@ public:
         std::vector<ustr> skip;
         if (exclude) for (WCHAR **p = exclude; *p; p++) skip.push_back(wstr(*p));
         if (!d) {
-            Lock l(doc);
-            if (!valid()) return cfb::STG_E_REVERTED;
-            return copy_foreign(vt, vn, dst, no_stg, no_stm, exclude);
+            Pin pin(this);
+            std::shared_ptr<Scope> sc;
+            cfb::Tree *t = nullptr;
+            uint32_t root_n = 0, root_gen = 0;
+            {
+                Lock l(doc);
+                if (!valid()) return cfb::STG_E_REVERTED;
+                sc = me; t = vt; root_n = vn; root_gen = vt->gen(vn);
+            }
+            return copy_foreign(sc, t, root_n, root_gen, dst, no_stg, no_stm, skip);
         }
         Lock2 l(doc, d->doc);
         if (!valid() || !d->valid()) return cfb::STG_E_REVERTED;
@@ -777,15 +857,25 @@ public:
         if (!cfb::name_valid(nn)) return cfb::STG_E_INVALIDNAME;
         Storage *d = as_ours(dst);
         if (!d) {
-            /* another implementation: copy through its interface */
-            Lock l(doc);
-            if (!valid()) return cfb::STG_E_REVERTED;
-            uint32_t n;
+            /* another implementation: copy through its interface without holding Doc::lock */
+            Pin pin(this);
+            std::shared_ptr<Scope> sc;
+            cfb::Tree *t = nullptr;
+            uint32_t n = 0, n_gen = 0;
             cfb::Info in;
-            if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0) return cfb::STG_E_FILENOTFOUND;
-            if (flags == 0 && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
-            HRESULT hr = copy_one_foreign(vt, n, in, dst, (const WCHAR *)nn.c_str(), 0, flags == 1);
-            if (hr >= 0 && flags == 0) hr = vt->destroy(n);
+            {
+                Lock l(doc);
+                if (!valid()) return cfb::STG_E_REVERTED;
+                if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0) return cfb::STG_E_FILENOTFOUND;
+                if (flags == 0 && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
+                sc = me; t = vt; n_gen = vt->gen(n);
+            }
+            HRESULT hr = copy_one_foreign(sc, t, n, n_gen, in, dst, (const WCHAR *)nn.c_str(), 0, flags == 1);
+            if (hr >= 0 && flags == 0) {
+                Lock l(doc);
+                if (!valid() || !sc->ok() || !t->alive(n, n_gen)) return cfb::STG_E_REVERTED;
+                hr = t->destroy(n);
+            }
             return hr;
         }
         Lock2 l(doc, d->doc);
@@ -808,7 +898,8 @@ public:
         if (in.type == cfb::T_STORAGE) { cfb::InfoSet s; s.ctime = &in.ctime; s.mtime = &in.mtime; d->vt->set_info(x, s); }
         return flags == 0 ? vt->destroy(n) : S_OK;
     }
-    HRESULT copy_one_foreign(cfb::Tree *t, uint32_t n, const cfb::Info &in, IStorage *dst, const WCHAR *as,
+    HRESULT copy_one_foreign(const std::shared_ptr<Scope> &sc, cfb::Tree *t, uint32_t n, uint32_t n_gen,
+                             const cfb::Info &in, IStorage *dst, const WCHAR *as,
                              int depth = 0, bool overwrite = true, bool no_stg = false, bool no_stm = false)
     {
         HRESULT hr;
@@ -816,10 +907,16 @@ public:
         if (in.type == cfb::T_STREAM) {
             IStream *s = nullptr;
             if ((hr = dst->CreateStream(as, cmode, 0, 0, &s)) < 0) return hr;
+            if (!s) return cfb::STG_E_INVALIDPOINTER;
             std::vector<uint8_t> buf(65536);
             for (uint64_t off = 0;;) {
                 size_t got = 0;
-                if ((hr = t->read(n, off, buf.data(), buf.size(), &got)) < 0 || !got) break;
+                {
+                    Lock l(doc);
+                    if (!valid() || !sc->ok() || !t->alive(n, n_gen)) { hr = cfb::STG_E_REVERTED; break; }
+                    hr = t->read(n, off, buf.data(), buf.size(), &got);
+                }
+                if (hr < 0 || !got) break;
                 ULONG w = 0;
                 if ((hr = s->Write(buf.data(), (ULONG)got, &w)) < 0) break;
                 off += got;
@@ -829,7 +926,9 @@ public:
         }
         IStorage *sub = nullptr;
         if ((hr = dst->CreateStorage(as, cmode, 0, 0, &sub)) < 0) return hr;
-        hr = copy_foreign(t, n, sub, no_stg, no_stm, nullptr, depth + 1);
+        if (!sub) return cfb::STG_E_INVALIDPOINTER;
+        static const std::vector<ustr> no_skip;
+        hr = copy_foreign(sc, t, n, n_gen, sub, no_stg, no_stm, no_skip, depth + 1);
         sub->Release();
         return hr;
     }
@@ -941,15 +1040,18 @@ public:
     HRESULT WINAPI SetElementTimes(const WCHAR *name, const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) override
     {
         (void)a;
+        if (c && !tt_mem_readable(c, sizeof(*c))) return cfb::STG_E_INVALIDPOINTER;
+        if (m && !tt_mem_readable(m, sizeof(*m))) return cfb::STG_E_INVALIDPOINTER;
+        ustr nm = name ? wstr(name) : ustr();
+        uint64_t cv = c ? ft64(*c) : 0, mv = m ? ft64(*m) : 0;
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         uint32_t n = vn;
-        if (name && vt->find(vn, wstr(name), &n) < 0) return cfb::STG_E_FILENOTFOUND;
+        if (name && vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
         cfb::Info in;
         vt->info(n, in);
         if (in.type == cfb::T_STREAM) return S_OK;   /* streams keep no times */
-        uint64_t cv = c ? ft64(*c) : 0, mv = m ? ft64(*m) : 0;
         cfb::InfoSet s;
         if (c) s.ctime = &cv;
         if (m) s.mtime = &mv;
@@ -957,11 +1059,14 @@ public:
     }
     HRESULT WINAPI SetClass(const GUID &clsid) override
     {
+        const GUID *pc = tt_refiid_ptr(clsid);
+        if (!pc || !tt_mem_readable(pc, sizeof(GUID))) return cfb::STG_E_INVALIDPOINTER;
+        GUID g = *pc;
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         cfb::InfoSet s;
-        s.clsid = (const uint8_t *)&clsid;
+        s.clsid = (const uint8_t *)&g;
         return vt->set_info(vn, s);
     }
     HRESULT WINAPI SetStateBits(DWORD bits, DWORD mask) override
@@ -975,27 +1080,33 @@ public:
     }
     HRESULT WINAPI Stat(STATSTG *st, DWORD flags) override
     {
-        if (!st) return cfb::STG_E_INVALIDPOINTER;
+        if (!st || !tt_mem_writable(st, sizeof *st)) return cfb::STG_E_INVALIDPOINTER;
         if (flags > STATFLAG_NOOPEN) return cfb::STG_E_INVALIDFLAG;
-        Lock l(doc);
-        if (!valid()) return cfb::STG_E_REVERTED;
-        cfb::Info in;
-        vt->info(vn, in);
-        memset(st, 0, sizeof *st);
-        st->type = STGTY_STORAGE;
-        st->grfMode = mode;
-        st->grfStateBits = in.state;
-        memcpy(&st->clsid, in.clsid, 16);
-        st->ctime = ft(in.ctime); st->mtime = ft(in.mtime);
-        if (root && !doc->path.empty()) {
-            K32(GetFileTime, BOOL (WINAPI *)(HANDLE, FILETIME_ *, FILETIME_ *, FILETIME_ *));
-            FileBacking *fb = static_cast<FileBacking *>(doc->bk.get());
-            GetFileTime_(fb->h, &st->ctime, &st->atime, &st->mtime);
+        STATSTG tmp = {};
+        ustr name;
+        bool need_name = false;
+        {
+            Lock l(doc);
+            if (!valid()) return cfb::STG_E_REVERTED;
+            cfb::Info in;
+            vt->info(vn, in);
+            tmp.type = STGTY_STORAGE;
+            tmp.grfMode = mode;
+            tmp.grfStateBits = in.state;
+            memcpy(&tmp.clsid, in.clsid, 16);
+            tmp.ctime = ft(in.ctime); tmp.mtime = ft(in.mtime);
+            if (root && !doc->path.empty()) {
+                K32(GetFileTime, BOOL (WINAPI *)(HANDLE, FILETIME_ *, FILETIME_ *, FILETIME_ *));
+                FileBacking *fb = static_cast<FileBacking *>(doc->bk.get());
+                GetFileTime_(fb->h, &tmp.ctime, &tmp.atime, &tmp.mtime);
+            }
+            if (!(flags & STATFLAG_NONAME) && !(root && doc->path.empty())) {
+                need_name = true;
+                name = root ? doc->path : in.name;
+            }
         }
-        if (!(flags & STATFLAG_NONAME)) {
-            if (root && doc->path.empty()) return S_OK;   /* on an ILockBytes: no name */
-            if (!(st->pwcsName = co_name(root ? doc->path : in.name))) return cfb::STG_E_INSUFFICIENTMEMORY;
-        }
+        if (need_name && !(tmp.pwcsName = co_name(name))) return cfb::STG_E_INSUFFICIENTMEMORY;
+        *st = tmp;
         return S_OK;
     }
 

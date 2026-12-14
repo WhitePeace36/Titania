@@ -1499,6 +1499,24 @@ bool desc_size_ok(const DDSD2 *d, int ver, bool strict)
     if (strict) return d->dwSize == (ver >= 4 ? SD2_SIZE : SD1_SIZE);
     return d->dwSize == SD1_SIZE || d->dwSize == SD2_SIZE;
 }
+size_t desc_out_bytes(DWORD size, bool v2)
+{
+    if (!v2 && size < SD2_SIZE) return offsetof(DDSD2, caps) + sizeof(DWORD);
+    return size >= SD2_SIZE ? SD2_SIZE : offsetof(DDSD2, dwTextureStage);
+}
+void desc_write(DDSD2 *out, const DDSD2 &d, DWORD size, bool v2)
+{
+    if (!v2 && size < SD2_SIZE) {
+        memcpy(out, &d, offsetof(DDSD2, caps));
+        out->caps.dwCaps = d.caps.dwCaps;
+    } else if (size >= SD2_SIZE) {
+        *out = d;
+    } else {
+        /* v2 layout with caller-supplied non-standard dwSize < SD2_SIZE (e.g. DD7 sysmem texture Lock):
+         * populate DDSURFACEDESC2 fields including ddsCaps.dwCaps2 while leaving dwTextureStage untouched. */
+        memcpy(out, &d, offsetof(DDSD2, dwTextureStage));
+    }
+}
 void desc_out(Surface *s, DDSD2 *out, bool v2 = false)
 {
     DWORD size = out->dwSize;
@@ -1519,16 +1537,7 @@ void desc_out(Surface *s, DDSD2 *out, bool v2 = false)
         }
     }
     d.lpSurface = nullptr;
-    if (!is_v2) {
-        memcpy(out, &d, offsetof(DDSD2, caps));
-        out->caps.dwCaps = d.caps.dwCaps;
-    } else if (size >= SD2_SIZE) {
-        *out = d;
-    } else {
-        /* v2 layout with caller-supplied non-standard dwSize < SD2_SIZE (e.g. DD7 sysmem texture Lock):
-         * populate DDSURFACEDESC2 fields including ddsCaps.dwCaps2 while leaving dwTextureStage untouched. */
-        memcpy(out, &d, offsetof(DDSD2, dwTextureStage));
-    }
+    desc_write(out, d, size, v2);
 }
 
 /* ------------------------------------------------------------------ CreateSurface */
@@ -1620,7 +1629,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         if ((caps & DDSCAPS_VIDEOMEMORY) || primary || flip || mip) return DDERR_INVALIDCAPS;
         if (ver < 4 || (caps & DDSCAPS_ALLOCONLOAD)) return DDERR_INVALIDPARAMS;
         if (!(req.dwFlags & DDSD_PITCH) || !req.lpSurface) return DDERR_INVALIDPARAMS;
-        if (req.lPitch < fmt_pitch(f, w) || (req.lPitch & 3)) return DDERR_INVALIDPARAMS;
+        if (req.lPitch < fmt_pitch(f, w) || (req.lPitch & 3) || (uint64_t)req.lPitch * fmt_rows(f, h) > 0x7FFFFFFFull) return DDERR_INVALIDPARAMS;
     }
 
     /* mipmap levels: down to 1x1 for IDirectDraw7, until the smaller side is 1 for older interfaces; at most as many
@@ -2372,18 +2381,22 @@ HRESULT SurfIface::SetPalette(void *pp)
 }
 HRESULT SurfIface::GetPixelFormat(DDPIXELFORMAT *pf)
 {
-    if (!pf) return DDERR_INVALIDPARAMS;
-    Guard g;
-    *pf = s->desc.pf;
+    if (!pf || !tt_mem_writable(pf, sizeof(*pf))) return DDERR_INVALIDPARAMS;
+    DDPIXELFORMAT tmp;
+    { Guard g; tmp = s->desc.pf; }
+    *pf = tmp;
     return DD_OK;
 }
 HRESULT SurfIface::GetSurfaceDesc(DDSD2 *d)
 {
-    if (!desc_size_ok(d, ver, false)) return DDERR_INVALIDPARAMS;
-    if (ver < 4 && d->dwSize != SD1_SIZE) return DDERR_INVALIDPARAMS;
-    if (ver >= 4 && d->dwSize != SD2_SIZE) return DDERR_INVALIDPARAMS;
-    Guard g;
-    desc_out(s, d);
+    if (!d || !tt_mem_readable(d, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    DWORD dsize = d->dwSize;
+    if (dsize != (ver >= 4 ? SD2_SIZE : SD1_SIZE)) return DDERR_INVALIDPARAMS;
+    if (!tt_mem_writable(d, desc_out_bytes(dsize, false))) return DDERR_INVALIDPARAMS;
+    DDSD2 tmp = {};
+    tmp.dwSize = dsize;
+    { Guard g; desc_out(s, &tmp); }
+    desc_write(d, tmp, dsize, false);
     return DD_OK;
 }
 static bool excl_fg_lost(DirectDraw *d)
@@ -2418,27 +2431,51 @@ HRESULT SurfIface::Restore()
 HRESULT SurfIface::Lock(RECT *pr, DDSD2 *d, DWORD flags, HANDLE ev)
 {
     (void)ev;
-    if (!d) return DDERR_INVALIDPARAMS;
-    Guard g;
-    bool ignore_size = s->creator_ver == 7 && (s->desc.caps.dwCaps & DDSCAPS_TEXTURE) && !(s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY);
-    if (!ignore_size && !desc_size_ok(d, ver, false)) return DDERR_INVALIDPARAMS;
-    d->lpSurface = nullptr;
-    if (s->lost) return DDERR_SURFACELOST;
-    if (s->locked || (s->dc_out && !is_dataexchange(s))) return DDERR_SURFACEBUSY;
-    RECT r = full_rect(s);
+    if (!d || !tt_mem_readable(d, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    DWORD dsize = d->dwSize;
+    if (!tt_mem_writable(d, desc_out_bytes(dsize, ver >= 4))) return DDERR_INVALIDPARAMS;
+    RECT in_r = {};
     if (pr) {
-        if (pr->left < 0 || pr->top < 0 || pr->left > pr->right || pr->top > pr->bottom ||
-            pr->right > (LONG)s->desc.dwWidth || pr->bottom > (LONG)s->desc.dwHeight)
-            return DDERR_INVALIDPARAMS;
-        r = *pr;
-        if (s->fmt.kind == K_BLOCK && (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) && ((r.left | r.top | r.right | r.bottom) & 3))
-            return DDERR_INVALIDPARAMS;
+        if (!tt_mem_readable(pr, sizeof(RECT))) return DDERR_INVALIDPARAMS;
+        in_r = *pr;
     }
-    s->locked = true; s->lock_rect = r; s->lock_flags = flags;
-    desc_out(s, d, ver >= 4);
-    if (s->fmt.kind == K_BLOCK) d->lpSurface = s->st->bits + (size_t)(r.top / 4) * s->st->pitch + (size_t)(r.left / 4) * (s->fmt.bpp == 4 ? 8 : 16);
-    else if (s->fmt.kind == K_PAL4) d->lpSurface = s->st->bits + (size_t)r.top * s->st->pitch + (size_t)r.left / 2;
-    else d->lpSurface = s->st->bits + (size_t)r.top * s->st->pitch + (size_t)r.left * (size_t)fmt_bytes(s->fmt);
+    DDSD2 tmp = {};
+    tmp.dwSize = dsize;
+    HRESULT hr = DD_OK;
+    bool clear_ptr = false;
+    {
+        Guard g;
+        bool ignore_size = s->creator_ver == 7 && (s->desc.caps.dwCaps & DDSCAPS_TEXTURE) && !(s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY);
+        if (!ignore_size && dsize != SD1_SIZE && dsize != SD2_SIZE) return DDERR_INVALIDPARAMS;
+        clear_ptr = true;
+        if (s->lost) { hr = DDERR_SURFACELOST; }
+        else if (s->locked || (s->dc_out && !is_dataexchange(s))) { hr = DDERR_SURFACEBUSY; }
+        else {
+            RECT r = full_rect(s);
+            if (pr) {
+                if (in_r.left < 0 || in_r.top < 0 || in_r.left > in_r.right || in_r.top > in_r.bottom ||
+                    in_r.right > (LONG)s->desc.dwWidth || in_r.bottom > (LONG)s->desc.dwHeight)
+                    hr = DDERR_INVALIDPARAMS;
+                else {
+                    r = in_r;
+                    if (s->fmt.kind == K_BLOCK && (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) && ((r.left | r.top | r.right | r.bottom) & 3))
+                        hr = DDERR_INVALIDPARAMS;
+                }
+            }
+            if (hr == DD_OK) {
+                s->locked = true; s->lock_rect = r; s->lock_flags = flags;
+                desc_out(s, &tmp, ver >= 4);
+                if (s->fmt.kind == K_BLOCK) tmp.lpSurface = s->st->bits + (size_t)(r.top / 4) * s->st->pitch + (size_t)(r.left / 4) * (s->fmt.bpp == 4 ? 8 : 16);
+                else if (s->fmt.kind == K_PAL4) tmp.lpSurface = s->st->bits + (size_t)r.top * s->st->pitch + (size_t)r.left / 2;
+                else tmp.lpSurface = s->st->bits + (size_t)r.top * s->st->pitch + (size_t)r.left * (size_t)fmt_bytes(s->fmt);
+            }
+        }
+    }
+    if (hr != DD_OK) {
+        if (clear_ptr) d->lpSurface = nullptr;
+        return hr;
+    }
+    desc_write(d, tmp, dsize, ver >= 4);
     return DD_OK;
 }
 HRESULT SurfIface::Unlock(void *)
@@ -2461,26 +2498,33 @@ HRESULT SurfIface::GetDDInterface(void **out)
 }
 HRESULT SurfIface::SetSurfaceDesc(DDSD2 *d, DWORD flags)
 {
-    if (!desc_size_ok(d, ver, true) || flags) return DDERR_INVALIDPARAMS;
+    if (!d || flags || !tt_mem_readable(d, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    DWORD dsize = d->dwSize;
+    if (dsize != (ver >= 4 ? SD2_SIZE : SD1_SIZE)) return DDERR_INVALIDPARAMS;
+    size_t copy_sz = ver >= 4 ? SD2_SIZE : offsetof(DDSD2, caps) + sizeof(DWORD);
+    if (!tt_mem_readable(d, copy_sz)) return DDERR_INVALIDPARAMS;
+    DDSD2 req = {};
+    memcpy(&req, d, copy_sz);
     Guard g;
     if (s->root != s || !s->root->chain.empty() || (s->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE) ||
         !(s->desc.caps.dwCaps & DDSCAPS_SYSTEMMEMORY) ||
         (s->desc.caps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE)))
         return DDERR_INVALIDSURFACETYPE;
     const DWORD ok = DDSD_LPSURFACE | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT | DDSD_CAPS;
-    if (!(d->dwFlags & DDSD_LPSURFACE) || (d->dwFlags & ~ok) || !d->lpSurface) return DDERR_INVALIDPARAMS;
-    if ((d->dwFlags & DDSD_CAPS) && d->caps.dwCaps != 0) return DDERR_INVALIDCAPS;
+    if (!(req.dwFlags & DDSD_LPSURFACE) || (req.dwFlags & ~ok) || !req.lpSurface) return DDERR_INVALIDPARAMS;
+    if ((req.dwFlags & DDSD_CAPS) && req.caps.dwCaps != 0) return DDERR_INVALIDCAPS;
     if (busy(s)) return DDERR_SURFACEBUSY;
-    if (((d->dwFlags & DDSD_WIDTH) != 0) != ((d->dwFlags & DDSD_PITCH) != 0)) return DDERR_INVALIDPARAMS;
-    DWORD w = d->dwFlags & DDSD_WIDTH ? d->dwWidth : s->desc.dwWidth, h = d->dwFlags & DDSD_HEIGHT ? d->dwHeight : s->desc.dwHeight;
+    if (((req.dwFlags & DDSD_WIDTH) != 0) != ((req.dwFlags & DDSD_PITCH) != 0)) return DDERR_INVALIDPARAMS;
+    DWORD w = req.dwFlags & DDSD_WIDTH ? req.dwWidth : s->desc.dwWidth, h = req.dwFlags & DDSD_HEIGHT ? req.dwHeight : s->desc.dwHeight;
     if (!w || !h || w > 16384 || h > 16384) return DDERR_INVALIDPARAMS;
     Fmt f = s->fmt;
     DDPIXELFORMAT pf = s->desc.pf;
-    if (d->dwFlags & DDSD_PIXELFORMAT) { if (!fmt_from_pf(d->pf, &f)) return DDERR_INVALIDPIXELFORMAT; pf = d->pf; }
-    LONG pitch = d->dwFlags & DDSD_PITCH ? d->lPitch : s->st->pitch;
-    if (pitch <= 0 || (pitch & 3)) return DDERR_INVALIDPARAMS;
-    Storage *st = new Storage();
-    st->bits = (uint8_t *)d->lpSurface; st->pitch = pitch; st->size = (size_t)pitch * fmt_rows(f, h); st->client = true;
+    if (req.dwFlags & DDSD_PIXELFORMAT) { if (!fmt_from_pf(req.pf, &f)) return DDERR_INVALIDPIXELFORMAT; pf = req.pf; }
+    LONG pitch = req.dwFlags & DDSD_PITCH ? req.lPitch : s->st->pitch;
+    if (pitch < fmt_pitch(f, w) || (pitch & 3) || (uint64_t)pitch * fmt_rows(f, h) > 0x7FFFFFFFull) return DDERR_INVALIDPARAMS;
+    Storage *st = new (std::nothrow) Storage();
+    if (!st) return E_OUTOFMEMORY;
+    st->bits = (uint8_t *)req.lpSurface; st->pitch = pitch; st->size = (size_t)pitch * fmt_rows(f, h); st->client = true;
     storage_release(s->st);
     s->st = st; s->fmt = f; s->desc.pf = pf; s->desc.dwWidth = w; s->desc.dwHeight = h; s->client_mem = true;
     s->uniq++;
@@ -2488,42 +2532,94 @@ HRESULT SurfIface::SetSurfaceDesc(DDSD2 *d, DWORD flags)
 }
 HRESULT SurfIface::SetPrivateData(const GUID &tag, void *data, DWORD size, DWORD flags)
 {
+    const GUID *ptag = tt_refiid_ptr(tag);
+    if (!ptag || !tt_mem_readable(ptag, sizeof(GUID))) return DDERR_INVALIDPARAMS;
+    GUID g_tag = *ptag;
     if (!data || (flags & ~DDSPD_IUNKNOWNPOINTER)) return DDERR_INVALIDPARAMS;
-    if ((flags & DDSPD_IUNKNOWNPOINTER) && size != sizeof(void *)) return DDERR_INVALIDPARAMS;
-    Guard g;
-    FreePrivateData(tag);
-    PrivData p = { tag, {}, nullptr };
-    if (flags & DDSPD_IUNKNOWNPOINTER) { p.unk = (tt::IUnknown *)data; if (p.unk) p.unk->AddRef(); }
-    else p.data.assign((uint8_t *)data, (uint8_t *)data + size);
-    s->priv.push_back(std::move(p));
+    struct Pin { SurfIface *f; explicit Pin(SurfIface *x) : f(x) { f->AddRef(); } ~Pin() { f->Release(); } } pin(this);
+    constexpr DWORD MAX_PRIV_SIZE = 64u * 1024u * 1024u;
+    PrivData p = { g_tag, {}, nullptr };
+    if (flags & DDSPD_IUNKNOWNPOINTER) {
+        if (size != sizeof(void *)) return DDERR_INVALIDPARAMS;
+        if (!tt_mem_readable(data, sizeof(void *))) return DDERR_INVALIDPARAMS;
+        p.unk = (tt::IUnknown *)data;
+        p.unk->AddRef();
+    } else {
+        if (size > MAX_PRIV_SIZE) return E_OUTOFMEMORY;
+        if (size && !tt_mem_readable(data, size)) return DDERR_INVALIDPARAMS;
+        p.data.assign((uint8_t *)data, (uint8_t *)data + size);
+    }
+    tt::IUnknown *old_unk = nullptr;
+    {
+        Guard g;
+        for (size_t i = 0; i < s->priv.size(); i++)
+            if (s->priv[i].tag == g_tag) {
+                old_unk = s->priv[i].unk;
+                s->priv.erase(s->priv.begin() + (long)i);
+                break;
+            }
+        s->priv.push_back(std::move(p));
+    }
+    if (old_unk) old_unk->Release();
     return DD_OK;
 }
 HRESULT SurfIface::GetPrivateData(const GUID &tag, void *buf, DWORD *size)
 {
-    Guard g;
-    for (PrivData &p : s->priv) {
-        if (!(p.tag == tag)) continue;
-        if (!size) return DDERR_INVALIDPARAMS;
-        DWORD need = p.unk ? (DWORD)sizeof(void *) : (DWORD)p.data.size();
-        if (*size < need) { *size = need; return DDERR_MOREDATA; }
-        if (!buf) return DDERR_INVALIDPARAMS;
-        *size = need;
-        if (p.unk) *(void **)buf = p.unk;
-        else memcpy(buf, p.data.data(), need);
-        return DD_OK;
+    const GUID *ptag = tt_refiid_ptr(tag);
+    if (!ptag || !tt_mem_readable(ptag, sizeof(GUID))) return DDERR_INVALIDPARAMS;
+    GUID g_tag = *ptag;
+    DWORD cap = 0;
+    if (size) {
+        if (!tt_mem_writable(size, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+        cap = *size;
     }
-    return DDERR_NOTFOUND;
+    HRESULT hr = DDERR_NOTFOUND;
+    DWORD need = 0;
+    bool is_unk = false;
+    void *unk_out = nullptr;
+    std::vector<uint8_t> tmp;
+    {
+        Guard g;
+        for (PrivData &p : s->priv) {
+            if (!(p.tag == g_tag)) continue;
+            if (!size) { hr = DDERR_INVALIDPARAMS; break; }
+            need = p.unk ? (DWORD)sizeof(void *) : (DWORD)p.data.size();
+            if (cap < need) { hr = DDERR_MOREDATA; break; }
+            if (!buf) { hr = DDERR_INVALIDPARAMS; break; }
+            is_unk = p.unk != nullptr;
+            if (is_unk) unk_out = p.unk;
+            else tmp = p.data;
+            hr = DD_OK;
+            break;
+        }
+    }
+    if (hr == DDERR_MOREDATA) { *size = need; return DDERR_MOREDATA; }
+    if (hr != DD_OK) return hr;
+    if (need && !tt_mem_writable(buf, need)) return DDERR_INVALIDPARAMS;
+    *size = need;
+    if (is_unk) *(void **)buf = unk_out;
+    else if (need) memcpy(buf, tmp.data(), need);
+    return DD_OK;
 }
 HRESULT SurfIface::FreePrivateData(const GUID &tag)
 {
-    Guard g;
-    for (size_t i = 0; i < s->priv.size(); i++)
-        if (s->priv[i].tag == tag) {
-            if (s->priv[i].unk) s->priv[i].unk->Release();
-            s->priv.erase(s->priv.begin() + (long)i);
-            return DD_OK;
-        }
-    return DDERR_NOTFOUND;
+    const GUID *ptag = tt_refiid_ptr(tag);
+    if (!ptag || !tt_mem_readable(ptag, sizeof(GUID))) return DDERR_INVALIDPARAMS;
+    GUID g_tag = *ptag;
+    tt::IUnknown *old_unk = nullptr;
+    bool found = false;
+    {
+        Guard g;
+        for (size_t i = 0; i < s->priv.size(); i++)
+            if (s->priv[i].tag == g_tag) {
+                old_unk = s->priv[i].unk;
+                s->priv.erase(s->priv.begin() + (long)i);
+                found = true;
+                break;
+            }
+    }
+    if (old_unk) old_unk->Release();
+    return found ? DD_OK : DDERR_NOTFOUND;
 }
 HRESULT SurfIface::GetUniquenessValue(DWORD *v) { if (!v) return DDERR_INVALIDPARAMS; Guard g; *v = s->uniq; return DD_OK; }
 HRESULT SurfIface::ChangeUniquenessValue() { Guard g; if (!++s->uniq) s->uniq = 1; return DD_OK; }
@@ -2823,17 +2919,24 @@ HRESULT Palette::GetCaps(DWORD *caps)
 HRESULT Palette::GetEntries(DWORD f, DWORD base, DWORD n, PALETTEENTRY *out)
 {
     if (!out || f || base >= (DWORD)count || n > (DWORD)count - base) return DDERR_INVALIDPARAMS;
-    Guard g;
-    if (flags & DDPCAPS_8BITENTRIES) for (DWORD i = 0; i < n; i++) ((BYTE *)out)[i] = e[base + i].r;
-    else memcpy(out, e + base, n * sizeof *out);
+    size_t bytes = (flags & DDPCAPS_8BITENTRIES) ? (size_t)n : (size_t)n * sizeof *out;
+    if (bytes && !tt_mem_writable(out, bytes)) return DDERR_INVALIDPARAMS;
+    PALETTEENTRY tmp[256];
+    { Guard g; if (n) memcpy(tmp, e + base, n * sizeof tmp[0]); }
+    if (flags & DDPCAPS_8BITENTRIES) for (DWORD i = 0; i < n; i++) ((BYTE *)out)[i] = tmp[i].r;
+    else if (n) memcpy(out, tmp, n * sizeof *out);
     return DD_OK;
 }
 HRESULT Palette::SetEntries(DWORD f, DWORD base, DWORD n, PALETTEENTRY *in)
 {
     if (!in || f || base >= (DWORD)count || n > (DWORD)count - base) return DDERR_INVALIDPARAMS;
+    size_t bytes = (flags & DDPCAPS_8BITENTRIES) ? (size_t)n : (size_t)n * sizeof *in;
+    if (bytes && !tt_mem_readable(in, bytes)) return DDERR_INVALIDPARAMS;
+    PALETTEENTRY tmp[256];
+    if (flags & DDPCAPS_8BITENTRIES) for (DWORD i = 0; i < n; i++) tmp[i] = { ((BYTE *)in)[i], 0, 0, 0 };
+    else if (n) memcpy(tmp, in, n * sizeof *in);
     Guard g;
-    if (flags & DDPCAPS_8BITENTRIES) for (DWORD i = 0; i < n; i++) e[base + i] = { ((BYTE *)in)[i], 0, 0, 0 };
-    else memcpy(e + base, in, n * sizeof *in);
+    if (n) memcpy(e + base, tmp, n * sizeof tmp[0]);
     if ((flags & DDPCAPS_8BIT) && !(flags & DDPCAPS_ALLOW256)) {
         e[0] = { 0, 0, 0, 0 };
         e[255] = { 255, 255, 255, 0 };
@@ -2886,20 +2989,29 @@ bool Clipper::clip_rects(std::vector<RECT> &out) const
 }
 HRESULT Clipper::GetClipList(RECT *r, void *rgn, DWORD *size)
 {
-    if (!clipper_valid(this) || !size) return DDERR_INVALIDPARAMS;
-    Guard g;
-    if (!initialized) return DDERR_NOTINITIALIZED;
-    if (hwnd) { w32_load(); if (!w32.IsWindow(hwnd)) return E_FAIL; }
+    if (!clipper_valid(this) || !size || !tt_mem_writable(size, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    DWORD cap = *size;
+    RECT clip_r = {};
+    if (r) {
+        if (!tt_mem_readable(r, sizeof(RECT))) return DDERR_INVALIDPARAMS;
+        clip_r = *r;
+    }
     std::vector<RECT> rs;
-    if (!clip_rects(rs)) return DDERR_NOCLIPLIST;
+    {
+        Guard g;
+        if (!initialized) return DDERR_NOTINITIALIZED;
+        if (hwnd) { w32_load(); if (!w32.IsWindow(hwnd)) return E_FAIL; }
+        if (!clip_rects(rs)) return DDERR_NOCLIPLIST;
+    }
     if (r) {
         std::vector<RECT> k;
-        for (const RECT &x : rs) { RECT c = rect_and(x, *r); if (!rect_empty(c)) k.push_back(c); }
+        for (const RECT &x : rs) { RECT c = rect_and(x, clip_r); if (!rect_empty(c)) k.push_back(c); }
         rs.swap(k);
     }
     DWORD need = (DWORD)(sizeof(RGNDATAHEADER) + rs.size() * sizeof(RECT));
     if (!rgn) { *size = need; return DD_OK; }
-    if (*size < need) { *size = need; return DDERR_REGIONTOOSMALL; }
+    if (cap < need) { *size = need; return DDERR_REGIONTOOSMALL; }
+    if (!tt_mem_writable(rgn, need)) return DDERR_INVALIDPARAMS;
     RGNDATAHEADER *h = (RGNDATAHEADER *)rgn;
     h->dwSize = sizeof *h; h->iType = 1 /* RDH_RECTANGLES */; h->nCount = (DWORD)rs.size(); h->nRgnSize = (DWORD)(rs.size() * sizeof(RECT));
     h->rcBound = {};
@@ -2933,14 +3045,27 @@ HRESULT Clipper::IsClipListChanged(BOOL *changed)
 HRESULT Clipper::SetClipList(void *rgn, DWORD flags)
 {
     if (!clipper_valid(this) || flags) return DDERR_INVALIDPARAMS;
+    std::vector<RECT> tmp;
+    bool bad_rgn = false;
+    if (rgn) {
+        if (!tt_mem_readable(rgn, sizeof(RGNDATAHEADER))) return DDERR_INVALIDCLIPLIST;
+        RGNDATAHEADER h;
+        memcpy(&h, rgn, sizeof h);
+        if (h.dwSize != sizeof h || h.iType != 1 || h.nCount > 65536) {
+            bad_rgn = true;
+        } else if (h.nCount) {
+            size_t bytes = (size_t)h.nCount * sizeof(RECT);
+            if (!tt_mem_readable((const uint8_t *)rgn + sizeof(RGNDATAHEADER), bytes)) return DDERR_INVALIDCLIPLIST;
+            const RECT *r = (const RECT *)((const uint8_t *)rgn + sizeof(RGNDATAHEADER));
+            tmp.assign(r, r + h.nCount);
+        }
+    }
     Guard g;
     if (!initialized) return DDERR_NOTINITIALIZED;
     if (hwnd) return DDERR_CLIPPERISUSINGHWND;
     if (!rgn) { rects.clear(); has_list = false; return DD_OK; }
-    const RGNDATAHEADER *h = (const RGNDATAHEADER *)rgn;
-    if (h->dwSize != sizeof *h || h->iType != 1 || h->nCount > 65536) return DDERR_INVALIDCLIPLIST;
-    const RECT *r = (const RECT *)(h + 1);
-    rects.assign(r, r + h->nCount);
+    if (bad_rgn) return DDERR_INVALIDCLIPLIST;
+    rects.swap(tmp);
     has_list = true;
     return DD_OK;
 }

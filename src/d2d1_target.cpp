@@ -1156,10 +1156,22 @@ static HRESULT rt_create_bitmap(RT *r, D2D1_SIZE_U size, const void *data, UINT3
     }
     return hr;
 }
+static bool probe_bitmap_data(D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf)
+{
+    if (!data || !size.width || !size.height) return true;
+    if (!format_ok(pf) || size.width > MAX_BITMAP || size.height > MAX_BITMAP) return true;   /* let bitmap_create return exact error */
+    UINT32 bpp = pf.format == DXGI_FORMAT_A8_UNORM_ ? 1u : pf.format == FMT_RGBA16F ? 8u : 4u;
+    UINT32 rb = size.width * bpp;
+    if (pitch < rb) return false;
+    uint64_t need = (uint64_t)(size.height - 1) * pitch + rb;
+    return need <= (uint64_t)SIZE_MAX && tt_mem_readable(data, (size_t)need);
+}
+struct ComPin { tt::IUnknown *u; explicit ComPin(tt::IUnknown *x) : u(x) { if (u) u->AddRef(); } ~ComPin() { if (u) u->Release(); } };
 static HRESULT rt_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_PIXEL_FORMAT *want, float dx, float dy, UINT32 options, Bitmap **out)
 {
     *out = nullptr;
     if (!src) return E_INVALIDARG;
+    ComPin pin(r->self);
     GUID sfmt = {};
     D2D1_PIXEL_FORMAT def_pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
     if (SUCCEEDED(src->GetPixelFormat(&sfmt))) {
@@ -1177,7 +1189,10 @@ static HRESULT rt_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_PIXE
     const GUID &read_fmt = (pf.format == DXGI_FORMAT_R8G8B8A8_UNORM_) ? GUID_WICPixelFormat32bppPRGBA : GUID_WICPixelFormat32bppPBGRA;
     HRESULT hr = wic_read_source(src, wic_pf_find(read_fmt), buf, w, h, stride);
     if (FAILED(hr)) return hr;
-    return bitmap_create(r->dev, { w, h }, buf.p, stride, pf, dx, dy, options, out);
+    Bitmap *bm = nullptr;
+    { FLock l(r->factory); hr = bitmap_create(r->dev, { w, h }, buf.p, stride, pf, dx, dy, options, &bm); }
+    *out = bm;
+    return hr;
 }
 static GradientStops *stops_of(ID2D1GradientStopCollection *g)
 {
@@ -1195,6 +1210,10 @@ static RT *rt_of(tt::IUnknown *o)
 }
 HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnknown *rto, const D2D1_RECT_U *src)
 {
+    if (dst && !tt_mem_readable(dst, sizeof(*dst))) return E_INVALIDARG;
+    if (src && !tt_mem_readable(src, sizeof(*src))) return E_INVALIDARG;
+    D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
+    D2D1_RECT_U sr = src ? *src : D2D1_RECT_U{};
     FLock l(dev->factory);
     RT *r = rt_of(rto);
     if (!r) return E_INVALIDARG;
@@ -1202,8 +1221,7 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     if (!r->target->tex) return D2DERR_WRONG_STATE;
     if (r->dev != dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     if (r->target->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    D2D1_RECT_U s = src ? *src : D2D1_RECT_U{ 0, 0, r->width(), r->height() };
-    D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
+    D2D1_RECT_U s = src ? sr : D2D1_RECT_U{ 0, 0, r->width(), r->height() };
     if (s.left >= s.right || s.top >= s.bottom) return S_OK;
     if (s.right > r->width() || s.bottom > r->height() || p.x > w || p.y > h) return E_INVALIDARG;
     if (src && (s.right - s.left > w - p.x || s.bottom - s.top > h - p.y)) return E_INVALIDARG;
@@ -1228,51 +1246,84 @@ template <class I> struct RTFront : I {
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = r->factory; r->factory->AddRef(); }
     HRESULT WINAPI CreateBitmap(D2D1_SIZE_U size, const void *data, UINT32 pitch, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out) override
     {
-        RTL;
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!props) return E_INVALIDARG;
-        if (props->pixelFormat.format != DXGI_FORMAT_UNKNOWN_ && props->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
+        if (!props || !tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
+        D2D1_BITMAP_PROPERTIES p = *props;
+        if (p.pixelFormat.format != DXGI_FORMAT_UNKNOWN_ && p.pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
             return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
         float dx, dy;
-        if (!dpi_pair(props->dpiX, props->dpiY, &dx, &dy, 96)) return E_INVALIDARG;
-        return rt_create_bitmap(r, size, data, pitch, props->pixelFormat, dx, dy, 0, (Bitmap **)out);
+        if (!dpi_pair(p.dpiX, p.dpiY, &dx, &dy, 96)) return E_INVALIDARG;
+        D2D1_PIXEL_FORMAT pf = p.pixelFormat;
+        if (pf.format == DXGI_FORMAT_UNKNOWN_) { RTL; pf.format = r->pf.format; }
+        if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
+        if (!probe_bitmap_data(size, data, pitch, pf)) return E_INVALIDARG;
+        Bitmap *bm = nullptr;
+        HRESULT hr;
+        { RTL; hr = rt_create_bitmap(r, size, data, pitch, pf, dx, dy, 0, &bm); }
+        *out = bm;
+        return hr;
     }
     HRESULT WINAPI CreateBitmapFromWicBitmap(IWICBitmapSource_ *src, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out) override
     {
-        RTL;
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        D2D1_BITMAP_PROPERTIES p = {};
+        if (props) {
+            if (!tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
+            p = *props;
+        }
         float dx = 96, dy = 96;
-        if (props && !dpi_pair(props->dpiX, props->dpiY, &dx, &dy, 96)) return E_INVALIDARG;
-        return rt_bitmap_from_wic(r, src, props ? &props->pixelFormat : nullptr, dx, dy, 0, (Bitmap **)out);
+        if (props && !dpi_pair(p.dpiX, p.dpiY, &dx, &dy, 96)) return E_INVALIDARG;
+        Bitmap *bm = nullptr;
+        HRESULT hr = rt_bitmap_from_wic(r, src, props ? &p.pixelFormat : nullptr, dx, dy, 0, &bm);
+        *out = bm;
+        return hr;
     }
     HRESULT WINAPI CreateSharedBitmap(const GUID &iid, void *data, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out) override
     {
-        RTL;
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID g = *piid;
         if (!data) return E_INVALIDARG;
-        D2D1_PIXEL_FORMAT pf = props ? props->pixelFormat : D2D1_PIXEL_FORMAT{ 0, 0 };
-        float dx = 96, dy = 96;
-        if (props && !dpi_pair(props->dpiX, props->dpiY, &dx, &dy, 96)) return E_INVALIDARG;
-        if (iid == IID_ID2D1Bitmap || iid == IID_ID2D1Bitmap1) {
-            Bitmap *b = bitmap_of((ID2D1Bitmap *)data);
-            if (!b) return E_INVALIDARG;
-            if (b->dev->factory != r->factory) return D2DERR_WRONG_FACTORY;
-            if (b->dev->dev != r->dev->dev) return D2DERR_UNSUPPORTED_OPERATION;
-            if (!props) { pf = b->pf; dx = b->dpix; dy = b->dpiy; }
-            return b->tex ? bitmap_wrap(r->dev, b->tex, pf, dx, dy, (Bitmap **)out) : E_INVALIDARG;
+        D2D1_BITMAP_PROPERTIES p = {};
+        if (props) {
+            if (!tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
+            p = *props;
         }
-        if (iid == IID_IDXGISurface_ || iid == IID_IDXGISurface1_ || iid == IID_IDXGISurface2_) {
-            if (props && props->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
+        D2D1_PIXEL_FORMAT pf = props ? p.pixelFormat : D2D1_PIXEL_FORMAT{ 0, 0 };
+        float dx = 96, dy = 96;
+        if (props && !dpi_pair(p.dpiX, p.dpiY, &dx, &dy, 96)) return E_INVALIDARG;
+        if (g == IID_ID2D1Bitmap || g == IID_ID2D1Bitmap1) {
+            Bitmap *bm = nullptr;
+            HRESULT hr;
+            {
+                RTL;
+                Bitmap *b = bitmap_of((ID2D1Bitmap *)data);
+                if (!b) return E_INVALIDARG;
+                if (b->dev->factory != r->factory) return D2DERR_WRONG_FACTORY;
+                if (b->dev->dev != r->dev->dev) return D2DERR_UNSUPPORTED_OPERATION;
+                if (!props) { pf = b->pf; dx = b->dpix; dy = b->dpiy; }
+                hr = b->tex ? bitmap_wrap(r->dev, b->tex, pf, dx, dy, &bm) : E_INVALIDARG;
+            }
+            *out = bm;
+            return hr;
+        }
+        if (g == IID_IDXGISurface_ || g == IID_IDXGISurface1_ || g == IID_IDXGISurface2_) {
+            if (props && p.pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
                 return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+            ComPin pin(r->self);
             void *tex = nullptr;
             if (FAILED(d3d::qi(data, IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
             void *d = d3d::device_of(tex);
-            HRESULT hr = d == r->dev->dev ? bitmap_wrap(r->dev, tex, pf, dx, dy, (Bitmap **)out) : D2DERR_UNSUPPORTED_OPERATION;
+            Bitmap *bm = nullptr;
+            HRESULT hr;
+            { RTL; hr = d == r->dev->dev ? bitmap_wrap(r->dev, tex, pf, dx, dy, &bm) : D2DERR_UNSUPPORTED_OPERATION; }
             d3d::release(d);
             d3d::release(tex);
+            *out = bm;
             return hr;
         }
         return E_INVALIDARG;
@@ -1560,24 +1611,43 @@ template <class I> struct DCFront : RTFront<I> {
     using RTFront<I>::r;
     HRESULT WINAPI CreateBitmap1(D2D1_SIZE_U size, const void *data, UINT32 pitch, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) override
     {
-        RTL;
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!props) return E_INVALIDARG;
-        if (props->pixelFormat.format != DXGI_FORMAT_UNKNOWN_ && props->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
+        if (!props || !tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
+        D2D1_BITMAP_PROPERTIES1 p = *props;
+        if (p.pixelFormat.format != DXGI_FORMAT_UNKNOWN_ && p.pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
             return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+        float def_dx, def_dy;
+        D2D1_PIXEL_FORMAT pf = p.pixelFormat;
+        { RTL; def_dx = r->dpix; def_dy = r->dpiy; if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = r->pf.format; }
         float dx, dy;
-        if (!dpi_pair(props->dpiX, props->dpiY, &dx, &dy, r->dpix, r->dpiy)) return E_INVALIDARG;
-        return bitmap_color(rt_create_bitmap(r, size, data, pitch, props->pixelFormat, dx, dy, props->bitmapOptions, (Bitmap **)out), props, out);
+        if (!dpi_pair(p.dpiX, p.dpiY, &dx, &dy, def_dx, def_dy)) return E_INVALIDARG;
+        if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
+        if (!probe_bitmap_data(size, data, pitch, pf)) return E_INVALIDARG;
+        ID2D1Bitmap1 *bm = nullptr;
+        HRESULT hr;
+        { RTL; hr = rt_create_bitmap(r, size, data, pitch, pf, dx, dy, p.bitmapOptions, (Bitmap **)&bm); }
+        hr = bitmap_color(hr, &p, &bm);
+        *out = bm;
+        return hr;
     }
     HRESULT WINAPI CreateBitmapFromWicBitmap1(IWICBitmapSource_ *src, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) override
     {
-        RTL;
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        float dx = r->dpix, dy = r->dpiy;
-        if (props && !dpi_pair(props->dpiX, props->dpiY, &dx, &dy, r->dpix, r->dpiy)) return E_INVALIDARG;
-        return bitmap_color(rt_bitmap_from_wic(r, src, props ? &props->pixelFormat : nullptr, dx, dy, props ? props->bitmapOptions : 0, (Bitmap **)out), props, out);
+        D2D1_BITMAP_PROPERTIES1 p = {};
+        if (props) {
+            if (!tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
+            p = *props;
+        }
+        float dx, dy;
+        { RTL; dx = r->dpix; dy = r->dpiy; }
+        if (props && !dpi_pair(p.dpiX, p.dpiY, &dx, &dy, dx, dy)) return E_INVALIDARG;
+        ID2D1Bitmap1 *bm = nullptr;
+        HRESULT hr = rt_bitmap_from_wic(r, src, props ? &p.pixelFormat : nullptr, dx, dy, props ? p.bitmapOptions : 0, (Bitmap **)&bm);
+        hr = bitmap_color(hr, props ? &p : nullptr, &bm);
+        *out = bm;
+        return hr;
     }
     HRESULT WINAPI CreateColorContext(UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out) override { return color_context_create(r->factory, space, profile, n, out); }
     HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *name, ID2D1ColorContext **out) override { return color_context_from_file(r->factory, name, out); }
@@ -1715,16 +1785,22 @@ template <class I> struct DCFront : RTFront<I> {
     }
     HRESULT WINAPI GetGlyphRunWorldBounds(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32, D2D1_RECT_F *out) override
     {
-        RTL;
-        if (!run || !run->fontFace || !out) return E_INVALIDARG;
+        if (!run || !out || !tt_mem_readable(run, sizeof(*run)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        DWRITE_GLYPH_RUN gr = *run;
+        if (!gr.fontFace) return E_INVALIDARG;
+        ComPin pin(r->self);
         PathSink *ps = path_sink_create();
-        HRESULT hr = run->fontFace->GetGlyphRunOutline(run->fontEmSize, run->glyphIndices, run->glyphAdvances, run->glyphOffsets,
-                                                      run->glyphCount, run->isSideways, run->bidiLevel & 1, path_sink_iface(ps));
+        HRESULT hr = gr.fontFace->GetGlyphRunOutline(gr.fontEmSize, gr.glyphIndices, gr.glyphAdvances, gr.glyphOffsets,
+                                                     gr.glyphCount, gr.isSideways, gr.bidiLevel & 1, path_sink_iface(ps));
         if (SUCCEEDED(hr)) {
+            Mat xf;
+            { RTL; xf = r->xf; }
             std::vector<Poly> polys;
-            flatten(path_sink_path(ps), mul(Mat{ 1, 0, 0, 1, origin.x, origin.y }, r->xf), 0.1f, polys, false);
-            poly_bounds(polys, out);
-            if (polys.empty()) *out = { origin.x, origin.y, origin.x, origin.y };
+            flatten(path_sink_path(ps), mul(Mat{ 1, 0, 0, 1, origin.x, origin.y }, xf), 0.1f, polys, false);
+            D2D1_RECT_F b;
+            poly_bounds(polys, &b);
+            if (polys.empty()) b = { origin.x, origin.y, origin.x, origin.y };
+            *out = b;
         }
         path_sink_release(ps);
         return hr;
@@ -2535,7 +2611,7 @@ HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!bmp) {
         /* Windows 10.0.26100 dereferences bmp before checking it (0xC0000005); raise before locking */
@@ -2543,15 +2619,17 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return E_INVALIDARG;
     }
-    FLock l(this);
+    if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
+    ComPin pin(static_cast<ID2D1Factory1 *>(this));
+    D2D1_RENDER_TARGET_PROPERTIES rp = *p;
     float dx, dy;
-    if (!p || !rt_props(p, &dx, &dy)) return E_INVALIDARG;
+    if (!rt_props(&rp, &dx, &dy)) return E_INVALIDARG;
     GUID fmt;
     UINT w = 0, h = 0;
     HRESULT hr = bmp->GetPixelFormat(&fmt);
     if (SUCCEEDED(hr)) hr = bmp->GetSize(&w, &h);
     if (FAILED(hr)) return hr;
-    D2D1_PIXEL_FORMAT pf = p->pixelFormat;
+    D2D1_PIXEL_FORMAT pf = rp.pixelFormat;
     bool pbgra = fmt == GUID_WICPixelFormat32bppPBGRA, bgr = fmt == GUID_WICPixelFormat32bppBGR;
     bool prgba = fmt == GUID_WICPixelFormat32bppPRGBA, rgb = fmt == GUID_WICPixelFormat32bppRGB;
     if (!(pbgra || bgr || prgba || rgb)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
@@ -2560,22 +2638,34 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = wic_dxgi;
     if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = wic_alpha;
     if (pf.format != wic_dxgi || pf.alphaMode != wic_alpha) return E_INVALIDARG;
-    Device *dev = nullptr;
-    if (FAILED(hr = shared_device(&dev))) return hr;
-    Bitmap *b = nullptr;
-    hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | rt_gdi(p), &b);
-    if (FAILED(hr)) { dev->Release(); return hr; }
-    b->wic_target = true;
-    auto *o = new (std::nothrow) PlainRTObj();
-    if (!o) { b->Release(); dev->Release(); return E_OUTOFMEMORY; }
-    rt_setup(o->core, this, dev, RT_WIC, dx, dy);
-    o->core.rt_type = p->type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
-    o->core.usage = p->usage;
-    o->core.pf = pf;
-    o->core.wic = bmp;
     bmp->AddRef();
-    o->core.set_target(b);
-    b->Release();
+    PlainRTObj *o = nullptr;
+    {
+        FLock l(this);
+        Device *dev = nullptr;
+        hr = shared_device(&dev);
+        if (SUCCEEDED(hr)) {
+            Bitmap *b = nullptr;
+            hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | rt_gdi(&rp), &b);
+            if (SUCCEEDED(hr)) {
+                b->wic_target = true;
+                o = new (std::nothrow) PlainRTObj();
+                if (!o) { b->Release(); dev->Release(); hr = E_OUTOFMEMORY; }
+                else {
+                    rt_setup(o->core, this, dev, RT_WIC, dx, dy);
+                    o->core.rt_type = rp.type == D2D1_RENDER_TARGET_TYPE_SOFTWARE ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_HARDWARE;
+                    o->core.usage = rp.usage;
+                    o->core.pf = pf;
+                    o->core.wic = bmp;
+                    o->core.set_target(b);
+                    b->Release();
+                }
+            } else {
+                dev->Release();
+            }
+        }
+    }
+    if (FAILED(hr)) { bmp->Release(); return hr; }
     *out = o;
     return S_OK;
 }

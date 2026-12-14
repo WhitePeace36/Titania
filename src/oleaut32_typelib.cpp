@@ -1465,7 +1465,7 @@ asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function
 
 extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VARTYPE rvt, UINT n, VARTYPE *vts, VARIANT **args, VARIANT *res)
 {
-    if ((n && (!vts || !args)) || (cc != CC_STDCALL && cc != CC_CDECL) || rvt == VT_HRESULT) return E_INVALIDARG;
+    if (n > 1024 || (n && (!vts || !args)) || (cc != CC_STDCALL && cc != CC_CDECL) || rvt == VT_HRESULT) return E_INVALIDARG;
     if (inst && ovft % sizeof(void *)) return E_INVALIDARG;
     void *f = inst ? (*(void ***)inst)[ovft / sizeof(void *)] : (void *)ovft;
     if (!f) return E_INVALIDARG;
