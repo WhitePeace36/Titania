@@ -1418,8 +1418,27 @@ bool tt_comctl32_register(const WCHAR *name)
     }
     return false;
 }
+static bool comctl_v6_active()
+{
+    typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
+    if (auto pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW")) {
+        struct { ULONG cbSize; DWORD pad[31]; } kd = {};
+        kd.cbSize = sizeof kd;
+        DWORD saved = tt_get_last_error();
+        bool v6 = pFind(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, (LPCWSTR)u"comctl32.dll", &kd) != 0;
+        tt_set_last_error(saved);
+        return v6;
+    }
+    return false;
+}
 static WINAPI void tt_InitCommonControls(void) { pthread_once(&classes_once, register_classes); }
-static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc) { if (!icc || !tt_mem_readable(icc, 8) || icc[0] != 8) return FALSE; pthread_once(&classes_once, register_classes); return TRUE; }
+static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc)
+{
+    if (!icc || !tt_mem_readable(icc, 8) || icc[0] != 8) return FALSE;
+    pthread_once(&classes_once, register_classes);
+    DWORD valid = comctl_v6_active() ? 0x0000FFFFu : 0x00007FFFu;
+    return (icc[1] & ~valid) == 0 ? TRUE : FALSE;
+}
 static WORD mui_lang;
 static WINAPI void tt_InitMUILanguage(WORD lang) { __atomic_store_n(&mui_lang, lang, __ATOMIC_RELEASE); }
 static WINAPI WORD tt_GetMUILanguage(void) { return __atomic_load_n(&mui_lang, __ATOMIC_ACQUIRE); }
@@ -5311,15 +5330,7 @@ static WINAPI HRESULT tt_DllGetVersion_comctl32(void *pdvi)
     if (!tt_mem_writable(pdvi, cb)) return E_INVALIDARG;
 
     /* Check whether the active activation context redirects comctl32.dll (v6 manifest) */
-    bool v6 = false;
-    typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
-    if (auto pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW")) {
-        struct { ULONG cbSize; DWORD pad[31]; } kd = {};
-        kd.cbSize = sizeof kd;
-        DWORD saved = tt_get_last_error();
-        v6 = pFind(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, (LPCWSTR)u"comctl32.dll", &kd) != 0;
-        tt_set_last_error(saved);
-    }
+    bool v6 = comctl_v6_active();
 
     DLLVERSIONINFO2_ out = {};
     out.info1.cbSize = cb;

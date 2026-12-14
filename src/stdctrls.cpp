@@ -1456,7 +1456,6 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             int la = line_of(ls, sel_lo(e)), lb = line_of(ls, sel_hi(e));
             return (sel_lo(e) - ls[la]) + (line_end(e->text, ls, lb) - sel_hi(e));
         }
-        if ((int)wp > (int)e->text.size()) return 0;
         int l = line_of(ls, (int)wp);
         return line_end(e->text, ls, l) - ls[l];
     }

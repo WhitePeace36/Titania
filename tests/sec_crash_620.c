@@ -1124,7 +1124,7 @@ static void test_gdiplus(void)
         }
     }
     void *bad = (void *)(ULONG_PTR)0xdeadbeef;
-    CHECK(pCloneArea(0, 0, 2, 2, 0xdead, bmp, &bad) == 2 /* InvalidParameter */ && bad == NULL, "CloneBitmapAreaI bad fmt out=%p", bad);
+    CHECK(pCloneArea(0, 0, 2, 2, 0xdead, bmp, &bad) == 3 /* OutOfMemory */ && bad == NULL, "CloneBitmapAreaI bad fmt out=%p", bad);
     pDispose(bmp);
 
     /* 12. GdipCreateMetafileFromWmfFile accepts EMF + zeroes *out on missing file */

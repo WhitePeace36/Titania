@@ -145,7 +145,8 @@ static void test_layout(void)
     CHECKHR(ScriptLayout(10, levels, v2l, l2v), S_OK);
     for (i = 0; i < 10; i++) { CHECK(v2l[i] == v2l_want[i]); CHECK(l2v[v2l[i]] == i); }
     CHECKHR(ScriptLayout(10, levels, NULL, l2v), S_OK);
-    CHECKHR(ScriptLayout(0, levels, v2l, l2v), S_OK);
+    CHECKHR(ScriptLayout(0, levels, v2l, l2v), E_INVALIDARG);
+    CHECKHR(ScriptLayout(-1, levels, v2l, l2v), S_OK);
 }
 
 static void test_cache(void)
@@ -604,7 +605,7 @@ static void test_break(void)
         CHECK(la[i].fCharStop);
         CHECK(la[i].fWhiteSpace == (i == 5));
         CHECK(la[i].fSoftBreak == (i == 6));
-        CHECK(la[i].fWordStop == (i == 0 || i == 6));
+        CHECK(la[i].fWordStop == (i == 6));
         CHECK(!la[i].fInvalid && !la[i].fReserved);
     }
     CHECKHR(ScriptBreak(pair, 4, &items[0].a, la), S_OK);

@@ -722,8 +722,9 @@ static WINAPI GpStatus tt_GdipCloneBitmapAreaI(INT x, INT y, INT w, INT h, Pixel
 {
     if (!out) return InvalidParameter;
     *out = nullptr;
-    if (!src || x < 0 || y < 0 || w <= 0 || h <= 0 || (UINT)x + (uint64_t)w > src->w || (UINT)y + (uint64_t)h > src->h) return InvalidParameter;
-    if (!known_format(fmt)) return InvalidParameter;
+    if (!src) return InvalidParameter;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || (UINT)x + (uint64_t)w > src->w || (UINT)y + (uint64_t)h > src->h || !known_format(fmt))
+        return OutOfMemory;
     GpBitmap *b = nullptr;
     GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, fmt, &b);
     if (st != Ok) return st;
@@ -737,7 +738,13 @@ static WINAPI GpStatus tt_GdipCloneBitmapAreaI(INT x, INT y, INT w, INT h, Pixel
     *out = b;
     return Ok;
 }
-GpStatus gp_bitmap_clone_area(GpBitmap *src, const GpRect &rc, GpBitmap **out) { return tt_GdipCloneBitmapAreaI(rc.X, rc.Y, rc.Width, rc.Height, src->fmt, src, out); }
+GpStatus gp_bitmap_clone_area(GpBitmap *src, const GpRect &rc, GpBitmap **out)
+{
+    if (!src || rc.X < 0 || rc.Y < 0 || rc.Width <= 0 || rc.Height <= 0 ||
+        (UINT)rc.X + (uint64_t)rc.Width > src->w || (UINT)rc.Y + (uint64_t)rc.Height > src->h)
+        return InvalidParameter;
+    return tt_GdipCloneBitmapAreaI(rc.X, rc.Y, rc.Width, rc.Height, src->fmt, src, out);
+}
 static WINAPI GpStatus tt_GdipCloneBitmapArea(REAL x, REAL y, REAL w, REAL h, PixelFormat fmt, GpBitmap *src, GpBitmap **out)
 {
     return tt_GdipCloneBitmapAreaI((INT)lrintf(x), (INT)lrintf(y), (INT)lrintf(w), (INT)lrintf(h), fmt, src, out);

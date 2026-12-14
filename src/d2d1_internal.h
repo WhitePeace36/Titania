@@ -480,22 +480,22 @@ struct Factory final : tt::Com<Factory, ID2D1Factory2> {
     HRESULT WINAPI ReloadSystemMetrics() override { return S_OK; }
     void WINAPI GetDesktopDpi(FLOAT *x, FLOAT *y) override;
     HRESULT WINAPI CreateRectangleGeometry(const D2D1_RECT_F *r, ID2D1RectangleGeometry **out) override
-    { if (!out) return E_POINTER; *out = nullptr; if (!r) return E_INVALIDARG; return create_rect_geometry(this, *r, out); }
+    { if (!out) return E_POINTER; if (!r) return E_INVALIDARG; *out = nullptr; return create_rect_geometry(this, *r, out); }
     HRESULT WINAPI CreateRoundedRectangleGeometry(const D2D1_ROUNDED_RECT *r, ID2D1RoundedRectangleGeometry **out) override
-    { if (!out) return E_POINTER; *out = nullptr; if (!r) return E_INVALIDARG; return create_rounded_rect_geometry(this, *r, out); }
+    { if (!out) return E_POINTER; if (!r) return E_INVALIDARG; *out = nullptr; return create_rounded_rect_geometry(this, *r, out); }
     HRESULT WINAPI CreateEllipseGeometry(const D2D1_ELLIPSE *e, ID2D1EllipseGeometry **out) override
-    { if (!out) return E_POINTER; *out = nullptr; if (!e) return E_INVALIDARG; return create_ellipse_geometry(this, *e, out); }
+    { if (!out) return E_POINTER; if (!e) return E_INVALIDARG; *out = nullptr; return create_ellipse_geometry(this, *e, out); }
     HRESULT WINAPI CreateGeometryGroup(UINT32 fill, ID2D1Geometry **g, UINT32 n, ID2D1GeometryGroup **out) override
-    { if (!out) return E_POINTER; *out = nullptr; return create_geometry_group(this, fill, g, n, out); }
+    { if (!out) return E_POINTER; if (n && !g) return E_INVALIDARG; *out = nullptr; return create_geometry_group(this, fill, g, n, out); }
     HRESULT WINAPI CreateTransformedGeometry(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *m, ID2D1TransformedGeometry **out) override
-    { if (!out) return E_POINTER; *out = nullptr; if (!g || !m) return E_INVALIDARG; return create_transformed_geometry(this, g, *m, out); }
+    { if (!out) return E_POINTER; if (!g || !m) return E_INVALIDARG; *out = nullptr; return create_transformed_geometry(this, g, *m, out); }
     HRESULT WINAPI CreatePathGeometry(ID2D1PathGeometry **out) override
     { if (!out) return E_POINTER; return create_path_geometry(this, (ID2D1PathGeometry1 **)out); }
     HRESULT WINAPI CreateStrokeStyle(const D2D1_STROKE_STYLE_PROPERTIES *p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle **out) override
     {
         if (!out) return E_POINTER;
-        *out = nullptr;
         if (!p) return E_INVALIDARG;
+        *out = nullptr;
         D2D1_STROKE_STYLE_PROPERTIES1 p1 = { p->startCap, p->endCap, p->dashCap, p->lineJoin, p->miterLimit, p->dashStyle, p->dashOffset, 0 };
         return create_stroke_style(this, p1, dashes, n, (ID2D1StrokeStyle1 **)out);
     }
@@ -507,7 +507,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory2> {
     HRESULT WINAPI CreateDevice(tt::IUnknown *dxgi_device, ID2D1Device **out) override { return CreateDevice1(dxgi_device, (ID2D1Device1 **)out); }
     HRESULT WINAPI CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **out) override;
     HRESULT WINAPI CreateStrokeStyle1(const D2D1_STROKE_STYLE_PROPERTIES1 *p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle1 **out) override
-    { if (!out) return E_POINTER; *out = nullptr; if (!p) return E_INVALIDARG; return create_stroke_style(this, *p, dashes, n, out); }
+    { if (!out) return E_POINTER; if (!p) return E_INVALIDARG; *out = nullptr; return create_stroke_style(this, *p, dashes, n, out); }
     HRESULT WINAPI CreatePathGeometry1(ID2D1PathGeometry1 **out) override { if (!out) return E_POINTER; return create_path_geometry(this, out); }
     HRESULT WINAPI CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRIPTION1 *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock1 **out) override;
     HRESULT WINAPI CreateGdiMetafile(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; TT_FIXME("d2d1: GDI metafiles are not implemented\n"); return E_NOTIMPL; }

@@ -340,8 +340,10 @@ static void test_usp10(void)
     SetLastError(SENTINEL);
     BYTE lv = 0;
     int v2l = 0;
-    hr = pLayout ? pLayout(0, &lv, &v2l, NULL) : E_FAIL;
-    CHECK(hr == S_OK && GetLastError() == 0, "ScriptLayout(0) sets GLE=0");
+    hr = pLayout ? pLayout(0, &lv, &v2l, NULL) : S_OK;
+    CHECK(hr == E_INVALIDARG, "ScriptLayout(0) -> E_INVALIDARG");
+    hr = pLayout ? pLayout(-1, &lv, &v2l, NULL) : E_FAIL;
+    CHECK(hr == S_OK && GetLastError() == 0, "ScriptLayout(-1) sets GLE=0");
 
     SetLastError(SENTINEL);
     hr = pPlaceOT ? pPlaceOT(NULL, NULL, NULL, 0, 0, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, NULL) : S_OK;

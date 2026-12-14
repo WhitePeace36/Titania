@@ -101,7 +101,7 @@ static void test_properties(void)
     PropertyItem *pi = (PropertyItem *)buf;
     EXPECT(GdipGetPropertyItem(img, PropertyTagImageTitle, size, pi), Ok);
     CHECK(pi->id == PropertyTagImageTitle && pi->type == PropertyTagTypeASCII && pi->length == 6 && !strcmp((char *)pi->value, "Hello"));
-    EXPECT(GdipGetPropertyItem(img, PropertyTagImageTitle, size - 1, pi), InvalidParameter);
+    EXPECT(GdipGetPropertyItem(img, PropertyTagImageTitle, size - 1, pi), GenericError);
     EXPECT(GdipGetPropertyItem(img, PropertyTagPixelPerUnitX, sizeof(PropertyItem) + 4, pi), Ok);
     CHECK(*(DWORD *)pi->value == 3780);
     EXPECT(GdipGetPropertyItemSize(img, 0x1234, &size), PropertyNotFound);

@@ -1830,7 +1830,7 @@ static WINAPI GpStatus tt_GdipSetPenColor(GpPen *p, ARGB c) { if (!p) return Inv
 static WINAPI GpStatus tt_GdipSetPenBrushFill(GpPen *p, GpBrush *b) { if (!gp_obj_valid(p, GP_KIND_PEN) || !gp_obj_valid(b, GP_KIND_BRUSH)) return InvalidParameter; p->brush = *b; return Ok; }
 static WINAPI GpStatus tt_GdipSetPenDashStyle(GpPen *p, INT s)
 {
-    if (!p || s < DashStyleSolid || s > DashStyleCustom) return InvalidParameter;
+    if (!p) return InvalidParameter;
     p->dash_style = s;
     return Ok;
 }
@@ -1896,11 +1896,11 @@ static WINAPI GpStatus tt_GdipSetPenLineCap197819(GpPen *p, INT start, INT end, 
     p->start_cap = start; p->end_cap = end; p->dash_cap = dash;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipSetPenStartCap(GpPen *p, INT c) { if (!p || !cap_ok(c)) return InvalidParameter; p->start_cap = c; return Ok; }
-static WINAPI GpStatus tt_GdipSetPenEndCap(GpPen *p, INT c) { if (!p || !cap_ok(c)) return InvalidParameter; p->end_cap = c; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenStartCap(GpPen *p, INT c) { if (!p) return InvalidParameter; p->start_cap = c; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenEndCap(GpPen *p, INT c) { if (!p) return InvalidParameter; p->end_cap = c; return Ok; }
 static WINAPI GpStatus tt_GdipGetPenStartCap(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->start_cap; return Ok; }
 static WINAPI GpStatus tt_GdipGetPenEndCap(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->end_cap; return Ok; }
-static WINAPI GpStatus tt_GdipSetPenLineJoin(GpPen *p, INT j) { if (!p || !join_ok(j)) return InvalidParameter; p->join = j; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenLineJoin(GpPen *p, INT j) { if (!p) return InvalidParameter; p->join = j; return Ok; }
 static WINAPI GpStatus tt_GdipGetPenLineJoin(GpPen *p, INT *j) { if (!p || !j) return InvalidParameter; *j = p->join; return Ok; }
 static WINAPI GpStatus tt_GdipSetPenMiterLimit(GpPen *p, REAL v)
 {

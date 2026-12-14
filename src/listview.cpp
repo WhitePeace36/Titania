@@ -1090,7 +1090,7 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *fi, bool ansi)
     if (!fi || !tt_mem_readable(fi, sizeof *fi)) return -1;
     int n = count(v);
     if (start < -1) start = -1;
-    if (start >= n) { if (!(fi->flags & 0x20 /* LVFI_WRAP */)) return -1; start = -1; }
+    if (start >= n) return -1;
     std::u16string s = (fi->flags & (0x2 | 0x8)) ? text_in(fi->psz, ansi) : u"";
     for (int k = 0; k < n; k++) {
         int i = start + 1 + k;

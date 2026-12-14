@@ -360,7 +360,7 @@ static WINAPI GpStatus tt_GdipGetPropertyItem(GpImage *img, UINT id, UINT size, 
     if (img->type != ImageTypeBitmap) return NotImplemented;
     const GpProp *p = find_prop(img, id);
     if (!p) return PropertyNotFound;
-    if (size != sizeof(PropertyItem_) + p->v.size()) return InvalidParameter;
+    if (size != sizeof(PropertyItem_) + p->v.size()) return GenericError;
     item->id = p->id; item->length = (ULONG)p->v.size(); item->type = p->type;
     item->value = item + 1;
     if (!p->v.empty()) memcpy(item + 1, p->v.data(), p->v.size());

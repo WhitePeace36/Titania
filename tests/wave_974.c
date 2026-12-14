@@ -179,13 +179,13 @@ static void test_listview(void)
     CHECK(r == 1 || r == -1, "FINDITEM start=-5 r=%ld", (long)r);
     fi.flags = LVFI_PARAM | LVFI_WRAP;
     r = SendMessageW(h, LVM_FINDITEMW, 999, (LPARAM)&fi);
-    CHECK(r == 1, "FINDITEM start=999 WRAP r=%ld", (long)r);
+    CHECK(r == -1, "FINDITEM start=999 WRAP r=%ld", (long)r);
     fi.flags = LVFI_PARAM;
     r = SendMessageW(h, LVM_FINDITEMW, INT_MAX, (LPARAM)&fi);
     CHECK(r == -1, "FINDITEM start=INT_MAX r=%ld", (long)r);
     fi.flags = LVFI_STRING | LVFI_WRAP; fi.psz = L"item";
     r = SendMessageW(h, LVM_FINDITEMW, INT_MAX, (LPARAM)&fi);
-    CHECK(r == 0, "FINDITEM string start=INT_MAX WRAP r=%ld", (long)r);
+    CHECK(r == -1, "FINDITEM string start=INT_MAX WRAP r=%ld", (long)r);
     r = SendMessageW(h, LVM_GETNEXTITEM, INT_MAX, LVNI_ALL);
     CHECK(r == -1, "GETNEXTITEM start=INT_MAX r=%ld", (long)r);
 

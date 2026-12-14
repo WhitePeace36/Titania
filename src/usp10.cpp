@@ -598,8 +598,8 @@ static WINAPI HRESULT tt_ScriptItemize(const WCHAR *s, int n, int max, const SCR
 /* UAX #9 rule L2: reverse every run at or above each level, from the highest to the lowest odd one */
 static WINAPI HRESULT tt_ScriptLayout(int runs, const BYTE *levels, int *v2l, int *l2v)
 {
-    if (!levels || (!v2l && !l2v) || runs < 0 || runs > (1 << 20)) return E_INVALIDARG;
-    if (!runs) { tt_set_last_error(0); return S_OK; }
+    if (!levels || (!v2l && !l2v) || runs == 0 || runs > (1 << 20)) return E_INVALIDARG;
+    if (runs < 0) { tt_set_last_error(0); return S_OK; }
     if (!tt_mem_readable(levels, (size_t)runs)) return E_INVALIDARG;
     if (v2l && !tt_mem_writable(v2l, (size_t)runs * sizeof(int))) return E_INVALIDARG;
     if (l2v && !tt_mem_writable(l2v, (size_t)runs * sizeof(int))) return E_INVALIDARG;
@@ -640,6 +640,13 @@ static WINAPI HRESULT tt_ScriptIsComplex(const WCHAR *s, int n, DWORD flags)
     for (int i = 0; i < n; i++) {
         WCHAR c = s[i];
         if ((flags & 2 /* SIC_ASCIIDIGIT */) && c >= '0' && c <= '9') return S_OK;
+        if (flags & 4 /* SIC_NEUTRAL */) {
+            UCharDirection dir = u_charDirection(c);
+            if (dir == U_WHITE_SPACE_NEUTRAL || dir == U_OTHER_NEUTRAL || dir == U_COMMON_NUMBER_SEPARATOR ||
+                dir == U_EUROPEAN_NUMBER_SEPARATOR || dir == U_EUROPEAN_NUMBER_TERMINATOR ||
+                dir == U_SEGMENT_SEPARATOR || dir == U_BLOCK_SEPARATOR)
+                return S_OK;
+        }
         if (!(flags & 1 /* SIC_COMPLEX */)) continue;
         if ((c >= 0x200C && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) return S_OK;
         if (c < 0x20) continue;
@@ -1887,7 +1894,7 @@ static WINAPI HRESULT tt_ScriptBreak(const WCHAR *chars, int n, const SCRIPT_ANA
         /* a word starts at a boundary whose segment is a word (letters, numbers, ideographs) */
         int b = ubrk_first(wi);
         for (int nb; (nb = ubrk_next(wi)) != UBRK_DONE; b = nb)
-            if (b < n && ubrk_getRuleStatus(wi) >= UBRK_WORD_NUMBER) la[b].fWordStop = 1;
+            if (b > 0 && b < n && ubrk_getRuleStatus(wi) >= UBRK_WORD_NUMBER) la[b].fWordStop = 1;
     }
     if (li)
         for (int b = ubrk_first(li); (b = ubrk_next(li)) != UBRK_DONE; )

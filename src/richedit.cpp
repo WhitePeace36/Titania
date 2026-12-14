@@ -1554,8 +1554,9 @@ LRESULT get_text_length_ex(re *e, const GETTEXTLENGTHEX_ *gl)
     if ((gl->flags & GTL_NUMCHARS) && (gl->flags & GTL_NUMBYTES)) return E_INVALIDARG_;
     std::u16string s = range_text(e, 0, len(e), (gl->flags & GTL_USECRLF) != 0, false);
     if ((gl->flags & GTL_NUMBYTES) && !(gl->flags & GTL_PRECISE)) {
-        if (gl->codepage == 1200 || gl->codepage == 0 /* CP_ACP */) return (LRESULT)s.size() * 2;
-        return (LRESULT)cp_encode(tt_cp_resolve(gl->codepage), s).size();
+        UINT cp = tt_cp_resolve(gl->codepage);
+        if (cp == 65001) return (LRESULT)s.size() * 3;
+        return (LRESULT)s.size() * 2;
     }
     if ((gl->flags & GTL_NUMBYTES) || ((gl->flags & GTL_PRECISE) && !(gl->flags & GTL_NUMCHARS))) {
         if (gl->codepage == 1200) return (LRESULT)s.size() * 2;

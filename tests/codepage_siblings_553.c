@@ -394,7 +394,7 @@ static void test_richedit_pseudo_cp(void)
               "RichEdit CP_OEMCP encode: n=%ld got=0x%02x exp=0x%02x",
               (long)n, (BYTE)aout[0], (BYTE)oem_in[0]);
 
-        GETTEXTLENGTHEX gtl = { GTL_NUMBYTES, CP_OEMCP };
+        GETTEXTLENGTHEX gtl = { GTL_NUMBYTES | GTL_PRECISE, CP_OEMCP };
         CHECK(SendMessageA(re, EM_GETTEXTLENGTHEX, (WPARAM)&gtl, 0) == 1, "RichEdit EM_GETTEXTLENGTHEX(CP_OEMCP)");
     }
 

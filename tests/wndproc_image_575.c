@@ -311,7 +311,7 @@ int main(void)
     WNDCLASSA wc = { 0 };
     WNDCLASSEXA ci = { sizeof ci };
     HMODULE u32 = GetModuleHandleA("user32.dll"), cc, re;
-    INITCOMMONCONTROLSEX icc = { sizeof icc, 0xFFFF };
+    INITCOMMONCONTROLSEX icc = { sizeof icc, 0x7FFF };
     wc.lpfnWndProc = DefWindowProcA; wc.lpszClassName = "wp575"; wc.hInstance = GetModuleHandleA(NULL);
     CHECK(RegisterClassA(&wc));
     printf("user32\n");

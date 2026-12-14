@@ -407,9 +407,9 @@ static void test_scan0(void)
             CHECK(p == 0xff445566 || p == 0xffa2aab3);   /* alpha dropped (as is, or over white) */
             GdipDisposeImage((GpImage *)c);
         }
-        EXPECT(GdipCloneBitmapAreaI(1, 0, 2, 2, PixelFormat24bppRGB, b, &c), InvalidParameter);
-        EXPECT(GdipCloneBitmapAreaI(-1, 0, 1, 1, PixelFormat24bppRGB, b, &c), InvalidParameter);
-        EXPECT(GdipCloneBitmapAreaI(0, 0, 0, 1, PixelFormat24bppRGB, b, &c), InvalidParameter);
+        EXPECT(GdipCloneBitmapAreaI(1, 0, 2, 2, PixelFormat24bppRGB, b, &c), OutOfMemory);
+        EXPECT(GdipCloneBitmapAreaI(-1, 0, 1, 1, PixelFormat24bppRGB, b, &c), OutOfMemory);
+        EXPECT(GdipCloneBitmapAreaI(0, 0, 0, 1, PixelFormat24bppRGB, b, &c), OutOfMemory);
         GpImage *cl = NULL;
         EXPECT(GdipCloneImage((GpImage *)b, &cl), Ok);
         if (cl) { CHECK(pixel((GpBitmap *)cl, 0, 1) == 0xff778899); GdipDisposeImage(cl); }
@@ -2163,8 +2163,9 @@ static void test_dash(void)
     CHECK(s == DashStyleSolid);
     EXPECT(GdipGetPenDashCount(pen, &n), Ok);
     CHECK(n == 0);
-    EXPECT(GdipSetPenDashStyle(pen, 6), InvalidParameter);
-    EXPECT(GdipSetPenDashStyle(pen, -1), InvalidParameter);
+    EXPECT(GdipSetPenDashStyle(NULL, DashStyleSolid), InvalidParameter);
+    EXPECT(GdipSetPenDashStyle(pen, 6), Ok);
+    EXPECT(GdipSetPenDashStyle(pen, -1), Ok);
     EXPECT(GdipSetPenDashStyle(pen, DashStyleDashDot), Ok);
     EXPECT(GdipGetPenDashCount(pen, &n), Ok);
     CHECK(n == 4);
@@ -2311,15 +2312,18 @@ static void test_caps_joins(void)
     CHECK(j == LineJoinMiter);
     EXPECT(GdipGetPenMiterLimit(pen, &v), Ok);
     CHECK(v == 10);
-    /* invalid values and arguments */
+    /* invalid values and arguments (Win11: Pen simple cap/join setters accept out-of-range values) */
     EXPECT(GdipSetPenStartCap(NULL, LineCapRound), InvalidParameter);
-    EXPECT(GdipSetPenStartCap(pen, 4), InvalidParameter);
-    EXPECT(GdipSetPenEndCap(pen, 0xf0), InvalidParameter);
-    EXPECT(GdipSetPenEndCap(pen, 0x15), InvalidParameter);
-    EXPECT(GdipSetPenEndCap(pen, -1), InvalidParameter);
+    EXPECT(GdipSetPenStartCap(pen, 4), Ok);
+    EXPECT(GdipSetPenStartCap(pen, LineCapFlat), Ok);
+    EXPECT(GdipSetPenEndCap(pen, 0xf0), Ok);
+    EXPECT(GdipSetPenEndCap(pen, 0x15), Ok);
+    EXPECT(GdipSetPenEndCap(pen, -1), Ok);
+    EXPECT(GdipSetPenEndCap(pen, LineCapFlat), Ok);
     EXPECT(GdipGetPenEndCap(pen, NULL), InvalidParameter);
-    EXPECT(GdipSetPenLineJoin(pen, 4), InvalidParameter);
-    EXPECT(GdipSetPenLineJoin(pen, -1), InvalidParameter);
+    EXPECT(GdipSetPenLineJoin(pen, 4), Ok);
+    EXPECT(GdipSetPenLineJoin(pen, -1), Ok);
+    EXPECT(GdipSetPenLineJoin(pen, LineJoinMiter), Ok);
     EXPECT(GdipGetPenLineJoin(NULL, &j), InvalidParameter);
     EXPECT(GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, 1), InvalidParameter);
     EXPECT(GdipSetPenLineCap197819(pen, LineCapRound, 7, DashCapFlat), InvalidParameter);

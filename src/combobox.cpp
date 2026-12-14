@@ -577,7 +577,7 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x015F: { int w = width(c); return c->dropped_width > w ? c->dropped_width : w; }            /* CB_GETDROPPEDWIDTH */
     case 0x0160: {                                                                                      /* CB_SETDROPPEDWIDTH */
         if ((int)wp < 0) return CB_ERR;
-        c->dropped_width = (int)wp;
+        if ((int)wp > 0) c->dropped_width = (int)wp;
         int w = width(c);
         return c->dropped_width > w ? c->dropped_width : w;
     }
