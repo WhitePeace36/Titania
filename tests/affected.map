@@ -1810,3 +1810,10 @@ src/xaudio2_voice.cpp     ^(xaudio2|wave_948)\b
 src/xaudio2_internal.h    ^(xaudio2|wave_948)\b
 src/ws2_32_afd.cpp        ^(afd|wave_948)\b
 src/winmm_wave.cpp        ^(winmm|wave_868|wave_944|wave_948)\b
+
+# Wave 950: Audit #2 P0 unprobed guest pointer & overflow hardening (Winsock, Security SD/ACL, CryptoAPI)
+tests/wave_950.c          ^wave_950\b
+src/ws2_32.cpp            ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
+src/ws2_32_sock.cpp       ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
+src/security_sd.cpp       ^(security|wave_943|wave_950)\b
+src/crypto.cpp            ^(crypt32|wave_943|wave_950)\b

@@ -828,7 +828,7 @@ static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DW
 {
     (void)flags;
     auto p = as_prov(h);
-    if (!p || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (!p || !len || !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
     const char *s = NULL; DWORD v = 0; bool dw = false;
     switch (param) {
     case 4: s = "Microsoft Enhanced RSA and AES Cryptographic Provider"; break;   /* PP_NAME */
@@ -1169,6 +1169,7 @@ static WINAPI BOOL tt_CryptHashData(ULONG_PTR hh, const BYTE *data, DWORD n, DWO
     if (h->algid == 0x8009 && !h->has_hmac_info) return fail(NTE_BAD_ALGID);
     if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
     if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
+    if (n && (!data || !tt_mem_readable(data, n))) return fail(ERROR_INVALID_PARAMETER);
     return capi_hash_update(h.get(), data, n) ? TRUE : fail(NTE_BAD_HASH);
 }
 static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flags)
@@ -1442,7 +1443,7 @@ static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
 {
     auto pv = as_prov(p);
     if (!pv) return fail(ERROR_INVALID_PARAMETER);
-    if (!k) return fail(ERROR_INVALID_PARAMETER);
+    if (!k || !tt_mem_writable(k, sizeof *k)) return fail(ERROR_INVALID_PARAMETER);
     *k = 0;
     if (a == 1 || a == 2) return fail(NTE_NOT_SUPPORTED);   /* AT_KEYEXCHANGE / AT_SIGNATURE: no key containers */
     if (!sym_alg(a)) return fail(NTE_BAD_ALGID);
@@ -1527,7 +1528,7 @@ static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     if (!sym_alg(k->algid) || ((sym_block(k->algid) && k->algid != CALG_RC2_) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
         return fail(NTE_BAD_KEY);
     if (k->algid == CALG_RC2_ && k->key.size() > 16u) return fail(NTE_BAD_KEY);   /* >128-bit RC2 SIMPLEBLOB keys can decrypt/MAC, not encrypt */
-    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     unsigned b = sym_block(k->algid);
@@ -1559,7 +1560,7 @@ static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     if (f) return fail(NTE_BAD_FLAGS);
     if (!sym_alg(k->algid) || ((sym_block(k->algid) && k->algid != CALG_RC2_) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
         return fail(NTE_BAD_KEY);
-    if (!l || (!d && *l)) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l) || (!d && *l)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     if (h) {
@@ -1597,7 +1598,7 @@ static WINAPI BOOL sym_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD 
     (void)f;
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (e && !as_ckey(e)) return fail(ERROR_INVALID_PARAMETER);
     if (e) return fail(NTE_BAD_KEY);   /* SIMPLEBLOB needs an exchange key: none exist */
     if (t != 8 /* PLAINTEXTKEYBLOB */) return fail(NTE_BAD_TYPE);
@@ -1614,6 +1615,7 @@ static WINAPI BOOL sym_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD 
 }
 static BOOL put_param(const void *v, DWORD n, BYTE *d, DWORD *l)
 {
+    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (!d) { *l = n; return TRUE; }
     if (*l < n) { *l = n; return fail(ERROR_MORE_DATA); }
     if (n && !tt_mem_writable(d, n)) return fail(ERROR_INVALID_PARAMETER);
@@ -1625,7 +1627,7 @@ static WINAPI BOOL sym_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWOR
 {
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f) return fail(NTE_BAD_FLAGS);
     DWORD v;
     switch (param) {
@@ -1684,14 +1686,22 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
     }
     unsigned b = sym_block(k->algid);
     switch (param) {
-    case 1: if (!b) return fail(NTE_BAD_TYPE); memcpy(k->iv, d, b); sym_reset(k.get()); return TRUE;   /* KP_IV */
+    case 1:
+        if (!b) return fail(NTE_BAD_TYPE);
+        if (!tt_mem_readable(d, b)) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(k->iv, d, b); sym_reset(k.get()); return TRUE;   /* KP_IV */
     case 4: {                                                                                       /* KP_MODE */
+        if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
         DWORD m; memcpy(&m, d, 4);
         if (!b) return fail(NTE_BAD_TYPE);
         if (m != 1 && m != 2 && m != 3 && m != 4) return fail(NTE_BAD_DATA_);   /* CBC, ECB, OFB, CFB */
         k->mode = m; sym_reset(k.get()); return TRUE;
     }
-    case 3: { DWORD m; memcpy(&m, d, 4); return m == 1 ? TRUE : fail(NTE_BAD_DATA_); }   /* KP_PADDING: PKCS5 only */
+    case 3: {
+        if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
+        DWORD m; memcpy(&m, d, 4);
+        return m == 1 ? TRUE : fail(NTE_BAD_DATA_);   /* KP_PADDING: PKCS5 only */
+    }
     case 2: {   /* KP_SALT */
         if (k->enhanced) {
             k->salt.clear();

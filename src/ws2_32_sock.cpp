@@ -37,7 +37,8 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
         sref r;
         if (!r.get(h)) { set_wsa(WSAEINVAL); return INVALID_SOCKET; }
         if (!(flags & WSA_FLAG_NO_HANDLE_INHERIT)) tt_handle_set_flags((HANDLE)h, 1, 1);
-        info->dwProviderReserved = 0;
+        if (user_writable(&info->dwProviderReserved, sizeof info->dwProviderReserved))
+            info->dwProviderReserved = 0;
         return h;
     }
     if (info) { if (af == -1 || !af) af = info->iAddressFamily; if (type == -1 || !type) type = info->iSocketType; if (proto == -1 || !proto) proto = info->iProtocol; }
@@ -481,7 +482,7 @@ static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const v
     ssize_t k = do_sendmsg(r, &v, 1, n ? (sockaddr *)&ss : nullptr, n, flags);
     return k < 0 ? fail() : wsa_ok((int)k);
 }
-static bool from_ok(const tt_sock *s, void *from, const int *fromlen);
+static bool from_ok(const tt_sock *s, void *from, int *fromlen);
 static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, int *alen)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -1571,17 +1572,25 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
 
 /* ------------------------------------------------------------------ WSASend/WSARecv */
 
+/* validate a WSABUF array before any element is read; n <= 1024 prevents 32-bit size overflow */
+static bool bufs_ok(const WSABUF *b, DWORD n)
+{
+    if (n && !b) { set_wsa(WSAEFAULT); return false; }
+    if (n > 1024) { set_wsa(WSAENOBUFS); return false; }   /* past the host's IOV_MAX */
+    if (n) {
+        size_t sz = (size_t)n * sizeof(WSABUF);
+        if (!user_readable(b, sz, sz)) { set_wsa(WSAEFAULT); return false; }
+    }
+    return true;
+}
 /* a WSABUF array as host iovecs: up to 16 on the stack, so a send or receive allocates nothing
  * (bug: every WSASend/WSARecv(From) built a std::vector; a huge count aborted the process) */
 struct iov_list {
     iovec small[16]; std::vector<iovec> big; iovec *p = small;
     bool set(const WSABUF *b, DWORD n)
     {
-        if (n && !b) { set_wsa(WSAEFAULT); return false; }
-        if (n > 16) {
-            if (n > 1024) { set_wsa(WSAENOBUFS); return false; }   /* past the host's IOV_MAX */
-            big.resize(n); p = big.data();
-        }
+        if (!bufs_ok(b, n)) return false;
+        if (n > 16) { big.resize(n); p = big.data(); }
         for (DWORD i = 0; i < n; i++) p[i] = { b[i].buf, b[i].len };
         return true;
     }
@@ -1589,20 +1598,13 @@ struct iov_list {
 /* a source-address buffer smaller than an address of the family fails with WSAEFAULT before anything
  * is received (bug: a negative length copied the whole address over the caller's memory). Stream
  * sockets ignore from and fromlen, as on Windows (bug: a TCP recvfrom with fromlen 0 failed). */
-static bool from_ok(const tt_sock *s, void *from, const int *fromlen)
+static bool from_ok(const tt_sock *s, void *from, int *fromlen)
 {
     if (!from || s->type == SOCK_STREAM) return true;
     int need = s->family == AF_INET6 ? 28 : s->family == AF_INET ? 16 : 2;
-    if (fromlen && user_readable(fromlen, sizeof *fromlen) && *fromlen >= need && user_writable(from, (size_t)*fromlen)) return true;
+    if (fromlen && user_writable(fromlen, sizeof *fromlen) && *fromlen >= need && user_writable(from, (size_t)*fromlen)) return true;
     set_wsa(WSAEFAULT);
     return false;
-}
-/* the overlapped forms check the WSABUF array as iov_list does */
-static bool bufs_ok(const WSABUF *b, DWORD n)
-{
-    if (n && !b) { set_wsa(WSAEFAULT); return false; }
-    if (n > 1024) { set_wsa(WSAENOBUFS); return false; }
-    return true;
 }
 
 static __attribute__((noinline)) void trace_wsa_send(SOCKET h, int fd, DWORD n, size_t total, WSAOV *ov, int rc,
@@ -1627,7 +1629,7 @@ static __attribute__((noinline)) void trace_wsa_send(SOCKET h, int fd, DWORD n, 
 static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (!ov && (!sent || !user_writable(sent, sizeof *sent))) return fault();
+    if ((!ov && !sent) || (sent && !user_writable(sent, sizeof *sent))) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t tl = 0;
@@ -1687,7 +1689,8 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!n) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (!ov && (!recvd || !user_writable(recvd, sizeof *recvd))) return fault();
+    if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
+    if (flags && !user_writable(flags, sizeof *flags)) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     int hf = host_rflags(flags ? (int)*flags : 0) & ~MSG_WAITALL;
     if (!from_ok(r.s, from, fromlen)) return SOCKET_ERROR;
@@ -1735,7 +1738,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
 {
     if (!m || !user_writable(m, sizeof *m)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (!ov && (!recvd || !user_writable(recvd, sizeof *recvd))) return fault();
+    if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
@@ -1781,6 +1784,7 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
         }
         return fault();
     }
+    if (sent && !user_writable(sent, sizeof *sent)) return fault();
     alignas(16) char ctl_stk[256];
     std::vector<char> ctl_heap;
     const char *ctl_data = nullptr; size_t ctl_len = 0;

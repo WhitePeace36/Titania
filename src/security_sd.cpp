@@ -397,7 +397,7 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
 WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev)
 {
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
-    if (!sd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!sd || !tt_mem_writable(sd, sizeof *sd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memset(sd, 0, sizeof *sd); sd->Revision = 1; return TRUE;
 }
 static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd)
@@ -409,27 +409,66 @@ static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd)
 }
 static WINAPI DWORD tt_GetSecurityDescriptorLength(const SD_ *sd)
 {
-    if (!sd) return 0;
-    if (sd->Control & 0x8000) {   /* SE_SELF_RELATIVE: offsets */
-        const BYTE *b = (const BYTE *)sd; DWORD end = 20;
-        const DWORD *off = (const DWORD *)(b + 4);
-        for (int i = 0; i < 4; i++) if (off[i]) { DWORD l = i < 2 ? sid_len(b + off[i]) : ((const ACL_ *)(b + off[i]))->AclSize; if (off[i] + l > end) end = off[i] + l; }
-        return end;
+    if (!sd || !tt_mem_readable(sd, 4)) return 0;
+    WORD ctrl = 0; memcpy(&ctrl, (const BYTE *)sd + 2, 2);
+    if (ctrl & 0x8000) {   /* SE_SELF_RELATIVE: offsets */
+        if (!tt_mem_readable(sd, 20)) return 0;
+        const BYTE *b = (const BYTE *)sd;
+        uintptr_t base = (uintptr_t)b;
+        DWORD off[4]; memcpy(off, b + 4, sizeof off);
+        uint64_t end = 20;
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (base + (uintptr_t)off[i] < base) return 0;
+            const BYTE *part = b + (size_t)off[i];
+            size_t l;
+            if (i < 2) {
+                if (!tt_mem_readable(part, 8)) return 0;
+                l = sid_len(part);
+                if (!tt_mem_readable(part, l)) return 0;
+            } else {
+                if (!tt_mem_readable(part, sizeof(ACL_))) return 0;
+                WORD sz = 0; memcpy(&sz, part + 2, 2);
+                l = sz;
+                if (l && !tt_mem_readable(part, l)) return 0;
+            }
+            uint64_t e = (uint64_t)off[i] + l;
+            if (e > UINT32_MAX) return 0;
+            if (e > end) end = e;
+        }
+        return (DWORD)end;
     }
-    DWORD n = sizeof(SD_);
-    if (sd->Owner) n += sid_len(sd->Owner);
-    if (sd->Group) n += sid_len(sd->Group);
-    if (sd->Dacl) n += ((ACL_ *)sd->Dacl)->AclSize;
-    if (sd->Sacl) n += ((ACL_ *)sd->Sacl)->AclSize;
-    return n;
+    if (!tt_mem_readable(sd, sizeof(SD_))) return 0;
+    SD_ hdr; memcpy(&hdr, sd, sizeof hdr);
+    uint64_t n = sizeof(SD_);
+    auto add_sid = [&](const void *p) -> bool {
+        if (!p) return true;
+        if (!tt_mem_readable(p, 8)) return false;
+        size_t l = sid_len(p);
+        if (!tt_mem_readable(p, l)) return false;
+        n += l;
+        return true;
+    };
+    auto add_acl = [&](const void *p) -> bool {
+        if (!p) return true;
+        if (!tt_mem_readable(p, sizeof(ACL_))) return false;
+        WORD sz = 0; memcpy(&sz, (const BYTE *)p + 2, 2);
+        if (sz && !tt_mem_readable(p, sz)) return false;
+        n += sz;
+        return true;
+    };
+    if (!add_sid(hdr.Owner) || !add_sid(hdr.Group) || !add_acl(hdr.Dacl) || !add_acl(hdr.Sacl)) return 0;
+    return n > UINT32_MAX ? 0 : (DWORD)n;
 }
 /* the setters take absolute descriptors only (bug: a self-relative one got a pointer written into
  * its offsets; Windows fails with ERROR_INVALID_SECURITY_DESCR and leaves it alone) */
 static bool sd_settable(SD_ *sd)
 {
     if (!sd) return false;
+    if (!tt_mem_readable(sd, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return false; }
     if (sd->Control & 0x8000 /* SE_SELF_RELATIVE */) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return false; }
+    if (!tt_mem_writable(sd, sizeof *sd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     return true;
 }
 static WINAPI BOOL tt_SetSecurityDescriptorDacl(SD_ *sd, BOOL present, void *dacl, BOOL defaulted)
@@ -447,6 +486,7 @@ WINAPI BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
     if (len < sizeof(ACL_)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!acl) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (len > 0xFFFF || rev < 2 || rev > 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(acl, sizeof(ACL_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     acl->AclRevision = (BYTE)rev; acl->Sbz1 = 0; acl->AclSize = (WORD)(len & ~3u); acl->AceCount = 0; acl->Sbz2 = 0;
     return TRUE;
 }
@@ -467,7 +507,7 @@ BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *s
     if (!sid_readable_valid(sid)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
     if (rev > 4) { tt_set_last_error(1306 /* ERROR_REVISION_MISMATCH */); return FALSE; }
     if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclRevision < 2 || acl->AclRevision > 4 ||
-        acl->AclSize < sizeof(ACL_) || !tt_mem_readable(acl, acl->AclSize)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
+        acl->AclSize < sizeof(ACL_) || !tt_mem_writable(acl, acl->AclSize)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
     BYTE *e = acl_end(acl);
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (acl->AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
@@ -502,16 +542,19 @@ static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD p
 }
 static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
 {
-    if (!acl || acl->AclSize < sizeof(ACL_) || i >= acl->AceCount || !ace) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclSize < sizeof(ACL_) || !tt_mem_readable(acl, acl->AclSize) || i >= acl->AceCount) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     BYTE *p = (BYTE *)(acl + 1), *limit = (BYTE *)acl + acl->AclSize;
     for (DWORD k = 0; k <= i; k++) {
         if ((size_t)(limit - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WORD sz; memcpy(&sz, p + 2, 2);
         if (sz < 4 || (size_t)sz > (size_t)(limit - p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (k == i) { *ace = p; return TRUE; }
-        p += sz;
+        if (k < i) p += sz;
     }
-    return FALSE;
+    if (!ace || !tt_mem_writable(ace, sizeof *ace)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *ace = p;
+    return TRUE;
 }
 /* DeleteAce (RtlDeleteAce): the ACEs after it move up, the freed bytes are zeroed. clr.dll (the .NET
  * Framework 4) imports it and calls it at every start. */
