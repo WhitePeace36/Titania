@@ -425,6 +425,7 @@ public:
     std::vector<Voice *> order, subs, doomed;
     std::vector<IXAudio2EngineCallback *> pass_cbs;   /* the engine callbacks of this pass (callbacks may unregister) */
     std::vector<Pending> commit_due;   /* reused by non-recursive CommitChanges */
+    bool commit_due_busy = false;
     std::vector<SendSnap> snap_sends;  /* reused by unlocked mix_to_sends */
     std::vector<float> snap_mat;       /* reused flattened send matrices */
     bool running = true, quit = false, in_pass = false;
@@ -501,8 +502,16 @@ public:
         switch (p.op) {
         case OP_FX_PARAMS:
             if (p.idx < v->fx.size() && v->fx[p.idx].params) {
+                IXAPOParameters *params = v->fx[p.idx].params;
+                params->AddRef();
                 const BYTE *data = p.size <= sizeof p.bbuf ? p.bbuf : p.bbig.data();
-                v->fx[p.idx].params->SetParameters(data, p.size);
+                UINT32 sz = p.size;
+                if (lock.depth == 1) {
+                    callout([&]() { params->SetParameters(data, sz); params->Release(); });
+                } else {
+                    params->SetParameters(data, sz);
+                    params->Release();
+                }
             }
             break;
         case OP_FILTER: v->filt = p.filt; break;
@@ -541,7 +550,9 @@ public:
         EngineHold l(lock);
         if (pending.empty()) return S_OK;
         std::vector<Pending> local_due;
-        std::vector<Pending> &due = committing ? local_due : commit_due;
+        bool use_shared = !commit_due_busy;
+        if (use_shared) commit_due_busy = true;
+        std::vector<Pending> &due = use_shared ? commit_due : local_due;
         due.clear();
         size_t keep = 0;
         for (size_t i = 0; i < pending.size(); i++) {
@@ -549,12 +560,14 @@ public:
             else { if (keep != i) pending[keep] = std::move(pending[i]); keep++; }
         }
         pending.resize(keep);
-        if (due.empty()) return S_OK;
+        if (due.empty()) { if (use_shared) commit_due_busy = false; return S_OK; }
         CommitScope scope = { &due, committing };   /* an effect's SetParameters may call back in */
         committing = &scope;
         for (Pending &p : due) if (!p.dropped) run_pending(p);
-        committing = scope.prev;
+        for (CommitScope **pp = &committing; *pp; pp = &(*pp)->prev)
+            if (*pp == &scope) { *pp = scope.prev; break; }
         due.clear();
+        if (use_shared) commit_due_busy = false;
         return S_OK;
     }
 

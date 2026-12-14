@@ -2237,15 +2237,18 @@ static DWORD WINAPI sfx_set(void *arg)
     sfx_ret = 1;
     return 0;
 }
-/* review 238 L1: app code under the engine lock (an XAPO's UnlockForProcess from SetEffectChain) calls
- * UnregisterForCallbacks for an engine callback that runs: the lock is held twice, so waiting would hang
- * the caller and the engine thread for good; it must return */
-static volatile LONG rx_unreg, rx_done;
+/* Wave 948: UnlockForProcess runs WITHOUT Engine::lock, so UnregisterForCallbacks inside it
+ * properly waits for the running engine callback without deadlocking or returning prematurely */
+static volatile LONG rx_unreg, rx_done, rx_ret_out;
 static IXAudio2 *rx_xa;
 static void WINAPI rx_unlock(IXAPO *This)
 {
     (void)This;
-    if (InterlockedExchange(&rx_unreg, 0)) { IXAudio2_UnregisterForCallbacks(rx_xa, &ucb_cb); rx_done = 1; }
+    if (InterlockedExchange(&rx_unreg, 0)) {
+        IXAudio2_UnregisterForCallbacks(rx_xa, &ucb_cb);
+        rx_ret_out = ucb_out;
+        rx_done = 1;
+    }
 }
 static IXAPOVtbl rx_vtbl;
 static IXAPO rx = { &rx_vtbl };
@@ -2382,7 +2385,7 @@ static void test_callbacks_unlocked(IXAudio2 *xa)
     CHECK(ucb_after == 0);
     CloseHandle(ucb_ev);
 
-    /* 5. the same from app code the engine calls under its lock (held recursively): no wait, no hang */
+    /* 5. UnregisterForCallbacks from UnlockForProcess: runs outside Engine::lock, so it waits cleanly without deadlock */
     rx_vtbl = tap_vtbl;
     rx_vtbl.UnlockForProcess = rx_unlock;
     rx_xa = xa;
@@ -2392,21 +2395,14 @@ static void test_callbacks_unlocked(IXAudio2 *xa)
     CHECK(IXAudio2_CreateSourceVoice(xa, &rv, &life_fmt, 0, 2.0f, NULL, NULL, &rch) == S_OK && rv);
     if (rv) {
         ucb_block = ucb_in = ucb_out = ucb_gone = ucb_after = 0;
-        rx_unreg = 1; rx_done = 0;
+        rx_unreg = 1; rx_done = 0; rx_ret_out = 0;
         ucb_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
         CHECK(IXAudio2_RegisterForCallbacks(xa, &ucb_cb) == S_OK);
         ucb_block = 1;
         CHECK(wait_for(&ucb_in, 1, 2000));
         t = CreateThread(NULL, 0, rx_set, rv, 0, NULL);
-        if (WaitForSingleObject(t, 2000) != WAIT_OBJECT_0) {   /* the watchdog: a deadlock cannot be undone */
-            printf("FAIL: deadlock: UnregisterForCallbacks from UnlockForProcess (engine lock held twice)\n");
-            fflush(stdout);
-            TerminateProcess(GetCurrentProcess(), 1);
-        }
-        CloseHandle(t);
+        blocked_until(t, &rx_done, ucb_ev, &rx_ret_out, "UnregisterForCallbacks from UnlockForProcess");
         CHECK(rx_done && !rx_unreg);
-        SetEvent(ucb_ev);   /* the callback ends; the engine runs on */
-        CHECK(wait_for(&ucb_out, 1, 3000));
         ucb_gone = 1;
         CHECK(le_settle(3));
         CHECK(ucb_after == 0);

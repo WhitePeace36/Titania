@@ -6,12 +6,23 @@ namespace tt_xa2 {
 
 /* ------------------------------------------------------------------ voice interfaces */
 
-HRESULT lock_fx(Voice *v, UINT32 rate)
+/* Runs WITHOUT Engine::lock: guest XAPO UnlockForProcess / Release may acquire app locks or call XAudio2. */
+static void release_fx_list(std::vector<Fx> &list)
 {
-    UINT32 ch = v->in_ch, maxf = rate / 100 + 2;
-    for (Fx &f : v->fx) if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
-    for (size_t i = 0; i < v->fx.size(); i++) {
-        Fx &f = v->fx[i];
+    for (Fx &f : list) {
+        if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
+        if (f.params) f.params->Release();
+        if (f.xapo) f.xapo->Release();
+    }
+    list.clear();
+}
+
+static HRESULT lock_fx_list(std::vector<Fx> &list, UINT32 in_ch, UINT32 rate)
+{
+    UINT32 ch = in_ch, maxf = rate / 100 + 2;
+    for (Fx &f : list) if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
+    for (size_t i = 0; i < list.size(); i++) {
+        Fx &f = list[i];
         WAVEFORMATEXTENSIBLE in = {}, out;
         in.Format.wFormatTag = 3; in.Format.nChannels = (WORD)ch; in.Format.nSamplesPerSec = rate; in.Format.wBitsPerSample = 32;
         in.Format.nBlockAlign = (WORD)(4 * ch); in.Format.nAvgBytesPerSec = rate * 4 * ch;
@@ -21,22 +32,22 @@ HRESULT lock_fx(Voice *v, UINT32 rate)
         HRESULT hr = f.xapo->LockForProcess(1, &li, 1, &lo);
         if (hr != S_OK) {
             for (size_t j = 0; j < i; j++) {
-                if (v->fx[j].locked) { v->fx[j].xapo->UnlockForProcess(); v->fx[j].locked = false; }
+                if (list[j].locked) { list[j].xapo->UnlockForProcess(); list[j].locked = false; }
             }
             return XAUDIO2_E_INVALID_CALL;
         }
         f.locked = true;
         ch = f.out_ch;
     }
-    v->fx_rate = rate;
     return S_OK;
 }
 
-/* builds and locks an effect chain; on success it replaces v's chain */
-HRESULT set_chain(Voice *v, const XAUDIO2_EFFECT_CHAIN *chain, UINT32 rate)
+/* Builds and locks an effect chain WITHOUT Engine::lock; on failure list is cleared and released. */
+static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch, UINT32 rate, std::vector<Fx> &nfx, UINT32 *out_ch)
 {
-    std::vector<Fx> nfx;
-    UINT32 ch = v->in_ch;
+    nfx.clear();
+    if (chain && chain->EffectCount && !chain->pEffectDescriptors) return XAUDIO2_E_INVALID_CALL;
+    UINT32 ch = in_ch;
     HRESULT hr = S_OK;
     for (UINT32 i = 0; chain && i < chain->EffectCount; i++) {
         const XAUDIO2_EFFECT_DESCRIPTOR &d = chain->pEffectDescriptors[i];
@@ -54,24 +65,15 @@ HRESULT set_chain(Voice *v, const XAUDIO2_EFFECT_CHAIN *chain, UINT32 rate)
         nfx.push_back(f);
         ch = d.OutputChannels;
     }
-    if (hr != S_OK) {
-        for (Fx &f : nfx) { if (f.params) f.params->Release(); f.xapo->Release(); }
+    if (hr != S_OK || (!nfx.empty() && (hr = lock_fx_list(nfx, in_ch, rate)) != S_OK)) {
+        release_fx_list(nfx);
         return hr;
     }
-    std::vector<Fx> old;
-    old.swap(v->fx);
-    v->fx = nfx;
-    if ((hr = lock_fx(v, rate)) != S_OK) {
-        for (Fx &f : v->fx) { if (f.params) f.params->Release(); f.xapo->Release(); }
-        v->fx.swap(old);
-        return hr;
-    }
-    for (Fx &f : old) { if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; } if (f.params) f.params->Release(); f.xapo->Release(); }
-    v->out_ch = ch;
+    *out_ch = ch;
     return S_OK;
 }
 
-HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends)
+HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends, std::vector<Send> *old_sends = nullptr)
 {
     std::vector<Send> ns;
     if (!sends) {   /* default: the mastering voice */
@@ -100,16 +102,8 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends)
         for (Send &o : v->sends) if (o.dst == s.dst && o.m.size() == (size_t)och * s.dst->in_ch) { s.m = o.m; s.filt = o.filt; kept = true; }
         if (!kept) { s.m.resize((size_t)och * s.dst->in_ch); default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data()); }
     }
-    UINT32 old_rate = v->fx_rate;
     v->sends.swap(ns);
-    if (v->kind == SOURCE && v->fx_rate != e->out_rate(v) && !v->fx.empty()) {
-        HRESULT hr = lock_fx(v, e->out_rate(v));
-        if (hr != S_OK) {
-            v->sends.swap(ns);
-            if (old_rate) lock_fx(v, old_rate);
-            return hr;
-        }
-    }
+    if (old_sends) old_sends->swap(ns);
     return S_OK;
 }
 
@@ -128,21 +122,89 @@ public:
     }
     HRESULT WINAPI SetOutputVoices(const XAUDIO2_VOICE_SENDS *sends) override
     {
-        EngineHold l(e()->lock);
-        e()->wait_idle(v_, false, true, true);   /* wait unconditionally on fx_busy too: SetEffectChain may attach FX while waiting on dsp_busy (review 359 M1) */
-        return set_sends(e(), v_, sends);
+        Engine *en = e();
+        Voice *v = v_;
+        std::vector<Send> old_sends;
+        std::vector<Fx> relock_fx;
+        UINT32 old_rate = 0, new_rate = 0, in_ch = 0;
+        {
+            EngineHold l(en->lock);
+            en->wait_idle(v, false, true, true);   /* wait unconditionally on fx_busy too: SetEffectChain may attach FX while waiting on dsp_busy (review 359 M1) */
+            if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) return XAUDIO2_E_INVALID_CALL;
+            old_rate = v->fx_rate;
+            HRESULT hr = set_sends(en, v, sends, &old_sends);
+            if (hr != S_OK) return hr;
+            if (v->kind != SOURCE || v->fx_rate == en->out_rate(v) || v->fx.empty()) return S_OK;
+            new_rate = en->out_rate(v);
+            in_ch = v->in_ch;
+            relock_fx.swap(v->fx);
+        }
+        HRESULT hr = lock_fx_list(relock_fx, in_ch, new_rate);
+        if (hr != S_OK && old_rate) lock_fx_list(relock_fx, in_ch, old_rate);
+        {
+            EngineHold l(en->lock);
+            if (std::find(en->voices.begin(), en->voices.end(), v) != en->voices.end()) {
+                if (hr != S_OK) {
+                    std::vector<Send> restored;
+                    for (Send &s : old_sends)
+                        if (std::find(en->voices.begin(), en->voices.end(), s.dst) != en->voices.end())
+                            restored.push_back(std::move(s));
+                    v->sends.swap(restored);
+                }
+                if (v->fx.empty()) {
+                    v->fx.swap(relock_fx);
+                    v->fx_rate = hr == S_OK ? new_rate : old_rate;
+                }
+            }
+        }
+        release_fx_list(relock_fx);
+        return hr;
     }
     HRESULT WINAPI SetEffectChain(const XAUDIO2_EFFECT_CHAIN *chain) override
     {
-        EngineHold l(e()->lock);
-        e()->wait_idle(v_, false, true, true);   /* the engine thread may be running the old chain or unlocked DSP */
-        HRESULT hr = set_chain(v_, chain, v_->kind == SOURCE ? e()->out_rate(v_) : v_->in_rate);
-        if (hr == S_OK) for (Send &s : v_->sends) {   /* the output channel count may have changed */
-            if (s.m.size() != (size_t)v_->out_ch * s.dst->in_ch) {
-                s.m.resize((size_t)v_->out_ch * s.dst->in_ch);
-                default_matrix(v_->out_ch, default_mask(v_->out_ch), s.dst->in_ch, s.dst->in_mask, s.m.data());
-            }
+        Engine *en = e();
+        Voice *v = v_;
+        UINT32 in_ch = 0, rate = 0;
+        {
+            EngineHold l(en->lock);
+            if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) return XAUDIO2_E_INVALID_CALL;
+            in_ch = v->in_ch;
+            rate = v->kind == SOURCE ? en->out_rate(v) : v->in_rate;
         }
+        std::vector<Fx> nfx, old_fx;
+        UINT32 out_ch = in_ch;
+        HRESULT hr = build_and_lock_fx(chain, in_ch, rate, nfx, &out_ch);
+        if (hr != S_OK) return hr;
+        for (;;) {
+            UINT32 relock_rate = 0;
+            {
+                EngineHold l(en->lock);
+                if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) { hr = XAUDIO2_E_INVALID_CALL; break; }
+                en->wait_idle(v, false, true, true);   /* the engine thread may be running the old chain or unlocked DSP */
+                if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) { hr = XAUDIO2_E_INVALID_CALL; break; }
+                UINT32 cur_rate = v->kind == SOURCE ? en->out_rate(v) : v->in_rate;
+                if (!nfx.empty() && cur_rate != rate) {
+                    relock_rate = cur_rate;
+                } else {
+                    old_fx.swap(v->fx);
+                    v->fx.swap(nfx);
+                    v->fx_rate = rate;
+                    v->out_ch = out_ch;
+                    for (Send &s : v->sends) {   /* the output channel count may have changed */
+                        if (s.m.size() != (size_t)v->out_ch * s.dst->in_ch) {
+                            s.m.resize((size_t)v->out_ch * s.dst->in_ch);
+                            default_matrix(v->out_ch, default_mask(v->out_ch), s.dst->in_ch, s.dst->in_mask, s.m.data());
+                        }
+                    }
+                    hr = S_OK;
+                    break;
+                }
+            }
+            rate = relock_rate;
+            if ((hr = lock_fx_list(nfx, in_ch, rate)) != S_OK) break;
+        }
+        release_fx_list(old_fx);
+        release_fx_list(nfx);
         return hr;
     }
     HRESULT WINAPI EnableEffect(UINT32 i, UINT32 opset) override { return enable(i, true, opset); }
@@ -154,23 +216,35 @@ public:
     }
     HRESULT WINAPI SetEffectParameters(UINT32 i, const void *p, UINT32 size, UINT32 opset) override
     {
-        EngineHold l(e()->lock);
-        if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
-        if (opset == XAUDIO2_COMMIT_NOW) {
-            v_->fx[i].params->SetParameters(p, size);
-            return S_OK;
+        IXAPOParameters *params = nullptr;
+        {
+            EngineHold l(e()->lock);
+            if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
+            if (opset != XAUDIO2_COMMIT_NOW) {
+                Pending &pd = e()->push_pending(opset, v_, nullptr, OP_FX_PARAMS);
+                pd.idx = i; pd.size = size;
+                if (size <= sizeof pd.bbuf) { if (size) memcpy(pd.bbuf, p, size); }
+                else pd.bbig.assign((const BYTE *)p, (const BYTE *)p + size);
+                return S_OK;
+            }
+            params = v_->fx[i].params;
+            params->AddRef();
         }
-        Pending &pd = e()->push_pending(opset, v_, nullptr, OP_FX_PARAMS);
-        pd.idx = i; pd.size = size;
-        if (size <= sizeof pd.bbuf) { if (size) memcpy(pd.bbuf, p, size); }
-        else pd.bbig.assign((const BYTE *)p, (const BYTE *)p + size);
+        params->SetParameters(p, size);
+        params->Release();
         return S_OK;
     }
     HRESULT WINAPI GetEffectParameters(UINT32 i, void *p, UINT32 size) override
     {
-        EngineHold l(e()->lock);
-        if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
-        v_->fx[i].params->GetParameters(p, size);
+        IXAPOParameters *params = nullptr;
+        {
+            EngineHold l(e()->lock);
+            if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
+            params = v_->fx[i].params;
+            params->AddRef();
+        }
+        params->GetParameters(p, size);
+        params->Release();
         return S_OK;
     }
     HRESULT WINAPI SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
@@ -253,13 +327,29 @@ public:
     void WINAPI DestroyVoice() override
     {
         Engine *en = e();
-        EngineHold l(en->lock);
-        if (!en->find(this)) return;
-        Voice *v = v_;
-        en->destroy(v, false);   /* frees this object too, unless the voice must stay */
-        /* synchronous: no callback, effect, or unlocked DSP of it still runs on the engine thread when
-         * this returns (v is only compared: it may be freed already) */
-        if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) en->wait_idle(v, true, true, true);
+        std::vector<Fx> old_fx;
+        {
+            EngineHold l(en->lock);
+            if (!en->find(this)) return;
+            Voice *v = v_;
+            if (en->used_as_output(v)) { TT_TRACE("xaudio2: DestroyVoice on a voice other voices still send to; ignored\n"); return; }
+            if (v->kind == MASTER) for (Voice *o : en->voices) if (o != v) { TT_TRACE("xaudio2: DestroyVoice on the mastering voice while other voices exist; ignored\n"); return; }
+            /* Detach FX before destroy() when not actively in apply_fx(v) so UnlockForProcess/Release
+             * run outside Engine::lock. When fx_busy == v, mark dead via destroy() first so remaining
+             * effects in the chain are skipped (review 238 L2), then detach after wait_idle if still doomed. */
+            if (!v->fx.empty() && __atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v)
+                old_fx.swap(v->fx);
+            en->destroy(v, false);   /* frees this object too, unless the voice must stay */
+            /* synchronous: no callback, effect, or unlocked DSP of it still runs on the engine thread when
+             * this returns (v is only compared: it may be freed already) */
+            if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) {
+                en->wait_idle(v, true, true, true);
+                if (__atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v &&
+                    std::find(en->doomed.begin(), en->doomed.end(), v) != en->doomed.end())
+                    old_fx.swap(v->fx);
+            }
+        }
+        release_fx_list(old_fx);
     }
 protected:
     HRESULT enable(UINT32 i, bool on, UINT32 opset)
@@ -442,17 +532,54 @@ public:
             v->codec = tt_xa_codec_open(f.tag, f.ch, f.rate, f.block, f.avg, f.bits, f.mask, f.extra.data(), (unsigned)f.extra.size());
             if (!v->codec) { delete v; return XAUDIO2_E_INVALID_CALL; }
         }
-        EngineHold l(e->lock);
         v->kind = SOURCE; v->e = e; v->flags = flags; v->cb = cb; v->max_ratio = max_ratio;
         v->in_ch = v->out_ch = v->fmt.ch; v->in_rate = v->fmt.rate; v->in_mask = v->fmt.mask;
         v->rs.reset(v->in_ch);
-        IXAudio2SourceVoice *impl = new SourceVoice(v);
-        v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SourceVoice *>(i); };
-        e->voices.push_back(v);
-        HRESULT hr = set_sends(e, v, sends);
-        if (hr == S_OK) hr = set_chain(v, chain, e->out_rate(v));
-        if (hr == S_OK && v->out_ch != v->in_ch) set_sends(e, v, sends);
-        if (hr != S_OK) { e->destroy(v, true); return hr; }
+        std::vector<Fx> nfx;
+        UINT32 fx_rate = v->in_rate, out_ch = v->in_ch;
+        if (chain && chain->EffectCount) {
+            {
+                EngineHold l(e->lock);
+                if (!sends) {
+                    if (e->master) fx_rate = e->master->in_rate;
+                } else if (sends->SendCount && sends->pSends) {
+                    if (Voice *d = e->find(sends->pSends[0].pOutputVoice)) fx_rate = d->in_rate;
+                }
+            }
+            HRESULT hr = build_and_lock_fx(chain, v->in_ch, fx_rate, nfx, &out_ch);
+            if (hr != S_OK) { tt_xa_codec_close(v->codec); delete v; return hr; }
+        }
+        HRESULT hr = S_OK;
+        IXAudio2SourceVoice *impl = nullptr;
+        for (;;) {
+            UINT32 relock_rate = 0;
+            {
+                EngineHold l(e->lock);
+                v->out_ch = out_ch;
+                hr = set_sends(e, v, sends);
+                if (hr != S_OK) break;
+                UINT32 cur_rate = e->out_rate(v);
+                if (!nfx.empty() && cur_rate != fx_rate) {
+                    v->sends.clear();
+                    relock_rate = cur_rate;
+                } else {
+                    impl = new SourceVoice(v);
+                    v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SourceVoice *>(i); };
+                    v->fx.swap(nfx);
+                    v->fx_rate = fx_rate;
+                    e->voices.push_back(v);
+                    break;
+                }
+            }
+            fx_rate = relock_rate;
+            if ((hr = lock_fx_list(nfx, v->in_ch, fx_rate)) != S_OK) break;
+        }
+        if (hr != S_OK) {
+            release_fx_list(nfx);
+            tt_xa_codec_close(v->codec);
+            delete v;
+            return hr;
+        }
         *out = impl;
         return S_OK;
     }
@@ -464,16 +591,31 @@ public:
         if (!ch || ch > XAUDIO2_MAX_AUDIO_CHANNELS || rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE ||
             (flags & ~XAUDIO2_VOICE_USEFILTER))
             return XAUDIO2_E_INVALID_CALL;
-        EngineHold l(e->lock);
-        Voice *v = new Voice();
-        v->kind = SUBMIX; v->e = e; v->flags = flags; v->stage = stage;
-        v->in_ch = v->out_ch = ch; v->in_rate = rate; v->in_mask = default_mask(ch);
-        auto *impl = new SubmixVoice(v);
-        v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SubmixVoice *>(i); };
-        e->voices.push_back(v);
-        HRESULT hr = set_chain(v, chain, rate);
-        if (hr == S_OK) hr = set_sends(e, v, sends);
-        if (hr != S_OK) { e->destroy(v, true); return hr; }
+        std::vector<Fx> nfx;
+        UINT32 out_ch = ch;
+        if (chain && chain->EffectCount) {
+            HRESULT hr = build_and_lock_fx(chain, ch, rate, nfx, &out_ch);
+            if (hr != S_OK) return hr;
+        }
+        HRESULT hr = S_OK;
+        IXAudio2SubmixVoice *impl = nullptr;
+        {
+            EngineHold l(e->lock);
+            Voice *v = new Voice();
+            v->kind = SUBMIX; v->e = e; v->flags = flags; v->stage = stage;
+            v->in_ch = ch; v->out_ch = out_ch; v->in_rate = rate; v->in_mask = default_mask(ch);
+            hr = set_sends(e, v, sends);
+            if (hr == S_OK) {
+                impl = new SubmixVoice(v);
+                v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SubmixVoice *>(i); };
+                v->fx.swap(nfx);
+                v->fx_rate = rate;
+                e->voices.push_back(v);
+            } else {
+                delete v;
+            }
+        }
+        if (hr != S_OK) { release_fx_list(nfx); return hr; }
         *out = impl;
         return S_OK;
     }
@@ -485,21 +627,61 @@ public:
             TT_TRACE("xaudio2: CreateMasteringVoice rejected ch=%u rate=%u flags=0x%x\n", ch, rate, flags);
             return XAUDIO2_E_INVALID_CALL;
         }
-        EngineHold l(e->lock);
-        if (e->master) { TT_TRACE("xaudio2: CreateMasteringVoice rejected (master already exists)\n"); return XAUDIO2_E_INVALID_CALL; }   /* one mastering voice per engine */
-        Voice *v = new Voice();
-        v->kind = MASTER; v->e = e;
-        HRESULT hr = open_device(v, device, ch, rate);
-        if (hr != S_OK) { TT_TRACE("xaudio2: CreateMasteringVoice open_device failed hr=0x%08x\n", (unsigned)hr); delete v; return hr; }
-        v->out_ch = v->in_ch;
-        auto *impl = new MasteringVoice(v);
-        v->free_iface = [](IXAudio2Voice *i) { delete static_cast<MasteringVoice *>(i); };
-        e->voices.push_back(v);
-        e->master = v;
-        hr = set_chain(v, chain, v->in_rate);
-        if (hr != S_OK) { TT_TRACE("xaudio2: CreateMasteringVoice set_chain failed hr=0x%08x\n", (unsigned)hr); e->destroy(v, true); return hr; }
-        if (e->running) v->client->Start();
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
+        Voice *v = nullptr;
+        UINT32 in_ch = 0, in_rate = 0;
+        {
+            EngineHold l(e->lock);
+            if (e->master) { TT_TRACE("xaudio2: CreateMasteringVoice rejected (master already exists)\n"); return XAUDIO2_E_INVALID_CALL; }   /* one mastering voice per engine */
+            v = new Voice();
+            v->kind = MASTER; v->e = e;
+            HRESULT hr = open_device(v, device, ch, rate);
+            if (hr != S_OK) { TT_TRACE("xaudio2: CreateMasteringVoice open_device failed hr=0x%08x\n", (unsigned)hr); delete v; return hr; }
+            in_ch = v->in_ch;
+            in_rate = v->in_rate;
+            if (!chain || !chain->EffectCount) {
+                v->out_ch = in_ch;
+                auto *impl = new MasteringVoice(v);
+                v->free_iface = [](IXAudio2Voice *i) { delete static_cast<MasteringVoice *>(i); };
+                e->voices.push_back(v);
+                e->master = v;
+                if (e->running) v->client->Start();
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
+                *out = impl;
+                return S_OK;
+            }
+        }
+        std::vector<Fx> nfx;
+        UINT32 out_ch = in_ch;
+        HRESULT hr = build_and_lock_fx(chain, in_ch, in_rate, nfx, &out_ch);
+        if (hr != S_OK) {
+            TT_TRACE("xaudio2: CreateMasteringVoice set_chain failed hr=0x%08x\n", (unsigned)hr);
+            if (v->client) { v->render->Release(); v->client->Release(); }
+            delete v;
+            return hr;
+        }
+        IXAudio2MasteringVoice *impl = nullptr;
+        {
+            EngineHold l(e->lock);
+            if (e->master) {
+                hr = XAUDIO2_E_INVALID_CALL;
+            } else {
+                v->out_ch = out_ch;
+                impl = new MasteringVoice(v);
+                v->free_iface = [](IXAudio2Voice *i) { delete static_cast<MasteringVoice *>(i); };
+                v->fx.swap(nfx);
+                v->fx_rate = in_rate;
+                e->voices.push_back(v);
+                e->master = v;
+                if (e->running) v->client->Start();
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
+            }
+        }
+        if (hr != S_OK) {
+            release_fx_list(nfx);
+            if (v->client) { v->render->Release(); v->client->Release(); }
+            delete v;
+            return hr;
+        }
         *out = impl;
         return S_OK;
     }

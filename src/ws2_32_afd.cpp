@@ -197,7 +197,7 @@ void tt_ws2::afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out)
             nx = e->next;
             if (!(f & e->mask)) continue;
             e->flags = f & e->mask; e->status = status;
-            if (nx && nx->p == e->p) nx = nx->next;   /* (the same socket twice in one poll: take_locked unlinks both) */
+            while (nx && nx->p == e->p) nx = nx->next;   /* the same socket multiple times in one poll: take_locked unlinks all */
             take_locked(e->p, 0, out);
         }
     }

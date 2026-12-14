@@ -1801,3 +1801,12 @@ src/gdi.cpp               ^(gdi|wave_946)\b
 src/gdi_dc.cpp            ^(gdi|wave_938|wave_946)\b
 src/gdi_region.cpp        ^(gdi|wave_946)\b
 src/gdi_blit.cpp          ^(gdi|wave_946)\b
+
+# Wave 948: P0/P1 Concurrency, Deadlock & UAF Hardening
+tests/wave_948.c          ^wave_948\b
+src/wayland_popup.cpp     ^(gdiwl|window|wave_948)\b
+src/threadpool.cpp        ^(threads|kernelext|wave_948)\b
+src/xaudio2_voice.cpp     ^(xaudio2|wave_948)\b
+src/xaudio2_internal.h    ^(xaudio2|wave_948)\b
+src/ws2_32_afd.cpp        ^(afd|wave_948)\b
+src/winmm_wave.cpp        ^(winmm|wave_868|wave_944|wave_948)\b

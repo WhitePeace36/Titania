@@ -406,6 +406,7 @@ DWORD WINAPI worker(void *arg)
     if (hr == S_OK) hr = w->client->GetBufferSize(&w->bufsize);
     if (hr == S_OK) hr = w->client->GetService(IID_IAudioRenderClient_, (void **)&w->render);
     if (hr == S_OK) w->client->GetService(IID_ISimpleAudioVolume_, (void **)&w->simple);
+    if (hr == S_OK) hr = w->client->Start();
     if (dev) dev->Release();
     if (hr != S_OK) {
         if (w->simple) { w->simple->Release(); w->simple = nullptr; }
@@ -422,7 +423,6 @@ DWORD WINAPI worker(void *arg)
         if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
         return 1;
     }
-    w->client->Start();
     auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
     std::vector<WAVEHDR_ *> done;
     for (;;) {

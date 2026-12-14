@@ -660,7 +660,8 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     int lost = 0;
     tt_window *grab_win = NULL;
     tt_wl_lock();
-    TT_TRACE("wayland: %s window %p (%s)\n", show ? "show" : "hide", ww->win ? ww->win->hwnd : NULL, ww->is_popup ? "popup" : "toplevel");
+    if (!ww->win) { tt_wl_unlock(); return; }
+    TT_TRACE("wayland: %s window %p (%s)\n", show ? "show" : "hide", ww->win->hwnd, ww->is_popup ? "popup" : "toplevel");
     if (ww->is_popup) {
         if (show && !ww->shown) popup_map(ww);
         else if (!show && ww->shown) popup_unmap(ww);
@@ -881,6 +882,7 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     tt_window *win = NULL;
     bool sent = false;
     tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return; }
     if (wl.ok && ww->is_layer) {
         ww->resizable = resizable;
         if (layer_update_locked(ww, &lost, &win, &sent)) {
@@ -971,6 +973,7 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
 {
     if (!ww) return 0;
     tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return 0; }
     ww->fullscreen = fs;
     if (ww->top && !fs_refuse_test) {
         /* min/max size is double-buffered while set_fullscreen is immediate: lift fixed limits before asking.
@@ -1019,6 +1022,7 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
 {
     if (!ww) return;
     tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return; }
     ww->maximized = m;   /* until the compositor's configure says otherwise; a later mapping asks again */
     if (ww->top) {
         /* min/max size is double-buffered while set_maximized is immediate: lift fixed limits before asking */
@@ -1114,6 +1118,7 @@ void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
 /* the content subsurface (Vulkan swapchains, frames from other processes); under the lock */
 void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
 {
+    if (!ww || !ww->win) return;
     if (!ww->is_popup) {
         create_surfaces(ww);
     } else if (!ww->surface && wl.ok && wl.compositor) {
@@ -1303,6 +1308,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 {
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return NULL; }
     /* Whenever vk_surface already has a local presenter (Vulkan or EGL), give the new presenter
      * a sibling subsurface so WSI/EGL never collide on tearing_control or syncobj (fatal EPROTO). */
     if (ww->local_presenters && ww->vk_surface) {
@@ -1313,6 +1319,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
         return s;
     }
     ensure_vk_surface(ww);
+    if (!ww->vk_surface) { tt_wl_unlock(); return NULL; }
     if (wsi) ww->wsi_surfaces++;   /* before own_tearing: the WSI owns fifo, commit timer and tearing control on it now */
     own_tearing(ww, !wsi);
     content_type_swapchain(ww);
