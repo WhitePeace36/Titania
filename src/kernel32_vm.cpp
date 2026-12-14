@@ -82,10 +82,10 @@ void tt_vm_hide_range(const void *base, size_t size)
     uintptr_t lo = (uintptr_t)base & ~(uintptr_t)0xFFF;
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi <= lo) return;
-    uintptr_t cur_lo = __atomic_load_n(&hidden_min_lo, __ATOMIC_RELAXED);
-    while (lo < cur_lo && !__atomic_compare_exchange_n(&hidden_min_lo, &cur_lo, lo, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
-    uintptr_t cur_hi = __atomic_load_n(&hidden_max_hi, __ATOMIC_RELAXED);
-    while (hi > cur_hi && !__atomic_compare_exchange_n(&hidden_max_hi, &cur_hi, hi, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    uintptr_t cur_lo = __atomic_load_n(&hidden_min_lo, __ATOMIC_ACQUIRE);
+    while (lo < cur_lo && !__atomic_compare_exchange_n(&hidden_min_lo, &cur_lo, lo, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    uintptr_t cur_hi = __atomic_load_n(&hidden_max_hi, __ATOMIC_ACQUIRE);
+    while (hi > cur_hi && !__atomic_compare_exchange_n(&hidden_max_hi, &cur_hi, hi, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
     int idx = __atomic_fetch_add(&hidden_count, 1, __ATOMIC_RELEASE);
     if (idx < 0 || idx >= HIDDEN_MAX) return;
     hidden_ranges[idx].lo = lo;

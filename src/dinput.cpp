@@ -602,8 +602,8 @@ void Device::publish_snap_locked()
     __atomic_store_n(&snap_seq, q + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     bool ok = is_acquired && !lost && !relative && data_size > 0 && data_size <= SNAP_MAX;
-    snap_valid = ok;
-    snap_size = data_size;
+    __atomic_store_n(&snap_valid, ok, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap_size, ok ? data_size : 0u, __ATOMIC_RELAXED);
     if (ok) {
         memcpy(snap_data, state.data(), data_size);
         for (DWORD ofs : unmatched_povs)
@@ -1289,23 +1289,19 @@ public:
     {
         Device *dv = v_;
         /* lock-free seqlock fast path for non-relative acquired devices (keyboard, joystick, absolute mouse) */
-        if (__builtin_expect(!__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
+        if (__builtin_expect(size <= Device::SNAP_MAX && data != nullptr &&
+                             __atomic_load_n(&dv->snap_valid, __ATOMIC_RELAXED) &&
+                             !__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
                              __atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE) &&
                              dv->foreground_ok_atomic() &&
-                             __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) == __atomic_load_n(&dv->overlay_seen, __ATOMIC_RELAXED) &&
-                             data != nullptr, 1)) {
+                             __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) == __atomic_load_n(&dv->overlay_seen, __ATOMIC_RELAXED), 1)) {
             BYTE tmp[Device::SNAP_MAX];
             for (int tries = 0; tries < 4; tries++) {
                 uint32_t s0 = __atomic_load_n(&dv->snap_seq, __ATOMIC_ACQUIRE);
                 if (s0 & 1) continue;
-                bool ok = dv->snap_valid;
-                DWORD sz = dv->snap_size;
-                if (!ok) break;
-                if (size != sz) {
-                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                    if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) return DIERR_INVALIDPARAM;
-                    continue;
-                }
+                bool ok = __atomic_load_n(&dv->snap_valid, __ATOMIC_RELAXED);
+                DWORD sz = __atomic_load_n(&dv->snap_size, __ATOMIC_RELAXED);
+                if (!ok || sz == 0 || sz > Device::SNAP_MAX || sz != size) break;
                 memcpy(tmp, dv->snap_data, sz);
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) {
