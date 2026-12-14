@@ -501,7 +501,6 @@ static void probe_sec2_shell_helpers(void)
     typedef HRESULT   (WINAPI *fn_SFBSEx)(ULONGLONG, DWORD, LPWSTR, UINT);
     typedef DWORD_PTR (WINAPI *fn_SHGFIW)(LPCWSTR, DWORD, SW_SHFILEINFOW *, UINT, UINT);
     typedef HRESULT   (WINAPI *fn_AQSW)(DWORD, DWORD, LPCWSTR, LPCWSTR, LPWSTR, DWORD *);
-    typedef BOOL      (WINAPI *fn_DI)(HICON);
 
     fn_SCLW   pSCLW   = (fn_SCLW)gpa(L"shlwapi.dll", "StrCmpLogicalW");
     fn_SFBSW  pSFBSW  = (fn_SFBSW)gpa(L"shlwapi.dll", "StrFormatByteSizeW");
@@ -509,7 +508,6 @@ static void probe_sec2_shell_helpers(void)
     fn_SFBSEx pSFBSEx = (fn_SFBSEx)gpa(L"shlwapi.dll", "StrFormatByteSizeEx");
     fn_SHGFIW pSHGFIW = (fn_SHGFIW)gpa(L"shell32.dll", "SHGetFileInfoW");
     fn_AQSW   pAQSW   = (fn_AQSW)gpa(L"shlwapi.dll", "AssocQueryStringW");
-    fn_DI     pDI     = (fn_DI)gpa(L"user32.dll", "DestroyIcon");
 
     char k[128], ex[384], esc[192], esc2[128];
 
@@ -780,11 +778,6 @@ static void probe_sec2_shell_helpers(void)
             fmt_gle(gb, sizeof(gb), g);
             int mut = buf_mutated(&sfi, sizeof(sfi));
             if (r && !shgfi[i].null_sfi) {
-                HICON fill_icon;
-                memset(&fill_icon, FILL_BYTE, sizeof(fill_icon));
-                if (sfi.hIcon && sfi.hIcon != fill_icon && pDI) {
-                    pDI(sfi.hIcon);
-                }
                 int tn_ne = (sfi.szTypeName[0] != 0 && sfi.szTypeName[0] != FILL_WCHAR);
                 int dn_ne = (sfi.szDisplayName[0] != 0 && sfi.szDisplayName[0] != FILL_WCHAR);
                 if (shgfi[i].flags & SW_SHGFI_TYPENAME) {
@@ -799,8 +792,10 @@ static void probe_sec2_shell_helpers(void)
                 } else {
                     snprintf(esc2, sizeof(esc2), "-");
                 }
+                int attr_nz = (shgfi[i].flags & SW_SHGFI_ATTRIBUTES)
+                              ? (sfi.dwAttributes != 0 && sfi.dwAttributes != 0xA5A5A5A5u) : 0;
                 snprintf(ex, sizeof(ex), "tn=[%s];dn=[%s];attr_nz=%d;mut=%d",
-                         esc, esc2, (shgfi[i].flags & SW_SHGFI_ATTRIBUTES) ? (sfi.dwAttributes != 0) : 0, mut);
+                         esc, esc2, attr_nz, mut);
             } else {
                 snprintf(ex, sizeof(ex), "mut=%d", mut);
             }
@@ -1958,8 +1953,10 @@ static void probe_sec4_ole_streams(void)
             if (_exc) emit_exc(k, _exc_code);
             else {
                 if (SUCCEEDED(hr) && !st_cases[i].null_st) {
-                    int has_name = (st.pwcsName != NULL);
-                    if (st.pwcsName && pFree) pFree(st.pwcsName);
+                    LPOLESTR fill_ptr;
+                    memset(&fill_ptr, FILL_BYTE, sizeof(fill_ptr));
+                    int has_name = (st.pwcsName != NULL && st.pwcsName != fill_ptr);
+                    if (has_name && pFree) pFree(st.pwcsName);
                     snprintf(ex, sizeof(ex), "type=%lu;sz=%llu;name=%d;mode=0x%lx;locks=%lu",
                              (unsigned long)st.type, (unsigned long long)st.cbSize.QuadPart,
                              has_name, (unsigned long)st.grfMode, (unsigned long)st.grfLocksSupported);
@@ -2392,7 +2389,7 @@ static void probe_sec5_imagelist(void)
         };
         for (size_t i = 0; i < CNT(adds); i++) {
             snprintf(k, sizeof(k), "il.add.%s", adds[i].name);
-            if (!pAdd || (i < 4 && (!adds[i].h || !adds[i].bmp))) { emit(k, "SKIP", "-", "-"); continue; }
+            if (!pAdd || (!adds[i].h && i != 6) || (!adds[i].bmp && i != 5)) { emit(k, "SKIP", "-", "-"); continue; }
             volatile int idx = SENT_I32; volatile DWORD g = 0;
             probe_try_begin();
                 SetLastError(GLE_SENTINEL);
@@ -2450,7 +2447,7 @@ static void probe_sec5_imagelist(void)
         };
         for (size_t i = 0; i < CNT(cps); i++) {
             snprintf(k, sizeof(k), "il.copy.%s", cps[i].name);
-            if (!pCopy || (!il && i != 7) || (i == 3 && !il2)) { emit(k, "SKIP", "-", "-"); continue; }
+            if (!pCopy || !il || (i == 3 && !il2)) { emit(k, "SKIP", "-", "-"); continue; }
             volatile BOOL ok = FALSE; volatile DWORD g = 0;
             probe_try_begin();
                 SetLastError(GLE_SENTINEL);
@@ -3353,7 +3350,7 @@ int main(void)
 
     fn_CoInitEx pCoInit   = (fn_CoInitEx)gpa(L"ole32.dll", "CoInitializeEx");
     fn_CoUninit pCoUninit = (fn_CoUninit)gpa(L"ole32.dll", "CoUninitialize");
-    int com_ok = (pCoInit && SUCCEEDED(pCoInit(NULL, 0 /* COINIT_MULTITHREADED */)));
+    int com_ok = (pCoInit && SUCCEEDED(pCoInit(NULL, 2 /* COINIT_APARTMENTTHREADED */)));
 
     printf("key\tret\tgle\textra\n");
 
