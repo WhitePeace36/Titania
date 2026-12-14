@@ -2290,8 +2290,13 @@ static void probe_sec8_dirs_env_vmex_badptr(void)
         emit_bool("env.set.empty_name", SetEnvironmentVariableW(L"", L"x"), GetLastError(), "-");
         SetLastError(GLE_SENTINEL);
         emit_bool("env.set.eq_in_name", SetEnvironmentVariableW(L"A=B", L"x"), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL);
-        emit_bool("env.set.null_name", SetEnvironmentVariableW(NULL, L"x"), GetLastError(), "-");
+        {
+            volatile BOOL ok = FALSE; volatile DWORD g = 0;
+            probe_try_begin(); SetLastError(GLE_SENTINEL); ok = SetEnvironmentVariableW(NULL, L"x"); g = GetLastError(); probe_try_end();
+            if (_exc) emit_exc("env.set.null_name", _exc_code);
+            else emit_bool("env.set.null_name", ok, g, "-");
+            probe_try_done();
+        }
 
         static const DWORD ecaps[] = { 0, 1, 4, 8, 9, 64 };
         for (size_t i = 0; i < CNT(ecaps); i++) {
