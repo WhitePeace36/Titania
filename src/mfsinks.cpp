@@ -1811,20 +1811,29 @@ public:
         *dib = nullptr;
         *size = 0;
         if (bih->biSize != sizeof *bih) return E_INVALIDARG;
-        tt::ScopedLock l(r->lock_);
-        if (!VideoRenderer::valid_size(r->w_, r->h_) || r->frame_.size() < (size_t)r->w_ * r->h_ * 4)
-            return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
-        DWORD img_size = r->w_ * r->h_ * 4;
-        BYTE *buf = (BYTE *)tt_heap_alloc(img_size, false);
-        if (!buf) return E_OUTOFMEMORY;
+        UINT w = 0, h = 0;
+        DWORD img_size = 0;
+        LONGLONG ft = -1;
+        BYTE *buf = nullptr;
+        {
+            tt::ScopedLock l(r->lock_);
+            if (!VideoRenderer::valid_size(r->w_, r->h_) || r->frame_.size() < (size_t)r->w_ * r->h_ * 4)
+                return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
+            w = r->w_;
+            h = r->h_;
+            img_size = w * h * 4;
+            ft = r->frame_time_;
+            buf = (BYTE *)tt_heap_alloc(img_size, false);
+            if (!buf) return E_OUTOFMEMORY;
+            for (UINT y = 0; y < h; y++)   /* a bottom-up DIB */
+                memcpy(buf + (size_t)(h - 1 - y) * w * 4, r->frame_.data() + (size_t)y * w * 4, (size_t)w * 4);
+        }
         memset(bih, 0, sizeof *bih);
-        bih->biSize = sizeof *bih; bih->biWidth = (LONG)r->w_; bih->biHeight = (LONG)r->h_; bih->biPlanes = 1; bih->biBitCount = 32;
+        bih->biSize = sizeof *bih; bih->biWidth = (LONG)w; bih->biHeight = (LONG)h; bih->biPlanes = 1; bih->biBitCount = 32;
         bih->biSizeImage = img_size;
         *size = img_size;
         *dib = buf;
-        for (UINT y = 0; y < r->h_; y++)   /* a bottom-up DIB */
-            memcpy(buf + (size_t)(r->h_ - 1 - y) * r->w_ * 4, r->frame_.data() + (size_t)y * r->w_ * 4, (size_t)r->w_ * 4);
-        if (time) *time = r->frame_time_;
+        if (time) *time = ft;
         return S_OK;
     }
     HRESULT WINAPI SetBorderColor(DWORD c) override { r->border_ = c; return S_OK; }

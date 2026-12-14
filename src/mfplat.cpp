@@ -1779,6 +1779,7 @@ public:
         if (!tt_safe_cwcsnlen(selector, 4096, &len)) return E_POINTER;
         if (!len) return E_INVALIDARG;
         std::vector<WCHAR> sel(selector, selector + len + 1);
+        sel[len] = 0;
         GUID found;
         bool ok = false;
         {
@@ -1835,6 +1836,7 @@ public:
             memcpy(&g, clsid, sizeof(GUID));
         }
         std::vector<WCHAR> sel(selector, selector + len + 1);
+        sel[len] = 0;
         tt::ScopedLock l(plugin_lock);
         auto &prefs = preferred_plugins();
         for (size_t i = 0; i < prefs.size(); i++) {
@@ -1988,6 +1990,7 @@ public:
     void *release_fence_ = nullptr;
     UINT64 ready_val_ = 1;
     UINT64 release_val_ = 0;
+    UINT64 release_next_ = 0;
     bool ready_enqueued_ = false;
 
     D3D12SyncObject(void *dev, void *ready_fence, void *release_fence)
@@ -2026,6 +2029,7 @@ public:
                 ready_enqueued_ = false;
             }
             if (relcomp > release_val_) release_val_ = relcomp;
+            if (relcomp > release_next_) release_next_ = relcomp;
         }
         Release();
         return S_OK;
@@ -2073,12 +2077,12 @@ HRESULT WINAPI D3D12SyncCommands::EnqueueResourceRelease(void *consumer_queue)
 {
     if (!consumer_queue) return E_POINTER;
     UINT64 next;
-    { tt::ScopedLock l(o_->lock_); next = ++o_->release_val_; }
+    { tt::ScopedLock l(o_->lock_); next = ++o_->release_next_; }
     o_->AddRef();
     HRESULT hr = d3d12_queue_signal(consumer_queue, o_->release_fence_, next);
-    if (hr < 0) {
+    if (hr >= 0) {
         tt::ScopedLock l(o_->lock_);
-        if (o_->release_val_ == next) o_->release_val_--;
+        if (next > o_->release_val_) o_->release_val_ = next;
     }
     o_->Release();
     return hr;

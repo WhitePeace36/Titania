@@ -215,7 +215,7 @@ HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
         D3D11_MAPPED_SUBRESOURCE_ m;
         hr = tt_d3d::map(ctx, tex, sub, d.Usage == D3D11_USAGE_DYNAMIC_ ? D3D11_MAP_WRITE_DISCARD_ : D3D11_MAP_WRITE_, &m);
         if (hr >= 0) {
-            if (m.pData && m.RowPitch >= row) copy_rows((BYTE *)m.pData, m.RowPitch, data, pitch, row, rows);
+            if (m.pData && m.RowPitch >= row && (uint64_t)m.RowPitch * rows <= 0xFFFFFFFFu) copy_rows((BYTE *)m.pData, m.RowPitch, data, pitch, row, rows);
             else hr = E_FAIL;
             tt_d3d::unmap(ctx, tex, sub);
         }

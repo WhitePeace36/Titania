@@ -538,8 +538,10 @@ public:
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
+        AddRef();
         STATSTG_ st = {};
         HRESULT hr = s_->Stat(&st, 1 /* STATFLAG_NONAME */);
+        Release();
         if (hr < 0) return hr;
         *caps = 1 /* READABLE */ | 4 /* SEEKABLE */ | ((st.grfMode & 3) ? 2 /* WRITABLE: STGM_WRITE or STGM_READWRITE */ : 0);
         return S_OK;
@@ -547,36 +549,56 @@ public:
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len) return E_INVALIDARG;
+        AddRef();
         STATSTG_ st = {};
         HRESULT hr = s_->Stat(&st, 1);
+        Release();
         if (hr >= 0) *len = st.cbSize;
         return hr;
     }
-    HRESULT WINAPI SetLength(QWORD len) override { return s_->SetSize(len); }
+    HRESULT WINAPI SetLength(QWORD len) override
+    {
+        AddRef();
+        HRESULT hr = s_->SetSize(len);
+        Release();
+        return hr;
+    }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
         if (!eos) return E_INVALIDARG;
+        AddRef();
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
-        if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
-        *eos = pos_ >= len;
-        return S_OK;
+        if (hr >= 0) {
+            tt::ScopedLock l(lock_);
+            *eos = pos_ >= len;
+        }
+        Release();
+        return hr;
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
         if (!buf || (n && !tt_mem_writable(buf, n))) return E_INVALIDARG;
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        AddRef();
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
         HRESULT hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
         if (hr >= 0) hr = s_->Read(buf, n, &done);
-        if (hr < 0) { if (got) *got = 0; return hr; }
+        if (hr < 0) {
+            Release();
+            if (got) *got = 0;
+            return hr;
+        }
         if (done > n) done = n;
-        { tt::ScopedLock l(lock_); pos_ += done; }
+        {
+            tt::ScopedLock l(lock_);
+            if (pos_ == pos) pos_ = pos + done;
+        }
+        Release();
         if (got) *got = done;
         return S_OK;   /* a short read (S_FALSE from the stream) is not an error */
     }
@@ -596,14 +618,23 @@ public:
     {
         if (!buf || (n && !tt_mem_readable(buf, n))) return E_INVALIDARG;
         if (written && !tt_mem_writable(written, sizeof(*written))) return E_POINTER;
+        AddRef();
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
         HRESULT hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
         if (hr >= 0) hr = s_->Write(buf, n, &done);
-        if (hr < 0) { if (written) *written = 0; return hr; }
+        if (hr < 0) {
+            Release();
+            if (written) *written = 0;
+            return hr;
+        }
         if (done > n) done = n;
-        { tt::ScopedLock l(lock_); pos_ += done; }
+        {
+            tt::ScopedLock l(lock_);
+            if (pos_ == pos) pos_ = pos + done;
+        }
+        Release();
         if (written) *written = done;
         return S_OK;
     }
