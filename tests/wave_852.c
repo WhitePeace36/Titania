@@ -75,7 +75,11 @@ static void test_sspi_ntlm(void)
     SecBufferDesc d2 = { SECBUFFER_VERSION, 1, &b2 };
     ULONG sreq = ASC_REQ_CONFIDENTIALITY | ASC_REQ_INTEGRITY | ASC_REQ_REPLAY_DETECT | ASC_REQ_SEQUENCE_DETECT;
     SECURITY_STATUS l2 = AcceptSecurityContext(&sCred, NULL, &d1, sreq, SECURITY_NATIVE_DREP, &sCtx, &d2, &sattr, &exp);
-    CHECK(l2 == SEC_I_CONTINUE_NEEDED && b2.cbBuffer >= 48 && memcmp(t2, "NTLMSSP\0\2\0\0\0", 12) == 0 && (sattr & ASC_RET_INTEGRITY),
+    /* Win11 26100: leg 2 (CHALLENGE) sets CONFIDENTIALITY|REPLAY|SEQUENCE (0x1c); ASC_RET_INTEGRITY is set on leg 4 */
+    CHECK(l2 == SEC_I_CONTINUE_NEEDED && b2.cbBuffer >= 48 && memcmp(t2, "NTLMSSP\0\2\0\0\0", 12) == 0 &&
+          (sattr & (ASC_RET_CONFIDENTIALITY | ASC_RET_REPLAY_DETECT | ASC_RET_SEQUENCE_DETECT)) ==
+          (ASC_RET_CONFIDENTIALITY | ASC_RET_REPLAY_DETECT | ASC_RET_SEQUENCE_DETECT) &&
+          !(sattr & ASC_RET_INTEGRITY),
           "NTLM leg2 l2=%#lx len=%lu sattr=%#lx", (unsigned long)l2, (unsigned long)b2.cbBuffer, (unsigned long)sattr);
 
     SecBuffer b3 = { sizeof(t3), SECBUFFER_TOKEN, t3 };

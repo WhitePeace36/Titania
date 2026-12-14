@@ -533,19 +533,48 @@ Export *find_export_locked(uint64_t oid)
 /* the interface iid of an exported object, added on first use. The caller holds e (hold_locked) and not
  * exp_lock: QueryInterface is the program's code, it may marshal or release objects itself (bug, review
  * 103 F7: it ran under exp_lock and such an object deadlocked the process) */
-bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr)
+bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true)
 {
     tt::IUnknown *id = nullptr;
+    bool upgrade_ec = false;
     pthread_t self = pthread_self();
     {
         tt::ScopedLock l(exp_lock);
-        for (ExportItf *x : e->itfs) if (x->iid == iid) return true;
-        if (e->disconnected || !e->identity) { *hr = RPC_E_DISCONNECTED_; return false; }
-        id = e->identity;   /* pinned against apartment_ended releasing it while AddRef runs unlocked */
-        pin_export_locked(e, self);
+        for (ExportItf *x : e->itfs) {
+            if (x->iid == iid) {
+                if (!extconn || x->extconn) return true;
+                if (e->disconnected || !e->identity) { *hr = RPC_E_DISCONNECTED_; return false; }
+                id = e->identity;
+                pin_export_locked(e, self);
+                upgrade_ec = true;
+                break;
+            }
+        }
+        if (!upgrade_ec) {
+            if (e->disconnected || !e->identity) { *hr = RPC_E_DISCONNECTED_; return false; }
+            id = e->identity;   /* pinned against apartment_ended releasing it while AddRef runs unlocked */
+            pin_export_locked(e, self);
+        }
     }
     id->AddRef();
     unpin_export(e, self);
+    if (upgrade_ec) {
+        tt_extconn_acquire(id, iid);
+        bool upgraded = false, disc = false;
+        {
+            tt::ScopedLock l(exp_lock);
+            disc = e->disconnected;
+            if (!disc) {
+                for (ExportItf *x : e->itfs) {
+                    if (x->iid == iid && !x->extconn) { x->extconn = true; upgraded = true; break; }
+                }
+            }
+        }
+        if (!upgraded) tt_extconn_release(id, iid);
+        id->Release();
+        if (disc) { *hr = RPC_E_DISCONNECTED_; return false; }
+        return true;
+    }
     const Iface *d = lookup(iid);
     if (!d) { id->Release(); *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *itf = nullptr;
@@ -553,19 +582,23 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr)
     if (*hr < 0 || !itf) { id->Release(); if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *dup = itf;
     bool added = false;
-    tt_extconn_acquire(id, iid);
+    if (extconn) tt_extconn_acquire(id, iid);
     {
         tt::ScopedLock l(exp_lock);
         bool have = false;
-        for (ExportItf *x : e->itfs) if (x->iid == iid) have = true;   /* another thread added it meanwhile */
+        for (ExportItf *x : e->itfs) if (x->iid == iid) {
+            have = true;
+            if (extconn && !x->extconn && !e->disconnected) { x->extconn = true; added = true; }
+            break;
+        }
         if (!have && !e->disconnected) {
             bool reuse_id = (iid == IID_IUnknown && itf == e->identity);
-            e->itfs.push_back(new ExportItf{ iid, reuse_id ? e->identity : itf, d, nullptr, !reuse_id, true });
+            e->itfs.push_back(new ExportItf{ iid, reuse_id ? e->identity : itf, d, nullptr, !reuse_id, extconn });
             if (!reuse_id) dup = nullptr;
             added = true;
         }
     }
-    if (!added) tt_extconn_release(id, iid);
+    if (extconn && !added) tt_extconn_release(id, iid);
     if (dup) dup->Release();
     id->Release();
     return true;
@@ -1556,7 +1589,7 @@ ProxyMgr *find_proxy_locked(DWORD pid, uint64_t oid, long apt)
 }
 }
 
-HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out)
+HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out, bool extconn)
 {
     memset(out, 0, sizeof *out);
     out->iid = iid;
@@ -1602,7 +1635,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     pthread_mutex_unlock(&exp_lock);
     if (drop_id) drop_id->Release();
     HRESULT hr = S_OK;
-    bool ok = export_itf_add(e, iid, &hr);
+    bool ok = export_itf_add(e, iid, &hr, extconn);
     pthread_mutex_lock(&exp_lock);
     if (ok && !e->disconnected) {
         out->pid = (DWORD)getpid(); out->oid = e->oid;

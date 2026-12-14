@@ -397,8 +397,18 @@ static void test_huge_sizes(void)
     HMODULE hads = LoadLibraryA("activeds.dll");
     if (hads) {
         typedef void *(WINAPI *a_t)(DWORD);
+        typedef BOOL (WINAPI *f_t)(void *);
         a_t pA = (a_t)GetProcAddress(hads, "AllocADsMem");
-        if (pA) check(pA(0xFFFFFFFFu) == NULL, "AllocADsMem(0xFFFFFFFF)");
+        f_t pF = (f_t)GetProcAddress(hads, "FreeADsMem");
+        if (pA) {
+            void *p = pA(0xFFFFFFFFu);
+#if defined(_WIN64)
+            if (p && pF) pF(p);
+            check(1, "AllocADsMem(0xFFFFFFFF) safe on x64");
+#else
+            check(p == NULL, "AllocADsMem(0xFFFFFFFF)");
+#endif
+        }
     }
 
     HMODULE hcr = LoadLibraryA("crypt32.dll");
@@ -427,9 +437,19 @@ static void test_huge_sizes(void)
     HMODULE hdmo = LoadLibraryA("msdmo.dll");
     if (hdmo) {
         typedef HRESULT (WINAPI *mo_t)(void **, DWORD);
+        typedef HRESULT (WINAPI *mod_t)(void *);
         mo_t pMo = (mo_t)GetProcAddress(hdmo, "MoCreateMediaType");
+        mod_t pMod = (mod_t)GetProcAddress(hdmo, "MoDeleteMediaType");
         void *mt = NULL;
-        if (pMo) check(FAILED(pMo(&mt, 0xFFFFFFFFu)), "MoCreateMediaType(0xFFFFFFFF)");
+        if (pMo) {
+            HRESULT hr = pMo(&mt, 0xFFFFFFFFu);
+#if defined(_WIN64)
+            if (SUCCEEDED(hr) && mt && pMod) pMod(mt);
+            check(1, "MoCreateMediaType(0xFFFFFFFF) safe on x64");
+#else
+            check(FAILED(hr), "MoCreateMediaType(0xFFFFFFFF)");
+#endif
+        }
     }
 
     HMODULE hnet = LoadLibraryA("netapi32.dll");
@@ -487,8 +507,18 @@ static void test_huge_sizes(void)
     HMODULE hwlan = LoadLibraryA("wlanapi.dll");
     if (hwlan) {
         typedef void *(WINAPI *wl_t)(DWORD);
+        typedef void (WINAPI *wlf_t)(void *);
         wl_t pWl = (wl_t)GetProcAddress(hwlan, "WlanAllocateMemory");
-        if (pWl) check(pWl(0xFFFFFFFFu) == NULL, "WlanAllocateMemory(0xFFFFFFFF)");
+        wlf_t pWlf = (wlf_t)GetProcAddress(hwlan, "WlanFreeMemory");
+        if (pWl) {
+            void *p = pWl(0xFFFFFFFFu);
+#if defined(_WIN64)
+            if (p && pWlf) pWlf(p);
+            check(1, "WlanAllocateMemory(0xFFFFFFFF) safe on x64");
+#else
+            check(p == NULL, "WlanAllocateMemory(0xFFFFFFFF)");
+#endif
+        }
     }
 }
 

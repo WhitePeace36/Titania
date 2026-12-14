@@ -44,7 +44,7 @@ TITANIA_ENV = {'TITANIA_PROTON': '0', 'TITANIA_BUNDLED': '0', 'TITANIA_SHORTCUTS
 # "Segmentation fault", which is otherwise silent); when the shell exits the PID namespace and Weston go too.
 # No core dumps: the kernel hands them to the host's coredump service (WTEST_CORES=1 keeps them for crash debugging).
 INNER = ('[ -n "$WTEST_CORES" ] || ulimit -c 0; '
-         'mkdir -p /tmp/wtest/xdg /tmp/wtest/home /tmp/wtest/tmp; chmod 700 /tmp/wtest/xdg; '
+         'mkdir -p /tmp/wtest/xdg /tmp/wtest/home /tmp/wtest/tmp /tmp/wtest/work; chmod 700 /tmp/wtest/xdg; cd /tmp/wtest/work; '
          'if [ -n "$WTEST_WESTON" ]; then weston --backend=headless --renderer=pixman --width=1280 --height=720 '
          '--socket=wtest --idle-time=0 >/dev/null 2>&1 & i=0; '
          'while [ ! -S /tmp/wtest/xdg/wtest ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; '

@@ -1043,12 +1043,12 @@ std::string rot_dir(void)
     return d;
 }
 /* publishes entry e for the other processes */
-void rot_publish(rot_entry &e)
+void rot_publish(rot_entry &e, bool strong)
 {
     if (!e.display) return;
     std::string dir = rot_dir();
     if (dir.empty()) return;
-    if (orpc::export_itf(e.obj, IID_IUnknown, 0, &e.ref) < 0) return;
+    if (orpc::export_itf(e.obj, IID_IUnknown, 0, &e.ref, strong) < 0) return;
     e.ref.flags = orpc::REF_TABLE;
     char n[96]; snprintf(n, sizeof n, "/%016llx-%u-%u", (unsigned long long)name_hash(e.display), (unsigned)getpid(), (unsigned)e.cookie);
     std::string f = dir + n, tmp = f + ".tmp";
@@ -1118,8 +1118,8 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, WCHAR *disp
         dup = other;
     }
     /* published outside the lock (exporting may start the COM server thread); in_use == 1 keeps copy.obj/display alive.
-     * Only strong registrations (ROTFLAGS_REGISTRATIONKEEPSALIVE) take an external connection via orpc::export_itf. */
-    if (flags & 1u /* ROTFLAGS_REGISTRATIONKEEPSALIVE */) rot_publish(copy);
+     * Both strong and weak registrations are published cross-process; only ROTFLAGS_REGISTRATIONKEEPSALIVE takes IExternalConnection. */
+    rot_publish(copy, (flags & 1u /* ROTFLAGS_REGISTRATIONKEEPSALIVE */) != 0);
     bool drop_pub = false;
     std::vector<rot_entry> dead;
     pthread_mutex_lock(&rot_lock);

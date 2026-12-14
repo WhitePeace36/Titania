@@ -102,7 +102,8 @@ static BOOL ntlm_handshake(SecHandle_ *cli_cred, SecHandle_ *srv_cred, SecHandle
 }
 
 typedef struct {
-    SecHandle_ *pctx;
+    SecHandle_ *pcctx;
+    SecHandle_ *psctx;
     volatile LONG *stop;
     LONG iters;
 } SchWorkerArg;
@@ -111,9 +112,10 @@ static DWORD WINAPI sch_hot_worker(void *param)
 {
     SchWorkerArg *a = (SchWorkerArg *)param;
     for (LONG i = 0; i < a->iters && !*a->stop; i++) {
-        SecHandle_ h = *a->pctx;
+        SecHandle_ hc = *a->pcctx;
+        SecHandle_ hs = *a->psctx;
         ContextSizes_ sz = {0};
-        SECURITY_STATUS_ st = pQueryCtxW(&h, SECPKG_ATTR_SIZES_, &sz);
+        SECURITY_STATUS_ st = pQueryCtxW(&hc, SECPKG_ATTR_SIZES_, &sz);
         if (st != SEC_E_OK_ && st != SEC_E_INVALID_HANDLE_) {
             InterlockedIncrement(&g_fails);
             printf("FAIL: worker QueryContextAttributesW unexpected %#lx\n", (unsigned long)st);
@@ -126,10 +128,10 @@ static DWORD WINAPI sch_hot_worker(void *param)
             { sizeof(payload), SECBUFFER_DATA_, payload },
         };
         SecBufferDesc_ desc = { 0, 2, bufs };
-        st = pEncrypt(&h, 0, &desc, (ULONG)i);
+        st = pEncrypt(&hc, 0, &desc, (ULONG)i);
         if (st == SEC_E_OK_) {
             ULONG qop = 0;
-            st = pDecrypt(&h, &desc, (ULONG)i, &qop);
+            st = pDecrypt(&hs, &desc, (ULONG)i, &qop);
             if (st != SEC_E_OK_ && st != SEC_E_INVALID_HANDLE_) {
                 InterlockedIncrement(&g_fails);
                 printf("FAIL: worker DecryptMessage unexpected %#lx\n", (unsigned long)st);
@@ -198,9 +200,9 @@ static void test_schannel_lockfree_table(void)
     for (int round = 0; round < 32; round++) {
         SecHandle_ cctx = {0, 0}, sctx = {0, 0};
         CHECK(ntlm_handshake(&cli_cred, &srv_cred, &cctx, &sctx), "round handshake");
-        SecHandle_ shared = cctx;
+        SecHandle_ shared_c = cctx, shared_s = sctx;
         volatile LONG stop = 0;
-        SchWorkerArg arg = { &shared, &stop, 400 };
+        SchWorkerArg arg = { &shared_c, &shared_s, &stop, 400 };
         HANDLE th[4];
         for (int t = 0; t < 4; t++)
             th[t] = CreateThread(NULL, 0, sch_hot_worker, &arg, 0, NULL);
@@ -210,7 +212,7 @@ static void test_schannel_lockfree_table(void)
         CHECK(dst == SEC_E_OK_, "concurrent DeleteSecurityContext -> SEC_E_OK");
         WaitForMultipleObjects(4, th, TRUE, 10000);
         for (int t = 0; t < 4; t++) CloseHandle(th[t]);
-        CHECK(pQueryCtxW(&shared, SECPKG_ATTR_SIZES_, &sz) == SEC_E_INVALID_HANDLE_, "post-delete stale handle invalid");
+        CHECK(pQueryCtxW(&shared_c, SECPKG_ATTR_SIZES_, &sz) == SEC_E_INVALID_HANDLE_, "post-delete stale handle invalid");
         CHECK(pQueryCtxW(&stale_c0, SECPKG_ATTR_SIZES_, &sz) == SEC_E_INVALID_HANDLE_, "ABA old-gen handle stays invalid");
         pDelCtx(&sctx);
     }

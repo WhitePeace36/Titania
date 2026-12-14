@@ -101,7 +101,7 @@ void release(const Type *t, void *mem);   /* frees what a value owns (strings, i
 uint32_t eval(const Corr &k, const Ctx &c);
 
 /* ---- object references (src/orpc.cpp) ---- */
-HRESULT export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out);   /* dest 0: a stream */
+HRESULT export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out, bool extconn = true);   /* dest 0: a stream */
 HRESULT import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD from = 0);   /* from: the process the data came from */
 void unexport_ref(const ObjRef &ref, DWORD dest);   /* undoes export_itf for dest (data that was never sent or used) */
 void drop_ref(const ObjRef &ref);           /* CoReleaseMarshalData of an exported reference */

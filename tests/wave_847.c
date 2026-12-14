@@ -317,7 +317,7 @@ static void test_fls_concurrent(void)
     CHECK(g_fls_cb_b == 0);
     CHECK(g_fls_cb_a == expected_a);
 
-    /* RtlProcessFlsData(NULL, 1) safety check */
+    /* RtlProcessFlsData(NULL, 1) no-op + explicit TEB::FlsSlots callback-once safety check (Win11 26100) */
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     RtlProcessFlsData_t pProcFls = (RtlProcessFlsData_t)(void *)GetProcAddress(ntdll, "RtlProcessFlsData");
     if (pProcFls) {
@@ -326,10 +326,21 @@ static void test_fls_concurrent(void)
         CHECK(s != FLS_OUT_OF_INDEXES);
         CHECK(FlsSetValue(s, (PVOID)(uintptr_t)0xAAA00099u));
         pProcFls(NULL, 1);
-        CHECK(g_fls_cb_a == before + 1);
-        CHECK(FlsFree(s));
-        /* Must not fire a second time after RtlProcessFlsData already cleared it */
-        CHECK(g_fls_cb_a == before + 1);
+        CHECK(g_fls_cb_a == before);
+        void **slot_ptr = (void **)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x17C8 : 0xFB4));
+        void *fls_data = *slot_ptr;
+        CHECK(fls_data != NULL);
+        if (fls_data) {
+            *slot_ptr = NULL;
+            pProcFls(fls_data, 1);
+            CHECK(g_fls_cb_a == before + 1);
+            CHECK(FlsFree(s));
+            /* Must not fire a second time after RtlProcessFlsData already cleared it */
+            CHECK(g_fls_cb_a == before + 1);
+            pProcFls(fls_data, 2);
+        } else {
+            CHECK(FlsFree(s));
+        }
     }
 }
 

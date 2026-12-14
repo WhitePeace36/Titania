@@ -711,9 +711,9 @@ void tt_spawn_child_init(void)
         if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
     }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
-        DWORD hflags = (e->flags & TT_INH_HFLAGS_PRESENT) ? ((e->flags >> 24) & 3u) : 1u;
+        DWORD hflags = (e->type & TT_INH_HFLAGS_PRESENT) ? ((e->type >> 24) & 3u) : 1u;
         tt_inherit_entry ec = *e;
-        ec.flags &= ~(TT_INH_HFLAGS_PRESENT | (3u << 24));
+        ec.type &= ~(TT_INH_HFLAGS_PRESENT | (3u << 24));
         int ifd = ec.type == TT_OBJ_KEY || ec.type == TT_OBJ_IOCP ||
                   (ec.type == TT_OBJ_CUSTOM && ec.flags == (uint32_t)'J') ||
                   ((ec.type == TT_OBJ_PROCESS || ec.type == TT_OBJ_THREAD) && !(ec.flags & 16u))
@@ -1433,7 +1433,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
                 close_inh_fds();
                 return ERROR_TOO_MANY_OPEN_FILES;
             }
-            e.flags |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(h) & 3u) << 24);
+            e.type |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(h) & 3u) << 24);
             if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
             if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
             inh.push_back(e);
@@ -1484,7 +1484,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
                     if (fd == -2) *err_out = ERROR_TOO_MANY_OPEN_FILES;
                     return false;
                 }
-                e.flags |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(usv) & 3u) << 24);
+                e.type |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(usv) & 3u) << 24);
                 if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
                 if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
                 inh.push_back(e);

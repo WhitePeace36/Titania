@@ -1571,7 +1571,7 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     if (!tt_mem_writable(tok, sizeof *tok) || !tt_mem_writable(tok->pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
     if (!validate_ntlm_data_bufs(d, nullptr)) return SEC_E_INVALID_TOKEN;
     (void)qop;
-    uint32_t counter = ++c->ntlm_counter;
+    uint32_t counter = __atomic_add_fetch(&c->ntlm_counter, 1u, __ATOMIC_RELAXED);
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
     wr_le32(c_le, counter); wr_le32(s_le, seq);
     const char *dir = c->ntlm_server ? "S" : "C";
