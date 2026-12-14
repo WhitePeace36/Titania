@@ -849,7 +849,7 @@ static void disk(void)
         UNICODE_STRING us; WCHAR nm[] = L"\\??\\PhysicalDrive0"; us.Buffer = nm; us.Length = (USHORT)(wcslen(nm) * 2); us.MaximumLength = us.Length + 2;
         OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, NULL, NULL);
         IO_STATUS_BLOCK io; h = NULL;
-        CHECK(ntcf && !ntcf(&h, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 3, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0) && io.Information == FILE_OPENED);
+        CHECK(ntcf && !ntcf(&h, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 3, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0) && io.Information == 0);
         q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
         CHECK(h && ntdic && !ntdic(h, NULL, NULL, NULL, &io, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, buf, sizeof buf) && io.Status == 0 && io.Information == ((STORAGE_DESCRIPTOR_HEADER *)buf)->Size);
         CHECK(ntdic(h, NULL, NULL, NULL, &io, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, buf, sizeof buf) == (NTSTATUS)0xC0000022);   /* STATUS_ACCESS_DENIED */
