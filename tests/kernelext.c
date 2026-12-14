@@ -4635,7 +4635,7 @@ static void test_tq_delete_races(void)
     CHECK(!CreateTimerQueueTimer(&t2, mr_q, mr_cb, NULL, 0, 0, WT_EXECUTEDEFAULT) && GetLastError() == ERROR_INVALID_HANDLE);
     CHECK(t2 == (HANDLE)0x1234);   /* a failure leaves the caller's variable alone */
     SetLastError(0xdeadbeef);
-    CHECK(!CreateTimerQueueTimer(&t2, NULL, NULL, NULL, 0, 0, WT_EXECUTEDEFAULT) && GetLastError() == ERROR_INVALID_PARAMETER && t2 == (HANDLE)0x1234);
+    CHECK(!CreateTimerQueueTimer(NULL, NULL, mr_cb, NULL, 0, 0, WT_EXECUTEDEFAULT) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(WaitForSingleObject(comp, 100) == WAIT_TIMEOUT);
     SetEvent(l2_release);
     CHECK(WaitForSingleObject(comp, 5000) == WAIT_OBJECT_0 && mr_ended == 1);

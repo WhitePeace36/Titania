@@ -947,7 +947,7 @@ static void test_sync_objects(void)
     CHECK(pNtSetEvent((HANDLE)0xdead0, NULL) == ST_INVALID_HANDLE);
     CloseHandle(h2); CloseHandle(h);
     CHECK(pNtOpenEvent(&h, EVENT_ALL_ACCESS, &oa) == ST_NAME_NOT_FOUND);                         /* gone with its last handle */
-    CHECK(pNtOpenEvent(&h, EVENT_ALL_ACCESS, NULL) == ST_PATH_SYNTAX_BAD);
+    CHECK(pNtOpenEvent(&h, EVENT_ALL_ACCESS, NULL) == ST_INVALID_PARAMETER);
     us(&name, L"tt_nt_event"); CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_PATH_SYNTAX_BAD);   /* not absolute */
     us(&name, L"\\Foo\\tt_nt_event"); CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_PATH_NOT_FOUND);
     us(&name, L"\\BaseNamedObjects\\a\\b"); CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_PATH_NOT_FOUND);
@@ -1162,7 +1162,7 @@ static void test_sync_objects(void)
     /* ---- keyed events ---- */
     LARGE_INTEGER tmo; tmo.QuadPart = -100000;   /* 10 ms */
     us(&name, L"\\BaseNamedObjects\\tt_nt_keyed");
-    CHECK(pNtCreateKeyedEvent(&h, 0xF0003, &oa, 1) == ST_INVALID_PARAMETER);
+    CHECK(pNtCreateKeyedEvent(&h, 0xF0003, &oa, 1) == (NTSTATUS)0xC00000F2);
     CHECK(pNtCreateKeyedEvent(&h, 0xF0003 /* KEYEDEVENT_ALL_ACCESS */, &oa, 0) == 0);
     CHECK(pNtCreateKeyedEvent(&h2, 0xF0003, &oa, 0) == ST_NAME_COLLISION);
     CHECK(pNtWaitForKeyedEvent(h, (void *)255, FALSE, &tmo) == (NTSTATUS)0xC00000EF);          /* odd key: STATUS_INVALID_PARAMETER_1 */

@@ -202,7 +202,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
 {
     out.clear();
     if (oa_out) memset(oa_out, 0, sizeof *oa_out);
-    if (!oa) return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_SUCCESS;
+    if (!oa) return need_name ? ST_INVALID_PARAMETER : ST_SUCCESS;
     NTSTATUS pst = 0;
     if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     OA oa_copy;
@@ -1763,8 +1763,11 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
     }
     LONG count; bool mine, ab;
     mutant_state(r.get(), &count, &mine, &ab);
-    struct { LONG CurrentCount; BOOLEAN OwnedByCaller, AbandonedState; BYTE pad[2]; } mi = { count, (BOOLEAN)mine, (BOOLEAN)ab, { 0, 0 } };
-    memcpy(buf, &mi, sizeof mi);
+    /* Write only the 3 fields of MUTANT_BASIC_INFORMATION, leaving the 2 trailing padding bytes untouched (Win11). */
+    BYTE *p = (BYTE *)buf;
+    memcpy(p, &count, sizeof count);
+    p[4] = (BOOLEAN)mine;
+    p[5] = (BOOLEAN)ab;
     if (ret) memcpy(ret, &need, sizeof need);
     return ST_SUCCESS;
 }
@@ -1937,8 +1940,10 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     int64_t due = ts->due;
     tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
     int64_t left = armed ? (due - mono_ns()) / 100 : 0;
-    struct { LONGLONG RemainingTime; BOOLEAN TimerState; BYTE pad[7]; } ti = { left > 0 ? left : 0, (BOOLEAN)sig, {} };
-    memcpy(buf, &ti, sizeof ti);
+    LONGLONG rem = left > 0 ? left : 0;
+    BYTE *p = (BYTE *)buf;
+    memcpy(p, &rem, sizeof rem);
+    p[8] = (BOOLEAN)sig;
     if (ret) { ULONG sz = 16; memcpy(ret, &sz, sizeof sz); }
     return ST_SUCCESS;
 }
@@ -2270,7 +2275,7 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
-    if (flags) return ST_INVALID_PARAMETER;
+    if (flags) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;

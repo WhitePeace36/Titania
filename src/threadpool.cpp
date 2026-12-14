@@ -723,17 +723,17 @@ DWORD WINAPI waiter_main(void *arg)
     pthread_mutex_lock(&wq_lock);
     for (;;) {
         stale.swap(t->stale);
-        int cnt = 1; int64_t next = INT64_MAX;
-        hs[0] = t->wake;
+        int cnt = 0; int64_t next = INT64_MAX;
         for (int i = 0; i < t->n; i++) {
             wait_state *w = t->ents[i];
             if (w->handle) { hs[cnt] = w->handle; kinds[cnt] = w->kind; ids[cnt++] = w->id; }
             if (w->deadline < next) next = w->deadline;
         }
+        hs[cnt] = t->wake;   /* last so already-signaled wait handles win over wake notifications */
         bool empty = !t->n;
         /* another set of waits: failures of the previous ones do not count against it (review 242 L2) */
-        if (cnt != prev_cnt || memcmp(ids + 1, prev_ids + 1, (cnt - 1) * sizeof *ids)) {
-            no_progress = 0; prev_cnt = cnt; memcpy(prev_ids + 1, ids + 1, (cnt - 1) * sizeof *ids);
+        if (cnt != prev_cnt || memcmp(ids, prev_ids, cnt * sizeof *ids)) {
+            no_progress = 0; prev_cnt = cnt; memcpy(prev_ids, ids, cnt * sizeof *ids);
         }
         pthread_mutex_unlock(&wq_lock);
         for (HANDLE h : stale) ch(h);   /* handles of disarmed waits: no wait of this thread uses them now */
@@ -741,7 +741,7 @@ DWORD WINAPI waiter_main(void *arg)
         DWORD ms = 0xFFFFFFFF;
         if (empty) ms = 30000;
         else if (next != INT64_MAX) { int64_t left = next - mono_ns(); ms = left <= 0 ? 0 : left >= 0xFFFFFFFELL * 1000000 ? 0xFFFFFFFE : (DWORD)((left + 999999) / 1000000); }
-        DWORD r = wmo((DWORD)cnt, hs, FALSE, ms);
+        DWORD r = wmo((DWORD)(cnt + 1), hs, FALSE, ms);
         pthread_mutex_lock(&wq_lock);
         if (r == WAIT_TIMEOUT && empty && !t->n && t->registered) {   /* idle: leave (arms find waiters only in the list) */
             for (auto it = waiters->begin(); it != waiters->end(); ++it) if (*it == t) { waiters->erase(it); break; }
@@ -760,17 +760,17 @@ DWORD WINAPI waiter_main(void *arg)
             }
             /* disarmed or re-armed meanwhile: nobody gets this signal; give back what the wait consumed (bug, 235 L1:
              * an auto-reset event or a semaphore count was lost, and an app re-arming on it hung) */
-            for (int k = 1; k < cnt; k++) if (ids[k] == id) { give_back_signal(hs[k], kinds[k], result == WAIT_ABANDONED_0); break; }
+            for (int k = 0; k < cnt; k++) if (ids[k] == id) { give_back_signal(hs[k], kinds[k], result == WAIT_ABANDONED_0); break; }
         };
-        if (r >= WAIT_OBJECT_0 + 1 && r < WAIT_OBJECT_0 + (DWORD)cnt) fire_id(ids[r - WAIT_OBJECT_0], WAIT_OBJECT_0);
+        if (r < WAIT_OBJECT_0 + (DWORD)cnt) fire_id(ids[r - WAIT_OBJECT_0], WAIT_OBJECT_0);
         /* an abandoned mutex: WAIT_ABANDONED_0 (bug: reported as WAIT_TIMEOUT) */
-        else if (r >= WAIT_ABANDONED_0 + 1 && r < WAIT_ABANDONED_0 + (DWORD)cnt) fire_id(ids[r - WAIT_ABANDONED_0], WAIT_ABANDONED_0);
+        else if (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + (DWORD)cnt) fire_id(ids[r - WAIT_ABANDONED_0], WAIT_ABANDONED_0);
         else if (r == WAIT_FAILED) {
             /* an object that cannot be waited for fails the whole wait: find it, each handle alone through the same
              * multi-object wait (review 235 L5: WaitForSingleObject accepts handles the multi-object wait rejects, and
              * none was found: a 1 kHz poll for good); it only times out (bug: a failed wait was reported as a timeout) */
             bool progress = false;
-            for (int k = 1; k < cnt; k++) {
+            for (int k = 0; k < cnt; k++) {
                 DWORD s = wmo(1, &hs[k], FALSE, 0);
                 if (s == WAIT_FAILED) {
                     progress = true;
@@ -780,8 +780,8 @@ DWORD WINAPI waiter_main(void *arg)
             if (!progress && ++no_progress >= 50) {
                 /* still failing as a whole, every handle fine alone (a transient failure that lasts): this snapshot's
                  * waits only time out from now on, rather than polling for good */
-                TT_FIXME("threadpool: a wait on %d handles keeps failing; they only time out\n", cnt - 1);
-                for (int k = 1; k < cnt; k++)
+                TT_FIXME("threadpool: a wait on %d handles keeps failing; they only time out\n", cnt);
+                for (int k = 0; k < cnt; k++)
                     for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { t->stale.push_back(hs[k]); t->ents[i]->handle = nullptr; }
                 progress = true;
             }
@@ -790,7 +790,19 @@ DWORD WINAPI waiter_main(void *arg)
         } else no_progress = 0;
         uint64_t due[WAITER_MAX]; int nd = 0;   /* timeouts (by id: a fired registered wait moves to the end) */
         for (int i = 0; i < t->n; i++) if (t->ents[i]->deadline <= now) due[nd++] = t->ents[i]->id;
-        for (int d = 0; d < nd; d++) for (int i = 0; i < t->n; i++) if (t->ents[i]->id == due[d]) { waiter_fire_locked(t, i, WAIT_TIMEOUT, now, fire); break; }
+        for (int d = 0; d < nd; d++) for (int i = 0; i < t->n; i++) if (t->ents[i]->id == due[d]) {
+            wait_state *w = t->ents[i];
+            DWORD res = WAIT_TIMEOUT;
+            if (w->handle) {
+                DWORD s = wmo(1, &w->handle, FALSE, 0);
+                if (s == WAIT_OBJECT_0 || s == WAIT_ABANDONED_0) {
+                    if (w->kind == GB_MUTEX) give_back_signal(w->handle, GB_MUTEX);
+                    res = s;
+                }
+            }
+            waiter_fire_locked(t, i, res, now, fire);
+            break;
+        }
         if (fire.empty()) continue;
         pthread_mutex_unlock(&wq_lock);
         for (fired &f : fire) { submit(&f.w->owner, (void *)(uintptr_t)f.result, nullptr, true); }
@@ -1347,7 +1359,7 @@ static WINAPI BOOL tt_BindIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION f
 
 static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
 {
-    (void)reserved;
+    if (reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tp_pool *p = new (std::nothrow) tp_pool();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (tt_main_module && tt_main_module->base) {   /* a new pool's workers get the program's stack sizes, as threads do */
@@ -1532,9 +1544,9 @@ static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g)
 
 static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    if (!out || reserved || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
     *out = tt_CreateThreadpool(reserved);
-    return 0;
+    return *out ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
@@ -1648,7 +1660,7 @@ static void WINAPI legacy_timer_cb(instance *in, void *ctx, tp_timer *t)
 {
     (void)t; legacy_timer *l = (legacy_timer *)ctx;
     if (l->flags & WT_EXECUTELONGFUNCTION) tt_CallbackMayRunLong(in);
-    l->cb(l->ctx, TRUE);
+    if (l->cb) l->cb(l->ctx, TRUE);
 }
 /* the timer's pool object is gone: out of its queue; a queue being deleted goes with its last timer */
 static void legacy_timer_free(void *p)
@@ -1679,7 +1691,7 @@ static WINAPI HANDLE tt_CreateTimerQueue(void)
 }
 static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIMER cb, void *ctx, DWORD due, DWORD period, ULONG flags)
 {
-    if (!out || !cb || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (queue && !tp_valid(queue, TP_KIND_TQUEUE)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     timer_queue *q = queue ? (timer_queue *)queue : &default_queue;
     legacy_timer *l = new (std::nothrow) legacy_timer{ 0, nullptr, cb, ctx, q, false, flags };

@@ -2577,7 +2577,7 @@ HANDLE tt_spawn_open(DWORD pid) { return tt_spawn_open_access(pid, 0); }
 namespace {
 /* procs: the running members (one reference each); a member that ends leaves the list but keeps the
  * job's id, so IsProcessInJob still names the job (Windows: the process object points at its job) */
-struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false, bound = false; DWORD limit_flags = 0, active_process_limit = 0, ui = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0, parent_id = 0; DWORD total = 0; };
+struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false, bound = false; DWORD limit_flags = 0, active_process_limit = 0, ui = 0, end_of_job_action = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0, parent_id = 0; DWORD total = 0; };
 std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
@@ -2825,6 +2825,8 @@ NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif, DW
             tt_object_release(o);
             if (!is_job(ex)) { tt_object_release(ex); return J_OBJECT_TYPE_MISMATCH; }
             if (!openif) { tt_object_release(ex); return J_OBJECT_NAME_COLLISION; }
+            DWORD req = map_job_access(access) & ~JOB_ACCESS_TRACKED;
+            if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_release(ex); return J_ACCESS_DENIED; }
             HANDLE h = job_handle(ex, inherit, access);
             if (!h) { tt_object_release(ex); return J_NO_MEMORY; }
             *out = h;
@@ -2845,6 +2847,8 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
     free(cn);
     if (!o) return J_OBJECT_NAME_NOT_FOUND;
     if (!is_job(o)) { tt_object_release(o); return J_OBJECT_TYPE_MISMATCH; }
+    DWORD req = map_job_access(access) & ~JOB_ACCESS_TRACKED;
+    if (!req && !(access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) { tt_object_release(o); return J_ACCESS_DENIED; }
     HANDLE h = job_handle(o, inherit, access);
     if (!h) { tt_object_release(o); return J_NO_MEMORY; }
     *out = h;
@@ -3025,9 +3029,12 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
     ULONG need_len = 0;
     bool exact_len = true;
     switch (cls) {
+    case 1:  need_len = 48; break;
     case 2:  need_len = JOB_BASIC_LIMIT; break;
+    case 3:  need_len = (ULONG)(2 * sizeof(DWORD) + sizeof(ULONG_PTR)); exact_len = false; break;
     case 4: case 6: case 10: case 16: case 41: need_len = 4; break;
     case 7:  need_len = (ULONG)(2 * sizeof(void *)); break;
+    case 8:  need_len = 96; break;
     case 9:  need_len = JOB_EXT_LIMIT; break;
     case 11: need_len = 2; exact_len = false; break;   /* JobObjectGroupInformation: array of USHORT */
     case 13: case 20: case 25: case 27: case 30: case 35: need_len = 0; break;
@@ -3049,7 +3056,7 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
     DWORD need = cls == 5 /* JobObjectSecurityLimitInformation */ ? JOB_ACCESS_SET_SECURITY_ATTRIBUTES : JOB_ACCESS_SET_ATTRIBUTES;
     if (!job_access_ok(jh, need)) return J_ACCESS_DENIED;
     NTSTATUS pst = J_ACCESS_VIOLATION;
-    if (cls == 13 || cls == 20 || cls == 30) return (NTSTATUS)0xC0000003u;
+    if (cls == 1 || cls == 3 || cls == 8 || cls == 13 || cls == 20 || cls == 30) return (NTSTATUS)0xC0000003u;
     if (cls == 35) return J_INVALID_PARAMETER;
     if (cls == 25 || cls == 27) return J_SUCCESS;
     if (cls == 14) {
@@ -3095,6 +3102,14 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         memcpy(&ui, info, sizeof ui);
         if (ui & ~0xFFu) return J_INVALID_PARAMETER;   /* JOB_OBJECT_UI_VALID_FLAGS */
         { tt::ScopedLock l(job_lock); j->ui = ui; }
+        return J_SUCCESS;
+    }
+    case 6: {   /* JobObjectEndOfJobTimeInformation: { EndOfJobTimeAction } */
+        if (!tt_probe_read_range(info, 4, &pst)) return pst;
+        DWORD action = 0;
+        memcpy(&action, info, sizeof action);
+        if (action > 1u) return J_INVALID_PARAMETER;   /* JOB_OBJECT_TERMINATE_AT_END_OF_JOB (0) / POST_AT_END_OF_JOB (1) */
+        { tt::ScopedLock l(job_lock); j->end_of_job_action = action; }
         return J_SUCCESS;
     }
     default:
@@ -3146,6 +3161,7 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
     case 3: if (len < H + E) return len_mismatch(); break;
     case 4: case 6: case 10: case 16: case 41: if (len != 4) return len_mismatch(); break;
     case 5: if (len < (TT_64 ? 40u : 20u)) return len_mismatch(); break;
+    case 7: if (len != (ULONG)(2 * sizeof(void *))) return len_mismatch(); break;
     case 8: if (len != 96) return len_mismatch(); break;
     case 9: if (len != JOB_EXT_LIMIT) return len_mismatch(); break;
     case 11: if (len < 2) return len_mismatch(); break;
@@ -3175,12 +3191,12 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
     };
     /* the job's values are read under job_lock, the caller's buffer is written after it is dropped (a fault or a
      * blocking page there never holds up every other job call) */
-    DWORD tot = 0, act = 0, lf = 0, apl = 0, ui = 0;
+    DWORD tot = 0, act = 0, lf = 0, apl = 0, ui = 0, eoj = 0;
     std::vector<ULONG_PTR> pids;
     if (j) {
         tt::ScopedLock l(job_lock);
         tot = j->total; act = (DWORD)j->procs.size() + j->has_self;
-        lf = j->limit_flags; apl = j->active_process_limit; ui = j->ui;
+        lf = j->limit_flags; apl = j->active_process_limit; ui = j->ui; eoj = j->end_of_job_action;
         if (cls == 3) {
             if (j->has_self) pids.push_back((ULONG_PTR)getpid());
             for (tt_object *o : j->procs) pids.push_back((ULONG_PTR)o->u.process.pid);
@@ -3204,7 +3220,11 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
         if (ret) memcpy(ret, &out_n, sizeof out_n);
         return J_SUCCESS;
     }
-    case 6: case 10: case 16:
+    case 6: if ((st = exact(4))) return st; if (j) memcpy(b, &eoj, sizeof eoj); return J_SUCCESS;
+    case 7:   /* JobObjectAssociateCompletionPortInformation: set-only; x64 writes ReturnLength=16 and fails INVALID_INFO_CLASS */
+        if (ret) { ULONG sz = (ULONG)(2 * sizeof(void *)); memcpy(ret, &sz, sizeof sz); }
+        return (NTSTATUS)0xC0000003u;
+    case 10: case 16:
         return exact(4);
     case 11:   /* JobObjectGroupInformation: empty USHORT group list */
         if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
@@ -3306,6 +3326,7 @@ static HANDLE create_job(void *sa, const WCHAR *name)
 static HANDLE open_job(DWORD access, BOOL inherit, const WCHAR *name)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!*name) { tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL; }
     tt::U8 n(name);
     HANDLE h = NULL;
     NTSTATUS st = job_open(&h, n, inherit != 0, access);
@@ -3382,9 +3403,12 @@ static WINAPI BOOL tt_QueryInformationJobObject(HANDLE jh, int cls, void *info, 
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(ret, sizeof(DWORD), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     }
-    ULONG r = 0;
-    NTSTATUS st = job_query(jh, (ULONG)cls, info, len, &r, false);
-    if (ret && (!st || st == J_MORE_ENTRIES)) *ret = r;
+    /* kernelbase validates BasicLimit/ExtendedLimit size in user mode before calling NtQueryInformationJobObject
+     * (leaving *ret untouched on mismatch even on WoW64); all other classes pass ret directly to NtQuery. */
+    if ((cls == 2 && len != JOB_BASIC_LIMIT) || (cls == 9 && len != JOB_EXT_LIMIT))
+        return job_bool(J_INFO_LENGTH_MISMATCH);
+    static_assert(sizeof(DWORD) == sizeof(ULONG), "DWORD/ULONG size");
+    NTSTATUS st = job_query(jh, (ULONG)cls, info, len, (ULONG *)ret, false);
     return job_bool(st);
 }
 static WINAPI BOOL tt_TerminateJobObject(HANDLE jh, UINT code) { return job_bool(job_terminate(jh, code)); }

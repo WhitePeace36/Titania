@@ -1999,3 +1999,9 @@ src/powrprof.cpp          ^(wtsapi|ac_probes_527|wave_853|wave_967)\b
 src/kernel32_more.cpp     ^(files|fingerprint|wave_906|wave_967)\b
 src/file.cpp              ^(files|fingerprint|wave_906|wave_927|wave_967)\b
 src/file_path.cpp         ^(files|fingerprint|wave_906|wave_967)\b
+# Wave 968: Sweep Pack 16 Win11 sync/timer/job/threadpool/keyed-event parity
+tests/wave_968.c          ^wave_968\b
+src/sync.cpp              ^(sync|fiber|wave_942|wave_965|wave_968|bench|mtbench)\b
+src/spawn.cpp             ^(process|wave_935|wave_968)\b
+src/threadpool.cpp        ^(sync|iocp|kernelext|wave_948|wave_968)\b
+src/ntdll_obj.cpp         ^(ntdll|sync|keyed_event_probe_508|wave_965|wave_968)\b

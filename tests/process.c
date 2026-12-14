@@ -2502,7 +2502,8 @@ static void test_jobs(void)
         OA_ roa = { sizeof roa, NULL, &rus, 0, NULL, NULL };
         HANDLE jall = NULL, jzero = NULL, jro = NULL, jwo = NULL, jterm = NULL;
         CHECK(pNtCreateJobObject(&jall, JOB_OBJECT_ALL_ACCESS, &roa) == 0 && jall);
-        CHECK(pNtOpenJobObject(&jzero, 0, &roa) == 0 && jzero);
+        CHECK(pNtOpenJobObject(&jzero, 0, &roa) == (NTSTATUS_)0xC0000022 && !jzero);
+        CHECK(pNtCreateJobObject(&jzero, 0, NULL) == 0 && jzero);
         CHECK(pNtOpenJobObject(&jro, GENERIC_READ, &roa) == 0 && jro);
         CHECK(pNtOpenJobObject(&jwo, GENERIC_WRITE, &roa) == 0 && jwo);
         CHECK(pNtOpenJobObject(&jterm, JOB_OBJECT_TERMINATE, &roa) == 0 && jterm);

@@ -1376,7 +1376,7 @@ static TT_AI bool alert_pending(tt_thread *t) { return __atomic_load_n(&t->user_
 static TT_AI bool alert_take(tt_thread *t) { return __atomic_exchange_n(&t->user_alerted, 0, __ATOMIC_ACQ_REL) != 0; }
 
 void tt_sock_apc_kick(tt_thread *t);   /* ws2_32.cpp */
-static bool queue_apc_to(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
+static bool queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
     struct tt_apc *a = ((tt_apc*)calloc(1, sizeof *a));
     if (!a) return false;
@@ -1386,12 +1386,21 @@ static bool queue_apc_to(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(U
     if (head) { head->tail->next = a; head->tail = a; }
     else __atomic_store_n(slot, a, __ATOMIC_RELEASE);
     apc_unlock(t);
+    return true;
+}
+static void apc_wake_thread(tt_thread *t)
+{
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* pairs with the waiter's sock_wait store before it looks at apcs */
     /* (The kick may land after the waiter cleared sock_wait: SIG_SOCKWAKE stays blocked outside the
        Winsock ppolls, so it costs one spurious EINTR in the thread's next Winsock wait, which retries.
        Nothing may unblock that signal elsewhere.) */
     if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
+}
+static bool queue_apc_to(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
+{
+    if (!queue_apc_link(t, slot, fn, arg)) return false;
+    apc_wake_thread(t);
     return true;
 }
 /* also from native threads (socket completion routines, timers): touches no TEB */
@@ -2421,7 +2430,9 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
 }
 static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracked_access, DWORD raw_access)
 {
-    if (!name || !*name) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
+    if (!name) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
+    /* Empty name opens the BaseNamedObjects directory itself -> STATUS_OBJECT_TYPE_MISMATCH (ERROR_INVALID_HANDLE). */
+    if (!*name) { tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL; }
     tt_object *o = named_find(name, 0, type, false);
     if (o && (o->type != type || (type == TT_OBJ_TIMER && o->u.timer.is_ir_timer))) {   /* (not reserved) */
         tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL;
@@ -3170,7 +3181,7 @@ static void *timer_main(void *)
         for (int i = 0; i < n; i++) {
             tt_object *o = fire[i];
             tt_thread *apc_thread = NULL;
-            bool fired = false;
+            bool fired = false, expired = false;
             tt_obj_lock(o); tt_shobj_lock(o);
             tt_timer_state *s = tt_tms(o);
             if (timer_ran_down_locked(o)) fired = true;   /* (notify) its APC thread ended while it was off the list */
@@ -3195,15 +3206,19 @@ static void *timer_main(void *)
                      * once again: a burst of back-to-back expiries */
                     if (s->due <= now) s->due = now > INT64_MAX - pns ? INT64_MAX : now + pns;
                 } else s->armed = false;
-                tt_obj_wake_locked(o);
                 fired = true;
+                expired = true;
             }
             timer_sched_locked(o);   /* periodic, or moved by another process */
             timer_apc *apc = timer_apc_take_locked(o, &apc_thread);
+            /* Link the timer APC before waking waiters so WaitForSingleObject(Ex)+SleepEx(0,TRUE) never misses it. */
+            bool apc_queued = apc && queue_apc_link(apc_thread, &apc_thread->apcs, timer_apc_thunk, (ULONG_PTR)apc);
+            if (apc && !apc_queued) free(apc);
+            if (expired) tt_obj_wake_locked(o);
             tt_shobj_unlock(o);
             if (fired) tt_shobj_notify(o);
             tt_obj_unlock(o);
-            if (apc) tt_queue_apc(apc_thread, timer_apc_thunk, (ULONG_PTR)apc);
+            if (apc_queued) apc_wake_thread(apc_thread);
             tt_object_release(o);
         }
         if (n > 0) continue;   /* recompute next/seq after firing or re-queuing timers */
@@ -3237,7 +3252,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, 
 static HANDLE open_timer(DWORD access, BOOL inherit, LPCWSTR name)
 {
     if (!name) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
-    if (!*name) { tt_set_last_nt_error((NTSTATUS)0xC0000034); return NULL; }
+    if (!*name) { tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL; }
     char *n = tt_w2u(name, -1);
     HANDLE h = open_named(n, TT_OBJ_TIMER, inherit, timer_rights(access), access);
     free(n);
@@ -3319,7 +3334,19 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     return TRUE;
 }
 static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, void *wc, ULONG delay)
-{ (void)wc; (void)delay; return tt_SetWaitableTimer(h, due, period, cb, arg, FALSE); }
+{
+    (void)delay;
+    if (wc) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(wc, 8, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
+        ULONG ver = 0; DWORD fl = 0;
+        memcpy(&ver, wc, sizeof ver);
+        memcpy(&fl, (const uint8_t *)wc + 4, sizeof fl);
+        /* POWER_REQUEST_CONTEXT_VERSION == 0; valid flags are SIMPLE_STRING (1) or DETAILED_STRING (2). */
+        if (ver != 0 || (fl != 1u && fl != 2u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
+    return tt_SetWaitableTimer(h, due, period, cb, arg, FALSE);
+}
 /* disarms it; the signaled state stays as it is */
 static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
 {
@@ -3717,7 +3744,7 @@ static WINAPI BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs
 #define CS_DEBUG_TAG 0x5454435344424755ull   /* "UGBDSCTT" */
 static WINAPI BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD spin, DWORD flags)
 {
-    if (!cs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cs || (spin & 0x80000000u) || (flags & 0xE0000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin & 0x00FFFFFF : 4000);
     if (flags & 0x10000000) {
         uint64_t *d = (uint64_t *)calloc(1, 64 + 8);
@@ -4432,6 +4459,7 @@ relock:
 static WINAPI TT_NOSP void tt_InitializeConditionVariable(CONDITION_VARIABLE *cv) { if (cv) cv->Ptr = NULL; }
 static WINAPI TT_NOSP BOOL tt_SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULONG flags)
 {
+    if (__builtin_expect(flags & ~1u, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int kind = (flags & 1 /* CONDITION_VARIABLE_LOCKMODE_SHARED */) ? CV_SRW_SHARED : CV_SRW_EXCL;
     struct timespec ts;
     const struct timespec *prel = NULL;
@@ -4459,6 +4487,7 @@ static WINAPI TT_NOSP BOOL tt_SleepConditionVariableCS(CONDITION_VARIABLE *cv, C
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlSleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, const LONGLONG *timeout, ULONG flags)
 {
+    if (__builtin_expect(flags & ~1u, 0)) return (NTSTATUS)0xC000000D;
     int kind = (flags & 1 /* CONDITION_VARIABLE_LOCKMODE_SHARED */) ? CV_SRW_SHARED : CV_SRW_EXCL;
     struct timespec ts;
     return cv_sleep_slow(cv, l, kind, nt_timeout_to_rel(timeout, &ts)) ? 0 : 0x102 /* STATUS_TIMEOUT */;
@@ -4637,7 +4666,7 @@ TT_COLD_FN static uintptr_t init_once_wait(uintptr_t p, uintptr_t v) { return (u
 
 static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx)
 {
-    if (!once || !pending) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!once || !pending || (flags & ~3u) || (flags & 3u) == 3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t *p = (uintptr_t *)&once->Ptr;
     if (flags & 1 /* CHECK_ONLY: never begins an initialisation */) {
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
@@ -4670,7 +4699,7 @@ static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL
 }
 static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
 {
-    if (!once) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!once || (flags & ~6u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t *p = (uintptr_t *)&once->Ptr, nv;
     if ((uintptr_t)ctx & 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags & 4 /* INIT_FAILED */) {
