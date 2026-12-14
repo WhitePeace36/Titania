@@ -1151,7 +1151,11 @@ public:
         LONG in_min = 0, in_max = 0;
         UINT_PTR in_ptr = 0;
         std::string in_inst;
-        if (expected_size == sizeof(DIPROPDWORD_)) {
+        if (id == DIPROP_APPDATA) {
+            DIPROPPOINTER_ p;
+            if (!tt_probe_read_val((const DIPROPPOINTER_ *)h, &p, &pst)) return E_POINTER_;
+            in_ptr = p.uData;
+        } else if (expected_size == sizeof(DIPROPDWORD_)) {
             DIPROPDWORD_ d;
             if (!tt_probe_read_val((const DIPROPDWORD_ *)h, &d, &pst)) return E_POINTER_;
             in_dw = d.dwData;
@@ -1159,10 +1163,6 @@ public:
             DIPROPRANGE_ r;
             if (!tt_probe_read_val((const DIPROPRANGE_ *)h, &r, &pst)) return E_POINTER_;
             in_min = r.lMin; in_max = r.lMax;
-        } else if (id == DIPROP_APPDATA) {
-            DIPROPPOINTER_ p;
-            if (!tt_probe_read_val((const DIPROPPOINTER_ *)h, &p, &pst)) return E_POINTER_;
-            in_ptr = p.uData;
         } else if (id == DIPROP_INSTANCENAME) {
             if (!tt_probe_read_range(h, sizeof(DIPROPSTRING_), &pst)) return E_POINTER_;
             size_t wlen = 0;
@@ -1394,6 +1394,8 @@ public:
         NTSTATUS pst = 0;
         DWORD req = 0;
         if (!tt_probe_read_val(inout, &req, &pst) || !tt_probe_write_range(inout, sizeof(DWORD), &pst))
+            return E_POINTER_;
+        if (out && req && !tt_probe_write_range(out, objsize, &pst))
             return E_POINTER_;
         for (;;) {
             pthread_mutex_lock(&dv->lock);

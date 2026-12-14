@@ -226,6 +226,7 @@ static const GUID W997_GUID_MOUSE   = { 0x6F1D2B60u, 0xD5A0u, 0x11CFu, { 0xBF,0x
 
 typedef struct { DWORD dwSize, dwHeaderSize, dwObj, dwHow; } W997_DIPROPHEADER;
 typedef struct { W997_DIPROPHEADER diph; DWORD dwData; } W997_DIPROPDWORD;
+typedef struct { W997_DIPROPHEADER diph; UINT_PTR uData; } W997_DIPROPPOINTER;
 typedef struct { W997_DIPROPHEADER diph; WCHAR wsz[260]; } W997_DIPROPSTRING;
 typedef struct { const GUID *pguid; DWORD dwOfs, dwType, dwFlags; } W997_DIOBJECTDATAFORMAT;
 typedef struct { DWORD dwSize, dwObjSize, dwFlags, dwDataSize, dwNumObjs; W997_DIOBJECTDATAFORMAT *rgodf; } W997_DIDATAFORMAT;
@@ -233,7 +234,9 @@ typedef struct { DWORD dwOfs, dwData, dwTimeStamp, dwSequence; UINT_PTR uAppData
 
 #define W997_DIPROP_BUFFERSIZE   ((const GUID *)(uintptr_t)1)
 #define W997_DIPROP_INSTANCENAME ((const GUID *)(uintptr_t)13)
+#define W997_DIPROP_APPDATA      ((const GUID *)(uintptr_t)22)
 #define W997_DIPH_DEVICE         0u
+#define W997_DIPH_BYOFFSET       1u
 #define W997_DISCL_NONEXCLUSIVE  0x02u
 #define W997_DISCL_BACKGROUND    0x08u
 #define W997_DIDF_RELAXIS        0x02u
@@ -313,7 +316,7 @@ static void test_dinput(void *noaccess, void *readonly)
     if (!dev) { com_release(di); return; }
 
     /* 2a. SetDataFormat huge dwDataSize & dwNumObjs rejected cleanly without abort */
-    W997_DIOBJECTDATAFORMAT one_obj = { NULL, 0, W997_DIDFT_BUTTON | W997_DIDFT_OPTIONAL, 0 };
+    W997_DIOBJECTDATAFORMAT one_obj = { NULL, 0, W997_DIDFT_BUTTON | 0x00FFFF00u | W997_DIDFT_OPTIONAL, 0 };
     W997_DIDATAFORMAT huge_sz = { sizeof(W997_DIDATAFORMAT), sizeof(W997_DIOBJECTDATAFORMAT), 0, 0x20000000u, 1, &one_obj };
     hr = COM_FN(fn_Dev_SetFmt, dev, 11)(dev, &huge_sz);
     CHECK(hr == E_INVALIDARG, "SetDataFormat huge dwDataSize -> 0x%08lx", (unsigned long)hr);
@@ -338,6 +341,21 @@ static void test_dinput(void *noaccess, void *readonly)
     bsz.dwData = 16;
     hr = COM_FN(fn_Dev_SetProp, dev, 6)(dev, W997_DIPROP_BUFFERSIZE, &bsz.diph);
     CHECK(SUCCEEDED(hr), "SetProperty BUFFERSIZE hr=0x%08lx", (unsigned long)hr);
+
+    /* 2b2. DIPROP_APPDATA round-trip (especially i386 where sizeof(DIPROPPOINTER)==sizeof(DIPROPDWORD)) */
+    W997_DIPROPPOINTER ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.diph.dwSize = sizeof(ap);
+    ap.diph.dwHeaderSize = sizeof(ap.diph);
+    ap.diph.dwObj = 0;
+    ap.diph.dwHow = W997_DIPH_BYOFFSET;
+    ap.uData = (UINT_PTR)0x12345678u;
+    hr = COM_FN(fn_Dev_SetProp, dev, 6)(dev, W997_DIPROP_APPDATA, &ap.diph);
+    CHECK(SUCCEEDED(hr), "SetProperty APPDATA hr=0x%08lx", (unsigned long)hr);
+    ap.uData = 0;
+    hr = COM_FN(fn_Dev_GetProp, dev, 5)(dev, W997_DIPROP_APPDATA, &ap.diph);
+    CHECK(SUCCEEDED(hr) && ap.uData == (UINT_PTR)0x12345678u,
+          "GetProperty APPDATA hr=0x%08lx val=0x%lx", (unsigned long)hr, (unsigned long)ap.uData);
 
     /* 2c. Bad-pointer GetProperty / SetProperty + unterminated DIPROP_INSTANCENAME */
     hr = COM_FN(fn_Dev_GetProp, dev, 5)(dev, W997_DIPROP_BUFFERSIZE, (W997_DIPROPHEADER *)noaccess);

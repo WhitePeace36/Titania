@@ -2885,7 +2885,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
     for (uint32_t i = 0; i < submitCount; i++) {
         int last_mod = -1, idx = 0;
         const void *orig_next = subs[i].pNext;
-        for (const VkBaseInStructure *s = (const VkBaseInStructure *)orig_next; s && idx < 1024; idx++) {
+        const VkBaseInStructure *s = (const VkBaseInStructure *)orig_next;
+        for (; s && idx < 1024; idx++) {
             VkBaseInStructure hdr;
             if (!tt_probe_read_val(s, &hdr, &pst)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             if (hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
@@ -2894,6 +2895,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                 last_mod = idx;
             s = hdr.pNext;
         }
+        if (s != NULL) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         if (last_mod < 0) continue;
         subs[i].pNext = NULL;
         const void **tail = &subs[i].pNext;
@@ -2990,7 +2992,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
     for (uint32_t i = 0; i < submitCount; i++) {
         int last_mod = -1, idx = 0;
         const void *orig_next = subs[i].pNext;
-        for (const VkBaseInStructure *s = (const VkBaseInStructure *)orig_next; s && idx < 1024; idx++) {
+        const VkBaseInStructure *s = (const VkBaseInStructure *)orig_next;
+        for (; s && idx < 1024; idx++) {
             VkBaseInStructure hdr;
             if (!tt_probe_read_val(s, &hdr, &pst)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             if (hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
@@ -2998,6 +3001,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
                 last_mod = idx;
             s = hdr.pNext;
         }
+        if (s != NULL) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         if (last_mod < 0) continue;
         subs[i].pNext = NULL;
         const void **tail = &subs[i].pNext;
