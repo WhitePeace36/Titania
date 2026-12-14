@@ -80,6 +80,23 @@ Every suite below was captured live on Windows 11 24H2 / Windows Server 2025 (`1
 ## Next Priorities
 
 1. **Small Wine-conformance cleanup & full dual-arch refresh:** Fix the two small real regressions (`ntdll:atom` NULL `NameLength`, `kernel32:toolhelp`), re-run the full 878-unit dual-arch Wine conformance suite, and refresh `tests/conformance/expected-{x86_64,i386}.tsv` and `docs/CONFORMANCE.md`.
-2. **Real-world game & launcher validation:** Re-verify live titles (THE FINALS, AION 2, BO4, BDO, POE2, Steamworks via bundled `lsteamclient`, Chromium/Electron/WebView2 launchers) on `777d477f+` and fix any newly exposed issues with whole-codebase sibling scans.
+2. **Real-world game & launcher validation:** Re-verify live titles (THE FINALS, AION 2, BO4, BDO, ARC Raiders, POE2, Steamworks via bundled `lsteamclient`, Chromium/Electron/WebView2 launchers) and fix any newly exposed issues with whole-codebase sibling scans.
 3. **Internal test-suite alignment:** Align the remaining 33 pre-Win11-26100 test assertions in `tests/*.c` so `make check` / `make check32` is 100% green against Windows 11 24H2.
 4. **Remaining feature gaps:** Optional `SERVICE_AUTO_START` user-service startup on prefix boot, `amstream`, WPF DirectWrite/D2D1 gaps, 32-bit Vulkan RT/descriptor-heap conversions, and upstreaming verified Win11 `10.0.26100` parity fixes to DXVK and VKD3D-Proton.
+
+## Future Strategy — Stateful Behavioral Probing Beyond Single-Call Fuzzing
+
+Single-call error-code fuzzing catches return codes, precedence, and pointer-probe bugs, while real games and launchers often hit stateful, async, callback-timing, and multi-API interaction bugs (e.g. `WinHttpReadData` synchronous inline `READ_COMPLETE` inside `DATA_AVAILABLE` callbacks). Planned next-generation verification tracks:
+
+1. **Burn down Wine's existing 878 stateful conformance units (validated against Win11 `10.0.26100` CI):**
+   - Leverage the 220M+ stateful behavioral assertions already in `tests/conformance/wine/` (e.g. `winhttp:notification` `test_recursion` covers inline `WinHttpReadData` recursion directly).
+   - Run any disputed unit on the live Windows 11 `10.0.26100` GitHub Actions runner to separate real Titania bugs from outdated Wine-test assumptions.
+2. **Differential Stateful Sequence Fuzzing (seed-based API-sequence replay on Win11 vs Titania):**
+   - Generate deterministic sequences of 15–50 stateful operations over a live handle/object pool (WinHTTP/WinINet async callbacks + close/cancel; Winsock `ConnectEx`/overlapped/IOCP/shutdown; Files/Pipes/share-modes/`DELETE_ON_CLOSE`/oplocks; User32 window create/focus/parent/modal-menu/hook message sequences; COM STA/MTA re-entrancy & marshaling; DirectShow/MF state transitions).
+   - Run the exact same seeded `.exe` on live Win11 `10.0.26100` CI and on Titania, logging `(step, return, GLE, inline-vs-async callback, thread-id, object-state)` after every step, and diff the transcripts.
+3. **Callback-Timing & Re-entrancy Contract Probes:**
+   - Dedicated Win11 probes recording which thread runs each callback, whether it fires synchronously before the API returns or asynchronously, recursion depth limits, and behavior when the handle/object is closed inside the callback (WinHTTP, WinINet, Winsock APC/IOCP, Threadpool, User32 `SendMessage`/hooks, `ReadDirectoryChangesW`, MediaFoundation async).
+4. **Cross-Process & Cross-Bitness (x64 ↔ x86) Differential Probes:**
+   - Parent/child probes on Win11 vs Titania exercising handle inheritance, `DuplicateHandle`, named pipes, shared sections, cross-process `HWND` messages, debugger events, and `CreateService`/`StartService` lifecycles.
+5. **Differential API-Trace Replay from Real Failing Apps:**
+   - Capture the first diverging syscall/Win32 call sequence when a real game or launcher fails, extract a minimal standalone reproducer, and run it on Win11 CI + Titania so every real-world bug becomes a permanent dual-arch regression test.
