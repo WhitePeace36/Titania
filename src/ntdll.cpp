@@ -4285,7 +4285,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     if (cls == 18) { extern bool tt_privilege_enabled(DWORD luid); if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; }
     if (cls == 24) { ULONG v = 0; memcpy(&v, buf, 4); if (v == 0 || v > 5) return ST_INVALID_PARAMETER; }
     if (cls == 25) { LONG v = 0; memcpy(&v, buf, 4); if (v <= 0 || v > 31) return ST_INVALID_PARAMETER; }
-    if (!TT_64 && cls == 4) { ULONG_PTR m = 0; memcpy(&m, buf, sizeof m); if (!m || (tt_ncpus() < 32 && (m & ~(((ULONG_PTR)1 << tt_ncpus()) - 1)))) return ST_INVALID_PARAMETER; }
+    if (!TT_64 && cls == 4) { ULONG_PTR m = 0; memcpy(&m, buf, sizeof m); if (!m || ((uint32_t)m != ~0u && tt_ncpus() < 32 && (m & ~(((ULONG_PTR)1 << tt_ncpus()) - 1)))) return ST_INVALID_PARAMETER; }
     tt::Ref href;
     tt_thread *t = NULL;
     if (h == (HANDLE)(LONG_PTR)-2) {

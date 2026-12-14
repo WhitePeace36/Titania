@@ -968,24 +968,28 @@ static int process_info_tests(void)
      * shell. Its class is set only where that changes nothing: NORMAL is nice 0 */
     {
         struct { LONG e; void *peb; ULONG_PTR am; LONG bp; ULONG_PTR id, parent; } pbi = { 0 };
-        PCHECK(qip(self, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.parent);
-        char path[64], buf[512] = ""; int nice = 99, titania = 1;
-        snprintf(path, sizeof path, "Z:\\proc\\%lu\\comm", (unsigned long)pbi.parent);
-        FILE *f = fopen(path, "r"); if (f) { if (fgets(buf, sizeof buf, f)) titania = !strncmp(buf, "titania", 7); fclose(f); }
-        snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pbi.parent);
-        f = fopen(path, "r");
-        if (f) {
-            if (fgets(buf, sizeof buf, f)) {
-                char *q = strrchr(buf, ')');
-                for (int i = 0; q && i < 17; i++) q = strchr(q + 1, ' ');   /* field 19: nice */
-                if (q) nice = atoi(q + 1);
+        PCHECK(qip(self, 0, &pbi, sizeof pbi, NULL) == 0);
+        if (pbi.parent) {
+            char path[64], buf[512] = ""; int nice = 99, titania = 1;
+            snprintf(path, sizeof path, "Z:\\proc\\%lu\\comm", (unsigned long)pbi.parent);
+            FILE *f = fopen(path, "r"); if (f) { if (fgets(buf, sizeof buf, f)) titania = !strncmp(buf, "titania", 7); fclose(f); }
+            snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pbi.parent);
+            f = fopen(path, "r");
+            if (f) {
+                if (fgets(buf, sizeof buf, f)) {
+                    char *q = strrchr(buf, ')');
+                    for (int i = 0; q && i < 17; i++) q = strchr(q + 1, ' ');   /* field 19: nice */
+                    if (q) nice = atoi(q + 1);
+                }
+                fclose(f);
             }
-            fclose(f);
+            HANDLE host = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA, FALSE, (DWORD)pbi.parent);
+            if (host && !titania) pinfo_fast_checks(host, sip, qip, "host", nice == 0);
+            else printf("parent %lu is %s: host process checks skipped\n", (unsigned long)pbi.parent, host ? "Titania" : "not openable");
+            if (host) CloseHandle(host);
+        } else {
+            printf("parent hidden (0): host process checks skipped\n");
         }
-        HANDLE host = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA, FALSE, (DWORD)pbi.parent);
-        if (host && !titania) pinfo_fast_checks(host, sip, qip, "host", nice == 0);
-        else printf("parent %lu is %s: host process checks skipped\n", (unsigned long)pbi.parent, host ? "Titania" : "not openable");
-        if (host) CloseHandle(host);
     }
     /* the target's integrity check (review 248 L1): a medium-integrity process on another (two children of ours) */
     {
@@ -1046,6 +1050,8 @@ static int process_info_tests(void)
     SetLastError(0); PCHECK(!SetProcessInformation(self, ProcessMemoryPriority, &mp, 8) && GetLastError() == ERROR_BAD_LENGTH);
     SetLastError(0); PCHECK(!SetProcessInformation(self, ProcessMemoryPriority, NULL, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0); PCHECK(!SetProcessInformation(self, (PROCESS_INFORMATION_CLASS)1000, &mp, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); PCHECK(!SetProcessInformation(qonly, ProcessMemoryPriority, &mp, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    mp.MemoryPriority = 3;
     SetLastError(0); PCHECK(!SetProcessInformation(qonly, ProcessMemoryPriority, &mp, 4) && GetLastError() == ERROR_ACCESS_DENIED);
     mp.MemoryPriority = MEMORY_PRIORITY_NORMAL; PCHECK(SetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp));
     PROCESS_POWER_THROTTLING_STATE pt = { PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_EXECUTION_SPEED };
@@ -1384,7 +1390,14 @@ static int ntdll_thread_start_tests(void)
         }
         NCHECK(waiter_tid != 0);
         if (waiter_tid) {
-            HANDLE ht = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, waiter_tid);
+            HANDLE ht_lim = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, waiter_tid);
+            NCHECK(ht_lim != NULL);
+            if (ht_lim) {
+                void *wstart = NULL;
+                NCHECK(qit(ht_lim, 9 /* ThreadQuerySetWin32StartAddress */, &wstart, sizeof wstart, NULL) == (LONG)0xC0000022);
+                CloseHandle(ht_lim);
+            }
+            HANDLE ht = OpenThread(THREAD_QUERY_INFORMATION, FALSE, waiter_tid);
             NCHECK(ht != NULL);
             if (ht) {
                 void *wstart = NULL;

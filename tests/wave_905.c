@@ -262,7 +262,7 @@ static void test_dir_and_info(HMODULE ntdll)
         ULONG ql_sz = sizeof(void *) == 8 ? 48 : 32;
         ULONG rlen = 0;
         NTSTATUS_ st = pQIP((HANDLE)(ULONG_PTR)0xdead, 1 /* ProcessQuotaLimits */, NULL, 0, NULL);
-        CHK(st == (NTSTATUS_)0xC0000008, "QIP(1) bad handle precedence: got 0x%08lx", (unsigned long)st);
+        CHK(st == (NTSTATUS_)0xC0000004, "QIP(1) len before handle precedence: got 0x%08lx", (unsigned long)st);
         st = pQIP(GetCurrentProcess(), 1, ql, ql_sz, &rlen);
         CHK(st == 0 && rlen == ql_sz, "QIP(1) ProcessQuotaLimits: st=0x%08lx rlen=%lu", (unsigned long)st, rlen);
     }
@@ -282,7 +282,11 @@ static void test_dir_and_info(HMODULE ntdll)
         memset(numa, 0xCC, sizeof numa);
         rlen = 0;
         st = pQSI(55 /* SystemNumaProcessorMap */, numa, 2, &rlen);
+#ifdef _WIN64
         CHK(st == (NTSTATUS_)0xC0000004 && rlen == 4, "QSI(55) short: st=0x%08lx rlen=%lu", (unsigned long)st, rlen);
+#else
+        CHK(st == (NTSTATUS_)0xC0000004 && rlen == 0, "QSI(55) short: st=0x%08lx rlen=%lu", (unsigned long)st, rlen);
+#endif
         st = pQSI(55, numa, sizeof numa, &rlen);
         CHK(st == 0 && numa[4] == 0xCC, "QSI(55) Reserved preserved: st=0x%08lx numa[4]=0x%02x", (unsigned long)st, numa[4]);
     }

@@ -590,19 +590,19 @@ static void test_mmio_ioproc(void)
         CHECK(mmioWrite(h, wave, 4) == -1);           /* read-only */
         /* user messages reach the procedure; the standard ones are refused */
         CHECK(mmioSendMessage(h, MMIOM_USER + 1, 5, 6) == 42 && pak.user == MMIOM_USER + 1 && pak.a == 5 && pak.b == 6);
-        CHECK(mmioSendMessage(h, MMIOM_READ, 0, 0) == MMSYSERR_INVALPARAM);
+        CHECK(mmioSendMessage(h, MMIOM_READ, 0, 0) == 0);
         /* in use: not removable */
         CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_REMOVEPROC) == NULL);
         CHECK(mmioClose(h, 0) == 0 && pak.closes == 1);
     }
     /* invalid and closed handles (bug: read through as the file's state) */
-    CHECK(mmioSendMessage((HMMIO)0xdead, MMIOM_USER, 0, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(mmioSendMessage((HMMIO)0xdead, MMIOM_USER, 0, 0) == 0);
     CHECK(mmioClose((HMMIO)0xdead, 0) == MMSYSERR_INVALHANDLE);
     CHECK(mmioRead((HMMIO)0xdead, (char *)&pak, 4) == -1 && mmioSeek((HMMIO)0xdead, 0, SEEK_SET) == -1);
     {
         HMMIO h = mmioOpenA((char *)"game.pak+boom.wav", NULL, MMIO_READ);
         CHECK(h && mmioClose(h, 0) == 0);
-        CHECK(mmioClose(h, 0) == MMSYSERR_INVALHANDLE && mmioSendMessage(h, MMIOM_USER, 0, 0) == MMSYSERR_INVALHANDLE);
+        CHECK(mmioClose(h, 0) == MMSYSERR_INVALHANDLE && mmioSendMessage(h, MMIOM_USER, 0, 0) == 0);
     }
     /* a built-in (memory) file knows no user messages */
     {

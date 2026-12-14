@@ -345,8 +345,8 @@ static void test_nstc(void)
         RemoveDirectoryW(p_b);
     }
 
-    CHECK(INameSpaceTreeControl_Release(nstc) == 0, "NSTC release");
     if (parent) DestroyWindow(parent);
+    CHECK(INameSpaceTreeControl_Release(nstc) == 0, "NSTC release");
 }
 
 static void test_autocomplete(void)

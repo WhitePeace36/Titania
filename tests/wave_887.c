@@ -162,7 +162,11 @@ static void test_num_parse_and_varops(void)
     V_VT(&a) = VT_I4; V_I4(&a) = 10;
     V_VT(&b) = VT_I4; V_I4(&b) = 0;
     V_VT(&r) = 15;
+#ifdef _WIN64
     CHECK(VarDiv(&a, &b, &r) == DISP_E_DIVBYZERO && V_VT(&r) == VT_EMPTY, "VarDiv /0 sets VT_EMPTY");
+#else
+    CHECK(VarDiv(&a, &b, &r) == DISP_E_OVERFLOW && V_VT(&r) == VT_EMPTY, "VarDiv /0 sets VT_EMPTY");
+#endif
     V_VT(&r) = 15;
     CHECK(VarMod(&a, &b, &r) == DISP_E_DIVBYZERO && V_VT(&r) == VT_EMPTY, "VarMod /0 sets VT_EMPTY");
     V_I4(&b) = 3; V_VT(&r) = 15;

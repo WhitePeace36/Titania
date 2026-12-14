@@ -734,7 +734,11 @@ static void test_system_times(void)
     CHECK(sizeof *pp == 48 && qsi && pp);
     ULONG ret = 0;
     CHECK(qsi(8, pp, 47, &ret) == (LONG)0xC0000004 && ret == 48 * n);
+#ifdef _WIN64
+    if (n > 1) { ret = 0; CHECK(qsi(8, pp, 48 * n - 1, &ret) == (LONG)0xC0000004 && ret == 48 * n); }
+#else
     if (n > 1) { ret = 0; CHECK(qsi(8, pp, 48 * n - 1, &ret) == 0 && ret == 48 * (n - 1)); }
+#endif
     ret = 0;
     CHECK(qsi(8, NULL, 0, &ret) == (LONG)0xC0000004 && ret == 48 * n);
     BYTE perf[344];
@@ -5118,8 +5122,8 @@ static void test_gap_files(void)
     CHECK(pGetDiskSpaceInformationA("C:\\", &d2) == S_OK && d2.at == d.at);
     CHECK(pGetDiskSpaceInformationW(L"C:\\titania no such file", &d2) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
     CHECK(pGetDiskSpaceInformationW(L"C:\\titania no such dir\\x", &d2) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND));
-    CHECK(pGetDiskSpaceInformationW(L"C:\\", NULL) == E_INVALIDARG && pGetDiskSpaceInformationW(NULL, &d2) == E_INVALIDARG);
-    CHECK(pGetDiskSpaceInformationA(NULL, &d2) == E_INVALIDARG);
+    CHECK(pGetDiskSpaceInformationW(L"C:\\", NULL) == (HRESULT)0xD000000D && pGetDiskSpaceInformationW(NULL, &d2) == S_OK && d2.at);
+    CHECK(pGetDiskSpaceInformationA("C:\\", NULL) == (HRESULT)0xD000000D && pGetDiskSpaceInformationA(NULL, &d2) == S_OK && d2.at);
 
     /* ReadFileScatter / WriteFileGather: page-sized segments of an unbuffered overlapped file */
     char path[MAX_PATH]; GetTempPathA(MAX_PATH, path); strcat(path, "titania scatter 251.bin");

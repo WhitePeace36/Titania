@@ -745,7 +745,11 @@ static void test_oleaut32(void)
     /* Arithmetic error codes */
     a.vt = VT_I4; a.lVal = 10;
     b.vt = VT_I4; b.lVal = 0;
+#ifdef _WIN64
     CHECK(VarDiv(&a, &b, &r) == DISP_E_DIVBYZERO, "VarDiv(10/0)");
+#else
+    CHECK(VarDiv(&a, &b, &r) == DISP_E_OVERFLOW, "VarDiv(10/0)");
+#endif
     CHECK(VarIdiv(&a, &b, &r) == DISP_E_DIVBYZERO, "VarIdiv(10/0)");
     CHECK(VarMod(&a, &b, &r) == DISP_E_DIVBYZERO, "VarMod(10%%0)");
 

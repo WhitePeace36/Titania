@@ -1837,6 +1837,7 @@ static void *win_main_thread(void *p)
     /* created by a debugger (DEBUG_PROCESS): CREATE_PROCESS, LOAD_DLL for the static imports and the initial breakpoint,
      * before any DllMain or TLS callback runs (ntdll's LdrpDoDebuggerBreak) */
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) { extern void tt_dbg_process_start(tt_module *m); tt_dbg_process_start(m); }
+    { extern void tt_vm_release_eos_page(void); tt_vm_release_eos_page(); }   /* release EOS syscall page after startup host mmaps, before guest entry */
     if (ctx_set) tt_call_at_sp([](void *) { tt_process_attach_all(); }, NULL, (init_sp - 1024) & ~(uintptr_t)15);
     else tt_process_attach_all();
     if (steam_launcher) {

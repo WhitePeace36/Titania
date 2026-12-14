@@ -234,20 +234,20 @@ static void test_h6_h7_h8_h9_m2_m5_usrmarshal(void)
 {
     DWORD *w = (DWORD *)g_wire;
 
-    /* H6: HBITMAP userBITMAP inner 4-byte cbSize + validation + UserFree nulling */
+    /* H6: HBITMAP userBITMAP wire layout (32 + nbits, no duplicate cbSize) + validation + UserFree nulling */
     BYTE bits[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
     HBITMAP bmp = CreateBitmap(4, 4, 1, 1, bits);
     CHECK(bmp != NULL);
     LONG nbits = GetBitmapBits(bmp, 0, NULL);
     CHECK(nbits == 8);
-    CHECK(HBITMAP_UserSize(&g_flags_local, 0, &bmp) == 36u + (ULONG)nbits);
+    CHECK(HBITMAP_UserSize(&g_flags_local, 0, &bmp) == 32u + (ULONG)nbits);
     BYTE *end = HBITMAP_UserMarshal(&g_flags_local, g_wire, &bmp);
-    CHECK(end == g_wire + 36 + nbits);
-    CHECK(w[0] == WDT_REMOTE_CALL && w[2] == (DWORD)nbits && w[8] == (DWORD)nbits);
+    CHECK(end == g_wire + 32 + nbits);
+    CHECK(w[0] == WDT_REMOTE_CALL && w[2] == (DWORD)nbits);
     HBITMAP bmpb = NULL;
     CHECK(HBITMAP_UserUnmarshal(&g_flags_local, g_wire, &bmpb) == end && bmpb != NULL && bmpb != bmp);
-    /* Corrupt cbSize != max_count -> RPC_X_BAD_STUB_DATA */
-    w[8] = (DWORD)nbits + 1;
+    /* Truncated cbSize (< required bitmap bytes) -> RPC_X_BAD_STUB_DATA */
+    w[2] = (DWORD)nbits - 1;
     EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HBITMAP_UserUnmarshal(&g_flags_local, g_wire, &bmpb));
     HBITMAP_UserFree(&g_flags_local, &bmpb);
     CHECK(bmpb == NULL);

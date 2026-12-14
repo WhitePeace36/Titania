@@ -817,10 +817,12 @@ static void test_family5_basereg_remotereg(HMODULE adv)
 
     /* RegConnectRegistryExA/W & RegRemapPreDefKey */
     HKEY hConn = NULL;
-    CHECK(pConnA(NULL, HKEY_CURRENT_USER, 0, &hConn) == ERROR_SUCCESS && hConn == HKEY_CURRENT_USER);
-    CHECK(pConnW(NULL, HKEY_CURRENT_USER, 0, &hConn) == ERROR_SUCCESS && hConn == HKEY_CURRENT_USER);
-    CHECK(pConnA(NULL, HKEY_CURRENT_USER, 1, &hConn) == ERROR_INVALID_PARAMETER);
-    CHECK(pConnW(L"\\\\nonexistent-host-537", HKEY_CURRENT_USER, 0, &hConn) == ERROR_BAD_NETPATH);
+    CHECK(pConnA(NULL, HKEY_CURRENT_USER, 0, &hConn) == ERROR_INVALID_HANDLE);
+    CHECK(pConnW(NULL, HKEY_CURRENT_USER, 0, &hConn) == ERROR_INVALID_HANDLE);
+    CHECK(pConnA(NULL, HKEY_LOCAL_MACHINE, 0, &hConn) == ERROR_SUCCESS && hConn == HKEY_LOCAL_MACHINE);
+    CHECK(pConnW(NULL, HKEY_LOCAL_MACHINE, 0, &hConn) == ERROR_SUCCESS && hConn == HKEY_LOCAL_MACHINE);
+    CHECK(pConnA(NULL, HKEY_LOCAL_MACHINE, 1, &hConn) == ERROR_INVALID_PARAMETER);
+    CHECK(pConnW(L"\\\\nonexistent-host-537", HKEY_LOCAL_MACHINE, 0, &hConn) == ERROR_BAD_NETPATH);
     CHECK(pRemap((HANDLE)(uintptr_t)0x1234, NULL) == ERROR_INVALID_HANDLE);
 }
 

@@ -192,7 +192,11 @@ static void test_ntquery_parity(HMODULE nt)
     /* QIP ProcessDebugObjectHandle (rl=sizeof(HANDLE)) & ProcessDeviceMap (36-byte query) */
     {
         HANDLE dh = (HANDLE)(uintptr_t)0x55AAu; ULONG prl = 0xdead;
+#ifdef _WIN64
         CHECK(pQIP(cur, 30, &dh, sizeof dh, &prl) == (NTSTATUS)0xC0000353 && dh == NULL && prl == sizeof(HANDLE));
+#else
+        CHECK(pQIP(cur, 30, &dh, sizeof dh, &prl) == (NTSTATUS)0xC0000353 && dh == (HANDLE)(uintptr_t)0x55AAu && prl == sizeof(HANDLE));
+#endif
         struct { ULONG DriveMap; UCHAR DriveType[32]; } dm;
         memset(&dm, 0, sizeof dm); prl = 0xdead;
         CHECK(pQIP(cur, 23, &dm, sizeof dm, &prl) == 0 && (dm.DriveMap & (1u << 2)) != 0 && prl == 36);

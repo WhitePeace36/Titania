@@ -4860,7 +4860,9 @@ private:
         ComBox *evb = acquire_events();
         auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
         for (auto &k : tv_pending) {
-            HANDLE chti = tv_insert(parent_hti, k.first);
+            DWORD attrs = 0;
+            int has_kids = (k.second->ptr && static_cast<IShellItem_ *>(k.second->ptr)->GetAttributes(0x20000000u /* SFGAO_FOLDER */, &attrs) == S_OK && (attrs & 0x20000000u)) ? 1 : 0;
+            HANDLE chti = tv_insert(parent_hti, k.first, (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */, has_kids);
             if (chti) {
                 pthread_mutex_lock(&mu_);
                 for (auto &n : nodes_) {

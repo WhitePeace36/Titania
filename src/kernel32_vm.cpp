@@ -3623,6 +3623,7 @@ static void drain_high_heap(void)
     for (size_t sz = 24; sz <= 1032 && n < 200000; sz += 16)   /* the thread cache's size classes */
         for (;; n++) { void *q = malloc(sz); __asm__ volatile("" : "+r"(q)); if (!q) break; if ((uintptr_t)q < VM_HOST_HI) { free(q); break; } }
 }
+static uintptr_t eos_pending_lo, eos_pending_sz;
 void tt_address_space_init(const char *exe, char **argv)
 {
     (void)argv;
@@ -3752,8 +3753,11 @@ void tt_address_space_init(const char *exe, char **argv)
         const uintptr_t eos_lo = (uintptr_t)0x700100000000ull, eos_hi = eos_lo + 0x10000;
         if (exe && tt_anticheat_main_launcher() == 2) {
             int i = vm_free_at(eos_lo);
-            if (i < vm_nfree && vm_free[i].lo <= eos_lo && eos_hi <= vm_free[i].hi && vm_cut(i, eos_lo, eos_hi)) munmap((void *)eos_lo, eos_hi - eos_lo);
-            else tt_log("vm: the range of the EOS bootstrapper's system-call page (%#lx) is not free\n", (unsigned long)eos_lo);
+            /* Keep [eos_lo, eos_hi) PROT_NONE during startup so host mmap(NULL)s stay in [6 TB, 8 TB); unmapped in tt_vm_release_eos_page() before guest entry. */
+            if (i < vm_nfree && vm_free[i].lo <= eos_lo && eos_hi <= vm_free[i].hi && vm_cut(i, eos_lo, eos_hi)) {
+                eos_pending_lo = eos_lo;
+                eos_pending_sz = eos_hi - eos_lo;
+            } else tt_log("vm: the range of the EOS bootstrapper's system-call page (%#lx) is not free\n", (unsigned long)eos_lo);
         }
     }
     drain_high_heap();
@@ -3775,7 +3779,16 @@ void tt_address_space_init(const char *exe, char **argv)
     }
     close(fd);
 }
+void tt_vm_release_eos_page(void)
+{
+    uintptr_t lo = eos_pending_lo, sz = eos_pending_sz;
+    if (lo && sz) {
+        eos_pending_lo = eos_pending_sz = 0;
+        munmap((void *)lo, sz);
+    }
+}
 #else
+void tt_vm_release_eos_page(void) {}
 static uintptr_t user_limit = 0x7FFEFFFFu;
 uintptr_t tt_max_app_address(void) { return user_limit; }
 /* The legacy mmap layout (ulimit -s unlimited, personality ADDR_COMPAT_LAYOUT, vm.legacy_va_layout): the

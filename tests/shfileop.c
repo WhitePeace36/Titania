@@ -751,11 +751,12 @@ static void test_guard(const char *gz)
     CHECK(file_exists(canary));
 }
 
-/* host names that Windows cannot have: * and ? are no pattern, "x." and " " are not x and the folder itself */
+/* Win11 NTFS/Win32 rejects ? and * even under \\?\; odd valid Win32 names ("x.", "...", " ", parens/semicolons/Unicode) still work */
 static BOOL here_w(const WCHAR *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
 static void odd_names(BOOL undo)
 {
-    static const WCHAR *const odd[] = { L"What?.txt", L"a*.txt", L"x.", L"...", L" " };
+    static const WCHAR *const bad_wild[] = { L"What?.txt", L"a*.txt" };
+    static const WCHAR *const odd[] = { L"a(1);\x00e9.txt", L"b [2].txt", L"x.", L"...", L" " };
     static const WCHAR *const plain[] = { L"Whats.txt", L"ab.txt", L"x", L"other.txt" };
     WCHAR in[MAX_PATH + 32], p[MAX_PATH * 2], list[MAX_PATH * 2];
     SHFILEOPSTRUCTW s;
@@ -766,6 +767,12 @@ static void odd_names(BOOL undo)
     GetFullPathNameW(L"odd\\in", MAX_PATH, in + 4, NULL);
     CHECK(in[5] == ':' && wcsstr(in, L"\\Temp\\shfileop ") != NULL);
     if (in[5] != ':' || !wcsstr(in, L"\\Temp\\shfileop ")) return;   /* not our folder: nothing is deleted */
+    for (int i = 0; i < 2; i++) {
+        wsprintfW(p, L"%ls\\%ls", in, bad_wild[i]);
+        SetLastError(0);
+        CHECK(CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL) == INVALID_HANDLE_VALUE &&
+              GetLastError() == ERROR_INVALID_NAME);
+    }
     for (int i = 0; i < 5; i++) { wsprintfW(p, L"%ls\\%ls", in, odd[i]); HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h); CHECK(here_w(p)); }
     for (int i = 0; i < 4; i++) { wsprintfW(p, L"%ls\\%ls", in, plain[i]); CloseHandle(CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)); }
     for (int i = 0; i < 2; i++) {   /* deleted, moved: that file only */
@@ -779,7 +786,7 @@ static void odd_names(BOOL undo)
         for (int k = 0; k < 4; k++) { wsprintfW(p, L"%ls\\%ls", in, plain[k]); CHECK(here_w(p)); }
     }
     CHECK(file_exists("odd\\in\\x")); CHECK(dir_exists("odd\\in"));
-    wsprintfW(p, L"\\\\?\\%ls", in + 4); p[wcslen(p) - 2] = 0; wcscat(p, L"to\\a*.txt");
+    wsprintfW(p, L"\\\\?\\%ls", in + 4); p[wcslen(p) - 2] = 0; wcscat(p, L"to\\b [2].txt");
     CHECK(here_w(p)); CHECK(!exists("odd\\to\\ab.txt"));
     /* a pattern still is one, and takes the odd ones by their own names */
     memset(&s, 0, sizeof s); memset(list, 0, sizeof list);

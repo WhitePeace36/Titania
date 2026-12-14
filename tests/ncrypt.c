@@ -208,7 +208,7 @@ static void test_properties(void)
     CHECKST(NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_ALGORITHM, NULL, 0, 0), 0);
     CHECKST(NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, b, sizeof b, &n, 0), NTE_NOT_FOUND);
     CHECKST(NCryptFinalizeKey(key, 0), NTE_INVALID_PARAMETER);   /* no curve */
-    CHECKST(NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (BYTE *)L"bogus", sizeof L"bogus", 0), NTE_NOT_SUPPORTED);
+    CHECKST(NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (BYTE *)L"bogus", sizeof L"bogus", 0), NTE_INVALID_PARAMETER);
     CHECKST(NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (BYTE *)L"brainpoolP256r1", sizeof L"brainpoolP256r1", 0), 0);
     CHECK_DWORD(key, NCRYPT_LENGTH_PROPERTY, 256);
     CHECKST(NCryptFinalizeKey(key, 0), 0);

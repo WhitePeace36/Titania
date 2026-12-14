@@ -565,13 +565,18 @@ static void test_hostopen(void)
     c = xdg_lines(NULL, 0);
     CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
     DeleteFileA(path);
-    /* nothing registered: the desktop's handler all the same */
+    /* nothing registered: unknown extensions are refused (SE_ERR_NOASSOC); known document types
+     * open in the desktop's handler, but not for a verb other than opening */
     snprintf(path, sizeof path, "%stt_hostopen.tt-unregistered", dir);
+    f = fopen(path, "wb"); if (f) fclose(f);
+    CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    CHECK((INT_PTR)ShellExecuteA(NULL, "print", path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
+    DeleteFileA(path);
+    snprintf(path, sizeof path, "%stt_hostopen.md", dir);
     f = fopen(path, "wb"); if (f) fclose(f);
     c = xdg_lines(NULL, 0);
     CHECK((INT_PTR)ShellExecuteA(NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL) > 32);
-    CHECK(xdg_wait(c, last, sizeof last) && ends_with(last, "/tt_hostopen.tt-unregistered"));
-    /* ... but not for a verb other than opening */
+    CHECK(xdg_wait(c, last, sizeof last) && ends_with(last, "/tt_hostopen.md"));
     CHECK((INT_PTR)ShellExecuteA(NULL, "print", path, NULL, NULL, SW_SHOWNORMAL) == SE_ERR_NOASSOC);
     DeleteFileA(path);
     /* review F2: one URL is one target, quotes and blanks percent-encoded */

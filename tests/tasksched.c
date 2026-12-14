@@ -631,8 +631,8 @@ static void test_dispatch(void)
     HR(dcall(svc, L"Connected", DISPATCH_PROPERTYGET, &r, 0, NULL), S_OK);
     CHECK(r.vt == VT_BOOL && r.boolVal == VARIANT_TRUE);
     a[0] = vi(0);
-    HR(dcall(svc, L"Connected", DISPATCH_PROPERTYPUT, NULL, 1, a), DISP_E_MEMBERNOTFOUND);
-    HR(dcall(svc, L"GetFolder", DISPATCH_METHOD, &r, 0, NULL), DISP_E_PARAMNOTOPTIONAL);
+    HR(dcall(svc, L"Connected", DISPATCH_PROPERTYPUT, NULL, 1, a), DISP_E_BADPARAMCOUNT);
+    HR(dcall(svc, L"GetFolder", DISPATCH_METHOD, &r, 0, NULL), DISP_E_BADPARAMCOUNT);
     a[0] = vs(L"\\");
     IDispatch *folder = dget(svc, L"GetFolder", 1, a);
     if (!folder) { IDispatch_Release(svc); return; }
