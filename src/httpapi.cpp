@@ -3107,8 +3107,10 @@ static WINAPI ULONG tt_HttpSetServerSessionProperty(uint64_t session_id, ULONG p
         if (len < sizeof(ULONG)) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&uval, info, sizeof uval);
         if (uval > 2) return ERR_INVALID_PARAMETER;
-    } else if (prop != PropAuthentication && prop != PropLogging &&
-               prop != PropExtendedAuthentication && prop != PropChannelBind) {
+    } else if (prop == PropAuthentication || prop == PropLogging ||
+               prop == PropExtendedAuthentication || prop == PropChannelBind) {
+        if (len < sizeof(ULONG)) return ERR_INSUFFICIENT_BUFFER;
+    } else {
         return ERR_INVALID_PARAMETER;
     }
 
@@ -3379,6 +3381,7 @@ static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, vo
     case PropLogging:
     case PropExtendedAuthentication:
     case PropChannelBind:
+        if (len < sizeof(ULONG)) return ERR_INSUFFICIENT_BUFFER;
         break;
     default:
         return ERR_INVALID_PARAMETER;

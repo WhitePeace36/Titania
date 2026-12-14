@@ -4163,6 +4163,7 @@ HRESULT WINAPI WsSetWriterPosition(WS_XML_WRITER *writer, const WS_XML_NODE_POSI
 
 HRESULT WINAPI WsMoveWriter(WS_XML_WRITER *writer, WS_MOVE_TO moveTo, BOOL *found, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (found && !probe_write_t(found)) return E_INVALIDARG;
     if (!writer->outputToBuffer || !writer->attachedBuffer) return WS_E_INVALID_OPERATION;
 
@@ -4372,6 +4373,7 @@ HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *p
     if (!valid_writer(writer) || !probe_xml_string(localName) || !probe_xml_string(ns))
         return E_INVALIDARG;
     if (prefix && !probe_xml_string(prefix)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute || writer->inCData) return WS_E_INVALID_OPERATION;
     if (localName->length == 0) return E_INVALIDARG;
     if (writer->curDepth >= writer->maxDepth) return WS_E_QUOTA_EXCEEDED;
@@ -4405,6 +4407,7 @@ HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *p
 
 HRESULT WINAPI WsWriteEndStartElement(WS_XML_WRITER *writer, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute) return WS_E_INVALID_OPERATION;
     HRESULT hr = writer_close_start_tag(writer);
     if (FAILED(hr)) return hr;
@@ -4448,6 +4451,7 @@ HRESULT WINAPI WsWriteStartAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
     if (!valid_writer(writer) || !probe_xml_string(localName) || !probe_xml_string(ns))
         return E_INVALIDARG;
     if (prefix && !probe_xml_string(prefix)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || !writer->startTagOpen || writer->inAttribute || !writer->curElem)
         return WS_E_INVALID_OPERATION;
     if (writer->curElem->attrs.size() >= writer->maxAttributes) return WS_E_QUOTA_EXCEEDED;
@@ -4467,6 +4471,7 @@ HRESULT WINAPI WsWriteStartAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
 
 HRESULT WINAPI WsWriteEndAttribute(WS_XML_WRITER *writer, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->inAttribute || !writer->curAttr || !writer->curElem) return WS_E_INVALID_OPERATION;
     xmlnode_add_attr(writer->curElem, writer->curAttr);
     writer->curAttr = nullptr;
@@ -4480,6 +4485,7 @@ HRESULT WINAPI WsWriteXmlnsAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
                                      const WS_XML_STRING *ns, BOOL singleQuote, WS_ERROR *error) {
     if (!valid_writer(writer) || !probe_xml_string(ns)) return E_INVALIDARG;
     if (prefix && !probe_xml_string(prefix)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || !writer->startTagOpen || writer->inAttribute || !writer->curElem)
         return WS_E_INVALID_OPERATION;
 
@@ -4509,6 +4515,7 @@ HRESULT WINAPI WsWriteXmlnsAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
 
 HRESULT WINAPI WsWriteStartCData(WS_XML_WRITER *writer, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute || writer->inCData || !writer->curElem)
         return WS_E_INVALID_OPERATION;
     HRESULT closeHr = writer_close_start_tag(writer);
@@ -4525,6 +4532,7 @@ HRESULT WINAPI WsWriteStartCData(WS_XML_WRITER *writer, WS_ERROR *error) {
 
 HRESULT WINAPI WsWriteEndCData(WS_XML_WRITER *writer, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->inCData || !writer->curElem) return WS_E_INVALID_OPERATION;
     XmlNode *cd = xmlnode_create(WS_XML_NODE_TYPE_END_CDATA);
     if (!cd) return E_OUTOFMEMORY;
@@ -4538,6 +4546,7 @@ HRESULT WINAPI WsWriteEndCData(WS_XML_WRITER *writer, WS_ERROR *error) {
 
 HRESULT WINAPI WsWriteText(WS_XML_WRITER *writer, const WS_XML_TEXT *text, WS_ERROR *error) {
     if (!valid_writer(writer) || !probe_ws_xml_text(text)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
     if (writer->inAttribute && writer->curAttr) {
@@ -4581,6 +4590,7 @@ HRESULT WINAPI WsWriteText(WS_XML_WRITER *writer, const WS_XML_TEXT *text, WS_ER
 
 HRESULT WINAPI WsWriteCharsUtf8(WS_XML_WRITER *writer, const BYTE *bytes, ULONG byteCount, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (byteCount > 0 && !probe_read(bytes, byteCount)) return E_INVALIDARG;
     WS_XML_UTF8_TEXT t{};
@@ -4592,6 +4602,7 @@ HRESULT WINAPI WsWriteCharsUtf8(WS_XML_WRITER *writer, const BYTE *bytes, ULONG 
 
 HRESULT WINAPI WsWriteChars(WS_XML_WRITER *writer, const WCHAR *chars, ULONG charCount, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (charCount > 0) {
         size_t b = 0;
@@ -4604,6 +4615,7 @@ HRESULT WINAPI WsWriteChars(WS_XML_WRITER *writer, const WCHAR *chars, ULONG cha
 
 HRESULT WINAPI WsWriteBytes(WS_XML_WRITER *writer, const void *bytes, ULONG byteCount, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (byteCount > 0 && !probe_read(bytes, byteCount)) return E_INVALIDARG;
     WS_XML_BASE64_TEXT t{};
@@ -4616,6 +4628,7 @@ HRESULT WINAPI WsWriteBytes(WS_XML_WRITER *writer, const void *bytes, ULONG byte
 HRESULT WINAPI WsWriteValue(WS_XML_WRITER *writer, WS_VALUE_TYPE valueType, const void *value,
                             ULONG valueSize, WS_ERROR *error) {
     if (!valid_writer(writer) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     ULONG expected = value_type_size(valueType);
     if (expected == 0 || valueSize != expected) return E_INVALIDARG;
 
@@ -4709,6 +4722,7 @@ HRESULT WINAPI WsWriteQualifiedName(WS_XML_WRITER *writer, const WS_XML_STRING *
                                     const WS_XML_STRING *localName, const WS_XML_STRING *ns,
                                     WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (writer->curDepth == 0 && !writer->inAttribute) return WS_E_INVALID_FORMAT;
     if (!probe_xml_string(localName) || !probe_xml_string(ns))
@@ -4733,6 +4747,7 @@ HRESULT WINAPI WsWriteArray(WS_XML_WRITER *writer, const WS_XML_STRING *localNam
                             const WS_XML_STRING *ns, WS_VALUE_TYPE valueType, const void *array,
                             ULONG arraySize, ULONG itemOffset, ULONG itemCount, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (!probe_xml_string(localName) || !probe_xml_string(ns))
         return E_INVALIDARG;
@@ -4758,6 +4773,7 @@ HRESULT WINAPI WsWriteArray(WS_XML_WRITER *writer, const WS_XML_STRING *localNam
 
 HRESULT WINAPI WsWriteNode(WS_XML_WRITER *writer, const WS_XML_NODE *node, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (!probe_read_t(node)) return E_INVALIDARG;
 
@@ -4830,6 +4846,7 @@ HRESULT WINAPI WsWriteNode(WS_XML_WRITER *writer, const WS_XML_NODE *node, WS_ER
 
 HRESULT WINAPI WsCopyNode(WS_XML_WRITER *writer, WS_XML_READER *reader, WS_ERROR *error) {
     if (!valid_writer(writer) || !valid_reader(reader)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || !reader->hasInput) return WS_E_INVALID_OPERATION;
 
     const WS_XML_NODE *node = nullptr;
@@ -4871,6 +4888,7 @@ HRESULT WINAPI WsCopyNode(WS_XML_WRITER *writer, WS_XML_READER *reader, WS_ERROR
 HRESULT WINAPI WsPullBytes(WS_XML_WRITER *writer, WS_PULL_BYTES_CALLBACK callback,
                            void *callbackState, WS_ERROR *error) {
     if (!valid_writer(writer) || !callback) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
     std::vector<uint8_t> accum;
@@ -4910,6 +4928,7 @@ static HRESULT WINAPI push_bytes_write_cb(void *state, const WS_BYTES *buffers, 
 HRESULT WINAPI WsPushBytes(WS_XML_WRITER *writer, WS_PUSH_BYTES_CALLBACK callback,
                            void *callbackState, WS_ERROR *error) {
     if (!valid_writer(writer) || !callback) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
     PushBytesCtx ctx;
@@ -5032,6 +5051,7 @@ HRESULT WINAPI WsReadXmlBufferFromBytes(WS_XML_READER *reader, const WS_XML_READ
 
 HRESULT WINAPI WsWriteXmlBuffer(WS_XML_WRITER *writer, WS_XML_BUFFER *xmlBuffer, WS_ERROR *error) {
     if (!valid_writer(writer) || !valid_xmlbuf(xmlBuffer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
     WS_XML_READER *r = nullptr;

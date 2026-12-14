@@ -1279,7 +1279,6 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
         fragEnd = end;
     }
 
-    bool zterm = (flags & WS_URL_FLAGS_ZERO_TERMINATE) != 0;
     WS_HTTP_URL *res = (WS_HTTP_URL *)heap_alloc_zero(heap, sizeof(WS_HTTP_URL));
     if (!res) return WS_E_QUOTA_EXCEEDED;
     res->url.scheme = scheme;
@@ -1288,14 +1287,14 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
     /* Copy host */
     std::u16string decHost = url_percent_decode_u16(hostStart, hostLen);
     res->host.length = (ULONG)decHost.size();
-    res->host.chars = heap_dup_wstr(heap, (const WCHAR *)decHost.data(), res->host.length, zterm);
+    res->host.chars = heap_dup_wstr(heap, (const WCHAR *)decHost.data(), res->host.length, false);
     if (!res->host.chars) return WS_E_QUOTA_EXCEEDED;
 
     /* Copy portAsString */
     if (portStart && portEnd > portStart) {
         ULONG plen = (ULONG)(portEnd - portStart);
         res->portAsString.length = plen;
-        res->portAsString.chars = heap_dup_wstr(heap, portStart, plen, zterm);
+        res->portAsString.chars = heap_dup_wstr(heap, portStart, plen, false);
         if (!res->portAsString.chars) return WS_E_QUOTA_EXCEEDED;
     }
 
@@ -1305,8 +1304,8 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
         if (!(flags & WS_URL_FLAGS_NO_PATH_COLLAPSE))
             pathStr = collapse_path_u16(pathStr);
         res->path.length = (ULONG)pathStr.size();
-        if (!pathStr.empty() || zterm) {
-            res->path.chars = heap_dup_wstr(heap, (const WCHAR *)pathStr.data(), res->path.length, zterm);
+        if (!pathStr.empty()) {
+            res->path.chars = heap_dup_wstr(heap, (const WCHAR *)pathStr.data(), res->path.length, false);
             if (!res->path.chars) return WS_E_QUOTA_EXCEEDED;
         }
     }
@@ -1316,8 +1315,8 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
         std::u16string decQuery = url_percent_decode_u16(queryStart, (size_t)(queryEnd - queryStart));
         ULONG qlen = (ULONG)decQuery.size();
         res->query.length = qlen;
-        if (qlen > 0 || zterm) {
-            res->query.chars = heap_dup_wstr(heap, (const WCHAR *)decQuery.data(), qlen, zterm);
+        if (qlen > 0) {
+            res->query.chars = heap_dup_wstr(heap, (const WCHAR *)decQuery.data(), qlen, false);
             if (!res->query.chars) return WS_E_QUOTA_EXCEEDED;
         }
     }
@@ -1327,8 +1326,8 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
         std::u16string decFrag = url_percent_decode_u16(fragStart, (size_t)(fragEnd - fragStart));
         ULONG flen = (ULONG)decFrag.size();
         res->fragment.length = flen;
-        if (flen > 0 || zterm) {
-            res->fragment.chars = heap_dup_wstr(heap, (const WCHAR *)decFrag.data(), flen, zterm);
+        if (flen > 0) {
+            res->fragment.chars = heap_dup_wstr(heap, (const WCHAR *)decFrag.data(), flen, false);
             if (!res->fragment.chars) return WS_E_QUOTA_EXCEEDED;
         }
     }

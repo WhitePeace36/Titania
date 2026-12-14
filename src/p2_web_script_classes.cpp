@@ -465,21 +465,20 @@ static bool ascii_ieq_cstr(const std::u16string &a, const char *b)
     return b[i] == 0 && i == a.size();
 }
 
+static HRESULT unwrap_byref_readonly(const VARIANT *src, VARIANT *out);
+
 static HRESULT variant_to_u16(const VARIANT *v, std::u16string *out)
 {
-    if (!v || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
-    VARIANT src = *v;
-    if ((src.vt & VT_BYREF) && (src.vt & VT_TYPEMASK) == VT_VARIANT) {
-        if (!src.pvarVal || !tt_mem_readable(src.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        src = *src.pvarVal;
-    }
+    VARIANT src;
+    HRESULT hr = unwrap_byref_readonly(v, &src);
+    if (hr < 0) return hr;
     if (src.vt == VT_EMPTY || src.vt == VT_NULL) { out->clear(); return S_OK; }
     if (src.vt == VT_BSTR) {
         return safe_read_wstr(src.bstrVal, out, true) ? S_OK : E_INVALIDARG;
     }
     VARIANT tmp;
     tt_VariantInit(&tmp);
-    HRESULT hr = tt_VariantChangeType(&tmp, &src, 0, VT_BSTR);
+    hr = tt_VariantChangeType(&tmp, &src, 0, VT_BSTR);
     if (hr < 0) return hr;
     bool ok = safe_read_wstr(tmp.bstrVal, out, true);
     tt_VariantClear(&tmp);
@@ -488,15 +487,16 @@ static HRESULT variant_to_u16(const VARIANT *v, std::u16string *out)
 
 static HRESULT variant_to_i4(const VARIANT *v, LONG *out)
 {
-    if (!v || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
-    VARIANT src = *v;
-    if ((src.vt & VT_BYREF) && (src.vt & VT_TYPEMASK) == VT_VARIANT) {
-        if (!src.pvarVal || !tt_mem_readable(src.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        src = *src.pvarVal;
+    VARIANT src;
+    HRESULT hr = unwrap_byref_readonly(v, &src);
+    if (hr < 0) return hr;
+    if (src.vt == VT_BSTR) {
+        std::u16string w;
+        if (!safe_read_wstr(src.bstrVal, &w, true)) return E_INVALIDARG;
     }
     VARIANT tmp;
     tt_VariantInit(&tmp);
-    HRESULT hr = tt_VariantChangeType(&tmp, &src, 0, VT_I4);
+    hr = tt_VariantChangeType(&tmp, &src, 0, VT_I4);
     if (hr < 0) return hr;
     *out = tmp.lVal;
     tt_VariantClear(&tmp);
@@ -3030,12 +3030,29 @@ public:
             *out = alloc_bstr(s);
             return *out ? S_OK : E_OUTOFMEMORY;
         };
-        auto arg_bool = [&](UINT idx, VARIANT_BOOL *out) -> HRESULT {
-            LONG v = 0;
-            HRESULT hr = variant_to_i4(&p->rgvarg[idx], &v);
+        auto arg_bool = [&](UINT idx, VARIANT_BOOL *out, bool optional = false) -> HRESULT {
+            VARIANT src;
+            HRESULT hr = unwrap_byref_readonly(&p->rgvarg[idx], &src);
             if (hr < 0) return hr;
-            *out = v ? VARIANT_TRUE : VARIANT_FALSE;
+            if (optional && src.vt == VT_ERROR && src.scode == (HRESULT)0x80020004) return S_OK;
+            if (src.vt == VT_BSTR) {
+                std::u16string w;
+                if (!safe_read_wstr(src.bstrVal, &w, true)) return E_INVALIDARG;
+            }
+            VARIANT tmp;
+            tt_VariantInit(&tmp);
+            hr = tt_VariantChangeType(&tmp, &src, 0, VT_BOOL);
+            if (hr < 0) return hr;
+            *out = tmp.boolVal ? VARIANT_TRUE : VARIANT_FALSE;
+            tt_VariantClear(&tmp);
             return S_OK;
+        };
+        auto arg_i4 = [&](UINT idx, LONG *out, bool optional = false) -> HRESULT {
+            VARIANT src;
+            HRESULT hr = unwrap_byref_readonly(&p->rgvarg[idx], &src);
+            if (hr < 0) return hr;
+            if (optional && src.vt == VT_ERROR && src.scode == (HRESULT)0x80020004) return S_OK;
+            return variant_to_i4(&p->rgvarg[idx], out);
         };
         auto ret_bstr_fn = [&](HRESULT (WINAPI FileSystemObjectObj::*fn)(BSTR, BSTR *)) -> HRESULT {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
@@ -3095,6 +3112,7 @@ public:
         case 0x2717: return ret_bstr_fn(&FileSystemObjectObj::GetBaseName);
         case 0x2718: return ret_bstr_fn(&FileSystemObjectObj::GetExtensionName);
         case 0x271a: /* Drives */ {
+            if (p->cArgs != 0) return DISP_E_BADPARAMCOUNT_;
             IDriveCollection_ *d = nullptr;
             HRESULT hr = get_Drives(&d);
             if (hr >= 0) {
@@ -3162,20 +3180,21 @@ public:
             if (p->cArgs < 1 || p->cArgs > 2) return DISP_E_BADPARAMCOUNT_;
             BSTR a0 = nullptr; VARIANT_BOOL force = VARIANT_FALSE;
             HRESULT hr = arg_bstr(p->cArgs - 1, &a0);
-            if (hr >= 0 && p->cArgs == 2) hr = arg_bool(0, &force);
+            if (hr >= 0 && p->cArgs == 2) hr = arg_bool(0, &force, true);
             if (hr < 0) { tt_SysFreeString(a0); return hr; }
             hr = (id == 0x4b0) ? DeleteFile(a0, force) : DeleteFolder(a0, force);
             tt_SysFreeString(a0);
             return hr;
         }
-        case 0x4b2: /* CopyFile */ {
+        case 0x4b2: /* CopyFile */
+        case 0x4b3: /* CopyFolder */ {
             if (p->cArgs < 2 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
             BSTR s = nullptr, d = nullptr; VARIANT_BOOL ov = VARIANT_TRUE;
             HRESULT hr = arg_bstr(p->cArgs - 1, &s);
             if (hr >= 0) hr = arg_bstr(p->cArgs - 2, &d);
-            if (hr >= 0 && p->cArgs == 3) hr = arg_bool(0, &ov);
+            if (hr >= 0 && p->cArgs == 3) hr = arg_bool(0, &ov, true);
             if (hr < 0) { tt_SysFreeString(s); tt_SysFreeString(d); return hr; }
-            hr = CopyFile(s, d, ov);
+            hr = (id == 0x4b2) ? CopyFile(s, d, ov) : CopyFolder(s, d, ov);
             tt_SysFreeString(s); tt_SysFreeString(d);
             return hr;
         }
@@ -3207,8 +3226,8 @@ public:
             if (p->cArgs < 1 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
             BSTR fn = nullptr; VARIANT_BOOL ov = VARIANT_TRUE, uni = VARIANT_FALSE;
             HRESULT hr = arg_bstr(p->cArgs - 1, &fn);
-            if (hr >= 0 && p->cArgs >= 2) hr = arg_bool(p->cArgs - 2, &ov);
-            if (hr >= 0 && p->cArgs >= 3) hr = arg_bool(0, &uni);
+            if (hr >= 0 && p->cArgs >= 2) hr = arg_bool(p->cArgs - 2, &ov, true);
+            if (hr >= 0 && p->cArgs >= 3) hr = arg_bool(0, &uni, true);
             if (hr < 0) { tt_SysFreeString(fn); return hr; }
             ITextStream_ *ts = nullptr;
             hr = CreateTextFile(fn, ov, uni, &ts);
@@ -3223,13 +3242,27 @@ public:
             if (p->cArgs < 1 || p->cArgs > 4) return DISP_E_BADPARAMCOUNT_;
             BSTR fn = nullptr; LONG mode = 1, fmt = 0; VARIANT_BOOL cr = VARIANT_FALSE;
             HRESULT hr = arg_bstr(p->cArgs - 1, &fn);
-            if (hr >= 0 && p->cArgs >= 2) hr = variant_to_i4(&p->rgvarg[p->cArgs - 2], &mode);
-            if (hr >= 0 && p->cArgs >= 3) hr = arg_bool(p->cArgs - 3, &cr);
-            if (hr >= 0 && p->cArgs >= 4) hr = variant_to_i4(&p->rgvarg[0], &fmt);
+            if (hr >= 0 && p->cArgs >= 2) hr = arg_i4(p->cArgs - 2, &mode, true);
+            if (hr >= 0 && p->cArgs >= 3) hr = arg_bool(p->cArgs - 3, &cr, true);
+            if (hr >= 0 && p->cArgs >= 4) hr = arg_i4(0, &fmt, true);
             if (hr < 0) { tt_SysFreeString(fn); return hr; }
             ITextStream_ *ts = nullptr;
             hr = OpenTextFile(fn, mode, cr, fmt, &ts);
             tt_SysFreeString(fn);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = ts; }
+                else if (ts) ts->Release();
+            }
+            return hr;
+        }
+        case 0x4e20: /* GetStandardStream */ {
+            if (p->cArgs < 1 || p->cArgs > 2) return DISP_E_BADPARAMCOUNT_;
+            LONG st = 0; VARIANT_BOOL uni = VARIANT_FALSE;
+            HRESULT hr = arg_i4(p->cArgs - 1, &st);
+            if (hr >= 0 && p->cArgs == 2) hr = arg_bool(0, &uni, true);
+            if (hr < 0) return hr;
+            ITextStream_ *ts = nullptr;
+            hr = GetStandardStream(st, uni, &ts);
             if (hr >= 0) {
                 if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = ts; }
                 else if (ts) ts->Release();
