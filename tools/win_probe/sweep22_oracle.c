@@ -673,7 +673,7 @@ static void probe_dom_doc(const char *pfx, const GUID *clsid, const GUID *iid, i
         snprintf(k, sizeof(k), "%s.item99_oob", pfx);
         snprintf(ex, sizeof(ex), "node=%s", n99 ? "NONNULL" : "NULL");
         emit_hr(k, hr, ex);
-        if (n99) com_release(n99);
+        if (hr == S_OK && n99 && n99 != (void *)(uintptr_t)1) com_release(n99);
         com_release(pList);
     }
 
@@ -702,7 +702,7 @@ static void probe_dom_doc(const char *pfx, const GUID *clsid, const GUID *iid, i
     snprintf(k, sizeof(k), "%s.selSingle.miss", pfx);
     snprintf(ex, sizeof(ex), "node=%s", pOne ? "NONNULL" : "NULL");
     emit_hr(k, hr, ex);
-    if (pOne) com_release(pOne);
+    if (hr == S_OK && pOne && pOne != (void *)(uintptr_t)1) com_release(pOne);
 
     SW_BSTR qCnt = bstr_new(L"count(//item)");
     pOne = NULL;
@@ -926,7 +926,7 @@ static void probe_sec2_urlmon(void)
     typedef HRESULT (WINAPI *fn_FindMime)(void *, LPCWSTR, void *, DWORD, LPCWSTR, DWORD, LPWSTR *, DWORD);
     typedef HRESULT (WINAPI *fn_CreateUrlMkEx)(void *, LPCWSTR, void **, DWORD);
     typedef HRESULT (WINAPI *fn_CreateAsyncBC)(DWORD, void *, void *, void **);
-    typedef HRESULT (WINAPI *fn_CreateAsyncBCEx)(void *, DWORD, void *, void *, void **, void *, DWORD);
+    typedef HRESULT (WINAPI *fn_CreateAsyncBCEx)(void *, DWORD, void *, void *, void **, DWORD);
     typedef HRESULT (WINAPI *fn_IsValidURL)(void *, LPCWSTR, DWORD);
     typedef HRESULT (WINAPI *fn_CompareUrl)(LPCWSTR, LPCWSTR, DWORD);
     typedef HRESULT (WINAPI *fn_ProtoFlags)(LPCWSTR, DWORD *, DWORD);
@@ -1286,10 +1286,10 @@ static void probe_sec2_urlmon(void)
     }
     if (pAsBCx) {
         void *pbc = NULL;
-        HRESULT hr = pAsBCx(NULL, 0, NULL, NULL, &pbc, NULL, 0);
+        HRESULT hr = pAsBCx(NULL, 0, NULL, NULL, &pbc, 0);
         emit_hr("urlmon.asyncBCEx.ok", hr, pbc ? "NONNULL" : "NULL");
         if (pbc) com_release(pbc);
-        TRY_HR("urlmon.asyncBCEx.null_out", pAsBCx(NULL, 0, NULL, NULL, NULL, NULL, 0));
+        TRY_HR("urlmon.asyncBCEx.null_out", pAsBCx(NULL, 0, NULL, NULL, NULL, 0));
     }
     if (pValidU) {
         emit_hr("urlmon.isValid.http", pValidU(NULL, L"http://example.com/", 0), "-");
@@ -1550,10 +1550,11 @@ static void probe_sec4_webservices(void)
     char ex[192], sb[128];
 
     /* 4a. Error object */
-    void *err = NULL;
+    void *err = NULL, *errBad = NULL;
     HRESULT hr = pCrErr(NULL, 0, &err);
     emit_hr("ws.err.create", hr, err ? "NONNULL" : "NULL");
-    emit_hr("ws.err.create_badcnt", pCrErr(NULL, 1, &err), "-");
+    emit_hr("ws.err.create_badcnt", pCrErr(NULL, 1, &errBad), "-");
+    if (errBad && pFrErr) pFrErr(errBad);
     TRY_HR("ws.err.create_null_out", pCrErr(NULL, 0, NULL));
     if (err && pGetEP && pRstErr) {
         ULONG cnt = 99;
@@ -1563,9 +1564,9 @@ static void probe_sec4_webservices(void)
 
         emit_hr("ws.err.getProp_badId", pGetEP(err, 99u, &cnt, (ULONG)sizeof(cnt)), "-");
         emit_hr("ws.err.getProp_small", pGetEP(err, 0u, &cnt, 1u), "-");
-        emit_hr("ws.err.getProp_null_e", pGetEP(NULL, 0u, &cnt, (ULONG)sizeof(cnt)), "-");
+        TRY_HR("ws.err.getProp_null_e", pGetEP(NULL, 0u, &cnt, (ULONG)sizeof(cnt)));
         emit_hr("ws.err.reset_ok", pRstErr(err), "-");
-        emit_hr("ws.err.reset_null", pRstErr(NULL), "-");
+        TRY_HR("ws.err.reset_null", pRstErr(NULL));
     }
 
     /* 4b. Heap object */
@@ -1586,19 +1587,19 @@ static void probe_sec4_webservices(void)
         emit_hr("ws.heap.alloc0", hr, mem ? "NONNULL" : "NULL");
         mem = NULL;
         emit_hr("ws.heap.alloc_over", pAlloc(heap, 1024 * 1024, &mem, err), "-");
-        emit_hr("ws.heap.alloc_null_h", pAlloc(NULL, 16, &mem, err), "-");
+        TRY_HR("ws.heap.alloc_null_h", pAlloc(NULL, 16, &mem, err));
         TRY_HR("ws.heap.alloc_null_out", pAlloc(heap, 16, NULL, err));
         emit_hr("ws.heap.reset_ok", pRstHp(heap, err), "-");
-        emit_hr("ws.heap.reset_null", pRstHp(NULL, err), "-");
+        TRY_HR("ws.heap.reset_null", pRstHp(NULL, err));
     }
 
     /* 4c. XML Buffer + Writer + Reader roundtrip */
     if (heap && pCrBuf && pCrWr && pSetOut && pWrSt && pWrCh && pWrEnd && pFlush &&
         pCrRd && pSetIn && pRdSt && pRdCh && pRdEnd) {
-        void *xbuf = NULL, *wr = NULL, *rd = NULL;
+        void *xbuf = NULL, *xbufBad = NULL, *wr = NULL, *rd = NULL;
         hr = pCrBuf(heap, NULL, 0, &xbuf, err);
         emit_hr("ws.xml.createBuf", hr, xbuf ? "NONNULL" : "NULL");
-        emit_hr("ws.xml.createBuf_null_h", pCrBuf(NULL, NULL, 0, &xbuf, err), "-");
+        TRY_HR("ws.xml.createBuf_null_h", pCrBuf(NULL, NULL, 0, &xbufBad, err));
         TRY_HR("ws.xml.createBuf_null_out", pCrBuf(heap, NULL, 0, NULL, err));
 
         hr = pCrWr(NULL, 0, &wr, err);
@@ -1608,7 +1609,6 @@ static void probe_sec4_webservices(void)
 
         if (xbuf && wr && rd) {
             emit_hr("ws.xml.setOutput", pSetOut(wr, xbuf, NULL, 0, err), "-");
-            emit_hr("ws.xml.setOutput_null_b", pSetOut(wr, NULL, NULL, 0, err), "-");
 
             static const BYTE sRoot[] = "root";
             static const BYTE sItem[] = "item";
@@ -1625,7 +1625,6 @@ static void probe_sec4_webservices(void)
             emit_hr("ws.xml.flushWriter", pFlush(wr, 0, NULL, err), "-");
 
             emit_hr("ws.xml.setInput", pSetIn(rd, xbuf, NULL, 0, err), "-");
-            emit_hr("ws.xml.setInput_null_b", pSetIn(rd, NULL, NULL, 0, err), "-");
             emit_hr("ws.xml.readStart_root", pRdSt(rd, err), "-");
             emit_hr("ws.xml.readStart_item", pRdSt(rd, err), "-");
 
@@ -1637,12 +1636,13 @@ static void probe_sec4_webservices(void)
             emit_hr("ws.xml.readEnd_item", pRdEnd(rd, err), "-");
             emit_hr("ws.xml.readEnd_root", pRdEnd(rd, err), "-");
             emit_hr("ws.xml.readStart_eof", pRdSt(rd, err), "-");
+
+            TRY_HR("ws.xml.setOutput_null_b", pSetOut(wr, NULL, NULL, 0, err));
+            TRY_HR("ws.xml.setInput_null_b", pSetIn(rd, NULL, NULL, 0, err));
         }
-        emit_hr("ws.xml.writeChars_null_w", pWrCh(NULL, L"a", 1, err), "-");
+        TRY_HR("ws.xml.writeChars_null_w", pWrCh(NULL, L"a", 1, err));
         if (wr && pFrWr) pFrWr(wr);
         if (rd && pFrRd) pFrRd(rd);
-        if (pFrWr) { pFrWr(NULL); emit("ws.xml.freeWriter_null", "OK", "-", "-"); }
-        if (pFrRd) { pFrRd(NULL); emit("ws.xml.freeReader_null", "OK", "-", "-"); }
     }
 
     /* 4d. WsEncodeUrl / WsDecodeUrl */
@@ -1707,7 +1707,7 @@ static void probe_sec4_webservices(void)
         emit_hr("ws.url.decode_bad", pDecUrl(&badU, 0, heap, &decOut, err), "-");
         SW_WS_STRING empU = { 0, (WCHAR *)(uintptr_t)L"" };
         emit_hr("ws.url.decode_empty", pDecUrl(&empU, 0, heap, &decOut, err), "-");
-        emit_hr("ws.url.decode_null_h", pDecUrl(&decIn, 0, NULL, &decOut, err), "-");
+        TRY_HR("ws.url.decode_null_h", pDecUrl(&decIn, 0, NULL, &decOut, err));
         TRY_HR("ws.url.decode_null_out", pDecUrl(&decIn, 0, heap, NULL, err));
         TRY_HR("ws.url.encode_null_url", pEncUrl(NULL, 0, heap, &enc, err));
     }
@@ -1743,8 +1743,6 @@ static void probe_sec4_webservices(void)
 
     if (heap && pFrHp) pFrHp(heap);
     if (err && pFrErr) pFrErr(err);
-    if (pFrHp)  { pFrHp(NULL);  emit("ws.heap.free_null", "OK", "-", "-"); }
-    if (pFrErr) { pFrErr(NULL); emit("ws.err.free_null", "OK", "-", "-"); }
 }
 
 /* =========================================================================

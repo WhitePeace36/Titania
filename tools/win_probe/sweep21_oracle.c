@@ -1510,9 +1510,9 @@ static void probe_sec3_msdmo(void)
 
         emit_hr("dmo.enum.bad_flags", pEnum(&SW_DMOCATEGORY_AUDIO_DECODER, 0xFFFFu, 0, NULL, 0, NULL, &pe), "-");
         if (pe) { com_release(pe); pe = NULL; }
-        emit_hr("dmo.enum.bad_in_null", pEnum(&SW_DMOCATEGORY_AUDIO_DECODER, 0, 1, NULL, 0, NULL, &pe), "-");
+        TRY_HR("dmo.enum.bad_in_null", pEnum(&SW_DMOCATEGORY_AUDIO_DECODER, 0, 1, NULL, 0, NULL, &pe));
         if (pe) { com_release(pe); pe = NULL; }
-        emit_hr("dmo.enum.bad_out_null", pEnum(&SW_DMOCATEGORY_AUDIO_DECODER, 0, 0, NULL, 1, NULL, &pe), "-");
+        TRY_HR("dmo.enum.bad_out_null", pEnum(&SW_DMOCATEGORY_AUDIO_DECODER, 0, 0, NULL, 1, NULL, &pe));
         if (pe) { com_release(pe); pe = NULL; }
         TRY_HR("dmo.enum.null_cat", pEnum(NULL, 0, 0, NULL, 0, NULL, &pe));
         TRY_HR("dmo.enum.null_out", pEnum(&SW_DMOCATEGORY_AUDIO_DECODER, 0, 0, NULL, 0, NULL, NULL));
@@ -1714,7 +1714,7 @@ static void probe_sec4_directshow(void)
             emit_hr("dshow.mc.getState_running", hr, ex);
             emit_hr("dshow.mc.stop_after_run", COM_FN(fn_MC0, pMC, 9)(pMC), "-");
             emit_hr("dshow.mc.stopWhenReady", COM_FN(fn_MC0, pMC, 15)(pMC), "-");
-            emit_hr("dshow.mc.getState_null", COM_FN(fn_MCGetState, pMC, 10)(pMC, 0, NULL), "-");
+            TRY_HR("dshow.mc.getState_null", COM_FN(fn_MCGetState, pMC, 10)(pMC, 0, NULL));
             com_release(pMC);
         }
 
@@ -1736,8 +1736,8 @@ static void probe_sec4_directshow(void)
             emit_hr("dshow.me.waitCompletion_t0", hr, ex);
             emit_hr("dshow.me.cancelDef", COM_FN(fn_MEHand, pME, 10)(pME, 1), "-");
             emit_hr("dshow.me.restoreDef", COM_FN(fn_MEHand, pME, 11)(pME, 1), "-");
-            emit_hr("dshow.me.getEvent_null", COM_FN(fn_MEGetEv, pME, 8)(pME, NULL, &p1, &p2, 0), "-");
-            emit_hr("dshow.me.wait_null", COM_FN(fn_MEWait, pME, 9)(pME, 0, NULL), "-");
+            TRY_HR("dshow.me.getEvent_null", COM_FN(fn_MEGetEv, pME, 8)(pME, NULL, &p1, &p2, 0));
+            TRY_HR("dshow.me.wait_null", COM_FN(fn_MEWait, pME, 9)(pME, 0, NULL));
             com_release(pME);
         }
 
@@ -2206,9 +2206,9 @@ static void probe_sec5_input_avrt(void)
 
     /* 5b. hid.dll */
     typedef void     (WINAPI *fn_HidGuid)(GUID *);
-    typedef BOOL     (WINAPI *fn_HidAttr)(HANDLE, SW_HIDD_ATTRIBUTES *);
-    typedef BOOL     (WINAPI *fn_HidGetPPD)(HANDLE, void **);
-    typedef BOOL     (WINAPI *fn_HidFreePPD)(void *);
+    typedef BOOLEAN  (WINAPI *fn_HidAttr)(HANDLE, SW_HIDD_ATTRIBUTES *);
+    typedef BOOLEAN  (WINAPI *fn_HidGetPPD)(HANDLE, void **);
+    typedef BOOLEAN  (WINAPI *fn_HidFreePPD)(void *);
     typedef LONG     (WINAPI *fn_HidGetCaps)(void *, SW_HIDP_CAPS *);
     typedef ULONG    (WINAPI *fn_HidMaxU)(int, USHORT, void *);
     typedef ULONG    (WINAPI *fn_HidMaxD)(int, void *);
