@@ -99,7 +99,7 @@ template <bool Flanger> struct ModCore final : FxCore {
         return in(q.fWetDryMix, 0, 100) && in(q.fDepth, 0, 100) && in(q.fFeedback, -99, 99) && in(q.fFrequency, 0, 10) &&
                q.lWaveform >= 0 && q.lWaveform <= 1 && in(q.fDelay, 0, Flanger ? 4 : 20) && q.lPhase >= 0 && q.lPhase <= 4;
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; d.init(r * (Flanger ? 10 : 45) / 1000 + 4, c); }
+    void configure(unsigned r, unsigned c) override { rate = r; ch = c; d.init((unsigned)((uint64_t)r * (Flanger ? 10 : 45) / 1000 + 4), c); }
     void update() {}
     void process(float *buf, UINT32 frames) override
     {
@@ -129,19 +129,19 @@ struct EchoCore final : FxCore {
         return in(q.fWetDryMix, 0, 100) && in(q.fFeedback, 0, 100) && in(q.fLeftDelay, 1, 2000) && in(q.fRightDelay, 1, 2000) &&
                q.lPanDelay >= 0 && q.lPanDelay <= 1;
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; d.init(r * 2 + 4, c); }
+    void configure(unsigned r, unsigned c) override { rate = r; ch = c; d.init((unsigned)((uint64_t)r * 2 + 4), c); }
     void update() {}
     void process(float *buf, UINT32 frames) override
     {
         float mix = p.fWetDryMix / 100, fb = p.fFeedback / 100;
         float dl = p.fLeftDelay * rate / 1000, dr = p.fRightDelay * rate / 1000;
         for (UINT32 i = 0; i < frames; i++) {
-            float wet[MAX_CH];
+            float wet[MAX_CH] = {};
             for (unsigned c = 0; c < ch; c++) wet[c] = d.tap(c & 1 ? dr : dl, c);
             for (unsigned c = 0; c < ch; c++) {
                 float x = buf[i * ch + c];
                 /* pan delay: the echoes alternate between the channels */
-                float back = p.lPanDelay && ch >= 2 ? wet[c ^ 1] : wet[c];
+                float back = p.lPanDelay && (c ^ 1) < ch ? wet[c ^ 1] : wet[c];
                 d.put(x + fb * back, c);
                 buf[i * ch + c] = x * (1 - mix) + wet[c] * mix;
             }
@@ -190,7 +190,7 @@ struct CompressorCore final : FxCore {
         return in(q.fGain, -60, 60) && in(q.fAttack, 0.01f, 500) && in(q.fRelease, 50, 3000) && in(q.fThreshold, -60, 0) &&
                in(q.fRatio, 1, 100) && in(q.fPredelay, 0, 4);
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; pre.init(r * 5 / 1000 + 4, c); update(); }
+    void configure(unsigned r, unsigned c) override { rate = r; ch = c; pre.init((unsigned)((uint64_t)r * 5 / 1000 + 4), c); update(); }
     void update()
     {
         att = expf(-1000.0f / (p.fAttack * rate));
@@ -245,9 +245,9 @@ struct ReverbTank {
     {
         static const unsigned cbase[NC] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 }, abase[NA] = { 556, 441, 341, 225 };
         ch = c;
-        float sc = rate / 44100.0f * (0.6f + 0.4f * density);
-        for (unsigned i = 0; i < NC; i++) { clen[i] = (unsigned)(cbase[i] * sc) + 1; comb[i].init(clen[i] + 32, c); }
-        for (unsigned i = 0; i < NA; i++) { alen[i] = (unsigned)(abase[i] * rate / 44100.0f) + 1; ap[i].init(alen[i] + 32, c); }
+        double sc = (double)rate / 44100.0 * (0.6 + 0.4 * density);
+        for (unsigned i = 0; i < NC; i++) { uint64_t cl = (uint64_t)(cbase[i] * sc) + 1; clen[i] = (unsigned)cl; comb[i].init((unsigned)(cl + 32), c); }
+        for (unsigned i = 0; i < NA; i++) { uint64_t al = (uint64_t)abase[i] * rate / 44100 + 1; alen[i] = (unsigned)al; ap[i].init((unsigned)(al + 32), c); }
     }
     void set(unsigned rate, float rt_s, float hf_ratio, float diffusion)
     {
@@ -348,7 +348,7 @@ struct I3DL2Core final : FxCore {
                in(q.flReflectionsDelay, 0, 0.3f) && q.lReverb >= -10000 && q.lReverb <= 2000 && in(q.flReverbDelay, 0, 0.1f) &&
                in(q.flDiffusion, 0, 100) && in(q.flDensity, 0, 100) && in(q.flHFReference, 20, 20000);
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; t.init(r, c, p.flDensity / 100); pre.init(r * 41 / 100 + 8, c); update(); }
+    void configure(unsigned r, unsigned c) override { rate = r; ch = c; t.init(r, c, p.flDensity / 100); pre.init((unsigned)((uint64_t)r * 41 / 100 + 8), c); update(); }
     void update()
     {
         t.set(rate, p.flDecayTime, p.flDecayHFRatio, p.flDiffusion / 100);
@@ -501,10 +501,42 @@ struct DmoState {
     bool attached = false;   /* on a buffer: the types are the buffer's format and stay */
     unsigned mix_rate = 0;   /* device mixing rate while attached to a buffer */
     pthread_mutex_t pm = PTHREAD_MUTEX_INITIALIZER;           /* parameter changes: SetParam's read-modify-write is atomic against SetAllParameters */
+    struct HeldPin { uint64_t gen; IMediaBuffer *buf; unsigned pins; bool drop; };
     IMediaBuffer *held = nullptr;   /* ProcessInput's buffer until ProcessOutput used it up */
     DWORD held_pos = 0;
+    uint64_t held_gen = 0, next_held_gen = 0;
+    std::vector<HeldPin> held_pins;
     std::vector<float> scratch;
-    ~DmoState() { if (held) held->Release(); }
+    ~DmoState()
+    {
+        if (held) held->Release();
+        for (const HeldPin &p : held_pins) if (p.drop && p.buf) p.buf->Release();
+    }
+    void pin_held_locked()   /* m held, held != nullptr */
+    {
+        for (HeldPin &p : held_pins) if (p.gen == held_gen) { p.pins++; return; }
+        held_pins.push_back({ held_gen, held, 1, false });
+    }
+    IMediaBuffer *drop_held_locked()   /* m held: clears held, returns buffer to Release unlocked (or nullptr if pinned) */
+    {
+        IMediaBuffer *b = held;
+        uint64_t g = held_gen;
+        held = nullptr; held_pos = 0; held_gen = 0;
+        if (!b) return nullptr;
+        for (HeldPin &p : held_pins) if (p.gen == g) { p.drop = true; return nullptr; }
+        return b;
+    }
+    IMediaBuffer *unpin_held_locked(uint64_t g)   /* m held: decrements pin, returns buffer to Release unlocked if dropped */
+    {
+        for (size_t i = 0; i < held_pins.size(); i++) {
+            if (held_pins[i].gen != g) continue;
+            if (--held_pins[i].pins) return nullptr;
+            IMediaBuffer *b = held_pins[i].drop ? held_pins[i].buf : nullptr;
+            held_pins.erase(held_pins.begin() + (ptrdiff_t)i);
+            return b;
+        }
+        return nullptr;
+    }
     /* whether wf is a format the effects take (Waves reverb: no 8-bit) */
     bool acceptable(const DMO_MEDIA_TYPE *mt) const
     {
@@ -516,9 +548,11 @@ struct DmoState {
         else if (f->wFormatTag == 3 /* IEEE float */) { if (f->wBitsPerSample != 32) return false; }
         else return false;
         if (f->nChannels != 1 && f->nChannels != 2) return false;
-        if (!f->nSamplesPerSec) return false;
+        if (!f->nSamplesPerSec || f->nSamplesPerSec > DSBFREQUENCY_MAX) return false;
         /* bug: an nBlockAlign of 0 was taken and ProcessOutput divided by it */
-        if (f->nBlockAlign != f->nChannels * f->wBitsPerSample / 8 || f->nAvgBytesPerSec != f->nSamplesPerSec * f->nBlockAlign) return false;
+        if (f->nBlockAlign != f->nChannels * f->wBitsPerSample / 8 ||
+            (uint64_t)f->nAvgBytesPerSec != (uint64_t)f->nSamplesPerSec * f->nBlockAlign)
+            return false;
         if (clsid == GUID_DSFX_WAVES_REVERB && f->wBitsPerSample == 8) return false;   /* documented: no 8-bit PCM */
         return true;
     }
@@ -575,7 +609,7 @@ void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate)
         WAVEFORMATEX f = {};
         memcpy(&f, wfx, n < sizeof f ? n : sizeof f);
         f.cbSize = 0;
-        old_held = d->held; d->held = nullptr;
+        old_held = d->drop_held_locked();
         d->in = d->out = f;
         d->mix_rate = mix_rate;
         d->in_set = d->out_set = d->attached = true;
@@ -631,33 +665,43 @@ public:
     HRESULT WINAPI GetOutputType(DWORD i, DWORD type, DMO_MEDIA_TYPE *mt) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
-        tt::ScopedLock l(st->m);
-        if (!st->in_set) return DMO_E_TYPE_NOT_SET;
-        if (type) return DMO_E_NO_MORE_ITEMS;
-        return mt ? DmoState::fill(mt, st->in) : S_OK;
+        WAVEFORMATEX f;
+        {
+            tt::ScopedLock l(st->m);
+            if (!st->in_set) return DMO_E_TYPE_NOT_SET;
+            if (type) return DMO_E_NO_MORE_ITEMS;
+            if (!mt) return S_OK;
+            f = st->in;
+        }
+        return DmoState::fill(mt, f);
     }
     HRESULT WINAPI SetInputType(DWORD i, const DMO_MEDIA_TYPE *mt, DWORD flags) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (flags & ~(DMO_SET_TYPEF_TEST_ONLY | DMO_SET_TYPEF_CLEAR)) return E_INVALIDARG;
         if (flags & DMO_SET_TYPEF_CLEAR) {
-            tt::ScopedLock l(st->m);
-            if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED;   /* a buffer's effect keeps the buffer's format */
-            st->in_set = st->out_set = false;   /* the output type depends on the input type */
-            st->in = st->out = {};
+            IMediaBuffer *old_held = nullptr;
+            {
+                tt::ScopedLock l(st->m);
+                if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED;   /* a buffer's effect keeps the buffer's format */
+                old_held = st->drop_held_locked();
+                st->in_set = st->out_set = false;   /* the output type depends on the input type */
+                st->in = st->out = {};
+            }
+            if (old_held) old_held->Release();
             return S_OK;
         }
         if (!mt) return E_POINTER;
         if (!st->acceptable(mt)) return DMO_E_TYPE_NOT_ACCEPTED;
+        WAVEFORMATEX f;
+        memcpy(&f, mt->pbFormat, sizeof f);
+        f.cbSize = 0;
         IMediaBuffer *old_held = nullptr;
         {
             tt::ScopedLock l(st->m);
-            WAVEFORMATEX f;
-            memcpy(&f, mt->pbFormat, sizeof f);
-            f.cbSize = 0;
             if (st->attached) return memcmp(&f, &st->in, sizeof f) ? DMO_E_TYPE_NOT_ACCEPTED : S_OK;   /* only the buffer's format */
             if (flags & DMO_SET_TYPEF_TEST_ONLY) return S_OK;
-            old_held = st->held; st->held = nullptr;
+            old_held = st->drop_held_locked();
             if (st->out_set && memcmp(&st->out, &f, sizeof f)) { st->out_set = false; st->out = {}; }   /* no longer the same format */
             st->in = f; st->in_set = true;
             pthread_mutex_t *dl = st->core->dev_lock();
@@ -672,12 +716,17 @@ public:
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (flags & ~(DMO_SET_TYPEF_TEST_ONLY | DMO_SET_TYPEF_CLEAR)) return E_INVALIDARG;
-        tt::ScopedLock l(st->m);
-        if (flags & DMO_SET_TYPEF_CLEAR) { if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED; st->out_set = false; st->out = {}; return S_OK; }
+        if (flags & DMO_SET_TYPEF_CLEAR) {
+            tt::ScopedLock l(st->m);
+            if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED;
+            st->out_set = false; st->out = {};
+            return S_OK;
+        }
         if (!mt) return E_POINTER;
         if (!st->acceptable(mt)) return DMO_E_TYPE_NOT_ACCEPTED;
         WAVEFORMATEX f;
         memcpy(&f, mt->pbFormat, sizeof f);
+        tt::ScopedLock l(st->m);
         /* in place: the output is the input format exactly */
         if (!st->in_set || f.wFormatTag != st->in.wFormatTag || f.nChannels != st->in.nChannels || f.nSamplesPerSec != st->in.nSamplesPerSec ||
             f.wBitsPerSample != st->in.wBitsPerSample || f.nBlockAlign != st->in.nBlockAlign || f.nAvgBytesPerSec != st->in.nAvgBytesPerSec)
@@ -690,32 +739,50 @@ public:
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!mt) return E_POINTER;
-        tt::ScopedLock l(st->m);
-        return st->in_set ? DmoState::fill(mt, st->in) : DMO_E_TYPE_NOT_SET;
+        WAVEFORMATEX f;
+        {
+            tt::ScopedLock l(st->m);
+            if (!st->in_set) return DMO_E_TYPE_NOT_SET;
+            f = st->in;
+        }
+        return DmoState::fill(mt, f);
     }
     HRESULT WINAPI GetOutputCurrentType(DWORD i, DMO_MEDIA_TYPE *mt) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!mt) return E_POINTER;
-        tt::ScopedLock l(st->m);
-        return st->out_set ? DmoState::fill(mt, st->out) : DMO_E_TYPE_NOT_SET;
+        WAVEFORMATEX f;
+        {
+            tt::ScopedLock l(st->m);
+            if (!st->out_set) return DMO_E_TYPE_NOT_SET;
+            f = st->out;
+        }
+        return DmoState::fill(mt, f);
     }
     HRESULT WINAPI GetInputSizeInfo(DWORD i, DWORD *size, DWORD *lookahead, DWORD *align) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!size || !lookahead || !align) return E_POINTER;
-        tt::ScopedLock l(st->m);
-        if (!st->in_set) return DMO_E_TYPE_NOT_SET;
-        *size = st->in.nBlockAlign; *lookahead = 0; *align = 1;
+        DWORD sz;
+        {
+            tt::ScopedLock l(st->m);
+            if (!st->in_set) return DMO_E_TYPE_NOT_SET;
+            sz = st->in.nBlockAlign;
+        }
+        *size = sz; *lookahead = 0; *align = 1;
         return S_OK;
     }
     HRESULT WINAPI GetOutputSizeInfo(DWORD i, DWORD *size, DWORD *align) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!size || !align) return E_POINTER;
-        tt::ScopedLock l(st->m);
-        if (!st->out_set) return DMO_E_TYPE_NOT_SET;
-        *size = st->out.nBlockAlign; *align = 1;
+        DWORD sz;
+        {
+            tt::ScopedLock l(st->m);
+            if (!st->out_set) return DMO_E_TYPE_NOT_SET;
+            sz = st->out.nBlockAlign;
+        }
+        *size = sz; *align = 1;
         return S_OK;
     }
     /* no latency to bound: the effects process in place */
@@ -726,7 +793,7 @@ public:
         IMediaBuffer *old_held = nullptr;
         {
             tt::ScopedLock l(st->m);
-            old_held = st->held; st->held = nullptr;
+            old_held = st->drop_held_locked();
             if (st->in_set) {   /* drops the effect's tail */
                 pthread_mutex_t *dl = st->core->dev_lock();
                 if (dl) pthread_mutex_lock(dl);
@@ -745,8 +812,12 @@ public:
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!flags) return E_POINTER;
-        tt::ScopedLock l(st->m);
-        *flags = st->held ? 0 : DMO_INPUT_STATUSF_ACCEPT_DATA;
+        DWORD f;
+        {
+            tt::ScopedLock l(st->m);
+            f = st->held ? 0 : DMO_INPUT_STATUSF_ACCEPT_DATA;
+        }
+        *flags = f;
         return S_OK;
     }
     HRESULT WINAPI ProcessInput(DWORD i, IMediaBuffer *buf, DWORD flags, REFERENCE_TIME, REFERENCE_TIME) override
@@ -754,18 +825,22 @@ public:
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!buf) return E_POINTER;
         if (flags & ~DMO_INPUT_DATA_BUFFERF_ALL) return E_INVALIDARG;
-        buf->AddRef();
-        HRESULT hr = S_OK;
         {
+            tt::ScopedLock l(st->m);
+            if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
+            if (st->held) return DMO_E_NOTACCEPTING;
+        }
+        buf->AddRef();
+        BYTE *p = nullptr;
+        DWORD len = 0;
+        HRESULT hr = S_OK;
+        if (buf->GetBufferAndLength(&p, &len) != S_OK || (len && !p)) hr = E_FAIL;
+        else if (!len) hr = S_FALSE;   /* nothing to process */
+        else {
             tt::ScopedLock l(st->m);
             if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
             else if (st->held) hr = DMO_E_NOTACCEPTING;
-            else {
-                BYTE *p; DWORD len;
-                if (buf->GetBufferAndLength(&p, &len) != S_OK) hr = E_FAIL;
-                else if (!len) hr = S_FALSE;   /* nothing to process */
-                else { st->held = buf; st->held_pos = 0; }
-            }
+            else { st->held = buf; st->held_pos = 0; st->held_gen = ++st->next_held_gen; }
         }
         if (hr != S_OK) buf->Release();
         return hr;
@@ -779,29 +854,59 @@ public:
         if (count != 1) return E_INVALIDARG;
         if (!bufs) return E_POINTER;
         bufs[0].dwStatus = 0;
-        IMediaBuffer *done_held = nullptr;
+        IMediaBuffer *in_buf = nullptr, *out_buf = bufs[0].pBuffer;
+        uint64_t gen = 0;
         {
             tt::ScopedLock l(st->m);
             if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
             if (!st->held) return S_FALSE;   /* no input: no output */
-            if (!bufs[0].pBuffer) return E_POINTER;
-            BYTE *src, *dst; DWORD slen, dlen, dmax;
-            if (st->held->GetBufferAndLength(&src, &slen) != S_OK || bufs[0].pBuffer->GetBufferAndLength(&dst, &dlen) != S_OK ||
-                bufs[0].pBuffer->GetMaxLength(&dmax) != S_OK || dmax < dlen)
-                return E_FAIL;
-            DWORD block = st->in.nBlockAlign, left = slen > st->held_pos ? slen - st->held_pos : 0;
-            DWORD n = dmax - dlen < left ? dmax - dlen : left;
-            n -= n % block;
-            if (!n && left >= block) { bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE; return S_FALSE; }   /* no room */
-            memcpy(dst + dlen, src + st->held_pos, n);
-            st->run(dst + dlen, n);
-            bufs[0].pBuffer->SetLength(dlen + n);
-            st->held_pos += n;
-            if (slen - st->held_pos < block) { done_held = st->held; st->held = nullptr; }   /* used up (a partial frame is dropped) */
-            else bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+            if (!out_buf) return E_POINTER;
+            in_buf = st->held;
+            gen = st->held_gen;
+            st->pin_held_locked();
         }
-        if (done_held) done_held->Release();
-        return S_OK;
+        BYTE *src = nullptr, *dst = nullptr;
+        DWORD slen = 0, dlen = 0, dmax = 0;
+        HRESULT hr = S_OK;
+        if (in_buf->GetBufferAndLength(&src, &slen) != S_OK || out_buf->GetBufferAndLength(&dst, &dlen) != S_OK ||
+            out_buf->GetMaxLength(&dmax) != S_OK || dmax < dlen || (slen && !src) || (dmax > dlen && !dst))
+            hr = E_FAIL;
+        bool incomplete = false, set_len = false;
+        DWORD new_dlen = dlen;
+        IMediaBuffer *rel_held = nullptr;
+        {
+            tt::ScopedLock l(st->m);
+            if (hr == S_OK) {
+                if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
+                else if (st->held != in_buf || st->held_gen != gen) hr = S_FALSE;
+                else {
+                    DWORD block = st->in.nBlockAlign;
+                    if (!block) hr = E_FAIL;
+                    else {
+                        DWORD left = slen > st->held_pos ? slen - st->held_pos : 0;
+                        DWORD n = dmax - dlen < left ? dmax - dlen : left;
+                        n -= n % block;
+                        if (!n && left >= block) { incomplete = true; hr = S_FALSE; }   /* no room */
+                        else {
+                            if (n) {
+                                memmove(dst + dlen, src + st->held_pos, n);
+                                st->run(dst + dlen, n);
+                            }
+                            st->held_pos += n;
+                            if (st->held_pos >= slen || slen - st->held_pos < block) st->drop_held_locked();   /* used up (a partial frame is dropped) */
+                            else incomplete = true;
+                            new_dlen = dlen + n;
+                            set_len = true;
+                        }
+                    }
+                }
+            }
+            rel_held = st->unpin_held_locked(gen);
+        }
+        if (incomplete) bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+        if (set_len) out_buf->SetLength(new_dlen);
+        if (rel_held) rel_held->Release();
+        return hr;
     }
     HRESULT WINAPI Lock(LONG) override { return S_OK; }
 };
@@ -870,8 +975,10 @@ public:
         if (!v) return E_POINTER;
         if (i >= st->nparams) return E_INVALIDARG;
         uint32_t w[16];
-        tt::ScopedLock l(st->pm);
-        st->get(st->owner, w);
+        {
+            tt::ScopedLock l(st->pm);
+            st->get(st->owner, w);
+        }
         if (st->params[i].type == MPT_FLOAT_) memcpy(v, &w[i], 4);
         else *v = (float)(int32_t)w[i];
         return S_OK;
@@ -1093,10 +1200,11 @@ public:
     HRESULT apply(const P *p)
     {
         if (!p) return E_POINTER;
-        if (!Core::valid(*p)) return E_INVALIDARG;
+        P copy = *p;
+        if (!Core::valid(copy)) return E_INVALIDARG;
         pthread_mutex_t *l = core.dev_lock();
         if (l) pthread_mutex_lock(l);
-        core.p = *p;
+        core.p = copy;
         core.update();
         if (l) pthread_mutex_unlock(l);
         return S_OK;
@@ -1105,10 +1213,12 @@ public:
     HRESULT WINAPI GetAllParameters(P *p) override
     {
         if (!p) return E_POINTER;
+        P copy;
         pthread_mutex_t *l = core.dev_lock();
         if (l) pthread_mutex_lock(l);
-        *p = core.p;
+        copy = core.p;
         if (l) pthread_mutex_unlock(l);
+        *p = copy;
         return S_OK;
     }
 };
@@ -1189,12 +1299,20 @@ public:
     HRESULT apply(const DSFXI3DL2Reverb *p)
     {
         if (!p) return E_POINTER;
-        if (!I3DL2Core::valid(*p)) return E_INVALIDARG;
-        locked([&] { core.p = *p; core.update(); });
+        DSFXI3DL2Reverb copy = *p;
+        if (!I3DL2Core::valid(copy)) return E_INVALIDARG;
+        locked([&] { core.p = copy; core.update(); });
         return S_OK;
     }
     HRESULT WINAPI SetAllParameters(const DSFXI3DL2Reverb *p) override { tt::ScopedLock g(dmo.st.pm); return apply(p); }
-    HRESULT WINAPI GetAllParameters(DSFXI3DL2Reverb *p) override { if (!p) return E_POINTER; locked([&] { *p = core.p; }); return S_OK; }
+    HRESULT WINAPI GetAllParameters(DSFXI3DL2Reverb *p) override
+    {
+        if (!p) return E_POINTER;
+        DSFXI3DL2Reverb copy;
+        locked([&] { copy = core.p; });
+        *p = copy;
+        return S_OK;
+    }
     HRESULT WINAPI SetPreset(DWORD preset) override
     {
         if (preset >= sizeof i3dl2_presets / sizeof *i3dl2_presets) return E_INVALIDARG;

@@ -137,9 +137,13 @@ public:
     }
     HRESULT WINAPI GetCurrentPosition(DWORD *capture, DWORD *read) override
     {
-        tt::ScopedLock l(lock);
-        if (capture) *capture = pos;
-        if (read) *read = pos;
+        DWORD p;
+        {
+            tt::ScopedLock l(lock);
+            p = pos;
+        }
+        if (capture) *capture = p;
+        if (read) *read = p;
         return DS_OK_;
     }
     HRESULT WINAPI GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written) override
@@ -154,8 +158,12 @@ public:
     HRESULT WINAPI GetStatus(DWORD *s) override
     {
         if (!s) return DSERR_INVALIDPARAM;
-        tt::ScopedLock l(lock);
-        *s = capturing ? DSCBSTATUS_CAPTURING | (looping ? (DWORD)DSCBSTATUS_LOOPING : 0u) : 0u;
+        DWORD st;
+        {
+            tt::ScopedLock l(lock);
+            st = capturing ? DSCBSTATUS_CAPTURING | (looping ? (DWORD)DSCBSTATUS_LOOPING : 0u) : 0u;
+        }
+        *s = st;
         return DS_OK_;
     }
     HRESULT WINAPI Initialize(IDirectSoundCapture *, const DSCBUFFERDESC *) override { return DSERR_ALREADYINITIALIZED; }
@@ -508,19 +516,28 @@ class PrivateProps final : public tt::Com<PrivateProps, IKsPropertySet> {
         std::vector<WCHAR> iface = interface_path(d);
         w->Type = DSDEV_TYPE_WDM; w->DataFlow = d.flow; w->DeviceId = d.guid; w->WaveDeviceId = d.wave_id;
         if (store) {
-            tt::ScopedLock l(lock_);
-            w->Description = keep(wkeep_, std::vector<WCHAR>(d.name));
-            w->Module = keep(wkeep_, std::vector<WCHAR>(d.id));
-            w->Interface = keep(wkeep_, std::move(iface));
+            WCHAR *desc, *mod, *ifc;
+            {
+                tt::ScopedLock l(lock_);
+                desc = keep(wkeep_, std::vector<WCHAR>(d.name));
+                mod = keep(wkeep_, std::vector<WCHAR>(d.id));
+                ifc = keep(wkeep_, std::move(iface));
+            }
+            w->Description = desc; w->Module = mod; w->Interface = ifc;
         }
     }
     void fill_a(const DsDevInfo &d, DescA *a)
     {
+        std::vector<char> dn = narrow(d.name), di = narrow(d.id), ifc_s = narrow(interface_path(d));
         a->Type = DSDEV_TYPE_WDM; a->DataFlow = d.flow; a->DeviceId = d.guid; a->WaveDeviceId = d.wave_id;
-        tt::ScopedLock l(lock_);
-        a->Description = keep(akeep_, narrow(d.name));
-        a->Module = keep(akeep_, narrow(d.id));
-        a->Interface = keep(akeep_, narrow(interface_path(d)));
+        char *desc, *mod, *ifc;
+        {
+            tt::ScopedLock l(lock_);
+            desc = keep(akeep_, std::move(dn));
+            mod = keep(akeep_, std::move(di));
+            ifc = keep(akeep_, std::move(ifc_s));
+        }
+        a->Description = desc; a->Module = mod; a->Interface = ifc;
     }
     static void fill_1(const DsDevInfo &d, Desc1 *o)
     {

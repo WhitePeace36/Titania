@@ -2191,3 +2191,7 @@ src/threadpool.cpp        ^(sync|kernelext|wave_968|wave_993)\b
 src/sync.cpp              ^(sync|wave_968|wave_993)\b
 src/services.cpp          ^(services|wave_993)\b
 src/registry.cpp          ^(registry|wave_993)\b
+# Wave 994 (Deep Audit #14 Part 2: DirectSound FX DMO & Capture P0/P1 Hardening)
+tests/wave_994.c          ^wave_994\b
+src/dsound_fx.cpp         ^(dsound|wave_833|wave_994)\b
+src/dsound_capture.cpp    ^(dsound|wave_994)\b
