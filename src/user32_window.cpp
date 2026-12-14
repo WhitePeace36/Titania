@@ -4,7 +4,6 @@ extern "C" void tt_clear_real_class(HWND);
 #include "nls.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
-void tt_wl_cache_title(struct tt_wl_window *ww, const char *title);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
 extern "C" void tt_shell_window_destroyed(HWND h);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
@@ -758,7 +757,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     { tt_gl_window_destroyed(w->hwnd, false); }   /* its EGL surface, before the Wayland one goes */
     { tt_gdi_window_destroyed(w); }   /* its surface and own DC */
-    if (w->wl) { ::tt_wl_cache_title(w->wl, NULL); tt_wl_destroy(w->wl); w->wl = NULL; }
+    if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
     w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
     tt_wlhints_destroyed(w);
     {

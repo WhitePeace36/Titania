@@ -2,7 +2,6 @@
 #include "user32_internal.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
-void tt_wl_cache_title(struct tt_wl_window *ww, const char *title);
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags);
 extern "C" void tt_gdi_window_resized(HWND hwnd);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
@@ -38,7 +37,7 @@ void tt_user32::set_title(tt_window *w, const WCHAR *t)
     if (wl && !u) u = tt_w2u(c, -1);
     pthread_mutex_unlock(&win_lock);
     free(old);
-    if (wl && u) tt_wl_cache_title(wl, u);
+    if (wl && u) tt_wl_set_title(wl, u);
     free(u);
     window_event(EVENT_OBJECT_NAMECHANGE_, w);
 }

@@ -1886,20 +1886,6 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
 
 extern "C" char *tt_user32_dup_title_utf8(tt_window *w);
 
-void tt_wl_cache_title(struct tt_wl_window *ww, const char *title)
-{
-    if (!ww) return;
-    char *copy = title ? strdup(title) : NULL;
-    tt_wl_lock();
-    char *old = ww->cached_title;
-    ww->cached_title = copy;
-    bool sent = copy && ww->top != NULL;
-    if (sent) xdg_toplevel_set_title(ww->top, copy);
-    tt_wl_unlock();
-    free(old);
-    if (sent) flush();
-}
-
 struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)calloc(1, sizeof *ww));

@@ -849,6 +849,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     ww->c_clip_on = ww->in_on = false;
     pace_detach(ww);
     free(ww->pace_log); ww->pace_log = NULL; ww->pace_nlog = 0;
+    free(ww->cached_title); ww->cached_title = NULL;
     if (ww->surface) wl_surface_destroy(ww->surface);
     ww->attached_buf = NULL;
     if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
@@ -868,10 +869,18 @@ void tt_wl_destroy(struct tt_wl_window *ww)
 void tt_wl_set_title(struct tt_wl_window *ww, const char *title)
 {
     if (!ww) return;
+    char *copy = title ? strdup(title) : NULL;
     tt_wl_lock();
-    bool sent = ww->top != NULL;
-    if (sent) xdg_toplevel_set_title(ww->top, title);
+    char *drop = copy;
+    bool sent = false;
+    if (ww->win) {
+        drop = ww->cached_title;
+        ww->cached_title = copy;
+        sent = copy && ww->top != NULL;
+        if (sent) xdg_toplevel_set_title(ww->top, copy);
+    }
     tt_wl_unlock();
+    free(drop);
     if (sent) flush();
 }
 
