@@ -2728,7 +2728,25 @@ static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt
     const DWORD kEsc = 0x80000000u; /* ICU_ESCAPE */
     DWORD crack_flags = (flags & kEsc) ? (flags & ~kEsc) : flags;
     DWORD e = tt_crack_url(url, n, crack_flags, uc, true);
-    if (e) { tt_set_last_error(e); return FALSE; }
+    if (e) {
+        if ((flags & kEsc) && e == ERROR_INSUFFICIENT_BUFFER && (in_path || in_extra)) {
+            tt_url_components<WCHAR> pu = {};
+            pu.dwStructSize = sizeof pu;
+            if (in_path) pu.dwUrlPathLength = 1;
+            if (in_extra) pu.dwExtraInfoLength = 1;
+            if (tt_crack_url(url, n, 0, &pu, true) == 0) {
+                auto esc_need = [&](WCHAR *buf, DWORD cap, const WCHAR *src, DWORD slen, DWORD &out_len) {
+                    if (!buf || !src || out_len <= cap) return;
+                    std::u16string s((const char16_t *)src, slen), esc;
+                    if (winhttp_escape_u16(s, esc) && cap < esc.size() + 1) out_len = (DWORD)esc.size() + 1;
+                };
+                esc_need(in_path, in_path_cap, pu.lpszUrlPath, pu.dwUrlPathLength, uc->dwUrlPathLength);
+                esc_need(in_extra, in_extra_cap, pu.lpszExtraInfo, pu.dwExtraInfoLength, uc->dwExtraInfoLength);
+            }
+        }
+        tt_set_last_error(e);
+        return FALSE;
+    }
     if (!in_path && !in_extra && uc->dwUrlPathLength == 0 &&
         uc->lpszExtraInfo && uc->dwExtraInfoLength == 1 && uc->lpszExtraInfo[0] == (WCHAR)'?') {
         uc->lpszExtraInfo++;

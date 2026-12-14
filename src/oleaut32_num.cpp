@@ -521,6 +521,7 @@ HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o) { return tt_Var
 HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o) { return tt_VarBstrFromCy(c, l, 0, o); }
 HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o) { return tt_VarDecFromR8(v, o); }
 HRESULT tt_ole_dec_from_i8(LONGLONG v, DECIMAL_ *o) { return tt_VarDecFromI8(v, o); }
+HRESULT tt_ole_dec_from_cy(CY_ c, DECIMAL_ *o) { return tt_VarDecFromCy(c, o); }
 
 /* OleTranslateColor: OLE_COLOR -> COLORREF. 0x80000000|n is system color n, 0x01xxxxxx a palette
  * index (needs the palette), 0x02xxxxxx a palette-relative RGB, 0x00xxxxxx plain RGB */

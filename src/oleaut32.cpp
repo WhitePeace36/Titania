@@ -188,11 +188,13 @@ struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSeco
 
 static WINAPI INT tt_SystemTimeToVariantTime(const SYSTEMTIME_ *st, DATE *out)
 {
-    if (!st || !out || st->wYear > 9999 || !st->wMonth || st->wMonth > 12 || st->wDay > 31 ||
+    if (!st || !out || st->wYear > 9999 || st->wMonth > 12 || st->wDay > 31 ||
         st->wHour > 23 || st->wMinute > 59 || st->wSecond > 59) return FALSE;
     /* a two-digit year is 1950..2049 (Windows 1903+ cutoff 49, as VarDateFromStr; 26100: year 29 is 2029) */
     long year = st->wYear < 100 ? st->wYear + (st->wYear <= 49 ? 2000 : 1900) : st->wYear;
-    long days = days_from_civil(year, st->wMonth, 1) + (long)st->wDay - 1 - OLE_EPOCH;
+    unsigned month = st->wMonth;
+    if (month == 0) { year--; month = 12; }
+    long days = days_from_civil(year, month, 1) + (long)st->wDay - 1 - OLE_EPOCH;
     double frac = (st->wHour * 3600.0 + st->wMinute * 60.0 + st->wSecond) / 86400.0;
     *out = days >= 0 ? days + frac : days - frac;
     return TRUE;
@@ -519,6 +521,7 @@ HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o);
 HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o);
 HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o);
 HRESULT tt_ole_dec_from_i8(LONGLONG v, DECIMAL_ *o);
+HRESULT tt_ole_dec_from_cy(CY_ c, DECIMAL_ *o);
 extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt)
 {
     if (!dst || !src) return E_INVALIDARG;
@@ -608,7 +611,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     case VT_R8: if ((hr = to_num(&s, &n, lcid)) >= 0) r.dblVal = n.d; break;
     case VT_DECIMAL:
         if (s.vt == VT_BSTR) { hr = tt_ole_dec_from_str(s.bstrVal, lcid, &r.decVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; }
-        else if (s.vt == VT_CY) { BSTR t = nullptr; if ((hr = tt_ole_bstr_from_cy(s.cyVal, 0x409, &t)) >= 0) { hr = tt_ole_dec_from_str(t, 0x409, &r.decVal); tt_SysFreeString(t); } }
+        else if (s.vt == VT_CY) hr = tt_ole_dec_from_cy(s.cyVal, &r.decVal);
         else if ((hr = to_num(&s, &n, lcid)) >= 0) hr = n.is_int ? tt_ole_dec_from_i8(n.i, &r.decVal) : tt_ole_dec_from_r8(n.d, &r.decVal);
         r.vt = VT_DECIMAL;
         break;

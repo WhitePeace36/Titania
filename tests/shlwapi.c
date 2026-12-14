@@ -550,11 +550,11 @@ static void test_str_family(void)
     CHECK(StrToIntA("-55x") == -55 && StrToIntA("+5") == 0 && StrToIntA(" 5") == 0 && StrToIntW(L"0x10") == 0 && StrToIntA(NULL) == 0);
     CHECK(StrToIntExA(" \t\n+12", 0, &iv) && iv == 12 && StrToIntExW(L"-0x1f", STIF_SUPPORT_HEX, &iv) && iv == 0x1f);
     CHECK(StrToIntExA("0x1f", 0, &iv) && iv == 0);
-    iv = 7; CHECK(!StrToIntExA("\v4", 0, &iv) && !StrToIntExA("- 5", 0, &iv) && !StrToIntExA("x", 0, &iv) && iv == 7 && !StrToIntExA("1", 0, NULL));
+    iv = 7; CHECK(!StrToIntExA("\v4", 0, &iv) && !StrToIntExA("- 5", 0, &iv) && !StrToIntExA("x", 0, &iv) && iv == 0 && !StrToIntExA("1", 0, NULL));
     CHECK(StrToInt64ExA("4294967319", 0, &ll) && ll == 0x100000017LL && StrToIntExA("4294967319", 0, &iv) && iv == 23);
-    /* bug: "0x" without a hex digit was read as the number 0 */
-    iv = 7; CHECK(!StrToIntExA("0x", STIF_SUPPORT_HEX, &iv) && !StrToIntExW(L"0xg1", STIF_SUPPORT_HEX, &iv) && !StrToIntExA(" -0X", STIF_SUPPORT_HEX, &iv) && iv == 7);
-    ll = 7; CHECK(!StrToInt64ExW(L"0x", STIF_SUPPORT_HEX, &ll) && ll == 7 && StrToInt64ExA("0x", 0, &ll) && ll == 0 && StrToIntExA("0x0", STIF_SUPPORT_HEX, &iv) && iv == 0);
+    /* bug: "0x" without a hex digit was read as the number 0 (Win11 26100 zeroes output on failure) */
+    iv = 7; CHECK(!StrToIntExA("0x", STIF_SUPPORT_HEX, &iv) && !StrToIntExW(L"0xg1", STIF_SUPPORT_HEX, &iv) && !StrToIntExA(" -0X", STIF_SUPPORT_HEX, &iv) && iv == 0);
+    ll = 7; CHECK(!StrToInt64ExW(L"0x", STIF_SUPPORT_HEX, &ll) && ll == 0 && StrToInt64ExA("0x", 0, &ll) && ll == 0 && StrToIntExA("0x0", STIF_SUPPORT_HEX, &iv) && iv == 0);
     CHECK(StrToInt64ExW(L"0x2bdc546291f4b1", STIF_SUPPORT_HEX, &ll) && ll == 0x2bdc546291f4b1LL && !StrToInt64ExW(NULL, 0, &ll));
 
     /* StrFromTimeInterval: significant digits over hours, minutes, seconds */
@@ -786,7 +786,7 @@ static void test_url_family(void)
     CHECK(UrlIsA("about:blank", URLIS_OPAQUE) && !UrlIsA("http://x", URLIS_OPAQUE) && UrlIsW(L"mailto://x/y", URLIS_OPAQUE) && !UrlIsW(L"news:", URLIS_OPAQUE));
     CHECK(UrlIsA("File:partial", URLIS_FILEURL) && !UrlIsA("http://x", URLIS_FILEURL) && UrlIsA("http://x/", URLIS_DIRECTORY) && !UrlIsA("http://x", URLIS_DIRECTORY));
     CHECK(UrlIsA("http://x?q", URLIS_HASQUERY) && !UrlIsW(L"http://x", URLIS_HASQUERY) && UrlIsA("http://x", URLIS_URL) && !UrlIsA("x", URLIS_URL));
-    CHECK(UrlIsA("javascript:x", URLIS_NOHISTORY) && !UrlIsA("http://x", URLIS_NOHISTORY) && UrlIsA("www.x.org", URLIS_APPLIABLE) && !UrlIsW(NULL, URLIS_URL));
+    CHECK(UrlIsA("javascript:x", URLIS_NOHISTORY) && !UrlIsA("http://x", URLIS_NOHISTORY) && !UrlIsA("www.x.org", URLIS_APPLIABLE) && !UrlIsW(NULL, URLIS_URL));
     CHECK(UrlIsOpaqueA("vbscript:x") && !UrlIsOpaqueW(L"ftp://x") && UrlIsNoHistoryW(L"about:blank") && !UrlIsNoHistoryA(NULL));
 
     /* UrlGetPart */
@@ -810,7 +810,7 @@ static void test_url_family(void)
     n = sizeof a; CHECK(UrlGetPartA("http://host#a?b", a, &n, URL_PART_QUERY, 0) == S_FALSE);
     n = 0; strcpy(a, "x"); CHECK(UrlGetPartA("hi", a, &n, URL_PART_SCHEME, 0) == E_INVALIDARG && !strcmp(a, "x") && n == 0);
     n = sizeof a; CHECK(UrlGetPartA(NULL, a, &n, URL_PART_SCHEME, 0) == E_INVALIDARG && UrlGetPartA(u, NULL, &n, URL_PART_SCHEME, 0) == E_INVALIDARG);
-    n = sizeof a; CHECK(UrlGetPartA(u, a, &n, 99, 0) == E_INVALIDARG && UrlGetPartW(L"x:", w, NULL, URL_PART_SCHEME, 0) == E_INVALIDARG);
+    n = sizeof a; CHECK(UrlGetPartA(u, a, &n, 99, 0) == E_UNEXPECTED && UrlGetPartW(L"x:", w, NULL, URL_PART_SCHEME, 0) == E_INVALIDARG);
 
     /* UrlApplyScheme */
     n = sizeof a; CHECK(UrlApplySchemeA("www.winehq.org", a, &n, URL_APPLY_GUESSSCHEME) == S_OK && !strcmp(a, "http://www.winehq.org") && n == 21);

@@ -75,8 +75,8 @@ enum { PART_SCHEME = 1, PART_HOSTNAME, PART_USERNAME, PART_PASSWORD, PART_PORT, 
 template <class C> HRESULT get_part(const C *url, C *out, DWORD *len, DWORD part, DWORD flags, bool wide)
 {
     typedef std::basic_string<C> S;
-    if (!url || !out || !len || !*len) return E_INVALIDARG;
-    if (part < PART_SCHEME || part > PART_QUERY) return E_INVALIDARG;
+    if (!url || !out || !len || !*len || part == 0) return E_INVALIDARG;
+    if (part > PART_QUERY) return (HRESULT)0x8000FFFF;   /* E_UNEXPECTED (Win11 26100) */
     size_t sn = scheme_len(url);
     S scheme;
     for (size_t i = 0; i < sn; i++) scheme += lwc(url[i]);
@@ -776,9 +776,9 @@ template <class C> static BOOL url_is(const C *u, int what)
     switch (what) {
     case URLIS_URL_: return s >= 0;
     case URLIS_OPAQUE_: return s >= 0 && opaque(s);
-    case URLIS_NOHISTORY_: return s >= 0 && (opaque(s) || s == S_RES);
+    case URLIS_NOHISTORY_: return s >= 0 && ((opaque(s) && s != S_MAILTO) || s == S_RES);
     case URLIS_FILEURL_: return s == S_FILE;
-    case URLIS_APPLIABLE_: { wstr r; wstr w; for (const C *c = u; *c; c++) w += (WCHAR)(std::make_unsigned_t<C>)*c; return apply_scheme(w.c_str(), r, APPLY_GUESSSCHEME | APPLY_GUESSFILE) == S_OK; }
+    case URLIS_APPLIABLE_: return FALSE;   /* Win11 26100 kernelbase!UrlIs returns FALSE for URLIS_APPLIABLE */
     case URLIS_DIRECTORY_: { size_t n = slen(u); return n && is_slash(u[n - 1]); }
     case URLIS_HASQUERY_: return schr(u, '?') != nullptr;
     }

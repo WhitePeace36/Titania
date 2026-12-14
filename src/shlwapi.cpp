@@ -605,7 +605,10 @@ struct Stream final : IStream_ {
     HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
     {
         if (got) *got = 0;
-        if (!b && n) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
+        if (!b && n) {
+            tt::ScopedLock l(mb->m);
+            return mb->hg ? E_INVALIDARG : (HRESULT)0x80030009;   /* HGLOBAL stream: E_INVALIDARG (Win11 26100) */
+        }
         ULONG r = 0;
         bool is_hg = false;
         {

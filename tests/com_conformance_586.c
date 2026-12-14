@@ -70,7 +70,7 @@ static void test_varcmp(void)
     CHECK(cmp(VT_ERROR, NULL, 1, VT_ERROR, NULL, 2) == VARCMP_EQ);
     /* refused by type */
     CHECK(cmp(VT_ERROR, NULL, 1, VT_I4, NULL, 1) == DISP_E_TYPEMISMATCH);
-    CHECK(cmp(VT_I4, NULL, 1, VT_UI4, NULL, 1) == DISP_E_TYPEMISMATCH);
+    CHECK(cmp(VT_I4, NULL, 1, VT_UI4, NULL, 1) == DISP_E_BADVARTYPE);
     CHECK(cmp(VT_UNKNOWN, NULL, 1, VT_I4, NULL, 1) == DISP_E_TYPEMISMATCH);
     CHECK(cmp(VT_I4 | VT_BYREF, NULL, 1, VT_I4, NULL, 1) == DISP_E_BADVARTYPE);
     CHECK(cmp(VT_I4, NULL, 1, VT_INT, NULL, 1) == DISP_E_BADVARTYPE);

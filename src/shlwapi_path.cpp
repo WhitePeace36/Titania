@@ -423,7 +423,7 @@ template <class C> static bool match_one(const C *name, const C *mask, const C *
             }
         } else {
             const C *m = mask;
-            while (m < mend && *m == '*') m++;
+            while (m < mend && (*m == '*' || *m == '?')) m++;
             if (m == mend) return true;
         }
         if (star0) {

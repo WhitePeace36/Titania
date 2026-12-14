@@ -197,6 +197,7 @@ template <class C> int to_int(const C *s)
  * hex digits (the sign does not apply to hex) */
 template <class C> BOOL to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
 {
+    if (out) *out = 0;   /* Win11 26100 zeroes output even on NULL/parse failure */
     if (!s || !out) return FALSE;
     while (*s == ' ' || *s == '\t' || *s == '\n') s++;
     bool neg = false;
@@ -217,6 +218,7 @@ template <class C> BOOL to_int64_ex(const C *s, DWORD flags, LONGLONG *out)
 }
 template <class C> BOOL to_int_ex(const C *s, DWORD flags, int *out)
 {
+    if (out) *out = 0;
     LONGLONG v;
     if (!out || !to_int64_ex(s, flags, &v)) return FALSE;
     *out = (int)v;

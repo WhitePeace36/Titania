@@ -1767,3 +1767,15 @@ src/msvcrt_io.cpp         ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave
 src/msvcrt_scanf.cpp      ^(crt|crtext|crtconf|p3_crt_456|wave_945)\b
 src/msvcrt_str.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
 src/msvcrt_time.cpp       ^(crt|crtext|crtconf|p3_crt_456|wave_945)\b
+
+# Wave 947: Win11 26100 sweep 10 parity (COM / VarMath / Dates / MemStream / CrackUrl / Shlwapi)
+tests/wave_947.c          ^wave_947\b
+src/oleaut32.cpp          ^(oleaut32|com_conformance_586|wave_947)\b
+src/oleaut32_num.cpp      ^(oleaut32|wave_947)\b
+src/oleaut32_var.cpp      ^(oleaut32|com_conformance_586|wave_947)\b
+src/shlwapi.cpp           ^(shlwapi|storage|wave_947)\b
+src/shlwapi_url.cpp       ^(shlwapi|wave_947)\b
+src/shlwapi_path.cpp      ^(shlwapi|wave_947)\b
+src/shlwapi_str.cpp       ^(shlwapi|wave_947)\b
+src/wininet.cpp           ^(wininet|winhttp|wave_934|wave_947)\b
+src/winhttp.cpp           ^(winhttp|wave_934|wave_947)\b

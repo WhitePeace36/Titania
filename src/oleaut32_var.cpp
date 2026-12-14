@@ -1293,7 +1293,13 @@ static HRESULT dec_add_sub(const DECIMAL_ *a, const DECIMAL_ *b, bool subtract, 
     } else {
         int c = ma.cmp(mb);
         if (c == 0) {
-            return dec_pack(res, sc, false, out);
+            bool zneg = (a->scale != b->scale) ? (a->scale > b->scale ? bneg : aneg)
+#if defined(__i386__)
+                                               : bneg;
+#else
+                                               : false;
+#endif
+            return dec_pack(res, sc, zneg, out);
         } else if (c > 0) {
             res = ma; res.sub(mb); rneg = aneg;
         } else {
@@ -1362,6 +1368,7 @@ static WINAPI HRESULT tt_VarDecDiv(const DECIMAL_ *pdecLeft, const DECIMAL_ *pde
 
     u192 q, rem;
     div_step(num, den, q, rem);
+    bool had_rem = !rem.zero();
 
     /* Multiply quotient and remainder by 10 until quotient would overflow 96 bits or scale reaches 28 */
     while (!rem.zero() && sc < 28) {
@@ -1388,7 +1395,12 @@ static WINAPI HRESULT tt_VarDecDiv(const DECIMAL_ *pdecLeft, const DECIMAL_ *pde
         }
     }
 
-    /* Strip trailing zeros when scale > 0 */
+    /* Strip trailing zeros when scale > 0 (x86 oleaut32 preserves initial scale on exact division) */
+#if defined(__i386__)
+    if (had_rem)
+#else
+    (void)had_rem;
+#endif
     while (sc > 0 && !q.zero()) {
         u192 tmp = q;
         if (tmp.divmod_u32(10) != 0) break;
@@ -2195,6 +2207,15 @@ static bool null_beside_object(const VARIANT *l, const VARIANT *r)
     return (l->vt == VT_NULL && r->vt == VT_DISPATCH) || (l->vt == VT_DISPATCH && r->vt == VT_NULL);
 }
 
+/* VarSub/VarMul/VarDiv validate a BSTR operand as numeric before propagating VT_NULL (Win11 26100) */
+static HRESULT null_bstr_check(const VARIANT &l, const VARIANT &r)
+{
+    const VARIANT *b = l.vt == VT_BSTR ? &l : (r.vt == VT_BSTR ? &r : nullptr);
+    if (!b) return S_OK;
+    double tmp = 0.0;
+    return var_to_r8(b, &tmp);
+}
+
 /* VarAdd, VarSub and VarMul refuse Automation's unsigned and machine-sized integers and the object types (vartest.c
  * runs the whole matrix on Windows; the codes are VarSub's, the other two only have to fail). S_OK: no refusal. */
 static HRESULT arith_operands(VARTYPE l, VARTYPE r)
@@ -2339,6 +2360,8 @@ static WINAPI HRESULT tt_VarSub(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     VARIANT res; tt_VariantInit(&res);
     if (l.vt == VT_ERROR || r.vt == VT_ERROR) return DISP_E_TYPEMISMATCH;
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
+        hr = null_bstr_check(l, r);
+        if (hr < 0) return hr;
         res.vt = VT_NULL;
         return var_commit(pvarResult, res);
     }
@@ -2441,6 +2464,8 @@ static WINAPI HRESULT tt_VarMul(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     VARIANT res; tt_VariantInit(&res);
     if (l.vt == VT_ERROR || r.vt == VT_ERROR) return DISP_E_TYPEMISMATCH;
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
+        hr = null_bstr_check(l, r);
+        if (hr < 0) return hr;
         res.vt = VT_NULL;
         return var_commit(pvarResult, res);
     }
@@ -2531,7 +2556,12 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) { pvarResult->vt = VT_EMPTY; return hr; }
     const VARIANT &l = rl.v, &r = rr.v;
 
-    if ((l.vt == VT_I8 && r.vt == VT_INT) || (l.vt == VT_INT && r.vt == VT_I8)) {
+    auto div_refused = [](VARTYPE v) {
+        return v == VT_I1 || v == VT_UI2 || v == VT_UI4 || v == VT_UI8 || v == VT_UINT ||
+               v == VT_UNKNOWN || v == VT_VARIANT || v == VT_RECORD || v == 15 || v >= 24;
+    };
+    if (div_refused(l.vt) || div_refused(r.vt) ||
+        (l.vt == VT_I8 && r.vt == VT_INT) || (l.vt == VT_INT && r.vt == VT_I8)) {
         pvarResult->vt = VT_EMPTY;
         return DISP_E_BADVARTYPE;   /* as Windows */
     }
@@ -2542,6 +2572,8 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
         return DISP_E_TYPEMISMATCH;
     }
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
+        hr = null_bstr_check(l, r);
+        if (hr < 0) { pvarResult->vt = VT_EMPTY; return hr; }
         res.vt = VT_NULL;
         *pvarResult = res;
         return S_OK;
@@ -2563,7 +2595,11 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
         if (hr >= 0) hr = var_to_r8(&r, &dr);
         if (hr >= 0) {
             if (dr == 0.0) {
+#if defined(__i386__)
+                hr = DISP_E_OVERFLOW;   /* Win11 26100 SysWOW64 oleaut32 returns DISP_E_OVERFLOW on x86 float /0 */
+#else
                 hr = (dl == 0.0) ? DISP_E_OVERFLOW : DISP_E_DIVBYZERO;
+#endif
             } else {
                 double q = dl / dr;
                 if (!isfinite(q)) hr = DISP_E_OVERFLOW;
@@ -3168,9 +3204,10 @@ static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid
     VARTYPE lvt = pvarLeft->vt & VT_TYPEMASK, rvt = pvarRight->vt & VT_TYPEMASK;
     if (((pvarLeft->vt | pvarRight->vt) & ~VT_TYPEMASK & ~VT_RESERVED) || lvt > VT_INT || rvt > VT_I8)
         return DISP_E_BADVARTYPE;
-    const uint32_t refused = 1u << VT_I1 | 1u << VT_UI2 | 1u << VT_UI4 | 1u << VT_UI8 | 1u << VT_DISPATCH |
-                             1u << VT_VARIANT | 1u << VT_UNKNOWN | 1u << 15;
+    const uint32_t badvt = 1u << VT_I1 | 1u << VT_UI2 | 1u << VT_UI4 | 1u << VT_UI8 | 1u << 15;
+    const uint32_t refused = 1u << VT_DISPATCH | 1u << VT_VARIANT | 1u << VT_UNKNOWN;
     uint32_t xmask = 1u << lvt | 1u << rvt;
+    if (xmask & badvt) return DISP_E_BADVARTYPE;
     if (rvt == VT_INT || (xmask & refused)) return DISP_E_TYPEMISMATCH;
     if (xmask == 1u << VT_ERROR) return VARCMP_EQ;
     if (xmask & 1u << VT_ERROR) return DISP_E_TYPEMISMATCH;
