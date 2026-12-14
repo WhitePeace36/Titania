@@ -2155,7 +2155,8 @@ static void test_rstrtmgr(void)
 
     /* Invalid parameter checks */
     CHECK(fn_start(NULL, 0, key) != ERROR_SUCCESS);
-    CHECK(fn_start(&h1, 1, key) != ERROR_SUCCESS);
+    CHECK(fn_start(&h1, 1, key) == ERROR_SUCCESS && fn_end(h1) == ERROR_SUCCESS);
+    h1 = 0;
     CHECK(fn_end(0xDEAD1234u) == ERROR_INVALID_HANDLE);
     CHECK(fn_resheap(NULL) == ERROR_SUCCESS);
     {

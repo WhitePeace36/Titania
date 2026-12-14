@@ -779,8 +779,7 @@ static WINAPI DWORD tt_WNetRestoreConnectionA(HWND hwnd, LPCSTR device)
 
 static WINAPI DWORD tt_WNetGetConnectionW(LPCWSTR localName, LPWSTR remoteName, LPDWORD lpnLength)
 {
-    if (!localName || !lpnLength) return wnet_ret(WN_BAD_POINTER_);
-    if (!tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    if (!localName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string loc;
     if (!read_guest_wstr(localName, loc, 64)) return wnet_ret(WN_BAD_POINTER_);
     if (!is_valid_drive_name(loc)) return wnet_ret(WN_BAD_LOCALNAME_);
@@ -794,13 +793,13 @@ static WINAPI DWORD tt_WNetGetConnectionW(LPCWSTR localName, LPWSTR remoteName, 
         if (!c) return wnet_ret(WN_NOT_CONNECTED_);
         rem = c->remote_name;
     }
+    if (!lpnLength || !tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     return write_out_wstr(rem, remoteName, lpnLength);
 }
 
 static WINAPI DWORD tt_WNetGetConnectionA(LPCSTR localName, LPSTR remoteName, LPDWORD lpnLength)
 {
-    if (!localName || !lpnLength) return wnet_ret(WN_BAD_POINTER_);
-    if (!tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    if (!localName) return wnet_ret(WN_BAD_POINTER_);
     std::u16string loc;
     if (!read_guest_astr_as_u16(localName, loc, 64)) return wnet_ret(WN_BAD_POINTER_);
     if (!is_valid_drive_name(loc)) return wnet_ret(WN_BAD_LOCALNAME_);
@@ -814,6 +813,7 @@ static WINAPI DWORD tt_WNetGetConnectionA(LPCSTR localName, LPSTR remoteName, LP
         if (!c) return wnet_ret(WN_NOT_CONNECTED_);
         rem = c->remote_name;
     }
+    if (!lpnLength || !tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     return write_out_astr(rem, remoteName, lpnLength);
 }
 
@@ -827,8 +827,7 @@ static bool has_drive_or_unc_prefix(const std::u16string &p)
 
 static WINAPI DWORD tt_WNetGetUniversalNameW(LPCWSTR localPath, DWORD infoLevel, LPVOID buf, LPDWORD bufSize)
 {
-    if (!localPath || !bufSize) return wnet_ret(WN_BAD_POINTER_);
-    if (!tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    if (!localPath) return wnet_ret(WN_BAD_POINTER_);
     std::u16string path;
     if (!read_guest_wstr(localPath, path, 32768)) return wnet_ret(WN_BAD_POINTER_);
     if (!has_drive_or_unc_prefix(path)) return wnet_ret(WN_BAD_LOCALNAME_);
@@ -838,6 +837,7 @@ static WINAPI DWORD tt_WNetGetUniversalNameW(LPCWSTR localPath, DWORD infoLevel,
     std::u16string univ, conn, rem;
     DWORD r = resolve_universal_core(path, univ, conn, rem);
     if (r != WN_NO_ERROR_) return wnet_ret(r);
+    if (!bufSize || !tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
 
     size_t hdr = (infoLevel == UNIVERSAL_NAME_INFO_LEVEL_) ? sizeof(UNIVERSAL_NAME_INFOW_) : sizeof(REMOTE_NAME_INFOW_);
     size_t b_univ = (univ.size() + 1) * sizeof(WCHAR);
@@ -877,8 +877,7 @@ static WINAPI DWORD tt_WNetGetUniversalNameW(LPCWSTR localPath, DWORD infoLevel,
 
 static WINAPI DWORD tt_WNetGetUniversalNameA(LPCSTR localPath, DWORD infoLevel, LPVOID buf, LPDWORD bufSize)
 {
-    if (!localPath || !bufSize) return wnet_ret(WN_BAD_POINTER_);
-    if (!tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    if (!localPath) return wnet_ret(WN_BAD_POINTER_);
     std::u16string path;
     if (!read_guest_astr_as_u16(localPath, path, 32768)) return wnet_ret(WN_BAD_POINTER_);
     if (!has_drive_or_unc_prefix(path)) return wnet_ret(WN_BAD_LOCALNAME_);
@@ -888,6 +887,7 @@ static WINAPI DWORD tt_WNetGetUniversalNameA(LPCSTR localPath, DWORD infoLevel, 
     std::u16string univ16, conn16, rem16;
     DWORD r = resolve_universal_core(path, univ16, conn16, rem16);
     if (r != WN_NO_ERROR_) return wnet_ret(r);
+    if (!bufSize || !tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
 
     std::string univ = u16_to_acp(univ16);
     std::string conn = u16_to_acp(conn16);

@@ -2858,7 +2858,7 @@ bool wer_same_module(const wer_entry &a, const wer_entry &b) { return a.ctx == b
 }
 static WINAPI LONG tt_WerRegisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
 {
-    if (!dll || !*dll) return wer_invalidarg;
+    if (!dll) return wer_invalidarg;
     return wer_add(wer_modules, 16 /* WER_MAX_REGISTERED_RUNTIME_EXCEPTION_MODULES */, { nullptr, 0, (const char16_t *)dll, ctx }, wer_same_module);
 }
 static WINAPI LONG tt_WerUnregisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
@@ -2873,7 +2873,11 @@ static WINAPI LONG tt_WerGetFlags(HANDLE p, DWORD *f)
     if (!f) return wer_invalidarg;
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
     static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
-    if (p != (HANDLE)(LONG_PTR)-1 && gpid(p) != (DWORD)getpid()) return (LONG)0x80070032;   /* (ERROR_NOT_SUPPORTED) */
+    if (p != (HANDLE)(LONG_PTR)-1) {
+        DWORD pid = gpid(p);
+        if (!pid) return TT_64 ? (LONG)0x80070006 /* E_HANDLE */ : (LONG)0xD0000008 /* HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */;
+        if (pid != (DWORD)getpid()) return (LONG)0x80070032;   /* (ERROR_NOT_SUPPORTED) */
+    }
     *f = __atomic_load_n(&wer_flags, __ATOMIC_RELAXED);
     return 0;
 }
@@ -2882,7 +2886,11 @@ static WINAPI LONG tt_WerRegisterMemoryBlock(void *p, DWORD n)
     if (!p || !n || n > 64 * 1024 /* WER_MAX_MEM_BLOCK_SIZE */) return wer_invalidarg;
     return wer_add(wer_regs, 512, { p, n, {}, nullptr }, wer_same_block);
 }
-static WINAPI LONG tt_WerUnregisterMemoryBlock(void *p) { return wer_remove(wer_regs, { p, 0, {}, nullptr }, wer_same_block); }
+static WINAPI LONG tt_WerUnregisterMemoryBlock(void *p)
+{
+    if (!p) return wer_invalidarg;
+    return wer_remove(wer_regs, { p, 0, {}, nullptr }, wer_same_block);
+}
 /* type: WerRegFileTypeUserDocument 1, WerRegFileTypeOther 2; flags: WER_FILE_DELETE_WHEN_DONE 1, ANONYMOUS_DATA 2, COMPRESSED 4 */
 static WINAPI LONG tt_WerRegisterFile(const WCHAR *f, int t, DWORD fl)
 {
@@ -3790,6 +3798,7 @@ static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size)
     if (!buf || *size < n + 1) { *size = n + 1; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
     if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     memcpy(buf, tmp, (n + 1) * 2); *size = n + 1;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *size)

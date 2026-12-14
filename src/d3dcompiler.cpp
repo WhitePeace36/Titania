@@ -676,7 +676,7 @@ template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char
     if (shader) *shader = nullptr;
     if (errors) *errors = nullptr;
     if (!target) return E_INVALIDARG_;
-    if (!data) return E_FAIL_;
+    if (!data) return size ? D3DERR_INVALIDCALL_ : E_FAIL_;
     if (!load()) return no_compiler(errors);
     std_include si;
     if (inc == STANDARD_INCLUDE) { si.base = dir_of(widen(file)); inc = &si; }
@@ -700,6 +700,7 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     /* vkd3d before 2.1 preprocesses like 47 only; the preprocessor is the same for 46 */
     return vk.preprocess ? vk.preprocess(d, n, file, defs, inc, out, err, V) : vk.preprocess47(d, n, file, defs, inc, out, err);
 }
+void append_comments(std::string &out, const char *comments);
 HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out)
 {
     if (!out) return E_INVALIDARG_;
@@ -707,7 +708,25 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
     if (!data) return D3DERR_INVALIDCALL_;
     if (!size) return E_INVALIDARG_;
     if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
-    return vk.disassemble(data, size, flags, comments, out);
+    HRESULT hr = vk.disassemble(data, size, flags, comments, out);
+    if (hr == S_OK && *out && comments && comments[0]) {
+        const char *txt = (const char *)(*out)->GetBufferPointer();
+        SIZE_T len = (*out)->GetBufferSize();
+        size_t slen = len && txt && txt[len - 1] == '\0' ? len - 1 : len;
+        std::string body(txt ? txt : "", slen);
+        if (body.find(comments) == std::string::npos) {
+            std::string merged;
+            merged.reserve(strlen(comments) + slen + 8);
+            append_comments(merged, comments);
+            merged += body;
+            ID3DBlob_ *wrapped = nullptr;
+            if (new_blob_impl(merged.c_str(), merged.size() + 1, &wrapped) == S_OK) {
+                (*out)->Release();
+                *out = wrapped;
+            }
+        }
+    }
+    return hr;
 }
 } // namespace
 
@@ -943,7 +962,7 @@ HRESULT reflect_vkd3d20(const void *d, SIZE_T n, const GUID &iid, void **out)
 
 template <unsigned V> static WINAPI HRESULT tt_D3DReflect_v(const void *d, SIZE_T n, const GUID &iid, void **out)
 {
-    if (!out) return E_INVALIDARG_;
+    if (!out) return E_FAIL_;
     *out = nullptr;
     if (!d || n < 32) return D3DERR_INVALIDCALL_;
     std::vector<chunk> cs;

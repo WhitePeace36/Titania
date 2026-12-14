@@ -28,6 +28,7 @@ static const UNormalizer2 *form_instance(int form)
     case 2: inst = unorm2_getNFDInstance(&e); break;    /* NormalizationD */
     case 5: inst = unorm2_getNFKCInstance(&e); break;   /* NormalizationKC */
     case 6: inst = unorm2_getNFKDInstance(&e); break;   /* NormalizationKD */
+    case 13: inst = unorm2_getNFKCCasefoldInstance(&e); break; /* IDNA Nameprep */
     default: return nullptr;
     }
     return U_SUCCESS(e) ? inst : nullptr;
@@ -55,7 +56,7 @@ static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, 
         if (src[i] >= 0xDC00 && src[i] < 0xE000) { *err = ERROR_NO_UNICODE_TRANSLATION_; return i; }
     }
     if (ascii(src, n)) { if (n <= dstlen) memmove(dst, src, (size_t)n * 2); return n; }
-    const UNormalizer2 *norm = form_instance(form == 13 ? 5 : form);
+    const UNormalizer2 *norm = form_instance(form);
     if (!norm) { *err = ERROR_NOT_SUPPORTED_; return 0; }
     UErrorCode e = U_ZERO_ERROR;
     int out = unorm2_normalize(norm, (const UChar *)src, n, (UChar *)dst, dstlen, &e);
@@ -116,7 +117,6 @@ static WINAPI NTSTATUS tt_RtlNormalizeString(ULONG form, const WCHAR *src, int s
 static WINAPI BOOL tt_IsNormalizedString(int form, const WCHAR *src, int srclen)
 {
     if (!src || srclen < -1 || !valid_form(form)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (form == 13) form = 5;
     int n = str_len(src, srclen);
     if (ascii(src, n)) return TRUE;
     for (int i = 0; i < n; i++) {
@@ -162,8 +162,8 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
     if (dstlen && (dstlen > 65536 || !tt_mem_writable(dst, (size_t)dstlen * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     int n = (int)probed, term = srclen < 0 ? 1 : 0, out = 0;
     std::vector<WCHAR> buf;
-    if (ascii(src, n)) {
-        /* ASCII: lowercase is not required by Windows; it returns the name unchanged unless it holds xn-- labels to decode */
+    if (ascii(src, n) && !(flags & 2)) {
+        /* ASCII without STD3 checks: unchanged unless it holds xn-- labels to decode */
         bool puny = false;
         for (int i = 0; i + 3 < n; i++) if ((src[i] | 0x20) == 'x' && (src[i + 1] | 0x20) == 'n' && src[i + 2] == '-' && src[i + 3] == '-') { puny = true; break; }
         if (to_ascii || !puny) {
@@ -188,7 +188,9 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
             out = (to_ascii ? uidna_nameToASCII : uidna_nameToUnicode)(h, (const UChar *)src, n, (UChar *)buf.data(), (int32_t)buf.size(), &info, &e);
         }
         uidna_close(h);
-        if (U_FAILURE(e) || info.errors) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
+        uint32_t errs = info.errors;
+        if (!(flags & 2)) errs &= ~(UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN | UIDNA_ERROR_HYPHEN_3_4);
+        if (U_FAILURE(e) || errs) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     }
 copy:
     if (!dstlen) return out + term;
@@ -216,10 +218,10 @@ static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR 
     int len = n < 0 ? (int)probed + 1 : n;
     std::vector<WCHAR> tmp((size_t)std::max(len * 2, 64));
     DWORD err;
-    int out = normalize(5, s, len, tmp.data(), (int)tmp.size(), &err);
+    int out = normalize(13, s, len, tmp.data(), (int)tmp.size(), &err);
     if (!err && out > (int)tmp.size()) {
         tmp.resize((size_t)out);
-        out = normalize(5, s, len, tmp.data(), (int)tmp.size(), &err);
+        out = normalize(13, s, len, tmp.data(), (int)tmp.size(), &err);
     }
     if (err) { tt_set_last_error(err); return 0; }
     if (!dn) return out;

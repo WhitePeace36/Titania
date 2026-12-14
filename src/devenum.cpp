@@ -188,6 +188,7 @@ static const struct { const char *name; GUID guid; const char *desc; } classes[]
     { "Display", GUID_DISPLAYCLASS, "Display adapters" },
     { "XnaComposite", GUID_XNACOMPOSITE, "Xbox 360 Peripherals" },
     { "Net", { 0x4D36E972u, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } }, "Network adapters" },
+    { "DiskDrive", { 0x4D36E967u, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } }, "Disk drives" },
 };
 
 /* ================================================================== device nodes */

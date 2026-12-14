@@ -2125,3 +2125,14 @@ src/winspool.cpp          ^(printing|wave_983)\b
 src/comctl32.cpp          ^(comctl32|comctl32_v6_520|wave_953|wave_983)\b
 src/oleaut32_var.cpp      ^(oleaut32|p3_com_oleaut_451|wave_947|wave_983)\b
 src/oleaut32_ext.cpp      ^(oleaut32|p3_com_oleaut_451|wave_947|wave_983)\b
+tests/wave_984.c          ^wave_984\b
+src/pdh.cpp               ^(pdh|dbghelp|kernelext|wave_863|wave_881|wave_984)\b
+src/wevtapi.cpp           ^(eventlog|wave_984)\b
+src/rstrtmgr.cpp          ^(msi|procscope_581|wave_984)\b
+src/licensing.cpp         ^(licensing|wave_984)\b
+src/devenum.cpp           ^(setupapi|wave_984)\b
+src/mscms.cpp             ^(mscms|wave_984)\b
+src/mpr.cpp               ^(netapi32|wave_857|wave_872|wave_984)\b
+src/normaliz.cpp          ^(kernelext|p3_ntdll_452|wave_984)\b
+src/bluetooth_bth.cpp     ^(wine_impl_sec_bt_snmp_474|wave_984)\b
+src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_984)\b

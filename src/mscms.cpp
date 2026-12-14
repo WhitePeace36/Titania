@@ -1571,7 +1571,6 @@ static WINAPI BOOL tt_GetColorDirectoryW(LPCWSTR machine, LPWSTR buf, DWORD *siz
     if (!tt_mem_writable(buf, sizeof dir)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memcpy(buf, dir, sizeof dir);
     *size = sizeof dir;
-    tt_set_last_error(0);
     return TRUE;
 }
 

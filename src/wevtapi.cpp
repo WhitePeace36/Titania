@@ -2236,7 +2236,7 @@ static WINAPI HANDLE tt_EvtOpenChannelConfig(HANDLE session, const WCHAR *channe
     auto obj = std::make_shared<EvtObj>(EvtKind::ChannelConfig);
     load_channel_config(canonical, obj->ch_cfg);
     HANDLE h = alloc_handle(std::move(obj));
-    if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    tt_set_last_error(h ? ERROR_SUCCESS : ERROR_OUTOFMEMORY);
     return h;
 }
 
@@ -2363,7 +2363,7 @@ static WINAPI BOOL tt_EvtGetChannelConfigProperty(HANDLE channel_cfg, DWORD prop
         err = ERROR_INVALID_PARAMETER;
         break;
     }
-    if (!ok) tt_set_last_error(err);
+    tt_set_last_error(ok ? ERROR_SUCCESS : err);
     return ok ? TRUE : FALSE;
 }
 
@@ -3411,7 +3411,7 @@ static WINAPI HANDLE tt_EvtOpenPublisherEnum(HANDLE session, DWORD flags)
     auto obj = std::make_shared<EvtObj>(EvtKind::PublisherEnum);
     obj->items = enumerate_all_publishers();
     HANDLE h = alloc_handle(std::move(obj));
-    if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    tt_set_last_error(h ? ERROR_SUCCESS : ERROR_OUTOFMEMORY);
     return h;
 }
 
@@ -3456,6 +3456,7 @@ static WINAPI BOOL tt_EvtNextPublisherId(HANDLE pub_enum, DWORD buf_size, WCHAR 
     }
     obj->cursor++;
     pthread_mutex_unlock(&obj->lock);
+    tt_set_last_error(ERROR_SUCCESS);
     return TRUE;
 }
 

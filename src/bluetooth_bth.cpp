@@ -439,8 +439,7 @@ static WINAPI DWORD tt_BluetoothSdpGetString(const BYTE *pRecordStream, ULONG cb
 
 static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAMS_ *pbtfrp, HANDLE *phRadio)
 {
-    if (!pbtfrp || !phRadio || !tt_mem_readable(pbtfrp, sizeof(*pbtfrp)) ||
-        !tt_mem_writable(phRadio, sizeof(*phRadio))) {
+    if (!pbtfrp || !tt_mem_readable(pbtfrp, sizeof(*pbtfrp))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -448,7 +447,7 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
         tt_set_last_error(ERR_REVISION_MISMATCH_);
         return nullptr;
     }
-    *phRadio = nullptr;
+    if (phRadio && tt_mem_writable(phRadio, sizeof(*phRadio))) *phRadio = nullptr;
     tt_set_last_error(ERR_NO_MORE_ITEMS_);
     return nullptr;
 }

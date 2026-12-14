@@ -210,7 +210,7 @@ static void test_slc_sppc(void *bad)
 
     dw = 0xdeadbeef;
     CHECK(pSLGetWinInfoDW(L"Nonexistent-License-Value", &dw) == SL_E_VALUE_NOT_FOUND_ && dw == 0xdeadbeef);
-    CHECK(pSLGetWinInfoDW(L"", &dw) == SL_E_RIGHT_NOT_GRANTED_ && dw == 0xdeadbeef);
+    CHECK(pSLGetWinInfoDW(L"", &dw) == (HRESULT)0xD000000Du && dw == 0xdeadbeef);
     CHECK(pSLGetWinInfoDW(L"Kernel-MUI-Language-Allowed", &dw) == SL_E_DATATYPE_MISMATCHED_ && dw == 0xdeadbeef);
     CHECK(pSLGetWinInfoDW(NULL, &dw) == E_INVALIDARG);
     CHECK(pSLGetWinInfoDW(L"Kernel-ProductInfo", NULL) == E_INVALIDARG);
@@ -253,7 +253,7 @@ static void test_slc_sppc(void *bad)
     if (pb) CHECK(LocalFree(pb) == NULL);
 
     CHECK(pSLGetWinInfo(L"No-Such-Policy-XYZ", &dtype, &cb, &pb) == SL_E_VALUE_NOT_FOUND_);
-    CHECK(pSLGetWinInfo(L"", &dtype, &cb, &pb) == SL_E_RIGHT_NOT_GRANTED_);
+    CHECK(pSLGetWinInfo(L"", &dtype, &cb, &pb) == (HRESULT)0xD000000Du);
     CHECK(pSLGetWinInfo(NULL, &dtype, &cb, &pb) == E_INVALIDARG);
     CHECK(pSLGetWinInfo(L"Kernel-ProductInfo", &dtype, NULL, &pb) == E_INVALIDARG);
     CHECK(pSLGetWinInfo(L"Kernel-ProductInfo", &dtype, &cb, NULL) == E_INVALIDARG);

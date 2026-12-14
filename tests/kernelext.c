@@ -3313,7 +3313,7 @@ static void test_wer_registrations(void)
     CHECK(rmem(NULL, 16) == E_INVALIDARG && rmem(blocks + 1, 0) == E_INVALIDARG);
     CHECK(rmem(blocks + 1, 64 * 1024 + 1) == E_INVALIDARG && rmem(blocks + 1, 64 * 1024) == S_OK);   /* WER_MAX_MEM_BLOCK_SIZE */
     CHECK(umem(blocks + 1) == S_OK && umem(blocks) == S_OK);
-    CHECK(umem(blocks) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && umem(NULL) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    CHECK(umem(blocks) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && umem(NULL) == E_INVALIDARG);
     /* files and memory blocks share WER_MAX_REGISTERED_ENTRIES (512) */
     CHECK(rfile(L"C:\\game\\log.txt", 2 /* WerRegFileTypeOther */, 1 /* WER_FILE_DELETE_WHEN_DONE */) == S_OK);
     CHECK(rfile(L"c:\\GAME\\LOG.TXT", 1, 0) == S_OK);
@@ -7072,7 +7072,7 @@ int main(int argc, char **argv)
         CHECK(PdhOpenQueryW(NULL, 0, &q) == ERROR_SUCCESS);
         CHECK(PdhAddEnglishCounterW(q, L"\\Processor(_Total)\\% Processor Time", 0, &cpu) == ERROR_SUCCESS);
         CHECK(PdhAddEnglishCounterW(q, L"\\Memory\\Available MBytes", 0, &mem) == ERROR_SUCCESS);
-        CHECK(PdhAddEnglishCounterW(q, L"\\Nonsense\\Nothing", 0, &bad) == PDH_CSTATUS_NO_COUNTER);
+        CHECK(PdhAddEnglishCounterW(q, L"\\Nonsense\\Nothing", 0, &bad) == PDH_CSTATUS_NO_OBJECT);
         PDH_FMT_COUNTERVALUE v;
         CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);
         CHECK(PdhGetFormattedCounterValue(cpu, PDH_FMT_DOUBLE, NULL, &v) == PDH_INVALID_DATA);

@@ -58,6 +58,7 @@ constexpr PDH_STATUS PDH_CSTATUS_INVALID_DATA_  = (PDH_STATUS)0xC0000BBA;
 constexpr PDH_STATUS PDH_INVALID_HANDLE_        = (PDH_STATUS)0xC0000BBC;
 constexpr PDH_STATUS PDH_INVALID_ARGUMENT_      = (PDH_STATUS)0xC0000BBD;
 constexpr PDH_STATUS PDH_CSTATUS_BAD_COUNTERNAME_ = (PDH_STATUS)0xC0000BC0;
+constexpr PDH_STATUS PDH_INVALID_PATH_          = (PDH_STATUS)0xC0000BC4;
 constexpr PDH_STATUS PDH_INVALID_DATA_          = (PDH_STATUS)0xC0000BC6;
 constexpr PDH_STATUS PDH_FILE_NOT_FOUND_        = (PDH_STATUS)0xC0000BD1;
 constexpr PDH_STATUS PDH_STRING_NOT_FOUND_      = (PDH_STATUS)0xC0000BD4;
@@ -1577,14 +1578,14 @@ void *bg_collect_thread_fn(void *arg)
 
 /* ---- Path validation helper ---- */
 PDH_STATUS validate_path_str(const std::string &path_str, const object_desc **out_obj,
-                             const counter_desc **out_desc, parsed_path *out_pp, bool collapse_no_obj)
+                             const counter_desc **out_desc, parsed_path *out_pp)
 {
     if (path_str.empty()) return PDH_INVALID_ARGUMENT_;
     parsed_path pp;
     if (!parse_counter_path_syntax(path_str, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
     if (!is_local_machine(pp.machine)) return PDH_CSTATUS_NO_MACHINE_;
     const object_desc *obj = find_object(pp.object);
-    if (!obj) return collapse_no_obj ? PDH_CSTATUS_NO_COUNTER_ : PDH_CSTATUS_NO_OBJECT_;
+    if (!obj) return PDH_CSTATUS_NO_OBJECT_;
     const counter_desc *desc = find_counter(obj, pp.counter);
     if (!desc) return PDH_CSTATUS_NO_COUNTER_;
     if (pp.has_instance && !obj->has_instances) return PDH_CSTATUS_NO_COUNTER_;
@@ -1674,8 +1675,7 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
     const object_desc *obj = nullptr;
     const counter_desc *desc = nullptr;
     parsed_path pp;
-    /* collapse_no_obj=true preserves PDH_CSTATUS_NO_COUNTER for unknown \Nonsense\Nothing */
-    PDH_STATUS st = validate_path_str(path_str, &obj, &desc, &pp, true);
+    PDH_STATUS st = validate_path_str(path_str, &obj, &desc, &pp);
     if (st != PDH_CSTATUS_VALID_DATA_) return st;
 
     counter *c = new counter();
@@ -1739,14 +1739,14 @@ static WINAPI PDH_STATUS tt_PdhValidatePathW(const WCHAR *path)
 {
     std::string s;
     if (!read_guest_str_w(path, s)) return PDH_INVALID_ARGUMENT_;
-    return validate_path_str(s, nullptr, nullptr, nullptr, false);
+    return validate_path_str(s, nullptr, nullptr, nullptr);
 }
 
 static WINAPI PDH_STATUS tt_PdhValidatePathA(const char *path)
 {
     std::string s;
     if (!read_guest_str_a(path, s)) return PDH_INVALID_ARGUMENT_;
-    return validate_path_str(s, nullptr, nullptr, nullptr, false);
+    return validate_path_str(s, nullptr, nullptr, nullptr);
 }
 
 static WINAPI PDH_STATUS tt_PdhValidatePathExW(void *hDataSource, const WCHAR *path)
@@ -1756,7 +1756,7 @@ static WINAPI PDH_STATUS tt_PdhValidatePathExW(void *hDataSource, const WCHAR *p
     parsed_path pp;
     if (!parse_counter_path_syntax(s, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
     if (hDataSource != nullptr && hDataSource != (void *)(LONG_PTR)-1) return PDH_INVALID_HANDLE_;
-    return validate_path_str(s, nullptr, nullptr, nullptr, false);
+    return validate_path_str(s, nullptr, nullptr, nullptr);
 }
 
 static WINAPI PDH_STATUS tt_PdhValidatePathExA(void *hDataSource, const char *path)
@@ -1766,7 +1766,7 @@ static WINAPI PDH_STATUS tt_PdhValidatePathExA(void *hDataSource, const char *pa
     parsed_path pp;
     if (!parse_counter_path_syntax(s, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
     if (hDataSource != nullptr && hDataSource != (void *)(LONG_PTR)-1) return PDH_INVALID_HANDLE_;
-    return validate_path_str(s, nullptr, nullptr, nullptr, false);
+    return validate_path_str(s, nullptr, nullptr, nullptr);
 }
 
 static WINAPI PDH_STATUS tt_PdhBindInputDataSourceA(void **phDataSource, const char *log_list)
@@ -1870,7 +1870,7 @@ static PDH_STATUS parse_counter_path_impl(const std::string &path_str, PDH_COUNT
     if (!pdwBufferSize || !tt_mem_writable(pdwBufferSize, sizeof(DWORD)) || flags != 0)
         return PDH_INVALID_ARGUMENT_;
     parsed_path pp;
-    if (!parse_counter_path_syntax(path_str, pp)) return PDH_CSTATUS_BAD_COUNTERNAME_;
+    if (!parse_counter_path_syntax(path_str, pp)) return PDH_INVALID_PATH_;
 
     constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
     auto str_bytes = [&](const std::string &s, bool include) -> size_t {
@@ -1886,6 +1886,7 @@ static PDH_STATUS parse_counter_path_impl(const std::string &path_str, PDH_COUNT
     if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
 
     DWORD cap = *pdwBufferSize;
+    if (el && cap < sizeof(PDH_COUNTER_PATH_ELEMENTS_T<C>)) return PDH_INVALID_ARGUMENT_;
     if (!el || cap < (DWORD)need) {
         *pdwBufferSize = (DWORD)need;
         return PDH_MORE_DATA_;
@@ -2507,7 +2508,7 @@ static WINAPI PDH_STATUS tt_PdhGetRawCounterArrayW(void *hc, DWORD *sz, DWORD *c
 template <class C>
 static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz, PDH_COUNTER_INFO_T<C> *buf)
 {
-    if (!buf_sz || !tt_mem_writable(buf_sz, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    if (!hc || !buf_sz || !tt_mem_writable(buf_sz, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     std::string explain_str, full_path;
     parsed_path path;
     DWORD perf_type = 0, cstatus = 0;

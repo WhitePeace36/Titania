@@ -546,7 +546,7 @@ static WINAPI HRESULT tt_SLGetWindowsInformation(LPCWSTR pwszValueName, SLDATATY
 
     std::u16string name;
     if (!read_wstr(pwszValueName, name)) return E_POINTER;
-    if (name.empty()) return SL_E_RIGHT_NOT_GRANTED;
+    if (name.empty()) return (HRESULT)0xD000000Du; /* HRESULT_FROM_NT(STATUS_INVALID_PARAMETER) */
 
     SLDATATYPE type = SL_DATA_NONE;
     std::vector<BYTE> data;
@@ -562,7 +562,7 @@ static WINAPI HRESULT tt_SLGetWindowsInformationDWORD(LPCWSTR pwszValueName, DWO
 
     std::u16string name;
     if (!read_wstr(pwszValueName, name)) return E_POINTER;
-    if (name.empty()) return SL_E_RIGHT_NOT_GRANTED;
+    if (name.empty()) return (HRESULT)0xD000000Du; /* HRESULT_FROM_NT(STATUS_INVALID_PARAMETER) */
 
     SLDATATYPE type = SL_DATA_NONE;
     std::vector<BYTE> data;

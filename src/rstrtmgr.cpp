@@ -684,7 +684,7 @@ static inline size_t align_up(size_t v, size_t a)
 
 static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlags, WCHAR *strSessionKey)
 {
-    if (dwSessionFlags != 0) return RM_ERR_BAD_ARGUMENTS;
+    (void)dwSessionFlags;   /* Windows ignores reserved dwSessionFlags */
     if (!pSessionHandle || !strSessionKey) return RM_ERR_BAD_ARGUMENTS;
     if (!tt_mem_writable(pSessionHandle, sizeof(DWORD))) return RM_ERR_NOACCESS;
     if (!tt_mem_writable(strSessionKey, (CCH_RM_SESSION_KEY_ + 1) * sizeof(WCHAR))) return RM_ERR_NOACCESS;

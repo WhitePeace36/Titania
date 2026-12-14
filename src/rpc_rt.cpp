@@ -1006,7 +1006,6 @@ static LONG from_string(const std::string &sb, void **out)
     *out = nullptr;
     std::string o, p, a, e, x;
     DWORD st = parse_string_binding(sb, &o, &p, &a, &e, &x);
-    if (st == RPC_S_INVALID_ENDPOINT_FORMAT) st = RPC_S_INVALID_STRING_BINDING;   /* an unclosed '[' only RpcStringBindingParse names so */
     if (st) return (LONG)st;
     Protseq ps = protseq_of(p, &st);
     if (ps == PS_NONE) return (LONG)st;

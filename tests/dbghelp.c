@@ -1890,7 +1890,7 @@ static void test_pdh_413(void)
         CHECK(pe->szInstanceName && !strcmp(pe->szInstanceName, "app"));
         CHECK(pe->dwInstanceIndex == 2);
         CHECK(pe->szCounterName && !strcmp(pe->szCounterName, "Working Set"));
-        CHECK(PdhParseCounterPathA("bad_path_without_slash", pe, &bsz, 0) == PDH_CSTATUS_BAD_COUNTERNAME);
+        CHECK(PdhParseCounterPathA("bad_path_without_slash", pe, &bsz, 0) == (PDH_STATUS)0xC0000BC4 /* PDH_INVALID_PATH */);
 
         PDH_COUNTER_PATH_ELEMENTS_W elw = { NULL, L"Processor", L"_Total", NULL, 0, L"% Processor Time" };
         WCHAR wpath[256] = {};
