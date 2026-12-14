@@ -528,47 +528,67 @@ public:
     HRESULT WINAPI GetType(DWORD *t) override
     {
         if (!t) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        *t = type;
+        DWORD v;
+        { tt::ScopedLock l(lock); v = type; }
+        *t = v;
         return S_OK;
     }
     HRESULT WINAPI GetColorCount(UINT *n) override
     {
         if (!n) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        *n = (UINT)colors.size();
+        UINT v;
+        { tt::ScopedLock l(lock); v = (UINT)colors.size(); }
+        *n = v;
         return S_OK;
     }
     HRESULT WINAPI GetColors(UINT n, WICColor *c, UINT *actual) override
     {
         if (!c || !actual) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        UINT k = std::min<UINT>(n, (UINT)colors.size());
-        if (k) memcpy(c, colors.data(), (size_t)k * 4);
+        WICColor stack_buf[256];
+        std::vector<WICColor> heap_buf;
+        UINT k = 0;
+        {
+            tt::ScopedLock l(lock);
+            k = std::min<UINT>(n, (UINT)colors.size());
+            if (k <= 256) {
+                if (k) memcpy(stack_buf, colors.data(), (size_t)k * sizeof(WICColor));
+            } else {
+                heap_buf.assign(colors.data(), colors.data() + k);
+            }
+        }
+        if (k) memcpy(c, k <= 256 ? stack_buf : heap_buf.data(), (size_t)k * sizeof(WICColor));
         *actual = k;
         return S_OK;
     }
     HRESULT WINAPI IsBlackWhite(BOOL *r) override
     {
         if (!r) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        *r = type == WICBitmapPaletteTypeFixedBW;
+        BOOL v;
+        { tt::ScopedLock l(lock); v = type == WICBitmapPaletteTypeFixedBW; }
+        *r = v;
         return S_OK;
     }
     HRESULT WINAPI IsGrayscale(BOOL *r) override
     {
         if (!r) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        *r = type == WICBitmapPaletteTypeFixedBW || type == WICBitmapPaletteTypeFixedGray4 || type == WICBitmapPaletteTypeFixedGray16 ||
-             type == WICBitmapPaletteTypeFixedGray256;
+        BOOL v;
+        {
+            tt::ScopedLock l(lock);
+            v = type == WICBitmapPaletteTypeFixedBW || type == WICBitmapPaletteTypeFixedGray4 || type == WICBitmapPaletteTypeFixedGray16 ||
+                type == WICBitmapPaletteTypeFixedGray256;
+        }
+        *r = v;
         return S_OK;
     }
     HRESULT WINAPI HasAlpha(BOOL *r) override
     {
         if (!r) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        *r = FALSE;
-        for (WICColor c : colors) if ((c >> 24) != 0xff) { *r = TRUE; break; }
+        BOOL v = FALSE;
+        {
+            tt::ScopedLock l(lock);
+            for (WICColor c : colors) if ((c >> 24) != 0xff) { v = TRUE; break; }
+        }
+        *r = v;
         return S_OK;
     }
 };

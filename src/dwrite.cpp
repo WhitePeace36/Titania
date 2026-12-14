@@ -838,8 +838,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
         constexpr UINT32 CHUNK = 128;
         UINT16 gin[CHUNK];
         DWRITE_GLYPH_METRICS_ mout[CHUNK];
-        for (UINT32 off = 0; off < n; off += CHUNK) {
-            UINT32 k = std::min(CHUNK, n - off);
+        for (UINT32 off = 0, k = 0; off < n; off += k) {
+            k = std::min(CHUNK, n - off);
             memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
             {
                 tt::ScopedLock l(data->lock);
@@ -876,8 +876,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
         constexpr UINT32 CHUNK = 256;
         UINT32 cpin[CHUNK];
         UINT16 gout[CHUNK];
-        for (UINT32 off = 0; off < n; off += CHUNK) {
-            UINT32 k = std::min(CHUNK, n - off);
+        for (UINT32 off = 0, k = 0; off < n; off += k) {
+            k = std::min(CHUNK, n - off);
             memcpy(cpin, cps + off, (size_t)k * sizeof(UINT32));
             {
                 tt::ScopedLock l(data->lock);
@@ -1006,8 +1006,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
         constexpr UINT32 CHUNK = 256;
         UINT16 gin[CHUNK];
         INT32 aout[CHUNK];
-        for (UINT32 off = 0; off < n; off += CHUNK) {
-            UINT32 k = std::min(CHUNK, n - off);
+        for (UINT32 off = 0, k = 0; off < n; off += k) {
+            k = std::min(CHUNK, n - off);
             memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
             {
                 tt::ScopedLock l(data->lock);
@@ -1206,6 +1206,7 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
 {
     (void)sideways;
     if (!sink || (n && !glyphs)) return E_INVALIDARG;
+    if (n > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     sink->SetFillMode(1 /* D2D1_FILL_MODE_WINDING */);
     std::vector<OutlineOp> ops;
     FLOAT pen = 0;
@@ -1213,36 +1214,39 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
     UINT16 gin[CHUNK];
     FLOAT ain[CHUNK];
     DWRITE_GLYPH_OFFSET_ oin[CHUNK];
-    for (UINT32 off = 0; off < n; off += CHUNK) {
-        UINT32 k = std::min(CHUNK, n - off);
+    for (UINT32 off = 0, k = 0; off < n; off += k) {
+        k = std::min(CHUNK, n - off);
         memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
         if (adv) memcpy(ain, adv + off, (size_t)k * sizeof(FLOAT));
         if (offs) memcpy(oin, offs + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_));
-        tt::ScopedLock l(data->lock);
-        FT_Face f = data->face;
-        FLOAT scale = em / (f->units_per_EM ? f->units_per_EM : 2048);
-        FT_Outline_Funcs fn = { ol_move, ol_line, ol_conic, ol_cubic, 0, 0 };
-        for (UINT32 i = 0; i < k; i++) {
-            if (FT_Load_Glyph(f, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP)) continue;
-            FLOAT advance = adv ? ain[i] : f->glyph->metrics.horiAdvance * scale;
-            if (rtl) pen -= advance;
-            if (f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
-                if (sims & 1) FT_Outline_Embolden(&f->glyph->outline, f->units_per_EM / 24);   /* DWRITE_FONT_SIMULATIONS_BOLD */
-                if (sims & 2) { FT_Matrix sl = { 0x10000, DWRITE_OBLIQUE_SLANT, 0, 0x10000 }; FT_Outline_Transform(&f->glyph->outline, &sl); }   /* OBLIQUE: ~12 degrees */
-                OutlineCtx c = { &ops, scale, pen + (offs ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0), offs ? -oin[i].ascenderOffset : 0, false, { 0, 0 } };
-                FT_Outline_Decompose(&f->glyph->outline, &fn, &c);
-                if (c.open) ops.push_back({ OutlineOp::END, {}, {}, {} });
+        {
+            tt::ScopedLock l(data->lock);
+            FT_Face f = data->face;
+            FLOAT scale = em / (f->units_per_EM ? f->units_per_EM : 2048);
+            FT_Outline_Funcs fn = { ol_move, ol_line, ol_conic, ol_cubic, 0, 0 };
+            for (UINT32 i = 0; i < k; i++) {
+                if (FT_Load_Glyph(f, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP)) continue;
+                FLOAT advance = adv ? ain[i] : f->glyph->metrics.horiAdvance * scale;
+                if (rtl) pen -= advance;
+                if (f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+                    if (sims & 1) FT_Outline_Embolden(&f->glyph->outline, f->units_per_EM / 24);   /* DWRITE_FONT_SIMULATIONS_BOLD */
+                    if (sims & 2) { FT_Matrix sl = { 0x10000, DWRITE_OBLIQUE_SLANT, 0, 0x10000 }; FT_Outline_Transform(&f->glyph->outline, &sl); }   /* OBLIQUE: ~12 degrees */
+                    OutlineCtx c = { &ops, scale, pen + (offs ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0), offs ? -oin[i].ascenderOffset : 0, false, { 0, 0 } };
+                    FT_Outline_Decompose(&f->glyph->outline, &fn, &c);
+                    if (c.open) ops.push_back({ OutlineOp::END, {}, {}, {} });
+                }
+                if (!rtl) pen += advance;
             }
-            if (!rtl) pen += advance;
         }
-    }
-    for (const OutlineOp &op : ops) {
-        switch (op.kind) {
-        case OutlineOp::BEGIN: sink->BeginFigure(op.p1, 0 /* FILLED */); break;
-        case OutlineOp::END: sink->EndFigure(1 /* CLOSED */); break;
-        case OutlineOp::LINE: sink->AddLines(&op.p1, 1); break;
-        case OutlineOp::BEZIER_OP: { BEZIER b = { op.p1, op.p2, op.p3 }; sink->AddBeziers(&b, 1); break; }
+        for (const OutlineOp &op : ops) {
+            switch (op.kind) {
+            case OutlineOp::BEGIN: sink->BeginFigure(op.p1, 0 /* FILLED */); break;
+            case OutlineOp::END: sink->EndFigure(1 /* CLOSED */); break;
+            case OutlineOp::LINE: sink->AddLines(&op.p1, 1); break;
+            case OutlineOp::BEZIER_OP: { BEZIER b = { op.p1, op.p2, op.p3 }; sink->AddBeziers(&b, 1); break; }
+            }
         }
+        ops.clear();
     }
     return S_OK;
 }
@@ -1854,8 +1858,8 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
     UINT16 gin[CHUNK];
     FLOAT ain[CHUNK];
     DWRITE_GLYPH_OFFSET_ oin[CHUNK];
-    for (UINT32 off = 0; off < run->glyphCount; off += CHUNK) {
-        UINT32 k = std::min(CHUNK, run->glyphCount - off);
+    for (UINT32 off = 0, k = 0; off < run->glyphCount; off += k) {
+        k = std::min(CHUNK, run->glyphCount - off);
         memcpy(gin, run->glyphIndices + off, (size_t)k * sizeof(UINT16));
         memcpy(ain, advances + off, (size_t)k * sizeof(FLOAT));
         if (run->glyphOffsets) memcpy(oin, run->glyphOffsets + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_));

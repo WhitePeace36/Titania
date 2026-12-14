@@ -186,8 +186,8 @@ void dwrite_kerning(FaceData *d, const UINT16 *glyphs, UINT32 n, INT32 *adjustme
     constexpr UINT32 CHUNK = 256;
     UINT16 gin[CHUNK + 1];
     INT32 aout[CHUNK];
-    for (UINT32 off = 0; off < n; off += CHUNK) {
-        UINT32 k = std::min(CHUNK, n - off);
+    for (UINT32 off = 0, k = 0; off < n; off += k) {
+        k = std::min(CHUNK, n - off);
         UINT32 copy_n = off + k < n ? k + 1 : k;
         memcpy(gin, glyphs + off, (size_t)copy_n * sizeof(UINT16));
         {
@@ -294,8 +294,8 @@ void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16
     if (!n) return;
     constexpr UINT32 CHUNK = 256;
     UINT16 nin[CHUNK], vout[CHUNK];
-    for (UINT32 off = 0; off < n; off += CHUNK) {
-        UINT32 k = std::min(CHUNK, n - off);
+    for (UINT32 off = 0, k = 0; off < n; off += k) {
+        k = std::min(CHUNK, n - off);
         memcpy(nin, nominal + off, (size_t)k * sizeof(UINT16));
         {
             tt::ScopedLock l(d->lock);

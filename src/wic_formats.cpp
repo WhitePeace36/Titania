@@ -481,7 +481,9 @@ public:
          * buffer comes from malloc (a std::vector that cannot allocate terminated the process) */
         size_t want;
         wic_buf raw;
-        if (!wic_alloc_size(srb, f.h, 1, &want) || !raw.alloc(want)) return E_OUTOFMEMORY;
+        if (!wic_alloc_size(srb, f.h, 1, &want)) return E_OUTOFMEMORY;
+        if (d.spp > 256u) return WINCODEC_ERR_BADIMAGE;
+        if (!raw.alloc(want)) return E_OUTOFMEMORY;
         UINT rps = std::min<UINT>(d.rps ? d.rps : f.h, f.h);
         auto decomp_strip = [&](uint64_t sidx, BYTE *o, size_t strip_want) -> HRESULT {
             if (sidx >= d.strips.size()) return S_OK;
@@ -502,7 +504,6 @@ public:
         };
         if (d.planar == 2) {
             if (d.bps != 8 && d.bps != 16 && d.bps != 32) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-            if (d.spp > 256) return WINCODEC_ERR_BADIMAGE;
             UINT bpc = d.bps / 8;
             uint64_t psrb64 = 0;
             if (__builtin_mul_overflow((uint64_t)f.w, (uint64_t)bpc, &psrb64) || !psrb64 || psrb64 > UINT32_MAX)
@@ -572,13 +573,13 @@ public:
             const BYTE *s = raw.p + (size_t)y * srb;
             BYTE *o = dst + (size_t)y * stride;
             if (d.photo == 2 && (d.bps == 1 || d.bps == 4)) {
-                auto sample_at = [&](size_t idx) -> BYTE {
-                    if (d.bps == 1) return ((s[idx >> 3] >> (7 - (idx & 7))) & 1) ? 255 : 0;
-                    UINT nib = (s[idx >> 1] >> ((idx & 1) ? 0 : 4)) & 0xf;
+                auto sample_at = [&](uint64_t idx) -> BYTE {
+                    if (d.bps == 1) return ((s[(size_t)(idx >> 3)] >> (7 - (idx & 7))) & 1) ? 255 : 0;
+                    UINT nib = (s[(size_t)(idx >> 1)] >> ((idx & 1) ? 0 : 4)) & 0xf;
                     return (BYTE)(nib * 0x11u);
                 };
                 for (UINT x = 0; x < f.w; x++) {
-                    size_t base = (size_t)x * d.spp;
+                    uint64_t base = (uint64_t)x * d.spp;
                     if (d.spp == 3) {
                         o[(size_t)3 * x] = sample_at(base + 2);
                         o[(size_t)3 * x + 1] = sample_at(base + 1);
