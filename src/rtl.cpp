@@ -30,8 +30,6 @@ struct RTL_BITMAP { ULONG SizeOfBitMap; TT_PAD64(pad) ULONG *Buffer; };
 
 template <class F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
 
-std::u16string from_us(const UNICODE_STRING *s) { return s && s->Buffer ? std::u16string((const char16_t *)s->Buffer, s->Length / 2) : std::u16string(); }
-
 /* ---- civil dates (proleptic Gregorian, days since 1601-01-01) ---- */
 bool leap(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
 const int month_days[2][12] = { { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }, { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 } };
@@ -762,11 +760,14 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNIC
     USHORT len = src->Length;
     if (alloc) {
         if ((ULONG)len + 2u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
+        if (len >= 2 && !src->Buffer) return (NTSTATUS)0xC0000005;
         WCHAR *b = (WCHAR *)tt_heap_alloc(len + 2u, false);
         if (!b) return ST_NO_MEMORY;
         dst->Buffer = b; dst->MaximumLength = (USHORT)(len + 2u);
-    } else if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
-    if (len >= 2 && (!src->Buffer || !dst->Buffer)) return (NTSTATUS)0xC0000005;
+    } else {
+        if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
+        if (len >= 2 && (!src->Buffer || !dst->Buffer)) return (NTSTATUS)0xC0000005;
+    }
     for (USHORT i = 0; i < len / 2; i++) dst->Buffer[i] = tt_upcase16_hot(src->Buffer[i]);
     if (alloc) dst->Buffer[len / 2] = 0;
     dst->Length = len;

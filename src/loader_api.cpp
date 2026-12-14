@@ -385,7 +385,7 @@ static void unload_module(tt_module *m)
                 if (!ch) { nul = true; break; }
             }
             if (!nul) break;
-            tt_module *dep = tt::find_module_by_name_locked(import_dll_name(&c, dllbuf));
+            tt_module *dep = find_live_module_by_name_locked(import_dll_name(&c, dllbuf));
             if (dep && dep != m) release_module(dep);
         }
     }

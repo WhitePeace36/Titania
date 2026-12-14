@@ -365,6 +365,13 @@ static void test_ldr_and_rtl_hardening(HMODULE ntdll)
         CHECK(pUp(&dst, &src, TRUE) == ST_BUFFER_OVERFLOW);
         src.Length = 0xFFFE;
         CHECK(pDown(&dst, &src, TRUE) == ST_BUFFER_OVERFLOW);
+        /* src->Buffer == NULL with alloc == TRUE must fail before allocating or clobbering dst */
+        USTR null_src = { 8, 8, NULL };
+        dst.Buffer = (WCHAR *)(ULONG_PTR)0x2; dst.Length = 0x1111; dst.MaximumLength = 0x2222;
+        CHECK(pUp(&dst, &null_src, TRUE) == ST_ACCESS_VIOLATION);
+        CHECK(dst.Buffer == (WCHAR *)(ULONG_PTR)0x2 && dst.MaximumLength == 0x2222);
+        CHECK(pDown(&dst, &null_src, TRUE) == ST_ACCESS_VIOLATION);
+        CHECK(dst.Buffer == (WCHAR *)(ULONG_PTR)0x2 && dst.MaximumLength == 0x2222);
     }
 
     /* RtlIntegerToUnicodeString / RtlInt64ToUnicodeString: odd MaximumLength == Length + 1 against guard page, NULL Buffer, bad s */

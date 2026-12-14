@@ -88,7 +88,8 @@ NTSTATUS int_to_char(uint64_t v, ULONG base, ULONG length, char *out)
     if (len > length) return ST_BUFFER_OVERFLOW;
     NTSTATUS pst = 0;
     ULONG copy = len < length ? len + 1 : len;
-    if (!out || !tt_probe_write_range(out, copy, &pst)) return ST_ACCESS_VIOLATION;
+    if (!out) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(out, copy, &pst)) return pst;
     memcpy(out, p, copy);
     return ST_SUCCESS;
 }
@@ -98,13 +99,15 @@ NTSTATUS int_to_ustr(uint64_t v, ULONG base, UNICODE_STRING *s)
 {
     if (!valid_base(&base)) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    if (!s || !tt_probe_write_range(s, sizeof(*s), &pst)) return ST_ACCESS_VIOLATION;
+    if (!s) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(s, sizeof(*s), &pst)) return pst;
     char buf[66], *p = ulong_text(v, base, buf + sizeof buf);
     USHORT len = (USHORT)(buf + sizeof buf - 1 - p);
     USHORT byte_len = (USHORT)(len * 2);
     s->Length = byte_len;
     if ((ULONG)byte_len + 2u > s->MaximumLength) return ST_BUFFER_OVERFLOW;
-    if (!s->Buffer || !tt_probe_write_range(s->Buffer, (size_t)byte_len + 2u, &pst)) return ST_ACCESS_VIOLATION;
+    if (!s->Buffer) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(s->Buffer, (size_t)byte_len + 2u, &pst)) return pst;
     for (USHORT i = 0; i <= len; i++) s->Buffer[i] = (WCHAR)(unsigned char)p[i];
     return ST_SUCCESS;
 }
@@ -216,7 +219,8 @@ static WINAPI NTSTATUS tt_RtlLargeIntegerToChar(const ULONGLONG *v, ULONG base, 
 {
     ULONGLONG val = 0;
     NTSTATUS pst = 0;
-    if (!v || !tt_probe_read_val(v, &val, &pst)) return ST_ACCESS_VIOLATION;
+    if (!v) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_read_val(v, &val, &pst)) return pst;
     return int_to_char(val, base, length, out);
 }
 static WINAPI NTSTATUS tt_RtlIntegerToUnicodeString(ULONG v, ULONG base, UNICODE_STRING *s) { return int_to_ustr(v, base, s); }
@@ -232,11 +236,14 @@ static WINAPI NTSTATUS tt_RtlDowncaseUnicodeString(UNICODE_STRING *dst, const UN
     USHORT len = src->Length;
     if (alloc) {
         if ((ULONG)len + 2u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
+        if (len >= 2 && !src->Buffer) return ST_ACCESS_VIOLATION;
         WCHAR *b = (WCHAR *)tt_heap_alloc(len + 2u, false);
         if (!b) return ST_NO_MEMORY;
         dst->Buffer = b; dst->MaximumLength = (USHORT)(len + 2u);
-    } else if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
-    if (len >= 2 && (!src->Buffer || !dst->Buffer)) return ST_ACCESS_VIOLATION;
+    } else {
+        if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
+        if (len >= 2 && (!src->Buffer || !dst->Buffer)) return ST_ACCESS_VIOLATION;
+    }
     for (USHORT i = 0; i < len / 2; i++) dst->Buffer[i] = wdown(src->Buffer[i]);
     if (alloc) dst->Buffer[len / 2] = 0;
     dst->Length = len;

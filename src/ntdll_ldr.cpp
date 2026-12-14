@@ -519,8 +519,9 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
                     v = v * 16 + (ULONG)d;
                 }
             }
-            if (data && tt_probe_write_range(data, sizeof v, &pst)) memcpy(data, &v, sizeof v);
-            else st = ST_ACCESS_VIOLATION;
+            if (!data) st = ST_ACCESS_VIOLATION;
+            else if (!tt_probe_write_range(data, sizeof v, &pst)) st = pst;
+            else memcpy(data, &v, sizeof v);
         }
     } else {
         st = tt_nt_query_value_key_internal(hk, &vs, 2, buf.data(), (ULONG)buf.size() - 2, &got);
@@ -528,8 +529,9 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
             ULONG len = *(ULONG *)(buf.data() + 8);
             if (out_size) *out_size = len;
             if (!st && len) {
-                if (data && tt_probe_write_range(data, len, &pst)) memcpy(data, buf.data() + 12, len);
-                else st = ST_ACCESS_VIOLATION;
+                if (!data) st = ST_ACCESS_VIOLATION;
+                else if (!tt_probe_write_range(data, len, &pst)) st = pst;
+                else memcpy(data, buf.data() + 12, len);
             }
         }
     }

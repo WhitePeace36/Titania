@@ -4329,7 +4329,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                     if (id->Size) {
                         for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)rva(m, id->VirtualAddress); d->Name && d->FirstThunk; d++) {
                             const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
-                            if (tt_module *dep = tt::find_module_by_name_locked(dll); dep && dep != m) release_module(dep);
+                            if (tt_module *dep = find_live_module_by_name_locked(dll); dep && dep != m) release_module(dep);
                         }
                     }
                     m->imports_bound = false;
@@ -5769,7 +5769,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
     const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (id->Size && m->imports_bound)   /* not a program loaded as a library, nor the redirected 32-bit Steam client */
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
-            tt_module *dep = tt::find_module_by_name_locked(import_dll_name(m, (const char *)rva(m, d->Name)));
+            tt_module *dep = find_live_module_by_name_locked(import_dll_name(m, (const char *)rva(m, d->Name)));
             if (dep && !init_module_rec(dep, visiting)) { deps_ok = false; dep_status = dep->init_status; }
         }
     visiting.pop_back();
