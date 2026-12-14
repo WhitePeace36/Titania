@@ -705,11 +705,13 @@ struct MsvcDemangler {
         bool is_ctor = false, is_dtor = false, is_conv = false;
         if (sub.p[0] == '?') {
             sub.p++;
+            if (!*sub.p) return fail();
             char c = *sub.p++;
             if (c == '0') { is_ctor = true; base = "`ctor'"; }
             else if (c == '1') { is_dtor = true; base = "`dtor'"; }
             else if (c == 'B') { is_conv = true; base = "operator"; }
             else if (c == '_') {
+                if (!*sub.p) return fail();
                 char c2 = *sub.p++;
                 const char *nm = sub.op_name(true, c2);
                 if (!nm) return fail();
@@ -1084,6 +1086,7 @@ struct MsvcDemangler {
             if (!ok) return fail_t();
             return { elem.left + " ", dims + elem.right };
         }
+        if (!*p) return fail_t();
         char c = *p++;
         switch (c) {
         case 'C': return { "signed char", "" };
@@ -1100,6 +1103,7 @@ struct MsvcDemangler {
         case 'O': return { "long double", "" };
         case 'X': return { "void", "" };
         case '_':
+            if (!*p) return fail_t();
             switch (*p++) {
             case 'D': return { "__int8", "" };
             case 'E': return { "unsigned __int8", "" };
@@ -1159,8 +1163,10 @@ struct MsvcDemangler {
             else if (c == '1') { is_dtor = true; }
             else if (c == 'B') { is_conv = true; }
             else if (c == '_') {
+                if (!*p) return fail();
                 char c2 = *p++;
                 if (c2 == 'R') {
+                    if (!*p) return fail();
                     char r = *p++;
                     if (r == '0') {
                         DType dt = parse_datatype();
@@ -1174,6 +1180,7 @@ struct MsvcDemangler {
                     else if (r == '4') sym_name = "`RTTI Complete Object Locator'";
                     else return fail();
                 } else if (c2 == '_') {
+                    if (!*p) return fail();
                     char c3 = *p++;
                     if (c3 == 'K') {
                         std::string lit = identifier();
@@ -1214,6 +1221,7 @@ struct MsvcDemangler {
         if (flags & UNDF_NAME_ONLY) return full_name;
 
         /* Storage / access class */
+        if (!*p) return fail();
         char sc = *p++;
         /* Data members / globals: '0'..'4', '6', '7' */
         if (sc >= '0' && sc <= '4') {
@@ -1277,6 +1285,7 @@ struct MsvcDemangler {
         bool has_this = false, is_thunk = false;
         if (sc == '$') {
             is_thunk = true;
+            if (!*p) return fail();
             char tc = *p++;
             if (tc == 'B') {
                 std::string off = parse_uint();

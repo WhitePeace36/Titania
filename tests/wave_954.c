@@ -255,6 +255,26 @@ static void test_undec(void)
     CHECK(pUW(L"?foo@@YAHH@Z", wout, 1, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER && wout[0] == 0);
     CHECK(pUW(NULL, wout, 64, 0) == 0 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
     CHECK(pUW(L"?foo@@YAHH@Z", NULL, 64, 0) == 20 && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* Guard-page truncated mangled inputs must never read past NUL */
+    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(pg != NULL);
+    if (pg) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp));
+        static const char *const truncs[] = {
+            "?foo@@YKH_", "?foo@@YKHPA", "?foo@@YKHV??_",
+            "?foo@@", "?foo@@$", "?$?", "?$?_", "??_", "??_R", "??__"
+        };
+        for (size_t i = 0; i < sizeof(truncs) / sizeof(truncs[0]); i++) {
+            size_t len = strlen(truncs[i]) + 1;
+            char *p = (char *)(pg + 4096 - len);
+            memcpy(p, truncs[i], len);
+            DWORD r = pUA(p, aout, sizeof aout, 0);
+            CHECK(r > 0);
+        }
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
 }
 
 /* ---- 6. Version Info 16-bit ANSI ---- */
