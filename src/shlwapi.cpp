@@ -70,7 +70,9 @@ static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
         while (a[fa + za] == '0') za++;
         while (b[fb + zb] == '0') zb++;
         if (za == zb) continue;
-        if (cmp(nullptr, flags, a, (int)ta, b, (int)tb, nullptr, nullptr, 0) != 2) break;   /* they differ before: the usual order */
+        size_t na = ta - (fa + za), nb = tb - (fb + zb);
+        if (((fa || fb) && cmp(nullptr, flags, a, (int)fa, b, (int)fb, nullptr, nullptr, 0) != 2) ||
+            na != nb || (na && memcmp(a + fa + za, b + fb + zb, na * sizeof(WCHAR)) != 0)) break;   /* they differ before: the usual order */
         return za > zb ? -1 : 1;
     }
     /* Windows collation sorts UTF-16 surrogates (e.g. supplementary emoji) after BMP digits/letters */
