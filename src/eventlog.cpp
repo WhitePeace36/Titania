@@ -541,7 +541,8 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     std::vector<uint8_t> local_buf;
-    DWORD err = 0, out_needed = 0;
+    DWORD err = 0, out_needed = 0, new_next = 0, new_next_off = 0;
+    bool update_cursor = false;
     {
         tt::ScopedLock pl(e->m);
         LogFile f;
@@ -574,7 +575,7 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
                 if (!done) {
                     out_needed = (DWORD)out.size();
                     err = ERROR_INSUFFICIENT_BUFFER;
-                    e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off;
+                    new_next = r; new_next_off = off; update_cursor = true;
                 }
                 break;
             }
@@ -583,10 +584,14 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
             if (fwd) { off += (DWORD)v.size(); if (++r >= end) break; }
             else { if (r-- == oldest) break; DWORD tail; if (!pread_all(f.fd, &tail, 4, off - 4) || tail > off - f.h.StartOffset) break; off -= tail; }
         }
-        if (!err) { e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off; }
+        if (!err) { new_next = r; new_next_off = off; update_cursor = true; }
     }
     if (err == ERROR_INSUFFICIENT_BUFFER) {
         *read = 0; *needed = out_needed;
+        if (update_cursor) {
+            tt::ScopedLock pl(e->m);
+            e->started = true; e->last_fwd = fwd; e->next = new_next; e->next_off = new_next_off;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
@@ -597,6 +602,10 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
             return FALSE;
         }
         memcpy(buf, local_buf.data(), local_buf.size());
+    }
+    if (update_cursor) {
+        tt::ScopedLock pl(e->m);
+        e->started = true; e->last_fwd = fwd; e->next = new_next; e->next_off = new_next_off;
     }
     *read = (DWORD)local_buf.size(); *needed = 0;
     return TRUE;

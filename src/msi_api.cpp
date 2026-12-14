@@ -302,7 +302,22 @@ static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
     Ptr<Record> rec = get<Record>(hrec, O_RECORD);
     if (!rec) return (mode < -1 || mode > 11) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE;
     if (mode < -1 || mode > 11) return ERROR_INVALID_DATA;
-    if (rh) return r_view_modify(rh, mode, rec.get());
+    if (rh) {
+        Record copy(rec->count());
+        {
+            tt::ScopedLock rl(rec->lock);
+            copy.f = rec->f;
+            copy.host = rec->host;
+        }
+        UINT r = r_view_modify(rh, mode, &copy);
+        {
+            tt::ScopedLock rl(rec->lock);
+            rec->f = std::move(copy.f);
+            rec->host = copy.host;
+        }
+        copy.host = 0;
+        return r;
+    }
     tt::ScopedLock rl(rec->lock);
     if ((mode == 0 || mode == 2) && !rec->row && rec->join_rows.empty()) return E_FUNCTION_FAILED;   /* not a fetched record */
     return view_modify(v.get(), mode, rec.get());

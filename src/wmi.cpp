@@ -44,17 +44,31 @@ using namespace ttwmi;
 /* ------------------------------------------------------------------ data model */
 
 namespace {
+struct VarBox {
+    VARIANT v;
+    VarBox() { tt_VariantInit(&v); }
+    explicit VarBox(VARIANT &&own) noexcept : v(own) { tt_VariantInit(&own); }
+    VarBox(const VarBox &) = delete;
+    VarBox &operator=(const VarBox &) = delete;
+    ~VarBox() { tt_VariantClear(&v); }
+    static std::shared_ptr<const VarBox> copy_of(const VARIANT &src)
+    {
+        VARIANT c; tt_VariantInit(&c);
+        tt_VariantCopy(&c, &src);
+        return std::make_shared<VarBox>(std::move(c));
+    }
+    static std::shared_ptr<const VarBox> take(VARIANT &own)
+    {
+        return std::make_shared<VarBox>(std::move(own));
+    }
+};
 struct qual_item {
     std::string name;
-    VARIANT val;
+    std::shared_ptr<const VarBox> val;
     LONG flavor = WBEM_FLAVOR_ORIGIN_PROPAGATED;
-    qual_item() { tt_VariantInit(&val); }
-    qual_item(std::string n, const VARIANT &v, LONG fl) : name(std::move(n)), flavor(fl) { tt_VariantInit(&val); tt_VariantCopy(&val, &v); }
-    qual_item(const qual_item &o) : name(o.name), flavor(o.flavor) { tt_VariantInit(&val); tt_VariantCopy(&val, &o.val); }
-    qual_item &operator=(const qual_item &o) { if (this != &o) { name = o.name; flavor = o.flavor; tt_VariantCopy(&val, &o.val); } return *this; }
-    qual_item(qual_item &&o) noexcept : name(std::move(o.name)), val(o.val), flavor(o.flavor) { tt_VariantInit(&o.val); }
-    qual_item &operator=(qual_item &&o) noexcept { if (this != &o) { tt_VariantClear(&val); name = std::move(o.name); val = o.val; flavor = o.flavor; tt_VariantInit(&o.val); } return *this; }
-    ~qual_item() { tt_VariantClear(&val); }
+    qual_item() = default;
+    qual_item(std::string n, const VARIANT &v, LONG fl) : name(std::move(n)), val(VarBox::copy_of(v)), flavor(fl) {}
+    qual_item(std::string n, std::shared_ptr<const VarBox> v, LONG fl) : name(std::move(n)), val(std::move(v)), flavor(fl) {}
 };
 struct prop {
     std::string name;
@@ -2177,14 +2191,7 @@ public:
 class Context final : public tt::Com<Context, IWbemContext> {
     struct entry {
         std::u16string name;
-        VARIANT val;
-        entry() { tt_VariantInit(&val); }
-        entry(std::u16string n, const VARIANT &v) : name(std::move(n)) { tt_VariantInit(&val); tt_VariantCopy(&val, &v); }
-        entry(const entry &o) : name(o.name) { tt_VariantInit(&val); tt_VariantCopy(&val, &o.val); }
-        entry &operator=(const entry &o) { if (this != &o) { name = o.name; tt_VariantCopy(&val, &o.val); } return *this; }
-        entry(entry &&o) noexcept : name(std::move(o.name)), val(o.val) { tt_VariantInit(&o.val); }
-        entry &operator=(entry &&o) noexcept { if (this != &o) { tt_VariantClear(&val); name = std::move(o.name); val = o.val; tt_VariantInit(&o.val); } return *this; }
-        ~entry() { tt_VariantClear(&val); }
+        std::shared_ptr<const VarBox> val;
     };
     pthread_mutex_t lock_;
     std::vector<entry> entries_;
@@ -2237,7 +2244,7 @@ public:
         snap = entries_[iter_++];
         pthread_mutex_unlock(&lock_);
         HRESULT hr = S_OK;
-        if (val) { tt_VariantInit(val); hr = tt_VariantCopy(val, &snap.val); }
+        if (val) { tt_VariantInit(val); hr = snap.val ? tt_VariantCopy(val, &snap.val->v) : S_OK; }
         if (SUCCEEDED(hr) && name) *name = bstr(snap.name);
         return hr;
     }
@@ -2254,24 +2261,21 @@ public:
         VARIANT copy; tt_VariantInit(&copy);
         HRESULT hr = variant_copy_ind(&copy, val);
         if (FAILED(hr)) return hr;
+        auto box = VarBox::take(copy);
         std::u16string key((const char16_t *)name);
-        VARIANT old; tt_VariantInit(&old);
+        std::shared_ptr<const VarBox> old;
         pthread_mutex_lock(&lock_);
         bool found = false;
         for (entry &e : entries_) {
             if (ieq_u16(e.name, key)) {
-                old = e.val;
-                e.val = copy;
+                old = std::move(e.val);
+                e.val = std::move(box);
                 found = true;
                 break;
             }
         }
-        if (!found) {
-            entry ne; ne.name = std::move(key); ne.val = copy;
-            entries_.push_back(std::move(ne));
-        }
+        if (!found) entries_.push_back({ std::move(key), std::move(box) });
         pthread_mutex_unlock(&lock_);
-        tt_VariantClear(&old);
         return S_OK;
     }
     HRESULT WINAPI GetValue(LPCWSTR name, LONG flags, VARIANT *val) override
@@ -2291,7 +2295,7 @@ public:
         pthread_mutex_unlock(&lock_);
         if (!found) return WBEM_E_NOT_FOUND;
         tt_VariantInit(val);
-        return tt_VariantCopy(val, &snap.val);
+        return snap.val ? tt_VariantCopy(val, &snap.val->v) : S_OK;
     }
     HRESULT WINAPI DeleteValue(LPCWSTR name, LONG flags) override
     {
@@ -3114,7 +3118,7 @@ HRESULT WINAPI QualifierSet::Get(LPCWSTR name, LONG flags, VARIANT *val, LONG *f
     unlock();
     if (!found) return WBEM_E_NOT_FOUND;
     HRESULT hr = S_OK;
-    if (val) { tt_VariantInit(val); hr = tt_VariantCopy(val, &snap.val); }
+    if (val) { tt_VariantInit(val); hr = snap.val ? tt_VariantCopy(val, &snap.val->v) : S_OK; }
     if (SUCCEEDED(hr) && flavor) *flavor = snap.flavor;
     return hr;
 }
@@ -3124,27 +3128,24 @@ HRESULT WINAPI QualifierSet::Put(LPCWSTR name, VARIANT *val, LONG flavor)
     VARIANT copy; tt_VariantInit(&copy);
     HRESULT hr = variant_copy_ind(&copy, val);
     if (FAILED(hr)) return hr;
+    auto box = VarBox::take(copy);
     std::string n = u8(name);
-    VARIANT old; tt_VariantInit(&old);
+    std::shared_ptr<const VarBox> old;
     lock();
     auto *items = vec_locked();
-    if (!items) { unlock(); tt_VariantClear(&copy); return WBEM_E_NOT_FOUND; }
+    if (!items) { unlock(); return WBEM_E_NOT_FOUND; }
     bool found = false;
     for (qual_item &q : *items) {
         if (ieq(q.name, n)) {
-            old = q.val;
-            q.val = copy;
+            old = std::move(q.val);
+            q.val = std::move(box);
             q.flavor = flavor;
             found = true;
             break;
         }
     }
-    if (!found) {
-        qual_item qi; qi.name = std::move(n); qi.val = copy; qi.flavor = flavor;
-        items->push_back(std::move(qi));
-    }
+    if (!found) items->emplace_back(std::move(n), std::move(box), flavor);
     unlock();
-    tt_VariantClear(&old);
     return S_OK;
 }
 HRESULT WINAPI QualifierSet::Delete(LPCWSTR name)
@@ -3197,7 +3198,7 @@ HRESULT WINAPI QualifierSet::Next(LONG flags, BSTR *name, VARIANT *val, LONG *fl
     snap = (*items)[iter_++];
     unlock();
     HRESULT hr = S_OK;
-    if (val) { tt_VariantInit(val); hr = tt_VariantCopy(val, &snap.val); }
+    if (val) { tt_VariantInit(val); hr = snap.val ? tt_VariantCopy(val, &snap.val->v) : S_OK; }
     if (SUCCEEDED(hr) && name) {
         *name = bstr_u8(snap.name);
         if (!*name) { if (val) tt_VariantClear(val); hr = WBEM_E_OUT_OF_MEMORY; }
@@ -3748,7 +3749,8 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     pthread_mutex_unlock(&c->svc->async_lock_);
                     if (cancelled) { c->final_hr = WBEM_E_CALL_CANCELLED; break; }
                     c->cur = new ClassObject(std::move((*c->objs)[i]));
-                    c->sink->Indicate(1, &c->cur);
+                    IWbemClassObject *o = c->cur;
+                    c->sink->Indicate(1, &o);
                     c->cur->Release();
                     c->cur = nullptr;
                 }
@@ -3760,13 +3762,16 @@ class Services final : public tt::Com<Services, IWbemServices> {
         if (ctx.cur) { ctx.cur->Release(); ctx.cur = nullptr; }
         unlink_async_op(op);
 
-        struct DoneCtx { IWbemObjectSink *sink; HRESULT hr; bool send_status; };
-        DoneCtx dctx{ sink, ctx.final_hr, ok };
+        if (ok) {
+            struct StatusCtx { IWbemObjectSink *sink; HRESULT hr; } sctx{ sink, ctx.final_hr };
+            tt_seh_guard([](void *arg) {
+                StatusCtx *s = (StatusCtx *)arg;
+                s->sink->SetStatus(WBEM_STATUS_COMPLETE, s->hr, nullptr, nullptr);
+            }, &sctx, nullptr, nullptr, &ex);
+        }
         tt_seh_guard([](void *arg) {
-            DoneCtx *d = (DoneCtx *)arg;
-            if (d->send_status) d->sink->SetStatus(WBEM_STATUS_COMPLETE, d->hr, nullptr, nullptr);
-            d->sink->Release();
-        }, &dctx, nullptr, nullptr, &ex);
+            ((IWbemObjectSink *)arg)->Release();
+        }, sink, nullptr, nullptr, &ex);
     }
 public:
     explicit Services(bool cimv2, std::string ns = "ROOT\\CIMV2") : cimv2_(cimv2), ns_(std::move(ns)) { init_recursive_mutex(&async_lock_); }
@@ -3899,13 +3904,16 @@ public:
         }, &ctx, nullptr, nullptr, &ex);
         if (co) co->Release();
         unlink_async_op(op);
-        struct DoneCtx { IWbemObjectSink *sink; HRESULT hr; bool send_status; };
-        DoneCtx dctx{ sink, ctx.final_hr, ok };
+        if (ok) {
+            struct StatusCtx { IWbemObjectSink *sink; HRESULT hr; } sctx{ sink, ctx.final_hr };
+            tt_seh_guard([](void *arg) {
+                StatusCtx *s = (StatusCtx *)arg;
+                s->sink->SetStatus(WBEM_STATUS_COMPLETE, s->hr, nullptr, nullptr);
+            }, &sctx, nullptr, nullptr, &ex);
+        }
         tt_seh_guard([](void *arg) {
-            DoneCtx *d = (DoneCtx *)arg;
-            if (d->send_status) d->sink->SetStatus(WBEM_STATUS_COMPLETE, d->hr, nullptr, nullptr);
-            d->sink->Release();
-        }, &dctx, nullptr, nullptr, &ex);
+            ((IWbemObjectSink *)arg)->Release();
+        }, sink, nullptr, nullptr, &ex);
         return S_OK;
     }
     HRESULT WINAPI PutClass(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
