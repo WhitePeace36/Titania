@@ -157,8 +157,8 @@ then pick it as the game's Wine version. What Lutris then does with it:
   Titania's C:), but only when Wine has no `c:` there: a Wine prefix's own links are left alone, and winetricks then
   works on Wine's C:, not Titania's. Without a Wine prefix there yet (a fresh `~/.wine`), the tool makes the links and
   logs it: a Wine prefix made there later finds them and shares Titania's C:. It tells a 64-bit prefix by `windows/syswow64` there: each prefix has that
-  name as a link to `SysWOW64` (Windows programs' directory listings do not show it). The Windows version verbs (`win10`, ...) run `winecfg -v`, which does nothing
-  (Titania's prefix reports Windows 10); verbs that install DLLs or runtimes are not checked (Titania installs
+  name as a link to `SysWOW64` (Windows programs' directory listings do not show it). The Windows version verbs (`win10`, `win11`, ...) run `winecfg -v`, which does nothing
+  (Titania's prefix reports Windows 11 24H2, `10.0.26100`); verbs that install DLLs or runtimes are not checked (Titania installs
   runtimes itself).
 - Lutris' `WINEDLLOVERRIDES` is not read (Titania's is `TITANIA_DLLOVERRIDES`).
 

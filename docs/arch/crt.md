@@ -158,7 +158,7 @@ MSXML 6.0 has no entry. Windows Vista and later ship it as an operating system c
 6.30), and Microsoft never offered a redistributable for them: the 6.0 SP1 packages (`msxml6_x64.msi`/`_x86.msi`) are
 gone from Microsoft's servers, and the only ones still served, the 6.0 SP2 security update KB2758696 for Windows XP and
 Server 2003, end at their first action (`SkipInstallCA`, "This package is not supported on this operating system")
-on any `VersionNT > 502`, so also on the Windows 10 Titania reports. MSXML 6.0 is Titania's builtin.
+on any `VersionNT > 502`, so also on the Windows 11 24H2 (`10.0.26100`) Titania reports. MSXML 6.0 is Titania's builtin.
 
 ## .NET Framework
 

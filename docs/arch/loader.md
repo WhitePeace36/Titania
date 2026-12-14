@@ -115,7 +115,7 @@ resolves imports, applies section protections, and handles:
   Exception: ntdll's `Nt`/`Zw` system calls, which resolve everywhere to Windows-style stubs in the image
   ([process.md](process.md#direct-system-calls-srcsyscallcpp)).
   Wine-internal names (`wine_*`, `__wine_*`, `wglWine*`) are resolved but never listed.
-- **System DLL files.** Every builtin-only DLL Windows 10 has in system32 exists there as a file
+- **System DLL files.** Every builtin-only DLL Windows 10/11 has in system32 exists there as a file
   (`tt_builtin_image_file`, written by `tt_builtin_images_install` after the system call setup; x86:
   SysWOW64): the image as memory has it, each section's data at its RVA, sparse. Headers (ImageBase apart),
   and on x86-64 the export directory, thunks, ntdll's system call stubs and kernelbase's page are the same

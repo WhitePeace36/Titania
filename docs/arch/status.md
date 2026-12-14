@@ -1,9 +1,6 @@
 # Status and roadmap
 
-**Working and tested** (`make check`: 148 test programs, about 300 checks in `tests/run_tests.sh`
-(counted 2026-12-03);
-a Wayland session adds the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel
-checks on Weston; `make check32` runs the suite as 32-bit programs):
+**Working and tested** (`make check`: **611** test programs, **837** checks in `tests/run_tests.sh` as of 2026-12-14 / Wave 1000, plus **47,602** live Windows 11 `10.0.26100` Oracle & Sweep Pack 1–24 probes at **99.64% x64 / 99.54% x86** across all 24 Sweep Packs; a Wayland session adds the window, GDI, OpenGL, Vulkan and Direct3D tests with screenshot pixel checks on Weston/KWin; `make check32` runs the suite as 32-bit programs):
 - PE loading and CRT.
 - Threads and all sync primitives.
 - Files and case-insensitive paths.
@@ -51,11 +48,11 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   share flags (`fopen` `_SH_DENYNO`, `fopen_s` `_SH_SECURE`, `_O_TEMPORARY` with DELETE access).
 - `SuspendThread`: a real-time signal stops the thread in a handler that saves its CONTEXT
   (`GetThreadContext`/`SetThreadContext` work on it) until `ResumeThread`.
-- System calls the program makes itself (`syscall.cpp`): a `syscall`/`int 0x2e` with Windows 10's numbers
+- System calls the program makes itself (`syscall.cpp`): a `syscall`/`int 0x2e` with Windows 11 `10.0.26100` numbers
   in the program's code (Syscall User Dispatch, Linux 5.11+), ntdll's `Nt`/`Zw` exports as Windows' stubs
   (numbers readable, copies and indirect calls work), WOW64's `call fs:[0xC0]` in 32-bit programs.
 - ProcessInstrumentationCallback (`instrcb.cpp`, x86-64): called after ntdll's system call stubs, direct system
-  calls, exception and APC dispatch and a new thread's start, as Windows 10; also set in another process.
+  calls, exception and APC dispatch and a new thread's start, matching Windows 10/11; also set in another process.
 - ntdll system calls (`ntdll.cpp`), MSXML (`msxml.cpp`), OLE Automation, security, CNG,
   crypt32, DPAPI, shlwapi, rpcrt4. `GetProcAddress(kernel32, ...)` refuses names Windows
   exports only from kernelbase/API sets (`kernelbase_only.inc`, generated from Wine's specs).
@@ -107,11 +104,13 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   sets), LockRegion (returns STG_E_INVALIDFUNCTION as for docfiles), OLE links (OleCreateLink*).
   Two deny-none writers committing at the same moment are not locked against each other (Windows
   uses range locks); the header check catches only commits that finished first.
+- **Windows Services (`services.cpp`)**: standard Windows services (`Winmgmt`, `RpcSs`, `EventLog`, `Audiosrv`, `Schedule`, etc.) plus real installed user-mode services (`CreateService`, MSI `InstallServices`/`StartServices`/`StopServices`/`DeleteServices`, `sc.exe`). Config persists in `<prefix>/services/<name>.conf` and `HKLM\SYSTEM\CurrentControlSet\Services`; `StartService` spawns the service's Windows `.exe` with `TITANIA_SERVICE=<name>`, `StartServiceCtrlDispatcher` runs `ServiceMain`, `ControlService` dispatches to `HandlerEx` over a private Unix socket, and `SetServiceStatus`/`QueryServiceStatusEx` share live state across processes. Caveat: `SERVICE_AUTO_START` user services do not auto-boot on prefix startup (they start when `StartService` / MSI `StartServices` / `sc start` is called), and `.sys` kernel/filesystem drivers cannot be loaded in user space.
 - **DirectStorage**: Microsoft's own `dstorage.dll`/`dstoragecore.dll` (1.2.3 and 1.4.0, shipped
   beside the game) on Titania's file I/O and VKD3D-Proton, which decompresses GDeflate on the GPU
-  (metacommand); the CPU fallback works too. Titania reports Windows 10, so the Windows 11 IoRing
-  path stays unused. 1 GiB to memory: ~4.4 GB/s cold like `ReadFile`, ~8 GB/s warm (`ReadFile`
-  ~14 GB/s).
+  (metacommand); the CPU fallback works too. Even on Windows 11 24H2 (`10.0.26100`), IoRing is not
+  implemented yet so DirectStorage uses its threadpool/overlapped-I/O path. 1 GiB to memory: ~4.4 GB/s
+  cold like `ReadFile`, ~8 GB/s warm (`ReadFile` ~14 GB/s).
+- **Hardening & Windows 11 `10.0.26100` Parity (Waves 815–1000)**: 17 deep codebase audits fixed **184/184** verified P0/P1 concurrency, UAF, OOB, overflow, deadlock, and guest-pointer bugs across every major subsystem; real XOR+rotate `EncodePointer`/`DecodePointer`/`EncodeSystemPointer`/`DecodeSystemPointer`/`RtlEncodeRemotePointer`, complete `FileSystemObject` (`IFileSystem3`), MSXML6 XHR, URLMon/HTTPAPI/WebServices/ESENT/ODBC32, and bundled static `libxkbcommon` + OpenSSL in `make deps`. See [ROADMAP.md](../ROADMAP.md).
 
 - comctl32 toolbar, status bar, tab, trackbar, up-down, progress and tooltip controls, label
   editing and drag images; popup menus and combo box lists as `xdg_popup`s.
@@ -140,15 +139,16 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - `SetParent`/`SetWindowPos`/`ShowWindow` across processes ([window.md](window.md), "Windows of
   other processes").
 
-**Not yet implemented** (priority order for running real games):
-1. comctl32 list view groups.
-2. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
-3. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
-4. GL in child windows at their offset, `WGL_ARB_pbuffer`.
-5. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
+**Not yet implemented** (priority order for running real games and desktop apps):
+1. Auto-starting installed `SERVICE_AUTO_START` user services at prefix session boot (services currently start when explicitly launched via `StartService` / MSI `StartServices` / `sc start`).
+2. comctl32 list view groups, `amstream`, and DirectWrite/D2D1 (`ID2D1Factory7`) features needed by WPF / paint.net.
+3. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
+4. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
+5. GL in child windows at their offset, `WGL_ARB_pbuffer`.
+6. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
    another process's window; DirectComposition effects, animations and cross-process surfaces
    (`CreateSurfaceFromHandle`, WebView2's visual hosting); see [COMPAT.md](../COMPAT.md).
-6. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
-   decorations on GNOME.
-7. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
+7. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
+   decorations on GNOME, Windows 11 IoRing APIs.
+8. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
    refresh rates above DisplayPort 1.2's 144 Hz at 1440p, HDR.

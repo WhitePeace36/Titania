@@ -4,11 +4,13 @@ A Wayland-native Windows compatibility runtime for x86-64 Linux, written from sc
 has no X11, no XWayland and no wineserver. Direct3D comes from **DXVK** / **VKD3D-Proton**
 running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayland bridge.
 
-> Status: **early but broadening**. The core runtime, the Wayland window manager, the
-> Vulkan bridge, DXVK's Direct3D 11 path, the registry, Winsock, WASAPI audio and XInput
-> gamepads work and are covered by tests, and so do 32-bit programs, overlapped sockets,
-> cross-process kernel objects and the MSVC runtime (Microsoft's redistributable, installed
-> with a progress window before the program starts). It is not a drop-in Wine replacement yet. See
+> Status: **active, Windows 11 24H2 (`10.0.26100`) identity, heavily tested and hardened** (Wave 1000).
+> Across all 502 tracked Windows DLLs Titania implements **87.9%** of Windows exports with real bodies
+> (**98.6%** for P1 gaming DLLs, **97.2%** for P1+P2 gaming & launcher DLLs, **668/668** COM/WinRT classes;
+> [docs/missing/COVERAGE.md](docs/missing/COVERAGE.md)), scores **99.64% x64 / 99.54% x86** across **24 live
+> Windows 11 `10.0.26100` Sweep Packs** (**47,602** live probes total including Oracle Passes 1–30, **0 Titania
+> `OK->EXC` crashes**), and has completed **17 deep codebase concurrency/safety audits** (184/184 P0/P1 bugs fixed).
+> It is still not a drop-in Wine replacement for every desktop app or kernel-mode driver; see
 > [docs/arch/status.md](docs/arch/status.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Written in a C++20 subset (no exceptions/RTTI across the Windows ABI). Why C++ and not C is
@@ -60,7 +62,8 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Printing: "Microsoft Print to PDF" and CUPS printers (winspool, printer DCs, raw jobs), PrintDlg/PrintDlgEx/PageSetupDlg | ✅ |
 | **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control; `glu32.dll` (SGI's GLU incl. NURBS) | ✅ |
 | user32 resources (strings, menus, accelerators), clipboard (Wayland `wl_data_device`), version resources, pdh counters | ✅ |
-| Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, dialogs, `BUTTON`/`EDIT`/`STATIC`/`LISTBOX`/`COMBOBOX`, menu bars and popup menus, non-client scroll bars, list view, tree view, toolbar, status bar, tab, trackbar, up-down and progress controls, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ |
+| Classic Win32 apps (MFC, Delphi, Inno Setup, MSI installers): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, dialogs, `BUTTON`/`EDIT`/`STATIC`/`LISTBOX`/`COMBOBOX`, menu bars and popup menus, non-client scroll bars, list view, tree view, toolbar, status bar, tab, trackbar, up-down and progress controls, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology, `FileSystemObject` (`IFileSystem3`), JScript, ESENT, ODBC32, HTTPAPI, WebServices, URLMon | ✅ |
+| Windows Services (`services.cpp`): standard Windows services (`Winmgmt`, `RpcSs`, `EventLog`, `Schedule`, ...) plus real installed user-mode services (`CreateService`, `StartService`, `ControlService`, MSI `InstallServices`/`StartServices`, `sc.exe`) launched as Windows processes with live cross-process state | ✅ (`SERVICE_AUTO_START` does not auto-boot on prefix start; `.sys` kernel drivers unsupported) |
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
 | **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through DXVK, 2D DirectDraw built in, D3D3-7 through d7vk on it (never wined3d); Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
 | **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode; media session, sink writer, MFTs; the media engine (`IMFMediaEngine`, frame server into D3D11 textures) and DXGI device manager | ✅ (Titania's own FFmpeg from `make deps`, else the system's) |
@@ -79,8 +82,11 @@ Requirements: g++ (C++20, GCC 13 or newer), make, python3, pkg-config, and the d
 Wayland, `wayland-protocols` (>= 1.45: pointer-warp), xkbcommon, PipeWire (headers only), pixman, FreeType,
 fontconfig, libxml2 (2.9 or newer), libxslt, libpng, OpenSSL 3, ICU (74 or newer), zlib and libcurl
 (libcurl and libxslt only as headers: they are loaded at run time), plus the glvnd GL and EGL
-headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come from them). Optional at
-build time: HarfBuzz (Uniscribe and DirectWrite shaping) and FFmpeg (Media
+headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come from them). For `make deps` / `make all`
+(self-contained bundled builds of DXVK, VKD3D-Proton, dxvk-nvapi, vkd3d, FFmpeg, OpenSSL, libxkbcommon, ICU,
+libxml2, libxslt, libjpeg-turbo, Liberation fonts and lsteamclient), also install `git`, `curl`, `meson` (>= 1.0),
+`ninja`, `cmake`, `bison`, `perl`, `glslang`, `mingw-w64` (x86_64 + i686), multilib GCC (`-m32`), and optionally
+`nasm` for SIMD. Optional at build time: HarfBuzz (Uniscribe and DirectWrite shaping) and FFmpeg (Media
 Foundation decoding). Vulkan headers are vendored. stdole2.tlb is checked in (`src/typelib/`); after a change to
 `src/typelib/stdole2.idl`, `make stdole2-tlb` remakes it with widl (mingw-w64-tools' or Wine's).
 
@@ -299,8 +305,8 @@ gives.
 
 ## Tests
 
-`make check` builds the 148 test programs (`TESTS` in the Makefile, sources in `tests/`) and runs
-`tests/run_tests.sh`: about 300 checks (counted 2026-12-03) in the groups "core runtime", "window manager & Vulkan
+`make check` builds **611** test programs (`TESTS` in the Makefile, sources in `tests/*.c`) and runs
+`tests/run_tests.sh`: **837** checks (as of 2026-12-14 / Wave 1000) in the groups "core runtime", "window manager & Vulkan
 (headless)" and "Wayland" (a private headless Weston, or KWin with `TITANIA_TEST_KWIN=1`, plus
 remote-swapchain checks on KWin), ending with `== N passed, N failed, N skipped`. Tests that need
 hardware or optional components (a GPU with DXVK/VKD3D-Proton, `/dev/uinput`, FFmpeg) are
@@ -313,26 +319,29 @@ it runs when `/dev/uinput` is writable, e.g. after `sudo setfacl -m u:$USER:rw /
 `build/titania build/tests/xinput.exe live 15` lists real pads, prints their input and pulses
 both rumble motors.
 
-Beyond the native suite, compatibility is tracked continuously against three automated checks (see
-[docs/ROADMAP.md](docs/ROADMAP.md) for the full compliance roadmap):
+Beyond the native suite, compatibility, safety and performance are tracked continuously against four automated checks (see
+[docs/ROADMAP.md](docs/ROADMAP.md) for the full compliance scoreboard and roadmap):
 
-- **Windows `10.0.26100` ground-truth oracle** (`tests/win_oracle/`, captured live on Windows Server 2025 /
-  Windows 11 24H2 via `.github/workflows/win-probe.yml`): **5,837 x64 / 5,826 x86** deterministic probes
-  (Passes 1–14) covering `ntdll` syscall prologues, `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, ordinals, Win32/NT,
-  COM/WinRT, UCRT, UI, Crypto, Net, Media, WMI, MSI, compression and DirectX (DXVK + VKD3D-Proton). Current score
-  (measured at `1b41eb61`): **x64 contract `5,733/5,837` (98.2%; exact `5,593` = 95.8%, Titania-side `5,692/5,784`
-  = 98.4%)**, **x86 contract `5,649/5,826` (97.0%; exact `5,513` = 94.6%, Titania-side `5,608/5,773` = 97.1%)**.
-- **Hardening blitz** (Waves 815, 818, 819, 821, 822): 15 independent XHigh audits in 3 rounds, every finding fixed
-  with sibling scans and regression tests (networking, Vulkan swapchain teardown, VM seqlock, i386 `DT_RELR` without
-  TEXTRELs, LFH slab pool, sync/APC, GDI/DirectWrite, HID/XUSB, RPC/HTTP/portal hangs); see
-  [docs/ROADMAP.md](docs/ROADMAP.md).
+- **Live Windows 11 `10.0.26100` Ground-Truth Oracle & Sweep Packs 1–24** (`tests/win_oracle/`, golden TSVs captured
+  live on Windows 11 24H2 / Windows Server 2025 via `.github/workflows/win-probe.yml`): **47,602 live dual-arch probes**
+  covering `ntdll` syscall prologues, `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, anti-cheat probes, Win32/NT, COM/WinRT,
+  UCRT/MSVCRT, User32/GDI/GDI+/D2D1/DWrite/WIC, Crypto/CNG/DPAPI/WinTrust, Winsock/WinHTTP/WinINet/HTTPAPI/WebServices/URLMon,
+  MediaFoundation/DirectShow/WinMM/Audio, DirectInput/HID/XInput, WMI, MSI, ESENT/ODBC, Shell32, compression and DirectX.
+  Current dual-arch score (`777d477f`, live in `bwrap`):
+  - **All 24 Sweep Packs (38,873 x64 / 38,862 x86 probes):** **`38,735 / 38,873` (99.64%) x64** · **`38,682 / 38,862` (99.54%) x86** · **0 Titania `OK->EXC` crashes** (**10 packs at literal 100.00%**).
+  - **Oracle Passes 1–30 (8,729 x64 / 8,718 x86 probes):** **`8,451 / 8,729` (96.82%) x64** · **`8,394 / 8,718` (96.28%) x86** · **0 Titania `OK->EXC` crashes**.
+  - **Combined Grand Total:** **`47,186 / 47,602` (99.13%) x64** · **`47,076 / 47,580` (98.94%) x86**.
+- **Whole-codebase hardening & hot-path audits** (Waves 815–1000): 15 early audits plus **17 deep codebase audits**
+  fixing **184/184** verified P0/P1 concurrency, UAF, OOB, overflow, deadlock, and guest-pointer bugs across every major
+  subsystem (each independently reviewed and dual-arch verified), plus Audit #6 verifying **0 `xmm6..15` spills and
+  0 `div` instructions** across all 24 hot-path functions ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - **Wine conformance suite** ([docs/CONFORMANCE.md](docs/CONFORMANCE.md), strict Windows mode with `todo_wine` off,
-  headless + `--unshare-net`): full 878-unit x64 rerun (`post797`) reached **`437` OK**, `309` partial fail, `17`
-  crash (10 Titania-side; 5 more eliminated in Wave 807), `11` timeout (9 Titania-side), `77` noload (legacy DX SDK
-  & versioned MSVC/ATL redists only — `0` missing core OS DLLs), with `221,726,430` passed and `54,571` failed
-  assertions; on the 247-unit non-GUI core subset, Titania scores **122/247 OK** vs native Wine 11.23 **100/247 OK**.
+  headless + `--unshare-net`): full 878-unit x64 baseline (`post797`) reached `437` OK (`122/247` vs Wine 11.23
+  `100/247` on non-GUI core, `0` missing core OS DLLs); Waves 807–809 eliminated all 10 Titania-side crashes and all 3
+  Titania-side timeouts; a Wave 1000 (`777d477f`) re-run across the 9 core DLLs (133 units) improved **`57/133` → `66/133` OK**
+  (+13 newly passing units, 48 more with reduced failures).
 - **Static guardrails** (`python3 -I tools/audit_guardrails.py --strict`): automated ABI, pointer-probe, lock-order
-  and COM-safety audit currently at **0 new violations** (`9` tracked baseline allowlist items).
+  and COM-safety audit currently at **0 new violations** (`10` tracked baseline allowlist items).
 
 Mode emulation: the app runs at 800×600, and the compositor scales it to the 1280×720 output
 with letterboxing:
@@ -341,8 +350,7 @@ with letterboxing:
 
 ## Layout
 
-`src/` has about 290 source files (238 `.cpp`) (one or a few per DLL or subsystem); `CLAUDE.md` maps them to
-their design docs. The core:
+`src/` + `include/` hold **708** source/header/assembly files (**569** `.cpp` files, ~1.17M LOC, **443** builtin DLL export tables); `CLAUDE.md` maps subsystems to their design docs. The core:
 
 ```
 src/loader*.cpp   PE loader, builtin registry (incl. "#N" ordinals), unimplemented-import stubs
@@ -370,8 +378,8 @@ src/kuser.cpp     KUSER_SHARED_DATA at 0x7FFE0000
 src/hbroker.cpp   cross-process DuplicateHandle (SCM_RIGHTS broker)
 src/misc.cpp      shell32, ole32 (COM class registry), winmm, D3DKMT, ...
 include/          titania.h (core types, tt:: helpers), user.h, com.h (COM base classes)
-tests/            Windows test programs (mingw), win_oracle/ (5,837 Win11 24H2 probes), conformance/, run_tests.sh
-docs/             ROADMAP.md, arch/ (architecture per subsystem), CONFORMANCE.md, BENCHMARKS.md, compatibility notes
+tests/            611 Windows test programs (mingw), win_oracle/ (live Win11 24H2 probes), conformance/, run_tests.sh
+docs/             ROADMAP.md, arch/ (per-subsystem architecture), missing/COVERAGE.md, CONFORMANCE.md, WINE_PARITY.md, BENCHMARKS.md, STEAM.md, ANTICHEAT.md, COMPAT.md
 ```
 
 ## License

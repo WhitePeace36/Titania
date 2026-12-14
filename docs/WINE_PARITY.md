@@ -44,19 +44,16 @@ gen/wtest/run.py compare OLD/results-x86_64.tsv DIR/results-x86_64.tsv       # r
   headless Weston, lavapipe) with a timeout; results are `results-<arch>.tsv`, `summary-<arch>.md` and one
   output file per unit. Results stay out of the repository.
 
-## Current Conformance & Oracle Snapshot (2026-12-11, `670c6fac`)
+## Current Conformance & Oracle Snapshot (2026-12-14, Wave 1000 / `777d477f`)
 
 - **OS identity**: Windows 11 24H2 (`10.0.26100.3775`, `BuildBranch = ge_release`, `winbrand.dll` Windows 11,
   legacy `19045` prefix migration; `CurrentVersion\ProductName` stays `"Windows 10 Pro"` as on real Win11 24H2).
-- **Wine conformance (full 878-unit x64 `post797`, strict Windows mode, headless + `--unshare-net`)**:
-  **`437` OK**, `309` partial fail, `17` crash (10 Titania-side; 5 more fixed in Wave 807: `kernel32:actctx`,
-  `kernel32:debugger`, `crypt32:chain`, `ole32:moniker`, `oleaut32:typelib`), `11` timeout (9 Titania-side),
-  `77` noload (legacy DX SDK & versioned MSVC/ATL redists only — `0` missing core OS DLLs) | `221,726,430` passed,
-  `54,571` failed. On the 247-unit non-GUI core subset, Titania passes **122/247 OK** vs native Wine 11.23 **100/247 OK**.
-- **Windows `10.0.26100` ground-truth oracle (`tests/win_oracle/`, 1,429 dual-arch probes)**:
-  x64 contract **1,362/1,429 (95.3%; Titania 1,321/1,376 = 96.0%)**; x86 contract **1,350/1,429 (94.5%; Titania
-  1,309/1,376 = 95.1%)**; 19/19 `ntdll` syscall stub prologues match on both x64 and i386.
-- **Compliance roadmap**: see [ROADMAP.md](ROADMAP.md).
+- **Live Windows 11 `10.0.26100` Ground-Truth Oracle & Sweep Packs 1–24 (47,602 dual-arch probes)**:
+  - **All 24 Sweep Packs:** **38,735 / 38,873 (99.64%) x64** · **38,682 / 38,862 (99.54%) x86** · **0 Titania `OK->EXC`** (10 packs at literal 100.00%).
+  - **Oracle Passes 1–30:** **8,451 / 8,729 (96.82%) x64** · **8,394 / 8,718 (96.28%) x86** · **0 Titania `OK->EXC`**.
+  - **Combined Grand Total:** **47,186 / 47,602 (99.13%) x64** · **47,076 / 47,580 (98.94%) x86**.
+- **Wine conformance**: full 878-unit x64 `post797` baseline reached `437` OK (`122/247` vs Wine 11.23 `100/247` on non-GUI core, `0` missing core OS DLLs); Waves 807–809 eliminated all 10 Titania-side crashes and all 3 Titania-side timeouts; a Wave 1000 (`777d477f`) re-run across the 9 core DLLs (133 units) improved **`57/133` → `66/133` OK** (+13 newly passing units, 48 more with reduced failures).
+- **Export coverage & roadmap**: see [missing/COVERAGE.md](missing/COVERAGE.md) and [ROADMAP.md](ROADMAP.md).
 
 ## State (2026-11-29, Wine 11.23, Proton Wine a47c73f5)
 

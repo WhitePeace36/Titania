@@ -1,95 +1,85 @@
 # Titania Roadmap to 100% Windows Compliance
 
-This is a living snapshot of Titania's Windows compatibility status (anchored at commit `1b41eb61` + Wave 822, Windows 11 24H2 identity) and the phased plan to close every remaining conformance, stub, and API-contract gap.
+This is a living snapshot of Titania's Windows compatibility status anchored at **Wave 1000 (`777d477f`, 2026-12-14, Windows 11 24H2 `10.0.26100.3775` identity)** and the remaining work to close every conformance, stub, and real-world compatibility gap.
 
-## Verified Current State (`1b41eb61` + Wave 822)
+## Verified Current State (`777d477f` — Wave 1000)
 
 ### OS Identity
-- **Windows 11 24H2 (`10.0.26100.3775`)**: upgraded from Windows 10 22H2 (`19045`) in Wave 805 (`14aab0de`) across `src/fingerprint.h`, `KUSER_SHARED_DATA`, `PEB`, `RtlGetVersion`, `GetVersionEx`, Registry (`BuildBranch = ge_release`, `DisplayVersion = 24H2`, `CurrentBuild = 26100`, with automatic migration for existing `19045` prefixes), WMI, `version.dll`, `winbrand.dll` (`Windows 11`), `DxDiag`, and `tests/fingerprint.golden`.
-- `CurrentVersion\ProductName` intentionally remains `"Windows 10 Pro"`, matching real Windows 11 24H2.
+- **Windows 11 24H2 (`10.0.26100.3775`)**: consistent across `src/fingerprint.h`, `KUSER_SHARED_DATA`, `PEB`, `RtlGetVersion`, `GetVersionEx`, Registry (`BuildBranch = ge_release`, `DisplayVersion = 24H2`, `CurrentBuild = 26100`, automatic migration from legacy `19045` prefixes), WMI, `version.dll`, `winbrand.dll` (`Windows 11`), `DxDiag`, and `tests/fingerprint.golden`.
+- `CurrentVersion\ProductName` stays `"Windows 10 Pro"`, matching real Windows 11 24H2.
 
-### Standalone Windows `10.0.26100` Ground-Truth Oracle
-- **Suite**: `tests/win_oracle/` (`errcode_oracle.c` + `run_oracle.py`, golden TSVs captured live on Windows Server 2025 / Windows 11 24H2 `10.0.26100` via `.github/workflows/win-probe.yml`).
-- **Scope**: **5,837 x64 / 5,826 x86 deterministic probes** (Passes 1–14) covering core OS/NT syscalls and `ntdll` stub prologues, `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, ordinal-only exports, Win32/NT, COM/WinRT, UCRT, UI, Crypto, Networking, Media, WMI, MSI, DirectX (DXVK + VKD3D-Proton), Pass 7's 480 systemic probes, and the Pass 8–14 Oracle Mastery families (loader, heap/VM placeholders, console, topology, WOW64, ETW, power, user32/GDI, COM, sockets, NTLM, CNG, IDN, compression).
-- **Verified scores (measured at `1b41eb61`)**:
-  - **x64**: exact **5,593 / 5,837 (95.8%)**, `ret_match` **5,739 / 5,837 (98.3%)**, **contract 5,733 / 5,837 (98.2%)** — Titania-side **5,692 / 5,784 (98.4%)**, only `5` contract `gle_diff` left; the remaining `ret_diff` are intentional NULL-crash safety guards, DXVK/VKD3D-Proton (`ext_dx`), host/CI-specific probes, and documented architectural items.
-  - **x86**: exact **5,513 / 5,826 (94.6%)**, `ret_match` **5,698 / 5,826 (97.8%)**, **contract 5,649 / 5,826 (97.0%)** — Titania-side **5,608 / 5,773 (97.1%)**.
+### Live Windows 11 `10.0.26100` Ground-Truth Oracle & Sweep Packs (47,602 Probes)
+Every suite below was captured live on Windows 11 24H2 / Windows Server 2025 (`10.0.26100`) and verified live in `bwrap` against both `build/titania` (x64) and `build32/titania` (x86), exiting `rc=0` with **0 Titania `OK->EXC` crashes**:
 
-### Compression (`cabinet.dll` / `RtlDecompressBuffer`)
-- Real `[MS-XCA]` **LZMS** codec (`src/lzms.cpp`, raw and buffer mode, interop-verified against `wimlib`), plus `XPRESS` / `XPRESS_HUFF` decoding across 64 KiB block boundaries.
+| Suite | Domain | x64 Exact+Safer | x64 `OK->EXC` | x86 Exact+Safer | x86 `OK->EXC` |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Sweep Pack 1** | Anti-Cheat Core NT Syscalls | `6,842 / 6,854` (**99.82%**) | **0** | `6,840 / 6,854` (**99.80%**) | **0** |
+| **Sweep Pack 2** | Multi-Domain Core (NT/Win32/WS2/DWM/GDI/WMI) | `9,823 / 9,843` (**99.80%**) | **0** | `9,821 / 9,843` (**99.78%**) | **0** |
+| **Sweep Pack 3** | HTTP/TLS/SetupAPI/CfgMgr32/NLS/Reg/COM | `6,736 / 6,738` (**99.97%**) | **0** | `6,736 / 6,738` (**99.97%**) | **0** |
+| **Sweep Pack 4** | Anti-Cheat Userspace (VM/Sec/Ctx/SCM/ETW/KSD) | `1,453 / 1,468` (**98.98%**) | **0** | `1,451 / 1,468` (**98.84%**) | **0** |
+| **Sweep Pack 5** | Stateful NT Creation/I/O/Memory/Thread/Wait | `803 / 803` (**100.00%**) | **0** | `800 / 803` (**99.63%**) | **0** |
+| **Sweep Pack 6** | Auth/Security/LSA/ACL/SID/NCrypt/Crypto/RPC | `1,544 / 1,544` (**100.00%**) | **0** | `1,544 / 1,544` (**100.00%**) | **0** |
+| **Sweep Pack 7** | Winsock/Pipe/File/Reg/Handle Edge Cases | `933 / 934` (**99.89%**) | **0** | `922 / 923` (**99.89%**) | **0** |
+| **Sweep Pack 8** | Core CRT (`ucrtbase.dll` + `msvcrt.dll`) | `611 / 611` (**100.00%**) | **0** | `611 / 611` (**100.00%**) | **0** |
+| **Sweep Pack 9** | User32 + GDI32 Window/DC/Region/Brush/Font | `518 / 518` (**100.00%**) | **0** | `518 / 518` (**100.00%**) | **0** |
+| **Sweep Pack 10** | COM/OLE Storage, SafeArray, VarMath, URL | `1,687 / 1,692` (**99.70%**) | **0** | `1,687 / 1,692` (**99.70%**) | **0** |
+| **Sweep Pack 11** | Stateful File/Pipe/IOCP/Reg/Proc/Socket I/O | `594 / 594` (**100.00%**) | **0** | `594 / 594` (**100.00%**) | **0** |
+| **Sweep Pack 12** | Media/WIC/DirectWrite/DXGI-D3D11 | `607 / 623` (**97.43%**) *(100% Titania)* | 2 *(ext DXVK)* | `607 / 623` (**97.43%**) | 2 *(ext DXVK)* |
+| **Sweep Pack 13** | Base64/Hex/ASN.1/NT-Comp/XmlLite/Demangler/Ver | `619 / 619` (**100.00%**) | **0** | `619 / 619` (**100.00%**) | **0** |
+| **Sweep Pack 14** | Codepages/Unicode/Collation/NLS Formatting | `692 / 701` (**98.72%**) | **0** | `692 / 701` (**98.72%**) | **0** |
+| **Sweep Pack 15** | Shell Parsing, OLE Streams/GUIDs, ComCtl32 (`en-US`) | `539 / 571` (**94.40%**) | **0** | `539 / 571` (**94.40%**) | **0** |
+| **Sweep Pack 16** | Sync/Threading/Threadpool/Fibers/Timers/Jobs/KE | `582 / 582` (**100.00%**) | **0** | `582 / 582` (**100.00%**) | **0** |
+| **Sweep Pack 17** | Loader/Resources/ActCtx/TLS/Heap/Global-Local/Ptr/VM | `576 / 576` (**100.00%**) | **0** | `575 / 576` (**99.83%**) | **0** |
+| **Sweep Pack 18** | Offline DNS/IPHlpApi/WinHTTP/WinINet/SSPI/SCM/WTS/Pwr | `543 / 553` (**98.19%**) | **0** | `543 / 553` (**98.19%**) | **0** |
+| **Sweep Pack 19** | GDI+/Direct2D Geometry/Uniscribe/Controls/RichEdit | `531 / 532` (**99.81%**) | **0** | `531 / 532` (**99.81%**) | **0** |
+| **Sweep Pack 20** | WinRT/PropSys/DPAPI/Cert/WinTrust/CredMan/LZ/Cab/PSAPI/MSI | `490 / 494` (**99.19%**) | **0** | `492 / 494` (**99.60%**) | **0** |
+| **Sweep Pack 21** | WinMM/MMIO, MSACM32, MSDMO, Quartz/DShow, DInput8/HID/XInput/AVRT | `526 / 526` (**100.00%**) | **0** | `526 / 526` (**100.00%**) | **0** |
+| **Sweep Pack 22** | MSXML3/6, URLMon/IUri, HTTPAPI, WebServices, Scrrun/JScript, ESENT/ODBC/SQLite | `502 / 503` (**99.80%**) | **0** | `502 / 503` (**99.80%**) | **0** |
+| **Sweep Pack 23** | Shell32/PIDL/ShellLink/PathCch, UxTheme/DWM/MSImg32/OleAcc, ComDlg/Spool/ImageList, OLEAut | `526 / 526` (**100.00%**) | **0** | `526 / 526` (**100.00%**) | **0** |
+| **Sweep Pack 24** | PDH, Wevt/TDH, RM/WER/UserEnv/SLC, SetupAPI/CfgMgr/MSCMS, RPC/MPR/IDN/BT/SCard/WLAN, D3DCompiler | `458 / 468` (**97.86%**) *(0 real bugs)* | **0** | `424 / 468` (**90.60%**) *(no 32-bit `libvkd3d-utils`)* | **0** |
+| **ALL 24 SWEEP PACKS** | **38,873 x64 / 38,862 x86 probes (10 packs at 100.00%)** | **`38,735 / 38,873` (99.64%)** | **0 Titania** *(2 DXVK)* | **`38,682 / 38,862` (99.54%)** | **0 Titania** *(2 DXVK)* |
+| **Oracle Passes 1–30** | Multi-Subsystem Win11 Invariant Suite | **`8,451 / 8,729` (96.82%)** | **0 Titania** *(1 vkd3d)* | **`8,394 / 8,718` (96.28%)** | **0 Titania** *(1 vkd3d)* |
+| **COMBINED GRAND TOTAL** | **47,602 live Win11 `10.0.26100` probes** | **`47,186 / 47,602` (99.13%)** | **0 Titania** | **`47,076 / 47,580` (98.94%)** | **0 Titania** |
 
-### Whole-Codebase Hardening Blitz *(Waves 815, 818, 819, 821, 822)*
-- **15 independent XHigh audits in 3 rounds**, every finding fixed with sibling scans and regression tests: networking concurrency (Winsock freezes/stalls, DNS TTL cache, accept-loop `EMFILE` backoff), Vulkan live-swapchain teardown, lock-free `vm_seq` seqlock, `0` i386 TEXTRELs + `DT_RELR`, sorted binary-search module unwind table, LFH `MADV_FREE` slab pool, SRWLOCK/APC/named-object hardening, GDI/DrawText/DirectWrite perf and leak fixes, D3D10 zero-syscall probes, HID/XUSB cancel and thread-exit fixes, WebServices/LDAP/HTTP/RPC/portal hang fixes, and (Wave 822) GDI+ region-data underflow, DirectShow AudioRecord `Pause` deadlock, RPC `/Os` reply leak and non-blocking portal file dialogs.
+### Whole-Codebase Hardening & Concurrency Audits (Waves 815–1000)
+- **Early Hardening Blitz (Waves 815–822):** 15 independent audits covering Winsock concurrency, Vulkan live-swapchain teardown, lock-free `vm_seq` seqlock, `0` i386 TEXTRELs + `DT_RELR`, binary-search unwind table, LFH `MADV_FREE` slab pool, SRWLOCK/APC/named-object hardening, GDI/DirectWrite, D3D10, HID/XUSB, WebServices/LDAP/HTTP/RPC/portal hangs.
+- **17 Deep Codebase Audits (Waves 948–1000):** **184/184 verified P0/P1** concurrency, UAF, OOB, integer-overflow, deadlock, lock-order, and unprobed-guest-pointer bugs fixed across the entire runtime (with independent read-only review + dual-arch verification on every wave):
+  - **Core OS & Runtime:** Pipe/IOCP/FileLock/Reactor/AsyncDNS, NLS, VM/AWE/Heap (`HeapDestroy`/`HeapWalk`), `SuspendThread`/SEH/`RtlVirtualUnwind2`, `spawn_child` fd collision, CpuSets/Threadpool/WaitOnAddress, Loader/PE/Relocs/`GetProcAddress` fault safety, Security/ACL/Token/SD, Registry/Services/EventLog/TaskScheduler/Cabinet.
+  - **Graphics, UI & Input:** Wayland WSI (`wl.cb_queue`), Vulkan (`dev_ref` + cyclic `pNext` rejection), OpenGL (`dbg_slots`, `wglGetPixelFormatAttribfvARB`), D3DKMT CPU sync waits, DirectDraw, Direct2D, DirectComposition (`dcomp_vtable_ok`, `SwapChain::PrivBox`), WIC/TIFF, DirectWrite, GDI/GDI+/BufferedPaint, User32/Menus (leaf `tt_seh_guard` preserving RAII destructors, `MenuRef` locking), Clipboard/OleClip/OleDrag, Controls/RichEdit, IMM32, HID/DirectInput (incl. i386 `DIPROP_APPDATA` size collision)/XInput.
+  - **Audio, Video, COM, Net & System:** WASAPI (`tick_resampled`), XAudio2, DirectSound + FX DMOs + Capture, MediaFoundation pipeline (`mfdxgi`, `mfwriter`, `VideoRenderer`, `StreamByteStream`, `D3D12SyncCommands`), DirectShow (`PullSplitterFilter`), OLE32 Storage/TypeLib/COM FTM/RPC, WinHTTP/WinINet/WinTrust, WMI (`VarBox` lock-free snapshots), MSI (`View`/`Record` recursive locks & row caps), ESENT, Shell32, CRT `printf`.
+- **Hot-Path Performance Audit #6 (Waves 965–966):** Verified **0 `xmm6..15` spills and 0 `div` instructions** across all 24 hot-path functions (`HeapAlloc`/`HeapFree` L1 tcache `22.7 ns` pair, `NtSetEvent`/`NtReleaseSemaphore`/`NtReleaseMutant` `25.6 ns`, `GQCS`/`PQCS` `39.1 ns`, `TranslateMessage` `4.3 ns/op`, DirectInput seqlock `211 ns/pair`).
 
 ### Wine Conformance Suite (`tests/conformance/`)
-- **Full 878-unit x64 rerun (`post797`, strict Windows mode with `todo_wine` off, headless + `--unshare-net`)**:
-  - **`ok = 437`**, **`fail = 309`**, **`crash = 17`** (10 Titania-side; 7 headless DXVK/VKD3D-Proton), **`timeout = 11`** (9 Titania-side; 2 headless DXVK), **`noload = 77`** (legacy DirectX SDK & versioned MSVC/ATL redistributables only — **0 missing core OS DLLs**).
-  - Total assertions: **221,726,430 passed**, **54,571 failed**.
-- **Non-GUI Core 247-unit apples-to-apples vs native Wine 11.23**: Titania **122 / 247 OK** vs Wine 11.23 **100 / 247 OK**.
-- **Phase 1 Complete (Waves 807–809, `670c6fac`..`38a59a8e`)**:
-  - Eliminated **10 / 10** Titania-side crashes (`kernel32:actctx`, `kernel32:debugger`, `crypt32:chain`, `ole32:moniker`, `oleaut32:typelib`, `urlmon:protocol`, `rpcrt4:server`, `jscript:activex`, `amstream:amstream`, `dmime:dmime` → **0 Titania crashes**).
-  - Eliminated **all 3** real Titania timeout/hidden-crash bugs (`ntoskrnl.exe:ntoskrnl` deadlock → 31/31 `<1s`, `uiautomationcore:uiautomation` → 8,177 tests 0 crashes/timeouts, `mf:mf` preroll stall & `mf.c:9535` crash → 25s; 4 units already completed cleanly under `>=75s` and 2 are offline `--unshare-net` Wine test deadlocks).
-- **Waves 810–811 (`b27fe5dc`..`0d6f1880`)**: Fixed real-game parity bugs (cross-process `TT_OBJ_THREAD` duplication, Early-Bird APC startup delivery, `Nt{Query,Set}Information*` precedence, `GetThreadContext` `ContextFlags` preservation, WMI/services/driver stub parity, SEH `DF` clearing + `icb` diagnostic) and burned down Pass 7's newly surfaced diffs (handle-inheritance slot leak, `TF` single-step on resume, VEH stack-backtrace bridging, `LdrRegisterDllNotification` unload callbacks, `*ReturnLength`/`IoStatusBlock`/alignment precedence, `SetFileCompletionNotificationModes`, `WaitFor*Ex` `STATUS_ALERTED` retry).
+- **Full 878-unit x64 baseline (`post797`, strict Windows mode with `todo_wine` off, headless + `--unshare-net`):** `437` OK, `309` partial fail, `77` noload (legacy DX SDK & versioned MSVC/ATL redists only — **0 missing core OS DLLs**), **221,726,430 passed** / `54,571` failed assertions; on the 247-unit non-GUI core subset, Titania scored **122/247 OK** vs native Wine 11.23 **100/247 OK**.
+- **Phase 1 Crash & Timeout Closure (Waves 807–809):** Eliminated all 10 Titania-side crashes and all 3 Titania-side timeout/deadlock bugs (`0` Titania crashes/timeouts remaining).
+- **Post-Wave-1000 Core-DLL Delta (2026-12-14, 133 units across 9 core DLLs: `advapi32`, `bcrypt`, `gdi32`, `kernel32`, `ntdll`, `ole32`, `secur32`, `user32`, `ws2_32`):**
+  - **`57/133` → `66/133` OK (`+9` net passing units)** — **13 units flipped to 100% PASS** (`kernel32:format_msg`, `kernel32:resource`, `ntdll:error`, `ole32:dragdrop`, `ole32:storage32`, `ole32:usrmarshal`, `secur32:negotiate`, `secur32:ntlm`, `user32:dialog`, `user32:resource`, `user32:static`, `user32:text`, `ws2_32:protocol`) and **48 more units** saw large failure drops (e.g. `ntdll:wow64` 420→35, `ntdll:unwind` 141→2, `user32:input` 1006→337, `user32:cursoricon` 445→92, `kernel32:process` 498→172, `ws2_32:sock` 406→159, `advapi32:security` 119→21).
+  - Only 4 units regressed from `ok` (3 are Win11-26100 vs older Wine-test collisions: `bcrypt:bcrypt`, `advapi32:eventlog`, `kernel32:profile`; 1 is a small real regression in `ntdll:atom` NULL `NameLength` probing; plus `kernel32:toolhelp` snapshot order).
 
-### Automated Static Guardrails
-- `tools/audit_guardrails.py --strict`: **0 new violations** (`9` tracked baseline allowlist items covering verified Windows/Wine `E_INVALIDARG` out-param parity and pure-asm inline helpers).
+### Export & COM/WinRT Coverage (`docs/missing/COVERAGE.md`, regenerated at `777d477f`)
+- **All 502 tracked Windows DLLs:** **`35,005 / 39,803` (`87.9%` real bodies)** · **`668 / 668` COM/WinRT classes (`100%`)**.
+- **P1 Gaming DLLs (100 DLLs):** **`18,558 / 18,819` (`98.6%` real)** · **`216 / 216` COM/WinRT classes (`100%`)**.
+- **P1 + P2 Gaming & Launcher DLLs (208 DLLs):** **`25,255 / 25,971` (`97.2%` real)** · **`461 / 461` COM/WinRT classes (`100%`)** (OS CRT **99.9%**, User32/GDI/Controls **99.4%**, Security/Crypto **99.3%**, Core OS **99.2%**, Audio/2D/Game Input **100.0%**).
 
-## Honest Gap Inventory (`1b41eb61` + Wave 822)
+### Automated Static Guardrails & Native Tests
+- **Native test suite:** **611** test programs in `tests/*.c` (**837** checks in `tests/run_tests.sh`, x64 and i386).
+- **Static guardrails** (`python3 -I tools/audit_guardrails.py --strict`): **0 new violations** (`10` tracked baseline allowlist items covering verified Windows/Wine `E_INVALIDARG` out-param contracts and pure-asm inline helpers).
 
-All core Windows OS DLLs exist and load (`0` missing core OS DLLs), but real gaps remain between "loads and runs" and true 100% Windows compliance:
+---
 
-- **Remaining oracle diffs**: x64 has `92` Titania-side contract misses (`5` `gle_diff`; the rest `ret_diff` from intentional NULL-crash safety guards, host/CI-specific probes and documented architectural items); x86 has `165`, the extra ones WOW64-specific thunking nuances. The remaining Pass 8+ families below are next.
-- **Partial behavioral failures**: ~309 Wine conformance units still have non-zero assertion failures (`54,571` failed assertions across 878 units).
-- **Stub / `NOTIMPL` surface**: `src/` currently contains **~2,094** `E_NOTIMPL` / `STATUS_NOT_IMPLEMENTED` / `ERROR_CALL_NOT_IMPLEMENTED` occurrences across **167** files — a mix of legitimate Windows `E_NOTIMPL` contracts and genuine unimplemented stubs — plus `src/stub_returns.inc` (~660 fallback return-kind entries for rarely imported satellite exports) and ~20 newer Windows 11 `win32u_ext!NtUser*` / `NtDComposition*` syscalls not yet wired into the syscall table.
-- **External Direct3D layers**: a subset of DirectX oracle and headless conformance diffs come from upstream DXVK / VKD3D-Proton rather than Titania itself (upstream PR patch kits are maintained separately and submitted upstream).
+## Honest Gap Inventory (`777d477f`)
 
-## Four-Phase Roadmap
+- **Remaining Win11 oracle & sweep diffs:** Across 47,602 live probes, **99.64% x64 / 99.54% x86** of Sweep Packs 1–24 and **96.82% x64 / 96.28% x86** of Oracle Passes 1–30 already match. Remaining diffs are primarily intentional NULL-crash safety guards (`safer` already counted), host/CI environment differences, external DXVK/VKD3D-Proton rows, and a small tail of non-critical APIs (plus 32-bit `sweep24` skipping 23 `D3DCompile` probes on hosts without 32-bit `libvkd3d-utils`).
+- **Two minor Wine-suite regressions from Wave 1000 check:** `ntdll:atom` (`RtlQueryAtomInAtomTable` with both `Name=NULL` and `NameLength=NULL`) and `kernel32:toolhelp` (process/thread snapshot ordering / `ERROR_PARTIAL_COPY`).
+- **Internal test hygiene:** ~33 older pre-Win11-26100 assertions remain in `tests/*.c` (triaged — zero runtime bugs among them; e.g. `tests/fingerprint.c:669-697` volume-path error codes).
+- **Stub / `E_NOTIMPL` surface:** `src/` holds **2,350** `E_NOTIMPL` / `STATUS_NOT_IMPLEMENTED` / `ERROR_CALL_NOT_IMPLEMENTED` occurrences across 173 files (a mix of genuine Windows `E_NOTIMPL` contracts and unimplemented satellite methods), plus 669 fallback entries in `src/stub_returns.inc`. See [docs/missing/COVERAGE.md](missing/COVERAGE.md) for exact regenerated per-DLL numbers.
+- **Unimplemented platform features:** Windows `SERVICE_AUTO_START` user-service auto-boot on prefix startup (installed services work via `StartService` / MSI `StartServices`, but don't auto-boot across new sessions unless started), kernel-mode `.sys` drivers (cannot run in user space), `amstream`, DirectWrite text analyzer features needed by WPF, `ID2D1Factory7` for paint.net, 32-bit Vulkan ray-tracing/descriptor-heap struct conversions, and host-frame DWARF unwinding.
 
-### Phase 1 — Zero Titania-Side Crashes & Timeouts *(DONE — Waves 807–809)*
-- All 10 Titania-side Wine conformance crashes eliminated (`0` remaining).
-- All 3 real Titania timeout/hidden-crash bugs eliminated (`0` remaining).
+---
 
-### Phase 2 — Oracle Mastery (Pass 8+ Expansion, 32 Families) & Partial-Failure Burn-Down *(In Progress: Passes 8–14 landed, Waves 812–820, 5,837 probes)*
-- Expand `tests/win_oracle/` with **Pass 8+ Oracle Mastery** (all **32** remaining observable user-mode Windows `10.0.26100` probe families, pushing toward ~5,000+ dual-arch probes):
-  1. **Automated Full-DLL Surface Sweeper**: every export name, ordinal, and forwarder across core Win11 `26100` DLLs (x64 & x86), all `ntdll`/`win32u` `Nt*`/`Zw*` syscall stubs, all `GetSystemMetrics`/`GetDeviceCaps`/`SystemParametersInfo` indices, `KNOWNFOLDERID`/`CSIDL`, and `KUSER_SHARED_DATA`/`PEB`/`TEB` fields.
-  2. **Process, Jobs, Sync, Threadpool & Security/Tokens**: `CreateProcessW` (`PROC_THREAD_ATTRIBUTE_LIST`, quoting, breakaway), Job Object limits & IOCP notifications, `WaitForMultipleObjects(bWaitAll=TRUE)` / `WAIT_ABANDONED`, `MsgWaitForMultipleObjectsEx` wake masks, `SRWLOCK`/`CONDITION_VARIABLE`/`WaitOnAddress`/`NtWaitForKeyedEvent`, full `TP_*` Threadpool lifecycle, and `AccessCheck`/tokens/SDDL/impersonation.
-  3. **NTFS / Filesystem & Registry Deep Semantics**: `CreateFileW` share-mode conflict matrix, `FILE_FLAG_DELETE_ON_CLOSE`, `SetFileInformationByHandle`, `LockFileEx` overlapping locks, reparse points/junctions/hard links/ADS, `\\?\` & reserved names, `ReadDirectoryChangesW`, plus `REG_OPTION_VOLATILE`/`REG_LINK`/`KEY_WOW64_*`/`RegNotifyChangeKeyValue`/`REG_MULTI_SZ`.
-  4. **Win32 GUI, Message Ordering, Hooks, DPI & GDI/DirectWrite**: `CreateWindowExW`/`DestroyWindow`/`SetWindowPos` message sequences, `PeekMessage` priority order, cross-thread `SendMessage` re-entrancy, `SetWindowsHookEx`, `PER_MONITOR_AWARE_V2` DPI, cursor/capture/clipboard delayed rendering, `CreateDIBSection`/`CombineRgn`/`SaveDC`, and DirectWrite glyph metrics.
-  5. **COM Apartments, Marshaling, ActCtx & Dynamic Unwind Tables**: STA vs. MTA (`RPC_E_CHANGED_MODE`), `IGlobalInterfaceTable`/FTM/marshaling, `IStorage`/`IStream`, `CreateActCtxW`, `LOAD_LIBRARY_SEARCH_*`, `LdrLockLoaderLock`, and `RtlAddFunctionTable`/`RtlInstallFunctionTableCallback` + `RtlUnwindEx` + XSAVE/AVX across SEH/`NtContinue` + `STATUS_STACK_OVERFLOW` (`_resetstkoflw`).
-  6. **Loopback Networking, Schannel TLS, Crypto & Local HTTP/RPC**: in-process localhost Schannel TLS 1.2/1.3 handshakes & ALPN, `WinHTTP`/`WinINet` redirects/chunked/callbacks/cookies, `WinSock` scatter-gather/`ConnectEx`/`AcceptEx`/`WSAPoll`/`SO_RCVTIMEO`/IPv6, `ncalrpc` local RPC, and `BCrypt`/`NCrypt`/`DPAPI` (`AES-GCM`, `ECDH`/`ECDSA`, `RSA-PSS`).
-  7. **NLS/Locale, Clocks & Real WARP D3D11/D3D12 + Media Pipelines**: UTF-8/surrogate/collation edge cases, timezone/QPC/timer resolution, Windows WARP software GPU D3D11/D3D12/DXGI/D2D1/WIC resource/format/shader/codec contracts, and Media Foundation/WASAPI/XAudio2 state transitions.
-  8. **Dynamic PE Loader Behavior (real temp DLLs)**: `DllMain` returning `FALSE`, `DisableThreadLibraryCalls`, `DLL_PROCESS_DETACH` (`FreeLibrary` vs. `ExitProcess`), static `.tls` callbacks on `LoadLibrary`, circular deps, forwarded exports, ordinal-only imports, `SetDllDirectoryW`/`AddDllDirectory`, and `GetModuleHandleExW(PIN | UNCHANGED_REFCOUNT)`.
-  9. **Heap, LFH & `VirtualAlloc2` Placeholder Memory**: `HeapCreate` (`HEAP_GENERATE_EXCEPTIONS`, `HEAP_CREATE_ENABLE_EXECUTE`), `HeapReAlloc(IN_PLACE_ONLY)`, `HeapWalk`, LFH, `VirtualAlloc2`/`MapViewOfFile3`/`MEM_RESERVE_PLACEHOLDER` split & coalesce, CFG (`SetProcessValidCallTargets`), and `GetProcessMitigationPolicy`.
-  10. **Display Topology, CPU Topology, SetupAPI/HID & ETW/PDH**: `QueryDisplayConfig`/`DisplayConfigGetDeviceInfo`, `GetLogicalProcessorInformationEx` (NUMA/cache/SMT/groups), `SetupDiGetClassDevsW`/`CM_Get_Device_ID_ListW`, `PowerRegisterSuspendResumeNotification`, and ETW (`EventRegister`/`EventWrite`) + `PDH`.
-  11. **Console, ConPTY & Stdio Inheritance**: `CreatePseudoConsole`/`ResizePseudoConsole`, `AllocConsole`/`AttachConsole`, `GetStdHandle` across console creation flags, `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, and `SetConsoleCtrlHandler`.
-  12. **Cross-Bitness WOW64 Interop**: `IsWow64Process2`, nested `Wow64DisableWow64FsRedirection`/`Revert`, `Sysnative`, `Wow64GetThreadContext`/`SetThreadContext`, `PEB32`/`TEB32`, and cross-arch `CreateProcess` + `DuplicateHandle` (x64 ↔ x86).
-  13. **Shell, URL/Path Parsing & `.lnk` / Associations**: all standard `SHGetKnownFolderPath` IDs, `IShellItem`/`IShellFolder`, `IShellLinkW` `.lnk` roundtrip, `AssocQueryStringW`, `PathCch*`/`UrlCanonicalizeW`/`UrlCombineW`, and `ShellExecuteExW` errors.
-  14. **Credential Manager, ASN.1/PFX & Key Derivation**: `CredWriteW`/`CredReadW`/`CredEnumerateW`/`CredDeleteW`, `CryptStringToBinaryW`, `CryptEncode/DecodeObjectEx`, `PFXImportCertStore`, and `BCryptDeriveKeyPBKDF2`/`HKDF`.
-  15. **Legacy & Cross-Process IPC Primitives**: `CreateMailslotW`, `GlobalAddAtomW`/`AddAtomW`, `RegisterWindowMessageW`, cross-process `WM_COPYDATA`, and `CreateFileMappingW` (`SEC_IMAGE`/`SEC_NOCACHE`/section-vs-view protection matrix).
-  16. **Fibers & `setjmp`/`longjmp` + SEH Unwind**: `ConvertThreadToFiber`/`CreateFiberEx`/`SwitchToFiber` + `FLS` slot switching, `RtlCaptureContext`/`RtlRestoreContext`, and `_setjmp`/`longjmp` SEH unwind.
-  17. **NT Compression & `cabinet.dll`**: `RtlCompressBuffer`/`RtlDecompressBuffer` (`LZNT1`/`XPRESS`/`XPRESS_HUFF`), `CreateCompressor`/`Compress` (MSZIP/XPRESS/LZMS), and `FDI`/`FCI` cabinets.
-  18. **`DbgHelp`, Minidumps & PE Helpers**: `MiniDumpWriteDump` stream layout, `StackWalk64`, `SymInitializeW`/`SymFromAddrW`/`UnDecorateSymbolName`, `ImageDirectoryEntryToDataEx`, and `CheckSumMappedFile`.
-  19. **WinRT (`HSTRING`), `Ro*` & AppX / Package Identity**: `WindowsCreateString`/`Reference`, `RoInitialize`/`RoGetActivationFactory`, and `GetCurrentPackageFullName` (`APPMODEL_ERROR_NO_PACKAGE = 15700`).
-  20. **Volumes, Storage Properties & All `GetFileInformationByHandleEx` Classes**: `FindFirstVolumeW`/`GetVolumePathNamesForVolumeNameW`/`GetDriveTypeW`, `IOCTL_STORAGE_QUERY_PROPERTY`, `FSCTL_QUERY_ALLOCATED_RANGES`, and all 20+ `FILE_INFO_BY_HANDLE_CLASS` values.
-  21. **High-Res Timers, Affinity, Thread Naming & Power Throttling**: `CreateWaitableTimerExW(HIGH_RESOLUTION)`, `SetThreadDescription`/`GetThreadDescription`, `SetThreadGroupAffinity`/`SetThreadIdealProcessorEx`, `SetThreadInformation(ThreadPowerThrottling)`, and `AvSetMmThreadCharacteristicsW`.
-  22. **Keyboard Layouts, Dead Keys & IME**: `MapVirtualKeyExW`, `ToUnicodeEx` stateful dead-key handling, `GetKeyNameTextW`, `VkKeyScanExW`, `GetAsyncKeyState` latch bits, and `IMM32`.
-  23. **PE Resources, `MUI` Language Fallback & Version Info**: `FindResourceExW` language fallback, `LoadStringW(..., cchBufferMax=0)` pointer quirk, `GetFileVersionInfoExW`/`VerQueryValueW`, and `CreateIconFromResourceEx`.
-  24. **OLE Automation `VARIANT` Coercion Matrix & `SAFEARRAY`**: `VariantChangeTypeEx` type-to-type matrix, `SafeArrayCreateEx`/`Copy`/`GetVartype`, `VarDateFromStr`, and `DispInvoke`/`LoadTypeLibEx`.
-  25. **SCM Queries, Event Log (`WEVTAPI`) & `NetApi32`**: `EnumServicesStatusExW`/`QueryServiceConfig2W`/`QueryServiceStatusEx`, `EvtOpenChannelEnum`/`EvtQuery`, and `NetWkstaGetInfo`/`NetUserGetInfo`.
-  26. **UCRT / MSVCRT Runtime Internals**: `setlocale(".UTF8")`, `_invalid_parameter_handler`/`_set_purecall_handler`, Windows `printf`/`snprintf` quirks, `_stat64`, `_open_osfhandle`/`_get_osfhandle`, `_controlfp_s`, and `atexit`/`__dllonexit` unload order.
-  27. **Native Win32 Debugger Loop**: `CreateProcessW(DEBUG_ONLY_THIS_PROCESS)` / `DebugActiveProcess`, `WaitForDebugEventEx`/`ContinueDebugEvent`, `ReadProcessMemory`/`WriteProcessMemory`, and `PEB->BeingDebugged`/`NtGlobalFlag`.
-  28. **GDI+, OpenGL 1.1, DWM/UxTheme & Printer/Color Queries**: `gdiplus.dll`, `opengl32.dll` generic GL pixel formats/`wgl*`, `DwmGetWindowAttribute` (all enums), `OpenThemeData`/`GetThemeColor`, `winspool.drv`, and `mscms.dll`.
-  29. **Common Controls, RichEdit & Accessibility (MSAA / UIA)**: `SysListView32`/`SysTreeView32`/`SysTabControl32`/`ToolbarWindow32`/`TaskDialogIndirect`, `RichEdit` `EM_STREAMIN`/`OUT`, and `AccessibleObjectFromWindow`/`CreateStdAccessibleObject`.
-  30. **DNS, WebSockets, Proxy & Network Connectivity (`NLM`)**: `DnsQuery_W`, `WinHttpWebSocketCompleteUpgrade`, `WinHttpGetIEProxyConfigForCurrentUser`, `InternetGetConnectedStateExW`, and `INetworkListManager`.
-  31. **MSI, MSXML6, ActiveScript & `.inf` Parsing**: in-memory `MsiOpenDatabaseW` queries, `MSXML6` XPath/XSLT, `IActiveScript` JScript/VBScript eval, and `SetupOpenInfFileW`.
-  32. **Processor Features, XState, Firmware Tables & User Environment**: all `IsProcessorFeaturePresent(PF_*)` indices (`0..60`), `GetEnabledXStateFeatures`, `GetSystemFirmwareTable` (`RSMB`/`ACPI`), `CreateEnvironmentBlock`, and `GetNativeSystemInfo` vs. `GetSystemInfo`.
-- Burn down the **309** partial-fail Wine conformance units by DLL/subsystem in combined passes, then re-run the full 878-unit dual-arch suite and refresh `tests/conformance/expected-{x86_64,i386}.tsv` and `docs/CONFORMANCE.md`.
+## Next Priorities
 
-### Phase 3 — Systematic Core-DLL Stub & `Nt*`/`NtUser*` Audit
-- Audit `E_NOTIMPL` / `STATUS_NOT_IMPLEMENTED` / `ERROR_CALL_NOT_IMPLEMENTED` sites in core OS DLLs (`ntdll`, `kernelbase`, `kernel32`, `user32`, `gdi32`, `win32u`, `advapi32`, `combase`, `ole32`, `oleaut32`, `rpcrt4`, `ws2_32`, `crypt32`, `shell32`, `shlwapi`) and `src/stub_returns.inc`.
-- Use the live Windows `10.0.26100` GitHub Actions oracle (`tests/win_oracle/`) to separate genuine Windows `E_NOTIMPL` contracts from missing implementations, replace real stubs with full Windows-accurate implementations, and continuously expand oracle probe coverage.
-
-### Phase 4 — Satellite Subsystems, Real-World Games & Upstream Contributions
-- Complete remaining satellite and legacy COM/WinRT/DirectShow/MSHTML/RichEdit/WMVCore surfaces (`amstream`, WinRT activation classes, DirectWrite text analyzer for WPF, remaining media/shell/crypto edge cases).
-- Steam games without an installed Proton: Titania ships its own `lsteamclient` (Wave 827, built from a pinned Proton tag by `packaging/deps.sh`; an installed Proton's copy still wins) — live Steamworks runs with it still to verify.
-- Maintain continuous real-world game, launcher, anti-cheat, and performance verification (`docs/BENCHMARKS.md`, `docs/COMPAT.md`), while upstreaming verified Windows `10.0.26100` parity fixes to DXVK and VKD3D-Proton.
+1. **Small Wine-conformance cleanup & full dual-arch refresh:** Fix the two small real regressions (`ntdll:atom` NULL `NameLength`, `kernel32:toolhelp`), re-run the full 878-unit dual-arch Wine conformance suite, and refresh `tests/conformance/expected-{x86_64,i386}.tsv` and `docs/CONFORMANCE.md`.
+2. **Real-world game & launcher validation:** Re-verify live titles (THE FINALS, AION 2, BO4, BDO, POE2, Steamworks via bundled `lsteamclient`, Chromium/Electron/WebView2 launchers) on `777d477f+` and fix any newly exposed issues with whole-codebase sibling scans.
+3. **Internal test-suite alignment:** Align the remaining 33 pre-Win11-26100 test assertions in `tests/*.c` so `make check` / `make check32` is 100% green against Windows 11 24H2.
+4. **Remaining feature gaps:** Optional `SERVICE_AUTO_START` user-service startup on prefix boot, `amstream`, WPF DirectWrite/D2D1 gaps, 32-bit Vulkan RT/descriptor-heap conversions, and upstreaming verified Win11 `10.0.26100` parity fixes to DXVK and VKD3D-Proton.

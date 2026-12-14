@@ -3,7 +3,7 @@
 Anti-tamper DRM (Denuvo and others) hashes the values that identify a machine and counts a changed
 hash as a new activation, with a limit per day; under Proton every Proton update is such a change.
 Titania reports one stable, truthful identity: the same values for one machine and prefix across
-Titania versions, restarts and prefix updates, and values that look like a real Windows 10 PC.
+Titania versions, restarts and prefix updates, and values that look like a real Windows 11 24H2 (`10.0.26100`) PC.
 Nothing here targets, detects or patches any DRM or anti-cheat code: it is plain identity reporting.
 
 Code: `src/fingerprint.h` / `src/fingerprint.cpp` (derivations), `registry.cpp` `seed_identity`

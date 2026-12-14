@@ -7,6 +7,18 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-14: Hot-Path Performance & Lock Contention Audit #6 (Waves 965–966)
+
+Audited 24 hot-path entry points across heap, sync, IOCP, message loop, and input (`objdump` verified **0 `xmm6..15` spills** and **0 `div` instructions** across all 24 hot-path functions; L1 thread-local heap tcache, fast-path sync wakeups, seqlock DirectInput snapshots):
+
+| Operation | Measured (Wave 966, x64) |
+|---|---|
+| `HeapAlloc` + `HeapFree` pair (L1 tcache) | **22.7 ns** |
+| `NtSetEvent` / `NtReleaseSemaphore` / `NtReleaseMutant` | **25.6 ns** |
+| `GetQueuedCompletionStatus` / `PostQueuedCompletionStatus` | **39.1 ns** |
+| `TranslateMessage` | **4.3 ns / op** |
+| DirectInput seqlock state read pair | **211 ns / pair** |
+
 ## 2026-12-10: follow-ups (589): fibers, exceptions, heap, pipe wait
 
 x64, main 6b6d9c08 and the new binary alternated on a loaded host, the minimum of 3 runs of 9 rounds each. A fiber

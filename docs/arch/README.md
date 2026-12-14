@@ -30,11 +30,9 @@ COM, audio, Media Foundation), [gamepads.md](gamepads.md), [identity.md](identit
   where no standard exists, and always optional.
 - Keep the code small enough that one person can understand a subsystem in an afternoon.
 
-**Non-goals (for now)**
-- Being a drop-in Wine replacement for arbitrary desktop applications (GDI rendering,
-  general COM servers, printing, shell integration). Builtin COM classes exist only where
-  games need them (MMDevAPI today).
-- Kernel-level anti-cheat. It cannot work in a user-space compatibility layer. The user-space
+**Non-goals**
+- Supporting X11, XWayland, GLX, PulseAudio, ALSA, JACK, or wined3d. Titania is Wayland-native and PipeWire-native; Direct3D runs through DXVK/VKD3D-Proton/d7vk or Titania's own builtins.
+- Kernel-level anti-cheat or Windows `.sys` kernel drivers. They cannot work in a user-space compatibility layer. The user-space
   route the vendors built for Proton (Easy Anti-Cheat and BattlEye bridges from the Steam-installed
   runtimes, enabled per title by its developer) is experimental: Easy Anti-Cheat on by default
   (`TITANIA_EAC=0` turns it off), BattlEye too (`TITANIA_BATTLEYE=0`), only for the titles that use them:
