@@ -81,6 +81,16 @@ static void test_cs_and_cv(void)
     DeleteCriticalSection(&cs);
     CHECK(InitializeCriticalSectionEx(&cs, 0, CRITICAL_SECTION_NO_DEBUG_INFO), "CSEx nodbg");
     DeleteCriticalSection(&cs);
+    {
+        typedef NTSTATUS_ (WINAPI *fn_RtlInitCSSpin)(PCRITICAL_SECTION, ULONG);
+        typedef NTSTATUS_ (WINAPI *fn_RtlDelCS)(PCRITICAL_SECTION);
+        fn_RtlInitCSSpin pInitSpin = (fn_RtlInitCSSpin)ntproc("RtlInitializeCriticalSectionAndSpinCount");
+        fn_RtlDelCS pDelCS = (fn_RtlDelCS)ntproc("RtlDeleteCriticalSection");
+        if (pInitSpin && pDelCS) {
+            CHECK(pInitSpin(&cs, 0x80000000u | 4000u) == 0, "RtlInitializeCriticalSectionAndSpinCount bit-31 spin");
+            pDelCS(&cs);
+        }
+    }
 
     typedef NTSTATUS_ (WINAPI *fn_RtlSleepSRW)(PCONDITION_VARIABLE, PSRWLOCK, const LARGE_INTEGER *, ULONG);
     fn_RtlSleepSRW pRtlSleep = (fn_RtlSleepSRW)ntproc("RtlSleepConditionVariableSRW");

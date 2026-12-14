@@ -97,7 +97,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeCriticalSectionEx(void *cs, ULONG
     KeepLastError keep;
     return tt_sync_init_cs_ex(cs, spin, flags) ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
-static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeCriticalSectionAndSpinCount(void *cs, ULONG spin) { return tt_RtlInitializeCriticalSectionEx(cs, spin, 0); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeCriticalSectionAndSpinCount(void *cs, ULONG spin) { return tt_RtlInitializeCriticalSectionEx(cs, spin & 0x00FFFFFFu, 0); }
 static WINAPI TT_NOSP void tt_ReinitializeCriticalSection(void *cs) { tt_sync_init_cs(cs); }
 
 /* ================================================================== fiber local storage */

@@ -4670,7 +4670,6 @@ static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL
     uintptr_t *p = (uintptr_t *)&once->Ptr;
     if (flags & 1 /* CHECK_ONLY: never begins an initialisation */) {
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-        if (flags & 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if ((v & 3) != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL */); return FALSE; }
         *pending = FALSE;
         if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
