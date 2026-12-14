@@ -48,6 +48,13 @@ static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
     static const WCHAR empty[1] = { 0 };
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* another process's: sent there */
     if (t && !tt_safe_cwcsnlen(t, 0x100000, NULL)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (__builtin_expect((tt_debug >= 2 || tt_trace_syscalls) && t && *t, 0)) {
+        static uint32_t swt_n;
+        if (__atomic_fetch_add(&swt_n, 1, __ATOMIC_RELAXED) < 500) {
+            tt::U8 u(t);
+            tt_log("SetWindowTextW(%p): \"%.240s\"\n", h, u.c_str());
+        }
+    }
     return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty), 2) != 0;
 }
 static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)

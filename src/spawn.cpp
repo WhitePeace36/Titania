@@ -4369,10 +4369,16 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         opt.reserved2_size = (uint32_t)pp_runtime.size();
     }
 
-    if (__builtin_expect(tt_debug, 0)) {
+    if (__builtin_expect(tt_debug || tt_trace_syscalls, 0)) {
         tt::U8 img_u((const WCHAR *)win_image.c_str()), cmd_u((const WCHAR *)opt.cmd.c_str());
         tt_log("NtCreateUserProcess(image=%s, cmd=%s, pflags=%#x, tflags=%#x)\n",
                img_u.c_str(), cmd_u.c_str(), (unsigned)ProcessFlags, (unsigned)ThreadFlags);
+        if ((tt_debug >= 2 || tt_trace_syscalls) && strstr(cmd_u.c_str(), "--error-code:") && getenv("TITANIA_RELAY")) {
+            extern void tt_relay_dump(int n);
+            extern void tt_relay_dump_all(int n);
+            tt_relay_dump(60);
+            tt_relay_dump_all(60);
+        }
     }
 
     bool breakaway = (ProcessFlags & 0x1u /* PROCESS_CREATE_FLAGS_BREAKAWAY */) != 0;

@@ -1569,7 +1569,17 @@ static tt_object *find_open(const char *wpat)
     else { pat = tmp; snprintf(dir, sizeof dir, "."); }
     char *ud = tt_win_to_unix(dir);
     DIR *d = opendir(ud);
-    if (!d) { tt_set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno)); free(ud); return NULL; }
+    if (!d) {
+        DWORD err = errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno);
+        if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
+            static uint32_t fff_n;
+            if (__atomic_fetch_add(&fff_n, 1, __ATOMIC_RELAXED) < 2000)
+                tt_log("FindFirstFile(%s -> %s) opendir failed: %u\n", wpat, ud ? ud : "(null)", (unsigned)err);
+        }
+        tt_set_last_error(err);
+        free(ud);
+        return NULL;
+    }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
     o->u.find.dir = d; o->u.find.dirpath = ud;
     std::string q = win32_find_mask(pat);
@@ -1607,7 +1617,15 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
-    if (!find_next(o.get(), name, sizeof name, &st)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!find_next(o.get(), name, sizeof name, &st)) {
+        if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
+            static uint32_t fff_e;
+            if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000)
+                tt_log("FindFirstFileA(%s) no match (dir=%s pat=%s)\n", (const char *)u8pat, o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)");
+        }
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
     fill_find_a(fd, name, &st);
     return tt_handle_alloc(o.release());
 }
@@ -1623,7 +1641,15 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
-    if (!find_next(o.get(), name, sizeof name, &st)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!find_next(o.get(), name, sizeof name, &st)) {
+        if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
+            static uint32_t fff_e;
+            if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000)
+                tt_log("FindFirstFileW(%s) no match (dir=%s pat=%s)\n", u8pat.c_str(), o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)");
+        }
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
     fill_find_w(fd, name, &st);
     return tt_handle_alloc(o.release());
 }

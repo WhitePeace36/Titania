@@ -2644,9 +2644,10 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
 static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra, bool is_private)
 {
     void tt_code_name(const void *pc, char *out, size_t n);
+    const void *caller = tt_sud_unwrap_caller(ra);
     char c[96];
-    tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
-    TT_TRACE("VirtualProtect(%p, %#zx): %#x -> %#x (exec granted) from %s\n", addr, (size_t)sz, (unsigned)old_prot, (unsigned)prot, c);
+    tt_code_name(caller, c, sizeof c);
+    tt_log("VirtualProtect(%p, %#zx): %#x -> %#x (exec granted) from %s\n", addr, (size_t)sz, (unsigned)old_prot, (unsigned)prot, c);
     if (!is_private || !tt_thread_has_teb()) return;
     uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit), hi = TEB_FIELD(uintptr_t, TEB_StackBase);
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
@@ -2655,6 +2656,7 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     uintptr_t start = (sp >= lo && sp < hi) ? sp : (hi - lo > MAX_SCAN ? hi - MAX_SCAN : lo);
     uintptr_t end = (sp >= lo && sp < hi && hi - start > MAX_SCAN) ? start + MAX_SCAN : hi;
     const void *buf[1024 / sizeof(void *)], *prev = nullptr;
+    const void *frame_pcs[8] = {};
     char frames[768];
     size_t pos = 0;
     int found = 0;
@@ -2678,13 +2680,55 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
             int w = snprintf(frames + pos, sizeof frames - pos, " %s", fn);
             if (w > 0 && pos + (size_t)w < sizeof frames) pos += (size_t)w;
             prev = v;
+            frame_pcs[found] = v;
             found++;
         }
         cur += (size_t)got;
         if ((size_t)got < chunk) break;
     }
     if (found)
-        TT_TRACE("  vp stack (%d frames, sp=%p teb=%p..%p):%s\n", found, (void *)sp, (void *)lo, (void *)hi, frames);
+        tt_log("  vp stack (%d frames, sp=%p teb=%p..%p):%s\n", found, (void *)sp, (void *)lo, (void *)hi, frames);
+    const void *pcs[4] = {};
+    int npcs = 0;
+    auto add_pc = [&](const void *p) {
+        if ((uintptr_t)p < 0x10000 || npcs >= 4) return;
+        for (int j = 0; j < npcs; j++) if (pcs[j] == p) return;
+        pcs[npcs++] = p;
+    };
+    add_pc(caller);
+    for (int i = 0; i < found && npcs < 4; i++) add_pc(frame_pcs[i]);
+    for (int i = 0; i < npcs; i++) {
+        uintptr_t pc = (uintptr_t)pcs[i];
+        uintptr_t base = pc >= 0x40 ? pc - 0x40 : 0;
+        unsigned char code[96];
+        size_t want = sizeof code;
+        struct iovec lv = { code, want }, rv = { (void *)base, want };
+        ssize_t got = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+        if (got <= 0 && (base & ~(uintptr_t)0xFFF) != (pc & ~(uintptr_t)0xFFF)) {
+            base = pc & ~(uintptr_t)0xFFF;
+            want = (size_t)(pc - base) + 0x20;
+            if (want > sizeof code) want = sizeof code;
+            lv = { code, want }; rv = { (void *)base, want };
+            got = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+        }
+        if (got > 0) {
+            char hex[96 * 2 + 1], nm[96];
+            for (ssize_t k = 0; k < got; k++) snprintf(hex + k * 2, 3, "%02x", code[k]);
+            hex[got * 2] = 0;
+            tt_code_name(pcs[i], nm, sizeof nm);
+            tt_log("  vp code[%d] %s [-0x%zx..+0x%zx]: %s\n", i, nm, (size_t)(pc - base), (size_t)(got > (ssize_t)(pc - base) ? got - (pc - base) : 0), hex);
+        }
+    }
+    uintptr_t sw[16];
+    struct iovec lv = { sw, sizeof sw }, rv = { (void *)start, sizeof sw };
+    ssize_t sgot = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+    if (sgot >= (ssize_t)sizeof(uintptr_t)) {
+        char line[512]; size_t lp = 0;
+        size_t cnt = (size_t)sgot / sizeof(uintptr_t);
+        for (size_t k = 0; k < cnt && lp + 20 < sizeof line; k++)
+            lp += (size_t)snprintf(line + lp, sizeof line - lp, " %p", (void *)sw[k]);
+        tt_log("  vp sp[%p]:%s\n", (void *)start, line);
+    }
 }
 static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller = nullptr)
 {
@@ -2791,7 +2835,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        if (__builtin_expect(tt_debug >= 2 && caller && (np & 0xF0) && !(cur & 0xF0), 0))
+        if (__builtin_expect((tt_debug >= 2 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0), 0))
             trace_vp_exec(addr, size, cur, np, caller, true);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
@@ -2874,7 +2918,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     }
     region_ensure_slack_locked();
     mem_lock_leave();
-    if (__builtin_expect(tt_debug >= 2 && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
+    if (__builtin_expect((tt_debug >= 2 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
         trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     else *old = old_prot;
