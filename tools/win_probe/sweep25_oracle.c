@@ -914,10 +914,10 @@ static void probe_sec1_strings(void)
         ctx.hwnd = pCreateWnd(0, L"TitaniaSw25Cls", L"TitaniaWin123", 0, 0, 0, 0, 0,
                               HWND_MESSAGE, NULL, wc.hInstance, NULL);
         if (ctx.hwnd) {
-            run_str_matrix_w("GetWindowTextW", cb_GetWindowTextW, &ctx, 1);
-            run_str_matrix_a("GetWindowTextA", cb_GetWindowTextA, &ctx, 1);
-            run_str_matrix_w("GetClassNameW",  cb_GetClassNameW,  &ctx, 1);
-            run_str_matrix_a("GetClassNameA",  cb_GetClassNameA,  &ctx, 1);
+            run_str_matrix_w("GetWindowTextW", cb_GetWindowTextW, &ctx, 0);
+            run_str_matrix_a("GetWindowTextA", cb_GetWindowTextA, &ctx, 0);
+            run_str_matrix_w("GetClassNameW",  cb_GetClassNameW,  &ctx, 0);
+            run_str_matrix_a("GetClassNameA",  cb_GetClassNameA,  &ctx, 0);
             pDestroyWnd(ctx.hwnd);
             ctx.hwnd = NULL;
         }
@@ -926,13 +926,13 @@ static void probe_sec1_strings(void)
     if (pRegClip && ctx.pGetClipW && ctx.pGetClipA) {
         ctx.clip_fmt = pRegClip(L"TitaniaSw25Fmt");
         if (ctx.clip_fmt) {
-            run_str_matrix_w("GetClipboardFormatNameW", cb_GetClipW, &ctx, 1);
-            run_str_matrix_a("GetClipboardFormatNameA", cb_GetClipA, &ctx, 1);
+            run_str_matrix_w("GetClipboardFormatNameW", cb_GetClipW, &ctx, 0);
+            run_str_matrix_a("GetClipboardFormatNameA", cb_GetClipA, &ctx, 0);
         }
     }
     if (ctx.pGetKeyW && ctx.pGetKeyA) {
-        run_str_matrix_w("GetKeyNameTextW", cb_GetKeyW, &ctx, 1);
-        run_str_matrix_a("GetKeyNameTextA", cb_GetKeyA, &ctx, 1);
+        run_str_matrix_w("GetKeyNameTextW", cb_GetKeyW, &ctx, 0);
+        run_str_matrix_a("GetKeyNameTextA", cb_GetKeyA, &ctx, 0);
     }
 
     /* Kernel32 path/env/locale/time/ini string APIs */
