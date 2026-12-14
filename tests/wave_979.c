@@ -168,6 +168,9 @@ static void test_credman(void)
     SetLastError(0x55AA1234u);
     CHECK(!CredReadW(L"", CRED_TYPE_GENERIC, 0, &out) && GetLastError() == ERROR_INVALID_PARAMETER,
           "CredReadW empty target");
+    SetLastError(0x55AA1234u);
+    CHECK(!CredReadW((LPCWSTR)(uintptr_t)0x1, CRED_TYPE_GENERIC, 0, &out) && GetLastError() == ERROR_NOACCESS,
+          "CredReadW bad target ptr");
 
     DWORD cnt = 0; PCREDENTIALW *arr = NULL;
     SetLastError(0x55AA1234u);
@@ -178,6 +181,9 @@ static void test_credman(void)
     SetLastError(0x55AA1234u);
     CHECK(!CredDeleteW(L"", CRED_TYPE_GENERIC, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
           "CredDeleteW empty target");
+    SetLastError(0x55AA1234u);
+    CHECK(!CredDeleteW((LPCWSTR)(uintptr_t)0x1, CRED_TYPE_GENERIC, 0) && GetLastError() == ERROR_NOACCESS,
+          "CredDeleteW bad target ptr");
 
     SetLastError(0x55AA1234u);
     CHECK(CredDeleteW(tgt, CRED_TYPE_GENERIC, 0) && GetLastError() == 0, "CredDeleteW clears GLE");

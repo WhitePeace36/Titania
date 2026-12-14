@@ -696,9 +696,14 @@ template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
     tt_set_last_error(0);
     return TRUE;
 }
+bool cred_str_readable(const char *s) { size_t n = 0; return tt_safe_cstrnlen(s, 131072, &n); }
+bool cred_str_readable(const WCHAR *s) { size_t n = 0; return tt_safe_cwcsnlen(s, 131072, &n); }
+
 template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CREDENTIAL_<C> **out)
 {
-    if (!target || !target[0] || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!target || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cred_str_readable(target)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!target[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* CRED_CACHE_TARGET_INFORMATION (1) is accepted; there is no target information cache to fill */
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -716,7 +721,9 @@ template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CRED
 }
 template <class C> BOOL cred_delete(const C *target, DWORD type, DWORD flags)
 {
-    if (!target || !target[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cred_str_readable(target)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!target[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(cred_lock);
