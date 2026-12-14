@@ -544,13 +544,7 @@ static void probe_sec1_loader(void)
                 }
                 probe_try_done();
             }
-            {
-                volatile BOOL rn = FALSE; volatile DWORD g = 0;
-                probe_try_begin(); SetLastError(GLE_SENTINEL); rn = pRDD(NULL); g = GetLastError(); probe_try_end();
-                if (_exc) emit_exc("ldr.remdir.null", _exc_code);
-                else emit_bool("ldr.remdir.null", rn, g, "-");
-                probe_try_done();
-            }
+            /* Note: RemoveDllDirectory(NULL) AVs while holding LdrpDllDirectoryLock on Win11, deadlocking later LoadLibraryExW. */
         }
 
         if (pSDDD) {
