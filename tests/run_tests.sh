@@ -2239,6 +2239,7 @@ run "wave_988 (Wave 988: Deep Audit #11 Part 2 Pipe/FileLock/OpenGL/D3DKMT P0/P1
 run "wave_989 (Wave 989: Deep Audit #12 Part 1 Loader/PE + Audio/WASAPI + XAudio2 + MF P0/P1 Hardening)" "WAVE_989 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_AUDIO_NULL=1 TITANIA_STRICT=1 ../titania wave_989.exe
 run "wave_990 (Wave 990: Deep Audit #12 Part 2 Security/ACL/Token/SD P0/P1 Hardening)" "WAVE_990 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_990.exe
 run "wave_992 (Wave 992: Deep Audit #13 Part 2 WIC TIFF/Palette + DirectSound Primary UAF + DirectWrite OOB/Lock Hardening)" "WAVE_992 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_AUDIO=null TITANIA_STRICT=1 ../titania wave_992.exe
+run "wave_991 (Wave 991: Deep Audit #13 Part 1 Heap/Suspend/Spawn/AWE VM/SEH P0/P1 Hardening)" "WAVE_991 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_991.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

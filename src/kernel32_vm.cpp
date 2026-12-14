@@ -2344,16 +2344,73 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
 }
 
 /* Validate that [addr, addr + size) lies entirely within a live MEM_PHYSICAL AWE reservation. */
-bool tt_vm_awe_validate_range(const void *addr, size_t size)
+static bool vm_awe_validate_range_locked(const void *addr, size_t size)
 {
     if (!addr || !size || ((uintptr_t)addr & 0xFFFul) || (size & 0xFFFul) || beyond_limit(addr, size))
         return false;
-    mem_lock_enter();
     region_node *n = region_find(addr);
-    bool ok = n && n->r.type == MEM_PRIVATE && (n->r.flags & 2) &&
-              range_in_allocation(n, (uint8_t *)addr, size, false);
+    return n && n->r.type == MEM_PRIVATE && (n->r.flags & 2) &&
+           range_in_allocation(n, (uint8_t *)addr, size, false);
+}
+bool tt_vm_awe_validate_range(const void *addr, size_t size)
+{
+    mem_lock_enter();
+    bool ok = vm_awe_validate_range_locked(addr, size);
     mem_lock_leave();
     return ok;
+}
+struct tt_awe_map_op {
+    void *va;
+    size_t size;
+    int fd;        /* >= 0: MAP_SHARED PROT_READ|PROT_WRITE at off; < 0: PROT_NONE anonymous */
+    uint64_t off;
+    int prev_fd;
+    uint64_t prev_off;
+};
+/* Validate AWE range(s) and execute MAP_FIXED mmaps atomically under mem_lock (lock order: g_awe_lock -> mem_lock).
+ * Returns 0 on success, -1 if validation fails, -2 if mmap fails (with rollback applied). */
+int tt_vm_awe_remap_locked(const void *contig_base, size_t contig_size,
+                           const tt_awe_map_op *ops, size_t count, bool skip_invalid)
+{
+    mem_lock_enter();
+    if (contig_base) {
+        if (!vm_awe_validate_range_locked(contig_base, contig_size)) {
+            mem_lock_leave();
+            return -1;
+        }
+    } else if (!skip_invalid) {
+        for (size_t i = 0; i < count; i++) {
+            if (!vm_awe_validate_range_locked(ops[i].va, ops[i].size)) {
+                mem_lock_leave();
+                return -1;
+            }
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (skip_invalid && !vm_awe_validate_range_locked(ops[i].va, ops[i].size)) continue;
+        void *r = (ops[i].fd >= 0)
+            ? mmap(ops[i].va, ops[i].size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                   ops[i].fd, (off_t)ops[i].off)
+            : mmap(ops[i].va, ops[i].size, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        if (r == MAP_FAILED) {
+            if (!skip_invalid) {
+                for (size_t j = 0; j < i; j++) {
+                    if (ops[j].prev_fd >= 0) {
+                        (void)mmap(ops[j].va, ops[j].size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                                   ops[j].prev_fd, (off_t)ops[j].prev_off);
+                    } else {
+                        (void)mmap(ops[j].va, ops[j].size, PROT_NONE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+                    }
+                }
+            }
+            mem_lock_leave();
+            return -2;
+        }
+    }
+    mem_lock_leave();
+    return 0;
 }
 static __attribute__((noinline, cold)) void trace_vfree_fail(void *addr, SIZE_T size, DWORD type, NTSTATUS st, DWORD err, const void *ra)
 {

@@ -3535,10 +3535,18 @@ static BOOL wow64_context(HANDLE h, void *c, bool set)
     if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!tt_thread_obj_remote(o.get())) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);   /* ours: no WOW64 threads (before the context: Windows) */
     if (!c) return set_error_ret(ERROR_NOACCESS, FALSE);
+    NTSTATUS pst = 0;
+    if (!(set ? tt_probe_read_aligned(c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 4, &pst)
+              : tt_probe_write_aligned(c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 4, &pst)))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     return tt_rthread_context_machine(o.get(), c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 0x14C, set);
 #else
     if (!c) return set_error_ret(ERROR_NOACCESS, FALSE);
+    NTSTATUS pst = 0;
+    if (!(set ? tt_probe_read_aligned(c, sizeof(CONTEXT), 4, &pst)
+              : tt_probe_write_aligned(c, sizeof(CONTEXT), 4, &pst)))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
     return tt_thread_context(h, (CONTEXT *)c, set);
 #endif
 }

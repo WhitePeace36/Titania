@@ -1567,7 +1567,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         size = st_foot_off + (uint32_t)sizeof(tt_spawn_startup_footer);
     }
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
-    if (mfd < 0 || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (mfd < 0 || !fd_at_least(mfd, 5 + (int)inh_fds.size()) || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
     if (sh == MAP_FAILED) { close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
     sh->magic = SPAWN_MAGIC; sh->size = size;
@@ -1634,13 +1634,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     /* descriptors: 0-2, the shared page at 3, inherited objects at 4.., nothing else */
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
     int std_tmp[3] = { -1, -1, -1 };
-    /* the dup2s run in order: a source among 0-2 that an earlier one overwrites goes through a copy */
+    /* the dup2s run in order: copy any source among 0-2 so earlier dup2s cannot clobber it and dup2 clears O_CLOEXEC */
     for (int i = 0; i < 3; i++)
-        if (std_fd[i] >= 0 && std_fd[i] < 3 && std_fd[i] != i && (std_tmp[i] = fcntl(std_fd[i], F_DUPFD_CLOEXEC, 3)) >= 0) std_fd[i] = std_tmp[i];
+        if (std_fd[i] >= 0 && std_fd[i] < 3 && (std_tmp[i] = fcntl(std_fd[i], F_DUPFD_CLOEXEC, 3)) >= 0) std_fd[i] = std_tmp[i];
     auto close_std_tmp = [&std_tmp]() { for (int f : std_tmp) if (f >= 0) close(f); };
     for (int i = 0; i < 3; i++) {
         if (std_fd[i] < 0) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", i ? O_WRONLY : O_RDONLY, 0);
-        else if (std_fd[i] != i) posix_spawn_file_actions_adddup2(&fa, std_fd[i], i);
+        else posix_spawn_file_actions_adddup2(&fa, std_fd[i], i);
     }
     posix_spawn_file_actions_adddup2(&fa, mfd, 3);
     for (size_t i = 0; i < inh_fds.size(); i++) posix_spawn_file_actions_adddup2(&fa, inh_fds[i], 4 + (int)i);

@@ -1633,8 +1633,10 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
 bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
 {
     if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
-    if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
-    if (!t->susp_shown) t->susp_shown = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
+    if (!t->susp_ctx && (t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)))
+        memset(t->susp_ctx, 0, sizeof(CONTEXT));
+    if (!t->susp_shown && (t->susp_shown = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15)))
+        memset(t->susp_shown, 0, sizeof(CONTEXT));
     if (!__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) {
         pe_rec *n = (pe_rec *)aligned_alloc(alignof(pe_rec), PE_RECS * sizeof(pe_rec)), *none = NULL;
         if (n) memset(n, 0, PE_RECS * sizeof(pe_rec));
@@ -1696,7 +1698,14 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
     uint32_t gen;
     if (suspend_begin(t, &gen)) {
         if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true); return prev; }   /* sleeps here until resumed */
-        if (suspend_signal(t)) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
+        bool signalled = suspend_signal(t);
+        if (signalled) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
+        if (!signalled || (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                           (int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) < 0)) {
+            if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+            if (!locked) pthread_mutex_unlock(&suspend_lock);
+            return fail(ERROR_ACCESS_DENIED);
+        }
     }
     if (!locked) pthread_mutex_unlock(&suspend_lock);
     return prev;
@@ -2043,34 +2052,46 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
      * on top, they waited 250 ms and read a context that was never allocated.) */
     if (t->suspended || t->dbg_gate) {   /* (dbg_gate: held before its start by a debugger's freeze, freeze_gate) */
         tt_thread_id(t);   /* it has bound: its stack is known */
+        /* copy guest buffer outside suspend_lock so a fault on c cannot leave suspend_lock held */
+        DWORD f = c->ContextFlags;
+        CONTEXT local;
+        if (set) memcpy(&local, c, sizeof local);
+        bool oom = false;
         pthread_mutex_lock(&suspend_lock);
         bool unstarted = !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
                          ((t->suspended && __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == START_SUSPENDED) || t->dbg_gate);
         if (unstarted) {
             CONTEXT init, *s = t->init_ctx;
             if (!s) { initial_context(t, &init); s = &init; }
-            DWORD f = c->ContextFlags;
             extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
-            /* only the parts asked for. (Bug: the whole context was copied whatever ContextFlags said.) */
             if (!set) {
-                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, s, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
-                c->ContextFlags = f | CONTEXT_ARCH;
+                local = *s;
                 ymm_xfer(t, ymm, false);
             }
-            else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) unstarted = false;
+            else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) {
+                unstarted = false;
+                oom = true;
+            }
             else {
                 if (s == &init) *t->init_ctx = init;
                 DWORD all = t->init_ctx->ContextFlags;
-                if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* Set without this architecture's bit applies nothing and succeeds; this rests on the kernel's structure (each part is tested against its full constant), not on a recorded Windows run */
-                if (f) tt_context_copy(t->init_ctx, c, f & ~(DWORD)0x40);
-                if (f) ymm_xfer(t, ymm, true);   /* loaded at its start (thread_trampoline) */
+                DWORD sf = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? (f & ~(DWORD)0x40) : 0;   /* Set without this architecture's bit applies nothing and succeeds */
+                if (sf) tt_context_copy(t->init_ctx, &local, sf);
+                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) ymm_xfer(t, ymm, true);   /* loaded at its start (thread_trampoline) */
                 t->init_ctx->ContextFlags = all;
             }
         }
         pthread_mutex_unlock(&suspend_lock);
-        if (unstarted) return 0;
+        if (unstarted) {
+            if (!set) {
+                extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &local, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
+                c->ContextFlags = f | CONTEXT_ARCH;
+            }
+            return 0;
+        }
         if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return ERROR_ACCESS_DENIED;   /* terminated before it ran */
-        if (t->suspended) return ERROR_NOT_ENOUGH_MEMORY;
+        if (oom || t->suspended) return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
         if (t->suspended) return ERROR_NOT_SUPPORTED;   /* not started */
@@ -2099,7 +2120,9 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     DWORD err = 0;
     pthread_mutex_lock(&suspend_lock);
     susp_ctx_lock(t);
-    if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0 || t->suspended || !t->susp_ctx) {
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+        err = ERROR_ACCESS_DENIED;
+    } else if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0 || t->suspended || !t->susp_ctx) {
         err = ERROR_NOT_SUPPORTED;
     } else if (!set) {
         mine = *t->susp_ctx;

@@ -3630,6 +3630,7 @@ static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PT
     if (!tt_probe_write_range(frame_ret, sizeof(ULONG_PTR), &pst)) return pst;
     if (mach_frame && !tt_probe_write_val(mach_frame, (BOOLEAN)FALSE, &pst)) return pst;
     if (handler_ret && !tt_probe_write_val(handler_ret, (PEXCEPTION_ROUTINE)nullptr, &pst)) return pst;
+    if (ctx_ptr && !tt_probe_write_range(ctx_ptr, sizeof(ctx_ptrs), &pst)) return pst;
     if (!fe) {
         ULONG64 ret_ip = 0;
         if (!tt_probe_read_val((const ULONG64 *)ctx->Rsp, &ret_ip, &pst)) return pst;
@@ -3654,8 +3655,11 @@ static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PT
     void *hdata = nullptr;
     DWORD64 frame = 0;
     bool mf = false, ok = false;
-    PEXCEPTION_ROUTINE h = virtual_unwind(type, base, pc, fe, ctx, &hdata, &frame, (ctx_ptrs *)ctx_ptr, &mf, &ok);
+    ctx_ptrs local_ptrs;
+    if (ctx_ptr) memcpy(&local_ptrs, ctx_ptr, sizeof local_ptrs);
+    PEXCEPTION_ROUTINE h = virtual_unwind(type, base, pc, fe, ctx, &hdata, &frame, ctx_ptr ? &local_ptrs : nullptr, &mf, &ok);
     if (!ok) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    if (ctx_ptr) memcpy(ctx_ptr, &local_ptrs, sizeof local_ptrs);
     *frame_ret = frame;
     if (mach_frame && !tt_probe_write_val(mach_frame, (BOOLEAN)(mf ? TRUE : FALSE), &pst)) return pst;
     if (h && data && !tt_probe_write_val(data, hdata, &pst)) return pst;

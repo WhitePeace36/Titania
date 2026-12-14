@@ -34,7 +34,17 @@
 #include <vector>
 #include <new>
 
+struct tt_awe_map_op {
+    void *va;
+    size_t size;
+    int fd;
+    uint64_t off;
+    int prev_fd;
+    uint64_t prev_off;
+};
 extern bool tt_vm_awe_validate_range(const void *addr, size_t size);   /* kernel32_vm.cpp */
+extern int tt_vm_awe_remap_locked(const void *contig_base, size_t contig_size,
+                                  const tt_awe_map_op *ops, size_t count, bool skip_invalid);   /* kernel32_vm.cpp */
 extern int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out);   /* kernel32_vm.cpp */
 
 extern bool tt_fd_path(int fd, std::string *out);
@@ -2110,18 +2120,17 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
         }
     }
 
+    std::vector<tt_awe_map_op> unmap_ops;
     for (auto vit = v2p.begin(); vit != v2p.end(); ) {
         if (seen.count(vit->second)) {
-            uintptr_t va = vit->first;
-            if (tt_vm_awe_validate_range((void *)va, 4096u)) {
-                (void)mmap((void *)va, 4096u, PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-            }
+            unmap_ops.push_back({ (void *)vit->first, 4096u, -1, 0, -1, 0 });
             vit = v2p.erase(vit);
         } else {
             ++vit;
         }
     }
+    if (!unmap_ops.empty())
+        (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.data(), unmap_ops.size(), true);
 
     ULONG_PTR freed = 0;
     static const uint8_t zeros[4096] = {};
@@ -2174,9 +2183,8 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
     auto &p2s = awe_pfn_to_slot();
 
     if (!pfn_array) {
-        void *r = mmap(base, total_bytes, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-        if (r == MAP_FAILED) return ST_INVALID_ADDRESS;
+        tt_awe_map_op op = { base, total_bytes, -1, 0, -1, 0 };
+        if (tt_vm_awe_remap_locked(base, total_bytes, &op, 1, false) != 0) return ST_INVALID_ADDRESS;
         for (ULONG_PTR i = 0; i < num_pages; i++)
             v2p.erase((uintptr_t)(base + i * 4096u));
         return ST_SUCCESS;
@@ -2193,31 +2201,19 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
         slots.push_back(it->second);
     }
 
-    std::vector<std::pair<bool, uint64_t>> prev_slots((size_t)num_pages, { false, 0 });
+    std::vector<tt_awe_map_op> ops((size_t)num_pages);
     for (ULONG_PTR i = 0; i < num_pages; i++) {
+        int prev_fd = -1;
+        uint64_t prev_off = 0;
         auto pit = v2p.find((uintptr_t)(base + i * 4096u));
         if (pit != v2p.end()) {
             auto sit = p2s.find(pit->second);
-            if (sit != p2s.end()) prev_slots[(size_t)i] = { true, sit->second };
+            if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
         }
+        ops[(size_t)i] = { base + i * 4096u, 4096u, g_awe_fd, slots[(size_t)i] * 4096ull, prev_fd, prev_off };
     }
-
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
-        void *r = mmap(base + i * 4096u, 4096u, PROT_READ | PROT_WRITE,
-                       MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(slots[(size_t)i] * 4096ull));
-        if (r == MAP_FAILED) {
-            for (ULONG_PTR j = 0; j < i; j++) {
-                if (prev_slots[(size_t)j].first) {
-                    (void)mmap(base + j * 4096u, 4096u, PROT_READ | PROT_WRITE,
-                               MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(prev_slots[(size_t)j].second * 4096ull));
-                } else {
-                    (void)mmap(base + j * 4096u, 4096u, PROT_NONE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-                }
-            }
-            return ST_INVALID_ADDRESS;
-        }
-    }
+    if (tt_vm_awe_remap_locked(base, total_bytes, ops.data(), ops.size(), false) != 0)
+        return ST_INVALID_ADDRESS;
     for (ULONG_PTR i = 0; i < num_pages; i++)
         v2p[(uintptr_t)(base + i * 4096u)] = pfns[(size_t)i];
     return ST_SUCCESS;
@@ -2261,12 +2257,20 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     }
 
     if (!pfn_array) {
-        for (void *va : vas) {
-            void *r = mmap(va, 4096u, PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-            if (r == MAP_FAILED) return ST_INVALID_ADDRESS;
-            v2p.erase((uintptr_t)va);
+        std::vector<tt_awe_map_op> ops((size_t)num_pages);
+        for (ULONG_PTR i = 0; i < num_pages; i++) {
+            int prev_fd = -1;
+            uint64_t prev_off = 0;
+            auto pit = v2p.find((uintptr_t)vas[(size_t)i]);
+            if (pit != v2p.end()) {
+                auto sit = p2s.find(pit->second);
+                if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
+            }
+            ops[(size_t)i] = { vas[(size_t)i], 4096u, -1, 0, prev_fd, prev_off };
         }
+        if (tt_vm_awe_remap_locked(nullptr, 0, ops.data(), ops.size(), false) != 0)
+            return ST_INVALID_ADDRESS;
+        for (void *va : vas) v2p.erase((uintptr_t)va);
         return ST_SUCCESS;
     }
 
@@ -2282,37 +2286,24 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
         target_slots[(size_t)i] = { true, it->second };
     }
 
-    std::vector<std::pair<bool, uint64_t>> prev_slots((size_t)num_pages, { false, 0 });
+    std::vector<tt_awe_map_op> ops((size_t)num_pages);
     for (ULONG_PTR i = 0; i < num_pages; i++) {
+        int prev_fd = -1;
+        uint64_t prev_off = 0;
         auto pit = v2p.find((uintptr_t)vas[(size_t)i]);
         if (pit != v2p.end()) {
             auto sit = p2s.find(pit->second);
-            if (sit != p2s.end()) prev_slots[(size_t)i] = { true, sit->second };
+            if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
         }
+        ops[(size_t)i] = {
+            vas[(size_t)i], 4096u,
+            target_slots[(size_t)i].first ? g_awe_fd : -1,
+            target_slots[(size_t)i].first ? target_slots[(size_t)i].second * 4096ull : 0,
+            prev_fd, prev_off
+        };
     }
-
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
-        void *r = nullptr;
-        if (target_slots[(size_t)i].first) {
-            r = mmap(vas[(size_t)i], 4096u, PROT_READ | PROT_WRITE,
-                     MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(target_slots[(size_t)i].second * 4096ull));
-        } else {
-            r = mmap(vas[(size_t)i], 4096u, PROT_NONE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-        }
-        if (r == MAP_FAILED) {
-            for (ULONG_PTR j = 0; j < i; j++) {
-                if (prev_slots[(size_t)j].first) {
-                    (void)mmap(vas[(size_t)j], 4096u, PROT_READ | PROT_WRITE,
-                               MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(prev_slots[(size_t)j].second * 4096ull));
-                } else {
-                    (void)mmap(vas[(size_t)j], 4096u, PROT_NONE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-                }
-            }
-            return ST_INVALID_ADDRESS;
-        }
-    }
+    if (tt_vm_awe_remap_locked(nullptr, 0, ops.data(), ops.size(), false) != 0)
+        return ST_INVALID_ADDRESS;
     for (ULONG_PTR i = 0; i < num_pages; i++) {
         if (target_slots[(size_t)i].first) v2p[(uintptr_t)vas[(size_t)i]] = pfns[(size_t)i];
         else v2p.erase((uintptr_t)vas[(size_t)i]);
