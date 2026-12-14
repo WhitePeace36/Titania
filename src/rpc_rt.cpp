@@ -1050,9 +1050,9 @@ static WINAPI LONG tt_RpcBindingFree(void **h)
 }
 static WINAPI LONG tt_RpcBindingCopy(void *src, void **dst)
 {
-    BindingRef b = binding_acquire(src);
-    if (!dst) return RPC_S_INVALID_ARG;
+    if (!dst || !tt_mem_writable(dst, sizeof(*dst))) return RPC_S_INVALID_ARG;
     *dst = nullptr;
+    BindingRef b = binding_acquire(src);
     if (!b) return RPC_S_INVALID_BINDING;
     Binding *c = new (std::nothrow) Binding;
     if (!c) return RPC_S_OUT_OF_MEMORY;
@@ -1079,20 +1079,26 @@ static WINAPI LONG tt_RpcBindingReset(void *h)
 }
 static WINAPI LONG tt_RpcBindingSetObject(void *h, const GUID *obj)
 {
+    if (obj && !tt_mem_readable(obj, sizeof(*obj))) return RPC_S_INVALID_ARG;
+    GUID g = obj ? *obj : nil_uuid;
     BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(b->lock);
-    b->object = obj ? *obj : nil_uuid;
+    b->object = g;
     return 0;
 }
 static WINAPI LONG tt_RpcBindingInqObject(void *h, GUID *obj)
 {
     if (!h) return RPC_S_NO_CALL_ACTIVE;
+    if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return RPC_S_INVALID_ARG;
     BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
-    if (!obj) return RPC_S_INVALID_ARG;
-    tt::ScopedLock l(b->lock);
-    *obj = b->object;
+    GUID g;
+    {
+        tt::ScopedLock l(b->lock);
+        g = b->object;
+    }
+    *obj = g;
     return 0;
 }
 struct RPC_SECURITY_QOS_ { ULONG Version, Capabilities, IdentityTracking, ImpersonationType; };
@@ -1469,10 +1475,10 @@ static WINAPI LONG tt_RpcRevertToSelfEx(void *h)
 static WINAPI LONG tt_RpcRevertToSelf(void) { return tt_RpcRevertToSelfEx(nullptr); }
 static WINAPI LONG tt_I_RpcBindingInqLocalClientPID(void *h, ULONG *pid)
 {
+    if (!pid || !tt_mem_writable(pid, sizeof(*pid))) return RPC_S_INVALID_ARG;
     BindingRef ref;
     ServerCall *c = call_of(h, ref);
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
-    if (!pid) return RPC_S_INVALID_ARG;
     if (lower(c->binding.protseq) != "ncalrpc") return RPC_S_INVALID_BINDING;
     *pid = c->client_pid;
     return 0;
@@ -1489,6 +1495,10 @@ const WCHAR *tt_rpc_account_name(void)
 }
 static WINAPI LONG tt_RpcBindingInqAuthClientW(void *h, void **privs, WCHAR **princ, ULONG *level, ULONG *svc, ULONG *authz)
 {
+    if ((privs && !tt_mem_writable(privs, sizeof(*privs))) || (princ && !tt_mem_writable(princ, sizeof(*princ))) ||
+        (level && !tt_mem_writable(level, sizeof(*level))) || (svc && !tt_mem_writable(svc, sizeof(*svc))) ||
+        (authz && !tt_mem_writable(authz, sizeof(*authz))))
+        return RPC_S_INVALID_ARG;
     BindingRef ref;
     ServerCall *c = call_of(h, ref);
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
@@ -1503,6 +1513,7 @@ static WINAPI LONG tt_RpcBindingInqAuthClientW(void *h, void **privs, WCHAR **pr
 }
 static WINAPI LONG tt_RpcBindingInqAuthClientA(void *h, void **privs, char **princ, ULONG *level, ULONG *svc, ULONG *authz)
 {
+    if (princ && !tt_mem_writable(princ, sizeof(*princ))) return RPC_S_INVALID_ARG;
     WCHAR *w = nullptr;
     LONG st = tt_RpcBindingInqAuthClientW(h, privs, princ ? &w : nullptr, level, svc, authz);
     if (!st && princ) { *princ = w ? dup_a(from_w(w)) : nullptr; tt_heap_free(w); }
@@ -1591,21 +1602,25 @@ LONG tt_rpc_binding_inq_auth(void *h, tt_rpc_auth_snapshot *out)
 LONG tt_rpc_binding_transport_type(void *h, unsigned int *type)
 {
     if (!h) return RPC_S_NO_CALL_ACTIVE;
-    if (!type) return RPC_S_INVALID_ARG;
+    if (!type || !tt_mem_writable(type, sizeof(*type))) return RPC_S_INVALID_ARG;
     BindingRef b = binding_acquire(h);
     if (!b) return RPC_S_INVALID_BINDING;
-    tt::ScopedLock l(b->lock);
-    std::string p = lower(b->protseq);
-    if (p == "ncalrpc") *type = 4;       /* TRANSPORT_TYPE_LPC */
-    else if (p == "ncacn_np") *type = 1; /* TRANSPORT_TYPE_CN */
-    else if (p == "ncacn_http") *type = 3;
-    else if (p.compare(0, 5, "ncadg") == 0) *type = 2; /* TRANSPORT_TYPE_DG */
-    else *type = 1;
+    unsigned int t;
+    {
+        tt::ScopedLock l(b->lock);
+        std::string p = lower(b->protseq);
+        if (p == "ncalrpc") t = 4;       /* TRANSPORT_TYPE_LPC */
+        else if (p == "ncacn_np") t = 1; /* TRANSPORT_TYPE_CN */
+        else if (p == "ncacn_http") t = 3;
+        else if (p.compare(0, 5, "ncadg") == 0) t = 2; /* TRANSPORT_TYPE_DG */
+        else t = 1;
+    }
+    *type = t;
     return 0;
 }
 LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
 {
-    if (!server_out) return RPC_S_INVALID_ARG;
+    if (!server_out || !tt_mem_writable(server_out, sizeof(*server_out))) return RPC_S_INVALID_ARG;
     *server_out = nullptr;
     BindingRef ref = binding_acquire(client_h);
     Binding *b = client_h ? ref.p : (t_call ? &t_call->binding : nullptr);

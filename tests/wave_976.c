@@ -98,6 +98,15 @@ static void test_rpc_handles(void)
     RPC_WSTR sb = NULL;
     CHECK(RpcBindingToStringBindingW(h, &sb) == RPC_S_OK && sb != NULL, "ToString valid");
     if (sb) RpcStringFreeW(&sb);
+    /* Bad caller pointers probed before binding_acquire / b->lock */
+    CHECK(RpcBindingCopy(h, (RPC_BINDING_HANDLE *)g_readonly) == RPC_S_INVALID_ARG, "Copy readonly dst");
+    CHECK(RpcBindingSetObject(h, (UUID *)g_noaccess) == RPC_S_INVALID_ARG, "SetObject bad obj");
+    CHECK(RpcBindingInqObject(h, (UUID *)g_readonly) == RPC_S_INVALID_ARG, "InqObject readonly obj");
+    {
+        typedef LONG (WINAPI *pfn_InqLocalPid)(void *, ULONG *);
+        pfn_InqLocalPid pPid = (pfn_InqLocalPid)(void *)GetProcAddress(rpc, "I_RpcBindingInqLocalClientPID");
+        CHECK(pPid && pPid(h, (ULONG *)g_readonly) == RPC_S_INVALID_ARG, "InqLocalClientPID readonly pid");
+    }
     CHECK(RpcBindingFree(&h) == RPC_S_OK && h == NULL, "Free valid");
     CHECK(RpcBindingToStringBindingW(saved, &sb) == RPC_S_INVALID_BINDING, "ToString freed");
     CHECK(RpcBindingFree(&saved) == RPC_S_INVALID_BINDING, "double Free");
