@@ -6,17 +6,6 @@ namespace tt_xa2 {
 
 /* ------------------------------------------------------------------ voice interfaces */
 
-/* Runs WITHOUT Engine::lock: guest XAPO UnlockForProcess / Release may acquire app locks or call XAudio2. */
-static void release_fx_list(std::vector<Fx> &list)
-{
-    for (Fx &f : list) {
-        if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
-        if (f.params) f.params->Release();
-        if (f.xapo) f.xapo->Release();
-    }
-    list.clear();
-}
-
 static HRESULT lock_fx_list(std::vector<Fx> &list, UINT32 in_ch, UINT32 rate)
 {
     UINT32 ch = in_ch, maxf = rate / 100 + 2;
@@ -139,23 +128,46 @@ public:
             in_ch = v->in_ch;
             relock_fx.swap(v->fx);
         }
-        HRESULT hr = lock_fx_list(relock_fx, in_ch, new_rate);
-        if (hr != S_OK && old_rate) lock_fx_list(relock_fx, in_ch, old_rate);
-        {
-            EngineHold l(en->lock);
-            if (std::find(en->voices.begin(), en->voices.end(), v) != en->voices.end()) {
+        HRESULT hr = S_OK;
+        for (;;) {
+            hr = lock_fx_list(relock_fx, in_ch, new_rate);
+            if (hr != S_OK && old_rate) lock_fx_list(relock_fx, in_ch, old_rate);
+            UINT32 next_rate = 0;
+            {
+                EngineHold l(en->lock);
+                if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) break;
+                en->wait_idle(v, false, true, true);   /* wait for unlocked mix_to_sends before mutating sends/fx */
+                if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) break;
                 if (hr != S_OK) {
+                    UINT32 och = v->out_ch ? v->out_ch : v->in_ch;
+                    DWORD smask = och == v->in_ch && v->in_mask ? v->in_mask : default_mask(och);
                     std::vector<Send> restored;
-                    for (Send &s : old_sends)
-                        if (std::find(en->voices.begin(), en->voices.end(), s.dst) != en->voices.end())
-                            restored.push_back(std::move(s));
+                    for (Send &s : old_sends) {
+                        if (std::find(en->voices.begin(), en->voices.end(), s.dst) == en->voices.end()) continue;
+                        if (s.m.size() != (size_t)och * s.dst->in_ch) {
+                            s.m.resize((size_t)och * s.dst->in_ch);
+                            default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data());
+                        }
+                        restored.push_back(std::move(s));
+                    }
                     v->sends.swap(restored);
+                    if (v->fx.empty()) {
+                        v->fx.swap(relock_fx);
+                        v->fx_rate = old_rate;
+                    }
+                    break;
                 }
-                if (v->fx.empty()) {
+                if (!v->fx.empty()) break;   /* concurrent SetEffectChain replaced fx */
+                UINT32 cur_rate = en->out_rate(v);
+                if (cur_rate != new_rate) {
+                    next_rate = cur_rate;
+                } else {
                     v->fx.swap(relock_fx);
-                    v->fx_rate = hr == S_OK ? new_rate : old_rate;
+                    v->fx_rate = new_rate;
+                    break;
                 }
             }
+            new_rate = next_rate;
         }
         release_fx_list(relock_fx);
         return hr;
@@ -344,7 +356,7 @@ public:
              * this returns (v is only compared: it may be freed already) */
             if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) {
                 en->wait_idle(v, true, true, true);
-                if (__atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v &&
+                if (old_fx.empty() && !v->fx.empty() && __atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v &&
                     std::find(en->doomed.begin(), en->doomed.end(), v) != en->doomed.end())
                     old_fx.swap(v->fx);
             }

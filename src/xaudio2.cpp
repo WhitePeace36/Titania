@@ -272,15 +272,18 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     return S_OK;
 }
 
-void release_fx(Voice *v)
+/* Runs WITHOUT Engine::lock: guest XAPO UnlockForProcess / Release may acquire app locks or call XAudio2. */
+void release_fx_list(std::vector<Fx> &list)
 {
-    for (Fx &f : v->fx) {
+    for (Fx &f : list) {
         if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
         if (f.params) f.params->Release();
-        f.xapo->Release();
+        if (f.xapo) f.xapo->Release();
     }
-    v->fx.clear();
+    list.clear();
 }
+
+void release_fx(Voice *v) { release_fx_list(v->fx); }
 
 /* DestroyVoice: synchronous, as on Windows: once it returns the voice makes no callbacks and its
  * pending operations are gone (bug: CommitChanges ran them on the freed voice). During a pass (from a
@@ -329,10 +332,20 @@ void Engine::free_voice(Voice *v)
 
 void Engine::drain_doomed()
 {
-    if (doomed.empty()) return;
-    std::vector<Voice *> d;
-    d.swap(doomed);
-    for (Voice *v : d) free_voice(v);
+    while (!doomed.empty()) {
+        std::vector<Voice *> d;
+        d.swap(doomed);
+        std::vector<Fx> fx;
+        for (Voice *v : d) {
+            for (Fx &f : v->fx) fx.push_back(f);
+            v->fx.clear();
+            free_voice(v);
+        }
+        if (!fx.empty()) {
+            if (lock.depth == 1) callout([&]() { release_fx_list(fx); });
+            else release_fx_list(fx);
+        }
+    }
 }
 
 /* XAPO effect chain: in place when the effect allows it and keeps the channel count. Process runs

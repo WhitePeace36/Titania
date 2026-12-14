@@ -1831,7 +1831,7 @@ static WINAPI BOOL tt_DeleteTimerQueue(HANDLE queue) { return tt_DeleteTimerQueu
 
 /* a registered wait: its waiter re-arms it when it fires unless WT_EXECUTEONLYONCE (bug, audit2 10.7: the callback
  * re-armed it, racing with UnregisterWait), so as on Windows a new signal can queue a callback while one runs */
-struct legacy_wait { alignas(8) uint64_t magic; wait_state *w; WAITORTIMER cb; void *ctx; bool deleted; };
+struct legacy_wait { alignas(8) uint64_t magic; wait_state *w; WAITORTIMER cb; void *ctx; };
 static_assert(offsetof(tp_pool, magic) == 0, "tp_pool magic at offset 0");
 static_assert(offsetof(item_owner, magic) == 0, "item_owner magic at offset 0");
 static_assert(offsetof(tp_timer, owner) == 0, "tp_timer owner at offset 0");
@@ -1850,7 +1850,7 @@ static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD 
 static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
     if (!out || !cb || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx, false };
+    legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx };
     if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
     if (!l->w) { delete l; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -1871,7 +1871,6 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
 {
     if (!tp_unreg(wait, TP_KIND_LWAIT)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     legacy_wait *l = (legacy_wait *)wait;
-    if (__atomic_exchange_n(&l->deleted, true, __ATOMIC_ACQ_REL)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     wait_state *w = l->w;
     if (completion == (HANDLE)(LONG_PTR)-1 && tp_current != &w->owner) {
         wait_shutdown(w);

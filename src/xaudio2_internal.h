@@ -315,6 +315,7 @@ struct Fx {
     bool enabled, inplace, locked;
     UINT32 out_ch;
 };
+void release_fx_list(std::vector<Fx> &list);
 struct QBuf {
     XAUDIO2_BUFFER b;
     UINT32 total, play_end, loop_begin, loop_end, pos, loops;
