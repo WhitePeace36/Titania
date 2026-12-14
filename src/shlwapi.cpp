@@ -136,9 +136,11 @@ static WINAPI WCHAR *tt_StrFormatByteSizeW(LONGLONG n, WCHAR *buf, UINT cap) { r
 /* SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT 1, SFBS_FLAGS_TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS 2 */
 static WINAPI LONG tt_StrFormatByteSizeEx(ULONGLONG n, int flags, WCHAR *buf, UINT cap)
 {
-    if ((flags != 1 && flags != 2) || !buf || !cap) return E_INVALIDARG;
+    if (!buf) return E_INVALIDARG;
+    if (tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0;
+    if ((flags != 1 && flags != 2) || !cap) return E_INVALIDARG;
     std::u16string s = byte_size_text(n, flags == 1);
-    if (s.size() + 1 > cap) { buf[0] = 0; return (LONG)0x8007007A; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */ }
+    if (s.size() + 1 > cap) return (LONG)0x8007007A; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
     put_text(s, buf, cap, true);
     return S_OK;
 }
@@ -149,7 +151,7 @@ static char *to_ansi_size(const std::u16string &s, char *buf, UINT cap)
     std::string a(s.size() * 3 + 1, 0);
     int n = tt_utf16_to_acp((const WCHAR *)s.c_str(), -1, a.data(), (int)a.size());
     size_t k = n > 0 ? (size_t)n - 1 : 0;
-    if (k > cap - 1) k = cap - 1;
+    if (k > cap - 1) { k = cap - 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); }
     memcpy(buf, a.data(), k); buf[k] = 0;
     return buf;
 }
@@ -583,7 +585,10 @@ struct Stream final : IStream_ {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out) {
+            tt::ScopedLock l(mb->m);
+            return mb->hg ? E_INVALIDARG : E_POINTER;
+        }
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = NULL; return E_POINTER; }
         if (*piid == IID_IUnknown_ || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
@@ -604,11 +609,13 @@ struct Stream final : IStream_ {
      * Wine's hglobalstream.c tests), which reads nothing once its handle is gone */
     HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
     {
-        if (got) *got = 0;
         if (!b && n) {
             tt::ScopedLock l(mb->m);
-            return mb->hg ? E_INVALIDARG : (HRESULT)0x80030009;   /* HGLOBAL stream: E_INVALIDARG (Win11 26100) */
+            if (mb->hg) return E_INVALIDARG;   /* HGLOBAL stream leaves *pcbRead untouched (Win11 26100) */
+            if (got) *got = 0;
+            return (HRESULT)0x80030009;
         }
+        if (got) *got = 0;
         ULONG r = 0;
         bool is_hg = false;
         {
@@ -630,8 +637,10 @@ struct Stream final : IStream_ {
         if (!n) return S_OK;
         if (!b) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
         if (n > UINT64_MAX - pos) return E_OUTOFMEMORY;
+        bool is_hg = false;
         {
             tt::ScopedLock l(mb->m);
+            is_hg = mb->hg != NULL;
             if (pos + n > mb->len() && !mb->resize(pos + n)) return E_OUTOFMEMORY;
             size_t sz = 0;
             BYTE *p = mb->lock(&sz);
@@ -645,6 +654,7 @@ struct Stream final : IStream_ {
             memcpy(p + pos, b, n);
             mb->unlock(p);
         }
+        if (is_hg) tt_set_last_error(0);
         pos += n; if (put_) *put_ = n;
         return S_OK;
     }
@@ -684,6 +694,14 @@ struct Stream final : IStream_ {
     }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
+        {
+            tt::ScopedLock l(mb->m);
+            if (mb->hg && (!n || pos >= mb->len())) {
+                if (rd) *rd = 0;
+                if (wr) *wr = 0;
+                return S_OK;
+            }
+        }
         if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
         uint64_t total = 0, written = 0; BYTE buf[65536];
         HRESULT hr = S_OK;
@@ -832,6 +850,7 @@ static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
     s->mb->hg = hg; s->mb->hg_delete = del;
     tt_global_size(hg, &s->mb->hsize);
     *out = s;
+    tt_set_last_error(0);
     return S_OK;
 }
 static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)

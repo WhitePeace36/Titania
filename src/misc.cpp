@@ -483,7 +483,7 @@ extern "C" WCHAR **tt_cmdline_to_argv(const WCHAR *cl, bool ucrt, int *argc, voi
         else o[-1] = 0;        /* the blank becomes it */
     } else {
         if (*p == '"') { p++; while (*p && *p != '"') *o++ = *p++; if (*p) p++; }
-        else while (*p && *p != ' ' && *p != '\t') *o++ = *p++;
+        else { while (*p > ' ') *o++ = *p++; if (*p) p++; }
         *o++ = 0;
     }
     bool q = false;
@@ -1170,7 +1170,9 @@ static WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
     MallocSpyGuard g;
     if (!g.spy) {
         if (n == 0) { tt_heap_free(p); return nullptr; }
-        return tt_heap_realloc(p, n, false);
+        void *res = tt_heap_realloc(p, n, false);
+        if (!res) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return res;
     }
     void *actual = p;
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
@@ -1185,6 +1187,7 @@ static WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
     } else {
         res = tt_heap_realloc(actual, req ? req : 1, false);
     }
+    if (!freed_old && !res && n) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     res = g.spy->PostRealloc(res, sp);
     if (freed_old || res) tt_ole32_malloc_spy_track_realloc(p, res, sp != FALSE);
     return res;
@@ -1226,28 +1229,43 @@ static bool guid_hex_u(const WCHAR *s, int n, uint32_t *out)
     uint32_t v = 0;
     for (int i = 0; i < n; i++) {
         int d = guid_hex(s[i]);
-        if (d < 0) return false;
+        if (d < 0) { *out = v; return false; }
         v = (v << 4) | (uint32_t)d;
     }
     *out = v;
     return true;
 }
+/* Win11 combase GUIDFromString writes each parsed field directly into *g without pre-zeroing */
+static bool guid_from_string_inplace(LPCWSTR s, GUID *g)
+{
+    if (s[0] != '{') return false;
+    uint32_t v = 0;
+    if (!guid_hex_u(s + 1, 8, &v)) { g->d1 = v; return false; }
+    g->d1 = v;
+    if (s[9] != '-') return false;
+    if (!guid_hex_u(s + 10, 4, &v)) { g->d2 = (WORD)v; return false; }
+    g->d2 = (WORD)v;
+    if (s[14] != '-') return false;
+    if (!guid_hex_u(s + 15, 4, &v)) { g->d3 = (WORD)v; return false; }
+    g->d3 = (WORD)v;
+    if (s[19] != '-') return false;
+    for (int i = 0; i < 2; i++) {
+        if (!guid_hex_u(s + 20 + i * 2, 2, &v)) { g->d4[i] = (BYTE)v; return false; }
+        g->d4[i] = (BYTE)v;
+    }
+    if (s[24] != '-') return false;
+    for (int i = 0; i < 6; i++) {
+        if (!guid_hex_u(s + 25 + i * 2, 2, &v)) { g->d4[2 + i] = (BYTE)v; return false; }
+        g->d4[2 + i] = (BYTE)v;
+    }
+    return s[37] == '}' && s[38] == 0;
+}
 static WINAPI LONG tt_CLSIDFromString(LPCWSTR s, GUID *g)
 {
     if (!g) return E_INVALIDARG;
-    memset(g, 0, sizeof *g);
-    if (!s) return S_OK;
-    uint32_t d1, d2, d3, b;
-    GUID tmp = {};
-    if (s[0] != '{' || !guid_hex_u(s + 1, 8, &d1) || s[9] != '-' || !guid_hex_u(s + 10, 4, &d2) || s[14] != '-' ||
-        !guid_hex_u(s + 15, 4, &d3) || s[19] != '-') return (LONG)0x800401F3;
-    tmp.d1 = d1; tmp.d2 = (WORD)d2; tmp.d3 = (WORD)d3;
-    for (int i = 0; i < 2; i++) { if (!guid_hex_u(s + 20 + i * 2, 2, &b)) return (LONG)0x800401F3; tmp.d4[i] = (BYTE)b; }
-    if (s[24] != '-') return (LONG)0x800401F3;
-    for (int i = 0; i < 6; i++) { if (!guid_hex_u(s + 25 + i * 2, 2, &b)) return (LONG)0x800401F3; tmp.d4[2 + i] = (BYTE)b; }
-    if (s[37] != '}' || s[38] != 0) return (LONG)0x800401F3;
-    *g = tmp;
-    return S_OK;
+    if (!s) { memset(g, 0, sizeof *g); return S_OK; }
+    if (!s[0]) return (LONG)0x800401F3;
+    return guid_from_string_inplace(s, g) ? S_OK : (LONG)0x800401F3;
 }
 
 static WINAPI LONG tt_CoInitializeSecurity(void *a, LONG b, void *c, void *d, DWORD e, DWORD f, void *g, DWORD h, void *i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
@@ -1486,15 +1504,19 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
 
 static WINAPI LONG tt_IIDFromString(LPCWSTR s, GUID *g)
 {
-    LONG hr = tt_CLSIDFromString(s, g);
-    return hr == (LONG)0x800401F3 ? E_INVALIDARG : hr;
+    if (!g) return E_INVALIDARG;
+    if (!s) { memset(g, 0, sizeof *g); return S_OK; }
+    if (tt_wcslen(s) != 38) return E_INVALIDARG;
+    return guid_from_string_inplace(s, g) ? S_OK : (LONG)0x800401F4 /* CO_E_IIDSTRING */;
 }
 static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out);
-/* CLSIDFromString (not IIDFromString): a string that is no GUID is a ProgID */
+/* CLSIDFromString (not IIDFromString): a non-empty string that does not start with '{' is a ProgID */
 static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g)
 {
     if (!g) return E_INVALIDARG;
-    return s && s[0] != '{' ? tt_CLSIDFromProgID(s, g) : tt_CLSIDFromString(s, g);
+    if (!s) { memset(g, 0, sizeof *g); return S_OK; }
+    if (!s[0]) return (HRESULT)0x800401F3;
+    return s[0] != '{' ? tt_CLSIDFromProgID(s, g) : tt_CLSIDFromString(s, g);
 }
 TT_EXPORTS("ole32", ole32,
     TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(OleInitialize), TT_X(OleUninitialize),

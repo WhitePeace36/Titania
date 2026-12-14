@@ -91,6 +91,7 @@ HRESULT return_string(DWORD flags, const wstr &s, WCHAR *out, DWORD *len)
 {
     DWORD need = (DWORD)s.size() + 1;
     if (!out) { *len = need; return S_FALSE; }
+    if (*len == 0) { *len = need; return E_INVALIDARG; }
     if (*len < need) {
         if (flags & ASSOCF_NOTRUNCATE) { if (*len) out[0] = 0; }
         else put(out, s.c_str(), s.size(), *len);
@@ -300,9 +301,10 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
 
     HRESULT WINAPI GetString(DWORD flags, int str, const WCHAR *extra, WCHAR *out, DWORD *len) override
     {
-        if (!len) return E_UNEXPECTED_;
+        if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
         if (str < STR_COMMAND || str >= STR_MAX) return E_INVALIDARG;
         if (!source && !progid) return E_NO_ASSOC;
+        if (out && *len > 0 && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
         wstr r;
         HRESULT hr = S_OK;
         switch (str) {
@@ -393,7 +395,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         case STR_INFOTIP: if (!find_str("InfoTip", r)) hr = E_NO_ASSOC; break;
         case STR_QUICKTIP: if (!find_str("QuickTip", r)) hr = E_NO_ASSOC; break;
         case STR_TILEINFO: if (!find_str("TileInfo", r)) hr = E_NO_ASSOC; break;
-        case STR_CONTENTTYPE: if (!str_value(source, "Content Type", r)) hr = E_NOT_FOUND_FILE; break;
+        case STR_CONTENTTYPE: if (!str_value(source, "Content Type", r)) hr = E_NO_ASSOC; break;
         case STR_DEFAULTICON:
             if (!str_value_at(progid, "DefaultIcon", nullptr, r) && !(source != progid && str_value_at(source, "DefaultIcon", nullptr, r))) hr = E_NO_ASSOC;
             break;
@@ -575,8 +577,9 @@ template <class F> static HRESULT with_assoc(DWORD flags, const WCHAR *assoc, HA
 }
 static WINAPI HRESULT tt_AssocQueryStringW(DWORD flags, int str, const WCHAR *assoc, const WCHAR *extra, WCHAR *out, DWORD *len)
 {
-    if (!assoc) return E_INVALIDARG;
-    if (!len) return E_UNEXPECTED_;
+    if (!assoc || !*assoc) return E_INVALIDARG;
+    tt_set_last_error(0);
+    if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
     return with_assoc(flags, assoc, nullptr, [&](QueryAssociations *q) { return q->GetString(flags, str, extra, out, len); });
 }
 static WINAPI HRESULT tt_AssocQueryStringByKeyW(DWORD flags, int str, HANDLE key, const WCHAR *extra, WCHAR *out, DWORD *len)
@@ -592,6 +595,7 @@ static HRESULT string_a(HRESULT hr, const wstr &w, char *out, DWORD *len, DWORD 
     std::string a = to_a(w.c_str());
     DWORD need = (DWORD)a.size() + 1;
     if (!out) { *len = need; return S_FALSE; }
+    if (*len == 0) { *len = need; return E_INVALIDARG; }
     if (*len < need) {
         if (flags & ASSOCF_NOTRUNCATE) { if (*len) out[0] = 0; }
         else put(out, a.c_str(), a.size(), *len);

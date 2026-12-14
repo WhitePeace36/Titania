@@ -2155,7 +2155,7 @@ static void test_dpa_dsa(void)
     CHECK(!DSA_GetItem(s, 7, out));   /* failure */
     b2[0] = 9;
     CHECK(DSA_SetItem(s, 2, b2) && ((int *)DSA_GetItemPtr(s, 2))[0] == 9);
-    CHECK(DSA_DeleteItem(s, 0) == 0 && DSA_GetItemCount(s) == 2 && DSA_DeleteItem(s, 5) == -1);
+    CHECK(DSA_DeleteItem(s, 0) == TRUE && DSA_GetItemCount(s) == 2 && DSA_DeleteItem(s, 5) == FALSE);
     dpa_enum_sum = 0;
     DSA_EnumCallback(s, dsa_enum, NULL);
     CHECK(dpa_enum_sum == 1 + 9);

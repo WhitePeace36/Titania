@@ -2166,6 +2166,8 @@ run "wave_949 (Wave 949: Audit #1/#2 P0/P1 Pipe FD pin, dead-thread APC, IOCP re
 run "wave_951 (Wave 951: Audit #1/#2 User32/GDI32/Wayland hardening + timer lock-free fast path)" "WAVE_951 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_951.exe
 
 run "wave_952 (Wave 952: Win11 26100 Sweep Pack 14 Codepages/Unicode/Collation/NLS Formatting parity)" "WAVE_952 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_952.exe
+
+run "wave_953 (Wave 953: Win11 26100 sweep 15 parity for CommandLineToArgvW/Shlwapi/SHGetFileInfo/Assoc/OLE/IStream/ImageList/DPA/DSA)" "WAVE_953 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_953.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

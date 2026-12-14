@@ -264,8 +264,14 @@ DWORD_PTR exe_type(const ustr &path)
 
 static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILEINFOW_ *info, UINT cb, UINT flags)
 {
+    (void)cb;
     if (!path) return 0;
-    if (info && cb < sizeof(SHFILEINFOW_)) cb = 0;
+    bool have_info = info && tt_mem_writable(info, sizeof(SHFILEINFOW_));
+    if (have_info) {
+        info->hIcon = nullptr;
+        info->szDisplayName[0] = 0;
+        info->szTypeName[0] = 0;
+    }
     item it;
     tt_shell::Loc loc;   /* what the list names, or the path */
     bool empty_str = false;
@@ -277,15 +283,22 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
         it.path = (const char16_t *)p.c_str();
     } else if (!*path) {
         empty_str = true;
-        it.system = true;
-        it.name = u"Desktop";
+        if (flags & SHGFI_USEFILEATTRIBUTES) {
+            it.drive = true;
+            it.path = u"C:\\";
+        } else {
+            it.system = true;
+            it.name = u"Desktop";
+        }
         tt_set_last_error(0);
     } else {
         it.path = (const char16_t *)path;
     }
     size_t slash = it.path.find_last_of(u"\\/");
-    if (!empty_str) it.name = slash == ustr::npos ? it.path : it.path.substr(slash + 1);
-    it.drive = it.path.size() <= 3 && it.path.size() >= 2 && it.path[1] == u':' && (it.path.size() == 2 || it.path[2] == u'\\' || it.path[2] == u'/');
+    if (!empty_str) {
+        it.name = slash == ustr::npos ? it.path : it.path.substr(slash + 1);
+        it.drive = it.path.size() <= 3 && it.path.size() >= 2 && it.path[1] == u':' && (it.path.size() == 2 || it.path[2] == u'\\' || it.path[2] == u'/');
+    }
     if (empty_str) it.attrs = 0;
     else if (it.system) it.attrs = tt_shell::attributes(loc, 0) & 0x20000000 /* SFGAO_FOLDER */ ? FILE_ATTRIBUTE_DIRECTORY_ : 0;
     else if (flags & SHGFI_USEFILEATTRIBUTES) it.attrs = attrs;
@@ -299,7 +312,7 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
     }
     it.folder = it.drive || (it.attrs & FILE_ATTRIBUTE_DIRECTORY_);
     size_t dot = it.name.rfind(u'.');
-    it.ext = !it.folder && dot != ustr::npos && dot > 0 ? lower(it.name.substr(dot)) : ustr();
+    it.ext = !it.folder && dot != ustr::npos && (dot > 0 || ((flags & SHGFI_USEFILEATTRIBUTES) && dot + 1 < it.name.size())) ? lower(it.name.substr(dot)) : ustr();
     if ((flags & SHGFI_EXETYPE) && !(flags & (SHGFI_USEFILEATTRIBUTES | SHGFI_PIDL | SHGFI_SYSICONINDEX)))
         return it.system ? 0 : exe_type(it.path);
     bool large = !(flags & SHGFI_SMALLICON);
@@ -307,14 +320,9 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
     ustr ifile; int iidx = 0;
     LoadedMod mod;
     if (flags & (SHGFI_ICON | SHGFI_ICONLOCATION | SHGFI_SYSICONINDEX)) icon_location(it, &ifile, &iidx, &mod);
-    if (info && cb) {
-        info->hIcon = nullptr;
-        info->szDisplayName[0] = 0;
-        info->szTypeName[0] = 0;
-    }
     if (flags & SHGFI_SYSICONINDEX) {
         int i = sys_index(ifile, iidx, &mod);
-        if (info && cb) info->iIcon = i;
+        if (have_info) info->iIcon = i;
         void *himl = large ? sys.large : sys.small;
         if (himl) {
             FN("comctl32", HIMAGELIST_QueryInterface, HRESULT (WINAPI *)(void *, const GUID *, void **));
@@ -324,7 +332,7 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
         }
         ret = (DWORD_PTR)himl;
     }
-    if (!info || !cb) return (flags & SHGFI_SYSICONINDEX) ? ret : (flags & (SHGFI_ICON | SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES | SHGFI_ICONLOCATION)) ? 0 : ret;
+    if (!have_info) return (flags & SHGFI_SYSICONINDEX) ? ret : (flags & (SHGFI_ICON | SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES | SHGFI_ICONLOCATION)) ? 0 : ret;
     auto put = [](WCHAR *dst, size_t cap, const ustr &s) { size_t n = s.size() < cap - 1 ? s.size() : cap - 1; memcpy(dst, s.data(), n * 2); dst[n] = 0; };
     if (flags & SHGFI_ICON) {
         int size = large ? 32 : 16;
@@ -339,15 +347,25 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
     if (flags & SHGFI_TYPENAME) put(info->szTypeName, 80, type_name(it));
     if (flags & SHGFI_ICONLOCATION) { put(info->szDisplayName, 260, ifile); info->iIcon = iidx; }
     if (flags & SHGFI_ATTRIBUTES) {
-        if (!(flags & SHGFI_PIDL)) {
-            loc.kind = tt_shell::Ns::Fs;
-            loc.path.assign(W(it.path), it.path.size());
-            if (loc.path.size() == 2 && it.drive) loc.path += u'\\';
-            loc.dir = it.folder;
-            loc.file = !it.drive;
+        if ((flags & SHGFI_USEFILEATTRIBUTES) && !(flags & SHGFI_PIDL)) {
+            info->dwAttributes = 0;
+            if (!(flags & (SHGFI_TYPENAME | SHGFI_DISPLAYNAME | SHGFI_ICON | SHGFI_ICONLOCATION | SHGFI_SYSICONINDEX)))
+                tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            else
+                tt_set_last_error(0);
+        } else {
+            if (!(flags & SHGFI_PIDL)) {
+                loc.kind = tt_shell::Ns::Fs;
+                loc.path.assign(W(it.path), it.path.size());
+                if (loc.path.size() == 2 && it.drive) loc.path += u'\\';
+                loc.dir = it.folder;
+                loc.file = !it.drive;
+            }
+            DWORD a = tt_shell::attributes(loc, (flags & SHGFI_ATTR_SPECIFIED) ? info->dwAttributes : ~0u);
+            info->dwAttributes = (flags & SHGFI_ATTR_SPECIFIED) ? a & info->dwAttributes : a;
         }
-        DWORD a = tt_shell::attributes(loc, (flags & SHGFI_ATTR_SPECIFIED) ? info->dwAttributes : ~0u);
-        info->dwAttributes = (flags & SHGFI_ATTR_SPECIFIED) ? a & info->dwAttributes : a;
+    } else if (flags & SHGFI_USEFILEATTRIBUTES) {
+        tt_set_last_error(0);
     }
     return ret;
 }

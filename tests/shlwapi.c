@@ -1445,7 +1445,7 @@ static void test_assoc(void)
     n = 0; CHECK(AssocQueryStringW(0, ASSOCSTR_PROGID, L".exe", NULL, NULL, &n) == S_FALSE && n == 8);
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"invalid", NULL, &n) == NOT_FOUND && n == 0xdeadbeef);
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, NULL, L"open", NULL, &n) == E_INVALIDARG && n == 0xdeadbeef);
-    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"", NULL, w, &n) == NO_ASSOC);   /* not HKCR's own default value */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"", NULL, w, &n) == E_INVALIDARG);   /* empty assoc rejected (Win11 26100) */
     CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"open", NULL, NULL) == E_UNEXPECTED);
     n = MAX_PATH; CHECK(AssocQueryStringW(0, (ASSOCSTR)0, L".ttassoc", NULL, w, &n) == E_INVALIDARG && AssocQueryStringW(0, (ASSOCSTR)99, L".ttassoc", NULL, w, &n) == E_INVALIDARG);
     n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, NULL, NULL, a, &n) == E_INVALIDARG && AssocQueryStringA(0, ASSOCSTR_COMMAND, ".x", NULL, a, NULL) == E_UNEXPECTED);

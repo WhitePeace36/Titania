@@ -1872,7 +1872,7 @@ void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
 static imagelist *il_alloc_state(int cx, int cy, UINT flags, int initial, int grow)
 {
     bool ddb = (flags & 0xFEu) == 0xFEu /* ILC_COLORDDB */;
-    if (cx < 0 || cy < 0 || initial < 0 || (!ddb && (cx == 0 || cy == 0)) || cx > 32768 || cy > 32768) return nullptr;
+    if (cx < 0 || cy < 0 || (!ddb && (cx == 0 || cy == 0)) || cx > 32768 || cy > 32768) return nullptr;
     if ((flags & 0xFEu) == 0u) flags |= 4u /* ILC_COLOR4 */;
     int init = initial > 0 ? std::min(initial, 65534) : 0;
     int gr = grow > 0 ? grow : 1;
@@ -2061,7 +2061,7 @@ static WINAPI BOOL tt_ImageList_GetImageRect(void *h, int i, RECT *r)
     *r = { im.index * p->cx, 0, im.index * p->cx + p->cx, p->cy };
     return TRUE;
 }
-static WINAPI COLORREF tt_ImageList_SetBkColor(void *h, COLORREF c) { imagelist *p = il(h); if (!p) return CLR_NONE_; COLORREF o = p->bk; p->bk = c; return o; }
+static WINAPI COLORREF tt_ImageList_SetBkColor(void *h, COLORREF c) { imagelist *p = il(h); if (!p) return c; COLORREF o = p->bk; p->bk = c; return o; }
 static WINAPI COLORREF tt_ImageList_GetBkColor(void *h) { imagelist *p = il(h); return p ? p->bk : 0; }
 static WINAPI UINT tt_ImageList_GetFlags(void *h) { imagelist *p = il(h); return p ? p->flags : 0; }
 static WINAPI BOOL tt_ImageList_SetFlags(void *h, UINT f) { imagelist *p = il(h); if (!p) return FALSE; p->flags = f; return TRUE; }

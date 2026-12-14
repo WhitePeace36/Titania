@@ -1849,3 +1849,13 @@ src/codepage.cpp          ^(codepage|ansicompat|codepage_siblings|wave_952)\b
 src/kernel32.cpp          ^(codepage|kernelext|wave_952)\b
 src/kernel32_ext.cpp      ^(kernelext|wave_952)\b
 src/rtl.cpp               ^(rtl|kernelext|wave_952)\b
+
+# Wave 953: Win11 26100 Sweep Pack 15 Shell Parsing / OLE GUIDs & Streams / ComCtl32 ImageList+DPA+DSA parity
+tests/wave_953.c          ^wave_953\b
+src/misc.cpp              ^(comrt|shelllink|shelldefaults|wave_953)\b
+src/ole32_ole.cpp         ^(comrt|storage|wave_953)\b
+src/shlwapi.cpp           ^(shlwapi|storage|wave_947|wave_953)\b
+src/shfileinfo.cpp        ^(shelllink|wave_888|wave_916|wave_953)\b
+src/shlwapi_assoc.cpp     ^(shlwapi|shelldefaults|wave_953)\b
+src/comctl32.cpp          ^(comctl32|wave_953)\b
+src/dpa.cpp               ^(comctl32|wave_953)\b

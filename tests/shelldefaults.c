@@ -820,7 +820,7 @@ static void test_audit_m5_shell_misc(void)
     memset(&g, 0xCC, sizeof g);
     CHECK(CLSIDFromString(L"not-a-guid", &g) == CO_E_CLASSSTRING && memcmp(&g, &zero, sizeof g) == 0);
     memset(&g, 0xCC, sizeof g);
-    CHECK(CLSIDFromString(L"{12345678-1234-1234", &g) == CO_E_CLASSSTRING && memcmp(&g, &zero, sizeof g) == 0);
+    CHECK(CLSIDFromString(L"{12345678-1234-1234", &g) == CO_E_CLASSSTRING && g.Data1 == 0x12345678u && g.Data2 == 0x1234u && g.Data3 == 0x1234u && g.Data4[0] == 0xCC);
     CHECK(StringFromGUID2(&FOLDERID_Desktop, gbuf, 40) == 39);
     CHECK(CLSIDFromString(gbuf, &g) == S_OK && memcmp(&g, &FOLDERID_Desktop, sizeof g) == 0);
 

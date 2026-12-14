@@ -201,7 +201,10 @@ static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp
         int l = 0, r = d->count - 1;
         while (r >= l) {
             int x = l + (r - l) / 2, n = cmp(find, d->ptrs[x], lp);
-            if (n == 0) return x;
+            if (n == 0) {
+                while (x > 0 && cmp(find, d->ptrs[x - 1], lp) == 0) x--;
+                return x;
+            }
             if (n < 0) r = x - 1; else l = x + 1;
         }
         if (opts & (2 | 4) /* DPAS_INSERTBEFORE | DPAS_INSERTAFTER */) return l;
@@ -402,13 +405,13 @@ static WINAPI int tt_DSA_InsertItem(DSA *d, int i, void *src)
     d->count++;
     return i;
 }
-static WINAPI int tt_DSA_DeleteItem(DSA *d, int i)
+static WINAPI BOOL tt_DSA_DeleteItem(DSA *d, int i)
 {
-    if (!d || i < 0 || i >= d->count) return -1;
+    if (!d || i < 0 || i >= d->count) return FALSE;
     BYTE *at = (BYTE *)d->data + (size_t)i * d->item_size;
     memmove(at, at + d->item_size, (size_t)(d->count - i - 1) * d->item_size);
     d->count--;
-    return i;
+    return TRUE;
 }
 static WINAPI BOOL tt_DSA_DeleteAllItems(DSA *d) { if (!d) return FALSE; d->count = 0; return TRUE; }
 static WINAPI void tt_DSA_EnumCallback(DSA *d, enum_t f, void *data)

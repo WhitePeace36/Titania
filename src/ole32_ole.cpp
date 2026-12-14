@@ -971,9 +971,7 @@ static WINAPI HRESULT tt_OleQueryLinkFromData(IDataObject_ *d)
 static WINAPI BOOL tt_IsEqualGUID(const GUID *a, const GUID *b) { return a && b && guid_eq(*a, *b); }
 static WINAPI HRESULT tt_StringFromIID(const GUID *iid, WCHAR **out)
 {
-    if (!out) return E_INVALIDARG_;
-    *out = nullptr;
-    if (!iid) return E_INVALIDARG_;
+    if (!iid || !out) return E_INVALIDARG_;
     *out = co_strdup((const WCHAR *)guid_str(*iid).c_str());
     return *out ? S_OK : E_OUTOFMEMORY_;
 }
