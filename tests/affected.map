@@ -1879,3 +1879,13 @@ src/xmllite.cpp           ^(msxml|wave_917|wave_954)\b
 src/dbghelp.cpp           ^(dbghelp|wave_922|wave_954)\b
 src/vcruntime.cpp         ^(crt|crtext|crtconf|dbghelp|wave_954)\b
 src/version.cpp           ^(wave_922|wave_954)\b
+
+# Wave 957: Win11 10.0.26100 Oracle Passes 1-30 NT/SEH/Process/CRT residual parity
+tests/wave_957.c          ^wave_957\b
+src/ntdll_thread.cpp      ^wave_957\b
+src/kernel32_ext.cpp      ^wave_957\b
+src/kernel32_p3_ext.cpp   ^wave_957\b
+src/seh.cpp               ^wave_957\b
+src/seh32.cpp             ^wave_957\b
+src/ntdll_vm.cpp          ^wave_957\b
+src/msvcrt_file.cpp       ^wave_957\b

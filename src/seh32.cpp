@@ -1589,6 +1589,7 @@ extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg)
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     bool test_alert = false, deliver_apc = false;
     if ((ULONG_PTR)arg > 0xFFu) {
+        if ((uintptr_t)arg & 7) return (NTSTATUS)0x80000002;   /* STATUS_DATATYPE_MISALIGNMENT */
         KCONTINUE_ARGUMENT_ ka = {};
         if (!tt_probe_read_range(arg, sizeof ka, &pst)) return pst;
         memcpy(&ka, arg, sizeof ka);

@@ -59,7 +59,8 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
 
 namespace {
 
-constexpr NTSTATUS ST_SUCCESS = 0, ST_OBJECT_NAME_EXISTS = 0x40000000, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005,
+constexpr NTSTATUS ST_SUCCESS = 0, ST_OBJECT_NAME_EXISTS = 0x40000000, ST_DATATYPE_MISALIGNMENT = (NTSTATUS)0x80000002,
+    ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005,
     ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017,
     ST_CONFLICTING_ADDRESSES = (NTSTATUS)0xC0000018, ST_NOT_MAPPED_VIEW = (NTSTATUS)0xC0000019, ST_INVALID_VIEW_SIZE = (NTSTATUS)0xC000001F,
     ST_INVALID_FILE_FOR_SECTION = (NTSTATUS)0xC0000020,
@@ -359,6 +360,7 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req)
     memset(req, 0, sizeof *req);
     if (!n) return ST_SUCCESS;
     if (!p) return ST_INVALID_PARAMETER;
+    if ((uintptr_t)p & 7) return ST_DATATYPE_MISALIGNMENT;
     if ((size_t)n > SIZE_MAX / sizeof(EXT_PARAM)) return ST_ACCESS_VIOLATION;
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!probe_read_range(p, (size_t)n * sizeof(EXT_PARAM), &pst)) return pst;
@@ -1782,7 +1784,7 @@ static WINAPI HANDLE tt_CreateFileMapping2(HANDLE file, void *sa, ULONG access, 
     NTSTATUS st = ext_params(params, count, &req);
     HANDLE h = NULL;
     if (st || req.Alignment || req.LowestStartingAddress)
-        tt_set_last_error((st == ST_ACCESS_VIOLATION || st == (NTSTATUS)0x80000001) ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
+        tt_set_last_error((st == ST_ACCESS_VIOLATION || st == (NTSTATUS)0x80000001 || st == ST_DATATYPE_MISALIGNMENT) ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
     else h = tt_create_section_mapping(file, sa, prot | attrs, (DWORD)(size >> 32), (DWORD)size, name, access, true);
     TRACE_MAP("CreateFileMapping2", name, access, h);
     return h;

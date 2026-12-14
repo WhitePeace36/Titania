@@ -3669,6 +3669,7 @@ static WINAPI HANDLE tt_CreateSocketHandle(void)
     return NULL;
 }
 
+#if !TT_64
 static WINAPI DWORD tt_GetHandleContext(HANDLE h)
 {
     (void)h;
@@ -3682,6 +3683,7 @@ static WINAPI BOOL tt_SetHandleContext(HANDLE h, DWORD ctx)
     tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
     return FALSE;
 }
+#endif
 
 static WINAPI BOOL tt_IsBadHugeReadPtr(const void *ptr, UINT_PTR cb)
 {
@@ -4217,8 +4219,6 @@ TT_EXPORTS("kernel32", kernel32_p3_ext,
     TT_X(CmdBatNotification),
     TT_X(ConvertToGlobalHandle),
     TT_X(CreateSocketHandle),
-    TT_X(GetHandleContext),
-    TT_X(SetHandleContext),
     TT_X(IsBadHugeReadPtr),
     TT_X(IsBadHugeWritePtr),
     TT_X(MakeCriticalSectionGlobal),
@@ -4293,6 +4293,12 @@ TT_EXPORTS("kernel32", kernel32_p3_ext,
     TT_X(SUnMapLS_IP_EBP_32),
     TT_X(SUnMapLS_IP_EBP_36),
     TT_X(SUnMapLS_IP_EBP_40))
+
+#if !TT_64
+TT_EXPORTS("kernel32", kernel32_p3_ext_i386,
+    TT_X(GetHandleContext),
+    TT_X(SetHandleContext))
+#endif
 
 TT_EXPORTS("sechost", sechost_p3_ext,
     TT_X(I_ScRegisterDeviceNotification),

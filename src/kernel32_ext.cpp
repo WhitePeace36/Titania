@@ -213,9 +213,9 @@ static WINAPI BOOL tt_UpdateProcThreadAttribute(attr_list *l, DWORD flags, DWORD
     }
     if (!known) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
     if (bad_len) return set_error_ret(24 /* ERROR_BAD_LENGTH */, FALSE);
+    if (l->count >= l->size) return set_error_ret(31 /* ERROR_GEN_FAILURE */, FALSE);
     DWORD bit = 1u << (attr & 0x1Fu);
     if (l->mask & bit) return set_error_ret(698 /* ERROR_OBJECT_NAME_EXISTS */, FALSE);
-    if (l->count >= l->size) return set_error_ret(31 /* ERROR_GEN_FAILURE */, FALSE);
     if (!tt_mem_writable(&l->a[l->count], sizeof(proc_thread_attr_)))
         return set_error_ret(998 /* ERROR_NOACCESS */, FALSE);
     l->a[l->count].attr = attr; l->a[l->count].size = size; l->a[l->count].value = value;

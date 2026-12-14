@@ -409,9 +409,9 @@ static void test_om_and_vm(HMODULE ntdll)
         HANDLE h = (HANDLE)(ULONG_PTR)0xdeadbeef;
         CHK(pGNT((HANDLE)(ULONG_PTR)0xdead, NULL, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &h) == (NTSTATUS_)0xC0000008 && h == NULL,
             "NtGetNextThread zeroes *out on fail");
-        CHK(pGNT(GetCurrentProcess(), NULL, THREAD_QUERY_LIMITED_INFORMATION, 0, 1, &h) == 0 && h != NULL,
-            "NtGetNextThread reversed flags=1");
-        if (h) pClose(h);
+        h = (HANDLE)(ULONG_PTR)0xdeadbeef;
+        CHK(pGNT(GetCurrentProcess(), NULL, THREAD_QUERY_LIMITED_INFORMATION, 0, 1, &h) == (NTSTATUS_)0xC000000D && h == NULL,
+            "NtGetNextThread flags=1 rejected (Win11 26100)");
         CHK(pGNT(GetCurrentProcess(), NULL, THREAD_QUERY_LIMITED_INFORMATION, 0, 2, &h) == (NTSTATUS_)0xC000000D && h == NULL,
             "NtGetNextThread flags=2");
 

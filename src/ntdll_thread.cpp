@@ -491,8 +491,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     HANDLE zero_h = NULL;
     memcpy(out, &zero_h, sizeof zero_h);
-    if ((flags & ~1u) || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
-    const bool rev = (flags & 1u) != 0;
+    if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
     tt::Ref pr; bool self = false;
     if (NTSTATUS st = process_ref(process, pr, &self)) return st;
     if (process != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(process, 0x0400 /* PROCESS_QUERY_INFORMATION */))
@@ -537,11 +536,10 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     }
     std::sort(tids.begin(), tids.end());
     tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
-    if (rev) std::reverse(tids.begin(), tids.end());
 
     DWORD granted = tt_thread_rights(access);
     for (DWORD tid : tids) {
-        if (have_prev && (rev ? tid >= prev_tid : tid <= prev_tid)) continue;
+        if (have_prev && tid <= prev_tid) continue;
         HANDLE h = NULL;
         if (pid == getpid()) {
             tt_object *obj = tt_thread_object_by_id(tid);
