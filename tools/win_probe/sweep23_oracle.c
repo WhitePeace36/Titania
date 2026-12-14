@@ -585,9 +585,6 @@ static void probe_sec1_shell_pathcch(void)
             emit_hr("sh.desk.parse.missing", hr, pidl_miss ? "NONNULL" : "NULL");
             if (pidl_miss && pCoFree) pCoFree(pidl_miss);
 
-            TRY_HR("sh.desk.parse.null_name", COM_FN(fn_Parse, pdesk, 3)(pdesk, NULL, NULL, NULL, NULL, &pidl_miss, NULL));
-            TRY_HR("sh.desk.parse.null_out", COM_FN(fn_Parse, pdesk, 3)(pdesk, NULL, NULL, f_a, NULL, NULL, NULL));
-
             if (pidl_a && pidl_b) {
                 /* GetDisplayNameOf */
                 SW_STRRET sr;
@@ -603,8 +600,6 @@ static void probe_sec1_shell_pathcch(void)
                 strret_to_buf(&sr, pidl_a, wbuf, MAX_PATH, pCoFree);
                 snprintf(ex, sizeof(ex), "has_sw23a=%d", wcsstr(wbuf, L"sw23_a") ? 1 : 0);
                 emit_hr("sh.desk.disp.infolder", hr, ex);
-
-                TRY_HR("sh.desk.disp.null_sr", COM_FN(fn_Disp, pdesk, 11)(pdesk, pidl_a, 0x8000u, NULL));
 
                 /* CompareIDs */
                 hr = COM_FN(fn_Cmp, pdesk, 7)(pdesk, 0, pidl_a, pidl_a);
@@ -639,7 +634,12 @@ static void probe_sec1_shell_pathcch(void)
                 rf = 0x40000000u;
                 hr = COM_FN(fn_Attr, pdesk, 9)(pdesk, 0, NULL, &rf);
                 emit_hr("sh.desk.attr.zero", hr, "-");
+
+                /* NULL-arg SEH probes last before freeing pdesk */
+                TRY_HR("sh.desk.disp.null_sr", COM_FN(fn_Disp, pdesk, 11)(pdesk, pidl_a, 0x8000u, NULL));
             }
+            TRY_HR("sh.desk.parse.null_name", COM_FN(fn_Parse, pdesk, 3)(pdesk, NULL, NULL, NULL, NULL, &pidl_miss, NULL));
+            TRY_HR("sh.desk.parse.null_out", COM_FN(fn_Parse, pdesk, 3)(pdesk, NULL, NULL, f_a, NULL, NULL, NULL));
             if (pidl_dir && pCoFree) pCoFree(pidl_dir);
             if (pidl_a && pCoFree) pCoFree(pidl_a);
             if (pidl_b && pCoFree) pCoFree(pidl_b);
@@ -836,13 +836,10 @@ static void probe_sec1_shell_pathcch(void)
             emit_hr("sh.item.disp.normal", hr, ex);
             if (nm && pCoFree) pCoFree(nm);
 
-            TRY_HR("sh.item.disp.null_out", COM_FN(fn_GetDisp, ia, 5)(ia, 0x80058000u, NULL));
-
             ULONG attrs = 0;
             hr = COM_FN(fn_GetAttr, ia, 6)(ia, 0x60000000u, &attrs);
             snprintf(ex, sizeof(ex), "fs=%d,dir=%d", (attrs & 0x40000000u) ? 1 : 0, (attrs & 0x20000000u) ? 1 : 0);
             emit_hr("sh.item.attr.file", hr, ex);
-            TRY_HR("sh.item.attr.null", COM_FN(fn_GetAttr, ia, 6)(ia, 0x40000000u, NULL));
 
             int ord = 99;
             hr = COM_FN(fn_Cmp, ia, 7)(ia, ia, 0x80000000u /* SICHINT_CANONICAL */, &ord);
@@ -853,9 +850,6 @@ static void probe_sec1_shell_pathcch(void)
             hr = COM_FN(fn_Cmp, ia, 7)(ia, ib, 0x80000000u, &ord);
             snprintf(ex, sizeof(ex), "nz=%d", ord != 0 ? 1 : 0);
             emit_hr("sh.item.cmp.diff", hr, ex);
-
-            TRY_HR("sh.item.cmp.null_other", COM_FN(fn_Cmp, ia, 7)(ia, NULL, 0, &ord));
-            TRY_HR("sh.item.cmp.null_out", COM_FN(fn_Cmp, ia, 7)(ia, ib, 0, NULL));
 
             typedef HRESULT (STDMETHODCALLTYPE *fn_GetParent)(void *, void **);
             void *ipar = NULL;
@@ -871,6 +865,12 @@ static void probe_sec1_shell_pathcch(void)
             }
             snprintf(ex, sizeof(ex), "eq_dir=%d", par_eq);
             emit_hr("sh.item.parent", hr, ex);
+
+            /* NULL-arg SEH probes last before releasing ia */
+            TRY_HR("sh.item.disp.null_out", COM_FN(fn_GetDisp, ia, 5)(ia, 0x80058000u, NULL));
+            TRY_HR("sh.item.attr.null", COM_FN(fn_GetAttr, ia, 6)(ia, 0x40000000u, NULL));
+            TRY_HR("sh.item.cmp.null_other", COM_FN(fn_Cmp, ia, 7)(ia, NULL, 0, &ord));
+            TRY_HR("sh.item.cmp.null_out", COM_FN(fn_Cmp, ia, 7)(ia, ib, 0, NULL));
             TRY_HR("sh.item.parent.null", COM_FN(fn_GetParent, ia, 4)(ia, NULL));
         }
         if (ia) com_release(ia);
@@ -2717,7 +2717,8 @@ static void probe_sec4_oleaut_extra(void)
         }
 
         void *ptl_m = NULL;
-        emit_hr("oa.tlb.load_missing", pLdTL(tlb_miss, 2, &ptl_m), ptl_m ? "NONNULL" : "NULL");
+        hr = pLdTL(tlb_miss, 2, &ptl_m);
+        emit_hr("oa.tlb.load_missing", hr, ptl_m ? "NONNULL" : "NULL");
         if (ptl_m) com_release(ptl_m);
         TRY_HR("oa.tlb.load_null", pLdTL(NULL, 2, &ptl_m));
         TRY_HR("oa.tlb.create_bad_sys", pCrTL2(99, tlb_path, &pctl));

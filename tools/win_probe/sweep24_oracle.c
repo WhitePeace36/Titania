@@ -727,7 +727,7 @@ static void probe_sec1_pdh(void)
         HANDLE hc_bad = NULL;
         emit_u32_fn("pdh.addeng.bogus", (DWORD)pAddEng(hq, L"\\NoSuchObj24\\NoSuchCnt", 0, &hc_bad), GLE_SENTINEL, "-");
         if (hc_bad) pRem(hc_bad);
-        emit_u32_fn("pdh.addeng.bad_q", (DWORD)pAddEng((HANDLE)(uintptr_t)0xDEADu, L"\\Processor(_Total)\\% Processor Time", 0, &hc_bad), GLE_SENTINEL, "-");
+        TRY_U32("pdh.addeng.bad_q", (DWORD)pAddEng((HANDLE)(uintptr_t)0xDEADu, L"\\Processor(_Total)\\% Processor Time", 0, &hc_bad));
         TRY_U32("pdh.addeng.null_path", (DWORD)pAddEng(hq, NULL, 0, &hc_bad));
         TRY_U32("pdh.addeng.null_out", (DWORD)pAddEng(hq, L"\\Processor(_Total)\\% Processor Time", 0, NULL));
 
@@ -1082,7 +1082,7 @@ static void probe_sec3_ktm_rm_wer_userenv_slc(void)
             if (htx && htx != INVALID_HANDLE_VALUE) {
                 DWORD outc = 0, isol = 0, isof = 0, tout = 0;
                 memset(dbuf, 0, sizeof(dbuf));
-                BOOL ok = pGetTx(htx, &outc, &isol, &isof, &tout, sizeof(dbuf), dbuf);
+                BOOL ok = pGetTx(htx, &outc, &isol, &isof, &tout, (DWORD)CNT(dbuf), dbuf);
                 esc_wstr(dbuf, wcslen(dbuf), sb, sizeof(sb));
                 snprintf(ex, sizeof(ex), "outc=%lu,desc=%s", (unsigned long)outc, sb);
                 emit_bool_fn("ktm.getinfo.init", ok, GLE_SENTINEL, ex);
@@ -1091,7 +1091,7 @@ static void probe_sec3_ktm_rm_wer_userenv_slc(void)
                 emit_bool_fn("ktm.setinfo.valid", ok, GLE_SENTINEL, "-");
 
                 outc = 0; tout = 0; memset(dbuf, 0, sizeof(dbuf));
-                ok = pGetTx(htx, &outc, NULL, NULL, &tout, sizeof(dbuf), dbuf);
+                ok = pGetTx(htx, &outc, NULL, NULL, &tout, (DWORD)CNT(dbuf), dbuf);
                 esc_wstr(dbuf, wcslen(dbuf), sb, sizeof(sb));
                 snprintf(ex, sizeof(ex), "outc=%lu,tout=%lu,desc=%s", (unsigned long)outc, (unsigned long)tout, sb);
                 emit_bool_fn("ktm.getinfo.after_set", ok, GLE_SENTINEL, ex);
@@ -1206,15 +1206,15 @@ static void probe_sec3_ktm_rm_wer_userenv_slc(void)
             swprintf(rm_f, MAX_PATH, L"%s\\rm_res.txt", g_tmpdir_w);
             write_file_bytes_w(rm_f, "rm24", 4);
 
-            DWORD sess = 0xFFFFFFFFu;
-            WCHAR key[64] = { 0 };
+            DWORD sess = 0xFFFFFFFFu, sess_bad = 0;
+            WCHAR key[64] = { 0 }, key_bad[64] = { 0 };
             DWORD rc = pStart(&sess, 0, key);
             snprintf(ex, sizeof(ex), "key_nz=%d", key[0] != 0 ? 1 : 0);
             emit_u32_fn("rm.start.valid", rc, GLE_SENTINEL, ex);
 
-            emit_u32_fn("rm.start.bad_flags", pStart(&sess, 1, key), GLE_SENTINEL, "-");
-            TRY_U32("rm.start.null_sess", pStart(NULL, 0, key));
-            TRY_U32("rm.start.null_key", pStart(&sess, 0, NULL));
+            emit_u32_fn("rm.start.bad_flags", pStart(&sess_bad, 1, key_bad), GLE_SENTINEL, "-");
+            TRY_U32("rm.start.null_sess", pStart(NULL, 0, key_bad));
+            TRY_U32("rm.start.null_key", pStart(&sess_bad, 0, NULL));
 
             if (rc == 0) {
                 LPCWSTR files[1] = { rm_f };
@@ -1899,7 +1899,8 @@ static void probe_sec5_rpc_net_norm_hw(void)
                 if (pn) pFree(&pn);
                 if (pe) pFree(&pe);
                 if (po) pFree(&po);
-                emit_u32_fn("rpc.strfree.valid", (DWORD)pFree(&sb_out), GLE_SENTINEL, sb_out ? "NONNULL" : "NULL");
+                LONG frc = pFree(&sb_out);
+                emit_u32_fn("rpc.strfree.valid", (DWORD)frc, GLE_SENTINEL, sb_out ? "NONNULL" : "NULL");
             }
 
             sb_out = NULL;
@@ -1916,7 +1917,8 @@ static void probe_sec5_rpc_net_norm_hw(void)
                     esc_wstr(rt ? rt : L"", rt ? wcslen(rt) : 0, sb, sizeof(sb));
                     emit_u32_fn("rpc.bind.to_str", (DWORD)trc, GLE_SENTINEL, sb);
                     if (rt) pFree(&rt);
-                    emit_u32_fn("rpc.bind.free", (DWORD)pBFree(&bh), GLE_SENTINEL, bh ? "NONNULL" : "NULL");
+                    LONG bfrc = pBFree(&bh);
+                    emit_u32_fn("rpc.bind.free", (DWORD)bfrc, GLE_SENTINEL, bh ? "NONNULL" : "NULL");
                 }
                 WCHAR bad_b[] = L"not_a_valid_binding:::[[[";
                 void *bh2 = NULL;
@@ -2586,7 +2588,8 @@ static void probe_sec6_d3dcompiler_glu(void)
 
                     BYTE junk[32] = { 1, 2, 3, 4 };
                     dis = NULL;
-                    emit_hr("d3dc.disasm.junk", pDis(junk, sizeof(junk), 0, NULL, &dis), dis ? "NONNULL" : "NULL");
+                    hr = pDis(junk, sizeof(junk), 0, NULL, &dis);
+                    emit_hr("d3dc.disasm.junk", hr, dis ? "NONNULL" : "NULL");
                     if (dis) com_release(dis);
                     TRY_HR("d3dc.disasm.null_src", pDis(NULL, 16, 0, NULL, &dis));
                     TRY_HR("d3dc.disasm.null_out", pDis(bc, bsz, 0, NULL, NULL));
@@ -2624,7 +2627,8 @@ static void probe_sec6_d3dcompiler_glu(void)
                     }
 
                     refl = NULL;
-                    emit_hr("d3dc.reflect.bad_iid", pRefl(bc, bsz, &SW_GUID_BOGUS, &refl), refl ? "NONNULL" : "NULL");
+                    hr = pRefl(bc, bsz, &SW_GUID_BOGUS, &refl);
+                    emit_hr("d3dc.reflect.bad_iid", hr, refl ? "NONNULL" : "NULL");
                     if (refl) com_release(refl);
                     BYTE junk[32] = { 9, 8, 7, 6 };
                     emit_hr("d3dc.reflect.junk", pRefl(junk, sizeof(junk), &SW_IID_ID3D11ShaderReflection, &refl), "-");
