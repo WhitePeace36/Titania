@@ -52,7 +52,6 @@
 #define BOGUS_HANDLE ((HANDLE)(uintptr_t)0xDEADBEE0u)
 #define BOGUS_HMOD   ((HMODULE)(uintptr_t)0xDEAD0000u)
 #define SW_RT_VERSION_W MAKEINTRESOURCEW(16)
-#define SW_RT_VERSION_A MAKEINTRESOURCEA(16)
 
 /* =========================================================================
  * Manual constants (avoid SDK header version drift)
@@ -210,14 +209,14 @@ static void emit_exc(const char *key, DWORD code)
     emit(key, rb, "-", "-");
 }
 
-static void emit_bool(const char *key, BOOL ok, DWORD gle, const char *extra)
+static void emit_bool_fn(const char *key, BOOL ok, DWORD gle, const char *extra)
 {
     char gb[24];
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, ok ? "1" : "0", gb, extra);
 }
 
-static void emit_u32(const char *key, DWORD v, DWORD gle, const char *extra)
+static void emit_u32_fn(const char *key, DWORD v, DWORD gle, const char *extra)
 {
     char rb[24], gb[24];
     snprintf(rb, sizeof(rb), "0x%08lx", (unsigned long)v);
@@ -225,7 +224,7 @@ static void emit_u32(const char *key, DWORD v, DWORD gle, const char *extra)
     emit(key, rb, gb, extra);
 }
 
-static void emit_int(const char *key, long long v, DWORD gle, const char *extra)
+static void emit_int_fn(const char *key, long long v, DWORD gle, const char *extra)
 {
     char rb[32], gb[24];
     snprintf(rb, sizeof(rb), "%lld", v);
@@ -233,19 +232,26 @@ static void emit_int(const char *key, long long v, DWORD gle, const char *extra)
     emit(key, rb, gb, extra);
 }
 
-static void emit_ptr(const char *key, const void *p, DWORD gle, const char *extra)
+static void emit_ptr_fn(const char *key, const void *p, DWORD gle, const char *extra)
 {
     char gb[24];
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, p ? "NONNULL" : "NULL", gb, extra);
 }
 
-static void emit_hdl(const char *key, HANDLE h, DWORD gle, const char *extra)
+static void emit_hdl_fn(const char *key, HANDLE h, DWORD gle, const char *extra)
 {
     char gb[24];
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, (h && h != INVALID_HANDLE_VALUE) ? "NONNULL" : (h == INVALID_HANDLE_VALUE ? "INVHDL" : "NULL"), gb, extra);
 }
+
+/* Sequence ret before GetLastError() across MSVC right-to-left arg eval */
+#define emit_bool(k_, v_, gle_, ex_) do { const char *_ek = (k_); BOOL _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_bool_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_u32(k_, v_, gle_, ex_)  do { const char *_ek = (k_); DWORD _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_u32_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_int(k_, v_, gle_, ex_)  do { const char *_ek = (k_); long long _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_int_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_ptr(k_, v_, gle_, ex_)  do { const char *_ek = (k_); const void *_ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_ptr_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_hdl(k_, v_, gle_, ex_)  do { const char *_ek = (k_); HANDLE _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_hdl_fn(_ek, _ev, _eg, _ex); } while (0)
 
 /* =========================================================================
  * Section 1: PE Loader & DLL Search Paths
@@ -903,6 +909,7 @@ static void probe_sec3_actctx(void)
 
                 /* Nested activate NULL */
                 ck2 = 0;
+                SetLastError(GLE_SENTINEL);
                 BOOL a2 = ActivateActCtx(NULL, &ck2);
                 emit_bool("actctx.activate.nested_null", a2, GetLastError(), "-");
                 if (a2) {
@@ -1315,9 +1322,10 @@ static void probe_sec5_memory_heap(void)
             emit_bool("glob.unlock.fixed", GlobalUnlock(gf), GetLastError(), "-");
             SetLastError(GLE_SENTINEL);
             HGLOBAL gf2 = GlobalReAlloc(gf, 64, GMEM_ZEROINIT);
+            DWORD grf = GetLastError();
             if (gf2) gf = gf2;
             snprintf(ex, sizeof(ex), "sz=%zu", (size_t)GlobalSize(gf));
-            emit_ptr("glob.realloc.fixed_64", gf2, GetLastError(), ex);
+            emit_ptr("glob.realloc.fixed_64", gf2, grf, ex);
             SetLastError(GLE_SENTINEL);
             emit_ptr("glob.free.fixed", GlobalFree(gf), GetLastError(), "-");
         }
@@ -1367,9 +1375,10 @@ static void probe_sec5_memory_heap(void)
 
             SetLastError(GLE_SENTINEL);
             HGLOBAL gm2 = GlobalReAlloc(gm, 128, GMEM_MOVEABLE | GMEM_ZEROINIT);
+            DWORD grm = GetLastError();
             if (gm2) gm = gm2;
             snprintf(ex, sizeof(ex), "sz=%zu", (size_t)GlobalSize(gm));
-            emit_ptr("glob.realloc.mov_128", gm2, GetLastError(), ex);
+            emit_ptr("glob.realloc.mov_128", gm2, grm, ex);
 
             SetLastError(GLE_SENTINEL);
             emit_ptr("glob.free.mov", GlobalFree(gm), GetLastError(), "-");
@@ -1427,9 +1436,10 @@ static void probe_sec5_memory_heap(void)
             emit_bool("loc.unlock.fixed", LocalUnlock(lf), GetLastError(), "-");
             SetLastError(GLE_SENTINEL);
             HLOCAL lf2 = LocalReAlloc(lf, 64, LMEM_ZEROINIT);
+            DWORD lrf = GetLastError();
             if (lf2) lf = lf2;
             snprintf(ex, sizeof(ex), "sz=%zu", (size_t)LocalSize(lf));
-            emit_ptr("loc.realloc.fixed_64", lf2, GetLastError(), ex);
+            emit_ptr("loc.realloc.fixed_64", lf2, lrf, ex);
             SetLastError(GLE_SENTINEL);
             emit_ptr("loc.free.fixed", LocalFree(lf), GetLastError(), "-");
         }
@@ -1446,8 +1456,9 @@ static void probe_sec5_memory_heap(void)
 
             SetLastError(GLE_SENTINEL);
             LPVOID p2 = LocalLock(lm);
+            DWORD g2 = GetLastError();
             snprintf(ex, sizeof(ex), "same=%d,fl=0x%x", p1 == p2 ? 1 : 0, LocalFlags(lm));
-            emit_ptr("loc.lock.mov_2", p2, GetLastError(), ex);
+            emit_ptr("loc.lock.mov_2", p2, g2, ex);
 
             SetLastError(GLE_SENTINEL);
             emit_bool("loc.unlock.mov_2to1", LocalUnlock(lm), GetLastError(), "-");

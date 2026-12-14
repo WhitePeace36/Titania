@@ -64,7 +64,7 @@ typedef LONG SW_NTSTATUS;
 typedef struct {
     DWORD Format;
     union {
-        BYTE  Raw[512];
+        BYTE  Raw[544];
     } u;
 } SW_NET_ADDRESS_INFO;
 
@@ -102,6 +102,7 @@ typedef struct {
     LPWSTR Comment;
 } SW_SECPKGINFO_W;
 
+_Static_assert(sizeof(SW_NET_ADDRESS_INFO) >= 528u, "NET_ADDRESS_INFO ABI");
 _Static_assert(sizeof(SW_SECHANDLE) == 2u * sizeof(ULONG_PTR), "SecHandle ABI");
 _Static_assert(sizeof(SW_URL_COMPONENTSW) == (sizeof(void *) == 8 ? 104u : 60u), "URL_COMPONENTSW ABI");
 _Static_assert(sizeof(SW_SECPKGINFO_W) == (sizeof(void *) == 8 ? 32u : 20u), "SecPkgInfoW ABI");
@@ -256,14 +257,14 @@ static void emit_exc(const char *key, DWORD code)
     emit(key, rb, "-", "-");
 }
 
-static void emit_bool(const char *key, BOOL ok, DWORD gle, const char *extra)
+static void emit_bool_fn(const char *key, BOOL ok, DWORD gle, const char *extra)
 {
     char gb[24];
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, ok ? "1" : "0", gb, extra);
 }
 
-static void emit_u32(const char *key, DWORD v, DWORD gle, const char *extra)
+static void emit_u32_fn(const char *key, DWORD v, DWORD gle, const char *extra)
 {
     char rb[24], gb[24];
     snprintf(rb, sizeof(rb), "0x%08lx", (unsigned long)v);
@@ -271,7 +272,7 @@ static void emit_u32(const char *key, DWORD v, DWORD gle, const char *extra)
     emit(key, rb, gb, extra);
 }
 
-static void emit_int(const char *key, long long v, DWORD gle, const char *extra)
+static void emit_int_fn(const char *key, long long v, DWORD gle, const char *extra)
 {
     char rb[32], gb[24];
     snprintf(rb, sizeof(rb), "%lld", v);
@@ -279,20 +280,37 @@ static void emit_int(const char *key, long long v, DWORD gle, const char *extra)
     emit(key, rb, gb, extra);
 }
 
-static void emit_ptr(const char *key, const void *p, DWORD gle, const char *extra)
+static void emit_ptr_fn(const char *key, const void *p, DWORD gle, const char *extra)
 {
     char gb[24];
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, p ? "NONNULL" : "NULL", gb, extra);
 }
 
-static void emit_nt(const char *key, SW_NTSTATUS st, DWORD gle, const char *extra)
+static void emit_nt_fn(const char *key, SW_NTSTATUS st, DWORD gle, const char *extra)
 {
     char rb[24], gb[24];
     snprintf(rb, sizeof(rb), "0x%08lx", (unsigned long)st);
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, rb, gb, extra);
 }
+
+/* Sequence ret before GetLastError() across MSVC right-to-left arg eval */
+#define emit_bool(k_, v_, gle_, ex_) do { const char *_ek = (k_); BOOL _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_bool_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_u32(k_, v_, gle_, ex_)  do { const char *_ek = (k_); DWORD _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_u32_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_int(k_, v_, gle_, ex_)  do { const char *_ek = (k_); long long _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_int_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_ptr(k_, v_, gle_, ex_)  do { const char *_ek = (k_); const void *_ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_ptr_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_nt(k_, v_, gle_, ex_)   do { const char *_ek = (k_); SW_NTSTATUS _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_nt_fn(_ek, _ev, _eg, _ex); } while (0)
+
+#define TRY_BOOL(k_, expr_) do { volatile BOOL _tb = FALSE; volatile DWORD _tg = 0; \
+    probe_try_begin(); SetLastError(GLE_SENTINEL); _tb = (expr_); _tg = GetLastError(); probe_try_end(); \
+    if (_exc) emit_exc((k_), _exc_code); else emit_bool_fn((k_), _tb, _tg, "-"); probe_try_done(); } while (0)
+#define TRY_U32(k_, expr_) do { volatile DWORD _tu = 0; volatile DWORD _tg = 0; \
+    probe_try_begin(); SetLastError(GLE_SENTINEL); _tu = (expr_); _tg = GetLastError(); probe_try_end(); \
+    if (_exc) emit_exc((k_), _exc_code); else emit_u32_fn((k_), _tu, _tg, "-"); probe_try_done(); } while (0)
+#define TRY_NT(k_, expr_) do { volatile SW_NTSTATUS _tn = 0; volatile DWORD _tg = 0; \
+    probe_try_begin(); SetLastError(GLE_SENTINEL); _tn = (expr_); _tg = GetLastError(); probe_try_end(); \
+    if (_exc) emit_exc((k_), _exc_code); else emit_nt_fn((k_), _tn, _tg, "-"); probe_try_done(); } while (0)
 
 /* =========================================================================
  * Section 1: DNS Offline Validation & Comparison (dnsapi.dll)
@@ -577,36 +595,25 @@ static void probe_sec2_iphlpapi(void)
             snprintf(ex, sizeof(ex), "idx_nz=%d", (idx != 0 && idx != 0xDEADBEEFu) ? 1 : 0);
             emit_u32("ip.bestif.loopback", r1, GetLastError(), ex);
 
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.bestif.null_out", pGBI(0x0100007Fu, NULL), GetLastError(), "-");
+            TRY_U32("ip.bestif.null_out", pGBI(0x0100007Fu, NULL));
         }
 
         if (pCIITL && pCILTN && pCINTL) {
             uint64_t luid = 0;
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.idx2luid.0", pCIITL(0, &luid), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.idx2luid.bad", pCIITL(0xFFFFFFFFu, &luid), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.idx2luid.null_out", pCIITL(1, NULL), GetLastError(), "-");
+            TRY_U32("ip.idx2luid.0", pCIITL(0, &luid));
+            TRY_U32("ip.idx2luid.bad", pCIITL(0xFFFFFFFFu, &luid));
+            TRY_U32("ip.idx2luid.null_out", pCIITL(1, NULL));
 
             WCHAR nbuf[256];
             uint64_t zluid = 0;
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.luid2name.zero", pCILTN(&zluid, nbuf, CNT(nbuf)), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.luid2name.null_luid", pCILTN(NULL, nbuf, CNT(nbuf)), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.luid2name.null_buf", pCILTN(&zluid, NULL, 0), GetLastError(), "-");
+            TRY_U32("ip.luid2name.zero", pCILTN(&zluid, nbuf, CNT(nbuf)));
+            TRY_U32("ip.luid2name.null_luid", pCILTN(NULL, nbuf, CNT(nbuf)));
+            TRY_U32("ip.luid2name.null_buf", pCILTN(&zluid, NULL, 0));
 
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.name2luid.bogus", pCINTL(L"bogus_if_sw18", &luid), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.name2luid.empty", pCINTL(L"", &luid), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.name2luid.null_name", pCINTL(NULL, &luid), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.name2luid.null_out", pCINTL(L"loopback_0", NULL), GetLastError(), "-");
+            TRY_U32("ip.name2luid.bogus", pCINTL(L"bogus_if_sw18", &luid));
+            TRY_U32("ip.name2luid.empty", pCINTL(L"", &luid));
+            TRY_U32("ip.name2luid.null_name", pCINTL(NULL, &luid));
+            TRY_U32("ip.name2luid.null_out", pCINTL(L"loopback_0", NULL));
         }
     }
 
@@ -834,8 +841,8 @@ static void probe_sec3_winhttp(void)
     }
 
     if (pClose) {
-        SetLastError(GLE_SENTINEL); emit_bool("wh.close.null", pClose(NULL), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_bool("wh.close.bogus", pClose(BOGUS_HANDLE), GetLastError(), "-");
+        TRY_BOOL("wh.close.null", pClose(NULL));
+        TRY_BOOL("wh.close.bogus", pClose(BOGUS_HANDLE));
     }
 
     /* WinHttpCrackUrl & WinHttpCreateUrl */
@@ -1070,8 +1077,8 @@ static void probe_sec4_wininet(void)
     }
 
     if (pClose) {
-        SetLastError(GLE_SENTINEL); emit_bool("wi.close.null", pClose(NULL), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_bool("wi.close.bogus", pClose(BOGUS_HANDLE), GetLastError(), "-");
+        TRY_BOOL("wi.close.null", pClose(NULL));
+        TRY_BOOL("wi.close.bogus", pClose(BOGUS_HANDLE));
     }
 
     /* InternetCrackUrlW & InternetCreateUrlW */
@@ -1207,7 +1214,7 @@ static void probe_sec4_wininet(void)
 
         SetLastError(GLE_SENTINEL); emit_bool("wi.time.from_st.bad_fmt", pTFS(&st, 99, tbuf, sizeof(tbuf)), GetLastError(), "-");
         SetLastError(GLE_SENTINEL); emit_bool("wi.time.from_st.short8", pTFS(&st, 0, tbuf, 8), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_bool("wi.time.from_st.null_st", pTFS(NULL, 0, tbuf, sizeof(tbuf)), GetLastError(), "-");
+        TRY_BOOL("wi.time.from_st.null_st", pTFS(NULL, 0, tbuf, sizeof(tbuf)));
 
         SYSTEMTIME out_st;
         memset(&out_st, 0, sizeof(out_st));
@@ -1219,7 +1226,7 @@ static void probe_sec4_wininet(void)
 
         SetLastError(GLE_SENTINEL); emit_bool("wi.time.to_st.garbage", pTTS(L"not-a-date", &out_st, 0), GetLastError(), "-");
         SetLastError(GLE_SENTINEL); emit_bool("wi.time.to_st.bad_res", pTTS(L"Mon, 14 Dec 2026 02:30:45 GMT", &out_st, 1), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_bool("wi.time.to_st.null", pTTS(NULL, &out_st, 0), GetLastError(), "-");
+        TRY_BOOL("wi.time.to_st.null", pTTS(NULL, &out_st, 0));
     }
 
     /* InternetSetCookieExW & InternetGetCookieExW (in-memory session cookie on .invalid) */
@@ -1374,12 +1381,12 @@ static void probe_sec5_sspi(void)
 
         SW_SECHANDLE inv = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
         SW_SECHANDLE zero = { 0, 0 };
-        SetLastError(GLE_SENTINEL); emit_nt("sspi.freecred.inv", pFCH(&inv), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_nt("sspi.freecred.zero", pFCH(&zero), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_nt("sspi.freecred.null", pFCH(NULL), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_nt("sspi.delctx.inv", pDSC(&inv), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_nt("sspi.delctx.zero", pDSC(&zero), GetLastError(), "-");
-        SetLastError(GLE_SENTINEL); emit_nt("sspi.delctx.null", pDSC(NULL), GetLastError(), "-");
+        TRY_NT("sspi.freecred.inv", pFCH(&inv));
+        TRY_NT("sspi.freecred.zero", pFCH(&zero));
+        TRY_NT("sspi.freecred.null", pFCH(NULL));
+        TRY_NT("sspi.delctx.inv", pDSC(&inv));
+        TRY_NT("sspi.delctx.zero", pDSC(&zero));
+        TRY_NT("sspi.delctx.null", pDSC(NULL));
     }
 
     /* GetUserNameExW (local formats + invalid + short buffers) */
@@ -1503,8 +1510,8 @@ static void probe_sec6_sys_volume(void)
                 pCSH(scm);
             }
 
-            SetLastError(GLE_SENTINEL); emit_bool("svc.close.null", pCSH(NULL), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL); emit_bool("svc.close.bogus", pCSH(BOGUS_HANDLE), GetLastError(), "-");
+            TRY_BOOL("svc.close.null", pCSH(NULL));
+            TRY_BOOL("svc.close.bogus", pCSH(BOGUS_HANDLE));
         }
     }
 
@@ -1538,9 +1545,9 @@ static void probe_sec6_sys_volume(void)
                     if (i == 0) {
                         DWORD nrec = 0xDEADBEEFu, oldr = 0xDEADBEEFu;
                         SetLastError(GLE_SENTINEL); emit_bool("evlog.numrec.ok", pGN(h, &nrec), GetLastError(), "-");
-                        SetLastError(GLE_SENTINEL); emit_bool("evlog.numrec.null_out", pGN(h, NULL), GetLastError(), "-");
+                        TRY_BOOL("evlog.numrec.null_out", pGN(h, NULL));
                         SetLastError(GLE_SENTINEL); emit_bool("evlog.oldest.ok", pGO(h, &oldr), GetLastError(), "-");
-                        SetLastError(GLE_SENTINEL); emit_bool("evlog.oldest.null_out", pGO(h, NULL), GetLastError(), "-");
+                        TRY_BOOL("evlog.oldest.null_out", pGO(h, NULL));
                     }
                     pCEL(h);
                 }
@@ -1587,8 +1594,7 @@ static void probe_sec6_sys_volume(void)
             emit_bool("wts.enum.bad_ver0", pWES(NULL, 0, 0, &info, &cnt), GetLastError(), "-");
             SetLastError(GLE_SENTINEL);
             emit_bool("wts.enum.bad_ver2", pWES(NULL, 0, 2, &info, &cnt), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_bool("wts.enum.null_out", pWES(NULL, 0, 1, NULL, &cnt), GetLastError(), "-");
+            TRY_BOOL("wts.enum.null_out", pWES(NULL, 0, 1, NULL, &cnt));
         }
 
         if (pWQSI && pWFM) {
@@ -1786,8 +1792,7 @@ static void probe_sec6_sys_volume(void)
             emit_bool("vol.pathnames4vol.bogus", GetVolumePathNamesForVolumeNameW(L"not_a_vol", pbuf, CNT(pbuf), &rlen), GetLastError(), "-");
             SetLastError(GLE_SENTINEL);
             emit_bool("vol.pathnames4vol.empty", GetVolumePathNamesForVolumeNameW(L"", pbuf, CNT(pbuf), &rlen), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_bool("vol.pathnames4vol.null", GetVolumePathNamesForVolumeNameW(NULL, pbuf, CNT(pbuf), &rlen), GetLastError(), "-");
+            TRY_BOOL("vol.pathnames4vol.null", GetVolumePathNamesForVolumeNameW(NULL, pbuf, CNT(pbuf), &rlen));
         }
     }
 }
@@ -1890,15 +1895,13 @@ static void probe_sec7_extra_offline(void)
             DWORD r = pGNOI(&nif);
             snprintf(ex, sizeof(ex), "gt0=%d", nif > 0 ? 1 : 0);
             emit_u32("ip.numif.valid", r, GetLastError(), ex);
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.numif.null", pGNOI(NULL), GetLastError(), "-");
+            TRY_U32("ip.numif.null", pGNOI(NULL));
         }
         if (pGBR) {
             memset(sbuf, 0, sizeof(sbuf));
             SetLastError(GLE_SENTINEL);
             emit_u32("ip.bestroute.loopback", pGBR(0x0100007Fu, 0, sbuf), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("ip.bestroute.null", pGBR(0x0100007Fu, 0, NULL), GetLastError(), "-");
+            TRY_U32("ip.bestroute.null", pGBR(0x0100007Fu, 0, NULL));
         }
     }
 
@@ -1922,8 +1925,7 @@ static void probe_sec7_extra_offline(void)
             if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
             if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
             if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
-            SetLastError(GLE_SENTINEL);
-            emit_bool("wh.ieproxy.null", pIE(NULL), GetLastError(), "-");
+            TRY_BOOL("wh.ieproxy.null", pIE(NULL));
         }
         if (pDP) {
             SW_WINHTTP_PROXY_INFO pi; memset(&pi, 0, sizeof(pi));
@@ -1932,8 +1934,7 @@ static void probe_sec7_extra_offline(void)
             emit_bool("wh.defproxy.valid", ok, GetLastError(), "-");
             if (pi.lpszProxy) GlobalFree(pi.lpszProxy);
             if (pi.lpszProxyBypass) GlobalFree(pi.lpszProxyBypass);
-            SetLastError(GLE_SENTINEL);
-            emit_bool("wh.defproxy.null", pDP(NULL), GetLastError(), "-");
+            TRY_BOOL("wh.defproxy.null", pDP(NULL));
         }
         if (pCrack) {
             /* Copy-to-buffer mode + short host buffer + decode/escape */

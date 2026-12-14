@@ -250,14 +250,14 @@ static void emit_exc(const char *key, DWORD code)
     emit(key, rb, "-", "-");
 }
 
-static void emit_bool(const char *key, BOOL ok, DWORD gle, const char *extra)
+static void emit_bool_fn(const char *key, BOOL ok, DWORD gle, const char *extra)
 {
     char gb[24];
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, ok ? "1" : "0", gb, extra);
 }
 
-static void emit_u32(const char *key, DWORD v, DWORD gle, const char *extra)
+static void emit_u32_fn(const char *key, DWORD v, DWORD gle, const char *extra)
 {
     char rb[24], gb[24];
     snprintf(rb, sizeof(rb), "0x%08lx", (unsigned long)v);
@@ -265,7 +265,7 @@ static void emit_u32(const char *key, DWORD v, DWORD gle, const char *extra)
     emit(key, rb, gb, extra);
 }
 
-static void emit_int(const char *key, long long v, DWORD gle, const char *extra)
+static void emit_int_fn(const char *key, long long v, DWORD gle, const char *extra)
 {
     char rb[32], gb[24];
     snprintf(rb, sizeof(rb), "%lld", v);
@@ -273,20 +273,27 @@ static void emit_int(const char *key, long long v, DWORD gle, const char *extra)
     emit(key, rb, gb, extra);
 }
 
-static void emit_hdl(const char *key, HANDLE h, DWORD gle, const char *extra)
+static void emit_hdl_fn(const char *key, HANDLE h, DWORD gle, const char *extra)
 {
     char gb[24];
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, (h && h != INVALID_HANDLE_VALUE) ? "NONNULL" : (h == INVALID_HANDLE_VALUE ? "INVHDL" : "NULL"), gb, extra);
 }
 
-static void emit_nt(const char *key, SW_NTSTATUS st, DWORD gle, const char *extra)
+static void emit_nt_fn(const char *key, SW_NTSTATUS st, DWORD gle, const char *extra)
 {
     char rb[24], gb[24];
     snprintf(rb, sizeof(rb), "0x%08lx", (unsigned long)st);
     fmt_gle(gb, sizeof(gb), gle);
     emit(key, rb, gb, extra);
 }
+
+/* Sequence ret before GetLastError() across MSVC right-to-left arg eval */
+#define emit_bool(k_, v_, gle_, ex_) do { const char *_ek = (k_); BOOL _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_bool_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_u32(k_, v_, gle_, ex_)  do { const char *_ek = (k_); DWORD _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_u32_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_int(k_, v_, gle_, ex_)  do { const char *_ek = (k_); long long _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_int_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_hdl(k_, v_, gle_, ex_)  do { const char *_ek = (k_); HANDLE _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_hdl_fn(_ek, _ev, _eg, _ex); } while (0)
+#define emit_nt(k_, v_, gle_, ex_)   do { const char *_ek = (k_); SW_NTSTATUS _ev = (v_); DWORD _eg = (gle_); const char *_ex = (ex_); emit_nt_fn(_ek, _ev, _eg, _ex); } while (0)
 
 static void make_uniq_name(WCHAR *dst, size_t cap, const WCHAR *tag)
 {
@@ -851,10 +858,8 @@ static void probe_sec2_usermode_sync(void)
     {
         CONDITION_VARIABLE cv;
         CRITICAL_SECTION cs;
-        SRWLOCK srw;
         InitializeConditionVariable(&cv);
         InitializeCriticalSection(&cs);
-        InitializeSRWLock(&srw);
 
         WakeConditionVariable(&cv);
         WakeAllConditionVariable(&cv);
@@ -885,19 +890,25 @@ static void probe_sec2_usermode_sync(void)
             { "shared_badf3",   1, 3,                                  0 }
         };
         for (size_t i = 0; i < CNT(srw_cv); i++) {
+            SRWLOCK lsrw;
+            InitializeSRWLock(&lsrw);
             snprintf(k, sizeof(k), "cv.sleep_srw.%s", srw_cv[i].name);
-            if (srw_cv[i].hold_shared) AcquireSRWLockShared(&srw);
-            else AcquireSRWLockExclusive(&srw);
+            if (srw_cv[i].hold_shared) AcquireSRWLockShared(&lsrw);
+            else AcquireSRWLockExclusive(&lsrw);
             volatile BOOL ok = FALSE; volatile DWORD g = 0;
             probe_try_begin();
             SetLastError(GLE_SENTINEL);
-            ok = SleepConditionVariableSRW(&cv, &srw, srw_cv[i].ms, srw_cv[i].flags);
+            ok = SleepConditionVariableSRW(&cv, &lsrw, srw_cv[i].ms, srw_cv[i].flags);
             g = GetLastError();
             probe_try_end();
-            if (_exc) emit_exc(k, _exc_code); else emit_bool(k, ok, g, "-");
+            if (_exc) {
+                emit_exc(k, _exc_code);
+            } else {
+                emit_bool(k, ok, g, "-");
+                if (srw_cv[i].hold_shared) ReleaseSRWLockShared(&lsrw);
+                else ReleaseSRWLockExclusive(&lsrw);
+            }
             probe_try_done();
-            if (srw_cv[i].hold_shared) ReleaseSRWLockShared(&srw);
-            else ReleaseSRWLockExclusive(&srw);
         }
     }
 
@@ -1031,7 +1042,7 @@ static void probe_sec2_usermode_sync(void)
             { "tmax_s0",     0x7FFFFFFF,  0 }
         };
         for (size_t i = 0; i < CNT(binit); i++) {
-            BYTE bar[64];
+            ULONG_PTR bar[8];
             memset(bar, 0, sizeof(bar));
             snprintf(k, sizeof(k), "barrier.init.%s", binit[i].name);
             if (!pISB || !pDSB) { emit(k, "SKIP", "-", "-"); continue; }
@@ -1071,7 +1082,7 @@ static void probe_sec2_usermode_sync(void)
                 { "bad_hi",    0x80000000u },
                 { "bad_all",   0xFFFFFFFFu }
             };
-            BYTE bar[64];
+            ULONG_PTR bar[8];
             memset(bar, 0, sizeof(bar));
             if (pISB(bar, 1, -1)) {
                 for (size_t i = 0; i < CNT(eflags); i++) {
@@ -1212,7 +1223,7 @@ static void probe_sec3_timers_jobs(void)
             if (_exc) emit_exc(k, _exc_code);
             else {
                 if (swt[i].apc && ok) {
-                    DWORD w = WaitForSingleObjectEx(tMan, 20, TRUE);
+                    DWORD w = WaitForSingleObjectEx(tMan, 50, TRUE);
                     SleepEx(0, TRUE);
                     snprintf(ex, sizeof(ex), "w=0x%lx,apc=%ld", (unsigned long)w, (long)g_timer_apc_hits);
                     emit_bool(k, ok, g, ex);
@@ -1997,6 +2008,7 @@ static void probe_sec5_tp_apc_keyed(void)
 
         /* Submit a work item attached to cleanup group and clean up */
         if (cg) {
+            SetLastError(GLE_SENTINEL);
             PTP_WORK wcg = CreateThreadpoolWork(tp_work_cb, (PVOID)(uintptr_t)0x101u, &cbe);
             emit_hdl("tp.cg.work_create", (HANDLE)wcg, GetLastError(), "-");
             CloseThreadpoolCleanupGroupMembers(cg, TRUE, NULL);
@@ -2016,13 +2028,13 @@ static void probe_sec5_tp_apc_keyed(void)
             {
                 HANDLE hTimer = NULL;
                 volatile BOOL ok_ncb = FALSE; volatile DWORD g_ncb = 0;
-                probe_try_begin(); SetLastError(GLE_SENTINEL); ok_ncb = CreateTimerQueueTimer(&hTimer, tq, NULL, NULL, 0, 0, WT_EXECUTEONLYONCE); g_ncb = GetLastError(); probe_try_end();
+                probe_try_begin(); SetLastError(GLE_SENTINEL); ok_ncb = CreateTimerQueueTimer(&hTimer, tq, NULL, NULL, 60000, 0, WT_EXECUTEONLYONCE); g_ncb = GetLastError(); probe_try_end();
                 if (_exc) emit_exc("tq.timer.null_cb", _exc_code);
                 else { emit_bool("tq.timer.null_cb", ok_ncb, g_ncb, "-"); if (ok_ncb && hTimer) DeleteTimerQueueTimer(tq, hTimer, INVALID_HANDLE_VALUE); }
                 probe_try_done();
 
                 volatile BOOL ok_nout = FALSE; volatile DWORD g_nout = 0;
-                probe_try_begin(); SetLastError(GLE_SENTINEL); ok_nout = CreateTimerQueueTimer(NULL, tq, tq_timer_cb, NULL, 0, 0, WT_EXECUTEONLYONCE); g_nout = GetLastError(); probe_try_end();
+                probe_try_begin(); SetLastError(GLE_SENTINEL); ok_nout = CreateTimerQueueTimer(NULL, tq, tq_timer_cb, NULL, 60000, 0, WT_EXECUTEONLYONCE); g_nout = GetLastError(); probe_try_end();
                 if (_exc) emit_exc("tq.timer.null_out", _exc_code);
                 else emit_bool("tq.timer.null_out", ok_nout, g_nout, "-");
                 probe_try_done();
