@@ -446,24 +446,25 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetCapabilities(DWORD *c) override { if (!c) return E_POINTER; *c = 0x3F; return S_OK; }
+    HRESULT WINAPI GetCapabilities(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0x3F; return S_OK; }
     HRESULT WINAPI CheckCapabilities(DWORD *c) override
     {
-        if (!c) return E_POINTER;
+        if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
         DWORD want = *c; *c &= 0x3F;
         return !*c ? E_FAIL : *c == want ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI IsFormatSupported(const GUID *f) override { if (!f) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
-    HRESULT WINAPI QueryPreferredFormat(GUID *f) override { if (!f) return E_POINTER; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI GetTimeFormat(GUID *f) override { if (!f) return E_POINTER; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI IsUsingTimeFormat(const GUID *f) override { if (!f) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
-    HRESULT WINAPI SetTimeFormat(const GUID *f) override { if (!f) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI IsFormatSupported(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI QueryPreferredFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI GetTimeFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI IsUsingTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetDuration(LONGLONG *d) override;
     HRESULT WINAPI GetStopPosition(LONGLONG *s) override;
     HRESULT WINAPI GetCurrentPosition(LONGLONG *c) override;
     HRESULT WINAPI ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG src, const GUID *sf) override
     {
-        if (!t) return E_POINTER;
+        if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+        if ((tf && !tt_mem_readable(tf, sizeof(*tf))) || (sf && !tt_mem_readable(sf, sizeof(*sf)))) return E_POINTER;
         if ((tf && !(*tf == TIME_FORMAT_MEDIA_TIME)) || (sf && !(*sf == TIME_FORMAT_MEDIA_TIME))) return E_INVALIDARG;
         *t = src;
         return S_OK;
@@ -476,10 +477,16 @@ public:
         if (stop && hr >= 0) hr = GetStopPosition(stop);
         return hr;
     }
-    HRESULT WINAPI GetAvailable(LONGLONG *e, LONGLONG *l) override { if (e) *e = 0; if (l) GetDuration(l); return S_OK; }
+    HRESULT WINAPI GetAvailable(LONGLONG *e, LONGLONG *l) override
+    {
+        if ((e && !tt_mem_writable(e, sizeof(*e))) || (l && !tt_mem_writable(l, sizeof(*l)))) return E_POINTER;
+        if (e) *e = 0;
+        if (l) GetDuration(l);
+        return S_OK;
+    }
     HRESULT WINAPI SetRate(double r) override;
     HRESULT WINAPI GetRate(double *r) override;
-    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
 };
 
 class SplitIn final : public InputPin {
@@ -1029,18 +1036,24 @@ void SplitIn::on_disconnect() { ((Splitter *)filter_)->remove_outputs(); }
 HRESULT SplitSeeking::QueryInterface(const GUID &iid, void **out) { return s_->QueryInterface(iid, out); }
 ULONG SplitSeeking::AddRef() { return s_->AddRef(); }
 ULONG SplitSeeking::Release() { return s_->Release(); }
-HRESULT SplitSeeking::GetDuration(LONGLONG *d) { if (!d) return E_POINTER; *d = s_->duration_; return S_OK; }
-HRESULT SplitSeeking::GetStopPosition(LONGLONG *st) { if (!st) return E_POINTER; tt::ScopedLock l(s_->lock_); *st = s_->stop_; return S_OK; }
+HRESULT SplitSeeking::GetDuration(LONGLONG *d) { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = s_->duration_; return S_OK; }
+HRESULT SplitSeeking::GetStopPosition(LONGLONG *st) { if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER; tt::ScopedLock l(s_->lock_); *st = s_->stop_; return S_OK; }
 HRESULT SplitSeeking::GetCurrentPosition(LONGLONG *c)
 {
-    if (!c) return E_POINTER;
+    if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
     *c = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED);
     return S_OK;
+}
+/* a guest LONGLONG SetPositions reads (positioning bits) or writes back (AM_SEEKING_ReturnTime) */
+static bool seek_ptr_bad(LONGLONG *p, DWORD f)
+{
+    return p && (((f & AM_SEEKING_ReturnTime) && !tt_mem_writable(p, sizeof(*p))) ||
+                 ((f & AM_SEEKING_PositioningBitsMask) && !tt_mem_readable(p, sizeof(*p))));
 }
 HRESULT SplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
 {
     DWORD cp = cf & AM_SEEKING_PositioningBitsMask, sp = sf & AM_SEEKING_PositioningBitsMask;
-    if ((cp && !cur) || (sp && !stop)) return E_POINTER;
+    if ((cp && !cur) || (sp && !stop) || seek_ptr_bad(cur, cf) || seek_ptr_bad(stop, sf)) return E_POINTER;
     tt::ScopedLock l(s_->lock_);
     LONGLONG nc = s_->start_, ns = s_->stop_;
     if (cp == AM_SEEKING_AbsolutePositioning) nc = *cur;
@@ -1068,7 +1081,7 @@ HRESULT SplitSeeking::SetRate(double r)
     s_->rate_ = r;
     return S_OK;
 }
-HRESULT SplitSeeking::GetRate(double *r) { if (!r) return E_POINTER; tt::ScopedLock l(s_->lock_); *r = s_->rate_; return S_OK; }
+HRESULT SplitSeeking::GetRate(double *r) { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER; tt::ScopedLock l(s_->lock_); *r = s_->rate_; return S_OK; }
 
 } // namespace
 

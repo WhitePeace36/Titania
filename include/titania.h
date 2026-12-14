@@ -1448,7 +1448,6 @@ static inline void tt_file_path_set(tt_object *o, char *p)
 void tt_obj_wake_locked(tt_object *o);
 void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
-bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/2): the state before */
 extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
 bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too; false: out of memory */
 bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
@@ -1620,6 +1619,7 @@ static inline bool tt_process_access_ok(HANDLE h, DWORD any_of) { DWORD a = tt_h
 static inline HANDLE tt_handle_untag(HANDLE h) { return (intptr_t)h < 0 ? h : (HANDLE)((uintptr_t)h & ~(uintptr_t)3); }
 void tt_dirwatch_destroy(tt_object *o);           /* dirwatch.cpp: ReadDirectoryChangesW state */
 bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
+void tt_dirwatch_event_last_close(tt_object *o);   /* sync.cpp: last handle to a change-notification event */
 void tt_named_register(tt_object *o);           /* sync.cpp: index a named object for lookups by name */
 tt_object *tt_named_lookup(const char *name);  /* sync.cpp: this process's object of that name (+ a reference) or NULL */
 /* sync.cpp: atomic create-or-open: indexes o (named) and returns NULL, or, when a live object of that name

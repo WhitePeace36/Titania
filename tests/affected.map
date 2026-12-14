@@ -2046,3 +2046,9 @@ src/controls.cpp          ^(user32ext|dialog|combobox|xwindow|wave_896|wave_974)
 tests/wave_973.c          ^wave_973\b
 src/gdiplus_metafile.cpp  ^(gdiplus|gdiplusext|wave_973)\b
 src/process.cpp           ^(process|wave_973)\b
+# Wave 972: CloseHandle frees FindFirstChangeNotification watch, rev-965 cleanup, IMediaSeeking probes
+tests/wave_972.c          ^wave_972\b
+src/sync.cpp              ^(sync|Directory change|wave_965|wave_968|wave_969|wave_972)\b
+src/iocp.cpp              ^(iocp|wave_965)\b
+src/quartz.cpp            ^(dshow|dshow_conf_600|wave_972)\b
+src/dshow_source.cpp      ^(dshow|wave_972)\b

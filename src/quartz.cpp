@@ -152,9 +152,9 @@ public:
     HRESULT WINAPI GetCapabilities(DWORD *caps) override;
     HRESULT WINAPI CheckCapabilities(DWORD *caps) override;
     HRESULT WINAPI IsFormatSupported(const GUID *fmt) override;
-    HRESULT WINAPI QueryPreferredFormat(GUID *fmt) override { if (!fmt) return E_POINTER; *fmt = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI GetTimeFormat(GUID *fmt) override { if (!fmt) return E_POINTER; *fmt = TIME_FORMAT_MEDIA_TIME; return S_OK; }
-    HRESULT WINAPI IsUsingTimeFormat(const GUID *fmt) override { if (!fmt) return E_POINTER; return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI QueryPreferredFormat(GUID *fmt) override { if (!fmt || !tt_mem_writable(fmt, sizeof(*fmt))) return E_POINTER; *fmt = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI GetTimeFormat(GUID *fmt) override { if (!fmt || !tt_mem_writable(fmt, sizeof(*fmt))) return E_POINTER; *fmt = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI IsUsingTimeFormat(const GUID *fmt) override { if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER; return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
     HRESULT WINAPI SetTimeFormat(const GUID *fmt) override;
     HRESULT WINAPI GetDuration(LONGLONG *d) override;
     HRESULT WINAPI GetStopPosition(LONGLONG *stop) override;
@@ -165,7 +165,7 @@ public:
     HRESULT WINAPI GetAvailable(LONGLONG *early, LONGLONG *late) override;
     HRESULT WINAPI SetRate(double rate) override;
     HRESULT WINAPI GetRate(double *rate) override;
-    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
 };
 class Position final : public IMediaPosition_ {
 public:
@@ -1659,7 +1659,7 @@ HRESULT MediaEvent::GetNotifyFlags(LONG *flags)
 /* ---- IMediaSeeking ---- */
 HRESULT Seeking::GetCapabilities(DWORD *caps)
 {
-    if (!caps) return E_POINTER;
+    if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
     std::vector<IMediaSeeking_ *> s;
     {
         tt::ScopedLock l(g->lock_);
@@ -1673,7 +1673,7 @@ HRESULT Seeking::GetCapabilities(DWORD *caps)
 }
 HRESULT Seeking::CheckCapabilities(DWORD *caps)
 {
-    if (!caps) return E_POINTER;
+    if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
     DWORD have;
     GetCapabilities(&have);
     DWORD want = *caps;
@@ -1687,19 +1687,19 @@ HRESULT Seeking::IsFormatSupported(const GUID *fmt)
         tt::ScopedLock l(g->lock_);
         if (g->filters_.empty()) return E_NOTIMPL;
     }
-    if (!fmt) return E_POINTER;
+    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
     return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE;
 }
 HRESULT Seeking::SetTimeFormat(const GUID *fmt)
 {
-    if (!fmt) return E_POINTER;
+    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
     tt::ScopedLock l(g->lock_);
     if (g->state_ != State_Stopped) return VFW_E_WRONG_STATE;
     return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG;
 }
 HRESULT Seeking::GetDuration(LONGLONG *d)
 {
-    if (!d) return E_POINTER;
+    if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
     std::vector<IMediaSeeking_ *> s;
     HRESULT ret = E_NOTIMPL;
     {
@@ -1714,7 +1714,7 @@ HRESULT Seeking::GetDuration(LONGLONG *d)
 }
 HRESULT Seeking::GetStopPosition(LONGLONG *stop)
 {
-    if (!stop) return E_POINTER;
+    if (!stop || !tt_mem_writable(stop, sizeof(*stop))) return E_POINTER;
     std::vector<IMediaSeeking_ *> s;
     HRESULT ret = E_NOTIMPL;
     {
@@ -1728,7 +1728,7 @@ HRESULT Seeking::GetStopPosition(LONGLONG *stop)
 }
 HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
 {
-    if (!cur) return E_POINTER;
+    if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
     std::vector<IMediaSeeking_ *> s;
     {
         tt::ScopedLock l(g->lock_);
@@ -1755,15 +1755,22 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
 }
 HRESULT Seeking::ConvertTimeFormat(LONGLONG *target, const GUID *tf, LONGLONG src, const GUID *sf)
 {
-    if (!target) return E_POINTER;
+    if (!target || !tt_mem_writable(target, sizeof(*target))) return E_POINTER;
+    if ((tf && !tt_mem_readable(tf, sizeof(*tf))) || (sf && !tt_mem_readable(sf, sizeof(*sf)))) return E_POINTER;
     bool t_media = !tf || *tf == TIME_FORMAT_MEDIA_TIME, s_media = !sf || *sf == TIME_FORMAT_MEDIA_TIME;
     if (t_media && s_media) { *target = src; return S_OK; }
     return E_INVALIDARG;
 }
+/* a guest LONGLONG SetPositions reads (positioning bits) or writes back (AM_SEEKING_ReturnTime) */
+static bool seek_ptr_bad(LONGLONG *p, DWORD f)
+{
+    return p && (((f & AM_SEEKING_ReturnTime) && !tt_mem_writable(p, sizeof(*p))) ||
+                 ((f & AM_SEEKING_PositioningBitsMask) && !tt_mem_readable(p, sizeof(*p))));
+}
 HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
 {
     DWORD cpos = cf & AM_SEEKING_PositioningBitsMask, spos = sf & AM_SEEKING_PositioningBitsMask;
-    if ((cpos && !cur) || (spos && !stop)) return E_POINTER;
+    if ((cpos && !cur) || (spos && !stop) || seek_ptr_bad(cur, cf) || seek_ptr_bad(stop, sf)) return E_POINTER;
     if (cpos == AM_SEEKING_IncrementalPositioning) return E_INVALIDARG;
     std::vector<IMediaSeeking_ *> s;
     HRESULT ret = E_FAIL;
@@ -1816,6 +1823,7 @@ HRESULT Seeking::GetPositions(LONGLONG *cur, LONGLONG *stop)
 }
 HRESULT Seeking::GetAvailable(LONGLONG *early, LONGLONG *late)
 {
+    if ((early && !tt_mem_writable(early, sizeof(*early))) || (late && !tt_mem_writable(late, sizeof(*late)))) return E_POINTER;
     if (early) *early = 0;
     if (late) { LONGLONG d = 0; GetDuration(&d); *late = d; }
     return S_OK;
@@ -1846,7 +1854,7 @@ HRESULT Seeking::SetRate(double rate)
 }
 HRESULT Seeking::GetRate(double *rate)
 {
-    if (!rate) return E_POINTER;
+    if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
     tt::ScopedLock l(g->lock_);
     *rate = g->rate_;
     return S_OK;

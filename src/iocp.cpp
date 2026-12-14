@@ -239,7 +239,7 @@ int spin_iters = -1;
 __thread unsigned spin_misses, spin_skips;
 
 enum { PR_OK, PR_TIMEOUT, PR_ABANDONED, PR_ALERTED };
-/* Slow path of port_remove (caller already checked ring & released port_lock after queuing w? No: takes lock itself on slow path). */
+/* Slow path of port_remove: entered with port_lock held and the ring empty; queues w, then drops the lock to sleep. */
 WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread *me, packet *out, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag)
 {
     waiter w = { me, {}, W_WAITING, p->waiters, cancel_flag };

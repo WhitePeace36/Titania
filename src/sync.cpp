@@ -229,6 +229,7 @@ static void handle_count_drop(tt_object *o)
     if (!handle_count_dec(o)) return;
     if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET) tt_io_last_close(o);
     else if (o->type == TT_OBJ_IOCP) tt_iocp_last_close(o);
+    else if (o->type == TT_OBJ_EVENT) tt_dirwatch_event_last_close(o);   /* FindFirstChangeNotification closed by CloseHandle */
     else if (o->type == TT_OBJ_CUSTOM && o->u.custom.last_close) o->u.custom.last_close(o->u.custom.data);
     if (o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
 }
@@ -1296,20 +1297,6 @@ static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int o
     ounlock(o);
 }
 void tt_event_set(tt_object *o) { if (o->sh) event_op_shared(o, 0); else event_set_local(o); }
-/* NtSetEvent/NtResetEvent/NtPulseEvent: op 0 set, 1 reset, 2 pulse; the state before */
-bool tt_event_op_prev(tt_object *o, int op)
-{
-    olock(o); plock(o);
-    bool prev = tt_evs(o)->signaled;
-    tt_evs(o)->signaled = op != 1;
-    if (op != 1 && o->wait_head) wake_locked(o);
-    if (op == 2) tt_evs(o)->signaled = false;
-    overlay_sync(o, tt_evs(o)->signaled);
-    punlock(o);
-    if (o->sh && op != 1) ms_page_notify(o);
-    ounlock(o);
-    return prev;
-}
 void tt_event_reset(tt_object *o)
 {
     if (o->sh) { event_op_shared(o, 1); return; }
