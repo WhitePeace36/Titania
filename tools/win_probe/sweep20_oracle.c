@@ -1557,6 +1557,7 @@ static void probe_sec3_dpapi_cert_wintrust(void)
         g = GetLastError();
         emit_bool_fn("dpapi.prot.empty_ent", ok, g, enc.cbData > 0 ? "gt0=1" : "gt0=0");
         if (ok && enc.pbData) LocalFree(enc.pbData);
+        memset(&enc, 0, sizeof(enc));
 
         SW_DATA_BLOB emp = { 0, plain };
         SetLastError(GLE_SENTINEL);
@@ -1564,6 +1565,7 @@ static void probe_sec3_dpapi_cert_wintrust(void)
         g = GetLastError();
         emit_bool_fn("dpapi.prot.empty", ok, g, "-");
         if (ok && enc.pbData) LocalFree(enc.pbData);
+        memset(&enc, 0, sizeof(enc));
 
         TRY_BOOL("dpapi.prot.null_in", pProtD(NULL, NULL, NULL, NULL, NULL, 1u, &enc));
         TRY_BOOL("dpapi.prot.null_out", pProtD(&in, NULL, NULL, NULL, NULL, 1u, NULL));
@@ -1836,7 +1838,7 @@ static void probe_sec3_dpapi_cert_wintrust(void)
         wd.dwUnionChoice = 1 /* WTD_CHOICE_FILE */;
         wd.pFile = &fi;
         wd.dwStateAction = 0 /* WTD_STATEACTION_IGNORE */;
-        wd.dwProvFlags = 0x00000004u | 0x00000010u; /* CACHE_ONLY | REVOCATION_CHECK_NONE */
+        wd.dwProvFlags = 0x00001000u | 0x00000010u; /* WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE */
 
         emit_hr("wvt.unsigned_file", (HRESULT)pWVT((HWND)(uintptr_t)-1, &act, &wd), "-");
         fi.pcwszFilePath = miss;
@@ -2407,16 +2409,31 @@ static void probe_sec5_lz32_cabinet(void)
                 BOOL ok2 = pFCIAdd(hfci, af2, "b.txt", FALSE, (void *)(uintptr_t)fci_next_cab,
                                    (void *)(uintptr_t)fci_status, (void *)(uintptr_t)fci_get_open_info, 1 /* MSZIP */);
                 emit_bool_fn("cab.fci.add_mszip", ok2, GLE_SENTINEL, "-");
-                char amiss_cab[MAX_PATH];
-                snprintf(amiss_cab, sizeof(amiss_cab), "%s\\no_such_src.txt", g_tmpdir_a);
-                BOOL ok_miss = pFCIAdd(hfci, amiss_cab, "miss.txt", FALSE, (void *)(uintptr_t)fci_next_cab,
-                                       (void *)(uintptr_t)fci_status, (void *)(uintptr_t)fci_get_open_info, 0);
-                emit_bool_fn("cab.fci.add_miss_src", ok_miss, GLE_SENTINEL, "-");
                 BOOL okf = pFCIFl(hfci, FALSE, (void *)(uintptr_t)fci_next_cab, (void *)(uintptr_t)fci_status);
                 emit_bool_fn("cab.fci.flush", okf, GLE_SENTINEL, "-");
                 emit_bool_fn("cab.fci.destroy", pFCIDel(hfci), GLE_SENTINEL, "-");
             }
-            emit_bool_fn("cab.fci.destroy_null", pFCIDel(NULL), GLE_SENTINEL, "-");
+            /* Run missing-source FCIAddFile on a separate hfci2 so it cannot poison sw20.cab */
+            {
+                SW_ERF erf2;
+                memset(&erf2, 0, sizeof(erf2));
+                SW_CCAB ccab2 = ccab;
+                snprintf(ccab2.szCab, sizeof(ccab2.szCab), "sw20_miss.cab");
+                void *hfci2 = pFCICre(&erf2, (void *)(uintptr_t)fci_file_placed, (void *)(uintptr_t)cab_alloc,
+                                      (void *)(uintptr_t)cab_free, (void *)(uintptr_t)fci_open,
+                                      (void *)(uintptr_t)fci_read, (void *)(uintptr_t)fci_write,
+                                      (void *)(uintptr_t)fci_close, (void *)(uintptr_t)fci_seek,
+                                      (void *)(uintptr_t)fci_delete, (void *)(uintptr_t)fci_get_temp, &ccab2, &ctx);
+                if (hfci2) {
+                    char amiss_cab[MAX_PATH];
+                    snprintf(amiss_cab, sizeof(amiss_cab), "%s\\no_such_src.txt", g_tmpdir_a);
+                    BOOL ok_miss = pFCIAdd(hfci2, amiss_cab, "miss.txt", FALSE, (void *)(uintptr_t)fci_next_cab,
+                                           (void *)(uintptr_t)fci_status, (void *)(uintptr_t)fci_get_open_info, 0);
+                    emit_bool_fn("cab.fci.add_miss_src", ok_miss, GLE_SENTINEL, "-");
+                    pFCIDel(hfci2);
+                }
+            }
+            TRY_BOOL("cab.fci.destroy_null", pFCIDel(NULL));
             TRY_PTR("cab.fci.create_null_ccab", pFCICre(&erf, (void *)(uintptr_t)fci_file_placed, (void *)(uintptr_t)cab_alloc,
                     (void *)(uintptr_t)cab_free, (void *)(uintptr_t)fci_open, (void *)(uintptr_t)fci_read,
                     (void *)(uintptr_t)fci_write, (void *)(uintptr_t)fci_close, (void *)(uintptr_t)fci_seek,
@@ -2466,13 +2483,13 @@ static void probe_sec5_lz32_cabinet(void)
                 SW_FDICABINETINFO ci_bad;
                 memset(&ci_bad, 0, sizeof(ci_bad));
                 emit_bool_fn("cab.fdi.iscab.badh", pFDIIs(hfdi, -1, &ci_bad), GLE_SENTINEL, "-");
-                emit_bool_fn("cab.fdi.iscab.null_hfdi", pFDIIs(NULL, -1, &ci_bad), GLE_SENTINEL, "-");
-                emit_bool_fn("cab.fdi.copy.null_hfdi", pFDICp(NULL, "sw20.cab", cab_dir, 0, (void *)(uintptr_t)fdi_notify, NULL, &ctx), GLE_SENTINEL, "-");
+                TRY_BOOL("cab.fdi.iscab.null_hfdi", pFDIIs(NULL, -1, &ci_bad));
+                TRY_BOOL("cab.fdi.copy.null_hfdi", pFDICp(NULL, "sw20.cab", cab_dir, 0, (void *)(uintptr_t)fdi_notify, NULL, &ctx));
 
                 emit_bool_fn("cab.fdi.destroy", pFDIDel(hfdi), GLE_SENTINEL, "-");
             }
             g_fdi_ctx = NULL;
-            emit_bool_fn("cab.fdi.destroy_null", pFDIDel(NULL), GLE_SENTINEL, "-");
+            TRY_BOOL("cab.fdi.destroy_null", pFDIDel(NULL));
             TRY_PTR("cab.fdi.create_null_alloc", pFDICre(NULL, (void *)(uintptr_t)cab_free,
                     (void *)(uintptr_t)fdi_open, (void *)(uintptr_t)fdi_read,
                     (void *)(uintptr_t)fdi_write_cap, (void *)(uintptr_t)fdi_close,

@@ -2184,7 +2184,7 @@ static void probe_sec3_usp10(void)
         int ni = 0;
         memset(it, 0, sizeof(it));
         memset(sla, 0, sizeof(sla));
-        pItemize(L"Hi there!", 9, 8, NULL, NULL, it, &ni);
+        pItemize(L"Hi there!", 9, 7, NULL, NULL, it, &ni);
         hr = pBreak(L"Hi there!", 9, &it[0].a, sla);
         snprintf(ex, sizeof(ex), "b0=0x%02x,b2=0x%02x,b3=0x%02x", sla[0].bits, sla[2].bits, sla[3].bits);
         emit_hr("usp.break.ok", hr, ex);
@@ -2243,8 +2243,8 @@ static void probe_sec3_usp10(void)
         if (ssa) { pStrFree(&ssa); ssa = NULL; }
         TRY_HR("usp.str.analyse.null_str", pStrAn(hdc, NULL, 2, 0, -1, 1, 0, NULL, NULL, NULL, NULL, NULL, &ssa));
         TRY_HR("usp.str.analyse.null_out", pStrAn(hdc, L"Hi", 2, 0, -1, 1, 0, NULL, NULL, NULL, NULL, NULL, NULL));
-        emit_hr("usp.str.out.null_ssa", pStrOut(NULL, 0, 0, 0, NULL, 0, 0, FALSE), "-");
-        emit_hr("usp.str.free.null_ptr", pStrFree(NULL), "-");
+        TRY_HR("usp.str.out.null_ssa", pStrOut(NULL, 0, 0, 0, NULL, 0, 0, FALSE));
+        TRY_HR("usp.str.free.null_ptr", pStrFree(NULL));
         void *null_ssa = NULL;
         emit_hr("usp.str.free.null_val", pStrFree(&null_ssa), "-");
     }
