@@ -689,7 +689,16 @@ static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf)
 {
     char p[PATH_MAX * 2]; u8_GetTempPath(sizeof p, p);
     DWORD r = copy_out_w(p, buf, n), cap = n < 32767 ? n : 32767;
-    if (buf && n) { DWORD from = r < n ? r : 0; if (from < cap) memset(buf + from, 0, (size_t)(cap - from) * 2); }
+    if (buf && n) {
+        if (r == n + 1) {
+            /* Win11: when cap == L (1 WCHAR short of trailing '\' + NUL), writes L-1 chars + NUL */
+            WCHAR *w = tt_u2w(p, -1);
+            if (w) { memcpy(buf, w, (size_t)(n - 1) * sizeof(WCHAR)); buf[n - 1] = 0; free(w); }
+        } else {
+            DWORD from = r < n ? r : 0;
+            if (from < cap) memset(buf + from, 0, (size_t)(cap - from) * 2);
+        }
+    }
     return r;
 }
 static WINAPI DWORD tt_GetTempPath2W(DWORD n, LPWSTR buf) { return tt_GetTempPathW(n, buf); }

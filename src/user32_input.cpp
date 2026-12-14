@@ -320,11 +320,12 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
         }
     }
     if (len < 0) len = 0;
-    if (len > n - 1) len = n - 1;
-    if (!tt_probe_write_range(buf, (size_t)(len + 1) * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    memcpy(buf, out, (size_t)len * sizeof(WCHAR));
-    buf[len] = 0;
-    return len;
+    int copy = (!name && len == 1 && n == 1) ? 1 : (len > n - 1 ? n - 1 : len);
+    size_t write_n = (size_t)(copy < n ? copy + 1 : copy);
+    if (!tt_probe_write_range(buf, write_n * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    memcpy(buf, out, (size_t)copy * sizeof(WCHAR));
+    if (copy < n) buf[copy] = 0;
+    return copy;
 }
 static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
 static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(tt_user_thread_hkl(), c); }

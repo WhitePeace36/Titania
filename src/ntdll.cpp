@@ -2125,7 +2125,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         /* 144 */  5,  1,  0,  3,  3,  1, 31,  8,  0,  6,  6,  0,  3,  6,  8,  1,
         /* 160 */ 14,  0, 15,  1,  3, 28,  6, 15,  0, 31,  0, 23,  3, 30, 31, 14,
         /* 176 */  0,  0, 14, 31,  2, 14,  3, 21,  3, 29, 31,  0, 21,  3, 31,  0,
-        /* 192 */  6, 10, 19,  6, 27,  6, 16, 31, 10,  8,  3,  0,  0,  0,  3,  9,
+        /* 192 */  6, 10, 21,  6, 27,  6, 16, 31, 10,  8,  3,  0,  0,  0,  3,  9,
         /* 208 */ 31, 15,  2,  2,  0,  8, 18, 19,  3,  0,  0,  0,  0,  9,  2,  0,
         /* 224 */  0,  0,  0,  3, 22, 22, 14,  2, 17,  0,  3, 15, 17, 17,  2,  2,
         /* 240 */  2,  3,  0,  6, 20,  0,  0, 19,  0,  0,  6,  0,  5,  6,  2,  0,
@@ -2271,7 +2271,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         case 31:
             switch (cls) {
             case 17: if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } set_rl(0u); return ST_UNSUCCESSFUL;
-            case 31: set_rl(0u); return len ? ST_NOT_IMPLEMENTED : ST_INVALID_PARAMETER;
+            case 31: if (!len) { set_rl(0u); return ST_INVALID_PARAMETER; } set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
             case 45: if (len >= 16u && buf) { memset(buf, 0, 16); set_rl(16u); } else set_rl(0u); return ST_SUCCESS;
             case 53:
                 if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
@@ -2291,7 +2291,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             case 113: set_rl(0u); return (NTSTATUS_)0xC00001A9;
             case 124: set_rl(16u); return !len ? ST_INFO_LENGTH_MISMATCH : ST_NOT_SUPPORTED;
             case 134: if (len) set_rl(16u); return ST_ACCESS_VIOLATION;
-            case 139: set_rl(0u); return !len ? (NTSTATUS_)0xC0000206 : (NTSTATUS_)0xC00000EF;
+            case 139: if (!len) { set_rl(0u); return (NTSTATUS_)0xC0000206; } if (len < 16u || !buf) { set_rl(16u); return ST_BUFFER_TOO_SMALL; } memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;
             case 150: if (!len) { set_rl(0u); return ST_SUCCESS; } return (NTSTATUS_)0xC0000061;
             case 169: if (!len) { set_rl(0u); return (NTSTATUS_)0xC00000F0; } if (len < 4u || !buf) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
             case 174: if (len < 16u) { set_rl(0u); return ST_BUFFER_TOO_SMALL; } memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;

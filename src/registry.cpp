@@ -3446,7 +3446,13 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
     if (ft && !copy_user(ft, &(*c)->write_time, sizeof *ft)) return ERROR_NOACCESS;
     std::string s = ansi ? ansi_of(n) : std::string(), cs = ansi ? ansi_of(cls) : std::string();
     size_t size = ansi ? s.size() : n.size(), csize = ansi ? cs.size() : cls.size(), unit = ansi ? 1 : 2;
-    if (room <= size || (cls_buf && cls_len && croom <= csize)) return ERROR_MORE_DATA;
+    if (room <= size || (cls_buf && cls_len && croom <= csize)) {
+        if (ansi && aname && room > 0 && room == size) {
+            std::string trunc(s.data(), room - 1);
+            if (!copy_user(aname, trunc.c_str(), room)) return ERROR_NOACCESS;
+        }
+        return ERROR_MORE_DATA;
+    }
     if (!copy_user(ansi ? (void *)aname : name, ansi ? (const void *)s.c_str() : n.c_str(), (size + 1) * unit) || !put_u32(nlen, (uint32_t)size)) return ERROR_NOACCESS;
     if (cls_len && ((cls_buf && !copy_user(cls_buf, ansi ? (const void *)cs.c_str() : cls.c_str(), (csize + 1) * unit)) || !put_u32(cls_len, (uint32_t)csize))) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
@@ -3479,6 +3485,10 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     if (!tt_peek_u32(nlen, &nroom) || (dlen && !tt_peek_u32(dlen, &droom))) return ERROR_NOACCESS;
     bool name_fits = nroom > nsz, data_fits = !data || droom >= d.size();
     if (!name_fits || !data_fits) {
+        if (ansi && !name_fits && aname && nroom > 0 && nroom == nsz) {
+            std::string trunc(s.data(), nroom - 1);
+            if (!copy_user(aname, trunc.c_str(), nroom)) return ERROR_NOACCESS;
+        }
         if (ansi && data && data_fits) return copy_out(d, v.type, type, data, dlen, ansi) ?: ERROR_MORE_DATA;
         if (!put_u32(type, v.type) || !put_u32(dlen, (uint32_t)d.size())) return ERROR_NOACCESS;
         if (ansi || !name_fits) return ERROR_MORE_DATA;
