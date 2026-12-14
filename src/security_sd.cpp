@@ -676,7 +676,6 @@ std::vector<BYTE> tt_key_security(DWORD what, bool user)
  * ACE. The inheritance and copy code (ace_put, mapped_acl, inherit_aces) reads exactly that. Bug:
  * only types 0-3, 5-8 and 0x11 were looked into, so a callback ACE with a bad SID or a 4-byte ACE
  * of another type corrupted the heap there (from a program's descriptor or a stored xattr). */
-static size_t ace_sid_at(const BYTE *ace);
 bool tt_sec::acl_ok(const ACL_ *acl)
 {
     if (acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_)) return false;
@@ -843,7 +842,7 @@ const GENERIC_MAPPING_ *tt_sec::object_mapping(const tt_object *o)
     }
 }
 /* where an ACE keeps its SID (0: a type without one) */
-static size_t ace_sid_at(const BYTE *ace)
+size_t tt_sec::ace_sid_at(const BYTE *ace)
 {
     BYTE t = ace[0];
     if (t <= 3 || t == 9 || t == 0xA || t == 0xD || t == 0xE || (t >= 0x11 && t <= 0x14)) return 8;

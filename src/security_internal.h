@@ -207,6 +207,7 @@ std::vector<BYTE> tt_key_security(DWORD what, bool user = false);   /* (global n
 /* defined in one security*.cpp file and used by the others */
 namespace tt_sec {
 sid_buf account_domain_sid(void);
+size_t ace_sid_at(const BYTE *ace);
 void ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flags, DWORD mask, const BYTE *sid);
 BYTE *acl_end(ACL_ *acl);
 bool acl_ok(const ACL_ *acl);

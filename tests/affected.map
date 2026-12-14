@@ -2158,3 +2158,9 @@ src/loader.cpp            ^(unload|loader_reentrant|dllpath|exelib|wave_989)\b
 src/loader_image.cpp      ^(unload|loader_reentrant|dllpath|exelib|wave_989)\b
 src/loader_api.cpp        ^(unload|loader_reentrant|dllpath|exelib|wave_989)\b
 src/mfbuffer.cpp          ^(mfplat|wave_989)\b
+tests/wave_990.c          ^wave_990\b
+src/security.cpp          ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b
+src/security_access.cpp   ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b
+src/security_aclapi.cpp   ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b
+src/security_sd.cpp       ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b
+src/security_internal.h   ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b

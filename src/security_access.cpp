@@ -1479,15 +1479,21 @@ static WINAPI NTSTATUS_S tt_NtAdjustPrivilegesToken(HANDLE t, BOOLEAN disable_al
 /* RtlAdjustPrivilege: one privilege of the process token, or of the thread's (STATUS_NO_TOKEN without one) */
 static WINAPI NTSTATUS_S tt_RtlAdjustPrivilege(ULONG luid, BOOLEAN enable, BOOLEAN thread, BOOLEAN *was)
 {
+    NTSTATUS pst = 0;
+    if (was && !tt_probe_write_range(was, sizeof(*was), &pst)) return (NTSTATUS_S)pst;
     TokRef k(thread ? (HANDLE)(LONG_PTR)-5 : (HANDLE)(LONG_PTR)-4);
     if (!k) return (NTSTATUS_S)0xC000007C;   /* STATUS_NO_TOKEN */
-    tt::ScopedLock l(k->lock);
-    int i = priv_index(k.t, luid);
-    if (i < 0) return (NTSTATUS_S)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
-    if (was) *was = (k->p[i].attrs & 2) != 0;
-    DWORD na = enable ? k->p[i].attrs | 2u : k->p[i].attrs & ~2u;
-    if (na != k->p[i].attrs) k->modified = { next_luid(), 0 };
-    k->p[i].attrs = na;
+    BOOLEAN prev = 0;
+    {
+        tt::ScopedLock l(k->lock);
+        int i = priv_index(k.t, luid);
+        if (i < 0) return (NTSTATUS_S)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
+        prev = (k->p[i].attrs & 2) != 0;
+        DWORD na = enable ? k->p[i].attrs | 2u : k->p[i].attrs & ~2u;
+        if (na != k->p[i].attrs) k->modified = { next_luid(), 0 };
+        k->p[i].attrs = na;
+    }
+    if (was) *was = prev;
     return 0;
 }
 /* RtlAcquirePrivilege / RtlReleasePrivilege: enable privileges for a stretch of code and put everything
@@ -1510,8 +1516,11 @@ static void acquire_state_free(acquire_state *a)
 static WINAPI NTSTATUS_S tt_RtlAcquirePrivilege(const ULONG *privs, ULONG count, ULONG flags, void **out)
 {
     if (flags & ~3u) return (NTSTATUS_S)0xC000000D;              /* STATUS_INVALID_PARAMETER */
-    if (!out || (count && !privs)) return (NTSTATUS_S)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    NTSTATUS pst = 0;
+    if (!out || !tt_probe_write_range(out, sizeof(*out), &pst)) return (NTSTATUS_S)(out ? pst : (NTSTATUS)0xC0000005);
+    if (count && !privs) return (NTSTATUS_S)0xC0000005;           /* STATUS_ACCESS_VIOLATION */
     if (count > MAX_PRIVS) return (NTSTATUS_S)0xC0000061;          /* more than any token holds */
+    if (count && !tt_probe_read_range(privs, (size_t)count * sizeof(ULONG), &pst)) return (NTSTATUS_S)pst;
     acquire_state *a = (acquire_state *)calloc(1, sizeof *a);
     if (!a) return (NTSTATUS_S)0xC000009A;                         /* STATUS_NO_MEMORY */
     tt_thread *self = tt_current();
