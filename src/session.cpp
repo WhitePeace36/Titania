@@ -2255,7 +2255,11 @@ static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, D
 static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_session0) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
+    if (!tt_session0) {
+        if (tt_mem_writable(out, sizeof *out)) *out = nullptr;
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return FALSE;
+    }
     if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = nullptr;
     if (session == 0) { tt_set_last_error(1008 /* ERROR_NO_TOKEN */); return FALSE; }
