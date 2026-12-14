@@ -931,27 +931,42 @@ HRESULT WINAPI Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
 HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
 {
     (void)r1;
-    tt::ScopedLock fl(fx_lock);
-    bool started = false;
+    std::vector<tt::IUnknown *> dmos;
+    size_t slot = fx_inflight_slot(this);
+    __atomic_add_fetch(&g_fx_getobj_inflight[slot], 1, __ATOMIC_ACQ_REL);
+    HRESULT hr = DS_OK_;
     {
-        tt::ScopedLock l(dev->lock);
-        if (primary) {
-            if (!(pflags & DSBPLAY_LOOPING)) return DSERR_INVALIDPARAM;
-            playing = looping = true;
-            return DS_OK_;
+        tt::ScopedLock fl(fx_lock);
+        bool started = false;
+        {
+            tt::ScopedLock l(dev->lock);
+            if (primary) {
+                if (!(pflags & DSBPLAY_LOOPING)) hr = DSERR_INVALIDPARAM;
+                else playing = looping = true;
+            } else if (prio && !(flags & DSBCAPS_LOCDEFER)) hr = DSERR_INVALIDPARAM;
+            else if (lost || dev->dead) hr = DSERR_BUFFERLOST;
+            else {
+                looping = pflags & DSBPLAY_LOOPING;
+                if (!playing) {
+                    playing = true; dev_mixed = 0; fx_count = 0; fx_gen++;
+                    started = true;
+                }
+                acquired = true;
+            }
         }
-        if (prio && !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDPARAM;
-        if (lost || dev->dead) return DSERR_BUFFERLOST;
-        looping = pflags & DSBPLAY_LOOPING;
-        if (!playing) {
-            playing = true; dev_mixed = 0; fx_count = 0; fx_gen++;
-            started = true;
+        if (hr == DS_OK_ && started) {
+            for (FxSlot &s : fx)
+                if (s.inplace && s.obj) dmos.push_back(s.obj);
         }
-        acquired = true;
     }
-    /* application effects: a new Play is a discontinuity; their code runs outside the device lock */
-    if (started) for (FxSlot &s : fx) if (s.inplace) app_dmo_discontinuity(s.obj);
-    return DS_OK_;
+    for (tt::IUnknown *u : dmos) u->AddRef();
+    __atomic_sub_fetch(&g_fx_getobj_inflight[slot], 1, __ATOMIC_ACQ_REL);
+    /* application effects: a new Play is a discontinuity; their code runs outside the buffer and device locks */
+    for (tt::IUnknown *u : dmos) {
+        app_dmo_discontinuity(u);
+        u->Release();
+    }
+    return hr;
 }
 
 HRESULT WINAPI Buffer::Stop()
@@ -1111,12 +1126,12 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         if (dev->fx_jobs.capacity() < k) dev->fx_jobs.reserve(k);
         pthread_mutex_unlock(&dev->lock);
     }
+    pthread_mutex_unlock(&fx_lock);
     if (!old.empty()) {
         size_t slot = fx_inflight_slot(this);
         while (__atomic_load_n(&g_fx_getobj_inflight[slot], __ATOMIC_ACQUIRE) != 0) sched_yield();
     }
     for (FxSlot &s : old) s.release();
-    pthread_mutex_unlock(&fx_lock);
     return hr;
 }
 

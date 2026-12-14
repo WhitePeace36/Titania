@@ -639,7 +639,9 @@ static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT s
     if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
     if (!(hdr->dwFlags & WHDR_PREPARED)) return MMSYSERR_NOERROR;
     WaveOutUse u(h);
-    if (MMRESULT r = check_hdr(u.get(), hdr, size)) return r;
+    wave_out *w = u.get();
+    if (MMRESULT r = check_hdr(w, hdr, size)) return r;
+    tt::ScopedLock l(w->lock);
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     hdr->dwFlags &= ~WHDR_PREPARED;
     return MMSYSERR_NOERROR;
@@ -651,9 +653,9 @@ static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
-    if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     {
         tt::ScopedLock l(w->lock);
+        if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
         hdr->dwFlags = (hdr->dwFlags & ~WHDR_DONE) | WHDR_INQUEUE;
         hdr->lpNext = nullptr;
         w->queue.push_back(hdr);
@@ -1125,7 +1127,9 @@ static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT si
     if (!hdr || size < sizeof(WAVEHDR_) || !tt_mem_writable(hdr, sizeof(WAVEHDR_))) return MMSYSERR_INVALPARAM;
     if (!(hdr->dwFlags & WHDR_PREPARED)) return MMSYSERR_NOERROR;
     WaveInUse u(h);
-    if (MMRESULT r = in_check_hdr(u.get(), hdr, size)) return r;
+    wave_in *w = u.get();
+    if (MMRESULT r = in_check_hdr(w, hdr, size)) return r;
+    tt::ScopedLock l(w->lock);
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     hdr->dwFlags &= ~WHDR_PREPARED;
     return MMSYSERR_NOERROR;
@@ -1137,8 +1141,8 @@ static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
     WaveInUse u(h);
     wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     tt::ScopedLock l(w->lock);
+    if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     hdr->dwFlags = (hdr->dwFlags & ~WHDR_DONE) | WHDR_INQUEUE;
     hdr->dwBytesRecorded = 0;
     hdr->lpNext = nullptr;

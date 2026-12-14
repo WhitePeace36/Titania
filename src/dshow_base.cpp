@@ -405,11 +405,16 @@ public:
         tt::ScopedLock l(lock_);
         if (committed_) return VFW_E_ALREADY_COMMITTED;
         if (all_.size() != free_.size()) return VFW_E_BUFFERS_OUTSTANDING;
-        if (req->cbAlign == 0 || (req->cbAlign & (req->cbAlign - 1))) return VFW_E_BADALIGN;
+        if (req->cbAlign <= 0 || (req->cbAlign & (req->cbAlign - 1))) return VFW_E_BADALIGN;
         if (req->cBuffers < 0 || req->cbBuffer < 0 || req->cbPrefix < 0) return E_INVALIDARG;
+        uint64_t a = (uint64_t)req->cbAlign;
+        uint64_t total = (uint64_t)req->cbBuffer + (uint64_t)req->cbPrefix;
+        uint64_t aligned = ((total + a - 1) / a) * a;
+        if (aligned < total || aligned - (uint64_t)req->cbPrefix > (uint64_t)INT32_MAX) return E_INVALIDARG;
+        uint64_t alloc_sz = aligned + a + GUARD;
+        if (alloc_sz < aligned || alloc_sz > SIZE_MAX) return E_INVALIDARG;
         props_ = *req;
-        LONG a = req->cbAlign;
-        props_.cbBuffer = (req->cbBuffer + req->cbPrefix + a - 1) / a * a - req->cbPrefix;   /* the prefix + buffer is aligned */
+        props_.cbBuffer = (LONG)(aligned - (uint64_t)req->cbPrefix);   /* the prefix + buffer is aligned */
         *actual = props_;
         return S_OK;
     }
@@ -428,11 +433,13 @@ public:
         if (decommit_pending_ && all_.size() != free_.size()) { committed_ = true; decommit_pending_ = false; return S_OK; }
         free_buffers();
         for (LONG i = 0; i < props_.cBuffers; i++) {
-            size_t n = (size_t)props_.cbBuffer + props_.cbPrefix + props_.cbAlign + GUARD;
+            uint64_t n64 = (uint64_t)props_.cbBuffer + (uint64_t)props_.cbPrefix + (uint64_t)props_.cbAlign + GUARD;
+            if (props_.cbAlign <= 0 || props_.cbPrefix < 0 || n64 > SIZE_MAX) { free_buffers(); return E_OUTOFMEMORY; }
+            size_t n = (size_t)n64;
             BYTE *m = (BYTE *)calloc(1, n);
             if (!m) { free_buffers(); return E_OUTOFMEMORY; }
             mem_.push_back(m);
-            uintptr_t p = ((uintptr_t)m + props_.cbPrefix + props_.cbAlign - 1) & ~(uintptr_t)(props_.cbAlign - 1);
+            uintptr_t p = ((uintptr_t)m + (size_t)props_.cbPrefix + (size_t)props_.cbAlign - 1) & ~(uintptr_t)((size_t)props_.cbAlign - 1);
             memset((BYTE *)p + props_.cbBuffer, GUARD_BYTE, GUARD);
             Sample *s = new (std::nothrow) Sample(this, (BYTE *)p, props_.cbBuffer);
             if (!s) { free_buffers(); return E_OUTOFMEMORY; }

@@ -999,6 +999,7 @@ public:
         }
         if (session_) set_session_running(false, true);
         delete stream_;
+        free(ring_);
         if (event_) tt_object_release(event_);
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
@@ -1216,7 +1217,7 @@ public:
         if (!period) return E_INVALIDARG;
         if (HRESULT hr = validate_format(wf)) return hr;
         REFERENCE_TIME p = (REFERENCE_TIME)((UINT64)period * 10000000 / wf->nSamplesPerSec);
-        if (p < MIN_PERIOD) return AUDCLNT_E_INVALID_DEVICE_PERIOD;
+        if (p < MIN_PERIOD || p > 5000000) return AUDCLNT_E_INVALID_DEVICE_PERIOD;
         return init(AUDCLNT_SHAREMODE_SHARED, flags, 0, p, wf, session, true);
     }
 
@@ -1230,7 +1231,7 @@ public:
         if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;
         if (n > bufsize_ - held_) return AUDCLNT_E_BUFFER_TOO_LARGE;
         if (!n) return S_OK;
-        if (wpos_ + n <= bufsize_) getbuf_ptr_ = ring_.data() + (size_t)wpos_ * fmt_.block;
+        if (wpos_ + n <= bufsize_) getbuf_ptr_ = ring_ + (size_t)wpos_ * fmt_.block;
         else { staging_.resize((size_t)n * fmt_.block); getbuf_ptr_ = staging_.data(); }   /* wraps: hand out a contiguous copy */
         getbuf_pending_ = true; getbuf_frames_ = n;
         *data = getbuf_ptr_;
@@ -1247,8 +1248,8 @@ public:
         if (flags & AUDCLNT_BUFFERFLAGS_SILENT) memset(getbuf_ptr_, silence(), (size_t)n * fmt_.block);
         if (getbuf_ptr_ == staging_.data()) {
             UINT32 first = bufsize_ - wpos_ < n ? bufsize_ - wpos_ : n;
-            memcpy(ring_.data() + (size_t)wpos_ * fmt_.block, staging_.data(), (size_t)first * fmt_.block);
-            if (n > first) memcpy(ring_.data(), staging_.data() + (size_t)first * fmt_.block, (size_t)(n - first) * fmt_.block);
+            memcpy(ring_ + (size_t)wpos_ * fmt_.block, staging_.data(), (size_t)first * fmt_.block);
+            if (n > first) memcpy(ring_, staging_.data() + (size_t)first * fmt_.block, (size_t)(n - first) * fmt_.block);
         }
         wpos_ = (wpos_ + n) % bufsize_;
         held_ += n;
@@ -1267,12 +1268,12 @@ public:
         *frames = 0;
         if (held_ < period_frames_) return AUDCLNT_S_BUFFER_EMPTY;
         UINT32 n = period_frames_, rpos = (wpos_ + bufsize_ - held_) % bufsize_;
-        if (rpos + n <= bufsize_) getbuf_ptr_ = ring_.data() + (size_t)rpos * fmt_.block;
+        if (rpos + n <= bufsize_) getbuf_ptr_ = ring_ + (size_t)rpos * fmt_.block;
         else {
             staging_.resize((size_t)n * fmt_.block);
             UINT32 first = bufsize_ - rpos;
-            memcpy(staging_.data(), ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
-            memcpy(staging_.data() + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
+            memcpy(staging_.data(), ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
+            memcpy(staging_.data() + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
             getbuf_ptr_ = staging_.data();
         }
         if (!pkt_valid_) {   /* a packet released with 0 frames comes back with the same flags and positions */
@@ -1393,19 +1394,29 @@ private:
         if (amb_) for (unsigned i = 0; i < 16; i++) amb_map_[i] = i;
         if (shared_) {
             if (!explicit_period) period = DEF_PERIOD;
+            if (period < MIN_PERIOD || period > 5000000) return fail(AUDCLNT_E_INVALID_DEVICE_PERIOD, "period range");
+            if (dur < 0 || dur > 200000000LL) return fail(AUDCLNT_E_BUFFER_SIZE_ERROR, "dur range");
             if (dur < 3 * period) dur = 3 * period;
         } else {   /* exclusive mode is emulated on top of a shared server stream */
             if (!period) period = DEF_PERIOD;
             if (period < MIN_PERIOD || period > 5000000) return fail(AUDCLNT_E_INVALID_DEVICE_PERIOD, "period range");
-            if (dur > 20000000) return fail(AUDCLNT_E_BUFFER_SIZE_ERROR, "dur range");
+            if (dur < 0 || dur > 20000000) return fail(AUDCLNT_E_BUFFER_SIZE_ERROR, "dur range");
             if (event_mode_ || dur < period) dur = period;
         }
         UINT64 rate = fmt_.rate;
+        UINT64 pf64 = ((UINT64)period * rate + 9999999) / 10000000;
+        UINT64 bf64 = ((UINT64)dur * rate + 9999999) / 10000000;
+        if (bf64 < pf64) bf64 = pf64;
+        UINT64 ring_bytes = bf64 * fmt_.block;
+        if (!bf64 || bf64 > UINT32_MAX || (fmt_.block && ring_bytes / fmt_.block != bf64) || ring_bytes > (64ull << 20))
+            return fail(AUDCLNT_E_BUFFER_SIZE_ERROR, "buffer size");
+        BYTE *new_ring = (BYTE *)calloc(1, (size_t)ring_bytes);
+        if (!new_ring) return fail(E_OUTOFMEMORY, "ring alloc");
+        free(ring_);
+        ring_ = new_ring;
         period_ = period;
-        period_frames_ = (UINT32)((period * rate + 9999999) / 10000000);
-        bufsize_ = (UINT32)((dur * rate + 9999999) / 10000000);
-        if (bufsize_ < period_frames_) bufsize_ = period_frames_;
-        ring_.assign((size_t)bufsize_ * fmt_.block, 0);
+        period_frames_ = (UINT32)pf64;
+        bufsize_ = (UINT32)bf64;
         if (be.impl && !dev_->name.empty()) {
             uint32_t gen = be.impl->generation();
             open_stream();
@@ -1552,7 +1563,7 @@ private:
         }
         while (n) {
             UINT32 k = bufsize_ - wpos_ < n ? bufsize_ - wpos_ : n;
-            BYTE *dst = ring_.data() + (size_t)wpos_ * fmt_.block;
+            BYTE *dst = ring_ + (size_t)wpos_ * fmt_.block;
             if (src) { memcpy(dst, src, (size_t)k * fmt_.block); src += (size_t)k * fmt_.block; }
             else memset(dst, silence(), (size_t)k * fmt_.block);
             wpos_ = (wpos_ + k) % bufsize_;
@@ -1599,8 +1610,8 @@ private:
                 BYTE *dst = staging2_.data();
                 UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
                 UINT32 first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
-                memcpy(dst, ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
-                if (n > first) memcpy(dst + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
+                memcpy(dst, ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
+                if (n > first) memcpy(dst + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
                 apply_volume(dst, n);
                 out_write(dst, n);
                 written_ += n;
@@ -1617,8 +1628,8 @@ private:
                 if (n) {
                     staging2_.resize((size_t)n * fmt_.block);
                     UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_, first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
-                    memcpy(staging2_.data(), ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
-                    if (n > first) memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
+                    memcpy(staging2_.data(), ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
+                    if (n > first) memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
                     apply_volume(staging2_.data(), n);
                     measure_peaks(staging2_.data(), n, pk);
                 }
@@ -1672,7 +1683,7 @@ private:
             staging2_.resize((size_t)n * fmt_.block);
             UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
             if (fmt_.fmt == tt_audio_be::FMT_F32) {
-                const float *ring = (const float *)ring_.data();
+                const float *ring = (const float *)ring_;
                 float *out = (float *)staging2_.data();
                 unsigned ch = fmt_.channels;
                 for (UINT32 i = 0; i < n; i++) {
@@ -1702,8 +1713,8 @@ private:
                     double x = phase_ + i * ratio_;
                     UINT32 k = (UINT32)x;
                     float fr = (float)(x - k);
-                    const BYTE *a = ring_.data() + (size_t)((rpos + k) % bufsize_) * fmt_.block;
-                    const BYTE *b = ring_.data() + (size_t)((rpos + k + 1) % bufsize_) * fmt_.block;
+                    const BYTE *a = ring_ + (size_t)((rpos + k) % bufsize_) * fmt_.block;
+                    const BYTE *b = ring_ + (size_t)((rpos + k + 1) % bufsize_) * fmt_.block;
                     BYTE *o = staging2_.data() + (size_t)i * fmt_.block;
                     for (unsigned c = 0; c < fmt_.channels; c++) { float va = sample_get(a, c); sample_put(o, c, va + (sample_get(b, c) - va) * fr); }
                 }
@@ -2021,7 +2032,8 @@ private:
     Format fmt_ = {};
     REFERENCE_TIME period_ = DEF_PERIOD;
     UINT32 period_frames_ = 0, bufsize_ = 0, wpos_ = 0, held_ = 0, getbuf_frames_ = 0, carry_n_ = 0;
-    std::vector<BYTE> ring_, staging_;
+    BYTE *ring_ = nullptr;
+    std::vector<BYTE> staging_;
     BYTE *getbuf_ptr_ = nullptr;
     BYTE carry_[18 * 4];
     bool getbuf_pending_ = false;

@@ -1021,9 +1021,14 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     }
     case 0x0538: {
         int npoly = P(0); if (npoly <= 0 || (size_t)npoly + 1 > np) return FALSE;
+        size_t avail_pts = (np - 1 - (size_t)npoly) / 2;
         std::vector<int> counts((size_t)npoly); size_t total = 0;
-        for (int i = 0; i < npoly; i++) { counts[(size_t)i] = P(1 + (size_t)i); total += (size_t)counts[(size_t)i]; }
-        if (1 + (size_t)npoly + total * 2 > np) return FALSE;
+        for (int i = 0; i < npoly; i++) {
+            int c = P(1 + (size_t)i);
+            if (c < 0 || (size_t)c > avail_pts - total) return FALSE;
+            counts[(size_t)i] = c;
+            total += (size_t)c;
+        }
         std::vector<POINT> pts(total);
         for (size_t i = 0; i < total; i++) pts[i] = { P(1 + (size_t)npoly + i * 2), P(2 + (size_t)npoly + i * 2) };
         g.PolyPolygon(h, pts.data(), counts.data(), npoly);
@@ -1036,7 +1041,7 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         lf.lfHeight = P(0); lf.lfWidth = P(1); lf.lfEscapement = P(2); lf.lfOrientation = P(3); lf.lfWeight = P(4);
         const uint8_t *b = p + 10;
         if (np >= 9) { lf.lfItalic = b[0]; lf.lfUnderline = b[1]; lf.lfStrikeOut = b[2]; lf.lfCharSet = b[3]; lf.lfOutPrecision = b[4]; lf.lfClipPrecision = b[5]; lf.lfQuality = b[6]; lf.lfPitchAndFamily = b[7]; }
-        char face[33] = {}; size_t fl = np * 2 > 18 ? np * 2 - 18 : 0; memcpy(face, b + 8, fl < 32 ? fl : 32);
+        char face[33] = {}; uint64_t nbytes = (uint64_t)np * 2; size_t fl = nbytes > 18 ? (size_t)(nbytes - 18) : 0; if (fl) memcpy(face, b + 8, fl < 32 ? fl : 32);
         tt_utf8_to_utf16(face, -1, lf.lfFaceName, 32);
         store(table, nobjs, g.CreateFontIndirectW(&lf));
         break;
@@ -1057,7 +1062,8 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         /* the offset in 64 bits, checked before it makes a pointer (bug: a huge biClrUsed overflowed int) */
         uint64_t colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? bi->biClrUsed : 1u << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
         uint64_t boff = 22 + (uint64_t)bi->biSize + colors * (P(2) == 1 ? 2 : 4);
-        if (boff > np * 2 || !dib_fits(bi, np * 2 - (size_t)boff)) return FALSE;
+        uint64_t nbytes = (uint64_t)np * 2;
+        if (boff > nbytes || !dib_fits(bi, nbytes - boff)) return FALSE;
         const uint8_t *bits = p + boff;
         g.StretchDIBits(h, P(10), P(9), P(8), P(7), P(6), P(5), P(4), P(3), bits, bi, (UINT)P(2), D(0));
         break;
@@ -1068,7 +1074,8 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         const BIH_ *bi = (const BIH_ *)(p + k * 2);
         uint64_t colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? bi->biClrUsed : 1u << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
         uint64_t boff = k * 2 + (uint64_t)bi->biSize + colors * 4;   /* as STRETCHDIB: 64 bits, checked first */
-        if (boff > np * 2 || !dib_fits(bi, np * 2 - (size_t)boff)) return FALSE;
+        uint64_t nbytes = (uint64_t)np * 2;
+        if (boff > nbytes || !dib_fits(bi, nbytes - boff)) return FALSE;
         const uint8_t *bits = p + boff;
         int sw = stretch ? P(3) : P(5), sh = stretch ? P(2) : P(4), sx = stretch ? P(5) : P(3), sy = stretch ? P(4) : P(2);
         g.StretchDIBits(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), sx, sy, sw, sh, bits, bi, 0, D(0));
@@ -1193,7 +1200,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 2: case 3: case 4: case 5: case 6: case 85: case 86: case 87: case 88: case 89: {   /* poly*, 32- and 16-bit points */
         bool small = type >= 85;
         uint64_t n = (uint32_t)L(4);
-        if ((small ? 5 + (n + 1) / 2 : 5 + n * 2) > np) return FALSE;   /* 64-bit: a huge count cannot wrap */
+        if ((small ? 5 + n : 5 + n * 2) > np) return FALSE;   /* 64-bit: a huge count cannot wrap; 16-bit POINTS is 1 DWORD */
         std::vector<POINT> pts(n);
         for (uint64_t i = 0; i < n; i++) pts[i] = small ? POINT{ s16(p + 20 + i * 4), s16(p + 22 + i * 4) } : POINT{ L(5 + i * 2), L(6 + i * 2) };
         switch (small ? type - 83 : type) {
@@ -1209,7 +1216,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         bool small = type == 91;
         uint64_t npoly = (uint32_t)L(4), total = (uint32_t)L(5);
         if (6 + npoly > np) return FALSE;
-        if ((small ? 6 + npoly + (total + 1) / 2 : 6 + npoly + total * 2) > np) return FALSE;
+        if ((small ? 6 + npoly + total : 6 + npoly + total * 2) > np) return FALSE;
         uint64_t sum = 0; for (uint64_t i = 0; i < npoly; i++) sum += (uint32_t)L(6 + i);
         if (sum != total) return FALSE;                               /* the counts must add up to the points */
         std::vector<int> counts(npoly); for (uint64_t i = 0; i < npoly; i++) counts[i] = L(6 + i);
@@ -1221,11 +1228,12 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     }
     case 38: { uint32_t i = (uint32_t)L(0); if (i < nobjs) { if (table[i]) g.DeleteObject(table[i]); table[i] = g.CreatePen(L(1), L(2), (COLORREF)L(4)); } break; }
     case 95: {   /* EXTCREATEPEN: ihPen, offBmi, cbBmi, offBits, cbBits, EXTLOGPEN32 (style, width, brush style, color, hatch, entries, styles) */
-        uint32_t i = (uint32_t)L(0);
-        if (i < nobjs && np >= 11) {
+        if (np < 11) return FALSE;
+        uint32_t i = (uint32_t)L(0), ns = (uint32_t)L(10);
+        if (ns > np - 11) return FALSE;
+        if (i < nobjs) {
             struct { UINT style; COLORREF c; ULONG_PTR hatch; } lb = { (UINT)L(7), (COLORREF)L(8), (ULONG_PTR)(uint32_t)L(9) };
-            uint32_t ns = (uint32_t)L(10);
-            std::vector<DWORD> st(ns); for (uint32_t k = 0; k < ns && 11 + k < np; k++) st[k] = (DWORD)L(11 + k);
+            std::vector<DWORD> st(ns); for (uint32_t k = 0; k < ns; k++) st[k] = (DWORD)L(11 + k);
             if (table[i]) g.DeleteObject(table[i]);
             table[i] = g.ExtCreatePen((DWORD)L(5), (DWORD)L(6), &lb, ns, ns ? st.data() : nullptr);
         }
@@ -1247,6 +1255,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 52: g.RealizePalette(h); break;
     case 40: { uint32_t i = (uint32_t)L(0); if (i < nobjs && table[i]) { g.DeleteObject(table[i]); table[i] = nullptr; } break; }
     case 35: case 36: {   /* SETWORLDTRANSFORM / MODIFYWORLDTRANSFORM: relative to the playback's own mapping */
+        if (size < 8 + sizeof(XFORM_) || (type == 36 && np < 7)) return FALSE;
         XFORM_ x; memcpy(&x, p, sizeof x);
         if (type == 35 || (L(6) == 1 /* MWT_IDENTITY */)) {
             XFORM_ r;

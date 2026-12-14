@@ -165,7 +165,7 @@ public:
         if (lflags & DSCBLOCK_ENTIREBUFFER) bytes = len;
         if (offset >= len || !bytes || bytes > len) return DSERR_INVALIDPARAM;
         *p1 = mem + offset;
-        if (offset + bytes <= len) { *n1 = bytes; if (p2) *p2 = nullptr; if (n2) *n2 = 0; }
+        if (bytes <= len - offset) { *n1 = bytes; if (p2) *p2 = nullptr; if (n2) *n2 = 0; }
         else { *n1 = len - offset; if (p2) *p2 = mem; if (n2) *n2 = bytes - *n1; }
         return DS_OK_;
     }

@@ -98,6 +98,8 @@ struct mmio {
     bool own_buf, mem, can_expand, wide;
     IOPROC proc;             /* the program's I/O procedure (wide: it takes WCHAR names) */
     proc_entry *entry;       /* its table entry (in use while open), NULL for MMIOINFO.pIOProc */
+    int users;
+    bool closing;
     mmio *next_open;
 };
 }
@@ -242,6 +244,7 @@ static LONG dev_write(mmio *m, LONG pos, const char *buf, LONG n)
  * bug: it was read through) */
 static mmio *open_files;
 static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t files_idle = PTHREAD_COND_INITIALIZER;
 static HANDLE publish(mmio *m)
 {
     m->info.hmmio = (HANDLE)m;
@@ -250,21 +253,25 @@ static HANDLE publish(mmio *m)
     pthread_mutex_unlock(&files_lock);
     return (HANDLE)m;
 }
-static void unpublish(mmio *m)
-{
-    pthread_mutex_lock(&files_lock);
-    for (mmio **pp = &open_files; *pp; pp = &(*pp)->next_open) if (*pp == m) { *pp = m->next_open; break; }
-    pthread_mutex_unlock(&files_lock);
-}
-static mmio *get(HANDLE h)
-{
-    if (!h) return nullptr;
-    pthread_mutex_lock(&files_lock);
-    mmio *m = open_files;
-    while (m && (HANDLE)m != h) m = m->next_open;
-    pthread_mutex_unlock(&files_lock);
-    return m;
-}
+struct MmioUse {
+    mmio *m = nullptr;
+    explicit MmioUse(HANDLE h)
+    {
+        if (!h) return;
+        tt::ScopedLock l(files_lock);
+        for (mmio *x = open_files; x; x = x->next_open)
+            if ((HANDLE)x == h && !x->closing) { m = x; m->users++; break; }
+    }
+    ~MmioUse()
+    {
+        if (!m) return;
+        tt::ScopedLock l(files_lock);
+        if (!--m->users && m->closing) pthread_cond_broadcast(&files_idle);
+    }
+    MmioUse(const MmioUse &) = delete;
+    MmioUse &operator=(const MmioUse &) = delete;
+    mmio *get() const { return m; }
+};
 
 /* current logical position */
 static LONG cur_pos(mmio *m)
@@ -471,8 +478,20 @@ static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
 }
 static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
 {
-    mmio *m = get(h);
-    if (!m) return MMSYSERR_INVALHANDLE;
+    mmio *m = nullptr;
+    {
+        tt::ScopedLock l(files_lock);
+        for (mmio **pp = &open_files; *pp; pp = &(*pp)->next_open)
+            if ((HANDLE)*pp == h && !(*pp)->closing) {
+                m = *pp;
+                m->closing = true;
+                *pp = m->next_open;
+                m->next_open = nullptr;
+                break;
+            }
+        if (!m) return MMSYSERR_INVALHANDLE;
+        while (m->users != 0) pthread_cond_wait(&files_idle, &files_lock);
+    }
     UINT r = 0;
     if (m->fh != INVALID_HANDLE_VALUE) {
         if (!flush_buf(m)) r = MMIOERR_CANNOTWRITE;
@@ -484,14 +503,14 @@ static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
         proc_release(m->entry);
     }
     if (m->own_buf) free(m->info.pchBuffer);
-    unpublish(m);
     m->info.hmmio = nullptr;
     free(m);
     return r;
 }
 static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
 {
-    mmio *m = get(h);
+    MmioUse u(h);
+    mmio *m = u.get();
     if (!m) return -1;
     if (m->proc && !m->info.pchBuffer) return (LONG)send(m, MMIOM_SEEK, off, origin);   /* unbuffered: the procedure's */
     LONG size = 0;
@@ -534,7 +553,8 @@ static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
 }
 static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
 {
-    mmio *m = get(h);
+    MmioUse u(h);
+    mmio *m = u.get();
     if (!m || n < 0) return -1;
     LONG done = 0;
     if (m->info.pchBuffer && (m->mem || m->info.cchBuffer > 0)) {
@@ -565,7 +585,8 @@ static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
 }
 static WINAPI LONG tt_mmioWrite(HANDLE h, const char *buf, LONG n)
 {
-    mmio *m = get(h);
+    MmioUse u(h);
+    mmio *m = u.get();
     if (!m || n < 0 || (n > 0 && !buf) || (m->info.dwFlags & MMIO_RWMODE) == MMIO_READ) return -1;
     if (m->mem) {
         LONG pos = cur_pos(m);
@@ -601,28 +622,35 @@ static WINAPI LONG tt_mmioWrite(HANDLE h, const char *buf, LONG n)
 static WINAPI UINT tt_mmioGetInfo(HANDLE h, MMIOINFO_ *out, UINT flags)
 {
     (void)flags;
-    mmio *m = get(h);
+    MmioUse u(h);
+    mmio *m = u.get();
     if (!m || !out) return MMSYSERR_INVALHANDLE;
     *out = m->info;
     return 0;
 }
-static WINAPI UINT tt_mmioSetInfo(HANDLE h, const MMIOINFO_ *in, UINT flags)
+static void apply_info(mmio *m, const MMIOINFO_ *in)
 {
-    (void)flags;
-    mmio *m = get(h);
-    if (!m || !in) return MMSYSERR_INVALHANDLE;
     /* the application moved pchNext (and may have written into the buffer) */
     if (in->pchNext >= m->info.pchBuffer && in->pchNext <= m->info.pchBuffer + m->info.cchBuffer) m->info.pchNext = in->pchNext;
     if (in->pchEndRead > m->info.pchEndRead && in->pchEndRead <= m->info.pchBuffer + m->info.cchBuffer) m->info.pchEndRead = in->pchEndRead;
     if (in->dwFlags & MMIO_DIRTY) m->info.dwFlags |= MMIO_DIRTY;
+}
+static WINAPI UINT tt_mmioSetInfo(HANDLE h, const MMIOINFO_ *in, UINT flags)
+{
+    (void)flags;
+    MmioUse u(h);
+    mmio *m = u.get();
+    if (!m || !in) return MMSYSERR_INVALHANDLE;
+    apply_info(m, in);
     return 0;
 }
 static WINAPI UINT tt_mmioAdvance(HANDLE h, MMIOINFO_ *io, UINT flags)
 {
-    mmio *m = get(h);
+    MmioUse u(h);
+    mmio *m = u.get();
     if (!m) return MMSYSERR_INVALHANDLE;
     if (!m->info.pchBuffer) return MMIOERR_UNBUFFERED;
-    if (io) tt_mmioSetInfo(h, io, 0);
+    if (io) apply_info(m, io);
     if (flags == MMIO_WRITE) {
         if (m->mem) { if (io) *io = m->info; return m->info.pchNext < m->info.pchEndWrite ? 0 : MMIOERR_CANNOTEXPAND; }
         if (m->info.pchNext > m->info.pchEndRead) m->info.pchEndRead = m->info.pchNext;
@@ -640,7 +668,8 @@ static WINAPI UINT tt_mmioAdvance(HANDLE h, MMIOINFO_ *io, UINT flags)
 static WINAPI UINT tt_mmioSetBuffer(HANDLE h, char *buf, LONG size, UINT flags)
 {
     (void)flags;
-    mmio *m = get(h);
+    MmioUse u(h);
+    mmio *m = u.get();
     if (!m || size < 0) return MMSYSERR_INVALHANDLE;
     LONG pos = cur_pos(m);
     flush_buf(m);
@@ -663,7 +692,8 @@ static WINAPI UINT tt_mmioSetBuffer(HANDLE h, char *buf, LONG size, UINT flags)
 }
 static WINAPI UINT tt_mmioFlush(HANDLE h, UINT flags)
 {
-    mmio *m = get(h);
+    MmioUse u(h);
+    mmio *m = u.get();
     if (!m) return MMSYSERR_INVALHANDLE;
     if (!flush_buf(m)) return MMIOERR_CANNOTWRITE;
     if (m->fh != INVALID_HANDLE_VALUE) ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&k32_FlushFileBuffers, "kernel32", "FlushFileBuffers"))(m->fh);
@@ -678,15 +708,16 @@ static bool rd(HANDLE h, void *p, LONG n) { return tt_mmioRead(h, (char *)p, n) 
 static WINAPI UINT tt_mmioDescend(HANDLE h, MMCKINFO_ *ck, const MMCKINFO_ *parent, UINT flags)
 {
     if (flags & ~(MMIO_FINDCHUNK | MMIO_FINDRIFF | MMIO_FINDLIST)) return MMSYSERR_INVALFLAG;
-    if (!get(h) || !ck) return MMSYSERR_INVALPARAM;
-    LONG end = parent ? (LONG)(parent->dwDataOffset + parent->cksize) : 0x7FFFFFFF;
+    MmioUse u(h);
+    if (!u.get() || !ck) return MMSYSERR_INVALPARAM;
+    uint64_t end = parent ? (uint64_t)parent->dwDataOffset + parent->cksize : 0x7FFFFFFFull;
     FOURCC want_id = ck->ckid, want_type = ck->fccType;
     const LONG old = tt_mmioSeek(h, 0, SEEK_CUR);
     /* not found: the position is back where the search started (Windows, Wine's mmio.c) */
     auto not_found = [&]() -> UINT { if (old >= 0) tt_mmioSeek(h, old, SEEK_SET); return MMIOERR_CHUNKNOTFOUND; };
     for (;;) {
         LONG start = tt_mmioSeek(h, 0, SEEK_CUR);
-        if (start < 0 || start + 8 > end) return not_found();
+        if (start < 0 || (uint64_t)start + 8 > end) return not_found();
         DWORD hdr[2];
         if (!rd(h, hdr, 8)) return not_found();
         ck->ckid = hdr[0]; ck->cksize = hdr[1];
@@ -702,13 +733,16 @@ static WINAPI UINT tt_mmioDescend(HANDLE h, MMCKINFO_ *ck, const MMCKINFO_ *pare
         else if (flags & MMIO_FINDLIST) match = ck->ckid == FOURCC_LIST && (!want_type || ck->fccType == want_type);
         else match = true;
         if (match) return 0;   /* positioned at the data (after the form type for RIFF/LIST) */
-        if (tt_mmioSeek(h, (LONG)(ck->dwDataOffset + ((ck->cksize + 1) & ~1u)), SEEK_SET) < 0) return not_found();
+        uint64_t next = (uint64_t)ck->dwDataOffset + (((uint64_t)ck->cksize + 1u) & ~1ull);
+        if (next <= (uint64_t)start || next > end || next > INT32_MAX) return not_found();
+        if (tt_mmioSeek(h, (LONG)next, SEEK_SET) < 0) return not_found();
     }
 }
 static WINAPI UINT tt_mmioAscend(HANDLE h, MMCKINFO_ *ck, UINT flags)
 {
     if (flags) return MMSYSERR_INVALFLAG;
-    if (!get(h) || !ck) return MMSYSERR_INVALPARAM;
+    MmioUse u(h);
+    if (!u.get() || !ck) return MMSYSERR_INVALPARAM;
     if (ck->dwFlags & MMIO_DIRTY) {   /* created chunk: write its real size */
         LONG end = tt_mmioSeek(h, 0, SEEK_CUR);
         DWORD size = (DWORD)(end - (LONG)ck->dwDataOffset);
@@ -722,13 +756,15 @@ static WINAPI UINT tt_mmioAscend(HANDLE h, MMCKINFO_ *ck, UINT flags)
         ck->dwFlags &= ~MMIO_DIRTY;
         return 0;
     }
-    if (tt_mmioSeek(h, (LONG)(ck->dwDataOffset + ((ck->cksize + 1) & ~1u)), SEEK_SET) < 0) return MMIOERR_CANNOTSEEK;
+    uint64_t next = (uint64_t)ck->dwDataOffset + (((uint64_t)ck->cksize + 1u) & ~1ull);
+    if (next > INT32_MAX || tt_mmioSeek(h, (LONG)next, SEEK_SET) < 0) return MMIOERR_CANNOTSEEK;
     return 0;
 }
 static WINAPI UINT tt_mmioCreateChunk(HANDLE h, MMCKINFO_ *ck, UINT flags)
 {
     if (flags & ~(MMIO_CREATERIFF | MMIO_CREATELIST)) return MMSYSERR_INVALFLAG;
-    if (!get(h) || !ck) return MMSYSERR_INVALPARAM;
+    MmioUse u(h);
+    if (!u.get() || !ck) return MMSYSERR_INVALPARAM;
     LONG start = tt_mmioSeek(h, 0, SEEK_CUR);
     if (start < 0) return MMIOERR_CANNOTSEEK;
     if (flags & MMIO_CREATERIFF) ck->ckid = FOURCC_RIFF;
@@ -800,7 +836,8 @@ static WINAPI void *tt_mmioInstallIOProc16(FOURCC f, void *proc, DWORD flags)
 /* user-defined messages (MMIOM_USER and up) to the file's I/O procedure */
 static WINAPI LRESULT tt_mmioSendMessage(HANDLE h, UINT msg, LPARAM a, LPARAM b)
 {
-    mmio *m = get(h);
+    MmioUse u(h);
+    mmio *m = u.get();
     if (!m || msg < MMIOM_USER) return 0;
     if (!m->proc) return MMSYSERR_NOTSUPPORTED;   /* the built-in DOS and MEM procedures know no user messages */
     return send(m, msg, a, b);

@@ -1193,7 +1193,7 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     ULONG old = psa->rgsabound[0].cElements;
     size_t bytes;
     if (!sa_bytes(psa, nb->cElements, &bytes)) return E_OUTOFMEMORY;   /* nothing changed */
-    if (nb->cElements < old) {   /* clear the cells that go away */
+    if (psa->pvData && nb->cElements < old) {   /* clear the cells that go away */
         SAFEARRAYBOUND keep = psa->rgsabound[0];
         void *data = psa->pvData;
         psa->rgsabound[0].cElements = old - nb->cElements;

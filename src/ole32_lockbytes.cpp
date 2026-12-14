@@ -132,7 +132,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     }
 };
 void *own_vtable;   /* the vtable of HGlobalLockBytes, as seen in an object */
-HGlobalLockBytes::HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n) { __atomic_store_n(&own_vtable, *(void **)this, __ATOMIC_RELAXED); }
+HGlobalLockBytes::HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n) { __atomic_store_n(&own_vtable, *(void **)this, __ATOMIC_RELEASE); }
 }
 
 /* hg NULL: a new moveable block of 0 bytes, always freed with the object when del says so */
@@ -161,14 +161,18 @@ static WINAPI HRESULT tt_GetHGlobalFromILockBytes(ILockBytes_ *lb, void **out)
     if (!tt_peek_ptr(lb, &vt) || !vt || !tt_peek_ptr(vt, &fn) || !fn) return E_INVALIDARG;
     ILockBytes_ *q = NULL;
     if (lb->QueryInterface(IID_ILockBytes_, (void **)&q) || !q) return E_INVALIDARG;
+    HRESULT hr = E_INVALIDARG;
+    /* recognise our own vtable before reading the object as ours; keep q pinned until done */
+    if (*(void **)q == __atomic_load_n(&own_vtable, __ATOMIC_ACQUIRE)) {
+        HGlobalLockBytes *h = static_cast<HGlobalLockBytes *>(q);
+        if (h->magic == HGlobalLockBytes::MAGIC) {
+            tt::ScopedLock l(h->lock);
+            *out = h->hg;
+            hr = S_OK;
+        }
+    }
     q->Release();
-    /* recognise our own vtable before reading the object as ours */
-    if (*(void **)q != __atomic_load_n(&own_vtable, __ATOMIC_RELAXED)) return E_INVALIDARG;
-    HGlobalLockBytes *h = static_cast<HGlobalLockBytes *>(q);
-    if (h->magic != HGlobalLockBytes::MAGIC) return E_INVALIDARG;
-    tt::ScopedLock l(h->lock);
-    *out = h->hg;
-    return S_OK;
+    return hr;
 }
 
 TT_EXPORTS("ole32", ole32_lockbytes, TT_X(CreateILockBytesOnHGlobal), TT_X(GetHGlobalFromILockBytes))

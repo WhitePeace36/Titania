@@ -86,10 +86,11 @@ public:
     enum Kind { NONE, MEM, FILEMAP, INNER, REGION } kind = NONE;
     BYTE *mem = nullptr; size_t size = 0, pos = 0;
     IStream_ *inner = nullptr; uint64_t off = 0, max = 0, rpos = 0;
-    std::vector<BYTE> owned;   /* CreateDecoderFromFileHandle: the file's content */
+    BYTE *owned_buf = nullptr;   /* CreateDecoderFromFileHandle: the file's content */
     ~WicStream()
     {
         if (kind == FILEMAP && mem) munmap(mem, size);
+        free(owned_buf);
         if (inner) inner->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -107,7 +108,8 @@ public:
         case MEM: case FILEMAP: {
             if (!buf) return E_INVALIDARG;   /* STG_E_INVALIDPOINTER on Windows */
             size_t k = pos < size ? std::min<size_t>(n, size - pos) : 0;
-            memcpy(buf, mem + pos, k); pos += k;
+            if (k) memcpy(buf, mem + pos, k);
+            pos += k;
             if (got) *got = (ULONG)k;
             return S_OK;
         }
@@ -318,11 +320,12 @@ HRESULT wic_create_stream(IWICStream_ **out)
     return S_OK;
 }
 
-static IWICStream_ *stream_from_vector(std::vector<BYTE> &&v)
+static IWICStream_ *stream_from_buf(BYTE *buf, size_t n)
 {
-    WicStream *s = new WicStream();
-    s->owned = std::move(v);
-    s->mem = s->owned.data(); s->size = s->owned.size(); s->kind = WicStream::MEM;
+    WicStream *s = new (std::nothrow) WicStream();
+    if (!s) { free(buf); return nullptr; }
+    s->owned_buf = buf;
+    s->mem = buf; s->size = n; s->kind = WicStream::MEM;
     return s;
 }
 
@@ -877,49 +880,56 @@ public:
     {
         (void)dither;
         if (!s || !dst) return E_INVALIDARG;
-        s->AddRef();
-        IWICPalette_ *p = nullptr;
-        HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock);
-            GUID g;
-            const wic_pf *a = nullptr, *b = nullptr;
-            if (src || init_attempted) res = WINCODEC_ERR_WRONGSTATE;
-            else {
-                init_attempted = true;
-                if (FAILED(res = s->GetPixelFormat(&g))) {}
-                else if (!(a = wic_pf_find(g)) || !a->bpp || !(b = wic_pf_find(*dst)) || !b->bpp) res = WINCODEC_ERR_COMPONENTNOTFOUND;
-                else if (a != b && !wic_can_convert(a, b)) res = WINCODEC_ERR_UNSUPPORTEDOPERATION;
+            if (src || init_attempted) return WINCODEC_ERR_WRONGSTATE;
+            init_attempted = true;
+        }
+        s->AddRef();
+        IWICPalette_ *p = nullptr;
+        const wic_pf *a = nullptr, *b = nullptr;
+        std::vector<WICColor> local_spal, local_dpal;
+        DWORD local_dpal_type = WICBitmapPaletteTypeCustom;
+        GUID g;
+        HRESULT res = s->GetPixelFormat(&g);
+        if (SUCCEEDED(res)) {
+            if (!(a = wic_pf_find(g)) || !a->bpp || !(b = wic_pf_find(*dst)) || !b->bpp) res = WINCODEC_ERR_COMPONENTNOTFOUND;
+            else if (a != b && !wic_can_convert(a, b)) res = WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        }
+        if (SUCCEEDED(res) && (a->flags & PF_INDEXED)) {
+            wic_create_palette(&p);
+            HRESULT hr = s->CopyPalette(p);
+            if (SUCCEEDED(hr)) local_spal = wic_palette_get(p);
+            if (FAILED(hr) && a != b) res = hr;
+        }
+        if (SUCCEEDED(res) && (b->flags & PF_INDEXED)) {
+            if (pal) local_dpal = wic_palette_get(pal, &local_dpal_type);
+            else if (pal_type == WICBitmapPaletteTypeCustom) {
+                if (!(a->flags & PF_INDEXED)) res = E_INVALIDARG;
+                else local_dpal = local_spal;
+            } else if (pal_type == WICBitmapPaletteTypeMedianCut) {
+                wic_buf px; UINT w, h, st;
+                HRESULT hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, st);
+                if (FAILED(hr)) res = hr;
+                else local_dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
+            } else {
+                bool ok; local_dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
+                if (!ok || local_dpal.size() > (1u << b->bpp)) res = E_INVALIDARG;
+                else local_dpal_type = pal_type;
             }
-            if (SUCCEEDED(res) && (a->flags & PF_INDEXED)) {
-                wic_create_palette(&p);
-                HRESULT hr = s->CopyPalette(p);
-                if (SUCCEEDED(hr)) spal = wic_palette_get(p);
-                if (FAILED(hr) && a != b) res = hr;
-            }
-            if (SUCCEEDED(res) && (b->flags & PF_INDEXED)) {
-                if (pal) dpal = wic_palette_get(pal, &dpal_type);
-                else if (pal_type == WICBitmapPaletteTypeCustom) {
-                    if (!(a->flags & PF_INDEXED)) res = E_INVALIDARG;
-                    else dpal = spal;
-                } else if (pal_type == WICBitmapPaletteTypeMedianCut) {
-                    wic_buf px; UINT w, h, st;
-                    HRESULT hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, st);
-                    if (FAILED(hr)) res = hr;
-                    else dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
-                } else {
-                    bool ok; dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
-                    if (!ok || dpal.size() > (1u << b->bpp)) res = E_INVALIDARG;
-                    else dpal_type = pal_type;
-                }
-                if (SUCCEEDED(res) && dpal.size() > (1u << b->bpp)) dpal.resize(1u << b->bpp);
-            }
-            if (SUCCEEDED(res)) {
-                src = s; spf = a; dpf = b; thr = threshold;
-            }
+            if (SUCCEEDED(res) && local_dpal.size() > (1u << b->bpp)) local_dpal.resize(1u << b->bpp);
         }
         if (p) p->Release();
-        if (FAILED(res)) s->Release();
+        if (SUCCEEDED(res)) {
+            tt::ScopedLock l(lock);
+            spal = std::move(local_spal);
+            dpal = std::move(local_dpal);
+            dpal_type = local_dpal_type;
+            spf = a; dpf = b; thr = threshold;
+            src = s;
+        } else {
+            s->Release();
+        }
         return res;
     }
     HRESULT WINAPI CanConvert(const GUID *s, const GUID *d, BOOL *can) override
@@ -953,6 +963,11 @@ struct SourceCache {
         HRESULT hr = wic_read_source(src, pf, px, w, h, stride);
         if (SUCCEEDED(hr)) done = true;
         return hr;
+    }
+    void adopt(SourceCache &o)
+    {
+        std::swap(px.p, o.px.p); std::swap(px.n, o.px.n);
+        w = o.w; h = o.h; stride = o.stride; done = o.done;
     }
 };
 static inline void copy_bits(const BYTE *s, UINT sx, BYTE *d, UINT dx, UINT bpp)
@@ -1045,7 +1060,6 @@ public:
     IWICBitmapSource_ *src = nullptr;
     UINT w = 0, h = 0; DWORD mode = 0;
     const wic_pf *pf = nullptr;
-    SourceCache cache;
     wic_buf out; bool scaled = false; UINT ostride = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Scaler() { if (src) src->Release(); }
@@ -1088,50 +1102,46 @@ public:
         }
         return false;
     }
-    HRESULT scale()
+    HRESULT scale_from(const SourceCache &sc, wic_buf &dst_out, UINT &dst_stride) const
     {
-        if (scaled) return S_OK;
-        HRESULT hr = cache.get(src, pf);
-        if (FAILED(hr)) return hr;
         uint64_t ostride64 = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
         size_t obytes = 0;
-        if (ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || obytes > 0x7fffffff || !out.alloc(obytes))
+        if (ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || obytes > 0x7fffffff || !dst_out.alloc(obytes))
             return E_OUTOFMEMORY;
-        ostride = (UINT)ostride64;
+        dst_stride = (UINT)ostride64;
         int elem, ch, alpha;
         if (mode == WICBitmapInterpolationModeNearestNeighbor || !layout(pf->id, elem, ch, alpha)) {
             size_t xs_bytes = 0;
             wic_buf xs_buf;
             if (!wic_alloc_size(w, sizeof(UINT), 1, &xs_bytes) || !xs_buf.alloc(xs_bytes)) return E_OUTOFMEMORY;
             UINT *xs = (UINT *)(void *)xs_buf.p;
-            for (UINT x = 0; x < w; x++) xs[x] = std::min<UINT>(cache.w - 1, (UINT)(((uint64_t)x * 2 + 1) * cache.w / (2ull * w)));
+            for (UINT x = 0; x < w; x++) xs[x] = std::min<UINT>(sc.w - 1, (UINT)(((uint64_t)x * 2 + 1) * sc.w / (2ull * w)));
             for (UINT y = 0; y < h; y++) {
-                UINT sy = std::min<UINT>(cache.h - 1, (UINT)(((uint64_t)y * 2 + 1) * cache.h / (2ull * h)));
-                const BYTE *s = cache.px.p + (size_t)sy * cache.stride; BYTE *d = out.p + (size_t)y * ostride;
+                UINT sy = std::min<UINT>(sc.h - 1, (UINT)(((uint64_t)y * 2 + 1) * sc.h / (2ull * h)));
+                const BYTE *s = sc.px.p + (size_t)sy * sc.stride; BYTE *d = dst_out.p + (size_t)y * dst_stride;
                 if (pf->bpp == 32) for (UINT x = 0; x < w; x++) memcpy(d + 4 * x, s + 4 * xs[x], 4);
                 else for (UINT x = 0; x < w; x++) copy_bits(s, xs[x], d, x, pf->bpp);
             }
-            scaled = true;
             return S_OK;
         }
         size_t hrow_bytes = 0, srow_bytes = 0, acc_bytes = 0;
-        if (!wic_alloc_size(cache.h, w, (uint64_t)ch * sizeof(float), &hrow_bytes) ||
-            !wic_alloc_size(cache.w, (uint64_t)ch, sizeof(float), &srow_bytes) ||
+        if (!wic_alloc_size(sc.h, w, (uint64_t)ch * sizeof(float), &hrow_bytes) ||
+            !wic_alloc_size(sc.w, (uint64_t)ch, sizeof(float), &srow_bytes) ||
             !wic_alloc_size(w, (uint64_t)ch, sizeof(float), &acc_bytes))
             return E_OUTOFMEMORY;
         wic_buf hrow_buf, srow_buf, acc_buf;
         if (!hrow_buf.alloc(hrow_bytes) || !srow_buf.alloc(srow_bytes) || !acc_buf.alloc(acc_bytes)) return E_OUTOFMEMORY;
         float *hrow = (float *)(void *)hrow_buf.p, *srow = (float *)(void *)srow_buf.p, *acc = (float *)(void *)acc_buf.p;
         size_t acc_len = (size_t)w * ch;
-        Taps tx = make_taps(cache.w, w, mode), ty = make_taps(cache.h, h, mode);
+        Taps tx = make_taps(sc.w, w, mode), ty = make_taps(sc.h, h, mode);
         std::vector<int> xoff(w); { int o = 0; for (UINT x = 0; x < w; x++) { xoff[x] = o; o += tx.count[x]; } }
         auto rd = [&](const BYTE *p, int i) -> float {
             return elem == 1 ? p[i] : elem == 2 ? (float)((const uint16_t *)(const void *)p)[i] : ((const float *)(const void *)p)[i];
         };
         /* horizontal pass for every source row into floats (alpha-weighted for straight alpha) */
-        for (UINT y = 0; y < cache.h; y++) {
-            const BYTE *s = cache.px.p + (size_t)y * cache.stride;
-            for (UINT x = 0; x < cache.w; x++) {
+        for (UINT y = 0; y < sc.h; y++) {
+            const BYTE *s = sc.px.p + (size_t)y * sc.stride;
+            for (UINT x = 0; x < sc.w; x++) {
                 float a = alpha >= 0 ? rd(s, x * ch + alpha) : 1;
                 for (int c = 0; c < ch; c++) { float v = rd(s, x * ch + c); srow[x * ch + c] = (alpha >= 0 && c != alpha) ? v * a : v; }
             }
@@ -1147,7 +1157,7 @@ public:
             int s0 = ty.start[y], n = ty.count[y]; const float *wt = ty.w.data() + yo; yo += n;
             std::fill(acc, acc + acc_len, 0.0f);
             for (int k = 0; k < n; k++) { const float *r = &hrow[(size_t)(s0 + k) * w * ch]; for (size_t i = 0; i < acc_len; i++) acc[i] += wt[k] * r[i]; }
-            BYTE *d = out.p + (size_t)y * ostride;
+            BYTE *d = dst_out.p + (size_t)y * dst_stride;
             for (UINT x = 0; x < w; x++) {
                 float a = alpha >= 0 ? acc[x * ch + alpha] : 1;
                 for (int c = 0; c < ch; c++) {
@@ -1161,7 +1171,6 @@ public:
                 }
             }
         }
-        scaled = true;
         return S_OK;
     }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
@@ -1170,8 +1179,22 @@ public:
         WICRect r;
         HRESULT hr = wic_check_rect(rc, w, h, pf->bpp, stride, size, buf, &r);
         if (hr != S_OK || !r.Width || !r.Height) return hr;
+        {
+            tt::ScopedLock l(lock);
+            if (scaled) return wic_copy_rect(out.p, ostride, w, h, pf->bpp, &r, stride, size, buf);
+        }
+        SourceCache local_cache;
+        if (FAILED(hr = local_cache.get(src, pf))) return hr;
+        wic_buf local_out;
+        UINT local_stride = 0;
+        if (FAILED(hr = scale_from(local_cache, local_out, local_stride))) return hr;
         tt::ScopedLock l(lock);
-        if (FAILED(hr = scale())) return hr;
+        if (!scaled) {
+            std::swap(out.p, local_out.p);
+            std::swap(out.n, local_out.n);
+            ostride = local_stride;
+            scaled = true;
+        }
         return wic_copy_rect(out.p, ostride, w, h, pf->bpp, &r, stride, size, buf);
     }
     HRESULT WINAPI Initialize(IWICBitmapSource_ *s, UINT nw, UINT nh, DWORD m) override
@@ -1201,7 +1224,12 @@ public:
     {
         if (!src) return WINCODEC_ERR_WRONGSTATE;
         WICRect r = rc ? *rc : WICRect{ 0, 0, clip.Width, clip.Height };
-        if (r.X < 0 || r.Y < 0 || r.Width < 0 || r.Height < 0 || r.X + r.Width > clip.Width || r.Y + r.Height > clip.Height) return E_INVALIDARG;
+        if (r.X < 0 || r.Y < 0 || r.Width < 0 || r.Height < 0 ||
+            (uint64_t)r.X + (uint64_t)r.Width > (uint64_t)clip.Width ||
+            (uint64_t)r.Y + (uint64_t)r.Height > (uint64_t)clip.Height ||
+            (uint64_t)r.X + (uint64_t)clip.X > (uint64_t)INT_MAX ||
+            (uint64_t)r.Y + (uint64_t)clip.Y > (uint64_t)INT_MAX)
+            return E_INVALIDARG;
         r.X += clip.X; r.Y += clip.Y;
         return src->CopyPixels(&r, stride, size, buf);
     }
@@ -1253,10 +1281,22 @@ public:
         if (FAILED(hr)) return hr;
         WICRect r;
         if ((hr = wic_check_rect(rc, ow, oh, pf->bpp, stride, size, buf, &r)) != S_OK || !r.Width || !r.Height) return hr;
+        bool need = false;
+        {
+            tt::ScopedLock l(lock);
+            need = !cache.done;
+        }
+        if (need) {
+            SourceCache local;
+            if (FAILED(hr = local.get(src, pf))) return hr;
+            tt::ScopedLock l(lock);
+            if (!cache.done) cache.adopt(local);
+        }
         tt::ScopedLock l(lock);
-        if (FAILED(hr = cache.get(src, pf))) return hr;
+        if (!cache.done) return E_FAIL;
         int rot = opt & 3; bool fh = opt & WICBitmapTransformFlipHorizontal, fv = opt & WICBitmapTransformFlipVertical;
         UINT sw = cache.w, sh = cache.h;
+        if (swapped() ? (sh != ow || sw != oh) : (sw != ow || sh != oh)) return E_INVALIDARG;
         for (INT y = 0; y < r.Height; y++) {
             BYTE *d = buf + (size_t)y * stride;
             if (pf->bpp < 8) memset(d, 0, wic_row_bytes(pf->bpp, r.Width));
@@ -1597,11 +1637,24 @@ public:
         static void *gfs_slot_; getfs_fn const gfs = (getfs_fn)tt_cached_builtin(&gfs_slot_, "kernel32", "GetFileSizeEx");
         int64_t size = 0, pos;
         if (!gfs((HANDLE)h, &size) || !sfp((HANDLE)h, 0, &pos, 0)) return WIC_HR_WIN32(tt_get_last_error());
-        std::vector<BYTE> v((size_t)size);
-        DWORD got = 0;
-        if (size && (!rf((HANDLE)h, v.data(), (DWORD)size, &got, nullptr))) return WIC_HR_WIN32(tt_get_last_error());
-        v.resize(got);
-        IWICStream_ *s = stream_from_vector(std::move(v));
+        constexpr int64_t kMaxFileBytes = 256LL << 20;
+        if (size < 0 || size > kMaxFileBytes || (uint64_t)size > SIZE_MAX) return E_OUTOFMEMORY;
+        BYTE *buf = size ? (BYTE *)malloc((size_t)size) : nullptr;
+        if (size && !buf) return E_OUTOFMEMORY;
+        size_t total = 0;
+        while (total < (size_t)size) {
+            DWORD chunk = (DWORD)std::min<size_t>((size_t)size - total, 16u << 20);
+            DWORD got = 0;
+            if (!rf((HANDLE)h, buf + total, chunk, &got, nullptr)) {
+                DWORD err = tt_get_last_error();
+                free(buf);
+                return WIC_HR_WIN32(err);
+            }
+            if (!got) break;
+            total += got;
+        }
+        IWICStream_ *s = stream_from_buf(buf, total);
+        if (!s) return E_OUTOFMEMORY;
         HRESULT hr = CreateDecoderFromStream(s, vendor, opt, d);
         s->Release();
         return hr;

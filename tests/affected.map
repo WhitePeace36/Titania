@@ -1910,3 +1910,17 @@ src/registry.cpp          ^(registry|skeleton|wave_942|wave_956)\b
 gen/skeleton.txt          ^(registry|skeleton|wave_956)\b
 src/spawn.cpp             ^(process|wave_956)\b
 src/ws2_32_sock.cpp       ^(sockets|sockext|sockrobust|wave_950|wave_956)\b
+
+# Wave 959: Audit #3 Media/COM P0/P1 concurrency, UAF, OOB, overflow & deadlock hardening
+tests/wave_959.c          ^wave_959\b
+src/ole32_lockbytes.cpp   ^(storage|wave_959)\b
+src/metafile.cpp          ^(gdi|wave_959)\b
+src/mmio.cpp              ^(winmm|wave_959)\b
+src/dshow_base.cpp        ^(dshow|dshow_conf_600|wave_959)\b
+src/oleaut32.cpp          ^(oleaut32|wave_959)\b
+src/dsound_capture.cpp    ^(dsound|wave_959)\b
+src/dsound.cpp            ^(dsound|wave_959)\b
+src/winmm_wave.cpp        ^(winmm|wave_868|wave_944|wave_948|wave_959)\b
+src/audio.cpp             ^(audio|wave_959)\b
+src/wic.cpp               ^(wic|wic_conf_603|wave_899|wave_955|wave_959)\b
+src/wic_formats.cpp       ^(wic|wic_conf_603|wave_959)\b
