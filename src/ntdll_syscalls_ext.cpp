@@ -1812,6 +1812,12 @@ static WINAPI NTSTATUS tt_NtQueryInstallUILanguage(WORD *lang)
 
 static void *map_nls_section(size_t sz, ULONG cp_id)
 {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static std::unordered_map<uint64_t, void *> cache;
+    uint64_t key = ((uint64_t)sz << 32) | (uint32_t)cp_id;
+    tt::ScopedLock lk(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
     int fd = memfd_create("nls", MFD_CLOEXEC);
     if (fd < 0) return nullptr;
     uint16_t hdr[272] = {};
@@ -1827,6 +1833,7 @@ static void *map_nls_section(size_t sz, ULONG cp_id)
     if (wr != (ssize_t)sizeof hdr) { close(fd); return nullptr; }
     void *ro = tt_map_view_raw(fd, sz, 2u /* PAGE_READONLY */, nullptr, nullptr, 4u /* FILE_MAP_READ */, 0, sz, nullptr, 0, nullptr);
     close(fd);
+    if (ro) cache.emplace(key, ro);
     return ro;
 }
 

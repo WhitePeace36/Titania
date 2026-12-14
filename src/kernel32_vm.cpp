@@ -3142,6 +3142,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     MEMORY_BASIC_INFORMATION *mbi = (MEMORY_BASIC_INFORMATION *)mbi_;
     *err = 0;
     if (len < sizeof *mbi) { *err = (24 /* ERROR_BAD_LENGTH: STATUS_INFO_LENGTH_MISMATCH (bug: ERROR_INSUFFICIENT_BUFFER) */); return 0; }
+    if (!mbi) { *err = ERROR_NOACCESS; return 0; }
     memset(mbi, 0, sizeof *mbi);
     tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF;
@@ -3408,6 +3409,9 @@ void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *ca
 }
 static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
 {
+    if (len < sizeof *mbi) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return 0; }
+    NTSTATUS pst = (NTSTATUS)0xC0000005;
+    if (!mbi || !tt_probe_write_range(mbi, sizeof *mbi, &pst)) { tt_set_last_nt_error(pst); return 0; }
     DWORD e;
     if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQuery", addr, __builtin_return_address(0));
     SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
@@ -3537,7 +3541,7 @@ bool tt_vm_mbi_native(const tt_vm_mbi &v, void *out)
 {
     MEMORY_BASIC_INFORMATION *m = (MEMORY_BASIC_INFORMATION *)out;
     const uint64_t top = (uint64_t)UINTPTR_MAX;
-    if (v.base > top) return false;
+    if (!m || v.base > top) return false;
     memset(m, 0, sizeof *m);
     m->BaseAddress = (void *)(uintptr_t)v.base; m->AllocationBase = (void *)(uintptr_t)(v.alloc_base <= top ? v.alloc_base : 0);
     m->AllocationProtect = v.alloc_prot; m->State = v.state; m->Protect = v.protect; m->Type = v.type;
@@ -3546,6 +3550,11 @@ bool tt_vm_mbi_native(const tt_vm_mbi &v, void *out)
 }
 static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l)
 {
+    LONG_PTR pv = (LONG_PTR)p;
+    if (pv == -2 || pv == -4 || pv == -5 || pv == -6) { tt_set_last_nt_error((NTSTATUS)0xC0000024); return 0; }
+    if (l < sizeof *m) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return 0; }
+    NTSTATUS pst = (NTSTATUS)0xC0000005;
+    if (!m || !tt_probe_write_range(m, sizeof *m, &pst)) { tt_set_last_nt_error(pst); return 0; }
     pid_t pid;
     if (NTSTATUS st = tt_vm_target_nt(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) { tt_set_last_nt_error(st); return 0; }
     if (!pid) {
@@ -3555,7 +3564,6 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
         if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
         return r;
     }
-    if (l < sizeof *m) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return 0; }
     tt_vm_mbi v;
     if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY)); return 0; }
     if (!tt_vm_mbi_native(v, m)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return 0; }

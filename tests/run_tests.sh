@@ -2160,6 +2160,8 @@ run "wave_942 (Wave 942: Win11 26100 sweep 5 stateful NT parity + RtlLookupFunct
 run "wave_946 (Wave 946: Win11 26100 sweep 9 parity for User32 Windowing/Menus/Messages and GDI32 Regions/DC/DIBs/GetObjectW)" "WAVE_946 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_946.exe
 run "wave_948 (Wave 948: P0/P1 concurrency, deadlock & UAF hardening: threadpool/xaudio2/afd/winmm)" "WAVE_948 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_948.exe
 run "wave_950 (Wave 950: Audit #2 P0 unprobed guest pointer & overflow hardening in Winsock/SD/ACL/CryptoAPI)" "WAVE_950 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_950.exe
+
+run "wave_949 (Wave 949: Audit #1/#2 P0/P1 Pipe FD pin, dead-thread APC, IOCP ref leak, NLS cache, VirtualQuery/File probe & overflow, mfreader CLOEXEC)" "WAVE_949 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_949.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

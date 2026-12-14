@@ -499,7 +499,9 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
         o->u.iocp.port = new (std::nothrow) port();
         if (!o->u.iocp.port) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         ((port *)o->u.iocp.port)->obj = o;
-        return tt_handle_alloc(o);
+        HANDLE h = tt_handle_alloc(o);
+        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        return h;
     }
     tt::Ref f = tt::handle(file, 0);
     if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET && !tt_http_queue_is(f.get()))) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
@@ -514,10 +516,17 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
         p = tt_object_new(TT_OBJ_IOCP);
         if (!p) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         p->u.iocp.port = new (std::nothrow) port();
-        if (!p->u.iocp.port) { tt_object_release(p); pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        if (!p->u.iocp.port) { pthread_mutex_unlock(&bind_lock); tt_object_release(p); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         ((port *)p->u.iocp.port)->obj = p;
         __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
         ret = tt_handle_alloc(p);
+        if (!ret) {
+            pthread_mutex_unlock(&bind_lock);
+            tt_object_release(p);
+            tt_object_release(p);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
     }
     f->port_key = key;
     __atomic_store_n(&f->port, p, __ATOMIC_RELEASE);
@@ -585,6 +594,8 @@ extern void tt_pipe_accept_done(tt_object *o, int fd);
 extern void tt_pipe_accepted(tt_object *o);
 extern void tt_pipe_transfer_pends(tt_object *o);
 extern void tt_pipe_transfer_done(tt_object *o);
+extern int tt_pipe_fd_acquire(tt_object *o);
+extern void tt_pipe_fd_release(tt_object *o);
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 /* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
@@ -666,7 +677,10 @@ void complete_pending(pending *p, DWORD status, DWORD bytes)
     if (p->apc && p->thread) {
         tt_ov_store(p->ov, status, bytes);
         ov_wake_if_needed(p->ov);
+        /* a thread that ended runs no APC (and a terminated one may have left its APC lock held) */
+        if (__atomic_load_n(&p->thread->finished, __ATOMIC_ACQUIRE)) return;
         ex_apc *a = (ex_apc *)malloc(sizeof *a);
+        if (!a) return;
         a->fn = p->apc; a->err = status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = p->ov;
         tt_queue_apc(p->thread, ex_apc_thunk, (ULONG_PTR)a);
     } else tt_overlapped_complete(p->o, p->ov, status, bytes, false);
@@ -735,10 +749,23 @@ extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only);
 extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    bool is_pipe = o->type == TT_OBJ_FILE && o->u.file.pipe;
+    struct PipePin {
+        tt_object *o;
+        bool on;
+        ~PipePin() { if (on) tt_pipe_fd_release(o); }
+    } pipe_pin = { o, false };
+    int fd;
+    if (is_pipe) {
+        fd = tt_pipe_fd_acquire(o);
+        if (fd < 0) { tt_set_last_error(233 /* ERROR_PIPE_NOT_CONNECTED */); return 0; }
+        pipe_pin.on = true;
+    } else {
+        fd = o->u.file.fd;
+    }
     pending probe = { o, ov, buf, n, write, -1, h };
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it whenever the operation completes */
     probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = tt_issuer();
-    int fd = o->u.file.fd;
     bool direct_nb = fd >= 0 && (write || n > 0) && (o->u.file.pipe || fd_is_socket(o, fd));
     bool try_now = direct_nb;
     if (!try_now) {
@@ -767,11 +794,15 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             return 1;
         }
     }
+    if (is_pipe && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
+        tt_set_last_error(233 /* ERROR_PIPE_NOT_CONNECTED */);
+        return 0;
+    }
     /* not ready: poll on io_uring (no thread), else a worker thread */
     if (o->u.file.pipe) tt_pipe_transfer_pends(o);
     {
         pending *u = new pending(probe);
-        u->fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
+        u->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
         if (u->fd >= 0 && tt_uring_poll(h, o, ov, u->fd, (short)(write ? POLLOUT : POLLIN), apc, uring_ready, uring_done, u)) {
             if (done) *done = 0;
             tt_set_last_error(997 /* ERROR_IO_PENDING */);
@@ -781,7 +812,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         delete u;
     }
     pending *p = new pending(probe);
-    p->fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
+    p->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     p->cancel = eventfd(0, EFD_CLOEXEC);
     if (p->fd < 0 || p->cancel < 0) {
         if (__builtin_expect(tt_debug >= 2, 0))

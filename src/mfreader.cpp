@@ -830,7 +830,7 @@ public:
                 if (raw.size() > (64u << 20)) return false;
             }
         } else if (!url.empty()) {
-            FILE *f = fopen(url.c_str(), "rb");
+            FILE *f = fopen(url.c_str(), "rbe");
             if (!f) return false;
             BYTE tmp[8192];
             size_t got;

@@ -1047,18 +1047,25 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!seg || !ov || reserved || !o->u.file.unbuffered || !o->u.file.overlapped || o->u.file.pipe || o->u.file.sock || !seekable(o.get(), fd) || unbuffered_misaligned(fd, ov, n)) {
+    if (!seg || !ov || reserved || !o->u.file.unbuffered || !o->u.file.overlapped || o->u.file.pipe || o->u.file.sock || !seekable(o.get(), fd)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ov, sizeof *ov, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (unbuffered_misaligned(fd, ov, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (write) {
         DWORD a = tt_handle_access(h);
         if (a && !(a & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     }
     if (io_locked(o.get(), fd, ov, true, n, write, 0)) { tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
-    const DWORD page = 4096;
-    DWORD pages = (n + page - 1) / page;
+    const size_t page = 4096;
+    size_t pages = (size_t)(((uint64_t)n + page - 1) / page);
+    size_t seg_bytes = 0;
+    if (pages && (__builtin_mul_overflow(pages, sizeof *seg, &seg_bytes) || !tt_probe_read_range(seg, seg_bytes, &pst))) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
     std::vector<struct iovec> iov(pages ? pages : 1);
-    for (DWORD i = 0; i < pages; i++) {
+    for (size_t i = 0; i < pages; i++) {
         iov[i].iov_base = (void *)(uintptr_t)seg[i].Buffer;
         iov[i].iov_len = i + 1 < pages || !(n % page) ? page : n % page;
         if (!iov[i].iov_base || ((uintptr_t)iov[i].iov_base & (page - 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1351,6 +1358,7 @@ static WINAPI BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
     if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
     if (newpos) *newpos = r;
@@ -1358,6 +1366,10 @@ static WINAPI BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos
 }
 static WINAPI DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD method)
 {
+    if (hi && (!tt_mem_readable(hi, sizeof *hi) || !tt_mem_writable(hi, sizeof *hi))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0xFFFFFFFF;
+    }
     LONGLONG d = hi ? ((LONGLONG)*hi << 32) | (DWORD)lo : lo, np;
     if (!tt_SetFilePointerEx(h, d, &np, method)) return 0xFFFFFFFF;
     if (hi) *hi = (LONG)(np >> 32);
@@ -1895,6 +1907,10 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
 static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
 {
     if (!r || !w) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(r, sizeof *r) || !tt_mem_writable(w, sizeof *w)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     int fds[2];
     if (pipe2(fds, O_CLOEXEC)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     tt_object *ro = file_obj(fds[0], NULL), *wo = file_obj(fds[1], NULL);

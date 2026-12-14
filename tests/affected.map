@@ -1819,3 +1819,12 @@ src/ws2_32_internal.h     ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
 src/security_sd.cpp       ^(security|wave_943|wave_950)\b
 src/crypto.cpp            ^(crypt32|wave_943|wave_950)\b
 src/crypto_capi_rsa.inc   ^(crypt32|wave_943|wave_950)\b
+
+# Wave 949: Audit #1/#2 P0/P1 Pipe/IOCP/File/VM/NLS/MF Hardening
+tests/wave_949.c          ^wave_949\b
+src/pipe.cpp              ^(pipe|iocp|wave_949)\b
+src/iocp.cpp              ^(iocp|pipe|wave_949)\b
+src/ntdll_syscalls_ext.cpp ^(ntdll_wave4_533|wave_949)\b
+src/kernel32_vm.cpp       ^(vm|addrspace|wave_949)\b
+src/file.cpp              ^(files|wave_949)\b
+src/mfreader.cpp          ^(mfplat|mfwriter|wave_949)\b
