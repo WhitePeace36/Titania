@@ -31,15 +31,20 @@ HRESULT core_animation(Core *c, void **out)
     *out = static_cast<IDCompAnimation *>(new Animation(c));
     return S_OK;
 }
-/* (under the lock) the curve of an animation object the program hands in; NULL: not one of this device, or it is empty */
+/* the curve of an animation object the program hands in (QI outside lock, snapshot under lock); NULL: not ours or empty */
 std::shared_ptr<const Curve> curve_of(void *animation, Core *c)
 {
     void *x = NULL;
     tt::IUnknown *o = (tt::IUnknown *)animation;
-    if (!o || o->QueryInterface(IID_tt_dcomp_animation, &x) < 0 || !x) return NULL;
-    o->Release();   /* (the caller's reference keeps it) */
+    if (!dcomp_com_readable(o) || o->QueryInterface(IID_tt_dcomp_animation, &x) < 0 || !x) return NULL;
     Animation *a = static_cast<Animation *>((IDCompAnimation *)x);
-    return a->core == c && !a->c->segs.empty() ? a->c : NULL;
+    std::shared_ptr<const Curve> cv;
+    if (a->core == c) {
+        Lock l;
+        if (!a->c->segs.empty()) cv = a->c;
+    }
+    a->Release();
+    return cv;
 }
 
 /* Transforms. One kind of object behind all of them (Xform: its kind, its properties, its 4x4
@@ -95,23 +100,27 @@ struct Xform {
     }
     int freeze(std::vector<Frozen> &out, uint64_t snapshot, Begin &begin);   /* (dcomp.cpp, at Scene) */
 };
-/* the transform behind an object the program hands in; NULL: not one of ours, or another device's */
-Xform *as_xform(tt::IUnknown *o, Core *c)
+/* the transform behind an object the program hands in, with an owned COM ref on self; NULL: not ours or another device's */
+Xform *as_xform_ref(tt::IUnknown *o, Core *c)
 {
     void *x = NULL;
-    if (!o || o->QueryInterface(IID_tt_dcomp_xform, &x) < 0 || !x) return NULL;
-    o->Release();   /* (the caller's reference keeps it) */
-    return ((Xform *)x)->owner == c ? (Xform *)x : NULL;
+    if (!dcomp_com_readable(o) || o->QueryInterface(IID_tt_dcomp_xform, &x) < 0 || !x) return NULL;
+    Xform *xf = (Xform *)x;
+    if (xf->owner != c) { xf->self->Release(); return NULL; }
+    return xf;
 }
 template <class I> struct XObj : Obj<I>, Xform {
     const GUID *iid;
     XObj(Core *c, XKind k, const GUID *g, bool d = false) : Obj<I>(c), Xform(static_cast<I *>(this), c, k, d), iid(g) {}
     virtual ~XObj() {}
-    void destroy() override { Lock l; for (Xform *x : members) x->self->Release(); delete this; }
+    void destroy() override { for (Xform *x : members) x->self->Release(); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
     {
-        if (out && g == IID_tt_dcomp_xform) { this->AddRef(); *out = static_cast<Xform *>(this); return S_OK; }
-        return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, d3 ? iid : &IID_IDCompositionTransform, iid });
+        if (!out) return E_POINTER;
+        GUID gid;
+        if (!dcomp_read_ref(g, &gid)) { *out = NULL; return E_POINTER; }
+        if (gid == IID_tt_dcomp_xform) { this->AddRef(); *out = static_cast<Xform *>(this); return S_OK; }
+        return this->answer(gid, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, d3 ? iid : &IID_IDCompositionTransform, iid });
     }
 };
 #define TT_XPROP(n, i) HRESULT WINAPI n##A(void *a) override { return follow(p[i], a); } HRESULT WINAPI n(float v) override { return set(p[i], v); }
@@ -149,9 +158,10 @@ struct Matrix2 final : XObj<IDCompMatrixTransform> {
     static int at(int row, int col) { return row < 0 || row > 2 || col < 0 || col > 1 ? -1 : (row == 2 ? 3 : row) * 4 + col; }
     HRESULT WINAPI SetMatrix(const M3x2 &v) override
     {
-        if (!all_finite(&v.m11, 6)) return E_INVALIDARG;
+        M3x2 mv;
+        if (!dcomp_read_ref(v, &mv) || !all_finite(&mv.m11, 6)) return E_INVALIDARG;
         Lock l; touch();
-        for (int r = 0; r < 3; r++) for (int c = 0; c < 2; c++) p[at(r, c)].set((&v.m11)[r * 2 + c]);
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 2; c++) p[at(r, c)].set((&mv.m11)[r * 2 + c]);
         return S_OK;
     }
     HRESULT WINAPI SetMatrixElementA(int row, int col, void *a) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : follow(p[i], a); }
@@ -162,9 +172,10 @@ struct Matrix3 final : XObj<IDCompMatrixTransform3D> {
     static int at(int row, int col) { return row < 0 || row > 3 || col < 0 || col > 3 ? -1 : row * 4 + col; }
     HRESULT WINAPI SetMatrix(const M44 &v) override
     {
-        if (!all_finite(&v.m[0][0], 16)) return E_INVALIDARG;
+        M44 mv;
+        if (!dcomp_read_ref(v, &mv) || !all_finite(&mv.m[0][0], 16)) return E_INVALIDARG;
         Lock l; touch();
-        for (int i = 0; i < 16; i++) p[i].set((&v.m[0][0])[i]);
+        for (int i = 0; i < 16; i++) p[i].set((&mv.m[0][0])[i]);
         return S_OK;
     }
     HRESULT WINAPI SetMatrixElementA(int row, int col, void *a) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : follow(p[i], a); }
@@ -183,13 +194,11 @@ struct EffectGroup final : Obj<IDCompEffectGroup> {
     HRESULT WINAPI SetOpacity(float v) override { return set(opacity, v); }
     HRESULT WINAPI SetTransform3D(tt::IUnknown *t) override
     {
-        Lock l;
-        Xform *x = as_xform(t, core);
+        Xform *x = t ? as_xform_ref(t, core) : NULL;
         if (t && !x) return E_INVALIDARG;
-        touch();
-        if (x) x->self->AddRef();
-        if (xf) xf->self->Release();
-        xf = x;
+        Xform *old = NULL;
+        { Lock l; touch(); old = xf; xf = x; }
+        if (old) old->self->Release();
         return S_OK;
     }
 };
@@ -199,14 +208,14 @@ HRESULT core_effect_group(Core *c, void **out)
     *out = static_cast<IDCompEffectGroup *>(new EffectGroup(c));
     return S_OK;
 }
-/* the effect group the program hands in; NULL: not one of this device */
-EffectGroup *as_effect_group(tt::IUnknown *o, Core *c)
+/* the effect group the program hands in, with an owned COM ref; NULL: not one of this device */
+EffectGroup *as_effect_group_ref(tt::IUnknown *o, Core *c)
 {
     void *x = NULL;
-    if (!o || o->QueryInterface(IID_tt_dcomp_effect_group, &x) < 0 || !x) return NULL;
-    o->Release();   /* (the caller's reference keeps it) */
+    if (!dcomp_com_readable(o) || o->QueryInterface(IID_tt_dcomp_effect_group, &x) < 0 || !x) return NULL;
     EffectGroup *g = static_cast<EffectGroup *>((IDCompEffectGroup *)x);
-    return g->core == c ? g : NULL;
+    if (g->core != c) { g->Release(); return NULL; }
+    return g;
 }
 
 HRESULT core_xform(Core *c, XKind kind, bool d3, void **out)
@@ -226,20 +235,25 @@ HRESULT core_xform(Core *c, XKind kind, bool d3, void **out)
 }
 HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = NULL;
-    if (n && !in) return E_INVALIDARG;
-    Lock l;
+    if (n > MAX_XFORM_GROUP || (n && !in)) return E_INVALIDARG;
+    std::vector<tt::IUnknown *> ptrs(n);
+    if (n && !dcomp_copy_in(ptrs.data(), in, (size_t)n * sizeof(tt::IUnknown *))) return E_INVALIDARG;
     std::vector<Xform *> m;
+    m.reserve(n);
     int depth = 0;
     for (UINT i = 0; i < n; i++) {
-        Xform *x = as_xform(in[i], c);
-        if (!x || (x->d3 && !d3) || x->depth >= 256) return E_INVALIDARG;   /* 256: matrix() and destroy() recurse */
+        Xform *x = as_xform_ref(ptrs[i], c);
+        if (!x || (x->d3 && !d3) || x->depth >= 256) {   /* 256: matrix() and destroy() recurse */
+            if (x) x->self->Release();
+            for (Xform *prev : m) prev->self->Release();
+            return E_INVALIDARG;
+        }
         depth = std::max(depth, x->depth + 1);
         m.push_back(x);
     }
     Group *g = new Group(c, d3);
-    for (Xform *x : m) x->self->AddRef();
     g->members = std::move(m); g->depth = depth;
     *out = static_cast<IDCompTransform *>(g);
     return S_OK;

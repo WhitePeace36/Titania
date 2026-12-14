@@ -365,15 +365,29 @@ struct source_state {
 source_state src;
 
 /* ---- a Wayland drag over one of our targets (on the target window's thread) ---- */
+struct IncomingRefs {
+    LONG refs = 1;
+    IDropTarget_ *t = nullptr;
+    IDataObject_ *data = nullptr;
+    IncomingRefs(IDropTarget_ *tt, IDataObject_ *dd) : t(tt), data(dd) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (t) t->Release();
+            if (data) data->Release();
+            delete this;
+        }
+    }
+};
 struct incoming {
     uint64_t id = 0;
     HWND target = nullptr;
-    IDropTarget_ *t = nullptr;
-    IDataObject_ *data = nullptr;
+    IncomingRefs *obj = nullptr;
     DWORD allowed = 0, effect = 0;
     std::string mime;
 };
-incoming in;
+incoming in;   /* protected by drop_lock */
 struct dnd_event { int kind; uint64_t id; HWND target; POINT pt; std::vector<std::string> mimes; DWORD allowed; };
 void feedback(uint64_t id, DWORD eff, const std::string &mime)
 {
@@ -385,11 +399,19 @@ void finish(uint64_t id, DWORD eff)
     if (id == TEST_OFFER) { test_offer.finished = true; test_offer.finish_effect = eff; return; }
     tt_wl_dnd_finish(id, actions_of_effect(eff));
 }
-void forget_current(bool leave)
+void forget_current(bool leave, uint64_t only_id = 0)
 {
-    if (in.t) { if (leave) in.t->DragLeave(); in.t->Release(); }
-    if (in.data) in.data->Release();
-    in = incoming();
+    IncomingRefs *old = nullptr;
+    {
+        tt::ScopedLock l(drop_lock);
+        if (only_id && in.id != only_id) return;
+        old = in.obj;
+        in = incoming();
+    }
+    if (old) {
+        if (leave && old->t) old->t->DragLeave();
+        old->unpin();
+    }
 }
 void on_dnd(void *p)
 {
@@ -398,37 +420,109 @@ void on_dnd(void *p)
     DWORD keys = key_state() | MK_LBUTTON;
     HWND th = nullptr;
     IDropTarget_ *t = e->kind == 2 ? nullptr : target_of(e->target, &th);
-    if (e->kind != 2 && (in.id != e->id || th != in.target)) {   /* entered a (new) target */
-        forget_current(in.id == e->id);
+    bool entered_new = false, same_id = false;
+    IncomingRefs *old = nullptr, *over = nullptr;
+    DWORD over_allowed = 0;
+    {
+        tt::ScopedLock l(drop_lock);
+        if (e->kind != 2 && (in.id != e->id || th != in.target)) {
+            entered_new = true;
+            same_id = (in.id == e->id);
+            old = in.obj;
+            in = incoming();
+        } else if (e->kind == 1 && in.obj && in.obj->t) {
+            over = in.obj;
+            over->pin();
+            over_allowed = in.allowed;
+        }
+    }
+    if (entered_new) {   /* entered a (new) target */
+        if (old) {
+            if (same_id && old->t) old->t->DragLeave();
+            old->unpin();
+        }
         if (t) {
-            in.id = e->id; in.target = th; in.t = t; t = nullptr;
-            in.allowed = e->allowed ? e->allowed : DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            DWORD allowed = e->allowed ? e->allowed : DROPEFFECT_COPY | DROPEFFECT_MOVE;
             auto fm = tt_clip_formats_of_mimes(e->mimes);
-            in.mime = fm.empty() ? std::string() : fm[0].second;
+            std::string mime = fm.empty() ? std::string() : fm[0].second;
             bool own = false;
             for (const std::string &m : e->mimes) if (m == tt_wl_drag_marker()) own = true;
-            if (own && src.active && src.tid == current_tid()) { in.data = src.data; in.data->AddRef(); }
-            else in.data = new OfferData(e->id, e->mimes);
-            DWORD eff = in.allowed;
-            if (FAILED(in.t->DragEnter(in.data, keys, pt, &eff))) eff = 0;
-            in.effect = eff & in.allowed;
-            feedback(e->id, in.effect, in.mime);
-        } else { in.id = e->id; feedback(e->id, 0, std::string()); }
-    } else if (e->kind == 1 && in.t) {   /* over the same target */
-        DWORD eff = in.allowed;
-        if (FAILED(in.t->DragOver(keys, pt, &eff))) eff = 0;
-        if ((eff & in.allowed) != in.effect) { in.effect = eff & in.allowed; feedback(e->id, in.effect, in.mime); }
+            IDataObject_ *src_data = nullptr;
+            if (own) {
+                tt::ScopedLock l(drop_lock);
+                if (src.active && src.tid == current_tid()) src_data = src.data;
+            }
+            IDataObject_ *data = nullptr;
+            if (src_data) { src_data->AddRef(); data = src_data; }
+            else data = new OfferData(e->id, e->mimes);
+            IncomingRefs *nr = new IncomingRefs(t, data);
+            t = nullptr;
+            nr->pin();   /* keep alive across DragEnter even if DragEnter re-enters */
+            IncomingRefs *prev = nullptr;
+            {
+                tt::ScopedLock l(drop_lock);
+                prev = in.obj;
+                in = incoming();
+                in.id = e->id; in.target = th; in.obj = nr;
+                in.allowed = allowed; in.effect = 0; in.mime = mime;
+            }
+            if (prev) prev->unpin();
+            DWORD eff = allowed;
+            if (FAILED(nr->t->DragEnter(nr->data, keys, pt, &eff))) eff = 0;
+            DWORD masked = eff & allowed;
+            {
+                tt::ScopedLock l(drop_lock);
+                if (in.obj == nr && in.id == e->id) in.effect = masked;
+            }
+            feedback(e->id, masked, mime);
+            nr->unpin();
+        } else {
+            {
+                tt::ScopedLock l(drop_lock);
+                if (!in.obj) in.id = e->id;
+            }
+            feedback(e->id, 0, std::string());
+        }
+    } else if (over) {   /* over the same target */
+        DWORD eff = over_allowed;
+        if (FAILED(over->t->DragOver(keys, pt, &eff))) eff = 0;
+        DWORD masked = eff & over_allowed;
+        bool changed = false;
+        std::string fb_mime;
+        {
+            tt::ScopedLock l(drop_lock);
+            if (in.obj == over && in.id == e->id && masked != in.effect) {
+                in.effect = masked;
+                fb_mime = in.mime;
+                changed = true;
+            }
+        }
+        if (changed) feedback(e->id, masked, fb_mime);
+        over->unpin();
     }
     if (t) t->Release();
-    if (e->kind == 2 && in.id == e->id) forget_current(true);
+    if (e->kind == 2) forget_current(true, e->id);
     else if (e->kind == 3) {
+        IncomingRefs *drop_obj = nullptr;
+        bool can_drop = false, do_leave = false;
+        DWORD drop_allowed = 0;
+        {
+            tt::ScopedLock l(drop_lock);
+            drop_obj = in.obj;
+            can_drop = drop_obj && drop_obj->t && in.id == e->id && in.effect != 0;
+            do_leave = !can_drop && (in.id == e->id);
+            drop_allowed = in.allowed;
+            in = incoming();
+        }
         DWORD eff = 0;
-        if (in.t && in.id == e->id && in.effect) {
-            eff = in.allowed;
-            if (FAILED(in.t->Drop(in.data, keys & ~MK_LBUTTON, pt, &eff))) eff = 0;
-            eff &= in.allowed;
-            forget_current(false);
-        } else forget_current(in.id == e->id);
+        if (can_drop) {
+            eff = drop_allowed;
+            if (FAILED(drop_obj->t->Drop(drop_obj->data, keys & ~MK_LBUTTON, pt, &eff))) eff = 0;
+            eff &= drop_allowed;
+        } else if (do_leave && drop_obj && drop_obj->t) {
+            drop_obj->t->DragLeave();
+        }
+        if (drop_obj) drop_obj->unpin();
         finish(e->id, eff);
     }
     delete e;

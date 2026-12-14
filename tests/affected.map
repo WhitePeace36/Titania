@@ -2233,3 +2233,11 @@ src/msi_package.cpp       ^(msi|msi_patch|wave_979|wave_1000)\b
 src/msi_product.cpp       ^(msi|msi_patch|wave_979|wave_1000)\b
 src/eventlog.cpp          ^(eventlog|wave_1000)\b
 src/cabinet.cpp           ^(msi|wave_1000)\b
+
+tests/wave_999.c          ^wave_999\b
+src/clipboard.cpp         ^(clipboard|oledrag|wave_999)\b
+src/oleclip.cpp           ^(clipboard|wave_848|wave_999)\b
+src/oledrag.cpp           ^(oledrag|wave_999)\b
+src/menu.cpp              ^(user32ext|user32_585|wave_999)\b
+src/dcomp.cpp             ^(dcomp|wave_999)\b
+src/dcomp_xform.inc       ^(dcomp|wave_999)\b

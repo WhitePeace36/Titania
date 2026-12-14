@@ -710,7 +710,7 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     if (hr < 0 || !e) { CloseClipboard_(); return hr < 0 ? hr : E_FAIL; }
     FORMATETC_ f;
     std::vector<UINT> placed_cfs;
-    for (ULONG got = 0; e->Next(1, &f, &got) == S_OK && got == 1; ) {
+    for (ULONG got = 0; fmts.size() < 4096 && (got = 0, e->Next(1, &f, &got) == S_OK && got == 1); ) {
         if (f.ptd) { api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(f.ptd); f.ptd = nullptr; }
         fmts.push_back(f);
         if (!(f.tymed & (TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_ISTORAGE_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_))) continue;
@@ -726,20 +726,25 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
     K32(GlobalLock, void *(WINAPI *)(HANDLE));
     K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+    K32(GlobalFree, HANDLE (WINAPI *)(HANDLE));
     HANDLE dobj_h = GlobalAlloc_(0x0042, sizeof(HWND));
     if (dobj_h) {
         HWND *hp = (HWND *)GlobalLock_(dobj_h);
-        if (hp) { *hp = w; GlobalUnlock_(dobj_h); }
-        SetClipboardData_(data_object_format(), dobj_h);
+        if (hp) { *hp = w; GlobalUnlock_(dobj_h); SetClipboardData_(data_object_format(), dobj_h); }
+        else GlobalFree_(dobj_h);
     }
     /* "Ole Private Data": the FORMATETCs, so OLE knows how the formats were offered */
     HANDLE priv = GlobalAlloc_(0x0042, 8 + fmts.size() * 16);
     if (priv) {
         uint32_t *p = (uint32_t *)GlobalLock_(priv);
-        p[0] = (uint32_t)fmts.size(); p[1] = 0;
-        for (size_t i = 0; i < fmts.size(); i++) { p[2 + i * 4] = fmts[i].cfFormat; p[3 + i * 4] = fmts[i].dwAspect; p[4 + i * 4] = (uint32_t)fmts[i].lindex; p[5 + i * 4] = fmts[i].tymed; }
-        GlobalUnlock_(priv);
-        SetClipboardData_(ole_private_format(), priv);
+        if (p) {
+            p[0] = (uint32_t)fmts.size(); p[1] = 0;
+            for (size_t i = 0; i < fmts.size(); i++) { p[2 + i * 4] = fmts[i].cfFormat; p[3 + i * 4] = fmts[i].dwAspect; p[4 + i * 4] = (uint32_t)fmts[i].lindex; p[5 + i * 4] = fmts[i].tymed; }
+            GlobalUnlock_(priv);
+            SetClipboardData_(ole_private_format(), priv);
+        } else {
+            GlobalFree_(priv);
+        }
     }
     data->AddRef();
     ClipBox *box = new (std::nothrow) ClipBox(data);

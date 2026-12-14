@@ -68,14 +68,15 @@ struct menu {
     HWND wnd = nullptr;                /* its window while open */
     RECT last_rect = {};               /* last popup screen rect (persists after TrackPopupMenu) */
     bool laid_out = false;
-    int lock_refs = 0;                 /* refs held by parent items or windows (under menu_lock) */
+    int lock_refs = 0;                 /* all live refs: MenuRef + persistent pins (under menu_lock) */
+    int pin_refs = 0;                  /* persistent pins held by parent items or windows (under menu_lock) */
     bool destroyed = false;            /* DestroyMenu called (removed from menu_slots; freed when lock_refs == 0) */
 };
 std::vector<std::pair<HWND, menu *>> win_menus; /* under menu_lock: menus locked by SetMenu */
 constexpr uint32_t MENU_HANDLE_TAG = 0x00A00000u;
 constexpr size_t MAX_MENU_HANDLES = 65536;
 struct menu_slot { menu *m = nullptr; uint8_t gen = 0; };
-pthread_mutex_t menu_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t menu_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 int menu_trackers;                   /* open menu loops and other menu_holds; destroyed menus wait in menu_graveyard until none is left */
 std::vector<menu *> menu_graveyard;
 std::vector<menu_slot> menu_slots;   /* 32-bit handle table: HMENU fits in positive 32-bit LONG */
@@ -98,58 +99,6 @@ std::vector<menu_slot> menu_slots;   /* 32-bit handle table: HMENU fits in posit
 #define MIIM_FTYPE_ 0x100
 
 static inline HMENU menu_handle(const menu *m) { return m ? m->handle : nullptr; }
-static menu *get_menu(HMENU h)
-{
-    uintptr_t raw = (uintptr_t)h;
-    if (!raw || raw > 0x7FFFFFFFu) return nullptr;
-    uint32_t v = (uint32_t)raw;
-    if ((v & 0x00F00003u) != MENU_HANDLE_TAG) return nullptr;
-    size_t idx = (v >> 2) & 0xFFFFu;
-    tt::ScopedLock l(menu_lock);
-    if (idx >= menu_slots.size()) return nullptr;
-    menu *m = menu_slots[idx].m;
-    return (m && m->handle == h) ? m : nullptr;
-}
-static bool menu_alive(menu *m)
-{
-    if (!m) return false;
-    tt::ScopedLock l(menu_lock);
-    if (m->lock_refs > 0) return true;
-    for (const menu_slot &s : menu_slots) if (s.m == m) return true;
-    return false;
-}
-static menu *new_menu(bool popup)
-{
-    tt::ScopedLock l(menu_lock);
-    size_t idx = 0;
-    while (idx < menu_slots.size() && menu_slots[idx].m) idx++;
-    if (idx >= MAX_MENU_HANDLES) return nullptr;
-    if (idx == menu_slots.size()) menu_slots.push_back({});
-    uint8_t gen = (uint8_t)((menu_slots[idx].gen + 1u) & 0x7Fu);
-    if (!gen) gen = 1;
-    menu *m = new menu();
-    m->popup = popup;
-    m->handle = (HMENU)(uintptr_t)(MENU_HANDLE_TAG | ((uint32_t)gen << 24) | ((uint32_t)idx << 2));
-    menu_slots[idx].m = m;
-    menu_slots[idx].gen = gen;
-    return m;
-}
-static menu *claim_menu(HMENU h)
-{
-    uintptr_t raw = (uintptr_t)h;
-    if (!raw || raw > 0x7FFFFFFFu) return nullptr;
-    uint32_t v = (uint32_t)raw;
-    if ((v & 0x00F00003u) != MENU_HANDLE_TAG) return nullptr;
-    size_t idx = (v >> 2) & 0xFFFFu;
-    tt::ScopedLock l(menu_lock);
-    if (idx >= menu_slots.size()) return nullptr;
-    menu *m = menu_slots[idx].m;
-    if (!m || m->handle != h) return nullptr;
-    menu_slots[idx].m = nullptr;
-    return m;
-}
-/* the submenu an item opens; stays locked by the parent item even after DestroyMenu(sub) */
-static menu *sub_of(const item &i) { return i.sub_ref ? i.sub_ref : (i.sub ? get_menu(i.sub) : nullptr); }
 static void free_menu_claimed(menu *m);
 static void menu_add_lock(menu *m)
 {
@@ -168,6 +117,111 @@ static void menu_release_lock(menu *m)
     }
     if (do_free) free_menu_claimed(m);
 }
+static void menu_add_pin(menu *m)
+{
+    if (!m) return;
+    tt::ScopedLock l(menu_lock);
+    m->pin_refs++;
+    m->lock_refs++;
+}
+static void menu_release_pin(menu *m)
+{
+    if (!m) return;
+    bool do_free = false;
+    {
+        tt::ScopedLock l(menu_lock);
+        if (m->pin_refs > 0) m->pin_refs--;
+        if (m->lock_refs > 0) m->lock_refs--;
+        do_free = (m->lock_refs == 0 && m->destroyed);
+    }
+    if (do_free) free_menu_claimed(m);
+}
+struct MenuRef {
+    menu *m = nullptr;
+    MenuRef() = default;
+    explicit MenuRef(menu *p) : m(p) {}   /* adopts an already-incremented lock_refs */
+    MenuRef(const MenuRef &o) : m(o.m) { if (m) menu_add_lock(m); }
+    MenuRef(MenuRef &&o) noexcept : m(o.m) { o.m = nullptr; }
+    MenuRef &operator=(const MenuRef &o)
+    {
+        if (this != &o) {
+            if (o.m) menu_add_lock(o.m);
+            if (m) menu_release_lock(m);
+            m = o.m;
+        }
+        return *this;
+    }
+    MenuRef &operator=(MenuRef &&o) noexcept
+    {
+        if (this != &o) {
+            if (m) menu_release_lock(m);
+            m = o.m;
+            o.m = nullptr;
+        }
+        return *this;
+    }
+    ~MenuRef() { if (m) menu_release_lock(m); }
+    menu *get() const { return m; }
+    menu *operator->() const { return m; }
+    explicit operator bool() const { return m != nullptr; }
+};
+static MenuRef get_menu(HMENU h)
+{
+    uintptr_t raw = (uintptr_t)h;
+    if (!raw || raw > 0x7FFFFFFFu) return {};
+    uint32_t v = (uint32_t)raw;
+    if ((v & 0x00F00003u) != MENU_HANDLE_TAG) return {};
+    size_t idx = (v >> 2) & 0xFFFFu;
+    tt::ScopedLock l(menu_lock);
+    if (idx >= menu_slots.size()) return {};
+    menu *m = menu_slots[idx].m;
+    if (!m || m->handle != h) return {};
+    m->lock_refs++;
+    return MenuRef(m);
+}
+static bool menu_alive(menu *m)
+{
+    if (!m) return false;
+    tt::ScopedLock l(menu_lock);
+    return !m->destroyed || m->pin_refs > 0;
+}
+static MenuRef new_menu(bool popup)
+{
+    tt::ScopedLock l(menu_lock);
+    size_t idx = 0;
+    while (idx < menu_slots.size() && menu_slots[idx].m) idx++;
+    if (idx >= MAX_MENU_HANDLES) return {};
+    if (idx == menu_slots.size()) menu_slots.push_back({});
+    uint8_t gen = (uint8_t)((menu_slots[idx].gen + 1u) & 0x7Fu);
+    if (!gen) gen = 1;
+    menu *m = new menu();
+    m->popup = popup;
+    m->lock_refs = 1;
+    m->handle = (HMENU)(uintptr_t)(MENU_HANDLE_TAG | ((uint32_t)gen << 24) | ((uint32_t)idx << 2));
+    menu_slots[idx].m = m;
+    menu_slots[idx].gen = gen;
+    return MenuRef(m);
+}
+static menu *claim_menu(HMENU h)
+{
+    uintptr_t raw = (uintptr_t)h;
+    if (!raw || raw > 0x7FFFFFFFu) return nullptr;
+    uint32_t v = (uint32_t)raw;
+    if ((v & 0x00F00003u) != MENU_HANDLE_TAG) return nullptr;
+    size_t idx = (v >> 2) & 0xFFFFu;
+    tt::ScopedLock l(menu_lock);
+    if (idx >= menu_slots.size()) return nullptr;
+    menu *m = menu_slots[idx].m;
+    if (!m || m->handle != h) return nullptr;
+    menu_slots[idx].m = nullptr;
+    return m;
+}
+/* the submenu an item opens; stays locked by the parent item even after DestroyMenu(sub) */
+static MenuRef sub_of(const item &i)
+{
+    if (i.sub_ref) { menu_add_lock(i.sub_ref); return MenuRef(i.sub_ref); }
+    return i.sub ? get_menu(i.sub) : MenuRef{};
+}
 static void menu_destroy_claimed(menu *m)
 {
     if (!m) return;
@@ -182,14 +236,17 @@ static void menu_destroy_claimed(menu *m)
 static void free_menu_claimed(menu *m)
 {
     std::vector<item> items;
-    items.swap(m->items);
+    {
+        tt::ScopedLock l(menu_lock);
+        items.swap(m->items);
+    }
     for (item &i : items) {
         menu *sr = i.sub_ref;
         HMENU sh = i.sub;
         i.sub_ref = nullptr;
         i.sub = nullptr;
         if (menu *s = sh ? claim_menu(sh) : nullptr) menu_destroy_claimed(s);
-        if (sr) menu_release_lock(sr);
+        if (sr) menu_release_pin(sr);
     }
     tt::kill_magic(m->magic);
     {   /* an open menu loop may still draw it */
@@ -203,7 +260,7 @@ static void win_menu_set(HWND h, menu *m)
     menu *old = nullptr;
     {
         tt::ScopedLock l(menu_lock);
-        if (m) m->lock_refs++;
+        if (m) { m->pin_refs++; m->lock_refs++; }
         for (size_t k = 0; k < win_menus.size(); k++) {
             if (win_menus[k].first == h) {
                 old = win_menus[k].second;
@@ -215,27 +272,27 @@ static void win_menu_set(HWND h, menu *m)
         if (m) win_menus.push_back({ h, m });
     done:;
     }
-    if (old) menu_release_lock(old);
+    if (old) menu_release_pin(old);
 }
-static menu *win_menu_get(HWND h, HMENU hm)
+static MenuRef win_menu_get(HWND h, HMENU hm)
 {
-    if (menu *m = get_menu(hm)) return m;
-    if (!hm) return nullptr;
+    if (MenuRef m = get_menu(hm)) return m;
+    if (!hm) return {};
     tt::ScopedLock l(menu_lock);
     for (const auto &p : win_menus)
-        if (p.first == h && p.second && p.second->handle == hm) return p.second;
-    return nullptr;
+        if (p.first == h && p.second && p.second->handle == hm) { p.second->lock_refs++; return MenuRef(p.second); }
+    return {};
 }
 constexpr int MAX_MENU_DEPTH = 30;   /* Wine's MAXMENUDEPTH */
-/* may an item of owner open sub: not when sub holds owner (a cycle) or is too deep */
+/* may an item of owner open sub: not when sub holds owner (a cycle) or is too deep (caller holds menu_lock) */
 static bool submenu_ok(const menu *owner, const menu *sub, int depth = 1)
 {
     if (sub == owner || depth > MAX_MENU_DEPTH) return false;
-    for (const item &i : sub->items) if (const menu *s = sub_of(i)) if (!submenu_ok(owner, s, depth + 1)) return false;
+    for (const item &i : sub->items) if (MenuRef s = sub_of(i)) if (!submenu_ok(owner, s.get(), depth + 1)) return false;
     return true;
 }
 /* MF_BYCOMMAND searches submenus too, and takes an item that opens a submenu only when nothing else has the ID
- * (its ID is its submenu's handle); *owner gets the menu holding the item */
+ * (its ID is its submenu's handle); *owner gets the menu holding the item (caller holds menu_lock) */
 static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, int *index = nullptr, int depth = 0)
 {
     if (bypos) {
@@ -249,8 +306,8 @@ static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, in
         item &i = m->items[k];
         /* only live submenus: a destroyed one's items are gone for command lookups (GetMenuState by command: -1),
          * though the item keeps it locked for menu tracking (sub_of) */
-        menu *live = i.sub ? get_menu(i.sub) : nullptr;
-        if (menu *s = depth < 2 * MAX_MENU_DEPTH ? live : nullptr) if (item *r = find_item(s, pos, false, owner, index, depth + 1)) return r;
+        MenuRef live = i.sub ? get_menu(i.sub) : MenuRef{};
+        if (menu *s = depth < 2 * MAX_MENU_DEPTH ? live.get() : nullptr) if (item *r = find_item(s, pos, false, owner, index, depth + 1)) return r;
         if (i.id != pos) continue;
         if (i.sub) { if (!popup) popup = &i; continue; }
         popup = &i;
@@ -260,8 +317,8 @@ static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, in
     if (popup && index) *index = (int)(popup - m->items.data());
     return popup;
 }
-static WINAPI HMENU tt_CreateMenu(void) { return menu_handle(new_menu(false)); }
-static WINAPI HMENU tt_CreatePopupMenu(void) { return menu_handle(new_menu(true)); }
+static WINAPI HMENU tt_CreateMenu(void) { MenuRef m = new_menu(false); return menu_handle(m.get()); }
+static WINAPI HMENU tt_CreatePopupMenu(void) { MenuRef m = new_menu(true); return menu_handle(m.get()); }
 static WINAPI BOOL tt_IsMenu(HMENU h) { if (!get_menu(h)) { tt_set_last_error(1401); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_DestroyMenu(HMENU h)
 {
@@ -280,9 +337,10 @@ static size_t insert_at(const menu *m, size_t at)
 static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text);   /* below set_info */
 static WINAPI BOOL tt_AppendMenuW(HMENU h, UINT flags, UINT_PTR id, LPCWSTR text)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    return insert_flags(m, (UINT)-1, flags & ~MF_BYPOSITION_, id, text);
+    tt::ScopedLock l(menu_lock);
+    return insert_flags(m.get(), (UINT)-1, flags & ~MF_BYPOSITION_, id, text);
 }
 static WINAPI BOOL tt_AppendMenuA(HMENU h, UINT flags, UINT_PTR id, LPCSTR text)
 {
@@ -291,9 +349,10 @@ static WINAPI BOOL tt_AppendMenuA(HMENU h, UINT flags, UINT_PTR id, LPCSTR text)
 }
 static WINAPI BOOL tt_InsertMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCWSTR text)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    return insert_flags(m, pos, flags, id, text);
+    tt::ScopedLock l(menu_lock);
+    return insert_flags(m.get(), pos, flags, id, text);
 }
 static WINAPI BOOL tt_InsertMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)
 {
@@ -302,51 +361,67 @@ static WINAPI BOOL tt_InsertMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
 }
 static bool remove_item(HMENU h, UINT pos, UINT flags, bool destroy)
 {
-    menu *m = get_menu(h), *o; int k;
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return false; }
-    item *i = find_item(m, pos, flags & MF_BYPOSITION_, &o, &k);
-    if (!i) return false;
-    HMENU sub = i->sub;
-    menu *sub_ref = i->sub_ref;
-    o->items.erase(o->items.begin() + k);
-    o->laid_out = false;
+    HMENU sub = nullptr;
+    menu *sub_ref = nullptr;
+    {
+        tt::ScopedLock l(menu_lock);
+        menu *o; int k;
+        item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_, &o, &k);
+        if (!i) return false;
+        sub = i->sub;
+        sub_ref = i->sub_ref;
+        o->items.erase(o->items.begin() + k);
+        o->laid_out = false;
+    }
     if (menu *s = destroy && sub ? claim_menu(sub) : nullptr) menu_destroy_claimed(s);
-    if (sub_ref) menu_release_lock(sub_ref);
+    if (sub_ref) menu_release_pin(sub_ref);
     return true;
 }
 static WINAPI BOOL tt_RemoveMenu(HMENU h, UINT pos, UINT flags) { return remove_item(h, pos, flags, false); }
 static WINAPI BOOL tt_DeleteMenu(HMENU h, UINT pos, UINT flags) { return remove_item(h, pos, flags, true); }
-static WINAPI int tt_GetMenuItemCount(HMENU h) { menu *m = get_menu(h); if (!m) { tt_set_last_error(1401); return -1; } return (int)m->items.size(); }
+static WINAPI int tt_GetMenuItemCount(HMENU h)
+{
+    MenuRef m = get_menu(h);
+    if (!m) { tt_set_last_error(1401); return -1; }
+    tt::ScopedLock l(menu_lock);
+    return (int)m->items.size();
+}
 static WINAPI UINT tt_GetMenuItemID(HMENU h, int pos)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return (UINT)-1; }
+    tt::ScopedLock l(menu_lock);
     if (pos < 0 || (size_t)pos >= m->items.size()) return (UINT)-1;
     return m->items[pos].sub ? (UINT)-1 : m->items[pos].id;
 }
 static WINAPI HMENU tt_GetSubMenu(HMENU h, int pos)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return nullptr; }
+    tt::ScopedLock l(menu_lock);
     if (pos < 0 || (size_t)pos >= m->items.size()) return nullptr;
     return m->items[pos].sub;
 }
 static WINAPI UINT tt_GetMenuState(HMENU h, UINT pos, UINT flags)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return (UINT)-1; }
-    item *i = find_item(m, pos, flags & MF_BYPOSITION_);
+    tt::ScopedLock l(menu_lock);
+    item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
     if (!i) return (UINT)-1;
-    menu *sub = i->sub ? get_menu(i->sub) : nullptr;
+    MenuRef sub = i->sub ? get_menu(i->sub) : MenuRef{};
     if (i->sub && !sub) return (UINT)-1;   /* destroyed */
     if (sub) return ((UINT)sub->items.size() << 8) | MF_POPUP_ | (i->state & 0xFF) | (i->type & 0xFF);
     return i->state | i->type;
 }
 static WINAPI DWORD tt_CheckMenuItem(HMENU h, UINT pos, UINT flags)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return (DWORD)-1; }
-    item *i = find_item(m, pos, flags & MF_BYPOSITION_);
+    tt::ScopedLock l(menu_lock);
+    item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
     if (!i) return (DWORD)-1;
     DWORD old = i->state & 8;
     i->state = (i->state & ~8u) | (flags & 8);
@@ -354,9 +429,10 @@ static WINAPI DWORD tt_CheckMenuItem(HMENU h, UINT pos, UINT flags)
 }
 static WINAPI BOOL tt_EnableMenuItem(HMENU h, UINT pos, UINT flags)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return -1; }
-    item *i = find_item(m, pos, flags & MF_BYPOSITION_);
+    tt::ScopedLock l(menu_lock);
+    item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
     if (!i) return -1;
     BOOL old = (BOOL)(i->state & 3);
     i->state = (i->state & ~3u) | (flags & 3);
@@ -364,8 +440,10 @@ static WINAPI BOOL tt_EnableMenuItem(HMENU h, UINT pos, UINT flags)
 }
 static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT check, UINT flags)
 {
-    menu *m = get_menu(h), *o = nullptr; int kf = 0;
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
+    tt::ScopedLock l(menu_lock);
+    menu *o = nullptr; int kf = 0;
     bool bypos = (flags & MF_BYPOSITION_) != 0;
     if (bypos) {
         if (first > last || first >= m->items.size()) return FALSE;
@@ -381,8 +459,8 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
     }
     if (first > last) return FALSE;
     /* MF_BYCOMMAND: locate the menu containing first (or any item in [first, last] if first isn't exact) */
-    if (!find_item(m, first, false, &o, &kf)) {
-        if (!find_item(m, check, false, &o, &kf)) return FALSE;
+    if (!find_item(m.get(), first, false, &o, &kf)) {
+        if (!find_item(m.get(), check, false, &o, &kf)) return FALSE;
     }
     bool checked = false;
     for (item &i : o->items) {
@@ -396,23 +474,30 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
 }
 static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT flags)
 {
-    menu *m = get_menu(h);
-    item *i = m ? find_item(m, pos, flags & MF_BYPOSITION_) : nullptr;
-    if (!i) return 0;
-    int len = (int)i->text.size();
+    MenuRef m = get_menu(h);
+    if (!m) return 0;
+    std::u16string text;
+    {
+        tt::ScopedLock l(menu_lock);
+        item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
+        if (!i) return 0;
+        text = i->text;
+    }
+    int len = (int)text.size();
     if (!buf || n <= 0) return len;
     if (len > n - 1) len = n - 1;
-    memcpy(buf, i->text.data(), (size_t)len * 2); buf[len] = 0;
+    memcpy(buf, text.data(), (size_t)len * 2); buf[len] = 0;
     return len;
 }
 static WINAPI BOOL tt_SetMenuDefaultItem(HMENU h, UINT pos, UINT bypos)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
+    tt::ScopedLock l(menu_lock);
     for (item &i : m->items) i.state &= ~0x1000u;
     m->def = pos; m->def_bypos = bypos;
     if (pos == (UINT)-1) return TRUE;
-    item *i = find_item(m, pos, bypos);
+    item *i = find_item(m.get(), pos, bypos);
     if (!i) return FALSE;
     i->state |= 0x1000;   /* MFS_DEFAULT */
     return TRUE;
@@ -420,8 +505,9 @@ static WINAPI BOOL tt_SetMenuDefaultItem(HMENU h, UINT pos, UINT bypos)
 static WINAPI UINT tt_GetMenuDefaultItem(HMENU h, UINT bypos, UINT flags)
 {
     (void)flags;
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return (UINT)-1; }
+    tt::ScopedLock l(menu_lock);
     for (size_t k = 0; k < m->items.size(); k++)
         if (m->items[k].state & 0x1000) return bypos ? (UINT)k : m->items[k].id;
     return (UINT)-1;
@@ -462,14 +548,14 @@ static bool set_info(menu *owner, item *i, const MII *mi, bool ansi)
     if (f & MIIM_STATE_) i->state = mi->fState & MF_STATEMASK_;
     if (f & MIIM_ID_) i->id = mi->wID;
     if (f & MIIM_SUBMENU_) {
-        menu *sub = mi->hSubMenu ? get_menu(mi->hSubMenu) : nullptr;
+        MenuRef sub = mi->hSubMenu ? get_menu(mi->hSubMenu) : MenuRef{};
         if (mi->hSubMenu && !sub) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-        if (sub && !submenu_ok(owner, sub)) return false;
+        if (sub && !submenu_ok(owner, sub.get())) return false;
         menu *old_ref = i->sub_ref;
         i->sub = mi->hSubMenu;
-        i->sub_ref = sub;
-        if (sub) { menu_add_lock(sub); sub->popup = true; }
-        if (old_ref) menu_release_lock(old_ref);
+        i->sub_ref = sub.get();
+        if (sub) { menu_add_pin(sub.get()); sub->popup = true; }
+        if (old_ref) menu_release_pin(old_ref);
     }
     if (f & MIIM_CHECKMARKS_) { i->checked = mi->hbmpChecked; i->unchecked = mi->hbmpUnchecked; }
     if (f & MIIM_DATA_) i->data = mi->dwItemData;
@@ -521,24 +607,32 @@ static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR
 }
 static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCWSTR text)
 {
-    menu *m = get_menu(h), *o; int k;
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    if (!find_item(m, pos, flags & MF_BYPOSITION_, &o, &k)) {
-        if (!(flags & MF_BYPOSITION_) && pos == 0xF130 /* SC_TASKLIST */) return TRUE;
-        tt_set_last_error(1456 /* ERROR_MENU_ITEM_NOT_FOUND */); return FALSE;
+    HMENU old = nullptr, new_sub = nullptr;
+    menu *old_ref = nullptr;
+    bool clear_sub = false;
+    {
+        tt::ScopedLock l(menu_lock);
+        menu *o; int k;
+        if (!find_item(m.get(), pos, flags & MF_BYPOSITION_, &o, &k)) {
+            if (!(flags & MF_BYPOSITION_) && pos == 0xF130 /* SC_TASKLIST */) return TRUE;
+            tt_set_last_error(1456 /* ERROR_MENU_ITEM_NOT_FOUND */); return FALSE;
+        }
+        MII mi = flags_info(flags, id, text);
+        new_sub = mi.hSubMenu;
+        item &i = o->items[k];
+        old = i.sub;
+        old_ref = i.sub_ref;
+        clear_sub = !(mi.fMask & MIIM_SUBMENU_);
+        if (clear_sub) { i.sub = nullptr; i.sub_ref = nullptr; }
+        if (!set_info(o, &i, &mi, false)) {
+            if (clear_sub) { i.sub = old; i.sub_ref = old_ref; }
+            return FALSE;
+        }
     }
-    MII mi = flags_info(flags, id, text);
-    item &i = o->items[k];
-    HMENU old = i.sub;
-    menu *old_ref = i.sub_ref;
-    bool clear_sub = !(mi.fMask & MIIM_SUBMENU_);
-    if (clear_sub) { i.sub = nullptr; i.sub_ref = nullptr; }
-    if (!set_info(o, &i, &mi, false)) {
-        if (clear_sub) { i.sub = old; i.sub_ref = old_ref; }
-        return FALSE;
-    }
-    if (old && old != mi.hSubMenu) tt_DestroyMenu(old);   /* MSDN: the replaced submenu is destroyed */
-    if (clear_sub && old_ref) menu_release_lock(old_ref);
+    if (old && old != new_sub) tt_DestroyMenu(old);   /* MSDN: the replaced submenu is destroyed */
+    if (clear_sub && old_ref) menu_release_pin(old_ref);
     return TRUE;
 }
 /* What Windows answers (Wine user32:menu test_menu_iteminfo, win32u get_menu_item_info): MIIM_TYPE excludes the
@@ -613,11 +707,16 @@ static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
 {
     MII t;
     if (!mii_in(mi, &t, false)) return FALSE;
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    item *i = find_item(m, pos, bypos);
-    if (!i) { tt_set_last_error(1456); return FALSE; }
-    get_info(i, &t, ansi);
+    item snap;
+    {
+        tt::ScopedLock l(menu_lock);
+        item *i = find_item(m.get(), pos, bypos);
+        if (!i) { tt_set_last_error(1456); return FALSE; }
+        snap = *i;
+    }
+    get_info(&snap, &t, ansi);
     t.cbSize = mi->cbSize;
     memcpy(mi, &t, mi->cbSize);
     return TRUE;
@@ -626,12 +725,13 @@ static BOOL mii_insert(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
 {
     MII t;
     if (!mii_in(mi, &t, true)) return FALSE;
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
+    tt::ScopedLock l(menu_lock);
     size_t at = m->items.size();
-    menu *o = m; int k;
+    menu *o = m.get(); int k;
     if (bypos) at = std::min((size_t)pos, at);
-    else if (find_item(m, pos, false, &o, &k)) at = (size_t)k;
+    else if (find_item(m.get(), pos, false, &o, &k)) at = (size_t)k;
     item it;
     if (!set_info(o, &it, &t, ansi)) return FALSE;
     insert_item(o, at, it);
@@ -641,9 +741,11 @@ static BOOL mii_set(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
 {
     MII t;
     if (!mii_in(mi, &t, true)) return FALSE;
-    menu *m = get_menu(h), *o = nullptr;
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    item *i = find_item(m, pos, bypos, &o);
+    tt::ScopedLock l(menu_lock);
+    menu *o = nullptr;
+    item *i = find_item(m.get(), pos, bypos, &o);
     if (!i) {
         if (!bypos && pos == 0xF130 /* SC_TASKLIST */) return TRUE;
         tt_set_last_error(1456); return FALSE;
@@ -662,27 +764,37 @@ typedef struct { DWORD cbSize, fMask, dwStyle; UINT cyMax; HANDLE hbrBack; DWORD
 static WINAPI BOOL tt_GetMenuInfo(HMENU h, MENUINFO_ *mi)
 {
     if (!mi || mi->cbSize != sizeof *mi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    if (mi->fMask & 0x10) mi->dwStyle = m->style;          /* MIM_STYLE */
-    if (mi->fMask & 0x01) mi->cyMax = m->maxheight;        /* MIM_MAXHEIGHT */
-    if (mi->fMask & 0x02) mi->hbrBack = m->back;           /* MIM_BACKGROUND */
-    if (mi->fMask & 0x04) mi->dwContextHelpID = m->help;   /* MIM_HELPID */
-    if (mi->fMask & 0x08) mi->dwMenuData = m->mdata;       /* MIM_MENUDATA */
+    DWORD style, help; UINT maxheight; HANDLE back; ULONG_PTR mdata;
+    {
+        tt::ScopedLock l(menu_lock);
+        style = m->style; maxheight = m->maxheight; back = m->back; help = m->help; mdata = m->mdata;
+    }
+    if (mi->fMask & 0x10) mi->dwStyle = style;          /* MIM_STYLE */
+    if (mi->fMask & 0x01) mi->cyMax = maxheight;        /* MIM_MAXHEIGHT */
+    if (mi->fMask & 0x02) mi->hbrBack = back;           /* MIM_BACKGROUND */
+    if (mi->fMask & 0x04) mi->dwContextHelpID = help;   /* MIM_HELPID */
+    if (mi->fMask & 0x08) mi->dwMenuData = mdata;       /* MIM_MENUDATA */
     return TRUE;
 }
 static WINAPI BOOL tt_SetMenuInfo(HMENU h, const MENUINFO_ *mi)
 {
     if (!mi || mi->cbSize != sizeof *mi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    if (mi->fMask & 0x10) m->style = mi->dwStyle;
-    if (mi->fMask & 0x01) m->maxheight = mi->cyMax;
-    if (mi->fMask & 0x02) m->back = mi->hbrBack;
-    if (mi->fMask & 0x04) m->help = mi->dwContextHelpID;
-    if (mi->fMask & 0x08) m->mdata = mi->dwMenuData;
-    if ((mi->fMask & 0x80000000) && (mi->fMask & 0x10))   /* MIM_APPLYTOSUBMENUS */
-        for (item &i : m->items) if (i.sub) tt_SetMenuInfo(i.sub, mi);
+    std::vector<HMENU> subs;
+    {
+        tt::ScopedLock l(menu_lock);
+        if (mi->fMask & 0x10) m->style = mi->dwStyle;
+        if (mi->fMask & 0x01) m->maxheight = mi->cyMax;
+        if (mi->fMask & 0x02) m->back = mi->hbrBack;
+        if (mi->fMask & 0x04) m->help = mi->dwContextHelpID;
+        if (mi->fMask & 0x08) m->mdata = mi->dwMenuData;
+        if ((mi->fMask & 0x80000000) && (mi->fMask & 0x10))   /* MIM_APPLYTOSUBMENUS */
+            for (const item &i : m->items) if (i.sub) subs.push_back(i.sub);
+    }
+    for (HMENU s : subs) tt_SetMenuInfo(s, mi);
     return TRUE;
 }
 static WINAPI HMENU tt_GetMenu(HWND h)
@@ -700,10 +812,10 @@ static WINAPI BOOL tt_SetMenu(HWND h, HMENU m)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    menu *mm = m ? get_menu(m) : nullptr;
+    MenuRef mm = m ? get_menu(m) : MenuRef{};
     if (m && !mm) { tt_set_last_error(1401); return FALSE; }
     w->menu = m;
-    win_menu_set(h, mm);
+    win_menu_set(h, mm.get());
     tt_window_frame_changed(h);   /* the menu bar takes (or leaves) its place above the client area */
     return TRUE;
 }
@@ -718,7 +830,8 @@ static pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<HWND, HMENU>> sys;
 void tt_menu_window_attach(HWND h, HMENU hm)
 {
-    if (h && hm) win_menu_set(h, get_menu(hm));
+    MenuRef mm = hm ? get_menu(hm) : MenuRef{};
+    if (h && mm) win_menu_set(h, mm.get());
 }
 void tt_menu_window_destroyed(HWND h, HMENU menu)
 {
@@ -753,7 +866,8 @@ static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
     tt_AppendMenuW(m, 0, 0xF030, (LPCWSTR)u"Ma&ximize");
     tt_AppendMenuW(m, MF_SEPARATOR_, 0, nullptr);
     tt_AppendMenuW(m, 0, 0xF060, (LPCWSTR)u"&Close\tAlt+F4");
-    if (menu *mm = get_menu(m)) {
+    if (MenuRef mm = get_menu(m)) {
+        tt::ScopedLock l(menu_lock);
         mm->style |= 0x04000000u /* MNS_CHECKORBMP */;
         for (item &it : mm->items) {
             if (it.id == 0xF120) it.bmp = (HANDLE)9;       /* HBMMENU_POPUP_RESTORE */
@@ -781,13 +895,16 @@ static const WORD *load_items(menu *m, const WORD *p, const WORD *end, int depth
         while (p < end && *p) text += (char16_t)*p++;
         p++;
         if (p > end) return end;
-        menu *sub = nullptr;
+        MenuRef sub;
         if (flags & MF_POPUP_) {
             if (depth >= MAX_MENU_DEPTH || !(sub = new_menu(true))) return end;
-            p = load_items(sub, p, end, depth + 1);
-            id = (UINT_PTR)menu_handle(sub);
+            p = load_items(sub.get(), p, end, depth + 1);
+            id = (UINT_PTR)menu_handle(sub.get());
         }
-        insert_flags(m, (UINT)-1, flags & ~0x80u, id, text.empty() && !sub ? nullptr : (const WCHAR *)text.c_str());
+        {
+            tt::ScopedLock l(menu_lock);
+            insert_flags(m, (UINT)-1, flags & ~0x80u, id, text.empty() && !sub ? nullptr : (const WCHAR *)text.c_str());
+        }
         if (flags & 0x80) return p;   /* MF_END */
     }
 }
@@ -807,13 +924,16 @@ static const BYTE *load_items_ex(menu *m, const BYTE *p, const BYTE *end, int de
         if (!text.empty() || res & 1) mi.dwTypeData = (LPWSTR)text.c_str();
         if (res & 1) {   /* a popup: a help id, then its items */
             p = (const BYTE *)(((uintptr_t)p + 3) & ~(uintptr_t)3);
-            menu *sub = depth < MAX_MENU_DEPTH && end - p >= 4 ? new_menu(true) : nullptr;
+            MenuRef sub = depth < MAX_MENU_DEPTH && end - p >= 4 ? new_menu(true) : MenuRef{};
             if (!sub) return end;
-            p = load_items_ex(sub, p + 4, end, depth + 1);
-            mi.fMask |= MIIM_SUBMENU_; mi.hSubMenu = menu_handle(sub);
+            p = load_items_ex(sub.get(), p + 4, end, depth + 1);
+            mi.fMask |= MIIM_SUBMENU_; mi.hSubMenu = menu_handle(sub.get());
         }
-        item it;
-        if (set_info(m, &it, &mi, false)) m->items.push_back(it);
+        {
+            tt::ScopedLock l(menu_lock);
+            item it;
+            if (set_info(m, &it, &mi, false)) m->items.push_back(it);
+        }
         if (res & 0x80) return p;
     }
 }
@@ -821,11 +941,11 @@ static HMENU menu_from_template(const void *t, size_t size)
 {
     const WORD *w = (const WORD *)t;
     if (size < 4 || w[1] > size - 4) return nullptr;
-    menu *m = new_menu(false);
+    MenuRef m = new_menu(false);
     if (!m) return nullptr;
-    if (w[0] == 1) load_items_ex(m, (const BYTE *)t + 4 + w[1], (const BYTE *)t + size);
-    else load_items(m, w + 2 + w[1] / 2, (const WORD *)((const BYTE *)t + (size & ~(size_t)1)));
-    return menu_handle(m);
+    if (w[0] == 1) load_items_ex(m.get(), (const BYTE *)t + 4 + w[1], (const BYTE *)t + size);
+    else load_items(m.get(), w + 2 + w[1] / 2, (const WORD *)((const BYTE *)t + (size & ~(size_t)1)));
+    return menu_handle(m.get());
 }
 static WINAPI HMENU tt_LoadMenuW(HINSTANCE inst, LPCWSTR name)
 {
@@ -907,7 +1027,27 @@ int menu_avechar(HDC dc)
     LONG tm[16] = {};
     return (GetTextMetricsW_ && GetTextMetricsW_(dc, tm) && tm[5] > 0) ? (int)tm[5] : 6;
 }
-SIZE measure_owner(HWND owner, item &i)
+bool copy_item(menu *m, int idx, item *out)
+{
+    if (!m || idx < 0) return false;
+    tt::ScopedLock l(menu_lock);
+    if ((size_t)idx >= m->items.size()) return false;
+    *out = m->items[(size_t)idx];
+    return true;
+}
+size_t item_count(menu *m)
+{
+    if (!m) return 0;
+    tt::ScopedLock l(menu_lock);
+    return m->items.size();
+}
+std::vector<item> snap_items(menu *m)
+{
+    if (!m) return {};
+    tt::ScopedLock l(menu_lock);
+    return m->items;
+}
+SIZE measure_owner(HWND owner, const item &i)
 {
     UI("user32", GetDialogBaseUnits, LONG (WINAPI *)(void));
     UINT def_h = GetDialogBaseUnits_ ? (UINT)((DWORD)GetDialogBaseUnits_() >> 16) : 16u;
@@ -919,20 +1059,22 @@ SIZE measure_owner(HWND owner, item &i)
 /* menu bar: item rectangles relative to the bar's top-left; the bar's height */
 int layout_bar(menu *m, HWND owner, int width)
 {
-    if (!m || m->items.empty()) return 0;
+    if (!m || !item_count(m)) return 0;
     measure_dc md;
     int ave = menu_avechar(md.dc);
     int rowh = metric(15 /* SM_CYMENU */), x = 0, y = 0;
     size_t row_start = 0, just = (size_t)-1;
     auto finish_row = [&](size_t end) {
         if (just == (size_t)-1 || just >= end) return;
+        tt::ScopedLock l(menu_lock);
         end = std::min(end, m->items.size());
-        if (!end) return;
+        if (!end || just >= end) return;
         int shift = width - m->items[end - 1].rect.right;   /* the right-justified rest of the row goes to the edge */
         if (shift > 0) for (size_t k = just; k < end; k++) { m->items[k].rect.left += shift; m->items[k].rect.right += shift; }
     };
-    for (size_t k = 0; k < m->items.size(); k++) {
-        item &i = m->items[k];
+    for (size_t k = 0; ; k++) {
+        item i;
+        if (!copy_item(m, (int)k, &i)) break;
         int w;
         const UINT type = i.type;   /* (the handler of measure_owner's message may change the items) */
         if (owner_drawn(i)) { SIZE s = measure_owner(owner, i); w = s.cx + 2 * ave; }
@@ -944,12 +1086,18 @@ int layout_bar(menu *m, HWND owner, int width)
             x = 0; y += rowh; row_start = k; just = (size_t)-1;
         }
         if ((type & MFT_RIGHTJUSTIFY_) && just == (size_t)-1) just = k;
-        if (k >= m->items.size()) break;
-        m->items[k].rect = { x, y, x + w, y + (rowh > 1 ? rowh - 1 : rowh) };
+        {
+            tt::ScopedLock l(menu_lock);
+            if (k >= m->items.size()) break;
+            m->items[k].rect = { x, y, x + w, y + (rowh > 1 ? rowh - 1 : rowh) };
+        }
         x += w;
     }
-    finish_row(m->items.size());
-    m->laid_out = true;
+    finish_row(item_count(m));
+    {
+        tt::ScopedLock l(menu_lock);
+        m->laid_out = true;
+    }
     return y + rowh;
 }
 /* popup: item rectangles relative to the popup window; its size */
@@ -959,11 +1107,15 @@ void layout_popup(menu *m, HWND owner)
     int ave = menu_avechar(md.dc);
     int ih = item_height(md.dc), x = BORDER, y = BORDER, colw = 0, maxy = BORDER;
     size_t col_start = 0;
-    auto finish_col = [&](size_t end) { for (size_t k = col_start; k < std::min(end, m->items.size()); k++) m->items[k].rect.right = m->items[k].rect.left + colw; };
+    auto finish_col = [&](size_t end) {
+        tt::ScopedLock l(menu_lock);
+        for (size_t k = col_start; k < std::min(end, m->items.size()); k++) m->items[k].rect.right = m->items[k].rect.left + colw;
+    };
     int accel_w = 0;   /* accelerators line up in one column */
-    for (item &i : m->items) if (!owner_drawn(i) && !is_sep(i) && !item_bitmap(i)) { int a = text_width(md.dc, accel(i)); if (a > accel_w) accel_w = a; }
-    for (size_t k = 0; k < m->items.size(); k++) {
-        item &i = m->items[k];
+    for (const item &i : snap_items(m)) if (!owner_drawn(i) && !is_sep(i) && !item_bitmap(i)) { int a = text_width(md.dc, accel(i)); if (a > accel_w) accel_w = a; }
+    for (size_t k = 0; ; k++) {
+        item i;
+        if (!copy_item(m, (int)k, &i)) break;
         if (i.type & (MFT_MENUBREAK_ | MFT_MENUBARBREAK_)) {
             if (k) { finish_col(k); x += colw + 4; y = BORDER; colw = 0; col_start = k; }
             else x += 4;
@@ -973,13 +1125,17 @@ void layout_popup(menu *m, HWND owner)
         else if (is_sep(i)) { w = CHECK_W + ARROW_W; h = SEP_H; }
         else if (HANDLE b = item_bitmap(i)) { SIZE s = bitmap_size(b); w = CHECK_W + s.cx + ARROW_W; h = s.cy > ih ? s.cy : ih; if (!i.text.empty()) w += text_width(md.dc, label(i)) + 4; }
         else { w = CHECK_W + text_width(md.dc, label(i)) + (accel_w ? ACCEL_GAP + accel_w : 0) + ARROW_W; h = ih; }
-        if (k >= m->items.size()) break;   /* removed by measure_owner's handler */
-        m->items[k].rect = { x, y, x + w, y + h };
+        {
+            tt::ScopedLock l(menu_lock);
+            if (k >= m->items.size()) break;   /* removed by measure_owner's handler */
+            m->items[k].rect = { x, y, x + w, y + h };
+        }
         y += h;
         if (w > colw) colw = w;
         if (y > maxy) maxy = y;
     }
-    finish_col(m->items.size());
+    finish_col(item_count(m));
+    tt::ScopedLock l(menu_lock);
     m->width = x + colw + BORDER;
     m->height = maxy + BORDER;
     if (m->items.empty()) { m->width = 2 * BORDER + CHECK_W + ARROW_W; m->height = 2 * BORDER + ih / 2; }
@@ -1012,7 +1168,7 @@ void draw_bitmap(HDC dc, HANDLE b, int x, int y, int w, int h)
     gdi(dc).blit(x, y, w, h, mem, 0, 0);
     gdi(mem).select(o); DeleteDC_(mem);
 }
-void draw_owner(HWND owner, HDC dc, menu *m, item &i, const RECT &r, bool sel)
+void draw_owner(HWND owner, HDC dc, menu *m, const item &i, const RECT &r, bool sel)
 {
     DRAWITEMSTRUCT_ dis = { 1 /* ODT_MENU */, 0, i.id, 1 /* ODA_DRAWENTIRE */, 0, (HWND)menu_handle(m), dc, r, i.data };
     if (sel) dis.itemState |= 1;                         /* ODS_SELECTED */
@@ -1035,8 +1191,9 @@ void paint_bar_items(menu *m, HWND owner, HDC dc, POINT org, int sel)
 {
     gdi g(dc);
     HANDLE of = g.select(default_font());
-    for (size_t k = 0; k < m->items.size(); k++) {
-        item &i = m->items[k];
+    for (size_t k = 0; ; k++) {
+        item i;
+        if (!copy_item(m, (int)k, &i)) break;
         RECT r = { i.rect.left + org.x, i.rect.top + org.y, i.rect.right + org.x, i.rect.bottom + org.y };
         if (rect_empty(r)) continue;
         bool hi = (int)k == sel || (i.state & MFS_HILITE_);
@@ -1050,17 +1207,20 @@ void paint_bar_items(menu *m, HWND owner, HDC dc, POINT org, int sel)
 void paint_popup(menu *m, HWND owner, HDC dc, int sel)
 {
     gdi g(dc);
-    RECT all = { 0, 0, m->width, m->height };
-    g.fill(all, m->back ? m->back : sysbrush(COLOR_MENU));
+    int mw, mh; HANDLE mback;
+    { tt::ScopedLock l(menu_lock); mw = m->width; mh = m->height; mback = m->back; }
+    RECT all = { 0, 0, mw, mh };
+    g.fill(all, mback ? mback : sysbrush(COLOR_MENU));
     g.edge(all, 0x5 /* EDGE_RAISED */, 0xF /* BF_RECT */);
     HANDLE of = g.select(default_font());
-    for (size_t k = 0; k < m->items.size(); k++) {
-        item &i = m->items[k];
+    for (size_t k = 0; ; k++) {
+        item i;
+        if (!copy_item(m, (int)k, &i)) break;
         RECT r = i.rect;
         bool hi = (int)k == sel && !is_sep(i);
         if (owner_drawn(i)) { draw_owner(owner, dc, m, i, r, hi); continue; }
         if (is_sep(i)) { RECT s = { r.left + 1, r.top + SEP_H / 2, r.right - 1, r.top + SEP_H / 2 + 2 }; g.edge(s, 0x2 | 0x4 /* EDGE_ETCHED */, 0x2 /* BF_TOP */); continue; }
-        g.fill(r, hi ? sysbrush(COLOR_HIGHLIGHT) : (m->back ? m->back : sysbrush(COLOR_MENU)));
+        g.fill(r, hi ? sysbrush(COLOR_HIGHLIGHT) : (mback ? mback : sysbrush(COLOR_MENU)));
         DWORD fg = grayed(i) ? syscolor(COLOR_GRAYTEXT) : syscolor(hi ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT);
         RECT chk = { r.left, r.top, r.left + CHECK_W, r.bottom };
         HANDLE cb = (i.state & MF_CHECKED_) ? i.checked : i.unchecked;
@@ -1093,7 +1253,7 @@ void paint_popup(menu *m, HWND owner, HDC dc, int sel)
 
 /* ------------------------------------------------------------------ tracking */
 
-struct level { menu *m; HWND wnd; int sel; };
+struct level { MenuRef m; HWND wnd = nullptr; int sel = -1; };
 struct menu_hold {   /* menus destroyed while one exists stay allocated until it goes */
     menu_hold() { tt::ScopedLock l(menu_lock); menu_trackers++; }
     ~menu_hold()
@@ -1111,19 +1271,43 @@ struct tracker {
     menu_hold hold;
     HWND owner = nullptr;          /* gets the notifications and the command */
     HWND barwnd = nullptr;         /* the window whose menu bar is tracked, or none (TrackPopupMenu) */
-    menu *bar = nullptr;
+    MenuRef bar;
     int bar_sel = -1;
     std::vector<level> pops;       /* open popups, outermost first */
-    menu *uninit_m = nullptr;      /* popup currently in WM_UNINITMENUPOPUP (visible to GetMenuBarInfo) */
+    MenuRef uninit_m;              /* popup currently in WM_UNINITMENUPOPUP (visible to GetMenuBarInfo) */
     HWND uninit_wnd = nullptr;
     UINT flags = 0;                /* TPM_* */
     bool done = false, execute = false;
-    UINT cmd = 0; menu *cmd_menu = nullptr; int cmd_pos = -1;
+    UINT cmd = 0; MenuRef cmd_menu; int cmd_pos = -1;
     RECT exclude = {};
 };
 thread_local tracker *cur;
 static DWORD menu_mode_tid;
 static DWORD menu_mode_flags;
+
+template <class F>
+bool seh_run(F &&fn)
+{
+    struct Wrap { F *f; } w = { &fn };
+    DWORD code = 0;
+    return tt_seh_guard([](void *a) { (*((Wrap *)a)->f)(); }, &w, nullptr, nullptr, &code);
+}
+void cleanup_aborted(tracker *t, tracker *outer, DWORD prev_tid, DWORD prev_flags)
+{
+    UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+    while (!t->pops.empty()) {
+        level l = t->pops.back();
+        t->pops.pop_back();
+        if (l.m) l.m->wnd = nullptr;
+        if (l.wnd) seh_run([&]() { DestroyWindow_(l.wnd); });
+    }
+    t->uninit_m = {};
+    t->uninit_wnd = nullptr;
+    if (t->owner) tt_user_menu_capture(t->owner, false);
+    cur = outer;
+    __atomic_store_n(&menu_mode_tid, outer ? prev_tid : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&menu_mode_flags, outer ? prev_flags : 0u, __ATOMIC_RELEASE);
+}
 
 bool notify_ok(tracker *t) { return !(t->flags & 0x80 /* TPM_NONOTIFY */); }
 RECT bar_screen_rect(HWND h)
@@ -1144,16 +1328,23 @@ void redraw_bar(tracker *t)
     window_dc d(t->barwnd, true);
     if (!d.dc) return;
     gdi(d.dc).fill(p.menu, sysbrush(COLOR_MENU));
-    layout_bar(t->bar, t->barwnd, p.menu.right - p.menu.left);
-    paint_bar_items(t->bar, t->barwnd, d.dc, { p.menu.left, p.menu.top }, t->bar_sel);
+    layout_bar(t->bar.get(), t->barwnd, p.menu.right - p.menu.left);
+    paint_bar_items(t->bar.get(), t->barwnd, d.dc, { p.menu.left, p.menu.top }, t->bar_sel);
 }
-void redraw_popup(tracker *t, level &l)
+void redraw_popup(tracker *t, level l)
 {
-    if (!l.wnd) return;
+    if (!l.wnd || !l.m) return;
     window_dc d(l.wnd, false);
-    if (d.dc) paint_popup(l.m, t->owner, d.dc, l.sel);
+    if (d.dc) paint_popup(l.m.get(), t->owner, d.dc, l.sel);
 }
-void redraw_all(tracker *t) { redraw_bar(t); for (level &l : t->pops) redraw_popup(t, l); }
+void redraw_all(tracker *t)
+{
+    redraw_bar(t);
+    for (size_t k = 0; k < t->pops.size(); k++) {
+        level l = t->pops[k];
+        redraw_popup(t, l);
+    }
+}
 /* the owner's toplevel and everything in it are painted again (a popup drawn over them went away) */
 void repaint_under(HWND owner)
 {
@@ -1167,22 +1358,22 @@ void repaint_under(HWND owner)
         for (HWND c = GetWindow_(todo[k], 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) todo.push_back(c);
     }
 }
-/* the item at idx; nullptr: none (any more: every message sent to the program may remove items) */
-item *at(menu *m, int idx) { return idx >= 0 && (size_t)idx < m->items.size() ? &m->items[(size_t)idx] : nullptr; }
 void menu_select(tracker *t, menu *m, int idx, bool mouse)
 {
-    if (!notify_ok(t) || !m || idx < 0 || idx >= (int)m->items.size()) return;
-    item &i = m->items[idx];
+    item i;
+    if (!notify_ok(t) || !copy_item(m, idx, &i)) return;
     UINT f = (i.type & 0xFF & ~(UINT)MF_POPUP_) | (i.state & 0xFF) | MFS_HILITE_ | (i.sub ? MF_POPUP_ : 0) | (mouse ? 0x8000 /* MF_MOUSESELECT */ : 0);
     send(t->owner, 0x011F /* WM_MENUSELECT */, (WPARAM)(DWORD)UI_MAKELONG(i.sub ? (WORD)idx : (WORD)i.id, (WORD)f), (LPARAM)menu_handle(m));
 }
 void select_item(tracker *t, size_t lv, int idx, bool mouse)
 {
-    level &l = t->pops[lv];
-    if (l.sel == idx) return;
-    l.sel = idx;
+    if (lv >= t->pops.size()) return;
+    if (t->pops[lv].sel == idx) return;
+    t->pops[lv].sel = idx;
+    level l = t->pops[lv];
     redraw_popup(t, l);
-    if (idx >= 0) menu_select(t, l.m, idx, mouse);
+    if (idx >= 0 && lv < t->pops.size() && t->pops[lv].m.get() == l.m.get())
+        menu_select(t, l.m.get(), idx, mouse);
 }
 void close_from(tracker *t, size_t lv)
 {
@@ -1192,10 +1383,10 @@ void close_from(tracker *t, size_t lv)
         level l = t->pops.back();
         t->pops.pop_back();
         l.m->wnd = nullptr;
-        HMENU hm = menu_handle(l.m);
+        HMENU hm = menu_handle(l.m.get());
         if (l.wnd) { DestroyWindow_(l.wnd); any = true; }
         /* Windows keeps hwndMenu visible to GetMenuBarInfo during WM_UNINITMENUPOPUP (Wine user32:menu) */
-        menu *prev_m = t->uninit_m;
+        MenuRef prev_m = t->uninit_m;
         HWND prev_w = t->uninit_wnd;
         t->uninit_m = l.m;
         t->uninit_wnd = l.wnd;
@@ -1218,14 +1409,15 @@ RECT bounds_of(HWND owner)
     return r;
 }
 /* open popup m at (x, y), or beside `anchor` (a submenu: right of the item, else left) */
-bool open_popup(tracker *t, menu *m, int x, int y, const RECT *anchor, int parent_index)
+bool open_popup(tracker *t, MenuRef m, int x, int y, const RECT *anchor, int parent_index)
 {
     if (!m) return false;
-    if (notify_ok(t)) send(t->owner, 0x0117 /* WM_INITMENUPOPUP */, (WPARAM)menu_handle(m), UI_MAKELONG(parent_index, 0));
-    if (!menu_alive(m) || m->items.empty()) return false;   /* destroyed or empty after WM_INITMENUPOPUP */
-    layout_popup(m, t->owner);
+    if (notify_ok(t)) send(t->owner, 0x0117 /* WM_INITMENUPOPUP */, (WPARAM)menu_handle(m.get()), UI_MAKELONG(parent_index, 0));
+    if (!menu_alive(m.get()) || !item_count(m.get())) return false;   /* destroyed or empty after WM_INITMENUPOPUP */
+    layout_popup(m.get(), t->owner);
     RECT b = bounds_of(t->owner);
-    int w = m->width, h = m->height;
+    int w, h;
+    { tt::ScopedLock l(menu_lock); w = m->width; h = m->height; }
     if (anchor) {   /* a submenu */
         x = anchor->right - BORDER; y = anchor->top - BORDER;
         if (x + w > b.right && anchor->left + BORDER - w >= b.left) x = anchor->left + BORDER - w;
@@ -1248,38 +1440,46 @@ bool open_popup(tracker *t, menu *m, int x, int y, const RECT *anchor, int paren
     HWND wnd = CreateWindowExW_(0x80 | 0x8 /* WS_EX_TOOLWINDOW | WS_EX_TOPMOST */, (const WCHAR *)u"#32768", nullptr, 0x80000000 /* WS_POPUP */,
                                 x, y, w, h, t->owner, nullptr, nullptr, nullptr);
     if (!wnd) return false;
-    m->wnd = wnd;
-    m->last_rect = { x, y, x + w, y + h };
-    m->laid_out = true;
+    {
+        tt::ScopedLock l(menu_lock);
+        m->wnd = wnd;
+        m->last_rect = { x, y, x + w, y + h };
+        m->laid_out = true;
+    }
     t->pops.push_back({ m, wnd, -1 });
     ShowWindow_(wnd, 4 /* SW_SHOWNOACTIVATE */);
-    redraw_popup(t, t->pops.back());
+    if (!t->pops.empty() && t->pops.back().wnd == wnd) redraw_popup(t, t->pops.back());
     return true;
 }
 int first_selectable(menu *m, int from, int dir)
 {
-    int n = (int)m->items.size();
+    std::vector<item> items = snap_items(m);
+    int n = (int)items.size();
     for (int k = 0; k < n; k++) {
         int i = ((from + dir * (k + 1)) % n + n) % n;
-        if (!is_sep(m->items[i])) return i;
+        if (!is_sep(items[i])) return i;
     }
     return -1;
 }
 /* open the submenu of the selected item of level lv (select its first item: keyboard) */
 void open_sub(tracker *t, size_t lv, bool first)
 {
-    level &l = t->pops[lv];
-    const item *i = at(l.m, l.sel);
-    if (!i || !i->sub || grayed(*i)) return;
-    if (t->pops.size() > lv + 1 && t->pops[lv + 1].m == sub_of(*i)) return;
+    if (lv >= t->pops.size()) return;
+    level l = t->pops[lv];
+    item i;
+    if (!copy_item(l.m.get(), l.sel, &i) || !i.sub || grayed(i)) return;
+    MenuRef sub = sub_of(i);
+    if (t->pops.size() > lv + 1 && t->pops[lv + 1].m.get() == sub.get()) return;
     close_from(t, lv + 1);
-    level &l2 = t->pops[lv];
-    if (!(i = at(l2.m, l2.sel))) return;
+    if (lv >= t->pops.size()) return;
+    level l2 = t->pops[lv];
+    if (!copy_item(l2.m.get(), l2.sel, &i)) return;
     RECT wr; window_rect(l2.wnd, &wr);
-    const RECT ir = i->rect;
+    const RECT ir = i.rect;
     RECT a = { wr.left + ir.left, wr.top + ir.top, wr.left + ir.right, wr.top + ir.bottom };
-    menu *sub = sub_of(*i);
-    if (open_popup(t, sub, 0, 0, &a, l2.sel) && first) select_item(t, t->pops.size() - 1, first_selectable(sub, -1, 1), false);
+    sub = sub_of(i);
+    if (open_popup(t, sub, 0, 0, &a, l2.sel) && first && !t->pops.empty())
+        select_item(t, t->pops.size() - 1, first_selectable(sub.get(), -1, 1), false);
 }
 /* the bar item idx becomes the selection; its popup opens when `open` */
 void select_bar(tracker *t, int idx, bool open, bool first)
@@ -1289,24 +1489,25 @@ void select_bar(tracker *t, int idx, bool open, bool first)
     bool changed = idx != t->bar_sel;
     t->bar_sel = idx;
     redraw_bar(t);
-    if (changed) menu_select(t, t->bar, idx, !first);
+    if (changed) menu_select(t, t->bar.get(), idx, !first);
     if (!open || idx < 0 || !t->pops.empty()) return;
-    const item *i = at(t->bar, idx);
-    if (!i || !i->sub || grayed(*i)) return;
+    item i;
+    if (!copy_item(t->bar.get(), idx, &i) || !i.sub || grayed(i)) return;
     RECT br = bar_screen_rect(t->barwnd);
-    layout_bar(t->bar, t->barwnd, br.right - br.left);
-    if (!(i = at(t->bar, idx))) return;
-    int x = br.left + i->rect.left, y = br.top + i->rect.bottom;
-    menu *sub = sub_of(*i);
-    if (open_popup(t, sub, x, y, nullptr, idx) && first) select_item(t, 0, first_selectable(sub, -1, 1), false);
+    layout_bar(t->bar.get(), t->barwnd, br.right - br.left);
+    if (!copy_item(t->bar.get(), idx, &i)) return;
+    int x = br.left + i.rect.left, y = br.top + i.rect.bottom;
+    MenuRef sub = sub_of(i);
+    if (open_popup(t, sub, x, y, nullptr, idx) && first && !t->pops.empty())
+        select_item(t, 0, first_selectable(sub.get(), -1, 1), false);
 }
-void execute(tracker *t, menu *m, int idx)
+void execute(tracker *t, MenuRef m, int idx)
 {
-    const item *i = at(m, idx);
-    if (!i || is_sep(*i) || i->sub) return;
+    item i;
+    if (!copy_item(m.get(), idx, &i) || is_sep(i) || i.sub) return;
     t->done = true;
-    if (grayed(*i)) return;
-    t->execute = true; t->cmd = i->id; t->cmd_menu = m; t->cmd_pos = idx;
+    if (grayed(i)) return;
+    t->execute = true; t->cmd = i.id; t->cmd_menu = m; t->cmd_pos = idx;
 }
 /* where a screen point falls: (level, item) in a popup, (-1, item) on the bar, (-2, -1) nowhere */
 void locate(tracker *t, POINT pt, int *lv, int *idx)
@@ -1316,16 +1517,18 @@ void locate(tracker *t, POINT pt, int *lv, int *idx)
         if (!pt_in(wr, pt)) continue;
         *lv = k; *idx = -1;
         POINT c = { pt.x - wr.left, pt.y - wr.top };
-        for (size_t i = 0; i < t->pops[k].m->items.size(); i++) if (pt_in(t->pops[k].m->items[i].rect, c)) { *idx = (int)i; break; }
+        std::vector<item> items = snap_items(t->pops[k].m.get());
+        for (size_t i = 0; i < items.size(); i++) if (pt_in(items[i].rect, c)) { *idx = (int)i; break; }
         return;
     }
     if (t->bar) {
         RECT br = bar_screen_rect(t->barwnd);
         if (pt_in(br, pt)) {
-            layout_bar(t->bar, t->barwnd, br.right - br.left);
+            layout_bar(t->bar.get(), t->barwnd, br.right - br.left);
             POINT c = { pt.x - br.left, pt.y - br.top };
             *lv = -1; *idx = -1;
-            for (size_t i = 0; i < t->bar->items.size(); i++) if (pt_in(t->bar->items[i].rect, c)) { *idx = (int)i; break; }
+            std::vector<item> items = snap_items(t->bar.get());
+            for (size_t i = 0; i < items.size(); i++) if (pt_in(items[i].rect, c)) { *idx = (int)i; break; }
             return;
         }
     }
@@ -1341,7 +1544,12 @@ void mouse(tracker *t, UINT msg, POINT pt)
     bool move = msg == 0x0200 || msg == 0x00A0;
     if (lv == -2) {
         if (down) t->done = true;   /* a click elsewhere closes the menu */
-        else if (move && !t->pops.empty()) { level &l = t->pops.back(); const item *i = at(l.m, l.sel); if (l.sel >= 0 && !(i && i->sub)) select_item(t, t->pops.size() - 1, -1, true); }
+        else if (move && !t->pops.empty()) {
+            level l = t->pops.back();
+            item i;
+            bool has = copy_item(l.m.get(), l.sel, &i);
+            if (l.sel >= 0 && !(has && i.sub)) select_item(t, t->pops.size() - 1, -1, true);
+        }
         return;
     }
     if (lv == -1) {   /* the menu bar */
@@ -1350,14 +1558,16 @@ void mouse(tracker *t, UINT msg, POINT pt)
         if (down || (move && idx != t->bar_sel && !t->pops.empty())) select_bar(t, idx, true, false);
         return;
     }
+    if (lv < 0 || (size_t)lv >= t->pops.size()) return;
     if (move || down) {
         if (idx < 0) return;
-        menu *m = t->pops[lv].m;
-        const item *i = at(m, idx);
-        if ((size_t)lv + 1 < t->pops.size() && !(i && t->pops[lv + 1].m == sub_of(*i))) close_from(t, (size_t)lv + 1);
-        if (!at(m, idx)) return;
+        MenuRef m = t->pops[lv].m;
+        item i;
+        bool has = copy_item(m.get(), idx, &i);
+        if ((size_t)lv + 1 < t->pops.size() && !(has && t->pops[lv + 1].m.get() == sub_of(i).get())) close_from(t, (size_t)lv + 1);
+        if (!copy_item(m.get(), idx, &i) || (size_t)lv >= t->pops.size()) return;
         select_item(t, (size_t)lv, idx, true);
-        if ((i = at(m, idx)) && i->sub) open_sub(t, (size_t)lv, false);
+        if ((size_t)lv < t->pops.size() && copy_item(m.get(), idx, &i) && i.sub) open_sub(t, (size_t)lv, false);
         return;
     }
     if (up && idx >= 0) execute(t, t->pops[lv].m, idx);
@@ -1386,32 +1596,33 @@ void key(tracker *t, WPARAM vk)
         return;
     case 0x26: case 0x28: case 0x24: case 0x23: {   /* VK_UP, VK_DOWN, VK_HOME, VK_END */
         if (t->pops.empty()) { if (t->bar && (vk == 0x28 || vk == 0x26)) select_bar(t, t->bar_sel, true, true); return; }
-        level &l = t->pops.back();
+        level l = t->pops.back();
+        int cnt = (int)item_count(l.m.get());
         int n;
-        if (vk == 0x24) n = first_selectable(l.m, -1, 1);
-        else if (vk == 0x23) n = first_selectable(l.m, (int)l.m->items.size(), -1);
-        else n = first_selectable(l.m, l.sel < 0 ? (vk == 0x28 ? -1 : (int)l.m->items.size()) : l.sel, vk == 0x28 ? 1 : -1);
+        if (vk == 0x24) n = first_selectable(l.m.get(), -1, 1);
+        else if (vk == 0x23) n = first_selectable(l.m.get(), cnt, -1);
+        else n = first_selectable(l.m.get(), l.sel < 0 ? (vk == 0x28 ? -1 : cnt) : l.sel, vk == 0x28 ? 1 : -1);
         select_item(t, t->pops.size() - 1, n, false);
         return;
     }
     case 0x25:   /* VK_LEFT */
         if (t->pops.size() > 1) { close_from(t, t->pops.size() - 1); return; }
-        if (t->bar && !t->bar->items.empty()) {
+        if (t->bar && item_count(t->bar.get())) {
             bool open = !t->pops.empty();
-            int n = first_selectable(t->bar, t->bar_sel < 0 ? 0 : t->bar_sel, -1);
+            int n = first_selectable(t->bar.get(), t->bar_sel < 0 ? 0 : t->bar_sel, -1);
             select_bar(t, n, false, true);
             if (open) select_bar(t, n, true, true);
         }
         return;
     case 0x27: {   /* VK_RIGHT */
         if (!t->pops.empty()) {
-            level &l = t->pops.back();
-            const item *i = at(l.m, l.sel);
-            if (i && i->sub && !grayed(*i)) { open_sub(t, t->pops.size() - 1, true); return; }
+            level l = t->pops.back();
+            item i;
+            if (copy_item(l.m.get(), l.sel, &i) && i.sub && !grayed(i)) { open_sub(t, t->pops.size() - 1, true); return; }
         }
-        if (t->bar && !t->bar->items.empty()) {
+        if (t->bar && item_count(t->bar.get())) {
             bool open = !t->pops.empty();
-            int n = first_selectable(t->bar, t->bar_sel, 1);
+            int n = first_selectable(t->bar.get(), t->bar_sel, 1);
             select_bar(t, n, false, true);
             if (open) select_bar(t, n, true, true);
         }
@@ -1419,11 +1630,11 @@ void key(tracker *t, WPARAM vk)
     }
     case 0x0D: {   /* VK_RETURN */
         if (t->pops.empty()) { if (t->bar && t->bar_sel >= 0) select_bar(t, t->bar_sel, true, true); return; }
-        level &l = t->pops.back();
-        const item *i = at(l.m, l.sel);
-        if (!i) return;
-        if (sub_of(*i)) open_sub(t, t->pops.size() - 1, true);
-        else if (i->sub) t->done = true;   /* its submenu was destroyed */
+        level l = t->pops.back();
+        item i;
+        if (!copy_item(l.m.get(), l.sel, &i)) return;
+        if (sub_of(i)) open_sub(t, t->pops.size() - 1, true);
+        else if (i.sub) t->done = true;   /* its submenu was destroyed */
         else execute(t, l.m, l.sel);
         return;
     }
@@ -1431,34 +1642,41 @@ void key(tracker *t, WPARAM vk)
 }
 void character(tracker *t, WCHAR ch)
 {
-    menu *m = t->pops.empty() ? t->bar : t->pops.back().m;
-    if (!m || !ch || m->items.empty()) return;
+    MenuRef m = t->pops.empty() ? t->bar : t->pops.back().m;
+    std::vector<item> items = snap_items(m.get());
+    if (!m || !ch || items.empty()) return;
     WCHAR up = (WCHAR)tt_upcase16_hot(ch);
-    int start = t->pops.empty() ? t->bar_sel : t->pops.back().sel, n = (int)m->items.size(), found = -1, count = 0;
+    int start = t->pops.empty() ? t->bar_sel : t->pops.back().sel, n = (int)items.size(), found = -1, count = 0;
     for (int k = 1; k <= n; k++) {
         int i = ((start < 0 ? -1 : start) + k) % n;
-        if (mnemonic(m->items[i]) == up) { if (found < 0) found = i; count++; }
+        if (mnemonic(items[i]) == up) { if (found < 0) found = i; count++; }
     }
     if (found < 0) {
-        LRESULT r = send(t->owner, 0x0120 /* WM_MENUCHAR */, (WPARAM)(DWORD)UI_MAKELONG(ch, t->pops.empty() ? 0 : MF_POPUP_), (LPARAM)menu_handle(m));
+        LRESULT r = send(t->owner, 0x0120 /* WM_MENUCHAR */, (WPARAM)(DWORD)UI_MAKELONG(ch, t->pops.empty() ? 0 : MF_POPUP_), (LPARAM)menu_handle(m.get()));
         switch (UI_HIWORD(r)) {
         case 1: t->done = true; return;                                                          /* MNC_CLOSE */
-        case 2: case 3: found = UI_LOWORD(r); if (!at(m, found)) return; count = UI_HIWORD(r) == 2 ? 1 : 2; break;   /* MNC_EXECUTE, MNC_SELECT */
+        case 2: case 3: {
+            found = UI_LOWORD(r);
+            item dummy;
+            if (!copy_item(m.get(), found, &dummy)) return;
+            count = UI_HIWORD(r) == 2 ? 1 : 2;
+            break;                                                                               /* MNC_EXECUTE, MNC_SELECT */
+        }
         default: { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }    /* MNC_IGNORE */
         }
     }
     if (t->pops.empty()) {
         select_bar(t, found, count == 1, true);
         if (count == 1) {
-            const item *i = at(t->bar, found);
-            if (i && !i->sub) execute(t, t->bar, found);
+            item i;
+            if (copy_item(t->bar.get(), found, &i) && !i.sub) execute(t, t->bar, found);
         }
         return;
     }
     select_item(t, t->pops.size() - 1, found, false);
     if (count != 1) return;   /* several share the letter: the next one is selected */
-    const item *i = at(m, found);
-    if (i && i->sub) open_sub(t, t->pops.size() - 1, true);
+    item i;
+    if (copy_item(m.get(), found, &i) && i.sub && !t->pops.empty()) open_sub(t, t->pops.size() - 1, true);
     else execute(t, m, found);
 }
 /* the modal loop; true when an item was chosen */
@@ -1532,14 +1750,16 @@ void begin(tracker *t, HMENU init)
 void deliver(tracker *t)
 {
     if (!t->execute) return;
-    if (t->cmd_menu && (t->cmd_menu->style & 0x08000000 /* MNS_NOTIFYBYPOS */)) post(t->owner, 0x0126 /* WM_MENUCOMMAND */, (WPARAM)t->cmd_pos, (LPARAM)menu_handle(t->cmd_menu));
+    DWORD st = 0;
+    if (t->cmd_menu) { tt::ScopedLock l(menu_lock); st = t->cmd_menu->style; }
+    if (t->cmd_menu && (st & 0x08000000 /* MNS_NOTIFYBYPOS */)) post(t->owner, 0x0126 /* WM_MENUCOMMAND */, (WPARAM)t->cmd_pos, (LPARAM)menu_handle(t->cmd_menu.get()));
     else post(t->owner, 0x0111 /* WM_COMMAND */, t->cmd & 0xFFFF, 0);
 }
 /* the window that owns the menu bar for a key press in h: h or an ancestor */
 HWND menu_window(HWND h)
 {
     for (tt_window *w = tt_window_get(h); w; w = tt_window_get(w->parent)) {
-        if (!(w->style & 0x40000000)) { menu *m = win_menu_get(w->hwnd, w->menu); return m && !m->items.empty() ? w->hwnd : nullptr; }
+        if (!(w->style & 0x40000000)) { MenuRef m = win_menu_get(w->hwnd, w->menu); return m && item_count(m.get()) ? w->hwnd : nullptr; }
         if (!w->parent) break;
     }
     return nullptr;
@@ -1576,11 +1796,16 @@ static LRESULT WINAPI menu_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x001F: if (cur) { cur->done = true; post(cur->owner, 0, 0, 0); } return 0;   /* WM_CANCELMODE: the compositor dismissed the popup */
     case 0x000F: {                             /* WM_PAINT */
         painter p(h);
-        if (cur && p.dc) for (level &l : cur->pops) if (l.wnd == h) paint_popup(l.m, cur->owner, p.dc, l.sel);
+        if (cur && p.dc) {
+            level found;
+            HWND owner = cur->owner;
+            for (const level &l : cur->pops) if (l.wnd == h) { found = l; break; }
+            if (found.m) paint_popup(found.m.get(), owner, p.dc, found.sel);
+        }
         return 0;
     }
     case 0x01E1:                               /* MN_GETHMENU */
-        if (cur) for (level &l : cur->pops) if (l.wnd == h) return (LRESULT)menu_handle(l.m);
+        if (cur) for (const level &l : cur->pops) if (l.wnd == h) return (LRESULT)menu_handle(l.m.get());
         return 0;
     }
     return defproc(h, m, wp, lp);
@@ -1605,32 +1830,41 @@ int tt_menu_bar_height(HWND h, int width)
     tt_window *w = tt_window_get(h);
     if (!w || !w->menu) return 0;
     menu_hold hold;   /* a WM_MEASUREITEM handler may destroy the window and so its menu */
-    menu *m = win_menu_get(h, w->menu);
-    return m ? layout_bar(m, h, width) : 0;
+    MenuRef m = win_menu_get(h, w->menu);
+    int res = 0;
+    if (m) seh_run([&]() { res = layout_bar(m.get(), h, width); });
+    return res;
 }
 void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r)
 {
     gdi(dc).fill(r, sysbrush(COLOR_MENU));
     tt_window *w = tt_window_get(h);
     menu_hold hold;   /* (as above, WM_DRAWITEM too) */
-    menu *m = w ? win_menu_get(h, w->menu) : nullptr;
+    MenuRef m = w ? win_menu_get(h, w->menu) : MenuRef{};
     if (!m) return;
-    layout_bar(m, h, r.right - r.left);
-    paint_bar_items(m, h, dc, { r.left, r.top }, cur && cur->barwnd == h ? cur->bar_sel : -1);
+    seh_run([&]() {
+        layout_bar(m.get(), h, r.right - r.left);
+        paint_bar_items(m.get(), h, dc, { r.left, r.top }, cur && cur->barwnd == h ? cur->bar_sel : -1);
+    });
 }
 /* SC_MOUSEMENU: a press on the menu bar */
 void tt_menu_track_bar(HWND h, POINT screen)
 {
     tt_window *w = tt_window_get(h);
-    menu *m = w ? win_menu_get(h, w->menu) : nullptr;
+    MenuRef m = w ? win_menu_get(h, w->menu) : MenuRef{};
     if (!m || cur) return;
     tracker t; t.owner = h; t.barwnd = h; t.bar = m;
     cur = &t;   /* block recursive tracking during WM_ENTERMENULOOP and draw selection from the start */
-    begin(&t, menu_handle(m));
-    mouse(&t, 0x0201, screen);
-    cur = nullptr;
-    if (t.bar_sel < 0) t.done = true;
-    run(&t);
+    if (!seh_run([&]() {
+        begin(&t, menu_handle(m.get()));
+        mouse(&t, 0x0201, screen);
+        cur = nullptr;
+        if (t.bar_sel < 0) t.done = true;
+        run(&t);
+    })) {
+        cleanup_aborted(&t, nullptr, 0, 0);
+        return;
+    }
     deliver(&t);
 }
 /* SC_KEYMENU: Alt or F10 (ch 0) selects the first bar item, Alt+letter opens the matching menu */
@@ -1638,21 +1872,28 @@ void tt_menu_track_key(HWND h, WCHAR ch)
 {
     HWND mw = menu_window(h);
     if (!mw || cur || ch == ' ') return;
-    menu *m = win_menu_get(mw, tt_window_get(mw)->menu);
+    tt_window *tw = tt_window_get(mw);
+    MenuRef m = tw ? win_menu_get(mw, tw->menu) : MenuRef{};
     if (!m) return;
     tracker t; t.owner = mw; t.barwnd = mw; t.bar = m;
     int found = -1;
     if (ch) {
         WCHAR up = (WCHAR)tt_upcase16_hot(ch);
-        for (size_t k = 0; k < m->items.size() && found < 0; k++) if (mnemonic(m->items[k]) == up) found = (int)k;
+        std::vector<item> items = snap_items(m.get());
+        for (size_t k = 0; k < items.size() && found < 0; k++) if (mnemonic(items[k]) == up) found = (int)k;
         if (found < 0) { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }
     }
     cur = &t;
-    begin(&t, menu_handle(m));
-    if (ch) select_bar(&t, found, true, true);
-    else select_bar(&t, first_selectable(m, -1, 1), false, true);
-    cur = nullptr;
-    run(&t);
+    if (!seh_run([&]() {
+        begin(&t, menu_handle(m.get()));
+        if (ch) select_bar(&t, found, true, true);
+        else select_bar(&t, first_selectable(m.get(), -1, 1), false, true);
+        cur = nullptr;
+        run(&t);
+    })) {
+        cleanup_aborted(&t, nullptr, 0, 0);
+        return;
+    }
     deliver(&t);
 }
 
@@ -1661,7 +1902,7 @@ void tt_menu_track_key(HWND h, WCHAR ch)
 struct TPMPARAMS_ { UINT cbSize; RECT rcExclude; };
 static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w, const TPMPARAMS_ *tpm)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
     if (!tt_window_get(w)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (cur) { tt_set_last_error(1446 /* ERROR_POPUP_ALREADY_ACTIVE */); return FALSE; }
@@ -1670,11 +1911,18 @@ static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w
     if (tpm) t.exclude = tpm->rcExclude;
     tt_set_last_error(0);
     cur = &t;   /* set before WM_ENTERMENULOOP so recursive TrackPopupMenu fails instead of overflowing the stack */
-    begin(&t, h);
-    bool opened = open_popup(&t, m, x, y, nullptr, 0);
-    cur = nullptr;
-    if (!opened) { if (notify_ok(&t)) send(w, 0x0212 /* WM_EXITMENULOOP */, TRUE, 0); return FALSE; }
-    bool chosen = run(&t);
+    bool opened = false, chosen = false;
+    if (!seh_run([&]() {
+        begin(&t, h);
+        opened = open_popup(&t, m, x, y, nullptr, 0);
+        cur = nullptr;
+        if (!opened) { if (notify_ok(&t)) send(w, 0x0212 /* WM_EXITMENULOOP */, TRUE, 0); return; }
+        chosen = run(&t);
+    })) {
+        cleanup_aborted(&t, nullptr, 0, 0);
+        return FALSE;
+    }
+    if (!opened) return FALSE;
     if (flags & 0x100 /* TPM_RETURNCMD */) return chosen ? (BOOL)t.cmd : 0;
     deliver(&t);
     return TRUE;
@@ -1694,60 +1942,68 @@ static WINAPI BOOL tt_EndMenu(void)
 /* the screen rectangle of an item of h's menu bar or of an open popup */
 static bool item_screen_rect(HWND h, menu *m, int pos, RECT *r)
 {
-    if (!at(m, pos)) return false;
+    item it;
+    if (!copy_item(m, pos, &it)) return false;
     tt_window *w = tt_window_get(h);
-    if (w && get_menu(w->menu) == m) {
+    if (w && get_menu(w->menu).get() == m) {
         RECT br = bar_screen_rect(h);
         if (rect_empty(br)) {
             RECT wr{};
             window_rect(h, &wr);
             int bw = wr.right - wr.left;
             layout_bar(m, h, bw > 0 ? bw : 200);
-            if (!at(m, pos)) return false;
-            const RECT &i = m->items[pos].rect;
+            if (!copy_item(m, pos, &it)) return false;
+            const RECT &i = it.rect;
             *r = { wr.left + i.left, wr.top + i.top, wr.left + i.right, wr.top + i.bottom };
             return true;
         }
         layout_bar(m, h, br.right - br.left);
-        if (!at(m, pos)) return false;
-        const RECT &i = m->items[pos].rect;
+        if (!copy_item(m, pos, &it)) return false;
+        const RECT &i = it.rect;
         *r = { br.left + i.left, br.top + i.top, br.left + i.right, br.top + i.bottom };
         return true;
     }
-    if (m->wnd) {
-        RECT wr; window_rect(m->wnd, &wr);
-        const RECT &i = m->items[pos].rect;
+    HWND mwnd; bool laid; RECT last_r;
+    { tt::ScopedLock l(menu_lock); mwnd = m->wnd; laid = m->laid_out; last_r = m->last_rect; }
+    if (mwnd) {
+        RECT wr; window_rect(mwnd, &wr);
+        const RECT &i = it.rect;
         *r = { wr.left + i.left, wr.top + i.top, wr.left + i.right, wr.top + i.bottom };
         return true;
     }
-    if (!m->laid_out) {
+    if (!laid) {
         POINT pt = { 0, 0 };
         if (h) { UI("user32", ClientToScreen, BOOL (WINAPI *)(HWND, POINT *)); if (ClientToScreen_) ClientToScreen_(h, &pt); }
         *r = { pt.x, pt.y, pt.x, pt.y };
         return true;
     }
-    if (!at(m, pos)) return false;
-    const RECT &i = m->items[pos].rect;
-    *r = { m->last_rect.left + i.left, m->last_rect.top + i.top,
-           m->last_rect.left + i.right, m->last_rect.top + i.bottom };
+    const RECT &i = it.rect;
+    *r = { last_r.left + i.left, last_r.top + i.top,
+           last_r.left + i.right, last_r.top + i.bottom };
     return true;
 }
 static WINAPI BOOL tt_GetMenuItemRect(HWND h, HMENU hm, UINT pos, RECT *r)
 {
     menu_hold hold;
-    menu *m = get_menu(hm);
+    MenuRef m = get_menu(hm);
     if (!m) { tt_set_last_error(1401); return FALSE; }
     if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h && !tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    return item_screen_rect(h, m, (int)pos, r);
+    bool ok = false;
+    seh_run([&]() { ok = item_screen_rect(h, m.get(), (int)pos, r); });
+    return ok ? TRUE : FALSE;
 }
 static WINAPI int tt_MenuItemFromPoint(HWND h, HMENU hm, POINT pt)
 {
     menu_hold hold;
-    menu *m = get_menu(hm);
+    MenuRef m = get_menu(hm);
     if (!m) { tt_set_last_error(1401); return -1; }
-    for (int k = 0; k < (int)m->items.size(); k++) { RECT r; if (item_screen_rect(h, m, k, &r) && pt_in(r, pt)) return k; }
-    return -1;
+    int res = -1;
+    seh_run([&]() {
+        int n = (int)item_count(m.get());
+        for (int k = 0; k < n; k++) { RECT r; if (item_screen_rect(h, m.get(), k, &r) && pt_in(r, pt)) { res = k; break; } }
+    });
+    return res;
 }
 struct MENUBARINFO_ { DWORD cbSize; RECT rcBar; HMENU hMenu; HWND hwndMenu; BOOL fFocused; };   /* fBarFocused:1, fFocused:1 */
 static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mbi)
@@ -1761,79 +2017,99 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
     if (!mbi || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (id < 0) return FALSE;
     menu_hold hold;
-    menu *m = nullptr; HWND mwnd = nullptr;
-    if (obj == -3 /* OBJID_MENU */) m = (w->style & 0x40000000) ? nullptr : get_menu(w->menu);
-    else if (obj == -4 /* OBJID_CLIENT */) { m = get_menu((HMENU)send(h, 0x01E1 /* MN_GETHMENU */, 0, 0)); mwnd = h; }
-    else if (obj != -1 /* OBJID_SYSMENU */) return FALSE;
-    if (!m) { if (obj == -4) tt_set_last_error(1401); return FALSE; }
-    if (id > (LONG)m->items.size()) return FALSE;
-    RECT r = {};
-    if (id == 0) {
-        if (!m->items.empty()) {
-            if (obj == -3) {
-                r = m->laid_out ? bar_screen_rect(h) : RECT{};
-                if (r.bottom - r.top > 1) r.bottom--;
-            } else window_rect(h, &r);
+    BOOL ret = FALSE;
+    seh_run([&]() {
+        MenuRef m; HWND mwnd = nullptr;
+        if (obj == -3 /* OBJID_MENU */) m = (w->style & 0x40000000) ? MenuRef{} : get_menu(w->menu);
+        else if (obj == -4 /* OBJID_CLIENT */) { m = get_menu((HMENU)send(h, 0x01E1 /* MN_GETHMENU */, 0, 0)); mwnd = h; }
+        else if (obj != -1 /* OBJID_SYSMENU */) return;
+        if (!m) { if (obj == -4) tt_set_last_error(1401); return; }
+        size_t cnt = item_count(m.get());
+        if (id > (LONG)cnt) return;
+        RECT r = {};
+        bool laid = false;
+        { tt::ScopedLock l(menu_lock); laid = m->laid_out; }
+        if (id == 0) {
+            if (cnt) {
+                if (obj == -3) {
+                    r = laid ? bar_screen_rect(h) : RECT{};
+                    if (r.bottom - r.top > 1) r.bottom--;
+                } else window_rect(h, &r);
+            }
+        } else if (obj == -3) {
+            item it;
+            if (laid && copy_item(m.get(), (int)(id - 1), &it)) {
+                RECT br = bar_screen_rect(h);
+                const RECT &i = it.rect;
+                r = { br.left + i.left, br.top + i.top, br.left + i.right, br.top + i.bottom };
+            }
+        } else if (!item_screen_rect(nullptr, m.get(), id - 1, &r)) r = {};
+        mbi->rcBar = r; mbi->hMenu = menu_handle(m.get());
+        item mi;
+        bool has_mi = (id > 0) && copy_item(m.get(), (int)(id - 1), &mi);
+        if (obj == -3 && id > 0 && cur && cur->barwnd == h && has_mi) {
+            MenuRef sub = sub_of(mi);
+            if (sub) {
+                if (!cur->pops.empty() && cur->pops[0].m.get() == sub.get()) mwnd = cur->pops[0].wnd;
+                else if (cur->uninit_m.get() == sub.get()) mwnd = cur->uninit_wnd;
+            }
         }
-    } else if (obj == -3) {
-        if (m->laid_out) {
-            RECT br = bar_screen_rect(h);
-            const RECT &i = m->items[id - 1].rect;
-            r = { br.left + i.left, br.top + i.top, br.left + i.right, br.top + i.bottom };
-        }
-    } else if (!item_screen_rect(nullptr, m, id - 1, &r)) r = {};
-    mbi->rcBar = r; mbi->hMenu = menu_handle(m);
-    if (obj == -3 && id > 0 && cur && cur->barwnd == h) {
-        item *im = at(m, id - 1);
-        menu *sub = im ? sub_of(*im) : nullptr;
-        if (sub) {
-            if (!cur->pops.empty() && cur->pops[0].m == sub) mwnd = cur->pops[0].wnd;
-            else if (cur->uninit_m == sub) mwnd = cur->uninit_wnd;
-        }
-    }
-    mbi->hwndMenu = mwnd;
-    bool bar_focus = cur && ((obj == -3 && cur->barwnd == h) || obj == -4);
-    item *mi = (id > 0) ? at(m, id - 1) : nullptr;
-    bool item_focus = (id == 0) ? bar_focus
-                                : (bar_focus && mi && (mi->state & MFS_HILITE_));
-    mbi->fFocused = (bar_focus ? 1 : 0) | (item_focus ? 2 : 0);
-    return TRUE;
+        mbi->hwndMenu = mwnd;
+        bool bar_focus = cur && ((obj == -3 && cur->barwnd == h) || obj == -4);
+        bool item_focus = (id == 0) ? bar_focus
+                                    : (bar_focus && has_mi && (mi.state & MFS_HILITE_));
+        mbi->fFocused = (bar_focus ? 1 : 0) | (item_focus ? 2 : 0);
+        ret = TRUE;
+    });
+    return ret;
 }
 static WINAPI BOOL tt_HiliteMenuItem(HWND h, HMENU hm, UINT pos, UINT flags)
 {
-    menu *m = get_menu(hm);
+    MenuRef m = get_menu(hm);
     if (!m) { tt_set_last_error(1401); return FALSE; }
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    item *i = find_item(m, pos, flags & MF_BYPOSITION_);
-    if (!i) return TRUE;
-    if (flags & MFS_HILITE_) i->state |= MFS_HILITE_; else i->state &= ~(UINT)MFS_HILITE_;
-    if (get_menu(w->menu) == m) {
+    {
+        tt::ScopedLock l(menu_lock);
+        item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
+        if (!i) return TRUE;
+        if (flags & MFS_HILITE_) i->state |= MFS_HILITE_; else i->state &= ~(UINT)MFS_HILITE_;
+    }
+    if (get_menu(w->menu).get() == m.get()) {
         menu_hold hold;
-        RECT br = bar_screen_rect(h);
-        if (br.right > br.left) layout_bar(m, h, br.right - br.left);
-        tt_window_redraw_frame(h);
+        seh_run([&]() {
+            RECT br = bar_screen_rect(h);
+            if (br.right > br.left) layout_bar(m.get(), h, br.right - br.left);
+            tt_window_redraw_frame(h);
+        });
     }
     return TRUE;
 }
 static WINAPI LONG tt_GetMenuCheckMarkDimensions(void) { return UI_MAKELONG(metric(71 /* SM_CXMENUCHECK */), metric(72)); }
-static WINAPI DWORD tt_GetMenuContextHelpId(HMENU h) { menu *m = get_menu(h); if (!m) { tt_set_last_error(1401); return 0; } return m->help; }
-static WINAPI BOOL tt_SetMenuContextHelpId(HMENU h, DWORD id) { menu *m = get_menu(h); if (!m) { tt_set_last_error(1401); return FALSE; } m->help = id; return TRUE; }
+static WINAPI DWORD tt_GetMenuContextHelpId(HMENU h) { MenuRef m = get_menu(h); if (!m) { tt_set_last_error(1401); return 0; } tt::ScopedLock l(menu_lock); return m->help; }
+static WINAPI BOOL tt_SetMenuContextHelpId(HMENU h, DWORD id) { MenuRef m = get_menu(h); if (!m) { tt_set_last_error(1401); return FALSE; } tt::ScopedLock l(menu_lock); m->help = id; return TRUE; }
 static WINAPI BOOL tt_SetMenuItemBitmaps(HMENU h, UINT pos, UINT flags, HANDLE unchecked, HANDLE checked)
 {
-    menu *m = get_menu(h);
+    MenuRef m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    item *i = find_item(m, pos, flags & MF_BYPOSITION_);
+    tt::ScopedLock l(menu_lock);
+    item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
     if (!i) { tt_set_last_error(1456 /* ERROR_MENU_ITEM_NOT_FOUND */); return FALSE; }
     i->checked = checked; i->unchecked = unchecked;
     return TRUE;
 }
 static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT flags)
 {
-    menu *m = get_menu(h);
-    item *i = m ? find_item(m, pos, flags & MF_BYPOSITION_) : nullptr;
-    if (!i) return 0;
-    tt::A8 s((const WCHAR *)i->text.c_str());
+    MenuRef m = get_menu(h);
+    if (!m) return 0;
+    std::u16string text;
+    {
+        tt::ScopedLock l(menu_lock);
+        item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
+        if (!i) return 0;
+        text = i->text;
+    }
+    tt::A8 s((const WCHAR *)text.c_str());
     int len = (int)strlen(s.c_str());
     if (!buf || n <= 0) return len;
     if (len > n - 1) len = n - 1;

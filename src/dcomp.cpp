@@ -43,6 +43,8 @@
 #include <algorithm>
 #include <math.h>
 #include <new>
+#include <sys/uio.h>
+#include <unistd.h>
 
 namespace {
 constexpr HRESULT DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED = (HRESULT)0x88980800;
@@ -330,6 +332,36 @@ namespace {
 using namespace tt_dcomp_com;
 using namespace tt_dcomp;
 
+constexpr UINT MAX_PRIV_DATA = 64u * 1024u * 1024u;
+constexpr UINT MAX_XFORM_GROUP = 4096u;
+template <class T> inline const T *dcomp_ref_ptr(const T &r)
+{
+    const T *p = &r;
+    __asm__("" : "+r"(p));
+    return p;
+}
+bool dcomp_copy_in(void *dst, const void *src, size_t n)
+{
+    if (!n) return true;
+    if (!src) return false;
+    struct iovec l = { dst, n }, r = { (void *)src, n };
+    ssize_t got = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
+    if (got == (ssize_t)n) return true;
+    if (got < 0 && (errno == ENOSYS || errno == EPERM)) {
+        if (!tt_mem_readable(src, n)) return false;
+        memcpy(dst, src, n);
+        return true;
+    }
+    return false;
+}
+template <class T> inline bool dcomp_read(const T *p, T *out) { return dcomp_copy_in(out, p, sizeof(T)); }
+template <class T> inline bool dcomp_read_ref(const T &r, T *out) { return dcomp_read(dcomp_ref_ptr(r), out); }
+inline bool dcomp_com_readable(const void *o)
+{
+    void *vt = NULL;
+    return o && dcomp_read((void *const *)o, &vt) && tt_mem_readable(vt, sizeof(void *));
+}
+
 /* calls into DXVK's objects by their vtable slots (d3d11.h / dxgi1_6.h; checked against the SDK headers) */
 template <class F> F vf(void *o, int slot) { return (F)(*(void ***)o)[slot]; }
 ULONG rel(void *o) { return o ? vf<ULONG (WINAPI *)(void *)>(o, 2)(o) : 0; }
@@ -485,37 +517,83 @@ struct SwapChain final : IDXGISwapChain4_ {
     Priv *find(const GUID &g) { for (Priv &p : priv) if (p.g == g) return &p; return NULL; }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT n, const void *d) override
     {
+        GUID gid;
+        if (!dcomp_read_ref(g, &gid)) return E_INVALIDARG;
         if (n && !d) return E_INVALIDARG;
-        Lock l;
-        Priv *p = find(g);
-        if (p && p->u) { p->u->Release(); p->u = NULL; }
-        if (!d) { if (p) priv.erase(priv.begin() + (p - priv.data())); return S_OK; }   /* NULL data removes the entry */
-        if (!p) { priv.push_back({ g, {}, NULL }); p = &priv.back(); }
-        p->data.assign((const uint8_t *)d, (const uint8_t *)d + n);
+        if (n > MAX_PRIV_DATA) return E_OUTOFMEMORY;
+        std::vector<uint8_t> buf;
+        if (d && n) {
+            buf.resize(n);
+            if (!dcomp_copy_in(buf.data(), d, n)) return E_INVALIDARG;
+        }
+        tt::IUnknown *old_u = NULL;
+        {
+            Lock l;
+            Priv *p = find(gid);
+            if (p && p->u) { old_u = p->u; p->u = NULL; }
+            if (!d) { if (p) priv.erase(priv.begin() + (p - priv.data())); }
+            else {
+                if (!p) { priv.push_back({ gid, {}, NULL }); p = &priv.back(); }
+                p->data = std::move(buf);
+            }
+        }
+        if (old_u) old_u->Release();
         return S_OK;
     }
     HRESULT WINAPI SetPrivateDataInterface(const GUID &g, tt::IUnknown *u) override
     {
-        Lock l;
-        Priv *p = find(g);
-        if (u) u->AddRef();
-        if (p && p->u) p->u->Release();
-        if (!u) { if (p) priv.erase(priv.begin() + (p - priv.data())); return S_OK; }
-        if (!p) { priv.push_back({ g, {}, NULL }); p = &priv.back(); }
-        p->data.clear(); p->u = u;
+        GUID gid;
+        if (!dcomp_read_ref(g, &gid)) return E_INVALIDARG;
+        if (u) {
+            if (!dcomp_com_readable(u)) return E_INVALIDARG;
+            u->AddRef();
+        }
+        tt::IUnknown *old_u = NULL;
+        {
+            Lock l;
+            Priv *p = find(gid);
+            if (p && p->u) old_u = p->u;
+            if (!u) { if (p) priv.erase(priv.begin() + (p - priv.data())); }
+            else {
+                if (!p) { priv.push_back({ gid, {}, NULL }); p = &priv.back(); }
+                p->data.clear(); p->u = u;
+            }
+        }
+        if (old_u) old_u->Release();
         return S_OK;
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT *n, void *d) override
     {
-        if (!n) return E_INVALIDARG;
-        Lock l;
-        Priv *p = find(g);
-        if (!p) { *n = 0; return DXGI_ERROR_NOT_FOUND_; }
-        UINT need = p->u ? (UINT)sizeof(void *) : (UINT)p->data.size();
+        GUID gid;
+        if (!dcomp_read_ref(g, &gid)) return E_INVALIDARG;
+        UINT cap = 0;
+        if (!dcomp_read(n, &cap) || !tt_mem_writable(n, sizeof(UINT))) return E_INVALIDARG;
+        UINT need = 0;
+        bool found = false, is_u = false;
+        tt::IUnknown *u = NULL;
+        std::vector<uint8_t> bytes;
+        {
+            Lock l;
+            Priv *p = find(gid);
+            if (p) {
+                found = true;
+                is_u = p->u != NULL;
+                need = is_u ? (UINT)sizeof(void *) : (UINT)p->data.size();
+                if (d && cap >= need) {
+                    if (is_u) { u = p->u; u->AddRef(); }
+                    else bytes = p->data;
+                }
+            }
+        }
+        if (!found) { *n = 0; return DXGI_ERROR_NOT_FOUND_; }
         if (!d) { *n = need; return S_OK; }
-        if (*n < need) { *n = need; return (HRESULT)0x887A0003 /* DXGI_ERROR_MORE_DATA */; }
-        if (p->u) { p->u->AddRef(); memcpy(d, &p->u, sizeof(void *)); }
-        else if (need) memcpy(d, p->data.data(), need);
+        if (cap < need) { *n = need; return (HRESULT)0x887A0003 /* DXGI_ERROR_MORE_DATA */; }
+        if (need && !tt_mem_writable(d, need)) {
+            if (u) u->Release();
+            return E_INVALIDARG;
+        }
+        if (is_u) memcpy(d, &u, sizeof(void *));
+        else if (need) memcpy(d, bytes.data(), need);
         *n = need;
         return S_OK;
     }
@@ -527,6 +605,16 @@ struct SwapChain final : IDXGISwapChain4_ {
         /* tearing: only with sync 0 and a swapchain made for it, as DXGI checks (review 107 R-L8) */
         if ((flags & 0x200 /* DXGI_PRESENT_ALLOW_TEARING */) && (sync || !(desc.flags & 0x800 /* DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING */))) return DXGI_ERROR_INVALID_CALL_;
         if (flags & 1 /* DXGI_PRESENT_TEST */) return S_OK;
+        std::vector<RECT> dirty;
+        if (p) {
+            PresentParams pp{};
+            if (!dcomp_read(p, &pp)) return E_INVALIDARG;
+            if (pp.ndirty && pp.dirty) {
+                UINT cnt = std::min(pp.ndirty, 1024u);
+                dirty.resize(cnt);
+                if (!dcomp_copy_in(dirty.data(), pp.dirty, (size_t)cnt * sizeof(RECT))) return E_INVALIDARG;
+            }
+        }
         if (d12) return d12_present(this, sync, flags);
         bool nowait = flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */;
         if (nowait && shown_busy(this)) return DXGI_ERROR_WAS_STILL_DRAWING_;   /* a window it is shown in is being presented by another thread: it would wait */
@@ -536,9 +624,8 @@ struct SwapChain final : IDXGISwapChain4_ {
             if (!ctx) return DXGI_ERROR_INVALID_CALL_;
             Lock l;
             /* only what the program says it changed, where it says so; everything at the first present */
-            if (p && p->ndirty && p->dirty && presents) {
-                for (UINT i = 0; i < p->ndirty && i < 1024; i++) {
-                    RECT r = p->dirty[i];
+            if (!dirty.empty() && presents) {
+                for (RECT r : dirty) {
                     r.left = std::max(r.left, (LONG)0); r.top = std::max(r.top, (LONG)0);
                     r.right = std::min(r.right, (LONG)desc.w); r.bottom = std::min(r.bottom, (LONG)desc.h);
                     if (r.right <= r.left || r.bottom <= r.top) continue;
@@ -576,9 +663,10 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI GetFullscreenState(BOOL *fs, void **output_) override { if (fs) *fs = FALSE; if (output_) *output_ = NULL; return S_OK; }
     HRESULT WINAPI GetDesc(SwapDesc *d) override
     {
-        if (!d) return E_INVALIDARG;
-        Lock l;
-        *d = SwapDesc{ { desc.w, desc.h, { 0, 0 }, desc.format, 0, 0 }, desc.count_s, desc.quality_s, desc.usage, desc.buffers, NULL, TRUE, desc.effect, desc.flags };
+        if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
+        SwapDesc out;
+        { Lock l; out = SwapDesc{ { desc.w, desc.h, { 0, 0 }, desc.format, 0, 0 }, desc.count_s, desc.quality_s, desc.usage, desc.buffers, NULL, TRUE, desc.effect, desc.flags }; }
+        *d = out;
         return S_OK;
     }
     HRESULT WINAPI ResizeBuffers(UINT count, UINT w, UINT h, UINT fmt, UINT flags) override
@@ -604,14 +692,28 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI GetContainingOutput(void **out) override { if (out) *out = NULL; return DXGI_ERROR_INVALID_CALL_; }
     HRESULT WINAPI GetFrameStatistics(SwapStats *s) override { if (!s) return E_INVALIDARG; *s = {}; return DXGI_ERROR_FRAME_STATISTICS_DISJOINT_; }
     HRESULT WINAPI GetLastPresentCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = presents; return S_OK; }
-    HRESULT WINAPI GetDesc1(SwapDesc1 *d) override { if (!d) return E_INVALIDARG; Lock l; *d = desc; return S_OK; }
+    HRESULT WINAPI GetDesc1(SwapDesc1 *d) override
+    {
+        if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
+        SwapDesc1 out;
+        { Lock l; out = desc; }
+        *d = out;
+        return S_OK;
+    }
     HRESULT WINAPI GetFullscreenDesc(void *) override { return DXGI_ERROR_INVALID_CALL_; }
     HRESULT WINAPI GetHwnd(HWND *h) override { if (h) *h = NULL; return DXGI_ERROR_INVALID_CALL_; }
     HRESULT WINAPI GetCoreWindow(const GUID &, void **out) override { if (out) *out = NULL; return DXGI_ERROR_INVALID_CALL_; }
     BOOL WINAPI IsTemporaryMonoSupported() override { return FALSE; }
     HRESULT WINAPI GetRestrictToOutput(void **out) override { if (!out) return E_INVALIDARG; *out = output; ref(output); return S_OK; }
-    HRESULT WINAPI SetBackgroundColor(const RGBA *c) override { if (!c) return E_INVALIDARG; Lock l; bg = *c; return S_OK; }
-    HRESULT WINAPI GetBackgroundColor(RGBA *c) override { if (!c) return E_INVALIDARG; Lock l; *c = bg; return S_OK; }
+    HRESULT WINAPI SetBackgroundColor(const RGBA *c) override { RGBA col; if (!dcomp_read(c, &col)) return E_INVALIDARG; Lock l; bg = col; return S_OK; }
+    HRESULT WINAPI GetBackgroundColor(RGBA *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
+        RGBA col;
+        { Lock l; col = bg; }
+        *c = col;
+        return S_OK;
+    }
     HRESULT WINAPI SetRotation(UINT r) override { if (r < 1 || r > 4) return DXGI_ERROR_INVALID_CALL_; if (r != 1) return DXGI_ERROR_INVALID_CALL_; rotation = r; return S_OK; }
     HRESULT WINAPI GetRotation(UINT *r) override { if (!r) return E_INVALIDARG; *r = rotation; return S_OK; }
     HRESULT WINAPI SetSourceSize(UINT w, UINT h) override
@@ -621,7 +723,14 @@ struct SwapChain final : IDXGISwapChain4_ {
         src_w = w; src_h = h;
         return S_OK;
     }
-    HRESULT WINAPI GetSourceSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; Lock l; *w = src_w; *h = src_h; return S_OK; }
+    HRESULT WINAPI GetSourceSize(UINT *w, UINT *h) override
+    {
+        if (!w || !h || !tt_mem_writable(w, sizeof *w) || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG;
+        UINT sw, sh;
+        { Lock l; sw = src_w; sh = src_h; }
+        *w = sw; *h = sh;
+        return S_OK;
+    }
     HRESULT WINAPI SetMaximumFrameLatency(UINT n) override
     {
         if (!(desc.flags & 0x40)) return DXGI_ERROR_INVALID_CALL_;
@@ -641,11 +750,19 @@ struct SwapChain final : IDXGISwapChain4_ {
     }
     HRESULT WINAPI SetMatrixTransform(const M3x2 *m) override
     {
-        if (!m) return E_INVALIDARG;
-        if (m->m12 != 0 || m->m21 != 0 || m->m11 <= 0 || m->m22 <= 0) return E_INVALIDARG;   /* scale and translation only, as documented */
-        Lock l; matrix = *m; return S_OK;
+        M3x2 mat;
+        if (!dcomp_read(m, &mat)) return E_INVALIDARG;
+        if (!all_finite(&mat.m11, 6) || mat.m12 != 0 || mat.m21 != 0 || mat.m11 <= 0 || mat.m22 <= 0) return E_INVALIDARG;   /* scale and translation only, as documented */
+        Lock l; matrix = mat; return S_OK;
     }
-    HRESULT WINAPI GetMatrixTransform(M3x2 *m) override { if (!m) return E_INVALIDARG; Lock l; *m = matrix; return S_OK; }
+    HRESULT WINAPI GetMatrixTransform(M3x2 *m) override
+    {
+        if (!m || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
+        M3x2 mat;
+        { Lock l; mat = matrix; }
+        *m = mat;
+        return S_OK;
+    }
     UINT WINAPI GetCurrentBackBufferIndex() override
     {
         if (!d12) return 0;
@@ -939,17 +1056,20 @@ template <class I> struct Obj : I {
     HRESULT set(Val &p, float f) { if (!isfinite(f)) return E_INVALIDARG; Lock l; touch(); p.set(f); return S_OK; }
     HRESULT follow(Val &p, void *animation)
     {
-        Lock l;
         std::shared_ptr<const Curve> c = curve_of(animation, core);
         if (!c) return E_INVALIDARG;   /* none, another device's, or one without segments */
-        touch(); p.set(std::move(c), next_frame());
+        int64_t nf = next_frame();
+        Lock l;
+        touch(); p.set(std::move(c), nf);
         return S_OK;
     }
     HRESULT answer(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
         if (!out) return E_POINTER;
-        bool m = iid == IID_IUnknown || iid == IID_tt_dcomp_object;
-        for (const GUID *g : iids) m = m || iid == *g;
+        GUID gid;
+        if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
+        bool m = gid == IID_IUnknown || gid == IID_tt_dcomp_object;
+        for (const GUID *g : iids) m = m || gid == *g;
         if (!m) { *out = NULL; return E_NOINTERFACE; }
         AddRef();
         *out = static_cast<I *>(this);
@@ -987,16 +1107,33 @@ struct Surface final : Obj<IDCompVirtualSurface> {
     }
     HRESULT WINAPI BeginDraw(const RECT *r, const GUID &iid, void **out, POINT *offset) override
     {
-        if (!out || !offset) return E_INVALIDARG;
+        if (!out || !offset || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(offset, sizeof *offset)) return E_INVALIDARG;
         *out = NULL;
-        Lock l; touch();
-        if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
-        RECT u = r ? *r : RECT{ 0, 0, (LONG)w, (LONG)h };
-        if (u.left < 0 || u.top < 0 || u.right > (LONG)w || u.bottom > (LONG)h || u.left >= u.right || u.top >= u.bottom) return E_INVALIDARG;
-        HRESULT hr = qi(tex, iid, out);   /* ID3D11Texture2D, IDXGISurface, ID3D11Resource ...: DXVK answers */
-        if (hr < 0) return hr;
+        GUID gid;
+        if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
+        RECT ur{};
+        if (r && !dcomp_read(r, &ur)) return E_INVALIDARG;
+        void *t = NULL;
+        RECT u{};
+        {
+            Lock l; touch();
+            if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+            u = r ? ur : RECT{ 0, 0, (LONG)w, (LONG)h };
+            if (u.left < 0 || u.top < 0 || u.right > (LONG)w || u.bottom > (LONG)h || u.left >= u.right || u.top >= u.bottom) return E_INVALIDARG;
+            t = tex;
+            ref(t);
+            drawing = true;
+        }
+        void *res = NULL;
+        HRESULT hr = qi(t, gid, &res);   /* ID3D11Texture2D, IDXGISurface, ID3D11Resource ...: DXVK answers */
+        rel(t);
+        if (hr < 0) {
+            Lock l;
+            drawing = false;
+            return hr;
+        }
+        *out = res;
         offset->x = u.left; offset->y = u.top;   /* the whole texture is the surface: drawing goes at the rectangle's place */
-        drawing = true;
         return S_OK;
     }
     HRESULT WINAPI EndDraw() override { Lock l; touch(); if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; drawing = false; return S_OK; }
@@ -1026,14 +1163,17 @@ void *make_texture(void *d3d, void *ctx, UINT w, UINT h, UINT fmt, void *from)
 /* the pixels of scroll (NULL: all) moved by dx, dy, as far as they land in clip (NULL: the surface); the others stay */
 HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int dy)
 {
+    RECT sr{}, cr{};
+    if (scroll && !dcomp_read(scroll, &sr)) return E_INVALIDARG;
+    if (clip && !dcomp_read(clip, &cr)) return E_INVALIDARG;
     Ctx c(d3d);
     Lock l;
     if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     const int64_t W = w, H = h;
     int64_t l0 = 0, t0 = 0, r0 = W, b0 = H;   /* where they land */
-    if (scroll) { l0 = std::max<int64_t>(l0, scroll->left); t0 = std::max<int64_t>(t0, scroll->top); r0 = std::min<int64_t>(r0, scroll->right); b0 = std::min<int64_t>(b0, scroll->bottom); }
+    if (scroll) { l0 = std::max<int64_t>(l0, sr.left); t0 = std::max<int64_t>(t0, sr.top); r0 = std::min<int64_t>(r0, sr.right); b0 = std::min<int64_t>(b0, sr.bottom); }
     l0 = std::max<int64_t>(l0 + dx, 0); t0 = std::max<int64_t>(t0 + dy, 0); r0 = std::min(r0 + dx, W); b0 = std::min(b0 + dy, H);
-    if (clip) { l0 = std::max<int64_t>(l0, clip->left); t0 = std::max<int64_t>(t0, clip->top); r0 = std::min<int64_t>(r0, clip->right); b0 = std::min<int64_t>(b0, clip->bottom); }
+    if (clip) { l0 = std::max<int64_t>(l0, cr.left); t0 = std::max<int64_t>(t0, cr.top); r0 = std::min<int64_t>(r0, cr.right); b0 = std::min<int64_t>(b0, cr.bottom); }
     if (l0 >= r0 || t0 >= b0 || (!dx && !dy) || !tex) return S_OK;
     /* D3D11 has no copy within one texture whose parts overlap: over another one */
     UINT cw = (UINT)(r0 - l0), ch = (UINT)(b0 - t0);
@@ -1117,33 +1257,49 @@ struct Visual final : Obj<IDCompVisual> {
     HRESULT WINAPI SetOffsetX(float v) override { return set(ox, v); }
     HRESULT WINAPI SetOffsetYA(void *a) override { return follow(oy, a); }
     HRESULT WINAPI SetOffsetY(float v) override { return set(oy, v); }
-    void put(Xform *&to, Xform *x) { touch(); if (x) x->self->AddRef(); if (to) to->self->Release(); to = x; }   /* under the lock */
     HRESULT WINAPI SetTransformO(tt::IUnknown *t) override
     {
-        Lock l;
-        Xform *x = as_xform(t, core);
-        if (t && (!x || x->d3)) return E_INVALIDARG;
-        put(xf, x); m = { 1, 0, 0, 1, 0, 0 };
+        Xform *x = t ? as_xform_ref(t, core) : NULL;
+        if (t && (!x || x->d3)) { if (x) x->self->Release(); return E_INVALIDARG; }
+        Xform *old = NULL;
+        { Lock l; touch(); old = xf; xf = x; m = { 1, 0, 0, 1, 0, 0 }; }
+        if (old) old->self->Release();
         return S_OK;
     }
-    HRESULT WINAPI SetTransform(const M3x2 &v) override { if (!all_finite(&v.m11, 6)) return E_INVALIDARG; Lock l; put(xf, NULL); m = v; return S_OK; }
+    HRESULT WINAPI SetTransform(const M3x2 &v) override
+    {
+        M3x2 mv;
+        if (!dcomp_read_ref(v, &mv) || !all_finite(&mv.m11, 6)) return E_INVALIDARG;
+        Xform *old = NULL;
+        { Lock l; touch(); old = xf; xf = NULL; m = mv; }
+        if (old) old->self->Release();
+        return S_OK;
+    }
     HRESULT WINAPI SetTransformParent(IDCompVisual *) override { return S_OK; }
     HRESULT WINAPI SetEffect(tt::IUnknown *e) override
     {
-        Lock l;
-        EffectGroup *g = as_effect_group(e, core);
-        Xform *x = g ? NULL : as_xform(e, core);
+        EffectGroup *g = e ? as_effect_group_ref(e, core) : NULL;
+        Xform *x = (e && !g) ? as_xform_ref(e, core) : NULL;
         if (e && !g && !x) return E_INVALIDARG;   /* (no filter effects here) */
-        if (g) g->AddRef();
-        if (group) group->Release();
-        group = g;
-        put(effect, x);
+        EffectGroup *old_g = NULL;
+        Xform *old_e = NULL;
+        { Lock l; touch(); old_g = group; group = g; old_e = effect; effect = x; }
+        if (old_g) old_g->Release();
+        if (old_e) old_e->self->Release();
         return S_OK;
     }
     HRESULT WINAPI SetBitmapInterpolationMode(int mode) override { return mode < -1 || mode > 2 ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetBorderMode(int mode) override { return mode < -1 || mode > 2 ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetClipO(tt::IUnknown *c) override;
-    HRESULT WINAPI SetClip(const RectF &r) override { if (!all_finite(&r.l, 4)) return E_INVALIDARG; Lock l; touch(); if (clipobj) { clipobj->Release(); clipobj = NULL; } has_clip = true; clip = r; return S_OK; }
+    HRESULT WINAPI SetClip(const RectF &r) override
+    {
+        RectF rv;
+        if (!dcomp_read_ref(r, &rv) || !all_finite(&rv.l, 4)) return E_INVALIDARG;
+        RectClip *old = NULL;
+        { Lock l; touch(); old = clipobj; clipobj = NULL; has_clip = true; clip = rv; }
+        if (old) old->Release();
+        return S_OK;
+    }
     HRESULT WINAPI SetContent(tt::IUnknown *c) override;
     HRESULT WINAPI AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv) override;
     HRESULT WINAPI RemoveVisual(IDCompVisual *v) override;
@@ -1162,30 +1318,44 @@ struct Visual final : Obj<IDCompVisual> {
         return S_OK;
     }
     /* a visual is flat and so is what its parent sees of it (DCOMPOSITION_DEPTH_MODE_TREE): a depth alone moves nothing */
-    HRESULT WINAPI SetOffsetZA(void *a) override { Lock l; return curve_of(a, core) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI SetOffsetZA(void *a) override { return curve_of(a, core) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetOffsetZ(float v) override { return isfinite(v) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetOpacityA(void *a) override { return follow(opacity, a); }
     HRESULT WINAPI SetOpacity(float v) override { return set(opacity, v); }
     HRESULT WINAPI SetTransform3DO(tt::IUnknown *t) override
     {
-        Lock l;
-        Xform *x = as_xform(t, core);
+        Xform *x = t ? as_xform_ref(t, core) : NULL;
         if (t && !x) return E_INVALIDARG;
-        put(xf3, x); m3 = ident44;
+        Xform *old = NULL;
+        { Lock l; touch(); old = xf3; xf3 = x; m3 = ident44; }
+        if (old) old->self->Release();
         return S_OK;
     }
-    HRESULT WINAPI SetTransform3D(const M44 &v) override { if (!all_finite(&v.m[0][0], 16)) return E_INVALIDARG; Lock l; put(xf3, NULL); m3 = v; return S_OK; }
+    HRESULT WINAPI SetTransform3D(const M44 &v) override
+    {
+        M44 mv;
+        if (!dcomp_read_ref(v, &mv) || !all_finite(&mv.m[0][0], 16)) return E_INVALIDARG;
+        Xform *old = NULL;
+        { Lock l; touch(); old = xf3; xf3 = NULL; m3 = mv; }
+        if (old) old->self->Release();
+        return S_OK;
+    }
     HRESULT WINAPI SetVisible(BOOL v) override { Lock l; touch(); visible = v != FALSE; return S_OK; }
 };
-/* one of ours (of any device), as the program hands it back; NULL: not ours */
-template <class T> T *ours(tt::IUnknown *p)
+/* one of ours (of any device), as the program hands it back, with an owned COM ref; NULL: not ours */
+template <class T> T *ours_ref(tt::IUnknown *p)
 {
     void *o = NULL;
-    if (!p || p->QueryInterface(IID_tt_dcomp_object, &o) < 0 || !o) return NULL;
-    ((tt::IUnknown *)o)->Release();
-    return static_cast<T *>(static_cast<tt::IUnknown *>(o));   /* the caller made sure of the type by its interface */
+    if (!dcomp_com_readable(p) || p->QueryInterface(IID_tt_dcomp_object, &o) < 0 || !o) return NULL;
+    return static_cast<T *>(static_cast<tt::IUnknown *>(o));   /* caller owns the QI ref */
 }
-Visual *as_visual(IDCompVisual *v) { return v ? static_cast<Visual *>(ours<IDCompVisual>(v)) : NULL; }
+template <class T> T *ours(tt::IUnknown *p)
+{
+    T *r = ours_ref<T>(p);
+    if (r) r->Release();
+    return r;
+}
+Visual *as_visual_ref(IDCompVisual *v) { return v ? static_cast<Visual *>(ours_ref<IDCompVisual>(v)) : NULL; }
 
 /* What a target shows: its tree as the last Commit found it, since a present composes at any time and must not
  * show changes the program has not committed. Flat, parents before their children. */
@@ -1291,23 +1461,36 @@ struct Target final : Obj<IDCompTarget> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionTarget }); }
     HRESULT WINAPI SetRoot(IDCompVisual *v) override
     {
-        Lock l; touch();
-        Visual *nv = as_visual(v);
-        if (v && (!nv || nv->core != core)) return E_INVALIDARG;
-        if (nv && (nv->parent || (nv->target && nv->target != this))) return E_INVALIDARG;   /* a child, or another target's root */
-        if (nv == root) return S_OK;
-        if (nv) { nv->AddRef(); nv->target = this; }
-        if (root) { root->target = NULL; root->Release(); }
-        root = nv;
+        Visual *nv = v ? as_visual_ref(v) : NULL;
+        if (v && (!nv || nv->core != core)) { if (nv) nv->Release(); return E_INVALIDARG; }
+        Visual *old = NULL;
+        {
+            Lock l; touch();
+            if (nv && (nv->parent || (nv->target && nv->target != this))) { old = nv; nv = NULL; goto bad; }   /* a child, or another target's root */
+            if (nv == root) { old = nv; goto ok; }   /* release our extra ref outside the lock */
+            old = root;
+            if (nv) nv->target = this;
+            if (old) old->target = NULL;
+            root = nv;
+        }
+    ok:
+        if (old) old->Release();
         return S_OK;
+    bad:
+        if (old) old->Release();
+        return E_INVALIDARG;
     }
 };
 
 void Visual::destroy()
 {
-    Lock l;
-    for (Visual *k : kids) { k->parent = NULL; k->Release(); }
-    kids.clear();
+    std::vector<Visual *> k;
+    {
+        Lock l;
+        k.swap(kids);
+        for (Visual *x : k) x->parent = NULL;
+    }
+    for (Visual *x : k) x->Release();
     if (clipobj) clipobj->Release();
     for (Xform *x : { xf, xf3, effect }) if (x) x->self->Release();
     if (group) group->Release();
@@ -1316,24 +1499,25 @@ void Visual::destroy()
 }
 HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 {
-    Lock l; touch();
     RectClip *rc = NULL;
     if (c) {
+        if (!dcomp_com_readable(c)) return E_INVALIDARG;
         void *x = NULL;
         if (c->QueryInterface(IID_IDCompositionRectangleClip, &x) < 0 || !x) return E_INVALIDARG;
         ((tt::IUnknown *)x)->Release();
-        rc = static_cast<RectClip *>(ours<IDCompRectClip>(c));
-        if (!rc || rc->core != core) return E_INVALIDARG;   /* another device's clip: refused, as on Windows (review 107 R-L5) */
-        rc->AddRef();
+        rc = static_cast<RectClip *>(ours_ref<IDCompRectClip>(c));
+        if (!rc || rc->core != core) { if (rc) rc->Release(); return E_INVALIDARG; }   /* another device's clip: refused, as on Windows (review 107 R-L5) */
     }
-    if (clipobj) clipobj->Release();
-    clipobj = rc; has_clip = false;
+    RectClip *old = NULL;
+    { Lock l; touch(); old = clipobj; clipobj = rc; has_clip = false; }
+    if (old) old->Release();
     return S_OK;
 }
 HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
 {
     bool sc = false, sh = false;
     if (c) {
+        if (!dcomp_com_readable(c)) return E_INVALIDARG;
         void *x = NULL;
         Surface *s = NULL;
         if (c->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) {
@@ -1372,34 +1556,56 @@ HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
 bool is_ancestor(Visual *a, Visual *v) { for (int d = 0; v && d < 4096; d++, v = v->parent) if (v == a) return true; return false; }
 HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv)
 {
-    Lock l; touch();
-    Visual *nv = as_visual(v), *rv = refv ? as_visual(refv) : NULL;
-    if (!nv || nv->core != core || (refv && (!rv || rv->parent != this))) return E_INVALIDARG;
-    if (nv->parent || nv->target || is_ancestor(nv, this)) return E_INVALIDARG;   /* already in a tree, or a loop */
-    size_t at;
-    /* with no reference: FALSE puts it on top of its siblings, TRUE at the bottom (as documented) */
-    if (!rv) at = above ? 0 : kids.size();
-    else { at = (size_t)(std::find(kids.begin(), kids.end(), rv) - kids.begin()); if (above) at++; }
-    nv->AddRef(); nv->parent = this;
-    kids.insert(kids.begin() + (long)at, nv);
+    Visual *nv = as_visual_ref(v), *rv = refv ? as_visual_ref(refv) : NULL;
+    if (!nv || nv->core != core || (refv && !rv)) {
+        if (nv) nv->Release();
+        if (rv) rv->Release();
+        return E_INVALIDARG;
+    }
+    bool ok = false;
+    {
+        Lock l; touch();
+        if ((!rv || rv->parent == this) && !nv->parent && !nv->target && !is_ancestor(nv, this)) {   /* not already in a tree, nor a loop */
+            size_t at;
+            /* with no reference: FALSE puts it on top of its siblings, TRUE at the bottom (as documented) */
+            if (!rv) at = above ? 0 : kids.size();
+            else { at = (size_t)(std::find(kids.begin(), kids.end(), rv) - kids.begin()); if (above) at++; }
+            nv->parent = this;
+            kids.insert(kids.begin() + (long)at, nv);   /* transfers nv's ref to kids */
+            ok = true;
+        }
+    }
+    if (rv) rv->Release();
+    if (!ok) { nv->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 HRESULT WINAPI Visual::RemoveVisual(IDCompVisual *v)
 {
-    Lock l; touch();
-    Visual *nv = as_visual(v);
-    auto it = std::find(kids.begin(), kids.end(), nv);
-    if (!nv || it == kids.end()) return E_INVALIDARG;
-    kids.erase(it);
-    nv->parent = NULL;
+    Visual *nv = as_visual_ref(v);
+    if (!nv) return E_INVALIDARG;
+    bool removed = false;
+    {
+        Lock l; touch();
+        auto it = std::find(kids.begin(), kids.end(), nv);
+        if (it != kids.end()) {
+            kids.erase(it);
+            nv->parent = NULL;
+            removed = true;
+        }
+    }
+    if (removed) nv->Release();
     nv->Release();
-    return S_OK;
+    return removed ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI Visual::RemoveAllVisuals()
 {
-    Lock l; touch();
-    std::vector<Visual *> k; k.swap(kids);
-    for (Visual *x : k) { x->parent = NULL; x->Release(); }
+    std::vector<Visual *> k;
+    {
+        Lock l; touch();
+        k.swap(kids);
+        for (Visual *x : k) x->parent = NULL;
+    }
+    for (Visual *x : k) x->Release();
     return S_OK;
 }
 

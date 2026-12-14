@@ -33,6 +33,7 @@
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <wctype.h>
 
@@ -100,11 +101,30 @@ HANDLE global_from_fixed(const void *p, size_t n)
     if (n) memcpy(g, p, n);
     return g;
 }
+bool safe_read_guest(void *dst, const void *src, size_t n)
+{
+    if (!n) return true;
+    if (!src) return false;
+    struct iovec l = { dst, n }, r = { (void *)src, n };
+    ssize_t got = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
+    if (got == (ssize_t)n) return true;
+    if (got < 0 && (errno == ENOSYS || errno == EPERM)) {
+        if (!tt_mem_readable(src, n)) return false;
+        memcpy(dst, src, n);
+        return true;
+    }
+    return false;
+}
 std::string global_bytes(HANDLE h)
 {
     void *p = h ? global_lock(h) : nullptr;
     if (!p) return std::string();
-    std::string s((const char *)p, global_size(h));
+    size_t n = global_size(h);
+    std::string s;
+    if (n <= 64u * 1024u * 1024u) {
+        s.resize(n);
+        if (n && !safe_read_guest(&s[0], p, n)) s.clear();
+    }
     global_unlock(h);
     return s;
 }
@@ -119,8 +139,8 @@ void free_entry(clip_entry &e)
         if (void *p = global_lock(e.data)) {
             if (global_size(e.data) >= sizeof(METAFILEPICT_)) {
                 METAFILEPICT_ mp;
-                memcpy(&mp, p, sizeof mp);
-                if (mp.hMF) g32<BOOL (WINAPI *)(HANDLE)>("DeleteMetaFile")(mp.hMF);
+                if (safe_read_guest(&mp, p, sizeof mp) && mp.hMF)
+                    g32<BOOL (WINAPI *)(HANDLE)>("DeleteMetaFile")(mp.hMF);
             }
             global_unlock(e.data);
         }
@@ -250,7 +270,7 @@ bool dib_pixels(const std::string &dib, int *w, int *h, std::vector<uint32_t> &p
     /* 64-bit: in a 32-bit process the row size and the image size wrapped, the check passed and the pixel loop
      * ran past both buffers (review R2) */
     uint64_t stride = (((uint64_t)*w * bh->bpp + 31) / 32) * 4, off = dib_header_bytes(dib);
-    if (dib.size() < off || (dib.size() - off) / stride < (uint64_t)*h) return false;   /* the pixels lie in the data */
+    if (!off || dib.size() < off || (dib.size() - off) / stride < (uint64_t)*h) return false;   /* the pixels lie in the data */
     px.resize((size_t)*w * *h);
     for (int y = 0; y < *h; y++) {
         const BYTE *row = (const BYTE *)dib.data() + off + (size_t)stride * (size_t)(bh->h < 0 ? y : *h - 1 - y);
@@ -430,13 +450,17 @@ std::string gnome_files(const std::string &hdrop, bool cut)
 std::string dib_of_bitmap(HANDLE bmp)
 {
     struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } b = {};
-    if (!bmp || !g32<int (WINAPI *)(HANDLE, int, void *)>("GetObjectW")(bmp, sizeof b, &b) || b.width <= 0) return std::string();
-    BIH bh = { 40, b.width, b.height, 1, 32, 0, 0, 0, 0, 0, 0 };
+    if (!bmp || !g32<int (WINAPI *)(HANDLE, int, void *)>("GetObjectW")(bmp, sizeof b, &b) || b.width <= 0 || b.height <= 0) return std::string();
+    uint64_t pixels = (uint64_t)b.width * (uint64_t)b.height;
+    if (pixels > (64u * 1024u * 1024u) / 4u) return std::string();
+    uint64_t bytes = pixels * 4u;
+    BIH bh = { 40, b.width, b.height, 1, 32, 0, (DWORD)bytes, 0, 0, 0, 0 };
     std::string d((const char *)&bh, sizeof bh);
-    d.resize(sizeof bh + (size_t)b.width * b.height * 4);
+    d.resize(sizeof bh + (size_t)bytes);
     HDC dc = u32<HDC (WINAPI *)(HWND)>("GetDC")(nullptr);
-    g32<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("GetDIBits")(dc, bmp, 0, (UINT)b.height, &d[sizeof bh], &d[0], 0);
+    int lines = g32<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("GetDIBits")(dc, bmp, 0, (UINT)b.height, &d[sizeof bh], &d[0], 0);
     u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
+    if (lines <= 0) return std::string();
     return d;
 }
 HANDLE bitmap_of_dib(const char *data, size_t len)
@@ -701,10 +725,10 @@ ShmBuf serialize_clip_shm()
             void *p = global_lock(e.data);
             if (p && global_size(e.data) >= sizeof(METAFILEPICT_)) {
                 METAFILEPICT_ mp;
-                memcpy(&mp, p, sizeof mp);
+                bool ok = safe_read_guest(&mp, p, sizeof mp);
                 global_unlock(e.data);
                 auto gmfb = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetMetaFileBitsEx");
-                UINT n = (mp.hMF && gmfb) ? gmfb(mp.hMF, 0, nullptr) : 0;
+                UINT n = (ok && mp.hMF && gmfb) ? gmfb(mp.hMF, 0, nullptr) : 0;
                 if (n > 0 && n <= 32u * 1024u * 1024u) {
                     ShmBuf buf;
                     if (buf.resize(12 + (size_t)n)) {
@@ -727,7 +751,14 @@ ShmBuf serialize_clip_shm()
             void *p = global_lock(e.data);
             if (p) {
                 size_t n = global_size(e.data);
-                push_item(e.fmt, SHM_HGLOBAL, p, n);
+                if (n <= 32u * 1024u * 1024u && count < 256 && out.size + sizeof(ShmClipItem) + n <= 64u * 1024u * 1024u) {
+                    ShmClipItem ih = { (uint32_t)e.fmt, SHM_HGLOBAL, (uint32_t)n };
+                    size_t mark = out.size;
+                    if (out.append(&ih, sizeof ih) && (!n || (out.resize(out.size + n) && safe_read_guest(out.data + mark + sizeof ih, p, n))))
+                        count++;
+                    else
+                        out.size = mark;
+                }
                 global_unlock(e.data);
             }
         }
@@ -929,7 +960,12 @@ HANDLE get(UINT fmt)
             clip_render_tids.push_back(owner_tid);
             in_render_format = true;
             pthread_mutex_unlock(&clip_lock);
-            u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(owner, 0x0305 /* WM_RENDERFORMAT */, fmt, 0);
+            struct RenderArg { HWND owner; UINT fmt; } ra = { owner, fmt };
+            DWORD code = 0;
+            tt_seh_guard([](void *a) {
+                RenderArg *r = (RenderArg *)a;
+                u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(r->owner, 0x0305 /* WM_RENDERFORMAT */, r->fmt, 0);
+            }, &ra, nullptr, nullptr, &code);
             pthread_mutex_lock(&clip_lock);
             in_render_format = false;
             for (size_t i = clip_render_tids.size(); i-- > 0;)
@@ -1226,7 +1262,12 @@ void tt_clip_owner_destroying(HWND h)
         }
     }
     if (!is_owner) return;
-    if (delayed) u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(h, 0x0306 /* WM_RENDERALLFORMATS */, 0, 0);
+    if (delayed) {
+        DWORD code = 0;
+        tt_seh_guard([](void *a) {
+            u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")((HWND)a, 0x0306 /* WM_RENDERALLFORMATS */, 0, 0);
+        }, (void *)h, nullptr, nullptr, &code);
+    }
     tt::ScopedLock l(clip_lock);
     clip_render_all_tid = 0;
     if (clip_owner != h) return;   /* emptied or taken meanwhile */
@@ -1346,9 +1387,8 @@ static WINAPI BOOL tt_EmptyClipboard(void)
 }
 static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
 {
-    tt::ScopedLock l(clip_lock);
     DWORD tid = cur_tid();
-    bool rendering = tid_is_rendering(tid);
+    bool rendering = false;
     auto can_set = [&]() -> bool {
         if (clip_open_tid == tid || rendering) return true;
         if (!clip_open_tid || !clip_owner) return false;   /* (Windows: ERROR_CLIPBOARD_NOT_OPEN, also for the owner) */
@@ -1356,19 +1396,45 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
         tt_window *ow = tt_window_get(clip_owner);
         return ow && ow->thread == tt_ensure_thread();
     };
-    if (!can_set()) { tt_set_last_error(1418); return nullptr; }
-    if (!fmt) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return nullptr; }
-    apply_foreign();
-    if (!can_set()) { tt_set_last_error(1418); return nullptr; }
-    /* Windows forces NUL termination on the final char/WCHAR of stored text handles */
+    {
+        tt::ScopedLock l(clip_lock);
+        rendering = tid_is_rendering(tid);
+        if (!can_set()) { tt_set_last_error(1418); return nullptr; }
+        if (!fmt) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return nullptr; }
+        apply_foreign();
+        rendering = tid_is_rendering(tid);
+        if (!can_set()) { tt_set_last_error(1418); return nullptr; }
+    }
+    /* Windows forces NUL termination on the final char/WCHAR of stored text handles; probe and write outside clip_lock */
     if (h && is_text(fmt)) {
+        tt_set_last_error(0);
         SIZE_T sz = k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize")(h);
-        if (void *p = sz ? k32<void *(WINAPI *)(HANDLE)>("GlobalLock")(h) : nullptr) {
-            if (fmt == CF_UNICODETEXT) { if (sz >= 2) ((WCHAR *)p)[sz / 2 - 1] = 0; }
-            else ((char *)p)[sz - 1] = 0;
+        if (!sz && tt_get_last_error() == ERROR_INVALID_HANDLE) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return nullptr;
+        }
+        if (sz) {
+            void *p = k32<void *(WINAPI *)(HANDLE)>("GlobalLock")(h);
+            if (!p) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+            bool ok = true;
+            if (fmt == CF_UNICODETEXT) {
+                if (sz >= 2) {
+                    WCHAR *tail = (WCHAR *)p + (sz / 2 - 1);
+                    if (tt_mem_writable(tail, sizeof(WCHAR))) *tail = 0;
+                    else ok = false;
+                }
+            } else {
+                char *tail = (char *)p + (sz - 1);
+                if (tt_mem_writable(tail, 1)) *tail = 0;
+                else ok = false;
+            }
             k32<BOOL (WINAPI *)(HANDLE)>("GlobalUnlock")(h);
+            if (!ok) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
         }
     }
+    tt::ScopedLock l(clip_lock);
+    rendering = tid_is_rendering(tid);
+    if (!can_set()) { tt_set_last_error(1418); return nullptr; }
     /* a format set again replaces the old data; synthesized copies of others go */
     for (size_t k = 0; k < clip.size();) {
         clip_entry &e = clip[k];
