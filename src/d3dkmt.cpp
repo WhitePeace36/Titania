@@ -854,6 +854,7 @@ struct kmt_sync_local {
     UINT device = 0;
     UINT flags = 0;
     std::shared_ptr<kmt_sync_obj> obj;
+    std::shared_ptr<bool> alive;
 };
 
 struct kmt_async_waiter {
@@ -1292,6 +1293,7 @@ struct kmt_device {
     UINT adapter_idx;
     UINT num_sources;
     UINT queued_present_limit;
+    std::shared_ptr<bool> alive;
 };
 struct vidpn_owner {
     UINT device;
@@ -1751,7 +1753,7 @@ static WINAPI NTSTATUS tt_D3DKMTCloseAdapter(void *p)
 
 /* ---- devices, VidPn source ownership, queued limits, occlusion ---- */
 
-static void kmt_prune_async_waiters(kmt_state *st);
+static void kmt_sync_mark_dead(kmt_state *st, const std::vector<std::shared_ptr<bool>> &dead_alives);
 
 static kmt_device *find_device_locked(kmt_state *st, UINT hDevice)
 {
@@ -1811,7 +1813,7 @@ static WINAPI NTSTATUS tt_D3DKMTCreateDevice(void *p)
         tt::ScopedLock l(st->lock);
         hdev = alloc_handle_locked(st);
         if (!hdev) return KMT_STATUS_NO_MEMORY;
-        st->devices.push_back({ hdev, ent.adapter_idx, ent.ad.num_sources, KMT_DEFAULT_QUEUED_PRESENT_LIMIT });
+        st->devices.push_back({ hdev, ent.adapter_idx, ent.ad.num_sources, KMT_DEFAULT_QUEUED_PRESENT_LIMIT, std::make_shared<bool>(true) });
     }
     d.hDevice = hdev;
     d.pCommandBuffer = nullptr;
@@ -1832,12 +1834,13 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
     memcpy(&hDevice, p, sizeof hDevice);
     if (!hDevice) return KMT_STATUS_INVALID_PARAMETER;
     kmt_state *st = kmt();
-    bool dropped_sync = false;
+    std::vector<std::shared_ptr<bool>> dead_alives;
     {
         tt::ScopedLock l(st->lock);
         auto it = std::find_if(st->devices.begin(), st->devices.end(),
                                [hDevice](const kmt_device &d) { return d.handle == hDevice; });
         if (it == st->devices.end()) return KMT_STATUS_INVALID_PARAMETER;
+        if (it->alive) dead_alives.push_back(std::move(it->alive));
         st->devices.erase(it);
         vidpn_release_locked(st, hDevice);
         /* Clean up local device-owned resources, allocations, and sync handles. */
@@ -1858,8 +1861,8 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
         for (auto sit = st->syncs.begin(); sit != st->syncs.end(); ) {
             if (sit->second.device == hDevice) {
                 UINT gh = sit->second.obj ? sit->second.obj->global_handle : 0;
+                if (sit->second.alive) dead_alives.push_back(std::move(sit->second.alive));
                 sit = st->syncs.erase(sit);
-                dropped_sync = true;
                 if (gh) {
                     auto git = st->global_syncs.find(gh);
                     if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
@@ -1867,7 +1870,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
             } else ++sit;
         }
     }
-    if (dropped_sync) kmt_prune_async_waiters(st);
+    kmt_sync_mark_dead(st, dead_alives);
     return KMT_STATUS_SUCCESS;
 }
 
@@ -2617,13 +2620,14 @@ static void kmt_eval_async_waiters_locked(kmt_state *st, std::vector<tt_object *
     }
 }
 
-static void kmt_prune_async_waiters(kmt_state *st)
+static void kmt_sync_mark_dead(kmt_state *st, const std::vector<std::shared_ptr<bool>> &dead_alives)
 {
     std::vector<tt_object *> to_signal, to_release;
     {
         tt::ScopedLock l(st->sync_lock);
-        if (st->async_waiters.empty()) return;
-        kmt_eval_async_waiters_locked(st, to_signal, to_release);
+        for (const auto &a : dead_alives) if (a) *a = false;
+        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
+        if (st->sync_waiters > 0) pthread_cond_broadcast(&st->sync_cond);
     }
     for (tt_object *ev : to_signal) {
         tt_event_set(ev);
@@ -2682,7 +2686,7 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
             obj->global_handle = h_global;
             st->global_syncs[h_global] = obj;
         }
-        st->syncs[h_local] = { h_local, d.hDevice, d.Info.Flags, obj };
+        st->syncs[h_local] = { h_local, d.hDevice, d.Info.Flags, obj, std::make_shared<bool>(true) };
     }
 
     if (d.Info.Type == KMT_SYNC_MONITORED_FENCE) {
@@ -2749,11 +2753,13 @@ static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
 
     kmt_state *st = kmt();
     std::shared_ptr<kmt_sync_obj> dropped;
+    std::shared_ptr<bool> dead_alive;
     {
         tt::ScopedLock l(st->lock);
         auto it = st->syncs.find(d.hSyncObject);
         if (it == st->syncs.end()) return KMT_STATUS_INVALID_PARAMETER;
         dropped = std::move(it->second.obj);
+        dead_alive = std::move(it->second.alive);
         UINT gh = dropped ? dropped->global_handle : 0;
         st->syncs.erase(it);
         dropped.reset();
@@ -2762,7 +2768,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
             if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
         }
     }
-    kmt_prune_async_waiters(st);
+    kmt_sync_mark_dead(st, { dead_alive });
     return KMT_STATUS_SUCCESS;
 }
 
@@ -2785,7 +2791,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
         if (!obj) { st->global_syncs.erase(git); return KMT_STATUS_INVALID_HANDLE; }
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
-        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED, obj };
+        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED, obj, std::make_shared<bool>(true) };
     }
     d.hSyncObject = h_local;
     memcpy(p, &d, sizeof d);
@@ -2811,7 +2817,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle(void *p)
         tt::ScopedLock l(st->lock);
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
-        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, bundle->sync };
+        st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, bundle->sync, std::make_shared<bool>(true) };
     }
     d.hSyncObject = h_local;
     memcpy(p, &d, sizeof d);
@@ -2839,7 +2845,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle2(void *p)
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
         UINT flags = d.Flags | KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY;
-        st->syncs[h_local] = { h_local, d.hDevice, flags, bundle->sync };
+        st->syncs[h_local] = { h_local, d.hDevice, flags, bundle->sync, std::make_shared<bool>(true) };
     }
     d.hSyncObject = h_local;
     if (bundle->sync->type == KMT_SYNC_MONITORED_FENCE || bundle->sync->type == KMT_SYNC_PERIODIC_MONITORED_FENCE) {
@@ -2987,17 +2993,23 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
     }
 
     kmt_state *st = kmt();
+    std::shared_ptr<bool> dev_alive;
     std::vector<std::shared_ptr<kmt_sync_obj>> objs;
+    std::vector<std::shared_ptr<bool>> alives;
     objs.reserve(d.ObjectCount);
+    alives.reserve(d.ObjectCount);
     {
         tt::ScopedLock l(st->lock);
-        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
+        kmt_device *dev = find_device_locked(st, d.hDevice);
+        if (!dev) return KMT_STATUS_INVALID_PARAMETER;
+        dev_alive = dev->alive;
         for (UINT i = 0; i < d.ObjectCount; i++) {
             auto it = st->syncs.find(handles[i]);
             if (it == st->syncs.end() || !it->second.obj) return KMT_STATUS_INVALID_PARAMETER;
             if ((it->second.flags & KMT_SYNC_FLAG_NO_WAIT) || !kmt_sync_is_fence(it->second.obj->type))
                 return KMT_STATUS_INVALID_PARAMETER;
             objs.push_back(it->second.obj);
+            alives.push_back(it->second.alive);
         }
     }
 
@@ -3022,12 +3034,19 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
     }
 
     tt::ScopedLock l(st->sync_lock);
-    while (!kmt_sync_condition_met_locked(objs, targets, wait_any)) {
+    for (;;) {
+        if (kmt_sync_condition_met_locked(objs, targets, wait_any)) return KMT_STATUS_SUCCESS;
+        if (dev_alive && !*dev_alive) return KMT_STATUS_INVALID_HANDLE;
+        bool any_dead = false, any_alive = false;
+        for (const auto &a : alives) {
+            if (!a || !*a) any_dead = true;
+            else any_alive = true;
+        }
+        if ((!wait_any && any_dead) || (wait_any && !any_alive)) return KMT_STATUS_INVALID_HANDLE;
         st->sync_waiters++;
         pthread_cond_wait(&st->sync_cond, &st->sync_lock);
         st->sync_waiters--;
     }
-    return KMT_STATUS_SUCCESS;
 }
 
 /* ---- keyed mutexes ---- */
@@ -3943,7 +3962,7 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
         if (ok && opt_sync) {
             h_sync = alloc_handle_locked(st);
             if (!h_sync) ok = false;
-            else st->syncs[h_sync] = { h_sync, hDevice, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, opt_sync };
+            else st->syncs[h_sync] = { h_sync, hDevice, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, opt_sync, std::make_shared<bool>(true) };
         }
         if (!ok) {
             if (h_sync) st->syncs.erase(h_sync);

@@ -2145,3 +2145,8 @@ src/ws2_32_sock.cpp       ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_98
 src/ws2_32_ext.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_987)\b
 src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_987)\b
 src/file.cpp              ^(files|iocp|wave_987)\b
+tests/wave_988.c          ^wave_988\b
+src/pipe.cpp              ^(pipe|iocp|wave_949|wave_956|wave_988)\b
+src/file_lock.cpp         ^(files|iocp|wave_988)\b
+src/opengl.cpp            ^(opengl|wave_862|wave_988)\b
+src/d3dkmt.cpp            ^(kmt_keyed_mutex_shm_506|wave_862|wave_988)\b

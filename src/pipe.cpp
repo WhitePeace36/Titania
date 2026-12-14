@@ -24,6 +24,7 @@
  * Not done: messages larger than the socket buffer (about 200 KiB) on message pipes.
  */
 #include "titania.h"
+#include "nt_io.h"
 #include "proclist.h"
 #include <errno.h>
 #include <new>
@@ -43,6 +44,7 @@
 #include <dirent.h>
 #include <limits.h>
 #include <unistd.h>
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -357,7 +359,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
     bool msg_mode = p->message && p->read_mode;
     if (p->left_size()) {
         size_t k = p->left_size() < n ? p->left_size() : n;
-        if (k) memcpy(buf, p->left.data() + p->loff, k);
+        if (k && !tt_poke_copy(buf, p->left.data() + p->loff, k)) return (NTSTATUS)0xC0000005;
         p->loff += k; *got = (DWORD)k;
         if (p->left_size()) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         p->left.clear(); p->loff = 0;
@@ -382,7 +384,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             if (r > 0) { *got += (DWORD)r; return 0; }
             if (r == 0) return *got ? 0 : eof_status(p);
             if (errno == EAGAIN) return *got ? 0 : ST_PENDING;
-            return *got ? 0 : errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR;
+            return *got ? 0 : errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
         }
         ssize_t sz;
         do sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
@@ -397,19 +399,31 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         }
         if (n == 0) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         if ((size_t)sz <= n - *got) {
-            ssize_t r = recv(fd, buf + *got, (size_t)sz, MSG_DONTWAIT);
-            if (r > 0) *got += (DWORD)r;
+            ssize_t r;
+            do r = recv(fd, buf + *got, (size_t)sz, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
+            if (r < 0) return *got ? 0 : errno == EFAULT ? (NTSTATUS)0xC0000005 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+            if (r == 0) return *got ? 0 : eof_status(p);
+            *got += (DWORD)r;
             if (msg_mode || *got == n) return 0;
             continue;
         }
         std::vector<char> tmp((size_t)sz);
-        ssize_t r = recv(fd, tmp.data(), tmp.size(), MSG_DONTWAIT);
-        if (r < 0) return *got ? 0 : ST_IO_DEVICE_ERROR;
-        size_t k = n - *got;
-        memcpy(buf + *got, tmp.data(), k);
-        *got = n;
-        p->left.assign(tmp.begin() + (long)k, tmp.begin() + r); p->loff = 0;
-        return msg_mode ? ST_BUFFER_OVERFLOW : 0;
+        ssize_t r;
+        do r = recv(fd, tmp.data(), tmp.size(), MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
+        if (r < 0) return *got ? 0 : errno == EAGAIN ? ST_PENDING : (errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR);
+        if (r == 0) return *got ? 0 : eof_status(p);
+        size_t k = std::min<size_t>(n - *got, (size_t)r);
+        if (k && !tt_poke_copy(buf + *got, tmp.data(), k)) return (NTSTATUS)0xC0000005;
+        *got += (DWORD)k;
+        if ((size_t)r > k) {
+            p->left.assign(tmp.begin() + (ptrdiff_t)k, tmp.begin() + (ptrdiff_t)r);
+            p->loff = 0;
+            return msg_mode ? ST_BUFFER_OVERFLOW : 0;
+        }
+        if (msg_mode || *got == n) return 0;
+        continue;
     }
 }
 NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
@@ -555,7 +569,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         if (r < 0 && errno == EAGAIN) return *done ? 0 : ST_PENDING;
         if (r < 0) {
             if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
-            return errno == EPIPE || errno == ECONNRESET ? (client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING) : ST_IO_DEVICE_ERROR;
+            return errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == EPIPE || errno == ECONNRESET ? (client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING) : ST_IO_DEVICE_ERROR);
         }
         *done += (DWORD)r;
         if (r > 0) {
@@ -1919,13 +1933,15 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
     case 0x110018: {   /* FSCTL_PIPE_WAIT on the pipe directory: FILE_PIPE_WAIT_FOR_BUFFER */
         if (!p->dir) return (NTSTATUS)0xC0000010;
         if (inl < 14) return ST_INVALID_PARAMETER;
+        if (!in || !tt_mem_readable(in, inl)) return (NTSTATUS)0xC0000005;
         LONGLONG t = *(LONGLONG *)in;
         ULONG nl = *(ULONG *)((char *)in + 8);
         bool specified = *((BOOLEAN *)in + 12);
-        if (16 + nl > inl + 2 && nl) return ST_INVALID_PARAMETER;
+        if (nl > inl - 14 || (nl & 1)) return ST_INVALID_PARAMETER;
         std::u16string nm((const char16_t *)((char *)in + 14), nl / 2);
         std::u16string full = u"\\\\.\\pipe\\" + nm;
-        DWORD ms = !specified ? 0 /* the server's default */ : t < 0 ? (DWORD)(-t / 10000) : t == 0 ? 0 : 0xFFFFFFFF;
+        uint64_t rel_ms = t < 0 ? (-(uint64_t)t) / 10000 : 0;
+        DWORD ms = !specified ? 0 /* the server's default */ : t < 0 ? (rel_ms > 0xFFFFFFFEu ? 0xFFFFFFFEu : (DWORD)rel_ms) : t == 0 ? 0 : 0xFFFFFFFF;
         if (specified && t < 0 && !ms) ms = 1;
         return tt_WaitNamedPipeW((const WCHAR *)full.c_str(), ms) ? 0 : fail();
     }
@@ -1967,12 +1983,18 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
         if (p->n) { guard(p->n); b[3] = (ULONG)live_count(p->n); unguard(p->n); } else b[3] = 1;   /* CurrentInstances */
         b[4] = s ? s->in_size : 4096;                                 /* InboundQuota */
         int q = 0, oq = 0;
-        if (int pfd = tt_pipe_fd_acquire(o); pfd >= 0) {
-            if (ioctl(pfd, FIONREAD, &q) < 0) q = 0;
-            if (ioctl(pfd, SIOCOUTQ, &oq) < 0) oq = 0;
-            tt_pipe_fd_release(o);
+        size_t lft = 0;
+        int pfd = tt_pipe_fd_acquire(o);
+        {
+            tt::ScopedLock l(p->rl);
+            if (pfd >= 0) {
+                if (ioctl(pfd, FIONREAD, &q) < 0) q = 0;
+                if (ioctl(pfd, SIOCOUTQ, &oq) < 0) oq = 0;
+            }
+            lft = p->left_size();
         }
-        b[5] = (ULONG)q + (ULONG)p->left_size();                     /* ReadDataAvailable */
+        if (pfd >= 0) tt_pipe_fd_release(o);
+        b[5] = (ULONG)q + (ULONG)lft;                                /* ReadDataAvailable */
         b[6] = s ? s->out_size : 4096;                                /* OutboundQuota */
         b[7] = (oq > 0 && (ULONG)oq < b[6]) ? (b[6] - (ULONG)oq) : (oq > 0 ? 0u : b[6]);   /* WriteQuotaAvailable */
         uint32_t st = p->server ? slot_state(p) : client_dropped(p) ? (uint32_t)S_DISCONNECTED : (uint32_t)S_CONNECTED;

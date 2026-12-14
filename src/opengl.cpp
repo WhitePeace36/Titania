@@ -241,6 +241,25 @@ static bool gl_ready() { pthread_once(&gl_once, gl_init); return gl_ok; }
 /* the app's debug callbacks: ms_abi, unlike the host's GLDEBUGPROC */
 typedef void (WINAPI *app_debugproc)(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *);
 typedef void (WINAPI *app_debugproc_amd)(GLuint, GLenum, GLenum, GLsizei, const GLchar *, void *);
+struct gl_dbg_slot {
+    app_debugproc dbg = nullptr;
+    const void *dbg_user = nullptr;
+    app_debugproc_amd dbg_amd = nullptr;
+    void *dbg_amd_user = nullptr;
+    bool core_set = false, arb_set = false, amd_set = false;
+};
+/* Lock order: gl_lock -> dbg_lock (never acquire gl_lock under dbg_lock; never hold dbg_lock across guest callbacks). */
+static pthread_mutex_t dbg_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uintptr_t, gl_dbg_slot> dbg_slots;
+static uintptr_t dbg_next_id = 1;
+static uintptr_t alloc_dbg_id()
+{
+    pthread_mutex_lock(&dbg_lock);
+    uintptr_t id;
+    do { id = dbg_next_id++; } while (!id || dbg_slots.count(id));
+    pthread_mutex_unlock(&dbg_lock);
+    return id;
+}
 struct glctx {
     uint32_t magic;
     EGLContext ctx;
@@ -251,8 +270,7 @@ struct glctx {
     bool used;
     pid_t owner;   /* thread it is current on, 0: none */
     int8_t win32_mem_ext = -1;   /* cached GL_EXT_memory_object_win32 check (-1 unchecked, 0 absent, 1 present) */
-    app_debugproc dbg; const void *dbg_user;
-    app_debugproc_amd dbg_amd; void *dbg_amd_user;
+    uintptr_t dbg_id = 0;
 };
 static const uint32_t CTX_MAGIC = 0x4c474c57;
 struct glsurf {   /* never freed: a pending frame callback may still increment frame_seq */
@@ -947,7 +965,11 @@ static bool attrib_value(int fi, int a, int *v)
 static WINAPI BOOL tt_wglGetPixelFormatAttribivARB(HDC dc, int fi, int layer, UINT n, const int *attrs, int *vals)
 {
     (void)dc;
-    if (!gl_ready() || layer || !attrs || !vals) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!gl_ready() || layer || !attrs || !vals || n > SIZE_MAX / sizeof(int) ||
+        (n && (!tt_mem_readable(attrs, (size_t)n * sizeof(int)) || !tt_mem_writable(vals, (size_t)n * sizeof(int))))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     for (UINT i = 0; i < n; i++) {
         if (attrs[i] == WGL_NUMBER_PIXEL_FORMATS_ARB) { vals[i] = (int)fmts.size(); continue; }
         if (fi < 1 || fi > (int)fmts.size()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return FALSE; }
@@ -957,9 +979,24 @@ static WINAPI BOOL tt_wglGetPixelFormatAttribivARB(HDC dc, int fi, int layer, UI
 }
 static WINAPI BOOL tt_wglGetPixelFormatAttribfvARB(HDC dc, int fi, int layer, UINT n, const int *attrs, float *vals)
 {
-    std::vector<int> iv(n);
-    if (!tt_wglGetPixelFormatAttribivARB(dc, fi, layer, n, attrs, iv.data())) return FALSE;
-    for (UINT i = 0; i < n; i++) vals[i] = (float)iv[i];
+    (void)dc;
+    if (!gl_ready() || layer || !attrs || !vals || n > SIZE_MAX / sizeof(float) ||
+        (n && (!tt_mem_readable(attrs, (size_t)n * sizeof(int)) || !tt_mem_writable(vals, (size_t)n * sizeof(float))))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    int iv[64];
+    for (UINT off = 0; off < n; ) {
+        UINT chunk = n - off < 64 ? n - off : 64;
+        for (UINT i = 0; i < chunk; i++) {
+            int a = attrs[off + i];
+            if (a == WGL_NUMBER_PIXEL_FORMATS_ARB) { iv[i] = (int)fmts.size(); continue; }
+            if (fi < 1 || fi > (int)fmts.size()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return FALSE; }
+            if (!attrib_value(fi, a, &iv[i])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        }
+        for (UINT i = 0; i < chunk; i++) vals[off + i] = (float)iv[i];
+        off += chunk;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float *fa, UINT max, int *out, UINT *count)
@@ -1042,6 +1079,7 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
     }
     glctx *c = new glctx();
     c->magic = CTX_MAGIC; c->ctx = e; c->attrs = std::move(attrs); c->api = api; c->fmt = fmt; c->share = share;
+    c->dbg_id = alloc_dbg_id();
     contexts[c] = c;
     pthread_mutex_unlock(&gl_lock);
     return c;
@@ -1128,7 +1166,20 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
     if (it == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     glctx *c = it->second;
     if (c->owner && c->owner != me) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_BUSY_); return FALSE; }
+    bool clr_core = false, clr_arb = false, clr_amd = false;
+    pthread_mutex_lock(&dbg_lock);
+    auto dit = dbg_slots.find(c->dbg_id);
+    if (dit != dbg_slots.end()) {
+        clr_core = dit->second.core_set;
+        clr_arb = dit->second.arb_set;
+        clr_amd = dit->second.amd_set;
+        dbg_slots.erase(dit);
+    }
+    pthread_mutex_unlock(&dbg_lock);
     if (cur_ctx == c) {
+        if (clr_core && p_glDebugMessageCallback) p_glDebugMessageCallback(nullptr, nullptr);
+        if (clr_arb && p_glDebugMessageCallbackARB) p_glDebugMessageCallbackARB(nullptr, nullptr);
+        if (clr_amd && p_glDebugMessageCallbackAMD) p_glDebugMessageCallbackAMD(nullptr, nullptr);
         h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         c->owner = 0;
         glsurf *od = cur_draw, *or_ = cur_read;
@@ -1207,10 +1258,23 @@ static WINAPI BOOL tt_wglCopyContext(void *ha, void *hb, UINT mask)
         return FALSE;
     }
     if (src != dst && mask != 0) {
-        dst->dbg = src->dbg;
-        dst->dbg_user = src->dbg_user;
-        dst->dbg_amd = src->dbg_amd;
-        dst->dbg_amd_user = src->dbg_amd_user;
+        pthread_mutex_lock(&dbg_lock);
+        auto sit = dbg_slots.find(src->dbg_id);
+        if (sit != dbg_slots.end()) {
+            gl_dbg_slot src_copy = sit->second;
+            gl_dbg_slot &ds = dbg_slots[dst->dbg_id];
+            ds.dbg = src_copy.dbg;
+            ds.dbg_user = src_copy.dbg_user;
+            ds.dbg_amd = src_copy.dbg_amd;
+            ds.dbg_amd_user = src_copy.dbg_amd_user;
+        } else {
+            auto dit = dbg_slots.find(dst->dbg_id);
+            if (dit != dbg_slots.end()) {
+                dit->second.dbg = nullptr; dit->second.dbg_user = nullptr;
+                dit->second.dbg_amd = nullptr; dit->second.dbg_amd_user = nullptr;
+            }
+        }
+        pthread_mutex_unlock(&dbg_lock);
     }
     pthread_mutex_unlock(&gl_lock);
     return TRUE;
@@ -1250,36 +1314,58 @@ static WINAPI const char *tt_wglGetExtensionsStringEXT(void) { return wgl_extens
 
 static void host_debug(GLenum src, GLenum type, GLuint id, GLenum sev, GLsizei len, const GLchar *msg, const void *user)
 {
-    const glctx *c = (const glctx *)user;
-    if (!c || c->magic != CTX_MAGIC || !c->dbg) return;
+    app_debugproc fn = nullptr;
+    const void *u = nullptr;
+    pthread_mutex_lock(&dbg_lock);
+    auto it = dbg_slots.find((uintptr_t)user);
+    if (it != dbg_slots.end()) { fn = it->second.dbg; u = it->second.dbg_user; }
+    pthread_mutex_unlock(&dbg_lock);
+    if (!fn) return;
     tt_ensure_thread();   /* the driver may report from a thread of its own (glthread) */
-    c->dbg(src, type, id, sev, len, msg, c->dbg_user);
+    fn(src, type, id, sev, len, msg, u);
 }
 static void host_debug_amd(GLuint id, GLenum cat, GLenum sev, GLsizei len, const GLchar *msg, void *user)
 {
-    glctx *c = (glctx *)user;
-    if (!c || c->magic != CTX_MAGIC || !c->dbg_amd) return;
+    app_debugproc_amd fn = nullptr;
+    void *u = nullptr;
+    pthread_mutex_lock(&dbg_lock);
+    auto it = dbg_slots.find((uintptr_t)user);
+    if (it != dbg_slots.end()) { fn = it->second.dbg_amd; u = it->second.dbg_amd_user; }
+    pthread_mutex_unlock(&dbg_lock);
+    if (!fn) return;
     tt_ensure_thread();
-    c->dbg_amd(id, cat, sev, len, msg, c->dbg_amd_user);
+    fn(id, cat, sev, len, msg, u);
 }
 /* the app's callbacks are ms_abi: stored, and a SysV trampoline registered in their place */
 static WINAPI void tt_glDebugMessageCallback(GLDEBUGPROC cb, const void *user)
 {
     if (!cur_ctx || !p_glDebugMessageCallback) return;
-    cur_ctx->dbg = (app_debugproc)cb; cur_ctx->dbg_user = user;
-    p_glDebugMessageCallback(cb ? host_debug : nullptr, cur_ctx);
+    uintptr_t id = cur_ctx->dbg_id;
+    pthread_mutex_lock(&dbg_lock);
+    gl_dbg_slot &s = dbg_slots[id];
+    s.dbg = (app_debugproc)cb; s.dbg_user = user; s.core_set = cb != nullptr;
+    pthread_mutex_unlock(&dbg_lock);
+    p_glDebugMessageCallback(cb ? host_debug : nullptr, cb ? (void *)id : nullptr);
 }
 static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *user)
 {
     if (!cur_ctx || !p_glDebugMessageCallbackARB) return;
-    cur_ctx->dbg = (app_debugproc)cb; cur_ctx->dbg_user = user;
-    p_glDebugMessageCallbackARB(cb ? host_debug : nullptr, cur_ctx);
+    uintptr_t id = cur_ctx->dbg_id;
+    pthread_mutex_lock(&dbg_lock);
+    gl_dbg_slot &s = dbg_slots[id];
+    s.dbg = (app_debugproc)cb; s.dbg_user = user; s.arb_set = cb != nullptr;
+    pthread_mutex_unlock(&dbg_lock);
+    p_glDebugMessageCallbackARB(cb ? host_debug : nullptr, cb ? (void *)id : nullptr);
 }
 static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user)
 {
     if (!cur_ctx || !p_glDebugMessageCallbackAMD) return;
-    cur_ctx->dbg_amd = (app_debugproc_amd)cb; cur_ctx->dbg_amd_user = user;
-    p_glDebugMessageCallbackAMD(cb ? host_debug_amd : nullptr, cur_ctx);
+    uintptr_t id = cur_ctx->dbg_id;
+    pthread_mutex_lock(&dbg_lock);
+    gl_dbg_slot &s = dbg_slots[id];
+    s.dbg_amd = (app_debugproc_amd)cb; s.dbg_amd_user = user; s.amd_set = cb != nullptr;
+    pthread_mutex_unlock(&dbg_lock);
+    p_glDebugMessageCallbackAMD(cb ? host_debug_amd : nullptr, cb ? (void *)id : nullptr);
 }
 
 /* ------------------------------------------------------------------ fonts */
