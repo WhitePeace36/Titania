@@ -2195,3 +2195,11 @@ src/registry.cpp          ^(registry|wave_993)\b
 tests/wave_994.c          ^wave_994\b
 src/dsound_fx.cpp         ^(dsound|wave_833|wave_994)\b
 src/dsound_capture.cpp    ^(dsound|wave_994)\b
+# Wave 995 (Deep Audit #15 Part 1: MediaFoundation Pipeline P0/P1 Hardening)
+tests/wave_995.c          ^wave_995\b
+src/mfdxgi.cpp            ^(mfplat|mfwriter|mfengine|wave_846|wave_995)\b
+src/mfsinks.cpp           ^(mfsession|mfplat|p1_4_video_mf_482|wave_995)\b
+src/mfwriter.cpp          ^(mfwriter|wave_846|wave_995)\b
+src/mfsource.cpp          ^(mfplat|mfsession|wave_995)\b
+src/mfplat.cpp            ^(mfplat|mfwriter|mfsession|mfengine|p1_4_video_mf_482|wave_846|wave_995)\b
+src/mfreader.cpp          ^(mfplat|mfwriter|mfsession|wave_995)\b

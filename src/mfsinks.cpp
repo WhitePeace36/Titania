@@ -1658,13 +1658,17 @@ public:
     RECT dst_ = {};
     bool dst_set_ = false;
     DWORD ar_mode_ = 1 /* MFVideoARMode_PreservePicture */, border_ = 0, prefs_ = 0;
+    static bool valid_size(UINT w, UINT h)
+    {
+        return w > 0 && h > 0 && w <= 16384 && h <= 16384 && (uint64_t)w * h * 4 <= 0xFFFFFFF0u;
+    }
     explicit VideoRenderer(HWND hwnd) : hwnd_(hwnd) { gdi_.load(); }
     bool supports(IMFMediaType_ *t) override
     {
         GUID major, sub; ULONGLONG fs = 0;
         if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Video)) return false;
         if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0 || !(guid_eq(sub, MFVideoFormat_RGB32) || guid_eq(sub, MFVideoFormat_ARGB32))) return false;
-        return t->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 && (fs >> 32) && (UINT)fs;
+        return t->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 && valid_size((UINT)(fs >> 32), (UINT)fs);
     }
     DWORD type_count() override { return 2; }
     void type_at(DWORD i, IMFMediaType_ *t) override
@@ -1676,8 +1680,12 @@ public:
     {
         ULONGLONG fs = 0, par = 0;
         t->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+        UINT w = (UINT)(fs >> 32), h = (UINT)fs;
         tt::ScopedLock l(lock_);
-        w_ = (UINT)(fs >> 32); h_ = (UINT)fs;
+        if (!valid_size(w, h)) { w = 0; h = 0; }
+        w_ = w; h_ = h;
+        frame_.clear();
+        frame_time_ = -1;
         if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0 && (UINT)par && (par >> 32)) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
     }
     size_t target() override { return 3; }
@@ -1698,8 +1706,10 @@ public:
         if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
         {
             tt::ScopedLock l(lock_);
-            size_t need = (size_t)w_ * h_ * 4;
-            if (p && len >= need) { frame_.assign(p, p + need); s->GetSampleTime(&frame_time_); }
+            if (valid_size(w_, h_)) {
+                size_t need = (size_t)w_ * h_ * 4;
+                if (p && len >= need) { frame_.assign(p, p + need); s->GetSampleTime(&frame_time_); }
+            }
         }
         b->Unlock();
         b->Release();
@@ -1708,7 +1718,7 @@ public:
     void paint()
     {
         tt::ScopedLock l(lock_);
-        if (!hwnd_ || frame_.empty() || !gdi_.GetDC || (gdi_.IsWindow && !gdi_.IsWindow(hwnd_))) return;
+        if (!hwnd_ || !valid_size(w_, h_) || frame_.size() < (size_t)w_ * h_ * 4 || !gdi_.GetDC || (gdi_.IsWindow && !gdi_.IsWindow(hwnd_))) return;
         RECT rc = dst_;
         if (!dst_set_ || rc.right <= rc.left || rc.bottom <= rc.top) gdi_.GetClientRect(hwnd_, &rc);
         int dw = rc.right - rc.left, dh = rc.bottom - rc.top;
@@ -1795,16 +1805,25 @@ public:
     HRESULT WINAPI GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time) override
     {
         if (!bih || !dib || !size) return E_POINTER;
+        if (!tt_mem_writable(bih, sizeof *bih) || !tt_mem_writable(dib, sizeof *dib) || !tt_mem_writable(size, sizeof *size))
+            return E_POINTER;
+        if (time && !tt_mem_writable(time, sizeof *time)) return E_POINTER;
+        *dib = nullptr;
+        *size = 0;
         if (bih->biSize != sizeof *bih) return E_INVALIDARG;
         tt::ScopedLock l(r->lock_);
-        if (r->frame_.empty()) return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
+        if (!VideoRenderer::valid_size(r->w_, r->h_) || r->frame_.size() < (size_t)r->w_ * r->h_ * 4)
+            return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
+        DWORD img_size = r->w_ * r->h_ * 4;
+        BYTE *buf = (BYTE *)tt_heap_alloc(img_size, false);
+        if (!buf) return E_OUTOFMEMORY;
         memset(bih, 0, sizeof *bih);
         bih->biSize = sizeof *bih; bih->biWidth = (LONG)r->w_; bih->biHeight = (LONG)r->h_; bih->biPlanes = 1; bih->biBitCount = 32;
-        bih->biSizeImage = r->w_ * r->h_ * 4;
-        *size = bih->biSizeImage;
-        *dib = (BYTE *)tt_heap_alloc(*size, false);
+        bih->biSizeImage = img_size;
+        *size = img_size;
+        *dib = buf;
         for (UINT y = 0; y < r->h_; y++)   /* a bottom-up DIB */
-            memcpy(*dib + (size_t)(r->h_ - 1 - y) * r->w_ * 4, r->frame_.data() + (size_t)y * r->w_ * 4, (size_t)r->w_ * 4);
+            memcpy(buf + (size_t)(r->h_ - 1 - y) * r->w_ * 4, r->frame_.data() + (size_t)y * r->w_ * 4, (size_t)r->w_ * 4);
         if (time) *time = r->frame_time_;
         return S_OK;
     }

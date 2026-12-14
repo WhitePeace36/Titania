@@ -511,7 +511,6 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
         j->self->Release();
         delete j;
     }
-    HRESULT seek_locked() { return s_->Seek((int64_t)pos_, 0 /* STREAM_SEEK_SET */, nullptr); }
 public:
     explicit StreamByteStream(IStream_ *s) : s_(s) { s->AddRef(); s->Seek(0, 0, nullptr); }
     ~StreamByteStream() { s_->Release(); tt_mf_ifaces::delete_bytestream_ext_state(ext_); }
@@ -553,7 +552,7 @@ public:
         if (hr >= 0) *len = st.cbSize;
         return hr;
     }
-    HRESULT WINAPI SetLength(QWORD len) override { tt::ScopedLock l(lock_); return s_->SetSize(len); }
+    HRESULT WINAPI SetLength(QWORD len) override { return s_->SetSize(len); }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
@@ -568,13 +567,16 @@ public:
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
-        if (!buf) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        if (!buf || (n && !tt_mem_writable(buf, n))) return E_INVALIDARG;
+        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        QWORD pos = 0;
+        { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
-        HRESULT hr = seek_locked();
+        HRESULT hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
         if (hr >= 0) hr = s_->Read(buf, n, &done);
         if (hr < 0) { if (got) *got = 0; return hr; }
-        pos_ += done;
+        if (done > n) done = n;
+        { tt::ScopedLock l(lock_); pos_ += done; }
         if (got) *got = done;
         return S_OK;   /* a short read (S_FALSE from the stream) is not an error */
     }
@@ -592,13 +594,16 @@ public:
     HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override { return end_count(r, got); }
     HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *written) override
     {
-        if (!buf) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        if (!buf || (n && !tt_mem_readable(buf, n))) return E_INVALIDARG;
+        if (written && !tt_mem_writable(written, sizeof(*written))) return E_POINTER;
+        QWORD pos = 0;
+        { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
-        HRESULT hr = seek_locked();
+        HRESULT hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
         if (hr >= 0) hr = s_->Write(buf, n, &done);
         if (hr < 0) { if (written) *written = 0; return hr; }
-        pos_ += done;
+        if (done > n) done = n;
+        { tt::ScopedLock l(lock_); pos_ += done; }
         if (written) *written = done;
         return S_OK;
     }

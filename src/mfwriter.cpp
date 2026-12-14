@@ -344,9 +344,9 @@ public:
     std::vector<Stream *> streams_;
     std::deque<Op> ops_;
     HRESULT error_ = S_OK, final_hr_ = S_OK;
-    bool worker_ = false, exited_ = false, quit_ = false;
+    LONG app_refs_ = 1, int_refs_ = 1;   /* external COM refs; internal refs (+1 while app_refs_ > 0, +1 for worker) */
+    bool worker_ = false, exited_ = false, quit_ = false, worker_tid_set_ = false;
     pthread_t worker_tid_{};
-    bool *dead_ = nullptr;   /* the worker's flag: the writer was destroyed in a callback on the worker */
     IMFSinkWriterCallback_ *callback_ = nullptr;
     IMFSinkWriterCallback2_ *callback2_ = nullptr;
     bool throttle_ = true, low_latency_ = false, no_converters_ = false;
@@ -359,17 +359,34 @@ public:
     IMFMediaSink_ *sink_ = nullptr;
     IMFPresentationClock_ *clock_ = nullptr;
 
+    void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
+    void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    bool is_quit() { tt::ScopedLock l(lock_); return quit_; }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            bool wait_worker = false;
+            pthread_mutex_lock(&lock_);
+            if (worker_ && !exited_ && state_ != FINALIZING) {
+                quit_ = true;
+                ops_.push_front(Op{ OP_QUIT, 0, nullptr, 0, nullptr });
+                pthread_cond_broadcast(&cond_);
+                if (!on_worker()) wait_worker = true;
+            }
+            if (wait_worker) {
+                while (!exited_) pthread_cond_wait(&cond_, &lock_);
+            }
+            pthread_mutex_unlock(&lock_);
+            unref();
+        }
+        return (ULONG)r;
+    }
+
     ~Writer()
     {
-        pthread_mutex_lock(&lock_);
-        if (on_worker() && !exited_) *dead_ = true;   /* the last Release in a callback: the worker stops when it returns */
-        else if (worker_ && !exited_) {   /* released without DoFinalize: stop the worker, leave the file as it is */
-            quit_ = true;
-            ops_.push_front(Op{ OP_QUIT, 0, nullptr, 0, nullptr });
-            pthread_cond_broadcast(&cond_);
-            while (!exited_) pthread_cond_wait(&cond_, &lock_);
-        }
-        pthread_mutex_unlock(&lock_);
         for (auto &op : ops_) if (op.sample) op.sample->Release();
         for (auto *s : streams_) { if (s->events) { s->events->detach(); s->events->Release(); } delete s; }
         if (fmt_) av.avformat_free_context(fmt_);
@@ -447,7 +464,7 @@ public:
 
     Stream *stream(DWORD i) { return i < streams_.size() ? streams_[i] : nullptr; }
     /* on the worker thread (lock_ held): application callbacks run there */
-    bool on_worker() const { return worker_ && pthread_equal(pthread_self(), worker_tid_); }
+    bool on_worker() const { return worker_tid_set_ && pthread_equal(pthread_self(), worker_tid_); }
 
     /* ---------------------------------------------------------------- stream configuration */
     /* sets up `s` to take `in` (stream locked, state INITIAL); takes ownership of pre-AddRef'd `params`
@@ -632,17 +649,17 @@ public:
     }
 
     /* ---------------------------------------------------------------- the worker */
-    static void worker_thunk(void *p) { ((Writer *)p)->worker(); }
+    static void worker_thunk(void *p) { Writer *w = (Writer *)p; w->worker(); w->unref(); }
     void worker()
     {
-        bool dead = false;
         pthread_mutex_lock(&lock_);
         worker_tid_ = pthread_self();
-        dead_ = &dead;
+        worker_tid_set_ = true;
         pthread_mutex_unlock(&lock_);
         for (;;) {
             pthread_mutex_lock(&lock_);
-            while (ops_.empty()) pthread_cond_wait(&cond_, &lock_);
+            while (ops_.empty() && !quit_) pthread_cond_wait(&cond_, &lock_);
+            if (quit_) { exited_ = true; pthread_cond_broadcast(&cond_); pthread_mutex_unlock(&lock_); return; }
             Op op = ops_.front();
             ops_.pop_front();
             if (op.kind == OP_QUIT) { exited_ = true; pthread_cond_broadcast(&cond_); pthread_mutex_unlock(&lock_); return; }
@@ -664,14 +681,14 @@ public:
                 break;
             case OP_TICK:
                 if (s && s->mode == Stream::ENCODE && !s->video) s->resync = true;   /* a gap: the next sample's time counts */
-                if (s && s->sink && (hr = deliver(s, true)) >= 0) {
+                if (s && s->sink && (hr = deliver(s, true)) >= 0 && !is_quit()) {
                     PROPVARIANT v = {}; v.vt = VT_I8; v.hVal = op.time;
                     s->sink->PlaceMarker(MFSTREAMSINK_MARKER_TICK, &v, nullptr);
                 }
                 break;
             case OP_MARKER:
                 if (s && s->sink) hr = deliver(s, true);
-                if (callback_) { callback_->OnMarker(op.stream, op.ctx); if (dead) return; }
+                if (callback_ && !is_quit()) callback_->OnMarker(op.stream, op.ctx);
                 break;
             case OP_FLUSH:
                 for (DWORD i = 0; i < streams_.size(); i++)
@@ -679,7 +696,7 @@ public:
                 break;
             case OP_ENDSEG:
                 if (s && s->sink) {
-                    if ((hr = deliver(s, true)) >= 0) s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr);
+                    if ((hr = deliver(s, true)) >= 0 && !is_quit()) s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr);
                 }
                 break;
             case OP_FINALIZE: {
@@ -690,22 +707,21 @@ public:
                 state_ = FINALIZED;
                 for (auto &o : ops_) if (o.sample) { drop.push_back(o.sample); o.sample = nullptr; }
                 ops_.clear();
-                exited_ = true;   /* DoFinalize's reference keeps the writer until the callback returned */
+                exited_ = true;   /* worker_thunk's internal ref keeps the writer alive until after OnFinalize */
                 pthread_cond_broadcast(&cond_);
                 pthread_mutex_unlock(&lock_);
                 for (auto *sp : drop) sp->Release();
                 if (callback_) callback_->OnFinalize(hr);
-                Release();
                 return;
             }
             default: break;
             }
             if (hr < 0 && op.kind != OP_FINALIZE) {
                 pthread_mutex_lock(&lock_);
-                bool first = error_ >= 0;
+                bool first = !quit_ && error_ >= 0;
                 if (first) error_ = hr;
                 pthread_mutex_unlock(&lock_);
-                if (first && callback2_) { callback2_->OnStreamError(op.stream, hr); if (dead) return; }
+                if (first && callback2_) callback2_->OnStreamError(op.stream, hr);
             }
         }
     }
@@ -1013,7 +1029,7 @@ public:
         struct timespec until = {};
         pthread_mutex_lock(&lock_);
         for (;;) {
-            while (s->requests && !s->out.empty()) {
+            while (!quit_ && s->requests && !s->out.empty()) {
                 IMFSample_ *smp = s->out.front();
                 s->out.pop_front();
                 s->requests--;
@@ -1029,8 +1045,8 @@ public:
                 pthread_mutex_lock(&lock_);
             }
             /* without requests: wait unless enough is queued to throttle the application anyway */
-            if (s->out.empty() || (!all && s->out.size() < THROTTLE)) break;
-            if (!s->sink || quit_) break;
+            if (quit_ || s->out.empty() || (!all && s->out.size() < THROTTLE)) break;
+            if (!s->sink) break;
             if (!all) { pthread_cond_wait(&cond_, &lock_); continue; }
             if (!until.tv_sec) { clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
             if (pthread_cond_timedwait(&cond_, &lock_, &until)) break;
@@ -1223,7 +1239,8 @@ public:
             }
             if ((hr = clock_->Start(0)) < 0) return hr;
         }
-        if (!tt_mf_thread(worker_thunk, this)) return E_OUTOFMEMORY;
+        ref();   /* worker_thunk's internal ref until thread exit */
+        if (!tt_mf_thread(worker_thunk, this)) { unref(); return E_OUTOFMEMORY; }
         worker_ = true;
         state_ = WRITING;
         return S_OK;
@@ -1326,7 +1343,6 @@ public:
         pthread_mutex_lock(&lock_);
         if (state_ != WRITING) { pthread_mutex_unlock(&lock_); return MF_E_INVALIDREQUEST; }
         state_ = FINALIZING;
-        AddRef();   /* the worker's until it is done: the application may release the writer before OnFinalize */
         enqueue(Op{ OP_FINALIZE, 0, nullptr, 0, nullptr });
         if (callback_) { pthread_mutex_unlock(&lock_); return S_OK; }   /* OnFinalize tells the result */
         while (state_ != FINALIZED) pthread_cond_wait(&cond_, &lock_);

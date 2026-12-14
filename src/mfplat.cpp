@@ -542,8 +542,9 @@ HRESULT tt_mf_create_tracked_sample(IMFSample_ **out) { if (!out) return E_POINT
 HRESULT tt_mf_create_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; s->desired_ = true; *out = s; return S_OK; }
 static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
 {
-    if (!out) return E_POINTER;
-    if (align & (align + 1)) return E_INVALIDARG;   /* MF_xBYTE_ALIGNMENT: 2^n - 1 */
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (align > 0x100000u || (align & (align + 1))) return E_INVALIDARG;   /* MF_xBYTE_ALIGNMENT: 2^n - 1, capped at 1 MiB */
     return create_memory_buffer(max, align < 15 ? 15 : align, out);
 }
 static WINAPI HRESULT tt_MFCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
@@ -1772,59 +1773,88 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFPluginControl }); }
     HRESULT WINAPI GetPreferredClsid(DWORD type, const WCHAR *selector, GUID *clsid) override
     {
-        if (!clsid) return E_POINTER;
-        if (!valid_plugin_type(type) || !selector || !*selector) return E_INVALIDARG;
-        tt::ScopedLock l(plugin_lock);
-        for (const auto &e : preferred_plugins())
-            if (e.type == type && pc_selector_eq(e.selector.data(), selector)) {
-                memcpy(clsid, &e.clsid, sizeof(GUID));
-                return S_OK;
-            }
-        return MF_E_NOT_FOUND;
+        if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
+        if (!valid_plugin_type(type) || !selector) return E_INVALIDARG;
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(selector, 4096, &len)) return E_POINTER;
+        if (!len) return E_INVALIDARG;
+        std::vector<WCHAR> sel(selector, selector + len + 1);
+        GUID found;
+        bool ok = false;
+        {
+            tt::ScopedLock l(plugin_lock);
+            for (const auto &e : preferred_plugins())
+                if (e.type == type && pc_selector_eq(e.selector.data(), sel.data())) {
+                    found = e.clsid;
+                    ok = true;
+                    break;
+                }
+        }
+        if (!ok) return MF_E_NOT_FOUND;
+        memcpy(clsid, &found, sizeof(GUID));
+        return S_OK;
     }
     HRESULT WINAPI GetPreferredClsidByIndex(DWORD type, DWORD index, WCHAR **selector, GUID *clsid) override
     {
-        if (!selector || !clsid) return E_POINTER;
+        if (!selector || !clsid || !tt_mem_writable(selector, sizeof(*selector)) || !tt_mem_writable(clsid, sizeof(GUID)))
+            return E_POINTER;
         *selector = nullptr;
         if (!valid_plugin_type(type)) return E_INVALIDARG;
-        tt::ScopedLock l(plugin_lock);
-        DWORD cur = 0;
-        for (const auto &e : preferred_plugins()) {
-            if (e.type != type) continue;
-            if (cur++ == index) {
-                WCHAR *dup = tt_co_wcsdup(e.selector.data());
-                if (!dup) return E_OUTOFMEMORY;
-                *selector = dup;
-                memcpy(clsid, &e.clsid, sizeof(GUID));
-                return S_OK;
+        std::vector<WCHAR> sel;
+        GUID found;
+        bool ok = false;
+        {
+            tt::ScopedLock l(plugin_lock);
+            DWORD cur = 0;
+            for (const auto &e : preferred_plugins()) {
+                if (e.type != type) continue;
+                if (cur++ == index) {
+                    sel = e.selector;
+                    found = e.clsid;
+                    ok = true;
+                    break;
+                }
             }
         }
-        return (HRESULT)0x80070103;   /* HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) */
+        if (!ok) return (HRESULT)0x80070103;   /* HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) */
+        WCHAR *dup = tt_co_wcsdup(sel.data());
+        if (!dup) return E_OUTOFMEMORY;
+        *selector = dup;
+        memcpy(clsid, &found, sizeof(GUID));
+        return S_OK;
     }
     HRESULT WINAPI SetPreferredClsid(DWORD type, const WCHAR *selector, const GUID *clsid) override
     {
-        if (!valid_plugin_type(type) || !selector || !*selector) return E_INVALIDARG;
+        if (!valid_plugin_type(type) || !selector) return E_INVALIDARG;
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(selector, 4096, &len)) return E_POINTER;
+        if (!len) return E_INVALIDARG;
+        GUID g = {};
+        if (clsid) {
+            if (!tt_mem_readable(clsid, sizeof(GUID))) return E_POINTER;
+            memcpy(&g, clsid, sizeof(GUID));
+        }
+        std::vector<WCHAR> sel(selector, selector + len + 1);
         tt::ScopedLock l(plugin_lock);
         auto &prefs = preferred_plugins();
         for (size_t i = 0; i < prefs.size(); i++) {
-            if (prefs[i].type == type && pc_selector_eq(prefs[i].selector.data(), selector)) {
+            if (prefs[i].type == type && pc_selector_eq(prefs[i].selector.data(), sel.data())) {
                 if (!clsid) prefs.erase(prefs.begin() + (ptrdiff_t)i);
-                else memcpy(&prefs[i].clsid, clsid, sizeof(GUID));
+                else prefs[i].clsid = g;
                 return S_OK;
             }
         }
         if (!clsid) return S_OK;
-        size_t len = tt_wcslen(selector);
         PreferredPlugin p;
         p.type = type;
-        p.selector.assign(selector, selector + len + 1);
-        memcpy(&p.clsid, clsid, sizeof(GUID));
+        p.selector = std::move(sel);
+        p.clsid = g;
         prefs.push_back(std::move(p));
         return S_OK;
     }
     HRESULT WINAPI IsDisabled(DWORD type, const GUID *clsid) override
     {
-        if (!clsid) return E_POINTER;
+        if (!clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_POINTER;
         if (!valid_plugin_type(type)) return E_INVALIDARG;
         GUID g;
         memcpy(&g, clsid, sizeof g);
@@ -1836,22 +1866,29 @@ public:
     }
     HRESULT WINAPI GetDisabledByIndex(DWORD type, DWORD index, GUID *clsid) override
     {
-        if (!clsid) return E_POINTER;
+        if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
         if (!valid_plugin_type(type)) return E_INVALIDARG;
-        tt::ScopedLock l(plugin_lock);
-        DWORD cur = 0;
-        for (const auto &e : disabled_plugins()) {
-            if (e.type != type) continue;
-            if (cur++ == index) {
-                memcpy(clsid, &e.clsid, sizeof(GUID));
-                return S_OK;
+        GUID found;
+        bool ok = false;
+        {
+            tt::ScopedLock l(plugin_lock);
+            DWORD cur = 0;
+            for (const auto &e : disabled_plugins()) {
+                if (e.type != type) continue;
+                if (cur++ == index) {
+                    found = e.clsid;
+                    ok = true;
+                    break;
+                }
             }
         }
-        return (HRESULT)0x80070103;   /* HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) */
+        if (!ok) return (HRESULT)0x80070103;   /* HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) */
+        memcpy(clsid, &found, sizeof(GUID));
+        return S_OK;
     }
     HRESULT WINAPI SetDisabled(DWORD type, const GUID *clsid, BOOL disable) override
     {
-        if (!clsid) return E_POINTER;
+        if (!clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_POINTER;
         if (!valid_plugin_type(type)) return E_INVALIDARG;
         GUID g;
         memcpy(&g, clsid, sizeof g);
@@ -1886,7 +1923,7 @@ bool tt_mf_plugin_is_disabled(DWORD plugin_type, const GUID &clsid)
 
 static WINAPI HRESULT tt_MFGetPluginControl(IMFPluginControl_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     PluginControl *pc = new (std::nothrow) PluginControl;
     if (!pc) { *out = nullptr; return E_OUTOFMEMORY; }
     *out = pc;
@@ -1969,20 +2006,28 @@ public:
     HRESULT WINAPI SignalEventOnFinalResourceRelease(HANDLE hEvent) override
     {
         if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        return d3d12_fence_set_event(release_fence_, release_val_, hEvent);
+        UINT64 val;
+        { tt::ScopedLock l(lock_); val = release_val_; }
+        AddRef();
+        HRESULT hr = d3d12_fence_set_event(release_fence_, val, hEvent);
+        Release();
+        return hr;
     }
     HRESULT WINAPI Reset() override
     {
-        tt::ScopedLock l(lock_);
+        AddRef();
         UINT64 rcomp = d3d12_fence_completed(ready_fence_);
         UINT64 relcomp = d3d12_fence_completed(release_fence_);
-        if (rcomp == ~(UINT64)0 || relcomp == ~(UINT64)0) return (HRESULT)0x887A0005;   /* DXGI_ERROR_DEVICE_REMOVED */
-        if (ready_enqueued_ || rcomp >= ready_val_) {
-            ready_val_ = (rcomp >= ready_val_ ? rcomp : ready_val_) + 1;
-            ready_enqueued_ = false;
+        if (rcomp == ~(UINT64)0 || relcomp == ~(UINT64)0) { Release(); return (HRESULT)0x887A0005; }   /* DXGI_ERROR_DEVICE_REMOVED */
+        {
+            tt::ScopedLock l(lock_);
+            if (ready_enqueued_ || rcomp >= ready_val_) {
+                ready_val_ = (rcomp >= ready_val_ ? rcomp : ready_val_) + 1;
+                ready_enqueued_ = false;
+            }
+            if (relcomp > release_val_) release_val_ = relcomp;
         }
-        if (relcomp > release_val_) release_val_ = relcomp;
+        Release();
         return S_OK;
     }
 };
@@ -1993,30 +2038,49 @@ ULONG WINAPI D3D12SyncCommands::Release() { return o_->Release(); }
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)
 {
     if (!producer_queue) return E_POINTER;
-    tt::ScopedLock l(o_->lock_);
-    HRESULT hr = d3d12_queue_signal(producer_queue, o_->ready_fence_, o_->ready_val_);
-    if (hr >= 0) o_->ready_enqueued_ = true;
+    UINT64 val;
+    { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    o_->AddRef();
+    HRESULT hr = d3d12_queue_signal(producer_queue, o_->ready_fence_, val);
+    if (hr >= 0) {
+        tt::ScopedLock l(o_->lock_);
+        if (o_->ready_val_ == val) o_->ready_enqueued_ = true;
+    }
+    o_->Release();
     return hr;
 }
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReadyWait(void *consumer_queue)
 {
     if (!consumer_queue) return E_POINTER;
-    tt::ScopedLock l(o_->lock_);
-    return d3d12_queue_wait(consumer_queue, o_->ready_fence_, o_->ready_val_);
+    UINT64 val;
+    { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    o_->AddRef();
+    HRESULT hr = d3d12_queue_wait(consumer_queue, o_->ready_fence_, val);
+    o_->Release();
+    return hr;
 }
 HRESULT WINAPI D3D12SyncCommands::SignalEventOnResourceReady(HANDLE hEvent)
 {
     if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
-    tt::ScopedLock l(o_->lock_);
-    return d3d12_fence_set_event(o_->ready_fence_, o_->ready_val_, hEvent);
+    UINT64 val;
+    { tt::ScopedLock l(o_->lock_); val = o_->ready_val_; }
+    o_->AddRef();
+    HRESULT hr = d3d12_fence_set_event(o_->ready_fence_, val, hEvent);
+    o_->Release();
+    return hr;
 }
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceRelease(void *consumer_queue)
 {
     if (!consumer_queue) return E_POINTER;
-    tt::ScopedLock l(o_->lock_);
-    UINT64 next = o_->release_val_ + 1;
+    UINT64 next;
+    { tt::ScopedLock l(o_->lock_); next = ++o_->release_val_; }
+    o_->AddRef();
     HRESULT hr = d3d12_queue_signal(consumer_queue, o_->release_fence_, next);
-    if (hr >= 0) o_->release_val_ = next;
+    if (hr < 0) {
+        tt::ScopedLock l(o_->lock_);
+        if (o_->release_val_ == next) o_->release_val_--;
+    }
+    o_->Release();
     return hr;
 }
 }   /* namespace */

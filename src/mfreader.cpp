@@ -826,6 +826,7 @@ public:
             for (;;) {
                 ULONG got = 0;
                 if (bs->Read(tmp, sizeof tmp, &got) < 0 || !got) break;
+                if (got > sizeof tmp) return false;
                 raw.insert(raw.end(), tmp, tmp + got);
                 if (raw.size() > (64u << 20)) return false;
             }

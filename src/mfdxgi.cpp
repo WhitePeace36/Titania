@@ -154,31 +154,42 @@ static WINAPI HRESULT tt_MFUnlockDXGIDeviceManager(void)
 
 bool tt_mf_dxgi_layout(UINT format, UINT w, UINT h, UINT *row_bytes, UINT *rows)
 {
+    if (!w || !h) return false;
+    uint64_t rb = 0, r = 0;
     switch (format) {
     case 1: case 2: case 3: case 4: /* R32G32B32A32_* */
-        *row_bytes = w * 16; *rows = h; return true;
+        rb = (uint64_t)w * 16; r = h; break;
     case 9: case DXGI_R16G16B16A16_FLOAT_: case 11: case 12: case 13: case 14: /* R16G16B16A16_* */
     case 15: case 16: case 17: case 18: /* R32G32_* */
-        *row_bytes = w * 8; *rows = h; return true;
+        rb = (uint64_t)w * 8; r = h; break;
     case DXGI_B8G8R8A8_UNORM_: case DXGI_B8G8R8X8_UNORM_: case DXGI_B8G8R8A8_TYPELESS_: case DXGI_B8G8R8A8_SRGB_:
     case DXGI_B8G8R8X8_TYPELESS_: case DXGI_B8G8R8X8_SRGB_: case DXGI_R8G8B8A8_TYPELESS_: case DXGI_R8G8B8A8_UNORM_:
     case DXGI_R8G8B8A8_SRGB_: case DXGI_R10G10B10A2_UNORM_: case DXGI_AYUV_:
     case 30: case 31: case 32: /* R8G8B8A8_UINT/SNORM/SINT */
     case 34: case 35: case 36: case 37: case 38: /* R16G16_* */
     case 39: case 40: case 41: case 42: case 43: /* R32_* */
-        *row_bytes = w * 4; *rows = h; return true;
+        rb = (uint64_t)w * 4; r = h; break;
     case 48: case 49: case 50: case 51: case 52: /* R8G8_* */
     case 53: case 54: case 55: case 56: case 57: case 58: case 59: /* R16_* */
     case 85: case 86: case 115: /* B5G6R5, B5G5R5A1, B4G4R4A4 */
-        *row_bytes = w * 2; *rows = h; return true;
+        rb = (uint64_t)w * 2; r = h; break;
     case 60: case 61: case 62: case 63: case 64: case 65: /* R8_*, A8_UNORM */
-        *row_bytes = w; *rows = h; return true;
-    case DXGI_YUY2_: *row_bytes = (w + 1) / 2 * 4; *rows = h; return true;
-    case DXGI_NV12_: *row_bytes = (w + 1) & ~1u; *rows = h + (h + 1) / 2; return true;
-    case DXGI_P010_: *row_bytes = ((w + 1) & ~1u) * 2; *rows = h + (h + 1) / 2; return true;
+        rb = w; r = h; break;
+    case DXGI_YUY2_: rb = (((uint64_t)w + 1) / 2) * 4; r = h; break;
+    case DXGI_NV12_: rb = ((uint64_t)w + 1) & ~1ull; r = (uint64_t)h + ((uint64_t)h + 1) / 2; break;
+    case DXGI_P010_: rb = (((uint64_t)w + 1) & ~1ull) * 2; r = (uint64_t)h + ((uint64_t)h + 1) / 2; break;
+    default:
+        return false;
     }
-    return false;
+    if (!rb || !r || rb > 0xFFFFFFF0u || r > 0xFFFFFFF0u) return false;
+    uint64_t total = rb * r;
+    if (!total || total > 0xFFFFFFF0u) return false;
+    *row_bytes = (UINT)rb;
+    *rows = (UINT)r;
+    return true;
 }
+
+static UINT mip_dim(UINT v, UINT mip) { return (mip < 32 && (v >> mip)) ? (v >> mip) : 1; }
 
 /* rows of a mapped subresource: planar formats put the chroma rows right after the luma rows */
 static void copy_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT row_bytes, UINT rows)
@@ -191,9 +202,11 @@ HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
 {
     D3D11_TEXTURE2D_DESC_ d;
     tt_d3d::tex_desc(tex, &d);
+    if (!d.Width || !d.Height) return E_INVALIDARG;
     UINT mip = d.MipLevels ? sub % d.MipLevels : 0;
-    UINT w = d.Width >> mip ? d.Width >> mip : 1, h = d.Height >> mip ? d.Height >> mip : 1, row, rows;
-    if (!tt_mf_dxgi_layout(d.Format, w, h, &row, &rows) || d.SampleCount > 1) return E_INVALIDARG;
+    UINT w = mip_dim(d.Width, mip), h = mip_dim(d.Height, mip), row, rows;
+    if (!tt_mf_dxgi_layout(d.Format, w, h, &row, &rows) || d.SampleCount > 1 || pitch < row || (uint64_t)pitch * rows > 0xFFFFFFFFu)
+        return E_INVALIDARG;
     void *dev = tt_d3d::device_of(tex);
     void *ctx = tt_d3d::immediate_context(dev);
     HRESULT hr = S_OK;
@@ -201,7 +214,11 @@ HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
     else if (d.Usage == D3D11_USAGE_DYNAMIC_ || d.Usage == D3D11_USAGE_STAGING_) {
         D3D11_MAPPED_SUBRESOURCE_ m;
         hr = tt_d3d::map(ctx, tex, sub, d.Usage == D3D11_USAGE_DYNAMIC_ ? D3D11_MAP_WRITE_DISCARD_ : D3D11_MAP_WRITE_, &m);
-        if (hr >= 0) { copy_rows((BYTE *)m.pData, m.RowPitch, data, pitch, row, rows); tt_d3d::unmap(ctx, tex, sub); }
+        if (hr >= 0) {
+            if (m.pData && m.RowPitch >= row) copy_rows((BYTE *)m.pData, m.RowPitch, data, pitch, row, rows);
+            else hr = E_FAIL;
+            tt_d3d::unmap(ctx, tex, sub);
+        }
     } else hr = E_INVALIDARG;   /* immutable */
     tt_d3d::unk(ctx)->Release();
     tt_d3d::unk(dev)->Release();
@@ -284,6 +301,7 @@ public:
     void *tex_;                 /* ID3D11Texture2D (a reference) */
     UINT sub_;
     UINT row_bytes_ = 0, rows_ = 0;
+    bool planar_ = false;
     DWORD cur_ = 0;
     TtTexturePool *pool_ = nullptr;
     void *staging_ = nullptr;
@@ -317,7 +335,7 @@ public:
         bool can_direct = d.Usage == D3D11_USAGE_STAGING_ && (d.CPUAccessFlags & need_cpu) == need_cpu;
         if (!can_direct && !staging_) {
             UINT mip = d.MipLevels ? sub_ % d.MipLevels : 0;
-            d.Width = d.Width >> mip ? d.Width >> mip : 1; d.Height = d.Height >> mip ? d.Height >> mip : 1;
+            d.Width = mip_dim(d.Width, mip); d.Height = mip_dim(d.Height, mip);
             d.MipLevels = 1; d.ArraySize = 1; d.Usage = D3D11_USAGE_STAGING_; d.BindFlags = 0; d.MiscFlags = 0;
             d.CPUAccessFlags = D3D11_CPU_ACCESS_READ_ | D3D11_CPU_ACCESS_WRITE_;
             hr = tt_d3d::create_tex2d(dev, &d, &staging_);
@@ -358,7 +376,16 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (linear_ptr_) return MF_E_UNEXPECTED;
-        if (!locks_) { HRESULT hr = map(flags); if (hr < 0) return hr; lock_flags_ = flags; }
+        if (!locks_) {
+            HRESULT hr = map(flags);
+            if (hr < 0) return hr;
+            if (!map_.pData || map_.RowPitch < row_bytes_ || map_.RowPitch > 0x7FFFFFFFu ||
+                (uint64_t)map_.RowPitch * rows_ > 0xFFFFFFFFu) {
+                unmap(0);
+                return E_FAIL;
+            }
+            lock_flags_ = flags;
+        }
         else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;
         else if (lock_flags_ == LOCK_READ && (flags & LOCK_WRITE)) return HRESULT_ERROR_WAS_LOCKED;
         else lock_flags_ |= flags;
@@ -393,6 +420,10 @@ public:
             if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
             HRESULT hr = map(LOCK_READWRITE);
             if (hr < 0) return hr;
+            if (!map_.pData || map_.RowPitch < row_bytes_ || (uint64_t)map_.RowPitch * rows_ > 0xFFFFFFFFu) {
+                unmap(0);
+                return E_FAIL;
+            }
             if (map_.RowPitch == row_bytes_ || rows_ <= 1) {
                 /* Staging rows are already tightly packed: expose mapped memory directly with zero copy. */
                 linear_ptr_ = (BYTE *)map_.pData;
@@ -486,13 +517,44 @@ HRESULT WINAPI TwoD::Lock2DSize(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **s
 HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
 {
     if (!dst) return E_POINTER;
+    if (dst == this) return S_OK;
+    if (!b->rows_ || !b->row_bytes_) return E_INVALIDARG;
     BYTE *s = nullptr, *d = nullptr, *ds = nullptr; LONG sp = 0, dp = 0; DWORD dl = 0;
     HRESULT hr = b->lock2d(LOCK_READ, &s, &sp, nullptr, nullptr);
     if (hr < 0) return hr;
     hr = dst->Lock2DSize(LOCK_WRITE, &d, &dp, &ds, &dl);
     if (hr >= 0) {
-        if ((DWORD)dp * b->rows_ <= dl && (UINT)dp >= b->row_bytes_) copy_rows(d, (UINT)dp, s, (UINT)sp, b->row_bytes_, b->rows_);
-        else hr = E_INVALIDARG;
+        if (!s || !d || !ds || sp <= 0 || (UINT)sp < b->row_bytes_) {
+            hr = E_FAIL;
+        } else if (dp > 0) {
+            UINT udp = (UINT)dp;
+            uint64_t need = (uint64_t)udp * (b->rows_ - 1) + b->row_bytes_;
+            if (udp < b->row_bytes_ || (uintptr_t)d < (uintptr_t)ds ||
+                (uint64_t)((uintptr_t)d - (uintptr_t)ds) > dl ||
+                need > (uint64_t)dl - (uint64_t)((uintptr_t)d - (uintptr_t)ds)) {
+                hr = E_INVALIDARG;
+            } else {
+                copy_rows(d, udp, s, (UINT)sp, b->row_bytes_, b->rows_);
+            }
+        } else if (dp < 0) {
+            if (b->planar_ || dp == (LONG)0x80000000L) {
+                hr = E_INVALIDARG;
+            } else {
+                UINT adp = (UINT)(-(int64_t)dp);
+                uint64_t back = (uint64_t)adp * (b->rows_ - 1);
+                if (adp < b->row_bytes_ || (uintptr_t)d < (uintptr_t)ds ||
+                    (uint64_t)((uintptr_t)d - (uintptr_t)ds) < back ||
+                    (uint64_t)((uintptr_t)d - (uintptr_t)ds) > dl ||
+                    (uint64_t)dl - (uint64_t)((uintptr_t)d - (uintptr_t)ds) < b->row_bytes_) {
+                    hr = E_INVALIDARG;
+                } else {
+                    for (UINT i = 0; i < b->rows_; i++)
+                        memcpy(d - (size_t)adp * i, s + (size_t)(UINT)sp * i, b->row_bytes_);
+                }
+            }
+        } else {
+            hr = E_INVALIDARG;
+        }
         dst->Unlock2D();
     }
     b->unlock2d();
@@ -545,10 +607,16 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
     if (hr < 0) return hr;
     D3D11_TEXTURE2D_DESC_ d;
     tt_d3d::tex_desc(tex, &d);
+    if (!d.Width || !d.Height) { tt_d3d::unk(tex)->Release(); return MF_E_INVALIDMEDIATYPE; }
     UINT levels = d.MipLevels ? d.MipLevels : 1, mip = sub % levels;
-    UINT w = d.Width >> mip ? d.Width >> mip : 1, h = d.Height >> mip ? d.Height >> mip : 1;
-    DxgiBuffer *b = new DxgiBuffer(tex, sub);
-    if (!tt_mf_dxgi_layout(d.Format, w, h, &b->row_bytes_, &b->rows_)) { b->Release(); return MF_E_INVALIDMEDIATYPE; }
+    UINT w = mip_dim(d.Width, mip), h = mip_dim(d.Height, mip);
+    UINT row_bytes = 0, rows = 0;
+    if (!tt_mf_dxgi_layout(d.Format, w, h, &row_bytes, &rows)) { tt_d3d::unk(tex)->Release(); return MF_E_INVALIDMEDIATYPE; }
+    DxgiBuffer *b = new (std::nothrow) DxgiBuffer(tex, sub);
+    if (!b) { tt_d3d::unk(tex)->Release(); return E_OUTOFMEMORY; }
+    b->row_bytes_ = row_bytes;
+    b->rows_ = rows;
+    b->planar_ = (d.Format == DXGI_NV12_ || d.Format == DXGI_P010_);
     *out = b;
     return S_OK;
 }
@@ -557,6 +625,8 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
                                   const BYTE *data, UINT pitch, IMFMediaBuffer_ **out)
 {
     *out = nullptr;
+    UINT row_bytes = 0, rows = 0;
+    if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
     D3D11_TEXTURE2D_DESC_ d = { w, h, 1, 1, format, 1, 0, D3D11_USAGE_DEFAULT_, bind, 0, 0 };
     void *tex = nullptr;
     {
@@ -567,8 +637,11 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
     if (!tex) { HRESULT hr = tt_d3d::create_tex2d(device, &d, &tex); if (hr < 0) return hr; }
     HRESULT hr = tt_mf_d3d11_write(tex, 0, data, pitch);
     if (hr < 0) { tt_d3d::unk(tex)->Release(); return hr; }
-    DxgiBuffer *b = new DxgiBuffer(tex, 0);
-    tt_mf_dxgi_layout(format, w, h, &b->row_bytes_, &b->rows_);
+    DxgiBuffer *b = new (std::nothrow) DxgiBuffer(tex, 0);
+    if (!b) { tt_d3d::unk(tex)->Release(); return E_OUTOFMEMORY; }
+    b->row_bytes_ = row_bytes;
+    b->rows_ = rows;
+    b->planar_ = (format == DXGI_NV12_ || format == DXGI_P010_);
     b->cur_ = b->size();
     p->ref();
     b->pool_ = p;
