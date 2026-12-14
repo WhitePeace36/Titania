@@ -1344,15 +1344,17 @@ static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct t
         }
         apc_unlock(t);
         if (!a) return;
+        void (WINAPI *fn)(ULONG_PTR) = a->fn;
+        ULONG_PTR arg = a->arg;
+        free(a);
 #ifdef __x86_64__
         /* through ntdll!KiUserApcDispatcher, as Windows delivers it: its hooks and the instrumentation callback see it
          * (instrcb.cpp) */
         extern void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
-        tt_instr_apc(a->fn, a->arg);
+        tt_instr_apc(fn, arg);
 #else
-        a->fn(a->arg);
+        fn(arg);
 #endif
-        free(a);
     }
 }
 static WINAPI __attribute__((noinline)) void run_apcs(tt_thread *t) { run_apc_list(t, &t->apcs); }

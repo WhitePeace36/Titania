@@ -767,9 +767,13 @@ __asm__(".pushsection .text\n"
         "    xorl %r8d, %r8d\n"
         "    xorl %r9d, %r9d\n"
         "    xorl %r10d, %r10d\n"
+        "    pushfq\n"
+        "    andq $~0x4000, (%rsp)\n"            /* clear current RFLAGS.NT: iretq with NT=1 raises #GP(0) */
+        "    popfq\n"
         "    testl $0x100, 16(%rsp)\n"           /* TF: iretq alone would trap one instruction late; a popfq right */
         "    jz 13f\n"                           /* before it traps after the iretq, at the return address */
         "    pushq 16(%rsp)\n"
+        "    andq $~0x4000, (%rsp)\n"
         "    popfq\n"
         "13: iretq\n"
         "7:  .cfi_restore_state\n"

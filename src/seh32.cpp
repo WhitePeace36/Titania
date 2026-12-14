@@ -66,75 +66,128 @@ namespace tt_process { int tt_log_fd(void); int tt_log_fd_cached(void); }
 /* ------------------------------------------------------------------ vectored handlers */
 
 typedef LONG (WINAPI *veh_fn)(EXCEPTION_POINTERS *);
-struct veh { veh_fn fn; uint64_t id; veh *next; };
-static veh *veh_list, *vch_list;
+extern "C" void *tt_encode_pointer(void *);
+extern "C" void *tt_decode_pointer(void *);
+struct veh {
+    veh *flink;             /* LIST_ENTRY::Flink (Windows 10/11 VECTORED_HANDLER ABI) */
+    veh *blink;             /* LIST_ENTRY::Blink */
+    ULONG_PTR *count;       /* pointer to refs */
+    void *unk1;
+    veh_fn func;            /* EncodePointer(fn) */
+    ULONG_PTR refs;
+    uint64_t id;
+};
+static veh veh_list = { &veh_list, &veh_list, NULL, NULL, NULL, 0, 0 };
+static veh vch_list = { &vch_list, &vch_list, NULL, NULL, NULL, 0, 0 };
 static uint64_t veh_next_id;
-static unsigned veh_gen;   /* bumped (veh_lock) by every add and remove: call_veh's snapshot is current while it stays */
 static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
 static veh_fn top_filter;
 
-static void *add_veh(veh **list, ULONG first, veh_fn fn)
+static void veh_unlink_locked(veh *head, veh *v)
+{
+    if (v->blink == head) __atomic_store_n(&head->flink, v->flink, __ATOMIC_RELEASE);
+    else v->blink->flink = v->flink;
+    v->flink->blink = v->blink;
+}
+static void veh_drop_ref(veh *head, veh *target, uint64_t id)
+{
+    veh *to_free = NULL;
+    pthread_mutex_lock(&veh_lock);
+    for (veh *v = head->flink; v != head; v = v->flink) {
+        if (v == target && v->id == id) {
+            if (v->refs && --v->refs == 0) {
+                veh_unlink_locked(head, v);
+                to_free = v;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&veh_lock);
+    if (to_free) free(to_free);
+}
+struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; veh_call_frame *prev; };
+static __thread veh_call_frame *veh_call_top;
+
+static void *add_veh(veh *head, ULONG first, veh_fn fn)
 {
     veh *v = (veh *)calloc(1, sizeof *v);
     if (!v) return NULL;
-    v->fn = fn;
+    v->count = &v->refs;
+    v->func = (veh_fn)tt_encode_pointer((void *)fn);
+    v->refs = 1;
     pthread_mutex_lock(&veh_lock);
     v->id = ++veh_next_id;
-    __atomic_store_n(&veh_gen, veh_gen + 1, __ATOMIC_RELEASE);
-    if (first || !*list) { v->next = *list; __atomic_store_n(list, v, __ATOMIC_RELEASE); }
-    else { veh *t = *list; while (t->next) t = t->next; t->next = v; }
+    if (first) {
+        v->flink = head->flink;
+        v->blink = head;
+        head->flink->blink = v;
+        __atomic_store_n(&head->flink, v, __ATOMIC_RELEASE);
+    } else {
+        v->flink = head;
+        v->blink = head->blink;
+        head->blink = v;
+        if (v->blink == head) __atomic_store_n(&head->flink, v, __ATOMIC_RELEASE);
+        else v->blink->flink = v;
+    }
     pthread_mutex_unlock(&veh_lock);
     return v;
 }
-static ULONG remove_veh(veh **list, void *h)
+static ULONG remove_veh(veh *head, void *h)
 {
     if (!h) return 0;
+    veh *to_free = NULL;
     pthread_mutex_lock(&veh_lock);
-    for (veh **p = list; *p; p = &(*p)->next)
-        if (*p == h) {
-            veh *next = (*p)->next;
-            __atomic_store_n(&veh_gen, veh_gen + 1, __ATOMIC_RELEASE);
-            if (p == list) __atomic_store_n(list, next, __ATOMIC_RELEASE);
-            else *p = next;
+    for (veh *v = head->flink; v != head; v = v->flink)
+        if (v == h) {
+            if (v->refs && --v->refs == 0) {
+                veh_unlink_locked(head, v);
+                to_free = v;
+            }
             pthread_mutex_unlock(&veh_lock);
-            free(h);
+            if (to_free) free(to_free);
             return 1;
         }
     pthread_mutex_unlock(&veh_lock);
     return 0;
 }
-/* One snapshot of the handlers (functions and ids) under the lock, then the calls without it. A handler removed
- * meanwhile is not called: while veh_gen is unchanged the snapshot is the list, else the id is looked up again
- * (was: a lookup under the lock for every handler, O(n^2)) */
-static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
-    if (!__atomic_load_n(list, __ATOMIC_ACQUIRE)) return 0;
-    struct entry { veh_fn fn; uint64_t id; };
+    if (__atomic_load_n(&head->flink, __ATOMIC_ACQUIRE) == head) return 0;
+    struct entry { veh *v; uint64_t id; };
     entry stack_snap[32];   /* no heap allocation unless more handlers than this */
     entry *snap = stack_snap;
     size_t n = 0;
     pthread_mutex_lock(&veh_lock);
-    for (veh *v = *list; v; v = v->next) n++;
+    for (veh *v = head->flink; v != head; v = v->flink) n++;
     if (!n) { pthread_mutex_unlock(&veh_lock); return 0; }
     if (n > 32) {
         snap = (entry *)malloc(n * sizeof(entry));
         if (!snap) { snap = stack_snap; n = 32; }
     }
     size_t k = 0;
-    for (veh *v = *list; v && k < n; v = v->next, k++) snap[k] = { v->fn, v->id };
-    unsigned gen = veh_gen;
+    for (veh *v = head->flink; v != head && k < n; v = v->flink, k++) snap[k] = { v, v->id };
     pthread_mutex_unlock(&veh_lock);
     EXCEPTION_POINTERS ep = { rec, ctx };
     LONG r = 0;
     for (size_t i = 0; i < k && !r; i++) {
-        veh_fn fn = snap[i].fn;
-        if (i > 0 && __atomic_load_n(&veh_gen, __ATOMIC_ACQUIRE) != gen) {   /* added or removed by a handler (or thread) */
-            fn = NULL;
-            pthread_mutex_lock(&veh_lock);
-            for (veh *v = *list; v; v = v->next) if (v->id == snap[i].id) { fn = v->fn; break; }
-            pthread_mutex_unlock(&veh_lock);
+        veh *cur = NULL;
+        veh_fn fn = NULL;
+        pthread_mutex_lock(&veh_lock);
+        for (veh *v = head->flink; v != head; v = v->flink) {
+            if (v == snap[i].v && v->id == snap[i].id) {
+                cur = v;
+                v->refs++;
+                fn = (veh_fn)tt_decode_pointer((void *)v->func);
+                break;
+            }
         }
+        pthread_mutex_unlock(&veh_lock);
+        if (!cur) continue;
+        veh_call_frame vf = { (uintptr_t)&vf, head, cur, snap[i].id, veh_call_top };
+        veh_call_top = &vf;
         if (fn && fn(&ep) == -1) r = -1;
+        if (veh_call_top == &vf) veh_call_top = vf.prev;
+        veh_drop_ref(head, cur, snap[i].id);
     }
     if (snap != stack_snap) free(snap);
     return r;
@@ -192,6 +245,11 @@ static void unwind_locks_drop(uintptr_t sp)
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     unwind_locks_drop(sp);
+    while (veh_call_top && sp > veh_call_top->sp && on_this_stack(veh_call_top->sp)) {
+        veh_call_frame *vf = veh_call_top;
+        veh_call_top = vf->prev;
+        veh_drop_ref(vf->head, vf->v, vf->id);
+    }
     uintptr_t f = top_filter_frame;
     if (f && sp > f && on_this_stack(f)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
     if (tt_heap_noser && sp > tt_heap_noser && on_this_stack(tt_heap_noser)) tt_heap_noser = 0;

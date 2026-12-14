@@ -413,6 +413,9 @@ LONG tt_instr_set(void *cb)
  * SYSSTACK (e.g. an alertable direct syscall or instrumented ntdll stub), lower tt_sys_stack_cur
  * below tt_instr_kiuser_call's CONTEXT + frame so a guest APC that pivots RSP off SYSSTACK or
  * switches fibers cannot clobber the live outer syscall frame (H-1). */
+struct tt_apc_dstack_guard { int prev_ddepth; CONTEXT *prev_continue_ctx; CONTEXT caller; };
+extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_enter(tt_apc_dstack_guard *g);
+extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_dstack_guard *g);
 void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
@@ -422,7 +425,10 @@ void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
         uintptr_t nxt = (sp - 0x1000u) & ~(uintptr_t)15u;
         if (nxt >= tt_sys_stack_lo && nxt < prev_cur) tt_sys_stack_cur = nxt;
     }
+    alignas(16) tt_apc_dstack_guard apc_guard;
+    tt_seh_apc_enter(&apc_guard);
     tt_instr_kiuser_call(__atomic_load_n(&tt_instr_kuad, __ATOMIC_ACQUIRE), (void *)fn, arg, 0, 0, NULL);
+    tt_seh_apc_leave(&apc_guard);
     if (prev_cur) tt_sys_stack_cur = prev_cur;
 }
 /* process.cpp: a new thread's first way into user mode, before its DLL_THREAD_ATTACH calls; regs: its initial Rcx, Rdx,

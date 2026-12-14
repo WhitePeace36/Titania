@@ -195,6 +195,9 @@ tt_restore_context_iret:
     ldmxcsr 0x34(%rcx)
     subq $56, %rsp                     /* the iretq frame and, above it, step_at_rip */
     andq $-16, %rsp
+    pushfq
+    andq $~0x4000, (%rsp)              /* clear current RFLAGS.NT: iretq with NT=1 raises #GP(0) in 64-bit mode */
+    popfq
     movq %r8, 40(%rsp)
     movq 0xf8(%rcx), %rax
     movq %rax, (%rsp)                  /* rip */
@@ -836,6 +839,9 @@ tt_manual_builtin_tramp:
     subq $0x200, %rsp
     fxsave (%rsp)
     cld
+    pushfq
+    andq $~0x4000, (%rsp)              /* clear current RFLAGS.NT before iretq */
+    popfq
     leaq 8(%rbp), %rdi                 /* arg1: manual_builtin_frame *f */
     call tt_fill_manual_builtin
     fxrstor (%rsp)
@@ -908,6 +914,9 @@ tt_RtlCaptureContext:
     .type tt_restore_context32_iret, @function
 tt_restore_context32_iret:
     movl 4(%esp), %eax
+    pushfl
+    andl $~0x4000, (%esp)              /* clear current EFLAGS.NT: iretl with NT=1 raises #GP(0) in ring 3 */
+    popfl
     movl 0xc4(%eax), %edx
     subl $24, %edx                     /* [eax][ecx][edx][eip][cs][eflags] below the target esp */
     /* Read all fields from ctx before writing to (%edx) so a target esp overlapping ctx
