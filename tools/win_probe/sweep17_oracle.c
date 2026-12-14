@@ -925,9 +925,20 @@ static void probe_sec3_actctx(void)
                 emit_bool("actctx.activate.nested_null", a2, GetLastError(), "-");
                 if (a2) {
                     /* Early deactivation with FORCE flag on outer cookie */
+                    volatile BOOL d_early = FALSE; volatile DWORD g = 0;
+                    probe_try_begin();
                     SetLastError(GLE_SENTINEL);
-                    BOOL d_early = DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, ck1);
-                    emit_bool("actctx.deactivate.force_early", d_early, GetLastError(), "-");
+                    d_early = DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, ck1);
+                    g = GetLastError();
+                    probe_try_end();
+                    if (_exc) {
+                        emit_exc("actctx.deactivate.force_early", _exc_code);
+                        DeactivateActCtx(0, ck2);
+                        DeactivateActCtx(0, ck1);
+                    } else {
+                        emit_bool("actctx.deactivate.force_early", d_early, g, "-");
+                    }
+                    probe_try_done();
                 } else {
                     DeactivateActCtx(0, ck1);
                 }
