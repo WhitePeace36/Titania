@@ -21,6 +21,7 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
 #include <time.h>
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <unordered_set>
 
 namespace {
@@ -1298,13 +1299,15 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n)
     }
     pthread_mutex_unlock(&r->mu);
 
-    char chunk[16384];
+    size_t csz = n < 16384 ? n : 16384;
+    std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
+    if (!chunk) return false;
     size_t off = 0;
     while (off < n) {
         size_t c = n - off;
-        if (c > sizeof(chunk)) c = sizeof(chunk);
+        if (c > csz) c = csz;
         if (!tt_mem_readable((const char *)p + off, c)) return false;
-        memcpy(chunk, (const char *)p + off, c);
+        memcpy(chunk.get(), (const char *)p + off, c);
         pthread_mutex_lock(&r->mu);
         if (r->up_pos > 0 && (r->up_pos == r->up.size() || (r->up_pos > (1u << 20) && r->up_pos * 2 > r->up.size()) || r->up.size() + c > TT_HTTP_UPLOAD_MAX)) {
             r->up.erase(0, r->up_pos);
@@ -1314,7 +1317,7 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n)
             pthread_mutex_unlock(&r->mu);
             return false;
         }
-        r->up.append(chunk, c);
+        r->up.append(chunk.get(), c);
         pthread_cond_broadcast(&r->cv);
         pthread_mutex_unlock(&r->mu);
         off += c;
@@ -1361,16 +1364,35 @@ size_t tt_http_avail(tt_http_req *r, bool wait)
     pthread_mutex_unlock(&r->mu);
     return n;
 }
-long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
+bool tt_http_try_avail(tt_http_req *r, size_t *out, tt_http_err *err)
+{
+    pthread_mutex_lock(&r->mu);
+    if (r->body.size() == r->body_pos && !r->done) {
+        pthread_mutex_unlock(&r->mu);
+        return false;
+    }
+    size_t n = r->body.size() - r->body_pos;
+    tt_http_err e = !n ? r->err : TT_HTTP_OK;
+    pthread_mutex_unlock(&r->mu);
+    if (out) *out = n;
+    if (err) *err = e;
+    return true;
+}
+static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool nonblock)
 {
     if (!n) return 0;
     if (!p) return -1;
-    char chunk[16384];
+    char small[512];
+    std::unique_ptr<char[]> heap_chunk;
     size_t got = 0;
     bool failed = false;
     while (got < n) {
         size_t k = 0;
         pthread_mutex_lock(&r->mu);
+        if (nonblock && !got && r->body.size() == r->body_pos && !r->done) {
+            pthread_mutex_unlock(&r->mu);
+            return -2;
+        }
         while (r->body.size() == r->body_pos && !r->done && (fill || !got)) pthread_cond_wait(&r->cv, &r->mu);
         k = r->body.size() - r->body_pos;
         if (!k) {
@@ -1379,8 +1401,21 @@ long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
             break;
         }
         if (k > n - got) k = n - got;
-        if (k > sizeof(chunk)) k = sizeof(chunk);
-        memcpy(chunk, r->body.data() + r->body_pos, k);
+        if (k > 16384) k = 16384;
+        char *dst = small;
+        if (k > sizeof(small)) {
+            if (!heap_chunk) {
+                size_t alloc_sz = (n - got) < 16384 ? (n - got) : 16384;
+                if (alloc_sz < k) alloc_sz = k;
+                heap_chunk.reset(new (std::nothrow) char[alloc_sz]);
+                if (!heap_chunk) {
+                    pthread_mutex_unlock(&r->mu);
+                    return -1;
+                }
+            }
+            dst = heap_chunk.get();
+        }
+        memcpy(dst, r->body.data() + r->body_pos, k);
         r->body_pos += k;
         if (r->paused && r->body.size() - r->body_pos < BODY_MAX / 2 && r->multi && cu.multi_wakeup)
             cu.multi_wakeup((CURLM *)r->multi);
@@ -1388,11 +1423,19 @@ long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
         bool more = r->body.size() > r->body_pos;
         pthread_mutex_unlock(&r->mu);
         if (!tt_mem_writable((char *)p + got, k)) return -1;
-        memcpy((char *)p + got, chunk, k);
+        memcpy((char *)p + got, dst, k);
         got += k;
         if (!fill && !more) break;
     }
     return failed ? -1 : (long)got;
+}
+long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
+{
+    return http_read_impl(r, p, n, fill, false);
+}
+long tt_http_try_read(tt_http_req *r, void *p, size_t n)
+{
+    return http_read_impl(r, p, n, false, true);
 }
 /* (r->mu) the transfer loop wakes at once, not after libcurl's idle poll; the request's connection is never touched
  * (bug: shutting its socket down could kill a keep-alive connection already back in the share's pool) */
@@ -1672,6 +1715,7 @@ static WINAPI DWORD cb_worker_main(void *)
             std::function<void()> f = std::move(w->q.front());
             w->q.pop_front();
             w->active = true;
+            w->active_tid = pthread_self();
             pthread_mutex_unlock(&w->mu);
             f();
             pthread_mutex_lock(&w->mu);
@@ -1679,21 +1723,11 @@ static WINAPI DWORD cb_worker_main(void *)
         }
     }
 }
-} // namespace
-tt_http_worker::tt_http_worker() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
-tt_http_worker::~tt_http_worker() { pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv); }
-bool tt_http_worker::post(std::function<void()> f)
+static bool schedule_worker(tt_http_worker *w)
 {
-    pthread_mutex_lock(&mu);
-    q.push_back(std::move(f));
-    bool need_sched = !running;
-    if (need_sched) running = true;
-    pthread_mutex_unlock(&mu);
-    if (!need_sched) return true;
-
     CbPool &p = cb_pool();
     pthread_mutex_lock(&p.mu);
-    p.q.push_back(this);
+    p.q.push_back(w);
     if (p.idle > 0) {
         p.idle--;
         p.claimed++;
@@ -1711,7 +1745,7 @@ bool tt_http_worker::post(std::function<void()> f)
 
     pthread_mutex_lock(&p.mu);
     p.total--;
-    auto it = std::find(p.q.begin(), p.q.end(), this);
+    auto it = std::find(p.q.begin(), p.q.end(), w);
     if (it == p.q.end()) {
         pthread_mutex_unlock(&p.mu);
         return true;
@@ -1723,6 +1757,73 @@ bool tt_http_worker::post(std::function<void()> f)
     }
     p.q.erase(it);
     pthread_mutex_unlock(&p.mu);
+    return false;
+}
+} // namespace
+tt_http_worker::tt_http_worker() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
+tt_http_worker::~tt_http_worker() { pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv); }
+int tt_http_worker::try_enter_inline()
+{
+    pthread_mutex_lock(&mu);
+    int st = 0;
+    if (!quit && q.empty()) {
+        if (!running) {
+            running = true;
+            active = true;
+            active_tid = pthread_self();
+            st = 2;
+        } else if (active && pthread_equal(active_tid, pthread_self())) {
+            st = 1;
+        }
+    }
+    pthread_mutex_unlock(&mu);
+    return st;
+}
+void tt_http_worker::leave_inline()
+{
+    pthread_mutex_lock(&mu);
+    for (;;) {
+        active = false;
+        if (!q.empty()) {
+            /* Keep running=true so no other thread races into the strand; schedule worker pool. */
+            pthread_mutex_unlock(&mu);
+            if (schedule_worker(this)) return;
+            /* Thread creation failed with 0 pool threads alive: drain queued jobs here so strand never stalls. */
+            pthread_mutex_lock(&mu);
+            if (!q.empty()) {
+                std::function<void()> f = std::move(q.front());
+                q.pop_front();
+                active = true;
+                active_tid = pthread_self();
+                pthread_mutex_unlock(&mu);
+                f();
+                pthread_mutex_lock(&mu);
+                continue;
+            }
+        }
+        if (quit) {
+            std::function<void()> last = std::move(on_exit);
+            running = false;
+            pthread_cond_broadcast(&cv);
+            pthread_mutex_unlock(&mu);
+            if (last) last();   /* may free the worker */
+        } else {
+            running = false;
+            pthread_cond_broadcast(&cv);
+            pthread_mutex_unlock(&mu);
+        }
+        return;
+    }
+}
+bool tt_http_worker::post(std::function<void()> f)
+{
+    pthread_mutex_lock(&mu);
+    q.push_back(std::move(f));
+    bool need_sched = !running;
+    if (need_sched) running = true;
+    pthread_mutex_unlock(&mu);
+    if (!need_sched) return true;
+    if (schedule_worker(this)) return true;
 
     pthread_mutex_lock(&mu);
     if (!q.empty()) q.pop_back();

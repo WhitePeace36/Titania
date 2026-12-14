@@ -254,6 +254,72 @@ static void CALLBACK burst_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID i
     }
 }
 
+struct bdo_stack_ctx {
+    HANDLE done;
+    DWORD total, bad, depth, max_depth, inline_reads, deferred_breaks, err, chunk_cap;
+    BOOL in_da, saw_read_inside_da;
+};
+static void CALLBACK bdo_stack_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    struct bdo_stack_ctx *sc = (struct bdo_stack_ctx *)ctx;
+    if (!sc) return;
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        WinHttpReceiveResponse(h, NULL);
+        break;
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        WinHttpQueryDataAvailable(h, NULL);
+        break;
+    case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE: {
+        DWORD n = *(DWORD *)info;
+        if (!n) { SetEvent(sc->done); break; }
+        /* Allocate a 16 KiB stack buffer right inside DATA_AVAILABLE (exact BDO GetMyWalletList pattern) */
+        unsigned char sbuf[16384];
+        DWORD want = n;
+        if (want > sc->chunk_cap) want = sc->chunk_cap;
+        if (want > sizeof sbuf) want = sizeof sbuf;
+        DWORD got = 0xdeadbeef;
+        sc->depth++;
+        if (sc->depth > sc->max_depth) sc->max_depth = sc->depth;
+        BOOL prev_da = sc->in_da;
+        sc->in_da = TRUE;
+        SetLastError(0x1234);
+        BOOL ok = WinHttpReadData(h, sbuf, want, &got);
+        DWORD gle = GetLastError();
+        sc->in_da = prev_da;
+        sc->depth--;
+        if (!ok) { sc->err = gle ? gle : 1; SetEvent(sc->done); break; }
+        if (gle == ERROR_SUCCESS) sc->inline_reads++;
+        else if (gle == ERROR_IO_PENDING) sc->deferred_breaks++;
+        /* Verify data was written synchronously into sbuf before returning */
+        if (got == 0xdeadbeef || got == 0) { sc->bad++; }
+        break;
+    }
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE: {
+        if (sc->in_da) sc->saw_read_inside_da = TRUE;
+        const unsigned char *p = (const unsigned char *)info;
+        for (DWORD i = 0; i < len; i++) {
+            if (p[i] != (unsigned char)(((sc->total + i) * 7 + 3) & 255)) sc->bad++;
+        }
+        sc->total += len;
+        if (!len) { SetEvent(sc->done); break; }
+        sc->depth++;
+        if (sc->depth > sc->max_depth) sc->max_depth = sc->depth;
+        SetLastError(0x1234);
+        BOOL qok = WinHttpQueryDataAvailable(h, NULL);
+        DWORD qgle = GetLastError();
+        sc->depth--;
+        if (!qok) { sc->err = qgle ? qgle : 1; SetEvent(sc->done); break; }
+        if (qgle == ERROR_IO_PENDING) sc->deferred_breaks++;
+        break;
+    }
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        sc->err = ((WINHTTP_ASYNC_RESULT *)info)->dwError;
+        SetEvent(sc->done);
+        break;
+    }
+}
+
 /* closing a request that waits for its response ends it at once: HANDLE_CLOSING within 250 ms (bug: the transfer
  * noticed the cancel only at libcurl's next 1 s poll timeout, so every close of a busy request stalled up to 1 s) */
 static HANDLE cl_sent, cl_closed;
@@ -363,6 +429,42 @@ static void async_tests(void)
         /* Stale closed handles must cleanly fail with ERROR_INVALID_HANDLE */
         SetLastError(0);
         CHECK(!WinHttpCloseHandle(r3) && GetLastError() == ERROR_INVALID_HANDLE, "double close stale handle");
+    }
+
+    /* BDO regression: async WinHttpReadData inside DATA_AVAILABLE with a local 16 KiB stack buffer must
+     * complete synchronously inline (and cap recursion depth <= 5) so the caller's stack buffer is still live
+     * when data is copied and when READ_COMPLETE runs. */
+    {
+        struct bdo_stack_ctx sc;
+        memset(&sc, 0, sizeof sc);
+        sc.done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        sc.chunk_cap = 16384;
+        HINTERNET ss = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+        HINTERNET cc = WinHttpConnect(ss, L"127.0.0.1", port, 0);
+        HINTERNET rr = get(cc, L"GET", L"/big?n=65536");
+        WinHttpSetStatusCallback(rr, bdo_stack_cb, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
+        CHECK(WinHttpSendRequest(rr, NULL, 0, NULL, 0, 0, (DWORD_PTR)&sc), "bdo stack-buf async send");
+        CHECK(WaitForSingleObject(sc.done, 15000) == WAIT_OBJECT_0 && !sc.err && sc.total == 65536 && !sc.bad &&
+              sc.inline_reads > 0 && sc.saw_read_inside_da && sc.max_depth <= 6,
+              "bdo stack-buf read: err=%lu total=%lu bad=%lu inline=%lu saw_da=%d max_depth=%lu",
+              sc.err, sc.total, sc.bad, sc.inline_reads, (int)sc.saw_read_inside_da, sc.max_depth);
+        WinHttpCloseHandle(rr);
+
+        /* Also exercise recursion-limit breaking with 1-byte reads on a 64-byte body (mirrors winhttp:notification) */
+        memset(&sc, 0, sizeof sc);
+        sc.done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        sc.chunk_cap = 1;
+        rr = get(cc, L"GET", L"/big?n=64");
+        WinHttpSetStatusCallback(rr, bdo_stack_cb, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
+        CHECK(WinHttpSendRequest(rr, NULL, 0, NULL, 0, 0, (DWORD_PTR)&sc), "bdo 1-byte recursion send");
+        CHECK(WaitForSingleObject(sc.done, 15000) == WAIT_OBJECT_0 && !sc.err && sc.total == 64 && !sc.bad &&
+              sc.inline_reads > 0 && sc.deferred_breaks > 0 && sc.max_depth <= 6,
+              "bdo 1-byte recursion: err=%lu total=%lu bad=%lu inline=%lu deferred=%lu max_depth=%lu",
+              sc.err, sc.total, sc.bad, sc.inline_reads, sc.deferred_breaks, sc.max_depth);
+        WinHttpCloseHandle(rr);
+        WinHttpCloseHandle(cc);
+        WinHttpCloseHandle(ss);
+        CloseHandle(sc.done);
     }
 }
 

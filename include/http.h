@@ -98,7 +98,9 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n);
 bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes);   /* connected and `bytes` of the body sent; false: failed (r->err) */
 bool tt_http_wait_headers(tt_http_req *r);             /* final response headers here; false: failed (r->err) */
 size_t tt_http_avail(tt_http_req *r, bool wait);       /* bytes ready (wait: until > 0 or the end) */
+bool tt_http_try_avail(tt_http_req *r, size_t *out, tt_http_err *err);   /* non-blocking: true if buffered bytes or done */
 long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill);   /* bytes, 0 at the end, -1 on a transfer error */
+long tt_http_try_read(tt_http_req *r, void *p, size_t n);          /* non-blocking: bytes, 0 at end, -1 error, -2 would block */
 void tt_http_stop(tt_http_req *r);                     /* cancel and join the transfer (r stays valid) */
 void tt_http_cancel(tt_http_req *r);                   /* ask the transfer to stop; waiters return */
 uint64_t tt_http_content_length(tt_http_req *r);       /* ~0ull: unknown */
@@ -140,9 +142,12 @@ struct tt_http_worker {
     pthread_mutex_t mu; pthread_cond_t cv;
     std::deque<std::function<void()>> q;
     bool quit = false, running = false, active = false;
+    pthread_t active_tid{};
     std::function<void()> on_exit;   /* runs on the worker after the last job (frees the owner) */
     tt_http_worker();
     ~tt_http_worker();
+    int try_enter_inline();               /* 0=busy/quit, 1=already active on this thread, 2=claimed idle strand (must leave_inline) */
+    void leave_inline();                  /* release a claim from try_enter_inline()==2; schedules queued jobs or quit on_exit */
     bool post(std::function<void()> f);   /* starts the thread on first use; false if thread creation failed */
     void finish(std::function<void()> last);   /* run `last` after the queued jobs, then exit; runs inline when idle */
 };

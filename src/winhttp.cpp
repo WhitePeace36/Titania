@@ -1279,6 +1279,54 @@ static bool have_response(whandle *h)
     if (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req)) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return false; }
     return true;
 }
+static thread_local int winhttp_cb_depth = 0;
+constexpr int WINHTTP_MAX_INLINE_DEPTH = 5;
+struct WinHttpDepthGuard {
+    int &d;
+    WinHttpDepthGuard(int &x) : d(x) { d++; }
+    ~WinHttpDepthGuard() { d--; }
+};
+struct WinHttpInlineStrand {
+    tt_http_worker *claimed = nullptr;
+    bool ok = false;
+    explicit WinHttpInlineStrand(whandle *h)
+    {
+        pthread_mutex_lock(&h->mu);
+        if (!h->closing_worker) {
+            if (!h->worker) h->worker = new (std::nothrow) tt_http_worker;
+            if (h->worker) {
+                int st = h->worker->try_enter_inline();
+                if (st == 2) claimed = h->worker;
+                ok = st != 0;
+            }
+        }
+        pthread_mutex_unlock(&h->mu);
+    }
+    void release()
+    {
+        if (claimed) {
+            tt_http_worker *w = claimed;
+            claimed = nullptr;
+            w->leave_inline();
+        }
+    }
+    ~WinHttpInlineStrand() { release(); }
+};
+static BOOL finish_async_inline(whandle *hp, int max_depth, std::function<void()> fn)
+{
+    if (winhttp_cb_depth < max_depth) {
+        tt_set_last_error(0);
+        { WinHttpDepthGuard dg(winhttp_cb_depth); fn(); }
+        tt_set_last_error(0);
+        return TRUE;
+    }
+    if (!post_job(hp, std::move(fn))) {
+        tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    tt_set_last_error(997 /* ERROR_IO_PENDING */);
+    return TRUE;
+}
 static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
 {
     href h = get(r, K_REQUEST);
@@ -1292,17 +1340,40 @@ static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
         return TRUE;
     }
     whandle *hp = h.get();
-    if (!post_job(hp, [hp, avail] {
+    /* Windows completes async WinHttpQueryDataAvailable synchronously inline when buffered data (or EOF) is
+     * already ready. Cap QDA at WINHTTP_MAX_INLINE_DEPTH - 1 (4) and ReadData at 5 so any QDA->DA->Read->RC
+     * loop breaks on QDA (by-value DWORD) rather than deferring READ_COMPLETE with a caller stack buffer. */
+    {
+        WinHttpInlineStrand strand(hp);
+        if (strand.ok) {
+            size_t k = 0;
+            tt_http_err e = TT_HTTP_OK;
+            if (tt_http_try_avail(hp->req, &k, &e)) {
+                if (!k && e != TT_HTTP_OK) {
+                    DWORD err = map_err(e);
+                    return finish_async_inline(hp, WINHTTP_MAX_INLINE_DEPTH - 1, [hp, err] { fail_async(hp, 2 /* API_QUERY_DATA_AVAILABLE */, err); });
+                }
+                DWORD dn = (DWORD)k;
+                if (avail) *avail = dn;
+                return finish_async_inline(hp, WINHTTP_MAX_INLINE_DEPTH - 1, [hp, dn] {
+                    DWORD v = dn;
+                    if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x40000 /* DATA_AVAILABLE */, &v, sizeof v);
+                });
+            }
+        }
+    }
+    if (avail) *avail = 0;
+    if (!post_job(hp, [hp] {
         size_t k = tt_http_avail(hp->req, true);
         tt_http_err e = !k ? tt_http_get_err(hp->req) : TT_HTTP_OK;
         if (!k && e != TT_HTTP_OK) { fail_async(hp, 2 /* API_QUERY_DATA_AVAILABLE */, map_err(e)); return; }
         DWORD n = (DWORD)k;
-        if (avail && tt_mem_writable(avail, sizeof *avail)) *avail = n;
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x40000 /* DATA_AVAILABLE */, &n, sizeof n);
     })) {
         tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    tt_set_last_error(997 /* ERROR_IO_PENDING */);
     return TRUE;
 }
 static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
@@ -1321,8 +1392,30 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
         if (got) *got = (DWORD)k;
         return TRUE;
     }
-    if (got) *got = 0;
     whandle *hp = h.get();
+    /* Windows completes async WinHttpReadData synchronously inline when data (or EOF) is already buffered
+     * (e.g. inside a DATA_AVAILABLE callback using a local stack buffer, as Black Desert Online does), firing
+     * READ_COMPLETE inline up to recursion depth 5; beyond that buf and *got are still filled before returning
+     * and only the READ_COMPLETE notification is posted asynchronously with ERROR_IO_PENDING. */
+    {
+        WinHttpInlineStrand strand(hp);
+        if (strand.ok) {
+            long k = tt_http_try_read(hp->req, buf, n);
+            if (k != -2) {
+                if (k < 0) {
+                    DWORD err = map_err(tt_http_get_err(hp->req));
+                    if (!err) err = ERROR_INVALID_PARAMETER;
+                    return finish_async_inline(hp, WINHTTP_MAX_INLINE_DEPTH, [hp, err] { fail_async(hp, 3 /* API_READ_DATA */, err); });
+                }
+                DWORD dn = (DWORD)k;
+                if (got) *got = dn;
+                return finish_async_inline(hp, WINHTTP_MAX_INLINE_DEPTH, [hp, buf, dn] {
+                    if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x80000 /* READ_COMPLETE */, buf, dn);
+                });
+            }
+        }
+    }
+    if (got) *got = 0;
     if (!post_job(hp, [hp, buf, n] {
         long k = tt_http_read(hp->req, buf, n, false);
         if (k < 0) {
@@ -1335,6 +1428,7 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
         tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    tt_set_last_error(997 /* ERROR_IO_PENDING */);
     return TRUE;
 }
 
