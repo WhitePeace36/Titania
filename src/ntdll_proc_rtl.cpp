@@ -39,8 +39,9 @@ struct tt_heap_debug_info_ {
     ULONG entries;
 };
 extern "C" ULONG tt_collect_process_heaps_info(tt_heap_debug_info_ *out, ULONG max_out);
-extern "C" void *tt_encode_pointer(void *);
-extern "C" void *tt_decode_pointer(void *);
+extern "C" void *tt_encode_pointer_with(void *, uint32_t);
+extern "C" void *tt_decode_pointer_with(void *, uint32_t);
+extern NTSTATUS tt_nt_query_info_process_internal(HANDLE hp, int cls, void *buf, ULONG len, ULONG *ret);
 
 namespace {
 
@@ -1662,13 +1663,23 @@ static WINAPI NTSTATUS tt_RtlSetEnvironmentVar(void **env, const WCHAR *name, SI
 static WINAPI NTSTATUS tt_RtlEncodeRemotePointer(HANDLE proc, void *ptr, void **encoded)
 {
     if (!encoded) return ST_INVALID_PARAMETER;
-    *encoded = (proc == (HANDLE)(LONG_PTR)-1) ? ::tt_encode_pointer(ptr) : (void *)((uintptr_t)ptr ^ (uintptr_t)0x5A5A5A5Au);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(encoded, sizeof *encoded, &pst)) return pst;
+    ULONG cookie = 0;
+    if (NTSTATUS st = ::tt_nt_query_info_process_internal(proc, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr))
+        return st;
+    *encoded = ::tt_encode_pointer_with(ptr, cookie);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlDecodeRemotePointer(HANDLE proc, void *ptr, void **decoded)
 {
     if (!decoded) return ST_INVALID_PARAMETER;
-    *decoded = (proc == (HANDLE)(LONG_PTR)-1) ? ::tt_decode_pointer(ptr) : (void *)((uintptr_t)ptr ^ (uintptr_t)0x5A5A5A5Au);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(decoded, sizeof *decoded, &pst)) return pst;
+    ULONG cookie = 0;
+    if (NTSTATUS st = ::tt_nt_query_info_process_internal(proc, 36 /* ProcessCookie */, &cookie, sizeof cookie, nullptr))
+        return st;
+    *decoded = ::tt_decode_pointer_with(ptr, cookie);
     return ST_SUCCESS;
 }
 

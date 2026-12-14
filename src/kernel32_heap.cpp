@@ -2624,7 +2624,8 @@ static UINT mem_flags(void *h)
 static WINAPI UINT tt_GlobalFlags(void *h) { return mem_flags(h); }
 static WINAPI UINT tt_LocalFlags(void *h)
 {
-    if (mem_ptr_shaped(h) && !mem_fixed_valid(h)) {
+    size_t w;
+    if (!h || (mem_ptr_shaped(h) && ((uintptr_t)h < 0x10000 || !tt_peek_word((const size_t *)h - 1, &w)))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return GMEM_INVALID_HANDLE_;
     }

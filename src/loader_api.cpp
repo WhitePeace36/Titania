@@ -1864,11 +1864,17 @@ static WINAPI BOOL tt_EnumResourceNamesA(HMODULE h, LPCSTR type, void *fn, LONG_
 /* the Ex variants: flags RESOURCE_ENUM_LN (1) / RESOURCE_ENUM_MUI (2) / RESOURCE_ENUM_VALIDATE (8),
  * a language filter (0 = every language); builtin modules have no MUI satellites, so a MUI-only
  * enumeration finds nothing */
-static bool res_enum_ln(DWORD flags) { return !flags || (flags & 1); }
+static bool res_enum_ln(HMODULE h, DWORD flags)
+{
+    if (!flags || (flags & 1u)) return true;
+    if ((flags & 2u) && h && !((uintptr_t)h & 3u))
+        return tt::with_module_by_addr(h, [](tt_module *m) { return m && m->builtin; });
+    return false;
+}
 static WINAPI BOOL tt_EnumResourceLanguagesExW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!res_enum_ln(flags)) return TRUE;
+    if (!res_enum_ln(h, flags)) return TRUE;
     if (!lang) return tt_EnumResourceLanguagesW(h, type, name, fn, p);
     struct C { enum_langs_w fn; LONG_PTR p; WORD lang; } c = { fn, p, lang };
     return tt_EnumResourceLanguagesW(h, type, name, fn ? (enum_langs_w)[](HMODULE m, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR x) WINAPI -> BOOL {

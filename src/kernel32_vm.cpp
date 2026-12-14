@@ -2846,14 +2846,20 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     return tt_protect_nt_to_win(tt_virtual_protect_nt(addr, size, prot, old));
 }
+static inline void vm_zero_old_wow64(DWORD *o)
+{
+#if !TT_64
+    /* Win11 WoW64 whNtProtectVirtualMemory zeroes *old on failure when writable */
+    if (o) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
+#else
+    (void)o;
+#endif
+}
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true, __builtin_return_address(0));
     if (st) {
-#if !TT_64
-        /* Win11 WoW64 whNtProtectVirtualMemory zeroes *old on failure when writable */
-        if (old) { NTSTATUS pst = 0; if (tt_probe_write_range(old, sizeof *old, &pst)) *old = 0; }
-#endif
+        vm_zero_old_wow64(old);
         tt_set_last_nt_error(st);
         return FALSE;
     }
@@ -2862,13 +2868,11 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
 static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
 {
     pid_t pid;
-    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { vm_zero_old_wow64(o); tt_set_last_nt_error(st); return FALSE; }
     if (!pid) {
         NTSTATUS st = tt_virtual_protect_nt_impl(a, s, pr, o, true, __builtin_return_address(0));
         if (st) {
-#if !TT_64
-            if (o) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
-#endif
+            vm_zero_old_wow64(o);
             tt_set_last_nt_error(st);
             return FALSE;
         }
@@ -2878,7 +2882,7 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (!tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     uint64_t old = 0;
-    if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { vm_zero_old_wow64(o); tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
     DWORD old32 = (DWORD)old;
     tt_protect_put_out(o, &old32, sizeof old32, nullptr, 0, pr);
     return TRUE;

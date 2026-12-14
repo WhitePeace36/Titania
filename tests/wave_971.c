@@ -87,6 +87,31 @@ static void test_pointer_encoding(void)
         CHECK(pERP(GetCurrentProcess(), vals[2], &re) == S_OK && re == pEP(vals[2]), "EncodeRemotePointer self mismatch");
         CHECK(pDRP(GetCurrentProcess(), re, &rd) == S_OK && rd == vals[2], "DecodeRemotePointer self mismatch");
     }
+
+    /* RtlEncodeRemotePointer/RtlDecodeRemotePointer probing, handle validation & real OpenProcess(self) */
+    {
+        typedef LONG (WINAPI *fn_rerp_t)(HANDLE, PVOID, PVOID *);
+        fn_rerp_t pRERP = (fn_rerp_t)gpa("ntdll.dll", "RtlEncodeRemotePointer");
+        fn_rerp_t pRDRP = (fn_rerp_t)gpa("ntdll.dll", "RtlDecodeRemotePointer");
+        CHECK(pRERP && pRDRP, "RtlEncode/DecodeRemotePointer exports missing");
+        if (pRERP && pRDRP) {
+            PVOID out = NULL;
+            CHECK(pRERP(GetCurrentProcess(), vals[2], NULL) == (LONG)0xC000000Du, "RtlEncodeRemotePointer NULL out");
+            CHECK(pRERP(GetCurrentProcess(), vals[2], (PVOID *)(uintptr_t)0x1000u) == (LONG)0xC0000005u, "RtlEncodeRemotePointer bad out");
+            CHECK(pRDRP(GetCurrentProcess(), vals[2], (PVOID *)(uintptr_t)0x1000u) == (LONG)0xC0000005u, "RtlDecodeRemotePointer bad out");
+            CHECK(pRERP((HANDLE)(uintptr_t)0xDEADu, vals[2], &out) == (LONG)0xC0000008u, "RtlEncodeRemotePointer bad handle");
+            HANDLE hSelf = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+            CHECK(hSelf != NULL, "OpenProcess(self)");
+            if (hSelf) {
+                PVOID re = NULL, rd = NULL;
+                CHECK(pRERP(hSelf, vals[2], &re) == 0 && re == pEP(vals[2]) && pDP(re) == vals[2],
+                      "RtlEncodeRemotePointer(OpenProcess self) mismatch");
+                CHECK(pRDRP(hSelf, re, &rd) == 0 && rd == vals[2],
+                      "RtlDecodeRemotePointer(OpenProcess self) mismatch");
+                CloseHandle(hSelf);
+            }
+        }
+    }
 }
 
 static void test_global_local_mem(void)
@@ -137,6 +162,22 @@ static void test_global_local_mem(void)
     CHECK(LocalFlags(NULL) == LMEM_INVALID_HANDLE && GetLastError() == ERROR_NOACCESS, "LocalFlags(NULL)");
     SetLastError(GLE_SENTINEL);
     CHECK(LocalHandle(NULL) == NULL && GetLastError() == ERROR_NOACCESS, "LocalHandle(NULL)");
+
+    /* LocalFlags on readable non-heap / interior fixed pointer -> ERROR_INVALID_HANDLE (not ERROR_NOACCESS) */
+    {
+        BYTE *blk = (BYTE *)LocalAlloc(LPTR, 64);
+        CHECK(blk != NULL, "LocalAlloc(64)");
+        if (blk) {
+            SetLastError(GLE_SENTINEL);
+            CHECK(LocalFlags(blk + 16) == LMEM_INVALID_HANDLE && GetLastError() == ERROR_INVALID_HANDLE,
+                  "LocalFlags(interior ptr)");
+            LocalFree(blk);
+        }
+        static __attribute__((aligned(16))) uint64_t non_heap_buf[4];
+        SetLastError(GLE_SENTINEL);
+        CHECK(LocalFlags(&non_heap_buf[2]) == LMEM_INVALID_HANDLE && GetLastError() == ERROR_INVALID_HANDLE,
+              "LocalFlags(readable non-heap ptr)");
+    }
 }
 
 static void test_loader(void)
@@ -195,6 +236,7 @@ static void test_loader(void)
 static LONG g_res_cnt;
 static BOOL CALLBACK count_types_cb(HMODULE m, LPWSTR t, LONG_PTR lp) { (void)m; (void)t; (void)lp; g_res_cnt++; return TRUE; }
 static BOOL CALLBACK count_names_cb(HMODULE m, LPCWSTR t, LPWSTR n, LONG_PTR lp) { (void)m; (void)t; (void)n; (void)lp; g_res_cnt++; return TRUE; }
+static BOOL CALLBACK count_langs_cb(HMODULE m, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR lp) { (void)m; (void)t; (void)n; (void)l; (void)lp; g_res_cnt++; return TRUE; }
 
 static void test_resources(void)
 {
@@ -223,6 +265,16 @@ static void test_resources(void)
         SetLastError(GLE_SENTINEL);
         CHECK(!pERTE(BOGUS_HMOD, count_types_cb, 0, RESOURCE_ENUM_LN, 0) &&
               GetLastError() == ERROR_RESOURCE_DATA_NOT_FOUND, "EnumResourceTypesExW bogus_mod");
+    }
+    {
+        typedef BOOL (WINAPI *fn_erle_t)(HMODULE, LPCWSTR, LPCWSTR, ENUMRESLANGPROCW, LONG_PTR, DWORD, LANGID);
+        fn_erle_t pERLE = (fn_erle_t)gpa("kernel32.dll", "EnumResourceLanguagesExW");
+        if (pERLE) {
+            g_res_cnt = 0;
+            SetLastError(GLE_SENTINEL);
+            CHECK(pERLE(hK32, MAKEINTRESOURCEW(16), MAKEINTRESOURCEW(1), count_langs_cb, 0, RESOURCE_ENUM_MUI, 0) &&
+                  g_res_cnt > 0, "EnumResourceLanguagesExW k32 MUI");
+        }
     }
 
     /* BeginUpdateResourceW bad chars -> ERROR_INVALID_NAME; EndUpdateResourceW(INVALID_HANDLE_VALUE, TRUE) -> TRUE + 0 */

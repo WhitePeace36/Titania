@@ -1101,26 +1101,26 @@ extern "C" uint32_t tt_process_cookie(void)
     if (__atomic_compare_exchange_n(&cookie, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return gen;
     return zero;
 }
-static inline void *ptr_encode_with(void *p, uint32_t c)
+extern "C" void *tt_encode_pointer_with(void *p, uint32_t c)
 {
     constexpr unsigned bits = (unsigned)(sizeof(uintptr_t) * 8u);
     unsigned s = c & (bits - 1u);
     uintptr_t v = (uintptr_t)p ^ (uintptr_t)c;
     return (void *)(s ? ((v >> s) | (v << (bits - s))) : v);
 }
-static inline void *ptr_decode_with(void *p, uint32_t c)
+extern "C" void *tt_decode_pointer_with(void *p, uint32_t c)
 {
     constexpr unsigned bits = (unsigned)(sizeof(uintptr_t) * 8u);
     unsigned s = c & (bits - 1u);
     uintptr_t v = (uintptr_t)p;
     return (void *)((s ? ((v << s) | (v >> (bits - s))) : v) ^ (uintptr_t)c);
 }
-extern "C" void *tt_encode_pointer(void *p) { return ptr_encode_with(p, tt_process_cookie()); }
-extern "C" void *tt_decode_pointer(void *p) { return ptr_decode_with(p, tt_process_cookie()); }
+extern "C" void *tt_encode_pointer(void *p) { return tt_encode_pointer_with(p, tt_process_cookie()); }
+extern "C" void *tt_decode_pointer(void *p) { return tt_decode_pointer_with(p, tt_process_cookie()); }
 static WINAPI void *tt_EncodePointer(void *p) { return tt_encode_pointer(p); }
 static WINAPI void *tt_DecodePointer(void *p) { return tt_decode_pointer(p); }
-static WINAPI void *tt_EncodeSystemPointer(void *p) { return ptr_encode_with(p, tt_system_cookie()); }
-static WINAPI void *tt_DecodeSystemPointer(void *p) { return ptr_decode_with(p, tt_system_cookie()); }
+static WINAPI void *tt_EncodeSystemPointer(void *p) { return tt_encode_pointer_with(p, tt_system_cookie()); }
+static WINAPI void *tt_DecodeSystemPointer(void *p) { return tt_decode_pointer_with(p, tt_system_cookie()); }
 static WINAPI void *tt_RtlEncodePointer(void *p) { return tt_encode_pointer(p); }
 static WINAPI void *tt_RtlDecodePointer(void *p) { return tt_decode_pointer(p); }
 __thread tt_exc_bt_stack tt_exc_bt = {};
