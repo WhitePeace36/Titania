@@ -111,7 +111,7 @@ void tt_gdi::print_set_vis(gdi_dc *dc)
     dc->origin = { dc->print->m.off_x, dc->print->m.off_y };
     dc->vis = { 0, 0, dc->print->m.res_w, dc->print->m.res_h };
 }
-static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide)
+static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide, bool ic = false)
 {
     if (!driver && !device) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     bool drv_disp = driver && display_name(driver);
@@ -121,7 +121,7 @@ static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide)
         /* a named display's DC reports that display's caps (resolution, VREFRESH) */
         int mon = display_monitor(dev_disp_pfx ? device : driver);
         if (mon < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-        return screen_dc(2, mon);
+        return screen_dc(ic ? 3 : 2, mon);
     }
     /* a printer: CreateDC("WINSPOOL", name, NULL, dm), CreateDC(NULL, name, ...) or CreateDC(name, NULL, ...) */
     const WCHAR *name = device && *device ? device : driver;
@@ -142,7 +142,7 @@ static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide)
     tt_devmode_metrics(&p->dm, &p->m);
     if (!(p->idle = new_bitmap(1, 1, 32))) { delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     gdi_guard g;
-    gdi_dc *dc = new_dc(6);
+    gdi_dc *dc = new_dc(ic ? 3 : 6);
     dc->print = p;
     dc->surface = p->idle;
     print_set_vis(dc);
@@ -155,8 +155,13 @@ static WINAPI HDC tt_CreateDCA(LPCSTR driver, LPCSTR device, LPCSTR out, const v
     tt::A16 a(driver), b(device);
     return create_dc(driver ? a.c_str() : nullptr, device ? b.c_str() : nullptr, dm, false);
 }
-static WINAPI HDC tt_CreateICW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm) { HDC h = tt_CreateDCW(driver, device, out, dm); if (gdi_dc *dc = gdi_get_dc(h)) dc->kind = 3; return h; }
-static WINAPI HDC tt_CreateICA(LPCSTR driver, LPCSTR device, LPCSTR out, const void *dm) { HDC h = tt_CreateDCA(driver, device, out, dm); if (gdi_dc *dc = gdi_get_dc(h)) dc->kind = 3; return h; }
+static WINAPI HDC tt_CreateICW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm) { (void)out; return create_dc(driver, device, dm, true, true); }
+static WINAPI HDC tt_CreateICA(LPCSTR driver, LPCSTR device, LPCSTR out, const void *dm)
+{
+    (void)out;
+    tt::A16 a(driver), b(device);
+    return create_dc(driver ? a.c_str() : nullptr, device ? b.c_str() : nullptr, dm, false, true);
+}
 extern "C" bool tt_gdi_get_virtual_resolution(HDC hdc, DWORD *horz_res, DWORD *vert_res, DWORD *horz_size, DWORD *vert_size);
 void tt_mf_discard(gdi_dc *dc);
 void tt_gdi::dc_free(gdi_dc *dc)
@@ -295,7 +300,8 @@ static WINAPI BOOL tt_RestoreDC(HDC h, int level)
     dc->s = s;
     if (dc->kind == 0) {   /* the bitmap of the restored state */
         gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(s.bitmap, G_BITMAP));
-        if (b && b != dc->surface) attach_bitmap(dc, b);
+        if (b && b != dc->surface && (!b->in_dc || b->in_dc == dc)) attach_bitmap(dc, b);
+        else if (dc->surface) dc->s.bitmap = dc->surface->handle;
     }
     return TRUE;
 }
@@ -528,7 +534,9 @@ static WINAPI BOOL tt_ScaleViewportExtEx(HDC h, int xn, int xd, int yn, int yd, 
     if (!dc || !xd || !yd) return FALSE;
     if (old) *old = dc->s.vp_ext;
     if (dc->s.mapmode < 7) return TRUE;
-    dc->s.vp_ext.cx = dc->s.vp_ext.cx * xn / xd; dc->s.vp_ext.cy = dc->s.vp_ext.cy * yn / yd; fix_isotropic(dc);
+    int64_t nx = (int64_t)dc->s.vp_ext.cx * xn / xd, ny = (int64_t)dc->s.vp_ext.cy * yn / yd;
+    if (!nx || !ny || nx < INT_MIN || nx > INT_MAX || ny < INT_MIN || ny > INT_MAX) return FALSE;
+    dc->s.vp_ext = { (LONG)nx, (LONG)ny }; fix_isotropic(dc);
     return TRUE;
 }
 static WINAPI BOOL tt_ScaleWindowExtEx(HDC h, int xn, int xd, int yn, int yd, SIZE *old)
@@ -537,7 +545,9 @@ static WINAPI BOOL tt_ScaleWindowExtEx(HDC h, int xn, int xd, int yn, int yd, SI
     if (!dc || !xd || !yd) return FALSE;
     if (old) *old = dc->s.wnd_ext;
     if (dc->s.mapmode < 7) return TRUE;
-    dc->s.wnd_ext.cx = dc->s.wnd_ext.cx * xn / xd; dc->s.wnd_ext.cy = dc->s.wnd_ext.cy * yn / yd; fix_isotropic(dc);
+    int64_t nx = (int64_t)dc->s.wnd_ext.cx * xn / xd, ny = (int64_t)dc->s.wnd_ext.cy * yn / yd;
+    if (!nx || !ny || nx < INT_MIN || nx > INT_MAX || ny < INT_MIN || ny > INT_MAX) return FALSE;
+    dc->s.wnd_ext = { (LONG)nx, (LONG)ny }; fix_isotropic(dc);
     return TRUE;
 }
 static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)

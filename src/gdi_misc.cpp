@@ -147,6 +147,11 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
         long long end_line = std::min<long long>((long long)start + lines, std::min<long long>((long long)sy + (long long)h, (long long)d.h));
         if (end_line <= (long long)start) return 0;
         lines = (UINT)(end_line - start);
+    } else {
+        long long avail = std::max<long long>(0, -(long long)d.h - (long long)start);
+        long long clamped = std::min<long long>((long long)lines, avail);
+        if (clamped <= 0) return 0;
+        lines = (UINT)clamped;
     }
     if (lines > 0x7FFFFFFF) return 0;
     dib_info part = d;
@@ -225,18 +230,48 @@ static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
         uint32_t d = v.px[(long)py * v.pitch + px] & 0xFFFFFF;
         return type == 1 /* FLOODFILLSURFACE */ ? d == key : d != key;
     };
-    std::vector<uint8_t> seen((size_t)v.w * v.h);
-    std::vector<std::pair<int, int>> stack = { { sx, sy } };
-    while (!stack.empty()) {
-        auto [px, py] = stack.back(); stack.pop_back();
-        if (px < 0 || py < 0 || px >= v.w || py >= v.h || seen[(size_t)py * v.w + px]) continue;
-        if (!pixman_region32_contains_point(&clip, px, py, nullptr) || !inside(px, py)) continue;
-        seen[(size_t)py * v.w + px] = 1;
-        stack.push_back({ px + 1, py }); stack.push_back({ px - 1, py }); stack.push_back({ px, py + 1 }); stack.push_back({ px, py - 1 });
+    uint64_t npix = (uint64_t)v.w * (uint64_t)v.h;
+    if (npix == 0 || npix > (1ULL << 26) || npix > SIZE_MAX) {
+        pixman_region32_fini(&clip); gdi_end(dc, nullptr); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
     }
-    for (int py = 0; py < v.h; py++) for (int px = 0; px < v.w; px++) if (seen[(size_t)py * v.w + px]) gdi_paint_pixel(&v, &clip, &p, px, py);
+    uint8_t *seen = (uint8_t *)calloc((size_t)npix, 1);
+    size_t scap = std::min<size_t>((size_t)npix, 4096), sp = 0;
+    int *stk = seen ? (int *)malloc(scap * 2 * sizeof(int)) : nullptr;
+    if (!seen || !stk) {
+        free(seen); free(stk);
+        pixman_region32_fini(&clip); gdi_end(dc, nullptr); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
+    bool oom = false;
+    auto push = [&](int px, int py) {
+        if (oom || px < 0 || py < 0 || px >= v.w || py >= v.h) return;
+        size_t idx = (size_t)py * (size_t)v.w + (size_t)px;
+        if (seen[idx]) return;
+        if (!pixman_region32_contains_point(&clip, px, py, nullptr) || !inside(px, py)) return;
+        if (sp == scap) {
+            size_t ncap = scap <= (size_t)npix / 2 ? scap * 2 : (size_t)npix;
+            if (ncap <= scap || ncap > SIZE_MAX / (2 * sizeof(int))) { oom = true; return; }
+            int *n = (int *)realloc(stk, ncap * 2 * sizeof(int));
+            if (!n) { oom = true; return; }
+            stk = n; scap = ncap;
+        }
+        seen[idx] = 1;
+        stk[sp * 2] = px; stk[sp * 2 + 1] = py; sp++;
+    };
+    push(sx, sy);
+    while (sp && !oom) {
+        sp--;
+        int px = stk[sp * 2], py = stk[sp * 2 + 1];
+        push(px + 1, py); push(px - 1, py); push(px, py + 1); push(px, py - 1);
+    }
+    if (!oom) {
+        for (int py = 0; py < v.h; py++)
+            for (int px = 0; px < v.w; px++)
+                if (seen[(size_t)py * (size_t)v.w + (size_t)px]) gdi_paint_pixel(&v, &clip, &p, px, py);
+    }
+    free(stk); free(seen);
     pixman_region32_fini(&clip);
     gdi_end(dc, nullptr);
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_FloodFill(HDC h, int x, int y, COLORREF c) { return tt_ExtFloodFill(h, x, y, c, 0 /* FLOODFILLBORDER */); }

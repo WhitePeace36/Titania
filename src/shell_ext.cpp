@@ -3081,17 +3081,35 @@ static WINAPI HRESULT tt_GetThemeBackgroundContentRect(HANDLE h, HDC dc, int par
 struct UXBLEND { BYTE op, flags, alpha, format; };
 typedef void *UXOBJ;
 struct UXBMI { DWORD size; LONG w, h; WORD planes, bpp; DWORD compression, image_size; LONG xppm, yppm; DWORD used, important; DWORD colors[1]; };
-struct paint_buffer { HDC target, mem; UXOBJ bmp, old, old_font; uint32_t *bits; RECT rc, exclude; int w, h, format; bool blend, has_exclude; UXBLEND bf; };
+struct paint_buffer { LONG refs; HDC target, mem; UXOBJ bmp, old, old_font; uint32_t *bits; RECT rc, exclude; int w, h, format; bool blend, has_exclude; UXBLEND bf; };
 static std::vector<paint_buffer *> paint_live;                    /* handles are checked against it, never dereferenced blind */
 static pthread_mutex_t paint_lock = PTHREAD_MUTEX_INITIALIZER;
-static paint_buffer *paint_buf(HANDLE h, bool take = false)
+static paint_buffer *paint_buf_ref(HANDLE h, bool take = false)
 {
     paint_buffer *b = nullptr;
     pthread_mutex_lock(&paint_lock);
     auto it = std::find(paint_live.begin(), paint_live.end(), (paint_buffer *)h);
-    if (h && it != paint_live.end()) { b = *it; if (take) paint_live.erase(it); }
+    if (h && it != paint_live.end()) {
+        b = *it;
+        __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);
+        if (take) paint_live.erase(it);
+    }
     pthread_mutex_unlock(&paint_lock);
     return b;
+}
+static void paint_buf_unref(paint_buffer *b)
+{
+    if (!b) return;
+    if (__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        UXAPI("gdi32", SelectObject, UXOBJ (WINAPI *)(HDC, UXOBJ));
+        UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
+        UXAPI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
+        if (b->old_font) pSelectObject(b->mem, b->old_font);
+        pSelectObject(b->mem, b->old);
+        pDeleteObject(b->bmp);
+        pDeleteDC(b->mem);
+        delete b;
+    }
 }
 static WINAPI HRESULT tt_BufferedPaintInit(void) { tt_set_last_error(0); return 0; }
 static WINAPI HRESULT tt_BufferedPaintUnInit(void) { tt_set_last_error(0); return 0; }
@@ -3106,14 +3124,22 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
     UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", GetCurrentObject, UXOBJ (WINAPI *)(HDC, UINT));
+    if (out && !tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (out) *out = nullptr;
     const BP_PAINTPARAMS_ *pp = (const BP_PAINTPARAMS_ *)params;
     if (!target && !rc && !out && !format && !params) return nullptr;
-    if (!target || !rc || !out || format < 0 || format > 3 || !pGetObjectType(target)) { tt_set_last_error(0); return nullptr; }
-    int w = rc->right - rc->left, h = rc->bottom - rc->top;
-    if (w <= 0 || h <= 0 || w > 32767 || h > 32767) { tt_set_last_error(0); return nullptr; }
+    if (!target || !rc || !out || format < 0 || format > 3 || !tt_mem_readable(rc, sizeof *rc) || !pGetObjectType(target)) { tt_set_last_error(0); return nullptr; }
+    if (pp && (!tt_mem_readable(pp, sizeof *pp) ||
+               (pp->pBlendFunction && !tt_mem_readable(pp->pBlendFunction, sizeof *pp->pBlendFunction)) ||
+               (pp->prcExclude && !tt_mem_readable(pp->prcExclude, sizeof *pp->prcExclude)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    int64_t w64 = (int64_t)rc->right - (int64_t)rc->left, h64 = (int64_t)rc->bottom - (int64_t)rc->top;
+    if (w64 <= 0 || h64 <= 0 || w64 > 32767 || h64 > 32767) { tt_set_last_error(0); return nullptr; }
+    int w = (int)w64, h = (int)h64;
     paint_buffer *b = new (std::nothrow) paint_buffer{};
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    b->refs = 1;
     b->target = target; b->rc = *rc; b->w = w; b->h = h; b->format = format;
     if (pp && pp->pBlendFunction) { b->blend = true; b->bf = *pp->pBlendFunction; }
     if (pp && pp->prcExclude) { b->has_exclude = true; b->exclude = *pp->prcExclude; }
@@ -3137,15 +3163,13 @@ static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update)
 {
     UXAPI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
     UXAPI("gdi32", GdiAlphaBlend, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, UXBLEND));
-    UXAPI("gdi32", SelectObject, UXOBJ (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
-    UXAPI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
     UXAPI("gdi32", CreateRectRgn, UXOBJ (WINAPI *)(int, int, int, int));
     UXAPI("gdi32", GetClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
     UXAPI("gdi32", ExcludeClipRect, int (WINAPI *)(HDC, int, int, int, int));
     if (!h) return E_INVALIDARG_;
-    paint_buffer *b = paint_buf(h, true);
+    paint_buffer *b = paint_buf_ref(h, true);
     if (!b) { tt_set_last_error(0); return (HRESULT)0x80004005u /* E_FAIL */; }
     const RECT &r = b->rc;
     if (update) {
@@ -3161,64 +3185,70 @@ static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update)
         else pBitBlt(b->target, r.left, r.top, b->w, b->h, b->mem, r.left, r.top, 0x00CC0020 /* SRCCOPY */);
         if (b->has_exclude) { pSelectClipRgn(b->target, clip); if (clip) pDeleteObject(clip); }
     }
-    if (b->old_font) pSelectObject(b->mem, b->old_font);
-    pSelectObject(b->mem, b->old);
-    pDeleteObject(b->bmp);
-    pDeleteDC(b->mem);
-    delete b;
+    paint_buf_unref(b);   /* table ref */
+    paint_buf_unref(b);   /* caller ref */
     return 0;
 }
-static WINAPI HDC tt_GetBufferedPaintDC(HANDLE h) { tt_set_last_error(0); paint_buffer *b = paint_buf(h); return b ? b->mem : nullptr; }
-static WINAPI HDC tt_GetBufferedPaintTargetDC(HANDLE h) { tt_set_last_error(0); paint_buffer *b = paint_buf(h); return b ? b->target : nullptr; }
+static WINAPI HDC tt_GetBufferedPaintDC(HANDLE h) { tt_set_last_error(0); paint_buffer *b = paint_buf_ref(h); HDC r = b ? b->mem : nullptr; paint_buf_unref(b); return r; }
+static WINAPI HDC tt_GetBufferedPaintTargetDC(HANDLE h) { tt_set_last_error(0); paint_buffer *b = paint_buf_ref(h); HDC r = b ? b->target : nullptr; paint_buf_unref(b); return r; }
 static WINAPI HRESULT tt_GetBufferedPaintTargetRect(HANDLE h, RECT *r)
 {
-    if (!r) return (HRESULT)0x80004003u;   /* E_POINTER */
+    if (!r || !tt_mem_writable(r, sizeof *r)) return (HRESULT)0x80004003u;   /* E_POINTER */
     tt_set_last_error(0);
-    paint_buffer *b = paint_buf(h);
+    paint_buffer *b = paint_buf_ref(h);
     if (!b) return (HRESULT)0x80004005u;   /* E_FAIL */
     *r = b->rc;
+    paint_buf_unref(b);
     return 0;
 }
 /* the pixels (the DIB's own row order: bottom-up for BPBF_DIB), row width in pixels; a compatible-bitmap buffer has none to give (E_FAIL), as on Windows */
 static WINAPI HRESULT tt_GetBufferedPaintBits(HANDLE h, void **bits, int *row)
 {
-    paint_buffer *b = paint_buf(h);
+    paint_buffer *b = paint_buf_ref(h);
     if (!b) {
         if (bits && row) tt_set_last_error(0);
         return (!bits || !row) ? (HRESULT)0x80004003u : (HRESULT)0x80004005u; /* E_POINTER / E_FAIL; leaves *bits untouched */
     }
-    if (!bits || !row) return (HRESULT)0x80004003u;                               /* E_POINTER */
-    if (b->format == 0 /* BPBF_COMPATIBLEBITMAP */) { *bits = nullptr; *row = 0; return (HRESULT)0x80004005u; }
+    if (!bits || !row || !tt_mem_writable(bits, sizeof *bits) || !tt_mem_writable(row, sizeof *row)) { paint_buf_unref(b); return (HRESULT)0x80004003u; } /* E_POINTER */
+    if (b->format == 0 /* BPBF_COMPATIBLEBITMAP */) { *bits = nullptr; *row = 0; paint_buf_unref(b); return (HRESULT)0x80004005u; }
     *bits = b->bits; *row = b->w;
+    paint_buf_unref(b);
     return 0;
 }
 /* a target-coordinate rectangle (NULL: all of it) clipped to the buffer, in buffer pixels; false when empty */
 static bool paint_span(const paint_buffer *b, const RECT *r, RECT *o)
 {
+    if (r && !tt_mem_readable(r, sizeof *r)) return false;
     RECT q = r ? *r : b->rc;
-    o->left = std::max(q.left, b->rc.left) - b->rc.left; o->top = std::max(q.top, b->rc.top) - b->rc.top;
-    o->right = std::min(q.right, b->rc.right) - b->rc.left; o->bottom = std::min(q.bottom, b->rc.bottom) - b->rc.top;
-    return o->left < o->right && o->top < o->bottom;
+    int64_t l = std::max<int64_t>(q.left, b->rc.left) - (int64_t)b->rc.left;
+    int64_t t = std::max<int64_t>(q.top, b->rc.top) - (int64_t)b->rc.top;
+    int64_t rr = std::min<int64_t>(q.right, b->rc.right) - (int64_t)b->rc.left;
+    int64_t bt = std::min<int64_t>(q.bottom, b->rc.bottom) - (int64_t)b->rc.top;
+    if (l >= rr || t >= bt) return false;
+    o->left = (LONG)l; o->top = (LONG)t; o->right = (LONG)rr; o->bottom = (LONG)bt;
+    return true;
 }
 /* buffer row y (0 = the top of the rectangle) */
 static uint32_t *paint_row(const paint_buffer *b, int y) { return b->bits + (size_t)(b->format == 1 ? b->h - 1 - y : y) * b->w; }
 static WINAPI HRESULT tt_BufferedPaintClear(HANDLE h, const RECT *r)
 {
     tt_set_last_error(0);
-    paint_buffer *b = paint_buf(h); RECT o;
+    paint_buffer *b = paint_buf_ref(h); RECT o;
     if (!b) return (HRESULT)0x80004005u;   /* E_FAIL */
     if (paint_span(b, r, &o))
         for (int y = o.top; y < o.bottom; y++) memset(paint_row(b, y) + o.left, 0, (size_t)(o.right - o.left) * 4);
+    paint_buf_unref(b);
     return 0;
 }
 static WINAPI HRESULT tt_BufferedPaintSetAlpha(HANDLE h, const RECT *r, BYTE a)
 {
     tt_set_last_error(0);
-    paint_buffer *b = paint_buf(h); RECT o;
+    paint_buffer *b = paint_buf_ref(h); RECT o;
     if (!b) return (HRESULT)0x80004005u;   /* E_FAIL */
     if (paint_span(b, r, &o))
         for (int y = o.top; y < o.bottom; y++)
             for (int x = o.left; x < o.right; x++) { uint32_t &p = paint_row(b, y)[x]; p = (p & 0x00FFFFFFu) | (uint32_t)a << 24; }
+    paint_buf_unref(b);
     return 0;
 }
 /* buffered animations (Vista+): track active from/to DIB buffers per HWND and blend on RenderAnimation */

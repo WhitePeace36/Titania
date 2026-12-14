@@ -611,31 +611,43 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
     if (!blit_area(dc, (int)ox, (int)oy, (int)std::min<long long>(dwl, INT_MAX / 2), (int)std::min<long long>(dhl, INT_MAX / 2), &clip, &area)) return TRUE;
     pixman_region32_fini(&clip);
     int aw = area.right - area.left, ah = area.bottom - area.top;
-    std::vector<uint32_t> before((size_t)aw * ah), bgres((size_t)aw * ah);
     gdi_view v;
     if (!gdi_begin(dc, &v, &area)) return TRUE;
-    for (int yy = 0; yy < ah; yy++) memcpy(&before[(size_t)yy * aw], v.px + (long)(area.top + yy) * v.pitch + area.left, (size_t)aw * 4);
+    uint64_t npix = (uint64_t)aw * (uint64_t)ah;
+    if (npix == 0 || npix > (1ULL << 24) || npix > SIZE_MAX / (2 * sizeof(uint32_t))) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    uint32_t *before = (uint32_t *)malloc((size_t)npix * sizeof(uint32_t));
+    uint32_t *bgres = before ? (uint32_t *)malloc((size_t)npix * sizeof(uint32_t)) : nullptr;
+    if (!before || !bgres) {
+        free(before); free(bgres);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    for (int yy = 0; yy < ah; yy++) memcpy(before + (size_t)yy * aw, v.px + (long)(area.top + yy) * v.pitch + area.left, (size_t)aw * 4);
     /* the inner blits' result is MaskBlt's (an invalid source DC with a rop that needs one returned TRUE) */
-    if (!tt_BitBlt(hd, x, y, w, h, hs, sx, sy, bg)) return FALSE;
-    gdi_begin(dc, &v, &area);
+    if (!tt_BitBlt(hd, x, y, w, h, hs, sx, sy, bg)) { free(before); free(bgres); return FALSE; }
+    if (!gdi_begin(dc, &v, &area)) { free(before); free(bgres); return TRUE; }
     for (int yy = 0; yy < ah; yy++) {
         uint32_t *row = v.px + (long)(area.top + yy) * v.pitch + area.left;
-        memcpy(&bgres[(size_t)yy * aw], row, (size_t)aw * 4);
-        memcpy(row, &before[(size_t)yy * aw], (size_t)aw * 4);
+        memcpy(bgres + (size_t)yy * aw, row, (size_t)aw * 4);
+        memcpy(row, before + (size_t)yy * aw, (size_t)aw * 4);
     }
     gdi_end(dc, &area);
-    if (!tt_BitBlt(hd, x, y, w, h, hs, sx, sy, fg)) return FALSE;
-    gdi_begin(dc, &v, &area);
+    if (!tt_BitBlt(hd, x, y, w, h, hs, sx, sy, fg)) { free(before); free(bgres); return FALSE; }
+    if (!gdi_begin(dc, &v, &area)) { free(before); free(bgres); return TRUE; }
     for (int yy = 0; yy < ah; yy++) {   /* the mask from (mx, my) at the destination rectangle's origin */
         long long my2 = my + (area.top + yy - oy);
         uint32_t *row = v.px + (long)(area.top + yy) * v.pitch + area.left;
         for (int xx = 0; xx < aw; xx++) {
             long long mx2 = mx + (area.left + xx - ox);
-            if (my2 >= m->h || mx2 >= m->w) continue;   /* past the mask: the foreground result */
+            if (my2 < 0 || mx2 < 0 || my2 >= m->h || mx2 >= m->w) continue;   /* past the mask: the foreground result */
             if (!((m->top[(long)my2 * m->pitch + mx2 / 8] >> (7 - mx2 % 8)) & 1)) row[xx] = bgres[(size_t)yy * aw + xx];
         }
     }
     gdi_end(dc, &area);
+    free(before); free(bgres);
     (void)sdc;
     return TRUE;
 }

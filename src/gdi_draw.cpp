@@ -564,10 +564,13 @@ static figure points_figure(gdi_dc *dc, const POINT *pts, int n)
     for (int i = 0; i < n; i++) { double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y); f.x.push_back(x); f.y.push_back(y); }
     return f;
 }
+static constexpr uint64_t MAX_POLY_VERTS = (1u << 22);
 static WINAPI BOOL tt_Polyline(HDC h, const POINT *pts, int n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || n < 2) return FALSE;
+    if ((uint64_t)n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYLINE, pts, n); return TRUE; }
     return emit(dc, { points_figure(dc, pts, n) }, false);
 }
@@ -575,6 +578,8 @@ static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
+    if (n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && !tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYLINETO, pts, (int)n); if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
     if (recording(dc)) { for (DWORD i = 0; i < n; i++) path_lineto(dc, pts[i].x, pts[i].y); }
     else {
@@ -590,14 +595,25 @@ static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts,
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || !counts) return FALSE;
+    if (n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (n && !tt_mem_readable(counts, (size_t)n * sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint64_t total = 0;
+    for (DWORD i = 0; i < n; i++) {
+        if (counts[i] < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (counts[i] > MAX_POLY_VERTS - total) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        total += counts[i];
+    }
+    if (total && !tt_mem_readable(pts, (size_t)total * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     figures figs;
-    for (DWORD i = 0; i < n; i++) { if (counts[i] < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } figs.push_back(points_figure(dc, pts, (int)counts[i])); pts += counts[i]; }
+    for (DWORD i = 0; i < n; i++) { figs.push_back(points_figure(dc, pts, (int)counts[i])); pts += counts[i]; }
     return emit(dc, figs, false);
 }
 static WINAPI BOOL tt_Polygon(HDC h, const POINT *pts, int n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || n < 2) return FALSE;
+    if ((uint64_t)n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYGON, pts, n); return TRUE; }
     figure f = points_figure(dc, pts, n); f.closed = true;
     return emit(dc, { f }, true, dc->s.polyfill == 2);
@@ -606,15 +622,26 @@ static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, in
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || !counts) return FALSE;
+    if (n < 0 || (uint64_t)n > MAX_POLY_VERTS) { tt_set_last_error(n < 0 ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (n && !tt_mem_readable(counts, (size_t)n * sizeof(INT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        if (counts[i] < 2) return FALSE;
+        if ((uint64_t)counts[i] > MAX_POLY_VERTS - total) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        total += (uint64_t)counts[i];
+    }
+    if (total && !tt_mem_readable(pts, (size_t)total * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { if (n <= 0) return FALSE; tt_mf_polypolygon(dc, pts, counts, n); return TRUE; }
     figures figs;
-    for (int i = 0; i < n; i++) { if (counts[i] < 2) return FALSE; figure f = points_figure(dc, pts, counts[i]); f.closed = true; figs.push_back(f); pts += counts[i]; }
+    for (int i = 0; i < n; i++) { figure f = points_figure(dc, pts, counts[i]); f.closed = true; figs.push_back(f); pts += counts[i]; }
     return emit(dc, figs, true, dc->s.polyfill == 2);
 }
 static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || n < 4 || (n - 1) % 3) return FALSE;
+    if (n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYBEZIER, pts, (int)n); return TRUE; }
     if (recording(dc)) {
         for (DWORD i = 0; i < n; i++) {
@@ -636,6 +663,8 @@ static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || n % 3) return FALSE;
+    if (n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (n && !tt_mem_readable(pts, (size_t)n * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) { tt_mf_poly(dc, MF_POLYBEZIERTO, pts, (int)n); if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
     if (recording(dc)) {
         path_ensure_fig(dc);
@@ -656,6 +685,8 @@ static WINAPI BOOL tt_PolyDraw(HDC h, const POINT *pts, const BYTE *types, int n
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || !types || n < 0) return FALSE;
+    if ((uint64_t)n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (n && (!tt_mem_readable(pts, (size_t)n * sizeof(POINT)) || !tt_mem_readable(types, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (recording(dc)) {
         gdi_path &p = dc->path;
         double saved_x = dc->s.cur_x, saved_y = dc->s.cur_y;

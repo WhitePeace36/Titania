@@ -265,6 +265,7 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     const RGNDATAHEADER_ *hd = (const RGNDATAHEADER_ *)data;
     /* no data or a buffer smaller than the header: ERROR_INVALID_PARAMETER (Wine's clipping.c tests) */
     if (!hd || size < sizeof *hd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!tt_mem_readable(hd, sizeof *hd) || (x && !tt_mem_readable(x, sizeof *x))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     /* a header smaller than RGNDATAHEADER, or more rectangles than the buffer holds past it, fail without touching
      * the last error. The rectangles start at dwSize (a larger dwSize is accepted, as by Wine; how Windows treats
      * one is unverified). iType is not checked: NT ignores it (Wine: "XP doesn't care about the type"); nRgnSize
@@ -272,6 +273,8 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     if (hd->dwSize < sizeof *hd || hd->dwSize > size || hd->nCount > (size - hd->dwSize) / sizeof(RECT)) return nullptr;
     const RECT *rc = (const RECT *)((const uint8_t *)hd + hd->dwSize);
     DWORD n = hd->nCount;
+    if (n > (1u << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (n && !tt_mem_readable(rc, (size_t)n * sizeof(RECT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::vector<pixman_box32_t> boxes;
     if (x && (x->eM12 != 0 || x->eM21 != 0)) {
         /* rotation or shear: every rectangle becomes a parallelogram, rasterised on its own;

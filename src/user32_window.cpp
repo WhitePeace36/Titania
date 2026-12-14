@@ -642,7 +642,7 @@ void tt_user32::overlay_uncover(tt_window *ov)
 {
     if (!ov || !ov->overlay || !ov->visible) return;
     tt_window *o = tt_window_get(ov->owner);
-    while (o && (tt_is_child(o)) && o->parent) o = tt_window_get(o->parent);
+    for (int d = 0; o && (tt_is_child(o)) && o->parent && d < 64; d++) o = tt_window_get(o->parent);
     if (!o) return;
     std::vector<HWND> todo;
     pthread_mutex_lock(&win_lock);
@@ -998,7 +998,8 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
         HWND cur_focus = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
         if (cur_focus) {
             bool inside = (cur_focus == h);
-            for (tt_window *fw = inside ? nullptr : tt_window_get(cur_focus); fw && tt_is_child(fw); fw = tt_window_get(fw->parent)) {
+            int d = 0;
+            for (tt_window *fw = inside ? nullptr : tt_window_get(cur_focus); fw && tt_is_child(fw) && d < 64; fw = tt_window_get(fw->parent), d++) {
                 if (fw->parent == h) { inside = true; break; }
             }
             if (inside) tt_SetFocus(nullptr);
@@ -1110,24 +1111,48 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
     }
     if (p == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     bool to_msg = (p == HWND_MESSAGE || p == message_window());
-    tt_window *pw = (p && p != tt_GetDesktopWindow() && !to_msg) ? tt_window_get(p) : nullptr;
+    HWND new_parent = (p == tt_GetDesktopWindow() || to_msg) ? NULL : p;
+    tt_window *pw = new_parent ? tt_window_get(new_parent) : nullptr;
     tt_xwin_info xi;
-    if (p && p != tt_GetDesktopWindow() && !to_msg && !pw && !foreign(p, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (new_parent && !pw && !foreign(new_parent, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    /* cross-process cycle check outside win_lock (IPC) */
+    if (new_parent && !pw) {
+        HWND anc = new_parent;
+        for (int d = 0; anc && d < 1024; d++) {
+            if (anc == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+            anc = any_parent(anc);
+        }
+    }
     /* windows of different DPI awareness only mix where a thread asked for it (DPI_HOSTING_BEHAVIOR_MIXED) */
     if (pw && (pw->dpi_ctx & 0xf) != (w->dpi_ctx & 0xf) && !pw->dpi_hosting && !w->dpi_hosting) {
         tt_set_last_error(5023 /* ERROR_INVALID_STATE */); return NULL;
     }
     struct tt_wl_window *old_ww = gl_ancestor_wl(w);
-    HWND o = w->parent;
-    bool was_msg = w->message_only;
-    w->parent = (p == tt_GetDesktopWindow() || to_msg) ? NULL : p;
-    w->message_only = to_msg;
-    bool changed = (o != w->parent || was_msg != w->message_only);
-    if (changed) w->destroy_sent = false;   /* (its old parent's WM_DESTROY reached it: its own destruction is later) */
-    if (pw) w->dpi_ctx = pw->dpi_ctx;
+    HWND o = NULL;
+    bool was_msg = false, changed = false, local_parent = false;
+    {
+        tt::ScopedLock l(win_lock);
+        w = tt_window_get(h);
+        if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+        tt_window *lpw = new_parent ? tt_window_get(new_parent) : nullptr;
+        if (pw && !lpw) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+        local_parent = (lpw != nullptr);
+        tt_window *anc = lpw;
+        for (int d = 0; anc && d < 1024; d++, anc = tt_window_get(anc->parent)) {
+            if (anc->hwnd == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        }
+        if (anc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        o = w->parent;
+        was_msg = w->message_only;
+        w->parent = new_parent;
+        w->message_only = to_msg;
+        changed = (o != w->parent || was_msg != w->message_only);
+        if (changed) w->destroy_sent = false;   /* (its old parent's WM_DESTROY reached it: its own destruction is later) */
+        if (lpw) w->dpi_ctx = lpw->dpi_ctx;
+    }
     if (changed) {   /* the other processes involved learn of it */
         if (o && !tt_window_get(o) && tt_xwin_owner(o, NULL)) xcall(o, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
-        if (w->parent && !pw && !to_msg) {
+        if (new_parent && !local_parent && !to_msg) {
             xcall(p, XC_CHILD_ADD, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
             if (pid_t pp = tt_xwin_owner(p, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
         }
@@ -1170,11 +1195,16 @@ void tt_user32::sorted_children(HWND parent, std::vector<HWND> &out, bool msg_on
     std::sort(v.begin(), v.end(), z_above);
     for (tt_window *c : v) out.push_back(c->hwnd);
 }
-void tt_user32::descendants(HWND parent, std::vector<HWND> &out)   /* depth-first, parents before their children; win_lock held */
+static void descendants_rec(HWND parent, std::vector<HWND> &out, int depth)
 {
+    if (depth >= 64) return;
     std::vector<HWND> kids;
     sorted_children(parent, kids);
-    for (HWND k : kids) { out.push_back(k); descendants(k, out); }
+    for (HWND k : kids) { out.push_back(k); descendants_rec(k, out, depth + 1); }
+}
+void tt_user32::descendants(HWND parent, std::vector<HWND> &out)   /* depth-first, parents before their children; win_lock held */
+{
+    descendants_rec(parent, out, 0);
 }
 static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
 {

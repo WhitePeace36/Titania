@@ -1259,7 +1259,7 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
 {
     out.clear();
     FT_ULong len = 0;
-    if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, nullptr, &len) || len < 4) return;
+    if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, nullptr, &len) || len < 4 || len > 16u * 1024u * 1024u) return;
     std::vector<uint8_t> t(len);
     if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, t.data(), &len)) return;
     auto be16 = [&](size_t o) { return o + 2 <= t.size() ? (unsigned)(t[o] << 8 | t[o + 1]) : 0u; };
@@ -1269,19 +1269,20 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
     long upem = m.face->units_per_EM ? m.face->units_per_EM : 2048, ppem = m.em;
     unsigned ntables = be16(2);
     size_t at = 4;
-    for (unsigned i = 0; i < ntables && at + 6 <= t.size(); i++) {
+    for (unsigned i = 0; i < ntables && at + 6 <= t.size() && out.size() < (1u << 20); i++) {
         unsigned sublen = be16(at + 2), coverage = be16(at + 4);
-        if ((coverage >> 8) == 0 && (coverage & 1) /* horizontal */ && !(coverage & 4) /* not cross-stream */) {
+        if (sublen < 6) break;
+        size_t sub_end = std::min(t.size(), at + (size_t)sublen);
+        if ((coverage >> 8) == 0 && (coverage & 1) /* horizontal */ && !(coverage & 4) /* not cross-stream */ && at + 14 <= sub_end) {
             unsigned n = be16(at + 6);
-            for (unsigned k = 0; k < n; k++) {
+            for (unsigned k = 0; k < n && out.size() < (1u << 20); k++) {
                 size_t r = at + 14 + (size_t)k * 6;
-                if (r + 6 > t.size()) break;
+                if (r + 6 > sub_end) break;
                 long v = (short)be16(r + 4) * ppem;   /* Windows' rounding (as Wine found it) */
                 if (v < 0) v -= upem / 2 + ppem; else if (v > 0) v += upem / 2 + ppem;
                 out.push_back({ to_char[be16(r)], to_char[be16(r + 2)], (int)(v / upem) });
             }
         }
-        if (sublen < 6) break;
         at += sublen;
     }
 }
@@ -1762,9 +1763,26 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
     tt::A16 w(a.c_str());
     int len = (int)tt_wcslen(w.c_str());
     std::vector<int> wdx;
-    if (dx && len != (int)n) {   /* multibyte input: one advance per character */
-        int bi = 0;
-        for (int i = 0; i < len; i++) { int sum = 0; int bytes = 1; unsigned char c = (unsigned char)a[bi]; if (tt_acp_table) bytes = tt_acp_lead(c) ? 2 : 1; else if (c >= 0xF0) bytes = 4; else if (c >= 0xE0) bytes = 3; else if (c >= 0xC0) bytes = 2; for (int k = 0; k < bytes && bi < (int)n; k++) sum += dx[bi++]; wdx.push_back(sum); }
+    if (dx && len != (int)n) {   /* multibyte input: one advance (or dx,dy pair) per character */
+        bool pdy = (opts & 0x2000u) != 0;
+        wdx.reserve((size_t)len * (pdy ? 2u : 1u));
+        int bi = 0, alen = (int)a.size();
+        for (int i = 0; i < len; i++) {
+            int sum_x = 0, sum_y = 0, bytes = 1;
+            if (bi < alen) {
+                unsigned char c = (unsigned char)a[bi];
+                if (tt_acp_table) bytes = tt_acp_lead(c) ? 2 : 1;
+                else if (c >= 0xF0) bytes = 4;
+                else if (c >= 0xE0) bytes = 3;
+                else if (c >= 0xC0) bytes = 2;
+            }
+            for (int k = 0; k < bytes && bi < alen; k++, bi++) {
+                if (pdy) { sum_x += dx[bi * 2]; sum_y += dx[bi * 2 + 1]; }
+                else sum_x += dx[bi];
+            }
+            wdx.push_back(sum_x);
+            if (pdy) wdx.push_back(sum_y);
+        }
         dx = wdx.data();
     }
     return text_out(h, x, y, opts, rc, w.c_str(), len, dx);
@@ -2410,9 +2428,21 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
     DWORD le = tt_get_last_error();
     if (!tt_GetTextMetricsW(h, &tm)) { tt_set_last_error(le); return 0; }
     int lh = tm.tmHeight + ((fmt & 0x0200 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
-    if (!rc) return 0;
-    if (str[0] && n == 0) return lh;
-    if (params && params->cbSize != sizeof *params) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!rc || !tt_mem_readable(rc, sizeof *rc)) return 0;
+    if ((fmt & DT_CALCRECT) && !tt_mem_writable(rc, sizeof *rc)) return 0;
+    if (n > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (n == 0) {
+        if (!tt_mem_readable(str, sizeof(WCHAR))) return 0;
+        if (str[0]) return lh;
+    }
+    if (params && (!tt_mem_readable(params, sizeof *params) || params->cbSize != sizeof *params)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t slen = 0;
+    if (n < 0) {
+        if (!tt_safe_wcsnlen(str, 16 * 1024 * 1024, &slen)) return 0;
+    } else if (n > 0) {
+        if (!tt_mem_readable(str, (size_t)n * sizeof(WCHAR))) return 0;
+        slen = (size_t)n;
+    }
     int y_dir = 1;
     {
         gdi_guard g;
@@ -2420,7 +2450,7 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
             if ((dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0)) y_dir = -1;
         }
     }
-    std::u16string text = n < 0 ? std::u16string((const char16_t *)str) : std::u16string((const char16_t *)str, (size_t)n);
+    std::u16string text((const char16_t *)str, slen);
     if (text.empty()) {
         if (fmt & DT_CALCRECT) { rc->right = rc->left; rc->bottom = rc->top + y_dir * (fmt & DT_SINGLELINE ? lh : 0); }
         return lh;
@@ -2581,10 +2611,13 @@ static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAW
     TEXTMETRICW_ tm;
     if (!tt_GetTextMetricsW(h, &tm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!n || (!s && n > 0)) return 0;
+    if (n > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (n < 0) {
         size_t sl = 0;
         if (s && !tt_safe_cstrnlen(s, 0x1000000, &sl)) return 0;
         n = s ? (int)sl : 0;
+    } else if (n > 0 && !tt_mem_readable(s, (size_t)n)) {
+        return 0;
     }
     int wn = n ? tt_acp_to_utf16(s, n, nullptr, 0) : 0;
     if (wn < 0) wn = 0;

@@ -239,7 +239,10 @@ void tt_user32::client_origin(tt_window *w, LONG *x, LONG *y)
 {
     *x = w->rect.left + w->client.left; *y = w->rect.top + w->client.top;
     tt_window *last = w;
-    for (tt_window *p = tt_window_get(w->parent); p; p = tt_window_get(p->parent)) { *x += p->rect.left + p->client.left; *y += p->rect.top + p->client.top; last = p; }
+    int d = 0;
+    for (tt_window *p = tt_window_get(w->parent); p && d < 64; p = tt_window_get(p->parent), d++) {
+        *x += p->rect.left + p->client.left; *y += p->rect.top + p->client.top; last = p;
+    }
     foreign_parent_origin(last, x, y);
 }
 static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)

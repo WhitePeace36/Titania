@@ -2091,3 +2091,14 @@ src/lzexpand.cpp          ^(files|wave_857|wave_874|wave_979)\b
 src/dbghelp.cpp           ^(dbghelp|wave_979)\b
 src/kernel32_ext.cpp      ^(kernelext|xproc_vm_mapped_name_511|wave_873|wave_979)\b
 src/msi_api.cpp           ^(msi|msi_patch|wave_979)\b
+
+tests/wave_980.c          ^wave_980\b
+src/gdi_dc.cpp            ^(gdi32|gdi|gdifont|wave_980)\b
+src/gdi_draw.cpp          ^(gdi32|gdi|wave_980)\b
+src/gdi_region.cpp        ^(gdi32|gdi|wave_980)\b
+src/gdi_text.cpp          ^(gdi32|gdi|gdifont|wave_980)\b
+src/gdi_misc.cpp          ^(gdi32|gdi|wave_980)\b
+src/gdi_blit.cpp          ^(gdi32|gdi|wave_883|wave_980)\b
+src/user32_window.cpp     ^(window|winhier|dpi|xwindow|user32ext|wave_980)\b
+src/user32_geom.cpp       ^(window|winhier|dpi|xwindow|user32ext|wave_980)\b
+src/shell_ext.cpp         ^(gdi32|user32ext|wave_980)\b
