@@ -714,6 +714,7 @@ $(BUILD)/tests/wave_980.exe: tests/wave_980.c | $(BUILD)/tests
 $(BUILD)/tests/wave_982.exe: tests/wave_982.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/wave_983.exe: tests/wave_983.c | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/wave_984.exe: tests/wave_984.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 # FormatMessage: a message table in two languages (windmc)
