@@ -64,6 +64,9 @@ static void test_user32(void)
         HWND a3 = GetAncestor(hm, GA_ROOTOWNER);
         CHECK(p == NULL && a1 != NULL && a1 != desk && a1 != hm && a2 == hm && a3 == hm,
               "HWND_MESSAGE top: p=%p a1=%p a2=%p a3=%p desk=%p", p, a1, a2, a3, desk);
+        CHECK(IsWindow(a1), "IsWindow(message_root)");
+        SetLastError(SENTINEL);
+        CHECK(GetAncestor(a1, GA_PARENT) == NULL && GetLastError() == SENTINEL, "GetAncestor(message_root) gle=%#lx", GetLastError());
         DestroyWindow(hm);
     }
 
@@ -124,9 +127,19 @@ static void test_user32(void)
         CHECK(!ok && GetLastError() == ERROR_INVALID_WINDOW_HANDLE && res == 0,
               "SMTOW bad_hwnd ok=%ld gle=%lu res=%#lx", (long)ok, GetLastError(), (unsigned long)res);
 
-        /* 5. SetPropW registers global atom so second RemovePropW keeps GLE unchanged */
-        CHECK(SetPropW(hw, L"Wave946PropStr", (HANDLE)0x1234), "SetPropW");
-        CHECK(RemovePropW(hw, L"Wave946PropStr") == (HANDLE)0x1234, "RemovePropW 1st");
+        /* 5. SetParent to/from HWND_MESSAGE */
+        HWND oldp = SetParent(hw, HWND_MESSAGE);
+        HWND msg_root = GetAncestor(hw, GA_PARENT);
+        CHECK(oldp == desk && msg_root != NULL && msg_root != desk && IsWindow(msg_root),
+              "SetParent(HWND_MESSAGE) oldp=%p msg_root=%p", oldp, msg_root);
+        CHECK(SetParent(hw, NULL) == msg_root && GetAncestor(hw, GA_PARENT) == desk,
+              "SetParent(NULL) back to desktop");
+
+        /* 6. SetPropW global atom registration + overwrite + zero-leak cleanup on DestroyWindow */
+        CHECK(!SetPropW(hw, L"", (HANDLE)0x1234), "SetPropW empty name fails");
+        CHECK(SetPropW(hw, L"Wave946PropStr", (HANDLE)0x1234), "SetPropW 1st");
+        CHECK(SetPropW(hw, L"Wave946PropStr", (HANDLE)0x5678), "SetPropW overwrite");
+        CHECK(RemovePropW(hw, L"Wave946PropStr") == (HANDLE)0x5678, "RemovePropW 1st");
         SetLastError(SENTINEL);
         CHECK(RemovePropW(hw, L"Wave946PropStr") == NULL && GetLastError() == SENTINEL,
               "RemovePropW 2nd gle=%#lx", GetLastError());
@@ -135,6 +148,7 @@ static void test_user32(void)
               "GetPropW never-added gle=%lu", GetLastError());
 
         DestroyWindow(hw);
+        CHECK(GlobalFindAtomW(L"Wave946PropStr") == 0, "no leaked global atom after DestroyWindow");
     }
     UnregisterClassW(L"Wave946Cls", hi);
 }

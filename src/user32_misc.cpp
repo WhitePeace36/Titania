@@ -551,8 +551,15 @@ static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void 
 /* Window properties. A name is a string (compared case-insensitively, like the atom table) or an
  * atom from MAKEINTATOM (a "pointer" below 0x10000). UI toolkits keep per-window state here:
  * AccessKit (Godot's accessibility layer) finds its subclass data with GetPropW. */
-struct tt_prop { tt_prop *next; uintptr_t atom; WCHAR *name; HANDLE data; };
+struct tt_prop { tt_prop *next; uintptr_t atom; WCHAR *name; HANDLE data; uint32_t atom_refs; };
 static pthread_mutex_t prop_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<tt_window *, std::vector<ATOM>> prop_deferred_atoms;
+static void prop_delete_atom(ATOM a)
+{
+    if (!a) return;
+    static auto del = (ATOM (WINAPI *)(ATOM))tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
+    if (del) { DWORD e = tt_get_last_error(); del(a); tt_set_last_error(e); }
+}
 static bool prop_is_atom(LPCWSTR n) { return (uintptr_t)n < 0x10000; }
 static bool prop_match(const tt_prop *p, LPCWSTR n)
 {
@@ -577,20 +584,49 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
     tt_window *w = tt_window_get(h);
     if (!w || !n) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     prop_name_touch(n);
+    ATOM str_atom = 0;
     if (!prop_is_atom(n)) {
         /* Windows registers string property names in the global atom table (outside prop_lock) */
         static auto add = (ATOM (WINAPI *)(LPCWSTR))tt_builtin_lookup("kernel32", "GlobalAddAtomW");
-        if (add) { DWORD e = tt_get_last_error(); add(n); tt_set_last_error(e); }
+        if (add) {
+            DWORD e = tt_get_last_error();
+            str_atom = add(n);
+            if (!str_atom) return FALSE;
+            tt_set_last_error(e);
+        }
     }
-    tt::ScopedLock l(prop_lock);
-    tt_prop **pp = prop_find(w, n);
-    if (!*pp) {
-        tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
-        if (prop_is_atom(n)) p->atom = (uintptr_t)n;
-        else { size_t len = tt_wcslen(n); p->name = (WCHAR *)malloc((len + 1) * 2); memcpy(p->name, n, (len + 1) * 2); }
-        p->next = w->props; w->props = p; pp = &w->props;
+    bool oom = false;
+    {
+        tt::ScopedLock l(prop_lock);
+        tt_prop **pp = prop_find(w, n);
+        if (!*pp) {
+            tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
+            WCHAR *copy = nullptr;
+            if (p && !prop_is_atom(n)) {
+                size_t len = tt_wcslen(n);
+                copy = (WCHAR *)malloc((len + 1) * 2);
+                if (copy) memcpy(copy, n, (len + 1) * 2);
+            }
+            if (!p || (!prop_is_atom(n) && !copy)) {
+                free(copy); free(p);
+                oom = true;
+            } else {
+                p->atom = prop_is_atom(n) ? (uintptr_t)n : (uintptr_t)str_atom;
+                p->name = copy;
+                p->atom_refs = str_atom ? 1u : 0u;
+                p->next = w->props; w->props = p; pp = &w->props;
+            }
+        } else if (str_atom) {
+            (*pp)->atom = (uintptr_t)str_atom;
+            (*pp)->atom_refs++;
+        }
+        if (!oom) (*pp)->data = d;
     }
-    (*pp)->data = d;
+    if (oom) {
+        prop_delete_atom(str_atom);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 /* a property that is not there: Windows looks its name up as a global atom first, the error is that lookup's */
@@ -631,23 +667,48 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
     if (!w) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return NULL; }
     if (!n) return NULL;
     prop_name_touch(n);
+    HANDLE d = NULL;
+    bool found = false;
+    ATOM del_atom = 0;
     {
         tt::ScopedLock l(prop_lock);
         tt_prop **pp = prop_find(w, n), *p = *pp;
         if (p) {
-            HANDLE d = p->data;
+            d = p->data;
+            found = true;
+            if (p->name && p->atom && p->atom_refs) {
+                del_atom = (ATOM)p->atom;
+                /* keep extra overwrite refs until DestroyWindow so repeat RemovePropW matches Win11 without leaking */
+                if (p->atom_refs > 1) {
+                    auto &def = prop_deferred_atoms[w];
+                    def.insert(def.end(), p->atom_refs - 1, del_atom);
+                }
+            }
             *pp = p->next; free(p->name); free(p);
-            return d;
         }
     }
+    if (found) { prop_delete_atom(del_atom); return d; }
     prop_missing(n);   /* outside prop_lock: it calls into the atom table */
     return NULL;
 }
 void tt_user32::props_free(tt_window *w)
 {
-    tt::ScopedLock l(prop_lock);
-    for (tt_prop *p = w->props, *n; p; p = n) { n = p->next; free(p->name); free(p); }
-    w->props = NULL;
+    std::vector<ATOM> to_del;
+    {
+        tt::ScopedLock l(prop_lock);
+        for (tt_prop *p = w->props, *n; p; p = n) {
+            n = p->next;
+            if (p->name && p->atom && p->atom_refs) to_del.insert(to_del.end(), p->atom_refs, (ATOM)p->atom);
+            free(p->name); free(p);
+        }
+        w->props = NULL;
+        auto it = prop_deferred_atoms.find(w);
+        if (it != prop_deferred_atoms.end()) {
+            to_del.insert(to_del.end(), it->second.begin(), it->second.end());
+            prop_deferred_atoms.erase(it);
+        }
+    }
+    for (ATOM a : to_del) prop_delete_atom(a);
 }
 static WINAPI BOOL tt_SetPropA(HWND h, LPCSTR n, HANDLE d)
 {

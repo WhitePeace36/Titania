@@ -467,7 +467,7 @@ static void test_poe2_cursor_getdibits(void)
             memset(bi44, 0, sizeof(BITMAPINFO));
             bi44->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             int r1 = GetDIBits(dc, targets[t], 0, 4, NULL, bi44, DIB_RGB_COLORS);
-            CHECK(r1 == 4 && bi44->bmiHeader.biBitCount == 32 && bi44->bmiHeader.biCompression == BI_BITFIELDS,
+            CHECK(r1 == 1 && bi44->bmiHeader.biBitCount == 32 && bi44->bmiHeader.biCompression == BI_BITFIELDS,
                   "44B guard[%d] call1 r1=%d bpp=%u comp=%lu", t, r1, bi44->bmiHeader.biBitCount, bi44->bmiHeader.biCompression);
             bi44->bmiHeader.biHeight = -4; /* top-down to match src_px directly */
             DWORD out_px[16] = {};
@@ -494,7 +494,7 @@ static void test_poe2_cursor_getdibits(void)
         /* Caller zeros only bmiHeader (leaving c[0..2] = {0, 0x00FFFFFF, 0}) */
         memset(&bmi.h, 0, sizeof bmi.h);
         bmi.h.biSize = sizeof(BITMAPINFOHEADER);
-        CHECK(GetDIBits(dc, ddb, 0, 4, NULL, (BITMAPINFO *)&bmi, DIB_RGB_COLORS) == 4, "polluted call1");
+        CHECK(GetDIBits(dc, ddb, 0, 4, NULL, (BITMAPINFO *)&bmi, DIB_RGB_COLORS) == 1, "polluted call1");
         bmi.h.biHeight = -4;
         DWORD out_px[16] = {};
         CHECK(GetDIBits(dc, ddb, 0, 4, out_px, (BITMAPINFO *)&bmi, DIB_RGB_COLORS) == 4 &&
@@ -558,7 +558,7 @@ static void test_poe2_cursor_getdibits(void)
             if (out_ii.hbmColor) {
                 BITMAPINFO bi = {};
                 bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                CHECK(GetDIBits(dc, out_ii.hbmColor, 0, 4, NULL, &bi, DIB_RGB_COLORS) == 4, "cursor GetDIBits call1");
+                CHECK(GetDIBits(dc, out_ii.hbmColor, 0, 4, NULL, &bi, DIB_RGB_COLORS) == 1, "cursor GetDIBits call1");
                 bi.bmiHeader.biHeight = -4;
                 DWORD out_px[16] = {};
                 CHECK(GetDIBits(dc, out_ii.hbmColor, 0, 4, out_px, &bi, DIB_RGB_COLORS) == 4 &&

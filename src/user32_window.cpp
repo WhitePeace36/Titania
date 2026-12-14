@@ -967,9 +967,10 @@ static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
     if (w->thread && w->thread != tt_ensure_thread()) return xc_notify(w->thread, h, XC_SHOWWINDOW, (WPARAM)cmd, 0);
     return tt_ShowWindow(h, cmd);
 }
+static inline HWND message_window() { return HWND_FROM_INDEX(MESSAGE_INDEX); }
 /* another process's window (xwindow.cpp): what its owner says about it */
 bool tt_user32::foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xwin_query(h, i); }
-static WINAPI BOOL tt_IsWindow(HWND h) { return h == tt_GetDesktopWindow() || tt_window_get(h) != NULL || tt_xwin_owner(h, NULL) != 0; }
+static WINAPI BOOL tt_IsWindow(HWND h) { return h == tt_GetDesktopWindow() || h == message_window() || tt_window_get(h) != NULL || tt_xwin_owner(h, NULL) != 0; }
 static WINAPI BOOL tt_IsWindowVisible(HWND h)
 {
     if (h == tt_GetDesktopWindow()) return TRUE;
@@ -1054,7 +1055,6 @@ static WINAPI BOOL tt_IsChild(HWND p, HWND c)
     for (int d = 0; d < 1024 && x; d++) { HWND up = any_parent(x); if (up == p) return TRUE; x = up; }
     return FALSE;
 }
-static inline HWND message_window() { return HWND_FROM_INDEX(MESSAGE_INDEX); }
 static WINAPI HWND tt_GetParent(HWND h)
 {
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
@@ -1076,7 +1076,7 @@ static WINAPI HWND tt_GetParent(HWND h)
 WINAPI HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
 {
     tt_window *w = tt_window_get(h);
-    if (!w && !tt_xwin_owner(h, NULL)) { if (h != tt_GetDesktopWindow()) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (!w && !tt_xwin_owner(h, NULL)) { if (h != tt_GetDesktopWindow() && h != message_window()) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     /* the chain may cross into other processes (SetParent across processes) */
     if (f == 1 /* GA_PARENT */) { HWND p = any_parent(h); return p && any_window(p) ? p : (w && w->message_only ? message_window() : tt_GetDesktopWindow()); }
     if (f != 2 /* GA_ROOT */ && f != 3 /* GA_ROOTOWNER */) return NULL;
@@ -1109,21 +1109,25 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         return (HWND)r;
     }
     if (p == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    tt_window *pw = p && p != tt_GetDesktopWindow() ? tt_window_get(p) : nullptr;
+    bool to_msg = (p == HWND_MESSAGE || p == message_window());
+    tt_window *pw = (p && p != tt_GetDesktopWindow() && !to_msg) ? tt_window_get(p) : nullptr;
     tt_xwin_info xi;
-    if (p && p != tt_GetDesktopWindow() && p != HWND_MESSAGE && !pw && !foreign(p, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (p && p != tt_GetDesktopWindow() && !to_msg && !pw && !foreign(p, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     /* windows of different DPI awareness only mix where a thread asked for it (DPI_HOSTING_BEHAVIOR_MIXED) */
     if (pw && (pw->dpi_ctx & 0xf) != (w->dpi_ctx & 0xf) && !pw->dpi_hosting && !w->dpi_hosting) {
         tt_set_last_error(5023 /* ERROR_INVALID_STATE */); return NULL;
     }
     struct tt_wl_window *old_ww = gl_ancestor_wl(w);
     HWND o = w->parent;
-    w->parent = p == tt_GetDesktopWindow() ? NULL : p;
-    if (o != w->parent) w->destroy_sent = false;   /* (its old parent's WM_DESTROY reached it: its own destruction is later) */
+    bool was_msg = w->message_only;
+    w->parent = (p == tt_GetDesktopWindow() || to_msg) ? NULL : p;
+    w->message_only = to_msg;
+    bool changed = (o != w->parent || was_msg != w->message_only);
+    if (changed) w->destroy_sent = false;   /* (its old parent's WM_DESTROY reached it: its own destruction is later) */
     if (pw) w->dpi_ctx = pw->dpi_ctx;
-    if (o != w->parent) {   /* the other processes involved learn of it */
+    if (changed) {   /* the other processes involved learn of it */
         if (o && !tt_window_get(o) && tt_xwin_owner(o, NULL)) xcall(o, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
-        if (w->parent && !pw && p != HWND_MESSAGE) {
+        if (w->parent && !pw && !to_msg) {
             xcall(p, XC_CHILD_ADD, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
             if (pid_t pp = tt_xwin_owner(p, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
         }
@@ -1131,7 +1135,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         embed_sync(w);   /* its pixels and input go to the new parent's process, or come back */
         if (old_ww) tt_wl_sync_gl_children(old_ww);
     }
-    return o ? o : tt_GetDesktopWindow();   /* a top-level window's parent is the desktop */
+    return o ? o : (was_msg ? message_window() : tt_GetDesktopWindow());   /* a top-level window's parent is the desktop or message root */
 }
 WINAPI HWND tt_user32::tt_GetDesktopWindow(void) { return HWND_FROM_INDEX(DESKTOP_INDEX); }
 static WINAPI HWND tt_GetShellWindow(void) { return NULL; }

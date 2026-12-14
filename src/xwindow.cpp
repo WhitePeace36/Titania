@@ -305,7 +305,7 @@ void tt_xwin_test_reclaim(void) { if (table_ready()) claim_table(tt_ns_cookie())
 void tt_xwin_free(HWND h)
 {
     int i = tt_xwin_index(h);
-    if (i < 0 || !table_ready()) return;
+    if (i <= 0 || !table_ready()) return;
     uint64_t w = ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32) | (uint32_t)getpid();
     if (__atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE) != my_tag) return;   /* a dead namesake's */
     __atomic_compare_exchange_n(&table[i].word, &w, w & ~0xFFFFFFFFull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -314,7 +314,7 @@ void tt_xwin_free(HWND h)
 pid_t tt_xwin_owner(HWND h, uint32_t *tid)
 {
     int i = tt_xwin_index(h);
-    if (i < 0 || i == RESERVED_DESKTOP || !table_ready()) return 0;
+    if (i <= 0 || i == RESERVED_DESKTOP || !table_ready()) return 0;
     uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
     uint32_t pid = (uint32_t)w, gen = (uint32_t)(w >> 32) & 0xFFFF;
     if (!pid || (w & PENDING) || pid == (uint32_t)getpid() || gen != ((uint32_t)(uintptr_t)h >> 16) || !slot_alive(i, w)) return 0;

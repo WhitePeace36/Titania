@@ -89,7 +89,7 @@ gdi_region *region_copy(const gdi_region *r);
 long rnd(double v);
 HDC screen_dc(int kind, int monitor = 0);
 gdi_region *get_region(HGDIOBJ h);
-bool dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *d, bool *overflow = nullptr);
+bool dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *d, bool *bad_param = nullptr);
 void dib_to_view(const dib_info &d, const void *bits, gdi_bitmap *out);
 uint32_t gdi_new_pal_id();
 BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode);
