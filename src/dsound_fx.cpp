@@ -887,6 +887,7 @@ public:
                         DWORD n = dmax - dlen < left ? dmax - dlen : left;
                         n -= n % block;
                         if (!n && left >= block) { incomplete = true; hr = S_FALSE; }   /* no room */
+                        else if (n && (!tt_mem_readable(src + st->held_pos, n) || !tt_mem_writable(dst + dlen, n))) hr = E_FAIL;
                         else {
                             if (n) {
                                 memmove(dst + dlen, src + st->held_pos, n);
@@ -921,7 +922,7 @@ public:
     HRESULT WINAPI Process(ULONG size, BYTE *data, REFERENCE_TIME, DWORD flags) override
     {
         if (flags & ~DMO_INPLACE_ZERO) return E_INVALIDARG;
-        if (size && !data) return E_POINTER;
+        if (size && (!data || !tt_mem_writable(data, size))) return E_POINTER;
         tt::ScopedLock l(st->m);
         if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
         st->run(data, size, flags & DMO_INPLACE_ZERO);   /* bug: the zero flag was ignored */
@@ -1209,7 +1210,14 @@ public:
         if (l) pthread_mutex_unlock(l);
         return S_OK;
     }
-    HRESULT WINAPI SetAllParameters(const P *p) override { tt::ScopedLock g(dmo.st.pm); return apply(p); }
+    HRESULT WINAPI SetAllParameters(const P *p) override
+    {
+        if (!p) return E_POINTER;
+        P copy = *p;
+        if (!Core::valid(copy)) return E_INVALIDARG;
+        tt::ScopedLock g(dmo.st.pm);
+        return apply(&copy);
+    }
     HRESULT WINAPI GetAllParameters(P *p) override
     {
         if (!p) return E_POINTER;
@@ -1304,7 +1312,14 @@ public:
         locked([&] { core.p = copy; core.update(); });
         return S_OK;
     }
-    HRESULT WINAPI SetAllParameters(const DSFXI3DL2Reverb *p) override { tt::ScopedLock g(dmo.st.pm); return apply(p); }
+    HRESULT WINAPI SetAllParameters(const DSFXI3DL2Reverb *p) override
+    {
+        if (!p) return E_POINTER;
+        DSFXI3DL2Reverb copy = *p;
+        if (!I3DL2Core::valid(copy)) return E_INVALIDARG;
+        tt::ScopedLock g(dmo.st.pm);
+        return apply(&copy);
+    }
     HRESULT WINAPI GetAllParameters(DSFXI3DL2Reverb *p) override
     {
         if (!p) return E_POINTER;
