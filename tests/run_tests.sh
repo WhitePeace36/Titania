@@ -2209,6 +2209,8 @@ run "wave_970 (Wave 970: Deep Audit #7 P1 Wayland/Vulkan WSI concurrency, popup 
 run "wave_971 (Wave 971: Sweep Pack 17 Win11 parity across EncodePointer/Global-Local/Loader/Resources/ActCtx/WoW64 VM)" "WAVE_971 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_971.exe
 run "wave_975 (Wave 975: Deep Audit #8 C quartz PullSplitter Stop/seek race + seeking pointer probes, D2D1 1-stop NaN gradient, WinHTTP started-state locking)" "WAVE_975 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_975.exe
 run "wave_974 (Wave 974: RichEdit/ListView/ListBox re-entrant destroy UAF, FINDITEM start bounds, guest-pointer probes)" "WAVE_974 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_974.exe
+run "wave_973 (Wave 973: Deep Audit #8 A GDI+ INT stride / re-entrant dispose / generic string formats / guest array probes)" "WAVE_973 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_973.exe
+run "wave_973: an MZ whose e_lfanew wraps the startup bitness probe's bounds check is refused, not a host fault (process.cpp run_in_other_runtime)" "WAVE_973 WRAP OK" sh -c "{ printf MZ; head -c 58 /dev/zero; printf '\\360\\377\\377\\377'; head -c 448 /dev/zero; } > wave973_wrap.exe; ../titania wave973_wrap.exe >/dev/null 2>&1; rc=\$?; rm -f wave973_wrap.exe; [ \$rc -lt 128 ] && echo 'WAVE_973 WRAP OK'"
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

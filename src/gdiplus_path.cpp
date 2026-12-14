@@ -1095,7 +1095,7 @@ static WINAPI GpStatus tt_GdipFillClosedCurve2(GpGraphics *g, GpBrush *b, const 
     if (st != Ok) return st;
     GP_LOCK(g);
     if (fill != FillModeAlternate && fill != FillModeWinding) return InvalidParameter;
-    if (!pts || n <= 0) return InvalidParameter;
+    if (!pts || n <= 0 || n > (1 << 20) || !tt_mem_readable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
     if (n == 1) return Ok;   /* Windows: nothing to fill; two points fill the lens of their closed curve */
     GpPath p;
     p.fill = fill;

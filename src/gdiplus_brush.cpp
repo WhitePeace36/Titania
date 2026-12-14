@@ -31,7 +31,10 @@ INT round_i(REAL v) { return to_int(floor((double)v + 0.5)); }
 /* Blend: one point, or positions from 0 to 1 */
 GpStatus set_blend(GpBrush *b, const REAL *f, const REAL *p, INT n)
 {
-    if (!f || !p || n <= 0 || (n >= 2 && (p[0] != 0 || p[n - 1] != 1))) return InvalidParameter;
+    if (!f || !p || n <= 0) return InvalidParameter;
+    if (n > (1 << 20)) return OutOfMemory;
+    if (!tt_mem_readable(f, (size_t)n * sizeof(*f)) || !tt_mem_readable(p, (size_t)n * sizeof(*p)) ||
+        (n >= 2 && (p[0] != 0 || p[n - 1] != 1))) return InvalidParameter;
     b->blend_f.assign(f, f + n); b->blend_p.assign(p, p + n);
     return Ok;
 }
@@ -78,7 +81,9 @@ GpStatus linear_blend(GpBrush *b, REAL focus, REAL scale)
 }
 GpStatus set_preset(GpBrush *b, const ARGB *c, const REAL *p, INT n)
 {
-    if (!c || !p || n < 2 || p[0] != 0 || p[n - 1] != 1) return InvalidParameter;
+    if (!c || !p || n < 2) return InvalidParameter;
+    if (n > (1 << 20)) return OutOfMemory;
+    if (!tt_mem_readable(c, (size_t)n * sizeof(*c)) || !tt_mem_readable(p, (size_t)n * sizeof(*p)) || p[0] != 0 || p[n - 1] != 1) return InvalidParameter;
     b->preset_c.assign(c, c + n); b->preset_p.assign(p, p + n);
     return Ok;
 }
@@ -168,16 +173,16 @@ static WINAPI GpStatus tt_GdipCreatePathGradient(const GpPointF *pts, INT n, INT
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
-    if (!pts || n <= 0) return OutOfMemory;
-    if (wrap < WrapModeTile || wrap > WrapModeClamp) return InvalidParameter;
+    if (!pts || n <= 0 || n > (1 << 20)) return OutOfMemory;
+    if (wrap < WrapModeTile || wrap > WrapModeClamp || !tt_mem_readable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
     return path_from_points(pts, n, wrap, out);
 }
 static WINAPI GpStatus tt_GdipCreatePathGradientI(const GpPoint *pts, INT n, INT wrap, GpBrush **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
-    if (!pts || n <= 0) return OutOfMemory;
-    if (wrap < WrapModeTile || wrap > WrapModeClamp) return InvalidParameter;
+    if (!pts || n <= 0 || n > (1 << 20)) return OutOfMemory;
+    if (wrap < WrapModeTile || wrap > WrapModeClamp || !tt_mem_readable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
     std::vector<GpPointF> f(n);
     for (INT i = 0; i < n; i++) f[i] = GpPointF{ (REAL)pts[i].X, (REAL)pts[i].Y };
     return path_from_points(f.data(), n, wrap, out);
@@ -232,7 +237,8 @@ static WINAPI GpStatus tt_GdipGetPathGradientSurroundColorsWithCount(GpBrush *b,
 static WINAPI GpStatus tt_GdipSetPathGradientSurroundColorsWithCount(GpBrush *b, const ARGB *c, INT *n)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !is_path(b) || !c || !n || *n <= 0 || *n > b->pg_points) return InvalidParameter;
+    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !is_path(b) || !c || !tt_mem_readable(n, sizeof(*n)) || *n <= 0 || *n > b->pg_points ||
+        !tt_mem_readable(c, (size_t)*n * sizeof(*c))) return InvalidParameter;
     INT k = *n;
     /* Windows keeps one colour when all are the same */
     bool same = true;
@@ -299,6 +305,8 @@ static WINAPI GpStatus tt_GdipRotatePenTransform(GpPen *p, REAL a, INT order) { 
 static WINAPI GpStatus tt_GdipSetPenCompoundArray(GpPen *p, const REAL *a, INT n)
 {
     if (!gp_obj_valid(p, GP_KIND_PEN) || !a || n < 2 || (n & 1)) return InvalidParameter;
+    if (n > (1 << 20)) return OutOfMemory;
+    if (!tt_mem_readable(a, (size_t)n * sizeof(*a))) return InvalidParameter;
     for (INT i = 0; i < n; i++)
         if (!(a[i] >= 0 && a[i] <= 1) || (i && a[i] < a[i - 1])) return InvalidParameter;
     p->compound.assign(a, a + n);
@@ -617,6 +625,8 @@ static WINAPI GpStatus tt_GdipSetImageAttributesRemapTable(GpImageAttributes *a,
     GpAdjust &d = a->a[type];
     if (on) {
         if (!map || !n) return InvalidParameter;
+        if (n > (1u << 20)) return OutOfMemory;
+        if (!tt_mem_readable(map, (size_t)n * 2 * sizeof(*map))) return InvalidParameter;
         d.remap.clear();
         for (UINT i = 0; i < n; i++) d.remap.push_back({ map[2 * i], map[2 * i + 1] });
     }

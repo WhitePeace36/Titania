@@ -391,7 +391,9 @@ static WINAPI GpStatus tt_GdipGetAllPropertyItems(GpImage *img, UINT size, UINT 
 }
 static WINAPI GpStatus tt_GdipSetPropertyItem(GpImage *img, const PropertyItem_ *item)
 {
-    if (!img || !item || (item->length && !item->value)) return InvalidParameter;
+    if (!img || !tt_mem_readable(item, sizeof(*item)) || (item->length && !item->value)) return InvalidParameter;
+    if (item->length > (1u << 28)) return OutOfMemory;   /* a bounded vector: no std::terminate */
+    if (!tt_mem_readable(item->value, item->length)) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
     if (item->type < PropertyTagTypeByte || item->type > PropertyTagTypeDouble) return InvalidParameter;
     GpProp np{ item->id, item->type, {} };
@@ -441,7 +443,7 @@ static WINAPI GpStatus tt_GdipImageRotateFlip(GpImage *img, INT type)
     bool flipx = type >= RotateNoneFlipX;
     UINT sw = b->w, sh = b->h, dw = r & 1 ? sh : sw, dh = r & 1 ? sw : sh;
     UINT bpp = b->pf->bpp;
-    uint64_t dstride = wic_default_stride(bpp, dw);
+    uint64_t dstride = (((uint64_t)bpp * dw + 31) / 32) * 4;
     size_t n;
     if (dstride > 0x7fffffff || !wic_alloc_size(dstride, dh, 1, &n)) return OutOfMemory;
     BYTE *dst = (BYTE *)calloc(1, n ? n : 1);
@@ -760,10 +762,11 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
         if (desired < 0 || pal[1] < (UINT)desired) return GenericError;
         if (b->locked) return WrongState;
         /* an optimal palette of desired colours from the bitmap (WIC's median cut) */
-        INT stride = (INT)wic_default_stride(24, b->w);
+        uint64_t s64 = (((uint64_t)24 * b->w + 31) / 32) * 4;   /* a 1 bpp bitmap's 24 bpp copy can outgrow an INT */
         size_t n;
         wic_buf px;   /* malloc: a failure is OutOfMemory, not std::terminate (review 261 M3) */
-        if (!wic_alloc_size((UINT)stride, b->h, 1, &n) || !px.alloc(n)) return OutOfMemory;
+        if (s64 > 0x7fffffff || !wic_alloc_size(s64, b->h, 1, &n) || !px.alloc(n)) return OutOfMemory;
+        INT stride = (INT)s64;
         GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, wic_pf_find(GUID_WICPixelFormat24bppBGR), px.p, stride);
         if (st != Ok) return st;
         IWICImagingFactory2_ *f = gp_factory();
@@ -824,13 +827,14 @@ static WINAPI GpStatus tt_GdipBitmapGetHistogram(GpBitmap *b, INT format, UINT n
     for (int i = 0; i < 4; i++) if ((i < need) != (ch[i] != nullptr)) return InvalidParameter;
     if (b->locked) return WrongState;
     for (int i = 0; i < need; i++) memset(ch[i], 0, 256 * sizeof(UINT));
-    std::vector<BYTE> row((size_t)b->w * 4);
+    wic_buf row;   /* malloc + INT stride cap: a wide 1 bpp bitmap's 32 bpp row is OutOfMemory, not a wrapped size */
+    if (b->w > 0x1fffffff || !row.alloc((size_t)b->w * 4)) return OutOfMemory;
     const wic_pf *pf = wic_pf_find(format == HistogramFormatPARGB ? GUID_WICPixelFormat32bppPBGRA : GUID_WICPixelFormat32bppBGRA);
     for (UINT y = 0; y < b->h; y++) {
-        GpStatus st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, pf, row.data(), (INT)row.size());
+        GpStatus st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, pf, row.p, (INT)row.n);
         if (st != Ok) return st;
         for (UINT x = 0; x < b->w; x++) {
-            const BYTE *p = &row[(size_t)x * 4];   /* B G R A */
+            const BYTE *p = &row.p[(size_t)x * 4];   /* B G R A */
             switch (format) {
             case HistogramFormatARGB: case HistogramFormatPARGB: c0[p[3]]++; c1[p[2]]++; c2[p[1]]++; c3[p[0]]++; break;
             case HistogramFormatRGB: c0[p[2]]++; c1[p[1]]++; c2[p[0]]++; break;
@@ -872,21 +876,22 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
         /* pixels whose alpha is below the threshold (a percentage) map to the first transparent entry */
         INT tidx = -1;
         for (UINT i = 0; i < cnt; i++) if (!(nb->pal[i] >> 24)) { tidx = (INT)i; break; }
-        std::vector<BYTE> row((size_t)b->w * 4);
+        wic_buf row, err;   /* malloc + INT stride cap: a wide 1 bpp bitmap's 32 bpp row is OutOfMemory, not a wrapped size */
+        size_t en = 0;
+        if (b->w > 0x1fffffff || !row.alloc((size_t)b->w * 4)) { delete nb; return OutOfMemory; }
         const wic_pf *bgra = wic_pf_find(GUID_WICPixelFormat32bppBGRA);
         UINT thr = (UINT)(alpha_threshold < 0 ? 0 : alpha_threshold > 100 ? 255 : alpha_threshold * 255 / 100);
-        std::vector<int> err;   /* error diffusion: the next row's error per channel */
-        bool diffuse = dither == DitherTypeErrorDiffusion;
-        if (diffuse) err.assign(((size_t)b->w + 2) * 6, 0);
+        bool diffuse = dither == DitherTypeErrorDiffusion;   /* err: the next row's error per channel */
+        if (diffuse && (!wic_alloc_size(b->w + 2ull, 6, sizeof(int), &en) || !err.alloc(en))) { delete nb; return OutOfMemory; }
         static const BYTE bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
         for (UINT y = 0; y < b->h; y++) {
-            st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, bgra, row.data(), (INT)row.size());
+            st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, bgra, row.p, (INT)row.n);
             if (st != Ok) { delete nb; return st; }
             BYTE *drow = nb->bits + (size_t)y * nb->stride;
-            int *cur = diffuse ? &err[(y & 1) * (b->w + 2) * 3] : nullptr, *nxt = diffuse ? &err[((y + 1) & 1) * (b->w + 2) * 3] : nullptr;
+            int *cur = diffuse ? (int *)err.p + (size_t)(y & 1) * (b->w + 2) * 3 : nullptr, *nxt = diffuse ? (int *)err.p + (size_t)((y + 1) & 1) * (b->w + 2) * 3 : nullptr;
             if (diffuse) memset(nxt, 0, ((size_t)b->w + 2) * 3 * sizeof(int));
             for (UINT x = 0; x < b->w; x++) {
-                const BYTE *p = &row[(size_t)x * 4];
+                const BYTE *p = &row.p[(size_t)x * 4];
                 UINT idx = 0;
                 if (tidx >= 0 && p[3] < thr) idx = (UINT)tidx;
                 else {
@@ -1191,14 +1196,16 @@ static WINAPI GpStatus tt_GdipGetEffectParameters(Effect *e, UINT *size, void *p
 static WINAPI GpStatus tt_GdipSetEffectParameters(Effect *e, const void *params, UINT size)
 {
     if (!e || !params) return InvalidParameter;
-    if (size != effect_size(e->type)) return InvalidParameter;
+    if (size != effect_size(e->type) || !tt_mem_readable(params, size)) return InvalidParameter;
     if (e->type == EfRedEye) {   /* RedEyeCorrectionParams: numberOfAreas, then the RECT pointer (aligned) */
         UINT n = *(const UINT *)params;
         const INT *a = *(const INT *const *)((const BYTE *)params + sizeof(void *));
         size_t bytes;
         INT *copy = nullptr;
         if (n && a) {
-            if (!wic_alloc_size(n, 16, 1, &bytes) || !(copy = (INT *)malloc(bytes))) return OutOfMemory;
+            if (!wic_alloc_size(n, 16, 1, &bytes)) return OutOfMemory;
+            if (!tt_mem_readable(a, bytes)) return InvalidParameter;
+            if (!(copy = (INT *)malloc(bytes))) return OutOfMemory;
             memcpy(copy, a, bytes);
         }
         free(e->areas);
@@ -1225,7 +1232,7 @@ static WINAPI GpStatus tt_GdipBitmapApplyEffect(GpBitmap *b, Effect *e, const IN
     }
     size_t n;
     wic_buf px;   /* malloc: a failure is OutOfMemory, not std::terminate (review 261 M3) */
-    if (!wic_alloc_size(b->w, b->h, 4, &n) || !px.alloc(n)) return OutOfMemory;
+    if (b->w > 0x1fffffff || !wic_alloc_size(b->w, b->h, 4, &n) || !px.alloc(n)) return OutOfMemory;   /* INT stride */
     const wic_pf *bgra = wic_pf_find(GUID_WICPixelFormat32bppBGRA);
     GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, bgra, px.p, (INT)b->w * 4);
     if (st == Ok) st = apply_effect(e, px.p, b->w, b->h, rc);

@@ -454,6 +454,8 @@ static WINAPI GpStatus tt_GdipSetStringFormatTabStops(GpStringFormat *f, REAL fi
     if (!f || !tabs) return InvalidParameter;
     if (n > 0) {
         if (first < 0) return NotImplemented;   /* Windows */
+        if (n > (1 << 20)) return OutOfMemory;
+        if (!tt_mem_readable(tabs, (size_t)n * sizeof(*tabs))) return InvalidParameter;
         f->tab_first = first;
         f->tabs.assign(tabs, tabs + n);
     }
@@ -621,8 +623,16 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
     if (!g || !text || !font || !pos || !box) return InvalidParameter;
     GP_LOCK(g);
     if (!gp_obj_valid(font, GP_KIND_FONT)) return InvalidParameter;
-    if (n == -1) { n = 0; while (text[n]) n++; }
-    if (n < 0) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
+    if (n == -1) {
+        size_t slen = 0;
+        if (!tt_safe_wcsnlen((const WCHAR *)text, 65536, &slen)) return InvalidParameter;
+        n = (INT)slen;
+    }
+    if (n < 0 || n > 65536) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
+    if (!n) { *box = GpRectF{ 0, 0, 0, 0 }; return Ok; }
+    /* RealizedAdvance: only the first position is read */
+    if (!tt_mem_readable(text, (size_t)n * sizeof(WORD)) ||
+        !tt_mem_readable(pos, (flags & DriverStringOptionsRealizedAdvance) ? sizeof(GpPointF) : (size_t)n * sizeof(GpPointF))) return InvalidParameter;
     bool vert = (flags & DriverStringOptionsVertical) != 0;
     REAL sx, sy, em = em_px(g, font, &sx, &sy);
     FontDC fd(font->family.name, em, font->style);
@@ -655,7 +665,6 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
             x += sz.cx;
         }
     }
-    if (!n) { *box = GpRectF{ 0, 0, 0, 0 }; return Ok; }
     GpRectF r{ minx / sx, miny / sy, (maxx - minx) / sx, (maxy - miny) / sy };
     if (m && !is_identity(*m)) {
         GpPointF c[4] = { xf(*m, r.X, r.Y), xf(*m, r.X + r.Width, r.Y), xf(*m, r.X, r.Y + r.Height), xf(*m, r.X + r.Width, r.Y + r.Height) };

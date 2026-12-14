@@ -2037,7 +2037,7 @@ static void run_in_other_runtime(char **argv, const char *exe)
     close(fd);
     if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return;
     uint32_t pe = *(uint32_t *)(h + 0x3C);
-    if (pe + 24 + 0xE0 > (uint32_t)n || memcmp(h + pe, "PE\0\0", 4)) return;
+    if (pe > (uint32_t)n || (uint32_t)n - pe < 24 + 0xE0 || memcmp(h + pe, "PE\0\0", 4)) return;   /* no uint32 wrap */
     uint16_t machine = *(uint16_t *)(h + pe + 4);
     const uint8_t *oh = h + pe + 24;
     /* an IL-only PE32 image (AnyCPU) runs as 64-bit; one that requires 32 bits (COMIMAGE_FLAGS_32BITREQUIRED,

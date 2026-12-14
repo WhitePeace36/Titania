@@ -897,12 +897,12 @@ src/ws2_32_ws1.cpp        ^(sockmsg|wine_impl_storage_icu_wsock_475|wave_859)\b
 src/shlwapi_misc.cpp      ^(shlwapi|wave_859)\b
 src/shlwapi.cpp           ^(shlwapi|wave_859)\b
 src/threadpool.cpp        ^(threads|wave_859)\b
-src/gdiplus.cpp           ^(gdiplus|gdiplusext|wave_859)\b
-src/gdiplus_brush.cpp     ^(gdiplus|gdiplusext|wave_859)\b
-src/gdiplus_draw.cpp      ^(gdiplus|gdiplusext|wave_859)\b
-src/gdiplus_image.cpp     ^(gdiplus|gdiplusext|wave_859)\b
-src/gdiplus_path.cpp      ^(gdiplus|gdiplusext|wave_859)\b
-src/gdiplus_text.cpp      ^(gdiplus|gdiplusext|wave_859)\b
+src/gdiplus.cpp           ^(gdiplus|gdiplusext|wave_859|wave_973)\b
+src/gdiplus_brush.cpp     ^(gdiplus|gdiplusext|wave_859|wave_973)\b
+src/gdiplus_draw.cpp      ^(gdiplus|gdiplusext|wave_859|wave_973)\b
+src/gdiplus_image.cpp     ^(gdiplus|gdiplusext|wave_859|wave_973)\b
+src/gdiplus_path.cpp      ^(gdiplus|gdiplusext|wave_859|wave_973)\b
+src/gdiplus_text.cpp      ^(gdiplus|gdiplusext|wave_859|wave_973)\b
 src/usp10.cpp             ^(usp10|wave_859)\b
 src/winsqlite3.cpp        ^(p4_db_459|wave_859)\b
 src/dnsapi.cpp            ^(nsi_dns|wave_859)\b
@@ -2042,3 +2042,7 @@ tests/wave_974.c          ^wave_974\b
 src/richedit.cpp          ^(richedit|wave_918|wave_929|wave_974)\b
 src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_974)\b
 src/controls.cpp          ^(user32ext|dialog|combobox|xwindow|wave_896|wave_974)\b
+# Wave 973: Deep Audit #8 A (GDI+ stride/UAF/string formats/probes, process PE wrap)
+tests/wave_973.c          ^wave_973\b
+src/gdiplus_metafile.cpp  ^(gdiplus|gdiplusext|wave_973)\b
+src/process.cpp           ^(process|wave_973)\b

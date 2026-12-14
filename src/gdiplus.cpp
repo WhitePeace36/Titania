@@ -268,6 +268,7 @@ GpStatus gp_bitmap_write(GpBitmap *b, const GpRect &rc, const wic_pf *src, const
 const BYTE *GpBitmap::source_pbgra(INT *out_stride)
 {
     if (fmt == PF_32bppPARGB) { *out_stride = stride; return bits; }
+    if (w > 0x1fffffff) return nullptr;   /* a 32bpp row that does not fit an INT stride */
     *out_stride = (INT)w * 4;
     tt::ScopedLock lk(pbgra_mu);
     if (__atomic_load_n(&pbgra_valid, __ATOMIC_ACQUIRE)) return pbgra;
@@ -311,7 +312,7 @@ GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out)
 {
     const wic_pf *pf = gp_wic_format(fmt);
     if (!pf) return NotImplemented;
-    uint64_t stride = wic_default_stride(pf->bpp, w);
+    uint64_t stride = (((uint64_t)pf->bpp * w + 31) / 32) * 4;   /* not wic_default_stride: its UINT wraps once a row reaches 4 GiB */
     size_t n;
     /* Windows: a bitmap whose stride or size does not fit an INT is InvalidParameter (.NET's "Parameter is not valid") */
     if (stride > 0x7fffffff || !wic_alloc_size(stride, h, 1, &n) || n > 0x7fffffff) return InvalidParameter;
@@ -634,7 +635,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
     if (!gp_wic_format(fmt)) return NotImplemented;
     if (!scan0) return gp_bitmap_new((UINT)w, (UINT)h, fmt, out);
     /* a row that does not fit an INT (gp_bitmap_new's limit, the stride type of LockBits) */
-    if (wic_default_stride(gp_wic_format(fmt)->bpp, (UINT)w) > 0x7fffffff) return InvalidParameter;
+    if ((((uint64_t)gp_wic_format(fmt)->bpp * (UINT)w + 31) / 32) * 4 > 0x7fffffff) return InvalidParameter;
     GpBitmap *b = new (std::nothrow) GpBitmap();
     if (!b) return OutOfMemory;
     b->raw = ImageFormatMemoryBMP;
@@ -937,8 +938,9 @@ static GpStatus lock_bits(GpBitmap *b, const GpRect &r, UINT mode, PixelFormat f
         b->lock_tmp = nullptr;
     } else {
         size_t n;
-        stride = (INT)wic_default_stride(pf->bpp, (UINT)r.Width);
-        if (!wic_alloc_size((UINT)stride, (UINT)r.Height, 1, &n) || !(buf = (BYTE *)calloc(1, n ? n : 1))) return OutOfMemory;
+        uint64_t s64 = (((uint64_t)pf->bpp * (UINT)r.Width + 31) / 32) * 4;   /* a 1 bpp bitmap's 32 bpp lock can outgrow an INT */
+        if (s64 > 0x7fffffff || !wic_alloc_size(s64, (UINT)r.Height, 1, &n) || !(buf = (BYTE *)calloc(1, n ? n : 1))) return OutOfMemory;
+        stride = (INT)s64;
         b->lock_tmp = buf;
     }
     bool need_read = (mode & ImageLockModeRead) &&
@@ -1278,7 +1280,7 @@ HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &contain
         wic_create_palette(&p);
         if (p) { wic_palette_set(p, epal, nepal, WICBitmapPaletteTypeCustom); hr = fr->SetPalette(p); p->Release(); }
     }
-    uint64_t stride = wic_default_stride(want->bpp, b->w);
+    uint64_t stride = (((uint64_t)want->bpp * b->w + 31) / 32) * 4;
     size_t n = 0;
     wic_buf px;
     if (SUCCEEDED(hr) && stride > 0x7fffffff) hr = E_INVALIDARG;

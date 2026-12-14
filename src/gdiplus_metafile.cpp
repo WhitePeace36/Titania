@@ -722,6 +722,7 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     if (hsize < 88 || hsize > n) { free(bits); return GenericError; }   /* the copied header holds nBytes/nRecords (offsets 48, 52) */
     m->enumerating = true;
     m->played_size = 0; m->played_n = 0;
+    __atomic_add_fetch(&((GpBitmap *)img)->busy, 1, __ATOMIC_ACQ_REL);   /* GdipDisposeImage from cb: ObjectBusy, not a UAF */
     for (size_t o = 0; o + 8 <= n;) {
         DWORD rt, rs;
         memcpy(&rt, &bits[o], 4); memcpy(&rs, &bits[o + 4], 4);
@@ -731,6 +732,7 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
         if (rt == 14) break;
     }
     m->enumerating = false;
+    __atomic_sub_fetch(&((GpBitmap *)img)->busy, 1, __ATOMIC_ACQ_REL);
     if (!m->played_size) { free(bits); return Ok; }
     /* the played records as an EMF: the original header, the records, EOF (header + 1 GiB + 20: no overflow) */
     DWORD eof[5] = { 14, 20, 0, 16, 20 };

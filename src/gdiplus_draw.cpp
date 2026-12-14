@@ -116,7 +116,7 @@ bool antialias(const GpGraphics *g) { INT s = g->st.smoothing; return s == 2 || 
 REAL centre_shift(const GpGraphics *g) { INT p = g->st.pixel_offset; return p == 2 || p == 4 ? 0 : 0.5f; }
 
 /* ---------------------------------------------------------------- surfaces */
-struct Surf { BYTE *p = nullptr; INT stride = 0, x0 = 0, y0 = 0, w = 0, h = 0; std::vector<BYTE> tmp; };
+struct Surf { BYTE *p = nullptr; INT stride = 0, x0 = 0, y0 = 0, w = 0, h = 0; wic_buf tmp; };
 
 bool target_rect(GpGraphics *g, INT r[4])
 {
@@ -166,9 +166,10 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
         GpBitmap *b = g->bmp;
         if (b->locked) return WrongState;
         if (b->fmt == PF_32bppPARGB) { s.p = b->bits + (intptr_t)y0 * b->stride + (size_t)x0 * 4; s.stride = b->stride; return Ok; }
+        size_t n;   /* a wide 1 bpp bitmap's 32 bpp band: an INT stride, and malloc (no std::terminate) */
+        if (s.w > 0x1fffffff || !wic_alloc_size((UINT)s.w, (UINT)s.h, 4, &n) || !s.tmp.alloc(n)) return OutOfMemory;
         s.stride = s.w * 4;
-        s.tmp.resize((size_t)s.stride * s.h);
-        s.p = s.tmp.data();
+        s.p = s.tmp.p;
         return gp_bitmap_read(b, GpRect{ x0, y0, s.w, s.h }, pf_pbgra(), s.p, s.stride);
     }
     const Gdi &f = gdi();
@@ -1437,7 +1438,7 @@ static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
     size_t npix = (size_t)b->w * b->h;
     uint32_t *px = (uint32_t *)g->outbits;
     for (size_t i = 0; i < npix; i++) px[i] = 0x000d0b0cu;
-    gp_lock_.hold_dc(); __atomic_store_n(&b->busy, 1, __ATOMIC_RELEASE);
+    gp_lock_.hold_dc(); __atomic_add_fetch(&b->busy, 1, __ATOMIC_ACQ_REL);
     *out = g->outdc;
     return Ok;
 }
@@ -1464,7 +1465,7 @@ static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
         if (drawn) {
             size_t bytes = 0;
             wic_buf merged;
-            if (!wic_alloc_size(b->w, b->h, 4, &bytes) || !merged.alloc(bytes)) {
+            if (b->w > 0x1fffffff || !wic_alloc_size(b->w, b->h, 4, &bytes) || !merged.alloc(bytes)) {   /* INT stride */
                 st = OutOfMemory;
             } else {
                 st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, pf_pbgra(), merged.p, (INT)b->w * 4);
@@ -1484,7 +1485,7 @@ static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
         }
     }
     /* Keep g->outdc alive across GdipReleaseDC so GDI state (e.g. ViewportOrg) persists across GdipGetDC calls */
-    __atomic_store_n(&b->busy, 0, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&b->busy, 1, __ATOMIC_ACQ_REL);
     return st;
 }
 static WINAPI GpStatus tt_GdipFlush(GpGraphics *g, INT) { if (!g) return InvalidParameter; GP_LOCK(g); gdi().GdiFlush(); return Ok; }
@@ -1850,6 +1851,8 @@ static size_t pen_dashes(const GpPen *p, const REAL **out)
 static WINAPI GpStatus tt_GdipSetPenDashArray(GpPen *p, const REAL *d, INT n)
 {
     if (!gp_obj_valid(p, GP_KIND_PEN) || !d || n <= 0) return InvalidParameter;
+    if (n > (1 << 20)) return OutOfMemory;
+    if (!tt_mem_readable(d, (size_t)n * sizeof(*d))) return InvalidParameter;
     for (INT i = 0; i < n; i++) if (!(d[i] > 0) || !isfinite(d[i])) return InvalidParameter;   /* Windows: 0 and negative entries */
     p->custom_dash.assign(d, d + n);
     p->dash_style = DashStyleCustom;
@@ -2503,7 +2506,7 @@ static WINAPI GpStatus tt_GdipDrawImagePointsRect(GpGraphics *g, GpImage *img, c
     GpStatus st = check(g, img);
     if (st != Ok) return st;
     GP_LOCK(g);
-    if (!p) return InvalidParameter;
+    if (!p || (a && !gp_obj_valid(a, GP_KIND_IMGATTR))) return InvalidParameter;   /* e.g. disposed by an enumeration callback */
     if (n == 4) return NotImplemented;   /* Windows: perspective is not implemented either */
     if (n != 3) return InvalidParameter;
     if (unit != UnitPixel) return NotImplemented;
@@ -2922,7 +2925,7 @@ static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, 
         n = (INT)slen;
     }
     if (n < 0 || n > 65536) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
-    if (n && (!tt_mem_readable(text, (size_t)n * sizeof(WORD)) || !tt_mem_readable(pos, sizeof(GpPointF)))) return InvalidParameter;
+    if (n && (!tt_mem_readable(text, (size_t)n * sizeof(WORD)) || !tt_mem_readable(pos, (flags & 4) ? sizeof(GpPointF) : (size_t)n * sizeof(GpPointF)))) return InvalidParameter;
     if (flags & 2 /* Vertical */) return NotImplemented;   /* Windows: unsupported too */
     GP_LOCK(g);
     if (!n) return Ok;
@@ -3146,9 +3149,12 @@ static WINAPI GpStatus tt_GdipCreateStringFormat(INT flags, WORD lang, GpStringF
     *out = f;
     return Ok;
 }
+/* registered once so the drawing and measuring calls that validate a format accept them (Delete skips them) */
 static GpStringFormat *generic_default_fmt()
 {
     static GpStringFormat f;
+    static bool reg = (gp_obj_reg(&f, GP_KIND_STRFMT), true);
+    (void)reg;
     return &f;
 }
 static GpStringFormat *generic_typographic_fmt()
@@ -3160,6 +3166,8 @@ static GpStringFormat *generic_typographic_fmt()
         s.typographic = true;
         return s;
     }();
+    static bool reg = (gp_obj_reg(&f, GP_KIND_STRFMT), true);
+    (void)reg;
     return &f;
 }
 static WINAPI GpStatus tt_GdipStringFormatGetGenericDefault(GpStringFormat **out)
