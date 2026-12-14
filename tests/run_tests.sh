@@ -2245,6 +2245,7 @@ run "wave_994 (Wave 994: Deep Audit #14 Part 2 DirectSound FX DMO & Capture P0/P
 run "wave_995 (Wave 995: Deep Audit #15 Part 1 MediaFoundation Pipeline P0/P1 Hardening)" "WAVE_995 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_995.exe
 run "wave_995 wav (Wave 995: WavSourceReader lying got > 8192 with TITANIA_FFMPEG=0)" "WAVE_995_WAV OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_FFMPEG=0 TITANIA_STRICT=1 ../titania wave_995.exe --wav-lying
 run "wave_996 (Wave 996: Deep Audit #15 Part 2 DirectDraw/Direct2D/OLE32 Storage/TypeLib P0/P1 Hardening)" "WAVE_996 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_996.exe
+run "wave_998 (Wave 998: Deep Audit #16 Part 2 WinHTTP WebSocket/WinINet Cache/WinTrust Catalog P0 Hardening)" "WAVE_998 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_998.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

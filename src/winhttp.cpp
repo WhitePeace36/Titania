@@ -15,6 +15,7 @@
  */
 #include "http.h"
 #include "crypt_int.h"
+#include "nt_io.h"
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <atomic>
@@ -2008,9 +2009,11 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
 
 /* ---- WebSockets ---- */
 #define ERROR_INVALID_OPERATION 4317
+#define ERROR_INVALID_USER_BUFFER 1784
 #define ERROR_WINHTTP_CONNECTION_ERROR ERROR_WINHTTP(30)
 #define ERROR_WINHTTP_INVALID_SERVER_RESPONSE ERROR_WINHTTP(152)
 #define ERROR_WINHTTP_OPERATION_CANCELLED ERROR_WINHTTP(17)
+static constexpr DWORD MAX_WS_FRAME_LEN = 64u << 20;
 enum ws_type { WS_BINARY_MESSAGE = 0, WS_BINARY_FRAGMENT = 1, WS_UTF8_MESSAGE = 2, WS_UTF8_FRAGMENT = 3, WS_CLOSE = 4 };
 enum { WS_OP_CONT = 0, WS_OP_TEXT = 1, WS_OP_BINARY = 2, WS_OP_CLOSE = 8, WS_OP_PING = 9, WS_OP_PONG = 10 };
 enum { WS_OPEN, WS_SHUTDOWN, WS_CLOSED };   /* WinHttpWebSocketShutdown sent our close; WinHttpWebSocketClose called */
@@ -2069,7 +2072,7 @@ static bool ws_read(wsock *w, void *p, size_t n)   /* exactly n bytes of the str
  * words; FIN as given */
 static char *ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *flen)
 {
-    char *f = n <= SIZE_MAX - 14 ? (char *)malloc(n + 14) : nullptr;   /* (i386: a 4 GB length wrapped) */
+    char *f = (n <= MAX_WS_FRAME_LEN && n <= SIZE_MAX - 14) ? (char *)malloc(n + 14) : nullptr;   /* (i386: a 4 GB length wrapped) */
     if (!f) return nullptr;
     size_t at = 0;
     f[at++] = (char)((fin ? 0x80 : 0) | op);
@@ -2110,7 +2113,7 @@ static DWORD ws_send_close(wsock *w, USHORT status, const void *reason, DWORD le
     return ws_send_frame(w, WS_OP_CLOSE, true, b, n);
 }
 /* the next data of the current or a new data frame; control frames are answered (ping) or recorded (close) */
-static DWORD ws_receive(wsock *w, void *buf, DWORD len, DWORD *got, DWORD *type)
+static DWORD ws_receive(wsock *w, void *buf, DWORD len, DWORD *got, DWORD *type, bool guest = false)
 {
     *got = 0;
     if (w->proto_err) return w->proto_err;
@@ -2146,8 +2149,25 @@ static DWORD ws_receive(wsock *w, void *buf, DWORD len, DWORD *got, DWORD *type)
         if (!n) break;   /* an empty frame is a (possibly final) piece of its message */
     }
     DWORD k = (DWORD)std::min<uint64_t>(len, w->frame_left);
-    if (k && !ws_read(w, buf, k)) return ERROR_WINHTTP_CONNECTION_ERROR;
-    w->frame_left -= k;
+    if (k) {
+        if (guest) {
+            BYTE chunk[16384];
+            DWORD off = 0;
+            while (off < k) {
+                DWORD n = std::min<DWORD>(k - off, (DWORD)sizeof chunk);
+                if (!ws_read(w, chunk, n)) return ERROR_WINHTTP_CONNECTION_ERROR;
+                w->frame_left -= n;
+                if (!tt_poke_copy((BYTE *)buf + off, chunk, n)) {
+                    if (w->frame_fin && !w->frame_left) w->msg_op = 0;
+                    return ERROR_INVALID_USER_BUFFER;
+                }
+                off += n;
+            }
+        } else {
+            if (!ws_read(w, buf, k)) return ERROR_WINHTTP_CONNECTION_ERROR;
+            w->frame_left -= k;
+        }
+    }
     bool last = w->frame_fin && !w->frame_left;
     bool text = w->msg_op == WS_OP_TEXT;
     *got = k;
@@ -2229,6 +2249,15 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
     if (len && !buf) return ERROR_INVALID_PARAMETER;
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
+    if (len > MAX_WS_FRAME_LEN) return ERROR_NOT_ENOUGH_MEMORY;
+    std::unique_ptr<BYTE, decltype(&free)> snap(nullptr, &free);
+    if (len) {
+        if (!tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
+        BYTE *p = (BYTE *)malloc(len);
+        if (!p) return ERROR_NOT_ENOUGH_MEMORY;
+        memcpy(p, buf, len);
+        snap.reset(p);
+    }
     ws_use use(h.get());
     if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
@@ -2239,7 +2268,7 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
        frame went out with the wrong opcode) */
     if (h->async && w->send_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* one send at a time */
     int op = w->send_frag ? WS_OP_CONT : text ? WS_OP_TEXT : WS_OP_BINARY;
-    size_t flen; char *f = ws_build_frame(op, fin, buf, len, &flen);   /* the one copy: the caller may reuse its buffer at once */
+    size_t flen; char *f = ws_build_frame(op, fin, snap.get(), len, &flen);   /* snapshot already taken before ws_use */
     if (!f) { w->send_pending = false; return ERROR_NOT_ENOUGH_MEMORY; }
     int prev_frag = w->send_frag;
     w->send_frag = fin ? 0 : (text ? WS_OP_TEXT : WS_OP_BINARY);
@@ -2264,23 +2293,33 @@ static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DW
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
     if (!buf || !len) return ERROR_INVALID_PARAMETER;
+    if (!h->async) {
+        if (!got || !type || !tt_mem_writable(got, sizeof *got) || !tt_mem_writable(type, sizeof *type))
+            return ERROR_INVALID_PARAMETER;
+        if (!tt_mem_writable(buf, len)) return ERROR_INVALID_PARAMETER;
+        DWORD g = 0, t = 0, e = 0;
+        {
+            ws_use use(h.get());
+            if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
+            wsock *w = use.w;
+            if (w->state.load() == WS_CLOSED || w->close_received) return ERROR_INVALID_OPERATION;
+            if (w->recv_pending.exchange(true)) return ERROR_INVALID_OPERATION;
+            e = ws_receive(w, buf, len, &g, &t, true);
+            w->recv_pending = false;
+            if (e == ERROR_WINHTTP_CONNECTION_ERROR && __atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) e = ERROR_WINHTTP_OPERATION_CANCELLED;
+        }
+        if (!e) { *got = g; *type = t; }
+        return e;
+    }
+    if (!tt_mem_writable(buf, len)) return ERROR_INVALID_PARAMETER;
     ws_use use(h.get());
     if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
     if (w->state.load() == WS_CLOSED || w->close_received) return ERROR_INVALID_OPERATION;
-    if (!h->async) {
-        if (!got || !type) return ERROR_INVALID_PARAMETER;
-        if (w->recv_pending.exchange(true)) return ERROR_INVALID_OPERATION;
-        DWORD g = 0, t = 0, e = ws_receive(w, buf, len, &g, &t);
-        w->recv_pending = false;
-        if (e == ERROR_WINHTTP_CONNECTION_ERROR && __atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) e = ERROR_WINHTTP_OPERATION_CANCELLED;
-        if (!e) { *got = g; *type = t; }
-        return e;
-    }
     if (w->recv_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* one receive at a time */
     whandle *hp = ref(h.get());
     if (!ws_rworker(w)->post([hp, w, buf, len] {
-        DWORD g = 0, t = 0, e = ws_receive(w, buf, len, &g, &t);
+        DWORD g = 0, t = 0, e = ws_receive(w, buf, len, &g, &t, true);
         w->recv_pending = false;
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
             if (e) ws_error(hp, 1 /* RECEIVE */, e);
@@ -2298,13 +2337,17 @@ static WINAPI DWORD tt_WinHttpWebSocketShutdown(void *s, USHORT status, void *re
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
     if ((len && !reason) || len > 123) return ERROR_INVALID_PARAMETER;
+    std::string r;
+    if (len) {
+        if (!tt_mem_readable(reason, len)) return ERROR_INVALID_PARAMETER;
+        r.assign((const char *)reason, len);
+    }
     ws_use use(h.get());
     if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
     int open = WS_OPEN;
     if (!w->state.compare_exchange_strong(open, WS_SHUTDOWN)) return ERROR_INVALID_OPERATION;
-    if (!h->async) return ws_send_close(w, status, reason, len);
-    std::string r = (reason && len) ? std::string((const char *)reason, len) : std::string();
+    if (!h->async) return ws_send_close(w, status, r.data(), (DWORD)r.size());
     whandle *hp = ref(h.get());
     if (!ws_sworker(w)->post([hp, w, status, r] {
         DWORD e = ws_send_close(w, status, r.data(), (DWORD)r.size());
@@ -2326,6 +2369,11 @@ static WINAPI DWORD tt_WinHttpWebSocketClose(void *s, USHORT status, void *reaso
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
     if ((len && !reason) || len > 123) return ERROR_INVALID_PARAMETER;
+    std::string r;
+    if (len) {
+        if (!tt_mem_readable(reason, len)) return ERROR_INVALID_PARAMETER;
+        r.assign((const char *)reason, len);
+    }
     ws_use use(h.get());
     if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
@@ -2335,7 +2383,7 @@ static WINAPI DWORD tt_WinHttpWebSocketClose(void *s, USHORT status, void *reaso
         if (w->recv_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* a receive runs on another thread */
         int prev = w->state.exchange(WS_CLOSED);
         DWORD e = ERROR_INVALID_OPERATION;
-        if (prev != WS_CLOSED) { e = prev == WS_OPEN ? ws_send_close(w, status, reason, len) : 0; if (!e) e = ws_close_wait(w); }
+        if (prev != WS_CLOSED) { e = prev == WS_OPEN ? ws_send_close(w, status, r.data(), (DWORD)r.size()) : 0; if (!e) e = ws_close_wait(w); }
         w->recv_pending = false;
         return e;
     }
@@ -2343,7 +2391,7 @@ static WINAPI DWORD tt_WinHttpWebSocketClose(void *s, USHORT status, void *reaso
     if (prev == WS_CLOSED) return ERROR_INVALID_OPERATION;
     /* our close goes out now (a pending receive must not hold it back: the peer answers it, which
        ends that receive); the wait for the peer's close queues behind the receive */
-    DWORD sent = prev == WS_OPEN ? ws_send_close(w, status, reason, len) : 0;
+    DWORD sent = prev == WS_OPEN ? ws_send_close(w, status, r.data(), (DWORD)r.size()) : 0;
     whandle *hp = ref(h.get());
     if (!ws_rworker(w)->post([hp, w, sent] {
         DWORD e = sent ? sent : ws_close_wait(w);
@@ -2363,15 +2411,26 @@ static WINAPI DWORD tt_WinHttpWebSocketQueryCloseStatus(void *s, USHORT *status,
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
     if (!status || (len && !reason) || !got) return ERROR_INVALID_PARAMETER;
-    ws_use use(h.get());
-    if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
-    wsock *w = use.w;
-    if (!w->close_received) return ERROR_INVALID_OPERATION;
-    if (w->close_err) return w->close_err;
-    *status = w->close_status;
-    *got = (DWORD)w->close_reason.size();
-    if (w->close_reason.size() > len) return ERROR_INSUFFICIENT_BUFFER;
-    if (!w->close_reason.empty()) memcpy(reason, w->close_reason.data(), w->close_reason.size());
+    if (!tt_mem_writable(status, sizeof *status) || !tt_mem_writable(got, sizeof *got) ||
+        (len && !tt_mem_writable(reason, 1)))
+        return ERROR_INVALID_PARAMETER;
+    USHORT st = 0;
+    std::string r;
+    {
+        ws_use use(h.get());
+        if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
+        wsock *w = use.w;
+        if (!w->close_received) return ERROR_INVALID_OPERATION;
+        if (w->close_err) return w->close_err;
+        st = w->close_status;
+        r = w->close_reason;
+    }
+    if (r.size() <= len && !r.empty() && !tt_mem_writable(reason, r.size()))
+        return ERROR_INVALID_PARAMETER;
+    *status = st;
+    *got = (DWORD)r.size();
+    if (r.size() > len) return ERROR_INSUFFICIENT_BUFFER;
+    if (!r.empty()) memcpy(reason, r.data(), r.size());
     return 0;
 }
 
@@ -3153,13 +3212,22 @@ static WINAPI void *tt_WinHttpProtocolCompleteUpgrade(void *req, DWORD_PTR ctx)
 static WINAPI DWORD tt_WinHttpProtocolSend(void *s, uint64_t flags, void *buf, DWORD len)
 {
     (void)flags;
-    if (len && (!buf || !tt_mem_readable(buf, len))) return ERROR_INVALID_PARAMETER;
+    if (len && !buf) return ERROR_INVALID_PARAMETER;
+    if (len > MAX_WS_FRAME_LEN) return ERROR_NOT_ENOUGH_MEMORY;
+    if (len && !tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
+    std::unique_ptr<BYTE, decltype(&free)> snap(nullptr, &free);
+    if (len) {
+        BYTE *p = (BYTE *)malloc(len);
+        if (!p) return ERROR_NOT_ENOUGH_MEMORY;
+        memcpy(p, buf, len);
+        snap.reset(p);
+    }
     ws_use use(h.get());
     if (!use.ok || !use.w || !use.w->conn) return 6 /* ERROR_INVALID_HANDLE */;
     pthread_mutex_lock(&use.w->send_mu);
-    bool ok = tt_ws_send_all(use.w->conn, buf, len);
+    bool ok = tt_ws_send_all(use.w->conn, snap.get(), len);
     pthread_mutex_unlock(&use.w->send_mu);
     return ok ? 0 : ERROR_WINHTTP(30);
 }
@@ -3170,10 +3238,17 @@ static WINAPI DWORD tt_WinHttpProtocolReceive(void *s, uint64_t flags, void *buf
     *got = 0;
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
-    ws_use use(h.get());
-    if (!use.ok || !use.w || !use.w->conn) return 6 /* ERROR_INVALID_HANDLE */;
-    long r = tt_ws_recv_some(use.w->conn, buf, len);
+    size_t want = std::min<size_t>(len, 65536);
+    std::unique_ptr<BYTE, decltype(&free)> tmp((BYTE *)malloc(want), &free);
+    if (!tmp) return ERROR_NOT_ENOUGH_MEMORY;
+    long r = 0;
+    {
+        ws_use use(h.get());
+        if (!use.ok || !use.w || !use.w->conn) return 6 /* ERROR_INVALID_HANDLE */;
+        r = tt_ws_recv_some(use.w->conn, tmp.get(), want);
+    }
     if (r < 0) return ERROR_WINHTTP(30);
+    if (r > 0 && !tt_poke_copy(buf, tmp.get(), (size_t)r)) return ERROR_INVALID_USER_BUFFER;
     *got = (DWORD)r;
     return 0;
 }

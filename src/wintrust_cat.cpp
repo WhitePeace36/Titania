@@ -2977,12 +2977,17 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATEnumerateMember(HANDLE hCatalog, CRYPT
 
 static WINAPI CRYPTCATMEMBER_ *tt_CryptCATGetMemberInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag)
 {
-    if (!pwszReferenceTag) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t tl = 0;
+    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl >= 4096) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
+    tag_copy.push_back(0);
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     for (auto &m : s->members) {
-        if (m->pub.pwszReferenceTag && wicmp(m->pub.pwszReferenceTag, pwszReferenceTag) == 0)
+        if (m->pub.pwszReferenceTag && wicmp(m->pub.pwszReferenceTag, tag_copy.data()) == 0)
             return &m->pub;
     }
     tt_set_last_error(ERROR_NOT_FOUND_);
@@ -3007,14 +3012,19 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATEnumerateAttr(HANDLE hCatalog, CRYP
 
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER_ *pCatMember, WCHAR *pwszReferenceTag)
 {
-    if (!pCatMember || !pwszReferenceTag) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t tl = 0;
+    if (!pCatMember || !pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl >= 4096) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
+    tag_copy.push_back(0);
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     CatMemberEntry *m = find_member_in_store(s, pCatMember);
     if (!m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     for (auto &a : m->attrs) {
-        if (a->pub.pwszReferenceTag && wicmp(a->pub.pwszReferenceTag, pwszReferenceTag) == 0)
+        if (a->pub.pwszReferenceTag && wicmp(a->pub.pwszReferenceTag, tag_copy.data()) == 0)
             return &a->pub;
     }
     tt_set_last_error(ERROR_NOT_FOUND_);
@@ -3037,12 +3047,17 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATEnumerateCatAttr(HANDLE hCatalog, C
 
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetCatAttrInfo(HANDLE hCatalog, WCHAR *pwszReferenceTag)
 {
-    if (!pwszReferenceTag) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t tl = 0;
+    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl >= 4096) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
+    tag_copy.push_back(0);
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     for (auto &a : s->cat_attrs) {
-        if (a->pub.pwszReferenceTag && wicmp(a->pub.pwszReferenceTag, pwszReferenceTag) == 0)
+        if (a->pub.pwszReferenceTag && wicmp(a->pub.pwszReferenceTag, tag_copy.data()) == 0)
             return &a->pub;
     }
     tt_set_last_error(ERROR_NOT_FOUND_);
@@ -3053,18 +3068,21 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
                                                         GUID_ *pgSubjectType, DWORD dwCertVersion, DWORD cbSIPIndirectData, BYTE *pbSIPIndirectData)
 {
     size_t tl = 0;
-    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl == 0) {
+    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || tl == 0 || tl >= 4096) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
     if (cbSIPIndirectData > 0 && (!pbSIPIndirectData || !tt_mem_readable(pbSIPIndirectData, 1))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
 
-    auto m = std::make_unique<CatMemberEntry>();
-    m->tag.assign(pwszReferenceTag, pwszReferenceTag + tl + 1);
+    auto m = std::unique_ptr<CatMemberEntry>(new (std::nothrow) CatMemberEntry());
+    if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    m->tag.assign(pwszReferenceTag, pwszReferenceTag + tl);
+    m->tag.push_back(0);
     size_t fl = 0;
-    if (pwszFileName && tt_safe_cwcsnlen(pwszFileName, 4096, &fl) && fl > 0) {
-        m->filename.assign(pwszFileName, pwszFileName + fl + 1);
+    if (pwszFileName && tt_safe_cwcsnlen(pwszFileName, 4096, &fl) && fl > 0 && fl < 4096) {
+        m->filename.assign(pwszFileName, pwszFileName + fl);
+        m->filename.push_back(0);
     }
     if (pgSubjectType && tt_mem_readable(pgSubjectType, sizeof *pgSubjectType)) m->pub.gSubjectType = *pgSubjectType;
     m->pub.dwCertVersion = dwCertVersion ? dwCertVersion : 0x200;
@@ -3074,8 +3092,10 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
         /* Accept either DER-encoded SpcIndirectDataContent or a SIP_INDIRECT_DATA struct;
          * only probe the bytes actually read (Win11 allows oversized cbSIPIndirectData when
          * pbSIPIndirectData points to a SIP_INDIRECT_DATA struct). */
-        auto oid_data = std::make_unique<OwnedIndirectData>();
-        if (pbSIPIndirectData[0] == 0x30 && tt_mem_readable(pbSIPIndirectData, cbSIPIndirectData) &&
+        auto oid_data = std::unique_ptr<OwnedIndirectData>(new (std::nothrow) OwnedIndirectData());
+        if (!oid_data) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        if (pbSIPIndirectData[0] == 0x30 && cbSIPIndirectData <= MAX_CAT_FILE_BYTES &&
+            tt_mem_readable(pbSIPIndirectData, cbSIPIndirectData) &&
             decode_spc_indirect(pbSIPIndirectData, cbSIPIndirectData, *oid_data)) {
             m->enc_indirect.assign(pbSIPIndirectData, pbSIPIndirectData + cbSIPIndirectData);
             m->indirect = std::move(oid_data);
@@ -3086,14 +3106,19 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
             SIP_INDIRECT_DATA_ tmp{};
             memcpy(&tmp, pbSIPIndirectData, sizeof tmp);
             size_t olen = 0;
-            if (tmp.Data.pszObjId && tt_safe_cstrnlen(tmp.Data.pszObjId, 256, &olen)) oid_data->data_oid.assign(tmp.Data.pszObjId, olen);
-            if (tmp.Data.Value.cbData && tmp.Data.Value.pbData && tt_mem_readable(tmp.Data.Value.pbData, tmp.Data.Value.cbData))
+            if (tmp.Data.pszObjId && tt_safe_cstrnlen(tmp.Data.pszObjId, 256, &olen) && olen < 256)
+                oid_data->data_oid.assign(tmp.Data.pszObjId, olen);
+            if (tmp.Data.Value.cbData && tmp.Data.Value.cbData <= MAX_CAT_FILE_BYTES &&
+                tmp.Data.Value.pbData && tt_mem_readable(tmp.Data.Value.pbData, tmp.Data.Value.cbData))
                 oid_data->data_val.assign(tmp.Data.Value.pbData, tmp.Data.Value.pbData + tmp.Data.Value.cbData);
-            if (tmp.DigestAlgorithm.pszObjId && tt_safe_cstrnlen(tmp.DigestAlgorithm.pszObjId, 256, &olen)) oid_data->alg_oid.assign(tmp.DigestAlgorithm.pszObjId, olen);
-            if (tmp.DigestAlgorithm.Parameters.cbData && tmp.DigestAlgorithm.Parameters.pbData &&
+            if (tmp.DigestAlgorithm.pszObjId && tt_safe_cstrnlen(tmp.DigestAlgorithm.pszObjId, 256, &olen) && olen < 256)
+                oid_data->alg_oid.assign(tmp.DigestAlgorithm.pszObjId, olen);
+            if (tmp.DigestAlgorithm.Parameters.cbData && tmp.DigestAlgorithm.Parameters.cbData <= 65536 &&
+                tmp.DigestAlgorithm.Parameters.pbData &&
                 tt_mem_readable(tmp.DigestAlgorithm.Parameters.pbData, tmp.DigestAlgorithm.Parameters.cbData))
                 oid_data->alg_params.assign(tmp.DigestAlgorithm.Parameters.pbData, tmp.DigestAlgorithm.Parameters.pbData + tmp.DigestAlgorithm.Parameters.cbData);
-            if (tmp.Digest.cbData && tmp.Digest.pbData && tt_mem_readable(tmp.Digest.pbData, tmp.Digest.cbData))
+            if (tmp.Digest.cbData && tmp.Digest.cbData <= EVP_MAX_MD_SIZE &&
+                tmp.Digest.pbData && tt_mem_readable(tmp.Digest.pbData, tmp.Digest.cbData))
                 oid_data->digest.assign(tmp.Digest.pbData, tmp.Digest.pbData + tmp.Digest.cbData);
             oid_data->bind();
             m->enc_indirect = encode_spc_indirect(*oid_data);
@@ -3110,23 +3135,32 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATPutMemberInfo(HANDLE hCatalog, WCHAR *
     return ret;
 }
 
+static constexpr DWORD MAX_CAT_ATTR_BYTES = 64u << 20;
+
 static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutAttrInfo(HANDLE hCatalog, CRYPTCATMEMBER_ *pCatMember, WCHAR *pwszReferenceTag,
                                                          DWORD dwAttrTypeAndAction, DWORD cbData, BYTE *pbData)
 {
     size_t tl = 0;
-    if (!pCatMember || !pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || !tl) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!pCatMember || !pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || !tl || tl >= 4096) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    if (cbData > MAX_CAT_ATTR_BYTES) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    auto ae = std::unique_ptr<CatAttrEntry>(new (std::nothrow) CatAttrEntry());
+    if (!ae) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    ae->tag.assign(pwszReferenceTag, pwszReferenceTag + tl);
+    ae->tag.push_back(0);
+    ae->pub.dwAttrTypeAndAction = dwAttrTypeAndAction;
+    if (cbData && pbData) ae->val.assign(pbData, pbData + cbData);
+    ae->bind();
+
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     CatMemberEntry *m = find_member_in_store(s, pCatMember);
     if (!m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-
-    auto ae = std::make_unique<CatAttrEntry>();
-    ae->tag.assign(pwszReferenceTag, pwszReferenceTag + tl + 1);
-    ae->pub.dwAttrTypeAndAction = dwAttrTypeAndAction;
-    if (cbData && pbData) ae->val.assign(pbData, pbData + cbData);
-    ae->bind();
     CRYPTCATATTRIBUTE_ *ret = &ae->pub;
     m->attrs.push_back(std::move(ae));
     return ret;
@@ -3136,17 +3170,24 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutCatAttrInfo(HANDLE hCatalog, WCH
                                                             DWORD dwAttrTypeAndAction, DWORD cbData, BYTE *pbData)
 {
     size_t tl = 0;
-    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || !tl) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    tt::ScopedLock l(catstore_lock);
-    CatStore *s = find_cat_store_locked(hCatalog);
-    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-
-    auto ae = std::make_unique<CatAttrEntry>();
-    ae->tag.assign(pwszReferenceTag, pwszReferenceTag + tl + 1);
+    if (!pwszReferenceTag || !tt_safe_cwcsnlen(pwszReferenceTag, 4096, &tl) || !tl || tl >= 4096) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    if (cbData > MAX_CAT_ATTR_BYTES) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (cbData > 0 && (!pbData || !tt_mem_readable(pbData, cbData))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    auto ae = std::unique_ptr<CatAttrEntry>(new (std::nothrow) CatAttrEntry());
+    if (!ae) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    ae->tag.assign(pwszReferenceTag, pwszReferenceTag + tl);
+    ae->tag.push_back(0);
     ae->pub.dwAttrTypeAndAction = dwAttrTypeAndAction;
     if (cbData && pbData) ae->val.assign(pbData, pbData + cbData);
     ae->bind();
+
+    tt::ScopedLock l(catstore_lock);
+    CatStore *s = find_cat_store_locked(hCatalog);
+    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     CRYPTCATATTRIBUTE_ *ret = &ae->pub;
     s->cat_attrs.push_back(std::move(ae));
     return ret;

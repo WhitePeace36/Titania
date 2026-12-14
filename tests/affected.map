@@ -2210,3 +2210,8 @@ src/ole32_storage.cpp     ^(storage|wave_996)\b
 src/d2d1.cpp              ^(d2d1|d2d1_geom|d2d1_effect|wave_978|wave_996)\b
 src/d2d1_target.cpp       ^(d2d1|d2d1_geom|d2d1_effect|wave_978|wave_996)\b
 src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_996)\b
+# Wave 998 (Deep Audit #16 Part 2: WinHTTP WebSocket / WinINet Cache / WinTrust Catalog P0 Hardening)
+tests/wave_998.c          ^wave_998\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_998)\b
+src/wininet.cpp           ^(wininet|wave_998)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_846|wave_998)\b
