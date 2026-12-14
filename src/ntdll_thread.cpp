@@ -268,7 +268,7 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
                 want_teb = true;
             } else {
                 /* Reject unknown/non-thread PS_ATTRIBUTE IDs (Win11 26100 -> STATUS_INVALID_PARAMETER). */
-                if ((a.Attribute & ~0x7FFFFu) || !(a.Attribute & 0x10000u /* PS_ATTRIBUTE_THREAD */) ||
+                if ((a.Attribute & ~(ULONG_PTR)0x7FFFFu) || !(a.Attribute & 0x10000u /* PS_ATTRIBUTE_THREAD */) ||
                     (a.Attribute & 0xFFFFu) >= 0x20u)
                     return ST_INVALID_PARAMETER;
             }

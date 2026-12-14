@@ -417,7 +417,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         HANDLE h = tt_handle_alloc_access(o, granted);
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
-        tt_set_last_error(disp == OPEN_ALWAYS || disp == CREATE_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
+        tt_set_last_error(disp == OPEN_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
         return h;
     }
     if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE; }

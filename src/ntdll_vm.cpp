@@ -663,7 +663,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         return st;
     }
     if (replace_ph) {
-        DWORD wp = prot == 0x10 ? 0x20 : prot;   /* the view's protection, as tt_map_view_raw derives it from access */
+        DWORD wp = (prot & 0xFFu) == 0x10 ? ((prot & ~0xFFu) | 0x20u) : prot;   /* the view's protection, as tt_map_view_raw derives it from access */
         if (NTSTATUS st = tt_vm_map_placeholder_view(*base, n, o->u.mapping.fd, offset, wp, o->u.mapping.rsec, (o->u.mapping.prot & SEC_FILE) != 0)) return st;
         if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(*base);
         *size = page_up(n);
@@ -672,12 +672,12 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     DWORD err = 0;
     void *p = tt_map_view_raw(o->u.mapping.fd, total, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err);
     if (!p) return err == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(err);
-    if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(p);
     SIZE_T mapped_sz = page_up(n);
     if ((prot & 0x100u /* PAGE_GUARD */) && !o->u.mapping.rsec && !(o->u.mapping.prot & SEC_IMAGE)) {
         DWORD old_p = 0;
         tt_virtual_protect(p, mapped_sz, prot, &old_p);
     }
+    if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(p);
     *base = p; *size = mapped_sz;
     if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base (or offset > 0): STATUS_IMAGE_NOT_AT_BASE */
         if (offset > 0) return ST_IMAGE_NOT_AT_BASE;

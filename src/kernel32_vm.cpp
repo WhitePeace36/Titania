@@ -1733,7 +1733,7 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
         mem_lock_leave();
         return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
     }
-    int mflags = (wp == 0x08 || wp == 0x80) ? MAP_PRIVATE : MAP_SHARED;
+    int mflags = ((wp & 0xFFu) == 0x08 || (wp & 0xFFu) == 0x80) ? MAP_PRIVATE : MAP_SHARED;
     if (mmap(a, size, rsec ? PROT_NONE : win_to_prot(wp), mflags | MAP_FIXED, fd, (off_t)off) == MAP_FAILED) {
         int e = errno;
         /* MAP_FIXED may have dropped the old mapping: the placeholder's reservation again */

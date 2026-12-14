@@ -5605,9 +5605,16 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     if (opts & ~0x1Cu) return (NTSTATUS_)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     if (probe_out && !access) return ST_ACCESS_DENIED;
     HANDLE h = NULL;
-    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), NULL, opts, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, false, NULL, &h, NULL)
+    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), NULL, 0, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, false, NULL, &h, NULL)
                   : tt_reg_open_top(access, &h);
     if (e == 0) {
+        if (probe_out && (opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */)) {
+            extern bool tt_privilege_enabled(DWORD luid);
+            if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */)) {
+                tt_handle_close(h);
+                return ST_ACCESS_DENIED;
+            }
+        }
         if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
     }
