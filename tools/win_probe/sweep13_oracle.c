@@ -311,6 +311,30 @@ static void *gpa(const WCHAR *dll, const char *fn)
     return m ? (void *)(uintptr_t)GetProcAddress(m, fn) : NULL;
 }
 
+static void __cdecl noop_iph(const wchar_t *e, const wchar_t *f, const wchar_t *fi, unsigned int l, uintptr_t r)
+{
+    (void)e; (void)f; (void)fi; (void)l; (void)r;
+}
+
+static void install_noop_iph(void)
+{
+    typedef void (__cdecl *fn_iph_t)(const wchar_t *, const wchar_t *, const wchar_t *, unsigned int, uintptr_t);
+    typedef fn_iph_t (__cdecl *fn_set_iph_t)(fn_iph_t);
+    typedef unsigned int (__cdecl *fn_set_abort_t)(unsigned int, unsigned int);
+    fn_set_iph_t p_uiph = (fn_set_iph_t)gpa(L"ucrtbase.dll", "_set_invalid_parameter_handler");
+    fn_set_iph_t p_miph = (fn_set_iph_t)gpa(L"msvcrt.dll", "_set_invalid_parameter_handler");
+    fn_set_abort_t p_uab = (fn_set_abort_t)gpa(L"ucrtbase.dll", "_set_abort_behavior");
+    fn_set_abort_t p_mab = (fn_set_abort_t)gpa(L"msvcrt.dll", "_set_abort_behavior");
+    if (p_uiph) p_uiph(noop_iph);
+    if (p_miph) p_miph(noop_iph);
+    if (p_uab) p_uab(0, 3u);
+    if (p_mab) p_mab(0, 3u);
+#ifdef _MSC_VER
+    _set_invalid_parameter_handler(noop_iph);
+    _set_abort_behavior(0, 3u);
+#endif
+}
+
 #ifndef _MSC_VER
 static volatile int   g_veh_armed = 0;
 static jmp_buf        g_veh_jmp;
@@ -1970,6 +1994,16 @@ static void probe_sec4_xmllite(void)
         }
     }
 
+#define XML_HR(key_, expr_) do { \
+    volatile HRESULT _xhr = 0; \
+    probe_try_begin(); \
+        _xhr = (expr_); \
+    probe_try_end(); \
+    if (_exc) emit_exc((key_), _exc_code); \
+    else emit_hex32((key_), (uint32_t)_xhr, "-", "-"); \
+    probe_try_done(); \
+} while (0)
+
     /* 4b. Well-formed XML document walk + attributes + lines/depth */
     {
         static const char doc[] =
@@ -1986,86 +2020,147 @@ static void probe_sec4_xmllite(void)
         if (pCReader && stm && SUCCEEDED(pCReader(&SW_IID_IXmlReader, (void **)&rd, NULL)) && rd) {
             /* Edge: Read before SetInput */
             {
-                UINT nt = SENT_U32;
-                HRESULT hr = rd->lpVtbl->Read(rd, &nt);
-                snprintf(ex, sizeof(ex), "nt=%u", nt);
-                emit_hex32("xml.rd.before_input", (uint32_t)hr, "-", ex);
+                volatile UINT nt = SENT_U32;
+                volatile HRESULT hr = 0;
+                probe_try_begin();
+                    UINT tnt = SENT_U32;
+                    hr = rd->lpVtbl->Read(rd, &tnt);
+                    nt = tnt;
+                probe_try_end();
+                if (_exc) emit_exc("xml.rd.before_input", _exc_code);
+                else {
+                    snprintf(ex, sizeof(ex), "nt=%u", (unsigned)nt);
+                    emit_hex32("xml.rd.before_input", (uint32_t)hr, "-", ex);
+                }
+                probe_try_done();
             }
-            HRESULT shr = rd->lpVtbl->SetInput(rd, (IUnknown *)stm);
-            emit_hex32("xml.rd.set_input", (uint32_t)shr, "-", "-");
+            XML_HR("xml.rd.set_input", rd->lpVtbl->SetInput(rd, (IUnknown *)stm));
 
             int idx = 0;
             for (int step = 0; step < 18; step++) {
-                UINT nt = SENT_U32, gnt = SENT_U32, ac = 0, dp = 0, ln = 0, lp = 0;
-                LPCWSTR lnm = NULL, pfx = NULL, nsu = NULL, val = NULL;
-                UINT lnml = 0, pfxl = 0, nsul = 0, vall = 0;
-                HRESULT hr = rd->lpVtbl->Read(rd, &nt);
-                snprintf(k, sizeof(k), "xml.rd.node.%02d", idx++);
-                if (hr != S_OK) {
-                    snprintf(ex, sizeof(ex), "nt=%u;eof=%d", nt, rd->lpVtbl->IsEOF(rd) ? 1 : 0);
-                    emit_hex32(k, (uint32_t)hr, "-", ex);
-                    break;
-                }
-                rd->lpVtbl->GetNodeType(rd, &gnt);
-                rd->lpVtbl->GetLocalName(rd, &lnm, &lnml);
-                rd->lpVtbl->GetPrefix(rd, &pfx, &pfxl);
-                rd->lpVtbl->GetNamespaceUri(rd, &nsu, &nsul);
-                rd->lpVtbl->GetValue(rd, &val, &vall);
-                rd->lpVtbl->GetAttributeCount(rd, &ac);
-                rd->lpVtbl->GetDepth(rd, &dp);
-                rd->lpVtbl->GetLineNumber(rd, &ln);
-                rd->lpVtbl->GetLinePosition(rd, &lp);
-                BOOL emp = rd->lpVtbl->IsEmptyElement(rd);
+                volatile UINT nt = SENT_U32, gnt = SENT_U32, ac = 0, dp = 0, ln = 0, lp = 0;
+                volatile BOOL emp = FALSE, is_eof = FALSE;
+                volatile HRESULT hr = 0;
+                int stop = 0;
                 char sl[48], sp[24], sn[48], sv[64];
-                esc_wstr(lnm, lnml, sl, sizeof(sl));
-                esc_wstr(pfx, pfxl, sp, sizeof(sp));
-                esc_wstr(nsu, nsul, sn, sizeof(sn));
-                esc_wstr(val, vall, sv, sizeof(sv));
-                snprintf(ex, sizeof(ex), "nt=%u;gnt=%u;ln=%s;pfx=%s;ns=%s;val=%s;ac=%u;emp=%d;dp=%u;pos=%u:%u",
-                         nt, gnt, sl, sp, sn, sv, ac, emp ? 1 : 0, dp, ln, lp);
-                emit_hex32(k, (uint32_t)hr, "-", ex);
+                sl[0] = sp[0] = sn[0] = sv[0] = '\0';
+                snprintf(k, sizeof(k), "xml.rd.node.%02d", idx++);
+                probe_try_begin();
+                    UINT tnt = SENT_U32, tgnt = SENT_U32, tac = 0, tdp = 0, tln = 0, tlp = 0;
+                    LPCWSTR lnm = NULL, pfx = NULL, nsu = NULL, val = NULL;
+                    UINT lnml = 0, pfxl = 0, nsul = 0, vall = 0;
+                    hr = rd->lpVtbl->Read(rd, &tnt);
+                    nt = tnt;
+                    if (hr != S_OK) {
+                        is_eof = rd->lpVtbl->IsEOF(rd);
+                    } else {
+                        rd->lpVtbl->GetNodeType(rd, &tgnt);
+                        rd->lpVtbl->GetLocalName(rd, &lnm, &lnml);
+                        rd->lpVtbl->GetPrefix(rd, &pfx, &pfxl);
+                        rd->lpVtbl->GetNamespaceUri(rd, &nsu, &nsul);
+                        rd->lpVtbl->GetValue(rd, &val, &vall);
+                        rd->lpVtbl->GetAttributeCount(rd, &tac);
+                        rd->lpVtbl->GetDepth(rd, &tdp);
+                        rd->lpVtbl->GetLineNumber(rd, &tln);
+                        rd->lpVtbl->GetLinePosition(rd, &tlp);
+                        emp = rd->lpVtbl->IsEmptyElement(rd);
+                        gnt = tgnt; ac = tac; dp = tdp; ln = tln; lp = tlp;
+                        esc_wstr(lnm, lnml, sl, sizeof(sl));
+                        esc_wstr(pfx, pfxl, sp, sizeof(sp));
+                        esc_wstr(nsu, nsul, sn, sizeof(sn));
+                        esc_wstr(val, vall, sv, sizeof(sv));
+                    }
+                probe_try_end();
+                if (_exc) {
+                    emit_exc(k, _exc_code);
+                    stop = 1;
+                } else if (hr != S_OK) {
+                    snprintf(ex, sizeof(ex), "nt=%u;eof=%d", (unsigned)nt, is_eof ? 1 : 0);
+                    emit_hex32(k, (uint32_t)hr, "-", ex);
+                    stop = 1;
+                } else {
+                    snprintf(ex, sizeof(ex), "nt=%u;gnt=%u;ln=%s;pfx=%s;ns=%s;val=%s;ac=%u;emp=%d;dp=%u;pos=%u:%u",
+                             (unsigned)nt, (unsigned)gnt, sl, sp, sn, sv, (unsigned)ac, emp ? 1 : 0, (unsigned)dp,
+                             (unsigned)ln, (unsigned)lp);
+                    emit_hex32(k, (uint32_t)hr, "-", ex);
+                }
+                probe_try_done();
+                if (stop) break;
 
                 /* Inspect attributes on <ns:root> (step 2) and <empty> (step 9) */
                 if (nt == 1u && ac > 0u) {
-                    int ai = 0;
-                    HRESULT ahr = rd->lpVtbl->MoveToFirstAttribute(rd);
-                    while (ahr == S_OK && ai < 5) {
-                        LPCWSTR aln = NULL, apfx = NULL, ans = NULL, aval = NULL;
-                        UINT alnl = 0, apfxl = 0, ansl = 0, avall = 0, adp = 0;
-                        rd->lpVtbl->GetLocalName(rd, &aln, &alnl);
-                        rd->lpVtbl->GetPrefix(rd, &apfx, &apfxl);
-                        rd->lpVtbl->GetNamespaceUri(rd, &ans, &ansl);
-                        rd->lpVtbl->GetValue(rd, &aval, &avall);
-                        rd->lpVtbl->GetDepth(rd, &adp);
-                        esc_wstr(aln, alnl, sl, sizeof(sl));
-                        esc_wstr(apfx, apfxl, sp, sizeof(sp));
-                        esc_wstr(aval, avall, sv, sizeof(sv));
-                        snprintf(k, sizeof(k), "xml.rd.attr.n%02d.a%d", idx - 1, ai);
-                        snprintf(ex, sizeof(ex), "ln=%s;pfx=%s;val=%s;dp=%u", sl, sp, sv, adp);
-                        emit_hex32(k, (uint32_t)ahr, "-", ex);
-                        ahr = rd->lpVtbl->MoveToNextAttribute(rd);
-                        ai++;
+                    int ai = 0, aexc = 0;
+                    DWORD acode = 0;
+                    volatile HRESULT ahr = E_FAIL;
+                    probe_try_begin();
+                        ahr = rd->lpVtbl->MoveToFirstAttribute(rd);
+                    probe_try_end();
+                    aexc = _exc;
+                    acode = _exc_code;
+                    probe_try_done();
+                    if (aexc) {
+                        snprintf(k, sizeof(k), "xml.rd.attr.n%02d.end", idx - 1);
+                        emit_exc(k, acode);
+                    } else {
+                        while (ahr == S_OK && ai < 5) {
+                            volatile UINT adp = 0;
+                            volatile HRESULT next_ahr = E_FAIL;
+                            int astop = 0;
+                            sl[0] = sp[0] = sv[0] = '\0';
+                            snprintf(k, sizeof(k), "xml.rd.attr.n%02d.a%d", idx - 1, ai);
+                            probe_try_begin();
+                                LPCWSTR aln = NULL, apfx = NULL, ans = NULL, aval = NULL;
+                                UINT alnl = 0, apfxl = 0, ansl = 0, avall = 0, tadp = 0;
+                                rd->lpVtbl->GetLocalName(rd, &aln, &alnl);
+                                rd->lpVtbl->GetPrefix(rd, &apfx, &apfxl);
+                                rd->lpVtbl->GetNamespaceUri(rd, &ans, &ansl);
+                                rd->lpVtbl->GetValue(rd, &aval, &avall);
+                                rd->lpVtbl->GetDepth(rd, &tadp);
+                                adp = tadp;
+                                esc_wstr(aln, alnl, sl, sizeof(sl));
+                                esc_wstr(apfx, apfxl, sp, sizeof(sp));
+                                esc_wstr(aval, avall, sv, sizeof(sv));
+                                next_ahr = rd->lpVtbl->MoveToNextAttribute(rd);
+                            probe_try_end();
+                            if (_exc) {
+                                emit_exc(k, _exc_code);
+                                astop = 1;
+                            } else {
+                                snprintf(ex, sizeof(ex), "ln=%s;pfx=%s;val=%s;dp=%u", sl, sp, sv, (unsigned)adp);
+                                emit_hex32(k, (uint32_t)ahr, "-", ex);
+                                ahr = next_ahr;
+                            }
+                            probe_try_done();
+                            ai++;
+                            if (astop) break;
+                        }
+                        snprintf(k, sizeof(k), "xml.rd.attr.n%02d.end", idx - 1);
+                        emit_hex32(k, (uint32_t)ahr, "-", "-");
                     }
-                    snprintf(k, sizeof(k), "xml.rd.attr.n%02d.end", idx - 1);
-                    emit_hex32(k, (uint32_t)ahr, "-", "-");
                     if (step == 2) {
-                        HRESULT bhr = rd->lpVtbl->MoveToAttributeByName(rd, L"id", NULL);
-                        LPCWSTR aval = NULL; UINT avall = 0;
-                        if (bhr == S_OK) rd->lpVtbl->GetValue(rd, &aval, &avall);
-                        esc_wstr(aval, avall, sv, sizeof(sv));
-                        snprintf(ex, sizeof(ex), "val=%s", bhr == S_OK ? sv : "-");
-                        emit_hex32("xml.rd.attr.byname_id", (uint32_t)bhr, "-", ex);
-                        HRESULT mhr = rd->lpVtbl->MoveToAttributeByName(rd, L"nope", NULL);
-                        emit_hex32("xml.rd.attr.byname_miss", (uint32_t)mhr, "-", "-");
+                        volatile HRESULT bhr = 0;
+                        sv[0] = '\0';
+                        probe_try_begin();
+                            bhr = rd->lpVtbl->MoveToAttributeByName(rd, L"id", NULL);
+                            LPCWSTR aval = NULL; UINT avall = 0;
+                            if (bhr == S_OK) rd->lpVtbl->GetValue(rd, &aval, &avall);
+                            esc_wstr(aval, avall, sv, sizeof(sv));
+                        probe_try_end();
+                        if (_exc) emit_exc("xml.rd.attr.byname_id", _exc_code);
+                        else {
+                            snprintf(ex, sizeof(ex), "val=%s", bhr == S_OK ? sv : "-");
+                            emit_hex32("xml.rd.attr.byname_id", (uint32_t)bhr, "-", ex);
+                        }
+                        probe_try_done();
+                        XML_HR("xml.rd.attr.byname_miss", rd->lpVtbl->MoveToAttributeByName(rd, L"nope", NULL));
                     }
-                    HRESULT ehr = rd->lpVtbl->MoveToElement(rd);
                     snprintf(k, sizeof(k), "xml.rd.attr.n%02d.movetoel", idx - 1);
-                    emit_hex32(k, (uint32_t)ehr, "-", "-");
+                    XML_HR(k, rd->lpVtbl->MoveToElement(rd));
                 }
             }
             /* Edge: MoveToElement when already at EOF, SetInput(NULL) */
-            emit_hex32("xml.rd.movetoel_eof", (uint32_t)rd->lpVtbl->MoveToElement(rd), "-", "-");
-            emit_hex32("xml.rd.set_input_null", (uint32_t)rd->lpVtbl->SetInput(rd, NULL), "-", "-");
+            XML_HR("xml.rd.movetoel_eof", rd->lpVtbl->MoveToElement(rd));
+            XML_HR("xml.rd.set_input_null", rd->lpVtbl->SetInput(rd, NULL));
             rd->lpVtbl->Release(rd);
         } else {
             emit("xml.rd.walk_skip", "SKIP", "-", "-");
@@ -2082,25 +2177,35 @@ static void probe_sec4_xmllite(void)
         if (pCReader && pCEncIn && stm &&
             SUCCEEDED(pCReader(&SW_IID_IXmlReader, (void **)&rd, NULL)) &&
             SUCCEEDED(pCEncIn((IUnknown *)stm, NULL, L"utf-16", TRUE, NULL, &inp))) {
-            HRESULT hr = rd->lpVtbl->SetInput(rd, inp);
-            UINT nt1 = 0, nt2 = 0;
-            LPCWSTR ln = NULL, val = NULL; UINT lnl = 0, vall = 0;
+            volatile HRESULT hr = 0, r1 = 0, r2 = 0;
+            volatile UINT nt1 = 0, nt2 = 0;
             char sl[32], sv[32];
             sl[0] = '\0'; sv[0] = '\0';
-            HRESULT r1 = rd->lpVtbl->Read(rd, &nt1);
-            if (r1 == S_OK) {
-                rd->lpVtbl->GetLocalName(rd, &ln, &lnl);
-                esc_wstr(ln, lnl, sl, sizeof(sl));
+            probe_try_begin();
+                UINT tnt1 = 0, tnt2 = 0;
+                LPCWSTR ln = NULL, val = NULL; UINT lnl = 0, vall = 0;
+                hr = rd->lpVtbl->SetInput(rd, inp);
+                r1 = rd->lpVtbl->Read(rd, &tnt1);
+                nt1 = tnt1;
+                if (r1 == S_OK) {
+                    rd->lpVtbl->GetLocalName(rd, &ln, &lnl);
+                    esc_wstr(ln, lnl, sl, sizeof(sl));
+                }
+                r2 = rd->lpVtbl->Read(rd, &tnt2);
+                nt2 = tnt2;
+                if (r2 == S_OK) {
+                    rd->lpVtbl->GetValue(rd, &val, &vall);
+                    esc_wstr(val, vall, sv, sizeof(sv));
+                }
+            probe_try_end();
+            if (_exc) emit_exc("xml.rd.utf16_enc_input", _exc_code);
+            else {
+                snprintf(ex, sizeof(ex), "r1=0x%08lx;nt1=%u;ln=%s;r2=0x%08lx;nt2=%u;val=%s",
+                         (unsigned long)(uint32_t)r1, (unsigned)nt1, sl,
+                         (unsigned long)(uint32_t)r2, (unsigned)nt2, sv);
+                emit_hex32("xml.rd.utf16_enc_input", (uint32_t)hr, "-", ex);
             }
-            HRESULT r2 = rd->lpVtbl->Read(rd, &nt2);
-            if (r2 == S_OK) {
-                rd->lpVtbl->GetValue(rd, &val, &vall);
-                esc_wstr(val, vall, sv, sizeof(sv));
-            }
-            snprintf(ex, sizeof(ex), "r1=0x%08lx;nt1=%u;ln=%s;r2=0x%08lx;nt2=%u;val=%s",
-                     (unsigned long)(uint32_t)r1, nt1, sl,
-                     (unsigned long)(uint32_t)r2, nt2, sv);
-            emit_hex32("xml.rd.utf16_enc_input", (uint32_t)hr, "-", ex);
+            probe_try_done();
         } else {
             emit("xml.rd.utf16_enc_input", "SKIP", "-", "-");
         }
@@ -2137,17 +2242,22 @@ static void probe_sec4_xmllite(void)
                 if (stm) stm->lpVtbl->Release(stm);
                 continue;
             }
-            rd->lpVtbl->SetInput(rd, (IUnknown *)stm);
-            HRESULT hr = S_OK;
-            UINT nt = 0;
-            int nodes = 0;
-            for (int step = 0; step < 32; step++) {
-                hr = rd->lpVtbl->Read(rd, &nt);
-                if (hr != S_OK) break;
-                nodes++;
+            volatile HRESULT hr = S_OK;
+            volatile int nodes = 0;
+            probe_try_begin();
+                UINT nt = 0;
+                rd->lpVtbl->SetInput(rd, (IUnknown *)stm);
+                for (int step = 0; step < 32 && hr == S_OK; step++) {
+                    hr = rd->lpVtbl->Read(rd, &nt);
+                    if (hr == S_OK) nodes++;
+                }
+            probe_try_end();
+            if (_exc) emit_exc(k, _exc_code);
+            else {
+                snprintf(ex, sizeof(ex), "nodes=%d", (int)nodes);
+                emit_hex32(k, (uint32_t)hr, "-", ex);
             }
-            snprintf(ex, sizeof(ex), "nodes=%d", nodes);
-            emit_hex32(k, (uint32_t)hr, "-", ex);
+            probe_try_done();
             rd->lpVtbl->Release(rd);
             stm->lpVtbl->Release(stm);
         }
@@ -2158,72 +2268,100 @@ static void probe_sec4_xmllite(void)
         SW_IXmlWriter *wr = NULL;
         IStream *stm = make_mem_stream(pCS, NULL, 0);
         if (pCWriter && stm && SUCCEEDED(pCWriter(&SW_IID_IXmlWriter, (void **)&wr, NULL)) && wr) {
-            emit_hex32("xml.wr.before_output", (uint32_t)wr->lpVtbl->WriteStartDocument(wr, 0), "-", "-");
-            emit_hex32("xml.wr.set_output", (uint32_t)wr->lpVtbl->SetOutput(wr, (IUnknown *)stm), "-", "-");
+            XML_HR("xml.wr.before_output", wr->lpVtbl->WriteStartDocument(wr, 0));
+            XML_HR("xml.wr.set_output", wr->lpVtbl->SetOutput(wr, (IUnknown *)stm));
             /* XmlWriterProperty_ByteOrderMark = 2 -> FALSE so exact UTF-8 bytes */
-            emit_hex32("xml.wr.prop_bom0", (uint32_t)wr->lpVtbl->SetProperty(wr, 2u, 0), "-", "-");
-            emit_hex32("xml.wr.start_doc", (uint32_t)wr->lpVtbl->WriteStartDocument(wr, 0u), "-", "-");
-            emit_hex32("xml.wr.comment", (uint32_t)wr->lpVtbl->WriteComment(wr, L"gen"), "-", "-");
-            emit_hex32("xml.wr.start_root", (uint32_t)wr->lpVtbl->WriteStartElement(wr, L"ns", L"root", L"urn:test"), "-", "-");
-            emit_hex32("xml.wr.attr", (uint32_t)wr->lpVtbl->WriteAttributeString(wr, NULL, L"k", NULL, L"v&\"<"), "-", "-");
-            emit_hex32("xml.wr.start_child", (uint32_t)wr->lpVtbl->WriteStartElement(wr, NULL, L"child", NULL), "-", "-");
-            emit_hex32("xml.wr.string", (uint32_t)wr->lpVtbl->WriteString(wr, L"hi <w> & all"), "-", "-");
-            emit_hex32("xml.wr.cdata", (uint32_t)wr->lpVtbl->WriteCData(wr, L"raw<>&"), "-", "-");
-            emit_hex32("xml.wr.end_child", (uint32_t)wr->lpVtbl->WriteEndElement(wr), "-", "-");
-            emit_hex32("xml.wr.start_emp", (uint32_t)wr->lpVtbl->WriteStartElement(wr, NULL, L"empty", NULL), "-", "-");
-            emit_hex32("xml.wr.end_emp", (uint32_t)wr->lpVtbl->WriteEndElement(wr), "-", "-");
-            emit_hex32("xml.wr.start_full", (uint32_t)wr->lpVtbl->WriteStartElement(wr, NULL, L"full", NULL), "-", "-");
-            emit_hex32("xml.wr.end_full", (uint32_t)wr->lpVtbl->WriteFullEndElement(wr), "-", "-");
-            emit_hex32("xml.wr.end_doc", (uint32_t)wr->lpVtbl->WriteEndDocument(wr), "-", "-");
-            emit_hex32("xml.wr.flush", (uint32_t)wr->lpVtbl->Flush(wr), "-", "-");
+            XML_HR("xml.wr.prop_bom0", wr->lpVtbl->SetProperty(wr, 2u, 0));
+            XML_HR("xml.wr.start_doc", wr->lpVtbl->WriteStartDocument(wr, 0u));
+            XML_HR("xml.wr.comment", wr->lpVtbl->WriteComment(wr, L"gen"));
+            XML_HR("xml.wr.start_root", wr->lpVtbl->WriteStartElement(wr, L"ns", L"root", L"urn:test"));
+            XML_HR("xml.wr.attr", wr->lpVtbl->WriteAttributeString(wr, NULL, L"k", NULL, L"v&\"<"));
+            XML_HR("xml.wr.start_child", wr->lpVtbl->WriteStartElement(wr, NULL, L"child", NULL));
+            XML_HR("xml.wr.string", wr->lpVtbl->WriteString(wr, L"hi <w> & all"));
+            XML_HR("xml.wr.cdata", wr->lpVtbl->WriteCData(wr, L"raw<>&"));
+            XML_HR("xml.wr.end_child", wr->lpVtbl->WriteEndElement(wr));
+            XML_HR("xml.wr.start_emp", wr->lpVtbl->WriteStartElement(wr, NULL, L"empty", NULL));
+            XML_HR("xml.wr.end_emp", wr->lpVtbl->WriteEndElement(wr));
+            XML_HR("xml.wr.start_full", wr->lpVtbl->WriteStartElement(wr, NULL, L"full", NULL));
+            XML_HR("xml.wr.end_full", wr->lpVtbl->WriteFullEndElement(wr));
+            XML_HR("xml.wr.end_doc", wr->lpVtbl->WriteEndDocument(wr));
+            XML_HR("xml.wr.flush", wr->lpVtbl->Flush(wr));
 
             /* Read exact bytes from IStream */
             {
-                STATSTG st;
-                memset(&st, 0, sizeof(st));
-                stm->lpVtbl->Stat(stm, &st, STATFLAG_NONAME);
-                size_t len = (size_t)st.cbSize.QuadPart;
-                BYTE buf[512];
-                ULONG rdn = 0;
-                LARGE_INTEGER z; z.QuadPart = 0;
-                stm->lpVtbl->Seek(stm, z, STREAM_SEEK_SET, NULL);
-                stm->lpVtbl->Read(stm, buf, len < sizeof(buf) ? (ULONG)len : (ULONG)sizeof(buf), &rdn);
+                volatile ULONG rdn = 0;
                 char esc[400];
-                esc_bytes(buf, rdn, esc, sizeof(esc));
-                snprintf(ex, sizeof(ex), "len=%lu;out=%s", (unsigned long)rdn, esc);
-                emit("xml.wr.exact_bytes", "1", "-", ex);
+                esc[0] = '\0';
+                probe_try_begin();
+                    STATSTG st;
+                    memset(&st, 0, sizeof(st));
+                    stm->lpVtbl->Stat(stm, &st, STATFLAG_NONAME);
+                    size_t len = (size_t)st.cbSize.QuadPart;
+                    BYTE buf[512];
+                    ULONG trdn = 0;
+                    LARGE_INTEGER z; z.QuadPart = 0;
+                    stm->lpVtbl->Seek(stm, z, STREAM_SEEK_SET, NULL);
+                    stm->lpVtbl->Read(stm, buf, len < sizeof(buf) ? (ULONG)len : (ULONG)sizeof(buf), &trdn);
+                    rdn = trdn;
+                    esc_bytes(buf, trdn, esc, sizeof(esc));
+                probe_try_end();
+                if (_exc) emit_exc("xml.wr.exact_bytes", _exc_code);
+                else {
+                    snprintf(ex, sizeof(ex), "len=%lu;out=%s", (unsigned long)rdn, esc);
+                    emit("xml.wr.exact_bytes", "1", "-", ex);
+                }
+                probe_try_done();
 
                 /* Re-parse serialized bytes with IXmlReader to verify well-formed round-trip */
-                SW_IXmlReader *rd2 = NULL;
-                int cnt = 0;
-                HRESULT rhr = E_FAIL;
-                stm->lpVtbl->Seek(stm, z, STREAM_SEEK_SET, NULL);
-                if (pCReader && SUCCEEDED(pCReader(&SW_IID_IXmlReader, (void **)&rd2, NULL)) && rd2) {
-                    rd2->lpVtbl->SetInput(rd2, (IUnknown *)stm);
-                    UINT nt = 0;
-                    while ((rhr = rd2->lpVtbl->Read(rd2, &nt)) == S_OK && cnt < 64) cnt++;
-                    rd2->lpVtbl->Release(rd2);
+                volatile int cnt = 0;
+                volatile HRESULT rhr = E_FAIL;
+                probe_try_begin();
+                    SW_IXmlReader *rd2 = NULL;
+                    LARGE_INTEGER z; z.QuadPart = 0;
+                    stm->lpVtbl->Seek(stm, z, STREAM_SEEK_SET, NULL);
+                    if (pCReader && SUCCEEDED(pCReader(&SW_IID_IXmlReader, (void **)&rd2, NULL)) && rd2) {
+                        rd2->lpVtbl->SetInput(rd2, (IUnknown *)stm);
+                        UINT nt = 0;
+                        while ((rhr = rd2->lpVtbl->Read(rd2, &nt)) == S_OK && cnt < 64) cnt++;
+                        rd2->lpVtbl->Release(rd2);
+                    }
+                probe_try_end();
+                if (_exc) emit_exc("xml.wr.roundtrip_read", _exc_code);
+                else {
+                    snprintf(ex, sizeof(ex), "nodes=%d", (int)cnt);
+                    emit_hex32("xml.wr.roundtrip_read", (uint32_t)rhr, "-", ex);
                 }
-                snprintf(ex, sizeof(ex), "nodes=%d", cnt);
-                emit_hex32("xml.wr.roundtrip_read", (uint32_t)rhr, "-", ex);
+                probe_try_done();
             }
 
             /* Writer error cases on fresh output */
             IStream *stm2 = make_mem_stream(pCS, NULL, 0);
             if (stm2) {
-                wr->lpVtbl->SetOutput(wr, (IUnknown *)stm2);
-                emit_hex32("xml.wr.err.end_no_open", (uint32_t)wr->lpVtbl->WriteEndElement(wr), "-", "-");
-                emit_hex32("xml.wr.err.attr_no_el", (uint32_t)wr->lpVtbl->WriteAttributeString(wr, NULL, L"a", NULL, L"1"), "-", "-");
-                emit_hex32("xml.wr.err.bad_comment", (uint32_t)wr->lpVtbl->WriteComment(wr, L"a--b"), "-", "-");
-                emit_hex32("xml.wr.set_output_null", (uint32_t)wr->lpVtbl->SetOutput(wr, NULL), "-", "-");
+                probe_try_begin();
+                    wr->lpVtbl->SetOutput(wr, (IUnknown *)stm2);
+                probe_try_end();
+                probe_try_done();
+                XML_HR("xml.wr.err.end_no_open", wr->lpVtbl->WriteEndElement(wr));
+                XML_HR("xml.wr.err.attr_no_el", wr->lpVtbl->WriteAttributeString(wr, NULL, L"a", NULL, L"1"));
+                XML_HR("xml.wr.err.bad_comment", wr->lpVtbl->WriteComment(wr, L"a--b"));
+                XML_HR("xml.wr.set_output_null", wr->lpVtbl->SetOutput(wr, NULL));
                 stm2->lpVtbl->Release(stm2);
             }
             /* Avoid unused pGHG warning if needed; also verify GetHGlobalFromStream on stm */
             if (pGHG) {
-                HGLOBAL hg = NULL;
-                HRESULT ghr = pGHG(stm, &hg);
-                snprintf(ex, sizeof(ex), "nonnull=%d", hg != NULL);
-                emit_hex32("xml.wr.get_hglobal", (uint32_t)ghr, "-", ex);
+                volatile HRESULT ghr = 0;
+                volatile int nn = 0;
+                probe_try_begin();
+                    HGLOBAL hg = NULL;
+                    ghr = pGHG(stm, &hg);
+                    nn = (hg != NULL);
+                probe_try_end();
+                if (_exc) emit_exc("xml.wr.get_hglobal", _exc_code);
+                else {
+                    snprintf(ex, sizeof(ex), "nonnull=%d", (int)nn);
+                    emit_hex32("xml.wr.get_hglobal", (uint32_t)ghr, "-", ex);
+                }
+                probe_try_done();
             } else {
                 emit("xml.wr.get_hglobal", "SKIP", "-", "-");
             }
@@ -2233,6 +2371,7 @@ static void probe_sec4_xmllite(void)
         }
         if (stm) stm->lpVtbl->Release(stm);
     }
+#undef XML_HR
 }
 
 /* =========================================================================
@@ -2903,6 +3042,8 @@ int main(void)
     typedef HRESULT (STDAPICALLTYPE *fn_CoInitEx)(LPVOID, DWORD);
     typedef void    (STDAPICALLTYPE *fn_CoUninit)(void);
 
+    setvbuf(stdout, NULL, _IONBF, 0);
+    install_noop_iph();
     drop_dangerous_privileges();
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 #ifndef _MSC_VER

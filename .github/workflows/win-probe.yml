@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep11, sweep12, sweep13]
+        suite: [sweep11, sweep12, sweep13, sweep14, sweep15]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -89,10 +89,18 @@ jobs:
           elseif ($suite -in @("sweep", "sweep2", "sweep3", "sweep4", "sweep5", "sweep6", "sweep7", "sweep8", "sweep9", "sweep10", "sweep11", "sweep12", "sweep13", "sweep14", "sweep15")) {
             cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\${suite}_$arch.exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
             if (Test-Path "out\${suite}_$arch.exe") {
-              cmd /c ".\out\${suite}_$arch.exe > out\${suite}_win26100_$arch.tsv 2> out\${suite}_win26100_${arch}_err.log"
-              $rc = $LASTEXITCODE
-              $dt = [int]((Get-Date) - $t0).TotalSeconds
-              "${suite}_$arch rc=$rc elapsed=${dt}s" | Out-File -Append $sum
+              $p = Start-Process -FilePath ".\out\${suite}_$arch.exe" -RedirectStandardOutput "out\${suite}_win26100_$arch.tsv" -RedirectStandardError "out\${suite}_win26100_${arch}_err.log" -NoNewWindow -PassThru
+              $null = $p.Handle
+              if (-not $p.WaitForExit(90000)) {
+                try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
+                $dt = [int]((Get-Date) - $t0).TotalSeconds
+                "${suite}_$arch TIMEOUT_90S elapsed=${dt}s" | Out-File -Append $sum
+              } else {
+                $p.WaitForExit()
+                $rc = $p.ExitCode
+                $dt = [int]((Get-Date) - $t0).TotalSeconds
+                "${suite}_$arch rc=$rc elapsed=${dt}s" | Out-File -Append $sum
+              }
             } else {
               "${suite}_$arch BUILD_FAILED" | Out-File -Append $sum
             }

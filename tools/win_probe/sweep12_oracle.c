@@ -133,6 +133,30 @@ static void *gpa(const char *dll, const char *fn)
     return m ? (void *)(uintptr_t)GetProcAddress(m, fn) : NULL;
 }
 
+static void __cdecl noop_iph(const wchar_t *e, const wchar_t *f, const wchar_t *fi, unsigned int l, uintptr_t r)
+{
+    (void)e; (void)f; (void)fi; (void)l; (void)r;
+}
+
+static void install_noop_iph(void)
+{
+    typedef void (__cdecl *fn_iph_t)(const wchar_t *, const wchar_t *, const wchar_t *, unsigned int, uintptr_t);
+    typedef fn_iph_t (__cdecl *fn_set_iph_t)(fn_iph_t);
+    typedef unsigned int (__cdecl *fn_set_abort_t)(unsigned int, unsigned int);
+    fn_set_iph_t p_uiph = (fn_set_iph_t)gpa("ucrtbase.dll", "_set_invalid_parameter_handler");
+    fn_set_iph_t p_miph = (fn_set_iph_t)gpa("msvcrt.dll", "_set_invalid_parameter_handler");
+    fn_set_abort_t p_uab = (fn_set_abort_t)gpa("ucrtbase.dll", "_set_abort_behavior");
+    fn_set_abort_t p_mab = (fn_set_abort_t)gpa("msvcrt.dll", "_set_abort_behavior");
+    if (p_uiph) p_uiph(noop_iph);
+    if (p_miph) p_miph(noop_iph);
+    if (p_uab) p_uab(0, 3u);
+    if (p_mab) p_mab(0, 3u);
+#ifdef _MSC_VER
+    _set_invalid_parameter_handler(noop_iph);
+    _set_abort_behavior(0, 3u);
+#endif
+}
+
 static float bits_f32(uint32_t u)
 {
     union { uint32_t u; float f; } v;
@@ -2622,10 +2646,12 @@ int main(void)
     typedef HRESULT (WINAPI *fn_CoInitEx)(void *, DWORD);
     typedef void    (WINAPI *fn_CoUninit)(void);
 
+    setvbuf(stdout, NULL, _IONBF, 0);
 #ifndef _MSC_VER
     AddVectoredExceptionHandler(1, sweep_veh);
 #endif
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    install_noop_iph();
     drop_dangerous_privileges();
 
     printf("key\tret\tgle\textra\n");

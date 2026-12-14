@@ -204,10 +204,54 @@ static OVERLAPPED *ovat(OVERLAPPED *ov, DWORD off, HANDLE ev)
     return ov;
 }
 
-/* Normalize inline-vs-pending completion via GetOverlappedResult; success reports gle=0. */
+static void __cdecl noop_iph(const wchar_t *e, const wchar_t *f, const wchar_t *fi, unsigned int l, uintptr_t r)
+{
+    (void)e; (void)f; (void)fi; (void)l; (void)r;
+}
+
+static void install_noop_iph(void)
+{
+    typedef void (__cdecl *fn_iph_t)(const wchar_t *, const wchar_t *, const wchar_t *, unsigned int, uintptr_t);
+    typedef fn_iph_t (__cdecl *fn_set_iph_t)(fn_iph_t);
+    typedef unsigned int (__cdecl *fn_set_abort_t)(unsigned int, unsigned int);
+    fn_set_iph_t p_uiph = (fn_set_iph_t)gpa("ucrtbase.dll", "_set_invalid_parameter_handler");
+    fn_set_iph_t p_miph = (fn_set_iph_t)gpa("msvcrt.dll", "_set_invalid_parameter_handler");
+    fn_set_abort_t p_uab = (fn_set_abort_t)gpa("ucrtbase.dll", "_set_abort_behavior");
+    fn_set_abort_t p_mab = (fn_set_abort_t)gpa("msvcrt.dll", "_set_abort_behavior");
+    if (p_uiph) p_uiph(noop_iph);
+    if (p_miph) p_miph(noop_iph);
+    if (p_uab) p_uab(0, 3u);
+    if (p_mab) p_mab(0, 3u);
+#ifdef _MSC_VER
+    _set_invalid_parameter_handler(noop_iph);
+    _set_abort_behavior(0, 3u);
+#endif
+}
+
+static BOOL gor_wait(HANDLE h, OVERLAPPED *ov, DWORD *n)
+{
+    typedef BOOL (WINAPI *fn_GOREx)(HANDLE, LPOVERLAPPED, LPDWORD, DWORD, BOOL);
+    static int init;
+    static fn_GOREx pGOREx;
+    if (!init) {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) pGOREx = (fn_GOREx)(uintptr_t)GetProcAddress(k32, "GetOverlappedResultEx");
+        init = 1;
+    }
+    if (pGOREx) return pGOREx(h, ov, n, 2000, FALSE);
+    if (GetOverlappedResult(h, ov, n, FALSE)) return TRUE;
+    if (GetLastError() != ERROR_IO_INCOMPLETE) return FALSE;
+    if (WaitForSingleObject(ov->hEvent ? ov->hEvent : h, 2000) == WAIT_TIMEOUT) {
+        SetLastError(WAIT_TIMEOUT);
+        return FALSE;
+    }
+    return GetOverlappedResult(h, ov, n, FALSE);
+}
+
+/* Normalize inline-vs-pending completion via bounded gor_wait; success reports gle=0. */
 static BOOL ovwait(HANDLE h, OVERLAPPED *ov, BOOL r, DWORD *n)
 {
-    if (r || GetLastError() == ERROR_IO_PENDING) r = GetOverlappedResult(h, ov, n, TRUE);
+    if (r || GetLastError() == ERROR_IO_PENDING) r = gor_wait(h, ov, n);
     if (r) SetLastError(0);
     return r;
 }
@@ -336,7 +380,7 @@ static void probe_file_io(void)
     key("cancel.cancelioex_pending");
     P(CancelIoEx(sp, &ov), NULL, 0);
     key("cancel.gor_wait_aborted"); n = RL;
-    P(GetOverlappedResult(sp, &ov, &n, TRUE), A("n=%ld;st=0x%08lx", NV(n), (unsigned long)ov.Internal), 0);
+    P(gor_wait(sp, &ov, &n), A("n=%ld;st=0x%08lx", NV(n), (unsigned long)ov.Internal), 0);
     key("cancel.cancelioex_none");
     P(CancelIoEx(sp, &ov), NULL, 0);
     key("cancel.cancelioex_null_none");
@@ -349,13 +393,13 @@ static void probe_file_io(void)
     key("cancel.cancelioex_all");
     P(CancelIoEx(sp, NULL), NULL, 0);
     key("cancel.gor_after_all"); n = RL;
-    P(GetOverlappedResult(sp, &ov, &n, TRUE), A("n=%ld", NV(n)), 0);
+    P(gor_wait(sp, &ov, &n), A("n=%ld", NV(n)), 0);
     key("cancel.write_client"); n = RL;
     P(ovwait(cp, &ov2, WriteFile(cp, "abcde", 5, &n, ovat(&ov2, 0, NULL)), &n), A("n=%ld", NV(n)), 0);
     key("cancel.read_ready"); n = RL; memset(buf, FILL, sizeof(buf));
     P(ReadFile(sp, buf, 10, &n, ovat(&ov, 0, ev)), A("n=%ld;b0=%c", NV(n), buf[0]), mutated(buf, sizeof(buf)));
     key("cancel.gor_ready"); n = RL;
-    P(GetOverlappedResult(sp, &ov, &n, TRUE), A("n=%ld", NV(n)), 0);
+    P(gor_wait(sp, &ov, &n), A("n=%ld", NV(n)), 0);
     close_h(&cp);
     close_h(&sp);
 
@@ -406,14 +450,22 @@ static void probe_file_io(void)
         key("iocp.assoc_file"); P(CreateIoCompletionPort(h2, port, 0x55, 0) == port, NULL, 0);
         key("iocp.assoc_twice"); P(CreateIoCompletionPort(h2, port, 0x56, 0) == port, NULL, 0);
         key("iocp.assoc_read"); n = RL;
-        P(ovwait(h2, &ov, ReadFile(h2, buf, 10, &n, ovat(&ov, 0, NULL)), &n), A("n=%ld", NV(n)), 0);
+        T(BOOL ok_; DWORD e_; int op_; SetLastError(GLE_SENTINEL);
+          ok_ = ReadFile(h2, buf, 10, &n, ovat(&ov, 0, NULL));
+          e_ = ok_ ? 0 : GetLastError();
+          op_ = (ok_ || e_ == ERROR_IO_PENDING) ? 1 : 0;
+          out(op_, op_ ? 0 : e_, A("ok_or_pending=%d", op_), 0););
         key("iocp.assoc_get"); n = RL; ck = RL; pov = NULL;
         P(GetQueuedCompletionStatus(port, &n, &ck, &pov, 2000),
           A("n=%ld;key=%ld;ov=%d", NV(n), NV(ck), pov == &ov), 0);
         key("iocp.assoc_read_eof"); n = RL;
-        P(ovwait(h2, &ov, ReadFile(h2, buf, 10, &n, ovat(&ov, 900, NULL)), &n), A("n=%ld", NV(n)), 0);
+        T(BOOL ok_; DWORD e_; int op_; SetLastError(GLE_SENTINEL);
+          ok_ = ReadFile(h2, buf, 10, &n, ovat(&ov, 900, NULL));
+          e_ = ok_ ? 0 : GetLastError();
+          op_ = (ok_ || e_ == ERROR_IO_PENDING) ? 1 : 0;
+          out(op_, op_ ? 0 : e_, A("ok_or_pending=%d", op_), 0););
         key("iocp.assoc_get_eof"); n = RL; ck = RL; pov = NULL;
-        P(GetQueuedCompletionStatus(port, &n, &ck, &pov, 0),
+        P(GetQueuedCompletionStatus(port, &n, &ck, &pov, 2000),
           A("n=%ld;key=%ld;ov=%d", NV(n), NV(ck), pov == &ov), 0);
         close_h(&h2);
         port2 = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
@@ -1555,11 +1607,13 @@ static void probe_sock(void)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
     (void)argv;
     if (argc > 1) return 0; /* CreateProcessW probe child: exit immediately. */
 #ifndef _MSC_VER
     AddVectoredExceptionHandler(1, veh);
 #endif
+    install_noop_iph();
     disable_dangerous_privileges();
     pROK = (fn_RegOpenKeyExW)gpa("advapi32.dll", "RegOpenKeyExW");
     pRCK = (fn_RegCloseKey)gpa("advapi32.dll", "RegCloseKey");
