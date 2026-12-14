@@ -1347,15 +1347,20 @@ enum { PAD_NONE = 1, PAD_PKCS1 = 2, PAD_OAEP = 4, PAD_PSS = 8 };
 static NTSTATUS_ sig_ctx(cng_akey *k, void *pad, ULONG cbhash, ULONG flags, EVP_PKEY_CTX *c)
 {
     if (k->kind != AK_RSA) {   /* ECDSA/DSA ignore padding, but a given hash algorithm must fit the hash */
-        if (pad && (flags & (PAD_PKCS1 | PAD_PSS)) && ((pkcs1_info *)pad)->alg) {
-            const EVP_MD *md = md_of(hash_from_wname(((pkcs1_info *)pad)->alg));
-            if (md && cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
+        if (pad && (flags & (PAD_PKCS1 | PAD_PSS))) {
+            if (!tt_mem_readable(pad, sizeof(pkcs1_info))) return ST_INVALID_PARAMETER;
+            const WCHAR *alg = ((pkcs1_info *)pad)->alg;
+            if (alg) {
+                if (!tt_safe_cwcsnlen(alg, 128, nullptr)) return ST_INVALID_PARAMETER;
+                const EVP_MD *md = md_of(hash_from_wname(alg));
+                if (md && cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
+            }
         }
         return ST_OK;
     }
     if (flags & PAD_PSS) {
         pss_info *pi = (pss_info *)pad;
-        if (!pi || !pi->alg) return ST_INVALID_PARAMETER;
+        if (!pi || !tt_mem_readable(pi, sizeof(pss_info)) || !pi->alg || !tt_safe_cwcsnlen(pi->alg, 128, nullptr)) return ST_INVALID_PARAMETER;
         int h = hash_from_wname(pi->alg);
         const EVP_MD *md = md_of(h);
         if (!md) return ST_NOT_SUPPORTED;
@@ -1365,9 +1370,10 @@ static NTSTATUS_ sig_ctx(cng_akey *k, void *pad, ULONG cbhash, ULONG flags, EVP_
     }
     if (flags & PAD_PKCS1) {
         pkcs1_info *pi = (pkcs1_info *)pad;
-        if (!pi) return ST_INVALID_PARAMETER;
+        if (!pi || !tt_mem_readable(pi, sizeof(pkcs1_info))) return ST_INVALID_PARAMETER;
         if (EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) <= 0) return ST_INVALID_PARAMETER;
         if (pi->alg) {   /* without an algorithm the hash is padded as it is, with no DigestInfo */
+            if (!tt_safe_cwcsnlen(pi->alg, 128, nullptr)) return ST_INVALID_PARAMETER;
             const EVP_MD *md = md_of(hash_from_wname(pi->alg));
             if (!md) return ST_NOT_SUPPORTED;
             if (cbhash != (ULONG)EVP_MD_get_size(md)) return ST_INVALID_PARAMETER;
@@ -1388,7 +1394,7 @@ static ULONG sig_len(cng_akey *k)
 }
 static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG cbin, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
-    if (!res) return ST_INVALID_PARAMETER;
+    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
     ref<cng_akey> k(akey_get(key));
     NTSTATUS_ st = ST_OK;
     if (!k) st = ST_INVALID_HANDLE;
@@ -1398,8 +1404,9 @@ static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG 
         ULONG need = sig_len(k.get());
         *res = need;
         if (!out) return ST_OK;
-        if (!in || !k->priv) return ST_INVALID_PARAMETER;
+        if (!in || !k->priv || (cbin && !tt_mem_readable(in, cbin))) return ST_INVALID_PARAMETER;
         if (cb < need) return ST_BUFFER_TOO_SMALL;
+        if (need && !tt_mem_writable(out, need)) return ST_INVALID_PARAMETER;
         if (k->kind == AK_DSA && cbin > q_bytes(k->pk) && q_bytes(k->pk) == 20) return ST_INVALID_PARAMETER;   /* FIPS 186-2: a SHA-1 hash */
         EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k->pk, NULL);
         if (!c || EVP_PKEY_sign_init(c) <= 0) st = ST_INVALID_PARAMETER;
@@ -1428,12 +1435,13 @@ static WINAPI NTSTATUS_ tt_BCryptVerifySignature(void *key, void *pad, BYTE *has
     if (!k) st = ST_INVALID_HANDLE;
     else if (k->kind == AK_ECDH || k->kind == AK_DH) st = ST_NOT_SUPPORTED;
     else if (!k->finalized) st = ST_INVALID_HANDLE;
-    else if (!hash || !sig) st = ST_INVALID_PARAMETER;
+    else if (!hash || !sig || (cbhash && !tt_mem_readable(hash, cbhash))) st = ST_INVALID_PARAMETER;
     else {
         std::vector<unsigned char> der;
         if (k->kind == AK_ECDSA || k->kind == AK_DSA) {
             unsigned h = sig_len(k.get()) / 2;
             if (cbsig != 2 * h) st = ST_INVALID_SIGNATURE;
+            else if (cbsig && !tt_mem_readable(sig, cbsig)) st = ST_INVALID_PARAMETER;
             else {
                 ECDSA_SIG *es = ECDSA_SIG_new();
                 BIGNUM *r = BN_bin2bn(sig, (int)h, NULL), *s = BN_bin2bn(sig + h, (int)h, NULL);
@@ -1441,7 +1449,11 @@ static WINAPI NTSTATUS_ tt_BCryptVerifySignature(void *key, void *pad, BYTE *has
                 else { int l = i2d_ECDSA_SIG(es, NULL); der.resize(l > 0 ? l : 0); unsigned char *p = der.data(); i2d_ECDSA_SIG(es, &p); }
                 ECDSA_SIG_free(es);
             }
-        } else der.assign(sig, sig + cbsig);
+        } else {
+            if (cbsig > 16384) st = ST_INVALID_SIGNATURE;
+            else if (cbsig && !tt_mem_readable(sig, cbsig)) st = ST_INVALID_PARAMETER;
+            else der.assign(sig, sig + cbsig);
+        }
         EVP_PKEY_CTX *c = st ? NULL : EVP_PKEY_CTX_new_from_pkey(NULL, k->pk, NULL);
         if (!st && (!c || EVP_PKEY_verify_init(c) <= 0)) st = ST_INVALID_PARAMETER;
         if (!st) st = sig_ctx(k.get(), pad, cbhash, flags, c);
@@ -1458,22 +1470,33 @@ static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pa
 {
     if (k->kind != AK_RSA || k->alg == "RSA_SIGN") return ST_NOT_SUPPORTED;
     if (!k->finalized) return ST_INVALID_HANDLE;
-    if (!res) return ST_INVALID_PARAMETER;
+    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
     ULONG mod = ec_bytes(k->bits);
     int padding = !flags || flags == PAD_NONE ? RSA_NO_PADDING : flags == PAD_PKCS1 ? RSA_PKCS1_PADDING : flags == PAD_OAEP ? RSA_PKCS1_OAEP_PADDING : -1;
     if (padding < 0) return ST_INVALID_PARAMETER;
     oaep_info *oi = (oaep_info *)pad;
     if (enc) {
         if (padding == RSA_NO_PADDING && cbin != mod) return ST_INVALID_PARAMETER;
-        if (cbin && !in) return ST_INVALID_PARAMETER;
+        if (cbin && (!in || !tt_mem_readable(in, cbin))) return ST_INVALID_PARAMETER;
         *res = mod;
         if (!out) return ST_OK;
         if (cbout < mod) return ST_BUFFER_TOO_SMALL;
+        if (!tt_mem_writable(out, mod)) return ST_INVALID_PARAMETER;
     } else {
-        if (!k->priv || cbin < mod || !in) return ST_INVALID_PARAMETER;
+        if (!k->priv || cbin < mod || !in || !tt_mem_readable(in, mod)) return ST_INVALID_PARAMETER;
         cbin = mod;   /* Windows reads the modulus size */
         if (padding == RSA_PKCS1_OAEP_PADDING && !oi) return ST_INVALID_PARAMETER;
-        if (padding == RSA_NO_PADDING) { *res = mod; if (!out) return ST_OK; if (cbout < mod) return ST_BUFFER_TOO_SMALL; }
+        if (padding == RSA_NO_PADDING) {
+            *res = mod;
+            if (!out) return ST_OK;
+            if (cbout < mod) return ST_BUFFER_TOO_SMALL;
+            if (!tt_mem_writable(out, mod)) return ST_INVALID_PARAMETER;
+        }
+    }
+    if (padding == RSA_PKCS1_OAEP_PADDING && oi) {
+        if (!tt_mem_readable(oi, sizeof(oaep_info))) return ST_INVALID_PARAMETER;
+        if (oi->alg && !tt_safe_cwcsnlen(oi->alg, 128, nullptr)) return ST_INVALID_PARAMETER;
+        if (oi->cblabel && (!oi->label || !tt_mem_readable(oi->label, oi->cblabel))) return ST_INVALID_PARAMETER;
     }
     EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k->pk, NULL);
     NTSTATUS_ st = c && (enc ? EVP_PKEY_encrypt_init(c) : EVP_PKEY_decrypt_init(c)) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, padding) > 0 ? ST_OK : ST_INVALID_PARAMETER;
@@ -1495,6 +1518,7 @@ static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pa
     if (!st) {
         *res = (ULONG)n;
         if (out && cbout < n) st = ST_BUFFER_TOO_SMALL;
+        else if (out && n && !tt_mem_writable(out, n)) st = ST_INVALID_PARAMETER;
         else if (out) memcpy(out, tmp.data(), n);
     }
     OPENSSL_cleanse(tmp.data(), tmp.size());

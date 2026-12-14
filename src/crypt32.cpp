@@ -84,9 +84,11 @@ struct context {
 
 enum skind { SK_MEMORY, SK_COLLECTION, SK_REG, SK_FILE };
 struct sibling { struct store *s; DWORD flags, prio; };
+pthread_mutex_t store_table_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> *live_stores;
 struct store {
     DWORD magic = STORE_MAGIC;
-    LONG refs = 1;
+    LONG refs = 1, handles = 0;
     skind kind = SK_MEMORY;
     DWORD flags = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -98,14 +100,59 @@ struct store {
     bool readonly = false, permanent = false, tls_trust = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
     std::vector<prop> props;               /* CertSetStoreProperty */
+    store()
+    {
+        tt::ScopedLock l(store_table_lock);
+        if (!live_stores) live_stores = new std::unordered_set<void *>();
+        live_stores->insert(this);
+    }
 };
 
-store *as_store(const void *h) { if (!h || !tt_mem_readable(h, sizeof(store))) return nullptr; store *s = (store *)h; return s->magic == STORE_MAGIC ? s : nullptr; }
-/* a freed context fails the check (its magic is cleared): read after the free on purpose (no_sanitize_address: make asan) */
-__attribute__((no_sanitize_address)) context *as_ctx(const void *p) { if (!p || !tt_mem_readable(p, sizeof(context))) return nullptr; context *c = (context *)p; return c->magic == CTX_MAGIC ? c : nullptr; }
 void store_addref(store *s) { __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL); }
 void store_free(store *s);
-void store_release(store *s) { if (s && !s->permanent && !__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) store_free(s); }
+void store_release(store *s)
+{
+    if (!s || s->permanent) return;
+    bool drop = false;
+    {
+        tt::ScopedLock l(store_table_lock);
+        if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (live_stores) live_stores->erase(s);
+            drop = true;
+        }
+    }
+    if (drop) store_free(s);
+}
+store *store_grant_handle(store *s)
+{
+    if (s && !s->permanent) {
+        tt::ScopedLock l(store_table_lock);
+        s->handles++;
+    }
+    return s;
+}
+struct store_ref {
+    store *p;
+    explicit store_ref(store *s = nullptr) : p(s) {}
+    store_ref(const store_ref &) = delete;
+    store_ref &operator=(const store_ref &) = delete;
+    store_ref(store_ref &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~store_ref() { store_release(p); }
+    store *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    store *get() const { return p; }
+};
+store_ref as_store(const void *h)
+{
+    if (!h) return store_ref{};
+    tt::ScopedLock l(store_table_lock);
+    if (!live_stores || !live_stores->count((void *)h)) return store_ref{};
+    store *s = (store *)h;
+    if (!s->permanent) __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+    return store_ref(s);
+}
+/* a freed context fails the check (its magic is cleared): read after the free on purpose (no_sanitize_address: make asan) */
+__attribute__((no_sanitize_address)) context *as_ctx(const void *p) { if (!p || !tt_mem_readable(p, sizeof(context))) return nullptr; context *c = (context *)p; return c->magic == CTX_MAGIC ? c : nullptr; }
 
 void data_release(cdata *d)
 {
@@ -175,7 +222,8 @@ store *world()
     if (s) return s;
     store *n = new store(); n->permanent = true;
     if (__atomic_compare_exchange_n(&w, &s, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return n;
-    delete n;
+    n->permanent = false;
+    store_release(n);
     return s;
 }
 /* a new context (one outside reference) */
@@ -578,6 +626,7 @@ void store_free(store *s)
     if (s->hkey) api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")(s->hkey);
     if (s->hfile) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->hfile);
     tt::kill_magic(s->magic);
+    pthread_mutex_destroy(&s->lock);
     delete s;
 }
 
@@ -1203,7 +1252,7 @@ static WINAPI void *tt_CertOpenStore(const char *provider, DWORD enc, ULONG_PTR 
     DWORD err = 0;
     store *s = open_store(provider, enc, prov, flags, para, &err);
     if (!s) { tt_set_last_error(err); if (tt_debug) TT_TRACE("CertOpenStore(%p, %#x) failed: %#x\n", provider, flags, err); }
-    return s;
+    return store_grant_handle(s);
 }
 static WINAPI void *tt_CertOpenSystemStoreW(ULONG_PTR prov, const WCHAR *name)
 {
@@ -1220,16 +1269,36 @@ static WINAPI void *tt_CertOpenSystemStoreA(ULONG_PTR prov, const char *name)
     for (size_t i = 0; i < nlen; i++) if (name[i] == '\\' || name[i] == '/') return (void *)(intptr_t)fail(E_INVALIDARG_);
     return tt_CertOpenStore((const char *)9, 0, prov, 0x10000, name);
 }
-static WINAPI void *tt_CertDuplicateStore(void *h) { store *s = as_store(h); if (s) store_addref(s); return h; }
+static WINAPI void *tt_CertDuplicateStore(void *h)
+{
+    if (!h) return nullptr;
+    tt::ScopedLock l(store_table_lock);
+    if (!live_stores || !live_stores->count(h)) return h;
+    store *s = (store *)h;
+    if (!s->permanent) {
+        s->handles++;
+        __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+    }
+    return h;
+}
 static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
 {
     if (!h) return TRUE;
-    store *s = as_store(h);
-    if (!s) return fail(E_INVALIDARG_);
-    if (s == world()) return fail(0x8000FFFFu /* E_UNEXPECTED */);
-    if (s->permanent) return TRUE;
-    LONG left = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
-    if (!left) { store_free(s); return TRUE; }
+    store *w = world();
+    store *s = nullptr;
+    LONG left = 0;
+    {
+        tt::ScopedLock l(store_table_lock);
+        if (!live_stores || !live_stores->count(h)) return fail(E_INVALIDARG_);
+        s = (store *)h;
+        if (s == w) return fail(0x8000FFFFu /* E_UNEXPECTED */);
+        if (s->permanent) return TRUE;
+        if (s->handles <= 0) return fail(E_INVALIDARG_);
+        s->handles--;
+        left = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+        if (left == 0) live_stores->erase(s);
+    }
+    if (left == 0) { store_free(s); return TRUE; }
     if (flags & CLOSE_CHECK) return fail(E_PENDING_CLOSE);
     return TRUE;
 }
@@ -1238,7 +1307,7 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
 static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const void *para)
 {
     if (ctrl < 1 || ctrl > 5) return fail(ERROR_CALL_NOT_IMPLEMENTED);
-    store *s = as_store(h);
+    store_ref s = as_store(h);
     if (!s) return fail(ERROR_INVALID_HANDLE);
     switch (ctrl) {
     case 1: /* CERT_STORE_CTRL_RESYNC */
@@ -1246,7 +1315,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
             std::vector<context *> old;
             { tt::ScopedLock l(s->lock); old.swap(s->items); }
             for (context *c : old) { bool f; { tt::ScopedLock l(s->lock); c->in_store = false; f = !__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE); } if (f) ctx_free(c); }
-            reg_load(s);
+            reg_load(s.get());
             trust_changed();
             if (s->tls_trust) tls_trust_changed();
         }
@@ -1256,7 +1325,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
         if (s->kind == SK_MEMORY) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         if (s->kind == SK_FILE) {
             if ((s->flags & OPEN_READONLY) || !s->commit) return fail(ERROR_CALL_NOT_IMPLEMENTED);
-            if (s->dirty || (flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */)) file_save(s);
+            if (s->dirty || (flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */)) file_save(s.get());
             return TRUE;
         }
         if (s->kind == SK_COLLECTION) {
@@ -1276,23 +1345,23 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
 }
 static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flags, DWORD prio)
 {
-    store *c = as_store(coll);
+    store_ref c = as_store(coll);
     if (!c || c->kind != SK_COLLECTION) return fail(E_INVALIDARG_);
     if (!sib) return TRUE;
-    store *s = as_store(sib);
+    store_ref s = as_store(sib);
     if (!s) return fail(E_INVALIDARG_);
-    if (c == s) return TRUE;
-    coll_add(c, s, flags, prio);
+    if (c.get() == s.get()) return TRUE;
+    coll_add(c.get(), s.get(), flags, prio);
     return TRUE;
 }
 static WINAPI void tt_CertRemoveStoreFromCollection(void *coll, void *sib)
 {
-    store *c = as_store(coll), *s = as_store(sib);
+    store_ref c = as_store(coll), s = as_store(sib);
     if (!c || !s || c->kind != SK_COLLECTION) return;
     store *drop = nullptr;
     {
         tt::ScopedLock l(c->lock);
-        for (auto it = c->sibs.begin(); it != c->sibs.end(); ++it) if (it->s == s) { drop = s; c->sibs.erase(it); break; }
+        for (auto it = c->sibs.begin(); it != c->sibs.end(); ++it) if (it->s == s.get()) { drop = s.get(); c->sibs.erase(it); break; }
     }
     store_release(drop);
 }
@@ -1300,7 +1369,7 @@ static WINAPI void tt_CertRemoveStoreFromCollection(void *coll, void *sib)
 static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const void *data)
 {
     (void)flags;
-    store *s = as_store(h);
+    store_ref s = as_store(h);
     if (!s) return fail(E_INVALIDARG_);
     tt::ScopedLock l(s->lock);
     for (auto it = s->props.begin(); it != s->props.end(); ++it) if (it->id == id) { s->props.erase(it); break; }
@@ -1309,7 +1378,7 @@ static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const
 }
 static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *len)
 {
-    store *s = as_store(h);
+    store_ref s = as_store(h);
     if (!s || !len) return fail(E_INVALIDARG_);
     if (id == 14 /* CERT_ACCESS_STATE_PROP_ID */) {
         DWORD v = s->access;
@@ -1363,7 +1432,7 @@ static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, D
         *out = nullptr;
     }
     if (n > 0 && (!der || !tt_mem_readable(der, n))) return fail(0xC0000005u);
-    store *s = h ? as_store(h) : nullptr;
+    store_ref s = h ? as_store(h) : store_ref{};
     if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) {
         DWORD e = (t != CT_CTL && enc != 0) ? (DWORD)ERROR_FILE_NOT_FOUND : (t == CT_CTL && enc != 0) ? (DWORD)ERROR_INVALID_DATA : (DWORD)E_INVALIDARG_;
         if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)e);
@@ -1392,7 +1461,7 @@ static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, D
         return TRUE;
     }
     context *c = nullptr;
-    BOOL r = store_add(s, d, nullptr, nullptr, disp, out ? &c : nullptr);
+    BOOL r = store_add(s.get(), d, nullptr, nullptr, disp, out ? &c : nullptr);
     data_release(d);
     if (!r) {
         if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)tt_get_last_error());
@@ -1410,7 +1479,7 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
         if (!tt_mem_writable(out, sizeof(*out))) return fail(E_INVALIDARG_);
         *out = nullptr;
     }
-    store *s = h ? as_store(h) : nullptr;
+    store_ref s = h ? as_store(h) : store_ref{};
     context *c = as_ctx(pub);
     if (pub && !c) {
         if (!tt_mem_readable(pub, sizeof(CERT_CONTEXT))) return fail(0xC0000005u);
@@ -1445,7 +1514,7 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
     cdata *d = link ? c->d : data_from_der(t, c->d->der.data(), (DWORD)c->d->der.size(), &err);
     if (!d) return fail(err ? err : E_ASN1_CORRUPT);
     context *res = nullptr;
-    BOOL r = store_add(s, d, link ? nullptr : c->p, link ? ctx_target(c) : nullptr, disp, out ? &res : nullptr);
+    BOOL r = store_add(s.get(), d, link ? nullptr : c->p, link ? ctx_target(c) : nullptr, disp, out ? &res : nullptr);
     if (!link) data_release(d);
     if (!r) {
         if (tt_debug) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)tt_get_last_error());
@@ -1469,13 +1538,13 @@ static const void *enum_ctx(ctype t, void *h, const void *prev_pub)
         if (prev) ctx_release(prev);
         return (void *)(intptr_t)fail(E_NOT_FOUND);
     }
-    store *s = as_store(h);
+    store_ref s = as_store(h);
     if (!s) {
         if (prev) ctx_release(prev);
         return (void *)(intptr_t)fail(E_INVALIDARG_);
     }
-    if (prev && prev->st != s) { ctx_release(prev); return (void *)(intptr_t)fail(E_INVALIDARG_); }
-    context *n = enum_next(s, t, prev);
+    if (prev && prev->st != s.get()) { ctx_release(prev); return (void *)(intptr_t)fail(E_INVALIDARG_); }
+    context *n = enum_next(s.get(), t, prev);
     if (prev) ctx_release(prev);
     if (!n) return (void *)(intptr_t)fail(E_NOT_FOUND);
     return &n->pub;
@@ -1888,7 +1957,7 @@ static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DW
     if (out) *out = nullptr;
     if (type_out) *type_out = 0;
     if (!d || !n) return fail(1100 /* ERROR_END_OF_MEDIA */);
-    store *s = h ? as_store(h) : nullptr;
+    store_ref s = h ? as_store(h) : store_ref{};
     if (h && !s) return fail(E_INVALIDARG_);
     ctype t; cdata *cd; std::vector<prop> props; DWORD err = 0;
     if (!parse_element(d, n, nullptr, &t, &cd, props, &err, types)) return fail(err == ERROR_INVALID_DATA ? E_FILE_ERROR : err);
@@ -1897,7 +1966,7 @@ static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DW
     p->list = props;
     context *res = nullptr;
     BOOL r;
-    if (s) r = store_add(s, cd, p, nullptr, disp, out ? &res : nullptr);
+    if (s) r = store_add(s.get(), cd, p, nullptr, disp, out ? &res : nullptr);
     else { r = TRUE; if (out) { __atomic_add_fetch(&cd->refs, 1, __ATOMIC_ACQ_REL); __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL); res = ctx_new(cd, p, nullptr); } }
     props_release(p); data_release(cd);
     if (r) { if (type_out) *type_out = (DWORD)t + 1; if (out && res) *out = &res->pub; }
@@ -1906,12 +1975,12 @@ static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DW
 static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void *para, DWORD flags)
 {
     (void)flags;
-    store *s = as_store(h);
+    store_ref s = as_store(h);
     if (!s || !para) return fail(E_INVALIDARG_);
     std::vector<BYTE> d;
     switch (as) {
-    case 1: d = store_serialized(s); break;                       /* CERT_STORE_SAVE_AS_STORE */
-    case 2: if (!(enc & 0x10000)) return fail(E_INVALIDARG_); d = store_pkcs7(s); break;   /* PKCS7 */
+    case 1: d = store_serialized(s.get()); break;                       /* CERT_STORE_SAVE_AS_STORE */
+    case 2: if (!(enc & 0x10000)) return fail(E_INVALIDARG_); d = store_pkcs7(s.get()); break;   /* PKCS7 */
     default: return fail(E_INVALIDARG_);                          /* PKCS12: PFXExportCertStoreEx */
     }
     switch (to) {
@@ -1970,22 +2039,22 @@ namespace cr {
 const CERT_CONTEXT *cert_create(const BYTE *der, size_t n) { return tt_CertCreateCertificateContext(1, der, (DWORD)n); }
 X509 *cert_x509(const CERT_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d->x : nullptr; }
 X509_CRL *crl_x509(const CRL_CONTEXT *c) { context *x = as_ctx(c); return x ? x->d->crl : nullptr; }
-void *store_new_memory() { return new store(); }
+void *store_new_memory() { return store_grant_handle(new store()); }
 bool store_add_der(void *s, const BYTE *der, size_t n) { return tt_CertAddEncodedCertificateToStore(s, 1, der, (DWORD)n, ADD_USE_EXISTING, nullptr); }
-void *system_store_open(const char *name) { DWORD e; return system_store(LOC_CU, name, OPEN_READONLY, &e); }
-void *system_store_open_loc(const char *name, bool machine) { DWORD e; return system_store(machine ? LOC_LM : LOC_CU, name, OPEN_READONLY, &e); }
+void *system_store_open(const char *name) { DWORD e; return store_grant_handle(system_store(LOC_CU, name, OPEN_READONLY, &e)); }
+void *system_store_open_loc(const char *name, bool machine) { DWORD e; return store_grant_handle(system_store(machine ? LOC_LM : LOC_CU, name, OPEN_READONLY, &e)); }
 std::vector<const CERT_CONTEXT *> store_certs(void *h)
 {
     std::vector<const CERT_CONTEXT *> v;
-    store *s = as_store(h);
-    if (s) for (context *c : all_of(s, CT_CERT)) v.push_back(&c->pub.cert);
+    store_ref s = as_store(h);
+    if (s) for (context *c : all_of(s.get(), CT_CERT)) v.push_back(&c->pub.cert);
     return v;
 }
 std::vector<const CRL_CONTEXT *> store_crls(void *h)
 {
     std::vector<const CRL_CONTEXT *> v;
-    store *s = as_store(h);
-    if (s) for (context *c : all_of(s, CT_CRL)) v.push_back(&c->pub.crl);
+    store_ref s = as_store(h);
+    if (s) for (context *c : all_of(s.get(), CT_CRL)) v.push_back(&c->pub.crl);
     return v;
 }
 void cert_free(const CERT_CONTEXT *c) { tt_CertFreeCertificateContext(c); }
@@ -2003,22 +2072,22 @@ bool cert_get_prop(const CERT_CONTEXT *c, DWORD id, std::vector<BYTE> &out)
 bool cert_same(const CERT_CONTEXT *a, const CERT_CONTEXT *b) { return a && b && a->cbCertEncoded == b->cbCertEncoded && !memcmp(a->pbCertEncoded, b->pbCertEncoded, a->cbCertEncoded); }
 bool store_has_cert(void *h, const CERT_CONTEXT *c)
 {
-    store *s = as_store(h); context *x = as_ctx(c);
+    store_ref s = as_store(h); context *x = as_ctx(c);
     if (!s || !x) return false;
-    for (context *e = enum_next(s, CT_CERT, nullptr); e; ) {
+    for (context *e = enum_next(s.get(), CT_CERT, nullptr); e; ) {
         bool m = !memcmp(data_sha1(e->d), data_sha1(x->d), 20);
         if (m) { ctx_release(e); return true; }
-        e = [&] { context *n = enum_next(s, CT_CERT, e); ctx_release(e); return n; }();
+        e = [&] { context *n = enum_next(s.get(), CT_CERT, e); ctx_release(e); return n; }();
     }
     return false;
 }
 const CERT_CONTEXT *store_find_cert(void *h, const CERT_CONTEXT *c)
 {
-    store *s = as_store(h); context *x = as_ctx(c);
+    store_ref s = as_store(h); context *x = as_ctx(c);
     if (!s || !x) return nullptr;
-    for (context *e = enum_next(s, CT_CERT, nullptr); e; ) {
+    for (context *e = enum_next(s.get(), CT_CERT, nullptr); e; ) {
         if (!memcmp(data_sha1(e->d), data_sha1(x->d), 20)) return &e->pub.cert;
-        e = [&] { context *n = enum_next(s, CT_CERT, e); ctx_release(e); return n; }();
+        e = [&] { context *n = enum_next(s.get(), CT_CERT, e); ctx_release(e); return n; }();
     }
     return nullptr;
 }
@@ -2044,11 +2113,15 @@ void trust_changed()
         trust_gen.fetch_add(1, std::memory_order_acq_rel);
 }
 unsigned trust_generation() { return trust_gen.load(std::memory_order_acquire); }
-bool store_is(void *h) { return as_store(h) != nullptr; }
+bool store_is(void *h) { return (bool)as_store(h); }
 bool cert_is(const CERT_CONTEXT *c) { context *x = as_ctx(c); return x && x->d->type == CT_CERT; }
 void *store_dup(void *h) { return tt_CertDuplicateStore(h); }
-void *store_collection() { return collection_new(); }
-void store_coll_add(void *coll, void *s) { if (as_store(coll) && as_store(s)) coll_add(as_store(coll), as_store(s), 0, 0); }
+void *store_collection() { return store_grant_handle(collection_new()); }
+void store_coll_add(void *coll, void *s)
+{
+    store_ref c = as_store(coll), b = as_store(s);
+    if (c && b) coll_add(c.get(), b.get(), 0, 0);
+}
 }
 
 /* ================================================================== unified TLS trust store */

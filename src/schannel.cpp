@@ -399,7 +399,7 @@ static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_g
                 } else {
                     SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:RSA+AESGCM:@SECLEVEL=1");
                 }
-                SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+                SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS);
                 X509_STORE_up_ref(shared_root_store);
                 SSL_CTX_set_cert_store(ctx, shared_root_store);
                 SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
@@ -647,14 +647,38 @@ SECURITY_STATUS verify_error(SSL *ssl)
     default: return SEC_E_CERT_UNKNOWN;
     }
 }
-/* the TLS record's fixed overhead for the negotiated cipher: header part and trailer part */
+/* the TLS record's overhead for the negotiated cipher: header part and upper-bound trailer part */
 void record_overhead(SSL *ssl, ULONG *hdr, ULONG *trl)
 {
     const SSL_CIPHER *c = SSL_get_current_cipher(ssl);
-    bool tls13 = SSL_version(ssl) == TLS1_3_VERSION;
+    int ver = SSL_version(ssl);
+    if (ver == TLS1_3_VERSION) {
+        *hdr = 5;
+        *trl = 17;   /* 16-byte AEAD tag + 1-byte inner content type */
+        return;
+    }
+    int cnid = c ? SSL_CIPHER_get_cipher_nid(c) : NID_undef;
+    const EVP_CIPHER *ec = cnid != NID_undef ? EVP_get_cipherbynid(cnid) : nullptr;
+    if (ec && EVP_CIPHER_get_mode(ec) == EVP_CIPH_CBC_MODE) {
+        ULONG blk = (ULONG)EVP_CIPHER_get_block_size(ec);
+        if (!blk) blk = 16;
+        int dnid = SSL_CIPHER_get_digest_nid(c);
+        const EVP_MD *md = dnid != NID_undef ? EVP_get_digestbynid(dnid) : nullptr;
+        ULONG mac = md ? (ULONG)EVP_MD_get_size(md) : 48;
+        *hdr = 5 + (ver >= TLS1_1_VERSION ? blk : 0);   /* TLS 1.1/1.2 CBC explicit IV */
+        *trl = mac + blk;                                /* MAC + block padding */
+        return;
+    }
+    if (ec && !(EVP_CIPHER_get_flags(ec) & EVP_CIPH_FLAG_AEAD_CIPHER)) {
+        int dnid = SSL_CIPHER_get_digest_nid(c);
+        const EVP_MD *md = dnid != NID_undef ? EVP_get_digestbynid(dnid) : nullptr;
+        *hdr = 5;
+        *trl = md ? (ULONG)EVP_MD_get_size(md) : 20;
+        return;
+    }
     bool chacha = c && strstr(SSL_CIPHER_get_name(c), "CHACHA20");
-    *hdr = 5 + (tls13 || chacha ? 0 : 8);   /* TLS 1.2 AES-GCM: explicit 8-byte nonce */
-    *trl = 16 + (tls13 ? 1 : 0);            /* tag (+ TLS 1.3's inner content type) */
+    *hdr = 5 + (chacha ? 0 : 8);   /* TLS 1.2 AES-GCM/CCM: explicit 8-byte nonce */
+    *trl = 16;                      /* AEAD tag */
 }
 /* Tracked context-buffer allocator so FreeContextBuffer safely ignores double-frees & foreign pointers */
 static pthread_mutex_t ctx_buf_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1014,6 +1038,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             SSL_CTX_set_max_proto_version(c->ssl_ctx, c->max_ver);
             SSL_CTX_set_security_level(c->ssl_ctx, 0);
             SSL_CTX_set_cipher_list(c->ssl_ctx, "DEFAULT:@SECLEVEL=0");
+            SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS);
             SSL_CTX_set_alpn_select_cb(c->ssl_ctx, alpn_select_cb, nullptr);
             if ((srv_cert && SSL_CTX_use_certificate(c->ssl_ctx, srv_cert) != 1) ||
                 (srv_pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, srv_pkey) != 1)) {
@@ -1861,6 +1886,7 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
     if (c->manual) accept_peer(c.get());
     SecBuffer *hb = find(d, SECBUFFER_STREAM_HEADER), *db = find(d, SECBUFFER_DATA), *tb = find(d, SECBUFFER_STREAM_TRAILER);
     if (!hb || !db || !tb) return SEC_E_INVALID_TOKEN;
+    if (!tt_mem_writable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer))) return SEC_E_INVALID_TOKEN;
     if (!hb->pvBuffer || !tb->pvBuffer || (db->cbBuffer && !db->pvBuffer)) return SEC_E_INVALID_TOKEN;
     ULONG hdr, trl; record_overhead(c->ssl, &hdr, &trl);
     if (db->cbBuffer > 16384) return SEC_E_INVALID_PARAMETER;
@@ -1870,6 +1896,9 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
         tb->cbBuffer = 0;
         return SEC_E_OK;
     }
+    if (!tt_mem_writable(hb->pvBuffer, hdr) || !tt_mem_writable(tb->pvBuffer, trl) ||
+        !tt_mem_writable(db->pvBuffer, db->cbBuffer))
+        return SEC_E_INVALID_TOKEN;
     ERR_clear_error();
     int r = SSL_write(c->ssl, db->pvBuffer, (int)db->cbBuffer);
     if (r <= 0) {
@@ -1879,14 +1908,20 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
         return SEC_E_INTERNAL_ERROR;
     }
     size_t n = BIO_ctrl_pending(c->wb);
-    if (n != hdr + db->cbBuffer + trl) {
+    if (n < (size_t)hdr + db->cbBuffer || n - hdr - db->cbBuffer > tb->cbBuffer) {
         BIO_reset(c->wb);
-        tt_log("Schannel: record layout %zu != %u+%u+%u\n", n, hdr, db->cbBuffer, trl);
+        tt_log("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, db->cbBuffer, tb->cbBuffer);
         return SEC_E_INTERNAL_ERROR;
+    }
+    ULONG actual_trl = (ULONG)(n - hdr - db->cbBuffer);
+    if (actual_trl > trl && !tt_mem_writable(tb->pvBuffer, actual_trl)) {
+        BIO_reset(c->wb);
+        return SEC_E_INVALID_TOKEN;
     }
     BIO_read(c->wb, hb->pvBuffer, (int)hdr); hb->cbBuffer = hdr;
     if (db->cbBuffer) BIO_read(c->wb, db->pvBuffer, (int)db->cbBuffer);
-    BIO_read(c->wb, tb->pvBuffer, (int)trl); tb->cbBuffer = trl;
+    if (actual_trl) BIO_read(c->wb, tb->pvBuffer, (int)actual_trl);
+    tb->cbBuffer = actual_trl;
     return SEC_E_OK;
 }
 
@@ -1901,14 +1936,17 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
     }
     SecBuffer *db = find(d, SECBUFFER_DATA);
     if (!db || !db->pvBuffer) return SEC_E_INVALID_TOKEN;
+    if (!tt_mem_writable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer))) return SEC_E_INVALID_TOKEN;
     uint8_t *p = (uint8_t *)db->pvBuffer;
     size_t total = db->cbBuffer, need;
+    if (total > 64u * 1024u * 1024u || (total && !tt_mem_readable(p, total))) return SEC_E_INVALID_TOKEN;
     size_t len = first_record(p, total, &need);
     if (!len) {
         for (ULONG i = 0; i < d->cBuffers; i++) if (btype(d->pBuffers[i]) == SECBUFFER_EMPTY) { d->pBuffers[i].BufferType = SECBUFFER_MISSING; d->pBuffers[i].cbBuffer = (ULONG)need; break; }
         return SEC_E_INCOMPLETE_MESSAGE;
     }
     if (d->cBuffers < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
+    if (!tt_mem_writable(p, len)) return SEC_E_INVALID_TOKEN;
     if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
     BIO_write(c->rb, p, (int)len);
     uint8_t plain[16384 + 256];

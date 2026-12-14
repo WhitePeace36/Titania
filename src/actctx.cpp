@@ -1694,19 +1694,31 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
 }
 static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
 {
-    if (!a || a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXW_) || (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXW_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!tt_mem_readable(a, a->cbSize)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXW_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (a->lpSource && !tt_safe_cwcsnlen(a->lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCWSTR res = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize > offsetof(ACTCTXW_, lpResourceName) ? a->lpResourceName : nullptr;
+    if (res && ((uintptr_t)res >> 16) && !tt_safe_cwcsnlen(res, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     return create(a->lpSource, mod, mod ? a->hModule : nullptr, res);
 }
 static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
-    if (!a || a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXA_) || (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXA_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!tt_mem_readable(a, a->cbSize)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXA_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    WCHAR *src = a->lpSource ? tt_acp2w(a->lpSource, -1) : nullptr;
+    if (a->lpSource && !tt_safe_cstrnlen(a->lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCSTR resa = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize > offsetof(ACTCTXA_, lpResourceName) ? a->lpResourceName : nullptr;
+    if (resa && ((uintptr_t)resa >> 16) && !tt_safe_cstrnlen(resa, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    WCHAR *src = a->lpSource ? tt_acp2w(a->lpSource, -1) : nullptr;
     WCHAR *res = resa && ((uintptr_t)resa >> 16) ? tt_acp2w(resa, -1) : (WCHAR *)resa;
     HANDLE h = create(src, mod, mod ? a->hModule : nullptr, res);
     if (resa && ((uintptr_t)resa >> 16)) free(res);
@@ -1726,6 +1738,7 @@ static WINAPI BOOL tt_ZombifyActCtx(HANDLE h)
 static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
 {
     if (!cookie) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(cookie, sizeof *cookie)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     actctx *c = ctx_ref(h);   /* NULL activates the process default (no context); the frame's reference */
     if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!act_stack) act_stack = (act_frame *)calloc(ACT_FRAMES, sizeof(act_frame));
@@ -1752,6 +1765,7 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
 static WINAPI BOOL tt_GetCurrentActCtx(HANDLE *h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(h, sizeof *h)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
     if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
     *h = (HANDLE)c;

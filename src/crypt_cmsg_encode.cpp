@@ -462,7 +462,9 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         break;
     }
     }
-    return m.release();
+    msg_t *r = m.release();
+    msg_register(r);
+    return r;
 }
 
 /* ================================================================== CryptMsgUpdate */
@@ -583,9 +585,9 @@ bool decode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
 }
 WINAPI BOOL tt_cmsg::tt_CryptMsgUpdate(void *h, const BYTE *d, DWORD n, BOOL final)
 {
-    msg_t *m = as_msg(h);
+    msg_ref m(msg_get(h));
     if (!m) return fail(E_INVALIDARG_);
-    return m->encode ? encode_update(m, d, n, final) : decode_update(m, d, n, final);
+    return m->encode ? encode_update(m.get(), d, n, final) : decode_update(m.get(), d, n, final);
 }
 
 /* ================================================================== CryptMsgOpenToDecode */
@@ -598,33 +600,16 @@ WINAPI void *tt_cmsg::tt_CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD type
     m->flags = flags; m->type = m->open_type = type;
     if (stream) { m->streamed = true; m->si = *(const STREAM_INFO_ *)stream; }
     if (flags & F_RELEASE) m->release_prov = prov;
+    msg_register(m);
     return m;
 }
 WINAPI void *tt_cmsg::tt_CryptMsgDuplicate(void *h)
 {
-    msg_t *m = as_msg(h);
-    if (m) __atomic_add_fetch(&m->refs, 1, __ATOMIC_ACQ_REL);
-    return h;
+    return msg_dup(h);
 }
 WINAPI BOOL tt_cmsg::tt_CryptMsgClose(void *h)
 {
-    msg_t *m = as_msg(h);
-    if (!m) return TRUE;
-    if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) > 0) return TRUE;
-    typedef BOOL (WINAPI *rel_t)(ULONG_PTR, DWORD);
-    auto release = [](ULONG_PTR p) {
-        if (!p) return;
-        if (ncrypt_is_key(p)) api<LONG (WINAPI *)(ULONG_PTR)>("ncrypt", "NCryptFreeObject")(p);
-        else if (capi_is_prov(p)) api<rel_t>("advapi32", "CryptReleaseContext")(p, 0);
-    };
-    /* each handle once (bug guard: signers sharing a provider would release it twice) */
-    std::vector<ULONG_PTR> rel(m->release_provs);
-    if (m->release_prov) rel.push_back(m->release_prov);
-    std::sort(rel.begin(), rel.end());
-    rel.erase(std::unique(rel.begin(), rel.end()), rel.end());
-    for (ULONG_PTR p : rel) release(p);
-    tt::kill_magic(m->magic);
-    delete m;
+    msg_close_handle(h);
     return TRUE;
 }
 

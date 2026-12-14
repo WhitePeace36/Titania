@@ -13,6 +13,7 @@
  * DES, DESX and MD4 come from OpenSSL's legacy provider in a private library context
  * (cr::legacy_libctx), MD2 and RC4 are implemented here. */
 #include <atomic>
+#include <unordered_set>
 
 namespace {
 
@@ -54,17 +55,24 @@ template <class T> struct pooled {
 /* handles below 64 KiB are never objects: the pseudo-handles (BCRYPT_*_ALG_HANDLE, small values
  * ending in 1) or garbage (bug: BCRYPT_SHA256_ALG_HANDLE and friends crashed every function) */
 bool small_handle(const void *h) { return (uintptr_t)h < 0x10000; }
-void publish(cng_obj *o, DWORD magic) { o->magic.store(magic, std::memory_order_release); }
+pthread_mutex_t cng_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> *cng_handles;
+void publish(cng_obj *o, DWORD magic)
+{
+    tt::ScopedLock l(cng_handle_lock);
+    if (!cng_handles) cng_handles = new std::unordered_set<void *>();
+    o->magic.store(magic, std::memory_order_release);
+    cng_handles->insert(o);
+}
 /* a counted reference to the object behind h if it is a live object of that type */
 template <class T> T *obj_get(void *h, DWORD magic)
 {
     if (small_handle(h) || ((uintptr_t)h & 3)) return nullptr;
+    tt::ScopedLock l(cng_handle_lock);
+    if (!cng_handles || !cng_handles->count(h)) return nullptr;
     T *o = (T *)h;
     if (o->magic.load(std::memory_order_acquire) != magic) return nullptr;
-    if (o->immortal) return o;
-    LONG r = o->refs.load(std::memory_order_relaxed);
-    do { if (r <= 0) return nullptr; } while (!o->refs.compare_exchange_weak(r, r + 1, std::memory_order_acq_rel));
-    if (o->magic.load(std::memory_order_acquire) != magic) { if (o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete o; return nullptr; }
+    if (!o->immortal) o->refs.fetch_add(1, std::memory_order_relaxed);
     return o;
 }
 template <class T> void obj_put(T *o) { if (o && !o->immortal && o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete o; }
@@ -73,9 +81,17 @@ template <class T> void obj_ref(T *o) { if (!o->immortal) o->refs.fetch_add(1, s
 template <class T> bool obj_destroy(void *h, DWORD magic)
 {
     if (small_handle(h) || ((uintptr_t)h & 3)) return false;
-    T *o = (T *)h;
-    DWORD m = magic;
-    if (o->immortal || !o->magic.compare_exchange_strong(m, 0, std::memory_order_acq_rel)) return false;
+    T *o;
+    {
+        tt::ScopedLock l(cng_handle_lock);
+        if (!cng_handles) return false;
+        auto it = cng_handles->find(h);
+        if (it == cng_handles->end()) return false;
+        o = (T *)h;
+        if (o->immortal || o->magic.load(std::memory_order_acquire) != magic) return false;
+        o->magic.store(0, std::memory_order_release);
+        cng_handles->erase(it);
+    }
     obj_put(o);
     return true;
 }
@@ -485,10 +501,13 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     void *z = nullptr; memcpy(out, &z, sizeof z);
-    if (!id || !*id) return ST_INVALID_PARAMETER;
+    if (!id || !tt_safe_cwcsnlen(id, 256, nullptr) || !*id) return ST_INVALID_PARAMETER;
     if (flags & ~(0x8u | 0x20u | 0x40u)) return ST_INVALID_PARAMETER;
     /* the primitive provider is the only one: "Microsoft Primitive Provider" (or NULL) */
-    if (impl && *impl && !wieq(impl, "Microsoft Primitive Provider")) return ST_NOT_FOUND;
+    if (impl) {
+        if (!tt_safe_cwcsnlen(impl, 256, nullptr)) return ST_INVALID_PARAMETER;
+        if (*impl && !wieq(impl, "Microsoft Primitive Provider")) return ST_NOT_FOUND;
+    }
     /* other supported flags (BCRYPT_PROV_DISPATCH, BCRYPT_MULTI_FLAG) have no effect here */
     std::string n = wstr8(id);
     /* names are matched exactly as Windows does (case-insensitive is not documented, but apps rely on
@@ -507,7 +526,8 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
 static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
 {
     NTSTATUS_ st = open_alg(out, id, impl, flags);
-    if (tt_debug) TT_TRACE("BCryptOpenAlgorithmProvider(%s, flags %#x) -> %#x\n", wstr8(id).c_str(), flags, (unsigned)st);
+    if (tt_debug) TT_TRACE("BCryptOpenAlgorithmProvider(%s, flags %#x) -> %#x\n",
+                           (id && tt_safe_cwcsnlen(id, 256, nullptr)) ? wstr8(id).c_str() : "<bad>", flags, (unsigned)st);
     return st;
 }
 /* closing drops the handle's reference: keys made from the provider keep it alive */
@@ -530,7 +550,7 @@ static WINAPI NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG 
         if (!pa || pa->d->cls != CLS_RNG) return ST_INVALID_HANDLE;
         if (flags & ~0x3u) return ST_INVALID_PARAMETER;
     }
-    if (!buf) return ST_INVALID_PARAMETER;   /* even for 0 bytes (Wine's tests record it) */
+    if (!buf || (n && !tt_mem_writable(buf, n))) return ST_INVALID_PARAMETER;   /* even for 0 bytes (Wine's tests record it) */
     for (ULONG got = 0; got < n;) {   /* getrandom returns at most 32 MiB at a time */
         ssize_t r = getrandom(buf + got, (size_t)(n - got), 0);
         if (r < 0) { if (errno == EINTR) continue; return ST_UNSUCCESSFUL; }
@@ -538,7 +558,7 @@ static WINAPI NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG 
     }
     return ST_OK;
 }
-static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on) return ST_INVALID_PARAMETER; *on = FALSE; return ST_OK; }
+static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on || !tt_mem_writable(on, sizeof *on)) return ST_INVALID_PARAMETER; *on = FALSE; return ST_OK; }
 
 static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
@@ -546,7 +566,7 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     void *z = nullptr; memcpy(out, &z, sizeof z);
     if (flags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */) return ST_INVALID_PARAMETER;
-    if (cbsecret && !secret) return ST_INVALID_PARAMETER;
+    if (cbsecret && (!secret || !tt_mem_readable(secret, cbsecret))) return ST_INVALID_PARAMETER;
     if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;   /* the caller's object buffer must hold the object */
     bool mac = a->d->hash == H_AES_CMAC || a->d->hash == H_AES_GMAC;
     if (mac && cbsecret != 16 && cbsecret != 24 && cbsecret != 32) return ST_INVALID_PARAMETER;
@@ -572,7 +592,7 @@ static WINAPI NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, UL
 static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n)
 {
     if (x->done) return ST_INVALID_PARAMETER;   /* a finished single-use hash */
-    if (n && !in) return ST_INVALID_PARAMETER;
+    if (n && (!in || !tt_mem_readable(in, n))) return ST_INVALID_PARAMETER;
     if (!n) return ST_OK;
     if (x->mac) return x->mac_started && EVP_MAC_update(x->mac, in, n) ? ST_OK : ST_INVALID_PARAMETER;
     if (x->d->hash == H_AES_GMAC) return ST_INVALID_PARAMETER;   /* no nonce yet */
@@ -587,7 +607,7 @@ static WINAPI NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, ULONG flag
 }
 static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
 {
-    if (!out || cb != x->size()) return ST_INVALID_PARAMETER;
+    if (!out || cb != x->size() || (cb && !tt_mem_writable(out, cb))) return ST_INVALID_PARAMETER;
     if (x->done) return ST_INVALID_PARAMETER;
     bool ok;
     if (x->mac) { size_t l = 0; ok = x->mac_started && EVP_MAC_final(x->mac, out, &l, cb); }
@@ -614,7 +634,7 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, U
     (void)flags;
     ref<cng_hash> x(hash_get(h));
     if (!x) return ST_INVALID_HANDLE;
-    if (!out) return ST_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     if (obj && cbobj < x->d->object_len) return ST_BUFFER_TOO_SMALL;
     cng_hash *n = new cng_hash();
     n->d = x->d; n->hmac = x->hmac; n->reusable = x->reusable; n->done = x->done; n->k0 = x->k0;
@@ -632,8 +652,8 @@ static WINAPI NTSTATUS_ tt_BCryptHash(void *alg, BYTE *secret, ULONG cbsecret, B
     ref<cng_alg> held(small_handle(alg) ? nullptr : alg_get(alg));
     cng_alg *a = small_handle(alg) ? pseudo_alg((uintptr_t)alg) : held.get();
     if (!a || a->d->cls != CLS_HASH) return ST_INVALID_HANDLE;
-    if ((cbin && !in) || (cbsecret && !secret)) return ST_INVALID_PARAMETER;
-    if (!out || cbout != a->d->hash_len) return ST_INVALID_PARAMETER;
+    if ((cbin && (!in || !tt_mem_readable(in, cbin))) || (cbsecret && (!secret || !tt_mem_readable(secret, cbsecret)))) return ST_INVALID_PARAMETER;
+    if (!out || cbout != a->d->hash_len || !tt_mem_writable(out, cbout)) return ST_INVALID_PARAMETER;
     if (secret && !a->hmac && a->d->hash != H_AES_CMAC && a->d->hash != H_AES_GMAC) return ST_INVALID_PARAMETER;   /* a key for a plain hash */
     const EVP_MD *md = !a->hmac ? md_of(a->d->hash) : nullptr;
     if (md && a->d->hash != H_MD4) {

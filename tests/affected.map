@@ -1924,3 +1924,18 @@ src/winmm_wave.cpp        ^(winmm|wave_868|wave_944|wave_948|wave_959)\b
 src/audio.cpp             ^(audio|wave_959)\b
 src/wic.cpp               ^(wic|wic_conf_603|wave_899|wave_955|wave_959)\b
 src/wic_formats.cpp       ^(wic|wic_conf_603|wave_959)\b
+
+# Wave 960: Audit #4 P0/P1 Crypto / Schannel / ActCtx Hardening
+tests/wave_960.c          ^wave_960\b
+src/crypto.cpp            ^(bcrypt|ncrypt|crypt32|wave_910|wave_936|wave_950|wave_960)\b
+src/crypto_cng.inc        ^(bcrypt|ncrypt|wave_910|wave_936|wave_950|wave_960)\b
+src/crypto_cng_sym.inc    ^(bcrypt|ncrypt|wave_910|wave_936|wave_950|wave_960)\b
+src/crypto_cng_asym.inc   ^(bcrypt|ncrypt|wave_910|wave_936|wave_950|wave_960)\b
+src/crypto_cng_props.inc  ^(bcrypt|ncrypt|wave_910|wave_936|wave_950|wave_960)\b
+src/crypt32.cpp           ^(crypt32|wave_936|wave_950|wave_954|wave_960)\b
+src/crypt_cmsg.cpp        ^(crypt32|wave_936|wave_954|wave_960)\b
+src/crypt_cmsg_encode.cpp ^(crypt32|wave_936|wave_954|wave_960)\b
+src/crypt_cmsg_param.cpp  ^(crypt32|wave_936|wave_954|wave_960)\b
+src/crypt_chain.cpp       ^(crypt32|wave_936|wave_954|wave_960)\b
+src/schannel.cpp          ^(schannel|wave_910|wave_936|wave_943|wave_960)\b
+src/actctx.cpp            ^(sxs|wave_944|wave_960)\b

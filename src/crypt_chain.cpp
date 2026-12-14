@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <openssl/rand.h>
 #include <algorithm>
+#include <unordered_set>
 
 using namespace cr;
 
@@ -95,13 +96,21 @@ void engine_release(engine *e)
 }
 engine *default_engines[3];
 pthread_mutex_t engine_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> *live_engines;
+void engine_register(engine *e)
+{
+    tt::ScopedLock l(engine_lock);
+    if (!live_engines) live_engines = new std::unordered_set<void *>();
+    live_engines->insert(e);
+}
 /* HCCE_CURRENT_USER (NULL), HCCE_LOCAL_MACHINE (1), HCCE_SERIAL_LOCAL_MACHINE (2), or an engine */
 engine *get_engine(void *h, bool use_machine, DWORD *err)
 {
     uintptr_t id = (uintptr_t)h;
     if (id > 2) {
+        tt::ScopedLock l(engine_lock);
+        if (!live_engines || !live_engines->count(h)) { *err = E_INVALIDARG_; return nullptr; }
         engine *e = (engine *)h;
-        if (e->magic != ENGINE_MAGIC) { *err = E_INVALIDARG_; return nullptr; }
         __atomic_add_fetch(&e->refs, 1, __ATOMIC_ACQ_REL);
         return e;
     }
@@ -1101,12 +1110,29 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
         if (sys_root) store_close(sys_root);
         if (missing) { *out = nullptr; return fail(ERROR_FILE_NOT_FOUND); }
     }
-    *out = make_engine(cfg->dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, cfg);
+    engine *e = make_engine(cfg->dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, cfg);
+    engine_register(e);
+    *out = e;
     if (tt_debug >= 2) TT_TRACE("CertCreateCertificateChainEngine: ok eng=%p cbSize=%u flags=%#x\n",
                                 *out, (unsigned)cfg->cbSize, (unsigned)cfg->dwFlags);
     return TRUE;
 }
-static WINAPI void tt_CertFreeCertificateChainEngine(void *h) { if ((uintptr_t)h > 2) engine_release((engine *)h); }
+static WINAPI void tt_CertFreeCertificateChainEngine(void *h)
+{
+    if ((uintptr_t)h <= 2) return;
+    engine *drop = nullptr;
+    {
+        tt::ScopedLock l(engine_lock);
+        if (live_engines) {
+            auto it = live_engines->find(h);
+            if (it != live_engines->end()) {
+                live_engines->erase(it);
+                drop = (engine *)h;
+            }
+        }
+    }
+    if (drop) engine_release(drop);
+}
 static WINAPI BOOL tt_CertResyncCertificateChainEngine(void *h) { (void)h; return TRUE; }
 
 static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *leaf, const FT *time, void *additional, const CHAIN_PARA *para, DWORD flags, void *res, const CHAIN **out)

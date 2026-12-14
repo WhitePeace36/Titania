@@ -329,10 +329,10 @@ BOOL decode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
 }
 static WINAPI BOOL tt_CryptMsgGetParam(void *h, DWORD type, DWORD index, void *buf, DWORD *len)
 {
-    msg_t *m = as_msg(h);
+    msg_ref m(msg_get(h));
     if (!m) return fail(E_INVALIDARG_);
     if (!len || !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
-    BOOL ok = m->encode ? encode_get_param(m, type, index, buf, len) : decode_get_param(m, type, index, buf, len);
+    BOOL ok = m->encode ? encode_get_param(m.get(), type, index, buf, len) : decode_get_param(m.get(), type, index, buf, len);
     if (ok) tt_set_last_error(0);
     else if (tt_get_last_error() != ERROR_MORE_DATA) *len = 0;
     return ok;
@@ -480,7 +480,8 @@ bool add_signer(msg_t *m, const SIGNER_ENCODE_INFO_ *e)
 }
 static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const void *para)
 {
-    msg_t *m = as_msg(h);
+    msg_ref mh(msg_get(h));
+    msg_t *m = mh.get();
     if (!m) return fail(E_INVALIDARG_);
     if (m->encode) return fail(E_INVALIDARG_);   /* encoded messages take no controls */
     switch (ctrl) {
@@ -667,7 +668,8 @@ bool signer_cert_info(void *h, DWORD index, bytes &ci)
 static WINAPI BOOL tt_CryptMsgGetAndVerifySigner(void *h, DWORD nstores, void **stores, DWORD flags, const CERT_CONTEXT **signer, DWORD *index)
 {
     if (signer) *signer = nullptr;
-    msg_t *m = as_msg(h);
+    msg_ref mh(msg_get(h));
+    msg_t *m = mh.get();
     if (!m || (nstores && !stores) || ((flags & 4) && !index)) return fail(E_INVALIDARG_);
     if (index && !(flags & 4)) *index = 0;
     if (m->encode || m->type != M_SIGNED || !m->done) return fail((flags & 4) ? E_INVALID_MSG_TYPE : E_NO_TRUSTED_SIGNER);
@@ -705,10 +707,13 @@ static WINAPI DWORD tt_CryptMsgCalculateEncodedLength(DWORD enc, DWORD flags, DW
 {
     void *h = open_encode(enc, flags & ~(F_BARE | 2 /* LENGTH_ONLY */), type, info, inner, nullptr, true);
     if (!h) return 0;
-    msg_t *m = as_msg(h);
-    std::vector<BYTE> zero(n);
     DWORD len = 0;
-    bool ok = encode_update(m, zero.data(), n, TRUE) && encode_get_param(m, (flags & F_BARE) ? P_BARE : P_CONTENT, 0, nullptr, &len);
+    bool ok = false;
+    {
+        msg_ref m(msg_get(h));
+        std::vector<BYTE> zero(n);
+        ok = m && encode_update(m.get(), zero.data(), n, TRUE) && encode_get_param(m.get(), (flags & F_BARE) ? P_BARE : P_CONTENT, 0, nullptr, &len);
+    }
     DWORD err = ok ? 0 : tt_get_last_error();
     tt_CryptMsgClose(h);
     if (!ok) { tt_set_last_error(err); return 0; }
@@ -795,7 +800,8 @@ static WINAPI BOOL tt_CryptMsgCountersignEncoded(DWORD enc, const BYTE *si, DWOR
 }
 static WINAPI BOOL tt_CryptMsgCountersign(void *h, DWORD index, DWORD n, const SIGNER_ENCODE_INFO_ *infos)
 {
-    msg_t *m = as_msg(h);
+    msg_ref mh(msg_get(h));
+    msg_t *m = mh.get();
     if (!m) return fail(E_INVALIDARG_);
     if (m->encode || m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
     if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
@@ -837,12 +843,17 @@ void *msg_decode(const BYTE *d, size_t n, bool want_signed, DWORD *err)
 {
     void *h = tt_CryptMsgOpenToDecode(0x10001, 0, 0, 0, nullptr, nullptr);
     if (!tt_CryptMsgUpdate(h, d, (DWORD)n, TRUE)) { *err = tt_get_last_error(); tt_CryptMsgClose(h); return nullptr; }
-    if (want_signed && as_msg(h)->type != M_SIGNED) { *err = E_INVALID_MSG_TYPE; tt_CryptMsgClose(h); return nullptr; }
+    bool bad = false;
+    {
+        msg_ref m(msg_get(h));
+        bad = want_signed && (!m || m->type != M_SIGNED);
+    }
+    if (bad) { *err = E_INVALID_MSG_TYPE; tt_CryptMsgClose(h); return nullptr; }
     return h;
 }
 BOOL msg_get_param(void *h, DWORD type, DWORD index, void *buf, DWORD *len) { return tt_CryptMsgGetParam(h, type, index, buf, len); }
 void msg_close(void *h) { tt_CryptMsgClose(h); }
-bool msg_has_content(void *h) { msg_t *m = as_msg(h); return m && m->has_content; }
+bool msg_has_content(void *h) { msg_ref m(msg_get(h)); return m && m->has_content; }
 void *msg_open_encode(DWORD enc, DWORD flags, DWORD type, const void *info, const char *inner, bool length_only)
 {
     return open_encode(enc, flags, type, info, inner, nullptr, length_only);

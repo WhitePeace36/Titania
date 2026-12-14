@@ -2180,6 +2180,8 @@ run "wave_958 (Wave 958: Win11 26100 Oracle Pass 1-30 GUI/Win32u/ComCtl32/COM/RP
 run "wave_956 (Wave 956: Win11 26100 Sweep Pack 11 + Oracle overlap Pipe/File/Reg/Proc/Sock parity)" "WAVE_956 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_956.exe
 
 run "wave_959 (Wave 959: Audit #3 Media/COM P0/P1 UAF/OOB/overflow/deadlock hardening)" "WAVE_959 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_959.exe
+
+run "wave_960 (Wave 960: Audit #4 P0/P1 Crypto/Schannel/ActCtx hardening: BCrypt handles & probes, CCM streaming AAD, CryptMsg/ChainEngine/CertStore UAF, Schannel CBC & probes, ActCtx probes)" "WAVE_960 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_960.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -129,7 +129,7 @@ struct frame { role r; bool indef; size_t left; unsigned index; };
 enum state_t { S_INIT, S_UPDATED, S_DATA_FINAL, S_FINAL };
 
 struct msg_t {
-    DWORD magic = 0x4D534732; LONG refs = 1;
+    DWORD magic = 0x4D534732; LONG refs = 1, handles = 1;
     bool encode = false, streamed = false, length_only = false; DWORD flags = 0, type = 0, open_type = 0; state_t st = S_INIT;
     STREAM_INFO_ si{};
     ULONG_PTR release_prov = 0;   /* CMSG_CRYPT_RELEASE_CONTEXT_FLAG: released at close */
@@ -175,7 +175,21 @@ struct msg_t {
 
 /* defined in one crypt_cmsg*.cpp file and used by the others */
 bytes algid_der(const algid_t &a);   /* AlgorithmIdentifier, NULL parameters when there are none */
-msg_t *as_msg(void *h);
+void msg_register(msg_t *m);
+msg_t *msg_get(void *h);
+void msg_put(msg_t *m);
+void *msg_dup(void *h);
+void msg_close_handle(void *h);
+struct msg_ref {
+    msg_t *p;
+    explicit msg_ref(msg_t *m = nullptr) : p(m) {}
+    msg_ref(const msg_ref &) = delete;
+    msg_ref &operator=(const msg_ref &) = delete;
+    ~msg_ref() { msg_put(p); }
+    msg_t *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    msg_t *get() const { return p; }
+};
 bytes attrs_der(const std::vector<attr_t> &attrs, BYTE tag);
 bytes auth_attrs_hash(const signer_t &s, const EVP_MD *md);
 int ber_header(const BYTE *p, size_t n, BYTE *tag, size_t *hl, size_t *len, bool *indef, DWORD *err);

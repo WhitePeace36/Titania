@@ -19,6 +19,7 @@
  * encryption RC2, RC4, DES, 3DES or AES in CBC mode. Signatures are RSA PKCS #1 v1.5 or ECDSA.
  */
 #include "crypt_cmsg_internal.h"
+#include <unordered_set>
 
 namespace tt_cmsg {
 /* ---- DER building ---- */
@@ -428,8 +429,69 @@ bool read_recipient(const tlv &t, recipient_t &rc, DWORD *err)
     return true;
 }
 
+/* ---- live message handle table (prevents bogus-handle deref, double-free, and concurrent-close UAF) ---- */
+static pthread_mutex_t msg_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> *msg_handles;
+
+void msg_register(msg_t *m)
+{
+    tt::ScopedLock l(msg_lock);
+    if (!msg_handles) msg_handles = new std::unordered_set<void *>();
+    msg_handles->insert(m);
+}
+msg_t *msg_get(void *h)
+{
+    if (!h) return nullptr;
+    tt::ScopedLock l(msg_lock);
+    if (!msg_handles || !msg_handles->count(h)) return nullptr;
+    msg_t *m = (msg_t *)h;
+    __atomic_add_fetch(&m->refs, 1, __ATOMIC_ACQ_REL);
+    return m;
+}
+void msg_put(msg_t *m)
+{
+    if (!m || __atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
+    typedef BOOL (WINAPI *rel_t)(ULONG_PTR, DWORD);
+    auto release = [](ULONG_PTR p) {
+        if (!p) return;
+        if (ncrypt_is_key(p)) api<LONG (WINAPI *)(ULONG_PTR)>("ncrypt", "NCryptFreeObject")(p);
+        else if (capi_is_prov(p)) api<rel_t>("advapi32", "CryptReleaseContext")(p, 0);
+    };
+    /* each handle once (bug guard: signers sharing a provider would release it twice) */
+    std::vector<ULONG_PTR> rel(m->release_provs);
+    if (m->release_prov) rel.push_back(m->release_prov);
+    std::sort(rel.begin(), rel.end());
+    rel.erase(std::unique(rel.begin(), rel.end()), rel.end());
+    for (ULONG_PTR p : rel) release(p);
+    tt::kill_magic(m->magic);
+    delete m;
+}
+void *msg_dup(void *h)
+{
+    if (!h) return nullptr;
+    tt::ScopedLock l(msg_lock);
+    if (msg_handles && msg_handles->count(h)) ((msg_t *)h)->handles++;
+    return h;
+}
+void msg_close_handle(void *h)
+{
+    if (!h) return;
+    msg_t *drop = nullptr;
+    {
+        tt::ScopedLock l(msg_lock);
+        if (!msg_handles) return;
+        auto it = msg_handles->find(h);
+        if (it == msg_handles->end()) return;
+        msg_t *m = (msg_t *)h;
+        if (--m->handles == 0) {
+            msg_handles->erase(it);
+            drop = m;
+        }
+    }
+    if (drop) msg_put(drop);
+}
+
 /* ---- the decoder: an incremental BER walker ---- */
-msg_t *as_msg(void *h) { msg_t *m = (msg_t *)h; return m && tt_mem_readable(m, sizeof m->magic) && m->magic == 0x4D534732 ? m : nullptr; }
 
 /* the stream callback; STATUS_ACCESS_VIOLATION without one (Windows faults on it) */
 bool emit(msg_t *m, const BYTE *d, size_t n, bool final)

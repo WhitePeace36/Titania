@@ -273,12 +273,34 @@ bool ccm_mac(cng_key *k, const unsigned char *nonce, ULONG nl, const unsigned ch
     auto absorb = [&](const unsigned char *blk) { for (int i = 0; i < 16; i++) x[i] ^= blk[i]; return ecb(k, true, x, x, 16); };
     if (!absorb(b)) return false;
     if (al) {
-        std::vector<unsigned char> a;
-        if (al < 0xFF00) { a.push_back((unsigned char)(al >> 8)); a.push_back((unsigned char)al); }
-        else { a.push_back(0xFF); a.push_back(0xFE); for (int i = 3; i >= 0; i--) a.push_back((unsigned char)((uint64_t)al >> (8 * i))); }
-        a.insert(a.end(), aad, aad + al);
-        a.resize((a.size() + 15) / 16 * 16, 0);
-        for (size_t o = 0; o < a.size(); o += 16) if (!absorb(&a[o])) return false;
+        /* Stream AAD length prefix + AAD bytes into 16-byte stack blocks (RFC 3610): zero heap alloc, zero 32-bit wrap */
+        memset(b, 0, 16);
+        size_t pos = 0;
+        if (al < 0xFF00) {
+            b[0] = (unsigned char)(al >> 8);
+            b[1] = (unsigned char)al;
+            pos = 2;
+        } else if ((uint64_t)al < (1ull << 32)) {
+            b[0] = 0xFF; b[1] = 0xFE;
+            for (int i = 0; i < 4; i++) b[2 + i] = (unsigned char)((uint64_t)al >> (8 * (3 - i)));
+            pos = 6;
+        } else {
+            b[0] = 0xFF; b[1] = 0xFF;
+            for (int i = 0; i < 8; i++) b[2 + i] = (unsigned char)((uint64_t)al >> (8 * (7 - i)));
+            pos = 10;
+        }
+        size_t o = 0;
+        while (o < al) {
+            size_t take = std::min(16 - pos, al - o);
+            memcpy(b + pos, aad + o, take);
+            pos += take; o += take;
+            if (pos == 16) {
+                if (!absorb(b)) return false;
+                memset(b, 0, 16);
+                pos = 0;
+            }
+        }
+        if (pos > 0 && !absorb(b)) return false;
     }
     for (size_t o = 0; o < pl; o += 16) {
         memset(b, 0, 16); memcpy(b, p + o, std::min((size_t)16, pl - o));
@@ -289,9 +311,10 @@ bool ccm_mac(cng_key *k, const unsigned char *nonce, ULONG nl, const unsigned ch
 }
 
 /* ---- authenticated modes: GCM, CCM, ChaCha20-Poly1305 */
-NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, ULONG flags)
+NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, bool enc, ULONG flags)
 {
-    if (!ai) return ST_INVALID_PARAMETER;
+    (void)flags;
+    if (!ai || !tt_mem_readable(ai, sizeof(auth_info))) return ST_INVALID_PARAMETER;
     if (ai->dwInfoVersion != 1 || ai->cbSize < sizeof(auth_info)) return ST_INVALID_PARAMETER;
     if (!ai->pbNonce || !ai->pbTag) return ST_INVALID_PARAMETER;
     if (ai->cbAuthData && !ai->pbAuthData) return ST_INVALID_PARAMETER;
@@ -300,6 +323,11 @@ NTSTATUS_ check_auth_info(const cng_key *k, const auth_info *ai, ULONG flags)
     else if (ccm) { if (ai->cbNonce < 7 || ai->cbNonce > 13 || ai->cbTag < 4 || ai->cbTag > 16 || (ai->cbTag & 1)) return ST_INVALID_PARAMETER; }
     else if (!ai->cbNonce || ai->cbTag < 12 || ai->cbTag > 16) return ST_INVALID_PARAMETER;
     if ((ai->dwFlags & AUTH_CHAIN_CALLS) && (!ai->pbMacContext || ai->cbMacContext < 16 || cha)) return ST_INVALID_PARAMETER;
+    if (!tt_mem_readable(ai->pbNonce, ai->cbNonce)) return ST_INVALID_PARAMETER;
+    if (!(enc ? tt_mem_writable(ai->pbTag, ai->cbTag) : tt_mem_readable(ai->pbTag, ai->cbTag))) return ST_INVALID_PARAMETER;
+    if (ai->cbAuthData && !tt_mem_readable(ai->pbAuthData, ai->cbAuthData)) return ST_INVALID_PARAMETER;
+    if ((ai->dwFlags & AUTH_CHAIN_CALLS) && (!tt_mem_writable((void *)ai, sizeof(auth_info)) || !tt_mem_writable(ai->pbMacContext, 8))) return ST_INVALID_PARAMETER;
+    if ((ai->dwFlags & AUTH_IN_PROGRESS) && (!ai->pbMacContext || ai->cbMacContext < 8 || !tt_mem_readable(ai->pbMacContext, 8) || !tt_mem_writable((void *)ai, sizeof(auth_info)))) return ST_INVALID_PARAMETER;
     return ST_OK;
 }
 /* GCM / ChaCha20-Poly1305 through OpenSSL: c (with the key schedule) starts a message with a nonce and the AAD */
@@ -378,28 +406,48 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
     }
     NTSTATUS_ st = ST_OK;
     if (k->mode == MODE_CCM) {
-        if (!cont) {
-            ch->nonce.assign(ai->pbNonce, ai->pbNonce + ai->cbNonce);
-            ch->aad.assign(ai->pbAuthData, ai->pbAuthData + ai->cbAuthData);
+        if (!chained && !cont) {
+            /* Single-call CCM: stream AAD & plaintext directly with zero heap copies */
+            ULONG q = 15 - ai->cbNonce;
+            if (q < 8 && (uint64_t)cbin > (1ull << (8 * q)) - 1) st = ST_INVALID_PARAMETER;
             ccm_ctr_block(ch->ctr, ai->pbNonce, ai->cbNonce, 0);
-            if (!ecb(k, true, ch->ctr, ch->tagmask, 16)) st = ST_INTERNAL_ERROR;
-        }
-        /* the length field has 15 - nonce bytes: 65535 bytes at most with a 13-byte nonce
-         * (bug: longer messages were truncated in B0 and the counter wrapped) */
-        ULONG q = 15 - (ULONG)ch->nonce.size();
-        if (!st && q < 8 && (uint64_t)ch->data.size() + cbin > (1ull << (8 * q)) - 1) st = ST_INVALID_PARAMETER;
-        /* CBC-MAC runs over the plaintext: keep it until the length is known */
-        if (!st && enc) ch->data.insert(ch->data.end(), in, in + cbin);
-        if (!st && !ccm_ctr(k, ch, in, out, cbin)) st = ST_INTERNAL_ERROR;
-        if (!st && !enc) ch->data.insert(ch->data.end(), out, out + cbin);
-        if (!st && !chained) {
+            if (!st && !ecb(k, true, ch->ctr, ch->tagmask, 16)) st = ST_INTERNAL_ERROR;
             unsigned char mac[16];
-            if (!ccm_mac(k, ch->nonce.data(), (ULONG)ch->nonce.size(), ch->aad.data(), ch->aad.size(), ch->data.data(), ch->data.size(), ai->cbTag, mac))
+            if (!st && enc && !ccm_mac(k, ai->pbNonce, ai->cbNonce, ai->pbAuthData, ai->cbAuthData, in, cbin, ai->cbTag, mac))
                 st = ST_INTERNAL_ERROR;
-            for (ULONG i = 0; i < ai->cbTag; i++) mac[i] ^= ch->tagmask[i];
-            if (!st && enc) memcpy(ai->pbTag, mac, ai->cbTag);
-            else if (!st && CRYPTO_memcmp(mac, ai->pbTag, ai->cbTag)) { OPENSSL_cleanse(out, cbin); st = ST_AUTH_TAG_MISMATCH; }
+            if (!st && !ccm_ctr(k, ch, in, out, cbin)) st = ST_INTERNAL_ERROR;
+            if (!st && !enc && !ccm_mac(k, ai->pbNonce, ai->cbNonce, ai->pbAuthData, ai->cbAuthData, out, cbin, ai->cbTag, mac))
+                st = ST_INTERNAL_ERROR;
+            if (!st) {
+                for (ULONG i = 0; i < ai->cbTag; i++) mac[i] ^= ch->tagmask[i];
+                if (enc) memcpy(ai->pbTag, mac, ai->cbTag);
+                else if (CRYPTO_memcmp(mac, ai->pbTag, ai->cbTag)) { OPENSSL_cleanse(out, cbin); st = ST_AUTH_TAG_MISMATCH; }
+            }
             OPENSSL_cleanse(mac, sizeof mac);
+        } else {
+            if (!cont) {
+                ch->nonce.assign(ai->pbNonce, ai->pbNonce + ai->cbNonce);
+                ch->aad.assign(ai->pbAuthData, ai->pbAuthData + ai->cbAuthData);
+                ccm_ctr_block(ch->ctr, ai->pbNonce, ai->cbNonce, 0);
+                if (!ecb(k, true, ch->ctr, ch->tagmask, 16)) st = ST_INTERNAL_ERROR;
+            }
+            /* the length field has 15 - nonce bytes: 65535 bytes at most with a 13-byte nonce
+             * (bug: longer messages were truncated in B0 and the counter wrapped) */
+            ULONG q = 15 - (ULONG)ch->nonce.size();
+            if (!st && q < 8 && (uint64_t)ch->data.size() + cbin > (1ull << (8 * q)) - 1) st = ST_INVALID_PARAMETER;
+            /* CBC-MAC runs over the plaintext: keep it until the length is known */
+            if (!st && enc) ch->data.insert(ch->data.end(), in, in + cbin);
+            if (!st && !ccm_ctr(k, ch, in, out, cbin)) st = ST_INTERNAL_ERROR;
+            if (!st && !enc) ch->data.insert(ch->data.end(), out, out + cbin);
+            if (!st && !chained) {
+                unsigned char mac[16];
+                if (!ccm_mac(k, ch->nonce.data(), (ULONG)ch->nonce.size(), ch->aad.data(), ch->aad.size(), ch->data.data(), ch->data.size(), ai->cbTag, mac))
+                    st = ST_INTERNAL_ERROR;
+                for (ULONG i = 0; i < ai->cbTag; i++) mac[i] ^= ch->tagmask[i];
+                if (!st && enc) memcpy(ai->pbTag, mac, ai->cbTag);
+                else if (!st && CRYPTO_memcmp(mac, ai->pbTag, ai->cbTag)) { OPENSSL_cleanse(out, cbin); st = ST_AUTH_TAG_MISMATCH; }
+                OPENSSL_cleanse(mac, sizeof mac);
+            }
         }
     } else {
         int slot = key_slot(k, k->mode);
@@ -423,7 +471,7 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
         ai->cbAAD = (ULONG)ch->aad.size(); ai->cbData += cbin;
     } else {
         if (ch != &one) chain_drop(k, ch);
-        ai->dwFlags &= ~AUTH_IN_PROGRESS;
+        if (ai->dwFlags & AUTH_IN_PROGRESS) ai->dwFlags &= ~AUTH_IN_PROGRESS;
     }
     ERR_clear_error();
     return st;
@@ -493,6 +541,7 @@ NTSTATUS_ padded_decrypt(cng_key *k, const BYTE *in, ULONG cbin, BYTE *iv, BYTE 
         for (unsigned i = 0; okpad && i < p; i++) okpad = b[bl - 1 - i] == p;
         if (!okpad) st = ST_DATA_ERROR;   /* not PKCS#7 padding */
         else if (*res = cbin - p, cbout < *res) st = ST_BUFFER_TOO_SMALL;
+        else if (*res && !tt_mem_writable(out, *res)) st = ST_INVALID_PARAMETER;
     }
     if (!st) {
         memcpy(k->vec, start, bl);
@@ -509,11 +558,11 @@ NTSTATUS_ padded_decrypt(cng_key *k, const BYTE *in, ULONG cbin, BYTE *iv, BYTE 
 }
 NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
-    if (!res) return ST_INVALID_PARAMETER;
+    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
     if (flags & ~PAD_BLOCK) return ST_INVALID_PARAMETER;
-    if (cbin && !in) return ST_INVALID_PARAMETER;
+    if (cbin && (!in || !tt_mem_readable(in, cbin))) return ST_INVALID_PARAMETER;
     key_lock l(k);   /* the mode and message block length change under it */
-    ULONG bl = k->block(), unit = unit_of(k), need;
+    ULONG bl = k->block(), unit = unit_of(k), need = cbin;
     *res = cbin;
     bool auth = k->mode == MODE_GCM || k->mode == MODE_CCM || k->d->cipher == C_CHACHA;
     bool padding = (flags & PAD_BLOCK) && !auth;
@@ -522,7 +571,7 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
         if (enc && out && (!padded_size(cbin, bl, &need) || cbout < need)) return ST_BUFFER_TOO_SMALL;
         return ST_INVALID_PARAMETER;
     }
-    if (auth) { if (NTSTATUS_ st = check_auth_info(k, (auth_info *)pad, flags)) return st; }
+    if (auth) { if (NTSTATUS_ st = check_auth_info(k, (auth_info *)pad, enc, flags)) return st; }
     if (k->mode == MODE_ECB && iv) return ST_INVALID_PARAMETER;
     if ((k->mode == MODE_CBC || k->mode == MODE_CFB) && iv && cbiv != bl) return ST_INVALID_PARAMETER;
     if (iv && !cbiv && k->d->cipher != C_XTS) return ST_INVALID_PARAMETER;
@@ -536,12 +585,20 @@ NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE 
         if (auth && !cbin) { if (in && !out) return ST_OK; }
         else if (!out) return ST_OK;   /* the size */
         if (out && cbout < need) return ST_BUFFER_TOO_SMALL;
+        if (need && (!out || !tt_mem_writable(out, need))) return ST_INVALID_PARAMETER;
     } else {
         if (cbin % (padding ? bl : unit)) return ST_INVALID_BUFFER_SIZE;
         if (auth && !cbin) { if (in && !out) return ST_OK; }
         else if (!out) return ST_OK;
         if (padding) { if (cbin < bl || (uint64_t)cbout + bl < cbin) return ST_BUFFER_TOO_SMALL; }
-        else if (out && cbout < cbin) return ST_BUFFER_TOO_SMALL;
+        else {
+            if (out && cbout < cbin) return ST_BUFFER_TOO_SMALL;
+            if (cbin && (!out || !tt_mem_writable(out, cbin))) return ST_INVALID_PARAMETER;
+        }
+    }
+    if (iv && cbiv) {
+        bool ok_iv = k->d->cipher == C_XTS ? tt_mem_readable(iv, cbiv) : tt_mem_writable(iv, cbiv);
+        if (!ok_iv) return ST_INVALID_PARAMETER;
     }
     if (auth) return auth_crypt(k, enc, in, cbin, (auth_info *)pad, out);
     if (k->d->cipher == C_RC4) { rc4_run(k, in, out, cbin); return ST_OK; }
@@ -592,8 +649,8 @@ cng_key *sym_key_new(cng_alg *a, const BYTE *secret, ULONG cb)
 static NTSTATUS_ generate_sym(cng_alg *a, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
     if (a->d->cls != CLS_CIPHER && a->d->cls != CLS_KDF) return ST_INVALID_HANDLE;
-    if (!out) return ST_INVALID_PARAMETER;
-    if (cbsecret && !secret) return ST_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
+    if (cbsecret && (!secret || !tt_mem_readable(secret, cbsecret))) return ST_INVALID_PARAMETER;
     (void)flags;   /* reserved */
     if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;
     if (NTSTATUS_ st = check_secret(a->d, &cbsecret)) return st;

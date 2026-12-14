@@ -21,26 +21,26 @@ static void trace_shape(const char *what, const BYTE *p, ULONG n)
 static void trace_sym(const char *what, cng_key *k, ULONG cbin, void *pad, ULONG cbiv, ULONG cbout, ULONG flags, NTSTATUS_ st, ULONG *res)
 {
     bool auth = k->mode == MODE_GCM || k->mode == MODE_CCM || k->d->cipher == C_CHACHA;
-    auth_info *ai = auth ? (auth_info *)pad : nullptr;
+    auth_info *ai = (auth && pad && tt_mem_readable(pad, sizeof(auth_info))) ? (auth_info *)pad : nullptr;
     TT_TRACE("%s(%s %s %u-bit, in %u, out buffer %u, iv %u, nonce %u, aad %u, tag %u, info flags %#x, flags %#x) -> %#x (%u bytes)\n", what,
              k->d->name, mode_name(k->mode), (unsigned)k->key.size() * 8, cbin, cbout, cbiv,
              ai ? ai->cbNonce : 0, ai ? ai->cbAuthData : 0, ai ? ai->cbTag : 0, ai ? ai->dwFlags : 0, flags, (unsigned)st, res ? *res : 0);
 }
 static WINAPI NTSTATUS_ tt_BCryptEncrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
-    if (!res) return ST_INVALID_PARAMETER;
+    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
     if (ref<cng_akey> a{ akey_get(k) }) return rsa_crypt(a.get(), true, in, cbin, pad, out, cbout, res, flags);
     ref<cng_key> x(key_get(k));
     if (!x) return ST_INVALID_HANDLE;
     if (x->d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
-    if (tt_debug > 2 && in && out) trace_shape("BCryptEncrypt", in, cbin);
+    if (tt_debug > 2 && in && out && (!cbin || tt_mem_readable(in, cbin))) trace_shape("BCryptEncrypt", in, cbin);
     NTSTATUS_ st = sym_crypt(x.get(), true, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
     if (tt_debug) trace_sym("BCryptEncrypt", x.get(), cbin, pad, cbiv, cbout, flags, st, res);
     return st;
 }
 static WINAPI NTSTATUS_ tt_BCryptDecrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
-    if (!res) return ST_INVALID_PARAMETER;
+    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
     if (ref<cng_akey> a{ akey_get(k) }) return rsa_crypt(a.get(), false, in, cbin, pad, out, cbout, res, flags);
     ref<cng_key> x(key_get(k));
     if (!x) return ST_INVALID_HANDLE;
