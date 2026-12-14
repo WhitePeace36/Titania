@@ -567,7 +567,7 @@ void tt_wl::update_constraint(struct tt_wl_window *no_commit)
     if (ls && !wl.locked) {
         pw.lock_ww = lw; pw.lock_vk = l_vk; pw.hint_ww = NULL; pw.hint_sent = false; pw.hint_vk_pending = false;
         wl.locked_surface = ls;
-        struct zwp_locked_pointer_v1 *lp = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, ls, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        struct zwp_locked_pointer_v1 *lp = zwp_pointer_constraints_v1_lock_pointer(wl_cb_wrap(wl.constraints), ls, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         __atomic_store_n(&wl.locked, lp, __ATOMIC_RELEASE);
         zwp_locked_pointer_v1_add_listener(lp, &locked_listener, NULL);
         wl_mark_flush();

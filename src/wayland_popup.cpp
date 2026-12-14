@@ -1277,7 +1277,7 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
     return x->s;
 }
 /* DestroyWindow under a live Vulkan swapchain: the window's WSI wl_surfaces lose every role and object
- * of ours but stay alive until vkDestroySurfaceKHR (tt_wl_vulkan_surface_reap), since Mesa's swapchain
+ * of ours but stay alive until vkDestroySurfaceKHR (tt_wl_vulkan_surface_release), since Mesa's swapchain
  * still names them (destroyed, its next commit was a protocol error that ended the process). Presents
  * to them report VK_ERROR_SURFACE_LOST_KHR, as Windows drivers do for a destroyed HWND. Under the lock. */
 int tt_wl_wsi_dead;   /* kept surfaces in the process: vulkan.cpp's present path asks nothing while 0 */
@@ -1303,14 +1303,6 @@ static bool reap_dead_wsi_locked(void *wls)
     wl_surface_destroy((struct wl_surface *)wls);
     __atomic_sub_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
     return true;
-}
-bool tt_wl_vulkan_surface_reap(void *wls)
-{
-    tt_wl_lock();
-    bool r = reap_dead_wsi_locked(wls);
-    tt_wl_unlock();
-    if (r) flush();
-    return r;
 }
 static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x, bool keep)
 {
@@ -1379,14 +1371,6 @@ static bool vulkan_surface_gone_locked(struct tt_wl_window *ww, void *wls)
         if (!ww->local_presenters && !ww->remote_content) { update_constraint(); changed = true; }
     }
     return changed;
-}
-void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls)
-{
-    if (!ww) return;
-    tt_wl_lock();
-    bool changed = vulkan_surface_gone_locked(ww, wls);
-    tt_wl_unlock();
-    if (changed) flush();
 }
 /* Atomic reap-or-gone under a single tt_wl_lock() so DestroyWindow cannot interleave between
  * checking wsi_dead and clearing ww's WSI state and strand wls in wsi_dead forever. */

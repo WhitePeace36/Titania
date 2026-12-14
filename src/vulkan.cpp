@@ -519,8 +519,6 @@ static bool hidden_func(const char *n)
 typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *hinstance; HWND hwnd; } VkWin32SurfaceCreateInfoKHR_;
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR_ ((VkStructureType)1000009000)
 
-extern void tt_wl_vulkan_surface_release(struct tt_wl_window *ww, void *wls);
-
 /* wls: the wl_surface of a Wayland surface (the window's content subsurface or a sibling of it) */
 static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; } surfaces[256];
 static void surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wls != NULL; surfaces[i].remote = remote; surfaces[i].wls = wls; surfaces[i].ww = ww; break; } pthread_mutex_unlock(&vk_lock); }
