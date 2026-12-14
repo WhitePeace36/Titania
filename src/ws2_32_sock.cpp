@@ -52,10 +52,11 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (!proto) { socklen_t l = sizeof proto; getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); }
     if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
     if (type == SOCK_STREAM && proto == IPPROTO_TCP && (family == AF_INET || family == AF_INET6)) tcp_defaults(fd);
-    SOCKET s = sock_handle(fd, family, type, proto, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
+    tt_object *o = sock_create(fd, family, type, proto);
+    if (!(flags & WSA_FLAG_OVERLAPPED)) o->u.file.sock->sync_io = true;
+    SOCKET s = sock_publish(o, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
     TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
     if (s == INVALID_SOCKET) { close(fd); return s; }
-    if (!(flags & WSA_FLAG_OVERLAPPED)) { sref r; if (r.get(s)) r.s->sync_io = true; }
     wsa_ok(0);
     return s;
 }
@@ -330,9 +331,8 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
             return INVALID_SOCKET;
         }
     }
-    tt_sock *ns = nullptr;
-    SOCKET out = sock_handle(fd, r.s->family, r.s->type, r.s->proto, true, &ns);
-    if (out == INVALID_SOCKET) { close(fd); return INVALID_SOCKET; }
+    tt_object *o = sock_create(fd, r.s->family, r.s->type, r.s->proto);
+    tt_sock *ns = o->u.file.sock;
     ns->state = ST_CONNECTED; ns->connected_at = time(nullptr);
     ns->peer = ss; ns->peer_len = n;
     ns->sync_io = r.s->sync_io;   /* the listening socket's attributes */
@@ -347,11 +347,21 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
         ev_bind_attach(ns->ev, ns);
         __atomic_store_n(&ns->mask, r.s->mask, __ATOMIC_RELAXED); __atomic_store_n(&ns->enabled, (LONG)0x3FF, __ATOMIC_RELAXED); ns->nonblock = true;
     } else if (r.s->hwnd) {
-        ns->hwnd = r.s->hwnd; ns->wmsg = r.s->wmsg; ns->wparam = out;
+        ns->hwnd = r.s->hwnd; ns->wmsg = r.s->wmsg;
         __atomic_store_n(&ns->mask, r.s->mask, __ATOMIC_RELAXED); __atomic_store_n(&ns->enabled, (LONG)0x3FF, __ATOMIC_RELAXED); ns->nonblock = true;
     }
     pthread_mutex_unlock(&r.s->m);
-    if (selected(ns)) { pthread_mutex_lock(&ns->m); update_interest(ns); pthread_mutex_unlock(&ns->m); }
+    tt::Ref keep;
+    SOCKET out = sock_publish(o, true, &keep);
+    if (out == INVALID_SOCKET) { close(fd); return INVALID_SOCKET; }
+    if (selected(ns)) {
+        pthread_mutex_lock(&ns->m);
+        if (!ns->closed) {
+            if (ns->hwnd && !ns->wparam) ns->wparam = out;
+            update_interest(ns);
+        }
+        pthread_mutex_unlock(&ns->m);
+    }
     addr_out(&ss, n, a, len);
     set_wsa(0);
     return out;
@@ -1370,7 +1380,7 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         if (!user_writable(set, sizeof set->fd_count)) return fault();
         UINT n = set->fd_count;
         if (n > (SIZE_MAX - offsetof(WS_FD_SET, fd_array)) / sizeof(SOCKET)) return fault();
-        if (n && !user_writable(set, offsetof(WS_FD_SET, fd_array) + (size_t)n * sizeof(SOCKET), SIZE_MAX)) return fault();
+        if (n && !user_writable(set, offsetof(WS_FD_SET, fd_array) + (size_t)n * sizeof(SOCKET))) return fault();
         if (n > SIZE_MAX - cap) return fault();
         counts[i] = n;
         cap += n;
@@ -1504,7 +1514,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
 {
     if (not_started()) return SOCKET_ERROR;
     if (!n) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: an empty array slept for the timeout and succeeded */
-    if ((size_t)n > SIZE_MAX / sizeof *fds || !user_writable(fds, n * sizeof *fds, SIZE_MAX)) return fault();
+    if ((size_t)n > SIZE_MAX / sizeof *fds || !user_writable(fds, n * sizeof *fds)) return fault();
     pollfd psmall[32]; std::vector<pollfd> pbig;
     bool gsmall[32] = {}; std::vector<char> gbig;
     pollfd *p = psmall; bool *gone = gsmall;
@@ -1643,7 +1653,7 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
     size_t dbg_head_n = 0;
     if (tt_debug >= 2 && bufs && n && n <= 1024) {
         size_t bufs_sz = (size_t)n * sizeof(WSABUF);
-        if (user_readable(bufs, bufs_sz, bufs_sz)) {
+        if (user_readable(bufs, bufs_sz)) {
             bool head_ok = (r.s->type == SOCK_STREAM);
             for (DWORD i = 0; i < n; i++) {
                 dbg_total += bufs[i].len;
@@ -1782,6 +1792,7 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     alignas(16) char ctl_stk[256];
     std::vector<char> ctl_heap;
     const char *ctl_data = nullptr; size_t ctl_len = 0;
+    if (m->Control.len && (!m->Control.buf || !user_readable(m->Control.buf, m->Control.len))) return fault();
     if (m->Control.buf && m->Control.len && !ctl_from_win_buf(m, ctl_stk, sizeof ctl_stk, ctl_heap, &ctl_data, &ctl_len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t tl = 0;
     if (m->name && m->namelen) { tl = addr_in(m->name, m->namelen, &ss); if (!tl) return fault(); }

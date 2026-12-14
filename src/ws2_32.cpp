@@ -71,8 +71,7 @@ int tt_ws2::fault() { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
  * so a good pointer costs one instruction per page and no syscall. The write probe is an atomic
  * no-op (`lock orb $0`): it faults on a read-only page but never stores old data over a concurrent
  * writer (bug: the probe read and wrote back the bytes, which lost a completion the reactor stored
- * into an OVERLAPPED that WSAGetOverlappedResult was probing; it also cost 4 syscalls a probe).
- * Only the first `cap` bytes are probed: enough for every option, address and ioctl structure. */
+ * into an OVERLAPPED that WSAGetOverlappedResult was probing; it also cost 4 syscalls a probe). */
 static inline __attribute__((always_inline)) bool peek_byte(uintptr_t a)
 {
     __asm__ goto("1: cmpb $0, (%0)\n"
@@ -91,11 +90,10 @@ static inline __attribute__((always_inline)) bool poke_byte(uintptr_t a)
 bad:
     return false;
 }
-static inline bool user_probe(const void *p, size_t n, size_t cap, bool write)
+static inline bool user_probe(const void *p, size_t n, bool write)
 {
     if (!n) return true;
     if (!p) return false;
-    if (n > cap) n = cap;
     uintptr_t a = (uintptr_t)p, end = a + (n - 1);
     if (end < a) return false;   /* wraps around the address space */
     for (;;) {
@@ -105,8 +103,8 @@ static inline bool user_probe(const void *p, size_t n, size_t cap, bool write)
         a = next;
     }
 }
-bool tt_ws2::user_readable(const void *p, size_t n, size_t cap) { return user_probe(p, n, cap, false); }
-bool tt_ws2::user_writable(void *p, size_t n, size_t cap) { return user_probe(p, n, cap, true); }
+bool tt_ws2::user_readable(const void *p, size_t n) { return user_probe(p, n, false); }
+bool tt_ws2::user_writable(void *p, size_t n) { return user_probe(p, n, true); }
 /* validate a WSABUF array before any element is read; n <= 1024 prevents 32-bit size overflow */
 bool tt_ws2::bufs_ok(const WSABUF *b, DWORD n)
 {
@@ -114,7 +112,7 @@ bool tt_ws2::bufs_ok(const WSABUF *b, DWORD n)
     if (n > 1024) { set_wsa(WSAENOBUFS); return false; }   /* past the host's IOV_MAX */
     if (n) {
         size_t sz = (size_t)n * sizeof(WSABUF);
-        if (!user_readable(b, sz, sz)) { set_wsa(WSAEFAULT); return false; }
+        if (!user_readable(b, sz)) { set_wsa(WSAEFAULT); return false; }
     }
     return true;
 }
@@ -146,11 +144,17 @@ bool tt_ws2::addr_buf_ok(void *wa, int *wlen, int family)
 }
 void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen)
 {
-    if (!wa || !wlen || *wlen < 0) return;
-    size_t n = alen < (socklen_t)*wlen ? alen : (size_t)*wlen;
-    memcpy(wa, a, n);
-    if (n >= 2) { uint16_t fam = (uint16_t)family_to_win(a->ss_family); memcpy(wa, &fam, sizeof fam); }
-    *wlen = (int)alen;
+    if (!wa || !wlen) return;
+    int cur = 0;
+    if (!tt_poke_copy(&cur, wlen, sizeof cur) || cur < 0) return;
+    size_t n = alen < (socklen_t)cur ? (size_t)alen : (size_t)cur;
+    if (n > sizeof *a) n = sizeof *a;
+    sockaddr_storage tmp;
+    memcpy(&tmp, a, n);
+    if (n >= 2) { uint16_t fam = (uint16_t)family_to_win(a->ss_family); memcpy(&tmp, &fam, sizeof fam); }
+    if (!tt_poke_copy(wa, &tmp, n)) return;
+    int out_len = (int)alen;
+    tt_poke(wlen, out_len);
 }
 /* connect(2), restarted when interrupted. After a failed attempt Linux answers the next connect() on the socket
  * once with that attempt's error if nobody read it yet (SO_ERROR), else with ECONNABORTED; that call only drops
@@ -228,6 +232,7 @@ DWORD tt_ws2::errno_status(int e)
     case ENOTCONN: case EDESTADDRREQ: return 0xC0000140;                /* INVALID_CONNECTION */
     case EADDRINUSE: return 0xC000020A;
     case ESHUTDOWN: return 0xC00000B0;               /* PIPE_DISCONNECTED: AFD's code for a send after shutdown */
+    case EFAULT: return 0xC0000005;                  /* ACCESS_VIOLATION */
     case EINVAL: return 0xC000000D;
     case ENOBUFS: case ENOMEM: return 0xC000009A;    /* INSUFFICIENT_RESOURCES */
     default: return 0xC0000001;
@@ -523,7 +528,7 @@ static void put_addr_block(char *p, DWORD space, const sockaddr_storage *a, sock
     if (space < 4) return;
     int wl = (int)space - 4;
     addr_out(a, l, p + 4, &wl);
-    memcpy(p, &wl, 4);   /* GetAcceptExSockaddrs reads the length back */
+    tt_poke_copy(p, &wl, 4);   /* GetAcceptExSockaddrs reads the length back */
 }
 /* ---- control messages (WSARecvMsg/WSASendMsg): Windows' WSACMSGHDR { SIZE_T len; INT level, type; }
  * with the data right after it, each header aligned to a pointer */
@@ -532,16 +537,19 @@ static size_t wcm_align(size_t n) { return (n + sizeof(void *) - 1) & ~(sizeof(v
  * WMSG_BCAST/WMSG_MCAST from the packet info */
 ULONG tt_ws2::ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w)
 {
-    char *out = w->Control.buf; size_t cap = out ? w->Control.len : 0, used = 0;
+    WSABUF ctrl = {};
+    if (!tt_poke_copy(&ctrl, &w->Control, sizeof ctrl)) return 0;
+    char *out = ctrl.buf; size_t cap = out ? ctrl.len : 0, used = 0;
     ULONG flags = (m->msg_flags & MSG_CTRUNC) ? WMSG_CTRUNC : 0;
     auto put = [&](int level, int type, const void *d, size_t len) {
-        if (used + WCM_HDR + len > cap) { flags |= WMSG_CTRUNC; return; }
-        char *p = out + used;
+        if (len > cap || WCM_HDR > cap - len || used > cap - WCM_HDR - len) { flags |= WMSG_CTRUNC; return; }
+        char hdr[WCM_HDR];
         SIZE_T cl = WCM_HDR + len;
-        memcpy(p, &cl, sizeof cl); memcpy(p + sizeof cl, &level, 4); memcpy(p + sizeof cl + 4, &type, 4);
-        memcpy(p + WCM_HDR, d, len);
-        used = wcm_align(used + WCM_HDR + len);
-        if (used > cap) used = cap;
+        memcpy(hdr, &cl, sizeof cl); memcpy(hdr + sizeof cl, &level, 4); memcpy(hdr + sizeof cl + 4, &type, 4);
+        char *p = out + used;
+        if (!tt_poke_copy(p, hdr, WCM_HDR) || !tt_poke_copy(p + WCM_HDR, d, len)) { flags |= WMSG_CTRUNC; return; }
+        size_t next = wcm_align(used + WCM_HDR + len);
+        used = (next < used || next > cap) ? cap : next;
     };
     uint8_t rcv_opts = __atomic_load_n(&s->rcv_opts, __ATOMIC_RELAXED);
     for (cmsghdr *c = m->msg_control ? CMSG_FIRSTHDR(m) : nullptr; c; c = CMSG_NXTHDR(m, c)) {
@@ -585,18 +593,25 @@ ULONG tt_ws2::ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w)
             }
         }
     }
-    w->Control.len = (ULONG)used;
+    ULONG ulen = (ULONG)used;
+    tt_poke(&w->Control.len, ulen);
     return flags;
 }
 /* Windows control messages -> host ones into a stack buffer (overflowing to heap only if > stk_cap);
  * false for ones the stack does not take */
 bool tt_ws2::ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<char> &heap, const char **data_out, size_t *len_out)
 {
-    const char *p = w->Control.buf, *end = p ? p + w->Control.len : p;
+    const char *p = w->Control.buf;
+    size_t rem = p ? (size_t)w->Control.len : 0;
+    if (rem && (uintptr_t)p + rem < (uintptr_t)p) return false;
+    const char *end = p ? p + rem : p;
     size_t used = 0;
     bool on_heap = false;
+    bool oob_cap = false;
     auto add = [&](int level, int type, const void *d, size_t len) {
         size_t need = CMSG_SPACE(len);
+        size_t cur = on_heap ? heap.size() : used;
+        if (need > (256u << 10) || cur > (256u << 10) - need) { oob_cap = true; return; }
         char *dst;
         if (!on_heap && used + need <= stk_cap) {
             dst = stk + used;
@@ -612,7 +627,7 @@ bool tt_ws2::ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::
         c->cmsg_len = CMSG_LEN(len); c->cmsg_level = level; c->cmsg_type = type;
         memcpy(CMSG_DATA(c), d, len);
     };
-    while (p && p + WCM_HDR <= end) {
+    while (p && (size_t)(end - p) >= WCM_HDR) {
         SIZE_T cl; INT level, type;
         memcpy(&cl, p, sizeof cl); memcpy(&level, p + sizeof cl, 4); memcpy(&type, p + sizeof cl + 4, 4);
         if (cl < WCM_HDR || cl > (SIZE_T)(end - p)) return false;
@@ -626,7 +641,10 @@ bool tt_ws2::ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::
         else if (level == 41 && type == 21 && dl >= 4) add(IPPROTO_IPV6, IPV6_HOPLIMIT, &iv, 4);
         else if (level == IPPROTO_UDP && type == WS_UDP_SEND_MSG_SIZE_ && dl >= 4) { uint16_t g = (uint16_t)iv; add(IPPROTO_UDP, UDP_SEGMENT_, &g, 2); }
         else return false;
-        p += wcm_align(cl);
+        if (oob_cap) return false;
+        size_t step = wcm_align(cl);
+        if (step < cl || step > (size_t)(end - p)) break;
+        p += step;
     }
     *data_out = on_heap ? heap.data() : stk;
     *len_out = on_heap ? heap.size() : used;
@@ -926,7 +944,11 @@ static ssize_t take_oob_locked(tt_sock *s, const iovec *iov, size_t niov, bool p
         unsigned char ob = (unsigned char)(kv.second & 0xFF);
         ssize_t n = 0;
         for (size_t i = 0; i < niov; i++) {
-            if (iov[i].iov_len > 0) { *(unsigned char *)iov[i].iov_base = ob; n = 1; break; }
+            if (iov[i].iov_len > 0) {
+                if (!iov[i].iov_base || !tt_poke_copy(iov[i].iov_base, &ob, 1)) return -2;
+                n = 1;
+                break;
+            }
         }
         if (!peek && n > 0) kv.second = 0;
         return n;
@@ -963,17 +985,18 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             if (r < 0) { int e = errno; note_stream_rst(s, e); *st = errno_status(e); return 1; }
             reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
             op->done = 0;
-            if (op->msg) op->msg->dwFlags = 0;
+            if (op->msg) tt_poke(&op->msg->dwFlags, (ULONG)0);
             *st = 0;
             return 1;
         }
         if ((op->flags & MSG_OOB) && s->type == SOCK_STREAM) {
             __atomic_store_n(&s->oob_used, true, __ATOMIC_RELAXED);
             ssize_t ob = take_oob_locked(s, op->iov_data(), op->iov_size(), (op->flags & MSG_PEEK) != 0);
+            if (ob == -2) { *st = 0xC0000005u; return 1; }
             if (ob >= 0) {
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(op->flags & MSG_PEEK), false);
                 op->done = (size_t)ob;
-                if (op->msg) op->msg->dwFlags = 0;
+                if (op->msg) tt_poke(&op->msg->dwFlags, (ULONG)0);
                 *st = 0;
                 return 1;
             }
@@ -1053,7 +1076,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         bool ctrunc = false;
         if (op->msg) {
             ULONG wf = ctl_to_win(s, &m, op->msg) | (trunc ? WMSG_TRUNC : 0);
-            op->msg->dwFlags = wf;
+            tt_poke(&op->msg->dwFlags, wf);
             ctrunc = (wf & WMSG_CTRUNC) != 0;
         }
         *st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
@@ -1272,7 +1295,14 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if (int err = update_interest(s)) arm_failed_locked(s, err, out, pout);
 }
 
-WINAPI void tt_ws2::apc_tramp(ULONG_PTR p) { apc_args *a = (apc_args *)p; a->cb(a->err, a->bytes, a->ov, 0); free(a); }
+WINAPI void tt_ws2::apc_tramp(ULONG_PTR p)
+{
+    apc_args *a = (apc_args *)p;
+    apc_args c = *a;
+    free(a);
+    if (c.file_ex) ((void (WINAPI *)(DWORD, DWORD, WSAOV *))(void *)c.cb)(c.err, c.bytes, c.ov);
+    else c.cb(c.err, c.bytes, c.ov, 0);
+}
 void tt_ws2::op_mark_busy(sock_op *op)
 {
     if (!op->cb && op->ov && !tt_is_nt_req(op->ov) &&
@@ -1334,20 +1364,21 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
     if (op->cb && op->thread) {
         tt_ov_store(op->ov, status, bytes);
         tt_ov_wake_if_needed(op->ov);
-        apc_args *a = (apc_args *)malloc(sizeof *a);
-        *a = { op->cb, (DWORD)status_wsa(status), bytes, op->ov };
-        tt_queue_apc(op->thread->u.thread.t, apc_tramp, (ULONG_PTR)a);
+        if (!__atomic_load_n(&op->thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
+            apc_args *a = (apc_args *)malloc(sizeof *a);
+            if (a) { *a = { op->cb, (DWORD)status_wsa(status), bytes, op->ov, op->cb_ex }; tt_queue_apc(op->thread->u.thread.t, apc_tramp, (ULONG_PTR)a); }
+        }
     } else tt_overlapped_complete(op->owner, op->ov, status, bytes, sync);
     discard(op);
 }
-sock_op *tt_ws2::new_op(tt_object *owner, WSAOV *ov, void *cb)
+sock_op *tt_ws2::new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex)
 {
     sock_op *op = new sock_op();
     op->owner = owner; __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);
     op->ov = ov;
     op->issuer = tt_issuer();
     tt_object *th = tt_current()->handle_obj;
-    if (cb && th) { op->cb = (ws_cb)cb; op->thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
+    if (cb && th) { op->cb = (ws_cb)cb; op->cb_ex = cb_ex; op->thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
     return op;
 }
 void tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
@@ -1362,7 +1393,7 @@ void tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
     op->iov.resize(n);
     for (DWORD i = 0; i < n; i++) { op->iov[i].iov_base = b[i].buf; op->iov[i].iov_len = b[i].len; op->total += b[i].len; }
 }
-static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, DWORD bytes)
+static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, DWORD bytes, bool cb_ex = false)
 {
     if (__builtin_expect(tt_debug >= 2, 0))   /* (a WSASend or WSARecv that did not have to wait) */
         tt_log("winsock: overlapped I/O (ov %p) completed at once: status %#x, %u bytes\n", (void *)ov, (unsigned)status, (unsigned)bytes);
@@ -1373,8 +1404,7 @@ static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, D
             __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
             apc_args *a = (apc_args *)malloc(sizeof *a);
-            *a = { cb, (DWORD)status_wsa(status), bytes, ov };
-            tt_queue_apc(th->u.thread.t, apc_tramp, (ULONG_PTR)a);
+            if (a) { *a = { cb, (DWORD)status_wsa(status), bytes, ov, cb_ex }; tt_queue_apc(th->u.thread.t, apc_tramp, (ULONG_PTR)a); }
             return;
         }
     }
@@ -1386,14 +1416,14 @@ static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, D
  * sends/recvs/errqueue drains never contend on s->m. */
 int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
                            const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
-                           WSAOV *ov, void *cb, DWORD *bytes)
+                           WSAOV *ov, void *cb, DWORD *bytes, bool cb_ex)
 {
     if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
     if (s->type == SOCK_DGRAM && !tolen && s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (n > 16) {
-        sock_op *op = new_op(owner, ov, cb);
+        sock_op *op = new_op(owner, ov, cb, cb_ex);
         op->kind = OP_SEND; op->flags = flags;
         set_bufs(op, bufs, n);
         if (tolen) { op->to = *to; op->tolen = tolen; }
@@ -1417,7 +1447,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (r >= 0) {
             mark_bound(s, fd);
             if (bytes) *bytes = (DWORD)r;
-            finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)r);
+            finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)r, cb_ex);
             return 0;
         }
         if (errno != EAGAIN) {
@@ -1432,7 +1462,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (s->closed) { pthread_mutex_unlock(&s->m); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
         if (!cb) tt_overlapped_start(ov);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
-        sock_op *op = new_op(owner, ov, cb);
+        sock_op *op = new_op(owner, ov, cb, cb_ex);
         op->kind = OP_SEND; op->flags = flags;
         set_bufs(op, bufs, n);
         if (tolen) { op->to = *to; op->tolen = tolen; }
@@ -1472,12 +1502,12 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (done >= total || s->type != SOCK_STREAM) {
                 pthread_mutex_unlock(&s->m);
                 if (bytes) *bytes = (DWORD)done;
-                finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)done);
+                finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)done, cb_ex);
                 return 0;
             }
         }
     }
-    sock_op *op = new_op(owner, ov, cb);
+    sock_op *op = new_op(owner, ov, cb, cb_ex);
     op->kind = OP_SEND; op->flags = flags; op->done = done;
     set_bufs(op, bufs, n);
     if (tolen) { op->to = *to; op->tolen = tolen; }
@@ -1492,14 +1522,14 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
  * s->rq is empty and n <= 16, allocating sock_op only on EAGAIN or when s->rq is non-empty.
  * For SOCK_DGRAM with empty rq, receives outside s->m (caller's sref pins fd) to avoid lock contention. */
 int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
-                           void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags)
+                           void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags, bool cb_ex)
 {
     if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (out_flags) *out_flags = 0;   /* clear before queuing/completing so IOCP workers can free caller's context */
     if (n > 16) {
-        sock_op *op = new_op(owner, ov, cb);
+        sock_op *op = new_op(owner, ov, cb, cb_ex);
         op->kind = OP_RECV; op->flags = flags;
         set_bufs(op, bufs, n);
         op->from = from; op->fromlen = fromlen; op->msg = msg;
@@ -1541,13 +1571,13 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             bool ctrunc = false;
             if (msg) {
                 ULONG wf = ctl_to_win(s, &m, msg) | (trunc ? WMSG_TRUNC : 0);
-                msg->dwFlags = wf;
+                tt_poke(&msg->dwFlags, wf);
                 ctrunc = (wf & WMSG_CTRUNC) != 0;
             }
             DWORD st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
             reenable(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK));
             if (bytes) *bytes = (DWORD)r;
-            finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r);
+            finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r, cb_ex);
             int e = status_wsa(st);
             if (e) { set_wsa(cb && st == S_BUFFER_OVERFLOW ? WSA_IO_PENDING : e); return SOCKET_ERROR; }
             return 0;
@@ -1578,7 +1608,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         }
         if (!cb) tt_overlapped_start(ov);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
-        sock_op *op = new_op(owner, ov, cb);
+        sock_op *op = new_op(owner, ov, cb, cb_ex);
         op->kind = OP_RECV; op->flags = flags;
         set_bufs(op, bufs, n);
         op->from = from; op->fromlen = fromlen; op->msg = msg;
@@ -1600,11 +1630,11 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             do r = recv(fd, &peek, 1, (flags & MSG_OOB) | MSG_PEEK | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (int pe = stream_eof_err_locked(s, r, errno)) { r = -1; errno = pe; }
             if (r >= 0) {
-                if (msg) msg->dwFlags = 0;
+                if (msg) tt_poke(&msg->dwFlags, (ULONG)0);
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, true);
                 pthread_mutex_unlock(&s->m);
                 if (bytes) *bytes = 0;
-                finish_inline(owner, ov, (ws_cb)cb, 0, 0);
+                finish_inline(owner, ov, (ws_cb)cb, 0, 0, cb_ex);
                 return 0;
             }
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -1620,12 +1650,20 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if ((flags & MSG_OOB) && s->type == SOCK_STREAM) {
                 __atomic_store_n(&s->oob_used, true, __ATOMIC_RELAXED);
                 ssize_t ob = take_oob_locked(s, iov_stk, n, (flags & MSG_PEEK) != 0);
+                if (ob == -2) {
+                    DWORD st = 0xC0000005u;
+                    pthread_mutex_unlock(&s->m);
+                    __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+                    tt_ov_wake_if_needed(ov);
+                    set_wsa(WSAEFAULT);
+                    return SOCKET_ERROR;
+                }
                 if (ob >= 0) {
-                    if (msg) msg->dwFlags = 0;
+                    if (msg) tt_poke(&msg->dwFlags, (ULONG)0);
                     reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK), true);
                     pthread_mutex_unlock(&s->m);
                     if (bytes) *bytes = (DWORD)ob;
-                    finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)ob);
+                    finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)ob, cb_ex);
                     return 0;
                 }
             }
@@ -1660,7 +1698,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
                     pthread_mutex_unlock(&s->m);
                     if (bytes) *bytes = (DWORD)got;
-                    finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)got);
+                    finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)got, cb_ex);
                     return 0;
                 }
                 if (r < 0 && errno != EAGAIN) {
@@ -1672,7 +1710,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     set_wsa(status_wsa(st));
                     return SOCKET_ERROR;
                 }
-                sock_op *op = new_op(owner, ov, cb);
+                sock_op *op = new_op(owner, ov, cb, cb_ex);
                 op->kind = OP_RECV; op->flags = flags;
                 set_bufs(op, bufs, n);
                 op->done = got;
@@ -1712,14 +1750,14 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 bool ctrunc = false;
                 if (msg) {
                     ULONG wf = ctl_to_win(s, &m, msg) | (trunc ? WMSG_TRUNC : 0);
-                    msg->dwFlags = wf;
+                    tt_poke(&msg->dwFlags, wf);
                     ctrunc = (wf & WMSG_CTRUNC) != 0;
                 }
                 DWORD st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK), true);
                 pthread_mutex_unlock(&s->m);
                 if (bytes) *bytes = (DWORD)r;
-                finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r);
+                finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r, cb_ex);
                 int e = status_wsa(st);
                 if (e) { set_wsa(cb && st == S_BUFFER_OVERFLOW ? WSA_IO_PENDING : e); return SOCKET_ERROR; }
                 return 0;
@@ -1737,7 +1775,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             }
         }
     }
-    sock_op *op = new_op(owner, ov, cb);
+    sock_op *op = new_op(owner, ov, cb, cb_ex);
     op->kind = OP_RECV; op->flags = flags;
     set_bufs(op, bufs, n);
     op->from = from; op->fromlen = fromlen; op->msg = msg;
@@ -1985,17 +2023,30 @@ int tt_sock_traffic_class(SOCKET h, int tclass, int *old, uint64_t want, uint64_
     if (tclass >= 0 && r.s->family == AF_INET6) setsockopt(r.fd, IPPROTO_IP, IP_TOS, &tclass, sizeof tclass);   /* (v6-only: refused, fine) */
     return 0;
 }
-SOCKET tt_ws2::sock_handle(int fd, int family, int type, int proto, bool inherit, tt_sock **out)
+tt_object *tt_ws2::sock_create(int fd, int family, int type, int proto)
 {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = fd;
     tt_sock *s = sock_new(o, family, type, proto);
     s->provider = true;
+    return o;
+}
+SOCKET tt_ws2::sock_publish(tt_object *o, bool inherit, tt::Ref *keep)
+{
+    if (keep) {
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        *keep = tt::Ref(o);
+    }
     HANDLE h = tt_handle_alloc_access(o, 0x0016019Fu /* FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC */);
-    if (!h) { tt_object_release(o); set_wsa(WSAEMFILE); return INVALID_SOCKET; }
+    if (!h) {
+        o->u.file.fd = -1;   /* caller closes fd on INVALID_SOCKET */
+        if (keep) *keep = tt::Ref();
+        tt_object_release(o);
+        set_wsa(WSAEMFILE);
+        return INVALID_SOCKET;
+    }
     if (inherit) tt_handle_set_flags(h, 1, 1);   /* sockets are inheritable unless WSA_FLAG_NO_HANDLE_INHERIT */
-    if (out) *out = s;
     return (SOCKET)h;
 }
 
@@ -2548,18 +2599,22 @@ ssize_t tt_ws2::do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *
     return do_sendmsg_raw(r, iov, niov, to, tl, flags, ctl && !ctl->empty() ? ctl->data() : nullptr, ctl ? ctl->size() : 0, alertable, force_block);
 }
 
-/* ReadFile/WriteFile on a socket handle */
-int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write)
+/* ReadFile/WriteFile/ReadFileEx/WriteFileEx on a socket handle */
+int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write, void *cb)
 {
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     sref r; r.o = tt::Ref(o); r.s = o->u.file.sock;
     if (!r.hold()) { set_wsa(WSAENOTSOCK); return 0; }
     if (done) *done = 0;
     if (ovp) {
+        if (cb && o->port) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (write && __atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
+        if (!write && __atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
+        if (!write && r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return 0; }
         WSABUF wb = { n, (char *)buf };
         int rc = write
-            ? submit_send_ov(o, r.s, &wb, 1, 0, nullptr, 0, nullptr, 0, (WSAOV *)ovp, nullptr, done)
-            : submit_recv_ov(o, r.s, &wb, 1, 0, nullptr, nullptr, nullptr, (WSAOV *)ovp, nullptr, done);
+            ? submit_send_ov(o, r.s, &wb, 1, 0, nullptr, 0, nullptr, 0, (WSAOV *)ovp, cb, done, cb != nullptr)
+            : submit_recv_ov(o, r.s, &wb, 1, 0, nullptr, nullptr, nullptr, (WSAOV *)ovp, cb, done, nullptr, cb != nullptr);
         if (rc == 0) return 1;
         return wsa_error == WSA_IO_PENDING ? -1 : 0;
     }

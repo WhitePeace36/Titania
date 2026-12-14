@@ -997,10 +997,16 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         queue_ex_apc(cb, 0, r, ov);
         return TRUE;
     }
-    if (!file) {   /* sockets and HID devices: as before */
+    if (o->u.file.sock) {
+        int u = tt_sock_file_io(o.get(), b, n, NULL, ov, write, (void *)cb);
+        if (u == 0) return FALSE;
+        tt_set_last_error(last);
+        return TRUE;
+    }
+    if (!file) {   /* HID and comm devices */
         DWORD r = 0;
         BOOL ok = write ? tt_WriteFile(h, b, n, &r, ov) : tt_ReadFile(h, b, n, &r, ov);
-        cb(ok ? 0 : tt_get_last_error(), r, ov);
+        if (ok) queue_ex_apc(cb, 0, r, ov);
         return ok;
     }
     /* sector-aligned as for ReadFile (bug: unchecked, a misaligned ReadFileEx succeeded) */

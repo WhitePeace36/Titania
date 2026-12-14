@@ -87,6 +87,11 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     if (unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
     if (sendlen && (!sendbuf || !user_readable(sendbuf, sendlen))) { set_wsa(WSAEFAULT); return FALSE; }
+    char *sbuf = nullptr;
+    if (sendbuf && sendlen) {
+        if (sendlen > (64u << 20) || !(sbuf = (char *)malloc(sendlen))) { set_wsa(WSAENOBUFS); return FALSE; }
+        if (!tt_poke_copy(sbuf, sendbuf, sendlen)) { free(sbuf); set_wsa(WSAEFAULT); return FALSE; }
+    }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     if (r.s->state == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
@@ -103,6 +108,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     }
     if (rc && errno != EINPROGRESS) {
         int e = errno;
+        free(sbuf);
         if (e == ECONNREFUSED || e == ENETUNREACH || e == EHOSTUNREACH || e == ETIMEDOUT || e == ECONNRESET) {
             /* the host knows the outcome at once (no route): on Windows a connection that cannot be made is still
              * pending first and completes with the error (event, port, Internal), exactly once */
@@ -127,9 +133,9 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     set_state(r.s, ST_CONNECTING);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
     op->kind = OP_CONNECT;
-    if (sendbuf && sendlen) {
-        op->send_buf.assign((const char *)sendbuf, (const char *)sendbuf + sendlen);
-        op->iov_push({ op->send_buf.data(), op->send_buf.size() });
+    if (sbuf) {
+        op->send_buf = sbuf;
+        op->iov_push({ op->send_buf, sendlen });
         op->total = sendlen;
     }
     (void)sent;   /* only for a ConnectEx that finishes at once, and it never does on Windows */
@@ -233,7 +239,16 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
 {
     (void)per_send;
     sref r; if (!r.get(h)) return FALSE;
-    if (count && (!els || count > UINT32_MAX / sizeof *els || !user_readable(els, (size_t)count * sizeof *els))) { set_wsa(WSAEFAULT); return FALSE; }
+    if (count) {
+        size_t bytes = 0;
+        if (!els || __builtin_mul_overflow((size_t)count, sizeof *els, &bytes)) { set_wsa(WSAEFAULT); return FALSE; }
+        constexpr DWORD MAX_TP_ELS = 65536;
+        if (count > MAX_TP_ELS) {
+            if (!user_readable(els, (size_t)MAX_TP_ELS * sizeof *els)) { set_wsa(WSAEFAULT); return FALSE; }
+            set_wsa(WSAENOBUFS); return FALSE;
+        }
+        if (!user_readable(els, bytes)) { set_wsa(WSAEFAULT); return FALSE; }
+    }
     if (!xmit_connected(r)) return FALSE;
     if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
@@ -245,7 +260,10 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
         bool mem = e.dwElFlags & TP_ELEMENT_MEMORY, file = e.dwElFlags & TP_ELEMENT_FILE;
         if (mem == file) { if (ov) discard(op); else delete op; set_wsa(WSAEINVAL); return FALSE; }
         xmit_seg x;
-        if (mem) { x.buf = (const char *)e.pBuffer; x.len = e.cLength; if (e.cLength && !e.pBuffer) { if (ov) discard(op); else delete op; set_wsa(WSAEFAULT); return FALSE; } }
+        if (mem) {
+            x.buf = (const char *)e.pBuffer; x.len = e.cLength;
+            if (e.cLength && (!e.pBuffer || !user_readable(e.pBuffer, e.cLength))) { if (ov) discard(op); else delete op; set_wsa(WSAEFAULT); return FALSE; }
+        }
         else if (!xmit_file_seg(e.hFile, e.nFileOffset, e.cLength, &x)) { if (ov) discard(op); else delete op; return FALSE; }
         x.eop = e.dwElFlags & TP_ELEMENT_EOP;
         op->segs.push_back(x);
@@ -450,7 +468,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             set_wsa(WSAEFAULT); return SOCKET_ERROR;
         }
         size_t need = sizeof(void *) + (size_t)n * sizeof(WS_SOCKET_ADDRESS);
-        if (!user_readable(in, need, need) || !user_writable(out, need, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (!user_readable(in, need) || !user_writable(out, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         const WS_SOCKET_ADDRESS *src = (const WS_SOCKET_ADDRESS *)((const char *)in + sizeof(void *));
         std::vector<std::pair<int, WS_SOCKET_ADDRESS>> v;
         for (INT i = 0; i < n; i++) {

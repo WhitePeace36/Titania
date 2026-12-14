@@ -1578,7 +1578,7 @@ public:
     tt_unwind_entry(const tt_unwind_entry &) = delete;
     tt_unwind_entry &operator=(const tt_unwind_entry &) = delete;
 };
-int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */
+int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write, void *cb = nullptr);   /* ReadFile/WriteFile/Ex: 1 ok, 0 failed, -1 pending */
 /* CancelIo(Ex): true if an operation was cancelled; only: just those that thread issued (CancelIo) */
 bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
 

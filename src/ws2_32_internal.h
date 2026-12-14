@@ -113,6 +113,7 @@ struct sock_op {
     WSAOV *ov = nullptr;
     tt_object *owner = nullptr;                /* the socket whose event/port gets the completion (a reference) */
     ws_cb cb = nullptr; tt_object *thread = nullptr;   /* completion routine: an APC to the issuing thread */
+    bool cb_ex = false;                        /* ReadFileEx/WriteFileEx 3-arg completion routine */
     uint64_t issuer = 0;                      /* tt_issuer(): CancelIo cancels only the calling thread's operations */
     iovec iov_inline[4] = {}; size_t iov_n = 0;
     std::vector<iovec> iov; size_t total = 0, done = 0;
@@ -130,9 +131,9 @@ struct sock_op {
     tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false, tracked = false;   /* AcceptEx */
     bool late = false;   /* completes through the OVERLAPPED even when it is done at once (AcceptEx taking a deferred connection) */
     bool busy_owner = false;   /* incremented owner->nt_busy for event-less overlapped I/O */
-    WSAMSG_ *msg = nullptr; std::vector<char> ctl, send_buf;   /* WSARecvMsg/WSASendMsg control data; ConnectEx initial payload */
+    WSAMSG_ *msg = nullptr; std::vector<char> ctl; char *send_buf = nullptr;   /* WSARecvMsg/WSASendMsg control data; ConnectEx initial payload */
     std::vector<xmit_seg> segs; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
-    ~sock_op() { for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
+    ~sock_op() { free(send_buf); for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
 };
 struct done_op { sock_op *op; DWORD status; };
 struct afd_ent; struct afd_poll;
@@ -220,7 +221,7 @@ extern uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, 
 extern void tt_ov_wait_sync(void *ovp);        /* iocp.cpp: ov_wait_buckets Dekker protocol */
 extern bool tt_ov_wait_event(void *ovp);       /* iocp.cpp: wait for the OVERLAPPED's event, if it has one */
 extern void tt_ov_wake_if_needed(void *ovp);   /* iocp.cpp: wake waiters only when bucket count > 0 */
-struct apc_args { ws_cb cb; DWORD err, bytes; WSAOV *ov; };
+struct apc_args { ws_cb cb; DWORD err, bytes; WSAOV *ov; bool file_ex = false; };
 #define WSA_FLAG_OVERLAPPED 0x01
 #define WSA_FLAG_NO_HANDLE_INHERIT 0x80
 typedef struct {
@@ -301,7 +302,7 @@ int host_rflags(int f);
 bool is_udp(const tt_sock *s);
 uint64_t mono_ms();
 int64_t mono_ns();
-sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb);
+sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex = false);
 bool not_started();
 bool post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* the async notifications: PostMessage or WSApSetPostRoutine's routine */
 void pins_drop_below(tt_thread *t, uintptr_t below, bool all);
@@ -325,7 +326,8 @@ void complete_connecting(tt_sock *s);
 void set_state(tt_sock *s, int state);
 void set_wsa(int e);
 void signal_event(tt_object *ev);
-SOCKET sock_handle(int fd, int family, int type, int proto, bool inherit, tt_sock **out = nullptr);
+tt_object *sock_create(int fd, int family, int type, int proto);
+SOCKET sock_publish(tt_object *o, bool inherit, tt::Ref *keep = nullptr);
 extern __thread tt_thread *sock_me;
 void sockwake_prepare();
 const sigset_t *sockwake_open_mask();
@@ -335,17 +337,17 @@ DWORD errno_status(int e);   /* the NTSTATUS an overlapped operation completes w
 int submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes);
 int submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
                    const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
-                   WSAOV *ov, void *cb, DWORD *bytes);
+                   WSAOV *ov, void *cb, DWORD *bytes, bool cb_ex = false);
 int submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
-                   void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags = nullptr);
+                   void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags = nullptr, bool cb_ex = false);
 udp_errs udp_errq_take(int fd, int match);
 void udp_note(tt_sock *s, int cls);
 bool udp_poll_err(tt_sock *s, int fd);
 bool udp_readable_pending(const tt_sock *s);
 void udp_recverr(int fd, int family, bool on);
 int update_interest(tt_sock *s);   /* 0, or the host error arming failed with (arm_failed_locked) */
-bool user_readable(const void *p, size_t n, size_t cap = 1024);
-bool user_writable(void *p, size_t n, size_t cap = 1024);
+bool user_readable(const void *p, size_t n);
+bool user_writable(void *p, size_t n);
 bool bufs_ok(const WSABUF *b, DWORD n);
 int waiter_add(tt_sock *s, sock_waiter *w, int fd);
 void waiter_remove(tt_sock *s, sock_waiter *w);

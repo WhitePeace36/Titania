@@ -727,24 +727,25 @@ static size_t db_size(db_kind k, const db_entry &e)
     if (k == DB_SERV) n += e.proto.size() + 1;
     return n;
 }
-static void db_write(db_kind k, const db_entry &e, char *buf)
+static void db_write(db_kind k, const db_entry &e, char *dst, char *base)
 {
     size_t hdr = db_hdr(k);
-    memset(buf, 0, hdr);
-    char **al = (char **)(buf + hdr);
+    memset(dst, 0, hdr);
+    auto rel = [&](char *x) -> char * { return base + (x - dst); };
+    char **al = (char **)(dst + hdr);
     char **ad = al + e.aliases.size() + 1;
     char *p = (char *)(k == DB_HOST ? ad + e.addrs.size() + 1 : ad);
     if (k == DB_HOST) {
-        for (size_t i = 0; i < e.addrs.size(); i++) { ad[i] = p; memcpy(p, e.addrs[i].data(), (size_t)e.addrlen); p += e.addrlen; }
+        for (size_t i = 0; i < e.addrs.size(); i++) { ad[i] = rel(p); memcpy(p, e.addrs[i].data(), (size_t)e.addrlen); p += e.addrlen; }
         ad[e.addrs.size()] = nullptr;
     }
-    auto put = [&](const std::string &s) { char *r = p; memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; return r; };
+    auto put = [&](const std::string &s) { char *r = rel(p); memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; return r; };
     char *name = put(e.name);
     for (size_t i = 0; i < e.aliases.size(); i++) al[i] = put(e.aliases[i]);
     al[e.aliases.size()] = nullptr;
-    if (k == DB_HOST) { ws_hostent *h = (ws_hostent *)buf; h->h_name = name; h->h_aliases = al; h->h_addrtype = (short)e.addrtype; h->h_length = (short)e.addrlen; h->h_addr_list = ad; }
-    else if (k == DB_SERV) { ws_servent *s = (ws_servent *)buf; s->s_name = name; s->s_aliases = al; s->s_proto = put(e.proto); s->s_port = (short)e.number; }
-    else { ws_protoent *pe = (ws_protoent *)buf; pe->p_name = name; pe->p_aliases = al; pe->p_proto = (short)e.number; }
+    if (k == DB_HOST) { ws_hostent *h = (ws_hostent *)dst; h->h_name = name; h->h_aliases = (char **)rel((char *)al); h->h_addrtype = (short)e.addrtype; h->h_length = (short)e.addrlen; h->h_addr_list = (char **)rel((char *)ad); }
+    else if (k == DB_SERV) { ws_servent *s = (ws_servent *)dst; s->s_name = name; s->s_aliases = (char **)rel((char *)al); s->s_proto = put(e.proto); s->s_port = (short)e.number; }
+    else { ws_protoent *pe = (ws_protoent *)dst; pe->p_name = name; pe->p_aliases = (char **)rel((char *)al); pe->p_proto = (short)e.number; }
 }
 
 /* WSAAsyncGetXByY: the lookup runs on a native thread; the result is copied into the caller's
@@ -776,17 +777,24 @@ static void *async_worker(void *p)
     case DB_SERV: e.err = serv_lookup(q->op ? nullptr : q->a.c_str(), q->num, q->has_b ? q->b.c_str() : nullptr, &e); break;
     case DB_PROTO: e.err = proto_lookup(q->op ? nullptr : q->a.c_str(), q->num, &e); break;
     }
+    size_t need = 0;
+    std::vector<char> tmp;
+    if (!e.err) {
+        need = db_size(q->kind, e);
+        if (q->buf && q->buflen >= 0 && need <= (size_t)q->buflen) {
+            tmp.resize(need);
+            db_write(q->kind, e, tmp.data(), q->buf);
+        }
+    }
     pthread_mutex_lock(&async_lock);   /* held while copying: after a successful cancel the buffer is never touched */
     async_unlist(q);
     async_done[async_done_n++ % 32] = q->handle;
     if (!q->cancelled) {
         ULONG lp;
         if (e.err) lp = (ULONG)e.err << 16;
-        else {
-            size_t need = db_size(q->kind, e);
-            if (!q->buf || q->buflen < 0 || need > (size_t)q->buflen) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAENOBUFS << 16);
-            else { db_write(q->kind, e, q->buf); lp = (ULONG)(need & 0xFFFF); }
-        }
+        else if (tmp.empty()) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAENOBUFS << 16);
+        else if (!tt_poke_copy(q->buf, tmp.data(), need)) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAEFAULT << 16);
+        else lp = (ULONG)(need & 0xFFFF);
         post_msg(q->hwnd, q->msg, (WPARAM)q->handle, (LPARAM)lp);
     }
     pthread_mutex_unlock(&async_lock);
@@ -820,45 +828,61 @@ static async_req *async_new(HWND hwnd, UINT msg, char *buf, int buflen, db_kind 
     q->hwnd = hwnd; q->msg = msg; q->buf = buf; q->buflen = buflen; q->kind = k; q->op = op;
     return q;
 }
+static bool async_buf_ok(char *buf, int buflen)
+{
+    if (buflen > 0 && (!buf || !user_writable(buf, (size_t)buflen))) { set_wsa(WSAEFAULT); return false; }
+    return true;
+}
 static WINAPI HANDLE tt_WSAAsyncGetHostByName(HWND hwnd, UINT msg, const char *name, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    if (!name) { set_wsa(WSAEFAULT); return nullptr; }
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 0); q->a = name;
+    size_t nlen = 0;
+    if (!name || !tt_safe_cstrnlen(name, 1024, &nlen)) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!async_buf_ok(buf, buflen)) return nullptr;
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 0); q->a.assign(name, nlen);
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetHostByAddr(HWND hwnd, UINT msg, const char *addr, int len, int type, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    if (!addr || len <= 0 || len > 16) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!addr || len <= 0 || len > 16 || !user_readable(addr, (size_t)len)) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!async_buf_ok(buf, buflen)) return nullptr;
     async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 1); q->a.assign(addr, (size_t)len); q->alen = len; q->atype = type;
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetServByName(HWND hwnd, UINT msg, const char *name, const char *proto, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    if (!name) { set_wsa(WSAEFAULT); return nullptr; }
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 0); q->a = name;
-    if (proto) { q->b = proto; q->has_b = true; }
+    size_t nlen = 0, plen = 0;
+    if (!name || !tt_safe_cstrnlen(name, 256, &nlen) || (proto && !tt_safe_cstrnlen(proto, 256, &plen))) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!async_buf_ok(buf, buflen)) return nullptr;
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 0); q->a.assign(name, nlen);
+    if (proto) { q->b.assign(proto, plen); q->has_b = true; }
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetServByPort(HWND hwnd, UINT msg, int port, const char *proto, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
+    size_t plen = 0;
+    if (proto && !tt_safe_cstrnlen(proto, 256, &plen)) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!async_buf_ok(buf, buflen)) return nullptr;
     async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 1); q->num = port;   /* network byte order, as getservbyport */
-    if (proto) { q->b = proto; q->has_b = true; }
+    if (proto) { q->b.assign(proto, plen); q->has_b = true; }
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetProtoByName(HWND hwnd, UINT msg, const char *name, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    if (!name) { set_wsa(WSAEFAULT); return nullptr; }
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 0); q->a = name;
+    size_t nlen = 0;
+    if (!name || !tt_safe_cstrnlen(name, 256, &nlen)) { set_wsa(WSAEFAULT); return nullptr; }
+    if (!async_buf_ok(buf, buflen)) return nullptr;
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 0); q->a.assign(name, nlen);
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetProtoByNumber(HWND hwnd, UINT msg, int num, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
+    if (!async_buf_ok(buf, buflen)) return nullptr;
     async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 1); q->num = num;
     return async_start(q);
 }

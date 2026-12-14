@@ -2136,3 +2136,12 @@ src/mpr.cpp               ^(netapi32|wave_857|wave_872|wave_984)\b
 src/normaliz.cpp          ^(kernelext|p3_ntdll_452|wave_984)\b
 src/bluetooth_bth.cpp     ^(wine_impl_sec_bt_snmp_474|wave_984)\b
 src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_984)\b
+
+# Wave 987 (Deep Audit #11 Part 1: Winsock / Reactor / Async DNS / Overlapped Socket FileEx)
+tests/wave_987.c          ^wave_987\b
+src/ws2_32_internal.h     ^(sockets|sockasync|sockmsg|sockext|sockrobust|afd|wave_987)\b
+src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|sockrobust|afd|wave_987)\b
+src/ws2_32_sock.cpp       ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_987)\b
+src/ws2_32_ext.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_987)\b
+src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_987)\b
+src/file.cpp              ^(files|iocp|wave_987)\b
