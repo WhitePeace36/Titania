@@ -556,10 +556,15 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
         tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop, true);
         return TRUE;
     }
+    /* Win32 StretchBlt: negative width/height includes origin pixel (covers [x+w+1, x+1) rather than [x+w, x)) */
+    if (w < 0 && x < INT_MAX) x++;
+    if (h < 0 && y < INT_MAX) y++;
     if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
     gdi_dc *sdc = gdi_get_dc(hs);
     src_info si;
     if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
+    if (sw < 0 && sx < INT_MAX) sx++;
+    if (sh < 0 && sy < INT_MAX) sy++;
     double ax, ay, bx, by;
     gdi_lp_to_dp(sdc, sx, sy, &ax, &ay); gdi_lp_to_dp(sdc, sx + sw, sy + sh, &bx, &by);
     return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch);

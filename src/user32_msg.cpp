@@ -40,8 +40,10 @@ static WINAPI LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { retu
  * then. HWND_BROADCAST: every top-level window, each with the timeout; TRUE. */
 static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
 {
+    if (f & ~(SMTO_BLOCK_ | SMTO_ABORTIFHUNG_ | SMTO_NOTIMEOUTIFNOTHUNG_ | SMTO_ERRORONEXIT_)) return FALSE;
+    if (r) *r = 0;
     LRESULT x;
-    if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, f, t); if (r) *r = 0; return TRUE; }
+    if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, f, t); return TRUE; }
     if (!send_message_ex(h, m, w, l, from ? from : 2, f, t == XM_NO_TIMEOUT ? t - 1 : t, &x)) return FALSE;
     if (r) *r = (DWORD_PTR)x;
     return TRUE;

@@ -232,6 +232,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (parent && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
     }
+    if (!cls_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     /* cls_now: what the window takes from this registration of the class. Another thread may unregister it meanwhile,
      * and its struct then serves another class (bug: extra bytes of one, size and procedure of the other) */
     tt_class cls_now;
@@ -1053,18 +1054,19 @@ static WINAPI BOOL tt_IsChild(HWND p, HWND c)
     for (int d = 0; d < 1024 && x; d++) { HWND up = any_parent(x); if (up == p) return TRUE; x = up; }
     return FALSE;
 }
+static inline HWND message_window() { return HWND_FROM_INDEX(MESSAGE_INDEX); }
 static WINAPI HWND tt_GetParent(HWND h)
 {
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     DWORD style; HWND parent, owner;
     if (w) { style = w->style; parent = w->parent; owner = w->owner; }
     else if (foreign(h, &xi)) { style = xi.style; parent = (HWND)(uintptr_t)xi.parent; owner = (HWND)(uintptr_t)xi.owner; }
-    else { if (h != tt_GetDesktopWindow()) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return NULL; }
-    /* Windows: a popup's owner, a child's parent (the desktop for a top-level window styled WS_CHILD),
+    else { if (h != tt_GetDesktopWindow() && h != message_window()) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return NULL; }
+    /* Windows: a popup's owner, a child's parent (the desktop or message-only root for a top-level WS_CHILD),
      * nothing for an overlapped window, owned or not (bug: the owner of any owned window; a window of
      * another process still went by "parent, else owner", review F5) */
     if (style & WS_POPUP) return owner;
-    if (style & WS_CHILD) return parent ? parent : tt_GetDesktopWindow();
+    if (style & WS_CHILD) return parent ? parent : (w && w->message_only ? message_window() : tt_GetDesktopWindow());
     return NULL;
 }
 /* GA_PARENT: the parent (the desktop for a top-level window); GA_ROOT: the top-level window up the parent chain;
@@ -1076,14 +1078,14 @@ WINAPI HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
     tt_window *w = tt_window_get(h);
     if (!w && !tt_xwin_owner(h, NULL)) { if (h != tt_GetDesktopWindow()) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     /* the chain may cross into other processes (SetParent across processes) */
-    if (f == 1 /* GA_PARENT */) { HWND p = any_parent(h); return p && any_window(p) ? p : tt_GetDesktopWindow(); }
+    if (f == 1 /* GA_PARENT */) { HWND p = any_parent(h); return p && any_window(p) ? p : (w && w->message_only ? message_window() : tt_GetDesktopWindow()); }
     if (f != 2 /* GA_ROOT */ && f != 3 /* GA_ROOTOWNER */) return NULL;
     HWND r = h;
     if (f == 3) {
-        HWND desk = tt_GetDesktopWindow();
+        HWND desk = tt_GetDesktopWindow(), msgw = message_window();
         for (int d = 0; d < 1024; d++) {
             HWND o = tt_GetParent(r);
-            if (!o || o == r || (!any_window(o) && o != desk)) break;
+            if (!o || o == r || (!any_window(o) && o != desk && o != msgw)) break;
             r = o;
         }
         return r;

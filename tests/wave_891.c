@@ -154,7 +154,7 @@ static void test_bitmap_dib(void)
     HBITMAP ddb32 = CreateCompatibleBitmap(screen, 8, 8);
     memset(&bi, 0, sizeof bi);
     bi.h.biSize = sizeof(BITMAPINFOHEADER);
-    CHECK(GetDIBits(screen, ddb32, 0, 1, NULL, (BITMAPINFO *)&bi, DIB_RGB_COLORS) == 8 &&
+    CHECK(GetDIBits(screen, ddb32, 0, 1, NULL, (BITMAPINFO *)&bi, DIB_RGB_COLORS) == 1 &&
           bi.h.biCompression == BI_BITFIELDS && !bi.c[0] && !bi.c[1] && !bi.c[2],
           "GetDIBits bpp=0 sets BI_BITFIELDS without writing masks");
     CHECK(GetDIBits(screen, ddb32, 0, 8, NULL, (BITMAPINFO *)&bi, DIB_RGB_COLORS) == 1 &&

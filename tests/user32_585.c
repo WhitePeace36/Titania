@@ -285,7 +285,7 @@ static void test_unknown_class(void)
 {
     FAILS_WITH(mk(L"t585none", 0, NULL), ERROR_CANNOT_FIND_WND_CLASS);
     FAILS_WITH(CreateWindowExA(0, "t585none", "", 0, 0, 0, 1, 1, NULL, NULL, NULL, NULL), ERROR_CANNOT_FIND_WND_CLASS);
-    FAILS_WITH(mk(NULL, 0, NULL), ERROR_CANNOT_FIND_WND_CLASS);
+    FAILS_WITH(mk(NULL, 0, NULL), ERROR_INVALID_PARAMETER);
     CHECK(reg(L"t585none", child_proc, 0, NULL, 0));   /* the failure did not take the name */
     HWND h = mk(L"t585none", WS_POPUP, NULL);
     CHECK(h && DestroyWindow(h) && UnregisterClassW(L"t585none", NULL));

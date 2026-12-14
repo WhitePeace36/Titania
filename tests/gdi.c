@@ -457,7 +457,7 @@ static void test_blits(void)
     CHECK(BitBlt(d, 0, 0, 15, 15, d, 1, 1, SRCCOPY) && PX(dp, 16, 0, 0) == 17 && PX(dp, 16, 14, 14) == 255 && PX(dp, 16, 15, 15) == 255);
     /* mirrored 1:1 StretchBlt */
     for (int i = 0; i < 64; i++) sp[i] = i;
-    CHECK(StretchBlt(d, 8, 0, -8, 8, s, 0, 0, 8, 8, SRCCOPY) && PX(dp, 16, 7, 0) == 0 && PX(dp, 16, 0, 0) == 7 && PX(dp, 16, 0, 3) == 31);
+    CHECK(StretchBlt(d, 7, 0, -8, 8, s, 0, 0, 8, 8, SRCCOPY) && PX(dp, 16, 7, 0) == 0 && PX(dp, 16, 0, 0) == 7 && PX(dp, 16, 0, 3) == 31);
     /* 8 bpp to 8 bpp maps colours, not indexes; 32 to 8 the nearest entry; 16 bpp keeps 5 bits */
     RGBQUAD p1[4] = { { 0, 0, 0 }, { 0, 0, 255 }, { 0, 255, 0 }, { 255, 0, 0 } }, p2[4] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 0, 0, 0 } };
     HDC a8, b8, c16; BYTE *ab, *bb; WORD *cb;
@@ -490,7 +490,7 @@ static void test_blits(void)
     SetTextColor(d, RGB(9, 9, 9)); SetBkColor(d, RGB(7, 7, 7));
     clear(dp, 256, 0);
     CHECK(StretchBlt(d, 0, 0, 8, 2, mdc, 0, 0, 2, 1, SRCCOPY) && PX(dp, 16, 0, 0) == 0x070707 && PX(dp, 16, 3, 1) == 0x070707 && PX(dp, 16, 4, 0) == 0x090909 && PX(dp, 16, 8, 0) == 0);
-    CHECK(StretchBlt(d, 8, 0, -8, 1, mdc, 0, 0, 2, 1, SRCCOPY) && PX(dp, 16, 7, 0) == 0x070707 && PX(dp, 16, 0, 0) == 0x090909);
+    CHECK(StretchBlt(d, 7, 0, -8, 1, mdc, 0, 0, 2, 1, SRCCOPY) && PX(dp, 16, 7, 0) == 0x070707 && PX(dp, 16, 0, 0) == 0x090909);
     clear(dp, 256, 0x0000FF);
     CHECK(StretchBlt(d, 0, 0, 8, 1, mdc, 0, 0, 2, 1, SRCPAINT) && PX(dp, 16, 0, 0) == 0x0707FF && PX(dp, 16, 7, 0) == 0x0909FF);
     DeleteDC(mdc); DeleteObject(mb);
@@ -882,7 +882,7 @@ static void test_robust_r2(void)
             memset(raw + 14, 0, sizeof small_bih);
             DWORD bsz = sizeof(BITMAPINFOHEADER);
             memcpy(raw + 14, &bsz, 4);
-            CHECK(GetDIBits(dc, ub, 0, 0, NULL, (BITMAPINFO *)(raw + 14), DIB_RGB_COLORS) == 2);
+            CHECK(GetDIBits(dc, ub, 0, 0, NULL, (BITMAPINFO *)(raw + 14), DIB_RGB_COLORS) == 1);
             DeleteObject(ub);
         }
     }
@@ -1994,7 +1994,7 @@ int main(void)
     CHECK(StretchBlt(dc, 20, 20, 4, 4, dc2, 0, 0, 2, 2, SRCCOPY));
     CHECK(PX(p, 64, 20, 20) == 0x0000FF && PX(p, 64, 21, 21) == 0x0000FF && PX(p, 64, 22, 20) == 0x00FF00 && PX(p, 64, 20, 22) == 0xFF0000 && PX(p, 64, 23, 23) == 0xFFFFFF);
     /* mirrored */
-    CHECK(StretchBlt(dc, 30, 20, 2, 1, dc2, 2, 0, -2, 1, SRCCOPY) && PX(p, 64, 30, 20) == 0x00FF00 && PX(p, 64, 31, 20) == 0x0000FF);
+    CHECK(StretchBlt(dc, 30, 20, 2, 1, dc2, 1, 0, -2, 1, SRCCOPY) && PX(p, 64, 30, 20) == 0x00FF00 && PX(p, 64, 31, 20) == 0x0000FF);
 
     /* monochrome to colour: 0 bits take the text colour, 1 bits the background colour */
     static const BYTE mono_bits[16] = { 0xF0, 0, 0xF0, 0, 0xF0, 0, 0xF0, 0, 0xF0, 0, 0xF0, 0, 0xF0, 0, 0xF0, 0 };

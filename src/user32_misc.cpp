@@ -577,6 +577,11 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
     tt_window *w = tt_window_get(h);
     if (!w || !n) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     prop_name_touch(n);
+    if (!prop_is_atom(n)) {
+        /* Windows registers string property names in the global atom table (outside prop_lock) */
+        static auto add = (ATOM (WINAPI *)(LPCWSTR))tt_builtin_lookup("kernel32", "GlobalAddAtomW");
+        if (add) { DWORD e = tt_get_last_error(); add(n); tt_set_last_error(e); }
+    }
     tt::ScopedLock l(prop_lock);
     tt_prop **pp = prop_find(w, n);
     if (!*pp) {

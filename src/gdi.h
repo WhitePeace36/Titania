@@ -20,7 +20,7 @@ typedef void *HGDIOBJ;
 
 enum {   /* GetObjectType values */
     G_PEN = 1, G_BRUSH = 2, G_DC = 3, G_METADC = 4, G_PAL = 5, G_FONT = 6, G_BITMAP = 7, G_REGION = 8,
-    G_METAFILE = 9, G_MEMDC = 10, G_EXTPEN = 11, G_ENHMETADC = 12, G_ENHMETAFILE = 13,
+    G_METAFILE = 9, G_MEMDC = 10, G_EXTPEN = 11, G_ENHMETADC = 12, G_ENHMETAFILE = 13, G_COLORSPACE = 14,
 };
 
 struct gdi_obj {

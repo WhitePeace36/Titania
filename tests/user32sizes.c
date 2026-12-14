@@ -394,10 +394,11 @@ static void test_menu_sizes(void)
         }
         SetLastError(0xdeadbeef);
         CHECK(!(ansi ? InsertMenuItemA(m, 0, TRUE, NULL) : InsertMenuItemW(m, 0, TRUE, NULL)) && GetLastError() == ERROR_INVALID_PARAMETER);
-        /* a good size with a bad menu still fails with the menu error */
+        /* a good size with a bad menu still fails (Win11 GetMenuItemInfo sets ERROR_INVALID_PARAMETER) */
         mi.cbSize = full; mi.fMask = MIIM_ID;
+        SetLastError(0xdeadbeef);
         CHECK(!(ansi ? GetMenuItemInfoA(NULL, 0, TRUE, (MENUITEMINFOA *)&mi) : GetMenuItemInfoW(NULL, 0, TRUE, &mi)));
-        CHECK(GetLastError() != ERROR_INVALID_PARAMETER);
+        CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
         while (GetMenuItemCount(m) > 0) DeleteMenu(m, 0, MF_BYPOSITION);
     }
     CHECK(GetMenuItemCount(m) == 0);

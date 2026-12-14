@@ -67,6 +67,7 @@ uint8_t tt_gdi::ntgdi_ext_type(int type)
     case G_BRUSH:       return 0x10; /* NTGDI_OBJ_BRUSH */
     case G_PEN:         return 0x30; /* NTGDI_OBJ_PEN */
     case G_EXTPEN:      return 0x50; /* NTGDI_OBJ_EXTPEN */
+    case G_COLORSPACE:  return 0x0e; /* NTGDI_OBJ_COLORSPACE */
     default:            return 0x01;
     }
 }
@@ -236,7 +237,8 @@ static void init_stock()
     stock[19] = add_stock(new_pen(0, 0, 0));             /* DC_PEN */
     default_bitmap = new_bitmap(1, 1, 1);
     stock[21] = add_stock(default_bitmap);               /* the 1x1 monochrome bitmap of a new memory DC */
-    stock[20] = stock[21];                               /* PRIV_STOCK_BITMAP (STOCK_LAST + 1) */
+    gdi_obj *cs = new gdi_obj(); cs->type = G_COLORSPACE;
+    stock[20] = add_stock(cs);                           /* stock sRGB color space (OBJ_COLORSPACE) */
 }
 void tt_gdi::ensure_stock() { pthread_once(&stock_once, init_stock); }
 static WINAPI HGDIOBJ tt_GetStockObject(int i) { ensure_stock(); return i >= 0 && i < 22 ? stock[i] : nullptr; }
@@ -727,6 +729,26 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     if (!dc) return nullptr;
     if (w < 0 || h < 0) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* (WOW64 leaves the error alone) */
     if (w == 0 || h == 0) return stock[21];
+    /* a memory DC with a DIB section selected produces a compatible DIB section (Win32) */
+    if (dc->kind == 0 && dc->surface && dc->surface->dib) {
+        gdi_bitmap *src = dc->surface;
+        long long st = (((long long)w * src->bpp + 31) / 32) * 4;
+        if (st <= 0 || st > INT32_MAX || st * h > INT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        gdi_bitmap *b = new (std::nothrow) gdi_bitmap();
+        if (!b) return nullptr;
+        b->type = G_BITMAP; b->dib = true;
+        b->w = w; b->h = h; b->bpp = src->bpp; b->stride = (int)st;
+        size_t n = (size_t)b->stride * (size_t)h;
+        uint8_t *mem = (uint8_t *)tt_vm_mmap_user(n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) { delete b; return nullptr; }
+        b->map = mem; b->map_len = n ? n : 1; b->mem = mem;
+        if (src->pitch > 0) { b->top = mem; b->pitch = b->stride; }
+        else { b->top = mem + (size_t)b->stride * (size_t)(h - 1); b->pitch = -b->stride; }
+        memcpy(b->pal, src->pal, sizeof b->pal); b->ncolors = src->ncolors;
+        memcpy(b->masks, src->masks, sizeof b->masks); b->bitfields = src->bitfields;
+        b->pal_id = gdi_new_pal_id();
+        return gdi_add(b);
+    }
     /* a memory DC with its default bitmap is monochrome; everything else is the 32 bpp display */
     bool mono = dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib;
     gdi_bitmap *b = new_bitmap(w, h, mono ? 1 : 32);
@@ -781,10 +803,14 @@ static void default_color_table(int bpp, uint32_t *pal)
     for (int i = 0; i < 256; i++) pal[i] = (uint32_t)((i & 7) * 0x20) << 16 | (uint32_t)(((i >> 3) & 7) * 0x20) << 8 | (uint32_t)((i >> 6) * 0x40);
     for (int i = 0; i < 10; i++) { pal[i] = sys[i]; pal[246 + i] = sys[10 + i]; }   /* the static colours */
 }
+static inline bool valid_bih_size(DWORD sz)
+{
+    return sz == 40 || sz == 52 || sz == 56 || sz == 64 || sz == 108 || sz == 124;
+}
 /* a BITMAPINFO from an application, checked and normalised as win32k does: BITMAPCOREHEADER (RGBTRIPLE
  * table, WORD sizes) or BITMAPINFOHEADER and larger (V4/V5); the image size must fit 32 bits; the
  * colour table from RGB values, DIB_PAL_COLORS indexes into the DC's palette, or DIB_PAL_INDICES */
-bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *d)
+bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *d, bool *overflow)
 {
     if (!bi || (uintptr_t)bi < 0x10000 || usage > 2 /* DIB_PAL_INDICES */ || !tt_mem_readable(bi, sizeof(DWORD))) return false;
     /* BITMAPINFO after a 14-byte BITMAPFILEHEADER is 2-byte aligned: copy header via memcpy */
@@ -797,7 +823,7 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
         memcpy(c, (const uint8_t *)bi + 4, sizeof c);
         w = c[0]; h = c[1]; planes = c[2]; bpp = c[3];
         d->compression = 0; d->core = true;
-    } else if (bsz >= 40) {
+    } else if (valid_bih_size(bsz)) {
         if (!tt_mem_readable(bi, sizeof(BIH))) return false;
         BIH hdr;
         memcpy(&hdr, bi, sizeof hdr);
@@ -816,7 +842,7 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
     }
     unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
     if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride > (unsigned long long)INT32_MAX ||
-        stride * (unsigned long long)ah > (unsigned long long)INT32_MAX) return false;
+        stride * (unsigned long long)ah > (unsigned long long)INT32_MAX) { if (overflow) *overflow = true; return false; }
     if (usage == 2 && (bpp != 1 || d->compression != 0)) return false;
     d->w = (int)w; d->h = (int)h; d->bpp = (int)bpp; d->stride = (int)stride;
     const uint8_t *base = (const uint8_t *)bi;
@@ -879,15 +905,9 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     if (bits) *bits = nullptr;
     dib_info d;
     if (!bi) return nullptr;
-    if ((uintptr_t)bi >= 0x10000 && tt_mem_readable(bi, sizeof(DWORD))) {   /* no width or compressed RLE: NULL and the error unchanged, as Windows */
-        BIH hdr = {};
-        DWORD bsz = 0; memcpy(&bsz, bi, sizeof bsz);
-        if (bsz >= 40 && tt_mem_readable(bi, sizeof hdr)) {
-            memcpy(&hdr, bi, sizeof hdr);
-            if (!hdr.biWidth || hdr.biCompression == 1 || hdr.biCompression == 2) return nullptr;
-        }
-    }
-    if (usage > 1 || (usage == 1 && !gdi_get_dc(hdc)) || !dib_parse(bi, usage, gdi_get_dc(hdc), false, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (usage > 1 || (usage == 1 && !gdi_get_dc(hdc))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    bool ovf = false;
+    if (!dib_parse(bi, usage, gdi_get_dc(hdc), false, &d, &ovf)) { if (ovf) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if ((d.compression == 3 || d.compression == 6) && usage == 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (d.compression == 6 && (!d.masks[3] || (d.bpp == 16 && (d.masks[0] | d.masks[1] | d.masks[2] | d.masks[3]) > 0xFFFFu) ||
         (d.masks[0] & (d.masks[1] | d.masks[2] | d.masks[3])) || (d.masks[1] & (d.masks[2] | d.masks[3])) || (d.masks[2] & d.masks[3]))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -984,7 +1004,7 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     if (!bi || (uintptr_t)bi < 0x10000 || !tt_mem_readable(bi, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     DWORD bsz = 0;
     memcpy(&bsz, bi, sizeof bsz);
-    if (bsz != 12 && bsz < 40) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (bsz != 12 && !valid_bih_size(bsz)) return 0;
     bool core = bsz == 12;
     if (!tt_mem_readable(bi, core ? 12 : sizeof(BIH))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WORD cw16[4] = {};
@@ -1003,12 +1023,12 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     long long H = h < 0 ? -h : h;
     if (!n || start >= H) bits = nullptr;
     if (!bits && !bpp) {   /* describe the bitmap */
-        if (core) { cw16[0] = (WORD)b->w; cw16[1] = (WORD)b->h; cw16[2] = 1; cw16[3] = (WORD)b->bpp; memcpy((uint8_t *)bi + 4, cw16, sizeof cw16); return b->h; }
+        if (core) { cw16[0] = (WORD)b->w; cw16[1] = (WORD)b->h; cw16[2] = 1; cw16[3] = (WORD)b->bpp; memcpy((uint8_t *)bi + 4, cw16, sizeof cw16); return 1; }
         hdr.biWidth = b->w; hdr.biHeight = b->h; hdr.biPlanes = 1; hdr.biBitCount = (WORD)b->bpp;
         hdr.biCompression = (b->bitfields || b->bpp == 16 || b->bpp == 32) ? 3 : 0; hdr.biSizeImage = (DWORD)(b->stride * b->h);
         hdr.biClrUsed = 0; hdr.biClrImportant = 0; hdr.biXPelsPerMeter = hdr.biYPelsPerMeter = 0;
         memcpy(bi, &hdr, sizeof hdr);
-        return b->h;
+        return 1;
     }
     if (w <= 0 || !h) return 0;
     switch (comp) {
@@ -1278,7 +1298,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
     if (!h) return 0;
     gdi_guard g;
     gdi_obj *o = gdi_get(h);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!o) return 0; /* invalid handle leaves LastError unchanged */
     if (out && (uintptr_t)out < 0x10000) { tt_set_last_error(ERROR_NOACCESS); return 0; }   /* the first 64 KB are never mapped on Windows */
     switch (o->type) {
     case G_PEN: {
@@ -1306,10 +1326,11 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
     case G_BRUSH: {
         gdi_brush *b = static_cast<gdi_brush *>(o);
         if (!out) return sizeof(LOGBRUSH_);
-        if (n < (int)sizeof(LOGBRUSH_)) return 0;
+        if (n <= 0) return 0;
         auto it = brush_orig_hatch.find(b->handle);
         ULONG_PTR hatch = it != brush_orig_hatch.end() ? it->second : (ULONG_PTR)(intptr_t)b->hatch;
-        LOGBRUSH_ lb = { (UINT)b->style, b->color, hatch }; memcpy(out, &lb, sizeof lb);
+        LOGBRUSH_ lb = { (UINT)b->style, b->color, hatch };
+        memcpy(out, &lb, (size_t)std::min(n, (int)sizeof lb));
         return sizeof lb;
     }
     case G_BITMAP: {
@@ -1347,11 +1368,22 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
             memcpy(&la, &f->lf, 28);
             tt_utf16_to_acp(f->lf.lfFaceName, -1, la.face, 31);   /* LOGFONTA: the ANSI code page */
             if (!out) return sizeof la;
-            int c = std::min(n, (int)sizeof la); memcpy(out, &la, (size_t)c); return c;
+            if (n <= 0) return 0;
+            uint8_t ext[192] = {};   /* EXTLOGFONTA */
+            memcpy(ext, &la, sizeof la);
+            int c = std::min(n, (int)sizeof ext); memcpy(out, ext, (size_t)c); return c;
         }
         if (!out) return sizeof(LOGFONTW_);
-        int c = std::min(n, (int)sizeof(LOGFONTW_)); memcpy(out, &f->lf, (size_t)c); return c;
+        if (n <= 0) return 0;
+        uint8_t ext[320] = {};       /* EXTLOGFONTW */
+        memcpy(ext, &f->lf, sizeof(LOGFONTW_));
+        int c = std::min(n, (int)sizeof ext); memcpy(out, ext, (size_t)c); return c;
     }
+    case G_COLORSPACE:
+        return 0;
+    default:
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
     }
     return 0;
 }
@@ -1364,7 +1396,8 @@ WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
     gdi_obj *o = gdi_get(h);
     if (!o) return FALSE;
     if (o->stock) return TRUE;
-    if (o->type == G_DC || o->type == G_MEMDC) return FALSE;
+    if (o->type == G_DC) return FALSE;
+    if (o->type == G_MEMDC) { dc_free(static_cast<gdi_dc *>(o)); return TRUE; }
     tt_mf_object_deleted(o->handle);
     if (o->selected) { o->doomed = true; return TRUE; }   /* freed when deselected */
     destroy(o);

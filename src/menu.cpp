@@ -305,7 +305,7 @@ static bool remove_item(HMENU h, UINT pos, UINT flags, bool destroy)
     menu *m = get_menu(h), *o; int k;
     if (!m) { tt_set_last_error(1401); return false; }
     item *i = find_item(m, pos, flags & MF_BYPOSITION_, &o, &k);
-    if (!i) { tt_set_last_error(1456); return false; }
+    if (!i) return false;
     HMENU sub = i->sub;
     menu *sub_ref = i->sub_ref;
     o->items.erase(o->items.begin() + k);
@@ -355,7 +355,8 @@ static WINAPI DWORD tt_CheckMenuItem(HMENU h, UINT pos, UINT flags)
 static WINAPI BOOL tt_EnableMenuItem(HMENU h, UINT pos, UINT flags)
 {
     menu *m = get_menu(h);
-    item *i = m ? find_item(m, pos, flags & MF_BYPOSITION_) : nullptr;
+    if (!m) { tt_set_last_error(1401); return -1; }
+    item *i = find_item(m, pos, flags & MF_BYPOSITION_);
     if (!i) return -1;
     BOOL old = (BOOL)(i->state & 3);
     i->state = (i->state & ~3u) | (flags & 3);
@@ -613,7 +614,8 @@ static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
     MII t;
     if (!mii_in(mi, &t, false)) return FALSE;
     menu *m = get_menu(h);
-    item *i = m ? find_item(m, pos, bypos) : nullptr;
+    if (!m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    item *i = find_item(m, pos, bypos);
     if (!i) { tt_set_last_error(1456); return FALSE; }
     get_info(i, &t, ansi);
     t.cbSize = mi->cbSize;

@@ -289,6 +289,15 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
     if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!dpi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     RECT ins; frame_insets(style, ex, &ins);
+    if ((int)dpi < 0) {
+        /* Win11: negative signed DPI fails internal GetSystemMetricsForDpi (GLE=87 -> 0 scaled border/caption/menu) */
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        int b = !tt_is_child_style(style) ? toplevel_border(style, ex, 0, 0) : ins.left;
+        int top = b;
+        if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { b += 2; top += 2; }
+        r->left -= b; r->top -= top; r->right += b; r->bottom += b;
+        return TRUE;
+    }
     int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left;
     if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), MulDiv_(4, d, 96));
     else if (b >= 7) b += MulDiv_(1, d, 96) + MulDiv_(4, d, 96) - 5;   /* a child's sizing border (frame_insets) */

@@ -5,7 +5,7 @@
 
 /* ------------------------------------------------------------------ the scanline rasteriser */
 
-void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx, double clip_y0, double clip_y1)
+static void rasterize_poly(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx, double clip_y0, double clip_y1, bool int_scan)
 {
     struct edge { double x0, y0, x1, y1; int dir; };
     std::vector<edge> edges;
@@ -29,8 +29,9 @@ void gdi_rasterize(const double *x, const double *y, const int *counts, int npol
     /* wholly outside the clip rows (or NaN): nothing to do. A polygon at or below device row 2^31
      * kept ymin there, its first row became INT_MIN and 2^31 rows ran under the GDI lock. */
     if (!(ymin < ymax)) return;
-    for (int py = (int)ceil(ymin - 0.5); py + 0.5 < ymax; py++) {
-        double cy = py + 0.5;
+    double yoff = int_scan ? 0.0 : 0.5;
+    for (int py = (int)ceil(ymin - yoff); py + yoff < ymax; py++) {
+        double cy = py + yoff;
         xs.clear();
         for (const edge &e : edges)
             if (cy >= e.y0 && cy < e.y1) xs.push_back({ e.x0 + (cy - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0), e.dir });
@@ -41,10 +42,14 @@ void gdi_rasterize(const double *x, const double *y, const int *counts, int npol
             bool in = winding ? wind != 0 : (i % 2) == 0;
             if (!in) continue;
             double fx0 = std::max(-(double)(1 << 27), std::min((double)(1 << 27), xs[i].first)), fx1 = std::max(-(double)(1 << 27), std::min((double)(1 << 27), xs[i + 1].first));
-            int x0 = (int)ceil(fx0 - 0.5), x1 = (int)ceil(fx1 - 0.5);
+            int x0 = (int)ceil(fx0 - yoff), x1 = (int)ceil(fx1 - yoff);
             if (x1 > x0) fn(ctx, py, x0, x1);
         }
     }
+}
+void gdi_rasterize(const double *x, const double *y, const int *counts, int npolys, bool winding, gdi_span_fn fn, void *ctx, double clip_y0, double clip_y1)
+{
+    rasterize_poly(x, y, counts, npolys, winding, fn, ctx, clip_y0, clip_y1, false);
 }
 void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn fn, void *ctx)
 {
@@ -108,9 +113,16 @@ bool gdi_region_rows_ok(const double *y, size_t n)
 static WINAPI HGDIOBJ tt_CreateEllipticRgn(int l, int t, int r, int b)
 {
     if (!region_rows_ok(t, b)) return nullptr;
+    if (l > r) std::swap(l, r);
+    if (t > b) std::swap(t, b);
+    /* Win32 CreateEllipticRgn/CreateRoundRectRgn exclude right & bottom by 1 (0,0,0,0 -> -1,-1,0,0) */
+    if (r > INT_MIN) r--;
+    if (b > INT_MIN) b--;
+    if (l > r) std::swap(l, r);
+    if (t > b) std::swap(t, b);
     gdi_region *g = new_region();
     std::vector<pixman_box32_t> spans;
-    gdi_ellipse_spans(std::min(l, r), std::min(t, b), std::max(l, r), std::max(t, b), push_span, &spans);
+    gdi_ellipse_spans(l, t, r, b, push_span, &spans);
     gdi_region_from_spans(&g->r, spans);
     return gdi_add(g);
 }
@@ -120,6 +132,10 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
     if (l > r) std::swap(l, r);
     if (t > b) std::swap(t, b);
     if ((long long)r - l > INT_MAX || (long long)b - t > INT_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (r > INT_MIN) r--;
+    if (b > INT_MIN) b--;
+    if (l > r) std::swap(l, r);
+    if (t > b) std::swap(t, b);
     if (ew == INT_MIN) ew = INT_MAX;
     if (eh == INT_MIN) eh = INT_MAX;
     ew = std::min(abs(ew), r - l); eh = std::min(abs(eh), b - t);
@@ -146,11 +162,12 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
 }
 static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *counts, int n, int mode)
 {
-    if (!pts || !counts || n <= 0) return nullptr;
+    if (!pts || !counts || n <= 0 || (mode != 1 && mode != 2)) return nullptr;
     if (n > (1 << 26)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!tt_mem_readable(counts, (size_t)n * sizeof(INT))) return nullptr;
     long long total = 0;
     for (int i = 0; i < n; i++) { if (counts[i] < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; } total += counts[i]; }
+    if (total < 2) return nullptr;
     if (total > (1 << 26)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (total > 0 && !tt_mem_readable(pts, (size_t)total * sizeof(POINT))) return nullptr;
     std::vector<double> x((size_t)total), y((size_t)total);
@@ -165,7 +182,7 @@ static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *count
     if (!gdi_region_rows_ok(y.data(), y.size())) return nullptr;
     gdi_region *g = new_region();
     std::vector<pixman_box32_t> spans;
-    gdi_rasterize(x.data(), y.data(), counts, n, mode == 2, push_span, &spans);
+    rasterize_poly(x.data(), y.data(), counts, n, mode == 2, push_span, &spans, -1e300, 1e300, true);
     gdi_region_from_spans(&g->r, spans);
     return gdi_add(g);
 }
@@ -218,6 +235,9 @@ static WINAPI BOOL tt_RectInRegion(HGDIOBJ h, const RECT *rc)
     gdi_guard g; gdi_region *r = get_region(h);
     if (!r || !rc) return FALSE;
     pixman_box32_t b = { std::min(rc->left, rc->right), std::min(rc->top, rc->bottom), std::max(rc->left, rc->right), std::max(rc->top, rc->bottom) };
+    /* Win32 RectInRegion treats zero-width/height rects as 1px so degenerate points inside the region match */
+    if (b.x1 == b.x2 && b.x2 < INT_MAX) b.x2++;
+    if (b.y1 == b.y2 && b.y2 < INT_MAX) b.y2++;
     return pixman_region32_contains_rectangle(&r->r, &b) != PIXMAN_REGION_OUT;
 }
 static WINAPI BOOL tt_EqualRgn(HGDIOBJ a, HGDIOBJ b) { gdi_guard g; gdi_region *x = get_region(a), *y = get_region(b); return x && y && pixman_region32_equal(&x->r, &y->r); }
@@ -358,7 +378,8 @@ static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    gdi_region *r = get_region(rgn);
+    gdi_region *r = rgn ? get_region(rgn) : nullptr;
+    if (rgn && !r) return 0;
     return gdi_select_clip_region(dc, r ? &r->r : nullptr, mode, true);
 }
 WINAPI int tt_gdi::tt_SelectClipRgn(HDC h, HGDIOBJ rgn) { return tt_ExtSelectClipRgn(h, rgn, 5); }
