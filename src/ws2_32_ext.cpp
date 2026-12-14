@@ -93,9 +93,9 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
         if (!tt_poke_copy(sbuf, sendbuf, sendlen)) { free(sbuf); set_wsa(WSAEFAULT); return FALSE; }
     }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
-    if (r.s->state == ST_FRESH) {
+    if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
-        r.s->errs[4] = 0; r.s->connect_err = 0; r.s->peek_err = 0;
+        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0;
         pthread_mutex_unlock(&r.s->m);
     }
     int rc = host_connect(r.fd, (sockaddr *)&ss, n);
@@ -114,7 +114,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
              * pending first and completes with the error (event, port, Internal), exactly once */
             pthread_mutex_lock(&r.s->m);
             r.s->connect_err = e;
-            r.s->errs[4] = errno_to_wsa(e);
+            __atomic_store_n(&r.s->errs[4], errno_to_wsa(e), __ATOMIC_RELEASE);
             r.s->afd_mute = 0;
             update_interest(r.s);
             pthread_mutex_unlock(&r.s->m);

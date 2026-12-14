@@ -80,7 +80,7 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
         }
     }
     f = P_CONNECT;
-    bool reset = s->dead || s->peek_err != 0;
+    bool reset = s->dead || s->peek_err != 0 || __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) != 0;
     if (r & (POLLIN | POLLERR | POLLHUP | POLLRDHUP)) {
         char c;
         ssize_t k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
@@ -89,8 +89,11 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
             if (r & POLLERR) reset = true;
         } else if (k < 0 && errno != EAGAIN && errno != EINTR) {
             int e = errno;
-            if (e == ECONNRESET) __atomic_store_n(&s->reset_err, ECONNRESET, __ATOMIC_RELEASE);
+            note_stream_rst(s, e);
             if (!s->peek_err) s->peek_err = e;
+            reset = true;
+        } else if (k == 0 && (r & POLLERR)) {
+            note_stream_rst(s, ECONNRESET);
             reset = true;
         }
         if (k == 0 || (r & POLLRDHUP)) f |= P_HUP;

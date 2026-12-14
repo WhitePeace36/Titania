@@ -1963,6 +1963,129 @@ static void topic454_wsaconnectbyname_and_ov(void)
     }
 }
 
+/* Regression: Winsock event-starvation / connection-state stalls (POE2 audit):
+ * (1) WSAEventSelect + overlapped WSARecv completing while FD_READ is disabled must not silence future FD_READ;
+ * (2) failed non-blocking connect in select()/WSAPoll() must not report writefds/POLLWRNORM;
+ * (3) non-blocking connect completed via WSAPoll() must transition to ST_CONNECTED (peer FIN + getpeername);
+ * (4) overlapped WSARecv(MSG_WAITALL) must wait for all requested bytes across split sends. */
+static void poe2_connection_stalls(void)
+{
+    /* (1) WSAEventSelect + overlapped WSARecv must not spuriously quiet the socket */
+    {
+        SOCKET c, s; tcp_pair(&c, &s);
+        WSAEVENT ev = WSACreateEvent();
+        CHECK(!WSAEventSelect(c, ev, FD_READ | FD_WRITE | FD_CLOSE));
+        WSANETWORKEVENTS ne;
+        /* Wait for initial FD_WRITE and consume it so FD_WRITE is disabled */
+        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+        CHECK(!WSAEnumNetworkEvents(c, ev, &ne));
+        /* Queue an overlapped WSARecv while FD_READ is still enabled; send 1st byte */
+        char b1[4] = { 0 }; WSABUF wb1 = { 4, b1 }; DWORD recvd = 0, fl = 0;
+        WSAOVERLAPPED ov = { 0 }; ov.hEvent = WSACreateEvent();
+        int rc = WSARecv(c, &wb1, 1, &recvd, &fl, &ov, NULL);
+        CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(send(s, "PING", 4, 0) == 4);
+        CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+        CHECK(WSAGetOverlappedResult(c, &ov, &recvd, FALSE, &fl) && recvd == 4 && !memcmp(b1, "PING", 4));
+        /* Drain any pending event & re-arm FD_READ via EWOULDBLOCK */
+        WSAEnumNetworkEvents(c, ev, &ne);
+        WSAResetEvent(ev);
+        char tmp[4];
+        CHECK(recv(c, tmp, sizeof tmp, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+        /* Trigger a second overlapped recv completing after FD_READ was already disabled */
+        CHECK(send(s, "A", 1, 0) == 1);
+        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+        CHECK(!WSAEnumNetworkEvents(c, ev, &ne) && (ne.lNetworkEvents & FD_READ));
+        /* FD_READ is now disabled (not consumed yet); overlapped WSARecv drains "A" while FD_READ is disabled */
+        WSAResetEvent(ev);
+        WSAResetEvent(ov.hEvent);
+        wb1.len = 1;
+        rc = WSARecv(c, &wb1, 1, &recvd, &fl, &ov, NULL);
+        if (rc == SOCKET_ERROR) {
+            CHECK(WSAGetLastError() == WSA_IO_PENDING);
+            CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+            CHECK(WSAGetOverlappedResult(c, &ov, &recvd, FALSE, &fl) && recvd == 1);
+        }
+        /* Re-arm FD_READ with EWOULDBLOCK, then send "PONG": WSAEventSelect MUST wake up! */
+        CHECK(recv(c, tmp, sizeof tmp, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+        WSAResetEvent(ev);
+        CHECK(send(s, "PONG", 4, 0) == 4);
+        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+        CHECK(!WSAEnumNetworkEvents(c, ev, &ne) && (ne.lNetworkEvents & FD_READ));
+        CHECK(recv(c, tmp, 4, 0) == 4 && !memcmp(tmp, "PONG", 4));
+        WSACloseEvent(ov.hEvent);
+        WSACloseEvent(ev);
+        closesocket(c); closesocket(s);
+    }
+    /* (2) Refused non-blocking connect in select() and WSAPoll() */
+    {
+        SOCKET unused = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa = { AF_INET }; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int sl = sizeof sa;
+        CHECK(!bind(unused, (struct sockaddr *)&sa, sizeof sa));
+        CHECK(!getsockname(unused, (struct sockaddr *)&sa, &sl));
+        /* select(): refused connect -> ONLY exceptfds, never writefds or readfds */
+        SOCKET c1 = socket(AF_INET, SOCK_STREAM, 0);
+        u_long nb = 1; CHECK(!ioctlsocket(c1, FIONBIO, &nb));
+        CHECK(connect(c1, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+        fd_set rd, wr, ex; FD_ZERO(&rd); FD_ZERO(&wr); FD_ZERO(&ex);
+        FD_SET(c1, &rd); FD_SET(c1, &wr); FD_SET(c1, &ex);
+        struct timeval tv = { 3, 0 };
+        CHECK(select(0, &rd, &wr, &ex, &tv) == 1);
+        CHECK(FD_ISSET(c1, &ex) && !FD_ISSET(c1, &wr) && !FD_ISSET(c1, &rd));
+        closesocket(c1);
+        /* WSAPoll(): refused connect -> POLLERR|POLLHUP, never POLLWRNORM */
+        SOCKET c2 = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(!ioctlsocket(c2, FIONBIO, &nb));
+        CHECK(connect(c2, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+        WSAPOLLFD pf = { c2, POLLRDNORM | POLLWRNORM, 0 };
+        CHECK(WSAPoll(&pf, 1, 3000) == 1);
+        CHECK((pf.revents & (POLLERR | POLLHUP)) == (POLLERR | POLLHUP) && !(pf.revents & POLLWRNORM));
+        closesocket(c2);
+        closesocket(unused);
+    }
+    /* (3) Non-blocking connect completed via WSAPoll() transitions to ST_CONNECTED */
+    {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa = { AF_INET }; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int sl = sizeof sa;
+        CHECK(!bind(ls, (struct sockaddr *)&sa, sizeof sa) && !listen(ls, 2));
+        CHECK(!getsockname(ls, (struct sockaddr *)&sa, &sl));
+        SOCKET c = socket(AF_INET, SOCK_STREAM, 0);
+        u_long nb = 1; CHECK(!ioctlsocket(c, FIONBIO, &nb));
+        int cr = connect(c, (struct sockaddr *)&sa, sizeof sa);
+        CHECK(cr == 0 || WSAGetLastError() == WSAEWOULDBLOCK);
+        WSAPOLLFD pf = { c, POLLWRNORM, 0 };
+        CHECK(WSAPoll(&pf, 1, 2000) == 1 && (pf.revents & POLLWRNORM));
+        SOCKET srv = accept(ls, NULL, NULL);
+        CHECK(srv != INVALID_SOCKET);
+        /* Peer sends FIN; WSAPoll must report POLLHUP (requires ST_CONNECTED -> POLLRDHUP) and getpeername still works */
+        closesocket(srv);
+        pf.events = POLLRDNORM; pf.revents = 0;
+        CHECK(WSAPoll(&pf, 1, 2000) == 1 && (pf.revents & POLLHUP));
+        struct sockaddr_in peer = { 0 }; int pl = sizeof peer;
+        CHECK(!getpeername(c, (struct sockaddr *)&peer, &pl) && peer.sin_port == sa.sin_port);
+        closesocket(c); closesocket(ls);
+    }
+    /* (4) Overlapped WSARecv(MSG_WAITALL) across split sends */
+    {
+        SOCKET c, s; tcp_pair(&c, &s);
+        char buf[10] = { 0 }; WSABUF wb = { 10, buf };
+        DWORD recvd = 0, fl = MSG_WAITALL;
+        WSAOVERLAPPED ov = { 0 }; ov.hEvent = WSACreateEvent();
+        CHECK(send(s, "HELLO", 5, 0) == 5);
+        Sleep(20);
+        int rc = WSARecv(c, &wb, 1, &recvd, &fl, &ov, NULL);
+        CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(ov.hEvent, 40) == WAIT_TIMEOUT);
+        CHECK(send(s, "WORLD", 5, 0) == 5);
+        CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+        CHECK(WSAGetOverlappedResult(c, &ov, &recvd, FALSE, &fl) && recvd == 10 && !memcmp(buf, "HELLOWORLD", 10));
+        WSACloseEvent(ov.hEvent);
+        closesocket(c); closesocket(s);
+    }
+}
+
 /* SOCKROBUST_ONLY=name runs that test alone (after the setup) */
 #define RUN(f) do { if (!only || !strcmp(only, #f)) f(); } while (0)
 int main(void)
@@ -2002,6 +2125,7 @@ int main(void)
     RUN(getserv_concurrent);
     RUN(topic448_udp_burst_and_iov);
     RUN(topic454_wsaconnectbyname_and_ov);
+    RUN(poe2_connection_stalls);
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;

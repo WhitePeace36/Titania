@@ -167,6 +167,7 @@ struct alignas(64) tt_sock {
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
     bool in_epoll = false;                     /* registered in ep_fd (holds an object reference until DEL on teardown/reuse) */
+    bool fd_swapped = false;                   /* fd replaced while in epoll: discard any stale event from the old fd (m) */
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
     bool rd_shut = false;                      /* shutdown(SD_RECEIVE) */
@@ -322,6 +323,7 @@ bool selected(const tt_sock *s);
 void set_bufs(sock_op *op, const WSABUF *b, DWORD n);
 void set_connected(tt_sock *s);
 int connect_result_locked(tt_sock *s);
+int finish_connecting(tt_sock *s, uint32_t revents);
 void complete_connecting(tt_sock *s);
 void set_state(tt_sock *s, int state);
 void set_wsa(int e);
@@ -393,7 +395,11 @@ inline bool unbound(tt_sock *s, int fd)
 void excl_bind_remove(tt_sock *s);
 inline void note_stream_rst(tt_sock *s, int e)
 {
-    if (e == ECONNRESET && s->type == SOCK_STREAM) __atomic_store_n(&s->reset_err, ECONNRESET, __ATOMIC_RELEASE);
+    if (s->type != SOCK_STREAM) return;
+    if (e == ECONNRESET || e == ETIMEDOUT || e == ECONNABORTED || e == EHOSTUNREACH || e == ENETUNREACH) {
+        int zero = 0;
+        __atomic_compare_exchange_n(&s->reset_err, &zero, e, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
 }
 }
 static inline tt_thread *sock_thread()

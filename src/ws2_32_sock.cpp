@@ -406,9 +406,9 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: Linux says EISCONN */
     if (r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return SOCKET_ERROR; }   /* Linux non-blocking connect returns 0 once after async completion */
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
-    if (r.s->state == ST_FRESH) {
+    if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
-        r.s->errs[4] = 0; r.s->connect_err = 0; r.s->peek_err = 0;
+        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0;
         pthread_mutex_unlock(&r.s->m);
     }
     if (ss.ss_family == AF_UNSPEC) __atomic_store_n(&r.s->bound_fd, -2, __ATOMIC_RELEASE);
@@ -421,10 +421,10 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (errno != EINPROGRESS) {
         int e = errno;
         if (e == EISCONN) complete_connecting(r.s);
-        else if (e != EALREADY && r.s->type == SOCK_STREAM && r.s->state == ST_FRESH) {
+        else if (e != EALREADY && r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
             pthread_mutex_lock(&r.s->m);
             r.s->connect_err = e;
-            r.s->errs[4] = errno_to_wsa(e);
+            __atomic_store_n(&r.s->errs[4], errno_to_wsa(e), __ATOMIC_RELEASE);
             r.s->afd_mute = 0;
             update_interest(r.s);
             pthread_mutex_unlock(&r.s->m);
@@ -1147,8 +1147,8 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
                 if (v) {
                     if (r.s->state == ST_CONNECTING) {
                         r.s->connect_err = he;
-                        r.s->errs[4] = v;
-                        r.s->state = ST_FRESH;
+                        __atomic_store_n(&r.s->errs[4], v, __ATOMIC_RELEASE);
+                        __atomic_store_n(&r.s->state, ST_FRESH, __ATOMIC_RELEASE);
                         r.s->afd_mute = 0;
                         update_interest(r.s);
                     }
@@ -1448,9 +1448,9 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         /* Unconnected TCP sockets are neither readable nor writable on Windows (Linux reports POLLOUT|POLLHUP
          * immediately even with events==0). Pass fd=-1 to poll() so select() still waits for tv / other sockets
          * while poll_sockets() keeps waiter_add() on refs.p[i] so closesocket() still wakes it. */
-        if (s->type == SOCK_STREAM && s->state == ST_FRESH) {
+        if (s->type == SOCK_STREAM && __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
             pfd[i].fd = -1; pfd[i].events = 0;
-            if (s->errs[4] && (owner[i] & 4)) timeout_ns = 0;
+            if (__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) && (owner[i] & 4)) timeout_ns = 0;
         }
     }
     if (poll_sockets(pfd, refs.p, cnt, timeout_ns, gone) < 0) return fail();
@@ -1469,9 +1469,20 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         }
     for (size_t i = 0; i < cnt; i++) {
         tt_sock *s = refs.p[i].s;
-        if (!gone[i] && s->type == SOCK_STREAM && s->state == ST_FRESH) {
-            pfd[i].revents = (s->errs[4] && (owner[i] & 4)) ? POLLERR : 0;
-        } else if (!gone[i] && s->type == SOCK_STREAM && (pfd[i].revents & POLLPRI)) {
+        if (gone[i] || s->type != SOCK_STREAM) continue;
+        int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        if (st == ST_CONNECTING && (pfd[i].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            if (finish_connecting(s, (uint32_t)pfd[i].revents)) {
+                owner[i] &= 4;
+                pfd[i].revents = (owner[i] & 4) ? POLLERR : 0;
+                continue;
+            }
+            st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        }
+        if (st == ST_FRESH) {
+            owner[i] &= 4;
+            pfd[i].revents = (__atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE) && (owner[i] & 4)) ? POLLERR : 0;
+        } else if (pfd[i].revents & POLLPRI) {
             int inl = 0; socklen_t il = sizeof inl;
             if (!getsockopt(pfd[i].fd, SOL_SOCKET, SO_OOBINLINE, &inl, &il) && inl) pfd[i].revents &= ~POLLPRI;
         }
@@ -1532,8 +1543,10 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         if (fds[i].events & WP_RDNORM) ev |= POLLIN;
         if (fds[i].events & WP_RDBAND) ev |= POLLPRI;
         if (fds[i].events & WP_WRNORM) ev |= POLLOUT;
-        if (p[i].fd >= 0 && r.s && r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED &&
-            !__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) ev |= POLLRDHUP;
+        if (p[i].fd >= 0 && r.s && r.s->type == SOCK_STREAM && !__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) {
+            int st = __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE);
+            if (st == ST_CONNECTED || st == ST_CONNECTING) ev |= POLLRDHUP;
+        }
         p[i].events = ev;
         p[i].revents = 0;
     }
@@ -1560,9 +1573,23 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
             re |= WP_NVAL;   /* closed during the poll too (Wine sock.c test_poll) */
         } else {
             tt_sock *s = refs.p[i].s;
+            if (s && s->type == SOCK_STREAM) {
+                int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+                if (st == ST_CONNECTING && (h & (POLLOUT | POLLERR | POLLHUP))) {
+                    if (finish_connecting(s, (uint32_t)h)) {
+                        fds[i].revents = WP_ERR | WP_HUP;
+                        r++;
+                        continue;
+                    }
+                } else if (st == ST_FRESH && __atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE)) {
+                    fds[i].revents = WP_ERR | WP_HUP;
+                    r++;
+                    continue;
+                }
+            }
             bool hup = (h & (POLLHUP | POLLRDHUP)) != 0;
             if (h & POLLIN) {
-                if (hup && s && s->type == SOCK_STREAM && s->state == ST_CONNECTED) {
+                if (hup && s && s->type == SOCK_STREAM && __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == ST_CONNECTED) {
                     char c;
                     ssize_t pk = recv(p[i].fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
                     if (pk > 0) re |= WP_RDNORM;
@@ -1701,13 +1728,14 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
     if (!flags || !user_writable(flags, sizeof *flags)) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    int hf = host_rflags((int)*flags) & ~MSG_WAITALL;
+    int hf_raw = host_rflags((int)*flags);
+    int hf = hf_raw & ~MSG_WAITALL;
     if (!from_ok(r.s, from, fromlen)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) from = nullptr, fromlen = nullptr;   /* ignored, left untouched */
     if (ov && !r.s->sync_io)
-        return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd, flags));
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf_raw, from, fromlen, nullptr, ov, cb, recvd, flags));
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
     sockaddr_storage ss;
@@ -1752,9 +1780,10 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     if (m->Control.len && (!m->Control.buf || !user_writable(m->Control.buf, m->Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     void *name = r.s->type == SOCK_STREAM ? nullptr : m->name;   /* stream sockets ignore name, like WSARecvFrom */
     int *namelen = name ? &m->namelen : nullptr;
-    int hf = host_rflags((int)m->dwFlags) & ~MSG_WAITALL;
+    int hf_raw = host_rflags((int)m->dwFlags);
+    int hf = hf_raw & ~MSG_WAITALL;
     if (ov)
-        return wsa_ok(submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf, name, namelen, m, ov, cb, recvd));
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf_raw, name, namelen, m, ov, cb, recvd));
     iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
     msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = m->dwBufferCount;
