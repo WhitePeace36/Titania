@@ -631,6 +631,28 @@ static void test_actctx(void)
     aca.lpResourceName = (LPCSTR)unmap;
     CHECK(CreateActCtxA(&aca) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOACCESS, "CreateActCtxA bad lpResourceName");
 
+    /* Partial cbSize ending at page boundary right before unmapped page: lpResourceName must not be read OOB */
+    BYTE *two = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (two) {
+        DWORD oldp = 0;
+        VirtualProtect(two + 4096, 4096, PAGE_NOACCESS, &oldp);
+        ULONG part_w = (ULONG)(offsetof(ACTCTXW, lpResourceName) + 1);
+        ACTCTXW *pw = (ACTCTXW *)(two + 4096 - part_w);
+        memset(pw, 0, part_w);
+        pw->cbSize = part_w;
+        pw->dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID;
+        pw->lpSource = L"C:\\nonexistent_wave960.manifest";
+        CHECK(CreateActCtxW(pw) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND, "CreateActCtxW partial cbSize page-boundary");
+        ULONG part_a = (ULONG)(offsetof(ACTCTXA, lpResourceName) + 1);
+        ACTCTXA *pa = (ACTCTXA *)(two + 4096 - part_a);
+        memset(pa, 0, part_a);
+        pa->cbSize = part_a;
+        pa->dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID;
+        pa->lpSource = "C:\\nonexistent_wave960.manifest";
+        CHECK(CreateActCtxA(pa) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND, "CreateActCtxA partial cbSize page-boundary");
+        VirtualFree(two, 0, MEM_RELEASE);
+    }
+
     /* ActivateActCtx / GetCurrentActCtx bad and read-only output pointers must fail BEFORE pushing/addref */
     HANDLE before = (HANDLE)(uintptr_t)0xdead;
     CHECK(GetCurrentActCtx(&before), "GetCurrentActCtx before");
