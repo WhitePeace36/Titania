@@ -92,7 +92,7 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     for (LIST_ENTRY *e = ldr->InLoadOrderModuleList.Flink; e && e != &ldr->InLoadOrderModuleList; e = e->Flink) {
         LDR_DATA_TABLE_ENTRY *d = (LDR_DATA_TABLE_ENTRY *)e;
         tt_module *m = d->DllBase ? tt::find_module_by_addr_locked(d->DllBase) : nullptr;
-        if (m && m->ldr == d && !m->builtin && !m->pinned && m != tt_main_module && m->refcount > 0) m->refcount++;
+        if (m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0) m->refcount++;
         else m = nullptr;
         all.push_back({ d, m });
     }
@@ -484,14 +484,13 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
     if ((uintptr_t)value > tt_probe_user_max()) return ST_ACCESS_VIOLATION;
     size_t vn = 0;
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(key, sizeof(*key), &pst)) return pst;
-    if (key->Length && (!key->Buffer || !tt_probe_read_range(key->Buffer, key->Length, &pst))) return ST_ACCESS_VIOLATION;
+    std::u16string k;
+    if (!tt_probe_unicode_string(key, k, &pst)) return pst;
     if (out_size && !tt_probe_write_range(out_size, sizeof(*out_size), &pst)) return pst;
     if (!tt_safe_wcsnlen(value, 32768, &vn) || vn >= 32768) return ST_ACCESS_VIOLATION;
     if (!tt_probe_read_range(value, (vn + 1) * sizeof(WCHAR), &pst)) return pst;
     struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
     API(close, "ntdll", NtClose, NTSTATUS (WINAPI *NtClose_t)(HANDLE));
-    std::u16string k = ustr(key);
     size_t bs = k.find_last_of(u'\\');
     std::u16string path = u"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" +
                           (bs == std::u16string::npos ? k : k.substr(bs + 1));
@@ -520,14 +519,18 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
                     v = v * 16 + (ULONG)d;
                 }
             }
-            if (data) memcpy(data, &v, sizeof v); else st = ST_ACCESS_VIOLATION;
+            if (data && tt_probe_write_range(data, sizeof v, &pst)) memcpy(data, &v, sizeof v);
+            else st = ST_ACCESS_VIOLATION;
         }
     } else {
         st = tt_nt_query_value_key_internal(hk, &vs, 2, buf.data(), (ULONG)buf.size() - 2, &got);
         if (!st || st == ST_BUFFER_OVERFLOW) {
             ULONG len = *(ULONG *)(buf.data() + 8);
             if (out_size) *out_size = len;
-            if (!st && data) memcpy(data, buf.data() + 12, len);
+            if (!st && len) {
+                if (data && tt_probe_write_range(data, len, &pst)) memcpy(data, buf.data() + 12, len);
+                else st = ST_ACCESS_VIOLATION;
+            }
         }
     }
     close(hk);

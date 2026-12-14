@@ -97,6 +97,23 @@ static inline const IMAGE_DATA_DIRECTORY *pe_dir(uint8_t *base, unsigned i)
  * 32-bit too, and a NUL-terminated string at r. Once per directory where the format allows it. */
 static inline bool rva_in(size_t size, uint64_t r, uint64_t len) { return r <= size && len <= size - r; }
 static inline bool rva_str(const uint8_t *base, size_t size, uint64_t r) { return r < size && memchr(base + r, 0, size - (size_t)r); }
+static inline bool module_dying(const tt_module *m)
+{
+    return !m || __atomic_load_n(&m->unloading, __ATOMIC_ACQUIRE) ||
+           (!m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0);
+}
+static inline tt_module *find_live_module_by_name_locked(const char *name)
+{
+    char want[64];
+    tt::module_lname_normalize(name, want, sizeof want);
+    size_t wl = strlen(want);
+    TT_FOR_EACH_MODULE(m) {
+        if (module_dying(m)) continue;
+        if (strncmp(m->name, want, wl)) continue;
+        if (!m->name[wl] || (wl && !strcmp(m->name + wl, ".dll"))) return m;
+    }
+    return NULL;
+}
 
 /* declared inside functions that are tt_loader::name now (a block-scope extern there would name tt_loader::x) */
 extern bool tt_mscoree_present(void);

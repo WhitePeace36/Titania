@@ -224,7 +224,18 @@ bool tt_pe_code_addr(uintptr_t addr)
  * FreeLibrary once the section ends). */
 void *tt_loader::module_base_by_name(const char *name)
 {
-    return tt::with_module_by_name(name, [](tt_module *m) -> void * { return m ? m->base : NULL; });
+    char want[64];
+    tt::module_lname_normalize(name, want, sizeof want);
+    size_t wl = strlen(want);
+    tt::ModListRead rd;
+    void *dying = NULL;
+    TT_FOR_EACH_MODULE(m) {
+        if (strncmp(m->name, want, wl)) continue;
+        if (m->name[wl] && (!wl || strcmp(m->name + wl, ".dll"))) continue;
+        if (!module_dying(m)) return m->base;
+        if (!dying) dying = m->base;
+    }
+    return dying;
 }
 /* Loads by full path are matched by the file, not the name (bug: a wrapper DLL in the game's directory that
  * loads <system32>\ddraw.dll, dinput8.dll or d3d9.dll by path, as DDrawCompat, dxwrapper and mod loaders do,
@@ -233,7 +244,7 @@ void *tt_loader::module_base_by_name(const char *name)
 tt_module *tt_loader::module_by_file(const char *real)
 {
     tt::ModListRead rd;
-    TT_FOR_EACH_MODULE(m) if (!m->builtin && m->unix_path && !strcmp(m->unix_path, real)) return m;
+    TT_FOR_EACH_MODULE(m) if (!m->builtin && !module_dying(m) && m->unix_path && !strcmp(m->unix_path, real)) return m;
     return NULL;
 }
 static tt_module *builtin_by_lname_locked(const char *lname)
@@ -4149,9 +4160,10 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     if (sxs_redirect) {
         if (char *rp = realpath(sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
     } else if (!by_path) {
-        m = tt::find_module_by_name_locked(name);
+        m = find_live_module_by_name_locked(name);
     }
-    if (m) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); pthread_mutex_unlock(&tt_loader_lock); return m; }
+    if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); pthread_mutex_unlock(&tt_loader_lock); return m; }
+    m = NULL;
     if (sxs_redirect) { name = sxs_path; by_path = true; }
 
     char path[4096] = "";
@@ -4213,9 +4225,10 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 bool installed = scan_install(missing, false);
                 /* the lock was free: another thread may have loaded it meanwhile, also when nothing was installed (a
                  * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
-                if (!by_path) m = tt::find_module_by_name_locked(name);
+                if (!by_path) m = find_live_module_by_name_locked(name);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
-                if (m) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); pthread_mutex_unlock(&tt_loader_lock); return m; }
+                if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); pthread_mutex_unlock(&tt_loader_lock); return m; }
+                m = NULL;
                 if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
             }
         }
@@ -4426,7 +4439,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
     tt_module *t;
     {
         tt::ScopedLock l(tt_loader_lock);
-        t = tt::find_module_by_name_locked(dll);
+        t = find_live_module_by_name_locked(dll);
         bool have = t == m;
         for (int i = 0; t && !have && i < m->nfwd_deps; i++) have = m->fwd_deps[i] == t;
         if (!have && (t = tt_load_library(dll, NULL))) {
@@ -5836,8 +5849,15 @@ void tt_loader_unlock_for_thread_exit(void)
  * (RAISE_ON_ERRORS) is accepted, 2 (TRY_ONLY) reports 1 entered / 2 busy */
 static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR *cookie)
 {
-    if (disp) *disp = 0;
-    if (cookie) *cookie = 0;
+    NTSTATUS pst = 0;
+    if (disp) {
+        if (!tt_probe_write_range(disp, sizeof *disp, &pst)) return pst;
+        *disp = 0;
+    }
+    if (cookie) {
+        if (!tt_probe_write_range(cookie, sizeof *cookie, &pst)) return pst;
+        *cookie = 0;
+    }
     if (flags & ~3u) return (NTSTATUS)0xC00000EF;              /* STATUS_INVALID_PARAMETER_1 */
     if (!disp && (flags & 2)) return (NTSTATUS)0xC00000F0;     /* _2 */
     if (!cookie) return (NTSTATUS)0xC00000F1;                  /* _3 */
@@ -5882,6 +5902,7 @@ void tt_process_attach_all(void)
      * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
     std::vector<tt_module *> snap;
     for (tt_module *m = tt_modules; m; m = m->next) {
+        if (module_dying(m)) continue;
         m->refcount++;
         snap.push_back(m);
     }
@@ -5931,7 +5952,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
             void *next_raw = NULL;
             ok = tt_peek_ptr(reverse ? (const void *)&e->Blink : (const void *)&e->Flink, &next_raw);
             tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
-            if (m && !m->builtin && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base) {
+            if (m && !m->builtin && !module_dying(m) && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base) {
                 bool dup = false;
                 for (tt_module *s : snap) if (s == m) { dup = true; break; }
                 if (!dup) {
@@ -5992,7 +6013,7 @@ void tt_loader_process_detach(void)
             void *next_raw = NULL;
             ok = tt_peek_ptr(&e->Blink, &next_raw);
             tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
-            if (m && m->initialized && !m->builtin && m != tt_main_module && m->base == (uint8_t *)dll_base) found = m;
+            if (m && m->initialized && !m->unloading && !m->builtin && m != tt_main_module && m->base == (uint8_t *)dll_base) found = m;
             cur_raw = next_raw;
         }
         if (!found) break;

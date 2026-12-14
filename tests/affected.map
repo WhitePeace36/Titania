@@ -1959,3 +1959,14 @@ src/winhttp.cpp           ^(winhttp|winhttpws|wave_934|wave_947|wave_962)\b
 src/wininet.cpp           ^(wininet|winhttp|wave_934|wave_947|wave_962)\b
 src/seh.cpp               ^(seh_parity_577|wave_962)\b
 src/cxx_eh64.cpp          ^(cxx|wave_962)\b
+
+# Wave 961: Audit #4 P0/P1 Loader / Sync / RTL hardening
+tests/wave_961.c          ^wave_961\b
+src/loader.cpp            ^(unload|loader_reentrant|dllpath|rtl|wave_961)\b
+src/loader_api.cpp        ^(unload|loader_reentrant|dllpath|rtl|wave_961)\b
+src/loader_image.cpp      ^(unload|loader_reentrant|imgcache|wave_961)\b
+src/loader_internal.h     ^(unload|loader_reentrant|dllpath|rtl|wave_961)\b
+src/rtl_sync.cpp          ^(sync|rtl|wave_961)\b
+src/rtl.cpp               ^(rtl|wave_942|wave_961)\b
+src/rtl_ext.cpp           ^(rtl|wave_961)\b
+src/ntdll_ldr.cpp         ^(rtl|ntdll_wave1_530|ntdll_wave2_529|wave_961)\b

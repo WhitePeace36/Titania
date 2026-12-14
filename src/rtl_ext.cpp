@@ -86,8 +86,10 @@ NTSTATUS int_to_char(uint64_t v, ULONG base, ULONG length, char *out)
     char buf[66], *p = ulong_text(v, base, buf + sizeof buf);
     ULONG len = (ULONG)(buf + sizeof buf - 1 - p);
     if (len > length) return ST_BUFFER_OVERFLOW;
-    if (!out) return ST_ACCESS_VIOLATION;
-    memcpy(out, p, len < length ? len + 1 : len);
+    NTSTATUS pst = 0;
+    ULONG copy = len < length ? len + 1 : len;
+    if (!out || !tt_probe_write_range(out, copy, &pst)) return ST_ACCESS_VIOLATION;
+    memcpy(out, p, copy);
     return ST_SUCCESS;
 }
 /* RtlIntegerToUnicodeString / RtlInt64ToUnicodeString: Length is set even when the text and its
@@ -95,11 +97,14 @@ NTSTATUS int_to_char(uint64_t v, ULONG base, ULONG length, char *out)
 NTSTATUS int_to_ustr(uint64_t v, ULONG base, UNICODE_STRING *s)
 {
     if (!valid_base(&base)) return ST_INVALID_PARAMETER;
-    if (!s) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (!s || !tt_probe_write_range(s, sizeof(*s), &pst)) return ST_ACCESS_VIOLATION;
     char buf[66], *p = ulong_text(v, base, buf + sizeof buf);
     USHORT len = (USHORT)(buf + sizeof buf - 1 - p);
-    s->Length = (USHORT)(len * 2);
-    if (s->Length >= s->MaximumLength) return ST_BUFFER_OVERFLOW;
+    USHORT byte_len = (USHORT)(len * 2);
+    s->Length = byte_len;
+    if ((ULONG)byte_len + 2u > s->MaximumLength) return ST_BUFFER_OVERFLOW;
+    if (!s->Buffer || !tt_probe_write_range(s->Buffer, (size_t)byte_len + 2u, &pst)) return ST_ACCESS_VIOLATION;
     for (USHORT i = 0; i <= len; i++) s->Buffer[i] = (WCHAR)(unsigned char)p[i];
     return ST_SUCCESS;
 }
@@ -209,8 +214,10 @@ static WINAPI NTSTATUS tt_RtlUnicodeStringToInteger(const UNICODE_STRING *s, ULO
 static WINAPI NTSTATUS tt_RtlIntegerToChar(ULONG v, ULONG base, ULONG length, char *out) { return int_to_char(v, base, length, out); }
 static WINAPI NTSTATUS tt_RtlLargeIntegerToChar(const ULONGLONG *v, ULONG base, ULONG length, char *out)
 {
-    if (!v) return ST_ACCESS_VIOLATION;
-    return int_to_char(*v, base, length, out);
+    ULONGLONG val = 0;
+    NTSTATUS pst = 0;
+    if (!v || !tt_probe_read_val(v, &val, &pst)) return ST_ACCESS_VIOLATION;
+    return int_to_char(val, base, length, out);
 }
 static WINAPI NTSTATUS tt_RtlIntegerToUnicodeString(ULONG v, ULONG base, UNICODE_STRING *s) { return int_to_ustr(v, base, s); }
 static WINAPI NTSTATUS tt_RtlInt64ToUnicodeString(ULONGLONG v, ULONG base, UNICODE_STRING *s) { return int_to_ustr(v, base, s); }
@@ -224,11 +231,14 @@ static WINAPI NTSTATUS tt_RtlDowncaseUnicodeString(UNICODE_STRING *dst, const UN
     if (!dst || !src) return ST_INVALID_PARAMETER;
     USHORT len = src->Length;
     if (alloc) {
+        if ((ULONG)len + 2u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
         WCHAR *b = (WCHAR *)tt_heap_alloc(len + 2u, false);
         if (!b) return ST_NO_MEMORY;
-        dst->Buffer = b; dst->MaximumLength = (USHORT)(len + 2u > 0xFFFF ? 0xFFFF : len + 2u);
+        dst->Buffer = b; dst->MaximumLength = (USHORT)(len + 2u);
     } else if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
+    if (len >= 2 && (!src->Buffer || !dst->Buffer)) return ST_ACCESS_VIOLATION;
     for (USHORT i = 0; i < len / 2; i++) dst->Buffer[i] = wdown(src->Buffer[i]);
+    if (alloc) dst->Buffer[len / 2] = 0;
     dst->Length = len;
     return ST_SUCCESS;
 }

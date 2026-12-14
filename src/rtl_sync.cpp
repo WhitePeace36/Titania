@@ -252,9 +252,10 @@ static WINAPI void tt_RtlDumpResource(RWLOCK *r)
 /* ================================================================== barriers */
 
 namespace {
-/* SYNCHRONIZATION_BARRIER / RTL_BARRIER: { DWORD Reserved1 (left in this phase), Reserved2 (total);
- * ULONG_PTR Reserved3[2] (phase futex, threads inside); DWORD Reserved4 (spin count), Reserved5 } */
-struct BARRIER { DWORD left, total; ULONG_PTR phase, inside; DWORD spin, deleted; };
+/* SYNCHRONIZATION_BARRIER / RTL_BARRIER: { DWORD Reserved1..2 -> packed 64-bit state (low32=phase futex, high32=left);
+ * ULONG_PTR Reserved3[2] (threads inside, total); DWORD Reserved4 (spin count), Reserved5 (deleted) } */
+struct BARRIER { uint64_t state; ULONG_PTR inside, total; DWORD spin, deleted; };
+static_assert(sizeof(BARRIER) == (sizeof(void *) == 8 ? 32 : 24), "BARRIER ABI size");
 constexpr DWORD SPIN_ONLY = 1, BLOCK_ONLY = 2, NO_DELETE = 4, RTL_WAIT_ON_DELETE = 0x10000;
 constexpr uint32_t PHASE_SLEEPER = 1u, PHASE_STEP = 2u;
 constexpr uint32_t INSIDE_DELETE_WAIT = 0x80000000u;
@@ -268,33 +269,51 @@ static WINAPI __attribute__((noinline, cold)) void ms_futex_wake_all(uint32_t *w
 }
 static WINAPI TT_AI BOOL barrier_enter(BARRIER *b, DWORD flags)
 {
-    uint32_t *phase = (uint32_t *)&b->phase, *inside = (uint32_t *)&b->inside;
+    uint32_t *phase = (uint32_t *)&b->state, *inside = (uint32_t *)&b->inside;
     bool counted = (flags & RTL_WAIT_ON_DELETE) != 0;   /* RtlDeleteBarrier waits for threads that entered with 0x10000 */
     if (counted) __atomic_add_fetch(inside, 1, __ATOMIC_ACQ_REL);
-    uint32_t mine = __atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER;
+    uint32_t total = (uint32_t)b->total;
+    uint64_t cur = __atomic_load_n(&b->state, __ATOMIC_ACQUIRE);
+    uint32_t mine = 0;
     BOOL last = FALSE;
-    if (__atomic_sub_fetch(&b->left, 1, __ATOMIC_ACQ_REL) == 0) {   /* the last one: the next phase starts */
-        __atomic_store_n(&b->left, b->total, __ATOMIC_RELAXED);
-        uint32_t prev = __atomic_exchange_n(phase, mine + PHASE_STEP, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(prev & PHASE_SLEEPER, 0)) ms_futex_wake_all(phase);
-        last = TRUE;
-    } else if ((flags & SPIN_ONLY) && !(flags & BLOCK_ONLY)) {
-        while ((__atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER) == mine) __builtin_ia32_pause();
-    } else {
-        DWORD spin = (flags & BLOCK_ONLY) ? 0 : b->spin;
-        for (DWORD i = 0; i < spin; i++) {
-            if ((__atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER) != mine) goto done;
-            __builtin_ia32_pause();
-        }
-        for (;;) {
-            uint32_t cur = __atomic_load_n(phase, __ATOMIC_ACQUIRE);
-            if ((cur & ~PHASE_SLEEPER) != mine) break;
-            if (!(cur & PHASE_SLEEPER)) {
-                uint32_t exp = mine;
-                if (!__atomic_compare_exchange_n(phase, &exp, mine | PHASE_SLEEPER, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                    continue;
+    /* Atomically claim a slot in the current phase, or advance that exact phase and reload left = total. */
+    for (;;) {
+        uint32_t p = (uint32_t)cur;
+        uint32_t l = (uint32_t)(cur >> 32);
+        if (l == 1) {
+            uint64_t next = ((uint64_t)total << 32) | ((p & ~PHASE_SLEEPER) + PHASE_STEP);
+            if (__atomic_compare_exchange_n(&b->state, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (__builtin_expect(p & PHASE_SLEEPER, 0)) ms_futex_wake_all(phase);
+                last = TRUE;
+                break;
             }
-            ms_futex_wait(phase, mine | PHASE_SLEEPER);
+        } else {
+            uint64_t next = ((uint64_t)(l - 1) << 32) | p;
+            if (__atomic_compare_exchange_n(&b->state, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                mine = p & ~PHASE_SLEEPER;
+                break;
+            }
+        }
+    }
+    if (!last) {
+        if ((flags & SPIN_ONLY) && !(flags & BLOCK_ONLY)) {
+            while (((uint32_t)__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER) == mine) __builtin_ia32_pause();
+        } else {
+            DWORD spin = (flags & BLOCK_ONLY) ? 0 : b->spin;
+            for (DWORD i = 0; i < spin; i++) {
+                if (((uint32_t)__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER) != mine) goto done;
+                __builtin_ia32_pause();
+            }
+            for (;;) {
+                uint64_t s = __atomic_load_n(&b->state, __ATOMIC_ACQUIRE);
+                uint32_t p = (uint32_t)s;
+                if ((p & ~PHASE_SLEEPER) != mine) break;
+                if (!(p & PHASE_SLEEPER)) {
+                    if (!__atomic_compare_exchange_n(&b->state, &s, s | PHASE_SLEEPER, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                        continue;
+                }
+                ms_futex_wait(phase, mine | PHASE_SLEEPER);
+            }
         }
     }
 done:
@@ -311,8 +330,8 @@ done:
 static WINAPI NTSTATUS tt_RtlInitBarrier(BARRIER *b, LONG count, LONG spin)
 {
     if (!b) return ST_INVALID_PARAMETER;
-    b->left = b->total = (DWORD)count;
-    b->phase = 0; b->inside = 0;
+    b->state = (uint64_t)(uint32_t)count << 32;
+    b->inside = 0; b->total = (DWORD)count;
     b->spin = spin < 0 ? 2000 : (DWORD)spin;   /* negative: the system default */
     b->deleted = 0;
     return ST_SUCCESS;

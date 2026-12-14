@@ -443,7 +443,7 @@ static size_t pe_image_size(const char *path, const uint8_t *file, size_t fsize)
     const IMAGE_SECTION_HEADER *s = (const IMAGE_SECTION_HEADER *)(file + sec_off);
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t vs = s[i].VirtualSize ? s[i].VirtualSize : s[i].SizeOfRawData;
-        if ((size_t)s[i].VirtualAddress + vs > size) { tt_log("%s: section %d lies outside the image\n", path, i); return 0; }
+        if ((uint64_t)s[i].VirtualAddress + vs > size) { tt_log("%s: section %d lies outside the image\n", path, i); return 0; }
     }
     return size;
 }
@@ -601,17 +601,34 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 
 void tt_loader::protect_sections(tt_module *m)
 {
+    if (!m->size) return;
     IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));
-    mprotect(m->base, (nt->OptionalHeader.SizeOfHeaders + 0xFFF) & ~0xFFFul, PROT_READ);
-    tt_memory_register(m->base, m->size, 0x02, 0x1000000 /* MEM_IMAGE */, m->base);
+    size_t npages = (m->size + 0xFFFul) >> 12;
+    std::vector<uint8_t> pp(npages, 0);   /* OR-ed PROT_* per page so sub-page SectionAlignment images stay valid */
+    size_t hdr_pages = (std::min<size_t>(nt->OptionalHeader.SizeOfHeaders, m->size) + 0xFFFul) >> 12;
+    for (size_t p = 0; p < hdr_pages; p++) pp[p] |= (uint8_t)PROT_READ;
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t vs = sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData;
-        uint8_t *start = m->base + sec[i].VirtualAddress;
-        size_t len = (vs + 0xFFF) & ~0xFFFul;
-        int prot = section_prot(sec[i].Characteristics);
-        mprotect(start, len, prot);
-        tt_memory_register(start, len, prot_to_win(prot), 0x1000000, m->base);
+        size_t va = sec[i].VirtualAddress;
+        if (!vs || va >= m->size) continue;
+        size_t hi = vs > m->size - va ? m->size : va + vs;
+        size_t p0 = va >> 12, p1 = std::min<size_t>(npages, (hi + 0xFFFu) >> 12);
+        uint8_t prot = (uint8_t)section_prot(sec[i].Characteristics);
+        for (size_t p = p0; p < p1; p++) pp[p] |= prot;
+    }
+    tt_memory_register(m->base, m->size, 0x02, 0x1000000 /* MEM_IMAGE */, m->base);
+    for (size_t p = 0; p < npages; ) {
+        uint8_t prot = pp[p];
+        size_t q = p + 1;
+        while (q < npages && pp[q] == prot) q++;
+        if (prot) {
+            uint8_t *start = m->base + (p << 12);
+            size_t len = (q - p) << 12;
+            mprotect(start, len, prot);
+            tt_memory_register(start, len, prot_to_win(prot), 0x1000000, m->base);
+        }
+        p = q;
     }
 }
 

@@ -1056,6 +1056,7 @@ typedef struct tt_module {
     bool attaching;           /* init_module_rec recursion guard (separate from initialized) */
     bool initialized;
     bool init_failed;         /* DllMain(PROCESS_ATTACH) returned FALSE (or a dependency's did): detached, never attached again */
+    bool unloading;           /* unload_module in progress: blocks re-entrant double-free & UAF resurrection */
     DWORD init_status;        /* the exception that ended its DllMain(PROCESS_ATTACH) (or a dependency's), else 0: for the log */
     bool pinned;              /* GetModuleHandleEx(PIN): never unloaded */
     bool steam_redirected;    /* loader.cpp steam_redirect: a Windows Steam client whose exports jump into lsteamclient */

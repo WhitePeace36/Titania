@@ -73,7 +73,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     bool bare = !strchr(name, '\\') && !strchr(name, '/');
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
-        tt_module *loaded = tt::find_module_by_name_locked(name);
+        tt_module *loaded = find_live_module_by_name_locked(name);
         if (loaded && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = tt_win_to_unix(name);
@@ -324,6 +324,7 @@ static WINAPI void tt_RtlGetUnloadEventTraceEx(ULONG **size, ULONG **count, void
  * lists, releases the DLLs it imports, gives back its TLS slot and is unmapped (loader lock held) */
 static void unload_module(tt_module *m)
 {
+    __atomic_store_n(&m->unloading, true, __ATOMIC_RELEASE);
     TT_TRACE("unloading %s\n", m->name);
     extern bool tt_memory_view_info(const void *base, DWORD *type_out, size_t *size_out);
     DWORD vtype = 0;
@@ -403,6 +404,7 @@ static void unload_module(tt_module *m)
 }
 void tt_loader::release_module(tt_module *m)
 {
+    if (m->unloading) return;
     if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; tt_module_sync_loadcount(m); return; }
     if (m->builtin) {
         if (m->refcount > 0 && --m->refcount == 0) {
@@ -467,9 +469,14 @@ static void *module_base_by_path(const char *name)
         tt::ModListRead rd;
         char have[64];
         if (rp) {
+            void *dying = NULL;
             TT_FOR_EACH_MODULE(m) {
-                if (!m->builtin && m->unix_path && !strcmp(m->unix_path, rp)) { b = m->base; break; }
+                if (!m->builtin && m->unix_path && !strcmp(m->unix_path, rp)) {
+                    if (!module_dying(m)) { b = m->base; break; }
+                    if (!dying) dying = m->base;
+                }
             }
+            if (!b) b = dying;
         }
         if (!b && sys) {
             TT_FOR_EACH_MODULE(m) {
@@ -595,7 +602,7 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     } else if (h) {
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
-        if (m && m->base == (uint8_t *)h) {
+        if (m && m->base == (uint8_t *)h && !module_dying(m)) {
             if (flags & 1 /* PIN */) m->pinned = true;
             else m->refcount++;
             tt_module_sync_loadcount(m);

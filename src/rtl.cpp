@@ -553,9 +553,12 @@ static WINAPI NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const
 {
     (void)path; (void)flags;
     if (!name || !out) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    std::u16string n;
+    if (!tt_probe_unicode_string(name, n, &pst)) return pst;
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
-    std::u16string n = from_us(name);
     HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("GetModuleHandleW")((const WCHAR *)n.c_str());
     tt_set_last_error(saved);
     ldr_set_lsv(saved_lsv);
@@ -571,9 +574,10 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULON
     if ((flags & ~0x3u) || flags == 0x3u || !name) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (out && !tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    std::u16string n;
+    if (!tt_probe_unicode_string(name, n, &pst)) return pst;
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
-    std::u16string n = from_us(name);
     /* GetModuleHandleExW swaps the bit positions: PIN=0x1, UNCHANGED_REFCOUNT=0x2. */
     DWORD gmh_flags = ((flags & 2u) ? 1u : 0u) | ((flags & 1u) ? 2u : 0u);
     HMODULE h = nullptr;
@@ -588,13 +592,17 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
 {
     (void)path;
     if (!name || !out) return ST_INVALID_PARAMETER;
-    if (flags && !tt_mem_readable(flags, sizeof *flags)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    NTSTATUS pst = 0;
+    ULONG fval = 0;
+    if (flags && !tt_probe_read_val(flags, &fval, &pst)) return pst;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    std::u16string n;
+    if (!tt_probe_unicode_string(name, n, &pst)) return pst;
     /* *flags is IMAGE_FILE_* characteristics, not LOAD_LIBRARY_*: kernelbase passes DONT_RESOLVE_DLL_REFERENCES as
      * IMAGE_FILE_EXECUTABLE_IMAGE (0x2). Always an image module; the caller's last error stays. */
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
-    std::u16string n = from_us(name);
-    DWORD lflags = flags && (*flags & 0x2u) ? 0x1u /* DONT_RESOLVE_DLL_REFERENCES */ : 0;
+    DWORD lflags = (fval & 0x2u) ? 0x1u /* DONT_RESOLVE_DLL_REFERENCES */ : 0;
     HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")((const WCHAR *)n.c_str(), nullptr, lflags);
     DWORD e = m ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
@@ -753,11 +761,14 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNIC
     if (!dst || !src) return ST_INVALID_PARAMETER;
     USHORT len = src->Length;
     if (alloc) {
+        if ((ULONG)len + 2u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
         WCHAR *b = (WCHAR *)tt_heap_alloc(len + 2u, false);
         if (!b) return ST_NO_MEMORY;
-        dst->Buffer = b; dst->MaximumLength = (USHORT)(len + 2);
+        dst->Buffer = b; dst->MaximumLength = (USHORT)(len + 2u);
     } else if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
+    if (len >= 2 && (!src->Buffer || !dst->Buffer)) return (NTSTATUS)0xC0000005;
     for (USHORT i = 0; i < len / 2; i++) dst->Buffer[i] = tt_upcase16_hot(src->Buffer[i]);
+    if (alloc) dst->Buffer[len / 2] = 0;
     dst->Length = len;
     return ST_SUCCESS;
 }
