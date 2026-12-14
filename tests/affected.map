@@ -2012,3 +2012,12 @@ src/console_output.cpp    ^(console|codepage|wave_969)\b
 src/dirwatch.cpp          ^(dirwatch|wave_969)\b
 src/hbroker.cpp           ^(process|threads|wave_969)\b
 src/imm.cpp               ^(ime|wave_969)\b
+# Wave 970: Deep Audit #7 Wayland/Vulkan WSI concurrency, IPC lock & callback queue fixes
+tests/wave_970.c          ^wave_970\b
+src/vulkan.cpp            ^(vkinfo|vkclear|vkwsi|wave_970)\b
+src/wayland_internal.h    ^(gdiwl|window|wlhints|vkwsi|clipboard|xwindow|pace|wave_970)\b
+src/wayland.cpp           ^(gdiwl|window|wlhints|vkwsi|clipboard|xwindow|pace|wave_970)\b
+src/wayland_popup.cpp     ^(gdiwl|window|wlhints|vkwsi|combobox|nonclient|pace|wave_970)\b
+src/wayland_surface.cpp   ^(gdiwl|window|wlhints|vkwsi|repaint|pace|wave_970)\b
+src/wayland_clipboard.cpp ^(clipboard|oledrag|wave_970)\b
+src/wayland_foreign.cpp   ^(xwindow|vkwsi|wave_970)\b

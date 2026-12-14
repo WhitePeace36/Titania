@@ -1110,7 +1110,7 @@ bool tt_wl::update_inhibit_locked(struct tt_wl_window *ww)
     bool want = ks.on && wl.seat && wl.keyboard && ww->surface && ww->shown && !ww->is_popup && ww->win
                 && wl.keyboard_focus == ww && ww->fullscreen && !ww->ksi_revoked;
     if (want && !ww->ksi) {
-        ww->ksi = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(ks.mgr, ww->surface, wl.seat);
+        ww->ksi = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(wl_cb_wrap(ks.mgr), ww->surface, wl.seat);
         ww->ksi_active = false;
         zwp_keyboard_shortcuts_inhibitor_v1_add_listener(ww->ksi, &ksi_listener, ww);
         return true;
@@ -1376,7 +1376,7 @@ static bool attention_locked(struct tt_wl_window *ww)
     ww->attn_requests++;
     bool ok = wl.activation && ww->surface && ww->top;
     if (ok && !ww->attn) {   /* one token at a time: the window demands attention already */
-        attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl.activation), false };
+        attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl_cb_wrap(wl.activation)), false };
         ww->attn = a;
         xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
         xdg_activation_token_v1_set_surface(a->token, ww->surface);
@@ -1510,7 +1510,7 @@ static bool focus_request(struct tt_wl_window *ww)
     if (!wl.activation || !wl.seat || !f || !f->surface || !ww->surface) return false;
     ww->act_requests++;
     if (ww->act) return true;   /* one is on its way */
-    attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl.activation), true };
+    attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl_cb_wrap(wl.activation)), true };
     ww->act = a;
     xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
     xdg_activation_token_v1_set_serial(a->token, wl.last_serial, wl.seat);
@@ -1605,7 +1605,7 @@ void *tt_wl_child_token_begin(void)
             clock_gettime(CLOCK_MONOTONIC, &c->end);
             c->end.tv_nsec += 100000000L;
             if (c->end.tv_nsec >= 1000000000L) { c->end.tv_sec++; c->end.tv_nsec -= 1000000000L; }
-            struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(wl.activation);
+            struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(wl_cb_wrap(wl.activation));
             xdg_activation_token_v1_add_listener(t, &child_token_listener, c);
             xdg_activation_token_v1_set_serial(t, wl.last_serial, wl.seat);
             xdg_activation_token_v1_set_surface(t, f->surface);
@@ -1842,7 +1842,7 @@ void tt_wl::create_bare_surface(struct tt_wl_window *ww, bool with_pace)
     ww->surf_role = 0;
     wl_surface_add_listener(ww->surface, &surface_listener, ww);
     if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
-    if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl.fscale_mgr, ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
+    if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl_cb_wrap(wl.fscale_mgr), ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
     if (ww->in_on) send_input_region(ww);   /* SetWindowRgn before the first show */
     if (with_pace) pace_attach(ww);
     tt_milestone(TT_MS_WINDOW, "window");

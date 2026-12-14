@@ -1277,6 +1277,8 @@ wayland_tests() {  # compositor-label
     # the compositor has colour management (KWin), and a wp_linux_drm_syncobj_surface_v1 with explicit sync
     run "vkwsi: several swapchains on one window, non-sRGB colour space (colour-management and syncobj surface objects)" "VKWSI DONE" \
         sh -c "out=\$(../titania vkwsi.exe hdr 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKWSI OK\|VKWSI SKIP' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo VKWSI DONE"
+    run "wave_970 on Wayland (Deep Audit #7 Wayland/Vulkan WSI concurrency, popup owner & cb_queue)" "WAVE_970 DONE" \
+        sh -c "out=\$(TITANIA_STRICT=1 TITANIA_COMMIT_PACING=both ../titania wave_970.exe 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'WAVE_970 OK' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo WAVE_970 DONE"
     # bug 282: the second surface's frames are on screen while the first swapchain lives (green), and the
     # first one's again once it presents (blue: the latest presenter is raised)
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
@@ -2202,6 +2204,7 @@ if command -v script >/dev/null 2>&1; then
     run "wave_969 ttynull (Wave 969: /dev/null fd 0 ReadConsoleInput wake without spinning)" "WAVE_969 TTYNULL OK" \
         sh -c 'script -qefc "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_969.exe ttynull </dev/null" /dev/null </dev/null'
 else skip "wave_969 tty" "script(1) not installed"; fi
+run "wave_970 (Wave 970: Deep Audit #7 P1 Wayland/Vulkan WSI concurrency, popup owner & cb_queue)" "WAVE_970 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_970.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

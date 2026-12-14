@@ -145,16 +145,25 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_
     struct xdg_positioner *pos = xdg_wm_base_create_positioner(wl.wm_base);
     xdg_positioner_set_size(pos, sw, sh);
     /* a drop-down right below its owner (a combo box's list, a menu bar's menu): anchored to the
-     * owner's rectangle, so a flip for lack of room puts it above the owner instead of over it */
+     * owner's rectangle, so a flip for lack of room puts it above the owner instead of over it.
+     * Local owners only: GetWindowRect on a foreign HWND runs blocking hbroker IPC under tt_wl_lock(). */
     if (ww->grab && ww->win->owner) {
-        typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
-        static gwr_t gwr = (gwr_t)tt_builtin_lookup("user32", "GetWindowRect");
-        RECT o;
-        if (gwr && gwr(ww->win->owner, &o)) {
+        if (tt_window *ow = tt_window_get(ww->win->owner)) {
+            RECT o = ow->rect;
+            if (tt_window *p = tt_window_get(ow->parent)) {
+                LONG cx = 0, cy = 0;
+                tt_window_client_origin(p, &cx, &cy);
+                o.left += cx; o.right += cx; o.top += cy; o.bottom += cy;
+            } else if (ow->parent && tt_is_child(ow)) {
+                POINT fo;
+                if (tt_xembed_origin(ow->parent, &fo)) {
+                    o.left += fo.x; o.right += fo.x; o.top += fo.y; o.bottom += fo.y;
+                }
+            }
             int ox = (int)lround((o.left - pr.left) * sx), oy = (int)lround((o.top - pr.top) * sy);
-            int ow = (int)lround((o.right - o.left) * sx), oh = (int)lround((o.bottom - o.top) * sy);
-            if (abs(x - ox) <= 4 && abs(y - (oy + oh)) <= 4 && ow > 0 && oh > 0 && ox >= 0 && oy >= 0 && ox + ow <= pw && oy + oh <= ph) {
-                xdg_positioner_set_anchor_rect(pos, ox, oy, ow, oh);
+            int ow_w = (int)lround((o.right - o.left) * sx), oh = (int)lround((o.bottom - o.top) * sy);
+            if (abs(x - ox) <= 4 && abs(y - (oy + oh)) <= 4 && ow_w > 0 && oh > 0 && ox >= 0 && oy >= 0 && ox + ow_w <= pw && oy + oh <= ph) {
+                xdg_positioner_set_anchor_rect(pos, ox, oy, ow_w, oh);
                 xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
                 xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
                 xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
@@ -360,7 +369,7 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     if (wl.locked && wl.locked_surface == old) drop_lock(false);
     update_constraint();   /* made again on the new surface, following the focus */
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; content_type_swapchain(ww); }   /* the content type moves too */
-    wl_callback_add_listener(wl_display_sync(wl.display), &old_surface_listener, o);
+    wl_callback_add_listener(wl_display_sync(wl_cb_display()), &old_surface_listener, o);
     return lost;
 }
 
@@ -993,7 +1002,7 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
     }
     do fs_seq++; while (!(fs_seq & 0x0FFFFFFF));
     ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();
-    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl.display), &fs_sync_listener, (void *)(uintptr_t)fs_seq);
+    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &fs_sync_listener, (void *)(uintptr_t)fs_seq);
     uint32_t r = fs_seq & 0x0FFFFFFF;
     update_inhibit_locked(ww);
     tt_wl_unlock();
@@ -1041,7 +1050,7 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
     }
     do max_seq++; while (!max_seq);
     ww->max_req = max_seq; ww->max_req_ns = mono_ns();
-    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl.display), &max_sync_listener, (void *)(uintptr_t)max_seq);
+    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl_cb_display()), &max_sync_listener, (void *)(uintptr_t)max_seq);
     tt_wl_unlock();
     flush();
 }
@@ -1286,16 +1295,19 @@ bool tt_wl_vulkan_surface_dead(void *wls)
     tt_wl_unlock();
     return r;
 }
+static bool reap_dead_wsi_locked(void *wls)
+{
+    auto it = std::find(wsi_dead.begin(), wsi_dead.end(), (struct wl_surface *)wls);
+    if (it == wsi_dead.end()) return false;
+    wsi_dead.erase(it);
+    wl_surface_destroy((struct wl_surface *)wls);
+    __atomic_sub_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
+    return true;
+}
 bool tt_wl_vulkan_surface_reap(void *wls)
 {
     tt_wl_lock();
-    auto it = std::find(wsi_dead.begin(), wsi_dead.end(), (struct wl_surface *)wls);
-    bool r = it != wsi_dead.end();
-    if (r) {
-        wsi_dead.erase(it);
-        wl_surface_destroy((struct wl_surface *)wls);
-        __atomic_sub_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
-    }
+    bool r = reap_dead_wsi_locked(wls);
     tt_wl_unlock();
     if (r) flush();
     return r;
@@ -1347,26 +1359,42 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, true); }
 void *tt_wl_content_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, false); }
 /* the Vulkan surface made with tt_wl_vulkan_surface (wls: what that returned) is destroyed */
-void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls)
+static bool vulkan_surface_gone_locked(struct tt_wl_window *ww, void *wls)
 {
-    if (!ww) return;
-    tt_wl_lock();
+    if (!ww) return false;
     tt_wl_window::vk_extra *x = ww->vk_extras;
     while (x && x->s != wls) x = x->next;
     bool changed = x != NULL;
     if (x) {
         destroy_extra(ww, x);
         if (!ww->local_presenters && !ww->remote_content) update_constraint();
-    } else {
+    } else if (ww->vk_surface == wls) {
         if (ww->local_presenters > 0) ww->local_presenters--;
         if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
-        if (ww->vk_surface && wls == ww->vk_surface && ww->wsi_surfaces == 0 && ww->vk_opaque_state == 1) {
+        if (ww->wsi_surfaces == 0 && ww->vk_opaque_state == 1) {
             wl_surface_set_opaque_region(ww->vk_surface, NULL);
             ww->vk_opaque_state = -1;
             changed = true;
         }
         if (!ww->local_presenters && !ww->remote_content) { update_constraint(); changed = true; }
     }
+    return changed;
+}
+void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    bool changed = vulkan_surface_gone_locked(ww, wls);
+    tt_wl_unlock();
+    if (changed) flush();
+}
+/* Atomic reap-or-gone under a single tt_wl_lock() so DestroyWindow cannot interleave between
+ * checking wsi_dead and clearing ww's WSI state and strand wls in wsi_dead forever. */
+void tt_wl_vulkan_surface_release(struct tt_wl_window *ww, void *wls)
+{
+    if (!wls) return;
+    tt_wl_lock();
+    bool changed = reap_dead_wsi_locked(wls) || vulkan_surface_gone_locked(ww, wls);
     tt_wl_unlock();
     if (changed) flush();
 }
@@ -1528,7 +1556,7 @@ bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *seq, void *wls)
     }
     bool ok = target != NULL;
     if (ok) {
-        struct wl_callback *cb = wl_surface_frame(target);
+        struct wl_callback *cb = wl_surface_frame(wl_cb_wrap(target));
         wl_callback_add_listener(cb, &content_frame_listener, seq);
         wl_mark_flush();
     }
@@ -1541,7 +1569,7 @@ bool tt_wl_toplevel_frame(struct tt_wl_window *ww, uint32_t *seq)
     tt_wl_lock();
     bool ok = ww->shown && ww->configured && ww->surface != NULL;
     if (ok) {
-        struct wl_callback *cb = wl_surface_frame(ww->surface);
+        struct wl_callback *cb = wl_surface_frame(wl_cb_wrap(ww->surface));
         wl_callback_add_listener(cb, &content_frame_listener, seq);
         wl_surface_commit(ww->surface);
     }
@@ -1776,7 +1804,7 @@ bool tt_wl_child_frame(struct tt_wl_child *c, uint32_t *seq)
     struct tt_wl_window *ww = c->owner;
     bool ok = ww && ww->shown && ww->configured && c->s && c->sub;
     if (ok) {
-        struct wl_callback *cb = wl_surface_frame(c->s);
+        struct wl_callback *cb = wl_surface_frame(wl_cb_wrap(c->s));
         wl_callback_add_listener(cb, &content_frame_listener, seq);
         wl_mark_flush();
     }

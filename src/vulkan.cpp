@@ -519,9 +519,11 @@ static bool hidden_func(const char *n)
 typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *hinstance; HWND hwnd; } VkWin32SurfaceCreateInfoKHR_;
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR_ ((VkStructureType)1000009000)
 
+extern void tt_wl_vulkan_surface_release(struct tt_wl_window *ww, void *wls);
+
 /* wls: the wl_surface of a Wayland surface (the window's content subsurface or a sibling of it) */
-static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; } surfaces[256];
-static void surface_map(VkSurfaceKHR s, HWND h, void *wls, bool remote = false) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wls != NULL; surfaces[i].remote = remote; surfaces[i].wls = wls; break; } pthread_mutex_unlock(&vk_lock); }
+static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; } surfaces[256];
+static void surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wls != NULL; surfaces[i].remote = remote; surfaces[i].wls = wls; surfaces[i].ww = ww; break; } pthread_mutex_unlock(&vk_lock); }
 static void *surface_wls(VkSurfaceKHR s) { void *r = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wls; break; } pthread_mutex_unlock(&vk_lock); return r; }
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
 static bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
@@ -529,7 +531,7 @@ static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_l
 /* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it uses that surface */
 bool tt_vk_window_has_wayland_surface(HWND h) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface && surfaces[i].hwnd == h && surfaces[i].wayland) { r = true; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
-static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) surfaces[i].surface = 0; pthread_mutex_unlock(&vk_lock); }
+static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; surfaces[i].surface = 0; surfaces[i].wls = NULL; surfaces[i].ww = NULL; break; } pthread_mutex_unlock(&vk_lock); }
 /* a headless surface of this process whose HWND is not (or no longer) a window: Windows drivers create one
  * for a NULL or dead HWND, then report it lost to the capability queries and refuse swapchains on it */
 static bool surface_is_windowless(VkSurfaceKHR s)
@@ -564,12 +566,13 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, NULL, 0 };
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa_live(inst, "vkCreateHeadlessSurfaceEXT");
         VkResult r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
-        if (r == VK_SUCCESS) surface_map(*out, hwnd, NULL, true);
+        if (r == VK_SUCCESS) surface_map(*out, hwnd, NULL, NULL, true);
         TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> another process's window, result %d\n", hwnd, r);
         return r;
     }
+    struct tt_wl_window *ww = (w && tt_wl_available()) ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
     void *display = NULL;
-    void *wls = (w && w->wl && tt_wl_available()) ? tt_wl_vulkan_surface(w->wl, &display) : NULL;
+    void *wls = ww ? tt_wl_vulkan_surface(ww, &display) : NULL;
     VkResult r;
     if (wls) {
         VkWaylandSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, NULL, 0, ((wl_display*)display), ((wl_surface*)wls) };
@@ -580,8 +583,8 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa_live(inst, "vkCreateHeadlessSurfaceEXT");
         r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    if (r == VK_SUCCESS) surface_map(*out, hwnd, wls);
-    else if (wls) tt_wl_vulkan_surface_gone(w->wl, wls);
+    if (r == VK_SUCCESS) surface_map(*out, hwnd, wls, ww);
+    else if (wls) tt_wl_vulkan_surface_release(ww, wls);
     if (wls) wsi_top_changed();   /* a new content surface may be on top */
     TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", hwnd, wls ? "wayland" : "headless", r);
     return r;
@@ -900,13 +903,14 @@ static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2KHR(VkPhysica
 static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a)
 {
     (void)a;
-    void *wls = s ? surface_wls(s) : NULL;
-    tt_window *w = wls ? tt_window_get(surface_hwnd(s)) : NULL;
-    surface_unmap(s);
+    void *wls = NULL;
+    struct tt_wl_window *ww = NULL;
+    if (s) surface_unmap(s, &wls, &ww);
     if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) fn(i, s, NULL);
-    if (wls && tt_wl_vulkan_surface_reap(wls)) {}   /* its window was destroyed first: the kept wl_surface goes now */
-    else if (w && w->wl) tt_wl_vulkan_surface_gone(w->wl, wls);   /* its wl_surface has no presenter of ours any more */
-    if (wls) wsi_top_changed();
+    if (wls) {
+        tt_wl_vulkan_surface_release(ww, wls);
+        wsi_top_changed();
+    }
 }
 
 /* ------------------------------------------------------------------ debug callbacks (ms_abi -> host) */

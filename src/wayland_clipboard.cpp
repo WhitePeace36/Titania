@@ -569,7 +569,7 @@ void tt_wl::clip_set_locked(uint32_t serial)
 {
     wl_data_device_set_selection(wl.data_device, clip_source, serial);
     if (clip_src *r = clip_source ? src_find(clip_source) : NULL)
-        wl_callback_add_listener(wl_display_sync(wl.display), &clip_settled_listener, (void *)(uintptr_t)r->gen);
+        wl_callback_add_listener(wl_display_sync(wl_cb_display()), &clip_settled_listener, (void *)(uintptr_t)r->gen);
     clip_pending = clip_awaiting = false;
     clip_over = NULL;
 }
@@ -590,7 +590,7 @@ void tt_wl::clip_set_pending(uint32_t serial)
     bool go = clip_pending && wl.data_device;
     if (go) {
         clip_await_serial = serial;
-        if (!clip_awaiting) { clip_awaiting = true; wl_callback_add_listener(wl_display_sync(wl.display), &clip_sync_listener, NULL); }
+        if (!clip_awaiting) { clip_awaiting = true; wl_callback_add_listener(wl_display_sync(wl_cb_display()), &clip_sync_listener, NULL); }
     }
     tt_wl_unlock();
     if (go) { TT_TRACE("clipboard: queued selection, focus (serial %u)\n", serial); flush(); }

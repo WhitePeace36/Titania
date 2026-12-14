@@ -303,7 +303,7 @@ void tt_wl::pres_request(struct tt_wl_window *ww, bool content)
     if (!wl.presentation || !s || cur) return;
     if (content) pres_defer_remove(ww);
     cur = new pres_req{ ww, content, NULL, s };
-    wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, s), &fb_listener, cur);
+    wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), s), &fb_listener, cur);
 }
 
 /* ------------------------------------------------------------------ commit pacing (pace.cpp) */
@@ -367,7 +367,7 @@ bool tt_wl::pace_commit(struct tt_wl_window *ww)
     bool waits = plan.wait && ww->fifo && (modes & TT_PACE_FIFO);
     pace_req *r = new pace_req{ ww, plan.epoch, ww->pace_gen, now, (waits ? 1 : 0) | (plan.target_ns ? 2 : 0), NULL };
     if (r->flags) ww->pace_waiting++;
-    wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, ww->surface), &pace_listener, r);
+    wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->surface), &pace_listener, r);
     return true;
 }
 /* under the lock: the pacing objects of a new toplevel surface */
@@ -757,6 +757,20 @@ struct wl_input_batch_scope {
     ~wl_input_batch_scope() { tt_user_input_batch_end(); }
 };
 
+static int cb_dispatch(void)
+{
+    if (!wl.cb_queue) return 0;
+    if (wl_display_prepare_read_queue(wl.display, wl.cb_queue) == 0) {
+        wl_display_cancel_read(wl.display);
+        return 0;   /* empty: avoid taking tt_wl_lock() on default-queue traffic */
+    }
+    if (errno != EAGAIN) return -1;
+    tt_wl_lock();
+    int r = wl_display_dispatch_queue_pending(wl.display, wl.cb_queue);
+    tt_wl_unlock();
+    return r;
+}
+
 static void *event_thread(void *p)
 {
     pthread_setname_np(pthread_self(), "tt-wayland");
@@ -782,9 +796,19 @@ static void *event_thread(void *p)
                 if (dp < 0) { dead = true; break; }
             }
             if (dead) break;
-            /* Check pw.queue while reader_count >= 1 (so no other thread can read the fd) without
-             * taking tt_wl_lock(). If pw.queue has a warp reply from another thread's read, cancel
-             * our read first (reader_count -> 0) before calling warp_dispatch() under tt_wl_lock(). */
+            /* Check cb_queue and pw.queue while reader_count >= 1 (so no other thread can read the fd)
+             * without taking tt_wl_lock(). If either has events from another thread's read, cancel our
+             * read first (reader_count -> 0) before dispatching under tt_wl_lock(). */
+            if (wl.cb_queue) {
+                if (wl_display_prepare_read_queue(wl.display, wl.cb_queue) == 0) {
+                    wl_display_cancel_read(wl.display);   /* cb_queue empty; keep default reader_count */
+                } else {
+                    int e = errno;
+                    wl_display_cancel_read(wl.display);   /* drop reader_count before locking */
+                    if (e != EAGAIN || cb_dispatch() < 0) { dead = true; break; }
+                    continue;
+                }
+            }
             if (pw.queue && __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE)) {
                 if (wl_display_prepare_read_queue(wl.display, pw.queue) == 0) {
                     wl_display_cancel_read(wl.display);   /* pw.queue empty; keep default reader_count */
@@ -832,6 +856,7 @@ static void *event_thread(void *p)
         }
         drain_deferred();
         if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;
+        if (cb_dispatch() < 0) break;
         warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
             uint64_t n; if (read(wl.repeat_fd, &n, sizeof n) == sizeof n && wl.repeat_key) key_event(wl.repeat_key, true, true);
@@ -886,6 +911,11 @@ static void wl_init(void)
     if (!wl.compositor || !wl.wm_base || !wl.shm || !wl.subcompositor) { tt_log("compositor lacks core globals (xdg_wm_base/wl_shm)\n"); return; }
     wl.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     wl.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    wl.cb_queue = wl_display_create_queue(wl.display);
+    if (wl.cb_queue) {
+        wl.cb_display = (struct wl_display *)wl_proxy_create_wrapper(wl.display);
+        if (wl.cb_display) wl_proxy_set_queue((struct wl_proxy *)wl.cb_display, wl.cb_queue);
+    }
     if (pw.mgr) {
         pw.queue = wl_display_create_queue(wl.display);
         pw.wrapper = (struct wl_display *)wl_proxy_create_wrapper(wl.display);

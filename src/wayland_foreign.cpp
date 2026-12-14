@@ -106,7 +106,7 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
         if (!ww->content_fb && wait) {
             ensure_vk_surface(ww);
             ww->content_fb = new dmabuf_fb{};
-            ww->content_fb->obj = zwp_linux_dmabuf_v1_get_surface_feedback(wl.dmabuf, ww->vk_surface);
+            ww->content_fb->obj = zwp_linux_dmabuf_v1_get_surface_feedback(wl_cb_wrap(wl.dmabuf), ww->vk_surface);
             zwp_linux_dmabuf_feedback_v1_add_listener(ww->content_fb->obj, &dfb_listener, ww->content_fb);
             need_flush = true;
         }
@@ -308,9 +308,9 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
         }
         wl_surface_attach(ww->vk_surface, b, 0, 0);
         wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
-        if (frame_done) wl_callback_add_listener(wl_surface_frame(ww->vk_surface), &remote_frame_listener, new remote_frame{ frame_done, data });
+        if (frame_done) wl_callback_add_listener(wl_surface_frame(wl_cb_wrap(ww->vk_surface)), &remote_frame_listener, new remote_frame{ frame_done, data });
         if (f && f->shown && wl.presentation)
-            wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, ww->vk_surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
+            wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
         wl_surface_commit(ww->vk_surface);
         if (!ww->remote_content) { ww->remote_content = true; update_constraint(); }
     }
@@ -544,9 +544,9 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     if (damage && d.right > d.left && d.bottom > d.top && bw == obw && bh == obh && was)
         wl_surface_damage_buffer(e->surface, d.left, d.top, d.right - d.left, d.bottom - d.top);
     else wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
-    if (frame_done) wl_callback_add_listener(wl_surface_frame(e->surface), &remote_frame_listener, new remote_frame{ frame_done, data });
+    if (frame_done) wl_callback_add_listener(wl_surface_frame(wl_cb_wrap(e->surface)), &remote_frame_listener, new remote_frame{ frame_done, data });
     bool told = f && f->shown && wl.presentation;
-    if (told) wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, e->surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
+    if (told) wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), e->surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
     wl_surface_commit(e->surface);
     e->mapped = true; e->kept = false;
     e->keep = !damage;   /* a swapchain's frame (GDI frames have their damage) */

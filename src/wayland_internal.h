@@ -217,6 +217,8 @@ struct tt_wl_window {
 
 struct tt_wl_state {
     struct wl_display *display;
+    struct wl_event_queue *cb_queue;         /* cross-thread callbacks, dispatched strictly under tt_wl_lock() */
+    struct wl_display *cb_display;           /* display wrapper on cb_queue for wl_display_sync */
     struct wl_registry *registry;
     struct wl_compositor *compositor;
     struct wl_subcompositor *subcompositor;
@@ -459,3 +461,18 @@ static inline void flush(void)
 }
 static inline int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 static inline struct tt_wl_window *surface_window(struct wl_surface *s) { return s ? (struct tt_wl_window *)wl_surface_get_user_data(s) : NULL; }
+
+/* wrap a Wayland factory proxy onto wl.cb_queue so newly created callback proxies cannot be
+ * dispatched before *_add_listener completes on app/worker threads; destroyed at full-expression end */
+template<typename T>
+struct wl_cb_wrap {
+    T *orig, *p;
+    explicit wl_cb_wrap(T *o) : orig(o), p(o && wl.cb_queue ? (T *)wl_proxy_create_wrapper(o) : NULL) {
+        if (p) wl_proxy_set_queue((struct wl_proxy *)p, wl.cb_queue);
+    }
+    ~wl_cb_wrap() { if (p) wl_proxy_wrapper_destroy(p); }
+    operator T *() const { return p ? p : orig; }
+    wl_cb_wrap(const wl_cb_wrap &) = delete;
+    wl_cb_wrap &operator=(const wl_cb_wrap &) = delete;
+};
+static inline struct wl_display *wl_cb_display(void) { return wl.cb_display ? wl.cb_display : wl.display; }
