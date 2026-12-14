@@ -1048,6 +1048,37 @@ static void test_lowbpp_reach(void)
     DeleteObject(SelectObject(dc, of)); SelectObject(dc, obm); DeleteObject(bm); DeleteDC(dc);
 }
 
+/* Windows GetTextFaceW always includes the terminating NUL in its returned count (Chromium/CoherentUI
+ * FontCacheWin does String(face, len - 1) and crashes on NULL fallback when len omits NUL), whereas
+ * GetTextFaceA excludes NUL when out != NULL and includes NUL when out == NULL. */
+static void test_textface_counts(void)
+{
+    HDC dc = dib_dc(16, 16, NULL);
+    HFONT f = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Tahoma");
+    HFONT old = SelectObject(dc, f);
+    WCHAR bw[32];
+    CHECK(GetTextFaceW(dc, 0, NULL) == 7);
+    CHECK(GetTextFaceW(dc, 32, bw) == 7 && !lstrcmpW(bw, L"Tahoma"));
+    bw[0] = L'x';
+    CHECK(GetTextFaceW(dc, 0, bw) == 0 && bw[0] == L'x');
+    CHECK(GetTextFaceW(dc, -1, bw) == 0 && bw[0] == L'x');
+    CHECK(GetTextFaceW(dc, (int)0x80000000, bw) == 0 && bw[0] == L'x');
+    CHECK(GetTextFaceW(dc, 1, bw) == 1 && bw[0] == 0);
+    bw[0] = L'x'; bw[1] = L'y';
+    CHECK(GetTextFaceW(dc, 2, bw) == 2 && bw[0] == L'T' && bw[1] == 0);
+    char ba[32];
+    CHECK(GetTextFaceA(dc, 0, NULL) == 7);
+    CHECK(GetTextFaceA(dc, 32, ba) == 6 && !strcmp(ba, "Tahoma"));
+    ba[0] = 'x';
+    CHECK(GetTextFaceA(dc, 0, ba) == 0 && ba[0] == 'x');
+    CHECK(GetTextFaceA(dc, -1, ba) == 0 && ba[0] == 'x');
+    CHECK(GetTextFaceA(dc, (int)0x80000000, ba) == 0 && ba[0] == 'x');
+    CHECK(GetTextFaceA(dc, 1, ba) == 0 && ba[0] == 0);
+    ba[0] = 'x'; ba[1] = 'y';
+    CHECK(GetTextFaceA(dc, 2, ba) == 1 && ba[0] == 'T' && ba[1] == 0);
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "bench")) return run_bench();
@@ -1071,6 +1102,7 @@ int main(int argc, char **argv)
     test_drawtext_cut_prefix();
     test_lowbpp_reach();
     test_substitutes();
+    test_textface_counts();
     subst_cleanup();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);
     return fails != 0;

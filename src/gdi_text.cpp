@@ -895,7 +895,7 @@ static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
 static bool known_family(const WCHAR *face);
 static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
 {
-    if (!n && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (n <= 0 && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f, false)) return 0;
     /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
@@ -906,20 +906,18 @@ static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
     else { tt::U16 w(f->main.family.c_str()); name = (const char16_t *)w.c_str(); }
     if (!out) return (int)name.size() + 1;
     int c = std::min<int>(n - 1, (int)name.size());
-    if (c < 0) return 0;
     memcpy(out, name.data(), (size_t)c * 2); out[c] = 0;
-    return c;
+    return c + 1;   /* Windows GetTextFaceW includes the NUL terminator in the returned count */
 }
 static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
 {
-    if (!n && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (n <= 0 && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR w[64];
     int r = tt_GetTextFaceW(h, 64, w);
     if (!r) return 0;
     char b[256]; tt_utf16_to_acp(w, -1, b, sizeof b);
     if (!out) return (int)strlen(b) + 1;
     int c = std::min<int>(n - 1, (int)strlen(b));
-    if (c < 0) return 0;
     memcpy(out, b, (size_t)c); out[c] = 0;
     return c;
 }
