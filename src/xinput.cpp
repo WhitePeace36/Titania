@@ -749,11 +749,12 @@ static WINAPI DWORD tt_XInputGetStateEx(DWORD i, XINPUT_STATE *s) { return get_s
 static WINAPI DWORD tt_XInputSetState(DWORD i, XINPUT_VIBRATION *v)
 {
     if (i >= 4 || !v) return ERROR_BAD_ARGUMENTS;
+    XINPUT_VIBRATION vib = *v;
     std::vector<RumbleJob> rjobs;
     Pad *p = pad_locked(i);
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     if (p) {
-        p->vib = *v;
+        p->vib = vib;
         rumble_locked(*p, rjobs);
         r = 0;
     }
@@ -777,10 +778,12 @@ static void fill_caps(const Pad *p, XINPUT_CAPABILITIES *c)
 static WINAPI DWORD tt_XInputGetCapabilities(DWORD i, DWORD flags, XINPUT_CAPABILITIES *c)
 {
     if (i >= 4 || !c || (flags & ~1u)) return ERROR_BAD_ARGUMENTS;
+    XINPUT_CAPABILITIES caps;
     Pad *p = pad_locked(i);
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
-    if (p) { fill_caps(p, c); r = 0; }
+    if (p) { fill_caps(p, &caps); r = 0; }
     pthread_mutex_unlock(&xi.lock);
+    if (r == 0) *c = caps;
     return r;
 }
 
@@ -788,15 +791,17 @@ static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, 
 {
     (void)unk;
     if (i >= 4 || !c || (flags & ~1u)) return ERROR_BAD_ARGUMENTS;
+    XINPUT_CAPABILITIES_EX caps;
     Pad *p = pad_locked(i);
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     if (p) {
-        memset(c, 0, sizeof *c);
-        fill_caps(p, &c->Capabilities);
-        c->VendorId = p->vendor; c->ProductId = p->product; c->VersionNumber = p->version;
+        memset(&caps, 0, sizeof caps);
+        fill_caps(p, &caps.Capabilities);
+        caps.VendorId = p->vendor; caps.ProductId = p->product; caps.VersionNumber = p->version;
         r = 0;
     }
     pthread_mutex_unlock(&xi.lock);
+    if (r == 0) *c = caps;
     return r;
 }
 
@@ -1012,14 +1017,23 @@ static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTR
 {
     (void)reserved;
     if (!k || (i >= 4 && i != 0xFF)) return ERROR_BAD_ARGUMENTS;
+    NTSTATUS pst = 0;
+    bool writable = tt_probe_write_range(k, sizeof *k, &pst);
+    XINPUT_KEYSTROKE ks = {};
     pad_locked(0);
     DWORD r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
     for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
         if (!xi.slot[s]) continue;
         if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
-        if (xi.enabled && !xi.keyq[s].empty()) { *k = xi.keyq[s].front(); xi.keyq[s].erase(xi.keyq[s].begin()); r = 0; break; }
+        if (xi.enabled && !xi.keyq[s].empty()) {
+            ks = xi.keyq[s].front();
+            if (writable) xi.keyq[s].erase(xi.keyq[s].begin());
+            r = 0;
+            break;
+        }
     }
     pthread_mutex_unlock(&xi.lock);
+    if (r == 0) *k = ks;
     return r;
 }
 

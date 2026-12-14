@@ -18,6 +18,7 @@
  */
 #include "hid.h"
 #include "com.h"
+#include "nt_io.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -439,9 +440,23 @@ bool safe_read_range(const void *p, size_t n)
 
 bool pp_valid(const void *p)
 {
-    if (!safe_read_range(p, 8)) return false;
-    if (memcmp(((const Preparsed *)p)->magic, "HidP KDR", 8) != 0) return false;
-    return safe_read_range(p, offsetof(Preparsed, caps));
+    if (!safe_read_range(p, offsetof(Preparsed, caps))) return false;
+    const Preparsed *pp = (const Preparsed *)p;
+    if (memcmp(pp->magic, "HidP KDR", 8) != 0) return false;
+    if (pp->caps_size % sizeof(ValueCaps) != 0) return false;
+    size_t ncaps = pp->caps_size / sizeof(ValueCaps);
+    for (int t = 0; t < 3; t++) {
+        if ((size_t)pp->r[t].start + (size_t)pp->r[t].count > ncaps) return false;
+    }
+    size_t total = offsetof(Preparsed, caps) + (size_t)pp->caps_size +
+                   (size_t)pp->number_link_collection_nodes * sizeof(CollNode);
+    return safe_read_range(p, total);
+}
+
+inline const ValueCaps *caps_end(const void *pd, int type)
+{
+    const Preparsed *p = (const Preparsed *)pd;
+    return p->caps + p->r[type].start + p->r[type].count;
 }
 
 NTSTATUS caps_range(void *pd, int type, ULONG report_len, ValueCaps **b, ValueCaps **e)
@@ -521,10 +536,10 @@ void copy_bits(uint8_t *dst, ULONG dlen, uint32_t dbit, const uint8_t *src, ULON
 
 /* array caps: the window of field values that select this entry's usages. Entries of one array are
  * stored last-declared first; the ones declared earlier follow, up to the entry without HAS_MORE. */
-void array_window(const ValueCaps *c, LONG *first, LONG *last)
+void array_window(const ValueCaps *c, const ValueCaps *end, LONG *first, LONG *last)
 {
     LONG off = 0;
-    for (const ValueCaps *e = c; e->flags & CAPS_HAS_MORE; ) { e++; off += e->usage_max - e->usage_min + 1; }
+    for (const ValueCaps *e = c; (e->flags & CAPS_HAS_MORE) && e + 1 < end; ) { e++; off += e->usage_max - e->usage_min + 1; }
     LONG lmin = (int16_t)c->null_value;
     *first = lmin + off;
     *last = *first + (c->usage_max - c->usage_min);
@@ -537,12 +552,12 @@ LONG sign_extend(uint32_t v, const ValueCaps *c)
 }
 
 /* each usage set in the report for a button caps entry */
-template <typename F> void each_pressed(const ValueCaps *c, const uint8_t *report, ULONG rlen, F fn)
+template <typename F> void each_pressed(const ValueCaps *c, const ValueCaps *end, const uint8_t *report, ULONG rlen, F fn)
 {
     uint32_t bit0 = c->start_byte * 8u + c->start_bit;
     if (caps_array(c)) {
         LONG first, last;
-        array_window(c, &first, &last);
+        array_window(c, end, &first, &last);
         for (uint32_t i = 0; i < c->report_count; i++) {
             LONG v = (LONG)get_bits(report, rlen, bit0 + i * c->bit_size, c->bit_size);
             if (v < first || v > last) continue;
@@ -762,7 +777,7 @@ static WINAPI NTSTATUS tt_HidP_GetUsages(int type, USAGE page, USHORT coll, USAG
     USHORT limit = 0xffff;
     ULONG cap = *n, got = 0;
     NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
-        each_pressed(c, (uint8_t *)report, len, [&](USAGE u, USHORT) { if (got < cap) usages[got] = u; got++; });
+        each_pressed(c, caps_end(pd, type), (uint8_t *)report, len, [&](USAGE u, USHORT) { if (got < cap) usages[got] = u; got++; });
         return HIDP_SUCCESS;
     });
     *n = got;
@@ -778,7 +793,7 @@ static WINAPI NTSTATUS tt_HidP_GetUsagesEx(int type, USHORT coll, USAGE_AND_PAGE
     USHORT limit = 0xffff;
     ULONG cap = *n, got = 0;
     NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
-        each_pressed(c, (uint8_t *)report, len, [&](USAGE u, USHORT) { if (got < cap) { usages[got].Usage = u; usages[got].UsagePage = c->usage_page; } got++; });
+        each_pressed(c, caps_end(pd, type), (uint8_t *)report, len, [&](USAGE u, USHORT) { if (got < cap) { usages[got].Usage = u; usages[got].UsagePage = c->usage_page; } got++; });
         return HIDP_SUCCESS;
     });
     *n = got;
@@ -786,12 +801,12 @@ static WINAPI NTSTATUS tt_HidP_GetUsagesEx(int type, USHORT coll, USAGE_AND_PAGE
     return got > cap ? HIDP_BUFFER_TOO_SMALL : HIDP_SUCCESS;
 }
 /* set (on) or clear one button usage */
-static NTSTATUS set_button(const ValueCaps *c, USAGE usage, uint8_t *report, ULONG rlen, bool on, bool *found)
+static NTSTATUS set_button(const ValueCaps *c, const ValueCaps *end, USAGE usage, uint8_t *report, ULONG rlen, bool on, bool *found)
 {
     uint32_t bit0 = c->start_byte * 8u + c->start_bit;
     if (caps_array(c)) {
         LONG first, last, lmin = (int16_t)c->null_value, lmax = c->logical_min;
-        array_window(c, &first, &last);
+        array_window(c, end, &first, &last);
         LONG want = first + (usage - c->usage_min);
         int free_slot = -1;
         for (uint32_t i = 0; i < c->report_count; i++) {
@@ -821,7 +836,7 @@ static WINAPI NTSTATUS tt_HidP_SetUsages(int type, USAGE page, USHORT coll, USAG
     for (ULONG i = 0; i < *n; i++) {
         Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usages[i]; f.report_id = (UCHAR)report[0];
         USHORT limit = 1;
-        NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) { return set_button(c, usages[i], (uint8_t *)report, len, true, &found); });
+        NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) { return set_button(c, caps_end(pd, type), usages[i], (uint8_t *)report, len, true, &found); });
         if (st != HIDP_SUCCESS) { *n = i; return st; }
     }
     return HIDP_SUCCESS;
@@ -906,7 +921,7 @@ static WINAPI NTSTATUS tt_HidP_UnsetUsages(int type, USAGE page, USHORT coll, US
     for (ULONG i = 0; i < *n; i++) {
         Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usages[i]; f.report_id = (UCHAR)report[0];
         USHORT limit = 1;
-        NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) { return set_button(c, usages[i], (uint8_t *)report, len, false, &found); });
+        NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) { return set_button(c, caps_end(pd, type), usages[i], (uint8_t *)report, len, false, &found); });
         if (st != HIDP_SUCCESS) { *n = i; return st; }
     }
     return found ? HIDP_SUCCESS : HIDP_BUTTON_NOT_PRESSED;
@@ -954,7 +969,7 @@ static WINAPI NTSTATUS tt_HidP_GetData(int type, HIDP_DATA *data, ULONG *n, void
     NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
         if (!c->bit_size) return HIDP_SUCCESS;
         if (c->flags & CAPS_BUTTON) {
-            each_pressed(c, (uint8_t *)report, len, [&](USAGE, USHORT idx) {
+            each_pressed(c, caps_end(pd, type), (uint8_t *)report, len, [&](USAGE, USHORT idx) {
                 if (got < cap) { data[got].DataIndex = idx; data[got].Reserved = 0; data[got].RawValue = 1; }
                 got++;
             });
@@ -994,7 +1009,7 @@ static WINAPI NTSTATUS tt_HidP_SetData(int type, HIDP_DATA *data, ULONG *n, void
             uint32_t k = d->DataIndex - c->data_index_min;
             if (c->flags & CAPS_BUTTON) {
                 bool cleared = false;
-                NTSTATUS s = set_button(c, (USAGE)(c->usage_min + k), (uint8_t *)report, len, d->RawValue & 0xff, &cleared);
+                NTSTATUS s = set_button(c, caps_end(pd, type), (USAGE)(c->usage_min + k), (uint8_t *)report, len, d->RawValue & 0xff, &cleared);
                 if (s == HIDP_NULL && !(d->RawValue & 0xff) && !cleared) return HIDP_BUTTON_NOT_PRESSED;
                 return s == HIDP_NULL ? HIDP_SUCCESS : s;
             }
@@ -1474,9 +1489,11 @@ static void *reader(void *arg)
         if (!h->pending.empty()) {
             tt_hidh::pend p = h->pending.front();
             h->pending.erase(h->pending.begin());
-            memcpy(p.buf, buf.data(), L);
             pthread_mutex_unlock(&h->m);
-            tt_overlapped_complete(h->obj, p.ov, 0, L, false);
+            if (tt_poke_copy(p.buf, buf.data(), L))
+                tt_overlapped_complete(h->obj, p.ov, 0, L, false);
+            else
+                tt_overlapped_complete(h->obj, p.ov, (DWORD)STATUS_ACCESS_VIOLATION, 0, false);
             continue;
         }
         if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }   /* full: drop the oldest */
@@ -1600,11 +1617,20 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     if (h->fd < 0 || !h->th_started) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t L = h->len[0];
     if (n < L) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (ov && !tt_is_nt_req(ov) && !tt_probe_write_range(ov, sizeof(OVL), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (L && !tt_probe_write_range(buf, L, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (ov) tt_overlapped_start(ov);
+    uint8_t stack_buf[512];
+    std::vector<uint8_t> heap_buf;
+    uint8_t *tmp = L <= sizeof stack_buf ? stack_buf : (heap_buf.resize(L), heap_buf.data());
     pthread_mutex_lock(&h->m);
     if (!h->count && !h->dead && ov && o->u.file.overlapped) {
-        ov->InternalHigh = 0;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+        if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+            pthread_mutex_unlock(&h->m);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
         h->pending.push_back({ ov, (uint8_t *)buf, tt_issuer() });
         pthread_mutex_unlock(&h->m);
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
@@ -1628,10 +1654,11 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
         tt_set_last_error(1167 /* ERROR_DEVICE_NOT_CONNECTED */);
         return FALSE;
     }
-    memcpy(buf, h->ring + h->head * L, L);
+    memcpy(tmp, h->ring + h->head * L, L);
     h->head = (h->head + 1) % h->nbuf;
     h->count--;
     pthread_mutex_unlock(&h->m);
+    if (L) memcpy(buf, tmp, L);
     if (nread) *nread = L;
     if (ov) tt_overlapped_complete(o, ov, 0, L, true);
     return TRUE;
@@ -1769,17 +1796,23 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         memcpy(out, c->pp, c->pp_len);
         *ret = c->pp_len;
         return TRUE;
-    case IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS:
+    case IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS: {
         if (!out || out_len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        pthread_mutex_lock(&h->m); *(ULONG *)out = h->nbuf; pthread_mutex_unlock(&h->m);
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(out, 4, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        ULONG nbuf;
+        pthread_mutex_lock(&h->m); nbuf = h->nbuf; pthread_mutex_unlock(&h->m);
+        memcpy(out, &nbuf, 4);
         *ret = 4;
         return TRUE;
+    }
     case IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS: {
         if (!in || in_len != 4) { tt_set_last_error(234 /* ERROR_MORE_DATA: STATUS_BUFFER_OVERFLOW */); return FALSE; }
         ULONG n = *(ULONG *)in;
         if (n < 2 || n > 512) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         uint32_t L = h->len[0] ? h->len[0] : 1;
         uint8_t *ring = (uint8_t *)calloc(n, L);
+        if (!ring) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         pthread_mutex_lock(&h->m);
         uint32_t keep = std::min<uint32_t>(h->count, n), skip = h->count - keep;
         for (uint32_t i = 0; i < keep; i++) memcpy(ring + i * L, h->ring + ((h->head + skip + i) % h->nbuf) * L, L);

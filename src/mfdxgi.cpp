@@ -13,6 +13,7 @@
 #include "mf_attr.h"
 #include "video_device_handles.h"
 #include <pthread.h>
+#include <memory>
 #include <vector>
 #include <new>
 
@@ -306,22 +307,24 @@ public:
     TtTexturePool *pool_ = nullptr;
     void *staging_ = nullptr;
     D3D11_MAPPED_SUBRESOURCE_ map_ = {};
-    std::vector<BYTE> linear_buf_;   /* reused contiguous scratch when staging RowPitch > row_bytes_ */
+    BYTE *linear_buf_ = nullptr;     /* reused contiguous scratch when staging RowPitch > row_bytes_ */
+    size_t linear_cap_ = 0;
     BYTE *linear_ptr_ = nullptr;     /* non-null while locked via Lock(): direct staging map or linear_buf_ */
     bool linear_direct_ = false;
     bool direct_tex_ = false;        /* true while tex_ itself (already D3D11_USAGE_STAGING) is mapped directly */
     unsigned locks_ = 0;             /* Lock() or Lock2D*() count */
     DWORD lock_flags_ = 0;
-    std::vector<std::pair<GUID, tt::IUnknown *>> private_;
+    std::vector<std::pair<GUID, std::shared_ptr<tt::IUnknown>>> private_;
 
     DxgiBuffer(void *tex, UINT sub) : tex_(tex), sub_(sub) {}
     ~DxgiBuffer()
     {
         if (locks_) unmap(0);   /* destroyed while locked (Lock or Lock2D): the staging copy stays mapped otherwise */
         if (staging_) tt_d3d::unk(staging_)->Release();
-        for (auto &p : private_) p.second->Release();
+        private_.clear();
         if (pool_) pool_->give_back(tex_);
         else tt_d3d::unk(tex_)->Release();
+        free(linear_buf_);
     }
     DWORD size() const { return row_bytes_ * rows_; }
     HRESULT map(DWORD flags)
@@ -374,25 +377,39 @@ public:
     /* Lock2D/Lock2DSize: the mapped staging copy itself */
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
-        tt::ScopedLock l(lock_);
-        if (linear_ptr_) return MF_E_UNEXPECTED;
-        if (!locks_) {
-            HRESULT hr = map(flags);
-            if (hr < 0) return hr;
-            if (!map_.pData || map_.RowPitch < row_bytes_ || map_.RowPitch > 0x7FFFFFFFu ||
-                (uint64_t)map_.RowPitch * rows_ > 0xFFFFFFFFu) {
-                unmap(0);
-                return E_FAIL;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(scan0, sizeof *scan0, &pst) ||
+            !tt_probe_write_range(pitch, sizeof *pitch, &pst) ||
+            (start && !tt_probe_write_range(start, sizeof *start, &pst)) ||
+            (len && !tt_probe_write_range(len, sizeof *len, &pst)))
+            return E_POINTER;
+        BYTE *out_scan0 = nullptr;
+        LONG out_pitch = 0;
+        DWORD out_len = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (linear_ptr_) return MF_E_UNEXPECTED;
+            if (!locks_) {
+                HRESULT hr = map(flags);
+                if (hr < 0) return hr;
+                if (!map_.pData || map_.RowPitch < row_bytes_ || map_.RowPitch > 0x7FFFFFFFu ||
+                    (uint64_t)map_.RowPitch * rows_ > 0xFFFFFFFFu) {
+                    unmap(0);
+                    return E_FAIL;
+                }
+                lock_flags_ = flags;
             }
-            lock_flags_ = flags;
+            else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;
+            else if (lock_flags_ == LOCK_READ && (flags & LOCK_WRITE)) return HRESULT_ERROR_WAS_LOCKED;
+            else lock_flags_ |= flags;
+            locks_++;
+            out_scan0 = (BYTE *)map_.pData;
+            out_pitch = (LONG)map_.RowPitch;
+            out_len = map_.RowPitch * rows_;
         }
-        else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;
-        else if (lock_flags_ == LOCK_READ && (flags & LOCK_WRITE)) return HRESULT_ERROR_WAS_LOCKED;
-        else lock_flags_ |= flags;
-        locks_++;
-        *scan0 = (BYTE *)map_.pData; *pitch = (LONG)map_.RowPitch;
-        if (start) *start = *scan0;
-        if (len) *len = map_.RowPitch * rows_;
+        *scan0 = out_scan0; *pitch = out_pitch;
+        if (start) *start = out_scan0;
+        if (len) *len = out_len;
         return S_OK;
     }
     HRESULT unlock2d()
@@ -415,30 +432,48 @@ public:
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
         if (!data) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!linear_ptr_) {
-            if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
-            HRESULT hr = map(LOCK_READWRITE);
-            if (hr < 0) return hr;
-            if (!map_.pData || map_.RowPitch < row_bytes_ || (uint64_t)map_.RowPitch * rows_ > 0xFFFFFFFFu) {
-                unmap(0);
-                return E_FAIL;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(data, sizeof *data, &pst) ||
+            (max && !tt_probe_write_range(max, sizeof *max, &pst)) ||
+            (cur && !tt_probe_write_range(cur, sizeof *cur, &pst)))
+            return E_POINTER;
+        BYTE *out_ptr = nullptr;
+        DWORD out_sz = size();
+        {
+            tt::ScopedLock l(lock_);
+            if (!linear_ptr_) {
+                if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
+                HRESULT hr = map(LOCK_READWRITE);
+                if (hr < 0) return hr;
+                if (!map_.pData || map_.RowPitch < row_bytes_ || (uint64_t)map_.RowPitch * rows_ > 0xFFFFFFFFu) {
+                    unmap(0);
+                    return E_FAIL;
+                }
+                if (map_.RowPitch == row_bytes_ || rows_ <= 1) {
+                    /* Staging rows are already tightly packed: expose mapped memory directly with zero copy. */
+                    linear_ptr_ = (BYTE *)map_.pData;
+                    linear_direct_ = true;
+                } else {
+                    uint64_t sz64 = (uint64_t)row_bytes_ * rows_;
+                    if (sz64 > 256ull * 1024ull * 1024ull) { unmap(0); return E_OUTOFMEMORY; }
+                    size_t need = sz64 ? (size_t)sz64 : 1u;
+                    if (need > linear_cap_) {
+                        BYTE *nb = (BYTE *)realloc(linear_buf_, need);
+                        if (!nb) { unmap(0); return E_OUTOFMEMORY; }
+                        linear_buf_ = nb;
+                        linear_cap_ = need;
+                    }
+                    copy_rows(linear_buf_, row_bytes_, (BYTE *)map_.pData, map_.RowPitch, row_bytes_, rows_);
+                    linear_ptr_ = linear_buf_;
+                    linear_direct_ = false;
+                }
             }
-            if (map_.RowPitch == row_bytes_ || rows_ <= 1) {
-                /* Staging rows are already tightly packed: expose mapped memory directly with zero copy. */
-                linear_ptr_ = (BYTE *)map_.pData;
-                linear_direct_ = true;
-            } else {
-                linear_buf_.resize(size() ? size() : 1);
-                copy_rows(linear_buf_.data(), row_bytes_, (BYTE *)map_.pData, map_.RowPitch, row_bytes_, rows_);
-                linear_ptr_ = linear_buf_.data();
-                linear_direct_ = false;
-            }
+            locks_++;
+            out_ptr = linear_ptr_;
         }
-        locks_++;
-        *data = linear_ptr_;
-        if (max) *max = size();
-        if (cur) *cur = size();
+        *data = out_ptr;
+        if (max) *max = out_sz;
+        if (cur) *cur = out_sz;
         return S_OK;
     }
     HRESULT WINAPI Unlock() override
@@ -451,7 +486,7 @@ public:
                 /* Skip the GPU upload when the caller only read the buffer and changed no bytes. */
                 bool dirty = false;
                 BYTE *dst = (BYTE *)map_.pData;
-                const BYTE *src = linear_buf_.data();
+                const BYTE *src = linear_buf_;
                 for (UINT y = 0; y < rows_; y++, dst += map_.RowPitch, src += row_bytes_) {
                     if (memcmp(dst, src, row_bytes_) != 0) { memcpy(dst, src, row_bytes_); dirty = true; }
                 }
@@ -480,9 +515,23 @@ HRESULT WINAPI TwoD::Unlock2D() { return b->unlock2d(); }
 HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
     if (!scan0 || !pitch) return E_POINTER;
-    tt::ScopedLock l(b->lock_);
-    if (!b->locks_ || b->linear_ptr_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
-    *scan0 = (BYTE *)b->map_.pData; *pitch = (LONG)b->map_.RowPitch;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(scan0, sizeof *scan0, &pst) ||
+        !tt_probe_write_range(pitch, sizeof *pitch, &pst))
+        return E_POINTER;
+    BYTE *out_scan0 = nullptr;
+    LONG out_pitch = 0;
+    bool locked = false;
+    {
+        tt::ScopedLock l(b->lock_);
+        if (b->locks_ && !b->linear_ptr_) {
+            locked = true;
+            out_scan0 = (BYTE *)b->map_.pData;
+            out_pitch = (LONG)b->map_.RowPitch;
+        }
+    }
+    if (!locked) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
+    *scan0 = out_scan0; *pitch = out_pitch;
     return S_OK;
 }
 HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { if (!len) return E_POINTER; *len = b->size(); return S_OK; }
@@ -573,28 +622,43 @@ HRESULT WINAPI DxgiIface::GetSubresourceIndex(UINT *index) { if (!index) return 
 HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return E_POINTER;
     *out = nullptr;
-    tt::ScopedLock l(b->lock_);
-    for (auto &p : b->private_) if (p.first == key) return p.second->QueryInterface(iid, out);
-    return MF_E_NOT_FOUND;
+    const GUID *pkey = tt_refiid_ptr(key);
+    if (!pkey) return E_POINTER;
+    GUID k = *pkey;
+    std::shared_ptr<tt::IUnknown> sp;
+    {
+        tt::ScopedLock l(b->lock_);
+        for (auto &p : b->private_) if (p.first == k) { sp = p.second; break; }
+    }
+    if (!sp) return MF_E_NOT_FOUND;
+    return sp->QueryInterface(iid, out);
 }
 HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 {
-    if (unk) unk->AddRef();
-    tt::IUnknown *old = nullptr;
+    const GUID *pkey = tt_refiid_ptr(key);
+    if (!pkey) return E_POINTER;
+    GUID k = *pkey;
+    std::shared_ptr<tt::IUnknown> incoming;
+    if (unk) {
+        unk->AddRef();
+        incoming = std::shared_ptr<tt::IUnknown>(unk, [](tt::IUnknown *p) { p->Release(); });
+    }
+    std::shared_ptr<tt::IUnknown> old;
     HRESULT res = S_OK;
     {
         tt::ScopedLock l(b->lock_);
         for (size_t i = 0; i < b->private_.size(); i++)
-            if (b->private_[i].first == key) {
-                if (unk) { old = unk; res = HRESULT_ERROR_OBJECT_ALREADY_EXISTS; break; }
-                old = b->private_[i].second;
+            if (b->private_[i].first == k) {
+                if (incoming) { old = std::move(incoming); res = HRESULT_ERROR_OBJECT_ALREADY_EXISTS; break; }
+                old = std::move(b->private_[i].second);
                 b->private_.erase(b->private_.begin() + i);
                 break;
             }
-        if (res == S_OK && !old && unk) b->private_.push_back({ key, unk });
+        if (res == S_OK && !old && incoming) b->private_.push_back({ k, std::move(incoming) });
     }
-    if (old) old->Release();
     return res;
 }
 }   /* namespace */

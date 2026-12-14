@@ -989,108 +989,126 @@ public:
         if (!g || !h) return DIERR_INVALIDPARAM;
         UINT_PTR id = (UINT_PTR)g;
         if (id >> 16) return DIERR_UNSUPPORTED;               /* real GUIDs: vendor properties */
-        HRESULT hr;
-        Device *dv = v_;
-        DIPROPGUIDANDPATH_ *gp = nullptr;                       /* filled after dv->lock: tt_joy_hid_path may rescan sysfs */
-        tt_joy_info gp_info;
-        bool want_user = false;                                 /* read under di_lock after dv->lock (strict lock order) */
-        pthread_mutex_lock(&dv->lock);
-        int i = -2;
+        DWORD expected_size = 0;
         switch (id) {
         case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
         case DIPROP_JOYSTICKID: case DIPROP_VIDPID: case DIPROP_FFLOAD: case DIPROP_GRANULARITY: case DIPROP_DEADZONE: case DIPROP_SATURATION:
-        case DIPROP_SCANCODE: {
-            i = prop_target(h, sizeof(DIPROPDWORD_), &hr);
-            if (hr) break;
-            DWORD &out = ((DIPROPDWORD_ *)h)->dwData;
-            const dobj *o = i >= 0 ? &dv->objs[(size_t)i] : nullptr;
-            if (id == DIPROP_BUFFERSIZE) out = dv->buffer_size;
-            else if (id == DIPROP_AXISMODE) out = dv->relative ? DIPROPAXISMODE_REL : DIPROPAXISMODE_ABS;
-            else if (id == DIPROP_FFGAIN) out = dv->ff_gain;
-            else if (id == DIPROP_AUTOCENTER) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else out = dv->autocenter ? DIPROPAUTOCENTER_ON : DIPROPAUTOCENTER_OFF; }
-            else if (id == DIPROP_CALIBRATIONMODE) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out = dv->raw_cal ? 1 : 0; }
-            else if (id == DIPROP_JOYSTICKID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out = dv->d.joy_id - 1; }
-            else if (id == DIPROP_VIDPID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out = (DWORD)dv->d.info.vendor | ((DWORD)dv->d.info.product << 16); }
-            else if (id == DIPROP_FFLOAD) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else if (!(dv->is_acquired && (dv->coop & DISCL_EXCLUSIVE))) hr = DIERR_NOTEXCLUSIVEACQUIRED; else out = 0; }
-            else if (id == DIPROP_GRANULARITY) {
-                if (dv->d.kind == KBD || (!o && dv->d.kind != JOY)) hr = DIERR_UNSUPPORTED;
-                else if (!o) hr = DIERR_INVALIDPARAM;
-                else out = (dv->d.kind == MOUSE && o->src == 2) ? 120 : 1;
-            } else if (id == DIPROP_DEADZONE || id == DIPROP_SATURATION) {
-                if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED;
-                else if (!o) hr = DIERR_INVALIDPARAM;
-                else if (!(o->type & DIDFT_AXIS)) hr = DIERR_UNSUPPORTED;
-                else out = id == DIPROP_DEADZONE ? o->dead : o->sat;
-            } else if (id == DIPROP_SCANCODE) {
-                if (dv->d.kind == KBD && o) {
-                    DWORD sc = dik_to_scancode((BYTE)o->src);
-                    if (!sc) hr = DIERR_NOTFOUND;
-                    else if (dv->version < 0x800) hr = DIERR_UNSUPPORTED;
-                    else out = sc;
-                } else if (dv->version < 0x800) hr = DIERR_UNSUPPORTED;
-                else if (!o) hr = DIERR_INVALIDPARAM;
-                else hr = DIERR_UNSUPPORTED;
-            }
-            break;
+        case DIPROP_SCANCODE: expected_size = sizeof(DIPROPDWORD_); break;
+        case DIPROP_RANGE: case DIPROP_LOGICALRANGE: case DIPROP_PHYSICALRANGE: expected_size = sizeof(DIPROPRANGE_); break;
+        case DIPROP_CALIBRATION: expected_size = sizeof(DIPROPCAL_); break;
+        case DIPROP_INSTANCENAME: case DIPROP_PRODUCTNAME: case DIPROP_KEYNAME: case DIPROP_TYPENAME: case DIPROP_USERNAME: expected_size = sizeof(DIPROPSTRING_); break;
+        case DIPROP_GUIDANDPATH: expected_size = sizeof(DIPROPGUIDANDPATH_); break;
+        case DIPROP_APPDATA: expected_size = sizeof(DIPROPPOINTER_); break;
+        default: return DIERR_UNSUPPORTED;
         }
-        case DIPROP_RANGE: case DIPROP_LOGICALRANGE: case DIPROP_PHYSICALRANGE: {
-            i = prop_target(h, sizeof(DIPROPRANGE_), &hr);
-            if (hr) break;
-            if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
-            const dobj &o = dv->objs[(size_t)i];
-            DIPROPRANGE_ *r = (DIPROPRANGE_ *)h;
-            if (id == DIPROP_RANGE && dv->d.kind == MOUSE && (o.type & DIDFT_AXIS)) {
-                r->lMin = (LONG)0x80000000; r->lMax = (LONG)0x7FFFFFFF;
+        NTSTATUS pst = 0;
+        DIPROPHEADER_ hdr;
+        if (!tt_probe_read_val(h, &hdr, &pst)) return E_POINTER_;
+        if (hdr.dwHeaderSize != sizeof(DIPROPHEADER_) || hdr.dwSize != expected_size) return DIERR_INVALIDPARAM;
+        if (!tt_probe_write_range(h, expected_size, &pst)) return E_POINTER_;
+        HRESULT hr = DI_OK;
+        Device *dv = v_;
+        bool is_gp = false;                                     /* filled after dv->lock: tt_joy_hid_path may rescan sysfs */
+        tt_joy_info gp_info = {};
+        bool want_user = false;                                 /* read under di_lock after dv->lock (strict lock order) */
+        DWORD out_dw = 0;
+        LONG out_min = 0, out_max = 0, out_center = 0;
+        std::string out_str;
+        bool has_str = false;
+        UINT_PTR out_ptr = 0;
+        bool has_dw = false, has_range = false, has_cal = false, has_ptr = false;
+        pthread_mutex_lock(&dv->lock);
+        int i = prop_target(&hdr, expected_size, &hr);
+        if (!hr) {
+            switch (id) {
+            case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
+            case DIPROP_JOYSTICKID: case DIPROP_VIDPID: case DIPROP_FFLOAD: case DIPROP_GRANULARITY: case DIPROP_DEADZONE: case DIPROP_SATURATION:
+            case DIPROP_SCANCODE: {
+                const dobj *o = i >= 0 ? &dv->objs[(size_t)i] : nullptr;
+                if (id == DIPROP_BUFFERSIZE) out_dw = dv->buffer_size;
+                else if (id == DIPROP_AXISMODE) out_dw = dv->relative ? DIPROPAXISMODE_REL : DIPROPAXISMODE_ABS;
+                else if (id == DIPROP_FFGAIN) out_dw = dv->ff_gain;
+                else if (id == DIPROP_AUTOCENTER) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else out_dw = dv->autocenter ? DIPROPAUTOCENTER_ON : DIPROPAUTOCENTER_OFF; }
+                else if (id == DIPROP_CALIBRATIONMODE) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = dv->raw_cal ? 1 : 0; }
+                else if (id == DIPROP_JOYSTICKID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = dv->d.joy_id - 1; }
+                else if (id == DIPROP_VIDPID) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else out_dw = (DWORD)dv->d.info.vendor | ((DWORD)dv->d.info.product << 16); }
+                else if (id == DIPROP_FFLOAD) { if (!dv->d.ff) hr = DIERR_UNSUPPORTED; else if (!(dv->is_acquired && (dv->coop & DISCL_EXCLUSIVE))) hr = DIERR_NOTEXCLUSIVEACQUIRED; else out_dw = 0; }
+                else if (id == DIPROP_GRANULARITY) {
+                    if (dv->d.kind == KBD || (!o && dv->d.kind != JOY)) hr = DIERR_UNSUPPORTED;
+                    else if (!o) hr = DIERR_INVALIDPARAM;
+                    else out_dw = (dv->d.kind == MOUSE && o->src == 2) ? 120 : 1;
+                } else if (id == DIPROP_DEADZONE || id == DIPROP_SATURATION) {
+                    if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED;
+                    else if (!o) hr = DIERR_INVALIDPARAM;
+                    else if (!(o->type & DIDFT_AXIS)) hr = DIERR_UNSUPPORTED;
+                    else out_dw = id == DIPROP_DEADZONE ? o->dead : o->sat;
+                } else if (id == DIPROP_SCANCODE) {
+                    if (dv->d.kind == KBD && o) {
+                        DWORD sc = dik_to_scancode((BYTE)o->src);
+                        if (!sc) hr = DIERR_NOTFOUND;
+                        else if (dv->version < 0x800) hr = DIERR_UNSUPPORTED;
+                        else out_dw = sc;
+                    } else if (dv->version < 0x800) hr = DIERR_UNSUPPORTED;
+                    else if (!o) hr = DIERR_INVALIDPARAM;
+                    else hr = DIERR_UNSUPPORTED;
+                }
+                if (!hr) has_dw = true;
                 break;
             }
-            if (!(o.type & DIDFT_AXIS) || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
-            if (id == DIPROP_RANGE) { r->lMin = o.lmin; r->lMax = o.lmax; } else { r->lMin = o.raw_min; r->lMax = o.raw_max; }
-            break;
-        }
-        case DIPROP_CALIBRATION: {
-            i = prop_target(h, sizeof(DIPROPCAL_), &hr);
-            if (hr) break;
-            if (i < 0 || !(dv->objs[(size_t)i].type & DIDFT_AXIS) || dv->d.kind != JOY) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; }
-            DIPROPCAL_ *c = (DIPROPCAL_ *)h;
-            const dobj &o = dv->objs[(size_t)i];
-            c->lMin = o.raw_min; c->lMax = o.raw_max; c->lCenter = o.raw_min + (o.raw_max - o.raw_min) / 2;
-            break;
-        }
-        case DIPROP_INSTANCENAME: case DIPROP_PRODUCTNAME: case DIPROP_KEYNAME: case DIPROP_TYPENAME: case DIPROP_USERNAME: {
-            i = prop_target(h, sizeof(DIPROPSTRING_), &hr);
-            if (hr) break;
-            DIPROPSTRING_ *s = (DIPROPSTRING_ *)h;
-            if (id == DIPROP_KEYNAME) { if (i < 0 || dv->d.kind != KBD) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; } copy_name(s->wsz, dv->objs[(size_t)i].name.c_str(), 260); }
-            else if (i >= 0) hr = DIERR_UNSUPPORTED;
-            else if (id == DIPROP_INSTANCENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else copy_name(s->wsz, dv->d.inst_name.c_str(), 260); }
-            else if (id == DIPROP_PRODUCTNAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else copy_name(s->wsz, dv->d.prod_name.c_str(), 260); }
-            else if (id == DIPROP_TYPENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { char t[32]; snprintf(t, sizeof t, "VID_%04X&PID_%04X", dv->d.info.vendor, dv->d.info.product); copy_name(s->wsz, t, 260); } }
-            else {
-                if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
-                want_user = true;
+            case DIPROP_RANGE: case DIPROP_LOGICALRANGE: case DIPROP_PHYSICALRANGE: {
+                if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
+                const dobj &o = dv->objs[(size_t)i];
+                if (id == DIPROP_RANGE && dv->d.kind == MOUSE && (o.type & DIDFT_AXIS)) {
+                    out_min = (LONG)0x80000000; out_max = (LONG)0x7FFFFFFF;
+                    has_range = true;
+                    break;
+                }
+                if (!(o.type & DIDFT_AXIS) || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
+                if (id == DIPROP_RANGE) { out_min = o.lmin; out_max = o.lmax; } else { out_min = o.raw_min; out_max = o.raw_max; }
+                has_range = true;
+                break;
             }
-            break;
-        }
-        case DIPROP_GUIDANDPATH: {
-            i = prop_target(h, sizeof(DIPROPGUIDANDPATH_), &hr);
-            if (hr) break;
-            if (i >= 0 || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
-            gp = (DIPROPGUIDANDPATH_ *)h;
-            gp->guidClass = GUID_DEVCLASS_HIDCLASS;
-            gp_info = dv->d.info;
-            break;
-        }
-        case DIPROP_APPDATA: {
-            i = prop_target(h, sizeof(DIPROPPOINTER_), &hr);
-            if (hr) break;
-            if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
-            if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
-            ((DIPROPPOINTER_ *)h)->uData = dv->objs[(size_t)i].appdata;
-            break;
-        }
-        default: hr = DIERR_UNSUPPORTED;
+            case DIPROP_CALIBRATION: {
+                if (i < 0 || !(dv->objs[(size_t)i].type & DIDFT_AXIS) || dv->d.kind != JOY) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; }
+                const dobj &o = dv->objs[(size_t)i];
+                out_min = o.raw_min; out_max = o.raw_max; out_center = o.raw_min + (o.raw_max - o.raw_min) / 2;
+                has_cal = true;
+                break;
+            }
+            case DIPROP_INSTANCENAME: case DIPROP_PRODUCTNAME: case DIPROP_KEYNAME: case DIPROP_TYPENAME: case DIPROP_USERNAME: {
+                if (id == DIPROP_KEYNAME) { if (i < 0 || dv->d.kind != KBD) { hr = i < 0 ? DIERR_INVALIDPARAM : DIERR_UNSUPPORTED; break; } out_str = dv->objs[(size_t)i].name; has_str = true; }
+                else if (i >= 0) hr = DIERR_UNSUPPORTED;
+                else if (id == DIPROP_INSTANCENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { out_str = dv->d.inst_name; has_str = true; } }
+                else if (id == DIPROP_PRODUCTNAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { out_str = dv->d.prod_name; has_str = true; } }
+                else if (id == DIPROP_TYPENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { char t[32]; snprintf(t, sizeof t, "VID_%04X&PID_%04X", dv->d.info.vendor, dv->d.info.product); out_str = t; has_str = true; } }
+                else {
+                    if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
+                    want_user = true;
+                }
+                break;
+            }
+            case DIPROP_GUIDANDPATH: {
+                if (i >= 0 || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
+                is_gp = true;
+                gp_info = dv->d.info;
+                break;
+            }
+            case DIPROP_APPDATA: {
+                if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
+                if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
+                out_ptr = dv->objs[(size_t)i].appdata;
+                has_ptr = true;
+                break;
+            }
+            default: hr = DIERR_UNSUPPORTED;
+            }
         }
         pthread_mutex_unlock(&dv->lock);
+        if (has_dw) ((DIPROPDWORD_ *)h)->dwData = out_dw;
+        if (has_range) { DIPROPRANGE_ *r = (DIPROPRANGE_ *)h; r->lMin = out_min; r->lMax = out_max; }
+        if (has_cal) { DIPROPCAL_ *c = (DIPROPCAL_ *)h; c->lMin = out_min; c->lMax = out_max; c->lCenter = out_center; }
+        if (has_str) copy_name(((DIPROPSTRING_ *)h)->wsz, out_str.c_str(), 260);
+        if (has_ptr) ((DIPROPPOINTER_ *)h)->uData = out_ptr;
         if (want_user) {
             pthread_mutex_lock(&di_lock);
             std::string owner = owner_get_locked(dv->d.instance);
@@ -1099,7 +1117,9 @@ public:
             if (owner.empty()) { s->wsz[0] = 0; hr = DI_NOEFFECT; }
             else { copy_name(s->wsz, owner == "<default>" ? "" : owner.c_str(), 260); }
         }
-        if (gp) {
+        if (is_gp) {
+            DIPROPGUIDANDPATH_ *gp = (DIPROPGUIDANDPATH_ *)h;
+            gp->guidClass = GUID_DEVCLASS_HIDCLASS;
             char path[200];
             tt_joy_hid_path(&gp_info, path, sizeof path);
             copy_name(gp->wszPath, path, 260);
@@ -1111,88 +1131,117 @@ public:
         if (!g || !h) return DIERR_INVALIDPARAM;
         UINT_PTR id = (UINT_PTR)g;
         if (id >> 16) return DIERR_UNSUPPORTED;
-        HRESULT hr;
+        DWORD expected_size = 0;
+        switch (id) {
+        case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
+        case DIPROP_DEADZONE: case DIPROP_SATURATION: expected_size = sizeof(DIPROPDWORD_); break;
+        case DIPROP_RANGE: expected_size = sizeof(DIPROPRANGE_); break;
+        case DIPROP_APPDATA: expected_size = sizeof(DIPROPPOINTER_); break;
+        case DIPROP_INSTANCENAME: expected_size = sizeof(DIPROPSTRING_); break;
+        case DIPROP_PRODUCTNAME: case DIPROP_KEYNAME: case DIPROP_GUIDANDPATH: case DIPROP_JOYSTICKID: case DIPROP_VIDPID: case DIPROP_GRANULARITY:
+        case DIPROP_LOGICALRANGE: case DIPROP_PHYSICALRANGE: case DIPROP_SCANCODE: case DIPROP_FFLOAD: case DIPROP_TYPENAME:
+            return DIERR_READONLY;
+        default: return DIERR_UNSUPPORTED;
+        }
+        NTSTATUS pst = 0;
+        DIPROPHEADER_ hdr;
+        if (!tt_probe_read_val(h, &hdr, &pst)) return E_POINTER_;
+        if (hdr.dwHeaderSize != sizeof(DIPROPHEADER_) || hdr.dwSize != expected_size) return DIERR_INVALIDPARAM;
+        DWORD in_dw = 0;
+        LONG in_min = 0, in_max = 0;
+        UINT_PTR in_ptr = 0;
+        std::string in_inst;
+        if (expected_size == sizeof(DIPROPDWORD_)) {
+            DIPROPDWORD_ d;
+            if (!tt_probe_read_val((const DIPROPDWORD_ *)h, &d, &pst)) return E_POINTER_;
+            in_dw = d.dwData;
+        } else if (id == DIPROP_RANGE) {
+            DIPROPRANGE_ r;
+            if (!tt_probe_read_val((const DIPROPRANGE_ *)h, &r, &pst)) return E_POINTER_;
+            in_min = r.lMin; in_max = r.lMax;
+        } else if (id == DIPROP_APPDATA) {
+            DIPROPPOINTER_ p;
+            if (!tt_probe_read_val((const DIPROPPOINTER_ *)h, &p, &pst)) return E_POINTER_;
+            in_ptr = p.uData;
+        } else if (id == DIPROP_INSTANCENAME) {
+            if (!tt_probe_read_range(h, sizeof(DIPROPSTRING_), &pst)) return E_POINTER_;
+            size_t wlen = 0;
+            if (!tt_safe_cwcsnlen(((const DIPROPSTRING_ *)h)->wsz, 260, &wlen)) return DIERR_INVALIDPARAM;
+            char *u = tt_w2u(((const DIPROPSTRING_ *)h)->wsz, (int)wlen);
+            in_inst = u ? u : ""; free(u);
+        }
+        HRESULT hr = DI_OK;
         Device *dv = v_;
         int ff_code = -1, ff_value = 0;
         pthread_mutex_lock(&dv->lock);
-        switch (id) {
-        case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
-        case DIPROP_DEADZONE: case DIPROP_SATURATION: {
-            int i = prop_target(h, sizeof(DIPROPDWORD_), &hr);
-            if (hr) break;
-            DWORD val = ((const DIPROPDWORD_ *)h)->dwData;
-            bool acq = dv->is_acquired;
-            if (id == DIPROP_BUFFERSIZE) {
-                if (i >= 0) { hr = DIERR_INVALIDPARAM; break; }
-                if (acq) { hr = DIERR_ACQUIRED; break; }
-                dv->buffer_size = val > 1024 * 1024 ? 1024 * 1024 : val;
-                dv->queue.clear(); dv->overflow = false;
-            } else if (id == DIPROP_AXISMODE) {
-                if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
-                if (acq) { hr = DIERR_ACQUIRED; break; }
-                dv->relative = val == DIPROPAXISMODE_REL;
-            } else if (id == DIPROP_FFGAIN) {
-                if (i >= 0 || val > 10000) { hr = DIERR_INVALIDPARAM; break; }
-                dv->ff_gain = val;
-                if (dv->d.ff) { ff_code = FF_GAIN; ff_value = (int)(val * 0xFFFFull / 10000); }
-            } else if (id == DIPROP_AUTOCENTER) {
-                if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
-                if (!dv->d.ff) { hr = DIERR_UNSUPPORTED; break; }
-                if (acq) { hr = DIERR_ACQUIRED; break; }
-                dv->autocenter = val == DIPROPAUTOCENTER_ON;
-                ff_code = FF_AUTOCENTER; ff_value = val ? 0xFFFF : 0;
-            } else if (id == DIPROP_CALIBRATIONMODE) {
-                if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
-                if (acq) { hr = DIERR_ACQUIRED; break; }
-                dv->raw_cal = val == 1;
-            } else {
-                if (val > 10000) { hr = DIERR_INVALIDPARAM; break; }
+        int i = prop_target(&hdr, expected_size, &hr);
+        if (!hr) {
+            switch (id) {
+            case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
+            case DIPROP_DEADZONE: case DIPROP_SATURATION: {
+                DWORD val = in_dw;
+                bool acq = dv->is_acquired;
+                if (id == DIPROP_BUFFERSIZE) {
+                    if (i >= 0) { hr = DIERR_INVALIDPARAM; break; }
+                    if (acq) { hr = DIERR_ACQUIRED; break; }
+                    dv->buffer_size = val > 1024 * 1024 ? 1024 * 1024 : val;
+                    dv->queue.clear(); dv->overflow = false;
+                } else if (id == DIPROP_AXISMODE) {
+                    if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
+                    if (acq) { hr = DIERR_ACQUIRED; break; }
+                    dv->relative = val == DIPROPAXISMODE_REL;
+                } else if (id == DIPROP_FFGAIN) {
+                    if (i >= 0 || val > 10000) { hr = DIERR_INVALIDPARAM; break; }
+                    dv->ff_gain = val;
+                    if (dv->d.ff) { ff_code = FF_GAIN; ff_value = (int)(val * 0xFFFFull / 10000); }
+                } else if (id == DIPROP_AUTOCENTER) {
+                    if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
+                    if (!dv->d.ff) { hr = DIERR_UNSUPPORTED; break; }
+                    if (acq) { hr = DIERR_ACQUIRED; break; }
+                    dv->autocenter = val == DIPROPAUTOCENTER_ON;
+                    ff_code = FF_AUTOCENTER; ff_value = val ? 0xFFFF : 0;
+                } else if (id == DIPROP_CALIBRATIONMODE) {
+                    if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
+                    if (acq) { hr = DIERR_ACQUIRED; break; }
+                    dv->raw_cal = val == 1;
+                } else {
+                    if (val > 10000) { hr = DIERR_INVALIDPARAM; break; }
+                    if (dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
+                    if (acq) { hr = DIERR_ACQUIRED; break; }
+                    for (size_t k = 0; k < dv->objs.size(); k++) {
+                        dobj &o = dv->objs[k];
+                        if (!(o.type & DIDFT_AXIS) || (i >= 0 && (int)k != i)) continue;
+                        if (id == DIPROP_DEADZONE) o.dead = val; else o.sat = val;
+                    }
+                    if (i >= 0 && !(dv->objs[(size_t)i].type & DIDFT_AXIS)) hr = DIERR_UNSUPPORTED;
+                }
+                break;
+            }
+            case DIPROP_RANGE: {
+                if (in_min >= in_max) { hr = DIERR_INVALIDPARAM; break; }
                 if (dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
-                if (acq) { hr = DIERR_ACQUIRED; break; }
+                if (dv->is_acquired) { hr = DIERR_ACQUIRED; break; }
+                if (i >= 0 && !(dv->objs[(size_t)i].type & DIDFT_AXIS)) { hr = DIERR_UNSUPPORTED; break; }
                 for (size_t k = 0; k < dv->objs.size(); k++) {
                     dobj &o = dv->objs[k];
-                    if (!(o.type & DIDFT_AXIS) || (i >= 0 && (int)k != i)) continue;
-                    if (id == DIPROP_DEADZONE) o.dead = val; else o.sat = val;
+                    if ((o.type & DIDFT_AXIS) && (i < 0 || (int)k == i)) { o.lmin = in_min; o.lmax = in_max; }
                 }
-                if (i >= 0 && !(dv->objs[(size_t)i].type & DIDFT_AXIS)) hr = DIERR_UNSUPPORTED;
+                break;
             }
-            break;
-        }
-        case DIPROP_RANGE: {
-            int i = prop_target(h, sizeof(DIPROPRANGE_), &hr);
-            if (hr) break;
-            const DIPROPRANGE_ *r = (const DIPROPRANGE_ *)h;
-            if (r->lMin >= r->lMax) { hr = DIERR_INVALIDPARAM; break; }
-            if (dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
-            if (dv->is_acquired) { hr = DIERR_ACQUIRED; break; }
-            if (i >= 0 && !(dv->objs[(size_t)i].type & DIDFT_AXIS)) { hr = DIERR_UNSUPPORTED; break; }
-            for (size_t k = 0; k < dv->objs.size(); k++) {
-                dobj &o = dv->objs[k];
-                if ((o.type & DIDFT_AXIS) && (i < 0 || (int)k == i)) { o.lmin = r->lMin; o.lmax = r->lMax; }
+            case DIPROP_APPDATA: {
+                if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
+                if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
+                if (!dv->have_format || dv->objs[(size_t)i].ofs < 0) { hr = DIERR_OBJECTNOTFOUND; break; }
+                dv->objs[(size_t)i].appdata = in_ptr;
+                break;
             }
-            break;
-        }
-        case DIPROP_APPDATA: {
-            int i = prop_target(h, sizeof(DIPROPPOINTER_), &hr);
-            if (hr) break;
-            if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
-            if (i < 0) { hr = DIERR_INVALIDPARAM; break; }
-            if (!dv->have_format || dv->objs[(size_t)i].ofs < 0) { hr = DIERR_OBJECTNOTFOUND; break; }
-            dv->objs[(size_t)i].appdata = ((const DIPROPPOINTER_ *)h)->uData;
-            break;
-        }
-        case DIPROP_INSTANCENAME: {
-            int i = prop_target(h, sizeof(DIPROPSTRING_), &hr);
-            if (hr) break;
-            if (i >= 0) { hr = DIERR_UNSUPPORTED; break; }
-            char *u = tt_w2u(((const DIPROPSTRING_ *)h)->wsz, -1);
-            dv->d.inst_name = u ? u : ""; free(u);
-            break;
-        }
-        case DIPROP_PRODUCTNAME: case DIPROP_KEYNAME: case DIPROP_GUIDANDPATH: case DIPROP_JOYSTICKID: case DIPROP_VIDPID: case DIPROP_GRANULARITY:
-        case DIPROP_LOGICALRANGE: case DIPROP_PHYSICALRANGE: case DIPROP_SCANCODE: case DIPROP_FFLOAD: case DIPROP_TYPENAME:
-            hr = DIERR_READONLY; break;
-        default: hr = DIERR_UNSUPPORTED;
+            case DIPROP_INSTANCENAME: {
+                if (i >= 0) { hr = DIERR_UNSUPPORTED; break; }
+                dv->d.inst_name = std::move(in_inst);
+                break;
+            }
+            default: hr = DIERR_UNSUPPORTED;
+            }
         }
         pthread_mutex_unlock(&dv->lock);
         if (!hr && ff_code >= 0) tt_joy_ff_set(dv->d.joy_id, ff_code, ff_value);
@@ -1304,6 +1353,11 @@ public:
                 }
             }
         }
+        NTSTATUS pst = 0;
+        bool data_ok = !size || (data && size <= 1024u * 1024u && tt_probe_write_range(data, size, &pst));
+        BYTE sbuf[512];
+        std::vector<BYTE> hbuf;
+        BYTE *tmp = nullptr;
         for (;;) {
             pthread_mutex_lock(&dv->lock);
             if (!dv->lost && dv->is_acquired && dv->foreground_ok()) break;
@@ -1313,19 +1367,22 @@ public:
         }
         HRESULT hr = DI_OK;
         if (!data) hr = E_POINTER_;
-        if (!hr && size != dv->data_size) hr = DIERR_INVALIDPARAM;
-        if (!hr) {
+        else if (size != dv->data_size) hr = DIERR_INVALIDPARAM;
+        else if (!data_ok) hr = E_POINTER_;
+        if (!hr && size) {
+            tmp = size <= sizeof sbuf ? sbuf : (hbuf.resize(size), hbuf.data());
             if (__builtin_expect(dv->overlay_open(), 0)) {
-                dv->fill_neutral_state(data, size);
+                dv->fill_neutral_state(tmp, size);
             } else {
-                memcpy(data, dv->state.data(), size);
+                memcpy(tmp, dv->state.data(), size);
                 for (DWORD ofs : dv->unmatched_povs)
-                    if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy((BYTE *)data + ofs, &c, 4); }
+                    if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(tmp + ofs, &c, 4); }
                 if (dv->relative)                                 /* relative axes report the motion since the last call */
                     for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
             }
         }
         pthread_mutex_unlock(&dv->lock);
+        if (!hr && size) memcpy(data, tmp, size);
         return hr;
     }
     HRESULT WINAPI GetDeviceData(DWORD objsize, DIDEVICEOBJECTDATA_ *out, DWORD *inout, DWORD flags) override
@@ -1334,6 +1391,10 @@ public:
         if (!inout) return DIERR_INVALIDPARAM;
         if (objsize != sizeof(DIDEVICEOBJECTDATA_) && objsize != OBJDATA_DX3) return DIERR_INVALIDPARAM;
         if (flags & ~DIGDD_PEEK) return DIERR_INVALIDPARAM;
+        NTSTATUS pst = 0;
+        DWORD req = 0;
+        if (!tt_probe_read_val(inout, &req, &pst) || !tt_probe_write_range(inout, sizeof(DWORD), &pst))
+            return E_POINTER_;
         for (;;) {
             pthread_mutex_lock(&dv->lock);
             if (!dv->lost && (dv->is_acquired ? dv->foreground_ok() : dv->version < 0x800)) break;
@@ -1342,42 +1403,69 @@ public:
             if (hr) return hr;
         }
         HRESULT hr = DI_OK;
+        size_t n = 0;
+        std::vector<DIDEVICEOBJECTDATA_> snap;
         if (!dv->buffer_size) hr = DIERR_NOTBUFFERED;
         if (!hr) {
             (void)dv->overlay_open();
-            size_t n = dv->queue.size();
+            n = dv->queue.size();
             if (out) {
-                n = n < *inout ? n : *inout;
-                for (size_t i = 0; i < n; i++) memcpy((BYTE *)out + i * objsize, &dv->queue[i], objsize);
-            } else if (*inout != INFINITE_) n = n < *inout ? n : *inout;
-            *inout = (DWORD)n;
+                n = n < req ? n : req;
+                if (n) snap.assign(dv->queue.begin(), dv->queue.begin() + (long)n);
+            } else if (req != INFINITE_) n = n < req ? n : req;
             if (!(flags & DIGDD_PEEK)) dv->queue.erase(dv->queue.begin(), dv->queue.begin() + (long)n);
             if (dv->overflow) { if (dv->version >= 0x800) hr = DI_BUFFEROVERFLOW; if (!(flags & DIGDD_PEEK)) dv->overflow = false; }
         }
         pthread_mutex_unlock(&dv->lock);
+        if (!FAILED(hr)) {
+            if (out && n) {
+                if (!tt_probe_write_range(out, n * objsize, &pst)) return E_POINTER_;
+                for (size_t i = 0; i < n; i++) memcpy((BYTE *)out + i * objsize, &snap[i], objsize);
+            }
+            *inout = (DWORD)n;
+        }
         return hr;
     }
     HRESULT WINAPI SetDataFormat(const DIDATAFORMAT_ *f) override
     {
         Device *dv = v_;
         if (!f) return E_POINTER_;
-        if (f->dwSize != sizeof(DIDATAFORMAT_) || f->dwObjSize != sizeof(DIOBJECTDATAFORMAT_) || (f->dwDataSize & 3) ||
-            (f->dwFlags & ~(DIDF_ABSAXIS | DIDF_RELAXIS)) || (f->dwNumObjs && !f->rgodf))
+        NTSTATUS pst = 0;
+        DIDATAFORMAT_ df;
+        if (!tt_probe_read_val(f, &df, &pst)) return E_POINTER_;
+        if (df.dwSize != sizeof(DIDATAFORMAT_) || df.dwObjSize != sizeof(DIOBJECTDATAFORMAT_) || (df.dwDataSize & 3) ||
+            df.dwDataSize > 1024u * 1024u || df.dwNumObjs > 65536u ||
+            (df.dwFlags & ~(DIDF_ABSAXIS | DIDF_RELAXIS)) || (df.dwNumObjs && !df.rgodf))
             return DIERR_INVALIDPARAM;
+        struct OdfCopy { bool has_guid; GUID guid; DWORD dwOfs, dwType, dwFlags; };
+        std::vector<OdfCopy> odfs;
+        if (df.dwNumObjs) {
+            if (!tt_probe_read_range(df.rgodf, (size_t)df.dwNumObjs * sizeof(DIOBJECTDATAFORMAT_), &pst))
+                return E_POINTER_;
+            odfs.resize(df.dwNumObjs);
+            for (DWORD k = 0; k < df.dwNumObjs; k++) {
+                const DIOBJECTDATAFORMAT_ &src = df.rgodf[k];
+                odfs[k].has_guid = src.pguid != nullptr;
+                if (src.pguid && !tt_probe_read_val(src.pguid, &odfs[k].guid, &pst)) return E_POINTER_;
+                odfs[k].dwOfs = src.dwOfs;
+                odfs[k].dwType = src.dwType;
+                odfs[k].dwFlags = src.dwFlags;
+            }
+        }
         pthread_mutex_lock(&dv->lock);
         if (dv->is_acquired) { pthread_mutex_unlock(&dv->lock); return DIERR_ACQUIRED; }
         std::vector<int> map(dv->objs.size(), -1);
         std::vector<DWORD> new_unmatched_povs;
         HRESULT hr = DI_OK;
-        for (DWORD k = 0; k < f->dwNumObjs && !hr; k++) {
-            const DIOBJECTDATAFORMAT_ &e = f->rgodf[k];
+        for (DWORD k = 0; k < df.dwNumObjs && !hr; k++) {
+            const OdfCopy &e = odfs[k];
             DWORD need = (e.dwType & (DIDFT_AXIS | DIDFT_POV)) ? 4 : 1;
-            if ((uint64_t)e.dwOfs + need > f->dwDataSize || ((e.dwType & (DIDFT_AXIS | DIDFT_POV)) && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
+            if ((uint64_t)e.dwOfs + need > df.dwDataSize || ((e.dwType & (DIDFT_AXIS | DIDFT_POV)) && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
             int found = -1;
             for (size_t i = 0; i < dv->objs.size() && found < 0; i++) {
                 const dobj &o = dv->objs[i];
                 if (map[i] >= 0) continue;
-                if (e.pguid && !(*e.pguid == o.guid)) continue;
+                if (e.has_guid && !(e.guid == o.guid)) continue;
                 DWORD ft = e.dwType & 0x1F;
                 if (ft && !(ft & o.type & 0x1F)) continue;
                 DWORD inst = instance_of(e.dwType);
@@ -1389,24 +1477,24 @@ public:
             }
             if (found >= 0) {
                 DWORD oneed = (dv->objs[(size_t)found].type & (DIDFT_AXIS | DIDFT_POV)) ? 4 : 1;
-                if ((uint64_t)e.dwOfs + oneed > f->dwDataSize || (oneed == 4 && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
+                if ((uint64_t)e.dwOfs + oneed > df.dwDataSize || (oneed == 4 && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
                 map[(size_t)found] = (int)e.dwOfs;
             } else if (!(e.dwType & DIDFT_OPTIONAL)) hr = DIERR_INVALIDPARAM;
             else if (e.dwType & DIDFT_POV) new_unmatched_povs.push_back(e.dwOfs);
         }
         if (!hr) {
             for (size_t i = 0; i < dv->objs.size(); i++) { dv->objs[i].ofs = map[i]; dv->objs[i].appdata = ~(UINT_PTR)0; }
-            dv->data_size = f->dwDataSize;
-            dv->state.assign(f->dwDataSize, 0);
+            dv->data_size = df.dwDataSize;
+            dv->state.assign(df.dwDataSize, 0);
             for (const dobj &o : dv->objs)
-                if (o.ofs >= 0 && (o.type & DIDFT_POV) && (size_t)o.ofs + 4 <= f->dwDataSize) {
+                if (o.ofs >= 0 && (o.type & DIDFT_POV) && (size_t)o.ofs + 4 <= df.dwDataSize) {
                     uint32_t c = 0xFFFFFFFFu;
                     memcpy(&dv->state[(size_t)o.ofs], &c, 4);
                 }
             dv->unmatched_povs = std::move(new_unmatched_povs);
             dv->have_format = true;
-            if (f->dwFlags & DIDF_RELAXIS) dv->relative = true;
-            else if (f->dwFlags & DIDF_ABSAXIS) dv->relative = false;
+            if (df.dwFlags & DIDF_RELAXIS) dv->relative = true;
+            else if (df.dwFlags & DIDF_ABSAXIS) dv->relative = false;
             dv->queue.clear();
         }
         pthread_mutex_unlock(&dv->lock);
@@ -1782,61 +1870,126 @@ bool exclusive_acquired(Device *d) { return d->is_acquired && (d->coop & DISCL_E
 HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
 {
     if (!e) return E_POINTER_;
-    if (e->dwSize != sizeof(DIEFFECT_) && e->dwSize != EFFECT_DX5) return DIERR_INVALIDPARAM;
-    if (e->dwSize == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
+    NTSTATUS pst = 0;
+    DWORD sz = 0;
+    if (!tt_probe_read_val(&e->dwSize, &sz, &pst)) return E_POINTER_;
+    if (sz != sizeof(DIEFFECT_) && sz != EFFECT_DX5) return DIERR_INVALIDPARAM;
+    if (sz == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
     if (flags & ~DIEP_ALLPARAMS) return DIERR_INVALIDPARAM;
+    if (!tt_probe_write_range(e, sz, &pst)) return E_POINTER_;
+    DIEFFECT_ snap_p;
+    DWORD snap_axes[4]; LONG snap_dirs[4];
+    DIENVELOPE_ snap_env; bool snap_has_env;
+    BYTE snap_spec[sizeof specific]; DWORD snap_spec_sz;
     pthread_mutex_lock(&dev->lock);
-    HRESULT hr = DI_OK;
-    if (flags & DIEP_DURATION) e->dwDuration = p.dwDuration;
-    if (flags & DIEP_SAMPLEPERIOD) e->dwSamplePeriod = p.dwSamplePeriod;
-    if (flags & DIEP_GAIN) e->dwGain = p.dwGain;
-    if (flags & DIEP_TRIGGERBUTTON) e->dwTriggerButton = p.dwTriggerButton;
-    if (flags & DIEP_TRIGGERREPEATINTERVAL) e->dwTriggerRepeatInterval = p.dwTriggerRepeatInterval;
-    if (flags & DIEP_STARTDELAY) e->dwStartDelay = p.dwStartDelay;
+    snap_p = p;
+    memcpy(snap_axes, axes, sizeof snap_axes);
+    memcpy(snap_dirs, dirs, sizeof snap_dirs);
+    snap_env = env; snap_has_env = has_env;
+    snap_spec_sz = specific_size;
+    if (snap_spec_sz) memcpy(snap_spec, specific, snap_spec_sz);
+    pthread_mutex_unlock(&dev->lock);
+    if (flags & DIEP_DURATION) e->dwDuration = snap_p.dwDuration;
+    if (flags & DIEP_SAMPLEPERIOD) e->dwSamplePeriod = snap_p.dwSamplePeriod;
+    if (flags & DIEP_GAIN) e->dwGain = snap_p.dwGain;
+    if (flags & DIEP_TRIGGERBUTTON) e->dwTriggerButton = snap_p.dwTriggerButton;
+    if (flags & DIEP_TRIGGERREPEATINTERVAL) e->dwTriggerRepeatInterval = snap_p.dwTriggerRepeatInterval;
+    if (flags & DIEP_STARTDELAY) e->dwStartDelay = snap_p.dwStartDelay;
     if (flags & (DIEP_AXES | DIEP_DIRECTION)) {
         DWORD cap = e->cAxes;
-        e->cAxes = p.cAxes;
-        if (cap < p.cAxes) { pthread_mutex_unlock(&dev->lock); return DIERR_MOREDATA; }
-        if ((flags & DIEP_AXES) && p.cAxes) { if (!e->rgdwAxes) { pthread_mutex_unlock(&dev->lock); return DIERR_INVALIDPARAM; } memcpy(e->rgdwAxes, axes, p.cAxes * 4); }
+        e->cAxes = snap_p.cAxes;
+        if (cap < snap_p.cAxes) return DIERR_MOREDATA;
+        if ((flags & DIEP_AXES) && snap_p.cAxes) {
+            if (!e->rgdwAxes) return DIERR_INVALIDPARAM;
+            if (!tt_probe_write_range(e->rgdwAxes, snap_p.cAxes * 4, &pst)) return E_POINTER_;
+            memcpy(e->rgdwAxes, snap_axes, snap_p.cAxes * 4);
+        }
         if (flags & DIEP_DIRECTION) {
             DWORD coords = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
-            if (!coords) { pthread_mutex_unlock(&dev->lock); return DIERR_INVALIDPARAM; }
-            if (p.cAxes && !e->rglDirection) { pthread_mutex_unlock(&dev->lock); return DIERR_INVALIDPARAM; }
-            e->dwFlags = (e->dwFlags & ~(DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)) | (p.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL));
-            if (p.cAxes) memcpy(e->rglDirection, dirs, p.cAxes * 4);
+            if (!coords) return DIERR_INVALIDPARAM;
+            if (snap_p.cAxes && !e->rglDirection) return DIERR_INVALIDPARAM;
+            if (snap_p.cAxes && !tt_probe_write_range(e->rglDirection, snap_p.cAxes * 4, &pst)) return E_POINTER_;
+            e->dwFlags = (e->dwFlags & ~(DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)) | (snap_p.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL));
+            if (snap_p.cAxes) memcpy(e->rglDirection, snap_dirs, snap_p.cAxes * 4);
         }
     }
     if (flags & DIEP_ENVELOPE) {
-        if (!has_env) e->lpEnvelope = nullptr;
-        else if (e->lpEnvelope) { DWORD s = e->lpEnvelope->dwSize; *e->lpEnvelope = env; e->lpEnvelope->dwSize = s; }
+        if (!snap_has_env) e->lpEnvelope = nullptr;
+        else if (e->lpEnvelope) {
+            if (!tt_probe_write_range(e->lpEnvelope, sizeof(DIENVELOPE_), &pst)) return E_POINTER_;
+            DWORD s = e->lpEnvelope->dwSize;
+            *e->lpEnvelope = snap_env;
+            e->lpEnvelope->dwSize = s;
+        }
     }
     if (flags & DIEP_TYPESPECIFICPARAMS) {
         DWORD cap = e->cbTypeSpecificParams;
-        e->cbTypeSpecificParams = specific_size;
-        if (cap < specific_size) { pthread_mutex_unlock(&dev->lock); return DIERR_MOREDATA; }
-        if (specific_size) { if (!e->lpvTypeSpecificParams) { pthread_mutex_unlock(&dev->lock); return DIERR_INVALIDPARAM; } memcpy(e->lpvTypeSpecificParams, specific, specific_size); }
+        e->cbTypeSpecificParams = snap_spec_sz;
+        if (cap < snap_spec_sz) return DIERR_MOREDATA;
+        if (snap_spec_sz) {
+            if (!e->lpvTypeSpecificParams) return DIERR_INVALIDPARAM;
+            if (!tt_probe_write_range(e->lpvTypeSpecificParams, snap_spec_sz, &pst)) return E_POINTER_;
+            memcpy(e->lpvTypeSpecificParams, snap_spec, snap_spec_sz);
+        }
     }
-    pthread_mutex_unlock(&dev->lock);
-    return hr;
+    return DI_OK;
 }
 HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
 {
     if (!e) return E_POINTER_;
-    if (e->dwSize != sizeof(DIEFFECT_) && e->dwSize != EFFECT_DX5) return DIERR_INVALIDPARAM;
-    if (e->dwSize == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
+    NTSTATUS pst = 0;
+    DWORD sz = 0;
+    if (!tt_probe_read_val(&e->dwSize, &sz, &pst)) return E_POINTER_;
+    if (sz != sizeof(DIEFFECT_) && sz != EFFECT_DX5) return DIERR_INVALIDPARAM;
+    if (sz == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
     if (flags & ~(DIEP_ALLPARAMS | DIEP_START | DIEP_NORESTART | DIEP_NODOWNLOAD)) return DIERR_INVALIDPARAM;
-    if ((flags & DIEP_ENVELOPE) && e->lpEnvelope && e->lpEnvelope->dwSize != sizeof(DIENVELOPE_)) return DIERR_INVALIDPARAM;
-    if ((flags & DIEP_GAIN) && e->dwGain > 10000) return DIERR_INVALIDPARAM;
+    if (!tt_probe_read_range(e, sz, &pst)) return E_POINTER_;
+    DIEFFECT_ in = {};
+    memcpy(&in, e, sz);
+    DIENVELOPE_ in_env = {};
+    if ((flags & DIEP_ENVELOPE) && in.lpEnvelope) {
+        if (!tt_probe_read_val(in.lpEnvelope, &in_env, &pst)) return E_POINTER_;
+        if (in_env.dwSize != sizeof(DIENVELOPE_)) return DIERR_INVALIDPARAM;
+    }
+    if ((flags & DIEP_GAIN) && in.dwGain > 10000) return DIERR_INVALIDPARAM;
+    DWORD in_axes[2] = {};
+    if (flags & DIEP_AXES) {
+        if (!in.cAxes || in.cAxes > 2 || !in.rgdwAxes || !(in.dwFlags & (DIEFF_OBJECTIDS | DIEFF_OBJECTOFFSETS)))
+            return DIERR_INVALIDPARAM;
+        if (!tt_probe_read_range(in.rgdwAxes, in.cAxes * 4, &pst)) return E_POINTER_;
+        memcpy(in_axes, in.rgdwAxes, in.cAxes * 4);
+    }
+    DWORD cur_axes = 0;
+    if (!(flags & DIEP_AXES) && (flags & (DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS))) {
+        pthread_mutex_lock(&dev->lock);
+        cur_axes = p.cAxes;
+        pthread_mutex_unlock(&dev->lock);
+    }
+    DWORD naxes_pre = (flags & DIEP_AXES) ? in.cAxes : cur_axes;
+    LONG in_dirs[2] = {};
+    if (flags & DIEP_DIRECTION) {
+        DWORD c = in.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
+        if (!c || (c & (c - 1)) || !naxes_pre || naxes_pre > 2 || !in.rglDirection || (c == DIEFF_POLAR && naxes_pre != 2))
+            return DIERR_INVALIDPARAM;
+        if (!tt_probe_read_range(in.rglDirection, naxes_pre * 4, &pst)) return E_POINTER_;
+        memcpy(in_dirs, in.rglDirection, naxes_pre * 4);
+    }
+    BYTE in_spec[sizeof specific] = {};
+    if (flags & DIEP_TYPESPECIFICPARAMS) {
+        DWORD want = specific_size_for(eff_type, naxes_pre);
+        bool cond_one = eff_type == DIEFT_CONDITION && in.cbTypeSpecificParams == sizeof(DICONDITION_);
+        if (!in.lpvTypeSpecificParams || in.cbTypeSpecificParams > sizeof specific ||
+            (in.cbTypeSpecificParams != want && !cond_one))
+            return DIERR_INVALIDPARAM;
+        if (!tt_probe_read_range(in.lpvTypeSpecificParams, in.cbTypeSpecificParams, &pst)) return E_POINTER_;
+        memcpy(in_spec, in.lpvTypeSpecificParams, in.cbTypeSpecificParams);
+    }
     pthread_mutex_lock(&dev->lock);
     /* validate everything before changing anything */
-    DWORD naxes = (flags & DIEP_AXES) ? e->cAxes : p.cAxes;
+    DWORD naxes = (flags & DIEP_AXES) ? in.cAxes : p.cAxes;
     if (flags & DIEP_AXES) {
-        if (!e->cAxes || e->cAxes > 2 || !e->rgdwAxes || !(e->dwFlags & (DIEFF_OBJECTIDS | DIEFF_OBJECTOFFSETS))) {
-            pthread_mutex_unlock(&dev->lock);
-            return DIERR_INVALIDPARAM;
-        }
-        for (DWORD i = 0; i < e->cAxes; i++) {
-            int o = dev->find_obj((e->dwFlags & DIEFF_OBJECTIDS) ? DIPH_BYID : DIPH_BYOFFSET, e->rgdwAxes[i]);
+        for (DWORD i = 0; i < in.cAxes; i++) {
+            int o = dev->find_obj((in.dwFlags & DIEFF_OBJECTIDS) ? DIPH_BYID : DIPH_BYOFFSET, in_axes[i]);
             if (o < 0 || !(dev->objs[(size_t)o].type & DIDFT_FFACTUATOR)) {
                 pthread_mutex_unlock(&dev->lock);
                 return DIERR_INVALIDPARAM;
@@ -1844,31 +1997,31 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
         }
     }
     if (flags & DIEP_DIRECTION) {
-        DWORD c = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
-        if (!c || (c & (c - 1)) || !naxes || !e->rglDirection || (c == DIEFF_POLAR && naxes != 2)) {
+        DWORD c = in.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
+        if (!c || (c & (c - 1)) || !naxes || naxes != naxes_pre || (c == DIEFF_POLAR && naxes != 2)) {
             pthread_mutex_unlock(&dev->lock);
             return DIERR_INVALIDPARAM;
         }
     }
     if (flags & DIEP_TYPESPECIFICPARAMS) {
         DWORD want = specific_size_for(eff_type, naxes);
-        bool cond_one = eff_type == DIEFT_CONDITION && e->cbTypeSpecificParams == sizeof(DICONDITION_);
-        if (!e->lpvTypeSpecificParams || (e->cbTypeSpecificParams != want && !cond_one)) {
+        bool cond_one = eff_type == DIEFT_CONDITION && in.cbTypeSpecificParams == sizeof(DICONDITION_);
+        if (in.cbTypeSpecificParams != want && !cond_one) {
             pthread_mutex_unlock(&dev->lock);
             return DIERR_INVALIDPARAM;
         }
     }
     /* apply */
-    if (flags & DIEP_DURATION) p.dwDuration = e->dwDuration;
-    if (flags & DIEP_SAMPLEPERIOD) p.dwSamplePeriod = e->dwSamplePeriod;
-    if (flags & DIEP_GAIN) p.dwGain = e->dwGain;
-    if (flags & DIEP_TRIGGERBUTTON) p.dwTriggerButton = e->dwTriggerButton;
-    if (flags & DIEP_TRIGGERREPEATINTERVAL) p.dwTriggerRepeatInterval = e->dwTriggerRepeatInterval;
-    if (flags & DIEP_STARTDELAY) p.dwStartDelay = e->dwStartDelay;
-    if (flags & DIEP_AXES) { p.cAxes = e->cAxes; memcpy(axes, e->rgdwAxes, e->cAxes * 4); p.dwFlags = (p.dwFlags & ~3u) | (e->dwFlags & 3); }
-    if (flags & DIEP_DIRECTION) { memcpy(dirs, e->rglDirection, naxes * 4); p.dwFlags = (p.dwFlags & 3) | (e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)); }
-    if (flags & DIEP_ENVELOPE) { has_env = e->lpEnvelope != nullptr; if (has_env) env = *e->lpEnvelope; }
-    if (flags & DIEP_TYPESPECIFICPARAMS) { specific_size = e->cbTypeSpecificParams; memcpy(specific, e->lpvTypeSpecificParams, specific_size); }
+    if (flags & DIEP_DURATION) p.dwDuration = in.dwDuration;
+    if (flags & DIEP_SAMPLEPERIOD) p.dwSamplePeriod = in.dwSamplePeriod;
+    if (flags & DIEP_GAIN) p.dwGain = in.dwGain;
+    if (flags & DIEP_TRIGGERBUTTON) p.dwTriggerButton = in.dwTriggerButton;
+    if (flags & DIEP_TRIGGERREPEATINTERVAL) p.dwTriggerRepeatInterval = in.dwTriggerRepeatInterval;
+    if (flags & DIEP_STARTDELAY) p.dwStartDelay = in.dwStartDelay;
+    if (flags & DIEP_AXES) { p.cAxes = in.cAxes; memcpy(axes, in_axes, in.cAxes * 4); p.dwFlags = (p.dwFlags & ~3u) | (in.dwFlags & 3); }
+    if (flags & DIEP_DIRECTION) { memcpy(dirs, in_dirs, naxes * 4); p.dwFlags = (p.dwFlags & 3) | (in.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)); }
+    if (flags & DIEP_ENVELOPE) { has_env = in.lpEnvelope != nullptr; if (has_env) env = in_env; }
+    if (flags & DIEP_TYPESPECIFICPARAMS) { specific_size = in.cbTypeSpecificParams; memcpy(specific, in_spec, specific_size); }
     set_flags |= flags & DIEP_ALLPARAMS;
     bool nodl = (flags & DIEP_NODOWNLOAD) != 0;
     bool excl = !nodl && exclusive_acquired(dev);
@@ -1964,14 +2117,18 @@ HRESULT Effect::Stop()
 HRESULT Effect::GetEffectStatus(DWORD *s)
 {
     if (!s) return E_POINTER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(s, sizeof *s, &pst)) return E_POINTER_;
+    DWORD status = 0;
     pthread_mutex_lock(&dev->lock);
     if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&dev->lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
     if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
         uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
         if (now_ms() - started >= total) playing = false;
     }
-    *s = playing ? (DWORD)DIEGES_PLAYING : 0u;
+    status = playing ? (DWORD)DIEGES_PLAYING : 0u;
     pthread_mutex_unlock(&dev->lock);
+    *s = status;
     return DI_OK;
 }
 
@@ -2027,16 +2184,20 @@ template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)
 {
     if (!out) return E_POINTER_;
     if (!v_->d.ff) return DIERR_UNSUPPORTED;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return E_POINTER_;
+    DWORD state = 0;
     pthread_mutex_lock(&v_->lock);
     HRESULT hr = DI_OK;
     if (!exclusive_acquired(v_)) hr = DIERR_NOTEXCLUSIVEACQUIRED;
     else {
         bool any_dl = false, any_play = false;
         for (Effect *e : v_->effects) { any_dl |= e->ff_id >= 0; any_play |= e->playing; }
-        *out = (any_dl ? 0u : (DWORD)DIGFFS_EMPTY) | (any_play ? 0u : (DWORD)DIGFFS_STOPPED) | (v_->paused ? (DWORD)DIGFFS_PAUSED : 0u) |
-               (v_->actuators ? DIGFFS_ACTUATORSON : DIGFFS_ACTUATORSOFF) | DIGFFS_POWERON;
+        state = (any_dl ? 0u : (DWORD)DIGFFS_EMPTY) | (any_play ? 0u : (DWORD)DIGFFS_STOPPED) | (v_->paused ? (DWORD)DIGFFS_PAUSED : 0u) |
+                (v_->actuators ? DIGFFS_ACTUATORSON : DIGFFS_ACTUATORSOFF) | DIGFFS_POWERON;
     }
     pthread_mutex_unlock(&v_->lock);
+    if (!hr) *out = state;
     return hr;
 }
 template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd)
@@ -2376,11 +2537,13 @@ HRESULT com_dinput7(const GUID &iid, void **out) { return new_dinput(iid, out, f
 struct DevShell {
     LONG refs = 1;
     bool di8;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     void *in[2] = {};                             /* the device's A and W interfaces once initialised */
     void *face[2] = {};                           /* this object's A and W interfaces */
     GUID guid{};
     std::vector<tt::IUnknown *> retired;          /* devices replaced by a later Initialize */
     explicit DevShell(bool v8) : di8(v8) {}
+    ~DevShell() { pthread_mutex_destroy(&lock); }
 };
 template <class C> class DevShellT final : public IDirectInputDevice8T<C> {
     DevShell *s_;
@@ -2427,27 +2590,51 @@ public:
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
     {
         if (!g) return E_POINTER_;
-        IDirectInputDevice8T<C> *cur = in();
-        if (cur && *g == s_->guid) return cur->Initialize(inst, ver, g);
-        if (cur) {
-            Device *dv = ((DeviceT<WCHAR> *)s_->in[1])->impl();
-            if (__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE)) return DIERR_ACQUIRED;
+        NTSTATUS pst = 0;
+        GUID want;
+        if (!tt_probe_read_val(g, &want, &pst)) return E_POINTER_;
+        IDirectInputDevice8T<C> *same_cur = nullptr;
+        {
+            tt::ScopedLock l(s_->lock);
+            IDirectInputDevice8T<C> *cur = in();
+            if (cur && want == s_->guid) same_cur = cur;
+            else if (cur) {
+                Device *dv = ((DeviceT<WCHAR> *)s_->in[1])->impl();
+                if (__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE)) return DIERR_ACQUIRED;
+            }
         }
+        if (same_cur) return same_cur->Initialize(inst, ver, &want);
         /* a DirectInput object of the class's generation validates the version and finds the device */
         tt::IUnknown *u = nullptr;
         HRESULT hr = new_dinput(s_->di8 ? IID_IDirectInput8W : IID_IDirectInput7W, (void **)&u, s_->di8);
         if (hr) return hr;
         IDirectInputDevice8T<WCHAR> *dw = nullptr;
-        if (s_->di8) { auto *d = (IDirectInput8T<WCHAR> *)u; hr = d->Initialize(inst, ver); if (!hr) hr = d->CreateDevice(g, &dw, nullptr); }
-        else { auto *d = (IDirectInput7T<WCHAR> *)u; hr = d->Initialize(inst, ver); if (!hr) hr = d->CreateDevice(g, &dw, nullptr); }
+        if (s_->di8) { auto *d = (IDirectInput8T<WCHAR> *)u; hr = d->Initialize(inst, ver); if (!hr) hr = d->CreateDevice(&want, &dw, nullptr); }
+        else { auto *d = (IDirectInput7T<WCHAR> *)u; hr = d->Initialize(inst, ver); if (!hr) hr = d->CreateDevice(&want, &dw, nullptr); }
         u->Release();
         if (hr) return hr;
         void *da = nullptr;
         dw->QueryInterface(s_->di8 ? IID_IDirectInputDevice8A : IID_IDirectInputDevice7A, &da);
-        for (void *p : s_->in) if (p) s_->retired.push_back((tt::IUnknown *)p);   /* a poll may still be using them */
-        s_->guid = *g;
-        __atomic_store_n(&s_->in[0], da, __ATOMIC_RELEASE);
-        __atomic_store_n(&s_->in[1], (void *)dw, __ATOMIC_RELEASE);
+        bool discard = false;
+        {
+            tt::ScopedLock l(s_->lock);
+            IDirectInputDevice8T<C> *cur = in();
+            if (cur) {
+                Device *dv = ((DeviceT<WCHAR> *)s_->in[1])->impl();
+                if (__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE)) discard = true;
+            }
+            if (!discard) {
+                for (void *p : s_->in) if (p) s_->retired.push_back((tt::IUnknown *)p);   /* a poll may still be using them */
+                s_->guid = want;
+                __atomic_store_n(&s_->in[1], (void *)dw, __ATOMIC_RELEASE);
+                __atomic_store_n(&s_->in[0], da, __ATOMIC_RELEASE);
+            }
+        }
+        if (discard) {
+            if (da) ((tt::IUnknown *)da)->Release();
+            dw->Release();
+            return DIERR_ACQUIRED;
+        }
         return DI_OK;
     }
 #define FWD(call) { IDirectInputDevice8T<C> *i = in(); return i ? i->call : DIERR_NOTINITIALIZED; }

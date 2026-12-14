@@ -2215,3 +2215,10 @@ tests/wave_998.c          ^wave_998\b
 src/winhttp.cpp           ^(winhttp|winhttpws|wave_998)\b
 src/wininet.cpp           ^(wininet|wave_998)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_846|wave_998)\b
+
+tests/wave_997.c          ^wave_997\b
+src/hid.cpp               ^(hid|gameinput|wave_997)\b
+src/dinput.cpp            ^(dinput|wave_982|wave_997)\b
+src/xinput.cpp            ^(xinput|gameinput|wave_982|wave_997)\b
+src/mfdxgi.cpp            ^(mfplat|mfwriter|mfengine|wave_846|wave_995|wave_997)\b
+src/vulkan.cpp            ^(vkinfo|vkclear|vk_rswap_timing_504|wave_997)\b
