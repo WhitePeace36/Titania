@@ -59,6 +59,7 @@ static constexpr HRESULT CLASS_E_NOAGGREGATION_     = (HRESULT)0x80040110;
 static constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111;
 static constexpr HRESULT DV_E_DVASPECT_             = (HRESULT)0x8004006B;
 static constexpr HRESULT CONNECT_E_NOCONNECTION_    = (HRESULT)0x80040200;
+static constexpr HRESULT CTL_E_ILLEGALFUNCTIONCALL_ = (HRESULT)0x800A0005;
 static constexpr HRESULT CTL_E_SUBSCRIPT_RANGE_     = (HRESULT)0x800A0009;
 static constexpr HRESULT CTL_E_BADFILEMODE_         = (HRESULT)0x800A0036;
 static constexpr HRESULT CTL_E_FILENOTFOUND_        = (HRESULT)0x800A0035;
@@ -424,6 +425,13 @@ static std::u16string ascii_to_u16(const char *s)
 static BSTR alloc_bstr(const std::u16string &w)
 {
     return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(w.data()), (UINT)w.size());
+}
+
+static HRESULT alloc_bstr_or_null(const std::u16string &w, BSTR *out)
+{
+    if (w.empty()) { *out = nullptr; return S_OK; }
+    *out = alloc_bstr(w);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 static BSTR alloc_bstr_utf8(const std::string &s)
@@ -1544,7 +1552,7 @@ public:
         pthread_mutex_lock(&mu_);
         if (!entries_.empty()) {
             pthread_mutex_unlock(&mu_);
-            return E_INVALIDARG;
+            return CTL_E_ILLEGALFUNCTIONCALL_;
         }
         compare_mode_ = pcomp;
         pthread_mutex_unlock(&mu_);
@@ -3006,7 +3014,232 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        if (p->cArgs > 0) {
+            size_t ab = 0;
+            if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
+                return E_INVALIDARG;
+        }
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        auto arg_bstr = [&](UINT idx, BSTR *out) -> HRESULT {
+            std::u16string s;
+            HRESULT hr = variant_to_u16(&p->rgvarg[idx], &s);
+            if (hr < 0) return hr;
+            *out = alloc_bstr(s);
+            return *out ? S_OK : E_OUTOFMEMORY;
+        };
+        auto arg_bool = [&](UINT idx, VARIANT_BOOL *out) -> HRESULT {
+            LONG v = 0;
+            HRESULT hr = variant_to_i4(&p->rgvarg[idx], &v);
+            if (hr < 0) return hr;
+            *out = v ? VARIANT_TRUE : VARIANT_FALSE;
+            return S_OK;
+        };
+        auto ret_bstr_fn = [&](HRESULT (WINAPI FileSystemObjectObj::*fn)(BSTR, BSTR *)) -> HRESULT {
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR a0 = nullptr;
+            HRESULT hr = arg_bstr(0, &a0);
+            if (hr < 0) return hr;
+            BSTR out = nullptr;
+            hr = (this->*fn)(a0, &out);
+            tt_SysFreeString(a0);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = out; }
+                else tt_SysFreeString(out);
+            }
+            return hr;
+        };
+        auto ret_bool_fn = [&](HRESULT (WINAPI FileSystemObjectObj::*fn)(BSTR, VARIANT_BOOL *)) -> HRESULT {
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR a0 = nullptr;
+            HRESULT hr = arg_bstr(0, &a0);
+            if (hr < 0) return hr;
+            VARIANT_BOOL b = VARIANT_FALSE;
+            hr = (this->*fn)(a0, &b);
+            tt_SysFreeString(a0);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = b; }
+            return hr;
+        };
+        switch (id) {
+        case 0x2710: /* BuildPath */ {
+            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            BSTR a0 = nullptr, a1 = nullptr;
+            HRESULT hr = arg_bstr(1, &a0);
+            if (hr >= 0) hr = arg_bstr(0, &a1);
+            if (hr < 0) { tt_SysFreeString(a0); tt_SysFreeString(a1); return hr; }
+            BSTR out = nullptr;
+            hr = BuildPath(a0, a1, &out);
+            tt_SysFreeString(a0); tt_SysFreeString(a1);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = out; }
+                else tt_SysFreeString(out);
+            }
+            return hr;
+        }
+        case 0x2712: return ret_bstr_fn(&FileSystemObjectObj::GetAbsolutePathName);
+        case 0x2713: /* GetTempName */ {
+            if (p->cArgs != 0) return DISP_E_BADPARAMCOUNT_;
+            BSTR out = nullptr;
+            HRESULT hr = GetTempName(&out);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = out; }
+                else tt_SysFreeString(out);
+            }
+            return hr;
+        }
+        case 0x2714: return ret_bstr_fn(&FileSystemObjectObj::GetDriveName);
+        case 0x2715: return ret_bstr_fn(&FileSystemObjectObj::GetParentFolderName);
+        case 0x2716: return ret_bstr_fn(&FileSystemObjectObj::GetFileName);
+        case 0x2717: return ret_bstr_fn(&FileSystemObjectObj::GetBaseName);
+        case 0x2718: return ret_bstr_fn(&FileSystemObjectObj::GetExtensionName);
+        case 0x271a: /* Drives */ {
+            IDriveCollection_ *d = nullptr;
+            HRESULT hr = get_Drives(&d);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; }
+                else if (d) d->Release();
+            }
+            return hr;
+        }
+        case 0x271b: /* GetDrive */ {
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR a0 = nullptr; HRESULT hr = arg_bstr(0, &a0);
+            if (hr < 0) return hr;
+            IDrive_ *d = nullptr;
+            hr = GetDrive(a0, &d);
+            tt_SysFreeString(a0);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; }
+                else if (d) d->Release();
+            }
+            return hr;
+        }
+        case 0x271c: /* GetFile */ {
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR a0 = nullptr; HRESULT hr = arg_bstr(0, &a0);
+            if (hr < 0) return hr;
+            IFile_ *f = nullptr;
+            hr = GetFile(a0, &f);
+            tt_SysFreeString(a0);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; }
+                else if (f) f->Release();
+            }
+            return hr;
+        }
+        case 0x271d: /* GetFolder */ {
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR a0 = nullptr; HRESULT hr = arg_bstr(0, &a0);
+            if (hr < 0) return hr;
+            IFolder_ *f = nullptr;
+            hr = GetFolder(a0, &f);
+            tt_SysFreeString(a0);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; }
+                else if (f) f->Release();
+            }
+            return hr;
+        }
+        case 0x271e: /* GetSpecialFolder */ {
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            LONG sf = 0; HRESULT hr = variant_to_i4(&p->rgvarg[0], &sf);
+            if (hr < 0) return hr;
+            IFolder_ *f = nullptr;
+            hr = GetSpecialFolder(sf, &f);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; }
+                else if (f) f->Release();
+            }
+            return hr;
+        }
+        case 0x271f: return ret_bool_fn(&FileSystemObjectObj::DriveExists);
+        case 0x2720: return ret_bool_fn(&FileSystemObjectObj::FileExists);
+        case 0x2721: return ret_bool_fn(&FileSystemObjectObj::FolderExists);
+        case 0x4b0: /* DeleteFile */
+        case 0x4b1: /* DeleteFolder */ {
+            if (p->cArgs < 1 || p->cArgs > 2) return DISP_E_BADPARAMCOUNT_;
+            BSTR a0 = nullptr; VARIANT_BOOL force = VARIANT_FALSE;
+            HRESULT hr = arg_bstr(p->cArgs - 1, &a0);
+            if (hr >= 0 && p->cArgs == 2) hr = arg_bool(0, &force);
+            if (hr < 0) { tt_SysFreeString(a0); return hr; }
+            hr = (id == 0x4b0) ? DeleteFile(a0, force) : DeleteFolder(a0, force);
+            tt_SysFreeString(a0);
+            return hr;
+        }
+        case 0x4b2: /* CopyFile */ {
+            if (p->cArgs < 2 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
+            BSTR s = nullptr, d = nullptr; VARIANT_BOOL ov = VARIANT_TRUE;
+            HRESULT hr = arg_bstr(p->cArgs - 1, &s);
+            if (hr >= 0) hr = arg_bstr(p->cArgs - 2, &d);
+            if (hr >= 0 && p->cArgs == 3) hr = arg_bool(0, &ov);
+            if (hr < 0) { tt_SysFreeString(s); tt_SysFreeString(d); return hr; }
+            hr = CopyFile(s, d, ov);
+            tt_SysFreeString(s); tt_SysFreeString(d);
+            return hr;
+        }
+        case 0x4b4: /* MoveFile */
+        case 0x4b5: /* MoveFolder */ {
+            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            BSTR s = nullptr, d = nullptr;
+            HRESULT hr = arg_bstr(1, &s);
+            if (hr >= 0) hr = arg_bstr(0, &d);
+            if (hr < 0) { tt_SysFreeString(s); tt_SysFreeString(d); return hr; }
+            hr = (id == 0x4b4) ? MoveFile(s, d) : MoveFolder(s, d);
+            tt_SysFreeString(s); tt_SysFreeString(d);
+            return hr;
+        }
+        case 0x460: /* CreateFolder */ {
+            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            BSTR a0 = nullptr; HRESULT hr = arg_bstr(0, &a0);
+            if (hr < 0) return hr;
+            IFolder_ *f = nullptr;
+            hr = CreateFolder(a0, &f);
+            tt_SysFreeString(a0);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; }
+                else if (f) f->Release();
+            }
+            return hr;
+        }
+        case 0x44d: /* CreateTextFile */ {
+            if (p->cArgs < 1 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
+            BSTR fn = nullptr; VARIANT_BOOL ov = VARIANT_TRUE, uni = VARIANT_FALSE;
+            HRESULT hr = arg_bstr(p->cArgs - 1, &fn);
+            if (hr >= 0 && p->cArgs >= 2) hr = arg_bool(p->cArgs - 2, &ov);
+            if (hr >= 0 && p->cArgs >= 3) hr = arg_bool(0, &uni);
+            if (hr < 0) { tt_SysFreeString(fn); return hr; }
+            ITextStream_ *ts = nullptr;
+            hr = CreateTextFile(fn, ov, uni, &ts);
+            tt_SysFreeString(fn);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = ts; }
+                else if (ts) ts->Release();
+            }
+            return hr;
+        }
+        case 0x44c: /* OpenTextFile */ {
+            if (p->cArgs < 1 || p->cArgs > 4) return DISP_E_BADPARAMCOUNT_;
+            BSTR fn = nullptr; LONG mode = 1, fmt = 0; VARIANT_BOOL cr = VARIANT_FALSE;
+            HRESULT hr = arg_bstr(p->cArgs - 1, &fn);
+            if (hr >= 0 && p->cArgs >= 2) hr = variant_to_i4(&p->rgvarg[p->cArgs - 2], &mode);
+            if (hr >= 0 && p->cArgs >= 3) hr = arg_bool(p->cArgs - 3, &cr);
+            if (hr >= 0 && p->cArgs >= 4) hr = variant_to_i4(&p->rgvarg[0], &fmt);
+            if (hr < 0) { tt_SysFreeString(fn); return hr; }
+            ITextStream_ *ts = nullptr;
+            hr = OpenTextFile(fn, mode, cr, fmt, &ts);
+            tt_SysFreeString(fn);
+            if (hr >= 0) {
+                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = ts; }
+                else if (ts) ts->Release();
+            }
+            return hr;
+        }
+        case 0x4e2a: return ret_bstr_fn(&FileSystemObjectObj::GetFileVersion);
+        default: return DISP_E_MEMBERNOTFOUND;
+        }
+    }
 
     HRESULT WINAPI get_Drives(IDriveCollection_ **ppdrives) override
     {
@@ -3020,8 +3253,7 @@ public:
         *pbstrResult = nullptr;
         std::u16string p, n;
         if (!safe_read_wstr(Path, &p, true) || !safe_read_wstr(Name, &n, true)) return E_INVALIDARG;
-        *pbstrResult = alloc_bstr(fso_build_path(p, n));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return alloc_bstr_or_null(fso_build_path(p, n), pbstrResult);
     }
     HRESULT WINAPI GetDriveName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -3029,8 +3261,7 @@ public:
         *pbstrResult = nullptr;
         std::u16string p;
         if (!safe_read_wstr(Path, &p, true)) return E_INVALIDARG;
-        *pbstrResult = alloc_bstr(fso_get_drive_name(p));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return alloc_bstr_or_null(fso_get_drive_name(p), pbstrResult);
     }
     HRESULT WINAPI GetParentFolderName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -3038,8 +3269,7 @@ public:
         *pbstrResult = nullptr;
         std::u16string p;
         if (!safe_read_wstr(Path, &p, true)) return E_INVALIDARG;
-        *pbstrResult = alloc_bstr(fso_get_parent_folder(p));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return alloc_bstr_or_null(fso_get_parent_folder(p), pbstrResult);
     }
     HRESULT WINAPI GetFileName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -3047,8 +3277,7 @@ public:
         *pbstrResult = nullptr;
         std::u16string p;
         if (!safe_read_wstr(Path, &p, true)) return E_INVALIDARG;
-        *pbstrResult = alloc_bstr(fso_get_file_name(p));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return alloc_bstr_or_null(fso_get_file_name(p), pbstrResult);
     }
     HRESULT WINAPI GetBaseName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -3056,8 +3285,7 @@ public:
         *pbstrResult = nullptr;
         std::u16string p;
         if (!safe_read_wstr(Path, &p, true)) return E_INVALIDARG;
-        *pbstrResult = alloc_bstr(fso_get_base_name(p));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return alloc_bstr_or_null(fso_get_base_name(p), pbstrResult);
     }
     HRESULT WINAPI GetExtensionName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -3065,8 +3293,7 @@ public:
         *pbstrResult = nullptr;
         std::u16string p;
         if (!safe_read_wstr(Path, &p, true)) return E_INVALIDARG;
-        *pbstrResult = alloc_bstr(fso_get_ext_name(p));
-        return *pbstrResult ? S_OK : E_OUTOFMEMORY;
+        return alloc_bstr_or_null(fso_get_ext_name(p), pbstrResult);
     }
     HRESULT WINAPI GetAbsolutePathName(BSTR Path, BSTR *pbstrResult) override
     {
@@ -8850,19 +9077,19 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             if (std::isnan(d)) { best = NAN; break; }
             if (d > best || (d == 0.0 && best == 0.0 && !std::signbit(d))) best = d;
         }
-        script_set_number(out, best);
+        script_set_number(out, best, false, true);
         return S_OK;
     }
     case JSB_MATH_MIN: {
         if (!out) return S_OK;
-        if (args.empty()) { script_set_number(out, INFINITY); return S_OK; }
+        if (args.empty()) { script_set_number(out, INFINITY, false, true); return S_OK; }
         double best = INFINITY;
         for (size_t i = 0; i < args.size(); i++) {
             double d = arg_num(i);
             if (std::isnan(d)) { best = NAN; break; }
             if (d < best || (d == 0.0 && best == 0.0 && std::signbit(d))) best = d;
         }
-        script_set_number(out, best);
+        script_set_number(out, best, false, true);
         return S_OK;
     }
     case JSB_MATH_ABS:    if (out) script_set_number(out, fabs(arg_num(0))); return S_OK;

@@ -721,7 +721,7 @@ static void test_xmlhttp_async(const char *port)
     DWORD t0 = GetTickCount();
     CHECK(IXMLHTTPRequest_send(x, ve) == S_OK);
     CHECK(GetTickCount() - t0 < 250 && sink_calls == 1);
-    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == E_FAIL);
+    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == (HRESULT)0xc00c023f);
     CHECK(IXMLHTTPRequest_send(x, ve) == (HRESULT)0xc00c023e);   /* in flight */
     pump_until(&sink_calls, 4, 5000);
     CHECK(sink_calls == 4 && sink_states[3] == 4);
@@ -904,7 +904,7 @@ static void test_xmlhttp(const char *port)
     BSTR hn = SysAllocString(L"X-A"), hv = SysAllocString(L"1");
     CHECK(IXMLHTTPRequest_setRequestHeader(x, hn, hv) == (HRESULT)0xc00c023e);
     CHECK(IXMLHTTPRequest_get_status(x, &st) == (HRESULT)0xc00c023f);
-    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == E_FAIL);
+    CHECK(IXMLHTTPRequest_get_responseText(x, &s) == (HRESULT)0xc00c023f);
     /* bad open calls */
     swprintf(url, 128, L"http://127.0.0.1:%hs/hello", port); u = SysAllocString(url);
     CHECK(IXMLHTTPRequest_open(x, NULL, u, vf, ve, ve) == E_INVALIDARG);

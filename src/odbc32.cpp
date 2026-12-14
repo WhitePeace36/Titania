@@ -903,6 +903,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
     case SQL_HANDLE_ENV_: {
         if (InputHandle != nullptr) return SQL_INVALID_HANDLE_;
         if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
+            tt_set_last_error(0);
             return SQL_ERROR_;
         }
         *OutputHandlePtr = nullptr;
@@ -939,6 +940,9 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
             return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
         }
         *OutputHandlePtr = nullptr;
+        if (!dbc->connected) {
+            return push_diag(dbc, SQL_ERROR_, "08003", 0, u"[Microsoft][ODBC Driver Manager] Connection not open");
+        }
         OdbcHandle *stmt = alloc_handle_locked(SQL_HANDLE_STMT_, dbc->self);
         stmt->imp_ard = stmt->ard = alloc_handle_locked(SQL_HANDLE_DESC_, nullptr, SQL_DESC_ALLOC_AUTO_)->self;
         stmt->imp_apd = stmt->apd = alloc_handle_locked(SQL_HANDLE_DESC_, nullptr, SQL_DESC_ALLOC_AUTO_)->self;

@@ -481,7 +481,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (!m || !u) return E_INVALIDARG;
         std::string mm = utf8(m), uu = utf8(u);
-        if (mm.empty() || mm.find_first_of(" \t\r\n") != std::string::npos) return E_INVALIDARG;
+        if (mm.empty() || uu.empty() || mm.find_first_of(" \t\r\n") != std::string::npos) return E_INVALIDARG;
         std::string base;
         { tt::ScopedLock l(mu); base = site_url; }
         size_t colon = uu.find("://");
@@ -563,7 +563,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (!v) return E_POINTER;
         tt::ScopedLock l(mu);
         *v = NULL;
-        if (state < LOADED) return E_FAIL;
+        if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
         std::string hh = utf8(h), all;
         bool found = false;
         for (auto &p : resp)
@@ -577,7 +577,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (!v) return E_POINTER;
         tt::ScopedLock l(mu);
         *v = NULL;
-        if (state < LOADED) return E_FAIL;
+        if (state < LOADED) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
         *v = bstr(raw_headers);
         return S_OK;
     }
@@ -887,7 +887,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         std::string b, cs;
         {
             tt::ScopedLock l(mu);
-            if (state != COMPLETE) return E_FAIL;
+            if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
             b = body;
             cs = charset();
         }

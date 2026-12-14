@@ -1622,13 +1622,11 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             if (qpos != std::u16string::npos) {
                 std::u16string qf = main_part.substr(qpos);
                 main_part = main_part.substr(0, qpos);
-                size_t hash = qf.find('#');
+                size_t hash = (dwFlags & Uri_CREATE_NOFRAG_) ? std::u16string::npos : qf.find('#');
                 if (hash != std::u16string::npos) {
-                    if (!(dwFlags & Uri_CREATE_NOFRAG_)) {
-                        fragment = qf.substr(hash);
-                        if (canon && decode_extra) fragment = decode_unreserved_str(fragment);
-                        u.set_str(Uri_PROPERTY_FRAGMENT_, fragment);
-                    }
+                    fragment = qf.substr(hash);
+                    if (canon && decode_extra) fragment = decode_unreserved_str(fragment);
+                    u.set_str(Uri_PROPERTY_FRAGMENT_, fragment);
                     query = qf.substr(0, hash);
                 } else {
                     query = qf;
@@ -1770,16 +1768,15 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
         rest = rest.substr(2);
     }
     std::u16string fragment, query;
-    size_t hash = (scheme_id == URL_SCHEME_FILE_ || is_opaque_script) ? std::u16string::npos : rest.find('#');
+    size_t hash = (scheme_id == URL_SCHEME_FILE_ || is_opaque_script || (dwFlags & Uri_CREATE_NOFRAG_))
+                      ? std::u16string::npos : rest.find('#');
     if (hash != std::u16string::npos) {
-        if (!(dwFlags & Uri_CREATE_NOFRAG_)) {
-            fragment = rest.substr(hash);
-            if (decode_extra && !u.is_relative && !is_unknown_scheme && scheme_id != URL_SCHEME_WILDCARD_ && has_invalid_pct(fragment))
-                return E_INVALIDARG_;
-            if (canon && decode_extra && !is_unknown_scheme) fragment = decode_unreserved_str(fragment);
-            if (encode_forbidden && !is_unknown_scheme) fragment = percent_encode_str(fragment, false, true);
-            u.set_str(Uri_PROPERTY_FRAGMENT_, fragment);
-        }
+        fragment = rest.substr(hash);
+        if (decode_extra && !u.is_relative && !is_unknown_scheme && scheme_id != URL_SCHEME_WILDCARD_ && has_invalid_pct(fragment))
+            return E_INVALIDARG_;
+        if (canon && decode_extra && !is_unknown_scheme) fragment = decode_unreserved_str(fragment);
+        if (encode_forbidden && !is_unknown_scheme) fragment = percent_encode_str(fragment, false, true);
+        u.set_str(Uri_PROPERTY_FRAGMENT_, fragment);
         rest = rest.substr(0, hash);
     }
 
@@ -6740,10 +6737,16 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
                                             DWORD cchResult, DWORD *pcchResult, DWORD dwReserved)
 {
     (void)dwReserved;
-    if (!pwzUrl || !pcchResult) return E_INVALIDARG_;
+    if (!pwzUrl || !pszResult || !pcchResult) return E_INVALIDARG_;
     if (!tt_mem_writable(pcchResult, sizeof(DWORD))) return E_POINTER;
     std::u16string raw;
     if (!read_guest_wstr(pwzUrl, raw)) return E_INVALIDARG_;
+
+    /* Win11 CoInternetParseUrl returns E_FAIL for PARSE_FRIENDLY/DOCUMENT/ANCHOR (supported by CoInternetParseIUri). */
+    if (ParseAction == 2 || ParseAction == 5 || ParseAction == 6) {
+        *pcchResult = 0;
+        return E_FAIL_;
+    }
 
     if (ParseAction == 7 || ParseAction == 19) {
         return copy_wstr_result(percent_decode_str(raw, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_)), pszResult, cchResult, pcchResult);
@@ -6831,32 +6834,17 @@ static WINAPI HRESULT tt_CoInternetCombineUrl(const WCHAR *pwzBaseUrl, const WCH
 
 static WINAPI HRESULT tt_CoInternetCompareUrl(const WCHAR *pwzUrl1, const WCHAR *pwzUrl2, DWORD dwFlags)
 {
-    (void)dwFlags;
     if (!pwzUrl1 || !pwzUrl2) return E_INVALIDARG_;
     std::u16string s1, s2;
     if (!read_guest_wstr(pwzUrl1, s1) || !read_guest_wstr(pwzUrl2, s2)) return E_INVALIDARG_;
-    IUri_ *u1 = nullptr, *u2 = nullptr;
-    HRESULT h1 = tt_CreateUri((const WCHAR *)s1.c_str(), Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, 0, &u1);
-    HRESULT h2 = tt_CreateUri((const WCHAR *)s2.c_str(), Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, 0, &u2);
-    if (SUCCEEDED(h1) && SUCCEEDED(h2) && u1 && u2) {
-        BOOL eq = FALSE;
-        u1->IsEqual(u2, &eq);
-        u1->Release();
-        u2->Release();
-        return eq ? S_OK : S_FALSE;
-    }
-    if (u1) u1->Release();
-    if (u2) u2->Release();
-    return s1 == s2 ? S_OK : S_FALSE;
+    bool eq = (dwFlags & 0x1u /* NORM_IGNORECASE */) ? (u16_lower_ascii(s1) == u16_lower_ascii(s2)) : (s1 == s2);
+    return eq ? S_OK : S_FALSE;
 }
 
 static WINAPI HRESULT tt_CoInternetGetProtocolFlags(const WCHAR *pwzUrl, DWORD *pdwFlags, DWORD dwReserved)
 {
-    if (!pwzUrl || !pdwFlags || dwReserved != 0) return E_INVALIDARG_;
-    if (!tt_mem_writable(pdwFlags, sizeof(DWORD))) return E_POINTER;
-    DWORD z = 0;
-    memcpy(pdwFlags, &z, sizeof z);
-    return S_OK;
+    (void)pwzUrl; (void)pdwFlags; (void)dwReserved;
+    return E_NOTIMPL;
 }
 
 static WINAPI HRESULT tt_CoInternetQueryInfo(const WCHAR *pwzUrl, DWORD QueryOptions, DWORD dwQueryFlags,

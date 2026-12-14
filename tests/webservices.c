@@ -204,18 +204,22 @@ static void test_datetime_url_and_strings(HMODULE hMod) {
     WCHAR rawUrl[] = L"http://example.com:8080/a/b/../c?k=1#frag";
     WS_STRING urlStr = WS_STRING_VALUE(rawUrl);
     WS_URL *decoded = NULL;
-    CHECK(WsDecodeUrl(&urlStr, WS_URL_FLAGS_ZERO_TERMINATE, heap, &decoded, NULL) == S_OK && decoded != NULL,
+    CHECK(WsDecodeUrl(&urlStr, WS_URL_FLAGS_ZERO_TERMINATE, heap, &decoded, NULL) == E_INVALIDARG,
+          "WsDecodeUrl with ZERO_TERMINATE must return E_INVALIDARG");
+    CHECK(WsDecodeUrl(&urlStr, 0, heap, &decoded, NULL) == S_OK && decoded != NULL,
           "WsDecodeUrl failed");
     CHECK(decoded->scheme == WS_URL_HTTP_SCHEME_TYPE, "scheme mismatch");
     WS_HTTP_URL *hu = (WS_HTTP_URL *)decoded;
-    CHECK(hu->port == 8080 && wcscmp(hu->host.chars, L"example.com") == 0 &&
-          wcscmp(hu->path.chars, L"/a/c") == 0 && wcscmp(hu->query.chars, L"k=1") == 0 &&
-          wcscmp(hu->fragment.chars, L"frag") == 0,
+    CHECK(hu->port == 8080 &&
+          hu->host.length == 11 && wcsncmp(hu->host.chars, L"example.com", 11) == 0 &&
+          hu->path.length == 4 && wcsncmp(hu->path.chars, L"/a/c", 4) == 0 &&
+          hu->query.length == 3 && wcsncmp(hu->query.chars, L"k=1", 3) == 0 &&
+          hu->fragment.length == 4 && wcsncmp(hu->fragment.chars, L"frag", 4) == 0,
           "WsDecodeUrl fields mismatch");
 
     WS_STRING encoded = {0};
     CHECK(WsEncodeUrl(decoded, WS_URL_FLAGS_ZERO_TERMINATE, heap, &encoded, NULL) == S_OK &&
-          wcscmp(encoded.chars, L"http://example.com:8080/a/c?k=1#frag") == 0,
+          encoded.length == 37 && wcscmp(encoded.chars, L"http://example.com:8080/a/c?k=1#frag") == 0,
           "WsEncodeUrl mismatch");
 
     WCHAR baseW[] = L"https://api.example.org/v1/items/list";

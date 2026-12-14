@@ -2759,7 +2759,7 @@ bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only)
 static WINAPI ULONG tt_HttpInitialize(HTTPAPI_VERSION_ v, ULONG flags, void *reserved)
 {
     if (!((v.major == 1 && v.minor == 0) || (v.major == 2 && v.minor == 0))) return ERR_INVALID_DLL;
-    if (reserved || (flags & ~7u) || !flags) return ERR_INVALID_PARAMETER;
+    if (reserved || (flags & ~7u) || (!flags && v.major == 1)) return ERR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_mu);
     if (flags & HTTP_INIT_SERVER)
         __atomic_store_n(&g_server_init_count, g_server_init_count + 1, __ATOMIC_RELEASE);
@@ -3066,6 +3066,7 @@ static WINAPI ULONG tt_HttpCloseServerSession(uint64_t session_id)
     HttpServerSession *s = find_session_locked(session_id);
     if (!s) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     std::vector<int> fds;
@@ -3081,29 +3082,29 @@ static WINAPI ULONG tt_HttpCloseServerSession(uint64_t session_id)
 
 static WINAPI ULONG tt_HttpSetServerSessionProperty(uint64_t session_id, ULONG prop, void *info, ULONG len)
 {
-    if (!info || len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
+    if (!info) return ERR_INVALID_PARAMETER;
     if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) {
         tt_set_last_error(0);
         return ERR_INVALID_HANDLE;
     }
-    if (!tt_mem_readable(info, len)) return ERR_NOACCESS;
+    if (len && !tt_mem_readable(info, len)) return ERR_NOACCESS;
     HTTP_STATE_INFO_ si = {};
     HTTP_QOS_SETTING_INFO_ qi = {};
     HTTP_TIMEOUT_LIMIT_INFO_ ti = {};
     ULONG uval = 0;
     if (prop == PropState) {
-        if (len < sizeof si) return ERR_INVALID_PARAMETER;
+        if (len < sizeof si) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&si, info, sizeof si);
         if (si.State > 1) return ERR_INVALID_PARAMETER;
     } else if (prop == PropTimeouts) {
-        if (len < sizeof(HTTP_TIMEOUT_LIMIT_INFO_)) return ERR_INVALID_PARAMETER;
+        if (len < sizeof(HTTP_TIMEOUT_LIMIT_INFO_)) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&ti, info, sizeof ti);
     } else if (prop == PropQos) {
-        if (len < sizeof qi) return ERR_INVALID_PARAMETER;
+        if (len < sizeof qi) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&qi, info, sizeof qi);
         if (qi.QosType > 2) return ERR_INVALID_PARAMETER;
     } else if (prop == Prop503Verbosity) {
-        if (len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
+        if (len < sizeof(ULONG)) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&uval, info, sizeof uval);
         if (uval > 2) return ERR_INVALID_PARAMETER;
     } else if (prop != PropAuthentication && prop != PropLogging &&
@@ -3119,6 +3120,7 @@ static WINAPI ULONG tt_HttpSetServerSessionProperty(uint64_t session_id, ULONG p
     HttpServerSession *s = find_session_locked(session_id);
     if (!s) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     if (prop == PropState) s->enabled = (si.Flags & 1) ? (si.State == 0) : true;
@@ -3142,6 +3144,7 @@ static WINAPI ULONG tt_HttpQueryServerSessionProperty(uint64_t session_id, ULONG
     HttpServerSession *s = find_session_locked(session_id);
     if (!s) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     bool enabled = s->enabled;
@@ -3185,6 +3188,7 @@ static WINAPI ULONG tt_HttpCreateUrlGroup(uint64_t session_id, uint64_t *out_gro
     HttpServerSession *s = find_session_locked(session_id);
     if (!s) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     auto *g = new (std::nothrow) HttpUrlGroup();
@@ -3213,6 +3217,7 @@ static WINAPI ULONG tt_HttpCloseUrlGroup(uint64_t group_id)
     HttpUrlGroup *g = find_group_locked(group_id);
     if (!g) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     std::vector<int> fds;
@@ -3230,8 +3235,9 @@ static WINAPI ULONG tt_HttpAddUrlToUrlGroup(uint64_t group_id, const WCHAR *url,
         tt_set_last_error(0);
         return ERR_INVALID_HANDLE;
     }
+    if (!url) { tt_set_last_error(0); return ERR_INVALID_PARAMETER; }
     ParsedUrl pu;
-    ULONG pe = parse_url_prefix(url, pu);
+    ULONG pe = parse_url_prefix(url, pu, true);
     if (pe != NO_ERROR) return pe;
 
     pthread_mutex_lock(&g_mu);
@@ -3244,6 +3250,7 @@ static WINAPI ULONG tt_HttpAddUrlToUrlGroup(uint64_t group_id, const WCHAR *url,
     HttpUrlGroup *g = find_group_locked(group_id);
     if (!g) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     if (url_exists_locked(pu.canonical_key)) {
@@ -3283,7 +3290,7 @@ static WINAPI ULONG tt_HttpRemoveUrlFromUrlGroup(uint64_t group_id, const WCHAR 
     }
     ParsedUrl pu;
     if (!(flags & HTTP_URL_REMOVE_ALL)) {
-        ULONG pe = parse_url_prefix(url, pu);
+        ULONG pe = parse_url_prefix(url, pu, true);
         if (pe != NO_ERROR) return pe;
     }
 
@@ -3291,6 +3298,7 @@ static WINAPI ULONG tt_HttpRemoveUrlFromUrlGroup(uint64_t group_id, const WCHAR 
     HttpUrlGroup *g = find_group_locked(group_id);
     if (!g) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     std::vector<int> fds;
@@ -3320,12 +3328,12 @@ static WINAPI ULONG tt_HttpRemoveUrlFromUrlGroup(uint64_t group_id, const WCHAR 
 
 static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, void *info, ULONG len)
 {
-    if (!info || len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
+    if (!info) return ERR_INVALID_PARAMETER;
     if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) {
         tt_set_last_error(0);
         return ERR_INVALID_HANDLE;
     }
-    if (!tt_mem_readable(info, len)) return ERR_NOACCESS;
+    if (len && !tt_mem_readable(info, len)) return ERR_NOACCESS;
 
     /* Copy & validate caller memory and resolve any RequestQueueHandle outside g_mu (H3) */
     tt::Ref bind_qobj;
@@ -3338,7 +3346,7 @@ static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, vo
 
     switch (prop) {
     case PropBinding: {
-        if (len < sizeof(HTTP_BINDING_INFO_)) return ERR_INVALID_PARAMETER;
+        if (len < sizeof(HTTP_BINDING_INFO_)) return ERR_INSUFFICIENT_BUFFER;
         HTTP_BINDING_INFO_ bi;
         memcpy(&bi, info, sizeof bi);
         if (bi.Flags & 1) {
@@ -3349,21 +3357,21 @@ static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, vo
         break;
     }
     case PropState:
-        if (len < sizeof si) return ERR_INVALID_PARAMETER;
+        if (len < sizeof si) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&si, info, sizeof si);
         if (si.State > 1) return ERR_INVALID_PARAMETER;
         break;
     case PropTimeouts:
-        if (len < sizeof(HTTP_TIMEOUT_LIMIT_INFO_)) return ERR_INVALID_PARAMETER;
+        if (len < sizeof(HTTP_TIMEOUT_LIMIT_INFO_)) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&ti, info, sizeof ti);
         break;
     case PropQos:
-        if (len < sizeof qi) return ERR_INVALID_PARAMETER;
+        if (len < sizeof qi) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&qi, info, sizeof qi);
         if (qi.QosType > 2) return ERR_INVALID_PARAMETER;
         break;
     case Prop503Verbosity:
-        if (len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
+        if (len < sizeof(ULONG)) return ERR_INSUFFICIENT_BUFFER;
         memcpy(&uval, info, sizeof uval);
         if (uval > 2) return ERR_INVALID_PARAMETER;
         break;
@@ -3384,6 +3392,7 @@ static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, vo
     HttpUrlGroup *g = find_group_locked(group_id);
     if (!g) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     ULONG r = NO_ERROR;
@@ -3425,6 +3434,7 @@ static WINAPI ULONG tt_HttpQueryUrlGroupProperty(uint64_t group_id, ULONG prop, 
     HttpUrlGroup *g = find_group_locked(group_id);
     if (!g) {
         pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
         return ERR_INVALID_PARAMETER;
     }
     bool enabled = g->enabled;
@@ -3470,7 +3480,8 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
     if ((flags & HTTP_CREATE_RQ_OPEN_EXISTING) && (flags & HTTP_CREATE_RQ_CONTROLLER)) return ERR_INVALID_PARAMETER;
     if ((flags & HTTP_CREATE_RQ_OPEN_EXISTING) && !name) return ERR_INVALID_PARAMETER;
     if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
-    if (v.major != 2 || v.minor != 0) return ERR_REVISION_MISMATCH;
+    if (!((v.major == 1 && v.minor == 0) || (v.major == 2 && v.minor == 0)))
+        return ERR_REVISION_MISMATCH;
 
     /* Copy & validate SECURITY_ATTRIBUTES before taking g_mu (H3) */
     struct SA_ { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };

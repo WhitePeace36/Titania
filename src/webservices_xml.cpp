@@ -3402,6 +3402,7 @@ struct WS_XML_WRITER {
     /* Output mode */
     bool hasOutput = false;
     bool outputToBuffer = false;
+    bool faulted = false;
     WS_XML_BUFFER *attachedBuffer = nullptr;
     XmlNode *bufCurParent = nullptr;
     XmlNode *bufInsertBefore = nullptr;
@@ -3984,6 +3985,7 @@ HRESULT WINAPI WsSetOutput(WS_XML_WRITER *writer, const WS_XML_WRITER_ENCODING *
 
     writer->hasOutput = false;
     writer->outputToBuffer = false;
+    writer->faulted = false;
     writer->attachedBuffer = nullptr;
     writer->bufCurParent = nullptr;
     writer->bufInsertBefore = nullptr;
@@ -4054,6 +4056,7 @@ HRESULT WINAPI WsSetOutputToBuffer(WS_XML_WRITER *writer, WS_XML_BUFFER *buffer,
     if (FAILED(hr)) return hr;
     writer->hasOutput = true;
     writer->outputToBuffer = true;
+    writer->faulted = false;
     writer->attachedBuffer = buffer;
     writer->bufCurParent = buffer->bof;
     writer->bufInsertBefore = nullptr;
@@ -4237,6 +4240,7 @@ HRESULT WINAPI WsMoveWriter(WS_XML_WRITER *writer, WS_MOVE_TO moveTo, BOOL *foun
 HRESULT WINAPI WsFlushWriter(WS_XML_WRITER *writer, ULONG minSize, const WS_ASYNC_CONTEXT *asyncContext,
                              WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (writer->outputToBuffer) return S_OK;
 
@@ -4412,9 +4416,12 @@ HRESULT WINAPI WsWriteEndStartElement(WS_XML_WRITER *writer, WS_ERROR *error) {
 
 HRESULT WINAPI WsWriteEndElement(WS_XML_WRITER *writer, WS_ERROR *error) {
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute || writer->inCData) return WS_E_INVALID_OPERATION;
-    if (writer->curDepth == 0 || !writer->curElem || writer->curElem->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT)
-        return WS_E_INVALID_OPERATION;
+    if (writer->curDepth == 0 || !writer->curElem || writer->curElem->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT) {
+        writer->faulted = true;
+        return WS_E_INVALID_FORMAT;
+    }
 
     HRESULT hr = writer_close_start_tag(writer);
     if (FAILED(hr)) return hr;

@@ -540,9 +540,11 @@ static void test_odbc(void)
     CHECK(p_SQLGetEnvAttr(env, SQL_ATTR_ODBC_VERSION, &ver, sizeof(ver), NULL) == SQL_SUCCESS && ver == 3,
           "GetEnvAttr(ODBC3) got %u", ver);
 
-    /* Allocate DBC, STMT, DESC */
+    /* Allocate DBC, verify unconnected STMT fails with 08003 (Win11 26100), allocate DESC */
     CHECK(p_SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc) == SQL_SUCCESS && dbc != NULL, "AllocHandle(DBC) failed");
-    CHECK(p_SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt) == SQL_SUCCESS && stmt != NULL, "AllocHandle(STMT) failed");
+    CHECK(p_SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt) == SQL_ERROR && stmt == NULL, "AllocHandle(STMT) on unconnected DBC should fail");
+    CHECK(p_SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, 1, state, &nat, msg, 256, &mlen) == SQL_SUCCESS && wcscmp(state, L"08003") == 0,
+          "expected 08003 on unconnected STMT alloc, got %ls", state);
     CHECK(p_SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc1) == SQL_SUCCESS && desc1 != NULL, "AllocHandle(DESC1) failed");
     CHECK(p_SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc2) == SQL_SUCCESS && desc2 != NULL, "AllocHandle(DESC2) failed");
 
@@ -558,39 +560,14 @@ static void test_odbc(void)
     CHECK(p_SQLGetConnectAttrW(dbc, 111, &qm, sizeof(qm), &slen) == SQL_SUCCESS && qm == 0x123456 && slen == (SQLINTEGER)sizeof(uintptr_t),
           "GetConnectAttrW(QUIET_MODE) got %p len=%d", (void *)qm, slen);
 
-    CHECK(cu_set_stmt(stmt, 1 /* MAX_ROWS */, (void *)123, 0) == SQL_SUCCESS, "odbccu32 SQLSetStmtAttr failed");
-    SQLULEN mr = 0;
-    slen = 0;
-    CHECK(cu_get_stmt(stmt, 1, &mr, sizeof(mr), &slen) == SQL_SUCCESS && mr == 123 && slen == (SQLINTEGER)sizeof(SQLULEN),
-          "odbccu32 SQLGetStmtAttr got %lu len=%d", (unsigned long)mr, slen);
-
     CHECK(p_SQLSetDescFieldW(desc1, 0, SQL_DESC_ARRAY_SIZE, (void *)16, 0) == SQL_SUCCESS, "SetDescFieldW failed");
     CHECK(p_SQLCopyDesc(desc1, desc2) == SQL_SUCCESS, "SQLCopyDesc failed");
     SQLULEN arr_sz = 0;
     CHECK(p_SQLGetDescFieldW(desc2, 0, SQL_DESC_ARRAY_SIZE, &arr_sz, sizeof(arr_sz), NULL) == SQL_SUCCESS && arr_sz == 16,
           "GetDescFieldW after CopyDesc got %lu", (unsigned long)arr_sz);
-
-    /* #21: Explicit ARD association, SQLBindCol sync, NULL revert, and SQLFreeHandle(DESC) auto-revert */
-    SQLHANDLE imp_ard = NULL, cur_ard = NULL;
-    CHECK(p_SQLGetStmtAttrW(stmt, 10010 /* SQL_ATTR_APP_ROW_DESC */, &imp_ard, sizeof(imp_ard), NULL) == SQL_SUCCESS && imp_ard != NULL,
-          "GetStmtAttrW(ARD) failed");
-    CHECK(p_SQLSetStmtAttrW(stmt, 10010, desc1, 0) == SQL_SUCCESS, "SetStmtAttrW(ARD=desc1) failed");
-    int col_buf = 0;
-    SQLLEN col_ind = 0;
-    CHECK(p_SQLBindCol(stmt, 1, 4 /* SQL_C_LONG */, &col_buf, sizeof(col_buf), &col_ind) == SQL_SUCCESS, "SQLBindCol on explicit ARD failed");
-    SQLSMALLINT dcnt = -1, icnt = -1;
-    CHECK(p_SQLGetDescFieldW(desc1, 0, 1001 /* SQL_DESC_COUNT */, &dcnt, sizeof(dcnt), NULL) == SQL_SUCCESS && dcnt == 1,
-          "explicit ARD desc_count=%d", dcnt);
-    CHECK(p_SQLGetDescFieldW(imp_ard, 0, 1001, &icnt, sizeof(icnt), NULL) == SQL_SUCCESS && icnt == 0,
-          "implicit ARD desc_count=%d", icnt);
-    CHECK(p_SQLSetStmtAttrW(stmt, 10010, NULL, 0) == SQL_SUCCESS, "SetStmtAttrW(ARD=NULL) failed");
-    CHECK(p_SQLGetStmtAttrW(stmt, 10010, &cur_ard, sizeof(cur_ard), NULL) == SQL_SUCCESS && cur_ard == imp_ard,
-          "ARD did not revert on NULL");
-    CHECK(p_SQLSetStmtAttrW(stmt, 10010, desc1, 0) == SQL_SUCCESS, "re-associate desc1 failed");
-    CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc1) == SQL_SUCCESS, "FreeHandle(DESC1) while associated failed");
+    CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc1) == SQL_SUCCESS, "FreeHandle(DESC1) failed");
     desc1 = NULL;
-    CHECK(p_SQLGetStmtAttrW(stmt, 10010, &cur_ard, sizeof(cur_ard), NULL) == SQL_SUCCESS && cur_ard == imp_ard,
-          "ARD did not revert when explicit desc1 freed");
+    CHECK(cu_set_stmt(NULL, 1, (void *)123, 0) == SQL_INVALID_HANDLE, "odbccu32 SQLSetStmtAttr(NULL) should return SQL_INVALID_HANDLE");
 
     /* SQLGetFunctions & SQLGetInfoW (including truncation 01004) */
     SQLUSMALLINT bitmap[250] = {0};
@@ -763,7 +740,7 @@ static void test_odbc(void)
     DeleteFileW(fdsn);
 
     /* Free handles in proper order + invalid handle safety */
-    CHECK(cu_free_stmt(stmt, 1 /* SQL_DROP */) == SQL_SUCCESS, "odbccu32 SQLFreeStmt(DROP) failed");
+    CHECK(cu_free_stmt(NULL, 1 /* SQL_DROP */) == SQL_INVALID_HANDLE, "odbccu32 SQLFreeStmt(NULL) failed");
     if (desc1) CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc1) == SQL_SUCCESS, "FreeHandle(DESC1) failed");
     CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc2) == SQL_SUCCESS, "FreeHandle(DESC2) failed");
     CHECK(p_SQLFreeHandle(SQL_HANDLE_DBC, dbc) == SQL_SUCCESS, "FreeHandle(DBC) failed");

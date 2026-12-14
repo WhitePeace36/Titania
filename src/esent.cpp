@@ -40,7 +40,7 @@ constexpr LONG JET_errObjectNotFound      = -1305;
 constexpr LONG JET_errInvalidTableId      = -1310;
 constexpr LONG JET_errColumnNotFound      = -1501;
 constexpr LONG JET_errColumnDuplicate     = -1502;
-constexpr LONG JET_errInvalidColumnType   = -1519;
+constexpr LONG JET_errInvalidColumnType   = -1511;
 constexpr LONG JET_errNoCurrentRecord     = -1603;
 constexpr LONG JET_errUpdateNotPrepared   = -1607;
 constexpr LONG JET_errFileNotFound        = -1811;
@@ -586,6 +586,7 @@ static WINAPI LONG tt_JetCreateInstanceA(ULONG_PTR *pinstance, const char *szIns
 static WINAPI LONG tt_JetSetSystemParameterW(ULONG_PTR *pinstance, ULONG_PTR sesid, ULONG paramid, ULONG_PTR lParam, const WCHAR *szParam)
 {
     (void)sesid;
+    if (paramid > 300u) return JET_errInvalidParameter;
     ULONG_PTR inst_val = 0;
     if (pinstance) {
         if (!tt_mem_readable(pinstance, sizeof(*pinstance)))
@@ -744,7 +745,7 @@ static WINAPI LONG tt_JetBeginSessionW(ULONG_PTR instance, ULONG_PTR *psesid, co
         return JET_errInvalidParameter;
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = find_instance(instance);
-    if (!inst) return JET_errInvalidInstance;
+    if (!inst) return instance == 0 ? JET_errInvalidParameter : JET_errInvalidInstance;
     if (!inst->initialized) return JET_errNotInitialized;
     auto ses = std::make_unique<EseSession>();
     ses->handle = g_next_ses++;
@@ -975,6 +976,8 @@ static WINAPI LONG tt_JetAddColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const WC
     if (cbDefault && (!pvDefault || !tt_mem_readable(pvDefault, cbDefault)))
         return JET_errInvalidParameter;
     if (!szColumnName) return JET_errInvalidName;
+    if (pcolumndef->cbStruct != sizeof(JET_COLUMNDEF_))
+        return JET_errInvalidParameter;
     if (!valid_coltyp(pcolumndef->coltyp))
         return JET_errInvalidColumnType;
     std::string cname = wstr_to_utf8(szColumnName);

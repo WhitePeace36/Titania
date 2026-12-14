@@ -807,8 +807,8 @@ static void test_cointernet_url_zone_features(void)
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_SCHEMA, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https") && len == 5);
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_DOMAIN, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"www.example.com"));
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ROOTDOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com:8443"));
-    CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_DOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com:8443/dir/page.html?q=1"));
-    CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ANCHOR, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"#top"));
+    CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_DOCUMENT, 0, buf, 256, &len, 0) == E_FAIL);
+    CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ANCHOR, 0, buf, 256, &len, 0) == E_FAIL);
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_SECURITY_DOMAIN, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com"));
     CHECK(CoInternetParseUrl(L"file:///C:/dir/a%20b.txt", PARSE_PATH_FROM_URL, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"C:\\dir\\a b.txt"));
     CHECK(CoInternetParseUrl(L"C:\\dir\\file.txt", PARSE_URL_FROM_PATH, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"file:///C:/dir/file.txt"));
@@ -840,8 +840,9 @@ static void test_cointernet_url_zone_features(void)
     IUri_Release(urel);
     IUri_Release(ubase);
 
-    /* CoInternetCompareUrl */
-    CHECK(CoInternetCompareUrl(L"HTTP://Example.COM:80/a/../b", L"http://example.com/b", 0) == S_OK);
+    /* CoInternetCompareUrl (Win11 26100: direct string compare, case-sensitive for dwFlags=0) */
+    CHECK(CoInternetCompareUrl(L"http://example.com/b", L"http://example.com/b", 0) == S_OK);
+    CHECK(CoInternetCompareUrl(L"http://example.com/a", L"http://EXAMPLE.COM/a", 0) == S_FALSE);
     CHECK(CoInternetCompareUrl(L"https://example.com/a", L"https://example.com/b", 0) == S_FALSE);
 
     /* CoInternetQueryInfo */

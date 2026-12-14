@@ -1020,7 +1020,7 @@ constexpr uint64_t kMaxDateTimeTicks   = 3155378975999999999ULL; /* 9999-12-31T2
 
 HRESULT WINAPI WsDateTimeToFileTime(const WS_DATETIME *dateTime, FILETIME *fileTime, WS_ERROR *error) {
     if (!probe_read_t(dateTime) || !probe_write_t(fileTime)) return E_INVALIDARG;
-    if (dateTime->format > WS_DATETIME_FORMAT_NONE) return E_INVALIDARG;
+    if (dateTime->format > WS_DATETIME_FORMAT_NONE) return WS_E_INVALID_FORMAT;
     uint64_t ticks = dateTime->ticks;
     if (ticks > kMaxDateTimeTicks || ticks < kFileTimeEpochTicks) return WS_E_INVALID_FORMAT;
     uint64_t ft = ticks - kFileTimeEpochTicks;
@@ -1173,7 +1173,7 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
     if (!probe_ws_string(url) || !valid_heap(heap) || !probe_write_t(outUrl))
         return E_INVALIDARG;
     *outUrl = nullptr;
-    if (!is_valid_url_flags(flags)) return E_INVALIDARG;
+    if (!is_valid_url_flags(flags) || (flags & WS_URL_FLAGS_ZERO_TERMINATE)) return E_INVALIDARG;
     if (url->length == 0 || !url->chars) return WS_E_INVALID_FORMAT;
 
     const WCHAR *p = url->chars;
@@ -1402,8 +1402,8 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
     }
 
     bool zterm = (flags & WS_URL_FLAGS_ZERO_TERMINATE) != 0;
-    outUrl->length = (ULONG)res.size();
-    outUrl->chars = heap_dup_wstr(heap, (const WCHAR *)res.data(), outUrl->length, zterm);
+    outUrl->length = (ULONG)res.size() + (zterm ? 1u : 0u);
+    outUrl->chars = heap_dup_wstr(heap, (const WCHAR *)res.data(), (ULONG)res.size(), zterm);
     if (!outUrl->chars) return WS_E_QUOTA_EXCEEDED;
     return S_OK;
 }
@@ -1435,7 +1435,7 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
         WS_HEAP *tmp = nullptr;
         HRESULT hr = WsCreateHeap(tmpSz, 0, nullptr, 0, &tmp, nullptr);
         if (FAILED(hr)) return hr;
-        hr = WsDecodeUrl(referenceUrl, flags, tmp, &decoded, error);
+        hr = WsDecodeUrl(referenceUrl, flags & ~WS_URL_FLAGS_ZERO_TERMINATE, tmp, &decoded, error);
         if (SUCCEEDED(hr)) hr = WsEncodeUrl(decoded, flags, heap, resultUrl, error);
         WsFreeHeap(tmp);
         return hr;
@@ -1446,7 +1446,7 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
     HRESULT hr = WsCreateHeap(tmpSz, 0, nullptr, 0, &tmp, nullptr);
     if (FAILED(hr)) return hr;
     WS_URL *decodedBase = nullptr;
-    hr = WsDecodeUrl(baseUrl, flags, tmp, &decodedBase, error);
+    hr = WsDecodeUrl(baseUrl, flags & ~WS_URL_FLAGS_ZERO_TERMINATE, tmp, &decodedBase, error);
     if (FAILED(hr)) {
         WsFreeHeap(tmp);
         return hr;
