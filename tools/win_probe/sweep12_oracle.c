@@ -1820,9 +1820,10 @@ static void probe_mf(void)
 
         /* Run all NULL-out/NULL-arg probes on a read-only snapshot (and disposable stores for Set*)
            so an AV caught by SEH inside mfplat.dll cannot leak an SRWLOCK on attr/attr2. */
-        void *an = NULL, *aw1 = NULL, *aw2 = NULL;
+        void *an = NULL, *an2 = NULL, *aw1 = NULL, *aw2 = NULL;
         pCrAttr(&an, 16);
         if (an) COM_FN(fn_ACopyAll, attr, 32)(attr, an);
+        pCrAttr(&an2, 4);
         pCrAttr(&aw1, 4);
         pCrAttr(&aw2, 4);
         CALL_HR("mf.attr.count_null",     COM_FN(fn_AGetCount, an, 30)(an, NULL), "-");
@@ -1839,11 +1840,12 @@ static void probe_mf(void)
         CALL_HR("mf.attr.cmpitem.null",   COM_FN(fn_ACmpItem, an, 5)(an, &K_U32, &pv, NULL), "-");
         CALL_HR("mf.attr.copyall_null",   COM_FN(fn_ACopyAll, an, 32)(an, NULL), "-");
         CALL_HR("mf.attr.cmp.null_th",    COM_FN(fn_ACmp, an, 6)(an, NULL, 2u, &bres), "-");
-        CALL_HR("mf.attr.cmp.null_res",   COM_FN(fn_ACmp, an, 6)(an, an, 2u, NULL), "-");
+        CALL_HR("mf.attr.cmp.null_res",   COM_FN(fn_ACmp, an, 6)(an, an2, 2u, NULL), "-");
         CALL_HR("mf.attr.str.set_null",   COM_FN(fn_ASetStr, aw1, 25)(aw1, &K_MISS, NULL), "-");
         CALL_HR("mf.attr.blob.set_null",  COM_FN(fn_ASetBlob, aw2, 26)(aw2, &K_MISS, NULL, 4), "-");
         safe_release(&aw2);
         safe_release(&aw1);
+        safe_release(&an2);
         safe_release(&an);
 
         /* LockStore / UnlockStore / DeleteItem / DeleteAllItems */
