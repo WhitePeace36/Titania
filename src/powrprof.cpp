@@ -600,7 +600,6 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         return 0;
     }
     case 4: { /* SystemPowerCapabilities */
-        if (!out) return (LONG)0xC000000Du;   /* STATUS_INVALID_PARAMETER before the size */
         if (outl < sizeof(SYSTEM_POWER_CAPABILITIES_)) return (LONG)0xC0000023u;
         SYSTEM_POWER_CAPABILITIES_ cap;
         fill_capabilities(&cap);
@@ -608,7 +607,6 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         return 0;
     }
     case 5: { /* SystemBatteryState */
-        if (!out) return (LONG)0xC000000Du;
         if (outl < 32) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
         memset(out, 0, 32);
         BYTE hdr[2] = { 1, (BYTE)on_battery_machine() };

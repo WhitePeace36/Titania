@@ -177,8 +177,9 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
     std::string list;
     extern bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out);
     if (name) {
-        if (!tt_mem_readable(name, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
-        if (!*name) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+        size_t nlen = 0;
+        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+        if (!nlen) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
         tt::U8 u(name);
         std::vector<std::string> custom;
         if (tt_query_custom_dos_devices(u.c_str(), custom)) {
@@ -198,14 +199,22 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
     }
     list.push_back(0);
     if (!out || n < list.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    if (!tt_mem_writable(out, list.size() * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     for (size_t i = 0; i < list.size(); i++) out[i] = (WCHAR)(unsigned char)list[i];
     return (DWORD)list.size();
 }
 static WINAPI DWORD tt_QueryDosDeviceA(const char *name, char *out, DWORD n)
 {
+    if (name) {
+        size_t nlen = 0;
+        if (!tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+    }
     tt::A16 w(name ? name : "");
-    std::vector<WCHAR> buf(n ? n : 1);
-    DWORD r = tt_QueryDosDeviceW(name ? w.c_str() : nullptr, buf.data(), n);
+    DWORD cap = (!out || !n) ? 0 : (n > (1u << 20) ? (1u << 20) : n);
+    std::vector<WCHAR> buf(cap);
+    DWORD r = tt_QueryDosDeviceW(name ? w.c_str() : nullptr, cap ? buf.data() : nullptr, cap);
+    if (!r) return 0;
+    if (!tt_mem_writable(out, r)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     for (DWORD i = 0; i < r; i++) out[i] = (char)buf[i];
     return r;
 }

@@ -326,8 +326,28 @@ static void test_sspi_svc_wts_pwr_vol(void)
 
     /* Volume */
     WCHAR buf[MAX_PATH];
+    char abuf[MAX_PATH];
     SetLastError(GLE_SENTINEL);
     CHECK(QueryDosDeviceW(L"", buf, MAX_PATH) == 0 && GetLastError() == ERROR_INVALID_HANDLE, "QueryDosDeviceW(empty) -> 6");
+    SetLastError(GLE_SENTINEL);
+    CHECK(QueryDosDeviceA("", abuf, MAX_PATH) == 0 && GetLastError() == ERROR_INVALID_HANDLE, "QueryDosDeviceA(empty) -> 6");
+    SetLastError(GLE_SENTINEL);
+    CHECK(QueryDosDeviceA("C:", NULL, 64) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "QueryDosDeviceA(NULL out, 64) safe");
+    SetLastError(GLE_SENTINEL);
+    CHECK(QueryDosDeviceW((LPCWSTR)(uintptr_t)0x1000u, buf, MAX_PATH) == 0 && GetLastError() == ERROR_NOACCESS, "QueryDosDeviceW(bad name) -> 998");
+    SetLastError(GLE_SENTINEL);
+    CHECK(QueryDosDeviceA((LPCSTR)(uintptr_t)0x1000u, abuf, MAX_PATH) == 0 && GetLastError() == ERROR_NOACCESS, "QueryDosDeviceA(bad name) -> 998");
+    {
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        CHECK(ro != NULL, "VirtualAlloc PAGE_READONLY");
+        if (ro) {
+            SetLastError(GLE_SENTINEL);
+            CHECK(QueryDosDeviceW(L"C:", (LPWSTR)ro, 256) == 0 && GetLastError() == ERROR_NOACCESS, "QueryDosDeviceW(RO out) -> 998");
+            SetLastError(GLE_SENTINEL);
+            CHECK(QueryDosDeviceA("C:", (LPSTR)ro, 256) == 0 && GetLastError() == ERROR_NOACCESS, "QueryDosDeviceA(RO out) -> 998");
+            VirtualFree(ro, 0, MEM_RELEASE);
+        }
+    }
     SetLastError(GLE_SENTINEL);
     CHECK(!GetVolumePathNameW(L"", buf, MAX_PATH) && GetLastError() == ERROR_INVALID_NAME, "GetVolumePathNameW(empty) -> 123");
     SetLastError(GLE_SENTINEL);

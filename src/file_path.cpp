@@ -1144,7 +1144,7 @@ static __attribute__((noinline)) bool volume_root(LPCWSTR r, int *drive)
             size_t sl = parent.rfind('/');
             if (sl != std::string::npos) {
                 parent.resize(sl ? sl : 1);
-                if (!stat(parent.c_str(), &st)) err = ERROR_FILE_NOT_FOUND;
+                if (!stat(parent.c_str(), &st) && S_ISDIR(st.st_mode)) err = ERROR_FILE_NOT_FOUND;
             }
         }
         free(ux);
