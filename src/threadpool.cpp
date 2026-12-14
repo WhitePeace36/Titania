@@ -1034,7 +1034,10 @@ static WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
 {
     if (!in || in->disassociated || !in->owner) return;
     in->disassociated = true;
-    owner_done(in->owner, DONE_RUNNING);
+    item_owner *o = in->owner;
+    in->owner = nullptr;
+    if (tp_current == o) tp_current = nullptr;
+    owner_done(o, DONE_RUNNING);
 }
 
 /* ------------------------------------------------------------------ timers */

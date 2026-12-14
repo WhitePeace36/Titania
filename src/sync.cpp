@@ -4219,6 +4219,16 @@ static TT_AI bool addr_differs(const volatile void *addr, const void *cmp, SIZE_
     default: return *(const volatile uint64_t *)addr != *(const uint64_t *)cmp;
     }
 }
+static TT_AI bool addr_peek(const volatile void *addr, SIZE_T size, uint64_t *val)
+{
+    const void *p = (const void *)addr;
+    switch (size) {
+    case 1: { uint8_t v; if (!tt_peek_u8(p, &v)) return false; *val = v; return true; }
+    case 2: { uint16_t v; if (!tt_peek_u16(p, &v)) return false; *val = v; return true; }
+    case 4: { uint32_t v; if (!tt_peek_u32(p, &v)) return false; *val = v; return true; }
+    default: { int64_t v; if (!tt_peek_i64(p, &v)) return false; *val = (uint64_t)v; return true; }
+    }
+}
 /* Zero-XMM inline refcount helpers for ms_abi wake paths (tt_thread_ref/unref are SysV). */
 static WINAPI __attribute__((noinline, cold)) void ms_thread_free(tt_thread *t)
 {
@@ -4523,17 +4533,20 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
     /* Snapshot *cmp before taking b->lock (tt_nosuspend) so we never dereference cmp under the lock */
     uint64_t cmp_val = 0;
     switch (size) {
-    case 1: *(uint8_t *)&cmp_val = *(const uint8_t *)cmp; break;
-    case 2: *(uint16_t *)&cmp_val = *(const uint16_t *)cmp; break;
-    case 4: *(uint32_t *)&cmp_val = *(const uint32_t *)cmp; break;
+    case 1: cmp_val = *(const uint8_t *)cmp; break;
+    case 2: cmp_val = *(const uint16_t *)cmp; break;
+    case 4: cmp_val = *(const uint32_t *)cmp; break;
     default: cmp_val = *(const uint64_t *)cmp; break;
     }
 
     ablock(b);
     __atomic_add_fetch(&b->count, 1, __ATOMIC_SEQ_CST);
-    if (addr_differs(addr, &cmp_val, size)) {
+    uint64_t cur_val = 0;
+    bool ok = addr_peek(addr, size, &cur_val);
+    if (!ok || cur_val != cmp_val) {
         __atomic_store_n(&b->count, b->count - 1, __ATOMIC_RELAXED);
         abunlock(b);
+        if (!ok) (void)addr_differs(addr, &cmp_val, size);   /* re-read outside lock/nosuspend so real AV unwinds cleanly */
         return true;
     }
     addr_link(b, &w);

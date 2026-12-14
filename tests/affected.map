@@ -2184,3 +2184,10 @@ src/spawn.cpp             ^(process|wave_991)\b
 src/kernel32_vm.cpp       ^(vm|addrspace|wave_949|wave_966|wave_971|wave_991)\b
 src/ntdll_vm.cpp          ^(vm|ntdll|wave_991)\b
 src/seh.cpp               ^(seh|seh_parity_577|wave_991)\b
+# Wave 993 (Deep Audit #14 Part 1: CpuSets/Threadpool/WaitOnAddress/Services/Registry P0/P1 Hardening)
+tests/wave_993.c          ^wave_993\b
+src/ntdll_sysinfo.cpp     ^(ntdll|kernelext|wave_993)\b
+src/threadpool.cpp        ^(sync|kernelext|wave_968|wave_993)\b
+src/sync.cpp              ^(sync|wave_968|wave_993)\b
+src/services.cpp          ^(services|wave_993)\b
+src/registry.cpp          ^(registry|wave_993)\b

@@ -859,11 +859,29 @@ tt_thread *thread_of_handle(HANDLE h, tt::Ref &ref)
     ref = tt::handle(h, TT_OBJ_THREAD);
     return ref ? ref->u.thread.t : NULL;
 }
+bool copy_ids(const ULONG *ids, ULONG count, std::vector<ULONG> &local, uint64_t *mask)
+{
+    if ((count && !ids) || count > 65536u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (count) {
+        if (!tt_mem_readable(ids, (size_t)count * sizeof(ULONG))) { tt_set_last_error(ERROR_NOACCESS); return false; }
+        local.resize(count);
+        memcpy(local.data(), ids, (size_t)count * sizeof(ULONG));
+    }
+    if (!sets_mask(local.data(), count, mask)) { tt_set_last_error(813 /* ERROR_CPU_SET_INVALID */); return false; }
+    return true;
+}
 BOOL give_ids(const std::vector<ULONG> &v, ULONG *out, ULONG count, ULONG *required)
 {
+    if (!tt_mem_writable(required, sizeof(ULONG))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *required = (ULONG)v.size();
     if (count < v.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!v.empty()) memcpy(out, v.data(), v.size() * sizeof(ULONG));
+    if (!v.empty()) {
+        if (!tt_mem_writable(out, v.size() * sizeof(ULONG))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        memcpy(out, v.data(), v.size() * sizeof(ULONG));
+    } else if (count && !tt_mem_writable(out, sizeof(ULONG))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 } // namespace
@@ -886,11 +904,11 @@ static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids,
         tt_set_last_error(ERROR_ACCESS_DENIED);   /* other processes keep their own scheduling */
         return FALSE;
     }
-    if (count && !ids) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<ULONG> local;
     uint64_t mask;
-    if (!sets_mask(ids, count, &mask)) { tt_set_last_error(813 /* ERROR_CPU_SET_INVALID */); return FALSE; }
+    if (!copy_ids(ids, count, local, &mask)) return FALSE;
     tt::ScopedLock l(cpuset_lock);
-    process_sets.assign(ids, ids + count);
+    process_sets = std::move(local);
     __atomic_store_n(&tt_proc_cpu_sets, mask, __ATOMIC_RELAXED);
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
@@ -900,23 +918,26 @@ static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids,
 }
 static WINAPI BOOL tt_GetProcessDefaultCpuSets(HANDLE process, ULONG *ids, ULONG count, ULONG *required)
 {
-    if (!required) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!required || (count && !ids) || count > 0x3FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!process_handle_ok(process)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(cpuset_lock);
-    static const std::vector<ULONG> none;
-    return give_ids(process == (HANDLE)(LONG_PTR)-1 ? process_sets : none, ids, count, required);
+    std::vector<ULONG> snap;
+    if (process == (HANDLE)(LONG_PTR)-1) {
+        tt::ScopedLock l(cpuset_lock);
+        snap = process_sets;
+    }
+    return give_ids(snap, ids, count, required);
 }
 static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, ULONG count)
 {
     tt::Ref ref;
     tt_thread *t = thread_of_handle(thread, ref);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (count && !ids) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<ULONG> local;
     uint64_t mask;
-    if (!sets_mask(ids, count, &mask)) { tt_set_last_error(813 /* ERROR_CPU_SET_INVALID */); return FALSE; }
+    if (!copy_ids(ids, count, local, &mask)) return FALSE;
     tt::ScopedLock l(cpuset_lock);
     if (t->finished) return TRUE;
-    if (count) thread_sets[t->tid].assign(ids, ids + count);
+    if (count) thread_sets[t->tid] = std::move(local);
     else thread_sets.erase(t->tid);   /* back to the process default */
     __atomic_store_n(&t->cpu_sets, mask, __ATOMIC_RELAXED);
     tt_thread_apply_affinity(t);
@@ -924,14 +945,17 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
 }
 static WINAPI BOOL tt_GetThreadSelectedCpuSets(HANDLE thread, ULONG *ids, ULONG count, ULONG *required)
 {
-    if (!required) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!required || (count && !ids) || count > 0x3FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref ref;
     tt_thread *t = thread_of_handle(thread, ref);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(cpuset_lock);
-    auto it = thread_sets.find(t->tid);
-    static const std::vector<ULONG> none;
-    return give_ids(it != thread_sets.end() ? it->second : none, ids, count, required);
+    std::vector<ULONG> snap;
+    {
+        tt::ScopedLock l(cpuset_lock);
+        auto it = thread_sets.find(t->tid);
+        if (it != thread_sets.end()) snap = it->second;
+    }
+    return give_ids(snap, ids, count, required);
 }
 
 /* ================================================================== firmware */

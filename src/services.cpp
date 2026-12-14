@@ -1097,13 +1097,30 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     const size_t P = sizeof(void *);
     size_t total;
     switch (level) {
-    case 1: total = P + (v.description.empty() ? 0 : utf16_len(v.description) * 2); break;    /* SERVICE_DESCRIPTION */
+    case 1: {                                                                                  /* SERVICE_DESCRIPTION */
+        size_t text_bytes = 0;
+        if (!v.description.empty()) {
+            size_t utf16_bytes = utf16_len(v.description) * 2;
+            text_bytes = sizeof(C) == 1 ? std::max(utf16_bytes, ua(v.description).size() + 1) : utf16_bytes;
+        }
+        total = P + text_bytes;
+        break;
+    }
     case 2: total = sizeof(failure_actions_); break;                                           /* SERVICE_FAILURE_ACTIONS: no actions */
     case 3: case 4: case 5: case 7: case 11: case 12: total = 4; break;                        /* delayed auto-start, failure flag, SID type, preshutdown, runlevel, launch protected */
     case 6: {                                                                                  /* SERVICE_REQUIRED_PRIVILEGES_INFO: a double-NUL list */
-        size_t n = 1; std::string p = v.privileges; size_t a = 0;
-        while (a < p.size()) { size_t e = p.find(';', a); if (e == std::string::npos) e = p.size(); if (e > a) n += utf16_len(p.substr(a, e - a)); a = e + 1; }
-        total = P + n * 2; break;
+        size_t wn = 1, an = 1; std::string p = v.privileges; size_t a = 0;
+        while (a < p.size()) {
+            size_t e = p.find(';', a); if (e == std::string::npos) e = p.size();
+            if (e > a) {
+                std::string seg = p.substr(a, e - a);
+                wn += utf16_len(seg);
+                if (sizeof(C) == 1) an += ua(seg).size() + 1;
+            }
+            a = e + 1;
+        }
+        total = P + (sizeof(C) == 1 ? std::max(wn * 2, an) : wn * 2);
+        break;
     }
     case 8: total = sizeof(trigger_info_); break;                                              /* SERVICE_TRIGGER_INFO: none */
     default: tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE;
@@ -1493,33 +1510,37 @@ DWORD control_right(DWORD code)
     if (code >= 128 && code <= 255) return 0x100;
     return 0;
 }
-static BOOL control(HANDLE h, DWORD code, DWORD *out)
+static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr)
 {
+    auto emit = [&](const status &st) {
+        if (out) fill_status(st, out);
+        if (filled) *filled = true;
+    };
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     DWORD need = control_right(code);
     if (!need) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!service_has(s, need)) return FALSE;
     if (s.builtin >= 0) {
-        if (out) fill_status(v.st, out);
+        emit(v.st);
         if (code == 4 /* INTERROGATE */) return TRUE;
         tt_set_last_error(ERROR_ACCESS_DENIED);   /* system services: not ours to stop */
         return FALSE;
     }
-    if (v.st.state == SVC_STOPPED) { if (out) fill_status(v.st, out); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE; }
+    if (v.st.state == SVC_STOPPED) { emit(v.st); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE; }
     bool ok_code = code == 4 || (code == 1 && (v.st.controls & 1 /* ACCEPT_STOP */)) || ((code == 2 || code == 3) && (v.st.controls & 2 /* ACCEPT_PAUSE_CONTINUE */)) ||
                    (code == 6 && (v.st.controls & 8 /* ACCEPT_PARAMCHANGE */)) || (code >= 7 && code <= 10 && (v.st.controls & 0x10 /* ACCEPT_NETBINDCHANGE */)) ||
                    (code >= 128 && code <= 255);
-    if (!ok_code) { if (out) fill_status(v.st, out); tt_set_last_error(ERROR_INVALID_SERVICE_CONTROL); return FALSE; }
+    if (!ok_code) { emit(v.st); tt_set_last_error(ERROR_INVALID_SERVICE_CONTROL); return FALSE; }
     if (v.st.state == SVC_START_PENDING || v.st.state == SVC_STOP_PENDING) {
-        if (out) fill_status(v.st, out);
+        emit(v.st);
         if (code != 4) { tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL); return FALSE; }
     }
     socklen_t al; sockaddr_un a;
     int fd = control_addr(v.name, &a, &al) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
     if (fd < 0 || connect(fd, (sockaddr *)&a, al) || !tt_hb_peer_ok(fd)) {   /* the dispatcher: a Titania process of ours */
         if (fd >= 0) close(fd);
-        if (out) fill_status(v.st, out);
+        emit(v.st);
         tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
         return FALSE;
     }
@@ -1535,16 +1556,26 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out)
     close(fd);
     status now = read_status(v.name);
     now.type = v.type;
-    if (out) fill_status(now, out);
+    emit(now);
     if (reply) { tt_set_last_error(reply); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_ControlService(HANDLE h, DWORD code, DWORD *st) { return control(h, code, st); }
+static WINAPI BOOL tt_ControlService(HANDLE h, DWORD code, DWORD *st)
+{
+    if (!st || !tt_mem_writable(st, 7 * sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    return control(h, code, st);
+}
 static WINAPI BOOL tt_ControlServiceExW(HANDLE h, DWORD code, DWORD level, void *params)
 {
-    DWORD st[7];
-    BOOL r = control(h, code, st);
-    if (level == 1 && params) memcpy((BYTE *)params + 2 * sizeof(void *), st, sizeof st);   /* SERVICE_CONTROL_STATUS_REASON_PARAMS: ..., ServiceStatus (process form) */
+    if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    if (!params || !tt_mem_writable(params, 2 * sizeof(void *) + 7 * sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return FALSE;
+    }
+    DWORD st[7] = {};
+    bool filled = false;
+    BOOL r = control(h, code, st, &filled);
+    if (filled) memcpy((BYTE *)params + 2 * sizeof(void *), st, sizeof st);   /* SERVICE_CONTROL_STATUS_REASON_PARAMS: ..., ServiceStatus (process form) */
     return r;
 }
 static WINAPI BOOL tt_ControlServiceExA(HANDLE h, DWORD code, DWORD level, void *params) { return tt_ControlServiceExW(h, code, level, params); }
@@ -1685,7 +1716,11 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
     *count = (DWORD)n;
     if (start + n < pick.size()) {
         size_t rest = 0;
-        for (size_t i = start + n; i < pick.size(); i++) rest += entry + (wlen(pick[i].name) + wlen(pick[i].display)) * 2;
+        for (size_t i = start + n; i < pick.size(); i++) {
+            size_t utf16_b = (wlen(pick[i].name) + wlen(pick[i].display)) * 2;
+            size_t text_b = sizeof(C) == 1 ? std::max(utf16_b, clen(pick[i].name) + clen(pick[i].display)) : utf16_b;
+            rest += entry + text_b;
+        }
         *need = (DWORD)rest;
         if (resume) *resume = (DWORD)(start + n);
         tt_set_last_error(ERROR_MORE_DATA_);
@@ -1894,17 +1929,20 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
 {
     running *cur = __atomic_load_n(&current, __ATOMIC_ACQUIRE);
     running *r = (running *)h;
-    if (!r || r != cur || !st) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!r || r != cur) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!st || !tt_mem_readable(st, 7 * sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    DWORD local[7];
+    memcpy(local, st, sizeof local);
     status snap;
     {
         tt::ScopedLock l(r->lock);
-        r->st.type = st[0]; r->st.state = st[1]; r->st.controls = st[2]; r->st.exit = st[3]; r->st.specific = st[4]; r->st.checkpoint = st[5]; r->st.wait = st[6];
-        r->st.pid = (DWORD)getpid(); r->st.connected = st[1] != SVC_STOPPED;
+        r->st.type = local[0]; r->st.state = local[1]; r->st.controls = local[2]; r->st.exit = local[3]; r->st.specific = local[4]; r->st.checkpoint = local[5]; r->st.wait = local[6];
+        r->st.pid = (DWORD)getpid(); r->st.connected = local[1] != SVC_STOPPED;
         snap = r->st;
     }
     write_status(r->name, snap);
-    if (tt_debug > 1) TT_TRACE("service %s: state %u controls %#x\n", r->name.c_str(), st[1], st[2]);
-    if (st[1] == SVC_STOPPED) __atomic_store_n(&r->stopped, true, __ATOMIC_RELEASE);
+    if (tt_debug > 1) TT_TRACE("service %s: state %u controls %#x\n", r->name.c_str(), local[1], local[2]);
+    if (local[1] == SVC_STOPPED) __atomic_store_n(&r->stopped, true, __ATOMIC_RELEASE);
     return TRUE;
 }
 /* service security (review 162): the service's descriptor (service_sd: stored or Windows' default), the SCM's default
@@ -2252,12 +2290,6 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
             if (w.sh == sh) return ERROR_ALREADY_REGISTERED_;
         if (sh->last_notify_state != v.st.state && (mask & state_bit)) {
             sh->last_notify_state = v.st.state;
-            notify->dwNotificationStatus = 0;
-            fill_status(v.st, notify->ServiceStatus);
-            notify->ServiceStatus[7] = status_pid(v);
-            notify->ServiceStatus[8] = 0;
-            notify->dwNotificationTriggered = state_bit;
-            notify->pszServiceNames = nullptr;
             fire_now = true;
         } else {
             if (!g_svc_watcher_running) {
@@ -2273,8 +2305,15 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
             g_svc_watches.push_back({ sh, sh->name, sh->builtin, mask, sh->last_notify_state, notify, th.release() });
         }
     }
-    if (fire_now)
+    if (fire_now) {
+        notify->dwNotificationStatus = 0;
+        fill_status(v.st, notify->ServiceStatus);
+        notify->ServiceStatus[7] = status_pid(v);
+        notify->ServiceStatus[8] = 0;
+        notify->dwNotificationTriggered = state_bit;
+        notify->pszServiceNames = nullptr;
         tt_queue_apc(th->u.thread.t, (void (WINAPI *)(ULONG_PTR))(void *)notify->pfnNotifyCallback, (ULONG_PTR)notify);
+    }
     return 0 /* ERROR_SUCCESS */;
 }
 

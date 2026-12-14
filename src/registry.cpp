@@ -3852,7 +3852,11 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     save_mounts();
     struct stat st;
     if (!stat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
-    if (rename(m->file.c_str(), op.c_str()) || rename(np.c_str(), m->file.c_str())) return ERROR_ACCESS_DENIED;
+    if (rename(m->file.c_str(), op.c_str())) return ERROR_ACCESS_DENIED;
+    if (rename(np.c_str(), m->file.c_str())) {
+        rename(op.c_str(), m->file.c_str());   /* restore original hive on rollback */
+        return ERROR_ACCESS_DENIED;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -3872,6 +3876,7 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
         if (!v || (v->type != REG_SZ && v->type != REG_EXPAND_SZ) || v->data.empty()) return ERROR_FILE_NOT_FOUND;
         raw = v->data;
     }
+    if (raw.size() & 1) raw.push_back(0);
     raw.push_back(0); raw.push_back(0);
     const WCHAR *s = (const WCHAR *)raw.data();
     if (*s != '@') return ERROR_INVALID_DATA;
