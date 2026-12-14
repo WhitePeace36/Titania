@@ -11,7 +11,7 @@ trap 'rm -rf "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST=0
-unset TITANIA_SHORTCUTS TITANIA_PREFIX TITANIA_LOG PROTON_LOG UMU_ID PROTON_DISABLE_LSTEAMCLIENT STEAM_RUNTIME SteamAppId SteamGameId
+unset TITANIA_SHORTCUTS TITANIA_PREFIX TITANIA_LOG PROTON_LOG UMU_ID PROTON_DISABLE_LSTEAMCLIENT STEAM_RUNTIME SteamAppId SteamGameId STEAM_COMPAT_SHADER_PATH DXVK_SHADER_CACHE_PATH DXVK_STATE_CACHE_PATH VKD3D_SHADER_CACHE_PATH MESA_SHADER_CACHE_MAX_SIZE __GL_SHADER_DISK_CACHE_SKIP_CLEANUP __GL_SHADER_DISK_CACHE_SIZE __GL_SHADER_DISK_CACHE_PATH
 mkdir -p "$HOME"
 B32=${B%/build}/build32
 # runtimes linked without make deps need the host's libxkbcommon/OpenSSL: build.sh packages them only with ALLOW_PARTIAL=1
@@ -116,7 +116,7 @@ cat >"$F/titania/x86_64/titania" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = --native-path ] && exit 2   # as an older runtime: the script's own case-insensitive walk
 out=${FAKE_OUT:?}
-{ for a in "$@"; do printf 'arg=%s\n' "$a"; done; env | grep -E '^(TITANIA_|TITANIA32=|PROTON_|LD_LIBRARY_PATH=|PATH=|SteamAppId=|STEAM_COMPAT_)' ; } >"$out"
+{ for a in "$@"; do printf 'arg=%s\n' "$a"; done; env | grep -E '^(TITANIA_|TITANIA32=|PROTON_|LD_LIBRARY_PATH=|PATH=|SteamAppId=|STEAM_COMPAT_|DXVK_|VKD3D_|MESA_|__GL_)' ; } >"$out"
 [ -n "${FAKE_SLEEP:-}" ] && sleep "$FAKE_SLEEP"
 exit 7
 EOF
@@ -132,6 +132,20 @@ ck "prefix is compatdata/pfx, created" 'grep -qx "TITANIA_PREFIX=$C/pfx" "$T/o" 
 ck "Steam variables passed through" 'grep -qx "SteamAppId=123" "$T/o" && grep -qx "STEAM_COMPAT_DATA_PATH=$C" "$T/o"'
 ck "32-bit runtime of the tool named" '[ ! -x "$P/titania/i386/titania" ] || grep -qx "TITANIA32=$F/titania/i386/titania" "$T/o"'
 ck "no menu entries for the prefix's shortcuts by default" 'grep -qx "TITANIA_SHORTCUTS=0" "$T/o"'
+sc_win="Z:$(printf %s "$C/shadercache" | tr / '\\')"
+ck "persistent per-game shader caches exported (DXVK Windows path, VKD3D/GL Linux path, 12G caps)" '[ -d "$C/shadercache" ] &&
+    grep -qxF "DXVK_SHADER_CACHE_PATH=$sc_win" "$T/o" &&
+    grep -qxF "DXVK_STATE_CACHE_PATH=$sc_win" "$T/o" &&
+    grep -qxF "VKD3D_SHADER_CACHE_PATH=$C/shadercache" "$T/o" &&
+    grep -qxF "__GL_SHADER_DISK_CACHE_PATH=$C/shadercache" "$T/o" &&
+    grep -qx "MESA_SHADER_CACHE_MAX_SIZE=12G" "$T/o" &&
+    grep -qx "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1" "$T/o" &&
+    grep -qx "__GL_SHADER_DISK_CACHE_SIZE=12884901888" "$T/o"'
+px env STEAM_COMPAT_SHADER_PATH="$T/custom_sc" DXVK_SHADER_CACHE_PATH="" MESA_SHADER_CACHE_MAX_SIZE=4G sh "$F/proton" run /x.exe
+ck "STEAM_COMPAT_SHADER_PATH and explicit shader cache overrides (incl. empty) respected" '[ -d "$T/custom_sc" ] &&
+    grep -qx "DXVK_SHADER_CACHE_PATH=" "$T/o" &&
+    grep -qxF "VKD3D_SHADER_CACHE_PATH=$T/custom_sc" "$T/o" &&
+    grep -qx "MESA_SHADER_CACHE_MAX_SIZE=4G" "$T/o"'
 # bug (review F1): the Windows user was $USER, so Steam Cloud (pfx/drive_c/users/steamuser/...) missed the saves
 ck "Windows user is steamuser, as in Proton" 'grep -qx "TITANIA_USERNAME=steamuser" "$T/o"'
 ck "a pfx Titania made carries the marker" '[ -f "$C/pfx/.titania-prefix" ]'
@@ -167,7 +181,7 @@ ck "destroyprefix keeps the prefix" 'px sh "$F/proton" destroyprefix && [ -d "$C
 # bug (review F10): the path verbs and destroyprefix created pfx/drive_c
 N=$T/compatdata/fresh
 for v in "getcompatpath /usr" "getnativepath C:\\x" destroyprefix; do
-    env STEAM_COMPAT_DATA_PATH="$N" FAKE_OUT=$T/o sh "$F/proton" $v >/dev/null 2>&1
+    env STEAM_COMPAT_DATA_PATH="$N" STEAM_COMPAT_SHADER_PATH="$N/sc" FAKE_OUT=$T/o sh "$F/proton" $v >/dev/null 2>&1
 done
 ck "path verbs and destroyprefix create nothing" '[ ! -e "$N" ]'
 # bug (review F4): C:\Windows\... was not case-resolved (the prefix has windows/system32)

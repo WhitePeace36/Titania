@@ -202,6 +202,21 @@ to_windows() {   # Linux path -> C:\... inside the prefix's drive_c, else Z:\...
         *) printf 'Z:%s\n' "$p" | tr / '\\' ;;
     esac
 }
+# persistent per-game shader caches and generous driver cache caps (matches Proton; prevents
+# Mesa/NVIDIA default 1 GiB eviction from triggering mid-gameplay shader-compile freezes)
+if [ "$launch" = 1 ]; then
+    sc=${STEAM_COMPAT_SHADER_PATH:-$STEAM_COMPAT_DATA_PATH/shadercache}
+    if mkdir -p "$sc" 2>/dev/null; then
+        sc_win=$(to_windows "$sc")
+        [ -z "${DXVK_SHADER_CACHE_PATH+x}" ] && export DXVK_SHADER_CACHE_PATH="$sc_win"
+        [ -z "${DXVK_STATE_CACHE_PATH+x}" ] && export DXVK_STATE_CACHE_PATH="$sc_win"
+        [ -z "${VKD3D_SHADER_CACHE_PATH+x}" ] && export VKD3D_SHADER_CACHE_PATH="$sc"
+        [ -z "${__GL_SHADER_DISK_CACHE_PATH+x}" ] && export __GL_SHADER_DISK_CACHE_PATH="$sc"
+    fi
+    [ -z "${MESA_SHADER_CACHE_MAX_SIZE+x}" ] && export MESA_SHADER_CACHE_MAX_SIZE=12G
+    [ -z "${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP+x}" ] && export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+    [ -z "${__GL_SHADER_DISK_CACHE_SIZE+x}" ] && export __GL_SHADER_DISK_CACHE_SIZE=12884901888
+fi
 ci_path() {   # absolute Linux path: components that do not exist are matched case-insensitively
     [ -e "$1" ] && { printf '%s\n' "$1"; return 0; }
     out=; rest=${1#/}
