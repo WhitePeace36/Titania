@@ -347,6 +347,7 @@ void handle_internal(MSG *m);
 bool hit_test_input(MSG *m, bool remove, uint16_t input_src = 0, LPARAM extra = 0);
 void hotkeys_window_destroyed(HWND h);
 void pointer_window_destroyed(HWND h);
+void rawinput_window_destroyed(HWND h);
 void pointer_defwndproc_touch(LPARAM lp);
 void pointer_note_retrieved(uint32_t frame_id, uint16_t pointer_id);
 bool hwnd_matches(HWND filter, HWND h);

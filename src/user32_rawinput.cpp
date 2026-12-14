@@ -162,6 +162,22 @@ extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target)
     __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&raw_lock);
 }
+void tt_user32::rawinput_window_destroyed(HWND h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&raw_lock);
+    bool erased = false;
+    for (size_t i = 0; i < app_raw_regs.size(); ) {
+        if (app_raw_regs[i].hwndTarget == h) { app_raw_regs.erase(app_raw_regs.begin() + (ptrdiff_t)i); erased = true; }
+        else i++;
+    }
+    if (erased) {
+        raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
+        __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
+        __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&raw_lock);
+}
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
 {
     if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }

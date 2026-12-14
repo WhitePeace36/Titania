@@ -2645,10 +2645,14 @@ static WINAPI HRESULT tt_MFGetService(tt::IUnknown *obj, const GUID *service, co
     typedef HRESULT (WINAPI *get_svc_fn)(IMFGetService_ *, const GUID *, const GUID *, void **);
     void **vtbl = nullptr;
     if (!tt_mem_readable(gs, sizeof(void *)) || !(vtbl = *(void ***)gs) ||
-        !tt_mem_readable(vtbl, 4 * sizeof(void *)) || !vtbl[3])
+        !tt_mem_readable(vtbl, 4 * sizeof(void *)))
         return E_UNEXPECTED_;
+    if (!vtbl[3]) {
+        if (vtbl[2]) gs->Release();
+        return E_UNEXPECTED_;
+    }
     hr = ((get_svc_fn)vtbl[3])(gs, service, iid, out);
-    gs->Release();
+    if (vtbl[2]) gs->Release();
     return hr;
 }
 static WINAPI HRESULT tt_MFShutdownObject(tt::IUnknown *obj)

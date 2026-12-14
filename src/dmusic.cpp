@@ -4174,8 +4174,9 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
                     return (uint8_t)a.kind < (uint8_t)b.kind;
                 });
             for (const auto &ev : parsed_events) {
-                MUSIC_TIME_ end_mt = ev.mt + (ev.kind == MidiSegEvent::Note ? ev.dur : 0);
-                if (end_mt < INT32_MAX && end_mt + 1 > smf_length) smf_length = end_mt + 1;
+                int64_t end_mt = (int64_t)ev.mt + (ev.kind == MidiSegEvent::Note ? (int64_t)ev.dur : 0);
+                MUSIC_TIME_ len = end_mt >= INT32_MAX ? INT32_MAX : (MUSIC_TIME_)(end_mt + 1);
+                if (len > smf_length) smf_length = len;
             }
 
             if (auto *bt = new (std::nothrow) DirectMusicTrackObj(DmTrackKind::Band))
