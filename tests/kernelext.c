@@ -5660,8 +5660,8 @@ static void test_geo(void)
     CHECK(GetGeoInfoA(203, GEO_ISO2, a, 0, 0) == 3 && a[0] == 'a');
     a[1] = a[2] = 0; SetLastError(0xdead);
     CHECK(GetGeoInfoA(203, GEO_ISO2, a, 2, 0) == 0 && !strcmp(a, "RU") && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    w[2] = 0; SetLastError(0xdead);
-    CHECK(GetGeoInfoW(203, GEO_ISO3, w, 3, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !wcsncmp(w, L"RUS", 3));
+    w[0] = 0x5A5A; w[2] = 0; SetLastError(0xdead);
+    CHECK(GetGeoInfoW(203, GEO_ISO3, w, 3, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && w[0] == 0x5A5A && w[2] == 0);
     CHECK(GetGeoInfoW(203, GEO_ISO3, w, 4, 0) == 4 && !wcscmp(w, L"RUS"));
     CHECK(GetGeoInfoA(203, GEO_NATION, a, 64, 0) == 4 && !strcmp(a, "203"));
     a[0] = 0; SetLastError(0xdead);

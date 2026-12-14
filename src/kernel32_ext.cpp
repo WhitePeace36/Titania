@@ -411,8 +411,10 @@ static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const cha
     DWORD n = tt_SearchPathW(p, f, e, 2048, w, &wp);
     free(p); free(f); free(e);
     if (!n || n >= 2048) return n;
-    int r = wide_to_ansi(w, (int)n, buf, (int)len);
-    if (!r) return (DWORD)wide_to_ansi(w, (int)n, NULL, 0);
+    if (!len || !buf) return (DWORD)wide_to_ansi(w, (int)n, NULL, 0);
+    DWORD saved = tt_get_last_error();
+    int r = wide_to_ansi(w, (int)n, buf, (int)(len > 0x7FFFFFFFu ? 0x7FFFFFFFu : len));
+    if (!r) { tt_set_last_error(saved); return (DWORD)wide_to_ansi(w, (int)n, NULL, 0); }
     if (part) { char *s = strrchr(buf, '\\'); *part = s ? s + 1 : buf; }
     return (DWORD)r - 1;
 }
@@ -1637,37 +1639,52 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
 {
     if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
     if (!psapi_check_proc(p)) return 0;
-    return psapi_module_filename_w(p, h, buf, len);
+    DWORD saved = tt_get_last_error();
+    WCHAR w[2048];
+    DWORD n = psapi_module_filename_w(p, h, w, 2048);
+    if (!n) return 0;
+    if (!buf || !tt_mem_writable(buf, (size_t)std::min<DWORD>(n + 1, len) * sizeof(WCHAR)))
+        return set_error_ret(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER, 0);
+    DWORD cp = n < len ? n : len - 1;
+    if (cp) memcpy(buf, w, (size_t)cp * sizeof(WCHAR));
+    buf[cp] = 0;
+    tt_set_last_error(saved);
+    return cp;
 }
 static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
     if (!len) { tt_set_last_nt_error((NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */); return 0; }
     if (!psapi_check_proc(p)) return 0;
-    extern DWORD tt_spawn_pid(HANDLE h);
-    DWORD pid = p && p != (HANDLE)(LONG_PTR)-1 ? tt_spawn_pid(p) : 0;
-    if (pid && pid != (DWORD)getpid() && !h) {
-        WCHAR w[1024]; DWORD n = psapi_module_filename_w(p, NULL, w, 1024);
-        if (!n || !len) return 0;
-        if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-        char *u = tt_w2acp(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
-        memcpy(buf, u, l); buf[l] = 0; free(u);
-        return (DWORD)l;
-    }
-    typedef DWORD (WINAPI *gmfn_fn)(HMODULE, char *, DWORD);
-    K32(gmfn, gmfn_fn, "GetModuleFileNameA");
-    return gmfn ? gmfn(h, buf, len) : 0;
+    DWORD saved = tt_get_last_error();
+    WCHAR w[2048];
+    DWORD n = psapi_module_filename_w(p, h, w, 2048);
+    if (!n) return 0;
+    if (len == 1) { tt_set_last_error(saved); return 0; }
+    if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    char *u = tt_w2acp(w, -1);
+    if (!u) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    size_t l = strlen(u);
+    size_t cp = l < (size_t)len ? l : (size_t)(len - 1);
+    if (!tt_mem_writable(buf, cp + 1)) { free(u); return set_error_ret(ERROR_NOACCESS, 0); }
+    if (cp) memcpy(buf, u, cp);
+    buf[cp] = 0;
+    free(u);
+    tt_set_last_error(saved);
+    return (DWORD)cp;
 }
 /* GetProcessImageFileName: the NT name ("\Device\HarddiskVolumeN\..."), as NtQueryInformationProcess(ProcessImageFileName)
  * and QueryDosDevice name the drive (bug, review 136 F1: the DOS name); too small a buffer: 0, ERROR_INSUFFICIENT_BUFFER */
 static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD len)
 {
     if (!psapi_check_proc(p, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, true)) return 0;
+    DWORD saved = tt_get_last_error();
     WCHAR w[1024];
     DWORD n = psapi_module_filename_w(p, NULL, w, 1024);
     if (!n) return 0;
     std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)w, n));
     if (!buf || nt.size() >= len) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
     memcpy(buf, nt.c_str(), (nt.size() + 1) * 2);
+    tt_set_last_error(saved);
     return (DWORD)nt.size();
 }
 static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD len)

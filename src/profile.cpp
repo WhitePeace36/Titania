@@ -548,8 +548,11 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
             if (resolve_map(mk.h, *sec, key, t)) {
                 RegKey tk;
                 ws val;
-                if (reg_open(t.root, t.subkey, K_READ, tk) == 0 && reg_get_sz(tk.h, key, val))
-                    return copy_value(unquote(trim(val)), out, size);
+                if (reg_open(t.root, t.subkey, K_READ, tk) == 0 && reg_get_sz(tk.h, key, val)) {
+                    ws v = unquote(trim(val));
+                    tt_set_last_error(size <= v.size() + 1 ? 234 /* ERROR_MORE_DATA */ : 0);
+                    return copy_value(v, out, size);
+                }
                 ws d = def ? *def : ws();
                 while (!d.empty() && (d.back() == u' ' || d.back() == u'\t')) d.pop_back();
                 tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -592,7 +595,11 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
         return copy_keys(keys, out, size);
     }
     if (b >= 0) for (int i = b; i < e; i++)
-        if (f.lines[i].kind == 2 && f.lines[i].has_eq && ieq(f.lines[i].name, *key)) return copy_value(unquote(f.lines[i].value), out, size);   /* a line without '=' is no key: the default (review F10) */
+        if (f.lines[i].kind == 2 && f.lines[i].has_eq && ieq(f.lines[i].name, *key)) {
+            ws v = unquote(f.lines[i].value);
+            tt_set_last_error(size <= v.size() + 1 ? 234 /* ERROR_MORE_DATA */ : 0);
+            return copy_value(v, out, size);   /* a line without '=' is no key: the default (review F10) */
+        }
     ws d = def ? *def : ws();
     while (!d.empty() && (d.back() == u' ' || d.back() == u'\t')) d.pop_back();
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -869,9 +876,9 @@ static WINAPI BOOL tt_WriteProfileSectionW(LPCWSTR sec, LPCWSTR list) { return t
 /* convert a UTF-16 result (possibly a double-NUL list) into the caller's char buffer; same return rules */
 /* the UTF-16 buffer an A call works in: up to 4 UTF-8 bytes per character, without wrapping (review F10) */
 static DWORD a_size(DWORD size) { return size >= 0x3FFFFFFF ? 0xFFFFFFFF : size * 4 + 2; }
-static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list)
+static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list, bool update_err = false)
 {
-    if (!buf || !size) return 0;
+    if (!buf || !size) { if (update_err && !list) tt_set_last_error(234 /* ERROR_MORE_DATA */); return 0; }
     std::string s;
     for (size_t i = 0; i < out.size();) {   /* segment by NULs */
         size_t e = out.find(u'\0', i); if (e == ws::npos) e = out.size();
@@ -881,6 +888,7 @@ static DWORD put_a(const ws &out, DWORD wret, char *buf, DWORD size, bool list)
         i = e + 1;
     }
     (void)wret;
+    if (update_err && !list) tt_set_last_error(size <= s.size() ? 234 /* ERROR_MORE_DATA */ : 0);
     if (s.size() <= size) { memcpy(buf, s.data(), s.size()); }
     else { memcpy(buf, s.data(), size); buf[size - 1] = 0; if (list && size >= 2) buf[size - 2] = 0; return list ? (size >= 2 ? size - 2 : 0) : size - 1; }
     size_t n = s.size();
@@ -893,7 +901,7 @@ static WINAPI DWORD tt_GetPrivateProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR d
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     ws s = from_a(sec), k = from_a(key), d = from_a(def), out;
     DWORD r = get_string(sec ? &s : nullptr, key ? &k : nullptr, def ? &d : nullptr, &out, a_size(size), file ? from_a(file) : u"win.ini");
-    return put_a(out, r, buf, size, !sec || !key);
+    return put_a(out, r, buf, size, !sec || !key, sec && key && tt_get_last_error() != ERROR_FILE_NOT_FOUND);
 }
 static WINAPI UINT tt_GetPrivateProfileIntA(LPCSTR sec, LPCSTR key, INT def, LPCSTR file)
 {

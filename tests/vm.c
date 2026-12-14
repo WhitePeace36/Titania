@@ -345,7 +345,7 @@ static void test_ranges(void)
     CHECK(VirtualAlloc(a + 0x1E000, 0x3000, MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_ADDRESS);
     /* nor a decommit. Bug: it replaced the pages of whatever followed (here: the neighbour's data). */
     SetLastError(0xdeadbeef);
-    CHECK(!VirtualFree(a + 0x1F000, 0x2000, MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_ADDRESS);
+    CHECK(!VirtualFree(a + 0x1F000, 0x2000, MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(b[0] == 0xB7 && b[0xFFF] == 0xB7);
     SetLastError(0xdeadbeef);
     CHECK(!VirtualFree(a + 0x1000, 0, MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_ADDRESS);   /* size 0: only from the base */

@@ -1606,8 +1606,9 @@ static const char *lookup_real_class(HWND h)
 static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 {
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL) && h != tt_GetDesktopWindow()) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!n) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (n == 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     WCHAR tmp[256] = {};
     const WCHAR *src = tmp;
     int len = 0;
@@ -1637,6 +1638,12 @@ static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL) && h != tt_GetDesktopWindow()) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (n == 1) {
+        if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        buf[0] = 0;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     WCHAR w[256] = {};
     UINT wl = tt_RealGetWindowClassW(h, w, 256);
     if (!wl) return 0;

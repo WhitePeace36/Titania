@@ -105,8 +105,17 @@ static WINAPI int tt_GetNameInfoW(const void *sa, int salen, WCHAR *host, DWORD 
     char h[NI_MAXHOST], sv[NI_MAXSERV];
     int r = tt_getnameinfo(sa, salen, host ? h : nullptr, host ? (DWORD)sizeof h : 0, serv ? sv : nullptr, serv ? (DWORD)sizeof sv : 0, flags);
     if (r) return r;
-    if (host && tt_utf8_to_utf16(h, -1, host, (int)hl) <= 0 && hl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    if (serv && tt_utf8_to_utf16(sv, -1, serv, (int)sl) <= 0 && sl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    int hneed = 0, sneed = 0;
+    if (host && hl) {
+        hneed = tt_utf8_to_utf16(h, -1, nullptr, 0);
+        if (hneed <= 0 || (DWORD)hneed > hl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    }
+    if (serv && sl) {
+        sneed = tt_utf8_to_utf16(sv, -1, nullptr, 0);
+        if (sneed <= 0 || (DWORD)sneed > sl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    }
+    if (hneed && tt_utf8_to_utf16(h, -1, host, hneed) <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (sneed && tt_utf8_to_utf16(sv, -1, serv, sneed) <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     return 0;
 }
 

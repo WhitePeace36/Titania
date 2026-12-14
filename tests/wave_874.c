@@ -97,10 +97,10 @@ static void test_version(void)
     DWORD n = VerLanguageNameW(0x0000, lang, 0x7f55aa55u);
     CHECK(n == 16 && wcscmp(lang, L"Language Neutral") == 0, "VerLanguageNameW(large cch) n=%lu", (unsigned long)n);
 
-    /* VerLanguageNameA tiny_buf clears GLE */
+    /* VerLanguageNameA tiny_buf preserves GLE (Win11 10.0.26100) */
     char alang[4];
     SetLastError(0x99);
-    CHECK(VerLanguageNameA(0x0409, alang, 1) == 0 && GetLastError() == 0,
+    CHECK(VerLanguageNameA(0x0409, alang, 1) == 0 && GetLastError() == 0x99,
           "VerLanguageNameA(cch=1) gle=%lu", (unsigned long)GetLastError());
 
     /* VerFindFileW sets ERROR_PATH_NOT_FOUND when missing and returns VFF_BUFFTOOSMALL alone */

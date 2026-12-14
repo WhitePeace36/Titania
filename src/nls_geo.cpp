@@ -43,14 +43,14 @@ const geo *by_name(const char *n)
 }
 bool alpha2(const geo &g) { return g.name[0] >= 'A' && g.name[0] <= 'Z' && strcmp(g.name, "XX"); }
 
-/* Windows' copy: the length with the NUL for a query (no buffer or len 0); a short buffer gets what fits and
- * ERROR_INSUFFICIENT_BUFFER */
+/* Windows' copy: the length with the NUL for a query (no buffer or len 0); a short buffer stays unchanged
+ * with ERROR_INSUFFICIENT_BUFFER (Win11 10.0.26100) */
 int put(const WCHAR *s, WCHAR *buf, int len)
 {
     int n = (int)tt_wcslen(s) + 1;
     if (!buf || !len) return n;
-    memcpy(buf, s, (size_t)(n < len ? n : len) * sizeof(WCHAR));
     if (len < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    memcpy(buf, s, (size_t)n * sizeof(WCHAR));
     return n;
 }
 void widen(const char *s, WCHAR *w, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) w[i] = (WCHAR)(unsigned char)s[i]; w[i] = 0; }

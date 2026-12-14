@@ -760,7 +760,7 @@ static const char *ver_lang_lookup(DWORD lang)
 
 static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLang)
 {
-    if (!szLang || !cchLang) return 0;
+    if (!szLang || cchLang <= 1) return 0;
     const char *name = ver_lang_lookup(wLang);
     size_t len = strlen(name);
     size_t copy = std::min<size_t>(len, cchLang - 1);
@@ -779,7 +779,6 @@ static WINAPI DWORD tt_VerLanguageNameA(DWORD wLang, LPSTR szLang, DWORD cchLang
     size_t copy = std::min<size_t>(len, cchLang - 1);
     memcpy(szLang, name, copy);
     szLang[copy] = 0;
-    if (copy == 0) tt_set_last_error(0);
     return (DWORD)copy;
 }
 

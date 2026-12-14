@@ -2322,7 +2322,14 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
             if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
             size = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
         }
-        if (!range_in_allocation(n, a, size, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
+        if (!range_in_allocation(n, a, size, false)) {
+            bool hits_other = false;
+            uint8_t *end = a + size;
+            for (region_node *k = region_next(n); k && k->r.base < end; k = region_next(k))
+                if (k->r.alloc_base != n->r.alloc_base) { hits_other = true; break; }
+            mem_lock_leave();
+            return hits_other ? (NTSTATUS)0xC000000D : (NTSTATUS)0xC000001A;
+        }
         if (mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
             mem_lock_leave();
             return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
