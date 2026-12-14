@@ -650,7 +650,7 @@ static WINAPI __attribute__((noinline)) int mb2wc_other(UINT cp, DWORD flags, co
 }
 static WINAPI int tt_MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR s, int slen, LPWSTR out, int outlen)
 {
-    if (!s || !slen || (!out && outlen) || outlen < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!s || !slen || (!out && outlen) || outlen < 0 || (outlen && (const void *)s == (const void *)out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     int n = slen < 0 ? len_a(s) + 1 : slen;
     if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp != CP_UTF8) {
@@ -704,19 +704,19 @@ static WINAPI __attribute__((noinline)) int wc2mb_other(UINT cp, DWORD flags, LP
     }
     const cp_table *t = tt_cp_find(cp);
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (flags & ~WC_FLAGS_) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if (flags & ~(cp == 54936 ? WC_FLAGS_ : (WC_FLAGS_ & ~WC_ERR_INVALID_CHARS_))) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     int k = tt_cp_wcstombs(t, flags, w, n, out, outlen, def, used);
     if (k < 0) { tt_set_last_error(k == -3 ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : ERROR_INSUFFICIENT_BUFFER); return 0; }
     return k;
 }
 static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wlen, LPSTR out, int outlen, LPCSTR def, BOOL *used)
 {
-    if (!w || !wlen || (!out && outlen) || outlen < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!w || !wlen || (!out && outlen) || outlen < 0 || (outlen && (const void *)w == (const void *)out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     int n = wlen < 0 ? len_w(w) + 1 : wlen;
     if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp != CP_UTF8) {
         if (const cp_table *t = cp == tt_acp ? tt_acp_table : nullptr) {
-            if (flags & ~WC_FLAGS_) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+            if (flags & ~(cp == 54936 ? WC_FLAGS_ : (WC_FLAGS_ & ~WC_ERR_INVALID_CHARS_))) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
             int k = tt_cp_wcstombs(t, flags, w, n, out, outlen, def, used);
             if (k >= 0) return k;
             tt_set_last_error(k == -3 ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : ERROR_INSUFFICIENT_BUFFER);

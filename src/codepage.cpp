@@ -217,11 +217,12 @@ static WINAPI int mbstowcs_sbcs(const cp_table *t, const uint16_t *mb, const uns
     return n <= dl ? n : -1;
 }
 
-static WINAPI int mbstowcs_dbcs(const cp_table *t, const uint16_t *mb, const unsigned char *s, int n, WCHAR *d, int dl)
+static WINAPI int mbstowcs_dbcs(const cp_table *t, const uint16_t *mb, const unsigned char *s, int n, WCHAR *d, int dl, bool err)
 {
     int i = 0, k = 0;
     bool fast = t->ascii && mb == t->mb;   /* ASCII bytes are never lead bytes */
     if (!dl) {
+        if (err && has_invalid(t, mb, s, n)) return -2;
         while (i < n) {
             if (fast && n - i >= 8 && ascii8(s + i)) { i += 8; k += 8; continue; }
             if (tt_cp_lead(t, s[i]) && i + 1 < n && s[i + 1]) i += 2; else i++;
@@ -231,13 +232,27 @@ static WINAPI int mbstowcs_dbcs(const cp_table *t, const uint16_t *mb, const uns
     }
     while (i < n) {
         if (fast && n - i >= 8 && dl - k >= 8 && widen8(s + i, d + k)) { i += 8; k += 8; continue; }
-        if (k >= dl) return -1;
+        if (k >= dl) return (err && has_invalid(t, mb, s + i, n - i)) ? -2 : -1;
         unsigned char b = s[i];
         if (tt_cp_lead(t, b)) {
-            /* a lead byte at the end or before a NUL: the default char, the NUL stays */
-            if (i + 1 < n && s[i + 1]) { d[k++] = dbcs_char(t, b, s[i + 1]); i += 2; }
-            else { d[k++] = t->defwc; i++; }
-        } else { d[k++] = mb[b]; i++; }
+            /* a lead byte at the end or before a NUL: the default char, the NUL stays; with MB_ERR_INVALID_CHARS
+             * Windows writes the decoded char for a 2-byte bad sequence before failing, but not for a trailing lead */
+            if (i + 1 < n && s[i + 1]) {
+                WCHAR c = dbcs_char(t, b, s[i + 1]);
+                d[k++] = c;
+                if (err && c == t->defwc && (unsigned)(b << 8 | s[i + 1]) != t->trans_defwc) return -2;
+                i += 2;
+            } else {
+                if (err) return -2;
+                d[k++] = t->defwc;
+                i++;
+            }
+        } else {
+            WCHAR c = mb[b];
+            d[k++] = c;
+            if (err && ((c == t->defwc && b != t->trans_defwc) || is_pua(c))) return -2;
+            i++;
+        }
     }
     return k;
 }
@@ -267,9 +282,11 @@ WINAPI int tt_cp_mbstowcs(const cp_table *t, DWORD flags, const char *src, int s
 {
     const unsigned char *s = (const unsigned char *)src;
     const uint16_t *mb = (flags & MB_USEGLYPHCHARS) ? t->glyph : t->mb;
-    if ((flags & MB_ERR_INVALID_CHARS) && has_invalid(t, mb, s, srclen)) return -2;
+    bool err = (flags & MB_ERR_INVALID_CHARS) != 0;
+    if (t->maxchar == 2 && !(flags & MB_COMPOSITE)) return mbstowcs_dbcs(t, mb, s, srclen, dst, dstlen, err);
+    if (err && has_invalid(t, mb, s, srclen)) return -2;
     if (flags & MB_COMPOSITE) return mbstowcs_decompose(t, mb, s, srclen, dst, dstlen);
-    return t->maxchar == 2 ? mbstowcs_dbcs(t, mb, s, srclen, dst, dstlen) : mbstowcs_sbcs(t, mb, s, srclen, dst, dstlen);
+    return mbstowcs_sbcs(t, mb, s, srclen, dst, dstlen);
 }
 
 /* ---------------------------------------------------------------- Unicode -> code page */

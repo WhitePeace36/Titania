@@ -48,10 +48,10 @@ static bool valid_form(int form) { return form == 1 || form == 2 || form == 5 ||
 static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, DWORD *err)
 {
     *err = 0;
-    /* an unpaired surrogate: ERROR_NO_UNICODE_TRANSLATION, the result its position (after a lone high
-     * surrogate, at a lone low one) */
+    /* an unpaired surrogate: ERROR_NO_UNICODE_TRANSLATION, the result its position (at the offending
+     * trail unit for a lone high surrogate with a following unit, at the surrogate itself otherwise) */
     for (int i = 0; i < n; i++) {
-        if (src[i] >= 0xD800 && src[i] < 0xDC00) { if (i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] < 0xE000) { i++; continue; } *err = ERROR_NO_UNICODE_TRANSLATION_; return i + 1; }
+        if (src[i] >= 0xD800 && src[i] < 0xDC00) { if (i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] < 0xE000) { i++; continue; } *err = ERROR_NO_UNICODE_TRANSLATION_; return i + 1 < n ? i + 1 : i; }
         if (src[i] >= 0xDC00 && src[i] < 0xE000) { *err = ERROR_NO_UNICODE_TRANSLATION_; return i; }
     }
     if (ascii(src, n)) { if (n <= dstlen) memmove(dst, src, (size_t)n * 2); return n; }
@@ -60,19 +60,36 @@ static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, 
     UErrorCode e = U_ZERO_ERROR;
     int out = unorm2_normalize(norm, (const UChar *)src, n, (UChar *)dst, dstlen, &e);
     if (U_FAILURE(e) && e != U_BUFFER_OVERFLOW_ERROR) { *err = ERROR_NO_UNICODE_TRANSLATION_; return 0; }
+    if (out > dstlen) {
+        if (dstlen > 0) {
+            std::vector<WCHAR> tmp((size_t)out);
+            UErrorCode e2 = U_ZERO_ERROR;
+            unorm2_normalize(norm, (const UChar *)src, n, (UChar *)tmp.data(), out, &e2);
+            if (U_SUCCESS(e2)) memcpy(dst, tmp.data(), (size_t)dstlen * 2);
+        }
+        /* Windows estimates overflow size as dstlen + estimate(remaining unconsumed source units). */
+        int lo = 0, hi = n;
+        while (lo + 1 < hi) {
+            int mid = lo + (hi - lo) / 2;
+            UErrorCode e2 = U_ZERO_ERROR;
+            int m = unorm2_normalize(norm, (const UChar *)src, mid, nullptr, 0, &e2);
+            if ((U_SUCCESS(e2) || e2 == U_BUFFER_OVERFLOW_ERROR) && m <= dstlen) lo = mid;
+            else hi = mid;
+        }
+        int est = dstlen + estimate(form, n - lo);
+        return est > out ? est : out;
+    }
     return out;
 }
 /* NormalizeString: a query (no buffer) returns the estimate; a buffer too small fails with
- * ERROR_INSUFFICIENT_BUFFER and minus the length needed; success sets ERROR_SUCCESS. The counts include
- * the terminator when the source length is -1. (Bugs: a query returned the exact length and left
- * GetLastError alone; srclen 0 was an error; NormalizationIDNA (13) was refused.) */
+ * ERROR_INSUFFICIENT_BUFFER and minus the estimated length needed; success sets ERROR_SUCCESS. The
+ * counts include the terminator when the source length is -1. */
 static WINAPI int tt_NormalizeString(int form, const WCHAR *src, int srclen, WCHAR *dst, int dstlen)
 {
     if (!valid_form(form) || !src || srclen < -1 || dstlen < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     int n = srclen < 0 ? (int)tt_wcslen(src) + 1 : srclen;
     if (!n) { tt_set_last_error(0); return 0; }
-    if (!dstlen) { tt_set_last_error(0); return estimate(form, n); }
-    if (!dst) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!dstlen || !dst) { tt_set_last_error(0); return estimate(form, n); }
     DWORD err;
     int out = normalize(form, src, n, dst, dstlen, &err);
     if (err) { tt_set_last_error(err); return -out; }
@@ -101,8 +118,14 @@ static WINAPI BOOL tt_IsNormalizedString(int form, const WCHAR *src, int srclen)
     if (!src || srclen < -1 || !valid_form(form)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (form == 13) form = 5;
     int n = str_len(src, srclen);
-    tt_set_last_error(0);
     if (ascii(src, n)) return TRUE;
+    for (int i = 0; i < n; i++) {
+        if (src[i] >= 0xD800 && src[i] < 0xDC00) {
+            if (i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] < 0xE000) { i++; continue; }
+            tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return FALSE;
+        }
+        if (src[i] >= 0xDC00 && src[i] < 0xE000) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return FALSE; }
+    }
     const UNormalizer2 *norm = form_instance(form);
     if (!norm) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return FALSE; }
     UErrorCode e = U_ZERO_ERROR;
@@ -115,10 +138,11 @@ static WINAPI NTSTATUS tt_RtlIsNormalizedString(ULONG form, const WCHAR *src, in
 {
     if (!res) return (NTSTATUS)0xC000000D;
     DWORD old = tt_get_last_error();
+    tt_set_last_error(0);
     BOOL r = tt_IsNormalizedString((int)form, src, srclen);
     DWORD e = tt_get_last_error();
     tt_set_last_error(old);
-    if (!r && e) return (NTSTATUS)0xC000000D;
+    if (!r && e) return e == ERROR_NO_UNICODE_TRANSLATION_ ? (NTSTATUS)0xC0000512 : (NTSTATUS)0xC000000D;
     *res = r ? 1 : 0;
     return 0;
 }
@@ -255,7 +279,7 @@ static bool normalize_into(int form, const std::u16string &in, std::u16string &o
 }
 static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHAR *dst, int dstlen)
 {
-    if (!src || !srclen || srclen < -1 || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!src || !srclen || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     size_t probed = 0;
     if (srclen < 0) {
         if (!tt_safe_cwcsnlen(src, 1u << 20, &probed) || probed >= (1u << 20)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
@@ -270,12 +294,8 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
     }
     int n = (int)probed, term = srclen < 0 ? 1 : 0;
     std::u16string s((const char16_t *)src, (size_t)n), t;
-    if (flags & 0x10) {                                             /* compatibility zone: NFKC of those characters only */
-        t.clear();
-        for (char16_t c : s) {
-            if ((c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFFEF)) { std::u16string one(1, c), r; if (normalize_into(5, one, r)) t += r; else t += c; }
-            else t += c;
-        }
+    if (flags & 0x10) {                                             /* MAP_FOLDCZONE: NFKC (Windows Vista+) */
+        if (!normalize_into(5, s, t)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
         s.swap(t);
     }
     if (flags & 0x2000) {                                           /* ligatures: Windows' table (bug: a few, and th, DZ, AE-macron, Hebrew missing) */
@@ -313,14 +333,19 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
     }
     int need = (int)s.size() + term;
     if (!dstlen) return need;
-    if (need > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    if (need > dstlen) {
+        int partial = (int)s.size() < dstlen ? (int)s.size() : dstlen;
+        if (partial > 0) memcpy(dst, s.data(), (size_t)partial * 2);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+        return 0;
+    }
     memcpy(dst, s.data(), s.size() * 2);
     if (term) dst[s.size()] = 0;
     return need;
 }
 static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char *dst, int dstlen)
 {
-    if (!src || !srclen || srclen < -1 || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!src || !srclen || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     size_t probed = 0;
     if (srclen < 0) {
         if (!tt_safe_cstrnlen(src, 1u << 20, &probed) || probed >= (1u << 20)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }

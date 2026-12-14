@@ -1840,3 +1840,12 @@ src/user32_msg.cpp        ^(user32ext|msgqueue|wave_946|wave_951)\b
 src/wayland_surface.cpp   ^(window|gdiwl|wave_951)\b
 src/wayland_internal.h    ^(window|gdiwl|wave_951)\b
 src/gdi.cpp               ^(gdi|wave_898|wave_911|wave_946|wave_951)\b
+
+# Wave 952: Win11 26100 Sweep Pack 14 Codepages/Unicode/Collation/NLS Formatting parity
+tests/wave_952.c          ^wave_952\b
+src/nls.cpp               ^(codepage|kernelext|wave_952)\b
+src/normaliz.cpp          ^(compat|kernelext|wave_952)\b
+src/codepage.cpp          ^(codepage|ansicompat|codepage_siblings|wave_952)\b
+src/kernel32.cpp          ^(codepage|kernelext|wave_952)\b
+src/kernel32_ext.cpp      ^(kernelext|wave_952)\b
+src/rtl.cpp               ^(rtl|kernelext|wave_952)\b

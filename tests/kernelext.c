@@ -351,7 +351,7 @@ static void test_nls(void)
     SetLastError(0xdeadbeef);
     CHECK(LocaleNameToLCID(L"de_DE", 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
-    CHECK(LocaleNameToLCID(L"de-DE", 0x10) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    CHECK(LocaleNameToLCID(L"de-DE", 0x10) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(LCIDToLocaleName(0x0407, b, 128, 0) == 6 && !wcscmp(b, L"de-DE"));
     CHECK(LCIDToLocaleName(0x0007, b, 128, 0) == 6 && !wcscmp(b, L"de-DE"));
     CHECK(LCIDToLocaleName(0x0007, b, 128, LOCALE_ALLOW_NEUTRAL_NAMES) == 3 && !wcscmp(b, L"de"));
@@ -6847,7 +6847,8 @@ int main(int argc, char **argv)
     CHECK(GetDateFormatW(0x409, 0, &st, L"dddd', 'MMMM dd yyyy", buf, 128) && !wcscmp(buf, L"Thursday, January 02 2003"));
     CHECK(GetDateFormatW(0x409, DATE_LONGDATE, &st, NULL, NULL, 0) == (int)wcslen(L"Thursday, January 2, 2003") + 1);
     CHECK(GetTimeFormatW(0x409, 0, &st, NULL, buf, 128) && !wcscmp(buf, L"1:05:09 PM"));
-    CHECK(GetTimeFormatW(0x409, TIME_FORCE24HOURFORMAT | TIME_NOSECONDS, &st, NULL, buf, 128) && !wcscmp(buf, L"13:05"));
+    CHECK(GetTimeFormatW(0x409, TIME_FORCE24HOURFORMAT | TIME_NOSECONDS, &st, NULL, buf, 128) && !wcscmp(buf, L"13:05 PM"));
+    CHECK(GetTimeFormatW(0x409, TIME_FORCE24HOURFORMAT | TIME_NOSECONDS | TIME_NOTIMEMARKER, &st, NULL, buf, 128) && !wcscmp(buf, L"13:05"));
     char abuf[64];
     CHECK(GetDateFormatA(0x409, 0, &st, "yy-MM-dd", abuf, 64) && !strcmp(abuf, "03-01-02"));
 

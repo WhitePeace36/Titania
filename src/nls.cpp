@@ -1001,6 +1001,7 @@ UCollator *windows_collator(UCollator *base, bool word)
     };
     put(u"&[before 1]\\ ", u"'-");
     put(u"&\\ ", u"!\"#$%&()*,./:;?@[\\]^_`{|}~");
+    r += u"&ss=\u00DF";
     if (word) r += ignored;
     UParseError pe; UErrorCode e = U_ZERO_ERROR;
     UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
@@ -1097,7 +1098,7 @@ BYTE width_of(DWORD flags, WCHAR c)
 /* width: those; sp: the word sort's characters */
 void collect_specials(DWORD flags, const WCHAR *s, int n, specials &width, specials &sp)
 {
-    bool word = word_sort(flags), widths = coll_key(flags) & 3, fold = needs_fold(flags);
+    bool word = word_sort(flags), widths = !(flags & NORM_IGNOREWIDTH) || !(flags & NORM_IGNOREKANATYPE), fold = needs_fold(flags);
     int kept = 0;
     for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
         WCHAR c = fold ? fold_char(flags, s[i]) : s[i];
@@ -1272,6 +1273,19 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
         prepare(flags, native, b, lb, pb);
         r = ucol_strcoll(c, U(pa.s), pa.n, U(pb.s), pb.n);
     }
+    if (r == UCOL_EQUAL && (flags & SORT_DIGITSASNUMBERS)) {
+        auto is_d = [](WCHAR ch) { return (ch >= '0' && ch <= '9') || (ch >= 0x80 && u_isdigit(ch)); };
+        int i = 0, j = 0;
+        while (i < la && j < lb) {
+            while (i < la && !is_d(a[i])) i++;
+            while (j < lb && !is_d(b[j])) j++;
+            if (i >= la || j >= lb) break;
+            int ia = i, jb = j;
+            while (i < la && is_d(a[i])) i++;
+            while (j < lb && is_d(b[j])) j++;
+            if (i - ia != j - jb) { r = (i - ia) > (j - jb) ? UCOL_LESS : UCOL_GREATER; break; }
+        }
+    }
     if (r == UCOL_EQUAL && !(plain(a, la) && plain(b, lb))) {
         specials wa, wb, sa, sb;
         collect_specials(flags, a, la, wa, sa);
@@ -1430,8 +1444,14 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     sl = sl < 0 ? pr + 1 : pr;
     flags &= ~USE_CP_ACP;
     if (flags & LCMAP_SORTKEY) {
-        if ((const void *)s == (const void *)d || (flags & ~(COMPARE_FLAGS | LCMAP_SORTKEY))) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
-        return tt_nls_sortkey(L, flags & ~LCMAP_SORTKEY, s, sl, (BYTE *)d, dl);
+        if (dl && (const void *)s == (const void *)d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (flags & ~(COMPARE_FLAGS | LCMAP_SORTKEY | LCMAP_BYTEREV)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+        int kn = tt_nls_sortkey(L, flags & ~(LCMAP_SORTKEY | LCMAP_BYTEREV), s, sl, (BYTE *)d, dl);
+        if (kn > 0 && dl && (flags & LCMAP_BYTEREV)) {
+            BYTE *b = (BYTE *)d;
+            for (int i = 0; i + 1 < kn; i += 2) { BYTE t = b[i]; b[i] = b[i + 1]; b[i + 1] = t; }
+        }
+        return kn;
     }
     if ((flags & (LCMAP_HASH | LCMAP_SORTHANDLE)) || (s == d && (flags & ~(LCMAP_LOWERCASE | LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING)))) {
         tt_set_last_error(ERROR_INVALID_FLAGS); return 0;
@@ -1611,7 +1631,12 @@ static int give_name(const tt_nls_locale *l, WCHAR *b, int n)
     size_t len = tt_wcslen(l->name);
     if (n < 0 || (n && !b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!n) return (int)len + 1;
-    if ((size_t)n < len + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if ((size_t)n < len + 1) {
+        memcpy(b, l->name, (size_t)n * sizeof(WCHAR));
+        b[n - 1] = 0;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     memcpy(b, l->name, (len + 1) * sizeof(WCHAR));
     return (int)len + 1;
 }
@@ -1674,7 +1699,7 @@ static const tt_nls_locale *specific(const tt_nls_locale *l)
 }
 static WINAPI DWORD tt_LocaleNameToLCID(const WCHAR *name, DWORD flags)
 {
-    if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     const tt_nls_locale *l = name_or_fail(name);
     if (!l) return 0;
     if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
@@ -1682,7 +1707,7 @@ static WINAPI DWORD tt_LocaleNameToLCID(const WCHAR *name, DWORD flags)
 }
 static WINAPI int tt_LCIDToLocaleName(DWORD lcid, WCHAR *b, int n, DWORD flags)
 {
-    if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     const tt_nls_locale *l = lcid_or_fail(lcid);
     if (!l) return 0;
     if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
@@ -1714,7 +1739,8 @@ static WINAPI DWORD tt_ConvertDefaultLocale(DWORD lcid)
 
 static WINAPI int tt_CompareStringEx(const WCHAR *loc, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb, void *v, void *r, LPARAM p)
 {
-    if (r || p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    (void)r;
+    if (p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (v) {
         uint32_t sz = 0;
         if (!tt_peek_u32(v, &sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -1767,7 +1793,13 @@ static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, const char *a, int 
 }
 static WINAPI int tt_LCMapStringEx(const WCHAR *loc, DWORD flags, const WCHAR *s, int sl, WCHAR *d, int dl, void *v, void *r, LPARAM p)
 {
-    (void)v; (void)r; (void)p;
+    (void)r;
+    if (p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (v) {
+        uint32_t sz = 0;
+        if (!tt_peek_u32(v, &sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (sz != 12 && sz != 32) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    }
     const tt_nls_locale *l = name_or_transient(loc);
     return l ? lcmap(l, flags, s, sl, d, dl) : 0;
 }
@@ -1781,7 +1813,7 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
     if (!s || !sl || dl < 0 || (dl && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     const tt_nls_locale *l = lcid_or_fail(lcid);
     if (!l) return 0;
-    if (s == d && (flags & LCMAP_SORTKEY)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if (dl && s == d && (flags & LCMAP_SORTKEY)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     wide_tmp w;
     if (!w.set(s, sl, true)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (flags & LCMAP_SORTKEY) return lcmap(l, flags, w.p, w.n, (WCHAR *)d, dl);
@@ -1833,15 +1865,13 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
     DWORD cflags = flags | ((flags & NORM_IGNORESYMBOLS) ? 0u : SORT_STRINGSORT);
     UCollator *c = collator(l, cflags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    /* an empty or all-ignorable search value matches the empty prefix/suffix without touching LastError */
+    if (ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
+        if (found) *found = 0;
+        return (mode == ENDS || mode == FROMEND) ? sl : 0;
+    }
+    if (sl == 0 || vl == 0) { tt_set_last_error(0); return -1; }   /* (-1 lengths of empty strings) ICU searches no empty text */
     if (mode == STARTS || mode == ENDS) {
-        /* a value that is all ignorable (NORM_IGNORESYMBOLS and "-") matches the empty prefix/suffix:
-         * the shortest match, wherever else the search would find it in src */
-        if (ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
-            if (found) *found = 0;
-            tt_set_last_error(0);
-            return mode == STARTS ? 0 : sl;
-        }
-        if (sl == 0 || vl == 0) { tt_set_last_error(0); return -1; }   /* (-1 lengths of empty strings) ICU searches no empty text */
         UErrorCode e = U_ZERO_ERROR;
         UStringSearch *ss = usearch_openFromCollator(U(val), vl, U(src), sl, c, nullptr, &e);
         if (U_FAILURE(e)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
@@ -1869,8 +1899,8 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
             }
         }
         usearch_close(ss);
-        tt_set_last_error(0);
-        if (res >= 0 && found) *found = mlen;
+        if (res < 0) { tt_set_last_error(0); return -1; }
+        if (found) *found = mlen;
         return res;
     }
     UErrorCode e = U_ZERO_ERROR;
@@ -1879,14 +1909,14 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
     int32_t at = mode == FROMEND ? usearch_last(ss, &e) : usearch_first(ss, &e);
     int32_t len = at >= 0 ? usearch_getMatchedLength(ss) : 0;
     usearch_close(ss);
-    tt_set_last_error(0);
-    if (at < 0 || U_FAILURE(e)) return -1;
+    if (at < 0 || U_FAILURE(e)) { tt_set_last_error(0); return -1; }
     if (found) *found = len;
     return at;
 }
 static WINAPI int tt_FindNLSStringEx(const WCHAR *loc, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found, void *v, void *r, LPARAM p)
 {
-    if (r || p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    (void)r;
+    if (p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     if (v) {
         if (!tt_mem_readable(v, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
         DWORD sz = *(const DWORD *)v;
@@ -2074,7 +2104,7 @@ static WORD ctype2(UChar32 c)
     case U_BLOCK_SEPARATOR: return 8;
     case U_SEGMENT_SEPARATOR: return 9;
     case U_WHITE_SPACE_NEUTRAL: return 10;
-    case U_OTHER_NEUTRAL: return 11;
+    case U_OTHER_NEUTRAL: case U_DIR_NON_SPACING_MARK: return 11;
     default: return 0;
     }
 }
@@ -2085,14 +2115,29 @@ static WORD ctype3(UChar32 c, WCHAR unit)
     if (cat == U_NON_SPACING_MARK) t |= 0x0001;
     if (u_hasBinaryProperty(c, UCHAR_DIACRITIC)) t |= 0x0002;
     if (cat == U_COMBINING_SPACING_MARK) t |= 0x0004;
-    if (cat >= U_MATH_SYMBOL && cat <= U_OTHER_SYMBOL) t |= 0x0008;
+    if (!(t & 0x0003) && c >= 0xC0 && !(c >= 0xAC00 && c <= 0xD7A3)) {
+        UErrorCode ne = U_ZERO_ERROR;
+        const UNormalizer2 *nfd = unorm2_getNFDInstance(&ne);
+        UChar dec[8];
+        int32_t dn = nfd ? unorm2_getDecomposition(nfd, c, dec, 8, &ne) : -1;
+        if (U_SUCCESS(ne) && dn > 1) {
+            for (int32_t k = 0; k < dn; k++) {
+                if (u_charType(dec[k]) == U_NON_SPACING_MARK) t |= 0x0001;
+                if (u_hasBinaryProperty(dec[k], UCHAR_DIACRITIC)) t |= 0x0002;
+            }
+        }
+    }
+    bool punct = cat == U_DASH_PUNCTUATION || cat == U_START_PUNCTUATION || cat == U_END_PUNCTUATION ||
+                 cat == U_CONNECTOR_PUNCTUATION || cat == U_OTHER_PUNCTUATION ||
+                 cat == U_INITIAL_PUNCTUATION || cat == U_FINAL_PUNCTUATION;
+    if ((cat >= U_MATH_SYMBOL && cat <= U_OTHER_SYMBOL) || punct || cat == U_SPACE_SEPARATOR) t |= 0x0008;
     UErrorCode e = U_ZERO_ERROR;
     UScriptCode sc = uscript_getScript(c, &e);
     if (sc == USCRIPT_KATAKANA) t |= 0x0010;
     if (sc == USCRIPT_HIRAGANA) t |= 0x0020;
     int w = u_getIntPropertyValue(c, UCHAR_EAST_ASIAN_WIDTH);
     if (w == U_EA_HALFWIDTH || w == U_EA_NARROW) t |= 0x0040;
-    if (w == U_EA_FULLWIDTH || w == U_EA_WIDE) t |= 0x0080;
+    if (w == U_EA_FULLWIDTH) t |= 0x0080;
     if (u_hasBinaryProperty(c, UCHAR_IDEOGRAPHIC)) t |= 0x0100;
     if (c == 0x0640) t |= 0x0200;
     if (U16_IS_LEAD(unit)) t |= 0x0800;
@@ -2112,7 +2157,7 @@ static const WORD ascii_ctype1[128] = {
 static WINAPI BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *out)
 {
     uint16_t u0;
-    if (!s || !out || !n || n < -1 || !tt_peek_u16(s, &u0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1)) {
+    if (!s || !out || !n || (const void *)s == (const void *)out || !tt_peek_u16(s, &u0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2154,7 +2199,7 @@ static unsigned lcid_ansi_cp(DWORD lcid, bool *ok)
 static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, int n, WORD *out)
 {
     uint8_t b0;
-    if (!s || !out || !n || n < -1 || !tt_peek_u8(s, &b0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1)) {
+    if (!s || !out || !n || (const void *)s == (const void *)out || !tt_peek_u8(s, &b0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

@@ -174,6 +174,7 @@ struct numfmt { UINT digits, leading, grouping; std::u16string dec, thou; UINT n
 bool parse_number(const WCHAR *s, bool *neg, std::string *ip, std::string *fp)
 {
     *neg = false; ip->clear(); fp->clear();
+    if (!*s) return true;   /* Windows formats "" as 0 */
     if (*s == '-') { *neg = true; s++; }
     bool dot = false;
     for (; *s; s++) {

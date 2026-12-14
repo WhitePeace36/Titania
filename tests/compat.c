@@ -850,7 +850,7 @@ static void test_normalize(void)
     SetLastError(0xdeadbeef);
     CHECK(norm(NormalizationC, L"D\x0323\x0307", -1, out, 64) == 3 && out[0] == 0x1e0c && out[1] == 0x307 && GetLastError() == ERROR_SUCCESS);
     SetLastError(0xdeadbeef);
-    CHECK(norm(NormalizationD, L"\x1e0a", -1, out, 1) == -3 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(norm(NormalizationD, L"\x1e0a", -1, out, 1) == -7 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     SetLastError(0xdeadbeef);
     CHECK(norm(NormalizationC, L"AB\xd800Z", -1, out, 64) == -3 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
     CHECK(norm(NormalizationC, L"ABCD\xdc12Z", -1, out, 64) == -4 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
@@ -871,7 +871,7 @@ static void test_normalize(void)
             CHECK(rn(NormalizationC, L"e\x0301", 2, NULL, &len) == 0 && len == 6);
             len = 64; CHECK(rn(NormalizationC, L"e\x0301", 2, out, &len) == 0 && len == 1 && out[0] == 0xe9);
             len = 0; CHECK(rn(NormalizationD, L"\x00e9", 1, out, &len) == 0 && len == 3);   /* a query */
-            len = 1; CHECK(rn(NormalizationD, L"\x00e9", 1, out, &len) == (NTSTATUS)0xC0000023 && len == 2);
+            len = 1; CHECK(rn(NormalizationD, L"\x00e9", 1, out, &len) == (NTSTATUS)0xC0000023 && len == 4);
             len = 0; CHECK(rn(7, L"abc", 3, NULL, &len) == (NTSTATUS)0xC0000034);
             CHECK(rin(NormalizationD, L"e\x0301", 2, &b) == 0 && b);
             CHECK(rin(NormalizationC, L"e\x0301", 2, &b) == 0 && !b);

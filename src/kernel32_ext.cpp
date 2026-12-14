@@ -2336,7 +2336,14 @@ static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, 
 struct wbuf { WCHAR s[512]; size_t n = 0; void add(const char *a) { while (*a && n < 511) s[n++] = (WCHAR)(unsigned char)*a++; }
               void addw(WCHAR c) { if (n < 511) s[n++] = c; } void adds(const WCHAR *a, size_t max = 512) { for (size_t i = 0; a[i] && i < max; i++) addw(a[i]); }
               void num(int v, int width) { char b[16]; snprintf(b, sizeof b, "%0*d", width, v); add(b); } };
-static bool valid_date(const SYSTEMTIME_ &st) { return st.wMonth >= 1 && st.wMonth <= 12 && st.wDay >= 1 && st.wDay <= 31 && st.wYear >= 1601 && st.wYear <= 30827; }
+static bool valid_date(const SYSTEMTIME_ &st)
+{
+    if (st.wYear < 1601 || st.wYear > 30827 || st.wMonth < 1 || st.wMonth > 12 || st.wDay < 1) return false;
+    static const BYTE md[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int maxd = md[st.wMonth - 1];
+    if (st.wMonth == 2 && (st.wYear % 4 == 0 && (st.wYear % 100 != 0 || st.wYear % 400 == 0))) maxd = 29;
+    return st.wDay <= maxd;
+}
 static int dow(int y, int m, int d) { static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 }; if (m < 3) y--; return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7; }
 static void now_local(SYSTEMTIME_ *st)
 {
@@ -2389,7 +2396,8 @@ static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYS
 
 static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
 {
-    if ((flags & ~0xC00000FFu) || (fmt && (flags & (0x1 | 0x2 | 0x8 | 0x80)))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    DWORD df = flags & (0x1u | 0x2u | 0x8u | 0x80u);
+    if ((flags & ~0xC00000FFu) || (fmt && df) || (df & (df - 1))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (date && !tt_mem_readable(date, sizeof *date)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
@@ -2405,7 +2413,7 @@ static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
 {
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     SYSTEMTIME_ st;
-    if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+    if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 60) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
     else now_local(&st);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (!fmt) fmt = tt_nls_str(loc, 0x1003);    /* LOCALE_STIMEFORMAT */
@@ -2415,7 +2423,7 @@ static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
         size_t o = 0;
         for (const WCHAR *p = fmt; *p && o < 255; p++) {
             if (*p == '\'') { do trimmed[o++] = *p++; while (*p && *p != '\'' && o < 254); if (*p) trimmed[o++] = *p; else break; continue; }
-            bool drop = ((flags & 0x1) && (*p == 'm' || *p == 's')) || ((flags & 0x2) && *p == 's') || ((flags & (0x4 | 0x8)) && *p == 't');
+            bool drop = ((flags & 0x1) && (*p == 'm' || *p == 's')) || ((flags & 0x2) && *p == 's') || ((flags & 0x4) && *p == 't');
             if (drop) {
                 while (o && trimmed[o - 1] != 'h' && trimmed[o - 1] != 'H' && trimmed[o - 1] != 'm' && trimmed[o - 1] != 's' && trimmed[o - 1] != 't' && trimmed[o - 1] != '\'') o--;
                 continue;
@@ -2437,7 +2445,7 @@ static WINAPI int tt_GetTimeFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
 { return time_format(tt_nls_from_lcid(lcid), flags, time, fmt, buf, len); }
 static WINAPI int tt_GetDateFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *d, const WCHAR *fmt, WCHAR *buf, int len, const WCHAR *cal)
 {
-    (void)cal;
+    if (cal) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     return date_format(tt_nls_from_name(loc), flags, d, fmt, buf, len);
 }
@@ -2448,7 +2456,8 @@ static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEM
 }
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {
-    if ((flags & ~0xC00000FFu) || (fmt && (flags & (0x1 | 0x2 | 0x8 | 0x80)))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    DWORD df = flags & (0x1u | 0x2u | 0x8u | 0x80u);
+    if ((flags & ~0xC00000FFu) || (fmt && df) || (df & (df - 1))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
     int n = tt_GetDateFormatW(lcid, flags, d, f, w, 512); free(f);
