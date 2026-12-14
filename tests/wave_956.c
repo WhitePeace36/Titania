@@ -171,6 +171,16 @@ static void test_files(const WCHAR *dir)
           "eof.bin still 0 bytes");
     CloseHandle(he);
 
+    /* Moving a directory onto a file inside itself must fail without deleting the target file */
+    WCHAR self_file[MAX_PATH];
+    swprintf(self_file, MAX_PATH, L"%ls\\keep.txt", f2);
+    put_file(self_file, "keep", 4);
+    CHECK(!MoveFileExW(f2, self_file, MOVEFILE_REPLACE_EXISTING),
+          "MoveFileExW(dir, dir\\file) unexpectedly succeeded");
+    CHECK(GetFileAttributesExW(self_file, GetFileExInfoStandard, &fad) && fad.nFileSizeLow == 4,
+          "dir\\keep.txt must survive failed self-move");
+    DeleteFileW(self_file);
+
     DeleteFileW(p);
     DeleteFileW(f1);
     RemoveDirectoryW(f2);
@@ -214,6 +224,13 @@ static void test_registry(void)
     disp = 0xDEADBEEFu;
     CHECK(pCK((HKEY)(uintptr_t)0xdeadbeefu, L"x", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, &disp) == ERROR_INVALID_HANDLE && disp == 0xDEADBEEFu,
           "bad hkey disp=0x%lx", (unsigned long)disp);
+
+    /* RegCreateKeyExW with sam=0 must fail with ERROR_ACCESS_DENIED without creating a phantom key */
+    hk = NULL; disp = 0xDEADBEEFu;
+    CHECK(pCK(hr, L"phantom_sam0", 0, NULL, 0, 0, NULL, &hk, &disp) == ERROR_ACCESS_DENIED &&
+          hk == NULL && disp == 0xDEADBEEFu, "create sam0");
+    CHECK(pOK(hr, L"phantom_sam0", 0, KEY_READ, &hk) == ERROR_FILE_NOT_FOUND && hk == NULL,
+          "phantom_sam0 must not exist");
 
     /* RegOpenKeyExW sam=0 & ACCESS_SYSTEM_SECURITY -> ERROR_ACCESS_DENIED */
     hk = NULL;

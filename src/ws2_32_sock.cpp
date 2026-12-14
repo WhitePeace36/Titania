@@ -239,7 +239,6 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     int min_len = r.s->family == AF_INET ? (int)sizeof(sockaddr_in) : r.s->family == AF_INET6 ? (int)sizeof(sockaddr_in6) : 2;
     if (len < min_len) return fault();
     if (wf && hf != r.s->family) { set_wsa(WSAEAFNOSUPPORT); return SOCKET_ERROR; }
-    if ((hf == AF_INET && len < (int)sizeof(sockaddr_in)) || (hf == AF_INET6 && len < (int)sizeof(sockaddr_in6))) return fault();
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     if (ss.ss_family == AF_INET6) {
         const auto *a6 = (const sockaddr_in6 *)&ss;

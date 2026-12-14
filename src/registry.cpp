@@ -2982,6 +2982,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         }
     }
     if (!create && (!sub || !*sub) && is_predefined(parent)) { *out = parent; return ERROR_SUCCESS; }
+    if (create && !want && tt_reg_depth > 0 && tt_reg_app) { *out = nullptr; return ERROR_ACCESS_DENIED; }
     Key *k = nullptr;
     bool created = false;
     LONG r;

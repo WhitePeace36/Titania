@@ -510,7 +510,6 @@ typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ don
                                         DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
 static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t progress, void *data, BOOL *cancel)
 {
-    if (flags & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!a || !b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
     if (h1 == INVALID_HANDLE_VALUE) return FALSE;
@@ -574,8 +573,10 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
 }
 static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, nullptr, nullptr, nullptr); }
 static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, nullptr, nullptr, nullptr); }
-static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { tt::U8 x(a), y(b); return copy_file(x, y, f, p, d, c); }
-static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { tt::AU x(a, tt_file_cp()), y(b, tt_file_cp()); return copy_file(x, y, f, p, d, c); }
+static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
+{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::U8 x(a), y(b); return copy_file(x, y, f, p, d, c); }
+static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
+{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::AU x(a, tt_file_cp()), y(b, tt_file_cp()); return copy_file(x, y, f, p, d, c); }
 /* CopyFile2: CopyFileEx with an HRESULT; the COPYFILE2 progress callback is not called (no chunks reported) */
 typedef struct { DWORD dwSize, dwCopyFlags; BOOL *pfCancel; void *pProgressRoutine, *pvCallbackContext; } COPYFILE2_EXTENDED_PARAMETERS_;
 static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMETERS_ *ep)

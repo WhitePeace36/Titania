@@ -1853,7 +1853,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     opt.inherit = inherit != 0;
     std::vector<HANDLE> job_list;
     if (flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) {
-        if (!si || !tt_mem_readable(si, sizeof(STARTUPINFOW_)) || si->cb != sizeof(STARTUPINFOW_) + sizeof(void *)) {
+        if (!si || !tt_mem_readable(si, sizeof(STARTUPINFOW_)) || si->cb != sizeof(STARTUPINFOW_) + sizeof(void *) ||
+            !tt_mem_readable((const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
