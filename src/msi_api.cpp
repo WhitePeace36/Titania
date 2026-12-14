@@ -191,21 +191,42 @@ static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
 
 /* ------------------------------------------------------------------ views */
 
+static void snapshot_record_fields(const Record &src, Record &dst)
+{
+    tt::ScopedLock l(src.lock);
+    dst.f = src.f;
+}
+
 static WINAPI UINT tt_MsiViewExecute(DWORD hv, DWORD hrec)
 {
     if (DWORD rh = remote_of(hv, O_VIEW)) {
         Ptr<Record> params;
         if (hrec) { params = get<Record>(hrec, O_RECORD); if (!params) return ERROR_INVALID_HANDLE; }
-        return r_view_execute(rh, params.get());
+        if (params) {
+            Record copy(params->count());
+            snapshot_record_fields(*params.get(), copy);
+            return r_view_execute(rh, &copy);
+        }
+        return r_view_execute(rh, nullptr);
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
     Ptr<Record> params;
     if (hrec) { params = get<Record>(hrec, O_RECORD); if (!params) return ERROR_INVALID_HANDLE; }
-    v->results.clear();
-    v->pos = 0;
-    UINT r = sql_execute(v->db.get(), *v->q, params.get(), &v->results);
-    v->executed = r == ERROR_SUCCESS;
+    std::unique_ptr<Record> pcopy;
+    if (params) {
+        pcopy = std::make_unique<Record>(params->count());
+        snapshot_record_fields(*params.get(), *pcopy);
+    }
+    std::vector<Ptr<Record>> new_results;
+    UINT r = sql_execute(v->db.get(), *v->q, pcopy.get(), &new_results);
+    if (r != ERROR_SUCCESS) new_results.clear();
+    {
+        tt::ScopedLock vl(v->lock);
+        v->results.swap(new_results);
+        v->pos = 0;
+        v->executed = r == ERROR_SUCCESS;
+    }
     return r ? (UINT)E_FUNCTION_FAILED : (UINT)ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
@@ -215,9 +236,15 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
     *phrec = 0;
-    if (!v->executed || !v->q || !sql_is_select(*v->q)) return E_FUNCTION_FAILED;
-    if (v->pos >= v->results.size()) { v->pos = 0; return ERROR_NO_MORE_ITEMS; }
-    Record *src = v->results[v->pos++].get();
+    Ptr<Record> src;
+    size_t row_pos = 0;
+    {
+        tt::ScopedLock vl(v->lock);
+        if (!v->executed || !v->q || !sql_is_select(*v->q)) return E_FUNCTION_FAILED;
+        if (v->pos >= v->results.size()) { v->pos = 0; return ERROR_NO_MORE_ITEMS; }
+        src = v->results[v->pos++];
+        row_pos = v->pos;
+    }
     if (!src) return E_FUNCTION_FAILED;
     Ptr<Record> rec(new (std::nothrow) Record(src->count()));
     if (!rec) return 14 /* ERROR_OUTOFMEMORY */;
@@ -226,7 +253,7 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
     rec->row_keep = src->row_keep;
     rec->table = src->table;
     rec->join_rows = src->join_rows;
-    if (rec->f[0].k == Field::NUL) rec->f[0] = Field::of((int)v->pos);
+    if (rec->f[0].k == Field::NUL) rec->f[0] = Field::of((int)row_pos);
     *phrec = handle_new(rec.get());
     return ERROR_SUCCESS;
 }
@@ -235,9 +262,13 @@ static WINAPI UINT tt_MsiViewClose(DWORD hv)
     if (DWORD rh = remote_of(hv, O_VIEW)) return r_view_close(rh);
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
-    v->results.clear();
-    v->pos = 0;
-    v->executed = false;
+    std::vector<Ptr<Record>> doomed;
+    {
+        tt::ScopedLock vl(v->lock);
+        doomed.swap(v->results);
+        v->pos = 0;
+        v->executed = false;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
@@ -272,6 +303,7 @@ static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)
     if (!rec) return (mode < -1 || mode > 11) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE;
     if (mode < -1 || mode > 11) return ERROR_INVALID_DATA;
     if (rh) return r_view_modify(rh, mode, rec.get());
+    tt::ScopedLock rl(rec->lock);
     if ((mode == 0 || mode == 2) && !rec->row && rec->join_rows.empty()) return E_FUNCTION_FAILED;   /* not a fetched record */
     return view_modify(v.get(), mode, rec.get());
 }
@@ -297,14 +329,15 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
             if (sql_single_table(*v->q, &t, v->db.get()) && v->last_error_col < (int)t->cols.size())
                 col = t->cols[v->last_error_col].name;
         }
-        UINT cr = copy_out_w(col, buf, len);
-        if (cr == ERROR_MORE_DATA || cr == ERROR_SUCCESS) {
-            v->last_error = 0;
-            v->last_error_col = -1;
-        }
-        if (cr == ERROR_MORE_DATA) return -2;   /* MSIDBERROR_MOREDATA */
-        if (cr) return -3;
     }
+    UINT cr = copy_out_w(col, buf, len);
+    if (cr == ERROR_MORE_DATA || cr == ERROR_SUCCESS) {
+        tt::ScopedLock l(v->db->lock);
+        v->last_error = 0;
+        v->last_error_col = -1;
+    }
+    if (cr == ERROR_MORE_DATA) return -2;   /* MSIDBERROR_MOREDATA */
+    if (cr) return -3;
     return err;
 }
 static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
@@ -329,14 +362,15 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
             if (sql_single_table(*v->q, &t, v->db.get()) && v->last_error_col < (int)t->cols.size())
                 col = t->cols[v->last_error_col].name;
         }
-        UINT cr = copy_out_a(col, buf, len);
-        if (cr == ERROR_MORE_DATA || cr == ERROR_SUCCESS) {
-            v->last_error = 0;
-            v->last_error_col = -1;
-        }
-        if (cr == ERROR_MORE_DATA) return -2;
-        if (cr) return -3;
     }
+    UINT cr = copy_out_a(col, buf, len);
+    if (cr == ERROR_MORE_DATA || cr == ERROR_SUCCESS) {
+        tt::ScopedLock l(v->db->lock);
+        v->last_error = 0;
+        v->last_error_col = -1;
+    }
+    if (cr == ERROR_MORE_DATA) return -2;
+    if (cr) return -3;
     return err;
 }
 
@@ -347,13 +381,16 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
     if (DWORD rh = remote_of(hdb, O_DB)) return r_primary_keys(rh, table, phrec);
     Ptr<Database> db = db_of(hdb);
     if (!db) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(db->lock);
-    Table *t = db->table(table);
-    if (!t) return E_INVALID_TABLE;
-    Ptr<Record> r(new Record(t->nkeys()));
-    r->f[0] = Field::of(table);
-    UINT k = 1;
-    for (auto &c : t->cols) if (c.type & T_KEY) r->f[k++] = Field::of(c.name);
+    Ptr<Record> r;
+    {
+        tt::ScopedLock l(db->lock);
+        Table *t = db->table(table);
+        if (!t) return E_INVALID_TABLE;
+        r = Ptr<Record>(new Record(t->nkeys()));
+        r->f[0] = Field::of(table);
+        UINT k = 1;
+        for (auto &c : t->cols) if (c.type & T_KEY) r->f[k++] = Field::of(c.name);
+    }
     *phrec = handle_new(r.get());
     return ERROR_SUCCESS;
 }
@@ -415,6 +452,7 @@ static WINAPI int tt_MsiRecordGetInteger(DWORD h, UINT i)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r || !r->in(i)) return NULLINT;
+    tt::ScopedLock l(r->lock);
     return r->f[i].integer();
 }
 static WINAPI UINT tt_MsiRecordSetInteger(DWORD h, UINT i, int v)
@@ -422,6 +460,7 @@ static WINAPI UINT tt_MsiRecordSetInteger(DWORD h, UINT i, int v)
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(r->lock);
     r->f[i] = Field::of(v);
     return ERROR_SUCCESS;
 }
@@ -429,6 +468,7 @@ static UINT record_string(DWORD h, UINT i, ustr &s)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock l(r->lock);
     if (r->in(i) && (r->f[i].k == Field::STREAM || r->f[i].k == Field::STORAGE)) return 1804;   /* ERROR_INVALID_DATATYPE */
     s = r->str(i);
     return ERROR_SUCCESS;
@@ -454,6 +494,7 @@ static UINT record_set_string(DWORD h, UINT i, const ustr &s)
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(r->lock);
     r->f[i] = Field::of(s);
     return ERROR_SUCCESS;
 }
@@ -471,12 +512,14 @@ static WINAPI BOOL tt_MsiRecordIsNull(DWORD h, UINT i)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return FALSE;
+    tt::ScopedLock l(r->lock);
     return r->null(i);
 }
 static WINAPI UINT tt_MsiRecordClearData(DWORD h)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock l(r->lock);
     for (auto &f : r->f) f = Field();
     return ERROR_SUCCESS;
 }
@@ -484,6 +527,7 @@ static WINAPI UINT tt_MsiRecordDataSize(DWORD h, UINT i)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r || !r->in(i)) return 0;
+    tt::ScopedLock l(r->lock);
     const Field &f = r->f[i];
     switch (f.k) {
     case Field::INT: return sizeof(int);
@@ -494,22 +538,38 @@ static WINAPI UINT tt_MsiRecordDataSize(DWORD h, UINT i)
 }
 static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len)
 {
-    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!len || !tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
-    Field &f = r->f[i];
-    if (f.null()) { *len = 0; return ERROR_SUCCESS; }   /* Windows: an empty field reads as nothing */
-    if (f.k == Field::STORAGE) { *len = 0; return E_INVALID_DATA; }   /* _Storages.Data is a storage, not a readable stream */
-    if (f.k != Field::STREAM || !f.blob) return 1804;      /* ERROR_INVALID_DATATYPE */
-    if (__atomic_load_n(&f.blob->deleted, __ATOMIC_ACQUIRE)) { *len = 0; return ERROR_SUCCESS; }
-    size_t total = f.blob->data.size();
-    if (!buf) { *len = (DWORD)(total - std::min(total, f.rpos)); return ERROR_SUCCESS; }
-    size_t n = std::min<size_t>(*len, total - std::min(total, f.rpos));
-    if (n) memcpy(buf, f.blob->data.data() + f.rpos, n);
-    f.rpos += n;
-    *len = (DWORD)n;
-    return ERROR_SUCCESS;
+    DWORD req = buf ? *len : 0;
+    std::shared_ptr<Blob> blob;
+    size_t pos = 0, n = 0;
+    DWORD out_len = 0;
+    UINT rc = ERROR_SUCCESS;
+    {
+        tt::ScopedLock l(r->lock);
+        Field &f = r->f[i];
+        if (f.null()) { out_len = 0; rc = ERROR_SUCCESS; }   /* Windows: an empty field reads as nothing */
+        else if (f.k == Field::STORAGE) { out_len = 0; rc = E_INVALID_DATA; }   /* _Storages.Data is a storage, not a readable stream */
+        else if (f.k != Field::STREAM || !f.blob) return 1804;      /* ERROR_INVALID_DATATYPE */
+        else if (__atomic_load_n(&f.blob->deleted, __ATOMIC_ACQUIRE)) { out_len = 0; rc = ERROR_SUCCESS; }
+        else {
+            blob = f.blob;
+            size_t total = blob->data.size();
+            pos = std::min(total, f.rpos);
+            if (!buf) {
+                out_len = (DWORD)(total - pos);
+            } else {
+                n = std::min<size_t>(req, total - pos);
+                f.rpos = pos + n;
+                out_len = (DWORD)n;
+            }
+        }
+    }
+    if (buf && n) memcpy(buf, blob->data.data() + pos, n);
+    *len = out_len;
+    return rc;
 }
 static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
 {
@@ -517,6 +577,7 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     if (!r) return ERROR_INVALID_HANDLE;
     if (i == 0 || !r->in(i)) return ERROR_INVALID_PARAMETER;
     if (reset) {
+        tt::ScopedLock l(r->lock);
         if (r->f[i].k != Field::STREAM) return ERROR_INVALID_PARAMETER;
         r->f[i].rpos = 0;
         return ERROR_SUCCESS;
@@ -543,7 +604,10 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     }
     close(fd);
     Field f; f.k = Field::STREAM; f.blob = b;
-    r->f[i] = f;
+    {
+        tt::ScopedLock l(r->lock);
+        r->f[i] = std::move(f);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiRecordSetStreamW(DWORD h, UINT i, const WCHAR *path)
@@ -564,16 +628,18 @@ static WINAPI UINT tt_MsiFormatRecordW(DWORD hinst, DWORD hrec, WCHAR *buf, DWOR
 {
     Ptr<Record> r = get<Record>(hrec, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
+    Record copy(r->count());
+    snapshot_record_fields(*r.get(), copy);
     if (DWORD rh = remote_of(hinst, O_PACKAGE)) {
         ustr s;
-        UINT e = r_format_record(rh, r.get(), s);
+        UINT e = r_format_record(rh, &copy, s);
         if (e) return e;
         if (buf && !len) return ERROR_INVALID_PARAMETER;
         return copy_out_w(s, buf, len);
     }
     Package *p = hinst ? package_of(hinst) : nullptr;
     if (hinst && !p) return ERROR_INVALID_HANDLE;
-    ustr s = format_record(p, *r.get());
+    ustr s = format_record(p, copy);
     if (p) package_release(p);
     if (buf && !len) return ERROR_INVALID_PARAMETER;
     return copy_out_w(s, buf, len);
@@ -582,16 +648,18 @@ static WINAPI UINT tt_MsiFormatRecordA(DWORD hinst, DWORD hrec, char *buf, DWORD
 {
     Ptr<Record> r = get<Record>(hrec, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
+    Record copy(r->count());
+    snapshot_record_fields(*r.get(), copy);
     if (DWORD rh = remote_of(hinst, O_PACKAGE)) {
         ustr s;
-        UINT e = r_format_record(rh, r.get(), s);
+        UINT e = r_format_record(rh, &copy, s);
         if (e) return e;
         if (buf && !len) return ERROR_INVALID_PARAMETER;
         return copy_out_a(s, buf, len);
     }
     Package *p = hinst ? package_of(hinst) : nullptr;
     if (hinst && !p) return ERROR_INVALID_HANDLE;
-    ustr s = format_record(p, *r.get());
+    ustr s = format_record(p, copy);
     if (p) package_release(p);
     if (buf && !len) return ERROR_INVALID_PARAMETER;
     return copy_out_a(s, buf, len);

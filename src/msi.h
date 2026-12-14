@@ -142,8 +142,9 @@ struct Record : Obj {
     struct Table *table = nullptr;
     std::vector<std::pair<ustr, std::shared_ptr<struct Row>>> join_rows;
     DWORD host = 0;                       /* custom action server: the installer's handle of the fetched record */
+    mutable pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     explicit Record(size_t n = 0) : Obj(O_RECORD), f(n + 1) {}
-    ~Record() override { if (host && record_host_release) record_host_release(host); }
+    ~Record() override { if (host && record_host_release) record_host_release(host); pthread_mutex_destroy(&lock); }
     UINT count() const { return (UINT)f.size() - 1; }
     bool in(UINT i) const { return i < f.size(); }
     ustr str(UINT i) const { return in(i) ? f[i].str() : ustr(); }
@@ -292,7 +293,9 @@ struct View : Obj {
     bool executed = false;
     int last_error_col = -1;
     UINT last_error = 0;    /* MSIDBERROR */
+    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     View() : Obj(O_VIEW) {}
+    ~View() override { pthread_mutex_destroy(&lock); }
 };
 UINT sql_prepare(Database *db, const ustr &sql, std::shared_ptr<Query> &q);
 UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<Record>> *out);

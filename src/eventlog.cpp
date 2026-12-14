@@ -540,48 +540,65 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
     Use u(h);
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock pl(e->m);
-    LogFile f;
-    if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
-    DWORD oldest = f.h.OldestRecordNumber, end = f.h.CurrentRecordNumber;   /* records [oldest, end) */
-    DWORD at;
-    if (seek) {
-        if (offset < oldest || offset >= end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        at = offset;
-    } else {
-        if (!e->started) {
-            at = fwd ? oldest : (end > oldest ? end - 1 : 0);
-        } else if (fwd == e->last_fwd) {
-            at = e->next;
+    std::vector<uint8_t> local_buf;
+    DWORD err = 0, out_needed = 0;
+    {
+        tt::ScopedLock pl(e->m);
+        LogFile f;
+        if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
+        DWORD oldest = f.h.OldestRecordNumber, end = f.h.CurrentRecordNumber;   /* records [oldest, end) */
+        DWORD at;
+        if (seek) {
+            if (offset < oldest || offset >= end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            at = offset;
         } else {
-            at = fwd ? (e->next + 1) : (e->next > 0 ? e->next - 1 : 0);
+            if (!e->started) {
+                at = fwd ? oldest : (end > oldest ? end - 1 : 0);
+            } else if (fwd == e->last_fwd) {
+                at = e->next;
+            } else {
+                at = fwd ? (e->next + 1) : (e->next > 0 ? e->next - 1 : 0);
+            }
+            if (at < oldest && fwd) at = oldest;   /* the oldest went (cleared, overwritten) */
         }
-        if (at < oldest && fwd) at = oldest;   /* the oldest went (cleared, overwritten) */
+        if (at < oldest || at >= end) { tt_set_last_error(ERROR_HANDLE_EOF_); return FALSE; }
+        DWORD off;
+        if (!f.locate(at, e->started ? e->next : 0, e->next_off, &off)) { tt_set_last_error(ERROR_EVENTLOG_FILE_CORRUPT_); return FALSE; }
+        DWORD done = 0, r = at;
+        std::vector<uint8_t> v, a;
+        for (;;) {
+            if (!f.record_at(off, r, &v)) { if (done) break; err = ERROR_EVENTLOG_FILE_CORRUPT_; break; }
+            if (ansi && !to_ansi(v, &a)) { if (done) break; err = ERROR_EVENTLOG_FILE_CORRUPT_; break; }
+            const std::vector<uint8_t> &out = ansi ? a : v;
+            if (out.size() > size - done) {
+                if (!done) {
+                    out_needed = (DWORD)out.size();
+                    err = ERROR_INSUFFICIENT_BUFFER;
+                    e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off;
+                }
+                break;
+            }
+            local_buf.insert(local_buf.end(), out.begin(), out.end());
+            done += (DWORD)out.size();
+            if (fwd) { off += (DWORD)v.size(); if (++r >= end) break; }
+            else { if (r-- == oldest) break; DWORD tail; if (!pread_all(f.fd, &tail, 4, off - 4) || tail > off - f.h.StartOffset) break; off -= tail; }
+        }
+        if (!err) { e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off; }
     }
-    if (at < oldest || at >= end) { tt_set_last_error(ERROR_HANDLE_EOF_); return FALSE; }
-    DWORD off;
-    if (!f.locate(at, e->started ? e->next : 0, e->next_off, &off)) { tt_set_last_error(ERROR_EVENTLOG_FILE_CORRUPT_); return FALSE; }
-    DWORD done = 0, r = at;
-    std::vector<uint8_t> v, a;
-    for (;;) {
-        if (!f.record_at(off, r, &v)) { if (done) break; tt_set_last_error(ERROR_EVENTLOG_FILE_CORRUPT_); return FALSE; }
-        if (ansi && !to_ansi(v, &a)) { if (done) break; tt_set_last_error(ERROR_EVENTLOG_FILE_CORRUPT_); return FALSE; }
-        const std::vector<uint8_t> &out = ansi ? a : v;
-        if (out.size() > size - done) {
-            if (!done) { *read = 0; *needed = (DWORD)out.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off; return FALSE; }
-            break;
-        }
-        if (!tt_mem_writable((uint8_t *)buf + done, out.size())) {
+    if (err == ERROR_INSUFFICIENT_BUFFER) {
+        *read = 0; *needed = out_needed;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (err) { tt_set_last_error(err); return FALSE; }
+    if (!local_buf.empty()) {
+        if (!tt_mem_writable(buf, local_buf.size())) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        memcpy((uint8_t *)buf + done, out.data(), out.size());
-        done += (DWORD)out.size();
-        if (fwd) { off += (DWORD)v.size(); if (++r >= end) break; }
-        else { if (r-- == oldest) break; DWORD tail; if (!pread_all(f.fd, &tail, 4, off - 4) || tail > off - f.h.StartOffset) break; off -= tail; }
+        memcpy(buf, local_buf.data(), local_buf.size());
     }
-    e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off;
-    *read = done; *needed = 0;
+    *read = (DWORD)local_buf.size(); *needed = 0;
     return TRUE;
 }
 }

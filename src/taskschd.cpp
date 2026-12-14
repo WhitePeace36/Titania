@@ -570,24 +570,31 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     HRESULT gs(const char *leaf, BSTR *out)
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *n = find(p.root, path(leaf));
-        *out = n ? bstr(n->text) : nullptr;
+        bool has = false;
+        std::string text;
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *n = find(p.root, path(leaf))) { has = true; text = n->text; }
+        }
+        *out = has ? bstr(text) : nullptr;
         return S_OK;
     }
     HRESULT ps(const char *leaf, BSTR v)
     {
+        std::string s = v ? u8(v) : "";
         tt::ScopedLock l(tree_lock);
         if (!v) remove(p.root, path(leaf));
-        else set_text(p.root, path(leaf), u8(v));
+        else set_text(p.root, path(leaf), s);
         return S_OK;
     }
     HRESULT gb(const char *leaf, bool def, VARIANT_BOOL *out)
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
         bool v = def;
-        if (Node *n = find(p.root, path(leaf))) parse_bool(n->text, &v);
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *n = find(p.root, path(leaf))) parse_bool(n->text, &v);
+        }
         *out = v ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
@@ -595,9 +602,13 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     template <class T> HRESULT gi(const char *leaf, int def, T *out)
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *n = find(p.root, path(leaf));
-        *out = (T)(n ? atoi(n->text.c_str()) : def);
+        T val;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *n = find(p.root, path(leaf));
+            val = (T)(n ? atoi(n->text.c_str()) : def);
+        }
+        *out = val;
         return S_OK;
     }
     HRESULT pi(const char *leaf, int v) { tt::ScopedLock l(tree_lock); set_text(p.root, path(leaf), std::to_string(v)); return S_OK; }
@@ -605,10 +616,12 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     template <class T> HRESULT ge(const char *leaf, const char *const *names, int n, int def, T *out)
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
         int v = def;
-        if (Node *x = find(p.root, path(leaf)))
-            for (int i = 0; i < n; i++) if (names[i] && x->text == names[i]) v = i;
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *x = find(p.root, path(leaf)))
+                for (int i = 0; i < n; i++) if (names[i] && x->text == names[i]) v = i;
+        }
         *out = (T)v;
         return S_OK;
     }
@@ -623,29 +636,37 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     HRESULT gattr(const char *a, BSTR *out)
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *n = p.pre.empty() ? p.root : find(p.root, p.pre.substr(0, p.pre.size() - 1));
-        const std::string *v = n ? attr(n, a) : nullptr;
-        *out = v ? bstr(*v) : nullptr;
+        bool has = false;
+        std::string text;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *n = p.pre.empty() ? p.root : find(p.root, p.pre.substr(0, p.pre.size() - 1));
+            const std::string *v = n ? attr(n, a) : nullptr;
+            if (v) { has = true; text = *v; }
+        }
+        *out = has ? bstr(text) : nullptr;
         return S_OK;
     }
     HRESULT pattr(const char *a, BSTR v)
     {
+        std::string s = v ? u8(v) : "";
         tt::ScopedLock l(tree_lock);
         Node *n = p.pre.empty() ? p.root : find(p.root, p.pre.substr(0, p.pre.size() - 1), true);
         if (!v) { for (size_t i = 0; i < n->attrs.size(); i++) if (n->attrs[i].first == a) { n->attrs.erase(n->attrs.begin() + (long)i); break; } }
-        else set_attr(n, a, u8(v));
+        else set_attr(n, a, s);
         return S_OK;
     }
     /* a bit mask as child elements (days of the week, months, ...) */
     HRESULT gmask(const char *leaf, const char *const *names, int n, short *out)
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
         int m = 0;
-        if (Node *x = find(p.root, path(leaf)))
-            for (Node *k : x->kids)
-                for (int i = 0; i < n; i++) if (k->name == names[i] || (names[i][0] == '#' && k->name == "Day" && k->text == names[i] + 1)) m |= 1 << i;
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *x = find(p.root, path(leaf)))
+                for (Node *k : x->kids)
+                    for (int i = 0; i < n; i++) if (k->name == names[i] || (names[i][0] == '#' && k->name == "Day" && k->text == names[i] + 1)) m |= 1 << i;
+        }
         *out = (short)m;
         return S_OK;
     }
@@ -667,9 +688,13 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     HRESULT gxml(const char *elem, BSTR *out)
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *n = find(p.root, epath(elem));
-        *out = bstr(n ? write_xml(n, false) : "<" + std::string(elem) + " />");
+        std::string xml;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *n = find(p.root, epath(elem));
+            xml = n ? write_xml(n, false) : "<" + std::string(elem) + " />";
+        }
+        *out = bstr(xml);
         return S_OK;
     }
     HRESULT pxml(const char *elem, BSTR xml)
@@ -865,9 +890,13 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
     HRESULT WINAPI get_Compatibility(int *v) override
     {
         if (!v) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        const std::string *ver = attr(p.root, "version");
-        *v = ver && ver->size() == 3 && (*ver)[0] == '1' ? (*ver)[2] - '0' : 2;
+        int val;
+        {
+            tt::ScopedLock l(tree_lock);
+            const std::string *ver = attr(p.root, "version");
+            val = ver && ver->size() == 3 && (*ver)[0] == '1' ? (*ver)[2] - '0' : 2;
+        }
+        *v = val;
         return S_OK;
     }
     HRESULT WINAPI put_Compatibility(int v) override
@@ -923,7 +952,17 @@ struct RepetitionPattern final : Part<RepetitionPattern, IRepetitionPattern_> {
 template <class Self, class Base> struct TriggerT : Part<Self, Base> {
     TriggerT(Node *n) : Part<Self, Base>(n, "") {}
     HRESULT tqi(const GUID &iid, void **out, const GUID *own) { return this->part_qi(iid, out, { &IID_IDispatch_, &IID_ITrigger_, own }); }
-    HRESULT WINAPI get_Type(int *v) override { if (!v) return E_POINTER; tt::ScopedLock l(tree_lock); *v = trigger_type(this->p.root); return S_OK; }
+    HRESULT WINAPI get_Type(int *v) override
+    {
+        if (!v) return E_POINTER;
+        int t;
+        {
+            tt::ScopedLock l(tree_lock);
+            t = trigger_type(this->p.root);
+        }
+        *v = t;
+        return S_OK;
+    }
     HRESULT WINAPI get_Id(BSTR *v) override { return this->gattr("id", v); }
     HRESULT WINAPI put_Id(BSTR v) override { return this->pattr("id", v); }
     HRESULT WINAPI get_Repetition(IRepetitionPattern_ **out) override { if (!out) return E_POINTER; auto *r = new (std::nothrow) RepetitionPattern(this->p.root, "Repetition/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
@@ -1015,16 +1054,29 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
     static const GUID &iid() { return IID_IMonthlyTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IMonthlyTrigger_); }
-    HRESULT WINAPI get_DaysOfMonth(LONG *v) override { short s; HRESULT hr = gmask("ScheduleByMonth/DaysOfMonth", DOM_NAMES, 31, &s); if (!hr && v) { int m = 0; tt::ScopedLock l(tree_lock); if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth")) for (Node *k : x->kids) { int d = atoi(k->text.c_str()); if (d >= 1 && d <= 31) m |= 1 << (d - 1); } *v = m; } return v ? hr : E_POINTER; }
+    HRESULT WINAPI get_DaysOfMonth(LONG *v) override
+    {
+        if (!v) return E_POINTER;
+        int m = 0;
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth"))
+                for (Node *k : x->kids) { int d = atoi(k->text.c_str()); if (d >= 1 && d <= 31) m |= 1 << (d - 1); }
+        }
+        *v = m;
+        return S_OK;
+    }
     HRESULT WINAPI put_DaysOfMonth(LONG v) override { return pmask("ScheduleByMonth/DaysOfMonth", DOM_NAMES, 31, v); }
     HRESULT WINAPI get_MonthsOfYear(short *v) override { return gmask("ScheduleByMonth/Months", MONTH_NAMES, 12, v); }
     HRESULT WINAPI put_MonthsOfYear(short v) override { return pmask("ScheduleByMonth/Months", MONTH_NAMES, 12, v); }
     HRESULT WINAPI get_RunOnLastDayOfMonth(VARIANT_BOOL *v) override
     {
         if (!v) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
         bool last = false;
-        if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth")) for (Node *k : x->kids) if (k->text == "Last") last = true;
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth")) for (Node *k : x->kids) if (k->text == "Last") last = true;
+        }
         *v = last ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
@@ -1048,9 +1100,11 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
     HRESULT WINAPI get_WeeksOfMonth(short *v) override
     {
         if (!v) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
         int m = 0;
-        if (Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks")) for (Node *k : x->kids) { int w = atoi(k->text.c_str()); if (w >= 1 && w <= 4) m |= 1 << (w - 1); }
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks")) for (Node *k : x->kids) { int w = atoi(k->text.c_str()); if (w >= 1 && w <= 4) m |= 1 << (w - 1); }
+        }
         *v = (short)m;
         return S_OK;
     }
@@ -1067,9 +1121,11 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
     HRESULT WINAPI get_RunOnLastWeekOfMonth(VARIANT_BOOL *v) override
     {
         if (!v) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
         bool last = false;
-        if (Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks")) for (Node *k : x->kids) if (k->text == "Last") last = true;
+        {
+            tt::ScopedLock l(tree_lock);
+            if (Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks")) for (Node *k : x->kids) if (k->text == "Last") last = true;
+        }
         *v = last ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
@@ -1114,11 +1170,9 @@ IDispatch *wrap_trigger(Node *n)
 }
 
 /* the element of a numbered or id-named child of `list` (1-based, as the collections count) */
-Node *nth(Node *list, const VARIANT &index, size_t *pos)
+Node *nth_parsed(Node *list, LONG i, const std::string &name, size_t *pos)
 {
     if (!list) return nullptr;
-    LONG i; std::string name;
-    if (index_of(index, &i, &name)) return nullptr;
     for (size_t k = 0; k < list->kids.size(); k++) {
         if (name.empty() ? (LONG)k + 1 == i : (attr(list->kids[k], "id") && *attr(list->kids[k], "id") == name)) { if (pos) *pos = k; return list->kids[k]; }
     }
@@ -1132,18 +1186,26 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
     HRESULT WINAPI get_Count(LONG *v) override
     {
         if (!v) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *t = find(p.root, "Triggers");
-        *v = t ? (LONG)t->kids.size() : 0;
+        LONG cnt = 0;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *t = find(p.root, "Triggers");
+            cnt = t ? (LONG)t->kids.size() : 0;
+        }
+        *v = cnt;
         return S_OK;
     }
     HRESULT WINAPI get_Item(LONG i, IDispatch **out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *t = find(p.root, "Triggers");
-        if (!t || i < 1 || (size_t)i > t->kids.size()) return E_INVALIDARG;
-        *out = wrap_trigger(t->kids[(size_t)i - 1]);
+        IDispatch *item = nullptr;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *t = find(p.root, "Triggers");
+            if (!t || i < 1 || (size_t)i > t->kids.size()) return E_INVALIDARG;
+            item = wrap_trigger(t->kids[(size_t)i - 1]);
+        }
+        *out = item;
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
@@ -1178,21 +1240,27 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         case TT_SESSION: name = "SessionStateChangeTrigger"; break;
         default: *out = nullptr; return E_INVALIDARG;
         }
-        tt::ScopedLock l(tree_lock);
-        Node *n = node_new(name);
-        if (sched) {
-            Node *s = find(n, sched, true);
-            if (type == TT_DAILY) set_text(s, "DaysInterval", "1");
-            if (type == TT_WEEKLY) set_text(s, "WeeksInterval", "1");
+        IDispatch *item = nullptr;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *n = node_new(name);
+            if (sched) {
+                Node *s = find(n, sched, true);
+                if (type == TT_DAILY) set_text(s, "DaysInterval", "1");
+                if (type == TT_WEEKLY) set_text(s, "WeeksInterval", "1");
+            }
+            insert(find(p.root, "Triggers", true), n);
+            item = wrap_trigger(n);
         }
-        insert(find(p.root, "Triggers", true), n);
-        *out = wrap_trigger(n);
+        *out = item;
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
     {
+        LONG idx = 0; std::string name;
+        if (index_of(index, &idx, &name)) return E_INVALIDARG;
         tt::ScopedLock l(tree_lock);
-        Node *n = nth(find(p.root, "Triggers"), index, nullptr);
+        Node *n = nth_parsed(find(p.root, "Triggers"), idx, name, nullptr);
         if (!n) return E_INVALIDARG;
         detach(n);
         return S_OK;
@@ -1250,18 +1318,26 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     HRESULT WINAPI get_Count(LONG *v) override
     {
         if (!v) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *t = find(p.root, "Actions");
-        *v = t ? (LONG)t->kids.size() : 0;
+        LONG cnt = 0;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *t = find(p.root, "Actions");
+            cnt = t ? (LONG)t->kids.size() : 0;
+        }
+        *v = cnt;
         return S_OK;
     }
     HRESULT WINAPI get_Item(LONG i, IDispatch **out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *t = find(p.root, "Actions");
-        if (!t || i < 1 || (size_t)i > t->kids.size()) return E_INVALIDARG;
-        *out = wrap_action(t->kids[(size_t)i - 1]);
+        IDispatch *item = nullptr;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *t = find(p.root, "Actions");
+            if (!t || i < 1 || (size_t)i > t->kids.size()) return E_INVALIDARG;
+            item = wrap_action(t->kids[(size_t)i - 1]);
+        }
+        *out = item;
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
@@ -1285,18 +1361,29 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         if (!out) return E_POINTER;
         const char *name = type == ACTION_EXEC ? "Exec" : type == ACTION_COM ? "ComHandler" : type == ACTION_EMAIL ? "SendEmail" : type == ACTION_MESSAGE ? "ShowMessage" : nullptr;
         if (!name) { *out = nullptr; return E_INVALIDARG; }
-        tt::ScopedLock l(tree_lock);
-        Node *list = find(p.root, "Actions", true);
-        if (list->kids.size() >= 32) { *out = nullptr; return (HRESULT)0x8004131D; }   /* SCHED_E_TOO_MANY_NODES */
-        Node *n = node_new(name);
-        list->kids.push_back(n); n->parent = list;
-        *out = wrap_action(n);
+        IDispatch *item = nullptr;
+        bool too_many = false;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *list = find(p.root, "Actions", true);
+            if (list->kids.size() >= 32) {
+                too_many = true;
+            } else {
+                Node *n = node_new(name);
+                list->kids.push_back(n); n->parent = list;
+                item = wrap_action(n);
+            }
+        }
+        if (too_many) { *out = nullptr; return (HRESULT)0x8004131D; }   /* SCHED_E_TOO_MANY_NODES */
+        *out = item;
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
     {
+        LONG idx = 0; std::string name;
+        if (index_of(index, &idx, &name)) return E_INVALIDARG;
         tt::ScopedLock l(tree_lock);
-        Node *n = nth(find(p.root, "Actions"), index, nullptr);
+        Node *n = nth_parsed(find(p.root, "Actions"), idx, name, nullptr);
         if (!n) return E_INVALIDARG;
         detach(n);
         return S_OK;
@@ -1306,18 +1393,24 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     HRESULT WINAPI get_Context(BSTR *v) override
     {
         if (!v) return E_POINTER;
-        tt::ScopedLock l(tree_lock);
-        Node *a = find(p.root, "Actions");
-        const std::string *c = a ? attr(a, "Context") : nullptr;
-        *v = c ? bstr(*c) : nullptr;
+        bool has = false;
+        std::string text;
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *a = find(p.root, "Actions");
+            const std::string *c = a ? attr(a, "Context") : nullptr;
+            if (c) { has = true; text = *c; }
+        }
+        *v = has ? bstr(text) : nullptr;
         return S_OK;
     }
     HRESULT WINAPI put_Context(BSTR v) override
     {
+        std::string s = v ? u8(v) : "";
         tt::ScopedLock l(tree_lock);
         Node *a = find(p.root, "Actions", true);
         if (!v) { for (size_t i = 0; i < a->attrs.size(); i++) if (a->attrs[i].first == "Context") { a->attrs.erase(a->attrs.begin() + (long)i); break; } }
-        else set_attr(a, "Context", u8(v));
+        else set_attr(a, "Context", s);
         return S_OK;
     }
 };
@@ -1349,12 +1442,10 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         TriggerCollection *tc = nullptr;
         {
             tt::ScopedLock l(tree_lock);
-            if (!triggers_) {
-                triggers_ = new (std::nothrow) TriggerCollection(p.root, "");
-                if (!triggers_) { *out = nullptr; return E_OUTOFMEMORY; }
-            }
+            if (!triggers_) triggers_ = new (std::nothrow) TriggerCollection(p.root, "");
             tc = triggers_;
         }
+        if (!tc) { *out = nullptr; return E_OUTOFMEMORY; }
         tc->AddRef();
         *out = tc;
         return S_OK;
@@ -1397,7 +1488,17 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         insert(p.root, from ? node_clone(from) : node_new("Actions"));
         return S_OK;
     }
-    HRESULT WINAPI get_XmlText(BSTR *v) override { if (!v) return E_POINTER; tt::ScopedLock l(tree_lock); *v = bstr(write_xml(p.root)); return S_OK; }
+    HRESULT WINAPI get_XmlText(BSTR *v) override
+    {
+        if (!v) return E_POINTER;
+        std::string xml;
+        {
+            tt::ScopedLock l(tree_lock);
+            xml = write_xml(p.root);
+        }
+        *v = bstr(xml);
+        return S_OK;
+    }
     HRESULT WINAPI put_XmlText(BSTR xml) override
     {
         if (!xml) return E_INVALIDARG;

@@ -34,6 +34,8 @@ struct FDI {
     uint32_t magic;
     alloc_t alloc; free_t free; open_t open; rw_t read, write; close_t close; seek_t seek;
     ERF_ *erf;
+    int in_copy;
+    bool destroyed;
 };
 const uint32_t FDI_MAGIC = 0x46444954;   /* "TIDF" */
 
@@ -51,18 +53,19 @@ enum { fdintCABINET_INFO, fdintPARTIAL_FILE, fdintCOPY_FILE, fdintCLOSE_FILE_INF
 
 void set_erf(FDI *f, int oper)
 {
-    if (!f || !f->erf) return;
+    if (!f || f->destroyed || !f->erf) return;
     f->erf->oper = oper; f->erf->type = 0; f->erf->error = TRUE;
 }
 /* a cabinet read through the caller's handle (offsets relative to where it was positioned) */
-void cab_on_handle(tt_cab &c, FDI *f, INT_PTR hf, LONG base)
+void cab_on_handle(tt_cab &c, seek_t sk, rw_t rd, INT_PTR hf, LONG base)
 {
-    c.read = [f, hf, base](uint64_t off, void *buf, size_t n) {
-        if (f->seek(hf, (LONG)(base + off), 0 /* SEEK_SET */) == -1) return false;
+    c.read = [sk, rd, hf, base](uint64_t off, void *buf, size_t n) {
+        if (base < 0 || off > (uint64_t)INT32_MAX - (uint64_t)base) return false;
+        if (sk(hf, (LONG)((uint64_t)base + off), 0 /* SEEK_SET */) == -1) return false;
         uint8_t *p = (uint8_t *)buf;
         while (n) {
             UINT chunk = n > 0x10000 ? 0x10000 : (UINT)n;
-            UINT r = f->read(hf, p, chunk);
+            UINT r = rd(hf, p, chunk);
             /* a short read is the end of the program's data: no read at it (bug: one more, the GW2 crash class) */
             if (r == 0 || r == (UINT)-1 || r > chunk) return false;
             p += r; n -= r;
@@ -71,7 +74,19 @@ void cab_on_handle(tt_cab &c, FDI *f, INT_PTR hf, LONG base)
         return true;
     };
 }
-FDI *fdi_of(void *h) { FDI *f = (FDI *)h; return f && f->magic == FDI_MAGIC ? f : nullptr; }
+FDI *fdi_of(void *h)
+{
+    if (!h || !tt_mem_readable(h, sizeof(FDI))) return nullptr;
+    FDI *f = (FDI *)h;
+    return f->magic == FDI_MAGIC ? f : nullptr;
+}
+/* defers FDIDestroy's free until active FDICopy/FDIIsCabinet callbacks unwind */
+struct FdiUse {
+    FDI *f;
+    free_t fr;
+    explicit FdiUse(FDI *f_) : f(f_), fr(f_->free) { f->in_copy++; }
+    ~FdiUse() { if (--f->in_copy == 0 && f->destroyed) fr(f); }
+};
 
 } // namespace
 
@@ -82,6 +97,7 @@ static CDECL void *tt_FDICreate(alloc_t a, free_t fr, open_t op, rw_t rd, rw_t w
     FDI *f = (FDI *)a(sizeof(FDI));
     if (!f) { if (erf) { erf->oper = FDIERROR_ALLOC_FAIL; erf->type = 0; erf->error = TRUE; } return nullptr; }
     f->magic = FDI_MAGIC; f->alloc = a; f->free = fr; f->open = op; f->read = rd; f->write = wr; f->close = cl; f->seek = sk; f->erf = erf;
+    f->in_copy = 0; f->destroyed = false;
     return f;
 }
 static CDECL BOOL tt_FDIDestroy(void *h)
@@ -89,21 +105,28 @@ static CDECL BOOL tt_FDIDestroy(void *h)
     FDI *f = fdi_of(h);
     if (!f) return FALSE;
     tt::kill_magic(f->magic);
-    f->free(f);
+    if (f->in_copy > 0) {
+        f->destroyed = true;
+        return TRUE;
+    }
+    free_t fr = f->free;
+    fr(f);
     return TRUE;
 }
 static CDECL BOOL tt_FDIIsCabinet(void *h, INT_PTR hf, FDICABINETINFO_ *info)
 {
     FDI *f = fdi_of(h);
     if (!f) return FALSE;
-    if (!info || !f->seek || !f->read) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
+    FdiUse use(f);
+    seek_t sk = f->seek; rw_t rd = f->read;
+    if (!info || !sk || !rd) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
     DWORD saved_err = tt_get_last_error();
-    LONG base = f->seek(hf, 0, 1 /* SEEK_CUR */);
+    LONG base = sk(hf, 0, 1 /* SEEK_CUR */);
     if (base < 0) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
     tt_cab c;
-    cab_on_handle(c, f, hf, base);
+    cab_on_handle(c, sk, rd, hf, base);
     bool ok = c.open();
-    f->seek(hf, base, 0);
+    sk(hf, base, 0);
     tt_set_last_error(saved_err);
     if (!ok) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
     info->cbCabinet = (LONG)c.size; info->cFolders = (USHORT)c.folders.size(); info->cFiles = (USHORT)c.files.size();
@@ -116,18 +139,20 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
     (void)flags; (void)decrypt;
     FDI *f = fdi_of(h);
     if (!f) return FALSE;
-    if (!cabinet || !notify || !f->open || !f->read || !f->close || !f->seek) { set_erf(f, FDIERROR_CABINET_NOT_FOUND); return FALSE; }
+    FdiUse use(f);
+    open_t op = f->open; rw_t rd = f->read, wr = f->write; close_t cl = f->close; seek_t sk = f->seek;
+    if (!cabinet || !notify || !op || !rd || !cl || !sk) { set_erf(f, FDIERROR_CABINET_NOT_FOUND); return FALSE; }
     std::string path = std::string(cabpath ? cabpath : "") + cabinet;
-    INT_PTR hf = f->open((char *)path.c_str(), 0x8000 /* _O_BINARY | _O_RDONLY */, 0x0180 /* _S_IREAD | _S_IWRITE */);
+    INT_PTR hf = op((char *)path.c_str(), 0x8000 /* _O_BINARY | _O_RDONLY */, 0x0180 /* _S_IREAD | _S_IWRITE */);
     if (hf == -1) { set_erf(f, FDIERROR_CABINET_NOT_FOUND); return FALSE; }
     tt_cab c;
-    cab_on_handle(c, f, hf, 0);
-    if (!c.open()) { f->close(hf); set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
+    cab_on_handle(c, sk, rd, hf, 0);
+    if (!c.open()) { cl(hf); set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
     FDINOTIFICATION_ n = {};
     std::string next = c.next_cab, cpath = cabpath ? cabpath : "", empty;
     n.psz1 = (char *)next.c_str(); n.psz2 = (char *)empty.c_str(); n.psz3 = (char *)cpath.c_str();
     n.pv = user; n.setID = c.set_id; n.iCabinet = c.index;
-    if (notify(fdintCABINET_INFO, &n) == -1) { f->close(hf); set_erf(f, FDIERROR_USER_ABORT); return FALSE; }
+    if (notify(fdintCABINET_INFO, &n) == -1) { cl(hf); set_erf(f, FDIERROR_USER_ABORT); return FALSE; }
     std::vector<INT_PTR> handles(c.files.size(), 0);
     std::vector<bool> started(c.files.size());
     bool abort = false, target_error = false;
@@ -145,7 +170,7 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
     bool ok = c.extract([&](size_t i, const uint8_t *d, size_t len, bool last) {
         if (!started[i]) { announce(i); if (abort) return false; }
         INT_PTR fh = handles[i];
-        if (fh && len && (!f->write || f->write(fh, (void *)d, (UINT)len) != (UINT)len)) { target_error = true; return false; }
+        if (fh && len && (!wr || wr(fh, (void *)d, (UINT)len) != (UINT)len)) { target_error = true; return false; }
         if (last && fh) {
             const tt_cab_file &cf = c.files[i];
             FDINOTIFICATION_ m = {};
@@ -157,8 +182,8 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         }
         return true;
     });
-    for (INT_PTR fh : handles) if (fh && fh != -1) f->close(fh);
-    f->close(hf);
+    for (INT_PTR fh : handles) if (fh && fh != -1) cl(fh);
+    cl(hf);
     if (!ok) {
         set_erf(f, abort ? FDIERROR_USER_ABORT : target_error ? FDIERROR_TARGET_FILE : c.error.find("compress") != std::string::npos ? FDIERROR_BAD_COMPR_TYPE : FDIERROR_CORRUPT_CABINET);
         if (!c.error.empty()) tt_log("cabinet: %s: %s\n", path.c_str(), c.error.c_str());

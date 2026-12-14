@@ -2222,3 +2222,14 @@ src/dinput.cpp            ^(dinput|wave_982|wave_997)\b
 src/xinput.cpp            ^(xinput|gameinput|wave_982|wave_997)\b
 src/mfdxgi.cpp            ^(mfplat|mfwriter|mfengine|wave_846|wave_995|wave_997)\b
 src/vulkan.cpp            ^(vkinfo|vkclear|vk_rswap_timing_504|wave_997)\b
+
+tests/wave_1000.c         ^wave_1000\b
+src/taskschd.cpp          ^(tasksched|wave_1000)\b
+src/wmi.cpp               ^(wmi|wave_1000)\b
+src/msi.h                 ^(msi|msi_patch|wave_979|wave_1000)\b
+src/msi_api.cpp           ^(msi|msi_patch|wave_979|wave_1000)\b
+src/msi_db.cpp            ^(msi|msi_patch|wave_979|wave_1000)\b
+src/msi_package.cpp       ^(msi|msi_patch|wave_979|wave_1000)\b
+src/msi_product.cpp       ^(msi|msi_patch|wave_979|wave_1000)\b
+src/eventlog.cpp          ^(eventlog|wave_1000)\b
+src/cabinet.cpp           ^(msi|wave_1000)\b

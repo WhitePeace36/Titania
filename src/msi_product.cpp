@@ -1037,9 +1037,13 @@ static WINAPI void *tt_MsiSetExternalUIA(void *handler, DWORD filter, void *ctx)
 static WINAPI UINT tt_MsiSetExternalUIRecord(void *handler, DWORD filter, void *ctx, void **prev)
 {
     if (prev && !tt_mem_writable(prev, sizeof(*prev))) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(ui_lock);
-    if (prev) *prev = ui.rec_handler;
-    ui.rec_handler = handler; ui.rec_filter = filter; ui.rec_context = ctx;
+    void *old = nullptr;
+    {
+        tt::ScopedLock l(ui_lock);
+        old = ui.rec_handler;
+        ui.rec_handler = handler; ui.rec_filter = filter; ui.rec_context = ctx;
+    }
+    if (prev) *prev = old;
     return ERROR_SUCCESS;
 }
 static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path, bool check_create = false)

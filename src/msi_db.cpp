@@ -776,7 +776,9 @@ Table *Database::table(const ustr &name)
             for (size_t c = 0; c < w.size(); c++) alt += is_string(t->cols[c].type) && !is_binary(t->cols[c].type) ? 2 : w[c];
             if (d.size() % alt == 0) { rs = alt; ref = 2; for (size_t c = 0; c < w.size(); c++) if (is_string(t->cols[c].type) && !is_binary(t->cols[c].type)) w[c] = 2; }
         }
+        constexpr size_t MAX_TABLE_ROWS = 1u << 20;
         size_t nrows = rs ? d.size() / rs : 0;
+        if (nrows > MAX_TABLE_ROWS) return nullptr;
         t->rows.reserve(nrows);
         for (size_t r = 0; r < nrows; r++) { auto row = std::make_shared<Row>(); row->v.resize(t->cols.size()); t->rows.push_back(row); }
         size_t base = 0;

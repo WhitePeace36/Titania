@@ -4290,35 +4290,39 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_feature_cost(rh, fw, tree, state, cost);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(p->lock);
-    if (!p->features.count(fw)) return E_UNKNOWN_FEATURE;
-    std::set<ustr> feats;
-    feats.insert(fw);
-    if (tree == 1 /* MSICOSTTREE_CHILDREN */) {
-        bool added = true;
-        while (added) {
-            added = false;
-            for (const auto &kv : p->features)
-                if (!kv.second.parent.empty() && feats.count(kv.second.parent) && feats.insert(kv.first).second) added = true;
+    int out_cost = 0;
+    {
+        tt::ScopedLock l(p->lock);
+        if (!p->features.count(fw)) return E_UNKNOWN_FEATURE;
+        std::set<ustr> feats;
+        feats.insert(fw);
+        if (tree == 1 /* MSICOSTTREE_CHILDREN */) {
+            bool added = true;
+            while (added) {
+                added = false;
+                for (const auto &kv : p->features)
+                    if (!kv.second.parent.empty() && feats.count(kv.second.parent) && feats.insert(kv.first).second) added = true;
+            }
+        } else if (tree == 2 /* MSICOSTTREE_PARENTS */) {
+            ustr cur = fw;
+            for (int depth = 0; depth < 32; depth++) {
+                auto it = p->features.find(cur);
+                if (it == p->features.end() || it->second.parent.empty()) break;
+                cur = it->second.parent;
+                if (!feats.insert(cur).second) break;
+            }
         }
-    } else if (tree == 2 /* MSICOSTTREE_PARENTS */) {
-        ustr cur = fw;
-        for (int depth = 0; depth < 32; depth++) {
-            auto it = p->features.find(cur);
-            if (it == p->features.end() || it->second.parent.empty()) break;
-            cur = it->second.parent;
-            if (!feats.insert(cur).second) break;
+        int64_t total = 0;
+        for (const auto &ckv : p->comps) {
+            bool in_feat = false;
+            for (const auto &fn : ckv.second.features) if (feats.count(fn)) { in_feat = true; break; }
+            if (!in_feat) continue;
+            if (ckv.second.installed != IS_LOCAL && state != IS_LOCAL && state != IS_DEFAULT) continue;
+            total += comp_cost_sectors(p.get(), ckv.first);
         }
+        out_cost = total > INT_MAX ? INT_MAX : (int)total;
     }
-    int64_t total = 0;
-    for (const auto &ckv : p->comps) {
-        bool in_feat = false;
-        for (const auto &fn : ckv.second.features) if (feats.count(fn)) { in_feat = true; break; }
-        if (!in_feat) continue;
-        if (ckv.second.installed != IS_LOCAL && state != IS_LOCAL && state != IS_DEFAULT) continue;
-        total += comp_cost_sectors(p.get(), ckv.first);
-    }
-    *cost = total > INT_MAX ? INT_MAX : (int)total;
+    *cost = out_cost;
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiGetFeatureCostA(DWORD h, const char *f, int tree, int state, int *cost)
@@ -4343,8 +4347,12 @@ static UINT enum_comp_costs(DWORD h, const ustr *comp, DWORD idx, int state, ust
     if (idx) return ERROR_NO_MORE_ITEMS;
     drive_out = u"C:";
     if (p && comp && !comp->empty()) {
-        tt::ScopedLock l(p->lock);
-        *cost = comp_cost_sectors(p.get(), *comp);
+        int c = 0;
+        {
+            tt::ScopedLock l(p->lock);
+            c = comp_cost_sectors(p.get(), *comp);
+        }
+        *cost = c;
         *temp = 0;
     } else {
         *cost = 0;
@@ -4388,12 +4396,19 @@ static WINAPI UINT tt_MsiGetFeatureInfoW(DWORD h, const WCHAR *f, DWORD *attrs, 
     if ((title && tlen && *tlen == 0) || (help && hlen && *hlen == 0)) return ERROR_INVALID_PARAMETER;
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(p->lock);
-    auto it = p->features.find(fw);
-    if (it == p->features.end()) return E_UNKNOWN_FEATURE;
-    if (attrs) *attrs = (DWORD)it->second.attrs;
-    UINT rt = tlen ? copy_out_w(it->second.title, title, tlen) : ERROR_SUCCESS;
-    UINT rh = hlen ? copy_out_w(it->second.description, help, hlen) : ERROR_SUCCESS;
+    DWORD a = 0;
+    ustr ttl, desc;
+    {
+        tt::ScopedLock l(p->lock);
+        auto it = p->features.find(fw);
+        if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+        a = (DWORD)it->second.attrs;
+        if (tlen) ttl = it->second.title;
+        if (hlen) desc = it->second.description;
+    }
+    if (attrs) *attrs = a;
+    UINT rt = tlen ? copy_out_w(ttl, title, tlen) : ERROR_SUCCESS;
+    UINT rh = hlen ? copy_out_w(desc, help, hlen) : ERROR_SUCCESS;
     return rt ? rt : rh;
 }
 static WINAPI UINT tt_MsiGetFeatureInfoA(DWORD h, const char *f, DWORD *attrs, char *title, DWORD *tlen, char *help, DWORD *hlen)
@@ -4407,12 +4422,20 @@ static WINAPI UINT tt_MsiGetFeatureInfoA(DWORD h, const char *f, DWORD *attrs, c
     if ((title && tlen && *tlen == 0) || (help && hlen && *hlen == 0)) return ERROR_INVALID_PARAMETER;
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(p->lock);
-    auto it = p->features.find(ansi_to_u16(fa.c_str()));
-    if (it == p->features.end()) return E_UNKNOWN_FEATURE;
-    if (attrs) *attrs = (DWORD)it->second.attrs;
-    UINT rt = tlen ? copy_out_a(it->second.title, title, tlen) : ERROR_SUCCESS;
-    UINT rh = hlen ? copy_out_a(it->second.description, help, hlen) : ERROR_SUCCESS;
+    ustr fw = ansi_to_u16(fa.c_str());
+    DWORD a = 0;
+    ustr ttl, desc;
+    {
+        tt::ScopedLock l(p->lock);
+        auto it = p->features.find(fw);
+        if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+        a = (DWORD)it->second.attrs;
+        if (tlen) ttl = it->second.title;
+        if (hlen) desc = it->second.description;
+    }
+    if (attrs) *attrs = a;
+    UINT rt = tlen ? copy_out_a(ttl, title, tlen) : ERROR_SUCCESS;
+    UINT rh = hlen ? copy_out_a(desc, help, hlen) : ERROR_SUCCESS;
     return rt ? rt : rh;
 }
 static WINAPI UINT tt_MsiGetFeatureValidStatesW(DWORD h, const WCHAR *f, DWORD *states)
@@ -4422,13 +4445,16 @@ static WINAPI UINT tt_MsiGetFeatureValidStatesW(DWORD h, const WCHAR *f, DWORD *
     ustr fw;
     if (!probe_wstr(f, fw) || !states || !tt_mem_writable(states, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(p->lock);
-    auto it = p->features.find(fw);
-    if (it == p->features.end()) return E_UNKNOWN_FEATURE;
-    int a = it->second.attrs;
-    DWORD mask = (1u << IS_LOCAL) | (1u << IS_SOURCE);
-    if (!(a & 16)) mask |= (1u << IS_ABSENT);          /* msidbFeatureAttributesUIDisallowAbsent = 16 */
-    if (!(a & 8))  mask |= (1u << IS_ADVERTISED);      /* msidbFeatureAttributesDisallowAdvertise = 8 */
+    DWORD mask = 0;
+    {
+        tt::ScopedLock l(p->lock);
+        auto it = p->features.find(fw);
+        if (it == p->features.end()) return E_UNKNOWN_FEATURE;
+        int a = it->second.attrs;
+        mask = (1u << IS_LOCAL) | (1u << IS_SOURCE);
+        if (!(a & 16)) mask |= (1u << IS_ABSENT);          /* msidbFeatureAttributesUIDisallowAbsent = 16 */
+        if (!(a & 8))  mask |= (1u << IS_ADVERTISED);      /* msidbFeatureAttributesDisallowAdvertise = 8 */
+    }
     *states = mask;
     return ERROR_SUCCESS;
 }
