@@ -2725,6 +2725,7 @@ static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt
     DWORD in_path_cap = in_path ? uc->dwUrlPathLength : 0;
     WCHAR *in_extra = uc->lpszExtraInfo;
     DWORD in_extra_cap = in_extra ? uc->dwExtraInfoLength : 0;
+    bool want_extra = in_extra || uc->dwExtraInfoLength;
     const DWORD kEsc = 0x80000000u; /* ICU_ESCAPE */
     DWORD crack_flags = (flags & kEsc) ? (flags & ~kEsc) : flags;
     DWORD e = tt_crack_url(url, n, crack_flags, uc, true);
@@ -2733,12 +2734,15 @@ static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt
             tt_url_components<WCHAR> pu = {};
             pu.dwStructSize = sizeof pu;
             if (in_path) pu.dwUrlPathLength = 1;
-            if (in_extra) pu.dwExtraInfoLength = 1;
+            if (want_extra) pu.dwExtraInfoLength = 1;
             if (tt_crack_url(url, n, 0, &pu, true) == 0) {
                 auto esc_need = [&](WCHAR *buf, DWORD cap, const WCHAR *src, DWORD slen, DWORD &out_len) {
-                    if (!buf || !src || out_len <= cap) return;
+                    if (!buf || !src) return;
                     std::u16string s((const char16_t *)src, slen), esc;
-                    if (winhttp_escape_u16(s, esc) && cap < esc.size() + 1) out_len = (DWORD)esc.size() + 1;
+                    if (winhttp_escape_u16(s, esc) && cap < esc.size() + 1) {
+                        if (cap > 0) buf[0] = 0;
+                        out_len = (DWORD)esc.size() + 1;
+                    }
                 };
                 esc_need(in_path, in_path_cap, pu.lpszUrlPath, pu.dwUrlPathLength, uc->dwUrlPathLength);
                 esc_need(in_extra, in_extra_cap, pu.lpszExtraInfo, pu.dwExtraInfoLength, uc->dwExtraInfoLength);
@@ -2758,7 +2762,12 @@ static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt
             if (!buf || !len) return true;
             std::u16string src((const char16_t *)buf, len), esc;
             if (!winhttp_escape_u16(src, esc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-            if (cap < esc.size() + 1) { len = (DWORD)esc.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return false; }
+            if (cap < esc.size() + 1) {
+                if (cap > 0) buf[0] = 0;
+                len = (DWORD)esc.size() + 1;
+                tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return false;
+            }
             memcpy(buf, esc.data(), esc.size() * sizeof(WCHAR));
             buf[esc.size()] = 0;
             len = (DWORD)esc.size();

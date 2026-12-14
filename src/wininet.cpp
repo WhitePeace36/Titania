@@ -2274,8 +2274,13 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
     bool needs_host = scheme == "http" || scheme == "https" || scheme == "ftp" || scheme == "gopher";
     if ((winhttp || needs_host) && (!p.authority || p.host[1] == p.host[0]))
         return winhttp ? 12005 /* ERROR_WINHTTP_INVALID_URL */ : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+    /* WinINet "file://...": no host; the path is all after "file://" (pointers), or a DOS/UNC path in a buffer */
+    size_t fstart = p.scheme[1] + 3, fdrive = fstart + (fstart < n && url[fstart] == '/');
+    bool is_file_sl = !winhttp && scheme == "file" && fstart <= n && !url_cmp_ascii(url + p.scheme[1], "://");
+    bool file_drive = is_file_sl && fdrive + 1 < n &&
+                      (unsigned)url[fdrive] < 128 && isalpha((int)url[fdrive]) && (url[fdrive + 1] == ':' || url[fdrive + 1] == '|');
     unsigned port_val = 0;
-    bool has_port = p.port[1] > p.port[0];
+    bool has_port = !is_file_sl && p.port[1] > p.port[0];
     if (has_port) {
         for (size_t i = p.port[0]; i < p.port[1]; i++) {
             if (url[i] < '0' || url[i] > '9') return 12005;   /* ERROR_INTERNET_INVALID_URL / ERROR_WINHTTP_INVALID_URL */
@@ -2283,41 +2288,36 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
             if (port_val > 65535u) return 12005;
         }
     }
-    /* WinINet "file://...": no host; the path is all after "file://" (pointers), or a DOS/UNC path in a buffer */
-    size_t fstart = p.scheme[1] + 3, fdrive = fstart + (fstart < n && url[fstart] == '/');
-    bool is_file_sl = !winhttp && scheme == "file" && fstart <= n && !url_cmp_ascii(url + p.scheme[1], "://");
-    bool file_drive = is_file_sl && fdrive + 1 < n &&
-                      (unsigned)url[fdrive] < 128 && isalpha((int)url[fdrive]) && (url[fdrive + 1] == ':' || url[fdrive + 1] == '|');
     size_t path_extra[2] = { p.path[0], p.extra[1] > p.extra[0] ? p.extra[1] : p.path[1] };
     bool merge = !uc->lpszExtraInfo && !uc->dwExtraInfoLength;
     const size_t none[2] = { fstart, fstart };
     const size_t fpath[2] = { fstart, p.path[1] };
-    auto build_file_buf = [&]() {
-        std::vector<C> v;
+    std::vector<C> file_buf;
+    if (is_file_sl && uc->lpszUrlPath) {
         if (file_drive) {
             bool dec = url[fstart] == '/';
             for (size_t i = fdrive; i < p.path[1]; i++) {
                 if (dec && url[i] == '%' && i + 2 < p.path[1] && (unsigned)url[i + 1] < 128 && (unsigned)url[i + 2] < 128 &&
                     isxdigit((int)url[i + 1]) && isxdigit((int)url[i + 2])) {
-                    char hx[3] = { (char)url[i + 1], (char)url[i + 2], 0 }; v.push_back((C)strtol(hx, nullptr, 16)); i += 2;
-                } else v.push_back(url[i] == '/' ? (C)'\\' : url[i]);
+                    char hx[3] = { (char)url[i + 1], (char)url[i + 2], 0 }; file_buf.push_back((C)strtol(hx, nullptr, 16)); i += 2;
+                } else file_buf.push_back(url[i] == '/' ? (C)'\\' : url[i]);
             }
-            size_t k = v.size();   /* a final "." or ".." segment names a directory: "C:\a\..\" */
-            if ((k >= 2 && v[k - 1] == '.' && v[k - 2] == '\\') || (k >= 3 && v[k - 1] == '.' && v[k - 2] == '.' && v[k - 3] == '\\'))
-                v.push_back((C)'\\');
+            size_t k = file_buf.size();   /* a final "." or ".." segment names a directory: "C:\a\..\" */
+            if ((k >= 2 && file_buf[k - 1] == '.' && file_buf[k - 2] == '\\') ||
+                (k >= 3 && file_buf[k - 1] == '.' && file_buf[k - 2] == '.' && file_buf[k - 3] == '\\'))
+                file_buf.push_back((C)'\\');
         } else {
-            if (fstart < p.path[1] && url[fstart] != '/') { v.push_back((C)'\\'); v.push_back((C)'\\'); }
-            for (size_t i = fstart; i < p.path[1]; i++) v.push_back(url[i] == '/' ? (C)'\\' : url[i]);
+            if (fstart < p.path[1] && url[fstart] != '/') { file_buf.push_back((C)'\\'); file_buf.push_back((C)'\\'); }
+            for (size_t i = fstart; i < p.path[1]; i++) file_buf.push_back(url[i] == '/' ? (C)'\\' : url[i]);
         }
-        return v;
-    };
+    }
     /* WinINet without ICU_ESCAPE validates all caller buffers before mutating any buffer or length (Win11 26100) */
     bool is_inet_esc = !winhttp && (flags & 0x80000000u /* ICU_ESCAPE */) != 0;
     if (!winhttp && !is_inet_esc) {
         auto too_short = [](const C *ptr, DWORD len, size_t need) { return ptr && len < need; };
         const size_t *hc = is_file_sl ? none : p.host;
         const size_t *pc = is_file_sl ? fpath : (merge ? path_extra : p.path);
-        size_t pneed = (is_file_sl && uc->lpszUrlPath) ? build_file_buf().size() + 1 : (pc[1] - pc[0]) + 1;
+        size_t pneed = (is_file_sl && uc->lpszUrlPath) ? file_buf.size() + 1 : (pc[1] - pc[0]) + 1;
         if (too_short(uc->lpszScheme, uc->dwSchemeLength, (p.scheme[1] - p.scheme[0]) + 1) ||
             too_short(uc->lpszHostName, uc->dwHostNameLength, (hc[1] - hc[0]) + 1) ||
             too_short(uc->lpszUserName, uc->dwUserNameLength, (p.user[1] - p.user[0]) + 1) ||
@@ -2406,11 +2406,10 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
      * only and lost "?action=batchupdates": HTTP 400 from Microsoft's update service) */
     if (is_file_sl && uc->lpszUrlPath) {
         if (!(is_inet_esc && shortbuf)) {
-            std::vector<C> v = build_file_buf();
-            if (uc->dwUrlPathLength < v.size() + 1) {
+            if (uc->dwUrlPathLength < file_buf.size() + 1) {
                 if (uc->dwUrlPathLength > 0) uc->lpszUrlPath[0] = 0;
                 shortbuf = true;
-            } else { std::copy(v.begin(), v.end(), uc->lpszUrlPath); uc->lpszUrlPath[v.size()] = 0; uc->dwUrlPathLength = (DWORD)v.size(); }
+            } else { std::copy(file_buf.begin(), file_buf.end(), uc->lpszUrlPath); uc->lpszUrlPath[file_buf.size()] = 0; uc->dwUrlPathLength = (DWORD)file_buf.size(); }
         }
     } else if (is_file_sl) {
         put(uc->lpszUrlPath, uc->dwUrlPathLength, fpath, true);

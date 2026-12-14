@@ -143,13 +143,21 @@ static void test_crack_url(void)
     UCW_ uc;
     WCHAR sch[64], hst[64], pth[64], ext[64];
 
-    /* file:// UNC in WinINet: empty host, full path after file:// */
+    /* file:// UNC and backslash drive in WinINet: empty host, full path after file:// */
     memset(&uc, 0, sizeof uc);
     uc.dwStructSize = sizeof uc;
     uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = 1;
     CHECK(pInet(L"file://server/share/doc.txt", 0, 0, &uc) &&
           uc.nScheme == 5 && uc.dwHostNameLength == 0 && uc.dwUrlPathLength == 20,
           "InternetCrackUrlW file_unc ptr: h=%lu p=%lu", (unsigned long)uc.dwHostNameLength, (unsigned long)uc.dwUrlPathLength);
+
+    memset(&uc, 0, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    uc.lpszHostName = hst; uc.dwHostNameLength = 64;
+    uc.lpszUrlPath = pth; uc.dwUrlPathLength = 64;
+    CHECK(pInet(L"file://C:\\Windows\\notepad.exe", 0, 0, &uc) &&
+          uc.nScheme == 5 && uc.dwHostNameLength == 0 && !wcscmp(pth, L"C:\\Windows\\notepad.exe"),
+          "InternetCrackUrlW file_bslash_drive: ok=%lu p=%ls", (unsigned long)uc.dwUrlPathLength, pth);
 
     /* Bad port rejects in both WinINet and WinHTTP without mutating nScheme */
     for (int k = 0; k < 2; k++) {
@@ -215,6 +223,28 @@ static void test_crack_url(void)
     CHECK(!pHttp(L"http://example.com/a b/c?q=x y", 0, 0x80000000u, &uc) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
           uc.dwHostNameLength == 11 && uc.dwUrlPathLength == 9 && pth[0] == 0,
           "http escape_short plen=%lu", (unsigned long)uc.dwUrlPathLength);
+
+    /* WinHttpCrackUrl ICU_ESCAPE with pointer-mode ExtraInfo + short UrlPath must not merge ?q=... into path */
+    memset(pth, 0xA5, sizeof pth);
+    memset(&uc, 0, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    uc.lpszHostName = hst; uc.dwHostNameLength = 64;
+    uc.lpszUrlPath = pth; uc.dwUrlPathLength = 3;
+    uc.lpszExtraInfo = NULL; uc.dwExtraInfoLength = 1;
+    CHECK(!pHttp(L"http://example.com/a b/c?q=x y", 0, 0x80000000u, &uc) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+          uc.dwUrlPathLength == 9 && pth[0] == 0,
+          "http escape_short ptr-extra plen=%lu", (unsigned long)uc.dwUrlPathLength);
+
+    /* WinHttpCrackUrl ICU_ESCAPE where raw path fits (cap=7) but escaped path (len 8) does not */
+    memset(pth, 0xA5, sizeof pth);
+    memset(&uc, 0, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    uc.lpszHostName = hst; uc.dwHostNameLength = 64;
+    uc.lpszUrlPath = pth; uc.dwUrlPathLength = 7;
+    uc.lpszExtraInfo = ext; uc.dwExtraInfoLength = 64;
+    CHECK(!pHttp(L"http://example.com/a b/c?q=x y", 0, 0x80000000u, &uc) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+          uc.dwUrlPathLength == 9 && pth[0] == 0,
+          "http escape_mid plen=%lu", (unsigned long)uc.dwUrlPathLength);
 }
 
 static void test_shlwapi(void)
