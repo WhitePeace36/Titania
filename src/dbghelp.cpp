@@ -5666,18 +5666,15 @@ static uint32_t pe_partial_sum(const uint8_t *p, size_t n, uint32_t sum)
  * image's (HeaderSum = the checksum they carry), else NULL with HeaderSum 0 (CheckSum is computed either way) */
 static WINAPI void *tt_CheckSumMappedFile(void *base, DWORD len, DWORD *header_sum, DWORD *check_sum)
 {
-    if (!base || !header_sum || !check_sum) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (!base || !len || !header_sum || !check_sum) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     const uint8_t *b = (const uint8_t *)base;
     uint32_t sum = pe_partial_sum(b, len, 0);
     *header_sum = 0;
     void *nt = nullptr;
-    if ((len >= 0x40 || (len == 0 && tt_mem_readable(b, 0x40))) && b[0] == 'M' && b[1] == 'Z') {
+    if (len >= 0x40 && b[0] == 'M' && b[1] == 'Z') {
         uint32_t e = 0;
         memcpy(&e, b + 0x3C, sizeof e);
-        bool hdr_ok = len > 0
-            ? ((uint64_t)e + 24 + 0x44 <= len)
-            : (e >= 0x40 && e <= 0x10000000u && tt_mem_readable(b + e, 24 + 0x44));
-        if (hdr_ok && !memcmp(b + e, "PE\0\0", 4)) {
+        if ((uint64_t)e + 24 + 0x44 <= len && !memcmp(b + e, "PE\0\0", 4)) {
             const uint8_t *cs = b + e + 24 + 64;   /* OptionalHeader.CheckSum (PE32 and PE32+) */
             uint32_t stored = 0;
             memcpy(&stored, cs, sizeof stored);
@@ -5706,9 +5703,13 @@ static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_
     void *m = n ? mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0) : nullptr;
     close(fd);
     if (n && m == MAP_FAILED) return 2;
-    static const uint8_t empty = 0;
-    tt_CheckSumMappedFile(n ? m : (void *)&empty, (DWORD)n, header_sum, check_sum);
-    if (n) munmap(m, n);
+    if (n) {
+        tt_CheckSumMappedFile(m, (DWORD)n, header_sum, check_sum);
+        munmap(m, n);
+    } else {
+        *header_sum = 0;
+        *check_sum = 0;
+    }
     return 0;
 }
 static WINAPI DWORD tt_MapFileAndCheckSumA(const char *file, DWORD *header_sum, DWORD *check_sum)

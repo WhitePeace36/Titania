@@ -340,7 +340,7 @@ int main(int argc, char **argv)
         WCHAR tbuf[10];
         SetLastError(0);
         DWORD tn = pK32GMFW(hChild, c_fview, tbuf, 10);
-        CHECK(tn == 9 && tbuf[9] == 0 && !wcsncmp(tbuf, expected_fview, 9) &&
+        CHECK(tn == 10 && tbuf[9] == 0 && !wcsncmp(tbuf, expected_fview, 9) &&
               GetLastError() == ERROR_INSUFFICIENT_BUFFER,
               "K32GetMappedFileNameW truncation (n=%lu err=%lu)", (unsigned long)tn, (unsigned long)GetLastError());
 

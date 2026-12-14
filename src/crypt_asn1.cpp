@@ -2403,8 +2403,8 @@ struct oid_info_row { const char *oid; const char *name; DWORD group; DWORD algi
 /* groups: 1 hash, 2 encrypt, 3 public key, 4 signature, 5 RDN attribute, 6 extension/attribute, 7 enhanced key usage, 8 policy */
 const oid_info_row oid_table[] = {
     { "1.2.840.113549.2.5", "md5", 1, 0x8003, { 0, 0 } }, { "1.3.14.3.2.26", "sha1", 1, 0x8004, { 0, 0 } },
-    { "2.16.840.1.101.3.4.2.1", "sha256", 1, 0x800c, { 0, 0 } }, { "2.16.840.1.101.3.4.2.2", "sha384", 1, 0x800d, { 0, 0 } },
-    { "2.16.840.1.101.3.4.2.3", "sha512", 1, 0x800e, { 0, 0 } }, { "1.2.840.113549.2.2", "md2", 1, 0x8001, { 0, 0 } },
+    { "2.16.840.1.101.3.4.2.1", "sha256", 1, 0xffffffff, { 0, 0 } }, { "2.16.840.1.101.3.4.2.2", "sha384", 1, 0xffffffff, { 0, 0 } },
+    { "2.16.840.1.101.3.4.2.3", "sha512", 1, 0xffffffff, { 0, 0 } }, { "1.2.840.113549.2.2", "md2", 1, 0x8001, { 0, 0 } },
     { "1.2.840.113549.2.4", "md4", 1, 0x8002, { 0, 0 } }, { "1.3.14.3.2.18", "sha", 1, 0x8004, { 0, 0 } },
     { "1.2.840.113549.3.4", "rc4", 2, 0x6801, { 0, 0 } }, { "1.2.840.113549.3.2", "rc2", 2, 0x6602, { 0, 0 } }, { "1.3.14.3.2.7", "des", 2, 0x6601, { 0, 0 } },
     { "1.2.840.113549.3.7", "3des", 2, 0x6603, { 0, 0 } }, { "2.16.840.1.101.3.4.1.2", "aes128", 2, 0x660e, { 0, 0 } },
@@ -2451,6 +2451,7 @@ const oid_info_row oid_table[] = {
 namespace cr {
 const char *oid_from_algid(DWORD a)
 {
+    if (!a || a == 0xffffffffu || a == 0xfffffffeu) return nullptr;
     for (auto &r : oid_table) if ((r.group == 1 || r.group == 2 || r.group == 3) && r.algid == a) return r.oid;
     if (a == 0x2400) return "1.2.840.113549.1.1.1";   /* CALG_RSA_SIGN */
     return nullptr;
@@ -2465,6 +2466,9 @@ const char *rdn_short_name(const char *oid) { for (auto &r : oid_table) if (r.gr
 const EVP_MD *md_of_oid(const char *oid)
 {
     if (!oid) return nullptr;
+    if (!strcmp(oid, "2.16.840.1.101.3.4.2.1")) return EVP_sha256();
+    if (!strcmp(oid, "2.16.840.1.101.3.4.2.2")) return EVP_sha384();
+    if (!strcmp(oid, "2.16.840.1.101.3.4.2.3")) return EVP_sha512();
     if (!strcmp(oid, "1.2.840.10045.4.1")) return EVP_sha1();
     if (!strcmp(oid, "1.2.840.10045.4.3.2")) return EVP_sha256();
     if (!strcmp(oid, "1.2.840.10045.4.3.3")) return EVP_sha384();
@@ -2535,7 +2539,11 @@ void oid_init()
             e->info.ExtraInfo.pbData = (BYTE *)e->extra;
         } else if (r.group <= 3) {
             if (r.algid == 0xfffffffe) { cng = "CryptOIDInfoECCParameters"; cng2 = ""; }
-            else cng = cng_of(r.algid);
+            else if (r.algid == 0xffffffff) {
+                if (!strcmp(r.oid, "2.16.840.1.101.3.4.2.1")) cng = "SHA256";
+                else if (!strcmp(r.oid, "2.16.840.1.101.3.4.2.2")) cng = "SHA384";
+                else if (!strcmp(r.oid, "2.16.840.1.101.3.4.2.3")) cng = "SHA512";
+            } else cng = cng_of(r.algid);
         }
         if (cng) { e->cng = u2w(cng); e->info.pwszCNGAlgid = e->cng.data(); }
         if (cng2) { e->cng2 = u2w(cng2); e->info.pwszCNGExtraAlgid = e->cng2.data(); }
@@ -2546,7 +2554,7 @@ void oid_init()
 /* CryptFindOIDInfo: by OID string, name, algorithm id or CNG algorithm */
 static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWORD group)
 {
-    if (!key || keytype == 0 || keytype > 6) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+    if (!key || keytype == 0 || keytype > 6) return nullptr;
     pthread_once(&oid_once, oid_init);
     group &= 0xFFFF;   /* CRYPT_OID_INFO_OID_GROUP_BIT_LEN_MASK bits above */
     tt::ScopedLock lk(oid_info_lock);
@@ -2557,7 +2565,8 @@ static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWO
         switch (keytype) {
         case 1: m = key && !strcmp((const char *)key, e.info.pszOID); break;                       /* CRYPT_OID_INFO_OID_KEY */
         case 2: m = key && e.info.pwszName && !cr::wicmp((const WCHAR *)key, e.info.pwszName); break; /* NAME_KEY */
-        case 3: m = key && *(const DWORD *)key == e.info.Algid; break;                              /* ALGID_KEY */
+        case 3: { DWORD a = *(const DWORD *)key;
+                  m = e.info.dwGroupId >= 1 && e.info.dwGroupId <= 3 && a && a != 0xffffffffu && a != 0xfffffffeu && a == e.info.Algid; break; } /* ALGID_KEY */
         case 4: m = key && ((const DWORD *)key)[0] == e.info.Algid && e.info.ExtraInfo.cbData >= 4 &&
                     memcmp(e.info.ExtraInfo.pbData, (const DWORD *)key + 1, 4) == 0; break;         /* SIGN_KEY */
         case 5: m = key && e.info.pwszCNGAlgid && !cr::wicmp((const WCHAR *)key, e.info.pwszCNGAlgid); break; /* CNG_ALGID_KEY */

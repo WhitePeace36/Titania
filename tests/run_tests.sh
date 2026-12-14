@@ -2215,6 +2215,7 @@ run "wave_972 (Wave 972: CloseHandle frees FindFirstChangeNotification inotify w
 run "wave_977 (Wave 977: Deep Audit #9 B+C SHFileOperation/StrRet probes, printf bounds, freopen lock, SetProp/SetTimer destroy race)" "WAVE_977 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_977.exe
 run "wave_976 (Wave 976: Deep Audit #9 A RPC binding/cctx refcounting, pipe buffer tracking, COM FTM secret+entries & apt revoke weak-pinner wait, IsAccelerator clamp, InternalIrot probes)" "WAVE_976 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_976.exe
 run "wave_978 (Wave 978: Sweep Pack 19 Win11 parity across D2D1, GDI+, USP10, ComCtl32/Edit/ComboBox/ListView/RichEdit)" "WAVE_978 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_978.exe
+run "wave_979 (Wave 979: Sweep Pack 20 Win11 10.0.26100 parity across PropSys, DPAPI, Cert/OID, WinTrust, CredMan, LZ32, ImageHlp, PSAPI, MSI)" "WAVE_979 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_979.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

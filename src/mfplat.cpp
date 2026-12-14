@@ -1492,7 +1492,7 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
     case VT_UI4: case VT_UINT: *out = p->ulVal; return S_OK;
     case VT_I8: *out = p->hVal; return S_OK;
     case VT_UI8: *out = (LONGLONG)p->uhVal; *unsigned_big = p->uhVal > 0x7FFFFFFFFFFFFFFFull; return S_OK;
-    case VT_BOOL: *out = p->boolVal ? 1 : 0; return S_OK;
+    case VT_BOOL: *out = p->boolVal; return S_OK;
     case VT_R4: case VT_R8: {
         double d = p->vt == VT_R4 ? p->fltVal : p->dblVal;
         if (d >= 9.2233720368547758e18 || d < -9.2233720368547758e18) return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */

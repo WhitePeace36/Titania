@@ -1585,12 +1585,15 @@ static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DW
         return true;
     };
     bool found = h ? tt::with_module_by_addr(h, copy_base) : copy_base(tt_main_module);
-    if (!found) return set_error_ret(ERROR_MOD_NOT_FOUND, 0);
+    if (!found) return set_error_ret(ERROR_INVALID_HANDLE, 0);
     size_t l = name.size();
     if (!len) return 0;
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (l >= len) l = len - 1;
-    memcpy(buf, name.c_str(), l * 2); buf[l] = 0;
+    if (l >= len) {
+        memcpy(buf, name.c_str(), (len - 1) * 2); buf[len - 1] = 0;
+        return len;
+    }
+    memcpy(buf, name.c_str(), (l + 1) * 2);
     return (DWORD)l;
 }
 static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWORD len)
@@ -1601,10 +1604,14 @@ static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWO
             tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (!len) return 0;
+    if (!len) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    char *u = tt_w2acp(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
-    memcpy(buf, u, l); buf[l] = 0; free(u);
+    char *u = tt_w2acp(w, -1); size_t l = strlen(u);
+    if (l >= len) {
+        memcpy(buf, u, len - 1); buf[len - 1] = 0; free(u);
+        return len;
+    }
+    memcpy(buf, u, l + 1); free(u);
     return (DWORD)l;
 }
 static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
@@ -1706,7 +1713,7 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
         return true;
     };
     bool found = h ? tt::with_module_by_addr(h, copy_info) : copy_info(tt_main_module);
-    if (!found || !mi) return set_error_ret(found ? ERROR_INSUFFICIENT_BUFFER : ERROR_MOD_NOT_FOUND, FALSE);
+    if (!found || !mi) return set_error_ret(found ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_HANDLE, FALSE);
     *mi = info;
     return TRUE;
 }
@@ -3350,11 +3357,14 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
     if (st) return set_error_ret(conv(st), 0);
     DWORD len = (DWORD)(us->Length / sizeof(WCHAR));
     if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
-    DWORD n = len < size ? len : size - 1;
-    memcpy(buf, us->Buffer, n * sizeof(WCHAR)); buf[n] = 0;
-    if (n < len) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-    else tt_set_last_error(0);
-    return n;
+    if (len >= size) {
+        memcpy(buf, us->Buffer, (size - 1) * sizeof(WCHAR)); buf[size - 1] = 0;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return size;
+    }
+    memcpy(buf, us->Buffer, len * sizeof(WCHAR)); buf[len] = 0;
+    tt_set_last_error(0);
+    return len;
 }
 static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DWORD size)
 {
@@ -3362,11 +3372,16 @@ static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DW
     WCHAR w[2048]; DWORD n = tt_K32GetMappedFileNameW(p, addr, w, 2048);
     if (!n) return 0;
     if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
-    char *u = tt_w2acp(w, -1); DWORD l = (DWORD)strlen(u), c = l < size ? l : size - 1;
-    memcpy(buf, u, c); buf[c] = 0;
-    if (c < l) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    char *u = tt_w2acp(w, -1); DWORD l = (DWORD)strlen(u);
+    if (l >= size) {
+        memcpy(buf, u, size - 1); buf[size - 1] = 0;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        free(u);
+        return size;
+    }
+    memcpy(buf, u, l + 1);
     free(u);
-    return c;
+    return l;
 }
 /* PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress; VirtualAttributes }: bit 0 Valid (resident) */
 static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)

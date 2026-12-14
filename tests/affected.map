@@ -2079,3 +2079,15 @@ src/stdctrls.cpp          ^(dialog|user32ext|wave_978)\b
 src/combobox.cpp          ^(combobox|wave_978)\b
 src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_974|wave_978)\b
 src/richedit.cpp          ^(richedit|codepage_siblings_553|wave_866|wave_918|wave_929|wave_974|wave_978)\b
+
+tests/wave_979.c          ^wave_979\b
+src/propsys.cpp           ^(propsys|wave_856|wave_873|wave_938|wave_979)\b
+src/mfplat.cpp            ^(mfplat|propsys|wave_979)\b
+src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_979)\b
+src/crypt32.cpp           ^(crypt32|wave_979)\b
+src/crypt_asn1.cpp        ^(crypt32|p3_sec_442|wave_979)\b
+src/credman.cpp           ^(credman|wave_979)\b
+src/lzexpand.cpp          ^(files|wave_857|wave_874|wave_979)\b
+src/dbghelp.cpp           ^(dbghelp|wave_979)\b
+src/kernel32_ext.cpp      ^(kernelext|xproc_vm_mapped_name_511|wave_873|wave_979)\b
+src/msi_api.cpp           ^(msi|msi_patch|wave_979)\b

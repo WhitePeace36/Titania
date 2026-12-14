@@ -643,6 +643,7 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
         *desc = d;
     }
     out->cbData = clen; out->pbData = p;
+    tt_set_last_error(0 /* ERROR_SUCCESS */);
     return TRUE;
 }
 /* CryptProtectMemory: AES-256-CBC in place under a key of the process (SAME_PROCESS), or of the
@@ -654,9 +655,8 @@ void pm_init() { if (getrandom(pm_process_key, 32, 0) != 32) RAND_bytes(pm_proce
 BOOL protect_memory(void *p, DWORD n, DWORD flags, bool enc)
 {
     if (flags > 2 /* SAME_PROCESS 0, CROSS_PROCESS 1, SAME_LOGON 2 */) return fail(ERROR_INVALID_PARAMETER);
-    if (n % 16) return fail(ERROR_INVALID_PARAMETER);   /* CRYPTPROTECTMEMORY_BLOCK_SIZE */
-    if (!n) return TRUE;
-    if (!p) return fail(ERROR_INVALID_PARAMETER);
+    if (!n || (n % 16)) return fail(ERROR_INVALID_PARAMETER);   /* CRYPTPROTECTMEMORY_BLOCK_SIZE */
+    if (!p || !tt_mem_writable(p, n)) return fail(998 /* ERROR_NOACCESS */);
     unsigned char key[32], iv[16];
     if (!flags) { pthread_once(&pm_once, pm_init); memcpy(key, pm_process_key, 32); }
     else {
@@ -2095,6 +2095,8 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         }
         return finish(r, cat, true, &verified_signer_der);
     }
+    if (d->dwUnionChoice < 1 || d->dwUnionChoice > 5)
+        return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
     if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice)
         return finish((LONG)0x800B0100, kEmptyBytes, false, nullptr);   /* blobs, certs: not here */
     WINTRUST_FILE_INFO_ *fi = (WINTRUST_FILE_INFO_ *)d->pChoice;

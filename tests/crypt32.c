@@ -471,7 +471,9 @@ static void test_oid_info(void)
     CHECK(!CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)"1.2.3.4.5", 0));
     CHECK(!CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)szOID_COMMON_NAME, CRYPT_HASH_ALG_OID_GROUP_ID));   /* wrong group */
     CHECK(!CryptFindOIDInfo(99, (void *)szOID_COMMON_NAME, 0));
-    CHECK(!strcmp(CertAlgIdToOID(CALG_SHA_256), szOID_NIST_sha256) && CertOIDToAlgId(szOID_RSA_SHA1RSA) == CALG_SHA1 && !CertOIDToAlgId("1.2.3") && !CertAlgIdToOID(0x1234));
+    CHECK(!CertAlgIdToOID(CALG_SHA_256) && !strcmp(CertAlgIdToOID(CALG_SHA1), szOID_OIWSEC_sha1) &&
+          CertOIDToAlgId(szOID_NIST_sha256) == CALG_OID_INFO_CNG_ONLY && CertOIDToAlgId(szOID_RSA_SHA1RSA) == CALG_SHA1 &&
+          !CertOIDToAlgId("1.2.3") && !CertAlgIdToOID(0x1234));
 }
 
 /* ================================================================== contexts and stores */
@@ -2613,8 +2615,8 @@ static void test_protect_memory(void)
     CHECK(CryptProtectMemory(c, 32, CRYPTPROTECTMEMORY_CROSS_PROCESS) && CryptUnprotectMemory(c, 32, CRYPTPROTECTMEMORY_SAME_LOGON) && memcmp(c, a, 32));   /* another key */
     CHECKERR(CryptProtectMemory(a, 15, 0), ERROR_INVALID_PARAMETER);
     CHECKERR(CryptProtectMemory(a, 16, 7), ERROR_INVALID_PARAMETER);
-    CHECK(CryptProtectMemory(NULL, 0, 0));
-    CHECKERR(CryptUnprotectMemory(NULL, 16, 0), ERROR_INVALID_PARAMETER);
+    CHECKERR(CryptProtectMemory(NULL, 0, 0), ERROR_INVALID_PARAMETER);
+    CHECKERR(CryptUnprotectMemory(NULL, 16, 0), ERROR_NOACCESS);
 }
 
 /* the CMS signer info of signer 0 of an encoded message (malloc'd), NULL on failure */

@@ -153,9 +153,10 @@ int lz_read(int fd, char *buf, int n)
     lzstate *s = state(fd);
     if (!s) {
         if (fd < 0) return LZERROR_BADINHANDLE;
+        if (n < 0) return LZERROR_BADVALUE;
         DWORD prev = tt_get_last_error();
         DWORD got = 0;
-        if (read_all(H(fd), buf, n < 0 ? 0 : (DWORD)n, &got)) return (int)got;
+        if (read_all(H(fd), buf, (DWORD)n, &got)) return (int)got;
         DWORD err = tt_get_last_error();
         if (fd >= 0x400 && err == 6) tt_set_last_error(prev);
         return err == 6 ? LZERROR_BADINHANDLE : LZERROR_READ;
@@ -388,10 +389,7 @@ static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
     if (!in || !out) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); return LZERROR_BADVALUE; }
     OFSTRUCT_ ofs = {};
     int fd = tt_OpenFile(in, &ofs, OF_READ);
-    if (fd == HFILE_ERROR_) {
-        DWORD e = tt_get_last_error();
-        return (e == 3 || e == 13) ? LZERROR_BADVALUE : LZERROR_BADINHANDLE;
-    }
+    if (fd == HFILE_ERROR_) return LZERROR_BADVALUE;
     char last = 0; DWORD len = 0;
     int r = read_header(fd, &last, &len);
     api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(fd));

@@ -1224,7 +1224,7 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
     case VT_UI8: snprintf(buf, sizeof buf, "%llu", (unsigned long long)v.uhVal); break;
     case VT_R4: snprintf(buf, sizeof buf, "%g", (double)v.fltVal); break;
     case VT_R8: snprintf(buf, sizeof buf, "%g", v.dblVal); break;
-    case VT_BOOL: snprintf(buf, sizeof buf, "%s", v.boolVal ? "true" : "false"); break;
+    case VT_BOOL: snprintf(buf, sizeof buf, "%d", (int)v.boolVal); break;
     case VT_CLSID: {
         if (!v.puuid) return {};
         WCHAR gw[39];
@@ -2665,7 +2665,7 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
     if (hr < 0) return hr;
     hr = var_change_type(&vdst, &vsrc, 0, vt);
     var_clear(&vsrc);
-    if (hr < 0) return hr;
+    if (hr < 0) return (hr == (HRESULT)0x80020008 /* DISP_E_BADVARTYPE */) ? E_INVALIDARG_ : hr;
     hr = tt_VariantToPropVariant(&vdst, dst);
     var_clear(&vdst);
     return hr;
@@ -3405,6 +3405,7 @@ static WINAPI HRESULT tt_PSGetPropertyDescriptionByName(const WCHAR *pszCanonica
 {
     if (!ppv) return E_POINTER_;
     *ppv = nullptr;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     if (!pszCanonicalName || !riid) return E_INVALIDARG_;
     return make_prop_desc(resolve_prop_token(pszCanonicalName), riid, ppv);
 }

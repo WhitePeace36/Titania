@@ -1409,6 +1409,7 @@ static const void *create_ctx(ctype t, DWORD enc, const BYTE *der, DWORD n)
         return (void *)(intptr_t)fail(e);
     }
     context *c = ctx_new(d, new cprops(), nullptr);
+    tt_set_last_error(0);
     return &c->pub;
 }
 static WINAPI const CERT_CONTEXT *tt_CertCreateCertificateContext(DWORD enc, const BYTE *der, DWORD n) { return (const CERT_CONTEXT *)create_ctx(CT_CERT, enc, der, n); }

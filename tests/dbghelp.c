@@ -340,7 +340,8 @@ static void test_imagehlp(void)
     DWORD hs = 0x1234, cs = 0x5678;
     CHECK(csmf(five, 5, &hs, &cs) == NULL && hs == 0 && cs == 0x0609 + 5);
     CHECK(csmf(ff, 4, &hs, &cs) == NULL && hs == 0 && cs == 0xFFFF + 4);   /* the carry is folded back */
-    CHECK(csmf(five, 0, &hs, &cs) == NULL && hs == 0 && cs == 0);
+    SetLastError(0);
+    CHECK(csmf(five, 0, &hs, &cs) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     /* this program's file: the stored CheckSum field does not take part, HeaderSum reports it */
     char path[MAX_PATH];
     GetModuleFileNameA(NULL, path, MAX_PATH);

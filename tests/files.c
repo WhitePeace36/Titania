@@ -741,7 +741,7 @@ static int test_lz(void)
     RCHECK(GetExpandedNameW((LPWSTR)L"lzfile.tx_", wbuf) == 0 && !wcscmp(wbuf, L"lzfile.txt"));
     lz_write("lzplain.tx_", "plain", 5);
     RCHECK(GetExpandedNameA((LPSTR)"lzplain.tx_", buf) == 1 && !strcmp(buf, "lzplain.tx_"));   /* not packed */
-    RCHECK(GetExpandedNameA((LPSTR)"lzmissing.tx_", buf) == LZERROR_BADINHANDLE);
+    RCHECK(GetExpandedNameA((LPSTR)"lzmissing.tx_", buf) == LZERROR_BADVALUE);
     /* LZCopy: expands into the target, which gets the source's write time */
     FILETIME old = { 0x12345678, 0x01D00000 };
     HANDLE t = CreateFileA("lzfile.tx_", FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);

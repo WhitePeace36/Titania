@@ -178,14 +178,14 @@ static WINAPI UINT tt_MsiDatabaseOpenViewW(DWORD hdb, const WCHAR *q, DWORD *ph)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
     if (!remote_of(hdb, O_DB) && !get<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
-    if (!q) return E_BAD_QUERY_SYNTAX;
+    if (!q) { tt_set_last_error(0); return E_BAD_QUERY_SYNTAX; }
     return open_view(hdb, wz(q), ph);
 }
 static WINAPI UINT tt_MsiDatabaseOpenViewA(DWORD hdb, const char *q, DWORD *ph)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
     if (!remote_of(hdb, O_DB) && !get<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
-    if (!q) return E_BAD_QUERY_SYNTAX;
+    if (!q) { tt_set_last_error(0); return E_BAD_QUERY_SYNTAX; }
     return open_view(hdb, ansi_to_u16(q), ph);
 }
 

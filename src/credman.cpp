@@ -698,7 +698,7 @@ template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
 }
 template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CREDENTIAL_<C> **out)
 {
-    if (!target || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!target || !target[0] || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* CRED_CACHE_TARGET_INFORMATION (1) is accepted; there is no target information cache to fill */
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -711,17 +711,19 @@ template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CRED
     if (!b) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
     *out = out_fill<C>(v[0], b);
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+    tt_set_last_error(0);
     return TRUE;
 }
 template <class C> BOOL cred_delete(const C *target, DWORD type, DWORD flags)
 {
-    if (!target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!target || !target[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(cred_lock);
     bool found = false; DWORD err = 0;
     if (!store_delete(key_of(type, in_str(target)), &found, &err)) { tt_set_last_error(err); return FALSE; }
     if (!found) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
 }
 /* Filter: a target name, or a prefix followed by '*'; case-insensitive */
@@ -756,6 +758,7 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
     for (cred_rec &r : all) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     *count = (DWORD)v.size(); *out = arr;
+    tt_set_last_error(0);
     return TRUE;
 }
 }
