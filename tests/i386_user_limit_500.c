@@ -148,7 +148,7 @@ static void check_allocations(LONGLONG (WINAPI *punch)(int, DWORD))
     /* Helper macro: on 32-bit non-LAA with TITANIA_TEST_HOOKS=1, punch a fresh 16 MiB high hole
      * above 0x7FFEFFFF immediately before each individual allocator so EVERY guest mmap path is
      * independently proven to reject/reseal a live high hole. */
-#define PUNCH_HIGH_HOLE() do { if (punch) { LONGLONG _h = punch(44, 0); CHECK(_h > (LONGLONG)max_addr); } } while (0)
+#define PUNCH_HIGH_HOLE() do { if (punch) { LONGLONG _h = punch(47, 0); CHECK(_h > (LONGLONG)max_addr); } } while (0)
 
     /* 1. VirtualAlloc (exact Battle.net Helper 0x3f0000 size x 16) */
     PUNCH_HIGH_HOLE();
@@ -317,7 +317,7 @@ int main(void)
         check_allocations(region_test);
 
         /* Phase B: punch another 16 MiB high hole AND poison glibc's stack_cache with a 2 MiB host stack */
-        LONGLONG poisoned_sp = region_test(44, 1);
+        LONGLONG poisoned_sp = region_test(47, 1);
         CHECK(poisoned_sp > (LONGLONG)max_addr);
     } else
 #endif

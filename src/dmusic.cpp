@@ -4040,6 +4040,7 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
         auto *self = static_cast<DirectMusicSegmentObj *>(ctx);
         std::vector<TrackEntry> new_tracks;
         std::vector<MidiSegEvent> parsed_events;
+        MUSIC_TIME_ smf_length = 0;
 
         if (bytes.size() >= 12 && memcmp(bytes.data(), "RIFF", 4) == 0 && memcmp(bytes.data() + 8, "WAVE", 4) == 0) {
             if (auto *wt = new (std::nothrow) DirectMusicTrackObj(DmTrackKind::Wave))
@@ -4172,6 +4173,10 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
                     if (a.mt != b.mt) return a.mt < b.mt;
                     return (uint8_t)a.kind < (uint8_t)b.kind;
                 });
+            for (const auto &ev : parsed_events) {
+                MUSIC_TIME_ end_mt = ev.mt + (ev.kind == MidiSegEvent::Note ? ev.dur : 0);
+                if (end_mt < INT32_MAX && end_mt + 1 > smf_length) smf_length = end_mt + 1;
+            }
 
             if (auto *bt = new (std::nothrow) DirectMusicTrackObj(DmTrackKind::Band))
                 new_tracks.push_back({ ComRef<IDirectMusicTrack8_>::adopt(bt), 1, 0 });
@@ -4193,6 +4198,7 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
             old_tracks.swap(self->tracks_);   /* L8: reload replaces previously loaded tracks */
             self->tracks_.swap(new_tracks);
             self->midi_events_.swap(parsed_events);
+            if (smf_length > self->length_) self->length_ = smf_length;
             self->std_midi_file_ = false;
         }
     }

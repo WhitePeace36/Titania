@@ -2633,11 +2633,20 @@ static WINAPI HRESULT tt_MFCreateMediaSession(IMFAttributes_ *config, IMFMediaSe
 static WINAPI HRESULT tt_MFGetService(tt::IUnknown *obj, const GUID *service, const GUID *iid, void **out)
 {
     if (!obj) return E_POINTER;
+    void **ovtbl = nullptr;
+    if (!tt_mem_readable(obj, sizeof(void *)) || !(ovtbl = *(void ***)obj) ||
+        !tt_mem_readable(ovtbl, 3 * sizeof(void *)) || !ovtbl[0]) {
+        if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+        return (!service || !iid) ? E_INVALIDARG : E_POINTER;
+    }
     IMFGetService_ *gs = nullptr;
     HRESULT hr = obj->QueryInterface(IID_IMFGetService, (void **)&gs);
     if (hr < 0 || !gs) return hr < 0 ? hr : MF_E_UNSUPPORTED_SERVICE;
     typedef HRESULT (WINAPI *get_svc_fn)(IMFGetService_ *, const GUID *, const GUID *, void **);
-    void **vtbl = *(void ***)gs;
+    void **vtbl = nullptr;
+    if (!tt_mem_readable(gs, sizeof(void *)) || !(vtbl = *(void ***)gs) ||
+        !tt_mem_readable(vtbl, 4 * sizeof(void *)) || !vtbl[3])
+        return E_UNEXPECTED_;
     hr = ((get_svc_fn)vtbl[3])(gs, service, iid, out);
     gs->Release();
     return hr;

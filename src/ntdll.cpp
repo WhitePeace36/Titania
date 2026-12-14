@@ -742,7 +742,8 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     }
     memcpy(out, &h, sizeof h);
     io->Status = ST_SUCCESS;
-    io->Information = dev ? 0 : !exists ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
+    bool is_nul = path.size() == 7 && istarts(path, "\\\\.\\NUL");
+    io->Information = is_nul ? 0 : !exists ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
     return ST_SUCCESS;
 }
 static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT_ATTRIBUTES_ *oa,

@@ -229,8 +229,10 @@ static void CALLBACK mb_timer(HWND h, UINT msg, UINT_PTR id, DWORD t)
     if (mb.action == 4) {   /* Ctrl+C on the focused button, then OK */
         OpenClipboard(NULL); EmptyClipboard(); CloseClipboard();
         keybd_event(VK_CONTROL, 0x1D, 0, 0);
+        pump();
         SendMessageW(GetFocus(), WM_KEYDOWN, 'C', 0x002E0001);
         keybd_event(VK_CONTROL, 0x1D, KEYEVENTF_KEYUP, 0);
+        pump();
         mb.clip[0] = 0;
         if (OpenClipboard(NULL)) {
             HANDLE g = GetClipboardData(CF_UNICODETEXT);

@@ -3,15 +3,16 @@
 
 /* raw input */
 typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } RAWINPUTDEVICE;
-/* the process's registrations, sorted by usage page and usage as GetRegisteredRawInputDevices reports them */
-static std::vector<RAWINPUTDEVICE> raw_regs;
+/* the process's registrations, sorted by usage page and usage as GetRegisteredRawInputDevices reports them;
+ * app_raw_regs tracks non-DInput registrations so DInput Acquire/Unacquire never starves app WM_INPUT delivery */
+static std::vector<RAWINPUTDEVICE> raw_regs, app_raw_regs;
 /* the route of the generic desktop usage u (2 mouse, 6 keyboard): its own registration, else a
  * RIDEV_PAGEONLY registration of the page unless the usage has RIDEV_EXCLUDE (under raw_lock) */
-static raw_route raw_route_of(USHORT u)
+static raw_route raw_route_of(const std::vector<RAWINPUTDEVICE> &regs, USHORT u)
 {
     raw_route r = {};
     const RAWINPUTDEVICE *page = nullptr;
-    for (const RAWINPUTDEVICE &d : raw_regs) {
+    for (const RAWINPUTDEVICE &d : regs) {
         if (d.usUsagePage != 1) continue;
         if (d.usUsage == u) {
             if ((d.dwFlags & 0x30) == RIDEV_EXCLUDE) return r;
@@ -22,6 +23,23 @@ static raw_route raw_route_of(USHORT u)
     }
     if (page) { r.on = true; r.flags = page->dwFlags & ~(DWORD)0x30; r.target = page->hwndTarget; }
     return r;
+}
+static void raw_apply_entry(std::vector<RAWINPUTDEVICE> &regs, const RAWINPUTDEVICE &e)
+{
+    size_t pos = 0;
+    while (pos < regs.size() && (regs[pos].usUsagePage < e.usUsagePage ||
+           (regs[pos].usUsagePage == e.usUsagePage && regs[pos].usUsage < e.usUsage))) pos++;
+    bool same = pos < regs.size() && regs[pos].usUsagePage == e.usUsagePage && regs[pos].usUsage == e.usUsage;
+    if (e.dwFlags & RIDEV_REMOVE) { if (same) regs.erase(regs.begin() + (ptrdiff_t)pos); return; }
+    if (same) regs[pos] = e;
+    else regs.insert(regs.begin() + (ptrdiff_t)pos, e);
+}
+static raw_route raw_effective_route(USHORT u)
+{
+    raw_route cur = raw_route_of(raw_regs, u), app = raw_route_of(app_raw_regs, u);
+    if (!app.on) return cur;
+    if (cur.on && (cur.flags & 0x30) == RIDEV_NOLEGACY) app.flags = (app.flags & ~(DWORD)0x30) | RIDEV_NOLEGACY;
+    return app;
 }
 static std::vector<tt_joy_info> raw_joysticks(void);
 static USHORT raw_joy_usage(const tt_joy_info &j) { return tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4; }
@@ -115,16 +133,11 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     bool joy_notify = false;
     pthread_mutex_lock(&raw_lock);
     for (const RAWINPUTDEVICE &e : in) {
-        size_t pos = 0;
-        while (pos < raw_regs.size() && (raw_regs[pos].usUsagePage < e.usUsagePage ||
-               (raw_regs[pos].usUsagePage == e.usUsagePage && raw_regs[pos].usUsage < e.usUsage))) pos++;
-        bool same = pos < raw_regs.size() && raw_regs[pos].usUsagePage == e.usUsagePage && raw_regs[pos].usUsage == e.usUsage;
-        if (e.dwFlags & RIDEV_REMOVE) { if (same) raw_regs.erase(raw_regs.begin() + (ptrdiff_t)pos); continue; }
-        if ((e.dwFlags & RIDEV_DEVNOTIFY) && e.hwndTarget) notify.push_back(e);
-        if (same) raw_regs[pos] = e;
-        else raw_regs.insert(raw_regs.begin() + (ptrdiff_t)pos, e);
+        if (!(e.dwFlags & RIDEV_REMOVE) && (e.dwFlags & RIDEV_DEVNOTIFY) && e.hwndTarget) notify.push_back(e);
+        raw_apply_entry(raw_regs, e);
+        raw_apply_entry(app_raw_regs, e);
     }
-    raw_route mouse = raw_route_of(2), kbd = raw_route_of(6), joy = raw_route_of(4), pad = raw_route_of(5);
+    raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6), joy = raw_route_of(raw_regs, 4), pad = raw_route_of(raw_regs, 5);
     __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_joy_rt[0], raw_route_word(joy), __ATOMIC_RELEASE);
@@ -135,6 +148,19 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     for (const RAWINPUTDEVICE &r : notify) raw_notify_present(r);
     TT_TRACE("raw input: mouse=%d (%#x) keyboard=%d (%#x)\n", mouse.on, (unsigned)mouse.flags, kbd.on, (unsigned)kbd.flags);
     return TRUE;
+}
+/* DirectInput8 internal RawInput registration: updates raw_regs for GetRegisteredRawInputDevices parity
+ * without overwriting app_raw_regs so an app's own WM_INPUT target keeps receiving keyboard/mouse events. */
+extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target)
+{
+    RAWINPUTDEVICE e = { 1, usage, flags, target };
+    if (raw_check(e)) return;
+    pthread_mutex_lock(&raw_lock);
+    raw_apply_entry(raw_regs, e);
+    raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
+    __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
+    __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&raw_lock);
 }
 static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
 {

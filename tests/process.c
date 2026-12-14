@@ -1466,7 +1466,7 @@ static void test_regions(void)
         CHECK(run_child(a, o, sizeof o, &code) && code == want);
         if (code != want) printf("rgnctx %d child: code %lu, said: %s\n", v, code, o);
     }
-    CHECK(p_region(43, 0) == 0);   /* the merge: one XMM register changed, the others keep their live values */
+    CHECK(p_region(46, 0) == 0);   /* the merge: one XMM register changed, the others keep their live values */
 }
 /* bug: a thread suspended inside a call into Titania (a wait) showed Titania's registers: stack walks of debuggers
  * and crash reporters met host frames, a SetThreadContext that moved the stack pointer left it in a dead part of the

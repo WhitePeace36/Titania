@@ -349,9 +349,9 @@ static void test_null_guid_exports(void)
                   "MFTRegisterLocal(NULL category) failed");
         }
         if (pRegClsid) {
-            CHECK(pRegClsid(NULL, &IID_IUnknown, L"t", 0, 0, NULL, 0, NULL) == E_INVALIDARG,
+            CHECK(pRegClsid(NULL, &IID_IUnknown, L"t", 0, 0, NULL, 0, NULL) == E_POINTER,
                   "MFTRegisterLocalByCLSID(NULL clsid) failed");
-            CHECK(pRegClsid(&IID_IUnknown, NULL, L"t", 0, 0, NULL, 0, NULL) == E_INVALIDARG,
+            CHECK(pRegClsid(&IID_IUnknown, NULL, L"t", 0, 0, NULL, 0, NULL) == E_POINTER,
                   "MFTRegisterLocalByCLSID(NULL category) failed");
         }
     }

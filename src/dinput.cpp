@@ -37,6 +37,7 @@
 /* hooks into user32.cpp */
 HWND tt_user_active_window(void);
 void tt_user_dinput_exclusive_mouse(bool on);
+extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target);
 
 namespace {
 /* ---- SDK constants (dinput.h) ---- */
@@ -703,9 +704,6 @@ void Device::unacquire_locked()
 void update_raw_input_for(dev_kind kind)
 {
     if (kind != KBD && kind != MOUSE) return;
-    typedef BOOL (WINAPI *rrid_t)(const RAWINPUTDEVICE_ *, UINT, UINT);
-    auto rrid = (rrid_t)tt_builtin_lookup("user32", "RegisterRawInputDevices");
-    if (!rrid) return;
     bool any = false, excl_fg = false;
     pthread_mutex_lock(&di_lock);
     for (Device *d : acquired) {
@@ -714,20 +712,16 @@ void update_raw_input_for(dev_kind kind)
         if ((__atomic_load_n(&d->coop, __ATOMIC_ACQUIRE) & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) excl_fg = true;
     }
     pthread_mutex_unlock(&di_lock);
-    RAWINPUTDEVICE_ rid{};
-    rid.usUsagePage = 1;
-    rid.usUsage = (WORD)(kind == MOUSE ? 2 : 6);
+    USHORT usage = (USHORT)(kind == MOUSE ? 2 : 6);
+    DWORD flags = RIDEV_REMOVE;
+    HWND tgt = nullptr;
     if (any) {
-        HWND tgt = ensure_di_emwin();
+        tgt = ensure_di_emwin();
         if (!tgt) return;
-        rid.hwndTarget = tgt;
-        if (excl_fg) rid.dwFlags = kind == MOUSE ? (RIDEV_CAPTUREMOUSE | RIDEV_NOLEGACY) : (RIDEV_NOHOTKEYS | RIDEV_NOLEGACY);
-        else rid.dwFlags = RIDEV_INPUTSINK;
-    } else {
-        rid.dwFlags = RIDEV_REMOVE;
-        rid.hwndTarget = nullptr;
+        if (excl_fg) flags = kind == MOUSE ? (RIDEV_CAPTUREMOUSE | RIDEV_NOLEGACY) : (RIDEV_NOHOTKEYS | RIDEV_NOLEGACY);
+        else flags = RIDEV_INPUTSINK;
     }
-    rrid(&rid, 1, sizeof rid);
+    tt_user_dinput_raw_input(usage, flags, tgt);
 }
 HRESULT Device::handle_input_lost()
 {

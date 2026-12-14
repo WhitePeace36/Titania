@@ -627,13 +627,14 @@ void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::
 }
 
 bool tt_ole_initialized(void);   /* misc.cpp */
+bool tt_ole_dragdrop_ready(void);   /* misc.cpp */
 long tt_com_apartment(void);     /* misc.cpp */
 static const WCHAR ole_drop_prop[] = { 'O','l','e','D','r','o','p','T','a','r','g','e','t','I','n','t','e','r','f','a','c','e',0 };
 static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
 {
     if (!target) return E_INVALIDARG;
     if (!tt_window_get(h)) return DRAGDROP_E_INVALIDHWND;
-    if (!tt_ole_initialized()) return E_OUTOFMEMORY;   /* CoInitialize is not enough, as on Windows */
+    if (!tt_ole_dragdrop_ready()) return E_OUTOFMEMORY;   /* CoInitialize is not enough, as on Windows */
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     {
         tt::ScopedLock l(drop_lock);

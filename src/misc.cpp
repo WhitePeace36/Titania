@@ -691,6 +691,7 @@ long tt_com_apartment(void)
     return com_init || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) ? 0 : -1;
 }
 static __thread bool ro_mta_ref;
+static __thread bool ole_dd_init;   /* drag-drop stays registered on mismatched CoUninitialize() until OleUninitialize() */
 extern "C" bool tt_com_ro_ensure_mta(void)
 {
     if (tt_com_apartment() < 0) return false;
@@ -705,8 +706,7 @@ static void leave_apartment(void)
     if (o && o->com_inits) o->com_inits--;
     if (--com_init) return;
     if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
-    /* Do not clear o->ole_inits here: mismatched CoUninitialize() after OleInitialize() leaves OLE's
-     * per-thread drag-drop registration active (Wine ole32:dragdrop test_mismatched_cleanup). */
+    if (o) o->ole_inits = 0;   /* OleInitialize count ends with the apartment (ole_dd_init stays until OleUninitialize) */
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
     if (tt::IUnknown *mf = com_msg_filter) {
         com_msg_filter = nullptr;
@@ -734,6 +734,7 @@ static WINAPI void tt_CoUninitialize(void)
 void tt_com_thread_exit(void)
 {
     imm_apt = 0;
+    ole_dd_init = false;
     if (com_init) { com_init = 1; leave_apartment(); }
     if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
     {
@@ -994,6 +995,7 @@ static WINAPI LONG tt_OleInitialize(void *)
 {
     LONG hr = tt_CoInitializeEx(nullptr, 2);   /* (the reserved pointer is not passed on: it was an IMalloc once) */
     if (hr < 0) return hr;
+    ole_dd_init = true;
     OleTls *o = ole_tls(true);
     return o && o->ole_inits++ ? hr : S_OK;   /* the first one, also where CoInitialize came before */
 }
@@ -1001,10 +1003,11 @@ static WINAPI void tt_OleUninitialize(void)
 {
     OleTls *o = ole_tls(false);
     if (!o || !o->ole_inits) return;   /* without its OleInitialize (one that failed, say) it ends nothing */
-    o->ole_inits--;
+    if (!--o->ole_inits) ole_dd_init = false;
     tt_CoUninitialize();
 }
 bool tt_ole_initialized(void) { OleTls *o = ole_tls(false); return o && o->ole_inits; }
+bool tt_ole_dragdrop_ready(void) { return ole_dd_init; }
 /* builtin COM classes register themselves with TT_COM_CLASS (com.h) */
 static tt_com_class *com_classes;
 void tt_com_register(tt_com_class *c) { c->next = com_classes; com_classes = c; }
@@ -1459,9 +1462,9 @@ static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g);
  * is elevated already) create the object; other display names go through MkParseDisplayName + BindToObject. */
 static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID *iid, void **out)
 {
+    if (out && tt_mem_writable(out, sizeof(void *))) *out = NULL;
     if (!name || !iid) return E_INVALIDARG;
-    if (!out) return E_POINTER;
-    *out = NULL;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     std::u16string n((const char16_t *)name);
     auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (tt_upcase16_hot(n[i]) != tt_upcase16_hot(p[i])) return false; return true; };
     if (starts(u"Elevation:")) {

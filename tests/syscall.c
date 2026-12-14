@@ -418,19 +418,19 @@ static void test_review(void)
     CloseHandle(t);
     printf("moves out of the host entry: %d (deepest resume stack after one: %ld)\n", hits, (long)depth_max);
     CHECK(hits > 0 && depth_max == 0);
-    /* stops inside the host entry whose guarded walk faults (hook op 44): the guard's jump stays inside the stop
+    /* stops inside the host entry whose guarded walk faults (hook op 45): the guard's jump stays inside the stop
      * handler and the interrupted host call goes on (bug: it went through the executable's longjmp, which gave up
      * the slot still in use; the thread then went on at a wild address) */
     depth_stop = 0;
-    region(44, 1);
+    region(45, 1);
     t = CreateThread(NULL, 0, guard_loop, NULL, 0, NULL);
     LONG faults = 0;
-    for (tries = 0; tries < 3000 && (faults = region(44, 1)) < 20; tries++) {
+    for (tries = 0; tries < 3000 && (faults = region(45, 1)) < 20; tries++) {
         Sleep(1);
         if (SuspendThread(t) != 0) { CHECK(0); break; }
         ResumeThread(t);
     }
-    region(44, 0);
+    region(45, 0);
     depth_stop = 1;
     CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
     CloseHandle(t);

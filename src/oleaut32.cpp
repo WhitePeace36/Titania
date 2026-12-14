@@ -612,6 +612,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     case VT_DECIMAL:
         if (s.vt == VT_BSTR) { hr = tt_ole_dec_from_str(s.bstrVal, lcid, &r.decVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; }
         else if (s.vt == VT_CY) hr = tt_ole_dec_from_cy(s.cyVal, &r.decVal);
+        else if (s.vt == VT_BOOL) hr = tt_ole_dec_from_i8(s.boolVal ? -1 : 0, &r.decVal);
         else if ((hr = to_num(&s, &n, lcid)) >= 0) hr = n.is_int ? tt_ole_dec_from_i8(n.i, &r.decVal) : tt_ole_dec_from_r8(n.d, &r.decVal);
         r.vt = VT_DECIMAL;
         break;

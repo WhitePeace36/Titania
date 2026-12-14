@@ -67,9 +67,18 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     const char *tail = last_sep ? last_sep + 1 : p;
     for (const char *q = p; q < tail; q++) {
         if (*q == ':') {
-            if (is_z_drive && q > p && isalpha((unsigned char)q[-1]) &&
-                (q == p + 1 || q[-2] == '\\' || q[-2] == '/') && (q[1] == '\\' || q[1] == '/'))
-                continue;   /* host Wine/Titania dosdevices/<letter>: path accessed via Z: */
+            if (is_z_drive) {
+                /* Allow existing host Linux directory components containing ':' under Z:
+                 * (e.g. dosdevices/<letter>:, sysfs pci0000:00/0000:03:00.0). */
+                const char *seg_end = q;
+                while (seg_end < tail && *seg_end != '\\' && *seg_end != '/') seg_end++;
+                std::string dir_w(wpath, (size_t)(seg_end - wpath));
+                char *du = tt_win_to_unix(dir_w.c_str());
+                struct stat dst;
+                bool dir_ok = du && stat(du, &dst) == 0 && S_ISDIR(dst.st_mode);
+                free(du);
+                if (dir_ok) { q = seg_end; continue; }
+            }
             return 123 /* ERROR_INVALID_NAME */;
         }
     }

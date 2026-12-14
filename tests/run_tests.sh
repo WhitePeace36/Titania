@@ -354,9 +354,11 @@ run "wintrust_cryptnet (catalog admin/parsing, SIP dispatch, wintrust policy/hel
 run "msasn1 (msasn1 BER/DER/CER runtime, intx/cmp/callbacks, mssign32 PVK plain+encrypted, GetCryptProvFromCert, SignerSignEx)" "MSASN1 MSSIGN32 OK" env TITANIA_STRICT=1 ../titania msasn1.exe
 run "webservices (all 193 exports, heap/error/URL/DateTime, text+binary XML reader/writer/serialization, SOAP message, HTTP+NetTCP+Proxy loopback)" "WEBSERVICES OK" env TITANIA_STRICT=1 ../titania webservices.exe
 run "fltlib (all 29 exports, volume enum, FilterGetDosName, filter/instance/comm-port, bad-pointer probes)" "FLTLIB OK" env TITANIA_STRICT=1 ../titania fltlib.exe
+par_group clipboard
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
 run "MessageBox (a modal dialog: buttons, icons, default button, modality, topmost, Ctrl+C, Help, timeout, errors)" "MSGBOX OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania dialog.exe msgbox
 run "MessageBox answered at once without a compositor or with TITANIA_MSGBOX=auto" "MSGBOX AUTO OK" env -u TITANIA_MSGBOX WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania dialog.exe msgbox-auto
+par_group ""
 run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format suggest/details, drivers, format/tag/filter enumeration, format/filter choosers)" "MSACM OK" env TITANIA_STRICT=1 ../titania msacm.exe
 run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; multimedia timers; waveIn/MIDI input/aux without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
 run "midi (GS Wavetable Synth + MIDI mapper on the builtin synthesiser: midiOut, SysEx, streams, rendered pitch/volume/resets)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump.wav ../titania midi.exe
@@ -771,7 +773,9 @@ run "gdiplus order: TITANIA_GDIPLUS=proton prefers Wine's/Proton's PE gdiplus" "
 run "gdiplus order: TITANIA_GDIPLUS=builtin forces the builtin" "GDIPLUS ORDER 0" env TITANIA_GDIPLUS=builtin TITANIA_WINE_DLLS="$PWD/$T/gdiplus_wine" ../titania gdiplus_order.exe
 run "gdiplus order: the builtin without a Wine gdiplus" "GDIPLUS ORDER 0" env TITANIA_WINE_DLLS="$PWD/$T/gdiplus_none" ../titania gdiplus_order.exe
 run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards, label editing, insert marks, SysLink, DPA/DSA)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
+par_group clipboard
 run "user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMessageCallback across threads, RegisterHotKey/WM_HOTKEY" "USER32EXT OK" ../titania user32ext.exe
+par_group ""
 run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, DDE lParams, ...)" "ANSICOMPAT OK" ../titania ansicompat.exe
 # (TITANIA_WINE_DLLS: opengl.exe stands for Proton's module that uses the wglWine* dmabuf export, DECISIONS 46)
 run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
@@ -827,7 +831,9 @@ run "runtime_av_606 (GDI+, D2D1, OpenGL32, AVIFIL32, MF/WASAPI, OLEACC, OLEDB32,
 run "script_task_612 (xmllite invalid char refs & deferred writer encoding, mstask IPersistFile & deferred registration, scrrun IProvideClassInfo, jscript/vbscript IDispatchEx/IVariantChangeType/ITypeInfo/IActiveScriptError)" "SCRIPT_TASK_612 OK" env PIPEWIRE_REMOTE=titania-no-such-server ../titania script_task_612.exe
 run "media_misc_618 (DirectMusic port download/band track/audiopath buffer/perf graph/synth sink, qasf asfreader/dmowrapper, qdvd navigator, wmp media/oleobj, devenum PropertyBag byte SAFEARRAY, wmvcore WMCreateWriter)" "MEDIA_MISC_618 OK" env PIPEWIRE_REMOTE=titania-no-such-server ../titania media_misc_618.exe
 run "com_task_wmi_619 (taskschd folder paths, wbemdisp MethodSet/Next, wmiutils FTM, sxs ClrGuid, adsldp IADs/LDAP, comsvcs NewMoniker, packager Package_Alt/Ole10Native, scrobj DllInstall/WSC, wshom ProvideClassInfo, msscript OLE control, itss aggregation, wintrust prov_data)" "COM_TASK_WMI_619 OK" env PIPEWIRE_REMOTE=titania-no-such-server ../titania com_task_wmi_619.exe
+par_group clipboard
 run "sec_crash_620 (secondary Wine conformance crashes: dwrite loaders/ellipsis locale, riched20 GetClipboardData, msi _Storages, wbemprox Win32_Process methods, cross-process clipboard, webservices SOAP 1.1 fault/xmlns, ole32 cross-apt proxy, gdiplus GetDC/CloneBitmapArea/CreateMetafileFromWmfFile)" "SEC_CRASH_620 OK" env PIPEWIRE_REMOTE=titania-no-such-server ../titania sec_crash_620.exe
+par_group ""
 run "sec_crash_624 (jscript/vbscript IVariantChangeType/caller/reopen/NULL-out/named-items, scrrun DoOpenPipeStream, dxdiagn empty child, dmime Perf2/tracks, devenum cm: PropertyBag)" "SEC_CRASH_624 OK" env PIPEWIRE_REMOTE=titania-no-such-server ../titania sec_crash_624.exe
 run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockrobust.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
@@ -1680,7 +1686,9 @@ else skip "iocp on tmpfs" "no /dev/shm"; fi
 par_group ""
 run "gameinput (Windows.Gaming.Input gamepad/raw controller/racing wheel/flight stick, events, vibration; winmm joysticks and capture)" "GAMEINPUT OK" \
     sh -c "D=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$D\"' EXIT; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py \"\$D\" & env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_INPUT_DIR=\"\$D\" TITANIA_SYSFS=\"\$D\" ../titania gameinput.exe; R=\$?; wait; exit \$R"
+par_group clipboard
 run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile; the OLE clipboard)" "CLIPBOARD OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania clipboard.exe
+par_group ""
 run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
 run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
 run "repaint (invalidation of children, hidden pages, WM_SETREDRAW, keys to the focus window)" "REPAINT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 ../titania repaint.exe
@@ -1764,7 +1772,9 @@ else skip "wmvcore media" "no ffmpeg(1), or no FFmpeg for this runtime (titania 
 fi
 #@ wmvcore
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
+par_group clipboard
 run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania richedit.exe
+par_group ""
 par_group usp10
 run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania usp10.exe
 run "usp10 without HarfBuzz (the cmap/ICU fallback shaper)" "USP10 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_USP10_NO_HARFBUZZ=1 ../titania usp10.exe
@@ -2001,7 +2011,9 @@ run "win26100_errcodes_749 (Wave 749 Windows 10.0.26100 error-code coverage: ntd
 run "win26100_errcodes_767 (Wave 767 Windows 10.0.26100 error-code coverage: ordinal-only exports, uxtheme, d3d10 FX, httpapi/cryptxml/wldap32/mscms, oledb32, crypt32 string conversion, pipes, storage, dirwatch, winrt)" "WIN26100_ERRCODES_767 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania win26100_errcodes_767.exe
 run "win26100_errcodes_786 (Wave 786 Windows 10.0.26100 error-code coverage: ws2_32, dnsapi, secur32/schannel, dinput, msvcrt/ucrtbase, ntdll/kernel32 VM/pipes/locale, oleaut32, msi)" "WIN26100_ERRCODES_786 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania win26100_errcodes_786.exe
 run "wave_810 (Wave 810 real-game parity: cross-process TT_OBJ_THREAD DuplicateHandle, Early-Bird APC delivery + SKIP_LOADER_INIT, Nt*Information* class/length-before-handle, GetThreadContext ContextFlags/GLE parity, exception DF clearing, System32\\drivers PE stubs & Spooler stopped)" "WAVE_810 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_810.exe
+par_group clipboard
 run "wave_813 (Wave 813 Windows 26100 oracle pass 9: ShowWindow / WM_WINDOWPOSCHANGED, destroy order, clip and DC errors, CoInitializeEx, malformed manifest, AddDllDirectory, LoadLibraryEx, socket options, NTLM negotiate, IdnToAscii)" "WAVE_813 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_813.exe
+par_group ""
 run "wave_820 (Wave 820 Windows 26100 oracle: SID/SDDL, device opens, SetFilePointer, WinHTTP dates, CommandLineToArgvW, DestroyWindow, XInput, GDI under WOW64, SM_MEDIACENTER last errors; Wow64GetThreadContext on a suspended 32-bit child)" "WAVE_820 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_820.exe
 run "wave_825 (Wave 825: Windows 11 win32u calls in the win32k table, foreground/keyboard-thread/touchpad results, i386 ntdll LARGE_INTEGER helpers and byte swaps, thread classes kept by kernel32, process protection/subsystem/groups/cycle time/device map/command line, Query*CycleTime, GetProcessGroupAffinity)" "WAVE_825 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_825.exe
 run "wave_830 (Wave 830 Wine kernel32/ntdll/advapi32 conformance: RtlNtStatusToDosError table, selector entries, NtSystemDebugControl, APC before a signaled object in alertable waits, barrier flags, short-buffer environment expansion, SEC_IMAGE section size, DuplicateHandle CLOSE_SOURCE/SAME_ATTRIBUTES, inherited std handles)" "WAVE_830 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_830.exe
@@ -2040,7 +2052,9 @@ run "wave_866 (Wave 866: Pass 27 Win26100 invariants: kernel32 EAT ordinals #1/#
 run "wave_864 (Wave 864: Win26100 COM surface parity: FTM IMarshal/IAgileObject, cross-apartment STA-in-MTA proxy activation, QI & CLSID registration)" "WAVE_864 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_864.exe
 run "wave_863 (Wave 863: Matrix High-Multiplier OK->OK Error-Code & GLE Parity: wininet, msi, setupapi, wldap32, iphlpapi, uxtheme, advpack, rasapi32, pdh)" "WAVE_863 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_863.exe
 run "wave_865 (Wave 865: Matrix High-Multiplier OK->OK Error-Code & GLE Parity Part 3: odbc32, avifil32, mfplat, netapi32, advapi32)" "WAVE_865 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_865.exe
+par_group clipboard
 run "wave_859b (Wave 859b: x86 ABI stack-pop balance + gdi32/user32/win32u crash/hang safety)" "WAVE_859B OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_859b.exe
+par_group ""
 run "wave_867 (Wave 867: Win11 26100 matrix error-code & GLE parity for ws2_32, winhttp, wtsapi32, mscms, powrprof, httpapi, msacm32, dwmapi, rsaenh)" "WAVE_867 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_867.exe
 run "wave_870 (Wave 870: DefaultHandler unconnected marshal, QSI procperf length parity, JScript runtime error reporting, stack overflow + _resetstkoflw)" "WAVE_870 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_870.exe
 run "wave_868 (Wave 868: Win11 26100 matrix OK->OK error-code & GLE parity across dbghelp/crypt32/shlwapi/winmm/imm32/wintrust/comctl32/urlmon)" "WAVE_868 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_868.exe

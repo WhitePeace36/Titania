@@ -1129,7 +1129,7 @@ SECURITY_STATUS ntlm_write_out_token(SecBufferDesc *out, ULONG req, const void *
         t->cbBuffer = (ULONG)len;
         return SEC_E_OK;
     }
-    if (t->cbBuffer < len) return SEC_E_BUFFER_TOO_SMALL;
+    if (t->cbBuffer < len) return t->cbBuffer == 0 ? SEC_E_BUFFER_TOO_SMALL : SEC_E_INSUFFICIENT_MEMORY;
     if (!t->pvBuffer || !tt_mem_writable(t->pvBuffer, len)) return SEC_E_INTERNAL_ERROR;
     memcpy(t->pvBuffer, data, len);
     t->cbBuffer = (ULONG)len;

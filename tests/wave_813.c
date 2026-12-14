@@ -178,6 +178,7 @@ static void test_net(void)
     CHECK_ERR(psetsockopt(t, SOL_SOCKET, 0x7777, (char *)&on, sizeof on), SOCKET_ERROR, WSAENOPROTOOPT);
     if (t6 != INVALID_SOCKET) {   /* (a host without IPv6) */
         on = FALSE;
+        n = sizeof v;
         CHECK(!psetsockopt(t6, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&on, sizeof on));
         CHECK(!pgetsockopt(t6, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&v, &n) && v == 0 && n == 4);
         pclosesocket(t6);
