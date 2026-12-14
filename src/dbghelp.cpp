@@ -4607,15 +4607,18 @@ static WINAPI void tt_WinDbgExtensionDllInit(void *ext_apis, WORD major, WORD mi
 /* UnDecorateSymbolName: undecorated names are copied; MSVC names go through the C++ runtime's undecorator */
 static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n, DWORD flags)
 {
-    (void)flags;
-    if (!name || !out || !n || !tt_safe_cstrnlen(name, 65536, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!name || !out || n < 2 || !tt_safe_cstrnlen(name, 65536, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     size_t rlen = 0;
     /* Windows hands the undecorator n - 1 (at most n - 2 characters come back); "" undecorates to " ?? " */
     if (!*name) name = " ?? ";
-    else if (name[0] == '?' && n > 1) {
+    else if (name[0] == '?') {
         typedef char *(CDECL *und_t)(char *, const char *, int, void *, void *, unsigned short);
         und_t und = (und_t)tt_builtin_lookup("msvcrt", "__unDName");
-        if (und && und(out, name, (int)n - 1, nullptr, nullptr, (unsigned short)flags)) {
+        if (und) {
+            if (!und(out, name, (int)n - 1, nullptr, nullptr, (unsigned short)flags)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER_);
+                return 0;
+            }
             tt_safe_strnlen(out, 1, (size_t)n, &rlen);
             return (DWORD)rlen;
         }
@@ -4627,15 +4630,28 @@ static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n
 static WINAPI DWORD tt_UnDecorateSymbolNameW(const WCHAR *name, WCHAR *out, DWORD n, DWORD flags)
 {
     size_t nlen = 0;
-    if (!name || !out || !n || !tt_safe_cwcsnlen(name, 65536, &nlen)) {
+    if (!name || !tt_safe_cwcsnlen(name, 65536, &nlen)) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return 0;
+    }
+    if (n == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return 0;
+    }
+    if (n == 1) {
+        if (out && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return 0;
     }
     DWORD cap = n > 65536u ? 65536u : n;
     tt::U8 u(name);
-    std::vector<char> b((size_t)cap * 3 + 1);
-    DWORD r = tt_UnDecorateSymbolName(u.c_str(), b.data(), (DWORD)b.size(), flags);
+    std::vector<char> b(cap);
+    DWORD r = tt_UnDecorateSymbolName(u.c_str(), b.data(), cap, flags);
     if (!r) return 0;
+    if (!out) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return r;
+    }
     int need = tt_utf8_to_utf16(b.data(), -1, nullptr, 0);
     if (need <= 0) return 0;
     DWORD wcount = (DWORD)need < cap ? (DWORD)need : cap;

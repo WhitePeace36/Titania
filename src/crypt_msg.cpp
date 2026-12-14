@@ -67,7 +67,7 @@ bool from_base64(const char *s, size_t n, std::vector<unsigned char> &out)
                 eqs++;
             }
             if (eqs < need) return false;
-            if (grp == 1) out.push_back((unsigned char)((acc << 2) & 0xFF));
+            if (grp == 1) out.push_back((unsigned char)(((acc << 2) | 4u) & 0xFF));
             return true;
         }
         const char *p = c ? strchr(b64, c) : nullptr;
@@ -77,7 +77,7 @@ bool from_base64(const char *s, size_t n, std::vector<unsigned char> &out)
         grp = (grp + 1) & 3;
         if (bits >= 8) { bits -= 8; out.push_back((unsigned char)((acc >> bits) & 0xFF)); }
     }
-    if (grp == 1) out.push_back((unsigned char)((acc << 2) & 0xFF));
+    if (grp == 1) out.push_back((unsigned char)(((acc << 2) | 4u) & 0xFF));
     return true;
 }
 bool find_pem(const std::string &s, size_t *body_off, size_t *body_len, DWORD *skip_out)
@@ -186,8 +186,7 @@ BOOL decode_hex_direct(const char *s, size_t len, bool wide, DWORD type, BYTE *o
         }
         if (out && byte_idx < *cb) out[byte_idx] = (BYTE)((d1 << 4) | d2);
         byte_idx++;
-        if (type == 0xc) { do { c = next_ch(); } while (c == '-' || c == ','); }
-        else { do { c = next_ch(); } while (c && c != 0xFFFF && is_hex_sep((unsigned char)c)); }
+        do { c = next_ch(); } while (c && c != 0xFFFF && is_hex_sep((unsigned char)c));
     }
     while (c) {
         if (c == 0xFFFF || !is_hex_sep((unsigned char)c)) {
@@ -215,19 +214,21 @@ static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, 
         *cch = n;
         return TRUE;
     }
-    std::string o; if (!encode_string(d, n, flags, o)) return FALSE;
+    std::string o; if (!encode_string(d, n, flags, o)) { if (!out) *cch = 0; return FALSE; }
     DWORD need = (DWORD)o.size() + 1;
     if (!out) { *cch = need; return TRUE; }
     if (*cch < need) {
-        if (type == 0xc /* CRYPT_STRING_HEXRAW */) {
-            if (*cch >= 3) {
-                size_t cp = std::min<size_t>((size_t)((*cch - 1) & ~1u), o.size());
-                memcpy(out, o.c_str(), cp);
-                out[cp] = '\0';
+        if (*cch > 0) {
+            if (type == 0xc /* CRYPT_STRING_HEXRAW */) {
+                if (*cch >= 3) {
+                    size_t cp = std::min<size_t>((size_t)((*cch - 1) & ~1u), o.size());
+                    memcpy(out, o.c_str(), cp);
+                    out[cp] = '\0';
+                }
+            } else if (type != 4) {
+                memcpy(out, o.c_str(), std::min<size_t>(*cch, o.size()));
+                *cch = need;
             }
-        } else if (type != 4) {
-            if (*cch > 0) memcpy(out, o.c_str(), std::min<size_t>(*cch, o.size()));
-            *cch = need;
         }
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
@@ -247,10 +248,15 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
         *cch = n;
         return TRUE;
     }
-    std::string o; if (!encode_string(d, n, flags, o)) return FALSE;
+    std::string o; if (!encode_string(d, n, flags, o)) { if (!out) *cch = 0; return FALSE; }
     DWORD need = (DWORD)o.size() + 1;
     if (!out) { *cch = need; return TRUE; }
-    if (*cch < need) {   /* W leaves *cch as it was (Windows) */
+    if (*cch == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (*cch < need) {
+        if (type != 4 && type != 0xc) *cch = need;
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
     }
@@ -261,11 +267,53 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
 static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags & ~0x2000FFFFu) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }   /* CRYPT_STRING_STRICT may be set */
     if (wide && s.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (skip) *skip = 0;
+    if (used) *used = 0;
+    if (flags & ~0x2000FFFFu) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }   /* CRYPT_STRING_STRICT may be set */
     DWORD type = flags & 0xffff;
-    if (type == 4 || type == 0xc || type == 8)
+    if (type == 4 || type == 0xc)
         return decode_hex_direct(s.data(), s.size(), wide, type, out, cb, skip, used);
+    auto parse_hex_dump = [&](DWORD htype, std::vector<unsigned char> &dst) -> bool {
+        dst.clear();
+        bool has_addr = (htype == 0xa || htype == 0xb);
+        bool has_ascii = (htype == 5 || htype == 0xb);
+        size_t pos = 0, slen = s.size();
+        bool any = false;
+        while (pos < slen) {
+            size_t eol = pos;
+            while (eol < slen && s[eol] != '\r' && s[eol] != '\n') eol++;
+            size_t p = pos;
+            while (p < eol && (s[p] == ' ' || s[p] == '\t')) p++;
+            if (p < eol) {
+                any = true;
+                if (has_addr) {
+                    size_t ap = p;
+                    while (ap < eol && hex_val((unsigned char)s[ap]) >= 0) ap++;
+                    if (ap == p || ap >= eol || (s[ap] != '\t' && s[ap] != ' ') || (ap - p < 4 && s[ap] != '\t'))
+                        return false;
+                    p = ap;
+                    while (p < eol && (s[p] == ' ' || s[p] == '\t')) p++;
+                }
+                int row_bytes = 0;
+                while (p < eol && row_bytes < 16) {
+                    int d1 = hex_val((unsigned char)s[p]);
+                    int d2 = (p + 1 < eol) ? hex_val((unsigned char)s[p + 1]) : -1;
+                    if (d1 < 0 || d2 < 0) return false;
+                    dst.push_back((unsigned char)((d1 << 4) | d2));
+                    p += 2;
+                    row_bytes++;
+                    size_t sp = 0;
+                    while (p < eol && (s[p] == ' ' || s[p] == '\t')) { p++; sp++; }
+                    if (has_ascii && sp >= 3) break;
+                }
+                if (!row_bytes || (!has_ascii && p < eol)) return false;
+            }
+            pos = eol;
+            while (pos < slen && (s[pos] == '\r' || s[pos] == '\n')) pos++;
+        }
+        return any;
+    };
     std::vector<unsigned char> v;
     DWORD skip_pos = 0, resolved = type;
     bool ok = false;
@@ -290,7 +338,10 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
     case 6: {   /* CRYPT_STRING_BASE64_ANY */
         size_t bo = 0, bl = 0;
         if (find_pem(s, &bo, &bl, &skip_pos) && from_base64(s.data() + bo, bl, v)) { ok = true; resolved = 0; }
-        else { v.clear(); skip_pos = 0; ok = from_base64(s.data(), s.size(), v); resolved = 1; }
+        else {
+            tt_set_last_error(ERROR_INVALID_DATA);
+            v.clear(); skip_pos = 0; ok = from_base64(s.data(), s.size(), v); resolved = 1;
+        }
         break;
     }
     case 2:
@@ -300,47 +351,29 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
         size_t bo = 0, bl = 0;
         if (find_pem(s, &bo, &bl, &skip_pos) && from_base64(s.data() + bo, bl, v)) { ok = true; resolved = 0; }
         else {
+            tt_set_last_error(ERROR_INVALID_DATA);
             v.clear(); skip_pos = 0;
             if (from_base64(s.data(), s.size(), v) && !v.empty()) { ok = true; resolved = 1; }
             else { v.assign(s.begin(), s.end()); ok = true; resolved = 2; }
         }
         break;
     }
-    case 5: case 0xa: case 0xb: {
-        bool has_addr = (type == 0xa || type == 0xb);
-        bool has_ascii = (type == 5 || type == 0xb);
-        size_t pos = 0, slen = s.size();
-        ok = true;
-        while (pos < slen && ok) {
-            size_t eol = pos;
-            while (eol < slen && s[eol] != '\r' && s[eol] != '\n') eol++;
-            size_t p = pos;
-            while (p < eol && (s[p] == ' ' || s[p] == '\t')) p++;
-            if (p < eol) {
-                if (has_addr) {
-                    size_t ap = p;
-                    while (ap < eol && hex_val((unsigned char)s[ap]) >= 0) ap++;
-                    if (ap == p || ap >= eol || (s[ap] != '\t' && s[ap] != ' ')) { ok = false; break; }
-                    p = ap;
-                    while (p < eol && (s[p] == ' ' || s[p] == '\t')) p++;
-                }
-                int row_bytes = 0;
-                while (p < eol && row_bytes < 16) {
-                    int d1 = hex_val((unsigned char)s[p]);
-                    int d2 = (p + 1 < eol) ? hex_val((unsigned char)s[p + 1]) : -1;
-                    if (d1 < 0 || d2 < 0) { ok = false; break; }
-                    v.push_back((unsigned char)((d1 << 4) | d2));
-                    p += 2;
-                    row_bytes++;
-                    size_t sp = 0;
-                    while (p < eol && (s[p] == ' ' || s[p] == '\t')) { p++; sp++; }
-                    if (has_ascii && sp >= 3) break;
-                }
-                if (!has_ascii && p < eol) { ok = false; break; }
-            }
-            pos = eol;
-            while (pos < slen && (s[pos] == '\r' || s[pos] == '\n')) pos++;
+    case 8: {   /* CRYPT_STRING_HEX_ANY */
+        if (parse_hex_dump(0xa, v)) { tt_set_last_error(ERROR_INVALID_DATA); ok = true; resolved = 0xa; }
+        else if (parse_hex_dump(0xb, v)) { tt_set_last_error(ERROR_INVALID_DATA); ok = true; resolved = 0xb; }
+        else {
+            tt_set_last_error(ERROR_INVALID_DATA);
+            DWORD probe_cb = 0;
+            if (decode_hex_direct(s.data(), s.size(), wide, 4, nullptr, &probe_cb, nullptr, nullptr))
+                return decode_hex_direct(s.data(), s.size(), wide, 4, out, cb, skip, used);
+            if (parse_hex_dump(5, v)) { tt_set_last_error(ERROR_INVALID_DATA); ok = true; resolved = 5; }
+            else return FALSE;
         }
+        break;
+    }
+    case 5: case 0xa: case 0xb: {
+        ok = parse_hex_dump(type, v);
+        if (ok) tt_set_last_error(ERROR_INVALID_DATA);
         resolved = type;
         break;
     }
@@ -355,7 +388,7 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
         if (used) *used = resolved;
         return TRUE;
     }
-    if (*cb < v.size()) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (*cb < v.size()) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
     if (!v.empty()) memcpy(out, v.data(), v.size());
     *cb = (DWORD)v.size();
     if (skip) *skip = skip_pos;

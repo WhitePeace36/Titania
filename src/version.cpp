@@ -366,6 +366,75 @@ bool key_eq(const view &v, const std::u16string &want)
     }
     return true;
 }
+bool parse_ansi16(const uint8_t *p, const uint8_t *end, view *v)
+{
+    if (p > end || (size_t)(end - p) < 4) return false;
+    memcpy(&v->len, p, 2); memcpy(&v->vlen, p + 2, 2); v->type = 0;
+    if (v->len < 4 || (size_t)v->len > (size_t)(end - p)) return false;
+    const uint8_t *node_end = p + v->len;
+    v->p = p; v->key = p + 4;
+    const uint8_t *q = p + 4;
+    while (q < node_end && *q) q++;
+    if (q >= node_end) return false;
+    v->key_len = (size_t)(q - (p + 4));
+    q++;
+    size_t val_off = ((size_t)(q - p) + 3) & ~(size_t)3;
+    size_t vbytes = (size_t)v->vlen;
+    if (val_off > v->len) {
+        if (vbytes) return false;
+        val_off = v->len;
+    }
+    if (vbytes > (size_t)v->len - val_off) return false;
+    v->value = v->vlen == 0 ? (q - 1) : (p + val_off);
+    v->vbytes = vbytes;
+    size_t ch_off = (val_off + vbytes + 3) & ~(size_t)3;
+    v->children = ch_off <= v->len ? p + ch_off : node_end;
+    return true;
+}
+bool key_eq_ansi(const view &v, const std::string &want)
+{
+    if (v.key_len != want.size()) return false;
+    for (size_t i = 0; i < v.key_len; i++) {
+        if (tolower((unsigned char)v.key[i]) != tolower((unsigned char)want[i])) return false;
+    }
+    return true;
+}
+bool is_ansi16_block(const uint8_t *block, uint16_t total)
+{
+    if (total < 6 || !tt_mem_readable(block, 6)) return false;
+    uint16_t wtype = 0;
+    memcpy(&wtype, block + 4, 2);
+    return wtype != 0 && wtype != 1;
+}
+bool query_ansi16(const uint8_t *block, const std::string &path, const uint8_t **val, UINT *len)
+{
+    view v;
+    uint16_t total; memcpy(&total, block, 2);
+    if (total < 4 || !tt_mem_readable(block, total)) return false;
+    const uint8_t *end = block + total;
+    if (!parse_ansi16(block, end, &v)) return false;
+    size_t pos = 0;
+    while (pos < path.size() && path[pos] == '\\') pos++;
+    while (pos < path.size()) {
+        size_t next = path.find('\\', pos);
+        std::string part = path.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+        pos = next == std::string::npos ? path.size() : next + 1;
+        if (part.empty()) continue;
+        const uint8_t *c = v.children, *cend = v.p + v.len;
+        bool found = false;
+        while (c <= cend && (size_t)(cend - c) >= 4) {
+            view cv;
+            if (!parse_ansi16(c, cend, &cv)) break;
+            if (key_eq_ansi(cv, part)) { v = cv; found = true; break; }
+            size_t step = ((size_t)cv.len + 3) & ~(size_t)3;
+            if (step > (size_t)(cend - c)) break;
+            c += step;
+        }
+        if (!found) return false;
+    }
+    *val = v.value; *len = v.vlen;
+    return true;
+}
 bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val, UINT *len, bool *text)
 {
     view v;
@@ -552,8 +621,20 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
         tt_set_last_error(13 /* ERROR_INVALID_DATA */);
         return FALSE;
     }
-    tt::A16 w(sub ? sub : "");
     const uint8_t *v; UINT n; bool text;
+    if (is_ansi16_block((const uint8_t *)block, wlen)) {
+        std::string apath = sub ? std::string(sub, slen) : std::string();
+        if (!query_ansi16((const uint8_t *)block, apath, &v, &n)) {
+            if (len) *len = 0;
+            tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+            return FALSE;
+        }
+        tt_set_last_error(0);
+        *out = (void *)v;
+        if (len) *len = n;
+        return TRUE;
+    }
+    tt::A16 w(sub ? sub : "");
     if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) {
         if (len) *len = 0;
         tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);

@@ -263,13 +263,16 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
             ULONG rem = (ULONG)(de - dc);
             ULONG z = fill < rem ? fill : rem;
             if (z) { memset(dc, 0, z); dc += z; }
-            if (dc >= de) goto done;
         }
-        if (dc >= de) goto done;
+        if (dc >= de) {
+            if (!is_fragment) return ST_BAD_COMPRESSION_BUFFER;
+            goto done;
+        }
         if (hdr & 0x8000u) {
-            dc = lznt1_decompress_chunk(dc, (ULONG)(de - dc), sc, csz, false);
+            dc = lznt1_decompress_chunk(dc, (ULONG)(de - dc), sc, csz, !is_fragment);
             if (!dc) return ST_BAD_COMPRESSION_BUFFER;
         } else {
+            if (!is_fragment && csz > (ULONG)(de - dc)) return ST_BAD_COMPRESSION_BUFFER;
             ULONG cp = csz < (ULONG)(de - dc) ? csz : (ULONG)(de - dc);
             memcpy(dc, sc, cp);
             dc += cp;
@@ -577,9 +580,10 @@ static WINAPI NTSTATUS tt_RtlCompressBuffer(USHORT format, BYTE *uncompressed, U
     NTSTATUS ret = ST_SUCCESS;
     if (fmt == COMP_FMT_LZNT1) {
         ret = lznt1_compress(uncompressed, uncompressed_size, compressed, compressed_size, &out_len, max_effort);
-        /* LZNT1 tells NTFS a buffer of zeros (it can stay sparse) with this success code */
-        if (ret == ST_SUCCESS && uncompressed_size && std::all_of(uncompressed, uncompressed + uncompressed_size, [](BYTE b) { return b == 0; })) ret = ST_BUFFER_ALL_ZEROS;
+        /* LZNT1 tells NTFS a buffer of zeros (including 0-byte input) with STATUS_BUFFER_ALL_ZEROS */
+        if (ret == ST_SUCCESS && (!uncompressed_size || std::all_of(uncompressed, uncompressed + uncompressed_size, [](BYTE b) { return b == 0; }))) ret = ST_BUFFER_ALL_ZEROS;
     } else {
+        if (fmt == COMP_FMT_XPRESS && uncompressed_size < 2) return ST_BUFFER_TOO_SMALL;
         std::vector<uint8_t> out;
         if (!tt_xca_compress(fmt, uncompressed, uncompressed_size, max_effort, out)) return ST_NO_MEMORY;
         if (out.size() > compressed_size) return ST_BUFFER_TOO_SMALL;
@@ -610,6 +614,9 @@ static NTSTATUS decompress_impl(USHORT format, BYTE *uncompressed, ULONG uncompr
         if (r == TT_XCA_NO_MEMORY) return ST_NO_MEMORY;
         if (r != TT_XCA_OK && !(is_fragment && r == TT_XCA_FULL)) return ST_BAD_COMPRESSION_BUFFER;
         out_len = out.size() > offset ? (ULONG)(out.size() - offset) : 0;
+        /* Win11 XPRESS_HUFF RtlDecompressBufferEx requires exact UncompressedBufferSize match */
+        if (!is_fragment && fmt == COMP_FMT_XPRESS_HUFF && out_len != uncompressed_size)
+            return ST_BAD_COMPRESSION_BUFFER;
         if (out_len) memcpy(uncompressed, out.data() + offset, out_len);
     }
     if (ret == ST_SUCCESS && final_size && !tt_probe_write_val(final_size, out_len, &st)) return st;

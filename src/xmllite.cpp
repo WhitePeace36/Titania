@@ -218,6 +218,7 @@ constexpr HRESULT WC_E_CDSECT_              = (HRESULT)0xC00CEE2E;
 constexpr HRESULT WC_E_COMMENT_             = (HRESULT)0xC00CEE2F;
 constexpr HRESULT WC_E_PI_                  = (HRESULT)0xC00CEE4A;
 constexpr HRESULT WC_E_UNDECLAREDENTITY_    = (HRESULT)0xC00CEE47;
+constexpr HRESULT WC_E_ROOTELEMENT_         = (HRESULT)0xC00CEE3A;
 constexpr HRESULT WC_E_ELEMENTMATCH_        = (HRESULT)0xC00CEE3B;
 constexpr HRESULT WC_E_UNIQUEATTRIBUTE_     = (HRESULT)0xC00CEE3C;
 constexpr HRESULT WC_E_XMLDECL_             = (HRESULT)0xC00CEE40;
@@ -624,6 +625,7 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
     bool saw_root_ = false;
     bool root_closed_ = false;
     HRESULT last_error_ = S_OK;
+    HRESULT deferred_error_ = S_OK;
 
     /* Current node state */
     UINT node_type_ = XMLNODE_None;
@@ -662,6 +664,7 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         value_chunk_pos_ = 0;
         value_locked_ = false;
         comment_pending_ = false;
+        deferred_error_ = S_OK;
     }
 
     void reset_stream_state()
@@ -1195,6 +1198,10 @@ public:
         } else if (comment_pending_) {
             HRESULT hr = finish_pending_comment();
             if (FAILED(hr)) { set_nt(XMLNODE_None); return hr; }
+        } else if (FAILED(deferred_error_)) {
+            HRESULT hr = deferred_error_;
+            set_nt(XMLNODE_None);
+            return fail_with(hr);
         }
 
         read_state_ = XMLREADSTATE_Interactive;
@@ -1207,6 +1214,7 @@ public:
 
         if (pos_ >= buf_.size()) {
             if (!elem_stack_.empty()) { set_nt(XMLNODE_None); return fail_with(MX_E_INPUTEND_); }
+            if (conformance_ == XMLCONF_Document && !saw_root_) { set_nt(XMLNODE_None); return fail_with(WC_E_ROOTELEMENT_); }
             read_state_ = XMLREADSTATE_EndOfFile;
             set_nt(XMLNODE_None);
             return S_FALSE;
@@ -1221,7 +1229,13 @@ public:
                 node_line_ = line_;
                 node_col_ = col_;
                 size_t end = buf_.find(u"-->", pos_);
-                if (end == std::u16string::npos) { set_nt(XMLNODE_None); return fail_with(WC_E_COMMENT_); }
+                if (end == std::u16string::npos) {
+                    node_type_ = XMLNODE_Comment;
+                    deferred_error_ = WC_E_COMMENT_;
+                    pos_ = buf_.size();
+                    set_nt(node_type_);
+                    return S_OK;
+                }
                 std::u16string text = buf_.substr(pos_, end - pos_);
                 if (text.find(u"--") != std::u16string::npos || (!text.empty() && text.back() == '-')) {
                     set_nt(XMLNODE_None);
@@ -1238,7 +1252,13 @@ public:
                 node_line_ = line_;
                 node_col_ = col_;
                 size_t end = buf_.find(u"]]>", pos_);
-                if (end == std::u16string::npos) { set_nt(XMLNODE_None); return fail_with(WC_E_CDSECT_); }
+                if (end == std::u16string::npos) {
+                    node_type_ = XMLNODE_CDATA;
+                    deferred_error_ = WC_E_CDSECT_;
+                    pos_ = buf_.size();
+                    set_nt(node_type_);
+                    return S_OK;
+                }
                 cur_value_ = buf_.substr(pos_, end - pos_);
                 advance_n(end - pos_ + 3);
                 node_type_ = XMLNODE_CDATA;
@@ -1337,6 +1357,10 @@ public:
                         attrs_.push_back(std::move(a));
                     }
                     if (!closed_decl) { set_nt(XMLNODE_None); return fail_with(MX_E_INPUTEND_); }
+                    if (attrs_.empty() || attrs_[0].qname != u"version" || attrs_[0].value != u"1.0") {
+                        set_nt(XMLNODE_None);
+                        return fail_with(WC_E_XMLDECL_);
+                    }
                     node_type_ = XMLNODE_XmlDeclaration;
                     cur_local_ = u"xml";
                     cur_qname_ = u"xml";
@@ -1396,7 +1420,7 @@ public:
             node_col_ = col_;
             if (conformance_ == XMLCONF_Document && root_closed_) {
                 set_nt(XMLNODE_None);
-                return fail_with(WC_E_SYNTAX_);
+                return fail_with(WC_E_ROOTELEMENT_);
             }
             if (max_depth_ > 0 && (LONG_PTR)elem_stack_.size() >= max_depth_) {
                 set_nt(XMLNODE_None);
@@ -1616,6 +1640,12 @@ public:
                 return hr;
             }
         }
+        if (FAILED(deferred_error_)) {
+            HRESULT hr = deferred_error_;
+            if (value && tt_mem_writable(value, sizeof(const WCHAR *))) *value = nullptr;
+            if (value_length && tt_mem_writable(value_length, sizeof(UINT))) { UINT z = 0; memcpy(value_length, &z, sizeof z); }
+            return fail_with(hr);
+        }
         value_locked_ = true;
         const std::u16string &src = (attr_idx_ >= 0) ? attrs_[(size_t)attr_idx_].value : cur_value_;
         size_t off = (value_chunk_pos_ <= src.size()) ? value_chunk_pos_ : src.size();
@@ -1649,6 +1679,7 @@ public:
             HRESULT hr = finish_pending_comment();
             if (FAILED(hr)) return hr;
         }
+        if (FAILED(deferred_error_)) return fail_with(deferred_error_);
         const std::u16string &src = (attr_idx_ >= 0) ? attrs_[(size_t)attr_idx_].value : cur_value_;
         if (value_chunk_pos_ >= src.size()) return S_FALSE;
         size_t avail = src.size() - value_chunk_pos_;
@@ -2203,7 +2234,7 @@ public:
     HRESULT WINAPI WriteEndElement() override
     {
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
-        if (stack_.empty()) return fail_action();
+        if (stack_.empty()) return E_INVALIDARG_;
         Elem e = std::move(stack_.back());
         stack_.pop_back();
         ns_stack_.resize(e.ns_base);
@@ -2225,7 +2256,7 @@ public:
     HRESULT WINAPI WriteFullEndElement() override
     {
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
-        if (stack_.empty()) return fail_action();
+        if (stack_.empty()) return E_INVALIDARG_;
         close_start_tag_if_open();
         Elem e = std::move(stack_.back());
         stack_.pop_back();

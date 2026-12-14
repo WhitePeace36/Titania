@@ -323,9 +323,9 @@ static void test_lznt1_and_wow64(HMODULE ntdll)
         NTSTATUS_ st = pFrag(2, out, 64, comp, csz, 4096, &dsz, ws);
         CHK(st == 0 && dsz == 64 && memcmp(out, in + 4096, 64) == 0,
             "RtlDecompressFragment offset=4096: st=0x%08lx dsz=%lu", (unsigned long)st, dsz);
-        /* Small output buffer decompress */
+        /* Small output buffer decompress: Win11 returns STATUS_BAD_COMPRESSION_BUFFER */
         st = pDecomp(2, out, 32, comp, csz, &dsz);
-        CHK(st == (NTSTATUS_)0xC0000023 || st == 0, "RtlDecompressBuffer small: st=0x%08lx", (unsigned long)st);
+        CHK(st == (NTSTATUS_)0xC0000242, "RtlDecompressBuffer small: st=0x%08lx", (unsigned long)st);
         free(ws); free(in); free(comp); free(out);
     }
 

@@ -49,7 +49,7 @@ static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int dept
 bool der_read(const BYTE *d, size_t n, tlv &t, DWORD *err) { return der_read_depth(d, n, t, err, 0); }
 static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int depth)
 {
-    if (n < 2) { *err = n ? E_ASN1_CORRUPT : E_ASN1_EOD; return false; }
+    if (n < 2) { *err = E_ASN1_EOD; return false; }
     t.start = d; t.tag = d[0];
     if ((d[0] & 0x1F) == 0x1F) { *err = E_ASN1_BADTAG; return false; }   /* multi-byte tags: none of ours */
     size_t len, hl;
@@ -2273,11 +2273,12 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
             return TRUE;
         }
         if (tt_debug) TT_TRACE("CryptEncodeObjectEx: no encoder for %s\n", (uintptr_t)type >> 16 ? type : "(id)");
+        if (len) *len = 0;
         return fail(ERROR_FILE_NOT_FOUND);
     }
-    if (!info) return fail(E_ACCESS_VIOLATION);
+    if (!info) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
     /* signer infos are PKCS #7 structures: the encoding type must say so */
-    if (((uintptr_t)type == 500 || (uintptr_t)type == 501) && !(enc & 0x10000 /* PKCS_7_ASN_ENCODING */)) return fail(E_INVALIDARG_);
+    if (((uintptr_t)type == 500 || (uintptr_t)type == 501) && !(enc & 0x10000 /* PKCS_7_ASN_ENCODING */)) { if (len) *len = 0; return fail(E_INVALIDARG_); }
     std::vector<BYTE> o; DWORD err = 0;
     enc_errsize = 0;
     if (!cd->enc(info, o, &err)) { if (len) *len = enc_errsize; return fail(err); }
@@ -2285,13 +2286,18 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         size_t alloc_sz = o.size() ? o.size() : 1;
         void *(WINAPI *alloc_fn)(size_t) = nullptr;
         void (WINAPI *free_fn)(void *) = nullptr;
-        if (!read_encode_para(para, &alloc_fn, &free_fn)) return fail(E_ACCESS_VIOLATION);
+        if (!read_encode_para(para, &alloc_fn, &free_fn)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
         BYTE *b = alloc_fn ? (BYTE *)alloc_fn(alloc_sz) : (BYTE *)tt_local_alloc(alloc_sz, false);
-        if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
+        if (!b) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
         if (!o.empty()) memcpy(b, o.data(), o.size());
         *(BYTE **)out = b;
         if (len) *len = (DWORD)o.size();
         return TRUE;
+    }
+    if (out && len && *len < o.size()) {
+        if (*len && tt_mem_writable(out, *len)) memcpy(out, o.data(), *len);
+        *len = (DWORD)o.size();
+        return fail(ERROR_MORE_DATA);
     }
     return put_bytes(o.data(), o.size(), out, len);
 }
@@ -2338,14 +2344,15 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
             }
             *(BYTE **)out = b;
             if (len) *len = got;
+            tt_set_last_error(0);
             return TRUE;
         }
         if (tt_debug) TT_TRACE("CryptDecodeObjectEx: no decoder for %s\n", (uintptr_t)type >> 16 ? type : "(id)");
+        if (len) *len = 0;
         return fail(ERROR_FILE_NOT_FOUND);
     }
-    if (!d && n) return fail(E_ACCESS_VIOLATION);
-    if (!n) return fail(E_ASN1_EOD);
-    if (!d || !tt_mem_readable(d, n)) return fail(E_ACCESS_VIOLATION);
+    if (!d || !n) { if (len) *len = 0; return fail(E_ASN1_EOD); }
+    if (!tt_mem_readable(d, n)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
     size_t need = 0; DWORD err = 0;
     if (!run_decoder(cd, d, n, flags, nullptr, 0, &need, &err)) {
         if (tt_debug) {
@@ -2356,20 +2363,22 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
                 TT_TRACE("CryptDecodeObjectEx(#%u, enc=%#x, n=%u, flags=%#x): decode failed err=%#x\n",
                          (unsigned)(uintptr_t)type, (unsigned)enc, (unsigned)n, (unsigned)flags, (unsigned)err);
         }
+        if (len) *len = 0;
         return fail(err);
     }
     if (flags & 0x8000 /* CRYPT_DECODE_ALLOC_FLAG */) {
-        if (!out) return fail(ERROR_INVALID_PARAMETER);
-        if (!tt_mem_writable(out, sizeof(void *))) return fail(E_ACCESS_VIOLATION);
+        if (!out) { if (len) *len = 0; return fail(ERROR_INVALID_PARAMETER); }
+        if (!tt_mem_writable(out, sizeof(void *))) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
         if (len && !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
         void *(WINAPI *alloc_fn)(size_t) = nullptr;
         void (WINAPI *free_fn)(void *) = nullptr;
-        if (!read_encode_para(para, &alloc_fn, &free_fn)) return fail(E_ACCESS_VIOLATION);
+        if (!read_encode_para(para, &alloc_fn, &free_fn)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
         BYTE *b = alloc_fn ? (BYTE *)alloc_fn(need) : (BYTE *)tt_local_alloc(need ? need : 1, true);
-        if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
+        if (!b) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
         run_decoder(cd, d, n, flags, b, need, &need, &err);
         *(BYTE **)out = b;
         if (len) *len = (DWORD)need;
+        tt_set_last_error(0);
         return TRUE;
     }
     if (!len) return fail(ERROR_INVALID_PARAMETER);

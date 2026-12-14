@@ -2170,6 +2170,8 @@ run "wave_952 (Wave 952: Win11 26100 Sweep Pack 14 Codepages/Unicode/Collation/N
 run "wave_953 (Wave 953: Win11 26100 sweep 15 parity for CommandLineToArgvW/Shlwapi/SHGetFileInfo/Assoc/OLE/IStream/ImageList/DPA/DSA)" "WAVE_953 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_953.exe
 
 run "wave_955 (Wave 955: Win11 26100 Sweep Pack 12 parity for DirectWrite, WIC, and Media Foundation)" "WAVE_955 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_955.exe
+
+run "wave_954 (Wave 954: Win11 26100 Sweep Pack 13 parity: Base64/Hex/PEM, ASN.1 DER, NT Compression, XML Lite, MSVC Demangler, Version Info ANSI16)" "WAVE_954 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_954.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

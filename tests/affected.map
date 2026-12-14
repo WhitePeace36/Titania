@@ -1869,3 +1869,13 @@ src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_899|wave_955)\b
 src/mfplat.cpp            ^(mfplat|wave_955)\b
 src/mfbuffer.cpp          ^(mfplat|mfwriter|wave_955)\b
 src/mfdxgi.cpp            ^(mfplat|mfengine|wave_955)\b
+
+# Wave 954: Win11 10.0.26100 Sweep Pack 13 Parity
+tests/wave_954.c          ^wave_954\b
+src/crypt_msg.cpp         ^(crypt32|wave_936|wave_954)\b
+src/crypt_asn1.cpp        ^(crypt32|wave_936|wave_954)\b
+src/ntdll_rtl_ext.cpp     ^(p3_ntdll_452|ntdll|rtl|wave_905|wave_954)\b
+src/xmllite.cpp           ^(msxml|wave_917|wave_954)\b
+src/dbghelp.cpp           ^(dbghelp|wave_922|wave_954)\b
+src/vcruntime.cpp         ^(crt|crtext|crtconf|dbghelp|wave_954)\b
+src/version.cpp           ^(wave_922|wave_954)\b

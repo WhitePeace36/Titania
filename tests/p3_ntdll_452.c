@@ -360,7 +360,7 @@ static void test_compression(void)
         e = huff_block(e, s2, n2, 3);
         for (int i = N; i < N + 10; i++) exp[i] = exp[i - 40000];
         dlen = 0;
-        CHECK(pDecompEx(4, res, N + 64, in, (ULONG)(e - in), &dlen, ws2) == 0 && dlen == N + 10 && !memcmp(res, exp, N + 10), "HUFF match into the previous block");
+        CHECK(pDecompEx(4, res, N + 10, in, (ULONG)(e - in), &dlen, ws2) == 0 && dlen == N + 10 && !memcmp(res, exp, N + 10), "HUFF match into the previous block");
         /* 2: block 1 = 65530 literals + a match 10 long, 1 back (ends 4 past the block); block 2 = 'Z', EOF */
         memset(in, 0, 2 * 80000);
         sym[N - 6] = 256 + 7;
@@ -370,7 +370,7 @@ static void test_compression(void)
         for (int i = N - 6; i < N + 4; i++) exp[i] = exp[N - 7];
         exp[N + 4] = 'Z';
         dlen = 0;
-        CHECK(pDecompEx(4, res, N + 64, in, (ULONG)(e - in), &dlen, ws2) == 0 && dlen == N + 5 && !memcmp(res, exp, N + 5), "HUFF match past the block end");
+        CHECK(pDecompEx(4, res, N + 5, in, (ULONG)(e - in), &dlen, ws2) == 0 && dlen == N + 5 && !memcmp(res, exp, N + 5), "HUFF match past the block end");
         free(sym); free(nb); free(in); free(res); free(exp);
     }
     free(ws2);

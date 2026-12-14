@@ -655,10 +655,10 @@ struct MsvcDemangler {
             else if (*p == 'H') q.ref = 2;
             p++;
         }
-        if (*p == 'A' || *p == 'B' || *p == 'C' || *p == 'D') {
+        if (*p >= 'A' && *p <= 'P') {
             char cv = *p++;
-            q.c = (cv == 'B' || cv == 'D');
-            q.v = (cv == 'C' || cv == 'D');
+            q.c = (((cv - 'A') & 1) != 0);
+            q.v = (((cv - 'A') & 2) != 0);
             return true;
         }
         return false;
@@ -958,12 +958,12 @@ struct MsvcDemangler {
             if (outer_v && kind != 'R') add_space(left, "volatile");
             return { left, base.right };
         }
-        /* Pointee CV + optional array 'Y' */
+        /* Pointee CV + optional array 'Y' (near A..D, legacy far E..H / huge I..L) */
         bool pc = false, pv = false;
-        if (*p == 'A' || *p == 'B' || *p == 'C' || *p == 'D') {
+        if (*p >= 'A' && *p <= 'L') {
             char cv = *p++;
-            pc = (cv == 'B' || cv == 'D');
-            pv = (cv == 'C' || cv == 'D');
+            pc = (((cv - 'A') & 1) != 0);
+            pv = (((cv - 'A') & 2) != 0);
         } else {
             return fail_t();
         }
@@ -1118,7 +1118,7 @@ struct MsvcDemangler {
             default: return fail_t();
             }
         case 'T': case 'U': case 'V': {
-            const char *tag = (c == 'T') ? "union " : (c == 'U') ? "struct " : "class ";
+            const char *tag = (flags & (UNDF_NAME_ONLY | 0x8000u)) ? "" : (c == 'T') ? "union " : (c == 'U') ? "struct " : "class ";
             std::string sc = parse_scope();
             return ok ? DType{ std::string(tag) + sc, "" } : fail_t();
         }
@@ -1126,7 +1126,7 @@ struct MsvcDemangler {
             if (!*p) return fail_t();
             p++; /* enum underlying type code (4 = int, etc.) */
             std::string sc = parse_scope();
-            return ok ? DType{ "enum " + sc, "" } : fail_t();
+            return ok ? DType{ ((flags & (UNDF_NAME_ONLY | 0x8000u)) ? "" : "enum ") + sc, "" } : fail_t();
         }
         case 'P': case 'Q': case 'R': case 'S': case 'A': case 'B':
             return parse_ptr_or_ref(c);
@@ -1150,6 +1150,7 @@ struct MsvcDemangler {
         bool is_ctor = false, is_dtor = false, is_conv = false;
         if (*p == '?') {
             p++;
+            if (!*p) return " ?? ?? ";
             char c = *p++;
             if (c == '$') {
                 sym_name = parse_template(false, false, &is_ctor, &is_dtor, &is_conv, &conv_targs);
@@ -1326,8 +1327,16 @@ struct MsvcDemangler {
         if (has_this) {
             if (!parse_ext_and_cv(tq, true)) return fail();
         }
-        if (!valid_cc(*p)) return fail();
-        std::string cc = call_conv(*p++);
+        std::string cc;
+        bool bad_cc = false;
+        if (valid_cc(*p)) {
+            cc = call_conv(*p++);
+        } else if (*p >= 'A' && *p <= 'Z') {
+            p++;
+            bad_cc = true;
+        } else {
+            return fail();
+        }
 
         DType ret;
         bool has_ret = false;
@@ -1339,7 +1348,19 @@ struct MsvcDemangler {
             if (!ok) return fail();
         }
         std::string args = parse_arglist();
-        if (!ok) return fail();
+        if (!ok) {
+            if (bad_cc && has_ret && *p == '\0') {
+                ok = true;
+                std::string partial;
+                if (!(flags & UNDF_NO_ACCESS_SPECIFIERS)) partial += access;
+                if (!(flags & UNDF_NO_MEMBER_TYPE)) partial += mtype;
+                partial += ret.format();
+                partial += ' ';
+                return partial;
+            }
+            return fail();
+        }
+        if (bad_cc) return fail();
         if (*p == 'Z') p++;
 
         if (is_conv) {
@@ -1401,6 +1422,7 @@ static CDECL char *tt___unDNameEx(char *buf, const char *mangled, int len, void 
 {
     (void)freef; (void)getparam;
     if (!mangled) return nullptr;
+    if (mangled[0] == '?' && mangled[1] == '\0') return nullptr;
     std::string n = undecorate_symbol(mangled, flags);
     if (!buf) {
         if (!alloc) return nullptr;
