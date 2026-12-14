@@ -1320,7 +1320,14 @@ int narrow_result(const WCHAR *w, int wn, char *out, int n)
     if (!wn) return 0;
     int an = tt_utf16_to_utf8(w, wn, nullptr, 0);
     if (!n) return an;
-    if (!out || n < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!out || n < an) {
+        if (out && n > 0 && tt_mem_writable(out, (size_t)n)) {
+            std::vector<char> tmp((size_t)an);
+            if (tt_utf16_to_utf8(w, wn, tmp.data(), an) > 0) memcpy(out, tmp.data(), (size_t)n);
+        }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     return tt_utf16_to_utf8(w, wn, out, n);
 }
 static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, const NUMBERFMTA_ *f, char *out, int n)

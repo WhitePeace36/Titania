@@ -1965,7 +1965,7 @@ static void topic454_wsaconnectbyname_and_ov(void)
 
 /* Regression: Winsock event-starvation / connection-state stalls (POE2 audit):
  * (1) WSAEventSelect + overlapped WSARecv completing while FD_READ is disabled must not silence future FD_READ;
- * (2) failed non-blocking connect in select()/WSAPoll() must not report writefds/POLLWRNORM;
+ * (2) failed non-blocking connect in select() must not report writefds, and in WSAPoll() reports POLLERR|POLLHUP|POLLWRNORM (Win11 26100);
  * (3) non-blocking connect completed via WSAPoll() must transition to ST_CONNECTED (peer FIN + getpeername);
  * (4) overlapped WSARecv(MSG_WAITALL) must wait for all requested bytes across split sends. */
 static void poe2_connection_stalls(void)
@@ -2034,13 +2034,13 @@ static void poe2_connection_stalls(void)
         CHECK(select(0, &rd, &wr, &ex, &tv) == 1);
         CHECK(FD_ISSET(c1, &ex) && !FD_ISSET(c1, &wr) && !FD_ISSET(c1, &rd));
         closesocket(c1);
-        /* WSAPoll(): refused connect -> POLLERR|POLLHUP, never POLLWRNORM */
+        /* WSAPoll(): refused connect -> POLLERR|POLLHUP|POLLWRNORM when POLLWRNORM requested (Win11 26100 & Wine sock.c) */
         SOCKET c2 = socket(AF_INET, SOCK_STREAM, 0);
         CHECK(!ioctlsocket(c2, FIONBIO, &nb));
         CHECK(connect(c2, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
         WSAPOLLFD pf = { c2, POLLRDNORM | POLLWRNORM, 0 };
         CHECK(WSAPoll(&pf, 1, 3000) == 1);
-        CHECK((pf.revents & (POLLERR | POLLHUP)) == (POLLERR | POLLHUP) && !(pf.revents & POLLWRNORM));
+        CHECK(pf.revents == (POLLERR | POLLHUP | POLLWRNORM));
         closesocket(c2);
         closesocket(unused);
     }

@@ -1684,7 +1684,11 @@ static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
     int an = tt_utf16_to_acp(w.data(), wn, tmp, sizeof tmp);
     if (an <= 0) return 0;
     if (!n) return an;
-    if (n < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (n < an) {
+        if (b && n > 0 && tt_mem_writable(b, (size_t)n)) memcpy(b, tmp, (size_t)n);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     memcpy(b, tmp, (size_t)an);
     return an;
 }

@@ -1458,7 +1458,11 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
     }
     size_t copy_len = r.size();
     if (n == copy_len && copy_len > 0 && r[copy_len - 1] == (C)'\\') copy_len--;   /* Win11: drops trailing '\' when 1 char short */
-    if (copy_len + 1 > n) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
+    if (copy_len + 1 > n) {
+        if (n >= 1 && tt_mem_writable(out, sizeof(C))) out[0] = 0;
+        tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */);
+        return FALSE;
+    }
     for (size_t i = 0; i < copy_len; i++) out[i] = r[i];
     out[copy_len] = 0;
     tt_set_last_error(234 /* ERROR_MORE_DATA */);

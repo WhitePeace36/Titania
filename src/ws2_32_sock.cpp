@@ -1588,12 +1588,12 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
                 int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
                 if (st == ST_CONNECTING && (h & (POLLOUT | POLLERR | POLLHUP))) {
                     if (finish_connecting(s, (uint32_t)h)) {
-                        fds[i].revents = WP_ERR | WP_HUP;
+                        fds[i].revents = WP_ERR | WP_HUP | ((fds[i].events & WP_WRNORM) ? WP_WRNORM : 0);
                         r++;
                         continue;
                     }
                 } else if (st == ST_FRESH && __atomic_load_n(&s->errs[4], __ATOMIC_ACQUIRE)) {
-                    fds[i].revents = WP_ERR | WP_HUP;
+                    fds[i].revents = WP_ERR | WP_HUP | ((fds[i].events & WP_WRNORM) ? WP_WRNORM : 0);
                     r++;
                     continue;
                 }

@@ -61,12 +61,15 @@ int put_wide(const WCHAR *s, size_t n, WCHAR *buf, int len)
     memcpy(buf, s, n * 2); buf[n] = 0;
     return (int)n + 1;
 }
-int wide_to_ansi(const WCHAR *w, int wlen, char *buf, int len)
+int wide_to_ansi(const WCHAR *w, int wlen, char *buf, int len, bool partial = false)
 {
     char *u = tt_w2u(w, wlen);
     int n = (int)strlen(u);
     if (!len) { free(u); return n + 1; }
-    if (len < n + 1) { free(u); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (len < n + 1) {
+        if (partial && buf && len > 0 && tt_mem_writable(buf, (size_t)len)) memcpy(buf, u, (size_t)len);
+        free(u); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0;
+    }
     memcpy(buf, u, n + 1); free(u);
     return n + 1;
 }
@@ -2489,14 +2492,14 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
     int n = tt_GetDateFormatW(lcid, flags, d, f, w, 512); free(f);
-    return n ? wide_to_ansi(w, n - 1, buf, len) : 0;
+    return n ? wide_to_ansi(w, n - 1, buf, len, true) : 0;
 }
 static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
 {
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
     int n = tt_GetTimeFormatW(lcid, flags, t, f, w, 512); free(f);
-    return n ? wide_to_ansi(w, n - 1, buf, len) : 0;
+    return n ? wide_to_ansi(w, n - 1, buf, len, true) : 0;
 }
 
 /* ------------------------------------------------------------------ time-zone conversion */
