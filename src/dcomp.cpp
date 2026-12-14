@@ -356,10 +356,19 @@ bool dcomp_copy_in(void *dst, const void *src, size_t n)
 }
 template <class T> inline bool dcomp_read(const T *p, T *out) { return dcomp_copy_in(out, p, sizeof(T)); }
 template <class T> inline bool dcomp_read_ref(const T &r, T *out) { return dcomp_read(dcomp_ref_ptr(r), out); }
-inline bool dcomp_com_readable(const void *o)
+static bool dcomp_vtable_ok(const void *obj)
 {
-    void *vt = NULL;
-    return o && dcomp_read((void *const *)o, &vt) && tt_mem_readable(vt, sizeof(void *));
+    void *vptr = nullptr, *fn0 = nullptr, *fn1 = nullptr, *fn2 = nullptr;
+    uint8_t b = 0;
+    if (!obj || !tt_peek_ptr(obj, &vptr) || !vptr) return false;
+    if (!tt_peek_ptr(vptr, &fn0) || !fn0 || !tt_peek_u8(fn0, &b)) return false;
+    if (!tt_peek_ptr((const char *)vptr + sizeof(void *), &fn1) || !fn1 || !tt_peek_u8(fn1, &b)) return false;
+    if (!tt_peek_ptr((const char *)vptr + 2 * sizeof(void *), &fn2) || !fn2 || !tt_peek_u8(fn2, &b)) return false;
+    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
+    MBI_ mbi = {};
+    DWORD err = 0;
+    if (tt_virtual_query(fn0, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
+    return true;
 }
 
 /* calls into DXVK's objects by their vtable slots (d3d11.h / dxgi1_6.h; checked against the SDK headers) */
@@ -487,14 +496,27 @@ struct SwapChain final : IDXGISwapChain4_ {
     RGBA bg = { 0, 0, 0, 0 };
     HANDLE waitable = NULL;   /* the frame latency semaphore (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) */
     D12 *d12 = NULL;          /* made with a D3D12 command queue (dev, back, front: NULL) */
-    struct Priv { GUID g; std::vector<uint8_t> data; tt::IUnknown *u; };
+    struct PrivBox {
+        LONG refs = 1;
+        tt::IUnknown *u;
+        explicit PrivBox(tt::IUnknown *p) : u(p) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (u) u->Release();
+                delete this;
+            }
+        }
+    };
+    struct Priv { GUID g; std::vector<uint8_t> data; PrivBox *u; };
     std::vector<Priv> priv;
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            for (Priv &p : priv) if (p.u) p.u->Release();
+            for (Priv &p : priv) if (p.u) p.u->unpin();
             if (d12) d12_free(d12);
             rel(back); rel(front); rel(output); rel(factory); rel(dev);
             if (waitable) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(waitable);
@@ -526,7 +548,7 @@ struct SwapChain final : IDXGISwapChain4_ {
             buf.resize(n);
             if (!dcomp_copy_in(buf.data(), d, n)) return E_INVALIDARG;
         }
-        tt::IUnknown *old_u = NULL;
+        PrivBox *old_u = NULL;
         {
             Lock l;
             Priv *p = find(gid);
@@ -537,29 +559,32 @@ struct SwapChain final : IDXGISwapChain4_ {
                 p->data = std::move(buf);
             }
         }
-        if (old_u) old_u->Release();
+        if (old_u) old_u->unpin();
         return S_OK;
     }
     HRESULT WINAPI SetPrivateDataInterface(const GUID &g, tt::IUnknown *u) override
     {
         GUID gid;
         if (!dcomp_read_ref(g, &gid)) return E_INVALIDARG;
+        PrivBox *nb = NULL;
         if (u) {
-            if (!dcomp_com_readable(u)) return E_INVALIDARG;
+            if (!dcomp_vtable_ok(u)) return E_INVALIDARG;
             u->AddRef();
+            nb = new (std::nothrow) PrivBox(u);
+            if (!nb) { u->Release(); return E_OUTOFMEMORY; }
         }
-        tt::IUnknown *old_u = NULL;
+        PrivBox *old_u = NULL;
         {
             Lock l;
             Priv *p = find(gid);
             if (p && p->u) old_u = p->u;
-            if (!u) { if (p) priv.erase(priv.begin() + (p - priv.data())); }
+            if (!nb) { if (p) priv.erase(priv.begin() + (p - priv.data())); }
             else {
                 if (!p) { priv.push_back({ gid, {}, NULL }); p = &priv.back(); }
-                p->data.clear(); p->u = u;
+                p->data.clear(); p->u = nb;
             }
         }
-        if (old_u) old_u->Release();
+        if (old_u) old_u->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT *n, void *d) override
@@ -570,7 +595,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (!dcomp_read(n, &cap) || !tt_mem_writable(n, sizeof(UINT))) return E_INVALIDARG;
         UINT need = 0;
         bool found = false, is_u = false;
-        tt::IUnknown *u = NULL;
+        PrivBox *box = NULL;
         std::vector<uint8_t> bytes;
         {
             Lock l;
@@ -580,7 +605,7 @@ struct SwapChain final : IDXGISwapChain4_ {
                 is_u = p->u != NULL;
                 need = is_u ? (UINT)sizeof(void *) : (UINT)p->data.size();
                 if (d && cap >= need) {
-                    if (is_u) { u = p->u; u->AddRef(); }
+                    if (is_u) { box = p->u; box->pin(); }
                     else bytes = p->data;
                 }
             }
@@ -589,11 +614,17 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (!d) { *n = need; return S_OK; }
         if (cap < need) { *n = need; return (HRESULT)0x887A0003 /* DXGI_ERROR_MORE_DATA */; }
         if (need && !tt_mem_writable(d, need)) {
-            if (u) u->Release();
+            if (box) box->unpin();
             return E_INVALIDARG;
         }
-        if (is_u) memcpy(d, &u, sizeof(void *));
-        else if (need) memcpy(d, bytes.data(), need);
+        if (box) {
+            tt::IUnknown *u = box->u;
+            u->AddRef();
+            memcpy(d, &u, sizeof(void *));
+            box->unpin();
+        } else if (need) {
+            memcpy(d, bytes.data(), need);
+        }
         *n = need;
         return S_OK;
     }
@@ -1346,7 +1377,7 @@ struct Visual final : Obj<IDCompVisual> {
 template <class T> T *ours_ref(tt::IUnknown *p)
 {
     void *o = NULL;
-    if (!dcomp_com_readable(p) || p->QueryInterface(IID_tt_dcomp_object, &o) < 0 || !o) return NULL;
+    if (!dcomp_vtable_ok(p) || p->QueryInterface(IID_tt_dcomp_object, &o) < 0 || !o) return NULL;
     return static_cast<T *>(static_cast<tt::IUnknown *>(o));   /* caller owns the QI ref */
 }
 template <class T> T *ours(tt::IUnknown *p)
@@ -1501,7 +1532,7 @@ HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 {
     RectClip *rc = NULL;
     if (c) {
-        if (!dcomp_com_readable(c)) return E_INVALIDARG;
+        if (!dcomp_vtable_ok(c)) return E_INVALIDARG;
         void *x = NULL;
         if (c->QueryInterface(IID_IDCompositionRectangleClip, &x) < 0 || !x) return E_INVALIDARG;
         ((tt::IUnknown *)x)->Release();
@@ -1517,7 +1548,7 @@ HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
 {
     bool sc = false, sh = false;
     if (c) {
-        if (!dcomp_com_readable(c)) return E_INVALIDARG;
+        if (!dcomp_vtable_ok(c)) return E_INVALIDARG;
         void *x = NULL;
         Surface *s = NULL;
         if (c->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) {
@@ -2541,20 +2572,6 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
     o.release();   /* ownership of the object reference transferred to hc */
     *out = hc;
     return S_OK;
-}
-
-static bool dcomp_vtable_ok(const void *obj)
-{
-    void *vptr = nullptr, *fn0 = nullptr, *fn2 = nullptr;
-    uint8_t b = 0;
-    if (!obj || !tt_peek_ptr(obj, &vptr) || !vptr) return false;
-    if (!tt_peek_ptr(vptr, &fn0) || !fn0 || !tt_peek_u8(fn0, &b)) return false;
-    if (!tt_peek_ptr((const char *)vptr + 2 * sizeof(void *), &fn2) || !fn2 || !tt_peek_u8(fn2, &b)) return false;
-    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
-    MBI_ mbi = {};
-    DWORD err = 0;
-    if (tt_virtual_query(fn0, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
-    return true;
 }
 
 /* the rendering device: an IDXGIDevice (DCompositionCreateDevice) or any IUnknown that is one (2/3); NULL: none */

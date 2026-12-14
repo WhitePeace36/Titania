@@ -36,7 +36,7 @@ std::shared_ptr<const Curve> curve_of(void *animation, Core *c)
 {
     void *x = NULL;
     tt::IUnknown *o = (tt::IUnknown *)animation;
-    if (!dcomp_com_readable(o) || o->QueryInterface(IID_tt_dcomp_animation, &x) < 0 || !x) return NULL;
+    if (!dcomp_vtable_ok(o) || o->QueryInterface(IID_tt_dcomp_animation, &x) < 0 || !x) return NULL;
     Animation *a = static_cast<Animation *>((IDCompAnimation *)x);
     std::shared_ptr<const Curve> cv;
     if (a->core == c) {
@@ -104,7 +104,7 @@ struct Xform {
 Xform *as_xform_ref(tt::IUnknown *o, Core *c)
 {
     void *x = NULL;
-    if (!dcomp_com_readable(o) || o->QueryInterface(IID_tt_dcomp_xform, &x) < 0 || !x) return NULL;
+    if (!dcomp_vtable_ok(o) || o->QueryInterface(IID_tt_dcomp_xform, &x) < 0 || !x) return NULL;
     Xform *xf = (Xform *)x;
     if (xf->owner != c) { xf->self->Release(); return NULL; }
     return xf;
@@ -212,7 +212,7 @@ HRESULT core_effect_group(Core *c, void **out)
 EffectGroup *as_effect_group_ref(tt::IUnknown *o, Core *c)
 {
     void *x = NULL;
-    if (!dcomp_com_readable(o) || o->QueryInterface(IID_tt_dcomp_effect_group, &x) < 0 || !x) return NULL;
+    if (!dcomp_vtable_ok(o) || o->QueryInterface(IID_tt_dcomp_effect_group, &x) < 0 || !x) return NULL;
     EffectGroup *g = static_cast<EffectGroup *>((IDCompEffectGroup *)x);
     if (g->core != c) { g->Release(); return NULL; }
     return g;
