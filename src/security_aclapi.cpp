@@ -622,6 +622,7 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
             if ((size_t)(end - p) < 8) return ERROR_INVALID_PARAMETER;
             WORD sz; memcpy(&sz, p + 2, 2);
             if (sz < 8 || (size_t)sz > (size_t)(end - p)) return ERROR_INVALID_PARAMETER;
+            if (is_object_ace_type(p[0]) && sz < 12) return ERROR_INVALID_PARAMETER;
             size_t at = ace_sid_at(p);
             const BYTE *sid = (at && at + 8u <= sz && sid_valid(p + at) && at + sid_len(p + at) <= sz) ? p + at : nullptr;
             ace a = { p, sz, p[0], p[1], 0, sid };
@@ -839,8 +840,8 @@ static WINAPI DWORD tt_GetEffectiveRightsFromAclA(ACL_ *acl, TRUSTEE_W_ *t, DWOR
     WCHAR *n = nullptr;
     if (w.TrusteeForm == TRUSTEE_IS_NAME && w.ptstrName) {
         size_t slen = 0;
-        if (!tt_safe_cstrnlen((const char *)t->ptstrName, 4096, &slen)) return ERROR_INVALID_PARAMETER;
-        w.ptstrName = n = tt_acp2w((const char *)t->ptstrName, -1);
+        if (!tt_safe_cstrnlen((const char *)w.ptstrName, 4096, &slen)) return ERROR_INVALID_PARAMETER;
+        w.ptstrName = n = tt_acp2w((const char *)w.ptstrName, -1);
         if (!n) return ERROR_NOT_ENOUGH_MEMORY;
     }
     DWORD r = tt_GetEffectiveRightsFromAclW(acl, &w, mask);

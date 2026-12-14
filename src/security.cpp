@@ -991,40 +991,55 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         void *p = nullptr;
         memcpy(&p, info, sizeof p);
         if (cls == 6) {
+            std::vector<BYTE> *nd = nullptr;
             if (p) {
                 if (!tt_mem_readable(p, sizeof(ACL_))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-                WORD asz = ((const ACL_ *)p)->AclSize;
-                if (asz >= sizeof(ACL_) && !tt_mem_readable(p, asz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-                if (!acl_ok((const ACL_ *)p)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
+                WORD asz = 0;
+                memcpy(&asz, (const BYTE *)p + 2, 2);
+                if (asz < sizeof(ACL_)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
+                if (!tt_mem_readable(p, asz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+                nd = new (std::nothrow) std::vector<BYTE>((const BYTE *)p, (const BYTE *)p + asz);
+                if (!nd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (((const ACL_ *)nd->data())->AclSize != asz || !acl_ok((const ACL_ *)nd->data())) {
+                    delete nd;
+                    tt_set_last_error(1336 /* ERROR_INVALID_ACL */);
+                    return FALSE;
+                }
+            } else {
+                nd = new (std::nothrow) std::vector<BYTE>();
+                if (!nd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             }
-            auto *nd = p ? new (std::nothrow) std::vector<BYTE>((const BYTE *)p, (const BYTE *)p + ((const ACL_ *)p)->AclSize)
-                         : new (std::nothrow) std::vector<BYTE>();
-            if (!nd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             tt::ScopedLock l(tk->lock);
             delete tk->dacl;
             tk->dacl = nd;
             return TRUE;
         }
-        if (p) {
-            if (!tt_mem_readable(p, 8)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-            if (sid_valid(p) && !tt_mem_readable(p, sid_len(p))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        if (!p) { tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
+        if (!tt_mem_readable(p, 8)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        BYTE shdr[8];
+        memcpy(shdr, p, 8);
+        if (!sid_valid(shdr)) { tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
+        DWORD sl = sid_len(shdr);
+        if (!tt_mem_readable(p, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        sid_buf local_sid = {};
+        memcpy(local_sid.b, p, sl);
+        if (!sid_valid(local_sid.b) || sid_len(local_sid.b) != sl) {
+            tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_);
+            return FALSE;
         }
-        if (!sid_valid(p)) { tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
         sid_buf u = user_sid(), ba = make_sid(5, { 32, 544 });
         if (cls == 4) {
             /* the owner: the user, or a group the token holds with SE_GROUP_OWNER (enabled Administrators) */
-            bool admins = sid_eq(p, ba.b) && tk->elevated && !(tk->deny_only & (1u << 8));
-            if (!sid_eq(p, u.b) && !admins) { tt_set_last_error(ERROR_INVALID_OWNER_); return FALSE; }
+            bool admins = sid_eq(local_sid.b, ba.b) && tk->elevated && !(tk->deny_only & (1u << 8));
+            if (!sid_eq(local_sid.b, u.b) && !admins) { tt_set_last_error(ERROR_INVALID_OWNER_); return FALSE; }
             tt::ScopedLock l(tk->lock); tk->owner_admins = admins;
             return TRUE;
         }
-        group_def g[MAX_GROUPS]; int n = token_groups(tk.t, g); bool ok = sid_eq(p, u.b);
-        for (int i = 0; i < n; i++) if (sid_eq(p, g[i].sid.b) && !(g[i].attrs & 0x60 /* integrity */)) ok = true;
+        group_def g[MAX_GROUPS]; int n = token_groups(tk.t, g); bool ok = sid_eq(local_sid.b, u.b);
+        for (int i = 0; i < n; i++) if (sid_eq(local_sid.b, g[i].sid.b) && !(g[i].attrs & 0x60 /* integrity */)) ok = true;
         if (!ok) { tt_set_last_error(ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
-        sid_buf grp = {};
-        memcpy(grp.b, p, sid_len(p));
         tt::ScopedLock l(tk->lock);
-        tk->group = grp;
+        tk->group = local_sid;
         return TRUE;
     }
     case 25: {   /* TokenIntegrityLevel: TOKEN_MANDATORY_LABEL { { PSID, Attributes } } */
@@ -1032,14 +1047,22 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (!info || !tt_mem_readable(info, 2 * sizeof(void *))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         const BYTE *sid = nullptr;
         memcpy(&sid, info, sizeof sid);
-        if (sid) {
-            if (!tt_mem_readable(sid, 8)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-            if (sid_valid(sid) && !tt_mem_readable(sid, sid_len(sid))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        }
+        if (!sid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_readable(sid, 8)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        BYTE shdr[8];
+        memcpy(shdr, sid, 8);
         /* a mandatory label SID: S-1-16-<rid> (bug: any SID was accepted and the level never changed) */
-        if (!sid_valid(sid) || sid[1] != 1 || memcmp(sid + 2, "\0\0\0\0\0\x10", 6)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!sid_valid(shdr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        DWORD sl = sid_len(shdr);
+        if (!tt_mem_readable(sid, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        sid_buf local_sid = {};
+        memcpy(local_sid.b, sid, sl);
+        if (!sid_valid(local_sid.b) || local_sid.b[1] != 1 || memcmp(local_sid.b + 2, "\0\0\0\0\0\x10", 6)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         DWORD rid = 0;
-        memcpy(&rid, sid + 8, 4);
+        memcpy(&rid, local_sid.b + 8, 4);
         if (rid > 0x7FFFFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         bool tcb;
         { TokRef eff((HANDLE)(LONG_PTR)-6); tcb = token_priv_enabled(eff.t, 7 /* SeTcbPrivilege */); }
@@ -1182,36 +1205,70 @@ bool tt_sec::priv_enabled(DWORD luid) { return tt_privilege_enabled(luid); }
  * Returns 0, ERROR_NOT_ALL_ASSIGNED or an error that fails the call. */
 DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen, int64_t count_override)
 {
-    tt::ScopedLock l(t->lock);
-    DWORD newattrs[MAX_PRIVS]; bool removed[MAX_PRIVS] = {};
-    for (int i = 0; i < t->nprivs; i++) newattrs[i] = t->p[i].attrs;
-    bool all = true;
-    if (disable_all) { for (int i = 0; i < t->nprivs; i++) newattrs[i] &= ~2u; }
-    else if (state) {
-        DWORD nstate = count_override >= 0 ? (DWORD)count_override : state[0];
+    uint8_t op[64] = {};   /* bit 0: seen, bit 1: SE_PRIVILEGE_ENABLED, bit 2: SE_PRIVILEGE_REMOVED */
+    bool unknown = false;
+    if (!disable_all && state) {
+        DWORD nstate = 0;
+        if (count_override >= 0) nstate = (DWORD)count_override;
+        else memcpy(&nstate, state, 4);
         for (DWORD k = 0; k < nstate; k++) {
-            size_t off = 1 + 3 * (size_t)k;
-            DWORD luid = state[off], hi = state[off + 1], attr = state[off + 2];
-            int i = hi ? -1 : priv_index(t, luid);
-            if (i < 0) { all = false; continue; }
-            if (attr & 0x4 /* SE_PRIVILEGE_REMOVED */) removed[i] = true;
-            else newattrs[i] = (newattrs[i] & ~2u) | (attr & 2u);
+            DWORD ent[3];
+            memcpy(ent, state + 1 + 3 * (size_t)k, sizeof ent);
+            if (ent[1] || ent[0] >= 64u) { unknown = true; continue; }
+            uint8_t &o = op[ent[0]];
+            o |= 1u;
+            if (ent[2] & 0x4u /* SE_PRIVILEGE_REMOVED */) o |= 4u;
+            else o = (uint8_t)((o & ~2u) | (ent[2] & 2u));
         }
     }
-    int changed = 0;
-    for (int i = 0; i < t->nprivs; i++) if (removed[i] || (newattrs[i] & 2) != (t->p[i].attrs & 2)) changed++;
-    if (prev) {
-        DWORD need = 4 + 12 * (DWORD)changed;
-        if (retlen) *retlen = need;
-        if (buflen < need) return ERROR_INSUFFICIENT_BUFFER;
-        prev[0] = 0;
-        for (int i = 0; i < t->nprivs; i++)
-            if (removed[i] || (newattrs[i] & 2) != (t->p[i].attrs & 2)) { DWORD *e = prev + 1 + 3 * prev[0]++; e[0] = t->p[i].luid; e[1] = 0; e[2] = t->p[i].attrs; }
+    DWORD prev_local[1 + 3 * MAX_PRIVS];
+    DWORD need = 0;
+    bool too_small = false;
+    bool all = !unknown;
+    {
+        tt::ScopedLock l(t->lock);
+        DWORD newattrs[MAX_PRIVS]; bool removed[MAX_PRIVS] = {};
+        for (int i = 0; i < t->nprivs; i++) newattrs[i] = t->p[i].attrs;
+        if (disable_all) {
+            for (int i = 0; i < t->nprivs; i++) newattrs[i] &= ~2u;
+        } else if (state) {
+            for (DWORD lo = 0; lo < 64u; lo++) {
+                if (!(op[lo] & 1u)) continue;
+                int i = priv_index(t, lo);
+                if (i < 0) { all = false; continue; }
+                if (op[lo] & 4u) removed[i] = true;
+                else newattrs[i] = (newattrs[i] & ~2u) | (op[lo] & 2u);
+            }
+        }
+        int changed = 0;
+        for (int i = 0; i < t->nprivs; i++) if (removed[i] || (newattrs[i] & 2) != (t->p[i].attrs & 2)) changed++;
+        if (prev) {
+            need = 4u + 12u * (DWORD)changed;
+            if (buflen < need) {
+                too_small = true;
+            } else {
+                DWORD out_n = 0;
+                for (int i = 0; i < t->nprivs; i++) {
+                    if (removed[i] || (newattrs[i] & 2) != (t->p[i].attrs & 2)) {
+                        DWORD *e = prev_local + 1 + 3 * (size_t)out_n++;
+                        e[0] = t->p[i].luid; e[1] = 0; e[2] = t->p[i].attrs;
+                    }
+                }
+                prev_local[0] = out_n;
+            }
+        }
+        if (!too_small) {
+            int n = 0;
+            for (int i = 0; i < t->nprivs; i++) if (!removed[i]) { t->p[n].luid = t->p[i].luid; t->p[n].attrs = newattrs[i]; n++; }
+            if (changed) t->modified = { next_luid(), 0 };
+            t->nprivs = n;
+        }
     }
-    int n = 0;
-    for (int i = 0; i < t->nprivs; i++) if (!removed[i]) { t->p[n].luid = t->p[i].luid; t->p[n].attrs = newattrs[i]; n++; }
-    if (changed) t->modified = { next_luid(), 0 };
-    t->nprivs = n;
+    if (prev) {
+        if (retlen) *retlen = need;
+        if (too_small) return ERROR_INSUFFICIENT_BUFFER;
+        memcpy(prev, prev_local, need);
+    }
     return all ? 0 : ERROR_NOT_ALL_ASSIGNED_;
 }
 static WINAPI BOOL tt_AdjustTokenPrivileges(HANDLE t, BOOL disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
