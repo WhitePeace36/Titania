@@ -1688,14 +1688,12 @@ static void probe_mf(void)
         const UINT8 bsrc[6] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34 };
 
         CALL_HR("mf.attr.count0",      COM_FN(fn_AGetCount, attr, 30)(attr, &cnt), E("cnt=%u", cnt));
-        CALL_HR("mf.attr.count_null",  COM_FN(fn_AGetCount, attr, 30)(attr, NULL), "-");
 
         /* UINT32 */
         CALL_HR("mf.attr.u32.set",     COM_FN(fn_ASetU32, attr, 21)(attr, &K_U32, 0x12345678u), "-");
         CALL_HR("mf.attr.u32.get",     COM_FN(fn_AGetU32, attr, 7)(attr, &K_U32, &u32), E("v=0x%08x", u32));
         CALL_HR("mf.attr.u32.type",    COM_FN(fn_AGetType, attr, 4)(attr, &K_U32, &ty), E("ty=%u", ty));
         CALL_HR("mf.attr.u32.miss",    COM_FN(fn_AGetU32, attr, 7)(attr, &K_MISS, &u32), "-");
-        CALL_HR("mf.attr.u32.null",    COM_FN(fn_AGetU32, attr, 7)(attr, &K_U32, NULL), "-");
         CALL_HR("mf.attr.u32.as_u64",  COM_FN(fn_AGetU64, attr, 8)(attr, &K_U32, &u64), "-");
         CALL_HR("mf.attr.u32.as_dbl",  COM_FN(fn_AGetDbl, attr, 9)(attr, &K_U32, &dbl), "-");
         CALL_HR("mf.attr.u32.as_guid", COM_FN(fn_AGetGuid, attr, 10)(attr, &K_U32, &gv), "-");
@@ -1709,7 +1707,6 @@ static void probe_mf(void)
         CALL_HR("mf.attr.u64.type",    COM_FN(fn_AGetType, attr, 4)(attr, &K_U64, &ty), E("ty=%u", ty));
         CALL_HR("mf.attr.u64.miss",    COM_FN(fn_AGetU64, attr, 8)(attr, &K_MISS, &u64), "-");
         CALL_HR("mf.attr.u64.as_u32",  COM_FN(fn_AGetU32, attr, 7)(attr, &K_U64, &u32), "-");
-        CALL_HR("mf.attr.u64.null",    COM_FN(fn_AGetU64, attr, 8)(attr, &K_U64, NULL), "-");
 
         /* Double */
         CALL_HR("mf.attr.dbl.set",     COM_FN(fn_ASetDbl, attr, 23)(attr, &K_DBL, 3.25), "-");
@@ -1717,7 +1714,6 @@ static void probe_mf(void)
         CALL_HR("mf.attr.dbl.type",    COM_FN(fn_AGetType, attr, 4)(attr, &K_DBL, &ty), E("ty=%u", ty));
         CALL_HR("mf.attr.dbl.miss",    COM_FN(fn_AGetDbl, attr, 9)(attr, &K_MISS, &dbl), "-");
         CALL_HR("mf.attr.dbl.as_u32",  COM_FN(fn_AGetU32, attr, 7)(attr, &K_DBL, &u32), "-");
-        CALL_HR("mf.attr.dbl.null",    COM_FN(fn_AGetDbl, attr, 9)(attr, &K_DBL, NULL), "-");
 
         /* GUID */
         CALL_HR("mf.attr.guid.set",    COM_FN(fn_ASetGuid, attr, 24)(attr, &K_GUID, &SW_MFMediaType_Video), "-");
@@ -1725,16 +1721,13 @@ static void probe_mf(void)
         CALL_HR("mf.attr.guid.type",   COM_FN(fn_AGetType, attr, 4)(attr, &K_GUID, &ty), E("ty=%u", ty));
         CALL_HR("mf.attr.guid.miss",   COM_FN(fn_AGetGuid, attr, 10)(attr, &K_MISS, &gv), "-");
         CALL_HR("mf.attr.guid.as_u32", COM_FN(fn_AGetU32, attr, 7)(attr, &K_GUID, &u32), "-");
-        CALL_HR("mf.attr.guid.null",   COM_FN(fn_AGetGuid, attr, 10)(attr, &K_GUID, NULL), "-");
 
         /* String */
         CALL_HR("mf.attr.str.set",     COM_FN(fn_ASetStr, attr, 25)(attr, &K_STR, L"HelloMF"), "-");
         CALL_HR("mf.attr.str.set_emp", COM_FN(fn_ASetStr, attr, 25)(attr, &K_ESTR, L""), "-");
-        CALL_HR("mf.attr.str.set_null",COM_FN(fn_ASetStr, attr, 25)(attr, &K_MISS, NULL), "-");
         CALL_HR("mf.attr.str.len",     COM_FN(fn_AGetStrLen, attr, 11)(attr, &K_STR, &slen), E("len=%u", slen));
         CALL_HR("mf.attr.str.len_emp", COM_FN(fn_AGetStrLen, attr, 11)(attr, &K_ESTR, &slen), E("len=%u", slen));
         CALL_HR("mf.attr.str.len_miss",COM_FN(fn_AGetStrLen, attr, 11)(attr, &K_MISS, &slen), "-");
-        CALL_HR("mf.attr.str.len_null",COM_FN(fn_AGetStrLen, attr, 11)(attr, &K_STR, NULL), "-");
         CALL_HR("mf.attr.str.type",    COM_FN(fn_AGetType, attr, 4)(attr, &K_STR, &ty), E("ty=%u", ty));
 
         memset(sbuf, 0, sizeof(sbuf)); slen = 99;
@@ -1748,7 +1741,6 @@ static void probe_mf(void)
         slen = 99;
         CALL_HR("mf.attr.str.get_short1",COM_FN(fn_AGetStr, attr, 12)(attr, &K_STR, sbuf, 1, &slen), E("len=%u", slen));
         CALL_HR("mf.attr.str.get_zero",  COM_FN(fn_AGetStr, attr, 12)(attr, &K_STR, sbuf, 0, &slen), "-");
-        CALL_HR("mf.attr.str.get_null",  COM_FN(fn_AGetStr, attr, 12)(attr, &K_STR, NULL, 32, &slen), "-");
         CALL_HR("mf.attr.str.get_miss",  COM_FN(fn_AGetStr, attr, 12)(attr, &K_MISS, sbuf, 32, &slen), "-");
 
         WCHAR *astr = NULL; slen = 99;
@@ -1758,14 +1750,11 @@ static void probe_mf(void)
         astr = NULL; slen = 99;
         CALL_HR("mf.attr.str.alloc_miss", COM_FN(fn_AGetAllocStr, attr, 13)(attr, &K_MISS, &astr, &slen), E("nn=%d", astr != NULL));
         CALL_HR("mf.attr.str.alloc_type", COM_FN(fn_AGetAllocStr, attr, 13)(attr, &K_U32, &astr, &slen), "-");
-        CALL_HR("mf.attr.str.alloc_null", COM_FN(fn_AGetAllocStr, attr, 13)(attr, &K_STR, NULL, &slen), "-");
 
         /* Blob */
         CALL_HR("mf.attr.blob.set",     COM_FN(fn_ASetBlob, attr, 26)(attr, &K_BLOB, bsrc, 6), "-");
-        CALL_HR("mf.attr.blob.set_null",COM_FN(fn_ASetBlob, attr, 26)(attr, &K_MISS, NULL, 4), "-");
         CALL_HR("mf.attr.blob.sz",      COM_FN(fn_AGetBlobSz, attr, 14)(attr, &K_BLOB, &blen), E("sz=%u", blen));
         CALL_HR("mf.attr.blob.sz_miss", COM_FN(fn_AGetBlobSz, attr, 14)(attr, &K_MISS, &blen), "-");
-        CALL_HR("mf.attr.blob.sz_null", COM_FN(fn_AGetBlobSz, attr, 14)(attr, &K_BLOB, NULL), "-");
         CALL_HR("mf.attr.blob.type",    COM_FN(fn_AGetType, attr, 4)(attr, &K_BLOB, &ty), E("ty=%u", ty));
         memset(bbuf, 0, sizeof(bbuf)); blen = 99;
         CALL_HR("mf.attr.blob.get_ok",  COM_FN(fn_AGetBlob, attr, 15)(attr, &K_BLOB, bbuf, 16, &blen),
@@ -1773,7 +1762,6 @@ static void probe_mf(void)
         CALL_HR("mf.attr.blob.get_exact",COM_FN(fn_AGetBlob, attr, 15)(attr, &K_BLOB, bbuf, 6, &blen), E("sz=%u", blen));
         CALL_HR("mf.attr.blob.get_small",COM_FN(fn_AGetBlob, attr, 15)(attr, &K_BLOB, bbuf, 3, &blen), "-");
         CALL_HR("mf.attr.blob.get_zero", COM_FN(fn_AGetBlob, attr, 15)(attr, &K_BLOB, bbuf, 0, &blen), "-");
-        CALL_HR("mf.attr.blob.get_null", COM_FN(fn_AGetBlob, attr, 15)(attr, &K_BLOB, NULL, 16, &blen), "-");
         CALL_HR("mf.attr.blob.get_miss", COM_FN(fn_AGetBlob, attr, 15)(attr, &K_MISS, bbuf, 16, &blen), "-");
 
         UINT8 *ablob = NULL; blen = 99;
@@ -1794,7 +1782,6 @@ static void probe_mf(void)
         CALL_HR("mf.attr.unk.get_bogus",COM_FN(fn_AGetUnk, attr, 17)(attr, &K_UNK, &SW_GUID_BOGUS, &tmp), E("nn=%d", tmp != NULL));
         safe_release(&tmp);
         CALL_HR("mf.attr.unk.get_miss", COM_FN(fn_AGetUnk, attr, 17)(attr, &K_MISS, &SW_IID_IUnknown, &tmp), "-");
-        CALL_HR("mf.attr.unk.get_null", COM_FN(fn_AGetUnk, attr, 17)(attr, &K_UNK, &SW_IID_IUnknown, NULL), "-");
         CALL_HR("mf.attr.unk.set_null", COM_FN(fn_ASetUnk, attr, 27)(attr, &K_UNKN, NULL), "-");
 
         CALL_HR("mf.attr.count_full",   COM_FN(fn_AGetCount, attr, 30)(attr, &cnt), E("cnt=%u", cnt));
@@ -1810,11 +1797,9 @@ static void probe_mf(void)
         CALL_HR("mf.attr.cmpitem.type", COM_FN(fn_ACmpItem, attr, 5)(attr, &K_U32, &pv, &bres), E("res=%d", tri_bool(bres)));
         bres = -1;
         CALL_HR("mf.attr.cmpitem.miss", COM_FN(fn_ACmpItem, attr, 5)(attr, &K_MISS, &pv, &bres), E("res=%d", tri_bool(bres)));
-        CALL_HR("mf.attr.cmpitem.null", COM_FN(fn_ACmpItem, attr, 5)(attr, &K_U32, &pv, NULL), "-");
 
         /* CopyAllItems & Compare matrix */
         CALL_HR("mf.attr.copyall_ok",   COM_FN(fn_ACopyAll, attr, 32)(attr, attr2), "-");
-        CALL_HR("mf.attr.copyall_null", COM_FN(fn_ACopyAll, attr, 32)(attr, NULL), "-");
         CALL_HR("mf.attr.count_copy",   COM_FN(fn_AGetCount, attr2, 30)(attr2, &cnt), E("cnt=%u", cnt));
 
         for (UINT32 mt = 0; mt <= 4; mt++) {
@@ -1832,8 +1817,34 @@ static void probe_mf(void)
             CALL_HR(ck, COM_FN(fn_ACmp, attr, 6)(attr, attr2, mt, &bres), E("res=%d", tri_bool(bres)));
         }
         CALL_HR("mf.attr.cmp.bad_type", COM_FN(fn_ACmp, attr, 6)(attr, attr2, 99u, &bres), "-");
-        CALL_HR("mf.attr.cmp.null_th",  COM_FN(fn_ACmp, attr, 6)(attr, NULL, 2u, &bres), "-");
-        CALL_HR("mf.attr.cmp.null_res", COM_FN(fn_ACmp, attr, 6)(attr, attr2, 2u, NULL), "-");
+
+        /* Run all NULL-out/NULL-arg probes on a read-only snapshot (and disposable stores for Set*)
+           so an AV caught by SEH inside mfplat.dll cannot leak an SRWLOCK on attr/attr2. */
+        void *an = NULL, *aw1 = NULL, *aw2 = NULL;
+        pCrAttr(&an, 16);
+        if (an) COM_FN(fn_ACopyAll, attr, 32)(attr, an);
+        pCrAttr(&aw1, 4);
+        pCrAttr(&aw2, 4);
+        CALL_HR("mf.attr.count_null",     COM_FN(fn_AGetCount, an, 30)(an, NULL), "-");
+        CALL_HR("mf.attr.u32.null",       COM_FN(fn_AGetU32, an, 7)(an, &K_U32, NULL), "-");
+        CALL_HR("mf.attr.u64.null",       COM_FN(fn_AGetU64, an, 8)(an, &K_U64, NULL), "-");
+        CALL_HR("mf.attr.dbl.null",       COM_FN(fn_AGetDbl, an, 9)(an, &K_DBL, NULL), "-");
+        CALL_HR("mf.attr.guid.null",      COM_FN(fn_AGetGuid, an, 10)(an, &K_GUID, NULL), "-");
+        CALL_HR("mf.attr.str.len_null",   COM_FN(fn_AGetStrLen, an, 11)(an, &K_STR, NULL), "-");
+        CALL_HR("mf.attr.str.get_null",   COM_FN(fn_AGetStr, an, 12)(an, &K_STR, NULL, 32, &slen), "-");
+        CALL_HR("mf.attr.str.alloc_null", COM_FN(fn_AGetAllocStr, an, 13)(an, &K_STR, NULL, &slen), "-");
+        CALL_HR("mf.attr.blob.sz_null",   COM_FN(fn_AGetBlobSz, an, 14)(an, &K_BLOB, NULL), "-");
+        CALL_HR("mf.attr.blob.get_null",  COM_FN(fn_AGetBlob, an, 15)(an, &K_BLOB, NULL, 16, &blen), "-");
+        CALL_HR("mf.attr.unk.get_null",   COM_FN(fn_AGetUnk, an, 17)(an, &K_UNK, &SW_IID_IUnknown, NULL), "-");
+        CALL_HR("mf.attr.cmpitem.null",   COM_FN(fn_ACmpItem, an, 5)(an, &K_U32, &pv, NULL), "-");
+        CALL_HR("mf.attr.copyall_null",   COM_FN(fn_ACopyAll, an, 32)(an, NULL), "-");
+        CALL_HR("mf.attr.cmp.null_th",    COM_FN(fn_ACmp, an, 6)(an, NULL, 2u, &bres), "-");
+        CALL_HR("mf.attr.cmp.null_res",   COM_FN(fn_ACmp, an, 6)(an, an, 2u, NULL), "-");
+        CALL_HR("mf.attr.str.set_null",   COM_FN(fn_ASetStr, aw1, 25)(aw1, &K_MISS, NULL), "-");
+        CALL_HR("mf.attr.blob.set_null",  COM_FN(fn_ASetBlob, aw2, 26)(aw2, &K_MISS, NULL, 4), "-");
+        safe_release(&aw2);
+        safe_release(&aw1);
+        safe_release(&an);
 
         /* LockStore / UnlockStore / DeleteItem / DeleteAllItems */
         CALL_HR("mf.attr.lock",     COM_FN(fn_AVoid, attr, 28)(attr), "-");
@@ -1892,12 +1903,10 @@ static void probe_mf(void)
         DWORD eqf = 0;
 
         CALL_HR("mf.mt.major_unset", COM_FN(fn_MTGetMajor, mt1, 33)(mt1, &maj), "-");
-        CALL_HR("mf.mt.major_null",  COM_FN(fn_MTGetMajor, mt1, 33)(mt1, NULL), "-");
         COM_FN(fn_ASetGuid, mt1, 24)(mt1, &SW_MF_MT_MAJOR_TYPE, &SW_MFMediaType_Audio);
         CALL_HR("mf.mt.major_audio", COM_FN(fn_MTGetMajor, mt1, 33)(mt1, &maj), E("eq=%d", guid_eq(&maj, &SW_MFMediaType_Audio)));
         COM_FN(fn_ASetGuid, mt1, 24)(mt1, &SW_MF_MT_SUBTYPE, &SW_MFAudioFormat_PCM);
         CALL_HR("mf.mt.comp_pcm",    COM_FN(fn_MTIsComp, mt1, 34)(mt1, &comp), E("comp=%d", tri_bool(comp)));
-        CALL_HR("mf.mt.comp_null",   COM_FN(fn_MTIsComp, mt1, 34)(mt1, NULL), "-");
         COM_FN(fn_ASetGuid, mt1, 24)(mt1, &SW_MF_MT_SUBTYPE, &SW_MFAudioFormat_AAC);
         comp = -1;
         CALL_HR("mf.mt.comp_aac",    COM_FN(fn_MTIsComp, mt1, 34)(mt1, &comp), E("comp=%d", tri_bool(comp)));
@@ -1916,12 +1925,15 @@ static void probe_mf(void)
         eqf = 0;
         CALL_HR("mf.mt.iseq_diffmaj",COM_FN(fn_MTIsEq, mt1, 35)(mt1, mt2, &eqf), E("f=0x%x", (unsigned)eqf));
         CALL_HR("mf.mt.iseq_null_mt",COM_FN(fn_MTIsEq, mt1, 35)(mt1, NULL, &eqf), "-");
-        CALL_HR("mf.mt.iseq_null_f", COM_FN(fn_MTIsEq, mt1, 35)(mt1, mt2, NULL), "-");
         tmp = NULL;
         CALL_HR("mf.mt.qi_attr",     COM_FN(fn_QI, mt1, 0)(mt1, &SW_IID_IMFAttributes, &tmp), E("nn=%d", tmp != NULL));
         safe_release(&tmp);
         CALL_HR("mf.mt.qi_mt",       COM_FN(fn_QI, mt1, 0)(mt1, &SW_IID_IMFMediaType, &tmp), E("nn=%d", tmp != NULL));
         safe_release(&tmp);
+        /* Run NULL-out probes after all mt1 writes so a caught AV cannot leak mt1's SRWLOCK */
+        CALL_HR("mf.mt.major_null",  COM_FN(fn_MTGetMajor, mt1, 33)(mt1, NULL), "-");
+        CALL_HR("mf.mt.comp_null",   COM_FN(fn_MTIsComp, mt1, 34)(mt1, NULL), "-");
+        CALL_HR("mf.mt.iseq_null_f", COM_FN(fn_MTIsEq, mt1, 35)(mt1, mt2, NULL), "-");
     } else {
         static const char *const sk[] = {
             "mf.mt.major_unset", "mf.mt.major_null", "mf.mt.major_audio", "mf.mt.comp_pcm",
@@ -1950,9 +1962,7 @@ static void probe_mf(void)
         DWORD mx = 99, cur = 99;
         BYTE *bp = NULL;
         CALL_HR("mf.buf.max",          COM_FN(fn_BufGetLen, b4k, 7)(b4k, &mx), E("max=%lu", (unsigned long)mx));
-        CALL_HR("mf.buf.max_null",     COM_FN(fn_BufGetLen, b4k, 7)(b4k, NULL), "-");
         CALL_HR("mf.buf.cur0",         COM_FN(fn_BufGetLen, b4k, 5)(b4k, &cur), E("cur=%lu", (unsigned long)cur));
-        CALL_HR("mf.buf.cur_null",     COM_FN(fn_BufGetLen, b4k, 5)(b4k, NULL), "-");
         CALL_HR("mf.buf.setcur_100",   COM_FN(fn_BufSetLen, b4k, 6)(b4k, 100), "-");
         CALL_HR("mf.buf.cur_100",      COM_FN(fn_BufGetLen, b4k, 5)(b4k, &cur), E("cur=%lu", (unsigned long)cur));
         CALL_HR("mf.buf.setcur_4096",  COM_FN(fn_BufSetLen, b4k, 6)(b4k, 4096), "-");
@@ -1960,7 +1970,6 @@ static void probe_mf(void)
         CALL_HR("mf.buf.setcur_maxu32",COM_FN(fn_BufSetLen, b4k, 6)(b4k, 0xFFFFFFFFu), "-");
         COM_FN(fn_BufSetLen, b4k, 6)(b4k, 16);
 
-        CALL_HR("mf.buf.lock_null",    COM_FN(fn_BufLock, b4k, 3)(b4k, NULL, &mx, &cur), "-");
         CALL_HR("mf.buf.lock_full",    COM_FN(fn_BufLock, b4k, 3)(b4k, &bp, &mx, &cur),
                 E("nn=%d;max=%lu;cur=%lu", bp != NULL, (unsigned long)mx, (unsigned long)cur));
         if (bp) memcpy(bp, "SWEEP12_MF_DATA!", 16);
@@ -1970,6 +1979,9 @@ static void probe_mf(void)
         CALL_HR("mf.buf.lock_optnull", COM_FN(fn_BufLock, b4k, 3)(b4k, &bp, NULL, NULL),
                 E("nn=%d;eq=%d", bp != NULL, (bp && memcmp(bp, "SWEEP12_MF_DATA!", 16) == 0) ? 1 : 0));
         COM_FN(fn_BufUnlock, b4k, 4)(b4k);
+        CALL_HR("mf.buf.max_null",     COM_FN(fn_BufGetLen, b4k, 7)(b4k, NULL), "-");
+        CALL_HR("mf.buf.cur_null",     COM_FN(fn_BufGetLen, b4k, 5)(b4k, NULL), "-");
+        CALL_HR("mf.buf.lock_null",    COM_FN(fn_BufLock, b4k, 3)(b4k, NULL, &mx, &cur), "-");
     } else {
         static const char *const sk[] = {
             "mf.buf.max", "mf.buf.max_null", "mf.buf.cur0", "mf.buf.cur_null", "mf.buf.setcur_100",
@@ -2019,10 +2031,8 @@ static void probe_mf(void)
         CALL_HR("mf.smp.dur_unset",  COM_FN(fn_SmpGetI64, smp, 37)(smp, &dur), "-");
         CALL_HR("mf.smp.time_set",   COM_FN(fn_SmpSetI64, smp, 36)(smp, 12345678LL), "-");
         CALL_HR("mf.smp.time_get",   COM_FN(fn_SmpGetI64, smp, 35)(smp, &t), E("t=%lld", (long long)t));
-        CALL_HR("mf.smp.time_null",  COM_FN(fn_SmpGetI64, smp, 35)(smp, NULL), "-");
         CALL_HR("mf.smp.dur_set",    COM_FN(fn_SmpSetI64, smp, 38)(smp, 333333LL), "-");
         CALL_HR("mf.smp.dur_get",    COM_FN(fn_SmpGetI64, smp, 37)(smp, &dur), E("d=%lld", (long long)dur));
-        CALL_HR("mf.smp.dur_null",   COM_FN(fn_SmpGetI64, smp, 37)(smp, NULL), "-");
         CALL_HR("mf.smp.flags_get0", COM_FN(fn_SmpGetDword, smp, 33)(smp, &flg), E("f=%lu", (unsigned long)flg));
         CALL_HR("mf.smp.flags_set",  COM_FN(fn_SmpSetDword, smp, 34)(smp, 1u), "-");
         CALL_HR("mf.smp.flags_get1", COM_FN(fn_SmpGetDword, smp, 33)(smp, &flg), E("f=%lu", (unsigned long)flg));
@@ -2055,7 +2065,6 @@ static void probe_mf(void)
         safe_release(&got);
         CALL_HR("mf.smp.get_oob2",   COM_FN(fn_SmpGetBuf, smp, 40)(smp, 2, &got), E("nn=%d", got != NULL));
         safe_release(&got);
-        CALL_HR("mf.smp.get_null",   COM_FN(fn_SmpGetBuf, smp, 40)(smp, 0, NULL), "-");
 
         CALL_HR("mf.smp.contig2",    COM_FN(fn_SmpConv, smp, 41)(smp, &contig), E("nn=%d", contig != NULL));
         if (contig) {
@@ -2073,6 +2082,10 @@ static void probe_mf(void)
         }
         CALL_HR("mf.smp.cnt_after_c", COM_FN(fn_SmpGetDword, smp, 39)(smp, &cnt), E("cnt=%lu", (unsigned long)cnt));
         CALL_HR("mf.smp.rm_oob",      COM_FN(fn_SmpSetDword, smp, 43)(smp, 5u), "-");
+        /* Run NULL-out probes after all smp writes so a caught AV cannot leak smp's SRWLOCK */
+        CALL_HR("mf.smp.time_null",  COM_FN(fn_SmpGetI64, smp, 35)(smp, NULL), "-");
+        CALL_HR("mf.smp.dur_null",   COM_FN(fn_SmpGetI64, smp, 37)(smp, NULL), "-");
+        CALL_HR("mf.smp.get_null",   COM_FN(fn_SmpGetBuf, smp, 40)(smp, 0, NULL), "-");
         CALL_HR("mf.smp.rm0",         COM_FN(fn_SmpSetDword, smp, 43)(smp, 0u), "-");
         CALL_HR("mf.smp.rmall",       COM_FN(fn_SmpVoid, smp, 44)(smp), "-");
         CALL_HR("mf.smp.cnt_end",     COM_FN(fn_SmpGetDword, smp, 39)(smp, &cnt), E("cnt=%lu", (unsigned long)cnt));
