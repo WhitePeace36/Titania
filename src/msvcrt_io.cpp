@@ -2367,7 +2367,8 @@ static CDECL void *tt__wfreopen(const WCHAR *path, const WCHAR *mode, void *fp)
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
     int of, sf, fd, bad = parse_mode(mode, &of, &sf, true);
     FilesLock fl;
-    tt_fclose(fp);
+    FLock l(fp);
+    tt__fclose_nolock(fp);
     if (bad < 0) return nullptr;
     if (tt_crt_wsopen(path, of, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
     if (init_fp(fp, fd, sf) < 0) { FView(fp).flag() = 0; tt__close(fd); return nullptr; }
@@ -2377,6 +2378,7 @@ static CDECL void *tt_freopen(const char *path, const char *mode, void *f)
 {
     if (!path || !mode || !f) { fail_pmt(EINVAL_); return nullptr; }
     WCHAR *p = crt_ctype_cp(nullptr) == 65001 ? tt_u2w(path, -1) : tt_acp2w(path, -1), *m = tt_u2w(mode, -1);
+    if (!p || !m) { free(p); free(m); fail(ENOMEM_); return nullptr; }
     void *r = tt__wfreopen(p, m, f);
     free(p); free(m);
     return r;

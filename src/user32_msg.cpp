@@ -1266,6 +1266,11 @@ UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bo
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) { tt_set_last_error(h ? ERROR_INVALID_WINDOW_HANDLE : ERROR_NOT_ENOUGH_MEMORY); return 0; }   /* ended or OOM */
     pthread_mutex_lock(&q->lock);
+    if (tw && __atomic_load_n(&tw->destroyed, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&q->lock);
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
     tt_timer *t = nullptr;
     if (h || id) {
         for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id && t->sys == sys) break;

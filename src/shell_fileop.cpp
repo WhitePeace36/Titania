@@ -246,6 +246,19 @@ static const k32 &K()
 }
 static DWORD attrs(const ws &p) { return K().GetFileAttributesW(W(p)); }
 static bool is_dir_attr(DWORD a) { return a != NO_ATTR && (a & FA_DIR); }
+/* a double-NUL list (unit 1 or 2, "" alone is an empty one): fault-safe, capped at 1M chars */
+static bool list_ok(const void *l, size_t unit)
+{
+    size_t left = 1u << 20, n;
+    for (const char *p = (const char *)l;;) {
+        if (!left || !tt_safe_strnlen(p, unit, left, &n) || n == left) return false;
+        if (!n) return true;
+        size_t adv = (n + 1) * unit;
+        if (adv > UINTPTR_MAX - (uintptr_t)p) return false;
+        p += adv;
+        left -= n + 1;
+    }
+}
 static std::vector<ws> parse_list(const WCHAR *l)
 {
     std::vector<ws> r;
@@ -1088,11 +1101,12 @@ static void *build_mappings(const std::vector<std::pair<ws, ws>> &maps, bool ans
 }
 static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi)
 {
-    if (!req || !req->pFrom) return ERROR_INVALID_PARAMETER;
+    if (!req || !tt_mem_writable(req, sizeof(*req)) || !req->pFrom) return ERROR_INVALID_PARAMETER;
     req->fAnyOperationsAborted = FALSE;
     UINT func = req->wFunc;
     if (func < FO_MOVE || func > FO_RENAME) return ERROR_INVALID_PARAMETER;
     if (func != FO_DELETE && !req->pTo) return ERROR_ACCESS_DENIED;
+    if (!list_ok(req->pFrom, 2) || (func != FO_DELETE && !list_ok(req->pTo, 2))) return ERROR_INVALID_PARAMETER;
     op_state o;
     o.req = req; o.f = req->fFlags;
     if (func != FO_COPY) o.guard = guard_ids();
@@ -1121,7 +1135,9 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi)
 static WINAPI int tt_SHFileOperationW(SHFILEOPSTRUCTW_ *op) { return fileop::file_operation(op, false); }
 static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 {
-    if (!op || !op->pFrom) return ERROR_INVALID_PARAMETER;
+    if (!op || !tt_mem_writable(op, sizeof(*op)) || !op->pFrom) return ERROR_INVALID_PARAMETER;
+    bool del = op->wFunc == FO_DELETE;
+    if (!fileop::list_ok(op->pFrom, 1) || (!del && op->pTo && !fileop::list_ok(op->pTo, 1))) return ERROR_INVALID_PARAMETER;
     auto conv = [](const char *l) -> WCHAR * {   /* a double-NUL list ("" alone is an empty one) */
         if (!l) return NULL;
         std::u16string w;
@@ -1136,7 +1152,7 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
         return r;
     };
     SHFILEOPSTRUCTW_ w = *op;
-    WCHAR *f = conv((const char *)op->pFrom), *t = conv((const char *)op->pTo);
+    WCHAR *f = conv((const char *)op->pFrom), *t = del ? NULL : conv((const char *)op->pTo);
     w.pFrom = f; w.pTo = t;
     int r = fileop::file_operation(&w, true);
     op->fAnyOperationsAborted = w.fAnyOperationsAborted;
@@ -1146,7 +1162,7 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 }
 static WINAPI void tt_SHFreeNameMappings(void *h)
 {
-    if (!h) return;
+    if (!h || !tt_mem_readable(h, sizeof(fileop::mappings_hdr))) return;
     fileop::local_free_t lf = api<fileop::local_free_t>("kernel32", "LocalFree");
     lf(((fileop::mappings_hdr *)h)->items);
     lf(h);

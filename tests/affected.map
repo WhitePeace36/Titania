@@ -2052,3 +2052,11 @@ src/sync.cpp              ^(sync|Directory change|wave_965|wave_968|wave_969|wav
 src/iocp.cpp              ^(iocp|wave_965)\b
 src/quartz.cpp            ^(dshow|dshow_conf_600|wave_972)\b
 src/dshow_source.cpp      ^(dshow|wave_972)\b
+# Wave 977: Deep Audit #9 B+C (Shell32/Shlwapi probes, MSVCRT printf/freopen, User32 SetProp/SetTimer)
+tests/wave_977.c          ^wave_977\b
+src/shell_fileop.cpp      ^(shfileop|shell|wave_854|wave_888|wave_977)\b
+src/shlwapi_str.cpp       ^(shlwapi|wave_868|wave_901|wave_947|wave_977)\b
+src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|msvcrt|ucrt|wave_953|wave_977)\b
+src/msvcrt_io.cpp         ^(crt|crtext|crtconf|msvcrt|ucrt|wave_903|wave_945|wave_977)\b
+src/user32_misc.cpp       ^(window|user32ext|wave_944|wave_977)\b
+src/user32_msg.cpp        ^(window|msgqueue|user32ext|wave_951|wave_977)\b

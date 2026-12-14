@@ -595,34 +595,43 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
             tt_set_last_error(e);
         }
     }
-    bool oom = false;
+    bool oom = false, dead = false;
     ATOM extra_del = 0;
     {
         tt::ScopedLock l(prop_lock);
-        tt_prop **pp = prop_find(w, n);
-        if (!*pp) {
-            tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
-            WCHAR *copy = nullptr;
-            if (p && !prop_is_atom(n)) {
-                size_t len = tt_wcslen(n);
-                copy = (WCHAR *)malloc((len + 1) * 2);
-                if (copy) memcpy(copy, n, (len + 1) * 2);
+        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
+            dead = true;
+        } else {
+            tt_prop **pp = prop_find(w, n);
+            if (!*pp) {
+                tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
+                WCHAR *copy = nullptr;
+                if (p && !prop_is_atom(n)) {
+                    size_t len = tt_wcslen(n);
+                    copy = (WCHAR *)malloc((len + 1) * 2);
+                    if (copy) memcpy(copy, n, (len + 1) * 2);
+                }
+                if (!p || (!prop_is_atom(n) && !copy)) {
+                    free(copy); free(p);
+                    oom = true;
+                } else {
+                    p->atom = prop_is_atom(n) ? (uintptr_t)n : (uintptr_t)str_atom;
+                    p->name = copy;
+                    p->atom_refs = str_atom ? 1u : 0u;
+                    p->next = w->props; w->props = p; pp = &w->props;
+                }
+            } else if (str_atom) {
+                (*pp)->atom = (uintptr_t)str_atom;
+                if ((*pp)->atom_refs < 2) (*pp)->atom_refs++;
+                else extra_del = str_atom;
             }
-            if (!p || (!prop_is_atom(n) && !copy)) {
-                free(copy); free(p);
-                oom = true;
-            } else {
-                p->atom = prop_is_atom(n) ? (uintptr_t)n : (uintptr_t)str_atom;
-                p->name = copy;
-                p->atom_refs = str_atom ? 1u : 0u;
-                p->next = w->props; w->props = p; pp = &w->props;
-            }
-        } else if (str_atom) {
-            (*pp)->atom = (uintptr_t)str_atom;
-            if ((*pp)->atom_refs < 2) (*pp)->atom_refs++;
-            else extra_del = str_atom;
+            if (!oom) (*pp)->data = d;
         }
-        if (!oom) (*pp)->data = d;
+    }
+    if (dead) {
+        prop_delete_atom(str_atom);
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
     }
     if (oom) {
         prop_delete_atom(str_atom);

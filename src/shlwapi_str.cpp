@@ -312,18 +312,35 @@ void *co_alloc(size_t n) { return SHL_API("ole32", CoTaskMemAlloc, void *, size_
 bool strret_text(STRRET_ *sr, const void *pidl, wstr &out, bool &wide)
 {
     wide = false;
+    if (!tt_mem_readable(sr, sizeof(*sr))) return false;
     switch (sr->type) {
-    case STRRET_WSTR_:
+    case STRRET_WSTR_: {
         wide = true;
-        if (!sr->ole) return false;
-        out = sr->ole;
+        size_t n;
+        if (!tt_mem_writable(sr, sizeof(*sr)) || !sr->ole || !tt_safe_wcsnlen(sr->ole, 1u << 20, &n)) return false;
+        out.assign(sr->ole, n);
         co_free(sr->ole); sr->ole = nullptr;
         return true;
-    case STRRET_CSTR_: out = to_w(sr->cstr); return true;
-    case STRRET_OFFSET_:
-        if (!pidl) return false;
-        out = to_w((const char *)pidl + sr->offset);
+    }
+    case STRRET_CSTR_: out = to_w(std::string(sr->cstr, strnlen(sr->cstr, sizeof(sr->cstr))).c_str()); return true;
+    case STRRET_OFFSET_: {
+        uint16_t cb;
+        if (!pidl || !tt_mem_readable(pidl, 2)) return false;
+        memcpy(&cb, pidl, 2);
+        if (cb) {
+            if (cb < 2 || sr->offset >= cb || !tt_mem_readable(pidl, cb)) return false;
+            const char *s = (const char *)pidl + sr->offset;
+            out = to_w(std::string(s, strnlen(s, cb - sr->offset)).c_str());
+            return true;
+        }
+        /* cb == 0: synthetic/zero-header PIDL (as Windows allows); fault-safe and bounded */
+        if (sr->offset > (1u << 16) || (uintptr_t)pidl > UINTPTR_MAX - sr->offset) return false;
+        const char *s = (const char *)pidl + sr->offset;
+        size_t n;
+        if (!tt_safe_strnlen(s, 1, 1u << 16, &n)) return false;
+        out = to_w(std::string(s, n).c_str());
         return true;
+    }
     }
     return false;
 }
