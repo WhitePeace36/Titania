@@ -673,10 +673,18 @@ template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char
                                        const char *entry, const char *target, UINT flags, UINT eff, UINT sflags, const void *sdata,
                                        SIZE_T ssize, ID3DBlob_ **shader, ID3DBlob_ **errors)
 {
-    if (shader) *shader = nullptr;
-    if (errors) *errors = nullptr;
-    if (!target) return E_INVALIDARG_;
+    if (shader) {
+        if (!tt_mem_writable(shader, sizeof(*shader))) return E_INVALIDARG_;
+        *shader = nullptr;
+    }
+    if (errors) {
+        if (!tt_mem_writable(errors, sizeof(*errors))) return E_INVALIDARG_;
+        *errors = nullptr;
+    }
+    size_t tlen = 0;
+    if (!target || !tt_safe_cstrnlen(target, 256, &tlen)) return E_INVALIDARG_;
     if (!data) return size ? D3DERR_INVALIDCALL_ : E_FAIL_;
+    if (size > 0 && !tt_mem_readable(data, size)) return E_INVALIDARG_;
     if (!load()) return no_compiler(errors);
     std_include si;
     if (inc == STANDARD_INCLUDE) { si.base = dir_of(widen(file)); inc = &si; }
@@ -703,26 +711,39 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
 void append_comments(std::string &out, const char *comments);
 HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out)
 {
-    if (!out) return E_INVALIDARG_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
     if (!data) return D3DERR_INVALIDCALL_;
-    if (!size) return E_INVALIDARG_;
+    if (!size || !tt_mem_readable(data, size)) return E_INVALIDARG_;
+    std::string cmt;
+    if (comments) {
+        size_t clen = 0;
+        if (!tt_safe_cstrnlen(comments, 65536, &clen)) return E_INVALIDARG_;
+        cmt.assign(comments, clen);
+    }
     if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
-    HRESULT hr = vk.disassemble(data, size, flags, comments, out);
-    if (hr == S_OK && *out && comments && comments[0]) {
+    HRESULT hr = vk.disassemble(data, size, flags, cmt.empty() ? nullptr : cmt.c_str(), out);
+    if (hr == S_OK && *out && !cmt.empty()) {
         const char *txt = (const char *)(*out)->GetBufferPointer();
         SIZE_T len = (*out)->GetBufferSize();
-        size_t slen = len && txt && txt[len - 1] == '\0' ? len - 1 : len;
+        size_t slen = (txt && len) ? (txt[len - 1] == '\0' ? len - 1 : len) : 0;
         std::string body(txt ? txt : "", slen);
-        if (body.find(comments) == std::string::npos) {
-            std::string merged;
-            merged.reserve(strlen(comments) + slen + 8);
-            append_comments(merged, comments);
-            merged += body;
-            ID3DBlob_ *wrapped = nullptr;
-            if (new_blob_impl(merged.c_str(), merged.size() + 1, &wrapped) == S_OK) {
-                (*out)->Release();
-                *out = wrapped;
+        if (body.find(cmt) == std::string::npos) {
+            std::string prefix;
+            append_comments(prefix, cmt.c_str());
+            size_t total = 0, blob_sz = 0;
+            if (tt::checked_add(prefix.size(), slen, &total) &&
+                tt::checked_add(total, (size_t)1, &blob_sz) &&
+                blob_sz <= (size_t)128u * 1024u * 1024u) {
+                ID3DBlob_ *wrapped = nullptr;
+                if (new_blob_impl(nullptr, blob_sz, &wrapped) == S_OK) {
+                    char *dst = (char *)wrapped->GetBufferPointer();
+                    memcpy(dst, prefix.data(), prefix.size());
+                    if (slen) memcpy(dst + prefix.size(), body.data(), slen);
+                    dst[total] = '\0';
+                    (*out)->Release();
+                    *out = wrapped;
+                }
             }
         }
     }
@@ -963,8 +984,9 @@ HRESULT reflect_vkd3d20(const void *d, SIZE_T n, const GUID &iid, void **out)
 template <unsigned V> static WINAPI HRESULT tt_D3DReflect_v(const void *d, SIZE_T n, const GUID &iid, void **out)
 {
     if (!out) return E_FAIL_;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
-    if (!d || n < 32) return D3DERR_INVALIDCALL_;
+    if (!d || n < 32 || !tt_mem_readable(d, n)) return D3DERR_INVALIDCALL_;
     std::vector<chunk> cs;
     if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
     /* unsupported interface: d3dcompiler_47 returns E_INVALIDARG, _46 returns E_NOINTERFACE (Windows) */

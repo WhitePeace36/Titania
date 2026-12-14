@@ -2858,19 +2858,21 @@ bool wer_same_module(const wer_entry &a, const wer_entry &b) { return a.ctx == b
 }
 static WINAPI LONG tt_WerRegisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
 {
-    if (!dll) return wer_invalidarg;
-    return wer_add(wer_modules, 16 /* WER_MAX_REGISTERED_RUNTIME_EXCEPTION_MODULES */, { nullptr, 0, (const char16_t *)dll, ctx }, wer_same_module);
+    size_t len = 0;
+    if (!dll || !tt_safe_cwcsnlen(dll, 32768, &len)) return wer_invalidarg;
+    return wer_add(wer_modules, 16 /* WER_MAX_REGISTERED_RUNTIME_EXCEPTION_MODULES */, { nullptr, 0, std::u16string((const char16_t *)dll, len), ctx }, wer_same_module);
 }
 static WINAPI LONG tt_WerUnregisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
 {
-    if (!dll) return wer_invalidarg;
-    return wer_remove(wer_modules, { nullptr, 0, (const char16_t *)dll, ctx }, wer_same_module);
+    size_t len = 0;
+    if (!dll || !tt_safe_cwcsnlen(dll, 32768, &len)) return wer_invalidarg;
+    return wer_remove(wer_modules, { nullptr, 0, std::u16string((const char16_t *)dll, len), ctx }, wer_same_module);
 }
 static WINAPI LONG tt_WerSetFlags(DWORD f) { __atomic_store_n(&wer_flags, f, __ATOMIC_RELAXED); return 0; }
 /* the calling process only: another process's flags live in its own memory */
 static WINAPI LONG tt_WerGetFlags(HANDLE p, DWORD *f)
 {
-    if (!f) return wer_invalidarg;
+    if (!f || !tt_mem_writable(f, sizeof(*f))) return wer_invalidarg;
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
     static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
     if (p != (HANDLE)(LONG_PTR)-1) {

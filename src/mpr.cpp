@@ -793,7 +793,6 @@ static WINAPI DWORD tt_WNetGetConnectionW(LPCWSTR localName, LPWSTR remoteName, 
         if (!c) return wnet_ret(WN_NOT_CONNECTED_);
         rem = c->remote_name;
     }
-    if (!lpnLength || !tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     return write_out_wstr(rem, remoteName, lpnLength);
 }
 
@@ -813,7 +812,6 @@ static WINAPI DWORD tt_WNetGetConnectionA(LPCSTR localName, LPSTR remoteName, LP
         if (!c) return wnet_ret(WN_NOT_CONNECTED_);
         rem = c->remote_name;
     }
-    if (!lpnLength || !tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     return write_out_astr(rem, remoteName, lpnLength);
 }
 
