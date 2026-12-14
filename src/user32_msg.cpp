@@ -1,5 +1,6 @@
 /* user32_msg.cpp: SendMessage, PostMessage, timers, PeekMessage/GetMessage, MsgWaitForMultipleObjects, DispatchMessage (split from user32.cpp) */
 #include "user32_internal.h"
+#define TT_NOSP __attribute__((no_stack_protector))
 
 /* ------------------------------------------------------------------ messages */
 
@@ -17,7 +18,7 @@ static void broadcast_local_targets(std::vector<HWND> &list)
     }
     pthread_mutex_unlock(&win_lock);
 }
-static void broadcast_send(UINT m, WPARAM w, LPARAM l, uint8_t from, UINT flags, UINT timeout)
+static __attribute__((noinline, cold)) void broadcast_send(UINT m, WPARAM w, LPARAM l, uint8_t from, UINT flags, UINT timeout)
 {
     if (!is_broadcast_msg(m)) return;
     std::vector<HWND> list;
@@ -28,12 +29,12 @@ static void broadcast_send(UINT m, WPARAM w, LPARAM l, uint8_t from, UINT flags,
 }
 static inline LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
 {
-    if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 0; }
+    if (__builtin_expect(is_broadcast_hwnd(h), 0)) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 0; }
     return send_message_from(h, m, w, l, from);
 }
 /* SendMessageA/W: the parameters translated for the window procedure's kind (bug: A was W) */
-WINAPI LRESULT tt_user32::tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_api(h, m, w, l, 2); }
-static WINAPI LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { return send_api(h, m, w, l, 1); }
+WINAPI TT_NOSP LRESULT tt_user32::tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_api(h, m, w, l, 2); }
+static WINAPI TT_NOSP LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { return send_api(h, m, w, l, 1); }
 /* SendMessageTimeout: the timeout and SMTO_ABORTIFHUNG / SMTO_BLOCK / SMTO_NOTIMEOUTIFNOTHUNG count for
  * other threads' and other processes' windows (bug: ignored, a hung receiver hung the caller, and the
  * result was always TRUE). 0 with ERROR_TIMEOUT when it times out or the receiver is hung; *r untouched
@@ -261,13 +262,8 @@ static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)   /* pointer messag
     }
     return xm_call(h, &req, NULL, 0, &rp, &out, SMTO_BLOCK_, 5000);
 }
-WINAPI BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
+static __attribute__((noinline, cold)) BOOL post_message_slow(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    /* a posted pointer would outlive what it points at: Windows refuses these even for the own thread */
-    if (pointer_message(m, wp, lp)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
-    if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
-    tt_window *w = tt_window_get(h);
-    if (__builtin_expect(w != NULL, 1)) return queue_post(w->thread, h, m, wp, lp);
     if (is_broadcast_hwnd(h)) {   /* HWND_BROADCAST / HWND_TOPMOST: every top-level window of the session */
         if (!is_broadcast_msg(m)) return TRUE;
         std::vector<HWND> list;
@@ -279,6 +275,15 @@ WINAPI BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     if (tt_xwin_owner(h, NULL)) return xproc_post(h, m, wp, lp);
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE;
+}
+WINAPI TT_NOSP BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    /* a posted pointer would outlive what it points at: Windows refuses these even for the own thread */
+    if (__builtin_expect(pointer_message(m, wp, lp), 0)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(w != NULL, 1)) return queue_post(w->thread, h, m, wp, lp);
+    return post_message_slow(h, m, wp, lp);
 }
 /* PostMessageA / PostThreadMessageA: characters are queued in UTF-16 (GetMessageA gives them back in the
  * ANSI code page); a WM_CHAR lead byte waits for its trail byte and posts nothing (Windows, Wine) */
@@ -1110,14 +1115,8 @@ static WINAPI BOOL tt_GetInputState(void) { return (queue_wake_bits(my_queue()) 
 /* posts the characters of a key-down: those Titania worked out when the key came, or for a key
  * message the program made itself, what the layout gives for its virtual key now. Nonzero for every
  * key message, translated or not (Windows); zero for anything else. */
-WINAPI BOOL tt_user32::tt_TranslateMessage(const MSG *m)
+static WINAPI __attribute__((noinline, cold)) BOOL translate_keydown_slow(const MSG *m)
 {
-    if (!m) return FALSE;
-    switch (m->message) {
-    case WM_KEYUP: case 0x0105 /* WM_SYSKEYUP */: return TRUE;
-    case WM_KEYDOWN: case 0x0104 /* WM_SYSKEYDOWN */: break;
-    default: return FALSE;
-    }
     bool sys = m->message == 0x0104;
     WCHAR c[3]; int n = 0; bool dead = false;
     if (uint64_t xc = key_chars_take(m)) {
@@ -1153,6 +1152,15 @@ WINAPI BOOL tt_user32::tt_TranslateMessage(const MSG *m)
     }
     return TRUE;
 }
+WINAPI TT_NOSP BOOL tt_user32::tt_TranslateMessage(const MSG *m)
+{
+    if (!m) return FALSE;
+    switch (m->message) {
+    case WM_KEYUP: case 0x0105 /* WM_SYSKEYUP */: return TRUE;
+    case WM_KEYDOWN: case 0x0104 /* WM_SYSKEYDOWN */: return translate_keydown_slow(m);
+    default: return FALSE;
+    }
+}
 static bool timer_proc_known(void *proc)
 {
     struct tt_msgq *q = queue_of(tt_ensure_thread());
@@ -1163,28 +1171,30 @@ static bool timer_proc_known(void *proc)
     pthread_mutex_unlock(&q->lock);
     return k;
 }
-/* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
-static LRESULT dispatch_message(const MSG *m, bool unicode)
+static __attribute__((noinline, cold)) LRESULT dispatch_timer_slow(const MSG *m)
 {
-    if (m->message == WM_TIMER && m->lParam) {
-        /* only a procedure a timer of this thread was set with (Windows validates it: a posted WM_TIMER, from
-         * another process too, must not make DispatchMessage call any address). Wrap in tt_seh_guard to match
-         * Windows user-mode callback dispatch catching exceptions thrown inside TIMERPROC. */
-        if (!timer_proc_known((void *)m->lParam)) return 0;
-        struct TimerCall {
-            void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD);
-            HWND hwnd;
-            UINT msg;
-            UINT_PTR id;
-            DWORD time;
-        } tc = { (void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam, m->hwnd, m->message, m->wParam, msg_time() };
-        DWORD code = 0;
-        tt_seh_guard([](void *a) {
-            TimerCall *c = (TimerCall *)a;
-            c->proc(c->hwnd, c->msg, c->id, c->time);
-        }, &tc, nullptr, nullptr, &code);
-        return 0;
-    }
+    /* only a procedure a timer of this thread was set with (Windows validates it: a posted WM_TIMER, from
+     * another process too, must not make DispatchMessage call any address). Wrap in tt_seh_guard to match
+     * Windows user-mode callback dispatch catching exceptions thrown inside TIMERPROC. */
+    if (!timer_proc_known((void *)m->lParam)) return 0;
+    struct TimerCall {
+        void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD);
+        HWND hwnd;
+        UINT msg;
+        UINT_PTR id;
+        DWORD time;
+    } tc = { (void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam, m->hwnd, m->message, m->wParam, msg_time() };
+    DWORD code = 0;
+    tt_seh_guard([](void *a) {
+        TimerCall *c = (TimerCall *)a;
+        c->proc(c->hwnd, c->msg, c->id, c->time);
+    }, &tc, nullptr, nullptr, &code);
+    return 0;
+}
+/* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
+static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
+{
+    if (__builtin_expect(m->message == WM_TIMER && m->lParam, 0)) return dispatch_timer_slow(m);
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) { if (m->hwnd) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (w->thread != tt_ensure_thread()) {
@@ -1206,8 +1216,8 @@ static LRESULT dispatch_message(const MSG *m, bool unicode)
     if (seq == paint_seq && (w = tt_window_get(m->hwnd))) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */
     return r;
 }
-WINAPI LRESULT tt_user32::tt_DispatchMessageW(const MSG *m) { return dispatch_message(m, true); }
-static WINAPI LRESULT tt_DispatchMessageA(const MSG *m) { return dispatch_message(m, false); }
+WINAPI TT_NOSP LRESULT tt_user32::tt_DispatchMessageW(const MSG *m) { return dispatch_message(m, true); }
+static WINAPI TT_NOSP LRESULT tt_DispatchMessageA(const MSG *m) { return dispatch_message(m, false); }
 /* IsDialogMessageA (dialog.cpp): an ANSI character message in UTF-16; false: a lead byte, kept */
 bool tt_msg_char_atow(MSG *m) { return !value_char_msg(m->message) || char_atow(m->message, &m->wParam, MAP_DIALOG); }
 

@@ -306,36 +306,88 @@ const char *tt_prefix_path(char *buf, size_t n, const char *prefix, const char *
  * is "dir.\x"). \\?\ paths are taken as they are. */
 static void normalize_win_path(char *p, bool rooted)
 {
-    std::vector<std::string> out;
-    size_t lead = 0;   /* leading ".." of a relative path stay */
+    if (!*p) { p[0] = rooted ? '/' : '.'; p[1] = 0; return; }
+    bool fast = (!rooted || p[0] == '/') && p[0] != '.';
+    if (fast) {
+        char prev = 0;
+        for (const char *q = p; *q; q++) {
+            char ch = *q;
+            if ((ch == '/' && (prev == '/' || prev == '.')) || (ch == '.' && prev == '/')) { fast = false; break; }
+            prev = ch;
+        }
+        if (fast && prev != '.' && prev != ' ') return;
+    }
+    uint16_t stack_off[128];
+    std::vector<size_t> heap_off;
+    size_t ncomp = 0, lead = 0;   /* leading ".." of a relative path stay */
+    bool has_root = rooted || p[0] == '/';
     bool trailing_sep = false;
-    for (char *c = p; *c; ) {
+    char *w = p, *c = p;
+    if (has_root) { while (*c == '/') c++; *w++ = '/'; }   /* callers with rooted=true always pass p[0] == '/' */
+    auto push_off = [&](size_t off) {
+        if (!heap_off.empty()) {
+            heap_off.push_back(off);
+        } else if (ncomp < 128 && off <= 0xFFFFu) {
+            stack_off[ncomp] = (uint16_t)off;
+        } else {
+            heap_off.reserve(ncomp + 16);
+            for (size_t i = 0; i < ncomp; i++) heap_off.push_back(stack_off[i]);
+            heap_off.push_back(off);
+        }
+        ncomp++;
+    };
+    auto pop_off = [&]() -> size_t {
+        ncomp--;
+        if (!heap_off.empty()) {
+            size_t off = heap_off.back();
+            heap_off.pop_back();
+            return off;
+        }
+        return stack_off[ncomp];
+    };
+    while (*c) {
         while (*c == '/') c++;
         if (!*c) break;
         char *e = strchr(c, '/');
-        std::string comp(c, e ? (size_t)(e - c) : strlen(c));
+        size_t len = e ? (size_t)(e - c) : strlen(c);
         bool last = !e;
-        if (e) { char *n = e; while (*n == '/') n++; if (!*n) { last = true; trailing_sep = true; } }
-        c = e ? e : c + comp.size();
-        if (comp == ".") continue;
-        if (comp == "..") {
-            if (out.size() > lead) out.pop_back();
-            else if (!rooted) { out.push_back(comp); lead++; }
+        char *next = e ? e : c + len;
+        if (e) {
+            char *n = e;
+            while (*n == '/') n++;
+            if (!*n) { last = true; trailing_sep = true; }
+            next = n;
+        }
+        if (len == 1 && c[0] == '.') { c = next; continue; }
+        if (len == 2 && c[0] == '.' && c[1] == '.') {
+            if (ncomp > lead) {
+                w = p + pop_off();
+            } else if (!rooted) {
+                push_off((size_t)(w - p));
+                if (ncomp > 1) *w++ = '/';
+                *w++ = '.'; *w++ = '.';
+                lead++;
+            }
+            c = next;
             continue;
         }
-        bool dots = comp.find_first_not_of('.') == std::string::npos;
+        bool dots = true;
+        for (size_t i = 0; i < len; i++) if (c[i] != '.') { dots = false; break; }
         if (!dots) {
-            if (last && !trailing_sep) { while (!comp.empty() && (comp.back() == '.' || comp.back() == ' ')) comp.pop_back(); }
-            else if (comp.back() == '.') comp.pop_back();
+            if (last && !trailing_sep) { while (len && (c[len - 1] == '.' || c[len - 1] == ' ')) len--; }
+            else if (c[len - 1] == '.') len--;
         }
-        if (comp.empty()) continue;
-        out.push_back(comp);
+        if (len) {
+            push_off((size_t)(w - p));
+            if (ncomp > 1) *w++ = '/';
+            if (w != c) memmove(w, c, len);
+            w += len;
+        }
+        c = next;
     }
-    std::string r = rooted || p[0] == '/' ? "/" : "";
-    for (size_t i = 0; i < out.size(); i++) { if (i) r += '/'; r += out[i]; }
-    if (r.empty()) r = ".";
-    if (trailing_sep && !out.empty()) r += '/';
-    memcpy(p, r.c_str(), r.size() + 1);   /* never longer than the input */
+    if (w == p) *w++ = '.';
+    if (trailing_sep && ncomp > 0) *w++ = '/';
+    *w = '\0';   /* never longer than the input */
 }
 /* WOW64 file-system redirection: in a 32-bit process, C:\windows\system32 is SysWOW64 (except the
  * directories Windows exempts: catroot, catroot2, driverstore, drivers\etc, logfiles, spool) and
@@ -453,8 +505,12 @@ void tt_cwd_publish(void)
 char *tt_win_to_unix(const char *win)
 {
     if (!win) return NULL;
-    char *tmp = strdup(win);
-    for (char *c = tmp; *c; c++) if (*c == '\\') *c = '/';
+    size_t wlen = strlen(win);
+    char tmp_stack[PATH_MAX];
+    char *tmp = wlen < sizeof tmp_stack ? tmp_stack : (char *)malloc(wlen + 1);
+    if (!tmp) return NULL;
+    for (size_t i = 0; i <= wlen; i++) tmp[i] = win[i] == '\\' ? '/' : win[i];
+    auto free_tmp = [&]() { if (tmp != tmp_stack) free(tmp); };
     char *s = tmp;
     bool verbatim = !strncmp(s, "//?/", 4);
     if (!strncmp(s, "//?/", 4) || !strncmp(s, "//./", 4)) s += 4;
@@ -473,7 +529,7 @@ char *tt_win_to_unix(const char *win)
         (!strncasecmp(s, "/SystemRoot", 11) && (s[11] == '/' || s[11] == '\0'))) {
         const char *rest = (*s == '/') ? s + 11 : s + 10;
         std::string d = std::string(verbatim ? "\\\\?\\" : "") + "C:\\windows" + (*rest ? rest : "");
-        free(tmp);
+        free_tmp();
         return tt_win_to_unix(d.c_str());
     }
     /* "\Device\HarddiskVolumeN\..." (bare or under \\?\GLOBALROOT\): reverse-map via tt_fp::nt_volume() */
@@ -492,7 +548,7 @@ char *tt_win_to_unix(const char *win)
                 }
                 if (letter) {
                     std::string d = std::string(verbatim ? "\\\\?\\" : "") + letter + ":" + (*end ? end : "/");
-                    free(tmp);
+                    free_tmp();
                     return tt_win_to_unix(d.c_str());
                 }
             }
@@ -502,12 +558,14 @@ char *tt_win_to_unix(const char *win)
     if (s != tmp && !strncasecmp(s, "Volume{", 7) && strlen(s) >= 45 && s[43] == '}' && s[44] == '/') {
         if (char l = tt_fp::volume_letter(std::string(s + 6, 38))) {
             std::string d = std::string(verbatim ? "\\\\?\\" : "") + l + ":" + (s + 44);
-            free(tmp);
+            free_tmp();
             return tt_win_to_unix(d.c_str());
         }
     }
-    char *res;
-    size_t keep = 0;
+    char res_stack[PATH_MAX];
+    char *res = res_stack;
+    auto alloc_res = [&](size_t need) -> char * { return need <= sizeof res_stack ? res_stack : (char *)malloc(need); };
+    size_t l = 0, keep = 0;
     if (s[0] && s[1] == ':') {
         char drive = (char)tolower((unsigned char)s[0]);
         char *rest = s + 2;
@@ -515,16 +573,32 @@ char *tt_win_to_unix(const char *win)
         if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
         char *redir = drive == 'c' ? wow64_redirect(rest) : NULL;
         if (redir) rest = redir;
-        if (drive == 'z') { res = ((char*)malloc(strlen(rest) + 2)); sprintf(res, "/%s", rest); }
-        else {
-            if (!tt_prefix || !*tt_prefix) { free(redir); free(tmp); return NULL; }
-            char link[64]; snprintf(link, sizeof link, "dosdevices/%c:", drive);
-            char base[4096];
-            if (drive == 'c') snprintf(base, sizeof base, "%s/drive_c", tt_prefix);
-            else snprintf(base, sizeof base, "%s/%s", tt_prefix, link);
-            res = ((char*)malloc(strlen(base) + strlen(rest) + 2));
-            sprintf(res, "%s/%s", base, rest);
-            keep = strlen(tt_prefix);
+        size_t rlen = strlen(rest);
+        if (drive == 'z') {
+            res = alloc_res(rlen + 2);
+            if (!res) { free(redir); free_tmp(); return NULL; }
+            res[0] = '/'; memcpy(res + 1, rest, rlen + 1);
+            l = rlen + 1;
+        } else {
+            if (!tt_prefix || !*tt_prefix) { free(redir); free_tmp(); return NULL; }
+            size_t plen = strlen(tt_prefix);
+            if (drive == 'c') {
+                res = alloc_res(plen + 9 + rlen + 1);
+                if (!res) { free(redir); free_tmp(); return NULL; }
+                memcpy(res, tt_prefix, plen);
+                memcpy(res + plen, "/drive_c/", 9);
+                memcpy(res + plen + 9, rest, rlen + 1);
+                l = plen + 9 + rlen;
+            } else {
+                res = alloc_res(plen + 15 + rlen + 1);
+                if (!res) { free(redir); free_tmp(); return NULL; }
+                memcpy(res, tt_prefix, plen);
+                memcpy(res + plen, "/dosdevices/", 12);
+                res[plen + 12] = drive; res[plen + 13] = ':'; res[plen + 14] = '/';
+                memcpy(res + plen + 15, rest, rlen + 1);
+                l = plen + 15 + rlen;
+            }
+            keep = plen;
             while (keep > 1 && tt_prefix[keep - 1] == '/') keep--;
         }
         free(redir);
@@ -534,11 +608,15 @@ char *tt_win_to_unix(const char *win)
         if (!verbatim && s[1] != '/') normalize_win_path(s, true);
         char *redir = s[1] != '/' ? wow64_redirect(s + 1) : NULL;
         const char *r = redir ? redir : s + 1;
-        size_t n = strlen(tt_prefix) + strlen(r) + 16;
-        res = (char *)malloc(n);
-        snprintf(res, n, "%s/drive_c/%s", tt_prefix, r);   /* sprintf: a false -Wformat-overflow on i386 */
+        size_t plen = strlen(tt_prefix), rlen = strlen(r);
+        res = alloc_res(plen + 9 + rlen + 1);
+        if (!res) { free(redir); free_tmp(); return NULL; }
+        memcpy(res, tt_prefix, plen);
+        memcpy(res + plen, "/drive_c/", 9);
+        memcpy(res + plen + 9, r, rlen + 1);
+        l = plen + 9 + rlen;
         free(redir);
-        keep = strlen(tt_prefix);
+        keep = plen;
         while (keep > 1 && tt_prefix[keep - 1] == '/') keep--;
     } else {
         /* relative to the current directory. A 32-bit process: one the current directory's Windows
@@ -552,20 +630,22 @@ char *tt_win_to_unix(const char *win)
                 full += s;
                 for (char &c : full) if (c == '/') c = '\\';
                 if (full.size() >= 10 && !strncasecmp(full.c_str() + 3, "windows", 7) && (full[10] == '\\' || !full[10])) {
-                    free(cw); free(tmp);
+                    free(cw); free_tmp();
                     return tt_win_to_unix(full.c_str());
                 }
             }
             free(cw);
         }
         if (!verbatim && s[0] != '/' && *s) normalize_win_path(s, false);   /* relative to the current directory */
-        res = strdup(s);
+        l = strlen(s);
+        res = alloc_res(l + 1);
+        if (!res) { free_tmp(); return NULL; }
+        memcpy(res, s, l + 1);
     }
-    free(tmp);
-    size_t l = strlen(res);
+    free_tmp();
     while (l > 1 && res[l - 1] == '/') res[--l] = 0;
     char *r = resolve_ci(res, keep <= l ? keep : 0);
-    free(res);
+    if (res != res_stack) free(res);
     return r;
 }
 

@@ -1977,3 +1977,11 @@ src/kernel32_heap.cpp     ^(heapexec|wave_949|wave_965|bench|mtbench)\b
 src/sync.cpp              ^(sync|fiber|wave_942|wave_965|bench|mtbench)\b
 src/ntdll_obj.cpp         ^(ntdll|sync|wave_965)\b
 src/iocp.cpp              ^(iocp|wave_965|bench|mtbench)\b
+
+# Wave 966: Path / UI Message-Loop / DirectInput / VirtualQuery / Winsock-Reactor hot-path optimizations
+tests/wave_966.c          ^wave_966\b
+src/process_env.cpp       ^(files|pathcch|wave_966)\b
+src/user32_msg.cpp        ^(msgqueue|wave_951|wave_966)\b
+src/dinput.cpp            ^(dinput|wave_966)\b
+src/kernel32_vm.cpp       ^(vm|addrspace|wave_949|wave_966)\b
+src/ws2_32.cpp            ^(sockets|sockasync|sockrobust|wave_950|wave_966)\b

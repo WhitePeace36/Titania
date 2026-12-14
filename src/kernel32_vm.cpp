@@ -74,19 +74,29 @@ struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete;
 static constexpr int HIDDEN_MAX = 8192;
 static struct { uintptr_t lo, hi; } hidden_ranges[HIDDEN_MAX];
 static int hidden_count;   /* atomic: lock-free + async-signal-safe (called from region_pool_grow_locked) */
+static uintptr_t hidden_min_lo = ~(uintptr_t)0;   /* atomic: <= min(lo) of all published hidden_ranges */
+static uintptr_t hidden_max_hi = 0;               /* atomic: >= max(hi) of all published hidden_ranges */
 void tt_vm_hide_range(const void *base, size_t size)
 {
     if (!base || !size) return;
-    int idx = __atomic_fetch_add(&hidden_count, 1, __ATOMIC_RELAXED);
-    if (idx < 0 || idx >= HIDDEN_MAX) return;
     uintptr_t lo = (uintptr_t)base & ~(uintptr_t)0xFFF;
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (hi <= lo) return;
+    uintptr_t cur_lo = __atomic_load_n(&hidden_min_lo, __ATOMIC_RELAXED);
+    while (lo < cur_lo && !__atomic_compare_exchange_n(&hidden_min_lo, &cur_lo, lo, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    uintptr_t cur_hi = __atomic_load_n(&hidden_max_hi, __ATOMIC_RELAXED);
+    while (hi > cur_hi && !__atomic_compare_exchange_n(&hidden_max_hi, &cur_hi, hi, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    int idx = __atomic_fetch_add(&hidden_count, 1, __ATOMIC_RELEASE);
+    if (idx < 0 || idx >= HIDDEN_MAX) return;
     hidden_ranges[idx].lo = lo;
     __atomic_store_n(&hidden_ranges[idx].hi, hi, __ATOMIC_RELEASE);
 }
 static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 {
-    int n = __atomic_load_n(&hidden_count, __ATOMIC_RELAXED);
+    int n = __atomic_load_n(&hidden_count, __ATOMIC_ACQUIRE);
+    if (n <= 0 || a < __atomic_load_n(&hidden_min_lo, __ATOMIC_RELAXED) ||
+        a >= __atomic_load_n(&hidden_max_hi, __ATOMIC_RELAXED))
+        return false;
     if (n > HIDDEN_MAX) n = HIDDEN_MAX;
     uintptr_t best = 0;
     for (int i = 0; i < n; i++) {
@@ -99,7 +109,10 @@ static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 }
 static bool hidden_range_overlaps(uintptr_t lo, uintptr_t hi)
 {
-    int n = __atomic_load_n(&hidden_count, __ATOMIC_RELAXED);
+    int n = __atomic_load_n(&hidden_count, __ATOMIC_ACQUIRE);
+    if (n <= 0 || hi <= __atomic_load_n(&hidden_min_lo, __ATOMIC_RELAXED) ||
+        lo >= __atomic_load_n(&hidden_max_hi, __ATOMIC_RELAXED))
+        return false;
     if (n > HIDDEN_MAX) n = HIDDEN_MAX;
     for (int i = 0; i < n; i++) {
         uintptr_t hhi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
@@ -109,7 +122,10 @@ static bool hidden_range_overlaps(uintptr_t lo, uintptr_t hi)
 }
 static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
-    int n = __atomic_load_n(&hidden_count, __ATOMIC_RELAXED);
+    int n = __atomic_load_n(&hidden_count, __ATOMIC_ACQUIRE);
+    if (n <= 0 || *hi <= __atomic_load_n(&hidden_min_lo, __ATOMIC_RELAXED) ||
+        *lo >= __atomic_load_n(&hidden_max_hi, __ATOMIC_RELAXED))
+        return;
     if (n > HIDDEN_MAX) n = HIDDEN_MAX;
     for (int i = 0; i < n; i++) {
         uintptr_t hhi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
@@ -130,10 +146,22 @@ struct elf_span { uintptr_t lo, hi; };
 static constexpr int ELF_SPAN_MAX = 2048;
 static elf_span elf_spans[ELF_SPAN_MAX];
 static int elf_nspans;
+static unsigned elf_seq;   /* seqlock over elf_spans/elf_nspans (odd while elf_refresh publishes) */
 static int elf_inited;   /* atomic */
 static pthread_mutex_t elf_lock = PTHREAD_MUTEX_INITIALIZER;
 static inline void elf_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&elf_lock); }
 static inline void elf_lock_leave(void) { pthread_mutex_unlock(&elf_lock); tt_nosuspend_leave(); }
+template <class F> static bool elf_read(F &&f)
+{
+    for (int i = 0; i < 4; i++) {
+        unsigned s0 = __atomic_load_n(&elf_seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1) continue;
+        f();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&elf_seq, __ATOMIC_RELAXED) == s0) return true;
+    }
+    return false;
+}
 static struct { uint64_t dev, ino; } non_elf_files[1024];
 static int non_elf_nfiles;
 static int non_elf_cursor;
@@ -175,8 +203,15 @@ static void elf_refresh(void)
         }
     }
     pthread_mutex_lock(&elf_lock);
-    memcpy(elf_spans, tmp, sizeof(elf_span) * (size_t)m);
-    elf_nspans = m;
+    unsigned q = __atomic_load_n(&elf_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&elf_seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (int i = 0; i < m; i++) {
+        __atomic_store_n(&elf_spans[i].lo, tmp[i].lo, __ATOMIC_RELAXED);
+        __atomic_store_n(&elf_spans[i].hi, tmp[i].hi, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&elf_nspans, m, __ATOMIC_RELAXED);
+    __atomic_store_n(&elf_seq, q + 2, __ATOMIC_RELEASE);
     __atomic_store_n(&elf_inited, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&elf_lock);
     pthread_mutex_unlock(&refresh_lock);
@@ -185,37 +220,71 @@ static void elf_refresh(void)
 static bool elf_span_at(uintptr_t a, uintptr_t *hi_out)
 {
     if (!__atomic_load_n(&elf_inited, __ATOMIC_ACQUIRE)) elf_refresh();
-    elf_lock_enter();
-    int lo = 0, hi = elf_nspans;
-    while (lo < hi) {
-        int m = (lo + hi) / 2;
-        if (elf_spans[m].hi <= a) lo = m + 1;
-        else hi = m;
+    bool hit = false;
+    uintptr_t hhi = 0;
+    auto probe = [&]() {
+        hit = false;
+        int n = __atomic_load_n(&elf_nspans, __ATOMIC_RELAXED);
+        if (n <= 0) return;
+        if (n > ELF_SPAN_MAX) n = ELF_SPAN_MAX;
+        if (a < __atomic_load_n(&elf_spans[0].lo, __ATOMIC_RELAXED) ||
+            a >= __atomic_load_n(&elf_spans[n - 1].hi, __ATOMIC_RELAXED))
+            return;
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            int m = (lo + hi) / 2;
+            if (__atomic_load_n(&elf_spans[m].hi, __ATOMIC_RELAXED) <= a) lo = m + 1;
+            else hi = m;
+        }
+        if (lo < n) {
+            uintptr_t slo = __atomic_load_n(&elf_spans[lo].lo, __ATOMIC_RELAXED);
+            uintptr_t shi = __atomic_load_n(&elf_spans[lo].hi, __ATOMIC_RELAXED);
+            if (a >= slo && a < shi) { hit = true; hhi = shi; }
+        }
+    };
+    if (!elf_read(probe)) {
+        elf_lock_enter();
+        probe();
+        elf_lock_leave();
     }
-    bool hit = lo < elf_nspans && a >= elf_spans[lo].lo && a < elf_spans[lo].hi;
-    if (hit) *hi_out = elf_spans[lo].hi;
-    elf_lock_leave();
+    if (hit) *hi_out = hhi;
     return hit;
 }
 static void elf_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
     if (!__atomic_load_n(&elf_inited, __ATOMIC_ACQUIRE)) elf_refresh();
-    elf_lock_enter();
-    int l = 0, r = elf_nspans;
-    while (l < r) {
-        int m = (l + r) / 2;
-        if (elf_spans[m].hi <= *lo) l = m + 1;
-        else r = m;
-    }
-    for (int i = l; i < elf_nspans && elf_spans[i].lo < *hi; i++) {
-        uintptr_t elo = elf_spans[i].lo, ehi = elf_spans[i].hi;
-        if (ehi <= page) {
-            if (ehi > *lo) *lo = ehi;
-        } else if (elo > page) {
-            if (elo < *hi) *hi = elo;
+    uintptr_t nlo = *lo, nhi = *hi;
+    auto clip = [&]() {
+        nlo = *lo; nhi = *hi;
+        int n = __atomic_load_n(&elf_nspans, __ATOMIC_RELAXED);
+        if (n <= 0) return;
+        if (n > ELF_SPAN_MAX) n = ELF_SPAN_MAX;
+        if (nhi <= __atomic_load_n(&elf_spans[0].lo, __ATOMIC_RELAXED) ||
+            nlo >= __atomic_load_n(&elf_spans[n - 1].hi, __ATOMIC_RELAXED))
+            return;
+        int l = 0, r = n;
+        while (l < r) {
+            int m = (l + r) / 2;
+            if (__atomic_load_n(&elf_spans[m].hi, __ATOMIC_RELAXED) <= nlo) l = m + 1;
+            else r = m;
         }
+        for (int i = l; i < n; i++) {
+            uintptr_t elo = __atomic_load_n(&elf_spans[i].lo, __ATOMIC_RELAXED);
+            if (elo >= nhi) break;
+            uintptr_t ehi = __atomic_load_n(&elf_spans[i].hi, __ATOMIC_RELAXED);
+            if (ehi <= page) {
+                if (ehi > nlo) nlo = ehi;
+            } else if (elo > page) {
+                if (elo < nhi) nhi = elo;
+            }
+        }
+    };
+    if (!elf_read(clip)) {
+        elf_lock_enter();
+        clip();
+        elf_lock_leave();
     }
-    elf_lock_leave();
+    *lo = nlo; *hi = nhi;
 }
 static bool non_elf_cached(uint64_t dev, uint64_t ino)
 {

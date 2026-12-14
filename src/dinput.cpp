@@ -284,16 +284,17 @@ DWORD instance_of(DWORD type) { return (type >> 8) & 0xFFFF; }
 
 struct Effect;
 struct Device;
-/* lock order: the joystick lock (xi.lock, src/xinput.cpp) before di_lock. The input thread calls on_joy_event with
- * the joystick lock held and it takes di_lock, so no tt_joy_* call (they take the joystick lock) may be made with
- * di_lock held: read the controller first, then lock and store (Acquire froze the game and every pad, audit 10.9) */
+/* lock order: the joystick lock (xi.lock, src/xinput.cpp) -> di_lock -> Device::lock.
+ * The input thread calls on_joy_event with xi.lock held and takes di_lock -> dv->lock, so:
+ *  - no tt_joy_* call (takes xi.lock) may be made with di_lock or dv->lock held (audit 10.9);
+ *  - di_lock may never be acquired while dv->lock is held (strictly di_lock -> dv->lock). */
 pthread_mutex_t di_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Device *> acquired;               /* devices receiving input; di_lock */
 uint32_t g_di_mouse_count = 0;                /* atomic count of acquired MOUSE devices (lock-free fast exit) */
 BYTE g_keys[256];                             /* current DIK states */
 BYTE g_buttons[8];                            /* current mouse buttons */
 double g_frac_x, g_frac_y;
-DWORD g_seq = 1;
+DWORD g_seq = 1;                              /* atomic sequence counter for buffered events */
 bool joy_listening;
 struct DevOwner { GUID guid; std::string user; };
 std::vector<DevOwner> g_owners;               /* action-map device ownership; di_lock */
@@ -447,7 +448,13 @@ struct Device {
     std::vector<dobj> objs;
     int kbd_index[256];
     int n_axes = 0, n_buttons = 0, n_povs = 0;
-    /* format and state (di_lock) */
+    /* format and state (per-device lock; lock order: xi.lock -> di_lock -> lock) */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static constexpr DWORD SNAP_MAX = 512;    /* covers DIKEYBOARD (256B), DIMOUSESTATE2 (20B), DIJOYSTATE2 (272B) */
+    uint32_t snap_seq = 0;                    /* seqlock over snap_* (odd while publishing under lock) */
+    bool snap_valid = false;
+    DWORD snap_size = 0;
+    BYTE snap_data[SNAP_MAX] = {};
     bool have_format = false;
     DWORD data_size = 0;
     std::vector<BYTE> state;
@@ -457,7 +464,7 @@ struct Device {
     DWORD buffer_size = 0;
     std::deque<DIDEVICEOBJECTDATA_> queue;   /* (full: the oldest goes, O(1)) */
     bool overflow = false;
-    bool is_acquired = false, lost = false;
+    bool is_acquired = false, lost = false;   /* written under lock with atomic release; readable atomically */
     DWORD coop = DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
     HWND hwnd = nullptr;
     tt_object *notify = nullptr;
@@ -468,6 +475,7 @@ struct Device {
     std::vector<Effect *> effects;            /* not referenced: effects remove themselves */
     DeviceT<WCHAR> *w = nullptr; DeviceT<char> *a = nullptr;
 
+    ~Device() { pthread_mutex_destroy(&lock); }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release();
     void build_objects();
@@ -475,16 +483,22 @@ struct Device {
     void axis_props_reset();
     LONG scale_axis(const dobj &o, int raw) const;
     DWORD pov_value(int i) const;
-    void put(int obj, DWORD value, bool rel_delta);     /* di_lock held */
+    void publish_snap_locked();                         /* lock held */
+    void put(int obj, DWORD value, bool rel_delta);     /* lock held */
     void queue_put(const dobj &o, DWORD value);
     bool overlay_open();
     void overlay_closed_locked();
     void signal_locked();
     bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
+    bool foreground_ok_atomic() const
+    {
+        DWORD c = __atomic_load_n(&coop, __ATOMIC_ACQUIRE);
+        return !(c & DISCL_FOREGROUND) || tt_user_active_window() == __atomic_load_n(&hwnd, __ATOMIC_ACQUIRE);
+    }
     void sync_state_locked();
     void fill_neutral_state(void *data, DWORD size) const;
-    void unacquire_locked();
-    HRESULT check_input_lost();
+    void unacquire_locked();                            /* di_lock and lock held */
+    HRESULT handle_input_lost();                        /* NO locks held */
 };
 
 void Device::build_objects()
@@ -580,10 +594,25 @@ void Device::signal_locked()
 void Device::queue_put(const dobj &o, DWORD value)
 {
     if (queue.size() >= buffer_size) { queue.pop_front(); overflow = true; }
-    queue.push_back({ (DWORD)o.ofs, value, now_ms(), g_seq++, o.appdata });
+    queue.push_back({ (DWORD)o.ofs, value, now_ms(), __atomic_fetch_add(&g_seq, 1, __ATOMIC_RELAXED), o.appdata });
+}
+void Device::publish_snap_locked()
+{
+    uint32_t q = __atomic_load_n(&snap_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap_seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    bool ok = is_acquired && !lost && !relative && data_size > 0 && data_size <= SNAP_MAX;
+    snap_valid = ok;
+    snap_size = data_size;
+    if (ok) {
+        memcpy(snap_data, state.data(), data_size);
+        for (DWORD ofs : unmatched_povs)
+            if ((size_t)ofs + 4 <= data_size) { uint32_t c = 0xFFFFFFFFu; memcpy(snap_data + ofs, &c, 4); }
+    }
+    __atomic_store_n(&snap_seq, q + 2, __ATOMIC_RELEASE);
 }
 /* the overlay closed: queue the current value of the axes and POVs that moved while it held their events back, so a
- * buffered reader does not keep a stick or hat off-centre (di_lock held) */
+ * buffered reader does not keep a stick or hat off-centre (lock held) */
 __attribute__((noinline, cold)) void Device::overlay_closed_locked()
 {
     bool any = false;
@@ -596,18 +625,18 @@ __attribute__((noinline, cold)) void Device::overlay_closed_locked()
     }
     if (any) signal_locked();
 }
-/* Steam overlay open (tt_steam_overlay_gen odd)? The first call after it closed catches the buffer up (di_lock held).
+/* Steam overlay open (tt_steam_overlay_gen odd)? The first call after it closed catches the buffer up (lock held).
  * Closed and caught up: one relaxed load and a compare. */
 inline bool Device::overlay_open()
 {
     uint32_t g = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
     if (__builtin_expect(g == overlay_seen, 1)) return false;
     if (g & 1) return true;
-    overlay_seen = g;
+    __atomic_store_n(&overlay_seen, g, __ATOMIC_RELEASE);
     overlay_closed_locked();
     return false;
 }
-/* an object changed: update the formatted state and the buffer; di_lock held */
+/* an object changed: update the formatted state and the buffer; lock held */
 void Device::put(int obj, DWORD value, bool rel_delta)
 {
     dobj &o = objs[(size_t)obj];
@@ -623,6 +652,7 @@ void Device::put(int obj, DWORD value, bool rel_delta)
         else *slot = (LONG)value;
     } else if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = value;
     else state[(size_t)o.ofs] = (BYTE)value;
+    if (!relative) publish_snap_locked();
     if (overlay && !button) { if (!rel_delta) o.ov_moved = true; return; }   /* queued when the overlay closes */
     if (buffer_size) queue_put(o, stored);
     signal_locked();
@@ -660,9 +690,10 @@ void Device::sync_state_locked()
 void Device::unacquire_locked()
 {
     if (!is_acquired) return;
-    is_acquired = false;
+    __atomic_store_n(&is_acquired, false, __ATOMIC_RELEASE);
     if (version >= 0x800 && !queue.empty()) overflow = true;
     std::fill(state.begin(), state.end(), 0);
+    publish_snap_locked();
     for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) {
         acquired.erase(acquired.begin() + (long)i);
         if (d.kind == MOUSE) __atomic_sub_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
@@ -680,7 +711,7 @@ void update_raw_input_for(dev_kind kind)
     for (Device *d : acquired) {
         if (d->d.kind != kind || d->version < 0x800) continue;
         any = true;
-        if ((d->coop & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) excl_fg = true;
+        if ((__atomic_load_n(&d->coop, __ATOMIC_ACQUIRE) & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) excl_fg = true;
     }
     pthread_mutex_unlock(&di_lock);
     RAWINPUTDEVICE_ rid{};
@@ -698,20 +729,27 @@ void update_raw_input_for(dev_kind kind)
     }
     rrid(&rid, 1, sizeof rid);
 }
-HRESULT Device::check_input_lost()
+HRESULT Device::handle_input_lost()
 {
+    bool drop_excl_mouse = false;
+    HRESULT hr = DI_OK;
+    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&lock);
     if (lost) {                                           /* unplugged: reported once, then not acquired */
-        lost = false;
+        __atomic_store_n(&lost, false, __ATOMIC_RELEASE);
         unacquire_locked();
-        return DIERR_INPUTLOST;
-    }
-    if (!is_acquired) return DIERR_NOTACQUIRED;
-    if (!foreground_ok()) {
+        hr = DIERR_INPUTLOST;
+    } else if (!is_acquired) {
+        hr = DIERR_NOTACQUIRED;
+    } else if (!foreground_ok()) {
+        drop_excl_mouse = d.kind == MOUSE && (coop & DISCL_EXCLUSIVE);
         unacquire_locked();
-        if (d.kind == MOUSE && (coop & DISCL_EXCLUSIVE)) { pthread_mutex_unlock(&di_lock); tt_user_dinput_exclusive_mouse(false); pthread_mutex_lock(&di_lock); }
-        return DIERR_INPUTLOST;
+        hr = DIERR_INPUTLOST;
     }
-    return DI_OK;
+    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&di_lock);
+    if (drop_excl_mouse) tt_user_dinput_exclusive_mouse(false);
+    return hr;
 }
 
 /* joystick events from the input thread (joystick lock held; takes di_lock) */
@@ -730,24 +768,32 @@ void on_joy_event(void *, uint32_t id, int type, int code, int value)
     pthread_mutex_lock(&di_lock);
     for (Device *dv : acquired) {
         if (dv->d.kind != JOY || dv->d.joy_id != id) continue;
-        if (type < 0) { dv->lost = true; continue; }
-        if (!dv->foreground_ok()) continue;
-        for (size_t i = 0; i < dv->objs.size(); i++) {
-            dobj &o = dv->objs[i];
-            if (type == EV_ABS && (o.type & DIDFT_AXIS) && o.src == code) dv->put((int)i, (DWORD)dv->scale_axis(o, value), false);
-            else if (type == EV_ABS && (o.type & DIDFT_POV) && o.src < 4 && (code == ABS_HAT0X + 2 * o.src || code == ABS_HAT0Y + 2 * o.src)) {
-                int v = value < 0 ? -1 : value > 0;
-                if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
-                dv->put((int)i, dv->pov_value(o.src), false);
-            } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
-                int pi = (int)instance_of(o.type);
-                if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
-                if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
-                if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
-                if (code == BTN_DPAD_RIGHT) dv->hat[pi][0] = value ? 1 : (dv->hat[pi][0] == 1 ? 0 : dv->hat[pi][0]);
-                dv->put((int)i, dv->pov_value(pi), false);
-            } else if (type == EV_KEY && (o.type & DIDFT_BUTTON) && o.src == code) dv->put((int)i, value ? 0x80 : 0, false);
+        pthread_mutex_lock(&dv->lock);
+        if (type < 0) {
+            __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
+            dv->publish_snap_locked();
+            pthread_mutex_unlock(&dv->lock);
+            continue;
         }
+        if (dv->foreground_ok()) {
+            for (size_t i = 0; i < dv->objs.size(); i++) {
+                dobj &o = dv->objs[i];
+                if (type == EV_ABS && (o.type & DIDFT_AXIS) && o.src == code) dv->put((int)i, (DWORD)dv->scale_axis(o, value), false);
+                else if (type == EV_ABS && (o.type & DIDFT_POV) && o.src < 4 && (code == ABS_HAT0X + 2 * o.src || code == ABS_HAT0Y + 2 * o.src)) {
+                    int v = value < 0 ? -1 : value > 0;
+                    if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
+                    dv->put((int)i, dv->pov_value(o.src), false);
+                } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
+                    int pi = (int)instance_of(o.type);
+                    if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
+                    if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
+                    if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
+                    if (code == BTN_DPAD_RIGHT) dv->hat[pi][0] = value ? 1 : (dv->hat[pi][0] == 1 ? 0 : dv->hat[pi][0]);
+                    dv->put((int)i, dv->pov_value(pi), false);
+                } else if (type == EV_KEY && (o.type & DIDFT_BUTTON) && o.src == code) dv->put((int)i, value ? 0x80 : 0, false);
+            }
+        }
+        pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);
 }
@@ -764,8 +810,12 @@ void tt_dinput_keyboard(unsigned dik, bool down)
     if (dik >= 256) return;
     pthread_mutex_lock(&di_lock);
     g_keys[dik] = down ? 0x80 : 0;
-    for (Device *dv : acquired)
-        if (dv->d.kind == KBD && dv->kbd_index[dik] >= 0 && dv->foreground_ok()) dv->put(dv->kbd_index[dik], down ? 0x80 : 0, false);
+    for (Device *dv : acquired) {
+        if (dv->d.kind != KBD || dv->kbd_index[dik] < 0) continue;
+        pthread_mutex_lock(&dv->lock);
+        if (dv->foreground_ok()) dv->put(dv->kbd_index[dik], down ? 0x80 : 0, false);
+        pthread_mutex_unlock(&dv->lock);
+    }
     pthread_mutex_unlock(&di_lock);
 }
 void tt_dinput_mouse_move(double dx, double dy)
@@ -777,9 +827,13 @@ void tt_dinput_mouse_move(double dx, double dy)
     g_frac_x -= ix; g_frac_y -= iy;
     if (ix || iy)
         for (Device *dv : acquired) {
-            if (dv->d.kind != MOUSE || !dv->foreground_ok()) continue;
-            if (ix) dv->put(0, (DWORD)ix, true);
-            if (iy) dv->put(1, (DWORD)iy, true);
+            if (dv->d.kind != MOUSE) continue;
+            pthread_mutex_lock(&dv->lock);
+            if (dv->foreground_ok()) {
+                if (ix) dv->put(0, (DWORD)ix, true);
+                if (iy) dv->put(1, (DWORD)iy, true);
+            }
+            pthread_mutex_unlock(&dv->lock);
         }
     pthread_mutex_unlock(&di_lock);
 }
@@ -788,14 +842,24 @@ void tt_dinput_mouse_button(int b, bool down)
     if (b < 0 || b >= 5) return;
     pthread_mutex_lock(&di_lock);
     g_buttons[b] = down ? 0x80 : 0;
-    for (Device *dv : acquired) if (dv->d.kind == MOUSE && dv->foreground_ok()) dv->put(3 + b, down ? 0x80 : 0, false);
+    for (Device *dv : acquired) {
+        if (dv->d.kind != MOUSE) continue;
+        pthread_mutex_lock(&dv->lock);
+        if (dv->foreground_ok()) dv->put(3 + b, down ? 0x80 : 0, false);
+        pthread_mutex_unlock(&dv->lock);
+    }
     pthread_mutex_unlock(&di_lock);
 }
 void tt_dinput_mouse_wheel(int delta)
 {
     if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&di_lock);
-    for (Device *dv : acquired) if (dv->d.kind == MOUSE && dv->foreground_ok()) dv->put(2, (DWORD)delta, true);
+    for (Device *dv : acquired) {
+        if (dv->d.kind != MOUSE) continue;
+        pthread_mutex_lock(&dv->lock);
+        if (dv->foreground_ok()) dv->put(2, (DWORD)delta, true);
+        pthread_mutex_unlock(&dv->lock);
+    }
     pthread_mutex_unlock(&di_lock);
 }
 
@@ -867,11 +931,11 @@ public:
         memset(c, 0, sz);
         c->dwSize = sz;
         bool attached = true;
-        if (v_->d.kind == JOY) {                         /* read outside di_lock (lock order), stored under it; a racing Acquire
+        if (v_->d.kind == JOY) {                         /* read outside locks (lock order), stored under dv->lock; a racing Acquire
                                                             may store an older copy: same id = same device (never reused) */
             tt_joy_info ji;
             attached = tt_joy_info_of(v_->d.joy_id, &ji);
-            if (attached) { pthread_mutex_lock(&di_lock); v_->d.info = ji; pthread_mutex_unlock(&di_lock); }
+            if (attached) { pthread_mutex_lock(&v_->lock); v_->d.info = ji; pthread_mutex_unlock(&v_->lock); }
         }
         c->dwFlags = attached ? (DWORD)DIDC_ATTACHED : 0u;
         if (v_->d.kind != JOY) c->dwFlags |= DIDC_EMULATED;
@@ -900,7 +964,7 @@ public:
         if (!cb) return DIERR_INVALIDPARAM;
         DIDEVICEOBJECTINSTANCE_T<C> o;
         std::vector<dobj> snapshot;
-        pthread_mutex_lock(&di_lock); snapshot = v_->objs; pthread_mutex_unlock(&di_lock);
+        pthread_mutex_lock(&v_->lock); snapshot = v_->objs; pthread_mutex_unlock(&v_->lock);
         for (const dobj &ob : snapshot) {
             DWORD t = flags & 0xFF;
             if (t && !(t & ob.type & 0xFF)) continue;
@@ -933,9 +997,10 @@ public:
         if (id >> 16) return DIERR_UNSUPPORTED;               /* real GUIDs: vendor properties */
         HRESULT hr;
         Device *dv = v_;
-        DIPROPGUIDANDPATH_ *gp = nullptr;                       /* filled after di_lock: tt_joy_hid_path may rescan sysfs */
+        DIPROPGUIDANDPATH_ *gp = nullptr;                       /* filled after dv->lock: tt_joy_hid_path may rescan sysfs */
         tt_joy_info gp_info;
-        pthread_mutex_lock(&di_lock);
+        bool want_user = false;                                 /* read under di_lock after dv->lock (strict lock order) */
+        pthread_mutex_lock(&dv->lock);
         int i = -2;
         switch (id) {
         case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
@@ -1008,9 +1073,7 @@ public:
             else if (id == DIPROP_TYPENAME) { if (dv->d.kind != JOY) hr = DIERR_UNSUPPORTED; else { char t[32]; snprintf(t, sizeof t, "VID_%04X&PID_%04X", dv->d.info.vendor, dv->d.info.product); copy_name(s->wsz, t, 260); } }
             else {
                 if (dv->version < 0x800) { hr = DIERR_UNSUPPORTED; break; }
-                std::string owner = owner_get_locked(dv->d.instance);
-                if (owner.empty()) { s->wsz[0] = 0; hr = DI_NOEFFECT; }
-                else { copy_name(s->wsz, owner == "<default>" ? "" : owner.c_str(), 260); }
+                want_user = true;
             }
             break;
         }
@@ -1033,7 +1096,15 @@ public:
         }
         default: hr = DIERR_UNSUPPORTED;
         }
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&dv->lock);
+        if (want_user) {
+            pthread_mutex_lock(&di_lock);
+            std::string owner = owner_get_locked(dv->d.instance);
+            pthread_mutex_unlock(&di_lock);
+            DIPROPSTRING_ *s = (DIPROPSTRING_ *)h;
+            if (owner.empty()) { s->wsz[0] = 0; hr = DI_NOEFFECT; }
+            else { copy_name(s->wsz, owner == "<default>" ? "" : owner.c_str(), 260); }
+        }
         if (gp) {
             char path[200];
             tt_joy_hid_path(&gp_info, path, sizeof path);
@@ -1049,7 +1120,7 @@ public:
         HRESULT hr;
         Device *dv = v_;
         int ff_code = -1, ff_value = 0;
-        pthread_mutex_lock(&di_lock);
+        pthread_mutex_lock(&dv->lock);
         switch (id) {
         case DIPROP_BUFFERSIZE: case DIPROP_AXISMODE: case DIPROP_FFGAIN: case DIPROP_AUTOCENTER: case DIPROP_CALIBRATIONMODE:
         case DIPROP_DEADZONE: case DIPROP_SATURATION: {
@@ -1129,7 +1200,7 @@ public:
             hr = DIERR_READONLY; break;
         default: hr = DIERR_UNSUPPORTED;
         }
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&dv->lock);
         if (!hr && ff_code >= 0) tt_joy_ff_set(dv->d.joy_id, ff_code, ff_value);
         return hr;
     }
@@ -1140,6 +1211,7 @@ public:
         bool present = dv->d.kind != JOY || tt_joy_info_of(dv->d.joy_id, &ji);
         if (dv->d.kind == JOY) test_acquire_gap();
         pthread_mutex_lock(&di_lock);
+        pthread_mutex_lock(&dv->lock);
         HRESULT hr = DI_OK;
         if (dv->is_acquired) hr = DI_NOEFFECT;
         else if (!dv->have_format) hr = DIERR_INVALIDPARAM;
@@ -1149,22 +1221,24 @@ public:
             if (dv->d.kind == JOY) dv->d.info = ji;
             if (dv->coop & DISCL_EXCLUSIVE)
                 for (Device *o : acquired)
-                    if (o != dv && (o->coop & DISCL_EXCLUSIVE) && o->d.kind == dv->d.kind && o->d.joy_id == dv->d.joy_id) { hr = DIERR_OTHERAPPHASPRIO; break; }
+                    if (o != dv && (__atomic_load_n(&o->coop, __ATOMIC_ACQUIRE) & DISCL_EXCLUSIVE) && o->d.kind == dv->d.kind && o->d.joy_id == dv->d.joy_id) { hr = DIERR_OTHERAPPHASPRIO; break; }
             if (!hr) {
                 dv->sync_state_locked();
-                dv->lost = false;
-                dv->is_acquired = true;
+                __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);
+                __atomic_store_n(&dv->is_acquired, true, __ATOMIC_RELEASE);
+                dv->publish_snap_locked();
                 acquired.push_back(dv);
                 if (dv->d.kind == MOUSE) __atomic_add_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
             }
         }
         bool joy = !hr && dv->d.kind == JOY;
         bool excl_mouse = !hr && dv->d.kind == MOUSE && (dv->coop & (DISCL_EXCLUSIVE | DISCL_FOREGROUND)) == (DISCL_EXCLUSIVE | DISCL_FOREGROUND);
+        pthread_mutex_unlock(&dv->lock);
         pthread_mutex_unlock(&di_lock);
         if (joy) {                                            /* current positions and buttons */
             int abs[ABS_CNT]; uint8_t keys[KEY_CNT / 8 + 1];
             if (tt_joy_state(dv->d.joy_id, abs, keys)) {
-                pthread_mutex_lock(&di_lock);
+                pthread_mutex_lock(&dv->lock);
                 DWORD bs = dv->buffer_size; dv->buffer_size = 0;     /* the initial state is not a buffered event */
                 tt_object *n = dv->notify; dv->notify = nullptr;
                 for (size_t i = 0; i < dv->objs.size(); i++) {
@@ -1177,15 +1251,18 @@ public:
                     } else if (o.type & DIDFT_BUTTON) dv->put((int)i, tt_joy_bit(keys, o.src) ? 0x80 : 0, false);
                 }
                 dv->buffer_size = bs; dv->notify = n;
-                pthread_mutex_unlock(&di_lock);
+                pthread_mutex_unlock(&dv->lock);
             } else {
                 /* unplugged after the read above, before the device was in `acquired`: its removal notice found it
                  * not listening. close_device notifies and removes the pad in one joystick-lock hold, so either this
                  * read fails or the notice came after the push and set lost. Reported like an unplug right after
                  * Acquire: DIERR_INPUTLOST once, then not acquired. */
-                pthread_mutex_lock(&di_lock);
-                if (dv->is_acquired) dv->lost = true;
-                pthread_mutex_unlock(&di_lock);
+                pthread_mutex_lock(&dv->lock);
+                if (dv->is_acquired) {
+                    __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
+                    dv->publish_snap_locked();
+                }
+                pthread_mutex_unlock(&dv->lock);
             }
         }
         if (excl_mouse) tt_user_dinput_exclusive_mouse(true);
@@ -1196,11 +1273,13 @@ public:
     {
         Device *dv = v_;
         pthread_mutex_lock(&di_lock);
+        pthread_mutex_lock(&dv->lock);
         bool was = dv->is_acquired;
         dv->unacquire_locked();
         bool excl_mouse = was && dv->d.kind == MOUSE && (dv->coop & DISCL_EXCLUSIVE);
         dev_kind kind = dv->d.kind;
         DWORD ver = dv->version;
+        pthread_mutex_unlock(&dv->lock);
         pthread_mutex_unlock(&di_lock);
         if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
         if (was && ver >= 0x800) update_raw_input_for(kind);
@@ -1209,9 +1288,41 @@ public:
     HRESULT WINAPI GetDeviceState(DWORD size, void *data) override
     {
         Device *dv = v_;
-        pthread_mutex_lock(&di_lock);
-        HRESULT hr = dv->check_input_lost();
-        if (!hr && !data) hr = E_POINTER_;
+        /* lock-free seqlock fast path for non-relative acquired devices (keyboard, joystick, absolute mouse) */
+        if (__builtin_expect(!__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
+                             __atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE) &&
+                             dv->foreground_ok_atomic() &&
+                             __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) == __atomic_load_n(&dv->overlay_seen, __ATOMIC_RELAXED) &&
+                             data != nullptr, 1)) {
+            BYTE tmp[Device::SNAP_MAX];
+            for (int tries = 0; tries < 4; tries++) {
+                uint32_t s0 = __atomic_load_n(&dv->snap_seq, __ATOMIC_ACQUIRE);
+                if (s0 & 1) continue;
+                bool ok = dv->snap_valid;
+                DWORD sz = dv->snap_size;
+                if (!ok) break;
+                if (size != sz) {
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) return DIERR_INVALIDPARAM;
+                    continue;
+                }
+                memcpy(tmp, dv->snap_data, sz);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&dv->snap_seq, __ATOMIC_RELAXED) == s0) {
+                    memcpy(data, tmp, sz);
+                    return DI_OK;
+                }
+            }
+        }
+        for (;;) {
+            pthread_mutex_lock(&dv->lock);
+            if (!dv->lost && dv->is_acquired && dv->foreground_ok()) break;
+            pthread_mutex_unlock(&dv->lock);
+            HRESULT hr = dv->handle_input_lost();
+            if (hr) return hr;
+        }
+        HRESULT hr = DI_OK;
+        if (!data) hr = E_POINTER_;
         if (!hr && size != dv->data_size) hr = DIERR_INVALIDPARAM;
         if (!hr) {
             if (__builtin_expect(dv->overlay_open(), 0)) {
@@ -1224,7 +1335,7 @@ public:
                     for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
             }
         }
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&dv->lock);
         return hr;
     }
     HRESULT WINAPI GetDeviceData(DWORD objsize, DIDEVICEOBJECTDATA_ *out, DWORD *inout, DWORD flags) override
@@ -1233,9 +1344,15 @@ public:
         if (!inout) return DIERR_INVALIDPARAM;
         if (objsize != sizeof(DIDEVICEOBJECTDATA_) && objsize != OBJDATA_DX3) return DIERR_INVALIDPARAM;
         if (flags & ~DIGDD_PEEK) return DIERR_INVALIDPARAM;
-        pthread_mutex_lock(&di_lock);
-        HRESULT hr = (dv->version < 0x800 && !dv->is_acquired && !dv->lost) ? DI_OK : dv->check_input_lost();
-        if (!hr && !dv->buffer_size) hr = DIERR_NOTBUFFERED;
+        for (;;) {
+            pthread_mutex_lock(&dv->lock);
+            if (!dv->lost && (dv->is_acquired ? dv->foreground_ok() : dv->version < 0x800)) break;
+            pthread_mutex_unlock(&dv->lock);
+            HRESULT hr = dv->handle_input_lost();
+            if (hr) return hr;
+        }
+        HRESULT hr = DI_OK;
+        if (!dv->buffer_size) hr = DIERR_NOTBUFFERED;
         if (!hr) {
             (void)dv->overlay_open();
             size_t n = dv->queue.size();
@@ -1247,7 +1364,7 @@ public:
             if (!(flags & DIGDD_PEEK)) dv->queue.erase(dv->queue.begin(), dv->queue.begin() + (long)n);
             if (dv->overflow) { if (dv->version >= 0x800) hr = DI_BUFFEROVERFLOW; if (!(flags & DIGDD_PEEK)) dv->overflow = false; }
         }
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&dv->lock);
         return hr;
     }
     HRESULT WINAPI SetDataFormat(const DIDATAFORMAT_ *f) override
@@ -1257,8 +1374,8 @@ public:
         if (f->dwSize != sizeof(DIDATAFORMAT_) || f->dwObjSize != sizeof(DIOBJECTDATAFORMAT_) || (f->dwDataSize & 3) ||
             (f->dwFlags & ~(DIDF_ABSAXIS | DIDF_RELAXIS)) || (f->dwNumObjs && !f->rgodf))
             return DIERR_INVALIDPARAM;
-        pthread_mutex_lock(&di_lock);
-        if (dv->is_acquired) { pthread_mutex_unlock(&di_lock); return DIERR_ACQUIRED; }
+        pthread_mutex_lock(&dv->lock);
+        if (dv->is_acquired) { pthread_mutex_unlock(&dv->lock); return DIERR_ACQUIRED; }
         std::vector<int> map(dv->objs.size(), -1);
         std::vector<DWORD> new_unmatched_povs;
         HRESULT hr = DI_OK;
@@ -1302,7 +1419,7 @@ public:
             else if (f->dwFlags & DIDF_ABSAXIS) dv->relative = false;
             dv->queue.clear();
         }
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&dv->lock);
         return hr;
     }
     HRESULT WINAPI SetEventNotification(HANDLE ev) override
@@ -1314,11 +1431,11 @@ public:
             if (!r) return DIERR_INVALIDPARAM;
             o = r.release();
         }
-        pthread_mutex_lock(&di_lock);
-        if (dv->is_acquired) { pthread_mutex_unlock(&di_lock); if (o) tt_object_release(o); return DIERR_ACQUIRED; }
+        pthread_mutex_lock(&dv->lock);
+        if (dv->is_acquired) { pthread_mutex_unlock(&dv->lock); if (o) tt_object_release(o); return DIERR_ACQUIRED; }
         tt_object *old = dv->notify;
         dv->notify = o;
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&dv->lock);
         if (old) tt_object_release(old);
         return DI_OK;
     }
@@ -1337,11 +1454,14 @@ public:
         } else if (flags & (DISCL_FOREGROUND | DISCL_EXCLUSIVE)) return E_HANDLE_;
         if (dv->d.kind == KBD && dv->version == 0x500 && (flags & DISCL_EXCLUSIVE)) return DIERR_INVALIDPARAM;
         if (dv->d.kind != JOY && (flags & (DISCL_EXCLUSIVE | DISCL_BACKGROUND)) == (DISCL_EXCLUSIVE | DISCL_BACKGROUND)) return DIERR_UNSUPPORTED;
-        pthread_mutex_lock(&di_lock);
+        pthread_mutex_lock(&dv->lock);
         HRESULT hr = DI_OK;
         if (dv->is_acquired) hr = DIERR_ACQUIRED;
-        else { dv->coop = flags; dv->hwnd = h; }
-        pthread_mutex_unlock(&di_lock);
+        else {
+            __atomic_store_n(&dv->hwnd, h, __ATOMIC_RELEASE);
+            __atomic_store_n(&dv->coop, flags, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&dv->lock);
         return hr;
     }
     HRESULT WINAPI GetObjectInfo(DIDEVICEOBJECTINSTANCE_T<C> *o, DWORD obj, DWORD how) override
@@ -1350,10 +1470,10 @@ public:
         if (o->dwSize != sizeof(*o) && o->dwSize != objinst_dx3<C>()) return DIERR_INVALIDPARAM;
         if (how == DIPH_DEVICE || how > DIPH_BYUSAGE) return DIERR_INVALIDPARAM;
         if (how == DIPH_BYUSAGE && v_->d.kind != JOY) return DIERR_UNSUPPORTED;
-        pthread_mutex_lock(&di_lock);
+        pthread_mutex_lock(&v_->lock);
         int i = v_->find_obj(how, obj);
         dobj copy; if (i >= 0) copy = v_->objs[(size_t)i];
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&v_->lock);
         if (i < 0) return DIERR_NOTFOUND;
         fill_obj(o, copy, o->dwSize);
         return DI_OK;
@@ -1388,11 +1508,11 @@ public:
     HRESULT WINAPI EnumCreatedEffectObjects(BOOL (WINAPI *cb)(IDirectInputEffect *, void *), void *ctx, DWORD flags) override
     {
         if (!cb || flags) return DIERR_INVALIDPARAM;
-        pthread_mutex_lock(&di_lock);
+        pthread_mutex_lock(&v_->lock);
         std::vector<Effect *> list;
         list.reserve(v_->effects.size());
         for (Effect *e : v_->effects) if (e->try_addref()) list.push_back(e);
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&v_->lock);
         bool stop = false;
         for (Effect *e : list) { if (!stop && cb(e, ctx) == DIENUM_STOP) stop = true; e->Release(); }
         return DI_OK;
@@ -1400,17 +1520,18 @@ public:
     HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
     HRESULT WINAPI Poll() override
     {
-        pthread_mutex_lock(&di_lock);
-        HRESULT hr = v_->check_input_lost();
-        pthread_mutex_unlock(&di_lock);
+        Device *dv = v_;
+        if (__builtin_expect(!__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
+                             __atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE) &&
+                             dv->foreground_ok_atomic(), 1))
+            return DI_NOEFFECT;
+        HRESULT hr = dv->handle_input_lost();
         return hr ? hr : DI_NOEFFECT;                         /* event-driven devices need no polling */
     }
     HRESULT WINAPI SendDeviceData(DWORD size, const DIDEVICEOBJECTDATA_ *, DWORD *inout, DWORD flags) override
     {
         if (!inout || flags || (size != sizeof(DIDEVICEOBJECTDATA_) && size != OBJDATA_DX3)) return DIERR_INVALIDPARAM;
-        pthread_mutex_lock(&di_lock);
-        HRESULT hr = v_->is_acquired ? DI_OK : DIERR_NOTACQUIRED;
-        pthread_mutex_unlock(&di_lock);
+        HRESULT hr = __atomic_load_n(&v_->is_acquired, __ATOMIC_ACQUIRE) ? DI_OK : DIERR_NOTACQUIRED;
         if (!hr) { *inout = 0; hr = DIERR_UNSUPPORTED; }      /* no output reports (LEDs) */
         return hr;
     }
@@ -1496,9 +1617,11 @@ void Device::release()
     if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) return;
     bool was, excl_mouse;
     pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&lock);
     was = is_acquired;
     excl_mouse = was && d.kind == MOUSE && (coop & DISCL_EXCLUSIVE);
     unacquire_locked();
+    pthread_mutex_unlock(&lock);
     pthread_mutex_unlock(&di_lock);
     if (excl_mouse) tt_user_dinput_exclusive_mouse(false);
     if (was && version >= 0x800) update_raw_input_for(d.kind);
@@ -1558,7 +1681,7 @@ Effect::Effect(Device *d, const GUID &g, DWORD t) : dev(d), guid(g), eff_type(t)
 {
     dev->addref();
     p.dwSize = sizeof p; p.dwGain = 10000; p.dwDuration = INFINITE_; p.dwTriggerButton = INFINITE_;
-    pthread_mutex_lock(&di_lock); dev->effects.push_back(this); pthread_mutex_unlock(&di_lock);
+    pthread_mutex_lock(&dev->lock); dev->effects.push_back(this); pthread_mutex_unlock(&dev->lock);
 }
 ULONG WINAPI Effect::Release()
 {
@@ -1566,16 +1689,16 @@ ULONG WINAPI Effect::Release()
     for (;;) {
         if (r <= 0) return 0;
         if (r == 1) {
-            /* Unlink from dev->effects under di_lock atomically with 1 -> 0 before blocking FF
+            /* Unlink from dev->effects under dev->lock atomically with 1 -> 0 before blocking FF
              * ioctls run in ~Effect(), so no concurrent enumeration/command can revive or double-delete. */
-            pthread_mutex_lock(&di_lock);
+            pthread_mutex_lock(&dev->lock);
             if (!__atomic_compare_exchange_n(&refs_, &r, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                pthread_mutex_unlock(&di_lock);
+                pthread_mutex_unlock(&dev->lock);
                 continue;
             }
             for (size_t i = 0; i < dev->effects.size(); i++)
                 if (dev->effects[i] == this) { dev->effects.erase(dev->effects.begin() + (long)i); break; }
-            pthread_mutex_unlock(&di_lock);
+            pthread_mutex_unlock(&dev->lock);
             delete this;
             return 0;
         }
@@ -1672,7 +1795,7 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
     if (e->dwSize != sizeof(DIEFFECT_) && e->dwSize != EFFECT_DX5) return DIERR_INVALIDPARAM;
     if (e->dwSize == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
     if (flags & ~DIEP_ALLPARAMS) return DIERR_INVALIDPARAM;
-    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&dev->lock);
     HRESULT hr = DI_OK;
     if (flags & DIEP_DURATION) e->dwDuration = p.dwDuration;
     if (flags & DIEP_SAMPLEPERIOD) e->dwSamplePeriod = p.dwSamplePeriod;
@@ -1683,12 +1806,12 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
     if (flags & (DIEP_AXES | DIEP_DIRECTION)) {
         DWORD cap = e->cAxes;
         e->cAxes = p.cAxes;
-        if (cap < p.cAxes) { pthread_mutex_unlock(&di_lock); return DIERR_MOREDATA; }
-        if ((flags & DIEP_AXES) && p.cAxes) { if (!e->rgdwAxes) { pthread_mutex_unlock(&di_lock); return DIERR_INVALIDPARAM; } memcpy(e->rgdwAxes, axes, p.cAxes * 4); }
+        if (cap < p.cAxes) { pthread_mutex_unlock(&dev->lock); return DIERR_MOREDATA; }
+        if ((flags & DIEP_AXES) && p.cAxes) { if (!e->rgdwAxes) { pthread_mutex_unlock(&dev->lock); return DIERR_INVALIDPARAM; } memcpy(e->rgdwAxes, axes, p.cAxes * 4); }
         if (flags & DIEP_DIRECTION) {
             DWORD coords = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
-            if (!coords) { pthread_mutex_unlock(&di_lock); return DIERR_INVALIDPARAM; }
-            if (p.cAxes && !e->rglDirection) { pthread_mutex_unlock(&di_lock); return DIERR_INVALIDPARAM; }
+            if (!coords) { pthread_mutex_unlock(&dev->lock); return DIERR_INVALIDPARAM; }
+            if (p.cAxes && !e->rglDirection) { pthread_mutex_unlock(&dev->lock); return DIERR_INVALIDPARAM; }
             e->dwFlags = (e->dwFlags & ~(DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)) | (p.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL));
             if (p.cAxes) memcpy(e->rglDirection, dirs, p.cAxes * 4);
         }
@@ -1700,10 +1823,10 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
     if (flags & DIEP_TYPESPECIFICPARAMS) {
         DWORD cap = e->cbTypeSpecificParams;
         e->cbTypeSpecificParams = specific_size;
-        if (cap < specific_size) { pthread_mutex_unlock(&di_lock); return DIERR_MOREDATA; }
-        if (specific_size) { if (!e->lpvTypeSpecificParams) { pthread_mutex_unlock(&di_lock); return DIERR_INVALIDPARAM; } memcpy(e->lpvTypeSpecificParams, specific, specific_size); }
+        if (cap < specific_size) { pthread_mutex_unlock(&dev->lock); return DIERR_MOREDATA; }
+        if (specific_size) { if (!e->lpvTypeSpecificParams) { pthread_mutex_unlock(&dev->lock); return DIERR_INVALIDPARAM; } memcpy(e->lpvTypeSpecificParams, specific, specific_size); }
     }
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     return hr;
 }
 HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
@@ -1714,18 +1837,18 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     if (flags & ~(DIEP_ALLPARAMS | DIEP_START | DIEP_NORESTART | DIEP_NODOWNLOAD)) return DIERR_INVALIDPARAM;
     if ((flags & DIEP_ENVELOPE) && e->lpEnvelope && e->lpEnvelope->dwSize != sizeof(DIENVELOPE_)) return DIERR_INVALIDPARAM;
     if ((flags & DIEP_GAIN) && e->dwGain > 10000) return DIERR_INVALIDPARAM;
-    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&dev->lock);
     /* validate everything before changing anything */
     DWORD naxes = (flags & DIEP_AXES) ? e->cAxes : p.cAxes;
     if (flags & DIEP_AXES) {
         if (!e->cAxes || e->cAxes > 2 || !e->rgdwAxes || !(e->dwFlags & (DIEFF_OBJECTIDS | DIEFF_OBJECTOFFSETS))) {
-            pthread_mutex_unlock(&di_lock);
+            pthread_mutex_unlock(&dev->lock);
             return DIERR_INVALIDPARAM;
         }
         for (DWORD i = 0; i < e->cAxes; i++) {
             int o = dev->find_obj((e->dwFlags & DIEFF_OBJECTIDS) ? DIPH_BYID : DIPH_BYOFFSET, e->rgdwAxes[i]);
             if (o < 0 || !(dev->objs[(size_t)o].type & DIDFT_FFACTUATOR)) {
-                pthread_mutex_unlock(&di_lock);
+                pthread_mutex_unlock(&dev->lock);
                 return DIERR_INVALIDPARAM;
             }
         }
@@ -1733,7 +1856,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     if (flags & DIEP_DIRECTION) {
         DWORD c = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
         if (!c || (c & (c - 1)) || !naxes || !e->rglDirection || (c == DIEFF_POLAR && naxes != 2)) {
-            pthread_mutex_unlock(&di_lock);
+            pthread_mutex_unlock(&dev->lock);
             return DIERR_INVALIDPARAM;
         }
     }
@@ -1741,7 +1864,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
         DWORD want = specific_size_for(eff_type, naxes);
         bool cond_one = eff_type == DIEFT_CONDITION && e->cbTypeSpecificParams == sizeof(DICONDITION_);
         if (!e->lpvTypeSpecificParams || (e->cbTypeSpecificParams != want && !cond_one)) {
-            pthread_mutex_unlock(&di_lock);
+            pthread_mutex_unlock(&dev->lock);
             return DIERR_INVALIDPARAM;
         }
     }
@@ -1760,17 +1883,17 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     bool nodl = (flags & DIEP_NODOWNLOAD) != 0;
     bool excl = !nodl && exclusive_acquired(dev);
     bool was_playing = playing;
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     if (nodl || !excl) return DI_DOWNLOADSKIPPED;
     HRESULT hr = Download();
     if (FAILED(hr)) return hr;
     if (flags & DIEP_START) return Start(1, 0);
     if (was_playing && !(flags & DIEP_NORESTART)) {
-        pthread_mutex_lock(&di_lock);
+        pthread_mutex_lock(&dev->lock);
         int id = ff_id;
         DWORD iters = iterations;
         uint32_t jid = dev->d.joy_id;
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&dev->lock);
         if (id >= 0) tt_joy_ff_play(jid, id, (int)(iters == INFINITE_ ? 0x7FFFFFFF : iters));
         return DI_EFFECTRESTARTED;
     }
@@ -1780,28 +1903,28 @@ HRESULT Effect::Download()
 {
     struct ff_effect fe;
     uint32_t jid;
-    pthread_mutex_lock(&di_lock);
-    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&di_lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
+    pthread_mutex_lock(&dev->lock);
+    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&dev->lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
     HRESULT hr = build(&fe);
     jid = dev->d.joy_id;
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     if (hr) return hr;
     int r = tt_joy_ff_upload(jid, &fe);
     if (r == -ENOSPC) return DIERR_DEVICEFULL;
     if (r < 0) return r == -ENODEV ? DIERR_INPUTLOST : DIERR_GENERIC;
-    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&dev->lock);
     ff_id = r;
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     return DI_OK;
 }
 HRESULT Effect::Unload()
 {
-    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&dev->lock);
     int id = ff_id;
     uint32_t jid = dev->d.joy_id;
     ff_id = -1;
     playing = false;
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     if (id < 0) return DI_OK;
     tt_joy_ff_play(jid, id, 0);
     tt_joy_ff_erase(jid, id);
@@ -1811,54 +1934,54 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
 {
     if (flags & ~(DIES_SOLO | DIES_NODOWNLOAD)) return DIERR_INVALIDPARAM;
     if (!n) return DIERR_INVALIDPARAM;
-    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&dev->lock);
     bool excl = exclusive_acquired(dev);
     std::vector<Effect *> others;
     if (excl && (flags & DIES_SOLO))
         for (Effect *o : dev->effects) if (o != this && o->playing && o->try_addref()) others.push_back(o);
     int id = ff_id;
     uint32_t jid = dev->d.joy_id;
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
     for (Effect *o : others) { o->Stop(); o->Release(); }
     if (id < 0) {
         if (flags & DIES_NODOWNLOAD) return DIERR_NOTDOWNLOADED;
         HRESULT hr = Download();
         if (hr) return hr;
-        pthread_mutex_lock(&di_lock);
+        pthread_mutex_lock(&dev->lock);
         id = ff_id;
-        pthread_mutex_unlock(&di_lock);
+        pthread_mutex_unlock(&dev->lock);
         if (id < 0) return DIERR_NOTDOWNLOADED;
     }
     int r = tt_joy_ff_play(jid, id, (int)(n == INFINITE_ ? 0x7FFFFFFF : n));
     if (r < 0) return DIERR_INPUTLOST;
-    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&dev->lock);
     if (ff_id == id) { playing = true; started = now_ms(); iterations = n; }
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     return DI_OK;
 }
 HRESULT Effect::Stop()
 {
-    pthread_mutex_lock(&di_lock);
-    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&di_lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
+    pthread_mutex_lock(&dev->lock);
+    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&dev->lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
     int id = ff_id;
     uint32_t jid = dev->d.joy_id;
     playing = false;
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     if (id >= 0) tt_joy_ff_play(jid, id, 0);
     return DI_OK;
 }
 HRESULT Effect::GetEffectStatus(DWORD *s)
 {
     if (!s) return E_POINTER_;
-    pthread_mutex_lock(&di_lock);
-    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&di_lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
+    pthread_mutex_lock(&dev->lock);
+    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&dev->lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
     if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
         uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
         if (now_ms() - started >= total) playing = false;
     }
     *s = playing ? (DWORD)DIEGES_PLAYING : 0u;
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&dev->lock);
     return DI_OK;
 }
 
@@ -1914,7 +2037,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)
 {
     if (!out) return E_POINTER_;
     if (!v_->d.ff) return DIERR_UNSUPPORTED;
-    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&v_->lock);
     HRESULT hr = DI_OK;
     if (!exclusive_acquired(v_)) hr = DIERR_NOTEXCLUSIVEACQUIRED;
     else {
@@ -1923,14 +2046,14 @@ template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)
         *out = (any_dl ? 0u : (DWORD)DIGFFS_EMPTY) | (any_play ? 0u : (DWORD)DIGFFS_STOPPED) | (v_->paused ? (DWORD)DIGFFS_PAUSED : 0u) |
                (v_->actuators ? DIGFFS_ACTUATORSON : DIGFFS_ACTUATORSOFF) | DIGFFS_POWERON;
     }
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&v_->lock);
     return hr;
 }
 template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd)
 {
     if (!v_->d.ff) return DIERR_UNSUPPORTED;
     if (!cmd || (cmd & (cmd - 1)) || cmd > DISFFC_SETACTUATORSOFF) return DIERR_INVALIDPARAM;
-    pthread_mutex_lock(&di_lock);
+    pthread_mutex_lock(&v_->lock);
     bool excl = exclusive_acquired(v_);
     std::vector<Effect *> list;
     std::vector<int> stop_ids;
@@ -1951,7 +2074,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd
         if (cmd == DISFFC_SETACTUATORSON) v_->actuators = true;
         if (cmd == DISFFC_SETACTUATORSOFF) v_->actuators = false;
     }
-    pthread_mutex_unlock(&di_lock);
+    pthread_mutex_unlock(&v_->lock);
     if (excl) {
         uint32_t id = v_->d.joy_id;
         if (cmd == DISFFC_RESET) for (Effect *e : list) e->Unload();
@@ -2318,8 +2441,7 @@ public:
         if (cur && *g == s_->guid) return cur->Initialize(inst, ver, g);
         if (cur) {
             Device *dv = ((DeviceT<WCHAR> *)s_->in[1])->impl();
-            pthread_mutex_lock(&di_lock); bool acq = dv->is_acquired; pthread_mutex_unlock(&di_lock);
-            if (acq) return DIERR_ACQUIRED;
+            if (__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE)) return DIERR_ACQUIRED;
         }
         /* a DirectInput object of the class's generation validates the version and finds the device */
         tt::IUnknown *u = nullptr;

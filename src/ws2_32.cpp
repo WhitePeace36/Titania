@@ -312,6 +312,7 @@ int tt_ws2::ep_fd = -1, tt_ws2::ep_wake = -1, tt_ws2::nt_fd = -1;
 static __thread bool on_reactor_thread;
 static pthread_mutex_t rel_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_object *> rel_list;   /* references dropped by the reactor after its current batch */
+static uint32_t rel_pending;                /* atomic gate: 1 while rel_list is non-empty */
 
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout);
 /* operations taken off their queues (reactor ops, AFD polls, IP Helper address-change notes) and not
@@ -373,9 +374,11 @@ static void *reactor(void *)
             }
             afd_finish(pdone);
         }
-        std::vector<tt_object *> rel;
-        { tt::ScopedLock l(rel_lock); rel.swap(rel_list); }
-        for (tt_object *o : rel) tt_object_release(o);
+        while (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_ACQUIRE), 0)) {
+            std::vector<tt_object *> rel;
+            { tt::ScopedLock l(rel_lock); rel.swap(rel_list); __atomic_store_n(&rel_pending, 0u, __ATOMIC_RELEASE); }
+            for (tt_object *o : rel) tt_object_release(o);
+        }
     }
     return nullptr;
 }
@@ -411,7 +414,7 @@ bool tt_ws2::reactor_ensure()
 }
 void tt_ws2::defer_release(tt_object *o)
 {
-    { tt::ScopedLock l(rel_lock); rel_list.push_back(o); }
+    { tt::ScopedLock l(rel_lock); rel_list.push_back(o); __atomic_store_n(&rel_pending, 1u, __ATOMIC_RELEASE); }
     if (!on_reactor_thread) {
         uint64_t one = 1; ssize_t r = write(ep_wake, &one, 8); (void)r;
     }
