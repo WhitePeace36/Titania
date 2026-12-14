@@ -1899,3 +1899,14 @@ src/atom.cpp              ^(atom|p4_win32u_458|wave_958)\b
 src/comctl32.cpp          ^(comctl32|comctl32_v6_520|comctl32_conf_602|wave_953|wave_958)\b
 src/usrmarshal.cpp        ^(marshal|sibling_com_ipa_457|wave_958)\b
 src/rpcrt4.cpp            ^(rpcrt4|rpcndr|wave_958)\b
+
+# Wave 956: Win11 26100 Sweep Pack 11 + Oracle overlap (Pipe/File/Reg/Proc/Sock)
+tests/wave_956.c          ^wave_956\b
+src/pipe.cpp              ^(pipe|iocp|wave_949|wave_956)\b
+src/file.cpp              ^(files|wave_949|wave_956)\b
+src/file_path.cpp         ^(files|wave_956)\b
+src/share.cpp             ^(files|ntdll|shared|process|dllpath|wave_956)\b
+src/registry.cpp          ^(registry|skeleton|wave_942|wave_956)\b
+gen/skeleton.txt          ^(registry|skeleton|wave_956)\b
+src/spawn.cpp             ^(process|wave_956)\b
+src/ws2_32_sock.cpp       ^(sockets|sockext|sockrobust|wave_950|wave_956)\b

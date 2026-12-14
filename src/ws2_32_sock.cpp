@@ -195,6 +195,7 @@ void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
  * DuplicateHandle, inheritance), as on Windows (bug: it tore the shared socket down for all) */
 WINAPI int tt_ws2::tt_closesocket(SOCKET h)
 {
+    if (h == INVALID_SOCKET) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     int fd = -1;
     tt::Ref obj;
     {
@@ -235,6 +236,9 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     if (!a || len < 2 || !user_readable(a, (size_t)len)) return fault();
     uint16_t wf = 0; memcpy(&wf, a, sizeof wf);
     int hf = family_from_win(wf);
+    int min_len = r.s->family == AF_INET ? (int)sizeof(sockaddr_in) : r.s->family == AF_INET6 ? (int)sizeof(sockaddr_in6) : 2;
+    if (len < min_len) return fault();
+    if (wf && hf != r.s->family) { set_wsa(WSAEAFNOSUPPORT); return SOCKET_ERROR; }
     if ((hf == AF_INET && len < (int)sizeof(sockaddr_in)) || (hf == AF_INET6 && len < (int)sizeof(sockaddr_in6))) return fault();
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     if (ss.ss_family == AF_INET6) {
@@ -266,7 +270,7 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
     if (r.s->type == SOCK_STREAM && r.s->state != ST_LISTENING && (r.s->family == AF_INET || r.s->family == AF_INET6) && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (listen(r.fd, backlog == 0x7FFFFFFF /* SOMAXCONN */ || backlog > SOMAXCONN ? SOMAXCONN : backlog)) return fail();
     set_state(r.s, ST_LISTENING);
-    return 0;
+    return wsa_ok(0);
 }
 /* WSAAccept's condition function on a connection the host already accepted (it cannot be looked at in the
  * listen queue): the caller's and the own address, no connect data or QoS. Returns CF_ACCEPT 0, CF_REJECT 1, CF_DEFER 2. */
@@ -350,6 +354,7 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     pthread_mutex_unlock(&r.s->m);
     if (selected(ns)) { pthread_mutex_lock(&ns->m); update_interest(ns); pthread_mutex_unlock(&ns->m); }
     addr_out(&ss, n, a, len);
+    set_wsa(0);
     return out;
 }
 static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len) { return accept_common(h, a, len, nullptr, 0); }
@@ -377,7 +382,17 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     {
         uint16_t wf = 0; memcpy(&wf, a, sizeof wf);
         int hf = family_from_win(wf);
-        if ((hf == AF_INET && len < (int)sizeof(sockaddr_in)) || (hf == AF_INET6 && len < 24)) return fault();
+        int min_len = r.s->family == AF_INET ? (int)sizeof(sockaddr_in) : r.s->family == AF_INET6 ? 24 : 2;
+        if (len < min_len) return fault();
+        if (wf == 0) {
+            /* On Windows, connect(AF_UNSPEC) disconnects a SOCK_DGRAM socket only when the sockaddr is all zeroes. */
+            bool all_zero = r.s->type == SOCK_DGRAM;
+            size_t chk = (size_t)std::min(len, r.s->family == AF_INET ? (int)sizeof(sockaddr_in) : (int)sizeof(sockaddr_in6));
+            for (size_t i = 0; all_zero && i < chk; i++) if (((const unsigned char *)a)[i]) all_zero = false;
+            if (!all_zero) { set_wsa(WSAEAFNOSUPPORT); return SOCKET_ERROR; }
+        } else if (hf != r.s->family) {
+            set_wsa(WSAEAFNOSUPPORT); return SOCKET_ERROR;
+        }
     }
     if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: Linux says EISCONN */
     if (r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return SOCKET_ERROR; }   /* Linux non-blocking connect returns 0 once after async completion */
@@ -392,7 +407,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (!rc) {
         if (ss.ss_family == AF_UNSPEC) set_state(r.s, ST_FRESH);
         else { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); }
-        return 0;
+        return wsa_ok(0);
     }
     if (errno != EINPROGRESS) {
         int e = errno;
@@ -424,7 +439,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     pthread_mutex_unlock(&r.s->m);
     if (err) { set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
     set_connected(r.s);
-    return 0;
+    return wsa_ok(0);
 }
 static WINAPI int tt_WSAConnect(SOCKET h, const void *a, int len, void *caller, void *callee, void *sqos, void *gqos)
 { (void)caller; (void)callee; (void)sqos; (void)gqos; return tt_connect(h, a, len); }
@@ -537,7 +552,7 @@ static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
     if (!addr_buf_ok(a, len, r.s->family)) return fault();
     if (ss.ss_family == AF_UNIX) n = sizeof(sockaddr_un);
     addr_out(&ss, n, a, len);
-    return 0;
+    return wsa_ok(0);
 }
 
 /* ------------------------------------------------------------------ options
@@ -879,7 +894,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         } else if (len < 0 && level == 0xFFFF && !byte_bool && (dword_only || opt == 0x0080 /* SO_LINGER */)) {
             return 0; /* Windows ignores negative optlen on SOL_SOCKET 4-byte options (sock.c:1596) */
         } else {
-            if (len < 0) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+            if (len < 0) { set_wsa(TT_64 ? WSAENOBUFS : WSAEFAULT); return SOCKET_ERROR; }
             return fault();
         }
     } else {
@@ -1470,7 +1485,7 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     rebuild_set(rs);
     if (ws != rs) rebuild_set(ws);
     if (es != rs && es != ws) rebuild_set(es);
-    return total;
+    return wsa_ok(total);
 }
 static WINAPI int tt___WSAFDIsSet(SOCKET s, WS_FD_SET *set)
 {

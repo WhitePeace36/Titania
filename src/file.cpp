@@ -1606,6 +1606,7 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
     }
     off_t pos = lseek(fd, 0, SEEK_CUR);
     if (pos < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (pos >= 0x0010000000000000LL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* NTFS max / avoids cluster-round overflow */
     struct stat st;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && pos < st.st_size) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
@@ -1712,7 +1713,8 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself */
     fi->dwFileAttributes = attrs_from_stat(&st, fp) | rp;
     unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
-    fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(st.st_size >> 32); fi->nFileSizeLow = (DWORD)st.st_size;
+    uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
+    fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, fp); fi->nFileSizeHigh = (DWORD)(sz >> 32); fi->nFileSizeLow = (DWORD)sz;
     fi->nNumberOfLinks = (DWORD)st.st_nlink; fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
 }

@@ -1302,7 +1302,7 @@ int main(int argc, char **argv)
                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
     CHECK(s != INVALID_HANDLE_VALUE);
     CHECK(CreateNamedPipeW(PIPE_A, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_MESSAGE, 1, 0, 0, 0, NULL) == INVALID_HANDLE_VALUE &&
-          GetLastError() == ERROR_ACCESS_DENIED);
+          GetLastError() == ERROR_PIPE_BUSY);
     DWORD flags = 0, n;
     CHECK(GetNamedPipeInfo(s, &flags, NULL, NULL, NULL) && flags == (PIPE_SERVER_END | PIPE_TYPE_MESSAGE));
     char tmp[8];

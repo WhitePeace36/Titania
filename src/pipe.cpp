@@ -784,11 +784,11 @@ bool tt_pipe_get_attr(tt_object *o, DWORD attr_type, const std::string &name,
 static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
     DWORD access = open_mode & 3;
-    if (!access || max_inst - 1 > 254u || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
+    if (!access || (open_mode & ~0xC10C0003u) || max_inst - 1 > 254u || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
-    if (!wname) {
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW(NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
+    if (!wname || !*wname) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW(empty/NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
         tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE;
     }
     if (DWORD e = tt_sa_check(sa)) {
@@ -798,8 +798,10 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     tt::U8 u(wname);
     const char *name = strip_prefix(u);
     if (!name || !*name) {
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ERROR_INVALID_NAME_); errno = se; }
-        tt_set_last_error(ERROR_INVALID_NAME_); return INVALID_HANDLE_VALUE;
+        DWORD ne = (!name && u.c_str() && (!strncmp(u, "\\\\.\\", 4) || !strncmp(u, "\\\\?\\", 4)) && u.c_str()[4])
+                 ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_NAME_;
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ne); errno = se; }
+        tt_set_last_error(ne); return INVALID_HANDLE_VALUE;
     }
     ns *n = ns_open(pipe_base(name), true);
     if (!n) {
@@ -819,8 +821,8 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 4;
         pg->timeout = timeout ? timeout : 50;
         snprintf(pg->name, sizeof pg->name, "%s", name);
-    } else if (open_mode & 0x00080000 /* FILE_FLAG_FIRST_PIPE_INSTANCE */) err = ERROR_ACCESS_DENIED;
-    else if (pg->max_inst != 255 && (DWORD)live >= pg->max_inst) err = ERROR_PIPE_BUSY_;
+    } else if (pg->max_inst != 255 && (DWORD)live >= pg->max_inst) err = ERROR_PIPE_BUSY_;
+    else if (open_mode & 0x00080000 /* FILE_FLAG_FIRST_PIPE_INSTANCE */) err = ERROR_ACCESS_DENIED;
     else {
         for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i) && pg->slots[i].open_mode != access) { err = ERROR_ACCESS_DENIED; break; }
     }
@@ -1022,7 +1024,10 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!p->server || !p->n) { tt_set_last_error(ERROR_INVALID_FUNCTION_); return FALSE; }
+    if (!p->server || !p->n) {
+        tt_set_last_error(client_dropped(p) ? ERROR_PIPE_NOT_CONNECTED_ : ERROR_INVALID_FUNCTION_);
+        return FALSE;
+    }
     guard(p->n);
     ns_slot *s = slot_of(p);
     if (s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
@@ -1316,7 +1321,7 @@ static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
     if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if ((max_coll || timeout) && (!p || p->server)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* client ends of remote pipes only */
+    if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* client ends of remote pipes only */
     if (mode) {
         if (*mode & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!p) return TRUE;   /* anonymous pipes accept the call */

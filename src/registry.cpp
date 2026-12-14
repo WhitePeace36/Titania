@@ -2959,6 +2959,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
      * re-evaluate app_checks() here because find_key() may have just committed init_sd or caught up a cross-process SD */
     auto grant = [&](Key *k, bool made, DWORD *g) -> LONG {
         *g = 0;
+        if (!want && tt_reg_depth > 0 && tt_reg_app) return ERROR_ACCESS_DENIED;
         if (!app_checks()) {
             DWORD m = (want & 0x02000000) ? 0xF003Fu : tt_key_map(want);
             *g = m ? m : 0x00800000u;
@@ -3276,6 +3277,7 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = find_value(k, cr, name);
     if (!found) {
+        if (!ansi) put_u32(type, 0);
         if (ansi && !data) put_u32(len, 0);   /* RegQueryValueExA (Windows) */
         return ERROR_FILE_NOT_FOUND;
     }
@@ -3459,7 +3461,10 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = merged_at(k->values, cr.on && cr.mach ? &cr.mach->values : nullptr, idx);
-    if (!found) return ERROR_NO_MORE_ITEMS;
+    if (!found) {
+        if (!ansi) put_u32(type, 0);
+        return ERROR_NO_MORE_ITEMS;
+    }
     const Value &v = *found;
     if (data && !dlen) return ERROR_INVALID_PARAMETER;
     std::string s = ansi ? ansi_of(v.name) : std::string();
@@ -4470,7 +4475,8 @@ static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam,
         *out = nullptr;
         return ERROR_INVALID_PARAMETER;
     }
-    return open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+    LONG r = open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+    return r == 1314 && (sam & 0x01000000u) ? ERROR_ACCESS_DENIED : r;
 }
 static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out)
 {
@@ -4483,7 +4489,8 @@ static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, 
         return ERROR_INVALID_PARAMETER;
     }
     u16 s = from_a(sub);
-    return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+    LONG r = open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+    return r == 1314 && (sam & 0x01000000u) ? ERROR_ACCESS_DENIED : r;
 }
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
 static WINAPI LONG tt_RegOpenKeyW(HANDLE k, LPCWSTR sub, HANDLE *out)
@@ -4533,7 +4540,7 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     bool has_sd = sa && tt_key_creation_sd(sa, &init_sd, &init_sd_dyn);
     DWORD d = 0;
     LONG r = open_key(k, sub, true, out, &d, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
-    if (disp) *disp = d;
+    if (!r && disp) *disp = d;
     if (r || !out || !*out || !sa) return r;
     if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
     return r;
@@ -4631,8 +4638,8 @@ LONG tt_reg_set_value_raw(HANDLE k, const WCHAR *name, DWORD type, const void *d
     TT_REG_CALL;
     return set_value(k, (const char16_t *)name, type, (const BYTE *)data, len, false);
 }
-static WINAPI LONG tt_RegSetValueExW(HANDLE k, LPCWSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { Str sn(n); TT_REG_CALL_ARGS(sn.ok); (void)r; return set_value_sz(k, sn.s, t, d, l, false); }
-static WINAPI LONG tt_RegSetValueExA(HANDLE k, LPCSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { TT_REG_CALL_ARGS(str_ok(n)); (void)r; u16 s = from_a(n); return set_value_sz(k, n ? s.c_str() : nullptr, t, d, l, true); }
+static WINAPI LONG tt_RegSetValueExW(HANDLE k, LPCWSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { if (r) return ERROR_INVALID_PARAMETER; Str sn(n); TT_REG_CALL_ARGS(sn.ok); return set_value_sz(k, sn.s, t, d, l, false); }
+static WINAPI LONG tt_RegSetValueExA(HANDLE k, LPCSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(str_ok(n)); u16 s = from_a(n); return set_value_sz(k, n ? s.c_str() : nullptr, t, d, l, true); }
 /* RegSetValue: the default value of a subkey (created if needed), REG_SZ only; the length is the string's */
 static WINAPI LONG tt_RegSetValueW(HANDLE k, LPCWSTR sub, DWORD t, LPCWSTR d, DWORD l)
 {
@@ -4691,8 +4698,8 @@ static WINAPI LONG tt_RegDeleteKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n)
 static WINAPI LONG tt_RegDeleteKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n) { TT_REG_CALL_ARGS(str_ok(sub) && str_ok(n)); u16 s = from_a(sub), nn = from_a(n); return tt_RegDeleteKeyValueW(k, sub ? (LPCWSTR)s.c_str() : nullptr, n ? (LPCWSTR)nn.c_str() : nullptr); }
 static WINAPI LONG tt_RegDeleteKeyW(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); if (!sub) return ERROR_INVALID_PARAMETER; return delete_key(k, ssub.s, false); }
 static WINAPI LONG tt_RegDeleteKeyA(HANDLE k, LPCSTR sub) { TT_REG_CALL_ARGS(str_ok(sub)); if (!sub) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return delete_key(k, s.c_str(), false); }
-static WINAPI LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); (void)r; if (!sub) return ERROR_INVALID_PARAMETER; return delete_key(k, ssub.s, false, sam); }
-static WINAPI LONG tt_RegDeleteKeyExA(HANDLE k, LPCSTR sub, DWORD sam, DWORD r) { TT_REG_CALL_ARGS(str_ok(sub)); (void)r; if (!sub) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return delete_key(k, s.c_str(), false, sam); }
+static WINAPI LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { if (r) return ERROR_INVALID_PARAMETER; Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); if (!sub) return ERROR_INVALID_PARAMETER; return delete_key(k, ssub.s, false, sam); }
+static WINAPI LONG tt_RegDeleteKeyExA(HANDLE k, LPCSTR sub, DWORD sam, DWORD r) { if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(str_ok(sub)); if (!sub) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return delete_key(k, s.c_str(), false, sam); }
 static WINAPI LONG tt_RegDeleteTreeW(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return delete_key(k, ssub.s, true); }
 static WINAPI LONG tt_RegDeleteTreeA(HANDLE k, LPCSTR sub) { TT_REG_CALL_ARGS(str_ok(sub)); u16 s = from_a(sub); return delete_key(k, sub ? s.c_str() : nullptr, true); }
 

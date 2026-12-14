@@ -464,7 +464,6 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | DllDirec
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | DllDirectory32 | expand | %SystemRoot%\syswow64
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | gdi32 | sz | gdi32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | IMM32 | sz | IMM32.dll
-value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | kernel32 | sz | kernel32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | MSVCRT | sz | MSVCRT.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | ole32 | sz | ole32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | OLEAUT32 | sz | OLEAUT32.dll

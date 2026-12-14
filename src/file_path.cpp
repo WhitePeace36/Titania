@@ -394,7 +394,8 @@ static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUT
     if (!d || !tt_mem_writable(d, sizeof(*d))) { free(u); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u) | rp; free(u);
     unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
-    d->nFileSizeHigh = (DWORD)(st.st_size >> 32); d->nFileSizeLow = (DWORD)st.st_size;
+    uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
+    d->nFileSizeHigh = (DWORD)(sz >> 32); d->nFileSizeLow = (DWORD)sz;
     return TRUE;
 }
 static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
@@ -457,7 +458,10 @@ static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
-    if (!b) { char *ua = tt_win_to_unix(a); BOOL ok = delete_path(a, ua, false); free(ua); return ok; }
+    if (!b) {
+        if (!(flags & 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+        char *ua = tt_win_to_unix(a); BOOL ok = delete_path(a, ua, false); free(ua); return ok;
+    }
     char *ua = tt_win_to_unix(a), *ub = tt_win_to_unix(b);
     if (ua && ub && !strcmp(ua, ub)) ub = case_change_target(ub, b);
     NTSTATUS st = ua && ub && case_variant(ua, ub) ? case_rename(ua, ub, flags & 1 /* REPLACE_EXISTING */)
@@ -506,6 +510,7 @@ typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ don
                                         DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
 static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t progress, void *data, BOOL *cancel)
 {
+    if (flags & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!a || !b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
     if (h1 == INVALID_HANDLE_VALUE) return FALSE;
@@ -1478,7 +1483,8 @@ static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct 
     fd->dwFileAttributes = attrs_from_stat(st, name, find_full_path);
     if (find_full_path[0] && find_reparse) { fd->dwFileAttributes |= find_reparse; fd->dwReserved0 = 0xA000000C; /* IO_REPARSE_TAG_SYMLINK */ }
     unix_to_ft(find_full_path[0] ? &find_birth : &st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
-    fd->nFileSizeHigh = (DWORD)(st->st_size >> 32); fd->nFileSizeLow = (DWORD)st->st_size;
+    uint64_t sz = S_ISDIR(st->st_mode) ? 0 : (uint64_t)st->st_size;
+    fd->nFileSizeHigh = (DWORD)(sz >> 32); fd->nFileSizeLow = (DWORD)sz;
 }
 /* the name in the file functions' code page (characters it lacks become best fit or '?', as on Windows) */
 static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
@@ -1601,14 +1607,16 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
 }
 static WINAPI HANDLE tt_FindFirstFileExW(LPCWSTR pat, int lvl, WIN32_FIND_DATAW *fd, int op, void *f, DWORD flags)
 {
-    (void)f; (void)flags;
-    if (lvl < 0 || lvl > 1 || op < 0 || op > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    (void)f;
+    if (lvl < 0 || lvl > 1 || op < 0 || op > 2 || (flags & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (op == 2 /* FindExSearchLimitToDevices */) { tt_set_last_error(ERROR_NOT_SUPPORTED); return INVALID_HANDLE_VALUE; }
     return tt_FindFirstFileW(pat, fd);
 }
 static WINAPI HANDLE tt_FindFirstFileExA(LPCSTR pat, int lvl, WIN32_FIND_DATAA *fd, int op, void *f, DWORD flags)
 {
-    (void)f; (void)flags;
-    if (lvl < 0 || lvl > 1 || op < 0 || op > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    (void)f;
+    if (lvl < 0 || lvl > 1 || op < 0 || op > 2 || (flags & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (op == 2 /* FindExSearchLimitToDevices */) { tt_set_last_error(ERROR_NOT_SUPPORTED); return INVALID_HANDLE_VALUE; }
     return tt_FindFirstFileA(pat, fd);
 }
 static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
@@ -1634,7 +1642,12 @@ static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
 static WINAPI BOOL tt_FindClose(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
-    if (!o || !tt_handle_close_if(h, o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || !tt_handle_close_if(h, o.get())) {
+        /* Windows FindClose checks INVALID_HANDLE_VALUE -> ERROR_INVALID_HANDLE and dereferences the find pointer under SEH -> ERROR_NOACCESS */
+        bool inv = h == INVALID_HANDLE_VALUE || (bool)o || (bool)tt::handle(h, 0);
+        tt_set_last_error(inv ? ERROR_INVALID_HANDLE : ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

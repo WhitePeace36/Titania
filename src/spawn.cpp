@@ -1840,12 +1840,23 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         opt.exe = tt_prefix_path(b, sizeof b, NULL, TT_64 ? "drive_c/windows/system32/cmd.exe" : "drive_c/windows/SysWOW64/cmd.exe");
         opt.cmd = u"C:\\windows\\system32\\cmd.exe /c \"" + opt.cmd + u"\"";
     }
-    if (!is_pe(opt.exe, &opt.subsys)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE; }
+    if (!is_pe(opt.exe, &opt.subsys)) {
+        struct stat st;
+        const char *ext = opt.exe.size() > 4 ? opt.exe.c_str() + opt.exe.size() - 4 : "";
+        bool dos_ext = !strcasecmp(ext, ".exe") || !strcasecmp(ext, ".com") || !strcasecmp(ext, ".pif");
+        bool non_empty_dos = dos_ext && !stat(opt.exe.c_str(), &st) && st.st_size > 0;
+        tt_set_last_error(non_empty_dos ? 216 /* ERROR_EXE_MACHINE_TYPE_MISMATCH */ : 193 /* ERROR_BAD_EXE_FORMAT */);
+        return FALSE;
+    }
     if (tt_spawn_token_is_impersonation()) { tt_set_last_error(1349 /* ERROR_BAD_TOKEN_TYPE */); return FALSE; }
     opt.envb = env ? env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0) : env_block_of_parent();
     opt.inherit = inherit != 0;
     std::vector<HANDLE> job_list;
-    if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && si && si->cb >= sizeof(STARTUPINFOW_) + sizeof(void *)) {
+    if (flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) {
+        if (!si || !tt_mem_readable(si, sizeof(STARTUPINFOW_)) || si->cb != sizeof(STARTUPINFOW_) + sizeof(void *)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         struct attr_entry_ { DWORD_PTR attr; SIZE_T size; void *value; };
         struct attr_list_ { DWORD mask, size, count, pad; DWORD_PTR unk; attr_entry_ a[1]; };
         const attr_list_ *al = *(attr_list_ *const *)((const BYTE *)si + sizeof(STARTUPINFOW_));   /* STARTUPINFOEX.lpAttributeList */

@@ -557,7 +557,13 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     if (!st) {
         /* replacing another hard link of the file: rename(2) does nothing there, the source name goes */
         if (one_file && !same) { if (unlink(src)) st = errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A; }
-        else if (rename(src, dst)) st = errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
+        else if (target && !same && S_ISDIR(ss.st_mode) && !S_ISDIR(ds.st_mode)) {
+            /* Windows allows replacing a non-open, non-readonly file with a directory; POSIX rename(2) rejects it with ENOTDIR */
+            if (ss.st_dev != ds.st_dev) st = (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */;
+            else if (unlink(dst) || rename(src, dst)) st = errno == EXDEV ? (NTSTATUS)0xC00000D4 : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
+                                                         : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
+            else { tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst); }
+        } else if (rename(src, dst)) st = errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
                                  : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
         else { tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst); }
     }
