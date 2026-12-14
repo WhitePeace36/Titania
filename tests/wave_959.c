@@ -209,6 +209,25 @@ static DWORD WINAPI mmio_race_thread(void *p)
     return 0;
 }
 
+static UINT g_reentrant_close_rc;
+static LRESULT CALLBACK reentrant_close_ioproc(LPSTR lpmmioinfo, UINT msg, LPARAM a, LPARAM b)
+{
+    MMIOINFO *info = (MMIOINFO *)lpmmioinfo;
+    (void)a; (void)b;
+    switch (msg) {
+    case MMIOM_OPEN:
+    case MMIOM_CLOSE:
+        return 0;
+    case MMIOM_READ:
+        g_reentrant_close_rc = mmioClose(info->hmmio, 0);
+        return 0;
+    case MMIOM_SEEK:
+        return 0;
+    default:
+        return MMSYSERR_NOTSUPPORTED;
+    }
+}
+
 static void test_mmio(void)
 {
     /* 3a. Crafted RIFF chunk with cksize = 0xFFFFFFF7 (8 + 0xFFFFFFF8 wraps to 0!) */
@@ -273,6 +292,22 @@ static void test_mmio(void)
         WaitForMultipleObjects(4, th, TRUE, 5000);
         for (int i = 0; i < 4; i++) CloseHandle(th[i]);
         CHECK(closed_ok == 1);
+    }
+
+    /* 3c. Re-entrant mmioClose from inside custom MMIOPROC must not self-deadlock */
+    {
+        MMIOINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.pIOProc = reentrant_close_ioproc;
+        HMMIO hm = mmioOpenA(NULL, &mi, MMIO_READ);
+        CHECK(hm != NULL);
+        if (hm) {
+            char buf[8];
+            g_reentrant_close_rc = 0;
+            CHECK(mmioRead(hm, buf, sizeof(buf)) == 0);
+            CHECK(g_reentrant_close_rc == MMIOERR_CANNOTCLOSE);
+            CHECK(mmioClose(hm, 0) == 0);
+        }
     }
 }
 

@@ -253,18 +253,23 @@ static HANDLE publish(mmio *m)
     pthread_mutex_unlock(&files_lock);
     return (HANDLE)m;
 }
+struct MmioUse;
+static thread_local MmioUse *tls_mmio_use = nullptr;
 struct MmioUse {
     mmio *m = nullptr;
+    MmioUse *prev = nullptr;
     explicit MmioUse(HANDLE h)
     {
         if (!h) return;
         tt::ScopedLock l(files_lock);
         for (mmio *x = open_files; x; x = x->next_open)
             if ((HANDLE)x == h && !x->closing) { m = x; m->users++; break; }
+        if (m) { prev = tls_mmio_use; tls_mmio_use = this; }
     }
     ~MmioUse()
     {
         if (!m) return;
+        tls_mmio_use = prev;
         tt::ScopedLock l(files_lock);
         if (!--m->users && m->closing) pthread_cond_broadcast(&files_idle);
     }
@@ -478,6 +483,8 @@ static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
 }
 static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
 {
+    for (MmioUse *u = tls_mmio_use; u; u = u->prev)
+        if ((HANDLE)u->m == h) return MMIOERR_CANNOTCLOSE;
     mmio *m = nullptr;
     {
         tt::ScopedLock l(files_lock);

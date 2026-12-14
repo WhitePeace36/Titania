@@ -655,6 +655,7 @@ static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
     {
         tt::ScopedLock l(w->lock);
+        if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
         if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
         hdr->dwFlags = (hdr->dwFlags & ~WHDR_DONE) | WHDR_INQUEUE;
         hdr->lpNext = nullptr;
@@ -1142,6 +1143,7 @@ static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
     wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     tt::ScopedLock l(w->lock);
+    if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     hdr->dwFlags = (hdr->dwFlags & ~WHDR_DONE) | WHDR_INQUEUE;
     hdr->dwBytesRecorded = 0;

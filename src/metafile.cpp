@@ -1041,7 +1041,7 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         lf.lfHeight = P(0); lf.lfWidth = P(1); lf.lfEscapement = P(2); lf.lfOrientation = P(3); lf.lfWeight = P(4);
         const uint8_t *b = p + 10;
         if (np >= 9) { lf.lfItalic = b[0]; lf.lfUnderline = b[1]; lf.lfStrikeOut = b[2]; lf.lfCharSet = b[3]; lf.lfOutPrecision = b[4]; lf.lfClipPrecision = b[5]; lf.lfQuality = b[6]; lf.lfPitchAndFamily = b[7]; }
-        char face[33] = {}; uint64_t nbytes = (uint64_t)np * 2; size_t fl = nbytes > 18 ? (size_t)(nbytes - 18) : 0; if (fl) memcpy(face, b + 8, fl < 32 ? fl : 32);
+        char face[33] = {}; uint64_t nbytes = (uint64_t)np * 2; size_t fl = nbytes > 18 ? (size_t)std::min<uint64_t>(nbytes - 18, 32) : 0; if (fl) memcpy(face, b + 8, fl);
         tt_utf8_to_utf16(face, -1, lf.lfFaceName, 32);
         store(table, nobjs, g.CreateFontIndirectW(&lf));
         break;
