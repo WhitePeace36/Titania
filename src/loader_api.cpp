@@ -134,18 +134,18 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(opt + fh->SizeOfOptionalHeader);
         /* the section table inside the file, the optional header (up to its data directories) inside the image,
          * where the resource lookups read it (review R1) */
-        size_t sec_end = (size_t)pe + 24 + fh->SizeOfOptionalHeader + (size_t)fh->NumberOfSections * 40;
-        bool hdr_ok = opt_in && sec_end <= fsize && sec_end <= size_headers && (size_t)pe + 24 + 240 <= size_headers &&
+        uint64_t sec_end = (uint64_t)pe + 24 + fh->SizeOfOptionalHeader + (uint64_t)fh->NumberOfSections * 40;
+        bool hdr_ok = opt_in && sec_end <= fsize && sec_end <= size_headers && (uint64_t)pe + 24 + 240 <= size_headers &&
                       size_headers <= size_image && size_headers <= fsize;
         size_t map_size = size_image;
         uint8_t *img = size_image && hdr_ok ? (uint8_t *)tt_vm_mmap_user(size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
         if (img != MAP_FAILED) {
             for (int i = 0; i < fh->NumberOfSections; i++) {
                 DWORD n = sec[i].SizeOfRawData;
-                if (sec[i].VirtualAddress >= size_image) continue;
+                if (sec[i].VirtualAddress >= size_image || (uint64_t)sec[i].PointerToRawData >= fsize) continue;
                 if (n > size_image - sec[i].VirtualAddress) n = size_image - sec[i].VirtualAddress;
-                if ((size_t)sec[i].PointerToRawData + n > (size_t)st.st_size) n = (DWORD)((size_t)st.st_size > sec[i].PointerToRawData ? (size_t)st.st_size - sec[i].PointerToRawData : 0);
-                memcpy(img + sec[i].VirtualAddress, file + sec[i].PointerToRawData, n);
+                if ((uint64_t)sec[i].PointerToRawData + n > fsize) n = (DWORD)(fsize - sec[i].PointerToRawData);
+                if (n) memcpy(img + sec[i].VirtualAddress, file + sec[i].PointerToRawData, n);
             }
             /* the headers last, as map_pe: a section at VA 0 cannot rewrite e_lfanew or SizeOfImage, which the
              * resource lookups read back (review 116 F1) */
@@ -228,6 +228,7 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
 static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
 {
     if (flags || !fn || !cookie) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    if (!tt_mem_writable(cookie, sizeof(*cookie))) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
     dll_notif *n = new (std::nothrow) dll_notif{ fn, ctx, NULL };
     if (!n) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     tt::ScopedLock l(tt_loader_lock);
@@ -875,6 +876,10 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
             tt_set_last_nt_error(gpa_not_found_nt(name));
         }
         return mp;
+    }
+    if (by_name && !tt_safe_cstrnlen(name, 32768, nullptr)) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
+        return NULL;
     }
     void *p = NULL;
     char mod_name[64] = "";

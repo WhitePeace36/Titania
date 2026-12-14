@@ -228,6 +228,14 @@ public:
     }
     HRESULT WINAPI SetEffectParameters(UINT32 i, const void *p, UINT32 size, UINT32 opset) override
     {
+        constexpr UINT32 MAX_FX_PARAMS = 16u * 1024u * 1024u;
+        if (size > MAX_FX_PARAMS || (size && (!p || !tt_mem_readable(p, size)))) return XAUDIO2_E_INVALID_CALL;
+        BYTE sbuf[XAUDIO2_MAX_AUDIO_CHANNELS * sizeof(float)];
+        std::vector<BYTE> lbig;
+        if (opset != XAUDIO2_COMMIT_NOW && size) {
+            if (size <= sizeof sbuf) memcpy(sbuf, p, size);
+            else lbig.assign((const BYTE *)p, (const BYTE *)p + size);
+        }
         IXAPOParameters *params = nullptr;
         {
             EngineHold l(e()->lock);
@@ -235,8 +243,8 @@ public:
             if (opset != XAUDIO2_COMMIT_NOW) {
                 Pending &pd = e()->push_pending(opset, v_, nullptr, OP_FX_PARAMS);
                 pd.idx = i; pd.size = size;
-                if (size <= sizeof pd.bbuf) { if (size) memcpy(pd.bbuf, p, size); }
-                else pd.bbig.assign((const BYTE *)p, (const BYTE *)p + size);
+                if (size <= sizeof pd.bbuf) { if (size) memcpy(pd.bbuf, sbuf, size); }
+                else pd.bbig.swap(lbig);
                 return S_OK;
             }
             params = v_->fx[i].params;
@@ -261,22 +269,28 @@ public:
     }
     HRESULT WINAPI SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
     {
+        if (!p || !tt_mem_readable(p, sizeof *p)) return XAUDIO2_E_INVALID_CALL;
+        XAUDIO2_FILTER_PARAMETERS fp = *p;
+        if (!filter_ok(&fp)) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
-        if (v_->kind == MASTER || !(v_->flags & XAUDIO2_VOICE_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
-        if (opset == XAUDIO2_COMMIT_NOW) { v_->filt = *p; return S_OK; }
+        if (v_->kind == MASTER || !(v_->flags & XAUDIO2_VOICE_USEFILTER)) return XAUDIO2_E_INVALID_CALL;
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->filt = fp; return S_OK; }
         Pending &pd = e()->push_pending(opset, v_, nullptr, OP_FILTER);
-        pd.filt = *p;
+        pd.filt = fp;
         return S_OK;
     }
     void WINAPI GetFilterParameters(XAUDIO2_FILTER_PARAMETERS *p) override { EngineHold l(e()->lock); if (p) *p = v_->filt; }
     HRESULT WINAPI SetOutputFilterParameters(IXAudio2Voice *dst, const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
     {
+        if (!p || !tt_mem_readable(p, sizeof *p)) return XAUDIO2_E_INVALID_CALL;
+        XAUDIO2_FILTER_PARAMETERS fp = *p;
+        if (!filter_ok(&fp)) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
         Send *s = find_send(dst);
-        if (!s || !(s->flags & XAUDIO2_SEND_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
-        if (opset == XAUDIO2_COMMIT_NOW) { s->filt = *p; return S_OK; }
+        if (!s || !(s->flags & XAUDIO2_SEND_USEFILTER)) return XAUDIO2_E_INVALID_CALL;
+        if (opset == XAUDIO2_COMMIT_NOW) { s->filt = fp; return S_OK; }
         Pending &pd = e()->push_pending(opset, v_, s->dst, OP_OUT_FILTER);
-        pd.filt = *p;
+        pd.filt = fp;
         return S_OK;
     }
     void WINAPI GetOutputFilterParameters(IXAudio2Voice *dst, XAUDIO2_FILTER_PARAMETERS *p) override
@@ -297,14 +311,17 @@ public:
     void WINAPI GetVolume(float *vol) override { EngineHold l(e()->lock); if (vol) *vol = v_->vol; }
     HRESULT WINAPI SetChannelVolumes(UINT32 n, const float *vols, UINT32 opset) override
     {
+        if (!vols || !n || n > XAUDIO2_MAX_AUDIO_CHANNELS || !tt_mem_readable(vols, (size_t)n * sizeof(float))) return XAUDIO2_E_INVALID_CALL;
+        float lv[XAUDIO2_MAX_AUDIO_CHANNELS];
+        memcpy(lv, vols, (size_t)n * sizeof(float));
+        for (UINT32 i = 0; i < n; i++) if (!(fabsf(lv[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
         UINT32 ch = v_->out_ch ? v_->out_ch : v_->in_ch;
-        if (n != ch || !vols || n > XAUDIO2_MAX_AUDIO_CHANNELS) return XAUDIO2_E_INVALID_CALL;
-        for (UINT32 i = 0; i < n; i++) if (!(fabsf(vols[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
-        if (opset == XAUDIO2_COMMIT_NOW) { memcpy(v_->chvol, vols, n * sizeof(float)); return S_OK; }
+        if (n != ch) return XAUDIO2_E_INVALID_CALL;
+        if (opset == XAUDIO2_COMMIT_NOW) { memcpy(v_->chvol, lv, (size_t)n * sizeof(float)); return S_OK; }
         Pending &pd = e()->push_pending(opset, v_, nullptr, OP_CHVOL);
         pd.idx = n;
-        memcpy(pd.fbuf, vols, n * sizeof(float));
+        memcpy(pd.fbuf, lv, (size_t)n * sizeof(float));
         return S_OK;
     }
     void WINAPI GetChannelVolumes(UINT32 n, float *vols) override
@@ -314,20 +331,27 @@ public:
     }
     HRESULT WINAPI SetOutputMatrix(IXAudio2Voice *dst, UINT32 sch, UINT32 dch, const float *m, UINT32 opset) override
     {
+        if (!m || !sch || !dch || sch > XAUDIO2_MAX_AUDIO_CHANNELS || dch > XAUDIO2_MAX_AUDIO_CHANNELS) return XAUDIO2_E_INVALID_CALL;
+        UINT32 cnt = sch * dch;
+        if (!tt_mem_readable(m, (size_t)cnt * sizeof(float))) return XAUDIO2_E_INVALID_CALL;
+        float sbuf[XAUDIO2_MAX_AUDIO_CHANNELS];
+        std::vector<float> lbig;
+        const float *src = sbuf;
+        if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(sbuf, m, (size_t)cnt * sizeof(float));
+        else { lbig.assign(m, m + cnt); src = lbig.data(); }
+        for (UINT32 i = 0; i < cnt; i++) if (!(fabsf(src[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
         Send *s = find_send(dst);
         UINT32 och = v_->out_ch ? v_->out_ch : v_->in_ch;
-        if (!s || !m || sch != och || dch != s->dst->in_ch) return XAUDIO2_E_INVALID_CALL;
-        UINT32 cnt = sch * dch;
-        for (UINT32 i = 0; i < cnt; i++) if (!(fabsf(m[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
+        if (!s || sch != och || dch != s->dst->in_ch) return XAUDIO2_E_INVALID_CALL;
         if (opset == XAUDIO2_COMMIT_NOW) {
-            if (s->m.size() == cnt) memcpy(s->m.data(), m, (size_t)cnt * sizeof(float));
+            if (s->m.size() == cnt) memcpy(s->m.data(), src, (size_t)cnt * sizeof(float));
             return S_OK;
         }
         Pending &pd = e()->push_pending(opset, v_, s->dst, OP_MATRIX);
         pd.idx = cnt;
-        if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(pd.fbuf, m, (size_t)cnt * sizeof(float));
-        else pd.fbig.assign(m, m + cnt);
+        if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(pd.fbuf, sbuf, (size_t)cnt * sizeof(float));
+        else pd.fbig.swap(lbig);
         return S_OK;
     }
     void WINAPI GetOutputMatrix(IXAudio2Voice *dst, UINT32 sch, UINT32 dch, float *m) override
@@ -356,8 +380,8 @@ public:
              * this returns (v is only compared: it may be freed already) */
             if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) {
                 en->wait_idle(v, true, true, true);
-                if (old_fx.empty() && !v->fx.empty() && __atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v &&
-                    std::find(en->doomed.begin(), en->doomed.end(), v) != en->doomed.end())
+                if (old_fx.empty() && std::find(en->doomed.begin(), en->doomed.end(), v) != en->doomed.end() &&
+                    !v->fx.empty() && __atomic_load_n(&en->fx_busy, __ATOMIC_ACQUIRE) != v)
                     old_fx.swap(v->fx);
             }
         }

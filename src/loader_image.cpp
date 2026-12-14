@@ -397,6 +397,11 @@ static bool apply_relocations(uint8_t *base, size_t size, const IMAGE_DATA_DIREC
 {
     if (!rd->VirtualAddress || !rd->Size) return true;
     if (!rva_in(size, rd->VirtualAddress, rd->Size)) return false;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    uint64_t lfanew = (uint32_t)dos->e_lfanew;
+    const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(base + lfanew);
+    uint64_t sec_end = lfanew + 24 + nt->FileHeader.SizeOfOptionalHeader + 40ull * nt->FileHeader.NumberOfSections;
+    uint64_t hdr_end = std::max<uint64_t>(0x40, nt->OptionalHeader.SizeOfHeaders);
     uint8_t *p = base + rd->VirtualAddress, *end = p + rd->Size;
     while (end - p >= 8) {
         DWORD page, blk;
@@ -404,13 +409,28 @@ static bool apply_relocations(uint8_t *base, size_t size, const IMAGE_DATA_DIREC
         if (!blk) break;                                    /* padding after the last block */
         if (blk < 8 || blk > (size_t)(end - p) || page >= size) return false;
         UINT count = (blk - 8) / 2;
-        USHORT *e = (USHORT *)(p + 8);
-        if (size - page < 0x1000 + 8)                       /* the image ends within reach of this page's fixups */
+        /* Snapshot fixup entries before applying so a self-modifying block overlapping its own fixup array
+         * cannot rewrite unchecked entries mid-pass. */
+        USHORT sbuf[256];
+        std::vector<USHORT> vbuf;
+        USHORT *e = count <= 256 ? sbuf : (vbuf.resize(count), vbuf.data());
+        if (count) memcpy(e, p + 8, (size_t)count * sizeof(USHORT));
+        bool near_end = size - page < 0x1000 + 8;
+        bool near_hdr = page < hdr_end || (page < sec_end && (uint64_t)page + 0x1008 > lfanew);
+        if (near_end || near_hdr) {
             for (UINT k = 0; k < count; k++) {
                 static const BYTE width[16] = { 0, 2, 2, 4, 2, 0, 0, 0, 0, 0, 8 };
-                if ((size_t)(e[k] & 0xFFF) + width[e[k] >> 12] > size - page) return false;
-                if (e[k] >> 12 == 4) k++;                   /* HIGHADJ: the next entry is its low half, not a fixup */
+                BYTE ty = e[k] >> 12;
+                BYTE w = width[ty];
+                size_t off = e[k] & 0xFFF;
+                if (w) {
+                    if (off + w > size - page) return false;
+                    uint64_t lo = (uint64_t)page + off, hi = lo + w;
+                    if (lo < hdr_end || (lo < sec_end && hi > lfanew)) return false;
+                }
+                if (ty == 4) k++;                           /* HIGHADJ: the next entry is its low half, not a fixup */
             }
+        }
         if (!tt_LdrProcessRelocationBlock(base + page, count, e, delta)) return false;
         p += blk;
     }
@@ -425,7 +445,17 @@ bool tt_loader::tls_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DI
     auto in = [&](uint64_t va, uint64_t len) { return va >= (uintptr_t)base && rva_in(size, va - (uintptr_t)base, len); };
     if (t->EndAddressOfRawData < t->StartAddressOfRawData) return false;
     if ((t->StartAddressOfRawData || t->EndAddressOfRawData) && !in(t->StartAddressOfRawData, t->EndAddressOfRawData - t->StartAddressOfRawData)) return false;
-    return (!t->AddressOfIndex || in(t->AddressOfIndex, 4)) && (!t->AddressOfCallBacks || in(t->AddressOfCallBacks, sizeof(PE_ULONG_PTR)));
+    if (t->AddressOfIndex) {
+        if (!in(t->AddressOfIndex, 4)) return false;
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+        uint64_t lfanew = (uint32_t)dos->e_lfanew;
+        const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(base + lfanew);
+        uint64_t sec_end = lfanew + 24 + nt->FileHeader.SizeOfOptionalHeader + 40ull * nt->FileHeader.NumberOfSections;
+        uint64_t hdr_end = std::max<uint64_t>(0x40, nt->OptionalHeader.SizeOfHeaders);
+        uint64_t idx_rva = (uint64_t)(t->AddressOfIndex - (uintptr_t)base);
+        if (idx_rva < hdr_end || (idx_rva < sec_end && idx_rva + 4 > lfanew)) return false;
+    }
+    return !t->AddressOfCallBacks || in(t->AddressOfCallBacks, sizeof(PE_ULONG_PTR));
 }
 
 /* the image size of a file whose DOS and NT headers map_pe accepted (page-aligned SizeOfImage), 0 unless the headers
@@ -552,7 +582,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t raw_sz = sec[i].SizeOfRawData;
         if (sec[i].VirtualSize && raw_sz > sec[i].VirtualSize) raw_sz = sec[i].VirtualSize;
-        if (raw_sz && sec[i].PointerToRawData + raw_sz <= (size_t)st.st_size) secs.push_back({ sec[i].VirtualAddress, sec[i].PointerToRawData, raw_sz });
+        if (raw_sz && (uint64_t)sec[i].PointerToRawData + raw_sz <= (uint64_t)st.st_size) secs.push_back({ sec[i].VirtualAddress, sec[i].PointerToRawData, raw_sz });
     }
     if (!image_cache_map(path, &st, file, base, size, oh->SizeOfHeaders, secs.data(), (int)secs.size())) {
         memcpy(base, file, oh->SizeOfHeaders);
@@ -567,7 +597,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     /* relocations: a malformed block fails the load with STATUS_INVALID_IMAGE_FORMAT (ERROR_BAD_EXE_FORMAT) instead of
      * writing outside the image. The TLS directory is checked where it is registered (tls_dir_ok). */
     int64_t delta = (int64_t)((uint64_t)(uintptr_t)base - (uint64_t)oh->ImageBase);   /* wraps: an ImageBase past INT64_MAX (found by pe_fuzz) */
-    if (delta && !apply_relocations(base, size, pe_dir(base, DIR_BASERELOC), (INT_PTR)delta)) {
+    if (delta && (!apply_relocations(base, size, pe_dir(base, DIR_BASERELOC), (INT_PTR)delta) || !pe_headers_intact(base, size, file))) {
         tt_log("%s: relocations outside the image\n", path);
         tt_vm_unmap(base, size);
         return bad();

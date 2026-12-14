@@ -109,7 +109,7 @@ public:
 
     ~Buffer2D() { free(linear_); free(raw_); }
     bool contiguous() const { return pitch_ == width_ && !bottom_up_; }
-    BYTE *scanline0() const { return bottom_up_ ? data_ + (size_t)pitch_ * (height_ - 1) : data_; }
+    BYTE *scanline0() const { return bottom_up_ && height_ ? data_ + (size_t)pitch_ * (height_ - 1) : data_; }
     /* the image between two layouts given by the first plane's pitch (memory order: rows start at
      * `dst`/`src`); planar 4:2:0 chroma rows are half as wide at half the pitch */
     void copy_image(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch) const
@@ -980,7 +980,7 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
             } else {
                 UINT adp = (UINT)(-(int64_t)dp);
                 if (adp < b->width_ || d < dstart ||
-                    (uint64_t)(d - dstart) < (uint64_t)adp * (b->height_ - 1) ||
+                    (uint64_t)(d - dstart) < (uint64_t)adp * (b->height_ ? b->height_ - 1 : 0) ||
                     (uint64_t)(d - dstart) + b->width_ > n) {
                     hr = E_INVALIDARG;
                 } else {

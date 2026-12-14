@@ -1674,7 +1674,8 @@ private:
         UINT32 want = stream_ ? stream_->writable() : period_frames_, n = 0;
         if (held_ >= 2) {   /* output frame i reads input frames floor(phase + i * ratio) and the next one */
             double fit = ((double)held_ - 2 - phase_) / ratio_;
-            UINT32 most = fit < 0 ? 0 : (UINT32)fit + 1;
+            double fit_adv = ((double)held_ - phase_) / ratio_;
+            UINT32 most = fit < 0 || fit_adv < 0 ? 0 : std::min((UINT32)fit + 1, (UINT32)fit_adv);
             n = want < most ? want : most;
         }
         const bool meter = meter_active();
@@ -1690,8 +1691,7 @@ private:
                     double x = phase_ + i * ratio_;
                     UINT32 k = (UINT32)x;
                     float fr = (float)(x - k);
-                    UINT32 ia = rpos + k;
-                    if (ia >= bufsize_) ia -= bufsize_;
+                    UINT32 ia = (rpos + k) % bufsize_;
                     UINT32 ib = ia + 1 < bufsize_ ? ia + 1 : 0;
                     const float *a = ring + (size_t)ia * ch;
                     const float *b = ring + (size_t)ib * ch;
@@ -1724,7 +1724,8 @@ private:
             if (stream_) { out_write(staging2_.data(), n); written_ += n; }
             double end = phase_ + n * ratio_;
             UINT32 adv = (UINT32)end;
-            phase_ = end - adv;
+            if (adv >= held_) { adv = held_; phase_ = 0.0; }
+            else phase_ = end - adv;
             held_ -= adv;
             consumed_ += adv;
         }
