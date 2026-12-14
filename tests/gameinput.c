@@ -494,11 +494,11 @@ static void test_empty_and_events(void)
     EventRegistrationToken bogus = { 0x7fffffff };
     CHECK_HR(IGamepadStatics_remove_GamepadAdded(pads, bogus), S_OK);   /* unknown tokens are ignored */
     CHECK(pad_added.refs == 1);   /* the statics keep a reference */
-    /* winmm: nothing connected yet */
+    /* winmm: nothing connected yet (Win11 returns JOYERR_PARMS for unconfigured slots) */
     JOYINFOEX ji = { sizeof ji, JOY_RETURNALL };
     JOYCAPSW jc;
     CHECK(joyGetNumDevs() == 16);
-    CHECK(joyGetPosEx(0, &ji) == JOYERR_UNPLUGGED);
+    CHECK(joyGetPosEx(0, &ji) == JOYERR_PARMS);
     CHECK(joyGetDevCapsW(0, &jc, sizeof jc) == JOYERR_PARMS);
     CHECK(joyGetPosEx(16, &ji) == JOYERR_PARMS);
     /* GameControllerFactoryManager: NULL validation and pre-plug custom factory registration */
@@ -1295,7 +1295,7 @@ static void test_stick_wheel_winmm(void)
     CHECK(joyGetDevCapsA(2, &ca, sizeof ca) == JOYERR_NOERROR);
     CHECK(!strcmp(ca.szPname, "Titania Test Racing Wheel") && !strcmp(ca.szRegKey, "DINPUT.DLL"));
     CHECK(joyGetDevCapsW((UINT_PTR)-1, &c, sizeof c) == JOYERR_NOERROR && !wcscmp(c.szRegKey, L"DINPUT.DLL"));
-    CHECK(joyGetPosEx(1, NULL) == MMSYSERR_INVALPARAM);
+    CHECK(joyGetPosEx(1, NULL) == JOYERR_PARMS);
     ji.dwSize = 8;
     CHECK(joyGetPosEx(1, &ji) == JOYERR_PARMS);
     ji.dwSize = sizeof ji;

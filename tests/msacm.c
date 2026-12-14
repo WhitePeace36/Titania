@@ -378,10 +378,9 @@ static void test_metrics_and_details(void)
     t.dwFormatTag = WAVE_FORMAT_MPEGLAYER3;
     CHECK(acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_FORMATTAG) == ACMERR_NOTPOSSIBLE);
     t.dwFormatTagIndex = 0;
-    CHECK(!acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_INDEX) && t.dwFormatTag == WAVE_FORMAT_PCM && t.cbFormatSize == 16
-          && t.fdwSupport == ACMDRIVERDETAILS_SUPPORTF_CONVERTER && !wcscmp(t.szFormatTag, L"PCM"));
+    CHECK(acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_INDEX) == MMSYSERR_INVALHANDLE);
     t.dwFormatTagIndex = 5;
-    CHECK(acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_INDEX) == ACMERR_NOTPOSSIBLE);
+    CHECK(acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_INDEX) == MMSYSERR_INVALHANDLE);
     t.dwFormatTag = WAVE_FORMAT_UNKNOWN;
     CHECK(!acmFormatTagDetailsW(NULL, &t, ACM_FORMATTAGDETAILSF_LARGESTSIZE) && t.dwFormatTag == WAVE_FORMAT_ADPCM && t.cbFormatSize == 50);
     CHECK(acmFormatTagDetailsW(NULL, &t, 7) == MMSYSERR_INVALFLAG);

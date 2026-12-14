@@ -681,6 +681,7 @@ static WINAPI MMRESULT tt_acmStreamSize(HANDLE has, DWORD in, DWORD *out, DWORD 
     Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
     if (flags & ~1u) return MMSYSERR_INVALFLAG;
+    if (!in) return MMSYSERR_INVALPARAM;
     *out = 0;
     return stream_size(st, in, out, !(flags & 1));
 }
@@ -829,6 +830,7 @@ static WINAPI MMRESULT tt_acmMetrics(HANDLE hao, UINT metric, void *out)
     if (!out || !tt_mem_writable(out, sizeof(DWORD))) return MMSYSERR_INVALPARAM;
     if (hao && metric < 50) return MMSYSERR_NOTSUPPORTED;   /* the counts are global */
     if (hao && !drv) return MMSYSERR_NOTSUPPORTED;          /* a stream has no format sizes of its own */
+    if (metric == 51) { *(DWORD *)out = 0; return ACMERR_NOTPOSSIBLE; }
     *(DWORD *)out = v;
     return MMSYSERR_NOERROR;
 }
@@ -842,9 +844,10 @@ static MMRESULT tag_details(HANDLE had, ACMFORMATTAGDETAILSW_ *d, DWORD flags)
     const TagInfo *t = nullptr;
     DWORD index = 0;
     switch (flags) {
-    case 0:   /* ACM_FORMATTAGDETAILSF_INDEX: of the driver's tags, or of all */
-        if (drv) { if (d->dwFormatTagIndex >= drv->ntags) return ACMERR_NOTPOSSIBLE; t = tag_info(drv->tags[d->dwFormatTagIndex]); }
-        else { if (d->dwFormatTagIndex >= sizeof tags / sizeof tags[0]) return ACMERR_NOTPOSSIBLE; t = &tags[d->dwFormatTagIndex]; }
+    case 0:   /* ACM_FORMATTAGDETAILSF_INDEX: requires a driver handle on Windows */
+        if (!drv) return MMSYSERR_INVALHANDLE;
+        if (d->dwFormatTagIndex >= drv->ntags) return ACMERR_NOTPOSSIBLE;
+        t = tag_info(drv->tags[d->dwFormatTagIndex]);
         index = d->dwFormatTagIndex;
         break;
     case 1:   /* FORMATTAG */

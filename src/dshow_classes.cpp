@@ -3019,7 +3019,7 @@ public:
             collect_reg_sw_instances(cat, list);
         }
 
-        if (list.empty()) return S_FALSE;
+        if (list.empty() && cat != GUID_NULL_) return S_FALSE;
         auto *en = new (std::nothrow) DeviceEnumMoniker(std::move(list));
         if (!en) {
             for (auto *m : list) if (m) m->Release();

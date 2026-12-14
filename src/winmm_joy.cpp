@@ -33,7 +33,7 @@ struct JOYINFO { UINT wXpos, wYpos, wZpos, wButtons; };
 #pragma pack(pop)
 static_assert(sizeof(JOYCAPSW) == 728 && sizeof(JOYCAPSA) == 404 && sizeof(JOYCAPS2W) == 776 && sizeof(JOYCAPS2A) == 452 && sizeof(JOYINFOEX) == 52);
 
-enum : UINT { JOYERR_NOERROR = 0, MMSYSERR_INVALPARAM = 11, JOYERR_PARMS = 165, JOYERR_NOCANDO = 166, JOYERR_UNPLUGGED = 167 };
+enum : UINT { JOYERR_NOERROR = 0, MMSYSERR_NODRIVER = 6, MMSYSERR_INVALPARAM = 11, JOYERR_PARMS = 165, JOYERR_NOCANDO = 166, JOYERR_UNPLUGGED = 167 };
 enum : DWORD {
     JOY_RETURNX = 0x1, JOY_RETURNY = 0x2, JOY_RETURNZ = 0x4, JOY_RETURNR = 0x8, JOY_RETURNU = 0x10, JOY_RETURNV = 0x20, JOY_RETURNPOV = 0x40,
     JOY_RETURNBUTTONS = 0x80, JOY_RETURNRAWDATA = 0x100, JOY_RETURNPOVCTS = 0x200, JOY_RETURNCENTERED = 0x400, JOY_USEDEADZONE = 0x800,
@@ -84,7 +84,7 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
     static const char16_t key[] = u"DINPUT.DLL";
     memcpy(c->szRegKey, key, sizeof key);
     if (id == (UINT_PTR)-1) return JOYERR_NOERROR;   /* only the registry key */
-    if (id >= MAX_JOY) return JOYERR_PARMS;
+    if (id >= MAX_JOY) return MMSYSERR_NODRIVER;
     tt_joy_info j;
     {
         tt::ScopedLock l(lock);
@@ -115,14 +115,14 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
 
 UINT pos_ex(UINT id, JOYINFOEX *info)
 {
-    if (!info) return MMSYSERR_INVALPARAM;
-    if (id >= MAX_JOY || info->dwSize < sizeof(JOYINFOEX)) return JOYERR_PARMS;
+    if (!info || id >= MAX_JOY || info->dwSize < sizeof(JOYINFOEX)) return JOYERR_PARMS;
     uint32_t joy;
     UINT threshold;
     {
         tt::ScopedLock l(lock);
         refresh();
-        if (!slots[id].id || slots[id].unplugged) return JOYERR_UNPLUGGED;
+        if (!slots[id].id) return JOYERR_PARMS;
+        if (slots[id].unplugged) return JOYERR_UNPLUGGED;
         joy = slots[id].id;
         threshold = slots[id].threshold;
     }

@@ -1717,6 +1717,8 @@ DWORD WINAPI play_thread(void *arg) { play((player *)arg); return 0; }
 
 static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
 {
+    constexpr DWORD SND_VALID_FLAGS_ = 0x003F20DFu;
+    if (flags & ~SND_VALID_FLAGS_) return FALSE;
     player *p = nullptr;
     if (name && !(flags & SND_PURGE)) {
         p = new (std::nothrow) player();

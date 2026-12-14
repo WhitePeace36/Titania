@@ -165,7 +165,7 @@ public:
     HRESULT WINAPI GetAvailable(LONGLONG *early, LONGLONG *late) override;
     HRESULT WINAPI SetRate(double rate) override;
     HRESULT WINAPI GetRate(double *rate) override;
-    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI GetPreroll(LONGLONG *p) override;
 };
 class Position final : public IMediaPosition_ {
 public:
@@ -609,7 +609,7 @@ public:
                 break;
             }
         }
-        if (!found) return E_FAIL;
+        if (!found) return S_OK;
         if (drop) drop->unpin();
         return S_OK;
     }
@@ -704,20 +704,24 @@ public:
         ComBoxQ *nb = new (std::nothrow) ComBoxQ(c);
         if (!nb) { c->Release(); return E_OUTOFMEMORY; }
         ComBoxQ *old = nullptr;
+        bool changed = false;
         {
             tt::ScopedLock l(lock_);
-            hr = set_clock_locked(nb, &old);
+            hr = set_clock_locked(nb, &old, &changed);
         }
         if (old) old->unpin();
+        if (changed) post(EC_CLOCK_CHANGED, 0, 0);
         return hr;
     }
-    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out)
+    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out, bool *changed_out = nullptr)
     {
         IReferenceClock_ *c = nb ? static_cast<IReferenceClock_ *>(nb->p) : nullptr;
+        bool changed = (clock_ ? clock_->p : nullptr) != (nb ? nb->p : nullptr);
         for (auto &e : filters_) e.f->SetSyncSource(c);
         *old_out = clock_;
         clock_ = nb;
         clock_chosen_ = true;
+        if (changed_out) *changed_out = changed;
         return S_OK;
     }
 
@@ -1157,7 +1161,10 @@ public:
         IBaseFilter_ *f = nullptr;
         HRESULT hr = create_async_reader(IID_IBaseFilter, (void **)&f);
         if (hr < 0) return hr;
-        if ((hr = async_reader_load(f, file)) < 0) { f->Release(); return hr; }
+        if ((hr = async_reader_load(f, file)) < 0) {
+            f->Release();
+            return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
+        }
         if ((hr = AddFilter(f, name ? name : file)) < 0) { f->Release(); return hr; }
         *filter = f;
         return S_OK;
@@ -1536,12 +1543,14 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
     }
     ComBoxQ *old = nullptr;
     HRESULT hr = S_OK;
+    bool changed = false;
     {
         tt::ScopedLock l(g->lock_);
         if (g->state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; old = nb; }
-        else hr = g->set_clock_locked(nb, &old);
+        else hr = g->set_clock_locked(nb, &old, &changed);
     }
     if (old) old->unpin();
+    if (changed) g->post(EC_CLOCK_CHANGED, 0, 0);
     return hr;
 }
 HRESULT GraphMediaFilter::GetSyncSource(IReferenceClock_ **clock)
@@ -1695,7 +1704,7 @@ HRESULT Seeking::SetTimeFormat(const GUID *fmt)
     if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
     tt::ScopedLock l(g->lock_);
     if (g->state_ != State_Stopped) return VFW_E_WRONG_STATE;
-    return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG;
+    return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : E_NOTIMPL;
 }
 HRESULT Seeking::GetDuration(LONGLONG *d)
 {
@@ -1705,8 +1714,8 @@ HRESULT Seeking::GetDuration(LONGLONG *d)
     {
         tt::ScopedLock l(g->lock_);
         s = g->seekers();
-        if (s.empty()) return E_NOTIMPL;
         *d = 0;
+        if (s.empty()) return E_NOTIMPL;
         for (auto *x : s) { LONGLONG v; if (x->GetDuration(&v) >= 0) { if (v > *d) *d = v; ret = S_OK; } }
     }
     for (auto *x : s) x->Release();
@@ -1757,9 +1766,10 @@ HRESULT Seeking::ConvertTimeFormat(LONGLONG *target, const GUID *tf, LONGLONG sr
 {
     if (!target || !tt_mem_writable(target, sizeof(*target))) return E_POINTER;
     if ((tf && !tt_mem_readable(tf, sizeof(*tf))) || (sf && !tt_mem_readable(sf, sizeof(*sf)))) return E_POINTER;
-    bool t_media = !tf || *tf == TIME_FORMAT_MEDIA_TIME, s_media = !sf || *sf == TIME_FORMAT_MEDIA_TIME;
-    if (t_media && s_media) { *target = src; return S_OK; }
-    return E_INVALIDARG;
+    const GUID &t = tf ? *tf : TIME_FORMAT_MEDIA_TIME;
+    const GUID &s = sf ? *sf : TIME_FORMAT_MEDIA_TIME;
+    if (t == s) { *target = src; return S_OK; }
+    return E_NOTIMPL;
 }
 /* a guest LONGLONG SetPositions reads (positioning bits) or writes back (AM_SEEKING_ReturnTime) */
 static bool seek_ptr_bad(LONGLONG *p, DWORD f)
@@ -1824,19 +1834,55 @@ HRESULT Seeking::GetPositions(LONGLONG *cur, LONGLONG *stop)
 HRESULT Seeking::GetAvailable(LONGLONG *early, LONGLONG *late)
 {
     if ((early && !tt_mem_writable(early, sizeof(*early))) || (late && !tt_mem_writable(late, sizeof(*late)))) return E_POINTER;
-    if (early) *early = 0;
-    if (late) { LONGLONG d = 0; GetDuration(&d); *late = d; }
-    return S_OK;
+    std::vector<IMediaSeeking_ *> s;
+    HRESULT ret = E_NOTIMPL;
+    {
+        tt::ScopedLock l(g->lock_);
+        s = g->seekers();
+        if (s.empty()) return E_NOTIMPL;
+        LONGLONG e = 0, lt = 0;
+        bool have = false;
+        for (auto *x : s) {
+            LONGLONG xe = 0, xl = 0;
+            if (x->GetAvailable(early ? &xe : nullptr, late ? &xl : nullptr) >= 0) {
+                if (!have) { e = xe; lt = xl; have = true; }
+                else { if (xe > e) e = xe; if (xl < lt) lt = xl; }
+                ret = S_OK;
+            }
+        }
+        if (ret >= 0) {
+            if (early) *early = e;
+            if (late) *late = lt;
+        }
+    }
+    for (auto *x : s) x->Release();
+    return ret;
+}
+HRESULT Seeking::GetPreroll(LONGLONG *p)
+{
+    if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+    std::vector<IMediaSeeking_ *> s;
+    HRESULT ret = E_NOTIMPL;
+    {
+        tt::ScopedLock l(g->lock_);
+        s = g->seekers();
+        if (s.empty()) return E_NOTIMPL;
+        LONGLONG best = 0;
+        for (auto *x : s) { LONGLONG v = 0; if (x->GetPreroll(&v) >= 0) { if (ret < 0 || v > best) best = v; ret = S_OK; } }
+        if (ret >= 0) *p = best;
+    }
+    for (auto *x : s) x->Release();
+    return ret;
 }
 HRESULT Seeking::SetRate(double rate)
 {
-    if (rate <= 0) return E_INVALIDARG;
+    if (rate == 0.0) return E_INVALIDARG;
     std::vector<IMediaSeeking_ *> s, s2;
     HRESULT ret = S_OK;
     {
         tt::ScopedLock l(g->lock_);
         s = g->seekers();
-        if (s.empty()) return E_NOTIMPL;
+        if (s.empty()) return rate == g->rate_ ? S_OK : E_NOTIMPL;
         FILTER_STATE was = g->state_;
         LONGLONG pos = 0;
         GetCurrentPosition(&pos);
@@ -1863,10 +1909,10 @@ HRESULT Seeking::GetRate(double *rate)
 /* ---- IMediaPosition ---- */
 HRESULT Position::get_Duration(REFTIME *t)
 {
-    if (!t) return E_POINTER;
-    LONGLONG d;
+    if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+    LONGLONG d = 0;
     HRESULT hr = g->ms_.GetDuration(&d);
-    if (hr >= 0) *t = d / 1e7;
+    *t = d / 1e7;
     return hr;
 }
 HRESULT Position::put_CurrentPosition(REFTIME t)

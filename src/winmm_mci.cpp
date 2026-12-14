@@ -1999,7 +1999,7 @@ const char *error_string(DWORD e)
     case MCIERR_FILE_READ: return "Cannot read the specified file. Make sure the file is still present, or check your disk or network connection.";
     case MCIERR_FILE_WRITE: return "Cannot write to the specified file. Make sure you have enough disk space or are still connected to the network.";
     case MCIERR_NO_IDENTITY: return "No identity.";
-    default: return nullptr;
+    default: return e > 0xFFFFu ? "An MCI driver error occurred." : nullptr;
     }
 }
 
@@ -2031,7 +2031,9 @@ static WINAPI MCIERROR tt_mciSendStringA(const char *cmd, char *ret, UINT size, 
 static WINAPI BOOL tt_mciGetErrorStringW(MCIERROR e, WCHAR *buf, UINT size)
 {
     const char *s = error_string(e);
-    if (!buf || !size || !s) return FALSE;
+    if (!buf || !s) return FALSE;
+    if (!size) return TRUE;
+    if (size == 1) { buf[0] = 0; return FALSE; }
     std::vector<WCHAR> w = to_w(s);
     size_t n = std::min<size_t>(tt_wcslen(w.data()), size - 1);
     memcpy(buf, w.data(), n * sizeof(WCHAR));
@@ -2041,7 +2043,9 @@ static WINAPI BOOL tt_mciGetErrorStringW(MCIERROR e, WCHAR *buf, UINT size)
 static WINAPI BOOL tt_mciGetErrorStringA(MCIERROR e, char *buf, UINT size)
 {
     const char *s = error_string(e);
-    if (!buf || !size || !s) return FALSE;
+    if (!buf || !s) return FALSE;
+    if (!size) return TRUE;
+    if (size == 1) { buf[0] = 0; return FALSE; }
     size_t n = std::min<size_t>(strlen(s), size - 1);
     memcpy(buf, s, n);
     buf[n] = 0;

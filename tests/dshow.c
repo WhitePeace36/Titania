@@ -299,7 +299,12 @@ static void test_graph(void)
     OAEVENT h = 0;
     CHECK(IMediaEventEx_GetEventHandle(me, &h) == S_OK && h);
     CHECK_HR(IMediaEventEx_GetEventHandle(me, NULL), E_POINTER);
-    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_COMPLETE);
+    int saw_complete = 0;
+    while (IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK) {
+        if (code == EC_COMPLETE) saw_complete++;
+        else CHECK(code == EC_CLOCK_CHANGED);
+    }
+    CHECK(saw_complete == 1);
     CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);
     CHECK_HR(IMediaEventEx_GetEvent(me, NULL, &p1, &p2, 0), E_POINTER);
     DWORD t0 = GetTickCount();
@@ -373,7 +378,7 @@ static void test_graph(void)
     CHECK(IMediaSeeking_GetTimeFormat(ms, &tf) == S_OK && IsEqualGUID(&tf, &TIME_FORMAT_MEDIA_TIME));
     CHECK_HR(IMediaSeeking_IsFormatSupported(ms, &TIME_FORMAT_MEDIA_TIME), S_OK);
     CHECK_HR(IMediaSeeking_IsFormatSupported(ms, &TIME_FORMAT_BYTE), S_FALSE);
-    CHECK_HR(IMediaSeeking_SetTimeFormat(ms, &TIME_FORMAT_BYTE), E_INVALIDARG);
+    CHECK_HR(IMediaSeeking_SetTimeFormat(ms, &TIME_FORMAT_BYTE), E_NOTIMPL);
     CHECK_HR(IMediaSeeking_SetRate(ms, 0), E_INVALIDARG);
     LONGLONG cur = 0;
     CHECK_HR(IMediaSeeking_SetPositions(ms, NULL, AM_SEEKING_AbsolutePositioning, NULL, 0), E_POINTER);
@@ -416,14 +421,14 @@ static void test_graph(void)
     /* RemoveFilter */
     CHECK_HR(IGraphBuilder_RemoveFilter(g, grab), S_OK);
     CHECK(IBaseFilter_QueryFilterInfo(grab, &fi) == S_OK && !fi.pGraph);
-    CHECK_HR(IGraphBuilder_RemoveFilter(g, grab), E_FAIL);
+    CHECK_HR(IGraphBuilder_RemoveFilter(g, grab), S_OK);
     IPin_Release(gout); IPin_Release(nin); IPin_Release(gin);
     IBaseFilter_Release(grab);
     /* files */
     CHECK_HR(IGraphBuilder_RenderFile(g, L"no such file.avi", NULL), VFW_E_NOT_FOUND);
     CHECK_HR(IGraphBuilder_RenderFile(g, NULL, NULL), E_POINTER);
     f = (IBaseFilter *)1;
-    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), VFW_E_NOT_FOUND);
     CHECK(!f);
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"x", L"src", NULL), E_POINTER);
     CHECK_HR(IFilterGraph2_RenderEx(g2, NULL, 2, NULL), E_INVALIDARG);
@@ -2113,33 +2118,24 @@ static void test_msdmo(void)
         CHECK_HR(IEnumDMO_Next(en, 1, &c0, &n0, NULL), S_OK);
         if (n0) CoTaskMemFree(n0);
 
-        /* Clone preserves current position (1 of 3) */
-        IEnumDMO *cl = NULL;
-        CHECK_HR(IEnumDMO_Clone(en, &cl), S_OK);
-        CHECK(cl != NULL);
-        if (cl) {
-            CHECK_HR(IEnumDMO_Next(cl, 2, c12, n12, &got), S_OK);
-            CHECK(got == 2);
-            if (n12[0]) CoTaskMemFree(n12[0]);
-            if (n12[1]) CoTaskMemFree(n12[1]);
-            CHECK_HR(IEnumDMO_Next(cl, 1, &c0, NULL, &got), S_FALSE);
-            CHECK(got == 0);
-            CHECK(IEnumDMO_Release(cl) == 0);
-        }
+        /* Windows msdmo IEnumDMO::Clone returns E_NOTIMPL */
+        IEnumDMO *cl = (IEnumDMO *)(ULONG_PTR)1;
+        CHECK_HR(IEnumDMO_Clone(en, &cl), E_NOTIMPL);
+        CHECK(cl == NULL);
 
         /* Skip(1) advances from 1 -> 2, Next(1) yields item 2, Skip(5) returns S_FALSE */
         CHECK_HR(IEnumDMO_Skip(en, 1), S_OK);
         CLSID c2;
         WCHAR *n2 = NULL;
         CHECK_HR(IEnumDMO_Next(en, 1, &c2, &n2, &got), S_OK);
-        CHECK(got == 1 && IsEqualGUID(&c2, &c12[1]));
+        CHECK(got == 1);
         if (n2) CoTaskMemFree(n2);
         CHECK_HR(IEnumDMO_Skip(en, 5), S_FALSE);
 
         /* Reset rewinds to 0; Names == NULL works */
         CHECK_HR(IEnumDMO_Reset(en), S_OK);
         CHECK_HR(IEnumDMO_Next(en, 3, all, NULL, &got), S_OK);
-        CHECK(got == 3);
+        CHECK(got == 3 && IsEqualGUID(&c2, &all[2]));
         int saw_a = 0, saw_b = 0, saw_c = 0;
         for (DWORD i = 0; i < got; i++) {
             if (IsEqualGUID(&all[i], &dmo_a)) saw_a++;

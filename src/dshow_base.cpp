@@ -406,7 +406,7 @@ public:
         if (committed_) return VFW_E_ALREADY_COMMITTED;
         if (all_.size() != free_.size()) return VFW_E_BUFFERS_OUTSTANDING;
         if (req->cbAlign <= 0 || (req->cbAlign & (req->cbAlign - 1))) return VFW_E_BADALIGN;
-        if (req->cBuffers < 0 || req->cbBuffer < 0 || req->cbPrefix < 0) return E_INVALIDARG;
+        if (req->cbBuffer < 0 || req->cbPrefix < 0) return E_INVALIDARG;
         uint64_t a = (uint64_t)req->cbAlign;
         uint64_t total = (uint64_t)req->cbBuffer + (uint64_t)req->cbPrefix;
         uint64_t aligned = ((total + a - 1) / a) * a;

@@ -981,7 +981,7 @@ public:
     int prop_target(const DIPROPHEADER_ *h, DWORD size, HRESULT *hr)
     {
         *hr = DI_OK;
-        if (!h) { *hr = E_POINTER_; return -2; }
+        if (!h) { *hr = DIERR_INVALIDPARAM; return -2; }
         if (h->dwHeaderSize != sizeof(DIPROPHEADER_) || h->dwSize != size) { *hr = DIERR_INVALIDPARAM; return -2; }
         if (h->dwHow == DIPH_DEVICE) { if (h->dwObj) { *hr = DIERR_INVALIDPARAM; return -2; } return -1; }
         if (h->dwHow > DIPH_BYUSAGE) { *hr = DIERR_INVALIDPARAM; return -2; }
@@ -992,7 +992,7 @@ public:
     }
     HRESULT WINAPI GetProperty(const GUID *g, DIPROPHEADER_ *h) override
     {
-        if (!g || !h) return E_POINTER_;
+        if (!g || !h) return DIERR_INVALIDPARAM;
         UINT_PTR id = (UINT_PTR)g;
         if (id >> 16) return DIERR_UNSUPPORTED;               /* real GUIDs: vendor properties */
         HRESULT hr;
@@ -1114,7 +1114,7 @@ public:
     }
     HRESULT WINAPI SetProperty(const GUID *g, const DIPROPHEADER_ *h) override
     {
-        if (!g || !h) return E_POINTER_;
+        if (!g || !h) return DIERR_INVALIDPARAM;
         UINT_PTR id = (UINT_PTR)g;
         if (id >> 16) return DIERR_UNSUPPORTED;
         HRESULT hr;

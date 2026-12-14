@@ -2102,3 +2102,16 @@ src/gdi_blit.cpp          ^(gdi32|gdi|wave_883|wave_980)\b
 src/user32_window.cpp     ^(window|winhier|dpi|xwindow|user32ext|wave_980)\b
 src/user32_geom.cpp       ^(window|winhier|dpi|xwindow|user32ext|wave_980)\b
 src/shell_ext.cpp         ^(gdi32|user32ext|wave_980)\b
+
+tests/wave_982.c          ^wave_982\b
+src/mmio.cpp              ^(winmm|mmio|compat|wave_982)\b
+src/winmm_joy.cpp         ^(winmm|gameinput|wave_982)\b
+src/winmm_mci.cpp         ^(winmm|mci|wave_982)\b
+src/winmm_wave.cpp        ^(winmm|audio|wave_902|wave_982)\b
+src/msacm.cpp             ^(msacm|wave_867|wave_982)\b
+src/msdmo.cpp             ^(dshow|wave_982)\b
+src/quartz.cpp            ^(dshow|dshow_conf_600|wave_972|wave_975|wave_982)\b
+src/dshow_base.cpp        ^(dshow|dshow_conf_600|wave_982)\b
+src/dshow_classes.cpp     ^(dshow|dshow_conf_600|wave_975|wave_982)\b
+src/dinput.cpp            ^(dinput|gameinput|wave_982)\b
+src/xinput.cpp            ^(xinput|gameinput|wave_982)\b

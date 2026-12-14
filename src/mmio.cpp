@@ -533,7 +533,8 @@ static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
         }
         if (m->info.pchBuffer && m->info.cchBuffer > 0) { LONG e = m->info.lBufOffset + (LONG)(m->info.pchEndRead - m->info.pchBuffer); if (e > size) size = e; }
     }
-    LONG base = origin == SEEK_SET ? 0 : origin == SEEK_CUR ? cur_pos(m) : origin == SEEK_END ? size : -1;
+    LONG base = origin == SEEK_CUR ? cur_pos(m) : origin == SEEK_END ? size
+              : (origin == SEEK_SET || m->mem || (m->info.pchBuffer && m->info.cchBuffer > 0)) ? 0 : -1;
     if (base < 0) return -1;
     int64_t pos64 = origin == SEEK_END ? ((int64_t)base - off) : ((int64_t)base + off);
     if (pos64 < 0 || pos64 > INT32_MAX) return -1;

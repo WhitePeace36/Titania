@@ -404,11 +404,7 @@ public:
     {
         if (!ppEnum) return E_POINTER;
         *ppEnum = nullptr;
-        tt::ScopedLock lock(mu_);
-        EnumDMO *copy = new (std::nothrow) EnumDMO(items_, pos_);
-        if (!copy) return E_OUTOFMEMORY;
-        *ppEnum = copy;
-        return S_OK;
+        return E_NOTIMPL;
     }
 };
 

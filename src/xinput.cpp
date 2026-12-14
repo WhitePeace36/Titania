@@ -1013,7 +1013,7 @@ static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTR
     (void)reserved;
     if (!k || (i >= 4 && i != 0xFF)) return ERROR_BAD_ARGUMENTS;
     pad_locked(0);
-    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
+    DWORD r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
     for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
         if (!xi.slot[s]) continue;
         if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
