@@ -1135,8 +1135,20 @@ static __attribute__((noinline)) bool volume_root(LPCWSTR r, int *drive)
             return false;
         }
         char *u = tt_w2u(p, -1); char *ux = tt_win_to_unix(u); free(u);
-        struct stat st; bool exists = ux && !stat(ux, &st); free(ux);
-        tt_set_last_error(exists ? 144 /* ERROR_DIR_NOT_ROOT */ : ERROR_PATH_NOT_FOUND);
+        struct stat st;
+        bool exists = ux && !stat(ux, &st);
+        DWORD err = exists ? 144u /* ERROR_DIR_NOT_ROOT */ : ERROR_PATH_NOT_FOUND;
+        if (!exists && ux) {
+            std::string parent(ux);
+            while (parent.size() > 1 && parent.back() == '/') parent.pop_back();
+            size_t sl = parent.rfind('/');
+            if (sl != std::string::npos) {
+                parent.resize(sl ? sl : 1);
+                if (!stat(parent.c_str(), &st)) err = ERROR_FILE_NOT_FOUND;
+            }
+        }
+        free(ux);
+        tt_set_last_error(err);
         return false;
     }
     return true;

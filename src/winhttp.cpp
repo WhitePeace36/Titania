@@ -1010,6 +1010,7 @@ static WINAPI void *tt_WinHttpConnect(void *s, const WCHAR *server, WORD port, D
     if (h->host.size() > 1 && h->host[0] == '[') h->host = h->host.substr(1, h->host.size() - 2);
     void *ret = publish(h.get());
     created(h.get());
+    tt_set_last_error(0);
     return ret;
 }
 static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHAR *object, const WCHAR *version, const WCHAR *referrer, const WCHAR **accept, DWORD flags)
@@ -1058,6 +1059,7 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
     void *ret = publish(h.get());
     created(h.get());
     TT_TRACE("WinHTTP: %s %s\n", h->verb.c_str(), h->url.c_str());
+    tt_set_last_error(0);
     return ret;
 }
 static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n, DWORD mod)
@@ -1065,7 +1067,7 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
     if (!hd || !n || (mod & ~0xF1000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t slen = 0;
     if (n == (DWORD)-1) {
-        if (!tt_safe_cwcsnlen(hd, 16u << 20, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_safe_cwcsnlen(hd, 16u << 20, &slen) || slen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     } else if (n > (16u << 20) || !tt_mem_readable(hd, (size_t)n * sizeof(WCHAR))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
@@ -1078,7 +1080,7 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
     if (!ok) {
         DWORD err = (mod & 0x10000000u) ? ERROR_WINHTTP(155)
                   : ((mod & 0x80000000u) && !(mod & 0x20000000u)) ? ERROR_WINHTTP_HEADER_NOT_FOUND
-                  : ERROR_WINHTTP(153);
+                  : ERROR_INVALID_PARAMETER;
         tt_set_last_error(err);
         return FALSE;
     }
@@ -1735,7 +1737,7 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
         break;
     }
     TT_TRACE("WinHttpQueryOption(%p, %u): not supported\n", hh, opt);
-    tt_set_last_error(opt <= 255 ? ERROR_INVALID_PARAMETER : ERROR_WINHTTP_INVALID_OPTION);
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 
@@ -2953,7 +2955,18 @@ static WINAPI BOOL tt_WinHttpTimeFromSystemTime(const tt_systemtime *st, WCHAR *
 }
 static WINAPI BOOL tt_WinHttpTimeToSystemTime(const WCHAR *s, tt_systemtime *st)
 {
-    if (!s || !st || !tt_http_parse_date(u8(s).c_str(), st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t slen = 0;
+    if (!s || !st || !tt_safe_cwcsnlen(s, 256, &slen) || !tt_mem_writable(st, sizeof *st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (slen == 0) {
+        tt_http_parse_time_api("", st);
+        st->wMilliseconds = 0;
+        tt_set_last_error(0);
+        return TRUE;
+    }
+    if (!tt_http_parse_date(u8(s).c_str(), st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }

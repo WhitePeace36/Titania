@@ -116,6 +116,7 @@ static WINAPI BOOLEAN tt_GetUserNameExW(int fmt, WCHAR *buf, ULONG *size)
 {
     std::string s;
     if (!size || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (fmt < 0 || fmt > 14) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!user_name_ex(fmt, &s)) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
     tt::U16 w(s.c_str());
     ULONG n = (ULONG)tt_wcslen(w.c_str());
@@ -129,6 +130,7 @@ static WINAPI BOOLEAN tt_GetUserNameExA(int fmt, char *buf, ULONG *size)
 {
     std::string s;
     if (!size || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (fmt < 0 || fmt > 14) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!user_name_ex(fmt, &s)) { tt_set_last_error(1332); return FALSE; }
     s = tt::UA(s.c_str()).c_str();   /* the ANSI code page (bug: the UTF-8 name) */
     if (!buf || *size < s.size() + 1) { *size = (ULONG)s.size() + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
@@ -1513,6 +1515,16 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
     case 11: return str("");                                        /* WTSClientDirectory */
     case 12: return num(0, 2);                                      /* WTSClientProductId */
     case 13: return num(0, 4);                                      /* WTSClientHardwareId */
+    case 14: {                                                      /* WTSClientAddress */
+        void *p = wts_alloc(24);
+        if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        *out = (WCHAR *)p; *bytes = 24; tt_set_last_error(0); return TRUE;
+    }
+    case 15: {                                                      /* WTSClientDisplay */
+        void *p = wts_alloc(12);
+        if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        *out = (WCHAR *)p; *bytes = 12; tt_set_last_error(0); return TRUE;
+    }
     case 16: return num(0, 2);                                      /* WTSClientProtocolType: console */
     case 24: {                                                      /* WTSSessionInfo */
         WTSINFOW_ *info = (WTSINFOW_ *)wts_alloc(sizeof(WTSINFOW_));
@@ -1567,7 +1579,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
     }
     WCHAR *w = nullptr; DWORD n = 0;
     if (!tt_WTSQuerySessionInformationW(srv, session, cls, &w, &n)) return FALSE;
-    if (cls == 4 || cls == 8 || cls == 9 || cls == 12 || cls == 13 || cls == 16 || cls == 29) {
+    if (cls == 4 || cls == 8 || cls == 9 || cls == 12 || cls == 13 || cls == 14 || cls == 15 || cls == 16 || cls == 29) {
         *out = (char *)w; *bytes = n; return TRUE;
     }
     tt::A8 s(w);
@@ -1662,8 +1674,11 @@ static WINAPI BOOL tt_WTSSendMessageA(HANDLE srv, DWORD session, LPSTR title, DW
  * Windows desktop; one block (WTS_SESSION_INFO array, then the names) freed with WTSFreeMemory */
 template <class C> static BOOL enum_sessions(HANDLE srv, DWORD reserved, DWORD version, void **out, DWORD *count)
 {
-    if (!out || !count || reserved || version != 1 || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(count, sizeof *count)) {
+    if (reserved || version != 1) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (!out || !count || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(count, sizeof *count)) {
+        tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE;
     }
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct Info { DWORD id; C *name; DWORD state; };
@@ -1677,6 +1692,7 @@ template <class C> static BOOL enum_sessions(HANDLE srv, DWORD reserved, DWORD v
         for (const char *c = names[i]; ; c++) { *str++ = (C)*c; if (!*c) break; }
     }
     *out = v; *count = 2;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_WTSEnumerateSessionsW(HANDLE srv, DWORD reserved, DWORD version, void **out, DWORD *count) { return enum_sessions<WCHAR>(srv, reserved, version, out, count); }

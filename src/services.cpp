@@ -796,6 +796,7 @@ bool service_grant(const svc_handle &h, DWORD desired, DWORD *granted)
     desired = map_svc(desired);
     if (!rights_defined(desired, SVC_ALL)) return false;
     desired &= SVC_ALL | MAX_ALLOWED | SYS_SEC;
+    if (!desired) { tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
     if (!sys_sec_ok(desired)) return false;
     bool stored = false;
     if (h.builtin < 0) { config c; stored = load_config(h.name, c) && !c.sd.empty(); }
@@ -887,6 +888,7 @@ static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
         auto it = g_open_refs.find(lower(h.name));
         if (it != g_open_refs.end() && --it->second <= 0) g_open_refs.erase(it);
     }
+    if (out) tt_set_last_error(ERROR_SUCCESS);
     return out;
 }
 static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access)

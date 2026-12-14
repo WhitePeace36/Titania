@@ -1020,6 +1020,7 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
     }
     void *ret = publish(h.get());
     created(h.get());
+    tt_set_last_error(0);
     return ret;
 }
 static WINAPI HANDLE tt_InternetConnectW(HANDLE s, const WCHAR *h, WORD p, const WCHAR *u, const WCHAR *pw, DWORD sv, DWORD f, DWORD_PTR c)
@@ -1975,7 +1976,7 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
 
     if (opt > 160) {
         if (hh) { href h = get(hh); if (!h) return FALSE; }
-        return fail0(ERROR_INTERNET_INVALID_OPTION);
+        return fail0(hh ? ERROR_INVALID_PARAMETER : ERROR_INTERNET_INVALID_OPTION);
     }
     uint8_t cls = k_iq_opt.v[opt];
     href h;
@@ -2113,6 +2114,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
     }
     href h = hh ? get(hh) : href{};
     if (hh && !h) return FALSE;
+    if (opt >= 256) { tt_set_last_error(ERROR_INTERNET_INVALID_OPTION); return FALSE; }
     if (opt == 75 /* INTERNET_OPTION_PER_CONNECTION_OPTION */)
         return set_per_conn_option<C>(h ? session_of(h.get()) : nullptr, buf, len);
     if (opt == 48 /* POLICY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2127,6 +2129,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         if (!dword_arg(v)) return FALSE;
         if (!v) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
         pthread_mutex_lock(&g_opt_mu); g_max_conns[opt - 73] = v; pthread_mutex_unlock(&g_opt_mu);
+        tt_set_last_error(0);
         return TRUE;
     }
     if (opt == 62 /* ERROR_MASK */) {
@@ -2134,6 +2137,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         if (!dword_arg(v)) return FALSE;
         if (v & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* INSERT_CDROM | COMBINED_SEC_CERT | LOGIN_FAILURE_DISPLAY_ENTITY_BODY */
         h->error_mask = v;
+        tt_set_last_error(0);
         return TRUE;
     }
     if (opt == 37 /* REFRESH */ && h && h->kind != K_SESSION) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -2143,11 +2147,12 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         memcpy(&v, buf, sizeof v);
         if (h) *tmo_slot(h.get(), ti) = v;
         else { pthread_mutex_lock(&g_opt_mu); g_tmo[ti] = v; pthread_mutex_unlock(&g_opt_mu); }
+        tt_set_last_error(0);
         return TRUE;
     }
     if (!h) {   /* other process-wide settings (proxy refresh, settings changed, ...): accepted; unknown numbers are not */
-        if (!opt || opt >= 256) { tt_set_last_error(ERROR_INTERNET_INVALID_OPTION); return FALSE; }
         if (opt == 42 /* END_BROWSER_SESSION */) tt_http_end_session_cookies(tt_http_share_global());
+        tt_set_last_error(0);
         return TRUE;
     }
     if (buf && len >= 4) memcpy(&v, buf, sizeof v);
@@ -2167,6 +2172,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         pthread_mutex_unlock(&s->mu);
     } break;
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_InternetSetOptionW(HANDLE h, DWORD opt, void *buf, DWORD len) { return set_option<WCHAR>(h, opt, buf, len); }
@@ -2595,6 +2601,7 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
     if (!out || *len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
     out[w.size()] = 0; *len = (DWORD)w.size();
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_InternetCreateUrlW(url_components<WCHAR> *uc, DWORD f, WCHAR *out, DWORD *len) { return create_url(uc, f, out, len); }
@@ -2606,7 +2613,7 @@ static DWORD set_cookie(bool url_null, const std::string &url, const std::string
     DWORD e = url_null || !data_ptr ? (DWORD)ERROR_INVALID_PARAMETER : url_scheme_error(url);
     if (!e) e = tt_http_set_cookie(tt_http_share_global(), url.c_str(), (name.empty() ? data : name + "=" + data).c_str(),
                                    flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */);
-    if (e) tt_set_last_error(e);
+    tt_set_last_error(e);
     return e;
 }
 static WINAPI BOOL tt_InternetSetCookieW(const WCHAR *u, const WCHAR *n, const WCHAR *d) { return !set_cookie(!u, u8(u), u8(n), d, u8(d), 0); }
@@ -2627,11 +2634,12 @@ template <class C> static BOOL get_cookie(bool url_null, const std::string &url,
     if (sizeof(C) == 1) { std::string a = ua8(v); w.assign(a.begin(), a.end()); } else { tt::U16 x(v.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
     /* like InternetCreateUrl: the size asked for is in bytes (NUL included), the size returned with the
      * cookie in characters, here NUL included (Windows: "A=B" gives 4, from W 8 for a NULL buffer) */
-    if (!out) { *len = (DWORD)((w.size() + 1) * sizeof(C)); return TRUE; }
+    if (!out) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(0); return TRUE; }
     if (*len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(out, (w.size() + 1) * sizeof(C))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
     out[w.size()] = 0; *len = (DWORD)(w.size() + 1);
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len)
@@ -3011,6 +3019,7 @@ static WINAPI BOOL tt_InternetCombineUrlW(const WCHAR *base, const WCHAR *rel, W
     LONG hr = fn(base, rel, out, len, flags ^ 0x20000000u /* ICU_NO_ENCODE */);
     if (hr == (LONG)0x80004003u /* E_POINTER */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (hr != 0) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -3033,6 +3042,7 @@ static WINAPI BOOL tt_InternetCombineUrlA(const char *base, const char *rel, cha
     LONG hr = fn(base, rel, out, len, flags ^ 0x20000000u /* ICU_NO_ENCODE */);
     if (hr == (LONG)0x80004003u /* E_POINTER */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (hr != 0) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
 }
 

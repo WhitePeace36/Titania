@@ -459,6 +459,7 @@ static void maskstr(char out[16], int prefix) { in_addr m; m.s_addr = prefix ? h
 static WINAPI DWORD tt_GetAdaptersInfo(ADAPTER_INFO *buf, ULONG *size)
 {
     if (!size) return ERR_INVALID_PARAMETER;
+    tt_set_last_error(0);
     std::vector<ifc> list, all = interfaces();
     for (ifc &i : all) if (i.iftype != 24) list.push_back(i);
     if (list.empty()) return ERR_NO_DATA;
@@ -1624,7 +1625,7 @@ static WINAPI DWORD tt_GetIfEntry(MIB_IFROW_ *row)
     if (!row) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     std::vector<ifc> list = interfaces(); const ifc *i;
-    if (!row->dwIndex || !find_if(list, 0, row->dwIndex, &i)) return ERR_INVALID_DATA;
+    if (!row->dwIndex || !find_if(list, 0, row->dwIndex, &i)) return 2 /* ERROR_FILE_NOT_FOUND */;
     fill_ifrow(row, *i);
     return NO_ERROR_;
 }
@@ -2448,8 +2449,7 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
         std::string h = s; bool svc = false;
         if (colon != std::string::npos && s.find(':', colon + 1) == std::string::npos) { h = s.substr(0, colon); svc = parse_port(s.c_str() + colon + 1, &port); if (!svc) h.clear(); }
         if (dns_name(h) && inet_pton(AF_INET6, h.c_str(), &a6) != 1) {
-            bool numeric = h.find_first_not_of("0123456789.") == std::string::npos;
-            ok = !numeric && (svc ? (types & NS_NAMED_SERVICE) : (types & NS_NAMED_ADDRESS));
+            ok = (svc ? (types & NS_NAMED_SERVICE) : (types & NS_NAMED_ADDRESS)) != 0;
             if (ok) {
                 r.Format = 1;
                 tt_utf8_to_utf16(h.c_str(), -1, r.Named.Address, 256);
@@ -2457,7 +2457,11 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
             }
         }
     }
-    if (!ok) { if (info) info->Format = 0 /* NET_ADDRESS_FORMAT_UNSPECIFIED */; return ERR_INVALID_PARAMETER; }
+    if (!ok) {
+        if (info) info->Format = 0 /* NET_ADDRESS_FORMAT_UNSPECIFIED */;
+        if (s.empty() && (types & (NS_NAMED_ADDRESS | NS_NAMED_SERVICE))) tt_set_last_error(ERR_INVALID_PARAMETER);
+        return ERR_INVALID_PARAMETER;
+    }
     if (info) memcpy(info, &r, sizeof r);
     if (port_out) *port_out = (USHORT)port;
     if (prefix_out) *prefix_out = (BYTE)prefix;

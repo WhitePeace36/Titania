@@ -321,10 +321,9 @@ static void test_rights(SC_HANDLE scm)
     SetLastError(0xdeadbeef); CHECK(!DeleteService(q) && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0xdeadbeef); CHECK(!QueryServiceObjectSecurity(q, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_ACCESS_DENIED);
     CloseServiceHandle(q);
-    q = OpenServiceW(scm, NAME, 0);   /* no rights at all */
-    CHECK(q != NULL);
-    SetLastError(0xdeadbeef); CHECK(!QueryServiceStatus(q, &st) && GetLastError() == ERROR_ACCESS_DENIED);
-    CloseServiceHandle(q);
+    SetLastError(0xdeadbeef);
+    q = OpenServiceW(scm, NAME, 0);   /* Win11: zero desired access -> ERROR_ACCESS_DENIED */
+    CHECK(q == NULL && GetLastError() == ERROR_ACCESS_DENIED);
     /* GENERIC_READ: query config, status, interrogate, the descriptor (Windows' default for a service) */
     q = OpenServiceW(scm, NAME, GENERIC_READ);
     CHECK(q && QueryServiceConfigW(q, (QUERY_SERVICE_CONFIGW *)buf, sizeof buf, &need));

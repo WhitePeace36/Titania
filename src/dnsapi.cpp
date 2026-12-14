@@ -656,7 +656,7 @@ DWORD validate(const char16_t *name, int format)
     case DnsNameDomainLabel_: case DnsNameHostnameLabel_:
         if (st & DOT) return ERROR_INVALID_NAME_;
         [[fallthrough]];
-    case DnsNameDomain_: case DnsNameHostnameFull_:
+    case DnsNameDomain_: case DnsNameHostnameFull_: case 6:
         if (st & (SPACE | INV | AST)) return DNS_ERROR_INVALID_NAME_CHAR_;
         if (st & (EXT | UND)) return DNS_ERROR_NON_RFC_NAME_;
         return 0;
@@ -665,6 +665,7 @@ DWORD validate(const char16_t *name, int format)
         if (name[0] != '*') return ERROR_INVALID_NAME_;
         if (name[1] && name[1] != '.') return DNS_ERROR_INVALID_NAME_CHAR_;
         if (st & (EXT | SPACE | INV)) return ERROR_INVALID_NAME_;
+        for (const char16_t *p = name + 1; *p; p++) if (*p == '*') return DNS_ERROR_INVALID_NAME_CHAR_;
         return 0;
     case DnsNameSrvRecord_:
         if (!(st & NONNUM) && (st & NUM)) return ERROR_INVALID_NAME_;
@@ -673,7 +674,7 @@ DWORD validate(const char16_t *name, int format)
         if (st & (EXT | SPACE | INV)) return ERROR_INVALID_NAME_;
         return 0;
     }
-    return 0;   /* unknown formats: Windows accepts */
+    return ERROR_INVALID_PARAMETER;
 }
 char16_t fold(char16_t c) { return c >= 'a' && c <= 'z' ? (char16_t)(c - 32) : c < 128 ? c : (char16_t)tt_upcase16_hot(c); }
 bool name_eq(const char16_t *a, const char16_t *b)

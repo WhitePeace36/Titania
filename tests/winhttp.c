@@ -524,7 +524,7 @@ static void tls_sync_tests(void)
     CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_INFO, &si, &len) && !si.ConnectionInfo.dwProtocol && !si.CipherInfo.dwCipherSuite, "plain: security info");
     len = sizeof bits;
     SetLastError(0xdead);
-    CHECK(!WinHttpQueryOption(r, 9999, &bits, &len) && GetLastError() == ERROR_WINHTTP_INVALID_OPTION, "unknown option");
+    CHECK(!WinHttpQueryOption(r, 9999, &bits, &len) && GetLastError() == ERROR_INVALID_PARAMETER, "unknown option");
     WinHttpCloseHandle(r);
     WinHttpCloseHandle(c);
     WinHttpCloseHandle(s);

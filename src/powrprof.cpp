@@ -558,13 +558,14 @@ void fill_capabilities(SYSTEM_POWER_CAPABILITIES_ *cap)
 
 /* ------------------------------------------------------------------ NT Power Information */
 
-static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, void *out, ULONG outl)
+static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *out, ULONG outl)
 {
     NTSTATUS pst = 0;
     if (inl > 0 && !tt_probe_read_range(in, inl, &pst)) return (LONG)pst;
-    if (outl > 0 && !tt_probe_write_range(out, outl, &pst)) return (LONG)pst;
     /* these levels only answer: an input buffer is STATUS_INVALID_PARAMETER (Windows 10.0.26100: SystemPowerCapabilities) */
     if (in && (level == 4 || level == 5 || level == 11)) return (LONG)0xC000000Du;
+    if ((level == 4 || level == 5) && (!out || outl == 0)) return (LONG)0xC000000Du;
+    if (outl > 0 && !tt_probe_write_range(out, outl, &pst)) return (LONG)pst;
     switch (level) {
     case 11: { /* ProcessorInformation */
         long n = sysconf(_SC_NPROCESSORS_CONF);
@@ -616,6 +617,14 @@ static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, voi
     }
     }
     return (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+}
+
+static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, void *out, ULONG outl)
+{
+    LONG st = tt_NtPowerInformation(level, in, inl, out, outl);
+    if (level == 4 || level == 5 || level == 14 || level == 15 || level == 16)
+        tt_set_last_error(0);
+    return st;
 }
 
 /* ------------------------------------------------------------------ Legacy Power Scheme APIs */
@@ -1891,5 +1900,5 @@ TT_EXPORTS("powrprof", powrprof,
     TT_X(PowerWriteValueIncrement), TT_X(PowerWriteValueMax), TT_X(PowerWriteValueMin), TT_X(PowerWriteValueUnitsSpecifier))
 
 TT_EXPORTS("ntdll", ntdll_power,
-    { "NtPowerInformation", (void *)tt_CallNtPowerInformation },
-    { "ZwPowerInformation", (void *)tt_CallNtPowerInformation })
+    { "NtPowerInformation", (void *)tt_NtPowerInformation },
+    { "ZwPowerInformation", (void *)tt_NtPowerInformation })

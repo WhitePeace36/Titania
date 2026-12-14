@@ -2192,6 +2192,8 @@ run "wave_961 (Wave 961: Audit #4 P0/P1 re-entrant unload UAF, over-subscribed b
 run "wave_965 (Wave 965: Deep Audit #6 Heap/Sync/Handle/FLS/IOCP 0-XMM-spill & O(1) FIFO hot paths)" "WAVE_965 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_965.exe
 
 run "wave_966 (Wave 966: Path / UI Message-Loop / DirectInput / VirtualQuery / Winsock-Reactor hot-path optimizations)" "WAVE_966 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_966.exe
+
+run "wave_967 (Wave 967: Sweep Pack 18 Win11 parity across DNS/IPHlpApi/WinHTTP/WinINet/SSPI/Services/WTS/Power/Volume)" "WAVE_967 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_967.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -1985,3 +1985,17 @@ src/user32_msg.cpp        ^(msgqueue|wave_951|wave_966)\b
 src/dinput.cpp            ^(dinput|wave_966)\b
 src/kernel32_vm.cpp       ^(vm|addrspace|wave_949|wave_966)\b
 src/ws2_32.cpp            ^(sockets|sockasync|sockrobust|wave_950|wave_966)\b
+
+# Wave 967: Sweep Pack 18 Win11 parity (DNS, IPHlpApi, WinHTTP, WinINet, SSPI, Services, WTS, Power, Volume)
+tests/wave_967.c          ^wave_967\b
+src/dnsapi.cpp            ^(iphlpapi|nsi_dns|wave_967)\b
+src/iphlpapi.cpp          ^(iphlpapi|nsi_dns|wave_967)\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_934|wave_947|wave_962|wave_967)\b
+src/wininet.cpp           ^(wininet|winhttp|wave_934|wave_947|wave_962|wave_967)\b
+src/schannel.cpp          ^(schannel|wave_910|wave_936|wave_943|wave_960|wave_967)\b
+src/services.cpp          ^(services|wave_967)\b
+src/session.cpp           ^(wtsapi|gameinput_os|wave_967)\b
+src/powrprof.cpp          ^(wtsapi|ac_probes_527|wave_853|wave_967)\b
+src/kernel32_more.cpp     ^(files|fingerprint|wave_906|wave_967)\b
+src/file.cpp              ^(files|fingerprint|wave_906|wave_927|wave_967)\b
+src/file_path.cpp         ^(files|fingerprint|wave_906|wave_967)\b

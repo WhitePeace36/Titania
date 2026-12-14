@@ -170,7 +170,7 @@ static void if_tables(void)
     MIB_IFROW row = { 0 }; row.dwIndex = lo;
     CHECK(GetIfEntry(&row) == NO_ERROR && row.dwType == MIB_IF_TYPE_LOOPBACK && row.dwMtu > 0 && row.dwDescrLen == 3 && !memcmp(row.bDescr, "lo", 3));
     row.dwIndex = 0x7FFFFFF0;
-    CHECK(GetIfEntry(&row) == ERROR_INVALID_DATA);
+    CHECK(GetIfEntry(&row) == ERROR_FILE_NOT_FOUND);
     CHECK(GetIfEntry(NULL) == ERROR_INVALID_PARAMETER);
     ULONG idx = 7;
     CHECK(GetAdapterIndex((LPWSTR)L"\\DEVICE\\TCPIP_{00000000-0000-0000-0000-000000000000}", &idx) == ERROR_INVALID_PARAMETER);
@@ -610,7 +610,7 @@ static void test_dnsapi_more(void)
         { "e.f", DnsNameHostnameFull, 0 }, { "g.h", DnsNameHostnameLabel, ERROR_INVALID_NAME }, { "*", DnsNameHostnameLabel, DNS_ERROR_INVALID_NAME_CHAR },
         { "*", DnsNameWildcard, 0 }, { "*.j", DnsNameWildcard, 0 }, { "*j", DnsNameWildcard, DNS_ERROR_INVALID_NAME_CHAR }, { "i.*", DnsNameWildcard, ERROR_INVALID_NAME },
         { "123", DnsNameWildcard, ERROR_INVALID_NAME }, { "_k.l", DnsNameSrvRecord, 0 }, { "_", DnsNameSrvRecord, DNS_ERROR_NON_RFC_NAME },
-        { "k._l", DnsNameSrvRecord, ERROR_INVALID_NAME }, { "a.b", (DNS_NAME_FORMAT)77, 0 },
+        { "k._l", DnsNameSrvRecord, ERROR_INVALID_NAME }, { "a.b", (DNS_NAME_FORMAT)77, ERROR_INVALID_PARAMETER },
     };
     for (int i = 0; i < (int)(sizeof vt / sizeof *vt); i++) {
         DNS_STATUS st = vA(vt[i].n, vt[i].f);

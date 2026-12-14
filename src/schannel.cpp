@@ -923,7 +923,10 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     if (is_kerberos(package) || is_ntlm(package) || is_negotiate(package)) {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return SEC_E_INVALID_PARAMETER;
         bool allow_inbound = is_ntlm(package) || is_negotiate(package);
-        if (!(use & (allow_inbound ? 3u : 2u))) return SEC_E_NO_CREDENTIALS;
+        if (!(use & (allow_inbound ? 3u : 2u))) {
+            tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
+            return SEC_E_UNSUPPORTED_FUNCTION;
+        }
         sch_cred *c = new (std::nothrow) sch_cred{};
         if (!c) return SEC_E_INSUFFICIENT_MEMORY;
         c->ntlm = allow_inbound;

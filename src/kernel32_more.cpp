@@ -145,6 +145,7 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
     if (ret) *ret = 5;
     if (!out || n < 5) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
     memcpy(out, list, sizeof list);
+    tt_set_last_error(ERROR_MORE_DATA_);
     return TRUE;
 }
 static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *out, DWORD n, DWORD *ret)
@@ -176,6 +177,8 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
     std::string list;
     extern bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out);
     if (name) {
+        if (!tt_mem_readable(name, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+        if (!*name) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
         tt::U8 u(name);
         std::vector<std::string> custom;
         if (tt_query_custom_dos_devices(u.c_str(), custom)) {

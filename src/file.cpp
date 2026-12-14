@@ -1403,7 +1403,8 @@ static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return
 /* GetVolumePathName: Win11 drive root ("C:\\"), extended-length ("\\\\?\\C:\\"), or UNC share. */
 template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 {
-    if (!p || !*p || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!*p) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     std::basic_string<C> r;
     bool is_ext = (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
                   (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/');
@@ -1527,6 +1528,7 @@ static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHA
     size_t l = b.size();
     if (n < l + 1) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
     for (size_t i = 0; i <= l; i++) out[i] = (WCHAR)(unsigned char)b.c_str()[i];
+    tt_set_last_error(234 /* ERROR_MORE_DATA */);
     return TRUE;
 }
 static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointA(const char *mount, char *out, DWORD n)

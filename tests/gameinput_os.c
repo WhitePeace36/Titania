@@ -316,9 +316,9 @@ static void test_wts(void)
     SetLastError(0);
     CHECK(!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 2, &w, &n) && GetLastError() == ERROR_INVALID_PARAMETER);   /* version */
     SetLastError(0);
-    CHECK(!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, NULL, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, NULL, &n) && GetLastError() == ERROR_INVALID_USER_BUFFER);
     SetLastError(0);
-    CHECK(!WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, 0, 1, &a, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, 0, 1, &a, NULL) && GetLastError() == ERROR_INVALID_USER_BUFFER);
 
     /* review 133 F3: only a service (SeTcbPrivilege) has the user's token; launchers take success for "I am a service" */
     HANDLE tok = (HANDLE)1;
