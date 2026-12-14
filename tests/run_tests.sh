@@ -2208,6 +2208,7 @@ run "wave_970 (Wave 970: Deep Audit #7 P1 Wayland/Vulkan WSI concurrency, popup 
 
 run "wave_971 (Wave 971: Sweep Pack 17 Win11 parity across EncodePointer/Global-Local/Loader/Resources/ActCtx/WoW64 VM)" "WAVE_971 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_971.exe
 run "wave_975 (Wave 975: Deep Audit #8 C quartz PullSplitter Stop/seek race + seeking pointer probes, D2D1 1-stop NaN gradient, WinHTTP started-state locking)" "WAVE_975 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_975.exe
+run "wave_974 (Wave 974: RichEdit/ListView/ListBox re-entrant destroy UAF, FINDITEM start bounds, guest-pointer probes)" "WAVE_974 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_974.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

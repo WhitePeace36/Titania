@@ -38,6 +38,7 @@
 #include "nls.h"
 #include "com.h"
 #include "richedit.h"
+#include "controls_ref.h"
 #include <algorithm>
 #include <cmath>
 #include <new>
@@ -198,6 +199,8 @@ struct snapshot {
 };
 
 struct re {
+    uint32_t refs = 1;             /* tt::CtlRef pins it across guest callbacks (no base: text_services needs offsetof) */
+    bool dead = false;             /* after WM_NCDESTROY */
     HWND hwnd = nullptr;
     int version = 2;               /* 1: riched32's RichEdit, 2: riched20, 4: msftedit */
     doc d;
@@ -313,7 +316,6 @@ void re_ole_cleanup(re *e);
 void re_ole_set_callback(re *e, void *cb);
 LRESULT re_selection_type(re *e);
 
-re *get(HWND h) { return ctl_get<re>(h); }
 /* the kind dispatch hands our procedure its messages in (IsWindowUnicode; bug: the creation kind read W text as ANSI
  * once a program subclassed an A-made control with SetWindowLongPtrW) */
 bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || w->proc_unicode; }
@@ -755,13 +757,13 @@ int char_under(re *e, POINT pt)
 HWND notify_target(HWND h) { tt_window *w = tt_window_get(h); return !w ? nullptr : w->parent ? w->parent : w->owner; }
 void notify_cmd(re *e, UINT code)
 {
-    if (e->windowless || !e->hwnd) return;
+    if (e->dead || e->windowless || !e->hwnd) return;
     HWND p = notify_target(e->hwnd);
     if (p) send(p, 0x0111, (WPARAM)(DWORD)UI_MAKELONG(id_of(e->hwnd), code), (LPARAM)e->hwnd);
 }
 LRESULT send_notify(re *e, NMHDR_ *nm, UINT code)
 {
-    if (e->windowless || !e->hwnd) return 0;
+    if (e->dead || e->windowless || !e->hwnd) return 0;
     nm->hwndFrom = e->hwnd; nm->idFrom = id_of(e->hwnd); nm->code = code;
     HWND p = notify_target(e->hwnd);
     return p ? send(p, 0x004E /* WM_NOTIFY */, nm->idFrom, (LPARAM)nm) : 0;
@@ -984,7 +986,7 @@ bool msg_filter(re *e, UINT *m, WPARAM *wp, LPARAM *lp)
     if (!((key && (e->event_mask & ENM_KEYEVENTS)) || (mouse && (e->event_mask & ENM_MOUSEEVENTS)))) return false;
     MSGFILTER_ mf = {};
     mf.msg = *m; mf.wParam = *wp; mf.lParam = *lp;
-    if (send_notify(e, &mf.hdr, EN_MSGFILTER)) return true;
+    if (send_notify(e, &mf.hdr, EN_MSGFILTER) || e->dead) return true;
     *m = mf.msg; *wp = mf.wParam; *lp = mf.lParam;
     return false;
 }
@@ -1111,8 +1113,12 @@ bool insert_text(re *e, std::u16string s, bool undoable, bool typing, bool check
         long room = e->limit - (len(e) - (hi - lo));
         if (room < 0) room = 0;
         if ((long)s.size() > room) {
-            s.resize((size_t)room);
             notify_cmd(e, EN_MAXTEXT);
+            if (e->dead) return false;
+            /* the parent may have changed the text or the selection */
+            lo = std::min(sel_lo(e), len(e)); hi = std::min(sel_hi(e), len(e));
+            room = e->limit < 0 ? (long)s.size() : std::max(0L, e->limit - (len(e) - (hi - lo)));
+            if ((long)s.size() > room) s.resize((size_t)room);
             if (s.empty() && lo == hi) return false;
         }
     }
@@ -1607,6 +1613,7 @@ LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
     es->error = 0;
     std::string data;
     stream_read(es, &data);
+    if (e->dead) return 0;
     bool sel = (fmt & SFF_SELECTION) != 0;
     int kind = (int)(fmt & 0xF);
     if (kind == SF_RTF || kind == SF_RTFNOOBJS) {
@@ -1924,12 +1931,12 @@ bool link_notify(re *e, UINT m, WPARAM wp, LPARAM lp, POINT pt)
     if (!link_at(e, pt, &r)) return false;
     ENLINK_ el = {};
     el.msg = m; el.wParam = wp; el.lParam = lp; el.chrg = r;
-    return send_notify(e, &el.hdr, EN_LINK) != 0;
+    return send_notify(e, &el.hdr, EN_LINK) != 0 || e->dead;
 }
 void mouse_down(re *e, POINT pt, bool dbl)
 {
     HWND h = e->hwnd;
-    if (get_focus() != h) set_focus(h);
+    if (get_focus() != h) { set_focus(h); if (e->dead) return; }
     int c = char_from(e, pt);
     e->goal_x = -1;
     if (dbl) {
@@ -1944,6 +1951,7 @@ void mouse_down(re *e, POINT pt, bool dbl)
         e->drag_words = false; e->drag_anchor = c;
         set_sel(e, c, c);
     }
+    if (e->dead) return;
     e->dragging = true;
     set_capture(h);
 }
@@ -2053,14 +2061,16 @@ void init(re *e, HWND h, int version)
 
 LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
 {
-    re *e = get(h);
+    tt::CtlRef<re> er = tt::ctl_pin<re>(h);
+    re *e = er.get();
     if (!e && m != 0x0081 /* WM_NCCREATE */) return defproc(h, m, wp, lp);
     switch (m) {
     case 0x0081: {   /* WM_NCCREATE */
         LRESULT r = defproc(h, m, wp, lp);
         if (!r) return r;
-        e = ctl_attach<re>(h);
+        e = tt::ctl_attach<re>(h);
         if (!e) return FALSE;
+        er = tt::CtlRef<re>(e);
         init(e, h, version);
         return r;
     }
@@ -2073,7 +2083,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         relayout(e);
         return 0;
     }
-    case 0x0082: re_ole_cleanup(e); free_fonts(e); ctl_detach<re>(h); return defproc(h, m, wp, lp);   /* WM_NCDESTROY */
+    case 0x0082: tt::ctl_detach<re>(h); re_ole_cleanup(e); free_fonts(e); return defproc(h, m, wp, lp);   /* WM_NCDESTROY */
     case 0x0014: return 1;   /* WM_ERASEBKGND */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(e, dc); }); return 0;
     case 0x0005: relayout(e); invalidate(h); return 0;   /* WM_SIZE */
@@ -2174,7 +2184,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             if (e->event_mask & ENM_LINK) {
                 ENLINK_ el = {};
                 el.msg = m; el.wParam = 0; el.lParam = UI_MAKELONG((int16_t)pt.x, (int16_t)pt.y); el.chrg = r;
-                if (send_notify(e, &el.hdr, EN_LINK)) return TRUE;
+                if (send_notify(e, &el.hdr, EN_LINK) || e->dead) return TRUE;
             }
             if (UI_LOWORD(lp) != 1 /* HTCLIENT */) return defproc(h, m, wp, lp);
             SetCursor_(LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32649 /* IDC_HAND */));
@@ -2466,8 +2476,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         return (LRESULT)(DWORD)UI_MAKELONG((WORD)(short)moved, 1);
     }
     case EM_SCROLLCARET_: scroll_to(e, std::min(e->caret, len(e))); caret_update(e); return 0;
-    case EM_GETSCROLLPOS_: { POINT *p = (POINT *)lp; if (p) { p->x = e->xscroll; p->y = e->yscroll; } return 1; }
-    case EM_SETSCROLLPOS_: { const POINT *p = (const POINT *)lp; if (p) { set_xscroll(e, p->x, false); set_yscroll(e, p->y, false); caret_update(e); } return 1; }
+    case EM_GETSCROLLPOS_: { POINT *p = (POINT *)lp; if (p && tt_mem_writable(p, sizeof *p)) { p->x = e->xscroll; p->y = e->yscroll; } return 1; }
+    case EM_SETSCROLLPOS_: { const POINT *p = (const POINT *)lp; if (p && tt_mem_readable(p, sizeof *p)) { set_xscroll(e, p->x, false); set_yscroll(e, p->y, false); caret_update(e); } return 1; }
     case EM_GETTHUMB_: return e->yscroll;
     case EM_POSFROMCHAR_: {
         /* 2.0: wParam the character, returns MAKELONG(x, y); 1.0 (and 3.0+): wParam a POINTL *, lParam the character */
@@ -2476,17 +2486,18 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (p < 0) p = 0;
         POINT pt = pos_of(e, std::min(p, len(e)));
         if (p > len(e)) { pt = pos_of(e, len(e)); RECT fr = format_rect(e); pt.x = fr.left; }
-        if (ptr) { *(POINT *)wp = pt; return 0; }
+        if (ptr) { if (tt_mem_writable((void *)wp, sizeof(POINT))) *(POINT *)wp = pt; return 0; }
         return (LRESULT)(DWORD)UI_MAKELONG((WORD)(short)pt.x, (WORD)(short)pt.y);
     }
     case EM_CHARFROMPOS_: {
         const POINT *p = (const POINT *)lp;
-        if (!p) return -1;
+        if (!p || !tt_mem_readable(p, sizeof *p)) return -1;
         return char_from(e, *p);
     }
-    case EM_GETRECT_: { RECT *r = (RECT *)lp; if (r) *r = format_rect(e); return 0; }
+    case EM_GETRECT_: { RECT *r = (RECT *)lp; if (r && tt_mem_writable(r, sizeof *r)) *r = format_rect(e); return 0; }
     case EM_SETRECT_: case EM_SETRECTNP_: {
         const RECT *r = (const RECT *)lp;
+        if (r && !tt_mem_readable(r, sizeof *r)) return 0;
         if (!r) { e->use_user_rect = false; }
         else {
             RECT nr = *r;
@@ -3232,6 +3243,12 @@ ULONG WINAPI ts_inner_release(re_IUnknown *iface)
     return (ULONG)r;
 }
 const re_IUnknownVtbl ts_inner_vtbl = { ts_inner_qi, ts_inner_addref, ts_inner_release };
+/* a host may drop its last reference inside a host callback (TxNotify, TxViewChange, ...): s lives until the call returns */
+struct ts_hold {
+    text_services *s;
+    explicit ts_hold(text_services *x) : s(x) { ts_inner_addref(&s->inner_unk); }
+    ~ts_hold() { ts_inner_release(&s->inner_unk); }
+};
 
 HRESULT WINAPI ts_qi(re_ITextServices *iface, const GUID *iid, void **out)
 {
@@ -3267,6 +3284,7 @@ void ts_sync_host_rect(text_services *s, const RECT *prc)
 HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM wp, LPARAM lp, LRESULT *plres)
 {
     text_services *s = ts_from_ts(iface);
+    ts_hold hold(s);
     re *e = &s->editor;
     LRESULT res = 0;
     HRESULT hr = 0; /* S_OK */
@@ -3539,6 +3557,7 @@ HRESULT RE_THISCALL ts_TxDraw(re_ITextServices *iface, DWORD aspect, LONG lindex
     (void)lprcUpdate; (void)pfnContinue; (void)dwContinue;
     text_services *s = ts_from_ts(iface);
     if (s->editor.freeze_count > 0 && lViewId == 0 /* TXTVIEW_ACTIVE */) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
+    ts_hold hold(s);
     if (!s->in_place_active) {
         if (!lprcBounds) return (HRESULT)0x80070057; /* E_INVALIDARG */
         if (!hdcDraw) return (HRESULT)0x80004005; /* E_FAIL */
@@ -3616,6 +3635,7 @@ HRESULT RE_THISCALL ts_TxQueryHitPoint(re_ITextServices *iface, DWORD aspect, LO
 HRESULT RE_THISCALL ts_OnTxInPlaceActivate(re_ITextServices *iface, const RECT *prcClient)
 {
     text_services *s = ts_from_ts(iface);
+    ts_hold hold(s);
     s->in_place_active = true;
     ts_sync_host_rect(s, prcClient);
     return 0;
@@ -3659,6 +3679,7 @@ HRESULT RE_THISCALL ts_TxGetText(re_ITextServices *iface, WCHAR **pbstrText)
 HRESULT RE_THISCALL ts_TxSetText(re_ITextServices *iface, LPCWSTR pszText)
 {
     text_services *s = ts_from_ts(iface);
+    ts_hold hold(s);
     std::u16string t = pszText ? std::u16string((const char16_t *)pszText) : u"";
     set_document(&s->editor, text_doc(&s->editor, t), false);
     s->editor.modified = false;
@@ -3720,6 +3741,7 @@ HRESULT RE_THISCALL ts_TxGetDropTarget(re_ITextServices *iface, void **ppDropTar
 HRESULT RE_THISCALL ts_OnTxPropertyBitsChange(re_ITextServices *iface, DWORD dwMask, DWORD dwBits)
 {
     text_services *s = ts_from_ts(iface);
+    ts_hold hold(s);
     s->editor.wl_props = (s->editor.wl_props & ~dwMask) | (dwBits & dwMask);
     if (dwMask & 0x100000 /* TXTBIT_CLIENTRECTCHANGE */) ts_sync_host_rect(s, nullptr);
     if ((dwMask & 0x010000 /* TXTBIT_SCROLLBARCHANGE */) && s->host && s->host->lpVtbl && s->host->lpVtbl->TxGetScrollBars) {
@@ -3771,6 +3793,10 @@ static void re_tom_unreg(re *e, void *child)
     for (auto it = v.begin(); it != v.end(); ++it)
         if (*it == child) { v.erase(it); break; }
 }
+
+/* windowed editors only: notifications may destroy the window (ed goes nullptr, the editor stays); a windowless
+ * editor never notifies and lives inside text_services, which its last Release frees */
+static tt::CtlRef<re> tom_pin(re *e) { return tt::CtlRef<re>(e && !e->windowless ? e : nullptr); }
 
 struct TomChild {
     re *ed = nullptr;
@@ -4135,6 +4161,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (b > lim) b = lim;
         if (a == lim && b == lim && lim > 0) a = b = lim - 1;
         if (is_sel) {
+            tt::CtlRef<re> pin = tom_pin(ed);
             set_selection(ed, (int)a, (int)b);
         } else {
             start_cp = std::min(a, b);
@@ -4182,6 +4209,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI SetText(WCHAR *bstr) override
     {
         if (!ed) return E_CO_RELEASED;
+        tt::CtlRef<re> pin = tom_pin(ed);
         if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
         LONG lo, hi; get_bounds(lo, hi);
         int n = len(ed);
@@ -4193,7 +4221,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         replace_range(ed, rlo, rhi, plain_doc(s, cf, pf_at(ed, rlo), ed->d), &dead);
         ed->modified = true;
         set_bounds(rlo, rlo + (LONG)s.size());
-        doc_changed(ed);
+        if (ed) doc_changed(ed);
         re_ole_release_items(dead);
         return S_OK;
     }
@@ -4208,6 +4236,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI SetChar(LONG ch) override
     {
         if (!ed) return E_CO_RELEASED;
+        tt::CtlRef<re> pin = tom_pin(ed);
         if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
         LONG lo, hi; get_bounds(lo, hi);
         int n = len(ed);
@@ -4339,6 +4368,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI Select() override
     {
         if (!ed) return E_CO_RELEASED;
+        tt::CtlRef<re> pin = tom_pin(ed);
         LONG lo, hi; get_bounds(lo, hi);
         set_selection(ed, (int)lo, (int)hi);
         return S_OK;
@@ -4434,6 +4464,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     {
         if (delta) *delta = 0;
         if (!ed) return E_CO_RELEASED;
+        tt::CtlRef<re> pin = tom_pin(ed);
         if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
         LONG lo, hi; get_bounds(lo, hi);
         int n = len(ed);
@@ -4449,7 +4480,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             replace_range(ed, dlo, dhi, doc(), &dead);
             ed->modified = true;
             set_bounds(dlo, dlo);
-            doc_changed(ed);
+            if (ed) doc_changed(ed);
             re_ole_release_items(dead);
         }
         if (delta) *delta = removed;
@@ -4481,8 +4512,10 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     {
         if (!ed) return E_CO_RELEASED;
         if (readonly(ed->hwnd)) return E_ACCESS_DENIED_;
+        tt::CtlRef<re> pin = tom_pin(ed);
         LONG lo, hi; get_bounds(lo, hi);
         set_selection(ed, (int)lo, (int)hi);
+        if (!ed) return E_CO_RELEASED;
         paste(ed, (UINT)fmt);
         return S_OK;
     }
@@ -4556,7 +4589,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI SetSaved(LONG val) override { if (!ed) return E_CO_RELEASED; ed->modified = (val == 0); return S_OK; }
     HRESULT WINAPI GetDefaultTabStop(float *val) override { if (!val) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *val = def_tab; return S_OK; }
     HRESULT WINAPI SetDefaultTabStop(float val) override { if (!ed) return E_CO_RELEASED; if (!(val > 0.0f) || !std::isfinite(val)) return E_INVALIDARG; def_tab = val; return S_OK; }
-    HRESULT WINAPI New() override { if (!ed) return E_CO_RELEASED; set_document(ed, doc(), false); ed->modified = false; return S_OK; }
+    HRESULT WINAPI New() override { if (!ed) return E_CO_RELEASED; tt::CtlRef<re> pin = tom_pin(ed); set_document(ed, doc(), false); if (ed) ed->modified = false; return S_OK; }
     HRESULT WINAPI Open(PROPVARIANT *var, LONG flags, LONG cp) override
     {
         if (!ed) return E_CO_RELEASED;
@@ -4604,6 +4637,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         }
         CloseHandle_(hf);
         if (!ed) return E_CO_RELEASED;
+        tt::CtlRef<re> pin = tom_pin(ed);
 
         bool paste = (flags & 0x1000 /* tomPasteFile */) != 0;
         if (is_rtf(raw.data(), raw.size()) && (flags & 0xF) != 1 /* tomText */) {
@@ -4621,7 +4655,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             text = cp_decode(use_cp, raw.data() + off, raw.size() - off);
         }
         if (paste) insert_text(ed, text, false, false, false);
-        else { set_document(ed, text_doc(ed, text), false); ed->modified = false; }
+        else { set_document(ed, text_doc(ed, text), false); if (ed) ed->modified = false; }
         return S_OK;
     }
     HRESULT WINAPI Save(PROPVARIANT *, LONG, LONG) override { return ed ? E_NOTIMPL : E_CO_RELEASED; }
@@ -4644,6 +4678,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI Undo(LONG cnt, LONG *prop) override
     {
         if (!ed) return E_CO_RELEASED;
+        tt::CtlRef<re> pin = tom_pin(ed);
         if (cnt == 0 /* tomFalse */) {
             ed->undo_disabled = true;
             ed->undo_suspended = false;
@@ -4681,7 +4716,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             if (ed->undo.empty()) {
                 if (ed->last_undo_status || ed->undo_fresh) done = cnt;
             } else {
-                for (LONG i = 0; i < cnt && !ed->undo.empty() && do_undo(ed, false); i++) done++;
+                for (LONG i = 0; i < cnt && ed && !ed->undo.empty() && do_undo(ed, false); i++) done++;
             }
         }
         if (prop) *prop = done;
@@ -4690,12 +4725,13 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI Redo(LONG cnt, LONG *prop) override
     {
         if (!ed) return E_CO_RELEASED;
+        tt::CtlRef<re> pin = tom_pin(ed);
         LONG done = 0;
         if (cnt > 0 && !ed->undo_disabled && !ed->undo_suspended) {
             if (ed->redo.empty()) {
                 if (ed->last_redo_status) done = 1;
             } else {
-                for (LONG i = 0; i < cnt && !ed->redo.empty() && do_undo(ed, true); i++) done++;
+                for (LONG i = 0; i < cnt && ed && !ed->redo.empty() && do_undo(ed, true); i++) done++;
             }
         }
         if (prop) *prop = done;
@@ -4838,6 +4874,7 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
     re_ole_addref_item(item);
     e = iface->ed;
     if (!e) { re_ole_release_item(item); return E_CO_RELEASED; }
+    tt::CtlRef<re> pin = tom_pin(e);
     int n = len(e);
     int lo, hi;
     if (at_sel) {

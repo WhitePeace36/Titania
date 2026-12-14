@@ -453,7 +453,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x0188: return multi(b) ? (b->caret >= 0 ? b->caret : 0) : b->cur;        /* LB_GETCURSEL */
     case 0x0189:                                                                   /* LB_GETTEXT */
         if (!valid || (int)wp >= (int)b->items.size()) return LB_ERR;
-        if (!has_strings(b)) { if (lp) *(ULONG_PTR *)lp = b->items[(int)wp].data; return sizeof(ULONG_PTR); }
+        if (!has_strings(b)) { if (lp && tt_mem_writable((void *)lp, sizeof(ULONG_PTR))) *(ULONG_PTR *)lp = b->items[(int)wp].data; return sizeof(ULONG_PTR); }
         return text_out(b, b->items[(int)wp].text, lp);
     case 0x018A:                                                                   /* LB_GETTEXTLEN */
         if (!valid || (int)wp >= (int)b->items.size()) return LB_ERR;
@@ -484,6 +484,9 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x0191: {                                                                 /* LB_GETSELITEMS */
         if (!multi(b)) return LB_ERR;
         int k = 0;
+        for (auto &it : b->items) if (it.sel && k < (int)wp) k++;
+        if (k && (!lp || !tt_mem_writable((void *)lp, (size_t)k * sizeof(int)))) return LB_ERR;
+        k = 0;
         for (int i = 0; i < (int)b->items.size() && k < (int)wp; i++) if (b->items[i].sel) ((int *)lp)[k++] = i;
         return k;
     }
@@ -499,7 +502,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x0193: return 0;                                                         /* LB_GETHORIZONTALEXTENT */
     case 0x0194: case 0x0195: return 0;                                            /* LB_SETHORIZONTALEXTENT / LB_SETCOLUMNWIDTH */
     case 0x0198: {                                                                 /* LB_GETITEMRECT */
-        if (!lp || (int)wp < 0 || ((int)wp >= n && n)) return LB_ERR;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT)) || (int)wp < 0 || ((int)wp >= n && n)) return LB_ERR;
         item_rect(b, (int)wp, (RECT *)lp);
         return 0;
     }
@@ -530,7 +533,9 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         if (!(b->style & LBS_NODATA) || has_strings(b)) return LB_ERR;
         b->nodata_count = (int)wp; update_scroll(b); redraw(b);
         return 0;
-    case 0x01A8: b->items.reserve(b->items.size() + wp); return (LRESULT)(b->items.size() + wp);   /* LB_INITSTORAGE */
+    case 0x01A8:                                                                   /* LB_INITSTORAGE */
+        if (wp > 0x1000000) return -2;   /* LB_ERRSPACE (bug: a huge count std::terminate'd in reserve) */
+        b->items.reserve(b->items.size() + std::min<WPARAM>(wp, 0x10000)); return (LRESULT)(b->items.size() + wp);   /* a hint */
     case 0x01A9: {                                                                 /* LB_ITEMFROMPOINT */
         int y = (short)HIWORD(lp), i = item_at(b, y);
         RECT c; client_rect(b->hwnd, &c);
@@ -578,7 +583,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             b->style = (b->style & frozen) | (w->style & ~frozen);
         }
         LRESULT r = listbox_msg(b, m, wp, lp);
-        if (r != -2) return r;
+        if (r != -2 || m == 0x01A8) return r;   /* LB_INITSTORAGE's -2 is LB_ERRSPACE, not "unhandled" */
     }
     switch (m) {
     case 0x0081: return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : TRUE;    /* WM_NCCREATE */

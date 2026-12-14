@@ -2037,3 +2037,8 @@ src/d2d1_internal.h       ^(d2d1|wave_963|wave_975)\b
 src/http.cpp              ^(winhttp|wininet|wave_962|wave_975)\b
 src/winhttp.cpp           ^(winhttp|wave_962|wave_975)\b
 tests/sec_crash_620.c     ^sec_crash_620\b
+# Wave 974: RichEdit/ListView/ListBox re-entrant destroy UAF, FINDITEM start bounds, guest-pointer probes
+tests/wave_974.c          ^wave_974\b
+src/richedit.cpp          ^(richedit|wave_918|wave_929|wave_974)\b
+src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_974)\b
+src/controls.cpp          ^(user32ext|dialog|combobox|xwindow|wave_896|wave_974)\b

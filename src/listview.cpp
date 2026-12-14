@@ -258,7 +258,7 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x1207: {                                                       /* HDM_GETITEMRECT */
         int i = (int)wp;
-        if (!lp || i < 0 || i >= (int)d->items.size()) return FALSE;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT)) || i < 0 || i >= (int)d->items.size()) return FALSE;
         *(RECT *)lp = hd_rect(d, i);
         return TRUE;
     }
@@ -1081,13 +1081,16 @@ int next_item(listview *v, int start, UINT flags)
         }
         return best;
     }
+    if (start >= n) return -1;
     for (int i = start < 0 ? 0 : start + step; i >= 0 && i < n; i += step) if (ok(i)) return i;
     return -1;
 }
 int find_item(listview *v, int start, const LVFINDINFOW_ *fi, bool ansi)
 {
-    if (!fi) return -1;
+    if (!fi || !tt_mem_readable(fi, sizeof *fi)) return -1;
     int n = count(v);
+    if (start < -1) start = -1;
+    if (start >= n) { if (!(fi->flags & 0x20 /* LVFI_WRAP */)) return -1; start = -1; }
     std::u16string s = (fi->flags & (0x2 | 0x8)) ? text_in(fi->psz, ansi) : u"";
     for (int k = 0; k < n; k++) {
         int i = start + 1 + k;
@@ -1478,7 +1481,7 @@ void key(listview *v, WPARAM vk)
     case 0x22: nw = cur < 0 ? 0 : cur + pp - (vw == LV_REPORT ? 1 : 0); break;   /* VK_NEXT */
     case 0x20:                                                         /* VK_SPACE */
         if (!valid(v, cur)) return;
-        if (v->ex & LVS_EX_CHECKBOXES) { bool on = ((state_ref(v, cur) & LVIS_STATEIMAGEMASK) >> 12) != 2; for (int k = 0; k < n; k++) if (k == cur || (state_ref(v, k) & LVIS_SELECTED)) set_state(v, k, (on ? 2u : 1u) << 12, LVIS_STATEIMAGEMASK); }
+        if (v->ex & LVS_EX_CHECKBOXES) { bool on = ((state_ref(v, cur) & LVIS_STATEIMAGEMASK) >> 12) != 2; for (int k = 0; !v->dead && k < count(v); k++) if (k == cur || (state_ref(v, k) & LVIS_SELECTED)) set_state(v, k, (on ? 2u : 1u) << 12, LVIS_STATEIMAGEMASK); }
         else if (ctrl && multi) set_state(v, cur, state_ref(v, cur) ^ LVIS_SELECTED, LVIS_SELECTED);
         else set_state(v, cur, LVIS_SELECTED, LVIS_SELECTED);
         return;
@@ -1707,19 +1710,20 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x100D: case 0x1053: return find_item(v, (int)wp, (const LVFINDINFOW_ *)lp, m == 0x100D);   /* LVM_FINDITEMA/W */
     case 0x100E: {                                                                             /* LVM_GETITEMRECT */
         RECT *r = (RECT *)lp;
-        if (!r || !valid(v, (int)wp) || r->left < 0 || r->left > 3) return FALSE;
+        if (!r || !tt_mem_writable(r, sizeof *r) || !valid(v, (int)wp) || r->left < 0 || r->left > 3) return FALSE;
         *r = part(v, (int)wp, r->left);
         return TRUE;
     }
     case 0x100F: case 0x1031: {                                                                /* LVM_SETITEMPOSITION(32) */
         if (!valid(v, (int)wp) || owner_data(v) || (view(v) != LV_ICON && view(v) != LV_SMALLICON)) return FALSE;
+        if (m == 0x1031 && (!lp || !tt_mem_readable((void *)lp, sizeof(POINT)))) return FALSE;
         POINT p = m == 0x1031 ? *(POINT *)lp : POINT{ (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         v->items[wp].pos = { p.x + v->xoff, p.y + v->yoff }; v->items[wp].placed = true;
         update_scroll(v); redraw(v);
         return TRUE;
     }
     case 0x1010: {                                                                             /* LVM_GETITEMPOSITION */
-        if (!lp || !valid(v, (int)wp)) return FALSE;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(POINT)) || !valid(v, (int)wp)) return FALSE;
         RECT b = bounds(v, (int)wp);
         *(POINT *)lp = { b.left, b.top };
         return TRUE;
@@ -1779,7 +1783,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (best >= 0) { RECT b = bounds(v, best); if (rows ? pt->y >= (b.top + b.bottom) / 2 : pt->x >= (b.left + b.right) / 2) im->dwFlags = 1; }
         return best >= 0;
     }
-    case 0x10A9: { RECT r; if (!lp || !mark_rect(v, &r)) return FALSE; *(RECT *)lp = r; return TRUE; }   /* LVM_GETINSERTMARKRECT */
+    case 0x10A9: { RECT r; if (!lp || !tt_mem_writable((void *)lp, sizeof r) || !mark_rect(v, &r)) return FALSE; *(RECT *)lp = r; return TRUE; }   /* LVM_GETINSERTMARKRECT */
     case 0x10AA: { COLORREF o = v->mark_color; v->mark_color = (COLORREF)lp; RECT r; if (mark_rect(v, &r)) invalidate_rect(h, r); return o; }   /* LVM_SETINSERTMARKCOLOR */
     case 0x10AB: return v->mark_color;   /* LVM_GETINSERTMARKCOLOR */
     case 0x1019: case 0x105F: return get_column(v, (int)wp, (LVCOLUMNW_ *)lp, m == 0x1019);  /* LVM_GETCOLUMNA/W */
@@ -1803,7 +1807,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1021: return 0;                                                                     /* LVM_CREATEDRAGIMAGE */
     case 0x1022: {                                                                             /* LVM_GETVIEWRECT */
         RECT *r = (RECT *)lp;
-        if (!r) return FALSE;
+        if (!r || !tt_mem_writable(r, sizeof *r)) return FALSE;
         int n = count(v), vw = view(v);
         if (vw == LV_REPORT) {
             int maxr = 0, maxb = 0;
@@ -1858,7 +1862,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1027: return view(v) == LV_REPORT ? v->top : view(v) == LV_LIST ? v->top * rows_per_column(v) : 0;   /* LVM_GETTOPINDEX */
     case 0x1028: return per_page(v);                                                           /* LVM_GETCOUNTPERPAGE */
     case 0x1029:                                                                               /* LVM_GETORIGIN */
-        if (!lp || view(v) == LV_REPORT || view(v) == LV_LIST) return FALSE;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(POINT)) || view(v) == LV_REPORT || view(v) == LV_LIST) return FALSE;
         *(POINT *)lp = { -v->xoff, -v->yoff };
         return TRUE;
     case 0x102A: if (!valid(v, (int)wp)) return FALSE; redraw(v); return TRUE;                 /* LVM_UPDATE */
@@ -1932,9 +1936,9 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return set_item(v, &c, m == 0x102E);
     }
     case 0x102F: {                                                                             /* LVM_SETITEMCOUNT */
-        if (!owner_data(v)) { v->items.reserve((size_t)wp); return TRUE; }
+        if (!owner_data(v)) { v->items.reserve(std::min<size_t>(wp, 0x10000)); return TRUE; }   /* a hint: never std::terminate on a huge count */
         int n = (int)wp, prev = v->od_count;
-        if (n < 0) return FALSE;
+        if (n < 0 || n > 100000000) return FALSE;   /* od_state holds a UINT per item; shortcut: 400 MB may still abort on i386, store states sparsely to upgrade */
         v->od_count = n; v->od_state.resize((size_t)n, (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u);
         if (v->focus >= n) v->focus = -1;
         if (v->mark >= n) v->mark = -1;
@@ -1963,7 +1967,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1037: return v->ex;                                                                 /* LVM_GETEXTENDEDLISTVIEWSTYLE */
     case 0x1038: {                                                                             /* LVM_GETSUBITEMRECT */
         RECT *r = (RECT *)lp;
-        if (!r || !valid(v, (int)wp) || view(v) != LV_REPORT) return FALSE;
+        if (!r || !tt_mem_writable(r, sizeof *r) || !valid(v, (int)wp) || view(v) != LV_REPORT) return FALSE;
         int sub = r->top, code = r->left;
         if (sub < 0 || (sub > 0 && (size_t)sub >= v->cols.size()) || code < 0 || code > 3) return FALSE;
         *r = sub_rect(v, (int)wp, sub, code == 3 ? 0 : code);
