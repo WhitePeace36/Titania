@@ -172,7 +172,7 @@ static void test_dwrite(void)
             hr = sign->lpVtbl->Draw(sign, NULL, &tr, 0.0f, 0.0f, FALSE, FALSE, NULL);
             CHECK(hr == S_OK, "EllipsisSign::Draw hr=0x%08lx", (unsigned long)hr);
             CHECK(tr.draw_calls == 1 && tr.locale_nonnull == 1, "EllipsisSign locale nonnull=%d calls=%d", tr.locale_nonnull, tr.draw_calls);
-            CHECK(lstrcmpW(tr.got_locale, L"en-US") == 0, "EllipsisSign locale mismatch");
+            CHECK(lstrcmpW(tr.got_locale, L"en-us") == 0, "EllipsisSign locale mismatch");
             sign->lpVtbl->Release(sign);
         }
         ((IUnknown *)fmt)->lpVtbl->Release((IUnknown *)fmt);

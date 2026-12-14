@@ -852,7 +852,7 @@ struct GradientStops final : tt::Com<GradientStops, ID2D1GradientStopCollection1
         for (int i = 0; i < 256; i++) {
             float t = i / 255.f;
             D2D1_COLOR_F c;
-            if (t <= stops.front().position) c = stops.front().color;
+            if (stops.size() == 1 || t <= stops.front().position) c = stops.front().color;   /* a lone NaN stop fails both compares */
             else if (t >= stops.back().position) c = stops.back().color;
             else {
                 size_t k = 1;

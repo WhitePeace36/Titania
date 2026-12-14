@@ -1282,7 +1282,6 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
-    if (n > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     notify(h.get(), 30 /* SENDING_REQUEST */, nullptr, 0);
     if (!tt_http_write(h->req, buf, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD sent = n;
@@ -1560,7 +1559,7 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
     if (!h) return FALSE;
     bool reqh = level & 0x80000000u;
     if (!reqh && (level & 0xFFFF) == 19 /* HTTP_QUERY_STATUS_CODE */ &&
-        (!h->req || !h->req->started || !tt_http_headers_done(h->req))) {
+        (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req))) {
         if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }
@@ -2028,7 +2027,7 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
             return FALSE;
         }
         if (opt == 34) {
-            std::string u = h->req && h->req->started ? tt_http_effective_url(h->req) : h->url;
+            std::string u = h->req && tt_http_is_started(h->req) ? tt_http_effective_url(h->req) : h->url;
             BOOL r = put_string<C>(sizeof(C) == 1 ? ua8(u) : u, buf, len);
             if (r) tt_set_last_error(0);
             return r;
@@ -2739,7 +2738,7 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
     case 0: case ERR(14):   /* ERROR_INTERNET_INCORRECT_PASSWORD */
         if (!e && !(f & FILTER_FOR_ERRORS)) return 0;
         if (!h) return ERROR_INVALID_PARAMETER;
-        if (h->req && h->req->started) {
+        if (h->req && tt_http_is_started(h->req)) {
             long st = tt_http_status(h->req);
             if (st == 401 || st == 407) {
                 TT_TRACE("InternetErrorDlg: no credentials dialog, cancelled\n");
@@ -7854,7 +7853,7 @@ static WINAPI void *tt_HttpWebSocketCompleteUpgrade(void *req, DWORD_PTR ctx)
     href h = get(req);
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (!h->req) { tt_set_last_error(12018u /* ERROR_INTERNET_INCORRECT_HANDLE_TYPE */); return nullptr; }
-    if (!h->req->started || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) {
+    if (!tt_http_is_started(h->req) || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) {
         tt_set_last_error(12019u /* ERROR_INTERNET_INCORRECT_HANDLE_STATE */); return nullptr;
     }
     tt_ws_conn *c = tt_ws_take(h->req);

@@ -5468,6 +5468,7 @@ public:
     StreamSelectTearOff sel_{ this };
     HANDLE worker_ = nullptr;
     bool stop_worker_ = false;
+    bool stopping_ = false;   /* on_stop() joining with lock_ dropped: seeks must not respawn worker_ */
 
     PullSplitterFilter(const GUID &clsid, Kind k)
         : SafeBaseFilter(clsid), kind_(k),
@@ -5972,15 +5973,18 @@ public:
     }
     HRESULT on_stop() override
     {
-        HANDLE th = nullptr;
+        while (stopping_) pthread_cond_wait(&cond_, &lock_);   /* a concurrent Stop() owns the join */
+        if (state_ == State_Stopped) return S_OK;
+        for (auto *op : outs_) if (op->alloc_) op->alloc_->Decommit();   /* a Pause() may have recommitted while we waited */
+        stopping_ = true;
         __atomic_store_n(&stop_worker_, true, __ATOMIC_RELEASE);
-        th = worker_;
-        worker_ = nullptr;
-        if (th) {
+        while (HANDLE th = worker_) {
+            worker_ = nullptr;
             pthread_mutex_unlock(&lock_);
             ds::thread_join(th);
             pthread_mutex_lock(&lock_);
         }
+        stopping_ = false;   /* lock_ held until BaseFilter::Stop sets State_Stopped */
         return S_OK;
     }
 };
@@ -6088,6 +6092,7 @@ static HRESULT split_convert(PullSplitterOutPin *p, LONGLONG *t, const GUID &tf,
 HRESULT WINAPI PullSplitSeeking::ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG src, const GUID *sf)
 {
     if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+    if ((tf && !tt_mem_readable(tf, sizeof(*tf))) || (sf && !tt_mem_readable(sf, sizeof(*sf)))) return E_POINTER;
     GUID dst_f = tf ? *tf : pin_->time_fmt_;
     GUID src_f = sf ? *sf : pin_->time_fmt_;
     if (dst_f == GUID_NULL_ || src_f == GUID_NULL_) return E_INVALIDARG;
@@ -6113,6 +6118,12 @@ HRESULT WINAPI PullSplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG 
 {
     DWORD cm = cf & AM_SEEKING_PositioningBitsMask;
     DWORD sm = sf & AM_SEEKING_PositioningBitsMask;
+    auto bad = [](LONGLONG *p, DWORD m, DWORD f) {
+        if (!p) return false;
+        if ((f & AM_SEEKING_ReturnTime) && !tt_mem_writable(p, sizeof(*p))) return true;
+        return m != AM_SEEKING_NoPositioning && !tt_mem_readable(p, sizeof(*p));
+    };
+    if (bad(cur, cm, cf) || bad(stop, sm, sf)) return E_POINTER;
     if (cm != AM_SEEKING_NoPositioning) {
         if (!cur) return E_POINTER;
         LONGLONG v = 0;
@@ -6147,7 +6158,7 @@ HRESULT WINAPI PullSplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG 
             for (auto *o : snap) if (o->connected()) o->deliver_end_flush();
             {
                 tt::ScopedLock l(pin_->sf_->lock_);
-                if (pin_->sf_->state_ != State_Stopped && !pin_->sf_->worker_) {
+                if (pin_->sf_->state_ != State_Stopped && !pin_->sf_->stopping_ && !pin_->sf_->worker_) {
                     __atomic_store_n(&pin_->sf_->stop_worker_, false, __ATOMIC_RELEASE);
                     pin_->sf_->worker_ = ds::thread_start(PullSplitterFilter::stream_proc, pin_->sf_);
                 }

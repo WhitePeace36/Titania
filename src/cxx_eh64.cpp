@@ -569,7 +569,7 @@ bool read_u8_safe(const BYTE **b, const BYTE *end, BYTE *out)
 }
 bool read_u32_safe(const BYTE **b, const BYTE *end, UINT *out)
 {
-    if ((end && (size_t)(end - *b) < 4) || !tt_peek_u32(*b, out)) return false;
+    if ((end && (*b > end || (size_t)(end - *b) < 4)) || !tt_peek_u32(*b, out)) return false;
     *b += 4;
     return true;
 }

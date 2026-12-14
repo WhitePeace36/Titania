@@ -1184,7 +1184,7 @@ struct tt_ws_conn {
 };
 tt_ws_conn *tt_ws_take(tt_http_req *r)
 {
-    if (!r->started) return nullptr;
+    if (!tt_http_is_started(r)) return nullptr;
     pthread_mutex_lock(&r->mu);
     while (!r->done) pthread_cond_wait(&r->cv, &r->mu);   /* the transfer thread ends right after the handshake */
     pthread_mutex_unlock(&r->mu);
@@ -1371,7 +1371,7 @@ long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
     while (got < n) {
         size_t k = 0;
         pthread_mutex_lock(&r->mu);
-        while (r->body.size() == r->body_pos && !r->done) pthread_cond_wait(&r->cv, &r->mu);
+        while (r->body.size() == r->body_pos && !r->done && (fill || !got)) pthread_cond_wait(&r->cv, &r->mu);
         k = r->body.size() - r->body_pos;
         if (!k) {
             failed = !got && r->done && r->err != TT_HTTP_OK;

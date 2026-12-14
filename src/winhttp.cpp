@@ -1392,7 +1392,7 @@ static WINAPI BOOL tt_WinHttpQueryAuthSchemes(void *r, DWORD *supported, DWORD *
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     if (!supported || !first || !target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!h->req || !h->req->started || !tt_http_headers_done(h->req)) {
+    if (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req)) {
         tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */);
         return FALSE;
     }
@@ -1501,7 +1501,7 @@ static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (opt == 108 /* WINHTTP_OPTION_SERVER_CBT */) {
         tt_http_tls t;
-        if (!h->req || !h->req->started || !tt_http_tls_peer(h->req, t) || t.certs.empty()) {
+        if (!h->req || !tt_http_is_started(h->req) || !tt_http_tls_peer(h->req, t) || t.certs.empty()) {
             tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
             return FALSE;
         }
@@ -1545,7 +1545,7 @@ static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
     if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_http_tls t;
-    bool tls = h->req && h->req->started && tt_http_tls_peer(h->req, t);
+    bool tls = h->req && tt_http_is_started(h->req) && tt_http_tls_peer(h->req, t);
     if (opt == 36 || opt == 151) {   /* no TLS (yet): zero, as Windows */
         if (opt == 36) { DWORD v = tls ? t.bits : 0; memcpy(buf, &v, 4); }
         else { SECURITY_INFO si{}; if (tls) fill_security_info(si, t); memcpy(buf, &si, sizeof si); }
@@ -1725,10 +1725,10 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
         case 12: case 13: return dword(8192);
         case 31: {
             tt_http_tls t;
-            bool tls = h->secure && h->req && h->req->started && tt_http_tls_peer(h->req, t);
+            bool tls = h->secure && h->req && tt_http_is_started(h->req) && tt_http_tls_peer(h->req, t);
             return dword((tls ? (1u | 0x20000000u) : 0u) | h->sec_flags);
         }
-        case 34: { BOOL r = put_wstring(h->req && h->req->started ? tt_http_effective_url(h->req) : h->url, buf, len); if (r) tt_set_last_error(0); return r; }
+        case 34: { BOOL r = put_wstring(h->req && tt_http_is_started(h->req) ? tt_http_effective_url(h->req) : h->url, buf, len); if (r) tt_set_last_error(0); return r; }
         case 58: case 104: case 134: return dword(0);
         case 78: case 108: case 147: case 32: case 36: case 151: { BOOL r = query_tls(h.get(), opt, buf, len); if (r) tt_set_last_error(0); return r; }
         default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
@@ -2203,8 +2203,8 @@ static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
     href h = get(r, K_REQUEST);
     if (!h) return nullptr;
     /* an upgrade request never sent: ERROR_INVALID_OPERATION, as Windows (oracle p14.net.winhttp.ws_upgrade_unsent) */
-    if (h->ws_upgrade && (!h->req || !h->req->started)) { tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */); return nullptr; }
-    if (!h->ws_upgrade || !h->req || !h->req->started || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
+    if (h->ws_upgrade && (!h->req || !tt_http_is_started(h->req))) { tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */); return nullptr; }
+    if (!h->ws_upgrade || !h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
     tt_ws_conn *c = tt_ws_take(h->req);
     if (!c) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
     wsock *ws = new (std::nothrow) wsock;
@@ -3134,7 +3134,7 @@ static WINAPI void *tt_WinHttpProtocolCompleteUpgrade(void *req, DWORD_PTR ctx)
 {
     href h = get(req, K_REQUEST);
     if (!h) return nullptr;
-    if (!h->req || !h->req->started || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) {
+    if (!h->req || !tt_http_is_started(h->req) || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) {
         tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr;
     }
     tt_ws_conn *c = tt_ws_take(h->req);

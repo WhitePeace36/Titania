@@ -2031,3 +2031,9 @@ src/loader_api.cpp        ^(rtl|kernelext|dllpath|loader_reentrant|wave_813|wave
 src/kernelbase_p3_ext.cpp ^(p3_kernel_453|k32conf_584|wave_875|wave_971)\b
 src/actctx.cpp            ^(compat|k32conf_584|core_ntdll_614|crash_sweep_636|followups_589|wave_971)\b
 src/kernel32_vm.cpp       ^(vm|addrspace|wave_949|wave_966|wave_971)\b
+tests/wave_975.c          ^wave_975\b
+src/dshow_classes.cpp     ^(dshow|wave_975)\b
+src/d2d1_internal.h       ^(d2d1|wave_963|wave_975)\b
+src/http.cpp              ^(winhttp|wininet|wave_962|wave_975)\b
+src/winhttp.cpp           ^(winhttp|wave_962|wave_975)\b
+tests/sec_crash_620.c     ^sec_crash_620\b
