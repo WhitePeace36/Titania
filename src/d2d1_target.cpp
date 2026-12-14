@@ -618,6 +618,7 @@ struct RT {
         float em = run->fontEmSize;
         if (!(em > 0) || !(em * max_scale(m) <= 200)) return false;   /* big text: outlines (sharper, rarely repeated) */
         UINT32 n = run->glyphCount;
+        if (!n || n > (1u << 24) || !run->glyphIndices) return false;
         std::vector<float> adv;
         if (!run->glyphAdvances) {
             struct { UINT16 upem, rest[9]; } fm = {};
@@ -692,6 +693,8 @@ struct RT {
     {
         if (!can_draw()) return;
         if (!run || !run->fontFace || !run->glyphCount) return;
+        if (!run->glyphIndices) { set_error(E_INVALIDARG); return; }
+        if (run->glyphCount > (1u << 24)) { set_error(E_OUTOFMEMORY); return; }
         Params p; void *srv, *samp;
         if (!setup_brush(b, p, &srv, &samp)) return;
         if (!run->isSideways && glyph_run_atlas(origin, run, p, srv, samp)) return;

@@ -420,11 +420,18 @@ HRESULT WINAPI Bitmap::Unmap()
 /* ---- gradient stop collections: a 256-texel premultiplied ramp per D3D device ---- */
 HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 gamma, UINT32 extend, GradientStops **out)
 {
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!s || !n || gamma > 1 || extend > 2) return E_INVALIDARG;
-    auto *g = new GradientStops(f);
+    if (!s || !n || n > 65536 || gamma > 1 || extend > 2) return E_INVALIDARG;
+    if (!tt_mem_readable(s, (size_t)n * sizeof(*s))) return E_INVALIDARG;
+    auto *g = new (std::nothrow) GradientStops(f);
+    if (!g) return E_OUTOFMEMORY;
     g->stops.assign(s, s + n);
-    std::stable_sort(g->stops.begin(), g->stops.end(), [](const D2D1_GRADIENT_STOP &a, const D2D1_GRADIENT_STOP &b) { return a.position < b.position; });
+    std::stable_sort(g->stops.begin(), g->stops.end(), [](const D2D1_GRADIENT_STOP &a, const D2D1_GRADIENT_STOP &b) {
+        bool na = std::isnan(a.position), nb = std::isnan(b.position);
+        if (na != nb) return nb;
+        return !na && a.position < b.position;
+    });
     g->gamma = gamma;
     g->extend = extend;
     *out = g;
@@ -455,18 +462,19 @@ ID2D1Brush *brush_clone(const BrushCore &c)
 /* ---- colour contexts ---- */
 HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     std::vector<BYTE> p;
     if (space == D2D1_COLOR_SPACE_CUSTOM) {
-        if (!profile || n < 128 || memcmp(profile + 36, "acsp", 4)) return E_INVALIDARG;   /* no ICC header */
+        if (!profile || n < 128 || n > (256u << 20)) return E_INVALIDARG;   /* no ICC header / oversized */
+        if (!tt_mem_readable(profile, n) || memcmp(profile + 36, "acsp", 4)) return E_INVALIDARG;
         p.assign(profile, profile + n);
         /* documented: the header's model field tells sRGB and scRGB profiles. 'sRGB' is what the usual sRGB profile
          * has there; what Windows takes for scRGB is not documented, so such a profile stays custom */
-        if (!memcmp(profile + 52, "sRGB", 4)) space = D2D1_COLOR_SPACE_SRGB;
+        if (!memcmp(p.data() + 52, "sRGB", 4)) space = D2D1_COLOR_SPACE_SRGB;
     } else if (space > D2D1_COLOR_SPACE_SCRGB) return E_INVALIDARG;   /* the others ignore the profile */
-    *out = new ColorContext(f, space, std::move(p));
-    return S_OK;
+    *out = new (std::nothrow) ColorContext(f, space, std::move(p));
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext **out)
 {

@@ -1156,10 +1156,18 @@ struct Query {
 namespace {
 struct Parser {
     static constexpr int MAX_EXPR_DEPTH = 64;
+    static constexpr size_t MAX_EXPR_NODES = 4096;
     std::vector<Token> t;
     size_t p = 0;
     int depth = 0;
+    size_t nodes = 0;
     Query *q;
+    std::unique_ptr<Expr> make_expr()
+    {
+        if (nodes >= MAX_EXPR_NODES) return nullptr;
+        nodes++;
+        return std::make_unique<Expr>();
+    }
     const Token &peek() { return t[p]; }
     bool kw(const char *k)
     {
@@ -1213,7 +1221,8 @@ struct Parser {
     }
     std::unique_ptr<Expr> value()
     {
-        auto e = std::make_unique<Expr>();
+        auto e = make_expr();
+        if (!e) return nullptr;
         const Token &k = peek();
         if (k.t == T_INT) { e->op = X_INT; e->ival = (int)k.i; p++; }
         else if (k.t == T_STR) { e->op = X_STR; e->sval = k.s; p++; }
@@ -1239,13 +1248,16 @@ struct Parser {
             auto sub = primary();
             depth--;
             if (!sub) return nullptr;
-            auto e = std::make_unique<Expr>(); e->op = X_NOT; e->l = std::move(sub);
+            auto e = make_expr();
+            if (!e) return nullptr;
+            e->op = X_NOT; e->l = std::move(sub);
             return e;
         }
         auto l = value();
         if (!l) return nullptr;
         if (kw("IS")) {
-            auto e = std::make_unique<Expr>();
+            auto e = make_expr();
+            if (!e) return nullptr;
             e->op = kw("NOT") ? X_NOTNULL : X_ISNULL;
             if (!kw("NULL")) return nullptr;
             e->l = std::move(l);
@@ -1255,7 +1267,8 @@ struct Parser {
         for (const char *o : ops)
             if (sym(o)) {
                 if (l->op == X_STR) return nullptr;
-                auto e = std::make_unique<Expr>();
+                auto e = make_expr();
+                if (!e) return nullptr;
                 e->op = X_CMP; e->cmp = ustr(o, o + strlen(o)); e->l = std::move(l); e->r = value();
                 return e->r ? std::move(e) : nullptr;
             }
@@ -1265,7 +1278,9 @@ struct Parser {
     {
         auto l = primary();
         while (l && kw("AND")) {
-            auto e = std::make_unique<Expr>(); e->op = X_AND; e->l = std::move(l); e->r = primary();
+            auto e = make_expr();
+            if (!e) return nullptr;
+            e->op = X_AND; e->l = std::move(l); e->r = primary();
             if (!e->r) return nullptr;
             l = std::move(e);
         }
@@ -1275,7 +1290,9 @@ struct Parser {
     {
         auto l = conj();
         while (l && kw("OR")) {
-            auto e = std::make_unique<Expr>(); e->op = X_OR; e->l = std::move(l); e->r = conj();
+            auto e = make_expr();
+            if (!e) return nullptr;
+            e->op = X_OR; e->l = std::move(l); e->r = conj();
             if (!e->r) return nullptr;
             l = std::move(e);
         }

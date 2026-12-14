@@ -521,15 +521,24 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
         r->f[i].rpos = 0;
         return ERROR_SUCCESS;
     }
-    int fd = upath ? open(upath, O_RDONLY | O_CLOEXEC) : -1;
+    constexpr size_t MAX_STREAM_BYTES = 512u << 20;
+    int fd = upath ? open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
     if (fd < 0) return ERROR_FILE_NOT_FOUND;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_INVALID_DATA; }
+    if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STREAM_BYTES) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
     auto b = std::make_shared<Blob>();
     char buf[65536];
     ssize_t n;
     for (;;) {
         n = read(fd, buf, sizeof buf);
-        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return ERROR_INVALID_DATA;
+        }
         if (n == 0) break;
+        if ((size_t)n > MAX_STREAM_BYTES - b->data.size()) { close(fd); return 14 /* ERROR_OUTOFMEMORY */; }
         b->data.insert(b->data.end(), buf, buf + n);
     }
     close(fd);

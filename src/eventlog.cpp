@@ -532,6 +532,11 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
     bool seq = flags & SEQUENTIAL, seek = flags & SEEK, fwd = flags & FORWARDS, back = flags & BACKWARDS;
     if (seq == seek || fwd == back || (flags & ~15u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!buf || !read || !needed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(read, sizeof(*read)) || !tt_mem_writable(needed, sizeof(*needed)) ||
+        (size && !tt_mem_writable(buf, std::min<size_t>(size, 64u << 20)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     Use u(h);
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -565,6 +570,10 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
         if (out.size() > size - done) {
             if (!done) { *read = 0; *needed = (DWORD)out.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off; return FALSE; }
             break;
+        }
+        if (!tt_mem_writable((uint8_t *)buf + done, out.size())) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
         }
         memcpy((uint8_t *)buf + done, out.data(), out.size());
         done += (DWORD)out.size();
@@ -635,7 +644,7 @@ static WINAPI BOOL tt_ReadEventLogA(HANDLE h, DWORD flags, DWORD off, void *buf,
 /* the pointer first, then the handle (Wine's tests record Windows' order) */
 static BOOL counts(HANDLE h, DWORD *out, bool oldest)
 {
-    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     Use u(h);
     if (!u.e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     LogFile f;

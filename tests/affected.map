@@ -1939,3 +1939,14 @@ src/crypt_cmsg_param.cpp  ^(crypt32|wave_936|wave_954|wave_960)\b
 src/crypt_chain.cpp       ^(crypt32|wave_936|wave_954|wave_960)\b
 src/schannel.cpp          ^(schannel|wave_910|wave_936|wave_943|wave_960)\b
 src/actctx.cpp            ^(sxs|wave_944|wave_960)\b
+
+# Wave 963: Audit #5 P0/P1 hardening in WMI / Direct2D / MSI / EventLog / ESENT
+tests/wave_963.c          ^wave_963\b
+src/wmi.cpp               ^(wmi|wave_936|wave_963)\b
+src/d2d1.cpp              ^(d2d1|d2d1_geom|d2d1_effect|wave_963)\b
+src/d2d1_target.cpp       ^(d2d1|d2d1_geom|d2d1_effect|wave_963)\b
+src/d2d1_list.cpp         ^(d2d1|d2d1_geom|d2d1_effect|wave_963)\b
+src/msi_db.cpp            ^(msi|msi_patch|wave_963)\b
+src/msi_api.cpp           ^(msi|msi_patch|wave_963)\b
+src/eventlog.cpp          ^(eventlog|wave_963)\b
+src/esent.cpp             ^(wave_963)\b

@@ -2522,12 +2522,17 @@ static WINAPI LONG tt_JetEscrowUpdate(ULONG_PTR sesid, ULONG_PTR tableid, ULONG 
 
 static WINAPI LONG tt_JetMakeKey(ULONG_PTR sesid, ULONG_PTR tableid, const void *pvData, ULONG cbData, ULONG grbit)
 {
+    constexpr size_t MAX_JET_KEY_SIZE = 2048;
+    if (cbData > MAX_JET_KEY_SIZE) return JET_errInvalidBufferSize;
     if (cbData && (!pvData || !tt_mem_readable(pvData, cbData))) return JET_errInvalidParameter;
     tt::ScopedLock lk(g_ese_lock);
     if (!find_session(sesid)) return JET_errInvalidSesid;
     auto cit = g_cursors.find(tableid);
     if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
-    if (grbit & 0x00000001u /* JET_bitNewKey */) cit->second->key_buf.clear();
+    bool new_key = (grbit & 0x00000001u /* JET_bitNewKey */) != 0;
+    size_t cur_len = new_key ? 0 : cit->second->key_buf.size();
+    if (cbData > MAX_JET_KEY_SIZE - cur_len) return JET_errInvalidBufferSize;
+    if (new_key) cit->second->key_buf.clear();
     if (cbData) cit->second->key_buf.insert(cit->second->key_buf.end(), (const BYTE *)pvData, (const BYTE *)pvData + cbData);
     cit->second->key_ready = true;
     return JET_errSuccess;

@@ -1345,6 +1345,19 @@ struct expr {
     std::string prop, op, value;
     bool is_str = false;
     std::unique_ptr<expr> lhs, rhs;
+    ~expr()
+    {
+        if (!lhs && !rhs) return;
+        std::vector<std::unique_ptr<expr>> st;
+        if (lhs) st.push_back(std::move(lhs));
+        if (rhs) st.push_back(std::move(rhs));
+        while (!st.empty()) {
+            auto cur = std::move(st.back());
+            st.pop_back();
+            if (cur->lhs) st.push_back(std::move(cur->lhs));
+            if (cur->rhs) st.push_back(std::move(cur->rhs));
+        }
+    }
 };
 struct query {
     std::string cls;
@@ -1434,8 +1447,9 @@ static bool parse_assoc_object_path(const std::string &raw, std::string &cls_out
 
     std::string rest = p.substr(sep + 1);
     if (rest.empty()) return false;
-    size_t pos = 0;
+    size_t pos = 0, nclauses = 0;
     while (pos < rest.size()) {
+        if (++nclauses > 1024) return false;
         while (pos < rest.size() && isspace((unsigned char)rest[pos])) pos++;
         size_t eq = rest.find('=', pos);
         if (eq == std::string::npos) return false;
@@ -1573,7 +1587,14 @@ static query parse_wql(const std::string &q)
     if (i < q.size() && q[i] == ';') { i++; ws(); if (i == q.size()) { r.ok = true; } return r; }
     if (i < q.size()) {
         if (!take_kw("WHERE")) return r;
+        constexpr size_t MAX_WQL_NODES = 4096;
+        size_t nodes = 0;
         bool bad = false;
+        auto new_expr = [&]() -> std::unique_ptr<expr> {
+            if (nodes >= MAX_WQL_NODES) { bad = true; return nullptr; }
+            nodes++;
+            return std::make_unique<expr>();
+        };
         auto parse_primary = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
             if (depth > 64) { bad = true; return nullptr; }
             ws();
@@ -1586,7 +1607,8 @@ static query parse_wql(const std::string &q)
                 i++;
                 return sub;
             }
-            auto c = std::make_unique<expr>();
+            auto c = new_expr();
+            if (!c) return nullptr;
             c->kind = expr::E_CMP;
             c->prop = word();
             if (c->prop.empty()) { bad = true; return nullptr; }
@@ -1646,7 +1668,8 @@ static query parse_wql(const std::string &q)
             if (take_kw("NOT")) {
                 auto sub = self_not(self_not, self_or, depth + 1);
                 if (!sub || bad) { bad = true; return nullptr; }
-                auto n = std::make_unique<expr>();
+                auto n = new_expr();
+                if (!n) return nullptr;
                 n->kind = expr::E_NOT; n->lhs = std::move(sub);
                 return n;
             }
@@ -1658,7 +1681,8 @@ static query parse_wql(const std::string &q)
             while (take_kw("AND")) {
                 auto right = parse_not(parse_not, self_or, depth + 1);
                 if (!right || bad) return nullptr;
-                auto a = std::make_unique<expr>();
+                auto a = new_expr();
+                if (!a) return nullptr;
                 a->kind = expr::E_AND; a->lhs = std::move(left); a->rhs = std::move(right);
                 left = std::move(a);
             }
@@ -1670,7 +1694,8 @@ static query parse_wql(const std::string &q)
             while (take_kw("OR")) {
                 auto right = parse_and(self_or, depth + 1);
                 if (!right || bad) return nullptr;
-                auto o = std::make_unique<expr>();
+                auto o = new_expr();
+                if (!o) return nullptr;
                 o->kind = expr::E_OR; o->lhs = std::move(left); o->rhs = std::move(right);
                 left = std::move(o);
             }
@@ -1765,13 +1790,8 @@ static bool wql_parse_f64(const std::string &val, double &out)
     out = v;
     return true;
 }
-static bool eval_expr(const object &o, const expr *e)
+static bool eval_cmp(const object &o, const expr *e)
 {
-    if (!e) return true;
-    if (e->kind == expr::E_AND) return eval_expr(o, e->lhs.get()) && eval_expr(o, e->rhs.get());
-    if (e->kind == expr::E_OR) return eval_expr(o, e->lhs.get()) || eval_expr(o, e->rhs.get());
-    if (e->kind == expr::E_NOT) return !eval_expr(o, e->lhs.get());
-
     prop sys_p;
     const prop *p = find_prop(o, e->prop);
     if (!p && e->prop.size() >= 2 && e->prop[0] == '_' && e->prop[1] == '_') {
@@ -1848,6 +1868,33 @@ static bool eval_expr(const object &o, const expr *e)
     }
     int cmp = p->n < rv ? -1 : p->n > rv ? 1 : 0;
     return cmp_op_int(e->op, cmp);
+}
+static bool eval_expr(const object &o, const expr *root)
+{
+    if (!root) return true;
+    struct Frame { const expr *e; bool left_done; };
+    std::vector<Frame> st;
+    st.push_back({ root, false });
+    bool res = false;
+    while (!st.empty()) {
+        Frame &f = st.back();
+        const expr *e = f.e;
+        if (!f.left_done) {
+            if (e->kind == expr::E_AND || e->kind == expr::E_OR || e->kind == expr::E_NOT) {
+                f.left_done = true;
+                st.push_back({ e->lhs.get(), false });
+                continue;
+            }
+            st.pop_back();
+            res = eval_cmp(o, e);
+        } else {
+            st.pop_back();
+            if (e->kind == expr::E_NOT) res = !res;
+            else if (e->kind == expr::E_AND) { if (res) st.push_back({ e->rhs.get(), false }); }
+            else /* E_OR */ { if (!res) st.push_back({ e->rhs.get(), false }); }
+        }
+    }
+    return res;
 }
 static bool matches(const object &o, const std::unique_ptr<expr> &where) { return eval_expr(o, where.get()); }
 
@@ -2782,7 +2829,10 @@ public:
     /* ---- IWbemObjectAccess ---- */
     HRESULT WINAPI GetPropertyHandle(LPCWSTR name, LONG *type, LONG *handle) override
     {
-        if (!name || !*name || !handle) return WBEM_E_INVALID_PARAMETER;
+        if (!name || !handle || !tt_mem_writable(handle, sizeof(*handle))) return WBEM_E_INVALID_PARAMETER;
+        if (type && !tt_mem_writable(type, sizeof(*type))) return WBEM_E_INVALID_PARAMETER;
+        size_t nlen = 0;
+        if (!tt_safe_cwcsnlen(name, 4096, &nlen) || nlen == 0) return WBEM_E_INVALID_PARAMETER;
         std::string n = u8(name);
         if (is_system_prop(n)) return WBEM_E_NOT_FOUND;
         pthread_mutex_lock(&lock_);
@@ -2798,7 +2848,10 @@ public:
     }
     HRESULT WINAPI WritePropertyValue(LONG handle, LONG num_bytes, const BYTE *data) override
     {
-        if (num_bytes < 0 || (num_bytes > 0 && !data)) return WBEM_E_INVALID_PARAMETER;
+        constexpr LONG MAX_WMI_PROP_BYTES = 16 << 20;
+        if (num_bytes < 0 || num_bytes > MAX_WMI_PROP_BYTES ||
+            (num_bytes > 0 && (!data || !tt_mem_readable(data, (size_t)num_bytes))))
+            return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         prop *pp = find_by_handle_mut_locked(handle);
         if (!pp) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
@@ -2840,7 +2893,8 @@ public:
     }
     HRESULT WINAPI ReadPropertyValue(LONG handle, LONG buf_size, LONG *num_bytes, BYTE *data) override
     {
-        if (!num_bytes || buf_size < 0 || (buf_size > 0 && !data)) return WBEM_E_INVALID_PARAMETER;
+        if (!num_bytes || !tt_mem_writable(num_bytes, sizeof(*num_bytes)) || buf_size < 0 || (buf_size > 0 && !data))
+            return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         const prop *pp = find_by_handle_locked(handle);
         if (!pp) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
@@ -2851,6 +2905,7 @@ public:
             LONG need = (LONG)((w.size() + 1) * sizeof(WCHAR));
             *num_bytes = need;
             if (buf_size < need || !data) { pthread_mutex_unlock(&lock_); return WBEM_E_BUFFER_TOO_SMALL; }
+            if (!tt_mem_writable(data, (size_t)need)) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
             memcpy(data, w.c_str(), (size_t)need);
             pthread_mutex_unlock(&lock_);
             return S_OK;
@@ -2859,6 +2914,7 @@ public:
         if (need < 0) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_OPERATION; }
         *num_bytes = need;
         if (buf_size < need || !data) { pthread_mutex_unlock(&lock_); return WBEM_E_BUFFER_TOO_SMALL; }
+        if (!tt_mem_writable(data, (size_t)need)) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
         if (need == 1) {
             BYTE v = (BYTE)p.n; memcpy(data, &v, 1);
         } else if (need == 2) {
@@ -2876,7 +2932,7 @@ public:
     }
     HRESULT WINAPI ReadDWORD(LONG handle, DWORD *pdw) override
     {
-        if (!pdw) return WBEM_E_INVALID_PARAMETER;
+        if (!pdw || !tt_mem_writable(pdw, sizeof(*pdw))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         const prop *pp = find_by_handle_locked(handle);
         if (!pp) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
@@ -2908,7 +2964,7 @@ public:
     }
     HRESULT WINAPI ReadQWORD(LONG handle, ULONGLONG *pqw) override
     {
-        if (!pqw) return WBEM_E_INVALID_PARAMETER;
+        if (!pqw || !tt_mem_writable(pqw, sizeof(*pqw))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         const prop *pp = find_by_handle_locked(handle);
         if (!pp) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
@@ -4476,14 +4532,24 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemHiPerfEnum }); }
     HRESULT WINAPI AddObjects(LONG flags, ULONG count, LONG *ids, IWbemObjectAccess **objs) override
     {
-        if (flags != 0 || (count && (!ids || !objs))) return WBEM_E_INVALID_PARAMETER;
+        constexpr ULONG MAX_HIPERF_BATCH = 65536;
+        if (flags != 0 || count > MAX_HIPERF_BATCH || (count && (!ids || !objs))) return WBEM_E_INVALID_PARAMETER;
+        if (count && (!tt_mem_readable(ids, (size_t)count * sizeof(LONG)) ||
+                      !tt_mem_readable(objs, (size_t)count * sizeof(IWbemObjectAccess *))))
+            return WBEM_E_INVALID_PARAMETER;
+        std::vector<LONG> local_ids;
+        std::vector<IWbemObjectAccess *> local_objs;
+        if (count) {
+            local_ids.assign(ids, ids + count);
+            local_objs.assign(objs, objs + count);
+        }
         for (ULONG i = 0; i < count; i++) {
-            if (!objs[i]) return WBEM_E_INVALID_PARAMETER;
+            if (!local_objs[i]) return WBEM_E_INVALID_PARAMETER;
         }
         std::vector<WmiBox<IWbemObjectAccess> *> boxes;
         boxes.reserve(count);
         for (ULONG i = 0; i < count; i++) {
-            WmiBox<IWbemObjectAccess> *b = WmiBox<IWbemObjectAccess>::make(objs[i]);
+            WmiBox<IWbemObjectAccess> *b = WmiBox<IWbemObjectAccess>::make(local_objs[i]);
             if (!b) {
                 for (auto *x : boxes) x->release();
                 return E_OUTOFMEMORY;
@@ -4495,9 +4561,9 @@ public:
         pthread_mutex_lock(&lock_);
         for (ULONG i = 0; i < count; i++) {
             bool dup = false;
-            for (const auto &it : items_) if (it.id == ids[i]) { dup = true; break; }
+            for (const auto &it : items_) if (it.id == local_ids[i]) { dup = true; break; }
             if (dup) { hr = WBEM_E_FAILED; break; }
-            items_.push_back({ ids[i], boxes[i] });
+            items_.push_back({ local_ids[i], boxes[i] });
             added++;
         }
         pthread_mutex_unlock(&lock_);
@@ -4506,12 +4572,16 @@ public:
     }
     HRESULT WINAPI RemoveObjects(LONG flags, ULONG count, LONG *ids) override
     {
-        if (flags != 0 || (count && !ids)) return WBEM_E_INVALID_PARAMETER;
+        constexpr ULONG MAX_HIPERF_BATCH = 65536;
+        if (flags != 0 || count > MAX_HIPERF_BATCH || (count && (!ids || !tt_mem_readable(ids, (size_t)count * sizeof(LONG)))))
+            return WBEM_E_INVALID_PARAMETER;
+        std::vector<LONG> local_ids;
+        if (count) local_ids.assign(ids, ids + count);
         std::vector<WmiBox<IWbemObjectAccess> *> doomed;
         pthread_mutex_lock(&lock_);
         for (ULONG i = 0; i < count; i++) {
             for (auto it = items_.begin(); it != items_.end(); ++it) {
-                if (it->id == ids[i]) { doomed.push_back(it->obj); items_.erase(it); break; }
+                if (it->id == local_ids[i]) { doomed.push_back(it->obj); items_.erase(it); break; }
             }
         }
         pthread_mutex_unlock(&lock_);
@@ -4520,13 +4590,15 @@ public:
     }
     HRESULT WINAPI GetObjects(LONG flags, ULONG count, IWbemObjectAccess **objs, ULONG *returned) override
     {
-        if (flags != 0 || !returned || (count && !objs)) return WBEM_E_INVALID_PARAMETER;
+        if (flags != 0 || !returned || !tt_mem_writable(returned, sizeof(*returned)) || (count && !objs))
+            return WBEM_E_INVALID_PARAMETER;
         std::vector<WmiBox<IWbemObjectAccess> *> snap;
         ULONG n = 0;
         pthread_mutex_lock(&lock_);
         n = (ULONG)items_.size();
         *returned = n;
         if (count < n) { pthread_mutex_unlock(&lock_); return WBEM_E_BUFFER_TOO_SMALL; }
+        if (n && !tt_mem_writable(objs, (size_t)n * sizeof(*objs))) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
         snap.reserve(n);
         for (ULONG i = 0; i < n; i++) { items_[i].obj->retain(); snap.push_back(items_[i].obj); }
         pthread_mutex_unlock(&lock_);

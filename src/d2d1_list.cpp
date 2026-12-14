@@ -129,9 +129,21 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
     struct Block { DWRITE_GLYPH_RUN run; DWRITE_GLYPH_RUN_DESCRIPTION desc; };
     size_t n = run->glyphCount, chars = desc && desc->string ? desc->stringLength : 0, map = desc && desc->clusterMap ? desc->stringLength : 0, loc = 0;
     if (n > (1u << 24) || chars > (1u << 24) || map > (1u << 24)) return E_OUTOFMEMORY;
-    if (desc && desc->localeName) while (desc->localeName[loc++]) {}
-    size_t size = sizeof(Block) + n * (sizeof(DWRITE_GLYPH_OFFSET) + sizeof(FLOAT) + sizeof(UINT16)) + (chars + map + loc) * 2;
-    uint8_t *p = (uint8_t *)malloc(size);
+    if (!tt_mem_readable(run->glyphIndices, n * sizeof(UINT16))) return E_INVALIDARG;
+    if (run->glyphAdvances && !tt_mem_readable(run->glyphAdvances, n * sizeof(FLOAT))) return E_INVALIDARG;
+    if (run->glyphOffsets && !tt_mem_readable(run->glyphOffsets, n * sizeof(DWRITE_GLYPH_OFFSET))) return E_INVALIDARG;
+    if (chars && !tt_mem_readable(desc->string, chars * sizeof(WCHAR))) return E_INVALIDARG;
+    if (map && !tt_mem_readable(desc->clusterMap, map * sizeof(UINT16))) return E_INVALIDARG;
+    if (desc && desc->localeName) {
+        size_t slen = 0;
+        if (!tt_safe_cwcsnlen(desc->localeName, 256, &slen)) return E_INVALIDARG;
+        loc = slen + 1;
+    }
+    uint64_t size64 = (uint64_t)sizeof(Block)
+        + (uint64_t)n * (sizeof(DWRITE_GLYPH_OFFSET) + sizeof(FLOAT) + sizeof(UINT16))
+        + ((uint64_t)chars + map + loc) * sizeof(WCHAR);
+    if (size64 > SIZE_MAX) return E_OUTOFMEMORY;
+    uint8_t *p = (uint8_t *)malloc((size_t)size64);
     if (!p) return E_OUTOFMEMORY;
     blocks.push_back(p);
     Block *k = (Block *)p;
