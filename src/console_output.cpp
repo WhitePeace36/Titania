@@ -785,6 +785,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
         for (size_t dy = 0; dy < rh; dy++)
             memcpy(host + dy * rw, ci + (size_t)(at.Y + dy) * size.X + at.X, rw * sizeof(CHAR_INFO_));
     }
+    bool empty = false;
     {
         tt::ScopedLock l(lock);
         Buffer *b = get(h);
@@ -792,23 +793,27 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
         if (r0 >= b->w) r0 = b->w - 1;
         if (b0 >= b->h) b0 = b->h - 1;
         if (r0 < l0 || b0 < t0) {
-            free(host);
-            r->Right = (short)(want.Left - 1); r->Bottom = (short)(want.Top - 1);
-            return TRUE;
-        }
-        for (int y = t0; y <= b0; y++)
-            for (int x = l0; x <= r0; x++) {
-                CHAR_INFO_ &c = host[(size_t)(y - t0) * rw + (size_t)(x - l0)];
-                Cell &cell = b->at(x, y);
-                if (write) {
-                    WCHAR ch = wide ? c.Char.U : from_ansi_char(c.Char.A);
-                    cell = Cell{ ch, c.Attributes };
-                } else {
-                    if (wide) c.Char.U = cell.ch; else { c.Char.U = 0; c.Char.A = to_ansi_cell(cell.ch); }
-                    c.Attributes = cell.attr;
+            empty = true;
+        } else {
+            for (int y = t0; y <= b0; y++)
+                for (int x = l0; x <= r0; x++) {
+                    CHAR_INFO_ &c = host[(size_t)(y - t0) * rw + (size_t)(x - l0)];
+                    Cell &cell = b->at(x, y);
+                    if (write) {
+                        WCHAR ch = wide ? c.Char.U : from_ansi_char(c.Char.A);
+                        cell = Cell{ ch, c.Attributes };
+                    } else {
+                        if (wide) c.Char.U = cell.ch; else { c.Char.U = 0; c.Char.A = to_ansi_cell(cell.ch); }
+                        c.Attributes = cell.attr;
+                    }
                 }
-            }
-        if (write) draw(b, l0, t0, r0, b0);
+            if (write) draw(b, l0, t0, r0, b0);
+        }
+    }
+    if (empty) {
+        free(host);
+        r->Right = (short)(want.Left - 1); r->Bottom = (short)(want.Top - 1);
+        return TRUE;
     }
     if (!write) {
         size_t copy_w = (size_t)(r0 - l0 + 1), copy_h = (size_t)(b0 - t0 + 1);
@@ -878,17 +883,27 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     if ((share & ~3u) || (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     struct sec_attr_probe { DWORD n; void *sd; BOOL inh; };
     if (sa && !tt_mem_readable(sa, sizeof(sec_attr_probe))) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
-    tt::ScopedLock l(lock);
+    bool inh = sa && tt_sa_inherit(sa);
     int w = 80, hgt = 25;
-    if (primary_buf) { w = primary_buf->w; hgt = primary_buf->h; }
-    else { struct winsize ws = {}; if (isatty(1) && !ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) { w = ws.ws_col; hgt = ws.ws_row; } }
+    {
+        tt::ScopedLock l(lock);
+        if (primary_buf) { w = primary_buf->w; hgt = primary_buf->h; }
+        else { struct winsize ws = {}; if (isatty(1) && !ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) { w = ws.ws_col; hgt = ws.ws_row; } }
+    }
     Buffer *b = new_buffer(w, hgt);
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     b->mode = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;   /* a new buffer's mode: no VT processing (Windows) */
     if (isatty(1)) b->fd = 1; else if (isatty(2)) b->fd = 2;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     o->u.custom.data = b; o->u.custom.destroy = destroy; o->u.custom.kind = CSB_KIND;
-    return tt_handle_alloc_sa(o, sa);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (inh) tt_handle_set_flags(h, 1, 1);
+    return h;
 }
 static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
 {

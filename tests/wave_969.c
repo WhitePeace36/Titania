@@ -42,10 +42,21 @@ static DWORD WINAPI con_reader_thread(void *arg)
     return 0;
 }
 
-static int test_console_input_tty(void)
+static int test_console_input_tty(BOOL null_fd0)
 {
-    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE in = null_fd0
+        ? CreateFileW(L"Z:\\dev\\tty", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL)
+        : GetStdHandle(STD_INPUT_HANDLE);
+    CHECK(in != INVALID_HANDLE_VALUE && in != NULL);
+    if (in == INVALID_HANDLE_VALUE || in == NULL) return 1;
     CHECK(FlushConsoleInputBuffer(in));
+
+    /* GetConsoleMode on input handle with bad pointer must fail cleanly with ERROR_NOACCESS */
+    void *bad = alloc_noaccess_page();
+    SetLastError(0);
+    CHECK(!GetConsoleMode(in, (DWORD *)bad) && GetLastError() == ERROR_NOACCESS);
+    DWORD cmode = 0;
+    CHECK(GetConsoleMode(in, &cmode));
 
     /* Wide: ReadConsoleInputW blocked on empty input woken by WriteConsoleInputW */
     struct con_reader_ctx c = {0};
@@ -54,7 +65,7 @@ static int test_console_input_tty(void)
     HANDLE t = CreateThread(NULL, 0, con_reader_thread, &c, 0, NULL);
     CHECK(t != NULL);
     while (!InterlockedCompareExchange(&c.started, 0, 0)) Sleep(1);
-    Sleep(80); /* let reader enter blocking poll */
+    Sleep(80); /* let reader enter blocking poll (or skip /dev/null EOF onto wfd) */
 
     INPUT_RECORD inj;
     memset(&inj, 0, sizeof inj);
@@ -94,7 +105,34 @@ static int test_console_input_tty(void)
           c.rec.Event.KeyEvent.wVirtualKeyCode == 'Q' &&
           c.rec.Event.KeyEvent.uChar.AsciiChar == 'q');
 
-    if (!fails) printf("WAVE_969 TTY OK\n");
+    /* Two concurrent blocked readers + concurrent Peek/GetNumberOf must not race fd 0 or block */
+    if (!null_fd0) {
+        struct con_reader_ctx c1 = {0}, c2 = {0};
+        c1.in = in; c2.in = in;
+        HANDLE t1 = CreateThread(NULL, 0, con_reader_thread, &c1, 0, NULL);
+        HANDLE t2 = CreateThread(NULL, 0, con_reader_thread, &c2, 0, NULL);
+        CHECK(t1 != NULL && t2 != NULL);
+        while (!InterlockedCompareExchange(&c1.started, 0, 0) || !InterlockedCompareExchange(&c2.started, 0, 0)) Sleep(1);
+        Sleep(80);
+        DWORD nev = 99, peeked = 99;
+        INPUT_RECORD pr;
+        CHECK(GetNumberOfConsoleInputEvents(in, &nev) && nev == 0);
+        CHECK(PeekConsoleInputW(in, &pr, 1, &peeked) && peeked == 0);
+        INPUT_RECORD pair[2];
+        memset(pair, 0, sizeof pair);
+        pair[0].EventType = KEY_EVENT; pair[0].Event.KeyEvent.bKeyDown = TRUE; pair[0].Event.KeyEvent.wRepeatCount = 1;
+        pair[0].Event.KeyEvent.wVirtualKeyCode = 'X'; pair[0].Event.KeyEvent.uChar.UnicodeChar = L'X';
+        pair[1] = pair[0]; pair[1].Event.KeyEvent.wVirtualKeyCode = 'Y'; pair[1].Event.KeyEvent.uChar.UnicodeChar = L'Y';
+        written = 0;
+        CHECK(WriteConsoleInputW(in, pair, 2, &written) && written == 2);
+        CHECK(WaitForSingleObject(t1, 3000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(t2, 3000) == WAIT_OBJECT_0);
+        CloseHandle(t1); CloseHandle(t2);
+        CHECK(c1.ok && c1.got == 1 && c2.ok && c2.got == 1);
+    }
+
+    if (null_fd0) CloseHandle(in);
+    if (!fails) printf(null_fd0 ? "WAVE_969 TTYNULL OK\n" : "WAVE_969 TTY OK\n");
     return fails != 0;
 }
 
@@ -202,6 +240,10 @@ static void test_console_output(void *bad)
     CHECK(!SetConsoleTitleW((const WCHAR *)bad) && GetLastError() == ERROR_NOACCESS);
     SetLastError(0);
     CHECK(!SetConsoleTitleA((const char *)bad) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0);
+    CHECK(!GetConsoleMode(b, (DWORD *)bad) && GetLastError() == ERROR_NOACCESS);
+    DWORD cmode = 0;
+    CHECK(GetConsoleMode(b, &cmode));
 
     /* Prove console_output::lock is still completely healthy on main thread AND another thread */
     CHECK(GetConsoleScreenBufferInfo(b, &info));
@@ -273,6 +315,11 @@ static void test_dirwatch(void *bad)
     CHECK(!ReadDirectoryChangesW(d, sbuf, 4096, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, (OVERLAPPED *)bad, NULL) && GetLastError() == ERROR_NOACCESS);
     SetLastError(0);
     CHECK(!ReadDirectoryChangesW(d, sbuf, 4096, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, (DWORD *)bad, NULL, NULL) && GetLastError() == ERROR_NOACCESS);
+    /* Async ReadDirectoryChangesW ignores lpBytesReturned (bad non-null ret must NOT fail) */
+    ResetEvent(ov.hEvent);
+    CHECK(ReadDirectoryChangesW(d, sbuf, sizeof sbuf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, (DWORD *)bad, &ov, NULL));
+    CHECK(CancelIoEx(d, &ov));
+    CHECK(WaitForSingleObject(ov.hEvent, 3000) == WAIT_OBJECT_0);
 
     /* Async ReadDirectoryChangesW whose guest buffer is VirtualFree'd BEFORE a file change fires */
     void *dyn_buf = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -351,7 +398,8 @@ static void test_imm(void *bad)
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "tty")) return test_console_input_tty();
+    if (argc > 1 && !strcmp(argv[1], "tty")) return test_console_input_tty(FALSE);
+    if (argc > 1 && !strcmp(argv[1], "ttynull")) return test_console_input_tty(TRUE);
 
     void *bad = alloc_noaccess_page();
     test_console_output(bad);

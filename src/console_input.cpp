@@ -219,6 +219,8 @@ void window_event_if_resized()
 int raw_refs = 0;
 struct termios raw_saved;
 bool raw_saved_ok = false;
+bool fd0_busy = false;
+int waiters = 0;
 void raw_tty_acquire_locked()
 {
     if (raw_refs++ != 0) return;
@@ -237,7 +239,7 @@ void raw_tty_release_locked()
 }
 /* read what the terminal has (waiting up to timeout_ms for the first byte) and parse it; called and returns with
  * qlock held, unlocking qlock across blocking poll/read so concurrent WriteConsoleInput wakes us via wake_efd;
- * false: CancelSynchronousIo ended the wait */
+ * only the single thread claiming fd0_busy polls/reads fd 0; false: CancelSynchronousIo ended the wait */
 bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
 {
     ensure_winch();
@@ -247,35 +249,49 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     if (!pending.empty()) parse_pending(true);
     bool had = !queue.empty();
     if (had && timeout_ms != 0) return true;
-    bool poll_fd0 = !(skip_fd0 && *skip_fd0);
-    if (!poll_fd0 && (had || timeout_ms == 0 || wfd < 0)) return true;
-    raw_tty_acquire_locked();
+    bool poll_fd0 = !(skip_fd0 && *skip_fd0) && !fd0_busy;
+    bool wait_wfd = !had && timeout_ms != 0 && wfd >= 0;
+    if (!poll_fd0 && !wait_wfd) return true;
+    if (poll_fd0) fd0_busy = true;
+    if (wait_wfd) waiters++;
+    bool is_tty = false;
+    if (poll_fd0) {
+        raw_tty_acquire_locked();
+        is_tty = raw_saved_ok;
+    }
     pthread_mutex_unlock(&qlock);
 
     struct pollfd pf[2];
     nfds_t nfds = 0;
     if (poll_fd0) pf[nfds++] = { 0, POLLIN, 0 };
-    if (!had && timeout_ms != 0 && wfd >= 0) pf[nfds++] = { wfd, POLLIN, 0 };
+    if (wait_wfd) pf[nfds++] = { wfd, POLLIN, 0 };
     tt::SyncIo sio(!had && timeout_ms);
     int pr = sio.poll(pf, nfds, had ? 0 : timeout_ms);
     if (pr < 0 && errno == ECANCELED) {
         pthread_mutex_lock(&qlock);
-        raw_tty_release_locked();
+        if (wait_wfd) waiters--;
+        if (poll_fd0) {
+            raw_tty_release_locked();
+            fd0_busy = false;
+            if (waiters > 0 || !queue.empty()) signal_wake();
+        }
         return false;
     }
     std::string chunk;
     if (poll_fd0 && pr > 0) {
+        ssize_t n = -1;
         if (pf[0].revents & POLLIN) {
             char buf[256];
-            ssize_t n;
             for (;;) {
                 n = read(0, buf, sizeof buf);
                 if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
                 chunk.append(buf, (size_t)n);
+                if (!is_tty) break;
             }
-        } else if (skip_fd0 && (pf[0].revents & (POLLHUP | POLLERR | POLLNVAL))) {
-            *skip_fd0 = true;
+        }
+        if (chunk.empty() && ((n == 0 && !is_tty) || (pf[0].revents & (POLLHUP | POLLERR | POLLNVAL)))) {
+            if (skip_fd0) *skip_fd0 = true;
         }
     }
 
@@ -308,7 +324,12 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     }
     parse_pending(true);
     window_event_if_resized();
-    raw_tty_release_locked();
+    if (wait_wfd) waiters--;
+    if (poll_fd0) {
+        raw_tty_release_locked();
+        fd0_busy = false;
+        if (waiters > 0 || !queue.empty()) signal_wake();
+    }
     return true;
 }
 

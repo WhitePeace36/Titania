@@ -964,6 +964,7 @@ static WINAPI BOOL tt_GetConsoleMode(HANDLE h, DWORD *m)
 {
     int k = console_kind(h);
     if (!k || !m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_mem_writable(m, sizeof *m)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     extern bool tt_console_buffer_mode(HANDLE h, DWORD *get, const DWORD *set);
     if (k == 'o' && tt_console_buffer_mode(h, m, nullptr)) return TRUE;
     *m = k == 'i' ? console_input_mode : console_output_mode;

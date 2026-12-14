@@ -2199,6 +2199,8 @@ run "wave_969 (Wave 969: Audit #7 P0/P1 Console / DirWatch / Handle Broker / IMM
 if command -v script >/dev/null 2>&1; then
     run "wave_969 tty (Wave 969: concurrent ReadConsoleInput woken by WriteConsoleInput)" "WAVE_969 TTY OK" \
         sh -c 'script -qefc "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_969.exe tty" /dev/null </dev/null'
+    run "wave_969 ttynull (Wave 969: /dev/null fd 0 ReadConsoleInput wake without spinning)" "WAVE_969 TTYNULL OK" \
+        sh -c 'script -qefc "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_969.exe ttynull </dev/null" /dev/null </dev/null'
 else skip "wave_969 tty" "script(1) not installed"; fi
 par_flush
 par_flush_serial

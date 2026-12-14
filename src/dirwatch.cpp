@@ -573,7 +573,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (!filter || (filter & ~0x17Fu) || (len && ((uintptr_t)buf & 3))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (len && (!buf || !tt_mem_writable(buf, len))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (ret && !tt_mem_writable(ret, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!ov && ret && !tt_mem_writable(ret, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
@@ -755,9 +755,13 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     tt_object *ev_rel = nullptr;
     pthread_mutex_lock(&dw_lock);
     watch_register_locked(w);
+    __atomic_add_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
     HANDLE h = tt_handle_alloc(ev);
-    if (h) { notify_handles[ev] = w; __atomic_add_fetch(&notify_count, 1u, __ATOMIC_RELEASE); }
-    else watch_free_locked(w, &comps, &ev_rel);
+    if (h) notify_handles[ev] = w;
+    else {
+        __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
+        watch_free_locked(w, &comps, &ev_rel);
+    }
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     if (ev_rel) tt_object_release(ev_rel);
