@@ -318,7 +318,8 @@ WINAPI void tt_user32::tt_PostQuitMessage(int code)
     tt_thread_wake_msg(q->owner);
 }
 
-static uint64_t now_ms(void) { return tt_monotonic_100ns() / 10000; }
+/* Shared invariant-TSC/CLOCK_BOOTTIME ms clock (WINAPI/ms_abi -> zero XMM6-15 spills in hot PeekMessageW). */
+static uint64_t now_ms(void) { return tt_qpc_fast_100ns() / 10000; }
 
 static void timers_changed_locked(struct tt_msgq *q)
 {
@@ -928,14 +929,17 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
         uint32_t mask = qs ? qs : 0xFFFF;
         if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;
         if (mask & QS_RAWINPUT_) mask |= QS_KEY_ | QS_MOUSEMOVE_ | QS_MOUSEBUTTON_;
+        uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
         if (!(__atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & mask) &&
             !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull &&
             __atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
-            return FALSE;
+            uint64_t now100 = tt_qpc_fast_100ns();
+            if (due == ~0ull || now100 / 10000 < due) {
+                __atomic_store_n(&q->last_pump_100ns, now100, __ATOMIC_RELEASE);
+                return FALSE;
+            }
         }
     }
     return peek_message_w_slow(m, h, a, b, flags);
@@ -1005,9 +1009,10 @@ static __thread bool mw_available;
 static bool msgwait_ready_ex(bool internal)
 {
     struct tt_msgq *q = my_queue();
-    /* Lock-free fast path when no timers exist (queue_wake_bits has no timer side effects):
+    /* Lock-free fast path when no timer is due (queue_wake_bits has no timer side effects):
      * avoids q->lock + ring scan on every MsgWaitForMultipleObjectsEx probe/wakeup. */
-    if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) {
+    uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
+    if (due == ~0ull || now_ms() < due) {
         uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE);
         if (ch & mw_mask) return true;
         bool has_internal = internal && __atomic_load_n(&q->internal_pending, __ATOMIC_ACQUIRE) > 0;
@@ -1060,7 +1065,7 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     DWORD r;
     for (;;) {
         DWORD wait = ms == INFINITE ? INFINITE : (DWORD)(deadline > now_ms() ? deadline - now_ms() : 0);
-        int64_t t = next_unseen_timer_ms(q);
+        int64_t t = wait ? next_unseen_timer_ms(q) : -1;
         bool timer_cut = t >= 0 && (wait == INFINITE || (uint64_t)t < wait);
         if (timer_cut) wait = (DWORD)t;   /* a timer coming due is a new QS_TIMER */
         if (!all && msgwait_ready()) {

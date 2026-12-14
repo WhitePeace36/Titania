@@ -72,6 +72,7 @@ struct tt_wl_child {
 struct attention;
 struct tt_wl_window {
     tt_window *win;
+    char *cached_title;        /* owned UTF-8 title copy (tt_wl_lock): create_roles never reads win->title */
     struct attention *attn;    /* an xdg_activation token on its way for FlashWindow (NULL: none) */
     int attn_requests, attn_sent;   /* test hooks: FlashWindow requests, activate requests made from them */
     struct attention *act;     /* a focus token (with our input serial) on its way for SetForegroundWindow (NULL: none) */

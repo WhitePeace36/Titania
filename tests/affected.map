@@ -1828,3 +1828,15 @@ src/ntdll_syscalls_ext.cpp ^(ntdll_wave4_533|wave_949)\b
 src/kernel32_vm.cpp       ^(vm|addrspace|wave_949)\b
 src/file.cpp              ^(files|wave_949)\b
 src/mfreader.cpp          ^(mfplat|mfwriter|wave_949)\b
+
+# Wave 951: Audit #1/#2 User32/GDI32/Wayland hardening + timer lock-free fast path
+tests/wave_951.c          ^wave_951\b
+src/user32_geom.cpp       ^(user32ext|wave_938|wave_946|wave_951)\b
+src/user32_window.cpp     ^(user32ext|winhier|wave_946|wave_951)\b
+src/user32_ui_ext.cpp     ^(user32ext|wave_951)\b
+src/user32_xproc.cpp      ^(user32ext|xwindow|wave_951)\b
+src/user32_input.cpp      ^(keyboard|wave_944|wave_951)\b
+src/user32_msg.cpp        ^(user32ext|msgqueue|wave_946|wave_951)\b
+src/wayland_surface.cpp   ^(window|gdiwl|wave_951)\b
+src/wayland_internal.h    ^(window|gdiwl|wave_951)\b
+src/gdi.cpp               ^(gdi|wave_898|wave_911|wave_946|wave_951)\b

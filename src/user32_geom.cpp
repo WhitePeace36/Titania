@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+void tt_wl_cache_title(struct tt_wl_window *ww, const char *title);
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags);
 extern "C" void tt_gdi_window_resized(HWND hwnd);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
@@ -12,13 +13,33 @@ static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 
 /* ------------------------------------------------------------------ text */
 
+extern "C" char *tt_user32_dup_title_utf8(tt_window *w)
+{
+    if (!w) return NULL;
+    pthread_mutex_lock(&win_lock);
+    char *u = w->title ? tt_w2u(w->title, -1) : NULL;
+    pthread_mutex_unlock(&win_lock);
+    return u;
+}
+
 /* the stored title (what DefWindowProc does with WM_SETTEXT) */
 void tt_user32::set_title(tt_window *w, const WCHAR *t)
 {
     size_t n = t ? tt_wcslen(t) : 0;
-    WCHAR *c = ((WCHAR*)malloc((n + 1) * 2)); if (t) memcpy(c, t, n * 2); c[n] = 0;
-    free(w->title); w->title = c;
-    if (w->wl) { char *u = tt_w2u(c, -1); tt_wl_set_title(w->wl, u); free(u); }
+    WCHAR *c = (WCHAR *)malloc((n + 1) * 2);
+    if (!c) return;
+    if (t) memcpy(c, t, n * 2);
+    c[n] = 0;
+    char *u = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) ? tt_w2u(c, -1) : NULL;
+    pthread_mutex_lock(&win_lock);
+    WCHAR *old = w->title;
+    w->title = c;
+    struct tt_wl_window *wl = w->wl;
+    if (wl && !u) u = tt_w2u(c, -1);
+    pthread_mutex_unlock(&win_lock);
+    free(old);
+    if (wl && u) tt_wl_cache_title(wl, u);
+    free(u);
     window_event(EVENT_OBJECT_NAMECHANGE_, w);
 }
 /* SetWindowText sends WM_SETTEXT, as on Windows: controls repaint and subclasses see the change.
@@ -38,11 +59,64 @@ static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 }
 /* the stored title (DefWindowProc's WM_GETTEXT / WM_GETTEXTLENGTH) */
 int tt_user32::title_text_w(HWND h, LPWSTR buf, int n)
-{ tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; int l = w->title ? (int)tt_wcslen(w->title) : 0; if (l >= n) l = n - 1; if (!tt_mem_writable(buf, (size_t)(l + 1) * sizeof(WCHAR))) return 0; if (l) memcpy(buf, w->title, (size_t)l * 2); buf[l] = 0; return l; }
+{
+    if (n <= 0 || !buf) return 0;
+    WCHAR small[256];
+    std::vector<WCHAR> heap;
+    const WCHAR *src = small;
+    int l = 0;
+    pthread_mutex_lock(&win_lock);
+    tt_window *w = tt_window_get(h);
+    if (!w) { pthread_mutex_unlock(&win_lock); return 0; }
+    if (w->title) {
+        l = (int)tt_wcslen(w->title);
+        if (l >= n) l = n - 1;
+        if (l > 0) {
+            if (l <= (int)(sizeof(small) / sizeof(small[0]))) memcpy(small, w->title, (size_t)l * sizeof(WCHAR));
+            else { heap.resize((size_t)l); memcpy(heap.data(), w->title, (size_t)l * sizeof(WCHAR)); src = heap.data(); }
+        }
+    }
+    pthread_mutex_unlock(&win_lock);
+    if (!tt_mem_writable(buf, (size_t)(l + 1) * sizeof(WCHAR))) return 0;
+    if (l) memcpy(buf, src, (size_t)l * sizeof(WCHAR));
+    buf[l] = 0;
+    return l;
+}
 int tt_user32::title_text_a(HWND h, LPSTR buf, int n)
-{ tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; char *s = w->title ? tt_w2acp(w->title, -1) : strdup(""); if (!s) return 0; int l = (int)strlen(s); if (l >= n) l = n - 1; if (!tt_mem_writable(buf, (size_t)(l + 1))) { free(s); return 0; } memcpy(buf, s, (size_t)l); buf[l] = 0; free(s); return l; }
-int tt_user32::title_len_w(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? (int)tt_wcslen(w->title) : 0; }
-int tt_user32::title_len_a(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->title) return 0; char *s = tt_w2acp(w->title, -1); int l = (int)strlen(s); free(s); return l; }
+{
+    if (n <= 0 || !buf) return 0;
+    pthread_mutex_lock(&win_lock);
+    tt_window *w = tt_window_get(h);
+    char *s = !w ? NULL : (w->title ? tt_w2acp(w->title, -1) : strdup(""));
+    pthread_mutex_unlock(&win_lock);
+    if (!s) return 0;
+    int l = (int)strlen(s);
+    if (l >= n) l = n - 1;
+    if (!tt_mem_writable(buf, (size_t)(l + 1))) { free(s); return 0; }
+    memcpy(buf, s, (size_t)l);
+    buf[l] = 0;
+    free(s);
+    return l;
+}
+int tt_user32::title_len_w(HWND h)
+{
+    pthread_mutex_lock(&win_lock);
+    tt_window *w = tt_window_get(h);
+    int l = w && w->title ? (int)tt_wcslen(w->title) : 0;
+    pthread_mutex_unlock(&win_lock);
+    return l;
+}
+int tt_user32::title_len_a(HWND h)
+{
+    pthread_mutex_lock(&win_lock);
+    tt_window *w = tt_window_get(h);
+    char *s = w && w->title ? tt_w2acp(w->title, -1) : NULL;
+    pthread_mutex_unlock(&win_lock);
+    if (!s) return 0;
+    int l = (int)strlen(s);
+    free(s);
+    return l;
+}
 /* GetWindowText asks the window (WM_GETTEXT), as Windows does for windows of the calling process:
  * controls such as combo boxes keep their text elsewhere */
 /* another process's window: its stored text, without asking the window (a hung program's title still

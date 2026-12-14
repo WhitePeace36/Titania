@@ -661,17 +661,7 @@ static WINAPI int tt_InternalGetWindowText(HWND hWnd, LPWSTR pString, int cchMax
         return 0;
     }
     if (!pString || cchMaxCount <= 0) return 0;
-    if (!w->title) {
-        if (!tt_mem_writable(pString, sizeof(WCHAR))) return 0;
-        pString[0] = 0;
-        return 0;
-    }
-    size_t len = tt_wcslen(w->title);
-    size_t copy = std::min(len, (size_t)(cchMaxCount - 1));
-    if (!tt_mem_writable(pString, (copy + 1) * sizeof(WCHAR))) return 0;
-    if (copy) memcpy(pString, w->title, copy * sizeof(WCHAR));
-    pString[copy] = 0;
-    return (int)copy;
+    return tt_user32::title_text_w(hWnd, pString, cchMaxCount);
 }
 
 static WINAPI HICON tt_InternalGetWindowIcon(HWND hwnd, UINT iconType)

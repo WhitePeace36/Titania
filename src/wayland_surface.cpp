@@ -1870,7 +1870,7 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
         zxdg_toplevel_decoration_v1_add_listener(ww->deco, &deco_listener, ww);
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
-    if (ww->win && ww->win->title) { char *t = tt_w2u(ww->win->title, -1); xdg_toplevel_set_title(ww->top, t); free(t); }
+    if (ww->cached_title) xdg_toplevel_set_title(ww->top, ww->cached_title);
     ww->fixed_w = ww->fixed_h = 0;   /* a new toplevel has no limits yet */
     size_limits(ww);
     if (ww->fullscreen) {
@@ -1884,10 +1884,27 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
     apply_dialog(ww);
 }
 
+extern "C" char *tt_user32_dup_title_utf8(tt_window *w);
+
+void tt_wl_cache_title(struct tt_wl_window *ww, const char *title)
+{
+    if (!ww) return;
+    char *copy = title ? strdup(title) : NULL;
+    tt_wl_lock();
+    char *old = ww->cached_title;
+    ww->cached_title = copy;
+    bool sent = copy && ww->top != NULL;
+    if (sent) xdg_toplevel_set_title(ww->top, copy);
+    tt_wl_unlock();
+    free(old);
+    if (sent) flush();
+}
+
 struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)calloc(1, sizeof *ww));
     ww->win = w;
+    ww->cached_title = tt_user32_dup_title_utf8(w);
     ww->scale = 1.0;
     ww->gdi_last = -1;
     ww->c_alpha = 255; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;   /* not layered, no region */

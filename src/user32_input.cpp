@@ -416,7 +416,9 @@ static WINAPI HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f)
 }
 static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
 {
-    if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    size_t len = 0;
+    if (!n || !tt_safe_wcsnlen(n, 16, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    if (len >= 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     uint64_t ser = tt_ensure_thread()->serial;
     HANDLE prev = thread_hkl_get(ser);
     bool activate = (f & 0x1 /* KLF_ACTIVATE */) != 0;
@@ -433,11 +435,12 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
 }
 static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
 {
-    if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
-    WCHAR w[16]; int i = 0;
-    for (; n[i] && i < 15; i++) w[i] = (BYTE)n[i];
-    if (n[i]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    w[i] = 0;
+    size_t len = 0;
+    if (!n || !tt_safe_strnlen(n, 1, 16, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    if (len >= 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    WCHAR w[16];
+    for (size_t i = 0; i < len; i++) w[i] = (BYTE)n[i];
+    w[len] = 0;
     return tt_LoadKeyboardLayoutW(w, f);
 }
 static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
@@ -642,6 +645,8 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     POINT old = {}, cur = {};
     bool clamped = false;
     if (r) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(r, sizeof c, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         memcpy(&c, r, sizeof c);
         if (c.left > c.right || c.top > c.bottom) {
             if (__builtin_expect(tt_debug, 0)) log_clip_cursor(&c, false);

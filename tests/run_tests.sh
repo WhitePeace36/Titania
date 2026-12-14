@@ -2162,6 +2162,8 @@ run "wave_948 (Wave 948: P0/P1 concurrency, deadlock & UAF hardening: threadpool
 run "wave_950 (Wave 950: Audit #2 P0 unprobed guest pointer & overflow hardening in Winsock/SD/ACL/CryptoAPI)" "WAVE_950 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_950.exe
 
 run "wave_949 (Wave 949: Audit #1/#2 P0/P1 Pipe FD pin, dead-thread APC, IOCP ref leak, NLS cache, VirtualQuery/File probe & overflow, mfreader CLOEXEC)" "WAVE_949 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_949.exe
+
+run "wave_951 (Wave 951: Audit #1/#2 User32/GDI32/Wayland hardening + timer lock-free fast path)" "WAVE_951 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_951.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

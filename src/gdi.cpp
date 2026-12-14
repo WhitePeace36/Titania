@@ -866,6 +866,10 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
         int max = 1 << bpp;
         colors = clr ? (int)std::min<unsigned>(clr, (unsigned)max) : max;
         const uint8_t *t = base + table;
+        if (usage != 2 && colors > 0 && !tt_mem_readable(t, (size_t)colors * (size_t)entry)) {
+            if (bad_param) *bad_param = true;
+            return false;
+        }
         if (usage == 2) { d->pal[0] = 0; d->pal[1] = 0xFFFFFF; }
         else if (usage == 1) {
             ensure_stock();   /* without a DC (a packed pattern brush): the default palette */
@@ -952,13 +956,14 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
 }
 static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, const void *bits, const BIH *bi, UINT usage)
 {
-    if (!bih || (uintptr_t)bih < 0x10000) return nullptr;
+    if (!bih || (uintptr_t)bih < 0x10000 || !tt_mem_readable(bih, sizeof(DWORD))) return nullptr;
     DWORD bsz = 0;
     memcpy(&bsz, bih, sizeof bsz);
     if (bi && usage > 2 && bsz <= 124) return nullptr;
     LONG w, h;
-    if (bsz == 12) { WORD core[4]; memcpy(core, (const uint8_t *)bih + 4, sizeof core); w = core[0]; h = core[1]; }
+    if (bsz == 12) { if (!tt_mem_readable(bih, 12)) return nullptr; WORD core[4]; memcpy(core, (const uint8_t *)bih + 4, sizeof core); w = core[0]; h = core[1]; }
     else if (bsz >= 40) {
+        if (!tt_mem_readable(bih, sizeof(BIH))) return nullptr;
         BIH hdr; memcpy(&hdr, bih, sizeof hdr);
         if (hdr.biCompression == 4 /* BI_JPEG */ || hdr.biCompression == 5 /* BI_PNG */) return nullptr;
         w = hdr.biWidth; h = hdr.biHeight == INT_MIN ? INT_MAX : hdr.biHeight < 0 ? -hdr.biHeight : hdr.biHeight;
@@ -1005,7 +1010,9 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     memcpy(&bsz, bi, sizeof bsz);
     if (bsz != 12 && !valid_bih_size(bsz)) return 0;
     bool core = bsz == 12;
-    if (!tt_mem_readable(bi, core ? 12 : sizeof(BIH))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t hdr_sz = core ? 12 : sizeof(BIH);
+    if (!tt_mem_readable(bi, hdr_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!tt_mem_writable(bi, hdr_sz)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     WORD cw16[4] = {};
     BIH hdr = {};
     if (core) memcpy(cw16, (const uint8_t *)bi + 4, sizeof cw16);
@@ -1052,7 +1059,9 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         else if (bpp == 1 && b->bpp == 1 && usage == 0) { out.pal[0] = b->pal[0] & 0xFFFFFF; out.pal[1] = b->pal[1] & 0xFFFFFF; }
         else default_color_table((int)bpp, out.pal);
         out.ncolors = nc;
+        int entry = usage == 1 ? 2 : core ? 3 : 4;
         uint8_t *t = (uint8_t *)bi + bsz;
+        if (!tt_mem_writable(t, (size_t)nc * (size_t)entry)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         for (int i = 0; i < nc; i++) {
             uint32_t c = out.pal[i];
             if (usage == 1) { WORD idx = (WORD)i; memcpy(t + i * 2, &idx, 2); }   /* DIB_PAL_COLORS: indexes */
@@ -1092,12 +1101,15 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         memcpy(out.masks, m, 16);
         out.bitfields = true;
     }
+    long long lines = n, off = 0;
+    if (bits) {
+        if (h > 0) { lines = std::min<long long>(lines, H - start); off = 0; }
+        else { off = H - lines - start; if (off < 0) { off = 0; lines = H - start; } }
+        if (lines > 0 && !tt_mem_writable(bits, (size_t)lines * (size_t)stride)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    }
     if (!core) { hdr.biClrUsed = 0; hdr.biClrImportant = 0; if (comp == 0 || comp == 3 || comp == 6) hdr.biSizeImage = (DWORD)(stride64 * H); memcpy(bi, &hdr, sizeof hdr); }
     if (!bits) return 1;
     /* the rows: buffer row j is DIB scan line start + j (bottom-up) or row j + off (top-down) */
-    long long lines = n, off;
-    if (h > 0) { lines = std::min<long long>(lines, H - start); off = 0; }
-    else { off = H - lines - start; if (off < 0) { off = 0; lines = H - start; } }
     std::vector<uint32_t> row((size_t)std::max(b->w, 1));
     int cw = (int)std::min<long long>(b->w, w);
     long long copied = 0;
@@ -1305,10 +1317,14 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         if (!out) return sizeof(LOGPEN_);
         if (n < (int)sizeof(LOGPEN_)) return 0;
         if ((p->style & 0xF) == 5 && n == (int)sizeof(EXTLOGPEN_)) {   /* PS_NULL asked for an EXTLOGPEN: one, 0 wide */
-            EXTLOGPEN_ e = { (DWORD)p->style, 0, 0 /* BS_SOLID */, p->color, 0, 0, { 0 } }; memcpy(out, &e, sizeof e);
+            EXTLOGPEN_ e = { (DWORD)p->style, 0, 0 /* BS_SOLID */, p->color, 0, 0, { 0 } };
+            if (!tt_mem_writable(out, sizeof e)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+            memcpy(out, &e, sizeof e);
             return sizeof e;
         }
-        LOGPEN_ lp = { (UINT)p->style, { p->width, 0 }, p->color }; memcpy(out, &lp, sizeof lp);
+        LOGPEN_ lp = { (UINT)p->style, { p->width, 0 }, p->color };
+        if (!tt_mem_writable(out, sizeof lp)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(out, &lp, sizeof lp);
         return sizeof lp;
     }
     case G_EXTPEN: {
@@ -1316,6 +1332,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         int need = (int)(offsetof(EXTLOGPEN_, elpStyleEntry) + p->user_style.size() * 4);
         if (!out) return need;
         if (n < need) return 0;
+        if (!tt_mem_writable(out, (size_t)need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         EXTLOGPEN_ *e = (EXTLOGPEN_ *)out;
         e->elpPenStyle = (DWORD)p->style; e->elpWidth = (DWORD)p->width; e->elpBrushStyle = (UINT)p->brush_style; e->elpColor = p->color; e->elpHatch = p->hatch;
         e->elpNumEntries = (DWORD)p->user_style.size();
@@ -1329,7 +1346,9 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         auto it = brush_orig_hatch.find(b->handle);
         ULONG_PTR hatch = it != brush_orig_hatch.end() ? it->second : (ULONG_PTR)(intptr_t)b->hatch;
         LOGBRUSH_ lb = { (UINT)b->style, b->color, hatch };
-        memcpy(out, &lb, (size_t)std::min(n, (int)sizeof lb));
+        size_t c = (size_t)std::min(n, (int)sizeof lb);
+        if (!tt_mem_writable(out, c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(out, &lb, c);
         return sizeof lb;
     }
     case G_BITMAP: {
@@ -1346,10 +1365,12 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
                 ds.dsBmih.biCompression = 3 /* BI_BITFIELDS */;
                 ds.dsBitfields[0] = 0x7C00; ds.dsBitfields[1] = 0x03E0; ds.dsBitfields[2] = 0x001F;
             } else memcpy(ds.dsBitfields, b->masks, 12);
+            if (!tt_mem_writable(out, sizeof ds)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
             memcpy(out, &ds, sizeof ds);
             return sizeof ds;
         }
         if (n < (int)sizeof(BITMAP_)) return 0;
+        if (!tt_mem_writable(out, sizeof bm)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         memcpy(out, &bm, sizeof bm);
         return sizeof bm;
     }
@@ -1357,6 +1378,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         gdi_palette *p = static_cast<gdi_palette *>(o);
         if (!out) return 2;
         if (n < 2) return 0;
+        if (!tt_mem_writable(out, 2)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         *(WORD *)out = (WORD)p->entries.size();
         return 2;
     }
@@ -1370,13 +1392,17 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
             if (n <= 0) return 0;
             uint8_t ext[192] = {};   /* EXTLOGFONTA */
             memcpy(ext, &la, sizeof la);
-            int c = std::min(n, (int)sizeof ext); memcpy(out, ext, (size_t)c); return c;
+            int c = std::min(n, (int)sizeof ext);
+            if (!tt_mem_writable(out, (size_t)c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+            memcpy(out, ext, (size_t)c); return c;
         }
         if (!out) return sizeof(LOGFONTW_);
         if (n <= 0) return 0;
         uint8_t ext[320] = {};       /* EXTLOGFONTW */
         memcpy(ext, &f->lf, sizeof(LOGFONTW_));
-        int c = std::min(n, (int)sizeof ext); memcpy(out, ext, (size_t)c); return c;
+        int c = std::min(n, (int)sizeof ext);
+        if (!tt_mem_writable(out, (size_t)c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(out, ext, (size_t)c); return c;
     }
     case G_COLORSPACE:
         return 0;

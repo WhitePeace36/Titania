@@ -4,6 +4,7 @@ extern "C" void tt_clear_real_class(HWND);
 #include "nls.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+void tt_wl_cache_title(struct tt_wl_window *ww, const char *title);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
 extern "C" void tt_shell_window_destroyed(HWND h);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
@@ -757,7 +758,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     { tt_gl_window_destroyed(w->hwnd, false); }   /* its EGL surface, before the Wayland one goes */
     { tt_gdi_window_destroyed(w); }   /* its surface and own DC */
-    if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
+    if (w->wl) { ::tt_wl_cache_title(w->wl, NULL); tt_wl_destroy(w->wl); w->wl = NULL; }
     w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
     tt_wlhints_destroyed(w);
     {
@@ -1347,16 +1348,6 @@ static WINAPI DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
     return (DWORD)w->thread->tid;
 }
 
-static bool title_match(tt_window *w, const void *title, bool unicode)
-{
-    if (title) {
-        WCHAR *t = unicode ? (WCHAR *)title : tt_acp2w(((const char*)title), -1);
-        bool eq = w->title && !wcscmp_ci(w->title, t);
-        if (!unicode) free(t);
-        if (!eq) return false;
-    }
-    return true;
-}
 int tt_user32::wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && tt_upcase16_hot(*a) == tt_upcase16_hot(*b); a++, b++) {} return tt_upcase16_hot(*a) - tt_upcase16_hot(*b); }
 /* FindWindowEx: children of parent (NULL or the desktop: top-level windows; HWND_MESSAGE: message-only
  * windows) after 'after' in z-order */
@@ -1367,20 +1358,42 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
 {
     bool top = !parent || parent == tt_GetDesktopWindow() || parent == HWND_MESSAGE;
     if (!top && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    std::vector<WCHAR> want_title;
+    bool has_title = false;
+    if (title) {
+        if (unicode) {
+            size_t tlen = 0;
+            if (!tt_safe_cwcsnlen((const WCHAR *)title, 0x100000, &tlen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            want_title.assign((const WCHAR *)title, (const WCHAR *)title + tlen + 1);
+        } else {
+            size_t alen = 0;
+            if (!tt_safe_cstrnlen((const char *)title, 0x100000, &alen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+            WCHAR *t = tt_acp2w((const char *)title, -1);
+            if (!t) return NULL;
+            want_title.assign(t, t + tt_wcslen(t) + 1);
+            free(t);
+        }
+        has_title = true;
+    }
     std::vector<HWND> list;
     class_key k(cls, unicode);
+    bool started = !after;
+    HWND matched = NULL;
     pthread_mutex_lock(&win_lock);
     tt_class *found = cls ? find_class(k, true) : nullptr;
     const ATOM want = found ? found->atom : 0;   /* every class of that name */
     if (parent == HWND_MESSAGE) sorted_children(NULL, list, true);
     else if (top || tt_window_get(parent)) sorted_children(top ? NULL : parent, list);
-    pthread_mutex_unlock(&win_lock);
-    bool started = !after;
     for (HWND h : list) {
         if (!started) { started = h == after; continue; }
         tt_window *w = tt_window_get(h);
-        if (w && (!cls || w->cls->atom == want) && title_match(w, title, unicode)) return h;
+        if (w && (!cls || w->cls->atom == want) && (!has_title || (w->title && !wcscmp_ci(w->title, want_title.data())))) {
+            matched = h;
+            break;
+        }
     }
+    pthread_mutex_unlock(&win_lock);
+    if (matched) return matched;
     std::vector<xm_win> others;
     if (top) foreign_toplevels_ex(others, parent == HWND_MESSAGE);
     else foreign_children(parent, others);
