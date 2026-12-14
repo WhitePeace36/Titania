@@ -97,17 +97,25 @@ static EGLDisplay dpy = EGL_NO_DISPLAY;
 static std::vector<pixfmt> fmts;   /* index + 1 = pixel format number */
 static std::unordered_map<HWND, int> win_format;
 
-static void name_for_drivers()
+static pthread_once_t driver_name_once = PTHREAD_ONCE_INIT;
+static void driver_name_init(void)
 {
-    /* Mesa matches drirc <application executable="..."> against this (Wine sets the same) */
+    /* Mesa (OpenGL + Vulkan RADV/ANV/NVK) matches drirc <application executable="...">
+     * against program_invocation_name / program_invocation_short_name (Wine sets the same). */
     if (!tt_main_module || !tt_main_module->unix_path) return;
     const char *e = getenv("TITANIA_GL_EXE_NAME");
     if (e && !strcmp(e, "0")) return;
     char *p = strdup(tt_main_module->unix_path);
+    if (!p) return;
     program_invocation_name = p;
     const char *sl = strrchr(p, '/');
     program_invocation_short_name = (char *)(sl ? sl + 1 : p);
 }
+void tt_set_driver_exe_name(void)
+{
+    pthread_once(&driver_name_once, driver_name_init);
+}
+static void name_for_drivers() { tt_set_driver_exe_name(); }
 
 static void build_formats()
 {

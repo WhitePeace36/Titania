@@ -461,6 +461,8 @@ static bool vk_load(void)
     if (__atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE)) return true;
     pthread_mutex_lock(&vk_lock);
     if (!host_gipa) {
+        extern void tt_set_driver_exe_name(void);   /* opengl.cpp */
+        tt_set_driver_exe_name();
         init_dispatch_tables_locked();
         libvk = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!libvk) libvk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
