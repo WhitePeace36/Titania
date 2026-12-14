@@ -84,7 +84,10 @@ static void test_winsock(BYTE *rw, BYTE *ro, BYTE *na)
     CHECK(WSARecv(srv, straddle, 200, &recvd, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecv ov straddle");
     CHECK(WSARecv(srv, &rwb, 1, &recvd, (DWORD *)ro, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecv sync RO flags");
     CHECK(WSARecv(srv, &rwb, 1, &recvd, (DWORD *)ro, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecv ov RO flags");
+    CHECK(WSARecv(srv, &rwb, 1, &recvd, NULL, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecv sync NULL flags");
+    CHECK(WSARecv(srv, &rwb, 1, &recvd, NULL, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecv ov NULL flags");
     CHECK(WSARecvFrom(srv, &rwb, 1, &recvd, (DWORD *)ro, NULL, NULL, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecvFrom sync RO flags");
+    CHECK(WSARecvFrom(srv, &rwb, 1, &recvd, NULL, NULL, NULL, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecvFrom sync NULL flags");
     CHECK(WSARecvFrom(srv, &rwb, 1, &recvd, (DWORD *)(uintptr_t)0x1000, NULL, NULL, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecvFrom bad flags");
     CHECK(WSARecvFrom(srv, &rwb, 1, (DWORD *)ro, &flags, NULL, NULL, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSARecvFrom ov RO recvd");
 
@@ -289,6 +292,48 @@ static void test_cryptoapi(BYTE *rw, BYTE *ro, BYTE *na)
         CHECK(CryptEncrypt(k, 0, TRUE, 0, buf, &dlen, sizeof buf) && dlen == 32, "CryptEncrypt valid");
         CHECK(CryptDecrypt(k, 0, TRUE, 0, buf, &dlen) && dlen == 16 && memcmp(buf, "0123456789abcdef", 16) == 0, "CryptDecrypt valid");
         CryptDestroyKey(k);
+    }
+
+    /* 4. CryptGetProvParam + RSA key export/getparam/encrypt/decrypt/sign/verify with RO / unmapped pointers */
+    SetLastError(0);
+    CHECK(!CryptGetProvParam(prov, PP_NAME, NULL, (DWORD *)ro, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptGetProvParam RO len");
+    SetLastError(0);
+    CHECK(!CryptGetProvParam(prov, PP_NAME, NULL, (DWORD *)(uintptr_t)0x1000, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptGetProvParam bad len");
+
+    HCRYPTKEY rk = 0;
+    CHECK(CryptGenKey(prov, AT_KEYEXCHANGE, (512u << 16) | CRYPT_EXPORTABLE, &rk) && rk, "CryptGenKey RSA-512");
+    if (rk) {
+        DWORD old = 0;
+        VirtualProtect(ro, 4096, PAGE_READWRITE, &old);
+        *(DWORD *)ro = 64;
+        VirtualProtect(ro, 4096, PAGE_READONLY, &old);
+
+        BYTE rbuf[128] = "rsa test";
+        SetLastError(0);
+        CHECK(!CryptExportKey(rk, 0, PUBLICKEYBLOB, 0, NULL, (DWORD *)ro) && GetLastError() == ERROR_INVALID_PARAMETER, "RSA CryptExportKey RO len");
+        SetLastError(0);
+        CHECK(!CryptGetKeyParam(rk, KP_KEYLEN, NULL, (DWORD *)ro, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "RSA CryptGetKeyParam RO len");
+        SetLastError(0);
+        CHECK(!CryptEncrypt(rk, 0, TRUE, 0, rbuf, (DWORD *)ro, sizeof rbuf) && GetLastError() == ERROR_INVALID_PARAMETER, "RSA CryptEncrypt RO len");
+        SetLastError(0);
+        CHECK(!CryptDecrypt(rk, 0, TRUE, 0, rbuf, (DWORD *)ro) && GetLastError() == ERROR_INVALID_PARAMETER, "RSA CryptDecrypt RO len");
+
+        HCRYPTHASH sh = 0;
+        CHECK(CryptCreateHash(prov, CALG_SHA_256, 0, 0, &sh) && sh, "RSA sign hash");
+        if (sh) {
+            CHECK(CryptHashData(sh, (const BYTE *)"sigmsg", 6, 0), "RSA sign HashData");
+            SetLastError(0);
+            CHECK(!CryptSignHashW(sh, AT_KEYEXCHANGE, NULL, 0, NULL, (DWORD *)ro) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptSignHashW RO len");
+            BYTE sig[64]; DWORD slen = sizeof sig;
+            CHECK(CryptSignHashW(sh, AT_KEYEXCHANGE, NULL, 0, sig, &slen) && slen == 64, "CryptSignHashW valid");
+            SetLastError(0);
+            CHECK(!CryptVerifySignatureW(sh, (const BYTE *)(uintptr_t)0x1000, slen, rk, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptVerifySignatureW bad sig");
+            SetLastError(0);
+            CHECK(!CryptVerifySignatureW(sh, na - 4, slen, rk, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptVerifySignatureW straddle sig");
+            CHECK(CryptVerifySignatureW(sh, sig, slen, rk, NULL, 0), "CryptVerifySignatureW valid");
+            CryptDestroyHash(sh);
+        }
+        CryptDestroyKey(rk);
     }
 
     CryptReleaseContext(prov, 0);

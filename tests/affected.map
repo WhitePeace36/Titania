@@ -1815,5 +1815,7 @@ src/winmm_wave.cpp        ^(winmm|wave_868|wave_944|wave_948)\b
 tests/wave_950.c          ^wave_950\b
 src/ws2_32.cpp            ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
 src/ws2_32_sock.cpp       ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
+src/ws2_32_internal.h     ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
 src/security_sd.cpp       ^(security|wave_943|wave_950)\b
 src/crypto.cpp            ^(crypt32|wave_943|wave_950)\b
+src/crypto_capi_rsa.inc   ^(crypt32|wave_943|wave_950)\b

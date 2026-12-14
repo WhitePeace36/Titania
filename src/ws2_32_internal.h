@@ -346,6 +346,7 @@ void udp_recverr(int fd, int family, bool on);
 int update_interest(tt_sock *s);   /* 0, or the host error arming failed with (arm_failed_locked) */
 bool user_readable(const void *p, size_t n, size_t cap = 1024);
 bool user_writable(void *p, size_t n, size_t cap = 1024);
+bool bufs_ok(const WSABUF *b, DWORD n);
 int waiter_add(tt_sock *s, sock_waiter *w, int fd);
 void waiter_remove(tt_sock *s, sock_waiter *w);
 bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable = true);

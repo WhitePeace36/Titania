@@ -407,7 +407,7 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
 {
     auto p = as_prov(h);
     if (!p) return fail(ERROR_INVALID_PARAMETER);
-    if (!len) return fail(ERROR_INVALID_PARAMETER);
+    if (!len || !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
     auto put = [&](const void *v, DWORD n) { return put_param(v, n, out, len); };
     switch (param) {
     case 4: return put(p->name.c_str(), (DWORD)p->name.size() + 1);                               /* PP_NAME */
@@ -505,7 +505,6 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
         return TRUE;
     }
     case 8: {   /* PP_KEYSET_SEC_DESCR: minimal self-relative SD with Builtin Administrators owner (S-1-5-32-544) */
-        if (!tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         if (!(flags & 0xF /* OWNER|GROUP|DACL|SACL_SECURITY_INFORMATION */)) return fail(NTE_BAD_FLAGS);
         static const BYTE sd[36] = {
             0x01, 0x00, 0x00, 0x80,                         /* Revision=1, Control=SE_SELF_RELATIVE (0x8000) */
@@ -695,7 +694,7 @@ static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWOR
 {
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (e && !as_ckey(e)) return fail(ERROR_INVALID_PARAMETER);
     if (!k->raw_rsa_priv_blob.empty()) {
         if (type == 6 /* PUBLICKEYBLOB */) {
@@ -750,7 +749,7 @@ static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD
 {
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f) return fail(NTE_BAD_FLAGS);
     if (!k->pk && k->raw_rsa_priv_blob.empty()) return sym_CryptGetKeyParam(kk, param, d, l, f);
     DWORD v;
@@ -767,7 +766,7 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
 {
     auto k = as_ckey(kk);
     if (!k || !k->pk) return sym_CryptEncrypt(kk, hh, fin, f, d, l, bl);
-    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     if (k->algid != CALG_RSA_KEYX_) return fail(NTE_BAD_KEY);
     if (!fin) return fail(NTE_BAD_DATA_);
@@ -795,7 +794,7 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
 {
     auto k = as_ckey(kk);
     if (!k || !k->pk) return sym_CryptDecrypt(kk, hh, fin, f, d, l);
-    if (!l || !d) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l) || !d) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
@@ -819,7 +818,7 @@ static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l
 {
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
-    if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (flags & ~(0x1 /* CRYPT_NOHASHOID */ | 0x8 /* CRYPT_X931_FORMAT */)) return fail(NTE_BAD_FLAGS);
     if (spec != AT_KEYEXCHANGE_ && spec != AT_SIGNATURE_) return fail(NTE_BAD_ALGID);
     capi_prov *p = h->prov;
@@ -866,6 +865,7 @@ static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWO
     if (!sig) return fail(ERROR_INVALID_PARAMETER);
     if (flags & ~(0x1 | 0x8)) return fail(NTE_BAD_FLAGS);
     if (n != (rsa_bits(k->pk) + 7) / 8) return fail(NTE_BAD_SIGNATURE__);
+    if (n && !tt_mem_readable(sig, n)) return fail(ERROR_INVALID_PARAMETER);
     if (h->algid == 0x8005 || !capi_start(h.get()) || !capi_hash_finish(h.get())) return fail(NTE_BAD_HASH);
     std::vector<BYTE> s = rev(sig, n);
     auto try_verify = [&](const EVP_MD *md, const unsigned char *dp, size_t dn) -> bool {

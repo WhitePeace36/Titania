@@ -107,6 +107,17 @@ static inline bool user_probe(const void *p, size_t n, size_t cap, bool write)
 }
 bool tt_ws2::user_readable(const void *p, size_t n, size_t cap) { return user_probe(p, n, cap, false); }
 bool tt_ws2::user_writable(void *p, size_t n, size_t cap) { return user_probe(p, n, cap, true); }
+/* validate a WSABUF array before any element is read; n <= 1024 prevents 32-bit size overflow */
+bool tt_ws2::bufs_ok(const WSABUF *b, DWORD n)
+{
+    if (n && !b) { set_wsa(WSAEFAULT); return false; }
+    if (n > 1024) { set_wsa(WSAENOBUFS); return false; }   /* past the host's IOV_MAX */
+    if (n) {
+        size_t sz = (size_t)n * sizeof(WSABUF);
+        if (!user_readable(b, sz, sz)) { set_wsa(WSAEFAULT); return false; }
+    }
+    return true;
+}
 
 /* ------------------------------------------------------------------ address translation */
 
@@ -1374,15 +1385,10 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                            const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
                            WSAOV *ov, void *cb, DWORD *bytes)
 {
+    if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
     if (s->type == SOCK_DGRAM && !tolen && s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (n && !bufs) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (n > 1024) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
-    if (n) {
-        size_t sz = (size_t)n * sizeof(WSABUF);
-        if (!user_readable(bufs, sz, sz)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    }
     if (n > 16) {
         sock_op *op = new_op(owner, ov, cb);
         op->kind = OP_SEND; op->flags = flags;
@@ -1485,14 +1491,9 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
 int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
                            void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes)
 {
+    if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (n && !bufs) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (n > 1024) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
-    if (n) {
-        size_t sz = (size_t)n * sizeof(WSABUF);
-        if (!user_readable(bufs, sz, sz)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    }
     if (n > 16) {
         sock_op *op = new_op(owner, ov, cb);
         op->kind = OP_RECV; op->flags = flags;

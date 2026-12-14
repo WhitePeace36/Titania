@@ -1572,17 +1572,6 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
 
 /* ------------------------------------------------------------------ WSASend/WSARecv */
 
-/* validate a WSABUF array before any element is read; n <= 1024 prevents 32-bit size overflow */
-static bool bufs_ok(const WSABUF *b, DWORD n)
-{
-    if (n && !b) { set_wsa(WSAEFAULT); return false; }
-    if (n > 1024) { set_wsa(WSAENOBUFS); return false; }   /* past the host's IOV_MAX */
-    if (n) {
-        size_t sz = (size_t)n * sizeof(WSABUF);
-        if (!user_readable(b, sz, sz)) { set_wsa(WSAEFAULT); return false; }
-    }
-    return true;
-}
 /* a WSABUF array as host iovecs: up to 16 on the stack, so a send or receive allocates nothing
  * (bug: every WSASend/WSARecv(From) built a std::vector; a huge count aborted the process) */
 struct iov_list {
@@ -1658,10 +1647,6 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
         }
     }
     if (ov) {
-        if (!bufs_ok(bufs, n)) {
-            if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, ov, SOCKET_ERROR, true, 0, wsa_error, dbg_head, dbg_head_n);
-            return SOCKET_ERROR;
-        }
         DWORD local_sent = 0;
         int rc = submit_send_ov(r.o.get(), r.s, bufs, n, (int)(flags & 1), tl ? &ss : nullptr, tl, nullptr, 0, ov, cb, sent ? sent : &local_sent);
         /* Never dereference caller's *sent after submit()/finish(): an IOCP worker may have freed it. */
@@ -1690,17 +1675,17 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!n) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
-    if (flags && !user_writable(flags, sizeof *flags)) return fault();
+    if (!flags || !user_writable(flags, sizeof *flags)) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    int hf = host_rflags(flags ? (int)*flags : 0) & ~MSG_WAITALL;
+    int hf = host_rflags((int)*flags) & ~MSG_WAITALL;
     if (!from_ok(r.s, from, fromlen)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) from = nullptr, fromlen = nullptr;   /* ignored, left untouched */
     if (ov && !r.s->sync_io) {
-        if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
-        if (flags) *flags = 0;
-        return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd));
+        int rc = submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd);
+        if (rc == 0 || wsa_error == WSA_IO_PENDING) *flags = 0;
+        return wsa_ok(rc);
     }
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
@@ -1747,10 +1732,8 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     void *name = r.s->type == SOCK_STREAM ? nullptr : m->name;   /* stream sockets ignore name, like WSARecvFrom */
     int *namelen = name ? &m->namelen : nullptr;
     int hf = host_rflags((int)m->dwFlags) & ~MSG_WAITALL;
-    if (ov) {
-        if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSARecvFrom */
+    if (ov)
         return wsa_ok(submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf, name, namelen, m, ov, cb, recvd));
-    }
     iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
     msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = m->dwBufferCount;
@@ -1791,10 +1774,8 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (m->Control.buf && m->Control.len && !ctl_from_win_buf(m, ctl_stk, sizeof ctl_stk, ctl_heap, &ctl_data, &ctl_len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t tl = 0;
     if (m->name && m->namelen) { tl = addr_in(m->name, m->namelen, &ss); if (!tl) return fault(); }
-    if (ov) {
-        if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSASendTo */
+    if (ov)
         return wsa_ok(submit_send_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
-    }
     iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     ssize_t k = do_sendmsg_raw(r, v.p, (int)m->dwBufferCount, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len);
     if (k < 0) return fail();
