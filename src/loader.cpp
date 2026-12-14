@@ -5476,7 +5476,6 @@ static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id)
     struct Span { uint64_t lo, hi; };
     struct DescSpans { Span iat, ilt, name; };
     std::vector<DescSpans> descs;
-    std::vector<Span> hns;
     uint64_t desc_end = id->VirtualAddress;
     for (uint64_t r = id->VirtualAddress;; r += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
         if (!rva_in(size, r, sizeof(IMAGE_IMPORT_DESCRIPTOR))) return false;
@@ -5494,10 +5493,7 @@ static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id)
             if (!v) break;
             if (!(v >> ord_bit)) {
                 uint64_t hn = (uint64_t)(DWORD)v;
-                if (!rva_in(size, hn, 3)) return false;
-                const uint8_t *hz = (const uint8_t *)memchr(b + hn + 2, 0, size - (size_t)(hn + 2));
-                if (!hz) return false;
-                hns.push_back({ hn, (uint64_t)(hz - b) + 1 });
+                if (!rva_in(size, hn, 3) || !memchr(b + hn + 2, 0, size - (size_t)(hn + 2))) return false;
             }
         }
         uint64_t iat_len = k * sizeof(PE_ULONG_PTR);
@@ -5520,33 +5516,61 @@ static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id)
     Span tls_s = td->Size && rva_in(size, td->VirtualAddress, sizeof(IMAGE_TLS_DIRECTORY_N))
                  ? Span{ td->VirtualAddress, (uint64_t)td->VirtualAddress + sizeof(IMAGE_TLS_DIRECTORY_N) }
                  : Span{ 0, 0 };
-    std::vector<Span> merged;
-    merged.reserve(descs.size());
+    struct IatEntry { uint64_t lo, hi; size_t idx; };
+    std::vector<IatEntry> iats;
+    iats.reserve(descs.size());
     for (size_t i = 0; i < descs.size(); i++) {
         Span iat = descs[i].iat;
         if (iat.lo == iat.hi) continue;
         if (ov(iat, hdr0) || ov(iat, hdr1) || ov(iat, dtab) || ov(iat, tls_s)) return false;
         if (iat.lo != descs[i].ilt.lo && ov(iat, descs[i].ilt)) return false;
-        merged.push_back(iat);
+        iats.push_back({ iat.lo, iat.hi, i });
     }
-    if (merged.empty()) return true;
-    std::sort(merged.begin(), merged.end(), [](Span a, Span b) { return a.lo < b.lo; });
-    size_t w = 0;
-    for (Span s : merged) {
-        if (w && s.lo <= merged[w - 1].hi) merged[w - 1].hi = std::max(merged[w - 1].hi, s.hi);
-        else merged[w++] = s;
+    if (iats.empty()) return true;
+    std::sort(iats.begin(), iats.end(), [](const IatEntry &a, const IatEntry &b) {
+        return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi;
+    });
+    std::vector<uint8_t> iat_dup(descs.size(), 0);
+    std::vector<Span> merged;
+    merged.reserve(iats.size());
+    size_t prev_idx = 0;
+    uint64_t max_hi = 0;
+    for (size_t k = 0; k < iats.size(); k++) {
+        const IatEntry &e = iats[k];
+        if (k && e.lo < max_hi) { iat_dup[e.idx] = 1; iat_dup[prev_idx] = 1; }
+        if (!k || e.hi > max_hi) { max_hi = e.hi; prev_idx = e.idx; }
+        if (!merged.empty() && e.lo <= merged.back().hi) merged.back().hi = std::max(merged.back().hi, e.hi);
+        else merged.push_back({ e.lo, e.hi });
     }
-    merged.resize(w);
     auto hits_iat = [&](Span s) {
-        auto it = std::upper_bound(merged.begin(), merged.end(), s.lo, [](uint64_t x, Span m) { return x < m.hi; });
+        auto it = std::upper_bound(merged.begin(), merged.end(), s.lo, [](uint64_t x, Span sp) { return x < sp.hi; });
         return it != merged.end() && it->lo < s.hi;
     };
+    std::vector<uint64_t> ilt_rvas;
+    ilt_rvas.reserve(descs.size());
     for (size_t i = 0; i < descs.size(); i++) {
         if (hits_iat(descs[i].name)) return false;
-        for (size_t j = 0; j < descs.size(); j++)
-            if (j != i && ov(descs[j].iat, descs[i].ilt)) return false;
+        Span iat = descs[i].iat, ilt = descs[i].ilt;
+        if (iat.lo == iat.hi || iat.lo != ilt.lo) {
+            if (hits_iat(ilt)) return false;
+        } else {
+            if (iat_dup[i] || hits_iat({ iat.hi, ilt.hi })) return false;
+        }
+        if (iat.lo < iat.hi) ilt_rvas.push_back(ilt.lo);
     }
-    for (Span s : hns) if (hits_iat(s)) return false;
+    std::sort(ilt_rvas.begin(), ilt_rvas.end());
+    ilt_rvas.erase(std::unique(ilt_rvas.begin(), ilt_rvas.end()), ilt_rvas.end());
+    for (uint64_t t : ilt_rvas) {
+        for (uint64_t k = 0;; k++) {
+            PE_ULONG_PTR v = *(const PE_ULONG_PTR *)(b + t + k * sizeof(PE_ULONG_PTR));
+            if (!v) break;
+            if (!(v >> ord_bit)) {
+                uint64_t hn = (uint64_t)(DWORD)v;
+                const uint8_t *hz = (const uint8_t *)memchr(b + hn + 2, 0, size - (size_t)(hn + 2));
+                if (!hz || hits_iat({ hn, (uint64_t)(hz - b) + 1 })) return false;
+            }
+        }
+    }
     return true;
 }
 /* whether dll!name is unresolved for the first time in this process: each pair is logged once (review 231 L3: a

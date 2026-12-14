@@ -654,10 +654,26 @@ static inline uint32_t gpa_hash(const char *s)
     for (; *s; s++) { h ^= (unsigned char)*s; h *= 16777619u; }
     return h;
 }
-static inline bool gpa_streq(const char *a, const char *b)   /* inline: strcmp would be a SysV call */
+/* Fault-safe inline helpers for tt_GetProcAddress hot path: zero syscalls, zero SysV calls, zero XMM spills. */
+static inline bool gpa_hash_peek(const char *s, uint32_t *out)
 {
-    while (*a && *a == *b) { a++; b++; }
-    return *a == *b;
+    uint32_t h = 2166136261u;
+    for (;; s++) {
+        uint8_t c = 0;
+        if (!tt_peek_u8(s, &c)) return false;
+        if (!c) { *out = h; return true; }
+        h ^= c; h *= 16777619u;
+    }
+}
+static inline bool gpa_streq_peek(const char *a, const char *b, bool *eq)
+{
+    for (;; a++, b++) {
+        uint8_t cb = 0;
+        if (!tt_peek_u8(b, &cb)) return false;
+        uint8_t ca = (uint8_t)*a;
+        if (ca != cb) { *eq = false; return true; }
+        if (!ca) { *eq = true; return true; }
+    }
 }
 static NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out, bool probe_out);
 
@@ -1126,22 +1142,31 @@ extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
         if (x) {
             uintptr_t v = (uintptr_t)name;
             void *p = NULL;
+            bool faulted = false;
             if (!(v >> 16)) { if (v < GPA_ORDS) p = __atomic_load_n(&x->ords[v], __ATOMIC_ACQUIRE); }
             else {
-                uint32_t hh = gpa_hash(name);
-                for (unsigned i = hh;; i++) {
-                    gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
-                    if (!e) break;
-                    if (e->h == hh && gpa_streq(e->name, name)) { p = e->fn; break; }
+                uint32_t hh = 0;
+                if (!gpa_hash_peek(name, &hh)) {
+                    faulted = true;
+                } else {
+                    for (unsigned i = hh;; i++) {
+                        gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
+                        if (!e) break;
+                        if (e->h == hh) {
+                            bool eq = false;
+                            if (!gpa_streq_peek(e->name, name, &eq)) { faulted = true; break; }
+                            if (eq) { p = e->fn; break; }
+                        }
+                    }
                 }
             }
-            if (p == GPA_NOTFOUND) {
+            if (!faulted && p == GPA_NOTFOUND) {
                 gpa_set_not_found(name);
                 if (__builtin_expect(tt_trace_syscalls, 0))
                     trace_gpa_guest(h, name, NULL, __builtin_return_address(0));
                 return NULL;
             }
-            if (p) {
+            if (!faulted && p) {
                 if (__builtin_expect(tt_trace_syscalls, 0))
                     trace_gpa_guest(h, name, (FARPROC)p, __builtin_return_address(0));
                 return (FARPROC)p;

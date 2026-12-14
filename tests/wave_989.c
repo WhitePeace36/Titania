@@ -577,24 +577,43 @@ static void test_loader_hardening(void)
         }
     }
 
-    /* Bug 6b: GetProcAddress with unterminated string at page edge must not deadlock tt_loader_lock */
+    /* Bug 6b: GetProcAddress with unterminated page-edge & PAGE_NOACCESS pointers (warm fast-path + asm stub + slow-path) */
     {
         BYTE *pages = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(pages != NULL);
         if (pages) {
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
             DWORD oldp = 0;
             CHECK(VirtualProtect(pages + 0x1000, 0x1000, PAGE_NOACCESS, &oldp));
             memset(pages + 0x1000 - 8, 'A', 8);
             const char *edge = (const char *)(pages + 0x1000 - 8);
+            const char *noacc = (const char *)(pages + 0x1000);
 
+            /* Warm gpa_last = kernel32 so tt_GetProcAddress takes the fast path */
+            CHECK(GetProcAddress(k32, "GetCurrentProcessId") != NULL);
+            SetLastError(0);
+            CHECK(GetProcAddress(k32, edge) == NULL && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0);
+            CHECK(GetProcAddress(k32, noacc) == NULL && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0);
+            CHECK(GetProcAddress(k32, (LPCSTR)(uintptr_t)0x10000) == NULL && GetLastError() == ERROR_NOACCESS);
+
+            /* Page-edge "__wine" prefix: faults mid-prefix in tt_gpa_entry64/32 asm stub */
+            memcpy(pages + 0x1000 - 6, "__wine", 6);
+            SetLastError(0);
+            CHECK(GetProcAddress(k32, (const char *)(pages + 0x1000 - 6)) == NULL && GetLastError() == ERROR_NOACCESS);
+
+            /* Native PE DLL (gpa_slow tt_loader_lock path) */
             if (loaded_native) {
+                memset(pages + 0x1000 - 8, 'A', 8);
                 SetLastError(0);
                 CHECK(GetProcAddress(loaded_native, edge) == NULL && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0);
+                CHECK(GetProcAddress(loaded_native, noacc) == NULL && GetLastError() == ERROR_NOACCESS);
             }
-            SetLastError(0);
-            CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), edge) == NULL && GetLastError() == ERROR_NOACCESS);
+
             /* Prove loader lock & gpa lock are still usable */
-            CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetCurrentProcessId") != NULL);
+            CHECK(GetProcAddress(k32, "GetCurrentProcessId") != NULL);
             VirtualFree(pages, 0, MEM_RELEASE);
         }
     }
