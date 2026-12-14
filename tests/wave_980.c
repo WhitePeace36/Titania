@@ -163,6 +163,16 @@ static void test_drawtext_bounds(void)
     CHECK(DrawTextExA(dc, as, INT_MAX, &rc, DT_CALCRECT, NULL) == 0, "DrawTextExA(INT_MAX) should fail");
     CHECK(DrawTextExW(dc, ws, 5, &rc, DT_CALCRECT, NULL) > 0, "valid DrawTextExW failed");
     CHECK(DrawTextExA(dc, as, 5, &rc, DT_CALCRECT, NULL) > 0, "valid DrawTextExA failed");
+
+    /* Read-only DRAWTEXTPARAMS must be rejected without crashing on uiLengthDrawn write */
+    DRAWTEXTPARAMS *ro_p = (DRAWTEXTPARAMS *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (ro_p) {
+        ro_p->cbSize = sizeof(*ro_p);
+        DWORD op = 0;
+        VirtualProtect(ro_p, 4096, PAGE_READONLY, &op);
+        CHECK(DrawTextExW(dc, ws, 5, &rc, DT_CALCRECT, ro_p) == 0, "DrawTextExW(PAGE_READONLY params) should fail");
+        VirtualFree(ro_p, 0, MEM_RELEASE);
+    }
     DeleteDC(dc);
 }
 

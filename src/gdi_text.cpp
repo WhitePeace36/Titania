@@ -2435,7 +2435,7 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
         if (!tt_mem_readable(str, sizeof(WCHAR))) return 0;
         if (str[0]) return lh;
     }
-    if (params && (!tt_mem_readable(params, sizeof *params) || params->cbSize != sizeof *params)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (params && (!tt_mem_writable(params, sizeof *params) || params->cbSize != sizeof *params)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     size_t slen = 0;
     if (n < 0) {
         if (!tt_safe_wcsnlen(str, 16 * 1024 * 1024, &slen)) return 0;
