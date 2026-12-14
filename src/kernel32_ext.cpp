@@ -2243,6 +2243,35 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
         if (!c) return ERROR_NOT_ENOUGH_MEMORY;
         return remote_write(c, pid, pidfd, a, buf, n, done, unprotect);
     }
+    if (!unprotect && n >= 512) {
+        /* Windows MiDoMappedCopy (>= POOL_COPY_BYTES=512): probes target pages before writing so a later
+         * unwritable page returns STATUS_PARTIAL_COPY with writable prefix count without mutating page 0. */
+        uintptr_t end_a = a + n;
+        SIZE_T writable = 0;
+        bool retried_lazy = false;
+        for (uintptr_t cur = a; cur < end_a; ) {
+            vm_region rg;
+            bool ok_q = query_region(0, cur, rg);
+            DWORD bp = ok_q ? (rg.protect & 0xFFu) : 0u;
+            bool can_w = ok_q && rg.state == 0x1000 /* MEM_COMMIT */ && !(rg.protect & 0x100 /* PAGE_GUARD */) &&
+                         (bp == 0x04 || bp == 0x08 || bp == 0x40 || bp == 0x80);
+            if (!can_w) {
+                if (!retried_lazy && tt_lazy_export_dir((const void *)cur, end_a - cur)) {
+                    retried_lazy = true;
+                    continue;
+                }
+                if (writable > 0) {
+                    if (done) *done = writable;
+                    return ERROR_PARTIAL_COPY;
+                }
+                break;
+            }
+            uintptr_t step = (rg.end < end_a ? rg.end : end_a) - cur;
+            if (!step) break;
+            writable += step;
+            cur += step;
+        }
+    }
     if (n || !unprotect) {
         /* one system call: a byte written means a page writable on Windows too (the runtime makes no page writable for a
          * protection that is not), and NtWriteVirtualMemory stops at the first one that is not either (review 179 M1: a

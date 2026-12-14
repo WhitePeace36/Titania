@@ -52,6 +52,7 @@ void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo,
 bool tt_valid_alloc_prot(DWORD p);   /* kernel32_vm.cpp */
 int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi);   /* kernel32_vm.cpp */
 void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
+DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old);   /* kernel32_vm.cpp */
 NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t off, DWORD wp, void *rsec, bool file_backed);   /* kernel32_vm.cpp */
 NTSTATUS tt_vm_unmap_view_preserve(const void *p);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
@@ -61,6 +62,7 @@ namespace {
 constexpr NTSTATUS ST_SUCCESS = 0, ST_OBJECT_NAME_EXISTS = 0x40000000, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005,
     ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017,
     ST_CONFLICTING_ADDRESSES = (NTSTATUS)0xC0000018, ST_NOT_MAPPED_VIEW = (NTSTATUS)0xC0000019, ST_INVALID_VIEW_SIZE = (NTSTATUS)0xC000001F,
+    ST_INVALID_FILE_FOR_SECTION = (NTSTATUS)0xC0000020,
     ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
     ST_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035, ST_SECTION_TOO_BIG = (NTSTATUS)0xC0000040, ST_INVALID_PAGE_PROTECTION = (NTSTATUS)0xC0000045,
     ST_SECTION_PROTECTION = (NTSTATUS)0xC000004E, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB,
@@ -458,11 +460,28 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     return ST_SUCCESS;
 }
 
+/* validate view protection and compute required SECTION_MAP_* handle access (checked before section protection) */
+NTSTATUS view_prot_need(ULONG prot, DWORD *need_out)
+{
+    if (prot & ~0x7FFu) return ST_INVALID_PAGE_PROTECTION;
+    if ((prot & 0x600u) == 0x600u /* PAGE_NOCACHE | PAGE_WRITECOMBINE */) return ST_INVALID_PAGE_PROTECTION;
+    DWORD bp = prot & 0xFFu;
+    if (bp == 1 && (prot & ~0xFFu)) return ST_INVALID_PAGE_PROTECTION;   /* PAGE_NOACCESS + modifiers invalid */
+    switch (bp) {
+    case 1: case 2: case 8: *need_out = 0x4; break;           /* SECTION_MAP_READ */
+    case 4: *need_out = 0x2; break;                            /* SECTION_MAP_WRITE */
+    case 0x10: case 0x20: case 0x80: *need_out = 0x8; break;   /* SECTION_MAP_EXECUTE */
+    case 0x40: *need_out = 0x2 | 0x8; break;                   /* SECTION_MAP_WRITE | SECTION_MAP_EXECUTE */
+    default: return ST_INVALID_PAGE_PROTECTION;
+    }
+    return ST_SUCCESS;
+}
 /* a view's FILE_MAP_* access for a page protection, if the section allows it */
 NTSTATUS view_access(ULONG prot, ULONG sec, DWORD *access)
 {
     bool exec_sec = sec == 0x10 || sec == 0x20 || sec == 0x40 || sec == 0x80, write_sec = sec == 4 || sec == 0x40;
-    switch (prot) {
+    switch (prot & 0xFFu) {
+    case 1: *access = 0; break;
     case 2: *access = 4; break;
     case 4: if (!write_sec) return ST_SECTION_PROTECTION; *access = 2; break;
     case 8: *access = 1; break;
@@ -596,10 +615,12 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     pid_t pid = 0;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     if (offset & 0xFFFF || ((uintptr_t)*base & 0xFFFF)) return ST_MAPPED_ALIGNMENT;
-    /* Windows accepts SEC_NO_CHANGE (self-remapping protectors), MEM_DIFFERENT_IMAGE_BASE_OK, MEM_DOS_LIM, SEC_LARGE_PAGES */
-    if (alloc_type & ~(0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
+    /* Windows accepts SEC_NO_CHANGE, MEM_DIFFERENT_IMAGE_BASE_OK, MEM_DOS_LIM, SEC_LARGE_PAGES, and low 6-bit NUMA preferred node */
+    if (alloc_type & ~(0x3Fu | 0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
                        0x20000000u /* MEM_LARGE_PAGES */ | MEM_DOS_LIM | SEC_LARGE_PAGES | 0x4000u /* MEM_REPLACE_PLACEHOLDER */))
         return ST_INVALID_PARAMETER;
+    if ((alloc_type & 0x2000u /* MEM_RESERVE */) && !o->u.mapping.rsec) return ST_INVALID_PARAMETER;
+    if (*size && commit > *size) return ST_INVALID_PARAMETER;
     /* MEM_REPLACE_PLACEHOLDER: a data view over exactly one placeholder at base, here (tt_vm_map_placeholder_view) */
     const bool replace_ph = (alloc_type & 0x4000) != 0;
     if (replace_ph && !*base) return ST_INVALID_PARAMETER;
@@ -607,22 +628,22 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     uint64_t total = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE), limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
     if (offset >= total || (*size && (offset + *size > limit || offset + *size < offset))) return ST_INVALID_VIEW_SIZE;
     DWORD access = 0x4 /* FILE_MAP_READ */;
+    DWORD need = 0x4 /* SECTION_MAP_READ */;
     /* an image view gets each section's own protection whatever the caller asks (the loader maps PAGE_EXECUTE
      * image sections with PAGE_READWRITE views): no check of the view's protection against the section's */
     if (!(o->u.mapping.prot & SEC_IMAGE)) {
+        if (NTSTATUS st = view_prot_need(prot, &need)) return st;
+        DWORD granted = tt_handle_access(sec);
+        if (granted && (granted & need) != need) return ST_ACCESS_DENIED;
         if (NTSTATUS st = view_access(prot, o->u.mapping.prot & 0xFF, &access)) return st;
-    } else if (prot == 0x10 || prot == 0x20 || prot == 0x40 || prot == 0x80) {
-        access = 0x20 /* FILE_MAP_EXECUTE */;
-    }
-    DWORD granted = tt_handle_access(sec);
-    if (granted) {
-        DWORD need = 0;
-        if (access & 0x2 /* FILE_MAP_WRITE */) need |= 0x2 /* SECTION_MAP_WRITE */;
-        if (access & 0x4 /* FILE_MAP_READ */) need |= 0x4 /* SECTION_MAP_READ */;
-        if ((access & 0x1 /* FILE_MAP_COPY */) && !(access & 0x2)) need |= 0x4 /* SECTION_MAP_READ */;
-        if (access & 0x20 /* FILE_MAP_EXECUTE */) need |= 0x8 /* SECTION_MAP_EXECUTE */;
-        if (!need) need = 0x4 /* SECTION_MAP_READ */;
-        if ((granted & need) != need) return ST_ACCESS_DENIED;
+    } else {
+        DWORD bp = prot & 0xFFu;
+        if (bp == 0x10 || bp == 0x20 || bp == 0x40 || bp == 0x80) {
+            access = 0x20 /* FILE_MAP_EXECUTE */;
+            need = 0x8 /* SECTION_MAP_EXECUTE */;
+        }
+        DWORD granted = tt_handle_access(sec);
+        if (granted && (granted & need) != need) return ST_ACCESS_DENIED;
     }
     if (!*size && total - offset > (uint64_t)(SIZE_MAX - 0xFFFF)) return ST_NO_MEMORY;
     if (*size > SIZE_MAX - 0xFFF) return ST_NO_MEMORY;
@@ -653,6 +674,10 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (!p) return err == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(err);
     if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(p);
     SIZE_T mapped_sz = page_up(n);
+    if ((prot & 0x100u /* PAGE_GUARD */) && !o->u.mapping.rsec && !(o->u.mapping.prot & SEC_IMAGE)) {
+        DWORD old_p = 0;
+        tt_virtual_protect(p, mapped_sz, prot, &old_p);
+    }
     *base = p; *size = mapped_sz;
     if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base (or offset > 0): STATUS_IMAGE_NOT_AT_BASE */
         if (offset > 0) return ST_IMAGE_NOT_AT_BASE;
@@ -775,7 +800,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     if (!(attrs & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_FILE))) return finish(ST_INVALID_PARAMETER_6);
     if (!valid_section_prot(prot)) return finish(ST_INVALID_PAGE_PROTECTION);
     if (attrs & SEC_IMAGE) {   /* an image section of a PE file: kernel32's CreateFileMapping(SEC_IMAGE) (file_map.cpp) */
-        if (!file) return finish(ST_INVALID_PARAMETER);
+        if (!file) return finish(ST_INVALID_FILE_FOR_SECTION);
         if (is_pseudo_handle(file, true)) return finish(ST_OBJECT_TYPE_MISMATCH);
         tt::Ref f = tt::handle(file, 0);
         if (!f) return finish(ST_INVALID_HANDLE);
@@ -816,7 +841,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     /* PAGE_EXECUTE: the loader's image sections only (bug, review 240 L1: kernel32 refused it, STATUS_INVALID_PARAMETER) */
     if (prot == 0x10) return finish(ST_INVALID_PAGE_PROTECTION);
     uint64_t size = max ? (uint64_t)max_val : 0;
-    if (max && max_val < 0) return finish(ST_INVALID_PARAMETER);
+    if (max && max_val < 0) return finish(ST_SECTION_TOO_BIG);
     if (file) {
         if (is_pseudo_handle(file, true)) return finish(ST_OBJECT_TYPE_MISMATCH);
         tt::Ref f = tt::handle(file, 0);
@@ -1035,7 +1060,7 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
     void *want = local_base;
     SIZE_T wsz = local_size;
     uintptr_t hi = 0;
-    NTSTATUS st = (inherit != 1 && inherit != 2) ? ST_INVALID_PARAMETER_8 :
+    NTSTATUS st = (inherit != 1 && inherit != 2) ? ST_INVALID_PARAMETER :
                   !zero_bits_limit(zero_bits, &hi) ? ST_INVALID_PARAMETER :
                   map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot, hi, commit);
     /* CommitSize: the first pages of a SEC_RESERVE section's view come out committed (up to the view's size; other

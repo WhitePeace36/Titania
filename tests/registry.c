@@ -2564,7 +2564,7 @@ static void test_keys_588b(void)
             oa.root = k; oa.attrs = 0x40;
             NAME("target");
             h = NULL; r = open_ex(&h, KEY_READ, &oa, 0x10000);
-            CHECK(r == (LONG)0xC000000D && !h, "NtOpenKeyEx opt 0x10000 %lx", r);
+            CHECK(r == (LONG)0xC00000F2 && !h, "NtOpenKeyEx opt 0x10000 %lx", r);
         }
     }
 

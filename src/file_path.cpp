@@ -325,6 +325,10 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
     if (int k = device_attrs(p)) return k == TT_PATH_DEVICE ? FILE_ATTRIBUTE_ARCHIVE : INVALID_FILE_ATTRIBUTES;
+    if (!strncmp(p, "\\\\.\\", 4) && !strchr(p + 4, '\\') && !strchr(p + 4, '/')) {
+        char dev[8];
+        if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_FILE_ATTRIBUTES; }
+    }
     char *u = nullptr;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return INVALID_FILE_ATTRIBUTES; }
     struct stat st; DWORD rp; bool is_file_link = false;
@@ -375,14 +379,19 @@ static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUT
 {
     if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    if (!d || !tt_mem_writable(d, sizeof(*d))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (int k = device_attrs(p)) {
-        if (k != TT_PATH_DEVICE) return FALSE;
-        memset(d, 0, sizeof *d); d->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-        return TRUE;
+        if (k == TT_PATH_DEVICE) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
-    char *u = tt_win_to_unix(p); struct stat st; DWORD rp; struct timespec birth;
+    if (!strncmp(p, "\\\\.\\", 4) && !strchr(p + 4, '\\') && !strchr(p + 4, '/')) {
+        char dev[8];
+        if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
+    char *u = nullptr;
+    if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return FALSE; }
+    struct stat st; DWORD rp; struct timespec birth;
     if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
+    if (!d || !tt_mem_writable(d, sizeof(*d))) { free(u); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u) | rp; free(u);
     unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
     d->nFileSizeHigh = (DWORD)(st.st_size >> 32); d->nFileSizeLow = (DWORD)st.st_size;

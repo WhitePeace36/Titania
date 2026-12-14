@@ -261,6 +261,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
 }
 static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc)
 {
+    if (share & ~7u) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
     /* a successful open reports 0 (ERROR_ALREADY_EXISTS where the path below says so), device opens (NUL, console,
      * pipes, mailslots, HID, COM, disks) included: Windows sets it after every NtCreateFile success */
     tt_set_last_error(0);
@@ -401,7 +402,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (existed && S_ISDIR(st.st_mode)) {
         /* without FILE_FLAG_BACKUP_SEMANTICS CreateFile opens non-directories only (STATUS_FILE_IS_A_DIRECTORY) */
         if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) { free(up); set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC00000BA); return INVALID_HANDLE_VALUE; }
-        if (disp == CREATE_NEW) { free(up); set_file_err(ERROR_FILE_EXISTS, (NTSTATUS)0xC0000035); return INVALID_HANDLE_VALUE; }
+        if (disp == CREATE_NEW || disp == CREATE_ALWAYS) { free(up); set_file_err(ERROR_FILE_EXISTS, (NTSTATUS)0xC0000035); return INVALID_HANDLE_VALUE; }
+        if (disp == TRUNCATE_EXISTING) { free(up); set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
         int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, up); o->u.file.is_dir = true; free(up);

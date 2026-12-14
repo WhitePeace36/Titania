@@ -323,7 +323,7 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *b
     (void)hist; bool k = false;
     DWORD64 b = 0;
     RUNTIME_FUNCTION *fe = lookup_entry(pc, &b, &k);
-    if (base && (fe || b || !k)) *base = b;
+    if (base && (fe || b)) *base = b;
     return fe;
 }
 

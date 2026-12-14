@@ -2946,6 +2946,10 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             *out = nullptr;
             return imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
         }
+        if (want & 0x0CE0FC00u) {
+            *out = nullptr;
+            return ERROR_ACCESS_DENIED;
+        }
         if ((want & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
             *out = nullptr;
             return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
@@ -2987,6 +2991,11 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (cr.mach) find_key(cr.mach, sub, view, false, opt, &m, &created);
         if (u || m) {
             if (create && (opt & REG_OPTION_CREATE_LINK)) { *out = nullptr; return ERROR_ALREADY_EXISTS; }
+            if (!create && (opt & REG_OPTION_BACKUP_RESTORE) && tt_reg_depth > 0 && tt_reg_app &&
+                !tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */)) {
+                *out = nullptr;
+                return ERROR_ACCESS_DENIED;
+            }
             if (LONG e = grant(u ? u : m, false, &g)) { *out = nullptr; return e; }
             if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
             *out = new_cr_handle(u, m, view, g);
@@ -3002,6 +3011,9 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         return ERROR_SUCCESS;
     }
     r = find_key(p, sub, view, create, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls);
+    if (!r && !create && (opt & REG_OPTION_BACKUP_RESTORE) && tt_reg_depth > 0 && tt_reg_app &&
+        !tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */))
+        r = ERROR_ACCESS_DENIED;
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
@@ -4507,7 +4519,7 @@ LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const u16 *cls, DWORD opt, 
     if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER;
     opt = (opt & ~(DWORD)REG_OPTION_OPEN_LINK) | (open_link ? REG_OPTION_OPEN_LINK : 0);
     if (cls) return create_key_sa(root, sub, *cls, opt | (parent_there ? OPT_NO_PARENTS : 0), sam, sa, out, disp);
-    return open_key(root, sub, !*sub /* a handle of its own, also for a root key */, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+    return open_key(root, sub, !*sub /* a handle of its own, also for a root key */, out, nullptr, opt, sam);
 }
 /* ... "\REGISTRY" itself */
 LONG tt_reg_open_top(DWORD sam, HANDLE *out)

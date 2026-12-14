@@ -221,7 +221,7 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     }
     HANDLE null_h = nullptr;
     memcpy(out, &null_h, sizeof null_h);
-    if (flags & ~0x7Fu) return (NTSTATUS)0xC00000F5u;   /* STATUS_INVALID_PARAMETER_7 */
+    if (TT_64 && (flags & ~0x7Fu)) return (NTSTATUS)0xC00000F5u;   /* STATUS_INVALID_PARAMETER_7 */
     ULONG oa_attrs = 0;
     if (oa) {
         if (probe_oa) {
@@ -232,7 +232,7 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
             oa_attrs = oa->Attributes;
         }
     }
-    struct out_attr { void *val; SIZE_T *ret; bool is_cid; };
+    struct out_attr { void *val; SIZE_T *ret; SIZE_T sz; bool is_cid; };
     out_attr outs[8];
     size_t nouts = 0;
     bool want_cid = false, want_teb = false;
@@ -240,29 +240,50 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
         if (probe_attr && !tt_probe_read_range(attrs, sizeof(SIZE_T), &pst)) return pst;
         SIZE_T total_len = 0;
         memcpy(&total_len, &attrs->TotalLength, sizeof total_len);
-        if (total_len < sizeof(SIZE_T)) return ST_INVALID_PARAMETER;
+        if (total_len < sizeof(SIZE_T) + sizeof(PS_ATTRIBUTE) ||
+            (total_len - sizeof(SIZE_T)) % sizeof(PS_ATTRIBUTE) != 0)
+            return ST_INVALID_PARAMETER;
         size_t nattrs = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
         size_t probe_bytes = sizeof(SIZE_T) + nattrs * sizeof(PS_ATTRIBUTE);
         if (probe_attr && !tt_probe_read_range(attrs, probe_bytes, &pst)) return pst;
         for (size_t i = 0; i < nattrs; i++) {
             PS_ATTRIBUTE a;
             memcpy(&a, (const uint8_t *)attrs + sizeof(SIZE_T) + i * sizeof(PS_ATTRIBUTE), sizeof a);
-            if (a.Attribute == 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */ && a.Size >= sizeof(CLIENT_ID_)) {
+            if (a.Attribute == 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */) {
+                if (TT_64 ? (a.Size != sizeof(CLIENT_ID_)) : (a.Size == 0)) return ST_INVALID_PARAMETER;
+                SIZE_T cpsz = a.Size < sizeof(CLIENT_ID_) ? a.Size : sizeof(CLIENT_ID_);
                 if (probe_attr) {
-                    if (!tt_probe_write_range(a.ValuePtr, sizeof(CLIENT_ID_), &pst)) return pst;
+                    if (!tt_probe_write_range(a.ValuePtr, cpsz, &pst)) return pst;
                     if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
                 }
-                if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, true };
+                if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, cpsz, true };
                 want_cid = true;
-            } else if (a.Attribute == 0x10004 /* PS_ATTRIBUTE_TEB_ADDRESS */ && a.Size >= sizeof(void *)) {
+            } else if (a.Attribute == 0x10004 /* PS_ATTRIBUTE_TEB_ADDRESS */) {
+                if (a.Size != sizeof(void *)) return ST_INVALID_PARAMETER;
                 if (probe_attr) {
                     if (!tt_probe_write_range(a.ValuePtr, sizeof(void *), &pst)) return pst;
                     if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
                 }
-                if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, false };
+                if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, sizeof(void *), false };
                 want_teb = true;
+            } else {
+                /* Reject unknown/non-thread PS_ATTRIBUTE IDs (Win11 26100 -> STATUS_INVALID_PARAMETER). */
+                if ((a.Attribute & ~0x7FFFFu) || !(a.Attribute & 0x10000u /* PS_ATTRIBUTE_THREAD */) ||
+                    (a.Attribute & 0xFFFFu) >= 0x20u)
+                    return ST_INVALID_PARAMETER;
             }
         }
+    }
+    if (!TT_64) {
+        /* WoW64 validates ProcessHandle before checking invalid CreateFlags bits (bad_proc.{0x80,0x100,allbits}). */
+        pid_t rpid_chk = 0;
+        if (NTSTATUS st = tt_vm_target_nt(process, 0x0002 /* PROCESS_CREATE_THREAD */, &rpid_chk)) return st;
+        if (flags & ~0x7Fu) return (NTSTATUS)0xC00000F5u;   /* STATUS_INVALID_PARAMETER_7 */
+    }
+    if (probe_out && !access) {
+        pid_t rpid_chk = 0;
+        if (NTSTATUS st = tt_vm_target_nt(process, 0x0002 /* PROCESS_CREATE_THREAD */, &rpid_chk)) return st;
+        return ST_ACCESS_DENIED;
     }
     HANDLE h = NULL;
     CLIENT_ID_ cid_val = {};
@@ -275,8 +296,8 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     if (st) return st;
     for (size_t i = 0; i < nouts; i++) {
         if (outs[i].is_cid) {
-            memcpy(outs[i].val, &cid_val, sizeof cid_val);
-            if (outs[i].ret) { SIZE_T sz = sizeof(CLIENT_ID_); memcpy(outs[i].ret, &sz, sizeof sz); }
+            memcpy(outs[i].val, &cid_val, outs[i].sz);
+            if (outs[i].ret) { SIZE_T sz = outs[i].sz; memcpy(outs[i].ret, &sz, sizeof sz); }
         } else {
             memcpy(outs[i].val, &teb_val, sizeof teb_val);
             if (outs[i].ret) { SIZE_T sz = sizeof(void *); memcpy(outs[i].ret, &sz, sizeof sz); }

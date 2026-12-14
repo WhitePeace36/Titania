@@ -474,9 +474,10 @@ static void test_sections(void)
     off.QuadPart = 0x20000; vs3 = 0x20000;
     CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000001F);   /* past the end */
     vs3 = 0;
-    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 3, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F6);   /* no such inheritance */
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 3, 0, PAGE_READWRITE) == (NTSTATUS)0xC000000D);   /* Win11 26100: STATUS_INVALID_PARAMETER */
     CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_EXECUTE_READ) == (NTSTATUS)0xC000004E); /* STATUS_SECTION_PROTECTION */
-    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_NOACCESS) == (NTSTATUS)0xC0000045);
+    CHECK(pNtMapViewOfSection(s, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_NOACCESS) == 0 && v3);                  /* Win11 26100 allows PAGE_NOACCESS view */
+    if (v3) { pNtUnmapViewOfSection(self, v3); v3 = NULL; } vs3 = 0;
     CHECK(pNtMapViewOfSection((HANDLE)0xdead0, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == ST_INVALID_HANDLE);
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(pNtMapViewOfSection(ev, self, &v3, 0, 0, &off, &vs3, 1, 0, PAGE_READWRITE) == ST_TYPE_MISMATCH);
@@ -513,7 +514,7 @@ static void test_sections(void)
      * was STATUS_NOT_SUPPORTED while CreateFileMapping(SEC_IMAGE) worked) */
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_IMAGE, f) == (NTSTATUS)0xC000012F);
     sz.QuadPart = 0x1000;
-    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, &sz, PAGE_READONLY, SEC_IMAGE, NULL) == ST_INVALID_PARAMETER);   /* an image needs a file */
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, &sz, PAGE_READONLY, SEC_IMAGE, NULL) == (NTSTATUS)0xC0000020);   /* Win11 26100: STATUS_INVALID_FILE_FOR_SECTION */
     {   /* this program's file: a view laid out as an image, not at its preferred base (the module is there) */
         WCHAR self_path[MAX_PATH];
         GetModuleFileNameW(NULL, self_path, MAX_PATH);
@@ -1421,7 +1422,8 @@ static void test_device_names_everywhere(const WCHAR *tmp)
     SetLastError(0xdeadbeef); CHECK(!SetFileAttributesW(nul, FILE_ATTRIBUTE_HIDDEN) && GetLastError() == ERROR_ACCESS_DENIED);
     CHECK(GetFileAttributesW(nul) == FILE_ATTRIBUTE_ARCHIVE && GetFileAttributesA("lpt1") == FILE_ATTRIBUTE_ARCHIVE);
     WIN32_FILE_ATTRIBUTE_DATA ad; memset(&ad, 0xCC, sizeof ad);
-    CHECK(GetFileAttributesExW(nul, GetFileExInfoStandard, &ad) && ad.dwFileAttributes == FILE_ATTRIBUTE_ARCHIVE && ad.nFileSizeLow == 0 && ad.ftLastWriteTime.dwLowDateTime == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetFileAttributesExW(nul, GetFileExInfoStandard, &ad) && GetLastError() == ERROR_INVALID_PARAMETER);   /* Win11 26100: NtQueryFullAttributesFile(\??\NUL) -> INVALID_PARAMETER */
     WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW(nul, &fd);
     CHECK(fh != INVALID_HANDLE_VALUE && !wcscmp(fd.cFileName, L"nul") && fd.dwFileAttributes == FILE_ATTRIBUTE_ARCHIVE && fd.nFileSizeLow == 0);
     SetLastError(0xdeadbeef); CHECK(fh != INVALID_HANDLE_VALUE && !FindNextFileW(fh, &fd) && GetLastError() == ERROR_NO_MORE_FILES);
@@ -1629,7 +1631,7 @@ static void test_rtl_path(void)
 
     /* GetFullPathNameW/A are RtlGetFullPathName_U (bug: "foo." stayed "foo.", COM1 became a path) */
     SetLastError(0xdeadbeef); wcscpy(buf, L"deadbeef"); fp = (WCHAR *)0xdeadbeef;
-    CHECK(GetFullPathNameW(NULL, MAX_PATH, buf, &fp) == 0 && GetLastError() == 0xdeadbeef && !wcscmp(buf, L"deadbeef") && fp == (WCHAR *)0xdeadbeef);
+    CHECK(GetFullPathNameW(NULL, MAX_PATH, buf, &fp) == 0 && GetLastError() == ERROR_INVALID_NAME && !wcscmp(buf, L"deadbeef") && fp == (WCHAR *)0xdeadbeef);
     CHECK(GetFullPathNameW(L"", MAX_PATH, buf, &fp) == 0 && GetLastError() == ERROR_INVALID_NAME && fp == (WCHAR *)0xdeadbeef);
     CHECK(GetFullPathNameW(L"foo. .", MAX_PATH, buf, &fp) == 14 && !wcscmp(buf, L"C:\\windows\\foo") && !wcscmp(fp, L"foo"));
     CHECK(GetFullPathNameW(L"COM1", MAX_PATH, buf, &fp) == 8 && !wcscmp(buf, L"\\\\.\\COM1"));
@@ -1637,7 +1639,7 @@ static void test_rtl_path(void)
     CHECK(GetFullPathNameW(L"foo", 0, NULL, NULL) == 15);
     char abuf[MAX_PATH], *afp = NULL;
     SetLastError(0xdeadbeef);
-    CHECK(GetFullPathNameA(NULL, MAX_PATH, abuf, &afp) == 0 && GetLastError() == 0xdeadbeef);
+    CHECK(GetFullPathNameA(NULL, MAX_PATH, abuf, &afp) == 0 && GetLastError() == ERROR_INVALID_NAME);
     CHECK(GetFullPathNameA("sub\\bar.txt.", MAX_PATH, abuf, &afp) == 22 && !strcmp(abuf, "C:\\windows\\sub\\bar.txt") && afp && !strcmp(afp, "bar.txt"));
     CHECK(GetFullPathNameA("c:\\dir\\nul.txt", MAX_PATH, abuf, &afp) == 14 && !strcmp(abuf, "c:\\dir\\nul.txt") && afp && !strcmp(afp, "nul.txt"));   /* Windows 11 */
     afp = (char *)1;
@@ -2793,13 +2795,14 @@ static void test_builtin_addr_resolution(void)
             test_ldr_entry *le = (test_ldr_entry *)(ULONG_PTR)0xdead;
             CHECK(ldr_find(bad_addrs[i], &le) == (NTSTATUS)0xC0000135);
             HMODULE out = (HMODULE)(ULONG_PTR)0xdead;
+            DWORD want_err = bad_addrs[i] == NULL ? ERROR_INVALID_PARAMETER : ERROR_MOD_NOT_FOUND;
             SetLastError(0);
             CHECK(!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                      (LPCSTR)bad_addrs[i], &out) && out == NULL && GetLastError() == ERROR_MOD_NOT_FOUND);
+                                      (LPCSTR)bad_addrs[i], &out) && out == NULL && GetLastError() == want_err);
             out = (HMODULE)(ULONG_PTR)0xdead;
             SetLastError(0);
             CHECK(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                      (LPCWSTR)bad_addrs[i], &out) && out == NULL && GetLastError() == ERROR_MOD_NOT_FOUND);
+                                      (LPCWSTR)bad_addrs[i], &out) && out == NULL && GetLastError() == want_err);
         }
     }
     FreeLibrary(icuuc);
@@ -5513,7 +5516,7 @@ static void test_topic350_parity(void)
         for (size_t i = 0; i < sizeof bad_devs / sizeof bad_devs[0]; i++) {
             USTR u; us(&u, bad_devs[i]);
             OA oa = { sizeof oa, NULL, &u, 0x40, NULL, NULL };
-            CHECK(pNtQueryAttributesFile(&oa, fbi) == ST_PATH_NOT_FOUND);
+            CHECK(pNtQueryAttributesFile(&oa, fbi) == (i < 2 ? ST_NAME_NOT_FOUND : ST_PATH_NOT_FOUND));
         }
         HANDLE wf = CreateFileW(L"\\\\?\\GLOBALROOT\\SystemRoot\\System32\\ntdll.dll",
                                 GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);

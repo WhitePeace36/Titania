@@ -136,10 +136,11 @@ NTSTATUS_ expand_dir_root(tt_oa &oa)
 /* "\??\C:\x", "\DosDevices\C:\x", "\GLOBAL??\C:\x" -> "C:\x"; relative names joined to RootDirectory */
 NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
 {
-    if (!oa_in.has_name) return ST_INVALID_PARAMETER;
+    if (!oa_in.has_name) return oa_in.RootDirectory ? ST_OBJECT_NAME_INVALID : (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
     tt_oa oa = oa_in;
     if (NTSTATUS_ dst = expand_dir_root(oa)) return dst;
     std::u16string n = oa.name;
+    if (n.find(u'\0') != std::u16string::npos) return ST_OBJECT_NAME_INVALID;
     if (oa.RootDirectory) {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(oa.RootDirectory, TT_OBJ_FILE, r)) return st;
@@ -163,7 +164,7 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
     }
     /* NT object namespace resolution: \??\, \DosDevices\, \GLOBAL??\ (including the \GLOBAL??\GLOBALROOT -> \
      * symlink), \SystemRoot -> C:\windows, and \Device\HarddiskVolumeN -> <drive>:\... */
-    if (!n.empty() && n[0] != u'\\') return (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
+    if (n.empty() || n[0] != u'\\') return (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
     bool had_nt_prefix = false, resolved = false;
     for (int depth = 0; depth < 8; depth++) {
         bool stripped_dos = false;
@@ -175,6 +176,12 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
             if (istarts(n, "GLOBALROOT\\")) {
                 n = n.substr(10);   /* keep the leading '\' so the loop resolves the NT-root target */
                 continue;
+            }
+            size_t bs = n.find(u'\\');
+            if (bs != std::u16string::npos) {
+                std::u16string comp = n.substr(0, bs);
+                bool valid_drv = comp.size() == 2 && (((comp[0] | 32) >= u'a' && (comp[0] | 32) <= u'z') && comp[1] == u':');
+                if (comp.find(u':') != std::u16string::npos && !valid_drv) return ST_OBJECT_PATH_NOT_FOUND;
             }
             resolved = true;
             break;
@@ -219,7 +226,11 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
             out = u"\\\\.\\Nsi";
             return ST_SUCCESS;
         }
-        if (istarts(n, "\\Device\\")) return ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
+        if (n.size() == 12 && istarts(n, "\\Device\\Null")) {
+            out = u"\\\\.\\NUL";
+            return ST_SUCCESS;
+        }
+        if (istarts(n, "\\Device\\")) return n.find(u'\\', 8) == std::u16string::npos ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
         resolved = true;
         break;
     }
@@ -630,6 +641,17 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     if (ealen && !tt_probe_read_range(ea, ealen, &pst)) return (NTSTATUS_)pst;
     HANDLE null_h = NULL;
     memcpy(out, &null_h, sizeof null_h);
+    if (disp > 5) return io->Status = ST_INVALID_PARAMETER;
+    if (share & ~7u) return io->Status = ST_INVALID_PARAMETER;
+    if (opts & ~0x00FFFFFFu) return io->Status = ST_INVALID_PARAMETER;
+    if ((opts & 0x41u) == 0x41u /* FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE */) return io->Status = ST_INVALID_PARAMETER;
+    if ((opts & 0x30u) == 0x30u /* FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT */) return io->Status = ST_INVALID_PARAMETER;
+    if ((opts & 0x1u /* FILE_DIRECTORY_FILE */) && (disp == 0 || disp == 4 || disp == 5)) return io->Status = ST_INVALID_PARAMETER;
+    {
+        DWORD eff_acc = tt_file_access(access);
+        if ((opts & 0x30u) && !(eff_acc & 0x00100000u /* SYNCHRONIZE */)) return io->Status = ST_INVALID_PARAMETER;
+        if ((opts & 0x1000u /* FILE_DELETE_ON_CLOSE */) && !(eff_acc & 0x00010000u /* DELETE */)) return io->Status = ST_INVALID_PARAMETER;
+    }
     /* FILE_OPEN_BY_FILE_ID (OpenFileById: a volume handle and 8 id bytes): not supported, said so (bug: the id bytes
      * were taken for a name below the volume) */
     if (opts & 0x2000) return io->Status = (NTSTATUS_)0xC00000BB /* STATUS_NOT_SUPPORTED */;
@@ -670,11 +692,16 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     std::u16string path;
     NTSTATUS_ st = nt_to_win32_oa(oac, path);
     if (st) { io->Status = st; return st; }
+    if (access == 0) return io->Status = ST_ACCESS_DENIED;
+    {
+        extern bool tt_privilege_enabled(DWORD luid);
+        if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+            return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
+    }
     FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     FN(gfa, "kernel32", GetFileAttributesW, DWORD (WINAPI *GetFileAttributesW_t)(const WCHAR *));
     static const DWORD win_disp[6] = { 2 /* SUPERSEDE: CREATE_ALWAYS */, 3 /* OPEN: OPEN_EXISTING */, 1 /* CREATE: CREATE_NEW */,
                                        4 /* OPEN_IF: OPEN_ALWAYS */, 5 /* OVERWRITE: TRUNCATE_EXISTING */, 2 /* OVERWRITE_IF: CREATE_ALWAYS */ };
-    if (disp > 5) return io->Status = ST_INVALID_PARAMETER;
     /* a device ("\\.\C:", "\\.\PhysicalDrive0", the volume "\\?\Volume{G}" without '\'): exists, its driver (CreateFileW,
      * diskdev.cpp) decides; never the attributes of the drive's root (bug: "\??\C:" with FILE_NON_DIRECTORY_FILE was
      * STATUS_FILE_IS_A_DIRECTORY, XignCode's volume open in Black Desert) */
@@ -683,6 +710,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     bool exists = before != 0xFFFFFFFF || dev, is_dir = before != 0xFFFFFFFF && (before & 0x10);
     if ((opts & 0x40 /* FILE_NON_DIRECTORY_FILE */) && is_dir) return io->Status = ST_FILE_IS_A_DIRECTORY;
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && !dev && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
+    if (is_dir && (disp == 0 || disp == 4 || disp == 5)) return io->Status = ST_OBJECT_NAME_COLLISION;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
     if (opts & 0x2) flags |= 0x80000000;      /* FILE_WRITE_THROUGH: FILE_FLAG_WRITE_THROUGH */
@@ -5541,6 +5569,12 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     DWORD d = 0;
     struct { DWORD len; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, FALSE };
     if (opts & ~0x1Fu) return ST_INVALID_PARAMETER;
+    if (probe_out && !access) return ST_ACCESS_DENIED;
+    if (probe_out && (opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */)) {
+        extern bool tt_privilege_enabled(DWORD luid);
+        if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */))
+            return ST_ACCESS_DENIED;
+    }
     if (!root && !(st = reg_status(tt_reg_open_top(access, &h)))) d = 2 /* REG_OPENED_EXISTING_KEY */;
     LONG e = root ? tt_reg_nt_key(root, sub.c_str(), &cs, opts, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, !parents, sa.sd ? &sa : NULL, &h, &d) : 0;
     if (st) return st;
@@ -5568,10 +5602,10 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     HANDLE root; std::u16string sub; tt_oa oac;
     NTSTATUS_ st = reg_path(oa, &root, sub, &oac, probe_oa);
     if (st) return st;
-    if (opts & ~0x1Fu) return ST_INVALID_PARAMETER;
+    if (opts & ~0x1Cu) return (NTSTATUS_)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     if (probe_out && !access) return ST_ACCESS_DENIED;
     HANDLE h = NULL;
-    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), NULL, 0, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, false, NULL, &h, NULL)
+    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), NULL, opts, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, false, NULL, &h, NULL)
                   : tt_reg_open_top(access, &h);
     if (e == 0) {
         if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
@@ -6520,16 +6554,17 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
     if (probe_guest && done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;
     if ((TT_64 ? !vm_range_in_user(addr, n) : (n && (uintptr_t)addr + n - 1 < (uintptr_t)addr)) ||
         (probe_guest && !vm_range_in_user(buf, n))) return ST_ACCESS_VIOLATION;
+    if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
+    if (!n) return ST_SUCCESS;
     {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
         if (!tt_process_access_ok(h, 0x10 /* PROCESS_VM_READ */)) return ST_ACCESS_DENIED;
     }
-    if (!n) {
-        if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
-        return ST_SUCCESS;
+    if (probe_guest && !tt_probe_write_range(buf, n, &pst)) {
+        if (pst == (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */) return (NTSTATUS_)pst;
+        return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY: unwritable user destination buffer */
     }
-    if (probe_guest && !tt_probe_write_range(buf, n, &pst)) return (NTSTATUS_)pst;
     if (self_process(h)) {
         struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
         uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
@@ -6582,18 +6617,15 @@ static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void
     NTSTATUS pst = 0;
     if (done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;
     if (!vm_range_in_user(addr, n) || !vm_range_in_user(buf, n)) return ST_ACCESS_VIOLATION;
+    if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
+    if (!n) return ST_SUCCESS;
     {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
         if (!tt_process_access_ok(h, 0x20 /* PROCESS_VM_WRITE */)) return ST_ACCESS_DENIED;
     }
-    if (!n) {
-        if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
-        return ST_SUCCESS;
-    }
     if (!tt_probe_read_range(buf, n, &pst)) {
         if (pst == (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */) return (NTSTATUS_)pst;
-        if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
         return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY: unreadable user source buffer */
     }
     SIZE_T local_done = 0;

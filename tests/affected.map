@@ -1779,3 +1779,13 @@ src/shlwapi_path.cpp      ^(shlwapi|wave_947)\b
 src/shlwapi_str.cpp       ^(shlwapi|wave_947)\b
 src/wininet.cpp           ^(wininet|winhttp|wave_934|wave_947)\b
 src/winhttp.cpp           ^(winhttp|wave_934|wave_947)\b
+
+tests/wave_942.c          ^wave_942\b
+src/ntdll.cpp             ^(ntdll|files|registry|wave_942)\b
+src/ntdll_vm.cpp          ^(vm|ntdll|wave_942)\b
+src/ntdll_thread.cpp      ^(ntdll|threads|wave_942)\b
+src/file.cpp              ^(files|wave_942)\b
+src/file_path.cpp         ^(files|ntdll|wave_942)\b
+src/registry.cpp          ^(registry|ntdll|wave_942)\b
+src/kernel32_ext.cpp      ^(vm|ntdll|wave_942)\b
+src/seh.cpp               ^(seh_parity_577|wave_942)\b

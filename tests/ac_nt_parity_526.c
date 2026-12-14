@@ -213,10 +213,10 @@ static void test_vm_rw_probing(void)
     CHECK(pNtReadVirtualMemory(me, NULL, tmp, 8, &done) == ST_PARTIAL_COPY, "read NULL user addr");
     CHECK(pNtWriteVirtualMemory(me, NULL, tmp, 8, &done) == ST_PARTIAL_COPY, "write NULL user addr");
 
-    /* NtReadVirtualMemory with unwritable caller buf -> STATUS_ACCESS_VIOLATION */
-    CHECK(pNtReadVirtualMemory(me, rw, ro, 8, &done) == ST_ACCESS_VIOLATION, "read into RO buf");
-    CHECK(pNtReadVirtualMemory(me, rw, noacc, 8, &done) == ST_ACCESS_VIOLATION, "read into NOACCESS buf");
-    CHECK(pNtReadVirtualMemory(me, rw, NULL, 8, &done) == ST_ACCESS_VIOLATION, "read into NULL buf");
+    /* NtReadVirtualMemory with unwritable user caller buf -> STATUS_PARTIAL_COPY (Win11 26100 MmCopyVirtualMemory) */
+    CHECK(pNtReadVirtualMemory(me, rw, ro, 8, &done) == ST_PARTIAL_COPY && done == 0, "read into RO buf");
+    CHECK(pNtReadVirtualMemory(me, rw, noacc, 8, &done) == ST_PARTIAL_COPY && done == 0, "read into NOACCESS buf");
+    CHECK(pNtReadVirtualMemory(me, rw, NULL, 8, &done) == ST_PARTIAL_COPY && done == 0, "read into NULL buf");
 
     /* NtReadVirtualMemory with PAGE_GUARD caller buf -> STATUS_GUARD_PAGE_VIOLATION, consumes guard */
     CHECK(VirtualProtect(guard, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp), "arm guard 1");
