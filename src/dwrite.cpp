@@ -194,39 +194,42 @@ BOOL face_is_symbol(FaceData *d)
 void face_metrics(FaceData *d, DWRITE_FONT_METRICS_ *m)
 {
     if (!m) return;
-    tt::ScopedLock l(d->lock);
-    FT_Face f = d->face;
-    memset(m, 0, sizeof *m);
-    m->designUnitsPerEm = f->units_per_EM ? f->units_per_EM : 2048;
-    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
-    TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(f, FT_SFNT_HHEA);
-    if (os2 && os2->version != 0xFFFF) {
-        if (os2->fsSelection & 0x80) {   /* USE_TYPO_METRICS */
-            m->ascent = (UINT16)os2->sTypoAscender; m->descent = (UINT16)-os2->sTypoDescender; m->lineGap = os2->sTypoLineGap;
+    DWRITE_FONT_METRICS_ out = {};
+    {
+        tt::ScopedLock l(d->lock);
+        FT_Face f = d->face;
+        out.designUnitsPerEm = f->units_per_EM ? f->units_per_EM : 2048;
+        TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+        TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(f, FT_SFNT_HHEA);
+        if (os2 && os2->version != 0xFFFF) {
+            if (os2->fsSelection & 0x80) {   /* USE_TYPO_METRICS */
+                out.ascent = (UINT16)os2->sTypoAscender; out.descent = (UINT16)-os2->sTypoDescender; out.lineGap = os2->sTypoLineGap;
+            } else {
+                out.ascent = os2->usWinAscent; out.descent = os2->usWinDescent;
+                int gap = hh ? hh->Ascender - hh->Descender + hh->Line_Gap - (os2->usWinAscent + os2->usWinDescent) : 0;
+                out.lineGap = (INT16)(gap > 0 ? gap : 0);
+            }
+            out.capHeight = os2->version >= 2 && os2->sCapHeight ? (UINT16)os2->sCapHeight : (UINT16)(out.designUnitsPerEm * 7 / 10);
+            out.xHeight = os2->version >= 2 && os2->sxHeight ? (UINT16)os2->sxHeight : (UINT16)(out.designUnitsPerEm / 2);
+            out.strikethroughPosition = os2->yStrikeoutPosition; out.strikethroughThickness = (UINT16)os2->yStrikeoutSize;
         } else {
-            m->ascent = os2->usWinAscent; m->descent = os2->usWinDescent;
-            int gap = hh ? hh->Ascender - hh->Descender + hh->Line_Gap - (os2->usWinAscent + os2->usWinDescent) : 0;
-            m->lineGap = (INT16)(gap > 0 ? gap : 0);
+            out.ascent = (UINT16)f->ascender; out.descent = (UINT16)-f->descender;
+            out.lineGap = (INT16)(f->height - (f->ascender - f->descender));
+            out.capHeight = (UINT16)(out.designUnitsPerEm * 7 / 10); out.xHeight = (UINT16)(out.designUnitsPerEm / 2);
+            out.strikethroughPosition = (INT16)(out.designUnitsPerEm / 4); out.strikethroughThickness = (UINT16)(out.designUnitsPerEm / 20);
         }
-        m->capHeight = os2->version >= 2 && os2->sCapHeight ? (UINT16)os2->sCapHeight : (UINT16)(m->designUnitsPerEm * 7 / 10);
-        m->xHeight = os2->version >= 2 && os2->sxHeight ? (UINT16)os2->sxHeight : (UINT16)(m->designUnitsPerEm / 2);
-        m->strikethroughPosition = os2->yStrikeoutPosition; m->strikethroughThickness = (UINT16)os2->yStrikeoutSize;
-    } else {
-        m->ascent = (UINT16)f->ascender; m->descent = (UINT16)-f->descender;
-        m->lineGap = (INT16)(f->height - (f->ascender - f->descender));
-        m->capHeight = (UINT16)(m->designUnitsPerEm * 7 / 10); m->xHeight = (UINT16)(m->designUnitsPerEm / 2);
-        m->strikethroughPosition = (INT16)(m->designUnitsPerEm / 4); m->strikethroughThickness = (UINT16)(m->designUnitsPerEm / 20);
+        TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(f, FT_SFNT_POST);
+        if (post) {
+            out.underlinePosition = post->underlinePosition;
+            out.underlineThickness = (UINT16)post->underlineThickness;
+        } else {
+            out.underlinePosition = f->underline_position;
+            out.underlineThickness = (UINT16)f->underline_thickness;
+        }
+        if (!out.underlineThickness) out.underlineThickness = (UINT16)((out.designUnitsPerEm + 7) / 14);
+        if (!out.strikethroughThickness) out.strikethroughThickness = out.underlineThickness;
     }
-    TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(f, FT_SFNT_POST);
-    if (post) {
-        m->underlinePosition = post->underlinePosition;
-        m->underlineThickness = (UINT16)post->underlineThickness;
-    } else {
-        m->underlinePosition = f->underline_position;
-        m->underlineThickness = (UINT16)f->underline_thickness;
-    }
-    if (!m->underlineThickness) m->underlineThickness = (UINT16)((m->designUnitsPerEm + 7) / 14);
-    if (!m->strikethroughThickness) m->strikethroughThickness = m->underlineThickness;
+    *m = out;
 }
 
 /* one font of a collection */
@@ -604,15 +607,24 @@ struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
         HRESULT shr = S_OK;
         auto d = face(0, &shr);
         if (!d) return FAILED(shr) ? shr : S_OK;
-        tt::ScopedLock l(d->lock);
-        bool collection = d->face->num_faces > 1;
-        *supported = (d->face->face_flags & FT_FACE_FLAG_SFNT) != 0;
-        if (!*supported) return S_OK;
-        const char *fmt = FT_Get_Font_Format(d->face);
-        bool is_cff = fmt && !strcmp(fmt, "CFF");
-        *file_type = collection ? 4 /* TRUETYPE_COLLECTION */ : is_cff ? 1 /* CFF */ : 2 /* TRUETYPE */;
-        *face_type = collection ? 2 /* TRUETYPE_COLLECTION */ : is_cff ? 0 /* CFF */ : 1 /* TRUETYPE */;
-        *faces = (UINT32)d->face->num_faces;
+        BOOL sup = FALSE; int ft = 0, facet = 6; UINT32 nf = 0;
+        {
+            tt::ScopedLock l(d->lock);
+            bool collection = d->face->num_faces > 1;
+            sup = (d->face->face_flags & FT_FACE_FLAG_SFNT) != 0;
+            if (sup) {
+                const char *fmt = FT_Get_Font_Format(d->face);
+                bool is_cff = fmt && !strcmp(fmt, "CFF");
+                ft = collection ? 4 /* TRUETYPE_COLLECTION */ : is_cff ? 1 /* CFF */ : 2 /* TRUETYPE */;
+                facet = collection ? 2 /* TRUETYPE_COLLECTION */ : is_cff ? 0 /* CFF */ : 1 /* TRUETYPE */;
+                nf = (UINT32)d->face->num_faces;
+            }
+        }
+        *supported = sup;
+        if (!sup) return S_OK;
+        *file_type = ft;
+        *face_type = facet;
+        *faces = nf;
         return S_OK;
     }
 };
@@ -821,20 +833,31 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
     {
         (void)sideways;
         if (!glyphs || !m) return E_INVALIDARG;
+        if (!n) return S_OK;
         DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
-        tt::ScopedLock l(data->lock);
-        FT_Face f = data->face;
-        for (UINT32 i = 0; i < n; i++) {
-            memset(&m[i], 0, sizeof m[i]);
-            if (FT_Load_Glyph(f, glyphs[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM)) continue;
-            FT_Glyph_Metrics &gm = f->glyph->metrics;
-            m[i].leftSideBearing = (INT32)gm.horiBearingX;
-            m[i].advanceWidth = (UINT32)gm.horiAdvance;
-            m[i].rightSideBearing = (INT32)(gm.horiAdvance - gm.horiBearingX - gm.width);
-            m[i].verticalOriginY = fm.ascent;
-            m[i].advanceHeight = (UINT32)(fm.ascent + fm.descent);
-            m[i].topSideBearing = (INT32)(fm.ascent - gm.horiBearingY);
-            m[i].bottomSideBearing = (INT32)(m[i].advanceHeight - m[i].topSideBearing - gm.height);
+        constexpr UINT32 CHUNK = 128;
+        UINT16 gin[CHUNK];
+        DWRITE_GLYPH_METRICS_ mout[CHUNK];
+        for (UINT32 off = 0; off < n; off += CHUNK) {
+            UINT32 k = std::min(CHUNK, n - off);
+            memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
+            {
+                tt::ScopedLock l(data->lock);
+                FT_Face f = data->face;
+                for (UINT32 i = 0; i < k; i++) {
+                    memset(&mout[i], 0, sizeof mout[i]);
+                    if (FT_Load_Glyph(f, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM)) continue;
+                    FT_Glyph_Metrics &gm = f->glyph->metrics;
+                    mout[i].leftSideBearing = (INT32)gm.horiBearingX;
+                    mout[i].advanceWidth = (UINT32)gm.horiAdvance;
+                    mout[i].rightSideBearing = (INT32)(gm.horiAdvance - gm.horiBearingX - gm.width);
+                    mout[i].verticalOriginY = fm.ascent;
+                    mout[i].advanceHeight = (UINT32)(fm.ascent + fm.descent);
+                    mout[i].topSideBearing = (INT32)(fm.ascent - gm.horiBearingY);
+                    mout[i].bottomSideBearing = (INT32)(mout[i].advanceHeight - mout[i].topSideBearing - gm.height);
+                }
+            }
+            memcpy(m + off, mout, (size_t)k * sizeof(DWRITE_GLYPH_METRICS_));
         }
         return S_OK;
     }
@@ -849,13 +872,24 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
             }
             return E_INVALIDARG;
         }
-        tt::ScopedLock l(data->lock);
-        FT_Face f = data->face;
-        bool symbol = dwrite_select_charmap(f);
-        for (UINT32 i = 0; i < n; i++) {
-            FT_UInt g = FT_Get_Char_Index(f, cps[i]);
-            if (!g && symbol && cps[i] < 0x100) g = FT_Get_Char_Index(f, cps[i] + 0xF000);
-            glyphs[i] = (UINT16)g;
+        if (!n) return S_OK;
+        constexpr UINT32 CHUNK = 256;
+        UINT32 cpin[CHUNK];
+        UINT16 gout[CHUNK];
+        for (UINT32 off = 0; off < n; off += CHUNK) {
+            UINT32 k = std::min(CHUNK, n - off);
+            memcpy(cpin, cps + off, (size_t)k * sizeof(UINT32));
+            {
+                tt::ScopedLock l(data->lock);
+                FT_Face f = data->face;
+                bool symbol = dwrite_select_charmap(f);
+                for (UINT32 i = 0; i < k; i++) {
+                    FT_UInt g = FT_Get_Char_Index(f, cpin[i]);
+                    if (!g && symbol && cpin[i] < 0x100) g = FT_Get_Char_Index(f, cpin[i] + 0xF000);
+                    gout[i] = (UINT16)g;
+                }
+            }
+            memcpy(glyphs + off, gout, (size_t)k * sizeof(UINT16));
         }
         return S_OK;
     }
@@ -864,12 +898,15 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
         if (!out || !size || !ctx || !exists) return E_INVALIDARG;
         *out = NULL; *size = 0; *ctx = NULL; *exists = FALSE;
         FT_ULong ft_tag = ((tag & 0xFF) << 24) | ((tag & 0xFF00) << 8) | ((tag >> 8) & 0xFF00) | (tag >> 24);   /* DWRITE_MAKE_OPENTYPE_TAG is little-endian */
-        tt::ScopedLock l(data->lock);
+        uint8_t *buf = nullptr;
         FT_ULong len = 0;
-        if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, NULL, &len) || !len) return S_OK;
-        uint8_t *buf = (uint8_t *)malloc(len);
-        if (!buf) return E_OUTOFMEMORY;
-        if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, buf, &len)) { free(buf); return S_OK; }
+        {
+            tt::ScopedLock l(data->lock);
+            if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, NULL, &len) || !len) return S_OK;
+            buf = (uint8_t *)malloc(len);
+            if (!buf) return E_OUTOFMEMORY;
+            if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, buf, &len)) { free(buf); return S_OK; }
+        }
         *out = buf; *size = (UINT32)len; *ctx = buf; *exists = TRUE;
         return S_OK;
     }
@@ -966,12 +1003,22 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
         if (!n) return S_OK;
         if (!glyphs || !advances) return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
-        tt::ScopedLock l(data->lock);
-        for (UINT32 i = 0; i < n; i++) {
-            FT_Fixed a = 0;
-            /* sideways glyphs advance by their height, as GetDesignGlyphMetrics reports it */
-            if (sideways) advances[i] = glyphs[i] < data->face->num_glyphs ? fm.ascent + fm.descent : 0;
-            else advances[i] = FT_Get_Advance(data->face, glyphs[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM, &a) ? 0 : (INT32)a;
+        constexpr UINT32 CHUNK = 256;
+        UINT16 gin[CHUNK];
+        INT32 aout[CHUNK];
+        for (UINT32 off = 0; off < n; off += CHUNK) {
+            UINT32 k = std::min(CHUNK, n - off);
+            memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
+            {
+                tt::ScopedLock l(data->lock);
+                for (UINT32 i = 0; i < k; i++) {
+                    FT_Fixed a = 0;
+                    /* sideways glyphs advance by their height, as GetDesignGlyphMetrics reports it */
+                    if (sideways) aout[i] = gin[i] < data->face->num_glyphs ? fm.ascent + fm.descent : 0;
+                    else aout[i] = FT_Get_Advance(data->face, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM, &a) ? 0 : (INT32)a;
+                }
+            }
+            memcpy(advances + off, aout, (size_t)k * sizeof(INT32));
         }
         return S_OK;
     }
@@ -1161,19 +1208,28 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
     if (!sink || (n && !glyphs)) return E_INVALIDARG;
     sink->SetFillMode(1 /* D2D1_FILL_MODE_WINDING */);
     std::vector<OutlineOp> ops;
-    {
+    FLOAT pen = 0;
+    constexpr UINT32 CHUNK = 256;
+    UINT16 gin[CHUNK];
+    FLOAT ain[CHUNK];
+    DWRITE_GLYPH_OFFSET_ oin[CHUNK];
+    for (UINT32 off = 0; off < n; off += CHUNK) {
+        UINT32 k = std::min(CHUNK, n - off);
+        memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
+        if (adv) memcpy(ain, adv + off, (size_t)k * sizeof(FLOAT));
+        if (offs) memcpy(oin, offs + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_));
         tt::ScopedLock l(data->lock);
         FT_Face f = data->face;
-        FLOAT scale = em / (f->units_per_EM ? f->units_per_EM : 2048), pen = 0;
+        FLOAT scale = em / (f->units_per_EM ? f->units_per_EM : 2048);
         FT_Outline_Funcs fn = { ol_move, ol_line, ol_conic, ol_cubic, 0, 0 };
-        for (UINT32 i = 0; i < n; i++) {
-            if (FT_Load_Glyph(f, glyphs[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP)) continue;
-            FLOAT advance = adv ? adv[i] : f->glyph->metrics.horiAdvance * scale;
+        for (UINT32 i = 0; i < k; i++) {
+            if (FT_Load_Glyph(f, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP)) continue;
+            FLOAT advance = adv ? ain[i] : f->glyph->metrics.horiAdvance * scale;
             if (rtl) pen -= advance;
             if (f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
                 if (sims & 1) FT_Outline_Embolden(&f->glyph->outline, f->units_per_EM / 24);   /* DWRITE_FONT_SIMULATIONS_BOLD */
                 if (sims & 2) { FT_Matrix sl = { 0x10000, DWRITE_OBLIQUE_SLANT, 0, 0x10000 }; FT_Outline_Transform(&f->glyph->outline, &sl); }   /* OBLIQUE: ~12 degrees */
-                OutlineCtx c = { &ops, scale, pen + (offs ? offs[i].advanceOffset * (rtl ? -1.f : 1.f) : 0), offs ? -offs[i].ascenderOffset : 0, false, { 0, 0 } };
+                OutlineCtx c = { &ops, scale, pen + (offs ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0), offs ? -oin[i].ascenderOffset : 0, false, { 0, 0 } };
                 FT_Outline_Decompose(&f->glyph->outline, &fn, &c);
                 if (c.open) ops.push_back({ OutlineOp::END, {}, {}, {} });
             }
@@ -1770,6 +1826,7 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
         mode < 1 || mode > 5 /* DEFAULT and OUTLINE are not rasterized */ || measuring < 0 || measuring > 2 ||
         !isfinite(run->fontEmSize) || !isfinite(ppd) || !(run->fontEmSize >= 0) || !(ppd > 0))
         return E_INVALIDARG;
+    if (run->glyphCount > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
     auto ff = as_font_face(run->fontFace);
     if (!ff) return E_INVALIDARG;
     DWRITE_MATRIX_ m = t ? *t : DWRITE_MATRIX_{ 1, 0, 0, 1, 0, 0 };
@@ -1789,55 +1846,65 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
     if (px > 16384.0f) px = 16384.0f;
     FT_F26Dot6 char_sz = (FT_F26Dot6)lround(px * 64);
     if (char_sz <= 0) { *out = a; return S_OK; }
-    tt::ScopedLock l(ff->data->lock);
-    FT_Face f = ff->data->face;
-    FT_Set_Char_Size(f, 0, char_sz, 72, 72);
     FT_Matrix fm = { (FT_Fixed)lround(m.m11 * 65536), (FT_Fixed)lround(-m.m21 * 65536), (FT_Fixed)lround(-m.m12 * 65536), (FT_Fixed)lround(m.m22 * 65536) };
     bool first = true;
     FLOAT pen = 0;
     bool rtl = run->bidiLevel & 1;
-    for (UINT32 i = 0; i < run->glyphCount; i++) {
-        FLOAT advance = advances[i];
-        if (rtl) pen -= advance;
-        FLOAT gx = ox + pen + (run->glyphOffsets ? run->glyphOffsets[i].advanceOffset * (rtl ? -1.f : 1.f) : 0);
-        FLOAT gy = oy - (run->glyphOffsets ? run->glyphOffsets[i].ascenderOffset : 0);
-        /* device position of the glyph origin, split into whole pixels and a 26.6 remainder */
-        double dx = (gx * m.m11 + gy * m.m21) * ppd + m.dx, dy = (gx * m.m12 + gy * m.m22) * ppd + m.dy;
-        double ix = floor(dx), iy = floor(dy);
-        FT_Vector delta = { (FT_Pos)lround((dx - ix) * 64), (FT_Pos)lround(-(dy - iy) * 64) };
-        FT_Set_Transform(f, &fm, &delta);
-        int flags = FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | (aliased ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
-        if (!FT_Load_Glyph(f, run->glyphIndices[i], flags)) {
-            if (ff->sims & 1 && f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Embolden(&f->glyph->outline, (FT_Pos)(px * 64 / 24));
-            /* a transform that scales the glyph to more than 4096x4096 pixels: not rasterized (the bitmap and its copy
-             * ran out of memory, an abort); the advance still counts */
-            bool huge = false;
-            if (f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
-                FT_BBox cb;
-                FT_Outline_Get_CBox(&f->glyph->outline, &cb);
-                huge = ((double)cb.xMax - cb.xMin) / 64 * (((double)cb.yMax - cb.yMin) / 64) > 4096.0 * 4096.0;
-            }
-            if (!huge && !FT_Render_Glyph(f->glyph, aliased ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) {
-                FT_Bitmap &bm = f->glyph->bitmap;
-                GlyphBitmap g;
-                g.x = (int)ix + f->glyph->bitmap_left; g.y = (int)iy - f->glyph->bitmap_top; g.w = (int)bm.width; g.h = (int)bm.rows;
-                g.a.resize((size_t)g.w * g.h);
-                for (int y = 0; y < g.h; y++)
-                    for (int x = 0; x < g.w; x++) {
-                        const uint8_t *row = bm.buffer + (ptrdiff_t)y * bm.pitch;
-                        g.a[(size_t)y * g.w + x] = bm.pixel_mode == FT_PIXEL_MODE_MONO ? ((row[x >> 3] >> (7 - (x & 7))) & 1) * 255 : row[x];
+    constexpr UINT32 CHUNK = 256;
+    UINT16 gin[CHUNK];
+    FLOAT ain[CHUNK];
+    DWRITE_GLYPH_OFFSET_ oin[CHUNK];
+    for (UINT32 off = 0; off < run->glyphCount; off += CHUNK) {
+        UINT32 k = std::min(CHUNK, run->glyphCount - off);
+        memcpy(gin, run->glyphIndices + off, (size_t)k * sizeof(UINT16));
+        memcpy(ain, advances + off, (size_t)k * sizeof(FLOAT));
+        if (run->glyphOffsets) memcpy(oin, run->glyphOffsets + off, (size_t)k * sizeof(DWRITE_GLYPH_OFFSET_));
+        tt::ScopedLock l(ff->data->lock);
+        FT_Face f = ff->data->face;
+        FT_Set_Char_Size(f, 0, char_sz, 72, 72);
+        for (UINT32 i = 0; i < k; i++) {
+            FLOAT advance = ain[i];
+            if (rtl) pen -= advance;
+            FLOAT gx = ox + pen + (run->glyphOffsets ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0);
+            FLOAT gy = oy - (run->glyphOffsets ? oin[i].ascenderOffset : 0);
+            /* device position of the glyph origin, split into whole pixels and a 26.6 remainder */
+            double dx = (gx * m.m11 + gy * m.m21) * ppd + m.dx, dy = (gx * m.m12 + gy * m.m22) * ppd + m.dy;
+            double ix = floor(dx), iy = floor(dy);
+            FT_Vector delta = { (FT_Pos)lround((dx - ix) * 64), (FT_Pos)lround(-(dy - iy) * 64) };
+            FT_Set_Transform(f, &fm, &delta);
+            int flags = FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | (aliased ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
+            if (!FT_Load_Glyph(f, gin[i], flags)) {
+                if (ff->sims & 1 && f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Embolden(&f->glyph->outline, (FT_Pos)(px * 64 / 24));
+                /* a transform that scales the glyph to more than 4096x4096 pixels: not rasterized (the bitmap and its copy
+                 * ran out of memory, an abort); the advance still counts */
+                bool huge = false;
+                if (f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+                    FT_BBox cb;
+                    FT_Outline_Get_CBox(&f->glyph->outline, &cb);
+                    huge = ((double)cb.xMax - cb.xMin) / 64 * (((double)cb.yMax - cb.yMin) / 64) > 4096.0 * 4096.0;
+                }
+                if (!huge && !FT_Render_Glyph(f->glyph, aliased ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) {
+                    FT_Bitmap &bm = f->glyph->bitmap;
+                    GlyphBitmap g;
+                    g.x = (int)ix + f->glyph->bitmap_left; g.y = (int)iy - f->glyph->bitmap_top; g.w = (int)bm.width; g.h = (int)bm.rows;
+                    g.a.resize((size_t)g.w * g.h);
+                    for (int y = 0; y < g.h; y++)
+                        for (int x = 0; x < g.w; x++) {
+                            const uint8_t *row = bm.buffer + (ptrdiff_t)y * bm.pitch;
+                            g.a[(size_t)y * g.w + x] = bm.pixel_mode == FT_PIXEL_MODE_MONO ? ((row[x >> 3] >> (7 - (x & 7))) & 1) * 255 : row[x];
+                        }
+                    if (g.w && g.h) {
+                        RECT_ r = { g.x, g.y, g.x + g.w, g.y + g.h };
+                        if (first) { a->bounds = r; first = false; }
+                        else { a->bounds.left = std::min(a->bounds.left, r.left); a->bounds.top = std::min(a->bounds.top, r.top); a->bounds.right = std::max(a->bounds.right, r.right); a->bounds.bottom = std::max(a->bounds.bottom, r.bottom); }
+                        a->glyphs.push_back(std::move(g));
                     }
-                if (g.w && g.h) {
-                    RECT_ r = { g.x, g.y, g.x + g.w, g.y + g.h };
-                    if (first) { a->bounds = r; first = false; }
-                    else { a->bounds.left = std::min(a->bounds.left, r.left); a->bounds.top = std::min(a->bounds.top, r.top); a->bounds.right = std::max(a->bounds.right, r.right); a->bounds.bottom = std::max(a->bounds.bottom, r.bottom); }
-                    a->glyphs.push_back(std::move(g));
                 }
             }
+            if (!rtl) pen += advance;
         }
-        if (!rtl) pen += advance;
+        FT_Set_Transform(f, NULL, NULL);
     }
-    FT_Set_Transform(f, NULL, NULL);
     *out = a;
     return S_OK;
 }

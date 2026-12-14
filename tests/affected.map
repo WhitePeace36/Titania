@@ -2164,3 +2164,14 @@ src/security_access.cpp   ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_54
 src/security_aclapi.cpp   ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b
 src/security_sd.cpp       ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b
 src/security_internal.h   ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b
+# Wave 992 (Deep Audit #13 Part 2: WIC TIFF/Palette + DirectSound Primary UAF + DirectWrite OOB/Lock Hardening)
+tests/wave_992.c          ^wave_992\b
+src/wic_formats.cpp       ^(wic|wic_conf_603|wave_992)\b
+src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_992)\b
+src/wic.cpp               ^(wic|wic_conf_603|wave_992)\b
+src/dsound_internal.h     ^(dsound|wave_992)\b
+src/dsound.cpp            ^(dsound|wave_992)\b
+src/dsound_ds.cpp         ^(dsound|wave_992)\b
+src/dwrite.cpp            ^(dwrite|dwrite2|dwrite3|wave_992)\b
+src/dwrite_text.cpp       ^(dwrite|dwrite2|dwrite3|wave_992)\b
+src/dwrite_tables.cpp     ^(dwrite|dwrite2|dwrite3|wave_992)\b

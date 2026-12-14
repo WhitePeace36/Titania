@@ -1047,6 +1047,7 @@ public:
     HRESULT decode(UINT, BYTE *dst, UINT stride) override
     {
         const wic_frame_info &f = frames[0];
+        if (stride > INT32_MAX) return E_INVALIDARG;
         void *h = tj.initd();
         int r = tj.decompress2(h, data->p, (unsigned long)data->n, dst, (int)f.w, (int)stride, (int)f.h, (int)f.aux[0], 0);
         tj.destroy(h);
@@ -1054,7 +1055,7 @@ public:
         if (f.aux[1]) {
             for (UINT y = 0; y < f.h; y++) {
                 BYTE *row = dst + (size_t)y * stride;
-                for (UINT x = 0; x < f.w * 4; x++) row[x] ^= 0xFF;
+                for (size_t x = 0; x < (size_t)f.w * 4; x++) row[x] ^= 0xFF;
             }
         }
         return S_OK;

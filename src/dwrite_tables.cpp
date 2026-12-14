@@ -42,39 +42,49 @@ TT_OS2 *os2_of(FT_Face f)
 
 void dwrite_metrics1(FaceData *d, DWRITE_FONT_METRICS1_ *m)
 {
-    tt::ScopedLock l(d->lock);
-    FT_Face f = d->face;
-    m->glyphBoxLeft = (INT16)f->bbox.xMin; m->glyphBoxTop = (INT16)f->bbox.yMax;
-    m->glyphBoxRight = (INT16)f->bbox.xMax; m->glyphBoxBottom = (INT16)f->bbox.yMin;
-    const TT_OS2 *o = os2_of(f);
-    static const TT_OS2 none = {};
-    if (!o) o = &none;
-    /* OS/2 stores the subscript's offset as a distance below the baseline, DirectWrite's axis points up */
-    m->subscriptPositionX = o->ySubscriptXOffset; m->subscriptPositionY = (INT16)-o->ySubscriptYOffset;
-    m->subscriptSizeX = o->ySubscriptXSize; m->subscriptSizeY = o->ySubscriptYSize;
-    m->superscriptPositionX = o->ySuperscriptXOffset; m->superscriptPositionY = o->ySuperscriptYOffset;
-    m->superscriptSizeX = o->ySuperscriptXSize; m->superscriptSizeY = o->ySuperscriptYSize;
-    m->hasTypographicMetrics = (o->fsSelection & 0x80) != 0;   /* USE_TYPO_METRICS */
+    DWRITE_FONT_METRICS1_ out = *m;
+    {
+        tt::ScopedLock l(d->lock);
+        FT_Face f = d->face;
+        out.glyphBoxLeft = (INT16)f->bbox.xMin; out.glyphBoxTop = (INT16)f->bbox.yMax;
+        out.glyphBoxRight = (INT16)f->bbox.xMax; out.glyphBoxBottom = (INT16)f->bbox.yMin;
+        const TT_OS2 *o = os2_of(f);
+        static const TT_OS2 none = {};
+        if (!o) o = &none;
+        /* OS/2 stores the subscript's offset as a distance below the baseline, DirectWrite's axis points up */
+        out.subscriptPositionX = o->ySubscriptXOffset; out.subscriptPositionY = (INT16)-o->ySubscriptYOffset;
+        out.subscriptSizeX = o->ySubscriptXSize; out.subscriptSizeY = o->ySubscriptYSize;
+        out.superscriptPositionX = o->ySuperscriptXOffset; out.superscriptPositionY = o->ySuperscriptYOffset;
+        out.superscriptSizeX = o->ySuperscriptXSize; out.superscriptSizeY = o->ySuperscriptYSize;
+        out.hasTypographicMetrics = (o->fsSelection & 0x80) != 0;   /* USE_TYPO_METRICS */
+    }
+    *m = out;
 }
 
 void dwrite_caret_metrics(FaceData *d, int sims, DWRITE_CARET_METRICS_ *m)
 {
-    tt::ScopedLock l(d->lock);
-    *m = { 1, 0, 0 };
-    TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(d->face, FT_SFNT_HHEA);
-    if (hh && (hh->caret_Slope_Rise || hh->caret_Slope_Run)) *m = { hh->caret_Slope_Rise, hh->caret_Slope_Run, hh->caret_Offset };
-    if ((sims & 2) && !m->slopeRun) {   /* a simulated oblique face leans by our slant */
-        int rise = d->face->units_per_EM ? d->face->units_per_EM : 2048;
-        m->slopeRise = (INT16)std::min(rise, 0x7FFF);
-        m->slopeRun = (INT16)((int64_t)m->slopeRise * DWRITE_OBLIQUE_SLANT / 65536);
+    DWRITE_CARET_METRICS_ out = { 1, 0, 0 };
+    {
+        tt::ScopedLock l(d->lock);
+        TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(d->face, FT_SFNT_HHEA);
+        if (hh && (hh->caret_Slope_Rise || hh->caret_Slope_Run)) out = { hh->caret_Slope_Rise, hh->caret_Slope_Run, hh->caret_Offset };
+        if ((sims & 2) && !out.slopeRun) {   /* a simulated oblique face leans by our slant */
+            int rise = d->face->units_per_EM ? d->face->units_per_EM : 2048;
+            out.slopeRise = (INT16)std::min(rise, 0x7FFF);
+            out.slopeRun = (INT16)((int64_t)out.slopeRise * DWRITE_OBLIQUE_SLANT / 65536);
+        }
     }
+    *m = out;
 }
 
 void dwrite_panose(FaceData *d, DWRITE_PANOSE_ *p)
 {
-    tt::ScopedLock l(d->lock);
-    memset(p, 0, sizeof *p);
-    if (const TT_OS2 *o = os2_of(d->face)) memcpy(p->values, o->panose, sizeof p->values);
+    DWRITE_PANOSE_ out = {};
+    {
+        tt::ScopedLock l(d->lock);
+        if (const TT_OS2 *o = os2_of(d->face)) memcpy(out.values, o->panose, sizeof out.values);
+    }
+    *p = out;
 }
 
 BOOL dwrite_is_monospaced(FaceData *d)
@@ -90,74 +100,76 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
     if (!count) return E_INVALIDARG;
     *count = 0;
     if (max && !ranges) return E_INVALIDARG;
-    tt::ScopedLock l(d->lock);
-    if (!d->have_ranges) {
-        FT_Face f = d->face;
-        bool from_cmap = false;
-        FT_ULong cmap_len = 0;
-        if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &cmap_len) && cmap_len >= 4 && cmap_len <= 16u * 1024u * 1024u) {
-            std::vector<uint8_t> cmap(cmap_len);
-            if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.data(), &cmap_len)) {
-                auto rd16 = [&](size_t off) -> uint16_t { return (uint16_t)((cmap[off] << 8) | cmap[off + 1]); };
-                auto rd32 = [&](size_t off) -> uint32_t {
-                    return ((uint32_t)cmap[off] << 24) | ((uint32_t)cmap[off + 1] << 16) | ((uint32_t)cmap[off + 2] << 8) | cmap[off + 3];
-                };
-                uint16_t ntab = rd16(2);
-                uint32_t off_full = 0, off_bmp = 0;
-                for (uint16_t i = 0; i < ntab && 4u + (size_t)(i + 1) * 8u <= cmap_len; i++) {
-                    size_t rec = 4u + (size_t)i * 8u;
-                    if (rd16(rec) == 3 /* Windows */) {
-                        uint16_t enc = rd16(rec + 2);
-                        uint32_t off = rd32(rec + 4);
-                        if (enc == 10 && off) { off_full = off; break; }
-                        if (enc == 1 && off && !off_bmp) off_bmp = off;
+    {
+        tt::ScopedLock l(d->lock);
+        if (!d->have_ranges) {
+            FT_Face f = d->face;
+            bool from_cmap = false;
+            FT_ULong cmap_len = 0;
+            if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &cmap_len) && cmap_len >= 4 && cmap_len <= 16u * 1024u * 1024u) {
+                std::vector<uint8_t> cmap(cmap_len);
+                if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.data(), &cmap_len)) {
+                    auto rd16 = [&](size_t off) -> uint16_t { return (uint16_t)((cmap[off] << 8) | cmap[off + 1]); };
+                    auto rd32 = [&](size_t off) -> uint32_t {
+                        return ((uint32_t)cmap[off] << 24) | ((uint32_t)cmap[off + 1] << 16) | ((uint32_t)cmap[off + 2] << 8) | cmap[off + 3];
+                    };
+                    uint16_t ntab = rd16(2);
+                    uint32_t off_full = 0, off_bmp = 0;
+                    for (uint16_t i = 0; i < ntab && 4u + (size_t)(i + 1) * 8u <= cmap_len; i++) {
+                        size_t rec = 4u + (size_t)i * 8u;
+                        if (rd16(rec) == 3 /* Windows */) {
+                            uint16_t enc = rd16(rec + 2);
+                            uint32_t off = rd32(rec + 4);
+                            if (enc == 10 && off) { off_full = off; break; }
+                            if (enc == 1 && off && !off_bmp) off_bmp = off;
+                        }
                     }
-                }
-                uint32_t sub = off_full ? off_full : off_bmp;
-                auto push_range = [&](uint32_t first, uint32_t last) {
-                    if (first > last) return;
-                    if (!d->ranges.empty() && d->ranges.back().last < UINT32_MAX && d->ranges.back().last + 1u == first) d->ranges.back().last = last;
-                    else d->ranges.push_back({ first, last });
-                };
-                if (sub && (size_t)sub < cmap_len && cmap_len - (size_t)sub >= 2u) {
-                    uint16_t fmt = rd16(sub);
-                    if (fmt == 4 && cmap_len - (size_t)sub >= 14u) {
-                        uint16_t segs = rd16(sub + 6) / 2u;
-                        size_t end_off = (size_t)sub + 14u;
-                        if ((size_t)segs * 2u + 2u <= cmap_len - end_off) {
-                            size_t start_off = end_off + (size_t)segs * 2u + 2u;
-                            if ((size_t)segs * 2u <= cmap_len - start_off) {
+                    uint32_t sub = off_full ? off_full : off_bmp;
+                    auto push_range = [&](uint32_t first, uint32_t last) {
+                        if (first > last) return;
+                        if (!d->ranges.empty() && d->ranges.back().last < UINT32_MAX && d->ranges.back().last + 1u == first) d->ranges.back().last = last;
+                        else d->ranges.push_back({ first, last });
+                    };
+                    if (sub && (size_t)sub < cmap_len && cmap_len - (size_t)sub >= 2u) {
+                        uint16_t fmt = rd16(sub);
+                        if (fmt == 4 && cmap_len - (size_t)sub >= 14u) {
+                            uint16_t segs = rd16(sub + 6) / 2u;
+                            size_t end_off = (size_t)sub + 14u;
+                            if ((size_t)segs * 2u + 2u <= cmap_len - end_off) {
+                                size_t start_off = end_off + (size_t)segs * 2u + 2u;
+                                if ((size_t)segs * 2u <= cmap_len - start_off) {
+                                    from_cmap = true;
+                                    for (uint16_t j = 0; j < segs; j++) {
+                                        uint16_t endc = rd16(end_off + (size_t)j * 2u);
+                                        if (endc == 0xFFFFu) break;
+                                        push_range(rd16(start_off + (size_t)j * 2u), endc);
+                                    }
+                                }
+                            }
+                        } else if (fmt == 12 && cmap_len - (size_t)sub >= 16u) {
+                            uint32_t ngroups = rd32(sub + 12);
+                            size_t g_off = (size_t)sub + 16u;
+                            if (ngroups <= (cmap_len - g_off) / 12u) {
                                 from_cmap = true;
-                                for (uint16_t j = 0; j < segs; j++) {
-                                    uint16_t endc = rd16(end_off + (size_t)j * 2u);
-                                    if (endc == 0xFFFFu) break;
-                                    push_range(rd16(start_off + (size_t)j * 2u), endc);
+                                for (uint32_t j = 0; j < ngroups; j++) {
+                                    size_t go = g_off + (size_t)j * 12u;
+                                    push_range(rd32(go), rd32(go + 4u));
                                 }
                             }
                         }
-                    } else if (fmt == 12 && cmap_len - (size_t)sub >= 16u) {
-                        uint32_t ngroups = rd32(sub + 12);
-                        size_t g_off = (size_t)sub + 16u;
-                        if (ngroups <= (cmap_len - g_off) / 12u) {
-                            from_cmap = true;
-                            for (uint32_t j = 0; j < ngroups; j++) {
-                                size_t go = g_off + (size_t)j * 12u;
-                                push_range(rd32(go), rd32(go + 4u));
-                            }
-                        }
                     }
                 }
             }
-        }
-        if (!from_cmap) {
-            dwrite_select_charmap(f);
-            FT_UInt g = 0;
-            for (FT_ULong c = FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
-                if (!d->ranges.empty() && d->ranges.back().last + 1 == c) d->ranges.back().last = (UINT32)c;
-                else d->ranges.push_back({ (UINT32)c, (UINT32)c });
+            if (!from_cmap) {
+                dwrite_select_charmap(f);
+                FT_UInt g = 0;
+                for (FT_ULong c = FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
+                    if (!d->ranges.empty() && d->ranges.back().last + 1 == c) d->ranges.back().last = (UINT32)c;
+                    else d->ranges.push_back({ (UINT32)c, (UINT32)c });
+                }
             }
+            d->have_ranges = true;
         }
-        d->have_ranges = true;
     }
     *count = (UINT32)d->ranges.size();
     if (size_t n = std::min<size_t>(max, d->ranges.size())) memcpy(ranges, d->ranges.data(), n * sizeof *ranges);
@@ -170,13 +182,28 @@ BOOL dwrite_has_kerning(FaceData *d) { tt::ScopedLock l(d->lock); return FT_HAS_
 
 void dwrite_kerning(FaceData *d, const UINT16 *glyphs, UINT32 n, INT32 *adjustments)
 {
-    tt::ScopedLock l(d->lock);
-    bool kern = FT_HAS_KERNING(d->face);
-    for (UINT32 i = 0; i + 1 < n; i++) {
-        FT_Vector v = { 0, 0 };
-        adjustments[i] = kern && !FT_Get_Kerning(d->face, glyphs[i], glyphs[i + 1], FT_KERNING_UNSCALED, &v) ? (INT32)v.x : 0;
+    if (!n) return;
+    constexpr UINT32 CHUNK = 256;
+    UINT16 gin[CHUNK + 1];
+    INT32 aout[CHUNK];
+    for (UINT32 off = 0; off < n; off += CHUNK) {
+        UINT32 k = std::min(CHUNK, n - off);
+        UINT32 copy_n = off + k < n ? k + 1 : k;
+        memcpy(gin, glyphs + off, (size_t)copy_n * sizeof(UINT16));
+        {
+            tt::ScopedLock l(d->lock);
+            bool kern = FT_HAS_KERNING(d->face);
+            for (UINT32 i = 0; i < k; i++) {
+                if (off + i + 1 < n) {
+                    FT_Vector v = { 0, 0 };
+                    aout[i] = kern && !FT_Get_Kerning(d->face, gin[i], gin[i + 1], FT_KERNING_UNSCALED, &v) ? (INT32)v.x : 0;
+                } else {
+                    aout[i] = 0;   /* no pair after the last glyph */
+                }
+            }
+        }
+        memcpy(adjustments + off, aout, (size_t)k * sizeof(INT32));
     }
-    adjustments[n - 1] = 0;   /* no pair after the last glyph */
 }
 
 /* ================================================================== vertical glyph variants: GSUB feature 'vert' */
@@ -264,9 +291,22 @@ const std::unordered_map<UINT16, UINT16> &vertical_locked(FaceData *d)
 BOOL dwrite_has_vertical_glyphs(FaceData *d) { tt::ScopedLock l(d->lock); return !vertical_locked(d).empty(); }
 void dwrite_vertical_glyphs(FaceData *d, const UINT16 *nominal, UINT32 n, UINT16 *vertical)
 {
-    tt::ScopedLock l(d->lock);
-    const auto &map = vertical_locked(d);
-    for (UINT32 i = 0; i < n; i++) { auto it = map.find(nominal[i]); vertical[i] = it == map.end() ? nominal[i] : it->second; }
+    if (!n) return;
+    constexpr UINT32 CHUNK = 256;
+    UINT16 nin[CHUNK], vout[CHUNK];
+    for (UINT32 off = 0; off < n; off += CHUNK) {
+        UINT32 k = std::min(CHUNK, n - off);
+        memcpy(nin, nominal + off, (size_t)k * sizeof(UINT16));
+        {
+            tt::ScopedLock l(d->lock);
+            const auto &map = vertical_locked(d);
+            for (UINT32 i = 0; i < k; i++) {
+                auto it = map.find(nin[i]);
+                vout[i] = it == map.end() ? nin[i] : it->second;
+            }
+        }
+        memcpy(vertical + off, vout, (size_t)k * sizeof(UINT16));
+    }
 }
 
 /* ================================================================== recommended rendering mode */
@@ -311,20 +351,28 @@ BOOL dwrite_is_color_font(FaceData *d)
 }
 void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries)
 {
-    tt::ScopedLock l(d->lock);
-    FT_Palette_Data p = palettes_locked(d);
+    FT_Palette_Data p = {};
+    {
+        tt::ScopedLock l(d->lock);
+        p = palettes_locked(d);
+    }
     *palettes = p.num_palettes; *entries = p.num_palette_entries;
 }
 HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries)
 {
-    tt::ScopedLock l(d->lock);
-    FT_Palette_Data p = palettes_locked(d);
-    if (palette >= p.num_palettes) return DWRITE_E_NOCOLOR;
-    if (first > p.num_palette_entries || n > p.num_palette_entries - first || (n && !entries)) return E_INVALIDARG;
-    FT_Color *c = nullptr;
-    if (FT_Palette_Select(d->face, (FT_UShort)palette, &c) || !c) return DWRITE_E_NOCOLOR;
-    for (UINT32 i = 0; i < n; i++)
-        entries[i] = { c[first + i].red / 255.0f, c[first + i].green / 255.0f, c[first + i].blue / 255.0f, c[first + i].alpha / 255.0f };
+    std::vector<DWRITE_COLOR_F_> tmp;
+    {
+        tt::ScopedLock l(d->lock);
+        FT_Palette_Data p = palettes_locked(d);
+        if (palette >= p.num_palettes) return DWRITE_E_NOCOLOR;
+        if (first > p.num_palette_entries || n > p.num_palette_entries - first || (n && !entries)) return E_INVALIDARG;
+        FT_Color *c = nullptr;
+        if (FT_Palette_Select(d->face, (FT_UShort)palette, &c) || !c) return DWRITE_E_NOCOLOR;
+        tmp.resize(n);
+        for (UINT32 i = 0; i < n; i++)
+            tmp[i] = { c[first + i].red / 255.0f, c[first + i].green / 255.0f, c[first + i].blue / 255.0f, c[first + i].alpha / 255.0f };
+    }
+    if (n) memcpy(entries, tmp.data(), (size_t)n * sizeof(DWRITE_COLOR_F_));
     return S_OK;
 }
 
@@ -453,16 +501,18 @@ HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *ru
 
 void dwrite_face_style_props(FaceData *d, int *weight, int *stretch, int *style)
 {
-    tt::ScopedLock l(d->lock);
-    FT_Face f = d->face;
-    const TT_OS2 *o = os2_of(f);
-    int w = o && o->usWeightClass ? (int)o->usWeightClass : (f->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
-    if (w < 1) w = 1;
-    if (w > 999) w = 999;
-    int st = o && o->usWidthClass >= 1 && o->usWidthClass <= 9 ? (int)o->usWidthClass : 5;
-    int sl = 0;
-    if (o && (o->fsSelection & 0x0200)) sl = 1; /* OBLIQUE */
-    else if ((o && (o->fsSelection & 0x0001)) || (f->style_flags & FT_STYLE_FLAG_ITALIC)) sl = 2; /* ITALIC */
+    int w = 400, st = 5, sl = 0;
+    {
+        tt::ScopedLock l(d->lock);
+        FT_Face f = d->face;
+        const TT_OS2 *o = os2_of(f);
+        w = o && o->usWeightClass ? (int)o->usWeightClass : (f->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
+        if (w < 1) w = 1;
+        if (w > 999) w = 999;
+        st = o && o->usWidthClass >= 1 && o->usWidthClass <= 9 ? (int)o->usWidthClass : 5;
+        if (o && (o->fsSelection & 0x0200)) sl = 1; /* OBLIQUE */
+        else if ((o && (o->fsSelection & 0x0001)) || (f->style_flags & FT_STYLE_FLAG_ITALIC)) sl = 2; /* ITALIC */
+    }
     if (weight) *weight = w;
     if (stretch) *stretch = st;
     if (style) *style = sl;
@@ -470,18 +520,22 @@ void dwrite_face_style_props(FaceData *d, int *weight, int *stretch, int *style)
 
 void dwrite_face_font_signature(FaceData *d, FONTSIGNATURE_ *sig)
 {
-    memset(sig, 0, sizeof *sig);
-    tt::ScopedLock l(d->lock);
-    const TT_OS2 *o = os2_of(d->face);
-    if (!o) return;
-    sig->fsUsb[0] = (DWORD)o->ulUnicodeRange1;
-    sig->fsUsb[1] = (DWORD)o->ulUnicodeRange2;
-    sig->fsUsb[2] = (DWORD)o->ulUnicodeRange3;
-    sig->fsUsb[3] = (DWORD)o->ulUnicodeRange4;
-    if (o->version >= 1) {
-        sig->fsCsb[0] = (DWORD)o->ulCodePageRange1;
-        sig->fsCsb[1] = (DWORD)o->ulCodePageRange2;
+    FONTSIGNATURE_ out = {};
+    {
+        tt::ScopedLock l(d->lock);
+        const TT_OS2 *o = os2_of(d->face);
+        if (o) {
+            out.fsUsb[0] = (DWORD)o->ulUnicodeRange1;
+            out.fsUsb[1] = (DWORD)o->ulUnicodeRange2;
+            out.fsUsb[2] = (DWORD)o->ulUnicodeRange3;
+            out.fsUsb[3] = (DWORD)o->ulUnicodeRange4;
+            if (o->version >= 1) {
+                out.fsCsb[0] = (DWORD)o->ulCodePageRange1;
+                out.fsCsb[1] = (DWORD)o->ulCodePageRange2;
+            }
+        }
     }
+    *sig = out;
 }
 
 namespace {

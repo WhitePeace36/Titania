@@ -675,13 +675,15 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
             cache_put(d, key, sp, zero);   /* shared: s stays ours while other threads evict it */
         }
         /* cluster map: every character points to the first glyph of its cluster */
-        for (UINT32 g = 0, c = 0; g < n; g++) {
+        UINT32 cc = 0;
+        for (UINT32 g = 0; g < n; g++) {
             if (g && s.cluster[g] == s.cluster[g - 1]) continue;
             UINT32 next = n;
             for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != s.cluster[g]) { next = k; break; }
             UINT32 cend = next < n ? s.cluster[next] : len;
-            for (; c < cend && c < len; c++) clusters[c] = (UINT16)g;
+            for (; cc < cend && cc < len; cc++) clusters[cc] = (UINT16)g;
         }
+        for (; cc < len; cc++) clusters[cc] = n ? (UINT16)(n - 1) : 0;
         bool has_armenian = false;
         if (sa->script == USCRIPT_ARMENIAN /* 3: collides with Win DirectWrite Script_Arabic */) {
             for (UINT32 ci = 0; ci < len;) {
@@ -728,8 +730,9 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
         }
         for (UINT32 c = 0; c < len; c++) {
             text_props[c] = {};
-            bool boundary = c + 1 == len || clusters[c + 1] != clusters[c];
-            text_props[c].canBreakShapingAfter = boundary && (c + 1 == len || !s.unsafe[clusters[c + 1]]);
+            UINT16 next_g = c + 1 < len ? clusters[c + 1] : 0;
+            bool boundary = c + 1 == len || next_g != clusters[c];
+            text_props[c].canBreakShapingAfter = boundary && (c + 1 == len || (next_g < n && next_g < s.unsafe.size() && !s.unsafe[next_g]));
         }
         *glyph_count = n;
         return S_OK;
@@ -740,10 +743,11 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
         BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens,
         UINT32 feature_ranges, std::vector<int32_t> &adv, std::vector<int32_t> &dx, std::vector<int32_t> &dy, UINT32 *upem)
     {
+        if (n > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
         DWRITE_FONT_METRICS_ fm; face->GetMetrics(&fm);
         *upem = fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048;
+        if (!n) { adv.clear(); dx.clear(); dy.clear(); return S_OK; }
         adv.assign(n, 0); dx.assign(n, 0); dy.assign(n, 0);
-        if (!n) return S_OK;
         ShapeArgs a = { (const char16_t *)text, len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges };
         std::shared_ptr<const Shaped> hit;
         Shaped s;

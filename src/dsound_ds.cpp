@@ -267,14 +267,14 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
         if (!dev->primary) {
             Buffer *p = new (std::nothrow) Buffer(dev, true);
             if (!p) return DSERR_OUTOFMEMORY;
-            p->ref_ = 0; p->ifaces_ = 0;
+            p->ref_ = 0; p->ifaces_ = 1;   /* DSound's owner ref, released in ~DSound() */
             p->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
             Fmt pf;
             if (parse_format((const WAVEFORMATEX *)dev->primary_fmt.data(), &pf) != DS_OK_) pf = Fmt();
             if (p->alloc_primary(pf) != DS_OK_) { delete p; return DSERR_OUTOFMEMORY; }
             p->recalc();
             dev->primary = p;
-        } else if (!dev->primary->ref_) {   /* re-created after the last release: takes the new description's controls */
+        } else if (!__atomic_load_n(&dev->primary->ref_, __ATOMIC_ACQUIRE)) {   /* re-created after the last release: takes the new description's controls */
             dev->primary->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
         }
         dev->primary->addref_internal();

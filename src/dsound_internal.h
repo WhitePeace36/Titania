@@ -586,6 +586,7 @@ public:
         }
         for (FxSlot &s : fx) s.release();
         if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
+        pthread_mutex_destroy(&fx_lock);
         dev->release();
     }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
@@ -694,9 +695,10 @@ public:
         pthread_mutex_lock(&dev->lock);
         for (Buffer *b : dev->buffers) b->playing = false;
         Buffer *p = dev->primary;
+        if (p) p->playing = false;
         dev->primary = nullptr;
         pthread_mutex_unlock(&dev->lock);
-        if (p) delete p;   /* the primary buffer belongs to the object */
+        if (p) p->iface_down();   /* drop DSound's owner ref; caller refs keep p and p->dev alive */
         dev->release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

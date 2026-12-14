@@ -396,7 +396,7 @@ public:
             if (d.photo <= 1 && d.spp == 1) fmt = d.bps == 1 ? &GUID_WICPixelFormatBlackWhite : d.bps == 4 ? &GUID_WICPixelFormat4bppGray : d.bps == 8 ? &GUID_WICPixelFormat8bppGray : d.bps == 16 ? &GUID_WICPixelFormat16bppGray : d.bps == 32 ? &GUID_WICPixelFormat32bppGrayFloat : nullptr;
             else if (d.photo <= 1 && d.spp == 2 && d.bps == 8) fmt = d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA;
             else if (d.photo == 2 && d.spp == 3) fmt = (d.bps == 1 || d.bps == 4 || d.bps == 8) ? &GUID_WICPixelFormat24bppBGR : d.bps == 16 ? &GUID_WICPixelFormat48bppRGB : d.bps == 32 ? &GUID_WICPixelFormat96bppRGBFloat : nullptr;
-            else if (d.photo == 2 && d.spp >= 4) fmt = (d.bps == 1 || d.bps == 4 || d.bps == 8) ? (d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA) : d.bps == 16 ? (d.extra == 1 ? &GUID_WICPixelFormat64bppPRGBA : &GUID_WICPixelFormat64bppRGBA) : d.bps == 32 ? (d.extra == 1 ? &GUID_WICPixelFormat128bppPRGBAFloat : &GUID_WICPixelFormat128bppRGBAFloat) : nullptr;
+            else if (d.photo == 2 && d.spp >= 4 && d.spp <= 0x100000u) fmt = (d.bps == 1 || d.bps == 4 || d.bps == 8) ? (d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA) : d.bps == 16 ? (d.extra == 1 ? &GUID_WICPixelFormat64bppPRGBA : &GUID_WICPixelFormat64bppRGBA) : d.bps == 32 ? (d.extra == 1 ? &GUID_WICPixelFormat128bppPRGBAFloat : &GUID_WICPixelFormat128bppRGBAFloat) : nullptr;
             else if (d.photo == 3 && d.spp == 1 && (d.bps == 1 || d.bps == 4 || d.bps == 8)) {
                 fmt = d.bps == 1 ? &GUID_WICPixelFormat1bppIndexed : d.bps == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
                 unsigned nc = 1u << d.bps;
@@ -466,9 +466,15 @@ public:
         const Ifd &d = ifds[i];
         if (d.tiled || (d.planar != 1 && d.planar != 2)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         const BYTE *p = data->p; size_t n = data->n;
-        uint64_t srb64 = ((uint64_t)f.w * d.bps * d.spp + 7) / 8;
+        uint64_t bits_per_px = 0, row_bits = 0;
+        if (!d.spp ||
+            __builtin_mul_overflow((uint64_t)d.bps, (uint64_t)d.spp, &bits_per_px) ||
+            __builtin_mul_overflow((uint64_t)f.w, bits_per_px, &row_bits) ||
+            __builtin_add_overflow(row_bits, 7ull, &row_bits))
+            return WINCODEC_ERR_BADIMAGE;
+        uint64_t srb64 = row_bits / 8;
         /* a sample row past 4 GiB cannot be decoded */
-        if (srb64 > UINT32_MAX) return WINCODEC_ERR_BADIMAGE;
+        if (!srb64 || srb64 > UINT32_MAX) return WINCODEC_ERR_BADIMAGE;
         UINT srb = (UINT)srb64;
         /* review R2: the samples of the whole frame, sized by the header (many samples per pixel make them far
          * larger than the frame the caller holds): a size past what can be allocated is E_OUTOFMEMORY, and the
@@ -477,9 +483,9 @@ public:
         wic_buf raw;
         if (!wic_alloc_size(srb, f.h, 1, &want) || !raw.alloc(want)) return E_OUTOFMEMORY;
         UINT rps = std::min<UINT>(d.rps ? d.rps : f.h, f.h);
-        auto decomp_strip = [&](size_t sidx, BYTE *o, size_t strip_want) -> HRESULT {
+        auto decomp_strip = [&](uint64_t sidx, BYTE *o, size_t strip_want) -> HRESULT {
             if (sidx >= d.strips.size()) return S_OK;
-            size_t so = d.strips[sidx], sc = sidx < d.counts.size() ? d.counts[sidx] : n - so;
+            size_t so = d.strips[(size_t)sidx], sc = sidx < d.counts.size() ? d.counts[(size_t)sidx] : n - so;
             if (so >= n) return S_OK;
             sc = std::min(sc, n - so);
             switch (d.comp) {
@@ -496,18 +502,22 @@ public:
         };
         if (d.planar == 2) {
             if (d.bps != 8 && d.bps != 16 && d.bps != 32) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+            if (d.spp > 256) return WINCODEC_ERR_BADIMAGE;
             UINT bpc = d.bps / 8;
-            UINT psrb = f.w * bpc;
+            uint64_t psrb64 = 0;
+            if (__builtin_mul_overflow((uint64_t)f.w, (uint64_t)bpc, &psrb64) || !psrb64 || psrb64 > UINT32_MAX)
+                return WINCODEC_ERR_BADIMAGE;
+            UINT psrb = (UINT)psrb64;
             size_t pwant = 0;
             if (!wic_alloc_size(psrb, f.h, 1, &pwant)) return E_OUTOFMEMORY;
-            size_t strips_per_plane = ((size_t)f.h + rps - 1) / rps;
+            uint64_t strips_per_plane = ((uint64_t)f.h - 1) / rps + 1;
             for (UINT c = 0; c < d.spp; c++) {
                 wic_buf plane;
                 if (!plane.alloc(pwant)) return E_OUTOFMEMORY;
                 size_t pgot = 0;
-                for (size_t s = 0; s < strips_per_plane && pgot < pwant; s++) {
+                for (uint64_t s = 0; s < strips_per_plane && pgot < pwant; s++) {
                     size_t sw = std::min<size_t>((size_t)psrb * rps, pwant - pgot);
-                    HRESULT hr = decomp_strip(c * strips_per_plane + s, plane.p + pgot, sw);
+                    HRESULT hr = decomp_strip((uint64_t)c * strips_per_plane + s, plane.p + pgot, sw);
                     if (FAILED(hr)) return hr;
                     pgot += sw;
                 }
@@ -537,16 +547,27 @@ public:
             }
             if (!le && d.bps == 16) for (size_t k = 0; k + 1 < want; k += 2) std::swap(raw.p[k], raw.p[k + 1]);
             if (!le && d.bps == 32) for (size_t k = 0; k + 3 < want; k += 4) { std::swap(raw.p[k], raw.p[k + 3]); std::swap(raw.p[k + 1], raw.p[k + 2]); }
-            if (d.predictor == 2) {
+            if (d.predictor == 2 && (d.bps == 8 || d.bps == 16)) {
+                uint64_t samples = 0;
+                if (__builtin_mul_overflow((uint64_t)f.w, (uint64_t)d.spp, &samples) ||
+                    samples > (uint64_t)srb / (d.bps / 8))
+                    return WINCODEC_ERR_BADIMAGE;
                 for (UINT y = 0; y < f.h; y++) {
                     BYTE *r = raw.p + (size_t)y * srb;
-                    if (d.bps == 8) for (UINT x = d.spp; x < f.w * d.spp; x++) r[x] = (BYTE)(r[x] + r[x - d.spp]);
-                    else if (d.bps == 16) { uint16_t *r16 = (uint16_t *)(void *)r; for (UINT x = d.spp; x < f.w * d.spp; x++) r16[x] = (uint16_t)(r16[x] + r16[x - d.spp]); }
+                    if (d.bps == 8) for (uint64_t x = d.spp; x < samples; x++) r[x] = (BYTE)(r[x] + r[x - d.spp]);
+                    else { uint16_t *r16 = (uint16_t *)(void *)r; for (uint64_t x = d.spp; x < samples; x++) r16[x] = (uint16_t)(r16[x] + r16[x - d.spp]); }
                 }
             }
         }
         const wic_pf *pf = wic_pf_find(*f.fmt);
-        UINT drb = wic_row_bytes(pf->bpp, f.w);
+        uint64_t drb64 = ((uint64_t)pf->bpp * f.w + 7) / 8;
+        if (drb64 > stride) return WINCODEC_ERR_BADIMAGE;
+        UINT drb = (UINT)drb64;
+        if (d.bps >= 8) {
+            uint64_t need_srb = 0;
+            if (__builtin_mul_overflow((uint64_t)f.w * (d.bps / 8), (uint64_t)d.spp, &need_srb) || need_srb > srb)
+                return WINCODEC_ERR_BADIMAGE;
+        }
         for (UINT y = 0; y < f.h; y++) {
             const BYTE *s = raw.p + (size_t)y * srb;
             BYTE *o = dst + (size_t)y * stride;
@@ -559,30 +580,30 @@ public:
                 for (UINT x = 0; x < f.w; x++) {
                     size_t base = (size_t)x * d.spp;
                     if (d.spp == 3) {
-                        o[3 * x] = sample_at(base + 2);
-                        o[3 * x + 1] = sample_at(base + 1);
-                        o[3 * x + 2] = sample_at(base);
+                        o[(size_t)3 * x] = sample_at(base + 2);
+                        o[(size_t)3 * x + 1] = sample_at(base + 1);
+                        o[(size_t)3 * x + 2] = sample_at(base);
                     } else {
-                        o[4 * x] = sample_at(base + 2);
-                        o[4 * x + 1] = sample_at(base + 1);
-                        o[4 * x + 2] = sample_at(base);
-                        o[4 * x + 3] = sample_at(base + 3);
+                        o[(size_t)4 * x] = sample_at(base + 2);
+                        o[(size_t)4 * x + 1] = sample_at(base + 1);
+                        o[(size_t)4 * x + 2] = sample_at(base);
+                        o[(size_t)4 * x + 3] = sample_at(base + 3);
                     }
                 }
             } else if (d.photo == 2 && d.bps == 8) {
                 for (UINT x = 0; x < f.w; x++) {
                     const BYTE *q = s + (size_t)x * d.spp;
-                    if (d.spp == 3) { o[3 * x] = q[2]; o[3 * x + 1] = q[1]; o[3 * x + 2] = q[0]; }
-                    else { o[4 * x] = q[2]; o[4 * x + 1] = q[1]; o[4 * x + 2] = q[0]; o[4 * x + 3] = q[3]; }
+                    if (d.spp == 3) { o[(size_t)3 * x] = q[2]; o[(size_t)3 * x + 1] = q[1]; o[(size_t)3 * x + 2] = q[0]; }
+                    else { o[(size_t)4 * x] = q[2]; o[(size_t)4 * x + 1] = q[1]; o[(size_t)4 * x + 2] = q[0]; o[(size_t)4 * x + 3] = q[3]; }
                 }
             } else if (d.photo == 2 && d.bps == 16 && d.spp > 4) {
                 for (UINT x = 0; x < f.w; x++) memcpy(o + (size_t)8 * x, s + (size_t)x * d.spp * 2, 8);
             } else if (d.photo == 2 && d.bps == 32 && d.spp > 4) {
                 for (UINT x = 0; x < f.w; x++) memcpy(o + (size_t)16 * x, s + (size_t)x * d.spp * 4, 16);
             } else if (d.photo <= 1 && d.spp == 2) {
-                for (UINT x = 0; x < f.w; x++) { BYTE g = d.photo == 0 ? (BYTE)~s[2 * x] : s[2 * x]; o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = g; o[4 * x + 3] = s[2 * x + 1]; }
+                for (UINT x = 0; x < f.w; x++) { BYTE g = d.photo == 0 ? (BYTE)~s[(size_t)2 * x] : s[(size_t)2 * x]; o[(size_t)4 * x] = o[(size_t)4 * x + 1] = o[(size_t)4 * x + 2] = g; o[(size_t)4 * x + 3] = s[(size_t)2 * x + 1]; }
             } else if (d.photo == 5 && d.spp > 4) {
-                for (UINT x = 0; x < f.w; x++) memcpy(o + 4 * x, s + (size_t)x * d.spp, 4);
+                for (UINT x = 0; x < f.w; x++) memcpy(o + (size_t)4 * x, s + (size_t)x * d.spp, 4);
             } else {
                 memcpy(o, s, std::min(drb, srb));
                 if (d.photo == 0) {   /* WhiteIsZero */

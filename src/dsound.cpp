@@ -456,11 +456,12 @@ void Device::release()
 void Buffer::iface_down()
 {
     if (__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) return;
-    if (primary) return;   /* lives as long as the device object */
-    Device *d = dev;
-    pthread_mutex_lock(&d->lock);
-    for (size_t i = 0; i < d->buffers.size(); i++) if (d->buffers[i] == this) { d->buffers.erase(d->buffers.begin() + i); break; }
-    pthread_mutex_unlock(&d->lock);
+    if (!primary) {
+        Device *d = dev;
+        pthread_mutex_lock(&d->lock);
+        for (size_t i = 0; i < d->buffers.size(); i++) if (d->buffers[i] == this) { d->buffers.erase(d->buffers.begin() + i); break; }
+        pthread_mutex_unlock(&d->lock);
+    }
     delete this;
 }
 
