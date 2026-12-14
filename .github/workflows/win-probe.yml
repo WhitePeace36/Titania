@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep22]
+        suite: [sweep25]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +86,7 @@ jobs:
               "matrix_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
-          elseif ($suite -in @("sweep", "sweep2", "sweep3", "sweep4", "sweep5", "sweep6", "sweep7", "sweep8", "sweep9", "sweep10", "sweep11", "sweep12", "sweep13", "sweep14", "sweep15", "sweep16", "sweep17", "sweep18", "sweep19", "sweep20", "sweep21", "sweep22", "sweep23", "sweep24")) {
+          elseif ($suite -in @("sweep", "sweep2", "sweep3", "sweep4", "sweep5", "sweep6", "sweep7", "sweep8", "sweep9", "sweep10", "sweep11", "sweep12", "sweep13", "sweep14", "sweep15", "sweep16", "sweep17", "sweep18", "sweep19", "sweep20", "sweep21", "sweep22", "sweep23", "sweep24", "sweep25")) {
             cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\${suite}_$arch.exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
             if (Test-Path "out\${suite}_$arch.exe") {
               $p = Start-Process -FilePath ".\out\${suite}_$arch.exe" -RedirectStandardOutput "out\${suite}_win26100_$arch.tsv" -RedirectStandardError "out\${suite}_win26100_${arch}_err.log" -NoNewWindow -PassThru
