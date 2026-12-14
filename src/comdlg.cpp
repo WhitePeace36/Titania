@@ -56,7 +56,7 @@ static UINT pidl_size(const void *pidl) { return (UINT)tt_shell::pidl_size(pidl)
 static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
 {
     size_t len = 0;
-    if (!path || !tt_safe_wcsnlen(path, 32768, &len)) return nullptr;
+    if (!path || !tt_safe_cwcsnlen(path, 32768, &len)) return nullptr;
     if (!len) {
         void *pidl = nullptr;
         auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *))tt_builtin_lookup("shell32", "SHParseDisplayName");
