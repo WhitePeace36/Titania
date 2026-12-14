@@ -1311,7 +1311,7 @@ typedef struct tt_object {
     struct tt_object *own_next, *own_prev;         /* mutexes: the owner thread's owned_mutexes list */
     union {
         struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; bool unbuffered /* FILE_FLAG_NO_BUFFERING: sector-aligned, never completes at once */; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; struct tt_comm *comm; struct tt_xusbh *xusb;
-                 struct tt_share *share; DWORD access; bool posix_delete; uint16_t lk_hint; uint16_t disk;
+                 struct tt_share *share; DWORD access; bool posix_delete; bool nsi; uint16_t lk_hint; uint16_t disk;
                  uint8_t link; /* TT_FILE_VIA_LINK, TT_FILE_LINK, TT_FILE_VIA_PLAIN (file.cpp create_file), 0 */
                  uint8_t waits; /* file.cpp: 0 not known yet, 1 transfers can wait (FIFO, terminal, device, socket), 2 they never do; | SyncIo::NO_NOWAIT */ } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
                  disk: 0x100 | N for \\.\PhysicalDriveN, 'A'..'Z' for the volume \\.\X: (diskdev.cpp);

@@ -446,6 +446,60 @@ static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
         CloseHandle(ov.hEvent);
     }
 
+    /* 8. Direct \\.\Nsi device IOCTLs (IOCTL_NSI_ENUMERATE_OBJECTS_ALL_PARAMETERS / GET_ALL_PARAMETERS / NtDeviceIoControlFile) */
+    {
+        HANDLE hdev = CreateFileW(L"\\\\.\\Nsi", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(hdev != INVALID_HANDLE_VALUE);
+        if (hdev != INVALID_HANDLE_VALUE) {
+            struct my_nsi_enum_ex ex = { 0 };
+            ex.module = &MOD_NDIS;
+            ex.table = 0;
+            ex.first_arg = 1;
+            DWORD bytes = 0;
+            CHECK(DeviceIoControl(hdev, 0x0012001Bu, &ex, sizeof ex, &ex, sizeof ex, &bytes, NULL));
+            CHECK(bytes == sizeof ex && ex.count >= 1);
+            /* 0x0012000F (IOCTL_NSI_GET_ALL_PARAMETERS) with in != out */
+            struct my_nsi_get_all_ex ga_in = { 0 }, ga_out = { 0 };
+            USHORT af4 = AF_INET;
+            struct my_udp_stats_dyn usd = { 0 };
+            ga_in.module = &MOD_UDP;
+            ga_in.table = 0;
+            ga_in.first_arg = 1;
+            ga_in.key = &af4;
+            ga_in.key_size = sizeof af4;
+            ga_in.dynamic_data = &usd;
+            ga_in.dynamic_size = sizeof usd;
+            CHECK(DeviceIoControl(hdev, 0x0012000Fu, &ga_in, sizeof ga_in, &ga_out, sizeof ga_out, &bytes, NULL));
+            CHECK(bytes == sizeof ga_out);
+            /* Valid in + undersized out must fail with ERROR_INVALID_PARAMETER */
+            char small_out[8] = { 0 };
+            SetLastError(0);
+            CHECK(!DeviceIoControl(hdev, 0x0012001Bu, &ex, sizeof ex, small_out, sizeof small_out, &bytes, NULL));
+            CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+            /* Unsupported IOCTL fails with ERROR_INVALID_FUNCTION */
+            SetLastError(0);
+            CHECK(!DeviceIoControl(hdev, 0x001200FFu, &ex, sizeof ex, &ex, sizeof ex, &bytes, NULL));
+            CHECK(GetLastError() == ERROR_INVALID_FUNCTION);
+            /* NtDeviceIoControlFile signals event and preserves Win32 LastError */
+            typedef LONG (WINAPI *pNtDevIoctl_t)(HANDLE, HANDLE, void *, void *, void *, ULONG, void *, ULONG, void *, ULONG);
+            pNtDevIoctl_t pNtIoctl = (pNtDevIoctl_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDeviceIoControlFile");
+            CHECK(pNtIoctl != NULL);
+            if (pNtIoctl) {
+                HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+                struct { ULONG_PTR status; ULONG_PTR info; } iosb = { 0xdead, 0 };
+                struct my_nsi_enum_ex nt_ex = { 0 };
+                nt_ex.module = &MOD_NDIS; nt_ex.table = 0; nt_ex.first_arg = 1;
+                SetLastError(0x13579u);
+                LONG nst = pNtIoctl(hdev, ev, NULL, NULL, &iosb, 0x0012001Bu, &nt_ex, sizeof nt_ex, &nt_ex, sizeof nt_ex);
+                CHECK(nst == 0 && iosb.status == 0 && iosb.info == sizeof nt_ex && nt_ex.count >= 1);
+                CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+                CHECK(GetLastError() == 0x13579u);
+                CloseHandle(ev);
+            }
+            CloseHandle(hdev);
+        }
+    }
+
     FreeLibrary(hnsi);
 }
 

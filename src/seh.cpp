@@ -1747,6 +1747,47 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                    (unsigned long long)orig->Rax, (unsigned long long)orig->Rcx, (unsigned long long)orig->Rdx,
                    (unsigned long long)orig->R8, (unsigned long long)orig->R9, (unsigned long long)orig->Rbx,
                    (unsigned long long)orig->Rsi, (unsigned long long)orig->Rdi, (unsigned long long)orig->Rsp);
+            uint8_t pre48[48] = {};
+            size_t p48_n = 0;
+            if (ret_ok && ret >= 48) {
+                if (tt_seh_safe_read((uintptr_t)(ret - 48), pre48, 48)) p48_n = 48;
+                else {
+                    size_t off = (size_t)(ret & 4095u);
+                    if (off > 0 && off < 48 && tt_seh_safe_read((uintptr_t)(ret - off), pre48, off)) p48_n = off;
+                }
+            }
+            if (p48_n > pre_n) {
+                char p48_buf[160] = "";
+                int l48 = 0;
+                for (size_t i = 0; i < p48_n && l48 < (int)sizeof p48_buf - 4; i++)
+                    l48 += snprintf(p48_buf + l48, sizeof p48_buf - l48, "%s%02x", i ? " " : "", pre48[i]);
+                tt_log("  exec@0 pre%zu=[%s]\n", p48_n, p48_buf);
+            }
+            if (orig->Rcx >= 0x10000u) {
+                uint8_t rb[64] = {};
+                size_t rn = 0;
+                if (tt_seh_safe_read((uintptr_t)orig->Rcx, rb, sizeof rb)) rn = sizeof rb;
+                else {
+                    size_t rem = 4096u - (size_t)(orig->Rcx & 4095u);
+                    if (rem > 0 && rem < sizeof rb && tt_seh_safe_read((uintptr_t)orig->Rcx, rb, rem)) rn = rem;
+                }
+                if (rn) {
+                    char hx[196] = "", asc[68] = "", u16[36] = "";
+                    int hl = 0;
+                    for (size_t i = 0; i < rn && hl < (int)sizeof hx - 4; i++)
+                        hl += snprintf(hx + hl, sizeof hx - hl, "%s%02x", i ? " " : "", rb[i]);
+                    for (size_t i = 0; i < rn && i < 64; i++)
+                        asc[i] = (rb[i] >= 0x20 && rb[i] < 0x7f) ? (char)rb[i] : '.';
+                    size_t un = 0;
+                    for (size_t i = 0; i + 1 < rn && un < 32; i += 2) {
+                        uint16_t ch = (uint16_t)(rb[i] | ((uint16_t)rb[i + 1] << 8));
+                        if (!ch) break;
+                        u16[un++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+                    }
+                    tt_log("  exec@0 rcx[%#llx]: hex=[%s] ascii=\"%s\" u16=\"%s\"\n",
+                           (unsigned long long)orig->Rcx, hx, asc, u16);
+                }
+            }
         }
         if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8) {
             static int dumped_exec_av_icb;

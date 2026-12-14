@@ -1945,6 +1945,17 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         if (ev) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
         return st;
     }
+    if (o->type == TT_OBJ_FILE && o->u.file.nsi) {   /* \\.\Nsi / \Device\Nsi (nsi.cpp) */
+        extern void tt_nsi_ioctl(ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out);
+        DWORD saved = tt_get_last_error();
+        NTSTATUS st = 0; ULONG n = 0;
+        tt_nsi_ioctl(code, in, inl, out, outl, &st, nullptr, &n);
+        tt_set_last_error(saved);
+        if (st == (NTSTATUS)0x00000103u) return (NTSTATUS_)st;
+        if (io) { io->Status = (NTSTATUS_)st; io->Information = n; }
+        if (ev_ref && (st >= 0 || st == (NTSTATUS)0x80000005u)) tt_event_set(ev_ref.get());
+        return (NTSTATUS_)st;
+    }
     if (o->type == TT_OBJ_FILE && o->u.file.disk) {   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
         DWORD n = 0, saved = tt_get_last_error();
         NTSTATUS_ st = 0;
