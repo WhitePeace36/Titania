@@ -1222,18 +1222,32 @@ static void probe_sec2_urlmon(void)
             { "prop_json",NULL,          NULL,  0,               L"application/json" }
         };
         for (size_t i = 0; i < CNT(mcases); i++) {
-            LPWSTR mOut = NULL;
-            HRESULT hr = pMime(NULL, mcases[i].url, (void *)(uintptr_t)mcases[i].buf,
-                               mcases[i].len, mcases[i].prop, 0, &mOut, 0);
-            esc_wstr_z(mOut, sb, sizeof(sb));
+            BYTE wbuf[512];
+            void *pbuf = NULL;
+            if (mcases[i].buf && mcases[i].len > 0 && mcases[i].len < sizeof(wbuf)) {
+                memset(wbuf, 0, sizeof(wbuf));
+                memcpy(wbuf, mcases[i].buf, mcases[i].len);
+                pbuf = wbuf;
+            }
+            LPWSTR volatile mOut = NULL;
+            volatile HRESULT hr = 0;
             char k[64];
             snprintf(k, sizeof(k), "urlmon.mime.%s", mcases[i].name);
-            snprintf(ex, sizeof(ex), "m=%s", sb);
-            emit_hr(k, hr, ex);
-            if (mOut && g_pCoFree) g_pCoFree(mOut);
+            probe_try_begin();
+            hr = pMime(NULL, mcases[i].url, pbuf, mcases[i].len, mcases[i].prop, 0, (LPWSTR *)&mOut, 0);
+            probe_try_end();
+            if (_exc) {
+                emit_exc(k, _exc_code);
+            } else {
+                esc_wstr_z(mOut, sb, sizeof(sb));
+                snprintf(ex, sizeof(ex), "m=%s", sb);
+                emit_hr(k, hr, ex);
+                if (mOut && g_pCoFree) g_pCoFree(mOut);
+            }
+            probe_try_done();
         }
         LPWSTR mOut = NULL;
-        emit_hr("urlmon.mime.null_both", pMime(NULL, NULL, NULL, 0, NULL, 0, &mOut, 0), "-");
+        TRY_HR("urlmon.mime.null_both", pMime(NULL, NULL, NULL, 0, NULL, 0, &mOut, 0));
         if (mOut && g_pCoFree) g_pCoFree(mOut);
         TRY_HR("urlmon.mime.null_out", pMime(NULL, L"a.txt", NULL, 0, NULL, 0, NULL, 0));
     }
@@ -1277,11 +1291,12 @@ static void probe_sec2_urlmon(void)
     }
 
     if (pAsBC) {
-        void *pbc = NULL;
+        void *pbc = NULL, *pbcBad = NULL;
         HRESULT hr = pAsBC(0, NULL, NULL, &pbc);
         emit_hr("urlmon.asyncBC.ok", hr, pbc ? "NONNULL" : "NULL");
         if (pbc) com_release(pbc);
-        emit_hr("urlmon.asyncBC.bad_res", pAsBC(1, NULL, NULL, &pbc), "-");
+        TRY_HR("urlmon.asyncBC.bad_res", pAsBC(1, NULL, NULL, &pbcBad));
+        if (pbcBad) com_release(pbcBad);
         TRY_HR("urlmon.asyncBC.null_out", pAsBC(0, NULL, NULL, NULL));
     }
     if (pAsBCx) {
@@ -1364,7 +1379,7 @@ static void probe_sec3_httpapi(void)
     emit_u32_fn("http.init.v0_bad", pInit(v0, 1u, NULL), GLE_SENTINEL, "-");
     emit_u32_fn("http.init.bad_flags", pInit(v2, 0xFFu, NULL), GLE_SENTINEL, "-");
     emit_u32_fn("http.init.flags0", pInit(v2, 0u, NULL), GLE_SENTINEL, "-");
-    emit_u32_fn("http.init.nonnull_res", pInit(v2, 1u, (void *)(uintptr_t)1), GLE_SENTINEL, "-");
+    TRY_U32("http.init.nonnull_res", pInit(v2, 1u, (void *)(uintptr_t)1));
 
     /* v1 init + term */
     ULONG r1 = pInit(v1, 1u /* SERVER */, NULL);
@@ -1376,10 +1391,10 @@ static void probe_sec3_httpapi(void)
     emit_u32_fn("http.init.v2_srv_cfg", r2, GLE_SENTINEL, "-");
 
     if (r2 == 0 && pCrSess && pClSess && pCrGrp && pClGrp) {
-        ULONGLONG sid = 0, gid = 0;
-        emit_u32_fn("http.sess.v1_bad", pCrSess(v1, &sid, 0), GLE_SENTINEL, "-");
-        emit_u32_fn("http.sess.v3_bad", pCrSess(v3, &sid, 0), GLE_SENTINEL, "-");
-        emit_u32_fn("http.sess.bad_res", pCrSess(v2, &sid, 1), GLE_SENTINEL, "-");
+        ULONGLONG sid = 0, sidBad = 0, gid = 0, gidBad = 0;
+        emit_u32_fn("http.sess.v1_bad", pCrSess(v1, &sidBad, 0), GLE_SENTINEL, "-");
+        emit_u32_fn("http.sess.v3_bad", pCrSess(v3, &sidBad, 0), GLE_SENTINEL, "-");
+        emit_u32_fn("http.sess.bad_res", pCrSess(v2, &sidBad, 1), GLE_SENTINEL, "-");
         TRY_U32("http.sess.null_out", pCrSess(v2, NULL, 0));
 
         ULONG rs = pCrSess(v2, &sid, 0);
@@ -1396,14 +1411,14 @@ static void probe_sec3_httpapi(void)
             ss.State = 0u;
             emit_u32_fn("http.sess.setState_act", pSetSP(sid, 5u, &ss, (ULONG)sizeof(ss)), GLE_SENTINEL, "-");
             emit_u32_fn("http.sess.setProp_badid", pSetSP(sid, 99u, &ss, (ULONG)sizeof(ss)), GLE_SENTINEL, "-");
-            emit_u32_fn("http.sess.setProp_badsess", pSetSP(0, 5u, &ss, (ULONG)sizeof(ss)), GLE_SENTINEL, "-");
+            TRY_U32("http.sess.setProp_badsess", pSetSP(0, 5u, &ss, (ULONG)sizeof(ss)));
             emit_u32_fn("http.sess.qryProp_small", pQrySP(sid, 5u, &qss, 2u, &rl), GLE_SENTINEL, "-");
         }
 
-        emit_u32_fn("http.grp.bad_sess0", pCrGrp(0, &gid, 0), GLE_SENTINEL, "-");
-        emit_u32_fn("http.grp.bad_sess_dead", pCrGrp(0xDEADULL, &gid, 0), GLE_SENTINEL, "-");
+        TRY_U32("http.grp.bad_sess0", pCrGrp(0, &gidBad, 0));
+        TRY_U32("http.grp.bad_sess_dead", pCrGrp(0xDEADULL, &gidBad, 0));
         if (rs == 0 && sid) {
-            emit_u32_fn("http.grp.bad_res", pCrGrp(sid, &gid, 1), GLE_SENTINEL, "-");
+            emit_u32_fn("http.grp.bad_res", pCrGrp(sid, &gidBad, 1), GLE_SENTINEL, "-");
             TRY_U32("http.grp.null_out", pCrGrp(sid, NULL, 0));
 
             ULONG rg = pCrGrp(sid, &gid, 0);
@@ -1439,7 +1454,7 @@ static void probe_sec3_httpapi(void)
                     emit_u32_fn("http.grp.setProp_badid", pSetP(gid, 99u, &st, (ULONG)sizeof(st)), GLE_SENTINEL, "-");
                     emit_u32_fn("http.grp.setProp_small", pSetP(gid, 5u, &st, 2u), GLE_SENTINEL, "-");
                     emit_u32_fn("http.grp.qryProp_small", pQryP(gid, 5u, &qst, 2u, &retLen), GLE_SENTINEL, "-");
-                    emit_u32_fn("http.grp.setProp_badgrp", pSetP(0, 5u, &st, (ULONG)sizeof(st)), GLE_SENTINEL, "-");
+                    TRY_U32("http.grp.setProp_badgrp", pSetP(0, 5u, &st, (ULONG)sizeof(st)));
                     TRY_U32("http.grp.setProp_null", pSetP(gid, 5u, NULL, (ULONG)sizeof(st)));
                 }
 
@@ -1458,22 +1473,22 @@ static void probe_sec3_httpapi(void)
                     emit_u32_fn("http.url.add_ftp", pAddUrl(gid, L"ftp://127.0.0.1:58221/a/", 0, 0), GLE_SENTINEL, "-");
                     emit_u32_fn("http.url.add_empty", pAddUrl(gid, L"", 0, 0), GLE_SENTINEL, "-");
                     emit_u32_fn("http.url.add_bad_res", pAddUrl(gid, kUrl, 0, 1), GLE_SENTINEL, "-");
-                    emit_u32_fn("http.url.add_bad_grp", pAddUrl(0, kUrl, 0, 0), GLE_SENTINEL, "-");
+                    TRY_U32("http.url.add_bad_grp", pAddUrl(0, kUrl, 0, 0));
                     TRY_U32("http.url.add_null", pAddUrl(gid, NULL, 0, 0));
                 }
 
                 emit_u32_fn("http.grp.close", pClGrp(gid), GLE_SENTINEL, "-");
             }
-            emit_u32_fn("http.grp.close_0", pClGrp(0), GLE_SENTINEL, "-");
+            TRY_U32("http.grp.close_0", pClGrp(0));
             emit_u32_fn("http.sess.close", pClSess(sid), GLE_SENTINEL, "-");
         }
-        emit_u32_fn("http.sess.close_0", pClSess(0), GLE_SENTINEL, "-");
+        TRY_U32("http.sess.close_0", pClSess(0));
     }
 
     if (r2 == 0 && pCrRQ && pClRQ) {
-        HANDLE hq = NULL;
-        emit_u32_fn("http.rq.v1_bad", pCrRQ(v1, NULL, NULL, 0, &hq), GLE_SENTINEL, "-");
-        emit_u32_fn("http.rq.bad_flags", pCrRQ(v2, NULL, NULL, 0xFFu, &hq), GLE_SENTINEL, "-");
+        HANDLE hq = NULL, hqBad = NULL;
+        emit_u32_fn("http.rq.v1_bad", pCrRQ(v1, NULL, NULL, 0, &hqBad), GLE_SENTINEL, "-");
+        emit_u32_fn("http.rq.bad_flags", pCrRQ(v2, NULL, NULL, 0xFFu, &hqBad), GLE_SENTINEL, "-");
         TRY_U32("http.rq.null_out", pCrRQ(v2, NULL, NULL, 0, NULL));
 
         ULONG rq = pCrRQ(v2, NULL, NULL, 0, &hq);
@@ -1483,7 +1498,7 @@ static void probe_sec3_httpapi(void)
             if (pShutRQ) emit_u32_fn("http.rq.shutdown", pShutRQ(hq), GLE_SENTINEL, "-");
             emit_u32_fn("http.rq.close", pClRQ(hq), GLE_SENTINEL, "-");
         }
-        emit_u32_fn("http.rq.close_null", pClRQ(NULL), GLE_SENTINEL, "-");
+        TRY_U32("http.rq.close_null", pClRQ(NULL));
     }
 
     if (r2 == 0) {
@@ -1553,7 +1568,7 @@ static void probe_sec4_webservices(void)
     void *err = NULL, *errBad = NULL;
     HRESULT hr = pCrErr(NULL, 0, &err);
     emit_hr("ws.err.create", hr, err ? "NONNULL" : "NULL");
-    emit_hr("ws.err.create_badcnt", pCrErr(NULL, 1, &errBad), "-");
+    TRY_HR("ws.err.create_badcnt", pCrErr(NULL, 1, &errBad));
     if (errBad && pFrErr) pFrErr(errBad);
     TRY_HR("ws.err.create_null_out", pCrErr(NULL, 0, NULL));
     if (err && pGetEP && pRstErr) {
@@ -2205,8 +2220,9 @@ static void probe_sec5_scrrun_jscript(void)
                 snprintf(ex, sizeof(ex), "st=%lu", (unsigned long)st);
                 emit_hr("jscript.getState_closed", hr, ex);
 
-                emit_hr("jscript.eval_after_close",
-                        COM_FN(fn_Parse, pParse, 5)(pParse, L"1+1", NULL, NULL, NULL, 0, 0, 0x20u, &res, &ei), "-");
+                TRY_HR("jscript.eval_after_close",
+                       COM_FN(fn_Parse, pParse, 5)(pParse, L"1+1", NULL, NULL, NULL, 0, 0, 0x20u, &res, &ei));
+                bstr_free(ei.bstrSource); bstr_free(ei.bstrDescription); bstr_free(ei.bstrHelpFile);
                 com_release(pParse);
             }
             com_release(pAS);
@@ -2287,12 +2303,13 @@ static void probe_sec6_db(void)
             emit_int_fn("esent.setPar.baseName", pSetPar(&inst, 0, 3u, 0, L"s22"), GLE_SENTINEL, "-");
             emit_int_fn("esent.setPar.circLog", pSetPar(&inst, 0, 17u, 1u, NULL), GLE_SENTINEL, "-");
             emit_int_fn("esent.setPar.mkPath", pSetPar(&inst, 0, 100u, 1u, NULL), GLE_SENTINEL, "-");
-            emit_int_fn("esent.setPar.badId", pSetPar(&inst, 0, 999999u, 0, NULL), GLE_SENTINEL, "-");
+            TRY_INT("esent.setPar.badId", pSetPar(&inst, 0, 999999u, 0, NULL));
 
             e = pInit(&inst);
             emit_int_fn("esent.init", e, GLE_SENTINEL, "-");
             if (e >= 0) {
-                emit_int_fn("esent.begSes.badInst", pBegSes(0, &ses, NULL, NULL), GLE_SENTINEL, "-");
+                SW_JET_SESID sesBad = 0;
+                TRY_INT("esent.begSes.badInst", pBegSes(0, &sesBad, NULL, NULL));
                 e = pBegSes(inst, &ses, NULL, NULL);
                 emit_int_fn("esent.begSes", e, GLE_SENTINEL, ses ? "NONNULL" : "NULL");
                 if (e >= 0 && ses) {
@@ -2320,10 +2337,10 @@ static void probe_sec6_db(void)
                             emit_int_fn("esent.addCol_name", pAddCol(ses, tbl, L"name", &cd, NULL, 0, &colNm), GLE_SENTINEL, "-");
 
                             SW_JET_COLUMNDEF badCd = {0}; SW_JET_COLUMNID dummyC = 0;
-                            emit_int_fn("esent.addCol_cb0", pAddCol(ses, tbl, L"bad", &badCd, NULL, 0, &dummyC), GLE_SENTINEL, "-");
+                            TRY_INT("esent.addCol_cb0", pAddCol(ses, tbl, L"bad", &badCd, NULL, 0, &dummyC));
                             badCd.cbStruct = (ULONG)sizeof(badCd);
                             badCd.coltyp = 999u;
-                            emit_int_fn("esent.addCol_badtyp", pAddCol(ses, tbl, L"bad2", &badCd, NULL, 0, &dummyC), GLE_SENTINEL, "-");
+                            TRY_INT("esent.addCol_badtyp", pAddCol(ses, tbl, L"bad2", &badCd, NULL, 0, &dummyC));
 
                             /* Row 1: id=101, name="alpha" */
                             LONG v1 = 101;
@@ -2423,17 +2440,17 @@ static void probe_sec6_db(void)
     fn_SQLDiagW  pSqlDiag  = (fn_SQLDiagW)gpa(L"odbc32.dll", "SQLGetDiagRecW");
 
     if (pSqlAlloc && pSqlFree && pSqlSetE && pSqlGetE && pSqlDiag) {
-        HANDLE henv = NULL, hdbc = NULL, hstmt = NULL;
-        emit_int_fn("odbc.alloc.bad_type", pSqlAlloc(99, NULL, &henv), GLE_SENTINEL, "-");
-        emit_int_fn("odbc.alloc.dbc_null_in", pSqlAlloc(2, NULL, &hdbc), GLE_SENTINEL, "-");
-        emit_int_fn("odbc.alloc.stmt_null_in", pSqlAlloc(3, NULL, &hstmt), GLE_SENTINEL, "-");
+        HANDLE henv = NULL, hdbc = NULL, hstmt = NULL, hBad = NULL;
+        TRY_INT("odbc.alloc.bad_type", pSqlAlloc(99, NULL, &hBad));
+        TRY_INT("odbc.alloc.dbc_null_in", pSqlAlloc(2, NULL, &hBad));
+        TRY_INT("odbc.alloc.stmt_null_in", pSqlAlloc(3, NULL, &hBad));
         TRY_INT("odbc.alloc.env_null_out", pSqlAlloc(1, NULL, NULL));
 
         SHORT sr = pSqlAlloc(1 /* ENV */, NULL, &henv);
         emit_int_fn("odbc.alloc.env", sr, GLE_SENTINEL, henv ? "NONNULL" : "NULL");
         if (sr == 0 && henv) {
             emit_int_fn("odbc.setEnv.ver3", pSqlSetE(henv, 200 /* ODBC_VERSION */, (void *)(uintptr_t)3u, 0), GLE_SENTINEL, "-");
-            emit_int_fn("odbc.setEnv.null_h", pSqlSetE(NULL, 200, (void *)(uintptr_t)3u, 0), GLE_SENTINEL, "-");
+            TRY_INT("odbc.setEnv.null_h", pSqlSetE(NULL, 200, (void *)(uintptr_t)3u, 0));
 
             LONG ver = 0, slen = 0;
             sr = pSqlGetE(henv, 200, &ver, (LONG)sizeof(ver), &slen);
@@ -2455,7 +2472,7 @@ static void probe_sec6_db(void)
 
             emit_int_fn("odbc.diagW.rec2_nodata", pSqlDiag(1, henv, 2, sqlst, &nat, msg, (SHORT)CNT(msg), &mlen), GLE_SENTINEL, "-");
             emit_int_fn("odbc.diagW.rec0_err", pSqlDiag(1, henv, 0, sqlst, &nat, msg, (SHORT)CNT(msg), &mlen), GLE_SENTINEL, "-");
-            emit_int_fn("odbc.diagW.null_h", pSqlDiag(1, NULL, 1, sqlst, &nat, msg, (SHORT)CNT(msg), &mlen), GLE_SENTINEL, "-");
+            TRY_INT("odbc.diagW.null_h", pSqlDiag(1, NULL, 1, sqlst, &nat, msg, (SHORT)CNT(msg), &mlen));
 
             emit_int_fn("odbc.getEnv.bad_attr", pSqlGetE(henv, 9999, &ver, (LONG)sizeof(ver), &slen), GLE_SENTINEL, "-");
 
@@ -2473,8 +2490,8 @@ static void probe_sec6_db(void)
 
                 emit_int_fn("odbc.free.dbc", pSqlFree(2, hdbc), GLE_SENTINEL, "-");
             }
-            emit_int_fn("odbc.free.bad_type", pSqlFree(99, henv), GLE_SENTINEL, "-");
-            emit_int_fn("odbc.free.null_h", pSqlFree(1, NULL), GLE_SENTINEL, "-");
+            TRY_INT("odbc.free.bad_type", pSqlFree(99, henv));
+            TRY_INT("odbc.free.null_h", pSqlFree(1, NULL));
             emit_int_fn("odbc.free.env", pSqlFree(1, henv), GLE_SENTINEL, "-");
         }
     }
@@ -2627,10 +2644,10 @@ static void probe_sec6_db(void)
                 /* Negative prepare + null finalize + close */
                 st = NULL;
                 emit_int_fn("sqlite.prep.bad_sql", pPrepS(db, "SELECT * FROM no_such_tbl;", -1, &st, NULL), GLE_SENTINEL, "-");
-                emit_int_fn("sqlite.fin.null", pFin(NULL), GLE_SENTINEL, "-");
+                TRY_INT("sqlite.fin.null", pFin(NULL));
                 emit_int_fn("sqlite.close_ok", pClose(db), GLE_SENTINEL, "-");
             }
-            emit_int_fn("sqlite.close_null", pClose(NULL), GLE_SENTINEL, "-");
+            TRY_INT("sqlite.close_null", pClose(NULL));
         }
     }
 }
