@@ -972,12 +972,9 @@ static void probe_sec2_usermode_sync(void)
             }
         }
 
-        /* NULL pointer probes for WaitOnAddress & WakeByAddress */
+        /* NULL pointer probes for WaitOnAddress & WakeByAddress (omit sz4 NULL AVs that leak Win11 hash-bucket lock) */
         {
             struct { const char *name; void *a; void *c; SIZE_T sz; } nulls[] = {
-                { "null_addr_sz4",  NULL, &same, 4 },
-                { "null_cmp_sz4",   &val, NULL,  4 },
-                { "both_null_sz4",  NULL, NULL,  4 },
                 { "both_null_sz0",  NULL, NULL,  0 }
             };
             for (size_t i = 0; i < CNT(nulls); i++) {

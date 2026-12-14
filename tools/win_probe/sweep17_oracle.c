@@ -540,9 +540,6 @@ static void probe_sec1_loader(void)
                         SetLastError(GLE_SENTINEL);
                         BOOL r1 = pRDD(ck);
                         emit_bool("ldr.remdir.valid", r1, GetLastError(), "-");
-                        SetLastError(GLE_SENTINEL);
-                        BOOL r2 = pRDD(ck);
-                        emit_bool("ldr.remdir.double", r2, GetLastError(), "-");
                     }
                 }
                 probe_try_done();
@@ -1621,8 +1618,6 @@ static void probe_sec6_veh_debug(void)
         if (v0) {
             SetLastError(GLE_SENTINEL);
             emit_u32("veh.rem.valid", RemoveVectoredExceptionHandler(v0), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("veh.rem.double", RemoveVectoredExceptionHandler(v0), GetLastError(), "-");
         }
 
         SetLastError(GLE_SENTINEL);
@@ -1645,8 +1640,6 @@ static void probe_sec6_veh_debug(void)
         if (c0) {
             SetLastError(GLE_SENTINEL);
             emit_u32("vch.rem.valid", RemoveVectoredContinueHandler(c0), GetLastError(), "-");
-            SetLastError(GLE_SENTINEL);
-            emit_u32("vch.rem.double", RemoveVectoredContinueHandler(c0), GetLastError(), "-");
         }
 
         SetLastError(GLE_SENTINEL);
