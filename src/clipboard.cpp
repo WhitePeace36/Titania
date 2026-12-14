@@ -1526,12 +1526,19 @@ static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name)
 static WINAPI int tt_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int n)
 {
     if (fmt < 0xC000 || fmt > 0xFFFF) { tt_set_last_error(87); return 0; }
+    if (buf && n <= 1) {
+        WCHAR tmp[256];
+        if (!tt_user_atom_name(fmt, tmp, 256)) return 0;   /* unknown format: ERROR_INVALID_HANDLE */
+        tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
     return tt_user_atom_name(fmt, buf, n);   /* no buffer: 0, an unknown format still ERROR_INVALID_HANDLE */
 }
 static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
 {
     WCHAR w[256];
-    if (!tt_GetClipboardFormatNameW(fmt, w, 256) || !buf || n <= 0) return 0;
+    if (!tt_GetClipboardFormatNameW(fmt, w, 256)) return 0;
+    if (!buf || n <= 1) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return 0; }
     int r = tt_utf16_to_acp(w, -1, buf, n);
     if (r <= 0) buf[n - 1] = 0;
     size_t len = 0;

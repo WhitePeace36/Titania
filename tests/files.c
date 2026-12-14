@@ -1214,7 +1214,7 @@ static int test_more_file_calls(void)
     snprintf(aexp, sizeof aexp, "\\\\?\\%ls", full2);
     RCHECK(GetFinalPathNameByHandleA(h, aout, MAX_PATH, 0) == strlen(aexp) && !lstrcmpiA(aout, aexp));
     aout[0] = 0x11;
-    RCHECK(GetFinalPathNameByHandleA(h, aout, 4, 0) == strlen(aexp) + 1 && aout[0] == 0x11);
+    RCHECK(GetFinalPathNameByHandleA(h, aout, 4, 0) == strlen(aexp) && aout[0] == 0x11);
     SetLastError(0);
     RCHECK(GetFinalPathNameByHandleW(h, out, MAX_PATH, 3) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);

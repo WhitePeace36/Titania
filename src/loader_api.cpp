@@ -1327,11 +1327,13 @@ static bool query_process_image(HANDLE process, DWORD flags, std::u16string &out
 }
 static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR buf, DWORD *size)
 {
-    if ((flags & ~1u) || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((flags & ~1u) || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cap = *size;
+    if (!buf && cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string img;
     if (!query_process_image(process, flags, img)) return FALSE;
     size_t n = img.size();
-    if (n + 1 > *size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!buf || n + 1 > cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(buf, img.c_str(), (n + 1) * 2);
     *size = (DWORD)n;
     return TRUE;
@@ -1339,13 +1341,15 @@ static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LP
 WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err) { return image_of(process, err, native); }
 static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
 {
-    if ((flags & ~1u) || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((flags & ~1u) || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cap = *size;
+    if (!buf && cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string img;
     if (!query_process_image(process, flags, img)) return FALSE;
     char *s = tt_w2acp((const WCHAR *)img.c_str(), -1);
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t n = strlen(s);
-    BOOL ok = n + 1 <= *size;
+    BOOL ok = buf && n + 1 <= cap;
     if (ok) { memcpy(buf, s, n + 1); *size = (DWORD)n; } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
     free(s);
     return ok;

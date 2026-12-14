@@ -656,7 +656,7 @@ WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
     tt_window *w = tt_window_get(h);
     if (!w) {
         if (h == tt_GetDesktopWindow()) {
-            if (n <= 0) return 0;
+            if (n <= 1) { if (buf) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; } if (n <= 0) return 0; }
             static const WCHAR desk[] = { '#', '3', '2', '7', '6', '9', 0 };
             int l = 6; if (l >= n) l = n - 1;
             if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
@@ -666,7 +666,7 @@ WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
         }
         return foreign_class_name(h, buf, n, false);
     }
-    if (n <= 0) return 0;
+    if (n <= 1) { if (buf) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; } if (n <= 0) return 0; }
     int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1;
     if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WCHAR z = 0;

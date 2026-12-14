@@ -2465,6 +2465,7 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
 {
     DWORD df = flags & (0x1u | 0x2u | 0x8u | 0x80u);
     if ((flags & ~0xC00000FFu) || (fmt && df) || (df & (df - 1))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
     int n = tt_GetDateFormatW(lcid, flags, d, f, w, 512); free(f);
@@ -2472,6 +2473,7 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
 }
 static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
 {
+    if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
     int n = tt_GetTimeFormatW(lcid, flags, t, f, w, 512); free(f);
     return n ? wide_to_ansi(w, n - 1, buf, len) : 0;

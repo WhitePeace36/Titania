@@ -249,7 +249,13 @@ static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n)
     if (tt_get_last_error() == 234) tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
     return FALSE;
 }
-static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n) { return computer_name_ex(t, b, n); }
+static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n)
+{
+    DWORD cap = (n && tt_mem_readable(n, sizeof(DWORD))) ? *n : 0;
+    if (computer_name_ex(t, b, n)) return TRUE;
+    if (b && cap >= 1 && tt_get_last_error() == 234 && tt_mem_writable(b, sizeof(WCHAR))) b[0] = 0;
+    return FALSE;
+}
 static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

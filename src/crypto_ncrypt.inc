@@ -461,8 +461,9 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *nam
     }
     if (strcasecmp(n.c_str(), KSP)) {
         if (tt_debug) TT_TRACE("NCryptOpenStorageProvider(%s): not found\n", n.c_str());
-        if (!strcasecmp(n.c_str(), "Microsoft Platform Crypto Provider") ||
-            !strcasecmp(n.c_str(), "Microsoft Smart Card Key Storage Provider"))
+        if (!strcasecmp(n.c_str(), "Microsoft Platform Crypto Provider"))
+            return (LONG)0x80090030 /* NTE_DEVICE_NOT_READY */;
+        if (!strcasecmp(n.c_str(), "Microsoft Smart Card Key Storage Provider"))
             return NTE_DEVICE_NOT_FOUND__;
         return (LONG)0xC0000225 /* STATUS_NOT_FOUND */;
     }

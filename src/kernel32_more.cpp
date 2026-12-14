@@ -545,7 +545,7 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, D
     w2m_t w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
     int need = w2m(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);   /* with the terminator */
     if (need <= 0) { free(w); return 0; }
-    if ((DWORD)need > n || !buf) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return (DWORD)need; }
+    if ((DWORD)need > n || !buf) { free(w); tt_set_last_error(0); return (DWORD)need - 1; }
     if (!tt_mem_writable(buf, (size_t)need)) { free(w); tt_set_last_error(ERROR_NOACCESS_); return 0; }
     w2m(0, 0, w, -1, buf, need, nullptr, nullptr);
     free(w);

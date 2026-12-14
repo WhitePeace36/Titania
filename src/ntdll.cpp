@@ -227,6 +227,10 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
             out = u"\\\\.\\Nsi";
             return ST_SUCCESS;
         }
+        if (n.size() == 14 && istarts(n, "\\Device\\KsecDD")) {
+            out = u"\\\\.\\KsecDD";
+            return ST_SUCCESS;
+        }
         if (n.size() == 12 && istarts(n, "\\Device\\Null")) {
             out = u"\\\\.\\NUL";
             return ST_SUCCESS;
@@ -237,9 +241,10 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
     }
     if (!resolved) return ST_OBJECT_PATH_NOT_FOUND;
     if (istarts(n, "UNC\\")) n = u"\\\\" + n.substr(4);
-    /* "\??\PhysicalDrive0", "\??\C:", "\??\NUL", "\??\Nsi": the devices themselves, as "\\.\..." (diskdev.cpp, file.cpp) */
+    /* "\??\PhysicalDrive0", "\??\C:", "\??\NUL", "\??\Nsi", "\??\KsecDD": the devices themselves, as "\\.\..." */
     else if (had_nt_prefix && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':') ||
-                               (n.size() == 3 && (istarts(n, "NUL") || istarts(n, "Nsi"))))) n = u"\\\\.\\" + n;
+                               (n.size() == 3 && (istarts(n, "NUL") || istarts(n, "Nsi"))) ||
+                               (n.size() == 6 && istarts(n, "KsecDD")))) n = u"\\\\.\\" + n;
     /* "\??\Volume{G}" (the volume device) and "\??\Volume{G}\path" (a file on that drive), as "\\?\Volume{G}..." (diskdev.cpp,
      * tt_win_to_unix; review 136: they opened a relative "Volume{...}") */
     else if (had_nt_prefix && istarts(n, "Volume{")) n = u"\\\\?\\" + n;
@@ -686,7 +691,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             HANDLE h = tt_afd_open((oac.Attributes & 2 /* OBJ_INHERIT */) != 0);
             if (!h) return io->Status = (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
             memcpy(out, &h, sizeof h);
-            io->Information = 1;   /* FILE_OPENED */
+            io->Information = 0;
             return io->Status = ST_SUCCESS;
         }
     }
@@ -1946,15 +1951,24 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         return st;
     }
     if (o->type == TT_OBJ_FILE && o->u.file.nsi) {   /* \\.\Nsi / \Device\Nsi (nsi.cpp) */
-        extern void tt_nsi_ioctl(ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out);
+        extern void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out);
         DWORD saved = tt_get_last_error();
         NTSTATUS st = 0; ULONG n = 0;
-        tt_nsi_ioctl(code, in, inl, out, outl, &st, nullptr, &n);
+        tt_nsi_ioctl(code, o->u.file.access, in, inl, out, outl, &st, nullptr, &n);
         tt_set_last_error(saved);
         if (st == (NTSTATUS)0x00000103u) return (NTSTATUS_)st;
         if (io) { io->Status = (NTSTATUS_)st; io->Information = n; }
         if (ev_ref && (st >= 0 || st == (NTSTATUS)0x80000005u)) tt_event_set(ev_ref.get());
         return (NTSTATUS_)st;
+    }
+    if (o->type == TT_OBJ_FILE && o->u.file.ksecdd) {
+        DWORD ctl_acc = (code >> 14) & 3u;
+        DWORD acc = o->u.file.access;
+        NTSTATUS_ st = (((ctl_acc & 1u) && !(acc & 0x0001u)) ||
+                        ((ctl_acc & 2u) && !(acc & 0x0002u)))
+                           ? ST_ACCESS_DENIED : ST_INVALID_DEVICE_REQUEST;
+        if (io) { io->Status = st; io->Information = 0; }
+        return st;
     }
     if (o->type == TT_OBJ_FILE && o->u.file.disk) {   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
         DWORD n = 0, saved = tt_get_last_error();

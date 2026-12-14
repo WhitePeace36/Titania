@@ -2279,6 +2279,7 @@ static NTSTATUS nsi_err_to_ntstatus(DWORD err)
     case NSI_ERR_NOT_FOUND:
     case NSI_ERR_FILE_NOT_FOUND: return (NTSTATUS)0xC0000225u;   /* STATUS_NOT_FOUND */
     case NSI_ERR_NOACCESS:       return (NTSTATUS)0xC0000005u;   /* STATUS_ACCESS_VIOLATION */
+    case ERROR_ACCESS_DENIED:    return (NTSTATUS)0xC0000022u;   /* STATUS_ACCESS_DENIED */
     case NSI_ERR_ALREADY_EXISTS: return (NTSTATUS)0xC0000035u;   /* STATUS_OBJECT_NAME_COLLISION */
     case NSI_ERR_OUTOFMEMORY:
     case NSI_ERR_NOT_ENOUGH_MEM: return (NTSTATUS)0xC0000017u;   /* STATUS_NO_MEMORY */
@@ -2288,8 +2289,16 @@ static NTSTATUS nsi_err_to_ntstatus(DWORD err)
 }
 
 /* \Device\Nsi (\\.\Nsi) METHOD_NEITHER IOCTL dispatcher for NtDeviceIoControlFile / DeviceIoControl. */
-void tt_nsi_ioctl(ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out)
+void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out)
 {
+    DWORD ctl_acc = (code >> 14) & 3u;
+    if (((ctl_acc & 1u) && !(access & (0x0001u /* FILE_READ_DATA */ | 0x80000000u /* GENERIC_READ */))) ||
+        ((ctl_acc & 2u) && !(access & (0x0002u /* FILE_WRITE_DATA */ | 0x40000000u /* GENERIC_WRITE */)))) {
+        if (st_out) *st_out = (NTSTATUS)0xC0000022u;   /* STATUS_ACCESS_DENIED */
+        if (win_err_out) *win_err_out = ERROR_ACCESS_DENIED;
+        if (info_out) *info_out = 0;
+        return;
+    }
     DWORD err = NSI_ERR_INVALID_PARAM;
     ULONG info = 0;
     auto prep = [&](size_t sz, void **target) -> bool {
@@ -2346,12 +2355,20 @@ void tt_nsi_ioctl(ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTAT
         }
         break;
     case 0x0012001Fu:   /* IOCTL_NSI_REGISTER_CHANGE_NOTIFICATION */
+        if (!(access & (0x0002u /* FILE_WRITE_DATA */ | 0x40000000u /* GENERIC_WRITE */))) {
+            err = ERROR_ACCESS_DENIED;
+            break;
+        }
         if (prep(sizeof(NSI_REG_NOTIF_EX), &p)) {
             err = tt_NsiRegisterChangeNotificationEx((NSI_REG_NOTIF_EX *)p);
             if (!err) set_info(sizeof(NSI_REG_NOTIF_EX));
         }
         break;
     case 0x00120023u:   /* IOCTL_NSI_DEREGISTER_CHANGE_NOTIFICATION */
+        if (!(access & (0x0002u /* FILE_WRITE_DATA */ | 0x40000000u /* GENERIC_WRITE */))) {
+            err = ERROR_ACCESS_DENIED;
+            break;
+        }
         if (prep(sizeof(NSI_DEREG_NOTIF_EX), &p)) {
             err = tt_NsiDeregisterChangeNotificationEx((NSI_DEREG_NOTIF_EX *)p);
             if (!err) set_info(sizeof(NSI_DEREG_NOTIF_EX));
@@ -2361,12 +2378,17 @@ void tt_nsi_ioctl(ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTAT
         if (prep(sizeof(NSI_REQ_NOTIF_EX), &p)) {
             err = tt_NsiRequestChangeNotificationEx((NSI_REQ_NOTIF_EX *)p);
             if (!err) set_info(sizeof(NSI_REQ_NOTIF_EX));
+        } else if (err != NSI_ERR_NOACCESS) {
+            if (st_out) *st_out = (NTSTATUS)0xC0000002u;   /* STATUS_NOT_IMPLEMENTED (Win11) */
+            if (win_err_out) *win_err_out = ERROR_INVALID_FUNCTION;
+            if (info_out) *info_out = 0;
+            return;
         }
         break;
     default:
         if (tt_debug >= 2)
             TT_TRACE("Nsi: unsupported ioctl %#x (inl=%u outl=%u)\n", (unsigned)code, (unsigned)inl, (unsigned)outl);
-        if (st_out) *st_out = (NTSTATUS)0xC0000010u;   /* STATUS_INVALID_DEVICE_REQUEST */
+        if (st_out) *st_out = (NTSTATUS)0xC0000002u;   /* STATUS_NOT_IMPLEMENTED (Win11) */
         if (win_err_out) *win_err_out = ERROR_INVALID_FUNCTION;
         if (info_out) *info_out = 0;
         return;
