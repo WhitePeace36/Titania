@@ -449,6 +449,10 @@ static void emit_bool_fn(const char *key, BOOL ok, DWORD gle, const char *extra)
     probe_try_begin(); _th = (expr_); probe_try_end(); \
     if (_exc) emit_exc((k_), _exc_code); else emit_hr((k_), _th, "-"); probe_try_done(); } while (0)
 
+#define TRY_INT(k_, expr_) do { volatile long long _ti = 0; volatile DWORD _tg = 0; \
+    probe_try_begin(); SetLastError(GLE_SENTINEL); _ti = (long long)(expr_); _tg = GetLastError(); probe_try_end(); \
+    if (_exc) emit_exc((k_), _exc_code); else emit_int_fn((k_), _ti, _tg, "-"); probe_try_done(); } while (0)
+
 /* Deterministic float quantizer: avoids -0.0 and tiny ULP drift across CPUs */
 static long q100(float v)
 {
@@ -1960,10 +1964,10 @@ static void probe_sec2_d2d1(void)
         hr = COM_FN(fn_CreateGrpG, fac, 8)(fac, 1 /* WINDING */, arr, 2, &grp_wnd);
         emit_hr("d2d.grp.create.wind", hr, grp_wnd ? "NONNULL" : "NULL");
         void *g0 = NULL;
-        hr = COM_FN(fn_CreateGrpG, fac, 8)(fac, 0, NULL, 0, &g0);
-        emit_hr("d2d.grp.create.cnt0", hr, g0 ? "NONNULL" : "NULL");
-        if (g0) com_release(g0);
+        TRY_HR("d2d.grp.create.cnt0", COM_FN(fn_CreateGrpG, fac, 8)(fac, 0, NULL, 0, &g0));
+        if (g0) { com_release(g0); g0 = NULL; }
         TRY_HR("d2d.grp.create.null_arr_cnt2", COM_FN(fn_CreateGrpG, fac, 8)(fac, 0, NULL, 2, &g0));
+        if (g0) { com_release(g0); g0 = NULL; }
 
         if (grp_alt) {
             UINT32 fm = COM_FN(fn_GrpU32, grp_alt, 17)(grp_alt);
@@ -2036,8 +2040,7 @@ static void probe_sec2_d2d1(void)
             com_release(ss);
         }
         /* Custom with count=0 -> invalid */
-        hr = COM_FN(fn_CreateStroke, fac, 11)(fac, &sp, NULL, 0, &ss_bad);
-        emit_hr("d2d.stroke.custom.cnt0", hr, ss_bad ? "NONNULL" : "NULL");
+        TRY_HR("d2d.stroke.custom.cnt0", COM_FN(fn_CreateStroke, fac, 11)(fac, &sp, NULL, 0, &ss_bad));
         if (ss_bad) { com_release(ss_bad); ss_bad = NULL; }
         /* Solid with dashes -> invalid */
         sp.dashStyle = 0 /* SOLID */;
@@ -2493,7 +2496,7 @@ static void probe_sec4_controls(void)
             emit_int_fn("ctl.lv.inscol.0", (long long)pSend(h, 0x1061 /* LVM_INSERTCOLUMNW */, 0, (LPARAM)&col), GLE_SENTINEL, "-");
             col.pszText = (LPWSTR)L"Value";
             emit_int_fn("ctl.lv.inscol.1", (long long)pSend(h, 0x1061, 1, (LPARAM)&col), GLE_SENTINEL, "-");
-            emit_int_fn("ctl.lv.inscol.null", (long long)pSend(h, 0x1061, 0, 0), GLE_SENTINEL, "-");
+            TRY_INT("ctl.lv.inscol.null", pSend(h, 0x1061, 0, 0));
 
             static const WCHAR *const lv_names[3] = { L"ItemA", L"ItemB", L"ItemC" };
             for (int i = 0; i < 3; i++) {
@@ -2507,7 +2510,7 @@ static void probe_sec4_controls(void)
                 snprintf(k, sizeof(k), "ctl.lv.insitem.%d", i);
                 emit_int_fn(k, (long long)pSend(h, 0x104D /* LVM_INSERTITEMW */, 0, (LPARAM)&it), GLE_SENTINEL, "-");
             }
-            emit_int_fn("ctl.lv.insitem.null", (long long)pSend(h, 0x104D, 0, 0), GLE_SENTINEL, "-");
+            TRY_INT("ctl.lv.insitem.null", pSend(h, 0x104D, 0, 0));
             emit_int_fn("ctl.lv.count", (long long)pSend(h, 0x1004 /* LVM_GETITEMCOUNT */, 0, 0), GLE_SENTINEL, "-");
 
             /* LVM_FINDITEMW edge cases including start & LVFI_WRAP */
@@ -2527,7 +2530,7 @@ static void probe_sec4_controls(void)
             fi.flags = 0x0001u; /* LVFI_PARAM */
             fi.lParam = 102;
             emit_int_fn("ctl.lv.find.param", (long long)pSend(h, 0x1053, (WPARAM)-1, (LPARAM)&fi), GLE_SENTINEL, "-");
-            emit_int_fn("ctl.lv.find.null", (long long)pSend(h, 0x1053, (WPARAM)-1, 0), GLE_SENTINEL, "-");
+            TRY_INT("ctl.lv.find.null", pSend(h, 0x1053, (WPARAM)-1, 0));
 
             /* LVM_SETITEMSTATE / LVM_GETITEMSTATE */
             SW_LVITEMW st_it;
@@ -2563,7 +2566,7 @@ static void probe_sec4_controls(void)
                 SW_SETTEXTEX st = { 0 /* ST_DEFAULT */, 1200 /* UTF-16 */ };
                 SW_SETTEXTEX st_ansi = { 0, 1252 };
                 emit_int_fn("ctl.re50.settext.cp1252", (long long)pSend(h, 0x0461 /* EM_SETTEXTEX */, (WPARAM)&st_ansi, (LPARAM)"ANSI text"), GLE_SENTINEL, "-");
-                emit_int_fn("ctl.re50.settext.null_txt", (long long)pSend(h, 0x0461, (WPARAM)&st, 0), GLE_SENTINEL, "-");
+                TRY_INT("ctl.re50.settext.null_txt", pSend(h, 0x0461, (WPARAM)&st, 0));
                 emit_int_fn("ctl.re50.settext.utf16", (long long)pSend(h, 0x0461 /* EM_SETTEXTEX */, (WPARAM)&st, (LPARAM)L"Hello RichEdit\r\nLine2"), GLE_SENTINEL, "-");
 
                 SW_GETTEXTLENGTHEX gtl = { 0x0008u /* GTL_NUMCHARS */, 1200 };

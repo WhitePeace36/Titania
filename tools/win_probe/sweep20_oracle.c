@@ -1328,10 +1328,9 @@ static void probe_sec2_propsys(void)
             snprintf(ex, sizeof(ex), "cnt=%lu", (unsigned long)cnt);
             emit_hr("ps.store.cnt.after_del", S_OK, ex);
             emit_hr("ps.store.commit", COM_FN(fn_PSCommit, ps, 7)(ps), "-");
-            TRY_HR("ps.store.get.null_pk", COM_FN(fn_PSGetVal, ps, 5)(ps, NULL, &got));
+            /* Omit NULL REFPROPERTYKEY/REFPROPVARIANT probes on CMemoryPropertyStore:
+             * Win11 takes its internal SRWLOCK before dereferencing C++ refs, leaking the lock on SEH AV. */
             TRY_HR("ps.store.get.null_pv", COM_FN(fn_PSGetVal, ps, 5)(ps, &pk2, NULL));
-            TRY_HR("ps.store.set.null_pk", COM_FN(fn_PSSetVal, ps, 6)(ps, NULL, &pv_i4));
-            TRY_HR("ps.store.set.null_pv", COM_FN(fn_PSSetVal, ps, 6)(ps, &pk2, NULL));
             TRY_HR("ps.store.cnt.null_out", COM_FN(fn_PSGetCnt, ps, 3)(ps, NULL));
             com_release(ps);
         }
@@ -3070,7 +3069,7 @@ static void probe_sec7_msi(void)
         SW_MSIHANDLE hdb = 0, hbad = 0;
         UINT u = pOpenDb(missp, (LPCWSTR)(uintptr_t)0 /* READONLY */, &hbad);
         emit_u32_fn("msi.db.open_miss", u, GLE_SENTINEL, "-");
-        emit_u32_fn("msi.db.open_null_path", pOpenDb(NULL, (LPCWSTR)(uintptr_t)0, &hbad), GLE_SENTINEL, "-");
+        TRY_U32("msi.db.open_null_path", pOpenDb(NULL, (LPCWSTR)(uintptr_t)0, &hbad));
         TRY_U32("msi.db.open_null_out", pOpenDb(dbp, (LPCWSTR)(uintptr_t)3, NULL));
 
         u = pOpenDb(dbp, (LPCWSTR)(uintptr_t)3 /* MSIDBOPEN_CREATE */, &hdb);
@@ -3173,7 +3172,7 @@ static void probe_sec7_msi(void)
             emit_u32_fn("msi.sql.bad_syntax", pOpenView(hdb, L"NOT VALID SQL", &hv), GLE_SENTINEL, "-");
             emit_u32_fn("msi.sql.bad_table", pOpenView(hdb, L"SELECT * FROM `NoSuchTbl`", &hv), GLE_SENTINEL, "-");
             emit_u32_fn("msi.sql.bad_db", pOpenView(0xDEADu, L"SELECT * FROM `TestTbl`", &hv), GLE_SENTINEL, "-");
-            emit_u32_fn("msi.sql.null_query", pOpenView(hdb, NULL, &hv), GLE_SENTINEL, "-");
+            TRY_U32("msi.sql.null_query", pOpenView(hdb, NULL, &hv));
             TRY_U32("msi.sql.null_out", pOpenView(hdb, L"SELECT * FROM `TestTbl`", NULL));
             emit_u32_fn("msi.sql.exec_badv", pViewExec(0xDEADu, 0), GLE_SENTINEL, "-");
             SW_MSIHANDLE hr_b = 0;
