@@ -37,7 +37,9 @@ HRESULT wic_check_rect(const WICRect *rc, UINT w, UINT h, UINT bpp, UINT stride,
 {
     WICRect full = { 0, 0, (INT)w, (INT)h };
     if (!rc) rc = &full;
-    if (rc->X < 0 || rc->Y < 0 || rc->Width < 0 || rc->Height < 0 || (uint64_t)rc->X + rc->Width > w || (uint64_t)rc->Y + rc->Height > h)
+    if (rc->X < 0 || rc->Y < 0 || rc->Width < 0 || rc->Height < 0)
+        return WIC_E_OVERFLOW;
+    if ((uint64_t)rc->X + rc->Width > w || (uint64_t)rc->Y + rc->Height > h)
         return E_INVALIDARG;
     *out = *rc;
     if (!rc->Width || !rc->Height) return S_OK;
@@ -729,9 +731,11 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
-        if (!(flags & (WICBitmapLockRead | WICBitmapLockWrite)) || (flags & ~3u)) return E_INVALIDARG;
+        if (!(flags & (WICBitmapLockRead | WICBitmapLockWrite))) return E_INVALIDARG;
         WICRect r = rc ? *rc : WICRect{ 0, 0, (INT)w, (INT)h };
-        if (r.X < 0 || r.Y < 0 || r.Width <= 0 || r.Height <= 0 || (uint64_t)r.X + r.Width > w || (uint64_t)r.Y + r.Height > h)
+        if (r.X < 0 || r.Y < 0 || r.Width < 0 || r.Height < 0)
+            return WIC_E_OVERFLOW;
+        if (r.Width == 0 || r.Height == 0 || (uint64_t)r.X + r.Width > w || (uint64_t)r.Y + r.Height > h)
             return E_INVALIDARG;
         bool wr = flags & WICBitmapLockWrite;
         {
@@ -785,8 +789,7 @@ HRESULT WINAPI BitmapLock::MilSub::GetPixelFormat(int *f)
 HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
 {
     const wic_pf *pf = wic_pf_find(fmt);
-    if (!pf) return WINCODEC_ERR_COMPONENTNOTFOUND;
-    if (!pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    if (!pf || !pf->bpp) return WINCODEC_ERR_COMPONENTNOTFOUND;
     if (!w || !h) return E_INVALIDARG;
     uint64_t stride = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
     size_t size = 0;
@@ -814,12 +817,15 @@ HRESULT wic_create_bitmap_mem(UINT w, UINT h, const GUID &fmt, UINT stride, cons
 namespace {
 class Converter final : public tt::Com<Converter, IWICFormatConverter_> {
 public:
+    bool default_only = false;
+    bool init_attempted = false;
     IWICBitmapSource_ *src = nullptr;
     const wic_pf *spf = nullptr, *dpf = nullptr;
     std::vector<WICColor> spal, dpal;
     DWORD dpal_type = WICBitmapPaletteTypeCustom;
     double thr = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    explicit Converter(bool def = false) : default_only(def) {}
     ~Converter() { if (src) src->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICFormatConverter, &IID_IWICBitmapSource }); }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; return src->GetSize(w, h); }
@@ -878,10 +884,13 @@ public:
             tt::ScopedLock l(lock);
             GUID g;
             const wic_pf *a = nullptr, *b = nullptr;
-            if (src) res = WINCODEC_ERR_WRONGSTATE;
-            else if (FAILED(res = s->GetPixelFormat(&g))) {}
-            else if (!(a = wic_pf_find(g)) || !(b = wic_pf_find(*dst))) res = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-            else if (a != b && !wic_can_convert(a, b)) res = WINCODEC_ERR_UNSUPPORTEDOPERATION;
+            if (src || init_attempted) res = WINCODEC_ERR_WRONGSTATE;
+            else {
+                init_attempted = true;
+                if (FAILED(res = s->GetPixelFormat(&g))) {}
+                else if (!(a = wic_pf_find(g)) || !a->bpp || !(b = wic_pf_find(*dst)) || !b->bpp) res = WINCODEC_ERR_COMPONENTNOTFOUND;
+                else if (a != b && !wic_can_convert(a, b)) res = WINCODEC_ERR_UNSUPPORTEDOPERATION;
+            }
             if (SUCCEEDED(res) && (a->flags & PF_INDEXED)) {
                 wic_create_palette(&p);
                 HRESULT hr = s->CopyPalette(p);
@@ -917,11 +926,15 @@ public:
     {
         if (!s || !d || !can) return E_INVALIDARG;
         const wic_pf *a = wic_pf_find(*s), *b = wic_pf_find(*d);
-        if (!wic_default_can_convert(a, b)) {
-            *can = FALSE;
-            return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        if (default_only) {
+            if (!wic_default_can_convert(a, b)) {
+                *can = FALSE;
+                return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+            }
+            *can = TRUE;
+            return S_OK;
         }
-        *can = TRUE;
+        *can = (a && a->bpp && b && b->bpp && (a == b || wic_can_convert(a, b))) ? TRUE : FALSE;
         return S_OK;
     }
 };
@@ -1628,7 +1641,8 @@ public:
     {
         if (!fmt || !b) return E_INVALIDARG;
         *b = nullptr;
-        if (opt > WICBitmapCacheOnLoad) return E_INVALIDARG;
+        if (opt == WICBitmapNoCache) return E_INVALIDARG;
+        if (opt > WICBitmapCacheOnLoad) return E_OUTOFMEMORY;
         Bitmap *bm;
         HRESULT hr = new_bitmap(w, h, *fmt, &bm);
         if (SUCCEEDED(hr)) *b = bm;
@@ -1678,8 +1692,7 @@ public:
         if (!fmt || !buf || !b) return E_INVALIDARG;
         *b = nullptr;
         const wic_pf *pf = wic_pf_find(*fmt);
-        if (!pf) return WINCODEC_ERR_COMPONENTNOTFOUND;
-        if (!pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        if (!pf || !pf->bpp) return WINCODEC_ERR_COMPONENTNOTFOUND;
         if (!w || !h) return E_INVALIDARG;
         uint64_t rb = ((uint64_t)pf->bpp * w + 7) / 8;
         if (stride < rb) return E_INVALIDARG;
@@ -1886,7 +1899,7 @@ HRESULT create_factory(const GUID &iid, void **out)
 }
 HRESULT create_converter_class(const GUID &iid, void **out)
 {
-    Converter *c = new Converter();
+    Converter *c = new Converter(true);
     HRESULT hr = c->QueryInterface(iid, out);
     c->Release();
     return hr;
@@ -1948,8 +1961,7 @@ static WINAPI HRESULT tt_WICCreateBitmapFromSectionEx(UINT w, UINT h, const GUID
     tt_set_last_error(0);
     if (!section) return E_INVALIDARG;
     const wic_pf *pf = wic_pf_find(*fmt);
-    if (!pf) return WINCODEC_ERR_COMPONENTNOTFOUND;
-    if (!pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    if (!pf || !pf->bpp) return WINCODEC_ERR_COMPONENTNOTFOUND;
     uint64_t rb = ((uint64_t)pf->bpp * w + 7) / 8;
     if (!w || !h) return E_INVALIDARG;
     if (!stride) {

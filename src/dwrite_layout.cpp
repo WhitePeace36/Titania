@@ -33,6 +33,12 @@ namespace {
 
 typedef std::u16string ws;
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
+ws lower_locale(const WCHAR *s)
+{
+    ws r = W(s);
+    for (char16_t &c : r) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return r;
+}
 HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
     if (!buf || size < s.size() + 1) { if (buf && size) buf[0] = 0; return E_NOT_SUFFICIENT_BUFFER_; }
@@ -114,7 +120,7 @@ template <class I> struct FormatImpl : I {
     }
     HRESULT WINAPI SetLineSpacing(int method, FLOAT spacing, FLOAT baseline) override
     { LockGuard g(mu);
-        if (method < 0 || method > 2 || spacing < 0) return E_INVALIDARG;
+        if (method < 0 || method > 2 || !(spacing >= 0) || isnan(baseline)) return E_INVALIDARG;
         fd.spacing_method = method; fd.spacing = spacing; fd.baseline = baseline; relayout = true;
         return S_OK;
     }
@@ -439,7 +445,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
     HRESULT WINAPI SetDrawingEffect(tt::IUnknown *e, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.effect = ref(e); }); }
     HRESULT WINAPI SetInlineObject(IDWriteInlineObject *o, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.inl = ref(o); }); }
     HRESULT WINAPI SetTypography(IDWriteTypography *t, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.typo = ref(t); }); }
-    HRESULT WINAPI SetLocaleName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override { if (!name) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.locale = W(name); }); }
+    HRESULT WINAPI SetLocaleName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override { if (!name) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.locale = lower_locale(name); }); }
     FLOAT WINAPI GetMaxWidth() override { LockGuard g(mu); return maxw; }
     FLOAT WINAPI GetMaxHeight() override { LockGuard g(mu); return maxh; }
     HRESULT WINAPI GetFontCollection(UINT32 pos, IDWriteFontCollection **c, DWRITE_TEXT_RANGE_ *r) override
@@ -1312,7 +1318,7 @@ HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c,
     *out = NULL;
     if (!family || !locale || !(size > 0) || !valid_weight(weight) || !valid_style(style) || !valid_stretch(stretch)) return E_INVALIDARG;
     auto *f = new TextFormat();
-    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = W(locale);
+    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
     *out = static_cast<IDWriteTextFormat *>(f);
     return S_OK;
@@ -1322,7 +1328,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
-    if (!format || (!s && len) || !(w >= 0) || !(h >= 0)) return E_INVALIDARG;
+    if (!format || !s || !(w >= 0) || !(h >= 0)) return E_INVALIDARG;
     auto *l = new TextLayout();
     if (!read_format((IDWriteTextFormat *)format, l->fd)) { l->Release(); return E_INVALIDARG; }
     if (len && !dwrite_copy_text(l->text, s, len)) { l->Release(); return E_OUTOFMEMORY; }

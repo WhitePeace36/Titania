@@ -574,7 +574,7 @@ public:
         ct = 0; depth = 0; trns = false;
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 8 || memcmp(p, png_sig, 8)) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
-        if (n < 33 || memcmp(p + 12, "IHDR", 4)) return WINCODEC_ERR_BADHEADER;
+        if (n < 33 || memcmp(p + 12, "IHDR", 4)) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         wic_frame_info f;
         f.w = be32(p + 16); f.h = be32(p + 20); depth = p[24]; ct = p[25];
         if (!f.w || !f.h) return WINCODEC_ERR_BADHEADER;

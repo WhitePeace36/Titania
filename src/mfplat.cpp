@@ -101,7 +101,7 @@ public:
             }
             return true;
         };
-        if ((*flags & 1) && data_match(this, other) && data_match(other, this)) *flags |= 4;   /* FORMAT_DATA */
+        if ((*flags & 1) && (!sa || !sb || guid_eq(a, b)) && data_match(this, other) && data_match(other, this)) *flags |= 4;   /* FORMAT_DATA */
         UINT la = 0, lb = 0;
         bool ua = GetBlobSize(MF_MT_USER_DATA, &la) >= 0, ub = other->GetBlobSize(MF_MT_USER_DATA, &lb) >= 0;
         if (ua == ub) {
@@ -275,9 +275,9 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Unlock() override { return S_OK; }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = cur_; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_POINTER; *len = cur_; return S_OK; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = max_; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; *len = max_; return S_OK; }
 };
 
 } // namespace
@@ -367,9 +367,9 @@ public:
     }
     HRESULT WINAPI GetSampleFlags(DWORD *flags) override { if (!flags) return E_POINTER; *flags = flags_; return S_OK; }
     HRESULT WINAPI SetSampleFlags(DWORD flags) override { flags_ = flags; return S_OK; }
-    HRESULT WINAPI GetSampleTime(LONGLONG *t) override { if (!t) return E_POINTER; if (!has_time_) return MF_E_NO_SAMPLE_TIMESTAMP; *t = time_; return S_OK; }
+    HRESULT WINAPI GetSampleTime(LONGLONG *t) override { if (!t) return E_INVALIDARG; if (!has_time_) return MF_E_NO_SAMPLE_TIMESTAMP; *t = time_; return S_OK; }
     HRESULT WINAPI SetSampleTime(LONGLONG t) override { time_ = t; has_time_ = true; return S_OK; }
-    HRESULT WINAPI GetSampleDuration(LONGLONG *d) override { if (!d) return E_POINTER; if (!has_duration_) return MF_E_NO_SAMPLE_DURATION; *d = duration_; return S_OK; }
+    HRESULT WINAPI GetSampleDuration(LONGLONG *d) override { if (!d) return E_INVALIDARG; if (!has_duration_) return MF_E_NO_SAMPLE_DURATION; *d = duration_; return S_OK; }
     HRESULT WINAPI SetSampleDuration(LONGLONG d) override { duration_ = d; has_duration_ = true; return S_OK; }
     HRESULT WINAPI GetBufferCount(DWORD *n) override { if (!n) return E_INVALIDARG; tt::ScopedLock l(lock_); *n = (DWORD)buffers_.size(); return S_OK; }
     HRESULT WINAPI GetBufferByIndex(DWORD i, IMFMediaBuffer_ **out) override

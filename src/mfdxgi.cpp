@@ -432,9 +432,9 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = cur_; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_POINTER; *len = cur_; return S_OK; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { cur_ = len; return S_OK; }   /* not checked against the maximum, as Windows */
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = size(); return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; *len = size(); return S_OK; }
 };
 
 HRESULT WINAPI TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }

@@ -1859,3 +1859,13 @@ src/shfileinfo.cpp        ^(shelllink|wave_888|wave_916|wave_953)\b
 src/shlwapi_assoc.cpp     ^(shlwapi|shelldefaults|wave_868|wave_901|wave_953)\b
 src/comctl32.cpp          ^(comctl32|comctl32_v6_520|comctl32_conf_602|wave_868|wave_881|wave_892|wave_953)\b
 src/dpa.cpp               ^(comctl32|comctl32_conf_602|wave_868|wave_953)\b
+
+# Wave 955: Win11 26100 sweep 12 parity (DirectWrite / WIC / Media Foundation)
+tests/wave_955.c          ^wave_955\b
+src/dwrite.cpp            ^(dwrite|dwrite2|dwrite3|wave_955)\b
+src/dwrite_layout.cpp     ^(dwrite|dwrite2|dwrite3|wave_955)\b
+src/wic.cpp               ^(wic|wic_conf_603|wave_899|wave_955)\b
+src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_899|wave_955)\b
+src/mfplat.cpp            ^(mfplat|wave_955)\b
+src/mfbuffer.cpp          ^(mfplat|mfwriter|wave_955)\b
+src/mfdxgi.cpp            ^(mfplat|mfengine|wave_955)\b

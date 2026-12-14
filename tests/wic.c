@@ -277,7 +277,7 @@ static void test_bitmap(void)
     IWICBitmap *b = NULL; IWICBitmapLock *l1 = NULL, *l2 = NULL; UINT stride, size, w, h; BYTE *data; GUID g;
     CHECKHR(IWICImagingFactory_CreateBitmap(fac, 3, 2, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad, &b), S_OK);
     CHECKHR(IWICImagingFactory_CreateBitmap(fac, 0, 2, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad, (IWICBitmap **)&l1 /* unused */), E_INVALIDARG);
-    CHECKHR(IWICImagingFactory_CreateBitmap(fac, 3, 2, &GUID_WICPixelFormatDontCare, WICBitmapCacheOnLoad, (IWICBitmap **)&l1), WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
+    CHECKHR(IWICImagingFactory_CreateBitmap(fac, 3, 2, &GUID_WICPixelFormatDontCare, WICBitmapCacheOnLoad, (IWICBitmap **)&l1), WINCODEC_ERR_COMPONENTNOTFOUND);
     l1 = NULL;
     WICRect all = { 0, 0, 3, 2 }, bad = { 1, 1, 3, 2 };
     CHECKHR(IWICBitmap_Lock(b, &bad, WICBitmapLockRead, &l1), E_INVALIDARG);
@@ -478,11 +478,16 @@ static void test_converter(void)
     IWICImagingFactory_CreateFormatConverter(fac, &c);
     CHECKHR(IWICFormatConverter_GetSize(c, &w, &h), WINCODEC_ERR_NOTINITIALIZED);
     CHECKHR(IWICFormatConverter_CanConvert(c, &GUID_WICPixelFormat32bppBGRA, &GUID_WICPixelFormat24bppBGR, &can), S_OK); CHECK(can);
-    CHECKHR(IWICFormatConverter_CanConvert(c, &GUID_WICPixelFormat32bppBGRA, &GUID_WICPixelFormat24bpp3Channels, &can), WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT); CHECK(!can);
+    CHECKHR(IWICFormatConverter_CanConvert(c, &GUID_WICPixelFormat32bppBGRA, &GUID_WICPixelFormat24bpp3Channels, &can), S_OK); CHECK(!can);
     IWICBitmap *b = bitmap_of(2, 1, &GUID_WICPixelFormat32bppBGRA, 8, bgra);
     CHECKHR(IWICFormatConverter_Initialize(c, NULL, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom), E_INVALIDARG);
     CHECKHR(IWICFormatConverter_Initialize(c, (IWICBitmapSource *)b, &GUID_WICPixelFormat24bpp3Channels, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom), WINCODEC_ERR_UNSUPPORTEDOPERATION);
+    CHECKHR(IWICFormatConverter_Initialize(c, (IWICBitmapSource *)b, &GUID_WICPixelFormat8bppIndexed, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeFixedHalftone256), WINCODEC_ERR_WRONGSTATE);
+    IWICFormatConverter_Release(c);
+    IWICImagingFactory_CreateFormatConverter(fac, &c);
     CHECKHR(IWICFormatConverter_Initialize(c, (IWICBitmapSource *)b, &GUID_WICPixelFormat8bppIndexed, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom), E_INVALIDARG);
+    IWICFormatConverter_Release(c);
+    IWICImagingFactory_CreateFormatConverter(fac, &c);
     CHECKHR(IWICFormatConverter_Initialize(c, (IWICBitmapSource *)b, &GUID_WICPixelFormat8bppIndexed, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeFixedHalftone256), S_OK);
     CHECKHR(IWICFormatConverter_Initialize(c, (IWICBitmapSource *)b, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom), WINCODEC_ERR_WRONGSTATE);
     CHECKHR(IWICFormatConverter_GetPixelFormat(c, &g), S_OK); CHECK(IsEqualGUID(&g, &GUID_WICPixelFormat8bppIndexed));
@@ -937,7 +942,7 @@ static void test_decoder_errors(void)
     /* a truncated PNG header */
     static const BYTE trunc[] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H' };
     d = decode_bytes(trunc, sizeof trunc, &hr);
-    CHECKHR(hr, WINCODEC_ERR_BADHEADER);
+    CHECKHR(hr, WINCODEC_ERR_UNKNOWNIMAGEFORMAT);
     /* from a file, by filename and by handle */
     BYTE px[4] = { 1, 2, 3, 255 };
     IWICBitmap *b = bitmap_of(1, 1, &GUID_WICPixelFormat32bppBGRA, 4, px);

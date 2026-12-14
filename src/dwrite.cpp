@@ -1686,7 +1686,7 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection1> {
     {
         if (!family) return E_INVALIDARG;
         *family = NULL;
-        if (i >= data->families.size()) return E_INVALIDARG;
+        if (i >= data->families.size()) return E_FAIL;
         auto *f = new (std::nothrow) FontFamilyObj();
         if (!f) return E_OUTOFMEMORY;
         AddRef(); f->coll = tt::ComPtr<IDWriteFontCollection>(this); f->data = data; f->family = (int)i; f->fonts = data->families[i].fonts;

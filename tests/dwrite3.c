@@ -154,7 +154,7 @@ static void test_collection1_family1_list1_font3_face3(IDWriteFactory3 *f, WCHAR
     CHECK(IDWriteFontCollection1_FindFamilyName(coll1, L"Arial", &idx, &exists) == S_OK && exists);
 
     IDWriteFontFamily1 *fam1 = BAD;
-    CHECK(IDWriteFontCollection1_GetFontFamily(coll1, nfam + 10, &fam1) == E_INVALIDARG && !fam1);
+    CHECK(IDWriteFontCollection1_GetFontFamily(coll1, nfam + 10, &fam1) == E_FAIL && !fam1);
     CHECK(IDWriteFontCollection1_GetFontFamily(coll1, idx, NULL) == E_INVALIDARG);
     CHECK(IDWriteFontCollection1_GetFontFamily(coll1, idx, &fam1) == S_OK && fam1);
     if (!fam1) { IDWriteFontCollection1_Release(coll1); return; }
