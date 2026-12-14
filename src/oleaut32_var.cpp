@@ -3301,9 +3301,10 @@ static WINAPI HRESULT tt_VectorFromBstr(BSTR bstr, SAFEARRAY **ppsa)
 
 static WINAPI HRESULT tt_BstrFromVector(SAFEARRAY *psa, BSTR *pbstr)
 {
-    if (!pbstr) return E_INVALIDARG;
+    if (!pbstr || !tt_mem_writable(pbstr, sizeof(BSTR))) return E_INVALIDARG;
     *pbstr = nullptr;
     if (!psa) return S_OK;
+    if (!tt_mem_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
     if (psa->cDims != 1) return DISP_E_TYPEMISMATCH;
     if (psa->cbElements != 1) return DISP_E_TYPEMISMATCH;
     VARTYPE vt = VT_EMPTY;

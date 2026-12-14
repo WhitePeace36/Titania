@@ -2132,6 +2132,7 @@ static WINAPI BOOL tt_ImageList_SetOverlayImage(void *h, int i, int overlay)
 }
 static void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx, int cy, COLORREF bk, UINT style)
 {
+    if (cx <= 0 || cy <= 0) return;
     bool transparent = (style & 1 /* ILD_TRANSPARENT */) || bk == CLR_NONE_;
     if (im.icon) {
         typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);

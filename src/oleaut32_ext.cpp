@@ -714,10 +714,15 @@ static WINAPI HRESULT tt_VarTokenizeFormatString(WCHAR *pstrFormat, BYTE *rgbTok
                                                  int iFirstWeek, LCID lcid, int *pcbActual)
 {
     if (!rgbTok || cbTok < 0) return E_INVALIDARG;
-    size_t flen = pstrFormat ? tt_wcslen(pstrFormat) : 0;
+    size_t flen = 0;
+    if (pstrFormat && !tt_safe_wcsnlen(pstrFormat, 32768, &flen)) return E_INVALIDARG;
     size_t needed = sizeof(FormatTokHeader) + (flen + 1) * sizeof(WCHAR);
-    if (pcbActual) *pcbActual = (int)needed;
+    if (pcbActual) {
+        if (!tt_mem_writable(pcbActual, sizeof(int))) return E_INVALIDARG;
+        *pcbActual = (int)needed;
+    }
     if ((size_t)cbTok < needed) return (HRESULT)0x80020013u /* DISP_E_BUFFERTOOSMALL */;
+    if (!tt_mem_writable(rgbTok, needed)) return E_INVALIDARG;
 
     FormatTokHeader hdr = {};
     hdr.magic = VFMT_MAGIC;
@@ -732,11 +737,12 @@ static WINAPI HRESULT tt_VarTokenizeFormatString(WCHAR *pstrFormat, BYTE *rgbTok
     return S_OK;
 }
 
-static WINAPI HRESULT tt_VarFormatNumber(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
-                                         int iGroup, ULONG dwFlags, BSTR *pbstrOut)
+static HRESULT var_format_num_common(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
+                                     int iGroup, ULONG dwFlags, bool as_pct, bool as_cur, BSTR *pbstrOut)
 {
     (void)dwFlags;
-    if (!pvarIn || !pbstrOut) return E_INVALIDARG;
+    if (!pvarIn || !pbstrOut || !tt_mem_readable(pvarIn, sizeof(VARIANT)) || !tt_mem_writable(pbstrOut, sizeof(BSTR)))
+        return E_INVALIDARG;
     if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
         tt_set_last_error(0);
         return E_INVALIDARG;
@@ -753,55 +759,25 @@ static WINAPI HRESULT tt_VarFormatNumber(VARIANT *pvarIn, int iNumDig, int iIncL
     return format_number_core(r.dblVal, 0x0400, iNumDig < 0 ? 2 : iNumDig,
                               iIncLead == -2 ? -1 : iIncLead,
                               iUseParens == -2 ? 0 : iUseParens,
-                              iGroup == -2 ? -1 : iGroup, false, false, pbstrOut);
+                              iGroup == -2 ? -1 : iGroup, as_pct, as_cur, pbstrOut);
+}
+
+static WINAPI HRESULT tt_VarFormatNumber(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
+                                         int iGroup, ULONG dwFlags, BSTR *pbstrOut)
+{
+    return var_format_num_common(pvarIn, iNumDig, iIncLead, iUseParens, iGroup, dwFlags, false, false, pbstrOut);
 }
 
 static WINAPI HRESULT tt_VarFormatPercent(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
                                           int iGroup, ULONG dwFlags, BSTR *pbstrOut)
 {
-    (void)dwFlags;
-    if (!pvarIn || !pbstrOut) return E_INVALIDARG;
-    if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
-        tt_set_last_error(0);
-        return E_INVALIDARG;
-    }
-    *pbstrOut = nullptr;
-    if (pvarIn->vt == VT_EMPTY) return S_OK;
-    if (pvarIn->vt == VT_NULL) {
-        *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY;
-    }
-    VARIANT r; tt_VariantInit(&r);
-    HRESULT hr = tt_VariantChangeTypeEx(&r, pvarIn, 0x0400, 0, VT_R8);
-    if (hr < 0) return hr;
-    return format_number_core(r.dblVal, 0x0400, iNumDig < 0 ? 2 : iNumDig,
-                              iIncLead == -2 ? -1 : iIncLead,
-                              iUseParens == -2 ? 0 : iUseParens,
-                              iGroup == -2 ? -1 : iGroup, true, false, pbstrOut);
+    return var_format_num_common(pvarIn, iNumDig, iIncLead, iUseParens, iGroup, dwFlags, true, false, pbstrOut);
 }
 
 static WINAPI HRESULT tt_VarFormatCurrency(VARIANT *pvarIn, int iNumDig, int iIncLead, int iUseParens,
                                            int iGroup, ULONG dwFlags, BSTR *pbstrOut)
 {
-    (void)dwFlags;
-    if (!pvarIn || !pbstrOut) return E_INVALIDARG;
-    if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
-        tt_set_last_error(0);
-        return E_INVALIDARG;
-    }
-    *pbstrOut = nullptr;
-    if (pvarIn->vt == VT_EMPTY) return S_OK;
-    if (pvarIn->vt == VT_NULL) {
-        *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY;
-    }
-    VARIANT r; tt_VariantInit(&r);
-    HRESULT hr = tt_VariantChangeTypeEx(&r, pvarIn, 0x0400, 0, VT_R8);
-    if (hr < 0) return hr;
-    return format_number_core(r.dblVal, 0x0400, iNumDig < 0 ? 2 : iNumDig,
-                              iIncLead == -2 ? -1 : iIncLead,
-                              iUseParens == -2 ? 0 : iUseParens,
-                              iGroup == -2 ? -1 : iGroup, false, true, pbstrOut);
+    return var_format_num_common(pvarIn, iNumDig, iIncLead, iUseParens, iGroup, dwFlags, false, true, pbstrOut);
 }
 
 static WINAPI HRESULT tt_VarFormatDateTime(VARIANT *pvarIn, int iNamedFormat, ULONG dwFlags, BSTR *pbstrOut)

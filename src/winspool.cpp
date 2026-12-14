@@ -812,9 +812,11 @@ void pack_printer(packer &pk, uint8_t *at, DWORD level, const tt_printer_desc &p
 
 static BOOL enum_printers(DWORD flags, const WCHAR *name, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
-    if (!needed || !returned) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!needed || !returned || !tt_mem_writable(needed, sizeof(DWORD)) || !tt_mem_writable(returned, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     if (level != 1 && level != 2 && level != 4 && level != 5) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_mem_writable(buf, cb))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     *returned = 0;
     std::vector<tt_printer_desc> list;
     bool local_server = !name || !*name || (name[0] == '\\' && name[1] == '\\');   /* this machine: no remote servers */
@@ -838,10 +840,14 @@ static BOOL enum_printers(DWORD flags, const WCHAR *name, DWORD level, void *buf
 }
 static WINAPI BOOL tt_EnumPrintersW(DWORD flags, LPWSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned)
 {
+    size_t nlen = 0;
+    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return enum_printers(flags, name, level, buf, cb, needed, returned, true);
 }
 static WINAPI BOOL tt_EnumPrintersA(DWORD flags, LPSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned)
 {
+    size_t nlen = 0;
+    if (name && !tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_wstr w = from_acp(name);
     return enum_printers(flags, name ? w.c_str() : nullptr, level, buf, cb, needed, returned, false);
 }
@@ -1204,9 +1210,11 @@ static void pack_custom_form(packer &pk, uint8_t *at, const tt_custom_form &f)
 static BOOL enum_forms(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
     if (!handle_use(hp)) return FALSE;
-    if (!needed || !returned) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!needed || !returned || !tt_mem_writable(needed, sizeof(DWORD)) || !tt_mem_writable(returned, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_mem_writable(buf, cb))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     *returned = 0;
     int n; const tt_form *fl = tt_forms(&n);
     std::vector<tt_custom_form> custom = tt_ext_custom_forms();

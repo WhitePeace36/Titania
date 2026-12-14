@@ -55,8 +55,9 @@ static UINT pidl_size(const void *pidl) { return (UINT)tt_shell::pidl_size(pidl)
 
 static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
 {
-    if (!path) return nullptr;
-    if (!*path) {
+    size_t len = 0;
+    if (!path || !tt_safe_wcsnlen(path, 32768, &len)) return nullptr;
+    if (!len) {
         void *pidl = nullptr;
         auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *))tt_builtin_lookup("shell32", "SHParseDisplayName");
         if (fn && fn(path, nullptr, &pidl, 0, nullptr) >= 0 && pidl) { tt_set_last_error(0); return pidl; }
@@ -66,7 +67,13 @@ static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
     if (!exists(f)) return nullptr;
     return pidl_for(f);
 }
-static WINAPI void *tt_ILCreateFromPathA(const char *path) { if (!path) return nullptr; wstr w = to_wa(path); return tt_ILCreateFromPathW(w.c_str()); }
+static WINAPI void *tt_ILCreateFromPathA(const char *path)
+{
+    size_t len = 0;
+    if (!path || !tt_safe_cstrnlen(path, 32768, &len)) return nullptr;
+    wstr w = to_wa(path);
+    return tt_ILCreateFromPathW(w.c_str());
+}
 static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD n, int flags)
 {
     (void)flags;
@@ -798,28 +805,35 @@ static wstr file_title_name(const wstr &file)
 }
 static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n)
 {
-    if (!file) return -10;
-    wstr name = file_title_name(file);
+    size_t len = 0;
+    if (!file || !tt_safe_wcsnlen(file, 32768, &len)) return -10;
+    wstr name = file_title_name(wstr(file, len));
     size_t need = name.size() + 1;
+    if (need > 32767) return -1;
     if (!buf || need > n) return (short)need;
+    if (!tt_mem_writable(buf, need * sizeof(WCHAR))) return -10;
     str_out(buf, n, name, true, nullptr);
     return 0;
 }
 static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n)
 {
-    if (!file) return -10;
+    size_t len = 0;
+    if (!file || !tt_safe_cstrnlen(file, 32768, &len)) return -10;
     wstr wf = to_wa(file);
     wstr name = file_title_name(wf);
     std::string a = to_a(name.c_str());
     size_t need = a.size() + 1;
     if (buf && need <= n) {
+        if (!tt_mem_writable(buf, need)) return -10;
         memcpy(buf, a.c_str(), need);
         return 0;
     }
     size_t i = wf.find_last_of((const WCHAR *)u"\\/:");
     wstr raw = i == wstr::npos ? wf : wf.substr(i + 1);
     size_t raw_need = to_a(raw.c_str()).size() + 1;
-    return (short)(raw_need > need ? raw_need : need);
+    size_t ret = raw_need > need ? raw_need : need;
+    if (ret > 32767) return -1;
+    return (short)ret;
 }
 
 /* ================================================================== SHBrowseForFolder */
