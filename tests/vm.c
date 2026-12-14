@@ -971,13 +971,19 @@ static void test_host_query(void)
             CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old) && old == PAGE_READONLY);
             CHECK(VirtualFree(ro, 0, MEM_RELEASE));
         }
+        const DWORD want_old =
+#ifdef _WIN64
+            0xdeadbeef;
+#else
+            0;
+#endif
         old = 0xdeadbeef; SetLastError(0xdeadbeef);
-        CHECK(!VirtualProtect(pg, 0x1000, PAGE_NOACCESS | PAGE_GUARD, &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
+        CHECK(!VirtualProtect(pg, 0x1000, PAGE_NOACCESS | PAGE_GUARD, &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == want_old);
         /* an invalid protection value (bug: taken on host memory, the page was changed) */
         static const DWORD bad[] = { 0, 0x12345678, 0xFFFFFFFF, PAGE_READONLY | PAGE_READWRITE, PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE };
         for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
             old = 0xdeadbeef; SetLastError(0xdeadbeef);
-            CHECK(!VirtualProtect(pg, 0x1000, bad[i], &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
+            CHECK(!VirtualProtect(pg, 0x1000, bad[i], &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == want_old);
         }
         CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_READWRITE);   /* unchanged */
     }
@@ -1264,11 +1270,17 @@ static void test_protect_values(void)
                           bacc == 0x10 || bacc == 0x20 || bacc == 0x40 || bacc == 0x80;
         DWORD want_vp = (valid_base && (prot & 0xF800)) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER;
         DWORD want_va = (prot & 0xF800) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER;
+        const DWORD want_old =
+#ifdef _WIN64
+            0xdeadbeef;
+#else
+            0;
+#endif
         SetLastError(0xdeadbeef);
         BOOL ok = VirtualProtect(p + 0x1000, 0x1000, prot, &old);
-        if (ok || GetLastError() != want_vp || old != 0xdeadbeef)
+        if (ok || GetLastError() != want_vp || old != want_old)
             printf("VirtualProtect(%#lx): %d, error %lu, old %#lx\n", prot, ok, GetLastError(), old);
-        CHECK(!ok && GetLastError() == want_vp && old == 0xdeadbeef);
+        CHECK(!ok && GetLastError() == want_vp && old == want_old);
         SetLastError(0xdeadbeef);
         CHECK(!VirtualProtectEx(GetCurrentProcess(), p + 0x1000, 0x1000, prot, &old) && GetLastError() == want_vp);
         void *base = p + 0x1000; SIZE_T size = 0x1000; ULONG nold = 0xdeadbeef;
