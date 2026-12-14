@@ -2174,6 +2174,8 @@ run "wave_955 (Wave 955: Win11 26100 Sweep Pack 12 parity for DirectWrite, WIC, 
 run "wave_954 (Wave 954: Win11 26100 Sweep Pack 13 parity: Base64/Hex/PEM, ASN.1 DER, NT Compression, XML Lite, MSVC Demangler, Version Info ANSI16)" "WAVE_954 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_954.exe
 
 run "wave_957 (Wave 957: Win11 10.0.26100 Oracle NT/SEH/Process/CRT residual parity)" "WAVE_957 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_957.exe
+
+run "wave_958 (Wave 958: Win11 26100 Oracle Pass 1-30 GUI/Win32u/ComCtl32/COM/RPC parity)" "WAVE_958 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_958.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

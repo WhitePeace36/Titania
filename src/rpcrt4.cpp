@@ -111,11 +111,9 @@ static WINAPI WORD tt_UuidHash(const GUID *u, LONG *st)
 {
     if (st) *st = RPC_S_OK;
     if (!u) return 0;
-    const uint8_t *d = (const uint8_t *)u; int c0 = 0, c1 = 0;
-    for (int i = 0; i < 16; i++) { c0 += d[i]; c1 += c0; }
-    int x = -c1 % 255; if (x < 0) x += 255;
-    int y = (c1 - c0) % 255; if (y < 0) y += 255;
-    return (WORD)(y * 256 + x);
+    WORD w[8];
+    memcpy(w, u, sizeof w);
+    return (WORD)(w[0] ^ w[1] ^ w[2] ^ w[3] ^ w[4] ^ w[5] ^ w[6] ^ w[7]);
 }
 static WINAPI LONG tt_UuidToStringA(const GUID *u, char **out)
 {

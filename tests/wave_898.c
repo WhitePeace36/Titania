@@ -83,7 +83,7 @@ static void test_bdo_wm_create_fullscreen(void)
     }
 }
 
-/* ---- Part C: SDL3 BI_ALPHABITFIELDS in CreateDIBSection ---- */
+/* ---- Part C: Win11 BI_ALPHABITFIELDS rejection & BITMAPV4HEADER BI_BITFIELDS in CreateDIBSection ---- */
 static void test_sdl3_alphabitfields(void)
 {
     struct { BITMAPINFOHEADER h; DWORD masks[4]; } bmi;
@@ -99,22 +99,44 @@ static void test_sdl3_alphabitfields(void)
     bmi.masks[2] = 0x000000FF;
     bmi.masks[3] = 0xFF000000;
     void *bits = NULL;
-    HBITMAP hb = CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-    CHECK(hb != NULL && bits != NULL, "BI_ALPHABITFIELDS BGRA CreateDIBSection failed");
+    /* Win11 10.0.26100 rejects WinCE-only BI_ALPHABITFIELDS in CreateDIBSection without changing LastError */
+    SetLastError(0);
+    CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0) == NULL && GetLastError() == 0,
+          "BI_ALPHABITFIELDS RGB CreateDIBSection must return NULL with GLE=0");
+    SetLastError(0);
+    CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_PAL_COLORS, &bits, NULL, 0) == NULL && GetLastError() == 0,
+          "BI_ALPHABITFIELDS PAL CreateDIBSection must return NULL with GLE=0");
+
+    /* Desktop Windows uses BITMAPV4HEADER/V5HEADER + BI_BITFIELDS for explicit alpha mask */
+    BITMAPV4HEADER v4;
+    memset(&v4, 0, sizeof v4);
+    v4.bV4Size = sizeof(BITMAPV4HEADER);
+    v4.bV4Width = 16;
+    v4.bV4Height = -16;
+    v4.bV4Planes = 1;
+    v4.bV4BitCount = 32;
+    v4.bV4V4Compression = BI_BITFIELDS;
+    v4.bV4RedMask = 0x00FF0000;
+    v4.bV4GreenMask = 0x0000FF00;
+    v4.bV4BlueMask = 0x000000FF;
+    v4.bV4AlphaMask = 0xFF000000;
+    HBITMAP hb = CreateDIBSection(NULL, (const BITMAPINFO *)&v4, DIB_RGB_COLORS, &bits, NULL, 0);
+    CHECK(hb != NULL && bits != NULL, "BITMAPV4HEADER BI_BITFIELDS BGRA CreateDIBSection failed");
     if (hb) DeleteObject(hb);
 
-    /* DIB_PAL_COLORS with BI_ALPHABITFIELDS must fail */
+    /* DIB_PAL_COLORS / zero alpha / overlapping masks with BI_ALPHABITFIELDS must fail cleanly with GLE=0 */
     HDC hdc = GetDC(NULL);
-    CHECK(CreateDIBSection(hdc, (const BITMAPINFO *)&bmi, DIB_PAL_COLORS, &bits, NULL, 0) == NULL,
-          "BI_ALPHABITFIELDS + DIB_PAL_COLORS must fail");
-    /* Zero alpha mask must fail */
+    SetLastError(0);
+    CHECK(CreateDIBSection(hdc, (const BITMAPINFO *)&bmi, DIB_PAL_COLORS, &bits, NULL, 0) == NULL && GetLastError() == 0,
+          "BI_ALPHABITFIELDS + DIB_PAL_COLORS must fail with GLE=0");
     bmi.masks[3] = 0;
-    CHECK(CreateDIBSection(hdc, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0) == NULL,
-          "BI_ALPHABITFIELDS zero alpha mask must fail");
-    /* Overlapping masks (Wine bitmap.c 0xaa fill) must fail */
+    SetLastError(0);
+    CHECK(CreateDIBSection(hdc, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0) == NULL && GetLastError() == 0,
+          "BI_ALPHABITFIELDS zero alpha mask must fail with GLE=0");
     bmi.masks[0] = bmi.masks[1] = bmi.masks[2] = bmi.masks[3] = 0xaaaaaaaa;
-    CHECK(CreateDIBSection(hdc, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0) == NULL,
-          "BI_ALPHABITFIELDS overlapping masks must fail");
+    SetLastError(0);
+    CHECK(CreateDIBSection(hdc, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, &bits, NULL, 0) == NULL && GetLastError() == 0,
+          "BI_ALPHABITFIELDS overlapping masks must fail with GLE=0");
     ReleaseDC(NULL, hdc);
 
     /* Guard-page short-header BI_ALPHABITFIELDS (40-byte BIH at page end before PAGE_NOACCESS): must fail cleanly */
@@ -137,7 +159,7 @@ static void test_sdl3_alphabitfields(void)
         bits = NULL;
         SetLastError(0);
         CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)short_hdr, DIB_RGB_COLORS, &bits, NULL, 0) == NULL &&
-              GetLastError() == ERROR_INVALID_PARAMETER,
+              GetLastError() == 0,
               "short-header BI_ALPHABITFIELDS before guard page must return NULL cleanly");
         VirtualFree(mem, 0, MEM_RELEASE);
     }

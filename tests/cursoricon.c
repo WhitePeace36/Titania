@@ -526,22 +526,23 @@ static void test_sdl3_and_reuse(void)
     SetCursor(saved);
     CHECK(DestroyCursor(c3) && DestroyCursor(moved));
 }
-/* BI_ALPHABITFIELDS (compression == 6, 4 DWORD masks R/G/B/A): CreateDIBSection -> CreateIconIndirect
- * with both BGRA and RGBA masks, plus CreateIconFromResourceEx DIB decoding and invalid-case rejection */
+/* BITMAPV4HEADER + BI_BITFIELDS (4 DWORD masks R/G/B/A) in CreateDIBSection -> CreateIconIndirect
+ * with both BGRA and RGBA masks, plus BI_ALPHABITFIELDS (6) CreateIconFromResourceEx DIB decoding
+ * and Win11 CreateDIBSection BI_ALPHABITFIELDS rejection */
 static void test_alphabitfields(void)
 {
-    struct { BITMAPINFOHEADER h; DWORD masks[4]; } bmi;
-    memset(&bmi, 0, sizeof bmi);
-    bmi.h.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.h.biWidth = 16;
-    bmi.h.biHeight = -16;
-    bmi.h.biPlanes = 1;
-    bmi.h.biBitCount = 32;
-    bmi.h.biCompression = 6 /* BI_ALPHABITFIELDS */;
+    BITMAPV4HEADER v4;
+    memset(&v4, 0, sizeof v4);
+    v4.bV4Size = sizeof(BITMAPV4HEADER);
+    v4.bV4Width = 16;
+    v4.bV4Height = -16;
+    v4.bV4Planes = 1;
+    v4.bV4BitCount = 32;
+    v4.bV4V4Compression = BI_BITFIELDS;
     /* standard BGRA masks */
-    bmi.masks[0] = 0x00FF0000; bmi.masks[1] = 0x0000FF00; bmi.masks[2] = 0x000000FF; bmi.masks[3] = 0xFF000000;
+    v4.bV4RedMask = 0x00FF0000; v4.bV4GreenMask = 0x0000FF00; v4.bV4BlueMask = 0x000000FF; v4.bV4AlphaMask = 0xFF000000;
     DWORD *bits = NULL;
-    HBITMAP color = CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    HBITMAP color = CreateDIBSection(NULL, (const BITMAPINFO *)&v4, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
     CHECK(color != NULL && bits != NULL);
     HBITMAP mask = CreateBitmap(16, 16, 1, 1, NULL);
     if (color && bits && mask) {
@@ -563,9 +564,9 @@ static void test_alphabitfields(void)
     }
     if (color) DeleteObject(color);
     /* RGBA byte order (R in low byte, B in byte 2, A in high byte) */
-    bmi.masks[0] = 0x000000FF; bmi.masks[1] = 0x0000FF00; bmi.masks[2] = 0x00FF0000; bmi.masks[3] = 0xFF000000;
+    v4.bV4RedMask = 0x000000FF; v4.bV4GreenMask = 0x0000FF00; v4.bV4BlueMask = 0x00FF0000; v4.bV4AlphaMask = 0xFF000000;
     bits = NULL;
-    color = CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    color = CreateDIBSection(NULL, (const BITMAPINFO *)&v4, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
     CHECK(color != NULL && bits != NULL);
     if (color && bits && mask) {
         memset(bits, 0, 16 * 16 * 4);
@@ -609,21 +610,28 @@ static void test_alphabitfields(void)
         if (cur) CHECK(DestroyCursor(cur));
         free(buf);
     }
-    /* failure cases: BI_ALPHABITFIELDS rejected for 24-bpp and zero RGB masks */
-    bmi.h.biBitCount = 24;
-    SetLastError(0);
-    CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
-    bmi.h.biBitCount = 32; bmi.masks[0] = 0;
-    SetLastError(0);
-    CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
-
-    /* L2: 16-bpp BI_ALPHABITFIELDS (ARGB4444) and custom 16-bpp BI_BITFIELDS (BGR565) in GDI + cursoricon */
+    /* failure cases: Win11 rejects BI_ALPHABITFIELDS (6) in CreateDIBSection without setting LastError */
     {
-        struct { BITMAPINFOHEADER h; DWORD masks[4]; } b16;
+        struct { BITMAPINFOHEADER h; DWORD masks[4]; } bmi;
+        memset(&bmi, 0, sizeof bmi);
+        bmi.h.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.h.biWidth = 16; bmi.h.biHeight = -16; bmi.h.biPlanes = 1;
+        bmi.h.biBitCount = 24; bmi.h.biCompression = 6 /* BI_ALPHABITFIELDS */;
+        bmi.masks[0] = 0x00FF0000; bmi.masks[1] = 0x0000FF00; bmi.masks[2] = 0x000000FF; bmi.masks[3] = 0xFF000000;
+        SetLastError(0);
+        CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) == NULL && GetLastError() == 0);
+        bmi.h.biBitCount = 32; bmi.masks[0] = 0;
+        SetLastError(0);
+        CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) == NULL && GetLastError() == 0);
+    }
+
+    /* L2: 16-bpp BITMAPV4HEADER ARGB4444 and custom 16-bpp BI_BITFIELDS (BGR565) in GDI + cursoricon */
+    {
+        BITMAPV4HEADER b16;
         memset(&b16, 0, sizeof b16);
-        b16.h.biSize = 40; b16.h.biWidth = 4; b16.h.biHeight = -4; b16.h.biPlanes = 1; b16.h.biBitCount = 16;
-        b16.h.biCompression = 6 /* BI_ALPHABITFIELDS */;
-        b16.masks[0] = 0x0F00; b16.masks[1] = 0x00F0; b16.masks[2] = 0x000F; b16.masks[3] = 0xF000;   /* ARGB4444 */
+        b16.bV4Size = sizeof(BITMAPV4HEADER); b16.bV4Width = 4; b16.bV4Height = -4; b16.bV4Planes = 1; b16.bV4BitCount = 16;
+        b16.bV4V4Compression = BI_BITFIELDS;
+        b16.bV4RedMask = 0x0F00; b16.bV4GreenMask = 0x00F0; b16.bV4BlueMask = 0x000F; b16.bV4AlphaMask = 0xF000;   /* ARGB4444 */
         WORD *px16 = NULL;
         HBITMAP bm16 = CreateDIBSection(NULL, (const BITMAPINFO *)&b16, DIB_RGB_COLORS, (void **)&px16, NULL, 0);
         CHECK(bm16 != NULL && px16 != NULL);
@@ -636,10 +644,13 @@ static void test_alphabitfields(void)
             DeleteObject(bm16);
         }
         /* BGR565 (R=0x001F, G=0x07E0, B=0xF800) */
-        b16.h.biCompression = BI_BITFIELDS;
-        b16.masks[0] = 0x001F; b16.masks[1] = 0x07E0; b16.masks[2] = 0xF800; b16.masks[3] = 0;
+        struct { BITMAPINFOHEADER h; DWORD masks[4]; } bf16;
+        memset(&bf16, 0, sizeof bf16);
+        bf16.h.biSize = 40; bf16.h.biWidth = 4; bf16.h.biHeight = -4; bf16.h.biPlanes = 1; bf16.h.biBitCount = 16;
+        bf16.h.biCompression = BI_BITFIELDS;
+        bf16.masks[0] = 0x001F; bf16.masks[1] = 0x07E0; bf16.masks[2] = 0xF800; bf16.masks[3] = 0;
         px16 = NULL;
-        bm16 = CreateDIBSection(NULL, (const BITMAPINFO *)&b16, DIB_RGB_COLORS, (void **)&px16, NULL, 0);
+        bm16 = CreateDIBSection(NULL, (const BITMAPINFO *)&bf16, DIB_RGB_COLORS, (void **)&px16, NULL, 0);
         CHECK(bm16 != NULL && px16 != NULL);
         if (bm16 && px16) {
             memset(px16, 0, 4 * 8);

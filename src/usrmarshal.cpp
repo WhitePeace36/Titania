@@ -20,7 +20,7 @@ namespace {
 constexpr DWORD WDT_INPROC_CALL = 0x48746457, WDT_REMOTE_CALL = 0x52746457, WDT_INPROC64_CALL = 0x50746457;
 constexpr DWORD MSHCTX_DIFFERENTMACHINE = 2, MSHCTX_INPROC = 3;
 constexpr DWORD RPC_S_INVALID_TAG = 1733, RPC_S_INVALID_BOUND = 1734, RPC_X_BAD_STUB_DATA = 1783, RPC_X_NO_MEMORY = 14u,
-                RPC_S_CANNOT_SUPPORT = 1764, RPC_X_NULL_REF_POINTER = 1780;
+                RPC_S_CANNOT_SUPPORT = 1764, RPC_X_NULL_REF_POINTER = 1780, STATUS_ACCESS_VIOLATION_ = 0xC0000005u;
 constexpr DWORD DV_E_CLIPFORMAT_ = 0x8004006A;
 constexpr int MAX_WIRE_DEPTH = 64;
 constexpr size_t MAX_UNMARSHAL_ALLOC = 64u << 20;
@@ -1044,8 +1044,8 @@ static unsigned char *handle_marshal(ULONG *flags, unsigned char *buf, HANDLE *h
 }
 static unsigned char *handle_unmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
+    if (!flags || !tt_mem_readable(flags, sizeof(ULONG))) { raise(STATUS_ACCESS_VIOLATION_); return buf; }
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     Wire w = make_wire(flags, buf);
     if (w.align(3)) {
@@ -1280,8 +1280,8 @@ static void hglobal_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
 }
 extern "C" WINAPI unsigned char *tt_HGLOBAL_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
+    if (!flags || !tt_mem_readable(flags, sizeof(ULONG))) { raise(STATUS_ACCESS_VIOLATION_); return buf; }
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     Wire w = make_wire(flags, buf);
     hglobal_unmarshal_w(flags, w, h);
@@ -1401,8 +1401,8 @@ static void hbitmap_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
 }
 extern "C" WINAPI unsigned char *tt_HBITMAP_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
+    if (!flags || !tt_mem_readable(flags, sizeof(ULONG))) { raise(STATUS_ACCESS_VIOLATION_); return buf; }
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     Wire w = make_wire(flags, buf);
     hbitmap_unmarshal_w(flags, w, h);
@@ -1498,8 +1498,8 @@ static void hpalette_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
 }
 extern "C" WINAPI unsigned char *tt_HPALETTE_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
+    if (!flags || !tt_mem_readable(flags, sizeof(ULONG))) { raise(STATUS_ACCESS_VIOLATION_); return buf; }
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     Wire w = make_wire(flags, buf);
     hpalette_unmarshal_w(flags, w, h);

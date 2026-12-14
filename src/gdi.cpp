@@ -910,10 +910,21 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     if (bits) *bits = nullptr;
     dib_info d;
     if (!bi) return nullptr;
-    if (usage > 1 || (usage == 1 && !gdi_get_dc(hdc))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (usage > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    /* Desktop Windows (Win11 26100) rejects WinCE-only BI_ALPHABITFIELDS in CreateDIBSection without setting LastError. */
+    if ((uintptr_t)bi >= 0x10000 && tt_mem_readable(bi, sizeof(DWORD))) {
+        DWORD bsz = 0;
+        memcpy(&bsz, bi, sizeof bsz);
+        if (valid_bih_size(bsz) && tt_mem_readable(bi, sizeof(BIH))) {
+            BIH hdr;
+            memcpy(&hdr, bi, sizeof hdr);
+            if (hdr.biCompression == 6 /* BI_ALPHABITFIELDS */) return nullptr;
+        }
+    }
+    if (usage == 1 && !gdi_get_dc(hdc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     bool bad_param = false;
     if (!dib_parse(bi, usage, gdi_get_dc(hdc), false, &d, &bad_param)) { if (bad_param) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if ((d.compression == 3 || d.compression == 6) && usage == 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (d.compression == 3 && usage == 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!d.core) {
         BIH hdr;
         memcpy(&hdr, bi, sizeof hdr);

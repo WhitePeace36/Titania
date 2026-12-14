@@ -2443,7 +2443,8 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         u"Object Descriptor", u"Link Source Descriptor", u"OleDraw", u"PBrush",
         u"MSDraw", u"Ole Private Data", u"Screen Picture",
         u"OleClipboardPersistOnFlush", u"MoreOlePrivateData",
-        u"Button", u"Edit", u"Static", u"ListBox", u"ScrollBar", u"ComboBox",
+        u"AdditionalFGBoostProp",
+        u"Button", u"Edit", u"Static", u"ListBox", u"ScrollBar",
     };
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -2471,6 +2472,11 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         int ua = tt_user_atom_lookup(atom, tmp, 256);
         if (ua > 0) {
             n = (size_t)ua;
+            found = true;
+        } else if (atom == 0xC01Du) {
+            static const char16_t cb[] = u"ComboBox";
+            while (cb[n]) { tmp[n] = (WCHAR)cb[n]; n++; }
+            tmp[n] = 0;
             found = true;
         }
     }
