@@ -1221,7 +1221,7 @@ static int process_info_tests(void)
     for (unsigned i = 0; i < sizeof bad_pol / sizeof bad_pol[0]; i++) {
         mi[0] = (ULONG)bad_pol[i]; mi[1] = 1;
         PCHECK(sip(self, 52, mi, 8) == (LONG)0xC000000D);
-        PCHECK(qip(self, 52, mi, 8, NULL) == (LONG)0xC000000D);
+        PCHECK(qip(self, 52, mi, 8, NULL) == (LONG)(bad_pol[i] == ProcessDEPPolicy ? 0xC00000BB : 0xC000000D));
     }
     mi[0] = 18; mi[1] = 0;                                                      /* the last policy (ProcessSEHOPPolicy) */
     PCHECK(sip(self, 52, mi, 8) == 0 && qip(self, 52, mi, 8, NULL) == 0 && mi[1] == 0);

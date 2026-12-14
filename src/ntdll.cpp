@@ -2158,21 +2158,48 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (!TT_64) {
+        auto probe_early = [&](ULONG n) -> NTSTATUS_ {
+            if (!n) return ST_SUCCESS;
+            if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, n, &pst)) return (NTSTATUS_)pst; }
+            else if (!buf) return ST_ACCESS_VIOLATION;
+            return ST_SUCCESS;
+        };
         if (cls == 73 || cls == 140 || cls == 149 || cls == 159 || cls == 163)
             return ST_INVALID_INFO_CLASS;
         if (cls == 2 && len < 312u) { set_rl(0x178u); return ST_INFO_LENGTH_MISMATCH; }
-        if (qk == 4) { set_rl(128u); return ST_INFO_LENGTH_MISMATCH; }
+        if (qk == 4) {
+            if ((cls == 61 || cls == 80 || cls == 141) && len >= 128u) {
+                if (NTSTATUS_ s = probe_early(len)) return s;
+                memset(buf, 0, 128); set_rl(128u); return ST_SUCCESS;
+            }
+            set_rl(128u);
+            if (cls == 84 && len >= 128u) return ST_INVALID_INFO_CLASS;
+            return ST_INFO_LENGTH_MISMATCH;
+        }
         if (cls == 4) return ST_NOT_IMPLEMENTED;
-        if (cls == 51) return ST_INFO_LENGTH_MISMATCH;
+        if (cls == 51) {
+            if (len >= 128u) {
+                if (NTSTATUS_ s = probe_early(len)) return s;
+                memset(buf, 0, 128); return ST_SUCCESS;
+            }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
         if (cls == 13) { if (len) set_rl(4u); else set_rl(0u); return ST_NOT_IMPLEMENTED; }
         if (cls == 17) { if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } set_rl(0u); return ST_UNSUCCESSFUL; }
-        if (cls == 42) { if (len == 4u) return ST_NO_MEMORY; set_rl(128u); return ST_INFO_LENGTH_MISMATCH; }
+        if (cls == 42) {
+            if (len == 4u) return ST_NO_MEMORY;
+            if (len >= 128u) {
+                if (NTSTATUS_ s = probe_early(len)) return s;
+                memset(buf, 0, 128); set_rl(128u); return ST_SUCCESS;
+            }
+            set_rl(128u);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
         if (cls == 62 && len != 44u) { set_rl(44u); return ST_INFO_LENGTH_MISMATCH; }
         if (cls == 77 && len < 128u) { set_rl(128u); return ST_INFO_LENGTH_MISMATCH; }
         if (cls == 188) {
             if (len != 4u) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; }
-            if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
-            else if (!buf) return ST_ACCESS_VIOLATION;
+            if (NTSTATUS_ s = probe_early(len)) return s;
             memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         }
         if (cls == 50 && len != 4u) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; }
@@ -2194,16 +2221,37 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     if (qk != 1) {
         switch (qk) {
         case 0: return ST_INVALID_INFO_CLASS;
-        case 3: set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
-        case 5: if (buf && len >= 16u) memset(buf, 0, 16); set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
-        case 6: case 7: if (len < 16u || !buf) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;
+        case 3:
+            if (cls == 51 || cls == 118) {
+                if (len >= 128u && buf) { memset(buf, 0, 128); set_rl(0u); return ST_SUCCESS; }
+                set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
+            }
+            if (cls == 42 || cls == 61 || cls == 80 || cls == 100) {
+                set_rl(128u);
+                if (len >= 128u && buf) { memset(buf, 0, 128); return ST_SUCCESS; }
+                return ST_INFO_LENGTH_MISMATCH;
+            }
+            set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
+        case 5:
+            if ((cls == 18 || cls == 144) && len >= 128u && buf) { memset(buf, 0, 128); set_rl(128u); return ST_SUCCESS; }
+            if (buf && len >= 16u) memset(buf, 0, 16);
+            set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
+        case 6: case 7:
+            if (TT_64 && cls == 114 && len > 64u) { set_rl(64u); return ST_INFO_LENGTH_MISMATCH; }
+            if (len < 16u || !buf) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
+            memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;
         case 8: if (len < 4u || !buf) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         case 9: if (len != 4u || !buf) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         case 10: if (len < 16u || !buf) { set_rl(16u); return ST_BUFFER_TOO_SMALL; } memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;
-        case 11: set_rl(128u); return ST_BUFFER_TOO_SMALL;
+        case 11:
+            set_rl(128u);
+            if (cls == 138 && len >= 128u && buf) { memset(buf, 0, 128); return ST_SUCCESS; }
+            return ST_BUFFER_TOO_SMALL;
         case 12: return ST_NOT_IMPLEMENTED;
         case 13: set_rl(0u); return ST_NOT_IMPLEMENTED;
-        case 14: return ST_INVALID_PARAMETER;
+        case 14:
+            if (!TT_64 && cls == 95 && len >= 64u) return ST_NOT_SUPPORTED;
+            return ST_INVALID_PARAMETER;
         case 15: set_rl(0u); return ST_ACCESS_DENIED;
         case 16: return ST_NOT_SUPPORTED;
         case 17: set_rl(0u); return ST_NOT_SUPPORTED;
@@ -2225,13 +2273,19 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             case 17: if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } set_rl(0u); return ST_UNSUCCESSFUL;
             case 31: set_rl(0u); return len ? ST_NOT_IMPLEMENTED : ST_INVALID_PARAMETER;
             case 45: if (len >= 16u && buf) { memset(buf, 0, 16); set_rl(16u); } else set_rl(0u); return ST_SUCCESS;
-            case 53: if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } if (!TT_64) { set_rl(0u); return ST_SUCCESS; } return (NTSTATUS_)0x80000002;
+            case 53:
+                if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
+                if (len == 16u) { if (!TT_64) { set_rl(0u); return ST_SUCCESS; } return (NTSTATUS_)0x80000002; }
+                set_rl(TT_64 ? 128u : 0u); return ST_INFO_LENGTH_MISMATCH;
             case 66: if (len >= 16u && buf) { memset(buf, 0, 16); set_rl(128u); } return ST_INFO_LENGTH_MISMATCH;
             case 67: if (len < 16u) return ST_INFO_LENGTH_MISMATCH; set_rl(0u); return ST_INVALID_INFO_CLASS;
             case 68: if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; } set_rl(0u); return ST_INVALID_INFO_CLASS;
             case 79: if (!TT_64) return len ? ST_INVALID_PARAMETER : ST_ACCESS_VIOLATION; set_rl(0u); return ST_INFO_LENGTH_MISMATCH;
             case 98: case 99: if (!len) { set_rl(16u); return ST_ACCESS_VIOLATION; } if (len < 16u) { set_rl(16u); return ST_BUFFER_TOO_SMALL; } memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;
-            case 101: set_rl(16u); return len < 16u ? ST_INFO_LENGTH_MISMATCH : (NTSTATUS_)0xC0000225;
+            case 101:
+                if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
+                if (len >= 64u && buf) { memset(buf, 0, 64); set_rl(64u); return ST_SUCCESS; }
+                set_rl(16u); return (NTSTATUS_)0xC0000225;
             case 106: set_rl(0u); return ST_INVALID_INFO_CLASS;
             case 109: set_rl(0u); return len < 16u ? (NTSTATUS_)0xC0000206 : (NTSTATUS_)0xC0000059;
             case 113: set_rl(0u); return (NTSTATUS_)0xC00001A9;
@@ -2244,7 +2298,10 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             case 179: set_rl(0u); return (NTSTATUS_)0xC0EB0006;
             case 186: if (!len) return (NTSTATUS_)0x80430006; set_rl(0u); return ST_INFO_LENGTH_MISMATCH;
             case 190: if (len < 16u) { set_rl(0u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;
-            case 199: set_rl(16u); return len < 16u ? ST_INFO_LENGTH_MISMATCH : ST_ACCESS_VIOLATION;
+            case 199:
+                if (len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
+                if (len >= 64u && buf) { memset(buf, 0, 64); set_rl(64u); return ST_SUCCESS; }
+                set_rl(16u); return ST_ACCESS_VIOLATION;
             case 208: if (len != 4u) { set_rl(0u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
             default: return ST_INVALID_INFO_CLASS;
             }
@@ -2685,15 +2742,16 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     /* Win11 10.0.26100 PsProcessInfoClass query table (cls 0..120).
      * 0=INV, 1=IMPL, 2=LEN_BIG, 3=LEN_BIG_RL0, 4=LEN_BIG_WRL, 5=ZERO4, 6=ZERO4_NORL,
      * 7=ZERO4_NOHND, 8=HND_NOTIMPL, 9=HND_UNSUCC, 10=HND_TYPEMIS, 11=ACC, 12=LEN4_ACC,
-     * 13=MIN4_NORL, 14=CPUSET, 15=ZERO64, 16=CLS32, 17=CLS76, 18=CLS42_64, 19=CLS44_86, 20=SPEC. */
+     * 13=MIN4_NORL, 14=CPUSET, 15=ZERO64, 16=CLS32, 17=CLS76, 18=CLS42_64, 19=CLS44, 20=SPEC,
+     * 21=ZERO8_NORL, 22=ZERO8_RL. */
 #if TT_64
     static const uint8_t qip_tbl[121] = {
         /*   0 */  1,  1,  1,  1,  1,  0,  0,  1,  0,  0,  8,  0,  1,  0,  2,  9,
-        /*  16 */  0,  0,  1,  5,  1,  2,  1,  1,  1,  0,  1,  1,  7,  1,  1,  1,
-        /*  32 */ 16,  1,  1,  0,  1,  1,  1,  1,  0,  0, 18,  1,  2,  5,  5,  1,
-        /*  48 */  0,  1, 20, 20,  1,  0,  6,  2,  0,  0,  1,  6,  1,  1,  0,  0,
-        /*  64 */  1,  2, 14, 14,  0,  2,  2,  6, 10,  2,  2,  1, 17,  1,  0,  2,
-        /*  80 */  0, 11, 15,  0, 12, 20,  0, 13,  1,  2,  0,  0,  2,  0,  2,  0,
+        /*  16 */  0,  0,  1,  5,  1,  1,  1,  1,  1,  0,  1,  1,  7,  1,  1,  1,
+        /*  32 */ 16,  1,  1,  0,  1,  1,  1,  1,  0,  0, 18,  1, 19,  5,  5,  1,
+        /*  48 */  0,  1, 20, 20,  1,  0,  6, 21,  0,  0,  1,  6,  1,  1,  0,  0,
+        /*  64 */  1,  2, 14, 14,  0,  2,  2,  6, 10,  2,  2,  1, 17,  1,  0, 22,
+        /*  80 */  0, 11, 15,  0, 12, 20,  0, 13,  1, 22,  0,  0,  2,  0,  2,  0,
         /*  96 */ 13,  1,  0,  0,  0,  0,  0,  0,  0,  0,  7,  0,  0,  5,  5,  5,
         /* 112 */  0,  0,  2,  2,  0,  2,  0,  0,  0,
     };
@@ -2725,8 +2783,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         case 3: if (len != vmc_sz && len != vmc_ex_sz && len != vmc_ex2_sz) expect = vmc_sz; break;
         case 4: if (len != 32u) expect = 32u; break;
         case 7: case 26: case 49: if (len != (ULONG)sizeof(ULONG_PTR)) expect = (ULONG)sizeof(ULONG_PTR); break;
-        case 12: case 20: case 22: case 24: case 29: case 33: case 34: case 36: case 39: case 75:
+        case 12: case 22: case 24: case 29: case 33: case 34: case 36: case 39: case 75:
             if (len != 4u) expect = 4u; break;
+        case 20: if (len != 4u && len != 8u) expect = 4u; break;
+        case 21: if (len != (ULONG)sizeof(ULONG_PTR)) expect = (ULONG)sizeof(ULONG_PTR); break;
         case 18: if (len != 2u && len != 1u) expect = 2u; break;
         case 31:
             if (!TT_64 && h != (HANDLE)(LONG_PTR)-1) {
@@ -2760,7 +2820,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (qk == 3) { set_rl(0u); return ST_INFO_LENGTH_MISMATCH; }
         if (qk == 4) { set_rl(0xFFFFFFFCu); return ST_INFO_LENGTH_MISMATCH; }
         if (qk == 11) return ST_ACCESS_DENIED;
-        if (qk == 19) return len == 4u ? ST_INVALID_HANDLE : ST_INFO_LENGTH_MISMATCH;
+        if (qk == 19) return len == (ULONG)sizeof(HANDLE) ? ST_INVALID_HANDLE : ST_INFO_LENGTH_MISMATCH;
         if (qk == 7) {   /* ProcessIoPriority/etc: no handle validation */
             if (len != 4u) return ST_INFO_LENGTH_MISMATCH;
             if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, 4, &pst)) return (NTSTATUS_)pst; }
@@ -2768,15 +2828,16 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         }
         if ((qk == 5 || qk == 6 || qk == 12) && len != 4u) return ST_INFO_LENGTH_MISMATCH;
+        if ((qk == 21 || qk == 22) && len != 8u) return ST_INFO_LENGTH_MISMATCH;
         if (qk == 13 && len < 4u) return ST_INFO_LENGTH_MISMATCH;
-        if (qk == 14 && (len & 7u)) return ST_INFO_LENGTH_MISMATCH;
-        if (qk == 15 && len != 64u) return ST_INFO_LENGTH_MISMATCH;
-        if (qk == 16 && len < 8u) return ST_INFO_LENGTH_MISMATCH;
-        if (qk == 18 && len == 4u) return ST_INFO_LENGTH_MISMATCH;
+        if (qk == 14 && ((len & 7u) || len > 512u)) return ST_INFO_LENGTH_MISMATCH;
+        if (qk == 15 && len < 8u) return ST_INFO_LENGTH_MISMATCH;
+        if (qk == 16 && len < 16u) return ST_INFO_LENGTH_MISMATCH;
+        if (qk == 18 && (len & 15u)) return ST_INFO_LENGTH_MISMATCH;
         if (qk == 20 && cls == 51 && len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
         if (qk == 20 && cls == 89) {
-            if (len != 4u) { set_rl(TT_64 ? 4u : 0xFFFFFFFCu); return ST_INFO_LENGTH_MISMATCH; }
-            if (!self_process(h)) { set_rl(TT_64 ? 4u : 0xFFFFFFFCu); return ST_ACCESS_DENIED; }
+            if (len != 4u) { set_rl(0xFFFFFFFCu); return ST_INFO_LENGTH_MISMATCH; }
+            if (!self_process(h)) { set_rl(0xFFFFFFFCu); return ST_ACCESS_DENIED; }
             if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, 4, &pst)) return (NTSTATUS_)pst; }
             else if (!buf) return ST_ACCESS_VIOLATION;
             memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
@@ -2809,16 +2870,18 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (NTSTATUS_ s = probe_out(len)) return s;
             memset(buf, 0, 8); return ST_SUCCESS;
         }
-        case 15: if (NTSTATUS_ s = probe_out(64)) return s; memset(buf, 0, 64); set_rl(64u); return ST_SUCCESS;
+        case 15: { ULONG w = len < 64u ? len : 64u; if (NTSTATUS_ s = probe_out(len)) return s; memset(buf, 0, w); set_rl(w); return ST_SUCCESS; }
         case 16: return ST_INVALID_PARAMETER;
         case 17: {
             if (len && probe_out(len)) return ST_ACCESS_VIOLATION;
             if (len) memset(buf, 0, len < 432 ? len : 432);
             set_rl(432u); return ST_SUCCESS;
         }
+        case 21: if (NTSTATUS_ s = probe_out(8)) return s; memset(buf, 0, 8); return ST_SUCCESS;
+        case 22: if (NTSTATUS_ s = probe_out(8)) return s; memset(buf, 0, 8); set_rl(8u); return ST_SUCCESS;
         case 20:
             if (cls == 50) {
-                ULONG need_sz = self_process(h) ? 48u : 82u;
+                ULONG need_sz = 82u;
                 set_rl(need_sz);
                 if (len < need_sz) return ST_INFO_LENGTH_MISMATCH;
                 if (NTSTATUS_ s = probe_out(len)) return s;
@@ -3102,7 +3165,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         return ST_SUCCESS;
     }
     case 29: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_break_on_term : 0; return ST_SUCCESS; }   /* ProcessBreakOnTermination */
-    case 18: case 22: case 33: {   /* ProcessPriorityClass, ProcessPriorityBoost, ProcessIoPriority (process_thread.cpp) */
+    case 18: case 21: case 22: case 33: {   /* ProcessPriorityClass, ProcessAffinityMask (x64), ProcessPriorityBoost, ProcessIoPriority (process_thread.cpp) */
         extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
         return tt_process_sched_info(false, h, cls, buf, len, ret);
     }
@@ -3128,7 +3191,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     case 20: case 58: {   /* ProcessHandleCount (bug: always 64); ProcessHandleTable: the handle values (Chromium's sandbox closes
                            * some of them in its target before it locks down; ours only) */
-        if (cls == 20 && (len != 4 || !b)) {
+        if (cls == 20 && ((len != 4 && len != 8) || !b)) {
             if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
             return ST_INFO_LENGTH_MISMATCH;
         }
@@ -3141,15 +3204,16 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                 }
                 uint64_t n = 0;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
                 if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) return e;
-                ULONG cnt = (ULONG)n;
-                memcpy(b, &cnt, sizeof cnt);
+                ULONG out[2] = { (ULONG)n, (ULONG)n };
+                memcpy(b, out, len);
                 if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
                 return ST_SUCCESS;
             }
         }
         if (cls == 20) {
             ULONG cnt = (ULONG)tt_handle_enum(NULL, 0, false);
-            memcpy(b, &cnt, sizeof cnt);
+            ULONG out[2] = { cnt, cnt };
+            memcpy(b, out, len);
             if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
             return ST_SUCCESS;
         }
@@ -3354,6 +3418,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             return ST_INFO_LENGTH_MISMATCH;
         }
         int pol; memcpy(&pol, b, 4);
+        if (pol == 0) return ST_NOT_SUPPORTED;   /* ProcessDEPPolicy: Win11 26100 returns STATUS_NOT_SUPPORTED */
         if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
         ULONG f = self_process(h) ? tt_mitigation_flags(pol) : 0;
         memcpy(b + 4, &f, 4);
@@ -3777,21 +3842,21 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     /* Win11 10.0.26100 PsThreadInfoClass query table (cls 0..80).
      * 0=INV, 1=IMPL, 2=LEN_BIG, 3=ZERO4, 4=HND_LEN, 5=HND_LEN_WRL, 6=HND_NOTIMPL,
-     * 7=ZERO1, 8=CPUSET, 9=ZERO64_RL, 10=SELF4. */
+     * 7=ZERO1, 8=CPUSET, 9=ZERO64_RL, 10=SELF4, 11=ZERO8_RL, 12=ZERO1_EXACT_RL. */
 #if TT_64
     static const uint8_t qit_tbl[81] = {
-        /*   0 */  1,  1,  0,  0,  0,  0,  6,  0,  0,  1,  0,  2,  1,  0,  3,  0,
+        /*   0 */  1,  1,  0,  0,  0,  0,  6,  0,  0,  1,  0, 11,  1,  0,  3,  0,
         /*  16 */  1,  1,  3,  0,  1,  4,  3,  1,  1,  3,  1,  0,  0,  4,  1,  0,
-        /*  32 */  2,  1,  7,  1,  3,  2,  1,  8,  2,  1,  1,  3,  2,  3,  0,  0,
+        /*  32 */ 12,  1,  7,  1,  3,  2,  1,  8,  2,  1,  1,  3,  2,  3,  0,  0,
         /*  48 */  0,  1,  0,  0,  0,  0,  3,  3,  0,  2,  2,  2,  0,  0,  0,  0,
         /*  64 */  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
         /*  80 */  0,
     };
 #else
     static const uint8_t qit_tbl[81] = {
-        /*   0 */  1,  1,  0,  0,  0,  0,  2,  0,  0,  1,  0,  2,  1,  0,  3,  0,
+        /*   0 */  1,  1,  0,  0,  0,  0,  2,  0,  0,  1,  0, 11,  1,  0,  3,  0,
         /*  16 */  1,  1,  3,  0,  1,  5,  3,  1,  1,  3,  1,  0,  0,  0,  1,  0,
-        /*  32 */  2,  1,  7,  1,  0,  2,  1,  8,  9,  0,  1,  0,  2,  0,  0,  0,
+        /*  32 */ 12,  1,  7,  1,  0,  2,  1,  8,  9,  0,  1,  0,  2,  0,  0,  0,
         /*  48 */  0,  0,  0,  0,  0,  0,  3,  3,  0, 10,  0,  2,  0,  0,  0,  0,
         /*  64 */  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
         /*  80 */  0,
@@ -3803,6 +3868,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         if (qk == 0) return ST_INVALID_INFO_CLASS;
         if (qk == 2) return ST_INFO_LENGTH_MISMATCH;
         if ((qk == 3 || qk == 10) && len != 4u) return ST_INFO_LENGTH_MISMATCH;
+        if (qk == 11 && len != 8u) return ST_INFO_LENGTH_MISMATCH;
+        if (qk == 12 && len != 1u) return ST_INFO_LENGTH_MISMATCH;
         if (qk == 7 && len < 1u) return ST_INFO_LENGTH_MISMATCH;
         if (qk == 8 && (len & 7u)) return ST_INFO_LENGTH_MISMATCH;
         if (qk == 9 && len != 64u) { set_rl(64u); return ST_INFO_LENGTH_MISMATCH; }
@@ -3823,7 +3890,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         switch (qk) {
         case 3: if (NTSTATUS_ s = probe_out(4)) return s; memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
         case 4: return ST_INFO_LENGTH_MISMATCH;
-        case 5: set_rl(0xFFFFFFFCu); return ST_INFO_LENGTH_MISMATCH;
+        case 5: set_rl(0xFFFFFFFCu); return len == 8u ? ST_INVALID_PARAMETER : ST_INFO_LENGTH_MISMATCH;
         case 6: return ST_NOT_IMPLEMENTED;
         case 7: if (NTSTATUS_ s = probe_out(len)) return s; *(uint8_t *)buf = 0; set_rl(1u); return ST_SUCCESS;
         case 8: {
@@ -3837,6 +3904,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             if (h != (HANDLE)(LONG_PTR)-2 && (!href || href->u.thread.t != tt_current())) return ST_NOT_SUPPORTED;
             if (NTSTATUS_ s = probe_out(4)) return s;
             memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
+        case 11: if (NTSTATUS_ s = probe_out(8)) return s; memset(buf, 0, 8); set_rl(8u); return ST_SUCCESS;
+        case 12: if (NTSTATUS_ s = probe_out(1)) return s; *(uint8_t *)buf = 0; set_rl(1u); return ST_SUCCESS;
         }
         return ST_INVALID_INFO_CLASS;
     }
@@ -3869,7 +3938,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     case 16: case 24: case 33: case 35: case 42: fixed_need = 4u; break;
     case 30: case 41: fixed_need = (ULONG)sizeof(ULONG_PTR) + 8u; break;   /* GROUP_AFFINITY */
     case 49:
-        if (!len) { set_rl(12u); return ST_INFO_LENGTH_MISMATCH; }
+        if (len < 4u) { set_rl(12u); return ST_INFO_LENGTH_MISMATCH; }
         if (probe_guest) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
         else if (!buf) return ST_ACCESS_VIOLATION;
         if (len != 12u) return ST_INVALID_PARAMETER;

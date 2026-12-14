@@ -1068,7 +1068,7 @@ static WINAPI BOOL tt_GetProcessPriorityBoost(HANDLE h, BOOL *disabled)
 }
 
 /* NtQuery/NtSetInformationProcess's scheduling classes (ntdll.cpp checked the handle and its access):
- * ProcessPriorityClass (18), ProcessAffinityMask (21, set only), ProcessPriorityBoost (22), ProcessIoPriority (33).
+ * ProcessPriorityClass (18), ProcessAffinityMask (21), ProcessPriorityBoost (22), ProcessIoPriority (33).
  * Returns an NTSTATUS. Another process's are set and read there (tt_process_sched_serve, through its handle broker). */
 static const DWORD nt_classes[7] = { 0, 0x40, 0x20, 0x80, 0x100, 0x4000, 0x8000 };   /* PROCESS_PRIORITY_CLASS_* */
 extern bool tt_privilege_enabled(DWORD luid);
@@ -1095,7 +1095,15 @@ LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, UL
         if (b[1] == 4 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return no_priv;
         return tt_SetPriorityClass(h, nt_classes[b[1]]) ? ok : denied;
     case 21: {
-        if (!set) return (LONG)0xC0000003;                                     /* query: ProcessBasicInformation has it */
+        if (!set) {
+            uint8_t d[24] = {}; bool reached = true;
+            if (self) tt_process_sched_serve(false, 21, d, ~0u);
+            else if (tt_process_info_remote(h, false, 21, d, &reached) || !reached) { uint64_t m64 = system_mask(); memcpy(d, &m64, 8); }
+            uint64_t m64; memcpy(&m64, d, 8);
+            ULONG_PTR m = (ULONG_PTR)m64;
+            memcpy(b, &m, sizeof m);
+            return ok;
+        }
         ULONG_PTR m; memcpy(&m, b, sizeof m);
         if (!m || (m & ~system_mask())) return bad_param;
         if (self) { set_affinity(m); return ok; }
