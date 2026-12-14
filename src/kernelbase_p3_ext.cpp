@@ -1156,7 +1156,7 @@ static WINAPI BOOL enum_type_filter_w(HMODULE h, LPWSTR type, LONG_PTR ctx_ptr)
     return c->fn(h, type, c->lp);
 }
 
-static BOOL map_enum_res_err(BOOL ok)
+static BOOL map_enum_types_err(BOOL ok)
 {
     if (!ok && tt_get_last_error() == 0x715 /* ERROR_RESOURCE_TYPE_NOT_FOUND */)
         tt_set_last_error(0x714 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
@@ -1179,21 +1179,21 @@ static WINAPI BOOL tt_EnumResourceTypesExW(HMODULE h, ENUMRESTYPEPROCW_ fn, LONG
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (flags && !(flags & 1u /* RESOURCE_ENUM_LN */)) return TRUE;
+    if (flags && !(flags & 1u /* RESOURCE_ENUM_LN */) && !((flags & 2u /* RESOURCE_ENUM_MUI */) && is_builtin_mod(h))) return TRUE;
     static void *s_ert;
     auto pERT = k32_fn<BOOL (WINAPI *)(HMODULE, ENUMRESTYPEPROCW_, LONG_PTR)>(&s_ert, "EnumResourceTypesW");
     if (!pERT) return FALSE;
     if (!fn) {
         if (!pERT(h, enum_type_stop_w, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */) {
             if (is_builtin_mod(h)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-            return map_enum_res_err(FALSE);
+            return map_enum_types_err(FALSE);
         }
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!lang) return map_enum_res_err(pERT(h, fn, lp));
+    if (!lang) return map_enum_types_err(pERT(h, fn, lp));
     EnumTypeLangCtxW ctx{ fn, lp, lang };
-    return map_enum_res_err(pERT(h, enum_type_filter_w, (LONG_PTR)&ctx));
+    return map_enum_types_err(pERT(h, enum_type_filter_w, (LONG_PTR)&ctx));
 }
 
 struct EnumNameLangCtxA {
@@ -1254,27 +1254,27 @@ static WINAPI BOOL enum_type_filter_a(HMODULE h, LPSTR type, LONG_PTR ctx_ptr)
 static WINAPI BOOL tt_EnumResourceTypesExA(HMODULE h, ENUMRESTYPEPROCA_ fn, LONG_PTR lp, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags && !(flags & 1u)) return TRUE;
+    if (flags && !(flags & 1u) && !((flags & 2u) && is_builtin_mod(h))) return TRUE;
     static void *s_ert;
     auto pERT = k32_fn<BOOL (WINAPI *)(HMODULE, ENUMRESTYPEPROCA_, LONG_PTR)>(&s_ert, "EnumResourceTypesA");
     if (!pERT) return FALSE;
     if (!fn) {
         if (!pERT(h, enum_type_stop_a, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */) {
             if (is_builtin_mod(h)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-            return map_enum_res_err(FALSE);
+            return map_enum_types_err(FALSE);
         }
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!lang) return map_enum_res_err(pERT(h, fn, lp));
+    if (!lang) return map_enum_types_err(pERT(h, fn, lp));
     EnumTypeLangCtxA ctx{ fn, lp, lang };
-    return map_enum_res_err(pERT(h, enum_type_filter_a, (LONG_PTR)&ctx));
+    return map_enum_types_err(pERT(h, enum_type_filter_a, (LONG_PTR)&ctx));
 }
 
 static WINAPI BOOL tt_EnumResourceNamesExW(HMODULE h, LPCWSTR type, ENUMRESNAMEPROCW_ fn, LONG_PTR lp, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags && !(flags & 1u)) return TRUE;
+    if (flags && !(flags & 1u) && !((flags & 2u) && is_builtin_mod(h))) return TRUE;
     static void *s_ern;
     auto pERN = k32_fn<BOOL (WINAPI *)(HMODULE, LPCWSTR, ENUMRESNAMEPROCW_, LONG_PTR)>(&s_ern, "EnumResourceNamesW");
     if (!pERN) return FALSE;
@@ -1284,20 +1284,20 @@ static WINAPI BOOL tt_EnumResourceNamesExW(HMODULE h, LPCWSTR type, ENUMRESNAMEP
                 tt_set_last_error(998 /* ERROR_NOACCESS */);
                 return FALSE;
             }
-            return map_enum_res_err(FALSE);
+            return FALSE;
         }
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!lang) return map_enum_res_err(pERN(h, type, fn, lp));
+    if (!lang) return pERN(h, type, fn, lp);
     EnumNameLangCtxW ctx{ fn, lp, lang };
-    return map_enum_res_err(pERN(h, type, enum_name_filter_w, (LONG_PTR)&ctx));
+    return pERN(h, type, enum_name_filter_w, (LONG_PTR)&ctx);
 }
 
 static WINAPI BOOL tt_EnumResourceNamesExA(HMODULE h, LPCSTR type, ENUMRESNAMEPROCA_ fn, LONG_PTR lp, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags && !(flags & 1u)) return TRUE;
+    if (flags && !(flags & 1u) && !((flags & 2u) && is_builtin_mod(h))) return TRUE;
     static void *s_ern;
     auto pERN = k32_fn<BOOL (WINAPI *)(HMODULE, LPCSTR, ENUMRESNAMEPROCA_, LONG_PTR)>(&s_ern, "EnumResourceNamesA");
     if (!pERN) return FALSE;
@@ -1307,14 +1307,14 @@ static WINAPI BOOL tt_EnumResourceNamesExA(HMODULE h, LPCSTR type, ENUMRESNAMEPR
                 tt_set_last_error(998 /* ERROR_NOACCESS */);
                 return FALSE;
             }
-            return map_enum_res_err(FALSE);
+            return FALSE;
         }
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (!lang) return map_enum_res_err(pERN(h, type, fn, lp));
+    if (!lang) return pERN(h, type, fn, lp);
     EnumNameLangCtxA ctx{ fn, lp, lang };
-    return map_enum_res_err(pERN(h, type, enum_name_filter_a, (LONG_PTR)&ctx));
+    return pERN(h, type, enum_name_filter_a, (LONG_PTR)&ctx);
 }
 
 /* ---- PE .rsrc updater (BeginUpdateResource / UpdateResource / EndUpdateResource, C2 hardened) ---- */
@@ -1649,9 +1649,22 @@ static bool res_id_from_w(LPCWSTR p, ResIdKey &out, DWORD *err)
     return true;
 }
 
+static bool res_path_invalid(const std::u16string &w)
+{
+    size_t i = 0;
+    if (w.size() >= 4 && w[0] == '\\' && w[1] == '\\' && (w[2] == '?' || w[2] == '.') && w[3] == '\\') i = 4;
+    if (i + 1 < w.size() && ((w[i] >= 'A' && w[i] <= 'Z') || (w[i] >= 'a' && w[i] <= 'z')) && w[i + 1] == ':') i += 2;
+    for (; i < w.size(); i++) {
+        char16_t c = w[i];
+        if (c < 0x20 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' || c == ':') return true;
+    }
+    return false;
+}
+
 static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delete_existing)
 {
     if (wpath.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (res_path_invalid(wpath)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     if (!u.c_str() || !*u.c_str()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     char *unix_path = tt_win_to_unix(u.c_str());
@@ -1815,6 +1828,7 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         tt::ScopedLock lk(g_resupd_lock);
         auto it = g_resupd_active.find(hupd);
         if (it == g_resupd_active.end()) {
+            if (discard) { tt_set_last_error(0); return TRUE; }
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
@@ -1823,6 +1837,7 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
     }
     if (discard) {
         delete ctx;
+        tt_set_last_error(0);
         return TRUE;
     }
 

@@ -2021,3 +2021,13 @@ src/wayland_popup.cpp     ^(gdiwl|window|wlhints|vkwsi|combobox|nonclient|pace|w
 src/wayland_surface.cpp   ^(gdiwl|window|wlhints|vkwsi|repaint|pace|wave_970)\b
 src/wayland_clipboard.cpp ^(clipboard|oledrag|wave_970)\b
 src/wayland_foreign.cpp   ^(xwindow|vkwsi|wave_970)\b
+
+# Wave 971: Sweep Pack 17 Win11 parity (EncodePointer, Global/Local, Loader, Resources, ActCtx, WoW64 VM)
+tests/wave_971.c          ^wave_971\b
+src/kernel32.cpp          ^(kernelext|k32conf_584|kernelbase_w1_542|wave_971)\b
+src/kuser.cpp             ^(kernelext|ntdll|wave_971)\b
+src/kernel32_heap.cpp     ^(heapexec|kernelext|realgame_bdo_heap_464|wave_949|wave_965|wave_971)\b
+src/loader_api.cpp        ^(rtl|kernelext|dllpath|loader_reentrant|wave_813|wave_961|wave_971)\b
+src/kernelbase_p3_ext.cpp ^(p3_kernel_453|k32conf_584|wave_875|wave_971)\b
+src/actctx.cpp            ^(compat|k32conf_584|core_ntdll_614|crash_sweep_636|followups_589|wave_971)\b
+src/kernel32_vm.cpp       ^(vm|addrspace|wave_949|wave_966|wave_971)\b

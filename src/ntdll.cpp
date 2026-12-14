@@ -49,6 +49,7 @@ int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
+extern "C" uint32_t tt_process_cookie(void);   /* kernel32.cpp */
 namespace {
 
 typedef LONG NTSTATUS_;
@@ -3143,21 +3144,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
         }
         if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
-        ULONG c = 0;
-        if (pid == (DWORD)getpid()) {
-            static ULONG cookie;
-            c = __atomic_load_n(&cookie, __ATOMIC_ACQUIRE);
-            if (!c) {
-                ULONG gen = 0;
-                if (getrandom(&gen, 4, 0) != 4) gen = (ULONG)pid * 2654435761u;
-                gen |= 1u;
-                ULONG zero = 0;
-                if (__atomic_compare_exchange_n(&cookie, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) c = gen;
-                else c = zero;
-            }
-        } else {
-            c = ((pid * 2654435761u) ^ 0x5A3CA5C3u) | 1u;
-        }
+        ULONG c = (pid == (DWORD)getpid()) ? (ULONG)::tt_process_cookie()
+                                           : (((pid * 2654435761u) ^ 0x5A3CA5C3u) | 1u);
         memcpy(b, &c, sizeof c);
         return ST_SUCCESS;
     }

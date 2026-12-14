@@ -1641,11 +1641,16 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
 {
     WCHAR path[1024] = {};
     if (from_module || !source) {
+        if (from_module && mod && !((uintptr_t)mod & 3) && !tt::locate_module_by_addr(mod).found) {
+            tt_set_last_error(ERROR_MOD_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
         typedef DWORD (WINAPI *gmfn_t)(HMODULE, LPWSTR, DWORD);
         gmfn_t gmfn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
         if (gmfn) gmfn(from_module ? mod : nullptr, path, 1024);
         source = path;
     } else {
+        if (!source[0]) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         tt::U8 u(source);
         char *p = tt_win_to_unix(u.c_str());
         struct stat st;
@@ -1690,14 +1695,16 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     pthread_mutex_lock(&live_lock);
     live().insert(c);
     pthread_mutex_unlock(&live_lock);
+    tt_set_last_error(0);
     return (HANDLE)c;
 }
 static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if (a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXW_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (!tt_mem_readable(a, a->cbSize)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    size_t probe_sz = a->cbSize < sizeof(ACTCTXW_) ? a->cbSize : sizeof(ACTCTXW_);
+    if (!tt_mem_readable(a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     if (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXW_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
@@ -1710,8 +1717,9 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    if (a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXA_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (!tt_mem_readable(a, a->cbSize)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    size_t probe_sz = a->cbSize < sizeof(ACTCTXA_) ? a->cbSize : sizeof(ACTCTXA_);
+    if (!tt_mem_readable(a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     if (a->dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXA_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!a->lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
@@ -1740,7 +1748,7 @@ static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
     if (!cookie) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(cookie, sizeof *cookie)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     actctx *c = ctx_ref(h);   /* NULL activates the process default (no context); the frame's reference */
-    if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (h && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!act_stack) act_stack = (act_frame *)calloc(ACT_FRAMES, sizeof(act_frame));
     if (!act_stack || act_depth >= ACT_FRAMES) { ctx_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ULONG_PTR k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
@@ -1900,18 +1908,24 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
 {
     if (written && !tt_mem_writable(written, sizeof(*written))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (written) *written = 0;
-    /* 0x1 is ntdll's USE_ACTIVE flag (RtlQueryInformationActivationContext comes here too): Windows takes it as such */
+    /* 0x1 is ntdll's USE_ACTIVE flag, 0x2 is ntdll's HMODULE flag (RtlQueryInformationActivationContext comes here too) */
     const DWORD use_active = flags & (QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX | 1u);
+    const DWORD is_hmod    = flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | 2u);
+    const DWORD is_addr    = flags & QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS;
     DWORD src_flags = (use_active ? QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX : 0u) |
-                      (flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS));
+                      (is_hmod    ? QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE : 0u) |
+                      is_addr;
     if ((src_flags & (src_flags - 1)) != 0 || (use_active && h) || cls == 0 || cls > 6 || ((cls == 3 || cls == 4) && !sub) ||
-        ((flags & QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE) && !h)) {
+        (is_hmod && !h)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (flags & QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE) {
+    if (is_hmod) {
         auto loc = tt::locate_module_by_addr(h);
         if (!loc.found || loc.base != h) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
+    } else if (is_addr) {
+        auto loc = tt::locate_module_by_addr(h);
+        if (!loc.found) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
     }
     /* the fixed-size classes check the buffer before the handle, as Windows */
     if ((cls == 1 || cls == 5) && (!buf || size < (cls == 1 ? 2 * sizeof(void *) : 3 * sizeof(DWORD)))) {
@@ -1923,7 +1937,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
     if (use_active) {
         c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
         if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe */
-    } else if (!(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS))) {
+    } else if (!(is_hmod || is_addr)) {
         c = ctx_ref(h);
         if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
@@ -2077,8 +2091,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         if (c) {
             xml = c->manifest;
             len = c->manifest_len;
-        } else if (h != INVALID_HANDLE_VALUE &&
-                   !(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS))) {
+        } else if (h != INVALID_HANDLE_VALUE && !(is_hmod || is_addr)) {
             xml = default_manifest(&len);
         }
         if (!xml) { ctx_release(c); return TRUE; }   /* no manifest: nothing, 0 bytes, as Windows */
@@ -2106,8 +2119,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         DWORD rl = 0 /* ACTCTX_RUN_LEVEL_UNSPECIFIED */, uia = 0;
         const char *xml = c ? c->manifest : nullptr;
         size_t xlen = c ? c->manifest_len : 0;
-        if (!c && h != INVALID_HANDLE_VALUE &&
-            !(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS)))
+        if (!c && h != INVALID_HANDLE_VALUE && !(is_hmod || is_addr))
             xml = default_manifest(&xlen);
         if (xml && xlen && xlen <= INT32_MAX) {
             if (xmlDocPtr d = xmlReadMemory(xml, (int)xlen, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)) {

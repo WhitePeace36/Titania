@@ -39,6 +39,8 @@ struct tt_heap_debug_info_ {
     ULONG entries;
 };
 extern "C" ULONG tt_collect_process_heaps_info(tt_heap_debug_info_ *out, ULONG max_out);
+extern "C" void *tt_encode_pointer(void *);
+extern "C" void *tt_decode_pointer(void *);
 
 namespace {
 
@@ -1659,16 +1661,14 @@ static WINAPI NTSTATUS tt_RtlSetEnvironmentVar(void **env, const WCHAR *name, SI
 
 static WINAPI NTSTATUS tt_RtlEncodeRemotePointer(HANDLE proc, void *ptr, void **encoded)
 {
-    (void)proc;
     if (!encoded) return ST_INVALID_PARAMETER;
-    *encoded = (void *)((uintptr_t)ptr ^ (uintptr_t)0x5A5A5A5Au);
+    *encoded = (proc == (HANDLE)(LONG_PTR)-1) ? ::tt_encode_pointer(ptr) : (void *)((uintptr_t)ptr ^ (uintptr_t)0x5A5A5A5Au);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlDecodeRemotePointer(HANDLE proc, void *ptr, void **decoded)
 {
-    (void)proc;
     if (!decoded) return ST_INVALID_PARAMETER;
-    *decoded = (void *)((uintptr_t)ptr ^ (uintptr_t)0x5A5A5A5Au);
+    *decoded = (proc == (HANDLE)(LONG_PTR)-1) ? ::tt_decode_pointer(ptr) : (void *)((uintptr_t)ptr ^ (uintptr_t)0x5A5A5A5Au);
     return ST_SUCCESS;
 }
 

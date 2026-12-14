@@ -649,7 +649,7 @@ static int run_zero_mode_checks(void)
         memset(la2, 0x22, 192);
         BYTE *d384 = (BYTE *)LocalAlloc(LMEM_FIXED, 384);
         if (d384) { memset(d384, 0xBB, 384); LocalFree(d384); }
-        BYTE *la3 = (BYTE *)LocalReAlloc(la2, 384, 0);
+        BYTE *la3 = (BYTE *)LocalReAlloc(la2, 384, LMEM_MOVEABLE);
         CHECK(la3 != NULL && la3[0] == 0x22 && la3[191] == 0x22 && all_zero(la3 + 192, 192));
         LocalFree(la3);
     }
@@ -663,7 +663,7 @@ static int run_zero_mode_checks(void)
         memset(ga2, 0x33, 320);
         BYTE *d640 = (BYTE *)GlobalAlloc(GMEM_FIXED, 640);
         if (d640) { memset(d640, 0xAA, 640); GlobalFree(d640); }
-        BYTE *ga3 = (BYTE *)GlobalReAlloc(ga2, 640, 0);
+        BYTE *ga3 = (BYTE *)GlobalReAlloc(ga2, 640, GMEM_MOVEABLE);
         CHECK(ga3 != NULL && ga3[0] == 0x33 && ga3[319] == 0x33 && all_zero(ga3 + 320, 320));
         GlobalFree(ga3);
     }

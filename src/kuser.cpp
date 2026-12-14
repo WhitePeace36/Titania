@@ -380,6 +380,22 @@ bool tt_kuser_page(void) { return rw != nullptr; }
 void tt_kuser_put32(size_t off, uint32_t v) { if (rw && off + 4 <= 4096) __atomic_store_n((uint32_t *)(rw + off), v, __ATOMIC_RELEASE); }
 
 /* process start, before the image is loaded */
+extern "C" uint32_t tt_system_cookie(void)
+{
+    static uint32_t cached;
+    uint32_t c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (c) return c;
+    /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */
+    char id[64] = ""; FILE *f = fopen("/proc/sys/kernel/random/boot_id", "re");
+    if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }
+    uint64_t h = tt_fp::fnv(id, tt_fp::fnv("kuser-cookie"));
+    uint32_t gen = id[0] ? (uint32_t)(h ^ (h >> 32)) : 0;
+    if (!gen && getrandom(&gen, sizeof gen, 0) != sizeof gen) gen = 0x5A5A1235u;
+    gen |= 1u;
+    uint32_t zero = 0;
+    if (__atomic_compare_exchange_n(&cached, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) return gen;
+    return zero;
+}
 void tt_kuser_init(void)
 {
     suspend_test_init();
@@ -427,16 +443,7 @@ void tt_kuser_init(void)
     put<uint64_t>(0x2F8, 0xC3);                     /* TestRetInstruction: ret */
     { extern void tt_xstate_config_to(uint8_t *); tt_xstate_config_to(rw + 0x3D8); }   /* XState (824 bytes, to 0x710) */
     put<int64_t>(0x300, 10000000);                  /* QpcFrequency */
-    /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */
-    uint32_t cookie = 0;
-    {
-        char id[64] = ""; FILE *f = fopen("/proc/sys/kernel/random/boot_id", "re");
-        if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }
-        uint64_t h = tt_fp::fnv(id, tt_fp::fnv("kuser-cookie"));
-        cookie = id[0] ? (uint32_t)(h ^ (h >> 32)) : 0;
-        if (!cookie && getrandom(&cookie, sizeof cookie, 0) != sizeof cookie) cookie = 0x5A5A1234;
-    }
-    put<uint32_t>(0x330, cookie);                   /* Cookie */
+    put<uint32_t>(0x330, tt_system_cookie());       /* Cookie */
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     put<uint16_t>(0x36A, (uint16_t)cpus);           /* UnparkedProcessorCount */
     put<uint32_t>(0x3C0, (uint32_t)cpus);           /* ActiveProcessorCount */

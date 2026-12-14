@@ -2849,7 +2849,14 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true, __builtin_return_address(0));
-    if (st) { tt_set_last_nt_error(st); return FALSE; }
+    if (st) {
+#if !TT_64
+        /* Win11 WoW64 whNtProtectVirtualMemory zeroes *old on failure when writable */
+        if (old) { NTSTATUS pst = 0; if (tt_probe_write_range(old, sizeof *old, &pst)) *old = 0; }
+#endif
+        tt_set_last_nt_error(st);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
@@ -2858,7 +2865,13 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
     if (!pid) {
         NTSTATUS st = tt_virtual_protect_nt_impl(a, s, pr, o, true, __builtin_return_address(0));
-        if (st) { tt_set_last_nt_error(st); return FALSE; }
+        if (st) {
+#if !TT_64
+            if (o) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
+#endif
+            tt_set_last_nt_error(st);
+            return FALSE;
+        }
         return TRUE;
     }
     NTSTATUS pst = 0;

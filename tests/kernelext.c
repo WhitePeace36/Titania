@@ -2068,7 +2068,7 @@ static void test_global_local_memory(void)
     CHECK(p && (void *)p != (void *)h && !((UINT_PTR)p & (sizeof(void *) - 1)) && !p[0] && !p[99]);
     CHECK(GlobalFlags(h) == 1 && GlobalHandle(p) == h && LocalHandle(p) == h && GlobalSize(p) == 100);
     SetLastError(0xdeadbeef); CHECK(!GlobalHandle(p + 8) && GetLastError() == ERROR_INVALID_HANDLE);   /* not the start of a block */
-    SetLastError(0xdeadbeef); CHECK(!GlobalHandle(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!GlobalHandle(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
     /* the lock count: one per GlobalLock, saturating at GMEM_LOCKCOUNT */
     for (i = 1; i < 300; i++) CHECK(GlobalLock(h) == p);
     CHECK((GlobalFlags(h) & GMEM_LOCKCOUNT) == 255 && (LocalFlags(h) & LMEM_LOCKCOUNT) == 255);

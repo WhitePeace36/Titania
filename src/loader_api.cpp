@@ -160,6 +160,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             datafile *d = new datafile{ img, map_size, nullptr };
             pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
             r = (HMODULE)((uintptr_t)img | (imgres ? 2 : 1));
+            tt_set_last_error(0);
         } else tt_set_last_error(imgres ? ERROR_BAD_EXE_FORMAT : ERROR_NOT_ENOUGH_MEMORY);
     } else tt_set_last_error(ERROR_BAD_EXE_FORMAT);
     munmap(file, (size_t)st.st_size);
@@ -191,8 +192,9 @@ static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) {
     bool qualified = ((isalpha((unsigned char)name[0]) && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
                               name[0] == '\\' || name[0] == '/');
     auto is_loaded = [&] { return tt::with_module_by_name(name, [](tt_module *m) { return m != nullptr; }); };
-    if (((flags & 8) && (flags & 0x1f00) && !qualified) ||
-        ((flags & 0x100) && !qualified && !(!strpbrk(name, "\\/:") && is_loaded()) /* (Windows looks at the loaded modules first) */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    bool bare_loaded = !strpbrk(name, "\\/:") && is_loaded();   /* Windows checks loaded modules before search-path flags */
+    if (!qualified && !bare_loaded &&
+        (((flags & 8) && (flags & 0x1f00)) || (flags & 0x100))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     char *dir = nullptr;
     if (qualified && (flags & 0x108)) {
         dir = tt_win_to_unix(name);
@@ -1250,7 +1252,7 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = 0; }
     else if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); r = 0; }
     else if (n >= size) { memcpy(buf, path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = size; }
-    else memcpy(buf, path, (n + 1) * 2);
+    else { memcpy(buf, path, (n + 1) * 2); tt_set_last_error(0); }
     free(path);
     return r;
 }
@@ -1329,6 +1331,7 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
     if (!buf) { free(s); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (l >= size) { memcpy(buf, s, size - 1); buf[size - 1] = 0; free(s); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return size; }
     memcpy(buf, s, l + 1); free(s);
+    tt_set_last_error(0);
     return (DWORD)l;
 }
 /* a module's base only: NULL, an address inside a module or a datafile handle is ERROR_MOD_NOT_FOUND (Windows) */
@@ -1763,7 +1766,7 @@ static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
     size_t size = 0;
     if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* Windows 26100 (oracle p13.res.load_null) */
     uint8_t *base = res_image(h, &size);
-    if (!base) return NULL;
+    if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     const RES_DATA *d = (const RES_DATA *)res;
     if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
@@ -1802,7 +1805,8 @@ static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w f
 {
     res_ctx c;
     int n;
-    if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
+    if (!res_root(h, &c)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return FALSE; }
+    if (!fn) { tt_set_last_error(1813); return FALSE; }
     bool faulted = false;
     RES_ENTRY *t = res_find(c, 0, type, &faulted);
     if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
@@ -1819,7 +1823,8 @@ static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR na
 {
     res_ctx c;
     int n;
-    if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
+    if (!res_root(h, &c)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return FALSE; }
+    if (!fn) { tt_set_last_error(1813); return FALSE; }
     bool faulted = false;
     RES_ENTRY *t = res_find(c, 0, type, &faulted);
     if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
@@ -1891,10 +1896,13 @@ static WINAPI BOOL tt_EnumResourceLanguagesA(HMODULE h, LPCSTR type, LPCSTR name
 static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
 static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
 {
-    (void)h;
     if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Windows 26100 (oracle p13.res.size_null) */
-    uint32_t sz = 0;
-    return tt_peek_u32((const uint8_t *)res + offsetof(RES_DATA, Size), &sz) ? sz : 0;
+    size_t img_size = 0;
+    if (!res_image(h, &img_size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
+    if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    const RES_DATA *d = (const RES_DATA *)res;
+    if (!rva_in(img_size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
+    return d->Size;
 }
 static WINAPI BOOL tt_FreeResource(HANDLE h)
 {

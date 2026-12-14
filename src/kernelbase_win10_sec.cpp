@@ -35,6 +35,9 @@ extern bool tt_is_wine_name(const char *n);
 extern bool tt_wine_name_allowed(const void *caller);
 extern bool tt_is_builtin_dll(const char *lname);
 
+extern "C" void *tt_encode_pointer(void *);
+extern "C" void *tt_decode_pointer(void *);
+
 namespace {
 
 typedef LONG HRESULT;
@@ -1767,9 +1770,10 @@ static WINAPI HRESULT tt_EncodeRemotePointer(HANDLE ProcessHandle, void *Ptr, vo
     DWORD pid = 0, perr = 0;
     if (!check_process_handle(ProcessHandle, 0x0400u /* PROCESS_QUERY_INFORMATION */, &pid, &perr))
         return HR_FROM_WIN32(perr);
-    /* Minor #9: match kernel32!EncodePointer for current process (identity in kernel32.cpp). */
-    void *res = Ptr;
-    if (pid != (DWORD)getpid()) {
+    void *res;
+    if (pid == (DWORD)getpid()) {
+        res = ::tt_encode_pointer(Ptr);
+    } else {
         unsigned rot = 1;
         uintptr_t cookie = remote_ptr_cookie(pid, &rot);
         constexpr unsigned BITS = (unsigned)(sizeof(uintptr_t) * 8u);
@@ -1788,8 +1792,10 @@ static WINAPI HRESULT tt_DecodeRemotePointer(HANDLE ProcessHandle, void *Ptr, vo
     DWORD pid = 0, perr = 0;
     if (!check_process_handle(ProcessHandle, 0x0400u /* PROCESS_QUERY_INFORMATION */, &pid, &perr))
         return HR_FROM_WIN32(perr);
-    void *res = Ptr;
-    if (pid != (DWORD)getpid()) {
+    void *res;
+    if (pid == (DWORD)getpid()) {
+        res = ::tt_decode_pointer(Ptr);
+    } else {
         unsigned rot = 1;
         uintptr_t cookie = remote_ptr_cookie(pid, &rot);
         constexpr unsigned BITS = (unsigned)(sizeof(uintptr_t) * 8u);
