@@ -337,7 +337,7 @@ int submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, in
                    const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
                    WSAOV *ov, void *cb, DWORD *bytes);
 int submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
-                   void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes);
+                   void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags = nullptr);
 udp_errs udp_errq_take(int fd, int match);
 void udp_note(tt_sock *s, int cls);
 bool udp_poll_err(tt_sock *s, int fd);

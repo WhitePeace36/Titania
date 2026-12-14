@@ -1489,11 +1489,12 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
  * s->rq is empty and n <= 16, allocating sock_op only on EAGAIN or when s->rq is non-empty.
  * For SOCK_DGRAM with empty rq, receives outside s->m (caller's sref pins fd) to avoid lock contention. */
 int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
-                           void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes)
+                           void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags)
 {
     if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (out_flags) *out_flags = 0;   /* clear before queuing/completing so IOCP workers can free caller's context */
     if (n > 16) {
         sock_op *op = new_op(owner, ov, cb);
         op->kind = OP_RECV; op->flags = flags;

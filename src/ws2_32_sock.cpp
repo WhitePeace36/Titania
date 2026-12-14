@@ -1682,11 +1682,8 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) from = nullptr, fromlen = nullptr;   /* ignored, left untouched */
-    if (ov && !r.s->sync_io) {
-        int rc = submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd);
-        if (rc == 0 || wsa_error == WSA_IO_PENDING) *flags = 0;
-        return wsa_ok(rc);
-    }
+    if (ov && !r.s->sync_io)
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd, flags));
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
     sockaddr_storage ss;
