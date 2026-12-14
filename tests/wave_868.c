@@ -416,6 +416,7 @@ static void test_comctl32(void)
 
     BOOL (WINAPI *pInitEx)(const DWORD *) = gp(m, "InitCommonControlsEx");
     void *(WINAPI *pIlCreate)(int, int, UINT, int, int) = gp(m, "ImageList_Create");
+    BOOL (WINAPI *pIlDestroy)(void *) = gp(m, "ImageList_Destroy");
     COLORREF (WINAPI *pIlGetBk)(void *) = gp(m, "ImageList_GetBkColor");
     BOOL (WINAPI *pInitFSB)(HWND) = gp(m, "InitializeFlatSB");
     int (WINAPI *pLbItem)(HWND, POINT, BOOL) = gp(m, "LBItemFromPt");
@@ -428,7 +429,11 @@ static void test_comctl32(void)
         DWORD bad[2] = { 0xdead0001u, 0 };
         CHECK(!pInitEx(bad), "InitCommonControlsEx(dwSize != 8) -> FALSE");
     }
-    if (pIlCreate) CHECK(pIlCreate(16, 16, 0, -1, 1) == NULL, "ImageList_Create(initial<0) -> NULL");
+    if (pIlCreate) {
+        void *il = pIlCreate(16, 16, 0, -1, 1);
+        CHECK(il != NULL, "ImageList_Create(initial<0) clamps to 0 (Win11 26100)");
+        if (il && pIlDestroy) pIlDestroy(il);
+    }
     if (pIlGetBk) CHECK(pIlGetBk(NULL) == 0, "ImageList_GetBkColor(NULL) -> 0");
     if (pInitFSB) {
         SetLastError(0);

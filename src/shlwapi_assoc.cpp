@@ -93,7 +93,7 @@ HRESULT return_string(DWORD flags, const wstr &s, WCHAR *out, DWORD *len)
     if (!out) { *len = need; return S_FALSE; }
     if (*len == 0) { *len = need; return E_INVALIDARG; }
     if (*len < need) {
-        if (flags & ASSOCF_NOTRUNCATE) { if (*len) out[0] = 0; }
+        if (flags & ASSOCF_NOTRUNCATE) out[0] = 0;
         else put(out, s.c_str(), s.size(), *len);
         *len = need;
         return (flags & ASSOCF_NOTRUNCATE) ? E_POINTER : (HRESULT)0x8007007A /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
@@ -303,8 +303,8 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
     {
         if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
         if (str < STR_COMMAND || str >= STR_MAX) return E_INVALIDARG;
-        if (!source && !progid) return E_NO_ASSOC;
         if (out && *len > 0 && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
+        if (!source && !progid) return E_NO_ASSOC;
         wstr r;
         HRESULT hr = S_OK;
         switch (str) {
@@ -585,7 +585,7 @@ static WINAPI HRESULT tt_AssocQueryStringW(DWORD flags, int str, const WCHAR *as
 static WINAPI HRESULT tt_AssocQueryStringByKeyW(DWORD flags, int str, HANDLE key, const WCHAR *extra, WCHAR *out, DWORD *len)
 {
     if (!key) return E_INVALIDARG;
-    if (!len) return E_UNEXPECTED_;
+    if (!len) return out ? E_INVALIDARG : E_UNEXPECTED_;
     return with_assoc(flags, nullptr, key, [&](QueryAssociations *q) { return q->GetString(flags, str, extra, out, len); });
 }
 /* the A versions: lengths in ANSI (UTF-8) bytes */
@@ -597,7 +597,7 @@ static HRESULT string_a(HRESULT hr, const wstr &w, char *out, DWORD *len, DWORD 
     if (!out) { *len = need; return S_FALSE; }
     if (*len == 0) { *len = need; return E_INVALIDARG; }
     if (*len < need) {
-        if (flags & ASSOCF_NOTRUNCATE) { if (*len) out[0] = 0; }
+        if (flags & ASSOCF_NOTRUNCATE) out[0] = 0;
         else put(out, a.c_str(), a.size(), *len);
         *len = need;
         return E_POINTER;
@@ -618,11 +618,12 @@ static HRESULT query_a(DWORD flags, int str, const wstr *assoc, HANDLE key, cons
         while (!w.empty() && !w.back()) w.pop_back();
         return r;
     });
+    if (FAILED(hr) && str >= STR_COMMAND && str < STR_MAX && out && *len > 0 && tt_mem_writable(out, 1)) out[0] = 0;
     return string_a(hr, w, out, len, flags);
 }
 static WINAPI HRESULT tt_AssocQueryStringA(DWORD flags, int str, const char *assoc, const char *extra, char *out, DWORD *len)
 {
-    if (!assoc) return E_INVALIDARG;
+    if (!assoc || !*assoc) return E_INVALIDARG;
     if (!len) return E_UNEXPECTED_;
     wstr a = to_w(assoc);
     return query_a(flags, str, &a, nullptr, extra, out, len);

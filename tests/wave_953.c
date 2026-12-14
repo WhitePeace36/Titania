@@ -162,6 +162,18 @@ static void test_shlwapi_shell(void)
     SetLastError(GLE_SENT);
     CHECK(AssocQueryStringW(0, ASSOCSTR_CONTENTTYPE, L".txt", NULL, out, NULL) == E_INVALIDARG &&
           GetLastError() == 0, "assoc null_pcch");
+
+    {
+        char aout[64];
+        DWORD acch = sizeof(aout);
+        memset(aout, 0xA5, sizeof(aout));
+        CHECK(AssocQueryStringA(0, ASSOCSTR_CONTENTTYPE, "", NULL, aout, &acch) == E_INVALIDARG, "assocA empty");
+        acch = sizeof(aout);
+        CHECK(AssocQueryStringA(0, ASSOCSTR_CONTENTTYPE, ".titania_nonexistent_ext_999", NULL, aout, &acch) ==
+              HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) && aout[0] == 0, "assocA nonex clears out[0]");
+        CHECK(AssocQueryStringByKeyW(0, ASSOCSTR_CONTENTTYPE, HKEY_CLASSES_ROOT, NULL, out, NULL) == E_INVALIDARG,
+              "assocByKeyW null_pcch");
+    }
 }
 
 static void test_ole_guids_mem_streams(void)

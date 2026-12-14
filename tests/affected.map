@@ -1856,6 +1856,6 @@ src/misc.cpp              ^(comrt|shelllink|shelldefaults|wave_953)\b
 src/ole32_ole.cpp         ^(comrt|storage|wave_953)\b
 src/shlwapi.cpp           ^(shlwapi|storage|wave_947|wave_953)\b
 src/shfileinfo.cpp        ^(shelllink|wave_888|wave_916|wave_953)\b
-src/shlwapi_assoc.cpp     ^(shlwapi|shelldefaults|wave_953)\b
-src/comctl32.cpp          ^(comctl32|wave_953)\b
-src/dpa.cpp               ^(comctl32|wave_953)\b
+src/shlwapi_assoc.cpp     ^(shlwapi|shelldefaults|wave_868|wave_901|wave_953)\b
+src/comctl32.cpp          ^(comctl32|comctl32_v6_520|comctl32_conf_602|wave_868|wave_881|wave_892|wave_953)\b
+src/dpa.cpp               ^(comctl32|comctl32_conf_602|wave_868|wave_953)\b
