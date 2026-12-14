@@ -2188,6 +2188,8 @@ run "wave_963 (Wave 963: Audit #5 P0/P1 WMI/Direct2D/MSI/EventLog/ESENT hardenin
 run "wave_962 (Wave 962: Deep Audit #5 P0 SEH/C++EH & HTTP/WinHTTP/WinINet hardening)" "WAVE_962 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_962.exe
 
 run "wave_961 (Wave 961: Audit #4 P0/P1 re-entrant unload UAF, over-subscribed barrier, sub-page SectionAlignment, Ldr*/Rtl* pointer & overflow hardening)" "WAVE_961 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_LOADER_POISON=1 ../titania wave_961.exe
+
+run "wave_965 (Wave 965: Deep Audit #6 Heap/Sync/Handle/FLS/IOCP 0-XMM-spill & O(1) FIFO hot paths)" "WAVE_965 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_965.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -34,7 +34,9 @@
 static tt_object *handles[MAX_HANDLES];
 static uint8_t handle_flags[MAX_HANDLES];   /* HANDLE_FLAG_INHERIT 1, HANDLE_FLAG_PROTECT_FROM_CLOSE 2 */
 static DWORD handle_access[MAX_HANDLES];    /* granted access; 0: unrestricted (only sections track it) */
-static int handle_hint = 1;
+static uint16_t handle_free_ring[MAX_HANDLES];   /* FIFO ring of closed indices < handle_next_fresh (handle_lock) */
+static uint32_t handle_free_head, handle_free_tail;
+static uint32_t handle_next_fresh = 1;
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t own_handle_count, *handle_count = &own_handle_count;   /* handle_lock; open handles (proclist.cpp: in the page other processes read) */
 void tt_handle_count_at(uint32_t *p)
@@ -144,15 +146,19 @@ static void handle_count_drop(tt_object *o);
 static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access, bool reserved = false)
 {
     pthread_mutex_lock(&handle_lock);
-    for (int n = 0; n < MAX_HANDLES; n++) {
-        int i = (handle_hint + n) % MAX_HANDLES;
-        if (i == 0 || handles[i]) continue;
+    int i = 0;
+    while (handle_next_fresh < MAX_HANDLES) {
+        uint32_t cand = handle_next_fresh++;
+        if (!handles[cand]) { i = (int)cand; break; }
+    }
+    if (!i && handle_free_head != handle_free_tail)
+        i = (int)handle_free_ring[handle_free_head++ & (MAX_HANDLES - 1)];
+    if (i) {
         handle_flags[i] = flags;
         handle_access[i] = grant(o, access);
         count_handle(1);
         if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
-        handle_hint = i + 1;
         pthread_mutex_unlock(&handle_lock);
         return (HANDLE)(uintptr_t)(i * 4);
     }
@@ -205,8 +211,11 @@ static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
         pthread_mutex_unlock(&handle_lock);
         return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     }
-    __atomic_store_n(&handles[v / 4], (tt_object *)NULL, __ATOMIC_RELEASE);
+    uint32_t idx = (uint32_t)(v / 4);
+    __atomic_store_n(&handles[idx], (tt_object *)NULL, __ATOMIC_RELEASE);
     count_handle(-1);
+    if (idx < handle_next_fresh)
+        handle_free_ring[handle_free_tail++ & (MAX_HANDLES - 1)] = (uint16_t)idx;
     pthread_mutex_unlock(&handle_lock);
     handle_count_drop(o);
     tt_object_release(o);
@@ -262,10 +271,25 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
     uintptr_t v = (uintptr_t)h;
     if (v & 3 || v / 4 >= MAX_HANDLES || !v) return false;
     pthread_mutex_lock(&handle_lock);
-    bool ok = !handles[v / 4];
-    /* Do not bump handle_hint past inherited values: child allocations should fill low free slots
+    uint32_t idx = (uint32_t)(v / 4);
+    bool ok = !handles[idx];
+    /* Do not bump handle_next_fresh past inherited values: child allocations should fill low free slots
      * instead of landing directly on max_inherited+1 (which often collides with parent's next non-inheritable handle). */
-    if (ok) { handle_flags[v / 4] = flags; handle_access[v / 4] = grant(o, 0); count_handle(1); __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); }
+    if (ok) {
+        if (idx < handle_next_fresh) {
+            for (uint32_t p = handle_free_head; p != handle_free_tail; p++) {
+                if (handle_free_ring[p & (MAX_HANDLES - 1)] == (uint16_t)idx) {
+                    for (uint32_t q = p; q + 1 != handle_free_tail; q++)
+                        handle_free_ring[q & (MAX_HANDLES - 1)] = handle_free_ring[(q + 1) & (MAX_HANDLES - 1)];
+                    handle_free_tail--;
+                    break;
+                }
+            }
+        }
+        handle_flags[idx] = flags; handle_access[idx] = grant(o, 0); count_handle(1);
+        __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&handles[idx], o, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&handle_lock);
     return ok;
 }
@@ -1219,6 +1243,7 @@ void tt_obj_wake(tt_object *o)
 
 /* ---- handle references without SysV calls (the hot paths are ms_abi) ---- */
 static WINAPI __attribute__((noinline)) void ms_object_destroy(tt_object *o) { object_destroy(o); }
+WINAPI __attribute__((noinline, cold)) void tt_object_destroy_ms(tt_object *o) { object_destroy(o); }
 static TT_AI void oref_drop(tt_object *o) { if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) ms_object_destroy(o); }
 static TT_AI tt_object *href(HANDLE h, int type)
 {
@@ -1240,6 +1265,15 @@ static TT_AI tt_object *href(HANDLE h, int type)
         if (type && o->type != type) { oref_drop(o); return NULL; }
         return o;
     }
+}
+WINAPI TT_NOSP tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out)
+{
+    tt_object *o = href(h, type);
+    if (o && access_out) {
+        uintptr_t v = (uintptr_t)h;
+        *access_out = v / 4 < MAX_HANDLES ? __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED) : 0;
+    }
+    return o;
 }
 
 /* ---- state changes ---- */
@@ -2723,6 +2757,110 @@ static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
     if (!ok) return ms_bool_fail_nt((NTSTATUS)0xC0000047 /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */);
     if (prev) *prev = old;
     return TRUE;
+}
+
+/* Zero-XMM-spill MS-ABI core helpers for ntdll_obj.cpp (NtSet/Reset/Clear/PulseEvent, NtReleaseMutant, NtReleaseSemaphore):
+ * single href()/oref_drop(), zero LastError save/restore churn, zero SysV calls on hot path. */
+static WINAPI __attribute__((noinline, cold)) NTSTATUS ms_nt_bad_handle(HANDLE h)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+}
+static WINAPI __attribute__((noinline, cold)) bool ms_event_op_shared_prev(tt_object *o, int op)
+{
+    olock(o); plock(o);
+    bool prev = tt_evs(o)->signaled;
+    tt_evs(o)->signaled = op != 1;
+    if (op != 1 && o->wait_head) wake_locked(o);
+    if (op == 2) tt_evs(o)->signaled = false;
+    overlay_sync(o, tt_evs(o)->signaled);
+    punlock(o);
+    if (op != 1) ms_page_notify(o);
+    ounlock(o);
+    return prev;
+}
+WINAPI TT_NOSP NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev)
+{
+    NTSTATUS pst = 0;
+    if (prev && __builtin_expect(!tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst), 0)) return pst;
+    tt_object *o = href(h, 0);
+    if (__builtin_expect(!o, 0)) return ms_nt_bad_handle(h);
+    if (__builtin_expect(o->type != TT_OBJ_EVENT, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
+    if (__builtin_expect(!handle_has_right(h, 0x2u /* EVENT_MODIFY_STATE */), 0)) { oref_drop(o); return (NTSTATUS)0xC0000022; }
+    bool was;
+    if (__builtin_expect(o->sh != NULL, 0)) {
+        was = ms_event_op_shared_prev(o, op);
+    } else {
+        olock(o);
+        was = o->u.event.signaled;
+        o->u.event.signaled = op != 1;
+        if (op != 1 && o->wait_head) wake_locked(o);
+        if (op == 2) o->u.event.signaled = false;
+        overlay_sync(o, o->u.event.signaled);
+        ounlock(o);
+    }
+    oref_drop(o);
+    if (prev) { LONG w = was ? 1 : 0; memcpy(prev, &w, sizeof w); }
+    return 0;
+}
+WINAPI TT_NOSP NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev)
+{
+    NTSTATUS pst = 0;
+    if (prev && __builtin_expect(!tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst), 0)) return pst;
+    tt_object *o = href(h, 0);
+    if (__builtin_expect(!o, 0)) return ms_nt_bad_handle(h);
+    if (__builtin_expect(o->type != TT_OBJ_MUTEX, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
+    tt_thread *me = tt_current();
+    bool ok = true, freed = false;
+    LONG prev_count = 0;
+    olock(o); plock(o);
+    tt_mutex_state *m = tt_mxs(o);
+    if (__builtin_expect(m->owner != me->tid, 0)) {
+        ok = false;
+    } else {
+        prev_count = 1 - (LONG)m->recursion;
+        if (--m->recursion == 0) {
+            m->owner = 0;
+            freed = own_unlink(me, o);
+            if (o->wait_head) wake_locked(o);
+            if (o->sh) ms_page_notify(o);
+        }
+    }
+    punlock(o);
+    ounlock(o);
+    if (freed) oref_drop(o);
+    oref_drop(o);
+    if (__builtin_expect(!ok, 0)) return (NTSTATUS)0xC0000046; /* STATUS_MUTANT_NOT_OWNED */
+    if (prev) memcpy(prev, &prev_count, sizeof prev_count);
+    return 0;
+}
+WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev)
+{
+    if (__builtin_expect(n <= 0, 0)) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    NTSTATUS pst = 0;
+    if (prev && __builtin_expect(!tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst), 0)) return pst;
+    tt_object *o = href(h, 0);
+    if (__builtin_expect(!o, 0)) return ms_nt_bad_handle(h);
+    if (__builtin_expect(o->type != TT_OBJ_SEMAPHORE, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
+    if (__builtin_expect(!handle_has_right(h, 0x2u /* SEMAPHORE_MODIFY_STATE */), 0)) { oref_drop(o); return (NTSTATUS)0xC0000022; }
+    bool ok = true;
+    LONG old;
+    olock(o); plock(o);
+    tt_sem_state *s = tt_sms(o);
+    old = s->count;
+    if (__builtin_expect((LONGLONG)s->count + n > s->max, 0)) ok = false;
+    else {
+        s->count += n;
+        if (o->wait_head) wake_locked(o);
+    }
+    punlock(o);
+    if (ok && o->sh) ms_page_notify(o);
+    ounlock(o);
+    oref_drop(o);
+    if (__builtin_expect(!ok, 0)) return (NTSTATUS)0xC0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */
+    if (prev) memcpy(prev, &old, sizeof old);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ waitable timers
@@ -4688,15 +4826,15 @@ static __thread TEB_FLS_DATA_ *fls_fallback;
 static pthread_mutex_t fls_list_lock = PTHREAD_MUTEX_INITIALIZER;   /* after tls_lock */
 static constexpr size_t TEB_FlsSlots_off = TT_64 ? 0x17C8 : 0xFB4;
 
-static inline unsigned fls_chunk_size(unsigned c) { return 0x10u << c; }
-static inline unsigned fls_chunk_of(DWORD idx, unsigned *in_c)
+static TT_AI unsigned fls_chunk_size(unsigned c) { return 0x10u << c; }
+static TT_AI unsigned fls_chunk_of(DWORD idx, unsigned *in_c)
 {
     unsigned c = 0;
     while (idx >= (0x10u << c)) { idx -= (0x10u << c); c++; }
     *in_c = idx;
     return c;
 }
-static inline TEB_FLS_DATA_ *fls_cur_get(void)
+static TT_AI TEB_FLS_DATA_ *fls_cur_get(void)
 {
     tt_thread *t = tt_current();
     if (t && t->teb) return *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off);
@@ -4720,6 +4858,12 @@ static WINAPI __attribute__((noinline, cold)) TEB_FLS_DATA_ *ms_fls_block_new(vo
     pthread_mutex_unlock(&fls_list_lock);
     fls_cur_set(d);
     return d;
+}
+static WINAPI __attribute__((noinline, cold)) void **ms_fls_chunk_new(TEB_FLS_DATA_ *d, unsigned c)
+{
+    void **dc = (void **)tt_heap_alloc(sizeof(void *) * (fls_chunk_size(c) + 1), true);
+    if (dc) __atomic_store_n(&d->fls_data_chunks[c], dc, __ATOMIC_RELEASE);
+    return dc;
 }
 
 static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
@@ -4836,9 +4980,8 @@ static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
     unsigned c = fls_chunk_of(i, &in_c);
     void **dc = d->fls_data_chunks[c];
     if (__builtin_expect(!dc, 0)) {
-        dc = (void **)tt_heap_alloc(sizeof(void *) * (fls_chunk_size(c) + 1), true);
+        dc = ms_fls_chunk_new(d, c);
         if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        __atomic_store_n(&d->fls_data_chunks[c], dc, __ATOMIC_RELEASE);
     }
     dc[in_c + 1] = v;
     return TRUE;

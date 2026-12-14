@@ -1970,3 +1970,10 @@ src/rtl_sync.cpp          ^(sync|rtl|wave_961)\b
 src/rtl.cpp               ^(rtl|wave_942|wave_961)\b
 src/rtl_ext.cpp           ^(rtl|wave_961)\b
 src/ntdll_ldr.cpp         ^(rtl|ntdll_wave1_530|ntdll_wave2_529|wave_961)\b
+
+# Wave 965: Deep Audit #6 Heap/Sync/Handle/FLS/IOCP hot-path optimizations
+tests/wave_965.c          ^wave_965\b
+src/kernel32_heap.cpp     ^(heapexec|wave_949|wave_965|bench|mtbench)\b
+src/sync.cpp              ^(sync|fiber|wave_942|wave_965|bench|mtbench)\b
+src/ntdll_obj.cpp         ^(ntdll|sync|wave_965)\b
+src/iocp.cpp              ^(iocp|wave_965|bench|mtbench)\b

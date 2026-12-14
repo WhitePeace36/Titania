@@ -41,6 +41,10 @@ static int dir_of(const tt_object *o);
 
 extern void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out);
 extern bool tt_privilege_enabled(DWORD luid);
+extern WINAPI NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev);
+extern WINAPI NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev);
+extern WINAPI NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev);
+#define TT_NOSP __attribute__((no_stack_protector))
 
 /* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
 static inline __attribute__((always_inline)) bool obj_touch_read_byte(const void *a)
@@ -1650,23 +1654,11 @@ static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA 
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenEvent", oa, access, out, st, false, __builtin_return_address(0));
     return st;
 }
-static NTSTATUS event_op(HANDLE h, int op, LONG *prev)
-{
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst)) return pst;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
-    if (st) return st;
-    DWORD rights = tt_handle_access(h);
-    if (rights && !(rights & 0x2 /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    LONG was = tt_event_op_prev(r.get(), op) ? 1 : 0;
-    if (prev) memcpy(prev, &was, sizeof was);
-    return ST_SUCCESS;
-}
-static WINAPI NTSTATUS tt_NtSetEvent(HANDLE h, LONG *prev) { return event_op(h, 0, prev); }
-static WINAPI NTSTATUS tt_NtResetEvent(HANDLE h, LONG *prev) { return event_op(h, 1, prev); }
-static WINAPI NTSTATUS tt_NtClearEvent(HANDLE h) { return event_op(h, 1, NULL); }
-static WINAPI NTSTATUS tt_NtPulseEvent(HANDLE h, LONG *prev) { return event_op(h, 2, prev); }
-static WINAPI NTSTATUS tt_NtSetEventBoostPriority(HANDLE h) { return event_op(h, 0, NULL); }
+static WINAPI TT_NOSP NTSTATUS tt_NtSetEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 0, prev); }
+static WINAPI TT_NOSP NTSTATUS tt_NtResetEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 1, prev); }
+static WINAPI TT_NOSP NTSTATUS tt_NtClearEvent(HANDLE h) { return tt_nt_event_op(h, 1, NULL); }
+static WINAPI TT_NOSP NTSTATUS tt_NtPulseEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 2, prev); }
+static WINAPI TT_NOSP NTSTATUS tt_NtSetEventBoostPriority(HANDLE h) { return tt_nt_event_op(h, 0, NULL); }
 /* EventBasicInformation: { EVENT_TYPE EventType; LONG EventState; } */
 static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -1738,24 +1730,7 @@ static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
     *abandoned = m->abandoned;
     tt_shobj_unlock(o); tt_obj_unlock(o);
 }
-static WINAPI NTSTATUS tt_NtReleaseMutant(HANDLE h, LONG *prev)
-{
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst)) return pst;
-    KeepLastError keep;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
-    if (st) return st;
-    LONG count = 0;
-    if (prev) {
-        bool mine, ab;
-        mutant_state(r.get(), &count, &mine, &ab);   /* only the owner changes the count of an owned mutex */
-        if (!mine) return ST_MUTANT_NOT_OWNED;
-    }
-    API(rm, "kernel32", ReleaseMutex, BOOL (WINAPI *ReleaseMutex_t)(HANDLE));
-    if (!rm(h)) return ST_MUTANT_NOT_OWNED;
-    if (prev) memcpy(prev, &count, sizeof count);
-    return ST_SUCCESS;
-}
+static WINAPI TT_NOSP NTSTATUS tt_NtReleaseMutant(HANDLE h, LONG *prev) { return tt_nt_release_mutant(h, prev); }
 static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     if (cls != 0 && cls != 1) return ST_INVALID_INFO_CLASS;
@@ -1835,23 +1810,7 @@ static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenSemaphore", oa, access, out, st, false, __builtin_return_address(0));
     return st;
 }
-static WINAPI NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
-{
-    if (n <= 0) return ST_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst)) return pst;
-    KeepLastError keep;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
-    if (st) return st;
-    DWORD rights = tt_handle_access(h);
-    if (rights && !(rights & 0x2 /* SEMAPHORE_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    API(rs, "kernel32", ReleaseSemaphore, BOOL (WINAPI *ReleaseSemaphore_t)(HANDLE, LONG, LONG *));
-    LONG p = 0;
-    if (!rs(h, n, prev ? &p : NULL))
-        return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_SEMAPHORE_LIMIT_EXCEEDED;
-    if (prev) memcpy(prev, &p, sizeof p);
-    return ST_SUCCESS;
-}
+static WINAPI TT_NOSP NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev) { return tt_nt_release_semaphore(h, n, prev); }
 static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS pst = 0;
