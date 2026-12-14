@@ -155,7 +155,8 @@ static void test_pidl_and_items(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *
     LPITEMIDLIST first = pILCloneFirst(p12);
     CHECK(first != NULL && ILGetSize(first) == 8 && first->mkid.cb == 6, "ILCloneFirst");
     CHECK(pILIsParent(p1, p12, TRUE), "ILIsParent immediate");
-    CHECK(!pILIsParent(p12, p12, FALSE), "ILIsParent equal is FALSE");
+    CHECK(pILIsParent(p12, p12, FALSE), "ILIsParent equal non-immediate is TRUE on Win11");
+    CHECK(!pILIsParent(p12, p12, TRUE), "ILIsParent equal immediate is FALSE");
     LPITEMIDLIST child = pILFindChild(p1, p12);
     CHECK(child != NULL && child->mkid.cb == 8, "ILFindChild");
 

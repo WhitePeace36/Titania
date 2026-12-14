@@ -2027,7 +2027,7 @@ static WINAPI BOOL tt_ImageList_GetIconSize(void *h, int *cx, int *cy) { imageli
 static WINAPI BOOL tt_ImageList_SetIconSize(void *h, int cx, int cy)
 {
     imagelist *p = il(h);
-    if (!p || cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768) return FALSE;
+    if (!p || cx < 0 || cy < 0 || cx > 32768 || cy > 32768) return FALSE;
     for (image &im : p->images) destroy_icon(im.icon);
     p->cx = cx; p->cy = cy; p->images.clear();
     return TRUE;

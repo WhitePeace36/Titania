@@ -3303,7 +3303,7 @@ static WINAPI HRESULT tt_BstrFromVector(SAFEARRAY *psa, BSTR *pbstr)
 {
     if (!pbstr) return E_INVALIDARG;
     *pbstr = nullptr;
-    if (!psa) return E_INVALIDARG;
+    if (!psa) return S_OK;
     if (psa->cDims != 1) return DISP_E_TYPEMISMATCH;
     if (psa->cbElements != 1) return DISP_E_TYPEMISMATCH;
     VARTYPE vt = VT_EMPTY;
@@ -3312,6 +3312,7 @@ static WINAPI HRESULT tt_BstrFromVector(SAFEARRAY *psa, BSTR *pbstr)
         if (vt != VT_UI1 && vt != VT_I1) return DISP_E_TYPEMISMATCH;
     }
     ULONG count = psa->rgsabound[0].cElements;
+    if (count == 0) return S_OK;
     auto saad = oa_api<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
     auto sauad = oa_api<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData");
     if (!saad || !sauad) return E_FAIL;

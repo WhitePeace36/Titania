@@ -150,14 +150,15 @@ static void test_save(void)
     oa.lpstrFile = NULL;
     CHECK(!GetSaveFileNameA(&oa) && CommDlgExtendedError() == CDERR_INITIALIZATION);
 
-    /* GetFileTitle */
+    /* GetFileTitle (Win11 hides registered .txt ext, accepts wildcards/trailing sep, NULL -> -10) */
     WCHAR t[16];
-    CHECK(GetFileTitleW(L"C:\\dir\\name.txt", t, 16) == 0 && !wcscmp(t, L"name.txt"));
-    CHECK(GetFileTitleW(L"C:\\dir\\name.txt", t, 4) == 9);
-    CHECK(GetFileTitleW(L"C:\\dir\\", t, 16) < 0);
+    CHECK(GetFileTitleW(L"C:\\dir\\name.txt", t, 16) == 0 && !wcscmp(t, L"name"));
+    CHECK(GetFileTitleW(L"C:\\dir\\name.txt", t, 4) == 5);
+    CHECK(GetFileTitleW(L"C:\\dir\\", t, 16) == 0);
+    CHECK(GetFileTitleW(NULL, t, 16) == -10);
     char ta[16];
     CHECK(GetFileTitleA("a/b.c", ta, 16) == 0 && !strcmp(ta, "b.c"));
-    CHECK(GetFileTitleA("x*?", ta, 16) < 0);
+    CHECK(GetFileTitleA("x*?", ta, 16) == 0);
 }
 
 static void test_pidls_items(void)

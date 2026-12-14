@@ -812,7 +812,7 @@ void pack_printer(packer &pk, uint8_t *at, DWORD level, const tt_printer_desc &p
 
 static BOOL enum_printers(DWORD flags, const WCHAR *name, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
-    if (!needed || !returned) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (!needed || !returned) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (level != 1 && level != 2 && level != 4 && level != 5) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     *returned = 0;
@@ -833,6 +833,7 @@ static BOOL enum_printers(DWORD flags, const WCHAR *name, DWORD level, void *buf
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE;
     }
     *returned = (DWORD)list.size();
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_EnumPrintersW(DWORD flags, LPWSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned)
@@ -1203,7 +1204,7 @@ static void pack_custom_form(packer &pk, uint8_t *at, const tt_custom_form &f)
 static BOOL enum_forms(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
     if (!handle_use(hp)) return FALSE;
-    if (!needed || !returned) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (!needed || !returned) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     *returned = 0;

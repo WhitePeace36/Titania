@@ -596,11 +596,12 @@ static int test_ansi(UINT cp, const char *arg)
     CloseHandle(h);
     CHECK(GetFileAttributesW(nameW) != INVALID_FILE_ATTRIBUTES);
     CHECK(GetFileAttributesA(nameA) != INVALID_FILE_ATTRIBUTES);
-    {   /* GetFileTitleA: the ANSI name (bug: read as UTF-8, a 1252 name came back as "?.txt") */
+    {   /* GetFileTitleA: the ANSI name (bug: read as UTF-8, a 1252 name came back as "?"); Win11 hides .txt */
         short (WINAPI *gft)(LPCSTR, LPSTR, WORD) = (short (WINAPI *)(LPCSTR, LPSTR, WORD))GetProcAddress(LoadLibraryA("comdlg32.dll"), "GetFileTitleA");
         char in[MAX_PATH], t[MAX_PATH];
+        size_t stem = strlen(nameA) - 4;
         snprintf(in, sizeof in, "C:\\dir\\%s", nameA);
-        CHECK(gft && gft(in, t, sizeof t) == 0 && !strcmp(t, nameA));
+        CHECK(gft && gft(in, t, sizeof t) == 0 && strlen(t) == stem && !memcmp(t, nameA, stem));
     }
     DWORD es = 0xdead;   /* bug: FileEncryptionStatusA took the ANSI name as UTF-8 (ERROR_FILE_NOT_FOUND) */
     CHECK(FileEncryptionStatusA(nameA, &es) && es == FILE_ENCRYPTABLE);

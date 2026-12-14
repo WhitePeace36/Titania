@@ -1490,8 +1490,8 @@ static WINAPI BOOL tt_ILIsParent(const void *pidl1, const void *pidl2, BOOL fImm
     memcpy(&rem1, p1 + o1, 2);
     memcpy(&rem2, p2 + o2, 2);
     if (rem1 != 0) return FALSE;
-    if (rem2 == 0) return FALSE; /* equal is not parent */
     if (!fImmediate) return TRUE;
+    if (rem2 == 0) return FALSE; /* immediate parent requires strictly 1 child item */
     /* immediate: exactly one SHITEMID remaining in pidl2 */
     if (o2 + rem2 + 2 > sz2) return FALSE;
     uint16_t next2 = 0;
@@ -1708,7 +1708,8 @@ static WINAPI HRESULT tt_SHGetSpecialFolderLocation(HWND hwnd, int csidl, void *
 
 static WINAPI BOOL tt_ILIsEqual(const void *a, const void *b)
 {
-    if (a == b) { if (!a) tt_set_last_error(0); return TRUE; }
+    if (!a || !b) { tt_set_last_error(0); return a == b ? TRUE : FALSE; }
+    if (a == b) return TRUE;
     if (!safe_pidl_size(a) || !safe_pidl_size(b)) return FALSE;
     const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
     for (;;) {

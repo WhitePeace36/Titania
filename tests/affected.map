@@ -2115,3 +2115,13 @@ src/dshow_base.cpp        ^(dshow|dshow_conf_600|wave_982)\b
 src/dshow_classes.cpp     ^(dshow|dshow_conf_600|wave_975|wave_982)\b
 src/dinput.cpp            ^(dinput|gameinput|wave_982)\b
 src/xinput.cpp            ^(xinput|gameinput|wave_982)\b
+tests/wave_983.c          ^wave_983\b
+src/shell32_folder.cpp    ^(shellns_590|filedlg|wave_953|wave_983)\b
+src/shell32_pidl.cpp      ^(shellns_590|p3_shell32_444|filedlg|wave_953|wave_983)\b
+src/comdlg.cpp            ^(filedlg|codepage|wave_856|wave_983)\b
+src/gdi_blit.cpp          ^(gdi32|gdi|wave_854|wave_980|wave_983)\b
+src/shell_ext.cpp         ^(wave_876|wave_983)\b
+src/winspool.cpp          ^(printing|wave_983)\b
+src/comctl32.cpp          ^(comctl32|comctl32_v6_520|wave_953|wave_983)\b
+src/oleaut32_var.cpp      ^(oleaut32|p3_com_oleaut_451|wave_947|wave_983)\b
+src/oleaut32_ext.cpp      ^(oleaut32|p3_com_oleaut_451|wave_947|wave_983)\b

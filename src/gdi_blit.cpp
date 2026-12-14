@@ -754,7 +754,8 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
     src_info si;
-    if (!dc || !sdc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!sdc) return FALSE;
     if (!source_of(dc, sdc, &si) || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return FALSE;
     double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
     RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);

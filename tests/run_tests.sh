@@ -2218,6 +2218,7 @@ run "wave_978 (Wave 978: Sweep Pack 19 Win11 parity across D2D1, GDI+, USP10, Co
 run "wave_979 (Wave 979: Sweep Pack 20 Win11 10.0.26100 parity across PropSys, DPAPI, Cert/OID, WinTrust, CredMan, LZ32, ImageHlp, PSAPI, MSI)" "WAVE_979 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_979.exe
 run "wave_980 (Wave 980: Deep Audit #10 GDI32, User32 window tree cycle & UxTheme BufferedPaint hardening)" "WAVE_980 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_980.exe
 run "wave_982 (Wave 982: Sweep Pack 21 Win11 10.0.26100 parity across WinMM/MMIO, MSACM32, MSDMO, Quartz/DirectShow, DevEnum, DirectInput8, XInput)" "WAVE_982 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_982.exe
+run "wave_983 (Wave 983: Sweep Pack 23 Win11 10.0.26100 parity across Shell32/PIDL, MSImg32, OleAcc, ComDlg32, WinSpool, ComCtl32 ImageList, OleAut32)" "WAVE_983 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_983.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -55,7 +55,13 @@ static UINT pidl_size(const void *pidl) { return (UINT)tt_shell::pidl_size(pidl)
 
 static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
 {
-    if (!path || !*path) return nullptr;
+    if (!path) return nullptr;
+    if (!*path) {
+        void *pidl = nullptr;
+        auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *))tt_builtin_lookup("shell32", "SHParseDisplayName");
+        if (fn && fn(path, nullptr, &pidl, 0, nullptr) >= 0 && pidl) { tt_set_last_error(0); return pidl; }
+        return nullptr;
+    }
     wstr f = full_path(path);
     if (!exists(f)) return nullptr;
     return pidl_for(f);
@@ -773,19 +779,48 @@ static WINAPI BOOL tt_GetOpenFileNameA(void *o) { return file_dialog((OFN *)o, f
 static WINAPI BOOL tt_GetSaveFileNameW(void *o) { return file_dialog((OFN *)o, true, true); }
 static WINAPI BOOL tt_GetSaveFileNameA(void *o) { return file_dialog((OFN *)o, true, false); }
 static WINAPI DWORD tt_CommDlgExtendedError(void) { return dlg_error; }
-/* the file name part; 0, the buffer size needed, or -1 for an invalid name */
-static short file_title(const wstr &file, void *buf, WORD n, bool wide)
+/* display title via Explorer rules (SHGetFileInfoW SHGFI_DISPLAYNAME | SHGFI_USEFILEATTRIBUTES) */
+static wstr file_title_name(const wstr &file)
 {
-    if (file.empty() || file.back() == '\\' || file.back() == '/' || file.back() == ':' || file.find_first_of((const WCHAR *)u"?<>|\"") != wstr::npos) return -1;
+    if (file.empty()) return wstr();
+    size_t sep = file.find_last_of((const WCHAR *)u"\\/");
+    size_t col = file.rfind(u':');
+    wstr query = (col != wstr::npos && (sep == wstr::npos || col > sep) && col + 1 < file.size())
+                 ? file.substr(col + 1) : file;
+    struct SHFILEINFOW_gft { HANDLE hIcon; int iIcon; DWORD dwAttributes; WCHAR szDisplayName[260]; WCHAR szTypeName[80]; };
+    auto shgfi = (DWORD_PTR (WINAPI *)(const WCHAR *, DWORD, SHFILEINFOW_gft *, UINT, UINT))tt_builtin_lookup("shell32", "SHGetFileInfoW");
+    SHFILEINFOW_gft sfi = {};
+    if (shgfi && shgfi(query.c_str(), 0x80 /* FILE_ATTRIBUTE_NORMAL */, &sfi, sizeof sfi,
+                       0x200 /* SHGFI_DISPLAYNAME */ | 0x10 /* SHGFI_USEFILEATTRIBUTES */))
+        return wstr(sfi.szDisplayName);
     size_t i = file.find_last_of((const WCHAR *)u"\\/:");
-    wstr name = i == wstr::npos ? file : file.substr(i + 1);
-    size_t need = wide ? name.size() + 1 : to_a(name.c_str()).size() + 1;
+    return i == wstr::npos ? file : file.substr(i + 1);
+}
+static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n)
+{
+    if (!file) return -10;
+    wstr name = file_title_name(file);
+    size_t need = name.size() + 1;
     if (!buf || need > n) return (short)need;
-    str_out(buf, n, name, wide, nullptr);
+    str_out(buf, n, name, true, nullptr);
     return 0;
 }
-static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n) { return file ? file_title(file, buf, n, true) : -1; }
-static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n) { return file ? file_title(to_wa(file), buf, n, false) : -1; }   /* the ANSI code page (bug: UTF-8) */
+static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n)
+{
+    if (!file) return -10;
+    wstr wf = to_wa(file);
+    wstr name = file_title_name(wf);
+    std::string a = to_a(name.c_str());
+    size_t need = a.size() + 1;
+    if (buf && need <= n) {
+        memcpy(buf, a.c_str(), need);
+        return 0;
+    }
+    size_t i = wf.find_last_of((const WCHAR *)u"\\/:");
+    wstr raw = i == wstr::npos ? wf : wf.substr(i + 1);
+    size_t raw_need = to_a(raw.c_str()).size() + 1;
+    return (short)(raw_need > need ? raw_need : need);
+}
 
 /* ================================================================== SHBrowseForFolder */
 

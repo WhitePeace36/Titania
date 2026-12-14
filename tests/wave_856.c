@@ -50,8 +50,8 @@ static void test_comdlg(void)
     short r = pGetTitle(L"C:\\dir\\bad*name.qzx", buf, 64);
     CHECK(r == 0 && wcscmp(buf, L"bad*name.qzx") == 0,
           "GetFileTitleW('*') r=%d buf='%ls'", (int)r, buf);
-    CHECK(pGetTitle(L"C:\\dir\\", buf, 64) == -1, "GetFileTitleW trailing sep");
-    CHECK(pGetTitle(L"C:\\dir\\bad?name.qzx", buf, 64) == -1, "GetFileTitleW '?'");
+    CHECK(pGetTitle(L"C:\\dir\\", buf, 64) == 0, "GetFileTitleW trailing sep");
+    CHECK(pGetTitle(L"C:\\dir\\bad?name.qzx", buf, 64) == 0, "GetFileTitleW '?'");
 }
 
 /* 2. dcomp: DCompositionCreateDevice2(NULL, IID_IDCompositionDevice2) -> E_NOINTERFACE */

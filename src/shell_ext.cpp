@@ -4111,10 +4111,10 @@ static const AccTextEntry k_role_texts[64] = {
     ACC_T("property page"),           /* 38 ROLE_SYSTEM_PROPERTYPAGE */
     ACC_T("indicator"),               /* 39 ROLE_SYSTEM_INDICATOR */
     ACC_T("graphic"),                 /* 40 ROLE_SYSTEM_GRAPHIC */
-    ACC_T("static text"),             /* 41 ROLE_SYSTEM_STATICTEXT */
-    ACC_T("text"),                    /* 42 ROLE_SYSTEM_TEXT */
+    ACC_T("text"),                    /* 41 ROLE_SYSTEM_STATICTEXT */
+    ACC_T("editable text"),           /* 42 ROLE_SYSTEM_TEXT */
     ACC_T("push button"),             /* 43 ROLE_SYSTEM_PUSHBUTTON */
-    ACC_T("check button"),            /* 44 ROLE_SYSTEM_CHECKBUTTON */
+    ACC_T("check box"),               /* 44 ROLE_SYSTEM_CHECKBUTTON */
     ACC_T("radio button"),            /* 45 ROLE_SYSTEM_RADIOBUTTON */
     ACC_T("combo box"),               /* 46 ROLE_SYSTEM_COMBOBOX */
     ACC_T("drop down"),               /* 47 ROLE_SYSTEM_DROPLIST */

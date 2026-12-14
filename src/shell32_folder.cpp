@@ -1071,10 +1071,14 @@ public:
                 all &= (want & SFGAO_VALIDATE) ? SFGAO_VALIDATE : want & SFGAO_CANLINK;
                 continue;
             }
-            /* an item further down, as Windows answers */
-            const DWORD absent = l.file ? SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_STORAGE | SFGAO_STORAGEANCESTOR | SFGAO_FILESYSTEM : 0u;
+            /* Multi-level PIDL: IShellFolder::GetAttributesOf inspects the first child item on Windows */
             bool simple = last_item(pidls[i]) == pidls[i];
-            all &= n > 1 ? attributes(l, want) : simple ? answer(l, want) : attributes(l, want) & want & ~absent;
+            Loc attr_loc = l;
+            if (!simple && pidl_size(pidls[i]) > 2) {
+                attr_loc = loc();
+                step(attr_loc, decode((const uint8_t *)pidls[i]));
+            }
+            all &= n > 1 ? attributes(attr_loc, want) : simple ? answer(l, want) : attributes(attr_loc, want) & want;
         }
         if (n > 1) {
             /* several items: what can be done with all of them */

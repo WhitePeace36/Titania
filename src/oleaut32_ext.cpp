@@ -713,11 +713,11 @@ HRESULT format_str_pattern(const WCHAR *str, const WCHAR *fmt, BSTR *out)
 static WINAPI HRESULT tt_VarTokenizeFormatString(WCHAR *pstrFormat, BYTE *rgbTok, int cbTok, int iFirstDay,
                                                  int iFirstWeek, LCID lcid, int *pcbActual)
 {
-    if (!rgbTok || cbTok < (int)sizeof(FormatTokHeader)) return E_INVALIDARG;
+    if (!rgbTok || cbTok < 0) return E_INVALIDARG;
     size_t flen = pstrFormat ? tt_wcslen(pstrFormat) : 0;
     size_t needed = sizeof(FormatTokHeader) + (flen + 1) * sizeof(WCHAR);
     if (pcbActual) *pcbActual = (int)needed;
-    if ((size_t)cbTok < needed) return E_INVALIDARG;
+    if ((size_t)cbTok < needed) return (HRESULT)0x80020013u /* DISP_E_BUFFERTOOSMALL */;
 
     FormatTokHeader hdr = {};
     hdr.magic = VFMT_MAGIC;
@@ -742,6 +742,7 @@ static WINAPI HRESULT tt_VarFormatNumber(VARIANT *pvarIn, int iNumDig, int iIncL
         return E_INVALIDARG;
     }
     *pbstrOut = nullptr;
+    if (pvarIn->vt == VT_EMPTY) return S_OK;
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;
@@ -765,6 +766,7 @@ static WINAPI HRESULT tt_VarFormatPercent(VARIANT *pvarIn, int iNumDig, int iInc
         return E_INVALIDARG;
     }
     *pbstrOut = nullptr;
+    if (pvarIn->vt == VT_EMPTY) return S_OK;
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;
@@ -788,6 +790,7 @@ static WINAPI HRESULT tt_VarFormatCurrency(VARIANT *pvarIn, int iNumDig, int iIn
         return E_INVALIDARG;
     }
     *pbstrOut = nullptr;
+    if (pvarIn->vt == VT_EMPTY) return S_OK;
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;

@@ -65,7 +65,7 @@ static void test_enum(void)
     SetLastError(0xdeadbeef);
     CHECK(!EnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 3, NULL, 0, &need, &n) && GetLastError() == ERROR_INVALID_LEVEL);
     SetLastError(0xdeadbeef);
-    CHECK(!EnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 2, NULL, 0, NULL, &n) && GetLastError() == RPC_X_NULL_REF_POINTER);
+    CHECK(!EnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 2, NULL, 0, NULL, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!EnumPrintersW(PRINTER_ENUM_LOCAL, NULL, 2, NULL, 100, &need, &n) && GetLastError() == ERROR_INVALID_USER_BUFFER);
     /* the size, then the list */
