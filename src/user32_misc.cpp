@@ -596,6 +596,7 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
         }
     }
     bool oom = false;
+    ATOM extra_del = 0;
     {
         tt::ScopedLock l(prop_lock);
         tt_prop **pp = prop_find(w, n);
@@ -618,7 +619,8 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
             }
         } else if (str_atom) {
             (*pp)->atom = (uintptr_t)str_atom;
-            (*pp)->atom_refs++;
+            if ((*pp)->atom_refs < 2) (*pp)->atom_refs++;
+            else extra_del = str_atom;
         }
         if (!oom) (*pp)->data = d;
     }
@@ -627,6 +629,7 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    if (extra_del) prop_delete_atom(extra_del);
     return TRUE;
 }
 /* a property that is not there: Windows looks its name up as a global atom first, the error is that lookup's */
@@ -670,6 +673,7 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
     HANDLE d = NULL;
     bool found = false;
     ATOM del_atom = 0;
+    uint32_t del_count = 0;
     {
         tt::ScopedLock l(prop_lock);
         tt_prop **pp = prop_find(w, n), *p = *pp;
@@ -678,16 +682,18 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
             found = true;
             if (p->name && p->atom && p->atom_refs) {
                 del_atom = (ATOM)p->atom;
-                /* keep extra overwrite refs until DestroyWindow so repeat RemovePropW matches Win11 without leaking */
+                del_count = 1;
+                /* keep at most 1 deferred overwrite ref per atom until DestroyWindow so repeat RemovePropW matches Win11 without leaking */
                 if (p->atom_refs > 1) {
                     auto &def = prop_deferred_atoms[w];
-                    def.insert(def.end(), p->atom_refs - 1, del_atom);
+                    if (std::find(def.begin(), def.end(), del_atom) == def.end()) def.push_back(del_atom);
+                    else del_count = p->atom_refs;
                 }
             }
             *pp = p->next; free(p->name); free(p);
         }
     }
-    if (found) { prop_delete_atom(del_atom); return d; }
+    if (found) { while (del_count--) prop_delete_atom(del_atom); return d; }
     prop_missing(n);   /* outside prop_lock: it calls into the atom table */
     return NULL;
 }
@@ -736,7 +742,7 @@ static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
     }
     tt::ScopedLock l(prop_lock);
     for (tt_prop *p = w->props; p; p = p->next) {
-        prop_snap s = { p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
+        prop_snap s = { p->name ? 0 : p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
         out.push_back(std::move(s));
     }
     return true;

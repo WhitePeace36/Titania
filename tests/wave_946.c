@@ -44,6 +44,14 @@ static LRESULT CALLBACK w946_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
+static BOOL CALLBACK w946_enum_prop(HWND h, LPWSTR s, HANDLE d, ULONG_PTR lp)
+{
+    (void)h;
+    if (!IS_INTRESOURCE(s) && wcscmp(s, L"Wave946PropStr") == 0 && d == (HANDLE)0x5678)
+        (*(int *)lp)++;
+    return TRUE;
+}
+
 static void test_user32(void)
 {
     HINSTANCE hi = GetModuleHandleW(NULL);
@@ -135,10 +143,14 @@ static void test_user32(void)
         CHECK(SetParent(hw, NULL) == msg_root && GetAncestor(hw, GA_PARENT) == desk,
               "SetParent(NULL) back to desktop");
 
-        /* 6. SetPropW global atom registration + overwrite + zero-leak cleanup on DestroyWindow */
+        /* 6. SetPropW global atom registration + overwrite + EnumPropsExW + zero-leak cleanup on DestroyWindow */
         CHECK(!SetPropW(hw, L"", (HANDLE)0x1234), "SetPropW empty name fails");
         CHECK(SetPropW(hw, L"Wave946PropStr", (HANDLE)0x1234), "SetPropW 1st");
         CHECK(SetPropW(hw, L"Wave946PropStr", (HANDLE)0x5678), "SetPropW overwrite");
+        CHECK(SetPropW(hw, L"Wave946PropStr", (HANDLE)0x5678), "SetPropW 3rd overwrite (ref cap)");
+        int seen_prop = 0;
+        EnumPropsExW(hw, w946_enum_prop, (LPARAM)&seen_prop);
+        CHECK(seen_prop == 1, "EnumPropsExW string prop pointer (seen=%d)", seen_prop);
         CHECK(RemovePropW(hw, L"Wave946PropStr") == (HANDLE)0x5678, "RemovePropW 1st");
         SetLastError(SENTINEL);
         CHECK(RemovePropW(hw, L"Wave946PropStr") == NULL && GetLastError() == SENTINEL,
