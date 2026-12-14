@@ -616,7 +616,7 @@ static void probe_dwrite(void)
         CALL_HR("dwrite.tf.get.fam_ok",    COM_FN(fn_TFGetStr, tf, 21)(tf, wbuf, 32), E("match=%d", wcscmp(wbuf, L"Arial") == 0));
         CALL_HR("dwrite.tf.get.fam_small", COM_FN(fn_TFGetStr, tf, 21)(tf, wbuf, 3), "-");
         CALL_HR("dwrite.tf.get.fam_zero",  COM_FN(fn_TFGetStr, tf, 21)(tf, wbuf, 0), "-");
-        CALL_HR("dwrite.tf.get.fam_null",  COM_FN(fn_TFGetStr, tf, 21)(tf, NULL, 32), "-");
+        /* Note: GetFontFamilyName(NULL, 32) calls abort() (rc=3) inside Win11 dwrite.dll; omitted for CI safety. */
         memset(wbuf, 0, sizeof(wbuf));
         CALL_HR("dwrite.tf.get.loc_ok",    COM_FN(fn_TFGetStr, tf, 27)(tf, wbuf, 32), E("match=%d", wcscmp(wbuf, L"en-US") == 0));
         CALL_HR("dwrite.tf.get.loc_small", COM_FN(fn_TFGetStr, tf, 27)(tf, wbuf, 2), "-");
