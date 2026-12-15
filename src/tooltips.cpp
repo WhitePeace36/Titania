@@ -200,14 +200,19 @@ void show(tooltip *t, int i, bool track)
     std::u16string s = text_of(t, i);
     if (s.empty()) return;
     if (t->shown && t->current != i) hide(t);
+    bool was_shown = t->shown && (style_of(t->hwnd) & 0x10000000u /* WS_VISIBLE */) != 0;
+    bool text_changed = !was_shown || t->tip != s;
     t->tip = s;
     t->current = i;
     tool &x = t->tools[(size_t)i];
+    HWND bind_hwnd = x.hwnd ? x.hwnd : ((x.flags & TTF_IDISHWND) ? (HWND)x.id : nullptr);
+    tt_user_bind_popup_parent(t->hwnd, bind_hwnd);
     SIZE sz = bubble_size(t, s);
+    UINT show_flag = was_shown ? 0u : 0x0040u /* SWP_SHOWWINDOW */;
     NMHDR_ nm = {}; nm.hwndFrom = t->hwnd; nm.idFrom = x.id; nm.code = (UINT)TTN_SHOW;
     if (send(x.hwnd, 0x004E, x.id, (LPARAM)&nm)) {   /* the owner placed it */
         RECT wr; window_rect(t->hwnd, &wr);
-        set_window_pos(t->hwnd, (HWND)-1 /* HWND_TOPMOST */, wr.left, wr.top, sz.cx, sz.cy, 0x0002 | 0x0010 | 0x0040 /* NOMOVE | NOACTIVATE | SHOWWINDOW */);
+        set_window_pos(t->hwnd, (HWND)-1 /* HWND_TOPMOST */, wr.left, wr.top, sz.cx, sz.cy, 0x0002 | 0x0010 | show_flag /* NOMOVE | NOACTIVATE */);
     } else {
         int x0, y0;
         if (track && (x.flags & TTF_TRACK)) {
@@ -225,11 +230,13 @@ void show(tooltip *t, int i, bool track)
             POINT p = {}; GetCursorPos_(&p);
             x0 = p.x; y0 = p.y + 20;
         }
-        set_window_pos(t->hwnd, (HWND)-1, x0, y0, sz.cx, sz.cy, 0x0010 | 0x0040);
+        set_window_pos(t->hwnd, (HWND)-1, x0, y0, sz.cx, sz.cy, 0x0010 | show_flag);
     }
     t->shown = true;
-    invalidate(t->hwnd);
-    update_window(t->hwnd);
+    if (text_changed) {
+        invalidate(t->hwnd);
+        update_window(t->hwnd);
+    }
     if (!track) set_timer(t->hwnd, TIMER_HIDE, (UINT)t->delay[TTDT_AUTOPOP]);
     set_timer(t->hwnd, TIMER_LEAVE, 100);
 }
@@ -556,7 +563,7 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 26: if (lp) t->margin = *(const RECT *)lp; return 0;              /* TTM_SETMARGIN */
     case 0x0400 + 27: if (lp) *(RECT *)lp = t->margin; return 0;                    /* TTM_GETMARGIN */
     case 0x0400 + 28: kill_timer(h, TIMER_SHOW); t->hover = -1; hide(t); return 0;  /* TTM_POP */
-    case 0x0400 + 29: if (t->shown && t->current >= 0) show(t, t->current, t->tracking); return 0;   /* TTM_UPDATE */
+    case 0x0400 + 29: if (t->shown && t->current >= 0) { show(t, t->current, t->tracking); invalidate(h); update_window(h); } return 0;   /* TTM_UPDATE */
     case 0x0400 + 30: {   /* TTM_GETBUBBLESIZE */
         const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
         int i = find_info(t, ti);

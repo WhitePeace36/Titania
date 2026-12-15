@@ -1305,6 +1305,14 @@ static void test_proto_owned(void)
     pump_for(100);
 }
 
+static HWND g_wm_create_tip;
+static LRESULT CALLBACK tip_on_create_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_CREATE)
+        g_wm_create_tip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"tooltips_class32", L"", WS_POPUP, 80, 80, 90, 24, h, NULL, GetModuleHandleW(NULL), NULL);
+    return DefWindowProcW(h, m, wp, lp);
+}
+
 /* Topic 522: xdg_popup top-down teardown (nested grabbing menus + tooltip, parent hide, parent destroy) */
 static void test_proto_popups(void)
 {
@@ -1368,6 +1376,62 @@ static void test_proto_popups(void)
     pump_for(150);
     if (IsWindow(tt3)) DestroyWindow(tt3);
     if (IsWindow(m5)) DestroyWindow(m5);
+    pump_for(50);
+
+    /* 4. Pre-show owned tooltip, WM_CREATE tooltip, hidden-owner #32768 menu fallback,
+     *    and unowned tooltip lazy bind + all_popups parent cleanup on owner destroy. */
+    HWND hidden_owner = CreateWindowExW(0, L"WlHints", L"hidden_menu_owner", WS_OVERLAPPEDWINDOW, 40, 40, 200, 150, NULL, NULL, hi, NULL);
+    HWND tray_menu = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 60, 60, 120, 80, hidden_owner, NULL, hi, NULL);
+    CHECK((hints(tray_menu, 0x4A) & 1) == 0);   /* hidden-owner #32768 stays toplevel/layer, not xdg_popup */
+    DestroyWindow(tray_menu);
+    DestroyWindow(hidden_owner);
+
+    HWND p2 = CreateWindowExW(0, L"WlHints", L"popowner2", WS_OVERLAPPEDWINDOW, 40, 40, 300, 200, NULL, NULL, hi, NULL);
+    HWND tt_pre = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"tooltips_class32", L"", WS_POPUP, 80, 80, 90, 24, p2, NULL, hi, NULL);
+    CHECK((hints(tt_pre, 0x4A) & 1) == 1);
+    ShowWindow(p2, SW_SHOW);
+    pump_for(300);
+    expect("popowner2 mapped=1");
+    ShowWindow(tt_pre, SW_SHOWNA);
+    for (int i = 0; i < 40 && (hints(tt_pre, 0x4A) & 4) == 0; i++) pump_for(15);
+    CHECK((hints(tt_pre, 0x4A) & 7) == 7);   /* is_popup | popup!=NULL | configured */
+    ShowWindow(tt_pre, SW_SHOWNA);          /* idempotent repeat show */
+    pump_for(30);
+    CHECK((hints(tt_pre, 0x4A) & 7) == 7);
+    DestroyWindow(tt_pre);
+
+    /* Unowned tooltip lazily bound to active p2, hidden, then p2 destroyed while tt_unmapped stays alive */
+    HWND tt_unmapped = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"tooltips_class32", L"", WS_POPUP, 90, 90, 90, 24, NULL, NULL, hi, NULL);
+    ShowWindow(tt_unmapped, SW_SHOWNA);
+    for (int i = 0; i < 40 && (hints(tt_unmapped, 0x4A) & 4) == 0; i++) pump_for(15);
+    CHECK((hints(tt_unmapped, 0x4A) & 7) == 7);
+    ShowWindow(tt_unmapped, SW_HIDE);
+    pump_for(50);
+    DestroyWindow(p2);                      /* p2 destroyed while unowned tt_unmapped stays alive & unmapped */
+    pump_for(80);
+    CHECK(IsWindow(tt_unmapped));
+    ShowWindow(tt_unmapped, SW_SHOWNA);     /* must safely no-op (all_popups cleared parent), never UAF */
+    pump_for(30);
+    CHECK(hints(tt_unmapped, 0x4A) == 1);   /* still is_popup, popup==NULL */
+    DestroyWindow(tt_unmapped);
+    pump_for(50);
+
+    /* 5. Tooltip created inside owner's WM_CREATE (before owner's w->wl exists) */
+    g_wm_create_tip = NULL;
+    WNDCLASSW wc3 = { 0 };
+    wc3.lpfnWndProc = tip_on_create_proc;
+    wc3.hInstance = hi;
+    wc3.lpszClassName = L"WlHintsTipOnCreate";
+    RegisterClassW(&wc3);
+    HWND p3 = CreateWindowExW(0, L"WlHintsTipOnCreate", L"popowner3", WS_OVERLAPPEDWINDOW, 40, 40, 300, 200, NULL, NULL, hi, NULL);
+    CHECK(p3 != NULL && g_wm_create_tip != NULL);
+    ShowWindow(p3, SW_SHOW);
+    pump_for(300);
+    expect("popowner3 mapped=1");
+    ShowWindow(g_wm_create_tip, SW_SHOWNA);
+    for (int i = 0; i < 40 && (hints(g_wm_create_tip, 0x4A) & 4) == 0; i++) pump_for(15);
+    CHECK((hints(g_wm_create_tip, 0x4A) & 7) == 7);   /* lazily bound to p3->wl as xdg_popup */
+    DestroyWindow(p3);
     pump_for(50);
 }
 

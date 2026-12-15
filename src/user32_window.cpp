@@ -385,15 +385,25 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (call_wndproc_from(w, WM_CREATE, 0, (LPARAM)&cs, unicode, MAP_CALL) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     w->in_create = false;
     if (w->destroyed) return NULL;
-    if (!(tt_is_child_style(style)) && w->owner && (!wcscmp_ci(cls->name, (const WCHAR *)u"#32768") || !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32"))) {
-        /* a menu or a tooltip: an xdg_popup of its owner's surface when that is on screen (menus grab the
-         * input), else drawn into the owner's surface (TITANIA_XDG_POPUP=0 forces that) */
-        tt_window *o = tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */));
+    bool is_menu = !wcscmp_ci(cls->name, (const WCHAR *)u"#32768");
+    bool is_tip  = !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32");
+    if (!(tt_is_child_style(style)) && (is_menu || is_tip)) {
+        /* a menu or a tooltip: an xdg_popup of its owner's surface (menus grab the input), else drawn into
+         * the owner's surface (TITANIA_XDG_POPUP=0 forces that). Menus require a visible owner so hidden-owner
+         * tray menus keep the layer-shell/toplevel fallback; tooltips may be created before their owner is
+         * shown, inside the owner's WM_CREATE, or unowned with tools bound later via TTM_ADDTOOL. */
         const char *env = getenv("TITANIA_XDG_POPUP");
-        if (o && o->visible && o->wl && !(env && env[0] == '0')) {
+        bool allow_popup = !(env && env[0] == '0');
+        tt_window *o = (w->owner && tt_window_get(w->owner)) ? tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */)) : NULL;
+        struct tt_wl_window *owl = o ? o->wl : NULL;
+        if (o && allow_popup && (is_tip ? (owl || (o->in_create && !o->message_only && tt_wl_available())) : (o->visible && owl))) {
             w->wl_popup = true;
-            w->wl = tt_wl_create_popup(w, o->wl, !wcscmp_ci(cls->name, (const WCHAR *)u"#32768"));
-        } else w->overlay = o && o->visible;
+            if (owl) w->wl = tt_wl_create_popup(w, owl, is_menu);
+        } else if (is_tip && !w->owner && allow_popup && tt_wl_available()) {
+            w->wl_popup = true;
+        } else if (o) {
+            w->overlay = o->visible;
+        }
     }
     if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
     if (style & WS_MINIMIZE) w->minimized = true;   /* created minimized (Windows), shown so below */
@@ -428,6 +438,17 @@ HWND tt_create_window_kind(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, in
 { return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, true, unicode); }
 static WINAPI HWND tt_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD style, int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, void *param)
 { return create_window(ex, cls, title, style, x, y, w, h, parent, menu, inst, param, false, false); }
+
+void tt_user_bind_popup_parent(HWND h, HWND tool_hwnd)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || w->destroyed || !w->wl_popup || !tool_hwnd || !tt_window_get(tool_hwnd)) return;
+    tt_window *o = tt_window_get(tt_GetAncestor(tool_hwnd, 2 /* GA_ROOT */));
+    struct tt_wl_window *owl = o ? o->wl : NULL;
+    if (!o || o == w || !owl) return;
+    if (!w->wl) w->wl = tt_wl_create_popup(w, owl, false);
+    else tt_wl_set_popup_parent(w->wl, owl);
+}
 
 /* on screen: the window and every ancestor it is a child of are visible (IsWindowVisible) */
 bool tt_user32::shown_on_screen(const tt_window *w)
@@ -919,6 +940,18 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             if (w->has_normal_rect) w->rect = w->normal_rect;
             update_client(w, true, true, &old_r, &old_c, nullptr);
             size_needed = true;
+        }
+    }
+    if (show && w->wl_popup && !w->wl && !w->wl_parked && tt_wl_available()) {
+        HWND ph = w->owner ? w->owner : __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *o = (ph && tt_window_get(ph)) ? tt_window_get(tt_GetAncestor(ph, 2 /* GA_ROOT */)) : NULL;
+        struct tt_wl_window *owl = o ? o->wl : NULL;
+        bool is_menu = w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"#32768");
+        if (o && o != w && owl) {
+            w->wl = tt_wl_create_popup(w, owl, is_menu);
+        } else if (!w->owner) {
+            w->wl_popup = false;
+            w->wl = tt_wl_create_toplevel(w);
         }
     }
     if (w->wl && !w->wl_parked) {   /* (a parked surface: embedded elsewhere, review 107 R-L4) */

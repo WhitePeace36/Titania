@@ -276,6 +276,8 @@ bool  tt_wl_test_compose(struct tt_wl_window *ww, int x, int y, uint32_t *argb, 
 bool  tt_wl_test_hold(struct tt_wl_window *ww, bool hold);           /* test hooks: the compositor holds every GDI buffer */
 uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y);   /* a pixel of the frame committed last */
 struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab);   /* menus (grab) and tooltips */
+void  tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent);
+void  tt_user_bind_popup_parent(HWND h, HWND tool_hwnd);
 bool  tt_wl_begin_grab(struct tt_wl_window *ww, int edges);   /* xdg_toplevel.move (0) / .resize (edges) with the held button's serial */
 bool  tt_wl_grab_active(struct tt_wl_window *ww);              /* that move or resize still runs */
 void  tt_wl_test_button(struct tt_wl_window *ww, uint32_t button, bool down, uint32_t serial);   /* test hooks */

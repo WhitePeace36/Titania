@@ -11,6 +11,7 @@
  * the child of the topmost grabbing popup, so it is parented there. */
 static struct tt_wl_window *grab_stack[16];
 static std::vector<struct tt_wl_window *> mapped_popups;   /* all mapped xdg_popups (grabbing + non-grabbing), under tt_wl_lock() */
+static std::vector<struct tt_wl_window *> all_popups;      /* all live popup tt_wl_windows (including unmapped), under tt_wl_lock() */
 int tt_wl::ngrab;
 bool tt_wl::keyboard_grabbed_away;   /* the toplevel lost the keyboard to our own grabbing popup */
 static void popup_unmap(struct tt_wl_window *ww);
@@ -100,6 +101,7 @@ static void popup_done(void *d, struct xdg_popup *p)
     tt_wl_lock();
     if (ww && p && ww->popup == p) {
         win = ww->win;
+        ww->want_show = false;
         popup_unmap(ww);
         unmapped = true;
         if (ngrab == 0 && keyboard_grabbed_away) mark_grab_focus_loss_locked();
@@ -184,9 +186,24 @@ struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *paren
     struct tt_wl_window *ww = tt_wl_create_toplevel(w);
     ww->is_popup = true;
     ww->grab = grab;
-    ww->parent = parent;
     ww->decorated = false;
+    tt_wl_lock();
+    ww->parent = (parent && parent != ww && parent->win) ? parent : NULL;
+    all_popups.push_back(ww);
+    tt_wl_unlock();
     return ww;
+}
+void tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent)
+{
+    if (!ww || !parent || parent == ww) return;
+    tt_wl_lock();
+    if (ww->is_popup && !ww->shown && parent->win) {
+        bool cycle = false;
+        for (struct tt_wl_window *a = parent; a; a = a->parent)
+            if (a == ww) { cycle = true; break; }
+        if (!cycle) ww->parent = parent;
+    }
+    tt_wl_unlock();
 }
 static void popup_map(struct tt_wl_window *ww)
 {
@@ -272,6 +289,10 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
             popup_map(ww);
             sent = true;
         }   /* old compositors: remap non-grabbing popups; grabbing popups keep scaled surf_w/surf_h */
+    } else if (!ww->shown && ww->want_show) {
+        ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
+        popup_map(ww);
+        sent = ww->shown;
     } else if (!ww->shown || !ww->popup) {
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
     }
@@ -670,6 +691,8 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     tt_window *grab_win = NULL;
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
+    ww->want_show = show;
+    if (show == ww->shown) { tt_wl_unlock(); return; }
     TT_TRACE("wayland: %s window %p (%s)\n", show ? "show" : "hide", ww->win->hwnd, ww->is_popup ? "popup" : "toplevel");
     if (ww->is_popup) {
         if (show && !ww->shown) popup_map(ww);
@@ -794,6 +817,8 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     unmap_popups_above(ww);
     unmap_child_popups(ww);
     mapped_popup_remove(ww);
+    for (struct tt_wl_window *p : all_popups) if (p->parent == ww) p->parent = NULL;
+    all_popups.erase(std::remove(all_popups.begin(), all_popups.end(), ww), all_popups.end());
     /* a confinement, idle inhibitor or pointer lock made for its surfaces ends with them: kept, it
      * blocked the next one (each is made only while none exists), and its surface pointer could
      * match a later surface at the same address (replace_surface would move it there) */
@@ -864,7 +889,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->bg) { buf_retire(ww->bg); ww->bg = NULL; }
     /* in-flight events (configure_current) see a dead window: nothing left to use */
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->vk_opaque_state = -1; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
-    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->shown = false; ww->configured = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
+    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->shown = false; ww->want_show = false; ww->configured = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = false;
     ww->fs_req = 0; ww->max_req = 0;
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);

@@ -1826,6 +1826,22 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                     l48 += snprintf(p48_buf + l48, sizeof p48_buf - l48, "%s%02x", i ? " " : "", pre48[i]);
                 tt_log("  exec@0 pre%zu=[%s]\n", p48_n, p48_buf);
             }
+            auto log_mem64 = [](const char *tag, uint64_t addr, const uint8_t *b, size_t n) {
+                char hx[196] = "", asc[68] = "", u16[36] = "";
+                int hl = 0;
+                for (size_t i = 0; i < n && hl < (int)sizeof hx - 4; i++)
+                    hl += snprintf(hx + hl, sizeof hx - hl, "%s%02x", i ? " " : "", b[i]);
+                for (size_t i = 0; i < n && i < 64; i++)
+                    asc[i] = (b[i] >= 0x20 && b[i] < 0x7f) ? (char)b[i] : '.';
+                size_t un = 0;
+                for (size_t i = 0; i + 1 < n && un < 32; i += 2) {
+                    uint16_t ch = (uint16_t)(b[i] | ((uint16_t)b[i + 1] << 8));
+                    if (!ch) break;
+                    u16[un++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+                }
+                tt_log("  exec@0 %s[%#llx]: hex=[%s] ascii=\"%s\" u16=\"%s\"\n",
+                       tag, (unsigned long long)addr, hx, asc, u16);
+            };
             if (orig->Rcx >= 0x10000u) {
                 uint8_t rb[64] = {};
                 size_t rn = 0;
@@ -1835,20 +1851,24 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                     if (rem > 0 && rem < sizeof rb && tt_seh_safe_read((uintptr_t)orig->Rcx, rb, rem)) rn = rem;
                 }
                 if (rn) {
-                    char hx[196] = "", asc[68] = "", u16[36] = "";
-                    int hl = 0;
-                    for (size_t i = 0; i < rn && hl < (int)sizeof hx - 4; i++)
-                        hl += snprintf(hx + hl, sizeof hx - hl, "%s%02x", i ? " " : "", rb[i]);
-                    for (size_t i = 0; i < rn && i < 64; i++)
-                        asc[i] = (rb[i] >= 0x20 && rb[i] < 0x7f) ? (char)rb[i] : '.';
-                    size_t un = 0;
-                    for (size_t i = 0; i + 1 < rn && un < 32; i += 2) {
-                        uint16_t ch = (uint16_t)(rb[i] | ((uint16_t)rb[i + 1] << 8));
-                        if (!ch) break;
-                        u16[un++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+                    log_mem64("rcx", orig->Rcx, rb, rn);
+                    uint64_t p0 = 0;
+                    if (rn >= 8) memcpy(&p0, rb, 8);
+                    if (p0 >= 0x10000u && p0 < 0x0000800000000000ull) {
+                        uint8_t pb[64] = {};
+                        if (tt_seh_safe_read((uintptr_t)p0, pb, sizeof pb))
+                            log_mem64("*rcx", p0, pb, sizeof pb);
                     }
-                    tt_log("  exec@0 rcx[%#llx]: hex=[%s] ascii=\"%s\" u16=\"%s\"\n",
-                           (unsigned long long)orig->Rcx, hx, asc, u16);
+                }
+            }
+            if (ret_ok && ret >= 0x10000u) {
+                uint8_t post[16] = {};
+                if (tt_seh_safe_read((uintptr_t)ret, post, sizeof post)) {
+                    char post_buf[64] = "";
+                    int pl = 0;
+                    for (size_t i = 0; i < sizeof post && pl < (int)sizeof post_buf - 4; i++)
+                        pl += snprintf(post_buf + pl, sizeof post_buf - pl, "%s%02x", i ? " " : "", post[i]);
+                    tt_log("  exec@0 post16=[%s]\n", post_buf);
                 }
             }
         }
