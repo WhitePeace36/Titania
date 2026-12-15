@@ -541,11 +541,12 @@ static void fuzz_sys(void)
     typedef DWORD (WINAPI *PFN_GetModuleBaseNameW)(HANDLE, HMODULE, LPWSTR, DWORD);
 
     HMODULE hdbg = LoadLibraryA("dbghelp.dll");
+    HMODULE himg = LoadLibraryA("imagehlp.dll");
     HMODULE hver = LoadLibraryA("version.dll");
     HMODULE hpsa = LoadLibraryA("psapi.dll");
 
     PFN_UnDecorateSymbolName pUndec = hdbg ? (PFN_UnDecorateSymbolName)GetProcAddress(hdbg, "UnDecorateSymbolName") : NULL;
-    PFN_CheckSumMappedFile pCsum = hdbg ? (PFN_CheckSumMappedFile)GetProcAddress(hdbg, "CheckSumMappedFile") : NULL;
+    PFN_CheckSumMappedFile pCsum = himg ? (PFN_CheckSumMappedFile)GetProcAddress(himg, "CheckSumMappedFile") : NULL;
     PFN_ImageNtHeader pNtHdr = hdbg ? (PFN_ImageNtHeader)GetProcAddress(hdbg, "ImageNtHeader") : NULL;
     PFN_VerLanguageNameW pVerLang = hver ? (PFN_VerLanguageNameW)GetProcAddress(hver, "VerLanguageNameW") : NULL;
     PFN_GetModuleInformation pModInfo = hpsa ? (PFN_GetModuleInformation)GetProcAddress(hpsa, "GetModuleInformation") : NULL;
@@ -644,7 +645,7 @@ typedef struct {
     FOURCC_T fccIOProc;
     void    *pIOProc;
     UINT     wErrorRet;
-    DWORD    htask;
+    HANDLE   htask;
     LONG     cchBuffer;
     char    *pchBuffer;
     char    *pchNext;
