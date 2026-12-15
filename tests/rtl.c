@@ -1635,8 +1635,10 @@ static void test_gpa_in_image(void)
     SetLastError(0);
     CHECK(!viaptr((HMODULE)(ULONG_PTR)0x10, "GetCurrentProcessId") && GetLastError() != 0);
     CHECK(!viaptr(k, NULL) && !viaptr(k, (LPCSTR)(ULONG_PTR)0xFFFF));
-    /* the caller GetProcAddress sees is still this program (it tail-jumps): an internal Wine name stays hidden from it */
-    CHECK(!viaptr(GetModuleHandleA("ntdll.dll"), "__wine_get_unix_env") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    /* the caller GetProcAddress sees is still this program (it tail-jumps): gated wglWine* stays hidden from it */
+    HMODULE ogl_p = LoadLibraryA("opengl32.dll");
+    CHECK(ogl_p && !viaptr(ogl_p, "wglWineExportDmaBufWINE") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    if (ogl_p) FreeLibrary(ogl_p);
     /* frameless Win64 prologue: >=14 plain position-independent bytes before the indirect tail jump (so a 14-byte
      * verbatim-copy hook such as EOS EAC's push/mov/ret detour chains cleanly without relocating a RIP-relative jump
      * or hitting int3), [rsp] is the return address at every instruction (leaf unwind rule), no .pdata */
@@ -1703,14 +1705,16 @@ static void test_wine_name_hooks(void)
     if (hook && layer) {
         gpa_fn hook_gpa = (gpa_fn)GetProcAddress(hook, "hook_gpa"), layer_gpa = (gpa_fn)GetProcAddress(layer, "hook_gpa");
         via_fn hook_via = (via_fn)GetProcAddress(hook, "via"), layer_via = (via_fn)GetProcAddress(layer, "via");
-        HMODULE k32 = GetModuleHandleA("kernel32.dll"), nt = GetModuleHandleA("ntdll.dll");
-        const char *nm = "__wine_get_unix_env";
-        CHECK(layer_gpa(nt, nm) != NULL);                      /* the layer's own lookup */
-        CHECK(layer_via(hook_gpa, nt, nm) != NULL);            /* layer -> hook -> GetProcAddress */
+        HMODULE k32 = GetModuleHandleA("kernel32.dll"), ogl = LoadLibraryA("opengl32.dll");
+        const char *nm = "wglWineExportDmaBufWINE";
+        CHECK(ogl != NULL);
+        CHECK(layer_gpa(ogl, nm) != NULL);                     /* the layer's own lookup */
+        CHECK(layer_via(hook_gpa, ogl, nm) != NULL);           /* layer -> hook -> GetProcAddress */
         SetLastError(0xdeadbeef);
-        CHECK(!hook_gpa(nt, nm) && GetLastError() == ERROR_PROC_NOT_FOUND);    /* program -> hook */
-        CHECK(!hook_via(hook_gpa, nt, nm));                    /* program -> hook -> hook */
+        CHECK(!hook_gpa(ogl, nm) && GetLastError() == ERROR_PROC_NOT_FOUND);   /* program -> hook */
+        CHECK(!hook_via(hook_gpa, ogl, nm));                   /* program -> hook -> hook */
         CHECK(hook_gpa(k32, "GetCurrentProcessId") == GetProcAddress(k32, "GetCurrentProcessId"));
+        if (ogl) FreeLibrary(ogl);
     }
     if (layer) FreeLibrary(layer);
     if (hook) FreeLibrary(hook);
@@ -1818,8 +1822,9 @@ static void test_builtin_export_dir(void)
         }
         /* Internal __wine_* / wglWine* plumbing stays omitted from export directories and gated to allowed
          * callers; cross-DLL wine_* leaks stay absent; public Wine APIs are in ntdll/kernel32 EATs and resolve. */
+        HMODULE ogl_w = LoadLibraryA("opengl32.dll");
         static const struct { const char *dll, *name; } hidden[] = {
-            { "ntdll.dll", "__wine_get_unix_env" }, { "ntdll.dll", "__wine_dbg_output" },
+            { "opengl32.dll", "wglWineExportDmaBufWINE" }, { "opengl32.dll", "wglWineDmaBufExportSupportedWINE" },
             { "kernel32.dll", "wine_get_version" }, { "kernel32.dll", "__wine_unix_call" },
             { "kernelbase.dll", "wine_get_unix_file_name" }, { "kernelbase.dll", "wine_get_dos_file_name" },
             { "kernelbase.dll", "wglWineExportDmaBufWINE" } };
@@ -1836,11 +1841,14 @@ static void test_builtin_export_dir(void)
             void *out = (void *)1;
             CHECK(ldr_gpa && ldr_gpa(m, &as, 0, &out) == (NTSTATUS)0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */ && !out);
         }
+        if (ogl_w) FreeLibrary(ogl_w);
         static const struct { const char *dll, *name; } pub_wine[] = {
             { "ntdll.dll", "wine_get_version" }, { "ntdll.dll", "wine_get_build_id" },
             { "ntdll.dll", "wine_get_host_version" }, { "ntdll.dll", "wine_nt_to_unix_file_name" },
             { "ntdll.dll", "wine_unix_to_nt_file_name" },
             { "ntdll.dll", "__wine_unix_call" }, { "ntdll.dll", "__wine_unix_call_dispatcher" },
+            { "ntdll.dll", "__wine_dbg_output" }, { "ntdll.dll", "__wine_dbg_write" },
+            { "ntdll.dll", "__wine_get_unix_env" }, { "ntdll.dll", "__wine_set_unix_env" },
             { "kernel32.dll", "wine_get_unix_file_name" }, { "kernel32.dll", "wine_get_dos_file_name" } };
         for (unsigned i = 0; i < sizeof pub_wine / sizeof pub_wine[0]; i++) {
             HMODULE m = GetModuleHandleA(pub_wine[i].dll);

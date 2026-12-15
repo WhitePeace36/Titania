@@ -27,18 +27,17 @@ static const struct { const char *dll, *name; } names[] = {
 
 static int hidden(void)
 {
-    /* Public Wine APIs resolve for all callers */
-    CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_dos_file_name") != NULL);
-    CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name") != NULL);
+    /* Standard Wine/Proton APIs resolve for all callers */
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
+        CHECK(GetProcAddress(GetModuleHandleA(names[i].dll), names[i].name) != NULL);
     const char *(__cdecl *ver)(void) = (const char *(__cdecl *)(void))GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version");
     CHECK(ver && !strcmp(ver(), "10.0"));
-    /* Internal __wine_* exports stay hidden from non-Steam / non-Wine callers */
-    for (unsigned i = 2; i < sizeof names / sizeof names[0]; i++) {
-        SetLastError(0xdeadbeef);
-        CHECK(!GetProcAddress(GetModuleHandleA(names[i].dll), names[i].name) && GetLastError() == ERROR_PROC_NOT_FOUND);
-    }
+    CHECK(GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_get_unix_env") != NULL);
+    /* Proton-only opengl32 wglWine* helpers stay hidden from non-Steam / non-Wine callers */
+    HMODULE ogl = LoadLibraryA("opengl32.dll");
     SetLastError(0xdeadbeef);
-    CHECK(!GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_get_unix_env") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    CHECK(ogl && !GetProcAddress(ogl, "wglWineExportDmaBufWINE") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    if (ogl) FreeLibrary(ogl);
     if (!fails) printf("WINE NAMES HIDDEN OK\n");
     return fails;
 }

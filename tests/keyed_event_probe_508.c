@@ -325,9 +325,11 @@ static int run_trace_child(void)
     FARPROC nope = GetProcAddress(nt, "NonExistentProc508");
     if (nope != NULL) return 3;
 
-    /* Internal Wine-name probe (must return NULL and be traced safely when TITANIA_TRACE_SYSCALLS=1) */
+    /* Public Wine-name resolves; gated wglWine* probe returns NULL and is traced safely under TITANIA_TRACE_SYSCALLS=1 */
     FARPROC wver = GetProcAddress(nt, "__wine_get_unix_env");
-    if (wver != NULL) return 11;
+    if (wver == NULL) return 11;
+    HMODULE ogl = LoadLibraryA("opengl32.dll");
+    if (!ogl || GetProcAddress(ogl, "wglWineExportDmaBufWINE") != NULL) return 11;
 
     /* Invalid HMODULE + non-NUL-terminated string right at a page boundary before PAGE_NOACCESS:
      * must return NULL without crashing under TITANIA_TRACE_SYSCALLS=1 (rev-508 HIGH #1). */

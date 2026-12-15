@@ -151,12 +151,20 @@ pthread_mutex_t tt_unix_env_lock = PTHREAD_MUTEX_INITIALIZER;   /* Titania's wri
 static WINAPI NTSTATUS tt___wine_get_unix_env(const char *name, char *val, unsigned int len)
 {
     if (!name || !val) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(tt_unix_env_lock);
-    const char *s = getenv(name);
-    if (!s) return ST_VARIABLE_NOT_FOUND;
-    size_t n = strlen(s) + 1;
+    size_t nlen = 0;
+    if (!tt_safe_cstrnlen(name, 32768, &nlen)) return (NTSTATUS)0xC0000005;
+    std::string key(name, nlen), out;
+    {
+        tt::ScopedLock l(tt_unix_env_lock);
+        const char *s = getenv(key.c_str());
+        if (!s) return ST_VARIABLE_NOT_FOUND;
+        out = s;
+    }
+    size_t n = out.size() + 1;
     if (n > len) return ST_BUFFER_TOO_SMALL;
-    memcpy(val, s, n);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(val, n, &pst)) return pst;
+    memcpy(val, out.c_str(), n);
     return ST_SUCCESS;
 }
 /* A new name, without setenv: adding one reallocates environ, and glibc before 2.40 frees the old array while other
@@ -176,14 +184,24 @@ static bool env_add(const char *name, const char *val)
 }
 static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
 {
-    if (!name || !*name || strchr(name, '=')) return ST_INVALID_PARAMETER;
+    if (!name) return ST_INVALID_PARAMETER;
+    size_t nlen = 0;
+    if (!tt_safe_cstrnlen(name, 32768, &nlen)) return (NTSTATUS)0xC0000005;
+    std::string key(name, nlen);
+    if (key.empty() || key.find('=') != std::string::npos) return ST_INVALID_PARAMETER;
     /* Titania's own knobs (TITANIA_TEST_HOOKS, TITANIA_TEST_*, TITANIA_STRICT, ...) are read from the host
      * environment with getenv and inherited by child processes: a program must not switch them on or off.
      * Proton's components only set their own variables (DXVK_*, VKD3D_*, ...). */
-    if (!strncasecmp(name, "TITANIA_", 8)) return ST_ACCESS_DENIED;
+    if (!strncasecmp(key.c_str(), "TITANIA_", 8)) return ST_ACCESS_DENIED;
+    std::string sval;
+    if (val) {
+        size_t vlen = 0;
+        if (!tt_safe_cstrnlen(val, 131072, &vlen)) return (NTSTATUS)0xC0000005;
+        sval.assign(val, vlen);
+    }
     tt::ScopedLock l(tt_unix_env_lock);
-    if (!val) unsetenv(name);
-    else if (getenv(name) ? setenv(name, val, 1) : !env_add(name, val)) return ST_NO_MEMORY;
+    if (!val) unsetenv(key.c_str());
+    else if (getenv(key.c_str()) ? setenv(key.c_str(), sval.c_str(), 1) : !env_add(key.c_str(), sval.c_str())) return ST_NO_MEMORY;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *attr, char *name, ULONG *size, UINT disposition)
@@ -262,17 +280,20 @@ static WINAPI unsigned int tt___wine_dbg_ftrace(char *str, unsigned int size, un
     static unsigned int counter;
     static int fd = -1;
     if (!str) return ~0u;
+    NTSTATUS pst = 0;
+    if (size && !tt_probe_read_range(str, size, &pst)) return ~0u;
     char tag[64];
     int tl = 0;
     if (ctx == ~0u) tl = 0;
     else if (ctx) tl = snprintf(tag, sizeof tag, " (end_ctx=%u)", ctx);
     else { ctx = __atomic_add_fetch(&counter, 1, __ATOMIC_SEQ_CST); tl = snprintf(tag, sizeof tag, " (begin_ctx=%u)", ctx); }
+    if (tl > 0 && size < (unsigned)tl) return ~0u;
     size_t len = strnlen(str, size);
     if (tl > 0) {
-        if (size < (unsigned)tl) return ~0u;
-        if (len + tl > size) len = size - tl;
+        if (len + (size_t)tl > size) len = size - (size_t)tl;
+        if (!tt_probe_write_range(str + len, (size_t)tl, &pst)) return ~0u;
         memcpy(str + len, tag, (size_t)tl);
-        len += tl;
+        len += (size_t)tl;
     }
     int f = __atomic_load_n(&fd, __ATOMIC_ACQUIRE);
     if (f == -1) {

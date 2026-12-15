@@ -1177,10 +1177,13 @@ static LONG WINAPI iret_tf_veh(EXCEPTION_POINTERS *ep)
 static int misaligned_context_calls(void)
 {
     int ok = 1;
-    /* GetProcAddress wine-name path AND slow/normal path (gpa_slow spills xmm6..15) with misaligned RSP */
+    /* GetProcAddress wine-name path (denied wglWine* AND public __wine_*) AND slow/normal path with misaligned RSP */
     HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE ogl = LoadLibraryA("opengl32.dll");
     void *gpa = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetProcAddress");
-    if (call_misaligned(gpa, (ULONG_PTR)nt, (ULONG_PTR)"__wine_get_unix_env", 0, 0) != NULL) ok = 0;
+    if (!ogl || call_misaligned(gpa, (ULONG_PTR)ogl, (ULONG_PTR)"wglWineExportDmaBufWINE", 0, 0) != NULL) ok = 0;
+    if (call_misaligned(gpa, (ULONG_PTR)nt, (ULONG_PTR)"__wine_get_unix_env", 0, 0) == NULL) ok = 0;
+    if (ogl) FreeLibrary(ogl);
     if (call_misaligned(gpa, (ULONG_PTR)nt, (ULONG_PTR)"NtClose", 0, 0) == NULL) ok = 0;
     void *gmha = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetModuleHandleA");
     if (call_misaligned(gmha, (ULONG_PTR)"kernel32.dll", 0, 0, 0) == NULL) ok = 0;

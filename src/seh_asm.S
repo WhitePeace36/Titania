@@ -707,8 +707,8 @@ tt_gpa_wine_entry:
     .popsection
 .endm
 
-/* FARPROC WINAPI tt_gpa_entry64(HMODULE rcx, LPCSTR rdx): GetProcAddress (loader_api.cpp): internal Wine names
- * starting with "__wine_" or "wglWine" go to tt_gpa_wine_entry with the caller's registers; public Wine APIs and
+/* FARPROC WINAPI tt_gpa_entry64(HMODULE rcx, LPCSTR rdx): GetProcAddress (loader_api.cpp): gated opengl32
+ * names starting with "wglWine" go to tt_gpa_wine_entry with the caller's registers; public Wine APIs and
  * everything else go to tt_GetProcAddress. Byte compares: the name may end at the end of a page; tt_peek_table
  * catches unreadable pointers or page-edge faults and forwards to tt_GetProcAddress -> gpa_slow.
  * Needed because -mincoming-stack-boundary=3 prevents musttail. */
@@ -719,23 +719,7 @@ tt_gpa_entry64:
     shrq $16, %rax
     jz .Lgpa64_fallback                /* an ordinal */
     movq %rdx, %rax
-    GPA_CMPB $'_', (%rax), .Lgpa64_fallback
-    jne 2f
-    GPA_CMPB $'_', 1(%rax), .Lgpa64_fallback
-    jne .Lgpa64_fallback
-    GPA_CMPB $'w', 2(%rax), .Lgpa64_fallback
-    jne .Lgpa64_fallback
-    GPA_CMPB $'i', 3(%rax), .Lgpa64_fallback
-    jne .Lgpa64_fallback
-    GPA_CMPB $'n', 4(%rax), .Lgpa64_fallback
-    jne .Lgpa64_fallback
-    GPA_CMPB $'e', 5(%rax), .Lgpa64_fallback
-    jne .Lgpa64_fallback
-    GPA_CMPB $'_', 6(%rax), .Lgpa64_fallback
-    je tt_gpa_wine_entry
-.Lgpa64_fallback:
-    jmp tt_GetProcAddress
-2:  GPA_CMPB $'w', (%rax), .Lgpa64_fallback     /* "wglWine": Proton's GL dmabuf channel (opengl32) */
+    GPA_CMPB $'w', (%rax), .Lgpa64_fallback     /* "wglWine": Proton's GL dmabuf channel (opengl32) */
     jne .Lgpa64_fallback
     GPA_CMPB $'g', 1(%rax), .Lgpa64_fallback
     jne .Lgpa64_fallback
@@ -749,6 +733,7 @@ tt_gpa_entry64:
     jne .Lgpa64_fallback
     GPA_CMPB $'e', 6(%rax), .Lgpa64_fallback
     je tt_gpa_wine_entry
+.Lgpa64_fallback:
     jmp tt_GetProcAddress
 
 /* ntdll!__chkstk (x86-64): RAX = stack frame size to probe before caller's `sub rsp, rax`.
@@ -1223,8 +1208,8 @@ tt_gpa_wine_entry:
     .popsection
 .endm
 
-/* FARPROC __stdcall tt_gpa_entry32(HMODULE, LPCSTR name): GetProcAddress (loader_api.cpp): internal Wine names
- * starting with "__wine_" or "wglWine" go to tt_gpa_wine_entry with the caller's registers; public Wine APIs and
+/* FARPROC __stdcall tt_gpa_entry32(HMODULE, LPCSTR name): GetProcAddress (loader_api.cpp): gated opengl32
+ * names starting with "wglWine" go to tt_gpa_wine_entry with the caller's registers; public Wine APIs and
  * everything else go to tt_GetProcAddress. Byte compares: the name may end at the end of a page; tt_peek_table
  * catches unreadable pointers or page-edge faults and forwards to tt_GetProcAddress -> gpa_slow. */
     .globl tt_gpa_entry32
@@ -1233,23 +1218,7 @@ tt_gpa_entry32:
     movl 8(%esp), %eax
     cmpl $0xffff, %eax
     jbe .Lgpa32_fallback               /* an ordinal */
-    GPA_CMPB32 $'_', (%eax), .Lgpa32_fallback
-    jne 2f
-    GPA_CMPB32 $'_', 1(%eax), .Lgpa32_fallback
-    jne .Lgpa32_fallback
-    GPA_CMPB32 $'w', 2(%eax), .Lgpa32_fallback
-    jne .Lgpa32_fallback
-    GPA_CMPB32 $'i', 3(%eax), .Lgpa32_fallback
-    jne .Lgpa32_fallback
-    GPA_CMPB32 $'n', 4(%eax), .Lgpa32_fallback
-    jne .Lgpa32_fallback
-    GPA_CMPB32 $'e', 5(%eax), .Lgpa32_fallback
-    jne .Lgpa32_fallback
-    GPA_CMPB32 $'_', 6(%eax), .Lgpa32_fallback
-    je tt_gpa_wine_entry
-.Lgpa32_fallback:
-    jmp tt_GetProcAddress
-2:  GPA_CMPB32 $'w', (%eax), .Lgpa32_fallback   /* "wglWine": Proton's GL dmabuf channel (opengl32) */
+    GPA_CMPB32 $'w', (%eax), .Lgpa32_fallback   /* "wglWine": Proton's GL dmabuf channel (opengl32) */
     jne .Lgpa32_fallback
     GPA_CMPB32 $'g', 1(%eax), .Lgpa32_fallback
     jne .Lgpa32_fallback
@@ -1263,6 +1232,7 @@ tt_gpa_entry32:
     jne .Lgpa32_fallback
     GPA_CMPB32 $'e', 6(%eax), .Lgpa32_fallback
     je tt_gpa_wine_entry
+.Lgpa32_fallback:
     jmp tt_GetProcAddress
 
 /* ntdll!_chkstk and ntdll!_alloca_probe (i386): EAX = bytes to allocate on the stack.

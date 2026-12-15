@@ -431,8 +431,8 @@ static bool addr_in_titania(const void *p)
 {
     return (const char *)p >= __executable_start && (const char *)p < _end;
 }
-/* Public Wine APIs are listed in ntdll/kernel32 export directories; internal Proton/Wine plumbing
- * (other __wine_*, opengl32's wglWine*, and any non-public wine_* helpers) stay omitted from export directories. */
+/* Standard Wine/Proton exports listed in ntdll/kernel32/imm32 export directories; Proton's internal
+ * opengl32 wglWine* helpers (and any non-public wine_* names) stay omitted from export directories. */
 static bool is_public_wine_export(const char *n)
 {
     return !strcmp(n, "wine_get_version") ||
@@ -443,7 +443,16 @@ static bool is_public_wine_export(const char *n)
            !strcmp(n, "wine_get_unix_file_name") ||
            !strcmp(n, "wine_get_dos_file_name") ||
            !strcmp(n, "__wine_unix_call") ||
-           !strcmp(n, "__wine_unix_call_dispatcher");
+           !strcmp(n, "__wine_unix_call_dispatcher") ||
+           !strcmp(n, "__wine_dbg_get_channel_flags") ||
+           !strcmp(n, "__wine_dbg_strdup") ||
+           !strcmp(n, "__wine_dbg_output") ||
+           !strcmp(n, "__wine_dbg_header") ||
+           !strcmp(n, "__wine_dbg_write") ||
+           !strcmp(n, "__wine_dbg_ftrace") ||
+           !strcmp(n, "__wine_get_unix_env") ||
+           !strcmp(n, "__wine_set_unix_env") ||
+           !strcmp(n, "__wine_ime_wnd_proc");
 }
 static bool wine_internal_name(const char *n)
 {

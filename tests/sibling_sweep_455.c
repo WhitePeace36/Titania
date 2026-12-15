@@ -501,11 +501,16 @@ static void test_loader_parity(void)
     ldr_g_t   pLdrG   = (ldr_g_t)(void *)GetProcAddress(nt, "LdrGetDllHandle");
     ldr_un_t  pLdrUn  = (ldr_un_t)(void *)GetProcAddress(nt, "LdrUnloadDll");
     CHECK(pRfer && pLdrGex && pLdrG && pLdrUn);
+    HMODULE ogl_r = LoadLibraryA("opengl32.dll");
+    CHECK(ogl_r != NULL);
     SetLastError(0x13572468u);
-    CHECK(pRfer(nt, "__wine_get_unix_env") == NULL);
-    CHECK(pRfer(nt, "__wine_dbg_output") == NULL);
+    CHECK(pRfer(ogl_r, "wglWineExportDmaBufWINE") == NULL);
+    CHECK(pRfer(nt, "__wine_get_unix_env") != NULL);
+    CHECK(pRfer(nt, "__wine_dbg_output") != NULL);
+    CHECK(pRfer(nt, "__wine_dbg_write") != NULL);
     CHECK(pRfer(nt, "__wine_unix_call") != NULL);
     CHECK(pRfer(nt, "__wine_unix_call_dispatcher") != NULL);
+    if (ogl_r) FreeLibrary(ogl_r);
     CHECK(pRfer(nt, "wine_get_version") != NULL);
     CHECK(pRfer(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name") != NULL);
     CHECK(pRfer(nt, "NtClose") != NULL);

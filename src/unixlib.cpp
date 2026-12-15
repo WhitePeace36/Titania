@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include <mutex>
 #include <string>
+#include <climits>
 #include <vector>
 
 std::vector<std::string> tt_proton_wine_dirs(void);   /* proton.cpp */
@@ -447,12 +448,13 @@ HOST int __wine_dbg_output(const char *str)
 HOST int __wine_dbg_header(int cls, wine_debug_channel *ch, const char *function)
 {
     static const char *const names[] = { "fixme", "err", "warn", "trace" };
+    if ((unsigned)cls >= 4) return -1;
     if (!(__wine_dbg_get_channel_flags(ch) & (1 << cls))) return -1;
     if (dbg_len) return 0;   /* the thread is inside a line: no header, as in Wine */
     char buf[160];
     char name[16] = { 0 };
     if (ch) memcpy(name, ch->name, 15);
-    int n = snprintf(buf, sizeof buf, "%04x:%04x:%s:%s:%s ", (unsigned)getpid(), (unsigned)gettid(), cls >= 0 && cls < 4 ? names[cls] : "?",
+    int n = snprintf(buf, sizeof buf, "%04x:%04x:%s:%s:%s ", (unsigned)getpid(), (unsigned)gettid(), names[cls],
                      name, function ? function : "");
     return __wine_dbg_output(buf) ? n : 0;
 }
@@ -487,12 +489,59 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
 
 /* the same for PE code (ntdll's Wine-named exports: DXVK and VKD3D-Proton log through __wine_dbg_output instead of
  * writing <exe>_d3d11.log files, winecrt0 in Proton's DLLs uses all four; Wine declares them __cdecl) */
-static CDECL unsigned char tt___wine_dbg_get_channel_flags(wine_debug_channel *ch) { return __wine_dbg_get_channel_flags(ch); }
-static CDECL const char *tt___wine_dbg_strdup(const char *str) { return __wine_dbg_strdup(str); }
-static CDECL int tt___wine_dbg_output(const char *str) { return __wine_dbg_output(str); }
-static CDECL int tt___wine_dbg_header(int cls, wine_debug_channel *ch, const char *function) { return __wine_dbg_header(cls, ch, function); }
+static CDECL unsigned char tt___wine_dbg_get_channel_flags(wine_debug_channel *ch)
+{
+    NTSTATUS pst = 0;
+    if (!ch || !tt_probe_read_range(ch, sizeof *ch, &pst)) return 0;
+    unsigned char fl = ch->flags;
+    if (fl & (1 << DBCL_INIT)) {
+        char name[16]; memcpy(name, ch->name, 15); name[15] = 0;
+        fl = channel_flags(name);
+        if (tt_probe_write_range(&ch->flags, 1, &pst)) ch->flags = fl;
+    }
+    return fl;
+}
+static CDECL const char *tt___wine_dbg_strdup(const char *str)
+{
+    if (!str || !tt_safe_cstrnlen(str, 32768, nullptr)) return "(null)";
+    return __wine_dbg_strdup(str);
+}
+static CDECL int tt___wine_dbg_output(const char *str)
+{
+    if (!str || !tt_safe_cstrnlen(str, 65536, nullptr)) return 0;
+    return __wine_dbg_output(str);
+}
+static CDECL int tt___wine_dbg_header(int cls, wine_debug_channel *ch, const char *function)
+{
+    static const char *const names[] = { "fixme", "err", "warn", "trace" };
+    if ((unsigned)cls >= 4) return -1;
+    if (!(tt___wine_dbg_get_channel_flags(ch) & (1 << cls))) return -1;
+    if (dbg_len) return 0;
+    const char *fn = (function && tt_safe_cstrnlen(function, 4096, nullptr)) ? function : "";
+    char buf[160];
+    char name[16] = { 0 };
+    if (ch) memcpy(name, ch->name, 15);
+    int n = snprintf(buf, sizeof buf, "%04x:%04x:%s:%s:%s ", (unsigned)getpid(), (unsigned)gettid(), names[cls], name, fn);
+    return __wine_dbg_output(buf) ? n : 0;
+}
+static WINAPI int tt___wine_dbg_write(const char *str, unsigned int len)
+{
+    if (!len) return 0;
+    if (!str) return -1;
+    if (len > (unsigned int)INT_MAX) len = (unsigned int)INT_MAX;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(str, len, &pst)) return -1;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = write(2, str + done, len - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return done ? (int)done : -1;
+        done += (size_t)w;
+    }
+    return (int)done;
+}
 
 TT_EXPORTS("ntdll", unixlib,
     TT_X(__wine_dbg_get_channel_flags), TT_X(__wine_dbg_strdup), TT_X(__wine_dbg_output), TT_X(__wine_dbg_header),
-    TT_X(__wine_unix_call), { "__wine_unix_call_dispatcher", (void *)&dispatcher_ptr }, TT_X(NtCallbackReturn),
-    { "ZwCallbackReturn", (void *)tt_NtCallbackReturn })
+    TT_X(__wine_dbg_write), TT_X(__wine_unix_call), { "__wine_unix_call_dispatcher", (void *)&dispatcher_ptr },
+    TT_X(NtCallbackReturn), { "ZwCallbackReturn", (void *)tt_NtCallbackReturn })

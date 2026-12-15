@@ -527,17 +527,21 @@ static void test_delayload_and_loader(void)
     FARPROC p2 = GetProcAddress(k32, "GetCurrentProcessId");
     CHECK(p1 != NULL && p1 == p2, "GetProcAddressForCaller match");
     CHECK(pGPAFC(k32, (LPCSTR)(uintptr_t)0x12340000u, NULL) == NULL && GetLastError() == ERROR_NOACCESS, "GetProcAddressForCaller bad ptr");
-    /* M4: __wine_* anti-cheat caller gate must NOT be bypassed by GetProcAddressForCaller */
+    /* M4: gated wglWine* caller gate must NOT be bypassed by GetProcAddressForCaller */
+    HMODULE ogl = LoadLibraryA("opengl32.dll");
     SetLastError(0);
-    CHECK(pGPAFC(ntd, "__wine_get_unix_env", (void *)&test_delayload_and_loader) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
-          "M4 GetProcAddressForCaller __wine_* gated");
-    CHECK(pGPAFC(ntd, "__wine_get_unix_env", NULL) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
-          "M4 GetProcAddressForCaller __wine_* gated (NULL caller)");
+    CHECK(ogl && pGPAFC(ogl, "wglWineExportDmaBufWINE", (void *)&test_delayload_and_loader) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
+          "M4 GetProcAddressForCaller wglWine* gated");
+    CHECK(ogl && pGPAFC(ogl, "wglWineExportDmaBufWINE", NULL) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
+          "M4 GetProcAddressForCaller wglWine* gated (NULL caller)");
+    CHECK(pGPAFC(ntd, "__wine_get_unix_env", (void *)&test_delayload_and_loader) != NULL,
+          "GetProcAddressForCaller public __wine_get_unix_env");
 
     HMODULE self = GetModuleHandleA(NULL);
     CHECK(pQOpt(self, "kernel32.dll", "GetCurrentProcessId", 0), "QueryOptionalDelayLoadedAPI present");
-    CHECK(!pQOpt(self, "ntdll.dll", "__wine_get_unix_env", 0) && GetLastError() == ERROR_PROC_NOT_FOUND,
-          "Minor #6 QueryOptionalDelayLoadedAPI __wine_* gated");
+    CHECK(!pQOpt(self, "opengl32.dll", "wglWineExportDmaBufWINE", 0) && GetLastError() == ERROR_PROC_NOT_FOUND,
+          "Minor #6 QueryOptionalDelayLoadedAPI wglWine* gated");
+    if (ogl) FreeLibrary(ogl);
     /* Minor #6 + R2 C1: querying an unloaded builtin (by name & by integer ordinal) must NOT crash or load it */
     if (GetModuleHandleA("version.dll") == NULL) {
         CHECK(pQOpt(self, "version.dll", "GetFileVersionInfoSizeW", 0), "Minor #6 unloaded builtin query ok");

@@ -104,7 +104,9 @@ int main(void)
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     HMODULE kbase = LoadLibraryA("kernelbase.dll");
     HMODULE ogl = LoadLibraryA("opengl32.dll");
-    CHECK(nt && k32 && kbase && ogl);
+    HMODULE imm = LoadLibraryA("imm32.dll");
+    HMODULE u32 = LoadLibraryA("user32.dll");
+    CHECK(nt && k32 && kbase && ogl && imm && u32);
 
     typedef NTSTATUS (WINAPI *ldr_gpa_t)(HMODULE, const ASTR *, ULONG, void **);
     typedef NTSTATUS (WINAPI *ldr_gpa_ex_t)(HMODULE, const ASTR *, ULONG, void **, ULONG);
@@ -117,7 +119,7 @@ int main(void)
     rfer_t pRfer = (rfer_t)(void *)GetProcAddress(nt, "RtlFindExportedRoutineByName");
     CHECK(pLdrGpa && pLdrGpaEx && pLdrGpaCaller && pRfer);
 
-    /* 1. All 9 public Wine APIs resolve via GetProcAddress, LdrGetProcedureAddress*,
+    /* 1. All 18 standard Wine/Proton APIs resolve via GetProcAddress, LdrGetProcedureAddress*,
      *    RtlFindExportedRoutineByName, and in-memory PE EAT with exact pointer identity. */
     static const struct { const char *dll, *name; } pub[] = {
         { "ntdll.dll",    "wine_get_version" },
@@ -127,8 +129,17 @@ int main(void)
         { "ntdll.dll",    "wine_unix_to_nt_file_name" },
         { "ntdll.dll",    "__wine_unix_call" },
         { "ntdll.dll",    "__wine_unix_call_dispatcher" },
+        { "ntdll.dll",    "__wine_dbg_get_channel_flags" },
+        { "ntdll.dll",    "__wine_dbg_strdup" },
+        { "ntdll.dll",    "__wine_dbg_output" },
+        { "ntdll.dll",    "__wine_dbg_header" },
+        { "ntdll.dll",    "__wine_dbg_write" },
+        { "ntdll.dll",    "__wine_dbg_ftrace" },
+        { "ntdll.dll",    "__wine_get_unix_env" },
+        { "ntdll.dll",    "__wine_set_unix_env" },
         { "kernel32.dll", "wine_get_unix_file_name" },
         { "kernel32.dll", "wine_get_dos_file_name" },
+        { "imm32.dll",    "__wine_ime_wnd_proc" },
     };
     for (unsigned i = 0; i < sizeof pub / sizeof pub[0]; i++) {
         HMODULE m = GetModuleHandleA(pub[i].dll);
@@ -160,7 +171,10 @@ int main(void)
             CHECK(eat_has_disk(ndisk, nsz, "wine_unix_to_nt_file_name") == 1);
             CHECK(eat_has_disk(ndisk, nsz, "wine_get_unix_file_name") == 0);
             CHECK(eat_has_disk(ndisk, nsz, "wine_get_dos_file_name") == 0);
-            CHECK(eat_has_disk(ndisk, nsz, "__wine_get_unix_env") == 0);
+            CHECK(eat_has_disk(ndisk, nsz, "__wine_get_unix_env") == 1);
+            CHECK(eat_has_disk(ndisk, nsz, "__wine_set_unix_env") == 1);
+            CHECK(eat_has_disk(ndisk, nsz, "__wine_dbg_output") == 1);
+            CHECK(eat_has_disk(ndisk, nsz, "__wine_dbg_write") == 1);
             CHECK(eat_has_disk(ndisk, nsz, "__wine_unix_call") == 1);
             CHECK(eat_has_disk(ndisk, nsz, "__wine_unix_call_dispatcher") == 1);
             free(ndisk);
@@ -296,14 +310,13 @@ int main(void)
             /* Non-existent / case-sensitive */
             { "ntdll.dll",      "wine_get_nothing" },
             { "ntdll.dll",      "WINE_GET_VERSION" },
-            /* Internal Wine/Proton plumbing stays hidden from normal callers & EAT */
-            { "ntdll.dll",      "__wine_get_unix_env" },
-            { "ntdll.dll",      "__wine_set_unix_env" },
-            { "ntdll.dll",      "__wine_dbg_output" },
+            /* Cross-DLL non-leakage & Proton-only opengl32 wglWine* helpers stay hidden */
             { "kernel32.dll",   "__wine_unix_call" },
             { "kernel32.dll",   "__wine_unix_call_dispatcher" },
+            { "kernel32.dll",   "__wine_get_unix_env" },
             { "kernelbase.dll", "__wine_unix_call" },
             { "kernelbase.dll", "__wine_unix_call_dispatcher" },
+            { "user32.dll",     "__wine_ime_wnd_proc" },
             { "opengl32.dll",   "wglWineDmaBufExportSupportedWINE" },
             { "opengl32.dll",   "wglWineExportDmaBufWINE" },
         };
@@ -364,8 +377,40 @@ int main(void)
         }
     }
 
-    /* 8. Page-edge "__wine_" string without NUL in GetProcAddress must not crash host */
+    /* 8. Page-edge "__wine_" / "wglWine" strings without NUL in GetProcAddress must not crash host,
+     *    and __wine_dbg_write handles empty, valid, and invalid pointers cleanly */
     {
+        int (WINAPI *pDbgWrite)(const char *, unsigned int) =
+            (int (WINAPI *)(const char *, unsigned int))(void *)GetProcAddress(nt, "__wine_dbg_write");
+        int (__cdecl *pDbgHdr)(int, void *, const char *) =
+            (int (__cdecl *)(int, void *, const char *))(void *)GetProcAddress(nt, "__wine_dbg_header");
+        NTSTATUS (WINAPI *pGetEnv)(const char *, char *, unsigned int) =
+            (NTSTATUS (WINAPI *)(const char *, char *, unsigned int))(void *)GetProcAddress(nt, "__wine_get_unix_env");
+        NTSTATUS (WINAPI *pSetEnv)(const char *, const char *) =
+            (NTSTATUS (WINAPI *)(const char *, const char *))(void *)GetProcAddress(nt, "__wine_set_unix_env");
+        unsigned int (WINAPI *pFtrace)(char *, unsigned int, unsigned int) =
+            (unsigned int (WINAPI *)(char *, unsigned int, unsigned int))(void *)GetProcAddress(nt, "__wine_dbg_ftrace");
+        CHECK(pDbgWrite && pDbgHdr && pGetEnv && pSetEnv && pFtrace);
+        if (pDbgWrite) {
+            CHECK(pDbgWrite("", 0) == 0);
+            CHECK(pDbgWrite(NULL, 4) == -1);
+            CHECK(pDbgWrite((const char *)(ULONG_PTR)0x1000, 4) == -1);
+        }
+        if (pDbgHdr) {
+            static const struct { unsigned char flags; char name[15]; } ro_ch = { 0x80, "probe" };
+            CHECK(pDbgHdr(32, (void *)&ro_ch, "fn") == -1);
+            CHECK(pDbgHdr(-1, (void *)&ro_ch, "fn") == -1);
+            CHECK(pDbgHdr(0, (void *)(ULONG_PTR)0x1000, "fn") == -1);
+        }
+        if (pGetEnv && pSetEnv && pFtrace) {
+            CHECK(pSetEnv("TT_PROBE_514_RO", "ok") == ST_SUCCESS);
+            CHECK(pSetEnv("TT_PROBE_514_RO", (const char *)(ULONG_PTR)0x1000) == (NTSTATUS)0xC0000005u);
+            CHECK(pGetEnv((const char *)(ULONG_PTR)0x1000, (char *)(ULONG_PTR)0x1000, 8) == (NTSTATUS)0xC0000005u);
+            CHECK(pGetEnv("TT_PROBE_514_RO", (char *)"readonly", 8) == (NTSTATUS)0xC0000005u);
+            CHECK(pSetEnv("TT_PROBE_514_RO", NULL) == ST_SUCCESS);
+            CHECK(pFtrace((char *)(ULONG_PTR)0x1000, 64, ~0u) == ~0u);
+            CHECK(pFtrace((char *)"ro_ftrace", 64, 1) == ~0u);
+        }
         BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         CHECK(pg != NULL);
         if (pg) {
@@ -374,6 +419,9 @@ int main(void)
             memcpy(pg + 4096 - 7, "__wine_", 7);
             SetLastError(0);
             CHECK(GetProcAddress(nt, (const char *)(pg + 4096 - 7)) == NULL && GetLastError() == ERROR_NOACCESS);
+            memcpy(pg + 4096 - 7, "wglWine", 7);
+            SetLastError(0);
+            CHECK(GetProcAddress(ogl, (const char *)(pg + 4096 - 7)) == NULL && GetLastError() == ERROR_NOACCESS);
             VirtualFree(pg, 0, MEM_RELEASE);
         }
     }

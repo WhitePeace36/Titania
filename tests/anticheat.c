@@ -214,13 +214,17 @@ static void cmd_winever(int on)
     CHECK(!GetProcAddress(k32, "wine_get_version") && GetLastError() == ERROR_PROC_NOT_FOUND);   /* ntdll only */
     CHECK(!GetProcAddress(nt, "WINE_GET_VERSION"));                                               /* names are case-sensitive */
     CHECK(listed(k32, "wine_get_version") == 0);
-    /* Internal __wine_* plumbing stays gated to EOS EAC processes and never listed in EAT */
+    /* Proton-only opengl32 wglWine* helpers stay gated and never listed in EAT; standard Wine/Proton ntdll exports are listed */
+    HMODULE ogl = LoadLibraryA("opengl32.dll");
     SetLastError(0xdeadbeef);
-    FARPROC uenv = GetProcAddress(nt, "__wine_get_unix_env");
-    if (on) CHECK(uenv != NULL);
-    else CHECK(!uenv && GetLastError() == ERROR_PROC_NOT_FOUND);
-    CHECK(listed(nt, "__wine_get_unix_env") == 0 && listed(nt, "__wine_dbg_output") == 0 &&
-          listed(nt, "__wine_unix_call") == 1 && listed(nt, "__wine_unix_call_dispatcher") == 1);
+    FARPROC wglw = ogl ? GetProcAddress(ogl, "wglWineExportDmaBufWINE") : NULL;
+    if (on) CHECK(wglw != NULL);
+    else CHECK(!wglw && GetLastError() == ERROR_PROC_NOT_FOUND);
+    CHECK(ogl && listed(ogl, "wglWineExportDmaBufWINE") == 0);
+    if (ogl) FreeLibrary(ogl);
+    CHECK(listed(nt, "__wine_get_unix_env") == 1 && listed(nt, "__wine_dbg_output") == 1 &&
+          listed(nt, "__wine_dbg_write") == 1 && listed(nt, "__wine_unix_call") == 1 &&
+          listed(nt, "__wine_unix_call_dispatcher") == 1);
 }
 
 /* hooks: the runtime's test hooks (Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp) exist only
