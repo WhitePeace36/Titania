@@ -1283,7 +1283,7 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
         if (p->cArgs > 0) {
@@ -1292,71 +1292,91 @@ public:
                 return E_INVALIDARG;
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        HRESULT hr = DISP_E_MEMBERNOTFOUND;
         switch (id) {
         case 0: /* Item */
             if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
                 if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-                return put_Item(&p->rgvarg[1], &p->rgvarg[0]);
+                hr = put_Item(&p->rgvarg[1], &p->rgvarg[0]);
+                break;
             }
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             if (!res) return S_OK;
-            return get_Item(&p->rgvarg[0], res);
+            hr = get_Item(&p->rgvarg[0], res);
+            break;
         case 1: /* Add */
             if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            return Add(&p->rgvarg[1], &p->rgvarg[0]);
+            hr = Add(&p->rgvarg[1], &p->rgvarg[0]);
+            break;
         case 2: /* Count */ {
             LONG c = 0;
-            HRESULT hr = get_Count(&c);
+            hr = get_Count(&c);
             if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = c; }
-            return hr;
+            break;
         }
         case 3: /* Exists */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            VARIANT_BOOL ex = VARIANT_FALSE;
-            HRESULT hr = Exists(&p->rgvarg[0], &ex);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = ex; }
-            return hr;
+            VARIANT_BOOL exv = VARIANT_FALSE;
+            hr = Exists(&p->rgvarg[0], &exv);
+            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = exv; }
+            break;
         }
         case 4: /* Items */
-            return res ? Items(res) : S_OK;
+            hr = res ? Items(res) : S_OK;
+            break;
         case 5: /* Key */
             if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            return put_Key(&p->rgvarg[1], &p->rgvarg[0]);
+            hr = put_Key(&p->rgvarg[1], &p->rgvarg[0]);
+            break;
         case 6: /* Keys */
-            return res ? Keys(res) : S_OK;
+            hr = res ? Keys(res) : S_OK;
+            break;
         case 7: /* Remove */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            return Remove(&p->rgvarg[0]);
+            hr = Remove(&p->rgvarg[0]);
+            break;
         case 8: /* RemoveAll */
-            return RemoveAll();
+            hr = RemoveAll();
+            break;
         case 9: /* CompareMode */
             if (flags & DISPATCH_PROPERTYPUT_) {
                 if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
                 LONG m = 0;
-                HRESULT hr = variant_to_i4(&p->rgvarg[0], &m);
-                return hr < 0 ? hr : put_CompareMode(m);
+                hr = variant_to_i4(&p->rgvarg[0], &m);
+                if (hr >= 0) hr = put_CompareMode(m);
+                break;
             }
             if (res) {
                 LONG m = 0;
-                HRESULT hr = get_CompareMode(&m);
+                hr = get_CompareMode(&m);
                 if (hr >= 0) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = m; }
-                return hr;
+                break;
             }
             return S_OK;
         case 10: /* HashVal */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            return res ? get_HashVal(&p->rgvarg[0], res) : S_OK;
+            hr = res ? get_HashVal(&p->rgvarg[0], res) : S_OK;
+            break;
         case -4: /* _NewEnum */
             if (res) {
                 IUnknown *en = nullptr;
-                HRESULT hr = _NewEnum(&en);
+                hr = _NewEnum(&en);
                 if (hr >= 0) { tt_VariantInit(res); res->vt = VT_UNKNOWN; res->punkVal = en; }
-                return hr;
+                break;
             }
             return S_OK;
         default:
             return DISP_E_MEMBERNOTFOUND;
         }
+        /* Windows IDispatch::Invoke wraps Scripting.Dictionary COM errors (0x800Axxxx) in DISP_E_EXCEPTION. */
+        if (hr < 0 && ((DWORD)hr & 0xFFFF0000u) == 0x800A0000u) {
+            if (ex && tt_mem_writable(ex, sizeof(EXCEPINFO))) {
+                memset(ex, 0, sizeof(EXCEPINFO));
+                ex->scode = hr;
+            }
+            return (HRESULT)0x80020009 /* DISP_E_EXCEPTION */;
+        }
+        return hr;
     }
 
     HRESULT WINAPI putref_Item(VARIANT *Key, VARIANT *pRetItem) override { return put_Item(Key, pRetItem); }

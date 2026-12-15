@@ -41,6 +41,7 @@ constexpr LONG JET_errInvalidTableId      = -1310;
 constexpr LONG JET_errColumnNotFound      = -1501;
 constexpr LONG JET_errColumnDuplicate     = -1502;
 constexpr LONG JET_errInvalidColumnType   = -1511;
+constexpr LONG JET_errRecordDeleted       = -1017;
 constexpr LONG JET_errNoCurrentRecord     = -1603;
 constexpr LONG JET_errUpdateNotPrepared   = -1607;
 constexpr LONG JET_errFileNotFound        = -1811;
@@ -277,7 +278,10 @@ struct EseCursor {
     std::string table_key;
     bool is_temp = false;
     TableData temp_table;
-    int64_t row_index = -1; /* -1 = before first / invalid */
+    int64_t row_index = -1; /* -1 = before first / after last */
+    bool deleted = false;
+    bool after_last = false;
+    ULONG deleted_rowid = 0;
     bool update_prepared = false;
     ULONG update_mode = 0;
     RowData update_buf;
@@ -1105,6 +1109,20 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
     auto snap = rollback_all ? std::move(ses->tx_stack.front()) : std::move(ses->tx_stack.back());
     if (rollback_all) ses->tx_stack.clear();
     else ses->tx_stack.pop_back();
+    /* Preserve each cursor's current record identity across rollback (Windows ESENT keeps cursor on its row if it still exists). */
+    std::vector<std::pair<EseCursor *, ULONG>> saved_pos;
+    for (auto &ckv : g_cursors) {
+        EseCursor *c = ckv.second.get();
+        if (c->sesid != sesid) continue;
+        ULONG rid = 0;
+        if (c->deleted) {
+            rid = c->deleted_rowid;
+        } else if (c->row_index >= 0) {
+            TableData *t = resolve_cursor_table(c, inst);
+            if (t && (size_t)c->row_index < t->rows.size()) rid = t->rows[(size_t)c->row_index].id;
+        }
+        saved_pos.push_back({ c, rid });
+    }
     for (auto &kv : snap) {
         auto dit = inst->databases.find(kv.first);
         if (dit != inst->databases.end()) {
@@ -1112,12 +1130,37 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
             dit->second->dirty = true;
         }
     }
-    for (auto &ckv : g_cursors) {
-        if (ckv.second->sesid == sesid) {
-            ckv.second->update_prepared = false;
-            ckv.second->row_index = -1;
+    for (auto &sp : saved_pos) {
+        EseCursor *c = sp.first;
+        c->update_prepared = false;
+        TableData *t = resolve_cursor_table(c, inst);
+        int64_t found = -1;
+        if (t && sp.second) {
+            for (size_t i = 0; i < t->rows.size(); i++) {
+                if (t->rows[i].id == sp.second) { found = (int64_t)i; break; }
+            }
+        }
+        if (found >= 0) {
+            c->row_index = found;
+            c->deleted = false;
+            c->after_last = false;
+            c->deleted_rowid = 0;
+        } else if (c->deleted && t) {
+            if (c->row_index > (int64_t)t->rows.size()) c->row_index = (int64_t)t->rows.size();
+        } else {
+            c->row_index = -1;
+            c->deleted = false;
+            c->after_last = false;
+            c->deleted_rowid = 0;
         }
     }
+    return JET_errSuccess;
+}
+
+static inline LONG cursor_row_err(const EseCursor *cur, const TableData *t)
+{
+    if (cur->deleted) return JET_errRecordDeleted;
+    if (cur->row_index < 0 || (size_t)cur->row_index >= t->rows.size()) return JET_errNoCurrentRecord;
     return JET_errSuccess;
 }
 
@@ -1149,8 +1192,7 @@ static WINAPI LONG tt_JetPrepareUpdate(ULONG_PTR sesid, ULONG_PTR tableid, ULONG
         return JET_errSuccess;
     }
     if (prep == JET_prepReplace_ || prep == JET_prepReplaceNoLock_) {
-        if (cur->row_index < 0 || (size_t)cur->row_index >= t->rows.size())
-            return JET_errNoCurrentRecord;
+        if (LONG ce = cursor_row_err(cur, t)) return ce;
         cur->update_prepared = true;
         cur->update_mode = JET_prepReplace_;
         cur->update_buf = t->rows[(size_t)cur->row_index];
@@ -1237,10 +1279,8 @@ static WINAPI LONG tt_JetUpdate(ULONG_PTR sesid, ULONG_PTR tableid, void *pvBook
         cur->update_buf.id = t->next_rowid++;
         rowid = cur->update_buf.id;
         t->rows.push_back(std::move(cur->update_buf));
-        cur->row_index = (int64_t)(t->rows.size() - 1);
     } else {
-        if (cur->row_index < 0 || (size_t)cur->row_index >= t->rows.size())
-            return JET_errNoCurrentRecord;
+        if (LONG ce = cursor_row_err(cur, t)) return ce;
         rowid = t->rows[(size_t)cur->row_index].id;
         cur->update_buf.id = rowid;
         t->rows[(size_t)cur->row_index] = std::move(cur->update_buf);
@@ -1272,10 +1312,30 @@ static WINAPI LONG tt_JetDelete(ULONG_PTR sesid, ULONG_PTR tableid)
     DatabaseData *db = nullptr;
     TableData *t = resolve_cursor_table(cur, inst, &db);
     if (!t) return JET_errInvalidTableId;
-    if (cur->row_index < 0 || (size_t)cur->row_index >= t->rows.size())
-        return JET_errNoCurrentRecord;
-    t->rows.erase(t->rows.begin() + cur->row_index);
-    cur->row_index = -1;
+    if (LONG ce = cursor_row_err(cur, t)) return ce;
+    int64_t del_idx = cur->row_index;
+    ULONG del_id = t->rows[(size_t)del_idx].id;
+    t->rows.erase(t->rows.begin() + del_idx);
+    cur->deleted = true;
+    cur->after_last = false;
+    cur->deleted_rowid = del_id;
+    if (!cur->is_temp) {
+        for (auto &ckv : g_cursors) {
+            EseCursor *oc = ckv.second.get();
+            if (oc == cur || oc->is_temp ||
+                oc->db_key != cur->db_key || oc->table_key != cur->table_key)
+                continue;
+            EseInstance *oc_inst = nullptr;
+            if (!find_session(oc->sesid, &oc_inst) || oc_inst != inst) continue;
+            if (!oc->deleted && oc->row_index == del_idx) {
+                oc->deleted = true;
+                oc->after_last = false;
+                oc->deleted_rowid = del_id;
+            } else if (oc->row_index > del_idx) {
+                oc->row_index--;
+            }
+        }
+    }
     if (db) {
         db->dirty = true;
         if (ses->tx_stack.empty()) save_database_to_disk(*db);
@@ -1296,30 +1356,50 @@ static WINAPI LONG tt_JetMove(ULONG_PTR sesid, ULONG_PTR tableid, LONG cRow, ULO
     EseCursor *cur = cit->second.get();
     TableData *t = resolve_cursor_table(cur, inst);
     if (!t) return JET_errInvalidTableId;
+    if (cRow == 0) return cursor_row_err(cur, t);
     if (t->rows.empty()) {
         cur->row_index = -1;
+        cur->deleted = false;
+        cur->after_last = (cRow > 0 && cRow != JET_MoveFirst_);
         return JET_errNoCurrentRecord;
     }
     int64_t n = (int64_t)t->rows.size();
     if (cRow == JET_MoveFirst_) {
         cur->row_index = 0;
+        cur->deleted = false;
+        cur->after_last = false;
         return JET_errSuccess;
     }
     if (cRow == JET_MoveLast_) {
         cur->row_index = n - 1;
+        cur->deleted = false;
+        cur->after_last = false;
         return JET_errSuccess;
     }
     int64_t target;
-    if (cur->row_index < 0) {
-        target = (cRow > 0) ? (cRow - 1) : (cRow < 0 ? n + cRow : -1);
+    if (cur->deleted) {
+        target = (cRow > 0) ? (cur->row_index + (int64_t)cRow - 1) : (cur->row_index + (int64_t)cRow);
+    } else if (cur->row_index < 0) {
+        if (!cur->after_last)
+            target = (cRow > 0) ? ((int64_t)cRow - 1) : -1;
+        else
+            target = (cRow < 0) ? (n + (int64_t)cRow) : n;
     } else {
         target = cur->row_index + (int64_t)cRow;
     }
-    if (target < 0 || target >= n) {
+    cur->deleted = false;
+    if (target < 0) {
         cur->row_index = -1;
+        cur->after_last = false;
+        return JET_errNoCurrentRecord;
+    }
+    if (target >= n) {
+        cur->row_index = -1;
+        cur->after_last = true;
         return JET_errNoCurrentRecord;
     }
     cur->row_index = target;
+    cur->after_last = false;
     return JET_errSuccess;
 }
 
@@ -1354,8 +1434,7 @@ static WINAPI LONG tt_JetRetrieveColumn(ULONG_PTR sesid, ULONG_PTR tableid, ULON
     if ((grbit & JET_bitRetrieveCopy_) && cur->update_prepared) {
         row = &cur->update_buf;
     } else {
-        if (cur->row_index < 0 || (size_t)cur->row_index >= t->rows.size())
-            return JET_errNoCurrentRecord;
+        if (LONG ce = cursor_row_err(cur, t)) return ce;
         row = &t->rows[(size_t)cur->row_index];
     }
 
@@ -2348,6 +2427,9 @@ static WINAPI LONG tt_JetDupCursor(ULONG_PTR sesid, ULONG_PTR tableid, ULONG_PTR
     nc->is_temp = cit->second->is_temp;
     if (nc->is_temp) nc->temp_table = cit->second->temp_table;
     nc->row_index = cit->second->row_index;
+    nc->deleted = cit->second->deleted;
+    nc->after_last = cit->second->after_last;
+    nc->deleted_rowid = cit->second->deleted_rowid;
     nc->current_index = cit->second->current_index;
     ULONG_PTR h = nc->handle;
     g_cursors[h] = std::move(nc);
@@ -2508,7 +2590,7 @@ static WINAPI LONG tt_JetEscrowUpdate(ULONG_PTR sesid, ULONG_PTR tableid, ULONG 
     DatabaseData *db = nullptr;
     TableData *t = resolve_cursor_table(cit->second.get(), inst, &db);
     if (!t) return JET_errInvalidTableId;
-    if (cit->second->row_index < 0 || (size_t)cit->second->row_index >= t->rows.size()) return JET_errNoCurrentRecord;
+    if (LONG ce = cursor_row_err(cit->second.get(), t)) return ce;
     RowData &row = t->rows[(size_t)cit->second->row_index];
     LONG cur = 0, delta = 0;
     memcpy(&delta, pv, 4);
@@ -2576,6 +2658,8 @@ static WINAPI LONG tt_JetSeek(ULONG_PTR sesid, ULONG_PTR tableid, ULONG grbit)
         for (const auto &kv : t->rows[i].values) {
             if (kv.second == cit->second->key_buf) {
                 cit->second->row_index = (int64_t)i;
+                cit->second->deleted = false;
+                cit->second->after_last = false;
                 cit->second->key_ready = false;
                 return JET_errSuccess;
             }
@@ -2629,7 +2713,8 @@ static WINAPI LONG tt_JetGetBookmark(ULONG_PTR sesid, ULONG_PTR tableid, void *p
         auto cit = g_cursors.find(tableid);
         if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
         TableData *t = resolve_cursor_table(cit->second.get(), inst);
-        if (!t || cit->second->row_index < 0 || (size_t)cit->second->row_index >= t->rows.size()) return JET_errNoCurrentRecord;
+        if (!t) return JET_errNoCurrentRecord;
+        if (LONG ce = cursor_row_err(cit->second.get(), t)) return ce;
         id = t->rows[(size_t)cit->second->row_index].id;
     }
     if (pcbActual) *pcbActual = sizeof(ULONG);
@@ -2652,7 +2737,12 @@ static WINAPI LONG tt_JetGotoBookmark(ULONG_PTR sesid, ULONG_PTR tableid, void *
     TableData *t = resolve_cursor_table(cit->second.get(), inst);
     if (!t) return JET_errInvalidTableId;
     for (size_t i = 0; i < t->rows.size(); i++) {
-        if (t->rows[i].id == id) { cit->second->row_index = (int64_t)i; return JET_errSuccess; }
+        if (t->rows[i].id == id) {
+            cit->second->row_index = (int64_t)i;
+            cit->second->deleted = false;
+            cit->second->after_last = false;
+            return JET_errSuccess;
+        }
     }
     return JET_errRecordNotFound;
 }
@@ -2685,7 +2775,8 @@ static WINAPI LONG tt_JetGetRecordPosition(ULONG_PTR sesid, ULONG_PTR tableid, J
     auto cit = g_cursors.find(tableid);
     if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
     TableData *t = resolve_cursor_table(cit->second.get(), inst);
-    if (!t || cit->second->row_index < 0 || (size_t)cit->second->row_index >= t->rows.size()) return JET_errNoCurrentRecord;
+    if (!t) return JET_errNoCurrentRecord;
+    if (LONG ce = cursor_row_err(cit->second.get(), t)) return ce;
     precpos->cbStruct = sizeof(JET_RECPOS_);
     precpos->centriesLT = (ULONG)cit->second->row_index;
     precpos->centriesInRange = 1;
@@ -2706,6 +2797,8 @@ static WINAPI LONG tt_JetGotoPosition(ULONG_PTR sesid, ULONG_PTR tableid, JET_RE
     ULONG idx = precpos->centriesTotal ? (ULONG)((uint64_t)precpos->centriesLT * t->rows.size() / precpos->centriesTotal) : 0;
     if (idx >= t->rows.size()) idx = (ULONG)(t->rows.size() - 1);
     cit->second->row_index = (int64_t)idx;
+    cit->second->deleted = false;
+    cit->second->after_last = false;
     return JET_errSuccess;
 }
 
@@ -2719,7 +2812,8 @@ static WINAPI LONG tt_JetGetRecordSize(ULONG_PTR sesid, ULONG_PTR tableid, void 
     auto cit = g_cursors.find(tableid);
     if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
     TableData *t = resolve_cursor_table(cit->second.get(), inst);
-    if (!t || cit->second->row_index < 0 || (size_t)cit->second->row_index >= t->rows.size()) return JET_errNoCurrentRecord;
+    if (!t) return JET_errNoCurrentRecord;
+    if (LONG ce = cursor_row_err(cit->second.get(), t)) return ce;
     JET_RECSIZE_ rs = {};
     const RowData &row = t->rows[(size_t)cit->second->row_index];
     for (const auto &kv : row.values) {
