@@ -1036,7 +1036,8 @@ static void fuzz_sc_meta(void)
     ((PFN_NtCreateKey)sc_fn(SC_NtCreateKey, 0))(&root, KEY_ALL_ACCESS, &roa, 0, NULL, REG_OPTION_VOLATILE, &disp0);
 
 #if defined(_WIN64)
-    static const uint32_t bad_ssns[4] = { 0x0F00u, 0x0FFFu, 0x1FFFu, 0x7FFFu };
+    /* Table-0 (ntoskrnl) out-of-range SSNs (bit 12 clear so win32k GUI conversion is not invoked) */
+    static const uint32_t bad_ssns[4] = { 0x0F00u, 0x0F7Fu, 0x0FFEu, 0x0FFFu };
     void *bad_dir[4], *bad_i2e[4];
     for (int i = 0; i < 4; i++) {
         bad_dir[i] = emit_direct_syscall(bad_ssns[i]);
