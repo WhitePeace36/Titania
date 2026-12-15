@@ -167,6 +167,7 @@ static void test_ktmw32(void)
     CHECK(hTx2 != INVALID_HANDLE_VALUE && hTx2 != NULL, "OpenTransaction");
     CloseHandle(hTx2);
 
+    CHECK(!pSetTxInfo(hTx, 7, 3, 5000, (LPWSTR)L"") && GetLastError() == ERROR_BAD_LENGTH, "SetTransactionInformation empty desc -> ERROR_BAD_LENGTH");
     CHECK(pSetTxInfo(hTx, 7, 3, 5000, (LPWSTR)L"UpdatedDesc"), "SetTransactionInformation");
     DWORD outcome = 0, iso = 0, isof = 0, to = 0;
     WCHAR desc[64] = {0};
@@ -183,6 +184,7 @@ static void test_ktmw32(void)
     CHECK(pGetRec(hEn, sizeof(recOut), recOut, &used) && used == 6 && memcmp(recOut, recData, 6) == 0, "GetEnlistmentRecoveryInformation read");
     CHECK(pPrepCmp(hEn, NULL) && pCommCmp(hEn, NULL), "PrepareComplete/CommitComplete");
     CHECK(pCommitTx(hTx), "CommitTransaction");
+    CHECK(!pSetTxInfo(hTx, 0, 0, 1000, (LPWSTR)L"AfterCommit") && GetLastError() == 6701, "SetTransactionInformation after commit -> ERROR_TRANSACTION_NOT_ACTIVE");
 
     /* H1: duplicate UOW GUID rejected while live, reusable after close */
     HANDLE hTxDup = pCreateTx(NULL, &txId, 0, 0, 0, 0, NULL);

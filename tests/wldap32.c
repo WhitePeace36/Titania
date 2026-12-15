@@ -427,6 +427,7 @@ static void test_controls_and_options(void)
     CHECK(ldap_err2stringW(LDAP_SERVER_DOWN) && wcscmp(ldap_err2stringW(LDAP_SERVER_DOWN), L"Server Down") == 0);
     CHECK(LdapMapErrorToWin32(LDAP_SUCCESS) == ERROR_SUCCESS);
     CHECK(LdapMapErrorToWin32(LDAP_SERVER_DOWN) == ERROR_BAD_NET_RESP);
+    CHECK(LdapMapErrorToWin32(LDAP_INVALID_CREDENTIALS) == ERROR_LOGON_FAILURE);
 
     /* Page control create & parse round-trip */
     struct berval ck_in = { 3, "CK1" };

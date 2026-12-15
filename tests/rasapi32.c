@@ -996,8 +996,8 @@ static void test_static(void)
     /* RasValidateEntryName */
     CHECK((r = RasValidateEntryNameW(NULL, L"My VPN")) == 0, "validate a free name: %lu", r);
     CHECK((r = RasValidateEntryNameA(NULL, "My VPN")) == 0, "validate A: %lu", r);
-    const WCHAR *badnames[] = { L"", L".dot", L"   ", L"tab\there" };
-    for (int i = 0; i < 4; i++) CHECK((r = RasValidateEntryNameW(NULL, badnames[i])) == ERROR_INVALID_NAME, "validate bad name %d: %lu", i, r);
+    const WCHAR *badnames[] = { L"", L".dot", L"   ", L"tab\there", L"a\\b" };
+    for (int i = 0; i < 5; i++) CHECK((r = RasValidateEntryNameW(NULL, badnames[i])) == ERROR_INVALID_NAME, "validate bad name %d: %lu", i, r);
     CHECK((r = RasValidateEntryNameW(NULL, NULL)) == ERROR_INVALID_NAME, "validate NULL: %lu", r);
     CHECK((r = RasValidateEntryNameA(NULL, "")) == ERROR_INVALID_NAME, "validate A empty: %lu", r);
     static WCHAR longname[RAS_MaxEntryName + 2];

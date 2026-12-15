@@ -384,8 +384,16 @@ static WINAPI BOOL tt_SetTransactionInformation(HANDLE h, DWORD iso, DWORD isof,
         tt_set_last_error(KTM_ERR_NOACCESS);
         return FALSE;
     }
+    if (desc && dstr.empty()) {
+        tt_set_last_error(24u /* ERROR_BAD_LENGTH */);
+        return FALSE;
+    }
     auto &reg = ktm_reg();
     tt::ScopedLock lk(reg.mu);
+    if (t->state != 0) {
+        tt_set_last_error(KTM_ERR_TRANSACTION_NOT_ACTIVE);
+        return FALSE;
+    }
     t->iso = iso;
     t->isof = isof;
     t->timeout = timeout;

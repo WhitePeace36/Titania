@@ -181,14 +181,15 @@ DWORD book_check(const wstr &book)
     return book.invalid ? ERROR_INVALID_PARAMETER : book_check(book.w);
 }
 
-/* RasValidateEntryName's rules: 1..RAS_MaxEntryName characters, not starting with '.', not blank, no control characters */
+/* RasValidateEntryName's rules: 1..RAS_MaxEntryName characters, not starting with '.', not blank, no control characters or \ / : * ? < > | */
 bool name_valid(const WCHAR *n)
 {
     size_t len = 0;
     if (!n || !tt_safe_cwcsnlen(n, MAX_ENTRY + 1, &len) || !len || n[0] == '.') return false;
     bool blank = true;
     for (size_t i = 0; i < len; i++) {
-        if (n[i] < 0x20) return false;
+        if (n[i] < 0x20 || n[i] == '\\' || n[i] == '/' || n[i] == ':' ||
+            n[i] == '*' || n[i] == '?' || n[i] == '<' || n[i] == '>' || n[i] == '|') return false;
         if (n[i] != ' ' && n[i] != '\t') blank = false;
     }
     return !blank;
