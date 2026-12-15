@@ -175,8 +175,9 @@ static void test_stubs(void)
     printf("stubs\n");
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     CHECK(nt != NULL);
-    /* KUSER_SHARED_DATA.SystemCall: 1 (the stubs take the "int 0x2e" branch, which jumps on to the builtin) */
-    CHECKX(*(volatile ULONG *)0x7FFE0308, 1);
+    /* KUSER_SHARED_DATA.SystemCall: 0 on SUD-enabled hosts (Windows 10/11 native stubs), 1 on fallback */
+    ULONG sc_mode = *(volatile ULONG *)0x7FFE0308;
+    CHECK(sc_mode == 0 || sc_mode == 1);
     static const struct { const char *name; DWORD num; } want[] = {
         { "NtClose", N_CLOSE }, { "ZwClose", N_CLOSE }, { "NtQueryInformationProcess", N_QUERY_PROCESS },
         { "NtAllocateVirtualMemory", N_ALLOC }, { "NtProtectVirtualMemory", 0x50 }, { "NtCreateFile", 0x55 },
@@ -187,7 +188,9 @@ static void test_stubs(void)
         if (!p) continue;
         /* Windows' bytes: mov r10, rcx; mov eax, n; test byte [0x7FFE0308], 1; jne; syscall; ret (Hell's Gate's check) */
         static const unsigned char head[] = { 0x4C, 0x8B, 0xD1, 0xB8 }, mid[] = { 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3 };
+        static const unsigned char tail_win[] = { 0xCD, 0x2E, 0xC3, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 };
         if (memcmp(p, head, 4) || memcmp(p + 8, mid, sizeof mid)) { printf("FAIL: %s: not Windows' stub bytes\n", want[i].name); fails++; }
+        if (sc_mode == 0 && memcmp(p + 21, tail_win, sizeof tail_win)) { printf("FAIL: %s: tail not Windows' int 2e/nop bytes\n", want[i].name); fails++; }
         DWORD n; memcpy(&n, p + 4, 4);
         if (n != want[i].num) { printf("FAIL: %s: number %#lx, want %#lx\n", want[i].name, (unsigned long)n, (unsigned long)want[i].num); fails++; }
         /* the export directory says the same (review 88 M3 for these names: import, GetProcAddress, directory agree) */

@@ -54,6 +54,8 @@ __attribute__((visibility("hidden"))) void *tt_instr_ldr = (void *)tt_LdrInitial
 #ifdef __x86_64__
 extern "C" {
 extern char tt_instr_nt_entry[], tt_KiUserApcDispatcher[], tt_LdrInitializeThunk[];
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_caller __attribute__((tls_model("local-exec")));
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_guest_rsp __attribute__((tls_model("local-exec")));
 WINAPI void tt_instr_kiuser_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR *regs);
 }
 /* active LdrInitializeThunk state on this thread: tt_instr_kiuser_call captures an untouched host resume CONTEXT
@@ -106,6 +108,11 @@ WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int 
 {
     CONTEXT *host_ctx = tt_ldr_init_host;
     if (!host_ctx) return nullptr;
+    if (tt_syscall_on_stack(cur_sp)) {
+        uintptr_t gsp = tt_sud_last_guest_rsp;
+        if (gsp && !tt_syscall_on_stack(gsp)) cur_sp = gsp;
+        else cur_sp = TEB_FIELD(uintptr_t, TEB_DeallocationStack);
+    }
     ULONG_PTR rip, rsp;
     memcpy(&rip, (const uint8_t *)ctx + offsetof(CONTEXT, Rip), sizeof rip);
     memcpy(&rsp, (const uint8_t *)ctx + offsetof(CONTEXT, Rsp), sizeof rsp);
@@ -125,6 +132,11 @@ WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int 
 WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr_t cur_sp, uintptr_t lo, uintptr_t hi)
 {
     if (!tt_ldr_init_host) return;
+    if (tt_syscall_on_stack(cur_sp)) {
+        if (tt_syscall_on_stack(sp) && sp > cur_sp) return;   /* resuming an outer SYSSTACK frame (e.g. APC) stays inside LdrInitializeThunk */
+        uintptr_t gsp = tt_sud_last_guest_rsp;
+        cur_sp = (gsp && !tt_syscall_on_stack(gsp)) ? gsp : lo;
+    }
     /* clear active state if RtlRestoreContext bypasses NtContinue or unwinds out of tt_instr_kiuser_call's frame */
     if (ctx == ldr_init.guest_ctx || !lo || !hi || sp < lo || sp > hi || sp <= cur_sp || sp > ldr_init.frame_sp)
         tt_instr_ldr_clear();
@@ -419,9 +431,12 @@ extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_ds
 void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
-    uintptr_t prev_cur = 0;
-    if (tt_syscall_on_stack(sp)) {
+    uintptr_t prev_cur = 0, prev_caller = 0, prev_gsp = 0;
+    bool on_sys = tt_syscall_on_stack(sp);
+    if (on_sys) {
         prev_cur = tt_sys_stack_cur;
+        prev_caller = tt_sud_last_caller;
+        prev_gsp = tt_sud_last_guest_rsp;
         uintptr_t nxt = (sp - 0x1000u) & ~(uintptr_t)15u;
         if (nxt >= tt_sys_stack_lo && nxt < prev_cur) tt_sys_stack_cur = nxt;
     }
@@ -429,7 +444,11 @@ void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
     tt_seh_apc_enter(&apc_guard);
     tt_instr_kiuser_call(__atomic_load_n(&tt_instr_kuad, __ATOMIC_ACQUIRE), (void *)fn, arg, 0, 0, NULL);
     tt_seh_apc_leave(&apc_guard);
-    if (prev_cur) tt_sys_stack_cur = prev_cur;
+    if (on_sys) {
+        tt_sud_last_caller = prev_caller;
+        tt_sud_last_guest_rsp = prev_gsp;
+        if (prev_cur) tt_sys_stack_cur = prev_cur;
+    }
 }
 /* process.cpp: a new thread's first way into user mode, before its DLL_THREAD_ATTACH calls; regs: its initial Rcx, Rdx,
  * Rip and Rsp in, the ones LdrInitializeThunk continued with out */

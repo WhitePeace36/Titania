@@ -763,12 +763,14 @@ void tt_builtin_images_install(const char *prefix)
 {
     extern bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
     extern bool tt_syscall_stubs_active(void);
+    extern bool tt_syscall_stubs_native(void);
     if (TT_64 && !tt_syscall_stubs_active()) return;
     char p[4096], key[160] = "", have[160] = "";
     struct stat st;
     if (!stat("/proc/self/exe", &st))
-        snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
-                 (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+        snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:n%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+                 (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                 TT_64 && tt_syscall_stubs_native() ? 1 : 0);
     char stamp[4200];
     snprintf(stamp, sizeof stamp, "%s/.titania-images-%d", prefix, TT_64 ? 64 : 32);
     if (key[0]) {

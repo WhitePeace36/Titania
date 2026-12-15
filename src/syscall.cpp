@@ -396,8 +396,9 @@ int tt_syscall_stub_index(int set, const char *name)
 #ifdef __x86_64__
 /* ---- the stubs (x86-64) ---- */
 static const uintptr_t TABLE_PAGE = 0x7FFE1000;
-static bool stubs_on;
+static bool stubs_on, stubs_native, sud_on;
 bool tt_syscall_stubs_active(void) { return stubs_on; }
+bool tt_syscall_stubs_native(void) { return stubs_native; }
 /* the table: one pointer per number of both tables (win32u's at 8 * (W32_BASE + i)), inside KUSER_SHARED_DATA's 64 KiB */
 static const size_t TABLE_SPAN = (8 * (W32_BASE + NW32) + 0xFFF) & ~(size_t)0xFFF;
 static const size_t W32_TABLE_OFF = 8 * W32_BASE;
@@ -415,12 +416,26 @@ void tt_syscall_write_stubs(int set, uint8_t *at)
     memset(at, 0xCC, tt_syscall_stub_span(set));
     for (unsigned i = 0; i < (w32 ? NW32 : NSYS); i++) {
         uint8_t *s = at + i * 32;
-        static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
-                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
-        static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
-        uint32_t n = w32 ? W32_BASE + i : i, slot = (uint32_t)(TABLE_PAGE + 8 * n);
-        if (w32 || sc_list[i].stub) { memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &slot, 4); }
-        else { memcpy(s, plain, sizeof plain); memcpy(s + 1, &n, 4); memcpy(s + 8, &slot, 4); }
+        uint32_t n = w32 ? W32_BASE + i : i;
+        if (stubs_native) {
+            /* Authentic Windows 10/11 x64 stub: syscall; ret; int 0x2e; ret; 8-byte nop (zero host/table jumps). */
+            static const uint8_t head_win[] = {
+                0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0,
+                0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
+                0x75, 0x03, 0x0F, 0x05, 0xC3,
+                0xCD, 0x2E, 0xC3, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00
+            };
+            static const uint8_t plain_win[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };
+            if (w32 || sc_list[i].stub) { memcpy(s, head_win, 32); memcpy(s + 4, &n, 4); }
+            else { memcpy(s, plain_win, sizeof plain_win); memcpy(s + 4, &n, 4); }
+        } else {
+            static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
+                                            0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
+            static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
+            uint32_t slot = (uint32_t)(TABLE_PAGE + 8 * n);
+            if (w32 || sc_list[i].stub) { memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &slot, 4); }
+            else { memcpy(s, plain, sizeof plain); memcpy(s + 1, &n, 4); memcpy(s + 8, &slot, 4); }
+        }
     }
 }
 /* the table's entry for a number without a builtin: the stubs leave the number in eax */
@@ -471,6 +486,15 @@ static void stubs_init(void)
     extern void tt_kuser_put32(size_t off, uint32_t v);
     extern bool tt_kuser_reserved;   /* kernel32.cpp: the 64 KiB at 0x7FFE0000 are ours */
     if (!tt_kuser_page()) return;
+    const char *nat = getenv("TITANIA_NATIVE_STUBS");
+    if (sud_on && (!nat || strcmp(nat, "0"))) {
+        if (tt_kuser_reserved) tt_vm_hide_range((void *)TABLE_PAGE, 0xF000);
+        tt_kuser_put32(0x308, 0);   /* SystemCall = 0 (Windows 10/11): stubs execute syscall -> SUD */
+        unnamed_register();
+        stubs_native = true;
+        stubs_on = true;
+        return;
+    }
     void *p = mmap((void *)TABLE_PAGE, TABLE_SPAN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (tt_kuser_reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), -1, 0);
     if (p != (void *)TABLE_PAGE) {
         if (p != MAP_FAILED) munmap(p, TABLE_SPAN);
@@ -490,6 +514,7 @@ static void stubs_init(void)
 /* populate win32u's table pages once (called under w32_init_lock from tt_win32u_init) */
 static void w32_fill_table_pages(void)
 {
+    if (stubs_native) return;
     pthread_mutex_lock(&table_lock);
     if (stubs_on && !w32_table_filled) {
         void **t = (void **)TABLE_PAGE;
@@ -512,6 +537,12 @@ static void w32_fill_table_pages(void)
 bool tt_syscall_instrument(bool on)
 {
     if (!stubs_on) return false;
+    if (stubs_native) {
+        pthread_mutex_lock(&table_lock);
+        instr_active = on;
+        pthread_mutex_unlock(&table_lock);
+        return true;
+    }
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);
     pthread_mutex_lock(&table_lock);
     void **t = (void **)TABLE_PAGE;
@@ -553,6 +584,7 @@ static __thread uintptr_t tt_sud_rsp[SUD_NEST] __attribute__((tls_model("local-e
 static __thread uintptr_t sud_stk_lo, sud_stk_hi;
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_rsp32 __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_caller __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_guest_rsp __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_scratch __attribute__((tls_model("local-exec")));
@@ -600,12 +632,23 @@ void tt_syscall_stack_unwind(uintptr_t sp)
         tt_sys_stack_cur = top;
     }
 }
+extern uint8_t *tt_ntdll_stubs(void);             /* loader.cpp */
+extern "C" uint8_t *tt_instr_w32_stub_base;       /* instrcb.cpp: win32u's stubs */
 const void *tt_sud_unwrap_caller(const void *ra)
 {
     uintptr_t pc = (uintptr_t)ra;
     if (pc >= (uintptr_t)tt_sud_nt_entry && pc < (uintptr_t)tt_sud_nt_entry_end) {
         uintptr_t c = tt_sud_last_caller;
-        if (c) return (const void *)c;
+        if (c) {
+            uint8_t *nt = tt_ntdll_stubs();
+            uint8_t *w32 = __atomic_load_n(&tt_instr_w32_stub_base, __ATOMIC_ACQUIRE);
+            bool in_stub = (nt && c >= (uintptr_t)nt && c < (uintptr_t)nt + (size_t)NSYS * 32u) ||
+                           (w32 && c >= (uintptr_t)w32 && c < (uintptr_t)w32 + (size_t)NW32 * 32u);
+            uintptr_t gsp = tt_sud_last_guest_rsp;
+            void *ret = nullptr;
+            if (in_stub && gsp && tt_peek_ptr((const void *)gsp, &ret) && ret) return ret;
+            return (const void *)c;
+        }
     }
     return ra;
 }
@@ -645,11 +688,16 @@ __asm__(".pushsection .text\n"
         "    movaps %xmm4, 0x40(%rsp)\n"         /* -0x68(%rbp) */
         "    movaps %xmm5, 0x50(%rsp)\n"         /* -0x58(%rbp) */
         "    cld\n"                              /* System V / Win64 ABI requires DF=0 before C calls */
-        "    movq tt_instr_callback(%rip), %r10\n"
-        "    movq %r10, -0x40(%rbp)\n"           /* snapshot pre-syscall cb: NULL->non-NULL install does not invoke cb */
         "    movq %r11, %fs:tt_sud_last_caller@tpoff\n"
+        "    movq 8(%rbp), %r10\n"
+        "    movq %r10, %fs:tt_sud_last_guest_rsp@tpoff\n"
         "    movl %eax, %r10d\n"
         "    andl $0x1FFF, %r10d\n"              /* bit 12: the second table (win32k, win32u's numbers) */
+        "    movq tt_instr_callback(%rip), %r11\n"
+        "    cmpl $0x5A, %r10d\n"                /* NtQuerySystemTime is user-mode on Windows: no instr callback */
+        "    jne 15f\n"
+        "    xorl %r11d, %r11d\n"
+        "15: movq %r11, -0x40(%rbp)\n"           /* snapshot pre-syscall cb: NULL->non-NULL install does not invoke cb */
         "    cmpb $0, tt_trace_syscalls(%rip)\n"
         "    jz 11f\n"
         "    movq %r10, -0x38(%rbp)\n"           /* sud_trace_rec.num */
@@ -706,6 +754,8 @@ __asm__(".pushsection .text\n"
         "    movq -0x10(%rbp), %rax\n"           /* restore exact return value */
         "12: movq 32(%rbp), %r10\n"              /* prev_sud_last_caller */
         "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
+        "    movq 64(%rbp), %r10\n"              /* prev_sud_last_guest_rsp */
+        "    movq %r10, %fs:tt_sud_last_guest_rsp@tpoff\n"
         "    movaps -0xA8(%rbp), %xmm0\n"
         "    movaps -0x98(%rbp), %xmm1\n"
         "    movaps -0x88(%rbp), %xmm2\n"
@@ -839,7 +889,6 @@ __asm__(".pushsection .text\n"
         ".size tt_sud_host_entry32, .-tt_sud_host_entry32\n"
         ".popsection\n");
 
-static bool sud_on;
 static uintptr_t sud_lo, sud_len;     /* the range the kernel lets through: libc's code */
 static uintptr_t vdso_lo, vdso_len;   /* the vDSO's code */
 static uintptr_t sud_restorer;        /* libc's __restore_rt */
@@ -1321,7 +1370,7 @@ void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
     frame[4] = (uintptr_t)g[REG_RCX];
     frame[5] = (uintptr_t)g[REG_R11];
     frame[6] = is_int2e ? 1u : 0u;
-    frame[7] = 0;
+    frame[7] = tt_sud_last_guest_rsp;
     if (!is_int2e) g[REG_RCX] = g[REG_R10];   /* syscall stub's "mov r10, rcx"; int 0x2e already takes arg 1 in RCX */
     g[REG_RSP] = (greg_t)(uintptr_t)frame;
     g[REG_R11] = (greg_t)resume;
@@ -1343,14 +1392,12 @@ bool tt_syscall_step_exit(void *ucv)
     else return false;
     return true;
 }
-extern uint8_t *tt_ntdll_stubs(void);             /* loader.cpp */
-extern "C" uint8_t *tt_instr_w32_stub_base;       /* instrcb.cpp: win32u's stubs */
 bool tt_syscall_step_stub(void *ucv)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
     uint32_t n = (uint32_t)g[REG_RAX], idx = n;
     uint8_t *base;
-    if (!stubs_on) return false;
+    if (!stubs_on || stubs_native) return false;
     if (n < NSYS) { if (!sc_list[n].stub) return false; base = tt_ntdll_stubs(); }
     else if (n >= W32_BASE && n - W32_BASE < NW32) { idx = n - W32_BASE; base = __atomic_load_n(&tt_instr_w32_stub_base, __ATOMIC_ACQUIRE); }
     else return false;
@@ -1405,6 +1452,7 @@ void tt_self_context_leave(tt_self_context *self, uint64_t rax)
         uintptr_t *f = (uintptr_t *)self->raw_frame;
         if (tt_trace_syscalls) { f[-2] = (uintptr_t)rax; tt_syscall_trace_log((const sud_trace_rec *)&f[-7], (const void *)f[2]); }
         tt_sud_last_caller = f[4];
+        tt_sud_last_guest_rsp = f[8];
     }
     /* the call returns like every system call: through the instrumentation callback when one is set (r10 = where
      * the thread goes on), unlike NtContinue */
@@ -1759,6 +1807,7 @@ int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *) { return 0; }
 bool tt_signal_host_chain(int, siginfo_t *, void *) { return false; }
 bool tt_signal_foreign(int, siginfo_t *, void *) { return false; }
 bool tt_syscall_dispatch_active(void) { return false; }
+bool tt_syscall_stubs_native(void) { return false; }
 bool tt_syscall_instrument(bool) { return false; }
 const void *tt_sud_unwrap_caller(const void *ra) { return ra; }
 /* (no longjmp of the executable's own on i386: libc's) */
@@ -1772,8 +1821,8 @@ void tt_syscall_init(const char *exe)
     tt_trace_syscalls = (tr && tr[0] && strcmp(tr, "0") != 0) ? 1 : 0;
     table_init();
 #ifdef __x86_64__
-    stubs_init();
     sud_init(exe);
+    stubs_init();
 #else
     (void)exe;
 #endif

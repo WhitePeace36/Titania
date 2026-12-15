@@ -132,6 +132,8 @@ int main(void)
             if ((DWORD)(ULONG_PTR)sp->UniqueProcessId == mypid) {
                 saw_self = 1;
                 CHECK(sp->CreateTime != 0, "SPI process CreateTime non-zero");
+                CHECK(sp->VmCounters[4] > 0 && sp->VmCounters[1] > 0 && sp->WorkingSetPrivateSize >= 0,
+                      "SPI self WorkingSetSize/VirtualSize non-zero");
                 const STI_ *ts = (const STI_ *)(p + sizeof(SPI_));
                 for (ULONG i = 0; i < sp->NumberOfThreads; i++) {
                     DWORD tid = (DWORD)(ULONG_PTR)ts[i].UniqueThread;

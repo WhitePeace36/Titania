@@ -799,15 +799,23 @@ static DWORD WINAPI start_after_bypass(void *p)
     return (DWORD)(ULONG_PTR)p + 0x50;
 }
 
-/* Nested APC inside LdrInitializeThunk hook (verifies nested NtContinue is not misclassified) */
+/* Nested APC inside LdrInitializeThunk hook (verifies nested NtContinue is not misclassified,
+ * both via SleepEx and via direct ntdll!NtTestAlert on SYSSTACK under native SUD stubs) */
 static volatile LONG nested_apc_hits;
+static volatile int nested_apc_use_nttestalert;
 static void WINAPI nested_apc_fn(ULONG_PTR a) { if (a == 0x5A) InterlockedIncrement(&nested_apc_hits); }
 static void WINAPI hook_ldr_nested_apc(CONTEXT *ctx)
 {
     hook_hits[0]++;
     hook_unhook(0);
     QueueUserAPC(nested_apc_fn, GetCurrentThread(), 0x5A);
-    SleepEx(0, TRUE);
+    if (nested_apc_use_nttestalert) {
+        typedef LONG (WINAPI *ta_fn)(void);
+        ta_fn pTa = (ta_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTestAlert");
+        if (pTa) pTa();
+    } else {
+        SleepEx(0, TRUE);
+    }
     CONTEXT copy = *ctx;
     copy.Rcx = (DWORD64)(ULONG_PTR)start_tls;
     copy.Rdx = 44;
@@ -933,15 +941,19 @@ static void test_hooks_robustness(void)
     CHECK(bypass_ntcont_resumed == 1);
     CHECK(tls_attach_count == attach_before);   /* bypassed LdrInitializeThunk skipped DLL_THREAD_ATTACH */
 
-    /* Nested APC inside LdrInitializeThunk hook + stack copy forward */
-    attach_before = tls_attach_count;
-    nested_apc_hits = 0; tls_magic_ok = 0;
-    CHECK(hook_set(0, "LdrInitializeThunk", (void (*)(void))hook_ldr_nested_apc));
-    CHECKX(hook_run(start_a, 5), 344);
-    CHECK(hook_hits[0] == 1);
-    CHECK(nested_apc_hits == 1);
-    CHECK(tls_attach_count == attach_before + 1);
-    CHECK(tls_magic_ok == 1);
+    /* Nested APC inside LdrInitializeThunk hook + stack copy forward (SleepEx and NtTestAlert on SYSSTACK) */
+    for (int ta = 0; ta <= 1; ta++) {
+        attach_before = tls_attach_count;
+        nested_apc_hits = 0; tls_magic_ok = 0;
+        nested_apc_use_nttestalert = ta;
+        CHECK(hook_set(0, "LdrInitializeThunk", (void (*)(void))hook_ldr_nested_apc));
+        CHECKX(hook_run(start_a, 5), 344);
+        CHECK(hook_hits[0] == 1);
+        CHECK(nested_apc_hits == 1);
+        CHECK(tls_attach_count == attach_before + 1);
+        CHECK(tls_magic_ok == 1);
+    }
+    nested_apc_use_nttestalert = 0;
 
     /* Breakpoint at the entry %rsp = ldr_init.frame_sp - 8 (zero-push callback at LdrInitializeThunk entry),
      * resumed both via EXCEPTION_CONTINUE_EXECUTION and via VEH NtContinue(ep->ContextRecord, FALSE) */

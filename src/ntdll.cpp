@@ -2489,6 +2489,78 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             NTSTATUS pst = 0;
             if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
         }
+        long clk_tck = sysconf(_SC_CLK_TCK);
+        if (clk_tck <= 0) clk_tck = 100;
+        long pg_sz = sysconf(_SC_PAGESIZE);
+        if (pg_sz <= 0) pg_sz = 4096;
+        auto clamp_sz = [](uint64_t v) -> SIZE_T { return v > ~(SIZE_T)0 ? ~(SIZE_T)0 : (SIZE_T)v; };
+        auto read_proc = [](const char *path, char *out, size_t cap) -> bool {
+            int fd;
+            do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            if (fd < 0) return false;
+            size_t tot = 0;
+            while (tot + 1 < cap) {
+                ssize_t nr = read(fd, out + tot, cap - 1 - tot);
+                if (nr < 0) { if (errno == EINTR) continue; break; }
+                if (nr == 0) break;
+                tot += (size_t)nr;
+            }
+            close(fd);
+            out[tot] = 0;
+            return tot > 0;
+        };
+        auto fill_proc_stats = [&](DWORD pid, SYS_PROC_INFO_ &spi) {
+            char pbuf[64], sbuf[1024];
+            snprintf(pbuf, sizeof pbuf, "/proc/%u/stat", (unsigned)pid);
+            if (read_proc(pbuf, sbuf, sizeof sbuf)) {
+                const char *rp = strrchr(sbuf, ')');
+                if (rp && rp[1] == ' ') {
+                    unsigned long long minflt = 0, majflt = 0, utime = 0, stime = 0, vsize = 0;
+                    long long rss = 0;
+                    const char *q = rp + 2;
+                    for (int f = 3; f <= 24 && *q; f++) {
+                        while (*q == ' ') q++;
+                        char *e = nullptr;
+                        if (f == 10) minflt = strtoull(q, &e, 10);
+                        else if (f == 12) majflt = strtoull(q, &e, 10);
+                        else if (f == 14) utime = strtoull(q, &e, 10);
+                        else if (f == 15) stime = strtoull(q, &e, 10);
+                        else if (f == 23) vsize = strtoull(q, &e, 10);
+                        else if (f == 24) rss = strtoll(q, &e, 10);
+                        while (*q && *q != ' ') q++;
+                    }
+                    uint64_t ut100 = (uint64_t)utime * (10000000ULL / (uint64_t)clk_tck);
+                    uint64_t st100 = (uint64_t)stime * (10000000ULL / (uint64_t)clk_tck);
+                    spi.UserTime = (LONGLONG)ut100;
+                    spi.KernelTime = (LONGLONG)st100;
+                    spi.CycleTime = (ut100 + st100) * 300ULL;
+                    spi.HardFaultCount = (ULONG)majflt;
+                    uint64_t ws64 = rss > 0 ? (uint64_t)rss * (uint64_t)pg_sz : 0;
+                    SIZE_T ws = clamp_sz(ws64), vs = clamp_sz(vsize);
+                    spi.VmCounters[0] = vs; /* PeakVirtualSize */
+                    spi.VmCounters[1] = vs; /* VirtualSize */
+                    spi.VmCounters[2] = (SIZE_T)(ULONG)(minflt + majflt); /* PageFaultCount */
+                    spi.VmCounters[3] = ws; /* PeakWorkingSetSize */
+                    spi.VmCounters[4] = ws; /* WorkingSetSize */
+                    spi.VmCounters[9] = ws; /* PagefileUsage */
+                    spi.VmCounters[10] = ws; /* PeakPagefileUsage */
+                    spi.VmCounters[11] = ws; /* PrivatePageCount */
+                    spi.WorkingSetPrivateSize = (LONGLONG)ws64;
+                }
+            }
+            snprintf(pbuf, sizeof pbuf, "/proc/%u/statm", (unsigned)pid);
+            if (read_proc(pbuf, sbuf, sizeof sbuf)) {
+                unsigned long long tot = 0, res = 0, shr = 0;
+                if (sscanf(sbuf, "%llu %llu %llu", &tot, &res, &shr) >= 3) {
+                    uint64_t priv = (res > shr ? res - shr : 0) * (uint64_t)pg_sz;
+                    SIZE_T priv_sz = clamp_sz(priv);
+                    spi.WorkingSetPrivateSize = (LONGLONG)priv;
+                    spi.VmCounters[9] = priv_sz;
+                    spi.VmCounters[10] = priv_sz;
+                    spi.VmCounters[11] = priv_sz;
+                }
+            }
+        };
         memset(b, 0, total);
         ULONG pos = 0;
         for (size_t i = 0; i < procs.size(); i++) {
@@ -2511,6 +2583,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.InheritedFromUniqueProcessId = (HANDLE)(ULONG_PTR)pr.ppid;
             spi.HandleCount = pr.handles;
             spi.SessionId = pr.session;
+            fill_proc_stats(pr.pid, spi);
             memcpy(ep, &spi, sizeof spi);
 
             for (size_t j = 0; j < pr.threads.size(); j++) {
@@ -5711,10 +5784,11 @@ static __attribute__((noinline, cold)) void trace_query_vm_ok(HANDLE p, const vo
         bool in_main = tt_main_module && (const uint8_t *)caller >= tt_main_module->base &&
                        (const uint8_t *)caller < tt_main_module->base + tt_main_module->size;
         bool is_free = mbi.state == 0x10000u;
-        static int n_main_used, n_main_free, n_other_used, n_other_free;
+        static thread_local int n_main_used, n_main_free, n_other_used, n_other_free;
         int *ctr = in_main ? (is_free ? &n_main_free : &n_main_used) : (is_free ? &n_other_free : &n_other_used);
         int cap = is_free ? 40 : 200;
-        if (__atomic_load_n(ctr, __ATOMIC_RELAXED) >= cap || __atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) >= cap) return;
+        if (*ctr >= cap) return;
+        (*ctr)++;
         tt_code_name(caller, c, sizeof c);
         TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=0) -> 0 region=%p alloc=%p size=%#zx state=%#x prot=%#x type=%#x from %s\n",
                  p, base, mbi.b, mbi.ab, (size_t)mbi.sz, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type, c);
