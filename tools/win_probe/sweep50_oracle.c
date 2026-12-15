@@ -303,7 +303,7 @@ static void fuzz_adv2(void)
     PFN_DeregEv  pDeregEv = (PFN_DeregEv)GetProcAddress(hAdv, "DeregisterEventSource");
     PFN_EvReg    pEvReg   = (PFN_EvReg)GetProcAddress(hAdv, "EventRegister");
     PFN_EvUnreg  pEvUnreg = (PFN_EvUnreg)GetProcAddress(hAdv, "EventUnregister");
-    PFN_EvEn     pEvEn    = (PFN_EvEn)GetProcAddress(hAdv, "EventEnabled");
+    PFN_EvEn     pEvEn    = (PFN_EvEn)GetProcAddress(hAdv, "EventProviderEnabled");
     PFN_EvWrStr  pEvWrS   = (PFN_EvWrStr)GetProcAddress(hAdv, "EventWriteString");
 
     HANDLE scm = pOpenSCM ? pOpenSCM(NULL, NULL, 0x0001u /* SC_MANAGER_CONNECT */) : NULL;
