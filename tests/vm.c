@@ -1048,6 +1048,25 @@ static void test_host_query(void)
     HANDLE th = CreateThread(NULL, 0x40000, hq_thread, NULL, 0, NULL);
     CHECK(th != NULL); WaitForSingleObject(th, INFINITE); CloseHandle(th);
     CHECK(hq_ok);
+    /* full VirtualQuery walk with a live worker thread: every region's BaseAddress/AllocationBase/RegionSize must be
+     * 4 KiB page-aligned (catches unaligned pthread stack_base TCB tails in host_private) */
+    {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE wt = ev ? CreateThread(NULL, 0x40000, live_wait_thread, ev, 0, NULL) : NULL;
+        CHECK(ev != NULL && wt != NULL);
+        Sleep(10);
+        ULONG_PTR p = 0;
+        int unaligned = 0, steps = 0;
+        while (steps++ < 100000 && VirtualQuery((void *)p, &mbi, sizeof mbi) == sizeof mbi) {
+            if (((ULONG_PTR)mbi.BaseAddress & 0xFFFu) || ((ULONG_PTR)mbi.AllocationBase & 0xFFFu) ||
+                !mbi.RegionSize || (mbi.RegionSize & 0xFFFu)) { unaligned++; break; }
+            ULONG_PTR next = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+            if (next <= p) break;
+            p = next;
+        }
+        CHECK_EQ(unaligned, 0);
+        if (ev) { SetEvent(ev); if (wt) { WaitForSingleObject(wt, INFINITE); CloseHandle(wt); } CloseHandle(ev); }
+    }
     /* a large heap block: glibc maps it on its own, unknown to the region table */
     const SIZE_T BLK = 40 << 20;   /* above glibc's largest mmap threshold (32 MiB): always a mapping of its own */
     BYTE *blk = HeapAlloc(GetProcessHeap(), 0, BLK);

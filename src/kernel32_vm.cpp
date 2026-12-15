@@ -876,7 +876,9 @@ void tt_stack_guard_disarm(tt_thread *t)
         t->stack_guard = t->stack_zone = NULL; t->so_slot = NULL;
     }
     if ((__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE)) && t->stack_base && t->stack_limit) {
-        uintptr_t lo = (uintptr_t)t->stack_limit - 0x10000, hi = (uintptr_t)t->stack_base;
+        uintptr_t lo = (uintptr_t)t->stack_limit > 0x10000 ? (((uintptr_t)t->stack_limit - 0x10000) & ~(uintptr_t)0xFFF) : 0;
+        uintptr_t raw_hi = (uintptr_t)t->stack_base;
+        uintptr_t hi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
         mem_lock_enter();
         for (int k = 0; k < nhguard; k++) {
             uintptr_t a = hguard[k].lo > lo ? hguard[k].lo : lo, e = hguard[k].hi < hi ? hguard[k].hi : hi;
@@ -2648,14 +2650,25 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
     v->file = q.inode && !v->shared && dk == 1;
     v->memfd = q.inode && dk == 2;
     v->vdso = false;
-    /* [vvar] / [vvar_vclock] / [vdso]: Linux kernel vDSO mappings do not exist in Windows user VA; hide them
-     * as MEM_FREE in query_maps while keeping tt_host_vma_range collision avoidance intact. */
-    if (!v->ino && !v->dev && !v->shared && (v->prot == PROT_READ || v->prot == (PROT_READ | PROT_EXEC))) {
+    /* [vvar] / [vvar_vclock] / [vdso] / [heap]: Linux kernel vDSO and Titania's host brk heap do not exist in
+     * Windows user VA; hide them as MEM_FREE in query_maps while keeping tt_host_vma_range collision avoidance intact. */
+    bool want_name = !v->ino && !v->dev && !v->shared &&
+                     (v->prot == PROT_READ || v->prot == (PROT_READ | PROT_EXEC));
+    if (!want_name && !v->ino && !v->dev && !v->shared && v->prot == (PROT_READ | PROT_WRITE)) {
+        extern char _end[];
+        void *brk_end = sbrk(0);
+        uintptr_t brk_hi = (uintptr_t)brk_end;
+        if (brk_end != (void *)-1 && v->lo < brk_hi &&
+            (brk_hi > (uintptr_t)_end ? v->hi > (uintptr_t)_end : v->hi >= brk_hi))
+            want_name = true;
+    }
+    if (want_name) {
         char name[32];
         procmap_query_ nq = {}; nq.size = sizeof nq; nq.query_addr = v->lo;
         nq.vma_name_size = sizeof name; nq.vma_name_addr = (uint64_t)(uintptr_t)name;
         if (ioctl(fd, TT_PROCMAP_QUERY, &nq) == 0 && nq.vma_name_size >= 5) {
-            if (!strncmp(name, "[vvar", 5) || !strcmp(name, "[vdso]")) {
+            name[sizeof name - 1] = 0;
+            if (!strncmp(name, "[vvar", 5) || !strcmp(name, "[vdso]") || !strcmp(name, "[heap]")) {
                 v->vdso = true;
                 if (!strncmp(name, "[vvar", 5)) v->prot = 0;
             }
@@ -3050,15 +3063,18 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
  * finished the first one, so Unity games hung at start) */
 static void host_private(const void *a, uintptr_t lo, uintptr_t hi, DWORD wp, MEMORY_BASIC_INFORMATION *mbi)
 {
+    uintptr_t page = (uintptr_t)a & ~(uintptr_t)0xFFF;
     uintptr_t abase = lo;
     bool in_stack = false;
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (t->finished || !t->teb || !t->stack_base) continue;
-        uintptr_t slo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), shi = (uintptr_t)t->stack_base;
+        uintptr_t slo = *(uintptr_t *)(t->teb + TEB_DeallocationStack) & ~(uintptr_t)0xFFF;
+        uintptr_t raw_hi = (uintptr_t)t->stack_base;
+        uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
         if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
-        if ((uintptr_t)a >= slo && (uintptr_t)a < shi) { if (lo < slo) lo = slo; if (hi > shi) hi = shi; abase = slo; in_stack = true; break; }
-        if ((uintptr_t)a >= shi) { if (lo < shi) lo = abase = shi; }
+        if (page >= slo && page < shi) { if (lo < slo) lo = slo; if (hi > shi) hi = shi; abase = slo; in_stack = true; break; }
+        if (page >= shi) { if (lo < shi) lo = abase = shi; }
         else if (hi > slo) hi = slo;
     }
     pthread_mutex_unlock(&tt_threads_lock);
@@ -3120,7 +3136,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
         if (hi_ > (unsigned long long)~(uintptr_t)0) hi = ~(uintptr_t)0xFFF;
         unsigned long long dev = ((unsigned long long)ma << 32) | mi;
         bool is_memfd = ino && path_at && !strncmp(line + path_at, "/memfd:", 7);
-        bool is_vdso = !ino && path_at && (!strncmp(line + path_at, "[vvar", 5) || !strncmp(line + path_at, "[vdso]", 6));
+        bool is_vdso = !ino && path_at && (!strncmp(line + path_at, "[vvar", 5) || !strncmp(line + path_at, "[vdso]", 6) || !strncmp(line + path_at, "[heap]", 6));
         bool file = ino && perms[3] == 'p' && path_at && line[path_at] == '/' && !is_memfd && strncmp(line + path_at, "/dev/", 5);
         if (!(file && ino == ser_ino && dev == ser_dev && lo == ser_hi)) {
             if (found) break;   /* the series of the mapping asked about has ended */
