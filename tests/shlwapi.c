@@ -1161,6 +1161,13 @@ static void test_url_canon(void)
     COMBINE("outbind://xxxxxxxxx", "http://wine4/dir", URL_PLUGGABLE_PROTOCOL, "http://wine4/dir");
     COMBINE("ftp://xxxxxxxxx/", "xXx:wine19/dir", URL_PLUGGABLE_PROTOCOL, "xxx:wine19/dir");
     COMBINE("file:///c:/dir/file.txt", "index.html?test=c:/abc", URL_ESCAPE_SPACES_ONLY | URL_DONT_ESCAPE_EXTRA_INFO, "file:///c:/dir/index.html?test=c:/abc");
+    /* Scheme-less root-relative & protocol-relative bases (Pack 39 fuzz.shl) */
+    COMBINE("/abs/path?a=b%20c", "../rel/page.html", 0, "/rel/page.html");
+    COMBINE("/abs/path?a=b%20c", "?x=1", 0, "/abs/path?x=1");
+    COMBINE("/abs/path?a=b%20c", "#sec", 0, "/abs/path?a=b%20c#sec");
+    COMBINE("/dir/a\\b", "../page.html", 0, "/page.html");
+    COMBINE("//server/dir/file", "/other.html", 0, "//server/other.html");
+    COMBINE("//server/dir/file", "page.html", 0, "//server/dir/page.html");
     CHECK(UrlCombineA("http://base/", "relative", NULL, NULL, 0) == E_INVALIDARG && UrlCombineW(NULL, L"x", w, &n, 0) == E_INVALIDARG);
     n = 0; CHECK(UrlCombineA("http://base/", "relative", NULL, &n, 0) == E_POINTER && n == 21);
     n = 20; strcpy(a, "x"); CHECK(UrlCombineA("http://base/", "relative", a, &n, 0) == E_POINTER && n == 21 && !strcmp(a, "x"));

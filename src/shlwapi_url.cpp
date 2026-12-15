@@ -642,7 +642,49 @@ void combine(const WCHAR *base_in, const WCHAR *rel, DWORD flags, wstr &pre)
     wstr base;
     canonicalize(base_in, flags & (F_DONT_SIMPLIFY | F_UNESCAPE), base);
     size_t bn = scheme_len(base.c_str());
-    if (!bn) { pre = rel; return; }   /* no scheme in the base: the relative URL as is */
+    if (!bn) {   /* no scheme in the base: combine root-relative or protocol-relative base with relative URL */
+        if (base[0] == '/' && *rel && !scheme_len(rel) && *rel != ':' && !(ascii_alpha(rel[0]) && rel[1] == ':')) {
+            const WCHAR *b = base.c_str();
+            bool has_auth = b[1] == '/';
+            const WCHAR *auth_end = b;
+            if (has_auth) {
+                auth_end = b + 2;
+                while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') auth_end++;
+            }
+            if (is_slash(rel[0])) {
+                if (has_auth && rel[0] == '/' && !is_slash(rel[1])) {
+                    pre.assign(b, auth_end);
+                    pre += rel;
+                    return;
+                }
+                pre = rel;
+                return;
+            }
+            if (*rel == '?') {
+                const WCHAR *q = auth_end;
+                while (*q && *q != '?' && *q != '#') q++;
+                pre.assign(b, q);
+                pre += rel;
+                return;
+            }
+            if (*rel == '#') {
+                const WCHAR *h = auth_end;
+                while (*h && *h != '#') h++;
+                pre.assign(b, h);
+                pre += rel;
+                return;
+            }
+            const WCHAR *w = auth_end;
+            while (*w && *w != '?' && *w != '#') w++;
+            while (w > auth_end && *w != '/') w--;
+            if (*w == '/') pre.assign(b, (size_t)(w - b) + 1);
+            else { pre.assign(b, auth_end); pre += (WCHAR)'/'; }
+            pre += rel;
+            return;
+        }
+        pre = rel;
+        return;
+    }
     for (size_t i = 0; i < bn; i++) base[i] = ascii_lower(base[i]);
     int bs = scheme_id(base.c_str(), bn);
     size_t proto = bn;                          /* the scheme, extended over "@...::" for mk: */
