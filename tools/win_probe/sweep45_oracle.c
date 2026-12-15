@@ -668,8 +668,8 @@ static void fuzz_uiext(void)
 /* =========================================================================
  * DOMAIN 4: USP10 Uniscribe + IMM32 Input Context (200 steps)
  * ========================================================================= */
-typedef struct { WORD u[2]; } SW_SCRIPT_STATE;
-typedef struct { WORD u[2]; } SW_SCRIPT_CONTROL;
+typedef struct { WORD u; } SW_SCRIPT_STATE;
+typedef struct { DWORD u; } SW_SCRIPT_CONTROL;
 typedef struct { WORD flags; SW_SCRIPT_STATE s; } SW_SCRIPT_ANALYSIS;
 typedef struct { int iCharPos; SW_SCRIPT_ANALYSIS a; } SW_SCRIPT_ITEM;
 
