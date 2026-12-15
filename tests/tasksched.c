@@ -386,7 +386,7 @@ static void test_definition(ITaskService *s)
     ITrigger_Release(tr);
     HR(ITriggerCollection_get_Count(tc, &n), S_OK); CHECK(n == 3);
     HR(ITriggerCollection_get_Item(tc, 0, &tr), E_INVALIDARG);
-    HR(ITriggerCollection_get_Item(tc, 4, &tr), E_INVALIDARG);
+    HR(ITriggerCollection_get_Item(tc, 4, &tr), E_FAIL);
     VARIANT idx; idx.vt = VT_BSTR; idx.bstrVal = B(L"logon1");
     HR(ITriggerCollection_Remove(tc, idx), S_OK);
     HR(ITriggerCollection_Remove(tc, idx), E_INVALIDARG);
@@ -403,6 +403,10 @@ static void test_definition(ITaskService *s)
     HR(IExecAction_get_Arguments(ea, &str), S_OK); CHECK(str == NULL);
     IExecAction_Release(ea); IAction_Release(a);
     HR(IActionCollection_get_Count(ac, &n), S_OK); CHECK(n == 1);
+    HR(IActionCollection_get_Item(ac, 0, &a), E_INVALIDARG);
+    HR(IActionCollection_get_Item(ac, 2, &a), E_FAIL);
+    HR(IActionCollection_get_Item(ac, 1, &a), S_OK);
+    IAction_Release(a);
     HR(IActionCollection_get_Context(ac, &str), S_OK); CHECK(bstr_eq(str, L"Author"));
     HR(IActionCollection_get_XmlText(ac, &str), S_OK);
     CHECK(str && !wcsncmp(str, L"<Actions Context=\"Author\">", 26) && wcsstr(str, L"<Command>C:\\x.exe</Command>"));

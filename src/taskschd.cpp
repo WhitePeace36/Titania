@@ -1198,11 +1198,12 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
     HRESULT WINAPI get_Item(LONG i, IDispatch **out) override
     {
         if (!out) return E_POINTER;
+        if (i < 1) return E_INVALIDARG;
         IDispatch *item = nullptr;
         {
             tt::ScopedLock l(tree_lock);
             Node *t = find(p.root, "Triggers");
-            if (!t || i < 1 || (size_t)i > t->kids.size()) return E_INVALIDARG;
+            if (!t || (size_t)i > t->kids.size()) return E_FAIL;
             item = wrap_trigger(t->kids[(size_t)i - 1]);
         }
         *out = item;
@@ -1330,11 +1331,12 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     HRESULT WINAPI get_Item(LONG i, IDispatch **out) override
     {
         if (!out) return E_POINTER;
+        if (i < 1) return E_INVALIDARG;
         IDispatch *item = nullptr;
         {
             tt::ScopedLock l(tree_lock);
             Node *t = find(p.root, "Actions");
-            if (!t || i < 1 || (size_t)i > t->kids.size()) return E_INVALIDARG;
+            if (!t || (size_t)i > t->kids.size()) return E_FAIL;
             item = wrap_action(t->kids[(size_t)i - 1]);
         }
         *out = item;

@@ -139,15 +139,26 @@ static void test_enumerate(void)
     GUID g;
     CHECK_HR(GetDeviceID(NULL, &g), DSERR_INVALIDPARAM);
     CHECK_HR(GetDeviceID(&DSDEVID_DefaultPlayback, NULL), DSERR_INVALIDPARAM);
+    CHECK_HR(GetDeviceID((const GUID *)(ULONG_PTR)1, &g), DSERR_INVALIDPARAM);
+    CHECK_HR(GetDeviceID(&DSDEVID_DefaultPlayback, (GUID *)(ULONG_PTR)1), DSERR_INVALIDPARAM);
     memset(&g, 0, sizeof g);
     CHECK_HR(GetDeviceID(&DSDEVID_DefaultPlayback, &g), DS_OK);
     CHECK(IsEqualGUID(&g, &first_guid));   /* the default device is enumerated first */
     CHECK_HR(GetDeviceID(&DSDEVID_DefaultVoicePlayback, &g), DS_OK);
+    memset(&g, 0, sizeof g);
+    CHECK_HR(GetDeviceID(&first_guid, &g), DS_OK);
+    CHECK(IsEqualGUID(&g, &first_guid));   /* real endpoint GUID returned unchanged */
+    CHECK_HR(GetDeviceID(&GUID_NULL, &g), DSERR_NODRIVER);
     GUID other = { 0x12345678, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
-    CHECK_HR(GetDeviceID(&other, &g), DS_OK);
-    CHECK(IsEqualGUID(&g, &other));   /* not an alias: returned unchanged */
+    CHECK_HR(GetDeviceID(&other, &g), DSERR_NODRIVER);
     if (!devices_mode) CHECK_HR(GetDeviceID(&DSDEVID_DefaultCapture, &g), DSERR_NODRIVER);
-    else CHECK_HR(GetDeviceID(&DSDEVID_DefaultCapture, &g), DS_OK);
+    else {
+        CHECK_HR(GetDeviceID(&DSDEVID_DefaultCapture, &g), DS_OK);
+        GUID cap_g = g;
+        memset(&g, 0, sizeof g);
+        CHECK_HR(GetDeviceID(&cap_g, &g), DS_OK);
+        CHECK(IsEqualGUID(&g, &cap_g));
+    }
 }
 
 /* dsound.dll's DllGetClassObject: NULL out is DSERR_INVALIDPARAM, a class it does not serve

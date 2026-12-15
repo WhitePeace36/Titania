@@ -718,16 +718,24 @@ static WINAPI HRESULT tt_DirectSoundFullDuplexCreate(const GUID *cg, const GUID 
     *out = f;
     return DS_OK_;
 }
-/* a DSDEVID_* alias -> the GUID of the device it stands for; other GUIDs come back unchanged */
+/* a DSDEVID_* alias -> its endpoint GUID; active endpoint GUIDs come back unchanged; GUID_NULL / unknown GUIDs -> DSERR_NODRIVER */
 static WINAPI HRESULT tt_GetDeviceID(const GUID *src, GUID *dst)
 {
-    if (!src || !dst) return DSERR_INVALIDPARAM;
+    if (!src || !dst || !tt_mem_readable(src, sizeof(*src)) || !tt_mem_writable(dst, sizeof(*dst)))
+        return DSERR_INVALIDPARAM;
+    const GUID want = *src;
+    if (want == GUID_NULL_) return DSERR_NODRIVER;
     int flow = -1;
-    if (*src == DSDEVID_DefaultPlayback || *src == DSDEVID_DefaultVoicePlayback) flow = 0;
-    else if (*src == DSDEVID_DefaultCapture || *src == DSDEVID_DefaultVoiceCapture) flow = 1;
-    if (flow < 0) { *dst = *src; return DS_OK_; }
+    if (want == DSDEVID_DefaultPlayback || want == DSDEVID_DefaultVoicePlayback) flow = 0;
+    else if (want == DSDEVID_DefaultCapture || want == DSDEVID_DefaultVoiceCapture) flow = 1;
     IMMDevice_ *d = nullptr;
-    HRESULT hr = find_endpoint(flow, src, &d, dst);
+    HRESULT hr = DSERR_NODRIVER;
+    if (flow >= 0) {
+        hr = find_endpoint(flow, &want, &d, dst);
+    } else {
+        hr = find_endpoint(0, &want, &d, dst);
+        if (hr != DS_OK_) hr = find_endpoint(1, &want, &d, dst);
+    }
     if (d) d->Release();
     return hr == DS_OK_ ? DS_OK_ : DSERR_NODRIVER;
 }
