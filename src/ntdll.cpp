@@ -2568,10 +2568,31 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     default: { extern NTSTATUS tt_sysinfo_more(int, void *, ULONG, ULONG *); return tt_sysinfo_more(cls, buf, len, ret); }   /* ntdll_sysinfo.cpp */
     }
 }
-static __attribute__((noinline, cold)) void trace_query_sysinfo(int cls, ULONG len, ULONG *ret, NTSTATUS_ st, const void *ra)
+static std::string trace_unicode_str(const void *buf, size_t len)
+{
+    if (!buf || len < sizeof(UNICODE_STRING)) return "";
+    NTSTATUS pst = 0;
+    UNICODE_STRING u = {};
+    if (!tt_probe_read_range(buf, sizeof u, &pst)) return "";
+    memcpy(&u, buf, sizeof u);
+    if (!u.Buffer || !u.Length) return "";
+    size_t bytes = u.Length < 1024u ? (size_t)u.Length : 1024u;
+    bytes &= ~(size_t)1;
+    if (!bytes || !tt_probe_read_range(u.Buffer, bytes, &pst)) return "";
+    WCHAR w[513];
+    size_t n = bytes / 2;
+    memcpy(w, u.Buffer, n * 2);
+    w[n] = 0;
+    char *s = tt_w2u(w, (int)n);
+    std::string r = s ? s : "";
+    free(s);
+    return r;
+}
+static __attribute__((noinline, cold)) void trace_query_sysinfo(int cls, const void *buf, ULONG len, ULONG *ret, NTSTATUS_ st, const void *ra)
 {
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
+    bool log_ok_detail = tt_debug >= 2 && st == 0 && buf && (cls == 5 || cls == 11 || cls == 35 || cls == 103);
     bool log_fail = st < 0 && !(st == ST_INFO_LENGTH_MISMATCH && ret);
     bool log_first = false;
     if (cls >= 0 && cls < 256) {
@@ -2579,19 +2600,82 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(int cls, ULONG l
         uint64_t bit = 1ull << (cls & 63);
         if ((__atomic_fetch_or(&seen[cls >> 6], bit, __ATOMIC_RELAXED) & bit) == 0) log_first = true;
     }
-    if (!log_fail && !log_first) return;
-    static int n;
+    if (!log_fail && !log_first && !log_ok_detail) return;
+    static int n, ok_n;
+    if (log_ok_detail && !log_first && (__atomic_load_n(&ok_n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&ok_n, 1, __ATOMIC_RELAXED) >= 200)) return;
     if (log_fail && !log_first && (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200)) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
+    if (log_ok_detail) {
+        NTSTATUS pst = 0;
+        if (cls == 35 && len >= 2 && tt_probe_read_range(buf, 2, &pst)) {
+            uint8_t b[2] = {};
+            memcpy(b, buf, 2);
+            TT_TRACE("NtQuerySystemInformation(cls=35, len=%u) -> 0 enabled=%u not_present=%u from %s\n", (unsigned)len, b[0], b[1], c);
+            return;
+        }
+        if (cls == 103 && len >= 8 && tt_probe_read_range(buf, 8, &pst)) {
+            ULONG v[2] = {};
+            memcpy(v, buf, 8);
+            TT_TRACE("NtQuerySystemInformation(cls=103, len=%u) -> 0 sz=%u opts=%#x from %s\n", (unsigned)len, (unsigned)v[0], (unsigned)v[1], c);
+            return;
+        }
+        if (cls == 11 && len >= 4 && tt_probe_read_range(buf, 4, &pst)) {
+            ULONG cnt = 0;
+            memcpy(&cnt, buf, 4);
+            const size_t hdr = TT_64 ? 8 : 4, esz = TT_64 ? 296 : 284, poff = TT_64 ? 40 : 28;
+            char first[128] = "", last[128] = "";
+            auto read_mod = [&](ULONG idx, char *dst, size_t dsz) {
+                if (len < hdr + poff + 256 || (size_t)idx > ((size_t)len - hdr - poff - 256) / esz) return;
+                size_t off = hdr + (size_t)idx * esz + poff;
+                if (tt_probe_read_range((const uint8_t *)buf + off, 256, &pst)) {
+                    char tmp[257];
+                    memcpy(tmp, (const uint8_t *)buf + off, 256);
+                    tmp[256] = 0;
+                    snprintf(dst, dsz, "%s", tmp);
+                }
+            };
+            if (cnt > 0) { read_mod(0, first, sizeof first); read_mod(cnt - 1, last, sizeof last); }
+            TT_TRACE("NtQuerySystemInformation(cls=11, len=%u) -> 0 count=%u first=\"%s\" last=\"%s\" from %s\n",
+                     (unsigned)len, (unsigned)cnt, first, last, c);
+            return;
+        }
+        if (cls == 5) {
+            const size_t min_ent = TT_64 ? 0x58 : 0x48, pid_off = TT_64 ? 0x50 : 0x44;
+            size_t off = 0;
+            ULONG cnt = 0;
+            std::string list;
+            for (ULONG guard = 0; guard < 128 && (size_t)len >= min_ent && off <= (size_t)len - min_ent; guard++) {
+                const uint8_t *e = (const uint8_t *)buf + off;
+                if (!tt_probe_read_range(e, min_ent, &pst)) break;
+                ULONG next = 0;
+                memcpy(&next, e, 4);
+                uintptr_t pid = 0;
+                memcpy(&pid, e + pid_off, sizeof pid);
+                if (cnt < 16) {
+                    std::string nm = trace_unicode_str(e + 0x38, sizeof(UNICODE_STRING));
+                    if (!list.empty()) list += ", ";
+                    char item[96];
+                    snprintf(item, sizeof item, "%llu:%s", (unsigned long long)pid, nm.empty() ? "?" : nm.c_str());
+                    list += item;
+                }
+                cnt++;
+                if (!next || (size_t)next >= (size_t)len - off) break;
+                off += next;
+            }
+            TT_TRACE("NtQuerySystemInformation(cls=5, len=%u) -> 0 count=%u [%s%s] from %s\n",
+                     (unsigned)len, (unsigned)cnt, list.c_str(), cnt > 16 ? ", ..." : "", c);
+            return;
+        }
+    }
     TT_TRACE("NtQuerySystemInformation(cls=%d, len=%u) -> %#x from %s\n", cls, (unsigned)len, (unsigned)st, c);
 }
 static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS_ st = nt_query_sysinfo(cls, buf, len, ret);
     if (__builtin_expect(tt_debug, 0))
-        trace_query_sysinfo(cls, len, ret, st, __builtin_return_address(0));
+        trace_query_sysinfo(cls, buf, len, ret, st, __builtin_return_address(0));
     return st;
 }
 /* a process handle's pid, parent and exit status (spawn.cpp); not a handle: STATUS_INVALID_HANDLE, a handle of
@@ -3550,6 +3634,13 @@ static __attribute__((noinline, cold)) void trace_query_info_process(HANDLE h, i
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
+    if (st == 0 && buf && (cls == 27 || cls == 43) && len >= sizeof(UNICODE_STRING)) {
+        std::string path = trace_unicode_str(buf, len);
+        if (!path.empty()) {
+            TT_TRACE("NtQueryInformationProcess(h=%p, cls=%d, len=%u) -> 0 path=\"%s\" from %s\n", h, cls, (unsigned)len, path.c_str(), c);
+            return;
+        }
+    }
     if (st == 0 && buf && len >= 4) {
         uint64_t v = 0;
         size_t n = len >= 8 ? 8 : 4;
@@ -5597,12 +5688,55 @@ static __attribute__((noinline)) void trace_query_vm_fail(HANDLE p, const void *
     TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=%d, len=%zu) -> %#x from %s\n",
              p, base, cls, (size_t)len, (unsigned)st, c);
 }
+static __attribute__((noinline, cold)) void trace_query_vm_ok(HANDLE p, const void *base, int cls, const void *buf,
+                                                              SIZE_T len, const SIZE_T *ret, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    if (cls == 2) {
+        static int n_map;
+        if (__atomic_load_n(&n_map, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n_map, 1, __ATOMIC_RELAXED) >= 200) return;
+        std::string path = trace_unicode_str(buf, (size_t)len);
+        tt_code_name(caller, c, sizeof c);
+        TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=2) -> 0 path=\"%s\" from %s\n", p, base, path.c_str(), c);
+        return;
+    }
+    if (cls == 0) {
+        struct MBI_ { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T sz; DWORD state, prot, type; TT_PAD64(p1) } mbi = {};
+        NTSTATUS pst = 0;
+        if (!buf || len < sizeof mbi || !tt_probe_read_range(buf, sizeof mbi, &pst)) return;
+        memcpy(&mbi, buf, sizeof mbi);
+        bool in_main = tt_main_module && (const uint8_t *)caller >= tt_main_module->base &&
+                       (const uint8_t *)caller < tt_main_module->base + tt_main_module->size;
+        bool is_free = mbi.state == 0x10000u;
+        static int n_main_used, n_main_free, n_other_used, n_other_free;
+        int *ctr = in_main ? (is_free ? &n_main_free : &n_main_used) : (is_free ? &n_other_free : &n_other_used);
+        int cap = is_free ? 40 : 200;
+        if (__atomic_load_n(ctr, __ATOMIC_RELAXED) >= cap || __atomic_fetch_add(ctr, 1, __ATOMIC_RELAXED) >= cap) return;
+        tt_code_name(caller, c, sizeof c);
+        TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=0) -> 0 region=%p alloc=%p size=%#zx state=%#x prot=%#x type=%#x from %s\n",
+                 p, base, mbi.b, mbi.ab, (size_t)mbi.sz, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type, c);
+        return;
+    }
+    static int n_other;
+    if (__atomic_load_n(&n_other, __ATOMIC_RELAXED) >= 100 || __atomic_fetch_add(&n_other, 1, __ATOMIC_RELAXED) >= 100) return;
+    SIZE_T rlen = 0;
+    NTSTATUS pst = 0;
+    if (ret && tt_probe_read_range(ret, sizeof rlen, &pst)) memcpy(&rlen, ret, sizeof rlen);
+    tt_code_name(caller, c, sizeof c);
+    TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=%d, len=%zu) -> 0 ret=%zu from %s\n",
+             p, base, cls, (size_t)len, (size_t)rlen, c);
+}
 static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
     const void *ra = __builtin_return_address(0);
     NTSTATUS_ st = nt_query_virtual_memory(p, base, cls, buf, len, ret, ra);
     if (__builtin_expect(tt_debug && st < 0, 0))
         trace_query_vm_fail(p, base, cls, len, ret, st, ra);
+    else if (__builtin_expect(tt_debug >= 2 && st == 0, 0))
+        trace_query_vm_ok(p, base, cls, buf, len, ret, ra);
     return st;
 }
 /* x86 keeps instruction caches coherent with stores, so there is nothing to flush: what is left are Windows' checks,

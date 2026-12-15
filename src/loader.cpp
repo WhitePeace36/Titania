@@ -2845,14 +2845,15 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 }
 
 #ifdef __x86_64__
-/* Materialise the base DLLs' (ntdll, kernelbase, kernel32) export directories and back their headers, .text, .rdata,
- * .pdata, and .rsrc with their system32 files (byte-for-byte identical except ImageBase on page 0; .data's function
- * table stays in memory untouched) so /proc/self/maps shows file-backed system DLLs instead of anonymous r-xp regions
- * (needed by EOS EAC, Denuvo Anti-Cheat, and other memory-map scanners). Called on the main PE thread for all x64
- * processes after tt_load_exe and before any program code runs; skips cleanly on missing/mismatched files or noexec mounts. */
+/* Materialise loaded core/GUI builtin DLLs' (ntdll, kernelbase, kernel32, win32u, user32, gdi32) export directories
+ * and back their headers, .text, .rdata, .pdata, and .rsrc with their system32 files (byte-for-byte identical except
+ * ImageBase on page 0; .data's function table stays in memory untouched) so /proc/self/maps shows file-backed system
+ * DLLs instead of anonymous r-xp regions (needed by EOS EAC, Denuvo Anti-Cheat, and other memory-map scanners). Called
+ * on the main PE thread for all x64 processes after tt_load_exe and before any program code runs; skips cleanly on
+ * unloaded/missing/mismatched files or noexec mounts. */
 void tt_builtin_file_back_base_dlls(void)
 {
-    for (const char *n : { "ntdll", "kernelbase", "kernel32" }) {
+    for (const char *n : { "ntdll", "kernelbase", "kernel32", "win32u", "user32", "gdi32" }) {
         tt::module_loc loc = tt::with_module_by_name(n, [](tt_module *m) {
             return (m && m->builtin) ? tt::locate_module_locked(m) : tt::module_loc{};
         });
