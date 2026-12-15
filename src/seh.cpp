@@ -2402,7 +2402,8 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cp
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* kernel32_vm.cpp */
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
-extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr);
+extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
+extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
 extern "C" uintptr_t tt_stack_overflow_magic(void);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
@@ -2482,7 +2483,7 @@ static bool unwind_chkstk64(ucontext_t *uc, DWORD64 pc)
  * (async-signal-safe). Probes one byte per 4 KiB page via tt_touch_write_byte (tt_peek_table);
  * if a page is PAGE_GUARD (vm == 1), the armed thread stack guard zone (vm == 2), or a fiber
  * guard page, lifts/opens it and retries once so Windows stack growth / PAGE_GUARD parity holds. */
-static bool fault_frame_writable(uintptr_t addr, size_t len, tt_thread *t)
+static bool fault_frame_writable(uintptr_t addr, size_t len, tt_thread *t, uintptr_t fault_sp)
 {
     if (!addr || !len) return false;
     uintptr_t last = addr + len - 1;
@@ -2495,7 +2496,8 @@ static bool fault_frame_writable(uintptr_t addr, size_t len, tt_thread *t)
             bool retry = false;
             if (fvm == 1) retry = true;   /* PAGE_GUARD lifted by tt_vm_fault */
             else if (fvm == 2 && t && tt_stack_zone_open(t)) retry = true;
-            else if (fvm == 0 && t && tt_vm_fiber_guard_open(t, (void *)cur)) retry = true;
+            else if (fvm == 0 && t && tt_stack_guard_on_stack(t, (void *)cur, fault_sp) && tt_stack_zone_open(t)) retry = true;
+            else if (fvm == 0 && t && tt_vm_fiber_guard_open(t, (void *)cur, 1, fault_sp)) retry = true;
             if (!retry || !tt_touch_write_byte((void *)cur)) return false;
         }
         if ((cur | (uintptr_t)4095u) >= last) return true;
@@ -2803,8 +2805,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         && pc >= (DWORD64)(uintptr_t)tt___chkstk && pc < (DWORD64)(uintptr_t)tt___chkstk_end) {
         if (vm == 1 && !stack_end) return;   /* PAGE_GUARD lifted by tt_vm_fault: retry the probe */
         tt_thread *t = tt_current();
+        uintptr_t chk_sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+        if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_stack_guard_on_stack(t, fault_addr, chk_sp))
+            vm = 2;
         if (vm == 2) tt_stack_zone_open(t);
-        else if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(t, fault_addr)) vm = 2;
+        else if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(t, fault_addr, 1, chk_sp)) vm = 2;
         if (unwind_chkstk64(uc, pc)) {
             pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
             if (pc == (DWORD64)(uintptr_t)tt_pe_ret_tramp && tt_pe_ret_apply(ucv))
@@ -2873,7 +2878,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
             int host = !vm ? tt_vm_stack_host(t, si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]) : 0;
-            if (stack_end || host == 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr))) {
+            if (stack_end || host == 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]))) {
                 tt_stack_end_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]));
                 return;
             }
@@ -2978,7 +2983,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
         _exit((int)0xC0000409);
     }
-    if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr)) {
+    if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])) {
         vm = 2; overflow_return = true;
     }
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
@@ -2992,7 +2997,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     size_t ff_len = host_fault ? ff_top + sizeof(CONTEXT) - ff_addr : sizeof(fault_frame);
     void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
     void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE);
-    if (!fault_frame_writable(ff_addr, ff_len, tt_current())) {
+    if (!fault_frame_writable(ff_addr, ff_len, tt_current(), (uintptr_t)rsp)) {
         uint8_t sp_b;
         tt_peek_fault_vm = 0;
         bool sp_ok = (rsp != 0) && (tt_peek_u8((const void *)(uintptr_t)rsp, &sp_b) || tt_peek_fault_vm == 1);

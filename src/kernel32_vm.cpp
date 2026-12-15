@@ -903,12 +903,25 @@ static bool on_fiber_stack(tt_thread *t, uintptr_t *lo)
     *lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
     return *(uintptr_t *)(t->teb + TEB_StackLimit) == *lo + TT_FIBER_GUARD && tt_fiber_owns_stack(t, *lo);
 }
-/* For the fault handlers: a touch of it opens all but the lowest page, the room for the overflow's handlers. */
-extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr)
+/* True when addr lies in the thread's armed stack overflow guard zone and sp is on that same active stack
+ * (checked against the TEB bounds so fibers on another stack do not match the thread's guard). */
+extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp)
+{
+    if (!t || !t->teb || !t->stack_guard) return false;
+    uintptr_t a = (uintptr_t)addr, g = (uintptr_t)t->stack_guard, ge = (uintptr_t)t->stack_guard_end;
+    if (a < g || a >= ge) return false;
+    uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
+    uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
+    return g >= lo && g < hi && sp >= lo && sp <= hi;
+}
+/* For the fault handlers: a stack touch opens all but the lowest page, the room for the overflow's handlers. */
+extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp)
 {
     uintptr_t lo, a = (uintptr_t)addr;
-    return on_fiber_stack(t, &lo) && a >= lo + 0x1000 && a < lo + TT_FIBER_GUARD
-        && mprotect((void *)(lo + 0x1000), TT_FIBER_GUARD - 0x1000, PROT_READ | PROT_WRITE) == 0;
+    if (!on_fiber_stack(t, &lo) || a < lo + 0x1000 || a >= lo + TT_FIBER_GUARD) return false;
+    uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
+    if (sp < lo || sp > hi || (!write && sp >= lo + TT_FIBER_GUARD + 0x10000u)) return false;
+    return mprotect((void *)(lo + 0x1000), TT_FIBER_GUARD - 0x1000, PROT_READ | PROT_WRITE) == 0;
 }
 extern "C" int tt_vm_program_prot(const void *addr);
 static void so_clear(tt_thread *t, uintptr_t sp)
@@ -1105,7 +1118,10 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
             if (++n <= 3) return 3;
         }
     }
-    if (t && t->stack_guard && (uint8_t *)addr >= (uint8_t *)t->stack_guard && (uint8_t *)addr < (uint8_t *)t->stack_guard_end) return 2;
+    if (tt_stack_guard_on_stack(t, addr, sp) && (write || sp < (uintptr_t)t->stack_guard_end + 0x10000u)) {
+        /* shortcut: statically-linked 32-bit MSVC _chkstk read probes > 64 KiB fall back to AV */
+        return 2;
+    }
     if (rview_fault(addr, write)) {   /* committed through another view of the section; retried, not forever */
         static __thread uintptr_t last; static __thread int n;
         if (last != ((uintptr_t)addr | (uintptr_t)write)) { last = (uintptr_t)addr | (uintptr_t)write; n = 0; }

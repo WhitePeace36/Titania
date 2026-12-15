@@ -490,11 +490,22 @@ static void test_thread_exit_stack(void)
 /* ---- the end of a stack: STATUS_STACK_OVERFLOW, once, with room to handle it; _resetstkoflw re-arms ----
  * Bug: a thread that ran off its stack killed the process with the host's SIGSEGV (no exception at all). */
 static volatile LONG overflows;
+static volatile DWORD probe_av_code;
 static CONTEXT recover_ctx;
 static volatile ULONG_PTR deepest;
 static void overflow_phase(void);
+static void after_guard_read(void);
 static LONG CALLBACK overflow_veh(EXCEPTION_POINTERS *ep)
 {
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION && !probe_av_code) {
+        probe_av_code = ep->ExceptionRecord->ExceptionCode;
+#ifdef _WIN64
+        ep->ContextRecord->Rsp = recover_ctx.Rsp; ep->ContextRecord->Rip = (ULONG_PTR)after_guard_read;
+#else
+        ep->ContextRecord->Esp = recover_ctx.Esp; ep->ContextRecord->Eip = (ULONG_PTR)after_guard_read;
+#endif
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (ep->ExceptionRecord->ExceptionCode != STATUS_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
     InterlockedIncrement(&overflows);
     ULONG_PTR *tib = (ULONG_PTR *)NtCurrentTeb();
@@ -536,6 +547,15 @@ static void overflow_phase(void)
     if (overflows == 2) { printf("OVERFLOW OK\n"); fflush(stdout); ExitProcess(42); }
     ExitProcess(5);
 }
+static void after_guard_read(void)
+{
+    if (probe_av_code != STATUS_ACCESS_VIOLATION || overflows != 0) {
+        printf("FAIL: stack_guard data read got code=%#lx overflows=%ld\n", probe_av_code, overflows);
+        ExitProcess(7);
+    }
+    recurse_fn(0);
+    ExitProcess(8);
+}
 static DWORD WINAPI overflow_thread(void *arg)
 {
     (void)arg;
@@ -545,7 +565,14 @@ static DWORD WINAPI overflow_thread(void *arg)
 #else
     recover_ctx.Esp = (recover_ctx.Esp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Esp -= 4;
 #endif
-    return (DWORD)recurse_fn(0);
+    /* Arbitrary data read of the bottom stack guard zone while SP is high must raise STATUS_ACCESS_VIOLATION
+     * (not STATUS_STACK_OVERFLOW) and leave the stack overflow guard armed for recurse_fn below. */
+    ULONG_PTR limit = ((ULONG_PTR *)NtCurrentTeb())[2];
+    volatile BYTE *probe = (volatile BYTE *)(limit - 0x2000);
+    (void)*probe;
+    printf("FAIL: reading stack_guard at %p did not fault\n", (const void *)probe);
+    ExitProcess(9);
+    return 0;
 }
 static int overflow_child(int api)
 {
@@ -609,11 +636,115 @@ static void run_child(const char *self, const char *mode, DWORD expect, int line
     if (code != expect) { printf("FAIL line %d: child \"%s\" ended with %#lx, expected %lu\n", line, mode, code, expect); fails++; }
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
+/* ---- normal AV when SP is ~512 bytes above StackLimit so fault_frame straddles stack_guard_end ---- */
+static void near_av_recovered(void)
+{
+    if (probe_av_code != STATUS_ACCESS_VIOLATION) { printf("FAIL: near_av code=%#lx\n", probe_av_code); ExitProcess(14); }
+    ExitProcess(44);
+}
+static LONG CALLBACK near_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != STATUS_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    probe_av_code = ep->ExceptionRecord->ExceptionCode;
+#ifdef _WIN64
+    ep->ContextRecord->Rsp = recover_ctx.Rsp; ep->ContextRecord->Rip = (ULONG_PTR)near_av_recovered;
+#else
+    ep->ContextRecord->Esp = recover_ctx.Esp; ep->ContextRecord->Eip = (ULONG_PTR)near_av_recovered;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static DWORD WINAPI near_av_thread(void *arg)
+{
+    (void)arg;
+    RtlCaptureContext(&recover_ctx);
+#ifdef _WIN64
+    recover_ctx.Rsp = (recover_ctx.Rsp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Rsp -= 8;
+#else
+    recover_ctx.Esp = (recover_ctx.Esp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Esp -= 4;
+#endif
+    ULONG_PTR limit = ((ULONG_PTR *)NtCurrentTeb())[2];
+    volatile char here = 0;
+    SIZE_T room = (ULONG_PTR)&here - limit;
+    if (room < 0x2000) ExitProcess(15);
+    volatile char *p = alloca(room - 0x200);
+    p[0] = here;
+    volatile BYTE *bad = (volatile BYTE *)(ULONG_PTR)0x10;
+    (void)*bad;
+    ExitProcess(16);
+    return 0;
+}
+static int near_av_child(void)
+{
+    AddVectoredExceptionHandler(1, near_av_veh);
+    HANDLE th = CreateThread(NULL, 0, near_av_thread, NULL, 0, NULL);
+    WaitForSingleObject(th, INFINITE);
+    return 17;
+}
+/* ---- fiber bottom guard data read raises AV and leaves fiber guard armed for real overflow ---- */
+static void fiber_after_overflow(void) { ExitProcess(overflows == 1 ? 45 : 18); }
+static void fiber_after_read(void)
+{
+    if (probe_av_code != STATUS_ACCESS_VIOLATION || overflows != 0) {
+        printf("FAIL: fiber guard read got code=%#lx overflows=%ld\n", probe_av_code, overflows);
+        ExitProcess(19);
+    }
+    recurse(0);
+    ExitProcess(20);
+}
+static LONG CALLBACK fiber_guard_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == STATUS_ACCESS_VIOLATION && !probe_av_code) {
+        probe_av_code = code;
+#ifdef _WIN64
+        ep->ContextRecord->Rsp = recover_ctx.Rsp; ep->ContextRecord->Rip = (ULONG_PTR)fiber_after_read;
+#else
+        ep->ContextRecord->Esp = recover_ctx.Esp; ep->ContextRecord->Eip = (ULONG_PTR)fiber_after_read;
+#endif
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == STATUS_STACK_OVERFLOW) {
+        InterlockedIncrement(&overflows);
+#ifdef _WIN64
+        ep->ContextRecord->Rsp = recover_ctx.Rsp; ep->ContextRecord->Rip = (ULONG_PTR)fiber_after_overflow;
+#else
+        ep->ContextRecord->Esp = recover_ctx.Esp; ep->ContextRecord->Eip = (ULONG_PTR)fiber_after_overflow;
+#endif
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void CALLBACK fiber_guard_proc(void *arg)
+{
+    (void)arg;
+    RtlCaptureContext(&recover_ctx);
+#ifdef _WIN64
+    recover_ctx.Rsp = (recover_ctx.Rsp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Rsp -= 8;
+#else
+    recover_ctx.Esp = (recover_ctx.Esp - 0x1000) & ~(ULONG_PTR)15; recover_ctx.Esp -= 4;
+#endif
+    ULONG_PTR limit = ((ULONG_PTR *)NtCurrentTeb())[2];
+    volatile BYTE *probe = (volatile BYTE *)(limit - 0x2000);
+    (void)*probe;
+    printf("FAIL: reading fiber guard at %p did not fault\n", (const void *)probe);
+    ExitProcess(21);
+}
+static int fiber_guard_child(void)
+{
+    AddVectoredExceptionHandler(1, fiber_guard_veh);
+    if (!ConvertThreadToFiber(NULL)) return 22;
+    void *f = CreateFiber(0x100000, fiber_guard_proc, NULL);
+    if (!f) return 23;
+    SwitchToFiber(f);
+    return 24;
+}
 static void test_stack_overflow(const char *self)
 {
     run_child(self, "overflow", 42, __LINE__);
     run_child(self, "overflow_api", 42, __LINE__);
     run_child(self, "nearzone", 43, __LINE__);
+    run_child(self, "near_av", 44, __LINE__);
+    run_child(self, "fiber_guard", 45, __LINE__);
 }
 
 /* ---- vm.exe compat: the process starts and works whatever the kernel's mmap layout ----
@@ -2801,6 +2932,8 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "overflow")) return overflow_child(0);
     if (argc > 1 && !strcmp(argv[1], "overflow_api")) return overflow_child(1);
     if (argc > 1 && !strcmp(argv[1], "nearzone")) return nearzone_child();
+    if (argc > 1 && !strcmp(argv[1], "near_av")) return near_av_child();
+    if (argc > 1 && !strcmp(argv[1], "fiber_guard")) return fiber_guard_child();
 #ifndef _WIN64
     if (argc > 1 && !strcmp(argv[1], "ws_laa")) return ws_laa_child();
 #endif
