@@ -212,10 +212,63 @@ int main(int argc, char **argv)
 #ifdef _WIN64
     CHECKX(pQSI(255, unmapped, 64, &rl), ST_ACCESS_VIOLATION);
     CHECKX(pQSI(173, NULL, 0, &rl), ST_ACCESS_DENIED);
+    /* cls=165 (SystemIsolatedUserModeInformation: 16B, 8B aligned) & cls=202 (SystemDmaGuardPolicyInformation: 1B) */
+    {
+        unsigned long long ium[2] = { 0xAAAAAAAAAAAAAAAAull, 0xBBBBBBBBBBBBBBBBull };
+        rl = 0; CHECKX(pQSI(165, ium, 16, &rl), ST_OK); CHECKX(rl, 16u);
+        CHECK(ium[0] == 0 && ium[1] == 0);
+        rl = 0; CHECKX(pQSI(165, ium, 8, &rl), ST_INFO_LENGTH_MISMATCH); CHECKX(rl, 16u);
+        rl = 0xDEADu; CHECKX(pQSI(165, (char *)ium + 1, 16, &rl), (NTSTATUS)0x80000002u); CHECKX(rl, 0xDEADu);
+        unsigned char dma = 0xAA;
+        rl = 0; CHECKX(pQSI(202, &dma, 1, &rl), ST_OK); CHECKX(rl, 1u); CHECK(dma == 0);
+        rl = 0; CHECKX(pQSI(202, ium, 4, &rl), ST_INFO_LENGTH_MISMATCH); CHECKX(rl, 1u);
+        /* Base DLLs (ntdll, kernelbase, kernel32) are file-backed in /proc/self/maps on x64 without EAC_LAUNCHERDIR */
+        FILE *mp = fopen("Z:\\proc\\self\\maps", "r");
+        if (mp) {
+            int got_nt = 0, got_kb = 0, got_k32 = 0;
+            char ml[512];
+            while (fgets(ml, sizeof ml, mp)) {
+                if (strstr(ml, "r-xp") && strstr(ml, "ntdll.dll")) got_nt = 1;
+                if (strstr(ml, "r-xp") && strstr(ml, "kernelbase.dll")) got_kb = 1;
+                if (strstr(ml, "r-xp") && strstr(ml, "kernel32.dll")) got_k32 = 1;
+            }
+            fclose(mp);
+            CHECK(got_nt && got_kb && got_k32);
+        }
+    }
 #else
     CHECKX(pQSI(255, unmapped, 64, &rl), ST_INVALID_INFO_CLASS);
     CHECKX(pQSI(163, buf, 4, &rl), ST_INVALID_INFO_CLASS);
+    CHECKX(pQSI(165, buf, 16, &rl), ST_INVALID_INFO_CLASS);
+    CHECKX(pQSI(202, buf, 1, &rl), ST_INVALID_INFO_CLASS);
 #endif
+    /* wscapi.dll builtin parity */
+    {
+        HMODULE wsc = LoadLibraryA("wscapi.dll");
+        CHECK(wsc != NULL);
+        if (wsc) {
+            typedef HRESULT (WINAPI *health_t)(DWORD, DWORD *);
+            typedef HRESULT (WINAPI *reg_t)(void *, HANDLE *, void *, void *);
+            typedef HRESULT (WINAPI *unreg_t)(HANDLE);
+            health_t pH = (health_t)(void *)GetProcAddress(wsc, "WscGetSecurityProviderHealth");
+            reg_t pR = (reg_t)(void *)GetProcAddress(wsc, "WscRegisterForChanges");
+            unreg_t pU = (unreg_t)(void *)GetProcAddress(wsc, "WscUnRegisterChanges");
+            CHECK(pH && pR && pU);
+            if (pH) {
+                DWORD hval = 0xDEAD;
+                CHECKX((NTSTATUS)pH(0x7F, &hval), (NTSTATUS)S_OK); CHECK(hval == 0);
+                CHECKX((NTSTATUS)pH(0, &hval), (NTSTATUS)E_INVALIDARG);
+                CHECKX((NTSTATUS)pH(0x7F, NULL), (NTSTATUS)E_POINTER);
+            }
+            if (pR && pU) {
+                HANDLE rh = NULL;
+                CHECKX((NTSTATUS)pR(NULL, &rh, (void *)pH, NULL), (NTSTATUS)S_OK); CHECK(rh != NULL);
+                CHECKX((NTSTATUS)pU(rh), (NTSTATUS)S_OK);
+                CHECKX((NTSTATUS)pU(NULL), (NTSTATUS)E_INVALIDARG);
+            }
+            FreeLibrary(wsc);
+        }
+    }
 
     /* 5. NtQueryVirtualMemory */
     SIZE_T vrl = 0;

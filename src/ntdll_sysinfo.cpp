@@ -730,6 +730,25 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         memcpy(buf, &z, sizeof z);
         return ST_SUCCESS;
     }
+    case 165: {   /* SystemIsolatedUserModeInformation: 16-byte SYSTEM_ISOLATED_USER_MODE_INFORMATION (VBS/HVCI disabled) */
+        if (!TT_64) return ST_INVALID_INFO_CLASS;
+        ULONG sz = 16;
+        if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
+        if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        if ((uintptr_t)buf & 7u) return (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */;
+        memset(buf, 0, sz);
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        return ST_SUCCESS;
+    }
+    case 202: {   /* SystemDmaGuardPolicyInformation: 1-byte BOOLEAN DmaGuardPolicyEnabled */
+        if (!TT_64) return ST_INVALID_INFO_CLASS;
+        ULONG sz = 1;
+        if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
+        if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        memset(buf, 0, sz);
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        return ST_SUCCESS;
+    }
     /* (classes 53 and 148, the other process lists, come here: they would have to list tt_visible_processes, as class 5) */
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformation: unsupported class %d (len %u)\n", cls, (unsigned)len);

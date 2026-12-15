@@ -2119,7 +2119,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
      * 10=BUFSZ16_OK, 11=BUFSZ_BIG, 12=NOTIMPL, 13=NOTIMPL_RL0, 14=INVPARAM,
      * 15=ACC_RL0, 16=NOTSUP, 17=NOTSUP_RL0, 18=PRIV, 19=PRIV_RL0, 20=OK0,
      * 21=LEN_NORL, 22=LEN_RL0_OR_POS, 23=80430006_RL0, 24=INVPARAM2_RL0,
-     * 25=LEN24, 26=MIN48_OK, 27=MIN4_EXACT_RL, 28=LEN16_BIG, 29=INVPARAM_RL0,
+     * 25=LEN24, 26=MIN48_OK, 27=MIN4_EXACT_RL, 29=INVPARAM_RL0,
      * 30=ACC, 31=SPECIAL. */
 #if TT_64
     static const uint8_t qsi_tbl[256] = {
@@ -2133,9 +2133,9 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         /* 112 */ 10, 31,  6,  6, 10,  3,  3,  6,  6,  2,  3,  3, 31,  0,  3,  0,
         /* 128 */ 20,  0,  0,  0,  0, 18,  3,  6,  3,  3, 11, 31,  1,  3,  0, 23,
         /* 144 */  5,  1,  0,  3,  3,  1, 31,  8,  0,  6,  6,  0,  3,  6,  8,  1,
-        /* 160 */ 14,  0, 15,  1,  3, 28,  6, 15,  0, 31,  0, 23,  3, 30, 31, 14,
+        /* 160 */ 14,  0, 15,  1,  3,  1,  6, 15,  0, 31,  0, 23,  3, 30, 31, 14,
         /* 176 */  0,  0, 14, 31,  2, 14,  3, 21,  3, 29, 31,  0, 21,  3, 31,  0,
-        /* 192 */  6, 10, 21,  6, 27,  6, 16, 31, 10,  8,  3,  0,  0,  0,  3,  9,
+        /* 192 */  6, 10, 21,  6, 27,  6, 16, 31, 10,  8,  1,  0,  0,  0,  3,  9,
         /* 208 */ 31, 15,  2,  2,  0,  8, 18, 19,  3,  0,  0,  0,  0,  9,  2,  0,
         /* 224 */  0,  0,  0,  3, 22, 22, 14,  2, 17,  0,  3, 15, 17, 17,  2,  2,
         /* 240 */  2,  3,  0,  6, 20,  0,  0, 19,  0,  0,  6,  0,  5,  6,  2,  0,
@@ -2275,7 +2275,6 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         case 25: set_rl(24u); return ST_INFO_LENGTH_MISMATCH;
         case 26: if (len < 48u || !buf) { set_rl(48u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 48); set_rl(48u); return ST_SUCCESS;
         case 27: if (len < 4u || !buf) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
-        case 28: set_rl(16u); return ST_INFO_LENGTH_MISMATCH;
         case 29: set_rl(0u); return ST_INVALID_PARAMETER;
         case 30: return ST_ACCESS_DENIED;
         case 31:

@@ -2845,12 +2845,11 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 }
 
 #ifdef __x86_64__
-/* For an EOS Easy Anti-Cheat game (anticheat.cpp tt_anticheat_image_ready): the module's dlopen hook on the traced
- * original thread inspects /proc/self/maps to locate kernel32.dll's code and patch GetProcAddress, and does not fault
- * through PROT_NONE export directories. Materialise the base DLLs' export directories and back their headers, .rdata,
- * .text and .rsrc with their system32 files (byte-for-byte identical except ImageBase on page 0; .data's function table
- * stays in memory untouched). Called on the main PE thread after tt_load_exe and before any program code runs; skips
- * cleanly on missing files, files whose bytes differ from memory or noexec mounts. */
+/* Materialise the base DLLs' (ntdll, kernelbase, kernel32) export directories and back their headers, .text, .rdata,
+ * .pdata, and .rsrc with their system32 files (byte-for-byte identical except ImageBase on page 0; .data's function
+ * table stays in memory untouched) so /proc/self/maps shows file-backed system DLLs instead of anonymous r-xp regions
+ * (needed by EOS EAC, Denuvo Anti-Cheat, and other memory-map scanners). Called on the main PE thread for all x64
+ * processes after tt_load_exe and before any program code runs; skips cleanly on missing/mismatched files or noexec mounts. */
 void tt_builtin_file_back_base_dlls(void)
 {
     for (const char *n : { "ntdll", "kernelbase", "kernel32" }) {
@@ -2888,7 +2887,9 @@ void tt_builtin_file_back_base_dlls(void)
         }
         if (!same) {
             static bool told;
-            if (!told) tt_log("%s differs from this runtime's %s.dll: not mapped from it (EOS anti-cheat may fail)\n", path, n);
+            extern bool tt_anticheat_eos_game(void);
+            if (!told && (tt_debug || tt_anticheat_eos_game()))
+                tt_log("%s differs from this runtime's %s.dll: not mapped from it\n", path, n);
             told = true;
             close(fd);
             continue;

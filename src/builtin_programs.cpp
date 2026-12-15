@@ -162,7 +162,7 @@ const char *const image_dlls[] = {
     "mpr", "dnsapi", "wldap32", "wtsapi32", "ntmarta", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "cryptsp", "cryptbase", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml", "msasn1", "mssign32", "mssip32",
     "dhcpcsvc", "dhcpcsvc6", "dxva2", "esent", "wevtapi", "wmi", "tdh", "fltlib", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "authz", "ntdsapi", "davclnt", "scardsvr", "scarddlg", "dhcpsapi", "kerberos", "msv1_0",
-    "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase", "dssenh",
+    "slc", "sppc", "amsi", "wldp", "wscapi", "apphelp", "rsaenh", "rsabase", "dssenh",
     "msvcrt", "crtdll", "msvcirt", "msvcrt40", "msvcrt20", "ucrtbase", "user32", "gdi32", "gdi32full", "gdiplus", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "windows.storage", "combase", "shlwapi", "ole32",
     "oleaut32", "olecli32", "coml2", "olesvr32", "wintypes", "olepro32", "iprop", "xolehlp", "actxprxy", "mtxdm", "rometadata",
     "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "wmasf", "mf", "evr",

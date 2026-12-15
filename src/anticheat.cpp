@@ -497,13 +497,15 @@ void tt_anticheat_name_prepare(void)
 }
 void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loaded (or not) */
 {
-    if (!eos_game()) return;
 #ifdef __x86_64__
     if (mapped) {
         extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
         tt_builtin_file_back_base_dlls();
-        game_main_teb = tt_teb();
     }
+#endif
+    if (!eos_game()) return;
+#ifdef __x86_64__
+    if (mapped) game_main_teb = tt_teb();
 #endif
     __atomic_store_n(&game_image, mapped ? 1u : 2u, __ATOMIC_RELEASE);
     tt_futex_wake(&game_image, 1);

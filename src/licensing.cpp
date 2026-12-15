@@ -2941,3 +2941,45 @@ TT_EXPORTS("wldp", licensing_wldp,
     TT_X(WldpSetWindowsLockdownRestriction),
     TT_X(WldpTraceLoggingWDACBlockDialogShown))
 
+/* ============================================================================
+ * wscapi.dll — Windows Security Center API
+ * ============================================================================ */
+
+static WINAPI HRESULT tt_WscGetSecurityProviderHealth(DWORD providers, DWORD *health)
+{
+    if (!health || !tt_mem_writable(health, sizeof(DWORD))) return E_POINTER;
+    if (!providers || (providers & ~0x7Fu)) return E_INVALIDARG;
+    DWORD good = 0;   /* WSC_SECURITY_PROVIDER_HEALTH_GOOD */
+    memcpy(health, &good, sizeof good);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WscRegisterForChanges(void *reserved, HANDLE *reg, void *cb, void *ctx)
+{
+    (void)ctx;
+    if (reserved) return E_INVALIDARG;
+    if (!reg || !tt_mem_writable(reg, sizeof(HANDLE))) return E_POINTER;
+    if (!cb) return E_INVALIDARG;
+    static uint32_t next_id = 0;
+    uintptr_t h = (uintptr_t)0x57534300u + (uintptr_t)(__atomic_add_fetch(&next_id, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
+    HANDLE hv = (HANDLE)h;
+    memcpy(reg, &hv, sizeof hv);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WscUnRegisterChanges(HANDLE reg)
+{
+    return reg ? S_OK : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_WscQueryAntiMalwareUri(void)
+{
+    return S_OK;
+}
+
+TT_EXPORTS("wscapi", licensing_wscapi,
+    TT_X(WscGetSecurityProviderHealth),
+    TT_X(WscRegisterForChanges),
+    TT_X(WscUnRegisterChanges),
+    TT_X(WscQueryAntiMalwareUri))
+
