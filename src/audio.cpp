@@ -565,6 +565,7 @@ struct MockAudioStats {
     uint64_t rt_quanta = 0;
     uint64_t total_written = 0;
     uint32_t last_writable = 0;
+    uint32_t last_low_latency = 0;
 } mock_audio;
 
 class MockAudioStream final : public tt_audio_be::Stream {
@@ -795,8 +796,9 @@ public:
         return true;
     }
     tt_audio_be::Stream *open(const std::string &, int flow, bool, bool loopback, const tt_audio_be::StreamFormat &f,
-                              uint32_t period_frames, const char *) override
+                              uint32_t period_frames, const char *, bool low_latency) override
     {
+        __atomic_store_n(&mock_audio.last_low_latency, low_latency ? 1u : 0u, __ATOMIC_RELEASE);
         uint32_t q = __atomic_load_n(&mock_audio.quantum, __ATOMIC_ACQUIRE);
         return new MockAudioStream(loopback || flow == 1, f, period_frames, q);
     }
@@ -866,6 +868,7 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
     if (what == 13) return (int64_t)__atomic_load_n(&mock_audio.rt_quanta, __ATOMIC_ACQUIRE);
     if (what == 14) return (int64_t)__atomic_load_n(&mock_audio.total_written, __ATOMIC_ACQUIRE);
     if (what == 15) return (int64_t)__atomic_load_n(&mock_audio.last_writable, __ATOMIC_ACQUIRE);
+    if (what == 16) return (int64_t)__atomic_load_n(&mock_audio.last_low_latency, __ATOMIC_ACQUIRE);
     if (what >= 0x10000 && what < 0x20000) {
         uint32_t q = (uint32_t)(what & 0xFFFF);
         if (q < 64 || q > 16384) return -1;
@@ -1145,7 +1148,7 @@ public:
         if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         if (started_) return AUDCLNT_E_NOT_STOPPED;
         if (getbuf_pending_) return AUDCLNT_E_BUFFER_OPERATION_PENDING;
-        held_ = 0; consumed_ = 0; last_pos_ = 0; read_pos_ = 0; captured_ = 0; carry_n_ = 0; discont_ = false; pkt_valid_ = false;
+        held_ = 0; consumed_ = 0; last_pos_ = 0; read_pos_ = 0; captured_ = 0; carry_n_ = 0; discont_ = false; pkt_valid_ = false; cap_full_ = false;
         seg_in_ = 0; seg_out_ = 0; phase_ = 0;
         if (stream_) {   /* drop what is queued; the next data starts at position 0 */
             stream_->flush();
@@ -1297,6 +1300,7 @@ public:
         getbuf_pending_ = false;
         if (!n) return S_OK;
         held_ -= n;
+        cap_full_ = false;
         read_pos_ += n;
         pkt_valid_ = false;
         return S_OK;
@@ -1417,6 +1421,7 @@ private:
         period_ = period;
         period_frames_ = (UINT32)pf64;
         bufsize_ = (UINT32)bf64;
+        low_latency_ = !shared_ || (explicit_period && period < DEF_PERIOD);
         if (be.impl && !dev_->name.empty()) {
             uint32_t gen = be.impl->generation();
             open_stream();
@@ -1470,7 +1475,7 @@ private:
             f.channels = m.channels; f.mask = m.mask; f.block = 4 * f.channels;
             amb_ch_ = f.channels; amb_mask_ = f.mask;
         }
-        stream_ = be.impl->open(dev_->name, dev_->flow, follow_default_, loopback_, f, period_frames_, app_name());
+        stream_ = be.impl->open(dev_->name, dev_->flow, follow_default_, loopback_, f, period_frames_, app_name(), low_latency_);
         if (!stream_) tt_log("audio: could not open a server stream; this stream runs on the null endpoint\n");
     }
     void cork(bool c) { if (stream_) stream_->set_active(!c); }
@@ -1572,18 +1577,23 @@ private:
         }
     }
     /* one engine period */
-    void tick(bool do_signal)
+    void tick(bool do_signal, bool periodic = false)
     {
         const bool meter = meter_active();
         if (capture_) {
             if (stream_) {
                 /* what the server recorded, up to the free space: a server delivering in quanta larger
-                 * than the period (PipeWire's graph may run at 1024 frames) must not overrun the endpoint
-                 * buffer; the rest waits in the server stream, which drops data if the reader stalls */
+                 * than the period (PipeWire's graph may run at 1024/2048 frames) must not overrun the
+                 * endpoint buffer; the rest waits in the server stream while the app drains it. Only
+                 * force a one-period overrun drop if the buffer stays full across an entire period. */
                 UINT32 budget = bufsize_ - held_;
-                /* a full buffer is an overrun: the oldest period goes and the next packet says so
-                 * (bug: the data waited in the server stream, which dropped it unnoticed) */
-                if (!budget) budget = period_frames_;
+                if (budget) {
+                    cap_full_ = false;
+                } else if (periodic && cap_full_) {
+                    budget = period_frames_;
+                } else if (periodic) {
+                    cap_full_ = true;
+                }
                 staging2_.resize((size_t)period_frames_ * fmt_.block);
                 float pk[32] = {};
                 bool any = false;
@@ -1941,7 +1951,7 @@ private:
             bool overdue = false;
             if (ts_diff_ns(now, next) >= 0) {
                 if (capture_) {
-                    tick(true);
+                    tick(true, true);
                 } else {
                     tick(false);
                     if (event_mode_ && event_) {
@@ -1996,7 +2006,7 @@ private:
     bool follow_default_;
     pthread_cond_t cond_;
     pthread_t thread_;
-    bool thread_started_ = false, initialized_ = false, started_ = false, quit_ = false, event_mode_ = false, shared_ = true;
+    bool thread_started_ = false, initialized_ = false, started_ = false, quit_ = false, event_mode_ = false, shared_ = true, low_latency_ = false, cap_full_ = false;
     /* TITANIA_TEST_AUDIO_STALL=start_ms:len_ms: the null endpoint consumes nothing from start_ms to
      * start_ms + len_ms after the stream's creation (tests of what runs above a stalled server) */
     uint64_t created_ = tt_monotonic_100ns();

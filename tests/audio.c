@@ -1613,6 +1613,11 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     }
     CHECK(hr == S_OK, "%s: Initialize hr=%lx", label, hr);
     if (hr != S_OK) { IAudioClient_Release(ac); IAudioClient3_Release(ac3); return; }
+    {
+        UINT32 def_pf = (UINT32)((UINT64)rate * 100000ULL / 10000000ULL);
+        int exp_ll = (exclusive || period_frames < def_pf) ? 1 : 0;
+        CHECK(hook(16) == exp_ll, "%s: low_latency=%lld want=%d", label, (long long)hook(16), exp_ll);
+    }
 
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(IAudioClient_SetEventHandle(ac, ev) == S_OK, "%s: SetEventHandle", label);

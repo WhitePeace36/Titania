@@ -62,7 +62,7 @@ struct Backend {
     virtual uint32_t generation() const { return 0; }           /* bumped on each fatal disconnect */
     virtual bool simulate_disconnect() { return false; }        /* TITANIA_TEST_HOOKS=1 only: inject fatal core_error */
     virtual Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f,
-                         uint32_t period_frames, const char *app) = 0;
+                         uint32_t period_frames, const char *app, bool low_latency) = 0;
     virtual void set_volume(const std::string &device, int flow, const Volume &v) = 0;
     virtual void set_mute(const std::string &device, int flow, bool mute) = 0;
 };

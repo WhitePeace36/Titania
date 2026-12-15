@@ -8,8 +8,9 @@
  * (channelVolumes is linear; the desktop's percentage, and our scale, is its cube root). The mix
  * format's rate is the node's negotiated Format when it has one (audio.rate, else 48 kHz).
  *
- * Streams: pw_stream with node.latency set to the WASAPI period, so the graph runs at that
- * quantum when it can (IAudioClient3's 3 ms included). WASAPI's period thread and the stream's
+ * Streams: pw_stream uses PipeWire's current graph quantum for standard 10 ms shared streams (so
+ * opening or closing a game never re-clocks other desktop apps) and sets node.latency only for
+ * low-latency streams (IAudioClient3 < 10 ms or exclusive mode). WASAPI's period thread and the stream's
  * process callback meet in a lock-free single-producer/single-consumer ring; the process
  * callback runs on PipeWire's real-time data thread (PW_STREAM_FLAG_RT_PROCESS): it only copies
  * between the ring and PipeWire's buffers, never locks, allocates or touches a TEB. Render keeps
@@ -182,15 +183,15 @@ uint32_t scale_graph_quantum(uint32_t gq, unsigned stream_rate)
     return (uint32_t)scaled;
 }
 /* Seed PwStream::quantum_ from PipeWire's "settings" metadata before the first process() callback
- * so buffered_frames() and GetStreamLatency() already account for clock.min-quantum / force-quantum. */
-uint32_t seed_quantum(uint32_t period, unsigned stream_rate)
+ * so buffered_frames() and GetStreamLatency() already account for clock.quantum / min-quantum / force-quantum. */
+uint32_t seed_quantum(uint32_t period, unsigned stream_rate, bool low_latency)
 {
     uint32_t fq = __atomic_load_n(&clock_force_quantum, __ATOMIC_ACQUIRE);
     if (fq) return scale_graph_quantum(fq, stream_rate);
     uint32_t minq = scale_graph_quantum(__atomic_load_n(&clock_min_quantum, __ATOMIC_ACQUIRE), stream_rate);
     uint32_t maxq = scale_graph_quantum(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE), stream_rate);
     uint32_t defq = scale_graph_quantum(__atomic_load_n(&clock_quantum, __ATOMIC_ACQUIRE), stream_rate);
-    uint32_t req = period ? period : defq;
+    uint32_t req = (low_latency && period) ? period : (defq ? defq : period);
     if (minq && req < minq) req = minq;
     if (maxq && req > maxq) req = maxq;
     if (req > 65536u) req = 65536u;
@@ -557,9 +558,9 @@ public:
     pw_stream_state state_ = PW_STREAM_STATE_CONNECTING;
     BYTE silence_;
 
-    PwStream(bool capture, const StreamFormat &f, uint32_t period)
+    PwStream(bool capture, const StreamFormat &f, uint32_t period, bool low_latency)
         : capture_(capture), block_(f.block), rate_(f.rate), period_(period),
-          quantum_(seed_quantum(period, f.rate)), silence_(f.fmt == FMT_U8 ? 0x80 : 0)
+          quantum_(seed_quantum(period, f.rate, low_latency)), silence_(f.fmt == FMT_U8 ? 0x80 : 0)
     {
         uint32_t cap_q = quantum_;
         uint32_t maxq = scale_graph_quantum(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE), f.rate);
@@ -976,7 +977,7 @@ public:
         return true;
     }
     Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f, uint32_t period,
-                 const char *app) override
+                 const char *app, bool low_latency) override
     {
         if (!ensure_connected()) return nullptr;
         bool capture = loopback || flow == 1;
@@ -996,13 +997,16 @@ public:
         pw_properties *props = pw.p_pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, capture ? "Capture" : "Playback",
                                                       PW_KEY_MEDIA_ROLE, "Game", PW_KEY_APP_NAME, app, PW_KEY_NODE_NAME, app,
                                                       PW_KEY_APP_ICON_NAME, "applications-games", nullptr);
-        pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", period, f.rate);   /* the WASAPI period as the quantum */
+        /* Only request a custom node.latency (lowering the shared PipeWire sink's graph quantum) when the app
+         * explicitly asks for low latency (exclusive mode or IAudioClient3 < 10 ms); standard 10 ms shared streams
+         * run at the graph's existing quantum so opening/closing a game never re-clocks other applications' audio. */
+        if (low_latency) pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", period, f.rate);
         pw.p_pw_properties_set(props, PW_KEY_NODE_DESCRIPTION, loopback ? "WASAPI loopback" : capture ? "WASAPI capture" : "WASAPI stream");
         if (loopback) pw.p_pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true");
         if (!follow_default && !device.empty()) pw.p_pw_properties_set(props, PW_KEY_TARGET_OBJECT, device.c_str());
         pw_stream *ps = pw.p_pw_stream_new(core, "WASAPI", props);
         if (!ps) return nullptr;
-        PwStream *s = new PwStream(capture, f, period);
+        PwStream *s = new PwStream(capture, f, period, low_latency);
         s->s_ = ps;
         s->registered_ = true;
         active_streams.push_back(s);
