@@ -27,12 +27,13 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     bool is_z_drive = false;
     if (ext) {
         p += 4;
+        bool in_dos_ns = true;
         for (int depth = 0; depth < 8 && (!strncasecmp(p, "GLOBALROOT\\", 11) || !strncasecmp(p, "GLOBALROOT/", 11)); depth++) {
             p += 11;
             if (!strncmp(p, "?\?\\", 3) || !strncmp(p, "?\?/", 3)) p += 3;
             else if (!strncasecmp(p, "GLOBAL?\?\\", 9) || !strncasecmp(p, "GLOBAL?\?/", 9)) p += 9;
             else if (!strncasecmp(p, "DosDevices\\", 11) || !strncasecmp(p, "DosDevices/", 11)) p += 11;
-            else break;
+            else { in_dos_ns = false; break; }
         }
         if (!strncasecmp(p, "UNC\\", 4) || !strncasecmp(p, "UNC/", 4)) {
             p += 4;
@@ -42,6 +43,9 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
             }
         } else if (!strncasecmp(p, "Volume{", 7)) {
             while (*p && *p != '\\' && *p != '/') p++;
+        } else if (in_dos_ns && !strncasecmp(p, "unix", 4) && (!p[4] || p[4] == '\\' || p[4] == '/')) {
+            is_z_drive = true;
+            p += 4;
         } else if (isalpha((unsigned char)p[0]) && p[1] == ':') {
             is_z_drive = (p[0] == 'z' || p[0] == 'Z');
             p += 2;

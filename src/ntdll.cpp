@@ -248,6 +248,8 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
     /* "\??\Volume{G}" (the volume device) and "\??\Volume{G}\path" (a file on that drive), as "\\?\Volume{G}..." (diskdev.cpp,
      * tt_win_to_unix; review 136: they opened a relative "Volume{...}") */
     else if (had_nt_prefix && istarts(n, "Volume{")) n = u"\\\\?\\" + n;
+    /* "\??\unix" and "\??\unix\path" (Wine's NT symlink to Linux "/"), as "\\?\unix..." (tt_win_to_unix) */
+    else if (had_nt_prefix && istarts(n, "unix") && (n.size() == 4 || n[4] == u'\\' || n[4] == u'/')) n = u"\\\\?\\" + n;
     out = n;
     return ST_SUCCESS;
 }
@@ -868,7 +870,8 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
     if (st) return st;
     std::string w8 = utf8(path);
     char dev[8];
-    if (!istarts(path, "\\\\") && !tt_path_device(w8.c_str(), dev)) {
+    bool is_unix_ns = istarts(path, "\\\\?\\unix") && (path.size() == 8 || path[8] == u'\\' || path[8] == u'/');
+    if ((!istarts(path, "\\\\") || is_unix_ns) && !tt_path_device(w8.c_str(), dev)) {
         char *up = tt_win_to_unix(w8.c_str());
         if (!up) return ST_NO_MEMORY;
         struct stat sb; struct timespec birth; DWORD rp;   /* the last component itself: a directory or dangling link is a reparse point, as GetFileAttributes */
@@ -934,7 +937,8 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
     if (st) return st;
     std::string w8 = utf8(path);
     char dev[8];
-    if (!istarts(path, "\\\\") && !tt_path_device(w8.c_str(), dev)) {
+    bool is_unix_ns = istarts(path, "\\\\?\\unix") && (path.size() == 8 || path[8] == u'\\' || path[8] == u'/');
+    if ((!istarts(path, "\\\\") || is_unix_ns) && !tt_path_device(w8.c_str(), dev)) {
         char *up = tt_win_to_unix(w8.c_str());
         if (!up) return ST_NO_MEMORY;
         struct stat sb; struct timespec birth; DWORD rp;

@@ -426,6 +426,87 @@ int main(void)
         }
     }
 
+    /* 9. Wine "\??\unix\..." & "\\?\unix\..." NT symlink -> direct Linux root path */
+    {
+        typedef struct { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } IOSB_;
+        typedef NTSTATUS (WINAPI *nt_cf_t)(HANDLE *, ULONG, OA *, IOSB_ *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+        typedef NTSTATUS (WINAPI *nt_of_t)(HANDLE *, ULONG, OA *, IOSB_ *, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *nt2u_t)(const OA *, char *, ULONG *, UINT);
+        nt_cf_t pNtCreateFile = (nt_cf_t)(void *)GetProcAddress(nt, "NtCreateFile");
+        nt_of_t pNtOpenFile = (nt_of_t)(void *)GetProcAddress(nt, "NtOpenFile");
+        nt2u_t pNt2u = (nt2u_t)(void *)GetProcAddress(nt, "wine_nt_to_unix_file_name");
+        CHECK(pNtCreateFile && pNtOpenFile && pNt2u);
+        if (pNtCreateFile && pNtOpenFile && pNt2u) {
+            /* Exact THE FINALS pattern: NtCreateFile("\??\unix\proc\", 0x100001, FILE_OPEN_IF) */
+            static WCHAR wproc[] = L"\\??\\unix\\proc\\";
+            USTR uproc = { (USHORT)(wcslen(wproc) * 2), (USHORT)((wcslen(wproc) + 1) * 2), wproc };
+            OA oaproc = { sizeof(OA), NULL, &uproc, 0x40, NULL, NULL };
+            IOSB_ io = { { 0 }, 0 };
+            HANDLE hproc = NULL;
+            NTSTATUS st = pNtCreateFile(&hproc, 0x100001, &oaproc, &io, NULL, 0,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        3 /* FILE_OPEN_IF */, 0x20 /* FILE_SYNCHRONOUS_IO_NONALERT */, NULL, 0);
+            CHECK(st == ST_SUCCESS && hproc != NULL);
+            if (hproc) {
+                /* Open relative "self\maps" under the \??\unix\proc\ handle */
+                static WCHAR wrel[] = L"self\\maps";
+                USTR urel = { (USHORT)(wcslen(wrel) * 2), (USHORT)((wcslen(wrel) + 1) * 2), wrel };
+                OA oarel = { sizeof(OA), hproc, &urel, 0x40, NULL, NULL };
+                HANDLE hmaps = NULL;
+                NTSTATUS st2 = pNtOpenFile(&hmaps, GENERIC_READ | SYNCHRONIZE, &oarel, &io,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE, 0x20);
+                CHECK(st2 == ST_SUCCESS && hmaps != NULL);
+                if (hmaps) {
+                    char buf[256] = { 0 };
+                    DWORD got = 0;
+                    CHECK(ReadFile(hmaps, buf, sizeof(buf) - 1, &got, NULL) && got > 0);
+                    CloseHandle(hmaps);
+                }
+                CloseHandle(hproc);
+            }
+            /* Direct NtOpenFile("\??\unix\proc\self\maps") and wine_nt_to_unix_file_name */
+            static WCHAR wmaps[] = L"\\??\\unix\\proc\\self\\maps";
+            USTR umaps = { (USHORT)(wcslen(wmaps) * 2), (USHORT)((wcslen(wmaps) + 1) * 2), wmaps };
+            OA oamaps = { sizeof(OA), NULL, &umaps, 0x40, NULL, NULL };
+            HANDLE hmaps2 = NULL;
+            CHECK(pNtOpenFile(&hmaps2, GENERIC_READ | SYNCHRONIZE, &oamaps, &io,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, 0x20) == ST_SUCCESS && hmaps2 != NULL);
+            if (hmaps2) CloseHandle(hmaps2);
+            char ubuf[128] = { 0 };
+            ULONG ulen = sizeof ubuf;
+            CHECK(pNt2u(&oamaps, ubuf, &ulen, 1) == ST_SUCCESS && !strcmp(ubuf, "/proc/self/maps"));
+            /* GLOBALROOT\??\unix resolves, while GLOBALROOT\unix (bare NT root) is rejected */
+            static WCHAR wgr_ok[] = L"\\??\\GLOBALROOT\\??\\unix\\proc\\self\\maps";
+            USTR ugr_ok = { (USHORT)(wcslen(wgr_ok) * 2), (USHORT)((wcslen(wgr_ok) + 1) * 2), wgr_ok };
+            OA oagr_ok = { sizeof(OA), NULL, &ugr_ok, 0x40, NULL, NULL };
+            memset(ubuf, 0, sizeof ubuf); ulen = sizeof ubuf;
+            CHECK(pNt2u(&oagr_ok, ubuf, &ulen, 1) == ST_SUCCESS && !strcmp(ubuf, "/proc/self/maps"));
+            static WCHAR wgr_bad[] = L"\\??\\GLOBALROOT\\unix\\proc\\self\\maps";
+            USTR ugr_bad = { (USHORT)(wcslen(wgr_bad) * 2), (USHORT)((wcslen(wgr_bad) + 1) * 2), wgr_bad };
+            OA oagr_bad = { sizeof(OA), NULL, &ugr_bad, 0x40, NULL, NULL };
+            ulen = sizeof ubuf;
+            CHECK(pNt2u(&oagr_bad, ubuf, &ulen, 1) != ST_SUCCESS);
+            CHECK(GetFileAttributesW(L"\\\\?\\GLOBALROOT\\unix\\proc\\self\\maps") == INVALID_FILE_ATTRIBUTES);
+            /* Trailing backslash on file returns ERROR_INVALID_NAME, and existing Linux colon dirs work under \\?\unix\ */
+            SetLastError(0);
+            CHECK(CreateFileW(L"\\\\?\\unix\\proc\\self\\maps\\", GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE &&
+                  GetLastError() == ERROR_INVALID_NAME);
+            if (GetFileAttributesW(L"Z:\\sys\\bus\\pci\\devices\\0000:00:00.0\\vendor") != INVALID_FILE_ATTRIBUTES) {
+                CHECK(GetFileAttributesW(L"\\\\?\\unix\\sys\\bus\\pci\\devices\\0000:00:00.0\\vendor") != INVALID_FILE_ATTRIBUTES);
+            }
+            /* Win32 CreateFileW("\\?\unix\proc\self\maps") works, while relative "unix\proc" does NOT */
+            HANDLE hcf = CreateFileW(L"\\\\?\\unix\\proc\\self\\maps", GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hcf != INVALID_HANDLE_VALUE);
+            if (hcf != INVALID_HANDLE_VALUE) CloseHandle(hcf);
+            HANDLE hrel = CreateFileW(L"unix\\proc\\self\\maps", GENERIC_READ,
+                                      FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hrel == INVALID_HANDLE_VALUE);
+            if (hrel != INVALID_HANDLE_VALUE) CloseHandle(hrel);
+        }
+    }
+
     if (!fails) printf("WINE_EXPORTS_514 OK\n");
     return fails ? 1 : 0;
 }

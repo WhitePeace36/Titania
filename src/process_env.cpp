@@ -515,6 +515,7 @@ char *tt_win_to_unix(const char *win)
     bool verbatim = !strncmp(s, "//?/", 4);
     if (!strncmp(s, "//?/", 4) || !strncmp(s, "//./", 4)) s += 4;
     else if (!strncmp(s, "/?\?/", 4)) { s += 4; verbatim = true; }
+    bool in_dos_ns = (s != tmp);
     /* "\\?\GLOBALROOT\..." / "\??\GLOBALROOT\..." (NT object namespace root): strip GLOBALROOT and
      * optional "\??\" / "\GLOBAL??\" / "\DosDevices\" prefix so drive letters, Volume{G}, SystemRoot, and Device\HarddiskVolumeN resolve */
     for (int depth = 0; depth < 8 && s != tmp && !strncasecmp(s, "GLOBALROOT/", 11); depth++) {
@@ -522,7 +523,7 @@ char *tt_win_to_unix(const char *win)
         if (!strncasecmp(s, "?\?/", 3)) s += 3;
         else if (!strncasecmp(s, "GLOBAL?\?/", 9)) s += 9;
         else if (!strncasecmp(s, "DosDevices/", 11)) s += 11;
-        else break;
+        else { in_dos_ns = false; break; }
     }
     /* "\SystemRoot" / "\SystemRoot\..." (bare or under \\?\GLOBALROOT\): C:\windows\... */
     if ((s != tmp && !strncasecmp(s, "SystemRoot", 10) && (s[10] == '/' || s[10] == '\0')) ||
@@ -561,6 +562,16 @@ char *tt_win_to_unix(const char *win)
             free_tmp();
             return tt_win_to_unix(d.c_str());
         }
+    }
+    /* Wine's "\??\unix\..." / "\\?\unix\..." NT symlink -> direct Linux root path (case-preserving). */
+    if (in_dos_ns && !strncasecmp(s, "unix", 4) && (s[4] == '/' || s[4] == '\0')) {
+        char *rest = s + 4;
+        while (rest[0] == '/' && rest[1] == '/') rest++;
+        size_t rlen = strlen(rest);
+        while (rlen > 1 && rest[rlen - 1] == '/') rest[--rlen] = '\0';
+        char *out = strdup(rlen ? rest : "/");
+        free_tmp();
+        return out;
     }
     char res_stack[PATH_MAX];
     char *res = res_stack;

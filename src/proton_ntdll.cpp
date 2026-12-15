@@ -121,10 +121,26 @@ std::string narrow(const WCHAR *w, size_t n)
 NTSTATUS nt_to_unix(const std::string &nt_in, UINT disposition, std::string &out)
 {
     std::string p = nt_in;
-    for (const char *pre : { "\\??\\", "\\\\?\\", "\\DosDevices\\", "\\GLOBAL??\\" })
-        if (!strncasecmp(p.c_str(), pre, strlen(pre))) { p = p.substr(strlen(pre)); break; }
-    if (p.size() < 2 || p[1] != ':' || !isalpha((unsigned char)p[0])) return ST_OBJECT_NAME_INVALID;   /* drive paths only */
+    bool had_nt = false, is_unix = false;
+    for (int depth = 0; depth < 8; depth++) {
+        bool stripped = false;
+        for (const char *pre : { "\\??\\", "\\\\?\\", "\\DosDevices\\", "\\GLOBAL??\\" })
+            if (!strncasecmp(p.c_str(), pre, strlen(pre))) { p = p.substr(strlen(pre)); stripped = true; break; }
+        if (!stripped) break;
+        had_nt = true;
+        if (!strncasecmp(p.c_str(), "GLOBALROOT\\", 11) || !strncasecmp(p.c_str(), "GLOBALROOT/", 11)) {
+            p = std::string("\\") + p.substr(11);
+            had_nt = false;
+            continue;
+        }
+        break;
+    }
+    if (had_nt && !strncasecmp(p.c_str(), "unix", 4) && (p.size() == 4 || p[4] == '\\' || p[4] == '/'))
+        is_unix = true;
+    else if (p.size() < 2 || p[1] != ':' || !isalpha((unsigned char)p[0]))
+        return ST_OBJECT_NAME_INVALID;   /* drive or \??\unix paths only */
     if (p.find('*') != std::string::npos || p.find('?') != std::string::npos) return ST_OBJECT_NAME_INVALID;
+    if (is_unix) p = std::string("\\\\?\\") + p;
     char *u = tt_win_to_unix(p.c_str());
     if (!u) return ST_OBJECT_PATH_NOT_FOUND;
     out = u;

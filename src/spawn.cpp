@@ -3740,6 +3740,7 @@ NTSTATUS nt_image_path_to_win32(const ws &in, ws &out)
         }
         if (had_nt_prefix && istarts_ascii(n, "UNC\\")) n = u"\\\\" + n.substr(4);
         else if (had_nt_prefix && istarts_ascii(n, "Volume{")) n = u"\\\\?\\" + n;
+        else if (had_nt_prefix && istarts_ascii(n, "unix") && (n.size() == 4 || n[4] == u'\\' || n[4] == u'/')) n = u"\\\\?\\" + n;
         if (n.empty()) return UP_OBJECT_NAME_INVALID;
         out = n;
         return UP_SUCCESS;
