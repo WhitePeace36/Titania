@@ -730,6 +730,14 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         memcpy(buf, &z, sizeof z);
         return ST_SUCCESS;
     }
+    case 164: {   /* SystemCodeIntegrityPolicyInformation: 32-byte SYSTEM_CODEINTEGRITYPOLICY_INFORMATION */
+        ULONG sz = 32;
+        if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
+        if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        memset(buf, 0, sz);
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        return ST_SUCCESS;
+    }
     case 165: {   /* SystemIsolatedUserModeInformation: 16-byte SYSTEM_ISOLATED_USER_MODE_INFORMATION (VBS/HVCI disabled) */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         ULONG sz = 16;
@@ -743,6 +751,14 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 202: {   /* SystemDmaGuardPolicyInformation: 1-byte BOOLEAN DmaGuardPolicyEnabled */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         ULONG sz = 1;
+        if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
+        if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        memset(buf, 0, sz);
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        return ST_SUCCESS;
+    }
+    case 206: {   /* SystemLeapSecondInformation: 8-byte SYSTEM_LEAP_SECOND_INFORMATION { BOOLEAN Enabled; ULONG Flags; } */
+        ULONG sz = 8;
         if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
         if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
         memset(buf, 0, sz);

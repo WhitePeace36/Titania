@@ -242,6 +242,24 @@ int main(int argc, char **argv)
     CHECKX(pQSI(165, buf, 16, &rl), ST_INVALID_INFO_CLASS);
     CHECKX(pQSI(202, buf, 1, &rl), ST_INVALID_INFO_CLASS);
 #endif
+    /* cls=164 (SystemCodeIntegrityPolicyInformation: 32B) & cls=206 (SystemLeapSecondInformation: 8B) */
+    {
+        unsigned char cip[32], ls[8];
+        memset(cip, 0xAA, sizeof cip); memset(ls, 0xBB, sizeof ls);
+        rl = 0; CHECKX(pQSI(164, cip, 32, &rl), ST_OK); CHECKX(rl, 32u);
+        CHECK(cip[0] == 0 && cip[31] == 0);
+        rl = 0; CHECKX(pQSI(164, cip, 16, &rl), ST_INFO_LENGTH_MISMATCH); CHECKX(rl, 32u);
+        rl = 0xDEADu;
+#ifdef _WIN64
+        CHECKX(pQSI(164, unmapped, 16, &rl), ST_ACCESS_VIOLATION); CHECKX(rl, 0xDEADu);
+#else
+        CHECKX(pQSI(164, unmapped, 16, &rl), ST_INFO_LENGTH_MISMATCH); CHECKX(rl, 32u);
+#endif
+        rl = 0xDEADu; CHECKX(pQSI(164, unmapped, 32, &rl), ST_ACCESS_VIOLATION); CHECKX(rl, 0xDEADu);
+        rl = 0; CHECKX(pQSI(206, ls, 8, &rl), ST_OK); CHECKX(rl, 8u);
+        CHECK(ls[0] == 0 && ls[7] == 0);
+        rl = 0; CHECKX(pQSI(206, ls, 4, &rl), ST_INFO_LENGTH_MISMATCH); CHECKX(rl, 8u);
+    }
     /* wscapi.dll builtin parity */
     {
         HMODULE wsc = LoadLibraryA("wscapi.dll");
