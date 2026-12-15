@@ -1032,6 +1032,35 @@ static bool cow_fault_locked(void *addr)
     region_set(page, 4096, np, 0, 64 /* COW_DIRTY */);
     return true;
 }
+/* Materialize armed PAGE_WRITECOPY/PAGE_EXECUTE_WRITECOPY pages in [addr, addr+len) before
+ * process_vm_writev (WriteProcessMemory/NtWriteVirtualMemory), which does not trigger SIGSEGV COW. */
+bool tt_vm_cow_materialize(void *addr, size_t len)
+{
+    if (!len || !__atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED)) return false;
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a) return false;
+    uintptr_t lo = a & ~(uintptr_t)0xFFF, hi = (end + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (hi < lo) return false;
+    bool any = false;
+    mem_lock_enter();
+    for (uintptr_t p = lo; p < hi; ) {
+        region_node *n = region_find((void *)p);
+        if (!n) break;
+        if (cow_candidate(n->r)) {
+            if (!cow_fault_locked((void *)p)) break;
+            any = true;
+            p += 4096;
+        } else {
+            DWORD acc = n->r.prot & 0xFF;
+            if (n->r.state != MEM_COMMIT || (n->r.prot & 0x100) || (acc != 0x04 && acc != 0x40)) break;
+            uintptr_t next = (uintptr_t)(n->r.base + n->r.size);
+            if (next <= p) break;
+            p = next;
+        }
+    }
+    mem_lock_leave();
+    return any;
+}
 /* (mem_lock or vm_read) the access is allowed by now: another thread took the guard off (its fault, VirtualProtect)
  * between this fault and now */
 static bool fault_now_ok(void *addr, int write)

@@ -2192,8 +2192,9 @@ bool hkcr_overridden() { return overrides[0] && !overrides[0]->deleted; }
 LONG key_err;   /* why key_of found none */
 LONG no_key() { return key_err; }
 /* "\REGISTRY" itself (NtOpenKey), above the two trees: can be listed and opened from, nothing else (top_ok: a call that does one of these) */
+const DWORD KEY_TRACKED = 0x08000000, KEY_QUERY = 0x1, KEY_SET = 0x2, KEY_CREATE_SUB = 0x4, KEY_ENUM = 0x8, KEY_NOTIFY_ = 0x10, DELETE_ = 0x10000;
 Key top_key;
-Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false)
+Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false, DWORD want_access = 0)
 {
     key_err = ERROR_INVALID_HANDLE;
     refresh_all();   /* other processes' changes first */
@@ -2206,6 +2207,11 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
     if (Key *r = root_key(h)) { if (view) *view = NATIVE_VIEW; return r; }
     tt::Ref o = tt::handle(h, TT_OBJ_KEY);
     if (!o) return nullptr;
+    if (want_access) {
+        /* Windows ObReferenceObjectByHandle checks granted handle access before Cm checks Key->Delete */
+        DWORD a = tt_handle_access(h);
+        if ((a & KEY_TRACKED) && (a & want_access) != want_access) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
+    }
     if (o->u.key.pend) {   /* a key handle from another process (tt_key_import): its key, now that the registry is here */
         const char *p = o->u.key.pend;
         Key *k = walk(p[0] == 'M' ? &reg.machine : &reg.users, utf16(p + 1).c_str(), false);   /* (a NUL in a name travels as NAME_NUL) */
@@ -2709,7 +2715,7 @@ void drop_closed(Key *tree)
  * descriptor stored anywhere nothing is checked (tt_access_limited, tt_reg_checks: one flag test). Every Reg* and
  * Nt*Key call is checked, Titania's wrappers' too, except Titania's own lookups inside a tt_reg_system scope (fonts,
  * COM, the SCM: the kernel and the system's services); a handle the program opened is checked whoever uses it. KEY_TRACKED marks a handle with granted rights. */
-const DWORD KEY_TRACKED = 0x08000000, KEY_QUERY = 0x1, KEY_SET = 0x2, KEY_CREATE_SUB = 0x4, KEY_ENUM = 0x8, KEY_NOTIFY_ = 0x10, DELETE_ = 0x10000;
+/* KEY_TRACKED..DELETE_ declared above key_of */
 bool checks_on() { return tt_access_limited() || __atomic_load_n(&tt_reg_checks, __ATOMIC_ACQUIRE); }
 /* generic rights as key rights (KEY_READ, KEY_WRITE, KEY_EXECUTE, KEY_ALL_ACCESS) */
 DWORD tt_key_map(DWORD a)
@@ -3273,7 +3279,7 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
     }
     tt::ScopedLock l(reg.lock);
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr);
+    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = find_value(k, cr, name);
@@ -3298,7 +3304,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     else if (len) v.data.assign(data, data + len);
     u16 ln = lower(v.name);
     tt::ScopedLock l(reg.lock);
-    Key *k = key_of(h);
+    Key *k = key_of(h, nullptr, nullptr, false, KEY_SET);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_SET)) return e;
     Txn t(k->hive);
@@ -3433,7 +3439,7 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
     if (is_performance(h)) return performance_key(h, ERROR_NO_MORE_ITEMS);
     tt::ScopedLock l(reg.lock);
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr, true);
+    Key *k = key_of(h, nullptr, &cr, true, KEY_ENUM);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_ENUM)) return e;
     const Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, idx);
@@ -3464,7 +3470,7 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     if (is_performance(h)) return ERROR_MORE_DATA;   /* (the counter names never fit a value's name: Windows) */
     tt::ScopedLock l(reg.lock);
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr);
+    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = merged_at(k->values, cr.on && cr.mach ? &cr.mach->values : nullptr, idx);
@@ -3507,7 +3513,8 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     tt::ScopedLock l(reg.lock);
     int view;
     Cr cr;
-    Key *p = key_of(h, &view, &cr);
+    DWORD del_want = (sub && (!tree || *sub)) ? 0u : (tree ? (KEY_ENUM | KEY_SET) : DELETE_);
+    Key *p = key_of(h, &view, &cr, false, del_want);
     if (!p) return no_key();
     /* HKCR: the user's key if there is one, else the machine's */
     std::optional<Txn> t;
@@ -3677,7 +3684,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     tt::ScopedLock l(reg.lock);
     int view;
     Cr cr;
-    Key *p = key_of(h, &view, &cr);
+    Key *p = key_of(h, &view, &cr, false, (sub && *sub) ? 0u : 0x20006u);
     if (!p) return no_key();
     std::optional<Txn> t;
     Key *k;
@@ -4082,7 +4089,7 @@ bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
 DWORD tt_key_need(HANDLE k, DWORD rights)
 {
     tt::ScopedLock l(reg.lock);
-    Key *key = key_of(k);
+    Key *key = key_of(k, nullptr, nullptr, false, rights);
     if (!key) return (DWORD)no_key();
     return (DWORD)need(k, key, rights);
 }
@@ -4090,7 +4097,7 @@ DWORD tt_key_need(HANDLE k, DWORD rights)
 LONG tt_reg_key_names(HANDLE h, u16 *name, u16 *cls, u16 *path, int *hive, uint64_t *time)
 {
     tt::ScopedLock l(reg.lock);
-    Key *k = key_of(h, nullptr, nullptr, true);
+    Key *k = key_of(h, nullptr, nullptr, true, time ? KEY_QUERY : 0u);
     if (!k) return no_key();
     if (time) { if (LONG e = need(h, k, KEY_QUERY)) return e; *time = k->write_time; }
     *name = k->name; *cls = k->cls;
@@ -4107,7 +4114,7 @@ LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
     tt::ScopedLock l(reg.lock);
     int view;
     Cr cr;
-    Key *k = key_of(h, &view, &cr, true);
+    Key *k = key_of(h, &view, &cr, true, KEY_ENUM);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_ENUM)) return e;
     Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, index);
@@ -4122,7 +4129,7 @@ LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<u
     TT_REG_CALL;
     tt::ScopedLock l(reg.lock);
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr);
+    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     u16 path = path_of(name);
@@ -4139,7 +4146,7 @@ LONG tt_reg_query_values(HANDLE h, const std::vector<u16> &names, std::vector<DW
     TT_REG_CALL;
     tt::ScopedLock l(reg.lock);
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr);
+    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     for (auto &n : names) {
@@ -4156,7 +4163,7 @@ LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len)
 {
     TT_REG_CALL;
     tt::ScopedLock l(reg.lock);
-    Key *k = key_of(h);
+    Key *k = key_of(h, nullptr, nullptr, false, (cls == 0 || cls == 1) ? KEY_SET : 0u);
     if (!k) return no_key();
     if (cls == 0 || cls == 1) {
         if (LONG e = need(h, k, KEY_SET)) return e;
@@ -4240,9 +4247,9 @@ LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     tt::ScopedLock l(reg.lock);
-    Key *hk = key_of(high);
+    Key *hk = key_of(high, nullptr, nullptr, false, KEY_QUERY | KEY_ENUM);
     if (!hk) return no_key();
-    Key *lk = key_of(low);
+    Key *lk = key_of(low, nullptr, nullptr, false, KEY_QUERY | KEY_ENUM);
     if (!lk) return no_key();
     constexpr DWORD req = KEY_QUERY | KEY_ENUM;
     if (!is_predefined(high)) {
@@ -4689,7 +4696,7 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
 {
     Str sn(n); TT_REG_CALL_ARGS(sn.ok);
     tt::ScopedLock l(reg.lock);
-    Key *key = key_of(k); if (!key) return no_key();
+    Key *key = key_of(k, nullptr, nullptr, false, KEY_SET); if (!key) return no_key();
     if (LONG e = need(k, key, KEY_SET)) return e;
     Txn t(key->hive);
     if (key->deleted) return ERROR_KEY_DELETED;
@@ -4747,7 +4754,7 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
         if (sd) sd_len = (DWORD)tt_key_sd(k, 7, &sd_err).size();
         tt::ScopedLock l(reg.lock);
         Cr cr;
-        Key *key = key_of(k, nullptr, &cr, true); if (!key) return no_key();
+        Key *key = key_of(k, nullptr, &cr, true, KEY_QUERY); if (!key) return no_key();
         if (LONG e = need(k, key, KEY_QUERY)) return e;
         name = key->cls;
         time = key->write_time;
@@ -4832,7 +4839,7 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     Cr cr, cr2;
     Key *second = sub ? key_of(sub, nullptr, &cr2) : nullptr;
     if (sub && !second) return no_key();
-    Key *key = key_of(k, nullptr, &cr);
+    Key *key = key_of(k, nullptr, &cr, false, KEY_NOTIFY_);
     if (!key) return no_key();
     if (LONG e = need(k, key, KEY_NOTIFY_)) return e;
     tt::Ref o = tt::handle(k, TT_OBJ_KEY);   /* (none: a predefined key) */
@@ -5014,7 +5021,7 @@ static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, 
 {
     tt::ScopedLock l(reg.lock);
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr);
+    Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if ((!list && n) || !total) return ERROR_INVALID_PARAMETER;
     if (LONG e = need(h, k, KEY_QUERY)) return e;

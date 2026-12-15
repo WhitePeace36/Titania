@@ -2083,22 +2083,37 @@ static DWORD set_protect(pid_t pid, uintptr_t a, size_t n, DWORD prot, DWORD *ol
 }
 /* the count of a short write: what was written, 0 when the source is not readable to its end (Windows checks the whole
  * source before it writes: Wine's kernel32 virtual tests; bug, review 179 L1: the bytes before the fault were reported) */
-static size_t short_count(const void *buf, size_t w, size_t n)
+static bool buf_readable(const void *buf, size_t w, size_t n)
 {
     for (uintptr_t p = (uintptr_t)buf + w, end = (uintptr_t)buf + n; p < end && p >= (uintptr_t)buf; p = (p | 0xFFF) + 1) {
         char one; struct iovec l = { &one, 1 }, r = { (void *)p, 1 };
-        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return 0;
+        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return false;
     }
-    return w;
+    return true;
+}
+static size_t short_count(const void *buf, size_t w, size_t n)
+{
+    return buf_readable(buf, w, n) ? w : 0;
 }
 /* writes [addr, addr + n) of our process, the pages as their protection allows (process_vm_writev does not write
- * through it) */
+ * through it, nor trigger SIGSEGV COW on armed PAGE_WRITECOPY/PAGE_EXECUTE_WRITECOPY views) */
 static DWORD vm_write(void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
     struct iovec l = { (void *)buf, n }, r = { addr, n };
     ssize_t w = n ? process_vm_writev(getpid(), &l, 1, &r, 1, 0) : 0;
     if (w < 0) w = 0;
-    if ((size_t)w < n) w = (ssize_t)short_count(buf, (size_t)w, n);
+    if ((size_t)w < n) {
+        if (!buf_readable(buf, (size_t)w, n)) {
+            w = 0;
+        } else {
+            extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
+            if (tt_vm_cow_materialize((char *)addr + w, n - (size_t)w)) {
+                struct iovec l2 = { (char *)buf + w, n - (size_t)w }, r2 = { (char *)addr + w, n - (size_t)w };
+                ssize_t w2 = process_vm_writev(getpid(), &l2, 1, &r2, 1, 0);
+                if (w2 > 0) w += w2;
+            }
+        }
+    }
     if (done) *done = (SIZE_T)w;
     return w == (ssize_t)n ? 0 : ERROR_PARTIAL_COPY;
 }
