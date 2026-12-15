@@ -16,8 +16,8 @@ typedef LONG NTSTATUS;
 typedef struct { ULONG_PTR Type, Name, Language; } LDR_RES_INFO;
 
 #ifdef _WIN64
-enum { THUNK_HEAD_LEN = 24, THUNK_TOTAL_LEN = 30 };
-static const BYTE want_head[THUNK_HEAD_LEN + 2] = {
+enum { THUNK_HEAD_LEN = 24, THUNK_TOTAL_LEN = 29, UTS_TOTAL_LEN = 30 };
+static const BYTE want_head[THUNK_HEAD_LEN + 1] = {
     0x48, 0x8B, 0xC9,                   /* mov rcx, rcx */
     0x48, 0x8B, 0xD2,                   /* mov rdx, rdx */
     0x48, 0x8B, 0xC0,                   /* mov rax, rax */
@@ -25,10 +25,15 @@ static const BYTE want_head[THUNK_HEAD_LEN + 2] = {
     0x48, 0x8B, 0xF6,                   /* mov rsi, rsi */
     0x48, 0x8B, 0xFF,                   /* mov rdi, rdi */
     0x90, 0x90, 0x90, 0x90, 0x90, 0x90, /* 6x nop (24 bytes) */
-    0xFF, 0x25,                         /* jmp [rip + disp32] */
+    0xE8,                               /* call <in-image shared dispatcher> */
+};
+static const BYTE want_uts_head[THUNK_HEAD_LEN + 2] = {
+    0x48, 0x8B, 0xC9, 0x48, 0x8B, 0xD2, 0x48, 0x8B, 0xC0, 0x48, 0x8B, 0xDB,
+    0x48, 0x8B, 0xF6, 0x48, 0x8B, 0xFF, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0xFF, 0x25,
 };
 #else
-enum { THUNK_HEAD_LEN = 14, THUNK_TOTAL_LEN = 20 };
+enum { THUNK_HEAD_LEN = 14, THUNK_TOTAL_LEN = 20, UTS_TOTAL_LEN = 20 };
 static const BYTE want_head[THUNK_HEAD_LEN + 2] = {
     0x8B, 0xFF,                         /* mov edi, edi */
     0x8B, 0xC0,                         /* mov eax, eax */
@@ -39,6 +44,7 @@ static const BYTE want_head[THUNK_HEAD_LEN + 2] = {
     0x90, 0x90,                         /* nop; nop */
     0xFF, 0x25,                         /* jmp dword ptr [abs32] */
 };
+#define want_uts_head want_head
 #endif
 
 static int has_0f_1f(const BYTE *p, size_t n)
@@ -212,7 +218,7 @@ int main(void)
         CHECK(!has_0f_1f(pLdr, 32));
     }
     if (pUts) {
-        CHECK(!memcmp(pUts, want_head, sizeof want_head));
+        CHECK(!memcmp(pUts, want_uts_head, sizeof want_uts_head));
         CHECK(!has_0f_1f(pUts, 32));
     }
     if (pGdi) {
@@ -250,10 +256,10 @@ int main(void)
         const BYTE *dUts = eat_find_disk(nt_disk, fsz, "RtlUserThreadStart", &avail);
         CHECK(dUts && avail >= 32);
         if (dUts && avail >= 32) {
-            CHECK(!memcmp(dUts, want_head, sizeof want_head));
+            CHECK(!memcmp(dUts, want_uts_head, sizeof want_uts_head));
             CHECK(!has_0f_1f(dUts, 32));
 #ifdef _WIN64
-            if (pUts) CHECK(!memcmp(dUts, pUts, THUNK_TOTAL_LEN));
+            if (pUts) CHECK(!memcmp(dUts, pUts, UTS_TOTAL_LEN));
 #endif
         }
         free(nt_disk);

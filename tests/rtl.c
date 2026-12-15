@@ -1483,7 +1483,7 @@ static void *export_target(void *p)
     if (!p) return NULL;
 #ifdef _WIN64
     /* On x86-64 every base-DLL export resolves to in-image code (syscall stub, k32/nt body,
-     * 24-byte hook-safe prologue + FF 25 disp32 thunk, or CC C3 Dbg*BreakPoint): GetProcAddress
+     * 24-byte hook-safe prologue + E8 rel32 / FF 25 disp32 thunk, or CC C3 Dbg*BreakPoint): GetProcAddress
      * and the PE EAT return the exact same in-image address. */
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
     if (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8) return p;   /* syscall stub */
@@ -1491,7 +1491,7 @@ static void *export_target(void *p)
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
     if (!memcmp(p, "\xFC\x48\x8B\x05", 4) && ((BYTE *)p)[0x29] == 0xE8) return p; /* ntdll!KiUserExceptionDispatcher */
     if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x48\x8B\xF6\x48\x8B\xFF\x90\x90\x90\x90\x90\x90", 24) &&
-        ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;
+        (((BYTE *)p)[24] == 0xE8 || (((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25))) return p;
     /* In-image .data export (ntdll LdrSystemDllInitBlock, _fltused; user32 gSharedInfo, gapfnScSendMessage): a
      * .data section is PAGE_READWRITE (tests/game_blockers_535.c) */
     MEMORY_BASIC_INFORMATION mbi;
@@ -1650,7 +1650,7 @@ static void test_gpa_in_image(void)
         0x48, 0x8B, 0x4C, 0x24, 0x08,   /* mov rcx, [rsp+0x08] */
         0x48, 0x8B, 0x54, 0x24, 0x10,   /* mov rdx, [rsp+0x10] */
     };
-    CHECK(!memcmp(gpa, gpa_head, sizeof gpa_head) && gpa[24] == 0xFF && gpa[25] == 0x25 && gpa[30] == 0xCC &&
+    CHECK(!memcmp(gpa, gpa_head, sizeof gpa_head) && gpa[24] == 0xE8 && gpa[29] == 0xCC &&
           RtlLookupFunctionEntry((DWORD64)gpa, &ib, NULL) != NULL && ib == (DWORD64)k);
     /* a verbatim-copy 14-byte detour (like EOS EAC's push/mov/ret hook): copy the first 14 bytes unchanged into a
      * trampoline followed by a 14-byte jump back to gpa + 14, and patch gpa[0..13] with push lo32; mov [rsp+4], hi32; ret */

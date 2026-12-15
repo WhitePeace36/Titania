@@ -190,15 +190,22 @@ int main(void)
     if (kprobe) CHECK(VirtualFree(kprobe, 0, MEM_RELEASE));
 #endif
 
-    /* 2. Verify 24-byte (x64) / 14-byte (i386) clean universal prologue before FF 25, in-memory and on-disk */
+    /* 2. Verify 24-byte (x64) / 14-byte (i386) clean universal prologue before E8 (x64) / FF 25 (i386), in-memory and on-disk */
+#ifdef _WIN64
+    #define CHECK_TAIL(p) CHECK((p)[PROLOGUE_LEN] == 0xE8)
+    #define THUNK_CMP_LEN 29
+#else
+    #define CHECK_TAIL(p) CHECK((p)[PROLOGUE_LEN] == 0xFF && (p)[PROLOGUE_LEN + 1] == 0x25)
+    #define THUNK_CMP_LEN THUNK_LEN
+#endif
     if (pLdr) {
         CHECK(!memcmp(pLdr, want_prologue, PROLOGUE_LEN));
-        CHECK(pLdr[PROLOGUE_LEN] == 0xFF && pLdr[PROLOGUE_LEN + 1] == 0x25);
+        CHECK_TAIL(pLdr);
         CHECK(prologue_clean(pLdr, PROLOGUE_LEN));
     }
     if (pGdi) {
         CHECK(!memcmp(pGdi, want_prologue, PROLOGUE_LEN));
-        CHECK(pGdi[PROLOGUE_LEN] == 0xFF && pGdi[PROLOGUE_LEN + 1] == 0x25);
+        CHECK_TAIL(pGdi);
         CHECK(prologue_clean(pGdi, PROLOGUE_LEN));
     }
 
@@ -217,10 +224,10 @@ int main(void)
         CHECK(dLdr && avail >= 32);
         if (dLdr && avail >= 32) {
             CHECK(!memcmp(dLdr, want_prologue, PROLOGUE_LEN));
-            CHECK(dLdr[PROLOGUE_LEN] == 0xFF && dLdr[PROLOGUE_LEN + 1] == 0x25);
+            CHECK_TAIL(dLdr);
             CHECK(prologue_clean(dLdr, PROLOGUE_LEN));
 #ifdef _WIN64
-            if (pLdr) CHECK(!memcmp(dLdr, pLdr, THUNK_LEN));
+            if (pLdr) CHECK(!memcmp(dLdr, pLdr, THUNK_CMP_LEN));
 #endif
         }
         free(nt_disk);
@@ -234,10 +241,10 @@ int main(void)
         CHECK(dGdi && avail >= 32);
         if (dGdi && avail >= 32) {
             CHECK(!memcmp(dGdi, want_prologue, PROLOGUE_LEN));
-            CHECK(dGdi[PROLOGUE_LEN] == 0xFF && dGdi[PROLOGUE_LEN + 1] == 0x25);
+            CHECK_TAIL(dGdi);
             CHECK(prologue_clean(dGdi, PROLOGUE_LEN));
 #ifdef _WIN64
-            if (pGdi) CHECK(!memcmp(dGdi, pGdi, THUNK_LEN));
+            if (pGdi) CHECK(!memcmp(dGdi, pGdi, THUNK_CMP_LEN));
 #endif
         }
         free(gdi_disk);

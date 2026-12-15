@@ -3999,7 +3999,20 @@ static __attribute__((noinline)) int exit_trace(int damage)
     BYTE *gso = (BYTE *)GetProcAddress(GetModuleHandleA("gdi32.dll") ? GetModuleHandleA("gdi32.dll") : LoadLibraryA("gdi32.dll"), "GetStockObject");
     void *probe = gso;
 #ifdef _WIN64
-    if (gso && gso[24] == 0xFF && gso[25] == 0x25) {
+    if (gso && gso[24] == 0xE8) {
+        INT32 rel = 0, d1 = 0, d2 = 0;
+        memcpy(&rel, gso + 25, 4);
+        BYTE *dp = gso + 29 + rel;
+        if (dp[0] == 0x41 && dp[1] == 0x5B && dp[2] == 0x4C && dp[3] == 0x8D && dp[4] == 0x15 &&
+            dp[16] == 0x4C && dp[17] == 0x8D && dp[18] == 0x15) {
+            memcpy(&d1, dp + 5, 4);
+            memcpy(&d2, dp + 19, 4);
+            BYTE *origin = dp + 9 + d1;
+            BYTE *tbl = dp + 23 + d2;
+            UINT64 diff = (UINT64)(gso + 29 - origin);
+            if ((diff & 31) == 0) memcpy(&probe, tbl + (diff >> 2), sizeof probe);
+        }
+    } else if (gso && gso[24] == 0xFF && gso[25] == 0x25) {
         INT32 disp = 0; memcpy(&disp, gso + 26, 4);
         memcpy(&probe, gso + 30 + disp, sizeof probe);
     }

@@ -215,6 +215,27 @@ static int has_ci_substr(const BYTE *buf, size_t n, const char *needle)
     return 0;
 }
 
+static const uint64_t *manual_thunk_slot(const BYTE *th)
+{
+    if (th[24] == 0xFF && th[25] == 0x25) {
+        int32_t disp = 0;
+        memcpy(&disp, th + 26, 4);
+        return (const uint64_t *)(const void *)(th + 30 + disp);
+    }
+    if (th[24] == 0xE8) {
+        int32_t rel = 0;
+        memcpy(&rel, th + 25, 4);
+        const BYTE *dp = th + 29 + rel;
+        int32_t d1 = 0, d2 = 0;
+        memcpy(&d1, dp + 5, 4);
+        memcpy(&d2, dp + 19, 4);
+        const BYTE *base_ret = dp + 9 + d1;
+        const BYTE *tbl = dp + 23 + d2;
+        return (const uint64_t *)(const void *)(tbl + (((th + 29) - base_ret) >> 2));
+    }
+    return NULL;
+}
+
 /* 1 & 2: Black Ops Cold War path — NtCreateFile+NtReadFile of gdi32.dll -> VirtualAlloc(RWX) & PAGE_READONLY .data */
 static void test_gdi32_manual(void)
 {
@@ -233,16 +254,14 @@ static void test_gdi32_manual(void)
     if (pGdiInit) {
         /* Verify thunk slot holds opaque non-canonical sentinel before first call */
         const BYTE *th = (const BYTE *)(void *)pGdiInit;
-        CHECK(th[24] == 0xFF && th[25] == 0x25);
-        int32_t disp = 0;
-        memcpy(&disp, th + 26, 4);
-        const uint64_t *slot = (const uint64_t *)(const void *)(th + 30 + disp);
-        CHECK(*slot == SENTINEL);
+        CHECK(th[24] == 0xE8);
+        const uint64_t *slot = manual_thunk_slot(th);
+        CHECK(slot != NULL && *slot == SENTINEL);
 
         BOOL r1 = pGdiInit(img.base, DLL_PROCESS_ATTACH);
         CHECK(r1 != FALSE);
         /* Slot is now filled with a real host pointer, no longer the sentinel */
-        CHECK(*slot != SENTINEL && *slot != 0);
+        CHECK(slot && *slot != SENTINEL && *slot != 0);
 
         /* RWX protection on .data must be preserved (not downgraded to RW or RO) */
         MEMORY_BASIC_INFORMATION mbi;
@@ -263,14 +282,12 @@ static void test_gdi32_manual(void)
     CHECK(pGdiInit != NULL);
     if (pGdiInit) {
         const BYTE *th = (const BYTE *)(void *)pGdiInit;
-        int32_t disp = 0;
-        memcpy(&disp, th + 26, 4);
-        const uint64_t *slot = (const uint64_t *)(const void *)(th + 30 + disp);
-        CHECK(*slot == SENTINEL);
+        const uint64_t *slot = manual_thunk_slot(th);
+        CHECK(slot != NULL && *slot == SENTINEL);
 
         BOOL r1 = pGdiInit(img.base, DLL_PROCESS_ATTACH);
         CHECK(r1 != FALSE);
-        CHECK(*slot != SENTINEL && *slot != 0);
+        CHECK(slot && *slot != SENTINEL && *slot != 0);
 
         /* PAGE_READONLY on .data must be restored after fill */
         MEMORY_BASIC_INFORMATION mbi;
