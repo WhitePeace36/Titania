@@ -69,7 +69,7 @@ typedef struct { const void **vtbl; } COM_OBJ;
 typedef struct { GUID fmtid; DWORD pid; } SW_PROPERTYKEY;
 typedef struct {
     WORD vt; WORD r1; WORD r2; WORD r3;
-    union { LONG lVal; ULONG ulVal; LPWSTR pwszVal; ULONGLONG ullVal; } u;
+    union { LONG lVal; ULONG ulVal; LPWSTR pwszVal; ULONGLONG ullVal; uint64_t pad[2]; } u;
 } SW_PROPVARIANT;
 
 static const GUID SW_IID_IPropertyStore =
@@ -814,9 +814,13 @@ int main(void)
     if (pCI) pCI(NULL, 2 /* COINIT_APARTMENTTHREADED */);
 
     fuzz_shell();
+    g_rng = 0x544954414E494243ULL;
     fuzz_http();
+    g_rng = 0x544954414E494343ULL;
     fuzz_net();
+    g_rng = 0x544954414E494443ULL;
     fuzz_sys();
+    g_rng = 0x544954414E494543ULL;
     fuzz_mmio();
 
     if (pCU) pCU();
