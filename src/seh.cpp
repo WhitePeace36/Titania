@@ -1229,9 +1229,13 @@ static void unwind_locks_drop(uintptr_t sp)
 /* an unwind is at the frame sp: the runtime's calls below it are over, before the program's __finally block, which may
  * wait for a thread that wants one of their locks. Frame by frame, not all up front: the block may end this unwind with
  * its own to a nearer frame, and what lies above that stays live. */
+extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
+extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp);                     /* unixlib.cpp */
+extern "C" void tt_unix_call_unpause(uintptr_t slot[3]);                                 /* unixlib.cpp */
 static void unwind_calls_left(uintptr_t sp)
 {
     unwind_locks_drop(sp);
+    tt_unix_call_unwind(sp, frame_left);
     tt_thread *t = tt_current();
     if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, sp);   /* Winsock calls */
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -1240,6 +1244,7 @@ extern __thread uintptr_t tt_heap_noser;   /* kernel32_heap.cpp */
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     unwind_locks_drop(sp);
+    tt_unix_call_unwind(sp, frame_left);
     if (tt_heap_noser && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
     uintptr_t f = top_filter_frame;
     if (f && frame_left(f, sp)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
@@ -1364,7 +1369,10 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
         if (!cur) continue;
         veh_call_frame vf = { (uintptr_t)&vf, head, cur, snap[i].id, veh_call_top };
         veh_call_top = &vf;
+        uintptr_t ucall_slot[3];
+        tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
         if (fn && ((tramp && kued_ret_slot) ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
+        tt_unix_call_unpause(ucall_slot);
         if (veh_call_top == &vf) veh_call_top = vf.prev;
         veh_drop_ref(head, cur, snap[i].id);
     }

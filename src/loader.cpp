@@ -432,7 +432,7 @@ static bool addr_in_titania(const void *p)
     return (const char *)p >= __executable_start && (const char *)p < _end;
 }
 /* Public Wine APIs are listed in ntdll/kernel32 export directories; internal Proton/Wine plumbing
- * (__wine_*, opengl32's wglWine*, and any non-public wine_* helpers) stay omitted from export directories. */
+ * (other __wine_*, opengl32's wglWine*, and any non-public wine_* helpers) stay omitted from export directories. */
 static bool is_public_wine_export(const char *n)
 {
     return !strcmp(n, "wine_get_version") ||
@@ -441,12 +441,14 @@ static bool is_public_wine_export(const char *n)
            !strcmp(n, "wine_nt_to_unix_file_name") ||
            !strcmp(n, "wine_unix_to_nt_file_name") ||
            !strcmp(n, "wine_get_unix_file_name") ||
-           !strcmp(n, "wine_get_dos_file_name");
+           !strcmp(n, "wine_get_dos_file_name") ||
+           !strcmp(n, "__wine_unix_call") ||
+           !strcmp(n, "__wine_unix_call_dispatcher");
 }
 static bool wine_internal_name(const char *n)
 {
-    if (!strncmp(n, "wine_", 5)) return !is_public_wine_export(n);
-    return !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7);
+    if (!strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7)) return !is_public_wine_export(n);
+    return !strncmp(n, "wglWine", 7);
 }
 /* The directory is built in the SIGSEGV handler of the thread that first reads it (on the 64 KiB alternate stack):
  * no malloc, no STL, no locks (review 88 L1). Scratch memory comes from mmap. */
@@ -1026,6 +1028,7 @@ enum : uint32_t {
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
     NT_DATA_WOW64_EXC_OFF = 0x20, /* x64 ntdll!Wow64PrepareForException pointer in .data page (NULL) */
+    NT_DATA_UNIXCALL_OFF = 0x30,  /* ntdll!__wine_unix_call_dispatcher pointer in .data page */
     NT_DATA_FLTUSED_OFF = 0x40,   /* ntdll!_fltused (int32_t = 1) in .data page */
     NT_DATA_INITBLK_OFF = 0x100,  /* ntdll!LdrSystemDllInitBlock (PS_SYSTEM_DLL_INIT_BLOCK, 0xF0 bytes) */
     NT_DATA_PTRS_OFF    = 0x200,  /* ntdll nt_body_ptrs[] off .data + 0 so blind .data + 0 writes cannot clobber RtlUserThreadStart */
@@ -1039,6 +1042,7 @@ enum : uint32_t {
 };
 static_assert(U32_DATA_KCB_OFF + TT_U32_KCB_COUNT * sizeof(void *) == 0x1000u, "user32 KernelCallbackTable fits in .data page");
 void **tt_u32_kcb_table = nullptr;
+static_assert(NT_DATA_UNIXCALL_OFF + 8 <= NT_DATA_FLTUSED_OFF, "__wine_unix_call_dispatcher fits before _fltused");
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
 struct TT_USER32_WNDMSG {
     DWORD maxMsgs;
@@ -1806,6 +1810,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             } else if (is_ntdll && !strcmp(en, "LdrSystemDllInitBlock")) {
                 emit_pad(i);
                 f = L.data_rva + NT_DATA_INITBLK_OFF;
+            } else if (is_ntdll && !strcmp(en, "__wine_unix_call_dispatcher")) {
+                emit_pad(i);
+                f = L.data_rva + NT_DATA_UNIXCALL_OFF;
             } else if (is_ntdll && !strcmp(en, "_fltused")) {
                 emit_pad(i);
                 f = L.data_rva + NT_DATA_FLTUSED_OFF;
@@ -3142,6 +3149,9 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
         put((int64_t)table_rva + NT_DATA_PTRS_OFF + 0x18, (void *)tt_RtlDispatchException);
 #endif
         if (!manual) {
+            extern void *tt_unix_call_dispatcher_fn(void);
+            void *fn_ucall = tt_unix_call_dispatcher_fn();
+            memcpy(base + table_rva + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             int32_t flt = 1;
             memcpy(base + table_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             PS_SYSTEM_DLL_INIT_BLOCK blk;
@@ -3416,6 +3426,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             pe_sum_at(disk_sum, L.data_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             uint32_t blk_sz = sizeof(PS_SYSTEM_DLL_INIT_BLOCK);
             pe_sum_at(disk_sum, L.data_rva + NT_DATA_INITBLK_OFF, &blk_sz, sizeof blk_sz);
+            extern void *tt_unix_call_dispatcher_fn(void);
+            void *fn_ucall = tt_unix_call_dispatcher_fn();
             memcpy(ptrs + 0x00, &fn_uts, sizeof fn_uts);
             memcpy(ptrs + 0x08, &fn_tpw, sizeof fn_tpw);
             memcpy(ptrs + 0x10, &fn_tpwait, sizeof fn_tpwait);
@@ -3423,6 +3435,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + 0x20, &fn_kuad, sizeof fn_kuad);
             memcpy(ptrs + 0x28, &fn_ldr, sizeof fn_ldr);
             memcpy(ptrs + 0x30, &fn_gret, sizeof fn_gret);
+            memcpy(data_pg + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
@@ -3447,7 +3460,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + 0x04, &fn_tpw, sizeof fn_tpw);
             memcpy(ptrs + 0x08, &fn_tpwait, sizeof fn_tpwait);
             memcpy(ptrs + 0x0C, &fn_kued, sizeof fn_kued);
+            extern void *tt_unix_call_dispatcher_fn(void);
+            void *fn_ucall = tt_unix_call_dispatcher_fn();
             memcpy(data_pg + NT_DATA_WOW64_OFF, &fn_w64, sizeof fn_w64);
+            memcpy(data_pg + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);

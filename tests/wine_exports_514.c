@@ -117,7 +117,7 @@ int main(void)
     rfer_t pRfer = (rfer_t)(void *)GetProcAddress(nt, "RtlFindExportedRoutineByName");
     CHECK(pLdrGpa && pLdrGpaEx && pLdrGpaCaller && pRfer);
 
-    /* 1. All 7 public Wine APIs resolve via GetProcAddress, LdrGetProcedureAddress*,
+    /* 1. All 9 public Wine APIs resolve via GetProcAddress, LdrGetProcedureAddress*,
      *    RtlFindExportedRoutineByName, and in-memory PE EAT with exact pointer identity. */
     static const struct { const char *dll, *name; } pub[] = {
         { "ntdll.dll",    "wine_get_version" },
@@ -125,6 +125,8 @@ int main(void)
         { "ntdll.dll",    "wine_get_host_version" },
         { "ntdll.dll",    "wine_nt_to_unix_file_name" },
         { "ntdll.dll",    "wine_unix_to_nt_file_name" },
+        { "ntdll.dll",    "__wine_unix_call" },
+        { "ntdll.dll",    "__wine_unix_call_dispatcher" },
         { "kernel32.dll", "wine_get_unix_file_name" },
         { "kernel32.dll", "wine_get_dos_file_name" },
     };
@@ -159,7 +161,8 @@ int main(void)
             CHECK(eat_has_disk(ndisk, nsz, "wine_get_unix_file_name") == 0);
             CHECK(eat_has_disk(ndisk, nsz, "wine_get_dos_file_name") == 0);
             CHECK(eat_has_disk(ndisk, nsz, "__wine_get_unix_env") == 0);
-            CHECK(eat_has_disk(ndisk, nsz, "__wine_unix_call") == 0);
+            CHECK(eat_has_disk(ndisk, nsz, "__wine_unix_call") == 1);
+            CHECK(eat_has_disk(ndisk, nsz, "__wine_unix_call_dispatcher") == 1);
             free(ndisk);
         }
         if (kdisk) {
@@ -296,9 +299,11 @@ int main(void)
             /* Internal Wine/Proton plumbing stays hidden from normal callers & EAT */
             { "ntdll.dll",      "__wine_get_unix_env" },
             { "ntdll.dll",      "__wine_set_unix_env" },
-            { "ntdll.dll",      "__wine_unix_call" },
-            { "ntdll.dll",      "__wine_unix_call_dispatcher" },
             { "ntdll.dll",      "__wine_dbg_output" },
+            { "kernel32.dll",   "__wine_unix_call" },
+            { "kernel32.dll",   "__wine_unix_call_dispatcher" },
+            { "kernelbase.dll", "__wine_unix_call" },
+            { "kernelbase.dll", "__wine_unix_call_dispatcher" },
             { "opengl32.dll",   "wglWineDmaBufExportSupportedWINE" },
             { "opengl32.dll",   "wglWineExportDmaBufWINE" },
         };
@@ -311,6 +316,65 @@ int main(void)
             ASTR as = { (USHORT)strlen(denied[i].name), (USHORT)strlen(denied[i].name) + 1, (char *)denied[i].name };
             void *out = (void *)1;
             CHECK(pLdrGpa(m, &as, 0, &out) == ST_PROCEDURE_NOT_FOUND && out == NULL);
+        }
+    }
+
+    /* 7. Functional check: __wine_unix_call & *__wine_unix_call_dispatcher with a guest SysV trampoline */
+    {
+        typedef NTSTATUS (WINAPI *unix_call_fn)(UINT64, unsigned int, void *);
+        unix_call_fn pUcall = (unix_call_fn)(void *)GetProcAddress(nt, "__wine_unix_call");
+        unix_call_fn *ppDisp = (unix_call_fn *)(void *)GetProcAddress(nt, "__wine_unix_call_dispatcher");
+        CHECK(pUcall != NULL && ppDisp != NULL && *ppDisp != NULL);
+        if (pUcall && ppDisp && *ppDisp) {
+            CHECK(pUcall(0, 0, NULL) == (NTSTATUS)0xC0000135u);
+            CHECK((*ppDisp)(0, 0, NULL) == (NTSTATUS)0xC0000135u);
+            BYTE *code = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            CHECK(code != NULL);
+            if (code) {
+#ifdef _WIN64
+                /* SysV AMD64 trampoline: mov eax, 39 (Linux SYS_getpid); syscall; mov [rdi], rax; xor eax, eax; ret */
+                static const BYTE stub[] = {
+                    0xB8, 0x27, 0x00, 0x00, 0x00,
+                    0x0F, 0x05,
+                    0x48, 0x89, 0x07,
+                    0x31, 0xC0,
+                    0xC3
+                };
+                memcpy(code, stub, sizeof stub);
+                void *tbl[1] = { code };
+                INT64 pid1 = -1, pid2 = -1;
+                CHECK(pUcall((UINT64)(ULONG_PTR)tbl, 0, &pid1) == ST_SUCCESS && pid1 > 0);
+                CHECK((*ppDisp)((UINT64)(ULONG_PTR)tbl, 0, &pid2) == ST_SUCCESS && pid2 == pid1);
+#else
+                /* SysV i386 cdecl trampoline: mov eax, [esp+4]; mov dword ptr [eax], 0x12345678; xor eax, eax; ret */
+                static const BYTE stub[] = {
+                    0x8B, 0x44, 0x24, 0x04,
+                    0xC7, 0x00, 0x78, 0x56, 0x34, 0x12,
+                    0x31, 0xC0,
+                    0xC3
+                };
+                memcpy(code, stub, sizeof stub);
+                void *tbl[1] = { code };
+                DWORD v1 = 0, v2 = 0;
+                CHECK(pUcall((UINT64)(ULONG_PTR)tbl, 0, &v1) == ST_SUCCESS && v1 == 0x12345678u);
+                CHECK((*ppDisp)((UINT64)(ULONG_PTR)tbl, 0, &v2) == ST_SUCCESS && v2 == 0x12345678u);
+#endif
+                VirtualFree(code, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /* 8. Page-edge "__wine_" string without NUL in GetProcAddress must not crash host */
+    {
+        BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pg != NULL);
+        if (pg) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp));
+            memcpy(pg + 4096 - 7, "__wine_", 7);
+            SetLastError(0);
+            CHECK(GetProcAddress(nt, (const char *)(pg + 4096 - 7)) == NULL && GetLastError() == ERROR_NOACCESS);
+            VirtualFree(pg, 0, MEM_RELEASE);
         }
     }
 

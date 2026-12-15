@@ -529,14 +529,14 @@ static void test_delayload_and_loader(void)
     CHECK(pGPAFC(k32, (LPCSTR)(uintptr_t)0x12340000u, NULL) == NULL && GetLastError() == ERROR_NOACCESS, "GetProcAddressForCaller bad ptr");
     /* M4: __wine_* anti-cheat caller gate must NOT be bypassed by GetProcAddressForCaller */
     SetLastError(0);
-    CHECK(pGPAFC(ntd, "__wine_unix_call", (void *)&test_delayload_and_loader) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
+    CHECK(pGPAFC(ntd, "__wine_get_unix_env", (void *)&test_delayload_and_loader) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
           "M4 GetProcAddressForCaller __wine_* gated");
-    CHECK(pGPAFC(ntd, "__wine_unix_call", NULL) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
+    CHECK(pGPAFC(ntd, "__wine_get_unix_env", NULL) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
           "M4 GetProcAddressForCaller __wine_* gated (NULL caller)");
 
     HMODULE self = GetModuleHandleA(NULL);
     CHECK(pQOpt(self, "kernel32.dll", "GetCurrentProcessId", 0), "QueryOptionalDelayLoadedAPI present");
-    CHECK(!pQOpt(self, "ntdll.dll", "__wine_unix_call", 0) && GetLastError() == ERROR_PROC_NOT_FOUND,
+    CHECK(!pQOpt(self, "ntdll.dll", "__wine_get_unix_env", 0) && GetLastError() == ERROR_PROC_NOT_FOUND,
           "Minor #6 QueryOptionalDelayLoadedAPI __wine_* gated");
     /* Minor #6 + R2 C1: querying an unloaded builtin (by name & by integer ordinal) must NOT crash or load it */
     if (GetModuleHandleA("version.dll") == NULL) {

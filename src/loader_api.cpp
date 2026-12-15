@@ -1043,11 +1043,14 @@ static bool wine_name_allowed_stack(void *ctx)
 static inline bool wine_name(const char *n)   /* inline: no SysV call on the hot path */
 {
     /* Public Wine APIs (ntdll: wine_get_version, wine_get_build_id, wine_get_host_version,
-     * wine_nt_to_unix_file_name, wine_unix_to_nt_file_name; kernel32: wine_get_unix_file_name,
-     * wine_get_dos_file_name) are exposed to all callers; only internal __wine_* and opengl32's
-     * wglWine*WINE remain gated. */
-    if (n[0] == '_' && n[1] == '_')
-        return n[2] == 'w' && n[3] == 'i' && n[4] == 'n' && n[5] == 'e' && n[6] == '_';
+     * wine_nt_to_unix_file_name, wine_unix_to_nt_file_name, __wine_unix_call,
+     * __wine_unix_call_dispatcher; kernel32: wine_get_unix_file_name, wine_get_dos_file_name)
+     * are exposed to all callers; only other internal __wine_* and opengl32's wglWine*WINE
+     * remain gated. */
+    if (n[0] == '_' && n[1] == '_') {
+        if (!(n[2] == 'w' && n[3] == 'i' && n[4] == 'n' && n[5] == 'e' && n[6] == '_')) return false;
+        return strcmp(n + 7, "unix_call") != 0 && strcmp(n + 7, "unix_call_dispatcher") != 0;
+    }
     if (n[0] == 'w' && n[1] == 'g')
         return n[2] == 'l' && n[3] == 'W' && n[4] == 'i' && n[5] == 'n' && n[6] == 'e';
     return false;
@@ -1063,7 +1066,7 @@ static bool wine_name_denied(HMODULE h, const void *caller, void *ctx)   /* only
 static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LPCSTR name, FARPROC ret, const void *caller);
 static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
 {
-    if (wine_name_denied(h, caller, ctx)) {
+    if (tt_safe_cstrnlen(name, 32768, nullptr) && wine_name(name) && wine_name_denied(h, caller, ctx)) {
         TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name, caller);
         tt_set_last_nt_error((NTSTATUS)0xC0000139);
         if (__builtin_expect(tt_trace_syscalls, 0))

@@ -1455,6 +1455,7 @@ static void sud_call_here(ucontext_t *uc, uintptr_t pc)
     g[REG_R11] = g[REG_EFL];
     g[REG_RIP] = (greg_t)pc;
 }
+extern "C" __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;   /* unixlib.cpp */
 static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -1496,8 +1497,8 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     }
     if (si->si_arch != 0xC000003E) {        /* int 0x80 (AUDIT_ARCH_I386) */
         /* in the program's code a #GP on Windows: the access violation (bug: it ran as a Linux system call). Host code's,
-         * or a fault nobody takes (the instruction would come back here): a Linux system call */
-        if (!host_code(pc - 2)) {
+         * an active __wine_unix_call Linux thunk, or a fault nobody takes (the instruction would come back here): a Linux system call */
+        if (!host_code(pc - 2) && tt_unix_call_depth <= 0) {
             extern void tt_fault_gp(void *ucv, uint16_t err);   /* seh.cpp */
             g[REG_RIP] = (greg_t)(pc - 2);
             tt_fault_gp(ucv, 0x80 << 3 | 2);
@@ -1509,7 +1510,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
         tt_ucontext_force_cs64(ucv);
         return;
     }
-    if (!host_code(pc - 2)) { tt_syscall_redirect(ucv, pc, false); return; }
+    if (!host_code(pc - 2) && tt_unix_call_depth <= 0) { tt_syscall_redirect(ucv, pc, false); return; }
     /* a host signal handler's own return (its restorer outside libc): libc's, which is inside the range and
      * leaves the stack as it is (repeated in tt_sud_host_entry the call would never come back to reset the
      * selector) */

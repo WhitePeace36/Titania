@@ -503,7 +503,9 @@ static void test_loader_parity(void)
     CHECK(pRfer && pLdrGex && pLdrG && pLdrUn);
     SetLastError(0x13572468u);
     CHECK(pRfer(nt, "__wine_get_unix_env") == NULL);
-    CHECK(pRfer(nt, "__wine_unix_call") == NULL);
+    CHECK(pRfer(nt, "__wine_dbg_output") == NULL);
+    CHECK(pRfer(nt, "__wine_unix_call") != NULL);
+    CHECK(pRfer(nt, "__wine_unix_call_dispatcher") != NULL);
     CHECK(pRfer(nt, "wine_get_version") != NULL);
     CHECK(pRfer(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name") != NULL);
     CHECK(pRfer(nt, "NtClose") != NULL);

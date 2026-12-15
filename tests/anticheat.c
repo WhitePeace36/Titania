@@ -219,7 +219,8 @@ static void cmd_winever(int on)
     FARPROC uenv = GetProcAddress(nt, "__wine_get_unix_env");
     if (on) CHECK(uenv != NULL);
     else CHECK(!uenv && GetLastError() == ERROR_PROC_NOT_FOUND);
-    CHECK(listed(nt, "__wine_get_unix_env") == 0 && listed(nt, "__wine_unix_call") == 0);
+    CHECK(listed(nt, "__wine_get_unix_env") == 0 && listed(nt, "__wine_dbg_output") == 0 &&
+          listed(nt, "__wine_unix_call") == 1 && listed(nt, "__wine_unix_call_dispatcher") == 1);
 }
 
 /* hooks: the runtime's test hooks (Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp) exist only

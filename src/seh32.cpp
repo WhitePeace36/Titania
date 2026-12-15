@@ -242,9 +242,12 @@ static void unwind_locks_drop(uintptr_t sp)
         l.drop(l.obj);
     }
 }
+extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
+static bool frame_left32(uintptr_t f, uintptr_t sp) { return sp > f && on_this_stack(f); }
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     unwind_locks_drop(sp);
+    tt_unix_call_unwind(sp, frame_left32);
     while (veh_call_top && sp > veh_call_top->sp && on_this_stack(veh_call_top->sp)) {
         veh_call_frame *vf = veh_call_top;
         veh_call_top = vf->prev;

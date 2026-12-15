@@ -1819,8 +1819,8 @@ static void test_builtin_export_dir(void)
         /* Internal __wine_* / wglWine* plumbing stays omitted from export directories and gated to allowed
          * callers; cross-DLL wine_* leaks stay absent; public Wine APIs are in ntdll/kernel32 EATs and resolve. */
         static const struct { const char *dll, *name; } hidden[] = {
-            { "ntdll.dll", "__wine_unix_call_dispatcher" }, { "ntdll.dll", "__wine_unix_call" },
-            { "ntdll.dll", "__wine_get_unix_env" }, { "kernel32.dll", "wine_get_version" },
+            { "ntdll.dll", "__wine_get_unix_env" }, { "ntdll.dll", "__wine_dbg_output" },
+            { "kernel32.dll", "wine_get_version" }, { "kernel32.dll", "__wine_unix_call" },
             { "kernelbase.dll", "wine_get_unix_file_name" }, { "kernelbase.dll", "wine_get_dos_file_name" },
             { "kernelbase.dll", "wglWineExportDmaBufWINE" } };
         typedef struct { USHORT Length, MaximumLength; char *Buffer; } ansi_str;
@@ -1840,6 +1840,7 @@ static void test_builtin_export_dir(void)
             { "ntdll.dll", "wine_get_version" }, { "ntdll.dll", "wine_get_build_id" },
             { "ntdll.dll", "wine_get_host_version" }, { "ntdll.dll", "wine_nt_to_unix_file_name" },
             { "ntdll.dll", "wine_unix_to_nt_file_name" },
+            { "ntdll.dll", "__wine_unix_call" }, { "ntdll.dll", "__wine_unix_call_dispatcher" },
             { "kernel32.dll", "wine_get_unix_file_name" }, { "kernel32.dll", "wine_get_dos_file_name" } };
         for (unsigned i = 0; i < sizeof pub_wine / sizeof pub_wine[0]; i++) {
             HMODULE m = GetModuleHandleA(pub_wine[i].dll);

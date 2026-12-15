@@ -103,7 +103,8 @@ static int is_allowed_public_wine(const char *dll, const char *n)
     if (!_stricmp(dll, "ntdll.dll")) {
         return !strcmp(n, "wine_get_version") || !strcmp(n, "wine_get_build_id") ||
                !strcmp(n, "wine_get_host_version") || !strcmp(n, "wine_nt_to_unix_file_name") ||
-               !strcmp(n, "wine_unix_to_nt_file_name");
+               !strcmp(n, "wine_unix_to_nt_file_name") || !strcmp(n, "__wine_unix_call") ||
+               !strcmp(n, "__wine_unix_call_dispatcher");
     }
     if (!_stricmp(dll, "kernel32.dll")) {
         return !strcmp(n, "wine_get_unix_file_name") || !strcmp(n, "wine_get_dos_file_name");
@@ -112,8 +113,8 @@ static int is_allowed_public_wine(const char *dll, const char *n)
 }
 static int foreign_name(const char *dll, const char *n)
 {
-    if (!strncmp(n, "wine_", 5)) return !is_allowed_public_wine(dll, n);
-    return !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7) || !strncmp(n, "Titania", 7);
+    if (!strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7)) return !is_allowed_public_wine(dll, n);
+    return !strncmp(n, "wglWine", 7) || !strncmp(n, "Titania", 7);
 }
 static int foreign_listed(const char *dll, HMODULE m, char *first, size_t n)
 {
@@ -160,6 +161,7 @@ static void leak(void)
         { "ntdll.dll", "wine_get_version" }, { "ntdll.dll", "wine_get_build_id" },
         { "ntdll.dll", "wine_get_host_version" }, { "ntdll.dll", "wine_nt_to_unix_file_name" },
         { "ntdll.dll", "wine_unix_to_nt_file_name" },
+        { "ntdll.dll", "__wine_unix_call" }, { "ntdll.dll", "__wine_unix_call_dispatcher" },
         { "kernel32.dll", "wine_get_unix_file_name" }, { "kernel32.dll", "wine_get_dos_file_name" } };
     for (size_t i = 0; i < sizeof public_wine / sizeof public_wine[0]; i++) {
         FARPROC f = GetProcAddress(GetModuleHandleA(public_wine[i].dll), public_wine[i].fn);
@@ -167,9 +169,10 @@ static void leak(void)
         CHECK(f != NULL);
     }
     static const struct { const char *dll, *fn; } names[] = {
-        { "ntdll.dll", "wine_server_call" }, { "ntdll.dll", "__wine_unix_call" }, { "ntdll.dll", "__wine_get_unix_env" },
+        { "ntdll.dll", "wine_server_call" }, { "ntdll.dll", "__wine_get_unix_env" },
         { "ntdll.dll", "__wine_set_unix_env" }, { "ntdll.dll", "__wine_dbg_output" },
-        { "kernel32.dll", "wine_get_version" }, { "kernelbase.dll", "wine_get_unix_file_name" },
+        { "kernel32.dll", "wine_get_version" }, { "kernel32.dll", "__wine_unix_call" },
+        { "kernelbase.dll", "wine_get_unix_file_name" },
         { "opengl32.dll", "wglWineDmaBufExportSupportedWINE" }, { "opengl32.dll", "wglWineExportDmaBufWINE" },
         { "opengl32.dll", "wglWineCloseDmaBufWINE" }, { "opengl32.dll", "wglWineHwndDmaBufOpenProducerWINE" },
         { "opengl32.dll", "wglWineHwndDmaBufPublishWINE" },
