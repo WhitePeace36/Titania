@@ -97,23 +97,31 @@ static EGLDisplay dpy = EGL_NO_DISPLAY;
 static std::vector<pixfmt> fmts;   /* index + 1 = pixel format number */
 static std::unordered_map<HWND, int> win_format;
 
-static pthread_once_t driver_name_once = PTHREAD_ONCE_INIT;
-static void driver_name_init(void)
+static pthread_mutex_t driver_name_lock = PTHREAD_MUTEX_INITIALIZER;
+static int driver_name_done;
+void tt_set_driver_exe_name_path(const char *path)
 {
     /* Mesa (OpenGL + Vulkan RADV/ANV/NVK) matches drirc <application executable="...">
      * against program_invocation_name / program_invocation_short_name (Wine sets the same). */
-    if (!tt_main_module || !tt_main_module->unix_path) return;
-    const char *e = getenv("TITANIA_GL_EXE_NAME");
-    if (e && !strcmp(e, "0")) return;
-    char *p = strdup(tt_main_module->unix_path);
-    if (!p) return;
-    program_invocation_name = p;
-    const char *sl = strrchr(p, '/');
-    program_invocation_short_name = (char *)(sl ? sl + 1 : p);
+    if (!path || !*path || __atomic_load_n(&driver_name_done, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&driver_name_lock);
+    if (!driver_name_done) {
+        const char *e = getenv("TITANIA_GL_EXE_NAME");
+        if (!e || strcmp(e, "0")) {
+            char *p = strdup(path);
+            if (p) {
+                program_invocation_name = p;
+                const char *sl = strrchr(p, '/');
+                program_invocation_short_name = (char *)(sl ? sl + 1 : p);
+            }
+        }
+        __atomic_store_n(&driver_name_done, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&driver_name_lock);
 }
 void tt_set_driver_exe_name(void)
 {
-    pthread_once(&driver_name_once, driver_name_init);
+    tt_set_driver_exe_name_path(tt_main_module ? tt_main_module->unix_path : NULL);
 }
 static void name_for_drivers() { tt_set_driver_exe_name(); }
 
@@ -200,13 +208,13 @@ static void *wrap_gl_win32_get(const char *name, void *p)
 static void gl_init()
 {
     /* (Mesa's allow_glsl_extension_directive_midshader: set by main() before any thread, process.cpp) */
+    name_for_drivers();
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!egl) { TT_FIXME("OpenGL: libEGL.so.1 not found (%s)\n", dlerror()); return; }
 #define X(n) h_##n = (decltype(h_##n))dlsym(egl, #n);
     EGL_FUNCS(X)
 #undef X
     if (!h_eglGetPlatformDisplay || !h_eglInitialize) { TT_FIXME("OpenGL: libEGL lacks EGL 1.5\n"); return; }
-    name_for_drivers();
     void *wl = tt_wl_available() ? tt_wl_display() : NULL;
     if (wl) {
         void *we = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_LOCAL);

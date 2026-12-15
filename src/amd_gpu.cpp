@@ -196,6 +196,8 @@ static bool has_ext(const std::vector<VkExtensionProperties> &e, const char *nam
 }
 static void enumerate(std::vector<tt_gpu> &out)
 {
+    extern void tt_set_driver_exe_name(void);   /* opengl.cpp */
+    tt_set_driver_exe_name();
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;

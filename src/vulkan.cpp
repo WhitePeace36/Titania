@@ -498,15 +498,18 @@ static const tt_vk_func *find_func(const char *name)
 /* Extensions that make no sense for a Windows application. */
 static bool hidden_ext(const char *n)
 {
+    if (!n) return false;
     static const char *const hide[] = {
         "VK_KHR_wayland_surface", "VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_EXT_acquire_xlib_display",
         "VK_EXT_acquire_drm_display", "VK_KHR_external_memory_fd", "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd",
         "VK_EXT_external_memory_dma_buf", "VK_EXT_physical_device_drm", "VK_EXT_queue_family_foreign", "VK_KHR_display",
         "VK_KHR_display_swapchain", "VK_EXT_direct_mode_display", "VK_EXT_display_surface_counter", "VK_EXT_display_control",
         "VK_KHR_get_display_properties2", "VK_EXT_image_drm_format_modifier", "VK_EXT_external_memory_acquire_unmodified",
-        /* Wine winevulkan parity: WSI/platform extensions that mismatch Windows or break on Wayland WSI */
+        /* Wine winevulkan parity: WSI/platform extensions that mismatch Windows or break on Wayland WSI,
+         * plus extensions with unwrapped host callbacks or host MAP_FIXED VM desync */
         "VK_GOOGLE_display_timing", "VK_KHR_shared_presentable_image", "VK_KHR_surface_protected_capabilities",
-        "VK_EXT_full_screen_exclusive", "VK_AMD_display_native_hdr", "VK_KHR_maintenance7", NULL };
+        "VK_EXT_full_screen_exclusive", "VK_AMD_display_native_hdr", "VK_KHR_maintenance7",
+        "VK_EXT_device_memory_report", "VK_EXT_map_memory_placed", "VK_LUNARG_direct_driver_loading", NULL };
     for (int i = 0; hide[i]; i++) if (!strcmp(n, hide[i])) return true;
     return false;
 }
@@ -1169,11 +1172,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     if (!exts) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t n = 0;
     bool need_surface = false;
-    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
-        const char *e = ci->ppEnabledExtensionNames[i];
-        if (!strcmp(e, "VK_KHR_win32_surface")) { exts[n++] = wayland ? "VK_KHR_wayland_surface" : "VK_EXT_headless_surface"; need_surface = true; }
-        else if (!strcmp(e, "VK_NV_external_memory_capabilities")) { /* handled by Titania */ }
-        else exts[n++] = e;
+    if (ci->ppEnabledExtensionNames) {
+        for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+            const char *e = ci->ppEnabledExtensionNames[i];
+            if (!e) continue;
+            if (hidden_ext(e)) { free(exts); return VK_ERROR_EXTENSION_NOT_PRESENT; }
+            if (!strcmp(e, "VK_KHR_win32_surface")) { exts[n++] = wayland ? "VK_KHR_wayland_surface" : "VK_EXT_headless_surface"; need_surface = true; }
+            else if (!strcmp(e, "VK_NV_external_memory_capabilities")) { /* handled by Titania */ }
+            else exts[n++] = e;
+        }
     }
     /* windows of other processes get headless surfaces (Titania's own swapchains) */
     if (need_surface && wayland) {
@@ -1201,7 +1208,6 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     std::deque<VkValidationFeaturesEXT> val_feat_copies;
     std::deque<VkValidationFlagsEXT> val_flag_copies;
     std::deque<VkLayerSettingsCreateInfoEXT> layer_set_copies;
-    std::deque<VkDirectDriverLoadingListLUNARG> ddl_copies;
     std::vector<cb_wrap *> ci_wraps;
     if (last_dbg >= 0) {
         c.pNext = NULL;
@@ -1249,10 +1255,6 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
             } else if (s->sType == VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT) {
                 layer_set_copies.push_back(*(const VkLayerSettingsCreateInfoEXT *)s);
                 auto &v = layer_set_copies.back(); v.pNext = NULL;
-                *tail = &v; tail = &v.pNext;
-            } else if (s->sType == VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG) {
-                ddl_copies.push_back(*(const VkDirectDriverLoadingListLUNARG *)s);
-                auto &v = ddl_copies.back(); v.pNext = NULL;
                 *tail = &v; tail = &v.pNext;
             }
             /* unknown sTypes before the last debug struct are omitted rather than risking leaving an unwrapped callback reachable */
@@ -3111,6 +3113,9 @@ static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::
 static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
 {
     (void)a;
+    if (ci->ppEnabledExtensionNames)
+        for (uint32_t i = 0; i < ci->enabledExtensionCount; i++)
+            if (hidden_ext(ci->ppEnabledExtensionNames[i])) return VK_ERROR_EXTENSION_NOT_PRESENT;
     bool want_mem = false, want_nv_mem = false, want_sem = false, want_fence = false;
     std::vector<const char *> base_exts;
     ext_win32_translate_device_exts(ci, &base_exts, &want_mem, &want_nv_mem, &want_sem, &want_fence);

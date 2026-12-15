@@ -4166,7 +4166,11 @@ void tt_address_space_init(const char *exe, char **argv)
         uint16_t subsystem = 0;
         bool gui = pe && pread_eintr(fd, &subsystem, 2, (off_t)pe + 24 + 68) == 2 && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
         const char *pre = getenv("TITANIA_PRELOAD_GPU");
-        if (!laa && (pre ? !strcmp(pre, "1") : gui || imports_graphics(fd))) preload_host_libraries();
+        if (!laa && (pre ? !strcmp(pre, "1") : gui || imports_graphics(fd))) {
+            extern void tt_set_driver_exe_name_path(const char *path);   /* opengl.cpp */
+            tt_set_driver_exe_name_path(exe);
+            preload_host_libraries();
+        }
         close(fd);
     }
     if (laa) { user_limit = 0xFFFEFFFFu; return; }

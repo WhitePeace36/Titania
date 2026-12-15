@@ -31,6 +31,8 @@
 #include <unordered_map>
 #include <vector>
 
+extern void tt_set_driver_exe_name(void);   /* opengl.cpp */
+
 namespace {
 
 /* ---- OpenCL ABI types (header-independent, Windows/Linux width-matched) ---- */
@@ -694,6 +696,7 @@ CL_HOST_SYM(cl_int, clGetKernelSubGroupInfoKHR, (cl_kernel, cl_device_id, cl_ker
 
 static void cl_load_host_impl(void)
 {
+    tt_set_driver_exe_name();
     cl_lib = dlopen("libOpenCL.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!cl_lib) cl_lib = dlopen("libOpenCL.so", RTLD_LAZY | RTLD_LOCAL);
     if (!cl_lib) {
