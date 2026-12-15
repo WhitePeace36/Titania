@@ -1589,7 +1589,7 @@ static void test_invalidation(IMMDeviceEnumerator *en, int null_mode)
  * restart, and immediate drain on ReleaseBuffer(). */
 static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const char *label,
                              UINT32 quantum, UINT32 rate, UINT32 period_frames,
-                             int exclusive, int fill_all, UINT32 early_first_ms, int check_reset)
+                             int exclusive, int fill_all, UINT32 early_first_ms, int check_reset, int prefill)
 {
     CHECK(hook(0x10000 | (int)quantum) == 0, "%s: set mock quantum %u", label, quantum);
     CHECK(hook(0x20000 | (int)early_first_ms) == 0, "%s: set early_first_ms %u", label, early_first_ms);
@@ -1609,7 +1609,8 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
         hr = IAudioClient3_InitializeSharedAudioStream(ac3, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period_frames, &wf, NULL);
     } else {
         DWORD sflags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | (rate != 48000 ? 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */ : 0u);
-        hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, sflags, 0, 0, &wf, NULL);
+        REFERENCE_TIME dur = rate == 192000 ? 400000 : 0;   /* 40 ms (7680 frames at 192 kHz, like XAudio2 2.9) */
+        hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, sflags, dur, 0, &wf, NULL);
     }
     CHECK(hr == S_OK, "%s: Initialize hr=%lx", label, hr);
     if (hr != S_OK) { IAudioClient_Release(ac); IAudioClient3_Release(ac3); return; }
@@ -1635,8 +1636,10 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     IAudioRenderClient *rc = NULL;
     CHECK(IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc) == S_OK && rc, "%s: GetService render", label);
     BYTE *p = NULL;
-    CHECK(IAudioRenderClient_GetBuffer(rc, bufsize, &p) == S_OK, "%s: prefill GetBuffer(%u)", label, bufsize);
-    if (p) { memset(p, 0, (size_t)bufsize * wf.nBlockAlign); IAudioRenderClient_ReleaseBuffer(rc, bufsize, 0); }
+    if (prefill) {
+        CHECK(IAudioRenderClient_GetBuffer(rc, bufsize, &p) == S_OK, "%s: prefill GetBuffer(%u)", label, bufsize);
+        if (p) { memset(p, 0, (size_t)bufsize * wf.nBlockAlign); IAudioRenderClient_ReleaseBuffer(rc, bufsize, 0); }
+    }
 
     CHECK(IAudioClient_Start(ac) == S_OK, "%s: Start", label);
     LARGE_INTEGER qf, q0 = { 0 }, q1 = { 0 };
@@ -1647,7 +1650,7 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     while (hook(13) < target_quanta && GetTickCount() < deadline) {
         if (WaitForSingleObject(ev, 500) != WAIT_OBJECT_0) { timeouts++; continue; }
         ev_total++;
-        if (ev_total == 3) { QueryPerformanceCounter(&q0); ev_base = ev_total; }
+        if (ev_total == 6) { QueryPerformanceCounter(&q0); ev_base = ev_total; }
         QueryPerformanceCounter(&q1);
         UINT32 pad = 0;
         IAudioClient_GetCurrentPadding(ac, &pad);
@@ -1666,6 +1669,8 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
                 memset(p, 0, (size_t)want * wf.nBlockAlign);
                 IAudioRenderClient_ReleaseBuffer(rc, want, 0);
             }
+        } else if (!fill_all) {
+            too_large++;
         }
     }
     LONGLONG quanta = hook(13), tot_und = hook(10), first_und = hook(11), steady_und = hook(12);
@@ -1681,9 +1686,9 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     CHECK(quanta >= target_quanta, "%s: ran only %lld quanta", label, (long long)quanta);
     CHECK(timeouts == 0, "%s: timeouts %d", label, timeouts);
     CHECK(steady_und == 0, "%s: steady-state underrun %lld frames", label, (long long)steady_und);
-    if (bufsize >= quantum || !early_first_ms)
+    if (prefill && (bufsize >= quantum || !early_first_ms))
         CHECK(first_und == 0, "%s: first-quantum underrun %lld frames", label, (long long)first_und);
-    if (exclusive) CHECK(too_large == 0, "%s: exclusive GetBuffer failed %d times", label, too_large);
+    if (!fill_all) CHECK(too_large == 0, "%s: GetBuffer insufficient room %d times", label, too_large);
     CHECK(err_pct <= 2.0, "%s: event rate %.2f Hz vs expected %.2f Hz (%.2f%% off)", label, actual_hz, expect_hz, err_pct);
 
     if (check_reset) {
@@ -1764,6 +1769,87 @@ static void test_immediate_drain(IMMDevice *dev, LONGLONG (WINAPI *hook)(int))
     IAudioClient_Release(ac);
 }
 
+static void test_underrun_recovery(IMMDevice *dev, LONGLONG (WINAPI *hook)(int))
+{
+    /* Regression: after a mid-stream scheduling stall causes an RT underrun at q=8192 / 192 kHz,
+     * a 1-period-per-event app must re-prime and recover cleanly instead of locking into permanent
+     * per-quantum underruns. */
+    CHECK(hook(0x10000 | 8192) == 0, "recover: set q=8192");
+    CHECK(hook(0x20000 | 2) == 0, "recover: set early_first_ms=2");
+    WAVEFORMATEX wf = { WAVE_FORMAT_IEEE_FLOAT, 2, 192000, 192000 * 8, 8, 32, 0 };
+    IAudioClient *ac = new_client(dev);
+    DWORD sflags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | 0x80000000u /* AUTOCONVERTPCM */;
+    CHECK(ac && IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, sflags, 400000, 0, &wf, NULL) == S_OK, "recover: Initialize");
+    if (!ac) return;
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    IAudioClient_SetEventHandle(ac, ev);
+    IAudioRenderClient *rc = NULL;
+    IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc);
+    CHECK(IAudioClient_Start(ac) == S_OK, "recover: Start");
+
+    int stalled = 0;
+    LONGLONG und_post_stall = -1, q_post_stall = 0;
+    DWORD deadline = GetTickCount() + 5000;
+    while (hook(13) < 30 && GetTickCount() < deadline) {
+        if (WaitForSingleObject(ev, 500) != WAIT_OBJECT_0) continue;
+        if (!stalled && hook(13) >= 5) {
+            stalled = 1;
+            Sleep(90);   /* force a genuine mid-stream underrun */
+            continue;
+        }
+        BYTE *p = NULL;
+        if (IAudioRenderClient_GetBuffer(rc, 1920, &p) == S_OK) {
+            memset(p, 0, 1920 * 8);
+            IAudioRenderClient_ReleaseBuffer(rc, 1920, 0);
+        }
+        if (stalled && und_post_stall < 0 && hook(13) >= 9) {
+            und_post_stall = hook(10);
+            q_post_stall = hook(13);
+        }
+    }
+    LONGLONG und_end = hook(10), q_end = hook(13);
+    IAudioClient_Stop(ac);
+    printf("recover[q8192-192k]: q=%lld..%lld post_stall_und=%lld (total=%lld)\n",
+           (long long)q_post_stall, (long long)q_end,
+           (long long)(und_post_stall >= 0 ? und_end - und_post_stall : -1), (long long)und_end);
+    CHECK(stalled && und_post_stall >= 0 && q_end >= 30, "recover: did not finish recovery window");
+    CHECK(und_post_stall >= 0 && und_end == und_post_stall, "recover: continued underrunning after stall (%lld frames)",
+          (long long)(und_end - und_post_stall));
+    CloseHandle(ev);
+    IAudioRenderClient_Release(rc);
+    IAudioClient_Release(ac);
+}
+
+static void test_idle_event_pacing(IMMDevice *dev, LONGLONG (WINAPI *hook)(int))
+{
+    /* Regression: an idle event-driven render stream (writing 0 frames) underruns every RT quantum
+     * and must stay at the ~100 Hz WASAPI period cadence rather than firing extra events per quantum. */
+    CHECK(hook(0x10000 | 256) == 0, "idle: set q=256");
+    CHECK(hook(0x20000 | 2) == 0, "idle: set early_first_ms=2");
+    WAVEFORMATEX wf = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0 };
+    IAudioClient *ac = new_client(dev);
+    CHECK(ac && IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &wf, NULL) == S_OK, "idle: Initialize");
+    if (!ac) return;
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    IAudioClient_SetEventHandle(ac, ev);
+    CHECK(IAudioClient_Start(ac) == S_OK, "idle: Start");
+    LARGE_INTEGER qf, t0, t1;
+    QueryPerformanceFrequency(&qf);
+    QueryPerformanceCounter(&t0);
+    int events = 0;
+    for (;;) {
+        QueryPerformanceCounter(&t1);
+        if ((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / qf.QuadPart >= 150.0) break;
+        if (WaitForSingleObject(ev, 50) == WAIT_OBJECT_0) events++;
+    }
+    LONGLONG quanta = hook(13);
+    IAudioClient_Stop(ac);
+    printf("idle[q256-48k]: %d events in 150 ms across %lld underrun quanta\n", events, (long long)quanta);
+    CHECK(quanta >= 20 && events >= 12 && events <= 19, "idle: unexpected event storm (%d events across %lld quanta)", events, (long long)quanta);
+    CloseHandle(ev);
+    IAudioClient_Release(ac);
+}
+
 static int test_quantum_pacing(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1779,16 +1865,22 @@ static int test_quantum_pacing(void)
     CHECK(hook != NULL, "quantum: TitaniaAudioTest hook available");
     if (dev && hook) {
         test_immediate_drain(dev, hook);
-        run_quantum_case(dev, hook, "q1024-48k-p480-fixed-early", 1024, 48000, 480, 0, 0, 2, 0);
-        run_quantum_case(dev, hook, "q1024-48k-p480-fill-reset",  1024, 48000, 480, 0, 1, 2, 1);
-        run_quantum_case(dev, hook, "q1024-48k-p144-ia3",         1024, 48000, 144, 0, 0, 0, 0);
-        run_quantum_case(dev, hook, "q1024-48k-p240-ia3",         1024, 48000, 240, 0, 0, 0, 0);
-        run_quantum_case(dev, hook, "q512-48k-p480-fixed",         512, 48000, 480, 0, 0, 2, 0);
-        run_quantum_case(dev, hook, "q768-48k-p480-fixed",         768, 48000, 480, 0, 0, 2, 0);
-        run_quantum_case(dev, hook, "q2048-48k-p480-fixed",       2048, 48000, 480, 0, 0, 0, 0);
-        run_quantum_case(dev, hook, "q256-48k-p480-fixed",         256, 48000, 480, 0, 0, 2, 0);
-        run_quantum_case(dev, hook, "q1024-44.1k-p441-fixed",     1024, 44100, 441, 0, 0, 2, 0);
-        run_quantum_case(dev, hook, "q1024-48k-p480-exclusive",   1024, 48000, 480, 1, 0, 0, 0);
+        run_quantum_case(dev, hook, "q1024-48k-p480-fixed-early", 1024, 48000, 480, 0, 0, 2, 0, 1);
+        run_quantum_case(dev, hook, "q1024-48k-p480-noprefill",   1024, 48000, 480, 0, 0, 2, 0, 0);
+        run_quantum_case(dev, hook, "q1024-48k-p480-fill-reset",  1024, 48000, 480, 0, 1, 2, 1, 1);
+        run_quantum_case(dev, hook, "q1024-48k-p144-ia3",         1024, 48000, 144, 0, 0, 0, 0, 1);
+        run_quantum_case(dev, hook, "q1024-48k-p240-ia3",         1024, 48000, 240, 0, 0, 0, 0, 1);
+        run_quantum_case(dev, hook, "q512-48k-p480-fixed",         512, 48000, 480, 0, 0, 2, 0, 1);
+        run_quantum_case(dev, hook, "q768-48k-p480-fixed",         768, 48000, 480, 0, 0, 2, 0, 1);
+        run_quantum_case(dev, hook, "q2048-48k-p480-fixed",       2048, 48000, 480, 0, 0, 0, 0, 1);
+        run_quantum_case(dev, hook, "q2048-48k-p480-early",       2048, 48000, 480, 0, 0, 2, 0, 1);
+        run_quantum_case(dev, hook, "q8192-192k-p1920-early",     8192, 192000, 1920, 0, 0, 2, 0, 1);
+        run_quantum_case(dev, hook, "q8192-192k-p1920-noprefill", 8192, 192000, 1920, 0, 0, 2, 0, 0);
+        run_quantum_case(dev, hook, "q256-48k-p480-fixed",         256, 48000, 480, 0, 0, 2, 0, 1);
+        run_quantum_case(dev, hook, "q1024-44.1k-p441-fixed",     1024, 44100, 441, 0, 0, 2, 0, 1);
+        run_quantum_case(dev, hook, "q1024-48k-p480-exclusive",   1024, 48000, 480, 1, 0, 0, 0, 1);
+        test_underrun_recovery(dev, hook);
+        test_idle_event_pacing(dev, hook);
     }
     if (dev) IMMDevice_Release(dev);
     IMMDeviceEnumerator_Release(en);

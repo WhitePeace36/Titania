@@ -42,6 +42,8 @@ struct Stream {
     virtual uint64_t latency_frames() = 0;                      /* the device side's latency */
     virtual uint32_t quantum_frames() { return 0; }             /* the server's processing period, when it has one */
     virtual uint32_t buffered_frames(uint32_t period) { return 3 * period; }   /* render: what is kept queued ahead of the device */
+    virtual uint32_t queued_frames() const { return 0; }        /* render: frames currently queued in server ring */
+    virtual uint32_t underrun_seq() const { return 0; }         /* bumped by RT callback when render underruns */
     virtual bool is_invalidated() const { return false; }       /* true after server disconnect or fatal stream error */
     virtual uint32_t wake_seq() const { return 0; }             /* sequence snapshot taken before releasing AudioClient lock */
     /* Wait until a server RT callback fires (returns 1), abs_mono expires (returns 0),

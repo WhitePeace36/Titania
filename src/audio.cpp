@@ -577,7 +577,7 @@ public:
     uint32_t cap_;
     uint64_t w_ = 0, r_ = 0, drop_to_ = 0, consumed_ = 0, rt_frames_ = 0;
     uint32_t flush_seq_ = 0, flush_done_ = 0;
-    uint32_t wake_seq_ = 0, rt_seq_ = 0, waiters_ = 0;
+    uint32_t wake_seq_ = 0, rt_seq_ = 0, underrun_seq_ = 0, waiters_ = 0;
     BYTE silence_;
     pthread_mutex_t mu_;
     pthread_cond_t cv_;
@@ -682,6 +682,7 @@ public:
             st(&r_, r + k);
             if (k) __atomic_add_fetch(&consumed_, k, __ATOMIC_RELEASE);
             if (und) {
+                __atomic_add_fetch(&underrun_seq_, 1, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&mock_audio.total_underrun, und, __ATOMIC_RELEASE);
                 if (idx == 0) __atomic_add_fetch(&mock_audio.first_underrun, und, __ATOMIC_RELEASE);
                 else __atomic_add_fetch(&mock_audio.steady_underrun, und, __ATOMIC_RELEASE);
@@ -715,6 +716,13 @@ public:
         uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
         return period + (q > period ? q : period);
     }
+    uint32_t queued_frames() const override
+    {
+        uint64_t w = ld(&w_), r = ld(&r_), dt = ld(&drop_to_);
+        uint64_t eff_r = dt > r ? dt : r;
+        return w > eff_r ? (uint32_t)(w - eff_r) : 0;
+    }
+    uint32_t underrun_seq() const override { return __atomic_load_n(&underrun_seq_, __ATOMIC_ACQUIRE); }
     uint32_t writable() override
     {
         uint64_t target = buffered_frames(period_);
@@ -1111,6 +1119,7 @@ public:
             if (started_) return AUDCLNT_E_NOT_STOPPED;
             if (event_mode_ && !event_) return AUDCLNT_E_EVENTHANDLE_NOT_SET;
             started_ = true;
+            start_gen_++;
             if (capture_ && !was_started_) discont_ = true;   /* Windows flags the first packet a stream ever records */
             was_started_ = true;
             /* Pump pre-filled render frames into the server ring before uncorking so the first
@@ -1897,7 +1906,30 @@ private:
         struct timespec next;
         clock_gettime(CLOCK_MONOTONIC, &next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
         uint32_t rt_seq = 0;
+        uint32_t last_underrun = 0;
+        uint32_t prime_goal = 0;
+        uint32_t seen_start_gen = 0;
         bool ev_pending = false;
+        bool prime_in_flight = false;
+        auto calc_prime_goal = [&]() -> uint32_t {
+            if (!event_mode_ || !event_ || capture_ || !stream_) return 0;
+            uint32_t cap_goal = stream_->buffered_frames(period_frames_);
+            /* In shared mode with quantum > period, require strictly > 1 period queued after a
+             * quantum (period + 1): from 0 this primes 2 periods, from 1..period-1 it adds 1 period,
+             * keeping post-quantum fill <= 2*period so a 3*period WASAPI ring never overflows. */
+            uint32_t goal = (shared_ && cap_goal > 2u * period_frames_) ? period_frames_ + 1u : period_frames_;
+            if (shared_ && bufsize_ > period_frames_ && goal > bufsize_ - period_frames_)
+                goal = bufsize_ - period_frames_;
+            if (goal > cap_goal) goal = cap_goal;
+            return goal;
+        };
+        auto drain_render = [&]() {
+            if (!capture_ && held_ > 0 && stream_->writable() > 0) {
+                UINT64 c0 = consumed_;
+                tick(false);
+                if (consumed_ > c0) prime_in_flight = false;
+            }
+        };
         pthread_mutex_lock(&lock_);
         while (!quit_) {
             if (gone()) {
@@ -1942,9 +1974,26 @@ private:
             /* PipeWire-backed stream: decouple RT ring pumping from WASAPI period event pacing.
              * Render drains AudioClient::ring_ -> PwStream::ring_ immediately on Start, RT process()
              * wake (w == 1), ReleaseBuffer() wake (w == -1), or period tick, while WASAPI events fire
-             * strictly once per exact period_ns (zero fractional-period loss at any PipeWire quantum). */
-            if (!capture_ && held_ > 0 && stream_->writable() > 0)
-                tick(false);
+             * strictly once per exact period_ns (zero fractional-period loss at any PipeWire quantum).
+             * On under-primed startup or after an RT underrun (e.g. PipeWire quantum > WASAPI buffer),
+             * deliver 1-2 handshake-paced priming wakeups so a 1-period-per-event app rebuilds the
+             * cushion instead of locking into permanent per-quantum underruns. */
+            if (seen_start_gen != start_gen_) {
+                seen_start_gen = start_gen_;
+                clock_gettime(CLOCK_MONOTONIC, &next);
+                rem_acc = 0;
+                ev_pending = false;
+                prime_goal = 0;
+                prime_in_flight = false;
+                last_underrun = stream_->underrun_seq();
+                drain_render();
+                if (!capture_ && event_mode_ && event_) {
+                    uint32_t g = calc_prime_goal();
+                    if (g && stream_->queued_frames() < g) prime_goal = g;
+                }
+            } else {
+                drain_render();
+            }
 
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1953,13 +2002,16 @@ private:
                 if (capture_) {
                     tick(true, true);
                 } else {
+                    UINT64 c0 = consumed_;
                     tick(false);
+                    if (consumed_ > c0) prime_in_flight = false;
                     if (event_mode_ && event_) {
                         if (!shared_ && bufsize_ - held_ < period_frames_ && !ev_pending) {
                             /* Exclusive mode (bufsize == period): defer briefly until RT drain frees a full period */
                             ev_pending = true;
                         } else {
                             ev_pending = false;
+                            if (prime_goal) prime_in_flight = true;
                             signal_event();
                         }
                     }
@@ -1970,7 +2022,22 @@ private:
             }
             if (!capture_ && ev_pending && bufsize_ - held_ >= period_frames_) {
                 ev_pending = false;
-                if (event_mode_ && event_) signal_event();
+                if (event_mode_ && event_) {
+                    if (prime_goal) prime_in_flight = true;
+                    signal_event();
+                }
+            }
+            if (!capture_ && prime_goal) {
+                if (stream_->queued_frames() >= prime_goal) {
+                    prime_goal = 0;
+                    prime_in_flight = false;
+                } else if (!prime_in_flight && event_mode_ && event_ &&
+                           bufsize_ - held_ >= period_frames_ &&
+                           ts_diff_ns(next, now) >= period_ns / 4) {
+                    prime_in_flight = true;
+                    ev_pending = false;
+                    signal_event();
+                }
             }
 
             uint32_t wseq = stream_->wake_seq();
@@ -1992,11 +2059,22 @@ private:
             if (w == 1) {
                 /* PipeWire RT process() callback: pump/drain immediately without altering `next`. */
                 if (capture_) tick(true);
-                else tick(false);
+                else {
+                    UINT64 c0 = consumed_;
+                    tick(false);
+                    if (consumed_ > c0) prime_in_flight = false;
+                    uint32_t u = stream_->underrun_seq();
+                    uint32_t qd = stream_->queued_frames();
+                    uint32_t g = calc_prime_goal();
+                    bool low_cushion = shared_ && g > period_frames_ && qd < period_frames_;
+                    if (u != last_underrun || low_cushion) {
+                        last_underrun = u;
+                        if (g && qd < g) prime_goal = g;
+                    }
+                }
             } else if (w == -1) {
                 /* Control / ReleaseBuffer() wake: drain freshly rendered frames immediately. */
-                if (!capture_ && held_ > 0 && stream_->writable() > 0)
-                    tick(false);
+                drain_render();
             }
         }
         pthread_mutex_unlock(&lock_);
@@ -2043,6 +2121,7 @@ private:
     Format fmt_ = {};
     REFERENCE_TIME period_ = DEF_PERIOD;
     UINT32 period_frames_ = 0, bufsize_ = 0, wpos_ = 0, held_ = 0, getbuf_frames_ = 0, carry_n_ = 0;
+    uint32_t start_gen_ = 0;
     BYTE *ring_ = nullptr;
     std::vector<BYTE> staging_;
     BYTE *getbuf_ptr_ = nullptr;

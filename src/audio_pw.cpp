@@ -539,6 +539,7 @@ public:
     uint32_t quantum_ = 0;
     uint32_t wake_seq_ = 0;       /* futex word: bumped on RT process(), invalidate(), or wake() */
     uint32_t rt_seq_ = 0;         /* bumped ONLY on RT process() */
+    uint32_t underrun_seq_ = 0;   /* bumped on RT render underrun (avail < quantum) */
     uint32_t waiters_ = 0;        /* sleeper count for waiter-gated futex_wake */
     uint64_t rt_frames_ = 0;      /* cumulative frames processed by PipeWire RT callback */
     bool invalidated_ = false;    /* atomic: true after core_error / stream error / unexpected disconnect */
@@ -667,6 +668,7 @@ public:
             }
             if (k < n) memset(dst + (size_t)k * block_, silence_, (size_t)(n - k) * block_);   /* underrun: silence */
             st(&r_, r + k);
+            if (k < n) __atomic_add_fetch(&underrun_seq_, 1, __ATOMIC_RELEASE);
             pulled = k;
             d->chunk->offset = 0;
             d->chunk->stride = block_;
@@ -757,6 +759,13 @@ public:
         uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
         return period + (q > period ? q : period);   /* one period ahead of the next quantum */
     }
+    uint32_t queued_frames() const override
+    {
+        uint64_t w = ld(&w_), r = ld(&r_), dt = ld(&drop_to_);
+        uint64_t eff_r = dt > r ? dt : r;
+        return w > eff_r ? (uint32_t)(w - eff_r) : 0;
+    }
+    uint32_t underrun_seq() const override { return __atomic_load_n(&underrun_seq_, __ATOMIC_ACQUIRE); }
     uint32_t writable() override
     {
         uint64_t target = buffered_frames(period_);
