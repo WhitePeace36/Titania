@@ -1893,7 +1893,7 @@ static void test_msdmo(void)
     mt_copy.pbFormat[0] ^= 0xFF;
     CHECK(mt.pbFormat[0] == (BYTE)(0 ^ 0x5A));
     CHECK_HR(fn_free(&mt_copy), S_OK);
-    CHECK(mt_copy.pbFormat == NULL && mt_copy.cbFormat == 0 && mt_copy.pUnk == NULL);
+    CHECK(mt_copy.pbFormat == NULL && mt_copy.cbFormat == 48 && mt_copy.pUnk == NULL);
     CHECK(unk.refs == 2);
     /* Double-free is safe */
     CHECK_HR(fn_free(&mt_copy), S_OK);
@@ -1937,7 +1937,7 @@ static void test_msdmo(void)
     CHECK(mt_zero.cbFormat == 0 && mt_zero.pbFormat == NULL);
 
     CHECK_HR(fn_free(&mt), S_OK);
-    CHECK(mt.cbFormat == 0 && mt.pbFormat == NULL && mt.pUnk == NULL && unk.refs == 1);
+    CHECK(mt.cbFormat == 48 && mt.pbFormat == NULL && mt.pUnk == NULL && unk.refs == 1);
 
     /* MoCreateMediaType (cbFormat == 0 and > 0) + MoDeleteMediaType */
     DMO_MEDIA_TYPE *mt_created = NULL;

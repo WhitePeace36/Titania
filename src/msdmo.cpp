@@ -462,7 +462,6 @@ static WINAPI HRESULT tt_MoFreeMediaType(DMO_MEDIA_TYPE_ *pmt)
         pmt->pbFormat = nullptr;
         if (tt_heap_size(pb) != (size_t)-1) tt_heap_free(pb);
     }
-    pmt->cbFormat = 0;
     if (pmt->pUnk) {
         tt::IUnknown *u = pmt->pUnk;
         pmt->pUnk = nullptr;

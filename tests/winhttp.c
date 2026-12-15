@@ -1266,26 +1266,36 @@ static void websocket_dll_tests(void)
     {
         TT_WS_HANDLE bad_srv = NULL;
         CHECK(a.CreateServer(NULL, 0, &bad_srv) == S_OK, "CreateServer bad_srv");
-        TT_WS_HTTP_HEADER bad_ver[4] = {
+        TT_WS_HTTP_HEADER bad_ver[5] = {
+            { (char *)"Host", 4, (char *)"localhost", 9 },
             { (char *)"Upgrade", 7, (char *)"websocket", 9 },
             { (char *)"Connection", 10, (char *)"Upgrade", 7 },
             { (char *)"Sec-WebSocket-Version", 21, (char *)"8", 1 },
             { (char *)"Sec-WebSocket-Key", 17, (char *)"dGhlIHNhbXBsZSBub25jZQ==", 24 },
         };
         TT_WS_HTTP_HEADER *rh = NULL; ULONG rc = 0;
-        CHECK(a.BeginServerHandshake(bad_srv, NULL, NULL, 0, bad_ver, 4, &rh, &rc) == (HRESULT)0x83760005L,
+        CHECK(a.BeginServerHandshake(bad_srv, NULL, NULL, 0, bad_ver, 5, &rh, &rc) == (HRESULT)0x83760005L,
               "server reject version 8");
-        bad_ver[2].pcValue = (char *)"13"; bad_ver[2].ulValueLength = 2;
-        bad_ver[3].pcValue = (char *)"not-16-bytes"; bad_ver[3].ulValueLength = 12;
-        CHECK(a.BeginServerHandshake(bad_srv, NULL, NULL, 0, bad_ver, 4, &rh, &rc) == (HRESULT)0x83760002L,
+        bad_ver[3].pcValue = (char *)"13"; bad_ver[3].ulValueLength = 2;
+        bad_ver[4].pcValue = (char *)"not-16-bytes"; bad_ver[4].ulValueLength = 12;
+        CHECK(a.BeginServerHandshake(bad_srv, NULL, NULL, 0, bad_ver, 5, &rh, &rc) == (HRESULT)0x83760002L,
               "server reject bad key");
         a.DeleteHandle(bad_srv);
     }
 
+    TT_WS_HTTP_HEADER srv_req_hdrs[16];
+    ULONG srv_req_cnt = cli_cnt < 15 ? cli_cnt : 15;
+    memcpy(srv_req_hdrs, cli_hdrs, srv_req_cnt * sizeof(TT_WS_HTTP_HEADER));
+    srv_req_hdrs[srv_req_cnt].pcName = (char *)"Host";
+    srv_req_hdrs[srv_req_cnt].ulNameLength = 4;
+    srv_req_hdrs[srv_req_cnt].pcValue = (char *)"localhost";
+    srv_req_hdrs[srv_req_cnt].ulValueLength = 9;
+    srv_req_cnt++;
+
     TT_WS_HTTP_HEADER *srv_hdrs = NULL;
     ULONG srv_cnt = 0;
     const char *sel_exts[1] = { "permessage-deflate" };
-    CHECK(a.BeginServerHandshake(srv, "superchat", sel_exts, 1, cli_hdrs, cli_cnt, &srv_hdrs, &srv_cnt) == S_OK && srv_cnt >= 5,
+    CHECK(a.BeginServerHandshake(srv, "superchat", sel_exts, 1, srv_req_hdrs, srv_req_cnt, &srv_hdrs, &srv_cnt) == S_OK && srv_cnt >= 5,
           "BeginServerHandshake cnt=%lu", srv_cnt);
 
     /* Negative client EndHandshake: tampered Sec-WebSocket-Accept must fail */
@@ -1458,8 +1468,11 @@ static void websocket_dll_tests(void)
         TT_WS_HANDLE c2 = NULL, s2 = NULL;
         CHECK(a.CreateClient(sp, 2, &c2) == S_OK && a.CreateServer(sp, 2, &s2) == S_OK, "C1 create");
         TT_WS_HTTP_HEADER *ch = NULL, *sh = NULL; ULONG cc = 0, sc = 0;
-        CHECK(a.BeginClientHandshake(c2, NULL, 0, NULL, 0, NULL, 0, &ch, &cc) == S_OK &&
-              a.BeginServerHandshake(s2, NULL, NULL, 0, ch, cc, &sh, &sc) == S_OK &&
+        TT_WS_HTTP_HEADER ch_host[16];
+        CHECK(a.BeginClientHandshake(c2, NULL, 0, NULL, 0, NULL, 0, &ch, &cc) == S_OK && cc < 16, "C1 client hs");
+        memcpy(ch_host, ch, cc * sizeof(TT_WS_HTTP_HEADER));
+        ch_host[cc] = (TT_WS_HTTP_HEADER){ (char *)"Host", 4, (char *)"localhost", 9 };
+        CHECK(a.BeginServerHandshake(s2, NULL, NULL, 0, ch_host, cc + 1, &sh, &sc) == S_OK &&
               a.EndClientHandshake(c2, sh, sc, NULL, NULL, NULL) == S_OK &&
               a.EndServerHandshake(s2) == S_OK, "C1 handshake");
 
@@ -1564,8 +1577,11 @@ static void websocket_dll_tests(void)
             TT_WS_HANDLE tc = NULL, ts = NULL;
             CHECK(a.CreateClient(NULL, 0, &tc) == S_OK && a.CreateServer(NULL, 0, &ts) == S_OK, "H1/M3 create %d", k);
             TT_WS_HTTP_HEADER *h1 = NULL, *h2 = NULL; ULONG n1 = 0, n2 = 0;
-            CHECK(a.BeginClientHandshake(tc, NULL, 0, NULL, 0, NULL, 0, &h1, &n1) == S_OK &&
-                  a.BeginServerHandshake(ts, NULL, NULL, 0, h1, n1, &h2, &n2) == S_OK &&
+            TT_WS_HTTP_HEADER h1_host[16];
+            CHECK(a.BeginClientHandshake(tc, NULL, 0, NULL, 0, NULL, 0, &h1, &n1) == S_OK && n1 < 16, "H1/M3 cli hs %d", k);
+            memcpy(h1_host, h1, n1 * sizeof(TT_WS_HTTP_HEADER));
+            h1_host[n1] = (TT_WS_HTTP_HEADER){ (char *)"Host", 4, (char *)"localhost", 9 };
+            CHECK(a.BeginServerHandshake(ts, NULL, NULL, 0, h1_host, n1 + 1, &h2, &n2) == S_OK &&
                   a.EndClientHandshake(tc, h2, n2, NULL, NULL, NULL) == S_OK, "H1/M3 hs %d", k);
             CHECK(a.Receive(tc, NULL, NULL) == S_OK, "H1/M3 queue recv %d", k);
             TT_WS_BUFFER b[1]; ULONG bc = 1; int act = 0; PVOID actx = NULL;

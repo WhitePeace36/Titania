@@ -531,6 +531,10 @@ public:
         *out = nullptr;
         if (!right) return E_INVALIDARG;
         if (FileMoniker *r = ours<FileMoniker>(right)) {
+            /* Windows CFileMoniker::ComposeWith rejects an absolute right-hand path with MK_E_SYNTAX. */
+            if (r->anti == 0 && ((!r->path.empty() && (r->path[0] == u'\\' || r->path[0] == u'/')) ||
+                                 (r->path.size() > 1 && r->path[1] == u':')))
+                return MK_E_SYNTAX;
             /* file + file: the paths join; ".." of the right one eat our trailing components */
             ustr base = path;
             for (WORD i = 0; i < r->anti; i++) {
@@ -541,8 +545,7 @@ public:
             FileMoniker *m = new (std::nothrow) FileMoniker();
             if (!m) return E_OUTOFMEMORY;
             m->anti = anti;
-            m->path = base.empty() ? r->path : (r->path.size() && r->path[0] == u'\\') ? r->path : base + u"\\" + r->path;
-            if (r->path.size() > 1 && r->path[1] == u':') m->path = r->path;
+            m->path = base.empty() ? r->path : base + u"\\" + r->path;
             *out = m;
             return S_OK;
         }

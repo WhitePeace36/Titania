@@ -1196,7 +1196,7 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
         return err;
     }
 
-    std::vector<std::string> upgrade_vals, conn_vals, key_vals, ver_vals, proto_vals, ext_vals;
+    std::vector<std::string> upgrade_vals, conn_vals, key_vals, ver_vals, proto_vals, ext_vals, host_vals;
     for (ULONG i = 0; i < ulRequestHeaderCount; i++) {
         const auto &hdr = pRequestHeaders[i];
         if (!hdr.pcName || hdr.ulNameLength == 0 || (hdr.ulValueLength > 0 && !hdr.pcValue)) {
@@ -1211,6 +1211,7 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
         else if (iequals(nm, "Sec-WebSocket-Version")) ver_vals.push_back(std::move(vl));
         else if (iequals(nm, "Sec-WebSocket-Protocol")) proto_vals.push_back(std::move(vl));
         else if (iequals(nm, "Sec-WebSocket-Extensions")) ext_vals.push_back(std::move(vl));
+        else if (iequals(nm, "Host")) host_vals.push_back(std::move(vl));
     }
 
     if (!header_has_token_ci(upgrade_vals, "websocket") ||
@@ -1227,6 +1228,11 @@ static WINAPI HRESULT tt_WebSocketBeginServerHandshake(
     if (ver_vals.size() != 1 || trim_ows(ver_vals[0]) != "13") {
         pthread_mutex_unlock(&h->mu);
         return WS_E_PROTOCOL_VERSION_NOT_SUPP;
+    }
+
+    if (host_vals.size() != 1 || trim_ows(host_vals[0]).empty()) {
+        pthread_mutex_unlock(&h->mu);
+        return WS_E_INVALID_PROTOCOL_FORMAT;
     }
 
     std::string key = trim_ows(key_vals[0]);

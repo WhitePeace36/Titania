@@ -1512,6 +1512,8 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
 {
     if (!p || !pf_size_ok(p->cbSize)) return 0;
     doc &d = e->d;
+    std::vector<re_ole_item> dead;
+    if (!e->in_notify) push_undo(e, false, &dead);
     for (int pe : sel_paras(e)) {
         PF f = d.para_pf(pe);
         pf_apply(f, p);
@@ -1521,6 +1523,7 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
     e->modified = true;
     doc_changed(e, false);
     caret_update(e);
+    re_ole_release_items(dead);
     return 1;
 }
 

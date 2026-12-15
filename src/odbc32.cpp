@@ -680,9 +680,9 @@ struct OdbcHandle {
 
     /* ENV fields */
     SQLINTEGER odbc_version = 0;
-    SQLUINTEGER conn_pooling = 0;
     SQLUINTEGER cp_match = 0;
     SQLINTEGER output_nts = 1;
+    bool ever_had_dbc = false;
     std::vector<std::pair<std::u16string, std::u16string>> dsn_enum;
     size_t dsn_enum_idx = 0;
     std::vector<std::pair<std::u16string, std::u16string>> drv_enum;
@@ -723,6 +723,7 @@ struct OdbcHandle {
 pthread_mutex_t g_odbc_mutex = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<SQLHANDLE, std::unique_ptr<OdbcHandle>> g_odbc_handles;
 uintptr_t g_next_handle_id = 0x10000;
+SQLUINTEGER g_odbc_conn_pooling = 0;
 
 static OdbcHandle *find_handle_any_locked(SQLHANDLE h)
 {
@@ -754,6 +755,17 @@ static SQLRETURN push_diag(OdbcHandle *h, SQLRETURN rc, const char *state5, SQLI
         DiagRec r{};
         memcpy(r.sqlstate, state5, 5);
         r.sqlstate[5] = '\0';
+        /* ODBC 2.x environments map HYxxx SQLSTATEs to S1xxx. */
+        OdbcHandle *env = h;
+        while (env && env->type != SQL_HANDLE_ENV_) env = find_handle_any_locked(env->parent);
+        if (env && env->odbc_version == 2 && r.sqlstate[0] == 'H' && r.sqlstate[1] == 'Y') {
+            if (memcmp(r.sqlstate, "HY024", 5) == 0) {
+                memcpy(r.sqlstate, "S1009", 5);
+            } else {
+                r.sqlstate[0] = 'S';
+                r.sqlstate[1] = '1';
+            }
+        }
         r.native_error = native_err;
         r.message = msg ? std::u16string(msg) : u"";
         h->diags.push_back(std::move(r));
@@ -929,6 +941,7 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
             return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
         }
         OdbcHandle *dbc = alloc_handle_locked(SQL_HANDLE_DBC_, env->self);
+        env->ever_had_dbc = true;
         *OutputHandlePtr = dbc->self;
         return SQL_SUCCESS_;
     }
@@ -1055,23 +1068,32 @@ static WINAPI SQLRETURN tt_SQLSetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
 {
     (void)StringLength;
     tt::ScopedLock lk(g_odbc_mutex);
+    uintptr_t v = reinterpret_cast<uintptr_t>(Value);
+    if (!EnvironmentHandle && Attribute == SQL_ATTR_CONNECTION_POOLING_) {
+        if (v > 2) return SQL_ERROR_;
+        g_odbc_conn_pooling = static_cast<SQLUINTEGER>(v);
+        return SQL_SUCCESS_;
+    }
     OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
     if (!env) return SQL_INVALID_HANDLE_;
     clear_diags(env);
-    if (!env->children.empty()) {
+    if (!env->children.empty() || env->ever_had_dbc) {
         return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
     }
-    uintptr_t v = reinterpret_cast<uintptr_t>(Value);
-    switch (Attribute) {
-    case SQL_ATTR_ODBC_VERSION_:
+    if (Attribute == SQL_ATTR_ODBC_VERSION_) {
         if (v != 2 && v != 3 && v != 380) {
             return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute value");
         }
         env->odbc_version = static_cast<SQLINTEGER>(v);
         return SQL_SUCCESS_;
+    }
+    if (env->odbc_version == 0) {
+        return push_diag(env, SQL_ERROR_, "HY011", 0, u"[Microsoft][ODBC Driver Manager] Attribute cannot be set now");
+    }
+    switch (Attribute) {
     case SQL_ATTR_CONNECTION_POOLING_:
         if (v > 2) return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute value");
-        env->conn_pooling = static_cast<SQLUINTEGER>(v);
+        g_odbc_conn_pooling = static_cast<SQLUINTEGER>(v);
         return SQL_SUCCESS_;
     case SQL_ATTR_CP_MATCH_:
         if (v > 1) return push_diag(env, SQL_ERROR_, "HY024", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute value");
@@ -1090,13 +1112,27 @@ static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
 {
     (void)BufferLength;
     tt::ScopedLock lk(g_odbc_mutex);
+    if (!EnvironmentHandle && Attribute == SQL_ATTR_CONNECTION_POOLING_) {
+        SQLUINTEGER out = g_odbc_conn_pooling;
+        if (Value) {
+            if (!probe_write(Value, sizeof(SQLUINTEGER))) return SQL_ERROR_;
+            memcpy(Value, &out, sizeof(out));
+        }
+        if (StringLength && probe_write(StringLength, sizeof(SQLINTEGER))) *StringLength = sizeof(SQLUINTEGER);
+        return SQL_SUCCESS_;
+    }
     OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, EnvironmentHandle);
     if (!env) return SQL_INVALID_HANDLE_;
     clear_diags(env);
     SQLUINTEGER out = 0;
     switch (Attribute) {
     case SQL_ATTR_ODBC_VERSION_: out = static_cast<SQLUINTEGER>(env->odbc_version); break;
-    case SQL_ATTR_CONNECTION_POOLING_: out = env->conn_pooling; break;
+    case SQL_ATTR_CONNECTION_POOLING_:
+        if (env->odbc_version == 0) {
+            return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
+        }
+        out = g_odbc_conn_pooling;
+        break;
     case SQL_ATTR_CP_MATCH_: out = env->cp_match; break;
     case SQL_ATTR_OUTPUT_NTS_: out = static_cast<SQLUINTEGER>(env->output_nts); break;
     default:
@@ -1155,6 +1191,10 @@ static WINAPI SQLRETURN tt_SQLSetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
     if (!dbc) return SQL_INVALID_HANDLE_;
     clear_diags(dbc);
     if (!is_known_conn_attr(Attribute)) {
+        if (Attribute >= 1000) {
+            dbc->int_attrs[Attribute] = reinterpret_cast<uintptr_t>(Value);
+            return SQL_SUCCESS_;
+        }
         return push_diag(dbc, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
     }
     if (Attribute == SQL_ATTR_CONNECTION_DEAD_) {
