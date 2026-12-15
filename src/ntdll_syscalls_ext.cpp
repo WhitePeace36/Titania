@@ -1263,7 +1263,8 @@ static WINAPI NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, voi
     if (!probe_rd(info, 2, &st)) return st;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
-    if (!r) return ST_INVALID_HANDLE;
+    /* Windows ObSetHandleAttributes returns STATUS_ACCESS_DENIED when ExChangeHandle fails to find the handle. */
+    if (!r) return ST_ACCESS_DENIED;
     BYTE flags[2] = {};
     memcpy(flags, info, 2);
     uint8_t val = (flags[0] ? 1u : 0u) | (flags[1] ? 2u : 0u);

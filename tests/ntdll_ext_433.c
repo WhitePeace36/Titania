@@ -687,6 +687,7 @@ static void test_ntdll_subsystems(void)
     hf[0] = 0; hf[1] = 0;
     CHECK(pSIO(ev, 4, hf, 2) == 0 && GetHandleInformation(ev, &hflags) && hflags == 0, "NtSetInformationObject clear flags");
     CHECK(pSIO(ev, 4, hf, 1) == (NTSTATUS)0xC0000004, "NtSetInformationObject bad len");
+    CHECK(pSIO((HANDLE)(uintptr_t)0xBAD0, 4, hf, 2) == (NTSTATUS)0xC0000022, "NtSetInformationObject bad handle -> ACCESS_DENIED");
     CloseHandle(ev);
 
     /* NtSetEaFile / NtQueryEaFile */

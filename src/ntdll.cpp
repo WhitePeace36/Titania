@@ -731,8 +731,14 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         disp = 1;
         sa.sd = NULL;   /* kept already */
     }
+    bool has_teb = tt_thread_has_teb();
+    NTSTATUS_ saved_last_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
+    if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = 0;
     HANDLE h = cf((const WCHAR *)path.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, NULL);
-    if (h == (HANDLE)(LONG_PTR)-1) return io->Status = win32_to_status(tt_get_last_error());
+    NTSTATUS_ cf_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
+    if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = saved_last_st;
+    if (h == (HANDLE)(LONG_PTR)-1)
+        return io->Status = (cf_st < 0 && ((uint32_t)cf_st >> 16) != 0xC007u) ? cf_st : win32_to_status(tt_get_last_error());
     /* CreateFileW adds SYNCHRONIZE | FILE_READ_ATTRIBUTES; NtCreateFile/NtOpenFile grant only what the caller asked for. */
     {
         tt::Ref fobj = tt::handle(h, TT_OBJ_FILE);

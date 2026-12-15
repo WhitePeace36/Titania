@@ -245,7 +245,8 @@ static void test_group_a3_to_a7(HMODULE nt)
     CHECK_EQ(pRRD(badh, okbuf, 0, badp, 0, &rl), ST_INVALID_HANDLE); /* len == 0 */
     CHECK_EQ(pWRD(badh, okbuf, 0, badp, 4, &rl), ST_ACCESS_VIOLATION);
     CHECK_EQ(pSIO(badh, 4, badp, 2), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pSIO(badh, 4, okbuf, 2), ST_INVALID_HANDLE);
+    /* Windows ObSetHandleAttributes returns STATUS_ACCESS_DENIED on invalid handles (verified Win11 26100). */
+    CHECK_EQ(pSIO(badh, 4, okbuf, 2), (NTSTATUS)0xC0000022);
 
     /* A4: VM & Section */
     typedef NTSTATUS (WINAPI *NtFreeVirtualMemory_t)(HANDLE, void **, SIZE_T *, ULONG);
