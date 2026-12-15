@@ -121,8 +121,8 @@ int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index,
 bool tt_http_parse_date(const char *s, tt_systemtime *st);
 void tt_http_parse_time_api(const char *s, tt_systemtime *st);   /* never fails; see http.cpp */
 void tt_http_format_date(const tt_systemtime *st, char out[64]);
-/* add/replace request headers from "Name: value\r\n..." with HTTP_ADDREQ_FLAG_* semantics; false: rejected */
-bool tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &h, const std::string &text, DWORD flags);
+/* add/replace request headers from "Name: value\r\n..." with HTTP_ADDREQ_FLAG_* semantics; 0: ok, 1: syntax, 2: ADD_IF_NEW exists, 3: REPLACE missing */
+int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &h, const std::string &text, DWORD flags);
 std::string tt_http_escape_path(const std::string &path);   /* spaces and non-ASCII percent-encoded */
 
 /* URL cracking (InternetCrackUrl / WinHttpCrackUrl) on UTF-16 or ANSI */

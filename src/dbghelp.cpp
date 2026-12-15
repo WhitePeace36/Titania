@@ -4623,7 +4623,7 @@ static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n
             return (DWORD)rlen;
         }
     }
-    snprintf(out, n, "%s", name);
+    snprintf(out, n - 1, "%s", name);
     tt_safe_strnlen(out, 1, (size_t)n, &rlen);
     return (DWORD)rlen;
 }

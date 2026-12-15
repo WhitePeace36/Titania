@@ -1076,11 +1076,11 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
     if (!h) return FALSE;
     std::string text = u8(hd, n == (DWORD)-1 ? -1 : (int)n);
     pthread_mutex_lock(&h->mu);
-    bool ok = tt_http_add_headers(h->headers, text, mod);
+    int rerr = tt_http_add_headers(h->headers, text, mod);
     pthread_mutex_unlock(&h->mu);
-    if (!ok) {
-        DWORD err = (mod & 0x10000000u) ? ERROR_WINHTTP(155)
-                  : ((mod & 0x80000000u) && !(mod & 0x20000000u)) ? ERROR_WINHTTP_HEADER_NOT_FOUND
+    if (rerr) {
+        DWORD err = rerr == 2 ? ERROR_WINHTTP(155)
+                  : rerr == 3 ? ERROR_WINHTTP_HEADER_NOT_FOUND
                   : ERROR_INVALID_PARAMETER;
         tt_set_last_error(err);
         return FALSE;

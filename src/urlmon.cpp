@@ -6766,6 +6766,25 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
     DWORD saved_gle = tt_get_last_error();
     HRESULT hr = tt_CreateUri((const WCHAR *)raw.c_str(), cflags, 0, &uri);
     if (FAILED(hr) || !uri) { tt_set_last_error(saved_gle); return FAILED(hr) ? hr : E_FAIL_; }
+    if (ParseAction == 4 /* PARSE_ROOTDOCUMENT */) {
+        /* Win11 CoInternetParseUrl(PARSE_ROOTDOCUMENT) emits scheme://host without :port or userinfo (unlike CoInternetParseIUri). */
+        std::u16string scheme, host;
+        DWORD sid = URL_SCHEME_UNKNOWN_, ht = Uri_HOST_UNKNOWN_;
+        uri->GetScheme(&sid);
+        if ((sid != URL_SCHEME_HTTP_ && sid != URL_SCHEME_HTTPS_ && sid != URL_SCHEME_FTP_ && sid != URL_SCHEME_GOPHER_) ||
+            !iuri_get_str(uri, Uri_PROPERTY_SCHEME_NAME_, scheme) || !iuri_get_str(uri, Uri_PROPERTY_HOST_, host) || host.empty()) {
+            hr = E_FAIL_;
+        } else {
+            uri->GetHostType(&ht);
+            std::u16string out = (ht == Uri_HOST_IPV6_ && host.front() != u'[')
+                                     ? (scheme + u"://[" + host + u"]")
+                                     : (scheme + u"://" + host);
+            hr = copy_wstr_result(out, pszResult, cchResult, pcchResult);
+        }
+        uri->Release();
+        tt_set_last_error(saved_gle);
+        return hr;
+    }
     hr = tt_CoInternetParseIUri(uri, ParseAction, dwFlags, pszResult, cchResult, pcchResult, 0);
     uri->Release();
     if (hr == INET_E_DEFAULT_ACTION_) { tt_set_last_error(saved_gle); return E_FAIL_; }

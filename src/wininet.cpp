@@ -1101,11 +1101,11 @@ static BOOL add_headers(void *r, const std::string &text, DWORD mod)
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     pthread_mutex_lock(&h->mu);
-    bool ok = tt_http_add_headers(h->headers, text, mod);
+    int rerr = tt_http_add_headers(h->headers, text, mod);
     pthread_mutex_unlock(&h->mu);
-    if (!ok) {
-        DWORD err = (mod & 0x10000000u) ? ERROR_HTTP_HEADER_ALREADY_EXISTS
-                  : ((mod & 0x80000000u) && !(mod & 0x20000000u)) ? ERR(150)
+    if (rerr) {
+        DWORD err = rerr == 2 ? ERROR_HTTP_HEADER_ALREADY_EXISTS
+                  : rerr == 3 ? ERR(150)
                   : ERR(153);
         tt_set_last_error(err);
         return FALSE;

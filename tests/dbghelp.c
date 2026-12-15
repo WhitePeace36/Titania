@@ -122,7 +122,7 @@ static void test_symbols(void)
     CHECK(!SymGetLineFromAddr64(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, &ldisp, &line));   /* no line information */
     char und[64];
     CHECK(UnDecorateSymbolName("plain_name", und, sizeof und, UNDNAME_COMPLETE) == 10 && !strcmp(und, "plain_name"));
-    CHECK(UnDecorateSymbolName("plain_name", und, 6, UNDNAME_COMPLETE) == 5 && !strcmp(und, "plain"));
+    CHECK(UnDecorateSymbolName("plain_name", und, 6, UNDNAME_COMPLETE) == 4 && !strcmp(und, "plai"));
     CHECK(UnDecorateSymbolName("x", NULL, 0, 0) == 0);
 }
 

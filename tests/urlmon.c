@@ -806,7 +806,9 @@ static void test_cointernet_url_zone_features(void)
     DWORD len = 0;
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_SCHEMA, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https") && len == 5);
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_DOMAIN, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"www.example.com"));
-    CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ROOTDOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com:8443"));
+    CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ROOTDOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com"));
+    CHECK(CoInternetParseUrl(L"http://[::1]:8080/v6?a=b", PARSE_ROOTDOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"http://[::1]"));
+    CHECK(CoInternetParseUrl(L"ftp://user:pw@ftp.host.net:2121/dir/file.bin", PARSE_ROOTDOCUMENT, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"ftp://ftp.host.net"));
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_DOCUMENT, 0, buf, 256, &len, 0) == E_FAIL);
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_ANCHOR, 0, buf, 256, &len, 0) == E_FAIL);
     CHECK(CoInternetParseUrl(L"https://www.example.com:8443/dir/page.html?q=1#top", PARSE_SECURITY_DOMAIN, 0, buf, 256, &len, 0) == S_OK && !wcscmp(buf, L"https://www.example.com"));

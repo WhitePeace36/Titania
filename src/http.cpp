@@ -1579,9 +1579,9 @@ void tt_http_format_date(const tt_systemtime *st, char out[64])
     time_t t = timegm(&tm); gmtime_r(&t, &tm);
     snprintf(out, 64, "%s, %02d %s %04d %02d:%02d:%02d GMT", wday[tm.tm_wday], tm.tm_mday, mon[tm.tm_mon], tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
-bool tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, const std::string &text, DWORD flags)
+int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, const std::string &text, DWORD flags)
 {
-    bool ok = true;
+    int err = 0;
     size_t a = 0;
     while (a < text.size()) {
         size_t e = text.find_first_of("\r\n", a); if (e == std::string::npos) e = text.size();
@@ -1589,29 +1589,29 @@ bool tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, c
         a = e + 1;
         if (raw_line.empty()) continue;
         size_t c = raw_line.find(':');
-        if (c == std::string::npos || !c) { ok = false; continue; }
+        if (c == std::string::npos || !c) { if (!err) err = 1; continue; }
         bool bad_name = false;
         for (size_t i = 0; i < c; i++) {
             unsigned char ch = (unsigned char)raw_line[i];
             if (ch <= 0x20 || ch >= 0x7F) { bad_name = true; break; }
         }
-        if (bad_name) { ok = false; continue; }
+        if (bad_name) { if (!err) err = 1; continue; }
         std::string name = raw_line.substr(0, c), value = trim(raw_line.substr(c + 1));
         auto it = hv.begin();
         for (; it != hv.end(); ++it) if (!strcasecmp(it->first.c_str(), name.c_str())) break;
         bool exists = it != hv.end();
         if (flags & 0x80000000u) {   /* REPLACE: remove; with a value, add (if ADD also set or already exists) */
-            if (!exists && !(flags & 0x20000000u)) { ok = false; continue; }
+            if (!exists && (!(flags & 0x20000000u) || value.empty())) { if (!err) err = 3; continue; }
             if (exists) hv.erase(it);
             if (!value.empty()) hv.emplace_back(name, value);
         } else if (flags & 0x10000000u) {   /* ADD_IF_NEW */
-            if (exists) ok = false; else hv.emplace_back(name, value);
+            if (exists) { if (!err) err = 2; } else hv.emplace_back(name, value);
         } else if (flags & (0x40000000u | 0x01000000u)) {   /* COALESCE with comma / semicolon */
             if (exists) it->second += (flags & 0x01000000u ? "; " : ", ") + value; else hv.emplace_back(name, value);
         } else if (exists && !(flags & 0x20000000u)) it->second = value;   /* plain: replace the value */
         else hv.emplace_back(name, value);
     }
-    return ok;
+    return err;
 }
 std::string tt_http_escape_path(const std::string &p)
 {

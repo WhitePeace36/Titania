@@ -421,13 +421,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
         if (r.startPosition < len()) dirty = true;
         return S_OK;
     }
-    /* the value at pos and the range over which it is the same (to ~0u when it runs to the end, as on Windows) */
-    template <class Eq> const Props &get_range(UINT32 pos, DWRITE_TEXT_RANGE_ *r, Eq eq)
+    /* the value at pos and the unified formatting run containing it (to ~0u when it runs to the end, as on Windows) */
+    const Props &get_range(UINT32 pos, DWRITE_TEXT_RANGE_ *r)
     {
-        size_t i = span_at(pos), a = i, b = i;
-        while (a > 0 && eq(spans[a - 1].p, spans[i].p)) a--;
-        while (b + 1 < spans.size() && eq(spans[b + 1].p, spans[i].p)) b++;
-        if (r) *r = { spans[a].start, (b + 1 < spans.size() ? spans[b + 1].start : UINT32_MAX) - spans[a].start };
+        size_t i = span_at(pos);
+        if (r) *r = { spans[i].start, (i + 1 < spans.size() ? spans[i + 1].start : UINT32_MAX) - spans[i].start };
         return spans[i].p;
     }
 
@@ -451,7 +449,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
     HRESULT WINAPI GetFontCollection(UINT32 pos, IDWriteFontCollection **c, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!c) return E_INVALIDARG;
-        const Props &p = get_range(pos, r, [](const Props &a, const Props &b) { return a.coll.get() == b.coll.get(); });
+        const Props &p = get_range(pos, r);
         *c = p.coll ? p.coll.get() : dwrite_system_collection();
         (*c)->AddRef();
         return S_OK;
@@ -459,52 +457,52 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
     HRESULT WINAPI GetFontFamilyNameLength(UINT32 pos, UINT32 *n, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!n) return E_INVALIDARG;
-        *n = (UINT32)get_range(pos, r, [](const Props &a, const Props &b) { return a.family == b.family; }).family.size();
+        *n = (UINT32)get_range(pos, r).family.size();
         return S_OK;
     }
     HRESULT WINAPI GetFontFamilyName(UINT32 pos, WCHAR *name, UINT32 size, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); return copy_out(get_range(pos, r, [](const Props &a, const Props &b) { return a.family == b.family; }).family, name, size); }
+    { LockGuard g(mu); return copy_out(get_range(pos, r).family, name, size); }
     HRESULT WINAPI GetFontWeight(UINT32 pos, int *w, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!w) return E_INVALIDARG; *w = get_range(pos, r, [](const Props &a, const Props &b) { return a.weight == b.weight; }).weight; return S_OK; }
+    { LockGuard g(mu); if (!w) return E_INVALIDARG; *w = get_range(pos, r).weight; return S_OK; }
     HRESULT WINAPI GetFontStyle(UINT32 pos, int *s, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r, [](const Props &a, const Props &b) { return a.style == b.style; }).style; return S_OK; }
+    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r).style; return S_OK; }
     HRESULT WINAPI GetFontStretch(UINT32 pos, int *s, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r, [](const Props &a, const Props &b) { return a.stretch == b.stretch; }).stretch; return S_OK; }
+    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r).stretch; return S_OK; }
     HRESULT WINAPI GetFontSize(UINT32 pos, FLOAT *s, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r, [](const Props &a, const Props &b) { return a.size == b.size; }).size; return S_OK; }
+    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r).size; return S_OK; }
     HRESULT WINAPI GetUnderline(UINT32 pos, BOOL *u, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!u) return E_INVALIDARG; *u = get_range(pos, r, [](const Props &a, const Props &b) { return a.underline == b.underline; }).underline; return S_OK; }
+    { LockGuard g(mu); if (!u) return E_INVALIDARG; *u = get_range(pos, r).underline; return S_OK; }
     HRESULT WINAPI GetStrikethrough(UINT32 pos, BOOL *s, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r, [](const Props &a, const Props &b) { return a.strike == b.strike; }).strike; return S_OK; }
+    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r).strike; return S_OK; }
     HRESULT WINAPI GetDrawingEffect(UINT32 pos, tt::IUnknown **e, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!e) return E_INVALIDARG;
-        *e = get_range(pos, r, [](const Props &a, const Props &b) { return a.effect.get() == b.effect.get(); }).effect.get();
+        *e = get_range(pos, r).effect.get();
         if (*e) (*e)->AddRef();
         return S_OK;
     }
     HRESULT WINAPI GetInlineObject(UINT32 pos, IDWriteInlineObject **o, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!o) return E_INVALIDARG;
-        *o = get_range(pos, r, [](const Props &a, const Props &b) { return a.inl.get() == b.inl.get(); }).inl.get();
+        *o = get_range(pos, r).inl.get();
         if (*o) (*o)->AddRef();
         return S_OK;
     }
     HRESULT WINAPI GetTypography(UINT32 pos, IDWriteTypography **t, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!t) return E_INVALIDARG;
-        *t = get_range(pos, r, [](const Props &a, const Props &b) { return a.typo.get() == b.typo.get(); }).typo.get();
+        *t = get_range(pos, r).typo.get();
         if (*t) (*t)->AddRef();
         return S_OK;
     }
     HRESULT WINAPI GetLocaleNameLength(UINT32 pos, UINT32 *n, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!n) return E_INVALIDARG;
-        *n = (UINT32)get_range(pos, r, [](const Props &a, const Props &b) { return a.locale == b.locale; }).locale.size();
+        *n = (UINT32)get_range(pos, r).locale.size();
         return S_OK;
     }
     HRESULT WINAPI GetLocaleName(UINT32 pos, WCHAR *name, UINT32 size, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); return copy_out(get_range(pos, r, [](const Props &a, const Props &b) { return a.locale == b.locale; }).locale, name, size); }
+    { LockGuard g(mu); return copy_out(get_range(pos, r).locale, name, size); }
 
     /* ---------------- analysis */
     bool rtl_para() const { return fd.reading == 1; }

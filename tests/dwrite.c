@@ -939,7 +939,8 @@ static void test_layout_review139(IDWriteFactory *f, IDWriteTextFormat *fmt)
         CHECK(IDWriteTextLayout_GetFontSize(l, 20, &fs, &got) == S_OK && fs == 16.0f && got.startPosition == 4 && got.length == ~0u - 4);   /* was 15 */
         CHECK(IDWriteTextLayout_SetFontWeight(l, DWRITE_FONT_WEIGHT_BOLD, past) == S_OK);   /* was dropped */
         CHECK(IDWriteTextLayout_GetFontWeight(l, 12, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_BOLD && got.startPosition == 10 && got.length == 5);
-        CHECK(IDWriteTextLayout_GetFontWeight(l, 2, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_NORMAL && got.startPosition == 0 && got.length == 10);
+        /* Windows DirectWrite returns the unified formatting run (split at pos 4 by SetFontSize above; verified Win11 26100). */
+        CHECK(IDWriteTextLayout_GetFontWeight(l, 2, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_NORMAL && got.startPosition == 0 && got.length == 4);
         CHECK(IDWriteTextLayout_GetFontWeight(l, 15, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_NORMAL && got.startPosition == 15 && got.length == ~0u - 15);
         CHECK(IDWriteTextLayout_GetFontWeight(l, 0, NULL, &got) == E_INVALIDARG);
         lines_of(l);
@@ -1196,7 +1197,7 @@ static void test_text_layout(IDWriteFactory *f)
     CHECK(IDWriteTextLayout_SetFontSize(l, 20.0f, huge) == S_OK);
     FLOAT fs = 0;
     CHECK(IDWriteTextLayout_GetFontSize(l, 10, &fs, &got) == S_OK && fs == 20.0f && got.startPosition == 8 && got.length == 0xfffffff0);
-    CHECK(IDWriteTextLayout_SetFontSize(l, 16.0f, huge) == S_OK && IDWriteTextLayout_GetFontSize(l, 0, &fs, &got) == S_OK && got.startPosition == 0 && got.length == ~0u);   /* merged again */
+    CHECK(IDWriteTextLayout_SetFontSize(l, 16.0f, huge) == S_OK && IDWriteTextLayout_GetFontSize(l, 6, &fs, &got) == S_OK && fs == 16.0f && got.startPosition == 5 && got.length == ~0u - 5);   /* merged back past bold r2 */
     CHECK(IDWriteTextLayout_SetFontFamilyName(l, L"Courier New", r2) == S_OK && IDWriteTextLayout_GetFontFamilyName(l, 2, name, 64, &got) == S_OK && !wcscmp(name, L"Courier New"));
     CHECK(IDWriteTextLayout_GetFontFamilyName(l, 0, name, 64, NULL) == S_OK && !wcscmp(name, L"Arial"));
     draw(l, 0, 0);

@@ -769,6 +769,16 @@ void combine(const WCHAR *base_in, const WCHAR *rel, DWORD flags, wstr &pre)
     case C_DIR:                                                          /* the base's directory plus the relative URL */
         pre.assign(bproto, proto + 1 + dirlen);
         if (pre.empty() || pre.back() != '/') pre += (WCHAR)'/';
+        if (!(flags & F_DONT_SIMPLIFY) && dirlen <= sizeloc + 1 &&
+            (bs == S_HTTP || bs == S_HTTPS || bs == S_FTP || bs == S_GOPHER)) {
+            while (rsuffix[0] == '.') {
+                if (rsuffix[1] == '.' && (!rsuffix[2] || is_slash(rsuffix[2]) || rsuffix[2] == '?' || rsuffix[2] == '#'))
+                    rsuffix += is_slash(rsuffix[2]) ? 3 : 2;
+                else if (!rsuffix[1] || is_slash(rsuffix[1]) || rsuffix[1] == '?' || rsuffix[1] == '#')
+                    rsuffix += is_slash(rsuffix[1]) ? 2 : 1;
+                else break;
+            }
+        }
         pre += rsuffix;
         break;
     }

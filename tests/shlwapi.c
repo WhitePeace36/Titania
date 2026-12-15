@@ -1145,6 +1145,9 @@ static void test_url_canon(void)
 
     /* UrlCombine */
     COMBINE("http://www.winehq.org/tests/", "../tests3", 0, "http://www.winehq.org/tests3");
+    COMBINE("http://www.winehq.org/tests", "../tests2", 0, "http://www.winehq.org/tests2");
+    COMBINE("https://sub.host.net/", "../next.html", 0, "https://sub.host.net/next.html");
+    COMBINE("https://sub.host.net/", "../next.html", URL_DONT_SIMPLIFY, "https://sub.host.net/../next.html");
     COMBINE("http://www.winehq.org/tests/../tests/", "/tests6/..", 0, "http://www.winehq.org/");
     COMBINE("http://www.winehq.org/tests/?query=x&return=y", "tests8", 0, "http://www.winehq.org/tests/tests8");
     COMBINE("http://www.winehq.org/tests/../tests/", "/tests10/..", URL_DONT_SIMPLIFY, "http://www.winehq.org/tests10/..");
