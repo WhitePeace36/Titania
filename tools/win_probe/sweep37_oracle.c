@@ -60,6 +60,14 @@ static uint32_t crc32_buf(const void *data, size_t len)
     return c ^ 0xFFFFFFFFu;
 }
 
+static COLORREF rng_rgb(void)
+{
+    unsigned r = rng_u32(256);
+    unsigned g = rng_u32(256);
+    unsigned b = rng_u32(256);
+    return RGB(r, g, b);
+}
+
 static void emit(const char *key, const char *val, const char *err, const char *extra)
 {
     printf("%s\t%s\t%s\t%s\n", key, val, err, extra);
@@ -560,7 +568,9 @@ static void fuzz_menu_msg(void)
             mii.cbSize = sizeof(mii);
             mii.fMask = MIIM_ID | MIIM_STRING | MIIM_STATE;
             mii.wID = id;
-            mii.fState = (rng_u32(2) ? MFS_CHECKED : 0) | (rng_u32(3) == 0 ? MFS_DISABLED : 0);
+            UINT fs1 = rng_u32(2) ? MFS_CHECKED : 0;
+            UINT fs2 = (rng_u32(3) == 0) ? MFS_DISABLED : 0;
+            mii.fState = fs1 | fs2;
             mii.dwTypeData = lbl;
             BOOL ok = pInsertMenuItemW(menus[mi], pos, TRUE, &mii);
             int cnt = pGetMenuItemCount(menus[mi]);
@@ -722,7 +732,7 @@ static void fuzz_gdi_dc(void)
             emit(k, v, "0", ex);
         } else if (op == 4) {
             /* SetTextColor / SetBkColor */
-            COLORREF c = RGB(rng_u32(256), rng_u32(256), rng_u32(256));
+            COLORREF c = rng_rgb();
             COLORREF prev = rng_u32(2) ? pSetTextColor(dc, c) : pSetBkColor(dc, c);
             snprintf(v, sizeof(v), "col:%#lx", (unsigned long)prev);
             snprintf(ex, sizeof(ex), "tc=%#lx,bc=%#lx", (unsigned long)pGetTextColor(dc), (unsigned long)pGetBkColor(dc));
@@ -919,7 +929,7 @@ static void fuzz_gdi_bmp(void)
             /* SetPixel + GetPixel */
             uint32_t di = rng_u32(2);
             int x = (int)rng_u32(34) - 1, y = (int)rng_u32(34) - 1;
-            COLORREF c = RGB(rng_u32(256), rng_u32(256), rng_u32(256));
+            COLORREF c = rng_rgb();
             COLORREF sr = pSetPixel(dc[di], x, y, c);
             COLORREF gr = pGetPixel(dc[di], x, y);
             snprintf(v, sizeof(v), "px:%#lx,%#lx", (unsigned long)sr, (unsigned long)gr);
@@ -929,8 +939,10 @@ static void fuzz_gdi_bmp(void)
             /* FillRect with solid brush */
             uint32_t di = rng_u32(2);
             int l = (int)rng_u32(24), t = (int)rng_u32(24);
-            RECT rc = { l, t, l + 1 + (int)rng_u32(12), t + 1 + (int)rng_u32(12) };
-            HBRUSH br = pCreateSolidBrush(RGB(rng_u32(256), rng_u32(256), rng_u32(256)));
+            int rw = 1 + (int)rng_u32(12);
+            int rh = 1 + (int)rng_u32(12);
+            RECT rc = { l, t, l + rw, t + rh };
+            HBRUSH br = pCreateSolidBrush(rng_rgb());
             int r = pFillRect(dc[di], &rc, br);
             pDeleteObject(br);
             /* Mask alpha byte out when hashing RGB because GDI 32bpp DIB alpha is undefined on some ops */
@@ -955,7 +967,7 @@ static void fuzz_gdi_bmp(void)
             uint32_t di = rng_u32(2);
             static const DWORD rops[4] = { PATCOPY, PATINVERT, BLACKNESS, WHITENESS };
             DWORD rop = rops[rng_u32(4)];
-            HBRUSH br = pCreateSolidBrush(RGB(rng_u32(256), rng_u32(256), rng_u32(256)));
+            HBRUSH br = pCreateSolidBrush(rng_rgb());
             HGDIOBJ old = pSelectObject(dc[di], br);
             int x = (int)rng_u32(20), y = (int)rng_u32(20);
             BOOL ok = pPatBlt(dc[di], x, y, 10, 10, rop);
