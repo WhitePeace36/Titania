@@ -4907,6 +4907,23 @@ static bool relay_norelay(void *target, const char *name)
 #endif
     return false;
 }
+/* very frequent calls that say nothing about what a program checks: kept out of the shared 4096-slot ring at record
+ * time (TITANIA_RELAY=1; count mode still counts them), else threads spinning in the CRT allocator evict every other
+ * thread's history before a crash dump (BO4 guard thread); the dump filters the syscall notes the same way.
+ * Async-signal-safe: label is "dll!name" or a system call name */
+static bool relay_noise(const char *label)
+{
+    static const char *const sub[] = { "!GetLastError", "!SetLastError", "SRWLock", "!timeGetTime", "!FlsGetValue", "!TlsGetValue", "!TlsSetValue",
+        "!GetCurrentThreadId", "!GetCurrentProcessId", "!InitOnceExecuteOnce", "CriticalSection", "!QueryPerformanceCounter", "ConditionVariable",
+        "!GetTickCount", "!HeapAlloc", "!HeapFree", "!HeapReAlloc", "!HeapSize", "!GetProcessHeap", "!RtlCaptureStackBackTrace", "!FlsSetValue" };
+    static const char *const crt[] = { "malloc", "free", "calloc", "realloc", "_malloc_crt", "_free_base", "memset", "memcpy",
+        "memmove", "memcmp", "strlen", "wcslen" };   /* whole names: "free" is not ws2_32's freeaddrinfo */
+    for (const char *z : sub) if (strstr(label, z)) return true;
+    const char *fn = strrchr(label, '!');
+    if (!fn) return false;
+    for (const char *z : crt) if (!strcmp(fn + 1, z)) return true;
+    return false;
+}
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
 {
     /* code only: a data export (ntdll's __wine_unix_call_dispatcher, the CRT's variables) is read, not called; a
@@ -4924,10 +4941,11 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
         __atomic_store_n(&tt_relay_ring_on, r != nullptr, __ATOMIC_RELEASE);   /* syscall.cpp records into it from now */
     }
     if (!r) return target;
-    relay_slot sl;
-    if (!relay_alloc_slot(80, &sl)) return target;
     char label[160];
     if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
+    if (relay_noise(label)) return target;
+    relay_slot sl;
+    if (!relay_alloc_slot(80, &sl)) return target;
     const char *n = strdup(label);
     uint8_t *t = sl.rx;
     uint8_t *c = sl.w;
@@ -5014,9 +5032,6 @@ static void relay_write_line(int fd, uint32_t caller_tid, const char *text, size
  * where glibc malloc/heap may already be corrupted. */
 static void relay_dump_tid(uint32_t tid, int n, const char *head)
 {
-    static const char *const noise[] = { "!GetLastError", "!SetLastError", "SRWLock", "!timeGetTime", "!FlsGetValue", "!TlsGetValue", "!TlsSetValue",
-        "!GetCurrentThreadId", "!GetCurrentProcessId", "!InitOnceExecuteOnce", "CriticalSection", "!QueryPerformanceCounter", "ConditionVariable",
-        "!GetTickCount", "!HeapAlloc", "!HeapFree", "!HeapReAlloc", "!HeapSize", "!GetProcessHeap", "!RtlCaptureStackBackTrace", "!FlsSetValue" };
     enum { MAX_PICK = 300 };
     relay_ring *r = __atomic_load_n(&relay, __ATOMIC_ACQUIRE);
     if (!r || n <= 0) return;
@@ -5028,9 +5043,7 @@ static void relay_dump_tid(uint32_t tid, int n, const char *head)
         uint64_t k = (i - 1) & 4095;
         const char *nm = __atomic_load_n(&r->names[k], __ATOMIC_ACQUIRE);
         if (!nm || __atomic_load_n(&r->tids[k], __ATOMIC_RELAXED) != tid) continue;
-        bool skip = false;
-        for (const char *z : noise) if (strstr(nm, z)) { skip = true; break; }
-        if (!skip) picked[npicked++] = nm;
+        if (!relay_noise(nm)) picked[npicked++] = nm;
     }
     int fd = tt_process::tt_log_fd_cached();
     if (fd < 0) fd = 2;

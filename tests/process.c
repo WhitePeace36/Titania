@@ -3996,6 +3996,11 @@ static __attribute__((noinline)) int exit_trace(int damage)
     if (!gev || !tp) { printf("EXITTRACE FAIL: no export directory\n"); return 1; }
     HANDLE t = CreateThread(NULL, 0, exittrace_thread, NULL, 0, NULL);
     WaitForSingleObject(t, INFINITE);
+    /* 6000 hot CRT calls (more than the 4096-slot relay ring) must not evict the thread's Sleep/GetVersion: they are
+     * not recorded (BO4: CRT worker threads wiped the guard thread's history) */
+    void *(*volatile m)(size_t) = malloc;
+    void (*volatile f)(void *) = free;
+    for (int i = 0; i < 3000; i++) f(m(16));
     CloseHandle(t);
     char v[16];
     gev("TT_EXITTRACE_PROBE", v, sizeof v);
