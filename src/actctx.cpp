@@ -1759,13 +1759,17 @@ static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
     *cookie = k;
     return TRUE;
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
 {
     if (flags & ~1u /* DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!cookie) return TRUE;
     int i = act_depth - 1;
     while (i >= 0 && act_stack[i].cookie != cookie) i--;
-    if (i < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* Windows raises (RtlRaiseStatus, non-continuable) for a cookie not on the stack, and for one below the top
+     * unless the caller forces the early deactivation */
+    if (i < 0) { tt_RaiseException(0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr); return FALSE; }
+    if (i != act_depth - 1 && !(flags & 1)) { tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr); return FALSE; }
     while (act_depth > i) { act_depth--; ctx_release(act_stack[act_depth].ctx); }
     act_publish();
     return TRUE;
@@ -2613,7 +2617,7 @@ static TT_ACTCTX_FASTCALL void tt_RtlDeactivateActivationContextUnsafeFast(RTL_C
     ULONG_PTR cookie = 0;
     for (int i = act_depth - 1; i >= 0 && !cookie; i--) if (act_stack[i].shown == &ext->Frame) cookie = act_stack[i].cookie;
     DWORD saved = tt_get_last_error();
-    tt_DeactivateActCtx(0, cookie);
+    tt_DeactivateActCtx(1 /* shortcut: unwinds an out-of-order frame silently, no Win11 probe of this path yet */, cookie);
     tt_set_last_error(saved);
 }
 

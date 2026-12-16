@@ -202,8 +202,11 @@ static void actctx_frames(void)
 {
     struct act_frame *(ACT_FAST *fast_on)(struct caller_frame *, HANDLE) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "RtlActivateActivationContextUnsafeFast");
     void (ACT_FAST *fast_off)(struct caller_frame *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "RtlDeactivateActivationContextUnsafeFast");
+    void (WINAPI *rtl_off)(DWORD, ULONG_PTR) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "RtlDeactivateActivationContext");
     struct caller_frame cf;
     DWORD code = 0;
+    int code2;
+    void *veh;
     HANDLE th = CreateThread(NULL, 0, fresh_thread_stack, NULL, 0, NULL);
     static const char manifest[] = "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
                                    "<assemblyIdentity version=\"1.0.0.0\" name=\"Tt.K32Conf\" type=\"win32\"/></assembly>";
@@ -232,6 +235,25 @@ static void actctx_frames(void)
     CHECK(DeactivateActCtx(0, c1));
     CHECK(!teb_act_stack()->active);
     CHECK(GetCurrentActCtx(&cur) && !cur);
+    /* Win11: unknown flags fail; a cookie below the top raises STATUS_SXS_EARLY_DEACTIVATION unless forced, one not on
+     * the stack STATUS_SXS_INVALID_DEACTIVATION, both non-continuable (bug: flags ignored, out-of-order unwound, unknown
+     * cookie failed with ERROR_INVALID_PARAMETER) */
+    CHECK(ActivateActCtx(h, &c1) && ActivateActCtx(h, &c2));
+    f2 = teb_act_stack()->active;
+    SetLastError(0xdeadbeef);
+    CHECK(!DeactivateActCtx(2, c2) && GetLastError() == ERROR_INVALID_PARAMETER && teb_act_stack()->active == f2);
+    veh = AddVectoredExceptionHandler(TRUE, cs_handler);
+    cs_flags = 0;
+    if (!(code2 = setjmp(cs_jmp))) DeactivateActCtx(0, c1);
+    CHECK((DWORD)code2 == 0xC015000F && (cs_flags & EXCEPTION_NONCONTINUABLE) && teb_act_stack()->active == f2);
+    if (!(code2 = setjmp(cs_jmp))) DeactivateActCtx(0, (ULONG_PTR)0x7654320);
+    CHECK((DWORD)code2 == 0xC0150010 && teb_act_stack()->active == f2);
+    CHECK(rtl_off != NULL);
+    if (rtl_off && !(code2 = setjmp(cs_jmp))) rtl_off(0, c1);
+    CHECK((DWORD)code2 == 0xC015000F && teb_act_stack()->active == f2);
+    RemoveVectoredExceptionHandler(veh);
+    CHECK(DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, c1) && !teb_act_stack()->active);
+    CHECK(ActivateActCtx(h, &c1) && DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, c1) && !teb_act_stack()->active);
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 1);
     CloseHandle(th);
     /* the "unsafe fast" pair: the caller's own frame is the one in the chain, flags 0 (bug: Titania's, flags 8) */

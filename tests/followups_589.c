@@ -328,6 +328,7 @@ static void CALLBACK act_fiber(void *arg)
     ReleaseActCtx(h);
     SwitchToFiber(main_fiber);   /* deleted with the context active */
 }
+static void deact_unknown(void) { DeactivateActCtx(0, 12345); }
 static DWORD WINAPI act_thread(void *arg)
 {
     ULONG_PTR k, cookies[64], bad;
@@ -341,7 +342,7 @@ static DWORD WINAPI act_thread(void *arg)
     CHECK(*(void ***)((char *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x2c8 : 0x1a8)) == stack && *stack == NULL);
     CHECK(GetCurrentActCtx(&h) && h == NULL);
     DeleteFiber(f);
-    CHECK(!DeactivateActCtx(0, 12345));
+    CHECK(guarded(deact_unknown) && seen_code == 0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION, as on Win11 */);
     CHECK(ActivateActCtx(act_ctx, &k) && *stack != NULL && DeactivateActCtx(0, k) && *stack == NULL);
     int n = 0;
     while (n < 64 && ActivateActCtx(act_ctx, &cookies[n])) n++;
