@@ -52,8 +52,8 @@ Nothing missing by this count.
 
 **Stubs that report success (2)**
 
-- [ ] `WMCreateBackupRestorer` · wmvcore · **stub** in [src/wmvcore.cpp:2924](https://github.com/WhitePeace36/Titania/blob/777d477f/src/wmvcore.cpp#L2924), reports a fixed result · Wine: [dlls/wmvcore/wmvcore_main.c:73](https://github.com/wine-mirror/wine/blob/7736055841885e460a84012193d799a8fd3be713/dlls/wmvcore/wmvcore_main.c#L73) · [Microsoft docs](https://learn.microsoft.com/en-us/windows/win32/api/wmsdkidl/nf-wmsdkidl-wmcreatebackuprestorer) · args: ptr ptr
-- [ ] `WMCreateBackupRestorerPrivate` · wmvcore · **stub** in [src/wmvcore.cpp:2928](https://github.com/WhitePeace36/Titania/blob/777d477f/src/wmvcore.cpp#L2928), reports a fixed result · Wine: [dlls/wmvcore/wmvcore_main.c:73](https://github.com/wine-mirror/wine/blob/7736055841885e460a84012193d799a8fd3be713/dlls/wmvcore/wmvcore_main.c#L73) · [search docs](https://learn.microsoft.com/en-us/search/?terms=WMCreateBackupRestorerPrivate) · args: ptr ptr
+- [x] `WMCreateBackupRestorer` · wmvcore · **stub** in [src/wmvcore.cpp:2924](https://github.com/WhitePeace36/Titania/blob/777d477f/src/wmvcore.cpp#L2924), reports a fixed result · Wine: [dlls/wmvcore/wmvcore_main.c:73](https://github.com/wine-mirror/wine/blob/7736055841885e460a84012193d799a8fd3be713/dlls/wmvcore/wmvcore_main.c#L73) · [Microsoft docs](https://learn.microsoft.com/en-us/windows/win32/api/wmsdkidl/nf-wmsdkidl-wmcreatebackuprestorer) · args: ptr ptr
+- [x] `WMCreateBackupRestorerPrivate` · wmvcore · **stub** in [src/wmvcore.cpp:2928](https://github.com/WhitePeace36/Titania/blob/777d477f/src/wmvcore.cpp#L2928), reports a fixed result · Wine: [dlls/wmvcore/wmvcore_main.c:73](https://github.com/wine-mirror/wine/blob/7736055841885e460a84012193d799a8fd3be713/dlls/wmvcore/wmvcore_main.c#L73) · [search docs](https://learn.microsoft.com/en-us/search/?terms=WMCreateBackupRestorerPrivate) · args: ptr ptr
 
 ## Video for Windows (msvfw32, avifil32, avicap32, MCI AVI, codecs)
 

@@ -3663,13 +3663,14 @@ static WINAPI HANDLE tt_ConvertToGlobalHandle(HANDLE h)
     return dup;
 }
 
+/* Win9x leftovers: Windows 11 exports them on x86 only, where they fail like this (oracle matrix) */
+#if !TT_64
 static WINAPI HANDLE tt_CreateSocketHandle(void)
 {
     tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
     return NULL;
 }
 
-#if !TT_64
 static WINAPI DWORD tt_GetHandleContext(HANDLE h)
 {
     (void)h;
@@ -4218,7 +4219,6 @@ TT_EXPORTS("kernel32", kernel32_p3_ext,
     TT_X(CloseProfileUserMapping),
     TT_X(CmdBatNotification),
     TT_X(ConvertToGlobalHandle),
-    TT_X(CreateSocketHandle),
     TT_X(IsBadHugeReadPtr),
     TT_X(IsBadHugeWritePtr),
     TT_X(MakeCriticalSectionGlobal),
@@ -4296,6 +4296,7 @@ TT_EXPORTS("kernel32", kernel32_p3_ext,
 
 #if !TT_64
 TT_EXPORTS("kernel32", kernel32_p3_ext_i386,
+    TT_X(CreateSocketHandle),
     TT_X(GetHandleContext),
     TT_X(SetHandleContext))
 #endif

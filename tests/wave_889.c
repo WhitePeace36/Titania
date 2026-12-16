@@ -5,7 +5,7 @@
  *   3. LdrGetDllHandleEx with NULL DllHandle -> STATUS_SUCCESS for loaded module
  *   4. EnumResource{Types,Names}Ex{W,A} NULL callback -> ERROR_NOACCESS on builtin/rsrc module, 0x714 on non-rsrc
  *   5. CoCreateInstanceFromApp bad CLSCTX -> E_INVALIDARG even when COM initialized
- *   6. CoSetState no-op returning S_OK without AddRef/Release; CoGetState -> S_FALSE
+ *   6. CoSetState no-op returning S_OK without AddRef/Release; no CoGetState export (Win11 26100)
  *   7. GetCPInfoExW/A(CP_UTF8, 1, ...) succeeds while non-UTF8 bad flag still -> ERROR_INVALID_FLAGS
  *   8. InternetCrackUrlW(ICU_DECODE) non-ASCII invalid UTF-8 (%FF) -> len=13, GLE=0x459, raw decoded bytes
  *   9. CryptCATPutMemberInfo oversized cbSIPIndirectData on 4 KiB page -> succeeds safely
@@ -185,8 +185,8 @@ static void test_com_parity(void)
     fn_CCFA pCCFA = (fn_CCFA)(void *)GetProcAddress(ole, "CoCreateInstanceFromApp");
     fn_CoSetState pSet = (fn_CoSetState)(void *)GetProcAddress(ole, "CoSetState");
     fn_CoGetState pGet = (fn_CoGetState)(void *)GetProcAddress(ole, "CoGetState");
-    CHK(pInit && pUninit && pCCFA && pSet && pGet, "ole32 exports");
-    if (!pInit || !pUninit || !pCCFA || !pSet || !pGet) return;
+    CHK(pInit && pUninit && pCCFA && pSet && !pGet, "ole32 exports");
+    if (!pInit || !pUninit || !pCCFA || !pSet) return;
 
     void *vtbl[3] = { (void *)(uintptr_t)unk_qi, (void *)(uintptr_t)unk_ar, (void *)(uintptr_t)unk_rl };
     MIN_UNK_ obj = { vtbl, 1, 0, 0 };
@@ -204,8 +204,6 @@ static void test_com_parity(void)
     CHK(pCCFA(&k_clsid_dummy, NULL, 0x00800001u, NULL, 1, &mqi) == (HRESULT)0x80040154u, "CCFA AAA_AS_IU init");
 
     CHK(pSet(&obj) == S_OK && obj.addref_cnt == 0 && obj.rel_cnt == 0, "CoSetState init no-op");
-    void *got = (void *)(uintptr_t)1;
-    CHK(pGet(&got) == S_FALSE && got == NULL, "CoGetState S_FALSE");
     CHK(pSet(NULL) == S_OK && obj.addref_cnt == 0 && obj.rel_cnt == 0, "CoSetState(NULL) no-op");
     pUninit();
 }

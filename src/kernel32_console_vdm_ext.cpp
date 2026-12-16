@@ -3,8 +3,9 @@
  * (plan-kernel-waves.md K32-3), bringing kernel32.dll to 100.0% (1,584/1,584).
  *
  * Groups (all 71 registered exclusively under TT_EXPORTS("kernel32", ...)):
+ *   ConsoleSubst is gone: Windows 11 26100 exports it on neither x64 nor x86 (surface oracle).
  *   1. Console Internals (24):
- *      ConsoleMenuControl, ConsoleSubst, GetConsoleCharType, GetConsoleCursorMode,
+ *      ConsoleMenuControl, GetConsoleCharType, GetConsoleCursorMode,
  *      GetConsoleHardwareState, GetConsoleHistoryInfo, InvalidateConsoleDIBits,
  *      RegisterConsoleIME, RegisterConsoleOS2, RegisterConsoleVDM,
  *      SetConsoleCommandHistoryMode, SetConsoleCursor, SetConsoleCursorMode,
@@ -298,16 +299,6 @@ static WINAPI HANDLE tt_ConsoleMenuControl(HANDLE hConsoleOutput, DWORD dwComman
     g_con_state.menu_cmd_low = dwCommandIdLow;
     g_con_state.menu_cmd_high = dwCommandIdHigh;
     return (HANDLE)(ULONG_PTR)0x00010011u;
-}
-
-/* 2. ConsoleSubst (i386 @12) */
-static WINAPI BOOL tt_ConsoleSubst(DWORD dwUnknown1, DWORD dwUnknown2, DWORD dwUnknown3)
-{
-    (void)dwUnknown1;
-    (void)dwUnknown2;
-    (void)dwUnknown3;
-    tt_set_last_error(ERR_CALL_NOT_IMPL_K32);
-    return FALSE;
 }
 
 /* 3. GetConsoleCharType (i386 @12: HANDLE + COORD(4) + PDWORD) */
@@ -1868,7 +1859,6 @@ static WINAPI HRESULT tt_WerpStringLookup(void *pAddress, void *pOutInfo)
 TT_EXPORTS("kernel32", kernel32_console_vdm_ext,
     /* Console Internals (24) */
     TT_X(ConsoleMenuControl),
-    TT_X(ConsoleSubst),
     TT_X(GetConsoleCharType),
     TT_X(GetConsoleCursorMode),
     TT_X(GetConsoleHardwareState),

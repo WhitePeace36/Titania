@@ -537,9 +537,10 @@ static void test_ole32(HMODULE ole)
     swctx_t pSw = (swctx_t)GetProcAddress(ole, "CoSwitchCallContext");
     setst_t pSetSt = (setst_t)GetProcAddress(ole, "CoSetState");
     getst_t pGetSt = (getst_t)GetProcAddress(ole, "CoGetState");
+    CHECK(pGetSt == NULL, "CoGetState exported (Windows 11 has none)");
     valid_t pValid = (valid_t)GetProcAddress(ole, "IsValidInterface");
-    CHECK(pFt && pProc && pLtid && pEnCC && pDisCC && pSw && pSetSt && pGetSt && pValid, "Basic ole32 exports missing");
-    if (pFt && pProc && pLtid && pEnCC && pDisCC && pSw && pSetSt && pGetSt && pValid) {
+    CHECK(pFt && pProc && pLtid && pEnCC && pDisCC && pSw && pSetSt && pValid, "Basic ole32 exports missing");
+    if (pFt && pProc && pLtid && pEnCC && pDisCC && pSw && pSetSt && pValid) {
         FILETIME ft = {0, 0};
         CHECK(pFt(&ft) == S_OK && (ft.dwLowDateTime || ft.dwHighDateTime), "CoFileTimeNow failed");
         CHECK(pProc() != 0, "CoGetCurrentProcess returned 0");
@@ -559,8 +560,6 @@ static void test_ole32(HMODULE ole)
         ihc_t pIHC = (ihc_t)GetProcAddress(ole, "CoIsHandlerConnected");
         CHECK(pIHC && pIHC((IUnknown *)(uintptr_t)0x1234) == FALSE, "CoIsHandlerConnected(badptr) failed");
         CHECK(pSetSt((IUnknown *)&du) == S_OK && du.refs == 1, "CoSetState no-op failed");
-        IUnknown *st = (IUnknown *)(uintptr_t)0x1;
-        CHECK(pGetSt(&st) == S_FALSE && st == NULL, "CoGetState failed");
         CHECK(pSetSt(NULL) == S_OK, "CoSetState(NULL) failed");
         CHECK(pValid((IUnknown *)&du) == TRUE, "IsValidInterface(valid) failed");
         CHECK(pValid(NULL) == FALSE, "IsValidInterface(NULL) failed");

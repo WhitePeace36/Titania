@@ -557,6 +557,16 @@ void tt_mf_layout(gdi_dc *dc, DWORD layout)
     put32(m->d, layout);
     end(m, s);
 }
+/* EMR_GDICOMMENT: cbData, then the bytes padded to a DWORD */
+void tt_mf_comment(gdi_dc *dc, UINT n, const BYTE *data)
+{
+    gdi_mf *m = dc->mf;
+    size_t s;
+    begin(m, 70 /* EMR_GDICOMMENT */, 0, &s);
+    put32(m->d, n);
+    m->d.insert(m->d.end(), data, data + n);
+    end(m, s);
+}
 /* EMR_GRADIENTFILL as Windows writes it: the bounds of the vertices the meshes use (inclusive, so
  * right and bottom minus 1), every vertex, then the indexes (two per rectangle, Wine's layout; Windows
  * reserves three and leaves the third uninitialised). WMF has no such record. */

@@ -2246,3 +2246,11 @@ src/ntdll_vm.cpp          ^(lmdb_env_poe2|vm|wave_942)\b
 src/kernel32_vm.cpp       ^(lmdb_env_poe2|vm)\b
 tests/rtlheap_growable_aoe3.c ^rtlheap_growable_aoe3\b
 src/kernel32_heap.cpp     ^(rtlheap_growable_aoe3|p3_ntdll_452)\b
+tests/stubburn_game_core.c ^stubburn_game_core\b
+src/gdi_misc.cpp          ^(stubburn_game_core|gdi)\b
+src/metafile.cpp          ^(stubburn_game_core|gdi_font_emf_558)\b
+src/gdi_ext.cpp           ^(stubburn_game_core|wave_891)\b
+src/kernel32_console_vdm_ext.cpp ^(stubburn_game_core|kernel32_console_vdm_552)\b
+src/kernel32_p3_ext.cpp   ^(stubburn_game_core|wave_875|wave_957)\b
+src/ole32_ext.cpp         ^(stubburn_game_core|p3_com_450|wave_889)\b
+src/shell32_ui.cpp        ^(stubburn_game_core|p3_shell32_444)\b

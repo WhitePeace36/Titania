@@ -7,7 +7,7 @@
  *    CoRegisterActivationFilter, CoRegisterChannelHook, CoRegisterMallocSpy, CoRevokeMallocSpy,
  *    CoRegisterSurrogate, CoRegisterSurrogateEx, CoSwitchCallContext, CoGetActivationState,
  *    CoGetCallState, CoInitializeWOW, DllDebugObjectRPCHook)
- *  - ole32-specific APIs (CoLoadLibrary, CoFreeLibrary, CoBuildVersion, OleBuildVersion, CoGetState,
+ *  - ole32-specific APIs (CoLoadLibrary, CoFreeLibrary, CoBuildVersion, OleBuildVersion,
  *    CoSetState, DestroyRunningObjectTable, IsValidInterface, Ole32DllGetClassObject, OleInitializeWOW,
  *    PropSysAllocString, PropSysFreeString)
  *  - Monikers (CreateClassMoniker, CreateObjrefMoniker, MonikerCommonPrefixWith)
@@ -3452,13 +3452,7 @@ static WINAPI void tt_CoFreeLibrary(HMODULE h)
 static WINAPI DWORD tt_CoBuildVersion(void) { return (23u << 16) | 824u; }
 static WINAPI DWORD tt_OleBuildVersion(void) { return (23u << 16) | 824u; }
 
-static WINAPI HRESULT tt_CoGetState(tt::IUnknown **out)
-{
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    return S_FALSE;
-}
-/* Win11 26100 CoSetState is a no-op returning S_OK without AddRef/Release. */
+/* Win11 26100 CoSetState is a no-op returning S_OK without AddRef/Release (oracle pass 28); it exports no CoGetState. */
 static WINAPI HRESULT tt_CoSetState(tt::IUnknown *) { return S_OK; }
 static WINAPI HRESULT tt_DestroyRunningObjectTable(void)
 {
@@ -5937,7 +5931,7 @@ TT_EXPORTS("ole32", ole32_ext,
     TT_X(CStdAsyncStubBuffer2_Connect), TT_X(CStdAsyncStubBuffer2_Disconnect), TT_X(CStdAsyncStubBuffer2_Release),
     /* ole32-specific */
     TT_X(CoLoadLibrary), TT_X(CoFreeLibrary), TT_X(CoBuildVersion), TT_X(OleBuildVersion),
-    TT_X(CoGetState), TT_X(CoSetState), TT_X(DestroyRunningObjectTable), TT_X(IsValidInterface),
+    TT_X(CoSetState), TT_X(DestroyRunningObjectTable), TT_X(IsValidInterface),
     TT_X(Ole32DllGetClassObject), TT_X(OleInitializeWOW), TT_X(PropSysAllocString), TT_X(PropSysFreeString),
     TT_X(CreateClassMoniker), TT_X(CreateObjrefMoniker), TT_X(MonikerCommonPrefixWith),
     TT_X(CreateDataCache), TT_X(OleCreateDefaultHandler), TT_X(OleCreateEmbeddingHelper),

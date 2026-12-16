@@ -3045,17 +3045,61 @@ static WINAPI HRESULT tt_SHCreateDrvExtIcon(const WCHAR *pszDrive, const GUID *r
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     return tt_SHCreateFileExtractIconW(pszDrive ? pszDrive : (const WCHAR *)u"C:\\", 0x10 /* FILE_ATTRIBUTE_DIRECTORY */, riid, ppv);
 }
+/* PRINTACTION_* on the printer lpBuf1 names: an unknown printer fails with OpenPrinter's error. Properties and
+ * document defaults are winspool's (modal) dialogs, NETINSTALL its printer connection. lpBuf2 (start page, link
+ * folder) and fModal are not needed for those.
+ * shortcut: no print-queue window, server property sheet, printer shortcut or test page yet (OPEN, OPENNETPRN,
+ * SERVERPROPERTIES, NETINSTALLLINK, TESTPAGE fail with ERROR_NOT_SUPPORTED); add them with a queue UI. */
 static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCHAR *lpBuf1, const WCHAR *lpBuf2, BOOL fModal)
 {
-    (void)hwnd; (void)uAction; (void)lpBuf1; (void)lpBuf2; (void)fModal;
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    (void)lpBuf2; (void)fModal;
+    wstr name;
+    if (uAction > 7 /* PRINTACTION_SERVERPROPERTIES */ || (uAction != 7 && (!safe_read_w(lpBuf1, name, 1024) || name.empty()))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (uAction == 2 /* PRINTACTION_NETINSTALL */) {
+        auto add = TT_BUILTIN_FN("winspool.drv", AddPrinterConnectionW, BOOL, WCHAR *);
+        if (!add) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        return add(name.data());
+    }
+    auto open = TT_BUILTIN_FN("winspool.drv", OpenPrinterW, BOOL, WCHAR *, HANDLE *, void *);
+    auto close = TT_BUILTIN_FN("winspool.drv", ClosePrinter, BOOL, HANDLE);
+    auto props = TT_BUILTIN_FN("winspool.drv", PrinterProperties, BOOL, HWND, HANDLE);
+    auto docprops = TT_BUILTIN_FN("winspool.drv", DocumentPropertiesW, LONG, HWND, HANDLE, WCHAR *, void *, void *, DWORD);
+    auto setprn = TT_BUILTIN_FN("winspool.drv", SetPrinterW, BOOL, HANDLE, DWORD, BYTE *, DWORD);
+    if (!open || !close || !props || !docprops || !setprn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    HANDLE hp = nullptr;
+    if (uAction == 7 || !open(name.data(), &hp, nullptr)) {
+        if (uAction == 7) tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    BOOL ok = FALSE;
+    if (uAction == 1 /* PRINTACTION_PROPERTIES */) {
+        ok = props(hwnd, hp);
+    } else if (uAction == 6 /* PRINTACTION_DOCUMENTDEFAULTS: the user's defaults, PRINTER_INFO_9 */) {
+        LONG size = docprops(hwnd, hp, name.data(), nullptr, nullptr, 0);
+        std::vector<BYTE> dm(size > 0 ? (size_t)size : 0);
+        LONG r = size > 0 ? docprops(hwnd, hp, name.data(), dm.data(), nullptr, 4 /* DM_IN_PROMPT */ | 2 /* DM_OUT_BUFFER */) : -1;
+        void *info9 = dm.data();
+        ok = r == 1 /* IDOK */ ? setprn(hp, 9, (BYTE *)&info9, 0) : r >= 0;
+    } else {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+    }
+    DWORD gle = tt_get_last_error();
+    close(hp);
+    if (!ok) tt_set_last_error(gle);
+    return ok;
 }
 static WINAPI BOOL tt_SHInvokePrinterCommandA(HWND hwnd, UINT uAction, const char *lpBuf1, const char *lpBuf2, BOOL fModal)
 {
-    (void)hwnd; (void)uAction; (void)lpBuf1; (void)lpBuf2; (void)fModal;
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return FALSE;
+    std::string a1, a2;
+    if ((lpBuf1 && !safe_read_a(lpBuf1, a1, 1024)) || (lpBuf2 && !safe_read_a(lpBuf2, a2, 1024))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    wstr w1 = acp_to_w(a1.c_str()), w2 = acp_to_w(a2.c_str());
+    return tt_SHInvokePrinterCommandW(hwnd, uAction, lpBuf1 ? w1.c_str() : nullptr, lpBuf2 ? w2.c_str() : nullptr, fModal);
 }
 static WINAPI BOOL tt_SHOpenPropSheetW(const WCHAR *pszCaption, HKEY *ahkeys, UINT ckeys, const GUID *pclsidDef,
     void *pdtobj, void *psb, const WCHAR *pStartPage)

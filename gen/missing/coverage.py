@@ -33,12 +33,19 @@ PLUMBING = {'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnr
 # Wine's specs keep these, but Windows 11 26100 exports none of them (tools/win_probe/oracle_surface_table.h / Win11 26100 binaries)
 NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'),
              ('fusion', 'InstallCustomAssembly'),   # not in Windows 11 26100's .NET 4.8.1 fusion.dll
+             ('gdi32', 'UpdateICMRegKey'), ('kernel32', 'ConsoleSubst'), ('ole32', 'CoGetState'),
+             ('kernel32', 'CreateSocketHandle'), ('kernel32', 'GetHandleContext'), ('kernel32', 'SetHandleContext'),
              ('wininet', 'InternetDebugGetLocalTime'), ('wininet', 'InternetOpenServerPushParse'),
              ('wininet', 'InternetServerPushParse')} | {('dnsapi', 'DnsServiceNotification%s_%s' % (op, cs))
              for op in ('Register', 'Deregister') for cs in ('A', 'UTF8', 'W')}
-# Windows' own implementation is this constant answer (clr.dll 4.8.1 of Windows 11 26100): not a stub to burn down
+# Windows 11 26100 itself returns a constant / ignores these functions' arguments (clr.dll 4.8.1, oracle matrix / pass 28 / Wave 814):
+# a body that does the same is the implementation, not a stub; the tests pin the answer.
 WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirectory', 'LookupHistoryAssembly',
-                                     'InstallCustomModule')}
+                                     'InstallCustomModule')} | {
+             ('gdi32', 'UpdateICMRegKeyA'), ('gdi32', 'UpdateICMRegKeyW'), ('dwmapi', 'DwmEnableComposition'),
+             ('imm32', 'ImmReleaseContext'), ('combase', 'CLIPFORMAT_UserFree'), ('ole32', 'CLIPFORMAT_UserFree'),
+             ('ole32', 'CoInitialize'), ('ole32', 'CoSetState'), ('wmvcore', 'WMCreateBackupRestorer'),
+             ('wmvcore', 'WMCreateBackupRestorerPrivate')}
 spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
 
 
@@ -379,7 +386,7 @@ for d in sorted(os.listdir(WINE)):
         fn = lookup(dn, n)
         if fn is None:
             missing += 1; miss_names.append(n)
-        elif is_stub(fn) and (dn, n) not in WIN_CONST:
+        elif (dn, n) not in WIN_CONST and is_stub(fn):
             stub += 1; stub_names.append(n)
             b = bodies.get(fn)
             stub_loc[(dn, n)] = (os.path.relpath(b[2], TREE), b[3]) if b else None

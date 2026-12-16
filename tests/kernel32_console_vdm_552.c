@@ -76,7 +76,6 @@ static void *bad_ptr(void)
 static const char *const kAll71Exports[] = {
     /* Console Internals (24) */
     "ConsoleMenuControl",
-    "ConsoleSubst",
     "GetConsoleCharType",
     "GetConsoleCursorMode",
     "GetConsoleHardwareState",
@@ -152,7 +151,6 @@ static const char *const kAll71Exports[] = {
 
 /* Function pointer typedefs */
 typedef HANDLE   (WINAPI *PFN_ConsoleMenuControl)(HANDLE, DWORD, DWORD);
-typedef BOOL     (WINAPI *PFN_ConsoleSubst)(DWORD, DWORD, DWORD);
 typedef BOOL     (WINAPI *PFN_GetConsoleCharType)(HANDLE, COORD, DWORD *);
 typedef BOOL     (WINAPI *PFN_GetConsoleCursorMode)(HANDLE, BOOL *, BOOL *);
 typedef BOOL     (WINAPI *PFN_GetConsoleHardwareState)(HANDLE, DWORD *, DWORD *);
@@ -249,7 +247,9 @@ static int in_pe_eat(HMODULE mod, const char *name)
 static void test_resolution(HMODULE k32)
 {
     size_t count = sizeof(kAll71Exports) / sizeof(kAll71Exports[0]);
-    CHECK(count == 71, "count=%u", (unsigned)count);
+    CHECK(count == 70, "count=%u", (unsigned)count);
+    /* Windows 11 26100 exports no ConsoleSubst (x64 and x86) */
+    CHECK(GetProcAddress(k32, "ConsoleSubst") == NULL, "ConsoleSubst exported");
     for (size_t i = 0; i < count; i++) {
         FARPROC p = GetProcAddress(k32, kAll71Exports[i]);
         CHECK(p != NULL, "missing on kernel32: %s", kAll71Exports[i]);
@@ -261,7 +261,6 @@ static void test_resolution(HMODULE k32)
 static void test_console_internals(HMODULE k32)
 {
     PFN_ConsoleMenuControl          pMenuCtrl   = (PFN_ConsoleMenuControl)GetProcAddress(k32, "ConsoleMenuControl");
-    PFN_ConsoleSubst                pSubst      = (PFN_ConsoleSubst)GetProcAddress(k32, "ConsoleSubst");
     PFN_GetConsoleCharType          pCharType   = (PFN_GetConsoleCharType)GetProcAddress(k32, "GetConsoleCharType");
     PFN_GetConsoleCursorMode        pGetCurMode = (PFN_GetConsoleCursorMode)GetProcAddress(k32, "GetConsoleCursorMode");
     PFN_SetConsoleCursorMode        pSetCurMode = (PFN_SetConsoleCursorMode)GetProcAddress(k32, "SetConsoleCursorMode");
@@ -295,10 +294,6 @@ static void test_console_internals(HMODULE k32)
     SetLastError(0);
     CHECK(pMenuCtrl(hBuf, 200, 100) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(pMenuCtrl(hBuf, 100, 200) != NULL);
-
-    /* ConsoleSubst */
-    SetLastError(0);
-    CHECK(!pSubst(0, 0, 0) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
 
     /* GetConsoleCharType */
     DWORD nwritten = 0;

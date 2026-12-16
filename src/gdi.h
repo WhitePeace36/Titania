@@ -162,6 +162,7 @@ void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, i
 void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop, bool stretch = true);
 void tt_mf_path(gdi_dc *dc, uint32_t rec_type, int arg = 0, bool has_arg = false);
 void tt_mf_layout(gdi_dc *dc, DWORD layout);
+void tt_mf_comment(gdi_dc *dc, UINT n, const BYTE *data);   /* EMF only (n readable bytes) */
 void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx, const int *syn_dx = nullptr, const RECT *bounds = nullptr);
 bool tt_mf_alphablend(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD bf, int dsw, int dsh);
 void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o);
