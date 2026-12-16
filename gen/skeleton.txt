@@ -390,6 +390,8 @@ value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders | Co
 value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders | Common AppData | expand | * @seed
 key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer
 key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings
+key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture
+key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render
 key HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer
 value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | EnableLUA | dword | 1
 value HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System | ConsentPromptBehaviorAdmin | dword | 5

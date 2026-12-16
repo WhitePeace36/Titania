@@ -721,6 +721,81 @@ static void test_notification_client(void)
     IMMDeviceEnumerator_Release(en);
 }
 
+/* HKLM\...\MMDevices\Audio: Windows (and Wine's mmdevapi) keep every endpoint there, with DeviceState and Properties;
+ * programs (anti-cheats' VM checks among them) read it directly (bug: the key did not exist) */
+static void test_registry(void)
+{
+    static const WCHAR base[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\";
+    WCHAR path[512], buf[256];
+    HKEY k = NULL;
+    swprintf(path, 512, L"%lsCapture", base);   /* there without capture endpoints too (TITANIA_AUDIO=null) */
+    CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS, "MMDevices\\Audio\\Capture missing");
+    if (k) RegCloseKey(k);
+    /* the same key in both registry views (Windows 10 2004+; Wine's propstore.c): a 32-bit program sees it too */
+    k = NULL;
+    swprintf(path, 512, L"%lsRender", base);
+    CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ | KEY_WOW64_32KEY, &k) == ERROR_SUCCESS, "Render key missing in the 32-bit view");
+    if (k) RegCloseKey(k);
+    WCHAR *id = default_endpoint_id(eRender);
+    const WCHAR *guid = id ? wcschr(id, L'.') : NULL;
+    guid = guid ? wcschr(guid + 1, L'.') : NULL;   /* "{0.0.0.00000000}.{guid}" */
+    CHECK(guid && guid[1] == L'{', "render endpoint id %ls", id ? id : L"(null)");
+    if (!guid) { CoTaskMemFree(id); return; }
+    guid++;
+    swprintf(path, 512, L"%lsRender\\%ls", base, guid);
+    DWORD state = 0, len = sizeof state, type = 0;
+    LONG r = RegGetValueW(HKEY_LOCAL_MACHINE, path, L"DeviceState", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, &type, &state, &len);
+    CHECK(r == ERROR_SUCCESS && state == DEVICE_STATE_ACTIVE, "Render\\%ls DeviceState r=%ld state=%lu", guid, r, state);
+    wcscat(path, L"\\Properties");
+    len = sizeof buf;
+    r = RegGetValueW(HKEY_LOCAL_MACHINE, path, L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},4", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, buf, &len);
+    CHECK(r == ERROR_SUCCESS && !wcscmp(buf, guid), "PKEY_AudioEndpoint_GUID r=%ld %ls", r, r ? L"" : buf);
+    /* the stored description is what the property store reports */
+    IMMDeviceEnumerator *en; IMMDevice *d; IPropertyStore *ps; PROPVARIANT pv;
+    len = sizeof buf;
+    r = RegGetValueW(HKEY_LOCAL_MACHINE, path, L"{a45c254e-df1c-4efd-8020-67d146a850e0},2", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, buf, &len);
+    CHECK(r == ERROR_SUCCESS, "PKEY_Device_DeviceDesc r=%ld", r);
+    if (r == ERROR_SUCCESS && CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK) {
+        if (IMMDeviceEnumerator_GetDevice(en, id, &d) == S_OK) {
+            if (IMMDevice_OpenPropertyStore(d, STGM_READ, &ps) == S_OK) {
+                PropVariantInit(&pv);
+                static const PROPERTYKEY desc_key = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 2 };
+                CHECK(IPropertyStore_GetValue(ps, &desc_key, &pv) == S_OK && pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, buf),
+                      "DeviceDesc registry '%ls' vs property store", buf);
+                PropVariantClear(&pv);
+                IPropertyStore_Release(ps);
+            }
+            IMMDevice_Release(d);
+        }
+        IMMDeviceEnumerator_Release(en);
+    }
+    /* misuse: an endpoint that does not exist has no key */
+    swprintf(path, 512, L"%lsRender\\{00000000-0000-0000-0000-000000000000}", base);
+    k = NULL;
+    CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_FILE_NOT_FOUND, "null endpoint key exists");
+    if (k) RegCloseKey(k);
+    CoTaskMemFree(id);
+    /* an endpoint of an earlier session that is gone becomes NOTPRESENT when a process next enumerates (a new process:
+     * this one's enumerator exists already) */
+    static const WCHAR stale[] = L"{0BADC0DE-0000-4000-8000-000000000001}";
+    DWORD active = DEVICE_STATE_ACTIVE;
+    swprintf(path, 512, L"%lsRender\\%ls", base, stale);
+    CHECK(RegSetKeyValueW(HKEY_LOCAL_MACHINE, path, L"DeviceState", REG_DWORD, &active, sizeof active) == ERROR_SUCCESS, "seed stale endpoint");
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 16];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 16, L"\"%ls\" enumerate", exe);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 30000);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    } else CHECK(0, "CreateProcess %lu", GetLastError());
+    state = 0; len = sizeof state;
+    r = RegGetValueW(HKEY_LOCAL_MACHINE, path, L"DeviceState", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &state, &len);
+    CHECK(r == ERROR_SUCCESS && state == DEVICE_STATE_NOTPRESENT, "stale endpoint r=%ld state=%lu", r, state);
+    swprintf(path, 512, L"%lsRender", base);
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k)) { RegDeleteTreeW(k, stale); RegCloseKey(k); }
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -731,10 +806,16 @@ int main(int argc, char **argv)
         printf(ok ? "MMDEVAPI DEFCHANGE OK\n" : "MMDEVAPI DEFCHANGE FAILED\n");
         return !ok;
     }
+    if (argc > 1 && !strcmp(argv[1], "enumerate")) {   /* test_registry's child: the process's first enumerator */
+        IMMDeviceEnumerator *en;
+        if (CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK) IMMDeviceEnumerator_Release(en);
+        return 0;
+    }
     test_dll();
     test_audioses();
     test_notification_client();
     test_activate(st);
+    test_registry();
     test_media_device(st);
     test_device_activator();
     test_driver();

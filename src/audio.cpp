@@ -33,6 +33,8 @@
  *
  * Without a reachable sound server (or TITANIA_AUDIO=null) a null render endpoint consumes audio
  * at real time, so games that require an audio device still run; there are no capture endpoints.
+ *
+ * Registry: the endpoints are mirrored to HKLM\...\MMDevices\Audio, as Windows keeps them (sync_endpoint_registry).
  */
 #include "wasapi_com.h"
 #include "audio_be.h"
@@ -363,6 +365,21 @@ std::string endpoint_guid(const std::string &name)
              (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
              g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
     return b;
+}
+
+/* "Speakers (Realtek Audio)" -> device description "Speakers", interface name "Realtek Audio", the whole as friendly name */
+void endpoint_names(const std::string &desc, std::string *dev_desc, std::string *iface, std::string *friendly)
+{
+    size_t lp = desc.rfind(" (");
+    if (lp > 0 && lp != std::string::npos && desc.size() > lp + 3 && desc.back() == ')') {
+        *dev_desc = desc.substr(0, lp);
+        *iface = desc.substr(lp + 2, desc.size() - lp - 3);
+        *friendly = desc;
+    } else {
+        *dev_desc = desc;
+        *iface = "High Definition Audio Device";
+        *friendly = desc + " (" + *iface + ")";
+    }
 }
 
 /* device-list notifications for IMMNotificationClient (no application pointers cross threads here;
@@ -3037,16 +3054,7 @@ public:
         { tt::ScopedLock l(be.lock); d.desc = d_->desc; d.id = d_->id; d.guid = d_->guid; d.container_guid = d_->container_guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow; }
         if (k == PKEY_Device_FriendlyName || k == PKEY_Device_DeviceDesc || k == PKEY_DeviceInterface_FriendlyName) {
             std::string dev_desc, iface_name, friendly;
-            size_t lp = d.desc.rfind(" (");
-            if (lp > 0 && lp != std::string::npos && d.desc.size() > lp + 3 && d.desc.back() == ')') {
-                dev_desc = d.desc.substr(0, lp);
-                iface_name = d.desc.substr(lp + 2, d.desc.size() - lp - 3);
-                friendly = d.desc;
-            } else {
-                dev_desc = d.desc;
-                iface_name = "High Definition Audio Device";
-                friendly = d.desc + " (" + iface_name + ")";
-            }
+            endpoint_names(d.desc, &dev_desc, &iface_name, &friendly);
             const std::string &want = (k == PKEY_Device_FriendlyName) ? friendly
                                     : (k == PKEY_Device_DeviceDesc) ? dev_desc : iface_name;
             WCHAR *ws = co_u8dup(want.c_str());
@@ -3223,10 +3231,107 @@ public:
     }
 };
 
+/* HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{Render,Capture}\{guid}: Windows' endpoint store
+ * (Audio Endpoint Builder; Wine's mmdevapi keeps it too), which programs read without IMMDeviceEnumerator. Written
+ * from the endpoint list (MMDevices is shared by both registry views since Windows 10 2004); an unchanged value is not
+ * rewritten (each process start would grow the registry log otherwise).
+ * shortcut: only when a process makes its first enumerator (a fresh prefix has empty Render/Capture keys until then),
+ * later state changes are not mirrored; upgrade: post a notification-thread job from be_device_update. */
+void sync_endpoint_registry()
+{
+    typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+    auto enumk = api<enum_t>("advapi32", "RegEnumKeyExW");
+    auto create = api<create_t>("advapi32", "RegCreateKeyExW");
+    auto query = api<query_t>("advapi32", "RegQueryValueExW");
+    auto set = api<set_t>("advapi32", "RegSetValueExW");
+    auto close = api<close_t>("advapi32", "RegCloseKey");
+    if (!create || !query || !set || !close) return;
+    struct Ep { int flow; std::string guid, desc; DWORD state; };
+    std::vector<Ep> eps;
+    {
+        tt::ScopedLock l(be.lock);
+        for (int f = 0; f < 2; f++)
+            for (Device *d : be.devs[f]) eps.push_back({ f, d->guid, d->desc, __atomic_load_n(&d->state, __ATOMIC_RELAXED) });
+    }
+    /* value name (UTF-8), type, data; REG_SZ data is UTF-8 here */
+    auto put = [&](const std::string &path, const std::vector<std::pair<std::string, std::pair<DWORD, std::string>>> &vals) {
+        WCHAR *wp = tt_u2w(path.c_str(), -1);
+        HANDLE h = nullptr;
+        /* HKEY_LOCAL_MACHINE; KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY */
+        LONG r = wp ? create((HANDLE)(LONG_PTR)(LONG)0x80000002, wp, 0, nullptr, 0, 0x103, nullptr, &h, nullptr) : 1;
+        free(wp);
+        if (r) return;
+        for (const auto &v : vals) {
+            WCHAR *wn = tt_u2w(v.first.c_str(), -1);
+            std::string data = v.second.second;
+            if (v.second.first == 1 /* REG_SZ */) {
+                WCHAR *ws = tt_u2w(data.c_str(), -1);
+                data = ws ? std::string((const char *)ws, (tt_wcslen(ws) + 1) * sizeof(WCHAR)) : std::string();
+                free(ws);
+            }
+            BYTE have[512];
+            DWORD type = 0, len = sizeof have;
+            bool same = wn && !query(h, wn, nullptr, &type, have, &len) && type == v.second.first && len == data.size() &&
+                        !memcmp(have, data.data(), len);
+            if (wn && !data.empty() && !same) set(h, wn, 0, v.second.first, (const BYTE *)data.data(), (DWORD)data.size());
+            free(wn);
+        }
+        close(h);
+    };
+    auto dword = [](DWORD d) { return std::make_pair((DWORD)4 /* REG_DWORD */, std::string((const char *)&d, 4)); };
+    auto sz = [](const std::string &s) { return std::make_pair((DWORD)1 /* REG_SZ */, s); };
+    const std::string base = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\";
+    /* endpoints of earlier sessions that are gone (an unplugged headset, a run without a sound server): NOTPRESENT,
+     * as Windows keeps them */
+    if (enumk) {
+        for (int f = 0; f < 2; f++) {
+            std::string root = base + (f == eRender ? "Render" : "Capture");
+            WCHAR *wr = tt_u2w(root.c_str(), -1);
+            HANDLE h = nullptr;
+            /* KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY */
+            LONG r = wr ? create((HANDLE)(LONG_PTR)(LONG)0x80000002, wr, 0, nullptr, 0, 0x108, nullptr, &h, nullptr) : 1;
+            free(wr);
+            if (r) continue;
+            std::vector<std::string> gone;
+            WCHAR name[64];
+            for (DWORD i = 0;; i++) {
+                DWORD n = 64;
+                LONG er = enumk(h, i, name, &n, nullptr, nullptr, nullptr, nullptr);
+                if (er == 234 /* ERROR_MORE_DATA: not an endpoint GUID */) continue;
+                if (er) break;
+                std::string s;
+                for (DWORD c = 0; c < n && name[c] < 0x80; c++) s += (char)name[c];
+                if (s.size() != n) continue;
+                bool live = false;
+                for (const Ep &e : eps) live |= e.flow == f && !strcasecmp(e.guid.c_str(), s.c_str());
+                if (!live) gone.push_back(root + "\\" + s);
+            }
+            close(h);
+            for (const std::string &g : gone) put(g, { { "DeviceState", dword(DEVICE_STATE_NOTPRESENT) } });
+        }
+    }
+    for (const Ep &e : eps) {
+        std::string dev_desc, iface, friendly;
+        endpoint_names(e.desc, &dev_desc, &iface, &friendly);
+        std::string path = base + (e.flow == eRender ? "Render\\" : "Capture\\") + e.guid;
+        put(path, { { "DeviceState", dword(e.state) } });
+        put(path + "\\Properties", {
+            { "{a45c254e-df1c-4efd-8020-67d146a850e0},2", sz(dev_desc) },                  /* PKEY_Device_DeviceDesc */
+            { "{b3f8fa53-0004-438e-9003-51a46e139bfc},6", sz(iface) },                     /* PKEY_DeviceInterface_FriendlyName */
+            { "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0", dword(e.flow == eRender ? 1 : 4) }, /* FormFactor: Speakers / Microphone */
+            { "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},4", sz(e.guid) },                    /* PKEY_AudioEndpoint_GUID */
+        });
+    }
+}
+
 class DeviceEnumerator final : public tt::Com<DeviceEnumerator, IMMDeviceEnumerator> {
     LONG sref_ = 1;
 public:
-    DeviceEnumerator() { backend_init(); }
+    DeviceEnumerator() { backend_init(); sync_endpoint_registry(); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&sref_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {

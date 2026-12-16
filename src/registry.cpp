@@ -2310,7 +2310,7 @@ const SharedNode sh_cursors[] = { SN("Schemes") };
 const SharedNode sh_cpanel[] = { SNK("Cursors", sh_cursors) };
 const SharedNode sh_explorer[] = { SN("AutoplayHandlers"), SN("DriveIcons"), SN("KindMap") };
 const SharedNode sh_telephony[] = { SN("Locations") };
-const SharedNode sh_win_cv[] = { SN("App Paths"), SNK("Control Panel", sh_cpanel), SNK("Explorer", sh_explorer), SN("Group Policy"),
+const SharedNode sh_win_cv[] = { SN("App Paths"), SNK("Control Panel", sh_cpanel), SNK("Explorer", sh_explorer), SN("Group Policy"), SN("MMDevices"),
                                  SN("Policies"), SN("PreviewHandlers"), SN("Setup"), SNK("Telephony", sh_telephony) };
 const SharedNode sh_win[] = { SNK("CurrentVersion", sh_win_cv) };
 const SharedNode sh_nt_cv[] = { SN("Console"), SN("FontDpi"), SN("FontLink"), SN("FontMapper"), SN("Fonts"), SN("FontSubstitutes"),
