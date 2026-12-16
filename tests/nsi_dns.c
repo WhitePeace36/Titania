@@ -480,6 +480,72 @@ static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
             SetLastError(0);
             CHECK(!DeviceIoControl(hdev, 0x001200FFu, &ex, sizeof ex, &ex, sizeof ex, &bytes, NULL));
             CHECK(GetLastError() == ERROR_INVALID_FUNCTION);
+            /* Wine nsiproxy IOCTLs (Wine's nsi.dll and Proton-aware anti-cheats send them; regression: THE FINALS got
+             * ERROR_INVALID_FUNCTION for 0x121000 where Proton answers) */
+            {
+                struct { MY_NPI_MODULEID module; UINT first_arg, second_arg, table, key_size, rw_size, dyn_size, stat_size, count; } ea;
+                CHECK(sizeof ea == 56);
+                memset(&ea, 0, sizeof ea);
+                ea.module = MOD_NDIS; ea.first_arg = 1;
+                UINT n = 0xdead;
+                CHECK(DeviceIoControl(hdev, 0x00121000u, &ea, sizeof ea, &n, sizeof n, &bytes, NULL));   /* count query */
+                CHECK(bytes == sizeof n && n == count);
+                BYTE buf[4 + 64 * 8];
+                ea.key_size = sizeof(NET_LUID); ea.count = n < 64 ? n : 64;
+                CHECK(DeviceIoControl(hdev, 0x00121000u, &ea, sizeof ea, buf, 4 + ea.count * 8, &bytes, NULL));
+                UINT got = 0; memcpy(&got, buf, 4);
+                CHECK(bytes == 4 + ea.count * 8 && got == ea.count);
+                BOOL found = FALSE;
+                for (UINT i = 0; i < got; i++) found |= !memcmp(buf + 4 + i * 8, &lo_luid, 8);
+                CHECK(found);
+                ea.count = 0;   /* wants keys, room for none: ERROR_MORE_DATA, count left as asked */
+                SetLastError(0); memset(buf, 0xcc, 4);
+                CHECK(!DeviceIoControl(hdev, 0x00121000u, &ea, sizeof ea, buf, 4, &bytes, NULL));
+                memcpy(&got, buf, 4);
+                CHECK(GetLastError() == ERROR_MORE_DATA && bytes == 4 && got == 0);
+                ea.count = 1;   /* output smaller than count rows */
+                SetLastError(0);
+                CHECK(!DeviceIoControl(hdev, 0x00121000u, &ea, sizeof ea, buf, 4, &bytes, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+                ea.count = ea.key_size = ea.rw_size = ea.dyn_size = ea.stat_size = 0xFFFFFFFFu;   /* rows * count overflows 64 bits */
+                SetLastError(0);
+                CHECK(!DeviceIoControl(hdev, 0x00121000u, &ea, sizeof ea, buf, sizeof buf, &bytes, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+                ea.count = ea.key_size = ea.rw_size = ea.dyn_size = ea.stat_size = 0;
+                SetLastError(0);   /* request size must be exact */
+                CHECK(!DeviceIoControl(hdev, 0x00121000u, &ea, sizeof ea - 4, &n, sizeof n, &bytes, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+                ea.module = MOD_BAD;
+                SetLastError(0);
+                CHECK(!DeviceIoControl(hdev, 0x00121000u, &ea, sizeof ea, &n, sizeof n, &bytes, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+                ea.module = MOD_NDIS;
+                SetLastError(0);
+                CHECK(!DeviceIoControl(hdev, 0x00121000u, &ea, sizeof ea, (void *)1, sizeof n, &bytes, NULL) && GetLastError() == ERROR_NOACCESS);
+
+                /* GET_ALL_PARAMETERS: header, then key; reply rw | dynamic | static */
+                struct { MY_NPI_MODULEID module; UINT first_arg, table, key_size, rw_size, dyn_size, stat_size; USHORT key; } ga;
+                CHECK(offsetof(__typeof__(ga), key) == 48);
+                memset(&ga, 0, sizeof ga);
+                ga.module = MOD_UDP; ga.first_arg = 1; ga.key_size = sizeof(USHORT); ga.key = AF_INET;
+                ga.dyn_size = sizeof(struct my_udp_stats_dyn);
+                struct my_udp_stats_dyn gd;
+                CHECK(DeviceIoControl(hdev, 0x00121004u, &ga, 48 + 2, &gd, sizeof gd, &bytes, NULL) && bytes == sizeof gd);
+                SetLastError(0);   /* key runs past the request */
+                CHECK(!DeviceIoControl(hdev, 0x00121004u, &ga, 48 + 1, &gd, sizeof gd, &bytes, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+                SetLastError(0);   /* reply buffer too small */
+                CHECK(!DeviceIoControl(hdev, 0x00121004u, &ga, 48 + 2, &gd, sizeof gd - 1, &bytes, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+                /* GET_PARAMETER: the loopback's if_index (static) by its LUID */
+                struct { MY_NPI_MODULEID module; UINT first_arg, table, key_size, param_type, data_offset; NET_LUID key; } gp;
+                BYTE gpb[44 + 8];
+                memset(&gp, 0, sizeof gp);
+                gp.module = MOD_NDIS; gp.first_arg = 1; gp.key_size = 8; gp.param_type = 2;
+                gp.data_offset = offsetof(struct my_ndis_stat, if_index);
+                memcpy(gpb, &gp, 44); memcpy(gpb + 44, &lo_luid, 8);   /* key right after the 44-byte header */
+                UINT idx = 0;
+                CHECK(DeviceIoControl(hdev, 0x00121008u, gpb, sizeof gpb, &idx, sizeof idx, &bytes, NULL) && bytes == sizeof idx && idx == lo_idx);
+                SetLastError(0);
+                CHECK(!DeviceIoControl(hdev, 0x00121008u, gpb, 43, &idx, sizeof idx, &bytes, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+                SetLastError(0);   /* no reply buffer */
+                CHECK(!DeviceIoControl(hdev, 0x00121008u, gpb, sizeof gpb, NULL, sizeof idx, &bytes, NULL) && GetLastError() == ERROR_NOACCESS);
+            }
             /* NtDeviceIoControlFile signals event and preserves Win32 LastError */
             typedef LONG (WINAPI *pNtDevIoctl_t)(HANDLE, HANDLE, void *, void *, void *, ULONG, void *, ULONG, void *, ULONG);
             pNtDevIoctl_t pNtIoctl = (pNtDevIoctl_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDeviceIoControlFile");
@@ -494,6 +560,12 @@ static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
                 CHECK(nst == 0 && iosb.status == 0 && iosb.info == sizeof nt_ex && nt_ex.count >= 1);
                 CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
                 CHECK(GetLastError() == 0x13579u);
+                /* Wine nsiproxy count query at the NT level: STATUS_SUCCESS, Information = output length */
+                struct { MY_NPI_MODULEID module; UINT args[8]; } wea = { MOD_NDIS, { 1 } };
+                UINT wn = 0;
+                iosb.status = 0xdead; iosb.info = 0;
+                CHECK(pNtIoctl(hdev, NULL, NULL, NULL, &iosb, 0x00121000u, &wea, sizeof wea, &wn, sizeof wn) == 0);
+                CHECK(iosb.status == 0 && iosb.info == sizeof wn && wn >= 1);
                 CloseHandle(ev);
             }
             CloseHandle(hdev);

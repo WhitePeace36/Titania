@@ -6515,6 +6515,39 @@ static DWORD WINAPI t388_ldr_thr_proc(void *arg)
     return 0;
 }
 
+/* A nested VEH call left by __builtin_longjmp into the outer handler (no unwind reported): the outer call's return
+ * takes both frames off, dropping each reference once. Regression: its frame stayed (only the top was checked), the
+ * next dispatch pruned it and dropped its reference a second time, freeing and unregistering the live handler. */
+static void *vehjmp_jb[5];
+static volatile LONG vehjmp_stage, vehjmp_outer, vehjmp_fallback;
+static LONG CALLBACK vehjmp_handler(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == 0xE0000A02u) __builtin_longjmp(vehjmp_jb, 1);   /* inner: back into the outer handler */
+    if (code != 0xE0000A01u) return EXCEPTION_CONTINUE_SEARCH;
+    vehjmp_outer++;
+    if (!vehjmp_stage++ && !__builtin_setjmp(vehjmp_jb)) RaiseException(0xE0000A02u, 0, 0, NULL);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static LONG CALLBACK vehjmp_fallback_handler(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != 0xE0000A01u && code != 0xE0000A02u) return EXCEPTION_CONTINUE_SEARCH;
+    vehjmp_fallback++;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_veh_longjmp_nested(void)
+{
+    void *fb = AddVectoredExceptionHandler(0, vehjmp_fallback_handler);
+    void *h = AddVectoredExceptionHandler(1, vehjmp_handler);
+    CHECK(fb && h);
+    for (int i = 0; i < 4; i++) RaiseException(0xE0000A01u, 0, 0, NULL);
+    CHECK(vehjmp_outer == 4 && vehjmp_fallback == 0);
+    CHECK(RemoveVectoredExceptionHandler(h) == 1);
+    CHECK(RemoveVectoredExceptionHandler(h) == 0);
+    CHECK(RemoveVectoredExceptionHandler(fb) == 1);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -7011,6 +7044,7 @@ int main(int argc, char **argv)
     test_topic357_parity();
     test_topic372_parity();
     test_topic382_syscalls();
+    test_veh_longjmp_nested();
 
     /* Topic 388: Process, Thread & Debugging Rtl/Ldr internals */
     {

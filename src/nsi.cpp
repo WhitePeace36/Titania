@@ -2289,6 +2289,92 @@ static NTSTATUS nsi_err_to_ntstatus(DWORD err)
     }
 }
 
+/* Wine's private nsiproxy.sys table IOCTLs (include/wine/nsi.h, dlls/nsiproxy.sys/device.c): Wine's nsi.dll speaks
+ * them to \Device\Nsi, and so do Proton-aware programs once they found Wine's exports (THE FINALS' anti-cheat sends
+ * ENUMERATE_ALL itself; bug: STATUS_NOT_IMPLEMENTED, where Proton answers). METHOD_BUFFERED: the reply starts at the
+ * output buffer; the request is copied first, as the I/O manager's system buffer would. */
+struct wine_nsi_enum_all  { NPI_MODULEID_ module; UINT first_arg, second_arg, table, key_size, rw_size, dynamic_size, static_size, count; };
+struct wine_nsi_get_all   { NPI_MODULEID_ module; UINT first_arg, table, key_size, rw_size, dynamic_size, static_size; /* key follows */ };
+struct wine_nsi_get_param { NPI_MODULEID_ module; UINT first_arg, table, key_size, param_type, data_offset; /* key follows */ };
+static_assert(sizeof(wine_nsi_enum_all) == 56 && sizeof(wine_nsi_get_all) == 48 && sizeof(wine_nsi_get_param) == 44,
+              "nsiproxy request layouts (key[] at the end)");
+
+/* a request header plus its trailing key_size bytes of key, copied out of the caller's buffer (no table's key is near
+ * 256 bytes: a larger one is the wrong size for every table, as Wine finds) */
+constexpr UINT WINE_NSI_KEY_MAX = 256;
+template <class T> static DWORD wine_nsi_request(const void *in, ULONG inl, T *hdr, BYTE (&key)[WINE_NSI_KEY_MAX])
+{
+    if (inl < sizeof(T)) return NSI_ERR_INVALID_PARAM;
+    if (!in || !tt_mem_readable(in, sizeof(T))) return NSI_ERR_NOACCESS;
+    memcpy(hdr, in, sizeof(T));
+    if (hdr->key_size > inl - sizeof(T) || hdr->key_size > WINE_NSI_KEY_MAX) return NSI_ERR_INVALID_PARAM;
+    if (!tt_mem_readable((const BYTE *)in + sizeof(T), hdr->key_size)) return NSI_ERR_NOACCESS;
+    memcpy(key, (const BYTE *)in + sizeof(T), hdr->key_size);
+    return NSI_ERR_SUCCESS;
+}
+
+static DWORD wine_nsiproxy_ioctl(ULONG code, const void *in, ULONG inl, void *out, ULONG outl, ULONG *info)
+{
+    DWORD err;
+    BYTE key[WINE_NSI_KEY_MAX];
+    if (code == 0x00121000u) {   /* IOCTL_NSIPROXY_WINE_ENUMERATE_ALL: out = UINT count, then keys, rw, dynamic, static */
+        wine_nsi_enum_all r;
+        if (inl != sizeof r) return NSI_ERR_INVALID_PARAM;
+        if (!in || !tt_mem_readable(in, sizeof r)) return NSI_ERR_NOACCESS;
+        memcpy(&r, in, sizeof r);
+        uint64_t row = (uint64_t)r.key_size + r.rw_size + r.dynamic_size + r.static_size, need = 0;
+        if (!tt::checked_mul(row, (uint64_t)r.count, &need) || !tt::checked_add(need, (uint64_t)sizeof(UINT), &need) ||
+            outl < need)
+            return NSI_ERR_INVALID_PARAM;
+        if (!out || !tt_mem_writable(out, (size_t)need)) return NSI_ERR_NOACCESS;
+        NSI_ENUM_EX p = {};
+        p.module = &r.module;
+        p.table = r.table;
+        p.first_arg = r.first_arg;
+        p.second_arg = r.second_arg;
+        p.key_data = (BYTE *)out + sizeof(UINT);                         p.key_size = r.key_size;
+        p.rw_data = (BYTE *)p.key_data + (size_t)r.key_size * r.count;     p.rw_size = r.rw_size;
+        p.dynamic_data = (BYTE *)p.rw_data + (size_t)r.rw_size * r.count;  p.dynamic_size = r.dynamic_size;
+        p.static_data = (BYTE *)p.dynamic_data + (size_t)r.dynamic_size * r.count; p.static_size = r.static_size;
+        p.count = r.count;
+        err = tt_NsiEnumerateObjectsAllParametersEx(&p);
+        if (!err || err == NSI_ERR_MORE_DATA) { UINT n = (UINT)p.count; memcpy(out, &n, sizeof n); *info = outl; }
+    } else if (code == 0x00121004u) {   /* IOCTL_NSIPROXY_WINE_GET_ALL_PARAMETERS: out = rw, dynamic, static */
+        wine_nsi_get_all r;
+        if ((err = wine_nsi_request(in, inl, &r, key))) return err;
+        uint64_t need = (uint64_t)r.rw_size + r.dynamic_size + r.static_size;
+        if (outl < need) return NSI_ERR_INVALID_PARAM;
+        if (need && (!out || !tt_mem_writable(out, (size_t)need))) return NSI_ERR_NOACCESS;
+        NSI_GET_ALL_EX p = {};
+        p.module = &r.module;
+        p.table = r.table;
+        p.first_arg = r.first_arg;
+        p.key = key;                                           p.key_size = r.key_size;
+        p.rw_data = out;                                       p.rw_size = r.rw_size;
+        p.dynamic_data = (BYTE *)out + r.rw_size;              p.dynamic_size = r.dynamic_size;
+        p.static_data = (BYTE *)out + r.rw_size + r.dynamic_size; p.static_size = r.static_size;
+        err = tt_NsiGetAllParametersEx(&p);
+        if (!err) *info = outl;
+    } else {   /* 0x00121008 IOCTL_NSIPROXY_WINE_GET_PARAMETER: out = the parameter's bytes */
+        wine_nsi_get_param r;
+        if ((err = wine_nsi_request(in, inl, &r, key))) return err;
+        if (outl && (!out || !tt_mem_writable(out, outl))) return NSI_ERR_NOACCESS;
+        NSI_GET_PARAM_EX p = {};
+        p.module = &r.module;
+        p.table = r.table;
+        p.first_arg = r.first_arg;
+        p.key = key;
+        p.key_size = r.key_size;
+        p.param_type = r.param_type;
+        p.data = out;
+        p.data_size = outl;
+        p.data_offset = r.data_offset;
+        err = tt_NsiGetParameterEx(&p);
+        if (!err) *info = outl;
+    }
+    return err == NSI_ERR_NOT_SUPPORTED ? NSI_ERR_INVALID_PARAM : err;   /* Wine: no such module table */
+}
+
 /* \Device\Nsi (\\.\Nsi) METHOD_NEITHER IOCTL dispatcher for NtDeviceIoControlFile / DeviceIoControl. */
 void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, DWORD *win_err_out, ULONG *info_out)
 {
@@ -2382,6 +2468,15 @@ void tt_nsi_ioctl(ULONG code, DWORD access, void *in, ULONG inl, void *out, ULON
         } else if (err != NSI_ERR_NOACCESS) {
             if (st_out) *st_out = (NTSTATUS)0xC0000002u;   /* STATUS_NOT_IMPLEMENTED (Win11) */
             if (win_err_out) *win_err_out = ERROR_INVALID_FUNCTION;
+            if (info_out) *info_out = 0;
+            return;
+        }
+        break;
+    case 0x00121000u: case 0x00121004u: case 0x00121008u:   /* Wine nsiproxy */
+        err = wine_nsiproxy_ioctl(code, in, inl, out, outl, &info);
+        if (err == NSI_ERR_FILE_NOT_FOUND) {   /* Wine's tables: STATUS_OBJECT_NAME_NOT_FOUND */
+            if (st_out) *st_out = (NTSTATUS)0xC0000034u;
+            if (win_err_out) *win_err_out = err;
             if (info_out) *info_out = 0;
             return;
         }

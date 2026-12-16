@@ -110,7 +110,8 @@ struct veh_call_stack {
     veh_call_frame items[16];
     size_t n;
     void unwind(uintptr_t sp);
-    void push(uintptr_t sp, veh *head, veh *v, uint64_t id);
+    bool push(uintptr_t sp, veh *head, veh *v, uint64_t id);
+    void leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_t id);
 };
 static __thread veh_call_stack veh_calls;
 
@@ -190,10 +191,9 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
         pthread_mutex_unlock(&veh_lock);
         if (!cur) continue;
         uintptr_t vsp = (uintptr_t)&cur;
-        veh_calls.push(vsp, head, cur, snap[i].id);
+        bool pushed = veh_calls.push(vsp, head, cur, snap[i].id);
         if (fn && fn(&ep) == -1) r = -1;
-        if (veh_calls.n && veh_calls.items[veh_calls.n - 1].sp == vsp) veh_calls.n--;
-        veh_drop_ref(head, cur, snap[i].id);
+        veh_calls.leave(vsp, pushed, head, cur, snap[i].id);
     }
     if (snap != stack_snap) free(snap);
     return r;
@@ -257,10 +257,29 @@ void veh_call_stack::unwind(uintptr_t sp)
         veh_drop_ref(vf.head, vf.v, vf.id);
     }
 }
-void veh_call_stack::push(uintptr_t sp, veh *head, veh *v, uint64_t id)
+bool veh_call_stack::push(uintptr_t sp, veh *head, veh *v, uint64_t id)
 {
     unwind(sp + 1);   /* drop frames skipped by raw/compiler longjmp (e.g. __builtin_longjmp), incl. same-depth loops */
-    if (n < sizeof items / sizeof items[0]) items[n++] = { sp, head, v, id };
+    if (n >= sizeof items / sizeof items[0]) return false;
+    items[n++] = { sp, head, v, id };
+    return true;
+}
+/* the call at sp returned: its frame and those above it on this stack (nested calls a jump left) come off, each dropping
+ * its reference once; another fiber's frames above it are calls still running there and stay. Pushed but gone: an unwind
+ * dropped it already (bug: the call dropped it again, freeing a handler still registered) */
+void veh_call_stack::leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_t id)
+{
+    if (!pushed) { veh_drop_ref(head, v, id); return; }
+    size_t i = n;
+    while (i && !(items[i - 1].sp == sp && items[i - 1].v == v && items[i - 1].id == id)) i--;
+    if (!i) return;
+    size_t keep = i - 1, end = n;
+    n = keep;
+    for (size_t j = i; j < end; j++) {
+        if (on_this_stack(items[j].sp)) veh_drop_ref(items[j].head, items[j].v, items[j].id);
+        else items[n++] = items[j];
+    }
+    veh_drop_ref(head, v, id);
 }
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
