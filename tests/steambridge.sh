@@ -150,14 +150,15 @@ np; out=$(cd "$T/alone523" && env -u TITANIA_PROTON HOME="$T/nosteam" STEAM_COMP
 ck "Proton multi-library discovery (STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfolders.vdf + lsteamclient preference + LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)" \
     'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 # 11. Topic 438 (P0-2): Proton-model Windows steam.exe parent launcher (--builtin steam)
-np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 "$R" --builtin steam -- "$BT/steambridge.exe" parent 42 "arg with spaces" 2>"$T/err"); rc=$?
+#     (timeout: steam.exe never waits for the service hosts, which run while it does; it ended with the game)
+np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 timeout 60 "$R" --builtin steam -- "$BT/steambridge.exe" parent 42 "arg with spaces" 2>"$T/err"); rc=$?
 ck "--builtin steam: parent is C:\\Program Files (x86)\\Steam\\steam.exe, ActiveProcess pid==ppid, exit code 42" '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
 # After steam.exe parent exits, ActiveProcess\pid is cleared to 0 (no stale pid)
 out=$(run "$T/nosteam" -- steambridge.exe check-pid 0)
 ck "--builtin steam clears ActiveProcess\\pid to 0 on exit" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 # 12. Wave 643: multi-stage --builtin steam launcher (PR_SET_CHILD_SUBREAPER) keeps steam.exe alive
 #     and ActiveProcess\pid valid while a detached grandchild outlives the bootstrapper, then clears pid on exit
-np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 "$R" --builtin steam -- "$BT/steambridge.exe" spawn-grandchild 42 'C:\gc_ok.txt' 2>"$T/err"); rc=$?
+np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 timeout 60 "$R" --builtin steam -- "$BT/steambridge.exe" spawn-grandchild 42 'C:\gc_ok.txt' 2>"$T/err"); rc=$?
 ck "--builtin steam multi-stage: stays alive + keeps ActiveProcess\\pid for detached grandchild, returns bootstrapper code 42" \
     '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "^GRANDCHILD OK$" "$P/drive_c/gc_ok.txt"'
 out=$(run "$T/nosteam" -- steambridge.exe check-pid 0)

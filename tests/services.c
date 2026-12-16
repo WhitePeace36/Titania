@@ -842,6 +842,13 @@ static void test_kernel_driver(SC_HANDLE scm)
 }
 
 static HANDLE start_snap;   /* the processes before any service call (main) */
+static int svchost_listed(HANDLE snap, DWORD pid)
+{
+    PROCESSENTRY32W pe = { sizeof pe };
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
+        if (pe.th32ProcessID == pid && !_wcsicmp(pe.szExeFile, L"svchost.exe")) return 1;
+    return 0;
+}
 /* the running standard services report the PID of a real process, the shared svchost.exe: listed by Toolhelp with no
  * parent, opened, its image \svchost.exe (bug: invented PIDs, 900 + 4n, that no process had) */
 static void test_service_pids(SC_HANDLE scm)
@@ -879,11 +886,8 @@ static void test_service_pids(SC_HANDLE scm)
     free(e);
     /* its svchost.exe was listed before this program asked for any service: up from the start, as on Windows (bug: the
      * first query started it mid-run, with a CreateTime older than the lists it was missing from; AION 2's NCGuard) */
-    int at_start = 0;
-    PROCESSENTRY32W pe = { sizeof pe };
-    for (BOOL ok = Process32FirstW(start_snap, &pe); ok; ok = Process32NextW(start_snap, &pe))
-        at_start |= pe.th32ProcessID == sp.dwProcessId && !_wcsicmp(pe.szExeFile, L"svchost.exe");
-    CHECK(at_start);
+    CHECK(svchost_listed(start_snap, sp.dwProcessId));   /* (reliably so only in a fresh prefix: "hoststart") */
+    CloseHandle(start_snap);
 }
 
 int main(int argc, char **argv)
@@ -892,6 +896,18 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "service")) {
         SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)NAME, service_main }, { NULL, NULL } };
         return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+    }
+    if (argc > 1 && !strcmp(argv[1], "hoststart")) {   /* run_tests.sh, in a fresh prefix: no host left by an earlier process */
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), ev = m ? OpenServiceW(m, L"EventLog", SERVICE_QUERY_STATUS) : NULL;
+        SERVICE_STATUS_PROCESS sp = { 0 }; DWORD n;
+        BOOL ok = snap != INVALID_HANDLE_VALUE && ev && QueryServiceStatusEx(ev, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &n) &&
+                  sp.dwProcessId && svchost_listed(snap, sp.dwProcessId);
+        printf(ok ? "SERVICES HOSTSTART OK\n" : "FAIL: EventLog's svchost.exe (pid %lu) was not running when the program started\n", sp.dwProcessId);
+        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+        if (ev) CloseServiceHandle(ev);
+        if (m) CloseServiceHandle(m);
+        return !ok;
     }
     if (argc > 2 && !strcmp(argv[1], "peer")) return peer_mode(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "cross")) return cross_mode(argv[2]);

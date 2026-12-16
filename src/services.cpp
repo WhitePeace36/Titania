@@ -67,7 +67,7 @@ template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("ke
 template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp: /proc/<pid>/stat's start time, 0: gone */
-static DWORD shared_host_pid(void);
+static DWORD shared_host_pid(bool wait);
 namespace {
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
@@ -401,7 +401,8 @@ struct config { std::string name, display, binary, group, deps, account, descrip
                 DWORD type = 0x10, start = 3, error = 1, delayed = 0, preshutdown = 180000, failflag = 0, sidtype = 0, prot = 0; };
 struct status { DWORD type = 0x10, state = SVC_STOPPED, controls = 0, exit = 0, specific = 0, checkpoint = 0, wait = 0, pid = 0; int connected = 0; uint64_t start = 0; bool has_start = false; };
 
-std::string dir(void) { std::string d = std::string(tt_prefix) + "/services"; mkdir(d.c_str(), 0755); return d; }
+/* (no directory where its files' paths cannot fit: a prefix path too long gets nothing made in it) */
+std::string dir(void) { std::string d = std::string(tt_prefix) + "/services"; if (d.size() + sizeof "/svchost.lock" <= PATH_MAX) mkdir(d.c_str(), 0755); return d; }
 std::string conf_path(const std::string &n) { return dir() + "/" + lower(n) + ".conf"; }
 std::string state_path(const std::string &n) { return dir() + "/" + lower(n) + ".state"; }
 std::string args_path(const std::string &n) { return dir() + "/" + lower(n) + ".args"; }
@@ -679,7 +680,7 @@ bool view_of(const svc_handle &h, view &v)
     return true;
 }
 /* SERVICE_STATUS_PROCESS.dwProcessId */
-DWORD status_pid(const view &v) { return v.st.state == SVC_STOPPED ? 0 : v.shared ? shared_host_pid() : v.st.pid; }
+DWORD status_pid(const view &v) { return v.st.state == SVC_STOPPED ? 0 : v.shared ? shared_host_pid(true) : v.st.pid; }
 void fill_status(const status &s, DWORD *out)   /* SERVICE_STATUS */
 {
     out[0] = s.type; out[1] = s.state; out[2] = s.controls; out[3] = s.exit; out[4] = s.specific; out[5] = s.checkpoint; out[6] = s.wait;
@@ -1366,7 +1367,7 @@ static DWORD shared_host_running(int lock)
     std::string t = read_text(dir() + "/svchost.pid");
     return sscanf(t.c_str(), "%lu %llu", &pid, &start) == 2 && pid && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
 }
-static DWORD shared_host_pid(void)
+static DWORD shared_host_pid(bool wait)
 {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static DWORD pid; static uint64_t start, retry_at; static bool failed;
@@ -1380,7 +1381,7 @@ static DWORD shared_host_pid(void)
     int fd = open((dir() + "/svchost.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
     if (fd < 0) return 0;
-    for (int i = 0; i < 100 && !pid; i++) {   /* another process may be starting it: its pid file comes right after the lock */
+    for (int i = 0; i < (wait ? 100 : 1) && !pid; i++) {   /* another process may be starting it: its pid file comes right after the lock */
         if (!flock(fd, LOCK_EX | LOCK_NB)) {
             pid_t child; char *exe = nullptr;
             int r = spawn_service_host(SHARED_HOST_CMD, SHARED_HOST_SVC, fd, &child, &exe);
@@ -1398,7 +1399,7 @@ static DWORD shared_host_pid(void)
     }
     close(fd);   /* (the host's descriptor keeps the lock) */
     start = pid ? tt_proc_start((pid_t)pid) : 0;
-    if (!pid) retry_at = tt_monotonic_100ns() + 5 * 10000000ull;
+    if (!pid && wait) retry_at = tt_monotonic_100ns() + 5 * 10000000ull;   /* (no wait: a lost start race is no failed lookup) */
     return pid;
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
@@ -1408,7 +1409,7 @@ static DWORD shared_host_pid(void)
  * Cost once it runs: an open, two flocks and a pid file read. */
 void tt_services_process_start(void)
 {
-    if (!tt_service_name && !tt_session0) shared_host_pid();
+    if (!tt_service_name && !tt_session0) shared_host_pid(false);   /* only started: no wait for a pid it does not need */
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }

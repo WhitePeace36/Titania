@@ -37,6 +37,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <string>
@@ -299,6 +300,37 @@ void append_win_arg(std::string &out, const char *arg)
     out.push_back('"');
 }
 
+/* The launcher's live children are all Titania service hosts (spawn_service_host: POSIX_SPAWN_SETSID; no program's
+ * descendant leads a session): they are not the game, and they run while a session process does, steam.exe included
+ * (bug: each waited for the other forever, the game "Running" in Steam after it closed). Orphans of any of its threads
+ * count, so every task's list is read; an empty read (a racing fork or exit) is never "only hosts". */
+static bool only_service_hosts_left(void)
+{
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return false;
+    bool any = false, other = false;
+    char path[64], buf[2048];
+    while (struct dirent *e = readdir(d)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        snprintf(path, sizeof path, "/proc/self/task/%.20s/children", e->d_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n;
+        do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
+        close(fd);
+        if (n < 0 || n == (ssize_t)(sizeof buf - 1)) { other = true; break; }   /* (unread, or more than fits: not just a few hosts) */
+        buf[n > 0 ? n : 0] = 0;
+        for (char *p = buf, *end; ; p = end) {
+            long c = strtol(p, &end, 10);
+            if (end == p) break;
+            any = true;
+            if (getsid((pid_t)c) != (pid_t)c) other = true;
+        }
+    }
+    closedir(d);
+    return any && !other;
+}
+
 char steam_children_path[64];
 volatile sig_atomic_t steam_child_pid;
 void steam_sig_forward(int sig)
@@ -453,10 +485,11 @@ int tt_steam_launcher_main(int argc, char **argv)
     int wst = 0;
     unsigned reaped = 0;
     for (;;) {
-        pid_t w = waitpid(-1, &wst, 0);
+        pid_t w = waitpid(-1, &wst, WNOHANG);
         if (w > 0) { reaped++; continue; }
-        if (errno == EINTR) continue;
-        break;
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 || only_service_hosts_left()) break;
+        usleep(100000);
     }
     TT_TRACE("steam: launcher descendants finished (reaped=%u)\n", reaped);
 
