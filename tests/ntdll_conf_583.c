@@ -570,6 +570,20 @@ static void check_winsta(DWORD want)
     me = NULL;
     for (ULONG i = 0; l && i < n && !me; i++) if (l[i].p->Pid == GetCurrentProcessId()) me = l[i].p;
     CHECK(me && me->SessionId == want, "WinStationGetAllProcesses %lu", me ? (unsigned long)me->SessionId : 99);
+    /* Idle and System run as LocalSystem (S-1-5-18) in the list and by id alike; our process as its user */
+    static const BYTE system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
+    BOOLEAN (WINAPI *psid)(HANDLE, DWORD, ULONGLONG, void *, DWORD *) = (void *)GetProcAddress(ws, "WinStationGetProcessSid");
+    BYTE sb[64]; DWORD sl;
+    int sys = l && n >= 2 && l[1].p->ImageName.Length == 12 && !memcmp(l[1].p->ImageName.Buffer, L"System", 12);
+    for (int k = 0; l && k < 1 + sys; k++) {
+        CHECK(l[k].n == sizeof system_sid && !memcmp(l[k].sid, system_sid, sizeof system_sid), "WinStationGetAllProcesses: pid %u's SID", k ? 4u : 0u);
+        sl = sizeof sb;
+        CHECK(psid && psid(NULL, k ? 4 : 0, 0, sb, &sl) && sl == sizeof system_sid && !memcmp(sb, system_sid, sizeof system_sid), "WinStationGetProcessSid(%u)", k ? 4u : 0u);
+    }
+    sl = 4;
+    CHECK(psid && !psid(NULL, 0, 0, sb, &sl) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sl == sizeof system_sid, "WinStationGetProcessSid(0) size %lu", (unsigned long)sl);
+    sl = sizeof sb;
+    CHECK(psid && psid(NULL, GetCurrentProcessId(), 0, sb, &sl) && sl > sizeof system_sid && memcmp(sb, system_sid, sizeof system_sid), "WinStationGetProcessSid(self)");
     if (p) free_mem(p);
     if (l) free_mem(l);
 }

@@ -310,6 +310,11 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     if (pi.ImageName.Length != 0) return ST_INVALID_PARAMETER;
     if (ret) memcpy(ret, &sz, sizeof sz);
     DWORD pid = (DWORD)(ULONG_PTR)pi.ProcessId;
+    if (tt_system_process(pid)) {   /* System has no image file: success, empty name (Idle, pid 0: INVALID_CID) */
+        pi.ImageName = UNICODE_STRING{};
+        memcpy(buf, &pi, sizeof pi);
+        return ST_SUCCESS;
+    }
     std::u16string img;
     if (WCHAR *w = tt_process_image_path(pid)) {
         img = (const char16_t *)w;

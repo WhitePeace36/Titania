@@ -4056,6 +4056,23 @@ public:
         if (!sink) return WBEM_E_INVALID_PARAMETER;
         return E_NOTIMPL;
     }
+    /* a Win32_Process instance's ProcessId (0: none) */
+    static DWORD process_id_of(ClassObject *target)
+    {
+        DWORD pid = 0;
+        VARIANT v;
+        tt_VariantInit(&v);
+        if (SUCCEEDED(target->Get((const WCHAR *)u"ProcessId", 0, &v, nullptr, nullptr)) && (v.vt == VT_I4 || v.vt == VT_UI4))
+            pid = (DWORD)v.ulVal;
+        tt_VariantClear(&v);
+        return pid;
+    }
+    /* Idle and System: their token is LocalSystem's, which a standard user may not query (ReturnValue 2, as Windows) */
+    static bool owner_denied(ClassObject *target)
+    {
+        DWORD pid = process_id_of(target);
+        return !pid || tt_system_process(pid);
+    }
     HRESULT exec_method_impl(BSTR path, BSTR method, IWbemClassObject *in_params, ClassObject **out_co)
     {
         *out_co = nullptr;
@@ -4429,6 +4446,14 @@ public:
                 target->Release();
                 return WBEM_E_INVALID_METHOD;
             }
+            if (owner_denied(target)) {
+                add_i(out, "ReturnValue", 2, CIM_UINT32);
+                add_null(out, "User", CIM_STRING); add_id_qual(out.props.back(), 0);
+                add_null(out, "Domain", CIM_STRING); add_id_qual(out.props.back(), 1);
+                target->Release();
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
             using gun_t = BOOL (WINAPI *)(WCHAR *, DWORD *);
             auto gun = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameW");
             std::string user;
@@ -4451,6 +4476,13 @@ public:
             if (genus != WBEM_GENUS_INSTANCE) {
                 target->Release();
                 return WBEM_E_INVALID_METHOD;
+            }
+            if (owner_denied(target)) {
+                add_i(out, "ReturnValue", 2, CIM_UINT32);
+                add_null(out, "Sid", CIM_STRING); add_id_qual(out.props.back(), 0);
+                target->Release();
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
             }
             using opt_t = BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *);
             using gti_t = BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *);
@@ -4492,13 +4524,8 @@ public:
                 target->Release();
                 return WBEM_E_INVALID_METHOD;
             }
-            DWORD pid = 0, reason = 0;
+            DWORD pid = process_id_of(target), reason = 0;
             VARIANT v;
-            tt_VariantInit(&v);
-            if (SUCCEEDED(target->Get((const WCHAR *)u"ProcessId", 0, &v, nullptr, nullptr))) {
-                if (v.vt == VT_I4 || v.vt == VT_UI4) pid = (DWORD)v.ulVal;
-            }
-            tt_VariantClear(&v);
             if (in_params) {
                 tt_VariantInit(&v);
                 if (SUCCEEDED(in_params->Get((const WCHAR *)u"Reason", 0, &v, nullptr, nullptr))) {

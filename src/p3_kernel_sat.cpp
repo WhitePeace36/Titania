@@ -140,6 +140,8 @@ bool astr_ieq_ascii(const char *s, const char *asc)
     return false;
 }
 
+const BYTE system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };   /* LocalSystem, S-1-5-18 */
+
 /* Build a standard S-1-5-21-... user SID (28 bytes) */
 void build_default_user_sid(BYTE sid[28])
 {
@@ -152,8 +154,9 @@ void build_default_user_sid(BYTE sid[28])
 }
 
 /* The processes a program can see (proclist.h) as a chain of TS_SYS_PROCESS_INFORMATION, each with its image's name
- * behind it, in one LocalAlloc block that starts with `head` bytes per process. NULL: out of memory. */
-BYTE *ts_process_list(size_t head, TS_SYS_PROCESS_INFORMATION_ **first, ULONG *count)
+ * behind it, in one LocalAlloc block that starts with `head` bytes per process. NULL: out of memory.
+ * kernel: per entry, Idle or System (from the same list, so the flags never disagree with the entries) */
+BYTE *ts_process_list(size_t head, TS_SYS_PROCESS_INFORMATION_ **first, ULONG *count, std::vector<bool> *kernel = nullptr)
 {
     struct item { tt_procinfo p; DWORD handles; ULONG threads; WCHAR *name; size_t name_len, size; };
     std::vector<item> items;
@@ -165,6 +168,7 @@ BYTE *ts_process_list(size_t head, TS_SYS_PROCESS_INFORMATION_ **first, ULONG *c
         it.name = tt_u2w(p.image.c_str() + (sl == std::string::npos ? 0 : sl + 1), -1);
         it.name_len = it.name ? tt_wcslen(it.name) : 0;
         it.size = (sizeof(TS_SYS_PROCESS_INFORMATION_) + (it.name_len + 1) * 2 + 7) & ~(size_t)7;
+        if (kernel) kernel->push_back(p.kernel);
         it.p = std::move(p);
         total += it.size;
         items.push_back(std::move(it));
@@ -236,18 +240,17 @@ static WINAPI BOOLEAN tt_WinStationGetAllProcesses(HANDLE hServer, ULONG Level, 
     }
     TS_SYS_PROCESS_INFORMATION_ *proc;
     ULONG n;
-    BYTE *mem = ts_process_list(sizeof(TS_ALL_PROCESSES_INFO_) + 28, &proc, &n);   /* the entries, then their SIDs */
+    std::vector<bool> kernel;
+    BYTE *mem = ts_process_list(sizeof(TS_ALL_PROCESSES_INFO_) + 28, &proc, &n, &kernel);   /* the entries, then their SIDs */
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto *info = (TS_ALL_PROCESSES_INFO_ *)mem;
     for (ULONG i = 0; i < n; i++, proc = (TS_SYS_PROCESS_INFORMATION_ *)((BYTE *)proc + proc->NextEntryOffset)) {
         BYTE *sid = (BYTE *)(info + n) + 28 * i;
         /* Idle and System (proclist.cpp): LocalSystem's S-1-5-18, as WTSEnumerateProcesses gives them */
-        bool kernel = !proc->UniqueProcessId || (proc->UniqueProcessId == 4 && tt_process_scope(4) == TT_SCOPE_NONE);
-        static const BYTE system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
-        if (kernel) memcpy(sid, system_sid, sizeof system_sid);
+        if (kernel[i]) memcpy(sid, system_sid, sizeof system_sid);
         else build_default_user_sid(sid);
         info[i].pTsProcessInfo = proc;
-        info[i].SizeOfSid = kernel ? sizeof system_sid : 28;
+        info[i].SizeOfSid = kernel[i] ? sizeof system_sid : 28;
         info[i].pSid = sid;
     }
     *pNumberOfProcesses = n;
@@ -257,13 +260,14 @@ static WINAPI BOOLEAN tt_WinStationGetAllProcesses(HANDLE hServer, ULONG Level, 
 
 static WINAPI BOOLEAN tt_WinStationGetProcessSid(HANDLE hServer, DWORD ProcessId, ULONGLONG ProcessStartTime, void *pProcessUserSid, DWORD *dwSidSize)
 {
-    (void)ProcessId; (void)ProcessStartTime;
+    (void)ProcessStartTime;
     if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!dwSidSize || !tt_mem_writable(dwSidSize, sizeof(*dwSidSize))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    constexpr DWORD SID_LEN = 28;
+    bool kernel = !ProcessId || tt_system_process(ProcessId);   /* Idle and System: LocalSystem, as WinStationGetAllProcesses */
+    const DWORD SID_LEN = kernel ? (DWORD)sizeof system_sid : 28;
     if (!pProcessUserSid || *dwSidSize < SID_LEN) {
         *dwSidSize = SID_LEN;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -273,7 +277,8 @@ static WINAPI BOOLEAN tt_WinStationGetProcessSid(HANDLE hServer, DWORD ProcessId
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    build_default_user_sid((BYTE *)pProcessUserSid);
+    if (kernel) memcpy(pProcessUserSid, system_sid, sizeof system_sid);
+    else build_default_user_sid((BYTE *)pProcessUserSid);
     *dwSidSize = SID_LEN;
     return TRUE;
 }

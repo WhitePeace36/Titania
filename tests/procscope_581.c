@@ -107,6 +107,13 @@ static void check_kernel(DWORD pid)
     CHECK(nt_open_process(pid, &nh) == (pid ? ST_ACCESS_DENIED : ST_INVALID_CID) && !nh);
     SetLastError(0xdeadbeef);
     CHECK(!ProcessIdToSessionId(pid, &sess) && GetLastError() == want);
+    /* SystemProcessIdInformation: System is found, with no image name; Idle is no process (Windows) */
+    WCHAR nm[64];
+    struct { HANDLE pid; USHORT len, max; WCHAR *buf; } pii = { (HANDLE)(ULONG_PTR)pid, 0, sizeof nm, nm };
+    ULONG rl = 0;
+    NTSTATUS_ st = pNtQSI(88, &pii, sizeof pii, &rl);
+    if (pid) CHECK(!st && rl == sizeof pii && !pii.len);
+    else CHECK(st == ST_INVALID_CID && !pii.len && pii.buf == nm);
 }
 /* Idle and System, as Windows lists them: first, session 0, no parent; every list names them its own way */
 static void check_kernel_list(const DWORD *E, int nE)
@@ -292,6 +299,20 @@ static void check_doors(const DWORD *E, int nE, DWORD child, const char *exe, DW
             CHECK(!IWbemClassObject_Get(o, L"Name", 0, &nmv, NULL, NULL) && nmv.vt == VT_BSTR && !lstrcmpW(nmv.bstrVal, x.lVal ? L"System" : L"System Idle Process"));
             CHECK(!IWbemClassObject_Get(o, L"ExecutablePath", 0, &path, NULL, NULL) && path.vt == VT_NULL);
             VariantClear(&nmv); VariantClear(&path);
+            /* their owner is LocalSystem, which a standard user may not see: ReturnValue 2 (access denied), no owner */
+            WCHAR ip[64];
+            wsprintfW(ip, L"Win32_Process.Handle=\"%u\"", (unsigned)x.lVal);
+            for (int g = 0; g < 2; g++) {
+                BSTR inst = SysAllocString(ip), meth = SysAllocString(g ? L"GetOwnerSid" : L"GetOwner");
+                IWbemClassObject *r = NULL; VARIANT rv, who; VariantInit(&rv); VariantInit(&who);
+                CHECK(!IWbemServices_ExecMethod(svc, inst, meth, 0, NULL, NULL, &r, NULL) && r);
+                if (r) {
+                    CHECK(!IWbemClassObject_Get(r, L"ReturnValue", 0, &rv, NULL, NULL) && rv.lVal == 2);
+                    CHECK(!IWbemClassObject_Get(r, g ? L"Sid" : L"User", 0, &who, NULL, NULL) && who.vt == VT_NULL);
+                    IWbemClassObject_Release(r);
+                }
+                VariantClear(&rv); VariantClear(&who); SysFreeString(inst); SysFreeString(meth);
+            }
         }
         IWbemClassObject_Release(o);
     }

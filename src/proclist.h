@@ -33,6 +33,7 @@ bool tt_thread_foreign(DWORD tid);                          /* the id of a threa
 
 std::vector<tt_procinfo> tt_visible_processes(void);        /* Idle and System first, as on Windows, then this process */
 std::vector<DWORD> tt_visible_pids(void);                   /* the same ids, no entry read */
+bool tt_system_process(DWORD pid);                          /* Windows' System (pid 4) as listed: no host process behind it */
 std::vector<tt_procinfo> tt_proclist(void);                 /* the registered Titania processes of the prefix only */
 /* the Windows thread ids of a listed process (never empty) and its handle count */
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles);

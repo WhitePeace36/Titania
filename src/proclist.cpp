@@ -522,6 +522,7 @@ tt_scope tt_process_scope(DWORD pid)
  * a process of ours has pid 4 (the small pids of a pid namespace): no id is listed twice. */
 constexpr DWORD SYSTEM_PID = 4, SYSTEM_TID_BASE = 0x400000;   /* PID_MAX_LIMIT (64-bit kernels) */
 static bool system_listed(void) { return tt_process_scope(SYSTEM_PID) == TT_SCOPE_NONE; }
+bool tt_system_process(DWORD pid) { return pid == SYSTEM_PID && system_listed(); }
 static bool system_tid(DWORD tid)
 {
     return tid > SYSTEM_TID_BASE && !(tid & 3) && tid <= SYSTEM_TID_BASE + 4u * (DWORD)tt_ncpus() && system_listed();
