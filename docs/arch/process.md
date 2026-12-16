@@ -238,8 +238,9 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   of its Rcx, Rdx, Rip or Rsp takes effect), through the callback when one is set. NtContinue: never. The TEB's InstrumentationCallback*
   fields are the callback's. A fault at the callback's own address is dispatched without it. A callback that handles
   a fault itself (Denuvo's) leaves no "dispatching exception" line, so with TITANIA_DEBUG the fault handler logs
-  each one it sends there (`log_icb_fault`, once per code and address among the thread's last 16; not single steps
-  or execute faults on the program's PAGE_NOACCESS/reserved memory, which is code decrypted on demand). Not covered:
+  each one it sends there (`log_icb_fault`, once per code and address in the process, the first 256; not single steps
+  or execute faults whose fetched address is the program's PAGE_NOACCESS/reserved memory, which is code decrypted on
+  demand, also when the instruction starts on the page before). Not covered:
   KiUserCallbackDispatcher, Win32 functions (no system calls inside the runtime), NtRaiseException (no kernel
   round trip), the main thread's start, r10 of a stub copy outside ntdll (ntdll's own stub), the Rip a hook on
   NtContinue sees for a thread start (`tt_instr_kiuser_resume` in the host binary, not RtlUserThreadStart; the

@@ -438,6 +438,18 @@ static inline const char *tt_host_fault_fatal(const siginfo_t *si, uintptr_t sp)
         return "the address is the runtime's own memory (a host object)";
     return NULL;
 }
+/* A process-wide table of logged keys (never 0: 0 is a free slot): 0 the first time (log it), 1 once when the table is
+ * full (say that no more follow), else 2. Lock-free (cmpxchg8b on i386), async-signal-safe. */
+template <size_t N> static inline int tt_log_once_slot(uint64_t (&seen)[N], int &full, uint64_t key)
+{
+    for (uint64_t &s : seen) {
+        uint64_t v = __atomic_load_n(&s, __ATOMIC_RELAXED);
+        if (!v && __atomic_compare_exchange_n(&s, &v, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;
+        if (v == key) return 2;
+    }
+    if (__atomic_load_n(&full, __ATOMIC_RELAXED)) return 2;   /* (no shared write per fault once full) */
+    return __atomic_exchange_n(&full, 1, __ATOMIC_RELAXED) ? 2 : 1;
+}
 /* Host faults that go to the program are logged at the default level, or a bug of the runtime vanishes in a program's
  * catch-all handler: once per site (the host pc, or the host call that landed in the program's memory), region and
  * signal, for the first TT_HOST_FAULT_SITES keys of a process (0: log it), then once that no more follow (1), else
@@ -448,15 +460,9 @@ static inline const char *tt_host_fault_fatal(const siginfo_t *si, uintptr_t sp)
 enum { TT_HOST_FAULT_SITES = 64 };
 static inline int tt_host_fault_log_slot(uintptr_t site, uintptr_t region, int sig)
 {
-    static uint64_t seen[TT_HOST_FAULT_SITES];   /* (lock-free on i386 too: cmpxchg8b) */
+    static uint64_t seen[TT_HOST_FAULT_SITES];
     static int full;
-    uint64_t key = ((uint64_t)site ^ (uint64_t)region << 24) << 8 | (uint8_t)sig;   /* (never 0: sig > 0, a free slot) */
-    for (uint64_t &s : seen) {
-        uint64_t v = __atomic_load_n(&s, __ATOMIC_RELAXED);
-        if (!v && __atomic_compare_exchange_n(&s, &v, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;
-        if (v == key) return 2;
-    }
-    return __atomic_exchange_n(&full, 1, __ATOMIC_RELAXED) ? 2 : 1;
+    return tt_log_once_slot(seen, full, ((uint64_t)site ^ (uint64_t)region << 24) << 8 | (uint8_t)sig);   /* (sig > 0) */
 }
 /* TitaniaSehGuardTest(NULL, bad, 0x7E570002) with TITANIA_TEST_HOOKS=1: a write to 'bad' with the stack pointer on the
  * alternate signal stack, as a fault inside one of the runtime's signal handlers has it */
