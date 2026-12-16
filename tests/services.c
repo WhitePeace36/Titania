@@ -841,6 +841,7 @@ static void test_kernel_driver(SC_HANDLE scm)
     DeleteFileW(bad_pe); DeleteFileW(trunc_pe); DeleteFileW(x86_pe); DeleteFileW(x64_pe);
 }
 
+static HANDLE start_snap;   /* the processes before any service call (main) */
 /* the running standard services report the PID of a real process, the shared svchost.exe: listed by Toolhelp with no
  * parent, opened, its image \svchost.exe (bug: invented PIDs, 900 + 4n, that no process had) */
 static void test_service_pids(SC_HANDLE scm)
@@ -876,6 +877,13 @@ static void test_service_pids(SC_HANDLE scm)
         if (!_wcsicmp(e[i].lpServiceName, L"EventLog")) CHECK(e[i].ServiceStatusProcess.dwProcessId == sp.dwProcessId);
     if (ev) CloseServiceHandle(ev);
     free(e);
+    /* its svchost.exe was listed before this program asked for any service: up from the start, as on Windows (bug: the
+     * first query started it mid-run, with a CreateTime older than the lists it was missing from; AION 2's NCGuard) */
+    int at_start = 0;
+    PROCESSENTRY32W pe = { sizeof pe };
+    for (BOOL ok = Process32FirstW(start_snap, &pe); ok; ok = Process32NextW(start_snap, &pe))
+        at_start |= pe.th32ProcessID == sp.dwProcessId && !_wcsicmp(pe.szExeFile, L"svchost.exe");
+    CHECK(at_start);
 }
 
 int main(int argc, char **argv)
@@ -907,6 +915,7 @@ int main(int argc, char **argv)
         fflush(stdout);
         return !ok;
     }
+    start_snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)NAME, service_main }, { NULL, NULL } };
     CHECK(!StartServiceCtrlDispatcherW(table) && GetLastError() == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT);   /* not started by the SCM */
 

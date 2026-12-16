@@ -1355,8 +1355,9 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
 }
 /* The standard services that always run live in one real svchost.exe per prefix (Windows' svchost groups, shared): the
  * PID their status reports (bug: invented ones, 900 + 4n, that no process had: an anti-cheat opening a service's
- * process found none). Started by the first query of such a status, it holds svchost.lock, locked by its starter and
- * inherited, for its life and ends with the session (tt_svchost_main); svchost.pid names it. */
+ * process found none). Started at the start of a session's process (tt_services_process_start) or by the first query
+ * of such a status, it holds svchost.lock, locked by its starter and inherited, for its life and ends with the session
+ * (tt_svchost_main); svchost.pid names it. */
 constexpr char SHARED_HOST_CMD[] = "C:\\windows\\system32\\svchost.exe -k netsvcs -p", SHARED_HOST_SVC[] = "netsvcs";
 static DWORD shared_host_running(int lock)
 {
@@ -1399,6 +1400,15 @@ static DWORD shared_host_pid(void)
     start = pid ? tt_proc_start((pid_t)pid) : 0;
     if (!pid) retry_at = tt_monotonic_100ns() + 5 * 10000000ull;
     return pid;
+}
+/* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
+ * program of the session, so their host is in every process list a program takes. Bug: started by the first service
+ * query, it appeared mid-run although its CreateTime (proclist.cpp session0_create_time) predates the program and the
+ * lists that lacked it, as a hidden process does (AION 2 NCGuard: Win32_Service in its sweep, E0000015 at the next scan).
+ * Cost once it runs: an open, two flocks and a pid file read. */
+void tt_services_process_start(void)
+{
+    if (!tt_service_name && !tt_session0) shared_host_pid();
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
