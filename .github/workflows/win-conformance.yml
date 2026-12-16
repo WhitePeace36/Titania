@@ -69,6 +69,8 @@ jobs:
       - run: pacman -Sy --noconfirm --needed git >/dev/null
       - uses: actions/checkout@v4
       - run: .github/ci/arch-setup.sh
+      - name: run_winetest.py selftest (WINETEST_ENV still matches gen/wtest/run.py)
+        run: python3 -I tools/win_probe/run_winetest.py --selftest
       - name: make conformance-bins
         env:
           ARCH: ${{ matrix.arch }}

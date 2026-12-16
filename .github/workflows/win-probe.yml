@@ -161,7 +161,13 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           # keep win-conformance.yml's conformance/ (the rest of the branch is this run's)
-          git fetch -q --depth=1 origin win-probe-results && git checkout FETCH_HEAD -- conformance 2>/dev/null
+          # (set +e: a failed fetch must stop here, or the force-push below would drop conformance/)
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results || { echo "::error::git fetch failed"; exit 1; }
+              git checkout FETCH_HEAD -- conformance 2>/dev/null
+          fi
           git add .
           git commit -m "win-oracle results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
           git push --force origin HEAD:refs/heads/win-probe-results 2>&1

@@ -3,7 +3,8 @@
 .github/workflows/win-conformance.yml. Standard library only.
 
   run_winetest.py --units units.tsv --bins DIR --out DIR [--shard I/N] [--timeout 120]
-  run_winetest.py --selftest      (runs anywhere: sharding, unit list, run loop with a mock unit, summary)
+  run_winetest.py --selftest      (Linux, in the bins job: WINETEST_ENV drift, sharding, unit list, run loop with
+                                   mock units, summary)
 
 units.tsv: test <tab> unit <tab> exe (relative to --bins), from "conformance.py units". Units run one at a time: they
 share the clipboard, focus and HKCU. Each one runs in a fresh %TEMP%\\wt\\<n> with gen/wtest/run.py's WINETEST_ENV.
@@ -106,6 +107,8 @@ def run(a):
     bad = sum(r[2] != '0' for r in rows)
     print('shard %s: %d units ran, %d exit non-zero or time out, %d did not start' % (
         a.shard, len(rows), bad, len(units) - len(rows)))
+    if len(rows) < len(units):    # e.g. Defender quarantined an exe: the job must not look green (artifacts still upload)
+        sys.exit('shard %s: %d units did not start' % (a.shard, len(units) - len(rows)))
 
 
 def write_summary(path, rows):
@@ -165,6 +168,16 @@ def selftest():
             ['titania/kernel32', 'slow', 'timeout']], summary
         with open(os.path.join(out, 'session-0.txt')) as f:
             assert f.read().startswith('session ')
+        with open(tsv, 'w') as f:    # with one unit that cannot start, run() exits non-zero after the others
+            f.write('ntdll\tgone\tntdll/missing.exe\nntdll\tu0\tntdll/ntdll_test.exe\n')
+        try:
+            run(argparse.Namespace(units=tsv, bins=bins, out=out, shard='0/1', timeout=2))
+        except SystemExit as e:
+            assert e.code and 'did not start' in str(e.code), e.code
+        else:
+            raise AssertionError('a unit that did not start left the shard green')
+        with open(os.path.join(out, 'summary-0.tsv')) as f:
+            assert [l.split('\t')[:3] for l in f if not l.startswith('#')] == [['ntdll', 'u0', '0']]
     print('selftest ok')
 
 
