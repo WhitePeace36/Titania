@@ -610,6 +610,10 @@ struct LANA_ENUM_ {
 static_assert(sizeof(LANA_ENUM_) == 256);
 
 enum : UCHAR {
+    NCBCALL_      = 0x10,
+    NCBHANGUP_    = 0x12,
+    NCBSEND_      = 0x14,
+    NCBRECV_      = 0x15,
     NCBADDNAME_   = 0x30,
     NCBDELNAME_   = 0x31,
     NCBRESET_     = 0x32,
@@ -624,15 +628,17 @@ enum : UCHAR {
     NRC_BUFLEN_   = 0x01,
     NRC_ILLCMD_   = 0x03,
     NRC_CMDTMO_   = 0x05,
+    NRC_BADDR_    = 0x07,
+    NRC_SNUMOUT_  = 0x08,
     NRC_NORES_    = 0x09,
+    NRC_CMDCAN_   = 0x0B,
     NRC_DUPNAME_  = 0x0D,
     NRC_NAMTFUL_  = 0x0E,
+    NRC_NOCALL_   = 0x14,
     NRC_NOWILD_   = 0x15,
     NRC_NAMERR_   = 0x17,
     NRC_BRIDGE_   = 0x23,
     NRC_CANOCCR_  = 0x24,
-    NRC_CMDCAN_   = 0x26,
-    NRC_BADDR_    = 0x36,
     NRC_PENDING_  = 0xFF,
 };
 
@@ -1005,6 +1011,7 @@ struct NetState {
     std::vector<UseRec> uses;
     std::vector<SchedJobRec> jobs;
     std::vector<std::vector<NbNameRec>> nb_names;
+    std::vector<void *> dc_ctxs;   /* live DsGetDcOpen contexts */
     std::vector<std::u16string> server_aliases;
     std::vector<std::u16string> emulated_names;
     std::u16string server_comment;
@@ -4554,6 +4561,17 @@ static WINAPI DWORD tt_DsEnumerateDomainTrustsA(LPSTR server, ULONG flags, void 
     return ERR_NO_LOGON_SERVERS_;
 }
 
+/* DsGetDcOpen context: a heap block whose address is the handle, so DsGetDcNext/DsGetDcClose see only live ones */
+static HANDLE dc_ctx_open()
+{
+    void *h = malloc(1);
+    if (!h) return nullptr;
+    auto &st = net_state();
+    tt::ScopedLock lk(st.mu);
+    st.dc_ctxs.push_back(h);
+    return h;
+}
+
 static WINAPI DWORD tt_DsGetDcOpenW(LPCWSTR dns_name, ULONG option_flags, LPCWSTR site_name,
     void *domain_guid, LPCWSTR dns_forest_name, ULONG dc_flags, HANDLE *ret_ctx)
 {
@@ -4565,7 +4583,8 @@ static WINAPI DWORD tt_DsGetDcOpenW(LPCWSTR dns_name, ULONG option_flags, LPCWST
     if (!read_guest_wstr(dns_name, dns, 256) || !read_guest_wstr(site_name, tmp, 256) ||
         !read_guest_wstr(dns_forest_name, tmp, 256)) return ERROR_NOACCESS;
     if (dns.empty()) return ERROR_INVALID_PARAMETER;
-    *ret_ctx = (HANDLE)(uintptr_t)0xDC01u;
+    *ret_ctx = dc_ctx_open();
+    if (!*ret_ctx) return ERROR_NOT_ENOUGH_MEMORY;
     return NERR_Success_;
 }
 
@@ -4580,7 +4599,8 @@ static WINAPI DWORD tt_DsGetDcOpenA(LPCSTR dns_name, ULONG option_flags, LPCSTR 
     if (!read_guest_astr(dns_name, dns, 256) || !read_guest_astr(site_name, tmp, 256) ||
         !read_guest_astr(dns_forest_name, tmp, 256)) return ERROR_NOACCESS;
     if (dns.empty()) return ERROR_INVALID_PARAMETER;
-    *ret_ctx = (HANDLE)(uintptr_t)0xDC01u;
+    *ret_ctx = dc_ctx_open();
+    if (!*ret_ctx) return ERROR_NOT_ENOUGH_MEMORY;
     tt_set_last_error(0);
     return NERR_Success_;
 }
@@ -5079,6 +5099,10 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
         }
     } else if (cmd == NCBCANCEL_) {
         rc = NRC_CANOCCR_;
+    } else if (cmd == NCBCALL_) {
+        rc = NRC_NOCALL_;   /* no NetBIOS-over-TCP transport: no remote name ever answers */
+    } else if (cmd == NCBHANGUP_ || cmd == NCBSEND_ || cmd == NCBRECV_) {
+        rc = NRC_SNUMOUT_;  /* a call never connects, so no local session number is valid */
     } else {
         immediate_reject = true;
     }
@@ -5989,6 +6013,26 @@ DWORD server_enum_ex(LPCWSTR servername, DWORD level, LPBYTE *bufptr, DWORD pref
     return tt_NetServerEnumEx(servername, level, bufptr, prefmaxlen, entriesread, totalentries, servertype, domain, first_name);
 }
 UCHAR netbios_call(void *pncb) { return tt_Netbios(static_cast<NCB_ *>(pncb)); }
+DWORD netbios_api_status(DWORD nb_status) { return tt_NetpNetBiosStatusToApiStatus(nb_status); }
+
+bool dc_ctx_valid(HANDLE ctx)
+{
+    auto &st = net_state();
+    tt::ScopedLock lk(st.mu);
+    return ctx && std::find(st.dc_ctxs.begin(), st.dc_ctxs.end(), ctx) != st.dc_ctxs.end();
+}
+
+void dc_ctx_close(HANDLE ctx)
+{
+    {
+        auto &st = net_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = std::find(st.dc_ctxs.begin(), st.dc_ctxs.end(), ctx);
+        if (!ctx || it == st.dc_ctxs.end()) return;   /* not ours (or already closed): nothing to free */
+        st.dc_ctxs.erase(it);
+    }
+    free(ctx);
+}
 
 } // namespace tt_netapi
 

@@ -2373,13 +2373,13 @@ static WINAPI DWORD tt_DsGetDcNext(HANDLE ctx, PULONG sock_addr_count, void **so
     if (sock_addr_count) *sock_addr_count = 0;
     if (sock_addrs) *sock_addrs = nullptr;
     if (dns_host_name) *dns_host_name = nullptr;
-    if (!ctx) return ERROR_INVALID_HANDLE;
-    return ERROR_NO_MORE_ITEMS;
+    if (!dc_ctx_valid(ctx)) return ERROR_INVALID_HANDLE;
+    return ERROR_NO_MORE_ITEMS;   /* not domain-joined: the DC list is empty */
 }
 
 static WINAPI void tt_DsGetDcClose(HANDLE ctx)
 {
-    (void)ctx;
+    dc_ctx_close(ctx);
 }
 
 static WINAPI LONG tt_NetEnumerateTrustedDomains(LPWSTR server_name, LPWSTR *domain_names)
@@ -2690,7 +2690,11 @@ static WINAPI DWORD tt_NetpNtStatusToApiStatus(LONG nt_status)
     case 0xC00000DFu: return ERR_NO_SUCH_DOMAIN_;
     case 0xC0000034u: return ERROR_FILE_NOT_FOUND;
     case 0xC0000005u: return ERROR_NOACCESS;
-    default:          return ERR_GEN_FAILURE_;
+    default: {        /* Windows maps the rest like RtlNtStatusToDosError */
+        static void *slot;
+        auto fn = (ULONG (WINAPI *)(LONG))tt_cached_builtin(&slot, "ntdll", "RtlNtStatusToDosError");
+        return fn ? (DWORD)fn(nt_status) : (DWORD)ERR_GEN_FAILURE_;
+    }
     }
 }
 
@@ -3002,7 +3006,7 @@ static WINAPI DWORD tt_NetpNetBiosReset(DWORD lana_num)
     NCB_ ncb{};
     ncb.ncb_command = 0x32; /* NCBRESET */
     ncb.ncb_lana_num = (UCHAR)(lana_num & 0xFF);
-    return (netbios_call(&ncb) == 0) ? (DWORD)NERR_Success_ : (DWORD)ERR_GEN_FAILURE_;
+    return netbios_api_status(netbios_call(&ncb));
 }
 
 static WINAPI DWORD tt_NetpNetBiosAddName(LPSTR name, DWORD lana_num, UCHAR *name_num_out)
@@ -3015,7 +3019,7 @@ static WINAPI DWORD tt_NetpNetBiosAddName(LPSTR name, DWORD lana_num, UCHAR *nam
     memcpy(ncb.ncb_name, name, 16);
     UCHAR rc = netbios_call(&ncb);
     if (rc == 0 && name_num_out) *name_num_out = ncb.ncb_num;
-    return (rc == 0) ? (DWORD)NERR_Success_ : (DWORD)ERR_GEN_FAILURE_;
+    return netbios_api_status(rc);
 }
 
 static WINAPI DWORD tt_NetpNetBiosDelName(LPSTR name, DWORD lana_num)
@@ -3025,8 +3029,7 @@ static WINAPI DWORD tt_NetpNetBiosDelName(LPSTR name, DWORD lana_num)
     ncb.ncb_command = 0x31; /* NCBDELNAME */
     ncb.ncb_lana_num = (UCHAR)(lana_num & 0xFF);
     memcpy(ncb.ncb_name, name, 16);
-    UCHAR rc = netbios_call(&ncb);
-    return (rc == 0) ? (DWORD)NERR_Success_ : (DWORD)ERR_GEN_FAILURE_;
+    return netbios_api_status(netbios_call(&ncb));
 }
 
 static WINAPI DWORD tt_NetpNetBiosGetAdapterNumbers(LPVOID lana_enum, DWORD buf_len)
@@ -3037,8 +3040,7 @@ static WINAPI DWORD tt_NetpNetBiosGetAdapterNumbers(LPVOID lana_enum, DWORD buf_
     ncb.ncb_command = 0x37; /* NCBENUM */
     ncb.ncb_buffer = (LPBYTE)lana_enum;
     ncb.ncb_length = 256;
-    UCHAR rc = netbios_call(&ncb);
-    return (rc == 0) ? (DWORD)NERR_Success_ : (DWORD)ERR_GEN_FAILURE_;
+    return netbios_api_status(netbios_call(&ncb));
 }
 
 static WINAPI DWORD tt_NetpNetBiosCall(DWORD lana_num, LPSTR name, LPSTR call_name, UCHAR *lsn_out)
@@ -3046,45 +3048,113 @@ static WINAPI DWORD tt_NetpNetBiosCall(DWORD lana_num, LPSTR name, LPSTR call_na
     if (lsn_out && !tt_mem_writable(lsn_out, sizeof(UCHAR))) return ERROR_NOACCESS;
     if (name && !tt_mem_readable(name, 16)) return ERROR_NOACCESS;
     if (call_name && !tt_mem_readable(call_name, 16)) return ERROR_NOACCESS;
-    (void)lana_num;
     if (lsn_out) *lsn_out = 0;
-    return ERR_BAD_NETPATH_;
+    NCB_ ncb{};
+    ncb.ncb_command = 0x10; /* NCBCALL */
+    ncb.ncb_lana_num = (UCHAR)(lana_num & 0xFF);
+    if (name) memcpy(ncb.ncb_name, name, 16);
+    if (call_name) memcpy(ncb.ncb_callname, call_name, 16);
+    UCHAR rc = netbios_call(&ncb);
+    if (rc == 0 && lsn_out) *lsn_out = ncb.ncb_lsn;
+    return netbios_api_status(rc);
+}
+
+/* one session command on (lana, lsn) through Netbios, as Windows' helpers do */
+static DWORD netbios_session_cmd(UCHAR cmd, DWORD lana_num, DWORD lsn, LPSTR buf, DWORD len, DWORD *done)
+{
+    NCB_ ncb{};
+    ncb.ncb_command = cmd;
+    ncb.ncb_lana_num = (UCHAR)(lana_num & 0xFF);
+    ncb.ncb_lsn = (UCHAR)(lsn & 0xFF);
+    ncb.ncb_buffer = (LPBYTE)buf;
+    ncb.ncb_length = (WORD)len;
+    UCHAR rc = netbios_call(&ncb);
+    if (done) *done = rc == 0 ? ncb.ncb_length : 0;
+    return netbios_api_status(rc);
 }
 
 static WINAPI DWORD tt_NetpNetBiosHangup(DWORD lana_num, DWORD lsn)
 {
-    (void)lana_num; (void)lsn;
-    return NERR_Success_;
+    return netbios_session_cmd(0x12 /* NCBHANGUP */, lana_num, lsn, nullptr, 0, nullptr);
 }
 
 static WINAPI DWORD tt_NetpNetBiosSend(DWORD lana_num, DWORD lsn, LPSTR buf, DWORD len)
 {
-    (void)lana_num; (void)lsn;
+    if (len > 0xFFFF) return ERROR_INVALID_PARAMETER;   /* ncb_length is a WORD */
     if (len > 0 && (!buf || !tt_mem_readable(buf, len))) return buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
-    return ERR_BAD_NETPATH_;
+    return netbios_session_cmd(0x14 /* NCBSEND */, lana_num, lsn, buf, len, nullptr);
 }
 
 static WINAPI DWORD tt_NetpNetBiosReceive(DWORD lana_num, DWORD lsn, LPSTR buf, DWORD len, DWORD flags, LPDWORD received)
 {
-    (void)lana_num; (void)lsn; (void)flags;
+    (void)flags;
     if (received && !tt_mem_writable(received, sizeof(DWORD))) return ERROR_NOACCESS;
     if (received) *received = 0;
+    if (len > 0xFFFF) return ERROR_INVALID_PARAMETER;
     if (len > 0 && (!buf || !tt_mem_writable(buf, len))) return buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
-    return ERR_BAD_NETPATH_;
+    return netbios_session_cmd(0x15 /* NCBRECV */, lana_num, lsn, buf, len, received);
 }
 
 /* Netp security/privilege/debug helpers */
-static WINAPI LONG tt_NetpAccessCheck(LPVOID sd, DWORD desired_access, LPVOID generic_mapping)
+
+/* Checks the token of the client the caller impersonates (NtOpenThreadToken as self): without one,
+ * ERROR_NO_TOKEN; an access check that fails to grant is ERROR_ACCESS_DENIED */
+static WINAPI DWORD tt_NetpAccessCheck(LPVOID sd, DWORD desired_access, LPVOID generic_mapping)
 {
-    (void)sd; (void)desired_access; (void)generic_mapping;
-    return 0; /* STATUS_SUCCESS */
+    static void *s_open, *s_check, *s_close;
+    auto open_tok = (LONG (WINAPI *)(HANDLE, DWORD, BOOLEAN, HANDLE *))tt_cached_builtin(&s_open, "ntdll", "NtOpenThreadToken");
+    auto check = (LONG (WINAPI *)(LPVOID, HANDLE, DWORD, LPVOID, LPVOID, ULONG *, DWORD *, LONG *))
+        tt_cached_builtin(&s_check, "ntdll", "NtAccessCheck");
+    auto close_h = (LONG (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "ntdll", "NtClose");
+    if (!open_tok || !check || !close_h) return ERR_GEN_FAILURE_;
+    HANDLE tok = nullptr;
+    LONG st = open_tok((HANDLE)(LONG_PTR)-2 /* NtCurrentThread */, 0x0008 /* TOKEN_QUERY */, TRUE, &tok);
+    if (st < 0) return tt_NetpNtStatusToApiStatus(st);
+    alignas(8) BYTE privs[512];
+    ULONG priv_len = sizeof privs;
+    DWORD granted = 0;
+    LONG access_status = 0;
+    st = check(sd, tok, desired_access, generic_mapping, privs, &priv_len, &granted, &access_status);
+    close_h(tok);
+    if (st < 0) return tt_NetpNtStatusToApiStatus(st);
+    return access_status < 0 ? (DWORD)ERROR_ACCESS_DENIED : (DWORD)NERR_Success_;
 }
 
-static WINAPI LONG tt_NetpAccessCheckAndAudit(LPCWSTR subsystem, LPCWSTR object_type, LPVOID sd,
+static void init_ustr(LSA_UNICODE_STRING_ &u, const std::u16string &s)
+{
+    u.Length = (USHORT)(s.size() * sizeof(WCHAR));
+    u.MaximumLength = u.Length;
+    u.Buffer = (WCHAR *)s.c_str();
+}
+
+/* An RPC server routine: impersonates the RPC client for NtAccessCheckAndAuditAlarm and reverts; outside an
+ * RPC call RpcImpersonateClient's error (RPC_S_NO_CALL_ACTIVE) is the answer */
+static WINAPI DWORD tt_NetpAccessCheckAndAudit(LPCWSTR subsystem, LPCWSTR object_type, LPVOID sd,
     DWORD desired_access, LPVOID generic_mapping)
 {
-    (void)subsystem; (void)object_type; (void)sd; (void)desired_access; (void)generic_mapping;
-    return 0; /* STATUS_SUCCESS */
+    std::u16string sub, type, none;
+    if (!read_guest_wstr(subsystem, sub, 0x7FFE) || !read_guest_wstr(object_type, type, 0x7FFE)) return ERROR_NOACCESS;
+    static void *s_imp, *s_rev, *s_check;
+    auto imp = (LONG (WINAPI *)(void *))tt_cached_builtin(&s_imp, "rpcrt4", "RpcImpersonateClient");
+    auto rev = (LONG (WINAPI *)(void))tt_cached_builtin(&s_rev, "rpcrt4", "RpcRevertToSelf");
+    auto check = (LONG (WINAPI *)(const LSA_UNICODE_STRING_ *, HANDLE, const LSA_UNICODE_STRING_ *, const LSA_UNICODE_STRING_ *,
+                                  LPVOID, DWORD, LPVOID, BOOLEAN, DWORD *, LONG *, BOOLEAN *))
+        tt_cached_builtin(&s_check, "ntdll", "NtAccessCheckAndAuditAlarm");
+    if (!imp || !rev || !check) return ERR_GEN_FAILURE_;
+    LONG rpc = imp(nullptr);
+    if (rpc != 0) return (DWORD)rpc;
+    LSA_UNICODE_STRING_ usub, utype, uname;
+    init_ustr(usub, sub);
+    init_ustr(utype, type);
+    init_ustr(uname, none);
+    DWORD granted = 0;
+    LONG access_status = 0;
+    BOOLEAN on_close = FALSE;
+    LONG st = check(&usub, nullptr, &utype, &uname, sd, desired_access, generic_mapping, FALSE,
+                    &granted, &access_status, &on_close);
+    rev();
+    if (st < 0) return tt_NetpNtStatusToApiStatus(st);
+    return access_status < 0 ? tt_NetpNtStatusToApiStatus(access_status) : (DWORD)NERR_Success_;
 }
 
 static WINAPI LONG tt_NetpCreateSecurityObject(LPVOID ace_data, DWORD ace_count, LPVOID owner_sid,

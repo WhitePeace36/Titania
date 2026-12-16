@@ -10,6 +10,7 @@
 #include <dsgetdc.h>
 #include <nb30.h>
 #include <winnetwk.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1009,6 +1010,107 @@ static void test_mpr_wnet(void)
     if (mpr) FreeLibrary(mpr);
 }
 
+/* netutils session/security helpers and DsGetDc enumeration contexts (were fixed-result stubs) */
+static void test_netp_netbios_access_dcctx(void)
+{
+    HMODULE na = GetModuleHandleA("netapi32.dll");
+    DWORD (WINAPI *pHang)(DWORD, DWORD) = (void *)GetProcAddress(na, "NetpNetBiosHangup");
+    DWORD (WINAPI *pSend)(DWORD, DWORD, LPSTR, DWORD) = (void *)GetProcAddress(na, "NetpNetBiosSend");
+    DWORD (WINAPI *pRecv)(DWORD, DWORD, LPSTR, DWORD, DWORD, LPDWORD) = (void *)GetProcAddress(na, "NetpNetBiosReceive");
+    DWORD (WINAPI *pReset)(DWORD) = (void *)GetProcAddress(na, "NetpNetBiosReset");
+    DWORD (WINAPI *pCall)(DWORD, LPSTR, LPSTR, UCHAR *) = (void *)GetProcAddress(na, "NetpNetBiosCall");
+    DWORD (WINAPI *pDel)(LPSTR, DWORD) = (void *)GetProcAddress(na, "NetpNetBiosDelName");
+    DWORD (WINAPI *pNt2Api)(LONG) = (void *)GetProcAddress(na, "NetpNtStatusToApiStatus");
+    DWORD (WINAPI *pAc)(PSECURITY_DESCRIPTOR, DWORD, PGENERIC_MAPPING) = (void *)GetProcAddress(na, "NetpAccessCheck");
+    DWORD (WINAPI *pAcAudit)(LPCWSTR, LPCWSTR, PSECURITY_DESCRIPTOR, DWORD, PGENERIC_MAPPING) =
+        (void *)GetProcAddress(na, "NetpAccessCheckAndAudit");
+    DWORD (WINAPI *pDcOpen)(LPCWSTR, ULONG, LPCWSTR, GUID *, LPCWSTR, ULONG, HANDLE *) = (void *)GetProcAddress(na, "DsGetDcOpenW");
+    DWORD (WINAPI *pDcNext)(HANDLE, PULONG, void **, LPWSTR *) = (void *)GetProcAddress(na, "DsGetDcNextW");
+    void (WINAPI *pDcClose)(HANDLE) = (void *)GetProcAddress(na, "DsGetDcCloseW");
+    CHECK(pHang && pSend && pRecv && pReset && pCall && pDel && pNt2Api && pAc && pAcAudit && pDcOpen && pDcNext && pDcClose);
+    if (!(pHang && pSend && pRecv && pReset && pCall && pDel && pNt2Api && pAc && pAcAudit && pDcOpen && pDcNext && pDcClose)) return;
+
+    /* NetBIOS: no session is ever connected -> NRC_SNUMOUT / NRC_NOCALL, mapped by NetpNetBiosStatusToApiStatus */
+    LANA_ENUM le;
+    NCB ncb;
+    memset(&le, 0, sizeof(le));
+    memset(&ncb, 0, sizeof(ncb));
+    ncb.ncb_command = NCBENUM;
+    ncb.ncb_buffer = (PUCHAR)&le;
+    ncb.ncb_length = sizeof(le);
+    CHECK(Netbios(&ncb) == NRC_GOODRET && le.length >= 1);
+    UCHAR lana = le.lana[0];
+    memset(&ncb, 0, sizeof(ncb));
+    ncb.ncb_command = NCBHANGUP;
+    ncb.ncb_lana_num = lana;
+    ncb.ncb_lsn = 1;
+    CHECK(Netbios(&ncb) == NRC_SNUMOUT && ncb.ncb_retcode == NRC_SNUMOUT);
+    memset(&ncb, 0, sizeof(ncb));
+    ncb.ncb_command = NCBCALL;
+    ncb.ncb_lana_num = lana;
+    memcpy(ncb.ncb_callname, "NO_SUCH_PEER    ", 16);
+    memcpy(ncb.ncb_name, "TT_CALLER       ", 16);
+    CHECK(Netbios(&ncb) == NRC_NOCALL);
+    CHECK(Netbios(NULL) == NRC_BADDR);
+
+    char buf[8] = "abcd";
+    DWORD got = 77;
+    CHECK(pHang(lana, 1) == ERROR_INVALID_HANDLE);
+    CHECK(pHang(250, 1) == ERROR_INVALID_PARAMETER);             /* NRC_BRIDGE */
+    CHECK(pSend(lana, 1, buf, 4) == ERROR_INVALID_HANDLE);
+    CHECK(pSend(lana, 1, NULL, 4) == ERROR_INVALID_PARAMETER);
+    CHECK(pSend(lana, 1, buf, 0x10000) == ERROR_INVALID_PARAMETER);
+    CHECK(pRecv(lana, 1, buf, sizeof(buf), 0, &got) == ERROR_INVALID_HANDLE && got == 0);
+    CHECK(pReset(250) == ERROR_INVALID_PARAMETER);
+    UCHAR lsn = 9;
+    CHECK(pCall(lana, "TT_CALLER       ", "NO_SUCH_PEER    ", &lsn) == ERROR_BAD_NETPATH && lsn == 0);   /* NRC_NOCALL */
+    CHECK(pCall(250, "TT_CALLER       ", "NO_SUCH_PEER    ", &lsn) == ERROR_INVALID_PARAMETER);
+    CHECK(pDel("TT_NOT_ADDED    ", lana) == ERROR_INVALID_NAME);  /* NRC_NAMERR */
+
+    /* NetpNtStatusToApiStatus: unlisted codes map like RtlNtStatusToDosError */
+    CHECK(pNt2Api((LONG)0xC000007Cu) == ERROR_NO_TOKEN);
+    CHECK(pNt2Api((LONG)0xC0000001u) == ERROR_GEN_FAILURE);
+    CHECK(pNt2Api((LONG)0xC0000022u) == ERROR_ACCESS_DENIED);
+
+    /* NetpAccessCheck: the impersonated client's token decides */
+    GENERIC_MAPPING map = { 0x1, 0x2, 0x4, 0x7 };
+    PSECURITY_DESCRIPTOR sd_read = NULL, sd_null_dacl = NULL, sd_empty = NULL;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:WDG:WDD:(A;;0x1;;;WD)", SDDL_REVISION_1, &sd_read, NULL));
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:WDG:WDD:NO_ACCESS_CONTROL", SDDL_REVISION_1, &sd_null_dacl, NULL));
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:WDG:WDD:", SDDL_REVISION_1, &sd_empty, NULL));
+    CHECK(pAc(sd_read, 0x1, &map) == ERROR_NO_TOKEN);             /* not impersonating */
+    CHECK(ImpersonateSelf(SecurityImpersonation));
+    CHECK(pAc(sd_read, 0x1, &map) == NERR_Success);
+    CHECK(pAc(sd_read, GENERIC_READ, &map) == ERROR_GENERIC_NOT_MAPPED);   /* NtAccessCheck wants mapped rights */
+    CHECK(pAc(sd_read, 0x2, &map) == ERROR_ACCESS_DENIED);
+    CHECK(pAc(sd_null_dacl, 0x7, &map) == NERR_Success);
+    CHECK(pAc(sd_empty, 0x1, &map) == ERROR_ACCESS_DENIED);
+    CHECK(pAc(NULL, 0x1, &map) != NERR_Success);
+    CHECK(RevertToSelf());
+    /* NetpAccessCheckAndAudit impersonates the RPC client: outside an RPC call it cannot */
+    CHECK(pAcAudit(L"Titania", L"Test", sd_read, 0x1, &map) == RPC_S_NO_CALL_ACTIVE);
+    CHECK(pAcAudit(NULL, NULL, sd_empty, 0x1, &map) == RPC_S_NO_CALL_ACTIVE);
+    LocalFree(sd_read);
+    LocalFree(sd_null_dacl);
+    LocalFree(sd_empty);
+
+    /* DsGetDcOpen hands out a real context; Next/Close accept only live ones */
+    HANDLE ctx = NULL, ctx2 = NULL;
+    LPWSTR host = (LPWSTR)1;
+    ULONG naddr = 5;
+    CHECK(pDcOpen(L"example.invalid", 0, NULL, NULL, NULL, 0, &ctx) == NERR_Success && ctx != NULL);
+    CHECK(pDcOpen(L"example.invalid", 0, NULL, NULL, NULL, 0, &ctx2) == NERR_Success && ctx2 != NULL && ctx2 != ctx);
+    CHECK(pDcNext(ctx, &naddr, NULL, &host) == ERROR_NO_MORE_ITEMS && naddr == 0 && host == NULL);
+    pDcClose(ctx);
+    CHECK(pDcNext(ctx2, NULL, NULL, NULL) == ERROR_NO_MORE_ITEMS);
+    CHECK(pDcNext(NULL, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);
+    CHECK(pDcNext((HANDLE)(ULONG_PTR)0xDC01, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);
+    pDcClose(ctx2);
+    CHECK(pDcNext(ctx2, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);
+    pDcClose(NULL);
+    pDcClose(ctx2);                                                /* double close: ignored */
+}
+
 int main(void)
 {
     test_netapi_buffer();
@@ -1016,6 +1118,7 @@ int main(void)
     test_shares_uses_sessions_files();
     test_users_groups_localgroups();
     test_dc_dav_sched_netbios_internal();
+    test_netp_netbios_access_dcctx();
     test_mpr_wnet();
 
     if (fails) {

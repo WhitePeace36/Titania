@@ -242,6 +242,9 @@ DWORD buf_free(LPVOID buffer);
 DWORD server_enum_ex(LPCWSTR servername, DWORD level, LPBYTE *bufptr, DWORD prefmaxlen,
     LPDWORD entriesread, LPDWORD totalentries, DWORD servertype, LPCWSTR domain, LPCWSTR first_name);
 UCHAR netbios_call(void *pncb);
+DWORD netbios_api_status(DWORD nb_status);   /* NetpNetBiosStatusToApiStatus */
+bool  dc_ctx_valid(HANDLE ctx);              /* a live DsGetDcOpen context */
+void  dc_ctx_close(HANDLE ctx);
 
 /* Shared implementations defined in src/netapi32_ext.cpp, referenced by srvcli/netapi32/netutils */
 DWORD name_validate_impl(LPCWSTR name, DWORD name_type, DWORD flags);
