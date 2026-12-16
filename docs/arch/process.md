@@ -240,7 +240,9 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   a fault itself (Denuvo's) leaves no "dispatching exception" line, so with TITANIA_DEBUG the fault handler logs
   each one it sends there (`log_icb_fault`, once per code and address in the process, the first 256; not single steps
   or execute faults whose fetched address is the program's PAGE_NOACCESS/reserved memory, which is code decrypted on
-  demand, also when the instruction starts on the page before). Not covered:
+  demand, also when the instruction starts on the page before); an execute fault also names `[rsp]`, who jumped
+  there. With TITANIA_DEBUG the loader also logs the first Win32 call of each site that goes through a program's hook
+  on an ntdll export (`tt_ntdll_hooked_slow`: the export, the hook's first bytes and its jmp target). Not covered:
   KiUserCallbackDispatcher, Win32 functions (no system calls inside the runtime), NtRaiseException (no kernel
   round trip), the main thread's start, r10 of a stub copy outside ntdll (ntdll's own stub), the Rip a hook on
   NtContinue sees for a thread start (`tt_instr_kiuser_resume` in the host binary, not RtlUserThreadStart; the

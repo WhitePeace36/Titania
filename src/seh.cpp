@@ -2679,9 +2679,22 @@ static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret
  * and execute faults on the program's PAGE_NOACCESS or reserved memory (code decrypted on demand, thousands), judged by
  * the fetched address: an instruction that starts on a decrypted page runs into the next one.
  * Bug: judged by the pc, those straddling fetches (211) and the same trampoline faults on each new thread (68) used up
- * the lines 300 ms before ARC Raiders' crash. Async-signal-safe. */
+ * the lines 300 ms before ARC Raiders' crash. An execute fault also names [rsp], who jumped there: ARC Raiders' crash
+ * was a jump to a manually mapped module's base, the caller unknown. Async-signal-safe. */
 enum { TT_ICB_LOG_LINES = 256 };
-static void log_icb_fault(const EXCEPTION_RECORD *rec, const void *cb)
+static size_t append_code_addr(char *buf, size_t n, size_t p, uintptr_t a)   /* " 0x<a> (<module>+0x<offset>)" or host */
+{
+    tt::module_loc loc = tt::locate_module_by_addr_signal((const void *)a);
+    if (!loc.found) return append_host_addr(buf, n, p, a);
+    p = crash_append_str(buf, n, p, " 0x");
+    p = crash_append_hex(buf, n, p, a);
+    p = crash_append_str(buf, n, p, " (");
+    p = crash_append_str(buf, n, p, loc.name);
+    p = crash_append_str(buf, n, p, "+0x");
+    p = crash_append_hex(buf, n, p, (uint64_t)(a - (uintptr_t)loc.base));
+    return crash_append_str(buf, n, p, ")");
+}
+static void log_icb_fault(const EXCEPTION_RECORD *rec, uintptr_t rsp, const void *cb)
 {
     static uint64_t seen[TT_ICB_LOG_LINES];
     static int full;
@@ -2700,20 +2713,16 @@ static void log_icb_fault(const EXCEPTION_RECORD *rec, const void *cb)
     p = crash_append_str(buf, sizeof buf, p, "exception 0x");
     p = crash_append_hex(buf, sizeof buf, p, rec->ExceptionCode);
     p = crash_append_str(buf, sizeof buf, p, " at");
-    tt::module_loc loc = tt::locate_module_by_addr_signal((const void *)pc);
-    if (loc.found) {
-        p = crash_append_str(buf, sizeof buf, p, " 0x");
-        p = crash_append_hex(buf, sizeof buf, p, pc);
-        p = crash_append_str(buf, sizeof buf, p, " (");
-        p = crash_append_str(buf, sizeof buf, p, loc.name);
-        p = crash_append_str(buf, sizeof buf, p, "+0x");
-        p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(pc - (uintptr_t)loc.base));
-        p = crash_append_str(buf, sizeof buf, p, ")");
-    } else p = append_host_addr(buf, sizeof buf, p, pc);
+    p = append_code_addr(buf, sizeof buf, p, pc);
     if (av) {
         ULONG_PTR kind = rec->ExceptionInformation[0];
         p = crash_append_str(buf, sizeof buf, p, kind == 8 ? ", execute at 0x" : kind == 1 ? ", write to 0x" : ", read of 0x");
         p = crash_append_hex(buf, sizeof buf, p, (uint64_t)rec->ExceptionInformation[1]);
+        size_t ret;
+        if (kind == 8 && tt_peek_word((const size_t *)rsp, &ret)) {
+            p = crash_append_str(buf, sizeof buf, p, ", [rsp]");
+            p = append_code_addr(buf, sizeof buf, p, ret);
+        }
     }
     p = crash_append_str(buf, sizeof buf, p, ": to the instrumentation callback 0x");
     p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)cb);
@@ -3235,7 +3244,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)kued;
     if (cb && rec->ExceptionAddress != cb) {
-        if (__builtin_expect(tt_debug, 0)) log_icb_fault(rec, cb);
+        if (__builtin_expect(tt_debug, 0)) log_icb_fault(rec, (uintptr_t)ff->ctx.Rsp, cb);
         /* Windows x64 KiExceptionExit uses iretq (sets R10 = kued, RIP = cb; preserves RCX). */
         uc->uc_mcontext.gregs[REG_R10] = (greg_t)kued;
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)cb;

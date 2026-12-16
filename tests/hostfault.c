@@ -463,7 +463,8 @@ static DWORD WINAPI icb_thread(void *p) { (void)p; if (!setjmp(jb)) touch_noacce
 /* "icb": with TITANIA_DEBUG a fault the callback gets is logged once per address in the process, also when it repeats
  * or another thread has it (run_tests.sh greps the log); an execute fault on PAGE_NOACCESS memory (code decrypted on
  * demand, Denuvo) is not, also not for an instruction that starts on the executable page before it (bug: logged, as
- * its pc is there: 211 such lines used up the log before ARC Raiders' crash) */
+ * its pc is there: 211 such lines used up the log before ARC Raiders' crash); an execute fault on PAGE_READWRITE memory
+ * is, with [rsp], who jumped there (ARC Raiders: a jump to a module's base, the caller unknown) */
 static int icb_child(void)
 {
     struct { ULONG version, reserved; void *cb; } i = { 0, 0, (void *)icb };
@@ -471,6 +472,7 @@ static int icb_child(void)
     HANDLE t;
     DWORD old;
     int k;
+    char *rw;
     if (!VirtualProtect(noaccess + 0x6000, 0x1000, PAGE_EXECUTE_READWRITE, &old)) return 56;
     noaccess[0x6fff] = (char)0xB8;   /* mov eax, imm32: its immediate on the PAGE_NOACCESS page at +0x7000 */
     if (!sip || sip(GetCurrentProcess(), 40, &i, sizeof i)) return 58;
@@ -480,9 +482,12 @@ static int icb_child(void)
     if (!(t = CreateThread(NULL, 0, icb_thread, NULL, 0, NULL)) || WaitForSingleObject(t, 10000)) return 55;
     CloseHandle(t);
     if (!setjmp(jb)) ((void (*)(void))(noaccess + 0x4000))();
+    if (!(rw = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) return 53;
+    if (!setjmp(jb)) ((void (*)(void))rw)();   /* logged with [rsp]: the return address into this exe */
+    VirtualFree(rw, 0, MEM_RELEASE);
     if (!setjmp(jb)) ((void (*)(void))(noaccess + 0x6fff))();
     if (seen.ExceptionInformation[0] != 8 || seen.ExceptionInformation[1] != (ULONG_PTR)(noaccess + 0x7000) || seen_pc != (ULONG_PTR)(noaccess + 0x6fff)) return 54;
-    return veh_calls == 6 && icb_calls >= 6 ? 0 : 57;
+    return veh_calls == 7 && icb_calls >= 7 ? 0 : 57;
 }
 #endif
 int main(int argc, char **argv)

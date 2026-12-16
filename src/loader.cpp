@@ -994,6 +994,33 @@ __attribute__((noinline)) WINAPI void *tt_ntdll_export_in_image(void **slot, con
     }
     return fn;
 }
+/* TITANIA_DEBUG: the first Win32 call of each call site that goes through a program's hook on an ntdll export, with the
+ * hook's first bytes and where its jmp goes (ARC Raiders crashed on a jump to a hooking module's base right after
+ * a CreateFile, the export unknown). Once per slot (each site has its own), 64 sites. */
+static __attribute__((noinline)) void trace_hooked_route(void **slot, const char *name, const uint8_t *at)
+{
+    static void **seen[64];
+    for (void **&s : seen) {
+        void **v = __atomic_load_n(&s, __ATOMIC_RELAXED);
+        if (!v && __atomic_compare_exchange_n(&s, &v, slot, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+        if (v == slot) return;
+        if (&s == &seen[63]) return;   /* full */
+    }
+    uint8_t b[16] = {};   /* (fault-safe: a hook may sit at the end of a thunk) */
+    for (size_t i = 0; i < sizeof b; i += sizeof(size_t)) { size_t w = 0; tt_peek_word((const size_t *)(at + i), &w); memcpy(b + i, &w, sizeof w); }
+    size_t to = 0;
+    int32_t d; memcpy(&d, b + (b[0] == 0xE9 ? 1 : 2), 4);
+    if (b[0] == 0xE9) to = (size_t)(at + 5 + d);
+#ifdef __x86_64__
+    else if (b[0] == 0xFF && b[1] == 0x25 && !tt_peek_word((const size_t *)(at + 6 + d), &to)) to = 0;   /* jmp [rip + d] */
+    else if ((b[0] == 0x48 && b[1] == 0xB8) || (b[0] == 0x49 && b[1] == 0xBB)) memcpy(&to, b + 2, 8);   /* mov rax/r11, imm64; jmp */
+#else
+    else if (b[0] == 0xFF && b[1] == 0x25 && !tt_peek_word((const size_t *)(uintptr_t)(uint32_t)d, &to)) to = 0;   /* jmp [abs32] */
+#endif
+    tt_log("ntdll!%s is hooked at %p (%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x, to %p): Win32 calls go "
+           "through it\n", name, (const void *)at, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+           b[13], (void *)to);
+}
 __attribute__((noinline)) WINAPI void *tt_ntdll_hooked_slow(void **slot, const char *name)
 {
     if (!tt_thread_has_teb()) return nullptr;
@@ -1002,8 +1029,11 @@ __attribute__((noinline)) WINAPI void *tt_ntdll_hooked_slow(void **slot, const c
 #ifdef __x86_64__
     extern bool tt_syscall_stub_unchanged(const void *fn, const char *name);
     uint8_t *st = tt_ntdll_stubs();
-    if (st && (const uint8_t *)fn >= st && (const uint8_t *)fn < st + tt_syscall_stub_span(TT_STUBS_NTDLL))
-        return tt_syscall_stub_unchanged(fn, name) ? nullptr : fn;
+    if (st && (const uint8_t *)fn >= st && (const uint8_t *)fn < st + tt_syscall_stub_span(TT_STUBS_NTDLL)) {
+        if (tt_syscall_stub_unchanged(fn, name)) return nullptr;
+        if (__builtin_expect(tt_debug, 0)) trace_hooked_route(slot, name, (const uint8_t *)fn);
+        return fn;
+    }
     const uint8_t *b = (const uint8_t *)fn;
     if (is_builtin_thunk_head(b) && (b[NT_BODY_JMP] == 0xE8 || (b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25)))
         return nullptr;
@@ -1012,6 +1042,7 @@ __attribute__((noinline)) WINAPI void *tt_ntdll_hooked_slow(void **slot, const c
     if (is_builtin_thunk_head(b) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25)
         return nullptr;
 #endif
+    if (__builtin_expect(tt_debug, 0)) trace_hooked_route(slot, name, is_builtin_thunk_head(b) ? b + NT_BODY_JMP : b);   /* the body's jmp, or the head */
     return fn;
 }
 #ifdef __x86_64__
