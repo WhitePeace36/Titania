@@ -223,6 +223,15 @@ static void test_ntdll(void)
     }
     CHECK(pRtlQueryAtomInAtomTable(t, 0, NULL, NULL, NULL, NULL) == ST_INVALID_PARAMETER);
     CHECK(pRtlQueryAtomInAtomTable(t, 0xC999, NULL, NULL, NULL, NULL) == ST_INVALID_HANDLE);
+    /* regression: an integer atom needs no NameLength without a name (Wine ntdll atom.c 383-389; Wave 916 made it an
+     * access violation like a string atom's); with a name it still reads *NameLength */
+    ref = 0; pin = 0;
+    CHECK(pRtlQueryAtomInAtomTable(t, 1, &ref, &pin, NULL, NULL) == 0 && ref == 1 && pin == 1);
+    ref = 0; pin = 0;
+    CHECK(pRtlQueryAtomInAtomTable(t, 0xBFFF, &ref, &pin, NULL, NULL) == 0 && ref == 1 && pin == 1);
+    CHECK(pRtlQueryAtomInAtomTable(t, 0xC000, &ref, &pin, NULL, NULL) == ST_INVALID_HANDLE);
+    ref = 0;
+    CHECK(pRtlQueryAtomInAtomTable(t, 99, &ref, NULL, name, NULL) == (NTSTATUS)0xC0000005 && ref == 0);
     /* pinned atoms are not deleted, and survive emptying the table unless asked */
     CHECK(pRtlPinAtomInAtomTable(t, a) == 0);
     ref = 0; pin = 0;

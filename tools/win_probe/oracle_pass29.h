@@ -2,7 +2,7 @@
  * oracle_pass29.h: Oracle Pass 29 — Win11 10.0.26100 Invariants (Waves 887-906).
  *
  *   p29.peb.*   (3)  PEB KernelCallbackTable, TlsExpansionBitmap/SparePointers[0], core PEB fields
- *   p29.nt.*   (14)  OpenProcess implicit QLI, NtCreateDirectoryObject/Symlink under QUERY root,
+ *   p29.nt.*   (15)  OpenProcess implicit QLI, NtCreateDirectoryObject/Symlink under QUERY root,
  *                    NtRenameKey ro+empty, RtlQueryAtomInAtomTable NULL name, RtlUnicodeToUTF8N odd bytes,
  *                    NtGetNextThread/Process flags=0/1/2, NtProtectVirtualMemory uncommitted/unmapped,
  *                    TEB::FlsSlots & FlsAlloc, TlsAlloc slot 0 reserved, new thread FCW/MXCSR,
@@ -559,6 +559,24 @@ static void probe_pass29_peb_nt_seh(void)
             if (tbl) pAtomDes(tbl);
             _ret = (uint32_t)st_q;
             snprintf(_extra, sizeof(_extra), "ref=%lu pin=%lu", (unsigned long)ref, (unsigned long)pin);
+        }
+    PROBE_END();
+
+    /* integer atoms with NULL NameLength (Wine ntdll atom.c 383-389 expects success with no name; settles what 26100 does) */
+    PROBE_BEGIN("p29.nt.query_int_atom_null_name");
+        if (!pAtomCr || !pAtomQry || !pAtomDes) { _ret = P29_MISSING; }
+        else {
+            PVOID tbl = NULL;
+            ULONG r1 = 0xDEADu, p1 = 0xDEADu, r2 = 0xDEADu, p2 = 0xDEADu, r3 = 0xDEADu;
+            WCHAR nb[16];
+            NTSTATUS st_cr = pAtomCr(37, &tbl);
+            NTSTATUS s1 = st_cr == 0 && tbl ? pAtomQry(tbl, 1, &r1, &p1, NULL, NULL) : (NTSTATUS)0xC0000001u;
+            NTSTATUS s2 = st_cr == 0 && tbl ? pAtomQry(tbl, 0xBFFF, &r2, &p2, NULL, NULL) : (NTSTATUS)0xC0000001u;
+            NTSTATUS s3 = st_cr == 0 && tbl ? pAtomQry(tbl, 99, &r3, NULL, nb, NULL) : (NTSTATUS)0xC0000001u;
+            if (tbl) pAtomDes(tbl);
+            _ret = (uint32_t)s1;
+            snprintf(_extra, sizeof(_extra), "ref=%lu pin=%lu bfff=%#lx/%lu/%lu named=%#lx/%lu", (unsigned long)r1, (unsigned long)p1,
+                     (unsigned long)s2, (unsigned long)r2, (unsigned long)p2, (unsigned long)s3, (unsigned long)r3);
         }
     PROBE_END();
 
