@@ -76,6 +76,39 @@ static int nt_pids(DWORD *pids, DWORD *tids, int *ntids)
     }
     return n;
 }
+/* this process's threads in creation order, main thread first, in both lists (Wine kernel32 toolhelp.c 231/284/304;
+ * bug: SystemProcessInformation listed them newest first) */
+static DWORD WINAPI order_wait(void *ev) { return WaitForSingleObject(ev, 10000); }
+static int in_order(const DWORD *own, int n, const DWORD *want, int nwant)   /* each after the one before (not adjacent) */
+{
+    int k = 0;
+    for (int i = 0; i < n && k < nwant; i++) if (own[i] == want[k]) k++;
+    return k == nwant;
+}
+static void check_thread_order(void)
+{
+    enum { N_ = 4 };
+    static DWORD all[MAXT], own[MAXT];
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL), th[N_];
+    DWORD ids[N_], self = GetCurrentProcessId();
+    for (int i = 0; i < N_; i++) { th[i] = CreateThread(NULL, 0, order_wait, ev, 0, &ids[i]); CHECK(th[i] != NULL); if (!th[i]) { SetEvent(ev); return; } }
+    static DWORD pids[MAXP];
+    int nall = 0, n = 0;
+    nt_pids(pids, all, &nall);
+    for (int i = 0; i < nall; i++) if (owner_of[i] == self) own[n++] = all[i];
+    CHECK(n > N_ && own[0] == GetCurrentThreadId() && in_order(own, n, ids, N_));
+    n = 0;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te; te.dwSize = sizeof te;
+    for (BOOL ok = s != INVALID_HANDLE_VALUE && Thread32First(s, &te); ok && n < MAXT; ok = Thread32Next(s, &te))
+        if (te.th32OwnerProcessID == self) own[n++] = te.th32ThreadID;
+    if (s != INVALID_HANDLE_VALUE) CloseHandle(s);
+    CHECK(n > N_ && own[0] == GetCurrentThreadId() && in_order(own, n, ids, N_));
+    SetEvent(ev);
+    WaitForMultipleObjects(N_, th, TRUE, 10000);
+    for (int i = 0; i < N_; i++) CloseHandle(th[i]);
+    CloseHandle(ev);
+}
 static NTSTATUS_ nt_open_process(DWORD pid, HANDLE *h)
 {
     OA_ oa = { sizeof oa, 0, 0, 0, 0, 0 };
@@ -565,6 +598,7 @@ int main(int argc, char **argv)
     }
     if (argc > 2 && !strcmp(argv[1], "host")) return check_host(strtoul(argv[2], NULL, 10));
     DWORD self = GetCurrentProcessId();
+    check_thread_order();
 
     /* a child, opened at once (before it can have registered anywhere), then visible in every list */
     char cmd[MAX_PATH + 16], exe[MAX_PATH];

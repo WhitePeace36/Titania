@@ -840,6 +840,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, total_susp });
             }
             pthread_mutex_unlock(&tt_threads_lock);
+            std::reverse(list.begin(), list.end());   /* tt_threads is LIFO: creation order, as PssWalkSnapshot's */
 
             DWORD my_tid = tt_thread_has_teb() ? tt_thread_id(tt_current()) : 0;
             typedef void (WINAPI *rcap_t)(CONTEXT *);

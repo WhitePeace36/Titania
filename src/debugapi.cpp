@@ -355,12 +355,14 @@ void attach_events(void)
     struct th { DWORD tid; uint64_t teb, start; };
     std::vector<th> threads;
     DWORD main_tid = tt_main_thread_id();
+    bool have_main = false;
     pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) {
+    for (tt_thread *t = tt_threads; t; t = t->next) {   /* LIFO: each older thread goes before the newer ones, after main */
         if (t->finished || !t->tid || !t->teb || t->dbg_hidden) continue;
         void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
         th e = { (DWORD)t->tid, (uint64_t)(uintptr_t)t->teb, (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start) };
-        if (e.tid == main_tid) threads.insert(threads.begin(), e); else threads.push_back(e);
+        if (e.tid == main_tid) { threads.insert(threads.begin(), e); have_main = true; }
+        else threads.insert(threads.begin() + have_main, e);
     }
     pthread_mutex_unlock(&tt_threads_lock);
     std::vector<mod_info> mods = modules_now(true, true);

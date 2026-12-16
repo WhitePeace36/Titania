@@ -2473,6 +2473,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, t->teb, ct });
             }
             pthread_mutex_unlock(&tt_threads_lock);
+            /* tt_threads is LIFO: creation order (main thread first), as Windows' thread list and toolhelp's */
+            std::reverse(self_p.threads.begin(), self_p.threads.end());
             if (min_ct) self_p.create_time = min_ct;
             for (const tt_procinfo &pi : visible)
                 if (pi.pid == self_pid && pi.create_time) self_p.create_time = pi.create_time;   /* as others see it */
