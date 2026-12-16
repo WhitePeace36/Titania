@@ -29,7 +29,11 @@ NATIVE = re.compile(r'^(msvcp\d*.*|vcruntime\d*.*|msvcr(80|90|100|110|120)(_app)
 PLUMBING = {'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnregisterServer', 'DllInstall',
             'DllGetActivationFactory', 'DllMain', 'DllGetVersion', 'DllRegisterServerEx'}
 # Wine lists these as comments, but no Windows 10 exports them (not in src/syscall_table.inc, 19041-19045)
-NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent')}
+# Wine's specs keep these, but Windows 11 26100 exports none of them (tools/win_probe/oracle_surface_table.h)
+NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'), ('dplayx', 'gdwDPlaySPRefCount'),
+             ('wininet', 'InternetDebugGetLocalTime'), ('wininet', 'InternetOpenServerPushParse'),
+             ('wininet', 'InternetServerPushParse')} | {('dnsapi', 'DnsServiceNotification%s_%s' % (op, cs))
+             for op in ('Register', 'Deregister') for cs in ('A', 'UTF8', 'W')}
 spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
 
 

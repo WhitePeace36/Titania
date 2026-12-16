@@ -1339,6 +1339,7 @@ bool read_ssl_extra(const POLICY_PARA *para, SSL_EXTRA *out)
     return true;
 }
 }
+bool cr::ssl_name_matches(const CERT_CONTEXT *c, const std::string &host) { return name_matches(c, host); }
 static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const CHAIN *c, const POLICY_PARA *para, POLICY_STATUS *st)
 {
     uintptr_t id = (uintptr_t)policy;

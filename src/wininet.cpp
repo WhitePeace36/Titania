@@ -11,6 +11,7 @@
  * Cookies live for the process (not persisted).
  */
 #include "http.h"
+#include "crypt_int.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -544,6 +545,61 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_http_cancel(r); tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
     return true;
 }
+/* The secure-server cache behind InternetGetSecurityInfoByURL / InternetShowSecurityInfoByURL: the certificates
+ * (DER, the server's own first) of the last TLS handshake with each host:port, per process as WinINet keeps it.
+ * shortcut: capped at 64 entries (evicts lowest key) and records only the final effective URL after redirects;
+ * upgrade to LRU and per-hop recording if a launcher queries >64 hosts or pre-redirect hosts. */
+struct SecEntry { std::vector<std::string> certs; };
+pthread_mutex_t g_sec_mu = PTHREAD_MUTEX_INITIALIZER;
+std::map<std::string, SecEntry> *g_sec_cache = nullptr;
+
+/* the host of an https:// URL, lower case without user info or brackets, and its port (443 if none);
+ * "" for any other scheme */
+std::string https_host(const std::string &u, std::string *port = nullptr)
+{
+    if (u.size() < 9 || strncasecmp(u.c_str(), "https://", 8)) return {};
+    size_t e = u.find_first_of("/?#", 8);
+    std::string a = u.substr(8, e == std::string::npos ? std::string::npos : e - 8);
+    size_t at = a.rfind('@');
+    if (at != std::string::npos) a.erase(0, at + 1);
+    size_t c = a.empty() || a[0] != '[' ? a.find(':') : a.find(']');
+    std::string p = "443";
+    if (c != std::string::npos && a[0] == '[') { if (c + 1 < a.size() && a[c + 1] == ':' && c + 2 < a.size()) p = a.substr(c + 2); a = a.substr(1, c - 1); }
+    else if (c != std::string::npos) { if (c + 1 < a.size()) p = a.substr(c + 1); a.erase(c); }
+    for (char &ch : a) ch = (char)tolower((unsigned char)ch);
+    if (port) *port = p.find_first_not_of('0') == std::string::npos ? p : p.substr(p.find_first_not_of('0'));
+    return a;
+}
+std::string sec_cache_key(const std::string &url)
+{
+    std::string port, host = https_host(url, &port);
+    return host.empty() ? host : host + " " + port;
+}
+void sec_cache_record(tt_http_req *r)
+{
+    std::string key = sec_cache_key(tt_http_effective_url(r));
+    tt_http_tls t;
+    if (key.empty() || !tt_http_tls_peer(r, t)) return;
+    pthread_mutex_lock(&g_sec_mu);
+    if (!g_sec_cache) g_sec_cache = new std::map<std::string, SecEntry>;
+    if (g_sec_cache->size() >= 64 && !g_sec_cache->count(key)) g_sec_cache->erase(g_sec_cache->begin());
+    (*g_sec_cache)[key] = SecEntry{ std::move(t.certs) };
+    pthread_mutex_unlock(&g_sec_mu);
+}
+bool sec_cache_find(const std::string &url, SecEntry &out)
+{
+    std::string key = sec_cache_key(url);
+    if (key.empty()) return false;
+    bool found = false;
+    pthread_mutex_lock(&g_sec_mu);
+    if (g_sec_cache) {
+        auto it = g_sec_cache->find(key);
+        if ((found = it != g_sec_cache->end())) out = it->second;
+    }
+    pthread_mutex_unlock(&g_sec_mu);
+    return found;
+}
+
 /* sending: progress callbacks, then the response headers; returns the error (0: ok) */
 DWORD finish_send(inet *h)
 {
@@ -551,6 +607,7 @@ DWORD finish_send(inet *h)
     bool sent = tt_http_wait_sent(h->req, h->req->upload_total);
     if (sent) { DWORD n = (DWORD)tt_http_up_sent(h->req); notify(h, 31 /* REQUEST_SENT */, &n, sizeof n); notify(h, 40 /* RECEIVING_RESPONSE */, nullptr, 0); }
     if (!tt_http_wait_headers(h->req)) return map_err(tt_http_get_err(h->req));
+    sec_cache_record(h->req);
     DWORD n = (DWORD)tt_http_raw_size(h->req);
     notify(h, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
     return 0;
@@ -1300,6 +1357,7 @@ static BOOL end_request(void *r)
         if (!tt_http_wait_sent(hp->req, hp->req->upload_total)) return map_err(tt_http_get_err(hp->req));
         notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(hp->req)) return map_err(tt_http_get_err(hp->req));
+        sec_cache_record(hp->req);
         DWORD n = (DWORD)tt_http_raw_size(hp->req);
         notify(hp, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
         return (DWORD)0;
@@ -3349,28 +3407,77 @@ static WINAPI BOOL tt_InternetUnlockRequestFile(HANDLE lock_h)
     return TRUE;
 }
 
+/* InternetGetSecurityInfoByURL: the chain of the server's last TLS handshake in this process, built over the
+ * certificates it sent (the caller frees it with CertFreeCertificateChain), and the certificate errors in it as
+ * Windows' undocumented _SECURITY_FLAG_CERT_* bits (set even when the request ignored them).
+ * shortcut: the chain is verified at query time, not at the handshake; differs only if trust or the clock changed since */
+static BOOL get_sec_info_by_url(const std::string &url, void **cert_chain, DWORD *sec_flags)
+{
+    if (!cert_chain && !sec_flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (cert_chain && !tt_mem_writable(cert_chain, sizeof *cert_chain)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sec_flags && !tt_mem_writable(sec_flags, sizeof *sec_flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    SecEntry e;
+    if (!sec_cache_find(url, e) || e.certs.empty()) { tt_set_last_error(12028 /* ERROR_INTERNET_ITEM_NOT_FOUND */); return FALSE; }
+    using get_chain_t = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, const void *, void *, const void *, DWORD, void *, const void **);
+    using free_chain_t = void (WINAPI *)(const void *);
+    auto get_chain = (get_chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    auto free_chain = (free_chain_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain");
+    const cr::CERT_CONTEXT *leaf = cr::cert_create((const BYTE *)e.certs[0].data(), e.certs[0].size());
+    void *others = leaf ? cr::store_new_memory() : nullptr;
+    const void *chain = nullptr;
+    if (others && get_chain && free_chain) {
+        for (size_t i = 1; i < e.certs.size(); i++) cr::store_add_der(others, (const BYTE *)e.certs[i].data(), e.certs[i].size());
+        struct { DWORD cbSize; struct { DWORD dwType; struct { DWORD c; char **rg; } usage; } match; } para{};   /* CERT_CHAIN_PARA */
+        para.cbSize = sizeof para;
+        if (!get_chain(nullptr, leaf, nullptr, others, &para, 0, nullptr, &chain)) chain = nullptr;
+    }
+    bool cn_bad = leaf && !cr::ssl_name_matches(leaf, https_host(url));
+    if (others) cr::store_close(others);
+    if (leaf) cr::cert_free(leaf);
+    if (!chain) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
+    DWORD err;   /* CERT_CHAIN_CONTEXT.TrustStatus.dwErrorStatus */
+    memcpy(&err, (const BYTE *)chain + 4, sizeof err);
+    if (sec_flags) *sec_flags = (err & 0x1 /* NOT_TIME_VALID */ ? 0x04000000u /* _CERT_INVALID_DATE */ : 0) |
+                                (err & 0x10020 /* UNTRUSTED_ROOT, PARTIAL_CHAIN */ ? 0x01000000u /* _CERT_INVALID_CA */ : 0) |
+                                (err & 0x4 /* REVOKED */ ? 0x00800000u /* _CERT_REV_FAILED */ : 0) |
+                                (cn_bad ? 0x02000000u /* _CERT_INVALID_CN */ : 0);
+    if (cert_chain) *cert_chain = (void *)chain;
+    else free_chain(chain);
+    tt_set_last_error(0);
+    return TRUE;
+}
+/* a DER certificate in cryptui's certificate dialog; false: not a certificate (CertCreateCertificateContext's
+ * error is the last error). Closing the dialog is no failure. */
+static bool view_cert_der(HANDLE hwnd, const void *der, size_t len)
+{
+    const cr::CERT_CONTEXT *c = cr::cert_create((const BYTE *)der, len);
+    if (!c) return false;
+    using view_t = BOOL (WINAPI *)(DWORD, const void *, HANDLE, const WCHAR *, DWORD, void *);
+    if (auto view = (view_t)tt_builtin_lookup("cryptui", "CryptUIDlgViewContext")) view(1 /* CERT_STORE_CERTIFICATE_CONTEXT */, c, hwnd, nullptr, 0, nullptr);
+    cr::cert_free(c);
+    return true;
+}
+/* InternetShowSecurityInfoByURL: the certificate of the host's last TLS handshake in the certificate dialog */
+static BOOL show_sec_info_by_url(const std::string &url, HANDLE hwnd)
+{
+    SecEntry e;
+    if (!sec_cache_find(url, e) || e.certs.empty()) { tt_set_last_error(12028 /* ERROR_INTERNET_ITEM_NOT_FOUND */); return FALSE; }
+    if (!view_cert_der(hwnd, e.certs[0].data(), e.certs[0].size())) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
+    tt_set_last_error(0);
+    return TRUE;
+}
 static WINAPI BOOL tt_InternetShowSecurityInfoByURLA(char *url, HANDLE hwnd)
 {
-    (void)url; (void)hwnd;
-    return FALSE;
+    size_t n = 0;
+    if (!url || !tt_safe_strnlen(url, 1, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return show_sec_info_by_url(a8(url, (int)n), hwnd);
 }
 static WINAPI BOOL tt_InternetShowSecurityInfoByURL(char *url, HANDLE hwnd) { return tt_InternetShowSecurityInfoByURLA(url, hwnd); }
 static WINAPI BOOL tt_InternetShowSecurityInfoByURLW(WCHAR *url, HANDLE hwnd)
 {
-    (void)url; (void)hwnd;
-    return FALSE;
-}
-
-static BOOL get_sec_info_by_url(const std::string &url, void **cert_chain, DWORD *sec_flags)
-{
-    if (cert_chain && !tt_mem_writable(cert_chain, sizeof *cert_chain)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (sec_flags && !tt_mem_writable(sec_flags, sizeof *sec_flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    bool https = url.size() >= 8 && !strncasecmp(url.c_str(), "https://", 8);
-    if (!https) { tt_set_last_error(12028 /* ERROR_INTERNET_ITEM_NOT_FOUND */); return FALSE; }
-    if (cert_chain) *cert_chain = nullptr;
-    if (sec_flags) *sec_flags = 1u /* SECURITY_FLAG_SECURE */ | 0x20000000u /* STRENGTH_STRONG */;
-    tt_set_last_error(0);
-    return TRUE;
+    size_t n = 0;
+    if (!url || !tt_safe_wcsnlen(url, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return show_sec_info_by_url(u8(url, (int)n), hwnd);
 }
 static WINAPI BOOL tt_InternetGetSecurityInfoByURLA(char *url, void **cert_chain, DWORD *sec_flags)
 {
@@ -3482,11 +3589,14 @@ static WINAPI BOOL tt_ResumeSuspendedDownload(HANDLE hreq, DWORD err)
     if (!h) return FALSE;
     return TRUE;
 }
+/* InternetQueryFortezzaStatus: no Fortezza card or CSP exists here, so neither FORTSTAT_INSTALLED (1) nor
+ * FORTSTAT_LOGGEDON (2) is set */
 static WINAPI BOOL tt_InternetQueryFortezzaStatus(DWORD *status, DWORD_PTR reserved)
 {
-    (void)status; (void)reserved;
-    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
+    (void)reserved;
+    if (!status || !tt_mem_writable(status, sizeof *status)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *status = 0;
+    return TRUE;
 }
 static WINAPI DWORD tt_ShowClientAuthCerts(HANDLE parent)
 {
@@ -3517,17 +3627,34 @@ static WINAPI DWORD tt_ShowClientAuthCerts(HANDLE parent)
     tt_set_last_error(0);
     return 0;
 }
-static WINAPI BOOL tt_ShowX509EncodedCertificate(HANDLE parent, const BYTE *cert, DWORD len)
+/* ShowX509EncodedCertificate: returns an error code (0: shown), not a BOOL */
+static WINAPI DWORD tt_ShowX509EncodedCertificate(HANDLE parent, const BYTE *cert, DWORD len)
 {
-    (void)parent;
-    if (!cert || !len || !tt_mem_readable(cert, len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return TRUE;
+    if (!cert || !len || !tt_mem_readable(cert, len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
+    return view_cert_der(parent, cert, len) ? 0 : tt_get_last_error();
 }
+/* ParseX509EncodedCertificateForListBoxEntry: the line the client-certificate list shows for a DER certificate,
+ * its subject's display name (CertGetNameString SIMPLE_DISPLAY_TYPE); *out_len gets the size with the NUL */
 static WINAPI DWORD tt_ParseX509EncodedCertificateForListBoxEntry(const BYTE *cert, DWORD len, char *out, DWORD *out_len)
 {
-    (void)cert; (void)len; (void)out; (void)out_len;
-    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-    return ERROR_CALL_NOT_IMPLEMENTED;
+    auto done = [](DWORD e) { tt_set_last_error(e); return e; };
+    if (!cert || !len || !tt_mem_readable(cert, len) || !out_len || !tt_mem_writable(out_len, sizeof *out_len)) return done(ERROR_INVALID_PARAMETER);
+    using name_t = DWORD (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, DWORD, void *, char *, DWORD);
+    auto get_name = (name_t)tt_builtin_lookup("crypt32", "CertGetNameStringA");
+    if (!get_name) return done(ERROR_INTERNET_INTERNAL_ERROR);
+    const cr::CERT_CONTEXT *c = cr::cert_create(cert, len);
+    if (!c) return tt_get_last_error();   /* not a DER X.509 certificate: CertCreateCertificateContext's error */
+    DWORD need = get_name(c, 4 /* CERT_NAME_SIMPLE_DISPLAY_TYPE */, 0, nullptr, nullptr, 0);
+    std::string name(need ? need : 1, '\0');
+    if (need) get_name(c, 4, 0, nullptr, name.data(), need);
+    cr::cert_free(c);
+    need = (DWORD)strnlen(name.c_str(), name.size()) + 1;
+    DWORD cap = *out_len;
+    *out_len = need;
+    if (!out || cap < need) return done(ERROR_INSUFFICIENT_BUFFER);
+    if (!tt_mem_writable(out, need)) return done(ERROR_INVALID_PARAMETER);
+    memcpy(out, name.c_str(), need);
+    return done(0 /* ERROR_SUCCESS */);
 }
 
 /* ---- FTP APIs (RFC 959 over POSIX TCP sockets) ---- */
@@ -6774,10 +6901,13 @@ static WINAPI BOOL tt_IncrementUrlCacheHeaderData(DWORD idx, DWORD *out)
     tt_set_last_error(0);
     return TRUE;
 }
+/* LoadUrlCacheContent: loads the Content container (its index.dat) now instead of on first use */
 static WINAPI BOOL tt_LoadUrlCacheContent(void)
 {
-    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
 }
 namespace {
 struct UrlCacheNotif {

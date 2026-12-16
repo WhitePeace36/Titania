@@ -1,5 +1,5 @@
 /* WinINet HTTP (sync and async), header queries, cookies, URL cracking against tests/http_server.py.
- * usage: wininet.exe PORT */
+ * usage: wininet.exe PORT [TLSPORT] */
 #define SECURITY_WIN32
 #include <winsock2.h>
 #include <windows.h>
@@ -2385,6 +2385,154 @@ static void conf_828_tests(HINTERNET s)
     InternetCloseHandle(ss);
 }
 
+/* the secure-server cache: InternetGetSecurityInfoByURL / InternetShowSecurityInfoByURL know a host only after a
+ * TLS handshake with it in this process (bug: any https:// URL answered "secure" with no chain; Show* returned FALSE
+ * without an error). InternetQueryFortezzaStatus, ParseX509EncodedCertificateForListBoxEntry and LoadUrlCacheContent
+ * (stubs that failed with ERROR_CALL_NOT_IMPLEMENTED). tls_port: tests/http_server.py --tls, 0 skips the TLS part. */
+static const BYTE list_entry_der[] = {   /* self-signed, O=Titania, CN=Titania List Entry */
+    0x30, 0x82, 0x01, 0x94, 0x30, 0x82, 0x01, 0x3a, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x56,
+    0x97, 0xcf, 0xf5, 0x46, 0x4f, 0x69, 0x92, 0x4f, 0x3e, 0xb3, 0xfa, 0x26, 0x01, 0x2c, 0xcd, 0xd6,
+    0xd5, 0xe0, 0x64, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30,
+    0x2f, 0x31, 0x10, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x04, 0x0a, 0x0c, 0x07, 0x54, 0x69, 0x74, 0x61,
+    0x6e, 0x69, 0x61, 0x31, 0x1b, 0x30, 0x19, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x12, 0x54, 0x69,
+    0x74, 0x61, 0x6e, 0x69, 0x61, 0x20, 0x4c, 0x69, 0x73, 0x74, 0x20, 0x45, 0x6e, 0x74, 0x72, 0x79,
+    0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x31, 0x36, 0x32, 0x32, 0x33, 0x30, 0x34, 0x35,
+    0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32, 0x36, 0x31, 0x31, 0x32, 0x32, 0x32, 0x32, 0x33, 0x30, 0x34,
+    0x35, 0x5a, 0x30, 0x2f, 0x31, 0x10, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x04, 0x0a, 0x0c, 0x07, 0x54,
+    0x69, 0x74, 0x61, 0x6e, 0x69, 0x61, 0x31, 0x1b, 0x30, 0x19, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c,
+    0x12, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69, 0x61, 0x20, 0x4c, 0x69, 0x73, 0x74, 0x20, 0x45, 0x6e,
+    0x74, 0x72, 0x79, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+    0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xfb, 0x34,
+    0x53, 0xda, 0x6e, 0xc4, 0x56, 0x58, 0x2f, 0xe6, 0x00, 0x28, 0x13, 0xc4, 0xd3, 0x80, 0x28, 0x59,
+    0xaa, 0x34, 0xf6, 0xc7, 0x1c, 0xbd, 0x96, 0xe6, 0x28, 0x0f, 0xe2, 0x04, 0x13, 0x56, 0x5e, 0xdd,
+    0x7f, 0x21, 0xcb, 0x21, 0xfe, 0xa3, 0x5e, 0x70, 0x95, 0x81, 0x04, 0x66, 0x0f, 0xa7, 0xb2, 0xef,
+    0x10, 0x4c, 0x07, 0xa6, 0x73, 0x6b, 0xd0, 0xc8, 0x7c, 0x2c, 0xe1, 0xfc, 0x31, 0xa1, 0xa3, 0x32,
+    0x30, 0x30, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0xfd, 0xd9, 0x19,
+    0x36, 0xac, 0x4a, 0x10, 0x71, 0x23, 0x11, 0x0f, 0x85, 0x8c, 0x5f, 0x7d, 0x9f, 0x55, 0xe7, 0x67,
+    0x29, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01,
+    0x01, 0xff, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48,
+    0x00, 0x30, 0x45, 0x02, 0x21, 0x00, 0xb3, 0x1b, 0x88, 0xf2, 0x85, 0x37, 0x13, 0xc7, 0x9b, 0x1d,
+    0xcb, 0xd7, 0x04, 0xa3, 0x35, 0x57, 0x6c, 0x81, 0x56, 0x5c, 0x42, 0xb1, 0x3f, 0xe0, 0xb3, 0x9a,
+    0x85, 0x81, 0xb1, 0x3b, 0x6a, 0xb5, 0x02, 0x20, 0x1b, 0xe1, 0xf7, 0xe6, 0x30, 0x26, 0x64, 0x1a,
+    0xb2, 0x02, 0x77, 0xd6, 0xee, 0xe2, 0xc5, 0x36, 0x0a, 0x81, 0x8a, 0xce, 0xb1, 0x7a, 0x42, 0x34,
+    0xad, 0x47, 0x86, 0x39, 0x32, 0xb9, 0x14, 0x0c
+};
+#define CERT_INVALID_CA 0x01000000   /* Windows' undocumented _SECURITY_FLAG_CERT_INVALID_CA, _CN */
+#define CERT_INVALID_CN 0x02000000
+static void sec_info_tests(int tls_port)
+{
+    HMODULE wi = GetModuleHandleA("wininet.dll");
+    BOOL (WINAPI *pGetA)(LPSTR, PCCERT_CHAIN_CONTEXT *, DWORD *) = (void *)GetProcAddress(wi, "InternetGetSecurityInfoByURLA");
+    BOOL (WINAPI *pGetW)(LPCWSTR, PCCERT_CHAIN_CONTEXT *, DWORD *) = (void *)GetProcAddress(wi, "InternetGetSecurityInfoByURLW");
+    BOOL (WINAPI *pShowA)(LPSTR, HWND) = (void *)GetProcAddress(wi, "InternetShowSecurityInfoByURLA");
+    BOOL (WINAPI *pShow)(LPSTR, HWND) = (void *)GetProcAddress(wi, "InternetShowSecurityInfoByURL");
+    BOOL (WINAPI *pShowW)(LPWSTR, HWND) = (void *)GetProcAddress(wi, "InternetShowSecurityInfoByURLW");
+    DWORD (WINAPI *pShowDer)(HWND, LPBYTE, DWORD) = (void *)GetProcAddress(wi, "ShowX509EncodedCertificate");
+    BOOL (WINAPI *pFortezza)(DWORD *, DWORD_PTR) = (void *)GetProcAddress(wi, "InternetQueryFortezzaStatus");
+    DWORD (WINAPI *pParse)(LPBYTE, DWORD, LPSTR, LPDWORD) = (void *)GetProcAddress(wi, "ParseX509EncodedCertificateForListBoxEntry");
+    BOOL (WINAPI *pLoad)(void) = (void *)GetProcAddress(wi, "LoadUrlCacheContent");
+    CHECK(pGetA && pGetW && pShowA && pShow && pShowW && pShowDer && pFortezza && pParse && pLoad, "security info exports");
+    if (!pGetA || !pGetW || !pShowA || !pShow || !pShowW || !pShowDer || !pFortezza || !pParse || !pLoad) return;
+
+    /* Fortezza: no card, no CSP: neither FORTSTAT_INSTALLED nor _LOGGEDON */
+    DWORD st = 0xdead;
+    CHECK(pFortezza(&st, 0) && st == 0, "Fortezza status %#lx", st);
+    SetLastError(0);
+    CHECK(!pFortezza(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "Fortezza status NULL");
+
+    CHECK(pLoad(), "LoadUrlCacheContent");
+    CHECK(pLoad(), "LoadUrlCacheContent again");
+
+    /* list box entry: the subject's display name, the size with its NUL */
+    BYTE *der = (BYTE *)list_entry_der;
+    char name[64]; DWORD n = 0;
+    CHECK(pParse(der, sizeof list_entry_der, NULL, &n) == ERROR_INSUFFICIENT_BUFFER && n == 19, "list entry size %lu", n);
+    n = 5;
+    CHECK(pParse(der, sizeof list_entry_der, name, &n) == ERROR_INSUFFICIENT_BUFFER && n == 19, "list entry short buffer %lu", n);
+    n = 19; memset(name, 'x', sizeof name);
+    CHECK(pParse(der, sizeof list_entry_der, name, &n) == ERROR_SUCCESS && n == 19 && !strcmp(name, "Titania List Entry"), "list entry '%s' %lu", name, n);
+    n = sizeof name;
+    CHECK(pParse(der, sizeof list_entry_der, name, &n) == ERROR_SUCCESS && n == 19, "list entry big buffer %lu", n);
+    BYTE junk[] = { 0x30, 0x03, 0x02, 0x01, 0x01 };
+    SetLastError(0);
+    CHECK(!CertCreateCertificateContext(X509_ASN_ENCODING, junk, sizeof junk), "junk is no certificate");
+    DWORD junk_err = GetLastError();
+    n = sizeof name;
+    CHECK(junk_err && pParse(junk, sizeof junk, name, &n) == junk_err, "list entry not a certificate (%#lx)", junk_err);
+    CHECK(pParse(NULL, 10, name, &n) == ERROR_INVALID_PARAMETER, "list entry NULL certificate");
+    CHECK(pParse(der, 0, name, &n) == ERROR_INVALID_PARAMETER, "list entry empty certificate");
+    CHECK(pParse(der, sizeof list_entry_der, name, NULL) == ERROR_INVALID_PARAMETER && GetLastError() == ERROR_INVALID_PARAMETER, "list entry NULL size");
+
+    /* the certificate dialog over a DER certificate: an error code, 0 when shown */
+    CHECK(pShowDer(NULL, der, sizeof list_entry_der) == ERROR_SUCCESS, "ShowX509EncodedCertificate");
+    CHECK(pShowDer(NULL, junk, sizeof junk) == junk_err, "ShowX509EncodedCertificate junk");
+    CHECK(pShowDer(NULL, NULL, 10) == ERROR_INVALID_PARAMETER, "ShowX509EncodedCertificate NULL");
+
+    /* nothing cached for a host this process never talked TLS to; plain http never is */
+    char url[96]; WCHAR wurl[96];
+    snprintf(url, sizeof url, "https://127.0.0.1:%d/a", tls_port ? tls_port : 1);
+    MultiByteToWideChar(CP_ACP, 0, url, -1, wurl, 96);
+    PCCERT_CHAIN_CONTEXT chain = (void *)1; DWORD fl = 0xdead;
+    SetLastError(0);
+    CHECK(!pGetA(url, &chain, &fl) && GetLastError() == ERROR_INTERNET_ITEM_NOT_FOUND, "security info before any handshake");
+    SetLastError(0);
+    CHECK(!pGetA((char *)"http://127.0.0.1/", NULL, &fl) && GetLastError() == ERROR_INTERNET_ITEM_NOT_FOUND, "security info of http");
+    SetLastError(0);
+    CHECK(!pShowA(url, NULL) && GetLastError() == ERROR_INTERNET_ITEM_NOT_FOUND, "show security info before any handshake");
+    SetLastError(0);
+    CHECK(!pShowW(wurl, NULL) && GetLastError() == ERROR_INTERNET_ITEM_NOT_FOUND, "show security info W before any handshake");
+    SetLastError(0);
+    CHECK(!pGetA(url, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "security info without outputs");
+    SetLastError(0);
+    CHECK(!pGetA(NULL, NULL, &fl) && GetLastError() == ERROR_INVALID_PARAMETER, "security info NULL url");
+    SetLastError(0);
+    CHECK(!pShowA(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "show security info NULL url");
+    SetLastError(0);
+    CHECK(!pShowW(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "show security info W NULL url");
+    if (!tls_port) return;
+
+    /* one HTTPS request each to 127.0.0.1 (in the certificate's names) and localhost (not): the test CA is in no store */
+    HINTERNET s = InternetOpenA("TitaniaTest/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    const char *hosts[] = { "127.0.0.1", "localhost" };
+    for (int i = 0; i < 2; i++) {
+        HINTERNET c = InternetConnectA(s, hosts[i], (INTERNET_PORT)tls_port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+        HINTERNET r = HttpOpenRequestA(c, "GET", "/hello", NULL, NULL, NULL,
+                                       INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_IGNORE_CERT_CN_INVALID, 0);
+        DWORD sf = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+        CHECK(r && InternetSetOptionA(r, INTERNET_OPTION_SECURITY_FLAGS, &sf, sizeof sf), "TLS request %s", hosts[i]);
+        CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0), "TLS send %s", hosts[i]);
+        InternetCloseHandle(r); InternetCloseHandle(c);
+    }
+    InternetCloseHandle(s);
+
+    chain = NULL; fl = 0xdead;
+    CHECK(pGetA(url, &chain, &fl) && chain, "security info after the handshake");
+    CHECK(fl == CERT_INVALID_CA, "security flags %#lx", fl);   /* reported though the request ignored it */
+    if (chain) {
+        CHECK(chain->cChain == 1 && chain->rgpChain[0]->cElement == 2, "chain %lu", chain->cChain);
+        if (chain->cChain && chain->rgpChain[0]->cElement) {
+            PCCERT_CONTEXT leaf = chain->rgpChain[0]->rgpElement[0]->pCertContext;
+            CHECK(CertGetNameStringA(leaf, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, sizeof name) && !strcmp(name, "titania-test"), "leaf '%s'", name);
+            n = sizeof name;
+            CHECK(pParse(leaf->pbCertEncoded, leaf->cbCertEncoded, name, &n) == ERROR_SUCCESS && !strcmp(name, "titania-test") && n == 13, "leaf list entry '%s'", name);
+        }
+        CertFreeCertificateChain(chain);
+    }
+    /* by host and port: another path, an upper-case scheme, the W form, flags alone; not another port */
+    fl = 0;
+    CHECK(pGetW(wurl, NULL, &fl) && fl == CERT_INVALID_CA, "security info W %#lx", fl);
+    snprintf(url, sizeof url, "HTTPS://127.0.0.1:%d/other?q", tls_port);
+    CHECK(pGetA(url, NULL, &fl), "security info other path");
+    SetLastError(0);
+    CHECK(!pGetA((char *)"https://127.0.0.1/", NULL, &fl) && GetLastError() == ERROR_INTERNET_ITEM_NOT_FOUND, "security info other port");
+    snprintf(url, sizeof url, "https://localhost:%d/", tls_port);
+    fl = 0;
+    CHECK(pGetA(url, NULL, &fl) && fl == (CERT_INVALID_CA | CERT_INVALID_CN), "localhost flags %#lx", fl);
+    CHECK(pShowA(url, NULL) && pShow(url, NULL) && pShowW(wurl, NULL), "show security info");
+    SetLastError(0);
+    CHECK(!pGetA((char *)"https://titania-unknown.invalid/", NULL, &fl) && GetLastError() == ERROR_INTERNET_ITEM_NOT_FOUND, "other host");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: wininet PORT\n"); return 2; }
@@ -2407,6 +2555,7 @@ int main(int argc, char **argv)
     test_topic_432_stubs();
     legacy_566_tests(s);
     conf_828_tests(s);
+    sec_info_tests(argc > 2 ? atoi(argv[2]) : 0);
     InternetCloseHandle(s);
     async_tests();
     crack_tests();

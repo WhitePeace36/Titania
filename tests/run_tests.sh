@@ -854,7 +854,7 @@ if command -v openssl >/dev/null; then HTTPSPORT=$(mktemp); python3 -I tests/htt
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [ -s "$HTTPPORT" ] && { [ -z "$HTTPSPORT" ] || [ -s "$HTTPSPORT" ]; } && break; sleep 0.2; done
 HTTPSARG=; [ -n "$HTTPSPORT" ] && [ -s "$HTTPSPORT" ] && HTTPSARG=$(cat "$HTTPSPORT")   # empty: the TLS server did not come up (openssl < 3.0), its tests skip
 par_group http
-run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)"
+run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)" ${HTTPSARG:+"$HTTPSARG"}
 run "WinHTTP (sync/async callbacks, options, cookies, TLS server certificate)" "WINHTTP OK" ../titania winhttp.exe "$(cat $HTTPPORT)" ${HTTPSARG:+"$HTTPSARG"}
 par_group ""
 run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania winhttpws.exe
