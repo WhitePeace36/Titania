@@ -2649,7 +2649,42 @@ inline FnPtr builtin_fn(void *&cache, const char *dll, const char *sym) noexcept
     return reinterpret_cast<FnPtr>(f);
 }
 
+/* Guest-addressable scratch (< tt_probe_user_max()): uses stack on guest threads, tt_heap_alloc fallback on host stacks. */
+template <typename T>
+struct GuestScratch {
+    T local;
+    T *ptr;
+    bool heap;
+    GuestScratch() noexcept : local{}, ptr(&local), heap(false) {
+        uintptr_t umax = tt_probe_user_max();
+        if ((uintptr_t)ptr > umax || umax - (uintptr_t)ptr < sizeof(T) - 1u) {
+            ptr = (T *)tt_heap_alloc(sizeof(T), true);
+            heap = (ptr != nullptr);
+        }
+    }
+    ~GuestScratch() noexcept { if (heap && ptr) tt_heap_free(ptr); }
+    GuestScratch(const GuestScratch &) = delete;
+    GuestScratch &operator=(const GuestScratch &) = delete;
+    T *operator->() noexcept { return ptr; }
+    T *get() noexcept { return ptr; }
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+};
+
 } /* namespace tt */
+
+DWORD tt_set_last_nt_error(NTSTATUS s);
+
+/* Hook-detected ntdll forwarding (loader.cpp): zero overhead when ntdll is unpatched; routes Win32 file/handle APIs
+ * through guest-hooked in-image ntdll exports (e.g. Denuvo VFS hooks on NtCreateFile/NtReadFile/NtQueryInformationFile). */
+extern bool tt_ntdll_patched;
+void tt_note_ntdll_write(const void *addr, size_t size);
+WINAPI void *tt_ntdll_export_in_image(void **slot, const char *name);
+WINAPI void *tt_ntdll_hooked_slow(void **slot, const char *name);
+static inline void *tt_ntdll_hooked(void **slot, const char *name)
+{
+    if (__builtin_expect(!__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 1)) return nullptr;
+    return tt_ntdll_hooked_slow(slot, name);
+}
 
 #define TT_BUILTIN_FN(dll, sym, ret, ...)                                                         \
     ([]() noexcept -> ret (WINAPI *)(__VA_ARGS__) {                                               \

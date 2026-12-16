@@ -2325,6 +2325,7 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
             e = vm_write((char *)addr + got, (const char *)buf + got, n - got, &more);
             got += more;
         }
+        if (got) tt_note_ntdll_write(addr, got);
         if (got || !unprotect) { if (done) *done = got; return e; }
     }
     vm_region g;
@@ -2333,7 +2334,13 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
     switch (g.protect & 0xFF) {
     case 0x04: case 0x08: case 0x40: case 0x80:   /* PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY */
         if ((g.protect & 0x100 /* PAGE_GUARD */) && n) { tt_vm_guard_consume(addr); if (done) *done = 0; return ERROR_PARTIAL_COPY; }
-        return vm_write(addr, buf, n, done);   /* (0 bytes, an unreadable source, or changed meanwhile) */
+        {
+            SIZE_T got = 0;
+            DWORD e = vm_write(addr, buf, n, &got);
+            if (got) tt_note_ntdll_write(addr, got);
+            if (done) *done = got;
+            return e;
+        }
     case 0x10: case 0x20: {   /* PAGE_EXECUTE, PAGE_EXECUTE_READ */
         if (!n) return vm_write(addr, buf, n, done);
         uintptr_t lo = a & ~(uintptr_t)0xFFF, hi = (a + n + 0xFFF) & ~(uintptr_t)0xFFF;
@@ -2344,7 +2351,7 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
         if (e) return e;
         e = vm_write(addr, buf, n, done);
         set_protect(0, lo, hi - lo, old, &ignored);
-        if (!e) __builtin___clear_cache((char *)addr, (char *)addr + n);
+        if (!e) { tt_note_ntdll_write(addr, n); __builtin___clear_cache((char *)addr, (char *)addr + n); }
         return e;
     }
     default: return ERROR_NOACCESS;

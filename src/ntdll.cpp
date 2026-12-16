@@ -44,6 +44,7 @@
 #include <new>
 
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
+extern void *tt_ntdll_svc_thread_start(void);        /* loader.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
@@ -673,10 +674,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 if (!h || h == (HANDLE)(LONG_PTR)-1) return io->Status = (NTSTATUS_)0xC000009A;
             }
             else {
-                FN(cfp, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
-                std::u16string w = u"\\\\.\\pipe\\" + wide(pipe);
+                extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc);
+                std::string w = "\\\\.\\pipe\\" + pipe;
                 struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, NULL, (oac.Attributes & 2) != 0 };
-                h = cfp((const WCHAR *)w.c_str(), access, share, &sa, 3, (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */, NULL);
+                h = tt_file_create_sa(w.c_str(), access, share, &sa, 3, (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */, false);
                 if (h == (HANDLE)(LONG_PTR)-1) {
                     DWORD e = tt_get_last_error();
                     return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);
@@ -706,20 +707,22 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
             return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
     }
-    FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
-    FN(gfa, "kernel32", GetFileAttributesW, DWORD (WINAPI *GetFileAttributesW_t)(const WCHAR *));
+    extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc);
+    extern DWORD tt_file_get_attrs_w(const WCHAR *p);
+    extern BOOL tt_dir_create_w(const WCHAR *p, void *sa);
     static const DWORD win_disp[6] = { 2 /* SUPERSEDE: CREATE_ALWAYS */, 3 /* OPEN: OPEN_EXISTING */, 1 /* CREATE: CREATE_NEW */,
                                        4 /* OPEN_IF: OPEN_ALWAYS */, 5 /* OVERWRITE: TRUNCATE_EXISTING */, 2 /* OVERWRITE_IF: CREATE_ALWAYS */ };
     /* a device ("\\.\C:", "\\.\PhysicalDrive0", the volume "\\?\Volume{G}" without '\'): exists, its driver (CreateFileW,
      * diskdev.cpp) decides; never the attributes of the drive's root (bug: "\??\C:" with FILE_NON_DIRECTORY_FILE was
      * STATUS_FILE_IS_A_DIRECTORY, XignCode's volume open in Black Desert) */
     bool dev = istarts(path, "\\\\.\\") || (istarts(path, "\\\\?\\Volume{") && path.size() == 48);
-    DWORD before = dev ? 0xFFFFFFFF : gfa((const WCHAR *)path.c_str());
+    DWORD before = dev ? 0xFFFFFFFF : tt_file_get_attrs_w((const WCHAR *)path.c_str());
     bool exists = before != 0xFFFFFFFF || dev, is_dir = before != 0xFFFFFFFF && (before & 0x10);
     if ((opts & 0x40 /* FILE_NON_DIRECTORY_FILE */) && is_dir) return io->Status = ST_FILE_IS_A_DIRECTORY;
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && !dev && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
     if (is_dir && (disp == 0 || disp == 4 || disp == 5)) return io->Status = ST_OBJECT_NAME_COLLISION;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
+    if (!(opts & 0x30u /* FILE_SYNCHRONOUS_IO_* */)) flags |= 0x40000000u /* FILE_FLAG_OVERLAPPED */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
     if (opts & 0x2) flags |= 0x80000000;      /* FILE_WRITE_THROUGH: FILE_FLAG_WRITE_THROUGH */
     if (opts & 0x4) flags |= 0x08000000;      /* FILE_SEQUENTIAL_ONLY: FILE_FLAG_SEQUENTIAL_SCAN */
@@ -728,15 +731,15 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     /* ObjectAttributes' security descriptor: what a new file or directory keeps */
     struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, (oac.Attributes & 2 /* OBJ_INHERIT */) != 0 };
     if ((opts & 0x1) && !exists && (disp == 2 || disp == 3)) {   /* create a directory */
-        FN(cd, "kernel32", CreateDirectoryW, BOOL (WINAPI *CreateDirectoryW_t)(const WCHAR *, void *));
-        if (!cd((const WCHAR *)path.c_str(), sa.sd ? &sa : NULL)) return io->Status = win32_to_status(tt_get_last_error());
+        if (!tt_dir_create_w((const WCHAR *)path.c_str(), sa.sd ? &sa : NULL)) return io->Status = win32_to_status(tt_get_last_error());
         disp = 1;
         sa.sd = NULL;   /* kept already */
     }
     bool has_teb = tt_thread_has_teb();
     NTSTATUS_ saved_last_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
     if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = 0;
-    HANDLE h = cf((const WCHAR *)path.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, NULL);
+    std::string upath = utf8(path);
+    HANDLE h = tt_file_create_sa(upath.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, false);
     NTSTATUS_ cf_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
     if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = saved_last_st;
     if (h == (HANDLE)(LONG_PTR)-1)
@@ -763,11 +766,11 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
 {
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    static uint32_t count;
+    thread_local uint32_t count;
     constexpr uint32_t LIMIT = 2000;
-    uint32_t n = __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED);
+    uint32_t n = count++;
     if (n >= LIMIT) {
-        if (n == LIMIT) tt_log("NtCreateFile/NtOpenFile: trace limit (%u) reached, suppressing further lines\n", LIMIT);
+        if (n == LIMIT) tt_log("NtCreateFile/NtOpenFile: trace limit (%u) reached on this thread, suppressing further lines\n", LIMIT);
         return;
     }
     DWORD saved_err = tt_get_last_error();
@@ -1506,11 +1509,11 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         else { tt::Malloc<char> fp(tt_file_path_dup(o.get())); if (fp) utimensat(AT_FDCWD, fp, ts, 0); }
         if (bi.Attributes && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock && o->u.file.link != TT_FILE_LINK) {   /* 0: unchanged; a link opened as itself has none of its own (its target's are not its) */
             extern bool tt_fd_path(int fd, std::string *out);
+            extern BOOL tt_set_file_attrs_w(const WCHAR *p, DWORD a);
             std::string cur;
-            FN(sfa, "kernel32", SetFileAttributesW, BOOL (WINAPI *SetFileAttributesW_t)(const WCHAR *, DWORD));
             if (tt_fd_path(o->u.file.fd, &cur)) {
                 std::u16string wn = win_name(cur);
-                if (!sfa((const WCHAR *)wn.c_str(), bi.Attributes & ~0x10u)) return io->Status = win32_to_status(tt_get_last_error());
+                if (!tt_set_file_attrs_w((const WCHAR *)wn.c_str(), bi.Attributes & ~0x10u)) return io->Status = win32_to_status(tt_get_last_error());
             }
         }
         break;
@@ -2051,6 +2054,15 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         (void)apc; (void)ctx;
         return st;
     }
+    if (o->type == TT_OBJ_FILE && !o->u.file.pipe && ((code >> 16) & 0xFFFFu) == 9u /* FILE_DEVICE_FILE_SYSTEM */) {
+        extern bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out);
+        NTSTATUS fst = 0; ULONG fn = 0;
+        if (tt_file_fsctl(o.get(), code, in, inl, out, outl, &fst, &fn)) {
+            io->Status = (NTSTATUS_)fst; io->Information = fn;
+            if (ev && ((ULONG)fst >> 30) != 3) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+            return (NTSTATUS_)fst;
+        }
+    }
     return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
 }
 static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *params, ULONG params_size, IOSB *io)
@@ -2455,6 +2467,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 if (!min_ct || ct < min_ct) min_ct = ct;
                 void *w32 = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
                 if (!w32) w32 = (void *)t->start;
+                if (w32 && tt_code_is_titania(w32)) w32 = tt_ntdll_svc_thread_start() ?: fallback_start;
                 if (!w32 && tt_is_main_thread(t)) w32 = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
                 self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, t->teb, ct });
             }
@@ -2561,6 +2574,24 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 }
             }
         };
+        auto fill_thread_stats = [&](DWORD pid, DWORD tid, SYS_THREAD_INFO_ &sti) {
+            char pbuf[64], sbuf[512];
+            snprintf(pbuf, sizeof pbuf, "/proc/%u/task/%u/stat", (unsigned)pid, (unsigned)tid);
+            if (!read_proc(pbuf, sbuf, sizeof sbuf)) return;
+            const char *rp = strrchr(sbuf, ')');
+            if (!rp || rp[1] != ' ') return;
+            unsigned long long utime = 0, stime = 0;
+            const char *q = rp + 2;
+            for (int f = 3; f <= 15 && *q; f++) {
+                while (*q == ' ') q++;
+                char *e = nullptr;
+                if (f == 14) utime = strtoull(q, &e, 10);
+                else if (f == 15) stime = strtoull(q, &e, 10);
+                while (*q && *q != ' ') q++;
+            }
+            sti.UserTime = (LONGLONG)((uint64_t)utime * (10000000ULL / (uint64_t)clk_tck));
+            sti.KernelTime = (LONGLONG)((uint64_t)stime * (10000000ULL / (uint64_t)clk_tck));
+        };
         memset(b, 0, total);
         ULONG pos = 0;
         for (size_t i = 0; i < procs.size(); i++) {
@@ -2596,6 +2627,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 sti.BasePriority = 8;
                 sti.ContextSwitches = 1;
                 sti.ThreadState = (pr.pid == self_pid && pr.threads[j].tid == self_tid) ? 2 /* Running */ : 5 /* Waiting */;
+                fill_thread_stats(pr.pid, pr.threads[j].tid, sti);
                 if (ext) {
                     SYS_EXT_THREAD_INFO_ eti = {};
                     eti.ThreadInfo = sti;
@@ -4256,6 +4288,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         extern bool tt_is_main_thread(const tt_thread *t);
         void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
         if (!sa) sa = (void *)t->start;
+        if (sa && tt_code_is_titania(sa)) sa = tt_ntdll_svc_thread_start() ?: tt_ntdll_rtl_user_thread_start();
         if (!sa && tt_is_main_thread(t)) sa = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : tt_ntdll_rtl_user_thread_start();
         memcpy(b, &sa, sizeof sa);
         return ST_SUCCESS;
@@ -4870,6 +4903,16 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
         return ST_INFO_LENGTH_MISMATCH;
     }
 
+    /* Mask host tt_object* into canonical kernel-space form so handle entries preserve object identity
+     * without leaking Linux user-mode heap addresses (0x55../0x56..) to anti-cheats. */
+    auto kernel_obj_addr = [](void *obj) -> void * {
+        if (!obj) return nullptr;
+#ifdef __x86_64__
+        return (void *)(0xFFFF800000000000ULL | ((uintptr_t)obj & 0x00007FFFFFFFFFFFULL));
+#else
+        return (void *)(0x80000000u | ((uintptr_t)obj & 0x7FFFFFFFu));
+#endif
+    };
     uint8_t *b = (uint8_t *)buf;
     memset(b, 0, total);
     DWORD pid = (DWORD)getpid();
@@ -4878,7 +4921,7 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
         memcpy(b, &cnt, sizeof cnt);
         for (size_t i = 0; i < live.size(); i++) {
             SYS_HANDLE_ENTRY_EX_ e = {};
-            e.Object = live[i].obj;
+            e.Object = kernel_obj_addr(live[i].obj);
             e.UniqueProcessId = (ULONG_PTR)pid;
             e.HandleValue = (ULONG_PTR)live[i].h;
             e.GrantedAccess = live[i].access;
@@ -4895,7 +4938,7 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
             e.ObjectTypeIndex = (BYTE)live[i].type_idx;
             e.HandleAttributes = live[i].attrs;
             e.HandleValue = (USHORT)(uintptr_t)live[i].h;
-            e.Object = live[i].obj;
+            e.Object = kernel_obj_addr(live[i].obj);
             e.GrantedAccess = live[i].access;
             memcpy(b + hdr + i * esz, &e, sizeof e);
         }
@@ -5891,7 +5934,22 @@ static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBU
 {
     return nt_create_key_impl(out, access, oa, title, cls, opts, disp, true, true, false);
 }
-static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa)
+static __attribute__((noinline, cold)) void trace_open_key(HANDLE root, const std::u16string &sub, DWORD access, NTSTATUS_ st, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    thread_local uint32_t count;
+    if (count++ >= 2000) return;
+    DWORD saved_err = tt_get_last_error();
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    std::string s = utf8(sub);
+    if (s.size() > 260) { s.resize(257); s += "..."; }
+    tt_log("NtOpenKey(root=%p, path=%s, access=0x%x) -> 0x%x from %s\n", root, s.c_str(), (unsigned)access, (unsigned)st, c);
+    tt_set_last_error(saved_err);
+}
+static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa, const void *caller_ra = nullptr)
 {
     TT_REG_CALL;
     NTSTATUS pst = 0;
@@ -5914,19 +5972,26 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
             extern bool tt_privilege_enabled(DWORD luid);
             if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */)) {
                 tt_handle_close(h);
+                if (__builtin_expect(tt_debug >= 2 && caller_ra, 0)) trace_open_key(root, sub, access, ST_ACCESS_DENIED, caller_ra);
                 return ST_ACCESS_DENIED;
             }
         }
         if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
     }
-    return reg_status(e);
+    NTSTATUS_ res = reg_status(e);
+    if (__builtin_expect(tt_debug >= 2 && caller_ra, 0)) trace_open_key(root, sub, access, res, caller_ra);
+    return res;
 }
 static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts)
 {
-    return nt_open_key_ex_impl(out, access, oa, opts, true, true);
+    return nt_open_key_ex_impl(out, access, oa, opts, true, true, __builtin_return_address(0));
 }
-static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa) { TT_REG_CALL; return tt_NtOpenKeyEx(out, access, oa, 0); }
+static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa)
+{
+    TT_REG_CALL;
+    return nt_open_key_ex_impl(out, access, oa, 0, true, true, __builtin_return_address(0));
+}
 static WINAPI NTSTATUS_ tt_NtDeleteKey(HANDLE k)
 {
     if (NTSTATUS_ st = key_ref(k)) return st;

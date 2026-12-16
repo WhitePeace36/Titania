@@ -319,10 +319,18 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
 }
 
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
+static __attribute__((noinline)) WINAPI BOOL close_handle_via_nt(void *fn, HANDLE h)
+{
+    NTSTATUS st = ((NTSTATUS (WINAPI *)(HANDLE))fn)(h);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_CloseHandle(HANDLE h)
 {
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return TRUE;
+    static void *s_ntclose;
+    if (void *fn = tt_ntdll_hooked(&s_ntclose, "NtClose")) return close_handle_via_nt(fn, h);
     if (handle_close_impl(h, nullptr) != 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     return TRUE;
 }
@@ -2461,13 +2469,13 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
 void tt_trace_obj(const char *fn, const WCHAR *name, size_t n, DWORD access, HANDLE h, DWORD code, bool nt, bool create,
                   const void *caller)
 {
-    static int count;
+    thread_local int count;
     if (!tt_debug) return;
     caller = tt_sud_unwrap_caller(caller);
     if (tt_code_is_titania(caller)) return;
     if (create && (!name || !n || !*name)) return;   /* unnamed */
     if (create && (nt ? !code : h && code != ERROR_ALREADY_EXISTS)) return;   /* a new object */
-    if (__atomic_fetch_add(&count, 1, __ATOMIC_RELAXED) >= 2000) return;
+    if (count++ >= 2000) return;
     DWORD keep = tt_get_last_error();
     std::string q;
     if (!name) q = "NULL";

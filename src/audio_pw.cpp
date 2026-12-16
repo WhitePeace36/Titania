@@ -1006,10 +1006,20 @@ public:
         pw_properties *props = pw.p_pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, capture ? "Capture" : "Playback",
                                                       PW_KEY_MEDIA_ROLE, "Game", PW_KEY_APP_NAME, app, PW_KEY_NODE_NAME, app,
                                                       PW_KEY_APP_ICON_NAME, "applications-games", nullptr);
-        /* Only request a custom node.latency (lowering the shared PipeWire sink's graph quantum) when the app
-         * explicitly asks for low latency (exclusive mode or IAudioClient3 < 10 ms); standard 10 ms shared streams
-         * run at the graph's existing quantum so opening/closing a game never re-clocks other applications' audio. */
-        if (low_latency) pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", period, f.rate);
+        /* Request period/rate only when the app explicitly asks for low latency (exclusive or IAudioClient3 < 10 ms).
+         * For standard 10 ms shared streams, request the graph's existing clock.quantum (scaled to f.rate) so we
+         * never lower/re-clock desktop audio, while also preventing PipeWire from floating up to clock.max-quantum
+         * (e.g. 8192 frames / 42.7 ms at 192 kHz, exceeding a 40 ms WASAPI buffer and causing fill-to-padding bursts). */
+        if (low_latency) {
+            pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", period, f.rate);
+        } else if (uint32_t gq = __atomic_load_n(&clock_quantum, __ATOMIC_ACQUIRE)) {
+            uint32_t dq = scale_graph_quantum(gq, f.rate);
+            uint32_t minq = scale_graph_quantum(__atomic_load_n(&clock_min_quantum, __ATOMIC_ACQUIRE), f.rate);
+            uint32_t maxq = scale_graph_quantum(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE), f.rate);
+            if (minq && dq < minq) dq = minq;
+            if (maxq && dq > maxq) dq = maxq;
+            if (dq) pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", dq, f.rate);
+        }
         pw.p_pw_properties_set(props, PW_KEY_NODE_DESCRIPTION, loopback ? "WASAPI loopback" : capture ? "WASAPI capture" : "WASAPI stream");
         if (loopback) pw.p_pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true");
         if (!follow_default && !device.empty()) pw.p_pw_properties_set(props, PW_KEY_TARGET_OBJECT, device.c_str());

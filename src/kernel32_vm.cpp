@@ -2985,6 +2985,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     }
     region_ensure_slack_locked();
     mem_lock_leave();
+    if (__builtin_expect((prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
     if (__builtin_expect((tt_debug >= 2 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
         trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */

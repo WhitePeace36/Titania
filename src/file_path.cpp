@@ -323,7 +323,8 @@ static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     free(u);
     return r;
 }
-static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa); free(a); return r; }
+BOOL tt_dir_create_w(const WCHAR *p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa); free(a); return r; }
+static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { return tt_dir_create_w(p, sa); }
 static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa) { (void)t; return tt_CreateDirectoryW(p, sa); }
 
 /* a device has the attributes of an empty file (Windows: FILE_ATTRIBUTE_ARCHIVE, size 0, no times); 0: not one */
@@ -351,11 +352,12 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
     free(u);
     return a;
 }
-static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p)
+DWORD tt_file_get_attrs_w(const WCHAR *p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
     char *a = tt_w2u(p, -1); DWORD r = u8_GetFileAttributes(a); free(a); return r;
 }
+static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { return tt_file_get_attrs_w(p); }
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
  * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
 static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
@@ -382,11 +384,12 @@ static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
     if (xe && xe != ENOTSUP && xe != EPERM) { tt_set_last_error(tt_errno_to_win(xe)); return FALSE; }   /* no xattrs: mode bits only */
     return TRUE;
 }
-static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a)
+BOOL tt_set_file_attrs_w(const WCHAR *p, DWORD a)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     char *s = tt_w2u(p, -1); BOOL r = u8_SetFileAttributes(s, a); free(s); return r;
 }
+static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a) { return tt_set_file_attrs_w(p, a); }
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
 static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
 {

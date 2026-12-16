@@ -1910,24 +1910,40 @@ private:
         uint32_t prime_goal = 0;
         uint32_t seen_start_gen = 0;
         bool ev_pending = false;
-        bool prime_in_flight = false;
-        auto calc_prime_goal = [&]() -> uint32_t {
+        bool render_in_flight = false;
+        bool prime_grace = false;
+        struct timespec prime_ready_at = {};
+        auto calc_prime_goal = [&](bool full_quantum) -> uint32_t {
             if (!event_mode_ || !event_ || capture_ || !stream_) return 0;
             uint32_t cap_goal = stream_->buffered_frames(period_frames_);
-            /* In shared mode with quantum > period, require strictly > 1 period queued after a
-             * quantum (period + 1): from 0 this primes 2 periods, from 1..period-1 it adds 1 period,
-             * keeping post-quantum fill <= 2*period so a 3*period WASAPI ring never overflows. */
-            uint32_t goal = (shared_ && cap_goal > 2u * period_frames_) ? period_frames_ + 1u : period_frames_;
-            if (shared_ && bufsize_ > period_frames_ && goal > bufsize_ - period_frames_)
-                goal = bufsize_ - period_frames_;
+            uint32_t goal;
+            if (full_quantum && shared_ && cap_goal > 2u * period_frames_) {
+                /* Startup / RT underrun recovery: fill up to one full server quantum while keeping
+                 * at least one period writable in the server ring so AudioClient::ring_ never overflows. */
+                goal = cap_goal - period_frames_;
+                if (goal > bufsize_) goal = bufsize_;
+            } else {
+                /* Post-quantum low-cushion refill: require strictly > 1 period queued (period + 1)
+                 * so 1-period-per-event apps add one cushion period without overflowing a 3-period ring. */
+                goal = (shared_ && cap_goal > 2u * period_frames_) ? period_frames_ + 1u : period_frames_;
+                if (shared_ && bufsize_ > period_frames_ && goal > bufsize_ - period_frames_)
+                    goal = bufsize_ - period_frames_;
+            }
             if (goal > cap_goal) goal = cap_goal;
             return goal;
+        };
+        auto mark_drained = [&]() {
+            render_in_flight = false;
+            struct timespec t;
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            prime_ready_at = ts_add_ns(t, period_ns / 8);
+            prime_grace = true;
         };
         auto drain_render = [&]() {
             if (!capture_ && held_ > 0 && stream_->writable() > 0) {
                 UINT64 c0 = consumed_;
                 tick(false);
-                if (consumed_ > c0) prime_in_flight = false;
+                if (consumed_ > c0) mark_drained();
             }
         };
         pthread_mutex_lock(&lock_);
@@ -1984,11 +2000,13 @@ private:
                 rem_acc = 0;
                 ev_pending = false;
                 prime_goal = 0;
-                prime_in_flight = false;
+                render_in_flight = false;
+                prime_grace = false;
                 last_underrun = stream_->underrun_seq();
                 drain_render();
+                prime_grace = false;   /* no grace delay needed before Start's initial periodic event */
                 if (!capture_ && event_mode_ && event_) {
-                    uint32_t g = calc_prime_goal();
+                    uint32_t g = calc_prime_goal(true);
                     if (g && stream_->queued_frames() < g) prime_goal = g;
                 }
             } else {
@@ -2004,14 +2022,15 @@ private:
                 } else {
                     UINT64 c0 = consumed_;
                     tick(false);
-                    if (consumed_ > c0) prime_in_flight = false;
+                    if (consumed_ > c0) mark_drained();
                     if (event_mode_ && event_) {
                         if (!shared_ && bufsize_ - held_ < period_frames_ && !ev_pending) {
                             /* Exclusive mode (bufsize == period): defer briefly until RT drain frees a full period */
                             ev_pending = true;
                         } else {
                             ev_pending = false;
-                            if (prime_goal) prime_in_flight = true;
+                            render_in_flight = true;
+                            prime_grace = false;
                             signal_event();
                         }
                     }
@@ -2023,25 +2042,34 @@ private:
             if (!capture_ && ev_pending && bufsize_ - held_ >= period_frames_) {
                 ev_pending = false;
                 if (event_mode_ && event_) {
-                    if (prime_goal) prime_in_flight = true;
+                    render_in_flight = true;
+                    prime_grace = false;
                     signal_event();
                 }
             }
+            bool waiting_prime_grace = false;
             if (!capture_ && prime_goal) {
                 if (stream_->queued_frames() >= prime_goal) {
                     prime_goal = 0;
-                    prime_in_flight = false;
-                } else if (!prime_in_flight && event_mode_ && event_ &&
+                    prime_grace = false;
+                } else if (!render_in_flight && event_mode_ && event_ &&
+                           stream_->writable() >= period_frames_ &&
                            bufsize_ - held_ >= period_frames_ &&
                            ts_diff_ns(next, now) >= period_ns / 4) {
-                    prime_in_flight = true;
-                    ev_pending = false;
-                    signal_event();
+                    if (prime_grace && ts_diff_ns(prime_ready_at, now) > 0) {
+                        waiting_prime_grace = true;
+                    } else {
+                        render_in_flight = true;
+                        prime_grace = false;
+                        ev_pending = false;
+                        signal_event();
+                    }
                 }
             }
 
             uint32_t wseq = stream_->wake_seq();
             struct timespec wait_dl = overdue ? ts_add_ns(now, period_ns / 4) : next;
+            if (waiting_prime_grace && ts_diff_ns(wait_dl, prime_ready_at) > 0) wait_dl = prime_ready_at;
             pthread_mutex_unlock(&lock_);
             int w = stream_->wait_event(rt_seq, wseq, &wait_dl);
             pthread_mutex_lock(&lock_);
@@ -2062,14 +2090,15 @@ private:
                 else {
                     UINT64 c0 = consumed_;
                     tick(false);
-                    if (consumed_ > c0) prime_in_flight = false;
+                    if (consumed_ > c0) mark_drained();
                     uint32_t u = stream_->underrun_seq();
                     uint32_t qd = stream_->queued_frames();
-                    uint32_t g = calc_prime_goal();
+                    bool underrun = (u != last_underrun);
+                    uint32_t g = calc_prime_goal(underrun);
                     bool low_cushion = shared_ && g > period_frames_ && qd < period_frames_;
-                    if (u != last_underrun || low_cushion) {
+                    if (underrun || low_cushion) {
                         last_underrun = u;
-                        if (g && qd < g) prime_goal = g;
+                        if (g && qd < g && g > prime_goal) prime_goal = g;
                     }
                 }
             } else if (w == -1) {

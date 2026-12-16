@@ -1002,9 +1002,21 @@ void tt_io_last_close(tt_object *o)
     if (o->u.file.comm) tt_comm_cancel(o, NULL, NULL);
     tt_flocks_cancel(o, NULL, NULL);
 }
+static __attribute__((noinline)) WINAPI BOOL cancel_io_via_nt(void *fn, HANDLE h, OVERLAPPED_ *ov, bool ex)
+{
+    struct iosb_t { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+    tt::GuestScratch<iosb_t> io;
+    if (!io) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    NTSTATUS st = ex ? ((NTSTATUS (WINAPI *)(HANDLE, void *, iosb_t *))fn)(h, ov, io.get())
+                     : ((NTSTATUS (WINAPI *)(HANDLE, iosb_t *))fn)(h, io.get());
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    return TRUE;
+}
 /* CancelIoEx: every thread's operations on the object (ov NULL) or the one with ov */
 static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
 {
+    static void *s_ntcioex;
+    if (void *fn = tt_ntdll_hooked(&s_ntcioex, "NtCancelIoFileEx")) return cancel_io_via_nt(fn, h, ov, true);
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_nt_req *pin = nullptr;
@@ -1018,6 +1030,8 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
  * thread's, so one thread's CancelIo aborted the reads of the others sharing the handle) */
 static WINAPI BOOL tt_CancelIo(HANDLE h)
 {
+    static void *s_ntcio;
+    if (void *fn = tt_ntdll_hooked(&s_ntcio, "NtCancelIoFile")) return cancel_io_via_nt(fn, h, nullptr, false);
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     cancel_all_kinds(o.get(), NULL, tt_current());

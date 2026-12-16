@@ -969,6 +969,51 @@ static inline bool is_builtin_thunk_head(const uint8_t *b)
 #endif
     return false;
 }
+bool tt_ntdll_patched = false;
+void tt_note_ntdll_write(const void *addr, size_t size)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED), 0)) return;
+    if (!addr || !size) return;
+    uintptr_t a = (uintptr_t)addr, e = a + size;
+    if (e < a) e = ~(uintptr_t)0;
+    bool hit = tt::with_module_by_name("ntdll", [&](tt_module *m) {
+        if (!m || !m->builtin || !m->base || !m->size) return false;
+        uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
+        return a < hi && e > lo;
+    });
+    if (hit) __atomic_store_n(&tt_ntdll_patched, true, __ATOMIC_RELEASE);
+}
+__attribute__((noinline)) WINAPI void *tt_ntdll_export_in_image(void **slot, const char *name)
+{
+    void *fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (fn) return fn;
+    tt_module *nt = tt::with_module_by_name("ntdll", [](tt_module *m) { return m && m->builtin ? m : nullptr; });
+    if (nt) {
+        fn = tt_get_proc_address(nt, name, 0);
+        if (fn) __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
+    }
+    return fn;
+}
+__attribute__((noinline)) WINAPI void *tt_ntdll_hooked_slow(void **slot, const char *name)
+{
+    if (!tt_thread_has_teb()) return nullptr;
+    void *fn = tt_ntdll_export_in_image(slot, name);
+    if (!fn) return nullptr;
+#ifdef __x86_64__
+    extern bool tt_syscall_stub_unchanged(const void *fn, const char *name);
+    uint8_t *st = tt_ntdll_stubs();
+    if (st && (const uint8_t *)fn >= st && (const uint8_t *)fn < st + tt_syscall_stub_span(TT_STUBS_NTDLL))
+        return tt_syscall_stub_unchanged(fn, name) ? nullptr : fn;
+    const uint8_t *b = (const uint8_t *)fn;
+    if (is_builtin_thunk_head(b) && (b[NT_BODY_JMP] == 0xE8 || (b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25)))
+        return nullptr;
+#else
+    const uint8_t *b = (const uint8_t *)fn;
+    if (is_builtin_thunk_head(b) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25)
+        return nullptr;
+#endif
+    return fn;
+}
 #ifdef __x86_64__
 /* Topic 525: the value of every used function-table (.data) slot in an x86-64 builtin's system32 file. A program that
  * maps the file by hand (CreateFile/ReadFile + VirtualAlloc + section copies, never LoadLibrary: Black Ops Cold War's
@@ -5133,6 +5178,13 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
     uintptr_t lo = 0, hi = 0;
     if (tt_thread_has_teb()) { lo = TEB_FIELD(uintptr_t, TEB_StackLimit); hi = TEB_FIELD(uintptr_t, TEB_StackBase); }
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
+#ifdef __x86_64__
+    extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_guest_rsp __attribute__((tls_model("local-exec")));
+    if (tt_syscall_on_stack(sp)) {
+        uintptr_t gsp = tt_sud_last_guest_rsp & ~(uintptr_t)(sizeof(void *) - 1);
+        if (gsp && !tt_syscall_on_stack(gsp)) sp = gsp;
+    }
+#endif
     const void *const *w = (const void *const *)sp;
     size_t nw = lo && hi > lo && sp >= lo && sp < hi ? (hi - sp) / sizeof(void *) : 0;
     stack_t alt = {};

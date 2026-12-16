@@ -1859,9 +1859,130 @@ static bool allocated_ranges(int fd, int64_t off, int64_t len, BYTE *out, DWORD 
     close(sfd);
     return ok;
 }
+/* File-system FSCTLs shared by DeviceIoControl and NtFsControlFile (when NtFsControlFile is hooked and chains).
+ * Returns true if the code was handled (setting *st_out and *info_out), false to fall through. */
+bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULONG on, NTSTATUS *st_out, ULONG *info_out)
+{
+    auto ret = [&](NTSTATUS st, ULONG n = 0) { *st_out = st; *info_out = n; return true; };
+    if (f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0 && (c == 0x9C040 || c == 0x9003C)) {
+        int fl = 0;
+        bool have = ioctl(f->u.file.fd, FS_IOC_GETFLAGS, &fl) == 0;
+        if (c == 0x9C040) {
+            if (f->u.file.access && (f->u.file.access & 3) != 3) return ret((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+            if (!i || in < 2) return ret((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */);
+            if (!tt_mem_readable(i, 2)) return ret((NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */);
+            USHORT fmt; memcpy(&fmt, i, 2);
+            if (fmt > 2 /* COMPRESSION_FORMAT_LZNT1 */) return ret((NTSTATUS)0xC000000D);
+            if (have && !in_prefix_drive(f->u.file.fd)) have = false;
+            if (have) { int nf = fmt ? (fl | FS_COMPR_FL) : (fl & ~FS_COMPR_FL); if (nf != fl && ioctl(f->u.file.fd, FS_IOC_SETFLAGS, &nf)) {} }
+            return ret(0, 0);
+        }
+        if (!o || on < 2) return ret((NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */);
+        if (!tt_mem_writable(o, 2)) return ret((NTSTATUS)0xC0000005);
+        USHORT fmt = have && (fl & FS_COMPR_FL) ? 2 : 0;
+        memcpy(o, &fmt, 2);
+        return ret(0, 2);
+    }
+    bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && !f->u.file.sock && !f->u.file.comm && f->u.file.fd >= 0;
+    if (plain && c == 0x900C4) {   /* FSCTL_SET_SPARSE: FILE_SET_SPARSE_BUFFER (BOOLEAN SetSparse) or none (TRUE) */
+        if (f->u.file.access && !(f->u.file.access & (0x2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */)))
+            return ret((NTSTATUS)0xC0000022);
+        if (i && in && !tt_mem_readable(i, 1)) return ret((NTSTATUS)0xC0000005);
+        bool set = !i || !in || *(const BYTE *)i;
+        DWORD a = fd_dosattrib(f->u.file.fd), na = set ? a | 0x200 : a & ~0x200u;
+        char v[16];
+        int vn = snprintf(v, sizeof v, "0x%x", (unsigned)na);
+        if (na != a && fsetxattr(f->u.file.fd, "user.DOSATTRIB", v, (size_t)vn, 0) && errno != ENOTSUP)
+            return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(errno)));
+        return ret(0, 0);
+    }
+    if (plain && c == 0x980C8) {   /* FSCTL_SET_ZERO_DATA: FILE_ZERO_DATA_INFORMATION { FileOffset, BeyondFinalZero } */
+        if (f->u.file.access && !(f->u.file.access & 0x2 /* FILE_WRITE_DATA */)) return ret((NTSTATUS)0xC0000022);
+        LONGLONG z[2];
+        if (!i || in < sizeof z) return ret((NTSTATUS)0xC000000D);
+        if (!tt_mem_readable(i, sizeof z)) return ret((NTSTATUS)0xC0000005);
+        memcpy(z, i, sizeof z);
+        if (z[0] < 0 || z[1] < z[0]) return ret((NTSTATUS)0xC000000D);
+        struct stat st;
+        if (fstat(f->u.file.fd, &st)) return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(errno)));
+        int64_t off = z[0], beyond = std::min<int64_t>(z[1], st.st_size);
+        if (off < beyond) {
+            int64_t len = beyond - off;
+            if (fallocate(f->u.file.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len) != 0) {
+                int fe = errno;
+                if (fe != EOPNOTSUPP && fe != ENOSYS && fe != EINVAL) return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(fe)));
+                static const BYTE zeros[65536] = {};
+                int64_t pos = off;
+                while (pos < beyond) {
+                    size_t chunk = (size_t)std::min<int64_t>(beyond - pos, (int64_t)sizeof zeros);
+                    ssize_t w;
+                    do w = pwrite(f->u.file.fd, zeros, chunk, (off_t)pos); while (w < 0 && errno == EINTR);
+                    if (w <= 0) return ret((NTSTATUS)(0xC0070000u | tt_errno_to_win(w < 0 ? errno : EIO)));
+                    pos += w;
+                }
+            }
+        }
+        return ret(0, 0);
+    }
+    if (plain && c == 0x940CF) {   /* FSCTL_QUERY_ALLOCATED_RANGES: FILE_ALLOCATED_RANGE_BUFFER in, an array of them out */
+        LONGLONG q[2];
+        if (!i || in < sizeof q) return ret((NTSTATUS)0xC000000D);
+        if (!tt_mem_readable(i, sizeof q)) return ret((NTSTATUS)0xC0000005);
+        memcpy(q, i, sizeof q);
+        if (q[0] < 0 || q[1] < 0 || q[0] > INT64_MAX - q[1]) return ret((NTSTATUS)0xC000000D);
+        if (!o || on < sizeof q) return ret((NTSTATUS)0xC0000023);
+        if (!tt_mem_writable(o, on)) return ret((NTSTATUS)0xC0000005);
+        DWORD n = 0;
+        bool all = allocated_ranges(f->u.file.fd, q[0], q[1], (BYTE *)o, on / 16, &n);
+        if (all) return ret(0, n * 16);
+        return ret((NTSTATUS)0x80000005 /* STATUS_BUFFER_OVERFLOW */, n * 16);
+    }
+    if (plain && c == 0x90028 /* FSCTL_IS_VOLUME_MOUNTED */) return ret(0, 0);
+    if (plain && c == 0x90064 /* FSCTL_GET_NTFS_VOLUME_DATA */) {
+        if (!o || on < 96 /* sizeof(NTFS_VOLUME_DATA_BUFFER) */) return ret((NTSTATUS)0xC0000023);
+    }
+    if (plain && c == 0x900F4 /* FSCTL_QUERY_USN_JOURNAL */) {
+        if (!o || on < 56 /* sizeof(USN_JOURNAL_DATA_V0) */) return ret((NTSTATUS)0xC00000E8 /* STATUS_INVALID_USER_BUFFER */);
+    }
+    return false;
+}
+static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)
+{
+    struct iosb_t { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+    struct ov_t { ULONG_PTR Internal, InternalHigh; DWORD Off, OffHi; HANDLE hEvent; };
+    typedef NTSTATUS (WINAPI *nt_fsctl_t)(HANDLE, HANDLE, void *, void *, iosb_t *, ULONG, void *, ULONG, void *, ULONG);
+    if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    tt::GuestScratch<iosb_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    ov_t *ovp = (ov_t *)ov;
+    HANDLE ev = ovp ? (HANDLE)((uintptr_t)ovp->hEvent & ~(uintptr_t)1) : NULL;
+    void *apc_ctx = (ovp && !((uintptr_t)ovp->hEvent & 1)) ? ovp : NULL;
+    iosb_t *iop = ovp ? (iosb_t *)ovp : sc.get();
+    if (ovp) ovp->Internal = 0x103 /* STATUS_PENDING */;
+    NTSTATUS st = ((nt_fsctl_t)fn)(h, ev, NULL, apc_ctx, iop, c, i, in, o, on);
+    if (st == (NTSTATUS)0x103) {
+        if (ovp) { tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
+        typedef NTSTATUS (WINAPI *wfso_t)(HANDLE, BOOLEAN, void *);
+        static void *s_wfso;
+        if (auto wfso = (wfso_t)tt_ntdll_export_in_image(&s_wfso, "NtWaitForSingleObject")) wfso(h, FALSE, NULL);
+        st = sc->Status;
+    }
+    if (st < 0) {
+        if (r && ((ULONG)st >> 30) == 2 /* warning, e.g. STATUS_BUFFER_OVERFLOW */) *r = (DWORD)iop->Information;
+        tt_set_last_nt_error(st);
+        return FALSE;
+    }
+    if (r) *r = (DWORD)iop->Information;
+    return TRUE;
+}
 static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)
 {
     /* *r is left as it was when the request fails with an error status (Windows: only warnings/success report a count) */
+    if (((c >> 16) & 0xFFFFu) == 9u /* FILE_DEVICE_FILE_SYSTEM */) {
+        static void *s_ntfsctl;
+        if (void *fn = tt_ntdll_hooked(&s_ntfsctl, "NtFsControlFile"))
+            return fsctl_via_nt(fn, h, c, i, in, o, on, r, ov);
+    }
     tt::Ref f = tt::handle(h, 0);
     if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
@@ -1894,95 +2015,16 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */
     auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };
-    /* FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION on files and directories of C: (NTFS): the Linux
-     * file system's own compression flag where it has one (btrfs: FS_COMPR_FL); elsewhere the data
-     * stays uncompressed, which programs cannot tell apart (the .NET Framework installer compresses
-     * its assembly directories). Only files of the prefix get the flag (review 75 F9): elsewhere (Z:, the
-     * host) it succeeds and changes nothing, as on a volume that compresses nothing. Setting needs
-     * FILE_READ_DATA | FILE_WRITE_DATA on the handle, as the control code says. */
-    if (f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0 && (c == 0x9C040 || c == 0x9003C)) {
-        int fl = 0;
-        bool have = ioctl(f->u.file.fd, FS_IOC_GETFLAGS, &fl) == 0;
-        if (c == 0x9C040) {
-            if (f->u.file.access && (f->u.file.access & 3) != 3) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-            if (!i || in < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            if (!tt_mem_readable(i, 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-            USHORT fmt; memcpy(&fmt, i, 2);
-            if (fmt > 2 /* COMPRESSION_FORMAT_LZNT1 */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            if (have && !in_prefix_drive(f->u.file.fd)) have = false;
-            if (have) { int nf = fmt ? (fl | FS_COMPR_FL) : (fl & ~FS_COMPR_FL); if (nf != fl && ioctl(f->u.file.fd, FS_IOC_SETFLAGS, &nf)) {} }
-            return done(0);
+    {
+        NTSTATUS fst = 0; ULONG fn = 0;
+        if (tt_file_fsctl(f.get(), c, i, in, o, on, &fst, &fn)) {
+            if (!fst) { if (c == 0x90028) tt_set_last_error(0); return done(fn); }
+            if (r && ((ULONG)fst >> 30) == 2) *r = fn;
+            tt_set_last_error(((ULONG)fst >> 16) == 0xC007u ? (DWORD)(fst & 0xFFFFu) : tt_set_last_nt_error(fst));
+            return FALSE;
         }
-        if (!o || on < 2) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_mem_writable(o, 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        USHORT fmt = have && (fl & FS_COMPR_FL) ? 2 : 0;
-        memcpy(o, &fmt, 2);
-        return done(2);
     }
     bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && !f->u.file.sock && !f->u.file.comm && f->u.file.fd >= 0;
-    if (plain && c == 0x900C4) {   /* FSCTL_SET_SPARSE: FILE_SET_SPARSE_BUFFER (BOOLEAN SetSparse) or none (TRUE) */
-        if (f->u.file.access && !(f->u.file.access & (0x2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-        if (i && in && !tt_mem_readable(i, 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        bool set = !i || !in || *(const BYTE *)i;
-        DWORD a = fd_dosattrib(f->u.file.fd), na = set ? a | 0x200 : a & ~0x200u;
-        char v[16];
-        int vn = snprintf(v, sizeof v, "0x%x", (unsigned)na);
-        if (na != a && fsetxattr(f->u.file.fd, "user.DOSATTRIB", v, (size_t)vn, 0) && errno != ENOTSUP) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-        return done(0);
-    }
-    if (plain && c == 0x980C8) {   /* FSCTL_SET_ZERO_DATA: FILE_ZERO_DATA_INFORMATION { FileOffset, BeyondFinalZero } */
-        if (f->u.file.access && !(f->u.file.access & 0x2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-        LONGLONG z[2];
-        if (!i || in < sizeof z) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!tt_mem_readable(i, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        memcpy(z, i, sizeof z);
-        if (z[0] < 0 || z[1] < z[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        struct stat st;
-        if (fstat(f->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-        int64_t off = z[0], beyond = std::min<int64_t>(z[1], st.st_size);
-        if (off < beyond) {
-            int64_t len = beyond - off;
-            if (fallocate(f->u.file.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len) != 0) {
-                int fe = errno;
-                if (fe != EOPNOTSUPP && fe != ENOSYS && fe != EINVAL) { tt_set_last_error(tt_errno_to_win(fe)); return FALSE; }
-                static const BYTE zeros[65536] = {};
-                int64_t pos = off;
-                while (pos < beyond) {
-                    size_t chunk = (size_t)std::min<int64_t>(beyond - pos, (int64_t)sizeof zeros);
-                    ssize_t w;
-                    do w = pwrite(f->u.file.fd, zeros, chunk, (off_t)pos); while (w < 0 && errno == EINTR);
-                    if (w <= 0) { tt_set_last_error(tt_errno_to_win(w < 0 ? errno : EIO)); return FALSE; }
-                    pos += w;
-                }
-            }
-        }
-        return done(0);
-    }
-    if (plain && c == 0x940CF) {   /* FSCTL_QUERY_ALLOCATED_RANGES: FILE_ALLOCATED_RANGE_BUFFER in, an array of them out */
-        LONGLONG q[2];
-        if (!i || in < sizeof q) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!tt_mem_readable(i, sizeof q)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        memcpy(q, i, sizeof q);
-        if (q[0] < 0 || q[1] < 0 || q[0] > INT64_MAX - q[1]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!o || on < sizeof q) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_mem_writable(o, on)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        DWORD n = 0;
-        bool all = allocated_ranges(f->u.file.fd, q[0], q[1], (BYTE *)o, on / 16, &n);
-        if (all) return done(n * 16);
-        if (r) *r = n * 16;   /* STATUS_BUFFER_OVERFLOW: a warning, the ranges that fitted */
-        tt_set_last_error(ERROR_MORE_DATA);
-        return FALSE;
-    }
-    if (plain && c == 0x90028 /* FSCTL_IS_VOLUME_MOUNTED */) {
-        tt_set_last_error(0);
-        return done(0);
-    }
-    if (plain && c == 0x90064 /* FSCTL_GET_NTFS_VOLUME_DATA */) {
-        if (!o || on < 96 /* sizeof(NTFS_VOLUME_DATA_BUFFER) */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    }
-    if (plain && c == 0x900F4 /* FSCTL_QUERY_USN_JOURNAL */) {
-        if (!o || on < 56 /* sizeof(USN_JOURNAL_DATA_V0) */) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
-    }
     if (f->type == TT_OBJ_FILE && !f->u.file.pipe) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
         if (plain && c == 0x900A8 /* FSCTL_GET_REPARSE_POINT */ && in != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);

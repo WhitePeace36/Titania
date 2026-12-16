@@ -173,11 +173,13 @@ const unixlib_entry_t *lib_for_module(const void *base)
 }
 
 /* ---- the dispatcher PE code calls (Windows ABI) ---- */
-/* Stack-allocated frame chain tracking active __wine_unix_call nesting on this thread so SEH/longjmp
- * unwinds (tt_seh_frames_left -> tt_unix_call_unwind) pop unwound frames and never leak tt_unix_call_depth.
- * KeUserModeCallback pushes a depth=0 frame so Windows syscalls inside PE callbacks dispatch normally. */
-struct ucall_frame { uintptr_t sp; ucall_frame *prev; int depth; };
-__thread ucall_frame *ucall_top;
+/* Fixed-size TLS frame stack tracking active __wine_unix_call nesting on this thread so SEH/longjmp
+ * (and raw __builtin_longjmp) unwinds never leave dangling stack pointers or leak tt_unix_call_depth.
+ * KeUserModeCallback / VEH dispatch push a depth=0 frame so Windows syscalls inside PE callbacks dispatch normally. */
+struct ucall_frame { uintptr_t sp; int depth; };
+constexpr size_t UCALL_MAX = 32;
+__thread ucall_frame ucall_items[UCALL_MAX];
+__thread size_t ucall_n;
 
 /* ---- KeUserModeCallback / NtCallbackReturn ---- */
 struct cb_frame { jmp_buf jb; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
@@ -192,37 +194,50 @@ __thread size_t cb_buf_size;
  * Windows NT syscalls under SUD (syscall.cpp). */
 extern "C" { __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth; }
 
+static bool ucall_left_same_stack(uintptr_t fsp, uintptr_t sp)
+{
+    if (tt_thread_has_teb()) {
+        uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+        if (lo && hi && sp >= lo && sp <= hi) return fsp >= lo && fsp < hi && fsp <= sp;
+    }
+    return fsp <= sp && sp - fsp < (16u << 20);
+}
+static inline void ucall_push(uintptr_t sp, int depth)
+{
+    while (ucall_n && ucall_left_same_stack(ucall_items[ucall_n - 1].sp, sp)) ucall_n--;
+    if (ucall_n < UCALL_MAX) ucall_items[ucall_n++] = { sp, depth };
+    tt_unix_call_depth = depth;
+}
+static inline void ucall_pop(uintptr_t sp)
+{
+    while (ucall_n && ucall_left_same_stack(ucall_items[ucall_n - 1].sp, sp)) ucall_n--;
+    tt_unix_call_depth = ucall_n ? ucall_items[ucall_n - 1].depth : 0;
+}
+
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args)
 {
     if (!handle) return ST_DLL_NOT_FOUND;
-    ucall_frame f = { (uintptr_t)&f, ucall_top, tt_unix_call_depth + 1 };
-    ucall_top = &f;
-    tt_unix_call_depth = f.depth;
+    uintptr_t sp = (uintptr_t)&handle;
+    ucall_push(sp, tt_unix_call_depth + 1);
     NTSTATUS st = ((const unixlib_entry_t *)(ULONG_PTR)handle)[code](args);
-    ucall_top = f.prev;
-    tt_unix_call_depth = ucall_top ? ucall_top->depth : 0;
+    ucall_pop(sp);
     return st;
 }
 static void *dispatcher_ptr = (void *)unix_call_dispatcher;   /* ntdll!__wine_unix_call_dispatcher */
 void *tt_unix_call_dispatcher_fn(void) { return (void *)unix_call_dispatcher; }
-static_assert(sizeof(ucall_frame) <= 3 * sizeof(uintptr_t) && alignof(ucall_frame) <= alignof(uintptr_t), "ucall_frame slot size");
 extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp)
 {
-    ucall_frame *f = (ucall_frame *)(void *)slot;
-    f->sp = sp; f->prev = ucall_top; f->depth = 0;
-    ucall_top = f;
-    tt_unix_call_depth = 0;
+    slot[0] = sp;
+    ucall_push(sp, 0);
 }
 extern "C" void tt_unix_call_unpause(uintptr_t slot[3])
 {
-    ucall_frame *f = (ucall_frame *)(void *)slot;
-    ucall_top = f->prev;
-    tt_unix_call_depth = ucall_top ? ucall_top->depth : 0;
+    ucall_pop(slot[0]);
 }
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t))
 {
-    while (ucall_top && left(ucall_top->sp, sp)) ucall_top = ucall_top->prev;
-    tt_unix_call_depth = ucall_top ? ucall_top->depth : 0;
+    while (ucall_n && left(ucall_items[ucall_n - 1].sp, sp)) ucall_n--;
+    tt_unix_call_depth = ucall_n ? ucall_items[ucall_n - 1].depth : 0;
 }
 
 /* ntdll.cpp: NtQueryVirtualMemory's Wine classes (1000-1004) */

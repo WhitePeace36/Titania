@@ -1644,14 +1644,17 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     CHECK(IAudioClient_Start(ac) == S_OK, "%s: Start", label);
     LARGE_INTEGER qf, q0 = { 0 }, q1 = { 0 };
     QueryPerformanceFrequency(&qf);
-    int ev_total = 0, ev_base = 0, timeouts = 0, too_large = 0;
+    int ev_total = 0, ev_base = 0, timeouts = 0, too_large = 0, bursts = 0;
     const LONGLONG target_quanta = 32;
     DWORD deadline = GetTickCount() + 6000;
     while (hook(13) < target_quanta && GetTickCount() < deadline) {
         if (WaitForSingleObject(ev, 500) != WAIT_OBJECT_0) { timeouts++; continue; }
         ev_total++;
         if (ev_total == 6) { QueryPerformanceCounter(&q0); ev_base = ev_total; }
+        LARGE_INTEGER prev = q1;
         QueryPerformanceCounter(&q1);
+        /* a priming event overlapping the periodic one: two events < period/4 apart in steady state */
+        if (ev_total > 6 && (q1.QuadPart - prev.QuadPart) * 4 * (LONGLONG)rate < (LONGLONG)period_frames * qf.QuadPart) bursts++;
         UINT32 pad = 0;
         IAudioClient_GetCurrentPadding(ac, &pad);
         UINT32 room = bufsize > pad ? bufsize - pad : 0;
@@ -1680,15 +1683,16 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     double actual_hz = elapsed > 0.0 ? (double)(ev_total - ev_base) / elapsed : 0.0;
     double expect_hz = (double)rate / (double)period_frames;
     double err_pct = expect_hz > 0.0 ? fabs(actual_hz - expect_hz) * 100.0 / expect_hz : 100.0;
-    printf("quantum[%s]: q=%u rate=%u period=%u buf=%u quanta=%lld ev=%d rate=%.2fHz (exp %.2fHz, err %.2f%%) und=%lld (first=%lld steady=%lld) too_large=%d\n",
+    printf("quantum[%s]: q=%u rate=%u period=%u buf=%u quanta=%lld ev=%d rate=%.2fHz (exp %.2fHz, err %.2f%%) und=%lld (first=%lld steady=%lld) too_large=%d bursts=%d\n",
            label, quantum, rate, period_frames, bufsize, (long long)quanta, ev_total, actual_hz, expect_hz, err_pct,
-           (long long)tot_und, (long long)first_und, (long long)steady_und, too_large);
+           (long long)tot_und, (long long)first_und, (long long)steady_und, too_large, bursts);
     CHECK(quanta >= target_quanta, "%s: ran only %lld quanta", label, (long long)quanta);
     CHECK(timeouts == 0, "%s: timeouts %d", label, timeouts);
     CHECK(steady_und == 0, "%s: steady-state underrun %lld frames", label, (long long)steady_und);
     if (prefill && (bufsize >= quantum || !early_first_ms))
         CHECK(first_und == 0, "%s: first-quantum underrun %lld frames", label, (long long)first_und);
     if (!fill_all) CHECK(too_large == 0, "%s: GetBuffer insufficient room %d times", label, too_large);
+    else CHECK(bursts == 0, "%s: %d double-event bursts (priming overlapped the periodic event)", label, bursts);
     CHECK(err_pct <= 2.0, "%s: event rate %.2f Hz vs expected %.2f Hz (%.2f%% off)", label, actual_hz, expect_hz, err_pct);
 
     if (check_reset) {
@@ -1876,6 +1880,7 @@ static int test_quantum_pacing(void)
         run_quantum_case(dev, hook, "q2048-48k-p480-early",       2048, 48000, 480, 0, 0, 2, 0, 1);
         run_quantum_case(dev, hook, "q8192-192k-p1920-early",     8192, 192000, 1920, 0, 0, 2, 0, 1);
         run_quantum_case(dev, hook, "q8192-192k-p1920-noprefill", 8192, 192000, 1920, 0, 0, 2, 0, 0);
+        run_quantum_case(dev, hook, "q8192-192k-p1920-fill",      8192, 192000, 1920, 0, 1, 2, 0, 1);
         run_quantum_case(dev, hook, "q256-48k-p480-fixed",         256, 48000, 480, 0, 0, 2, 0, 1);
         run_quantum_case(dev, hook, "q1024-44.1k-p441-fixed",     1024, 44100, 441, 0, 0, 2, 0, 1);
         run_quantum_case(dev, hook, "q1024-48k-p480-exclusive",   1024, 48000, 480, 1, 0, 0, 0, 1);

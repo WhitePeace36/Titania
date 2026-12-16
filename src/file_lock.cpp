@@ -466,8 +466,10 @@ static void nt_lock_complete(tt_object *o, const lk_nt &nt, NTSTATUS st, tt_thre
 {
     tt_object *port = !nt.apc && nt.ctx && o->port && !(sync && (o->port_flags & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
-    if (tt_poke(&nt.io->Information, (ULONG_PTR)0))
+    if (tt_poke(&nt.io->Information, (ULONG_PTR)0)) {
         tt_poke<true>((DWORD *)&nt.io->Status, (DWORD)st);
+        tt_ov_wake_if_needed(nt.io);
+    }
     if (nt.ev) tt_event_set(nt.ev);
     if (nt.apc) {
         nt_apc *a = issuer ? (nt_apc *)malloc(sizeof *a) : nullptr;
@@ -646,9 +648,47 @@ static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len, ULONG key = 0)
     return FALSE;
 }
 static uint64_t u64(DWORD lo, DWORD hi) { return (uint64_t)hi << 32 | lo; }
+static __attribute__((noinline)) WINAPI BOOL lock_file_via_nt(void *fn, HANDLE h, uint64_t off, uint64_t len, bool excl, bool block, OVERLAPPED *o)
+{
+    typedef NTSTATUS (WINAPI *nt_lf_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK_ *, LONGLONG *, LONGLONG *, ULONG, BOOLEAN, BOOLEAN);
+    struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG off, len; };
+    tt::GuestScratch<sc_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    sc->off = (LONGLONG)off; sc->len = (LONGLONG)len;
+    HANDLE ev = o ? (HANDLE)((uintptr_t)o->hEvent & ~(uintptr_t)1) : NULL;
+    void *apc_ctx = (o && !((uintptr_t)o->hEvent & 1)) ? o : NULL;
+    IO_STATUS_BLOCK_ *iop = o ? (IO_STATUS_BLOCK_ *)o : &sc->io;
+    if (o) o->Internal = 0x103 /* STATUS_PENDING */;
+    NTSTATUS st = ((nt_lf_t)fn)(h, ev, NULL, apc_ctx, iop, &sc->off, &sc->len, 0, block ? FALSE : TRUE, excl ? TRUE : FALSE);
+    if (st == (NTSTATUS)0x103) { tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    return TRUE;
+}
+static __attribute__((noinline)) WINAPI BOOL unlock_file_via_nt(void *fn, HANDLE h, uint64_t off, uint64_t len, OVERLAPPED *o)
+{
+    typedef NTSTATUS (WINAPI *nt_uf_t)(HANDLE, IO_STATUS_BLOCK_ *, LONGLONG *, LONGLONG *, ULONG);
+    struct sc_t { IO_STATUS_BLOCK_ io; LONGLONG off, len; };
+    tt::GuestScratch<sc_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    sc->off = (LONGLONG)off; sc->len = (LONGLONG)len;
+    IO_STATUS_BLOCK_ *iop = o ? (IO_STATUS_BLOCK_ *)o : &sc->io;
+    NTSTATUS st = ((nt_uf_t)fn)(h, iop, &sc->off, &sc->len, 0);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    return TRUE;
+}
 /* LockFile: exclusive, fails at once */
-static WINAPI BOOL tt_LockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) { return lock_range(h, u64(lo, hi), u64(nlo, nhi), true, false, nullptr); }
-static WINAPI BOOL tt_UnlockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) { return unlock_range(h, u64(lo, hi), u64(nlo, nhi)); }
+static WINAPI BOOL tt_LockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi)
+{
+    static void *s_ntlf;
+    if (void *fn = tt_ntdll_hooked(&s_ntlf, "NtLockFile")) return lock_file_via_nt(fn, h, u64(lo, hi), u64(nlo, nhi), true, false, nullptr);
+    return lock_range(h, u64(lo, hi), u64(nlo, nhi), true, false, nullptr);
+}
+static WINAPI BOOL tt_UnlockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi)
+{
+    static void *s_ntuf;
+    if (void *fn = tt_ntdll_hooked(&s_ntuf, "NtUnlockFile")) return unlock_file_via_nt(fn, h, u64(lo, hi), u64(nlo, nhi), nullptr);
+    return unlock_range(h, u64(lo, hi), u64(nlo, nhi));
+}
 static void overlapped_done(OVERLAPPED *o)
 {
     o->InternalHigh = 0;
@@ -659,11 +699,20 @@ static void overlapped_done(OVERLAPPED *o)
 static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {
     if (!o || reserved || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_ntlf;
+    if (void *fn = tt_ntdll_hooked(&s_ntlf, "NtLockFile"))
+        return lock_file_via_nt(fn, h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi), flags & 2, !(flags & 1), o);
     return lock_range(h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi), flags & 2 /* LOCKFILE_EXCLUSIVE_LOCK */, !(flags & 1 /* FAIL_IMMEDIATELY */), o);
 }
 static WINAPI BOOL tt_UnlockFileEx(HANDLE h, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {
     if (!o || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_ntuf;
+    if (void *fn = tt_ntdll_hooked(&s_ntuf, "NtUnlockFile")) {
+        BOOL ok = unlock_file_via_nt(fn, h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi), o);
+        if (ok) overlapped_done(o);
+        return ok;
+    }
     BOOL ok = unlock_range(h, u64(o->Offset, o->OffsetHigh), u64(nlo, nhi));
     if (ok) overlapped_done(o);
     return ok;

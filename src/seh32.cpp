@@ -105,8 +105,14 @@ static void veh_drop_ref(veh *head, veh *target, uint64_t id)
     pthread_mutex_unlock(&veh_lock);
     if (to_free) free(to_free);
 }
-struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; veh_call_frame *prev; };
-static __thread veh_call_frame *veh_call_top;
+struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; };
+struct veh_call_stack {
+    veh_call_frame items[16];
+    size_t n;
+    void unwind(uintptr_t sp);
+    void push(uintptr_t sp, veh *head, veh *v, uint64_t id);
+};
+static __thread veh_call_stack veh_calls;
 
 static void *add_veh(veh *head, ULONG first, veh_fn fn)
 {
@@ -183,10 +189,10 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx)
         }
         pthread_mutex_unlock(&veh_lock);
         if (!cur) continue;
-        veh_call_frame vf = { (uintptr_t)&vf, head, cur, snap[i].id, veh_call_top };
-        veh_call_top = &vf;
+        uintptr_t vsp = (uintptr_t)&cur;
+        veh_calls.push(vsp, head, cur, snap[i].id);
         if (fn && fn(&ep) == -1) r = -1;
-        if (veh_call_top == &vf) veh_call_top = vf.prev;
+        if (veh_calls.n && veh_calls.items[veh_calls.n - 1].sp == vsp) veh_calls.n--;
         veh_drop_ref(head, cur, snap[i].id);
     }
     if (snap != stack_snap) free(snap);
@@ -244,15 +250,23 @@ static void unwind_locks_drop(uintptr_t sp)
 }
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
 static bool frame_left32(uintptr_t f, uintptr_t sp) { return sp > f && on_this_stack(f); }
+void veh_call_stack::unwind(uintptr_t sp)
+{
+    while (n && frame_left32(items[n - 1].sp, sp)) {
+        veh_call_frame vf = items[--n];
+        veh_drop_ref(vf.head, vf.v, vf.id);
+    }
+}
+void veh_call_stack::push(uintptr_t sp, veh *head, veh *v, uint64_t id)
+{
+    unwind(sp + 1);   /* drop frames skipped by raw/compiler longjmp (e.g. __builtin_longjmp), incl. same-depth loops */
+    if (n < sizeof items / sizeof items[0]) items[n++] = { sp, head, v, id };
+}
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     unwind_locks_drop(sp);
     tt_unix_call_unwind(sp, frame_left32);
-    while (veh_call_top && sp > veh_call_top->sp && on_this_stack(veh_call_top->sp)) {
-        veh_call_frame *vf = veh_call_top;
-        veh_call_top = vf->prev;
-        veh_drop_ref(vf->head, vf->v, vf->id);
-    }
+    veh_calls.unwind(sp);
     uintptr_t f = top_filter_frame;
     if (f && sp > f && on_this_stack(f)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
     if (tt_heap_noser && sp > tt_heap_noser && on_this_stack(tt_heap_noser)) tt_heap_noser = 0;

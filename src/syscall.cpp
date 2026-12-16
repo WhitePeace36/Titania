@@ -147,11 +147,11 @@ static const char *syscall_name_by_num(uint32_t num)
 static void syscall_trace_emit(uint32_t num, unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
                                unsigned ret, const void *caller)
 {
-    static uint32_t count;
-    constexpr uint32_t TRACE_LIMIT = 50000;
-    uint32_t n = __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED);
+    thread_local uint32_t count;
+    constexpr uint32_t TRACE_LIMIT = 15000;
+    uint32_t n = count++;
     if (n >= TRACE_LIMIT) {
-        if (n == TRACE_LIMIT) tt_log("syscall: trace limit (%u) reached, suppressing further syscall lines\n", TRACE_LIMIT);
+        if (n == TRACE_LIMIT) tt_log("syscall: trace limit (%u) reached on this thread, suppressing further syscall lines\n", TRACE_LIMIT);
         return;
     }
     void tt_code_name(const void *pc, char *out, size_t n);
@@ -438,6 +438,34 @@ void tt_syscall_write_stubs(int set, uint8_t *at)
         }
     }
 }
+bool tt_syscall_stub_unchanged(const void *fn, const char *name)
+{
+    if (!stubs_on || !fn || !name) return false;
+    int idx = tt_syscall_stub_index(TT_STUBS_NTDLL, name);
+    if (idx < 0) return false;
+    uint32_t n = (uint32_t)idx;
+    uint8_t exp[32];
+    memset(exp, 0xCC, sizeof exp);
+    if (stubs_native) {
+        static const uint8_t head_win[] = {
+            0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0,
+            0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
+            0x75, 0x03, 0x0F, 0x05, 0xC3,
+            0xCD, 0x2E, 0xC3, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        static const uint8_t plain_win[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };
+        if (sc_list[n].stub) { memcpy(exp, head_win, 32); memcpy(exp + 4, &n, 4); }
+        else { memcpy(exp, plain_win, sizeof plain_win); memcpy(exp + 4, &n, 4); }
+    } else {
+        static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
+                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
+        static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
+        uint32_t slot = (uint32_t)(TABLE_PAGE + 8 * n);
+        if (sc_list[n].stub) { memcpy(exp, head, 32); memcpy(exp + 4, &n, 4); memcpy(exp + 27, &slot, 4); }
+        else { memcpy(exp, plain, sizeof plain); memcpy(exp + 1, &n, 4); memcpy(exp + 8, &slot, 4); }
+    }
+    return memcmp(fn, exp, 32) == 0;
+}
 /* the table's entry for a number without a builtin: the stubs leave the number in eax */
 extern "C" char tt_syscall_unimpl_stub[];
 __asm__(".pushsection .text\n"
@@ -487,7 +515,7 @@ static void stubs_init(void)
     extern bool tt_kuser_reserved;   /* kernel32.cpp: the 64 KiB at 0x7FFE0000 are ours */
     if (!tt_kuser_page()) return;
     const char *nat = getenv("TITANIA_NATIVE_STUBS");
-    if (sud_on && (!nat || strcmp(nat, "0"))) {
+    if (sud_on && nat && !strcmp(nat, "1")) {
         if (tt_kuser_reserved) tt_vm_hide_range((void *)TABLE_PAGE, 0xF000);
         tt_kuser_put32(0x308, 0);   /* SystemCall = 0 (Windows 10/11): stubs execute syscall -> SUD */
         unnamed_register();
@@ -1808,6 +1836,7 @@ bool tt_signal_host_chain(int, siginfo_t *, void *) { return false; }
 bool tt_signal_foreign(int, siginfo_t *, void *) { return false; }
 bool tt_syscall_dispatch_active(void) { return false; }
 bool tt_syscall_stubs_native(void) { return false; }
+bool tt_syscall_stub_unchanged(const void *, const char *) { return false; }
 bool tt_syscall_instrument(bool) { return false; }
 const void *tt_sud_unwrap_caller(const void *ra) { return ra; }
 /* (no longjmp of the executable's own on i386: libc's) */

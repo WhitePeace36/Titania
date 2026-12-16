@@ -971,8 +971,12 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
     case TT_MT_INFO:
         if (!info) { err = ERROR_INVALID_PARAMETER; break; }
         {
+            extern void *tt_ntdll_rtl_user_thread_start(void);
+            extern void *tt_ntdll_svc_thread_start(void);
             void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
-            info->teb = (uint64_t)(uintptr_t)t->teb; info->start = (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start);
+            if (!sa) sa = (void *)t->start;
+            if (sa && tt_code_is_titania(sa)) sa = tt_ntdll_svc_thread_start() ?: tt_ntdll_rtl_user_thread_start();
+            info->teb = (uint64_t)(uintptr_t)t->teb; info->start = (uint64_t)(uintptr_t)sa;
         }
         info->exit_code = ended ? t->exit_code : 0x103 /* STILL_ACTIVE */; info->ended = ended;
         break;

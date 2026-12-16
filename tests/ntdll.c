@@ -5075,10 +5075,14 @@ static void test_topic340_parity(void)
         _Static_assert(sizeof(SHEX_) == (sizeof(void *) == 8 ? 40 : 28), "SHEX_ size");
 
         SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
-        HANDLE ev = CreateEventW(&sa, TRUE, FALSE, NULL);
+        HANDLE ev = CreateEventW(&sa, TRUE, FALSE, NULL), ev2 = NULL;
         CHECK(ev != NULL);
         if (ev) {
             DWORD mypid = GetCurrentProcessId();
+            /* Object: a canonical kernel-space address (anti-cheats reject user-mode ones), shared by duplicates */
+            const ULONG_PTR kmin = sizeof(void *) == 8 ? (ULONG_PTR)0xFFFF800000000000ULL : (ULONG_PTR)0x80000000u;
+            CHECK(DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &ev2, 0, TRUE, DUPLICATE_SAME_ACCESS) && ev2);
+            void *o1 = NULL, *o2 = NULL;
             /* Class 16 */
             ULONG need = 0;
             CHECK(pNtQuerySystemInformation(16, NULL, 0, &need) == ST_INFO_LENGTH_MISMATCH && need >= sizeof(SHI_));
@@ -5091,10 +5095,14 @@ static void test_topic340_parity(void)
                 for (ULONG i = 0; i < hi->NumberOfHandles; i++) {
                     if (hi->Handles[i].UniqueProcessId == mypid && hi->Handles[i].HandleValue == (USHORT)(ULONG_PTR)ev) {
                         CHECK(hi->Handles[i].Object != NULL && hi->Handles[i].ObjectTypeIndex >= 2 && (hi->Handles[i].HandleAttributes & 1));
+                        o1 = hi->Handles[i].Object;
                         found = 1;
                     }
+                    if (hi->Handles[i].UniqueProcessId == mypid && ev2 && hi->Handles[i].HandleValue == (USHORT)(ULONG_PTR)ev2)
+                        o2 = hi->Handles[i].Object;
                 }
                 CHECK(found);
+                CHECK((ULONG_PTR)o1 >= kmin && o1 == o2);
                 free(b16);
             }
             /* Class 64 */
@@ -5109,12 +5117,16 @@ static void test_topic340_parity(void)
                 for (ULONG_PTR i = 0; i < hx->NumberOfHandles; i++) {
                     if (hx->Handles[i].UniqueProcessId == (ULONG_PTR)mypid && hx->Handles[i].HandleValue == (ULONG_PTR)ev) {
                         CHECK(hx->Handles[i].Object != NULL && hx->Handles[i].ObjectTypeIndex >= 2 && (hx->Handles[i].HandleAttributes & 1));
+                        CHECK(hx->Handles[i].Object == o1);
                         found = 1;
                     }
+                    if (hx->Handles[i].UniqueProcessId == (ULONG_PTR)mypid && ev2 && hx->Handles[i].HandleValue == (ULONG_PTR)ev2)
+                        CHECK(hx->Handles[i].Object == o1 && (ULONG_PTR)hx->Handles[i].Object >= kmin);
                 }
                 CHECK(found);
                 free(b64);
             }
+            if (ev2) CloseHandle(ev2);
             CloseHandle(ev);
         }
     }
