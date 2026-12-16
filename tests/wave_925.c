@@ -5,7 +5,8 @@
  *   4. Privilege-check siblings: NtSetInformationProcess(40) WoW64 precedence,
  *      NtSetInformationThread(2, 18), NtLockVirtualMemory / NtUnlockVirtualMemory(MAP_SYSTEM)
  *   5. Remote-process NtQueryInformationProcess self-data leak siblings (cls 4, 26, 36, 64, 88)
- *   6. BO4 diagnostics (--diag-vp for VirtualProtect RW->RWX caller-RVA, --diag-offteb for tt_trace_exit real TEB scan)
+ *   6. BO4 diagnostics (--diag-vp for VirtualProtect RW->RWX caller-RVA, --diag-offteb for tt_trace_exit real TEB scan,
+ *      --diag-vq for VirtualQuery(Ex) results and a #UD's code bytes at TITANIA_DEBUG=2)
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
@@ -298,6 +299,28 @@ static void __attribute__((noinline)) run_diag_vp(void)
     }
 }
 
+/* an anti-tamper trap: a vectored handler steps over ud2 */
+static LONG WINAPI skip_ud2(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
+#ifdef _WIN64
+    e->ContextRecord->Rip += 2;
+#else
+    e->ContextRecord->Eip += 2;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void __attribute__((noinline)) run_diag_vq(void)
+{
+    MEMORY_BASIC_INFORMATION m;
+    CHECK(VirtualQuery((void *)run_diag_vq, &m, sizeof m) == sizeof m && m.Type == MEM_IMAGE);
+    CHECK(VirtualQueryEx(GetCurrentProcess(), (void *)run_diag_vq, &m, sizeof m) == sizeof m && m.Type == MEM_IMAGE);
+    void *h = AddVectoredExceptionHandler(1, skip_ud2);
+    CHECK(h != NULL);
+    __asm__ volatile("ud2");
+    RemoveVectoredExceptionHandler(h);
+}
+
 static void __attribute__((noinline)) run_diag_offteb(void)
 {
     BYTE *hstk = (BYTE *)VirtualAlloc(NULL, 16384, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -335,6 +358,11 @@ int main(int argc, char **argv)
         run_diag_vp();
         printf("DIAG_VP OK\n");
         return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--diag-vq") == 0) {
+        run_diag_vq();
+        if (!fails) printf("DIAG_VQ OK\n");
+        return fails != 0;
     }
     if (argc >= 2 && strcmp(argv[1], "--diag-offteb") == 0) {
         run_diag_offteb();

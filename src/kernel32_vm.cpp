@@ -3792,6 +3792,8 @@ void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *ca
         }
     }
 }
+void tt_trace_query_vm_ok(const char *api, HANDLE p, const void *base, int cls, const void *buf, SIZE_T len,
+                          const SIZE_T *ret, const void *ra);   /* ntdll.cpp */
 static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
 {
     if (len < sizeof *mbi) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return 0; }
@@ -3801,6 +3803,8 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
     if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQuery", addr, __builtin_return_address(0));
     SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
     if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
+    else if (__builtin_expect(tt_debug >= 2, 0))
+        tt_trace_query_vm_ok("VirtualQuery", (HANDLE)(LONG_PTR)-1, addr, 0, mbi, sizeof *mbi, nullptr, __builtin_return_address(0));
     return r;
 }
 /* OfferVirtualMemory / ReclaimVirtualMemory / DiscardVirtualMemory: validate the entire page-aligned
@@ -3947,11 +3951,15 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
         DWORD e;
         SIZE_T r = tt_virtual_query(a, m, l, &e);
         if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
+        else if (__builtin_expect(tt_debug >= 2, 0))
+            tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, __builtin_return_address(0));
         return r;
     }
     tt_vm_mbi v;
     if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY)); return 0; }
     if (!tt_vm_mbi_native(v, m)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return 0; }
+    if (__builtin_expect(tt_debug >= 2, 0))
+        tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, __builtin_return_address(0));
     return sizeof *m;
 }
 /* NtFlushInstructionCache's checks (ntdll.cpp); the current process's own code, the common call, needs none */

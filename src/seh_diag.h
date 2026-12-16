@@ -324,10 +324,27 @@ inline bool tt_exc_suppressed(const EXCEPTION_RECORD *rec, unsigned ahead = 0)
     return rec && l.repeats + ahead >= TT_EXC_SHOWN && rec->ExceptionCode == l.code && rec->ExceptionAddress == l.addr;
 }
 
+/* TITANIA_DEBUG=2: the bytes an illegal- or privileged-instruction fault stopped at, to tell a deliberate trap (ud2,
+ * anti-tamper) from an instruction the host refuses that Windows would run. Bug: Black Ops 4's #UD sites were opaque.
+ * Read without faulting (not tt_peek_u8: its fault path consumes a PAGE_GUARD the program set), up to the page end
+ * when the next page is not readable */
+static inline void tt_seh_log_code(const void *pc)
+{
+    uint8_t b[16];
+    size_t n = sizeof b, rem = 4096 - ((uintptr_t)pc & 4095);
+    if (!tt_seh_safe_read((uintptr_t)pc, b, n)) n = rem < n && tt_seh_safe_read((uintptr_t)pc, b, rem) ? rem : 0;
+    char hx[sizeof b * 3 + 1] = "";
+    for (size_t i = 0; i < n; i++) snprintf(hx + i * 3, 4, " %02x", b[i]);
+    tt_log("  code:%s\n", n ? hx : " (unreadable)");
+}
+
 static inline void tt_seh_log_details(const EXCEPTION_RECORD *rec)
 {
     if (!rec) return;
-    if (rec->ExceptionCode == TT_EXC_DELAYLOAD_MOD_NOT_FOUND ||
+    if ((rec->ExceptionCode == 0xC000001Du /* STATUS_ILLEGAL_INSTRUCTION */ ||
+         rec->ExceptionCode == 0xC0000096u /* STATUS_PRIVILEGED_INSTRUCTION */) && tt_debug >= 2)
+        tt_seh_log_code(rec->ExceptionAddress);
+    else if (rec->ExceptionCode == TT_EXC_DELAYLOAD_MOD_NOT_FOUND ||
         rec->ExceptionCode == TT_EXC_DELAYLOAD_PROC_NOT_FOUND)
         tt_seh_log_delayload(rec);
     else if (rec->ExceptionCode == TT_EXC_MSVC_CXX)

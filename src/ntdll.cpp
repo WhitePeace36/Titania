@@ -5806,8 +5806,10 @@ static __attribute__((noinline)) void trace_query_vm_fail(HANDLE p, const void *
     TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=%d, len=%zu) -> %#x from %s\n",
              p, base, cls, (size_t)len, (unsigned)st, c);
 }
-static __attribute__((noinline, cold)) void trace_query_vm_ok(HANDLE p, const void *base, int cls, const void *buf,
-                                                              SIZE_T len, const SIZE_T *ret, const void *ra)
+/* (also kernel32's VirtualQuery(Ex), which answer without NtQueryVirtualMemory: api names the call. Bug: an
+ * anti-tamper VEH's VirtualQueryEx right before Black Ops 4's kill left no trace) */
+__attribute__((noinline, cold)) void tt_trace_query_vm_ok(const char *api, HANDLE p, const void *base, int cls,
+                                                          const void *buf, SIZE_T len, const SIZE_T *ret, const void *ra)
 {
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
@@ -5829,14 +5831,16 @@ static __attribute__((noinline, cold)) void trace_query_vm_ok(HANDLE p, const vo
         bool in_main = tt_main_module && (const uint8_t *)caller >= tt_main_module->base &&
                        (const uint8_t *)caller < tt_main_module->base + tt_main_module->size;
         bool is_free = mbi.state == 0x10000u;
-        static thread_local int n_main_used, n_main_free, n_other_used, n_other_free;
-        int *ctr = in_main ? (is_free ? &n_main_free : &n_main_used) : (is_free ? &n_other_free : &n_other_used);
+        /* per API: a VirtualQuery walk must not use up the budget of the VirtualQueryEx that follows it */
+        static thread_local int n_main_used[3], n_main_free[3], n_other_used[3], n_other_free[3];
+        int k = !strcmp(api, "VirtualQuery") ? 1 : !strcmp(api, "VirtualQueryEx") ? 2 : 0;
+        int *ctr = in_main ? (is_free ? &n_main_free[k] : &n_main_used[k]) : (is_free ? &n_other_free[k] : &n_other_used[k]);
         int cap = is_free ? 40 : 200;
         if (*ctr >= cap) return;
         (*ctr)++;
         tt_code_name(caller, c, sizeof c);
-        TT_TRACE("NtQueryVirtualMemory(p=%p, base=%p, cls=0) -> 0 region=%p alloc=%p size=%#zx state=%#x prot=%#x type=%#x from %s\n",
-                 p, base, mbi.b, mbi.ab, (size_t)mbi.sz, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type, c);
+        TT_TRACE("%s(p=%p, base=%p, cls=0) -> 0 region=%p alloc=%p aprot=%#x size=%#zx state=%#x prot=%#x type=%#x from %s\n",
+                 api, p, base, mbi.b, mbi.ab, (unsigned)mbi.ap, (size_t)mbi.sz, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type, c);
         return;
     }
     static int n_other;
@@ -5855,7 +5859,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int 
     if (__builtin_expect(tt_debug && st < 0, 0))
         trace_query_vm_fail(p, base, cls, len, ret, st, ra);
     else if (__builtin_expect(tt_debug >= 2 && st == 0, 0))
-        trace_query_vm_ok(p, base, cls, buf, len, ret, ra);
+        tt_trace_query_vm_ok("NtQueryVirtualMemory", p, base, cls, buf, len, ret, ra);
     return st;
 }
 /* x86 keeps instruction caches coherent with stores, so there is nothing to flush: what is left are Windows' checks,
