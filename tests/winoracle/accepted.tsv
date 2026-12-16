@@ -1,0 +1,13 @@
+# Win11 oracle divergences that are Windows SKU differences, not Titania bugs (gen/winoracle/replay.py diff).
+# The CI runner is windows-latest = Windows Server 2025 (10.0.26100, ProductType=3); Titania targets client
+# Windows 11 (ProductType=1). A key matching a glob here is reported as SKU and not counted as a failure.
+# Format: key-glob<TAB>reason (fnmatch on the case key; every rule needs a reason).
+# Add a rule only after a live run shows the Server value differs from client Win11 for that key, and say which.
+# Expected candidates (unverified, so no active rules yet):
+#   - product type / edition / SKU queries (RtlGetNtProductType, GetProductInfo, VerifyVersionInfo with
+#     VER_PRODUCT_TYPE, IsWindowsServer): Server reports 3 / server editions
+#   - audio endpoints (MMDevAPI, WASAPI, waveOut, DirectSound, XAudio2 device enumeration): no audio service or device
+#   - GameInput, Xbox services (XblAuthManager, GamingServices) and Windows.Gaming.* WinRT activation: not installed
+#   - Media Foundation (mfplat codecs, MFStartup) when the Server Media Foundation feature is missing
+#   - Store / AppX package queries for inbox client apps that Server does not ship
+# key-glob	reason

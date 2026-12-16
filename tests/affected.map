@@ -81,6 +81,9 @@ gen/corpus.sh           NONE
 # the conformance tests have their own selection: make conformance DLL=changed
 gen/conformance/*       NONE
 tests/conformance/*     NONE
+# the Win11 oracle replay checks itself: gen/winoracle/replay.py selftest
+gen/winoracle/*         NONE
+tests/winoracle/*       NONE
 .gitattributes          NONE
 tools/*                 NONE
 LICENSE                 NONE
