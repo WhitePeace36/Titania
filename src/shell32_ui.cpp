@@ -3054,7 +3054,8 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
 {
     (void)lpBuf2; (void)fModal;
     wstr name;
-    if (uAction > 7 /* PRINTACTION_SERVERPROPERTIES */ || (uAction != 7 && (!safe_read_w(lpBuf1, name, 1024) || name.empty()))) {
+    if (uAction > 7 /* PRINTACTION_SERVERPROPERTIES */ ||
+        (uAction != 7 && (!safe_read_w(lpBuf1, name, 1024) || name.empty() || name.size() >= 1024))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3094,12 +3095,13 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
 static WINAPI BOOL tt_SHInvokePrinterCommandA(HWND hwnd, UINT uAction, const char *lpBuf1, const char *lpBuf2, BOOL fModal)
 {
     std::string a1, a2;
-    if ((lpBuf1 && !safe_read_a(lpBuf1, a1, 1024)) || (lpBuf2 && !safe_read_a(lpBuf2, a2, 1024))) {
+    if (lpBuf1 && (!safe_read_a(lpBuf1, a1, 1024) || a1.size() >= 1024)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    bool has2 = lpBuf2 && safe_read_a(lpBuf2, a2, 1024) && a2.size() < 1024;   /* W does not read it either */
     wstr w1 = acp_to_w(a1.c_str()), w2 = acp_to_w(a2.c_str());
-    return tt_SHInvokePrinterCommandW(hwnd, uAction, lpBuf1 ? w1.c_str() : nullptr, lpBuf2 ? w2.c_str() : nullptr, fModal);
+    return tt_SHInvokePrinterCommandW(hwnd, uAction, lpBuf1 ? w1.c_str() : nullptr, has2 ? w2.c_str() : nullptr, fModal);
 }
 static WINAPI BOOL tt_SHOpenPropSheetW(const WCHAR *pszCaption, HKEY *ahkeys, UINT ckeys, const GUID *pclsidDef,
     void *pdtobj, void *psb, const WCHAR *pStartPage)

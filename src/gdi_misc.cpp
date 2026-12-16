@@ -364,13 +364,13 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
     return ret;
 }
 /* Only an EMF recording keeps the comment; Windows answers TRUE for every other DC, even NULL or made-up ones
- * (oracle matrix). The size bound keeps the record's DWORD nSize from wrapping. */
+ * (oracle matrix). */
 static WINAPI BOOL tt_GdiComment(HDC h, UINT n, const BYTE *data)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !dc->mf || dc->kind != 4) return TRUE;
-    if (n && (!data || n > 0x7FFFFFF0u || !tt_mem_readable(data, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_mf_comment(dc, n, data);
+    if (n && (!data || !tt_mem_readable(data, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mf_comment(dc, n, data)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
 /* ---- printing on a printer DC (the jobs: winspool.cpp) */

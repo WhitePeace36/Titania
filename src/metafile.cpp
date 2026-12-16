@@ -557,15 +557,18 @@ void tt_mf_layout(gdi_dc *dc, DWORD layout)
     put32(m->d, layout);
     end(m, s);
 }
-/* EMR_GDICOMMENT: cbData, then the bytes padded to a DWORD */
-void tt_mf_comment(gdi_dc *dc, UINT n, const BYTE *data)
+/* EMR_GDICOMMENT: cbData, then the bytes padded to a DWORD. The whole EMF stays below 2 GiB, so the header's
+ * DWORD sizes cannot wrap and a huge comment fails instead of exhausting the address space. */
+bool tt_mf_comment(gdi_dc *dc, UINT n, const BYTE *data)
 {
     gdi_mf *m = dc->mf;
+    if ((uint64_t)m->d.size() + 12u + n + 3u > 0x7FFFFFFFu) return false;
     size_t s;
     begin(m, 70 /* EMR_GDICOMMENT */, 0, &s);
     put32(m->d, n);
     m->d.insert(m->d.end(), data, data + n);
     end(m, s);
+    return true;
 }
 /* EMR_GRADIENTFILL as Windows writes it: the bounds of the vertices the meshes use (inclusive, so
  * right and bottom minus 1), every vertex, then the indexes (two per rectangle, Wine's layout; Windows

@@ -44,6 +44,7 @@ struct tt_job_record {
 std::vector<tt_printer_desc> tt_ext_dynamic_printers(void);
 void tt_ext_apply_printer_overrides(tt_printer_desc &d);
 bool tt_ext_is_printer_deleted(const WCHAR *name);
+bool tt_ext_default_devmode(const tt_wstr &name, tt_devmodew *out);
 std::vector<tt_custom_form> tt_ext_custom_forms(void);
 bool tt_ext_find_custom_form(const WCHAR *name, tt_custom_form *out);
 void tt_ext_job_register(const tt_job_record &rec);

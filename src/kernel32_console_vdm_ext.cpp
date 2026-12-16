@@ -1,10 +1,10 @@
 /*
- * Topic 552: kernel32.dll Wave K32-3 — Final 71 kernel32-only exports
+ * Topic 552: kernel32.dll Wave K32-3 — Final 71 kernel32-only exports (70 since ConsoleSubst left)
  * (plan-kernel-waves.md K32-3), bringing kernel32.dll to 100.0% (1,584/1,584).
  *
- * Groups (all 71 registered exclusively under TT_EXPORTS("kernel32", ...)):
+ * Groups (all 70 registered exclusively under TT_EXPORTS("kernel32", ...)):
  *   ConsoleSubst is gone: Windows 11 26100 exports it on neither x64 nor x86 (surface oracle).
- *   1. Console Internals (24):
+ *   1. Console Internals (23):
  *      ConsoleMenuControl, GetConsoleCharType, GetConsoleCursorMode,
  *      GetConsoleHardwareState, GetConsoleHistoryInfo, InvalidateConsoleDIBits,
  *      RegisterConsoleIME, RegisterConsoleOS2, RegisterConsoleVDM,
@@ -1857,7 +1857,7 @@ static WINAPI HRESULT tt_WerpStringLookup(void *pAddress, void *pOutInfo)
 } /* anonymous namespace */
 
 TT_EXPORTS("kernel32", kernel32_console_vdm_ext,
-    /* Console Internals (24) */
+    /* Console Internals (23) */
     TT_X(ConsoleMenuControl),
     TT_X(GetConsoleCharType),
     TT_X(GetConsoleCursorMode),

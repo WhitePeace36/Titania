@@ -212,6 +212,7 @@ struct spooler_state {
 
     std::vector<tt_printer_desc> dynamic_printers;
     std::map<tt_wstr, tt_printer_desc> printer_overrides; /* key: lower_w(name) */
+    std::map<tt_wstr, tt_devmodew> default_devmodes;       /* key: lower_w(name); SetPrinter 2/8/9, PrinterProperties */
     std::set<tt_wstr> deleted_printers;                   /* key: lower_w(name) */
     std::set<tt_wstr> connected_printers;                 /* key: lower_w(name) */
 
@@ -551,6 +552,22 @@ void tt_ext_apply_printer_overrides(tt_printer_desc &d)
         d.status = o.status;
         if (o.attributes) d.attributes = o.attributes;
     }
+}
+/* the printer's default DEVMODE as SetPrinter (levels 2, 8, 9: one user here) or PrinterProperties left it */
+bool tt_ext_default_devmode(const tt_wstr &name, tt_devmodew *out)
+{
+    spooler_state &s = S();
+    tt::ScopedLock g(s.mu);
+    auto it = s.default_devmodes.find(lower_w(name));
+    if (it == s.default_devmodes.end()) return false;
+    *out = it->second;
+    return true;
+}
+static void set_default_devmode(const tt_wstr &name, const tt_devmodew &dm)
+{
+    spooler_state &s = S();
+    tt::ScopedLock g(s.mu);
+    s.default_devmodes[lower_w(name)] = dm;
 }
 bool tt_ext_is_printer_deleted(const WCHAR *name)
 {
@@ -1510,6 +1527,8 @@ static HANDLE add_printer_impl(const WCHAR *server, DWORD level, const void *inf
         }
         s.deleted_printers.erase(lower_w(pname));
         s.dynamic_printers.push_back(d);
+        if (p2.pDevMode) s.default_devmodes[lower_w(pname)] = dm;
+        else s.default_devmodes.erase(lower_w(pname));   /* a re-added name starts from the driver's default */
     }
     HANDLE h = nullptr;
     if (!tt_ws_open_printer_handle(d, &dm, &h)) return nullptr;
@@ -1541,6 +1560,7 @@ static WINAPI BOOL tt_DeletePrinter(HANDLE hp)
             }
         }
         s.printer_overrides.erase(lower_w(d.name));
+        s.default_devmodes.erase(lower_w(d.name));
         if (!was_dyn) s.deleted_printers.insert(lower_w(d.name));
     }
     tt_ext_notify_printer_change(d.name.c_str(), 0x4 /* PRINTER_CHANGE_DELETE_PRINTER */);
@@ -1552,6 +1572,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
     bool is_srv = false;
     tt_printer_desc d;
     tt_devmodew dm;
+    bool new_dm = false;   /* a pDevMode came along: the printer's new default */
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, &dm)) return FALSE;
     if (is_srv) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     if (level != 0 && level != 2 && level != 3 && level != 4 && level != 5 && level != 7 && level != 8 && level != 9) {
@@ -1571,7 +1592,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         if (p2.Attributes) d.attributes = p2.Attributes;
         if (p2.pDevMode) {
             tt_devmodew parsed = {};
-            if (read_devmode_safe(p2.pDevMode, wide, &parsed)) dm = parsed;
+            if (read_devmode_safe(p2.pDevMode, wide, &parsed)) { dm = parsed; new_dm = true; }
         }
     } else if (level == 3) {
         if (!tt_probe_read_range(info, sizeof(void *), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
@@ -1592,7 +1613,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         printer_info_8_ p8 = {}; memcpy(&p8, info, sizeof p8);
         if (p8.pDevMode) {
             tt_devmodew parsed = {};
-            if (read_devmode_safe(p8.pDevMode, wide, &parsed)) dm = parsed;
+            if (read_devmode_safe(p8.pDevMode, wide, &parsed)) { dm = parsed; new_dm = true; }
         }
     }
     /* Apply printer control command */
@@ -1617,6 +1638,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.printer_overrides[lower_w(d.name)] = d;
+        if (new_dm) s.default_devmodes[lower_w(d.name)] = dm;
         for (auto &dp : s.dynamic_printers) if (tt_ws_same_name(dp.name, d.name.c_str())) dp = d;
     }
     tt_ws_update_handle_desc(hp, d, &dm);
@@ -2390,7 +2412,7 @@ static WINAPI BOOL tt_PrinterProperties(HWND hwnd, HANDLE hp)
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, &dm)) return FALSE;
     if (is_srv) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     int r = tt_printer_properties_dialog(hwnd, &dm);
-    if (r == 1 /* IDOK */) tt_ws_update_handle_desc(hp, d, &dm);
+    if (r == 1 /* IDOK */) { tt_ws_update_handle_desc(hp, d, &dm); set_default_devmode(d.name, dm); }
     return TRUE;
 }
 

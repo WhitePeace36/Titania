@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
+#include <winspool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -219,6 +220,60 @@ static void test_printer_command(void)
     CHK(GLE_IS(a(NULL, 0, "Microsoft Print to PDF", NULL, FALSE), ERROR_NOT_SUPPORTED), "A OPEN");
 }
 
+/* SetPrinter levels 8/9 (and PrinterProperties, the dialog PRINTACTION_PROPERTIES/DOCUMENTDEFAULTS show) change the
+ * printer's default DEVMODE for every later handle; a SetPrinter without a pDevMode keeps it */
+static void test_printer_defaults(void)
+{
+    typedef BOOL (WINAPI *open_t)(WCHAR *, HANDLE *, PRINTER_DEFAULTSW *);
+    typedef BOOL (WINAPI *close_t)(HANDLE);
+    typedef LONG (WINAPI *docp_t)(HWND, HANDLE, WCHAR *, DEVMODEW *, DEVMODEW *, DWORD);
+    typedef BOOL (WINAPI *setp_t)(HANDLE, DWORD, BYTE *, DWORD);
+    typedef BOOL (WINAPI *getp_t)(HANDLE, DWORD, BYTE *, DWORD, DWORD *);
+    open_t op = (open_t)fn("winspool.drv", "OpenPrinterW");
+    close_t cl = (close_t)fn("winspool.drv", "ClosePrinter");
+    docp_t dp = (docp_t)fn("winspool.drv", "DocumentPropertiesW");
+    setp_t sp = (setp_t)fn("winspool.drv", "SetPrinterW");
+    getp_t gp = (getp_t)fn("winspool.drv", "GetPrinterW");
+    CHK(op && cl && dp && sp && gp, "winspool exports");
+    if (!op || !cl || !dp || !sp || !gp) return;
+    WCHAR name[] = L"Microsoft Print to PDF";
+    HANDLE hp = NULL;
+    CHK(op(name, &hp, NULL), "OpenPrinterW gle=%lu", GetLastError());
+    if (!hp) return;
+    LONG size = dp(NULL, hp, name, NULL, NULL, 0);
+    static BYTE b0[4096], b1[4096], b2[8192];
+    DEVMODEW *orig = (DEVMODEW *)b0, *dm = (DEVMODEW *)b1;
+    CHK(size > 0 && size <= (LONG)sizeof(b0) && dp(NULL, hp, name, orig, NULL, DM_OUT_BUFFER) == IDOK, "devmode size=%ld", size);
+    memcpy(dm, orig, sizeof(b0));
+    short flip = orig->dmOrientation == DMORIENT_LANDSCAPE ? DMORIENT_PORTRAIT : DMORIENT_LANDSCAPE;
+    dm->dmOrientation = flip;
+    dm->dmFields |= DM_ORIENTATION;
+    PRINTER_INFO_9W i9 = { dm };
+    CHK(sp(hp, 9, (BYTE *)&i9, 0), "SetPrinterW 9 gle=%lu", GetLastError());
+    cl(hp);
+
+    /* a handle opened with its own DEVMODE, then SetPrinter level 2 without one: the default stays */
+    PRINTER_DEFAULTSW def = { NULL, orig, PRINTER_ACCESS_USE };
+    hp = NULL;
+    CHK(op(name, &hp, &def), "OpenPrinterW(defaults)");
+    DWORD need = 0;
+    if (hp && gp(hp, 2, b2, sizeof(b2), &need)) {
+        PRINTER_INFO_2W *i2 = (PRINTER_INFO_2W *)b2;
+        i2->pDevMode = NULL;
+        i2->pSecurityDescriptor = NULL;
+        CHK(sp(hp, 2, b2, 0), "SetPrinterW 2 gle=%lu", GetLastError());
+    } else CHK(0, "GetPrinterW 2 need=%lu gle=%lu", need, GetLastError());
+    if (hp) cl(hp);
+
+    hp = NULL;
+    CHK(op(name, &hp, NULL), "reopen");
+    memset(b1, 0, sizeof(b1));
+    CHK(hp && dp(NULL, hp, name, dm, NULL, DM_OUT_BUFFER) == IDOK && dm->dmOrientation == flip, "default kept: %d", dm->dmOrientation);
+    i9.pDevMode = orig;
+    CHK(hp && sp(hp, 9, (BYTE *)&i9, 0), "restore");
+    if (hp) cl(hp);
+}
+
 int main(void)
 {
     test_gdicomment();
@@ -227,6 +282,7 @@ int main(void)
     test_com();
     test_wmvcore();
     test_printer_command();
+    test_printer_defaults();
     if (fails) { printf("STUBBURN_GAME_CORE FAILED (%d)\n", fails); return 1; }
     printf("STUBBURN_GAME_CORE OK\n");
     return 0;

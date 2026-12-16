@@ -359,7 +359,7 @@ bool tt_printer_devmode(const WCHAR *name, const void *in, bool wide, tt_devmode
 {
     tt_printer_desc p;
     if (!tt_printer_find(name, &p)) return false;
-    default_devmode(p, out);
+    if (!tt_ext_default_devmode(p.name, out)) default_devmode(p, out);
     if (in) {
         tt_devmodew w;
         if (wide) { size_t n = ((const tt_devmodew *)in)->dmSize; memset(&w, 0, sizeof(w)); memcpy(&w, in, n < sizeof(w) ? n : sizeof(w)); w.dmSize = (WORD)(n < sizeof(w) ? n : sizeof(w)); }
