@@ -212,7 +212,10 @@ struct spooler_state {
 
     std::vector<tt_printer_desc> dynamic_printers;
     std::map<tt_wstr, tt_printer_desc> printer_overrides; /* key: lower_w(name) */
-    std::map<tt_wstr, tt_devmodew> default_devmodes;       /* key: lower_w(name); SetPrinter 2/8/9, PrinterProperties */
+    /* key: lower_w(name); SetPrinter 2/8/9, AddPrinter, PrinterProperties.
+     * shortcut: per process (Windows keeps it in the registry, so other processes see it); persist it there
+     * when a launcher's DOCUMENTDEFAULTS must reach the game. */
+    std::map<tt_wstr, tt_devmodew> default_devmodes;
     std::set<tt_wstr> deleted_printers;                   /* key: lower_w(name) */
     std::set<tt_wstr> connected_printers;                 /* key: lower_w(name) */
 
@@ -1509,12 +1512,9 @@ static HANDLE add_printer_impl(const WCHAR *server, DWORD level, const void *inf
     d.status = p2.Status;
     d.pdf = tt_ws_same_name(port, (const WCHAR *)u"PORTPROMPT:");
 
-    tt_devmodew dm = {};
+    tt_devmodew dm = {}, parsed = {};
     tt_ws_default_devmode(d, &dm);
-    if (p2.pDevMode) {
-        tt_devmodew parsed = {};
-        if (read_devmode_safe(p2.pDevMode, wide, &parsed)) dm = parsed;
-    }
+    bool have_dm = p2.pDevMode && read_devmode_safe(p2.pDevMode, wide, &parsed);
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
@@ -1527,9 +1527,9 @@ static HANDLE add_printer_impl(const WCHAR *server, DWORD level, const void *inf
         }
         s.deleted_printers.erase(lower_w(pname));
         s.dynamic_printers.push_back(d);
-        if (p2.pDevMode) s.default_devmodes[lower_w(pname)] = dm;
-        else s.default_devmodes.erase(lower_w(pname));   /* a re-added name starts from the driver's default */
+        s.default_devmodes.erase(lower_w(pname));   /* a re-added name starts from the driver's default */
     }
+    if (have_dm && tt_printer_devmode(pname.c_str(), &parsed, true, &dm)) set_default_devmode(pname, dm);
     HANDLE h = nullptr;
     if (!tt_ws_open_printer_handle(d, &dm, &h)) return nullptr;
     tt_ext_notify_printer_change(pname.c_str(), 0x1 /* PRINTER_CHANGE_ADD_PRINTER */);
@@ -1572,7 +1572,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
     bool is_srv = false;
     tt_printer_desc d;
     tt_devmodew dm;
-    bool new_dm = false;   /* a pDevMode came along: the printer's new default */
+    bool new_dm = false;   /* a pDevMode came along: merged (checked) onto the default, the printer's new default */
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, &dm)) return FALSE;
     if (is_srv) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     if (level != 0 && level != 2 && level != 3 && level != 4 && level != 5 && level != 7 && level != 8 && level != 9) {
@@ -1592,7 +1592,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         if (p2.Attributes) d.attributes = p2.Attributes;
         if (p2.pDevMode) {
             tt_devmodew parsed = {};
-            if (read_devmode_safe(p2.pDevMode, wide, &parsed)) { dm = parsed; new_dm = true; }
+            if (read_devmode_safe(p2.pDevMode, wide, &parsed) && tt_printer_devmode(d.name.c_str(), &parsed, true, &dm)) new_dm = true;
         }
     } else if (level == 3) {
         if (!tt_probe_read_range(info, sizeof(void *), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
@@ -1613,7 +1613,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         printer_info_8_ p8 = {}; memcpy(&p8, info, sizeof p8);
         if (p8.pDevMode) {
             tt_devmodew parsed = {};
-            if (read_devmode_safe(p8.pDevMode, wide, &parsed)) { dm = parsed; new_dm = true; }
+            if (read_devmode_safe(p8.pDevMode, wide, &parsed) && tt_printer_devmode(d.name.c_str(), &parsed, true, &dm)) new_dm = true;
         }
     }
     /* Apply printer control command */

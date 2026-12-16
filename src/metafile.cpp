@@ -557,12 +557,13 @@ void tt_mf_layout(gdi_dc *dc, DWORD layout)
     put32(m->d, layout);
     end(m, s);
 }
-/* EMR_GDICOMMENT: cbData, then the bytes padded to a DWORD. The whole EMF stays below 2 GiB, so the header's
- * DWORD sizes cannot wrap and a huge comment fails instead of exhausting the address space. */
+/* EMR_GDICOMMENT: cbData, then the bytes padded to a DWORD. The whole EMF stays below 2 GiB (256 MiB on i386, where
+ * the vector's growth could not find the room), so the header's DWORD sizes cannot wrap and a huge comment fails
+ * instead of aborting on a failed allocation. */
 bool tt_mf_comment(gdi_dc *dc, UINT n, const BYTE *data)
 {
     gdi_mf *m = dc->mf;
-    if ((uint64_t)m->d.size() + 12u + n + 3u > 0x7FFFFFFFu) return false;
+    if ((uint64_t)m->d.size() + 12u + n + 3u > (sizeof(void *) == 8 ? 0x7FFFFFFFu : 0x10000000u)) return false;
     size_t s;
     begin(m, 70 /* EMR_GDICOMMENT */, 0, &s);
     put32(m->d, n);

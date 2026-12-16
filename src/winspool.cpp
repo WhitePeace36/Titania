@@ -826,7 +826,7 @@ static BOOL enum_printers(DWORD flags, const WCHAR *name, DWORD level, void *buf
     packer pk(buf, cb, sz * list.size(), wide);
     std::vector<tt_devmodew> dms(list.size());
     for (size_t i = 0; i < list.size(); i++) {
-        default_devmode(list[i], &dms[i]);
+        if (!tt_ext_default_devmode(list[i].name, &dms[i])) default_devmode(list[i], &dms[i]);
         pack_printer(pk, pk.buf ? pk.buf + i * sz : nullptr, level, list[i], &dms[i]);
     }
     *needed = (DWORD)pk.need;
