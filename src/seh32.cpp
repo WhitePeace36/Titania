@@ -1169,7 +1169,7 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
 /* one line for a memory fault of host code on a program thread (seh.cpp's log_host_fault; async-signal-safe) */
 static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const char *fatal)
 {
-    int slot = fatal ? 0 : tt_host_fault_log_slot(pc, sig);
+    int slot = fatal ? 0 : tt_host_fault_log_slot(pc, (uintptr_t)si->si_addr >> 16, sig);
     if (slot > 1) return;
     char buf[512]; size_t p = tt_log_stamp(buf);
     p = crash32_str(buf, sizeof buf, p, "[titania:");

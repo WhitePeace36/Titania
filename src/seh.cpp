@@ -2651,7 +2651,7 @@ static size_t append_host_addr(char *buf, size_t n, size_t p, DWORD64 pc)   /* "
 /* ret: the host return address of a call that landed in the program's memory (0: pc is the host code) */
 static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret, const char *fatal)
 {
-    int slot = fatal ? 0 : tt_host_fault_log_slot((uintptr_t)(ret ? ret : pc), sig);
+    int slot = fatal ? 0 : tt_host_fault_log_slot((uintptr_t)(ret ? ret : pc), ret ? 0 : (uintptr_t)si->si_addr >> 16, sig);
     if (slot > 1) return;
     char buf[512]; size_t p = 0;
     if (slot) p = crash_append_str(buf, sizeof buf, p, "further host faults dispatched to the program are not logged");
@@ -2676,19 +2676,30 @@ static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret
 /* TITANIA_DEBUG: a fault that goes to the program's instrumentation callback first. When the callback handles it itself
  * (Denuvo's does), no "dispatching exception" line follows: a crash its handlers reported left no trace (ARC Raiders).
  * Once per code and address among the thread's last 16; left out: single steps (tracing) and execute faults on the
- * program's PAGE_NOACCESS or reserved memory (code decrypted on demand, thousands). Async-signal-safe. */
+ * program's PAGE_NOACCESS or reserved memory (code decrypted on demand, thousands). At most TT_ICB_LOG_LINES lines per
+ * process (a VM cycling over more than 16 trap sites, guard pages, DEP faults on RW pages). Async-signal-safe. */
+enum { TT_ICB_LOG_LINES = 256 };
 static void log_icb_fault(const EXCEPTION_RECORD *rec, const void *cb)
 {
     static __thread uintptr_t seen_pc[16];
     static __thread DWORD seen_code[16];
     static __thread unsigned next;
+    static unsigned lines;
     uintptr_t pc = (uintptr_t)rec->ExceptionAddress;
     if (rec->ExceptionCode == 0x80000004 /* EXCEPTION_SINGLE_STEP */) return;
     bool av = rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2;
     if (av && rec->ExceptionInformation[0] == 8 && tt_vm_program_prot((const void *)pc) == 0x01 /* PAGE_NOACCESS, reserved */) return;
     for (unsigned i = 0; i < 16; i++) if (seen_pc[i] == pc && seen_code[i] == rec->ExceptionCode) return;
     seen_pc[next % 16] = pc; seen_code[next % 16] = rec->ExceptionCode; next++;
+    if (__atomic_load_n(&lines, __ATOMIC_RELAXED) > TT_ICB_LOG_LINES) return;   /* (the counter cannot wrap) */
+    unsigned n = __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED);
+    if (n > TT_ICB_LOG_LINES) return;
     char buf[512]; size_t p = 0;
+    if (n == TT_ICB_LOG_LINES) {
+        p = crash_append_str(buf, sizeof buf, p, "further instrumentation-callback faults are not logged");
+        crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+        return;
+    }
     p = crash_append_str(buf, sizeof buf, p, "exception 0x");
     p = crash_append_hex(buf, sizeof buf, p, rec->ExceptionCode);
     p = crash_append_str(buf, sizeof buf, p, " at");

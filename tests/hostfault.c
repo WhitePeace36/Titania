@@ -384,12 +384,16 @@ static int child(const char *mode)
     char buf[32];
     if (!strcmp(mode, "die")) { p_memcpy(buf, noaccess + 0x100, 16); return 60; }
     if (!strcmp(mode, "many")) {   /* repeated faults at two sites: one log line per site (run_tests.sh counts them) */
+        /* the memcpy site again on another 64 KiB region: logged again (a handled fault must not hide one elsewhere) */
+        char *other = VirtualAlloc((void *)0x61010000, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
         int i;
+        if (other != (char *)0x61010000) return 58;
         AddVectoredExceptionHandler(1, veh);
         veh_mode = 1;
         for (i = 0; i < 40; i++) if (!setjmp(jb)) p_memcpy(buf, noaccess + 0x100, 16);
         for (i = 0; i < 40; i++) if (!setjmp(jb)) p_memset(noaccess + 0x200, 0x55, 16);
-        return veh_calls == 80 ? 0 : 59;
+        for (i = 0; i < 40; i++) if (!setjmp(jb)) p_memcpy(buf, other + 0x100, 16);
+        return veh_calls == 120 ? 0 : 59;
     }
     if (!strcmp(mode, "icb")) {
 #ifdef __x86_64__

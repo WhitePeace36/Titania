@@ -439,16 +439,18 @@ static inline const char *tt_host_fault_fatal(const siginfo_t *si, uintptr_t sp)
     return NULL;
 }
 /* Host faults that go to the program are logged at the default level, or a bug of the runtime vanishes in a program's
- * catch-all handler: once per site (the host pc, or the host call that landed in the program's memory) and signal, for
- * the first TT_HOST_FAULT_SITES sites of a process (0: log it), then once that no more follow (1), else nothing (2).
+ * catch-all handler: once per site (the host pc, or the host call that landed in the program's memory), region and
+ * signal, for the first TT_HOST_FAULT_SITES keys of a process (0: log it), then once that no more follow (1), else
+ * nothing (2). region: the fault address >> 16 when site is a host pc (0 for a call), as a few memcpy/strlen pcs take
+ * every bad pointer: an expected fault must not hide a later one elsewhere. Collisions only cost a line.
  * Bug: a count of 16 lines, used up by Denuvo's expected faults (_initterm calling encrypted pages, ARC Raiders), hid
  * the crash after them. Lock-free, async-signal-safe. */
 enum { TT_HOST_FAULT_SITES = 64 };
-static inline int tt_host_fault_log_slot(uintptr_t site, int sig)
+static inline int tt_host_fault_log_slot(uintptr_t site, uintptr_t region, int sig)
 {
     static uint64_t seen[TT_HOST_FAULT_SITES];   /* (lock-free on i386 too: cmpxchg8b) */
     static int full;
-    uint64_t key = (uint64_t)site << 8 | (uint8_t)sig;   /* (never 0: a free slot) */
+    uint64_t key = ((uint64_t)site ^ (uint64_t)region << 24) << 8 | (uint8_t)sig;   /* (never 0: sig > 0, a free slot) */
     for (uint64_t &s : seen) {
         uint64_t v = __atomic_load_n(&s, __ATOMIC_RELAXED);
         if (!v && __atomic_compare_exchange_n(&s, &v, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;
