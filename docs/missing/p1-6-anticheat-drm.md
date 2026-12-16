@@ -26,7 +26,7 @@
 
 **Functional work (not single functions)**
 
-- [ ] BattlEye on by default like Easy Anti-Cheat (src/anticheat.cpp ac_switches: be = all < 0 ? 1 : all; docs/ANTICHEAT.md, README.md, docs/arch/README.md).
+- [x] BattlEye on by default like Easy Anti-Cheat (src/anticheat.cpp ac_switches: be = all < 0 ? 1 : all; docs/ANTICHEAT.md, README.md, docs/arch/README.md).
 - [ ] One online session each in an Easy Anti-Cheat and a BattlEye title (needs the maintainer's account).
 - [ ] Steam: ship lsteamclient so Steam games run without an installed Proton (review G1, docs/STEAM.md 80).
 - [ ] Steam overlay (GameOverlayRenderer64.dll under DXVK) and Steam Input (review G3).
@@ -75,7 +75,6 @@ Nothing missing by this count.
 
 **Neither documented nor implemented in Wine (internal, legacy) (1)**
 
-- [ ] `InitializePKI` · initpki · **missing** → no builtin yet · Wine: stub · [search docs](https://learn.microsoft.com/en-us/search/?terms=InitializePKI)
 
 ## WMI (wbemprox, wbemdisp, wmiutils)
 

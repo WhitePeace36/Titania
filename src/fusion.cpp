@@ -5,7 +5,9 @@
  * CreateInstallReferenceEnum (IInstallReferenceEnum / IInstallReferenceItem),
  * CreateApplicationContext (IApplicationContext), CreateAssemblyNameObject
  * (IAssemblyName), CreateAssemblyCache (IAssemblyCache / IAssemblyCacheItem),
- * and CreateAssemblyEnum (IAssemblyEnum).
+ * and CreateAssemblyEnum (IAssemblyEnum), plus the .NET 2.0-era exports Windows' .NET 4 keeps as
+ * constant answers (CreateHistoryReader, GetHistoryFileDirectory, LookupHistoryAssembly,
+ * InstallCustomModule, NukeDownloadedCache).
  */
 #include "titania.h"
 #include "com.h"
@@ -3699,6 +3701,14 @@ static WINAPI HRESULT tt_CopyPDBs(void *pAsm)
     return E_NOTIMPL;
 }
 
+/* .NET 4 dropped fusion's binding history: Windows' clr.dll (4.8.1, Windows 11 26100) answers E_NOTIMPL to all three
+ * without reading an argument, and InstallCustomModule is a no-op there that returns S_OK. */
+static WINAPI HRESULT tt_CreateHistoryReader(const WCHAR *, void **) { return E_NOTIMPL; }
+static WINAPI HRESULT tt_GetHistoryFileDirectory(WCHAR *, DWORD *) { return E_NOTIMPL; }
+static WINAPI HRESULT tt_LookupHistoryAssembly(const WCHAR *, void *, const WCHAR *, const WCHAR *, const WCHAR *,
+                                               const WCHAR *, void **) { return E_NOTIMPL; }
+static WINAPI HRESULT tt_InstallCustomModule(IAssemblyName_ *, const WCHAR *) { return S_OK; }
+
 static WINAPI HRESULT tt_CreateInstallReferenceEnum(IInstallReferenceEnum_ **ppRefEnum,
                                                     IAssemblyName_ *pName, DWORD dwFlags,
                                                     void *pvReserved)
@@ -3881,8 +3891,14 @@ TT_EXPORTS("fusion", fusion,
     TT_X(CreateAssemblyCache),
     TT_X(CreateAssemblyEnum),
     TT_X(CreateAssemblyNameObject),
+    TT_X(CreateHistoryReader),
     TT_X(CreateInstallReferenceEnum),
     TT_X(GetAssemblyIdentityFromFile),
     TT_X(GetCachePath),
+    TT_X(GetHistoryFileDirectory),
     TT_X(InitializeFusion),
+    TT_X(InstallCustomModule),
+    TT_X(LookupHistoryAssembly),
+    /* the same function as ClearDownloadCache in Windows' clr.dll */
+    { "NukeDownloadedCache", (void *)tt_ClearDownloadCache },
 )

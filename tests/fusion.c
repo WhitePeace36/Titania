@@ -1,7 +1,9 @@
 /* fusion.dll: GetCachePath, ClearDownloadCache, InitializeFusion, CopyPDBs,
  * CreateApplicationContext, CreateInstallReferenceEnum, CreateAssemblyNameObject
  * (IAssemblyName), CreateAssemblyCache (IAssemblyCache / IAssemblyCacheItem),
- * and CreateAssemblyEnum (IAssemblyEnum). */
+ * and CreateAssemblyEnum (IAssemblyEnum); the constant answers Windows' .NET 4 gives for
+ * CreateHistoryReader, GetHistoryFileDirectory, LookupHistoryAssembly, InstallCustomModule and
+ * NukeDownloadedCache. */
 #define COBJMACROS
 #include <initguid.h>
 #include <windows.h>
@@ -1376,6 +1378,77 @@ static void test_review_regressions(void)
     IAssemblyCache_Release(cache);
 }
 
+/* Windows 11 26100's clr.dll (.NET 4.8.1): the history trio is E_NOTIMPL without reading an argument (outputs
+ * untouched), InstallCustomModule a no-op S_OK, NukeDownloadedCache is ClearDownloadCache. Called through stdcall
+ * pointers with Windows' parameter counts, so a wrong i386 stack cleanup shows up here. */
+static void test_net4_constant_exports(HMODULE h, const WCHAR *dl_dir)
+{
+    HRESULT (WINAPI *pCreateHistoryReader)(LPCWSTR, void **) = (void *)GetProcAddress(h, "CreateHistoryReader");
+    HRESULT (WINAPI *pGetHistoryFileDirectory)(LPWSTR, DWORD *) = (void *)GetProcAddress(h, "GetHistoryFileDirectory");
+    HRESULT (WINAPI *pLookupHistoryAssembly)(LPCWSTR, FILETIME *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, void **) =
+        (void *)GetProcAddress(h, "LookupHistoryAssembly");
+    HRESULT (WINAPI *pInstallCustomModule)(IAssemblyName *, LPCWSTR) = (void *)GetProcAddress(h, "InstallCustomModule");
+    HRESULT (WINAPI *pNukeDownloadedCache)(void) = (void *)GetProcAddress(h, "NukeDownloadedCache");
+    CHECK(pCreateHistoryReader && pGetHistoryFileDirectory && pLookupHistoryAssembly && pInstallCustomModule &&
+          pNukeDownloadedCache);
+    if (!pCreateHistoryReader || !pGetHistoryFileDirectory || !pLookupHistoryAssembly || !pInstallCustomModule ||
+        !pNukeDownloadedCache) return;
+
+    /* .NET 2.0's InstallCustomAssembly is gone from Windows 11 26100's fusion.dll */
+    SetLastError(0xdeadbeef);
+    CHECK(GetProcAddress(h, "InstallCustomAssembly") == NULL);
+    CHECK(GetLastError() == ERROR_PROC_NOT_FOUND);
+
+    void *sentinel = (void *)(uintptr_t)0x5a5a5a5a;
+    void *out = sentinel;
+    CHECK(pCreateHistoryReader(NULL, NULL) == E_NOTIMPL);
+    CHECK(pCreateHistoryReader(L"C:\\nosuch\\app.exe.ini", &out) == E_NOTIMPL);
+    CHECK(out == sentinel);
+    CHECK(pCreateHistoryReader((LPCWSTR)(uintptr_t)1, (void **)(uintptr_t)1) == E_NOTIMPL);   /* never dereferenced */
+
+    WCHAR dir[MAX_PATH] = L"untouched";
+    DWORD cch = MAX_PATH;
+    CHECK(pGetHistoryFileDirectory(NULL, NULL) == E_NOTIMPL);
+    CHECK(pGetHistoryFileDirectory(dir, &cch) == E_NOTIMPL);
+    CHECK(cch == MAX_PATH && wcscmp(dir, L"untouched") == 0);
+    cch = 0;
+    CHECK(pGetHistoryFileDirectory(NULL, &cch) == E_NOTIMPL);
+    CHECK(cch == 0);
+
+    FILETIME ft = { 1, 2 };
+    out = sentinel;
+    CHECK(pLookupHistoryAssembly(NULL, NULL, NULL, NULL, NULL, NULL, NULL) == E_NOTIMPL);
+    CHECK(pLookupHistoryAssembly(L"C:\\app.exe", &ft, L"System", L"b77a5c561934e089", L"neutral", L"2.0.0.0", &out)
+          == E_NOTIMPL);
+    CHECK(out == sentinel && ft.dwLowDateTime == 1 && ft.dwHighDateTime == 2);
+
+    CHECK(pInstallCustomModule(NULL, NULL) == S_OK);
+    IAssemblyName *name = NULL;
+    static const WCHAR disp[] = L"TitaniaNoSuchCustomModule, Version=1.2.3.4, Culture=neutral, PublicKeyToken=0123456789abcdef";
+    CHECK(pCreateAssemblyNameObject(&name, disp, CANOF_PARSE_DISPLAY_NAME, NULL) == S_OK);
+    if (name) {
+        CHECK(pInstallCustomModule(name, L"C:\\nosuch\\module.dll") == S_OK);
+        /* a no-op: nothing lands in the GAC */
+        IAssemblyCache *cache = NULL;
+        CHECK(pCreateAssemblyCache(&cache, 0) == S_OK);
+        if (cache) {
+            ASSEMBLY_INFO info = { sizeof(info) };
+            CHECK(FAILED(IAssemblyCache_QueryAssemblyInfo(cache, 0, disp, &info)));
+            IAssemblyCache_Release(cache);
+        }
+        IAssemblyName_Release(name);
+    }
+
+    WCHAR sub[MAX_PATH], file[MAX_PATH];
+    swprintf(sub, MAX_PATH, L"%ls\\nuketest", dl_dir);
+    swprintf(file, MAX_PATH, L"%ls\\cached.bin", sub);
+    CHECK(mkdir_recursive_w(sub));
+    CHECK(write_dummy_file_w(file, 32));
+    CHECK(pNukeDownloadedCache() == S_OK);
+    CHECK(GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES);
+    CHECK(pNukeDownloadedCache() == S_OK);   /* an empty cache too */
+}
+
 int main(int argc, char **argv)
 {
     HMODULE hfusion = LoadLibraryA("fusion.dll");
@@ -1410,6 +1483,12 @@ int main(int argc, char **argv)
     test_assembly_name();
     test_cache_and_enum();
     test_review_regressions();
+    {
+        WCHAR dl[MAX_PATH];
+        DWORD cch = MAX_PATH;
+        CHECK(pGetCachePath(ASM_CACHE_DOWNLOAD, dl, &cch) == S_OK);
+        test_net4_constant_exports(hfusion, dl);
+    }
 
     FreeLibrary(hfusion);
     if (fail) {

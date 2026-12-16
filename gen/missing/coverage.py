@@ -21,19 +21,24 @@ SRC = os.path.join(TREE, 'src')
 
 # ---------------------------------------------------------------- Windows side
 SKIP_DLL = re.compile(r'^(api-ms-|ext-ms-|wine|.*16$|.*\.sys$|.*\.vxd$|hal$|ntoskrnl\.exe$|wow64.*|wow32$|xtajit64$|'
-                      r'w32skrnl$|sane\.ds$|gphoto2\.ds$|apisetschema$|unicows$|ctapi32$|winecrt0$|mscorwks$)')
+                      r'w32skrnl$|sane\.ds$|gphoto2\.ds$|apisetschema$|unicows$|ctapi32$|winecrt0$|mscorwks$|'
+                      r'initpki$)')   # initpki: in no Windows 10/11 build (winbindex)
 EXTERNAL = re.compile(r'^(d3d8|d3d9|d3d10core|d3d11|d3d12|d3d12core|dxgi)$')            # DXVK, VKD3D-Proton
 NATIVE = re.compile(r'^(msvcp\d*.*|vcruntime\d*.*|msvcr(80|90|100|110|120)(_app)?|msvcm\d+|mfc\d+.*|concrt\d+|vcomp\d*|'
                     r'vccorlib\d+|d3dx\w*|d3dcompiler_(3\d|4[0-3])|xactengine\w*|x3daudio\w*|xapofx\w*|xaudio2_[0-7]|'
-                    r'msxml4|atl(80|90|100|110))$')                                        # Microsoft's installers
+                    r'msxml4|atl(80|90|100|110)|diasymreader)$')                           # Microsoft's installers
 PLUMBING = {'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnregisterServer', 'DllInstall',
             'DllGetActivationFactory', 'DllMain', 'DllGetVersion', 'DllRegisterServerEx'}
 # Wine lists these as comments, but no Windows 10 exports them (not in src/syscall_table.inc, 19041-19045)
-# Wine's specs keep these, but Windows 11 26100 exports none of them (tools/win_probe/oracle_surface_table.h)
-NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'), ('dplayx', 'gdwDPlaySPRefCount'),
+# Wine's specs keep these, but Windows 11 26100 exports none of them (tools/win_probe/oracle_surface_table.h / Win11 26100 binaries)
+NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'),
+             ('fusion', 'InstallCustomAssembly'),   # not in Windows 11 26100's .NET 4.8.1 fusion.dll
              ('wininet', 'InternetDebugGetLocalTime'), ('wininet', 'InternetOpenServerPushParse'),
              ('wininet', 'InternetServerPushParse')} | {('dnsapi', 'DnsServiceNotification%s_%s' % (op, cs))
              for op in ('Register', 'Deregister') for cs in ('A', 'UTF8', 'W')}
+# Windows' own implementation is this constant answer (clr.dll 4.8.1 of Windows 11 26100): not a stub to burn down
+WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirectory', 'LookupHistoryAssembly',
+                                     'InstallCustomModule')}
 spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
 
 
@@ -374,7 +379,7 @@ for d in sorted(os.listdir(WINE)):
         fn = lookup(dn, n)
         if fn is None:
             missing += 1; miss_names.append(n)
-        elif is_stub(fn):
+        elif is_stub(fn) and (dn, n) not in WIN_CONST:
             stub += 1; stub_names.append(n)
             b = bodies.get(fn)
             stub_loc[(dn, n)] = (os.path.relpath(b[2], TREE), b[3]) if b else None
