@@ -3983,14 +3983,19 @@ struct IHlink_sat : tt::IUnknown {
 static HRESULT sat_open_in_browser(std::u16string url, const std::u16string *loc)
 {
     if (url.empty()) return E_INVALIDARG;
-    if (loc && !loc->empty()) { url += u'#'; url += *loc; }
-    auto exec = SAT_API("shell32", ShellExecuteW, HINSTANCE, HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, INT);
+    /* the location is a URL fragment; a file path keeps its name (C:\help\index.htm + "intro" opens the file) */
+    auto is_url = SAT_API("shlwapi", PathIsURLW, BOOL, const WCHAR *);
+    if (loc && !loc->empty() && is_url && is_url((const WCHAR *)url.c_str())) { url += u'#'; url += *loc; }
+    struct { /* SHELLEXECUTEINFOW */
+        DWORD cbSize; ULONG fMask; HWND hwnd; const WCHAR *lpVerb, *lpFile, *lpParameters, *lpDirectory; int nShow;
+        HINSTANCE hInstApp; void *lpIDList; const WCHAR *lpClass; HANDLE hkeyClass; DWORD dwHotKey; HANDLE hIcon, hProcess;
+    } sei = {};
+    static_assert(sizeof(void *) == 4 || sizeof sei == 112, "SHELLEXECUTEINFOW layout");
+    sei.cbSize = sizeof sei; sei.fMask = 0x400 /* SEE_MASK_FLAG_NO_UI */;
+    sei.lpVerb = (const WCHAR *)u"open"; sei.lpFile = (const WCHAR *)url.c_str(); sei.nShow = 1 /* SW_SHOWNORMAL */;
+    auto exec = SAT_API("shell32", ShellExecuteExW, BOOL, void *);
     if (!exec) return E_FAIL;
-    INT_PTR r = (INT_PTR)exec(nullptr, (const WCHAR *)u"open", (const WCHAR *)url.c_str(), nullptr, nullptr, 1 /* SW_SHOWNORMAL */);
-    if (r > 32) return S_OK;
-    /* SE_ERR_FNF / PNF / ACCESSDENIED / OOM are Win32 codes; DDEFAIL and the rest: no usable association */
-    DWORD err = (r == 2 || r == 3 || r == 5) ? (DWORD)r : r == 0 || r == 8 ? 8u : r == 30 ? 1156u : 1155u;
-    return (HRESULT)(0x80070000u | err);
+    return exec(&sei) ? S_OK : (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFF));
 }
 
 static WINAPI HRESULT tt_HlinkFrameNavigate(DWORD flags, void *pbc, void *pibsc, void *pihl_nav, void *pihl_ctx)

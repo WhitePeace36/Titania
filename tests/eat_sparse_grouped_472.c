@@ -712,6 +712,18 @@ static void test_small_isolated(void)
         CHECK(pNavNHL(0, NULL, NULL, NULL, NULL, NULL) == E_INVALIDARG);
         hr = pNavNHL(0, NULL, NULL, NULL, missing, L"top");
         CHECK(hr == fnf || hr == pnf);
+        /* an existing local file with a location: the location is a URL fragment, never part of the file name
+         * (bug: "file#intro" was looked up and failed ERROR_FILE_NOT_FOUND). The unknown type and "MZ" content
+         * keep the shell from opening anything: no association. */
+        WCHAR local[MAX_PATH + 32];
+        GetTempPathW(MAX_PATH, local); wcscat(local, L"titania_hlink_472.tt472");
+        HANDLE lf = CreateFileW(local, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD lw = 0;
+        CHECK(lf != INVALID_HANDLE_VALUE && WriteFile(lf, "MZ", 2, &lw, NULL));
+        if (lf != INVALID_HANDLE_VALUE) CloseHandle(lf);
+        hr = pNavNHL(0, NULL, NULL, NULL, local, L"intro");
+        CHECK(hr == HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION));
+        DeleteFileW(local);
 
         /* IEAboutBox: an owner that is not a window fails before any dialog */
         LONG_PTR (WINAPI *pAbout)(HWND) = (void *)GetProcAddress(h, "IEAboutBox");

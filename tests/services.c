@@ -841,6 +841,42 @@ static void test_kernel_driver(SC_HANDLE scm)
     DeleteFileW(bad_pe); DeleteFileW(trunc_pe); DeleteFileW(x86_pe); DeleteFileW(x64_pe);
 }
 
+/* ---- coremessaging!ServiceMain under the SCM: RUNNING, then STOPPED on SERVICE_CONTROL_STOP, and the dispatcher
+ * returns (a STOP that never reports STOPPED would leave the service process looping forever) ---- */
+#define NAME_CM L"TitaniaTestSvcCm"
+static void WINAPI cm_main(DWORD argc, WCHAR **argv)
+{
+    HMODULE m = LoadLibraryW(L"coremessaging.dll");
+    LPSERVICE_MAIN_FUNCTIONW fn = m ? (LPSERVICE_MAIN_FUNCTIONW)(void *)GetProcAddress(m, "ServiceMain") : NULL;
+    if (!fn) ExitProcess(3);   /* no export: fail visibly instead of a service that never reports */
+    fn(argc, argv);
+}
+static void test_coremessaging_service(SC_HANDLE scm)
+{
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" cmsvc", self);
+    remove_svc(scm, NAME_CM);   /* left over from an earlier run */
+    SC_HANDLE svc = CreateServiceW(scm, NAME_CM, NAME_CM, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                                   SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+    CHECK(svc != NULL);
+    if (!svc) return;
+    SERVICE_STATUS_PROCESS sp = { 0 }; SERVICE_STATUS st; DWORD n, code = 0xdeadbeef;
+    CHECK(StartServiceW(svc, 0, NULL));
+    CHECK(wait_state(svc, SERVICE_RUNNING) == SERVICE_RUNNING);
+    CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &n) && sp.dwProcessId &&
+          sp.dwControlsAccepted == (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN));
+    HANDLE ph = sp.dwProcessId ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, sp.dwProcessId) : NULL;
+    CHECK(ph != NULL);
+    CHECK(ControlService(svc, SERVICE_CONTROL_STOP, &st));
+    CHECK(wait_state(svc, SERVICE_STOPPED) == SERVICE_STOPPED);
+    /* StartServiceCtrlDispatcherW returned TRUE: the process ends with 0 */
+    CHECK(ph && WaitForSingleObject(ph, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(ph, &code) && code == 0);
+    if (ph) CloseHandle(ph);
+    CHECK(DeleteService(svc));
+    CloseServiceHandle(svc);
+}
+
 static HANDLE start_snap;   /* the processes before any service call (main) */
 static int svchost_listed(HANDLE snap, DWORD pid)
 {
@@ -908,6 +944,10 @@ int main(int argc, char **argv)
         if (ev) CloseServiceHandle(ev);
         if (m) CloseServiceHandle(m);
         return !ok;
+    }
+    if (argc > 1 && !strcmp(argv[1], "cmsvc")) {
+        SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)NAME_CM, cm_main }, { NULL, NULL } };
+        return StartServiceCtrlDispatcherW(table) ? 0 : 1;
     }
     if (argc > 2 && !strcmp(argv[1], "peer")) return peer_mode(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "cross")) return cross_mode(argv[2]);
@@ -982,6 +1022,7 @@ int main(int argc, char **argv)
     test_rights(scm);
     test_hkcu_local_service(svc);
     test_kernel_driver(scm);
+    test_coremessaging_service(scm);
     SERVICE_STATUS st;
     /* a state file left by a service whose PID now belongs to another process (a PID namespace, a reboot) is stale:
      * the service is stopped and starts (bug: kill(pid, 0) took the reused PID for the service, so StartService said

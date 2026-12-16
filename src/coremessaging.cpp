@@ -1907,9 +1907,8 @@ static WINAPI HRESULT tt_MsgStringCreateStack(void *buf, DWORD buf_sz, const WCH
     return S_OK;
 }
 
-/* CoreMessagingRegistrar, a svchost service: svchost hands over its globals, then the SCM runs ServiceMain, which
+/* CoreMessagingRegistrar, a svchost service: the SCM runs ServiceMain, which
  * reports SERVICE_RUNNING and returns; the control handler reports SERVICE_STOPPED on stop or shutdown. */
-static void *g_cm_svchost_globals;
 static void *g_cm_svc_status;
 
 static void cm_svc_report(DWORD state)
@@ -1940,7 +1939,8 @@ static WINAPI void tt_cm_ServiceMain(DWORD argc, LPWSTR *argv)
     __atomic_store_n(&g_cm_svc_status, h, __ATOMIC_RELEASE);
     cm_svc_report(4 /* SERVICE_RUNNING */);
 }
-static WINAPI void tt_cm_SvchostPushServiceGlobals(void *globals) { __atomic_store_n(&g_cm_svchost_globals, globals, __ATOMIC_RELEASE); }
+/* nothing in Titania uses svchost's helper table */
+static WINAPI void tt_cm_SvchostPushServiceGlobals(void *) {}
 
 static WINAPI HRESULT tt_cm_DllCanUnloadNow() { return S_FALSE; }
 

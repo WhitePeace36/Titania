@@ -737,13 +737,20 @@ static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
     e->hProcess = nullptr;
     int r = shell_execute(e);
     e->hInstApp = (HINSTANCE)(intptr_t)r;
-    if (r <= 32) { tt_set_last_error(r == 2 ? 2 : r == 30 ? 1156 /* ERROR_DDE_FAIL */ : 1155 /* ERROR_NO_ASSOCIATION */); return FALSE; }
+    if (r <= 32) {
+        /* SE_ERR_* below 26 are the Win32 codes themselves (FNF, PNF, ACCESSDENIED, OOM, BAD_FORMAT); 0 is out of resources */
+        tt_set_last_error(r == 0 ? 8 : r < 26 ? (DWORD)r : r == 26 ? 32 /* ERROR_SHARING_VIOLATION */ :
+                          r >= 28 && r <= 30 ? 1156 /* ERROR_DDE_FAIL */ : r == 32 ? 1157 /* ERROR_DLL_NOT_FOUND */ :
+                          1155 /* ERROR_NO_ASSOCIATION: SE_ERR_ASSOCINCOMPLETE, SE_ERR_NOASSOC */);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI HINSTANCE tt_ShellExecuteW(HWND h, LPCWSTR op, LPCWSTR file, LPCWSTR par, LPCWSTR dir, int show)
 {
     SEIW e = {}; e.cbSize = sizeof e; e.hwnd = h; e.lpVerb = op; e.lpFile = file; e.lpParameters = par; e.lpDirectory = dir; e.nShow = show;
-    return (HINSTANCE)(intptr_t)shell_execute(&e);
+    tt_ShellExecuteExW(&e);   /* Windows' ShellExecute is ShellExecuteEx: a failure also sets the last error */
+    return e.hInstApp;
 }
 /* SHELLEXECUTEINFOA: the same layout with narrow strings */
 typedef struct {
