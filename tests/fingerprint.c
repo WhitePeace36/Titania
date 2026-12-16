@@ -673,17 +673,24 @@ static void api(void)
         DWORD s3 = 0; CHECK(GetVolumeInformationW(v1, NULL, 0, &s3, NULL, NULL, NULL, 0) && s3 == s);
         WCHAR paths[16]; DWORD ret = 0; CHECK(GetVolumePathNamesForVolumeNameW(v1, paths, 16, &ret) && !wcscmp(paths, L"C:\\"));
         SetLastError(0xdead); CHECK(!GetVolumeInformationW(L"\\\\?\\Volume{7174616e-6961-4002-8000-000000000003}\\", NULL, 0, &s3, NULL, NULL, NULL, 0) && GetLastError() == ERROR_PATH_NOT_FOUND);
-        SetLastError(0xdead); CHECK(!GetVolumePathNamesForVolumeNameW(L"\\\\?\\Volume{00000000-0000-4000-8000-000000000000}\\", paths, 16, &ret) && GetLastError() == ERROR_INVALID_NAME);
+        /* Win11 26100 (Wave 906, Wine kernel32:volume): a well-formed GUID no volume has: ERROR_FILE_NOT_FOUND */
+        SetLastError(0xdead); CHECK(!GetVolumePathNamesForVolumeNameW(L"\\\\?\\Volume{00000000-0000-4000-8000-000000000000}\\", paths, 16, &ret) && GetLastError() == ERROR_FILE_NOT_FOUND);
     }
     /* the current drive's root */
     WCHAR cwd[MAX_PATH]; GetCurrentDirectoryW(MAX_PATH, cwd);
     WCHAR root[4] = { cwd[0], ':', '\\', 0 };
     DWORD sc = 0; s2 = 0;
     CHECK(GetVolumeInformationW(NULL, NULL, 0, &s2, NULL, NULL, NULL, 0) && GetVolumeInformationW(root, NULL, 0, &sc, NULL, NULL, NULL, 0) && s2 == sc);
-    /* errors: no trailing backslash, not the root, no such drive, not a drive */
-    SetLastError(0xdead); CHECK(!GetVolumeInformationW(L"C:", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_NAME);
+    /* errors: not the root, no trailing backslash, no such drive, not a drive (Win11 26100, Wave 906 / Wine kernel32:volume:
+     * "C:\\windows" is ERROR_INVALID_NAME; "C:" is drive-relative, the root only while C:'s current directory is) */
     SetLastError(0xdead); CHECK(!GetVolumeInformationW(L"C:\\windows\\", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_DIR_NOT_ROOT);
-    SetLastError(0xdead); CHECK(!GetVolumeInformationW(L"C:\\windows", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_DIR_NOT_ROOT);
+    SetLastError(0xdead); CHECK(!GetVolumeInformationW(L"C:\\windows", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_NAME);
+    CHECK(SetCurrentDirectoryW(L"C:\\windows"));
+    SetLastError(0xdead); CHECK(!GetVolumeInformationW(L"C:", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_NAME);
+    SetLastError(0xdead); CHECK(!GetVolumeInformationA("C:", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_NAME);
+    CHECK(SetCurrentDirectoryW(L"C:\\"));
+    s2 = 0; CHECK(GetVolumeInformationW(L"C:", NULL, 0, &s2, NULL, NULL, NULL, 0) && s2 == s);
+    CHECK(SetCurrentDirectoryW(cwd));
     int missing = 0; DWORD drives = GetLogicalDrives();
     for (int d = 3; d < 25; d++) if (!(drives >> d & 1)) { missing = d; break; }
     if (missing) {
@@ -694,7 +701,6 @@ static void api(void)
     /* GetVolumeInformationA */
     s2 = 0; char fsa[16];
     CHECK(GetVolumeInformationA("C:\\", NULL, 0, &s2, NULL, NULL, fsa, sizeof fsa) && s2 == s && !strcmp(fsa, "NTFS"));
-    SetLastError(0xdead); CHECK(!GetVolumeInformationA("C:", NULL, 0, &s2, NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_NAME);
     /* the same serial for a file on the volume, from any thread */
     HANDLE f = CreateFileW(L"C:\\windows", 0, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     BY_HANDLE_FILE_INFORMATION bi;

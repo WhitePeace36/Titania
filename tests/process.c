@@ -3049,7 +3049,11 @@ static void test_remote_nt(void)
     void *b2 = NULL; SIZE_T s2 = 0x1000;
     CHECK(nalloc(ro, &b2, 0, &s2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == (LONG)0xC0000022 && b2 == NULL);
     HANDLE lim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
-    CHECK(nquery(lim, base, 0, &m, sizeof m, &rl) == (LONG)0xC0000022);
+    /* Win11 26100 (Sweep Pack 28 proc.qlim.vqe): MemoryBasicInformation needs only QUERY_LIMITED; no query right fails */
+    CHECK(nquery(lim, base, 0, &m, sizeof m, &rl) == 0 && m.BaseAddress == base && rl == sizeof m);
+    HANDLE syn = OpenProcess(SYNCHRONIZE, FALSE, pi.dwProcessId);
+    CHECK(syn && nquery(syn, base, 0, &m, sizeof m, &rl) == (LONG)0xC0000022);
+    CloseHandle(syn);
     CHECK(nquery((HANDLE)(ULONG_PTR)0x12340, base, 0, &m, sizeof m, &rl) == (LONG)0xC0000008);   /* STATUS_INVALID_HANDLE */
     CHECK(nalloc(pi.hThread, &b2, 0, &s2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == (LONG)0xC0000024);   /* STATUS_OBJECT_TYPE_MISMATCH */
     /* placed below a limit (zero_bits) in the other process */

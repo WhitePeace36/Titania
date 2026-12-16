@@ -539,7 +539,7 @@ static void test_wmi_wql_and_classes(void)
         BSTR q = SysAllocString(L"SELECT Name, PathName, State, Status FROM Win32_SystemDriver WHERE PathName IS NOT NULL");
         IEnumWbemClassObject *en = NULL;
         CHECK(SUCCEEDED(IWbemServices_ExecQuery(svc, wql, q, WBEM_FLAG_FORWARD_ONLY, NULL, &en)) && en);
-        int cnt = 0;
+        int cnt = 0, running = 0;
         if (en) {
             for (;;) {
                 IWbemClassObject *obj = NULL; ULONG got = 0;
@@ -547,14 +547,17 @@ static void test_wmi_wql_and_classes(void)
                 VARIANT vp, vs; VariantInit(&vp); VariantInit(&vs);
                 CHECK(SUCCEEDED(IWbemClassObject_Get(obj, L"PathName", 0, &vp, NULL, NULL)) && V_VT(&vp) == VT_BSTR);
                 CHECK(V_BSTR(&vp) && wcsstr(V_BSTR(&vp), L"C:\\Windows\\System32\\drivers\\") != NULL && wcschr(V_BSTR(&vp), L'/') == NULL);
-                CHECK(SUCCEEDED(IWbemClassObject_Get(obj, L"State", 0, &vs, NULL, NULL)) && V_VT(&vs) == VT_BSTR && !wcscmp(V_BSTR(&vs), L"Running"));
+                /* SCM state (bf865631): Windows lists stopped drivers too (demand-start Serial, cdfs) */
+                CHECK(SUCCEEDED(IWbemClassObject_Get(obj, L"State", 0, &vs, NULL, NULL)) && V_VT(&vs) == VT_BSTR &&
+                      (!wcscmp(V_BSTR(&vs), L"Running") || !wcscmp(V_BSTR(&vs), L"Stopped")));
+                if (V_VT(&vs) == VT_BSTR && !wcscmp(V_BSTR(&vs), L"Running")) running++;
                 VariantClear(&vp); VariantClear(&vs);
                 IWbemClassObject_Release(obj);
                 cnt++;
             }
             IEnumWbemClassObject_Release(en);
         }
-        CHECK(cnt >= 3);
+        CHECK(cnt >= 3 && running >= 3);
         SysFreeString(q);
     }
 

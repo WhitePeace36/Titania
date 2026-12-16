@@ -4988,7 +4988,12 @@ int main(int argc, char **argv)
     HCERTSTORE root = CertOpenSystemStoreW(0, L"ROOT");
     CHECK(root != NULL);
     int count = 0, chain_ok = 0; PCCERT_CONTEXT c = NULL, first = NULL;
-    while ((c = CertEnumCertificatesInStore(root, c))) { if (!first) first = CertDuplicateCertificateContext(c); count++; }
+    /* the first root still in its validity period: Root also holds expired legacy roots (Microsoft Root Authority,
+     * 2020; Root Certificate Authority, 2021), as on Windows 11 26100, and the enumeration order is no contract */
+    while ((c = CertEnumCertificatesInStore(root, c))) {
+        if (!first && CertVerifyTimeValidity(NULL, c->pCertInfo) == 0) first = CertDuplicateCertificateContext(c);
+        count++;
+    }
     printf("ROOT store: %d certificates\n", count);
     CHECK(count > 0 && first);
     /* the same store twice in a collection: every certificate once (bug: CertEnum cycled forever) */
