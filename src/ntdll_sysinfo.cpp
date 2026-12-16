@@ -196,6 +196,8 @@ static_assert(sizeof(RTL_PROCESS_MODULE_INFO_EX_) == (TT_64 ? 320 : 300), "RTL_P
 static_assert(offsetof(RTL_PROCESS_MODULE_INFO_EX_, BaseInfo) == (TT_64 ? 8 : 4), "RTL_PROCESS_MODULE_INFORMATION_EX::BaseInfo");
 
 struct kmod_desc { const char *path; ULONG size; };
+/* every driver services.cpp reports Running (SCM, Win32_SystemDriver) is here too: on Windows a running driver is a
+ * loaded module, and one missing from this list is the hidden-driver shape anti-cheats flag (AION 2) */
 static const kmod_desc k_sys_modules[] = {
     { "\\SystemRoot\\system32\\ntoskrnl.exe",              0x01046000u },
     { "\\SystemRoot\\system32\\hal.dll",                   0x000a4000u },
@@ -210,9 +212,11 @@ static const kmod_desc k_sys_modules[] = {
     { "\\SystemRoot\\System32\\drivers\\partmgr.sys",      0x0002d000u },
     { "\\SystemRoot\\System32\\drivers\\disk.sys",         0x00017000u },
     { "\\SystemRoot\\System32\\drivers\\ntfs.sys",         0x002d8000u },
+    { "\\SystemRoot\\System32\\Drivers\\Null.SYS",         0x00009000u },
     { "\\SystemRoot\\System32\\drivers\\fltmgr.sys",       0x0006d000u },
     { "\\SystemRoot\\System32\\drivers\\ndis.sys",         0x0016e000u },
     { "\\SystemRoot\\System32\\drivers\\tcpip.sys",        0x002ec000u },
+    { "\\SystemRoot\\system32\\drivers\\afd.sys",          0x000a9000u },
     { "\\SystemRoot\\System32\\drivers\\dxgkrnl.sys",      0x003a5000u },
     { "\\SystemRoot\\System32\\win32k.sys",                0x0009b000u },
     { "\\SystemRoot\\System32\\win32kbase.sys",            0x002f3000u },

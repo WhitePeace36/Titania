@@ -6,6 +6,8 @@
  *   2. Win32_SystemDriver WMI query unified with SCM EnumServicesStatusExW(SERVICE_DRIVER):
  *      exact driver set match (ACPI, AFD, Disk, Ntfs, Null, Tcpip, volmgr), required WMI
  *      properties, and every PathName exists on disk under C:\Windows\System32\drivers\*.sys.
+ *      Every Running driver is a loaded module in NtQuerySystemInformation(SystemModuleInformation) under
+ *      \SystemRoot\System32\drivers\, with non-overlapping image ranges (AION 2: afd.sys/Null.SYS were missing).
  *   3. --probe-dll <dll> [--expect-fail]: helper mode for staging lifecycle checks
  *      (staged regular file in system32/SysWOW64, source refresh, non-clobber of user files,
  *      PROTON_NO_D3D11=1 and TITANIA_BUNDLED=0 isolation).
@@ -103,6 +105,45 @@ static void test_symlink_in_drive_c(void)
     DeleteFileW(target);
 }
 
+typedef struct {
+    void *Section, *MappedBase, *ImageBase;
+    ULONG ImageSize, Flags;
+    USHORT LoadOrderIndex, InitOrderIndex, LoadCount, OffsetToFileName;
+    char FullPathName[256];
+} KMOD;
+typedef struct { ULONG NumberOfModules; KMOD Modules[1]; } KMODS;
+
+/* on Windows a running driver is a loaded kernel module: each Running Win32_SystemDriver (file name) is in cls=11 */
+static void check_running_drivers_loaded(WCHAR (*running)[64], DWORD nrun)
+{
+    typedef NTSTATUS (WINAPI *qsi_t)(int, void *, ULONG, ULONG *);
+    qsi_t qsi = (qsi_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    ULONG need = 0;
+    CHECK(qsi && qsi(11, NULL, 0, &need) == (NTSTATUS)0xC0000004 && need, "QSI(11) size need=%lu", need);
+    KMODS *m = need ? (KMODS *)calloc(1, need) : NULL;
+    if (!m || qsi(11, m, need, &need) != 0) { CHECK(0, "QSI(11) query"); free(m); return; }
+    for (DWORD r = 0; r < nrun; r++) {
+        int found = 0;
+        for (ULONG i = 0; i < m->NumberOfModules; i++) {
+            WCHAR fn[64];
+            MultiByteToWideChar(CP_ACP, 0, m->Modules[i].FullPathName + m->Modules[i].OffsetToFileName, -1, fn, 64);
+            if (_wcsicmp(fn, running[r])) continue;
+            found = 1;
+            CHECK(!_strnicmp(m->Modules[i].FullPathName, "\\SystemRoot\\System32\\drivers\\", 29),
+                  "%ls path %s", running[r], m->Modules[i].FullPathName);
+        }
+        CHECK(found, "Running driver %ls not in SystemModuleInformation", running[r]);
+    }
+    for (ULONG i = 0; i < m->NumberOfModules; i++)
+        for (ULONG j = i + 1; j < m->NumberOfModules; j++) {
+            ULONG_PTR a = (ULONG_PTR)m->Modules[i].ImageBase, b = (ULONG_PTR)m->Modules[j].ImageBase;
+            if (!a || !b) continue;   /* Win11 24H2 zeroes kernel bases for callers without SeDebugPrivilege */
+            CHECK(a + m->Modules[i].ImageSize <= b || b + m->Modules[j].ImageSize <= a,
+                  "modules %s and %s overlap", m->Modules[i].FullPathName, m->Modules[j].FullPathName);
+        }
+    free(m);
+}
+
 static void test_wmi_system_driver_scm_parity(void)
 {
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
@@ -137,8 +178,8 @@ static void test_wmi_system_driver_scm_parity(void)
         SysFreeString(q);
         SysFreeString(wql);
 
-        WCHAR wmi_names[64][128];
-        DWORD wmi_count = 0;
+        WCHAR wmi_names[64][128], run_files[64][64];
+        DWORD wmi_count = 0, run_count = 0;
         if (en) {
             IWbemClassObject *o = NULL;
             ULONG ret = 0;
@@ -152,6 +193,8 @@ static void test_wmi_system_driver_scm_parity(void)
                     wmi_count++;
                 }
                 VariantClear(&v);
+                int running = 0;
+                WCHAR file[64] = { 0 };
 
                 static const WCHAR *const req_str[] = {
                     L"DisplayName", L"PathName", L"State", L"Status", L"StartMode",
@@ -161,7 +204,10 @@ static void test_wmi_system_driver_scm_parity(void)
                     VariantInit(&v);
                     CHECK(IWbemClassObject_Get(o, req_str[i], 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_BSTR && V_BSTR(&v)[0],
                           "prop %ls", req_str[i]);
+                    if (!wcscmp(req_str[i], L"State") && V_VT(&v) == VT_BSTR) running = !wcscmp(V_BSTR(&v), L"Running");
                     if (!wcscmp(req_str[i], L"PathName") && V_VT(&v) == VT_BSTR) {
+                        const WCHAR *bs = wcsrchr(V_BSTR(&v), L'\\');
+                        wcsncpy(file, bs ? bs + 1 : V_BSTR(&v), 63);
                         DWORD attr = GetFileAttributesW(V_BSTR(&v));
                         CHECK(wstarts_ci(V_BSTR(&v), L"C:\\Windows\\System32\\drivers\\") &&
                               wends_ci(V_BSTR(&v), L".sys") &&
@@ -178,10 +224,13 @@ static void test_wmi_system_driver_scm_parity(void)
                           "bool prop %ls", req_bool[i]);
                     VariantClear(&v);
                 }
+                if (running && file[0] && run_count < 64) wcscpy(run_files[run_count++], file);
                 IWbemClassObject_Release(o);
             }
             IEnumWbemClassObject_Release(en);
         }
+        CHECK(run_count >= 7, "Running drivers=%lu", (unsigned long)run_count);
+        check_running_drivers_loaded(run_files, run_count);
 
         CHECK(wmi_count == scm_count, "wmi_count=%lu != scm_count=%lu", (unsigned long)wmi_count, (unsigned long)scm_count);
         static const WCHAR *const expected[] = { L"ACPI", L"AFD", L"Disk", L"Ntfs", L"Null", L"Tcpip", L"volmgr", NULL };
