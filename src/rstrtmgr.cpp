@@ -605,7 +605,7 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
     if (!target_inodes.empty()) {
         for (DWORD vp : tt_visible_pids()) {
             pid_t pid = (pid_t)vp;
-            if (seen_pids.count(vp)) continue;
+            if (seen_pids.count(vp) || !tt_process_scope(vp)) continue;   /* (Idle and System: no host process to look at) */
             if (pid_holds_any_target(pid, target_inodes) && seen_pids.insert(vp).second) matched_pids.push_back(pid);
         }
     }

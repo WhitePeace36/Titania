@@ -5034,7 +5034,9 @@ static void test_topic340_parity(void)
             int saw_self = 0, saw_tid = 0;
             for (const BYTE *p = buf; ; ) {
                 const SPI_ *sp = (const SPI_ *)p;
-                CHECK(sp->NumberOfThreads >= 1 && sp->ImageName.Length > 0 && sp->ImageName.Buffer != NULL);
+                if (!sp->UniqueProcessId)   /* Idle: no name, {0, 0, NULL}, and no creation time */
+                    CHECK(p == buf && sp->NumberOfThreads >= 1 && !sp->ImageName.Length && !sp->ImageName.Buffer && !sp->CreateTime && !sp->SessionId);
+                else CHECK(sp->NumberOfThreads >= 1 && sp->ImageName.Length > 0 && sp->ImageName.Buffer != NULL);
                 if ((DWORD)(ULONG_PTR)sp->UniqueProcessId == mypid) {
                     saw_self = 1;
                     CHECK(sp->HandleCount > 0);

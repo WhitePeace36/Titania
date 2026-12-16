@@ -588,6 +588,7 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     KeepLastError keep;
     for (DWORD pid : pids) {
         if (have_prev && (rev ? pid >= prev_pid : pid <= prev_pid)) continue;
+        if (!tt_process_scope(pid)) continue;   /* Idle and System (proclist.cpp): listed, never opened */
         DWORD rights = tt_process_rights(access);
         if (access && !tt_open_process_mic((pid_t)pid, &rights, (access & 0x02000000 /* MAXIMUM_ALLOWED */) != 0))
             continue;   /* access denied by MIC */

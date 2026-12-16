@@ -83,9 +83,74 @@ static NTSTATUS_ nt_open_process(DWORD pid, HANDLE *h)
     *h = NULL;
     return pNtOpenProcess(h, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid);
 }
+/* Windows' kernel processes, listed first: Idle (0) and System (4; unless a process of the sandbox has pid 4) */
+static int kernel_pid(DWORD pid)
+{
+    if (!pid) return 1;
+    if (pid != 4) return 0;
+    WCHAR name[MAX_PATH] = { 0 };
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W e; e.dwSize = sizeof e;
+    for (BOOL ok = s != INVALID_HANDLE_VALUE && Process32FirstW(s, &e); ok; ok = Process32NextW(s, &e)) if (e.th32ProcessID == 4) lstrcpyW(name, e.szExeFile);
+    if (s != INVALID_HANDLE_VALUE) CloseHandle(s);
+    return !lstrcmpW(name, L"System");
+}
+/* a kernel process: never opens, as for a standard user on Windows (Idle: no process; System: denied) */
+static void check_kernel(DWORD pid)
+{
+    DWORD want = pid ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER, sess = 99;
+    SetLastError(0xdeadbeef);
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    CHECK(!h && GetLastError() == want);
+    if (h) CloseHandle(h);
+    HANDLE nh = NULL;
+    CHECK(nt_open_process(pid, &nh) == (pid ? ST_ACCESS_DENIED : ST_INVALID_CID) && !nh);
+    SetLastError(0xdeadbeef);
+    CHECK(!ProcessIdToSessionId(pid, &sess) && GetLastError() == want);
+}
+/* Idle and System, as Windows lists them: first, session 0, no parent; every list names them its own way */
+static void check_kernel_list(const DWORD *E, int nE)
+{
+    static BYTE buf[1 << 20];
+    const size_t P = sizeof(void *), pid_off = P == 8 ? 0x50 : 0x44, hdr = P == 8 ? 0x100 : 0xB8;
+    const size_t thr = P == 8 ? 0x50 : 0x40, tid_off = (P == 8 ? 0x28 : 0x20) + P, sess_off = P == 8 ? 0x64 : 0x50;
+    int sys = kernel_pid(4);
+    for (int i = 0; i < nE; i++) for (int j = i + 1; j < nE; j++) if (E[i] == E[j]) { printf("FAIL: pid %u listed twice\n", (unsigned)E[i]); fails++; }
+    CHECK(nE >= 2 && E[0] == 0 && (!sys || E[1] == 4));
+    for (int cls = 5; cls <= 57; cls += 52) {   /* SystemProcessInformation, SystemExtendedProcessInformation */
+        const size_t th = cls == 5 ? thr : (P == 8 ? 0x88 : 0x60);
+        CHECK(pNtQSI(cls, buf, sizeof buf, NULL) == 0);
+        BYTE *e = buf;
+        for (int k = 0; k < 1 + sys; k++) {
+            ULONG next, n, sess; ULONG_PTR pid, ppid; USHORT len, max; WCHAR *name; LONGLONG ct;
+            memcpy(&next, e, 4); memcpy(&n, e + 4, 4); memcpy(&ct, e + 0x20, 8); memcpy(&len, e + 0x38, 2); memcpy(&max, e + 0x3A, 2);
+            memcpy(&name, e + (P == 8 ? 0x40 : 0x3C), P); memcpy(&pid, e + pid_off, P); memcpy(&ppid, e + pid_off + P, P); memcpy(&sess, e + sess_off, 4);
+            CHECK(pid == (k ? 4u : 0u) && !ppid && !sess && n >= 1);
+            if (!k) CHECK(!len && !max && !name && !ct);   /* Idle: no name, no creation time */
+            else CHECK(len == 12 && name && !memcmp(name, L"System", 12) && ct > 0);
+            for (ULONG t = 0; t < n; t++) {
+                ULONG_PTR tid; memcpy(&tid, e + hdr + t * th + tid_off, P);
+                if (!k) { CHECK(!tid); continue; }   /* (Idle's threads: id 0) */
+                SetLastError(0xdeadbeef);
+                HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)tid);
+                CHECK(!h && GetLastError() == ERROR_ACCESS_DENIED);
+                OA_ oa = { sizeof oa, 0, 0, 0, 0, 0 }; CID_ cid = { (HANDLE)(ULONG_PTR)4, (HANDLE)tid }; HANDLE nth = NULL;
+                CHECK(pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_ACCESS_DENIED && !nth);
+            }
+            if (!next) break;
+            e += next;
+        }
+    }
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W pe; pe.dwSize = sizeof pe;
+    CHECK(s != INVALID_HANDLE_VALUE && Process32FirstW(s, &pe) && pe.th32ProcessID == 0 && !pe.th32ParentProcessID && !lstrcmpW(pe.szExeFile, L"[System Process]") && pe.cntThreads >= 1);
+    if (sys) CHECK(Process32NextW(s, &pe) && pe.th32ProcessID == 4 && !pe.th32ParentProcessID && !lstrcmpW(pe.szExeFile, L"System"));
+    if (s != INVALID_HANDLE_VALUE) CloseHandle(s);
+}
 /* a listed process: it opens, or it is protected; never "no such process" */
 static void check_listed(DWORD pid)
 {
+    if (kernel_pid(pid)) { check_kernel(pid); return; }
     SetLastError(0xdeadbeef);
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     DWORD e = GetLastError();
@@ -173,7 +238,9 @@ static void check_doors(const DWORD *E, int nE, DWORD child, const char *exe, DW
     NTSTATUS_ st;
     while (!(st = pNtGetNextProcess(h, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &next)) && nW < MAXP) { if (h) CloseHandle(h); h = next; W[nW++] = GetProcessId(h); }
     if (h) CloseHandle(h);
-    CHECK(st == (NTSTATUS_)0x8000001AL /* STATUS_NO_MORE_ENTRIES */ && same_set(W, nW, E, nE));
+    DWORD Eu[MAXP]; int nEu = 0;   /* (Idle and System never open: NtGetNextProcess passes them, as on Windows) */
+    for (int i = 0; i < nE; i++) if (!kernel_pid(E[i])) Eu[nEu++] = E[i];
+    CHECK(st == (NTSTATUS_)0x8000001AL /* STATUS_NO_MORE_ENTRIES */ && same_set(W, nW, Eu, nEu));
 
     /* the counters and their instances: the processes of the list, under their Windows names */
     PDH_HQUERY q; PDH_HCOUNTER c, cp; PDH_FMT_COUNTERVALUE v;
@@ -220,6 +287,12 @@ static void check_doors(const DWORD *E, int nE, DWORD child, const char *exe, DW
         VARIANT x; VariantInit(&x);
         CHECK(!IWbemClassObject_Get(o, L"ProcessId", 0, &x, NULL, NULL));
         M[nm++] = (DWORD)x.lVal;
+        if (!x.lVal || kernel_pid((DWORD)x.lVal)) {   /* Idle and System: Windows' names, no image path */
+            VARIANT nmv, path; VariantInit(&nmv); VariantInit(&path);
+            CHECK(!IWbemClassObject_Get(o, L"Name", 0, &nmv, NULL, NULL) && nmv.vt == VT_BSTR && !lstrcmpW(nmv.bstrVal, x.lVal ? L"System" : L"System Idle Process"));
+            CHECK(!IWbemClassObject_Get(o, L"ExecutablePath", 0, &path, NULL, NULL) && path.vt == VT_NULL);
+            VariantClear(&nmv); VariantClear(&path);
+        }
         IWbemClassObject_Release(o);
     }
     CHECK(same_set(M, nm, E, nE));
@@ -501,8 +574,10 @@ int main(int argc, char **argv)
     CHECK(nE >= 2 && nE < MAXP);
     CHECK(same_set(E, nE, T, nT));
     CHECK(same_set(E, nE, N, nN));
+    check_kernel_list(E, nE);
     DWORD small[1] = { 0 }, cb1 = 99;   /* a short array: what fits, and how much that is */
-    CHECK(pEnumProcesses(small, sizeof small, &cb1) && cb1 == sizeof small && small[0] == self);
+    CHECK(pEnumProcesses(small, sizeof small, &cb1) && cb1 == sizeof small && small[0] == 0);   /* Idle first, as on Windows */
+    CHECK(E[0] == 0 && has(T, nT, 0) && has(N, nN, 0));
     SetLastError(0xdeadbeef);
     CHECK(!pEnumProcesses(NULL, 4, &cb1) && GetLastError() == ERROR_NOACCESS);
     HMODULE wts = LoadLibraryA("wtsapi32.dll");
@@ -577,6 +652,7 @@ int main(int argc, char **argv)
         th_seen++;
         CHECK(has(E, nE, te.th32OwnerProcessID));
         if (te.th32OwnerProcessID == pi.dwProcessId && te.th32ThreadID == pi.dwThreadId) child_thread = 1;
+        if (!te.th32ThreadID) { CHECK(te.th32OwnerProcessID == 0); continue; }   /* Idle's: no thread to open (OpenThread(0) fails) */
         if (!has(tids, ntids, te.th32ThreadID) || !has(tids2, ntids2, te.th32ThreadID)) continue;   /* (came or went meanwhile) */
         SetLastError(0xdeadbeef);
         HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
@@ -593,7 +669,7 @@ int main(int argc, char **argv)
     CHECK(hme != NULL && GetThreadId(hme) == GetCurrentThreadId());
     if (hme) CloseHandle(hme);
     for (int i = 0; i < ntids; i++) {
-        if (!has(tids2, ntids2, tids[i])) continue;
+        if (!tids[i] || !has(tids2, ntids2, tids[i])) continue;   /* (Idle's) */
         SetLastError(0xdeadbeef);
         HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tids[i]);
         DWORD e = GetLastError();

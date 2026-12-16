@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <unordered_map>
 
 uint64_t tt_proc_start(pid_t pid);            /* hbroker.cpp */
@@ -465,7 +466,8 @@ static WCHAR *host_parent_image(DWORD pid)
  * which answer queries and which nothing a program does can change (TT_SCOPE_HOST): the process that started a
  * top-level one, and, to a Steam game, the running Steam client as steam.exe (steam.cpp). Any other host process does
  * not exist for a program. Bug: every live pid of the host opened, an anti-cheat's sweep over the process ids found
- * hundreds of "hidden" processes. */
+ * hundreds of "hidden" processes. Before all of them, as on Windows: Idle (pid 0) and System (pid 4), with nothing of
+ * the host behind them (add_kernel_processes). */
 
 /* Whether the live host process that started this one (a shell, Steam's reaper) is listed, so that a walk up
  * th32ParentProcessID finds a process (70ee5fe8). Decided here only: false, and no list and no open knows it. */
@@ -513,6 +515,27 @@ tt_scope tt_process_scope(DWORD pid)
     if (pid == (DWORD)getpid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
     return host_process(pid, nullptr) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
 }
+/* Windows' two kernel processes, which every enumeration lists first: Idle (pid 0) and System (pid 4). No host process
+ * is behind them: nothing reads a /proc of theirs, nothing opens them (OpenProcess: 0 ERROR_INVALID_PARAMETER, 4
+ * ERROR_ACCESS_DENIED as for a standard user, spawn.cpp). Each has a thread per CPU: Idle's have id 0, as on Windows;
+ * System's ids lie above Linux's PID_MAX_LIMIT, so no host or Titania thread ever has one. System is left out while
+ * a process of ours has pid 4 (the small pids of a pid namespace): no id is listed twice. */
+constexpr DWORD SYSTEM_PID = 4, SYSTEM_TID_BASE = 0x400000;   /* PID_MAX_LIMIT (64-bit kernels) */
+static bool system_listed(void) { return tt_process_scope(SYSTEM_PID) == TT_SCOPE_NONE; }
+static bool system_tid(DWORD tid)
+{
+    return tid > SYSTEM_TID_BASE && !(tid & 3) && tid <= SYSTEM_TID_BASE + 4u * (DWORD)tt_ncpus() && system_listed();
+}
+static void add_kernel_processes(std::vector<tt_procinfo> &r)
+{
+    tt_procinfo idle{ 0, 0, "", "" }, sys{ SYSTEM_PID, 0, "System", "" };
+    idle.session = sys.session = 0;
+    idle.kernel = sys.kernel = true;
+    sys.create_time = host_boot_ft();   /* (Idle's: 0, as on Windows) */
+    bool with_system = system_listed();
+    r.insert(r.begin(), with_system ? 2 : 1, idle);
+    if (with_system) r[1] = std::move(sys);
+}
 /* the process a thread id belongs to (its Tgid), 0: none */
 static pid_t thread_group(DWORD tid)
 {
@@ -532,6 +555,7 @@ tt_scope tt_thread_scope(DWORD tid, pid_t *owner)
 {
     *owner = 0;
     if (!tid || (int32_t)tid < 0) return TT_SCOPE_NONE;
+    if (system_tid(tid)) { *owner = SYSTEM_PID; return TT_SCOPE_HOST; }   /* (seen, never opened) */
     if (page_has(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid)) { *owner = getpid(); return TT_SCOPE_PREFIX; }
     {
         tt::ScopedLock l(members_lock);
@@ -571,6 +595,7 @@ std::vector<tt_procinfo> tt_visible_processes(void)
         tt_procinfo hp;
         if (!listed && host_process(pid, &hp)) r.push_back(std::move(hp));
     }
+    add_kernel_processes(r);
     return r;
 }
 std::vector<DWORD> tt_visible_pids(void)
@@ -585,12 +610,20 @@ std::vector<DWORD> tt_visible_pids(void)
         for (DWORD p : r) listed = listed || p == pid;
         if (!listed && host_process(pid, nullptr)) r.push_back(pid);
     }
+    bool with_system = system_listed();   /* Idle and System first, as add_kernel_processes */
+    r.insert(r.begin(), with_system ? 2 : 1, 0);
+    if (with_system) r[1] = SYSTEM_PID;
     return r;
 }
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)
 {
     std::vector<DWORD> r;
     *handles = 1;
+    if (p.kernel) {
+        *handles = 0;   /* shortcut: no handle count for System, report one when a program checks it */
+        for (int i = 0, n = std::max(tt_ncpus(), 1); i < n; i++) r.push_back(p.pid ? SYSTEM_TID_BASE + 4u * (DWORD)(i + 1) : 0);
+        return r;
+    }
     auto take = [&](const tt_proc_page *pg) {
         for (const uint32_t *s = pg->tids, *end = pg->end(); s < end; s++) if (uint32_t t = __atomic_load_n(s, __ATOMIC_ACQUIRE)) r.push_back(t);
         if (uint32_t n = __atomic_load_n(&pg->handles, __ATOMIC_RELAXED)) *handles = n;

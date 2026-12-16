@@ -837,6 +837,14 @@ std::string image_instance(const std::string &image)
 bool read_single_proc(const tt_procinfo &listed, proc_info &pi)
 {
     pid_t pid = (pid_t)listed.pid;
+    if (listed.kernel) {   /* Idle and System: Windows' instances "Idle" and "System"; no /proc of theirs */
+        pi.pid = pid;
+        pi.name = pid ? "System" : "Idle";
+        DWORD handles;
+        pi.threads = (uint32_t)tt_process_threads(listed, &handles).size();
+        pi.handles = handles;
+        return true;
+    }
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     FILE *f = fopen(path, "re");
@@ -908,7 +916,7 @@ bool read_single_proc(const tt_procinfo &listed, proc_info &pi)
     return true;
 }
 
-/* the processes a program can see, this one first (bug, topic 581: every process of the host was an instance) */
+/* the processes a program can see, Idle and System first (bug, topic 581: every process of the host was an instance) */
 std::vector<proc_info> enumerate_procs()
 {
     const size_t max_procs = 2048;

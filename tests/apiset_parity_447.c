@@ -518,7 +518,7 @@ static void test_wmi_wql_and_classes(void)
             while (IEnumWbemClassObject_Next(en1, WBEM_INFINITE, 1, &obj, &got) == WBEM_S_NO_ERROR && got) { c1++; IWbemClassObject_Release(obj); }
             IEnumWbemClassObject_Release(en1);
         }
-        CHECK(c1 == 0);
+        CHECK(c1 >= 1 && c1 <= 2);   /* Idle and System have no image path (System: unless a sandbox process has pid 4) */
         SysFreeString(q1);
 
         BSTR q2 = SysAllocString(L"SELECT Name FROM Win32_Process WHERE MissingProp447 IS NULL");

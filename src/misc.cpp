@@ -2169,7 +2169,8 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 /* (bug, topic 581: any number was a process of session 1; Windows: ERROR_INVALID_PARAMETER for no process's id) */
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s)
 {
-    if (!s || !tt_process_scope(pid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* (System, pid 4, listed: its open is denied, spawn.cpp, so Windows' NtOpenProcess in here fails the same way) */
+    if (!s || !tt_process_scope(pid)) { tt_set_last_error(s && pid == 4 ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return FALSE; }
     *s = tt_process_session(pid);
     return TRUE;
 }

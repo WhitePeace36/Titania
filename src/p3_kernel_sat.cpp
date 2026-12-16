@@ -184,8 +184,8 @@ BYTE *ts_process_list(size_t head, TS_SYS_PROCESS_INFORMATION_ **first, ULONG *c
             proc->HandleCount = it.handles;
             proc->SessionId = it.p.session;
             proc->ImageName.Length = (USHORT)(it.name_len * 2);
-            proc->ImageName.MaximumLength = (USHORT)(it.name_len * 2 + 2);
-            proc->ImageName.Buffer = nm;
+            proc->ImageName.MaximumLength = it.name_len ? (USHORT)(it.name_len * 2 + 2) : 0;
+            proc->ImageName.Buffer = it.name_len ? nm : nullptr;   /* Idle's: {0, 0, NULL}, as SystemProcessInformation */
             if (it.name) memcpy(nm, it.name, it.name_len * 2);
             at += it.size;
         }
@@ -241,9 +241,13 @@ static WINAPI BOOLEAN tt_WinStationGetAllProcesses(HANDLE hServer, ULONG Level, 
     auto *info = (TS_ALL_PROCESSES_INFO_ *)mem;
     for (ULONG i = 0; i < n; i++, proc = (TS_SYS_PROCESS_INFORMATION_ *)((BYTE *)proc + proc->NextEntryOffset)) {
         BYTE *sid = (BYTE *)(info + n) + 28 * i;
-        build_default_user_sid(sid);
+        /* Idle and System (proclist.cpp): LocalSystem's S-1-5-18, as WTSEnumerateProcesses gives them */
+        bool kernel = !proc->UniqueProcessId || (proc->UniqueProcessId == 4 && tt_process_scope(4) == TT_SCOPE_NONE);
+        static const BYTE system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };
+        if (kernel) memcpy(sid, system_sid, sizeof system_sid);
+        else build_default_user_sid(sid);
         info[i].pTsProcessInfo = proc;
-        info[i].SizeOfSid = 28;
+        info[i].SizeOfSid = kernel ? sizeof system_sid : 28;
         info[i].pSid = sid;
     }
     *pNumberOfProcesses = n;

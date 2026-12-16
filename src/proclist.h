@@ -15,6 +15,7 @@ struct tt_procinfo {
     DWORD main_tid = 0;       /* a process that is still starting: its first thread */
     uint8_t wow64 = 0;        /* as the process object's: 0 not known, 1 64-bit, 2 32-bit */
     bool host = false;        /* TT_SCOPE_HOST */
+    bool kernel = false;      /* Windows' Idle (pid 0) or System (pid 4): no host process behind it (proclist.cpp) */
     uint64_t create_time = 0; /* FILETIME, fixed for the process's life (0: not known) */
 };
 enum tt_scope {
@@ -30,7 +31,7 @@ tt_scope tt_process_scope(DWORD pid);
 tt_scope tt_thread_scope(DWORD tid, pid_t *owner);          /* of a thread id; *owner: its process (0: none) */
 bool tt_thread_foreign(DWORD tid);                          /* the id of a thread of another process that can be seen: ERROR_ACCESS_DENIED, not "no thread" */
 
-std::vector<tt_procinfo> tt_visible_processes(void);        /* this process first */
+std::vector<tt_procinfo> tt_visible_processes(void);        /* Idle and System first, as on Windows, then this process */
 std::vector<DWORD> tt_visible_pids(void);                   /* the same ids, no entry read */
 std::vector<tt_procinfo> tt_proclist(void);                 /* the registered Titania processes of the prefix only */
 /* the Windows thread ids of a listed process (never empty) and its handle count */

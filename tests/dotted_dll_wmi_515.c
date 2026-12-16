@@ -177,7 +177,8 @@ static void test_wmi_creation_date(void)
             HRESULT hc = IWbemClassObject_Get(obj, L"CreationDate", 0, &vcdate, &ct, NULL);
             CHECK(hp == S_OK && V_VT(&vpid) == VT_I4);
             CHECK(hn == S_OK && V_VT(&vname) == VT_BSTR);
-            CHECK(hc == S_OK && V_VT(&vcdate) == VT_BSTR);
+            int idle = hp == S_OK && V_VT(&vpid) == VT_I4 && !V_I4(&vpid);   /* Idle: no creation date (NULL), as on Windows */
+            CHECK(hc == S_OK && V_VT(&vcdate) == (idle ? VT_NULL : VT_BSTR));
             CHECK(ct == CIM_DATETIME);
             if (hc == S_OK && V_VT(&vcdate) == VT_BSTR) {
                 if (!valid_dmtf_datetime(V_BSTR(&vcdate))) {

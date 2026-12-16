@@ -425,15 +425,18 @@ static std::string cim_time_local(long long unix_sec, long long usec)   /* CIM D
              usec, sign, abs_min);
     return b;
 }
-static std::string proc_creation_date(DWORD pid)
+static std::string ft_creation_date(uint64_t ft)
 {
-    extern uint64_t tt_proclist_create_time_ft(DWORD pid);
-    uint64_t ft = tt_proclist_create_time_ft(pid);
     if (ft >= 116444736000000000ull) {
         uint64_t us = (ft - 116444736000000000ull) / 10ull;
         return cim_time_local((long long)(us / 1000000ull), (long long)(us % 1000000ull));
     }
     return cim_time_local((long long)time(nullptr), 0);
+}
+static std::string proc_creation_date(DWORD pid)
+{
+    extern uint64_t tt_proclist_create_time_ft(DWORD pid);
+    return ft_creation_date(tt_proclist_create_time_ft(pid));
 }
 
 /* Win32_Processor.LoadPercentage: the share of non-idle time of all CPUs (/proc/stat's first line) since the query
@@ -916,12 +919,18 @@ static void collect(const std::string &cls, std::vector<object> &out)
         for (const tt_procinfo &p : tt_visible_processes()) {
             object o; o.cls = "Win32_Process";
             std::string name = p.image.substr(p.image.find_last_of("\\/") == std::string::npos ? 0 : p.image.find_last_of("\\/") + 1);
+            if (p.kernel && !p.pid) name = "System Idle Process";
             DWORD handles;
-            std::string cdate = proc_creation_date(p.pid);
             add_i(o, "ProcessId", p.pid); add_i(o, "ParentProcessId", p.ppid); add_s(o, "Handle", std::to_string(p.pid));
             add_s(o, "Name", name); add_s(o, "Caption", name); add_s(o, "Description", name);
-            add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
-            add_s(o, "CreationDate", cdate, CIM_DATETIME);
+            if (p.kernel) {   /* Idle and System: no image file, no command line; Idle no creation time either */
+                add_null(o, "ExecutablePath", CIM_STRING); add_null(o, "CommandLine", CIM_STRING);
+                if (p.pid) add_s(o, "CreationDate", ft_creation_date(p.create_time), CIM_DATETIME);
+                else add_null(o, "CreationDate", CIM_DATETIME);
+            } else {
+                add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
+                add_s(o, "CreationDate", proc_creation_date(p.pid), CIM_DATETIME);
+            }
             add_s(o, "CreationClassName", "Win32_Process"); add_s(o, "CSName", comp);
             add_null(o, "Status", CIM_STRING);
             add_i(o, "SessionId", p.session); add_i(o, "ThreadCount", (long long)tt_process_threads(p, &handles).size());

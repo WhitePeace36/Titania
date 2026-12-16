@@ -17,6 +17,7 @@ static int fails;
 
 static const char *const UNINSTALL = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
 static const char *const ENVKEY = "System\\CurrentControlSet\\Control\\Session Manager\\Environment";
+static const char *const KERNELKEY = "System\\CurrentControlSet\\Control\\Session Manager\\kernel";
 
 static BOOL is_dir(const char *p) { DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
 static BOOL is_file(const char *p) { DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
@@ -311,6 +312,10 @@ static void fresh(void)
         CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "CurrentType", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "Multiprocessor Free"));
         CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion", "DevicePath", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "%SystemRoot%\\inf"));
     }
+    /* Session Manager\kernel: on every Windows (anti-cheats open it), also under ControlSet001 */
+    DWORD k = 0;
+    CHECK(key_exists(HKEY_LOCAL_MACHINE, KERNELKEY, 0) && key_exists(HKEY_LOCAL_MACHINE, "System\\ControlSet001\\Control\\Session Manager\\kernel", 0));
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, KERNELKEY, "ObCaseInsensitive", &k) == ERROR_SUCCESS && k == 1);
     /* REG_EXPAND_SZ where Windows has it */
     DWORD type = 0, n = sizeof v;
     CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, ENVKEY, "ComSpec", RRF_RT_ANY | RRF_NOEXPAND, &type, v, &n) == ERROR_SUCCESS && type == REG_EXPAND_SZ &&
@@ -415,6 +420,8 @@ static void remove_entries(void)
 {
     CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, UNINSTALL, KEY_WOW64_64KEY, 0) == ERROR_SUCCESS);
     CHECK(!key_exists(HKEY_LOCAL_MACHINE, UNINSTALL, KEY_WOW64_64KEY));
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, KERNELKEY, KEY_WOW64_64KEY, 0) == ERROR_SUCCESS);   /* (a prefix from before it was seeded) */
+    CHECK(!key_exists(HKEY_LOCAL_MACHINE, KERNELKEY, 0));
     HKEY h;
     CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "System\\Setup", 0, KEY_SET_VALUE, &h) == ERROR_SUCCESS);
     CHECK(RegDeleteValueA(h, "SystemSetupInProgress") == ERROR_SUCCESS);
@@ -426,6 +433,7 @@ static void restored(void)
     DWORD d = 7;
     CHECK(key_exists(HKEY_LOCAL_MACHINE, UNINSTALL, KEY_WOW64_64KEY));
     CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\Setup", "SystemSetupInProgress", &d) == ERROR_SUCCESS && d == 0);
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, KERNELKEY, "obcaseinsensitive", &d) == ERROR_SUCCESS && d == 1);
     kept();
 }
 

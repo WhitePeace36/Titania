@@ -562,8 +562,14 @@ static void check_winsta(DWORD want)
     CHECK(enum_procs && all && free_mem);
     if (!enum_procs || !all || !free_mem) return;
     TS_PROC_ *p = NULL; struct { TS_PROC_ *p; DWORD n; void *sid; } *l = NULL; ULONG n = 0;
-    CHECK(enum_procs(NULL, (void **)&p) && p && p->Pid == GetCurrentProcessId() && p->SessionId == want, "WinStationEnumerateProcesses %lu", p ? (unsigned long)p->SessionId : 99);
-    CHECK(all(NULL, 0, &n, (void **)&l) && l && n >= 1 && l->p->Pid == GetCurrentProcessId() && l->p->SessionId == want, "WinStationGetAllProcesses %lu", l ? (unsigned long)l->p->SessionId : 99);
+    CHECK(enum_procs(NULL, (void **)&p) && p && p->Pid == 0 && p->SessionId == 0 && !p->ImageName.Buffer, "WinStationEnumerateProcesses: Idle first");
+    const TS_PROC_ *me = NULL;   /* (after Idle and System, as on Windows) */
+    for (const TS_PROC_ *e = p; e && !me; e = e->Next ? (const TS_PROC_ *)((const BYTE *)e + e->Next) : NULL) if (e->Pid == GetCurrentProcessId()) me = e;
+    CHECK(me && me->SessionId == want, "WinStationEnumerateProcesses %lu", me ? (unsigned long)me->SessionId : 99);
+    CHECK(all(NULL, 0, &n, (void **)&l) && l && n >= 2 && l->p->Pid == 0, "WinStationGetAllProcesses: Idle first");
+    me = NULL;
+    for (ULONG i = 0; l && i < n && !me; i++) if (l[i].p->Pid == GetCurrentProcessId()) me = l[i].p;
+    CHECK(me && me->SessionId == want, "WinStationGetAllProcesses %lu", me ? (unsigned long)me->SessionId : 99);
     if (p) free_mem(p);
     if (l) free_mem(l);
 }

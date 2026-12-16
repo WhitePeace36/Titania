@@ -2435,7 +2435,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         static_assert(offsetof(SYS_PROC_INFO_, HandleCount) == (TT_64 ? 0x60 : 0x4C), "HandleCount offset");
 
         struct thr_rec { DWORD tid; void *start, *win32_start, *teb; uint64_t create_time; };
-        struct proc_rec { DWORD pid, ppid, handles, session; uint64_t create_time; std::u16string name; std::vector<thr_rec> threads; };
+        struct proc_rec { DWORD pid, ppid, handles, session; uint64_t create_time; std::u16string name; std::vector<thr_rec> threads; bool kernel = false; };
         auto base_u16 = [](const std::u16string &path) -> std::u16string {
             size_t s = path.find_last_of(u"\\/");
             return s == std::u16string::npos ? path : path.substr(s + 1);
@@ -2453,9 +2453,10 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         DWORD self_ppid = (DWORD)tt_parent_pid();
         DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
-        std::vector<tt_procinfo> visible = tt_visible_processes();   /* this process first */
+        std::vector<tt_procinfo> visible = tt_visible_processes();   /* Idle, System, this process, the others */
+        proc_rec self_p;
         {
-            proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"titania.exe", {} };
+            self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"titania.exe", {} };
             if (tt_main_module && tt_main_module->win_path)
                 self_p.name = base_u16((const char16_t *)tt_main_module->win_path);
             uint64_t min_ct = 0;
@@ -2473,16 +2474,17 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             }
             pthread_mutex_unlock(&tt_threads_lock);
             if (min_ct) self_p.create_time = min_ct;
-            if (!visible.empty() && visible[0].pid == self_pid && visible[0].create_time) self_p.create_time = visible[0].create_time;   /* as others see it */
+            for (const tt_procinfo &pi : visible)
+                if (pi.pid == self_pid && pi.create_time) self_p.create_time = pi.create_time;   /* as others see it */
             if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, fallback_start, nullptr, self_p.create_time });
-            procs.push_back(std::move(self_p));
         }
-        for (const tt_procinfo &pi : visible) {   /* the others a program can see */
-            if (pi.pid == self_pid) continue;
-            uint64_t ct = pi.create_time ? pi.create_time : now_ft;
-            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, base_u16(wide(pi.image.c_str())), {} };
-            if (pr.name.empty()) pr.name = u"titania.exe";
-            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, fallback_start, fallback_start, nullptr, ct });
+        for (const tt_procinfo &pi : visible) {   /* in their order: Idle, System, this process, the others */
+            if (pi.pid == self_pid) { procs.push_back(std::move(self_p)); continue; }
+            uint64_t ct = pi.create_time || pi.kernel ? pi.create_time : now_ft;   /* (Idle's is 0, as on Windows) */
+            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, base_u16(wide(pi.image.c_str())), {}, pi.kernel };
+            if (pr.name.empty() && !pi.kernel) pr.name = u"titania.exe";
+            void *start = pi.kernel ? nullptr : fallback_start;   /* (kernel addresses: not shown to user mode, 24H2) */
+            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, start, start, nullptr, ct });
             procs.push_back(std::move(pr));
         }
 
@@ -2607,14 +2609,14 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.NumberOfThreadsHighWatermark = (ULONG)pr.threads.size();
             spi.CreateTime = (LONGLONG)pr.create_time;
             spi.ImageName.Length = (USHORT)(pr.name.size() * 2);
-            spi.ImageName.MaximumLength = (USHORT)(pr.name.size() * 2 + 2);
-            spi.ImageName.Buffer = nm;
-            spi.BasePriority = 8;
+            spi.ImageName.MaximumLength = pr.name.empty() ? 0 : (USHORT)(pr.name.size() * 2 + 2);
+            spi.ImageName.Buffer = pr.name.empty() ? nullptr : nm;   /* Idle's: {0, 0, NULL} */
+            spi.BasePriority = pr.kernel && !pr.pid ? 0 : 8;
             spi.UniqueProcessId = (HANDLE)(ULONG_PTR)pr.pid;
             spi.InheritedFromUniqueProcessId = (HANDLE)(ULONG_PTR)pr.ppid;
             spi.HandleCount = pr.handles;
             spi.SessionId = pr.session;
-            fill_proc_stats(pr.pid, spi);
+            if (!pr.kernel) fill_proc_stats(pr.pid, spi);   /* (no /proc of Idle's or System's) */
             memcpy(ep, &spi, sizeof spi);
 
             for (size_t j = 0; j < pr.threads.size(); j++) {
@@ -2623,11 +2625,11 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 sti.StartAddress = pr.threads[j].start;
                 sti.UniqueProcess = (HANDLE)(ULONG_PTR)pr.pid;
                 sti.UniqueThread = (HANDLE)(ULONG_PTR)pr.threads[j].tid;
-                sti.Priority = 8;
-                sti.BasePriority = 8;
+                bool idle = pr.kernel && !pr.pid;
+                sti.Priority = sti.BasePriority = idle ? 0 : 8;
                 sti.ContextSwitches = 1;
-                sti.ThreadState = (pr.pid == self_pid && pr.threads[j].tid == self_tid) ? 2 /* Running */ : 5 /* Waiting */;
-                fill_thread_stats(pr.pid, pr.threads[j].tid, sti);
+                sti.ThreadState = idle || (pr.pid == self_pid && pr.threads[j].tid == self_tid) ? 2 /* Running */ : 5 /* Waiting */;
+                if (!pr.kernel) fill_thread_stats(pr.pid, pr.threads[j].tid, sti);
                 if (ext) {
                     SYS_EXT_THREAD_INFO_ eti = {};
                     eti.ThreadInfo = sti;

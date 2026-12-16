@@ -39,7 +39,10 @@
 
 Every list and every call that takes a process or thread id goes by one set: the Titania processes of the prefix, and
 at most two host processes that answer queries and nothing else (the process that started a top-level one; to a Steam
-game, the Steam client as `steam.exe`). Each process writes an entry and a page with its thread ids into
+game, the Steam client as `steam.exe`). Windows' kernel processes come first in every list, as on Windows: Idle (pid 0)
+and System (pid 4, left out while a process of ours has pid 4 in a pid namespace); no host process is behind them, they
+never open (`OpenProcess`: 0 `ERROR_INVALID_PARAMETER`, 4 `ERROR_ACCESS_DENIED`), System's thread ids lie above Linux's
+`PID_MAX_LIMIT`. Each process writes an entry and a page with its thread ids into
 `$XDG_RUNTIME_DIR/titania-<prefix hash>/procs` (without `XDG_RUNTIME_DIR` under `$TMPDIR` or `/tmp`).
 
 Limit: processes of one prefix see each other only with the same `XDG_RUNTIME_DIR` and in the same pid namespace. Two

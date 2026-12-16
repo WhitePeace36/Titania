@@ -1137,14 +1137,14 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         DWORD pid = p.pid;
         char path[64];
         snprintf(path, sizeof path, "/proc/%u/status", (unsigned)pid);
-        FILE *f = fopen_eintr(path, "re");
+        FILE *f = p.kernel ? nullptr : fopen_eintr(path, "re");   /* (Idle and System: no /proc; LocalSystem's) */
 
         ProcEntry pe;
         pe.pid = pid;
         uid_t uid = (uid_t)-1;
         unsigned long long vmrss = 0, vmhwm = 0, vmsize = 0, vmpeak = 0, vmswap = 0, vmdata = 0;
         char line[512];
-        if (!f) uid = getuid();   /* (no descriptor left, say: listed all the same, and ours) */
+        if (!f && !p.kernel) uid = getuid();   /* (no descriptor left, say: listed all the same, and ours) */
         while (f && fgets_eintr(line, sizeof line, f)) {
             if (!strncmp(line, "Uid:\t", 5)) {
                 unsigned u = 0;
@@ -1166,7 +1166,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         if (f) fclose(f);
         size_t sl = p.image.find_last_of("\\/");
         pe.name = sl == std::string::npos ? p.image : p.image.substr(sl + 1);
-        if (pe.name.empty()) continue;
+        if (pe.name.empty() && !p.kernel) continue;   /* (Idle's is empty, as in SystemProcessInformation) */
         pe.threads = (unsigned)tt_process_threads(p, &pe.handles).size();
         pe.session_id = p.session;
 
@@ -1186,7 +1186,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
             pe.peak_pagefile = clamp_kb_to_bytes_dw(vmpeak >= pf ? vmpeak : pf);
 
             snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)pid);
-            if (FILE *sf = fopen_eintr(path, "re")) {
+            if (FILE *sf = p.kernel ? nullptr : fopen_eintr(path, "re")) {
                 char sb[1024];
                 if (fgets_eintr(sb, sizeof sb, sf)) {
                     char *rp = strrchr(sb, ')');

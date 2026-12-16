@@ -1331,20 +1331,23 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     }
     std::vector<tt_procinfo> others;
     if (flags & (0x2 | 0x4)) others = tt_visible_processes();   /* the one set every enumeration reports */
-    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: this process first */
-        s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 2, sizeof *s->procs);
-        DWORD self_pid = (DWORD)getpid(), ppid = (DWORD)tt_parent_pid();
-        PROCESSENTRY32W_ &p = s->procs[s->nprocs++];
-        p.dwSize = sizeof p; p.th32ProcessID = self_pid; p.th32ParentProcessID = ppid; p.pcPriClassBase = 8;
-        if (tt_main_module && tt_main_module->win_path) copy_wstr(p.szExeFile, base_name(tt_main_module->win_path), 260);
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) p.cntThreads++;
-        pthread_mutex_unlock(&tt_threads_lock);
+    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: in tt_visible_processes' order ([System Process], System, this process, ...) */
+        s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
+        DWORD self_pid = (DWORD)getpid();
         for (const tt_procinfo &o : others) {
-            if (o.pid == self_pid) continue;
+            if (!s->procs) break;
             PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
-            q.dwSize = sizeof q; q.th32ProcessID = o.pid; q.th32ParentProcessID = o.ppid; q.pcPriClassBase = 8;
+            q.dwSize = sizeof q; q.th32ProcessID = o.pid; q.th32ParentProcessID = o.ppid; q.pcPriClassBase = o.kernel && !o.pid ? 0 : 8;
+            if (o.pid == self_pid) {
+                q.th32ParentProcessID = (DWORD)tt_parent_pid();
+                if (tt_main_module && tt_main_module->win_path) copy_wstr(q.szExeFile, base_name(tt_main_module->win_path), 260);
+                pthread_mutex_lock(&tt_threads_lock);
+                for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) q.cntThreads++;
+                pthread_mutex_unlock(&tt_threads_lock);
+                continue;
+            }
             DWORD handles; q.cntThreads = (DWORD)tt_process_threads(o, &handles).size();
+            if (o.kernel && !o.pid) { copy_wstr(q.szExeFile, (const WCHAR *)u"[System Process]", 260); continue; }   /* (Idle, as toolhelp names it) */
             WCHAR *w = tt_u2w(o.image.c_str(), -1);
             copy_wstr(q.szExeFile, base_name(w), 260);
             free(w);
@@ -1388,7 +1391,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         std::reverse(s->threads, s->threads + s->nthreads);   /* tt_threads is LIFO; expose in creation order (main thread first) */
         for (auto &x : theirs) {
             THREADENTRY32_ &e = s->threads[s->nthreads++];
-            e.dwSize = sizeof e; e.th32ThreadID = x.first; e.th32OwnerProcessID = x.second; e.tpBasePri = 8;
+            e.dwSize = sizeof e; e.th32ThreadID = x.first; e.th32OwnerProcessID = x.second; e.tpBasePri = x.second ? 8 : 0;   /* (Idle's: 0) */
         }
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
