@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep53, sweep54, sweep55, sweep56]
+        suite: [sweep55, sweep56, sweep57, sweep58, sweep59, sweep60]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -38,6 +38,27 @@ jobs:
             $vc = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter $vcName -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
           }
           $sum = "out\summary_${suite}_${arch}.txt"
+
+          # One oracle run with a 90 s cap; returns the summary line.
+          function Invoke-Oracle($exe, $tsv, $err, $tag) {
+            $t = Get-Date
+            $p = Start-Process -FilePath $exe -RedirectStandardOutput $tsv -RedirectStandardError $err -NoNewWindow -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(90000)) {
+              try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
+              try { $p.WaitForExit(10000) | Out-Null } catch {}
+              return "$tag TIMEOUT_90S elapsed=$([int]((Get-Date) - $t).TotalSeconds)s"
+            }
+            $p.WaitForExit()
+            return "$tag rc=$($p.ExitCode) elapsed=$([int]((Get-Date) - $t).TotalSeconds)s"
+          }
+          # key (first TSV column, case-sensitive) -> whole row
+          function Read-Rows($path) {
+            $m = [Collections.Hashtable]::new([StringComparer]::Ordinal)
+            if (Test-Path $path) { foreach ($l in [IO.File]::ReadAllLines((Resolve-Path $path).Path)) { $m[$l.Split("`t")[0]] = $l } }
+            return $m
+          }
+
           if (-not $vc) {
             "vcvars_${suite}_${arch} MISSING" | Out-File -Append $sum
             exit 0
@@ -86,28 +107,33 @@ jobs:
               "matrix_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
-          elseif ($suite -match '^sweep\d*$') {
-            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\${suite}_$arch.exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
-            if (Test-Path "out\${suite}_$arch.exe") {
-              $p = Start-Process -FilePath ".\out\${suite}_$arch.exe" -RedirectStandardOutput "out\${suite}_win26100_$arch.tsv" -RedirectStandardError "out\${suite}_win26100_${arch}_err.log" -NoNewWindow -PassThru
-              $null = $p.Handle
-              if (-not $p.WaitForExit(90000)) {
-                try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
-                $dt = [int]((Get-Date) - $t0).TotalSeconds
-                "${suite}_$arch TIMEOUT_90S elapsed=${dt}s" | Out-File -Append $sum
-              } else {
-                $p.WaitForExit()
-                $rc = $p.ExitCode
-                $dt = [int]((Get-Date) - $t0).TotalSeconds
-                "${suite}_$arch rc=$rc elapsed=${dt}s" | Out-File -Append $sum
-              }
+          elseif ($suite -like 'sweep*') {
+            # Keep the MSVC binary so Titania can replay the exact same .exe.
+            $bin = "out\bin\$suite\$arch"
+            New-Item -ItemType Directory -Force -Path $bin | Out-Null
+            $exe = ".\$bin\${suite}_oracle.exe"
+            cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:$exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
+            if (Test-Path $exe) {
+              "$((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower())  ${suite}_oracle.exe" | Out-File -Encoding ascii "$bin\SHA256SUMS"
+              $tsv  = "out\${suite}_win26100_$arch.tsv"
+              $tsv2 = "out\${suite}_win26100_${arch}_run2.tsv"
+              $err2 = "out\${suite}_win26100_${arch}_run2_err.log"
+              Invoke-Oracle $exe $tsv "out\${suite}_win26100_${arch}_err.log" "${suite}_$arch" | Out-File -Append $sum
+              Invoke-Oracle $exe $tsv2 $err2 "${suite}_${arch}_run2" | Out-File -Append $sum
+              # Run twice: keys whose row differs between the runs are Windows-flaky, never Titania bugs.
+              $r1 = Read-Rows $tsv
+              $r2 = Read-Rows $tsv2
+              [string[]]$flaky = @(@($r1.Keys) + @($r2.Keys) | Sort-Object -Unique -CaseSensitive | Where-Object { $r1[$_] -cne $r2[$_] })
+              [IO.File]::WriteAllLines((Join-Path $PWD "out\flaky-${suite}-${arch}.txt"), $flaky)
+              "${suite}_$arch flaky=$($flaky.Count)" | Out-File -Append $sum
+              Remove-Item -Force -ErrorAction SilentlyContinue $tsv2, $err2
             } else {
               "${suite}_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
           exit 0
 
-      - name: Cleanup binaries before upload
+      - name: Cleanup build intermediates before upload
         if: always()
         shell: pwsh
         run: |
@@ -117,7 +143,9 @@ jobs:
           if (-not (Test-Path $sum)) {
             "${suite}_${arch} STEP_TIMED_OUT_OR_ABORTED" | Out-File -Append $sum
           }
-          Remove-Item -Force -ErrorAction SilentlyContinue out\*.exe, *.obj
+          # Keep out/bin/**/*.exe|*.dll; drop only compiler/linker intermediates.
+          Remove-Item -Force -ErrorAction SilentlyContinue *.obj
+          Get-ChildItem out -Recurse -File -Include *.obj, *.exp, *.lib, *.pdb -ErrorAction SilentlyContinue | Remove-Item -Force
 
       - name: Upload suite artifact
         if: always()
@@ -132,6 +160,10 @@ jobs:
     needs: [probe]
     if: always()
     timeout-minutes: 10
+    # Serialize publishers: each one merges into the branch tip the previous one pushed.
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
     steps:
       - name: Download all suite artifacts
         uses: actions/download-artifact@v4
@@ -140,23 +172,39 @@ jobs:
           pattern: win-oracle-*
           merge-multiple: true
 
-      - name: Publish combined results to win-probe-results branch
+      - name: Merge into win-probe-results (earlier suites kept, one orphan commit)
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set +e
+          set -eu
+          OUT="$PWD/out"
+          if [ -z "$(ls -A "$OUT" 2>/dev/null)" ]; then echo "no artifacts, nothing to publish"; exit 0; fi
           rm -rf /tmp/probe-repo
-          mkdir -p /tmp/probe-repo
-          cp -r out/* /tmp/probe-repo/
+          git init -q /tmp/probe-repo
           cd /tmp/probe-repo
-          cat summary_*.txt > summary_oracle.txt 2>/dev/null || true
-          git init -b win-probe-results
-          git config --global --add safe.directory '*'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .
-          git commit -m "win-oracle results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force origin HEAD:refs/heads/win-probe-results 2>&1
-          exit 0
+          # Start from the current results tree; only "branch absent" (exit 2) may start empty.
+          if git ls-remote --exit-code --heads origin win-probe-results >/dev/null; then
+            git fetch -q --depth=1 origin win-probe-results
+            git checkout -q FETCH_HEAD
+          else
+            rc=$?
+            if [ "$rc" -ne 2 ]; then echo "ls-remote failed (rc=$rc): not publishing"; exit 1; fi
+          fi
+          # Drop the previous files of every suite/arch this run re-ran, so a failed build cannot leave a stale TSV.
+          for s in "$OUT"/summary_*_*.txt; do
+            [ -e "$s" ] || continue
+            b=$(basename "$s" .txt); b=${b#summary_}; suite=${b%_*}; arch=${b##*_}
+            rm -rf "${suite}_win26100_${arch}.tsv" "${suite}_win26100_${arch}_err.log" "build_${suite}_${arch}.log" \
+                   "flaky-${suite}-${arch}.txt" "bin/${suite}/${arch}"
+          done
+          cp -r "$OUT"/. .
+          rm -f summary_oracle.txt
+          cat summary_*.txt > /tmp/summary_oracle.txt
+          mv /tmp/summary_oracle.txt summary_oracle.txt
+          git add -A
+          commit=$(git commit-tree "$(git write-tree)" -m "win-oracle results (latest: ${GITHUB_SHA} on ${GITHUB_REF_NAME})")
+          git push --force origin "$commit:refs/heads/win-probe-results"

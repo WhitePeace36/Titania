@@ -45,6 +45,7 @@
 #include <ddeml.h>
 #include <commdlg.h>
 #include <winspool.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,6 +80,44 @@ static void emit_gle(const char *key, const char *val, DWORD gle)
     snprintf(e, sizeof(e), "%lu", (unsigned long)gle);
     emit(key, val, e, "-");
 }
+
+/* Per-step guard: an exception the API leaves unhandled (AV, SXS early deactivation, ...) becomes an
+ * "exc:<code>" row instead of ending the pack, so every run still logs all 1,000 rows. Only
+ * error-severity system codes are caught (not debug/C++/RPC codes). MSVC (the Windows CI build) uses
+ * SEH, so it sees only exceptions the API did not handle itself; MinGW uses a first-chance VEH +
+ * longjmp. The inner one-pass loop keeps `continue` in step bodies working. */
+static int step_catch(DWORD c)
+{
+    return (c & 0xE0000000u) == 0xC0000000u && c != EXCEPTION_STACK_OVERFLOW;
+}
+
+static void step_exc(const char *key, DWORD code)
+{
+    char v[24];
+    snprintf(v, sizeof(v), "exc:%08lX", (unsigned long)code);
+    emit(key, v, "0", "-");
+}
+
+#ifdef _MSC_VER
+#define STEP_TRY __try { for (int once_ = 1; once_; once_ = 0) {
+#define STEP_END(k) } } __except (step_catch(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) \
+    { step_exc(k, GetExceptionCode()); }
+#else
+static volatile LONG g_step_armed;
+static volatile DWORD g_step_code;
+static jmp_buf g_step_jb;
+
+static LONG CALLBACK step_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (!g_step_armed || !step_catch(c)) return EXCEPTION_CONTINUE_SEARCH;
+    g_step_armed = 0;
+    g_step_code = c;
+    longjmp(g_step_jb, 1);
+}
+#define STEP_TRY if (setjmp(g_step_jb) == 0) { g_step_armed = 1; for (int once_ = 1; once_; once_ = 0) {
+#define STEP_END(k) } g_step_armed = 0; } else step_exc(k, g_step_code);
+#endif
 
 typedef void (*VFN)(void);
 static VFN gp(HMODULE m, const char *n) { return m ? (VFN)GetProcAddress(m, n) : NULL; }
@@ -152,6 +191,7 @@ static void fuzz_dde(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[128];
         snprintf(k, sizeof(k), "fuzz.dde.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(13);
         if (!ok) { emit(k, "noapi", "0", "-"); continue; }
 
@@ -282,6 +322,7 @@ static void fuzz_dde(void)
             }
             emit(k, val, "0", "-");
         }
+        STEP_END(k)
     }
     if (ok) {
         for (int i = 0; i < 4; i++) if (dat[i]) pFreeD(dat[i]);
@@ -458,6 +499,7 @@ static void fuzz_clip_ole(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[160];
         snprintf(k, sizeof(k), "fuzz.clip_ole.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(14);
         if (!ok || !hwnd) { emit(k, "noapi", "0", "-"); continue; }
 
@@ -650,6 +692,7 @@ static void fuzz_clip_ole(void)
                      p != NULL, lc, (unsigned)h1, h1 == h2, pre, fr == NULL);
             emit(k, val, "0", "-");
         }
+        STEP_END(k)
     }
     if (ok && hwnd) {
         if (ole_ok && pOleIsCur(&g_dobj) == S_OK) pOleSet(NULL);
@@ -694,6 +737,7 @@ static void fuzz_print_dlg(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[160];
         snprintf(k, sizeof(k), "fuzz.print_dlg.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(11);
         uint32_t v = rng_u32(4);
         uint32_t w = rng_u32(2); /* drawn every step: a missing export must not shift the stream */
@@ -827,6 +871,7 @@ static void fuzz_print_dlg(void)
         } else {
             emit(k, "noapi", "0", "-");
         }
+        STEP_END(k)
     }
 }
 
@@ -920,6 +965,7 @@ static void fuzz_gdi_meta(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[192];
         snprintf(k, sizeof(k), "fuzz.gdi_meta.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(16);
         uint32_t t = rng_u32(2);
         uint32_t x1 = rng_u32(64);
@@ -1074,6 +1120,7 @@ static void fuzz_gdi_meta(void)
                 emit_gle(k, val, r ? 0 : GetLastError());
             }
         }
+        STEP_END(k)
     }
     if (pDelEmf && pCloseEmf) {
         if (emf) { HENHMETAFILE x = pCloseEmf(emf); if (x) pDelEmf(x); }
@@ -1160,6 +1207,7 @@ static void fuzz_d3d_comp(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[192];
         snprintf(k, sizeof(k), "fuzz.d3d_comp.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(9);
         uint32_t a = rng_u32(4);
         uint32_t b = rng_u32(4);
@@ -1294,12 +1342,17 @@ static void fuzz_d3d_comp(void)
         } else {
             emit(k, "noapi", "0", "-");
         }
+        STEP_END(k)
     }
     for (int i = 0; i < 3; i++) com_rel(blob[i]);
 }
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0); /* a crash must never lose buffered rows */
+#ifndef _MSC_VER
+    AddVectoredExceptionHandler(1, step_veh);
+#endif
     printf("# sweep55_oracle: 5 stateful core library fuzzers x 200 steps = 1000 transitions\n");
     fuzz_dde();
     fuzz_clip_ole();

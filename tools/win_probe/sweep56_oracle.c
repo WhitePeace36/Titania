@@ -42,6 +42,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <stddef.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +77,44 @@ static void emit_gle(const char *key, const char *val, DWORD gle)
     snprintf(e, sizeof(e), "%lu", (unsigned long)gle);
     emit(key, val, e, "-");
 }
+
+/* Per-step guard: an exception the API leaves unhandled (AV, SXS early deactivation, ...) becomes an
+ * "exc:<code>" row instead of ending the pack, so every run still logs all 1,000 rows. Only
+ * error-severity system codes are caught (not debug/C++/RPC codes). MSVC (the Windows CI build) uses
+ * SEH, so it sees only exceptions the API did not handle itself; MinGW uses a first-chance VEH +
+ * longjmp. The inner one-pass loop keeps `continue` in step bodies working. */
+static int step_catch(DWORD c)
+{
+    return (c & 0xE0000000u) == 0xC0000000u && c != EXCEPTION_STACK_OVERFLOW;
+}
+
+static void step_exc(const char *key, DWORD code)
+{
+    char v[24];
+    snprintf(v, sizeof(v), "exc:%08lX", (unsigned long)code);
+    emit(key, v, "0", "-");
+}
+
+#ifdef _MSC_VER
+#define STEP_TRY __try { for (int once_ = 1; once_; once_ = 0) {
+#define STEP_END(k) } } __except (step_catch(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) \
+    { step_exc(k, GetExceptionCode()); }
+#else
+static volatile LONG g_step_armed;
+static volatile DWORD g_step_code;
+static jmp_buf g_step_jb;
+
+static LONG CALLBACK step_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (!g_step_armed || !step_catch(c)) return EXCEPTION_CONTINUE_SEARCH;
+    g_step_armed = 0;
+    g_step_code = c;
+    longjmp(g_step_jb, 1);
+}
+#define STEP_TRY if (setjmp(g_step_jb) == 0) { g_step_armed = 1; for (int once_ = 1; once_; once_ = 0) {
+#define STEP_END(k) } g_step_armed = 0; } else step_exc(k, g_step_code);
+#endif
 
 typedef void (*VFN)(void);
 static VFN gp(HMODULE m, const char *n) { return m ? (VFN)GetProcAddress(m, n) : NULL; }
@@ -179,6 +218,7 @@ static void fuzz_rpc_ndr(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[192];
         snprintf(k, sizeof(k), "fuzz.rpc_ndr.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(13);
         uint32_t a = rng_u32(4);
         uint32_t b = rng_u32(5);
@@ -314,6 +354,7 @@ static void fuzz_rpc_ndr(void)
             snprintf(val, sizeof(val), "mes:%u:%u:%ld:%ld:%ld", a, b, s1, s2, s3);
             emit(k, val, "0", "-");
         }
+        STEP_END(k)
     }
     if (pBFree) for (int i = 0; i < 2; i++) if (bind[i]) pBFree(&bind[i]);
 }
@@ -361,6 +402,7 @@ static void fuzz_netapi(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[160];
         snprintf(k, sizeof(k), "fuzz.netapi.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(10);
         uint32_t a = rng_u32(4);
         uint32_t slot = rng_u32(3);
@@ -471,6 +513,7 @@ static void fuzz_netapi(void)
         } else {
             emit(k, "noapi", "0", "-");
         }
+        STEP_END(k)
     }
     if (pFree) for (int i = 0; i < 3; i++) if (nb[i]) pFree(nb[i]);
 }
@@ -555,6 +598,7 @@ static void fuzz_actctx(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[192];
         snprintf(k, sizeof(k), "fuzz.actctx.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(11);
         uint32_t a = rng_u32(4);
         uint32_t b = rng_u32(6);
@@ -706,8 +750,9 @@ static void fuzz_actctx(void)
             free(blk);
             emit(k, val, "0", "-");
         }
+        STEP_END(k)
     }
-    while (depth > 0) DeactivateActCtx(0, cookie[--depth]);
+    while (depth > 0) DeactivateActCtx(1 /* DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION */, cookie[--depth]);
     for (int i = 0; i < 4; i++) while (aref[i]-- > 0) ReleaseActCtx(ah[i]);
     for (int i = 0; i < 4; i++) DeleteFileW(path[i]);
 }
@@ -752,6 +797,7 @@ static void fuzz_psapi_th(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[192];
         snprintf(k, sizeof(k), "fuzz.psapi_th.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(10);
         uint32_t a = rng_u32(4);
         uint32_t b = rng_u32(4);
@@ -924,6 +970,7 @@ static void fuzz_psapi_th(void)
         } else {
             emit(k, "noapi", "0", "-");
         }
+        STEP_END(k)
     }
 }
 
@@ -986,6 +1033,7 @@ static void fuzz_dpapi_idn(void)
     for (int step = 0; step < 200; step++) {
         char k[40], val[192];
         snprintf(k, sizeof(k), "fuzz.dpapi_idn.%03d", step);
+        STEP_TRY
         uint32_t op = rng_u32(12);
         uint32_t a = rng_u32(3);
         uint32_t b = rng_u32(5);
@@ -1120,12 +1168,17 @@ static void fuzz_dpapi_idn(void)
         } else {
             emit(k, "noapi", "0", "-");
         }
+        STEP_END(k)
     }
     for (int i = 0; i < 3; i++) if (pb[i].pbData) LocalFree(pb[i].pbData);
 }
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0); /* a crash must never lose buffered rows */
+#ifndef _MSC_VER
+    AddVectoredExceptionHandler(1, step_veh);
+#endif
     printf("# sweep56_oracle: 5 stateful core library fuzzers x 200 steps = 1000 transitions\n");
     fuzz_rpc_ndr();
     fuzz_netapi();
