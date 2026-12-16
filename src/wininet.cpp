@@ -536,6 +536,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     r->decompress = h->decoding;
     r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms;
     r->share = tt_http_share_global();
+    r->want_tls = true;   /* the secure-server cache records every https response, also after an http -> https redirect */
     r->upload_total = total;
     r->up = std::move(up_copy);
     r->up_pos = 0;
