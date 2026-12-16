@@ -2244,3 +2244,5 @@ src/dcomp_xform.inc       ^(dcomp|wave_999)\b
 tests/lmdb_env_poe2.c     ^lmdb_env_poe2\b
 src/ntdll_vm.cpp          ^(lmdb_env_poe2|vm|wave_942)\b
 src/kernel32_vm.cpp       ^(lmdb_env_poe2|vm)\b
+tests/rtlheap_growable_aoe3.c ^rtlheap_growable_aoe3\b
+src/kernel32_heap.cpp     ^(rtlheap_growable_aoe3|p3_ntdll_452)\b

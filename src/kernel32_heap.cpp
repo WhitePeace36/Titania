@@ -94,6 +94,7 @@ static inline size_t *heap_hdr(void *p) { return (size_t *)p - 2; }
  * calls; the holder's own calls go through, and the thread caches stand aside while it is held. */
 #define HEAP_CREATE_ENABLE_EXECUTE_ 0x40000
 #define HEAP_GENERATE_EXCEPTIONS_ 0x4
+#define HEAP_GROWABLE_ 0x2
 struct xheap;
 struct lfh_slab;
 struct lfh_state;
@@ -2187,7 +2188,10 @@ static void __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val)
 static WINAPI HANDLE tt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, SIZE_T commit, void *lock, void *params)
 {
     (void)base; (void)lock; (void)params;
-    return tt_HeapCreate(flags, commit, reserve);
+    /* HEAP_GROWABLE (or no ReserveSize): ReserveSize is only the first reservation, the heap grows past it.
+     * HeapCreate(i, m) is RtlCreateHeap(m ? 0 : HEAP_GROWABLE, NULL, m, i). Bug: a growable heap with a
+     * ReserveSize was made fixed, so its allocations failed once it was full (AoE3DE crashed at start). */
+    return tt_HeapCreate(flags, commit, (flags & HEAP_GROWABLE_) ? 0 : reserve);
 }
 static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
 {

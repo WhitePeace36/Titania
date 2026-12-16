@@ -649,6 +649,7 @@ run "ntdll NtQueryAttributesFile on host objects: a FIFO does not block, an unre
 run "vm (64-bit layout: bottom-up placement below 8 TB, heaps, views, stacks; guard pages; image regions; placeholders)" "VM OK" env TITANIA_STRICT=1 ../titania vm.exe
 run "vm with the parse of /proc/self/maps (kernels without PROCMAP_QUERY: host memory, stacks, images)" "VM OK" env TITANIA_STRICT=1 TITANIA_VM_TEST=mapsparse ../titania vm.exe
 run "lmdb_env_poe2 (LMDB 0.9 and master environment open: lock file, NULL-DACL Global mutexes, MEM_RESERVE view past the file grown by VirtualAlloc)" "LMDB_ENV_POE2 OK" env TITANIA_STRICT=1 ../titania lmdb_env_poe2.exe
+run "rtlheap_growable_aoe3 (RtlCreateHeap(HEAP_GROWABLE) with a ReserveSize grows past it; without the flag the heap is fixed)" "RTLHEAP_GROWABLE_AOE3 OK" env TITANIA_STRICT=1 ../titania rtlheap_growable_aoe3.exe
 # the runtime under a path of over 300 bytes (a deep Steam library): its code's mapping has a name longer than any
 # buffer, and its queries must still be the ioctl's (a hard link: the same file, no copy)
 hp=$PWD/$B/tests/hostpath-$(printf '%0150d' 0)/$(printf '%0150d' 0)
