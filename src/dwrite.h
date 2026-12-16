@@ -569,6 +569,45 @@ struct IDWriteTextAnalyzer : tt::IUnknown {
         const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens, UINT32 feature_ranges,
         FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) = 0;
 };
+struct DWRITE_JUSTIFICATION_OPPORTUNITY_ { FLOAT expansionMinimum, expansionMaximum, compressionMaximum;
+    UINT32 expansionPriority : 8, compressionPriority : 8, allowResidualExpansion : 1, allowResidualCompression : 1,
+           applyToLeadingEdge : 1, applyToTrailingEdge : 1, reserved : 12; };
+static_assert(sizeof(DWRITE_JUSTIFICATION_OPPORTUNITY_) == 16, "DWRITE_JUSTIFICATION_OPPORTUNITY");
+/* implemented by the caller: global scope (see CLAUDE.md, devirtualisation) */
+struct IDWriteTextAnalysisSource1 : IDWriteTextAnalysisSource {
+    /* orientation: DWRITE_VERTICAL_GLYPH_ORIENTATION (0 DEFAULT, 1 STACKED) */
+    virtual HRESULT WINAPI GetVerticalGlyphOrientation(UINT32 pos, UINT32 *len, int *orientation, UINT8 *bidi_level) = 0;
+};
+struct IDWriteTextAnalysisSink1 : IDWriteTextAnalysisSink {
+    virtual HRESULT WINAPI SetGlyphOrientation(UINT32 pos, UINT32 len, int angle, UINT8 bidi_level, BOOL sideways, BOOL rtl) = 0;
+};
+/* IDWriteTextAnalyzer1 and IDWriteTextAnalyzer2 in Windows' vtable order, implemented in src/dwrite_analysis.cpp;
+ * the analyzer object (TextAnalyzer, src/dwrite_text.cpp) adds IDWriteTextAnalyzer's methods */
+struct DWriteTextAnalyzer2 : IDWriteTextAnalyzer {
+    virtual HRESULT WINAPI ApplyCharacterSpacing(FLOAT leading, FLOAT trailing, FLOAT min_advance, UINT32 len, UINT32 glyph_count,
+        const UINT16 *clusters, const FLOAT *advances, const DWRITE_GLYPH_OFFSET_ *offsets, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props,
+        FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets);
+    virtual HRESULT WINAPI GetBaseline(IDWriteFontFace *face, int baseline, BOOL vertical, BOOL simulation_allowed, DWRITE_SCRIPT_ANALYSIS_ sa,
+        const WCHAR *locale, INT32 *coordinate, BOOL *exists);
+    virtual HRESULT WINAPI AnalyzeVerticalGlyphOrientation(IDWriteTextAnalysisSource1 *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink1 *sink);
+    virtual HRESULT WINAPI GetGlyphOrientationTransform(int angle, BOOL sideways, DWRITE_MATRIX_ *m);
+    virtual HRESULT WINAPI GetScriptProperties(DWRITE_SCRIPT_ANALYSIS_ sa, DWRITE_SCRIPT_PROPERTIES_ *props);
+    virtual HRESULT WINAPI GetTextComplexity(const WCHAR *text, UINT32 len, IDWriteFontFace *face, BOOL *simple, UINT32 *len_read, UINT16 *glyphs);
+    virtual HRESULT WINAPI GetJustificationOpportunities(IDWriteFontFace *face, FLOAT em, DWRITE_SCRIPT_ANALYSIS_ sa, UINT32 len, UINT32 glyph_count,
+        const WCHAR *text, const UINT16 *clusters, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, DWRITE_JUSTIFICATION_OPPORTUNITY_ *jo);
+    virtual HRESULT WINAPI JustifyGlyphAdvances(FLOAT width, UINT32 glyph_count, const DWRITE_JUSTIFICATION_OPPORTUNITY_ *jo, const FLOAT *advances,
+        const DWRITE_GLYPH_OFFSET_ *offsets, FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets);
+    virtual HRESULT WINAPI GetJustifiedGlyphs(IDWriteFontFace *face, FLOAT em, DWRITE_SCRIPT_ANALYSIS_ sa, UINT32 len, UINT32 glyph_count,
+        UINT32 max_glyphs, const UINT16 *clusters, const UINT16 *glyphs, const FLOAT *advances, const FLOAT *justified_advances,
+        const DWRITE_GLYPH_OFFSET_ *justified_offsets, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 *actual_count,
+        UINT16 *out_clusters, UINT16 *out_glyphs, FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets);
+    /* IDWriteTextAnalyzer2 */
+    virtual HRESULT WINAPI GetGlyphOrientationTransform(int angle, BOOL sideways, FLOAT origin_x, FLOAT origin_y, DWRITE_MATRIX_ *m);
+    virtual HRESULT WINAPI GetTypographicFeatures(IDWriteFontFace *face, DWRITE_SCRIPT_ANALYSIS_ sa, const WCHAR *locale, UINT32 max_tags,
+        UINT32 *actual_tags, UINT32 *tags);
+    virtual HRESULT WINAPI CheckTypographicFeature(IDWriteFontFace *face, DWRITE_SCRIPT_ANALYSIS_ sa, const WCHAR *locale, UINT32 feature,
+        UINT32 glyph_count, const UINT16 *glyphs, UINT8 *applies);
+};
 
 /* ================================================================== shared between the parts */
 

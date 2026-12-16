@@ -129,6 +129,7 @@ src/activeds.cpp        ^(activeds|eat_sparse_p3_470|redist netcore)
 src/http.cpp            ^(WinINet|WinHTTP|msxml|crypt32|vcredist|redist)
 src/icu.cpp             ^(codepage|kernelext|usp10|crtconf|crtext|rtl|compat|icu)
 src/dwrite*             ^dwrite
+src/harfbuzz*           ^(dwrite|usp10)
 src/kbdlayout.cpp       ^(keyboard|codepage editchar|rawinput|window|dinput|ime|wlhints)
 src/hotkey.cpp          ^comctl32
 src/listview.cpp        ^comctl32

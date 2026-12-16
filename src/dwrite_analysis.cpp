@@ -1,0 +1,841 @@
+/*
+ * DirectWrite text analysis, versions 1 and 2: the methods IDWriteTextAnalyzer1/2 add (DWriteTextAnalyzer2, src/dwrite.h;
+ * the object is TextAnalyzer in src/dwrite_text.cpp). Script values are ICU's UScriptCode, as AnalyzeScript reports them.
+ *
+ *  - ApplyCharacterSpacing: per cluster, negative spacing first, then the minimum advance (given back on the side that
+ *    was trimmed, half on each side when both or none were), then positive spacing. Leading spacing goes to the first
+ *    glyph with an advance, trailing spacing to the last; zero-width glyphs keep theirs and every glyph keeps its place
+ *    relative to the cluster's first spacing glyph.
+ *  - GetBaseline: the font's BASE table (OpenType coordinates are y-up: horizontal values turn y-down like the metrics
+ *    DirectWrite reports, vertical ones are measured from the em box's left edge as stored). Without one, and when
+ *    simulation is allowed, values from the font metrics; *exists stays FALSE for those.
+ *  - AnalyzeVerticalGlyphOrientation: STACKED ranges stay upright; DEFAULT ranges rotate the characters whose UAX #50
+ *    vertical orientation is R (ICU) sideways. Upright runs are set left to right (an even bidi level).
+ *  - GetScriptProperties: Windows' table (ISO 15924 code and number, cluster lookahead, justification character,
+ *    writing-system flags; the data is Wine's), found by the script's ISO 15924 code.
+ *  - GetTextComplexity: a run of characters from scripts that need no shaping, or of characters that do.
+ *  - Justification: GetJustificationOpportunities derives them from GetGlyphs' justification classes; Windows' amounts
+ *    are not documented, so blanks stretch first, then letters (scripts with word dividers) or every character
+ *    (scripts without), and for connected scripts (justification character U+0640) the joins before kashida-class
+ *    glyphs stretch first. JustifyGlyphAdvances applies the minimums, then fills by priority (highest first, each
+ *    glyph by its share of its tier's room), then spreads what is left over the residual glyphs. GetJustifiedGlyphs
+ *    fills the stretched joins of connected scripts with kashida (U+0640) glyphs.
+ *  - GetTypographicFeatures/CheckTypographicFeature: GSUB and GPOS script, language system and feature lists; a lookup
+ *    applies to a glyph in the first coverage of one of its subtables (lookup flags are not applied).
+ * Fonts are untrusted: every read is bounds checked and the work is bounded.
+ */
+#include "dwrite.h"
+#include <math.h>
+#include <algorithm>
+#define U_SHOW_CPLUSPLUS_API 0
+#define U_HIDE_OBSOLETE_UTF_OLD_H 1
+#include <unicode/uchar.h>
+#include <unicode/uscript.h>
+#include <unicode/utf16.h>
+#include "harfbuzz.h"
+
+namespace {
+
+/* ================================================================== script properties */
+
+enum : UINT8 { RCC = 1, UWD = 2, DISC = 4, BLOCK = 8, DIST = 16, CONN = 32, CURS = 64, /* DWRITE_SCRIPT_PROPERTIES bits */
+               SIMPLE = 128 /* GetTextComplexity: no shaping needed */ };
+struct ScriptInfo { char iso[5]; UINT16 number; UINT8 lookahead; UINT16 just; UINT8 flags; char ot[2][5]; };
+const ScriptInfo SCRIPTS[] = {   /* Zzzz first: scripts Windows does not know answer as it */
+    { "Zzzz", 999, 15, 0x0020, SIMPLE, {  } },
+    { "Zyyy", 998,  1, 0x0020, UWD|DISC|SIMPLE, {  } },
+    { "Zinh", 994, 15, 0x0020, RCC|SIMPLE, {  } },
+    { "Arab", 160,  8, 0x0640, UWD|CONN|CURS, { "arab" } },
+    { "Armn", 230,  1, 0x0020, UWD|DISC|SIMPLE, { "armn" } },
+    { "Avst", 134,  8, 0x0020, UWD|DISC|SIMPLE, { "avst" } },
+    { "Bali", 360, 15, 0x0020, RCC|DISC|SIMPLE, { "bali" } },
+    { "Bamu", 435,  8, 0x0020, RCC|UWD|DISC|SIMPLE, { "bamu" } },
+    { "Batk", 365,  8, 0x0020, UWD|DISC|SIMPLE, { "batk" } },
+    { "Beng", 325, 15, 0x0020, RCC|UWD|CONN, { "bng2", "beng" } },
+    { "Bopo", 285,  1, 0x0020, DISC|BLOCK|SIMPLE, { "bopo" } },
+    { "Brah", 300,  8, 0x0020, UWD|DISC|SIMPLE, { "brah" } },
+    { "Brai", 570,  1, 0x0020, UWD|DISC, { "brai" } },
+    { "Bugi", 367,  8, 0x0020, UWD|DISC|SIMPLE, { "bugi" } },
+    { "Buhd", 372,  8, 0x0020, DISC|SIMPLE, { "buhd" } },
+    { "Cans", 440,  1, 0x0020, UWD|DISC, { "cans" } },
+    { "Cari", 201,  1, 0x0020, DISC|SIMPLE, { "cari" } },
+    { "Cham", 358,  8, 0x0020, RCC|UWD|DISC|SIMPLE, { "cham" } },
+    { "Cher", 445,  1, 0x0020, UWD|DISC, { "cher" } },
+    { "Copt", 204,  8, 0x0020, UWD|DISC|SIMPLE, { "copt" } },
+    { "Xsux",  20,  1, 0x0020, DISC|BLOCK|SIMPLE, { "xsux" } },
+    { "Cprt", 403,  1, 0x0020, DISC|SIMPLE, { "cprt" } },
+    { "Cyrl", 220,  8, 0x0020, UWD|DISC|SIMPLE, { "cyrl" } },
+    { "Dsrt", 250,  1, 0x0020, UWD|DISC, { "dsrt" } },
+    { "Deva", 315, 15, 0x0020, RCC|UWD|CONN, { "dev2", "deva" } },
+    { "Egyp",  50,  1, 0x0020, DISC|BLOCK|SIMPLE, { "egyp" } },
+    { "Ethi", 430,  8, 0x0020, UWD|DISC, { "ethi" } },
+    { "Geor", 240,  1, 0x0020, UWD|DISC|SIMPLE, { "geor" } },
+    { "Glag", 225,  1, 0x0020, UWD|DISC|SIMPLE, { "glag" } },
+    { "Goth", 206,  1, 0x0020, UWD|DISC|SIMPLE, { "goth" } },
+    { "Grek", 200,  1, 0x0020, UWD|DISC|SIMPLE, { "grek" } },
+    { "Gujr", 320, 15, 0x0020, RCC|UWD|DISC, { "gjr2", "gujr" } },
+    { "Guru", 310, 15, 0x0020, RCC|UWD|CONN, { "gur2", "guru" } },
+    { "Hani", 500,  8, 0x0020, DISC|BLOCK|SIMPLE, { "hani" } },
+    { "Hang", 286,  8, 0x0020, RCC|UWD|DISC|BLOCK, { "hang" } },
+    { "Hano", 371,  8, 0x0020, DISC|SIMPLE, { "hano" } },
+    { "Hebr", 125,  8, 0x0020, RCC|UWD|DISC, { "hebr" } },
+    { "Hira", 410,  8, 0x0020, DISC|BLOCK|SIMPLE, { "kana" } },
+    { "Armi", 124,  1, 0x0020, UWD|DISC|SIMPLE, { "armi" } },
+    { "Phli", 131,  1, 0x0020, UWD|DISC|SIMPLE, { "phli" } },
+    { "Prti", 130,  1, 0x0020, UWD|DISC|SIMPLE, { "prti" } },
+    { "Java", 361, 15, 0x0020, RCC|DISC|SIMPLE, { "java" } },
+    { "Kthi", 317, 15, 0x0020, RCC|UWD|CONN|SIMPLE, { "kthi" } },
+    { "Knda", 345, 15, 0x0020, RCC|UWD|DISC, { "knd2", "knda" } },
+    { "Kana", 411,  8, 0x0020, DISC|BLOCK|SIMPLE, { "kana" } },
+    { "Kali", 357,  8, 0x0020, UWD|DISC|SIMPLE, { "kali" } },
+    { "Khar", 305, 15, 0x0020, RCC|DISC|SIMPLE, { "khar" } },
+    { "Khmr", 355,  8, 0x0020, RCC|DISC|DIST, { "khmr" } },
+    { "Laoo", 356,  8, 0x0020, RCC|DISC|DIST, { "lao " } },
+    { "Latn", 215,  1, 0x0020, UWD|DISC|SIMPLE, { "latn" } },
+    { "Lepc", 335,  8, 0x0020, RCC|UWD|DISC|SIMPLE, { "lepc" } },
+    { "Limb", 336,  8, 0x0020, RCC|UWD|DISC|SIMPLE, { "limb" } },
+    { "Linb", 401,  1, 0x0020, DISC|BLOCK|SIMPLE, { "linb" } },
+    { "Lisu", 399,  1, 0x0020, UWD|DISC|SIMPLE, { "lisu" } },
+    { "Lyci", 202,  1, 0x0020, UWD|DISC|SIMPLE, { "lyci" } },
+    { "Lydi", 116,  1, 0x0020, UWD|DISC|SIMPLE, { "lydi" } },
+    { "Mlym", 347, 15, 0x0020, RCC|UWD|DISC, { "mlm2", "mlym" } },
+    { "Mand", 140,  8, 0x0640, UWD|CONN|CURS|SIMPLE, { "mand" } },
+    { "Mtei", 337,  8, 0x0020, RCC|UWD|DISC|SIMPLE, { "mtei" } },
+    { "Mong", 145,  8, 0x0020, UWD|CONN|CURS, { "mong" } },
+    { "Mymr", 350, 15, 0x0020, RCC|UWD|DISC, { "mymr" } },
+    { "Talu", 354,  8, 0x0020, RCC|UWD|DISC, { "talu" } },
+    { "Nkoo", 165,  8, 0x0020, UWD|CONN|CURS, { "nko " } },
+    { "Ogam", 212,  1, 0x1680, UWD|CONN, { "ogam" } },
+    { "Olck", 261,  1, 0x0020, UWD|DISC|SIMPLE, { "olck" } },
+    { "Ital", 210,  1, 0x0020, UWD|DISC|SIMPLE, { "ital" } },
+    { "Xpeo",  30,  1, 0x0020, UWD|DISC|BLOCK, { "xpeo" } },
+    { "Sarb", 105,  1, 0x0020, UWD|DISC|SIMPLE, { "sarb" } },
+    { "Orkh", 175,  1, 0x0020, UWD|DISC|SIMPLE, { "orkh" } },
+    { "Orya", 327, 15, 0x0020, RCC|UWD|DISC, { "ory2", "orya" } },
+    { "Osma", 260,  8, 0x0020, UWD|DISC, { "osma" } },
+    { "Phag", 331,  8, 0x0020, UWD|CONN|CURS, { "phag" } },
+    { "Phnx", 115,  1, 0x0020, DISC|SIMPLE, { "phnx" } },
+    { "Rjng", 363,  8, 0x0020, RCC|DISC|SIMPLE, { "rjng" } },
+    { "Runr", 211,  1, 0x0020, DISC, { "runr" } },
+    { "Samr", 123,  8, 0x0020, UWD|DISC|SIMPLE, { "samr" } },
+    { "Saur", 344,  8, 0x0020, RCC|UWD|DISC|SIMPLE, { "saur" } },
+    { "Shaw", 281,  1, 0x0020, UWD|DISC|SIMPLE, { "shaw" } },
+    { "Sinh", 348,  8, 0x0020, RCC|UWD|DISC, { "sinh" } },
+    { "Sund", 362,  8, 0x0020, RCC|UWD|DISC|SIMPLE, { "sund" } },
+    { "Sylo", 316,  8, 0x0020, RCC|UWD|CONN|SIMPLE, { "sylo" } },
+    { "Syrc", 135,  8, 0x0640, UWD|CONN|CURS, { "syrc" } },
+    { "Tglg", 370,  8, 0x0020, UWD|DISC|SIMPLE, { "tglg" } },
+    { "Tagb", 373,  8, 0x0020, UWD|DISC|SIMPLE, { "tagb" } },
+    { "Tale", 353,  1, 0x0020, UWD|DISC, { "tale" } },
+    { "Lana", 351,  8, 0x0020, RCC|DISC|SIMPLE, { "lana" } },
+    { "Tavt", 359,  8, 0x0020, RCC|DISC|DIST|SIMPLE, { "tavt" } },
+    { "Taml", 346, 15, 0x0020, RCC|UWD|DISC, { "tml2", "taml" } },
+    { "Telu", 340, 15, 0x0020, RCC|UWD|DISC, { "tel2", "telu" } },
+    { "Thaa", 170,  8, 0x0020, RCC|UWD|DISC, { "thaa" } },
+    { "Thai", 352,  8, 0x0020, RCC|DISC|DIST, { "thai" } },
+    { "Tibt", 330,  8, 0x0020, RCC|UWD|DISC, { "tibt" } },
+    { "Tfng", 120,  8, 0x0020, RCC|UWD|DISC, { "tfng" } },
+    { "Ugar",  40,  1, 0x0020, DISC|BLOCK|SIMPLE, { "ugar" } },
+    { "Vaii", 470,  1, 0x0020, UWD|DISC, { "vai " } },
+    { "Yiii", 460,  1, 0x0020, DISC|BLOCK, { "yi  " } },
+    { "Cakm", 349,  8, 0x0020, RCC|UWD|DISC, { "cakm" } },
+    { "Merc", 101,  1, 0x0020, UWD|DISC, { "merc" } },
+    { "Mero", 100,  1, 0x0020, UWD|DISC|BLOCK, { "mero" } },
+    { "Plrd", 282,  8, 0x0020, RCC|DISC, { "plrd" } },
+    { "Shrd", 319,  8, 0x0020, RCC|UWD|DISC, { "shrd" } },
+    { "Sora", 398,  8, 0x0020, RCC|UWD|DISC, { "sora" } },
+    { "Takr", 321,  8, 0x0020, RCC|UWD|DISC, { "takr" } },
+    { "Bass", 259,  8, 0x0020, UWD|DISC, { "bass" } },
+    { "Aghb", 239,  8, 0x0020, UWD|DISC, { "aghb" } },
+    { "Dupl", 755,  8, 0x0020, UWD|CONN|CURS, { "dupl" } },
+    { "Elba", 226,  8, 0x0020, UWD|DISC, { "elba" } },
+    { "Gran", 343, 15, 0x0020, RCC|UWD|DISC, { "gran" } },
+    { "Khoj", 322, 15, 0x0020, RCC|UWD|DISC, { "khoj" } },
+    { "Sind", 318,  8, 0x0020, RCC|UWD|DISC, { "sind" } },
+    { "Lina", 400,  1, 0x0020, DISC|BLOCK, { "lina" } },
+    { "Mahj", 314,  8, 0x0020, UWD|DISC, { "mahj" } },
+    { "Mani", 139,  8, 0x0640, UWD|CONN|CURS, { "mani" } },
+    { "Mend", 438,  1, 0x0020, UWD|DISC, { "mend" } },
+    { "Modi", 324, 15, 0x0020, RCC|UWD|CONN, { "modi" } },
+    { "Mroo", 199,  8, 0x0020, UWD|DISC, { "mroo" } },
+    { "Nbat", 159,  8, 0x0020, RCC|UWD|DISC, { "nbat" } },
+    { "Narb", 106,  1, 0x0020, UWD|DISC, { "narb" } },
+    { "Perm", 227,  8, 0x0020, UWD|DISC, { "perm" } },
+    { "Hmng", 450,  8, 0x0020, UWD|DISC, { "hmng" } },
+    { "Palm", 126,  8, 0x0020, RCC|UWD|DISC, { "palm" } },
+    { "Pauc", 263,  8, 0x0020, UWD|DISC, { "pauc" } },
+    { "Phlp", 132,  8, 0x0640, UWD|CONN|CURS, { "phlp" } },
+    { "Sidd", 302,  8, 0x0020, RCC|DISC|BLOCK, { "sidd" } },
+    { "Tirh", 326, 15, 0x0020, RCC|UWD|CONN, { "tirh" } },
+    { "Wara", 262,  8, 0x0020, UWD|DISC, { "wara" } },
+    { "Adlm", 166,  8, 0x0020, UWD|DISC, { "adlm" } },
+    { "Ahom", 338,  8, 0x0020, UWD|DISC, { "ahom" } },
+    { "Hluw",  80,  8, 0x0020, UWD|DISC, { "hluw" } },
+    { "Bhks", 334,  8, 0x0020, UWD|DISC, { "bhks" } },
+    { "Hatr", 127,  8, 0x0020, UWD|DISC, { "hatr" } },
+    { "Marc", 332,  8, 0x0020, UWD|DISC, { "marc" } },
+    { "Mult", 323,  8, 0x0020, UWD|DISC, { "mult" } },
+    { "Newa", 333,  8, 0x0020, UWD|DISC, { "newa" } },
+    { "Hung", 176,  8, 0x0020, UWD|DISC, { "hung" } },
+    { "Osge", 219,  8, 0x0020, UWD|DISC, { "osge" } },
+    { "Sgnw",  95,  8, 0x0020, UWD|DISC, { "sgnw" } },
+    { "Tang", 520,  8, 0x0020, UWD|DISC, { "tang" } },
+    { "Gonm", 313,  8, 0x0020, UWD|DISC, { "gonm" } },
+    { "Nshu", 499,  1, 0x0020, DISC|BLOCK, { "nshu" } },
+    { "Soyo", 329,  8, 0x0020, UWD|DISC, { "soyo" } },
+    { "Zanb", 339,  8, 0x0020, UWD|DISC, { "zanb" } },
+    { "Dogr", 328,  8, 0x0020, RCC|UWD|DISC, { "dogr" } },
+    { "Gong", 312,  8, 0x0020, RCC|UWD|CONN, { "gong" } },
+    { "Rohg", 167,  8, 0x0020, UWD|CONN|CURS, { "rohg" } },
+    { "Maka", 366,  8, 0x0020, UWD|DISC, { "maka" } },
+    { "Medf", 265,  8, 0x0020, UWD|DISC, { "medf" } },
+    { "Sogo", 142,  8, 0x0020, RCC|UWD|DISC, { "sogo" } },
+    { "Sogd", 141,  8, 0x0020, RCC|UWD|CONN|CURS, { "sogd" } },
+    { "Elym", 128,  1, 0x0020, DISC, { "elym" } },
+    { "Hmnp", 451,  8, 0x0020, RCC|UWD, { "hmnp" } },
+    { "Nand", 311,  8, 0x0020, RCC|UWD|CONN, { "nand" } },
+    { "Wcho", 283,  8, 0x0020, RCC|UWD, { "wcho" } },
+    { "Chrs", 109,  8, 0x0020, UWD|CONN|CURS, { "chrs" } },
+    { "Diak", 342,  8, 0x0020, RCC|UWD, { "diak" } },
+    { "Kits", 288,  8, 0x0020, RCC|DISC|BLOCK, { "kits" } },
+    { "Yezi", 192,  8, 0x0020, UWD|DISC, { "yezi" } },
+    { "Cpmn", 402,  8, 0x0020, DISC|BLOCK, { "cpmn" } },
+    { "Kawi", 368, 15, 0x0020, RCC|DISC, { "kawi" } },
+    { "Nagm", 295,  8, 0x0020, UWD|DISC, { "nagm" } },
+    { "Ougr", 143,  8, 0x0020, UWD|CONN|CURS, { "ougr" } },
+    { "Tnsa", 275,  8, 0x0020, UWD|DISC, { "tnsa" } },
+    { "Toto", 294,  8, 0x0020, UWD|DISC, { "toto" } },
+    { "Vith", 228,  8, 0x0020, UWD|DISC, { "vith" } },
+    { "Gara", 164,  8, 0x0020, UWD|DISC, { "gara" } },
+    { "Gukh", 397,  8, 0x0020, RCC|UWD|DISC, { "gukh" } },
+    { "Krai", 396,  8, 0x0020, UWD|DISC, { "krai" } },
+    { "Onao", 296,  8, 0x0020, UWD|DISC, { "onao" } },
+    { "Sunu", 274,  8, 0x0020, UWD|DISC, { "sunu" } },
+    { "Todr", 229,  8, 0x0020, UWD|DISC, { "todr" } },
+    { "Tutg", 341,  8, 0x0020, RCC|UWD|DISC, { "tutg" } },
+};
+
+/* the entry of an ICU script code, nullptr for a value that is no script */
+const ScriptInfo *script_info(UINT16 script)
+{
+    static const std::vector<INT16> index = [] {
+        std::vector<INT16> v((size_t)u_getIntPropertyMaxValue(UCHAR_SCRIPT) + 1, 0);
+        for (size_t sc = 0; sc < v.size(); sc++) {
+            const char *name = uscript_getShortName((UScriptCode)sc);
+            for (size_t i = 0; name && i < sizeof SCRIPTS / sizeof *SCRIPTS; i++)
+                if (!strcmp(SCRIPTS[i].iso, name)) { v[sc] = (INT16)i; break; }
+        }
+        return v;
+    }();
+    if (script < index.size()) return &SCRIPTS[index[script]];
+    return uscript_getShortName((UScriptCode)script) ? &SCRIPTS[0] : nullptr;
+}
+
+constexpr UINT32 ot_tag(const char *s) { return s[0] ? (UINT32)(uint8_t)s[0] << 24 | (uint8_t)s[1] << 16 | (uint8_t)s[2] << 8 | (uint8_t)s[3] : 0; }
+
+/* ================================================================== font tables */
+
+/* big-endian reads; out of range reads 0 */
+struct Bytes {
+    const uint8_t *p = nullptr;
+    size_t n = 0;
+    uint32_t u16(size_t o) const { return o < n && n - o >= 2 ? (uint32_t)p[o] << 8 | p[o + 1] : 0; }
+    uint32_t u32(size_t o) const { return u16(o) << 16 | u16(o + 2); }
+    /* the table at offset `off` (16 bits) from `base`, 0 for a null offset */
+    size_t at(size_t base, size_t off) const { uint32_t v = u16(off); return v ? base + v : 0; }
+};
+/* one table of the face, held until the end of the scope */
+struct FaceTable : Bytes {
+    IDWriteFontFace *face;
+    void *ctx = nullptr;
+    BOOL exists = FALSE;
+    FaceTable(IDWriteFontFace *f, const char *tag) : face(f)
+    {
+        const void *data = nullptr; UINT32 size = 0;
+        UINT32 le = __builtin_bswap32(ot_tag(tag));   /* DWRITE_MAKE_OPENTYPE_TAG is little-endian */
+        if (FAILED(f->TryGetFontTable(le, &data, &size, &ctx, &exists))) exists = FALSE;
+        if (exists && data) { p = (const uint8_t *)data; n = size; }
+    }
+    ~FaceTable() { if (exists) face->ReleaseFontTable(ctx); }
+    FaceTable(const FaceTable &) = delete;
+    FaceTable &operator=(const FaceTable &) = delete;
+};
+
+/* the script tags to look for: the script's own, then the defaults OpenType layout engines fall back to */
+unsigned script_tags(const ScriptInfo *s, UINT32 *tags /* [5] */)
+{
+    unsigned n = 0;
+    for (const char *t : s->ot) if (t[0]) tags[n++] = ot_tag(t);
+    tags[n++] = ot_tag("DFLT"); tags[n++] = ot_tag("dflt"); tags[n++] = ot_tag("latn");
+    return n;
+}
+/* the OpenType language system tags of a locale, best first. shortcut: needs the host's HarfBuzz (its BCP 47 table);
+ * without it only the default language systems are used, upgrade with a table of our own if hosts without it matter */
+unsigned language_tags(const WCHAR *locale, UINT32 *tags /* [4] */)
+{
+#ifdef TT_HAVE_HARFBUZZ
+    const tt_hb_api *hb = locale && locale[0] && !getenv("TITANIA_DWRITE_NO_HARFBUZZ") ? tt_harfbuzz() : nullptr;
+    if (!hb) return 0;
+    char tag[86];
+    size_t i = 0;
+    for (; locale[i] && i + 1 < sizeof tag; i++) {
+        if (locale[i] > 0x7E) return 0;   /* BCP 47 is ASCII */
+        tag[i] = (char)locale[i];
+    }
+    tag[i] = 0;
+    hb_tag_t st[3], lt[4];
+    unsigned ns = 3, nl = 4;
+    hb->ot_tags_from_script_and_language(HB_SCRIPT_UNKNOWN, hb->language_from_string(tag, -1), &ns, st, &nl, lt);
+    for (unsigned k = 0; k < nl; k++) tags[k] = lt[k];
+    return nl;
+#else
+    (void)locale; (void)tags;
+    return 0;
+#endif
+}
+
+/* GSUB or GPOS */
+struct Layout : FaceTable {
+    using FaceTable::FaceTable;
+    bool ok() const { return n >= 10 && u16(0) == 1; }
+    /* the language system for the first of `scripts` the table has and the first of `langs` that script has (else
+     * its default), 0 for none */
+    size_t langsys(const UINT32 *scripts, unsigned ns, const UINT32 *langs, unsigned nl) const
+    {
+        size_t list = at(0, 4);
+        if (!ok() || !list) return 0;
+        uint32_t count = u16(list);
+        for (unsigned s = 0; s < ns; s++) {
+            for (uint32_t i = 0; i < count; i++) {
+                if (u32(list + 2 + 6 * (size_t)i) != scripts[s]) continue;
+                size_t script = at(list, list + 6 + 6 * (size_t)i);
+                if (!script) return 0;
+                uint32_t nls = u16(script + 2);
+                for (unsigned l = 0; l < nl; l++)
+                    for (uint32_t k = 0; k < nls; k++)
+                        if (u32(script + 4 + 6 * (size_t)k) == langs[l]) return at(script, script + 8 + 6 * (size_t)k);
+                return at(script, script);
+            }
+        }
+        return 0;
+    }
+    /* calls f(feature index) for the language system's required feature and its features */
+    template <class F> void features(size_t ls, F f) const
+    {
+        if (!ls) return;
+        if (uint32_t req = u16(ls + 2); req != 0xFFFF) f(req);
+        for (uint32_t i = 0, c = u16(ls + 4); i < c; i++) f(u16(ls + 6 + 2 * (size_t)i));
+    }
+    size_t feature_list() const { return at(0, 6); }
+    UINT32 feature_tag(uint32_t index) const
+    {
+        size_t list = feature_list();
+        return list && index < u16(list) ? u32(list + 2 + 6 * (size_t)index) : 0;
+    }
+    bool covers(size_t cov, UINT16 g) const
+    {
+        if (!cov) return false;
+        uint32_t format = u16(cov), lo = 0, hi = u16(cov + 2);
+        if (format != 1 && format != 2) return false;
+        while (lo < hi) {   /* both formats are sorted by glyph */
+            uint32_t mid = (lo + hi) / 2;
+            size_t r = cov + 4 + (format == 1 ? 2 : 6) * (size_t)mid;
+            uint32_t first = u16(r), last = format == 1 ? first : u16(r + 2);
+            if (g < first) hi = mid;
+            else if (g > last) lo = mid + 1;
+            else return true;
+        }
+        return false;
+    }
+    /* the coverage a subtable's input starts with: of the first input glyph for (chained) context format 3 */
+    size_t first_coverage(size_t sub, unsigned type, bool gsub) const
+    {
+        uint32_t format = u16(sub);
+        if (!format || format > 3) return 0;
+        if (format == 3 && type == (gsub ? 5u : 7u)) return at(sub, sub + 6);
+        if (format == 3 && type == (gsub ? 6u : 8u)) return at(sub, sub + 6 + 2 * (size_t)u16(sub + 2));
+        return at(sub, sub + 2);
+    }
+    /* calls f(coverage) for each subtable of the lookup, extensions resolved, until f returns false; false then */
+    template <class F> bool lookup_coverages(uint32_t index, bool gsub, F f) const
+    {
+        size_t list = at(0, 8);
+        if (!list || index >= u16(list)) return true;
+        size_t lk = at(list, list + 2 + 2 * (size_t)index);
+        if (!lk) return true;
+        unsigned type = u16(lk), ext = gsub ? 7 : 9;
+        for (uint32_t i = 0, c = u16(lk + 4); i < c; i++) {
+            size_t sub = at(lk, lk + 6 + 2 * (size_t)i);
+            unsigned t = type;
+            if (sub && t == ext) {
+                if (u16(sub) != 1 || (t = u16(sub + 2)) == ext) continue;
+                uint32_t off = u32(sub + 4);
+                sub = off && off < n - sub ? sub + off : 0;
+            }
+            if (sub && !f(first_coverage(sub, t, gsub))) return false;
+        }
+        return true;
+    }
+};
+
+/* ================================================================== baselines */
+
+/* the BASE table's value; false when it has none */
+bool base_value(IDWriteFontFace *face, int baseline, bool vertical, const ScriptInfo *si, const WCHAR *locale, INT32 *out)
+{
+    FaceTable base(face, "BASE");
+    size_t axis = base.n >= 8 && base.u16(0) == 1 ? base.at(0, vertical ? 6 : 4) : 0;
+    if (!axis) return false;
+    size_t tags = base.at(axis, axis), scripts = base.at(axis, axis + 2);
+    if (!scripts) return false;
+    UINT32 st[5];
+    unsigned ns = script_tags(si, st);
+    size_t script = 0;
+    for (unsigned s = 0; s < ns && !script; s++)
+        for (uint32_t i = 0, c = base.u16(scripts); i < c && !script; i++)
+            if (base.u32(scripts + 2 + 6 * (size_t)i) == st[s]) script = base.at(scripts, scripts + 6 + 6 * (size_t)i);
+    if (!script) return false;
+    auto coord = [&](size_t bc, INT32 *v) { if (!bc || base.u16(bc) < 1 || base.u16(bc) > 3) return false; *v = (INT16)base.u16(bc + 2); return true; };
+    INT32 v = 0;
+    if (baseline == 7 /* MINIMUM */ || baseline == 8 /* MAXIMUM */) {
+        /* the locale's language system's extents, else the script's default ones */
+        auto minmax = [&]() -> size_t {
+            UINT32 lt[4];
+            unsigned nl = language_tags(locale, lt);
+            for (unsigned l = 0; l < nl; l++)
+                for (uint32_t i = 0, c = base.u16(script + 4); i < c; i++)
+                    if (base.u32(script + 6 + 6 * (size_t)i) == lt[l]) return base.at(script, script + 10 + 6 * (size_t)i);
+            return base.at(script, script + 2);
+        };
+        size_t mm = minmax();
+        if (!mm || !coord(base.at(mm, mm + (baseline == 7 ? 0 : 2)), &v)) return false;
+    } else {
+        size_t values = base.at(script, script);
+        if (!tags || !values) return false;
+        auto find = [&](const char *t, INT32 *val) {
+            for (uint32_t i = 0, c = std::min(base.u16(tags), base.u16(values + 2)); i < c; i++)
+                if (base.u32(tags + 2 + 4 * (size_t)i) == ot_tag(t)) return coord(base.at(values, values + 4 + 2 * (size_t)i), val);
+            return false;
+        };
+        static const char *const names[] = { "", "romn", "", "math", "hang", "ideo", "idtp" };
+        if (baseline == 2 /* CENTRAL: the middle of the ideographic em box */) {
+            INT32 lo, hi;
+            if (!find("ideo", &lo) || !find("idtp", &hi)) return false;
+            v = (lo + hi) / 2;
+        } else if (!find(names[baseline], &v)) return false;
+    }
+    *out = vertical ? v : -v;
+    return true;
+}
+
+/* ================================================================== justification */
+
+enum : UINT8 { PRIORITY_LETTER = 1, PRIORITY_BLANK = 2, PRIORITY_KASHIDA = 3 };
+bool kashida_class(unsigned j) { return j >= 7 && j <= 15; }   /* SCRIPT_JUSTIFY_ARABIC_NORMAL .. ARABIC_SEEN_M */
+bool blank_class(unsigned j) { return j == 1 || j == 4; }      /* SCRIPT_JUSTIFY_ARABIC_BLANK, BLANK */
+
+/* the cluster map must point into the glyphs, in logical order */
+bool clusters_ok(const UINT16 *clusters, UINT32 len, UINT32 glyph_count)
+{
+    for (UINT32 i = 0; i < len; i++)
+        if (clusters[i] >= glyph_count || (i && clusters[i] < clusters[i - 1])) return false;
+    return true;
+}
+
+/* one cluster [start, end) of ApplyCharacterSpacing; `deltas` has room for it */
+void space_cluster(FLOAT leading, FLOAT trailing, FLOAT min_advance, UINT32 start, UINT32 end, const FLOAT *adv,
+                   const DWRITE_GLYPH_OFFSET_ *offs, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, FLOAT *out_adv,
+                   DWRITE_GLYPH_OFFSET_ *out_offs, FLOAT *deltas)
+{
+    UINT32 first = start, last = end - 1;
+    while (first < end && props[first].isZeroWidthSpace) first++;
+    if (first == end) {   /* nothing to space */
+        for (UINT32 g = start; g < end; g++) { out_adv[g] = adv[g]; out_offs[g] = offs[g]; }
+        return;
+    }
+    while (props[last].isZeroWidthSpace) last--;
+    /* each glyph's position relative to the one before; read before writing, the output may be the input */
+    FLOAT advance = 0;
+    for (UINT32 g = start; g < end; g++) {
+        deltas[g - start] = g == start ? 0 : adv[g - 1] + offs[g].advanceOffset - offs[g - 1].advanceOffset;
+        advance += adv[g];
+    }
+    for (UINT32 g = start; g < end; g++) { out_adv[g] = adv[g]; out_offs[g] = offs[g]; }
+    if (leading < 0) { advance += leading; out_adv[first] += leading; out_offs[first].advanceOffset += leading; }
+    if (trailing < 0) { advance += trailing; out_adv[last] += trailing; }
+    if (FLOAT grow = min_advance - advance; grow > 0) {
+        bool both = (leading < 0) == (trailing < 0);   /* trimmed on both sides or on none */
+        FLOAT lead = both ? grow / 2 : leading < 0 ? grow : 0;
+        out_adv[first] += lead; out_offs[first].advanceOffset += lead;
+        out_adv[last] += grow - lead;
+    }
+    if (leading > 0) { out_adv[first] += leading; out_offs[first].advanceOffset += leading; }
+    if (trailing > 0) out_adv[last] += trailing;
+    for (UINT32 g = first; g > start; g--)
+        out_offs[g - 1].advanceOffset = out_adv[g - 1] + out_offs[g].advanceOffset - deltas[g - start];
+    for (UINT32 g = first + 1; g < end; g++)
+        out_offs[g].advanceOffset = deltas[g - start] + out_offs[g - 1].advanceOffset - out_adv[g - 1];
+}
+
+/* JustifyGlyphAdvances' share of each glyph: `room(g)` is what glyph g can take at its priority `prio(g)` */
+template <class Room, class Prio, class Residual>
+void distribute(UINT32 n, double want, FLOAT *extra, Room room, Prio prio, Residual residual)
+{
+    bool present[256] = {};
+    for (UINT32 g = 0; g < n; g++) present[prio(g)] = true;
+    for (int p = 255; p >= 0 && want > 0; p--) {
+        if (!present[p]) continue;
+        double total = 0;
+        for (UINT32 g = 0; g < n; g++) if (prio(g) == p) total += room(g);
+        if (!(total > 0)) continue;
+        double take = std::min(want, total);
+        for (UINT32 g = 0; g < n; g++) if (prio(g) == p) extra[g] += room(g) * take / total;
+        want -= take;
+    }
+    UINT32 nres = 0;
+    for (UINT32 g = 0; g < n; g++) nres += residual(g);
+    if (want > 0 && nres)
+        for (UINT32 g = 0; g < n; g++) if (residual(g)) extra[g] += want / nres;
+}
+double nonneg(FLOAT v) { return v > 0 ? (double)v : 0.0; }   /* NaN too */
+
+} // namespace
+
+/* ================================================================== IDWriteTextAnalyzer1 */
+
+HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT trailing, FLOAT min_advance, UINT32 len, UINT32 glyph_count,
+    const UINT16 *clusters, const FLOAT *advances, const DWRITE_GLYPH_OFFSET_ *offsets, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props,
+    FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets)
+{
+    if (!(min_advance >= 0)) {   /* Windows clears a separate output first */
+        if (out_advances && out_advances != advances && glyph_count <= DWRITE_MAX_GLYPHS) memset(out_advances, 0, glyph_count * sizeof(FLOAT));
+        return E_INVALIDARG;
+    }
+    if (!len || !glyph_count) return S_OK;
+    if (!clusters || !advances || !offsets || !props || !out_advances || !out_offsets || !clusters_ok(clusters, len, glyph_count)) return E_INVALIDARG;
+    if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    /* glyphs before the first cluster stay as they are */
+    for (UINT32 g = 0; g < clusters[0]; g++) { out_advances[g] = advances[g]; out_offsets[g] = offsets[g]; }
+    std::vector<FLOAT> deltas;
+    for (UINT32 i = 0; i < len;) {
+        UINT32 start = clusters[i], next = i + 1;
+        while (next < len && clusters[next] == start) next++;
+        UINT32 end = next < len ? clusters[next] : glyph_count;
+        if (deltas.size() < end - start) deltas.resize(end - start);
+        space_cluster(leading, trailing, min_advance, start, end, advances, offsets, props, out_advances, out_offsets, deltas.data());
+        i = next;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::GetBaseline(IDWriteFontFace *face, int baseline, BOOL vertical, BOOL simulation_allowed,
+    DWRITE_SCRIPT_ANALYSIS_ sa, const WCHAR *locale, INT32 *coordinate, BOOL *exists)
+{
+    if (!coordinate || !exists) return E_INVALIDARG;
+    *coordinate = 0; *exists = FALSE;
+    if (!baseline) baseline = vertical ? 2 /* CENTRAL */ : 1 /* ROMAN */;
+    const ScriptInfo *si = script_info(sa.script);
+    if (!face || baseline < 0 || baseline > 8 /* MAXIMUM */ || !si) return E_INVALIDARG;
+    if (base_value(face, baseline, vertical, si, locale, coordinate)) { *exists = TRUE; return S_OK; }
+    if (!simulation_allowed) return S_OK;
+    DWRITE_FONT_METRICS_ m;
+    face->GetMetrics(&m);
+    INT32 a = m.ascent, d = m.descent, hang = m.capHeight * 6 / 7;
+    switch (baseline) {
+    case 1: *coordinate = vertical ? d : 0; break;                                  /* ROMAN */
+    case 2: *coordinate = vertical ? (a + d) / 2 : -(a - d) / 2; break;             /* CENTRAL */
+    case 3: *coordinate = vertical ? (a + d) / 2 : -(a + d) / 2; break;             /* MATH */
+    case 4: *coordinate = vertical ? hang + d : -hang; break;                        /* HANGING */
+    case 5: case 7: *coordinate = vertical ? 0 : d; break;                          /* IDEOGRAPHIC_BOTTOM, MINIMUM */
+    default: *coordinate = vertical ? a + d : -a; break;                            /* IDEOGRAPHIC_TOP, MAXIMUM */
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextAnalysisSource1 *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink1 *sink)
+{
+    if (!src || !sink) return E_INVALIDARG;
+    if (!len) return S_OK;
+    std::u16string t = dwrite_fetch_text(src, pos, len);
+    const UChar *text = (const UChar *)t.data();
+    UINT32 n = (UINT32)t.size();
+    for (UINT32 i = 0; i < n;) {
+        UINT32 range = 0; int orientation = 0; UINT8 level = 0;
+        HRESULT hr = src->GetVerticalGlyphOrientation(pos + i, &range, &orientation, &level);
+        if (FAILED(hr)) return hr;
+        UINT32 end = range && range < n - i ? i + range : n;
+        UINT8 upright_level = (level & 1) ? (UINT8)std::min(level + 1, 126) : level;
+        /* reads the character at k and moves past it */
+        auto rotated = [&](UINT32 &k) {
+            UChar32 c; U16_NEXT(text, k, end, c);
+            return orientation != 1 /* STACKED */ && u_getIntPropertyValue(c, UCHAR_VERTICAL_ORIENTATION) == U_VO_ROTATED;
+        };
+        while (i < end) {
+            UINT32 start = i;
+            bool sideways = rotated(i);
+            for (UINT32 k = i; k < end && rotated(k) == sideways; ) i = k;
+            hr = sink->SetGlyphOrientation(pos + start, i - start, 0 /* ANGLE_0_DEGREES */, sideways ? level : upright_level, sideways,
+                                           sideways && (level & 1));
+            if (FAILED(hr)) return hr;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::GetGlyphOrientationTransform(int angle, BOOL sideways, DWRITE_MATRIX_ *m)
+{
+    return GetGlyphOrientationTransform(angle, sideways, 0, 0, m);
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::GetScriptProperties(DWRITE_SCRIPT_ANALYSIS_ sa, DWRITE_SCRIPT_PROPERTIES_ *props)
+{
+    const ScriptInfo *si = script_info(sa.script);
+    if (!props || !si) return E_INVALIDARG;
+    *props = {};
+    props->isoScriptCode = (UINT32)(uint8_t)si->iso[0] | (uint8_t)si->iso[1] << 8 | (uint8_t)si->iso[2] << 16 | (UINT32)(uint8_t)si->iso[3] << 24;
+    props->isoScriptNumber = si->number;
+    props->clusterLookahead = si->lookahead;
+    props->justificationCharacter = si->just;
+    props->restrictCaretToClusters = !!(si->flags & RCC);
+    props->usesWordDividers = !!(si->flags & UWD);
+    props->isDiscreteWriting = !!(si->flags & DISC);
+    props->isBlockWriting = !!(si->flags & BLOCK);
+    props->isDistributedWithinCluster = !!(si->flags & DIST);
+    props->isConnectedWriting = !!(si->flags & CONN);
+    props->isCursiveWriting = !!(si->flags & CURS);
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::GetTextComplexity(const WCHAR *text, UINT32 len, IDWriteFontFace *face, BOOL *simple, UINT32 *len_read, UINT16 *glyphs)
+{
+    if (!simple || !len_read) return E_INVALIDARG;
+    *simple = FALSE; *len_read = 0;
+    if (!face) return E_INVALIDARG;
+    if (!len) { *simple = TRUE; return S_OK; }
+    if (!text) return E_INVALIDARG;
+    auto is_simple = [](WCHAR c) {
+        if (U16_IS_SURROGATE(c) || c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E)) return false;   /* bidi controls */
+        UErrorCode err = U_ZERO_ERROR;
+        UScriptCode sc = uscript_getScript(c, &err);
+        const ScriptInfo *si = U_SUCCESS(err) ? script_info((UINT16)sc) : nullptr;
+        return si && (si->flags & SIMPLE);
+    };
+    /* a run of simple characters, else everything up to the next simple one; a NUL ends the text */
+    bool s = text[0] && is_simple(text[0]);
+    UINT32 i = 1;
+    for (; i < len && text[i]; i++) {
+        if (is_simple(text[i])) { if (!s) break; }
+        else s = false;
+    }
+    *simple = s; *len_read = i;
+    if (!s || !glyphs) return S_OK;
+    UINT32 cps[256];
+    for (UINT32 off = 0; off < i; off += 256) {
+        UINT32 k = std::min(256u, i - off);
+        for (UINT32 j = 0; j < k; j++) cps[j] = text[off + j];
+        HRESULT hr = face->GetGlyphIndices(cps, k, glyphs + off);
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::GetJustificationOpportunities(IDWriteFontFace *, FLOAT em, DWRITE_SCRIPT_ANALYSIS_ sa, UINT32, UINT32 glyph_count,
+    const WCHAR *, const UINT16 *, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, DWRITE_JUSTIFICATION_OPPORTUNITY_ *jo)
+{
+    const ScriptInfo *si = script_info(sa.script);
+    if (!si || !(em >= 0)) return E_INVALIDARG;
+    if (!glyph_count) return S_OK;
+    if (!props || !jo) return E_INVALIDARG;
+    bool connected = si->just == 0x0640, dividers = si->flags & UWD;
+    for (UINT32 g = 0; g < glyph_count; g++) {
+        DWRITE_JUSTIFICATION_OPPORTUNITY_ o = {};
+        const DWRITE_SHAPING_GLYPH_PROPERTIES_ &p = props[g];
+        bool spacing = !p.isZeroWidthSpace && p.isClusterStart;   /* marks and the rest of a cluster have none */
+        if (spacing && blank_class(p.justification)) {   /* word spaces: up to an em wider, a tenth narrower */
+            o.expansionMaximum = em; o.compressionMaximum = em / 10;
+            o.expansionPriority = o.compressionPriority = PRIORITY_BLANK;
+            o.allowResidualExpansion = 1; o.applyToTrailingEdge = 1;
+        } else if (spacing && !connected && p.justification == 2 /* CHARACTER */) {
+            /* without word dividers every character spaces like a blank would, else letters a little after the blanks */
+            o.expansionMaximum = dividers ? em / 20 : em / 2;
+            o.expansionPriority = dividers ? PRIORITY_LETTER : PRIORITY_BLANK;
+            o.allowResidualExpansion = 1; o.applyToTrailingEdge = 1;
+        }
+        jo[g] = o;
+    }
+    /* a kashida-class glyph joins the one before it: that join (the end of the previous cluster) can stretch */
+    for (UINT32 g = 1; connected && g < glyph_count; g++) {
+        if (!props[g].isClusterStart || !kashida_class(props[g].justification)) continue;
+        DWRITE_JUSTIFICATION_OPPORTUNITY_ &o = jo[g - 1];
+        o.expansionMaximum = std::max(o.expansionMaximum, em);
+        o.expansionPriority = PRIORITY_KASHIDA;
+        o.applyToTrailingEdge = 1;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::JustifyGlyphAdvances(FLOAT width, UINT32 glyph_count, const DWRITE_JUSTIFICATION_OPPORTUNITY_ *jo,
+    const FLOAT *advances, const DWRITE_GLYPH_OFFSET_ *offsets, FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets)
+{
+    if (!glyph_count) return S_OK;
+    if (!jo || !advances || !offsets || !out_advances || !out_offsets || !isfinite(width)) return E_INVALIDARG;
+    if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    double total = 0;
+    for (UINT32 g = 0; g < glyph_count; g++) total += advances[g];
+    double want = (double)width - total;
+    std::unique_ptr<FLOAT[]> extra(new (std::nothrow) FLOAT[glyph_count]());
+    if (!extra) return E_OUTOFMEMORY;
+    if (want > 0) {
+        for (UINT32 g = 0; g < glyph_count; g++) { extra[g] = nonneg(jo[g].expansionMinimum); want -= extra[g]; }
+        distribute(glyph_count, want, extra.get(), [&](UINT32 g) { return std::max(0.0, nonneg(jo[g].expansionMaximum) - nonneg(jo[g].expansionMinimum)); },
+                   [&](UINT32 g) { return (int)jo[g].expansionPriority; }, [&](UINT32 g) { return (UINT32)jo[g].allowResidualExpansion; });
+    } else if (want < 0) {
+        distribute(glyph_count, -want, extra.get(), [&](UINT32 g) { return nonneg(jo[g].compressionMaximum); },
+                   [&](UINT32 g) { return (int)jo[g].compressionPriority; }, [&](UINT32 g) { return (UINT32)jo[g].allowResidualCompression; });
+        for (UINT32 g = 0; g < glyph_count; g++) extra[g] = -extra[g];
+    }
+    for (UINT32 g = 0; g < glyph_count; g++) {
+        FLOAT e = extra[g];
+        DWRITE_GLYPH_OFFSET_ o = offsets[g];
+        if (jo[g].applyToLeadingEdge) o.advanceOffset += jo[g].applyToTrailingEdge ? e / 2 : e;   /* the glyph moves by its leading share */
+        out_advances[g] = advances[g] + e;
+        out_offsets[g] = o;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FLOAT em, DWRITE_SCRIPT_ANALYSIS_ sa, UINT32 len, UINT32 glyph_count,
+    UINT32 max_glyphs, const UINT16 *clusters, const UINT16 *glyphs, const FLOAT *advances, const FLOAT *justified_advances,
+    const DWRITE_GLYPH_OFFSET_ *justified_offsets, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 *actual_count,
+    UINT16 *out_clusters, UINT16 *out_glyphs, FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets)
+{
+    if (!actual_count) return E_INVALIDARG;
+    *actual_count = 0;
+    const ScriptInfo *si = script_info(sa.script);
+    if (!si || (len && (!clusters || !out_clusters))) return E_INVALIDARG;
+    if (glyph_count && (!glyphs || !advances || !justified_advances || !justified_offsets || !props || !out_glyphs || !out_advances || !out_offsets))
+        return E_INVALIDARG;
+    if (len && !clusters_ok(clusters, len, glyph_count)) return E_INVALIDARG;
+    if (glyph_count > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph positions */
+    /* kashidas for the stretched joins of connected scripts, when the font has one */
+    UINT16 kashida = 0;
+    double width = 0;
+    if (si->just == 0x0640 && face && em > 0 && glyph_count > 1) {
+        UINT32 cp = 0x0640;
+        DWRITE_GLYPH_METRICS_ gm; DWRITE_FONT_METRICS_ fm;
+        if (!FAILED(face->GetGlyphIndices(&cp, 1, &kashida)) && kashida && !FAILED(face->GetDesignGlyphMetrics(&kashida, 1, &gm, FALSE))) {
+            face->GetMetrics(&fm);
+            width = fm.designUnitsPerEm ? (double)gm.advanceWidth * em / fm.designUnitsPerEm : 0;
+        }
+    }
+    std::vector<UINT16> insert(glyph_count, 0);   /* kashidas after each glyph */
+    UINT32 total = glyph_count;
+    for (UINT32 g = 0; width > 0 && g + 1 < glyph_count; g++) {
+        if (!props[g + 1].isClusterStart || !kashida_class(props[g + 1].justification)) continue;
+        double stretch = (double)justified_advances[g] - advances[g];
+        UINT32 k = stretch >= width ? (UINT32)std::min(stretch / width, (double)(0xFFFF - total)) : 0;
+        insert[g] = (UINT16)k;
+        total += k;
+    }
+    *actual_count = total;
+    if (total > max_glyphs) return E_NOT_SUFFICIENT_BUFFER_;
+    /* back to front: the outputs may be the inputs */
+    for (UINT32 g = glyph_count, o = total; g-- > 0;) {
+        for (UINT32 k = 0; k < insert[g]; k++) { --o; out_glyphs[o] = kashida; out_advances[o] = (FLOAT)width; out_offsets[o] = {}; }
+        --o;
+        out_glyphs[o] = glyphs[g];
+        out_advances[o] = (FLOAT)(justified_advances[g] - insert[g] * width);
+        out_offsets[o] = justified_offsets[g];
+    }
+    UINT32 shift = 0, g = 0;
+    for (UINT32 i = 0; i < len; i++) {
+        for (; g < clusters[i]; g++) shift += insert[g];
+        out_clusters[i] = (UINT16)(clusters[i] + shift);
+    }
+    return S_OK;
+}
+
+/* ================================================================== IDWriteTextAnalyzer2 */
+
+HRESULT WINAPI DWriteTextAnalyzer2::GetGlyphOrientationTransform(int angle, BOOL sideways, FLOAT origin_x, FLOAT origin_y, DWRITE_MATRIX_ *m)
+{
+    static const DWRITE_MATRIX_ rotations[4] = { { 1, 0, 0, 1, 0, 0 }, { 0, 1, -1, 0, 0, 0 }, { -1, 0, 0, -1, 0, 0 }, { 0, -1, 1, 0, 0, 0 } };
+    if (!m) return E_INVALIDARG;
+    if ((unsigned)angle > 3) { *m = {}; return E_INVALIDARG; }
+    unsigned r = (angle + (sideways ? 1 : 0)) & 3;   /* sideways glyphs turn a quarter further */
+    *m = rotations[r];
+    if (!r) return S_OK;   /* no turn, no shift (also for a non-finite origin) */
+    /* rotate about the origin */
+    m->dx = origin_x - (m->m11 * origin_x + m->m21 * origin_y);
+    m->dy = origin_y - (m->m12 * origin_x + m->m22 * origin_y);
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::GetTypographicFeatures(IDWriteFontFace *face, DWRITE_SCRIPT_ANALYSIS_ sa, const WCHAR *locale, UINT32 max_tags,
+    UINT32 *actual_tags, UINT32 *tags)
+{
+    if (!actual_tags) return E_INVALIDARG;
+    *actual_tags = 0;
+    const ScriptInfo *si = script_info(sa.script);
+    if (!face || !si || (max_tags && !tags)) return E_INVALIDARG;
+    UINT32 st[5], lt[4];
+    unsigned ns = script_tags(si, st), nl = language_tags(locale, lt);
+    std::vector<UINT32> found;
+    for (const char *name : { "GSUB", "GPOS" }) {
+        Layout t(face, name);
+        t.features(t.langsys(st, ns, lt, nl), [&](uint32_t index) { if (UINT32 tag = t.feature_tag(index)) found.push_back(tag); });
+    }
+    std::sort(found.begin(), found.end());
+    found.erase(std::unique(found.begin(), found.end()), found.end());
+    *actual_tags = (UINT32)found.size();
+    if (found.size() > max_tags) return E_NOT_SUFFICIENT_BUFFER_;
+    for (size_t i = 0; i < found.size(); i++) tags[i] = __builtin_bswap32(found[i]);   /* DWRITE_FONT_FEATURE_TAG */
+    return S_OK;
+}
+
+HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *face, DWRITE_SCRIPT_ANALYSIS_ sa, const WCHAR *locale, UINT32 feature,
+    UINT32 glyph_count, const UINT16 *glyphs, UINT8 *applies)
+{
+    const ScriptInfo *si = script_info(sa.script);
+    if (!face || !si || (glyph_count && (!glyphs || !applies))) return E_INVALIDARG;
+    if (!glyph_count) return S_OK;
+    if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    memset(applies, 0, glyph_count);
+    UINT32 st[5], lt[4], want = __builtin_bswap32(feature);
+    unsigned ns = script_tags(si, st), nl = language_tags(locale, lt);
+    std::vector<UINT32> pending(glyph_count);   /* glyphs the feature is not known to apply to */
+    for (UINT32 g = 0; g < glyph_count; g++) pending[g] = g;
+    /* coverage searches and lookup references: a crafted font can repeat features, lookups and subtables; legitimate
+     * fonts need far less, so the work stays linear in the input */
+    size_t budget = ((size_t)1 << 22) + 64 * (size_t)glyph_count;
+    for (const char *name : { "GSUB", "GPOS" }) {
+        Layout t(face, name);
+        bool gsub = name[1] == 'S';
+        std::vector<bool> seen_lookup, seen_feature;
+        if (size_t list = t.at(0, 8)) seen_lookup.resize(t.u16(list));
+        if (size_t list = t.feature_list()) seen_feature.resize(t.u16(list));
+        t.features(t.langsys(st, ns, lt, nl), [&](uint32_t index) {
+            if (pending.empty() || !budget || !want || index >= seen_feature.size() || seen_feature[index] || t.feature_tag(index) != want)
+                return;
+            seen_feature[index] = true;
+            size_t ft = t.at(t.feature_list(), t.feature_list() + 2 + 6 * (size_t)index + 4);
+            for (uint32_t k = 0, c = ft ? t.u16(ft + 2) : 0; k < c && !pending.empty() && budget; k++) {
+                budget--;
+                uint32_t lookup = t.u16(ft + 4 + 2 * (size_t)k);
+                if (lookup >= seen_lookup.size() || seen_lookup[lookup]) continue;
+                seen_lookup[lookup] = true;
+                t.lookup_coverages(lookup, gsub, [&](size_t cov) {
+                    size_t cost = std::max<size_t>(pending.size(), 1);
+                    if (budget < cost) { budget = 0; return false; }
+                    budget -= cost;
+                    for (size_t i = 0; i < pending.size();)   /* matched glyphs leave the list */
+                        if (t.covers(cov, glyphs[pending[i]])) { applies[pending[i]] = 1; pending[i] = pending.back(); pending.pop_back(); }
+                        else i++;
+                    return !pending.empty();
+                });
+            }
+        });
+    }
+    if (!budget) TT_TRACE("dwrite: CheckTypographicFeature: work limit reached, %zu glyphs unchecked\n", pending.size());
+    return S_OK;
+}

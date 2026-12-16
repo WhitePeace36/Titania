@@ -22,6 +22,7 @@ void load()
     HBF(buffer_add_utf16) HBF(buffer_set_direction) HBF(buffer_set_script) HBF(buffer_set_language) HBF(buffer_set_cluster_level)
     HBF(buffer_set_flags) HBF(buffer_guess_segment_properties) HBF(buffer_get_glyph_infos) HBF(buffer_get_glyph_positions) HBF(shape)
     HBF(language_from_string) HBF(script_from_iso15924_tag) HBF(ot_tag_to_script) HBF(ot_tag_to_language)
+    HBF(ot_tags_from_script_and_language)
     HBF(ot_layout_get_glyph_class) HBF(ot_layout_has_glyph_classes)
 #undef HBF
     api_ok = true;

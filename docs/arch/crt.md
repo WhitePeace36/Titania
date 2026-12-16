@@ -218,8 +218,8 @@ Verified with the real installers: all 16 install (x64 and x86, about 28 s), `do
 and WinForms programs on x64 and x86 (.NET 8 and 9, real NuGet apphosts). What it took in the OS layer: a builtin
 `activeds.dll` (the WiX util custom action imports it, ordinal 3), `icu.dll`'s functions are `__cdecl` (32-bit
 TimeZoneInfo crashed), `LoadLibraryEx` `LOAD_WITH_ALTERED_SEARCH_PATH` ([loader.md](loader.md)), IL-only images in a
-32-bit CoreCLR process. WPF does not run yet: DirectWrite has no `IDWriteTextAnalyzer` (`CreateTextAnalyzer`
-returns E_NOTIMPL; WPF's text layout fails, then the CLR overflows its stack).
+32-bit CoreCLR process. WPF did not run when DirectWrite had no `IDWriteTextAnalyzer` (WPF's text layout failed, then the CLR
+overflowed its stack); it has not been rechecked since the analyzer and `IDWriteTextAnalyzer1/2` landed.
 
 ### .NET assemblies in the global assembly cache
 

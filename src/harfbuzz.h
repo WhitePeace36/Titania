@@ -35,6 +35,7 @@ struct tt_hb_api {
     decltype(&hb_script_from_iso15924_tag) script_from_iso15924_tag;
     decltype(&hb_ot_tag_to_script) ot_tag_to_script;
     decltype(&hb_ot_tag_to_language) ot_tag_to_language;
+    decltype(&hb_ot_tags_from_script_and_language) ot_tags_from_script_and_language;
     decltype(&hb_ot_layout_get_glyph_class) ot_layout_get_glyph_class;
     decltype(&hb_ot_layout_has_glyph_classes) ot_layout_has_glyph_classes;
 };

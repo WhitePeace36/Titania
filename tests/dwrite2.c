@@ -1,7 +1,8 @@
 /* DirectWrite 1 and 2 (Windows 8.1): IDWriteFactory1/2, IDWriteFont1/2 (and 3, which shares 2's IID),
  * IDWriteFontFace1/2, rendering params, font fallback and its builder, color glyph runs. The exact values
  * come from a font built here: a system font's outlines with our own COLR, CPAL, GSUB, kern and gasp
- * tables, also with damaged ones. Uses the SDK headers, so every call checks the vtable order. */
+ * tables, also with damaged ones; IDWriteTextAnalyzer1/2 over our own GSUB, GPOS and BASE. Uses the SDK headers, so every
+ * call checks the vtable order. */
 #define COBJMACROS
 #include <initguid.h>
 #include <stdio.h>
@@ -617,6 +618,438 @@ static void test_analysis(IDWriteFactory2 *f, IDWriteFontFace2 *face)
     CHECK(IDWriteFactory2_CreateGlyphRunAnalysis(f, &run, NULL, 4, 0, 0, 0, 0, 0, &a) == E_OUTOFMEMORY && !a);
 }
 
+/* ---- IDWriteTextAnalyzer1/2: a source with vertical orientation ranges, a sink that records */
+typedef struct { UINT32 pos, len; DWRITE_GLYPH_ORIENTATION_ANGLE angle; UINT8 level; BOOL sideways, rtl; } Orient;
+static Orient o_runs[16]; static int o_count; static HRESULT o_fail; static UINT16 sa_script;
+static UINT32 v_split = 0xFFFFFFFF; static DWRITE_VERTICAL_GLYPH_ORIENTATION v_first, v_second; static UINT8 v_level;
+static HRESULT STDMETHODCALLTYPE s1_qi(IDWriteTextAnalysisSource1 *s, REFIID r, void **o) { (void)r; *o = s; return S_OK; }
+static ULONG STDMETHODCALLTYPE s1_ref(IDWriteTextAnalysisSource1 *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE s1_at(IDWriteTextAnalysisSource1 *s, UINT32 p, const WCHAR **t, UINT32 *n) { (void)s; return src_at(&source, p, t, n); }
+static HRESULT STDMETHODCALLTYPE s1_before(IDWriteTextAnalysisSource1 *s, UINT32 p, const WCHAR **t, UINT32 *n) { (void)s; return src_before(&source, p, t, n); }
+static DWRITE_READING_DIRECTION STDMETHODCALLTYPE s1_dir(IDWriteTextAnalysisSource1 *s) { (void)s; return DWRITE_READING_DIRECTION_TOP_TO_BOTTOM; }
+static HRESULT STDMETHODCALLTYPE s1_loc(IDWriteTextAnalysisSource1 *s, UINT32 p, UINT32 *n, const WCHAR **l) { (void)s; return src_loc(&source, p, n, l); }
+static HRESULT STDMETHODCALLTYPE s1_num(IDWriteTextAnalysisSource1 *s, UINT32 p, UINT32 *n, IDWriteNumberSubstitution **ns) { (void)s; return src_num(&source, p, n, ns); }
+static HRESULT STDMETHODCALLTYPE s1_vert(IDWriteTextAnalysisSource1 *s, UINT32 p, UINT32 *n, DWRITE_VERTICAL_GLYPH_ORIENTATION *o, UINT8 *level)
+{ (void)s; *level = v_level; if (p < v_split) { *n = v_split - p; *o = v_first; } else { *n = src_len - p; *o = v_second; } return S_OK; }
+static IDWriteTextAnalysisSource1Vtbl s1_vtbl = { s1_qi, s1_ref, s1_ref, s1_at, s1_before, s1_dir, s1_loc, s1_num, s1_vert };
+static IDWriteTextAnalysisSource1 source1 = { &s1_vtbl };
+static HRESULT STDMETHODCALLTYPE k_qi(IDWriteTextAnalysisSink1 *s, REFIID r, void **o) { (void)r; *o = s; return S_OK; }
+static ULONG STDMETHODCALLTYPE k_ref(IDWriteTextAnalysisSink1 *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE k_script(IDWriteTextAnalysisSink1 *s, UINT32 p, UINT32 n, const DWRITE_SCRIPT_ANALYSIS *sa) { (void)s; (void)p; (void)n; sa_script = sa->script; return S_OK; }
+static HRESULT STDMETHODCALLTYPE k_breaks(IDWriteTextAnalysisSink1 *s, UINT32 p, UINT32 n, const DWRITE_LINE_BREAKPOINT *b) { (void)s; (void)p; (void)n; (void)b; return S_OK; }
+static HRESULT STDMETHODCALLTYPE k_bidi(IDWriteTextAnalysisSink1 *s, UINT32 p, UINT32 n, UINT8 e, UINT8 r) { (void)s; (void)p; (void)n; (void)e; (void)r; return S_OK; }
+static HRESULT STDMETHODCALLTYPE k_num(IDWriteTextAnalysisSink1 *s, UINT32 p, UINT32 n, IDWriteNumberSubstitution *ns) { (void)s; (void)p; (void)n; (void)ns; return S_OK; }
+static HRESULT STDMETHODCALLTYPE k_orient(IDWriteTextAnalysisSink1 *s, UINT32 p, UINT32 n, DWRITE_GLYPH_ORIENTATION_ANGLE a, UINT8 level, BOOL side, BOOL rtl)
+{ (void)s; if (o_count < 16) { Orient o = { p, n, a, level, side, rtl }; o_runs[o_count++] = o; } return o_fail; }
+static IDWriteTextAnalysisSink1Vtbl k_vtbl = { k_qi, k_ref, k_ref, k_script, k_breaks, k_bidi, k_num, k_orient };
+static IDWriteTextAnalysisSink1 sink1 = { &k_vtbl };
+static DWRITE_SCRIPT_ANALYSIS script_of(IDWriteTextAnalyzer2 *an, const WCHAR *t)
+{
+    DWRITE_SCRIPT_ANALYSIS sa = { 0, DWRITE_SCRIPT_SHAPES_DEFAULT };
+    src_text = t; src_len = (UINT32)wcslen(t); sa_script = 0xFFFF;
+    CHECK(IDWriteTextAnalyzer2_AnalyzeScript(an, (IDWriteTextAnalysisSource *)&source1, 0, src_len, (IDWriteTextAnalysisSink *)&sink1) == S_OK && sa_script != 0xFFFF);
+    sa.script = sa_script;
+    return sa;
+}
+static int orient(IDWriteTextAnalyzer2 *an, const WCHAR *t)
+{
+    src_text = t; src_len = (UINT32)wcslen(t); o_count = 0;
+    HRESULT hr = IDWriteTextAnalyzer2_AnalyzeVerticalGlyphOrientation(an, &source1, 0, src_len, &sink1);
+    return hr == S_OK ? o_count : -1;
+}
+static BOOL is_run(int i, UINT32 pos, UINT32 len, UINT8 level, BOOL side, BOOL rtl)
+{ return o_runs[i].pos == pos && o_runs[i].len == len && o_runs[i].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES && o_runs[i].level == level && o_runs[i].sideways == side && o_runs[i].rtl == rtl; }
+
+/* a font table written front to back; offsets are patched in when their target is placed */
+typedef struct { BYTE b[1024]; UINT n; } Buf;
+static UINT put16(Buf *t, UINT v) { UINT at = t->n; w16(t->b + at, v); t->n += 2; return at; }
+static void puttag(Buf *t, const char *s) { memcpy(t->b + t->n, s, 4); t->n += 4; }
+static void patch(Buf *t, UINT at, UINT v) { w16(t->b + at, v); }
+static void coverage1(Buf *t, UINT16 g) { put16(t, 1); put16(t, 1); put16(t, g); }
+/* GSUB: script latn (default: calt liga smcp; TRK: smcp); liga: single subst of A; smcp: an extension to a
+ * single subst of C..D; calt: a chained context (format 3) with backtrack A and input B */
+static UINT make_gsub(Buf *t)
+{
+    t->n = 0; put16(t, 1); put16(t, 0);
+    UINT o_sl = put16(t, 0), o_fl = put16(t, 0), o_ll = put16(t, 0);
+    UINT sl = t->n; patch(t, o_sl, sl); put16(t, 1); puttag(t, "latn"); UINT o_s = put16(t, 0);
+    UINT s = t->n; patch(t, o_s, s - sl); UINT o_def = put16(t, 0); put16(t, 1); puttag(t, "TRK "); UINT o_trk = put16(t, 0);
+    patch(t, o_def, t->n - s); put16(t, 0); put16(t, 0xFFFF); put16(t, 3); put16(t, 0); put16(t, 1); put16(t, 2);
+    patch(t, o_trk, t->n - s); put16(t, 0); put16(t, 0xFFFF); put16(t, 1); put16(t, 2);
+    static const char *const ft[3] = { "calt", "liga", "smcp" }; static const UINT lk_of[3] = { 2, 0, 1 }; UINT o_f[3], o_l[3];
+    UINT fl = t->n; patch(t, o_fl, fl); put16(t, 3);
+    for (int i = 0; i < 3; i++) { puttag(t, ft[i]); o_f[i] = put16(t, 0); }
+    for (int i = 0; i < 3; i++) { patch(t, o_f[i], t->n - fl); put16(t, 0); put16(t, 1); put16(t, lk_of[i]); }
+    UINT ll = t->n; patch(t, o_ll, ll); put16(t, 3); for (int i = 0; i < 3; i++) o_l[i] = put16(t, 0);
+    UINT lk = t->n; patch(t, o_l[0], lk - ll); put16(t, 1); put16(t, 0); put16(t, 1); UINT o_sub = put16(t, 0);
+    UINT sub = t->n; patch(t, o_sub, sub - lk); put16(t, 1); UINT o_cov = put16(t, 0); put16(t, 1);
+    patch(t, o_cov, t->n - sub); coverage1(t, gA);
+    lk = t->n; patch(t, o_l[1], lk - ll); put16(t, 7); put16(t, 0); put16(t, 1); o_sub = put16(t, 0);
+    UINT ext = t->n; patch(t, o_sub, ext - lk); put16(t, 1); put16(t, 1); put16(t, 0); UINT o_ext = put16(t, 0);
+    sub = t->n; patch(t, o_ext, sub - ext); put16(t, 2); o_cov = put16(t, 0); put16(t, 2); put16(t, gE); put16(t, gV);
+    patch(t, o_cov, t->n - sub); put16(t, 2); put16(t, 1); put16(t, gC); put16(t, gD); put16(t, 0);
+    lk = t->n; patch(t, o_l[2], lk - ll); put16(t, 6); put16(t, 0); put16(t, 1); o_sub = put16(t, 0);
+    sub = t->n; patch(t, o_sub, sub - lk); put16(t, 3); put16(t, 1); UINT o_bc = put16(t, 0); put16(t, 1); UINT o_ic = put16(t, 0); put16(t, 0); put16(t, 0);
+    patch(t, o_bc, t->n - sub); coverage1(t, gA);
+    patch(t, o_ic, t->n - sub); coverage1(t, gB);
+    return t->n;
+}
+/* GPOS: script DFLT only, kern: a pair adjustment of V with A */
+static UINT make_gpos(Buf *t)
+{
+    t->n = 0; put16(t, 1); put16(t, 0);
+    UINT o_sl = put16(t, 0), o_fl = put16(t, 0), o_ll = put16(t, 0);
+    UINT sl = t->n; patch(t, o_sl, sl); put16(t, 1); puttag(t, "DFLT"); UINT o_s = put16(t, 0);
+    UINT s = t->n; patch(t, o_s, s - sl); put16(t, 4); put16(t, 0);
+    put16(t, 0); put16(t, 0xFFFF); put16(t, 1); put16(t, 0);
+    UINT fl = t->n; patch(t, o_fl, fl); put16(t, 1); puttag(t, "kern"); UINT o_f = put16(t, 0);
+    patch(t, o_f, t->n - fl); put16(t, 0); put16(t, 1); put16(t, 0);
+    UINT ll = t->n; patch(t, o_ll, ll); put16(t, 1); UINT o_l = put16(t, 0);
+    UINT lk = t->n; patch(t, o_l, lk - ll); put16(t, 2); put16(t, 0); put16(t, 1); UINT o_sub = put16(t, 0);
+    UINT sub = t->n; patch(t, o_sub, sub - lk); put16(t, 1); UINT o_cov = put16(t, 0); put16(t, 4); put16(t, 0); put16(t, 1); UINT o_ps = put16(t, 0);
+    patch(t, o_ps, t->n - sub); put16(t, 1); put16(t, gA); put16(t, 0x10000 - 100);
+    patch(t, o_cov, t->n - sub); coverage1(t, gV);
+    return t->n;
+}
+/* BASE: horizontal latn hang 1400 ideo -300 idtp 1700 romn 0, extents -500..2000 (TRK: -600..2100);
+ * vertical DFLT ideo 0 idtp 1000 romn 120 */
+static void base_axis(Buf *t, UINT o_axis, const char *script, const char *const *tags, const int *v, int n, const int *mm, const int *trk)
+{
+    UINT ax = t->n; patch(t, o_axis, ax); UINT o_tl = put16(t, 0), o_bsl = put16(t, 0);
+    patch(t, o_tl, t->n - ax); put16(t, (UINT)n); for (int i = 0; i < n; i++) puttag(t, tags[i]);
+    UINT bsl = t->n; patch(t, o_bsl, bsl - ax); put16(t, 1); puttag(t, script); UINT o_bs = put16(t, 0);
+    UINT bs = t->n; patch(t, o_bs, bs - bsl); UINT o_bv = put16(t, 0), o_mm = put16(t, 0), o_lmm = 0;
+    put16(t, trk ? 1 : 0); if (trk) { puttag(t, "TRK "); o_lmm = put16(t, 0); }
+    UINT bv = t->n; patch(t, o_bv, bv - bs); put16(t, 0); put16(t, (UINT)n); UINT o_c[8];
+    for (int i = 0; i < n; i++) o_c[i] = put16(t, 0);
+    for (int i = 0; i < n; i++) { patch(t, o_c[i], t->n - bv); put16(t, 1); put16(t, (UINT)v[i] & 0xFFFF); }
+    for (int k = 0; k < 2; k++) {
+        const int *e = k ? trk : mm;
+        if (!e) continue;
+        UINT m = t->n; patch(t, k ? o_lmm : o_mm, m - bs); UINT o_min = put16(t, 0), o_max = put16(t, 0); put16(t, 0);
+        patch(t, o_min, t->n - m); put16(t, 1); put16(t, (UINT)e[0] & 0xFFFF);
+        patch(t, o_max, t->n - m); put16(t, 1); put16(t, (UINT)e[1] & 0xFFFF);
+    }
+}
+static UINT make_base(Buf *t)
+{
+    static const char *const ht[4] = { "hang", "ideo", "idtp", "romn" }, *const vt[3] = { "ideo", "idtp", "romn" };
+    static const int hv[4] = { 1400, -300, 1700, 0 }, vv[3] = { 0, 1000, 120 }, mm[2] = { -500, 2000 }, trk[2] = { -600, 2100 };
+    t->n = 0; put16(t, 1); put16(t, 0); UINT o_h = put16(t, 0), o_v = put16(t, 0);
+    base_axis(t, o_h, "latn", ht, hv, 4, mm, trk);
+    base_axis(t, o_v, "DFLT", vt, vv, 3, NULL, NULL);
+    return t->n;
+}
+/* the font with a cmap of one character, mapped to V */
+static IDWriteFontFace *cmap_face(IDWriteFactory2 *f, const BYTE *src, UINT64 size, UINT32 cp, BYTE **bytes)
+{
+    BYTE cmap[12 + 28]; memset(cmap, 0, sizeof cmap);
+    w16(cmap + 2, 1); w16(cmap + 4, 3); w16(cmap + 6, 10); w32(cmap + 8, 12);   /* Windows, UCS-4: format 12, one group */
+    w16(cmap + 12, 12); w32(cmap + 16, 28); w32(cmap + 24, 1); w32(cmap + 28, cp); w32(cmap + 32, cp); w32(cmap + 36, gV);
+    Table t = { "cmap", cmap, sizeof cmap, 0 }; UINT n;
+    *bytes = build_font(src, size, &t, 1, &n);
+    return (IDWriteFontFace *)memory_face(f, *bytes, n, DWRITE_FONT_SIMULATIONS_NONE);
+}
+static BOOL close_to(FLOAT a, FLOAT b) { return fabsf(a - b) < 1e-3f; }
+static BOOL is_matrix(const DWRITE_MATRIX *m, FLOAT a, FLOAT b, FLOAT c, FLOAT d, FLOAT dx, FLOAT dy)
+{ return m->m11 == a && m->m12 == b && m->m21 == c && m->m22 == d && m->dx == dx && m->dy == dy; }
+
+static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWriteFontFace2 *plain, BOOL hb)
+{
+    IDWriteTextAnalyzer *a0 = NULL; IDWriteTextAnalyzer1 *a1 = NULL; IDWriteTextAnalyzer2 *an = NULL;
+    CHECK(IDWriteFactory2_CreateTextAnalyzer(f, &a0) == S_OK && a0);
+    if (!a0) return;
+    CHECK(IDWriteTextAnalyzer_QueryInterface(a0, &IID_IDWriteTextAnalyzer1, (void **)&a1) == S_OK && (void *)a1 == (void *)a0);
+    CHECK(IDWriteTextAnalyzer_QueryInterface(a0, &IID_IDWriteTextAnalyzer2, (void **)&an) == S_OK && (void *)an == (void *)a0);
+    if (!an) { IDWriteTextAnalyzer_Release(a0); return; }
+    DWRITE_SCRIPT_ANALYSIS latn = script_of(an, L"a"), arab = script_of(an, L"\x0627"), hani = script_of(an, L"\x4E00"), zyyy = script_of(an, L" ");
+    DWRITE_SCRIPT_ANALYSIS bogus = { 0xFFFF, DWRITE_SCRIPT_SHAPES_DEFAULT };
+
+    /* script properties */
+    DWRITE_SCRIPT_PROPERTIES p;
+    CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, latn, &p) == S_OK && p.isoScriptCode == 0x6e74614c && p.isoScriptNumber == 215 && p.clusterLookahead == 1
+          && p.justificationCharacter == 0x20 && p.usesWordDividers && p.isDiscreteWriting && !p.restrictCaretToClusters && !p.isConnectedWriting && !p.isBlockWriting);
+    CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, arab, &p) == S_OK && p.isoScriptCode == 0x62617241 && p.isoScriptNumber == 160 && p.clusterLookahead == 8
+          && p.justificationCharacter == 0x0640 && p.isConnectedWriting && p.isCursiveWriting && p.usesWordDividers && !p.isDiscreteWriting);
+    CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, hani, &p) == S_OK && p.isoScriptNumber == 500 && p.isDiscreteWriting && p.isBlockWriting && !p.usesWordDividers);
+    CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, zyyy, &p) == S_OK && p.isoScriptCode == 0x7979795a && p.isoScriptNumber == 998);
+    CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, bogus, &p) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer1_GetScriptProperties(a1, latn, NULL) == E_INVALIDARG);
+
+    /* text complexity: a run of simple characters, or of not simple ones */
+    BOOL simple = 2; UINT32 nread = 99; UINT16 gl[8];
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"ABC", 3, (IDWriteFontFace *)plain, &simple, &nread, gl) == S_OK && simple && nread == 3
+          && gl[0] == gA && gl[1] == gB && gl[2] == gC);
+    memset(gl, 0xEE, sizeof gl);
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"AB\x0627" L"C", 4, (IDWriteFontFace *)plain, &simple, &nread, gl) == S_OK && !simple && nread == 3 && gl[0] == 0xEEEE);
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"\x0627" L"B", 2, (IDWriteFontFace *)plain, &simple, &nread, NULL) == S_OK && !simple && nread == 1);
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"A\xD83D\xDE00", 3, (IDWriteFontFace *)plain, &simple, &nread, NULL) == S_OK && !simple && nread == 3);
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"A\x200F" L"B", 3, (IDWriteFontFace *)plain, &simple, &nread, NULL) == S_OK && !simple && nread == 2);
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"A\0B", 3, (IDWriteFontFace *)plain, &simple, &nread, NULL) == S_OK && simple && nread == 1);
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"A", 0, (IDWriteFontFace *)plain, &simple, &nread, NULL) == S_OK && simple && nread == 0);
+    simple = 2; nread = 99;
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"A", 1, NULL, &simple, &nread, NULL) == E_INVALIDARG && !simple && !nread);
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, NULL, 1, (IDWriteFontFace *)plain, &simple, &nread, NULL) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer1_GetTextComplexity(a1, L"A", 1, (IDWriteFontFace *)plain, NULL, &nread, NULL) == E_INVALIDARG);
+
+    /* orientation transforms: sideways turns a quarter further, the origin stays put */
+    DWRITE_MATRIX m;
+    CHECK(IDWriteTextAnalyzer1_GetGlyphOrientationTransform(a1, DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES, FALSE, &m) == S_OK && is_matrix(&m, 1, 0, 0, 1, 0, 0));
+    CHECK(IDWriteTextAnalyzer1_GetGlyphOrientationTransform(a1, DWRITE_GLYPH_ORIENTATION_ANGLE_90_DEGREES, FALSE, &m) == S_OK && is_matrix(&m, 0, 1, -1, 0, 0, 0));
+    CHECK(IDWriteTextAnalyzer1_GetGlyphOrientationTransform(a1, DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES, TRUE, &m) == S_OK && is_matrix(&m, 0, 1, -1, 0, 0, 0));
+    CHECK(IDWriteTextAnalyzer1_GetGlyphOrientationTransform(a1, DWRITE_GLYPH_ORIENTATION_ANGLE_180_DEGREES, FALSE, &m) == S_OK && is_matrix(&m, -1, 0, 0, -1, 0, 0));
+    CHECK(IDWriteTextAnalyzer1_GetGlyphOrientationTransform(a1, DWRITE_GLYPH_ORIENTATION_ANGLE_270_DEGREES, TRUE, &m) == S_OK && is_matrix(&m, 1, 0, 0, 1, 0, 0));
+    m.m11 = 5;
+    CHECK(IDWriteTextAnalyzer1_GetGlyphOrientationTransform(a1, 4, FALSE, &m) == E_INVALIDARG && is_matrix(&m, 0, 0, 0, 0, 0, 0));
+    CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_90_DEGREES, FALSE, 10, 20, &m) == S_OK && is_matrix(&m, 0, 1, -1, 0, 30, 10));
+    CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES, FALSE, 10, 20, &m) == S_OK && is_matrix(&m, 1, 0, 0, 1, 0, 0));
+    CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_0_DEGREES, FALSE, 10, 20, NULL) == E_INVALIDARG);
+    /* no turn, no shift: an unusable origin does not leak NaN into an upright glyph's matrix */
+    CHECK(IDWriteTextAnalyzer2_GetGlyphOrientationTransform(an, DWRITE_GLYPH_ORIENTATION_ANGLE_270_DEGREES, TRUE, INFINITY, NAN, &m) == S_OK && is_matrix(&m, 1, 0, 0, 1, 0, 0));
+
+    /* vertical orientation: R characters lie sideways, the rest stand; STACKED stands; upright runs read left to right */
+    v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT; v_split = 0xFFFFFFFF; v_level = 0; o_fail = S_OK;
+    CHECK(orient(an, L"a\x4E00" L"bc") == 3 && is_run(0, 0, 1, 0, TRUE, FALSE) && is_run(1, 1, 1, 0, FALSE, FALSE) && is_run(2, 2, 2, 0, TRUE, FALSE));
+    CHECK(orient(an, L"\xD840\xDC00" L"a") == 2 && is_run(0, 0, 2, 0, FALSE, FALSE) && is_run(1, 2, 1, 0, TRUE, FALSE));
+    v_level = 1;
+    CHECK(orient(an, L"a\x4E00") == 2 && is_run(0, 0, 1, 1, TRUE, TRUE) && is_run(1, 1, 1, 2, FALSE, FALSE));
+    v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED;
+    CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, 2, FALSE, FALSE));
+    v_first = DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT; v_split = 1; v_level = 0;
+    CHECK(orient(an, L"ab") == 2 && is_run(0, 0, 1, 0, TRUE, FALSE) && is_run(1, 1, 1, 0, FALSE, FALSE));
+    v_split = 0xFFFFFFFF; o_fail = E_FAIL; src_text = L"a\x4E00"; src_len = 2; o_count = 0;
+    CHECK(IDWriteTextAnalyzer2_AnalyzeVerticalGlyphOrientation(an, &source1, 0, 2, &sink1) == E_FAIL && o_count == 1);
+    o_fail = S_OK; o_count = 0;
+    CHECK(IDWriteTextAnalyzer2_AnalyzeVerticalGlyphOrientation(an, &source1, 0, 0, &sink1) == S_OK && !o_count);
+    CHECK(IDWriteTextAnalyzer2_AnalyzeVerticalGlyphOrientation(an, NULL, 0, 2, &sink1) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer2_AnalyzeVerticalGlyphOrientation(an, &source1, 0, 2, NULL) == E_INVALIDARG);
+
+    /* character spacing: per cluster; zero-width glyphs keep their advance and their place */
+    UINT16 cl3[3] = { 0, 1, 2 }, cl2[2] = { 0, 0 }; FLOAT adv[3] = { 10, 20, 30 }, oadv[3];
+    DWRITE_GLYPH_OFFSET off[3] = { { 0, 0 }, { 0, 0 }, { 0, 0 } }, ooff[3]; DWRITE_SHAPING_GLYPH_PROPERTIES gp[3]; memset(gp, 0, sizeof gp);
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, 2, 3, 0, 3, 3, cl3, adv, off, gp, oadv, ooff) == S_OK
+          && oadv[0] == 15 && oadv[1] == 25 && oadv[2] == 35 && ooff[0].advanceOffset == 2 && ooff[2].advanceOffset == 2);
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, -2, -3, 0, 3, 3, cl3, adv, off, gp, oadv, ooff) == S_OK && oadv[0] == 5 && ooff[0].advanceOffset == -2);
+    /* the minimum advance comes back on the trimmed side, half each when both or none were trimmed */
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, -4, -4, 10, 1, 1, cl3, adv, off, gp, oadv, ooff) == S_OK && oadv[0] == 10 && ooff[0].advanceOffset == 0);
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, -4, 0, 10, 1, 1, cl3, adv, off, gp, oadv, ooff) == S_OK && oadv[0] == 10 && ooff[0].advanceOffset == 0);
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, 0, -4, 10, 1, 1, cl3, adv, off, gp, oadv, ooff) == S_OK && oadv[0] == 10 && ooff[0].advanceOffset == 0);
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, 0, 0, 20, 1, 1, cl3, adv, off, gp, oadv, ooff) == S_OK && oadv[0] == 20 && ooff[0].advanceOffset == 5);
+    FLOAT adv2[2] = { 10, 0 }; DWRITE_GLYPH_OFFSET off2[2] = { { 0, 0 }, { -3, 1 } }; gp[1].isZeroWidthSpace = 1;
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, 2, 3, 0, 2, 2, cl2, adv2, off2, gp, adv2, off2) == S_OK   /* in place */
+          && adv2[0] == 15 && adv2[1] == 0 && off2[0].advanceOffset == 2 && off2[1].advanceOffset == -6 && off2[1].ascenderOffset == 1);
+    oadv[0] = 7;
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, 1, 1, -1, 3, 3, cl3, adv, off, gp, oadv, ooff) == E_INVALIDARG && oadv[0] == 0);
+    UINT16 badcl[3] = { 0, 2, 1 };
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, 1, 1, 0, 3, 3, badcl, adv, off, gp, oadv, ooff) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, 1, 1, 0, 3, 3, NULL, adv, off, gp, oadv, ooff) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer1_ApplyCharacterSpacing(a1, 1, 1, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL) == S_OK);
+
+    /* a font with our own GSUB, GPOS and BASE */
+    static Buf gsub, gpos, base;
+    Table add[3] = { { "GSUB", gsub.b, make_gsub(&gsub), 0 }, { "GPOS", gpos.b, make_gpos(&gpos), 0 }, { "BASE", base.b, make_base(&base), 0 } };
+    UINT n = 0; BYTE *made = build_font(src, size, add, 3, &n);
+    IDWriteFontFace2 *face2 = memory_face(f, made, n, DWRITE_FONT_SIMULATIONS_NONE);
+    IDWriteFontFace *face = (IDWriteFontFace *)face2;
+    CHECK(face != NULL);
+    if (face) {
+        /* baselines: the BASE table, y-down for horizontal ones */
+        INT32 c = 7; BOOL ex = 7; DWRITE_FONT_METRICS fm; IDWriteFontFace_GetMetrics(face, &fm);
+#define BL(b, v, sim, sa, loc, want, wex) (c = 7, ex = 7, IDWriteTextAnalyzer1_GetBaseline(a1, face, b, v, sim, sa, loc, &c, &ex) == S_OK && c == (want) && ex == (wex))
+        CHECK(BL(DWRITE_BASELINE_ROMAN, FALSE, FALSE, latn, NULL, 0, TRUE));
+        CHECK(BL(DWRITE_BASELINE_DEFAULT, FALSE, FALSE, latn, NULL, 0, TRUE));
+        CHECK(BL(DWRITE_BASELINE_HANGING, FALSE, FALSE, latn, NULL, -1400, TRUE));
+        CHECK(BL(DWRITE_BASELINE_IDEOGRAPHIC_BOTTOM, FALSE, FALSE, latn, NULL, 300, TRUE));
+        CHECK(BL(DWRITE_BASELINE_IDEOGRAPHIC_TOP, FALSE, FALSE, latn, NULL, -1700, TRUE));
+        CHECK(BL(DWRITE_BASELINE_CENTRAL, FALSE, FALSE, latn, NULL, -700, TRUE));
+        CHECK(BL(DWRITE_BASELINE_MINIMUM, FALSE, FALSE, latn, NULL, 500, TRUE));
+        CHECK(BL(DWRITE_BASELINE_MAXIMUM, FALSE, FALSE, latn, L"en-US", -2000, TRUE));
+        if (hb) CHECK(BL(DWRITE_BASELINE_MAXIMUM, FALSE, FALSE, latn, L"tr-TR", -2100, TRUE) && BL(DWRITE_BASELINE_MINIMUM, FALSE, FALSE, latn, L"tr-TR", 600, TRUE));
+        /* not in the table: simulated from the metrics when allowed, never "exists" */
+        CHECK(BL(DWRITE_BASELINE_MATH, FALSE, FALSE, latn, NULL, 0, FALSE));
+        CHECK(BL(DWRITE_BASELINE_MATH, FALSE, TRUE, latn, NULL, -(fm.ascent + fm.descent) / 2, FALSE));
+        /* vertical: the arab script falls back to DFLT, values as stored */
+        CHECK(BL(DWRITE_BASELINE_DEFAULT, TRUE, FALSE, arab, NULL, 500, TRUE));
+        CHECK(BL(DWRITE_BASELINE_ROMAN, TRUE, FALSE, arab, NULL, 120, TRUE));
+        CHECK(BL(DWRITE_BASELINE_IDEOGRAPHIC_TOP, TRUE, FALSE, arab, NULL, 1000, TRUE));
+        CHECK(BL(DWRITE_BASELINE_HANGING, TRUE, TRUE, arab, NULL, fm.capHeight * 6 / 7 + fm.descent, FALSE));
+        CHECK(BL(DWRITE_BASELINE_MINIMUM, TRUE, FALSE, arab, NULL, 0, FALSE));   /* no extents for vertical DFLT */
+        /* the plain face has no BASE table */
+        c = 7; ex = 7;
+        CHECK(IDWriteTextAnalyzer1_GetBaseline(a1, (IDWriteFontFace *)plain, DWRITE_BASELINE_IDEOGRAPHIC_TOP, FALSE, TRUE, latn, NULL, &c, &ex) == S_OK && !ex && c == -(INT32)fm.ascent);
+        c = 7; ex = 7;
+        CHECK(IDWriteTextAnalyzer1_GetBaseline(a1, face, 9, FALSE, TRUE, latn, NULL, &c, &ex) == E_INVALIDARG && !c && !ex);
+        CHECK(IDWriteTextAnalyzer1_GetBaseline(a1, NULL, DWRITE_BASELINE_ROMAN, FALSE, TRUE, latn, NULL, &c, &ex) == E_INVALIDARG);
+        CHECK(IDWriteTextAnalyzer1_GetBaseline(a1, face, DWRITE_BASELINE_ROMAN, FALSE, TRUE, bogus, NULL, &c, &ex) == E_INVALIDARG);
+        CHECK(IDWriteTextAnalyzer1_GetBaseline(a1, face, DWRITE_BASELINE_ROMAN, FALSE, TRUE, latn, NULL, NULL, &ex) == E_INVALIDARG);
+#undef BL
+
+        /* typographic features: GSUB's and GPOS' for the script (arab falls back to latn, GPOS to DFLT), sorted */
+        UINT32 nt = 99; DWRITE_FONT_FEATURE_TAG tags[8];
+        CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, face, latn, NULL, 8, &nt, tags) == S_OK && nt == 4 && tags[0] == DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES
+              && tags[1] == DWRITE_FONT_FEATURE_TAG_KERNING && tags[2] == DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES && tags[3] == DWRITE_FONT_FEATURE_TAG_SMALL_CAPITALS);
+        CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, face, arab, L"en-US", 8, &nt, tags) == S_OK && nt == 4);
+        nt = 99; tags[0] = 0;
+        CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, face, latn, NULL, 3, &nt, tags) == E_NOT_SUFFICIENT_BUFFER && nt == 4 && !tags[0]);
+        if (hb) CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, face, latn, L"tr-TR", 8, &nt, tags) == S_OK && nt == 2
+                      && tags[0] == DWRITE_FONT_FEATURE_TAG_KERNING && tags[1] == DWRITE_FONT_FEATURE_TAG_SMALL_CAPITALS);
+        CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, (IDWriteFontFace *)plain, latn, NULL, 8, &nt, tags) == S_OK && nt == 0);
+        CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, face, latn, NULL, 8, NULL, tags) == E_INVALIDARG);
+        CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, face, latn, NULL, 8, &nt, NULL) == E_INVALIDARG);
+        CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, NULL, latn, NULL, 8, &nt, tags) == E_INVALIDARG);
+        CHECK(IDWriteTextAnalyzer2_GetTypographicFeatures(an, face, bogus, NULL, 8, &nt, tags) == E_INVALIDARG);
+
+        /* a feature applies to the glyphs its lookups cover: extensions, format 2 ranges, a chained context's input */
+        UINT16 g3[3]; UINT8 ap[3];
+#define CF(tag, loc, x, y, z, a, b, cc) (g3[0] = x, g3[1] = y, g3[2] = z, memset(ap, 7, 3), \
+        IDWriteTextAnalyzer2_CheckTypographicFeature(an, face, latn, loc, tag, 3, g3, ap) == S_OK && ap[0] == (a) && ap[1] == (b) && ap[2] == (cc))
+        CHECK(CF(DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, NULL, gA, gB, gC, 1, 0, 0));
+        CHECK(CF(DWRITE_FONT_FEATURE_TAG_SMALL_CAPITALS, NULL, gC, gD, gE, 1, 1, 0));
+        CHECK(CF(DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, NULL, gA, gB, gC, 0, 1, 0));
+        CHECK(CF(DWRITE_FONT_FEATURE_TAG_KERNING, NULL, gV, gA, gV, 1, 0, 1));
+        CHECK(CF(DWRITE_FONT_FEATURE_TAG_SWASH, NULL, gA, gB, gC, 0, 0, 0));
+        if (hb) CHECK(CF(DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, L"tr-TR", gA, gB, gC, 0, 0, 0) && CF(DWRITE_FONT_FEATURE_TAG_SMALL_CAPITALS, L"tr-TR", gC, gD, gE, 1, 1, 0));
+#undef CF
+        CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(an, face, latn, NULL, DWRITE_FONT_FEATURE_TAG_KERNING, 0, NULL, NULL) == S_OK);
+        CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(an, face, latn, NULL, DWRITE_FONT_FEATURE_TAG_KERNING, 3, NULL, ap) == E_INVALIDARG);
+        CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(an, face, latn, NULL, DWRITE_FONT_FEATURE_TAG_KERNING, 3, g3, NULL) == E_INVALIDARG);
+        CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(an, NULL, latn, NULL, DWRITE_FONT_FEATURE_TAG_KERNING, 3, g3, ap) == E_INVALIDARG);
+
+        /* damaged tables: any answer, no crash and no endless loop */
+        UINT seed = 4242; ULONGLONG t0 = GetTickCount64();
+        for (int i = 0; i < 300; i++) {
+            Table t[3]; BYTE *bad[3];
+            for (int k = 0; k < 3; k++) { t[k] = add[k]; bad[k] = malloc(t[k].n); memcpy(bad[k], t[k].p, t[k].n); t[k].p = bad[k]; }
+            for (int k = 0; k < 1 + i % 5; k++) {
+                seed = seed * 1103515245 + 12345; int w = (int)(seed >> 16) % 3;
+                seed = seed * 1103515245 + 12345; UINT at = (seed >> 16) % t[w].n;
+                seed = seed * 1103515245 + 12345; bad[w][at] = (i & 1) ? 0xFF : (BYTE)(seed >> 16);
+            }
+            if (i % 7 == 0) t[(i / 7) % 3].n /= 2;
+            UINT bn; BYTE *b = build_font(src, size, t, 3, &bn);
+            IDWriteFontFace *bf = (IDWriteFontFace *)memory_face(f, b, bn, DWRITE_FONT_SIMULATIONS_NONE);
+            if (bf) {
+                UINT16 gg[4] = { gA, gB, gC, gV }; UINT8 aa[4];
+                for (int bl = 0; bl <= 8; bl++) { IDWriteTextAnalyzer1_GetBaseline(a1, bf, bl, FALSE, TRUE, latn, L"tr-TR", &c, &ex); IDWriteTextAnalyzer1_GetBaseline(a1, bf, bl, TRUE, FALSE, latn, NULL, &c, &ex); }
+                IDWriteTextAnalyzer2_GetTypographicFeatures(an, bf, latn, L"tr-TR", 8, &nt, tags);
+                IDWriteTextAnalyzer2_CheckTypographicFeature(an, bf, latn, NULL, DWRITE_FONT_FEATURE_TAG_SMALL_CAPITALS, 4, gg, aa);
+                IDWriteTextAnalyzer2_CheckTypographicFeature(an, bf, latn, NULL, DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, 4, gg, aa);
+                IDWriteFontFace_Release(bf);
+            }
+            free(b); for (int k = 0; k < 3; k++) free(bad[k]);
+        }
+        CHECK(GetTickCount64() - t0 < 20000);
+
+        /* a GSUB that repeats itself: smcp lists 30000 lookups, all the same lookup of 30000 copies of one
+         * subtable covering A. 4095 A and one glyph it misses: the work stays bounded, the answer right */
+        {
+            enum { R = 30000 };
+            UINT fl = 10 + 14 + 6 + 8, ll = fl + 8 + 4 + 2 * R, lk = ll + 2 + 2 * R, sub = lk + 6 + 2 * R, n = sub + 6 + 6;
+            BYTE *g = calloc(1, n);
+            w16(g, 1); w16(g + 4, 10); w16(g + 6, fl); w16(g + 8, ll);
+            w16(g + 10, 1); memcpy(g + 12, "latn", 4); w16(g + 16, 8);                   /* ScriptList */
+            w16(g + 18, 4); w16(g + 20, 0);                                                /* Script: default LangSys */
+            w16(g + 22, 0); w16(g + 24, 0xFFFF); w16(g + 26, 1); w16(g + 28, 0);           /* LangSys: feature 0 */
+            w16(g + fl, 1); memcpy(g + fl + 2, "smcp", 4); w16(g + fl + 6, 8);             /* FeatureList */
+            w16(g + fl + 10, R); for (UINT i = 0; i < R; i++) w16(g + fl + 12 + 2 * i, i); /* Feature: lookups 0..R-1 */
+            w16(g + ll, R); for (UINT i = 0; i < R; i++) w16(g + ll + 2 + 2 * i, lk - ll);  /* LookupList: all one lookup */
+            w16(g + lk, 1); w16(g + lk + 4, R); for (UINT i = 0; i < R; i++) w16(g + lk + 6 + 2 * i, sub - lk);
+            w16(g + sub, 1); w16(g + sub + 2, 6); w16(g + sub + 6, 1); w16(g + sub + 8, 1); w16(g + sub + 10, gA);
+            Table t = { "GSUB", g, n, 0 }; UINT bn; BYTE *b = build_font(src, size, &t, 1, &bn);
+            IDWriteFontFace *rf = (IDWriteFontFace *)memory_face(f, b, bn, DWRITE_FONT_SIMULATIONS_NONE);
+            CHECK(rf != NULL);
+            if (rf) {
+                static UINT16 gg[4096]; static UINT8 aa[4096];
+                for (int i = 0; i < 4096; i++) gg[i] = gA;
+                gg[4095] = 0;
+                ULONGLONG t1 = GetTickCount64();
+                CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(an, rf, latn, NULL, DWRITE_FONT_FEATURE_TAG_SMALL_CAPITALS, 4096, gg, aa) == S_OK);
+                CHECK(GetTickCount64() - t1 < 5000);
+                CHECK(aa[0] == 1 && aa[4094] == 1 && aa[4095] == 0);
+                IDWriteFontFace_Release(rf);
+            }
+            free(b); free(g);
+        }
+        IDWriteFontFace2_Release(face2);
+    }
+    free(made);
+
+    /* justification opportunities from the glyph classes: blanks first, then letters (scripts with word dividers) */
+    DWRITE_SHAPING_GLYPH_PROPERTIES jp[4]; memset(jp, 0, sizeof jp);
+    jp[0].isClusterStart = 1; jp[0].justification = 2;   /* SCRIPT_JUSTIFY_CHARACTER */
+    jp[1].isClusterStart = 1; jp[1].justification = 4;   /* BLANK */
+    jp[2].isClusterStart = 1; jp[2].justification = 2;
+    jp[3].isZeroWidthSpace = 1; jp[3].isDiacritic = 1; jp[3].justification = 5;   /* DIACRITIC */
+    DWRITE_JUSTIFICATION_OPPORTUNITY jo[4]; memset(jo, 0xCC, sizeof jo);
+    CHECK(IDWriteTextAnalyzer1_GetJustificationOpportunities(a1, (IDWriteFontFace *)plain, 20, latn, 4, 4, L"a bx", NULL, jp, jo) == S_OK);
+    CHECK(jo[0].expansionMaximum == 1 && jo[0].expansionPriority == 1 && jo[0].compressionMaximum == 0 && jo[0].allowResidualExpansion && jo[0].applyToTrailingEdge && !jo[0].applyToLeadingEdge);
+    CHECK(jo[1].expansionMaximum == 20 && jo[1].compressionMaximum == 2 && jo[1].expansionPriority == 2 && jo[1].compressionPriority == 2 && jo[1].allowResidualExpansion && !jo[1].allowResidualCompression);
+    CHECK(jo[3].expansionMaximum == 0 && jo[3].expansionPriority == 0 && !jo[3].applyToTrailingEdge && !jo[3].allowResidualExpansion);
+    CHECK(IDWriteTextAnalyzer1_GetJustificationOpportunities(a1, (IDWriteFontFace *)plain, 20, hani, 1, 1, L"\x4E00", NULL, jp, jo) == S_OK && jo[0].expansionMaximum == 10 && jo[0].expansionPriority == 2);
+    CHECK(IDWriteTextAnalyzer1_GetJustificationOpportunities(a1, (IDWriteFontFace *)plain, 20, latn, 4, 4, NULL, NULL, NULL, jo) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer1_GetJustificationOpportunities(a1, (IDWriteFontFace *)plain, 20, bogus, 4, 4, NULL, NULL, jp, jo) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer1_GetJustificationOpportunities(a1, (IDWriteFontFace *)plain, 20, latn, 0, 0, NULL, NULL, NULL, NULL) == S_OK);
+    /* connected scripts: the join before a kashida-class glyph stretches first */
+    DWRITE_SHAPING_GLYPH_PROPERTIES ap3[3]; memset(ap3, 0, sizeof ap3);
+    for (int i = 0; i < 3; i++) ap3[i].isClusterStart = 1;
+    ap3[1].justification = 7; ap3[2].justification = 1;   /* SCRIPT_JUSTIFY_ARABIC_NORMAL, ARABIC_BLANK */
+    CHECK(IDWriteTextAnalyzer1_GetJustificationOpportunities(a1, (IDWriteFontFace *)plain, 20, arab, 3, 3, L"\x0628\x0628 ", NULL, ap3, jo) == S_OK
+          && jo[0].expansionPriority == 3 && jo[0].expansionMaximum == 20 && jo[0].applyToTrailingEdge && jo[1].expansionPriority == 0 && jo[2].expansionPriority == 2);
+
+    /* spreading: blanks, then letters, then what is left over every residual glyph */
+    CHECK(IDWriteTextAnalyzer1_GetJustificationOpportunities(a1, (IDWriteFontFace *)plain, 20, latn, 4, 4, L"a bx", NULL, jp, jo) == S_OK);
+    FLOAT ja[4] = { 10, 5, 10, 0 }, jout[4]; DWRITE_GLYPH_OFFSET joff[4], joffo[4]; memset(joff, 0, sizeof joff);
+    CHECK(IDWriteTextAnalyzer1_JustifyGlyphAdvances(a1, 30, 4, jo, ja, joff, jout, joffo) == S_OK && close_to(jout[0], 10) && close_to(jout[1], 10) && close_to(jout[2], 10) && jout[3] == 0);
+    CHECK(IDWriteTextAnalyzer1_JustifyGlyphAdvances(a1, 50, 4, jo, ja, joff, jout, joffo) == S_OK && close_to(jout[0], 12) && close_to(jout[1], 26) && close_to(jout[2], 12) && jout[3] == 0
+          && joffo[0].advanceOffset == 0);
+    CHECK(IDWriteTextAnalyzer1_JustifyGlyphAdvances(a1, 24, 4, jo, ja, joff, jout, joffo) == S_OK && close_to(jout[1], 4) && close_to(jout[0], 10));
+    CHECK(IDWriteTextAnalyzer1_JustifyGlyphAdvances(a1, 10, 4, jo, ja, joff, jout, joffo) == S_OK && close_to(jout[1], 3) && close_to(jout[0], 10));   /* no residual compression */
+    /* minimums first, leading edges move the glyph */
+    DWRITE_JUSTIFICATION_OPPORTUNITY lj[2]; memset(lj, 0, sizeof lj);
+    lj[0].expansionMinimum = 3; lj[0].expansionMaximum = 3; lj[0].applyToLeadingEdge = 1;
+    lj[1].expansionMaximum = 8; lj[1].expansionPriority = 1; lj[1].applyToLeadingEdge = 1; lj[1].applyToTrailingEdge = 1;
+    CHECK(IDWriteTextAnalyzer1_JustifyGlyphAdvances(a1, 26, 2, lj, ja, joff, jout, joffo) == S_OK && close_to(jout[0], 13) && close_to(joffo[0].advanceOffset, 3)
+          && close_to(jout[1], 13) && close_to(joffo[1].advanceOffset, 4));
+    memcpy(jout, ja, sizeof ja); memcpy(joffo, joff, sizeof joff);
+    CHECK(IDWriteTextAnalyzer1_JustifyGlyphAdvances(a1, 50, 4, jo, jout, joffo, jout, joffo) == S_OK && close_to(jout[0], 12) && close_to(jout[1], 26));   /* in place */
+    CHECK(IDWriteTextAnalyzer1_JustifyGlyphAdvances(a1, 50, 4, NULL, ja, joff, jout, joffo) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer1_JustifyGlyphAdvances(a1, 50, 0, NULL, NULL, NULL, NULL, NULL) == S_OK);
+
+    /* justified glyphs: a copy for scripts without kashidas */
+    UINT16 jc[4] = { 0, 1, 2, 2 }, jg[4] = { gA, gB, gC, gD }, ocl[8], og[8]; FLOAT oa[8]; DWRITE_GLYPH_OFFSET oo[8]; UINT32 act = 99;
+    FLOAT jj[4] = { 11, 12, 13, 0 }; DWRITE_GLYPH_OFFSET jjo[4] = { { 1, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    CHECK(IDWriteTextAnalyzer1_GetJustifiedGlyphs(a1, (IDWriteFontFace *)plain, 20, latn, 4, 4, 8, jc, jg, ja, jj, jjo, jp, &act, ocl, og, oa, oo) == S_OK && act == 4
+          && ocl[3] == 2 && og[1] == gB && oa[0] == 11 && oo[0].advanceOffset == 1);
+    act = 99;
+    CHECK(IDWriteTextAnalyzer1_GetJustifiedGlyphs(a1, (IDWriteFontFace *)plain, 20, latn, 4, 4, 3, jc, jg, ja, jj, jjo, jp, &act, ocl, og, oa, oo) == E_NOT_SUFFICIENT_BUFFER && act == 4);
+    CHECK(IDWriteTextAnalyzer1_GetJustifiedGlyphs(a1, (IDWriteFontFace *)plain, 20, latn, 4, 4, 8, jc, jg, ja, jj, jjo, jp, NULL, ocl, og, oa, oo) == E_INVALIDARG);
+    CHECK(IDWriteTextAnalyzer1_GetJustifiedGlyphs(a1, (IDWriteFontFace *)plain, 20, latn, 4, 4, 8, badcl, jg, ja, jj, jjo, jp, &act, ocl, og, oa, oo) == E_INVALIDARG);
+    /* connected scripts: kashidas fill the stretched join, the glyph keeps the remainder; a font whose cmap has U+0640 */
+    BYTE *kf = NULL, *nkf = NULL;
+    IDWriteFontFace *kface = cmap_face(f, src, size, 0x0640, &kf), *nokface = cmap_face(f, src, size, 0x0641, &nkf);
+    CHECK(kface && nokface && glyph_of((IDWriteFontFace2 *)kface, 0x0640) == gV && !glyph_of((IDWriteFontFace2 *)nokface, 0x0640));
+    if (kface && nokface) {
+        DWRITE_GLYPH_METRICS gm; DWRITE_FONT_METRICS km;
+        IDWriteFontFace_GetDesignGlyphMetrics(kface, &gV, 1, &gm, FALSE); IDWriteFontFace_GetMetrics(kface, &km);
+        FLOAT k = (FLOAT)gm.advanceWidth * 20 / km.designUnitsPerEm;
+        FLOAT kadv[3] = { 10, 10, 10 }, kj[3] = { 10 + 2.5f * k, 10, 10 }; UINT16 kc[3] = { 0, 1, 2 }, kg[3] = { gA, gB, gC };
+        DWRITE_GLYPH_OFFSET ko[3] = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
+        act = 99;
+        CHECK(IDWriteTextAnalyzer1_GetJustifiedGlyphs(a1, kface, 20, arab, 3, 3, 4, kc, kg, kadv, kj, ko, ap3, &act, ocl, og, oa, oo) == E_NOT_SUFFICIENT_BUFFER && act == 5);
+        CHECK(IDWriteTextAnalyzer1_GetJustifiedGlyphs(a1, kface, 20, arab, 3, 3, 8, kc, kg, kadv, kj, ko, ap3, &act, ocl, og, oa, oo) == S_OK && act == 5
+              && og[0] == gA && og[1] == gV && og[2] == gV && og[3] == gB && og[4] == gC && close_to(oa[0], 10 + 0.5f * k) && close_to(oa[1], k) && close_to(oa[2], k)
+              && oa[3] == 10 && ocl[0] == 0 && ocl[1] == 3 && ocl[2] == 4);
+        /* without a kashida in the font the stretch stays in the advance */
+        CHECK(IDWriteTextAnalyzer1_GetJustifiedGlyphs(a1, nokface, 20, arab, 3, 3, 8, kc, kg, kadv, kj, ko, ap3, &act, ocl, og, oa, oo) == S_OK && act == 3
+              && close_to(oa[0], 10 + 2.5f * k) && ocl[1] == 1);
+    }
+    if (kface) IDWriteFontFace_Release(kface);
+    if (nokface) IDWriteFontFace_Release(nokface);
+    free(kf); free(nkf);
+    IDWriteTextAnalyzer1_Release(a1); IDWriteTextAnalyzer2_Release(an);
+    CHECK(IDWriteTextAnalyzer_Release(a0) == 0);
+}
+
 /* every reader over a face whose tables may be nonsense */
 static void exercise(IDWriteFactory2 *f, IDWriteFontFace2 *face)
 {
@@ -744,6 +1177,10 @@ int main(void)
             }
             free(b); free(h);
         }
+
+        char hb_env[4] = "";
+        GetEnvironmentVariableA("TITANIA_TEST_HARFBUZZ", hb_env, sizeof hb_env);   /* the runner: HarfBuzz for this architecture */
+        test_analyzer(f, src, size, plain, !strcmp(hb_env, "1"));
 
         /* damaged tables: any answer, no crash and no endless loop */
         UINT seed = 516; int opened = 0;

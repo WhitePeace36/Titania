@@ -19,7 +19,7 @@
  *  - Number substitution replaces ASCII digits with the locale's native digits (ICU numbering
  *    systems): NATIONAL/TRADITIONAL always, CONTEXTUAL/FROM_CULTURE inside runs of the digits'
  *    script.
- * Not yet: vertical (sideways) shaping, IDWriteTextAnalyzer1/2.
+ * IDWriteTextAnalyzer1/2: src/dwrite_analysis.cpp. Not yet: vertical (sideways) shaping.
  */
 #include "dwrite.h"
 #include FT_TRUETYPE_TABLES_H
@@ -42,6 +42,8 @@
 #endif
 
 TT_GUID(IID_IDWriteTextAnalyzer, 0xb7e6163e, 0x7f46, 0x43b4, 0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5d);
+TT_GUID(IID_IDWriteTextAnalyzer1, 0x80dad800, 0xe21f, 0x4e83, 0x96, 0xce, 0xbf, 0xcc, 0xe5, 0x00, 0xdb, 0x7c);
+TT_GUID(IID_IDWriteTextAnalyzer2, 0x553a9ff3, 0x5693, 0x4df7, 0xb5, 0x2b, 0x74, 0x80, 0x6f, 0x7f, 0x2e, 0xb9);
 TT_GUID(IID_IDWriteNumberSubstitution, 0x14885cc9, 0xbab0, 0x4f90, 0xb6, 0xed, 0x5c, 0x36, 0x6a, 0x2c, 0xd0, 0x3d);
 TT_GUID(IID_IDWriteTypography, 0x55f1112b, 0x1dc2, 0x4b3c, 0x95, 0x41, 0xf4, 0x68, 0x94, 0xed, 0x85, 0xb6);
 /* private: our number substitution objects answer it with themselves */
@@ -529,8 +531,10 @@ bool is_blank(UChar32 c) { return c == '\t' || u_charType(c) == U_SPACE_SEPARATO
 
 /* ================================================================== the analyzer */
 
-struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteTextAnalyzer }); }
+/* IDWriteTextAnalyzer1/2's methods are in src/dwrite_analysis.cpp */
+struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return qi(iid, out, { &IID_IDWriteTextAnalyzer, &IID_IDWriteTextAnalyzer1, &IID_IDWriteTextAnalyzer2 }); }
 
     HRESULT WINAPI AnalyzeScript(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
     {
