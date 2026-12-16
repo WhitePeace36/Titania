@@ -544,6 +544,17 @@ static void test_coremessaging_and_twinapi(void)
         CHECK(pMsgRel(b2) == S_OK && pMsgRel(b1) == S_OK, "MsgRelease failed");
         CHECK(pCallSend(NULL, 1, 2) == E_NOTIMPL, "CoreUICallSend CDECL failed");
 
+        /* svchost service entry points outside the SCM: globals are kept, ServiceMain rejects a bad argv and returns */
+        void (WINAPI *pSvcMain)(DWORD, LPWSTR *) = (void *)GetProcAddress(cm, "ServiceMain");
+        void (WINAPI *pPushGlobals)(void *) = (void *)GetProcAddress(cm, "SvchostPushServiceGlobals");
+        HRESULT (WINAPI *pTestSvc)(void *, void *, void *) = (void *)GetProcAddress(cm, "CoreUIInitializeTestService");
+        WCHAR empty[1] = { 0 };
+        LPWSTR argv_empty[1] = { empty };
+        pPushGlobals(NULL);
+        pSvcMain(1, NULL);
+        pSvcMain(1, argv_empty);
+        CHECK(pTestSvc(NULL, NULL, NULL) == E_NOTIMPL, "CoreUIInitializeTestService: no test registrar");
+
         /* H4 regression: MsgStringCreateStack cch*2 / bytes+2 overflow on i386 */
         HRESULT (WINAPI *pStrStack)(void *, DWORD, const WCHAR *, DWORD) = (void *)GetProcAddress(cm, "MsgStringCreateStack");
         WCHAR sbuf[16] = {0};
@@ -595,6 +606,81 @@ static void test_coremessaging_and_twinapi(void)
               "M3: PsmTimerStart saturation failed (rem=%llu)", (unsigned long long)rem);
         CHECK(pPsmReg((void *)(uintptr_t)0x1000, NULL, (void **)(uintptr_t)0x1) == (LONG)0xC000000D,
               "M3: PsmRegisterAppStateChangeNotification(bad reg) failed");
+
+        /* Bi* / Psm*: no packaged applications, PSM keys or broker work items exist; lifecycle calls are system-only */
+        const LONG INV = (LONG)0xC000000D, NOTF = (LONG)0xC0000225, DENIED = (LONG)0xC0000022, BADH = (LONG)0xC0000008;
+        static const BYTE sid_system[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };   /* S-1-5-18 */
+        static const BYTE sid_bad[8] = { 2, 0, 0, 0, 0, 0, 0, 5 };                    /* revision 2 */
+        void *sid = (void *)sid_system;
+        const WCHAR *pkg = L"Contoso.App_1.0.0.0_x64__8wekyb3d8bbwe";
+        GUID wi = { 0x12345678, 0x1111, 0x2222, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+        static const char *const wi_fns[] = { "BiPtActivateWorkItem", "BiPtActivateDeferredWorkItem", "BiPtCancelWorkItem",
+                                              "BiPtDisableWorkItem", "BiPtEnableWorkItem" };
+        for (size_t i = 0; i < sizeof(wi_fns) / sizeof(wi_fns[0]); i++) {
+            LONG (WINAPI *f)(const GUID *) = (void *)GetProcAddress(ta, wi_fns[i]);
+            CHECK(f && f(NULL) == INV && f(&wi) == NOTF, "%s work-item lookup", wi_fns[i]);
+        }
+        LONG (WINAPI *pActBgEx)(const GUID *, DWORD, void *) = (void *)GetProcAddress(ta, "BiPtActivateInBackgroundEx");
+        LONG (WINAPI *pDisEx)(const GUID *, DWORD, void *) = (void *)GetProcAddress(ta, "BiPtDisassociateWorkItemEx");
+        LONG (WINAPI *pCancelEx)(const GUID *, DWORD) = (void *)GetProcAddress(ta, "BiPtCancelWorkItemEx");
+        LONG (WINAPI *pActUser)(void *, const GUID *) = (void *)GetProcAddress(ta, "BiActivateWorkItemForUser");
+        LONG (WINAPI *pAssoc)(void *, void *, void *, void *) = (void *)GetProcAddress(ta, "BiPtAssociateApplicationEntryPoint");
+        CHECK(pActBgEx(NULL, 0, NULL) == INV && pActBgEx(&wi, 0, NULL) == NOTF, "BiPtActivateInBackgroundEx");
+        CHECK(pDisEx(NULL, 0, NULL) == INV && pDisEx(&wi, 0, NULL) == NOTF, "BiPtDisassociateWorkItemEx");
+        CHECK(pCancelEx(NULL, 0) == INV && pCancelEx(&wi, 1) == NOTF, "BiPtCancelWorkItemEx");
+        CHECK(pActUser(NULL, &wi) == INV && pActUser((void *)sid_bad, &wi) == INV && pActUser(sid, NULL) == INV &&
+              pActUser(sid, &wi) == NOTF, "BiActivateWorkItemForUser");
+        CHECK(pAssoc(NULL, NULL, NULL, NULL) == INV && pAssoc(&wi, NULL, NULL, NULL) == NOTF, "BiPtAssociateApplicationEntryPoint");
+
+        /* events: signals reach events BiPtCreateEvent made, unknown or deleted ones are not found */
+        LONG (WINAPI *pSig)(const GUID *, void *, DWORD) = (void *)GetProcAddress(ta, "BiPtSignalEvent");
+        LONG (WINAPI *pSigEx)(const GUID *, void *, DWORD, DWORD) = (void *)GetProcAddress(ta, "BiPtSignalTriggerEventEx");
+        LONG (WINAPI *pSigN)(DWORD, const GUID *, void *, DWORD) = (void *)GetProcAddress(ta, "BiPtSignalMultipleEvents");
+        GUID ev2[2] = { { 0 }, wi };
+        DWORD payload = 7;
+        CHECK(pBiCreateEv(&ev2[0], 0, NULL) == 0, "BiPtCreateEvent");
+        CHECK(pSig(&ev2[0], NULL, 0) == 0 && pSig(&ev2[0], &payload, sizeof(payload)) == 0, "BiPtSignalEvent(known)");
+        CHECK(pSig(NULL, NULL, 0) == INV && pSig(&ev2[0], NULL, 4) == INV && pSig(&wi, NULL, 0) == NOTF, "BiPtSignalEvent(misuse)");
+        CHECK(pSigEx(&ev2[0], &payload, sizeof(payload), 0) == 0, "BiPtSignalTriggerEventEx");
+        CHECK(pSigN(1, ev2, NULL, 0) == 0 && pSigN(2, ev2, NULL, 0) == NOTF && pSigN(0, ev2, NULL, 0) == INV &&
+              pSigN(1, NULL, NULL, 0) == INV, "BiPtSignalMultipleEvents");
+        CHECK(pBiDelEv(&ev2[0]) == 0 && pBiDelEv(&ev2[0]) == NOTF && pSig(&ev2[0], NULL, 0) == NOTF && pBiDelEv(NULL) == INV,
+              "BiPtDeleteEvent twice");
+
+        /* system-only lifecycle calls: arguments first, then the caller (no SeTcbPrivilege here) */
+        LONG (WINAPI *pChgPkg)(const WCHAR *, DWORD, DWORD) = (void *)GetProcAddress(ta, "BiChangeApplicationStateForPackageName");
+        LONG (WINAPI *pChgSess)(DWORD, DWORD) = (void *)GetProcAddress(ta, "BiChangeSessionState");
+        LONG (WINAPI *pChgUser)(void *, DWORD) = (void *)GetProcAddress(ta, "BiChangeUserState");
+        LONG (WINAPI *pNewUser)(void *) = (void *)GetProcAddress(ta, "BiNotifyNewUser");
+        LONG (WINAPI *pTermUser)(void *, const WCHAR *, DWORD) = (void *)GetProcAddress(ta, "BiTerminateApplicationHostForUser");
+        LONG (WINAPI *pSetSess)(const WCHAR *, DWORD) = (void *)GetProcAddress(ta, "BiSetActiveSessionForPackage");
+        LONG (WINAPI *pLock)(void *, DWORD, void *) = (void *)GetProcAddress(ta, "BiUpdateLockScreenApplications");
+        CHECK(pChgPkg(NULL, 1, 0) == INV && pChgPkg(L"", 1, 0) == INV && pChgPkg(pkg, 1, 0) == DENIED, "BiChangeApplicationStateForPackageName");
+        CHECK(pChgSess(1, 0) == DENIED, "BiChangeSessionState");
+        CHECK(pChgUser(NULL, 0) == INV && pChgUser(sid, 0) == DENIED, "BiChangeUserState");
+        CHECK(pNewUser((void *)sid_bad) == INV && pNewUser(sid) == DENIED, "BiNotifyNewUser");
+        CHECK(pTermUser(sid, NULL, 0) == INV && pTermUser(sid, pkg, 0) == DENIED, "BiTerminateApplicationHostForUser");
+        CHECK(pSetSess(NULL, 1) == INV && pSetSess(pkg, 1) == DENIED, "BiSetActiveSessionForPackage");
+        CHECK(pLock(sid, 2, NULL) == INV && pLock(NULL, 0, NULL) == INV && pLock(sid, 0, NULL) == DENIED, "BiUpdateLockScreenApplications");
+
+        /* PSM: keys name packaged applications, none of which exist */
+        int key = 1, props = 0;
+        LONG (WINAPI *pSetState)(void *, DWORD) = (void *)GetProcAddress(ta, "PsmSetApplicationState");
+        LONG (WINAPI *pSetProps)(void *, void *) = (void *)GetProcAddress(ta, "PsmSetApplicationProperties");
+        LONG (WINAPI *pSetPropsU)(void *, void *, void *) = (void *)GetProcAddress(ta, "PsmSetApplicationPropertiesByUser");
+        LONG (WINAPI *pShut)(void *, DWORD) = (void *)GetProcAddress(ta, "PsmShutdownApplication");
+        LONG (WINAPI *pWait)(void *, DWORD) = (void *)GetProcAddress(ta, "PsmWaitForAppResume");
+        LONG (WINAPI *pResetU)(void *) = (void *)GetProcAddress(ta, "PsmResetMaxMemoryUsageByUser");
+        LONG (WINAPI *pDyn)(HANDLE, void *) = (void *)GetProcAddress(ta, "PsmRegisterDynamicProcess");
+        LONG (WINAPI *pExt)(void *, void *) = (void *)GetProcAddress(ta, "PsmInitializeExtension");
+        CHECK(pSetState(NULL, 1) == INV && pSetState(&key, 1) == NOTF, "PsmSetApplicationState");
+        CHECK(pSetProps(&key, NULL) == INV && pSetProps(NULL, &props) == INV && pSetProps(&key, &props) == NOTF, "PsmSetApplicationProperties");
+        CHECK(pSetPropsU(NULL, &key, &props) == INV && pSetPropsU(sid, &key, &props) == NOTF, "PsmSetApplicationPropertiesByUser");
+        CHECK(pShut(&key, 0) == NOTF && pWait(NULL, 0) == INV && pWait(&key, 0) == NOTF, "PsmShutdownApplication/WaitForAppResume");
+        CHECK(pResetU(NULL) == INV && pResetU(sid) == 0, "PsmResetMaxMemoryUsageByUser");
+        CHECK(pDyn(GetCurrentProcess(), NULL) == INV && pDyn(NULL, &props) == BADH && pDyn(GetCurrentProcess(), &props) == NOTF,
+              "PsmRegisterDynamicProcess");
+        CHECK(pExt(NULL, NULL) == INV && pExt(&key, NULL) == DENIED, "PsmInitializeExtension");
     }
 }
 

@@ -3968,27 +3968,69 @@ static WINAPI HRESULT tt_DoPrivacyDlg(HWND owner, const WCHAR *url, void *priv_e
     return S_OK;
 }
 
+/* IHlink as far as HlinkFrameNavigate calls it on the program's object (external linkage: CLAUDE.md) */
+struct IHlink_sat : tt::IUnknown {
+    virtual HRESULT WINAPI SetHlinkSite(void *site, DWORD data) = 0;
+    virtual HRESULT WINAPI GetHlinkSite(void **site, DWORD *data) = 0;
+    virtual HRESULT WINAPI SetMonikerReference(DWORD flags, void *mk, const WCHAR *loc) = 0;
+    virtual HRESULT WINAPI GetMonikerReference(DWORD which, void **mk, WCHAR **loc) = 0;
+    virtual HRESULT WINAPI SetStringReference(DWORD flags, const WCHAR *target, const WCHAR *loc) = 0;
+    virtual HRESULT WINAPI GetStringReference(DWORD which, WCHAR **target, WCHAR **loc) = 0;
+};
+
+/* HlinkFrameNavigate*: navigate in a new browser frame. Windows 11 retired the Internet Explorer frame and hands
+ * the navigation to the default browser, which is what opening the URL with the shell does. */
+static HRESULT sat_open_in_browser(std::u16string url, const std::u16string *loc)
+{
+    if (url.empty()) return E_INVALIDARG;
+    if (loc && !loc->empty()) { url += u'#'; url += *loc; }
+    auto exec = SAT_API("shell32", ShellExecuteW, HINSTANCE, HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, INT);
+    if (!exec) return E_FAIL;
+    INT_PTR r = (INT_PTR)exec(nullptr, (const WCHAR *)u"open", (const WCHAR *)url.c_str(), nullptr, nullptr, 1 /* SW_SHOWNORMAL */);
+    if (r > 32) return S_OK;
+    /* SE_ERR_FNF / PNF / ACCESSDENIED / OOM are Win32 codes; DDEFAIL and the rest: no usable association */
+    DWORD err = (r == 2 || r == 3 || r == 5) ? (DWORD)r : r == 0 || r == 8 ? 8u : r == 30 ? 1156u : 1155u;
+    return (HRESULT)(0x80070000u | err);
+}
+
 static WINAPI HRESULT tt_HlinkFrameNavigate(DWORD flags, void *pbc, void *pibsc, void *pihl_nav, void *pihl_ctx)
 {
-    (void)flags; (void)pbc; (void)pibsc; (void)pihl_nav; (void)pihl_ctx;
-    return E_NOTIMPL;
+    (void)flags; (void)pbc; (void)pibsc; (void)pihl_ctx;
+    /* the hyperlink: a readable object whose vtable reaches GetStringReference */
+    void *vt = nullptr;
+    if (!pihl_nav || !tt_mem_readable(pihl_nav, sizeof(void *))) return E_INVALIDARG;
+    memcpy(&vt, pihl_nav, sizeof(vt));
+    if (!vt || !tt_mem_readable(vt, 9 * sizeof(void *))) return E_INVALIDARG;
+    WCHAR *target = nullptr, *loc = nullptr;
+    HRESULT hr = ((IHlink_sat *)pihl_nav)->GetStringReference(0 /* HLINKGETREF_DEFAULT */, &target, &loc);
+    if (hr < 0) return hr;
+    std::u16string t, l;
+    bool ok = target && read_wstr(target, 4096, t) && (!loc || read_wstr(loc, 1024, l));
+    auto free_mem = SAT_API("ole32", CoTaskMemFree, void, void *);
+    if (free_mem) { free_mem(target); free_mem(loc); }
+    return ok ? sat_open_in_browser(t, &l) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_HlinkFrameNavigateNHL(DWORD flags, void *pbc, void *pibsc, const WCHAR *frame,
                                                const WCHAR *url, const WCHAR *loc)
 {
     (void)flags; (void)pbc; (void)pibsc;
-    std::u16string tmp;
+    std::u16string tmp, u, l;
     if (frame && !read_wstr(frame, 1024, tmp)) return E_INVALIDARG;
-    if (url && !read_wstr(url, 4096, tmp)) return E_INVALIDARG;
-    if (loc && !read_wstr(loc, 1024, tmp)) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (!url || !read_wstr(url, 4096, u)) return E_INVALIDARG;
+    if (loc && !read_wstr(loc, 1024, l)) return E_INVALIDARG;
+    return sat_open_in_browser(u, &l);
 }
 
+/* the Internet Explorer about box: a modal dialog over the owner window */
 static WINAPI LONG_PTR tt_IEAboutBox(HWND hwnd)
 {
-    (void)hwnd;
-    return 0;
+    if (hwnd) {
+        auto is_win = SAT_API("user32", IsWindow, BOOL, HWND);
+        if (is_win && !is_win(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    }
+    auto about = SAT_API("shell32", ShellAboutW, BOOL, HWND, const WCHAR *, const WCHAR *, HANDLE);
+    return about && about(hwnd, (const WCHAR *)u"Internet Explorer", nullptr, nullptr);
 }
 
 static WINAPI HRESULT tt_IEWriteErrorLog(const WCHAR *file)

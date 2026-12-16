@@ -8,6 +8,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
 #include <oleauto.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,6 +63,28 @@ static void verify_exports(const char *dll, const char *const *names, size_t cou
     }
     FreeLibrary(h);
 }
+
+/* a minimal IHlink for HlinkFrameNavigate: only GetStringReference (slot 8) is called */
+static const WCHAR *g_hl_target;
+static HRESULT g_hl_hr;
+static HRESULT WINAPI hl_qi(void *self, REFIID riid, void **out) { (void)self; (void)riid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI hl_ref(void *self) { (void)self; return 1; }
+static HRESULT WINAPI hl_unused(void *self) { (void)self; return E_NOTIMPL; }
+static HRESULT WINAPI hl_get_string_ref(void *self, DWORD which, WCHAR **target, WCHAR **loc)
+{
+    (void)self; (void)which;
+    if (target) *target = NULL;
+    if (loc) *loc = NULL;
+    if (FAILED(g_hl_hr)) return g_hl_hr;
+    size_t n = (wcslen(g_hl_target) + 1) * sizeof(WCHAR);
+    *target = CoTaskMemAlloc(n);
+    if (!*target) return E_OUTOFMEMORY;
+    memcpy(*target, g_hl_target, n);
+    return S_OK;
+}
+static void *g_hl_vtbl[9] = { (void *)hl_qi, (void *)hl_ref, (void *)hl_ref, (void *)hl_unused, (void *)hl_unused,
+                              (void *)hl_unused, (void *)hl_unused, (void *)hl_unused, (void *)hl_get_string_ref };
+static struct { void **vtbl; } g_hl = { g_hl_vtbl };
 
 /* ================================================================== 1. sfc_os */
 static void test_sfc_os(void)
@@ -672,6 +695,28 @@ static void test_small_isolated(void)
         if (qout) LocalFree(qout);
         CHECK(pUpd(NULL, L"dist", 0, NULL) == IDNO);
         CHECK(pOff && pOff(TRUE) == S_OK && pOff(FALSE) == S_OK);
+
+        /* HlinkFrameNavigate*: the hyperlink's target opens through the shell (a missing file: not found) */
+        HRESULT (WINAPI *pNav)(DWORD, void *, void *, void *, void *) = (void *)GetProcAddress(h, "HlinkFrameNavigate");
+        HRESULT (WINAPI *pNavNHL)(DWORD, void *, void *, LPCWSTR, LPCWSTR, LPCWSTR) = (void *)GetProcAddress(h, "HlinkFrameNavigateNHL");
+        const WCHAR *missing = L"C:\\windows\\titania_no_such_file_472.htm";
+        HRESULT fnf = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), pnf = HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+        CHECK(pNav(0, NULL, NULL, NULL, NULL) == E_INVALIDARG);
+        g_hl_hr = E_FAIL;
+        CHECK(pNav(0, NULL, NULL, &g_hl, NULL) == E_FAIL);
+        g_hl_hr = S_OK; g_hl_target = L"";
+        CHECK(pNav(0, NULL, NULL, &g_hl, NULL) == E_INVALIDARG);
+        g_hl_target = missing;
+        HRESULT hr = pNav(0, NULL, NULL, &g_hl, NULL);
+        CHECK(hr == fnf || hr == pnf);
+        CHECK(pNavNHL(0, NULL, NULL, NULL, NULL, NULL) == E_INVALIDARG);
+        hr = pNavNHL(0, NULL, NULL, NULL, missing, L"top");
+        CHECK(hr == fnf || hr == pnf);
+
+        /* IEAboutBox: an owner that is not a window fails before any dialog */
+        LONG_PTR (WINAPI *pAbout)(HWND) = (void *)GetProcAddress(h, "IEAboutBox");
+        SetLastError(0);
+        CHECK(pAbout((HWND)(ULONG_PTR)0x7ffe1234) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
         FreeLibrary(h);
     }
 

@@ -930,7 +930,7 @@ $(BUILD)/tests/crash_sweep_633.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lgdi
 $(BUILD)/tests/crash_sweep_636.exe: TEST_LIBS += -lole32 -loleaut32 -lurlmon -luuid -lgdi32
 $(BUILD)/tests/realgame_643.exe: TEST_LIBS += -lole32 -luuid
 $(BUILD)/tests/p3_kernel_453.exe: TEST_LIBS += -ladvapi32
-$(BUILD)/tests/eat_sparse_grouped_472.exe: TEST_LIBS += -loleaut32 -ladvapi32
+$(BUILD)/tests/eat_sparse_grouped_472.exe: TEST_LIBS += -loleaut32 -ladvapi32 -lole32
 $(BUILD)/tests/realgame_463_dll.dll: tests/realgame_463_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/realgame_parity_463.exe: tests/realgame_parity_463.c $(BUILD)/tests/realgame_463_dll.dll | $(BUILD)/tests

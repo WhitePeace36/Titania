@@ -1806,7 +1806,8 @@ static WINAPI HRESULT tt_CoreUICreateEx(DWORD flags, void **out)
     *out = nullptr;
     return E_NOTIMPL;
 }
-static WINAPI HRESULT tt_CoreUIInitializeTestService(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return S_OK; }
+/* the CoreMessaging test registrar ships only in Windows test builds; CoreUIRouteToTestRegistrar fails the same way */
+static WINAPI HRESULT tt_CoreUIInitializeTestService(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return E_NOTIMPL; }
 static WINAPI HRESULT tt_CoreUIOpenExisting(void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1906,8 +1907,40 @@ static WINAPI HRESULT tt_MsgStringCreateStack(void *buf, DWORD buf_sz, const WCH
     return S_OK;
 }
 
-static WINAPI void tt_cm_ServiceMain(DWORD argc, LPWSTR *argv) { (void)argc; (void)argv; }
-static WINAPI void tt_cm_SvchostPushServiceGlobals(void *globals) { (void)globals; }
+/* CoreMessagingRegistrar, a svchost service: svchost hands over its globals, then the SCM runs ServiceMain, which
+ * reports SERVICE_RUNNING and returns; the control handler reports SERVICE_STOPPED on stop or shutdown. */
+static void *g_cm_svchost_globals;
+static void *g_cm_svc_status;
+
+static void cm_svc_report(DWORD state)
+{
+    auto set_stat = cm_api<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus");
+    void *h = __atomic_load_n(&g_cm_svc_status, __ATOMIC_ACQUIRE);
+    /* SERVICE_STATUS: WIN32_SHARE_PROCESS, state, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN while running */
+    DWORD st[7] = { 0x20, state, state == 4 ? 5u : 0u, 0, 0, 0, 0 };
+    if (set_stat && h) set_stat(h, st);
+}
+static WINAPI DWORD cm_svc_ctrl(DWORD ctrl, DWORD, void *, void *)
+{
+    if (ctrl == 1 /* STOP */ || ctrl == 5 /* SHUTDOWN */) { cm_svc_report(1 /* SERVICE_STOPPED */); return 0; }
+    return ctrl == 4 /* INTERROGATE */ ? 0 : 120 /* ERROR_CALL_NOT_IMPLEMENTED */;
+}
+static WINAPI void tt_cm_ServiceMain(DWORD argc, LPWSTR *argv)
+{
+    const WCHAR *name = (const WCHAR *)u"CoreMessagingRegistrar";
+    if (argc) {
+        size_t n = 0;
+        if (!argv || !tt_mem_readable(argv, sizeof(*argv)) || !argv[0] || !tt_safe_cwcsnlen(argv[0], 256, &n) || !n) return;
+        name = argv[0];
+    }
+    auto reg_ctrl = cm_api<void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *)>(
+        "advapi32", "RegisterServiceCtrlHandlerExW");
+    void *h = reg_ctrl ? reg_ctrl(name, cm_svc_ctrl, nullptr) : nullptr;
+    if (!h) return;   /* not started by the SCM: nothing to run */
+    __atomic_store_n(&g_cm_svc_status, h, __ATOMIC_RELEASE);
+    cm_svc_report(4 /* SERVICE_RUNNING */);
+}
+static WINAPI void tt_cm_SvchostPushServiceGlobals(void *globals) { __atomic_store_n(&g_cm_svchost_globals, globals, __ATOMIC_RELEASE); }
 
 static WINAPI HRESULT tt_cm_DllCanUnloadNow() { return S_FALSE; }
 
@@ -2024,7 +2057,80 @@ static WINAPI void tt_UnregisterAppConstrainedChangeNotification(void *registrat
 
 /* ---- twinapi.appcore.dll Bi* & Psm* complete surface (120 exports -> 124/124) ---- */
 
-static WINAPI HRESULT tt_ValidateSystemShutdown(DWORD flags) { (void)flags; return S_OK; }
+bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
+bool tt_privilege_held(DWORD luid);      /* security.cpp */
+
+/* Bi* and Psm* are client stubs of the BrokerInfrastructure and Process State Manager servers. Titania hosts no
+ * packaged applications and no broker work items, so package, PSM-key and work-item lookups fail with
+ * STATUS_NOT_FOUND (as PsmQueryApplicationInformation and BiPtQueryWorkItem report). The session, user and
+ * package lifecycle calls are system-only: the broker refuses callers without SeTcbPrivilege. */
+constexpr NTSTATUS BI_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
+constexpr NTSTATUS BI_INVALID_HANDLE = (NTSTATUS)0xC0000008;
+constexpr NTSTATUS BI_ACCESS_DENIED = (NTSTATUS)0xC0000022;
+constexpr NTSTATUS BI_NOT_FOUND = (NTSTATUS)0xC0000225;
+
+static bool bi_str_ok(const WCHAR *s)
+{
+    size_t n = 0;
+    return s && tt_safe_cwcsnlen(s, 32768, &n) && n;
+}
+static bool bi_sid_ok(const void *sid)   /* SID: Revision 1, at most 15 sub-authorities */
+{
+    const BYTE *b = (const BYTE *)sid;
+    return b && tt_mem_readable(b, 8) && b[0] == 1 && b[1] <= 15 && tt_mem_readable(b, 8u + 4u * b[1]);
+}
+static bool bi_guid_ok(const GUID *id) { return id && tt_mem_readable(id, sizeof(*id)); }
+static bool bi_data_ok(const void *data, DWORD len) { return !len || (data && tt_mem_readable(data, len)); }
+static NTSTATUS bi_system_only() { return tt_privilege_enabled(7 /* SeTcbPrivilege */) ? 0 : BI_ACCESS_DENIED; }
+/* a package-targeted lifecycle call: valid arguments, a system caller, then the (absent) package */
+static NTSTATUS bi_package_call(const void *sid, bool need_sid, const WCHAR *pkg)
+{
+    if ((need_sid && !bi_sid_ok(sid)) || !bi_str_ok(pkg)) return BI_INVALID_PARAMETER;
+    NTSTATUS st = bi_system_only();
+    return st ? st : BI_NOT_FOUND;
+}
+/* a user lifecycle notification or policy list from the system: nothing in Titania's broker depends on it */
+static NTSTATUS bi_user_call(const void *sid)
+{
+    if (!bi_sid_ok(sid)) return BI_INVALID_PARAMETER;
+    return bi_system_only();
+}
+/* a session notification from the system: session 0 (services) or the console's session */
+static NTSTATUS bi_session_call(DWORD session_id)
+{
+    NTSTATUS st = bi_system_only();
+    if (st) return st;
+    auto console = cm_api<DWORD (WINAPI *)(void)>("kernel32", "WTSGetActiveConsoleSessionId");
+    return session_id == 0 || (console && session_id == console()) ? 0 : (NTSTATUS)0xC00A0015 /* STATUS_CTX_WINSTATION_NOT_FOUND */;
+}
+static NTSTATUS bi_work_item(const GUID *id) { return bi_guid_ok(id) ? BI_NOT_FOUND : BI_INVALID_PARAMETER; }
+/* a PSM application key or work-item reference: none exists in Titania */
+static NTSTATUS bi_lookup(const void *key) { return key ? BI_NOT_FOUND : BI_INVALID_PARAMETER; }
+/* an event BiPtCreateEvent made: Data1 = its number, Data2 = 'BI' */
+static bool bi_event_known_locked(const GUID &g)
+{
+    if (g.d2 != 0x4249) return false;
+    for (uintptr_t n : g_bi_evts)
+        if ((DWORD)n == g.d1) return true;
+    return false;
+}
+static NTSTATUS bi_signal(const GUID *id, const void *data, DWORD len)
+{
+    if (!bi_guid_ok(id) || !bi_data_ok(data, len)) return BI_INVALID_PARAMETER;
+    GUID g;
+    memcpy(&g, id, sizeof(g));
+    pthread_mutex_lock(&g_bi_psm_lock);
+    bool known = bi_event_known_locked(g);
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    return known ? 0 : BI_NOT_FOUND;   /* no work item subscribes in Titania: the signal reaches nobody */
+}
+
+/* shutdown is open to a caller whose token holds SeShutdownPrivilege (ExitWindowsEx enables it on demand) */
+static WINAPI HRESULT tt_ValidateSystemShutdown(DWORD flags)
+{
+    (void)flags;
+    return tt_privilege_held(19 /* SeShutdownPrivilege */) ? S_OK : (HRESULT)0x80070522 /* ERROR_PRIVILEGE_NOT_HELD */;
+}
 
 /* Bi* Background Infrastructure APIs */
 static WINAPI void tt_BiPlmFreeMemory(void *p)
@@ -2084,31 +2190,63 @@ static WINAPI NTSTATUS tt_BiGetActiveBackgroundTasksEventForUser(void *sid, HAND
     return tt_BiGetActiveBackgroundTasksEvent(ev);
 }
 
-static WINAPI NTSTATUS tt_BiActivateWorkItemForUser(void *sid, const GUID *id) { (void)sid; (void)id; return 0; }
-static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageName(const WCHAR *pkg, DWORD state, DWORD flags) { (void)pkg; (void)state; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageNameForUser(void *sid, const WCHAR *pkg, DWORD state, DWORD flags) { (void)sid; (void)pkg; (void)state; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiChangeApplicationStateForPsmKey(const WCHAR *key, DWORD state, DWORD flags) { (void)key; (void)state; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiChangeApplicationStateForPsmKeyForUser(void *sid, const WCHAR *key, DWORD state, DWORD flags) { (void)sid; (void)key; (void)state; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiChangeSessionState(DWORD session_id, DWORD state) { (void)session_id; (void)state; return 0; }
-static WINAPI NTSTATUS tt_BiChangeUserState(void *sid, DWORD state) { (void)sid; (void)state; return 0; }
-static WINAPI NTSTATUS tt_BiNotifyNewSession(DWORD session_id) { (void)session_id; return 0; }
-static WINAPI NTSTATUS tt_BiNotifyNewSessionComplete(DWORD session_id) { (void)session_id; return 0; }
-static WINAPI NTSTATUS tt_BiNotifyNewUser(void *sid) { (void)sid; return 0; }
+static WINAPI NTSTATUS tt_BiActivateWorkItemForUser(void *sid, const GUID *id)
+{
+    if (!bi_sid_ok(sid)) return BI_INVALID_PARAMETER;
+    return bi_work_item(id);
+}
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageName(const WCHAR *pkg, DWORD state, DWORD flags)
+{
+    (void)state; (void)flags;
+    return bi_package_call(nullptr, false, pkg);
+}
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageNameForUser(void *sid, const WCHAR *pkg, DWORD state, DWORD flags)
+{
+    (void)state; (void)flags;
+    return bi_package_call(sid, true, pkg);
+}
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPsmKey(const WCHAR *key, DWORD state, DWORD flags)
+{
+    (void)state; (void)flags;
+    if (!key) return BI_INVALID_PARAMETER;
+    NTSTATUS st = bi_system_only();
+    return st ? st : BI_NOT_FOUND;
+}
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPsmKeyForUser(void *sid, const WCHAR *key, DWORD state, DWORD flags)
+{
+    if (!bi_sid_ok(sid)) return BI_INVALID_PARAMETER;
+    return tt_BiChangeApplicationStateForPsmKey(key, state, flags);
+}
+static WINAPI NTSTATUS tt_BiChangeSessionState(DWORD session_id, DWORD state) { (void)state; return bi_session_call(session_id); }
+static WINAPI NTSTATUS tt_BiChangeUserState(void *sid, DWORD state) { (void)state; return bi_user_call(sid); }
+static WINAPI NTSTATUS tt_BiNotifyNewSession(DWORD session_id) { return bi_session_call(session_id); }
+static WINAPI NTSTATUS tt_BiNotifyNewSessionComplete(DWORD session_id) { return bi_session_call(session_id); }
+static WINAPI NTSTATUS tt_BiNotifyNewUser(void *sid) { return bi_user_call(sid); }
 static WINAPI NTSTATUS tt_BiQueryWorkItemForUser(void *sid, const GUID *id, void **out)
 {
     (void)sid; (void)id;
     if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
     return (NTSTATUS)0xC0000225 /* STATUS_NOT_FOUND */;
 }
-static WINAPI NTSTATUS tt_BiResetActiveSessionForPackage(const WCHAR *pkg) { (void)pkg; return 0; }
-static WINAPI NTSTATUS tt_BiResetActiveUserForPackage(void *sid, const WCHAR *pkg) { (void)sid; (void)pkg; return 0; }
-static WINAPI NTSTATUS tt_BiSetActiveSessionForPackage(const WCHAR *pkg, DWORD session_id) { (void)pkg; (void)session_id; return 0; }
-static WINAPI NTSTATUS tt_BiSetActiveUserForPackage(void *sid, const WCHAR *pkg) { (void)sid; (void)pkg; return 0; }
-static WINAPI NTSTATUS tt_BiTerminateApplicationHost(const WCHAR *pkg, DWORD flags) { (void)pkg; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiTerminateApplicationHost2(const WCHAR *pkg, DWORD flags, void *reserved) { (void)pkg; (void)flags; (void)reserved; return 0; }
-static WINAPI NTSTATUS tt_BiTerminateApplicationHostForUser(void *sid, const WCHAR *pkg, DWORD flags) { (void)sid; (void)pkg; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiUpdateBackgroundAccessApplicationsForUser(void *sid, DWORD count, void *apps) { (void)sid; (void)count; (void)apps; return 0; }
-static WINAPI NTSTATUS tt_BiUpdateLockScreenApplications(void *sid, DWORD count, void *apps) { (void)sid; (void)count; (void)apps; return 0; }
+static WINAPI NTSTATUS tt_BiResetActiveSessionForPackage(const WCHAR *pkg) { return bi_package_call(nullptr, false, pkg); }
+static WINAPI NTSTATUS tt_BiResetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
+static WINAPI NTSTATUS tt_BiSetActiveSessionForPackage(const WCHAR *pkg, DWORD session_id) { (void)session_id; return bi_package_call(nullptr, false, pkg); }
+static WINAPI NTSTATUS tt_BiSetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHost(const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(nullptr, false, pkg); }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHost2(const WCHAR *pkg, DWORD flags, void *reserved) { (void)flags; (void)reserved; return bi_package_call(nullptr, false, pkg); }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHostForUser(void *sid, const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(sid, true, pkg); }
+/* the background-access and lock-screen application lists are system policy: accepted from a system caller */
+static WINAPI NTSTATUS tt_BiUpdateBackgroundAccessApplicationsForUser(void *sid, DWORD count, void *apps)
+{
+    size_t cb = 0;
+    if (count && (!apps || !tt::checked_mul((size_t)count, sizeof(void *), &cb) || !tt_mem_readable(apps, cb)))
+        return BI_INVALID_PARAMETER;
+    return bi_user_call(sid);
+}
+static WINAPI NTSTATUS tt_BiUpdateLockScreenApplications(void *sid, DWORD count, void *apps)
+{
+    return tt_BiUpdateBackgroundAccessApplicationsForUser(sid, count, apps);
+}
 
 /* BiPt* Broker Infrastructure Platform APIs */
 static WINAPI NTSTATUS tt_BiPtCreateEvent(GUID *out_id, DWORD flags, void *sd)
@@ -2136,27 +2274,31 @@ static WINAPI NTSTATUS tt_BiPtCreateEventForPackageName(const WCHAR *pkg, GUID *
 }
 static WINAPI NTSTATUS tt_BiPtDeleteEvent(const GUID *id)
 {
-    if (!id || !tt_mem_readable(id, sizeof(*id))) return (NTSTATUS)0xC000000D;
+    if (!bi_guid_ok(id)) return BI_INVALID_PARAMETER;
+    GUID g;
+    memcpy(&g, id, sizeof(g));
+    NTSTATUS st = BI_NOT_FOUND;
     pthread_mutex_lock(&g_bi_psm_lock);
-    for (auto it = g_bi_evts.begin(); it != g_bi_evts.end(); ++it) {
-        if ((DWORD)(*it) == id->d1 && id->d2 == 0x4249) { g_bi_evts.erase(it); break; }
+    for (auto it = g_bi_evts.begin(); g.d2 == 0x4249 && it != g_bi_evts.end(); ++it) {
+        if ((DWORD)(*it) == g.d1) { g_bi_evts.erase(it); st = 0; break; }
     }
     pthread_mutex_unlock(&g_bi_psm_lock);
-    return 0;
+    return st;
 }
-static WINAPI NTSTATUS tt_BiPtActivateDeferredWorkItem(const GUID *id) { (void)id; return 0; }
-static WINAPI NTSTATUS tt_BiPtActivateInBackground(const GUID *id, DWORD flags) { (void)id; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiPtActivateInBackgroundEx(const GUID *id, DWORD flags, void *ext) { (void)id; (void)flags; (void)ext; return 0; }
-static WINAPI NTSTATUS tt_BiPtActivateWorkItem(const GUID *id) { (void)id; return 0; }
-static WINAPI NTSTATUS tt_BiPtAssociateActivationProxy(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
-static WINAPI NTSTATUS tt_BiPtAssociateApplicationEntryPoint(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
-static WINAPI NTSTATUS tt_BiPtAssociateApplicationExtensionClass(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
-static WINAPI NTSTATUS tt_BiPtCancelWorkItem(const GUID *id) { (void)id; return 0; }
-static WINAPI NTSTATUS tt_BiPtCancelWorkItemEx(const GUID *id, DWORD flags) { (void)id; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiPtDisableWorkItem(const GUID *id) { (void)id; return 0; }
-static WINAPI NTSTATUS tt_BiPtDisassociateWorkItem(const GUID *id, DWORD flags) { (void)id; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiPtDisassociateWorkItemEx(const GUID *id, DWORD flags, void *ext) { (void)id; (void)flags; (void)ext; return 0; }
-static WINAPI NTSTATUS tt_BiPtEnableWorkItem(const GUID *id) { (void)id; return 0; }
+static WINAPI NTSTATUS tt_BiPtActivateDeferredWorkItem(const GUID *id) { return bi_work_item(id); }
+static WINAPI NTSTATUS tt_BiPtActivateInBackground(const GUID *id, DWORD flags) { (void)flags; return bi_work_item(id); }
+static WINAPI NTSTATUS tt_BiPtActivateInBackgroundEx(const GUID *id, DWORD flags, void *ext) { (void)flags; (void)ext; return bi_work_item(id); }
+static WINAPI NTSTATUS tt_BiPtActivateWorkItem(const GUID *id) { return bi_work_item(id); }
+/* associations attach to a broker work item (the first argument); NULL is invalid, anything else is not one */
+static WINAPI NTSTATUS tt_BiPtAssociateActivationProxy(void *a1, void *a2, void *a3, void *a4) { (void)a2; (void)a3; (void)a4; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_BiPtAssociateApplicationEntryPoint(void *a1, void *a2, void *a3, void *a4) { (void)a2; (void)a3; (void)a4; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_BiPtAssociateApplicationExtensionClass(void *a1, void *a2, void *a3, void *a4) { (void)a2; (void)a3; (void)a4; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_BiPtCancelWorkItem(const GUID *id) { return bi_work_item(id); }
+static WINAPI NTSTATUS tt_BiPtCancelWorkItemEx(const GUID *id, DWORD flags) { (void)flags; return bi_work_item(id); }
+static WINAPI NTSTATUS tt_BiPtDisableWorkItem(const GUID *id) { return bi_work_item(id); }
+static WINAPI NTSTATUS tt_BiPtDisassociateWorkItem(const GUID *id, DWORD flags) { (void)flags; return bi_work_item(id); }
+static WINAPI NTSTATUS tt_BiPtDisassociateWorkItemEx(const GUID *id, DWORD flags, void *ext) { (void)flags; (void)ext; return bi_work_item(id); }
+static WINAPI NTSTATUS tt_BiPtEnableWorkItem(const GUID *id) { return bi_work_item(id); }
 static WINAPI NTSTATUS tt_BiPtEnumerateBrokeredEvents(DWORD *count, void **events)
 {
     if (!count || !tt_mem_writable(count, sizeof(*count))) return (NTSTATUS)0xC000000D;
@@ -2216,11 +2358,21 @@ static WINAPI NTSTATUS tt_BiPtQueryWorkItemStatusStateName(const GUID *id, void 
 {
     return tt_BiPtGetStatusStateNameFromBrokerEventId(id, state_name);
 }
-static WINAPI NTSTATUS tt_BiPtSignalEvent(const GUID *id, void *data, DWORD len) { (void)id; (void)data; (void)len; return 0; }
-static WINAPI NTSTATUS tt_BiPtSignalEventEx(const GUID *id, void *data, DWORD len, DWORD flags) { (void)id; (void)data; (void)len; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_BiPtSignalMultipleEvents(DWORD count, const GUID *ids, void *data, DWORD len) { (void)count; (void)ids; (void)data; (void)len; return 0; }
-static WINAPI NTSTATUS tt_BiPtSignalTriggerEvent(const GUID *id, void *data, DWORD len) { (void)id; (void)data; (void)len; return 0; }
-static WINAPI NTSTATUS tt_BiPtSignalTriggerEventEx(const GUID *id, void *data, DWORD len, DWORD flags) { (void)id; (void)data; (void)len; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiPtSignalEvent(const GUID *id, void *data, DWORD len) { return bi_signal(id, data, len); }
+static WINAPI NTSTATUS tt_BiPtSignalEventEx(const GUID *id, void *data, DWORD len, DWORD flags) { (void)flags; return bi_signal(id, data, len); }
+static WINAPI NTSTATUS tt_BiPtSignalMultipleEvents(DWORD count, const GUID *ids, void *data, DWORD len)
+{
+    size_t cb = 0;
+    if (!count || !ids || !tt::checked_mul((size_t)count, sizeof(GUID), &cb) || !tt_mem_readable(ids, cb) || !bi_data_ok(data, len))
+        return BI_INVALID_PARAMETER;
+    for (DWORD i = 0; i < count; i++) {
+        NTSTATUS st = bi_signal(&ids[i], data, len);
+        if (st) return st;
+    }
+    return 0;
+}
+static WINAPI NTSTATUS tt_BiPtSignalTriggerEvent(const GUID *id, void *data, DWORD len) { return bi_signal(id, data, len); }
+static WINAPI NTSTATUS tt_BiPtSignalTriggerEventEx(const GUID *id, void *data, DWORD len, DWORD flags) { (void)flags; return bi_signal(id, data, len); }
 
 /* Psm* Process State Manager APIs */
 static WINAPI NTSTATUS tt_PsmQueryCurrentAppState(HANDLE proc, DWORD *state)
@@ -2326,16 +2478,23 @@ static WINAPI NTSTATUS tt_PsmTimerCleanup(void *timer)
     return 0;
 }
 
-static WINAPI NTSTATUS tt_PsmApplyTaskCompletion(void *a1, void *a2) { (void)a1; (void)a2; return 0; }
-static WINAPI NTSTATUS tt_PsmBlockAppStateChangeCompletion(void *a1) { (void)a1; return 0; }
-static WINAPI NTSTATUS tt_PsmDisconnect(void *a1) { (void)a1; return 0; }
+static WINAPI NTSTATUS tt_PsmApplyTaskCompletion(void *a1, void *a2) { (void)a2; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmBlockAppStateChangeCompletion(void *a1) { return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmDisconnect(void *a1) { return bi_lookup(a1); }
 static WINAPI NTSTATUS tt_PsmGetSessionInfo(DWORD sid, void *buf, DWORD *len)
 {
     (void)sid; (void)buf;
     if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
     return 0;
 }
-static WINAPI NTSTATUS tt_PsmInitializeExtension(void *a1, void *a2) { (void)a1; (void)a2; return 0; }
+/* PSM extensions load into the PSM server: a system-only call, and Titania runs no PSM server to extend */
+static WINAPI NTSTATUS tt_PsmInitializeExtension(void *a1, void *a2)
+{
+    (void)a2;
+    if (!a1) return BI_INVALID_PARAMETER;
+    NTSTATUS st = bi_system_only();
+    return st ? st : BI_NOT_FOUND;
+}
 static WINAPI NTSTATUS tt_PsmQueryApplicationInformation(void *a1, DWORD cls, void *buf, DWORD len, DWORD *ret_len)
 {
     (void)a1; (void)cls; (void)buf; (void)len;
@@ -2449,7 +2608,14 @@ static WINAPI NTSTATUS tt_PsmRegisterApplicationNotification2(void *a1, void *a2
     (void)a1; (void)a2;
     return tt_RegisterAppStateChangeNotification(cb, ctx, reg) == 0 ? 0 : (NTSTATUS)0xC000000D;
 }
-static WINAPI NTSTATUS tt_PsmRegisterDynamicProcess(HANDLE proc, void *info) { (void)proc; (void)info; return 0; }
+/* adds a process to a packaged application's PSM job: the process is checked, then its (absent) application */
+static WINAPI NTSTATUS tt_PsmRegisterDynamicProcess(HANDLE proc, void *info)
+{
+    if (!info) return BI_INVALID_PARAMETER;
+    auto get_pid = cm_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId");
+    if (!get_pid || !get_pid(proc)) return BI_INVALID_HANDLE;
+    return BI_NOT_FOUND;
+}
 static WINAPI NTSTATUS tt_PsmRegisterKeyNotification(void *key, void *cb, void *ctx, void **reg)
 {
     (void)key;
@@ -2461,20 +2627,25 @@ static WINAPI NTSTATUS tt_PsmRegisterManagerType(DWORD type, void **handle)
     if (handle && tt_mem_writable(handle, sizeof(*handle))) *handle = (void *)(uintptr_t)0x504D0001u;
     return 0;
 }
-static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsage(void *a1) { (void)a1; return 0; }
-static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsage2(void *a1, void *a2) { (void)a1; (void)a2; return 0; }
-static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsageByUser(void *sid) { (void)sid; return 0; }
-static WINAPI NTSTATUS tt_PsmSetApplicationPriority(void *a1, DWORD prio) { (void)a1; (void)prio; return 0; }
-static WINAPI NTSTATUS tt_PsmSetApplicationPriority2(void *a1, void *a2, DWORD prio) { (void)a1; (void)a2; (void)prio; return 0; }
-static WINAPI NTSTATUS tt_PsmSetApplicationProperties(void *a1, void *props) { (void)a1; (void)props; return 0; }
-static WINAPI NTSTATUS tt_PsmSetApplicationProperties2(void *a1, void *a2, void *props) { (void)a1; (void)a2; (void)props; return 0; }
-static WINAPI NTSTATUS tt_PsmSetApplicationProperties3(void *a1, void *a2, DWORD flags, void *props) { (void)a1; (void)a2; (void)flags; (void)props; return 0; }
-static WINAPI NTSTATUS tt_PsmSetApplicationPropertiesByUser(void *sid, void *a2, void *props) { (void)sid; (void)a2; (void)props; return 0; }
-static WINAPI NTSTATUS tt_PsmSetApplicationState(void *a1, DWORD state) { (void)a1; (void)state; return 0; }
-static WINAPI NTSTATUS tt_PsmSetApplicationState2(void *a1, void *a2, DWORD state) { (void)a1; (void)a2; (void)state; return 0; }
-static WINAPI NTSTATUS tt_PsmShutdownApplication(void *a1, DWORD flags) { (void)a1; (void)flags; return 0; }
-static WINAPI NTSTATUS tt_PsmUnblockAppStateChangeCompletion(void *a1) { (void)a1; return 0; }
-static WINAPI NTSTATUS tt_PsmWaitForAppResume(void *a1, DWORD timeout_ms) { (void)a1; (void)timeout_ms; return 0; }
+static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsage(void *a1) { return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsage2(void *a1, void *a2) { (void)a2; return bi_lookup(a1); }
+/* the user's packaged applications have no peak counters to reset (PsmQueryMemoryUsageByUser reports 0) */
+static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsageByUser(void *sid) { return bi_sid_ok(sid) ? 0 : BI_INVALID_PARAMETER; }
+static WINAPI NTSTATUS tt_PsmSetApplicationPriority(void *a1, DWORD prio) { (void)prio; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmSetApplicationPriority2(void *a1, void *a2, DWORD prio) { (void)a2; (void)prio; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmSetApplicationProperties(void *a1, void *props) { return props ? bi_lookup(a1) : BI_INVALID_PARAMETER; }
+static WINAPI NTSTATUS tt_PsmSetApplicationProperties2(void *a1, void *a2, void *props) { (void)a2; return tt_PsmSetApplicationProperties(a1, props); }
+static WINAPI NTSTATUS tt_PsmSetApplicationProperties3(void *a1, void *a2, DWORD flags, void *props) { (void)a2; (void)flags; return tt_PsmSetApplicationProperties(a1, props); }
+static WINAPI NTSTATUS tt_PsmSetApplicationPropertiesByUser(void *sid, void *a2, void *props)
+{
+    if (!bi_sid_ok(sid)) return BI_INVALID_PARAMETER;
+    return tt_PsmSetApplicationProperties(a2, props);
+}
+static WINAPI NTSTATUS tt_PsmSetApplicationState(void *a1, DWORD state) { (void)state; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmSetApplicationState2(void *a1, void *a2, DWORD state) { (void)a2; (void)state; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmShutdownApplication(void *a1, DWORD flags) { (void)flags; return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmUnblockAppStateChangeCompletion(void *a1) { return bi_lookup(a1); }
+static WINAPI NTSTATUS tt_PsmWaitForAppResume(void *a1, DWORD timeout_ms) { (void)timeout_ms; return bi_lookup(a1); }
 
 TT_EXPORTS("coremessaging", coremessaging,
     TT_X(CoreUICallComputeMaximumMessageSize),
