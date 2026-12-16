@@ -26,6 +26,16 @@ DLL), `noload` (a DLL the test is linked to is missing) and `deferred` (`tests/c
 `make conformance-update [DLL=...] [ARCH=i386]` writes the results of the last `make conformance` runs to
 `expected-<arch>.tsv`. Do it after a fix, so that the fix cannot be lost again, and commit it with the fix.
 
+## Compare with Windows 11
+
+The `win-conformance` workflow (Actions tab, `.github/workflows/win-conformance.yml`) runs the same units on
+Windows 11 `10.0.26100` and writes `conformance/windows-26100-<arch>.tsv` (the columns of `expected-<arch>.tsv`) to the
+`win-probe-results` branch. Copy it to `tests/conformance/` after review, then
+`python3 -I gen/conformance/conformance.py classify x86_64 [--out-tsv F]` ranks every difference by test:
+`BUG-P0` (Titania crashes or times out, Windows does not), `BUG` (a line fails only on Titania), `BAIL` (Titania runs
+under half of Windows' checks), `WINEISM` (a line fails only on Windows: Titania matches Wine, not Windows) and
+`WINDRIFT` (a line fails on both: the test disagrees with 26100, not Titania's bug).
+
 ## Write a unit
 
 Add `tests/conformance/titania/<dll>/<unit>.c`; nothing else is needed (a new `<dll>` directory is found by itself):

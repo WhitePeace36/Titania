@@ -132,6 +132,10 @@ jobs:
     needs: [probe]
     if: always()
     timeout-minutes: 10
+    # win-conformance.yml's publish writes the same branch
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
     steps:
       - name: Download all suite artifacts
         uses: actions/download-artifact@v4
@@ -155,8 +159,10 @@ jobs:
           git config --global --add safe.directory '*'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # keep win-conformance.yml's conformance/ (the rest of the branch is this run's)
+          git fetch -q --depth=1 origin win-probe-results && git checkout FETCH_HEAD -- conformance 2>/dev/null
           git add .
           git commit -m "win-oracle results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
-          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git push --force origin HEAD:refs/heads/win-probe-results 2>&1
           exit 0

@@ -1,0 +1,174 @@
+# Wine's conformance tests (tests/conformance/) on real Windows 11 (windows-latest, 10.0.26100): the per-line reference
+# for "gen/conformance/conformance.py classify ARCH" (BUG, WINDRIFT, WINEISM, BUG-P0, BAIL; docs/CONFORMANCE.md).
+# bins: make conformance-bins in the Arch container of tests.yml -> artifact wtest-<arch> (bins/, units.tsv);
+# run: tools/win_probe/run_winetest.py, one shard per job, units serially -> artifact win-<arch>-<shard>;
+# publish: conformance.py parse-win-dir updates conformance/windows-26100-<arch>.tsv on the win-probe-results
+# branch (every other file there stays). Copy it to tests/conformance/ on main by hand, after review.
+name: win-conformance
+on:
+  workflow_dispatch:
+    inputs:
+      dlls:
+        description: 'tests (comma-separated, as make conformance DLL=), or all'
+        default: 'ntdll,kernel32,kernelbase,advapi32,crypt32,wininet,winhttp,ws2_32'
+        type: string
+      arches:
+        description: 'x86_64, i386 or both (comma-separated)'
+        default: 'x86_64,i386'
+        type: string
+      shards:
+        description: 'Windows jobs per arch'
+        default: 4
+        type: number
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      dlls: ${{ steps.p.outputs.dlls }}
+      arches: ${{ steps.p.outputs.arches }}
+      shards: ${{ steps.p.outputs.shards }}
+      shard_list: ${{ steps.p.outputs.shard_list }}
+    steps:
+      # the inputs reach shells and the job matrix: checked here, used only through env and these outputs
+      - id: p
+        shell: python
+        env:
+          DLLS: ${{ inputs.dlls }}
+          ARCHES: ${{ inputs.arches }}
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          import json, os, re, sys
+          dlls = [d for d in re.split(r'[,\s]+', os.environ['DLLS']) if d]
+          arches = [a for a in re.split(r'[,\s]+', os.environ['ARCHES']) if a]
+          shards = int(float(os.environ['SHARDS']))
+          if not dlls or not all(re.fullmatch(r'\w[\w.+-]*(/\w[\w.+-]*)?(:\w+)?', d) for d in dlls):
+              sys.exit('dlls: comma-separated test names (ntdll, titania/ntdll, ntdll:rtl) or all')
+          if not arches or not set(arches) <= {'x86_64', 'i386'}:
+              sys.exit('arches: x86_64, i386 or both')
+          if not 1 <= shards <= 32:
+              sys.exit('shards: 1 to 32')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('dlls=%s\narches=%s\nshards=%d\nshard_list=%s\n' % (
+                  ' '.join(dlls), json.dumps(sorted(set(arches))), shards, json.dumps(list(range(shards)))))
+
+  bins:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.plan.outputs.arches) }}
+    name: bins ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 180
+    steps:
+      - run: pacman -Sy --noconfirm --needed git >/dev/null
+      - uses: actions/checkout@v4
+      - run: .github/ci/arch-setup.sh
+      - name: make conformance-bins
+        env:
+          ARCH: ${{ matrix.arch }}
+          DLLS: ${{ needs.plan.outputs.dlls }}
+        run: |
+          set -eu
+          git config --global --add safe.directory '*'
+          if [ "$ARCH" = i386 ]; then build=build32 triple=i686-w64-mingw32; else build=build triple=x86_64-w64-mingw32; fi
+          # -k: a test that does not build is left out of units.tsv, the others still run
+          make ARCH="$ARCH" -j"$(nproc)" conformance-bins DLL="$DLLS" ||
+              echo "::warning title=conformance-bins $ARCH::not every test built, see $build/conformance/make.log above"
+          mkdir -p stage/bins
+          python3 -I gen/conformance/conformance.py units "$build" $DLLS > stage/units.tsv
+          cut -f3 stage/units.tsv | sort -u | while read -r exe; do
+              install -D -m644 "$build/conformance/t/$exe" "stage/bins/$exe"
+              "$triple-strip" "stage/bins/$exe"
+          done
+          [ -s stage/units.tsv ] || { echo "::error title=conformance-bins $ARCH::no unit built"; exit 1; }
+          echo "$ARCH: $(wc -l < stage/units.tsv) units, $(du -sh stage/bins | cut -f1)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wtest-${{ matrix.arch }}
+          path: stage/
+          retention-days: 7
+          if-no-files-found: error
+
+  run:
+    needs: [plan, bins]
+    # one arch's bins can fail: the other arch still runs (its jobs find no artifact and fail on their own)
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.plan.outputs.arches) }}
+        shard: ${{ fromJSON(needs.plan.outputs.shard_list) }}
+    name: run ${{ matrix.arch }} ${{ matrix.shard }}
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - uses: actions/download-artifact@v4
+        with:
+          name: wtest-${{ matrix.arch }}
+          path: wt
+      - name: run_winetest.py
+        run: python -I tools/win_probe/run_winetest.py --units wt/units.tsv --bins wt/bins --out out/${{ matrix.arch }} --shard ${{ matrix.shard }}/${{ needs.plan.outputs.shards }} --timeout 120
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-${{ matrix.arch }}-${{ matrix.shard }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: [plan, run]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # win-probe.yml's publish writes the same branch
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: win-*
+          path: win
+          merge-multiple: true
+      - name: windows-26100-<arch>.tsv to win-probe-results
+        shell: bash
+        env:
+          ARCHES: ${{ join(fromJSON(needs.plan.outputs.arches), ' ') }}
+        run: |
+          set -euo pipefail
+          echo "Windows sessions (0: no interactive desktop):"; cat win/*/session-*.txt 2>/dev/null | sort | uniq -c || true
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          base=
+          if [ "$rc" = 0 ]; then git fetch -q --depth=1 origin win-probe-results; base=$(git rev-parse FETCH_HEAD); fi
+          # the branch's tree, with only our files replaced, in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-conformance.index"
+          rm -f "$GIT_INDEX_FILE"
+          [ -z "$base" ] || git read-tree "$base"
+          for arch in $ARCHES; do
+              [ -d "win/$arch" ] || { echo "::warning title=publish::no results for $arch"; continue; }
+              tsv="$RUNNER_TEMP/windows-26100-$arch.tsv"
+              rm -f "$tsv"
+              [ -z "$base" ] || git show "$base:conformance/windows-26100-$arch.tsv" > "$tsv" 2>/dev/null || rm -f "$tsv"
+              python3 -I gen/conformance/conformance.py parse-win-dir --arch "$arch" "win/$arch" "$tsv"
+              git update-index --add --cacheinfo "100644,$(git hash-object -w "$tsv"),conformance/windows-26100-$arch.tsv"
+          done
+          [ -n "$(git ls-files)" ] || { echo "nothing to publish"; exit 0; }
+          tree=$(git write-tree)
+          if [ -n "$base" ] && [ "$tree" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$tree" -m "win-conformance results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          git push --force origin "$commit:refs/heads/win-probe-results"

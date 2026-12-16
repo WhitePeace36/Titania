@@ -5,6 +5,9 @@
   conformance.py update ARCH BUILD [test ...]     the last results become the expected ones ("make conformance-update")
   conformance.py select [--base REF]              the tests the changed source files can affect ("make conformance")
   conformance.py table                            the table of docs/CONFORMANCE.md, from the expected results
+  conformance.py units BUILD test ...             the built units: test, unit, exe (for tools/win_probe/run_winetest.py)
+  conformance.py parse-win-dir DIR OUT_TSV        updates OUT_TSV with run_winetest.py's DIR/<test>/<unit>.txt
+  conformance.py classify ARCH [--win TSV] [--out-tsv TSV]   Titania's expected results against Windows 11 26100's
   conformance.py selftest
 
 A test is a DLL or program ("ntdll", "cmd": Wine's tests and Titania's own for it), or "all".
@@ -12,6 +15,8 @@ Every unit runs alone in gen/wtest/run.py's sandbox. Files, in tests/conformance
   expected-<arch>.tsv   unit, status, checks, the lines with failures ("rtl.c:12,15"; more than LINES_MAX: "+N")
   flaky.txt             lines (or "*": the status) that differ from run to run and are not compared
   status.txt            tests that are not built: deferred or nobuild, and why
+  windows-26100-<arch>.tsv  the same columns as expected-<arch>.tsv, from a run on Windows 11 10.0.26100
+                        (.github/workflows/win-conformance.yml; the win-probe-results branch has the latest)
 Exit 1: something got worse. "missing": Titania has no such DLL, "noload": no DLL the test is linked to; "missing", "noload" and "deferred" never fail.
 """
 import argparse, os, re, subprocess, sys, tempfile, time, types
@@ -405,6 +410,103 @@ def select(files):
     return sorted(units), sorted(unknown)
 
 
+# ---- Windows 11 26100 as the reference (.github/workflows/win-conformance.yml) ----
+FOOTER = re.compile(r'^wtest-exitcode: (\w+)\s*\Z', re.M)    # tools/win_probe/run_winetest.py
+NOLOAD_CODES = (0xC0000135, 0xC0000139)    # STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND: Windows has no such DLL
+WIN_HEAD = """# Results of the conformance tests (%s) on Windows 11 10.0.26100, from .github/workflows/win-conformance.yml.
+# unit, status, checks, lines with failed checks
+"""
+CLASSES = ('BUG-P0', 'BUG', 'BAIL', 'WINEISM', 'WINDRIFT')
+
+
+def cmd_units(a):
+    bins = os.path.join(ROOT, a.build, 'conformance/t')
+    all_tests, skip = mk.tests(), mk.not_built()
+    for test, unit in mk.wanted(a.tests):
+        exe = '%s/%s' % (test, mk.exe_of(test, all_tests[test]))
+        if test in skip or not os.path.isfile(os.path.join(bins, exe)):
+            print('%s: not built' % test, file=sys.stderr)
+            continue
+        for u in [unit] if unit else mk.units_of(test, all_tests[test]):
+            print('%s\t%s\t%s' % (test, u, exe))
+
+
+def parse_win_log(text, unit):
+    """a run_winetest.py log -> the unit's result row (as run_one's), or None when the run was cut before the footer"""
+    m = FOOTER.search(text)
+    if not m:
+        return None
+    code = None if m.group(1) == 'timeout' else int(m.group(1))
+    r = wtest.parse(text, unit, code is None, code)
+    return {'status': 'noload' if code in NOLOAD_CODES else r[0], 'checks': r[1],
+            'lines': set(FAILED.findall(text)), 'more': 0}
+
+
+def cmd_parse_win_dir(a):
+    rows, cut = load_results(a.out_tsv), []
+    for top, _, files in os.walk(a.dir):
+        if top == a.dir:    # run_winetest.py's session-*.txt and summary-*.tsv
+            continue
+        test = os.path.relpath(top, a.dir).replace(os.sep, '/')
+        for name in sorted(f for f in files if f.endswith('.txt')):
+            with open(os.path.join(top, name), 'rb') as f:
+                text = f.read(wtest.LOG_MAX)    # and the end, with the footer, of a log the size limit stopped
+                f.seek(max(f.tell(), os.fstat(f.fileno()).st_size - 4096))
+                r = parse_win_log((text + f.read()).decode(errors='replace'), name[:-4])
+            key = '%s:%s' % (test, name[:-4])
+            if r:
+                rows[key] = r
+            else:
+                cut.append(key)
+    save_results(a.out_tsv, rows, WIN_HEAD % a.arch)
+    print('%s: %d units%s' % (a.out_tsv, len(rows), '; no exit code, not recorded: ' + ' '.join(cut) if cut else ''))
+
+
+def classify(tt, win, flaky):
+    """Titania's results against Windows' -> [(class, unit, what)]: a failing line, or for BUG-P0/BAIL the unit"""
+    out = []
+    for key in sorted(tt.keys() & win.keys()):
+        t, w, fl = tt[key], win[key], flaky.get(key, set())
+        if '*' in fl or w['status'] not in ('ok', 'fail') or t['status'] in ('missing', 'noload'):
+            continue    # Windows crashed or has no such DLL, or a status that differs from run to run: no reference
+        if t['status'] in ('crash', 'timeout'):
+            out.append(('BUG-P0', key, '%s; Windows %s' % (t['status'], w['status'])))
+            continue
+        if t['checks'] < w['checks'] / 2:
+            out.append(('BAIL', key, '%d checks, Windows %d' % (t['checks'], w['checks'])))
+        tl, wl = t['lines'] - fl, w['lines'] - fl
+        # a side with lines beyond LINES_MAX ("+N") may fail anywhere: no "passes there" claim against it
+        out += [('BUG', key, l) for l in sorted(tl - wl, key=line_key) if not w['more']]
+        out += [('WINDRIFT', key, l) for l in sorted(tl & wl, key=line_key)]
+        out += [('WINEISM', key, l) for l in sorted(wl - tl, key=line_key) if not t['more']]
+    return out
+
+
+def cmd_classify(a):
+    tt_path = os.path.join(CONF, 'expected-%s.tsv' % a.arch)
+    win_path = a.win or os.path.join(CONF, 'windows-26100-%s.tsv' % a.arch)
+    tt, win = load_results(tt_path), load_results(win_path)
+    if not win:
+        sys.exit('no Windows results in %s: the win-probe-results branch has them '
+                 '(git show origin/win-probe-results:conformance/%s)' % (win_path, os.path.basename(win_path)))
+    rows = classify(tt, win, load_flaky())
+    by_test = {}
+    for c, key, _ in rows:
+        by_test.setdefault(key.rpartition(':')[0], dict.fromkeys(CLASSES, 0))[c] += 1
+    total = {c: sum(n[c] for n in by_test.values()) for c in CLASSES}
+    print('%s: Titania (%s) against Windows 11 26100 (%s), %d units in both' % (
+        a.arch, os.path.relpath(tt_path, ROOT), win_path, len(tt.keys() & win.keys())))
+    fmt = '%-24s' + ' %9s' * len(CLASSES)
+    print(fmt % (('test',) + CLASSES))
+    for t, n in sorted(by_test.items(), key=lambda kv: tuple(-kv[1][c] for c in CLASSES) + (kv[0],)):
+        print(fmt % ((t,) + tuple(n[c] for c in CLASSES)))
+    print(fmt % (('all',) + tuple(total[c] for c in CLASSES)))
+    if a.out_tsv:
+        with open(a.out_tsv, 'w') as f:
+            f.write('# class\tunit\tline, or why\n')
+            f.writelines('%s\t%s\t%s\n' % r for r in sorted(rows, key=lambda r: (CLASSES.index(r[0]), r[1])))
+
+
 # ---- docs/CONFORMANCE.md ----
 def cmd_table(a):
     exp = {arch: load_results(os.path.join(CONF, 'expected-%s.tsv' % arch)) for arch in mk.TRIPLE}
@@ -464,6 +566,39 @@ def cmd_selftest(_):
         assert load_results(tmp) == rows
     finally:
         os.remove(tmp)
+    # Windows 26100: run_winetest.py logs and the five classes
+    summ = '0a1b:rtl:0.5 %d tests executed (0 marked as todo, %d failures), 0 skipped.\n'
+    assert parse_win_log('rtl.c:5: Test failed: x\n' + summ % (40, 1) + 'wtest-exitcode: 1\n', 'rtl') == \
+        row('fail', 40, ['rtl.c:5'])
+    assert parse_win_log(summ % (40, 0) + '\nwtest-exitcode: 0\n', 'rtl') == row('ok', 40)
+    assert parse_win_log('x\nwtest-exitcode: timeout\n', 'rtl')['status'] == 'timeout'
+    assert parse_win_log('x\nwtest-exitcode: 3221225781\n', 'rtl')['status'] == 'noload'
+    assert parse_win_log('x\nwtest-exitcode: 3221225477\n', 'rtl')['status'] == 'crash'
+    assert parse_win_log(summ % (40, 0), 'rtl') is None
+    tt = {'a:p0': row('crash', 0), 'a:line': row('fail', 90, ['a.c:1', 'a.c:2']), 'b:bail': row('ok', 10),
+          'b:wineism': row('ok', 50), 'b:noref': row('fail', 9, ['b.c:1']), 'b:flaky': row('fail', 9, ['b.c:3']),
+          'b:cut': dict(row('fail', 9, ['b.c:1']), more=5), 'b:titania-only': row('crash')}
+    win = {'a:p0': row('ok', 50), 'a:line': row('fail', 90, ['a.c:2', 'a.c:3']), 'b:bail': row('ok', 30),
+           'b:wineism': row('fail', 50, ['b.c:9']), 'b:noref': row('crash'), 'b:flaky': row('fail', 9, ['b.c:3']),
+           'b:cut': row('fail', 9, ['b.c:2']), 'c:windows-only': row('ok')}
+    got = classify(tt, win, {'b:flaky': {'b.c:3'}})
+    assert got == [('BUG', 'a:line', 'a.c:1'), ('WINDRIFT', 'a:line', 'a.c:2'), ('WINEISM', 'a:line', 'a.c:3'),
+                   ('BUG-P0', 'a:p0', 'crash; Windows ok'), ('BAIL', 'b:bail', '10 checks, Windows 30'),
+                   ('BUG', 'b:cut', 'b.c:1'), ('WINEISM', 'b:wineism', 'b.c:9')], got
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(d + '/w/titania/ntdll')
+        with open(d + '/w/titania/ntdll/rtl.txt', 'w') as f:
+            f.write('rtl.c:5: Test failed: x\n' + summ % (40, 1) + 'wtest-exitcode: 1\n')
+        with open(d + '/w/titania/ntdll/cut.txt', 'w') as f:
+            f.write('started\n')
+        with open(d + '/w/titania/ntdll/big.txt', 'w', newline='\r\n') as f:    # past LOG_MAX, Windows newlines
+            f.write('a.c:1: Test failed: x\n' + ' ' * wtest.LOG_MAX + '\nwtest-exitcode: timeout\n')
+        with open(d + '/w/session-0.txt', 'w') as f:
+            f.write('session 1\n')
+        save_results(d + '/out.tsv', {'old:keep': row('ok', 3)}, '')
+        cmd_parse_win_dir(types.SimpleNamespace(dir=d + '/w', out_tsv=d + '/out.tsv', arch='x86_64'))
+        assert load_results(d + '/out.tsv') == {'old:keep': row('ok', 3), 'titania/ntdll:rtl': row('fail', 40, ['rtl.c:5']),
+                                                  'titania/ntdll:big': row('timeout', 0, ['a.c:1'])}
     # H5: x86_64 spec_exports excludes arm64ec-only symbols and keeps -arch=!arm64ec
     specs32 = list(mk.spec_exports('tests/conformance/wine/dlls/kernel32/kernel32.spec', 'i386'))
     assert ('CreateFileW' in {s[3] for s in specs32}) and mk.def_name('stdcall', [], 'Beep', ['long', 'long'], 'i386') == 'Beep@8'
@@ -526,6 +661,20 @@ def main():
     p.add_argument('--base', default='origin/main')
     p.set_defaults(fn=cmd_select)
     sub.add_parser('table').set_defaults(fn=cmd_table)
+    p = sub.add_parser('units')
+    p.add_argument('build')
+    p.add_argument('tests', nargs='+')
+    p.set_defaults(fn=cmd_units)
+    p = sub.add_parser('parse-win-dir')
+    p.add_argument('dir')
+    p.add_argument('out_tsv')
+    p.add_argument('--arch', choices=list(mk.TRIPLE), default='x86_64', help='for the file header only')
+    p.set_defaults(fn=cmd_parse_win_dir)
+    p = sub.add_parser('classify')
+    p.add_argument('arch', choices=list(mk.TRIPLE))
+    p.add_argument('--win', help='Windows results (default: tests/conformance/windows-26100-ARCH.tsv)')
+    p.add_argument('--out-tsv', help='write every finding: class, unit, line')
+    p.set_defaults(fn=cmd_classify)
     sub.add_parser('selftest').set_defaults(fn=cmd_selftest)
     a = ap.parse_args()
     a.fn(a)
