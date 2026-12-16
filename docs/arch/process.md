@@ -233,7 +233,10 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   thread's start always go through `KiUserApcDispatcher`/`LdrInitializeThunk` (a captured CONTEXT, NtContinue back
   through ntdll's NtContinue stub; hooks on them fire; the thread start's CONTEXT is the initial one, a hook's change
   of its Rcx, Rdx, Rip or Rsp takes effect), through the callback when one is set. NtContinue: never. The TEB's InstrumentationCallback*
-  fields are the callback's. A fault at the callback's own address is dispatched without it. Not covered:
+  fields are the callback's. A fault at the callback's own address is dispatched without it. A callback that handles
+  a fault itself (Denuvo's) leaves no "dispatching exception" line, so with TITANIA_DEBUG the fault handler logs
+  each one it sends there (`log_icb_fault`, once per code and address among the thread's last 16; not single steps
+  or execute faults on the program's PAGE_NOACCESS/reserved memory, which is code decrypted on demand). Not covered:
   KiUserCallbackDispatcher, Win32 functions (no system calls inside the runtime), NtRaiseException (no kernel
   round trip), the main thread's start, r10 of a stub copy outside ntdll (ntdll's own stub), the Rip a hook on
   NtContinue sees for a thread start (`tt_instr_kiuser_resume` in the host binary, not RtlUserThreadStart; the
@@ -309,8 +312,10 @@ A complete x64 SEH implementation:
   module, `RtlPcToFileHeader` and `RtlLookupFunctionEntry` answer NULL, so a program's own stack walk
   from that context sees a leaf frame there; Titania's dispatch starts at the program frame instead.
   Never silent: each dispatched host fault logs one signal-safe line at the default level (signal, pc
-  as host object+offset, thread id, fault address), the first 16 per process, then one line that
-  further ones are not logged. Host frames are left without cleanup, so a fault that can only be a
+  as host object+offset, thread id, fault address), once per site (the host pc, or the host caller's
+  return address for a call into program memory that cannot run) and signal, up to 64 sites per
+  process, then one line that further ones are not logged (a fixed count was used up by Denuvo's
+  expected faults and hid the crash after them). Host frames are left without cleanup, so a fault that can only be a
   bug of the runtime stays fatal, with that line and the reason (`tt_host_fault_fatal`, `seh_diag.h`):
   inside a no-suspend region (`tt_nosuspend > 0`: a lock of the runtime is held, a handler would hang
   on it; code that holds a lock while it touches program memory must probe first, `tt_probe_*`), with

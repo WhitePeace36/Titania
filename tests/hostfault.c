@@ -376,16 +376,31 @@ static LONG WINAPI top_filter(EXCEPTION_POINTERS *ep)
     ExitProcess(r->ExceptionInformation[1] == (ULONG_PTR)noaccess + 0x100 ? 77 : 72);
     return EXCEPTION_EXECUTE_HANDLER;
 }
+#ifdef __x86_64__
+static int icb_child(void);
+#endif
 static int child(const char *mode)
 {
     char buf[32];
     if (!strcmp(mode, "die")) { p_memcpy(buf, noaccess + 0x100, 16); return 60; }
-    if (!strcmp(mode, "many")) {   /* more handled faults than the log takes lines of (run_tests.sh counts them) */
+    if (!strcmp(mode, "many")) {   /* repeated faults at two sites: one log line per site (run_tests.sh counts them) */
         int i;
         AddVectoredExceptionHandler(1, veh);
         veh_mode = 1;
         for (i = 0; i < 40; i++) if (!setjmp(jb)) p_memcpy(buf, noaccess + 0x100, 16);
-        return veh_calls == 40 ? 0 : 59;
+        for (i = 0; i < 40; i++) if (!setjmp(jb)) p_memset(noaccess + 0x200, 0x55, 16);
+        return veh_calls == 80 ? 0 : 59;
+    }
+    if (!strcmp(mode, "icb")) {
+#ifdef __x86_64__
+        int r = icb_child();
+        if (r) printf("ICB fail %d\n", r);
+        else printf("ICB 1\n");
+        return r;
+#else
+        printf("ICB 0\n");   /* (no instrumentation callback on 32-bit) */
+        return 0;
+#endif
     }
     SetUnhandledExceptionFilter(top_filter);
     /* Faults that can only be a bug of the runtime never reach the program (its filter would exit with 7x): with a
@@ -438,6 +453,21 @@ static void test_vectored_with_callback(void)
     i.cb = NULL;
     CHECK(sip && sip(GetCurrentProcess(), 40, &i, sizeof i) == 0, "callback: clear");
     CHECK(icb_calls > 0, "callback: never called");
+}
+static __attribute__((noinline)) void touch_noaccess(void) { (void)*(volatile char *)(noaccess + 0x100); }
+/* "icb": with TITANIA_DEBUG a fault the callback gets is logged once per address, also when it repeats (run_tests.sh
+ * greps the log); an execute fault on PAGE_NOACCESS memory (code decrypted on demand, Denuvo) is not */
+static int icb_child(void)
+{
+    struct { ULONG version, reserved; void *cb; } i = { 0, 0, (void *)icb };
+    LONG (WINAPI *sip)(HANDLE, ULONG, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationProcess");
+    int k;
+    if (!sip || sip(GetCurrentProcess(), 40, &i, sizeof i)) return 58;
+    AddVectoredExceptionHandler(1, veh);
+    veh_mode = 1;
+    for (k = 0; k < 3; k++) if (!setjmp(jb)) touch_noaccess();
+    if (!setjmp(jb)) ((void (*)(void))(noaccess + 0x4000))();
+    return veh_calls == 4 && icb_calls >= 4 ? 0 : 57;
 }
 #endif
 int main(int argc, char **argv)

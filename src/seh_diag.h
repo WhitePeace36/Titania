@@ -439,15 +439,22 @@ static inline const char *tt_host_fault_fatal(const siginfo_t *si, uintptr_t sp)
     return NULL;
 }
 /* Host faults that go to the program are logged at the default level, or a bug of the runtime vanishes in a program's
- * catch-all handler: the first TT_HOST_FAULT_LINES of a process (0: log it), then once that no more follow (1), then
- * nothing (2). */
-enum { TT_HOST_FAULT_LINES = 16 };
-static inline int tt_host_fault_log_slot(void)
+ * catch-all handler: once per site (the host pc, or the host call that landed in the program's memory) and signal, for
+ * the first TT_HOST_FAULT_SITES sites of a process (0: log it), then once that no more follow (1), else nothing (2).
+ * Bug: a count of 16 lines, used up by Denuvo's expected faults (_initterm calling encrypted pages, ARC Raiders), hid
+ * the crash after them. Lock-free, async-signal-safe. */
+enum { TT_HOST_FAULT_SITES = 64 };
+static inline int tt_host_fault_log_slot(uintptr_t site, int sig)
 {
-    static int count;
-    if (__atomic_load_n(&count, __ATOMIC_RELAXED) > TT_HOST_FAULT_LINES) return 2;
-    int n = __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED);
-    return n < TT_HOST_FAULT_LINES ? 0 : n == TT_HOST_FAULT_LINES ? 1 : 2;
+    static uint64_t seen[TT_HOST_FAULT_SITES];   /* (lock-free on i386 too: cmpxchg8b) */
+    static int full;
+    uint64_t key = (uint64_t)site << 8 | (uint8_t)sig;   /* (never 0: a free slot) */
+    for (uint64_t &s : seen) {
+        uint64_t v = __atomic_load_n(&s, __ATOMIC_RELAXED);
+        if (!v && __atomic_compare_exchange_n(&s, &v, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;
+        if (v == key) return 2;
+    }
+    return __atomic_exchange_n(&full, 1, __ATOMIC_RELAXED) ? 2 : 1;
 }
 /* TitaniaSehGuardTest(NULL, bad, 0x7E570002) with TITANIA_TEST_HOOKS=1: a write to 'bad' with the stack pointer on the
  * alternate signal stack, as a fault inside one of the runtime's signal handlers has it */

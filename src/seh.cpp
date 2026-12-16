@@ -2651,7 +2651,7 @@ static size_t append_host_addr(char *buf, size_t n, size_t p, DWORD64 pc)   /* "
 /* ret: the host return address of a call that landed in the program's memory (0: pc is the host code) */
 static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret, const char *fatal)
 {
-    int slot = fatal ? 0 : tt_host_fault_log_slot();
+    int slot = fatal ? 0 : tt_host_fault_log_slot((uintptr_t)(ret ? ret : pc), sig);
     if (slot > 1) return;
     char buf[512]; size_t p = 0;
     if (slot) p = crash_append_str(buf, sizeof buf, p, "further host faults dispatched to the program are not logged");
@@ -2672,6 +2672,44 @@ static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret
         if (fatal) p = crash_append_str(buf, sizeof buf, p, fatal);
     }
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p, /*dup_stderr=*/true);
+}
+/* TITANIA_DEBUG: a fault that goes to the program's instrumentation callback first. When the callback handles it itself
+ * (Denuvo's does), no "dispatching exception" line follows: a crash its handlers reported left no trace (ARC Raiders).
+ * Once per code and address among the thread's last 16; left out: single steps (tracing) and execute faults on the
+ * program's PAGE_NOACCESS or reserved memory (code decrypted on demand, thousands). Async-signal-safe. */
+static void log_icb_fault(const EXCEPTION_RECORD *rec, const void *cb)
+{
+    static __thread uintptr_t seen_pc[16];
+    static __thread DWORD seen_code[16];
+    static __thread unsigned next;
+    uintptr_t pc = (uintptr_t)rec->ExceptionAddress;
+    if (rec->ExceptionCode == 0x80000004 /* EXCEPTION_SINGLE_STEP */) return;
+    bool av = rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2;
+    if (av && rec->ExceptionInformation[0] == 8 && tt_vm_program_prot((const void *)pc) == 0x01 /* PAGE_NOACCESS, reserved */) return;
+    for (unsigned i = 0; i < 16; i++) if (seen_pc[i] == pc && seen_code[i] == rec->ExceptionCode) return;
+    seen_pc[next % 16] = pc; seen_code[next % 16] = rec->ExceptionCode; next++;
+    char buf[512]; size_t p = 0;
+    p = crash_append_str(buf, sizeof buf, p, "exception 0x");
+    p = crash_append_hex(buf, sizeof buf, p, rec->ExceptionCode);
+    p = crash_append_str(buf, sizeof buf, p, " at");
+    tt::module_loc loc = tt::locate_module_by_addr_signal((const void *)pc);
+    if (loc.found) {
+        p = crash_append_str(buf, sizeof buf, p, " 0x");
+        p = crash_append_hex(buf, sizeof buf, p, pc);
+        p = crash_append_str(buf, sizeof buf, p, " (");
+        p = crash_append_str(buf, sizeof buf, p, loc.name);
+        p = crash_append_str(buf, sizeof buf, p, "+0x");
+        p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(pc - (uintptr_t)loc.base));
+        p = crash_append_str(buf, sizeof buf, p, ")");
+    } else p = append_host_addr(buf, sizeof buf, p, pc);
+    if (av) {
+        ULONG_PTR kind = rec->ExceptionInformation[0];
+        p = crash_append_str(buf, sizeof buf, p, kind == 8 ? ", execute at 0x" : kind == 1 ? ", write to 0x" : ", read of 0x");
+        p = crash_append_hex(buf, sizeof buf, p, (uint64_t)rec->ExceptionInformation[1]);
+    }
+    p = crash_append_str(buf, sizeof buf, p, ": to the instrumentation callback 0x");
+    p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)cb);
+    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
 }
 static __thread bool ac_reported;   /* this thread had its one #AC exception */
 /* Linux reports both #DE divide-by-zero and #DE quotient overflow (e.g. INT_MIN / -1) as FPE_INTDIV:
@@ -3189,6 +3227,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)kued;
     if (cb && rec->ExceptionAddress != cb) {
+        if (__builtin_expect(tt_debug, 0)) log_icb_fault(rec, cb);
         /* Windows x64 KiExceptionExit uses iretq (sets R10 = kued, RIP = cb; preserves RCX). */
         uc->uc_mcontext.gregs[REG_R10] = (greg_t)kued;
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)cb;
