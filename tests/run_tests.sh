@@ -647,6 +647,7 @@ run "ntdll fastfail under TITANIA_LOG + TITANIA_RELAY=1 (signal-safe log_fd + re
 run "ntdll NtQueryAttributesFile on host objects: a FIFO does not block, an unreadable directory answers, symlinks (review 258 L1), reparse points (topic 263)" "NTDLL QATTR OK" sh -c 'd=$(mktemp -d) || exit 1; mkfifo "$d/fifo" && mkdir "$d/locked" && chmod 000 "$d/locked" && printf 12345 > "$d/target" && ln -s target "$d/link" && ln -s nowhere "$d/dangling" && mkdir "$d/tdir" && ln -s tdir "$d/dlink" || exit 1; timeout 60 env TITANIA_STRICT=1 ../titania ntdll.exe qattr "Z:$d"; R=$?; chmod 700 "$d/locked"; rm -rf "$d"; exit $R'
 run "vm (64-bit layout: bottom-up placement below 8 TB, heaps, views, stacks; guard pages; image regions; placeholders)" "VM OK" env TITANIA_STRICT=1 ../titania vm.exe
 run "vm with the parse of /proc/self/maps (kernels without PROCMAP_QUERY: host memory, stacks, images)" "VM OK" env TITANIA_STRICT=1 TITANIA_VM_TEST=mapsparse ../titania vm.exe
+run "lmdb_env_poe2 (LMDB 0.9 and master environment open: lock file, NULL-DACL Global mutexes, MEM_RESERVE view past the file grown by VirtualAlloc)" "LMDB_ENV_POE2 OK" env TITANIA_STRICT=1 ../titania lmdb_env_poe2.exe
 # the runtime under a path of over 300 bytes (a deep Steam library): its code's mapping has a name longer than any
 # buffer, and its queries must still be the ioctl's (a hard link: the same file, no copy)
 hp=$PWD/$B/tests/hostpath-$(printf '%0150d' 0)/$(printf '%0150d' 0)

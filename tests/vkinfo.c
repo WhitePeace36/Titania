@@ -586,6 +586,26 @@ static void test_multi_instance_probe_teardown(VkInstance main_inst, VkPhysicalD
         (PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR_)gipa(main_inst, "vkGetPhysicalDeviceWin32PresentationSupportKHR");
     CHECKT(win32_pres != NULL);
 
+    /* VK_EXT_headless_surface is Titania's own (other processes' windows): neither listed nor enableable, as winevulkan */
+    {
+        LOAD(NULL, vkEnumerateInstanceExtensionProperties);
+        uint32_t ie = 0;
+        vkEnumerateInstanceExtensionProperties(NULL, &ie, NULL);
+        VkExtensionProperties *iext = calloc(ie ? ie : 1, sizeof *iext);
+        CHECKT(iext && vkEnumerateInstanceExtensionProperties(NULL, &ie, iext) == VK_SUCCESS);
+        int headless = 0, win32 = 0;
+        for (uint32_t i = 0; iext && i < ie; i++) {
+            if (!strcmp(iext[i].extensionName, "VK_EXT_headless_surface")) headless = 1;
+            if (!strcmp(iext[i].extensionName, "VK_KHR_win32_surface")) win32 = 1;
+        }
+        free(iext);
+        CHECKT(!headless && win32);
+        const char *hn = "VK_EXT_headless_surface";
+        VkInstanceCreateInfo hci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, NULL, 0, NULL, 1, &hn };
+        VkInstance hinst = VK_NULL_HANDLE;
+        CHECKT(vkCreateInstance(&hci, NULL, &hinst) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    }
+
     /* Exercise vkEnumeratePhysicalDeviceGroups mapping path if available (Vulkan 1.1+) */
     if (vkEnumeratePhysicalDeviceGroups) {
         uint32_t gc = 0;

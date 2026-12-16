@@ -2241,3 +2241,6 @@ src/oledrag.cpp           ^(oledrag|wave_999)\b
 src/menu.cpp              ^(user32ext|user32_585|wave_999)\b
 src/dcomp.cpp             ^(dcomp|wave_999)\b
 src/dcomp_xform.inc       ^(dcomp|wave_999)\b
+tests/lmdb_env_poe2.c     ^lmdb_env_poe2\b
+src/ntdll_vm.cpp          ^(lmdb_env_poe2|vm|wave_942)\b
+src/kernel32_vm.cpp       ^(lmdb_env_poe2|vm)\b

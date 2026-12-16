@@ -1240,7 +1240,7 @@ void tt_memory_mark_no_change(void *alloc_base)
  * came out committed and writable; then (review 247) an executable view's picked-up pages were not executable, and
  * commit was rebuilt from the data file after the last view was unmapped (committed pages never written came back
  * reserved). (mem_lock; the fault path's first look at nrviews is unlocked) */
-struct rsec { uint64_t pages; uint64_t *bits; uint64_t gen; int refs; bool shared; };
+struct rsec { uint64_t pages; uint64_t *bits; uint64_t gen; int refs; bool shared; int fd; /* a file's view: tt_memory_file_view_section */ };
 struct reserve_view { uint8_t *base; size_t size; uint64_t off; DWORD prot; rsec *sec; uint64_t seen_gen; };
 static reserve_view *rviews; static int nrviews, caprviews;
 static int rview_find(const void *a)
@@ -1270,7 +1270,26 @@ void *tt_memory_section_new(uint64_t size)
     rsec *s = (rsec *)calloc(1, sizeof *s);
     uint64_t *bits = s ? (uint64_t *)calloc((size_t)words + 1, 8) : nullptr;
     if (!bits) { free(s); return nullptr; }
-    *s = (rsec){ pages, bits, 1, 1, false };
+    *s = (rsec){ pages, bits, 1, 1, false, -1 };
+    return s;
+}
+/* a MEM_RESERVE view of a file's data section (ntdll_vm.cpp map_view): commit state over the section's first size
+ * bytes, the pages the file holds (file_size) committed; VirtualAlloc(MEM_COMMIT) past them first extends the file
+ * (rview_grow_file), as Windows extends the section of such a view. LMDB maps its whole map size this way and commits
+ * each new page (bug: STATUS_INVALID_PARAMETER, before that STATUS_INVALID_VIEW_SIZE, so its environments failed
+ * to open with "Access is denied": PoE2's PSO caches). One reference (NULL: no memory or descriptor).
+ * Each view has its own commit state; another view's (or process's) growth of the file shows at the first touch
+ * (rsec_cover_file). shortcut: VirtualQuery reports such pages reserved until touched; share the state through the
+ * section object if a program needs it exact. */
+void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size)
+{
+    rsec *s = (rsec *)tt_memory_section_new(size);
+    if (!s) return nullptr;
+    s->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (s->fd < 0) { free(s->bits); free(s); return nullptr; }
+    uint64_t n = std::min(s->pages, (file_size + 0xFFF) >> 12);
+    memset(s->bits, 0xFF, (size_t)(n >> 6) * 8);
+    if (n & 63) s->bits[n >> 6] = (1ull << (n & 63)) - 1;
     return s;
 }
 bool tt_memory_section_extend(void *sec, uint64_t new_size)
@@ -1294,7 +1313,7 @@ bool tt_memory_section_extend(void *sec, uint64_t new_size)
     mem_lock_leave();
     return true;
 }
-static void rsec_put_locked(rsec *s) { if (s && !--s->refs) { free(s->bits); free(s); } }
+static void rsec_put_locked(rsec *s) { if (s && !--s->refs) { if (s->fd >= 0) close(s->fd); free(s->bits); free(s); } }
 void tt_memory_section_put(void *sec)
 {
     if (!sec) return;
@@ -1361,6 +1380,36 @@ static void rview_commit(int k, uint8_t *a, size_t len)
     s->gen++;
     if (current) v.seen_gen = s->gen;
 }
+/* a file view's section (rsec fd) as far as the file reaches now: another process's view committed pages past the
+ * end it had (grew the file), or NtExtendSection did, as Windows' one shared section of the file sees them. Async-
+ * signal-safe (the fault path): fstat and the bitmap only. mem_lock held */
+static void rsec_cover_file(rsec *s)
+{
+    struct stat st;
+    if (fstat(s->fd, &st)) return;
+    uint64_t n = std::min(s->pages, ((uint64_t)st.st_size + 0xFFF) >> 12);
+    bool changed = false;
+    for (uint64_t p = 0; p < n; p++) {
+        uint64_t &w = s->bits[p >> 6], m = 1ull << (p & 63);
+        if (!(p & 63) && n - p >= 64) { changed |= w != ~0ull; w = ~0ull; p += 63; continue; }
+        changed |= !(w & m); w |= m;
+    }
+    if (changed) s->gen++;
+}
+/* committing [.., end) of reserve view k of a file (rsec fd): the file first reaches end, its space allocated (a
+ * hole would be a SIGBUS at a write through the view when the disk is full); 0 or the error */
+static DWORD rview_grow_file(int k, const uint8_t *end)
+{
+    const reserve_view &v = rviews[k];
+    uint64_t want = v.off + (uint64_t)(end - v.base);
+    struct stat st;
+    if (fstat(v.sec->fd, &st)) return tt_errno_to_win(errno);
+    if ((uint64_t)st.st_size >= want) return 0;
+    if (want > (uint64_t)INT64_MAX) return 112 /* ERROR_DISK_FULL */;
+    int e;
+    do e = posix_fallocate(v.sec->fd, st.st_size, (off_t)(want - (uint64_t)st.st_size)); while (e == EINTR);
+    return !e ? 0 : e == ENOSPC || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e);
+}
 /* a view [base, base+size) of a SEC_RESERVE section (sec: tt_memory_section_new), mapped PROT_NONE at off with the
  * view's protection prot */
 static void register_reserved_locked(void *base, size_t size, DWORD prot, void *sec, uint64_t off, uint8_t flags)
@@ -1377,7 +1426,7 @@ static void register_reserved_locked(void *base, size_t size, DWORD prot, void *
         rviews[nrviews] = (reserve_view){ (uint8_t *)base, size, off, prot, s, s->gen };
         __atomic_store_n(&nrviews, nrviews + 1, __ATOMIC_RELEASE);
         rview_pick_up(nrviews - 1, (uint8_t *)base, size);
-    } else if (mprotect(base, size, win_to_prot(prot)) == 0) region_set((uint8_t *)base, size, prot, MEM_COMMIT);   /* no memory: committed, as before */
+    } else if (s->fd < 0 && mprotect(base, size, win_to_prot(prot)) == 0) region_set((uint8_t *)base, size, prot, MEM_COMMIT);   /* no memory: committed, as before (a file's view stays reserved: past its end a touch would be a SIGBUS) */
 }
 void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec, uint64_t off)
 {
@@ -1415,6 +1464,7 @@ static bool rview_fault(void *addr, int write)
     region_node *n = k >= 0 ? region_find(pg) : NULL;
     if (n && n->r.state == MEM_RESERVE) {
         region_in_fault = true;
+        if (rviews[k].sec->fd >= 0) rsec_cover_file(rviews[k].sec);
         if (rview_pick_up(k, pg, 0x1000)) n = region_find(pg);
         region_in_fault = false;
     }
@@ -2102,6 +2152,9 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
         int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !is_reset ? rview_find(a) : -1;
+        if (k >= 0 && rviews[k].sec->fd >= 0) {
+            if (DWORD e = rview_grow_file(k, a + size)) { mem_lock_leave(); *err = e; return NULL; }
+        }
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
         else if (type & 0x01000000u /* MEM_RESET_UNDO */) { res = a; }
         else {
@@ -2215,6 +2268,7 @@ NTSTATUS tt_vm_status(DWORD err, int op)
     case 50: return (NTSTATUS)0xC00000BB;                         /* STATUS_NOT_SUPPORTED */
     case 998: return (NTSTATUS)0xC0000005;
     case 1314: return (NTSTATUS)0xC0000061;                       /* STATUS_PRIVILEGE_NOT_HELD */
+    case 112: return (NTSTATUS)0xC000007F;                        /* STATUS_DISK_FULL (a file view's commit, rview_grow_file) */
     case 487:   /* ERROR_INVALID_ADDRESS */
         return op == TT_VM_ALLOC ? (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ : op == TT_VM_FREE ? (NTSTATUS)0xC00000A0 /* STATUS_MEMORY_NOT_ALLOCATED */ :
                op == TT_VM_PROTECT ? (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ : (NTSTATUS)0xC000000D;

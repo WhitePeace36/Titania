@@ -65,6 +65,8 @@ void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
 DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old);   /* kernel32_vm.cpp */
 NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t off, DWORD wp, void *rsec, bool file_backed);   /* kernel32_vm.cpp */
 NTSTATUS tt_vm_unmap_view_preserve(const void *p);   /* kernel32_vm.cpp */
+void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size);   /* kernel32_vm.cpp */
+void tt_memory_section_put(void *sec);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
 
 namespace {
@@ -631,14 +633,20 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (alloc_type & ~(0x3Fu | 0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
                        0x20000000u /* MEM_LARGE_PAGES */ | MEM_DOS_LIM | SEC_LARGE_PAGES | 0x4000u /* MEM_REPLACE_PLACEHOLDER */))
         return ST_INVALID_PARAMETER;
-    if ((alloc_type & 0x2000u /* MEM_RESERVE */) && !o->u.mapping.rsec) return ST_INVALID_PARAMETER;
+    /* MEM_RESERVE on a file's data section: the view may reach past the section, those pages reserved until
+     * VirtualAlloc(MEM_COMMIT) extends the file over them (only a writable section can grow:
+     * STATUS_SECTION_PROTECTION). This process only: another one's view goes through the broker. */
+    const bool file_rsv = (alloc_type & 0x6000u) == 0x2000u /* MEM_RESERVE, no MEM_REPLACE_PLACEHOLDER */ && !pid && !o->u.mapping.rsec &&
+                          (o->u.mapping.prot & (SEC_FILE | SEC_IMAGE)) == SEC_FILE;
+    if ((alloc_type & 0x2000u /* MEM_RESERVE */) && !o->u.mapping.rsec && !file_rsv) return ST_INVALID_PARAMETER;
+    if (file_rsv && (o->u.mapping.prot & 0xFF) != 0x04 && (o->u.mapping.prot & 0xFF) != 0x40) return ST_SECTION_PROTECTION;
     if (*size && commit > *size) return ST_INVALID_PARAMETER;
     /* MEM_REPLACE_PLACEHOLDER: a data view over exactly one placeholder at base, here (tt_vm_map_placeholder_view) */
     const bool replace_ph = (alloc_type & 0x4000) != 0;
     if (replace_ph && !*base) return ST_INVALID_PARAMETER;
     if (replace_ph && (pid || (o->u.mapping.prot & SEC_IMAGE))) return ST_NOT_SUPPORTED;
     uint64_t total = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE), limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
-    if (offset >= total || (*size && (offset + *size > limit || offset + *size < offset))) return ST_INVALID_VIEW_SIZE;
+    if (offset >= total || (*size && ((offset + *size > limit && !file_rsv) || offset + *size < offset))) return ST_INVALID_VIEW_SIZE;
     DWORD access = 0x4 /* FILE_MAP_READ */;
     DWORD need = 0x4 /* SECTION_MAP_READ */;
     /* an image view gets each section's own protection whatever the caller asks (the loader maps PAGE_EXECUTE
@@ -682,10 +690,19 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         return ST_SUCCESS;
     }
     DWORD err = 0;
-    void *p = tt_map_view_raw(o->u.mapping.fd, total, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err);
+    void *rsec = o->u.mapping.rsec;
+    uint64_t vis = total;   /* the section as the view sees it */
+    if (file_rsv) {
+        struct stat st;
+        if (fstat(o->u.mapping.fd, &st)) return from_error(tt_errno_to_win(errno));
+        vis = std::max<uint64_t>(total, offset + n);
+        if (!(rsec = tt_memory_file_view_section(o->u.mapping.fd, vis, std::min<uint64_t>(total, (uint64_t)st.st_size)))) return ST_NO_MEMORY;
+    }
+    void *p = tt_map_view_raw(o->u.mapping.fd, vis, o->u.mapping.prot, rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err);
+    if (file_rsv) tt_memory_section_put(rsec);   /* the view holds its own reference */
     if (!p) return err == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(err);
     SIZE_T mapped_sz = page_up(n);
-    if ((prot & 0x100u /* PAGE_GUARD */) && !o->u.mapping.rsec && !(o->u.mapping.prot & SEC_IMAGE)) {
+    if ((prot & 0x100u /* PAGE_GUARD */) && !rsec && !(o->u.mapping.prot & SEC_IMAGE)) {
         DWORD old_p = 0;
         tt_virtual_protect(p, mapped_sz, prot, &old_p);
     }

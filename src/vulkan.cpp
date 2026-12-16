@@ -509,7 +509,9 @@ static bool hidden_ext(const char *n)
          * plus extensions with unwrapped host callbacks or host MAP_FIXED VM desync */
         "VK_GOOGLE_display_timing", "VK_KHR_shared_presentable_image", "VK_KHR_surface_protected_capabilities",
         "VK_EXT_full_screen_exclusive", "VK_AMD_display_native_hdr", "VK_KHR_maintenance7",
-        "VK_EXT_device_memory_report", "VK_EXT_map_memory_placed", "VK_LUNARG_direct_driver_loading", NULL };
+        "VK_EXT_device_memory_report", "VK_EXT_map_memory_placed", "VK_LUNARG_direct_driver_loading",
+        /* Titania's own surfaces for other processes' windows (vkCreateInstance enables it itself), not a Windows one */
+        "VK_EXT_headless_surface", NULL };
     for (int i = 0; hide[i]; i++) if (!strcmp(n, hide[i])) return true;
     return false;
 }
