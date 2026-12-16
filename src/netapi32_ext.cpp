@@ -3496,7 +3496,7 @@ static WINAPI DWORD tt_DsGetDcNextA(HANDLE ctx, PULONG cnt, void **addrs, char *
     if (cnt) *cnt = 0;
     if (addrs) *addrs = nullptr;
     if (host) *host = nullptr;
-    return ctx ? ERROR_NO_MORE_ITEMS : ERROR_INVALID_HANDLE;
+    return dc_ctx_valid(ctx) ? ERROR_NO_MORE_ITEMS : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_DsGetDcSiteCoverageA(const char *srv, PULONG cnt, char ***sites)
 {

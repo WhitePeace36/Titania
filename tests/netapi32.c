@@ -1027,8 +1027,9 @@ static void test_netp_netbios_access_dcctx(void)
     DWORD (WINAPI *pDcOpen)(LPCWSTR, ULONG, LPCWSTR, GUID *, LPCWSTR, ULONG, HANDLE *) = (void *)GetProcAddress(na, "DsGetDcOpenW");
     DWORD (WINAPI *pDcNext)(HANDLE, PULONG, void **, LPWSTR *) = (void *)GetProcAddress(na, "DsGetDcNextW");
     void (WINAPI *pDcClose)(HANDLE) = (void *)GetProcAddress(na, "DsGetDcCloseW");
-    CHECK(pHang && pSend && pRecv && pReset && pCall && pDel && pNt2Api && pAc && pAcAudit && pDcOpen && pDcNext && pDcClose);
-    if (!(pHang && pSend && pRecv && pReset && pCall && pDel && pNt2Api && pAc && pAcAudit && pDcOpen && pDcNext && pDcClose)) return;
+    DWORD (WINAPI *pDcNextA)(HANDLE, PULONG, void **, LPSTR *) = (void *)GetProcAddress(na, "DsGetDcNextA");
+    CHECK(pHang && pSend && pRecv && pReset && pCall && pDel && pNt2Api && pAc && pAcAudit && pDcOpen && pDcNext && pDcClose && pDcNextA);
+    if (!(pHang && pSend && pRecv && pReset && pCall && pDel && pNt2Api && pAc && pAcAudit && pDcOpen && pDcNext && pDcClose && pDcNextA)) return;
 
     /* NetBIOS: no session is ever connected -> NRC_SNUMOUT / NRC_NOCALL, mapped by NetpNetBiosStatusToApiStatus */
     LANA_ENUM le;
@@ -1105,6 +1106,9 @@ static void test_netp_netbios_access_dcctx(void)
     CHECK(pDcNext(ctx2, NULL, NULL, NULL) == ERROR_NO_MORE_ITEMS);
     CHECK(pDcNext(NULL, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);
     CHECK(pDcNext((HANDLE)(ULONG_PTR)0xDC01, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);
+    CHECK(pDcNextA(ctx2, NULL, NULL, NULL) == ERROR_NO_MORE_ITEMS);
+    CHECK(pDcNextA(ctx, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);   /* closed: A and W agree */
+    CHECK(pDcNextA((HANDLE)(ULONG_PTR)0xDC01, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);
     pDcClose(ctx2);
     CHECK(pDcNext(ctx2, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);
     pDcClose(NULL);
