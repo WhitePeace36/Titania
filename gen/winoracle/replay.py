@@ -55,6 +55,8 @@ def load(path):
             else:   # v1: val is the return value, extra (may hold tabs) the detail; status is OK
                 c = line.split('\t', 3)
                 key, row = c[0], ('OK',) + tuple((c[1:] + [''] * 3)[:3])
+                if row[1].startswith('SKIP'):   # v1 oracles write a skip as the value: emit(k, "SKIP", "-", "-")
+                    row = (row[1],) + row[1:]
             n, k = 1, key
             while k in rows:    # a repeated key stays a row of its own
                 n += 1
@@ -235,12 +237,18 @@ def cmd_fetch(a):
 
 # ---- run ----
 def sandbox_cmd(titania, exe, headless):
-    """gen/wtest/run.py's sandbox, without its unit argument (the oracles read argv) and with no Wayland
-    display unless its private Weston runs"""
-    # shortcut: only the .exe is shown in the sandbox; bind its directory once an oracle ships DLLs (#2 abi_dll)
-    cmd = wtest.sandbox(titania, os.path.abspath(exe), '', not headless)[:-1]
-    i = cmd.index('--')
-    return cmd[:i] + ['--setenv', 'WAYLAND_DISPLAY', 'titania-none'] + cmd[i:]
+    """gen/wtest/run.py's sandbox, without its unit argument (the oracles read argv), with the .exe's whole
+    directory shown read-only at /tmp/wtest/bin so the DLLs and manifests shipped beside it load"""
+    exe = os.path.realpath(exe)
+    d = os.path.dirname(exe)
+    if (d in ('/', '/home', '/run', '/tmp', '/dev', '/proc') or d.startswith(('/run/', '/dev/', '/proc/', '/tmp/wtest'))
+            or any(h == d or h.startswith(d + '/') for h in wtest._real_homes())):
+        sys.exit('refusing to bind-mount %s into the sandbox: give the oracle .exe a directory of its own' % d)
+    cmd = wtest.sandbox(titania, exe, '', not headless)[:-1]
+    i = cmd.index(exe)      # wtest binds only the file: --ro-bind EXE /tmp/wtest/NAME
+    cmd[i:i + 2] = [d, '/tmp/wtest/bin']
+    cmd[-1] = '/tmp/wtest/bin/' + os.path.basename(exe)
+    return cmd
 
 
 def run_one(suite, arch, results, titania=None, exe=None, timeout=120, out=None, headless=False):
@@ -256,14 +264,15 @@ def run_one(suite, arch, results, titania=None, exe=None, timeout=120, out=None,
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     cmd = wtest.scope_prefix() + sandbox_cmd(titania, exe, headless)
     start, timed_out = time.time(), False
-    with open(out, 'w') as so, open(os.path.splitext(out)[0] + '_err.log', 'w') as se:
+    err = os.path.splitext(out)[0] + '_err.log'
+    with open(out, 'w') as so, open(err, 'w') as se:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=so, stderr=se, start_new_session=True)
         code = None
         while code is None:     # a hung or endlessly printing oracle is stopped, the whole PID namespace with it
             try:
                 code = p.wait(1)
             except subprocess.TimeoutExpired:
-                if time.time() - start >= timeout or os.path.getsize(out) > wtest.LOG_MAX:
+                if time.time() - start >= timeout or os.path.getsize(out) + os.path.getsize(err) > wtest.LOG_MAX:
                     timed_out = True
                     wtest.kill(p)
                     code = p.wait()
@@ -312,6 +321,9 @@ def cmd_selftest(_):
         v1 = put('sweep9_win26100_x64.tsv', '# sweep9\nfuzz.a.0\tv:1\t0\tc=1\nfuzz.a.1\tv:2\t5\ta\tb\n')
         rows, _ = load(v1)
         assert rows == {'fuzz.a.0': ('OK', 'v:1', '0', 'c=1'), 'fuzz.a.1': ('OK', 'v:2', '5', 'a\tb')}, rows
+        rows, _ = load(put('s.tsv', 'k.s.1\tSKIP\t-\t-\nk.s.2\tSKIP:no audio\t-\t-\n'))   # v1 skip, in the value
+        assert rows == {'k.s.1': ('SKIP', 'SKIP', '-', '-'), 'k.s.2': ('SKIP:no audio',) * 2 + ('-', '-')}, rows
+        assert diff(rows, {'k.s.1': ('OK', '0', '0', '-')}, stateful=True) == [], 'a Windows skip is compared'
         rows, _ = load(put('h.tsv', 'k.y.1\tSKIP:no audio\t-\t-\t-\n'))     # v2 row without the header
         assert rows == {'k.y.1': ('SKIP:no audio', '-', '-', '-')}, rows
         # v2: header, 5 columns, INFO rows read but never compared, repeated keys kept apart
@@ -368,11 +380,20 @@ def cmd_selftest(_):
             pass
         # run: the oracle gets no extra argv, display and sound stay private
         if shutil.which('bwrap'):
-            exe, ti = put('x.exe', ''), put('titania', '')
+            os.mkdir(os.path.join(d, 'bin'))
+            exe, ti = put('bin/x.exe', ''), put('titania', '')
             cmd = sandbox_cmd(ti, exe, True)
-            assert cmd[-2:] == [os.path.realpath(ti), '/tmp/wtest/x.exe'], cmd[-3:]
+            assert cmd[-2:] == [os.path.realpath(ti), '/tmp/wtest/bin/x.exe'], cmd[-3:]
+            i = cmd.index(os.path.dirname(os.path.realpath(exe)))
+            assert cmd[i - 1:i + 2] == ['--ro-bind', cmd[i], '/tmp/wtest/bin'] and os.path.realpath(exe) not in cmd
             env = {cmd[i + 1]: cmd[i + 2] for i, v in enumerate(cmd) if v == '--setenv'}
-            assert env['WAYLAND_DISPLAY'] == 'titania-none' and env['PIPEWIRE_REMOTE'] == 'titania-no-such-server'
+            assert 'WAYLAND_DISPLAY' not in env and env['PIPEWIRE_REMOTE'] == 'titania-no-such-server'
+            for bad in ('/x.exe', os.path.join(os.path.expanduser('~'), 'x.exe')):
+                try:
+                    sandbox_cmd(ti, bad, True)
+                    raise AssertionError('%s: its directory must not be shown in the sandbox' % bad)
+                except SystemExit:
+                    pass
             assert '--unshare-pid' in cmd and '--die-with-parent' in cmd and cmd[1:4] == ['--ro-bind', '/', '/']
     print('selftest ok')
 
