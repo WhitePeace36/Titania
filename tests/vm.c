@@ -2942,6 +2942,60 @@ static void test_topic373_elf_mapped_and_heapsize(void)
     CHECK_EQ(GetLastError(), ERROR_NOACCESS);
 }
 
+/* MEM_RESET / MEM_RESET_UNDO: the reset data may go (lazily), and UNDO succeeds only when every page kept its data.
+ * Bug: MEM_RESET zeroed at once (MADV_DONTNEED) and UNDO always succeeded, the data gone. */
+static int all_bytes(const BYTE *p, SIZE_T n, BYTE v) { for (SIZE_T i = 0; i < n; i++) if (p[i] != v) return 0; return 1; }
+static void test_reset_undo(void)
+{
+    const SIZE_T n = 16 * 4096;
+    BYTE *p = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(p != NULL);
+    if (!p) return;
+    memset(p, 0x55, n);
+    CHECK(VirtualAlloc(p, n, MEM_RESET, PAGE_READWRITE) == p);
+    CHECK(all_bytes(p, 4096, 0x55) || all_bytes(p, 4096, 0));   /* kept until the system needs the memory */
+    SetLastError(0xdeadbeef);
+    BYTE *u = VirtualAlloc(p, n, 0x01000000 /* MEM_RESET_UNDO */, PAGE_READWRITE);
+    CHECK(u == p || (!u && GetLastError() == ERROR_INVALID_ADDRESS));
+    if (u) CHECK(all_bytes(p, n, 0x55));   /* success: all of it intact */
+    /* the data discarded for good: UNDO must not report it intact */
+    BOOL (WINAPI *pDiscard)(void *, SIZE_T) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "DiscardVirtualMemory");
+    if (pDiscard) {
+        memset(p, 0x66, n);
+        CHECK(VirtualAlloc(p, n, MEM_RESET, PAGE_READWRITE) == p);
+        CHECK(pDiscard(p, n) == ERROR_SUCCESS);
+        SetLastError(0xdeadbeef);
+        u = VirtualAlloc(p, n, 0x01000000 /* MEM_RESET_UNDO */, PAGE_READWRITE);
+        CHECK(!u ? GetLastError() == ERROR_INVALID_ADDRESS : all_bytes(p, n, 0x66));
+        memset(p, 0x77, n);   /* writable and committed as before */
+        CHECK(all_bytes(p, n, 0x77));
+    }
+    /* the same through NtAllocateVirtualMemory */
+    if (pNtAllocateVirtualMemory) {
+        void *b = p; SIZE_T sz = n;
+        CHECK(pNtAllocateVirtualMemory(GetCurrentProcess(), &b, 0, &sz, MEM_RESET, PAGE_READWRITE) == 0 && b == p);
+        b = p; sz = n;
+        NTSTATUS st = pNtAllocateVirtualMemory(GetCurrentProcess(), &b, 0, &sz, 0x01000000 /* MEM_RESET_UNDO */, PAGE_READWRITE);
+        CHECK(st < 0 || all_bytes(p, n, 0x77));
+    }
+    /* misuse: no address, combined with other types, memory that is not allocated */
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(NULL, n, 0x01000000, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(p, n, 0x01000000 | MEM_COMMIT, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* a read-only page keeps its data through MEM_RESET (nothing could cancel a discard) */
+    DWORD old;
+    memset(p, 0x44, 4096);
+    CHECK(VirtualProtect(p, 4096, PAGE_READONLY, &old));
+    CHECK(VirtualAlloc(p, 4096, MEM_RESET, PAGE_READWRITE) == p);
+    CHECK(all_bytes(p, 4096, 0x44) || all_bytes(p, 4096, 0));
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(p, n, 0x01000000, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_ADDRESS);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(p, n, MEM_RESET, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_ADDRESS);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -2977,6 +3031,7 @@ int main(int argc, char **argv)
     test_sec_reserve_lifetime();
     test_sec_reserve_ntmap();
     test_flush_icache();
+    test_reset_undo();
     test_working_set(argv[0]);
     test_parity_vm_sections_ww();
     test_topic373_elf_mapped_and_heapsize();

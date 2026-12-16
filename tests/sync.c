@@ -3083,6 +3083,70 @@ static void test_topic373_parity_and_fls(void)
     }
 }
 
+/* QueryPerformanceCounter is one clock for all threads: a value another thread read before is never above what
+ * this one reads after. Bug: the 1 ms rate re-anchor started the new rate at a TSC sampled before it published, so a
+ * slower rate gave a later reader less than an earlier reader on another thread got. */
+static volatile LONG64 xq_last;
+static volatile LONG xq_stop, xq_back;
+static DWORD WINAPI xq_worker(void *arg)
+{
+    (void)arg;
+    while (!xq_stop) {
+        LONG64 g = InterlockedCompareExchange64(&xq_last, 0, 0);
+        LARGE_INTEGER v;
+        QueryPerformanceCounter(&v);
+        if (v.QuadPart < g) InterlockedIncrement(&xq_back);
+        while (g < v.QuadPart) {
+            LONG64 o = InterlockedCompareExchange64(&xq_last, v.QuadPart, g);
+            if (o == g) break;
+            g = o;
+        }
+    }
+    return 0;
+}
+/* FlushProcessWriteBuffers as the heavy side of an asymmetric Dekker: the light thread stores and loads with no
+ * fence, the heavy one stores, flushes, loads; both loading 0 means a store stayed in a store buffer. Bug: it sent
+ * membarrier's GLOBAL_EXPEDITED, which reaches no thread of an unregistered process (a local fence only). */
+static volatile LONG fw_round, fw_done, fw_x, fw_y, fw_r1, fw_stop;
+static DWORD WINAPI fw_light(void *arg)
+{
+    (void)arg;
+    for (LONG r = 1;; r++) {
+        while (fw_round < r && !fw_stop) YieldProcessor();
+        if (fw_stop) return 0;
+        for (LONG d = (r * 7) & 255; d; d--) YieldProcessor();   /* meet the heavy side at varying points */
+        fw_x = 1;
+        __asm__ volatile("" ::: "memory");   /* compiler order only, no fence */
+        fw_r1 = fw_y;
+        InterlockedIncrement(&fw_done);
+    }
+}
+static void test_qpc_cross_thread_and_flush(void)
+{
+    HANDLE th[4];
+    Sleep(15);   /* the TSC fast path is calibrated */
+    for (int i = 0; i < 4; i++) th[i] = thread(xq_worker, NULL);
+    Sleep(300);   /* some 300 re-anchors */
+    InterlockedExchange(&xq_stop, 1);
+    for (int i = 0; i < 4; i++) join(th[i]);
+    CHECK(xq_back == 0);
+
+    int both_zero = 0;
+    HANDLE l = thread(fw_light, NULL);
+    for (LONG r = 1; r <= 20000; r++) {
+        fw_x = fw_y = 0;
+        InterlockedExchange(&fw_round, r);
+        fw_y = 1;
+        FlushProcessWriteBuffers();
+        LONG r2 = fw_x;
+        while (fw_done < r) YieldProcessor();
+        if (!fw_r1 && !r2) both_zero++;
+    }
+    InterlockedExchange(&fw_stop, 1);
+    join(l);
+    CHECK(both_zero == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
@@ -3109,6 +3173,7 @@ int main(int argc, char **argv)
     test_wait_on_address_fifo_and_stress();
     test_condvar_fifo_and_barrier_stress();
     test_topic365_pacing_qpc_locks();
+    test_qpc_cross_thread_and_flush();
     test_topic373_parity_and_fls();
     test_srw_fairness();
     test_init_once();

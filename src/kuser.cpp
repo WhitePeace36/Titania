@@ -166,6 +166,7 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
     uint64_t new_boot0_ns = boot_ns;
     uint64_t new_frac = 0;
     uint64_t cur_mul_ns = tsc_base_mul_ns;
+    bool continuous = false;
     if (tsc_prev_mul_ns && tsc_now >= tsc_prev_tsc0) {
         uint64_t dtsc = tsc_now - tsc_prev_tsc0;
         if (dtsc <= tsc_max_dtsc) {
@@ -188,6 +189,7 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
                  * jitter; apply gentle NTP-bounded proportional frequency discipline (max +-500 ppm). */
                 new_boot0_ns = pred_ns;
                 new_frac = pred_frac;
+                continuous = true;
                 int64_t ppm = err_ns / 200;   /* ~200 ms convergence time constant */
                 if (ppm > 500) ppm = 500;
                 if (ppm < -500) ppm = -500;
@@ -195,13 +197,27 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns)
             }
         }
     }
+    uint32_t s = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (continuous) {
+        /* The new rate starts at a TSC read once the odd seq is visible: a reader that still got the old parameters
+         * read its TSC before that, so it got at most this anchor's value, which the new parameters start from.
+         * Anchored at the sample (taken before, the updater maybe preempted since) a slower new rate gave a later
+         * reader on another thread less than an earlier one got (QPC is monotonic across threads on Windows). */
+        uint32_t lo, hi;
+        __asm__ volatile("mfence\n\tlfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+        uint64_t tsc_pub = ((uint64_t)hi << 32) | lo;
+        if (tsc_pub < tsc_now) tsc_pub = tsc_now;   /* (migrated to a CPU whose TSC lags) */
+        __uint128_t adv = (__uint128_t)(tsc_pub - tsc_prev_tsc0) * tsc_prev_mul_ns + tsc_prev_frac;
+        tsc_now = tsc_pub;
+        new_boot0_ns = tsc_prev_boot0_ns + (uint64_t)(adv >> 32);
+        new_frac = (uint64_t)adv & 0xFFFFFFFFull;
+    }
     tsc_prev_tsc0 = tsc_now;
     tsc_prev_boot0_ns = new_boot0_ns;
     tsc_prev_mul_ns = cur_mul_ns;
     tsc_prev_frac = new_frac;
-    uint32_t s = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&tt_qpc_tsc_state.tsc0, tsc_now, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.boot0_ns, new_boot0_ns, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.mul_ns, cur_mul_ns, __ATOMIC_RELAXED);

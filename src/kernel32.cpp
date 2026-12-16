@@ -96,9 +96,14 @@ static TT_K32_AI uint64_t qpc_fast_100ns(void)
 #ifdef __x86_64__
     if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 1)) {
+        /* an update under way (odd seq: ~100 cycles) is waited out for up to 64 pauses: the slow path's CLOCK_BOOTTIME
+         * differs from the disciplined TSC value by the rate error, so another thread could read less there */
         for (int tries = 0; tries < 4; tries++) {
             uint32_t s1 = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_ACQUIRE);
-            if (__builtin_expect(s1 & 1, 0)) { __builtin_ia32_pause(); continue; }
+            if (__builtin_expect(s1 & 1, 0)) {
+                for (int i = 0; i < 64 && (__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) & 1); i++) __builtin_ia32_pause();
+                continue;
+            }
             uint32_t lo, hi;
             __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
             uint64_t tsc = ((uint64_t)hi << 32) | lo;

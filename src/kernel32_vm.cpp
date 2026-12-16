@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
+#include <linux/membarrier.h>
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -2048,6 +2049,50 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
     fclose(f);
     return found;
 }
+/* MEM_RESET / MEM_RESET_UNDO (under mem_lock) on the committed private writable pages of [a, a + size): only those can
+ * be dropped and kept again; views, images and other pages keep their data (MEM_RESET is a hint). */
+static bool reset_writable(const region &r)
+{
+    DWORD p = r.prot & 0x1FF;   /* (PAGE_GUARD included: such a page is not writable yet) */
+    return r.state == MEM_COMMIT && r.type == MEM_PRIVATE && (p == 0x04 || p == 0x40);
+}
+/* MEM_RESET: like Windows the kernel takes the pages only when it needs memory (MADV_FREE; a write cancels that).
+ * Without MADV_FREE the data simply stays. Bug: MADV_DONTNEED zeroed them at once, and put an image's written pages
+ * back to the file's. */
+static void vm_reset(region_node *n, uint8_t *a, size_t size)
+{
+    for (uint8_t *end = a + size; n && n->r.base < end; n = region_next(n)) {
+        uint8_t *s = n->r.base > a ? n->r.base : a, *e = n->r.base + n->r.size < end ? n->r.base + n->r.size : end;
+        if (e > s && reset_writable(n->r)) madvise(s, (size_t)(e - s), MADV_FREE);
+    }
+}
+/* MEM_RESET_UNDO: success means every page kept its data. A page counts as kept when it holds a nonzero word that a
+ * compare-exchange writes back unchanged: the write cancels the lazy free, and a page the kernel took reads as zeroes
+ * (also when it takes it between the read and the write: the exchange then sees 0). An all-zero page cannot be told
+ * from a taken one and fails, an untouched one too: failure only costs the caller a rebuild. The write counts for
+ * MEM_WRITE_WATCH (a page reported written once more: harmless). mem_lock is let go every 64 pages (a swapped-in page
+ * may take long; other threads' VM calls wait); a range freed meanwhile fails. Bug: always succeeded, with the data
+ * gone. shortcut: a page made read-only between the reset and the undo is not checked (nothing can write it) and
+ * may still be taken; check it with a temporary PROT_WRITE if a program does that. */
+static bool vm_reset_undo(uint8_t *a, size_t size)
+{
+    uint8_t *ab = NULL;
+    for (uint8_t *cur = a, *end = a + size; cur < end;) {
+        region_node *n = region_find(cur);
+        if (!n || (ab && n->r.alloc_base != ab)) return false;
+        ab = n->r.alloc_base;
+        uint8_t *e = n->r.base + n->r.size < end ? n->r.base + n->r.size : end;
+        if ((size_t)(e - cur) > 64 * 4096) e = cur + 64 * 4096;
+        for (; reset_writable(n->r) && cur < e; cur += 4096) {
+            uintptr_t *w = (uintptr_t *)cur, *we = w + 4096 / sizeof *w, v = 0;
+            while (w < we && !(v = __atomic_load_n(w, __ATOMIC_RELAXED))) w++;
+            if (!v || (!__atomic_compare_exchange_n(w, &v, v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && !v)) return false;
+        }
+        cur = e;
+        if (cur < end) { mem_lock_leave(); mem_lock_enter(); }
+    }
+    return true;
+}
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
@@ -2155,8 +2200,11 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         if (k >= 0 && rviews[k].sec->fd >= 0) {
             if (DWORD e = rview_grow_file(k, a + size)) { mem_lock_leave(); *err = e; return NULL; }
         }
-        if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
-        else if (type & 0x01000000u /* MEM_RESET_UNDO */) { res = a; }
+        if (type & MEM_RESET) { vm_reset(n, a, size); res = a; }
+        else if (type & 0x01000000u /* MEM_RESET_UNDO */) {
+            if (!vm_reset_undo(a, size)) { mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
+            res = a;
+        }
         else {
             struct slice_t { uint8_t *s; size_t sz; DWORD sp; DWORD old_p; bool old_cow_ro; };
             std::vector<slice_t> slices;
@@ -3917,7 +3965,28 @@ static WINAPI BOOL tt_FlushInstructionCache(HANDLE p, const void *a, SIZE_T s)
     tt_set_last_nt_error(st);
     return FALSE;
 }
-static WINAPI void tt_FlushProcessWriteBuffers(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); syscall(SYS_membarrier, 1 << 1 /* PRIVATE_EXPEDITED */, 0, 0); }
+/* FlushProcessWriteBuffers: every thread of the process passes a full barrier. membarrier(PRIVATE_EXPEDITED) IPIs the
+ * CPUs running them, once the process registered for it. Without it (old kernel, seccomp) shrinking the protection
+ * of a touched page does the same: the TLB shootdown IPIs every CPU that runs one of our threads. Bug: sent
+ * GLOBAL_EXPEDITED, which reaches only processes registered for it (none here): a local fence only. */
+static pthread_mutex_t fpwb_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *fpwb_page_init()   /* NULL: membarrier works; MAP_FAILED: neither works (a fence is all there is) */
+{
+    if (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0) return NULL;
+    return (char *)mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+static WINAPI void tt_FlushProcessWriteBuffers(void)
+{
+    static char *const page = fpwb_page_init();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!page) { syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0); return; }
+    if (page == MAP_FAILED) return;
+    pthread_mutex_lock(&fpwb_lock);
+    mprotect(page, 4096, PROT_READ | PROT_WRITE);
+    __atomic_add_fetch(page, 1, __ATOMIC_SEQ_CST);   /* the page in the TLB, so taking access must flush it everywhere */
+    mprotect(page, 4096, PROT_NONE);
+    pthread_mutex_unlock(&fpwb_lock);
+}
 static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
 
 /* Highest user address: x64 0x7FFFFFFEFFFF; x86 as under WOW64: 0xFFFEFFFF for large-address-aware
