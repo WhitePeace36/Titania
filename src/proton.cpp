@@ -930,8 +930,7 @@ void tt_proton_process_init(void)
             setdefault("DXVK_NVAPI_DRIVER_VERSION", "99999");
         }
     }
-    nvngx_init();
-    proton_stage_sync();
+    if (tt_session_id()) { nvngx_init(); proton_stage_sync(); }   /* session 0 (services) must not alter the user session's staged DLLs */
     if (env_on("PROTON_HIDE_NVIDIA_GPU") && !force_nv) cfg += "dxgi.hideNvidiaGpu = True;";
     if (env_on("PROTON_HIDE_AMD_GPU")) cfg += "dxgi.hideAmdGpu = True;";
     if (env_on("PROTON_HIDE_INTEL_GPU")) cfg += "dxgi.hideIntelGpu = True;";

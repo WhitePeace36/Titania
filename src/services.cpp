@@ -1255,7 +1255,7 @@ static bool keep_env(const char *e)
                                         "DBUS_SESSION_BUS_ADDRESS=", "TMPDIR=",
                                         /* only the runtime's own knobs a service needs (DLL lookup, token, logs, locale);
                                          * none of a game's tuning */
-                                        "TITANIA_DLL_PATH=", "TITANIA_WINE_DLLS=", "TITANIA_DLLOVERRIDES=", "TITANIA_BUNDLED=",
+                                        "TITANIA_DLL_PATH=", "TITANIA_WINE_DLLS=", "TITANIA_DLLOVERRIDES=", "TITANIA_BUNDLED=", "TITANIA_PROTON=",
                                         "TITANIA_VCREDIST=", "TITANIA_UAC=", "TITANIA_DEBUG=", "TITANIA_LOG=", "TITANIA_STRICT=",
                                         "TITANIA_USERNAME=", "TITANIA_LOCALE=", "TITANIA_UI_LANGUAGE=", "TITANIA_ACP=",
                                         "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=" };
@@ -1395,7 +1395,7 @@ static DWORD shared_host_pid(bool wait)
             pid = (DWORD)child;
             break;
         }
-        if (!(pid = shared_host_running(fd))) usleep(10000);
+        if (!(pid = shared_host_running(fd)) && wait) usleep(10000);
     }
     close(fd);   /* (the host's descriptor keeps the lock) */
     start = pid ? tt_proc_start((pid_t)pid) : 0;
