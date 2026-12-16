@@ -911,7 +911,9 @@ static void test_msi(void)
 
     CHECK(pCdir(0) == ERROR_SUCCESS, "MsiCreateAndVerifyInstallerDirectory(0)");
     CHECK(pCdir(1) == ERROR_INVALID_PARAMETER, "MsiCreateAndVerifyInstallerDirectory(1)");
-    CHECK(pMig(NULL, NULL, NULL, 0) == ERROR_SUCCESS, "Migrate10CachedPackagesW");
+    CHECK(pMig(NULL, NULL, NULL, 0) == ERROR_INVALID_PARAMETER, "Migrate10CachedPackagesW(NULL)");
+    CHECK(pMig(L"{00000000-0000-0000-0000-00000000441F}", NULL, NULL, 0) == ERROR_UNKNOWN_PRODUCT,
+          "Migrate10CachedPackagesW(unknown product)");
 
     WCHAR sw[64] = {}; char sa[64] = {};
     CHECK(pLdW((DWORD)-1, 1, sw, 64, 0) != 0 && wcscmp(sw, L"Windows Installer") == 0, "MsiLoadStringW");

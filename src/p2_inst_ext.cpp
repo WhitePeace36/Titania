@@ -1193,9 +1193,11 @@ static WINAPI BOOL tt_WIMDeleteImage(HANDLE wim, DWORD index)
     return FALSE;
 }
 
+/* WIM_DELETE_MOUNTS_ALL (1) also removes active mounts; 0 only stale ones. WIMMountImage* never mounts here, so
+ * there is no mount of either kind to remove (as WIMGetMountedImages reports). */
 static WINAPI BOOL tt_WIMDeleteImageMounts(DWORD flags)
 {
-    (void)flags;
+    if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }

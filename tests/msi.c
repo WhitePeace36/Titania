@@ -3313,6 +3313,35 @@ static void test_cached_packages(const char *pkg)
     snprintf(cmd, sizeof cmd, "msiexec /x " PRODUCT_CB " /qn /l*v \"%s\"", log);
     CHECK(run_wait(cmd) == ERROR_INSTALL_SOURCE_ABSENT);
     CHECK(file_text(log, text, sizeof text) && strstr(text, "MainEngineThread is returning 1612") != NULL);
+    /* Migrate10CachedPackages caches the full package: the cached one, else a source, else the alternative package
+     * when it is the product's (not in mingw's msi.h) */
+    {
+        typedef UINT (WINAPI *mig_a_t)(LPCSTR, LPCSTR, LPCSTR, DWORD);
+        typedef UINT (WINAPI *mig_w_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD);
+        HMODULE hm = GetModuleHandleA("msi.dll");
+        mig_a_t pMigA = (mig_a_t)GetProcAddress(hm, "Migrate10CachedPackagesA");
+        mig_w_t pMigW = (mig_w_t)GetProcAddress(hm, "Migrate10CachedPackagesW");
+        CHECK(pMigA && pMigW);
+        if (pMigA && pMigW) {
+            CHECKR(pMigA(NULL, NULL, NULL, 0), ERROR_INVALID_PARAMETER);
+            CHECKR(pMigW(NULL, NULL, NULL, 0), ERROR_INVALID_PARAMETER);
+            CHECKR(pMigA("", NULL, NULL, 0), ERROR_INVALID_PARAMETER);
+            CHECKR(pMigA("8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051A2", NULL, NULL, 0), ERROR_INVALID_PARAMETER);
+            CHECKR(pMigW(L"{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051A2", NULL, NULL, 0), ERROR_INVALID_PARAMETER);
+            CHECKR(pMigA(PRODUCT_CB, NULL, (LPCSTR)(UINT_PTR)0x40, 0), ERROR_INVALID_PARAMETER);
+            CHECKR(pMigA(PRODUCT_CA, NULL, NULL, 0), ERROR_UNKNOWN_PRODUCT);     /* removed above */
+            CHECKR(pMigW(L"{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051A1}", NULL, NULL, 1), ERROR_UNKNOWN_PRODUCT);
+            CHECKR(pMigA(PRODUCT_CB, NULL, NULL, 0), ERROR_INSTALL_SOURCE_ABSENT);
+            CHECKR(pMigA(PRODUCT_CB, NULL, pa, 0), ERROR_INSTALL_SOURCE_ABSENT); /* another product's package */
+            CHECKR(pMigA(PRODUCT_CB, NULL, "C:\\no\\such.msi", 0), ERROR_INSTALL_SOURCE_ABSENT);
+            CHECKR(pMigA(PRODUCT_CB, NULL, away, 1 /* migQuiet */), 0);
+            n = sizeof lb; CHECKR(MsiGetProductInfoA(PRODUCT_CB, INSTALLPROPERTY_LOCALPACKAGE, lb, &n), 0);
+            CHECK(!_strnicmp(lb, "C:\\windows\\Installer\\", 21) && package_is(lb, PRODUCT_CB) && exists(away));
+            CHECKR(pMigW(L"{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051A2}", NULL, NULL, 0), 0);   /* cached now */
+            n = sizeof la; CHECKR(MsiGetProductInfoA(PRODUCT_CB, INSTALLPROPERTY_LOCALPACKAGE, la, &n), 0);
+            CHECK(!_stricmp(la, lb));
+        }
+    }
     /* the source is back: msiexec /x by product code removes it, logged from start to end */
     CHECK(MoveFileA(away, pb));
     snprintf(cmd, sizeof cmd, "msiexec /x " PRODUCT_CB " /qn /norestart /l*v \"%s\"", log);

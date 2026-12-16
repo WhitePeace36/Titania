@@ -374,6 +374,18 @@ static void test_p2_inst(void)
         DWORD mcnt = 99, mret = 99;
         CHECK(pMntInf(0, &mcnt, NULL, 0, &mret) && mcnt == 0 && mret == 0, "WIMGetMountedImageInfo");
 
+        /* WIMDeleteImageMounts: 0 (stale mounts) or WIM_DELETE_MOUNTS_ALL; nothing is mounted, so nothing to remove */
+        typedef BOOL (WINAPI *wdm_t)(DWORD);
+        wdm_t pDelMnt = (wdm_t)GetProcAddress(wim, "WIMDeleteImageMounts");
+        CHECK(pDelMnt(0), "WIMDeleteImageMounts(0)");
+        CHECK(pDelMnt(1 /* WIM_DELETE_MOUNTS_ALL */), "WIMDeleteImageMounts(ALL)");
+        SetLastError(0xdeadbeef);
+        CHECK(!pDelMnt(2) && GetLastError() == ERROR_INVALID_PARAMETER, "WIMDeleteImageMounts(bad flag)");
+        SetLastError(0xdeadbeef);
+        CHECK(!pDelMnt(0x80000001u) && GetLastError() == ERROR_INVALID_PARAMETER, "WIMDeleteImageMounts(ALL|high bit)");
+        mcnt = 99; mret = 99;
+        CHECK(pMntInf(0, &mcnt, NULL, 0, &mret) && mcnt == 0, "no mounts after WIMDeleteImageMounts");
+
         WCHAR tmp[MAX_PATH] = {0};
         GetTempPathW(MAX_PATH, tmp);
         wcscat(tmp, L"test468.wim");

@@ -1541,12 +1541,6 @@ bool msi_decompose_w(const WCHAR *desc, WCHAR prod[39], WCHAR feat[39])
 }
 } // namespace
 
-static WINAPI UINT tt_Migrate10CachedPackagesA(const char *prod_code, const char *user, const char *path, DWORD flags)
-{
-    (void)prod_code; (void)user; (void)path; (void)flags;
-    return ERROR_SUCCESS;
-}
-
 static WINAPI UINT tt_MsiConfigureFeatureFromDescriptorW(const WCHAR *desc, int install_state)
 {
     ustr d;
@@ -1802,7 +1796,6 @@ TT_EXPORTS("msi", msi_ext,
     TT_X(MsiBeginTransactionW), TT_X(MsiBeginTransactionA),
     TT_X(MsiJoinTransaction), TT_X(MsiEndTransaction),
     TT_X(MsiGetFileSignatureInformationW), TT_X(MsiGetFileSignatureInformationA),
-    TT_X(Migrate10CachedPackagesA),
     TT_X(MsiConfigureFeatureFromDescriptorA), TT_X(MsiConfigureFeatureFromDescriptorW),
     TT_X(MsiDeleteUserDataA), TT_X(MsiDeleteUserDataW),
     TT_X(MsiExtractPatchXMLDataA), TT_X(MsiExtractPatchXMLDataW),

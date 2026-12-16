@@ -3816,10 +3816,39 @@ static WINAPI UINT tt_MsiCreateAndVerifyInstallerDirectory(DWORD reserved)
     return ERROR_SUCCESS;
 }
 
-static WINAPI UINT tt_Migrate10CachedPackagesW(const WCHAR *product, const WCHAR *user, const WCHAR *unused, DWORD flags)
+/* Windows Installer 1.0 cached stripped packages; this makes sure an installed product's full package is cached: the
+ * cached one, else one from the product's sources (product_maintenance_package), else the alternative package when
+ * it is the product's. 1605 for a product that is not installed, 1612 when no package is found.
+ * shortcut: szUser is not looked up (products of the current user and per-machine ones only), and the options
+ * (migQuiet, migMsiTrust10PackagePolicyOverride) change nothing (no UI, no 1.0 package to trust); upgrade when a
+ * caller migrates for other users. */
+static WINAPI UINT tt_Migrate10CachedPackagesW(const WCHAR *product, const WCHAR *user, const WCHAR *alt_package, DWORD options)
 {
-    (void)product; (void)user; (void)unused; (void)flags;
-    return tt_MsiCreateAndVerifyInstallerDirectory(0);
+    (void)options;
+    ustr p, u, alt;
+    if (!probe_wstr(product, p) || !valid_guid(p) || (user && !probe_wstr(user, u)) ||
+        (alt_package && !probe_wstr(alt_package, alt)))
+        return ERROR_INVALID_PARAMETER;
+    UINT err;
+    if (!product_maintenance_package(p, err).empty() || err != E_INSTALL_SOURCE_ABSENT || alt.empty()) return err;
+    bool m;
+    if (!product_registered(p, &m) || !package_of_product(alt, p, registered_package_code(p), true))
+        return E_INSTALL_SOURCE_ABSENT;
+    ustr fresh = cache_package(alt);
+    if (fresh.empty()) return E_FUNCTION_FAILED;
+    MachineWrites mw(true);
+    if (reg_set_str(userdata_root(), props_key(m, squash_guid(p)), u"LocalPackage", fresh)) return ERROR_SUCCESS;
+    delete_file_w(fresh);
+    return E_FUNCTION_FAILED;
+}
+
+static WINAPI UINT tt_Migrate10CachedPackagesA(const char *product, const char *user, const char *alt_package, DWORD options)
+{
+    std::string p, u, alt;
+    if (!probe_astr(product, p) || (user && !probe_astr(user, u)) || (alt_package && !probe_astr(alt_package, alt)))
+        return ERROR_INVALID_PARAMETER;
+    ustr pw = ansi_to_u16(p.c_str()), uw = ansi_to_u16(u.c_str()), aw = ansi_to_u16(alt.c_str());
+    return tt_Migrate10CachedPackagesW(wc(pw), user ? wc(uw) : nullptr, alt_package ? wc(aw) : nullptr, options);
 }
 
 static bool lookup_msi_string(DWORD handle, UINT id, ustr &out)
@@ -4185,7 +4214,7 @@ TT_EXPORTS("msi", msi_product,
     TT_X(MsiProvideComponentFromDescriptorW), TT_X(MsiProvideComponentFromDescriptorA),
     TT_X(MsiProvideAssemblyW), TT_X(MsiProvideAssemblyA),
     TT_X(MsiInstallMissingComponentW), TT_X(MsiInstallMissingComponentA),
-    TT_X(MsiCreateAndVerifyInstallerDirectory), TT_X(Migrate10CachedPackagesW),
+    TT_X(MsiCreateAndVerifyInstallerDirectory), TT_X(Migrate10CachedPackagesW), TT_X(Migrate10CachedPackagesA),
     TT_X(MsiLoadStringW), TT_X(MsiLoadStringA),
     TT_X(MsiMessageBoxW), TT_X(MsiMessageBoxA), TT_X(MsiMessageBoxExW), TT_X(MsiMessageBoxExA),
     TT_X(MsiAdvertiseProductW), TT_X(MsiAdvertiseProductA),
