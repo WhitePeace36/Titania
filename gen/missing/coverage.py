@@ -37,7 +37,10 @@ NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'),
              ('kernel32', 'CreateSocketHandle'), ('kernel32', 'GetHandleContext'), ('kernel32', 'SetHandleContext'),
              ('wininet', 'InternetDebugGetLocalTime'), ('wininet', 'InternetOpenServerPushParse'),
              ('wininet', 'InternetServerPushParse')} | {('dnsapi', 'DnsServiceNotification%s_%s' % (op, cs))
-             for op in ('Register', 'Deregister') for cs in ('A', 'UTF8', 'W')}
+             for op in ('Register', 'Deregister') for cs in ('A', 'UTF8', 'W')} | {('ddraw', n) for n in (
+             'DDHAL32_VidMemAlloc', 'DDHAL32_VidMemFree', 'GetNextMipMap', 'HeapVidMemAllocAligned',
+             'InternalLock', 'InternalUnlock', 'LateAllocateSurfaceMem', 'VidMemAlloc', 'VidMemAmountFree',
+             'VidMemFini', 'VidMemFree', 'VidMemInit', 'VidMemLargestFree')}
 # Windows 11 26100 itself returns a constant / ignores these functions' arguments (clr.dll 4.8.1, oracle matrix / pass 28 / Wave 814):
 # a body that does the same is the implementation, not a stub; the tests pin the answer.
 WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirectory', 'LookupHistoryAssembly',
@@ -45,7 +48,7 @@ WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirec
              ('gdi32', 'UpdateICMRegKeyA'), ('gdi32', 'UpdateICMRegKeyW'), ('dwmapi', 'DwmEnableComposition'),
              ('imm32', 'ImmReleaseContext'), ('combase', 'CLIPFORMAT_UserFree'), ('ole32', 'CLIPFORMAT_UserFree'),
              ('ole32', 'CoInitialize'), ('ole32', 'CoSetState'), ('wmvcore', 'WMCreateBackupRestorer'),
-             ('wmvcore', 'WMCreateBackupRestorerPrivate')}
+             ('wmvcore', 'WMCreateBackupRestorerPrivate'), ('ddraw', 'DirectDrawEnumerateExW')}
 spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
 
 
