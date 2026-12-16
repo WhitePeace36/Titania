@@ -957,6 +957,8 @@ run "audio: TITANIA_AUDIO=null -> null endpoint without connecting" "AUDIO OK" e
 run_serial "audio quantum pacing (q=1024/512/768/2048/256, 48k/44.1k, low-latency, exclusive, immediate drain, zero underruns)" "AUDIO QUANTUM OK" \
     env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 PIPEWIRE_REMOTE=titania-no-such-server ../titania audio.exe quantum
 run "mmdevapi (ActivateAudioInterfaceAsync, DllGetClassObject, IMMDeviceActivator, winmm driver entry points; ksuser; MediaDevice ids, selectors, events)" "MMDEVAPI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mmdevapi.exe
+MMDP=$PWD/$B/mmdevapi-prefix; rm -rf "$MMDP"   # its own store: the run above deletes and rewrites the same endpoint key
+run "mmdevapi: MMDevices endpoint store with a live backend (stale endpoints NOTPRESENT, written by an unelevated process)" "MMDEVAPI REGISTRY OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 PIPEWIRE_REMOTE=titania-no-such-server TITANIA_PREFIX="$MMDP" ../titania mmdevapi.exe registry
 # the default source changes only on the private server: the desktop's default device is never touched
 if [ -n "$PW_DIR" ] && command -v wpctl >/dev/null && command -v pw-cli >/dev/null; then
     run "mmdevapi: DefaultAudioCaptureDeviceChanged follows the server's default source" "MMDEVAPI DEFCHANGE OK" env TITANIA_STRICT=1 PIPEWIRE_REMOTE="$PW_DIR/pipewire-0" sh ../../tests/audio_default.sh ../titania mmdevapi.exe defchange

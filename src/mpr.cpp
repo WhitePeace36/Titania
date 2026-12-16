@@ -420,6 +420,7 @@ struct MprState {
 
 static void ensure_provider_order_keys()
 {
+    tt_reg_system reg_sys_;   /* the system's own keys, also for an unelevated caller (titania.h) */
     using reg_create_t = LONG (WINAPI *)(HANDLE, const char *, DWORD, char *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     using reg_query_t  = LONG (WINAPI *)(HANDLE, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
     using reg_set_t    = LONG (WINAPI *)(HANDLE, const char *, DWORD, DWORD, const BYTE *, DWORD);

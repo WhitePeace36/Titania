@@ -1375,6 +1375,7 @@ void ensure_hwprofile_reg_key()
 {
     static std::once_flag once;
     std::call_once(once, []() {
+        tt_reg_system reg_sys_;   /* the system's own key, also for an unelevated caller (titania.h) */
         typedef LONG (WINAPI *create_t)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *);
         typedef LONG (WINAPI *setv_t)(HKEY_, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
         typedef LONG (WINAPI *close_t)(HKEY_);

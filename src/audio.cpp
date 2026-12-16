@@ -3239,11 +3239,14 @@ public:
  * later state changes are not mirrored; upgrade: post a notification-thread job from be_device_update. */
 void sync_endpoint_registry()
 {
+    tt_reg_system reg_sys_;   /* the Audio Endpoint Builder's own store, also for a filtered token (titania.h) */
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
     typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    auto openk = api<open_t>("advapi32", "RegOpenKeyExW");
     auto enumk = api<enum_t>("advapi32", "RegEnumKeyExW");
     auto create = api<create_t>("advapi32", "RegCreateKeyExW");
     auto query = api<query_t>("advapi32", "RegQueryValueExW");
@@ -3252,8 +3255,10 @@ void sync_endpoint_registry()
     if (!create || !query || !set || !close) return;
     struct Ep { int flow; std::string guid, desc; DWORD state; };
     std::vector<Ep> eps;
+    bool live_backend;
     {
         tt::ScopedLock l(be.lock);
+        live_backend = be.ok;
         for (int f = 0; f < 2; f++)
             for (Device *d : be.devs[f]) eps.push_back({ f, d->guid, d->desc, __atomic_load_n(&d->state, __ATOMIC_RELAXED) });
     }
@@ -3286,14 +3291,15 @@ void sync_endpoint_registry()
     auto sz = [](const std::string &s) { return std::make_pair((DWORD)1 /* REG_SZ */, s); };
     const std::string base = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\";
     /* endpoints of earlier sessions that are gone (an unplugged headset, a run without a sound server): NOTPRESENT,
-     * as Windows keeps them */
-    if (enumk) {
+     * as Windows keeps them; not from the null fallback, which knows no real endpoints (Windows' stopped audio service
+     * leaves the store as it was) */
+    if (enumk && openk && live_backend) {
         for (int f = 0; f < 2; f++) {
             std::string root = base + (f == eRender ? "Render" : "Capture");
             WCHAR *wr = tt_u2w(root.c_str(), -1);
             HANDLE h = nullptr;
             /* KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY */
-            LONG r = wr ? create((HANDLE)(LONG_PTR)(LONG)0x80000002, wr, 0, nullptr, 0, 0x108, nullptr, &h, nullptr) : 1;
+            LONG r = wr ? openk((HANDLE)(LONG_PTR)(LONG)0x80000002, wr, 0, 0x108, &h) : 1;
             free(wr);
             if (r) continue;
             std::vector<std::string> gone;
