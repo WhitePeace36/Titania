@@ -941,8 +941,9 @@ static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
         CHECK(GetTickCount64() - t0 < 20000);
 
         /* a GSUB that repeats itself: smcp lists 30000 lookups, all the same lookup of 30000 copies of one
-         * subtable covering A. 4095 A and one glyph it misses: the work stays bounded, the answer right */
-        {
+         * subtable covering A. 4095 A and one glyph it misses: the work stays bounded, the answer right.
+         * v 1: the 30000 subtable offsets are null; v 2: they lead to an Extension of an Extension (invalid) */
+        for (int v = 0; v < 3; v++) {
             enum { R = 30000 };
             UINT fl = 10 + 14 + 6 + 8, ll = fl + 8 + 4 + 2 * R, lk = ll + 2 + 2 * R, sub = lk + 6 + 2 * R, n = sub + 6 + 6;
             BYTE *g = calloc(1, n);
@@ -953,8 +954,8 @@ static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
             w16(g + fl, 1); memcpy(g + fl + 2, "smcp", 4); w16(g + fl + 6, 8);             /* FeatureList */
             w16(g + fl + 10, R); for (UINT i = 0; i < R; i++) w16(g + fl + 12 + 2 * i, i); /* Feature: lookups 0..R-1 */
             w16(g + ll, R); for (UINT i = 0; i < R; i++) w16(g + ll + 2 + 2 * i, lk - ll);  /* LookupList: all one lookup */
-            w16(g + lk, 1); w16(g + lk + 4, R); for (UINT i = 0; i < R; i++) w16(g + lk + 6 + 2 * i, sub - lk);
-            w16(g + sub, 1); w16(g + sub + 2, 6); w16(g + sub + 6, 1); w16(g + sub + 8, 1); w16(g + sub + 10, gA);
+            w16(g + lk, v == 2 ? 7 : 1); w16(g + lk + 4, R); for (UINT i = 0; i < R; i++) w16(g + lk + 6 + 2 * i, v == 1 ? 0 : sub - lk);
+            w16(g + sub, 1); w16(g + sub + 2, v == 2 ? 7 : 6); w16(g + sub + 6, 1); w16(g + sub + 8, 1); w16(g + sub + 10, gA);
             Table t = { "GSUB", g, n, 0 }; UINT bn; BYTE *b = build_font(src, size, &t, 1, &bn);
             IDWriteFontFace *rf = (IDWriteFontFace *)memory_face(f, b, bn, DWRITE_FONT_SIMULATIONS_NONE);
             CHECK(rf != NULL);
@@ -965,7 +966,7 @@ static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
                 ULONGLONG t1 = GetTickCount64();
                 CHECK(IDWriteTextAnalyzer2_CheckTypographicFeature(an, rf, latn, NULL, DWRITE_FONT_FEATURE_TAG_SMALL_CAPITALS, 4096, gg, aa) == S_OK);
                 CHECK(GetTickCount64() - t1 < 5000);
-                CHECK(aa[0] == 1 && aa[4094] == 1 && aa[4095] == 0);
+                CHECK(aa[0] == !v && aa[4094] == !v && aa[4095] == 0);
                 IDWriteFontFace_Release(rf);
             }
             free(b); free(g);

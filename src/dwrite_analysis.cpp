@@ -356,7 +356,8 @@ struct Layout : FaceTable {
         if (format == 3 && type == (gsub ? 6u : 8u)) return at(sub, sub + 6 + 2 * (size_t)u16(sub + 2));
         return at(sub, sub + 2);
     }
-    /* calls f(coverage) for each subtable of the lookup, extensions resolved, until f returns false; false then */
+    /* calls f(coverage) for each subtable of the lookup, extensions resolved, until f returns false; false then.
+     * Null and broken subtables get f(0) too, so the caller's work budget also counts them */
     template <class F> bool lookup_coverages(uint32_t index, bool gsub, F f) const
     {
         size_t list = at(0, 8);
@@ -368,11 +369,10 @@ struct Layout : FaceTable {
             size_t sub = at(lk, lk + 6 + 2 * (size_t)i);
             unsigned t = type;
             if (sub && t == ext) {
-                if (u16(sub) != 1 || (t = u16(sub + 2)) == ext) continue;
                 uint32_t off = u32(sub + 4);
-                sub = off && off < n - sub ? sub + off : 0;
+                sub = u16(sub) == 1 && (t = u16(sub + 2)) != ext && off && off < n - sub ? sub + off : 0;
             }
-            if (sub && !f(first_coverage(sub, t, gsub))) return false;
+            if (!f(sub ? first_coverage(sub, t, gsub) : 0)) return false;
         }
         return true;
     }
