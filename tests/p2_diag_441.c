@@ -763,9 +763,18 @@ static void test_dbghelp_imagehlp(const char *tmp_dir)
         GetModuleFileNameA(NULL, exe, MAX_PATH);
         BYTE ii[828] = {};
         *(DWORD *)ii = sizeof(ii);
-        CHECK(pSidx(exe, ii, 0), "SymSrvGetFileIndexInfo(self)");
+        /* Windows fails an image without a debug directory with ERROR_BAD_EXE_FORMAT (Wine dbghelp path.c,
+         * run on Windows); a MinGW exe has none unless linked with --build-id */
+        BYTE *self = (BYTE *)GetModuleHandleA(NULL);
+        IMAGE_NT_HEADERS *self_nt = (IMAGE_NT_HEADERS *)(self + ((IMAGE_DOS_HEADER *)self)->e_lfanew);
+        BOOL has_dbg = self_nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size != 0;
+        SetLastError(0xdeadbeef);
+        BOOL got_idx = pSidx(exe, ii, 0);
+        CHECK(has_dbg ? got_idx : !got_idx && GetLastError() == ERROR_BAD_EXE_FORMAT, "SymSrvGetFileIndexInfo(self)");
         GUID g = {}; DWORD d1 = 0, d2 = 0;
-        CHECK(pSidxs(exe, &g, &d1, &d2, 0) && d1 > 0, "SymSrvGetFileIndexes(self)");
+        SetLastError(0xdeadbeef);
+        got_idx = pSidxs(exe, &g, &d1, &d2, 0);
+        CHECK(has_dbg ? got_idx && d1 > 0 : !got_idx && GetLastError() == ERROR_BAD_EXE_FORMAT, "SymSrvGetFileIndexes(self)");
 
         pClean(proc);
         FreeLibrary(hd);

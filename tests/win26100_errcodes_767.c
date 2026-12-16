@@ -47,7 +47,7 @@ static int g_fails = 0;
 #define HR_ILLEGAL_METHOD_CALL       ((HRESULT)0x8000000E)
 #define HR_RO_E_CLOSED               ((HRESULT)0x80000013)
 #define HR_DISP_E_BADVARTYPE         ((HRESULT)0x80020008)
-#define HR_TYPE_E_ELEMENTNOTFOUND    ((HRESULT)0x8002802B)
+#define HR_CO_E_NOTINITIALIZED       ((HRESULT)0x800401F0)
 #define HR_STG_E_FILENOTFOUND        ((HRESULT)0x80030002)
 #define HR_STG_E_INVALIDPOINTER      ((HRESULT)0x80030009)
 #define HR_STG_E_INVALIDFLAG         ((HRESULT)0x800300FF)
@@ -629,10 +629,9 @@ static void test_group4_oledb_crypt_pipe_stg_dirwatch(void)
                 if (flags[i] == 0x2u) continue; /* CRYPT_STRING_BINARY has no text decode */
 
                 BYTE dec[32]; DWORD dec_sz = 2;
-                /* base64 into a short buffer on Windows 10.0.26100: ERROR_INVALID_DATA (golden crypt32.CryptStringToBinaryW.small_buf) */
-                DWORD want = flags[i] <= 0x1u ? ERROR_INVALID_DATA : ERROR_MORE_DATA;
+                /* unpadded base64 into a short buffer on Windows 10.0.26100: ERROR_MORE_DATA (Sweep Pack 13 b64.s2ba.edge.short2) */
                 SetLastError(0);
-                CHECK(!pS2B(buf, 0, flags[i], dec, &dec_sz, NULL, NULL) && GetLastError() == want,
+                CHECK(!pS2B(buf, 0, flags[i], dec, &dec_sz, NULL, NULL) && GetLastError() == ERROR_MORE_DATA,
                       "S2B short buffer flag=%#lx err=%lu", (unsigned long)flags[i], (unsigned long)GetLastError());
                 dec_sz = sizeof(dec);
                 CHECK(pS2B(buf, 0, flags[i], dec, &dec_sz, NULL, NULL) &&
@@ -948,8 +947,9 @@ static void test_group5_system_services_api(void)
         if (pGPD) {
             static const GUID kIID_IUnknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
             void *out = (void *)(uintptr_t)0xdead;
-            CHECK(pGPD(L"NoSuch.Prop.767", &kIID_IUnknown, &out) == HR_TYPE_E_ELEMENTNOTFOUND && out == NULL,
-                  "PSGetPropertyDescriptionByName(missing)");
+            /* no COM apartment yet: Windows 10.0.26100 answers CO_E_NOTINITIALIZED first (Sweep Pack 20) */
+            CHECK(pGPD(L"NoSuch.Prop.767", &kIID_IUnknown, &out) == HR_CO_E_NOTINITIALIZED && out == NULL,
+                  "PSGetPropertyDescriptionByName(missing, no COM)");
         }
         FreeLibrary(ps);
     }

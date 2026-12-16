@@ -150,10 +150,11 @@ static void test_sysinfo_modules_and_debug_align(void)
     ULONG expected_count = (need - hdr) / (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_T);
     CHECK(expected_count >= 10, "cls=11 module count=%lu too small", (unsigned long)expected_count);
 
-    /* 2. cls=11 4-byte buffer: writes NumberOfModules + returns STATUS_INFO_LENGTH_MISMATCH */
+    /* 2. cls=11 4-byte buffer: STATUS_INFO_LENGTH_MISMATCH; NumberOfModules is written only when the header
+     * fits (i386: 4 bytes; x64: 8, so the buffer stays untouched - Win11 26100 Sweep Pack 1) */
     ULONG small_count = 0xDEADBEEFu, ret2 = 0;
     st = pQsi(11, &small_count, sizeof small_count, &ret2);
-    CHECK(st == ST_INFO_LENGTH_MISMATCH && small_count == expected_count && ret2 == need,
+    CHECK(st == ST_INFO_LENGTH_MISMATCH && small_count == (hdr <= sizeof small_count ? expected_count : 0xDEADBEEFu) && ret2 == need,
           "cls=11(4B) st=%#lx count=%lu/%lu ret=%lu/%lu", (unsigned long)st, (unsigned long)small_count, (unsigned long)expected_count, (unsigned long)ret2, (unsigned long)need);
 
     /* 3. cls=11 1-entry buffer: writes NumberOfModules + Modules[0] (ntoskrnl.exe) + STATUS_INFO_LENGTH_MISMATCH */
@@ -235,8 +236,14 @@ static void test_sysinfo_modules_and_debug_align(void)
 
     memset(aligned, 0xAA, 16);
     rlen = 0xdeadbeefu;
+    /* not debugged: x64 writes a NULL handle, WoW64 leaves the buffer as it was (Win11 26100 Sweep Pack 1) */
+#ifdef _WIN64
+    const HANDLE h_none = NULL;
+#else
+    const HANDLE h_none = (HANDLE)(ULONG_PTR)0xAAAAAAAAu;
+#endif
     st = pQip((HANDLE)(LONG_PTR)-1, 30, aligned, sizeof(HANDLE), &rlen);
-    CHECK(st == ST_PORT_NOT_SET && rlen == sizeof(HANDLE) && *(HANDLE *)aligned == NULL,
+    CHECK(st == ST_PORT_NOT_SET && rlen == sizeof(HANDLE) && *(HANDLE *)aligned == h_none,
           "cls=30(aligned) st=%#lx rlen=%lu", (unsigned long)st, (unsigned long)rlen);
 
     /* 4-byte aligned (buf + 4): valid on BOTH x64 and i386! */
@@ -245,7 +252,7 @@ static void test_sysinfo_modules_and_debug_align(void)
     st = pQip((HANDLE)(LONG_PTR)-1, 30, aligned + 4, sizeof(HANDLE), &rlen);
     HANDLE h4 = (HANDLE)(ULONG_PTR)1;
     memcpy(&h4, aligned + 4, sizeof h4);
-    CHECK(st == ST_PORT_NOT_SET && rlen == sizeof(HANDLE) && h4 == NULL,
+    CHECK(st == ST_PORT_NOT_SET && rlen == sizeof(HANDLE) && h4 == h_none,
           "cls=30(+4) st=%#lx rlen=%lu h=%p", (unsigned long)st, (unsigned long)rlen, (void *)h4);
 
     /* Misaligned (+1, +2, +3) and unwritable misaligned ((void *)1): STATUS_DATATYPE_MISALIGNMENT (0x80000002) */

@@ -51,6 +51,7 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
 extern "C" uint32_t tt_process_cookie(void);   /* kernel32.cpp */
+NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret);   /* ntdll_sysinfo.cpp */
 namespace {
 
 typedef LONG NTSTATUS_;
@@ -2218,7 +2219,11 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             return ST_INFO_LENGTH_MISMATCH;
         }
         if (cls == 62 && len != 44u) { set_rl(44u); return ST_INFO_LENGTH_MISMATCH; }
-        if (cls == 77 && len < 128u) { set_rl(128u); return ST_INFO_LENGTH_MISMATCH; }
+        if (cls == 77) {   /* WoW64 leaves a short buffer untouched (not probed); ReturnLength is the real size */
+            ULONG need = 0;
+            tt_sysinfo_more(77, nullptr, 0, &need);
+            if (len < need) { set_rl(need); return ST_INFO_LENGTH_MISMATCH; }
+        }
         if (cls == 188) {
             if (len != 4u) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; }
             if (NTSTATUS_ s = probe_early(len)) return s;
@@ -2232,7 +2237,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             NTSTATUS pst = 0;
             if (!tt_probe_write_range(buf, len, &pst)) {
                 if (!TT_64 && ret) {
-                    if (cls == 11) { ULONG need = 4u + 20u * 284u; memcpy(ret, &need, sizeof need); }
+                    /* the real size, as the full query reports it (oracle: ReturnLength > 0) */
+                    if (cls == 11) tt_sysinfo_more(11, nullptr, 0, ret);
                     else if (cls == 8 || cls == 98 || cls == 99 || qk == 7) { ULONG need = 16u; memcpy(ret, &need, sizeof need); }
                 }
                 return (NTSTATUS_)pst;
@@ -2674,7 +2680,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         memcpy(b, out, 8);
         return ST_SUCCESS;
     }
-    default: { extern NTSTATUS tt_sysinfo_more(int, void *, ULONG, ULONG *); return tt_sysinfo_more(cls, buf, len, ret); }   /* ntdll_sysinfo.cpp */
+    default: return tt_sysinfo_more(cls, buf, len, ret);
     }
 }
 static std::string trace_unicode_str(const void *buf, size_t len)

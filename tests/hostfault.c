@@ -373,7 +373,8 @@ static LONG WINAPI top_filter(EXCEPTION_POINTERS *ep)
     const EXCEPTION_RECORD *r = ep->ExceptionRecord;
     if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) ExitProcess(70);
     if (r->ExceptionInformation[0] == 8) ExitProcess(r->ExceptionInformation[1] == (ULONG_PTR)noaccess + 0x4000 ? 78 : 71);
-    ExitProcess(r->ExceptionInformation[1] == (ULONG_PTR)noaccess + 0x100 ? 77 : 72);
+    /* memcpy may touch any byte of the 16 first (i386 glibc reads +8 before +0) */
+    ExitProcess(r->ExceptionInformation[1] - ((ULONG_PTR)noaccess + 0x100) < 16 ? 77 : 72);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 #ifdef __x86_64__

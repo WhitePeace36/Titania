@@ -56,7 +56,6 @@ typedef LONG NTSTATUS;
 #define HR_CO_E_NOTINITIALIZED       ((HRESULT)0x800401F0)
 #define HR_DISP_E_TYPEMISMATCH       ((HRESULT)0x80020005)
 #define HR_STG_E_INVALIDFUNCTION     ((HRESULT)0x80030001)
-#define HR_STG_E_INVALIDPOINTER      ((HRESULT)0x80030009)
 #define HR_STG_E_SEEKERROR           ((HRESULT)0x80030019)
 #define HR_MK_E_NOPREFIX             ((HRESULT)0x800401EE)
 #define HR_D3DERR_INVALIDCALL        ((HRESULT)0x8876086C)
@@ -875,9 +874,11 @@ static void test_group4_com_media_storage(void)
                 hr = stm->lpVtbl->Seek(stm, li, 99, &pos);
                 CHECK(hr == HR_STG_E_INVALIDFUNCTION || hr == HR_STG_E_SEEKERROR,
                       "Stream::Seek(origin=99) got 0x%08lx", (unsigned long)hr);
+                /* at EOF (an empty stream) Windows 26100 copies nothing before it looks at the target: S_OK (Sweep Pack 15 stm.copyto.null_dst) */
                 ULARGE_INTEGER cb; cb.QuadPart = 16;
+                rd.QuadPart = wr.QuadPart = 0xDEADBEEF;
                 hr = stm->lpVtbl->CopyTo(stm, NULL, cb, &rd, &wr);
-                CHECK(hr == HR_STG_E_INVALIDPOINTER, "Stream::CopyTo(NULL) got 0x%08lx", (unsigned long)hr);
+                CHECK(hr == HR_OK && rd.QuadPart == 0 && wr.QuadPart == 0, "Stream::CopyTo(NULL) at EOF got 0x%08lx", (unsigned long)hr);
                 stm->lpVtbl->Release(stm);
             }
         }
