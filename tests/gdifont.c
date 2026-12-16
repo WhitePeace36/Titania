@@ -172,6 +172,54 @@ static void test_glyph_metrics(void)
     SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
 }
 
+/* GetGlyphOutline applies MAT2 to the box, the advance and the outline (bug: ignored; Skia passes size and
+ * rotation in it); GGO_BEZIER turns quadratics into the same curve (bug: both controls were the quadratic's) */
+static void test_glyph_transform(void)
+{
+    HDC dc = dib_dc(32, 32, NULL);
+    HFONT f = font(-24, FW_NORMAL, FALSE, L"Arial"), old = SelectObject(dc, f);
+    MAT2 id = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } }, x2 = { { 0, 2 }, { 0, 0 }, { 0, 0 }, { 0, 2 } };
+    MAT2 rot = { { 0, 0 }, { 0, 1 }, { 0, -1 }, { 0, 0 } };   /* 90 degrees counter-clockwise */
+    GLYPHMETRICS u, s, r;
+    CHECK(GetGlyphOutlineW(dc, 'H', GGO_METRICS | GGO_UNHINTED, &u, 0, NULL, &id) != GDI_ERROR && u.gmCellIncY == 0);
+    CHECK(GetGlyphOutlineW(dc, 'H', GGO_METRICS, &s, 0, NULL, &x2) != GDI_ERROR);
+    CHECK(abs(s.gmCellIncX - 2 * u.gmCellIncX) <= 1 && s.gmCellIncY == 0);
+    CHECK(abs((int)s.gmBlackBoxX - 2 * (int)u.gmBlackBoxX) <= 2 && abs((int)s.gmBlackBoxY - 2 * (int)u.gmBlackBoxY) <= 2);
+    CHECK(GetGlyphOutlineW(dc, 'H', GGO_METRICS, &r, 0, NULL, &rot) != GDI_ERROR);
+    CHECK(r.gmCellIncX == 0 && abs(r.gmCellIncY + u.gmCellIncX) <= 1);   /* the pen moves up: negative device y */
+    CHECK(abs((int)r.gmBlackBoxX - (int)u.gmBlackBoxY) <= 1 && abs((int)r.gmBlackBoxY - (int)u.gmBlackBoxX) <= 1);
+    /* the identity box is untouched by the transformed queries (the box cache keeps only untransformed ones) */
+    GLYPHMETRICS a, b;
+    CHECK(GetGlyphOutlineW(dc, 'H', GGO_METRICS, &a, 0, NULL, &id) != GDI_ERROR);
+    CHECK(GetGlyphOutlineW(dc, 'H', GGO_METRICS, &s, 0, NULL, &x2) != GDI_ERROR);
+    CHECK(GetGlyphOutlineW(dc, 'H', GGO_METRICS, &b, 0, NULL, &id) != GDI_ERROR && !memcmp(&a, &b, sizeof a));
+    /* outlines and bitmaps follow the matrix too: their boxes agree with GGO_METRICS */
+    static BYTE buf[65536];
+    DWORD n = GetGlyphOutlineW(dc, 'O', GGO_NATIVE, &s, sizeof buf, buf, &x2);
+    CHECK(n != GDI_ERROR && n > 0);
+    CHECK(GetGlyphOutlineW(dc, 'O', GGO_METRICS, &a, 0, NULL, &x2) != GDI_ERROR && !memcmp(&a, &s, sizeof a));
+    CHECK(GetGlyphOutlineW(dc, 'O', GGO_GRAY8_BITMAP, &b, 0, NULL, &x2) != GDI_ERROR && abs((int)b.gmBlackBoxX - (int)a.gmBlackBoxX) <= 1);
+    CHECK(GetGlyphOutlineW(dc, 'O', GGO_METRICS, &a, 0, NULL, NULL) == GDI_ERROR);   /* no matrix */
+    /* GGO_BEZIER: every cubic from a quadratic has two distinct controls */
+    n = GetGlyphOutlineW(dc, 'O', GGO_BEZIER, &s, sizeof buf, buf, &id);
+    CHECK(n != GDI_ERROR && n > 0);
+    int cubics = 0, dup = 0;
+    for (DWORD at = 0; n != GDI_ERROR && at + sizeof(TTPOLYGONHEADER) <= n; ) {
+        const TTPOLYGONHEADER *h = (const TTPOLYGONHEADER *)(buf + at);
+        DWORD end = at + h->cb, c = at + sizeof *h;
+        if (h->cb < sizeof *h || end > n) { CHECK(0); break; }
+        while (c + 4 <= end) {
+            const TTPOLYCURVE *pc = (const TTPOLYCURVE *)(buf + c);
+            if (pc->wType == TT_PRIM_CSPLINE)
+                for (int i = 0; i + 2 < pc->cpfx; i += 3, cubics++) dup += !memcmp(&pc->apfx[i], &pc->apfx[i + 1], sizeof(POINTFX));
+            c += 4 + sizeof(POINTFX) * pc->cpfx;
+        }
+        at = end;
+    }
+    CHECK(cubics > 0 && dup == 0);
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+}
+
 /* ------------------------------------------------------------------ font resources */
 
 static WORD be16(const BYTE *p) { return (WORD)(p[0] << 8 | p[1]); }
@@ -1088,6 +1136,7 @@ int main(int argc, char **argv)
     test_threads();
     test_fallback();
     test_glyph_metrics();
+    test_glyph_transform();
     test_mem_resources();
     test_file_resources();
     test_enum();

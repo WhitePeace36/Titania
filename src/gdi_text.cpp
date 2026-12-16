@@ -22,6 +22,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
+#include FT_BITMAP_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SFNT_NAMES_H
 #include FT_SIZES_H
@@ -1456,8 +1457,8 @@ typedef struct { UINT gmBlackBoxX, gmBlackBoxY; POINT gmptGlyphOrigin; short gmC
 typedef struct { WORD fract; short value; } FIXED_;
 typedef struct { FIXED_ eM11, eM12, eM21, eM22; } MAT2_;
 namespace {
-struct outline_writer { std::vector<uint8_t> out; size_t header = 0, curve = 0; int cur_type = 0; bool cubic; };
-int32_t fix(FT_Pos v) { return (int32_t)(v * 1024); }   /* 26.6 -> 16.16 */
+struct outline_writer { std::vector<uint8_t> out; size_t header = 0, curve = 0; int cur_type = 0; bool cubic; FT_Vector last = {}; };
+int32_t fix(FT_Pos v) { return (int32_t)((int64_t)v * 1024); }   /* 26.6 -> 16.16 (FT_Pos is 32 bits on i386) */
 void put32(std::vector<uint8_t> &o, int32_t v) { uint8_t b[4]; memcpy(b, &v, 4); o.insert(o.end(), b, b + 4); }
 void close_curve(outline_writer &w) { w.cur_type = 0; }
 void add_point(outline_writer &w, int type, FT_Pos x, FT_Pos y)
@@ -1477,26 +1478,32 @@ int o_move(const FT_Vector *to, void *u)
     outline_writer &w = *(outline_writer *)u;
     w.header = w.out.size();   /* TTPOLYGONHEADER { DWORD cb, dwType (TT_POLYGON_TYPE 24); POINTFX pfxStart } */
     put32(w.out, 16); put32(w.out, 24); put32(w.out, fix(to->x)); put32(w.out, fix(to->y));
-    w.cur_type = 0;
+    w.cur_type = 0; w.last = *to;
     return 0;
 }
-int o_line(const FT_Vector *to, void *u) { add_point(*(outline_writer *)u, 1, to->x, to->y); return 0; }   /* TT_PRIM_LINE */
+int o_line(const FT_Vector *to, void *u) { outline_writer &w = *(outline_writer *)u; add_point(w, 1, to->x, to->y); w.last = *to; return 0; }   /* TT_PRIM_LINE */
 int o_conic(const FT_Vector *c, const FT_Vector *to, void *u)
 {
     outline_writer &w = *(outline_writer *)u;
-    if (w.cubic) {   /* GGO_BEZIER: quadratics as cubics */
-        add_point(w, 3, c->x, c->y); add_point(w, 3, c->x, c->y); add_point(w, 3, to->x, to->y);
+    if (w.cubic) {   /* GGO_BEZIER: the same curve as a cubic, controls 2/3 of the way from each end to the quadratic's */
+        add_point(w, 3, w.last.x + FT_MulDiv(c->x - w.last.x, 2, 3), w.last.y + FT_MulDiv(c->y - w.last.y, 2, 3));
+        add_point(w, 3, to->x + FT_MulDiv(c->x - to->x, 2, 3), to->y + FT_MulDiv(c->y - to->y, 2, 3));
+        add_point(w, 3, to->x, to->y);
+        w.last = *to;
         return 0;
     }
     close_curve(w);
     add_point(w, 2, c->x, c->y); add_point(w, 2, to->x, to->y);   /* TT_PRIM_QSPLINE */
     close_curve(w);
+    w.last = *to;
     return 0;
 }
+/* CFF cubics stay TT_PRIM_CSPLINE in GGO_NATIVE too, as Wine/Proton return them */
 int o_cubic(const FT_Vector *a, const FT_Vector *b, const FT_Vector *to, void *u)
 {
     outline_writer &w = *(outline_writer *)u;
     add_point(w, 3, a->x, a->y); add_point(w, 3, b->x, b->y); add_point(w, 3, to->x, to->y);   /* TT_PRIM_CSPLINE */
+    w.last = *to;
     return 0;
 }
 }
@@ -1509,29 +1516,43 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     if (fmt & 0x80 /* GGO_GLYPH_INDEX */) { gi = ch; fi = &f->main; } else fi = char_face(f, ch, &gi);
     UINT kind = fmt & 0x7;
     if (kind > 6) return 0xFFFFFFFF;
-    bool unhinted = fmt & 0x100 /* GGO_UNHINTED */;
+    /* MAT2 (16.16, y up) transforms the glyph, its box and its advance (Skia passes size and rotation in it) */
+    auto fx = [](const FIXED_ &v) { int32_t r; memcpy(&r, &v, 4); return (FT_Fixed)r; };
+    FT_Matrix mx = { fx(mat->eM11), fx(mat->eM21), fx(mat->eM12), fx(mat->eM22) };
+    bool xf = mx.xx != 0x10000 || mx.yy != 0x10000 || mx.xy || mx.yx;
+    /* hints fit the untransformed pixel grid: a scaled or rotated glyph is loaded unhinted (linear advance) */
+    bool unhinted = (fmt & 0x100 /* GGO_UNHINTED */) || xf;
     int load = unhinted ? FT_LOAD_NO_HINTING : (FT_LOAD_DEFAULT | (fi->mono_render ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL));
+    if (xf && !FT_IS_SCALABLE(fi->face)) return 0xFFFFFFFF;   /* a bitmap font cannot be transformed */
+    /* GGO_NATIVE/BEZIER (and a transform) need the outline; metrics and bitmaps use an embedded strike like
+     * ExtTextOut does, so a box from here fits the image it draws */
+    if (kind == 2 || kind == 3 || xf) load |= FT_LOAD_NO_BITMAP;
     /* GGO_METRICS (layout code asks per character, per frame) comes from the face's box cache */
     uint32_t box_key = gi | (unhinted ? 0x80000000u : 0);
-    auto cached = kind == 0 ? fi->boxes.find(box_key) : fi->boxes.end();
-    FT_BBox bb; FT_Pos adv;
+    bool cache = kind == 0 && !xf;
+    auto cached = cache ? fi->boxes.find(box_key) : fi->boxes.end();
+    FT_BBox bb; FT_Vector adv = {};
     FT_GlyphSlot s = nullptr;
-    if (cached != fi->boxes.end()) { bb = cached->second.cbox; adv = cached->second.adv; }
+    if (cached != fi->boxes.end()) { bb = cached->second.cbox; adv.x = cached->second.adv; }
     else {
         if (FT_Load_Glyph(activate(*fi), gi, load)) return 0xFFFFFFFF;
         s = fi->face->glyph;
-        FT_Outline_Get_CBox(&s->outline, &bb);
-        adv = s->advance.x;
-        if (kind == 0) {
+        adv.x = s->advance.x;
+        if (xf) { FT_Outline_Transform(&s->outline, &mx); FT_Vector_Transform(&adv, &mx); }
+        if (s->format == FT_GLYPH_FORMAT_BITMAP)   /* a strike: no outline, its box is the bitmap's */
+            bb = { (FT_Pos)s->bitmap_left * 64, ((FT_Pos)s->bitmap_top - (FT_Pos)s->bitmap.rows) * 64,
+                   ((FT_Pos)s->bitmap_left + (FT_Pos)s->bitmap.width) * 64, (FT_Pos)s->bitmap_top * 64 };
+        else FT_Outline_Get_CBox(&s->outline, &bb);
+        if (cache) {
             if (fi->boxes.size() >= max_glyphs) fi->boxes.clear();
-            fi->boxes[box_key] = { bb, adv };
+            fi->boxes[box_key] = { bb, adv.x };
         }
     }
     GLYPHMETRICS_ out_gm = {};
     long x0 = bb.xMin >> 6, y0 = bb.yMin >> 6, x1 = (bb.xMax + 63) >> 6, y1 = (bb.yMax + 63) >> 6;
     out_gm.gmBlackBoxX = (UINT)std::max(1L, x1 - x0); out_gm.gmBlackBoxY = (UINT)std::max(1L, y1 - y0);
     out_gm.gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
-    out_gm.gmCellIncX = (short)((adv + 32) >> 6); out_gm.gmCellIncY = 0;
+    out_gm.gmCellIncX = (short)((adv.x + 32) >> 6); out_gm.gmCellIncY = (short)-((adv.y + 32) >> 6);   /* device y is down */
     if (kind == 0) { *gm = out_gm; return 1; }   /* GGO_METRICS */
     if (kind == 2 || kind == 3) {   /* GGO_NATIVE, GGO_BEZIER */
         outline_writer w; w.cubic = kind == 3;
@@ -1548,10 +1569,10 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     bool mono = kind == 1;
     int levels = kind == 4 ? 4 : kind == 5 ? 16 : kind == 6 ? 64 : 1;   /* GGO_GRAY2/4/8 */
     /* the same 4096 x 4096 limit as render(): a 65535 ppem glyph rendered up to 1 GB under the GDI lock */
-    if ((double)(x1 - x0 + 2) * (double)(y1 - y0 + 2) > 4096.0 * 4096.0) return 0xFFFFFFFF;
+    if (((double)bb.xMax - bb.xMin + 192) * ((double)bb.yMax - bb.yMin + 192) > 4096.0 * 4096.0 * 4096.0) return 0xFFFFFFFF;   /* 26.6, no long overflow */
     if (FT_Render_Glyph(s, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return 0xFFFFFFFF;
     FT_Bitmap &b = s->bitmap;
-    if (!s->outline.n_contours || !b.width || !b.rows) {
+    if (!b.width || !b.rows) {   /* blank (a space); an embedded bitmap has no outline but is not blank */
         if (buf && n) return 0xFFFFFFFF;
         out_gm.gmBlackBoxX = 1; out_gm.gmBlackBoxY = 1; out_gm.gmptGlyphOrigin = { 0, 0 };
         *gm = out_gm;
@@ -1563,14 +1584,19 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     DWORD size = (DWORD)(pitch * bh);
     if (!buf || !n) { *gm = out_gm; return size; }
     if (n < size) return 0xFFFFFFFF;
+    /* one byte per pixel whatever the source (1 bpp render, 1/2/4/8-bit or BGRA strike): 0 .. num_grays - 1 */
+    FT_Bitmap px; FT_Bitmap_Init(&px);
+    if (FT_Bitmap_Convert(s->library, &b, &px, 1) || (int)px.width != bw || (int)px.rows != bh) { FT_Bitmap_Done(s->library, &px); return 0xFFFFFFFF; }
+    int top = std::max(1, (int)px.num_grays - 1);
     memset(buf, 0, size);
-    for (int y = 0; y < (int)b.rows; y++)
-        for (int x = 0; x < (int)b.width; x++) {
-            const uint8_t *row = b.buffer + (long)y * b.pitch;
+    for (int y = 0; y < bh; y++)
+        for (int x = 0; x < bw; x++) {
+            int v = px.buffer[(long)y * px.pitch + x] * 255 / top;
             uint8_t *o = (uint8_t *)buf + (long)y * pitch;
-            if (mono) { if ((row[x / 8] >> (7 - x % 8)) & 1) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
-            else o[x] = (uint8_t)((row[x] * levels + 127) / 255);
+            if (mono) { if (v >= 128) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
+            else o[x] = (uint8_t)((v * levels + 127) / 255);
         }
+    FT_Bitmap_Done(s->library, &px);
     *gm = out_gm;
     return size;
 }
