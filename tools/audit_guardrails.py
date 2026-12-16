@@ -340,6 +340,8 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
     # Check 20: Verified Windows/Wine parity sites where *out MUST remain untouched on E_INVALIDARG
     ("com-outparam-stale-on-fail", "src/audio.cpp", "MMDevice::OpenPropertyStore:out"):
         "Verified Windows/Wine parity: IMMDevice::OpenPropertyStore leaves *ppProperties untouched on invalid stgmAccess (E_INVALIDARG)",
+    ("com-outparam-stale-on-fail", "src/dshow_classes.cpp", "AMTimelineImpl::CreateEmptyNode:obj"):
+        "Verified Windows/Wine parity: IAMTimeline::CreateEmptyNode leaves *ppObj untouched on an invalid type (E_INVALIDARG; qedit timeline.c)",
     ("com-outparam-stale-on-fail", "src/fusion.cpp", "tt_CreateAssemblyNameObject:ppAssemblyNameObj"):
         "Verified Windows/Wine parity: CreateAssemblyNameObject leaves *ppAssemblyNameObj untouched on E_INVALIDARG (fusion Wine conformance)",
     ("com-outparam-stale-on-fail", "src/fusion.cpp", "tt_CreateAssemblyEnum:pEnum"):
