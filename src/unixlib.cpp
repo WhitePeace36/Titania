@@ -425,14 +425,18 @@ HOST const char *__wine_dbg_strdup(const char *str)
     dbg_pos += n;
     return r;
 }
-/* Wine's output is line-buffered per thread, so a header and its message reach stderr in one write and lines of
- * threads do not mix; a line longer than the buffer goes out in pieces (Wine hangs on one, DXVK splits for it) */
+/* Wine's output is line-buffered per thread, so a header and its message reach the log in one write and lines of
+ * threads do not mix; a line longer than the buffer goes out in pieces (Wine hangs on one, DXVK splits for it).
+ * The log is TITANIA_LOG when set (as tt_log's: a redirected stderr would lose it), else stderr */
+namespace tt_process { int tt_log_fd(void); }
 static __thread char dbg_line[1024];
 static __thread size_t dbg_len;
+static int dbg_fd(void) { int fd = tt_process::tt_log_fd(); return fd >= 0 ? fd : 2; }
 static void dbg_write(const char *s, size_t n)
 {
+    int fd = dbg_fd();
     while (n) {
-        ssize_t w = write(2, s, n);
+        ssize_t w = write(fd, s, n);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return;
         s += w; n -= (size_t)w;
@@ -445,6 +449,17 @@ static void dbg_append(const char *s, size_t n)
     if (n > sizeof dbg_line) { dbg_write(s, n); return; }
     memcpy(dbg_line + len, s, n);
     dbg_len = len + n;
+}
+/* the thread's unfinished line, ended, before an event the log reports (a message box): a program that fails
+ * right after an err: without its '\n' would lose the text that explains why */
+void tt_wine_dbg_flush(void)
+{
+    size_t len = dbg_len;
+    if (!len) return;
+    dbg_len = 0;
+    if (len == sizeof dbg_line) { dbg_write(dbg_line, len); len = 0; }
+    dbg_line[len++] = '\n';
+    dbg_write(dbg_line, len);
 }
 HOST int __wine_dbg_output(const char *str)
 {
@@ -547,8 +562,9 @@ static WINAPI int tt___wine_dbg_write(const char *str, unsigned int len)
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(str, len, &pst)) return -1;
     size_t done = 0;
+    int fd = dbg_fd();
     while (done < len) {
-        ssize_t w = write(2, str + done, len - done);
+        ssize_t w = write(fd, str + done, len - done);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return done ? (int)done : -1;
         done += (size_t)w;

@@ -3020,3 +3020,6 @@ src/gdiplus_region.cpp    ^(gdiplus|gdiplusext|wave_1044_sweep83_84|wave_1065_sw
 src/gdi_dc.cpp            ^(gdi|wave_1015_sweep69_70|wave_1065_sweep83_86_gfx_ui)\b
 src/gdi_draw.cpp          ^(gdi|wave_1041_sweep75_80_tail|wave_1065_sweep83_86_gfx_ui)\b
 src/cursoricon.cpp        ^(cursoricon|wave_1042_wine_conf_core|wave_1065_sweep83_86_gfx_ui)\b
+# wave_1072: AoE3:DE: __wine_dbg_output to TITANIA_LOG, its unfinished line and the caller chain at MessageBox
+tests/wave_1072_dbglog_msgbox.c ^wave_1072_dbglog_msgbox\b
+src/msgbox.cpp            ^wave_1072_dbglog_msgbox\b
