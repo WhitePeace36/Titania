@@ -639,6 +639,9 @@ public:
              * (bug: it was stopped first, so a paused graph lost a running filter's state) */
             if (HRESULT hr = disconnect_all(filter, true); hr < 0) return hr;
             filter->JoinFilterGraph(nullptr, nullptr);
+            /* the guest callbacks above may have added or removed filters (filters_ reallocated) */
+            e = find(filter);
+            if (!e) return S_OK;
             drop = e->box;
             seek = e->seek;
             filters_.erase(filters_.begin() + (e - filters_.data()));
@@ -1208,8 +1211,9 @@ public:
         if (!pin) return E_POINTER;
         tt::ScopedLock l(lock_);
         IBaseFilter_ *self = pin_filter(pin);
-        for (auto &e : filters_)
-            if (e.f != self && connect_to_filter(pin, e.f, nullptr) >= 0) return S_OK;
+        /* by index: a pin's Connect may add filters (filters_ reallocated) */
+        for (size_t i = 0; i < filters_.size(); i++)
+            if (IBaseFilter_ *f = filters_[i].f; f != self && connect_to_filter(pin, f, nullptr) >= 0) return S_OK;
         return VFW_E_CANNOT_RENDER;
     }
     HRESULT WINAPI AddSourceFilter(const WCHAR *file, const WCHAR *name, IBaseFilter_ **filter) override
@@ -1383,11 +1387,12 @@ public:
         set_state(State_Paused);
         return ret;
     }
-    /* the filters run with stream time 0 at `start` (0: 10 ms from now, after the stream time of a pause; no
-     * clock: just the delay) */
+    /* IMediaControl::Run's start: 10 ms from now, after the stream time of a pause; no clock: just the delay */
+    REFERENCE_TIME default_start() { return (clock_ ? clock_now() : 0) + START_DELAY - pause_stream_; }
+    /* the filters run with stream time 0 at `start`, passed as given (IMediaFilter::Run(0) means 0) */
     HRESULT start_filters(REFERENCE_TIME start)
     {
-        start_ = start > 0 ? start : (clock_ ? clock_now() : 0) + START_DELAY - pause_stream_;
+        start_ = start;
         HRESULT ret = S_OK;
         for (auto *f : ordered()) {
             HRESULT hr = f->Run(start_);
@@ -1408,7 +1413,8 @@ public:
         }
         return !waiting;
     }
-    void cancel_run() { if (run_pending_) { run_pending_ = false; run_gen_++; } }
+    /* wakes get_state waiting for the pending run to end */
+    void cancel_run() { if (run_pending_) { run_pending_ = false; run_gen_++; pthread_cond_broadcast(&async_cond_); } }
     static void async_run_main(void *p)
     {
         Graph *g = static_cast<Graph *>(p);
@@ -1427,18 +1433,23 @@ public:
             for (auto *b : boxes) b->unpin();
             pthread_mutex_lock(&g->lock_);
             if (!g->run_pending_ || gen != g->run_gen_) continue;
-            if (cued) { g->run_pending_ = false; g->start_filters(0); }
+            if (cued) {
+                g->run_pending_ = false;
+                g->start_filters(g->default_start());
+                pthread_cond_broadcast(&g->async_cond_);   /* get_state waits for this */
+            }
             else cond_wait_ms(&g->async_cond_, &g->lock_, 10);
         }
         pthread_mutex_unlock(&g->lock_);
     }
-    void schedule_run()
+    HRESULT schedule_run()
     {
         if (!async_thread_) async_thread_ = thread_start(async_run_main, this);
-        if (!async_thread_) { start_filters(0); return; }   /* no worker: run at once */
+        if (!async_thread_) return start_filters(default_start());   /* no worker: run at once */
         run_pending_ = true;
         run_gen_++;
         pthread_cond_broadcast(&async_cond_);
+        return S_FALSE;
     }
     /* IMediaControl::Run: pause first; while a filter is still cueing, S_FALSE and the filters run later */
     HRESULT run()
@@ -1451,15 +1462,16 @@ public:
         set_state(State_Running);
         std::vector<IBaseFilter_ *> fs;
         for (auto &e : filters_) fs.push_back(e.f);
-        if (!all_cued(fs, 0)) { schedule_run(); return S_FALSE; }
-        HRESULT hr = start_filters(0);
+        if (!all_cued(fs, 0)) return schedule_run();
+        HRESULT hr = start_filters(default_start());
         return hr == S_OK ? ret : hr;
     }
     /* IMediaFilter::Run: the filters run at once, from stopped without a pause (Windows) */
     HRESULT filter_run(REFERENCE_TIME start)
     {
         tt::ScopedLock l(lock_);
-        if (state_ == State_Running) return S_OK;
+        if (running_now()) return S_OK;
+        cancel_run();   /* still cueing after IMediaControl::Run: start the filters now */
         if (state_ == State_Stopped) prepare_from_stopped();
         begin_running();
         set_state(State_Running);
@@ -1500,13 +1512,20 @@ public:
     {
         if (!st) return E_POINTER;
         tt::ScopedLock l(lock_);
-        *st = state_;
         REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
+        /* a run still cueing: let async_run_main (which needs lock_) start the filters within the timeout */
+        while (run_pending_ && ms) {
+            REFERENCE_TIME n = now_100ns();
+            if (ms != 0xFFFFFFFF && n >= deadline) break;
+            cond_wait_ms(&async_cond_, &lock_, ms == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+        }
+        *st = state_;
         HRESULT ret = S_OK;
-        for (auto &e : filters_) {
+        /* by index: a filter's GetState may change the graph (filters_ reallocated) */
+        for (size_t i = 0; i < filters_.size(); i++) {
             REFERENCE_TIME left = (deadline - now_100ns()) / 10000;
             FILTER_STATE fs;
-            HRESULT hr = e.f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)(left > 0 ? left : 0), &fs);
+            HRESULT hr = filters_[i].f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)(left > 0 ? left : 0), &fs);
             if (hr < 0) return hr;
             if (hr == VFW_S_CANT_CUE_) ret = hr;   /* wins over VFW_S_STATE_INTERMEDIATE (Windows) */
             else if (hr == VFW_S_STATE_INTERMEDIATE && ret == S_OK) ret = hr;
@@ -1961,7 +1980,7 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
         if (cpos && was_running) g->pause();
         /* Windows: each renderer, newest first, gets the caller's flags; a time it returns is what the next
          * one gets only with AM_SEEKING_ReturnTime; E_NOTIMPL is skipped, another failure ends the seek */
-        DWORD cfl = (cf & ~(DWORD)AM_SEEKING_PositioningBitsMask) | (cpos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0) | AM_SEEKING_ReturnTime;
+        DWORD cfl = (cf & ~(DWORD)AM_SEEKING_PositioningBitsMask) | (cpos ? (DWORD)(AM_SEEKING_AbsolutePositioning | AM_SEEKING_ReturnTime) : 0);
         DWORD sfl = (sf & ~(DWORD)AM_SEEKING_PositioningBitsMask) | (spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
         LONGLONG rc = newcur, rs = newstop, got = newcur;
         for (auto *x : s) {

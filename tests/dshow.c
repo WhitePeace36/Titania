@@ -429,7 +429,7 @@ static void test_graph(void)
     CHECK_HR(IGraphBuilder_RenderFile(g, NULL, NULL), E_POINTER);
     f = (IBaseFilter *)1;
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), VFW_E_NOT_FOUND);
-    CHECK(!f);
+    CHECK(f == (IBaseFilter *)1);   /* left alone on failure (Windows) */
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"x", L"src", NULL), E_POINTER);
     CHECK_HR(IFilterGraph2_RenderEx(g2, NULL, 2, NULL), E_INVALIDARG);
     IMediaSeeking_Release(ms);

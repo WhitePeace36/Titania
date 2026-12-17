@@ -46,6 +46,7 @@ struct Filter {
     HRESULT state_hr, getstate_hr, seek_hr;
     BOOL has_seek;
     LONGLONG duration, stop, seek_cur;
+    REFERENCE_TIME run_start;         /* what Run got */
     int pause_calls;
 };
 
@@ -226,7 +227,7 @@ static ULONG WINAPI f_release(IBaseFilter *i) { return InterlockedDecrement(&flt
 static HRESULT WINAPI f_clsid(IBaseFilter *i, CLSID *c) { memset(c, 0xde, sizeof(*c)); return S_OK; }
 static HRESULT WINAPI f_stop(IBaseFilter *i) { flt(i)->state = State_Stopped; return flt(i)->state_hr; }
 static HRESULT WINAPI f_pause(IBaseFilter *i) { flt(i)->pause_calls++; flt(i)->state = State_Paused; return flt(i)->state_hr; }
-static HRESULT WINAPI f_run(IBaseFilter *i, REFERENCE_TIME t) { flt(i)->run_prev = flt(i)->state; flt(i)->state = State_Running; return flt(i)->state_hr; }
+static HRESULT WINAPI f_run(IBaseFilter *i, REFERENCE_TIME t) { flt(i)->run_start = t; flt(i)->run_prev = flt(i)->state; flt(i)->state = State_Running; return flt(i)->state_hr; }
 static HRESULT WINAPI f_state(IBaseFilter *i, DWORD ms, FILTER_STATE *s) { *s = flt(i)->state; return flt(i)->getstate_hr; }
 static HRESULT WINAPI f_set_clock(IBaseFilter *i, IReferenceClock *c) { return S_OK; }
 static HRESULT WINAPI f_get_clock(IBaseFilter *i, IReferenceClock **c) { *c = NULL; return S_FALSE; }
@@ -268,6 +269,15 @@ static IFilterGraph2 *new_graph(void)
 }
 
 static AM_MEDIA_TYPE g_types[2], g_sink_type;   /* a source's two types; what the sinks take */
+
+/* the sink finishes cueing a little later, from another thread */
+static DWORD WINAPI cue_later(void *p)
+{
+    Filter *f = p;
+    Sleep(50);
+    InterlockedExchange((LONG *)&f->getstate_hr, S_OK);
+    return 0;
+}
 
 /* source -> sink; the sink cues asynchronously */
 static void test_state(void)
@@ -318,6 +328,29 @@ static void test_state(void)
     CHECK(sink.state == State_Paused && src.state == State_Paused);
     CHECK_HR(IMediaControl_Stop(mc), S_OK);
 
+    /* GetState with a timeout waits for the pending run to start the filters (bug: it held the graph lock, so the
+     * run could not start and it returned VFW_S_STATE_INTERMEDIATE) */
+    sink.getstate_hr = VFW_S_STATE_INTERMEDIATE;
+    CHECK_HR(IMediaControl_Run(mc), S_FALSE);
+    {
+        HANDLE t = CreateThread(NULL, 0, cue_later, &sink, 0, NULL);
+        CHECK(IMediaControl_GetState(mc, 2000, &st) == S_OK && st == State_Running);
+        CHECK(sink.state == State_Running && src.state == State_Running);
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+
+    /* IMediaFilter::Run during a pending IMediaControl::Run starts the filters at once, at the given time */
+    sink.getstate_hr = VFW_S_STATE_INTERMEDIATE;
+    CHECK_HR(IMediaControl_Run(mc), S_FALSE);
+    CHECK(sink.state == State_Paused);
+    CHECK_HR(IMediaFilter_Run(mf, 5000), S_OK);
+    CHECK(sink.state == State_Running && src.state == State_Running && sink.run_start == 5000 && src.run_start == 5000);
+    CHECK(IMediaFilter_GetState(mf, 0, &fs) == VFW_S_STATE_INTERMEDIATE && fs == State_Running);
+    sink.getstate_hr = S_OK;
+    CHECK_HR(IMediaControl_Stop(mc), S_OK);
+
     /* VFW_S_CANT_CUE: Run does not wait, and it wins over VFW_S_STATE_INTERMEDIATE */
     sink.state_hr = S_FALSE; sink.getstate_hr = VFW_S_STATE_INTERMEDIATE; src.getstate_hr = VFW_S_CANT_CUE;
     CHECK_HR(IMediaControl_Run(mc), S_FALSE);
@@ -329,8 +362,10 @@ static void test_state(void)
     /* IMediaFilter::Run: no pause first, no waiting */
     sink.state_hr = S_FALSE; sink.getstate_hr = VFW_S_STATE_INTERMEDIATE;
     sink.pause_calls = src.pause_calls = 0;
+    sink.run_start = src.run_start = -1;
     CHECK_HR(IMediaFilter_Run(mf, 0), S_FALSE);
     CHECK(sink.state == State_Running && src.state == State_Running);
+    CHECK(sink.run_start == 0 && src.run_start == 0);   /* tStart 0 is passed as given */
     CHECK(sink.run_prev == State_Stopped && src.run_prev == State_Stopped && !sink.pause_calls && !src.pause_calls);
     CHECK(IMediaFilter_GetState(mf, 0, &fs) == VFW_S_STATE_INTERMEDIATE && fs == State_Running);
     sink.state_hr = sink.getstate_hr = S_OK;
