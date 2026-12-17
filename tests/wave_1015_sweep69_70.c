@@ -341,8 +341,9 @@ static void test_menu(void)
     HDC dc = CreateCompatibleDC(NULL);
     CHECK(dc && SetPolyFillMode(dc, WINDING) == ALTERNATE, "WINDING");
     CHECK(SetPolyFillMode(dc, 7) == WINDING && GetPolyFillMode(dc) == 7, "mode 7");
-    CHECK(SetPolyFillMode(dc, 0) == 0 && GetPolyFillMode(dc) == 7, "mode 0 fails");
-    CHECK(SetPolyFillMode(dc, ALTERNATE) == 7, "back to ALTERNATE");
+    /* Win11 26100 (sweep86 gdi_poly_el.099/113) stores mode 0 too */
+    CHECK(SetPolyFillMode(dc, 0) == 7 && GetPolyFillMode(dc) == 0, "mode 0");
+    CHECK(SetPolyFillMode(dc, ALTERNATE) == 0, "back to ALTERNATE");
     CHECK(SetPolyFillMode(NULL, ALTERNATE) == 0, "no DC");
     DeleteDC(dc);
 }

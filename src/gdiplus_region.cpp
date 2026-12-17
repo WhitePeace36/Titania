@@ -649,18 +649,34 @@ static WINAPI GpStatus tt_GdipCombineRegionRegion(GpRegion *r, GpRegion *r2, INT
     r->t = rn_combine(r->t, r2->t, mode, true);
     return Ok;
 }
+/* Win11: a single rect or path reports its own float bounds, a combined region the bounds of its pixels */
+static bool region_bounds(const RTree &t, GpRectF *r)
+{
+    if (t->kind != RN_COMBINE) return rn_bounds(t, r);
+    Bands b;
+    rasterise(t, GpMatrix(), inf_win, b);
+    INT x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+    for (const Bands::Band &bd : b.b) {
+        if (!bd.n) continue;
+        x0 = std::min(x0, b.xs[bd.first]); x1 = std::max(x1, b.xs[bd.first + 2 * bd.n - 1]);
+        y0 = std::min(y0, bd.y0); y1 = std::max(y1, bd.y1);
+    }
+    if (x0 >= x1 || y0 >= y1) return false;
+    *r = { (REAL)x0, (REAL)y0, (REAL)((long long)x1 - x0), (REAL)((long long)y1 - y0) };
+    return true;
+}
 /* Windows ignores the Graphics' transforms for the bounds */
 static WINAPI GpStatus tt_GdipGetRegionBounds(GpRegion *r, GpGraphics *g, GpRectF *out)
 {
     if (!r || !g || !out) return InvalidParameter; GP_LOCK(g);
-    if (!rn_bounds(r->t, out)) *out = {};
+    if (!region_bounds(r->t, out)) *out = {};
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetRegionBoundsI(GpRegion *r, GpGraphics *g, GpRect *out)
 {
     if (!r || !g || !out) return InvalidParameter; GP_LOCK(g);
     GpRectF f;
-    if (!rn_bounds(r->t, &f)) { *out = {}; return Ok; }
+    if (!region_bounds(r->t, &f)) { *out = {}; return Ok; }
     *out = { to_int(floor(f.X)), to_int(floor(f.Y)), to_int(ceil((double)(f.X + f.Width)) - floor(f.X)), to_int(ceil((double)(f.Y + f.Height)) - floor(f.Y)) };
     return Ok;
 }

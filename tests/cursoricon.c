@@ -411,7 +411,7 @@ static void test_bits_at_page_end(void)
     p = guarded_copy(ic, sizeof ic, &base);
     SetLastError(0xdeadbeef);
     HICON i = CreateIconFromResourceEx(p, sizeof ic, TRUE, 0x30000, 0, 0, 0);
-    CHECK(i == NULL && GetLastError() == ERROR_INVALID_DATA);
+    CHECK(i == NULL && GetLastError() == 0xdeadbeef);   /* Win11 26100: bad data leaves LastError (sweep86 u32_cur_ico) */
     if (i) DestroyIcon(i);
     VirtualFree(base, 0, MEM_RELEASE);
     /* biClrUsed 300 with 256 colours present: as 256 (GDI's DIB size), the bits after them */
