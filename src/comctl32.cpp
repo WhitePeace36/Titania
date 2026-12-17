@@ -1570,6 +1570,7 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
 /* as a program reads it from a window with subclasses (GWLP_WNDPROC): a thunk in comctl32's image, as Windows'
  * master subclass procedure is (include/titania.h) */
 TT_IMAGE_PROCS("comctl32", wndproc_subclass, (void *)subclass_wndproc)
+extern const void *const tt_comctl32_subclass_proc = (const void *)subclass_wndproc;   /* takes Unicode on any window (user32_xlate.cpp) */
 static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR ref)
 {
     static BOOL (WINAPI *is_win)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindow");

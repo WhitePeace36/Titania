@@ -108,7 +108,7 @@ third_party/protocols/wlr-layer-shell-unstable-v1.xml ^tray_activation_517|^wlhi
 src/vblank.cpp          ^dwm|^pace|^vkinfo|^vkclear|^d3d|^opengl|remote swapchain|Weston at 144
 src/xembed.cpp          ^xwindow|embedded|remote swapchain
 src/xwindow.cpp         ^xwindow|embedded|remote swapchain|^clipboard across|^vk_rswap_timing_504\b
-src/user32_xlate.cpp    ^codepage awmsg|^window \(|^msgqueue|ANSI entry points|^combobox|^wndproc_image_575
+src/user32_xlate.cpp    ^codepage awmsg|^window \(|^msgqueue|ANSI entry points|^combobox|^wndproc_image_575|^wave_1099_user32_ansi_subclass_text
 src/user32_xproc.cpp    ^xwindow|embedded|^winhier
 src/user32_pointer.cpp  ^user32|export_parity|syscall
 src/dde.cpp             ^(user32|export_parity|builtin)\b
@@ -2078,7 +2078,7 @@ src/gdiplus.cpp           ^(gdiplus|gdiplusext|sec_crash_620|wave_973|wave_978)\
 src/gdiplus_draw.cpp      ^(gdiplus|gdiplusext|wave_973|wave_978)\b
 src/gdiplus_image.cpp     ^(gdiplus|gdiplusext|wave_973|wave_978)\b
 src/usp10.cpp             ^(usp10|wave_859|wave_869|wave_918|wave_978)\b
-src/comctl32.cpp          ^(comctl32|comctl32_conf_602|wndproc_image_575|wave_868|wave_978)\b
+src/comctl32.cpp          ^(comctl32|comctl32_conf_602|wndproc_image_575|wave_868|wave_978|wave_1099_user32_ansi_subclass_text)\b
 src/stdctrls.cpp          ^(dialog|user32ext|wave_978)\b
 src/combobox.cpp          ^(combobox|wave_978)\b
 src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_974|wave_978)\b
@@ -3204,3 +3204,5 @@ src/oleaut32.cpp          ^(oleaut32|wave_1098_sweep88_console_ole_iocp)\b
 src/oleaut32_ext.cpp      ^(oleaut32|wave_1098_sweep88_console_ole_iocp)\b
 src/oleaut32_var.cpp      ^(oleaut32|wave_1098_sweep88_console_ole_iocp)\b
 src/iocp.cpp              ^(iocp|kernelext|wave_1098_sweep88_console_ole_iocp)\b
+# wave_1099: comctl32 SetWindowSubclass procedure is Unicode on ANSI-made built-in controls (GetWindowTextA/SetWindowTextA, UpDown buddy, SetWindowLongPtrW/A + CallWindowProcA/W)
+tests/wave_1099_user32_ansi_subclass_text.c ^wave_1099_user32_ansi_subclass_text\b

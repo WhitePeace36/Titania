@@ -115,6 +115,7 @@ static __attribute__((noinline)) void defproc_targets_init(void)
     }
     pthread_mutex_unlock(&defprocs_lock);
 }
+extern const void *const tt_comctl32_subclass_proc;   /* comctl32.cpp: SetWindowSubclass's master procedure */
 __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m)
 {
     const void *t = tt_builtin_thunk_target(p);
@@ -124,8 +125,12 @@ __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window 
         if (defproc_targets[1][i] && t == defproc_targets[1][i]) return true;
     }
     if (!runtime_proc_elf(t)) return unicode;
-    /* Only dual A/W system controls follow w->unicode; Unicode-registered runtime procs (comctl32 controls,
-     * subclass_wndproc) take the proc's own kind even when superclassed or installed on an ANSI window. */
+    /* SetWindowSubclass's procedure is Unicode on any window (Windows installs it with SetWindowLongPtrW; SUBCLASSPROCs
+     * take W messages). Bug: on an ANSI EDIT it took the window's kind, so DefSubclassProc's CallWindowProcW turned
+     * the ANSI buffer of GetWindowTextA into UTF-16 and SetWindowTextA's string into "?" (UpDown buddies) */
+    if (t == tt_comctl32_subclass_proc) return true;
+    /* Only dual A/W system controls follow w->unicode; Unicode-registered runtime procs (comctl32 controls)
+     * take the proc's own kind even when superclassed or installed on an ANSI window. */
     return value_char_msg(m) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ || (w && w->cls && w->cls->dual ? w->unicode : unicode);
 }
 static WCHAR acp_char(const char *b, int n)
