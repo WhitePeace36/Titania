@@ -1,0 +1,192 @@
+# Abseil's OS-facing GoogleTest programs on real Windows 11 (windows-latest, 10.0.26100), one process per test, 4 at
+# a time (Blueprint #14). The targets (replay_abseil.py targets: synchronization, time, debugging, base, random, log)
+# are upstream's own absl_cc_test programs, built with CMake + MSVC and /MT (static CRT: ABSL_MSVC_STATIC_RUNTIME,
+# GoogleTest's gtest_force_shared_crt=OFF) against static Abseil and GoogleTest/GMock, so each is one self-contained
+# .exe that imports Windows system DLLs only. They exercise SRWLOCK/CONDITION_VARIABLE waits, Sleep, threads,
+# CaptureStackBackTrace and dbghelp symbolization, death tests (CreateProcess, pipes, events), QPC and the precise
+# system time, BCryptGenRandom, the registry (~MHz), the environment and C++ EH.
+# GoogleTest is built and installed here from its pinned tag and found with find_package (ABSL_FIND_GOOGLETEST),
+# the same pin as win-probe-cares.yml (Abseil's own CI uses 1.17.0 for this LTS; its tests build with 1.15.2 too).
+# publish: everything under abseil/ in win-probe-results: abseil_win26100_<arch>.tsv, the exact binaries in
+# bin/<arch>/ (with absl_symbolize_test.pdb, the cctz test zones in zoneinfo/ and SHA256SUMS) and the tail of each
+# build log; every other file there stays as it is.
+# Titania replays the same binaries: tools/win_probe/replay_abseil.py replay RESULTS (see its docstring).
+# Abseil and GoogleTest are pinned below: update tags and commits on purpose (results and binaries change together).
+name: win-probe-abseil
+on:
+  push:
+    branches:
+      - 'win-probe/abseil'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  ABSL_TAG: '20260817.0'
+  ABSL_COMMIT: '2065f4ded0558c6f89fee67c8e5228feb4eb960e'
+  GTEST_TAG: 'v1.15.2'
+  GTEST_COMMIT: 'b514bdc898e2951020cbdca1304b75f5950d1f59'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: Abseil ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_abseil.py selftest
+        run: python -I tools/win_probe/replay_abseil.py selftest
+
+      - name: build the Abseil tests (/MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Pinned($url, $tag, $commit, $dir) {
+            git clone -q --depth 1 --branch $tag $url $dir
+            if ($LASTEXITCODE) { throw "git clone $url failed" }
+            $head = git -C $dir rev-parse HEAD
+            if ($head -ne $commit) { throw "$url $tag is $head, pinned $commit" }
+          }
+          $targets = @(python -I tools/win_probe/replay_abseil.py targets)
+          if ($LASTEXITCODE -or -not $targets) { throw "replay_abseil.py targets failed" }
+          Get-Pinned https://github.com/google/googletest.git $env:GTEST_TAG $env:GTEST_COMMIT gt
+          Get-Pinned https://github.com/abseil/abseil-cpp.git $env:ABSL_TAG $env:ABSL_COMMIT ab
+          $plat = if ('${{ matrix.arch }}' -eq 'x64') { 'x64' } else { 'Win32' }
+          $d = "out\abseil\bin\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $log = "out\abseil\build_abseil_${{ matrix.arch }}.log"
+          $gti = Join-Path $PWD 'gti'
+          # CMP0091 NEW + MultiThreaded: /MT (GoogleTest's 3.13 minimum leaves CMP0091 unset); gtest_force_shared_crt=OFF
+          # keeps GoogleTest's own /MD->/MT rewrite; C++17 as Abseil needs (the same standard on both sides).
+          # POLICY_VERSION_MINIMUM: CMake 4 refuses anything that asks for less than 3.5.
+          cmake -S gt -B gtb -A $plat "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW" `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" "-DCMAKE_CXX_STANDARD=17" -Dgtest_force_shared_crt=OFF `
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_GMOCK=ON -DINSTALL_GTEST=ON "-DCMAKE_INSTALL_PREFIX=$gti" `
+            2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { throw "googletest configure failed" }
+          cmake --build gtb --config Release --parallel 2>&1 | Tee-Object -Append -FilePath $log
+          if ($LASTEXITCODE) { throw "googletest build failed" }
+          cmake --install gtb --config Release 2>&1 | Tee-Object -Append -FilePath $log
+          if ($LASTEXITCODE) { throw "googletest install failed" }
+          # Abseil sets CMAKE_MSVC_RUNTIME_LIBRARY itself (a normal variable over the cache): ABSL_MSVC_STATIC_RUNTIME
+          # is its /MT switch. ABSL_FIND_GOOGLETEST: find_package(GTest) takes the install above (CMAKE_PREFIX_PATH).
+          cmake -S ab -B abb -A $plat "-DABSL_MSVC_STATIC_RUNTIME=ON" "-DCMAKE_CXX_STANDARD=17" `
+            "-DABSL_PROPAGATE_CXX_STD=ON" "-DBUILD_SHARED_LIBS=OFF" "-DBUILD_TESTING=ON" "-DABSL_BUILD_TESTING=ON" `
+            "-DABSL_USE_EXTERNAL_GOOGLETEST=ON" "-DABSL_FIND_GOOGLETEST=ON" "-DCMAKE_PREFIX_PATH=$gti" `
+            2>&1 | Tee-Object -Append -FilePath $log
+          if ($LASTEXITCODE) { throw "Abseil configure failed" }
+          cmake --build abb --config Release --parallel --target $targets 2>&1 | Tee-Object -Append -FilePath $log
+          if ($LASTEXITCODE) { throw "Abseil build failed" }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          # what each program must import: its OS path is compiled in (seed_material.cc, symbolize_win32.inc)
+          $needs = @{ 'absl_random_internal_seed_material_test' = 'bcrypt.dll'; 'absl_symbolize_test' = 'dbghelp.dll' }
+          $all = ''
+          foreach ($t in $targets) {
+            $built = @(Get-ChildItem -Path abb -Recurse -File -Filter "$t.exe")
+            if ($built.Count -ne 1) { throw "expected one $t.exe under abb, found: $($built.FullName -join ', ')" }
+            $exe = "$d\$t.exe"
+            Copy-Item $built[0].FullName $exe
+            # symbolize_test links with -DEBUG: dbghelp finds its PDB beside the .exe
+            $pdb = Join-Path $built[0].DirectoryName "$t.pdb"
+            if ($t -eq 'absl_symbolize_test') {
+              if (-not (Test-Path $pdb)) { throw "no $pdb" }
+              Copy-Item $pdb "$d\$t.pdb"
+            }
+            # self-contained: no VC runtime, UCRT or third-party DLL among the imports
+            $deps = & $dumpbin /nologo /dependents $exe | Out-String
+            if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin $t failed:`n$deps" }
+            if ($needs[$t] -and $deps -notmatch [regex]::Escape($needs[$t])) { throw "$t does not import $($needs[$t]):`n$deps" }
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$t is not /MT static:`n$deps" }
+            $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+            if (-not $dlls) { throw "dumpbin listed no DLLs for ${t}:`n$deps" }
+            # api sets (api-ms-*/ext-ms-*) are Windows' own; any other import must be a System32 DLL
+            $other = $dlls | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and
+              -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }
+            if ($other) { throw "$t imports a DLL Windows does not ship: $($other -join ', ')`n$deps" }
+            $all += "=== $t`n$deps"
+          }
+          Add-Content -Path $log -Value "`n=== dumpbin ===`n$all"
+          # absl_time_test loads its zones from TZDIR (replay_abseil.py sets it to this copy)
+          Copy-Item -Recurse ab\absl\time\internal\cctz\testdata\zoneinfo "$d\zoneinfo"
+          $mb = (Get-ChildItem $d -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+          Add-Content -Path $log -Value ("bin/${{ matrix.arch }}: {0:N1} MB" -f $mb)
+          ("Abseil $env:ABSL_TAG ($env:ABSL_COMMIT) + GoogleTest $env:GTEST_TAG ($env:GTEST_COMMIT), CMake Release, " +
+            "MSVC /MT, C++17, -A $plat, static Abseil and gtest/gmock`n$all") | Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_abseil.py windows
+        run: python -I tools/win_probe/replay_abseil.py windows out/abseil/bin/${{ matrix.arch }} --out out/abseil/abseil_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 30
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: abseil-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: abseil-*
+          path: res
+          merge-multiple: true
+      - name: Abseil results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          tree="$RUNNER_TEMP/tree" base=
+          mkdir -p "$tree"
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$tree"
+          fi
+          dst="$tree/abseil"
+          mkdir -p "$dst/bin"
+          n=0
+          logs=0
+          for arch in x64 x86; do
+              if [ -f "res/abseil/build_abseil_$arch.log" ]; then
+                  tail -n 120 "res/abseil/build_abseil_$arch.log" > "$dst/build_abseil_$arch.log"
+                  logs=$((logs + 1))
+              fi
+              tsv="res/abseil/abseil_win26100_$arch.tsv"
+              # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+              [ -f "$tsv" ] && [ -f "res/abseil/bin/$arch/VERSION.txt" ] || continue
+              rm -rf "${dst:?}/bin/$arch"
+              cp -r "res/abseil/bin/$arch" "$dst/bin/"
+              (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+              cp "$tsv" "$dst/"
+              echo "Abseil $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no Abseil results"; exit 0; }
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-abseil.index"
+          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+          new=$(git write-tree)
+          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$new" -m "win-probe Abseil results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+          git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"
