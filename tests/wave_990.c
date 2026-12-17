@@ -274,7 +274,8 @@ static void test_sd_and_privcheck_hardening(void)
         abs_sd.Owner = bad_sid;
         BYTE rel[128];
         DWORD rlen = sizeof(rel);
-        CHECK(!MakeSelfRelativeSD(&abs_sd, rel, &rlen) && GetLastError() == ERROR_INVALID_SECURITY_DESCR,
+        /* Win11 26100: the owner is copied unvalidated, 8 + 4 * 255 bytes do not fit (sweep 74, e14c7bf8) */
+        CHECK(!MakeSelfRelativeSD(&abs_sd, rel, &rlen) && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
               "MakeSelfRelativeSD SubAuth=255 err=%lu", (unsigned long)GetLastError());
 
         abs_sd.Owner = unmapped;
@@ -310,8 +311,9 @@ static void test_sd_and_privcheck_hardening(void)
         *(DWORD *)(bad_rel + 4) = 20;
         bad_rel[20] = 1;
         bad_rel[21] = 255; /* SubAuthorityCount = 255 */
+        /* Win11 26100: the owner is copied unvalidated, 8 + 4 * 255 bytes do not fit (sweep 74, e14c7bf8) */
         CHECK(!MakeAbsoluteSD(bad_rel, &abs_out, &al, (PACL)d, &dl, (PACL)s, &sl, o, &ol, g, &gl) &&
-              GetLastError() == ERROR_BAD_DESCRIPTOR_FORMAT, "MakeAbsoluteSD SubAuth=255 err=%lu", (unsigned long)GetLastError());
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER, "MakeAbsoluteSD SubAuth=255 err=%lu", (unsigned long)GetLastError());
 
         /* Valid minimal self-relative SD into read-only abs buffer */
         memset(bad_rel, 0, sizeof(bad_rel));

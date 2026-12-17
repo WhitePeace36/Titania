@@ -2583,7 +2583,9 @@ template <class F> static F d3dc(const char *name) { return (F)tt_builtin_lookup
 static bool d3d10_compile_inputs_ok(const void *src, SIZE_T n, const char *file, const void *defs, void *inc,
                                     const char *entry, const char *prof)
 {
-    if (!src || !n || !user_readable(src, n)) return false;
+    /* a NULL source is D3DCompile's to answer (E_FAIL for size 0, D3DERR_INVALIDCALL otherwise: 26100 golden
+     * p4.gfx.d3dcompiler.Compile.null_src) */
+    if (src && (!n || !user_readable(src, n))) return false;
     if (file && !tt_safe_cstrnlen(file, 32768, nullptr)) return false;
     if (entry && !tt_safe_cstrnlen(entry, 4096, nullptr)) return false;
     if (prof && !tt_safe_cstrnlen(prof, 256, nullptr)) return false;

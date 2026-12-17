@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 static int fails;
-#define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL line %d: " __VA_ARGS__, __LINE__); fprintf(stderr, "\n"); fails++; } } while (0)
+#define CHECK(c, fmt, ...) do { if (!(c)) { fprintf(stderr, "FAIL line %d: " fmt, __LINE__, ##__VA_ARGS__); fprintf(stderr, "\n"); fails++; } } while (0)
 
 static FARPROC gpa(const char *dll, const char *fn)
 {

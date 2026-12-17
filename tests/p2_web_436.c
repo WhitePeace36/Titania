@@ -129,9 +129,13 @@ static void test_xmllite(void)
                 CHECK(IXmlReader_GetAttributeCount(r, &ac) == S_OK && ac == 2); /* xmlns:ns + id */
                 CHECK(IXmlReader_MoveToAttributeByName(r, L"id", NULL) == S_OK);
                 CHECK(IXmlReader_GetValue(r, &val, &len) == S_OK && wcscmp(val, L"a&b<\"c\"") == 0);
-                /* ReadValueChunk test */
-                WCHAR chunk[4] = {0}; UINT got = 0;
+                /* ReadValueChunk: Win11 26100 (Wine's xmllite reader.c test_read_value_chunk, run on Windows) reads no
+                 * chunk once GetValue returned the value (S_FALSE, 0), and a chunk read first is skipped by GetValue */
+                WCHAR chunk[4] = {0}; UINT got = 7;
+                CHECK(IXmlReader_ReadValueChunk(r, chunk, 3, &got) == S_FALSE && got == 0);
+                CHECK(IXmlReader_MoveToAttributeByName(r, L"id", NULL) == S_OK);
                 CHECK(IXmlReader_ReadValueChunk(r, chunk, 3, &got) == S_OK && got == 3 && wcsncmp(chunk, L"a&b", 3) == 0);
+                CHECK(IXmlReader_GetValue(r, &val, &len) == S_OK && wcscmp(val, L"<\"c\"") == 0);
                 CHECK(IXmlReader_MoveToElement(r) == S_OK);
                 UINT ln = 0, lp = 0;
                 CHECK(IXmlReader_GetLineNumber(r, &ln) == S_OK && ln >= 1);

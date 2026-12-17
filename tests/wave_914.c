@@ -108,7 +108,12 @@ static void test_setsockopt_neg_len(void)
     CHECK(s != INVALID_SOCKET);
     int v = 1;
     CHECK(setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&v, -1) == SOCKET_ERROR);
+    /* Win11 26100: WSAENOBUFS on x64, WSAEFAULT on x86 (golden p3.ws2.setsockopt.neg_len_tcp) */
+#ifdef _WIN64
     CHECK(WSAGetLastError() == WSAENOBUFS);
+#else
+    CHECK(WSAGetLastError() == WSAEFAULT);
+#endif
     closesocket(s);
 }
 

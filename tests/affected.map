@@ -2674,3 +2674,4 @@ tests/wave_1031_stub_burn_w2.c ^wave_1031_stub_burn_w2\b
 src/ordinals_win26100.cpp ^(wave_861|combase_proxy_554|combase_winrt_co_557|wave_1031_stub_burn_w2)\b
 src/shell32_ui.cpp        ^(p3_shell32_444|shelllink|filedlg|oledrag|wave_1031_stub_burn_w2)\b
 src/shell_ext.cpp         ^(p3_shell32_444|wave_1031_stub_burn_w2)\b
+src/builtin_programs.cpp  ^wave_912\b

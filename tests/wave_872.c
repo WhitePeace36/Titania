@@ -349,8 +349,11 @@ static void test_ncrypt(void *noaccess)
           "BCryptEnumAlgorithms unmapped out -> STATUS_INVALID_PARAMETER");
 
     void *alg = NULL;
-    CHECK(pOpenA(&alg, L"NO_SUCH", L"NO_SUCH", 1 /* BCRYPT_PROV_DISPATCH */) == (LONG)0xC000000Du,
+    CHECK(pOpenA(&alg, L"AES", NULL, 1 /* BCRYPT_PROV_DISPATCH */) == (LONG)0xC000000Du,
           "BCryptOpenAlgorithmProvider user-mode PROV_DISPATCH -> 0xC000000D");
+    /* Win11 26100: the algorithm name is checked before the flags (sweep 67/68, 366e262a) */
+    CHECK(pOpenA(&alg, L"NO_SUCH", L"NO_SUCH", 1 /* BCRYPT_PROV_DISPATCH */) == (LONG)0xC0000225u,
+          "BCryptOpenAlgorithmProvider unknown name + PROV_DISPATCH -> STATUS_NOT_FOUND");
 
     BYTE rnd[8] = { 0 };
     CHECK(pRnd((void *)(ULONG_PTR)0x1234, rnd, 8, 2 /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */) == (LONG)0xC000000Du,

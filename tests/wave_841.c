@@ -343,11 +343,13 @@ static void test_iphlpapi(void)
     /* ConvertInterface* NDIS name format + error codes + zeroing */
     NET_LUID luid = {0};
     CHECK(ConvertInterfaceIndexToLuid(1, &luid) == NO_ERROR);
-    char nameA[64] = {0}; WCHAR nameW[64] = {0};
+    char nameA[64] = {0};
     CHECK(ConvertInterfaceLuidToNameA(&luid, nameA, sizeof nameA) == NO_ERROR && strchr(nameA, '_') != NULL);
-    CHECK(ConvertInterfaceLuidToNameA(&luid, nameA, 2) == ERROR_NOT_ENOUGH_MEMORY);
+    /* Win11 26100: a short buffer gets the truncated name (sweep 67/68, 366e262a): not nameA, which is used below */
+    char shortA[2]; WCHAR shortW[2];
+    CHECK(ConvertInterfaceLuidToNameA(&luid, shortA, sizeof shortA) == ERROR_NOT_ENOUGH_MEMORY && shortA[0] == nameA[0] && !shortA[1]);
     CHECK(ConvertInterfaceLuidToNameA(&luid, NULL, 0) == ERROR_NOT_ENOUGH_MEMORY);
-    CHECK(ConvertInterfaceLuidToNameW(&luid, nameW, 2) == ERROR_NOT_ENOUGH_MEMORY);
+    CHECK(ConvertInterfaceLuidToNameW(&luid, shortW, 2) == ERROR_NOT_ENOUGH_MEMORY && shortW[0] == (WCHAR)nameA[0] && !shortW[1]);
     CHECK(ConvertInterfaceLuidToNameW(&luid, NULL, 0) == ERROR_INVALID_PARAMETER);
     NET_LUID out = {0}; out.Value = 0xdeadbeefULL;
     CHECK(ConvertInterfaceNameToLuidW(NULL, &out) == ERROR_INVALID_NAME && out.Value == 0);

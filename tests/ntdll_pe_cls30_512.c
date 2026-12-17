@@ -313,17 +313,23 @@ static void test_cls30_and_siblings(HMODULE nt)
     st = pQip(self, 30, NULL, 0, &ret);
     CHECK(st == ST_INFO_LEN_MISMATCH, "cls=30 len=0 st=%#lx", (unsigned long)st);
 
-    /* cls=30 not debugged: *out == NULL, *ret == sizeof(HANDLE), STATUS_PORT_NOT_SET */
+    /* cls=30 not debugged: *ret == sizeof(HANDLE), STATUS_PORT_NOT_SET; *out == NULL on x64, untouched on x86
+     * (Win11 26100 Sweep 1 "QIP 30 x86", Wave 935 2f749d28) */
+#ifdef _WIN64
+#define CLS30_OUT(v) NULL
+#else
+#define CLS30_OUT(v) (HANDLE)(uintptr_t)(v)
+#endif
     obj = (HANDLE)(uintptr_t)0x12345;
     ret = 0xdeadbeefu;
     st = pQip(self, 30, &obj, sizeof(HANDLE), &ret);
-    CHECK(st == ST_PORT_NOT_SET && obj == NULL && ret == sizeof(HANDLE),
+    CHECK(st == ST_PORT_NOT_SET && obj == CLS30_OUT(0x12345) && ret == sizeof(HANDLE),
           "cls=30 not-debugged st=%#lx obj=%p ret=%#lx (want %zu)",
           (unsigned long)st, (void *)obj, (unsigned long)ret, sizeof(HANDLE));
 
     obj = (HANDLE)(uintptr_t)0x54321;
     st = pQip(self, 30, &obj, sizeof(HANDLE), NULL);
-    CHECK(st == ST_PORT_NOT_SET && obj == NULL,
+    CHECK(st == ST_PORT_NOT_SET && obj == CLS30_OUT(0x54321),
           "cls=30 NULL ret st=%#lx obj=%p", (unsigned long)st, (void *)obj);
 
     /* Sibling cls=7 ProcessDebugPort: exact length parity */

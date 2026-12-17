@@ -258,10 +258,12 @@ static void test_cert_enum(void)
     int cnt = 0;
     PCCERT_CONTEXT c = NULL;
     while ((c = CertEnumCertificatesInStore(store, c)) != NULL) {
-        /* Verify strict insertion order via serial bytes [8..9] */
+        /* Win11 26100: newest first (crypt32 LIFO since Wave 910 3bcb2a69; live oracle in wave_1013_sweep67_68).
+         * Verify the strict order via serial bytes [8..9] */
+        int want = N - 1 - cnt;
         if (c->cbCertEncoded != sizeof tmpl ||
-            c->pbCertEncoded[8] != (BYTE)((cnt >> 8) & 0xFF) ||
-            c->pbCertEncoded[9] != (BYTE)(cnt & 0xFF)) {
+            c->pbCertEncoded[8] != (BYTE)((want >> 8) & 0xFF) ||
+            c->pbCertEncoded[9] != (BYTE)(want & 0xFF)) {
             printf("FAIL cert order at %d\n", cnt);
             fails++;
             CertFreeCertificateContext(c);
@@ -287,8 +289,8 @@ static void test_cert_enum(void)
     c = NULL;
     while ((c = CertEnumCertificatesInStore(store, c)) != NULL) {
         int id = ((int)c->pbCertEncoded[8] << 8) | (int)c->pbCertEncoded[9];
-        if (id != seen) { printf("FAIL delete-during-enum at %d got %d\n", seen, id); fails++; CertFreeCertificateContext(c); break; }
-        if ((seen & 1) == 0) {
+        if (id != N - 1 - seen) { printf("FAIL delete-during-enum at %d got %d\n", seen, id); fails++; CertFreeCertificateContext(c); break; }
+        if ((id & 1) == 0) {
             PCCERT_CONTEXT dup = CertDuplicateCertificateContext(c);
             CHECK(CertDeleteCertificateFromStore(dup));
         }
@@ -296,12 +298,12 @@ static void test_cert_enum(void)
     }
     CHECK(seen == N);
 
-    /* Remaining count must be N / 2 (odd certs only) */
+    /* Remaining count must be N / 2 (odd certs only, newest first) */
     int rem = 0;
     c = NULL;
     while ((c = CertEnumCertificatesInStore(store, c)) != NULL) {
         int id = ((int)c->pbCertEncoded[8] << 8) | (int)c->pbCertEncoded[9];
-        if (id != rem * 2 + 1) { printf("FAIL remaining cert %d got %d\n", rem, id); fails++; CertFreeCertificateContext(c); break; }
+        if (id != N - 1 - rem * 2) { printf("FAIL remaining cert %d got %d\n", rem, id); fails++; CertFreeCertificateContext(c); break; }
         rem++;
     }
     CHECK(rem == N / 2);

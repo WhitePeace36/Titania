@@ -365,10 +365,11 @@ static void test_vfw_and_video(void)
         PFN_BR br = (PFN_BR)GetProcAddress(hm, "WMCreateBackupRestorerPrivate");
         CHECK(br != NULL, "wmvcore!WMCreateBackupRestorerPrivate");
         if (br) {
+            /* Win11 26100: NS_E_DRM_INVALID_APPLICATION, out untouched (d3f1f350; tests/wave_876.c, stubburn_game_core.c) */
             void *out = (void *)0x1234;
-            CHECK(br(NULL, &out) == E_INVALIDARG, "WMCreateBackupRestorerPrivate NULL cb");
+            CHECK(br(NULL, &out) == (HRESULT)0xC00D271D && out == (void *)0x1234, "WMCreateBackupRestorerPrivate NULL cb");
             int dummy = 0;
-            CHECK(br(&dummy, &out) == E_NOTIMPL && out == NULL, "WMCreateBackupRestorerPrivate E_NOTIMPL");
+            CHECK(br(&dummy, &out) == (HRESULT)0xC00D271D && out == (void *)0x1234, "WMCreateBackupRestorerPrivate");
         }
         FreeLibrary(hm);
     }

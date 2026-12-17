@@ -393,9 +393,10 @@ static void test_d3dkmt_type0(void)
         q.PrivateDriverDataSize = 64;
         CHECK(pQAI(&q) == ST_INVALID_PARAMETER, "type 0 NULL buf");
 
+        /* Win11 26100: D3DKMT thunks report a faulting buffer as STATUS_INVALID_PARAMETER (Wave 862 e414492f) */
         q.pPrivateDriverData = (void *)(uintptr_t)0x1000;
         q.PrivateDriverDataSize = 16;
-        CHECK(pQAI(&q) == ST_ACCESS_VIOLATION, "type 0 bad ptr");
+        CHECK(pQAI(&q) == ST_INVALID_PARAMETER, "type 0 bad ptr");
 
         for (ULONG i = 0; i < ea.NumAdapters; i++)
             if (infos[i].hAdapter) pClose(&infos[i].hAdapter);

@@ -472,8 +472,10 @@ static void test_win32u_user(HMODULE w32)
     /* AlterWindowStyle, SetWindowLong/Ptr, CallHwndParam */
     pSetWinLongPtr(hw, GWLP_USERDATA, (LONG_PTR)0x13579, FALSE);
     CHECK((LONG_PTR)pCallHwndP(hw, (ULONG_PTR)GWLP_USERDATA, 12 /* GetWindowLongPtrW */) == (LONG_PTR)0x13579);
-    pSetWinLong(hw, GWL_ID, 42, FALSE);
-    CHECK((LONG)pCallHwndP(hw, (ULONG_PTR)GWL_ID, 10 /* GetWindowLongW */) == 42);
+    /* Win11 26100: a top-level window's GWL_ID takes only a menu (ERROR_INVALID_MENU_HANDLE; sweep 62/64, 4b069aeb) */
+    HMENU id_menu = CreateMenu();
+    pSetWinLong(hw, GWL_ID, (LONG)(LONG_PTR)id_menu, FALSE);
+    CHECK(id_menu && (LONG)pCallHwndP(hw, (ULONG_PTR)GWL_ID, 10 /* GetWindowLongW */) == (LONG)(LONG_PTR)id_menu);
     ULONG prev_style = pAlterStyle(hw, WS_DISABLED, WS_DISABLED);
     CHECK((prev_style & WS_DISABLED) == 0);
     CHECK((GetWindowLongW(hw, GWL_STYLE) & WS_DISABLED) != 0);

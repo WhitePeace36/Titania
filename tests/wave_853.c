@@ -466,11 +466,12 @@ static void test_net_icmp_dns(void)
     CHECK(g_if_cb_count == 1);
     CHECK(pCancel(hn) == NO_ERROR);
 
-    /* 5. GetTcpStatisticsEx / GetUdpStatisticsEx / GetIpStatisticsEx bad AF -> ERROR_NOT_SUPPORTED (50) */
+    /* 5. GetTcpStatisticsEx / GetUdpStatisticsEx bad AF -> ERROR_NOT_SUPPORTED (50); GetIpStatisticsEx ->
+     * ERROR_INVALID_PARAMETER on Win11 26100 (Wave 914, 2172543b; tests/wave_914.c) */
     BYTE stats_buf[128];
     CHECK(pTcpSt(stats_buf, 99) == ERROR_NOT_SUPPORTED);
     CHECK(pUdpSt(stats_buf, 99) == ERROR_NOT_SUPPORTED);
-    CHECK(pIpSt(stats_buf, 99) == ERROR_NOT_SUPPORTED);
+    CHECK(pIpSt(stats_buf, 99) == ERROR_INVALID_PARAMETER);
 
     /* 6. ICMP invalid handle & small buf -> ERROR_INVALID_PARAMETER (87) */
     SetLastError(0);

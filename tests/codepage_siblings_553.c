@@ -13,7 +13,7 @@
 #include <objidl.h>
 
 static int fails;
-#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: " __VA_ARGS__, __LINE__); printf(" [%s]\n", #c); fails++; } } while (0)
+#define CHECK(c, fmt, ...) do { if (!(c)) { printf("FAIL line %d: " fmt, __LINE__, ##__VA_ARGS__); printf(" [%s]\n", #c); fails++; } } while (0)
 
 typedef LONG NTSTATUS;
 #define STATUS_SUCCESS          ((NTSTATUS)0x00000000L)

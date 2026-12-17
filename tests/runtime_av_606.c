@@ -805,8 +805,9 @@ static void test_inetcomm(void)
         void *qi_bad = (void *)(uintptr_t)0x1234;
         CHECK(body->lpVtbl->QI(body, NULL, &qi_bad) == E_POINTER && qi_bad == NULL, "IMimeBody::QI(NULL) -> E_POINTER");
         /* H4: GetCharset/SetCharset */
-        HANDLE cs = (HANDLE)(uintptr_t)0x1234;
-        CHECK(body->lpVtbl->GetCharset(body, &cs) == (HRESULT)0x800CCE05 && cs == NULL, "IMimeBody::GetCharset initial -> MIME_E_NO_DATA");
+        /* a body starts with the default charset (3b91b75d; Wine's mimeole.c expects S_OK and a charset on Windows) */
+        HANDLE cs = NULL;
+        CHECK(body->lpVtbl->GetCharset(body, &cs) == S_OK && cs != NULL, "IMimeBody::GetCharset initial -> default charset");
         CHECK(body->lpVtbl->SetCharset(body, (HANDLE)(uintptr_t)0x1001, 0) == S_OK, "IMimeBody::SetCharset");
         CHECK(body->lpVtbl->GetCharset(body, &cs) == S_OK && cs == (HANDLE)(uintptr_t)0x1001, "IMimeBody::GetCharset after SetCharset");
         /* M3: unprobed string in IsContentType + truncated stream vtable in Load */
@@ -843,8 +844,12 @@ static void test_inetcomm(void)
         void *qi_psi = NULL, *qi_p = NULL, *bnd_ps = NULL, *qi_bad = (void *)(uintptr_t)0x1234;
         CHECK(msg->lpVtbl->QI(msg, &IID_IPersistStreamInit_T, &qi_psi) == S_OK && qi_psi != NULL, "IMimeMessage::QI(IPersistStreamInit)");
         CHECK(msg->lpVtbl->QI(msg, &IID_IPersist_T, &qi_p) == S_OK && qi_p != NULL, "IMimeMessage::QI(IPersist)");
-        CHECK(msg->lpVtbl->BindToObject(msg, NULL, &IID_IMimePropertySet_, &bnd_ps) == S_OK && bnd_ps != NULL,
-              "IMimeMessage::BindToObject(IMimePropertySet)");
+        /* the root body is HBODY_ROOT; NULL is no body handle (3b91b75d; Wine's mimeole.c on Windows) */
+        CHECK(msg->lpVtbl->BindToObject(msg, (HANDLE)(intptr_t)-1 /* HBODY_ROOT */, &IID_IMimePropertySet_, &bnd_ps) == S_OK &&
+              bnd_ps != NULL, "IMimeMessage::BindToObject(HBODY_ROOT, IMimePropertySet)");
+        void *bnd_null = (void *)(uintptr_t)0x1234;
+        CHECK(FAILED(msg->lpVtbl->BindToObject(msg, NULL, &IID_IMimePropertySet_, &bnd_null)) && bnd_null == NULL,
+              "IMimeMessage::BindToObject(NULL hBody) fails");
         CHECK(msg->lpVtbl->BindToObject(msg, NULL, NULL, &qi_bad) == E_POINTER && qi_bad == NULL,
               "IMimeMessage::BindToObject(NULL IID) -> E_POINTER");
         if (qi_psi) ((IUnknown *)qi_psi)->lpVtbl->Release((IUnknown *)qi_psi);

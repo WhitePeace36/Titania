@@ -142,7 +142,7 @@ const KernelStub kernel_stubs[] = {
 /* Standard kernel drivers advertised by WMI Win32_SystemDriver, SCM, SystemModuleInformation, and DxDiag */
 const char *const driver_stubs[] = {
     "ACPI.sys", "afd.sys", "BasicDisplay.sys", "cdfs.sys", "cng.sys", "disk.sys", "dxgkrnl.sys",
-    "fltmgr.sys", "hdaudio.sys", "kbdhid.sys", "mouhid.sys", "ndis.sys", "ntfs.sys",
+    "fltmgr.sys", "hdaudio.sys", "kbdhid.sys", "mountmgr.sys", "mouhid.sys", "ndis.sys", "ntfs.sys",
     "null.sys", "partmgr.sys", "pci.sys", "serial.sys", "tcpip.sys", "volmgr.sys", "Wdf01000.sys",
 };
 bool is_kernel_stub_file(const char *file)

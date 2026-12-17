@@ -187,7 +187,9 @@ static void test_nt_precedence_and_handles(void)
     CHECK_EQ(pRmIocpEx(selfp, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_OBJECT_TYPE_MISMATCH);
     CHECK_EQ(pRmIocpEx(badh, qok, 1, &cwr, NULL, FALSE), ST_INVALID_HANDLE);
     CHECK_EQ(pRmIocpEx(selfp, qok, 1, &cwr, NULL, FALSE), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQIocp(badh, 0, badp, 4, (ULONG *)badp), ST_INVALID_HANDLE);
+    /* Win11 26100: class and length, then the buffer probes, then the handle (NT probes before
+     * ObReferenceObjectByHandle; Wave 935 2f749d28, tests/wave_935.c) */
+    CHECK_EQ(pQIocp(badh, 0, badp, 4, (ULONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pQIocp(badh, 0, qok, 4, &qrl), ST_INVALID_HANDLE);
     CHECK_EQ(pWaitM(1, &badh, 0, FALSE, (const LONGLONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pWaitM(1, &badh, 0, FALSE, NULL), ST_INVALID_HANDLE);
@@ -434,9 +436,9 @@ static void test_loader_parity(void)
     }
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     const IMAGE_EXPORT_DIRECTORY *nted = module_eat(nt);
-    /* Windows 11's ntdll exports about 2500 names. Bug (topic 579): every msvcrt name stood in ntdll's table, about
-     * 1500 more than its C-runtime subset (3503 names on i386); with the subset it has about 2000 */
-    CHECK(nted != NULL && nted->NumberOfNames < 2600);
+    /* Win11 26100's ntdll exports about 2600 names (all of them since dbcdfe89: 2612 x64, 2640 i386). Bug (topic 579):
+     * every msvcrt name stood in ntdll's table, about 1500 more than its C-runtime subset */
+    CHECK(nted != NULL && nted->NumberOfNames < 3000);
     CHECK(GetProcAddress(nt, "fopen") == NULL);            /* msvcrt's, not ntdll's */
     CHECK(GetProcAddress(nt, "_beginthreadex") == NULL);
     CHECK(eat_find(nt, "_mbslen") == NULL);
@@ -529,7 +531,7 @@ static void test_loader_parity(void)
 
     /* H4 + M4: API-set misrouting fixes + ext-ms-onecore-* */
     static const struct { const char *apiset, *host; } h4_checks[] = {
-        { "api-ms-win-security-activedirectoryclient-l1-1-0.dll", "ntdsapi.dll" },
+        { "api-ms-win-security-activedirectoryclient-l1-1-0.dll", "kernelbase.dll" },   /* Win11 26100 schema v6 (f0be6856) */
         { "ext-ms-win-wer-reporting-l1-1-0.dll",                  "wer.dll" },
         { "api-ms-win-eventing-tdh-l1-1-0.dll",                   "tdh.dll" },
         { "api-ms-win-core-multipleproviderrouter-l1-1-0.dll",    "mpr.dll" },
