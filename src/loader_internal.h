@@ -102,13 +102,17 @@ static inline bool module_dying(const tt_module *m)
     return !m || __atomic_load_n(&m->unloading, __ATOMIC_ACQUIRE) ||
            (!m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0);
 }
+#define LDRP_PROCESS_ATTACH_FAILED 0x00100000u   /* LDR_DATA_TABLE_ENTRY.Flags.ProcessAttachFailed: DllMain returned FALSE */
+#define LDRP_REDIRECTED 0x10000000u   /* LDR_DATA_TABLE_ENTRY.Flags.Redirected: loaded through an activation context */
+/* a DLL an activation context redirected is not that name outside the context (Windows: LoadLibrary of the bare name
+ * there is ERROR_MOD_NOT_FOUND, not the redirected module); a load under the context finds it by its file */
 static inline tt_module *find_live_module_by_name_locked(const char *name)
 {
     char want[64];
     tt::module_lname_normalize(name, want, sizeof want);
     size_t wl = strlen(want);
     TT_FOR_EACH_MODULE(m) {
-        if (module_dying(m)) continue;
+        if (module_dying(m) || (tt_module_ldr_flags(m) & LDRP_REDIRECTED)) continue;
         if (strncmp(m->name, want, wl)) continue;
         if (!m->name[wl] || (wl && !strcmp(m->name + wl, ".dll"))) return m;
     }

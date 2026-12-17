@@ -1,0 +1,6 @@
+LIBRARY fwd_src.dll
+EXPORTS
+f_name=fwd_dst.dst_fn
+f_ord=fwd_dst.#2
+f_chain=fwd_mid.mid_fn
+f_sleep=api-ms-win-core-synch-l1-2-0.Sleep

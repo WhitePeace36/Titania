@@ -3732,10 +3732,12 @@ typedef struct {
 
 static inline DWORD cur_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 
-static WINAPI void tt_InitializeCriticalSection(CRITICAL_SECTION *cs)
+/* the Rtl* names return NTSTATUS (STATUS_SUCCESS in EAX/RAX); the kernel32 void forms share these bodies */
+static WINAPI NTSTATUS tt_InitializeCriticalSection(CRITICAL_SECTION *cs)
 {
-    if (!cs) return;
+    if (!cs) return 0;
     memset(cs, 0, sizeof *cs); cs->LockCount = -1; cs->DebugInfo = (void *)(LONG_PTR)-1; cs->SpinCount = 4000;
+    return 0;
 }
 static WINAPI BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin)
 {
@@ -3819,15 +3821,16 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_delete_sem_slow(uintptr_t csp, uintptr_t)
     return 0;
 }
 
-static WINAPI TT_NOSP void tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
+static WINAPI TT_NOSP NTSTATUS tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
 {
-    if (!cs) return;
+    if (!cs) return 0;
     if (__builtin_expect(__atomic_load_n(&g_cs_sem_count, __ATOMIC_RELAXED) != 0, 0))
         TT_COLD_CALL(cs_delete_sem_slow, cs, 0);
     void *d = cs->DebugInfo;
     if (__builtin_expect(d && d != (void *)(LONG_PTR)-1, 0))
         TT_COLD_CALL(cs_delete_debug_slow, cs, d);
     cs->DebugInfo = NULL; cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = NULL;
+    return 0;
 }
 static WINAPI DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { if (!cs) return 0; DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
 
@@ -3879,22 +3882,24 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
 }
 TT_COLD_FN static uintptr_t cold_futex_wake_one(uintptr_t f, uintptr_t) { tt_futex_wake((uint32_t *)f, 1); return 0; }
 
-static WINAPI void tt_EnterCriticalSection(CRITICAL_SECTION *cs)
+static WINAPI NTSTATUS tt_EnterCriticalSection(CRITICAL_SECTION *cs)
 {
-    if (__builtin_expect(!cs, 0)) return;
+    if (__builtin_expect(!cs, 0)) return 0;
     DWORD tid = cur_tid();
-    if ((DWORD)(uintptr_t)cs->OwningThread == tid) { cs->RecursionCount++; return; }
+    if ((DWORD)(uintptr_t)cs->OwningThread == tid) { cs->RecursionCount++; return 0; }
     uint32_t c = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) TT_COLD_CALL(cs_enter_slow, cs, 0);
     cs->OwningThread = (HANDLE)(uintptr_t)tid; cs->RecursionCount = 1; cs->LockCount = 0;
+    return 0;
 }
 
-static WINAPI void tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
+static WINAPI NTSTATUS tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
 {
-    if (__builtin_expect(!cs, 0)) return;
-    if (--cs->RecursionCount > 0) return;
+    if (__builtin_expect(!cs, 0)) return 0;
+    if (--cs->RecursionCount > 0) return 0;
     cs->OwningThread = 0; cs->LockCount = -1;
     if (__atomic_exchange_n(CS_FUTEX(cs), 0, __ATOMIC_RELEASE) == 2) TT_COLD_CALL(cold_futex_wake_one, CS_FUTEX(cs), 0);
+    return 0;
 }
 
 static CRITICAL_SECTION g_fast_peb_lock = { (void *)(LONG_PTR)-1, -1, 0, NULL, NULL, 4000 };

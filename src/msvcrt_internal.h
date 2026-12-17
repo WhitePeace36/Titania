@@ -35,6 +35,7 @@ struct ms_tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, t
 static const int64_t MAX_TIME64 = 32535215999LL;       /* _MAX__TIME64_T: 3000-12-31 23:59:59 UTC */
 static const int64_t MAX_TIME32 = 0x7fffd27fLL;         /* _MAX__TIME32_T: 2038-01-18 23:59:59 UTC */
 extern "C" void tt_crt_invalid_parameter(void);
+extern unsigned crt_abort_flags;   /* _set_abort_behavior (msvcrt_file.cpp) */
 
 namespace tt_crt {
 int crt_einval(int e = EINVAL);   /* a parameter the CRT validates: the invalid-parameter handler, then errno; returns e */

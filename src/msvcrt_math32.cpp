@@ -57,8 +57,11 @@ SSE_UNARY(tt__libm_sse2_acos_precise, tt_m_acos) SSE_UNARY(tt__libm_sse2_asin_pr
 SSE_UNARY(tt__libm_sse2_cos_precise, tt_m_cos) SSE_UNARY(tt__libm_sse2_exp_precise, tt_m_exp) SSE_UNARY(tt__libm_sse2_log_precise, tt_m_log)
 SSE_UNARY(tt__libm_sse2_log10_precise, tt_m_log10) SSE_UNARY(tt__libm_sse2_sin_precise, tt_m_sin) SSE_UNARY(tt__libm_sse2_tan_precise, tt_m_tan)
 SSE_BINARY(tt__libm_sse2_pow_precise, tt_m_pow)
+/* sqrtsd inline; only x < 0 (not -0, not NaN) goes through libm, which sets errno = EDOM as Windows does */
+SSE_UNARY(tt_libm_sse2_sqrt_domain, tt_m_sqrt)
 void tt__libm_sse2_sqrt_precise(void);
-__asm__(".text\n.globl tt__libm_sse2_sqrt_precise\ntt__libm_sse2_sqrt_precise:\n\tsqrtsd %xmm0, %xmm0\n\tret\n");
+__asm__(".text\n.globl tt__libm_sse2_sqrt_precise\ntt__libm_sse2_sqrt_precise:\n\txorpd %xmm1, %xmm1\n\tucomisd %xmm0, %xmm1\n\t"
+        "ja tt_libm_sse2_sqrt_domain\n\tsqrtsd %xmm0, %xmm0\n\tret\n");
 /* test hooks (TITANIA_TEST_HOOKS=1, tests/crt.c): the four helper shapes around a stand-in for libm that returns
  * x (unary) or x - y (binary) plus the misalignment of its argument block (0 when entered as the ABI wants) */
 __asm__(".text\ntt_math_align_probe1:\n\tleal 4(%esp), %eax\n\tandl $15, %eax\n\tpushl %eax\n\tfildl (%esp)\n\taddl $4, %esp\n\t"

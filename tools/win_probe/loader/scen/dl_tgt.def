@@ -1,0 +1,3 @@
+LIBRARY dl_tgt.dll
+EXPORTS
+dl_tgt_fn

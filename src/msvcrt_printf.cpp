@@ -572,9 +572,9 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && w[n]) n++;
                 if (n > MAX_OUT) { o.oom = true; return false; }
-                if (crt_ctype_cp(loc) == 0) {
+                if (crt_ctype_cp(loc) == 0) {   /* the "C" locale's wctomb: U+0000-U+00FF are their byte, beyond: EILSEQ */
                     for (size_t i = 0; i < n; i++) {
-                        if (w[i] > 0x7f) { o.encoding_err = true; return false; }
+                        if (w[i] > 0xff) { o.encoding_err = true; return false; }
                     }
                 }
                 body = from_wide<C>(w, n);
@@ -599,7 +599,7 @@ template <class C> void fmt_char(out_buf<C> &o, const spec &s, uint32_t v, uint6
     if (wide) {
         WCHAR w = (WCHAR)v;
         if constexpr (sizeof(C) == 2) body = std::basic_string<C>(1, (C)w);
-        else if (crt_ctype_cp(loc) == 0 && w > 0x7f) body.clear();
+        else if (crt_ctype_cp(loc) == 0 && w > 0xff) body.clear();
         else body = from_wide<C>(&w, 1);
     }
     else { unsigned char b = (unsigned char)v; body = sizeof(C) == 1 ? std::basic_string<C>(1, (C)b) : std::basic_string<C>(1, (C)b); }

@@ -2200,7 +2200,8 @@ int parse_mode(const WCHAR *mode, int *oflags, int *sflags, bool ucrt)
         case 'N': *oflags |= O_NOINHERIT_; break;
         case 'S': if (!(*oflags & O_RANDOM_)) *oflags |= O_SEQUENTIAL_; break;
         case 'R': if (!(*oflags & O_SEQUENTIAL_)) *oflags |= O_RANDOM_; break;
-        default: break;
+        case '+': case ' ': break;
+        default: if (ucrt) return fail_pmt(EINVAL_); break;   /* the UCRT refuses a letter it does not know ("rw"); msvcrt.dll skips it */
         }
     }
     if (*mode == ',') {

@@ -224,8 +224,8 @@ static CDECL int u8_chmod(const char *path, int mode)
 }
 static CDECL int tt__chmod(const char *path, int mode) { return crt_ctype_cp(nullptr) == 65001 ? u8_chmod(path, mode) : u8_chmod(tt::AU(path), mode); }
 static CDECL int tt__wchmod(const WCHAR *path, int mode) { char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
-/* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2): kept, abort always just ends the process */
-static unsigned crt_abort_flags = 3;
+/* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2: the UCRT's abort fast-fails, msvcrt.cpp) */
+unsigned crt_abort_flags = 3;
 static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask) { unsigned o = crt_abort_flags; crt_abort_flags = (o & ~mask) | (flags & mask); return o; }
 
 std::vector<BYTE> tt_crt_fd_table(void);   /* msvcrt_io.cpp */

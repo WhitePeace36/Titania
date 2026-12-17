@@ -4560,6 +4560,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
              * LDRP_PROCESS_ATTACH_CALLED (Windows; bug: it joined the list with no DllMain run) */
             if (no_resolve) m->initialized = true;
             module_link(m);
+            if (sxs_redirect && m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_REDIRECTED, __ATOMIC_RELEASE);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
             DWORD ierr = ERROR_MOD_NOT_FOUND, pre = 0;
             /* the TLS directory only where it will be used (review 116 F5): a program loaded as a library and the
@@ -4678,9 +4679,13 @@ struct FwdAttachGuard {
     }
 };
 
+/* the module a chain of forwarders started at (a -> b.f -> c.g): it holds every target of the chain, b holds no
+ * reference to c (Windows: freeing a unloads a, then c, then b; bug: b held c, so c went last) */
+static __thread tt_module *fwd_owner;
 static void *resolve_forwarder_target(tt_module *m, const char *dll, const char *name, WORD ordinal, int depth)
 {
     if (depth > 8) return NULL;
+    tt_module *const owner = depth && fwd_owner ? fwd_owner : m;
     char apiset_lname[128];
     base_name_lower(dll, apiset_lname, sizeof apiset_lname, true);
     if (is_apiset_name(apiset_lname)) {
@@ -4692,18 +4697,18 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
     {
         tt::ScopedLock l(tt_loader_lock);
         t = find_live_module_by_name_locked(dll);
-        bool have = t == m;
-        for (int i = 0; t && !have && i < m->nfwd_deps; i++) have = m->fwd_deps[i] == t;
+        bool have = t == m || t == owner;
+        for (int i = 0; t && !have && i < owner->nfwd_deps; i++) have = owner->fwd_deps[i] == t;
         if (!have && (t = tt_load_library(dll, NULL))) {
-            bool dup = (t == m);
-            for (int i = 0; !dup && i < m->nfwd_deps; i++) dup = m->fwd_deps[i] == t;
+            bool dup = (t == m || t == owner);
+            for (int i = 0; !dup && i < owner->nfwd_deps; i++) dup = owner->fwd_deps[i] == t;
             if (dup) {
                 release_module(t);
                 if (t != m && fwd_sink && !t->initialized) { t->refcount++; fwd_sink->push_back(t); }
             } else {
-                tt_module **n = (tt_module **)realloc(m->fwd_deps, (size_t)(m->nfwd_deps + 1) * sizeof *n);
+                tt_module **n = (tt_module **)realloc(owner->fwd_deps, (size_t)(owner->nfwd_deps + 1) * sizeof *n);
                 if (n) {
-                    m->fwd_deps = n; n[m->nfwd_deps++] = t;
+                    owner->fwd_deps = n; n[owner->nfwd_deps++] = t;
                     if (fwd_sink) { t->refcount++; fwd_sink->push_back(t); }
                 } else { release_module(t); t = NULL; }
             }
@@ -4714,7 +4719,11 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
         }
     }
     if (!t) return NULL;
-    return find_export(t, name, ordinal, depth + 1);
+    tt_module *prev = fwd_owner;
+    fwd_owner = owner;
+    void *r = find_export(t, name, ordinal, depth + 1);
+    fwd_owner = prev;
+    return r;
 }
 static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
 {
@@ -6104,9 +6113,10 @@ static void tls_callbacks_run(void *p)
 
 /* ------------------------------------------------------------------ init order */
 
-/* false: its DllMain (or a dependency's) failed. As on Windows, a DllMain that returns FALSE from
- * DLL_PROCESS_ATTACH gets DLL_PROCESS_DETACH at once; the module counts as not attached (no thread
- * calls, no detach at unload) and LoadLibrary unloads it with ERROR_DLL_INIT_FAILED. */
+/* false: its DllMain (or a dependency's) failed. A DllMain that returns FALSE from DLL_PROCESS_ATTACH is marked
+ * ProcessAttachFailed and gets DLL_PROCESS_DETACH when the failed load unloads it, in the unload's order: after the
+ * dependencies of the same load that attached before it (Windows 11: fail_dep.dm0, then fail_init.dm0; bug: at once,
+ * before them). It counts as not attached (no thread calls) and LoadLibrary fails with ERROR_DLL_INIT_FAILED. */
 static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
 {
     if (m->init_failed) return false;
@@ -6147,9 +6157,10 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
         TT_TRACE("DllMain(%s, PROCESS_ATTACH)\n", m->name);
         if (!call_dllmain(m, DLL_PROCESS_ATTACH, NULL)) {
             if (!m->init_status) tt_log("DllMain of %s returned FALSE\n", m->name);   /* an exception was logged there */
-            if (m->ldr) list_unlink(&m->ldr->InInitializationOrderLinks);
-            call_tls_callbacks(m, DLL_PROCESS_DETACH);   /* the order unload_module uses */
-            if (tt_module_entry(m)) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
+            if (m->ldr) {
+                list_unlink(&m->ldr->InInitializationOrderLinks);
+                __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_FAILED, __ATOMIC_RELEASE);   /* detach_module */
+            }
             m->attaching = false; m->initialized = false; m->init_failed = true;
             return false;
         }
@@ -6297,10 +6308,6 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
      * probing and cycle bounds in case guest code modified the list. */
     std::vector<tt_module *> snap;
     bool reverse = (reason == DLL_THREAD_DETACH);
-    if (reverse && tt_main_module && tt_main_module->initialized) {
-        tt_main_module->refcount++;
-        snap.push_back(tt_main_module);
-    }
     if (ldr_data) {
         LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
         void *cur_raw = NULL;
@@ -6324,7 +6331,9 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
             cur_raw = next_raw;
         }
     }
-    if (!reverse && tt_main_module && tt_main_module->initialized) {
+    /* the program's TLS callbacks after every DLL's, for an attach and a detach alike (Windows: an MSVC program's
+     * thread_local destructors run after a DLL's DllMain(DLL_THREAD_DETACH); bug: before the DLLs on a detach) */
+    if (tt_main_module && tt_main_module->initialized) {
         tt_main_module->refcount++;
         snap.push_back(tt_main_module);
     }

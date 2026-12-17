@@ -987,12 +987,34 @@ static size_t wcs_to_mbs(char *d, const WCHAR *s, size_t n, void *loc)
         k += (size_t)l;
     }
 }
+/* the length of the valid UTF-8 sequence at s (at most n bytes; a NUL ends it), -1: none (stray or missing
+ * continuation byte, overlong, surrogate, beyond U+10FFFF), which the UCRT's UTF-8 conversions reject (EILSEQ) */
+static int utf8_seq(const char *s, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    if (p[0] < 0x80) return 1;
+    int more = p[0] < 0xC2 ? -1 : p[0] < 0xE0 ? 1 : p[0] < 0xF0 ? 2 : p[0] < 0xF5 ? 3 : -1;
+    if (more < 0 || (size_t)more >= n) return -1;
+    uint32_t v = p[0] & (0x3Fu >> more);
+    for (int i = 1; i <= more; i++) { if ((p[i] & 0xC0) != 0x80) return -1; v = v << 6 | (p[i] & 0x3F); }
+    return (more == 2 && v < 0x800) || (more == 3 && v < 0x10000) || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) ? -1 : more + 1;
+}
 static size_t mbs_to_wcs(WCHAR *d, const char *s, size_t n, void *loc)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
     unsigned cp = crt_ctype_cp(loc);
-    if (cp == 65001) { int l = tt_utf8_to_utf16(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; WCHAR *t = tt_u2w(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c * 2); free(t); return (size_t)l < n ? (size_t)l : n; }
     size_t k = 0;
+    if (cp == 65001) {   /* the first invalid sequence before the end (or a full destination) fails it all (bug: U+FFFD) */
+        for (const char *p = s;;) {
+            if (d && k >= n) return k;
+            if (!*p) { if (d) wr16(d + k, 0); return k; }
+            int l = utf8_seq(p, 4);
+            if (l < 0) { errno = 42 /* EILSEQ */; return (size_t)-1; }
+            WCHAR w[2]; int u = tt_utf8_to_utf16(p, l, w, 2);
+            if (d) { if (k + (size_t)u > n) return k; wr16(d + k, w[0]); if (u == 2) wr16(d + k + 1, w[1]); }
+            k += (size_t)u; p += l;
+        }
+    }
     for (const char *p = s;;) {
         if (d && k >= n) return k;   /* full: like UCRT, read no further */
         WCHAR w; int l = crt_mb_char(cp, p, *p ? 2 : 1, &w);   /* a lead byte's partner is there or the NUL */
@@ -1009,7 +1031,7 @@ static const cp_table *mb_table(void *loc);
 static size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt);
 static CDECL int tt__mbtowc_l(WCHAR *d, const char *s, size_t n, void *loc);
 CDECL int tt_crt::tt_mbtowc(WCHAR *d, const char *s, size_t n) { return tt__mbtowc_l(d, s, n, nullptr); }
-static int utf8_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) wr16(d, 0); return 0; } WCHAR w[2]; int k = 1; unsigned char c = (unsigned char)*s; if (c >= 0xC0) k = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2; if ((size_t)k > n) return -1; tt_utf8_to_utf16(s, k, w, 2); if (d) wr16(d, w[0]); return k; }
+static int utf8_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) wr16(d, 0); return 0; } WCHAR w[2]; int k = utf8_seq(s, n); if (k < 0) { errno = 42 /* EILSEQ */; return -1; } tt_utf8_to_utf16(s, k, w, 2); if (d) wr16(d, w[0]); return k; }
 static int wctomb_l(char *d, WCHAR c, void *loc)
 {
     if (!d) return 0;

@@ -389,10 +389,11 @@ int main(int argc, char **argv)
         CHECK(g_sig_calls == 1 && g_sig_last == 8 && g_sig_fpe_sub == 0x83 && g_sig_fpecode_seen == 0x83,
               "SIGFPE subcode=0x%x fpecode=0x%x", g_sig_fpe_sub, g_sig_fpecode_seen);
 
-        /* H6: CXX_EXCEPTION (0xE06D7363) returns EXCEPTION_EXECUTE_HANDLER (1) in both exe & dll */
+        /* CXX_EXCEPTION (0xE06D7363) is not in the signal table: CONTINUE_SEARCH, so an uncaught throw reaches the
+         * unhandled-exception filter and terminate() (Windows 11: exit 0xC0000409, not _exit(0xE06D7363)) */
         er.ExceptionCode = 0xE06D7363u;
-        CHECK(p_dll(0xE06D7363u, &ep) == 1 && p_o_dll(0xE06D7363u, &ep) == 1 && p_exe(0xE06D7363u, &ep) == 1,
-              "H6 _seh_filter_dll/exe CXX_EXCEPTION -> 1");
+        CHECK(p_dll(0xE06D7363u, &ep) == 0 && p_o_dll(0xE06D7363u, &ep) == 0 && p_exe(0xE06D7363u, &ep) == 0,
+              "_seh_filter_dll/exe CXX_EXCEPTION -> CONTINUE_SEARCH");
 
         /* Unmapped code */
         er.ExceptionCode = 0x12345678u;

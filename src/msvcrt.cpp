@@ -287,6 +287,7 @@ extern "C" void tt_crt_invalid_parameter(void) { tt__invalid_parameter(NULL, NUL
  * STATUS_STACK_BUFFER_OVERRUN (bug: no handler call, and STATUS_INVALID_PARAMETER) */
 static CDECL void tt__invalid_parameter_noinfo_noreturn(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); tt_log("CRT invalid parameter (noreturn)\n"); tt_exit_process(0xC0000409); }
 extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);
+void __attribute__((noreturn)) tt_process_shutdown(UINT code);   /* ExitProcess (process_thread.cpp) */
 static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r)
 {
     (void)a; (void)b; (void)c; (void)l; (void)r;
@@ -365,14 +366,16 @@ static CDECL void __attribute__((noreturn)) tt_exit(int c)
     if (tt_debug) tt_trace_exit("exit", __builtin_return_address(0), NULL, (unsigned)c);
     run_exit_fns();
     { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit(0); }
-    tt_exit_process(c);
+    tt_process_shutdown((UINT)c);
 }
 /* _exit and _Exit (C99, the same in ucrtbase): the process ends at once with the code, no atexit functions, no flush of
- * the program's streams (bug: _Exit was missing; the unimplemented-import stub returned and the caller hit its int3) */
+ * the program's streams (bug: _Exit was missing; the unimplemented-import stub returned and the caller hit its int3).
+ * exit, _exit and quick_exit all end in ExitProcess: the DLLs still get DLL_PROCESS_DETACH, which runs a DLL's own
+ * atexit table and static destructors (bug: none of them ran) */
 static CDECL void __attribute__((noreturn)) tt__exit(int c)
 {
     if (tt_debug) tt_trace_exit("_exit", __builtin_return_address(0), NULL, (unsigned)c);
-    tt_exit_process(c);
+    tt_process_shutdown((UINT)c);
 }
 static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
 {
@@ -384,20 +387,24 @@ static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
         if (!f) break;
         f();
     }
-    tt_exit_process(c);
+    tt_process_shutdown((UINT)c);
 }
-static CDECL void __attribute__((noreturn)) tt_abort(void) { tt_log("abort() called by application\n"); tt_exit_process(3); }
+static void __attribute__((noreturn)) crt_abort(bool ucrt);
+static CDECL void __attribute__((noreturn)) tt_abort(void) { crt_abort(false); }
+static CDECL void __attribute__((noreturn)) ucrt_abort(void) { crt_abort(true); }
 typedef void (CDECL *terminate_t)(void);
 static terminate_t terminate_handler;
 static CDECL terminate_t tt__get_terminate(void) { return __atomic_load_n(&terminate_handler, __ATOMIC_ACQUIRE); }
 /* terminate(): the set_terminate handler first, then abort, as the C++ runtime does */
-static CDECL void __attribute__((noreturn)) tt_terminate(void)
+static void __attribute__((noreturn)) crt_terminate(bool ucrt)
 {
     terminate_t h = __atomic_load_n(&terminate_handler, __ATOMIC_ACQUIRE);
     if (h) h();
     tt_log("terminate() called by application\n");
-    tt_exit_process(3);
+    crt_abort(ucrt);
 }
+static CDECL void __attribute__((noreturn)) tt_terminate(void) { crt_terminate(false); }
+static CDECL void __attribute__((noreturn)) ucrt_terminate(void) { crt_terminate(true); }
 typedef struct { vfn *first, *last, *end; } onexit_table;
 static pthread_mutex_t onexit_table_lock = PTHREAD_MUTEX_INITIALIZER;
 static CDECL int tt__initialize_onexit_table(onexit_table *t)
@@ -478,7 +485,7 @@ static CDECL int tt_raise(int sig)
         if (sig == 22 /* SIGABRT */ || sig == 2 /* SIGINT */ || sig == 15 /* SIGTERM */ ||
             sig == 21 /* SIGBREAK */ || sig == 8 /* SIGFPE */ || sig == 4 /* SIGILL */ || sig == 11 /* SIGSEGV */) {
             if (tt_debug) tt_trace_exit("raise(SIG_DFL)", __builtin_return_address(0), NULL, (unsigned)sig);
-            tt_exit_process(3);
+            tt_process_shutdown(3);   /* _exit(3) */
         }
         return 0;
     }
@@ -499,6 +506,16 @@ static CDECL int tt_raise(int sig)
         ((void (CDECL *)(int))h)(sig);
     }
     return 0;
+}
+/* abort(): a SIGABRT handler runs first. Then the UCRT ends the process as __fastfail(FAST_FAIL_FATAL_APP_EXIT) does
+ * under _CALL_REPORTFAULT (_set_abort_behavior's default): STATUS_STACK_BUFFER_OVERRUN, no DLL detach (Windows 11;
+ * bug: exit code 3). msvcrt.dll, and the UCRT without that flag: _exit(3). */
+static void crt_abort(bool ucrt)
+{
+    if (__atomic_load_n(&sig_handlers[22], __ATOMIC_ACQUIRE)) tt_raise(22 /* SIGABRT */);
+    tt_log("abort() called by application\n");
+    if (ucrt && (__atomic_load_n(&crt_abort_flags, __ATOMIC_RELAXED) & 2 /* _CALL_REPORTFAULT */)) tt_exit_process((int)0xC0000409u);
+    tt_process_shutdown(3);
 }
 static int seh_fpe_subcode(unsigned code)
 {
@@ -522,9 +539,8 @@ static CDECL int tt__seh_filter_exe(unsigned code, void *ep)
     if (ptrs.ExceptionRecord && tt_mem_readable(ptrs.ExceptionRecord, sizeof(DWORD)))
         memcpy(&exc_code, ptrs.ExceptionRecord, sizeof(DWORD));
     int sig = 0;
-    switch (exc_code) {
-    case 0xE06D7363u: /* CXX_EXCEPTION */
-        return 1; /* EXCEPTION_EXECUTE_HANDLER */
+    switch (exc_code) {   /* the signal table: a C++ exception is not in it, it goes on to the unhandled-exception
+                           * filter, whose terminate() ends the process (bug: EXECUTE_HANDLER, _exit(0xE06D7363)) */
     case 0xC0000005u: /* EXCEPTION_ACCESS_VIOLATION */
         sig = 11; /* SIGSEGV */
         break;
@@ -1499,6 +1515,8 @@ static CDECL int tt___fpe_flt_rounds(void)
     __asm__ __volatile__("stmxcsr %0" : "=m"(mx));
     switch ((mx >> 13) & 3u) { case 3: return 0; case 2: return 2; case 1: return 3; default: return 1; }
 }
+/* the UCRT's abort fast-fails (crt_abort); msvcrt.dll's ends with 3 */
+TT_EXPORTS("ucrtbase", ucrt_abort_exp, { "abort", (void *)ucrt_abort }, { "terminate", (void *)ucrt_terminate })
 TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
     { "asctime", (void *)ucrt_asctime }, { "_wasctime", (void *)ucrt__wasctime },
     { "asctime_s", (void *)ucrt_asctime_s }, { "_wasctime_s", (void *)ucrt__wasctime_s },

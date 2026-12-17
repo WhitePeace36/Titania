@@ -1177,7 +1177,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
 {
     RECT p = monitor_rect(0);
     switch (i) {
-    case 0: return p.right - p.left;                   /* SM_CXSCREEN */
+    case 0: if (tt_thread_has_teb()) tt_set_last_error(0); return p.right - p.left;   /* SM_CXSCREEN (Win11 clears LastError; internal callers may have no TEB) */
     case 1: return p.bottom - p.top;                   /* SM_CYSCREEN */
     case 2: case 3: return 17;                         /* scrollbars */
     case 4: return 23;                                 /* SM_CYCAPTION */

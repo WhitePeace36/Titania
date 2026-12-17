@@ -324,14 +324,16 @@ static WINAPI void tt_RtlGetUnloadEventTraceEx(ULONG **size, ULONG **count, void
 }
 
 extern bool tt_memory_view_info(const void *base, DWORD *type_out, size_t *size_out);   /* kernel32_vm.cpp */
-/* DLL_PROCESS_DETACH (TLS callbacks, DllMain) of an attached module whose image is still there */
+/* DLL_PROCESS_DETACH (TLS callbacks, DllMain) of an attached module, or one whose DllMain failed the attach (Windows
+ * still detaches it), whose image is still there */
 static void detach_module(tt_module *m)
 {
     TT_TRACE("unloading %s\n", m->name);
     DWORD vtype = 0;
     size_t vsize = 0;
     bool has_view = tt_memory_view_info(m->base, &vtype, &vsize);
-    if (m->initialized && has_view && vsize >= m->size &&
+    bool attached = m->initialized || (m->init_failed && (tt_module_ldr_flags(m) & LDRP_PROCESS_ATTACH_FAILED));
+    if (attached && has_view && vsize >= m->size &&
         (vtype == 0x1000000 /* MEM_IMAGE */ || read_pe_unload_info(m->base, vsize).ok)) {
         loader_mirror_enter();
         call_tls_callbacks(m, DLL_PROCESS_DETACH);
