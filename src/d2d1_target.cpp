@@ -261,7 +261,7 @@ struct RT {
         }
         case BR_BITMAP: return bitmap_brush(c, c->bmp, m, p, srv, samp);
         case BR_IMAGE: {
-            Bitmap *bm = bitmap_of(c->img);
+            Bitmap *bm = bitmap_of(c->img, factory);
             if (bm && c->src.left == 0 && c->src.top == 0 && c->src.right == bm->w * 96.f / bm->dpix && c->src.bottom == bm->h * 96.f / bm->dpiy)
                 return bitmap_brush(c, bm, m, p, srv, samp);
             Mat t;
@@ -1771,6 +1771,7 @@ template <class I> struct DCFront : RTFront<I> {
     /* of the image under world, in this context's units */
     HRESULT image_bounds(CommandList *l, const Mat &world, D2D1_RECT_F *out)
     {
+        if (l->dev->factory != r->factory) return D2DERR_WRONG_FACTORY;   /* streaming it takes its factory's lock */
         float sx = r->dpix / 96, sy = r->dpiy / 96;
         bool px = r->unit == D2D1_UNIT_MODE_PIXELS;
         Mat up = { sx, 0, 0, sy, 0, 0 };
@@ -1786,8 +1787,8 @@ template <class I> struct DCFront : RTFront<I> {
         if (!out) return E_INVALIDARG;
         if (CommandList *l = list_of(img)) return image_bounds(l, IDENTITY, out);
         if (Effect *e = effect_of(img)) return effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e, out);
-        Bitmap *b = bitmap_of(img);
-        if (!b) return E_INVALIDARG;
+        Bitmap *b = bitmap_of(img, r->factory);
+        if (!b) return not_image(img, r->factory);
         if (r->unit == D2D1_UNIT_MODE_PIXELS) *out = { 0, 0, (float)b->w, (float)b->h };
         else *out = { 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
         return S_OK;
@@ -1868,11 +1869,11 @@ template <class I> struct DCFront : RTFront<I> {
         RTL;
         if (interp > 5 || composite > D2D1_COMPOSITE_MODE_MASK_INVERT) { r->set_error(E_INVALIDARG); return; }
         RECORD(image(img, offset, rect, interp, composite));
-        Bitmap *b = bitmap_of(img);
+        Bitmap *b = bitmap_of(img, r->factory);
         CommandList *l = b ? nullptr : list_of(img);
         if (!b && !l) {
             if (Effect *e = effect_of(img)) draw_effect(e, offset ? *offset : D2D1_POINT_2F{ 0, 0 }, rect, interp, composite);
-            else r->set_error(E_INVALIDARG);
+            else r->set_error(not_image(img, r->factory));
             return;
         }
         D2D1_POINT_2F o = offset ? *offset : D2D1_POINT_2F{ 0, 0 };
@@ -1892,6 +1893,7 @@ template <class I> struct DCFront : RTFront<I> {
             return;
         }
         if (!r->can_draw()) return;
+        if (l->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }   /* as image_bounds */
         if (l->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
         if (FAILED(l->usable())) { r->set_error(l->usable()); return; }
         /* recording keeps to this depth already: a second barrier in front of the stack's end */
@@ -2503,7 +2505,7 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw)
 HRESULT ContextHost::leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky)
 {
     return r->on_texture(dst, [&](ContextObj &c) {
-        if (Bitmap *b = bitmap_of(img)) {   /* its texels are dst's */
+        if (Bitmap *b = bitmap_of(img, r->factory)) {   /* its texels are dst's */
             c.core.unit = D2D1_UNIT_MODE_PIXELS;
             c.core.xf = IDENTITY;
             float l = (float)round(-x * kx), t = (float)round(-y * ky);
@@ -2532,7 +2534,7 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
     Mat inv;
     ClipInfo ci;
     if (!c.img || !(w > 0 && h > 0) || !isfinite(w) || !isfinite(h) || !invert(m, &inv) || !clip_info(ci, false)) return nullptr;
-    Bitmap *bm = bitmap_of(c.img);
+    Bitmap *bm = bitmap_of(c.img, factory);
     D2D1_RECT_F vis = bounds_of(inv, { (float)ci.sc.l, (float)ci.sc.t, (float)ci.sc.r, (float)ci.sc.b });
     double sx = bm ? bm->dpix / 96 : hypot(m._11, m._12), sy = bm ? bm->dpiy / 96 : hypot(m._21, m._22);
     if (!isfinite(sx) || !isfinite(sy) || !isfinite(vis.left) || !isfinite(vis.top) || !isfinite(vis.right) || !isfinite(vis.bottom)) return nullptr;

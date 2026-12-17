@@ -969,12 +969,24 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
     HRESULT WINAPI Unmap() override;
     HRESULT copy_in(UINT x, UINT y, const d3d::BOX &box, void *src_tex);
 };
-static Bitmap *bitmap_of(ID2D1Image *b)
+/* the decoded pixels of an image source of f, kept while f's lock is held (out NULL: only the checks; f NULL: of any
+ * factory, then only the checks); E_INVALIDARG: not an image source or nothing to draw, D2DERR_WRONG_FACTORY: of
+ * another factory (its cache is under that factory's lock). Takes no lock for the checks. src/d2d1_ink.cpp */
+HRESULT image_source_bitmap(ID2D1Image *img, Factory *f, Bitmap **out);
+/* Titania's bitmap behind b, or (f given) the pixels of an image source of f, or NULL */
+static Bitmap *bitmap_of(ID2D1Image *b, Factory *f = nullptr)
 {
     Bitmap *r = nullptr;
-    if (!safe_com_vtable(b) || FAILED(b->QueryInterface(IID_TT_D2D1Bitmap, (void **)&r))) return nullptr;
+    if (!safe_com_vtable(b)) return nullptr;
+    if (FAILED(b->QueryInterface(IID_TT_D2D1Bitmap, (void **)&r))) return f && SUCCEEDED(image_source_bitmap(b, f, &r)) ? r : nullptr;
     r->Release();   /* the caller's reference keeps it */
     return r;
+}
+/* why img cannot be drawn by f's targets when bitmap_of, list_of and effect_of did not find it */
+static HRESULT not_image(ID2D1Image *img, Factory *f)
+{
+    HRESULT hr = image_source_bitmap(img, f, nullptr);
+    return FAILED(hr) ? hr : E_INVALIDARG;
 }
 static float srgb_to_linear(float c) { return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
 static float linear_to_srgb(float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1 / 2.4f) - 0.055f; }
@@ -1309,7 +1321,8 @@ D2D1_RECT_F bounds_of(const Mat &m, const D2D1_RECT_F &r);   /* the box of the t
 HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf, float dx, float dy,
                              UINT32 options, Bitmap **out);
 HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float dy, Bitmap **out);
-/* the pixels of a WIC source (read without the factory lock; want NULL: the source's own format) */
+/* the pixels of a WIC source (want NULL: the source's own format); calls application code, under the factory lock
+ * only from ImageSource::ensure (a draw decodes the image source it needs) */
 HRESULT bitmap_from_wic(Device *d, IWICBitmapSource_ *src, const D2D1_PIXEL_FORMAT *want, float dx, float dy, UINT32 options, Bitmap **out);
 /* ---- ink, sprite batches, image sources (src/d2d1_ink.cpp) ---- */
 HRESULT ink_create(Factory *f, const D2D1_INK_POINT *start, tt::IUnknown **out);

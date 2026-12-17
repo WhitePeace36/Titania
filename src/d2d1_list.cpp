@@ -81,12 +81,12 @@ HRESULT CommandList::check_geometry(ID2D1Geometry *g)
 }
 static HRESULT check_bitmap(Device *dev, ID2D1Image *img)
 {
-    Bitmap *b = bitmap_of(img);
+    Bitmap *b = bitmap_of(img, dev->factory);
     return !b ? E_INVALIDARG : b->dev->dev == dev->dev ? S_OK : D2DERR_WRONG_RESOURCE_DOMAIN;
 }
 HRESULT CommandList::take_image(ID2D1Image *&img)
 {
-    if (bitmap_of(img)) return check_bitmap(dev, img);
+    if (bitmap_of(img, dev->factory)) return check_bitmap(dev, img);
     if (Effect *e = effect_of(img)) {
         /* as it is now, like a brush: the list does not change with the effect */
         Effect *copy;
@@ -99,7 +99,8 @@ HRESULT CommandList::take_image(ID2D1Image *&img)
         return S_OK;
     }
     CommandList *l = list_of(img);
-    if (!l) return E_INVALIDARG;
+    if (!l) return not_image(img, dev->factory);
+    if (l->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;   /* its lock is not the one held */
     if (l->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     TRY(l->usable());
     if (l->depth >= MAX_LIST_DEPTH) return D2DERR_CYCLIC_GRAPH;
@@ -500,7 +501,8 @@ struct Measure final : SinkT<Measure> {
     D2D1_RECT_F acc = NOTHING;
     std::vector<D2D1_RECT_F> clips;
     const float dpix, dpiy;
-    Measure(const Mat *b, float dx, float dy) : SinkT(b), dpix(dx), dpiy(dy) {}
+    Factory *const factory;   /* of the list: its image sources */
+    Measure(const Mat *b, float dx, float dy, Factory *f) : SinkT(b), dpix(dx), dpiy(dy), factory(f) {}
     float pen(float w) const { return unit ? w : w * (dpix / 96); }   /* like RT::stroke_polys */
     static D2D1_RECT_F cut(const D2D1_RECT_F &a, const D2D1_RECT_F &b)
     { return { fmaxf(a.left, b.left), fmaxf(a.top, b.top), fminf(a.right, b.right), fminf(a.bottom, b.bottom) }; }
@@ -593,7 +595,7 @@ struct Measure final : SinkT<Measure> {
         D2D1_RECT_F b;
         float dx = (o ? o->x : 0) - (r ? r->left : 0), dy = (o ? o->y : 0) - (r ? r->top : 0);
         if (r) b = *r;
-        else if (Bitmap *bm = bitmap_of(img)) b = { 0, 0, bm->w * 96.f / bm->dpix, bm->h * 96.f / bm->dpiy };
+        else if (Bitmap *bm = bitmap_of(img, factory)) b = { 0, 0, bm->w * 96.f / bm->dpix, bm->h * 96.f / bm->dpiy };
         else if (CommandList *l = list_of(img)) {
             /* with its place in this list: its pens may not scale with it. xf() is for the unit now set, like
              * the one the context plays it under */
@@ -659,7 +661,7 @@ struct Measure final : SinkT<Measure> {
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out)
 {
     const Mat base[2] = { world, mul(Mat{ 96 / dpix, 0, 0, 96 / dpiy, 0, 0 }, world) };
-    auto *p = new Measure(base, dpix, dpiy);
+    auto *p = new Measure(base, dpix, dpiy, l->dev->factory);
     HRESULT hr = l->Stream(p);
     if (SUCCEEDED(hr)) *out = p->acc.left < p->acc.right ? p->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
     p->Release();

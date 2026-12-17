@@ -5,7 +5,8 @@
  * Bezier too. Between two samples of a segment the swept area is the convex hull of the nib at both, so ink becomes
  * convex pieces that all turn the same way, filled with the nonzero rule (StreamAsGeometry: their union).
  * An image source keeps its decoded pixels in one ID2D1Bitmap (the whole image, no tiles) and hands that to whatever
- * draws images (bitmap_of: DrawImage, image brushes, effect inputs).
+ * draws images of the same factory (bitmap_of: DrawImage, image brushes, effect inputs).
+ * shortcut: images over 16384 px fail; tile the cache when an app needs it.
  * Design: docs/arch/graphics.md, "Direct2D".
  */
 #include "d2d1_internal.h"
@@ -21,6 +22,7 @@ TT_GUID(IID_ID2D1ImageSourceFromWic, 0x77395441, 0x1c8f, 0x4555, 0x86, 0x83, 0xf
 TT_GUID(IID_TT_D2D1Ink, 0x7a17a2e1, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1InkStyle, 0x7a17a2e2, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1SpriteBatch, 0x7a17a2e3, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+TT_GUID(IID_TT_D2D1ImageSource, 0x7a17a2e4, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 
 namespace {
 constexpr size_t MAX_ITEMS = sizeof(void *) == 4 ? 1u << 20 : 1u << 22;          /* segments or sprites (72 bytes): an error code, not an abort */
@@ -405,14 +407,7 @@ struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_D2D1Bitmap) {   /* what draws images (bitmap_of) gets the pixels */
-            *out = nullptr;
-            FLock l(dev->factory);
-            if (offered || FAILED(ensure())) return E_NOINTERFACE;
-            cache->AddRef();
-            *out = cache;
-            return S_OK;
-        }
+        if (*piid == IID_TT_D2D1ImageSource) { AddRef(); *out = this; return S_OK; }   /* image_source_bitmap: no lock */
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1ImageSource, &IID_ID2D1ImageSourceFromWic });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
@@ -450,6 +445,19 @@ struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
         if (src) src->AddRef();
     }
 };
+}
+
+HRESULT image_source_bitmap(ID2D1Image *img, Factory *f, Bitmap **out)
+{
+    if (out) *out = nullptr;
+    ImageSource *s = own<ImageSource>(img, IID_TT_D2D1ImageSource);
+    if (!s) return E_INVALIDARG;
+    if (f && s->dev->factory != f) return D2DERR_WRONG_FACTORY;   /* never its lock under the caller's */
+    if (!out || !f) return S_OK;
+    FLock l(f);
+    if (s->offered || FAILED(s->ensure())) return E_INVALIDARG;
+    *out = s->cache;
+    return S_OK;
 }
 
 HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, UINT32 alpha, tt::IUnknown **out)

@@ -503,6 +503,53 @@ static void test_image_source(void)
         ok(draw_image(is, 2, 2) == S_OK && at(3, 3) == 0xff0000ff, "drawn %08lx", at(3, 3));
         REL(is);
     }
+
+    /* another factory's image source: its cache is under that factory's lock */
+    ID2D1Factory *f2 = NULL;
+    IWICBitmap *wb2 = NULL;
+    ID2D1RenderTarget *rt2 = NULL;
+    void *dc2 = NULL, *is2 = NULL;
+    D2D1_RENDER_TARGET_PROPERTIES rp = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, 0, 0 };
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &IID_ID2D1Factory, NULL, (void **)&f2);
+    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateBitmap(wf, W, W, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wb2);
+    if (SUCCEEDED(hr)) hr = ID2D1Factory_CreateWicBitmapRenderTarget(f2, wb2, &rp, &rt2);
+    if (SUCCEEDED(hr)) hr = QI(rt2, &IID_DC3, &dc2);
+    if (SUCCEEDED(hr)) hr = ((create_src_t)SLOT(dc2, CREATE_IMAGE_SOURCE_WIC))(dc2, (IWICBitmapSource *)src, 0, 0, &is2);
+    ok(hr == S_OK && is2, "another factory's image source: %#lx", hr);
+    if (is2) {
+        ok((hr = draw_image(is2, 0, 0)) == D2DERR_WRONG_FACTORY && at(1, 1) == 0xff000000, "DrawImage of another factory's image source: %#lx", hr);
+        hr = ID2D1DeviceContext_GetImageLocalBounds((ID2D1DeviceContext *)dc, (ID2D1Image *)is2, &lb);
+        ok(hr == D2DERR_WRONG_FACTORY, "GetImageLocalBounds of another factory's image source: %#lx", hr);
+        /* its own (multithreaded) factory draws it */
+        ID2D1RenderTarget_BeginDraw(rt2);
+        ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)dc2, (ID2D1Image *)is2, NULL, NULL, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        ok((hr = ID2D1RenderTarget_EndDraw(rt2, NULL, NULL)) == S_OK, "DrawImage on its own factory: %#lx", hr);
+        REL(is2);
+    }
+    /* and its command list: playing or measuring it takes that factory's lock */
+    ID2D1CommandList *list2 = NULL;
+    if (dc2 && SUCCEEDED(ID2D1DeviceContext_CreateCommandList((ID2D1DeviceContext *)dc2, &list2))) {
+        ID2D1Image *t2 = NULL;
+        D2D1_RECT_F r = { 0, 0, 4, 4 };
+        ID2D1DeviceContext_GetTarget((ID2D1DeviceContext *)dc2, &t2);
+        ID2D1DeviceContext_SetTarget((ID2D1DeviceContext *)dc2, (ID2D1Image *)list2);
+        ID2D1RenderTarget_BeginDraw(rt2);
+        ID2D1RenderTarget_Clear(rt2, NULL);
+        ok(ID2D1RenderTarget_EndDraw(rt2, NULL, NULL) == S_OK && ((offer_t)SLOT(list2, 5))(list2) /* Close */ == S_OK, "another factory's list");
+        ID2D1DeviceContext_SetTarget((ID2D1DeviceContext *)dc2, t2);
+        if (t2) ID2D1Image_Release(t2);
+        ok((hr = draw_image(list2, 0, 0)) == D2DERR_WRONG_FACTORY, "DrawImage of another factory's list: %#lx", hr);
+        hr = ID2D1DeviceContext_GetImageLocalBounds((ID2D1DeviceContext *)dc, (ID2D1Image *)list2, &lb);
+        ok(hr == D2DERR_WRONG_FACTORY, "GetImageLocalBounds of another factory's list: %#lx", hr);
+        begin(0, 0, 0, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        ID2D1DeviceContext_DrawImage((ID2D1DeviceContext *)dc, (ID2D1Image *)list2, NULL, &r, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        ok((hr = finish()) == D2DERR_WRONG_FACTORY, "DrawImage of another factory's list with a rectangle: %#lx", hr);
+        REL(list2);
+    }
+    if (dc2) REL(dc2);
+    if (rt2) ID2D1RenderTarget_Release(rt2);
+    if (wb2) IWICBitmap_Release(wb2);
+    if (f2) ID2D1Factory_Release(f2);
     ok(IWICBitmap_Release(src) == 0, "nothing keeps the WIC source");
 }
 

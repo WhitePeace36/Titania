@@ -462,7 +462,7 @@ BrushCore *brush_core(ID2D1Brush *b)
     return c;
 }
 /* a brush of its own with the same properties (the application may change or release the original) */
-bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img) || effect_of(img); }
+bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img) || effect_of(img) || image_source_bitmap(img, nullptr, nullptr) == S_OK; }
 ID2D1Brush *brush_clone(const BrushCore &c)
 {
     D2D1_BRUSH_PROPERTIES p = { c.opacity, c.xf };

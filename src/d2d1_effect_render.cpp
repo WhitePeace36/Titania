@@ -337,9 +337,9 @@ struct Graph {
             bool raw = s.raw || s.e->desc.kind == FX_COLOR_MANAGEMENT;
             const void *obj = child;
             if (!child) {
-                if ((n.bmp = bitmap_of(img))) obj = n.bmp;
+                if ((n.bmp = bitmap_of(img, dev->factory))) obj = n.bmp;
                 else if ((n.list = list_of(img))) obj = n.list;
-                else return E_INVALIDARG;
+                else return not_image(img, dev->factory);
             }
             uintptr_t key = key_of(obj, raw);
             auto it = seen.find(key);

@@ -218,8 +218,10 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   (round or square, under the style's transform) along the flattened Beziers, one convex hull per step, filled nonzero; ink or a
   style of another factory is `D2DERR_WRONG_FACTORY` at `EndDraw`. `ID2D1SpriteBatch` sprites are drawn one by one as bitmaps,
   times their colour (needs the aliased mode, `D2DERR_WRONG_STATE` otherwise). `ID2D1DeviceContext2::CreateImageSourceFromWic`
-  decodes the whole source into one cached bitmap (no tiles), which everything that draws images uses. Command lists record
-  ink and sprites. Tested in `tests/d2d1_ink.c`.
+  decodes the whole source into one cached bitmap (no tiles), which everything of the same factory that draws images uses
+  (`bitmap_of(img, factory)`, under that factory's lock, so `TrimCache` cannot free it mid-draw). An image source or
+  command list of another factory is `D2DERR_WRONG_FACTORY`, checked before its lock is taken (no AB/BA between factories).
+  Command lists record ink and sprites. Tested in `tests/d2d1_ink.c`.
 - **Fast paths**: axis-aligned rectangles, rounded rectangles and ellipses (under scale and
   translation) skip the mask: the pixel shader computes their coverage from a distance to the
   outline (aliased: pixel centres, top-left rule). Masks of `ID2D1Geometry` fills and strokes are
