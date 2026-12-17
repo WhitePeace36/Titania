@@ -120,6 +120,11 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
     /* a missing name in an existing directory: ERROR_FILE_NOT_FOUND, a missing directory on the way ERROR_PATH_NOT_FOUND
      * (Windows 11; libuv fs_get_system_error; bug: always ERROR_PATH_NOT_FOUND) */
     DWORD err = rc ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND) : 0;
+    /* a missing drive ("Q:\\") is no path at all, a file no root directory (Windows 11) */
+    const char *w = r.c_str();
+    if (rc && isalpha((unsigned char)w[0]) && w[1] == ':' && (!w[2] || ((w[2] == '\\' || w[2] == '/') && !w[3]))) err = ERROR_PATH_NOT_FOUND;
+    struct stat ds;
+    if (!rc && (stat(u, &ds) || !S_ISDIR(ds.st_mode))) { rc = -1; err = 267 /* ERROR_DIRECTORY */; }
     free(u);
     if (rc) { tt_set_last_error(err); return FALSE; }
     /* 4 KiB clusters as NTFS; counts clamp at 32 bits like the original API */

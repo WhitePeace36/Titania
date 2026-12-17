@@ -26,7 +26,6 @@ static int failures, checks;
 #define COUNT(a) ((int)(sizeof(a) / sizeof *(a)))
 #define WRONG_FACTORY ((HRESULT)0x88990012)
 #define WRONG_RESOURCE_DOMAIN ((HRESULT)0x88990015)
-#define UNSUPPORTED_PIXEL_FORMAT ((HRESULT)0x88982F80)
 
 DEFINE_GUID(IID_DC2, 0x394ea6a3, 0x0c34, 0x4321, 0x95, 0x0b, 0x6c, 0xa2, 0x0f, 0x0b, 0xe6, 0xc7);
 DEFINE_GUID(IID_ImageSource, 0xc9b664e5, 0x74a1, 0x4378, 0x9a, 0xc2, 0xee, 0xfc, 0x37, 0xa3, 0xf4, 0xd8);
@@ -152,10 +151,10 @@ static void test_dxgi_args(ID3D11Texture2D *tex)
     ok(create(dc, &s, 1, 0, 2, &is) == E_INVALIDARG && !is, "a bad option");
     is = GARBAGE;
     HRESULT hr = create(dc, two, 2, 0, 0, &is);
-    ok(hr == UNSUPPORTED_PIXEL_FORMAT && !is, "two RGB surfaces are no planar image: %#lx", hr);
+    ok(hr == E_INVALIDARG && !is, "two RGB surfaces are no planar image (Win11): %#lx", hr);
     is = GARBAGE;
     hr = create(dc, &s, 1, 1 /* RGB_FULL_G10_NONE_P709 */, 0, &is);
-    ok(hr == UNSUPPORTED_PIXEL_FORMAT && !is, "8-bit sRGB pixels in a linear colour space: %#lx", hr);
+    ok(hr == E_INVALIDARG && !is, "8-bit sRGB pixels in a linear colour space (Win11): %#lx", hr);
     is = GARBAGE;
     hr = create(dc, &s, 1, 0, 1 /* LOW_QUALITY_PRIMARY_CONVERSION */, &is);
     ok(hr == S_OK && is && is != GARBAGE, "LOW_QUALITY_PRIMARY_CONVERSION: %#lx", hr);
@@ -237,6 +236,45 @@ static void test_dxgi_source(void *is)
            at(2 * SW, 0) == BLACK, "image brush: %#lx %08lx %08lx", hr, at(0, 0), at(2 * SW - 1, 2 * SH - 1));
         REL(ib);
     }
+}
+
+/* NV12: one surface converted with the colour space's matrix and range; an RGB space or odd size is E_INVALIDARG */
+static void *nv12_source(UINT w, UINT h, UINT32 space, HRESULT *res)
+{
+    static BYTE bits[SW * SH * 3 / 2];
+    memset(bits, 255, SW * SH);   /* Y 255, Cb Cr 128: white */
+    memset(bits + SW * SH, 128, SW * SH / 2);
+    D3D11_TEXTURE2D_DESC td = { w, h, 1, 1, DXGI_FORMAT_NV12, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    D3D11_SUBRESOURCE_DATA sd = { bits, SW, 0 };
+    ID3D11Texture2D *t = NULL;
+    IDXGISurface *s = NULL;
+    void *is = GARBAGE;
+    *res = ID3D11Device_CreateTexture2D(dev, &td, &sd, &t);
+    if (FAILED(*res)) return NULL;   /* Windows refuses odd NV12 sizes already */
+    ID3D11Texture2D_QueryInterface(t, &IID_IDXGISurface, (void **)&s);
+    *res = ((from_dxgi_t)SLOT(dc, CREATE_SRC_DXGI))(dc, &s, 1, space, 0, &is);
+    ok(FAILED(*res) ? !is : is && is != GARBAGE, "NV12 out pointer %#lx %p", *res, is);
+    if (s) IDXGISurface_Release(s);
+    ID3D11Texture2D_Release(t);
+    return SUCCEEDED(*res) ? is : NULL;
+}
+static void test_nv12(void)
+{
+    HRESULT hr;
+    void *is = nv12_source(SW, SH, 7 /* YCBCR_FULL_G22_LEFT_P601 */, &hr);
+    ok(hr == S_OK && is, "NV12 P601: %#lx", hr);
+    if (is) {
+        D2D1_RECT_F r;
+        hr = local_bounds(is, &r);
+        ok(hr == S_OK && same_rect(&r, 0, 0, SW, SH), "NV12 bounds: %#lx %g %g %g %g", hr, r.left, r.top, r.right, r.bottom);
+        hr = draw_image(is, 2, 3, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        ok(hr == S_OK && at(2, 3) == WH && at(1 + SW, 2 + SH) == WH && at(2 + SW, 3) == BLACK, "NV12 drawn: %#lx %08lx %08lx", hr, at(2, 3), at(2 + SW, 3));
+        ok(REL(is) == 0, "the NV12 image source goes");
+    }
+    is = nv12_source(SW, SH, 0 /* RGB_FULL_G22_NONE_P709 */, &hr);
+    ok(hr == E_INVALIDARG && !is, "NV12 with an RGB colour space: %#lx", hr);
+    is = nv12_source(SW - 1, SH, 7, &hr);
+    ok(hr == E_INVALIDARG && !is, "NV12 of odd width: %#lx", hr);
 }
 
 /* ---- CreateTransformedImageSource ---- */
@@ -535,6 +573,7 @@ static void test_all(void)
         test_other_factory(is, tex);
         ok(REL(is) == 0, "the DXGI image source goes");
     }
+    test_nv12();
     if (wf) test_wic();
     ID3D11Texture2D_Release(tex);
 }

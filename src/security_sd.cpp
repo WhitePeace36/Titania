@@ -529,9 +529,16 @@ BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *s
     return TRUE;
 }
 static WINAPI BOOL tt_AddAccessAllowedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 0, 0, mask, sid, rev); }
-static WINAPI BOOL tt_AddAccessAllowedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { return add_ace(acl, 0, (BYTE)flags, mask, sid, rev); }
+/* the Ex forms take the inheritance flags only (VALID_INHERIT_FLAGS 0x1F): others ERROR_INVALID_FLAGS, after the SID
+ * and revision checks, before the ACL is touched (Win11; bug: 0xC0 was stored) */
+static BOOL add_ace_ex(ACL_ *acl, BYTE type, DWORD flags, DWORD mask, void *sid, DWORD rev)
+{
+    if ((flags & ~0x1Fu) && sid_readable_valid(sid) && rev <= 4) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
+    return add_ace(acl, type, (BYTE)flags, mask, sid, rev);
+}
+static WINAPI BOOL tt_AddAccessAllowedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { return add_ace_ex(acl, 0, flags, mask, sid, rev); }
 static WINAPI BOOL tt_AddAccessDeniedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 1, 0, mask, sid, rev); }
-static WINAPI BOOL tt_AddAccessDeniedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { return add_ace(acl, 1, (BYTE)flags, mask, sid, rev); }
+static WINAPI BOOL tt_AddAccessDeniedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { return add_ace_ex(acl, 1, flags, mask, sid, rev); }
 /* SYSTEM_AUDIT_ACE: SUCCESSFUL_ACCESS_ACE_FLAG / FAILED_ACCESS_ACE_FLAG say which accesses are audited */
 static WINAPI BOOL tt_AddAuditAccessAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid, BOOL success, BOOL failure)
 { return add_ace(acl, 2, (BYTE)((flags & 0x1F) | (success ? 0x40 : 0) | (failure ? 0x80 : 0)), mask, sid, rev); }

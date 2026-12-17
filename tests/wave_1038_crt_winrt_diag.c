@@ -71,17 +71,18 @@ static void test_wer_store(void)
 
     HREPORTSTORE st = (HREPORTSTORE)1;
     CHECK(open_(E_STORE_INVALID, &st) == E_INVALIDARG && st == NULL);
-    CHECK(open_(E_STORE_USER_ARCHIVE, NULL) == E_INVALIDARG);
+    CHECK(open_(E_STORE_MACHINE_ARCHIVE, NULL) == E_INVALIDARG);
+    CHECK(open_(E_STORE_USER_ARCHIVE, &st) == E_INVALIDARG && st == NULL);   /* Win11: only the machine stores open */
     CHECK(purge() == S_OK);
-    CHECK(open_(E_STORE_USER_ARCHIVE, &st) == S_OK && st != NULL);
+    CHECK(open_(E_STORE_MACHINE_ARCHIVE, &st) == S_OK && st != NULL);
     DWORD n = 99;
     CHECK(count(st, &n) == S_OK && n == 0);
     PCWSTR key = (PCWSTR)1;
-    CHECK(first(st, &key) == HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES) && key == NULL);
+    CHECK(first(st, &key) == S_OK && key == NULL);   /* an empty store (Win11) */
 
     /* a report folder as Windows leaves it: Report.wer (UTF-16LE, BOM) and a dump */
     WCHAR dir[MAX_PATH], path[MAX_PATH];
-    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+    DWORD len = GetEnvironmentVariableW(L"ProgramData", dir, MAX_PATH);
     CHECK(len > 0 && len < MAX_PATH - 120);
     if (!len || len >= MAX_PATH - 120) { close_(st); return; }
     static const WCHAR *const sub[] = { L"\\Microsoft", L"\\Windows", L"\\WER", L"\\ReportArchive", L"\\AppCrash_game.exe_1038" };
@@ -169,12 +170,12 @@ static void test_wer_store(void)
     CHECK(meta1(st, L"..", &m1) == E_INVALIDARG && meta1(st, L"a\\b", &m1) == E_INVALIDARG);
     CHECK(meta1(st, L"", &m1) == E_INVALIDARG && meta1(st, NULL, &m1) == E_INVALIDARG);
     CHECK(meta1(st, key, NULL) == E_INVALIDARG && meta1(NULL, key, &m1) == E_INVALIDARG);
-    CHECK(meta3(st, L"NoSuchReport_1038", &m3) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK(meta3(st, L"NoSuchReport_1038", &m3) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND));
 
     WER_SUBMIT_RESULT res = 0;
     CHECK(upload(st, key, 0, &res) == S_OK && res == WerDisabled);
     CHECK(upload(st, key, 0, NULL) == S_OK);
-    CHECK(upload(st, L"NoSuchReport_1038", 0, &res) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK(upload(st, L"NoSuchReport_1038", 0, &res) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND));
     CHECK(upload(st, NULL, 0, &res) == E_INVALIDARG);
 
     free_str(key);
@@ -185,26 +186,30 @@ static void test_wer_store(void)
 
     /* other stores open; Next before First starts at the beginning */
     HREPORTSTORE q = NULL;
-    CHECK(open_(E_STORE_USER_QUEUE, &q) == S_OK && q && count(q, &n) == S_OK && n == 0);
+    CHECK(open_(E_STORE_USER_QUEUE, &q) == E_INVALIDARG && q == NULL);
+    CHECK(open_(E_STORE_MACHINE_QUEUE, &q) == S_OK && q && count(q, &n) == S_OK && n == 0);
     close_(q);
     CHECK(open_(E_STORE_MACHINE_ARCHIVE, &q) == S_OK && q);
     close_(q);
     HREPORTSTORE st2 = NULL;
-    CHECK(open_(E_STORE_USER_ARCHIVE, &st2) == S_OK);
+    CHECK(open_(E_STORE_MACHINE_ARCHIVE, &st2) == S_OK);
     PCWSTR k3 = NULL;
     CHECK(next(st2, &k3) == S_OK && k3 && !lstrcmpW(k3, L"AppCrash_game.exe_1038"));
     free_str(k3);
     close_(st2);
     close_(NULL);
 
-    CHECK(purge() == S_OK);
+    CHECK(purge() == S_OK);   /* the user stores only: the machine store's report is removed here */
+    lstrcpyW(path, dir); lstrcatW(path, L"\\Report.wer"); DeleteFileW(path);
+    lstrcpyW(path, dir); lstrcatW(path, L"\\memory.hdmp"); DeleteFileW(path);
+    RemoveDirectoryW(dir);
     CHECK(count(st, &n) == S_OK && n == 0);
     CHECK(GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES);
     close_(st);
     CHECK(count(st, &n) == E_INVALIDARG);   /* closed */
 
 #ifdef __i386__
-    unsigned eax = 0, a[2] = { E_STORE_USER_ARCHIVE, (unsigned)(uintptr_t)&st };
+    unsigned eax = 0, a[2] = { E_STORE_MACHINE_ARCHIVE, (unsigned)(uintptr_t)&st };
     CHECK(drift((const void *)open_, a, 2, 0, &eax) == 0 && eax == S_OK);
     unsigned c[2] = { (unsigned)(uintptr_t)st, (unsigned)(uintptr_t)&n };
     CHECK(drift((const void *)count, c, 2, 0, &eax) == 0 && eax == S_OK);
@@ -423,7 +428,8 @@ static void test_tdh(void)
     CHECK(by_src(0, NULL, 64, &need) == ERROR_INVALID_PARAMETER);
     ULONG xml = count_providers(by_src, 0, 0), mof = count_providers(by_src, 1, 1);
     CHECK(xml != ~0u && xml >= 6);   /* the kernel and security providers are always known */
-    CHECK(count_providers(by_src, 2, -1) == 0 && count_providers(by_src, 3, -1) == 0);   /* no WPP / TraceLogging schemas */
+    CHECK(mof != ~0u && mof >= 1);   /* Windows Kernel Trace */
+    CHECK(by_src(2, NULL, 0, &need) == ERROR_INVALID_PARAMETER && by_src(3, NULL, 0, &need) == ERROR_INVALID_PARAMETER);   /* Win11 */
     ULONG total = 0;
     CHECK(all(NULL, &total) == ERROR_INSUFFICIENT_BUFFER && total >= 8);
     provider_enum_info *b = (provider_enum_info *)HeapAlloc(GetProcessHeap(), 0, total);
@@ -433,20 +439,25 @@ static void test_tdh(void)
     }
     CHECK(all(NULL, NULL) == ERROR_INVALID_PARAMETER);
 
-    static const char manifest[] = "<instrumentationManifest xmlns=\"http://schemas.microsoft.com/win/2004/08/events\"/>";
-    char copy[sizeof manifest];
+    /* a binary manifest: CRIM header, one provider entry, its (empty) WEVT block */
+    static const unsigned char manifest[56] = { 'C', 'R', 'I', 'M', 56, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 36, 0, 0, 0,
+        'W', 'E', 'V', 'T', 20, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0 };
+    static const char xml_text[] = "<instrumentationManifest xmlns=\"http://schemas.microsoft.com/win/2004/08/events\"/>";
+    unsigned char copy[sizeof manifest];
     memcpy(copy, manifest, sizeof manifest);
-    CHECK(unload(manifest, sizeof manifest) == ERROR_NOT_FOUND);
+    CHECK(unload(manifest, sizeof manifest) == ERROR_SUCCESS);   /* nothing loaded from it: nothing to do */
     CHECK(load(manifest, sizeof manifest) == ERROR_SUCCESS);
     CHECK(unload(copy, sizeof copy) == ERROR_SUCCESS);   /* the same bytes elsewhere */
-    CHECK(unload(manifest, sizeof manifest) == ERROR_NOT_FOUND);
+    CHECK(load(xml_text, sizeof xml_text) == 1465 /* ERROR_XML_PARSE_ERROR */ && unload(xml_text, sizeof xml_text) == ERROR_SUCCESS);
+    CHECK(load(manifest, 32) == 1465 && unload(manifest, 32) == 1465);   /* cut short */
     CHECK(load(NULL, 10) == ERROR_INVALID_PARAMETER && load(manifest, 0) == ERROR_INVALID_PARAMETER);
     CHECK(unload(NULL, 10) == ERROR_INVALID_PARAMETER && unload(manifest, 0) == ERROR_INVALID_PARAMETER);
 #ifdef __i386__
     unsigned eax = 0, a[4] = { 2, 0, 0, (unsigned)(uintptr_t)&need };
-    CHECK(drift((const void *)by_src, a, 4, 0, &eax) == 0 && eax == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(drift((const void *)by_src, a, 4, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);   /* DecodingSourceWPP */
     unsigned u[2] = { (unsigned)(uintptr_t)manifest, sizeof manifest };
-    CHECK(drift((const void *)unload, u, 2, 0, &eax) == 0 && eax == ERROR_NOT_FOUND);
+    CHECK(drift((const void *)unload, u, 2, 0, &eax) == 0 && eax == ERROR_SUCCESS);
 #endif
 }
 

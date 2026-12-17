@@ -523,29 +523,98 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
     return S_OK;
 }
 
-/* one RGB surface drawn as it is (its texture is the cache), on the context's D3D device.
- * shortcut: planar YCbCr (2 or 3 surfaces, NV12-like formats) and colour space conversions are
- * D2DERR_UNSUPPORTED_PIXEL_FORMAT; a converting shader pass into the cache would do them */
+/* NV12 (Y plane, then interleaved Cb Cr at half resolution) as opaque B8G8R8A8: the DXGI colour space picks the
+ * range (studio 16-235 or full) and the matrix (BT.601 or BT.709); chroma is taken from its 2x2 block.
+ * shortcut: P2020 spaces are D2DERR_UNSUPPORTED_PIXEL_FORMAT; a converting shader pass would also take P010 */
+static HRESULT nv12_to_bitmap(Device *d, void *tex, UINT32 space, Bitmap **out)
+{
+    *out = nullptr;
+    bool studio = space == 6 || space == 8, bt709 = space == 8 || space == 9;
+    if (space < 5 || space > 24) return E_INVALIDARG;   /* RGB or not a DXGI colour space (Win11) */
+    if (space > 9) {   /* 5 YCBCR_FULL_G22_NONE_P709_X601 .. 9 YCBCR_FULL_G22_LEFT_P709 */
+        TT_FIXME("d2d1: DXGI colour space %u for NV12 is not converted\n", space);
+        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    }
+    d3d::TEX2D_DESC td;
+    d3d::tex_desc(tex, &td);
+    UINT w = td.Width, h = td.Height;
+    if (td.SampleCount > 1) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    if (!(td.BindFlags & d3d::BIND_SHADER_RESOURCE) || ((w | h) & 1)) return E_INVALIDARG;
+    if (!w || !h || w > MAX_BITMAP || h > MAX_BITMAP) return E_INVALIDARG;
+    td.MipLevels = td.ArraySize = 1;
+    td.SampleCount = 1; td.SampleQuality = 0;
+    td.Usage = d3d::USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = d3d::CPU_READ; td.MiscFlags = 0;
+    void *staging = nullptr;
+    HRESULT hr = d3d::create_tex2d(d->dev, &td, nullptr, &staging);
+    if (FAILED(hr)) return hr;
+    BYTE *px = (BYTE *)malloc((size_t)w * h * 4);
+    if (!px) { d3d::release(staging); return E_OUTOFMEMORY; }
+    {
+        FLock l(d->factory);   /* the immediate context is the device's */
+        d3d::copy_region(d->ctx, staging, 0, 0, tex, nullptr);   /* subresource 0: a decoder's texture array has more */
+        d3d::MAPPED m;
+        hr = d3d::map(d->ctx, staging, d3d::MAP_READ, &m);
+        if (SUCCEEDED(hr) && (!m.pData || m.RowPitch < w)) { d3d::unmap(d->ctx, staging); hr = E_FAIL; }
+        if (SUCCEEDED(hr)) {
+            const BYTE *Y = (const BYTE *)m.pData, *UV = Y + (size_t)m.RowPitch * h;   /* the chroma plane follows the luma rows */
+            const float ys = studio ? 255.0f / 219.0f : 1.0f, cs = studio ? 255.0f / 224.0f : 1.0f, yo = studio ? 16.0f : 0.0f;
+            const float rv = bt709 ? 1.5748f : 1.402f, gu = bt709 ? 0.187324f : 0.344136f, gv = bt709 ? 0.468124f : 0.714136f,
+                        bu = bt709 ? 1.8556f : 1.772f;
+            for (UINT y = 0; y < h; y++) {
+                for (UINT x = 0; x < w; x++) {
+                    const BYTE *c = UV + (size_t)(y / 2) * m.RowPitch + (x & ~1u);
+                    float L = (Y[(size_t)y * m.RowPitch + x] - yo) * ys, u = (c[0] - 128.0f) * cs, v = (c[1] - 128.0f) * cs;
+                    float rgb[3] = { L + bu * u, L - gu * u - gv * v, L + rv * v };   /* B, G, R */
+                    BYTE *o = px + ((size_t)y * w + x) * 4;
+                    for (int k = 0; k < 3; k++) o[k] = (BYTE)(rgb[k] <= 0.0f ? 0 : rgb[k] >= 255.0f ? 255 : (int)(rgb[k] + 0.5f));
+                    o[3] = 255;
+                }
+            }
+            d3d::unmap(d->ctx, staging);
+        }
+    }
+    d3d::release(staging);
+    if (SUCCEEDED(hr)) hr = bitmap_create(d, { w, h }, px, w * 4, { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, 0, out);
+    free(px);
+    return hr;
+}
+
+/* one surface on the context's D3D device: an RGB one drawn as it is (its texture is the cache), NV12 converted.
+ * Win11: a colour space that does not fit the format, or surfaces that are not planes of one image: E_INVALIDARG.
+ * shortcut: planar YCbCr in 2 or 3 surfaces (R8 + R8G8, 3 x R8) is D2DERR_UNSUPPORTED_PIXEL_FORMAT */
 HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UINT32 space, UINT32 options, tt::IUnknown **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!n || n > 3 || options > 1 /* LOW_QUALITY_PRIMARY_CONVERSION */ || !readable(surfaces, n, sizeof *surfaces, sizeof *surfaces)) return E_INVALIDARG;
-    for (UINT32 i = 0; i < n; i++) if (!safe_com_vtable(surfaces[i])) return E_INVALIDARG;
-    if (n > 1) { TT_FIXME("d2d1: planar DXGI image sources (%u surfaces) are not implemented\n", n); return D2DERR_UNSUPPORTED_PIXEL_FORMAT; }
-    void *tex = nullptr;
-    if (FAILED(d3d::qi(surfaces[0], IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
-    void *dd = d3d::device_of(tex);
-    d3d::release(dd);   /* only compared */
+    void *tex[3] = {};
+    UINT fmt[3] = {};
+    HRESULT hr = S_OK;
+    for (UINT32 i = 0; i < n && SUCCEEDED(hr); i++) {
+        if (!safe_com_vtable(surfaces[i]) || FAILED(d3d::qi(surfaces[i], IID_ID3D11Texture2D_, &tex[i])) || !tex[i]) { hr = E_INVALIDARG; break; }
+        d3d::TEX2D_DESC td;
+        d3d::tex_desc(tex[i], &td);
+        fmt[i] = td.Format;
+        void *dd = d3d::device_of(tex[i]);
+        d3d::release(dd);   /* only compared */
+        if (dd != d->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
+    }
+    if (SUCCEEDED(hr) && n > 1) {
+        bool planes = (n == 2 && fmt[0] == DXGI_FORMAT_R8_UNORM_ && fmt[1] == 49 /* R8G8_UNORM */) ||
+                      (n == 3 && fmt[0] == DXGI_FORMAT_R8_UNORM_ && fmt[1] == DXGI_FORMAT_R8_UNORM_ && fmt[2] == DXGI_FORMAT_R8_UNORM_);
+        if (planes) TT_FIXME("d2d1: planar DXGI image sources (%u surfaces) are not implemented\n", n);
+        hr = planes ? D2DERR_UNSUPPORTED_PIXEL_FORMAT : E_INVALIDARG;
+    }
     Bitmap *b = nullptr;
-    HRESULT hr = dd != d->dev ? D2DERR_WRONG_RESOURCE_DOMAIN : bitmap_wrap(d, tex, { DXGI_FORMAT_UNKNOWN_, D2D1_ALPHA_MODE_UNKNOWN }, 96, 96, &b);
-    d3d::release(tex);
+    if (SUCCEEDED(hr)) {
+        if (fmt[0] == 103 /* NV12 */) hr = nv12_to_bitmap(d, tex[0], space, &b);
+        else hr = bitmap_wrap(d, tex[0], { DXGI_FORMAT_UNKNOWN_, D2D1_ALPHA_MODE_UNKNOWN }, 96, 96, &b);
+    }
+    for (void *t : tex) d3d::release(t);
     if (FAILED(hr)) return hr;
-    /* sRGB-encoded (G22) or scRGB (G10, half floats): what the bitmap's format already means */
-    if (space != (b->pf.format == FMT_RGBA16F ? 1u /* RGB_FULL_G10_NONE_P709 */ : 0u /* RGB_FULL_G22_NONE_P709 */)) {
-        TT_FIXME("d2d1: DXGI colour space %u for format %u is not converted\n", space, b->pf.format);
-        hr = D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    } else if (!b->srv) hr = E_INVALIDARG;   /* not a shader resource: cannot be drawn */
+    /* RGB: sRGB-encoded (G22) or scRGB (G10, half floats), what the bitmap's format already means */
+    if (fmt[0] != 103 && space != (b->pf.format == FMT_RGBA16F ? 1u /* RGB_FULL_G10_NONE_P709 */ : 0u /* RGB_FULL_G22_NONE_P709 */)) hr = E_INVALIDARG;
+    else if (!b->srv) hr = E_INVALIDARG;   /* not a shader resource: cannot be drawn */
     auto *s = SUCCEEDED(hr) ? new (std::nothrow) ImageSource(d, nullptr, b->pf) : nullptr;
     if (SUCCEEDED(hr) && !s) hr = E_OUTOFMEMORY;
     if (FAILED(hr)) { b->Release(); return hr; }

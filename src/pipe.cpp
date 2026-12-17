@@ -232,6 +232,15 @@ tt_pipe *pipe_of(HANDLE h, tt::Ref &ref)
     ref = tt::handle(h, TT_OBJ_FILE);
     return ref ? ref->u.file.pipe : NULL;
 }
+/* an anonymous pipe end (CreatePipe: a host FIFO), the only non-named handle the pipe calls answer for */
+static bool anon_pipe(tt_object *o)
+{
+    struct stat st;
+    return !o->u.file.sock && o->u.file.fd >= 0 && !fstat(o->u.file.fd, &st) && S_ISFIFO(st.st_mode);
+}
+/* a pipe FSCTL on a handle that is no named pipe: a disk file or another device rejects it (STATUS_INVALID_DEVICE_REQUEST,
+ * ERROR_INVALID_FUNCTION, Win11); only a bad handle is ERROR_INVALID_HANDLE */
+static DWORD not_pipe_error(const tt::Ref &ref) { return ref && !anon_pipe(ref.get()) ? 1 /* ERROR_INVALID_FUNCTION */ : ERROR_INVALID_HANDLE; }
 ns_slot *slot_of(tt_pipe *p) { return p->n && p->slot >= 0 ? &p->n->pg->slots[p->slot] : NULL; }
 uint32_t slot_state(tt_pipe *p) { ns_slot *s = slot_of(p); return s ? __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) : (uint32_t)S_CONNECTED; }
 /* the client end whose connection DisconnectNamedPipe ended */
@@ -977,7 +986,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         }
         return r;
     };
-    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return trace_ret(FALSE); }
+    if (!p) { tt_set_last_error(not_pipe_error(ref)); return trace_ret(FALSE); }
     if (!p->server || p->listen_fd < 0 || !p->n) { tt_set_last_error(ERROR_INVALID_FUNCTION_); return trace_ret(FALSE); }
     guard(p->n);
     ns_slot *s = slot_of(p);
@@ -1053,7 +1062,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
 static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
-    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!p) { tt_set_last_error(not_pipe_error(ref)); return FALSE; }
     if (!p->server || !p->n) {
         tt_set_last_error(client_dropped(p) ? ERROR_PIPE_NOT_CONNECTED_ : ERROR_INVALID_FUNCTION_);
         return FALSE;
@@ -1349,21 +1358,17 @@ BOOL tt_pipe_flush(tt_object *o)
 
 /* ================================================================== state and queries */
 
-/* an anonymous pipe end (CreatePipe: a host FIFO), the only non-named handle the pipe calls answer for */
-static bool anon_pipe(tt_object *o)
-{
-    struct stat st;
-    return !o->u.file.sock && o->u.file.fd >= 0 && !fstat(o->u.file.fd, &st) && S_ISFIFO(st.st_mode);
-}
 static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_coll, DWORD *timeout)
 {
+    /* Windows validates the mode before it looks at the handle, and with nothing to set it does no call at all */
+    if (mode && (*mode & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!mode && !max_coll && !timeout) return TRUE;
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
     if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (max_coll || timeout) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* client ends of remote pipes only */
     if (mode) {
-        if (*mode & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         /* anonymous pipes accept the call; a file or another device fails it as a query for pipe information (bug:
          * TRUE for a disk file, so libuv took a file for a pipe: pipe_connect_to_file) */
         if (!p) { if (!anon_pipe(ref.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
@@ -1470,7 +1475,7 @@ static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
     /* no buffer: ERROR_INSUFFICIENT_BUFFER (the attribute query's STATUS_BUFFER_TOO_SMALL, Win11) */
-    if (!p || !pid) { tt_set_last_error(!p ? ERROR_INVALID_HANDLE : ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!p || !pid) { tt_set_last_error(!p ? not_pipe_error(ref) : ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     ns_slot *s = slot_of(p);
     if (p->server) {
         if (!want_client) { *pid = s ? s->server_pid : (ULONG)getpid(); return TRUE; }
@@ -1509,7 +1514,7 @@ static WINAPI BOOL tt_GetNamedPipeServerSessionId(HANDLE h, ULONG *id)
 static WINAPI BOOL tt_GetNamedPipeClientComputerNameW(HANDLE h, WCHAR *name, ULONG size)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
-    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!p) { tt_set_last_error(not_pipe_error(ref)); return FALSE; }
     if (size < sizeof(WCHAR)) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
     if (p->server && slot_state(p) != S_CONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
     tt_set_last_error(229 /* ERROR_PIPE_LOCAL */);   /* a local client has no computer name */
@@ -1519,7 +1524,7 @@ static WINAPI BOOL tt_GetNamedPipeClientComputerNameW(HANDLE h, WCHAR *name, ULO
 static WINAPI BOOL tt_GetNamedPipeClientComputerNameA(HANDLE h, char *name, ULONG size)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
-    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!p) { tt_set_last_error(not_pipe_error(ref)); return FALSE; }
     if (size == 0) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
     if (p->server && slot_state(p) != S_CONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
     tt_set_last_error(229 /* ERROR_PIPE_LOCAL */);
@@ -1633,7 +1638,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
         }
         return FALSE;
     };
-    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return fail_trace(); }
+    if (!p) { tt_set_last_error(not_pipe_error(ref)); return fail_trace(); }
     if (ref->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return fail_trace(); }
     /* FSCTL_PIPE_TRANSCEIVE wants FILE_READ_DATA and FILE_WRITE_DATA, before anything is written (bug: a handle without
      * the read right sent the question, then failed); the I/O manager checks that before the pipe looks at its read mode

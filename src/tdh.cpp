@@ -349,15 +349,18 @@ static ULONG write_u16_out(const std::u16string &s, ULONG *buf_size, WCHAR *buf)
 struct tdh_builtin_prov {
     GUID guid;
     const char *name;
+    bool classic;   /* a WMI MOF schema (DecodingSourceWbem) */
 };
 
 static const tdh_builtin_prov k_builtin_provs[] = {
-    { { 0x22FB2CD6u, 0x0E7Bu, 0x422Bu, { 0xA0, 0xC7, 0x2A, 0xDF, 0x1F, 0xD0, 0x07, 0xE6 } }, "Microsoft-Windows-Kernel-Process" },
+    { { 0x22FB2CD6u, 0x0E7Bu, 0x422Bu, { 0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16 } }, "Microsoft-Windows-Kernel-Process" },
     { { 0xEDD08927u, 0x9CC4u, 0x4E65u, { 0xB9, 0x70, 0xC2, 0x56, 0x0F, 0xB5, 0xC2, 0x89 } }, "Microsoft-Windows-Kernel-File" },
     { { 0x70EB4F03u, 0xC1DEu, 0x4F73u, { 0xA0, 0x51, 0x33, 0xD1, 0x3D, 0x54, 0x13, 0xBD } }, "Microsoft-Windows-Kernel-Registry" },
     { { 0x7DD42A49u, 0x5329u, 0x4832u, { 0x8D, 0xFD, 0x43, 0xD9, 0x79, 0x15, 0x3A, 0x88 } }, "Microsoft-Windows-Kernel-Network" },
     { { 0x54849625u, 0x5478u, 0x4994u, { 0xA5, 0xBA, 0x3E, 0x3B, 0x03, 0x28, 0xC3, 0x0D } }, "Microsoft-Windows-Security-Auditing" },
     { { 0x8C416C79u, 0xD49Bu, 0x4F01u, { 0xA4, 0x67, 0xE5, 0x6D, 0x3A, 0xA8, 0x23, 0x4C } }, "Microsoft-Windows-Win32k" },
+    /* SystemTraceControlGuid: the kernel logger's MOF classes (MSNT_SystemTrace) */
+    { { 0x9E814AADu, 0x3204u, 0x11D2u, { 0x9A, 0x82, 0x00, 0x60, 0x08, 0xA8, 0x69, 0x39 } }, "Windows Kernel Trace", true },
 };
 
 static bool tdh_find_provider(const GUID &guid, tt_etw_provider_info *out)
@@ -365,7 +368,7 @@ static bool tdh_find_provider(const GUID &guid, tt_etw_provider_info *out)
     if (tt_etw_find_provider(guid, out)) return true;
     for (const auto &bp : k_builtin_provs) {
         if (memcmp(&bp.guid, &guid, sizeof(GUID)) == 0) {
-            if (out) *out = { bp.guid, bp.name, false };
+            if (out) *out = { bp.guid, bp.name, bp.classic };
             return true;
         }
     }
@@ -382,7 +385,7 @@ static ULONG enum_providers(int source, tdh_provider_enumeration_info *buf, ULON
         for (const auto &p : all) {
             if (memcmp(&p.guid, &bp.guid, sizeof(GUID)) == 0) { dup = true; break; }
         }
-        if (!dup) all.push_back({ bp.guid, bp.name, false });
+        if (!dup) all.push_back({ bp.guid, bp.name, bp.classic });
     }
     std::vector<tt_etw_provider_info> provs;
     for (auto &p : all)
@@ -433,11 +436,12 @@ static WINAPI ULONG tt_TdhEnumerateProviders(tdh_provider_enumeration_info *buf,
     return r;
 }
 
-/* Windows 10 1709+: the providers of one decoding source; the buffer size goes in by value */
+/* Windows 10 1709+: the providers of one decoding source; the buffer size goes in by value. Only the XML manifest and
+ * WMI MOF sources are listed: WPP and TraceLogging are ERROR_INVALID_PARAMETER (Win11) */
 static WINAPI ULONG tt_TdhEnumerateProvidersForDecodingSource(ULONG filter, tdh_provider_enumeration_info *buf,
                                                               ULONG buf_size, ULONG *buf_required)
 {
-    if (filter > 3 /* DecodingSourceTlg */ || !buf_required || !tt_mem_writable(buf_required, sizeof(ULONG)))
+    if (filter > 1 /* DecodingSourceWbem */ || !buf_required || !tt_mem_writable(buf_required, sizeof(ULONG)))
         return ERROR_INVALID_PARAMETER;
     if (buf_size && !buf) return ERROR_INVALID_PARAMETER;
     ULONG required = 0;
@@ -452,7 +456,10 @@ static WINAPI ULONG tt_TdhEnumerateProviderFieldInformation(GUID *guid, ULONG fi
     if (!guid || !buf_size || field_type >= 5) return ERROR_INVALID_PARAMETER;
     if (*buf_size && !buf) return ERROR_INVALID_PARAMETER;
     if (!tdh_find_provider(*guid, nullptr)) return ERROR_NOT_FOUND;
+    if (field_type >= 3) return ERROR_NOT_SUPPORTED;   /* tasks and opcodes are not enumerated (Win11) */
 
+    /* shortcut: the list is empty (no manifests of the built-in providers); their keywords, levels and channels
+     * would come from the providers' WEVT_TEMPLATE resources */
     ULONG hdr = (ULONG)offsetof(tdh_provider_field_infoarray, FieldInfoArray);
     if (!buf || *buf_size < hdr) {
         *buf_size = hdr;
@@ -461,8 +468,7 @@ static WINAPI ULONG tt_TdhEnumerateProviderFieldInformation(GUID *guid, ULONG fi
     ULONG zero = 0;
     memcpy((BYTE *)buf, &zero, 4);
     memcpy((BYTE *)buf + 4, &field_type, 4);
-    *buf_size = hdr;
-    return ERROR_SUCCESS;
+    return ERROR_SUCCESS;   /* *buf_size stays the caller's (Win11) */
 }
 
 static WINAPI ULONG tt_TdhQueryProviderFieldInformation(GUID *guid, ULONGLONG field_val, ULONG field_type,
@@ -894,10 +900,31 @@ static bool memory_manifest_key(const void *data, ULONG cb, std::string &key)
     return true;
 }
 
+/* a binary manifest (the WEVT_TEMPLATE resource): "CRIM", its size, versions, the provider count, then { GUID, offset }
+ * per provider, each offset at a "WEVT" block inside it. data: cb readable bytes (memory_manifest_key checked) */
+static bool crim_valid(const BYTE *d, ULONG cb)
+{
+    ULONG size, n;
+    if (cb < 16 || memcmp(d, "CRIM", 4)) return false;
+    memcpy(&size, d + 4, 4);
+    memcpy(&n, d + 12, 4);
+    if (size < 16 || size > cb || n > (size - 16) / 20) return false;
+    for (ULONG i = 0; i < n; i++) {
+        ULONG off, wsz;
+        memcpy(&off, d + 16 + i * 20 + 16, 4);
+        if (off < 16 + n * 20 || off > size - 8 || memcmp(d + off, "WEVT", 4)) return false;
+        memcpy(&wsz, d + off + 4, 4);
+        if (wsz < 8 || wsz > size - off) return false;
+    }
+    return true;
+}
+
+/* Win11 takes only binary manifests (XML text or a broken one: ERROR_XML_PARSE_ERROR) */
 static WINAPI ULONG tt_TdhLoadManifestFromMemory(const void *data, ULONG cb)
 {
     std::string key;
     if (!memory_manifest_key(data, cb, key)) return ERROR_INVALID_PARAMETER;
+    if (!crim_valid((const BYTE *)data, cb)) return 1465 /* ERROR_XML_PARSE_ERROR */;
     tt::ScopedLock lock(tdh_lock);
     for (const std::string &existing : loaded_manifests)
         if (existing == key) return ERROR_SUCCESS;
@@ -905,15 +932,18 @@ static WINAPI ULONG tt_TdhLoadManifestFromMemory(const void *data, ULONG cb)
     return ERROR_SUCCESS;
 }
 
+/* a broken binary manifest is ERROR_XML_PARSE_ERROR; anything else unloads what it loaded, if anything (Win11: an
+ * XML text never loaded is ERROR_SUCCESS) */
 static WINAPI ULONG tt_TdhUnloadManifestFromMemory(const void *data, ULONG cb)
 {
     std::string key;
     if (!memory_manifest_key(data, cb, key)) return ERROR_INVALID_PARAMETER;
+    if (cb >= 4 && !memcmp(data, "CRIM", 4) && !crim_valid((const BYTE *)data, cb)) return 1465 /* ERROR_XML_PARSE_ERROR */;
     tt::ScopedLock lock(tdh_lock);
     for (auto it = loaded_manifests.begin(); it != loaded_manifests.end(); ++it) {
-        if (*it == key) { loaded_manifests.erase(it); return ERROR_SUCCESS; }
+        if (*it == key) { loaded_manifests.erase(it); break; }
     }
-    return ERROR_NOT_FOUND;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_event_descriptor *desc,

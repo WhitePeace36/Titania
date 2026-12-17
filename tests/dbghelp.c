@@ -1741,7 +1741,7 @@ static void test_wer(void)
 
     CHECK(pAddFile(hrep, L"C:\\temp\\crash_407.log", WerFileTypeOther, WER_FILE_ANONYMOUS_DATA) == S_OK);
     CHECK(pAddFile(hrep, NULL, WerFileTypeOther, 0) == E_INVALIDARG);
-    CHECK(pAddFile(hrep, L"", WerFileTypeOther, 0) == E_INVALIDARG);
+    CHECK(pAddFile(hrep, L"", WerFileTypeOther, 0) == HRESULT_FROM_WIN32(ERROR_INVALID_NAME));
     CHECK(pAddFile(hrep, L"C:\\temp\\x.log", (WER_FILE_TYPE)0, 0) == E_INVALIDARG);
     CHECK(pAddFile(hrep, L"C:\\temp\\x.log", WerFileTypeOther, 0x100) == E_INVALIDARG);
 

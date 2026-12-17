@@ -3325,7 +3325,7 @@ static void test_wer_registrations(void)
     /* files and memory blocks share WER_MAX_REGISTERED_ENTRIES (512) */
     CHECK(rfile(L"C:\\game\\log.txt", 2 /* WerRegFileTypeOther */, 1 /* WER_FILE_DELETE_WHEN_DONE */) == S_OK);
     CHECK(rfile(L"c:\\GAME\\LOG.TXT", 1, 0) == S_OK);
-    CHECK(rfile(NULL, 1, 0) == E_INVALIDARG && rfile(L"", 1, 0) == E_INVALIDARG);
+    CHECK(rfile(NULL, 1, 0) == E_INVALIDARG && rfile(L"", 1, 0) == S_OK && ufile(L"") == S_OK);   /* "" is taken (Win11) */
     CHECK(rfile(L"x", 0, 0) == E_INVALIDARG && rfile(L"x", 3, 0) == E_INVALIDARG && rfile(L"x", 1, 8) == E_INVALIDARG);
     int n = 0;
     while (n < 600 && rmem(blocks + n, 1) == S_OK) n++;

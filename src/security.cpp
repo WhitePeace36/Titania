@@ -724,7 +724,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
     }
     case 7: {   /* TokenSource */
         BYTE *s = (BYTE *)reserve(o, 16, 4);
-        if (s) { memcpy(s, "User32  ", 8); memset(s + 8, 0, 8); s[8] = 0x7a; }
+        if (s) { memcpy(s, "User32 ", 8); memset(s + 8, 0, 8); s[8] = 0x7a; }   /* "User32 " and its NUL (Win11) */
         return TRUE;
     }
     case 8: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = kind >> 8 & 0xFF; return TRUE; }   /* TokenType */

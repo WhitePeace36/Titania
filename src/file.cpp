@@ -1379,6 +1379,7 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st;
     if (fstat(fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (fs && fl < 5) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }   /* "NTFS" does not fit: nothing filled (Win11) */
     if (name && nl) name[0] = 0;
     if (serial) { tt::Malloc<char> fp(tt_file_path_dup(o.get())); *serial = tt_fp::volume_serial(st.st_dev, fd, fp); }
     if (maxc) *maxc = 255;
@@ -1710,17 +1711,25 @@ static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
     *sz = o->u.file.link == TT_FILE_LINK ? 0 : st.st_size;   /* a link opened as itself: no data (fstat: the target path's length) */
     return TRUE;
 }
-/* GetCompressedFileSize: no compression or sparse files to account for: the size on disk is the file size */
+/* the bytes on disk: a sparse file's allocated 64 KB units, a directory's 0, else the size (Win11) */
 static DWORD compressed_size(const char *path, DWORD *hi)
 {
+    extern int64_t tt_sparse_allocated(int fd);
     char *u = path ? tt_win_to_unix(path) : nullptr;
     struct stat st;
     bool ok = u && !stat(u, &st);
+    int64_t n = ok && !S_ISDIR(st.st_mode) ? st.st_size : 0;
+    if (ok && S_ISREG(st.st_mode)) {
+        int fd = open(u, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        int64_t a = fd >= 0 ? tt_sparse_allocated(fd) : -1;
+        if (fd >= 0) close(fd);
+        if (a >= 0) n = a;
+    }
     free(u);
     if (!ok) { tt_set_last_error(2); if (hi) *hi = 0; return 0xFFFFFFFF; }
-    if (hi) *hi = (DWORD)((uint64_t)st.st_size >> 32);
+    if (hi) *hi = (DWORD)((uint64_t)n >> 32);
     tt_set_last_error(0);
-    return (DWORD)st.st_size;
+    return (DWORD)n;
 }
 static WINAPI DWORD tt_GetCompressedFileSizeW(const WCHAR *f, DWORD *hi) { char *p = f ? tt_w2u(f, -1) : nullptr; DWORD r = compressed_size(p, hi); free(p); return r; }
 static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return compressed_size(tt::AU(f, tt_file_cp()), hi); }
@@ -2274,7 +2283,8 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         uint8_t *b = ((uint8_t*)buf);
         nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* a removed directory: DeletePending (libuv fs-event) */
         extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink); bool dp = tt_share_delete_pending(o.get(), nlink);
-        *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)nlink - (dp && nlink ? 1u : 0u);
+        *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = S_ISDIR(st.st_mode) ? 0 : st.st_size;   /* a directory has no end of file (NTFS, as fill_standard) */
+        *(DWORD *)(b + 16) = (DWORD)nlink - (dp && nlink ? 1u : 0u);
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
         char *wp = fp ? tt_unix_to_win(fp) : strdup("\\");

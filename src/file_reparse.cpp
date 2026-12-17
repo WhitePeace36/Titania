@@ -71,7 +71,7 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     if (inl) return ST_INVALID_PARAMETER_;
     if (!out || !outl) return ST_INVALID_USER_BUFFER;
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
-    if (outl < 8) return ST_TOO_SMALL;   /* not even the header */
+    if (outl < 24) return ST_TOO_SMALL;   /* under sizeof(REPARSE_DATA_BUFFER) (Win11: 8 bytes are too small too) */
     char t[PATH_MAX];
     ssize_t n = readlinkat(o->u.file.fd, "", t, sizeof t - 1);
     if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
@@ -155,6 +155,7 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     if (!b || inl < 8 || rd16(b + 4) + 8u != inl) return ST_DATA_INVALID;
     ULONG tag = rd32(b);
     if (tag == 0 || tag == 1) return ST_TAG_INVALID;
+    if (!(tag & 0x80000000u) && inl < 24) return ST_DATA_INVALID;   /* a third-party tag has a GUID header (REPARSE_GUID_DATA_BUFFER) */
     if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_NOT_SUPPORTED;
     if (o->u.file.access && !(o->u.file.access & (2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) return ST_ACCESS_DENIED_;
     if (o->u.file.link == TT_FILE_VIA_LINK) return ST_ACCESS_DENIED_;   /* the target behind a link: never changed through it */
@@ -165,10 +166,10 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     bool link = o->u.file.link == TT_FILE_LINK;
     bool plain = o->u.file.link == TT_FILE_VIA_PLAIN;   /* a prefix folder: its prefix link is replaced, the host folder stays */
     if (fstat(o->u.file.fd, &st)) return errno_status(errno);   /* a link opened as itself: the link's own stat */
+    bool dir = link ? (tt_file_link_stat(o, nullptr) & 0x10) != 0 : S_ISDIR(st.st_mode);
+    if (tag == TAG_MOUNT_POINT && !dir) return ST_NOT_A_DIRECTORY;   /* before the tag check: a file symlink (Win11) */
     ULONG made = link ? tt_link_mark_get(path.c_str(), &st, nullptr) : 0;
     if (made && made != tag) return ST_TAG_MISMATCH;   /* new data for a reparse point keeps its tag */
-    bool dir = link ? (tt_file_link_stat(o, nullptr) & 0x10) != 0 : S_ISDIR(st.st_mode);
-    if (tag == TAG_MOUNT_POINT && !dir) return ST_NOT_A_DIRECTORY;
     if (!link) {
         if (!dir && !S_ISREG(st.st_mode)) return ST_INVALID_PARAMETER_;
         if (dir && !tt_dir_is_empty(path.c_str())) return ST_NOT_EMPTY;
@@ -198,7 +199,8 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
     if (inl < 8) return ST_DATA_INVALID;
     ULONG tag = rd32(b);
     if (tag == 0 || tag == 1) return ST_TAG_INVALID;
-    if (rd16(b + 4) != 0 || inl != 8) return ST_DATA_INVALID;
+    /* the bare header, of REPARSE_DATA_BUFFER (8) or REPARSE_GUID_DATA_BUFFER (24): Win11 takes either */
+    if (rd16(b + 4) != 0 || (inl != 8 && inl != 24)) return ST_DATA_INVALID;
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
     if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_TAG_MISMATCH;
     if (o->u.file.access && !(o->u.file.access & (2 | 0x100))) return ST_ACCESS_DENIED_;

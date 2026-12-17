@@ -99,6 +99,17 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     if ((blen == 1 && tail[0] == '.') || (blen == 2 && tail[0] == '.' && tail[1] == '.'))
         return 123 /* ERROR_INVALID_NAME */;
     const char *c2 = strchr(c1 + 1, ':');
+    if (c2 && c1 != tail && !strcasecmp(c2 + 1, "$INDEX_ALLOCATION") &&
+        (c2 == c1 + 1 || (c2 - c1 == 5 && !strncasecmp(c1 + 1, "$I30", 4)))) {
+        /* NTFS: "dir::$INDEX_ALLOCATION" / "dir:$I30:$INDEX_ALLOCATION" name the directory itself (CreateDirectory
+         * makes "dir"); on an existing non-directory it stays an invalid name */
+        char *bu = tt_win_to_unix(std::string(wpath, (size_t)(c1 - wpath)).c_str());
+        if (!bu) return ERROR_PATH_NOT_FOUND;
+        struct stat bst;
+        if (stat(bu, &bst) == 0 && !S_ISDIR(bst.st_mode)) { free(bu); return 123 /* ERROR_INVALID_NAME */; }
+        if (out_unix) *out_unix = bu; else free(bu);
+        return 0;
+    }
     std::string sname;
     if (!c2) {
         if (!c1[1]) return 123 /* ERROR_INVALID_NAME */;
@@ -736,13 +747,21 @@ static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n)
 /* GetTempPath: the first of TMP, TEMP, USERPROFILE that is set, else the Windows directory; as a full path
  * ("C:" is the current directory of C:) with one trailing backslash. A variable set to "" is taken too: the
  * result is "\\" alone (Windows 11; libuv tmpdir; bug: the next variable was used) */
-static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf)
+static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf, DWORD *need_w = nullptr)
 {
     char *t = nullptr;
     for (const char *v : { "TMP", "TEMP", "USERPROFILE" })
         if ((t = tt_env_get(v))) break;
     char p[PATH_MAX * 2] = "";
     if (!t || *t) full_path(t ? t : "C:\\windows", p, sizeof p - 1);
+    if (need_w) {
+        /* the W size Windows asks for when the buffer is too small: the variable as written plus a backslash and the
+         * terminator, even when the full path is shorter ("C:\\a\\..\\b" asks for 11, not 6) */
+        WCHAR *w = t ? tt_u2w(t, -1) : nullptr;
+        size_t rl = w ? tt_wcslen(w) : 0;
+        *need_w = t ? (DWORD)(rl + (rl && w[rl - 1] == '\\' ? 0 : 1) + 1) : 0;
+        free(w);
+    }
     free(t);
     size_t l = strlen(p);
     if (!l || p[l - 1] != '\\') { p[l] = '\\'; p[l + 1] = 0; }
@@ -752,7 +771,7 @@ static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf)
  * the path's end up to n, at most 32767 characters. The A function leaves the rest alone. */
 static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf)
 {
-    char p[PATH_MAX * 2]; u8_GetTempPath(sizeof p, p);
+    char p[PATH_MAX * 2]; DWORD need = 0; u8_GetTempPath(sizeof p, p, &need);
     DWORD r = copy_out_w(p, buf, n), cap = n < 32767 ? n : 32767;
     if (buf && n) {
         if (r == n + 1) {
@@ -764,7 +783,8 @@ static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf)
             if (from < cap) memset(buf + from, 0, (size_t)(cap - from) * 2);
         }
     }
-    return r;
+    if (r > n && need > r) return need;
+    return p[0] == '\\' && !p[1] ? 2 : r;   /* a variable set to "": "\\" and 2, also when it fits (Win11) */
 }
 static WINAPI DWORD tt_GetTempPath2W(DWORD n, LPWSTR buf) { return tt_GetTempPathW(n, buf); }
 /* GetTempFileName (B2): the name is built in a MAX_PATH buffer: a directory longer than MAX_PATH - 14
@@ -1127,9 +1147,13 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
 static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { WCHAR *w = r ? tt_a2w(r, -1, tt_file_cp()) : NULL; UINT t = tt_GetDriveTypeW(w); free(w); return t; }
 static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG *total, ULONGLONG *free_)
 {
-    char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = tt_win_to_unix(a); free(a);
-    struct statvfs s; int r = statvfs(u, &s); free(u);
+    char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = a ? tt_win_to_unix(a) : nullptr; free(a);
+    if (!u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    struct statvfs s; struct stat st; int r = statvfs(u, &s);
+    bool dir = !r && !stat(u, &st) && S_ISDIR(st.st_mode);
+    free(u);
     if (r) { tt_set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno)); return FALSE; }
+    if (!dir) { tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }   /* a file is no root (Win11) */
     if (avail) *avail = (ULONGLONG)s.f_bavail * s.f_frsize;
     if (total) *total = (ULONGLONG)s.f_blocks * s.f_frsize;
     if (free_) *free_ = (ULONGLONG)s.f_bfree * s.f_frsize;
