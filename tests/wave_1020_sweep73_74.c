@@ -55,7 +55,7 @@ static void test_rpc(void)
           "nil UUID left out: %s", s ? (char *)s : "-");
     if (s) RpcStringFreeA(&s);
     RPC_BINDING_HANDLE b = NULL;
-    CHECK(RpcBindingFromStringBindingA((RPC_CSTR)"NCACN_IP_TCP:host", &b) == RPC_S_PROTSEQ_NOT_SUPPORTED, "upper-case protseq");
+    CHECK(RpcBindingFromStringBindingA((RPC_CSTR)"NCACN_IP_TCP:host", &b) == RPC_S_INVALID_RPC_PROTSEQ, "upper-case protseq");
     CHECK(RpcBindingFromStringBindingA((RPC_CSTR)"ncacn_bogus:host", &b) == RPC_S_PROTSEQ_NOT_SUPPORTED, "unknown ncacn_");
     CHECK(RpcBindingFromStringBindingA((RPC_CSTR)"ncadg_ip_udp:host", &b) == RPC_S_INVALID_RPC_PROTSEQ, "ncadg_");
     CHECK(RpcBindingFromStringBindingA((RPC_CSTR)"ncacn_ip_tcp:host[80]", &b) == RPC_S_OK && b, "valid binding");
