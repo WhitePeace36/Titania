@@ -1124,8 +1124,10 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
         r->agent.clear();
     }
     r->proxy = proxy_for(s, h->secure, &r->noproxy);
+    pthread_mutex_lock(&h->mu);   /* WinHttpSetCredentials / WinHttpSetOption may race the send */
     r->user = h->user; r->pass = h->pass; r->auth = h->auth;
     r->proxy_user = h->proxy_user; r->proxy_pass = h->proxy_pass; r->proxy_auth = h->proxy_auth;
+    pthread_mutex_unlock(&h->mu);
     r->follow = h->redirect_policy != 0 && !(h->disabled & 2);
     r->https_to_http = h->redirect_policy == 2;
     r->cookies = !(h->disabled & 1);
@@ -1544,8 +1546,10 @@ static WINAPI BOOL tt_WinHttpSetCredentials(void *r, DWORD target, DWORD scheme,
     if (!h) return FALSE;
     std::string u, pw;
     if (!safe_wstr_u8(user, u) || !safe_wstr_u8(pass, pw)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (target == 1) { h->proxy_user = std::move(u); h->proxy_pass = std::move(pw); h->proxy_auth = scheme; }   /* never sent to the server */
-    else { h->user = std::move(u); h->pass = std::move(pw); h->auth = scheme; }
+    pthread_mutex_lock(&h->mu);
+    if (target == 1) { h->proxy_user.swap(u); h->proxy_pass.swap(pw); h->proxy_auth = scheme; }   /* never sent to the server */
+    else { h->user.swap(u); h->pass.swap(pw); h->auth = scheme; }
+    pthread_mutex_unlock(&h->mu);   /* old strings freed outside the lock */
     tt_set_last_error(0);
     return TRUE;
 }
@@ -1794,7 +1798,9 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
     href h = get(hh);
     if (!h) return FALSE;
     if (opt >= 0x1000 && opt <= 0x1003) {   /* USERNAME, PASSWORD, PROXY_USERNAME, PROXY_PASSWORD */
-        BOOL r = put_wstring(h->opt_cred[opt - 0x1000], buf, len);
+        std::string cred;
+        pthread_mutex_lock(&h->mu); cred = h->opt_cred[opt - 0x1000]; pthread_mutex_unlock(&h->mu);
+        BOOL r = put_wstring(cred, buf, len);
         if (r) tt_set_last_error(0);
         return r;
     }
@@ -1928,11 +1934,12 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     if (opt >= 0x1000 && opt <= 0x1003) {
         std::string s;
         if (!safe_opt_wstr(buf, len, s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (opt == 0x1000) h->user = s;
-        else if (opt == 0x1001) h->pass = s;
-        else if (opt == 0x1002) h->proxy_user = s;
-        else h->proxy_pass = s;
-        h->opt_cred[opt - 0x1000] = std::move(s);
+        std::string t = s;
+        pthread_mutex_lock(&h->mu);
+        std::string &live = opt == 0x1000 ? h->user : opt == 0x1001 ? h->pass : opt == 0x1002 ? h->proxy_user : h->proxy_pass;
+        live.swap(s);
+        h->opt_cred[opt - 0x1000].swap(t);
+        pthread_mutex_unlock(&h->mu);   /* old strings freed outside the lock */
         tt_set_last_error(0);
         return TRUE;
     }

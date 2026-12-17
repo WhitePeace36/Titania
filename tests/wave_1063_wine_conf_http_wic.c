@@ -11,6 +11,7 @@
  *   6. WinHTTP: WINHTTP_QUERY_REQUEST_METHOD answers before WinHttpSendRequest.
  *   7. WinHttpGetProxyForUrl: WINHTTP_AUTOPROXY_HOST_LOWERCASE is 0x8 (KEEPCASE 0x4): the PAC sees the host lowered.
  *   8. WinHTTP raw response headers are "Name: value" ("A  :   b" reads "A: b").
+ *   9. Credential options and WinHttpSetCredentials from another thread never tear a concurrent query.
  */
 #define COBJMACROS
 #include <winsock2.h>
@@ -234,6 +235,45 @@ static void test_cred_options(void)
     WinHttpCloseHandle(ses);
 }
 
+/* 9. heap-sized strings (no small-string buffer) so a torn copy reads freed memory or mixes the two values */
+static const WCHAR cred_a[] = L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const WCHAR cred_b[] = L"bb";
+static volatile LONG cred_stop;
+static DWORD WINAPI cred_writer(void *req)
+{
+    for (unsigned i = 0; !cred_stop; i++) {
+        const WCHAR *v = (i & 1) ? cred_b : cred_a;
+        WinHttpSetOption(req, WINHTTP_OPTION_USERNAME, (void *)v, (DWORD)wcslen(v));
+        WinHttpSetCredentials(req, WINHTTP_AUTH_TARGET_SERVER, WINHTTP_AUTH_SCHEME_BASIC, v, v, NULL);
+    }
+    return 0;
+}
+
+static void test_cred_race(void)
+{
+    HINTERNET ses = WinHttpOpen(L"wave1063", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    HINTERNET con = ses ? WinHttpConnect(ses, L"localhost", 80, 0) : NULL;
+    HINTERNET req = con ? WinHttpOpenRequest(con, NULL, NULL, NULL, NULL, NULL, 0) : NULL;
+    CHECK(req != NULL);
+    if (req) {
+        CHECK(WinHttpSetOption(req, WINHTTP_OPTION_USERNAME, (void *)cred_b, 2));
+        HANDLE th = CreateThread(NULL, 0, cred_writer, req, 0, NULL);
+        CHECK(th != NULL);
+        int bad = 0;
+        for (int i = 0; th && i < 20000 && !bad; i++) {
+            WCHAR buf[80];
+            DWORD sz = sizeof buf;
+            if (!WinHttpQueryOption(req, WINHTTP_OPTION_USERNAME, buf, &sz) || (wcscmp(buf, cred_a) && wcscmp(buf, cred_b))) bad = 1;
+        }
+        CHECK(!bad);
+        cred_stop = 1;
+        if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+        WinHttpCloseHandle(req);
+    }
+    WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+}
+
 static void test_pac_case(void)
 {
     HINTERNET ses = WinHttpOpen(L"wave1063", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
@@ -281,6 +321,7 @@ int main(void)
     test_cookie_domain();
     test_inherit();
     test_cred_options();
+    test_cred_race();
     if (start_server()) {
         test_pac_case();
         test_raw_headers();
