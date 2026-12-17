@@ -186,7 +186,8 @@ The registry tools are builtin programs the same way: `regedit.exe` (`C:\windows
 copy, import, export with Windows' output and exit codes, `/reg:32|64`), both through the advapi32 registry API;
 `src/regedit.cpp` reads and writes the .reg format (REGEDIT4 in ANSI, Version 5.00 in UTF-16LE). `cmd.exe`
 (`src/cmd_exe.cpp`) is the command processor for batch files and `cmd /c`; CreateProcess of a `.bat`/`.cmd` runs
-`cmd.exe /c "<command line>"`, and `ComSpec` names it.
+`cmd.exe /c "<command line>"`, and `ComSpec` names it. `attrib.exe` (`src/attrib_exe.cpp`) shows and changes
+file attributes (`+R/-R`, `+H`, `+S`, `+A`, `+O`, `+I`, wildcards, `/S`, `/D`) as Windows' attrib.
 `MsiPublishAssemblies`/`MsiUnpublishAssemblies` publish global Win32 side-by-side assemblies
 (`MsiAssembly` with Attributes 1 and no `File_Application`, identity from `MsiAssemblyName`): the
 files in `C:\Windows\WinSxS\<key>\`, the manifest as `WinSxS\Manifests\<key>.manifest`, publisher

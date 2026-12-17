@@ -3906,7 +3906,7 @@ static int no_titania_env(int child)
     CHECK(GetEnvironmentVariableA("SystemRoot", v, sizeof v) && GetEnvironmentVariableA("USERPROFILE", v, sizeof v));
     /* host-only variables stay out of the block (audit 7.1: HOME=/home/user made Python, Git, Node build
      * "\home\user\..." paths; PWD disagreed with GetCurrentDirectory); the runner sets each of them */
-    static const char *const hidden[] = { "PWD", "OLDPWD", "SHLVL", "SHELL", "USER", "LOGNAME", "LD_LIBRARY_PATH",
+    static const char *const hidden[] = { "TMPDIR", "PWD", "OLDPWD", "SHLVL", "SHELL", "USER", "LOGNAME", "LD_LIBRARY_PATH",
                                           "XDG_TT_TEST", "DBUS_TT_TEST", "WAYLAND_TT_TEST", "QT_QPA_PLATFORM", "VK_TT_TEST",
                                           "SSH_AUTH_SOCK", "KDE_FULL_SESSION", "XCURSOR_SIZE", "DISPLAY", "XDG_RUNTIME_DIR",
                                           "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",

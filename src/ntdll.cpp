@@ -1725,7 +1725,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         return io->Status = ST_SUCCESS;
     }
     case 5: {   /* FileFsAttributeInformation: report NTFS-like semantics */
-        ((ULONG *)b)[0] = 0x0000000F | 0x00040000;   /* case-preserved/sensitive, unicode, ACLs + named streams no; supports hard links */
+        ((ULONG *)b)[0] = 0x0000004F | 0x00040000;   /* case-preserved/sensitive, unicode, ACLs, sparse files (src/misc.cpp's FSCTLs), named streams */
         ((LONG *)b)[1] = 255;
         std::u16string fsname = is_pipe ? u"NPFS" : u"NTFS";
         ULONG w; NTSTATUS_ s = put_name(fsname, b + 12, len - 12, (ULONG *)(b + 8), &w);

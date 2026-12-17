@@ -1594,7 +1594,8 @@ static void spawn_environment(void)
 /* Host variables that stay in the Linux environment only (the runtime and in-process host code read them with
  * getenv, children inherit them) and never reach the Windows environment block (audit 7.1). Only what is Unix-only
  * and of no use to a Windows program: Unix paths a cross-platform runtime would take for its own (HOME: Python,
- * Git, Node, CMake build "\home\user\..." on the current drive; PWD disagrees with GetCurrentDirectory;
+ * Git, Node, CMake build "\home\user\..." on the current drive; TMPDIR: Python's tempfile, Perl and libarchive take it
+ * before TEMP, and "/tmp" is no absolute Windows path (libarchive's NOABSOLUTEPATHS let it through); PWD disagrees with GetCurrentDirectory;
  * XDG_CONFIG_HOME, SSH_AUTH_SOCK), shell state, the host's login (USER/LOGNAME: Python's getpass prefers them over
  * USERNAME), the display/session plumbing, the dynamic linker's settings, and what Wine/Proton hide too (HOME, PWD,
  * QT_*: QT_QPA_PLATFORM=wayland stops a Windows Qt launcher; VK_*: the host loader's ICD/layer paths), and Wine's own
@@ -1607,7 +1608,7 @@ static void spawn_environment(void)
  * Windows program <NAME>=v all the same (tt_init_environment). */
 static bool host_only_var(const char *e)
 {
-    static const char *const names[] = { "HOME", "PWD", "OLDPWD", "SHLVL", "_", "SHELL", "USER", "LOGNAME", "MAIL",
+    static const char *const names[] = { "HOME", "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_", "SHELL", "USER", "LOGNAME", "MAIL",
                                          "LS_COLORS", "DISPLAY", "XAUTHORITY", "SESSION_MANAGER", "DESKTOP_SESSION",
                                          "GDMSESSION", "GTK_MODULES", "GTK_PATH", "GIO_EXTRA_MODULES", "GSETTINGS_SCHEMA_DIR",
                                          "XMODIFIERS", "INVOCATION_ID", "JOURNAL_STREAM", "MANAGERPID", "SYSTEMD_EXEC_PID",

@@ -130,6 +130,9 @@ HANDLE tt_std_handle(int fd)
         tt_object *o = file_obj(fd, NULL);
         HANDLE h = tt_handle_alloc(o);
         if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        /* inheritable, as the std handles a Windows process starts with (console ones, a redirecting parent's): a
+         * child given GetStdHandle(STD_ERROR_HANDLE) with bInheritHandles gets it (bug: ninja's cmd "1>&2" wrote to stdout) */
+        tt_handle_set_flags(h, 1 /* HANDLE_FLAG_INHERIT */, 1);
         std_handles[fd] = h;
         std_handles_set[fd] = true;
     }
@@ -1382,7 +1385,7 @@ static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD
     if (name && nl) name[0] = 0;
     if (serial) { tt::Malloc<char> fp(tt_file_path_dup(o.get())); *serial = tt_fp::volume_serial(st.st_dev, fd, fp); }
     if (maxc) *maxc = 255;
-    if (flags) *flags = 0x3;   /* FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES, as GetVolumeInformationW */
+    if (flags) *flags = 0x43;   /* CASE_SENSITIVE_SEARCH | CASE_PRESERVED_NAMES | SUPPORTS_SPARSE_FILES, as GetVolumeInformationW */
     if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
     return TRUE;
 }

@@ -159,6 +159,15 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     return 0;
 }
 
+/* a "not found" for a name no Windows file can have ("cc:\foo": a ':' or wildcard in a folder name) is
+ * ERROR_INVALID_NAME, as GetFileAttributes says (bug: ninja's stat cache took "cc:\*" for a missing folder). Only on
+ * the failure path: it may stat. */
+static DWORD name_error(const char *wpath, DWORD err)
+{
+    if ((err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) || !wpath) return err;
+    return tt_ads_resolve_unix(wpath, nullptr, nullptr, nullptr) == 123 ? 123 /* ERROR_INVALID_NAME */ : err;
+}
+
 /* a "<file>:<name>" host file is one of Titania's ADS sidecars: marked when made (file.cpp), or inside the prefix,
  * where nothing else makes such names (older sidecars, file systems without user xattrs). Elsewhere (Z: is the
  * host's /) an unmarked one is a host file of that name (bug: DeleteFile("notes") deleted "notes:2024"). */
@@ -222,7 +231,7 @@ static bool drive_root_refused(const char *w, const char *u)
 }
 static BOOL delete_path(const char *w, const char *u, bool dir)
 {
-    if (!u || !*u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (!u || !*u) { tt_set_last_error(name_error(w, ERROR_PATH_NOT_FOUND)); return FALSE; }
     if (drive_root_refused(w, u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!dir) {
         struct stat st;
@@ -232,7 +241,7 @@ static BOOL delete_path(const char *w, const char *u, bool dir)
         }
     }
     DWORD e = tt_share_delete_path(u, dir);
-    if (e) { tt_set_last_error(e); return FALSE; }
+    if (e) { tt_set_last_error(name_error(w, e)); return FALSE; }
     return TRUE;
 }
 /* a device name ("C:\\dir\\nul", "CON", "lpt1"; tt_path_device) in a call that changes the namespace: it names the
@@ -515,10 +524,11 @@ static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
      * CRT reports as EXDEV; review 221 L2: CopyFile's error for a directory) */
     struct stat sd;
     bool dir = st == (NTSTATUS)0xC00000D4 && ua && !stat(ua, &sd) && S_ISDIR(sd.st_mode);
+    bool src_there = st && ua && !lstat(ua, &sd);   /* the source opens first: else the new name failed */
     free(ua); free(ub);
     if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir)
         return u8_CopyFile(a, b, !(flags & 1)) && u8_DeleteFile(a);
-    if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+    if (st) { tt_set_last_error(src_there ? name_error(b, nt_error(st)) : name_error(a, nt_error(st))); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
@@ -691,7 +701,7 @@ static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
     if (!TT_64) full_path(p, full, sizeof full);
     char *u = tt_win_to_unix(TT_64 || !full[0] ? p : full);
     BOOL r = u && chdir(u) == 0;
-    if (!r) tt_set_last_error(!u ? ERROR_PATH_NOT_FOUND : errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : errno == ENOENT ? tt_path_error(u, errno) : tt_errno_to_win(errno));
+    if (!r) tt_set_last_error(!u ? ERROR_PATH_NOT_FOUND : errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : errno == ENOENT ? name_error(p, tt_path_error(u, errno)) : tt_errno_to_win(errno));
     free(u);
     if (r && !TT_64 && full[0] && full[1] == ':') {
         size_t l = strlen(full);
@@ -883,6 +893,9 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
     WCHAR *fpw = NULL, *w = tt_u2w(u, -1), *f = w ? full_path_w(w, &fpw) : NULL;
     free(w);
     if (!f) return 0;
+    /* the ANSI function goes through a MAX_PATH buffer on Windows (LongPathsEnabled is 0 by default, also for a
+     * longPathAware program): a longer result fails (bug: ninja's IncludesNormalize got a path, not this error) */
+    if (tt_wcslen(f) >= MAX_PATH) { free(f); tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return 0; }
     bool has_file = fpw != NULL;
     char *full = tt_w2u(f, -1);
     free(f);
@@ -1241,7 +1254,9 @@ static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DW
         }
     }
     if (serial) *serial = drive_serial(d);
-    if (maxc) *maxc = 255; if (flags) *flags = 0x3;
+    /* FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_SUPPORTS_SPARSE_FILES (FSCTL_SET_SPARSE, SET_ZERO_DATA and
+     * QUERY_ALLOCATED_RANGES work, src/misc.cpp; bug: libarchive skipped its sparse support without the flag) */
+    if (maxc) *maxc = 255; if (flags) *flags = 0x43;
     if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
     return TRUE;
 }
@@ -1743,6 +1758,7 @@ static tt_object *find_open(const char *wpat)
     DIR *d = opendir(ud);
     if (!d) {
         DWORD err = errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno);
+        err = name_error(dir, err);
         if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
             static uint32_t fff_n;
             if (__atomic_fetch_add(&fff_n, 1, __ATOMIC_RELAXED) < 2000)

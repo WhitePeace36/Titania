@@ -11,9 +11,9 @@
  * Commands: & && || |, < > >> n> n>&m (also around blocks), if [/i] [not] errorlevel|exist|defined|==|EQU..GEQ with
  * else, for (sets with wildcards, /d, /r, /l, /f with eol/skip/delims/tokens/usebackq over files, strings and command
  * output), echo, set (/a arithmetic, /p), cd/chdir, pushd/popd, md/mkdir, rd/rmdir [/s /q], del/erase [/s /q /f],
- * copy [/y] (with +), move [/y], ren, mklink [/d /h /j], type, start, ver, chcp, title, cls, pause, path, prompt, rem, dir /b, verify,
+ * copy [/y] (with +), move [/y], ren, mklink [/d /h /j], type, start, ver, chcp, title, cls, pause, path, prompt, rem, dir [/b /s /a], verify,
  * vol, date /t, time /t; other programs through PATH and PATHEXT (they run with the redirections, cmd waits).
- * Pipes run each side in its own cmd.exe, as Windows does. Not supported (a message, ERRORLEVEL 1): dir without /b,
+ * Pipes run each side in its own cmd.exe, as Windows does. Not supported (a message, ERRORLEVEL 1):
  * date/time without /t, assoc, ftype, the other forms of commands listed; the programs Windows ships as
  * separate files (find, findstr, xcopy, more, choice, timeout, where, ...) are not found (9009).
  */
@@ -1383,9 +1383,34 @@ int b_type(const ws &rest, const IO &io)
     return rc;
 }
 
+CLI_API(kernel32, GetVolumeInformationW, BOOL, (const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD))
+CLI_API(kernel32, GetDiskFreeSpaceExW, BOOL, (const WCHAR *, ULONGLONG *, ULONGLONG *, ULONGLONG *))
+CLI_API(kernel32, FileTimeToLocalFileTime, BOOL, (const DWORD *, DWORD *))
+CLI_API(kernel32, FileTimeToSystemTime, BOOL, (const DWORD *, SysTime *))
+
+/* 1234567 -> "1,234,567" right-aligned in width */
+ws commas(unsigned long long v, size_t width)
+{
+    ws d = num(v), r;
+    for (size_t k = 0; k < d.size(); k++) { if (k && (d.size() - k) % 3 == 0) r += u','; r += d[k]; }
+    return r.size() < width ? ws(width - r.size(), u' ') + r : r;
+}
+/* a listing line, as Windows' dir (en-US): "12/17/2026  07:31 PM    <DIR>          name" */
+ws dir_line(const FindData &f)
+{
+    DWORD lt[2] = {};
+    SysTime t = {};
+    FileTimeToLocalFileTime_()(&f.t[4], lt);   /* ftLastWriteTime */
+    FileTimeToSystemTime_()(lt, &t);
+    char b[48];
+    snprintf(b, sizeof b, "%02u/%02u/%04u  %02u:%02u %s", t.mon, t.d, t.y, t.h % 12 ? t.h % 12 : 12, t.min, t.h < 12 ? "AM" : "PM");
+    ws size = f.attr & 0x10 ? ws(u"    <DIR>         ") : commas((unsigned long long)f.size_hi << 32 | f.size_lo, 18);
+    return ws(b, b + strlen(b)) + size + u" " + ws((const char16_t *)f.name) + u"\n";
+}
+
 int b_dir(const ws &rest, const IO &io)
 {
-    bool bare = false, sub = false;
+    bool bare = false, sub = false, all = false;
     int want = 0;   /* 1 directories only, -1 files only */
     std::vector<ws> pats;
     for (const ws &w : words(rest)) {
@@ -1395,29 +1420,66 @@ int b_dir(const ws &rest, const IO &io)
             ws v = lower(w.substr(2));
             if (!v.empty() && v[0] == ':') v.erase(0, 1);
             want = v == u"d" ? 1 : v == u"-d" ? -1 : 0;
+            all = true;
         } else if (w.size() > 1 && w[0] == '/' && (lc(w[1]) == 'o' || lc(w[1]) == 'w' || lc(w[1]) == 'l')) {}
         else pats.push_back(unquote(w));
     }
-    if (!bare) { fail(io, u"dir: only dir /b is supported.\n"); return 1; }
     if (pats.empty()) pats.push_back(u"*");
-    bool any = false;
+    bool any = false, header = bare;
+    unsigned long long files = 0, bytes = 0, dirs = 0;
+    ws last_dir;
     for (ws p : pats) {
         ws full = full_path(p);
-        if (is_dir(full)) full += u"\\*";
+        if (is_dir(full)) full += full.back() == '\\' ? u"*" : u"\\*";
         ws dir = dir_of(full), pat = full.substr(dir.size());
+        if (!header) {
+            header = true;
+            ws root = dir.substr(0, 3), label(261, u'\0');
+            DWORD serial = 0;
+            bool vol = GetVolumeInformationW_()(W(root), (WCHAR *)&label[0], 261, &serial, nullptr, nullptr, nullptr, 0);
+            label.resize(std::char_traits<char16_t>::length(label.c_str()));
+            say(io, u" Volume in drive " + root.substr(0, 1) + (label.empty() ? ws(u" has no label.\n") : u" is " + label + u"\n"));
+            char b[48];
+            snprintf(b, sizeof b, " Volume Serial Number is %04X-%04X\n", (unsigned)(serial >> 16), (unsigned)(serial & 0xFFFF));
+            if (vol) say(io, ws(b, b + strlen(b)));
+        }
         std::vector<ws> todo{ dir };
         while (!todo.empty()) {
             ws d = todo.back(); todo.pop_back();
-            for (const FindData &f : find(d + pat)) {
-                bool isd = f.attr & 0x10;
-                if ((want == 1 && !isd) || (want == -1 && isd) || (f.attr & 0x02 && !want)) continue;
-                say(io, (sub ? d : ws()) + ws((const char16_t *)f.name) + u"\n");
+            unsigned long long df = 0, db = 0;
+            bool shown = false;
+            FindData f;
+            HANDLE h = FindFirstFileW_()(W(d + pat), &f);
+            for (bool more = h != BAD; more; more = FindNextFileW_()(h, &f)) {
+                ws n((const char16_t *)f.name);
+                bool isd = f.attr & 0x10, dots = n == u"." || n == u"..";
+                if ((want == 1 && !isd) || (want == -1 && isd) || ((f.attr & 0x06) && !all) || n.find('\\') != ws::npos) continue;
+                if (!dots && (n.back() == '.' || n.back() == ' ')) continue;   /* a host name no Win32 path reaches (find) */
+                if (bare && dots) continue;
                 any = true;
+                if (bare) { say(io, (sub ? d : ws()) + n + u"\n"); continue; }
+                if (!shown) { say(io, u"\n Directory of " + (d.size() > 3 ? d.substr(0, d.size() - 1) : d) + u"\n\n"); shown = true; }
+                say(io, dir_line(f));
+                if (isd) dirs++;
+                else { df++; db += (unsigned long long)f.size_hi << 32 | f.size_lo; }
             }
-            if (sub) for (const FindData &f : find(d + u"*")) if ((f.attr & 0x10) && !(f.attr & 0x400)) todo.push_back(d + ws((const char16_t *)f.name) + u"\\");
+            if (h != BAD) FindClose_()(h);
+            if (shown) {
+                say(io, commas(df, 16) + u" File(s)" + commas(db, 15) + u" bytes\n");
+                files += df; bytes += db; last_dir = d;
+            }
+            if (!sub) continue;
+            std::vector<FindData> kids = find(d + u"*");   /* depth first, in the folder's order */
+            for (auto g = kids.rbegin(); g != kids.rend(); ++g) if ((g->attr & 0x10) && !(g->attr & 0x400)) todo.push_back(d + ws((const char16_t *)g->name) + u"\\");
         }
     }
     if (!any) { fail(io, u"File Not Found\n"); return 1; }
+    if (!bare) {
+        ULONGLONG avail = 0;
+        GetDiskFreeSpaceExW_()(W(last_dir), &avail, nullptr, nullptr);
+        if (sub) say(io, u"\n     Total Files Listed:\n" + commas(files, 16) + u" File(s)" + commas(bytes, 15) + u" bytes\n");
+        say(io, commas(dirs, 16) + u" Dir(s)" + commas(avail, 16) + u" bytes free\n");
+    }
     return 0;
 }
 
