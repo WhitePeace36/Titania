@@ -15,6 +15,7 @@
  */
 #include "msvcrt_internal.h"
 #include "crt_locale.h"
+#include "crt_x87.h"
 #include <limits.h>
 /* ------------------------------------------------------------------ errno / locks / startup */
 
@@ -176,7 +177,9 @@ static double crt_math_error(int type, const char *name, double arg1, double arg
     case 1: /* _DOMAIN */ errno = EDOM; break;
     case 2: /* _SING */
     case 3: /* _OVERFLOW */ errno = ERANGE; break;
-    case 4: /* _UNDERFLOW: reported to the handler only, except x64 UCRT pow */ errno = underflow_erange ? ERANGE : saved_errno; break;
+    /* _UNDERFLOW: reported to the handler only; x64 UCRT pow sets ERANGE when the program has no handler (Win11
+     * 26100: pow(2, -1075) ERANGE; with a handler that returns 0 errno stays, Wine's ucrtbase misc.c) */
+    case 4: errno = underflow_erange && !fn ? ERANGE : saved_errno; break;
     default: break;
     }
     return ex.retval;
@@ -933,16 +936,16 @@ static double math_check2(const char *name, double x, double y, double r, int sa
     if (r != 0.0 && isfinite(r) && errno == ERANGE && saved != ERANGE) errno = saved;
     return r;
 }
-#define M1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r = n(x); return math_check1(#n, x, r, s); }
-#define M1_NAN_EDOM(n) static CDECL double tt_m_##n(double x) { int s = errno; if (isnan(x)) { errno = EDOM; return n(x); } double r = n(x); return math_check1(#n, x, r, s); }
+#define M1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return math_check1(#n, x, r, s); }
+#define M1_NAN_EDOM(n) static CDECL double tt_m_##n(double x) { int s = errno; if (isnan(x)) { errno = EDOM; return n(x); } double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return math_check1(#n, x, r, s); }
 /* C99 functions: errno (the host's EDOM and ERANGE, not for an underflow), no _matherr */
-#define MC1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r = n(x); if (r == 0.0 && errno == ERANGE) errno = s; return r; }
-#define M2(n) static CDECL double tt_m_##n(double x, double y) { int s = errno; double r = n(x, y); return math_check2(#n, x, y, r, s); }
-#define M1F(n) static CDECL float tt_m_##n(float x) { int s = errno; float r = n(x); return (float)math_check1(#n, (double)x, (double)r, s); }
-#define M2F(n) static CDECL float tt_m_##n(float x, float y) { int s = errno; float r = n(x, y); return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
+#define MC1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } if (r == 0.0 && errno == ERANGE) errno = s; return r; }
+#define M2(n) static CDECL double tt_m_##n(double x, double y) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x), p.in(y))); } return math_check2(#n, x, y, r, s); }
+#define M1F(n) static CDECL float tt_m_##n(float x) { int s = errno; float r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return (float)math_check1(#n, (double)x, (double)r, s); }
+#define M2F(n) static CDECL float tt_m_##n(float x, float y) { int s = errno; float r; { X87LibmPrecision p; r = p.out(n(p.in(x), p.in(y))); } return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
 M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1_NAN_EDOM(atan) M1(sinh) M1(cosh) M1_NAN_EDOM(tanh) M1(asinh) MC1(acosh) MC1(atanh)
 M1_NAN_EDOM(exp) MC1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) MC1(log1p) M1(sqrt) M1(cbrt) M1(floor) M1(ceil) M1(round) M1(trunc)
-static CDECL double ucrt_m_exp(double x) { int s = errno; double r = exp(x); return math_check1("exp", x, r, s); }
+static CDECL double ucrt_m_exp(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(exp(p.in(x))); } return math_check1("exp", x, r, s); }
 M1(fabs) M1(nearbyint) M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
 /* Signed two52/two23 with volatile barrier avoids GCC's -fno-rounding-math fabs+copysign rewrite */
 static CDECL double tt_m_rint(double x)
@@ -1028,8 +1031,8 @@ static CDECL int tt__set_FMA3_enable(int flag)
     return v;
 }
 #endif
-static CDECL double tt_fma(double a, double b, double c) { return fma(a, b, c); }
-static CDECL float tt_fmaf(float a, float b, float c) { return fmaf(a, b, c); }
+static CDECL double tt_fma(double a, double b, double c) { X87LibmPrecision p; return p.out(fma(p.in(a), p.in(b), p.in(c))); }
+static CDECL float tt_fmaf(float a, float b, float c) { X87LibmPrecision p; return p.out(fmaf(p.in(a), p.in(b), p.in(c))); }
 static CDECL LONG tt_lround(double x) { return (LONG)lround(x); }
 static CDECL LONG tt_lrint(double x) { return (LONG)lrint(x); }
 static CDECL long long tt_llround(double x) { return llround(x); }
@@ -1038,8 +1041,8 @@ static CDECL LONG tt_lroundf(float x) { return (LONG)lroundf(x); }
 static CDECL LONG tt_lrintf(float x) { return (LONG)lrintf(x); }
 static CDECL double tt__copysign(double x, double y) { return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { return -x; }
-static CDECL double tt__hypot(double x, double y) { return hypot(x, y); }
-static CDECL float tt__hypotf(float x, float y) { return hypotf(x, y); }
+static CDECL double tt__hypot(double x, double y) { X87LibmPrecision p; return p.out(hypot(p.in(x), p.in(y))); }
+static CDECL float tt__hypotf(float x, float y) { X87LibmPrecision p; return p.out(hypotf(p.in(x), p.in(y))); }
 static CDECL double tt__logb(double x) { int s = errno; double r = logb(x); return math_check1("_logb", x, r, s); }
 static CDECL double tt__nextafter(double x, double y) { return nextafter(x, y); }
 static CDECL int tt__fdclass(float x);
@@ -1101,15 +1104,15 @@ static CDECL ULONG tt__lrotl(ULONG v, int s) { s &= 31; return (v << s) | (v >> 
 static CDECL ULONG tt__lrotr(ULONG v, int s) { s &= 31; return (v >> s) | (v << ((32 - s) & 31)); }
 static CDECL uint64_t tt__rotr64(uint64_t v, int s) { s &= 63; return (v >> s) | (v << ((64 - s) & 63)); }
 struct crt_complex { double x, y; };
-static CDECL double tt__cabs(crt_complex z) { return hypot(z.x, z.y); }
+static CDECL double tt__cabs(crt_complex z) { X87LibmPrecision p; z = p.in(z); return p.out(hypot(z.x, z.y)); }
 /* Bessel functions: the C library's, EDOM for the second kind at x < 0 (and NaN) */
-static CDECL double tt__j0(double x) { return j0(x); }
-static CDECL double tt__j1(double x) { return j1(x); }
-static CDECL double tt__jn(int n, double x) { return jn(n, x); }
+static CDECL double tt__j0(double x) { X87LibmPrecision p; return p.out(j0(p.in(x))); }
+static CDECL double tt__j1(double x) { X87LibmPrecision p; return p.out(j1(p.in(x))); }
+static CDECL double tt__jn(int n, double x) { X87LibmPrecision p; return p.out(jn(p.in(n), p.in(x))); }
 static double bessel2(double x, double r) { if (!(x >= 0)) { errno = EDOM; return NAN; } return r; }
-static CDECL double tt__y0(double x) { return bessel2(x, y0(x)); }
-static CDECL double tt__y1(double x) { return bessel2(x, y1(x)); }
-static CDECL double tt__yn(int n, double x) { return bessel2(x, yn(n, x)); }
+static CDECL double tt__y0(double x) { X87LibmPrecision p; return bessel2(x, p.out(y0(p.in(x)))); }
+static CDECL double tt__y1(double x) { X87LibmPrecision p; return bessel2(x, p.out(y1(p.in(x)))); }
+static CDECL double tt__yn(int n, double x) { X87LibmPrecision p; return bessel2(x, p.out(yn(p.in(n), p.in(x)))); }
 /* the _s searches: the comparison gets the context first; NULL arguments are invalid parameters */
 typedef int (CDECL *cmp_ctx_fn)(void *, const void *, const void *);
 TT_SEH_PASS_API(void *, tt_bsearch_s, (const void *k, const void *b, size_t n, size_t sz, cmp_ctx_fn f, void *ctx))

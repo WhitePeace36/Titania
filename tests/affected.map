@@ -2962,3 +2962,10 @@ src/mfsource.cpp          ^(mfplat|wave_1064_audit38_audio_media)\b
 src/mftransform.cpp       ^(mfsession|wave_1064_audit38_audio_media)\b
 src/xaudio2_fx.cpp        ^(xaudio2|wave_1064_audit38_audio_media)\b
 src/xaudio2_hrtf.cpp      ^(xaudio2|wave_1064_audit38_audio_media)\b
+tests/wave_1057_wine_conf_crt.c ^wave_1057_wine_conf_crt\b
+src/crt_x87.h             ^(crt|crtext|crtconf|p3_crt_456|wave_945|wave_1057_wine_conf_crt)\b
+src/msvcrt.cpp            ^(crtext|crtconf|wave_945|wave_1057_wine_conf_crt)\b
+src/msvcrt_io.cpp         ^(crtext|wave_1057_wine_conf_crt)\b
+src/msvcrt_fenv.cpp       ^(crt|crtconf|p3_crt_456|wave_1057_wine_conf_crt)\b
+src/msvcrt_math32.cpp     ^(crt|wave_1057_wine_conf_crt)\b
+src/crt_c99.cpp           ^(crt|crtext|crtconf|wave_945|wave_1057_wine_conf_crt)\b

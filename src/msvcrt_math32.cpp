@@ -7,6 +7,7 @@
  */
 #ifndef __x86_64__
 #include "titania.h"
+#include "crt_x87.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -29,8 +30,8 @@ extern "C" {
 /* libm through local cdecl wrappers: a direct `call acos` from asm is a text relocation against libm in the
  * position-independent binary (27 of them made build32/titania TEXTREL: refused by SELinux execmod, PaX and
  * -z text hosts); the compiler calls libm from the wrappers through the PLT */
-#define M_UNARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x) { return fn(x); }
-#define M_BINARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x, double y) { return fn(x, y); }
+#define M_UNARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x) { X87LibmPrecision p; return p.out(fn(p.in(x))); }
+#define M_BINARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x, double y) { X87LibmPrecision p; return p.out(fn(p.in(x), p.in(y))); }
 M_UNARY(acos) M_UNARY(asin) M_UNARY(atan) M_UNARY(cos) M_UNARY(cosh) M_UNARY(exp) M_UNARY(log) M_UNARY(log10)
 M_UNARY(sin) M_UNARY(sinh) M_UNARY(sqrt) M_UNARY(tan) M_UNARY(tanh) M_BINARY(atan2) M_BINARY(fmod) M_BINARY(pow)
 /* x87: pop the operands into a cdecl frame, call libm, the result is already in ST(0) */
@@ -59,8 +60,8 @@ SSE_UNARY(tt__libm_sse2_log10_precise, tt_m_log10) SSE_UNARY(tt__libm_sse2_sin_p
 SSE_BINARY(tt__libm_sse2_pow_precise, tt_m_pow)
 /* msvcrt.dll's __libm_sse2_xxx (compilers with /arch:SSE2 call them for the CRT's math): the same XMM0 (atan2, pow:
  * XMM0, XMM1) in, XMM0 out convention; the f forms take and return floats in the low lane */
-#define MF_UNARY(fn) static __attribute__((used, noinline)) float tt_m_##fn(float x) { return fn(x); }
-#define MF_BINARY(fn) static __attribute__((used, noinline)) float tt_m_##fn(float x, float y) { return fn(x, y); }
+#define MF_UNARY(fn) static __attribute__((used, noinline)) float tt_m_##fn(float x) { X87LibmPrecision p; return p.out(fn(p.in(x))); }
+#define MF_BINARY(fn) static __attribute__((used, noinline)) float tt_m_##fn(float x, float y) { X87LibmPrecision p; return p.out(fn(p.in(x), p.in(y))); }
 MF_UNARY(acosf) MF_UNARY(asinf) MF_UNARY(atanf) MF_UNARY(cosf) MF_UNARY(expf) MF_UNARY(logf) MF_UNARY(log10f)
 MF_UNARY(sinf) MF_UNARY(tanf) MF_BINARY(powf)
 #define SSEF_UNARY(name, fn) \
