@@ -97,8 +97,8 @@ struct act_frame { actctx *ctx; ULONG_PTR cookie; RTL_ACTCTX_FRAME_ rtl; RTL_ACT
 #define ACTCTX_MAGIC 0x58544341u   /* "ACTX" */
 /* one per thread (act_own), and one per fiber CreateFiber made, as on Windows: act_cur is the running fiber's, NULL
  * for the thread's own (bug: a fiber's activations stayed active in the fiber switched to) */
-#define ACT_FRAMES 64
-struct act_state { act_frame *stack; int depth; ACTCTX_STACK_ teb; };   /* stack: allocated by the first activation, which few threads and fibers make */
+#define ACT_FRAMES_MAX 4096   /* Windows: unbounded; a cap keeps a loop that never deactivates from eating the heap */
+struct act_state { act_frame *stack; int depth, cap; ACTCTX_STACK_ teb; };   /* stack: allocated by the first activation, which few threads and fibers make; grows */
 static __thread act_state act_own, *act_cur, *act_thread_heap;
 static inline act_state &act(void) { return act_cur ? *act_cur : act_own; }
 #define act_stack (act().stack)
@@ -112,14 +112,49 @@ static void act_publish(void)
     act_teb.FrameListCache.Flink = act_teb.FrameListCache.Blink = &act_teb.FrameListCache;
     TEB_ACT_STACK = &act_teb;
 }
+static void ctx_release(actctx *c);
+static ULONG_PTR next_cookie = 0x1000;
+/* pushes c (the frame takes its reference) on the running stack; its cookie, 0 when there is no room (c released) */
+static ULONG_PTR act_push(actctx *c)
+{
+    act_state &s = act();
+    if (s.depth == s.cap) {
+        int ncap = s.cap ? s.cap * 2 : 16;
+        act_frame *n = ncap <= ACT_FRAMES_MAX ? (act_frame *)malloc((size_t)ncap * sizeof *n) : nullptr;
+        if (!n) { ctx_release(c); return 0; }
+        /* the frames' own rtl move: rebase the chain's pointers to them (a caller's UnsafeFast frame stays, its Previous is rebased) */
+        uintptr_t lo = (uintptr_t)s.stack, hi = lo + (size_t)s.depth * sizeof *n;
+        auto rebase = [&](RTL_ACTCTX_FRAME_ *f) {
+            uintptr_t a = (uintptr_t)f;
+            return a >= lo && a < hi ? (RTL_ACTCTX_FRAME_ *)((uintptr_t)n + (a - lo)) : f;
+        };
+        for (int i = 0; i < s.depth; i++) {
+            n[i] = s.stack[i];
+            n[i].rtl.Previous = rebase(n[i].rtl.Previous);
+            RTL_ACTCTX_FRAME_ *own = rebase(n[i].shown), *prev = nullptr;
+            NTSTATUS st = 0;
+            if (own != n[i].shown) n[i].shown = own;
+            else if (tt_probe_read_val(&own->Previous, &prev, &st) && rebase(prev) != prev)   /* a caller's frame */
+                tt_probe_write_val(&own->Previous, rebase(prev), &st);
+        }
+        free(s.stack);
+        s.stack = n; s.cap = ncap;
+    }
+    ULONG_PTR k;
+    while (!(k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED))) {}   /* 0: no cookie (a wrap on i386) */
+    act_frame &f = s.stack[s.depth];
+    f = { c, k, { s.depth ? s.stack[s.depth - 1].shown : nullptr, c, 8 /* heap allocated: not a caller's frame */ }, nullptr };
+    f.shown = &f.rtl;
+    s.depth++;
+    act_publish();
+    return k;
+}
 /* loader.cpp, at a thread's start and end: every thread has the (empty) stack from its start, as on Windows, where
  * code reads ActivationContextStackPointer->ActiveFrame without a check; the block lives in the thread's TLS, so
  * the TEB stops pointing at it when the thread ends */
 static WINAPI void tt_RtlFreeThreadActivationContextStack(void);
-static void ctx_release(actctx *c);
 void *tt_actctx_fiber_new(void);
 void tt_actctx_fiber_free(void *state);
-static ULONG_PTR next_cookie = 0x1000;
 static pthread_mutex_t inherit_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t inherit_count = 0;
 static std::unordered_map<uint64_t, actctx *> &inherit_map()
@@ -168,14 +203,7 @@ void tt_actctx_thread_init(void)
     auto it = m.find(t->serial);
     if (it != m.end()) { c = it->second; m.erase(it); __atomic_sub_fetch(&inherit_count, 1, __ATOMIC_RELEASE); }
     pthread_mutex_unlock(&inherit_lock);
-    if (!c) return;
-    if (!act_stack) act_stack = (act_frame *)calloc(ACT_FRAMES, sizeof(act_frame));
-    if (!act_stack || act_depth >= ACT_FRAMES) { ctx_release(c); return; }
-    ULONG_PTR k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
-    act_stack[act_depth] = { c, k, { act_depth ? act_stack[act_depth - 1].shown : nullptr, c, 8 }, nullptr };
-    act_stack[act_depth].shown = &act_stack[act_depth].rtl;
-    act_depth++;
-    act_publish();
+    if (c) act_push(c);
 }
 void tt_actctx_thread_exit(void)
 {
@@ -190,6 +218,7 @@ void tt_actctx_thread_exit(void)
     TEB_ACT_STACK = nullptr;
     free(act_own.stack);
     act_own.stack = nullptr;
+    act_own.cap = 0;
 }
 /* fiber.cpp */
 void *tt_actctx_fiber_new(void)
@@ -211,6 +240,7 @@ void *tt_actctx_fiber_promote(void)
     if (!s) return nullptr;
     s->stack = act_own.stack;
     s->depth = act_own.depth;
+    s->cap = act_own.cap;
     s->teb = act_own.teb;
     s->teb.FrameListCache.Flink = s->teb.FrameListCache.Blink = &s->teb.FrameListCache;
     memset(&act_own, 0, sizeof act_own);
@@ -1748,15 +1778,11 @@ static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
     if (!cookie) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(cookie, sizeof *cookie)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     actctx *c = ctx_ref(h);   /* NULL activates the process default (no context); the frame's reference */
-    if (h && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!act_stack) act_stack = (act_frame *)calloc(ACT_FRAMES, sizeof(act_frame));
-    if (!act_stack || act_depth >= ACT_FRAMES) { ctx_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    ULONG_PTR k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
-    act_stack[act_depth] = { c, k, { act_depth ? act_stack[act_depth - 1].shown : nullptr, c, 8 /* heap allocated: not a caller's frame */ }, nullptr };
-    act_stack[act_depth].shown = &act_stack[act_depth].rtl;
-    act_depth++;
-    act_publish();
+    if (h && !c) { *cookie = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* a caller that ignores the FALSE and deactivates its cookie finds 0 there (a no-op), not stack garbage */
+    ULONG_PTR k = act_push(c);
     *cookie = k;
+    if (!k) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);

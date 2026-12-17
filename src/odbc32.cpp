@@ -3778,6 +3778,10 @@ static WINAPI BOOL tt_SQLConfigDataSourceW(HWND hwndParent, WORD fRequest, LPCWS
         DWORD err = 0;
         tt_module *mod = tt_load_library(dll_u8.c_str(), &err);
         if (mod) {
+            tt_process_attach_module(mod);   /* the driver's setup DLL is native: its DllMain runs, as under LoadLibrary */
+            if (mod->init_failed) { tt_free_library(mod->base); mod = nullptr; }
+        }
+        if (mod) {
             inst_set_config_mode(req_mode);
             BOOL res = FALSE;
             auto pW = reinterpret_cast<BOOL (WINAPI *)(HWND, WORD, LPCWSTR, LPCWSTR)>(tt_get_proc_address(mod, "ConfigDSNW", 0));

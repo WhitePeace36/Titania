@@ -911,17 +911,25 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
         if (dlen + 5 > sizeof dll) return NULL;
         memcpy(dll, fwd, dlen);
         memcpy(dll + dlen, ".dll", 5);
-        tt_module *tm = tt_load_library(dll, NULL);
-        if (!tm) return NULL;
         const char *sym = dot + 1;
+        WORD ord = 0;
         if (sym[0] == '#') {
             if (sym[1] < '0' || sym[1] > '9') return NULL;
             char *endp = NULL;
             unsigned long o = strtoul(sym + 1, &endp, 10);
             if (!endp || *endp || !o || o > 0xFFFFu) return NULL;
-            return (FARPROC)tt_get_proc_address(tm, NULL, (WORD)o);
+            ord = (WORD)o;
         }
-        return (FARPROC)tt_get_proc_address(tm, sym, 0);
+        /* a loaded target (API sets resolved) takes no new reference (one per call leaked); a first use loads it like
+         * LoadLibrary, so its DllMain and TLS callbacks run (the manual image cannot own that one reference) */
+        DWORD le = tt_get_last_error();
+        HMODULE th = u8_GetModuleHandle(dll);
+        if (!th) { tt_set_last_error(le); th = u8_LoadLibrary(dll); }
+        if (!th) return NULL;
+        tt::ScopedLock l(tt_loader_lock);   /* pins a native target against a concurrent FreeLibrary, as gpa_slow */
+        tt_module *tm = tt::find_module_by_addr_locked(th);
+        if (!tm) return NULL;
+        return (FARPROC)(ord ? tt_get_proc_address(tm, NULL, ord) : tt_get_proc_address(tm, sym, 0));
     }
     if (f_rva >= img_size) return NULL;
     return (FARPROC)(base + f_rva);
@@ -1282,6 +1290,13 @@ static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
         return nullptr;
     if ((uintptr_t)proc >> 16) tt_log("delay load failed: %s!%s\n", dll ? dll : "(null)", proc);
     else tt_log("delay load failed: %s!#%u\n", dll ? dll : "(null)", (unsigned)(uintptr_t)proc);
+#ifndef __x86_64__
+    /* i386: the program calls this as the real stdcall import; a stub that pops its argument bytes (ret N, as
+     * resolve_imports' stubs) keeps ESP balanced, delay_failed_proc would pop none */
+    char ord[8];
+    const char *fn = (uintptr_t)proc >> 16 ? proc : (snprintf(ord, sizeof ord, "#%u", (unsigned)(uintptr_t)proc), ord);
+    if (void *s = make_stub(dll ? dll : "?", fn)) return s;
+#endif
     return (void *)delay_failed_proc;
 }
 static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, delay_hook_t dll_hook, delay_sys_hook_t sys_hook, void **thunk, ULONG flags)

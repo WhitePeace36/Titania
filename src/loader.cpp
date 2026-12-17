@@ -4582,7 +4582,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 pre = 193;
             }
             if (pre) ierr = pre;
-            if (pre || (!skip_imports && !resolve_imports(m, &ierr))) {
+            bool failed = pre || (!skip_imports && !resolve_imports(m, &ierr));
+            /* before protect_sections: AddressOfIndex may lie in a read-only section; unresolved imports: no TLS
+             * callbacks either. No static TLS slot left: the load fails, its TLS would alias the program's block */
+            if (!failed && !skip_imports && !tls_register(m)) { ierr = 8 /* ERROR_NOT_ENOUGH_MEMORY */; failed = true; }
+            if (failed) {
                 extern void tt_share_image_remove(const void *key);
                 tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);
@@ -4590,6 +4594,8 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 drop_refs_to(m);   /* a cycle member it loaded (B in A->B->A) recorded m in its import_deps */
                 for (int i = 0; i < m->nfwd_deps; i++) release_module(m->fwd_deps[i]);
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
+                for (int i = 0; i < m->nimport_deps; i++) release_module(m->import_deps[i]);   /* (resolve_imports succeeded) */
+                free(m->import_deps); m->import_deps = NULL; m->nimport_deps = 0;
                 tt_memory_unregister(m->base);
                 tt_vm_unmap(m->base, m->size);
                 if (m->ldr) free(m->ldr->DdagNode);
@@ -4599,7 +4605,6 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 module_free(m);
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
-            if (!skip_imports) tls_register(m);   /* before protect_sections: AddressOfIndex may lie in a read-only section; unresolved imports: no TLS callbacks either */
             protect_sections(m);
             notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
@@ -5958,10 +5963,10 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
  * __declspec(thread) accesses with a hardcoded slot 0 (no _tls_index load), and its imports are
  * set up before it. DLLs take indexes from 1. */
 static void tls_alloc_for_thread_locked(tt_thread *t);
-void tt_loader::tls_register(tt_module *m)
+bool tt_loader::tls_register(tt_module *m)
 {
     const IMAGE_DATA_DIRECTORY *td = pe_dir(m->base, DIR_TLS);
-    if (!td->Size) return;
+    if (!td->Size) return true;
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)rva(m, td->VirtualAddress));
     m->tls_dir = tls;
     m->tls_raw_start = (uintptr_t)tls->StartAddressOfRawData;
@@ -5974,7 +5979,9 @@ void tt_loader::tls_register(tt_module *m)
     else {
         int free_slot = -1;   /* a slot an unloaded DLL left */
         for (int i = 1; i < tls_module_count && free_slot < 0; i++) if (!tls_modules[i]) free_slot = i;
-        if (free_slot < 0 && tls_module_count >= 64) { pthread_mutex_unlock(&tls_lock); tt_log("too many TLS modules\n"); return; }
+        /* shortcut: hard 64-slot cap (Windows grows the array); upgrade to a growable per-thread array (republished in
+         * TEB.ThreadLocalStoragePointer, old arrays kept) when a real program needs more than 63 TLS DLLs */
+        if (free_slot < 0 && tls_module_count >= 64) { pthread_mutex_unlock(&tls_lock); tt_log("%s: too many TLS modules\n", m->name); return false; }
         m->tls_index = free_slot >= 0 ? free_slot : tls_module_count++;
     }
     tls_modules[m->tls_index] = m;
@@ -5985,6 +5992,7 @@ void tt_loader::tls_register(tt_module *m)
     for (tt_thread *t = tt_threads; t; t = t->next) tls_alloc_for_thread_locked(t);
     pthread_mutex_unlock(&tt_threads_lock);
     pthread_mutex_unlock(&tls_lock);
+    return true;
 }
 
 /* every registered module's block (slot 0 may be filled after later ones); tls_lock held */
