@@ -177,7 +177,7 @@ static void test_path(void)
     memset(&fd, 0, sizeof fd);
     CHECK(IShellLinkW_GetPath(sl, b, MAX_PATH, &fd, 0) == S_OK && !_wcsicmp(b, self));
     CHECK(fd.dwFileAttributes != 0 && !_wcsicmp(fd.cFileName, L"shelllink.exe") && fd.nFileSizeLow > 1000);
-    CHECK(IShellLinkW_GetPath(sl, b, 4, NULL, 0) == S_OK && wcslen(b) == 3);   /* truncated */
+    CHECK(IShellLinkW_GetPath(sl, b, 4, NULL, 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && wcslen(b) == 3);   /* truncated (Win11) */
 
     /* "C:\dir\program" without .exe names the program */
     WCHAR noext[MAX_PATH];

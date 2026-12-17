@@ -226,7 +226,8 @@ std::vector<sockaddr_storage> tt_net::dns_servers()
     fclose(f);
     return out;
 }
-uint64_t tt_net::luid_of(const ifc &i) { return ((uint64_t)i.iftype << 48) | ((uint64_t)(i.index & 0xFFFFFF) << 24); }
+/* NET_LUID: IfType and NetLuidIndex (the interface index; the loopback pseudo-interface is 0 on Windows: "loopback_0") */
+uint64_t tt_net::luid_of(const ifc &i) { return ((uint64_t)i.iftype << 48) | ((uint64_t)(i.iftype == 24 ? 0 : i.index & 0xFFFFFF) << 24); }
 IP_GUID tt_net::guid_of(const std::string &name)   /* stable per interface name */
 {
     IP_GUID g; tt_fp::adapter_guid(name, &g);   /* the same in WMI (Win32_NetworkAdapter GUID) */
@@ -717,21 +718,24 @@ static WINAPI DWORD tt_ConvertInterfaceLuidToNameA(const ULONG64 *luid, char *na
     ULONG64 lval = 0; memcpy(&lval, luid, sizeof lval);
     std::string nm = luid_name(lval);
     if (!name && len) return ERR_INVALID_PARAMETER;
-    if (len < nm.size() + 1) return ERR_NOT_ENOUGH_MEMORY;
-    if (!tt_mem_writable(name, nm.size() + 1)) return ERR_INVALID_PARAMETER;
-    memcpy(name, nm.c_str(), nm.size() + 1);
-    return NO_ERROR_;
+    size_t n = std::min(nm.size(), len ? (size_t)len - 1 : 0);   /* Windows: a short buffer gets what fits */
+    if (len && !tt_mem_writable(name, n + 1)) return ERR_INVALID_PARAMETER;
+    if (len) { memcpy(name, nm.c_str(), n); name[n] = 0; }
+    return n < nm.size() ? ERR_NOT_ENOUGH_MEMORY : NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToNameW(const ULONG64 *luid, WCHAR *name, SIZE_T len)
 {
     if (!luid || !name || !tt_mem_readable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
     ULONG64 lval = 0; memcpy(&lval, luid, sizeof lval);
     std::string nm = luid_name(lval);
-    int need = tt_utf8_to_utf16(nm.c_str(), -1, nullptr, 0);
-    if (need < 1 || len < (SIZE_T)need) return ERR_NOT_ENOUGH_MEMORY;
-    if (!tt_mem_writable(name, (size_t)need * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
-    tt_utf8_to_utf16(nm.c_str(), -1, name, need);
-    return NO_ERROR_;
+    /* the name is ASCII; Windows: a short buffer gets what fits (NUL-terminated) */
+    size_t n = std::min(nm.size(), len ? (size_t)len - 1 : 0);
+    if (len) {
+        if (!tt_mem_writable(name, (n + 1) * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
+        for (size_t k = 0; k < n; k++) name[k] = (WCHAR)(unsigned char)nm[k];
+        name[n] = 0;
+    }
+    return n < nm.size() ? ERR_NOT_ENOUGH_MEMORY : NO_ERROR_;
 }
 static DWORD match_if_name(const char *name, ULONG64 *luid)
 {

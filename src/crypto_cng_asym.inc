@@ -1400,6 +1400,7 @@ static WINAPI NTSTATUS_ tt_BCryptSignHash(void *key, void *pad, BYTE *in, ULONG 
     if (!k) st = ST_INVALID_HANDLE;
     else if (k->kind == AK_ECDH || k->kind == AK_DH) st = ST_NOT_SUPPORTED;
     else if (!k->finalized) st = ST_INVALID_PARAMETER;   /* signing with a key pair not finalized yet (Windows 11) */
+    else if (k->kind == AK_ECDSA && !cbin) st = ST_INVALID_PARAMETER;   /* an empty hash, even for the size query (Win11) */
     else {
         ULONG need = sig_len(k.get());
         *res = need;

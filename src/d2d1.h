@@ -279,8 +279,9 @@ void path_arc(Figure &f, Pt from, const D2D1_ARC_SEGMENT &a);   /* appends Bezie
 
 /* flattened outlines */
 struct Poly { std::vector<Pt> p; bool closed = false, filled = true; };
-/* max_points: stops soon after that many (for callers that refuse more) */
-void flatten(const Path &p, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points = SIZE_MAX);
+/* max_points: stops soon after that many (for callers that refuse more); pow2: Beziers split in halves
+ * until within tol, as Direct2D's ComputeArea and Simplify do */
+void flatten(const Path &p, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points = SIZE_MAX, bool pow2 = false);
 
 /* boolean operations (src/d2d1_clip.cpp). The result: closed loops that do not cross themselves or each other,
  * counterclockwise (y points down), holes clockwise, so both fill modes give the same area. D2DERR_BAD_NUMBER: a point is not

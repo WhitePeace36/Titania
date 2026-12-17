@@ -3806,7 +3806,8 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
     }
     *dst = 0;
     *env = b;
-    return TRUE;
+    /* Win11 leaves ERROR_ENVVAR_NOT_FOUND from its internal variable lookups on success */
+    return set_error_ret(203 /* ERROR_ENVVAR_NOT_FOUND */, TRUE);
 }
 static WINAPI BOOL tt_DestroyEnvironmentBlock(void *env)
 {

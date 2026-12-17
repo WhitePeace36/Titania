@@ -281,8 +281,9 @@ static void test_property_keys(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(PSGetPropertyKeyFromName(L"System.NoSuch.Property", &pk) == TYPE_E_ELEMENTNOTFOUND);
 
-    /* Case-insensitive lookup + reverse lookup */
-    CHECK(PSGetPropertyKeyFromName(L"system.appusermodel.id", &pk) == S_OK);
+    /* Case-sensitive lookup (Win11: a wrong case is not found) + reverse lookup */
+    CHECK(PSGetPropertyKeyFromName(L"system.appusermodel.id", &pk) == TYPE_E_ELEMENTNOTFOUND);
+    CHECK(PSGetPropertyKeyFromName(L"System.AppUserModel.ID", &pk) == S_OK);
     CHECK(IsEqualPropertyKey(pk, PKEY_AppUserModel_ID));
     WCHAR *name = NULL;
     CHECK(PSGetNameFromPropertyKey(&pk, &name) == S_OK && name && !wcscmp(name, L"System.AppUserModel.ID"));

@@ -153,7 +153,7 @@ static void simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, fl
     }
     out.back() = p3;
 }
-void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points)
+void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points, bool pow2)
 {
     if (!(tol > 0)) tol = 0.25f;
     size_t total = 0;   /* in the figures before */
@@ -174,7 +174,9 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                 if (i + 2 >= f.pts.size()) break;
                 Pt a = apply(m, f.pts[i]), b = apply(m, f.pts[i + 1]);
                 end = apply(m, f.pts[i + 2]);
-                if (!unstroked) flatten_bezier(cur.p, last, a, b, end, tol);
+                if (unstroked) {}
+                else if (pow2) simplify_bezier(cur.p, last, a, b, end, tol);
+                else flatten_bezier(cur.p, last, a, b, end, tol);
                 i += 3;
             } else {
                 if (i >= f.pts.size()) break;
@@ -854,9 +856,9 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         *contains = polys_contain(polys, core.path.fill_mode == D2D1_FILL_MODE_WINDING, { p.x, p.y }, tol > 0 ? tol : 0.25f);
         return S_OK;
     }
-    static void area(const GeometryImpl &g, const D2D1_MATRIX_3X2_F *xf, float tol, Filled &out)
+    static void area(const GeometryImpl &g, const D2D1_MATRIX_3X2_F *xf, float tol, Filled &out, bool pow2 = false)
     {
-        flatten(g.path, xf ? *xf : IDENTITY, tol, out.polys, false, MAX_CLIP_POINTS);
+        flatten(g.path, xf ? *xf : IDENTITY, tol, out.polys, false, MAX_CLIP_POINTS, pow2);
         out.nonzero = g.path.fill_mode == D2D1_FILL_MODE_WINDING;
     }
     /* the other geometry of a call: it must be one of this factory's, and closed */
@@ -938,7 +940,7 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         if (!area) return E_INVALIDARG;
         Filled a;
         std::vector<Poly> loops;
-        this->area(core, xf, tol, a);
+        this->area(core, xf, tol, a, true);   /* Windows' area: the Simplify flattening */
         /* the fill mode decides what holes and overlaps count; the loops' signed areas add up to the filled area */
         if (!core.simple) {
             HRESULT hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);

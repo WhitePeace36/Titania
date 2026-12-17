@@ -322,12 +322,14 @@ public:
     /* ---- IShellLinkW ---- */
     HRESULT WINAPI GetPath(WCHAR *file, int cch, FIND_DATAW *fd, DWORD flags) override
     {
-        if (!file && cch) return E_INVALIDARG;
+        if (!file || cch <= 0) return E_INVALIDARG;
         tt::ScopedLock g(lock);
         if (fd) memset(fd, 0, sizeof *fd);
         tt_wstr p = (flags & SLGP_RAWPATH) && !l.env_target.empty() ? l.env_target : l.path;
         copy_out(file, cch, p);
         if (l.path.empty()) return S_FALSE;
+        /* Windows: a truncated path is HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+        HRESULT hr = p.size() >= (size_t)cch ? (HRESULT)0x8007007A : S_OK;
         if (fd) {
             size_t sl = l.path.rfind(u'\\');
             copy_out(fd->name, 260, sl == tt_wstr::npos ? l.path : l.path.substr(sl + 1));
@@ -337,7 +339,7 @@ public:
                 fd->size_hi = d.size_hi; fd->size_lo = d.size_lo;
             }
         }
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI GetIDList(void **pidl) override
     {
@@ -487,6 +489,14 @@ public:
         }
         return tt_lnk_build(l);
     }
+    /* Windows reads the header straight into the link: a load that fails keeps what it read of it */
+    void keep_header(const std::vector<uint8_t> &h)
+    {
+        tt::ScopedLock g(lock);
+        if (h.size() >= 0x3C) memcpy(&l.icon_index, h.data() + 0x38, 4);
+        if (h.size() >= 0x40) memcpy(&l.show, h.data() + 0x3C, 4);
+        if (h.size() >= 0x42) memcpy(&l.hotkey, h.data() + 0x40, 2);
+    }
     bool parse(const uint8_t *data, size_t n)
     {
         tt_lnk nl;
@@ -559,11 +569,16 @@ template <class I> ULONG WINAPI TearOff<I>::Release() { return o->Release(); }
 /* ---- IShellLinkA: the W methods with ANSI code page strings ---- */
 HRESULT WINAPI LinkA::GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags)
 {
-    if (!file && cch) return E_INVALIDARG;
+    if (!file || cch <= 0) return E_INVALIDARG;
     WCHAR w[1024];
     FIND_DATAW fw;
     HRESULT hr = o->GetPath(w, 1024, fd ? &fw : nullptr, flags);
     to_a(file, cch, w);
+    if (hr == S_OK) {   /* truncated in the code page: as the W method */
+        char full[2048];
+        to_a(full, sizeof full, w);
+        if (strlen(full) > strlen(file)) hr = (HRESULT)0x8007007A;
+    }
     if (fd) {
         memset(fd, 0, sizeof *fd);
         fd->attrs = fw.attrs; fd->ct = fw.ct; fd->at = fw.at; fd->wt = fw.wt; fd->size_hi = fw.size_hi; fd->size_lo = fw.size_lo;
@@ -710,8 +725,8 @@ HRESULT WINAPI PersistStream::Load(IStream_ *s)
     if (s->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 && s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0)
         r.left = st.cbSize > pos ? st.cbSize - pos : 0;
     if (!r.left) return E_FAIL;   /* an empty stream (or one at its end) is no link: nothing to read */
-    if (!r.take(0x4C)) return r.hr;
-    if (r.at32(0) != 0x4C) return E_FAIL;
+    if (!r.take(0x4C)) { o->keep_header(r.buf); return r.hr; }
+    if (r.at32(0) != 0x4C) { o->keep_header(r.buf); return E_FAIL; }
     DWORD flags = r.at32(20);
     if (flags & LNK_HAS_IDLIST) {
         if (!r.take(2) || !r.take(r.at16(r.buf.size() - 2))) return r.hr;

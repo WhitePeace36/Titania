@@ -83,7 +83,7 @@ static void test_power(void)
     CHECK(r1 == r1_ex);
     CHECK(r2_ex >= 1 && r2_ex <= 8);
     CHECK(r2_ex == 8 ? r1 == 2 : r1 == r2_ex);
-    CHECK(pRoleEx(0) == 0 && pRoleEx(3) == 0);
+    CHECK(pRoleEx(0) == r1 && pRoleEx(3) == r1);   /* Win11: other revisions answer like V1 */
 
     GUID *active = NULL;
     CHECK(pActive(NULL, &active) == ERROR_SUCCESS && active != NULL);

@@ -326,6 +326,7 @@ bool tt_lnk_parse(const uint8_t *d, size_t n, tt_lnk &l)
     l.size = r.u32(52);
     l.icon_index = (int)r.u32(56);
     l.show = (int)r.u32(60);
+    if (l.show != 3 && l.show != 7) l.show = 1;   /* [MS-SHLLINK]: any other show command is SW_SHOWNORMAL */
     l.hotkey = r.u16(64);
     size_t o = 0x4C;
     tt_wstr idpath, lipath;

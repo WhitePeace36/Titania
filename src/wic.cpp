@@ -770,6 +770,8 @@ public:
     }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT st, UINT size, BYTE *buf) override
     {
+        /* Windows: an empty rectangle is invalid for a bitmap (as in Lock; a negative one overflows first) */
+        if (rc && rc->X >= 0 && rc->Y >= 0 && rc->Width >= 0 && rc->Height >= 0 && (!rc->Width || !rc->Height)) return E_INVALIDARG;
         return wic_copy_rect(data, stride, w, h, pf->bpp, rc, st, size, buf);
     }
     HRESULT WINAPI Lock(const WICRect *rc, DWORD flags, IWICBitmapLock_ **out) override

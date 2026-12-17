@@ -1435,7 +1435,8 @@ void pf_apply(PF &f, const PARAFORMAT2_ *p)
     if (m & PFM_OFFSETINDENT) { int left = f.start + f.offset; f.start += p->dxStartIndent; f.offset = left - f.start; }
     if (m & PFM_OFFSET) f.offset = p->dxOffset;
     if (m & PFM_RIGHTINDENT) f.right = p->dxRightIndent;
-    if (m & PFM_ALIGNMENT) f.align = p->wAlignment >= 1 && p->wAlignment <= 4 ? p->wAlignment : (WORD)PFA_LEFT;
+    /* PFA_LEFT..PFA_JUSTIFY and the PFA_FULL_* / PFA_SNAP_GRID values (5..8) are kept as given */
+    if (m & PFM_ALIGNMENT) f.align = p->wAlignment >= 1 && p->wAlignment <= 8 ? p->wAlignment : (WORD)PFA_LEFT;
     if (m & PFM_TABSTOPS) { f.ntabs = (int16_t)std::max<int>(0, std::min<int>(32, p->cTabCount)); for (int i = 0; i < f.ntabs; i++) f.tabs[i] = p->rgxTabs[i] & 0xFFFFFF; }
     if (m & PFM_NUMBERING) f.numbering = p->wNumbering;
     if (m & PFM_RTLPARA) f.effects = (uint16_t)((f.effects & ~0x1) | (p->wEffects & 0x1));
@@ -1522,6 +1523,7 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
         pf_apply(f, p);
         uint16_t i = d.pf_index(f);
         if (pe < d.size()) d.pf[(size_t)pe] = i; else d.end_pf = i;
+        if (!d.size()) e->def_pf = f;   /* Win11: on an empty control it becomes the format later WM_SETTEXT text gets */
     }
     e->modified = true;
     doc_changed(e, false);
@@ -1685,16 +1687,17 @@ int set_selection(re *e, int from, int to)
     if (to < 0) to = -1;
     if (from == 0 && to == -1) { set_sel(e, 0, n + 1); return n + 1; }
     if (from == to && (to < 0 || to > n)) { set_sel(e, n, n); return n; }
-    if (from < 0) {
-        int lo = sel_lo(e), hi = sel_hi(e);
-        if (lo != hi) { if (hi > n) hi--; set_sel(e, hi, hi); }
-        return hi;
+    if (from < 0) {   /* Windows: the selection collapses to its caret end */
+        int c = std::min(e->caret, n);
+        if (sel_lo(e) != sel_hi(e)) set_sel(e, c, c);
+        return c;
     }
     if (to < 0) to = n + 1;
-    if (from > to) std::swap(from, to);
+    bool back = from > to;   /* cpMin > cpMax: the caret goes to cpMax, the start */
+    if (back) std::swap(from, to);
     if (from > n) { set_sel(e, n, n); return n; }
     if (to > n) to = n + 1;
-    set_sel(e, from, to);
+    if (back) set_sel(e, to, from); else set_sel(e, from, to);
     return to;
 }
 
@@ -1763,7 +1766,8 @@ bool do_undo(re *e, bool redo)
     if (e->undo_disabled || e->undo_suspended) return false;
     auto &from = redo ? e->redo : e->undo;
     auto &to = redo ? e->undo : e->redo;
-    if (from.empty()) return redo ? e->last_redo_status : e->last_undo_status;
+    /* msftedit (Win11 RICHEDIT50W): nothing to undo is a failure; riched20 repeats the last result */
+    if (from.empty()) return e->version >= 4 ? false : redo ? e->last_redo_status : e->last_undo_status;
     to.push_back(snapshot(std::move(e->d), e->anchor, e->caret, std::move(e->ole_objs)));
     snapshot s = std::move(from.back());
     from.pop_back();
@@ -1980,7 +1984,7 @@ void mouse_move(re *e, POINT pt)
 int line_index(re *e, int l)
 {
     layout(e);
-    if (l == -1) l = line_of(e, std::min(e->caret, len(e)));
+    if (l < 0) l = line_of(e, std::min(e->caret, len(e)));   /* any negative line: the caret's (Windows) */
     if (l < 0 || l >= (int)e->lines.size()) return -1;
     return e->lines[(size_t)l].start;
 }
@@ -1994,7 +1998,7 @@ int line_length(re *e, int p)
         if (end > L.start && end - 1 < n && (e->d.text[(size_t)end - 1] == u'\r' || e->d.text[(size_t)end - 1] == 0x0B)) end--;
         return std::make_pair(L.start, std::min(end, n));
     };
-    if (p == -1) {
+    if (p < 0) {   /* any negative position works as -1 (Windows) */
         int lo = sel_lo(e), hi = std::min(sel_hi(e), n);
         int l0 = line_of(e, lo), l1 = line_of(e, hi);
         auto a = chars(l0), b = chars(l1);
@@ -2300,20 +2304,18 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             }
         }
         std::u16string s = from_param(e, (const void *)lp);
-        int old_lo = std::min(sel_lo(e), len(e));
-        int old_hi = std::min(sel_hi(e), len(e));
-        long room = (e->limit >= 0) ? std::max<long>(0, e->limit - (len(e) - (old_hi - old_lo))) : (long)s.size();
+        /* Win11: the text limit binds typing only; inserted text goes in whole and raises it (as WM_SETTEXT) */
         if (wp) {
-            insert_text(e, s, true, false, true);
+            insert_text(e, s, true, false, false);
         } else {
             std::vector<re_ole_item> dead;
             re_ole_clear_undo(e, &dead);
-            insert_text(e, s, false, false, true);
+            insert_text(e, s, false, false, false);
             re_ole_release_items(dead);
         }
-        int inserted = std::max(0, e->caret - old_lo);
-        /* Win32 EM_REPLACESEL returns the un-normalized input length when not truncated by EM_LIMITTEXT. */
-        return (LRESULT)((e->limit >= 0 && (long)s.size() > room) ? inserted : (int)s.size());
+        if (e->dead) return 0;
+        if (e->limit >= 0 && len(e) > e->limit) e->limit = len(e);
+        return (LRESULT)s.size();   /* the input length, before "\r\n" becomes '\r' */
     }
     case EM_SETTEXTEX_: return set_text_ex(e, (const SETTEXTEX_ *)wp, (const void *)lp);
     case EM_GETTEXTEX_: return get_text_ex(e, (const GETTEXTEX_ *)wp, (void *)lp);

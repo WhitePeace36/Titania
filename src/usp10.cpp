@@ -401,6 +401,9 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
             } else if (strength_of(s[i]) == STRENGTH_STRONG) context = sc[i];
         }
     }
+    /* digits that may be substituted take part in the bidi levels (Windows lays them out at level 2) */
+    if (st && st->fDigitSubstitute)
+        for (int i = 0; i < n && !force; i++) force = sc_numeric(sc[i]);
     /* joiners belong to the text after them (next: the first later character that is neither a
      * joiner nor a space; one backward pass, so runs of joiners stay linear) */
     {
@@ -444,14 +447,16 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
             if (sc[0] == SC_DIACRITICAL)
                 for (int k = 0; k < n && sc[k] == SC_DIACRITICAL; k++) { levels[k] = (levels[k] & 1) ? levels[k] + 1 : levels[k]; strength[k] = STRENGTH_STRONG; }
             /* number separators between digits become part of the number */
-            for (int k = 1; k < n - 1; k++) {
+            for (int k = 1; k < n; k++) {
                 if (!sc_numeric(sc[k - 1]) || !in_set(u"#$%+,-./:\u2212\u2044\u00a0", s[k])) continue;
-                if (sc_numeric(sc[k + 1])) { sc[k] = sc[k + 1]; levels[k] = levels[k - 1]; strength[k] = strength[k - 1]; k++; }
+                if (k + 1 < n && sc_numeric(sc[k + 1])) { sc[k] = sc[k + 1]; levels[k] = levels[k - 1]; strength[k] = strength[k - 1]; k++; }
                 else if (in_set(u"#$%+-/\u2212\u2044", s[k])) {
                     for (int j = k + 1; j < n; j++) {
                         if (sc_numeric(sc[j])) { for (; k < j; k++) { sc[k] = sc[j]; levels[k] = levels[k - 1]; strength[k] = strength[k - 1]; } }
                         else if (s[k] != s[j]) break;
                     }
+                    /* UAX #9 W5: a terminator right after a number ("12.5%") is part of it */
+                    if (!sc_numeric(sc[k]) && u_charDirection(s[k]) == U_EUROPEAN_NUMBER_TERMINATOR) { sc[k] = sc[k - 1]; levels[k] = levels[k - 1]; strength[k] = strength[k - 1]; }
                 }
             }
             {
@@ -501,6 +506,22 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
         }
     }
 
+    if (!have_levels && ctl && ctl->fMergeNeutralItems) {
+        /* one level: neutral and weak characters ("d-e") join the strong text before them, else
+         * after them; numbers keep their script, control characters stay items and end the run */
+        auto strong = [&](int k) { return strength_of(s[k]) == STRENGTH_STRONG; };
+        auto merges = [&](int k) { return sc[k] != SC_CONTROL && !sc_numeric(sc[k]) && !strong(k); };
+        for (int k = n - 1, next = -1; k >= 0; k--) {
+            if (sc[k] == SC_CONTROL) next = -1;
+            else if (strong(k)) next = k;
+            else if (merges(k) && next >= 0) sc[k] = sc[next];
+        }
+        for (int k = 0, prev = -1; k < n; k++) {
+            if (sc[k] == SC_CONTROL) prev = -1;
+            else if (strong(k)) prev = k;
+            else if (merges(k) && prev >= 0) sc[k] = sc[prev];
+        }
+    }
     int idx = 0, cnt = 0, str = 0, layout_rtl = 0;
     std::vector<int> space_end(have_levels ? (size_t)n : 0, -1);
     /* leading spaces take the script of what follows */
@@ -588,11 +609,16 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
 static WINAPI HRESULT tt_ScriptItemizeOpenType(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, const SCRIPT_STATE_ *st,
                                                SCRIPT_ITEM_ *items, ULONG *tags, int *count)
 {
-    return itemize(s, n, max, ctl, st, items, tags, count);
+    if (!tags) return E_INVALIDARG;
+    HRESULT hr = itemize(s, n, max, ctl, st, items, tags, count);
+    if (hr == E_OUTOFMEMORY && count && tt_mem_writable(count, sizeof *count)) *count = 0;   /* Windows: the count is only reset on a full buffer */
+    return hr;
 }
 static WINAPI HRESULT tt_ScriptItemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, const SCRIPT_STATE_ *st, SCRIPT_ITEM_ *items, int *count)
 {
-    return itemize(s, n, max, ctl, st, items, nullptr, count);
+    HRESULT hr = itemize(s, n, max, ctl, st, items, nullptr, count);
+    if (hr < 0 && count && tt_mem_writable(count, sizeof *count)) *count = 0;   /* Windows resets the count on every failure */
+    return hr;
 }
 
 /* UAX #9 rule L2: reverse every run at or above each level, from the highest to the lowest odd one */
@@ -649,10 +675,9 @@ static WINAPI HRESULT tt_ScriptIsComplex(const WCHAR *s, int n, DWORD flags)
         }
         if (!(flags & 1 /* SIC_COMPLEX */)) continue;
         if ((c >= 0x200C && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) return S_OK;
-        if (c < 0x20) continue;
-        int used;
+        int used;   /* control characters too: Windows' control script has fComplex set */
         int sc = char_script(s, i, n, &used);
-        if (sc != SC_CONTROL && sc_complex(sc)) return S_OK;
+        if (sc_complex(sc)) return S_OK;
         i += used - 1;
     }
     return S_FALSE;
@@ -1887,7 +1912,7 @@ static WINAPI HRESULT tt_ScriptBreak(const WCHAR *chars, int n, const SCRIPT_ANA
     UBreakIterator *li = break_it(UBRK_LINE, &tls_breaks->line, u, n);
     for (int i = 0; i < n; i++) {
         WCHAR c = chars[i];
-        la[i].fWhiteSpace = c == 0x20 || c == 0x09 || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F;
+        la[i].fWhiteSpace = c == 0x20 || c == 0xA0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F;
         la[i].fCharStop = ci ? (bool)ubrk_isBoundary(ci, i) : !is_low(c);
     }
     if (wi) {
@@ -1899,6 +1924,8 @@ static WINAPI HRESULT tt_ScriptBreak(const WCHAR *chars, int n, const SCRIPT_ANA
     if (li)
         for (int b = ubrk_first(li); (b = ubrk_next(li)) != UBRK_DONE; )
             if (b > 0 && b < n && !la[b].fWhiteSpace && ubrk_getRuleStatus(li) < UBRK_LINE_HARD) la[b].fSoftBreak = 1;
+    /* Windows' Arabic break engine also offers a break before the run's first character */
+    if (psa->eScript == SC_ARABIC && !la[0].fWhiteSpace) la[0].fSoftBreak = 1;
     /* control characters and a lone second half of a pair are not caret stops in complex runs */
     for (int i = 0; i < n; i++) if (is_low(chars[i]) && i > 0 && is_high(chars[i - 1])) la[i].fCharStop = 0;
     tt_set_last_error(0);
@@ -2174,7 +2201,7 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
         for (ssa_item &it : d->items) tt_ScriptBreak(s + it.first, it.len, &it.a, d->logattr.data() + it.first);
     }
     /* SSA_CLIP: the characters that fit in iReqWidth (whole clusters) */
-    d->out_chars = n;
+    d->out_chars = (flags & SSA_GLYPHS) ? n : 0;   /* Windows counts output characters only for glyphs */
     if ((flags & SSA_CLIP) && (flags & SSA_GLYPHS) && req_width > 0) {
         int x = 0, keep = 0;
         bool done = false;

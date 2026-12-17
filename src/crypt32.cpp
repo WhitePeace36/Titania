@@ -333,6 +333,8 @@ bool parse_element(const BYTE *d, size_t n, size_t *used, ctype *t, cdata **data
 }
 
 /* ================================================================== store contents */
+void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n);
+/* the SHA-1 property; Windows caches it on every context it compares (so CertSaveStore writes it) */
 bool ctx_hash_20(const context *c, BYTE out[20])
 {
     if (c->p) {
@@ -340,6 +342,7 @@ bool ctx_hash_20(const context *c, BYTE out[20])
         for (auto &x : c->p->list) if (x.id == 3 && x.v.size() == 20) { memcpy(out, x.v.data(), 20); return true; }
     }
     memcpy(out, data_sha1(c->d), 20);
+    if (c->p) set_prop_raw(c->p, 3, out, 20);
     return true;
 }
 bool matches_for_add(context *a, context *b)
@@ -459,7 +462,10 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
     store *owner = nullptr;
     bool owner_writable = false;
     bool writable_only = (disp == ADD_REPLACE || disp == ADD_REPLACE_INHERIT || disp == ADD_NEWER || disp == ADD_NEWER_INHERIT);
-    if (disp != ADD_ALWAYS) existing = find_existing_in_store(s0, &probe, &owner, writable_only, &owner_writable);
+    if (disp != ADD_ALWAYS) {
+        existing = find_existing_in_store(s0, &probe, &owner, writable_only, &owner_writable);
+        if (!existing && !loading) tt_set_last_error(E_NOT_FOUND);   /* Windows leaves its search's error on success */
+    }
     store *s = nullptr;
     if (existing) {
         switch (disp) {
@@ -595,7 +601,8 @@ std::vector<context *> all_of(store *s, ctype t)
     std::vector<context *> v;
     if (s->kind != SK_COLLECTION) {
         tt::ScopedLock l(s->lock);
-        for (context *c : s->items) if (c->d->type == t) v.push_back(ctx_addref(c));
+        /* enumeration order (newest first, see enum_next): a saved and reloaded store comes back reversed */
+        for (auto it = s->items.rbegin(); it != s->items.rend(); ++it) if ((*it)->d->type == t) v.push_back(ctx_addref(*it));
         return v;
     }
     std::vector<sibling> sibs;
@@ -1984,6 +1991,7 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
     case 2: if (!(enc & 0x10000)) return fail(E_INVALIDARG_); d = store_pkcs7(s.get()); break;   /* PKCS7 */
     default: return fail(E_INVALIDARG_);                          /* PKCS12: PFXExportCertStoreEx */
     }
+    tt_set_last_error(E_NOT_FOUND);   /* Windows: its context enumeration's end, left on success */
     switch (to) {
     case 1: if (!write_handle((HANDLE)para, d, false)) return FALSE; return TRUE;   /* CERT_STORE_SAVE_TO_FILE */
     case 2: {                                                                        /* MEMORY */

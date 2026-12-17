@@ -587,6 +587,12 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
         }
         return 0;
     }
+    case 12: { /* SystemPowerInformation: legacy idle/thermal fields, no idle detection or thermal throttling here */
+        struct { ULONG MaxIdlenessAllowed, Idleness, TimeRemaining; UCHAR CoolingMode; } spi = {};
+        if (outl < sizeof spi) return (LONG)0xC0000023u;
+        memcpy(out, &spi, sizeof spi);
+        return 0;
+    }
     case 14: case 15: { /* LastWakeTime, LastSleepTime */
         if (!out || outl < 8) return (LONG)0xC0000023u;
         ULONGLONG zero = 0;
@@ -619,6 +625,8 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
 
 static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, void *out, ULONG outl)
 {
+    /* Win11 CallNtPowerInformation: no output buffer for these levels is INVALID_PARAMETER (oracle) */
+    if ((level == 11 || level == 12) && (!out || outl == 0)) return (LONG)0xC000000Du;
     LONG st = tt_NtPowerInformation(level, in, inl, out, outl);
     if (level == 4 || level == 5 || level == 14 || level == 15 || level == 16)
         tt_set_last_error(0);
@@ -882,10 +890,10 @@ static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
 
 static WINAPI int tt_PowerDeterminePlatformRoleEx(ULONG version)
 {
-    if (version != 1 && version != 2) return PlatformRoleUnspecified_;
+    /* Win11 answers every revision other than V2 (0, 3, 99, ~0 too) like V1, never Unspecified */
     pthread_once(&g_role_once, detect_platform_role);
     int role = g_platform_role_v2;
-    if (version == 1 && role == PlatformRoleSlate_) return PlatformRoleMobile_;
+    if (version != 2 && role == PlatformRoleSlate_) return PlatformRoleMobile_;
     return role;
 }
 

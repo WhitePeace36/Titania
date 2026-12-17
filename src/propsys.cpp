@@ -1636,7 +1636,7 @@ static WINAPI HRESULT tt_PSGetPropertyKeyFromName(const WCHAR *name, PROPERTYKEY
     memcpy(pkey, &zero, sizeof zero);
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     for (const auto &e : k_sys_props) {
-        if (!wcsicmp_ascii((const WCHAR *)e.name, name)) {
+        if (!wcscmp_w((const WCHAR *)e.name, name)) {   /* Windows: canonical names are case-sensitive */
             memcpy(pkey, &e.key, sizeof(PROPERTYKEY));
             return S_OK;
         }

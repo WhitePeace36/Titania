@@ -84,11 +84,12 @@ static void test_richedit(void)
     SendMessageW(h, EM_SETSEL, 2, 6);
     CHECK(g_killed == 1 && !IsWindow(h), "EN_SELCHANGE destroy");
 
-    /* EN_MAXTEXT destroys the control inside EM_REPLACESEL */
+    /* EN_MAXTEXT destroys the control inside typing (EM_REPLACESEL ignores the limit on Win11) */
     h = make_re(0);
     SendMessageW(h, EM_EXLIMITTEXT, 0, 3);
+    SendMessageW(h, WM_SETTEXT, 0, (LPARAM)L"abc");
     arm(h, EN_MAXTEXT);
-    SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)L"too long");
+    SendMessageW(h, WM_CHAR, 'x', 1);
     CHECK(g_killed == 1 && !IsWindow(h), "EN_MAXTEXT destroy");
 
     /* the EDITSTREAM callback destroys the control */

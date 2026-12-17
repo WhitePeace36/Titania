@@ -2775,7 +2775,8 @@ static WINAPI ULONG tt_HttpTerminate(ULONG flags, void *reserved)
         pthread_mutex_unlock(&g_mu);
         return ERR_DLL_INIT_FAILED;
     }
-    if (reserved || (flags & ~7u) || !flags) {
+    /* HTTP_DEMAND_CBT (4) is an HttpInitialize-only flag: Win11 HttpTerminate(4) -> 87 */
+    if (reserved || (flags & ~3u) || !flags) {
         pthread_mutex_unlock(&g_mu);
         return ERR_INVALID_PARAMETER;
     }
@@ -3431,8 +3432,10 @@ static WINAPI ULONG tt_HttpQueryUrlGroupProperty(uint64_t group_id, ULONG prop, 
 
     pthread_mutex_lock(&g_mu);
     if (!g_server_init_count) {
+        /* like Set/AddUrl: without server init no group handle is valid (Win11: 6) */
         pthread_mutex_unlock(&g_mu);
-        return ERR_DLL_INIT_FAILED;
+        tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
     }
     HttpUrlGroup *g = find_group_locked(group_id);
     if (!g) {
@@ -3441,7 +3444,6 @@ static WINAPI ULONG tt_HttpQueryUrlGroupProperty(uint64_t group_id, ULONG prop, 
         return ERR_INVALID_PARAMETER;
     }
     bool enabled = g->enabled;
-    bool has_q = (g->queue != nullptr);
     HTTP_TIMEOUT_LIMIT_INFO_ ti = g->timeouts;
     ULONG v503 = g->verbosity_503;
     pthread_mutex_unlock(&g_mu);
@@ -3454,12 +3456,6 @@ static WINAPI ULONG tt_HttpQueryUrlGroupProperty(uint64_t group_id, ULONG prop, 
         si.State = enabled ? 0u : 1u;
         need = sizeof si;
         memcpy(tmp, &si, need);
-    } else if (prop == PropBinding) {
-        HTTP_BINDING_INFO_ bi{};
-        bi.Flags = has_q ? 1u : 0u;
-        bi.RequestQueueHandle = nullptr;
-        need = sizeof bi;
-        memcpy(tmp, &bi, need);
     } else if (prop == PropTimeouts) {
         need = sizeof ti;
         memcpy(tmp, &ti, need);
@@ -3467,7 +3463,7 @@ static WINAPI ULONG tt_HttpQueryUrlGroupProperty(uint64_t group_id, ULONG prop, 
         need = sizeof v503;
         memcpy(tmp, &v503, need);
     } else {
-        return ERR_INVALID_PARAMETER;
+        return ERR_INVALID_PARAMETER;   /* incl. Binding: not a documented query property; Win11 -> 87 */
     }
     if (ret_len) *ret_len = need;
     if (!info || len < need) return ERR_MORE_DATA;
