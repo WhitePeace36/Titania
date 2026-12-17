@@ -530,16 +530,20 @@ static void test_sddl(void)
     SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidA("S-1-1-0", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidA(NULL, &sid) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidW(L"S-1-1-0", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
-    /* malformed strings (bug: "S-1-5" without sub-authority was accepted); "S-2-5-18" is no longer here: Win11 26100
-     * converts any revision and stores it (sweep6 oracle: "S-2-1-0" -> a 12-byte SID ConvertSidToStringSid rejects) */
+    /* malformed strings (bug: "S-1-5" without sub-authority was accepted); "S-2-5-18" and >15 sub-authorities are no
+     * longer here: Win11 26100 converts both into a SID that IsValidSid/ConvertSidToStringSid then reject */
     static const char *const bad[] = { "S-1-5", "WDandmorecharacters", "WD)", "", "S-1-5-18-", "S-1-5--18", "S-1", "XX", "W",
-                                       "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16", " S-1-1-0x", "S-1-+5-18", "S-1-5-18 " };
+                                       " S-1-1-0x", "S-1-+5-18", "S-1-5-18 " };
     for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
         SetLastError(0xdeadbeef);
         BOOL r = ConvertStringSidToSidA(bad[i], &sid);
         if (r || GetLastError() != ERROR_INVALID_SID) printf("  bad sid '%s': %d %lu\n", bad[i], r, GetLastError());
         CHECK(!r && GetLastError() == ERROR_INVALID_SID);
     }
+    sid = NULL;
+    CHECK(ConvertStringSidToSidA("S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16", &sid) && sid &&
+          !IsValidSid(sid) && GetLengthSid(sid) == 8 + 4 * 16);
+    LocalFree(sid);
     /* aliases in any case, hex numbers (bug: "S-0x1-0XC-0x1a" was rejected), 15 sub-authorities */
     static const struct { const char *in, *out; } good[] = {
         { "WD", "S-1-1-0" }, { "wD", "S-1-1-0" }, { "OW", "S-1-3-4" }, { "NU", "S-1-5-2" }, { "SU", "S-1-5-6" }, { "AN", "S-1-5-7" },
@@ -619,7 +623,7 @@ static void test_sddl(void)
         { "D:(A;;GA;;;WD)junk", 1, FALSE, ERROR_INVALID_ACL }, { "D:NO_ACCESS_CONTROL(A;;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL },
         { "D:Q(A;;GA;;;WD)", 1, FALSE, ERROR_INVALID_ACL },
         { "O:SYO:BA", 1, FALSE, ERROR_INVALID_PARAMETER }, { "O:XX", 1, FALSE, ERROR_INVALID_SID }, { "O:WDX", 1, FALSE, ERROR_INVALID_SID },
-        { "O:", 1, FALSE, ERROR_INVALID_SID }, { "X", 1, FALSE, ERROR_INVALID_PARAMETER }, { "o:SY", 1, FALSE, ERROR_INVALID_PARAMETER },
+        { "O:", 1, FALSE, ERROR_NONE_MAPPED }, { "X", 1, FALSE, ERROR_INVALID_PARAMETER }, { "o:SY", 1, FALSE, ERROR_INVALID_PARAMETER },
         { "O:SY G:BA", 1, TRUE },
     };
     for (int i = 0; i < (int)(sizeof cssd / sizeof *cssd); i++) {

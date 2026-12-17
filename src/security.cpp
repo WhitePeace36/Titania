@@ -1387,7 +1387,7 @@ static WINAPI DWORD tt_GetLengthSid(const void *s)
     tt_set_last_error(0);
     if (!s || !tt_mem_readable(s, 8)) return 0;
     BYTE cnt = ((const BYTE *)s)[1];
-    return cnt <= 15 ? 8u + 4u * cnt : 0u;
+    return 8u + 4u * (DWORD)cnt;
 }
 static WINAPI BOOL tt_IsValidSid(const void *s) { if (!sid_readable_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_EqualSid(const void *a, const void *b)
