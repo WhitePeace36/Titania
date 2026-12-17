@@ -1044,9 +1044,10 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         emu_set(r.s, 0xFFFF, 0x0080, l.l_onoff);
         return 0;
     }
-    case 0x700B:   /* SO_UPDATE_ACCEPT_CONTEXT */
+    case 0x700B:   /* SO_UPDATE_ACCEPT_CONTEXT: AcceptEx's completion already made the socket connected. libevent sets it
+                    * on the fresh socket before AcceptEx too, and Windows' AcceptEx still takes it (bug: it was marked
+                    * connected here and every AcceptEx then failed with WSAEINVAL) */
         if (len < (int)sizeof(SOCKET)) return fault();
-        set_state(r.s, ST_CONNECTED);
         return 0;
     }
     if (level == IPPROTO_TCP) switch (opt) {

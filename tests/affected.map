@@ -2983,3 +2983,9 @@ src/crypt_keys.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/crypt32.cpp           ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
 src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+# wave_1070: libevent IOCP listener: SO_UPDATE_ACCEPT_CONTEXT on a fresh socket keeps it usable for AcceptEx
+tests/wave_1070_libevent_cares_iocp.c ^wave_1070_libevent_cares_iocp\b
+src/ws2_32.cpp            ^wave_1070_libevent_cares_iocp\b
+src/ws2_32_sock.cpp       ^wave_1070_libevent_cares_iocp\b
+src/ws2_32_ext.cpp        ^wave_1070_libevent_cares_iocp\b
+src/ws2_32_internal.h     ^wave_1070_libevent_cares_iocp\b
