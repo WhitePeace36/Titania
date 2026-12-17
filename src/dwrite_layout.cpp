@@ -23,7 +23,10 @@
  * angles), the metrics and hit testing. Reading and flow directions that are not perpendicular fail
  * with DWRITE_E_FLOWDIRECTIONCONFLICTS. IDWriteTextFormat1
  * (formats and layouts): vertical glyph orientation, last-line wrapping, optical alignment, font fallback.
- * Not yet: trimming delimiters, IDWriteTextLayout1+.
+ * IDWriteTextFormat2: line spacing with leading distribution and line gap usage. IDWriteTextLayout1-3: pair
+ * kerning and character spacing per range (in shaping: the 'kern' feature, ApplyCharacterSpacing on each run),
+ * DWRITE_TEXT_METRICS1, DWRITE_LINE_METRICS1, InvalidateLayout.
+ * Not yet: trimming delimiters, IDWriteTextFormat3/IDWriteTextLayout4 (font axes).
  */
 #include "dwrite.h"
 #include <math.h>
@@ -69,6 +72,7 @@ struct FormatData {
     DWRITE_TRIMMING_ trim = { 0, 0, 0 };
     tt::ComPtr<IDWriteInlineObject> sign;
     int spacing_method = 0; FLOAT spacing = 0, baseline = 0;
+    FLOAT leading_before = 0; int gap_usage = 0;   /* IDWriteTextFormat2: DWRITE_LINE_SPACING */
     /* IDWriteTextFormat1 */
     int vorient = 0, optical = 0; BOOL last_wrap = TRUE;
     tt::ComPtr<IDWriteFontFallback> fallback;   /* null: the system's */
@@ -152,6 +156,21 @@ template <class I> struct FormatImpl : I {
         *method = fd.spacing_method; *spacing = fd.spacing; *baseline = fd.baseline;
         return S_OK;
     }
+    /* IDWriteTextFormat2, IDWriteTextLayout3 (the three-value form above keeps leadingBefore and the gap usage) */
+    HRESULT WINAPI SetLineSpacing(const DWRITE_LINE_SPACING_ *s) override
+    { LockGuard g(mu);
+        if (!s || s->method < 0 || s->method > 2 || !(s->height >= 0) || isnan(s->baseline) || !(s->leadingBefore >= 0 && s->leadingBefore <= 1))
+            return E_INVALIDARG;
+        fd.spacing_method = s->method; fd.spacing = s->height; fd.baseline = s->baseline;
+        fd.leading_before = s->leadingBefore; fd.gap_usage = s->fontLineGapUsage; relayout = true;
+        return S_OK;
+    }
+    HRESULT WINAPI GetLineSpacing(DWRITE_LINE_SPACING_ *s) override
+    { LockGuard g(mu);
+        if (!s) return E_INVALIDARG;
+        *s = { fd.spacing_method, fd.spacing, fd.baseline, fd.leading_before, fd.gap_usage };
+        return S_OK;
+    }
     HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
     { LockGuard g(mu);
         if (!c) return E_INVALIDARG;
@@ -190,8 +209,8 @@ template <class I> struct FormatImpl : I {
     }
 };
 
-struct TextFormat final : tt::Com<TextFormat, FormatImpl<IDWriteTextFormat1>> {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextFormat1 }); }
+struct TextFormat final : tt::Com<TextFormat, FormatImpl<IDWriteTextFormat2>> {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextFormat1, &IID_IDWriteTextFormat2 }); }
 };
 
 /* the format of any IDWriteTextFormat (ours, or a layout used as a format) */
@@ -219,6 +238,12 @@ bool read_format(IDWriteTextFormat *f, FormatData &d)
         d.vorient = f1->GetVerticalGlyphOrientation(); d.last_wrap = f1->GetLastLineWrapping(); d.optical = f1->GetOpticalAlignment();
         IDWriteFontFallback *fb = NULL;
         if (f1->GetFontFallback(&fb) == S_OK) d.fallback = tt::ComPtr<IDWriteFontFallback>(fb);
+    }
+    p = NULL;
+    if (f->QueryInterface(IID_IDWriteTextFormat2, &p) == S_OK && p) {
+        tt::ComPtr<IDWriteTextFormat2> f2(static_cast<IDWriteTextFormat2 *>(p));
+        DWRITE_LINE_SPACING_ ls;
+        if (f2->GetLineSpacing(&ls) == S_OK) { d.leading_before = ls.leadingBefore; d.gap_usage = ls.fontLineGapUsage; }
     }
     return true;
 }
@@ -292,11 +317,13 @@ struct Props {
     tt::ComPtr<tt::IUnknown> effect;
     tt::ComPtr<IDWriteInlineObject> inl;
     tt::ComPtr<IDWriteTypography> typo;
+    BOOL kern = FALSE;                         /* IDWriteTextLayout1 */
+    FLOAT lead = 0, trail = 0, min_adv = 0;
     bool same_font(const Props &o) const
     {
         return coll.get() == o.coll.get() && family == o.family && locale == o.locale && weight == o.weight && style == o.style &&
                stretch == o.stretch && size == o.size && underline == o.underline && strike == o.strike && effect.get() == o.effect.get() &&
-               inl.get() == o.inl.get() && typo.get() == o.typo.get();
+               inl.get() == o.inl.get() && typo.get() == o.typo.get() && kern == o.kern && lead == o.lead && trail == o.trail && min_adv == o.min_adv;
     }
 };
 struct Span { UINT32 start; Props p; };   /* formatting from start to the next span */
@@ -334,6 +361,7 @@ struct Line {
     UINT32 c0, c1;                    /* clusters (c1 exclusive) */
     UINT32 start, len, trailing_ws, newline_len;
     FLOAT width, width_ws, height, baseline, top, x;
+    FLOAT lead_before, lead_after;    /* DWRITE_LINE_METRICS1: the line's room above its ascent and below its descent */
     bool trimmed = false, hidden = false, sign = false;
     bool adjusted = false;            /* a cluster's width is not its shaped width (tabs, justification) */
     UINT32 visible_end;               /* clusters drawn (trimming) */
@@ -411,6 +439,7 @@ struct LaidData {
     int reading = 0, flow = 0;         /* the format's, when the lines were made */
     tt::ComPtr<IDWriteInlineObject> sign;
     DWRITE_TEXT_METRICS_ tm = {};
+    FLOAT height_ws = 0;               /* DWRITE_TEXT_METRICS1 */
 };
 struct Laid : LaidData {
     std::atomic<int> refs{1};
@@ -431,8 +460,8 @@ public:
     bool shared() const { return p_->refs.load(std::memory_order_acquire) > 1; }
 };
 
-/* a layout is also an IDWriteTextFormat1 (a second vtable: FormatImpl's methods implement both) */
-struct LayoutIfaces : IDWriteTextLayout, IDWriteTextFormat1 {};
+/* a layout is also an IDWriteTextFormat2 (a second vtable: FormatImpl's methods implement both) */
+struct LayoutIfaces : IDWriteTextLayout3, IDWriteTextFormat2 {};
 struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     ws text;                           /* never changes */
     FLOAT maxw = 0, maxh = 0;
@@ -444,8 +473,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         const GUID *piid = tt_refiid_ptr(iid);
-        if (out && piid && *piid == IID_IDWriteTextFormat1) { AddRef(); *out = static_cast<IDWriteTextFormat1 *>(this); return S_OK; }
-        return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextLayout });
+        if (out && piid && (*piid == IID_IDWriteTextFormat1 || *piid == IID_IDWriteTextFormat2)) { AddRef(); *out = static_cast<IDWriteTextFormat2 *>(this); return S_OK; }
+        return qi(iid, out, { &IID_IDWriteTextFormat, &IID_IDWriteTextLayout, &IID_IDWriteTextLayout1, &IID_IDWriteTextLayout2, &IID_IDWriteTextLayout3 });
     }
 
     /* ---------------- ranges */
@@ -599,10 +628,10 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         const WCHAR *s = (const WCHAR *)text.data() + r.start;
         std::vector<DWRITE_FONT_FEATURE_> feats;
         DWRITE_TYPOGRAPHIC_FEATURES_ tf = { NULL, 0 }; const DWRITE_TYPOGRAPHIC_FEATURES_ *tfp = &tf; UINT32 tlen = r.len;
-        if (p.typo) {
+        if (p.kern) feats.push_back({ 0x6e72656b /* 'kern' */, 1 });   /* first: the range's typography may turn it off again */
+        if (p.typo)
             for (UINT32 i = 0, n = p.typo->GetFontFeatureCount(); i < n; i++) { DWRITE_FONT_FEATURE_ f; if (!p.typo->GetFontFeature(i, &f)) feats.push_back(f); }
-            tf = { feats.data(), (UINT32)feats.size() };
-        }
+        tf = { feats.data(), (UINT32)feats.size() };
         UINT32 nf = feats.empty() ? 0 : 1;
         UINT32 max = r.len * 3 / 2 + 16, count = 0;
         std::vector<DWRITE_SHAPING_TEXT_PROPERTIES_> tprops(r.len);
@@ -624,6 +653,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             hr = an->GetGdiCompatibleGlyphPlacements(s, r.clusters.data(), tprops.data(), r.len, r.glyphs.data(), r.gprops.data(), count, r.face.get(), r.em, ppd,
                                                      has_xform ? &xform : NULL, mode == 2, r.side, r.rtl, &r.sa, (const WCHAR *)p.locale.c_str(),
                                                      nf ? &tfp : NULL, nf ? &tlen : NULL, nf, r.adv.data(), r.off.data());
+        if (!hr && (p.lead || p.trail || p.min_adv))   /* SetCharacterSpacing: what Windows' layout applies, per cluster */
+            hr = static_cast<DWriteTextAnalyzer2 *>(an)->ApplyCharacterSpacing(p.lead, p.trail, p.min_adv, r.len, count, r.clusters.data(), r.adv.data(),
+                                                                               r.off.data(), r.gprops.data(), r.adv.data(), r.off.data());
         return hr;
     }
     /* runs are shaped at most 4k characters at a time (GetGlyphs' cluster map holds 16-bit glyph indices):
@@ -964,9 +996,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (!cl.empty() && l.c0 == cl.size()) { const Run &r = runs[cl.back().run]; asc = r.ascent; desc = r.descent; gap = r.gap; }
                 else empty_line_metrics(&asc, &desc, &gap);
             }
+            if (fd.gap_usage == 1 /* DWRITE_FONT_LINE_GAP_USAGE_DISABLED */) gap = 0;
             if (fd.spacing_method == 1) { l.height = fd.spacing; l.baseline = fd.baseline; }
-            else if (fd.spacing_method == 2) { l.height = (asc + desc + gap) * fd.spacing; l.baseline = (asc + gap) * fd.baseline; }
-            else { l.height = asc + desc + gap; l.baseline = asc + gap; }
+            else if (fd.spacing_method == 2) {   /* leadingBefore: the share of the added leading that goes above the line */
+                l.height = (asc + desc + gap) * fd.spacing;
+                l.baseline = (asc + gap) * fd.baseline + (l.height - (asc + desc + gap)) * fd.leading_before;
+            } else { l.height = asc + desc + gap; l.baseline = asc + gap; }
+            l.lead_before = l.baseline - asc; l.lead_after = l.height - l.baseline - desc;
             l.top = y;
             y += l.height;
             l.visible_end = l.c1;
@@ -990,11 +1026,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             width_ws = std::max(width_ws, l.trimmed ? content : l.width_ws);
         }
         L->tm = { left, L->top, width, width_ws, L->height, maxw, maxh, L->max_level + 1, (UINT32)L->lines.size() };
+        L->height_ws = L->height;
         if (vert()) {   /* the lines' box on the page; trailing whitespace runs down the page, not across it */
             DWRITE_TEXT_METRICS_ &tm = L->tm;
             DWRITE_HIT_TEST_METRICS_ b = { 0, 0, left, L->top, width, L->height, 0, FALSE, FALSE };
             page_rect(*L.get(), b);
             tm.left = b.left; tm.top = b.top; tm.width = tm.widthIncludingTrailingWhitespace = b.width; tm.height = b.height;
+            DWRITE_HIT_TEST_METRICS_ bw = { 0, 0, left, L->top, width_ws, L->height, 0, FALSE, FALSE };
+            page_rect(*L.get(), bw);
+            L->height_ws = bw.height;
         }
     }
     /* vertical text: a point of the lines (u along a line, v across them from the layout's top) on the page. A line's
@@ -1344,6 +1384,47 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         HRESULT hr = analyze();
         if (hr) return hr;
         *m = L->tm;
+        return S_OK;
+    }
+
+    /* ---------------- IDWriteTextLayout1-3 */
+    HRESULT WINAPI SetPairKerning(BOOL k, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.kern = k != 0; }); }
+    HRESULT WINAPI GetPairKerning(UINT32 pos, BOOL *k, DWRITE_TEXT_RANGE_ *r) override
+    { LockGuard g(mu); if (!k) return E_INVALIDARG; *k = get_range(pos, r).kern; return S_OK; }
+    HRESULT WINAPI SetCharacterSpacing(FLOAT lead, FLOAT trail, FLOAT min_adv, DWRITE_TEXT_RANGE_ r) override
+    {
+        if (!isfinite(lead) || !isfinite(trail) || !(min_adv >= 0) || !isfinite(min_adv)) return E_INVALIDARG;
+        return set_range(r, [&](Props &p) { p.lead = lead; p.trail = trail; p.min_adv = min_adv; });
+    }
+    HRESULT WINAPI GetCharacterSpacing(UINT32 pos, FLOAT *lead, FLOAT *trail, FLOAT *min_adv, DWRITE_TEXT_RANGE_ *r) override
+    { LockGuard g(mu);
+        if (!lead || !trail || !min_adv) return E_INVALIDARG;
+        const Props &p = get_range(pos, r);
+        *lead = p.lead; *trail = p.trail; *min_adv = p.min_adv;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMetrics(DWRITE_TEXT_METRICS1_ *m) override
+    { LockGuard g(mu);
+        if (!m) return E_INVALIDARG;
+        HRESULT hr = analyze();
+        if (hr) return hr;
+        static_cast<DWRITE_TEXT_METRICS_ &>(*m) = L->tm;
+        m->heightIncludingTrailingWhitespace = L->height_ws;
+        return S_OK;
+    }
+    HRESULT WINAPI InvalidateLayout() override { LockGuard g(mu); dirty = true; return S_OK; }
+    HRESULT WINAPI GetLineMetrics(DWRITE_LINE_METRICS1_ *m, UINT32 max, UINT32 *count) override
+    { LockGuard g(mu);
+        if (!count) return E_INVALIDARG;
+        HRESULT hr = analyze();
+        if (hr) return hr;
+        auto &lines = L->lines;
+        *count = (UINT32)lines.size();
+        if (max < lines.size() || !m) return E_NOT_SUFFICIENT_BUFFER_;
+        for (size_t i = 0; i < lines.size(); i++) {
+            const Line &l = lines[i];
+            m[i] = { { l.len, l.trailing_ws, l.newline_len, l.height, l.baseline, l.trimmed }, l.lead_before, l.lead_after };
+        }
         return S_OK;
     }
     HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) override

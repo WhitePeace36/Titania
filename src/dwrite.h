@@ -820,6 +820,43 @@ struct IDWriteTextLayout : IDWriteTextFormat {
     virtual HRESULT WINAPI HitTestTextPosition(UINT32 pos, BOOL trailing, FLOAT *x, FLOAT *y, DWRITE_HIT_TEST_METRICS_ *m) = 0;
     virtual HRESULT WINAPI HitTestTextRange(UINT32 pos, UINT32 len, FLOAT ox, FLOAT oy, DWRITE_HIT_TEST_METRICS_ *m, UINT32 max, UINT32 *count) = 0;
 };
+/* dwrite_2.h / dwrite_3.h. method: DWRITE_LINE_SPACING_METHOD, fontLineGapUsage: DWRITE_FONT_LINE_GAP_USAGE */
+struct DWRITE_TEXT_METRICS1_ : DWRITE_TEXT_METRICS_ { FLOAT heightIncludingTrailingWhitespace; };
+struct DWRITE_LINE_METRICS1_ : DWRITE_LINE_METRICS_ { FLOAT leadingBefore, leadingAfter; };
+struct DWRITE_LINE_SPACING_ { int method; FLOAT height, baseline, leadingBefore; int fontLineGapUsage; };
+static_assert(sizeof(DWRITE_TEXT_METRICS1_) == 40 && sizeof(DWRITE_LINE_METRICS1_) == 32 && sizeof(DWRITE_LINE_SPACING_) == 20, "DirectWrite 2/3 layout structures");
+TT_GUID(IID_IDWriteTextFormat2, 0xf67e0edd, 0x9e3d, 0x4ecc, 0x8c, 0x32, 0x41, 0x83, 0x25, 0x3d, 0xfe, 0x70);
+TT_GUID(IID_IDWriteTextLayout1, 0x9064d822, 0x80a7, 0x465c, 0xa9, 0x86, 0xdf, 0x65, 0xf7, 0x8b, 0x8f, 0xeb);
+TT_GUID(IID_IDWriteTextLayout2, 0x1093c18f, 0x8d5e, 0x43f0, 0xb0, 0x64, 0x09, 0x17, 0x31, 0x1b, 0x52, 0x5e);
+TT_GUID(IID_IDWriteTextLayout3, 0x07ddcd52, 0x020e, 0x4de8, 0xac, 0x33, 0x6c, 0x95, 0x3d, 0x83, 0xf9, 0x2d);
+struct IDWriteTextFormat2 : IDWriteTextFormat1 {
+    virtual HRESULT WINAPI SetLineSpacing(const DWRITE_LINE_SPACING_ *s) = 0;
+    virtual HRESULT WINAPI GetLineSpacing(DWRITE_LINE_SPACING_ *s) = 0;
+};
+struct IDWriteTextLayout1 : IDWriteTextLayout {
+    virtual HRESULT WINAPI SetPairKerning(BOOL enable, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI GetPairKerning(UINT32 pos, BOOL *enable, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI SetCharacterSpacing(FLOAT leading, FLOAT trailing, FLOAT min_advance, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI GetCharacterSpacing(UINT32 pos, FLOAT *leading, FLOAT *trailing, FLOAT *min_advance, DWRITE_TEXT_RANGE_ *r) = 0;
+};
+/* IDWriteTextFormat1's methods again, in this vtable */
+struct IDWriteTextLayout2 : IDWriteTextLayout1 {
+    virtual HRESULT WINAPI GetMetrics(DWRITE_TEXT_METRICS1_ *m) = 0;
+    virtual HRESULT WINAPI SetVerticalGlyphOrientation(int orientation) = 0;
+    virtual int WINAPI GetVerticalGlyphOrientation() = 0;
+    virtual HRESULT WINAPI SetLastLineWrapping(BOOL wrap) = 0;
+    virtual BOOL WINAPI GetLastLineWrapping() = 0;
+    virtual HRESULT WINAPI SetOpticalAlignment(int alignment) = 0;
+    virtual int WINAPI GetOpticalAlignment() = 0;
+    virtual HRESULT WINAPI SetFontFallback(IDWriteFontFallback *fallback) = 0;
+    virtual HRESULT WINAPI GetFontFallback(IDWriteFontFallback **fallback) = 0;
+};
+struct IDWriteTextLayout3 : IDWriteTextLayout2 {
+    virtual HRESULT WINAPI InvalidateLayout() = 0;
+    virtual HRESULT WINAPI SetLineSpacing(const DWRITE_LINE_SPACING_ *s) = 0;
+    virtual HRESULT WINAPI GetLineSpacing(DWRITE_LINE_SPACING_ *s) = 0;
+    virtual HRESULT WINAPI GetLineMetrics(DWRITE_LINE_METRICS1_ *m, UINT32 max, UINT32 *count) = 0;
+};
 
 /* the system font (index for dwrite_system_font, -1: none) for a character the family does not show */
 int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style);
