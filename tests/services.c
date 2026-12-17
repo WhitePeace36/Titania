@@ -1004,13 +1004,14 @@ static void test_service_pids(SC_HANDLE scm)
     ENUM_SERVICE_STATUS_PROCESSW *e = (ENUM_SERVICE_STATUS_PROCESSW *)malloc(need);
     CHECK(e && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, (BYTE *)e, need, &need, &cnt, NULL, NULL));
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    DWORD scm_pid = 0;   /* system32's services.exe (this test's own program and its service have that name too) */
+    DWORD scm_pid = 0;   /* system32's (titania32: SysWOW64's) services.exe (this test's own program and its service have that name too) */
     PROCESSENTRY32W se = { sizeof se };
     for (BOOL ok = Process32FirstW(snap, &se); ok; ok = Process32NextW(snap, &se)) {
         if (_wcsicmp(se.szExeFile, L"services.exe")) continue;
         HANDLE sh = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, se.th32ProcessID);
         WCHAR si[MAX_PATH]; DWORD sl = MAX_PATH;
-        if (sh && QueryFullProcessImageNameW(sh, 0, si, &sl) && !_wcsicmp(si, L"C:\\windows\\system32\\services.exe")) scm_pid = se.th32ProcessID;
+        if (sh && QueryFullProcessImageNameW(sh, 0, si, &sl) &&
+            (!_wcsicmp(si, L"C:\\windows\\system32\\services.exe") || !_wcsicmp(si, L"C:\\windows\\SysWOW64\\services.exe"))) scm_pid = se.th32ProcessID;
         if (sh) CloseHandle(sh);
     }
     CHECK(scm_pid != 0);

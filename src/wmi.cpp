@@ -32,6 +32,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <time.h>
@@ -545,8 +546,12 @@ namespace { struct dimm { std::string locator, bank, mfg, part, serial, form, ty
 static std::vector<dimm> memory_devices()
 {
     std::vector<dimm> r;
-    FILE *f = fopen(tt_fp::host_path("/run/udev/data/+dmi:id").c_str(), "re");
-    if (!f) return r;
+    /* a regular udev db file of sane size only: O_NONBLOCK so a FIFO there cannot block the open */
+    int fd = open(tt_fp::host_path("/run/udev/data/+dmi:id").c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (1 << 20))) { close(fd); fd = -1; }
+    FILE *f = fd >= 0 ? fdopen(fd, "r") : nullptr;
+    if (!f) { if (fd >= 0) close(fd); return r; }
     char line[512];
     while (fgets(line, sizeof line, f)) {
         unsigned n = 0; int at = 0;
@@ -886,7 +891,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 /* a PCI adapter's own IDs, the function's (a virtio NIC's device is its child: device/..), as SetupDi
                  * names it (bug: VEN_8086&DEV_0000 for every one); one without them (a fake host's, USB) as before */
                 std::string pci = "PCI\\VEN_8086&DEV_0000";
-                for (const char *d : { "/device/", "/device/../" }) {
+                if (physical) for (const char *d : { "/device/", "/device/../" }) {
                     auto hex = [&](const char *f) { return strtoul(tt_fp::read_line(base + d + f).c_str(), nullptr, 16); };
                     if (tt_fp::read_line(base + d + "subsystem_vendor").empty()) continue;
                     char b[96];

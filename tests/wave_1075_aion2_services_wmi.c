@@ -73,6 +73,14 @@ static WCHAR *get_str(IWbemClassObject *o, const WCHAR *name, WCHAR *buf, size_t
 }
 
 /* ---- 1. services.exe and the svchost.exe hosts ---- */
+/* C:\windows\system32\<exe>, or SysWOW64's under titania32 (its runtime runs the 32-bit host image) */
+static int sys_image(const WCHAR *path, const WCHAR *exe)
+{
+    WCHAR a[MAX_PATH], b[MAX_PATH];
+    swprintf(a, MAX_PATH, L"C:\\windows\\system32\\%ls", exe);
+    swprintf(b, MAX_PATH, L"C:\\windows\\SysWOW64\\%ls", exe);
+    return !_wcsicmp(path, a) || !_wcsicmp(path, b);
+}
 static DWORD services_pid(void)
 {
     DWORD pid = 0;
@@ -90,7 +98,7 @@ static void test_services(int restart)
     CHECK(ProcessIdToSessionId(svc, &sess) && sess == 0);
     HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, svc);
     WCHAR img[MAX_PATH]; DWORD il = MAX_PATH;
-    CHECK(ph && QueryFullProcessImageNameW(ph, 0, img, &il) && !_wcsicmp(img, L"C:\\windows\\system32\\services.exe"));
+    CHECK(ph && QueryFullProcessImageNameW(ph, 0, img, &il) && sys_image(img, L"services.exe"));
     if (ph) CloseHandle(ph);
 
     /* Toolhelp: services.exe not ours, each svchost.exe its child */
@@ -138,11 +146,11 @@ static void test_services(int restart)
         if (!_wcsicmp(name, L"services.exe")) {
             wmi_svc++;
             CHECK(pid == svc && s == 0 && pp != me);
-            CHECK(!_wcsicmp(path, L"C:\\windows\\system32\\services.exe") && !_wcsicmp(cmd, L"C:\\windows\\system32\\services.exe"));
+            CHECK(sys_image(path, L"services.exe") && sys_image(cmd, L"services.exe"));
         }
         if (!_wcsicmp(name, L"svchost.exe")) {
             wmi_hosts++;
-            CHECK(s == 0 && !_wcsicmp(path, L"C:\\windows\\system32\\svchost.exe"));
+            CHECK(s == 0 && sys_image(path, L"svchost.exe"));
             if (!restart && pp != svc) { printf("FAIL Win32_Process: svchost.exe %lu parent %lu, services.exe %lu\n", pid, pp, svc); fails++; }
         }
     }

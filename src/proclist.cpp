@@ -672,12 +672,9 @@ void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
  * /proc/<pid>/exe of any other host process (topic 581, bug: every live host pid resolved) */
 WCHAR *tt_process_image_path(DWORD pid)
 {
-    if (pid == (DWORD)getpid()) {
-        if (!tt_main_module || !tt_main_module->win_path) return nullptr;
-        size_t n = (tt_wcslen(tt_main_module->win_path) + 1) * 2;
-        WCHAR *w = (WCHAR *)malloc(n);
-        if (w) memcpy(w, tt_main_module->win_path, n);
-        return w;
+    if (pid == (DWORD)getpid()) {   /* as the list shows it: doubled separators folded */
+        std::string img = own_info().image;
+        return img.empty() ? nullptr : tt_u2w(img.c_str(), -1);
     }
     tt_procinfo pi;
     return pid && (live_member(pid, pi) || host_process(pid, &pi)) ? tt_u2w(pi.image.c_str(), -1) : nullptr;

@@ -1504,7 +1504,7 @@ static DWORD shared_host_pid(const char *group_cmd, bool wait)
 /* proclist.cpp: the parent a service host names itself (no CreateProcess made it): services.exe's, System for services.exe */
 DWORD tt_services_host_parent(void)
 {
-    if (!tt_service_name) return 0;
+    if (!tt_service_name || !tt_prefix) return 0;
     return !strcmp(tt_service_name, "services") ? services_parent() : host_listed(-1);
 }
 /* services.exe (builtin program, as host_pid starts it): the session-0 process the service hosts are children of (Titania's
