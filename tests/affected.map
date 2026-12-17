@@ -165,7 +165,7 @@ src/cxx_eh64.cpp        ^(cxx|msvceh|msvcp|crt)
 src/msvcrt_eh32.cpp     ^(cxx|msvceh|seh32|crt)
 tests/cxxeh64*          ^cxxeh64
 tests/fh4conv.py        ^cxxeh64
-src/esent.cpp           ^(p3_kernel_sat_445|eat_sparse_p3_470|export_parity|builtin)\b
+src/esent.cpp           ^(esent|p3_kernel_sat_445|eat_sparse_p3_470|export_parity|builtin)\b
 src/hresult_stubs.cpp   ^(comrt|compat|builtin export tables)
 src/orpc*.cpp           ^(rpcndr|comlocal|marshal|comrt|xwindow|clipboard across)
 src/ndr*                ^(rpcndr|comlocal|marshal)

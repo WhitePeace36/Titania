@@ -624,9 +624,9 @@ static void test_esent(void)
         BYTE big[2050];
         memset(big, 0x41, sizeof(big));
 
-        /* Single chunk > 2048 -> JET_errInvalidBufferSize (-1039) */
+        /* Single chunk > 2048 -> JET_errInvalidBufferSize (-1047) */
         err = pMakeKey(ses, tbl, big, 2049, 1 /* JET_bitNewKey */);
-        CHECK(err == -1039, "JetMakeKey 2049 err=%ld", (long)err);
+        CHECK(err == -1047, "JetMakeKey 2049 err=%ld", (long)err);
 
         /* Bad pvData -> JET_errInvalidParameter (-1003) */
         err = pMakeKey(ses, tbl, g_noaccess, 16, 1 /* JET_bitNewKey */);
@@ -638,7 +638,7 @@ static void test_esent(void)
         err = pMakeKey(ses, tbl, big, 1024, 0);
         CHECK(err == 0, "JetMakeKey second 1024 err=%ld", (long)err);
         err = pMakeKey(ses, tbl, big, 1, 0);
-        CHECK(err == -1039, "JetMakeKey 2049th cumulative byte err=%ld", (long)err);
+        CHECK(err == -1047, "JetMakeKey 2049th cumulative byte err=%ld", (long)err);
 
         pCloseTbl(ses, tbl);
     }

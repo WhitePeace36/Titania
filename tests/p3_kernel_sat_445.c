@@ -189,7 +189,7 @@ static void test_esent(void)
         setinfo.ibLongValue = 0xFFFFFFF0u;
         setinfo.itagSequence = 1;
         CHECK(fPrep(ses, tbl, 0) == 0, "JetPrepareUpdate H2");
-        CHECK(fSetCol(ses, tbl, col_name, "X", 1, 0x4 /* JET_bitSetOverwriteLV */, &setinfo) == -1039 /* JET_errInvalidBufferSize */,
+        CHECK(fSetCol(ses, tbl, col_name, "X", 1, 0x4 /* JET_bitSetOverwriteLV */, &setinfo) == -1047 /* JET_errInvalidBufferSize */,
               "JetSetColumn overflow rejected");
         CHECK(fPrep(ses, tbl, 3 /* JET_prepCancel */) == 0, "JetPrepareUpdate cancel H2");
     }

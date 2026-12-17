@@ -653,6 +653,7 @@ run "rtlheap_growable_aoe3 (RtlCreateHeap(HEAP_GROWABLE) with a ReserveSize grow
 run "stubburn_game_core (last P1 game-core/video stubs at Win11 26100 parity: GdiComment EMF records, UpdateICMRegKey, Win9x kernel32 leftovers, DwmEnableComposition, ImmReleaseContext, CLIPFORMAT_UserFree, CoSetState/CoInitialize, WMCreateBackupRestorer, SHInvokePrinterCommand)" "STUBBURN_GAME_CORE OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania stubburn_game_core.exe
 run "audit_vm_seh (a MEM_RESERVE file view committed from four threads while others change protections, take heap guard faults and churn the heap; a view unmapped while its file grows; NtExtendSection/CreateFileMapping allocate the new tail, STATUS_DISK_FULL)" "AUDIT_VM_SEH OK" env TITANIA_STRICT=1 ../titania audit_vm_seh.exe
 run "crypt_bigfile (WinVerifyTrust, IsCatalogFile, CryptSIPRetrieveSubjectGuid, CalcHashFromFileHandle, CryptQueryObject on a 2 GiB sparse PE; SIP Put appends then patches, Remove in place)" "CRYPT_BIGFILE OK" env TITANIA_STRICT=1 ../titania crypt_bigfile.exe
+run "esent (committed rows persist across JetTerm/reload, saves leave no temp files beside the database, SDK JET_err values)" "ESENT OK" env TITANIA_STRICT=1 ../titania esent.exe
 # the runtime under a path of over 300 bytes (a deep Steam library): its code's mapping has a name longer than any
 # buffer, and its queries must still be the ioctl's (a hard link: the same file, no copy)
 hp=$PWD/$B/tests/hostpath-$(printf '%0150d' 0)/$(printf '%0150d' 0)

@@ -8,15 +8,19 @@
  */
 #include "titania.h"
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 #include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace {
 
-/* Standard JET_ERR return codes (from Windows esent.h) */
+/* Standard JET_ERR return codes (values as in the Windows SDK's esent.h) */
 constexpr LONG JET_errSuccess             = 0;
 constexpr LONG JET_wrnColumnNull          = 1004;
 constexpr LONG JET_wrnBufferTruncated     = 1006;
@@ -24,34 +28,37 @@ constexpr LONG JET_wrnDatabaseAttached    = 1007;
 constexpr LONG JET_errInvalidName         = -1002;
 constexpr LONG JET_errInvalidParameter    = -1003;
 constexpr LONG JET_errOutOfMemory         = -1011;
-constexpr LONG JET_errNotInitialized      = -1022;
+constexpr LONG JET_errOutOfDatabaseSpace  = -1012;
+constexpr LONG JET_errDiskIO              = -1022;
+constexpr LONG JET_errNotInitialized      = -1029;
+constexpr LONG JET_errDiskFull            = -1808;
 constexpr LONG JET_errAlreadyInitialized  = -1030;
 constexpr LONG JET_errBufferTooSmall      = -1038;
-constexpr LONG JET_errInvalidBufferSize   = -1039;
-constexpr LONG JET_errInvalidInstance     = -1085;
-constexpr LONG JET_errNotInTransaction    = -1101;
+constexpr LONG JET_errInvalidBufferSize   = -1047;
+constexpr LONG JET_errInvalidInstance     = -1115;
+constexpr LONG JET_errNotInTransaction    = -1054;
 constexpr LONG JET_errInvalidSesid        = -1104;
 constexpr LONG JET_errDatabaseDuplicate   = -1201;
 constexpr LONG JET_errDatabaseNotFound    = -1203;
 constexpr LONG JET_errDatabaseCorrupted   = -1206;
-constexpr LONG JET_errInvalidDatabaseId   = -1210;
+constexpr LONG JET_errInvalidDatabaseId   = -1010;
 constexpr LONG JET_errTableDuplicate      = -1303;
 constexpr LONG JET_errObjectNotFound      = -1305;
 constexpr LONG JET_errInvalidTableId      = -1310;
-constexpr LONG JET_errColumnNotFound      = -1501;
-constexpr LONG JET_errColumnDuplicate     = -1502;
+constexpr LONG JET_errColumnNotFound      = -1507;
+constexpr LONG JET_errColumnDuplicate     = -1508;
 constexpr LONG JET_errInvalidColumnType   = -1511;
 constexpr LONG JET_errRecordDeleted       = -1017;
 constexpr LONG JET_errNoCurrentRecord     = -1603;
-constexpr LONG JET_errUpdateNotPrepared   = -1607;
+constexpr LONG JET_errUpdateNotPrepared   = -1609;
 constexpr LONG JET_errFileNotFound        = -1811;
-constexpr LONG JET_errFileAccessDenied    = -1813;
+constexpr LONG JET_errFileAccessDenied    = -1032;
 constexpr LONG JET_errFeatureNotAvailable = -1001;
 constexpr LONG JET_errIndexNotFound       = -1404;
 constexpr LONG JET_errIndexDuplicate      = -1403;
 constexpr LONG JET_errRecordNotFound      = -1601;
-constexpr LONG JET_errKeyNotMade          = -1604;
-constexpr LONG JET_errLSNotSet            = -1066;
+constexpr LONG JET_errKeyNotMade          = -1608;
+constexpr LONG JET_errLSNotSet            = -3002;
 constexpr LONG JET_errOSSnapshotInvalidSequence = -2401;
 
 struct JET_RECPOS_ {
@@ -356,9 +363,55 @@ bool read_str(const BYTE *p, size_t len, size_t &off, std::string &out)
 
 static const char ESE_MAGIC[8] = { 'T','T','E','S','E','0','1','\0' };
 
-bool save_database_to_disk(DatabaseData &db)
+/* One cap for save and load, so a database that was saved can always be attached again (the whole file is
+ * read into memory). */
+static constexpr size_t kMaxDbFileBytes = (size_t)(TT_64 ? 1024 : 256) << 20;
+
+static LONG jet_err_from_errno(int e)
 {
-    if (db.unix_path.empty()) return true;
+    if (e == ENOSPC || e == EDQUOT) return JET_errDiskFull;
+    if (e == EACCES || e == EPERM || e == EROFS) return JET_errFileAccessDenied;
+    return JET_errDiskIO;
+}
+
+/* Crash-safe replace: write a unique temp file next to the database, flush it, then rename() over the old
+ * file, so a crash, kill or full disk leaves either the old or the new database, never a truncated one. */
+static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &data)
+{
+    static std::atomic<unsigned> seq{ 0 };
+    std::string tmp;
+    int fd = -1;
+    for (int tries = 0; fd < 0 && tries < 16; tries++) {
+        tmp = path + ".tt-tmp." + std::to_string(getpid()) + "." + std::to_string(seq.fetch_add(1));
+        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0 && errno != EEXIST) return jet_err_from_errno(errno);
+    }
+    if (fd < 0) return JET_errDiskIO;
+    int err = 0;
+    for (size_t off = 0; off < data.size() && !err; ) {
+        ssize_t n = write(fd, data.data() + off, data.size() - off);
+        if (n > 0) off += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else err = n < 0 ? errno : EIO;
+    }
+    if (!err && fdatasync(fd) != 0) err = errno;
+    if (close(fd) != 0 && !err) err = errno;
+    if (!err && rename(tmp.c_str(), path.c_str()) != 0) err = errno;
+    if (err) {
+        unlink(tmp.c_str());
+        return jet_err_from_errno(err);
+    }
+    /* make the rename itself durable; failure here leaves a consistent file either way */
+    size_t slash = path.rfind('/');
+    int dfd = open(slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash).c_str(),
+                   O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }
+    return JET_errSuccess;
+}
+
+LONG save_database_to_disk(DatabaseData &db)
+{
+    if (db.unix_path.empty()) return JET_errSuccess;
     std::vector<BYTE> out;
     out.insert(out.end(), ESE_MAGIC, ESE_MAGIC + 8);
     write_u32(out, (uint32_t)db.tables.size());
@@ -391,14 +444,13 @@ bool save_database_to_disk(DatabaseData &db)
                 write_u32(out, (uint32_t)cv.second.size());
                 out.insert(out.end(), cv.second.begin(), cv.second.end());
             }
+            if (out.size() > kMaxDbFileBytes) return JET_errOutOfDatabaseSpace;
         }
     }
-    FILE *f = fopen(db.unix_path.c_str(), "wbe");
-    if (!f) return false;
-    bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
-    fclose(f);
-    if (ok) db.dirty = false;
-    return ok;
+    if (out.size() > kMaxDbFileBytes) return JET_errOutOfDatabaseSpace;
+    LONG err = write_file_atomic(db.unix_path, out);
+    if (err == JET_errSuccess) db.dirty = false;
+    return err;
 }
 
 LONG load_database_from_disk(const std::string &unix_path, DatabaseData &db)
@@ -409,7 +461,7 @@ LONG load_database_from_disk(const std::string &unix_path, DatabaseData &db)
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
     if (sz < 0) { fclose(f); return JET_errFileAccessDenied; }
-    if (sz < 12 || sz > 64L * 1024 * 1024) { fclose(f); return JET_errDatabaseCorrupted; }
+    if (sz < 12 || (unsigned long)sz > kMaxDbFileBytes) { fclose(f); return JET_errDatabaseCorrupted; }
     BYTE hdr[8];
     if (fread(hdr, 1, 8, f) != 8) {
         fclose(f);
@@ -804,7 +856,7 @@ static WINAPI LONG tt_JetCreateDatabase2W(ULONG_PTR sesid, const WCHAR *szFilena
     db->unix_path = unix_path;
     db->attached = true;
     db->dirty = true;
-    if (!unix_path.empty() && !save_database_to_disk(*db))
+    if (save_database_to_disk(*db) < 0)
         return JET_errFileAccessDenied;
     inst->databases[key] = db;
     ULONG id = ses->next_dbid++;
@@ -966,8 +1018,7 @@ static WINAPI LONG tt_JetDeleteTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *
     if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
     if (!dit->second->tables.erase(tkey)) return JET_errObjectNotFound;
     dit->second->dirty = true;
-    if (ses->tx_stack.empty()) save_database_to_disk(*dit->second);
-    return JET_errSuccess;
+    return ses->tx_stack.empty() ? save_database_to_disk(*dit->second) : JET_errSuccess;
 }
 
 static WINAPI LONG tt_JetAddColumnW(ULONG_PTR sesid, ULONG_PTR tableid, const WCHAR *szColumnName,
@@ -1091,11 +1142,15 @@ static WINAPI LONG tt_JetCommitTransaction(ULONG_PTR sesid, ULONG grbit)
     if (!ses) return JET_errInvalidSesid;
     if (ses->tx_stack.empty()) return JET_errNotInTransaction;
     ses->tx_stack.pop_back();
+    LONG result = JET_errSuccess;
     if (ses->tx_stack.empty()) {
-        for (auto &kv : inst->databases)
-            if (kv.second->dirty) save_database_to_disk(*kv.second);
+        /* the data stays committed in memory (and dirty, so the next save retries); report the failed flush */
+        for (auto &kv : inst->databases) {
+            LONG err = kv.second->dirty ? save_database_to_disk(*kv.second) : JET_errSuccess;
+            if (err < 0 && result == JET_errSuccess) result = err;
+        }
     }
-    return JET_errSuccess;
+    return result;
 }
 
 static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
@@ -1338,7 +1393,7 @@ static WINAPI LONG tt_JetDelete(ULONG_PTR sesid, ULONG_PTR tableid)
     }
     if (db) {
         db->dirty = true;
-        if (ses->tx_stack.empty()) save_database_to_disk(*db);
+        if (ses->tx_stack.empty()) return save_database_to_disk(*db);
     }
     return JET_errSuccess;
 }

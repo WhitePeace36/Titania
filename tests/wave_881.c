@@ -418,7 +418,7 @@ static void test_classb_bad_pointers(void)
                       "JetSetSystemParameterW NA pinstance");
                 CHECK(pGet(0, 0, 1, (ULONG_PTR *)ro, NULL, 0) == -1003,
                       "JetGetSystemParameterW RO plParam");
-                CHECK(pGet(0xDEAD881u, 0, 1, (ULONG_PTR *)ro, NULL, 0) == -1085 /* JET_errInvalidInstance */,
+                CHECK(pGet(0xDEAD881u, 0, 1, (ULONG_PTR *)ro, NULL, 0) == -1115 /* JET_errInvalidInstance */,
                       "JetGetSystemParameterW bad instance precedence");
                 CHECK(pInit2((ULONG_PTR *)ro, 0) == -1003, "JetInit2 RO pinstance");
             }
