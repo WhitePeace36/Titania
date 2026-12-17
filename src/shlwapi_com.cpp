@@ -380,19 +380,21 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadLONG(IUnknown *bag, const WCHAR *name
 }
 
 /* SHSimulateDrop (#186): a drop without dragging. DragEnter with the effects allowed (link, move, copy unless
- * given), then Drop when the target accepts one (its HRESULT is the result, as Windows'), else DragLeave and TRUE */
+ * given); if DragEnter fails return its HRESULT without calling Drop; else Drop when the target accepts an
+ * effect (returning Drop's HRESULT), or DragLeave and S_FALSE when *effect is DROPEFFECT_NONE. */
 namespace { struct POINTL_ { LONG x, y; }; }
-static WINAPI BOOL tt_SHSimulateDrop(void *target, void *data, DWORD keys, const POINTL_ *pt, DWORD *effect)
+static WINAPI HRESULT tt_SHSimulateDrop(void *target, void *data, DWORD keys, const POINTL_ *pt, DWORD *effect)
 {
-    if (!target) return FALSE;
-    if ((pt && !tt_mem_readable(pt, sizeof *pt)) || (effect && !tt_mem_writable(effect, sizeof *effect))) return FALSE;
+    if (!target) return E_INVALIDARG;
+    if ((pt && !tt_mem_readable(pt, sizeof *pt)) || (effect && !tt_mem_writable(effect, sizeof *effect))) return E_INVALIDARG;
     POINTL_ at = pt ? *pt : POINTL_{ 0, 0 };
     DWORD own = 1 | 2 | 4;   /* DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK */
     DWORD *e = effect ? effect : &own;
-    call<HRESULT>(target, 3 /* IDropTarget::DragEnter */, data, keys, at, e);
-    if (*e) return (BOOL)call<HRESULT>(target, 6 /* Drop */, data, keys, at, e);
+    HRESULT hr = call<HRESULT>(target, 3 /* IDropTarget::DragEnter */, data, keys, at, e);
+    if (failed(hr)) return hr;
+    if (*e) return call<HRESULT>(target, 6 /* Drop */, data, keys, at, e);
     call<HRESULT>(target, 5 /* DragLeave */);
-    return TRUE;
+    return S_FALSE;
 }
 
 /* IUnknown_HandleIRestrict (#190): IRestrict::IsRestricted of the object's restriction handler service */

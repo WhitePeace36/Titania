@@ -361,23 +361,21 @@ static INT_PTR call_dlgproc(void *proc, HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     return proc ? ((INT_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))proc)(h, msg, wp, lp) : 0;
 }
+static constexpr char16_t msgcheckex_prop[] = u"TitaniaMsgCheckEx";
 static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    constexpr int DWLP_USER_ = 2 * (int)sizeof(LRESULT);
     if (msg == 0x110 /* WM_INITDIALOG */) {
         const MsgCheckEx *m = (const MsgCheckEx *)lp;
-#if TT_64
-        U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, (LONG_PTR)m);
-#else
-        U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, (LONG)m);
-#endif
+        if (!m) return FALSE;
+        U32(SetPropW, BOOL, HWND, const WCHAR *, HANDLE)(h, (const WCHAR *)msgcheckex_prop, (HANDLE)m);
         return m->proc ? call_dlgproc(m->proc, h, msg, wp, m->lp) : TRUE;
     }
-#if TT_64
-    const MsgCheckEx *m = (const MsgCheckEx *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
-#else
-    const MsgCheckEx *m = (const MsgCheckEx *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
-#endif
+    const MsgCheckEx *m = (const MsgCheckEx *)U32(GetPropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
+    if (msg == 0x0082 /* WM_NCDESTROY */) {
+        INT_PTR r = m ? call_dlgproc(m->proc, h, msg, wp, lp) : FALSE;
+        U32(RemovePropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
+        return r;
+    }
     if (msg == 0x111 /* WM_COMMAND */) {
         WORD id = (WORD)wp;
         if (id == 6 /* IDYES */) wp = (wp & ~(WPARAM)0xFFFF) | 1 /* IDOK */;

@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include "abi32.h"
 
 #define CMF_DEFAULTONLY_ 1
 
@@ -45,11 +46,12 @@ static HRESULT STDMETHODCALLTYPE o_qi_self(obj *o, const GUID *iid, void **out)
     return E_NOINTERFACE;
 }
 
-/* IDropTarget: DragEnter sets the effect to enter_effect */
+/* IDropTarget: DragEnter sets the effect to enter_effect and returns enter_hr */
 static DWORD enter_effect, dt_keys;
+static HRESULT enter_hr = S_OK;
 static int dt_enters, dt_drops, dt_leaves;
 static POINTL dt_pt;
-static HRESULT STDMETHODCALLTYPE dt_enter(obj *o, void *d, DWORD k, POINTL p, DWORD *e) { (void)o; (void)d; dt_enters++; dt_keys = k; dt_pt = p; *e = enter_effect; return S_OK; }
+static HRESULT STDMETHODCALLTYPE dt_enter(obj *o, void *d, DWORD k, POINTL p, DWORD *e) { (void)o; (void)d; dt_enters++; dt_keys = k; dt_pt = p; if (SUCCEEDED(enter_hr)) *e = enter_effect; return enter_hr; }
 static HRESULT STDMETHODCALLTYPE dt_over(obj *o, DWORD k, POINTL p, DWORD *e) { (void)o; (void)k; (void)p; (void)e; return S_OK; }
 static HRESULT STDMETHODCALLTYPE dt_leave(obj *o) { (void)o; dt_leaves++; return S_OK; }
 static HRESULT STDMETHODCALLTYPE dt_drop(obj *o, void *d, DWORD k, POINTL p, DWORD *e) { (void)o; (void)d; (void)k; (void)p; (void)e; dt_drops++; return S_FALSE; }
@@ -178,7 +180,7 @@ static void test_timers(void)
 /* ------------------------------------------------------------ 2. shlwapi COM helpers */
 static void test_com_helpers(void)
 {
-    BOOL (WINAPI *sim_drop)(void *, void *, DWORD, POINTL *, DWORD *) = (void *)ord(shlwapi, 186);
+    HRESULT (WINAPI *sim_drop)(void *, void *, DWORD, POINTL *, DWORD *) = (void *)ord(shlwapi, 186);
     HRESULT (WINAPI *irestrict)(void *, const GUID *, DWORD, VARIANT *, DWORD *) = (void *)ord(shlwapi, 190);
     HRESULT (WINAPI *expandable)(void *, const void *) = (void *)ord(shlwapi, 195);
     HRESULT (WINAPI *invoke_default)(HWND, void *, const void *) = (void *)ord(shlwapi, 279);
@@ -186,18 +188,25 @@ static void test_com_helpers(void)
     CHECK(sim_drop && irestrict && expandable && invoke_default && invoke);
     if (!sim_drop || !irestrict || !expandable || !invoke_default || !invoke) return;
 
-    /* SHSimulateDrop: accepted -> Drop's HRESULT (S_FALSE here); refused -> DragLeave, TRUE */
+    /* SHSimulateDrop: accepted -> Drop's HRESULT (S_FALSE here); refused -> DragLeave, S_FALSE;
+     * failed DragEnter -> returns DragEnter's HRESULT without calling Drop or DragLeave */
     POINTL pt = { 3, 4 };
     DWORD eff = DROPEFFECT_COPY;
+    enter_hr = S_OK;
     enter_effect = DROPEFFECT_COPY;
-    CHECK(sim_drop(&drop_target, NULL, MK_LBUTTON, &pt, &eff) == (BOOL)S_FALSE);
+    CHECK(sim_drop(&drop_target, NULL, MK_LBUTTON, &pt, &eff) == S_FALSE);
     CHECK(dt_enters == 1 && dt_drops == 1 && dt_leaves == 0 && dt_keys == MK_LBUTTON && dt_pt.x == 3 && dt_pt.y == 4);
     enter_effect = DROPEFFECT_NONE;
-    CHECK(sim_drop(&drop_target, NULL, 0, NULL, NULL) == TRUE);
+    CHECK(sim_drop(&drop_target, NULL, 0, NULL, NULL) == S_FALSE);
     CHECK(dt_enters == 2 && dt_drops == 1 && dt_leaves == 1 && dt_pt.x == 0 && dt_pt.y == 0);
-    CHECK(!sim_drop(NULL, NULL, 0, NULL, NULL));
-    CHECK(!sim_drop(&drop_target, NULL, 0, (POINTL *)noaccess, NULL));   /* unreadable point: no calls */
-    CHECK(dt_enters == 2);
+    enter_hr = E_FAIL;
+    enter_effect = DROPEFFECT_COPY;
+    CHECK(sim_drop(&drop_target, NULL, 0, NULL, NULL) == E_FAIL);
+    CHECK(dt_enters == 3 && dt_drops == 1 && dt_leaves == 1);
+    enter_hr = S_OK;
+    CHECK(sim_drop(NULL, NULL, 0, NULL, NULL) == E_INVALIDARG);
+    CHECK(sim_drop(&drop_target, NULL, 0, (POINTL *)noaccess, NULL) == E_INVALIDARG);   /* unreadable point: no calls */
+    CHECK(dt_enters == 3);
 
     /* IUnknown_HandleIRestrict */
     DWORD res = 0;
@@ -479,59 +488,37 @@ static void test_uxtheme(void)
 }
 
 #ifdef __i386__
-/* bytes the callee left on the stack: 0 when a stdcall function pops exactly its n arguments */
-static unsigned stack_left(FARPROC fn, const DWORD *args, unsigned n)
-{
-    unsigned left;
-    __asm__ volatile(
-        "movl %%esp, %%esi\n\t"
-        "movl %[n], %%ecx\n"
-        "1:\n\t"
-        "pushl -4(%[a],%%ecx,4)\n\t"
-        "loop 1b\n\t"
-        "call *%[fn]\n\t"
-        "movl %%esi, %%eax\n\t"
-        "subl %%esp, %%eax\n\t"
-        "movl %%esi, %%esp\n\t"
-        : "=a"(left)
-        : [a] "r"(args), [n] "r"(n), [fn] "r"(fn)
-        : "ecx", "edx", "esi", "memory", "cc");
-    return left;
-}
-
 static void test_i386_arity(void)
 {
     static WCHAR wbuf[8];
     static char abuf[8];
-    static const struct { HMODULE *mod; int ord; const char *name; unsigned n; } calls[] = {
+    static const struct { HMODULE *mod; int ord; const char *name; int n; } calls[] = {
         { &shlwapi, 186, NULL, 5 }, { &shlwapi, 190, NULL, 5 }, { &shlwapi, 195, NULL, 2 }, { &shlwapi, 258, NULL, 6 },
-        { &shlwapi, 259, NULL, 1 }, { &shlwapi, 262, NULL, 1 }, { &shlwapi, 264, NULL, 4 }, { &shlwapi, 265, NULL, 2 },
-        { &shlwapi, 279, NULL, 3 }, { &shlwapi, 363, NULL, 4 }, { &shlwapi, 291, NULL, 7 }, { &shlwapi, 292, NULL, 7 },
+        { &shlwapi, 259, NULL, 1 }, { &shlwapi, 261, NULL, 0 }, { &shlwapi, 262, NULL, 1 }, { &shlwapi, 264, NULL, 4 },
+        { &shlwapi, 265, NULL, 2 }, { &shlwapi, 279, NULL, 3 }, { &shlwapi, 363, NULL, 4 }, { &shlwapi, 291, NULL, 7 },
+        { &shlwapi, 292, NULL, 7 },
         { &comctl32, 382, NULL, 1 }, { &comctl32, 414, NULL, 2 },
-        { &shell32, 244, NULL, 2 }, { &shell32, 714, NULL, 1 },
-        { &shell32, 0, "SheRemoveQuotesW", 1 }, { &shell32, 0, "SheRemoveQuotesA", 1 }, { &shell32, 0, "SheShortenPathW", 2 },
-        { &shell32, 0, "SheShortenPathA", 2 }, { &shell32, 0, "SheChangeDirExA", 1 },
-        { &uxtheme, 29, NULL, 1 }, { &oleaut32, 0, "SysAddRefString", 1 }, { &oleaut32, 0, "SysReleaseString", 1 },
+        { &shell32, 244, NULL, 2 }, { &shell32, 258, NULL, 0 }, { &shell32, 259, NULL, 0 }, { &shell32, 714, NULL, 1 },
+        { &shell32, 0, "SheGetCurDrive", 0 }, { &shell32, 0, "SheRemoveQuotesW", 1 }, { &shell32, 0, "SheRemoveQuotesA", 1 },
+        { &shell32, 0, "SheShortenPathW", 2 }, { &shell32, 0, "SheShortenPathA", 2 }, { &shell32, 0, "SheChangeDirExA", 1 },
+        { &uxtheme, 1, NULL, 0 }, { &uxtheme, 29, NULL, 1 }, { &uxtheme, 104, NULL, 0 },
+        { &oleaut32, 0, "SysAddRefString", 1 }, { &oleaut32, 0, "SysReleaseString", 1 },
     };
+    BOOL (WINAPI *delete_q)(HANDLE) = (void *)ord(shlwapi, 262);
     for (unsigned i = 0; i < sizeof calls / sizeof *calls; i++) {
-        DWORD args[8] = { 0 };
+        unsigned args[8] = { 0 }, eax = 0;
         if (calls[i].ord == 291 || calls[i].ord == 292) args[6] = 5;   /* a resource ID as value name: -1 at once */
-        if (calls[i].name && !strcmp(calls[i].name, "SheRemoveQuotesW")) args[0] = (DWORD)(ULONG_PTR)wbuf;
-        if (calls[i].name && !strcmp(calls[i].name, "SheRemoveQuotesA")) args[0] = (DWORD)(ULONG_PTR)abuf;
-        if (calls[i].name && !strcmp(calls[i].name, "SheChangeDirExA")) args[0] = (DWORD)(ULONG_PTR)".";
+        if (calls[i].name && !strcmp(calls[i].name, "SheRemoveQuotesW")) args[0] = (unsigned)(ULONG_PTR)wbuf;
+        if (calls[i].name && !strcmp(calls[i].name, "SheRemoveQuotesA")) args[0] = (unsigned)(ULONG_PTR)abuf;
+        if (calls[i].name && !strcmp(calls[i].name, "SheChangeDirExA")) args[0] = (unsigned)(ULONG_PTR)".";
         FARPROC fn = calls[i].name ? GetProcAddress(*calls[i].mod, calls[i].name) : ord(*calls[i].mod, calls[i].ord);
         CHECK(fn != NULL);
         if (!fn) continue;
-        unsigned left = stack_left(fn, args, calls[i].n);
-        if (left) printf("%s %d left %u bytes\n", calls[i].name ? calls[i].name : "ordinal", calls[i].ord, left);
-        CHECK(left == 0);
+        int drift = abi32_esp_drift((const void *)fn, args, calls[i].n, 0, &eax);
+        if (drift) printf("%s %d drift %d bytes\n", calls[i].name ? calls[i].name : "ordinal", calls[i].ord, drift);
+        CHECK(drift == 0);
+        if (calls[i].mod == &shlwapi && calls[i].ord == 261 && eax && delete_q) CHECK(delete_q((HANDLE)(ULONG_PTR)eax));
     }
-    /* the argument-less ones run through the plain pointer */
-    HANDLE (WINAPI *create_q)(void) = (void *)ord(shlwapi, 261);
-    BOOL (WINAPI *delete_q)(HANDLE) = (void *)ord(shlwapi, 262);
-    HANDLE q = create_q ? create_q() : NULL;
-    CHECK(q != NULL);
-    if (q) CHECK(delete_q(q));
 }
 #endif
 

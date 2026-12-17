@@ -5469,6 +5469,8 @@ static WINAPI BOOL tt_SmoothScrollWindow(const SMOOTHSCROLLSTRUCT_ *s)
     memset(upd, 0, sizeof *upd);
     UINT fl = ss.flags & 0xFFFF;   /* the SW_* flags; the high word selects animation */
     if ((ss.x2 & 1) && ss.scrollfun) return ss.scrollfun(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl);
+    if ((ss.scroll && !tt_mem_readable(ss.scroll, sizeof(RECT))) || (ss.clip && !tt_mem_readable(ss.clip, sizeof(RECT))))
+        return FALSE;
     static auto sw = u32<int (WINAPI *)(HWND, int, int, const RECT *, const RECT *, HANDLE, RECT *, UINT)>("ScrollWindowEx");
     return sw ? sw(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl) : FALSE;
 }
