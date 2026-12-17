@@ -42,7 +42,7 @@ static HANDLE image_section(const char *path)
     return s;
 }
 /* map with n ImageMachine parameters of machine m; the view is kept in *view if asked, else unmapped */
-static LONG map_machine(HANDLE sec, USHORT m, ULONG n, void **view)
+static LONG map_machine(HANDLE sec, ULONG64 m, ULONG n, void **view)
 {
     EXTP e[2] = { { 6, m }, { 6, m } };
     void *p = NULL;
@@ -69,6 +69,7 @@ static void test_image_machine(void)
         st = map_machine(s, 0xAA64, 1, NULL); ok(st == ST_NOT_SUPPORTED, "ARM64: %#lx", st);
         st = map_machine(s, 0x162, 1, NULL);  ok(st == ST_NOT_SUPPORTED, "R3000: %#lx", st);
         st = map_machine(s, mine, 2, NULL);   ok(st == ST_INVALID_PARAM, "ImageMachine twice: %#lx", st);
+        st = map_machine(s, 0x10000 | mine, 1, NULL); ok(st == ST_NOT_SUPPORTED, "no 16-bit truncation: %#lx", st);
         CloseHandle(s);
     }
     /* the other architecture's copy (a prefix has it once a program of that architecture ran) */
@@ -76,14 +77,28 @@ static void test_image_machine(void)
     if (GetFileAttributesA(other_dll) == INVALID_FILE_ATTRIBUTES) { printf("skipped: no %s in this prefix\n", other_dll); return; }
     s = image_section(other_dll);
     if (!s) return;
+    /* only as its own machine (Wine wow64.c test_image_mappings) */
     st = map_machine(s, mine, 1, NULL);
-    ok(st == (is64 ? ST_NOT_SUPPORTED : 0) || (!is64 && st == ST_NOT_AT_BASE), "other image as %#x: %#lx", mine, st);
+    ok(st == ST_NOT_SUPPORTED, "other image as %#x: %#lx", mine, st);
     void *v = NULL;
-    st = map_machine(s, other, 1, is64 ? &v : NULL);
-    if (is64) {   /* an i386 image in a 64-bit process: mapped, with the mismatch status */
+    st = map_machine(s, other, 1, &v);
+    if (is64)   /* an i386 image in a 64-bit process: mapped, with the mismatch status */
         ok(st == ST_MACHINE_MISMATCH && v && *(WORD *)v == 0x5A4D, "i386 image as i386: %#lx %p", st, v);
-        if (v) ok(pUnmap(GetCurrentProcess(), v) == 0, "unmap the mismatched view");
-    } else ok(st == ST_NOT_SUPPORTED, "x64 image as i386: %#lx", st);
+    else ok(MAPPED(st) && v && *(WORD *)v == 0x5A4D, "x64 image as x64: %#lx %p", st, v);
+    if (v) ok(pUnmap(GetCurrentProcess(), v) == 0, "unmap the other image's view");
+    /* MapViewOfFile3: a positive status is a mapped view, not a failure (nor a leaked view) */
+    typedef void *(WINAPI *mv3_t)(HANDLE, HANDLE, void *, ULONG64, SIZE_T, ULONG, ULONG, EXTP *, ULONG);
+    mv3_t mv3 = (mv3_t)GetProcAddress(LoadLibraryA("kernelbase.dll"), "MapViewOfFile3");
+    if (mv3) {
+        EXTP e = { 6, other };
+        v = mv3(s, GetCurrentProcess(), NULL, 0, 0, 0, PAGE_READONLY, &e, 1);
+        ok(v && *(WORD *)v == 0x5A4D, "MapViewOfFile3 as %#x: %p %lu", other, v, GetLastError());
+        if (v) ok(UnmapViewOfFile(v), "unmap the MapViewOfFile3 view");
+        e.value = mine;
+        SetLastError(0xdeadbeef);
+        ok(!mv3(s, GetCurrentProcess(), NULL, 0, 0, 0, PAGE_READONLY, &e, 1) && GetLastError() == ERROR_NOT_SUPPORTED,
+           "MapViewOfFile3 as %#x: %lu", mine, GetLastError());
+    }
     CloseHandle(s);
 }
 
@@ -330,6 +345,13 @@ static void test_bmp(const char *dir)
         ok(b == NULL, "biSize %lu loaded", bad[i]);
         DeleteObject(b);
     }
+    /* 8 bpp, 256 colours, yet the file ends after 4 of them: bfOffBits inside the table does not make it fit */
+    memcpy(d, bmp_gap, sizeof d);
+    d[28] = 8;
+    memset(d + 46, 0, 4);
+    b = load_bmp(path, d, sizeof d);
+    ok(b == NULL, "truncated colour table loaded");
+    DeleteObject(b);
 }
 
 static HICON icon_1x1(DWORD argb, BOOL keep)
@@ -391,6 +413,22 @@ static void test_set_cursor(void)
     ok(SetCursor(c) == NULL && GetLastError() == 0xdeadbeef && GetCursor() == c, "SetCursor of the dead current one");
     ok(SetCursor(NULL) == NULL && GetCursor() == NULL, "SetCursor(NULL) after it");
     ok(!DestroyCursor(c), "DestroyCursor again");
+    /* the dead active cursor's slot taken by a new icon: that one is no active cursor */
+    c = (HCURSOR)icon_1x1(0xFF102030, FALSE);
+    SetCursor(c);
+    ok(!DestroyCursor(c), "DestroyCursor(active) once more");
+    HICON n = icon_1x1(0xFF405060, FALSE);
+    SetLastError(0xdeadbeef);
+    ok(n && DestroyIcon(n) && !alive(n), "a new icon (slot of the dead cursor) is destroyed: %lu", GetLastError());
+    n = icon_1x1(0xFF405060, FALSE);
+    ok(n && SetCursor(arrow) == NULL && GetCursor() == arrow, "SetCursor: the dead cursor, not the new icon");
+    DestroyIcon(n);
+    /* an active shared cursor: DestroyCursor leaves it and says TRUE */
+    DWORD sz = dib32(dib, 32, 0xFF102030, 0);
+    c = (HCURSOR)CreateIconFromResourceEx(dib, sz, TRUE, 0x30000, 0, 0, LR_SHARED);   /* an icon is a cursor too */
+    ok(c && SetCursor(c) == arrow, "SetCursor of a shared cursor");
+    SetLastError(0xdeadbeef);
+    ok(DestroyCursor(c) && alive((HICON)c) && GetCursor() == c && GetLastError() == 0xdeadbeef, "DestroyCursor(active shared): %lu", GetLastError());
     SetCursor(orig ? orig : arrow);
 }
 

@@ -761,6 +761,10 @@ static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_i
 static bool cursor_applied_visible;
 static uint64_t cursor_applied_gen;
 static uint64_t cursor_applied_epoch;
+/* the generation of current_cursor's object when it was set (0: system cursor): a slot reused after DestroyCursor of
+ * the active cursor is another object, not the current cursor */
+static uint64_t current_cursor_gen, current_cursor_gen_epoch;
+HCURSOR tt_current_cursor(uint64_t *gen) { *gen = __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED); return current_cursor; }
 static __attribute__((noinline)) void log_cursor_change(HCURSOR c, int show, bool custom, bool blank, int idc, int w, int h, int hx, int hy)
 {
     static unsigned n;
@@ -795,6 +799,11 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
 {
     HCURSOR o = current_cursor;
     current_cursor = c;
+    if ((uintptr_t)c < 0x10000) __atomic_store_n(&current_cursor_gen, 0, __ATOMIC_RELAXED);
+    else if (uint64_t ep = tt_cursoricon_epoch(); c != o || ep != current_cursor_gen_epoch) {   /* epoch: no destroy since */
+        current_cursor_gen_epoch = ep;
+        __atomic_store_n(&current_cursor_gen, tt_cursoricon_gen(c), __ATOMIC_RELAXED);
+    }
     if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
         tt_xembed_cursor((show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
     /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor;
@@ -826,9 +835,10 @@ static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
      * (Windows, Wine cursoricon.c tests; bug: taken). The current one was checked when it was set. */
     uintptr_t v = (uintptr_t)c;
     if (v && c != current_cursor && (v < 32512 || v >= 32700) && !tt_cursoricon_gen(c)) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return NULL; }
+    uint64_t prev_gen = __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED);
     HCURSOR prev = tt_set_cursor_internal(c);
-    /* a destroyed previous cursor (DestroyCursor of the active one) is no cursor any more: NULL */
-    return (uintptr_t)prev >= 0x10000 && !tt_cursoricon_gen(prev) ? NULL : prev;
+    /* a destroyed previous cursor (DestroyCursor of the active one; its slot maybe reused since) is no cursor any more: NULL */
+    return (uintptr_t)prev >= 0x10000 && (!prev_gen || tt_cursoricon_gen(prev) != prev_gen) ? NULL : prev;
 }
 static WINAPI HCURSOR tt_GetCursor(void) { return current_cursor; }
 static WINAPI int tt_ShowCursor(BOOL show)
@@ -895,6 +905,7 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, size
     uint64_t mask_end = (comp == 6 /* BI_ALPHABITFIELDS */ && (bpp == 16 || bpp == 32)) ? 56 :
                         (comp == 3 /* BI_BITFIELDS */ && (bpp == 16 || bpp == 32)) ? 52 : 40;
     uint64_t off = std::max<uint64_t>(hsz, mask_end) + (uint64_t)colors * 4;
+    if (off > avail) return NULL;          /* masks and colour table must be there whatever bfOffBits says */
     if (bits_off >= hsz) off = bits_off;   /* a file's pixels are where bfOffBits says (bug: right after the colours) */
     if (off > avail) return NULL;
     bool uncomp = (comp == 0 /* BI_RGB */ || comp == 3 /* BI_BITFIELDS */ || comp == 6 /* BI_ALPHABITFIELDS */);

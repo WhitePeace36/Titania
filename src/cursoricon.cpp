@@ -853,6 +853,7 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
 }
 static WINAPI HICON tt_CopyIcon(HICON h) { return copy_icon(h, 0, 0, 0); }
 
+HCURSOR tt_current_cursor(uint64_t *gen);   /* user32_input.cpp */
 static WINAPI BOOL destroy(HICON h)
 {
     uintptr_t v = (uintptr_t)h;
@@ -862,8 +863,10 @@ static WINAPI BOOL destroy(HICON h)
         return FALSE;
     }
     size_t idx = (v - ICON_BASE) / 4;
-    /* the active cursor goes too, yet the call says FALSE without an error (Windows, Wine cursoricon.c tests; bug: kept) */
-    bool active = api<HCURSOR (WINAPI *)(void)>("user32", "GetCursor")() == (HCURSOR)h;
+    /* the active cursor goes too, yet the call says FALSE without an error (Windows, Wine cursoricon.c tests; bug: kept).
+     * Active: the very object SetCursor took, not a later one in its reused slot. */
+    uint64_t cur_gen = 0;
+    bool active = tt_current_cursor(&cur_gen) == (HCURSOR)h;
     icon_obj *del = nullptr;
     std::vector<icon_obj *> del_frames;
     std::vector<std::pair<uintptr_t, uint64_t>> inval;
@@ -874,7 +877,9 @@ static WINAPI BOOL destroy(HICON h)
         tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_);
         return FALSE;
     }
-    if (!icons[idx]->shared) {
+    active = active && icons[idx]->gen == cur_gen;
+    bool shared = icons[idx]->shared;   /* LR_SHARED: never destroyed, so TRUE even when active */
+    if (!shared) {
         icon_obj *o = icons[idx];
         gone_gen = o->gen;
         icons[idx] = nullptr;
@@ -887,7 +892,7 @@ static WINAPI BOOL destroy(HICON h)
     delete del;
     for (const auto &p : inval) tt_wl_invalidate_cursor_cache(p.first, p.second);
     if (gone_gen) tt_wl_invalidate_cursor_cache(v, gone_gen);
-    return !active;
+    return shared || !active;
 }
 static WINAPI BOOL tt_DestroyIcon(HICON h) { return destroy(h); }
 static WINAPI BOOL tt_DestroyCursor(HCURSOR h) { return destroy((HICON)h); }

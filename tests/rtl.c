@@ -735,7 +735,7 @@ static void test_ldr(void)
             USHORT exp_cur = sizeof(void *) == 8 ? 0 : 0x014C;
             CHECK(pRtlWow64GetProcessMachines(GetCurrentProcess(), &cur, &nat) == 0 && cur == exp_cur && nat == 0x8664);
             cur = 0xDEAD; nat = 0xBEEF;
-            CHECK(pRtlWow64GetProcessMachines(NULL, &cur, &nat) == 0 && cur == exp_cur && nat == 0x8664);
+            CHECK(pRtlWow64GetProcessMachines(NULL, &cur, &nat) == 0 && cur == 0 && nat == 0x8664);   /* NULL: no process, no current machine */
             nat = 0xBEEF;
             CHECK(pRtlWow64GetProcessMachines(GetCurrentProcess(), NULL, &nat) == 0 && nat == 0x8664);
             cur = 0xDEAD;

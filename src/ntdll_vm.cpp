@@ -404,7 +404,10 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req, USHORT *machine 
             if (ep.ULong64) return ST_NOT_SUPPORTED;
             break;
         case 6:     /* MemExtendedParameterImageMachine: for SEC_IMAGE views of multi-architecture images */
-            if (machine) *machine = (USHORT)ep.ULong;
+            if (machine) {
+                if (ep.ULong > 0xFFFF) return ST_NOT_SUPPORTED;   /* no such COFF machine; never truncate to another one */
+                *machine = (USHORT)ep.ULong;
+            }
             break;
         default: return ST_INVALID_PARAMETER;
         }
@@ -1160,7 +1163,9 @@ static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void 
     USHORT machine = 0, img_machine = 0;
     auto trace = [&](NTSTATUS st) {
         /* an i386 image mapped into a 64-bit process: mapped, with STATUS_IMAGE_MACHINE_TYPE_MISMATCH (Windows 11) */
-        if (TT_64 && img_machine == 0x14c && (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE)) st = (NTSTATUS)0x4000000E;
+        extern int tt_process_is_32bit(HANDLE h);
+        if (img_machine == 0x14c && (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) && tt_process_is_32bit(process) == 0)
+            st = (NTSTATUS)0x4000000E;
         if (__builtin_expect(tt_debug, 0) && st < 0)
             TT_TRACE("NtMapViewOfSectionEx(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
                      sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
@@ -1793,7 +1798,7 @@ static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULON
     LARGE_INTEGER off; off.QuadPart = (LONGLONG)offset;
     /* a NULL process is the current one (Windows 10.0.26100), as for VirtualAlloc2 */
     NTSTATUS st = nt_map_view_of_section_ex_impl(h, process ? process : (HANDLE)(LONG_PTR)-1, &base, &off, &size, type, prot, params, count, false);
-    if (st) { tt_set_last_error(status_error(st)); return NULL; }
+    if (st < 0) { tt_set_last_error(status_error(st)); return NULL; }   /* STATUS_IMAGE_NOT_AT_BASE / _MACHINE_TYPE_MISMATCH: mapped */
     return base;
 }
 static WINAPI void *tt_MapViewOfFile3FromApp(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)

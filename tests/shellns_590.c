@@ -471,7 +471,7 @@ static void file_info(void)
         CHECK(DestroyIcon(h), "a shared icon");
     }
     ICONINFOEXW ix = { sizeof ix };
-    CHECK(GetIconInfoExW(LoadIconW(NULL, MAKEINTRESOURCEW(32515)), &ix) && ix.fIcon && ix.wResID == 32515 && !ix.szModName[0], "warning: %d %d %ls", ix.fIcon, ix.wResID, ix.szModName);
+    CHECK(GetIconInfoExW(LoadIconW(NULL, MAKEINTRESOURCEW(32515)), &ix) && ix.fIcon && ix.wResID == 32515 && !lstrcmpiW(ix.szModName, L"user32.dll"), "warning: %d %d %ls", ix.fIcon, ix.wResID, ix.szModName);
     DeleteObject(ix.hbmMask); DeleteObject(ix.hbmColor);
     SHSTOCKICONINFO w = { sizeof w }, e = { sizeof e };
     SHGetStockIconInfo(SIID_WARNING, SHGSI_SYSICONINDEX, &w);

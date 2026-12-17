@@ -126,7 +126,7 @@ static HICON test_indirect(void)
     DeleteObject(back.hbmMask);
     ICONINFO bad = { TRUE, 0, 0, NULL, color };
     SetLastError(0xdeadbeef);
-    CHECK(CreateIconIndirect(&bad) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(CreateIconIndirect(&bad) == NULL && GetLastError() == 0xdeadbeef);   /* no mask: fails, last error untouched (Win11) */
     CHECK(DestroyIcon(mic));
     DeleteObject(color); DeleteObject(mask); DeleteObject(m2);
     return c;
@@ -987,7 +987,7 @@ static void test_fuzz_regressions(void)
             gcfi_t gcfi = (gcfi_t)GetProcAddress(GetModuleHandleA("user32"), "GetCursorFrameInfo");
             if (gcfi) {
                 DWORD rate = 0, steps = 0;
-                CHECK(gcfi(cur, 0, 0, &rate, &steps) != NULL && gcfi(cur, 0, 0, &rate, &steps) != cur && rate == 0x7FFFFFFFu && steps == 1);
+                CHECK(gcfi(cur, 0, 0, &rate, &steps) == cur && rate == 0 && steps == 1);   /* one frame: the cursor itself, rate 0 (Win11) */
             }
             DestroyCursor(cur);
         }
