@@ -1418,7 +1418,9 @@ bool tt_comctl32_register(const WCHAR *name)
     }
     return false;
 }
-static bool comctl_v6_active()
+/* also used by tooltips.cpp (TTM_ADJUSTRECT margins differ by version) */
+bool comctl_v6_active();
+bool comctl_v6_active()
 {
     typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
     if (auto pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW")) {

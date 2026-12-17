@@ -25,6 +25,8 @@
 
 using namespace tt_ui;
 
+bool comctl_v6_active();   /* comctl32.cpp */
+
 namespace {
 
 enum { TTS_ALWAYSTIP = 1, TTS_NOPREFIX = 2, TTS_NOANIMATE = 0x10, TTS_NOFADE = 0x20, TTS_BALLOON = 0x40, TTS_CLOSE = 0x80 };
@@ -70,6 +72,7 @@ struct tooltip {
     COLORREF bk = 0xFFFFFFFF, fg = 0xFFFFFFFF;
     int max_width = -1;
     RECT margin = {};
+    bool v6 = false;   /* created under a comctl32 v6 activation context */
     HANDLE font = nullptr;
     std::u16string tip, title;
     UINT title_icon = 0;
@@ -422,6 +425,7 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t = ctl_attach<tooltip>(h);
         if (!t) return FALSE;
         t->hwnd = h;
+        t->v6 = comctl_v6_active();
         DWORD orig_st = style_of(h);
         DWORD new_st = (orig_st & ~(0x40000000u /* WS_CHILD */ | 0x01000000u /* WS_MAXIMIZE */ | 0x00800000u /* WS_BORDER */ | 0x00400000u /* WS_DLGFRAME */))
                      | 0x80000000u /* WS_POPUP */ | 0x04000000u /* WS_CLIPSIBLINGS */;
@@ -594,7 +598,11 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!r) return FALSE;
         int dx = PAD_X + metric(5), dy = PAD_Y + metric(6);
         if (style_of(h) & TTS_BALLOON) { dx += 8; dy += 8; }
-        /* v6 leaves TTM_SETMARGIN out (only v5 adds it) */
+        if (!t->v6) {   /* v6 leaves TTM_SETMARGIN out (only v5 adds it) */
+            const RECT &mg = t->margin;
+            if (wp) { r->left -= mg.left; r->right += mg.right; r->top -= mg.top; r->bottom += mg.bottom; }
+            else { r->left += mg.left; r->right -= mg.right; r->top += mg.top; r->bottom -= mg.bottom; }
+        }
         if (wp) { r->left -= dx; r->right += dx; r->top -= dy; r->bottom += dy; }
         else { r->left += dx; r->right -= dx; r->top += dy; r->bottom -= dy; }
         return TRUE;

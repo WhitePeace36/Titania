@@ -1,6 +1,6 @@
 /* Wave 1093: Wine comctl32 conformance (listview, tooltips, toolbar) against Windows 11 26100 behaviour.
  *  1. Tooltips: TTM_ADDTOOLA takes hwnd/uId whatever cbSize (the A struct is thunked), so TTM_DELTOOLA finds it;
- *     TTM_SETTOOLINFO changes TTF_SUBCLASS without (un)subclassing; v6 TTM_ADJUSTRECT ignores TTM_SETMARGIN.
+ *     TTM_SETTOOLINFO changes TTF_SUBCLASS without (un)subclassing; TTM_ADJUSTRECT adds TTM_SETMARGIN in v5, v6 ignores it.
  *  2. List view: LVM_GETITEM leaves a subitem's iImage alone without LVS_EX_SUBITEMIMAGES and returns
  *     I_IMAGECALLBACK when the parent does not answer; LVM_GETSUBITEMRECT works for any item index; the first
  *     focus starts the selection mark; header notifications reach an ANSI parent as HDN_*A with ANSI text,
@@ -19,6 +19,57 @@ static int fails;
 
 /* ------------------------------------------------------------ 1. tooltips */
 static LRESULT CALLBACK plain_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
+
+/* TTM_ADJUSTRECT: v5 adds TTM_SETMARGIN, v6 leaves it out */
+static void check_adjust_rect(HWND tt, BOOL v6)
+{
+    RECT r0 = { 10, 10, 50, 50 }, r1 = r0, s0 = r0, s1 = r0, m = { 100, 100, 100, 100 }, z = { 0, 0, 0, 0 };
+    CHECK(SendMessageA(tt, TTM_ADJUSTRECT, TRUE, (LPARAM)&r0));
+    CHECK(SendMessageA(tt, TTM_ADJUSTRECT, FALSE, (LPARAM)&s0));
+    SendMessageA(tt, TTM_SETMARGIN, 0, (LPARAM)&m);
+    CHECK(SendMessageA(tt, TTM_ADJUSTRECT, TRUE, (LPARAM)&r1));
+    CHECK(SendMessageA(tt, TTM_ADJUSTRECT, FALSE, (LPARAM)&s1));
+    if (!v6) { InflateRect(&r0, 100, 100); InflateRect(&s0, -100, -100); }
+    CHECK(EqualRect(&r0, &r1));
+    CHECK(EqualRect(&s0, &s1));
+    SendMessageA(tt, TTM_SETMARGIN, 0, (LPARAM)&z);
+    CHECK(!SendMessageA(tt, TTM_ADJUSTRECT, TRUE, 0));
+}
+
+/* a tooltip created under a comctl32 v6 activation context */
+static void test_adjust_rect_v6(void)
+{
+    static const char manifest[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+        "<assemblyIdentity type=\"win32\" name=\"Titania.Wave1093\" version=\"1.0.0.0\" processorArchitecture=\"*\" />\n"
+        "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+        "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\" />"
+        "</dependentAssembly></dependency></assembly>\n";
+    char tmpdir[MAX_PATH], mpath[MAX_PATH + 32];
+    GetTempPathA(MAX_PATH, tmpdir);
+    snprintf(mpath, sizeof mpath, "%s\\w1093_cc6.manifest", tmpdir);
+    HANDLE fh = CreateFileA(mpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(fh != INVALID_HANDLE_VALUE);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(fh, manifest, (DWORD)(sizeof manifest - 1), &wr, NULL);
+    CloseHandle(fh);
+    ACTCTXA act;
+    memset(&act, 0, sizeof act);
+    act.cbSize = sizeof act; act.lpSource = mpath;
+    HANDLE ctx = CreateActCtxA(&act);
+    CHECK(ctx != INVALID_HANDLE_VALUE);
+    ULONG_PTR cookie = 0;
+    if (ctx != INVALID_HANDLE_VALUE && ActivateActCtx(ctx, &cookie)) {
+        HWND tt = CreateWindowExA(WS_EX_TOPMOST, TOOLTIPS_CLASSA, NULL, TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 100, 100, NULL, NULL, NULL, 0);
+        CHECK(tt != NULL);
+        if (tt) { check_adjust_rect(tt, TRUE); DestroyWindow(tt); }
+        DeactivateActCtx(0, cookie);
+    }
+    if (ctx != INVALID_HANDLE_VALUE) ReleaseActCtx(ctx);
+    DeleteFileA(mpath);
+}
 
 static void test_tooltips(void)
 {
@@ -74,16 +125,10 @@ static void test_tooltips(void)
     CHECK((WNDPROC)GetWindowLongPtrA(b, GWLP_WNDPROC) == plain_proc);
     CHECK(SendMessageA(tt, TTM_GETTOOLCOUNT, 0, 0) == 0);
 
-    /* TTM_ADJUSTRECT: v6 leaves the margins out */
-    RECT r0 = { 0, 0, 0, 0 }, r1 = { 0, 0, 0, 0 }, m = { 100, 100, 100, 100 }, z = { 0, 0, 0, 0 };
-    CHECK(SendMessageA(tt, TTM_ADJUSTRECT, TRUE, (LPARAM)&r0));
-    SendMessageA(tt, TTM_SETMARGIN, 0, (LPARAM)&m);
-    CHECK(SendMessageA(tt, TTM_ADJUSTRECT, TRUE, (LPARAM)&r1));
-    CHECK(EqualRect(&r0, &r1));
-    SendMessageA(tt, TTM_SETMARGIN, 0, (LPARAM)&z);
-    CHECK(!SendMessageA(tt, TTM_ADJUSTRECT, TRUE, 0));
+    check_adjust_rect(tt, FALSE);   /* unmanifested: comctl32 v5 */
     DestroyWindow(a); DestroyWindow(b);
     DestroyWindow(tt);
+    test_adjust_rect_v6();
 }
 
 /* ------------------------------------------------------------ 2. list view */
