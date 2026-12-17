@@ -94,6 +94,7 @@ std::unordered_map<HDC, HANDLE> dc_cs_map;
 std::unordered_map<HDC, std::u16string> dc_icm_profile;
 std::unordered_map<HANDLE, spool_handle_obj *> spool_table;
 std::unordered_map<HDC, virt_res> dc_virt_res;
+std::unordered_map<HDC, void *> g_dc_pldc;   /* vSetPldc / pldcGet */
 std::unordered_map<HGDIOBJ, HANDLE> g_obj_owners;
 DWORD g_magic_colors[10] = {};
 int32_t g_eudc_enabled = 1;
@@ -274,6 +275,7 @@ extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
     dc_cs_map.erase(key);
     dc_icm_profile.erase(key);
     dc_virt_res.erase(key);
+    g_dc_pldc.erase(hdc);   /* a reused HDC value must not inherit the old DC's pointer */
 }
 
 static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, DWORD nSize)
@@ -883,7 +885,6 @@ static void *exp_pfnSelectPalette = (void *)tt_gdi_pfn_SelectPalette;
 
 /* ---- Internal GDI32 / ModernCore / LDC / PEB / Shared Globals (27 exports) ---- */
 namespace {
-std::unordered_map<HDC, void *> g_dc_pldc;
 thread_local void *tls_caller_info_stack[16] = {};
 thread_local int tls_caller_info_depth = 0;
 thread_local void *tls_caller_storage = nullptr;

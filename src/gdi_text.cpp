@@ -1152,11 +1152,11 @@ static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, 
     if (FT_Load_Sfnt_Table(f->main.face, tag, 0, nullptr, &len)) return 0xFFFFFFFF;
     if (offset > len) return 0xFFFFFFFF;
     if (!out || !n) return (DWORD)(len - offset);
-    std::vector<uint8_t> all(len);
-    if (FT_Load_Sfnt_Table(f->main.face, tag, 0, all.data(), &len)) return 0xFFFFFFFF;
-    DWORD c = std::min<DWORD>(n, (DWORD)(len - offset));
-    memcpy(out, all.data() + offset, c);
-    return c;
+    /* only the asked bytes, straight into the buffer: no copy of the whole table or file (25 MB CJK .ttc) per call */
+    FT_ULong c = std::min<FT_ULong>(n, len - offset);
+    if (!c) return 0;
+    if (!tt_mem_writable(out, c) || FT_Load_Sfnt_Table(f->main.face, tag, (FT_Long)offset, (FT_Byte *)out, &c)) return 0xFFFFFFFF;
+    return (DWORD)c;
 }
 /* GetTextCharsetInfo: the realized charset and the face's FONTSIGNATURE (OS/2 Unicode and code page ranges) */
 static void font_signature(FT_Face face, DWORD sig[6]);

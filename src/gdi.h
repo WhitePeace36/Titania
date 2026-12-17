@@ -168,6 +168,7 @@ void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR
 bool tt_mf_alphablend(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD bf, int dsw, int dsh);
 void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o);
 void tt_mf_object_deleted(HGDIOBJ h);
+void tt_mf_dc_erase(HDC h);   /* per-DC SetMapperFlags state */
 /* EMR_GRADIENTFILL (vert: TRIVERTEX[nvert], idx: 2 or 3 indexes per mesh); false for an old-style metafile */
 bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx, ULONG ngrad, ULONG mode);
 void gdi_lock(void);

@@ -571,6 +571,10 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
             if (ex.domain == jc.domain && ex.path == jc.path && ex.name == jc.name) { ex = jc; replaced = true; break; }
         }
         if (!replaced) s->long_cookies.push_back(std::move(jc));
+        if (CURL *j = jar_handle(s)) {   /* a short copy in libcurl's jar would be sent instead: an expired line deletes it */
+            std::string del = "Set-Cookie: " + name + "=; domain=" + eff_dom + "; path=" + eff_path + "; expires=Thu, 01 Jan 1970 00:00:01 GMT";
+            cu.easy_setopt(j, CURLOPT_COOKIELIST, del.c_str());
+        }
     } else {
         s->long_cookies.erase(std::remove_if(s->long_cookies.begin(), s->long_cookies.end(),
                                              [&](const jar_cookie &ex) {
@@ -591,6 +595,29 @@ void tt_http_end_session_cookies(tt_http_share *s)
                                          [](const jar_cookie &jc) { return jc.expires == 0; }),
                           s->long_cookies.end());
     pthread_mutex_unlock(&s->jar_mu);
+}
+static bool cookie_matches(const jar_cookie &c, const std::string &host, const std::string &dir, bool secure, bool httponly_ok, time_t now)
+{
+    bool match = host == c.domain || (c.subdomains && domain_covers(c.domain, host));
+    return match && !dir.compare(0, c.path.size(), c.path) && (!c.secure || secure) && (!c.httponly || httponly_ok) &&
+           !(c.expires && c.expires < now);
+}
+/* the long cookies a request to `url` carries ("a=1; b=2"); libcurl's jar never holds them */
+static std::string long_cookies_for(tt_http_share *s, const char *url)
+{
+    std::string r;
+    pthread_mutex_lock(&s->jar_mu);
+    if (!s->long_cookies.empty()) {
+        bool secure; std::string path, host = url_host(url, &path, &secure), dir = path_dir(path);
+        time_t now = time(nullptr);
+        for (const jar_cookie &c : s->long_cookies) {
+            if (!cookie_matches(c, host, dir, secure, true, now)) continue;
+            if (!r.empty()) r += "; ";
+            r += c.name.empty() ? c.value : c.name + "=" + c.value;
+        }
+    }
+    pthread_mutex_unlock(&s->jar_mu);
+    return r;
 }
 std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok)
 {
@@ -614,9 +641,7 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly
     }
     pthread_mutex_unlock(&s->jar_mu);
     for (const jar_cookie &c : all) {
-        bool match = host == c.domain || (c.subdomains && domain_covers(c.domain, host));
-        if (!match || dir.compare(0, c.path.size(), c.path) || (c.secure && !secure) || (c.httponly && !httponly_ok)) continue;
-        if (c.expires && c.expires < now) continue;
+        if (!cookie_matches(c, host, dir, secure, httponly_ok, now)) continue;
         if (!r.empty()) r += "; ";
         r += c.name.empty() ? c.value : c.name + "=" + c.value;
     }
@@ -661,7 +686,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
     }
     std::string line(p, len);
     if (is_status) {   /* a new response (interim, redirect or final) */
-        r->raw = line; r->resp.clear();
+        r->raw = line; r->resp.clear(); r->auth_wait = false;
         size_t a = line.find(' ');
         r->version = trim(line.substr(0, a));
         if (r->version.size() > 5 && r->version.find('.') == std::string::npos) r->version += ".0";   /* "HTTP/2" */
@@ -674,11 +699,16 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         bool redirect = false;
         if (r->follow && (r->status == 301 || r->status == 302 || r->status == 303 || r->status == 307 || r->status == 308))
             for (auto &h : r->resp) if (ieq(h.first, "Location")) redirect = true;
+        /* with credentials libcurl may answer this 401/407 and send again (it drops the challenge's body):
+         * publish it only when its body arrives (on_body) or the transfer ends, so the app sees the final response */
+        bool auth_wait = (r->status == 401 && (!r->user.empty() || !r->pass.empty())) ||
+                         (r->status == 407 && (!r->proxy_user.empty() || !r->proxy_pass.empty()));
         if (!interim && !redirect) {
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
-            r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv);
+            if (auth_wait) r->auth_wait = true;
+            else { r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv); }
         }
     } else {
         size_t c = line.find(':');
@@ -701,6 +731,7 @@ size_t on_body(char *p, size_t sz, size_t n, void *u)
     size_t len = sz * n;
     pthread_mutex_lock(&r->mu);
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return 0; }
+    if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; r->sent = true; }   /* a final 401/407 */
     if (r->body.size() - r->body_pos >= BODY_MAX) { r->paused = true; pthread_mutex_unlock(&r->mu); return CURL_WRITEFUNC_PAUSE; }
     if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
     r->body.append(p, len);
@@ -944,6 +975,13 @@ CURLcode perform(tt_http_req *r, CURL *h)
     cu.multi_cleanup(m);
     return c;
 }
+/* WINHTTP_AUTH_SCHEME_* -> CURLAUTH_*: only the scheme the app chose, never a downgrade to Basic; 0: any (WinINet) */
+long curl_auth(unsigned s)
+{
+    if (!s) return (long)CURLAUTH_ANY;
+    return (long)(((s & 1) ? CURLAUTH_BASIC : 0) | ((s & 2) ? CURLAUTH_NTLM : 0) | ((s & 8) ? CURLAUTH_DIGEST : 0) |
+                  ((s & 0x10) ? CURLAUTH_NEGOTIATE : 0));   /* Passport alone: CURLAUTH_NONE, nothing is sent */
+}
 void transfer_one(tt_http_req *r)
 {
     pthread_mutex_lock(&r->mu);
@@ -964,13 +1002,15 @@ void transfer_one(tt_http_req *r)
     }
     pthread_mutex_unlock(&r->mu);
 
-    /* a connection or TLS session set up with checks skipped is never shared with strict requests;
-     * EasyPool is gated to cookie-enabled strict-shared non-WebSocket handles because libcurl's
-     * cookie engine stays enabled across curl_easy_reset(). When Windows' Root/Disallowed stores
-     * change, share_box_for() rotates the share's CURLSH (migrating cookies) so stale keep-alive
-     * sockets and TLS sessions are dropped immediately while full pooling continues afterward. */
-    tt_http_share_box *box = (sh && r->verify && !r->ignore_cert) ? share_box_for(sh, trust_gen) : nullptr;
-    bool strict_shared = box && box->sh;
+    /* a connection or TLS session set up with checks skipped is never shared with strict requests (lax: a fresh,
+     * unpooled connection, no TLS session cache), but such requests still use the session's cookies and DNS;
+     * EasyPool is gated to cookie-enabled strict-shared non-WebSocket handles because libcurl's cookie engine
+     * stays enabled across curl_easy_reset(). When Windows' Root/Disallowed stores change, share_box_for()
+     * rotates the share's CURLSH (migrating cookies) so stale keep-alive sockets and TLS sessions are dropped
+     * immediately while full pooling continues afterward. */
+    bool lax = !r->verify || r->ignore_cert;
+    tt_http_share_box *box = sh ? share_box_for(sh, trust_gen) : nullptr;
+    bool strict_shared = !lax && box && box->sh;
     bool poolable = strict_shared && r->cookies && !r->websocket;
     CURL *h = poolable ? easy_pool().take() : cu.easy_init();
     if (!h) {
@@ -989,16 +1029,18 @@ void transfer_one(tt_http_req *r)
     }
     xfer x{ r, h, sh };
     curl_slist *hl = nullptr;
-    bool has_ua = false, has_cookie = false;
+    bool has_ua = false;
     for (auto &kv : r->headers) {
         std::string line = kv.first + ":" + (kv.second.empty() ? ";" : " " + kv.second);   /* "Name;" sends an empty value */
         if (kv.second.empty()) line = kv.first + ";";
         hl = cu.slist_append(hl, line.c_str());
         if (ieq(kv.first, "User-Agent")) has_ua = true;
-        if (ieq(kv.first, "Cookie")) has_cookie = true;
+    }
+    if (r->cookies && sh) {   /* libcurl won't send custom Cookie headers to another host on a redirect */
+        std::string lc = long_cookies_for(sh, r->url.c_str());
+        if (!lc.empty()) hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
     }
     hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
-    (void)has_cookie;
     char errbuf[CURL_ERROR_SIZE] = "";
     std::string url = r->url;
     if (r->websocket) {   /* libcurl does the upgrade handshake (key, accept check) and leaves the connection to us */
@@ -1040,9 +1082,17 @@ void transfer_one(tt_http_req *r)
     if (!r->noproxy.empty()) cu.easy_setopt(h, CURLOPT_NOPROXY, r->noproxy.c_str());
     if (!r->user.empty() || !r->pass.empty()) {
         cu.easy_setopt(h, CURLOPT_USERNAME, r->user.c_str()); cu.easy_setopt(h, CURLOPT_PASSWORD, r->pass.c_str());
-        cu.easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_ANY);
+        cu.easy_setopt(h, CURLOPT_HTTPAUTH, curl_auth(r->auth));
     }
-    if (strict_shared) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
+    if (!r->proxy_user.empty() || !r->proxy_pass.empty()) {
+        cu.easy_setopt(h, CURLOPT_PROXYUSERNAME, r->proxy_user.c_str()); cu.easy_setopt(h, CURLOPT_PROXYPASSWORD, r->proxy_pass.c_str());
+        cu.easy_setopt(h, CURLOPT_PROXYAUTH, curl_auth(r->proxy_auth));
+    }
+    if (box && box->sh) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
+    if (lax) {
+        cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L); cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
+        cu.easy_setopt(h, CURLOPT_SSL_SESSIONID_CACHE, 0L);
+    }
     if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
     const std::string &m = r->method;
     std::string post_buf;
@@ -1071,6 +1121,7 @@ void transfer_one(tt_http_req *r)
     char *eff = nullptr; cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
     pthread_mutex_lock(&r->mu);
     if (eff) r->effective_url = eff;
+    if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; }   /* a final 401/407 without a body */
     r->err = map_error(c, r);
     if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;   /* upgrade refused: an ordinary response */
     if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);

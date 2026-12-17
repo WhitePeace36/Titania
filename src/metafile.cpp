@@ -1678,4 +1678,5 @@ static WINAPI DWORD tt_SetMapperFlags(HDC h, DWORD flags)
     v = flags;
     return old;
 }
+void tt_mf_dc_erase(HDC h) { mapper_flags.erase(h); }   /* destroy(): a reused HDC value starts at 0 */
 TT_EXPORTS("gdi32", gdi_mapper, TT_X(SetMapperFlags))

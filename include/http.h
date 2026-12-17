@@ -46,7 +46,8 @@ struct tt_http_req {
     /* request: set before tt_http_start */
     std::string method = "GET", url, agent, proxy, noproxy;   /* proxy "": environment, "-": none */
     std::vector<std::pair<std::string, std::string>> headers;
-    std::string user, pass;
+    std::string user, pass, proxy_user, proxy_pass;
+    unsigned auth = 0, proxy_auth = 0;                        /* WINHTTP_AUTH_SCHEME_* the credentials answer; 0: any (WinINet) */
     tt_http_share *share = nullptr;
     bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = true;
     unsigned ignore_cert = 0;                                 /* with verify: TT_CERT_IGNORE_* checks skipped */
@@ -63,6 +64,7 @@ struct tt_http_req {
     bool started = false, joined = false;
     unsigned trust_gen = 0;                                   /* crypt32 trust generation captured at tt_http_start */
     bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
+    bool auth_wait = false;                                   /* a 401/407 libcurl may still answer: published at body or end */
     void *multi = nullptr;   /* the transfer's CURLM while it runs: a cancel wakes its poll at once (bug: closing an
                                 in-flight request blocked up to 1 s) */
     tt_http_err err = TT_HTTP_OK; std::string errtext;

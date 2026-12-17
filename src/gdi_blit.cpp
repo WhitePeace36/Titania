@@ -817,9 +817,19 @@ static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void
     gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!vert || !nvert || !grad || !ngrad || mode > 2 || ngrad > 0x10000000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    const ULONG *idx = (const ULONG *)grad;
-    ULONG per = mode == 2 ? 3 : 2;
-    for (ULONG i = 0; i < ngrad * per; i++) if (idx[i] >= nvert) return FALSE;
+    ULONG per = mode == 2 ? 3 : 2, nidx = ngrad * per;   /* ngrad <= 2^28: no overflow */
+    if (!tt_mem_readable(grad, (size_t)nidx * sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* read once: a racing program thread must not turn a checked index into one past the vertices */
+    std::unique_ptr<ULONG[]> idx_copy(new (std::nothrow) ULONG[nidx]);
+    if (!idx_copy) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(idx_copy.get(), grad, (size_t)nidx * sizeof(ULONG));
+    const ULONG *idx = idx_copy.get();
+    for (ULONG i = 0; i < nidx; i++) if (idx[i] >= nvert) return FALSE;
+    /* a fault in the vertices would unwind past idx_copy's free */
+    if ((size_t)nvert > SIZE_MAX / sizeof(TRIVERTEX_) || !tt_mem_readable(vert, (size_t)nvert * sizeof(TRIVERTEX_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (dc->mf) {
         if (!tt_mf_gradient(dc, vert, nvert, idx, ngrad, mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;

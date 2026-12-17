@@ -61,6 +61,20 @@ static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPA
 extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t **out_buf);
 extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask);
 void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage);
+/* SetDIBitsToDevice draws in device pixels, so it sets the DC's mapping aside around blit(). A fault in the program's
+ * bits unwinds to its __try past the restore: a tt_unwind_entry puts the mapping back (per thread, never on the stack) */
+struct dibdev_saved { HDC h; POINT wnd_org, vp_org; SIZE wnd_ext, vp_ext; gdi_xform world; DWORD layout; };
+static thread_local constinit dibdev_saved t_dibdev{};
+static void dibdev_restore(void *p)
+{
+    dibdev_saved *sv = (dibdev_saved *)p;
+    gdi_dc *dc = sv->h ? gdi_get_dc(sv->h) : nullptr;
+    sv->h = nullptr;
+    if (!dc) return;
+    dc->s.wnd_org = sv->wnd_org; dc->s.vp_org = sv->vp_org;
+    dc->s.wnd_ext = sv->wnd_ext; dc->s.vp_ext = sv->vp_ext;
+    dc->s.world = sv->world; dc->s.layout = sv->layout;
+}
 /* DIB coordinates: bottom-up DIBs count y from the bottom */
 static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
 {
@@ -164,17 +178,14 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     double dx0, dy0; gdi_lp_to_dp(dc, x, y, &dx0, &dy0);
     int ox = (int)rnd(dx0), oy = (int)rnd(dy0);
     if (dc->s.layout & 1 /* LAYOUT_RTL */) ox = ox + 1 - (int)w;
-    auto saved_wnd_ext = dc->s.wnd_ext, saved_vp_ext = dc->s.vp_ext;
-    auto saved_wnd_org = dc->s.wnd_org, saved_vp_org = dc->s.vp_org;
-    auto saved_world = dc->s.world;
-    DWORD saved_layout = dc->s.layout;
+    dibdev_saved *sv = &t_dibdev;
+    *sv = { (HDC)dc->handle, dc->s.wnd_org, dc->s.vp_org, dc->s.wnd_ext, dc->s.vp_ext, dc->s.world, dc->s.layout };
+    tt_unwind_entry restore(sv, dibdev_restore);
     dc->s.wnd_ext = { 1, 1 }; dc->s.vp_ext = { 1, 1 };
     dc->s.wnd_org = { 0, 0 }; dc->s.vp_org = { 0, 0 };
     dc->s.world = {}; dc->s.layout = 0;
     blit(dc, ox, oy, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1);
-    dc->s.wnd_ext = saved_wnd_ext; dc->s.vp_ext = saved_vp_ext;
-    dc->s.wnd_org = saved_wnd_org; dc->s.vp_org = saved_vp_org;
-    dc->s.world = saved_world; dc->s.layout = saved_layout;
+    dibdev_restore(sv);
     view.top = nullptr;
     return (int)lines;
 }

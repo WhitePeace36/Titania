@@ -155,6 +155,7 @@ void tt_gdi::destroy(gdi_obj *o)
     if (type_matches(G_DC, o->type)) {
         tt_gdi_icm_mode_erase((HDC)o->handle);
         tt_gdi_ext_dc_erase((HDC)o->handle);
+        tt_mf_dc_erase((HDC)o->handle);
     }
     if (o->type == G_FONT) gdi_font_destroy(static_cast<gdi_font *>(o));
     if (o->type == G_BITMAP) {
@@ -1433,7 +1434,10 @@ WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
     if (!o) return FALSE;
     if (o->stock) return TRUE;
     if (o->type == G_DC) return FALSE;
-    if (o->type == G_MEMDC) { dc_free(static_cast<gdi_dc *>(o)); return TRUE; }
+    if (o->type == G_MEMDC || o->type == G_ENHMETADC || o->type == G_METADC) {   /* DeleteDC: recorder, selections, side maps */
+        dc_free(static_cast<gdi_dc *>(o));
+        return TRUE;
+    }
     tt_mf_object_deleted(o->handle);
     if (o->selected) { o->doomed = true; return TRUE; }   /* freed when deselected */
     destroy(o);

@@ -2522,3 +2522,16 @@ src/gdi_dc.cpp            ^(gdi|wave_1016_sweep71_72)\b
 src/gdi_draw.cpp          ^(gdi|wave_1016_sweep71_72)\b
 src/registry.cpp          ^(registry|wave_937|wave_1016_sweep71_72)\b
 src/ntdll.cpp             ^(ntdll|wave_830|ntdll_wcp_timer2_513|wave_1016_sweep71_72)\b
+tests/wave_1018_audit23_24.c ^wave_1018_audit23_24\b
+include/http.h            ^wave_1018_audit23_24\b
+src/http.cpp              ^(winhttp|winhttpws|wininet|wave_1018_audit23_24)\b
+src/winhttp.cpp           ^wave_1018_audit23_24\b
+src/gdi.h                 ^wave_1018_audit23_24\b
+src/gdi.cpp               ^wave_1018_audit23_24\b
+src/gdi_draw.cpp          ^wave_1018_audit23_24\b
+src/gdi_ext.cpp           ^wave_1018_audit23_24\b
+src/gdi_region.cpp        ^wave_1018_audit23_24\b
+src/gdi_blit.cpp          ^wave_1018_audit23_24\b
+src/gdi_text.cpp          ^wave_1018_audit23_24\b
+src/gdi_misc.cpp          ^wave_1018_audit23_24\b
+src/metafile.cpp          ^wave_1018_audit23_24\b

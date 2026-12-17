@@ -597,15 +597,16 @@ static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts,
     if (!dc || !pts || !counts) return FALSE;
     if (n > MAX_POLY_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n && !tt_mem_readable(counts, (size_t)n * sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<DWORD> cnt(counts, counts + n);   /* read once: a racing thread must not outgrow the checked points */
     uint64_t total = 0;
     for (DWORD i = 0; i < n; i++) {
-        if (counts[i] < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (counts[i] > MAX_POLY_VERTS - total) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        total += counts[i];
+        if (cnt[i] < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (cnt[i] > MAX_POLY_VERTS - total) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        total += cnt[i];
     }
     if (total && !tt_mem_readable(pts, (size_t)total * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     figures figs;
-    for (DWORD i = 0; i < n; i++) { figs.push_back(points_figure(dc, pts, (int)counts[i])); pts += counts[i]; }
+    for (DWORD i = 0; i < n; i++) { figs.push_back(points_figure(dc, pts, (int)cnt[i])); pts += cnt[i]; }
     return emit(dc, figs, false);
 }
 static WINAPI BOOL tt_Polygon(HDC h, const POINT *pts, int n)
@@ -624,16 +625,17 @@ static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, in
     if (!dc || !pts || !counts) return FALSE;
     if (n < 0 || (uint64_t)n > MAX_POLY_VERTS) { tt_set_last_error(n < 0 ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n && !tt_mem_readable(counts, (size_t)n * sizeof(INT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<INT> cnt(counts, counts + n);   /* read once: a racing thread must not outgrow the checked points */
     uint64_t total = 0;
     for (int i = 0; i < n; i++) {
-        if (counts[i] < 2) return FALSE;
-        if ((uint64_t)counts[i] > MAX_POLY_VERTS - total) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        total += (uint64_t)counts[i];
+        if (cnt[i] < 2) return FALSE;
+        if ((uint64_t)cnt[i] > MAX_POLY_VERTS - total) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        total += (uint64_t)cnt[i];
     }
     if (total && !tt_mem_readable(pts, (size_t)total * sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (dc->mf) { if (n <= 0) return FALSE; tt_mf_polypolygon(dc, pts, counts, n); return TRUE; }
+    if (dc->mf) { if (n <= 0) return FALSE; tt_mf_polypolygon(dc, pts, cnt.data(), n); return TRUE; }
     figures figs;
-    for (int i = 0; i < n; i++) { figure f = points_figure(dc, pts, counts[i]); f.closed = true; figs.push_back(f); pts += counts[i]; }
+    for (int i = 0; i < n; i++) { figure f = points_figure(dc, pts, cnt[i]); f.closed = true; figs.push_back(f); pts += cnt[i]; }
     return emit(dc, figs, true, dc->s.polyfill == 2);
 }
 static WINAPI BOOL tt_PolyBezier(HDC h, const POINT *pts, DWORD n)
