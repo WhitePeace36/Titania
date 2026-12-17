@@ -1470,9 +1470,9 @@ src/process_suspend.cpp   ^(process|threads|wave_906)\b
 src/spawn.cpp             ^(process|wave_906)\b
 tests/wave_908.c          ^wave_908\b
 src/dshow.h               ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
-src/dshow_base.cpp        ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
+src/dshow_base.cpp        ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908|wave_1083_wine_conf_audio_dshow)\b
 src/dshow_classes.cpp     ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
-src/dshow_render.cpp      ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908)\b
+src/dshow_render.cpp      ^(dshow|dshow_conf_600|p1_4_video_dshow_483|wave_908|wave_1083_wine_conf_audio_dshow)\b
 src/quartz.cpp            ^(dshow|dshow_conf_600|wave_855|wave_908)\b
 # Wave 909: dinput + ddraw combined Wine conformance pass + Matrix OK->EXC zero-kill
 tests/wave_909.c          ^wave_909\b
@@ -3036,3 +3036,5 @@ src/security_access.cpp   ^wave_1066_sweep85_86_core\b
 src/security_sd.cpp       ^wave_1066_sweep85_86_core\b
 src/kernel32_ext.cpp      ^wave_1066_sweep85_86_core\b
 src/wer.cpp               ^wave_1066_sweep85_86_core\b
+# wave_1083: Wine conformance audio/media: quartz renderer pause/receive/abort, IBasicVideo, VMR-9 surface helper
+tests/wave_1083_wine_conf_audio_dshow.c ^wave_1083_wine_conf_audio_dshow\b
