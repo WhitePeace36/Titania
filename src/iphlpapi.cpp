@@ -1260,11 +1260,15 @@ void start_monitor()
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, monitor, nullptr, 0, nullptr);
     if (th) tt_handle_close(th);
+    else monitor_started = false;   /* (the handle table full: no thread started) the next call tries again */
 }
 HANDLE notify_handle()   /* the handle NotifyAddrChange hands out: a manual-reset event nobody signals */
 {
     tt::ScopedLock l(note_lock);
-    if (!note_handle) { tt_object *o = tt_object_new(TT_OBJ_EVENT); o->u.event.manual = true; note_handle = tt_handle_alloc(o); }
+    if (!note_handle) {
+        tt_object *o = tt_object_new(TT_OBJ_EVENT); o->u.event.manual = true;
+        if (!(note_handle = tt_handle_alloc(o))) tt_object_release(o);   /* handle table full: the next call tries again */
+    }
     return note_handle;
 }
 DWORD notify(std::vector<OV_ *> &w, HANDLE *h, OV_ *ov)
@@ -1276,7 +1280,7 @@ DWORD notify(std::vector<OV_ *> &w, HANDLE *h, OV_ *ov)
         while (note_gen == g) pthread_cond_wait(&note_cond, &note_lock);
         return NO_ERROR_;
     }
-    if (h) *h = notify_handle();
+    if (h && !(*h = notify_handle())) return ERR_NOT_ENOUGH_MEMORY;
     tt_overlapped_start(ov);   /* the event is cleared as the request starts (bug: a set one stayed set) */
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103, __ATOMIC_RELEASE);

@@ -520,6 +520,7 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     if (!access) { token_unref(k); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* as OpenProcessToken */
     *t = token_handle(k, access);
     token_unref(k);
+    if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
     return TRUE;
 }
 /* DuplicateTokenEx/NtDuplicateToken: an independent copy; effective_only drops the disabled
@@ -807,6 +808,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
             for (int i = 0; i < n->nprivs; i++) { n->p[i].luid = privs[i].luid; n->p[i].attrs = privs[i].attrs; }
             n->group = none_group_sid();
             *v = token_handle(n, 0xF01FF); token_unref(n);
+            if (!*v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
         }
         return TRUE;
     }

@@ -1215,7 +1215,15 @@ static WINAPI void tt_RtlFillMemory(void *d, SIZE_T n, BYTE v) { if (d && n) mem
 static WINAPI void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n) { if (d && s && n) memmove(d, s, n); }
 static WINAPI void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n) { if (d && s && n) memmove(d, s, n); }
 static WINAPI SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n) { SIZE_T i = 0; while (i < n && ((const BYTE *)a)[i] == ((const BYTE *)b)[i]) i++; return i; }
-static WINAPI void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s) { if (!u) return; u->Buffer = (WCHAR *)s; u->Length = (USHORT)(tt_wcslen(s) * 2); u->MaximumLength = s ? u->Length + 2 : 0; }
+/* a string over 0x7FFE characters is cut to Length 0xFFFC / MaximumLength 0xFFFE (Win11 26100; RtlInitUnicodeStringEx
+ * fails with STATUS_NAME_TOO_LONG instead). Bug: the USHORT wrapped (32767 characters: MaximumLength 0). */
+static WINAPI void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s)
+{
+    if (!u) return;
+    size_t n = tt_wcslen(s) * 2;
+    if (n > 0xFFFC) n = 0xFFFC;
+    u->Buffer = (WCHAR *)s; u->Length = (USHORT)n; u->MaximumLength = s ? (USHORT)(n + 2) : 0;
+}
 /* QueryThreadCycleTime / QueryProcessCycleTime: the CPU time of the handle's thread or process in cycles, as
  * ThreadCycleTime / ProcessCycleTime report it (bug: the TSC, whatever the handle) */
 static BOOL cycle_time(bool thread, HANDLE h, ULONG64 *c)

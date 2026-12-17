@@ -181,8 +181,10 @@ HANDLE tt_disk_open(const char *path, DWORD access)
     o->u.file.path = NULL;   /* no host path: the path fallbacks (times, stat, a RootDirectory join) must not act on "/C:" (review 136 L1) */
     o->u.file.disk = which;
     o->u.file.access = access & 0x1F0180u;   /* attributes, synchronize, standard rights */
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
     tt_set_last_error(0);
-    return tt_handle_alloc(o);
+    return h;
 }
 
 /* DeviceIoControl on a disk or volume handle; false with the Win32 error set */

@@ -2443,25 +2443,32 @@ static NTSTATUS sync_named_nt(DWORD err)
     default: return (NTSTATUS)0xC000000D;                        /* STATUS_INVALID_PARAMETER */
     }
 }
+/* a handle that takes o's reference; the handle table full: o released, NULL with STATUS_NO_MEMORY */
+static HANDLE sync_handle(tt_object *o, uint8_t flags, DWORD access, bool reserved = false)
+{
+    HANDLE h = handle_alloc_flags_access(o, flags, access, reserved);
+    if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
+    return h;
+}
 static HANDLE create_named_(tt_object *o, const char *name, int type, const void *sa, DWORD tracked_access)
 {
     uint8_t flags = tt_sa_inherit(sa) ? 1 : 0;
     if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(e)); return NULL; }
-    if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return handle_alloc_flags_access(o, flags, tracked_access); }
+    if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return sync_handle(o, flags, tracked_access); }
     bool is_ir = (type == TT_OBJ_TIMER) && o->u.timer.is_ir_timer;
     tt_object *ex = named_find(name, 0, type, is_ir);
     if (ex && (ex->type != type || (type == TT_OBJ_TIMER && ex->u.timer.is_ir_timer != is_ir))) {   /* (not reserved) */
         tt_object_release(ex); tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL;
     }
-    if (ex) { tt_object_release(o); HANDLE h = handle_alloc_flags_access(ex, flags, tracked_access, true); tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
+    if (ex) { tt_object_release(o); HANDLE h = sync_handle(ex, flags, tracked_access, true); if (h) tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
     bool existed = false; DWORD err = 0;
     tt_object *sh = tt_shobj_named(type, name, o, true, &existed, &err);
     tt_object_release(o);
     if (!sh) { tt_set_last_nt_error(sync_named_nt(err)); return NULL; }
     if (type == TT_OBJ_TIMER && !existed) sh->u.timer.is_ir_timer = is_ir;
     if (!existed) tt_object_created(sh, sa);   /* an existing object keeps its descriptor (this process's view) */
-    HANDLE h = handle_alloc_flags_access(sh, flags, tracked_access);
-    tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
+    HANDLE h = sync_handle(sh, flags, tracked_access);
+    if (h) tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
 static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracked_access, DWORD raw_access)
@@ -2496,7 +2503,7 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
         return NULL;
     }
     if ((raw_access & 0x02000000u) && granted_sd) tracked_access = granted_sd | TT_ACCESS_TRACKED_;
-    return handle_alloc_flags_access(o, inherit ? 1 : 0, tracked_access, reserved);
+    return sync_handle(o, inherit ? 1 : 0, tracked_access, reserved);
 }
 
 /* TITANIA_DEBUG=1: the named kernel objects a program opens, and the ones it creates that already exist or fail (a protector

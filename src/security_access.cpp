@@ -1016,7 +1016,9 @@ static HANDLE scm_handle(int kind, intptr_t data = 0)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     o->u.custom.kind = kind; o->u.custom.destroy = scm_destroy; o->u.custom.data = (void *)data;
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) tt_object_release(o);   /* handle table full */
+    return h;
 }
 
 /* ------------------------------------------------------------------ LSA policy */
@@ -1244,7 +1246,9 @@ static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HAN
     if ((access & ~0xF31F1FFFu) != 0)
         return ST_LSA_ACCESS_DENIED_;
     DWORD granted = lsa_map_policy_access(access);
-    *out = scm_handle('L', (intptr_t)(uintptr_t)granted);
+    HANDLE h = scm_handle('L', (intptr_t)(uintptr_t)granted);
+    if (!h) return (LONG)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES: handle table full (as LsaOpenPolicy's sibling in advapi32_lsa_efs_safer.cpp) */
+    *out = h;
     return 0;
 }
 static WINAPI LONG tt_LsaClose(HANDLE h)
@@ -1391,7 +1395,9 @@ HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *))
     o->u.custom.kind = kind;
     o->u.custom.destroy = destroy ? destroy : scm_destroy;
     o->u.custom.data = (void *)data;
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { o->u.custom.destroy = nullptr; tt_object_release(o); }   /* handle table full: data stays the caller's (it frees it) */
+    return h;
 }
 bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out)
 {

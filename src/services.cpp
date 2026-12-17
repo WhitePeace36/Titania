@@ -646,7 +646,9 @@ HANDLE new_handle(int kind, void *data, void (*destroy)(void *))
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     o->u.custom.kind = kind; o->u.custom.destroy = destroy; o->u.custom.data = data;
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc(o);   /* handle table full: destroy(data) runs (destroy_svc drops g_open_refs) */
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+    return h;
 }
 bool is_scm(HANDLE h) { tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM); return r && r->u.custom.kind == 'M'; }
 /* copies the handle's data: the object may go away while we work */
@@ -896,11 +898,6 @@ static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
     if (!service_grant(h, access, &h.access)) { TT_TRACE("OpenService(%s, %#x): access denied\n", name.c_str(), access); return NULL; }
     if (h.builtin < 0) { tt::ScopedLock lk(g_svc_lock); g_open_refs[lower(h.name)]++; }
     HANDLE out = new_handle('V', new svc_handle(h), destroy_svc);
-    if (!out && h.builtin < 0) {
-        tt::ScopedLock lk(g_svc_lock);
-        auto it = g_open_refs.find(lower(h.name));
-        if (it != g_open_refs.end() && --it->second <= 0) g_open_refs.erase(it);
-    }
     if (out) tt_set_last_error(ERROR_SUCCESS);
     return out;
 }
@@ -980,13 +977,7 @@ static HANDLE create_service(HANDLE scm, config c, DWORD access)
     TT_TRACE("CreateService(%s): %s (type %#x, start %u)\n", c.name.c_str(), c.binary.c_str(), c.type, c.start);
     DWORD a = map_svc(access);   /* the creator gets what it asked for (an administrator: the default descriptor grants all) */
     { tt::ScopedLock lk(g_svc_lock); g_open_refs[lower(c.name)]++; }
-    HANDLE out = new_handle('V', new svc_handle{ c.name, -1, a & MAX_ALLOWED ? SVC_ALL : a & SVC_ALL }, destroy_svc);
-    if (!out) {
-        tt::ScopedLock lk(g_svc_lock);
-        auto it = g_open_refs.find(lower(c.name));
-        if (it != g_open_refs.end() && --it->second <= 0) g_open_refs.erase(it);
-    }
-    return out;
+    return new_handle('V', new svc_handle{ c.name, -1, a & MAX_ALLOWED ? SVC_ALL : a & SVC_ALL }, destroy_svc);
 }
 static WINAPI HANDLE tt_CreateServiceW(HANDLE scm, const WCHAR *n, const WCHAR *d, DWORD a, DWORD t, DWORD s, DWORD e, const WCHAR *p, const WCHAR *g, DWORD *tag, const WCHAR *dep, const WCHAR *u, const WCHAR *pw)
 {
