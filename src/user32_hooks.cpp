@@ -393,7 +393,9 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM l
 /* ------------------------------------------------------------------ the callers' helpers */
 
 /* a message sent to a window procedure (never one DispatchMessage calls it with, as on Windows): WH_CALLWNDPROC sees it
- * before, WH_CALLWNDPROCRET after, on the receiving thread; neither changes it. wParam: whether this thread sent it.
+ * before, WH_CALLWNDPROCRET after, on the receiving thread; neither changes it. wParam: whether another thread sent it
+ * (Win11 26100: 1 for a send from another thread, 0 from this one; the documentation says the reverse). No
+ * WH_CALLWNDPROCRET after the procedure called ReplyMessage for another thread's send (Win11: its result is gone).
  * from: 0 Titania's own message, 1 from an A function, 2 from a W function (the hooks get the parameters as sent). */
 __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread)
 {
@@ -401,13 +403,13 @@ __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_window *w, U
     bool was_gone = w->destroyed;
     if (hooked(WH_CALLWNDPROC_)) {
         CWPSTRUCT_ c = { lp, wp, m, h };
-        call_hooks(WH_CALLWNDPROC_, 0 /* HC_ACTION */, same_thread, (LPARAM)&c);
+        call_hooks(WH_CALLWNDPROC_, 0 /* HC_ACTION */, !same_thread, (LPARAM)&c);
         if (w->destroyed && !was_gone) return 0;
     }
     LRESULT r = from ? call_wndproc_from_nohook(w, m, wp, lp, from == 2, slot) : w->proc ? call_proc_in_ctx(w, w->proc, h, m, wp, lp) : 0;
-    if (hooked(WH_CALLWNDPROCRET_)) {
+    if (hooked(WH_CALLWNDPROCRET_) && (same_thread || !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */))) {
         CWPRETSTRUCT_ c = { r, lp, wp, m, h };
-        call_hooks(WH_CALLWNDPROCRET_, 0, same_thread, (LPARAM)&c);
+        call_hooks(WH_CALLWNDPROCRET_, 0, !same_thread, (LPARAM)&c);
     }
     return r;
 }
@@ -462,6 +464,7 @@ static BOOL call_msg_filter(MSG *msg, int code, bool write_back)
     MSG copy;
     memcpy(&copy, msg, sizeof copy);
     if (copy.message & ~0x1FFFFu /* WM_MAXIMUM */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    code = (WORD)code;   /* Win11 26100: the hooks get the code's low word (CallMsgFilter(m, -1): 0xFFFF) */
     BOOL r = call_hooks(WH_SYSMSGFILTER_, code, 0, (LPARAM)&copy) != 0 || call_hooks(WH_MSGFILTER_, code, 0, (LPARAM)&copy) != 0;
     if (write_back) memcpy(msg, &copy, sizeof copy);
     return r;

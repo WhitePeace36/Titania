@@ -3282,3 +3282,8 @@ src/version.cpp           ^(fingerprint|builtinprog|wave_1103_aion2_hw_setupdi_s
 tests/wave_1112_aion2_builtin_rsrc.c ^wave_1112_aion2_builtin_rsrc\b
 src/loader.cpp            ^(wave_1112_aion2_builtin_rsrc|wave_1100_arc_aoe3_callsite_diag|manual_map_builtin_525|addrspace|rtl|formatmsg|shell_ui_611|export_parity|eat_sparse_\w+)\b
 src/seh.cpp               ^wave_1100_arc_aoe3_callsite_diag\b
+# wave_1110: filtered PeekMessage vs focus-loss key sync (BDO held A/D); sweep88 u32_msg_hook hooks/props/ANSI GetWindowTextW
+tests/wave_1110_u32_msg_hook_bdo_focus.c ^wave_1110_u32_msg_hook_bdo_focus\b
+src/user32_events.cpp     ^(wave_1110_u32_msg_hook_bdo_focus)\b
+src/user32_hooks.cpp      ^(wave_1110_u32_msg_hook_bdo_focus|user32_hooks)\b
+src/user32_misc.cpp       ^(wave_1110_u32_msg_hook_bdo_focus)\b

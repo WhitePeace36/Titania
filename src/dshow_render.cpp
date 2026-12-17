@@ -1421,7 +1421,7 @@ HRESULT VideoWindowImpl::get_Caption(BSTR *v)
     VW_CHECK(v);
     WCHAR buf[256];
     int n = w32.GetWindowTextW(r->hwnd_, buf, 256);
-    *v = tt_SysAllocStringLen(buf, (UINT)(n > 0 ? n : 0));
+    *v = tt_SysAllocStringLen(buf, (UINT)(n > 0 ? (n < 255 ? n : 255) : 0));   /* (an ANSI window gives its whole length) */
     return S_OK;
 }
 HRESULT VideoWindowImpl::put_WindowStyle(LONG v)

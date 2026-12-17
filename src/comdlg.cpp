@@ -872,7 +872,7 @@ static void browse_commit_rename(BrowseDlgState *st)
     auto mfw = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *))tt_builtin_lookup("kernel32", "MoveFileW");
     WCHAR buf[260] = {};
     int n = gwt ? gwt(st->edit_hwnd, buf, 260) : 0;
-    wstr new_name(buf, n > 0 ? (size_t)n : 0);
+    wstr new_name(buf, n > 0 ? (size_t)(n < 259 ? n : 259) : 0);   /* (an ANSI window gives its whole length) */
     if (!new_name.empty() && new_name != name_part(st->pending_folder)) {
         wstr parent = dir_part(st->pending_folder);
         wstr dst = parent;

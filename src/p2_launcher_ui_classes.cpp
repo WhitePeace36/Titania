@@ -7407,7 +7407,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         }
         WCHAR buf[1024] = {};
         LRESULT len = smw(hwnd, 0x000D /* WM_GETTEXT */, 1024, (LPARAM)buf);
-        std::u16string text((const char16_t *)buf, len > 0 ? (size_t)len : 0);
+        std::u16string text((const char16_t *)buf, len > 0 ? (size_t)(len < 1023 ? len : 1023) : 0);   /* (an ANSI window gives its whole length) */
         if (text.empty()) {
             pthread_mutex_lock(&mu_);
             dd_visible_ = false;

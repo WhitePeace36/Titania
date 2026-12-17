@@ -744,12 +744,20 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
         LRESULT r = call(m, (WPARAM)rn, (LPARAM)t);
         if (n && lp && !(tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) {
             int k = 0;
-            if (r > 0) {
-                if (r > (LRESULT)rn) r = (LRESULT)rn;
-                if (to_uni) k = w2a_cut((const WCHAR *)t, (int)r, (char *)lp, out);
-                else k = a2w_cut((const char *)t, (int)r, (WCHAR *)lp, out);
+            if (r > (LRESULT)rn) r = (LRESULT)rn;
+            if (to_uni) {
+                if (r > 0) k = w2a_cut((const WCHAR *)t, (int)r, (char *)lp, out);
+                ((char *)lp)[k] = 0;
+            } else {
+                /* Win11 26100 (GetWindowTextW of an ANSI window): the whole text's length, and a text that does not fit
+                 * fills the buffer to its end, without a NUL */
+                WCHAR *u = r > 0 ? tt_acp2w((const char *)t, (int)r) : nullptr;
+                size_t len = u ? tt_wcslen(u) : 0, cap = n > 0x7FFFFFFF ? 0x7FFFFFFF : n;
+                if (len) memcpy((void *)lp, u, (len < cap ? len : cap) * 2);
+                if (len < cap) ((WCHAR *)lp)[len] = 0;
+                free(u);
+                k = (int)len;
             }
-            if (to_uni) ((char *)lp)[k] = 0; else ((WCHAR *)lp)[k] = 0;
             r = k;
         }
         free(t);

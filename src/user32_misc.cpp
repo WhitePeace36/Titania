@@ -618,7 +618,7 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
                     p->atom = prop_is_atom(n) ? (uintptr_t)n : (uintptr_t)str_atom;
                     p->name = copy;
                     p->atom_refs = str_atom ? 1u : 0u;
-                    p->next = w->props; w->props = p; pp = &w->props;
+                    *pp = p;   /* at the end: EnumProps goes oldest first (Win11 26100) */
                 }
             } else if (str_atom) {
                 (*pp)->atom = (uintptr_t)str_atom;
@@ -641,13 +641,17 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
     if (extra_del) prop_delete_atom(extra_del);
     return TRUE;
 }
-/* a property that is not there: Windows looks its name up as a global atom first, the error is that lookup's */
-static void prop_missing(LPCWSTR n)
+/* a property that is not there: Windows looks its name up as a global atom first, the error is that lookup's (2 for an
+ * unknown name, ERROR_INVALID_NAME for ""); false when the lookup failed */
+static bool prop_missing(LPCWSTR n)
 {
     static auto find = (ATOM (WINAPI *)(LPCWSTR))tt_builtin_lookup("kernel32", "GlobalFindAtomW");
-    if (prop_is_atom(n)) return;
+    if (prop_is_atom(n)) return true;
     DWORD e = tt_get_last_error();
-    tt_set_last_error(find && find(n) ? e : 2 /* ERROR_FILE_NOT_FOUND */);
+    if (!find) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return false; }
+    if (!find(n)) return false;
+    tt_set_last_error(e);
+    return true;
 }
 static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
 {
@@ -676,7 +680,11 @@ static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
 static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return NULL; }
+    if (!w) {   /* Win11 26100: the name's atom lookup comes first, then the window */
+        if (n) prop_name_touch(n);
+        if (!n || prop_missing(n)) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return NULL;
+    }
     if (!n) return NULL;
     prop_name_touch(n);
     HANDLE d = NULL;

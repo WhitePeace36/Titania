@@ -226,16 +226,16 @@ static void test_callwndproc(void)
     CHECK(a && b);
     clear(); watch = WM_APP + 1;
     CHECK(SendMessageW(win, WM_APP + 1, 6, 7) == 1234 && got_wp == 6);   /* what the hooks write changes nothing */
-    CHECK(cw.n == 1 && cw.code == HC_ACTION && cw.wp && cw.cwp.hwnd == win && cw.cwp.message == WM_APP + 1 && cw.cwp.wParam == 6 && cw.cwp.lParam == 7);
-    CHECK(cr.n == 1 && cr.code == HC_ACTION && cr.wp && cr.cwp.hwnd == win && cr.cwp.lResult == 1234 && cr.cwp.wParam == 6 && cr.cwp.lParam == 7);
+    CHECK(cw.n == 1 && cw.code == HC_ACTION && !cw.wp && cw.cwp.hwnd == win && cw.cwp.message == WM_APP + 1 && cw.cwp.wParam == 6 && cw.cwp.lParam == 7);
+    CHECK(cr.n == 1 && cr.code == HC_ACTION && !cr.wp && cr.cwp.hwnd == win && cr.cwp.lResult == 1234 && cr.cwp.wParam == 6 && cr.cwp.lParam == 7);
     CHECK(SendMessageA(win, WM_APP + 1, 6, 7) == 1234 && cw.n == 2 && cr.n == 2);
     CHECK(SendNotifyMessageW(win, WM_APP + 1, 6, 7) && cw.n == 3 && cr.n == 3);
     /* a message the program dispatches is not sent */
     CHECK(PostMessageW(win, WM_APP + 1, 1, 0) && get(&m, WM_APP + 1, WM_APP + 1, PM_REMOVE) && DispatchMessageW(&m) == 1234 && cw.n == 3 && cr.n == 3);
-    /* from another thread: on the receiver's, wParam 0 */
+    /* from another thread: on the receiver's, wParam 1 (Win11 26100; same thread: 0, the reverse of the documentation) */
     HANDLE t = CreateThread(NULL, 0, sender, NULL, 0, &tid);
     while (MsgWaitForMultipleObjects(1, &t, FALSE, 5000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) drain();
-    CHECK(GetExitCodeThread(t, &ec) && ec == 1 && cw.n == 4 && !cw.wp && cw.tid == me && cr.n == 4 && !cr.wp && cr.tid == me);
+    CHECK(GetExitCodeThread(t, &ec) && ec == 1 && cw.n == 4 && cw.wp && cw.tid == me && cr.n == 4 && cr.wp && cr.tid == me);
     CloseHandle(t);
     /* what Windows itself sends goes by them too */
     clear(); watch = WM_WINDOWPOSCHANGING;

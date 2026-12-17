@@ -62,16 +62,24 @@ void tt_dinput_focus_lost(void);                                        /* dinpu
 void tt_dinput_mouse_buttons_lost(void);
 void tt_dinput_sync_key(unsigned dik, bool down);
 static const uint8_t mouse_vks[5] = { 1, 2, 4, 5, 6 };
+static HWND button_hwnd;   /* the window the last mouse button went down on: its thread has it in its sync state */
 /* on a window's thread, in input order: the keys (arg NULL) or mouse buttons (arg non-NULL) were released while another
  * program had the input, so they are up in its sync state too; GetKeyboardState reads that state as it is (bug: a key or
- * button held across Alt+Tab stayed down there, and with it Ctrl in a later Ctrl+V) */
+ * button held across Alt+Tab stayed down there, and with it Ctrl in a later Ctrl+V). One down again whose input comes to
+ * this thread keeps its state: a filtered PeekMessage may have taken its message, queued after this call, already (bug:
+ * BDO's held A/D read up in GetKeyState after a focus bounce) */
 static void sync_released_run(void *buttons)
 {
     struct tt_msgq *q = my_queue();
     if (q == &dead_queue) return;
+    tt_window *t = tt_window_get(__atomic_load_n(buttons ? &button_hwnd : &focus_hwnd, __ATOMIC_RELAXED));
+    bool here = t && t->thread == q->owner;
+    auto clear = [&](int vk) {
+        if (!here || !(__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80)) q->sync_keys[vk] &= (uint8_t)~0x80;
+    };
     /* (sync_key_seq stays: a toggle that changed meanwhile, Caps Lock from wl_keyboard.modifiers, is still pulled) */
-    if (buttons) for (uint8_t vk : mouse_vks) q->sync_keys[vk] &= (uint8_t)~0x80;
-    else for (int vk = 0; vk < 256; vk++) q->sync_keys[vk] &= (uint8_t)~0x80;
+    if (buttons) for (uint8_t vk : mouse_vks) clear(vk);
+    else for (int vk = 0; vk < 256; vk++) clear(vk);
 }
 static void sync_released(tt_window *w, tt_window *also, bool buttons)
 {
@@ -80,7 +88,6 @@ static void sync_released(tt_window *w, tt_window *also, bool buttons)
     if (also && (!w || also->thread != w->thread) && !tt_post_thread_call_input(also->thread, sync_released_run, arg))
         TT_TRACE("user32: sync key release dropped (queue full)\n");
 }
-static HWND button_hwnd;   /* the window the last mouse button went down on: its thread has it in its sync state */
 static void clear_mouse_buttons(void)
 {
     bool held = false;
@@ -1273,9 +1280,11 @@ static void held_key_run(void *p)
 {
     struct tt_msgq *q = my_queue();
     if (q == &dead_queue) return;
-    uint8_t vk = (uint8_t)(uintptr_t)p;
-    q->sync_keys[vk] |= 0x80;   /* (sync_key_seq stays, as in sync_released_run) */
-    q->sync_keys[generic_vk(vk)] |= 0x80;
+    uint8_t vk = (uint8_t)(uintptr_t)p, g = generic_vk(vk);
+    /* released since: its key-up, queued after this call, may already have been taken by a filtered PeekMessage (bug: the
+     * key stuck down). (sync_key_seq stays, as in sync_released_run) */
+    if (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) q->sync_keys[vk] |= 0x80;
+    if (__atomic_load_n(&key_state[g], __ATOMIC_RELAXED) & 0x80) q->sync_keys[g] |= 0x80;
 }
 static void held_key(tt_window *w, uint8_t vk)
 {
