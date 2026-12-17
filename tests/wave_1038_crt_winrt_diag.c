@@ -455,7 +455,7 @@ static void test_tdh(void)
     CHECK(unload(NULL, 10) == ERROR_INVALID_PARAMETER && unload(manifest, 0) == ERROR_INVALID_PARAMETER);
 #ifdef __i386__
     unsigned eax = 0, a[4] = { 2, 0, 0, (unsigned)(uintptr_t)&need };
-    CHECK(drift((const void *)by_src, a, 4, 0, &eax) == 0 && eax == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(drift((const void *)by_src, a, 4, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);   /* DecodingSourceWPP */
     unsigned u[2] = { (unsigned)(uintptr_t)manifest, sizeof manifest };
     CHECK(drift((const void *)unload, u, 2, 0, &eax) == 0 && eax == ERROR_SUCCESS);
 #endif

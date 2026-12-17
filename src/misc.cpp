@@ -1956,9 +1956,9 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
         /* NTFS frees only the whole 64 KB allocation units of a sparse file and writes zeros into the rest of the
          * range (allocating it: QUERY_ALLOCATED_RANGES then lists that unit); a file that is not sparse is zeroed */
         bool sparse = fd_dosattrib(fd) & 0x200;
-        int64_t a = sparse ? (off + 0xFFFF) & ~(int64_t)0xFFFF : off, b = sparse ? beyond & ~(int64_t)0xFFFF : beyond;
+        int64_t a = (off + 0xFFFF) & ~(int64_t)0xFFFF, b = beyond & ~(int64_t)0xFFFF;
         int e = 0;
-        if (off < beyond && a >= b) e = write_zeros(off, beyond);
+        if (off < beyond && (!sparse || a >= b)) e = write_zeros(off, beyond);
         else if (off < beyond) {
             if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)a, (off_t)(b - a)) != 0) {
                 e = errno;

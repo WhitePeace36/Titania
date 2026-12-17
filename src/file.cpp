@@ -1711,7 +1711,6 @@ static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
     *sz = o->u.file.link == TT_FILE_LINK ? 0 : st.st_size;   /* a link opened as itself: no data (fstat: the target path's length) */
     return TRUE;
 }
-/* GetCompressedFileSize: no compression or sparse files to account for: the size on disk is the file size */
 /* the bytes on disk: a sparse file's allocated 64 KB units, a directory's 0, else the size (Win11) */
 static DWORD compressed_size(const char *path, DWORD *hi)
 {

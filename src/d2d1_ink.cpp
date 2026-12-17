@@ -530,13 +530,16 @@ static HRESULT nv12_to_bitmap(Device *d, void *tex, UINT32 space, Bitmap **out)
 {
     *out = nullptr;
     bool studio = space == 6 || space == 8, bt709 = space == 8 || space == 9;
-    if (space < 5 || space > 9) {   /* 5 YCBCR_FULL_G22_NONE_P709_X601 .. 9 YCBCR_FULL_G22_LEFT_P709 */
+    if (space < 5 || space > 24) return E_INVALIDARG;   /* RGB or not a DXGI colour space (Win11) */
+    if (space > 9) {   /* 5 YCBCR_FULL_G22_NONE_P709_X601 .. 9 YCBCR_FULL_G22_LEFT_P709 */
         TT_FIXME("d2d1: DXGI colour space %u for NV12 is not converted\n", space);
         return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     }
     d3d::TEX2D_DESC td;
     d3d::tex_desc(tex, &td);
     UINT w = td.Width, h = td.Height;
+    if (td.SampleCount > 1) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    if (!(td.BindFlags & d3d::BIND_SHADER_RESOURCE) || ((w | h) & 1)) return E_INVALIDARG;
     if (!w || !h || w > MAX_BITMAP || h > MAX_BITMAP) return E_INVALIDARG;
     td.MipLevels = td.ArraySize = 1;
     td.SampleCount = 1; td.SampleQuality = 0;
@@ -548,7 +551,7 @@ static HRESULT nv12_to_bitmap(Device *d, void *tex, UINT32 space, Bitmap **out)
     if (!px) { d3d::release(staging); return E_OUTOFMEMORY; }
     {
         FLock l(d->factory);   /* the immediate context is the device's */
-        d3d::copy_resource(d->ctx, staging, tex);
+        d3d::copy_region(d->ctx, staging, 0, 0, tex, nullptr);   /* subresource 0: a decoder's texture array has more */
         d3d::MAPPED m;
         hr = d3d::map(d->ctx, staging, d3d::MAP_READ, &m);
         if (SUCCEEDED(hr) && (!m.pData || m.RowPitch < w)) { d3d::unmap(d->ctx, staging); hr = E_FAIL; }
