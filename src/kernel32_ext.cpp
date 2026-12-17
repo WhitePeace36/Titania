@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <unordered_map>
 #include <deque>
 #include <algorithm>
 #include <sys/stat.h>
@@ -2724,9 +2725,19 @@ static DWORD set_thread_langs(DWORD f, const WCHAR *list, ULONG *num)   /* 0 or 
 {
     if (f & ~(MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_RESET_FILTERS | MUI_CONSOLE_FILTER | MUI_COMPLEX_SCRIPT_FILTER) || (f & MUI_LANGUAGE_ID && f & MUI_LANGUAGE_NAME))
         return ERROR_INVALID_PARAMETER;
-    if (!list || !*list) { thread_nlangs = 0; thread_ui_lang = 0; return 0; }
+    /* the caller's MULTI_SZ is copied under probe first: unreadable memory is ERROR_NOACCESS, not a fault */
+    std::vector<WCHAR> copy;
+    for (size_t pos = 0; list; pos++) {
+        if (pos >= 8192) return ERROR_INVALID_PARAMETER;
+        WCHAR ch = 0;
+        NTSTATUS st = 0;
+        if (!tt_probe_read_val(list + pos, &ch, &st)) return ERROR_NOACCESS;
+        copy.push_back(ch);
+        if (!ch && (pos == 0 || !copy[pos - 1])) break;
+    }
+    if (!list || !copy[0]) { thread_nlangs = 0; thread_ui_lang = 0; return 0; }
     WORD langs[5]; int n = 0;
-    for (const WCHAR *p = list; *p && n < 5; ) {
+    for (const WCHAR *p = copy.data(); *p && n < 5; ) {
         size_t len = 0; while (p[len]) len++;
         WORD id = 0;
         if (f & MUI_LANGUAGE_ID) {
@@ -2755,33 +2766,48 @@ static WINAPI BOOL tt_SetThreadPreferredUILanguages(DWORD f, const WCHAR *list, 
 }
 /* SetThreadPreferredUILanguages2 / RestoreThreadPreferredUILanguages and their Rtl forms: the thread's languages
  * before the change go into a snapshot (HSAVEDUILANGUAGES); restoring puts them back on the calling thread and
- * frees it. A pointer that is no live snapshot is ignored. */
-struct ui_lang_snapshot { DWORD magic; WORD ui; int n; WORD langs[5]; };
-constexpr DWORD UI_SNAPSHOT_MAGIC = 0x50414E53u;   /* "SNAP" */
+ * frees it. The handle is an opaque key into a locked table, never a pointer: a forged or twice-restored handle
+ * is not found and ignored (no delete of caller memory, no double free across threads). */
+struct ui_lang_snapshot { WORD ui; int n; WORD langs[5]; };
+static pthread_mutex_t ui_snap_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uintptr_t, ui_lang_snapshot> ui_snaps;
+static uintptr_t ui_snap_next = 0x10000;   /* keys never look like small integers or NULL */
+constexpr size_t UI_SNAP_MAX = 4096;       /* snapshots never restored stay bounded */
 static DWORD set_thread_langs2(DWORD f, const WCHAR *list, ULONG *num, void **snap)
 {
     if (snap && !tt_mem_writable(snap, sizeof *snap)) return ERROR_INVALID_PARAMETER;
     if (num && !tt_mem_writable(num, sizeof *num)) return ERROR_INVALID_PARAMETER;
-    ui_lang_snapshot *s = nullptr;
-    if (snap) {
-        *snap = nullptr;
-        s = new (std::nothrow) ui_lang_snapshot{ UI_SNAPSHOT_MAGIC, thread_ui_lang, thread_nlangs, {} };
-        if (!s) return ERROR_NOT_ENOUGH_MEMORY;
-        memcpy(s->langs, thread_langs, sizeof s->langs);
+    if (snap) *snap = nullptr;
+    ui_lang_snapshot s{ thread_ui_lang, thread_nlangs, {} };
+    memcpy(s.langs, thread_langs, sizeof s.langs);
+    if (DWORD e = set_thread_langs(f, list, num)) return e;
+    if (!snap) return 0;
+    uintptr_t key = 0;
+    pthread_mutex_lock(&ui_snap_lock);
+    if (ui_snaps.size() < UI_SNAP_MAX) {
+        do key = ++ui_snap_next; while (!key || ui_snaps.count(key));
+        ui_snaps.emplace(key, s);
     }
-    if (DWORD e = set_thread_langs(f, list, num)) { delete s; return e; }
-    if (snap) *snap = s;
+    pthread_mutex_unlock(&ui_snap_lock);
+    if (!key) {   /* no room: undo the change, as if it never happened */
+        thread_ui_lang = s.ui; thread_nlangs = s.n; memcpy(thread_langs, s.langs, sizeof thread_langs);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    *snap = (void *)key;
     return 0;
 }
 static void restore_thread_langs(void *snap)
 {
-    auto *s = (ui_lang_snapshot *)snap;
-    if (!s || !tt_mem_writable(s, sizeof *s) || s->magic != UI_SNAPSHOT_MAGIC) return;
-    thread_ui_lang = s->ui;
-    thread_nlangs = s->n < 0 || s->n > 5 ? 0 : s->n;
-    memcpy(thread_langs, s->langs, sizeof thread_langs);
-    s->magic = 0;
-    delete s;
+    ui_lang_snapshot s;
+    pthread_mutex_lock(&ui_snap_lock);
+    auto it = ui_snaps.find((uintptr_t)snap);
+    bool found = it != ui_snaps.end();
+    if (found) { s = it->second; ui_snaps.erase(it); }
+    pthread_mutex_unlock(&ui_snap_lock);
+    if (!found) return;
+    thread_ui_lang = s.ui;
+    thread_nlangs = s.n;
+    memcpy(thread_langs, s.langs, sizeof thread_langs);
 }
 static WINAPI BOOL tt_SetThreadPreferredUILanguages2(DWORD f, const WCHAR *list, ULONG *num, void **snap)
 {
@@ -2793,7 +2819,8 @@ static WINAPI NTSTATUS tt_RtlSetThreadPreferredUILanguages2(DWORD f, const WCHAR
 {
     DWORD e = set_thread_langs2(f, list, num, snap);
     return !e ? 0 : e == ERROR_NOT_ENOUGH_MEMORY ? (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */
-                  : e == 31 ? (NTSTATUS)0xC0000001 /* STATUS_UNSUCCESSFUL */ : (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */;
+                  : e == 31 ? (NTSTATUS)0xC0000001 /* STATUS_UNSUCCESSFUL */
+                  : e == ERROR_NOACCESS ? (NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */ : (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */;
 }
 static WINAPI NTSTATUS tt_RtlRestoreThreadPreferredUILanguages(void *snap) { restore_thread_langs(snap); return 0; }
 static WINAPI BOOL tt_SetProcessPreferredUILanguages(DWORD f, const WCHAR *l, ULONG *num)

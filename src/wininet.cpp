@@ -8189,7 +8189,7 @@ static WINAPI DWORD tt_UrlCacheFreeGlobalSpace(ULONGLONG size, DWORD filter)
     (void)filter;
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
-    std::vector<std::pair<ULONGLONG, std::string>> order;
+    std::vector<std::pair<uint64_t, std::string>> order;   /* uint64_t: i386 ULONGLONG carries alignas(8) */
     ULONGLONG total = 0;
     for (const auto &kv : *g_cache_entries) {
         total += kv.second.file_size;
@@ -8695,7 +8695,7 @@ static BOOL export_cookie_file(const WCHAR *path, BOOL append)
     std::string out = (existed ? "" : "# Netscape HTTP Cookie File\n") + tt_http_cookies_netscape(tt_http_share_global());
     DWORD put = 0, err = 0;
     for (size_t off = 0; off < out.size(); off += put)
-        if (!wf(h, out.data() + off, (DWORD)std::min<size_t>(out.size() - off, 1u << 20), &put, nullptr) || !put) { err = tt_get_last_error(); break; }
+        if (!wf(h, out.data() + off, (DWORD)std::min<size_t>(out.size() - off, 1u << 20), &put, nullptr) || !put) { err = tt_get_last_error(); if (!err) err = ERROR_WRITE_FAULT; break; }   /* never a silent short file */
     ch(h);
     if (err) { tt_set_last_error(err); return FALSE; }
     tt_set_last_error(0);

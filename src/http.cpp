@@ -618,7 +618,9 @@ std::string tt_http_cookies_netscape(tt_http_share *s)
 bool tt_http_cookie_import_line(tt_http_share *s, const char *line)
 {
     jar_cookie c;
-    if (!s || !cu_ready() || strpbrk(line, "\r\n") || !parse_jar_line(line, c) || c.domain.empty() || c.path.empty() || c.path[0] != '/') return false;
+    if (!s || !line || !cu_ready() || strpbrk(line, "\r\n") || !parse_jar_line(line, c) || (!c.httponly && line[0] == '#') || c.domain.empty() ||
+        c.path.empty() || c.path[0] != '/')
+        return false;   /* a "#" line is a comment even with six tabs; only "#HttpOnly_" marks a cookie */
     const char *exp = strchr(line, '\t');
     for (int i = 0; exp && i < 3; i++) exp = strchr(exp + 1, '\t');   /* the expiry field must be a number */
     if (!exp || !isdigit((unsigned char)exp[1]) || c.expires <= 0 || c.expires < time(nullptr)) return false;

@@ -5972,7 +5972,7 @@ enum : DWORD { VALSVR_OK_ = 0, VALSVR_INVALID_ADDR_ = 1, VALSVR_INVALID_NAME_ = 
                VALSVR_NO_RESPONSE_ = 4, VALSVR_NO_AUTH_ = 5, VALSVR_REFUSED_ = 6, VALSVR_UNKNOWN_ = 0xFF };
 static DWORD validate_server_probe(const sockaddr_storage &ss, socklen_t sl, const BYTE *q, DWORD qlen)
 {
-    int fd = socket(ss.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int fd = socket(ss.ss_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);   /* a readiness poll may still find nothing to read */
     if (fd < 0) return VALSVR_UNKNOWN_;
     DWORD verdict = VALSVR_NO_RESPONSE_;
     WORD xid = 0;
@@ -5984,12 +5984,15 @@ static DWORD validate_server_probe(const sockaddr_storage &ss, socklen_t sl, con
         for (int64_t end = sd_now_ms() + 1500; verdict == VALSVR_NO_RESPONSE_;) {
             int64_t left = end - sd_now_ms();
             pollfd p = { fd, POLLIN, 0 };
-            if (left <= 0 || poll(&p, 1, (int)left) <= 0) break;
+            if (left <= 0) break;
+            int pr = poll(&p, 1, (int)left);
+            if (pr < 0 && errno == EINTR) continue;   /* a signal: wait out the rest */
+            if (pr <= 0) break;
             BYTE r[1472];
             ssize_t n = recv(fd, r, sizeof r, 0);
             if (n < 0) {
                 if (errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == ENETUNREACH) verdict = VALSVR_UNREACHABLE_;
-                else if (errno != EINTR && errno != EAGAIN) verdict = VALSVR_UNKNOWN_;
+                else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) verdict = VALSVR_UNKNOWN_;
                 continue;
             }
             DNS_HEADER_ h;

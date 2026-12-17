@@ -103,7 +103,8 @@ static void test_cookie_files(char *tmp)
     CHECK(t != NULL);
     if (t) {
         CHECK(count_of(t, "# Netscape HTTP Cookie File") == 1);
-        CHECK(strstr(t, "w1035.example\tFALSE\t/\tFALSE\t") != NULL);
+        /* no domain= : WinINet's legacy domain cookie (host-only needs INTERNET_COOKIE_APPLY_HOST_ONLY), so subdomains match */
+        CHECK(strstr(t, ".w1035.example\tTRUE\t/\tFALSE\t") != NULL);
         CHECK(strstr(t, "\tpc\tv1\n") != NULL);
         CHECK(strstr(t, "\tsc\t") == NULL);
         free(t);
@@ -303,6 +304,34 @@ static void test_ui_snapshot(void)
     rest(NULL);
     rest(junk);
     CHECK(rrest(junk) == 0 && GetThreadUILanguage() == 0x0407 && junk[0] == 1);
+    /* a snapshot restores once: the second restore of the same handle is ignored */
+    snap = NULL;
+    CHECK(set2(MUI_LANGUAGE_NAME, L"fr-FR\0", NULL, &snap) && snap != NULL);
+    rest(snap);
+    CHECK(GetThreadUILanguage() == 0x0407);
+    CHECK(SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, L"it-IT\0", NULL));
+    rest(snap);
+    CHECK(rrest(snap) == 0 && GetThreadUILanguage() == 0x0410);
+    CHECK(SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, L"de-DE\0", NULL));
+    /* an unreadable list (no second NUL before a PAGE_NOACCESS page): ERROR_NOACCESS / STATUS_ACCESS_VIOLATION */
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 2 * si.dwPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD old = 0;
+    CHECK(pg && VirtualProtect(pg + si.dwPageSize, si.dwPageSize, PAGE_NOACCESS, &old));
+    if (pg) {
+        WCHAR *tail = (WCHAR *)(pg + si.dwPageSize) - 6;
+        memcpy(tail, L"fr-FR", 6 * sizeof(WCHAR));   /* "fr-FR\0", the list's end lies in the guard page */
+        snap = (void *)1;
+        SetLastError(0);
+        CHECK(!set2(MUI_LANGUAGE_NAME, tail, NULL, &snap) && GetLastError() == ERROR_NOACCESS && snap == NULL);
+        CHECK(rset2(MUI_LANGUAGE_NAME, tail, NULL, NULL) == (LONG)0xC0000005);
+        CHECK(rset2(MUI_LANGUAGE_NAME, (const WCHAR *)(pg + si.dwPageSize), NULL, NULL) == (LONG)0xC0000005);
+        SetLastError(0);
+        CHECK(!SetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, tail, NULL) && GetLastError() == ERROR_NOACCESS);
+        CHECK(GetThreadUILanguage() == 0x0407);
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
     CHECK(SetThreadPreferredUILanguages(0, NULL, NULL));
 }
 
@@ -514,7 +543,7 @@ static void test_policy(void)
     SetLastError(0x1035);
     CHECK(gen(FALSE, L"W1035 product", 0) == 0 && GetLastError() == 0x1035);
     CHECK(WaitForSingleObject(user, 0) == WAIT_OBJECT_0 && WaitForSingleObject(mach, 0) == WAIT_TIMEOUT);
-    ResetEvent(user);
+    ResetEvent(user); ResetEvent(kb);
     CHECK(gen(TRUE, (const WCHAR *)16, 0) == ERROR_NOACCESS || gen(TRUE, (const WCHAR *)16, 0) == ERROR_INVALID_PARAMETER);
     CHECK(unreg(user) && kbunreg(kb));
     SetLastError(0); CHECK(!unreg(user) && GetLastError() == ERROR_FILE_NOT_FOUND);
