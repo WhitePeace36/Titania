@@ -192,6 +192,8 @@ bool key_default(HKEY k, const char *sub, std::u16string *out)
     return true;
 }
 void close_key(HKEY k) { FN("advapi32", RegCloseKey, LONG (WINAPI *)(HKEY)); RegCloseKey_(k); }
+/* oleaut32's StdFont and StdPicture: registered on Windows (without MiscStatus, Verb, TreatAs or AutoConvertTo), built in here */
+bool builtin_class(const GUID &c) { return c == CLSID_StdFont_ole || c == CLSID_StdPicture_ole; }
 }
 
 /* ------------------------------------------------------------------ registry */
@@ -202,11 +204,8 @@ static WINAPI HRESULT tt_OleRegGetUserType(const GUID *clsid, DWORD form, WCHAR 
     *out = nullptr;
     HKEY k;
     if (open_clsid_key(*clsid, nullptr, 0x20019 /* KEY_READ */, &k)) {
-        const WCHAR *builtin = nullptr;
-        if (*clsid == CLSID_StdFont_ole) builtin = (const WCHAR *)u"Standard Font";
-        else if (*clsid == CLSID_StdPicture_ole) builtin = (const WCHAR *)u"Standard Picture";
-        if (!builtin) return REGDB_E_CLASSNOTREG;
-        *out = co_strdup(builtin);
+        if (!builtin_class(*clsid)) return REGDB_E_CLASSNOTREG;
+        *out = co_strdup((const WCHAR *)(*clsid == CLSID_StdFont_ole ? u"Standard Font" : u"Standard Picture"));
         return *out ? S_OK : E_OUTOFMEMORY_;
     }
     std::u16string v; bool ok = false;
@@ -228,7 +227,7 @@ static WINAPI HRESULT tt_OleRegGetMiscStatus(const GUID *clsid, DWORD aspect, DW
         return S_OK;
     }
     HKEY k;
-    if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return REGDB_E_CLASSNOTREG;
+    if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return builtin_class(*clsid) ? S_OK : REGDB_E_CLASSNOTREG;
     close_key(k);
     if (open_clsid_key(*clsid, "MiscStatus", 0x20019, &k)) return S_OK;      /* no MiscStatus: 0 */
     std::u16string v;
@@ -297,7 +296,7 @@ static WINAPI HRESULT tt_OleRegEnumVerbs(const GUID *clsid, IEnumOLEVERB_ **out)
     if (!clsid || !out) return E_INVALIDARG_;
     *out = nullptr;
     HKEY k;
-    if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return REGDB_E_CLASSNOTREG;
+    if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return builtin_class(*clsid) ? OLEOBJ_E_NOVERBS : REGDB_E_CLASSNOTREG;
     close_key(k);
     if (open_clsid_key(*clsid, "Verb", 0x20019, &k)) return OLEOBJ_E_NOVERBS;
     VerbEnum *e = VerbEnum::from_key(k);
@@ -309,7 +308,7 @@ static WINAPI HRESULT tt_OleRegEnumVerbs(const GUID *clsid, IEnumOLEVERB_ **out)
 static HRESULT get_clsid_value(const GUID &clsid, const char *sub, GUID *out)
 {
     HKEY k;
-    if (open_clsid_key(clsid, nullptr, 0x20019, &k)) return REGDB_E_CLASSNOTREG;
+    if (open_clsid_key(clsid, nullptr, 0x20019, &k)) return builtin_class(clsid) ? REGDB_E_KEYMISSING : REGDB_E_CLASSNOTREG;
     std::u16string v; bool ok = key_default(k, sub, &v);
     close_key(k);
     if (!ok) return REGDB_E_KEYMISSING;

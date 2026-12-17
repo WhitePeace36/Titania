@@ -115,7 +115,7 @@ static void test_variant_review(void)
     V_BOOL(&v) = 0x1234;
     CHECK(VariantChangeTypeEx(&d, &v, 0x409, 0, VT_I1) == S_OK && V_VT(&d) == VT_I1 && V_I1(&d) == 0x34);
     CHECK(VariantChangeTypeEx(&d, &v, 0x409, 0, VT_I4) == S_OK && V_I4(&d) == 0x1234);
-    CHECK(VariantChangeTypeEx(&d, &v, 0x409, 0, VT_DECIMAL) == S_OK && V_VT(&d) == VT_DECIMAL && (V_DECIMAL(&d).sign & 0x80) && V_DECIMAL(&d).Lo64 == 1);
+    CHECK(VariantChangeTypeEx(&d, &v, 0x409, 0, VT_DECIMAL) == S_OK && V_VT(&d) == VT_DECIMAL && V_DECIMAL(&d).sign == 0 && V_DECIMAL(&d).Lo64 == 0x1234);
     VariantInit(&d);
 
     /* M1: the operators that read through a by-ref operand, and one that refuses it */

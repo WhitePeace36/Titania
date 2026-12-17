@@ -3072,3 +3072,10 @@ src/urlmon.cpp            ^(urlmon|wave_1035_stub_burn_w3|wave_1078_sweep85_86_t
 src/uxtheme_ext.cpp       ^(wave_1036_stub_burn_w4|win26100_errcodes_767|wave_1078_sweep85_86_tail_ui)\b
 src/comctl32.cpp          ^(comctl32|wave_1036_stub_burn_w4|wave_1078_sweep85_86_tail_ui)\b
 src/ansi_compat.cpp       ^(ansicompat|wave_890|wave_1042_wine_conf_core|wave_1078_sweep85_86_tail_ui)\b
+# wave_1073: Wine ole32:compobj/marshal + oleaut32:vartype conformance (CY exactness, BSTR realloc aliasing, StdFont registry, suspended class objects)
+tests/wave_1073_wine_conf_ole_rpc.c ^wave_1073_wine_conf_ole_rpc\b
+src/oleaut32.cpp          ^(oleaut32|com_conformance_586|wave_1073_wine_conf_ole_rpc)\b
+src/oleaut32_num.cpp      ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
+src/oleaut32_var.cpp      ^(oleaut32|wave_1073_wine_conf_ole_rpc)\b
+src/ole32_ole.cpp         ^(comrt|com_conformance_586|wave_1073_wine_conf_ole_rpc)\b
+src/com_runtime.cpp       ^(comrt|com_conformance_586|comlocal|marshal|wave_1073_wine_conf_ole_rpc)\b
