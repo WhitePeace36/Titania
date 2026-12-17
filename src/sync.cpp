@@ -117,7 +117,9 @@ static void object_destroy(tt_object *o)
         if (o->u.key.watched) tt_reg_key_closed(o);
         free(o->u.key.pend);
     }
+    extern int tt_iocp_retired;   /* iocp.cpp: ports a FileReplaceCompletionInformation took off a file */
     if (o->port) { tt_iocp_file_gone(o); tt_object_release(o->port); }
+    else if (__atomic_load_n(&tt_iocp_retired, __ATOMIC_RELAXED)) tt_iocp_file_gone(o);
     if (o->sh) tt_shobj_destroy(o);
     free(o->sd);
     free(o->name);

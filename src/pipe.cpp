@@ -534,6 +534,7 @@ int pipe_sio_poll(tt::SyncIo &sio, bool alertable, struct pollfd *pf, int timeou
 
 NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *got, bool sio_on = false, tt_object *owner = nullptr)
 {
+    tt_sio_on on(sio_on && block ? owner : nullptr);   /* CancelIoEx(h, NULL) reaches the wait */
     tt::SyncIo sio(sio_on);
     for (;;) {
         if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
@@ -556,6 +557,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     *done = 0;
     if (client_dropped(p) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
     const char *b = (const char *)buf;
+    tt_sio_on on(sio_on && block ? owner : nullptr);
     tt::SyncIo sio(sio_on);
     for (;;) {
         if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
@@ -1015,6 +1017,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
     }
+    tt_sio_on on(ref->u.file.overlapped ? nullptr : ref.get());   /* and CancelIoEx(h, NULL) */
     tt::SyncIo sio(!ref->u.file.overlapped);   /* a synchronous handle's wait: CancelSynchronousIo ends it */
     struct Busy {   /* the handle is not signaled while this thread waits here (tt_pipe_busy) */
         tt_object *o; tt_pipe *p;

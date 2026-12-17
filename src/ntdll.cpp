@@ -629,6 +629,42 @@ static bool nt_probe_sd(const void *sd, NTSTATUS *st)
     if ((ctrl & 0x4) && hdr.dacl && !nt_probe_acl(hdr.dacl, st)) return false;
     return true;
 }
+/* OBJ_DONT_REPARSE: a reparse point (a directory or dangling link) on the part of the path this open parses -- the
+ * name below RootDirectory, else what follows the drive -- fails it with STATUS_REPARSE_POINT_ENCOUNTERED; the last
+ * component may be one when FILE_OPEN_REPARSE_POINT opens it as itself (bug: ignored, so Go's os.Root and RemoveAll,
+ * which rely on it, walked through a directory link: RemoveAll of a tree with a link to "\" reached the host's /) */
+static __attribute__((noinline, cold)) NTSTATUS_ dont_reparse(const tt_oa &oac, const std::u16string &path, bool open_link)
+{
+    const std::u16string &rel = oac.RootDirectory ? oac.name : path;
+    size_t i = oac.RootDirectory ? 0 : rel.size() >= 3 && rel[1] == u':' && rel[2] == u'\\' ? 3 : rel.size();   /* (UNC, devices: not ours) */
+    size_t k = 0;   /* the components of the parsed part, as the host path ends with them */
+    while (i < rel.size()) {
+        size_t e = rel.find(u'\\', i);
+        if (e == std::u16string::npos) e = rel.size();
+        std::u16string c = rel.substr(i, e - i);
+        if (c == u"..") k -= k > 0; else if (!c.empty() && c != u".") k++;
+        i = e + 1;
+    }
+    if (!k) return 0;
+    std::string w = utf8(path);
+    char *u = tt_win_to_unix(w.c_str());
+    if (!u) return 0;
+    std::string up(u);
+    free(u);
+    while (up.size() > 1 && up.back() == '/') up.pop_back();
+    NTSTATUS_ st = 0;
+    for (size_t n = 0; n < k && !st; n++) {
+        struct stat ls, ts;
+        if (!(n == 0 && open_link) && !lstat(up.c_str(), &ls) && S_ISLNK(ls.st_mode)) {
+            int kind = tt_link_kind(up.c_str(), &ts, nullptr);
+            if (kind == TT_LINK_DIR || kind == TT_LINK_DANGLING) st = (NTSTATUS_)0xC000050B;   /* STATUS_REPARSE_POINT_ENCOUNTERED */
+        }
+        size_t cut = up.rfind('/');
+        if (cut == std::string::npos || cut == 0) break;
+        up.resize(cut);
+    }
+    return st;
+}
 static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open, bool probe_out = true)
 {
     struct GleGuard {
@@ -709,6 +745,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     std::u16string path;
     NTSTATUS_ st = nt_to_win32_oa(oac, path);
     if (st) { io->Status = st; return st; }
+    if ((oac.Attributes & 0x1000 /* OBJ_DONT_REPARSE */) && (st = dont_reparse(oac, path, (opts & 0x200000) != 0))) return io->Status = st;
     if (access == 0) return io->Status = ST_ACCESS_DENIED;
     {
         extern bool tt_privilege_enabled(DWORD luid);
@@ -1421,7 +1458,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
     case 42: need_acc = 0;        min_len = (ULONG)(sizeof(HANDLE) + sizeof(ULONG_PTR)); buf_align = sizeof(void *); break;
     case 43: need_acc = 0;        min_len = 4;                           buf_align = 4;            break;
     case 44: need_acc = 0;        min_len = 20;                          buf_align = 4;            break;
-    case 61: need_acc = 0;        min_len = rename_hdr;                  buf_align = sizeof(void *); break;
+    case 61: need_acc = 0;        min_len = (ULONG)(2 * sizeof(void *)); buf_align = sizeof(void *); break;   /* FILE_COMPLETION_INFORMATION */
     case 64: need_acc = 0x10000u; min_len = 4;                           buf_align = 4;            break;
     case 65: need_acc = 0x10000u; min_len = rename_hdr;                  buf_align = sizeof(void *); break;
     case 67: need_acc = 0;        min_len = 8;                           buf_align = 4;            break;
@@ -1451,6 +1488,21 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (NTSTATUS_ st = tt_nt_ref(ci.port, TT_OBJ_IOCP, port)) return st;
         if (!file_access_ok(ci.port, 0x2u /* IO_COMPLETION_MODIFY_STATE */)) return ST_ACCESS_DENIED;
         if (tt_iocp_bind(h, port.get(), ci.key)) return ST_INVALID_PARAMETER;   /* it has one already */
+        io->Information = 0;
+        return io->Status = ST_SUCCESS;
+    }
+    if (cls == 61) {   /* FileReplaceCompletionInformation { port or NULL, key }: another port, or none (bug: INVALID_INFO_CLASS
+                          after a length check that wanted 20 bytes on x64, so Go's net.Conn.File() failed) */
+        struct { HANDLE port; ULONG_PTR key; } ci;
+        memcpy(&ci, buf, sizeof ci);
+        tt::Ref port;
+        if (ci.port) {
+            if (o->type == TT_OBJ_FILE && !o->u.file.overlapped) return ST_INVALID_PARAMETER;
+            if (NTSTATUS_ st = tt_nt_ref(ci.port, TT_OBJ_IOCP, port)) return st;
+            if (!file_access_ok(ci.port, 0x2u /* IO_COMPLETION_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+        }
+        extern bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key);
+        if (!tt_iocp_replace(o.get(), port.get(), ci.key)) return ST_INVALID_PARAMETER;
         io->Information = 0;
         return io->Status = ST_SUCCESS;
     }
@@ -1528,13 +1580,13 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         }
         break;
     }
-    case 10: case 65: {                                                                                                        /* FileRenameInformation(Ex) */
+    case 10: case 65: case 11: case 72: {                                                                                      /* FileRename/LinkInformation(Ex) */
         const size_t P = sizeof(void *);   /* FILE_RENAME_INFORMATION: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
         const size_t hdr = 2 * P + 4;
         if (len < hdr) return io->Status = ST_INFO_LENGTH_MISMATCH;
         if (o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) return io->Status = ST_INVALID_PARAMETER;
         ULONG flags = 0, nl = 0;
-        if (cls == 65) memcpy(&flags, b, 4);
+        if (cls == 65 || cls == 72) memcpy(&flags, b, 4);
         else flags = b[0] ? 1u : 0u;
         memcpy(&nl, b + 2 * P, 4);
         if ((size_t)nl > (size_t)len - hdr) return io->Status = ST_INFO_LENGTH_MISMATCH;
@@ -1560,6 +1612,12 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             std::u16string dst; NTSTATUS_ s = nt_to_win32_oa(oac, dst);
             if (s) return io->Status = s;
             char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1); ux = tt_win_to_unix(u8); free(u8);
+        }
+        if (cls == 11 || cls == 72) {   /* FileLinkInformation(Ex): another name, the handle stays where it is */
+            extern NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags);
+            NTSTATUS_ s = tt_share_link(o.get(), ux, flags);
+            free(ux);
+            return io->Status = s;
         }
         extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
         NTSTATUS_ s = tt_share_rename(src.c_str(), o.get(), ux, flags);

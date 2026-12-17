@@ -599,6 +599,51 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     trim_idle();
     return st;
 }
+/* FileLinkInformation(Ex): dst becomes another name of o's file, or of the link o is (opened as itself). flags: 1
+ * replace an existing name, 2 POSIX semantics (an open target goes too), 0x40 replace a read-only one. As Windows: no
+ * directories; a replaced name is neither a directory nor open (bug: the classes failed with INVALID_INFO_CLASS, so
+ * Go's os.Root.Link failed with ERROR_INVALID_PARAMETER) */
+NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags)
+{
+    struct stat ss, ds;
+    if (fstat(o->u.file.fd, &ss)) return (NTSTATUS)0xC000000D;   /* INVALID_PARAMETER */
+    if (S_ISDIR(ss.st_mode) || o->u.file.is_dir) return (NTSTATUS)0xC00000BA;   /* FILE_IS_A_DIRECTORY (also a directory link itself) */
+    bool target = !lstat(dst, &ds);
+    if (target) {
+        if (!(flags & 1)) return ST_NAME_COLLISION;
+        if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
+        if (ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) return 0;   /* already a name of the file */
+    }
+    char from[32];
+    snprintf(from, sizeof from, "/proc/self/fd/%d", o->u.file.fd);   /* (an O_PATH link's: the link itself) */
+    Locked l;
+    entry *ed = target ? attach(ds.st_dev, ds.st_ino) : NULL;
+    NTSTATUS st = 0;
+    if (ed && (held(ed, B_OPEN) || pending(ed)) && (!(flags & 2) || held(ed, B_DENY + 2))) st = ST_ACCESS_DENIED;
+    auto map_err = [](int e) -> NTSTATUS {
+        return e == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : e == EEXIST ? ST_NAME_COLLISION
+             : e == EACCES || e == EPERM || e == EROFS ? ST_ACCESS_DENIED : e == EMLINK ? (NTSTATUS)0xC0000265 /* TOO_MANY_LINKS */
+             : e == ENOSPC || e == EDQUOT ? (NTSTATUS)0xC000007F /* DISK_FULL */ : (NTSTATUS)0xC000003A /* OBJECT_PATH_NOT_FOUND */;
+    };
+    if (!st) {
+        std::string tmp;   /* replacing: link beside it, then rename over it (the old name never goes missing) */
+        if (target) {
+            static unsigned seq;
+            const char *sl = strrchr(dst, '/');
+            char leaf[64];
+            snprintf(leaf, sizeof leaf, "~tt-lnk-%x-%x.tmp", (unsigned)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
+            tmp.assign(dst, sl ? (size_t)(sl - dst) + 1 : 0);
+            tmp += leaf;
+        }
+        const char *to = target ? tmp.c_str() : dst;
+        if (linkat(AT_FDCWD, from, AT_FDCWD, to, AT_SYMLINK_FOLLOW)) st = map_err(errno);
+        else if (target && rename(to, dst)) { st = map_err(errno); unlink(to); }
+        else tt_shortcuts_changed_unix(dst);
+    }
+    if (ed) release_no_evict(ed);
+    trim_idle();
+    return st;
+}
 
 /* images the loader mapped (the process' EXE and its DLLs): held until FreeLibrary unloads them */
 namespace { struct image_hold { const void *key; entry *e; }; std::vector<image_hold> images; }

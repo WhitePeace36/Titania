@@ -419,17 +419,47 @@ tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink, tt_iocp_unbind_fn unbind)
     o->u.iocp.port = p;
     return o;
 }
-/* sync.cpp object_destroy: a file/socket bound to a port is gone (no completion of it can come any more) */
+/* ports a file was bound to before FileReplaceCompletionInformation (file, port; bind_lock): a completion that read
+ * file->port before the change may still post to the old one, so its reference goes with the file */
+static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::pair<tt_object *, tt_object *>> &retired_ports() { static std::vector<std::pair<tt_object *, tt_object *>> v; return v; }
+int tt_iocp_retired;   /* entries in retired_ports(): sync.cpp asks then for files without a port too */
+/* sync.cpp object_destroy: a file/socket bound to a port (or bound before) is gone (no completion of it can come any more) */
 void tt_iocp_file_gone(tt_object *file)
 {
     port *p = port_of(file->port);
     if (p && p->unbind) p->unbind(file->port_key);
+    if (!__atomic_load_n(&tt_iocp_retired, __ATOMIC_ACQUIRE)) return;
+    std::vector<tt_object *> drop;
+    {
+        tt::ScopedLock l(bind_lock);
+        auto &v = retired_ports();
+        for (size_t i = 0; i < v.size(); )
+            if (v[i].first == file) { drop.push_back(v[i].second); v[i] = v.back(); v.pop_back(); } else i++;
+        __atomic_store_n(&tt_iocp_retired, (int)v.size(), __ATOMIC_RELEASE);
+    }
+    for (tt_object *o : drop) tt_object_release(o);
+}
+/* FileReplaceCompletionInformation: f's completions go to port_obj with key from now on (NULL: to no port; Go's
+ * net.Conn.File() disassociates a socket this way). false: a thread-pool handle, whose port is not the program's */
+bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
+{
+    tt::ScopedLock l(bind_lock);
+    tt_object *old = __atomic_load_n(&f->port, __ATOMIC_ACQUIRE);
+    if (port *op = port_of(old); op && op->sink) return false;
+    if (port_obj) __atomic_add_fetch(&port_obj->refs, 1, __ATOMIC_ACQ_REL);   /* the association's reference */
+    f->port_key = key;
+    __atomic_store_n(&f->port, port_obj, __ATOMIC_RELEASE);
+    if (old) {
+        retired_ports().push_back({ f, old });
+        __atomic_store_n(&tt_iocp_retired, (int)retired_ports().size(), __ATOMIC_RELEASE);
+    }
+    return true;
 }
 /* every association of a file with a port (CreateIoCompletionPort, the thread pool's tt_iocp_bind) checks and sets
  * f->port under it: a handle is bound once (review 251 L3: CreateIoCompletionPort did it without the lock, so it and
  * a racing CreateThreadpoolIo, or two CreateIoCompletionPort, both succeeded; one association was overwritten and its
  * port reference leaked) */
-static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
 extern bool tt_http_queue_is(const tt_object *o);
 extern bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only);
 /* binds a file or socket handle to port with key, as CreateIoCompletionPort does: 0, or the error (an invalid
@@ -983,9 +1013,11 @@ static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWOR
         }
     return any;
 }
+static bool sio_cancel_on(tt_object *o);
 static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
     bool any = cancel_matching(o, ov, only);
+    if (!ov && !only && sio_cancel_on(o)) any = true;   /* CancelIoEx(h, NULL): the synchronous transfers too */
     if (tt_uring_cancel(NULL, o, ov, only)) any = true;
     if (tt_http_queue_is(o)) return tt_http_queue_cancel(o, ov, only) || any;
     if (o->type != TT_OBJ_FILE) return any;
@@ -1197,6 +1229,33 @@ static bool sio_cancel(tt_thread *t, void *iosb)
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_IOWAKE);
     return true;
+}
+/* the synchronous transfers that may block (tt_sio_on, nt_io.h); a handful at a time */
+static pthread_mutex_t sio_on_lock = PTHREAD_MUTEX_INITIALIZER;
+static tt_sio_on *sio_on_head;
+tt_sio_on::tt_sio_on(tt_object *obj) : o(obj), t(obj && tt_thread_has_teb() ? tt_current() : nullptr), prev(nullptr), next(nullptr)
+{
+    if (!t) return;
+    tt::ScopedLock l(sio_on_lock);
+    next = sio_on_head;
+    if (next) next->prev = this;
+    sio_on_head = this;
+}
+tt_sio_on::~tt_sio_on()
+{
+    if (!t) return;
+    tt::ScopedLock l(sio_on_lock);
+    if (prev) prev->next = next; else sio_on_head = next;
+    if (next) next->prev = prev;
+}
+/* under the lock the waiter is still inside its transfer (its tt::SyncIo, if marked, is this one) */
+static bool sio_cancel_on(tt_object *o)
+{
+    bool any = false;
+    tt::ScopedLock l(sio_on_lock);
+    for (tt_sio_on *w = sio_on_head; w; w = w->next)
+        if (w->o == o && sio_cancel(w->t, nullptr)) any = true;
+    return any;
 }
 /* STATUS_INVALID_HANDLE, STATUS_ACCESS_DENIED (no THREAD_TERMINATE), STATUS_NOT_FOUND (nothing synchronous pending), 0 */
 static NTSTATUS cancel_sync(HANDLE th, void *iosb)

@@ -1639,9 +1639,9 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
  * (bug: every WSASend/WSARecv(From) built a std::vector; a huge count aborted the process) */
 struct iov_list {
     iovec small[16]; std::vector<iovec> big; iovec *p = small;
-    bool set(const WSABUF *b, DWORD n)
+    bool set(const tt_sock *s, const WSABUF *b, DWORD n)
     {
-        if (!bufs_ok(b, n)) return false;
+        if (!bufs_ok(b, n, s)) return false;
         if (n > 16) { big.resize(n); p = big.data(); }
         for (DWORD i = 0; i < n; i++) p[i] = { b[i].buf, b[i].len };
         return true;
@@ -1717,7 +1717,7 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
         return wsa_ok(rc);
     }
     iov_list v;
-    if (!v.set(bufs, n)) {
+    if (!v.set(r.s, bufs, n)) {
         if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, nullptr, SOCKET_ERROR, true, 0, wsa_error, dbg_head, dbg_head_n);
         return SOCKET_ERROR;
     }
@@ -1749,7 +1749,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if (ov && !r.s->sync_io)
         return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf_raw, from, fromlen, nullptr, ov, cb, recvd, flags));
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
-    iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
+    iov_list v; if (!v.set(r.s, bufs, n)) return SOCKET_ERROR;
     sockaddr_storage ss;
     msghdr m = {}; m.msg_iov = v.p; m.msg_iovlen = n;
     if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
@@ -1796,7 +1796,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     int hf = hf_raw & ~MSG_WAITALL;
     if (ov)
         return wsa_ok(submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf_raw, name, namelen, m, ov, cb, recvd));
-    iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
+    iov_list v; if (!v.set(r.s, m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
     msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = m->dwBufferCount;
     if (name) { hm.msg_name = &ss; hm.msg_namelen = sizeof ss; }
@@ -1839,7 +1839,7 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (m->name && m->namelen) { tl = addr_in(m->name, m->namelen, &ss); if (!tl) return fault(); }
     if (ov)
         return wsa_ok(submit_send_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
-    iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
+    iov_list v; if (!v.set(r.s, m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     ssize_t k = do_sendmsg_raw(r, v.p, (int)m->dwBufferCount, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len);
     if (k < 0) return fail();
     if (sent) *sent = (DWORD)k;

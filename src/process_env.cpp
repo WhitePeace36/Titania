@@ -573,6 +573,18 @@ char *tt_win_to_unix(const char *win)
         free_tmp();
         return out;
     }
+    /* "C:foo": relative to drive C:'s current directory (the process's, or the "=C:" variable's, else the root), as
+       RtlGetFullPathName_U resolves it (bug: taken as "C:\foo") */
+    if (s == tmp && isalpha((unsigned char)s[0]) && s[1] == ':' && s[2] && s[2] != '/') {
+        extern WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
+        WCHAR *w = tt_u2w(win, -1);
+        size_t fo;
+        WCHAR *f = w ? tt_rtl_full_alloc(w, &fo, nullptr) : nullptr;
+        free(w);
+        char *full = f && f[0] && f[1] == ':' && f[2] == '\\' ? tt_w2u(f, -1) : nullptr;
+        free(f);
+        if (full) { free_tmp(); char *r = tt_win_to_unix(full); free(full); return r; }
+    }
     char res_stack[PATH_MAX];
     char *res = res_stack;
     auto alloc_res = [&](size_t need) -> char * { return need <= sizeof res_stack ? res_stack : (char *)malloc(need); };

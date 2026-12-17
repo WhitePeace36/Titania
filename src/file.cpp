@@ -438,7 +438,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (truncate && (of & O_ACCMODE) == O_RDONLY) of = (of & ~O_ACCMODE) | O_RDWR;
     /* DELETE_ON_CLOSE on a read-only file: STATUS_CANNOT_DELETE */
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && existed && link == TT_LINK_NONE && !(st.st_mode & S_IWUSR)) { free(up); set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000121); return INVALID_HANDLE_VALUE; }
-    int fd = open(up, of, 0644);
+    /* a FIFO opened without data access (attributes, DELETE): never its open(2), which waits for a peer (bug: Go's
+       RemoveAll hung in NtOpenFile on one) */
+    bool fifo_meta = existed && S_ISFIFO(st.st_mode) && !rd && !wr && !truncate;
+    int fd = open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
     if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
     if (fd < 0) {
         DWORD e = errno == EEXIST ? ERROR_FILE_EXISTS : tt_path_error(up, errno);
@@ -670,7 +673,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
     int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && !(st.st_mode & S_IWUSR)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
-    int fd = open(up, of, 0644);
+    int fd = open(up, S_ISFIFO(st.st_mode) && !rd && !wr ? (of & ~O_ACCMODE) | O_PATH : of, 0644);   /* (a FIFO: as above) */
     if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);
     if (fd < 0) {
         tt_set_last_error(errno == ENOENT || errno == ELOOP ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno));
@@ -942,7 +945,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     if (seek) do r = pread(fd, buf, n, at); while (r < 0 && errno == EINTR);
     else if (!ov && console_conv(fd, false)) r = console_read(fd, buf, n);
-    else if (sync_waits(o.get(), fd)) { tt::SyncIo sio; r = sio.read(fd, buf, n, &o->u.file.waits); }
+    else if (sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.read(fd, buf, n, &o->u.file.waits); }
     else do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
     if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); set_file_win_err(e); if (nread) *nread = 0; return FALSE; }
     if (seek && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
@@ -1076,7 +1079,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
     else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
-    else if (!o->u.file.append && fd > 2 && sync_waits(o.get(), fd)) { tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
+    else if (!o->u.file.append && fd > 2 && sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
     else {
         if (o->u.file.append) lseek(fd, 0, SEEK_END);
         do r = write(fd, buf, first); while (r < 0 && errno == EINTR);

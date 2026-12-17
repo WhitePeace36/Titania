@@ -85,3 +85,15 @@ static inline __attribute__((always_inline)) void tt_ov_store(void *ov, DWORD st
     ULONG_PTR *w = (ULONG_PTR *)ov;
     if (tt_poke(w + 1, bytes)) tt_poke<true>(w, (ULONG_PTR)status);
 }
+/* a synchronous handle's transfer on o that may block in tt::SyncIo (iocp.cpp): CancelIoEx(h, NULL) from another thread
+ * ends it with ERROR_OPERATION_ABORTED, as Windows cancels every IRP on the file object, synchronous ones too (bug: only
+ * CancelSynchronousIo reached it; Go's os.File.Close of a pipe cancels the blocked reader that way, then waits for it) */
+struct tt_sio_on {
+    tt_object *o;
+    tt_thread *t;   /* NULL: not registered (no object, or a thread without a TEB, which tt::SyncIo does not mark) */
+    tt_sio_on *prev, *next;
+    explicit tt_sio_on(tt_object *obj);
+    ~tt_sio_on();
+    tt_sio_on(const tt_sio_on &) = delete;
+    tt_sio_on &operator=(const tt_sio_on &) = delete;
+};

@@ -11,10 +11,10 @@
  * Commands: & && || |, < > >> n> n>&m (also around blocks), if [/i] [not] errorlevel|exist|defined|==|EQU..GEQ with
  * else, for (sets with wildcards, /d, /r, /l, /f with eol/skip/delims/tokens/usebackq over files, strings and command
  * output), echo, set (/a arithmetic, /p), cd/chdir, pushd/popd, md/mkdir, rd/rmdir [/s /q], del/erase [/s /q /f],
- * copy [/y] (with +), move [/y], ren, type, start, ver, chcp, title, cls, pause, path, prompt, rem, dir /b, verify,
+ * copy [/y] (with +), move [/y], ren, mklink [/d /h /j], type, start, ver, chcp, title, cls, pause, path, prompt, rem, dir /b, verify,
  * vol, date /t, time /t; other programs through PATH and PATHEXT (they run with the redirections, cmd waits).
  * Pipes run each side in its own cmd.exe, as Windows does. Not supported (a message, ERRORLEVEL 1): dir without /b,
- * date/time without /t, mklink, assoc, ftype, the other forms of commands listed; the programs Windows ships as
+ * date/time without /t, assoc, ftype, the other forms of commands listed; the programs Windows ships as
  * separate files (find, findstr, xcopy, more, choice, timeout, where, ...) are not found (9009).
  */
 #include "cli_internal.h"
@@ -1299,6 +1299,35 @@ int b_ren(const ws &rest, const IO &io)
     return rc;
 }
 
+/* mklink [/D | /H | /J] link target: a symbolic link (/D: to a directory), a hard link, or a junction, whose target
+ * is always a full path (bug: "not supported", Go's os tests make their junctions this way) */
+int b_mklink(const ws &rest, const IO &io)
+{
+    std::vector<ws> ops;
+    char16_t kind = 0;
+    for (const ws &w : words(rest)) {
+        ws a = unquote(w);
+        if (a.size() == 2 && a[0] == '/') {
+            char16_t k = a[1] >= 'a' && a[1] <= 'z' ? (char16_t)(a[1] - 32) : a[1];
+            if ((k != 'D' && k != 'H' && k != 'J') || kind) return syntax_error(io);
+            kind = k;
+        } else ops.push_back(a);
+    }
+    if (ops.size() != 2) return syntax_error(io);
+    const ws &link = ops[0];
+    ws target = kind == 'J' ? full_path(ops[1]) : ops[1];
+    bool ok = kind == 'H' ? CreateHardLinkW_()(W(link), W(target), nullptr) != 0
+                          : CreateSymbolicLinkW_()(W(link), W(target), (kind == 'D' || kind == 'J' ? 1u : 0u) | 2u /* ALLOW_UNPRIVILEGED_CREATE */) != 0;
+    if (!ok) {
+        DWORD e = GetLastError_()();
+        fail(io, e == 183 || e == 80 ? u"Cannot create a file when that file already exists.\n" : e == 3 ? u"The system cannot find the path specified.\n"
+                 : e == 2 ? u"The system cannot find the file specified.\n" : u"Access is denied.\n");
+        return 1;
+    }
+    say(io, (kind == 'H' ? ws(u"Hardlink") : kind == 'J' ? ws(u"Junction") : ws(u"symbolic link")) + u" created for " + link + u" <<===>> " + target + u"\n");
+    return 0;
+}
+
 int b_type(const ws &rest, const IO &io)
 {
     std::vector<ws> a = words(rest);
@@ -1475,6 +1504,7 @@ int run_simple(ws text, IO io, bool &calls_batch_flag)
         if (name == u"copy") return b_copy(rest, io, batch, false);
         if (name == u"move") return b_copy(rest, io, batch, true);
         if (name == u"ren" || name == u"rename") return b_ren(rest, io);
+        if (name == u"mklink") return b_mklink(rest, io);
         if (name == u"type") return b_type(rest, io);
         if (name == u"dir") return b_dir(rest, io);
         if (name == u"start") return b_start(rest, io);
@@ -1573,7 +1603,7 @@ int run_simple(ws text, IO io, bool &calls_batch_flag)
             dirstack.pop_back();
             return 0;
         }
-        if (name == u"mklink" || name == u"assoc" || name == u"ftype") {
+        if (name == u"assoc" || name == u"ftype") {
             fail(io, name + u" is not supported by this command processor.\n");
             return 1;
         }

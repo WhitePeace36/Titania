@@ -105,11 +105,12 @@ static inline bool user_probe(const void *p, size_t n, bool write)
 }
 bool tt_ws2::user_readable(const void *p, size_t n) { return user_probe(p, n, false); }
 bool tt_ws2::user_writable(void *p, size_t n) { return user_probe(p, n, true); }
-/* validate a WSABUF array before any element is read; n <= 1024 prevents 32-bit size overflow */
-bool tt_ws2::bufs_ok(const WSABUF *b, DWORD n)
+/* validate a WSABUF array before any element is read; the 1M bound keeps the iovec copy's size sane on i386 */
+bool tt_ws2::bufs_ok(const WSABUF *b, DWORD n, const tt_sock *s)
 {
     if (n && !b) { set_wsa(WSAEFAULT); return false; }
-    if (n > 1024) { set_wsa(WSAENOBUFS); return false; }   /* past the host's IOV_MAX */
+    /* shortcut: a datagram must go in one call, so more than IOV_MAX buffers fail; coalesce into a bounce buffer if a program needs it */
+    if (n > (1u << 20) || (n > TT_IOV_MAX && s->type != SOCK_STREAM)) { set_wsa(WSAENOBUFS); return false; }
     if (n) {
         size_t sz = (size_t)n * sizeof(WSABUF);
         if (!user_readable(b, sz)) { set_wsa(WSAEFAULT); return false; }
@@ -1030,7 +1031,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             for (;;) {
                 iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
                 slice_iov(op->iov_data(), op->iov_size(), op->done, v, 64, vheap, &vp, &vn);
-                msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = vn;
+                msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn);
                 ssize_t r;
                 do r = recvmsg(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
                 if (r > 0) {
@@ -1065,7 +1066,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         }
         if (s->type == SOCK_STREAM && !(op->flags & (MSG_OOB | MSG_PEEK))) stash_oob_locked(s, fd);
         msghdr m = {}; sockaddr_storage ss; alignas(16) char cbuf[512];
-        m.msg_iov = op->iov_data(); m.msg_iovlen = op->iov_size();
+        m.msg_iov = op->iov_data(); m.msg_iovlen = iov_cap(op->iov_size());
         if (op->from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
         if (op->msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
@@ -1124,7 +1125,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         for (;;) {
             iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
             slice_iov(op->iov_data(), op->iov_size(), op->done, v, 64, vheap, &vp, &vn);
-            msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = vn;
+            msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn);
             if (op->tolen) { m.msg_name = &op->to; m.msg_namelen = op->tolen; }
             if (!op->ctl.empty()) { m.msg_control = op->ctl.data(); m.msg_controllen = op->ctl.size(); }
             ssize_t r;
@@ -1457,7 +1458,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                            const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
                            WSAOV *ov, void *cb, DWORD *bytes, bool cb_ex)
 {
-    if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
+    if (!bufs_ok(bufs, n, s)) return SOCKET_ERROR;
     if (s->type == SOCK_DGRAM && !tolen && s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
@@ -1571,7 +1572,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
 int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
                            void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags, bool cb_ex)
 {
-    if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
+    if (!bufs_ok(bufs, n, s)) return SOCKET_ERROR;
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (out_flags) *out_flags = 0;   /* clear before queuing/completing so IOCP workers can free caller's context */
@@ -2611,6 +2612,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
 {
     ssize_t n;
     if (udp_icmp_recv_pending(r.s)) { int e = errno; reenable(r.s, WS_FD_READ | WS_FD_OOB); errno = e; return -1; }
+    m->msg_iovlen = iov_cap(m->msg_iovlen);   /* (a stream: a short receive) */
     for (;;) {
         n = recvmsg(r.fd, m, flags | MSG_DONTWAIT);
         if (n >= 0) break;
@@ -2662,14 +2664,14 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
     for (;;) {
         iovec v[64]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
         slice_iov(iov, (size_t)niov, sent, v, 64, vheap, &vp, &vn);
-        msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = vn; m.msg_name = (void *)to; m.msg_namelen = tl;
+        msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn); m.msg_name = (void *)to; m.msg_namelen = tl;
         if (ctl && ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
         ssize_t k = sendmsg(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
         if (k >= 0) {
             if (r.s->type == SOCK_DGRAM) mark_bound(r.s, r.fd);
             else if (r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTING) complete_connecting(r.s);
             sent += (size_t)k;
-            if (sent >= total || r.s->type != SOCK_STREAM || (!force_block && r.s->nonblock)) break;
+            if (sent >= total || r.s->type != SOCK_STREAM || (!force_block && r.s->nonblock && vn <= TT_IOV_MAX)) break;
             continue;
         }
         if (errno == EINTR || udp_icmp_send(r.s, r.fd, errno)) continue;

@@ -327,7 +327,21 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     if (!target[0] || !link[0]) { tt_set_last_error(!link[0] ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     char *l = w2unix(link), *t;
     char *tu = tt_w2u(target, -1);
+    if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';
+    bool rooted = (tu[0] == '\\' || tu[0] == '/') && tu[1] != '\\' && tu[1] != '/';
+    if (rooted) {   /* "\x": the root of the link's drive, as Windows resolves it (bug: the host's /, Z:) */
+        extern WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
+        size_t fo;
+        WCHAR *f = tt_rtl_full_alloc(link, &fo, nullptr);
+        if (f && f[0] && f[1] == ':') {
+            std::string d = std::string(1, (char)f[0]) + ":" + tu;
+            free(tu);
+            tu = strdup(d.c_str());
+        }
+        free(f);
+        if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
     if (absolute) { t = tt_win_to_unix(tu); free(tu); }
     else { t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/'; }
     int r = symlink(t, l), e = errno;
