@@ -656,6 +656,8 @@ const glyph &render(gdi_face_impl &f, FT_UInt gi)
     /* glyph bitmaps beyond 4096 x 4096 pixels (a 65535 ppem font, or one scaled up by a world
      * transform) are not rendered: the metrics stay, the memory does not run out (it aborted) */
     if ((double)((s->metrics.width >> 6) + 2) * (double)((s->metrics.height >> 6) + 2) > 4096.0 * 4096.0) return g;
+    /* blank (a space): FreeType's mono renderer would give it a 1x1 bitmap, which ABC widths and the touched rect count as ink */
+    if (s->format == FT_GLYPH_FORMAT_OUTLINE && !s->outline.n_contours) return g;
     if (FT_Render_Glyph(s, f.mono_render ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return g;
     FT_Bitmap &b = s->bitmap;
     g.left = s->bitmap_left; g.top = s->bitmap_top; g.w = (int)b.width; g.h = (int)b.rows;
@@ -1570,9 +1572,12 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     int levels = kind == 4 ? 4 : kind == 5 ? 16 : kind == 6 ? 64 : 1;   /* GGO_GRAY2/4/8 */
     /* the same 4096 x 4096 limit as render(): a 65535 ppem glyph rendered up to 1 GB under the GDI lock */
     if (((double)bb.xMax - bb.xMin + 192) * ((double)bb.yMax - bb.yMin + 192) > 4096.0 * 4096.0 * 4096.0) return 0xFFFFFFFF;   /* 26.6, no long overflow */
+    /* blank: an outline without contours (a space; the mono renderer makes it 1x1) or an empty bitmap.
+     * An embedded strike has no outline but is not blank. */
+    bool blank = s->format == FT_GLYPH_FORMAT_OUTLINE && !s->outline.n_contours;
     if (FT_Render_Glyph(s, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return 0xFFFFFFFF;
     FT_Bitmap &b = s->bitmap;
-    if (!b.width || !b.rows) {   /* blank (a space); an embedded bitmap has no outline but is not blank */
+    if (blank || !b.width || !b.rows) {
         if (buf && n) return 0xFFFFFFFF;
         out_gm.gmBlackBoxX = 1; out_gm.gmBlackBoxY = 1; out_gm.gmptGlyphOrigin = { 0, 0 };
         *gm = out_gm;

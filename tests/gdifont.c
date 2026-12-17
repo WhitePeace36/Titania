@@ -574,6 +574,36 @@ static void test_glyph_bitmaps(void)
     SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
 }
 
+/* a space has no ink at any quality: GGO bitmaps with a buffer fail and leave the GLYPHMETRICS alone, the size
+ * query gives 0 and a 1x1 box at the origin (1-bit rendering used to give it a 1x1 bitmap), and its ABC widths
+ * do not depend on the quality */
+static void test_blank_glyph(void)
+{
+    static const int qualities[] = { ANTIALIASED_QUALITY, NONANTIALIASED_QUALITY };
+    static const UINT fmts[] = { GGO_BITMAP, GGO_GRAY2_BITMAP, GGO_GRAY4_BITMAP, GGO_GRAY8_BITMAP };
+    MAT2 m = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+    ABC abc[2];
+    for (int q = 0; q < 2; q++) {
+        HDC dc = CreateCompatibleDC(NULL);
+        HFONT f = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, ANSI_CHARSET, 0, 0, qualities[q], 0, L"Arial");
+        HGDIOBJ old = SelectObject(dc, f);
+        GLYPHMETRICS gm0, gm, ab;
+        CHECK(GetGlyphOutlineW(dc, ' ', GGO_METRICS, &gm0, 0, NULL, &m) != GDI_ERROR && gm0.gmCellIncX > 0);
+        for (int k = 0; k < 4; k++) {
+            DWORD dummy = 0xEEEEEEEE;
+            memset(&gm, 0xAB, sizeof gm); memset(&ab, 0xAB, sizeof ab);
+            CHECK(GetGlyphOutlineW(dc, ' ', fmts[k], &gm, sizeof dummy, &dummy, &m) == GDI_ERROR);
+            CHECK(!memcmp(&gm, &ab, sizeof gm) && dummy == 0xEEEEEEEE);
+            CHECK(GetGlyphOutlineW(dc, ' ', fmts[k], &gm, 0, NULL, &m) == 0);
+            CHECK(gm.gmBlackBoxX == 1 && gm.gmBlackBoxY == 1 && gm.gmptGlyphOrigin.x == 0 && gm.gmptGlyphOrigin.y == 0);
+            CHECK(gm.gmCellIncX == gm0.gmCellIncX);
+        }
+        CHECK(GetCharABCWidthsW(dc, ' ', ' ', &abc[q]));
+        SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+    }
+    CHECK(abc[0].abcA == abc[1].abcA && abc[0].abcB == abc[1].abcB && abc[0].abcC == abc[1].abcC);
+}
+
 /* ------------------------------------------------------------------ kerning, charsets */
 
 static int find_pair(const KERNINGPAIR *p, int n, WCHAR a, WCHAR b) { for (int i = 0; i < n; i++) if (p[i].wFirst == a && p[i].wSecond == b) return i; return -1; }
@@ -1145,6 +1175,7 @@ int main(int argc, char **argv)
     test_enum_fullname();
     test_text_pixels();
     test_glyph_bitmaps();
+    test_blank_glyph();
     test_huge_sizes();
     test_metrics_ansi();
     test_drawtext_long();

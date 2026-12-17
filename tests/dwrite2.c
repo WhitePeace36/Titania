@@ -611,6 +611,15 @@ static void test_analysis(IDWriteFactory2 *f, IDWriteFontFace2 *face)
     CHECK(IDWriteFactory2_CreateGlyphRunAnalysis(f, &run, &x2, DWRITE_RENDERING_MODE_NATURAL, 0, DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, 0, 40, &a) == S_OK && a);
     CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(a, DWRITE_TEXTURE_CLEARTYPE_3x1, &b1) == S_OK && b1.right - b1.left > (b0.right - b0.left) * 3 / 2);
     IDWriteGlyphRunAnalysis_Release(a);
+    /* spaces have no ink in either mode (1-bit rendering used to give each a 1x1 bitmap) */
+    UINT16 sp[2] = { glyph_of(face, ' '), glyph_of(face, ' ') };
+    DWRITE_GLYPH_RUN srun = { (IDWriteFontFace *)face, 24, 2, sp, NULL, NULL, FALSE, 0 };
+    static const DWRITE_RENDERING_MODE smodes[] = { DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_NATURAL };
+    for (int k = 0; k < 2; k++) {
+        a = NULL; b1 = b0;
+        CHECK(sp[0] && IDWriteFactory2_CreateGlyphRunAnalysis(f, &srun, NULL, smodes[k], 0, 0, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, 0, 40, &a) == S_OK && a);
+        if (a) { CHECK(IDWriteGlyphRunAnalysis_GetAlphaTextureBounds(a, DWRITE_TEXTURE_ALIASED_1x1, &b1) == S_OK && IsRectEmpty(&b1)); IDWriteGlyphRunAnalysis_Release(a); }
+    }
 #define BADA(mode, mm, fit, aa) do { a = BAD; CHECK(IDWriteFactory2_CreateGlyphRunAnalysis(f, &run, NULL, mode, mm, fit, aa, 0, 0, &a) == E_INVALIDARG && !a); } while (0)
     BADA(DWRITE_RENDERING_MODE_DEFAULT, 0, 0, 0); BADA(DWRITE_RENDERING_MODE_OUTLINE, 0, 0, 0); BADA(7, 0, 0, 0); BADA(4, 3, 0, 0); BADA(4, 0, 3, 0); BADA(4, 0, 0, 2);
     CHECK(IDWriteFactory2_CreateGlyphRunAnalysis(f, &run, NULL, 4, 0, 0, 0, 0, 0, NULL) == E_INVALIDARG);
