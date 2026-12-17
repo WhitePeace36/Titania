@@ -2,10 +2,10 @@
 """libevent's regress suite (libevent_regress.exe: static libevent 2.1.12, /MT static CRT) as a Windows oracle.
 
   replay_libevent.py windows BINDIR --out TSV [--logs DIR] [-j 4] [--timeout 30]
-      CI on windows-latest (.github/workflows/win-probe-libevent.yml): every test BINDIR/libevent_regress.exe
-      --list-tests prints except upstream's live_net alias (the tests that need the internet), one process each
-      (regress --no-fork --timeout 0 +group/test: the process is the isolation tinytest's fork would give, and only
-      our timeout runs, which kills the whole tree; "+" also runs the loopback tests upstream has off by default),
+      CI on windows-latest (.github/workflows/win-probe-libevent.yml): every default-enabled test BINDIR/libevent_regress.exe
+      --list-tests prints (excluding upstream's live_net and Off by default tests, matching upstream ctest), one process each
+      (regress --no-fork --timeout 0 group/test: the process is the isolation tinytest's fork would give, and only
+      our timeout runs, which kills the whole tree),
       from a fresh working directory, -j at a time, each worker with its own TEMP/TMP (regress_make_tmpfile's
       GetTempPath), emptied after each test.
   replay_libevent.py replay RESULTS [--arch x64 x86] [-j 4] [--timeout 30] [--out DIR] [--only REGEX]
@@ -36,7 +36,7 @@ LIVE_NET = ('util/getaddrinfo_live', 'dns/gethostbyname', 'dns/gethostbyname6', 
 NAME = r'\w+(?:/\w+)+'      # group/test, iocp/bufferevent/test: \w only, so a log file name as it is
 # tinytest --list-tests (usage(groups, 1)): "Known tests are:", then "    name", "    name   (Off by default)" or
 # "    name  (DISABLED)"
-LIST_LINE = re.compile(r'^    (%s)(?:\s+\((?:Off by default|DISABLED)\))?\s*$' % NAME)
+LIST_LINE = re.compile(r'^    (%s)(?:\s+\((Off by default|DISABLED)\))?\s*$' % NAME)
 SUMMARY = re.compile(r'^(\d+) tests ok\.  \((\d+) skipped\)\s*$', re.M)
 CAUSE = re.compile(r'^.*(\[err\]|timeout|No such test|Unknown option|unhandled exception|unimplemented|'
                    r'Segmentation fault|Aborted|Assertion failed|TESTS FAILED).*$', re.M)
@@ -49,17 +49,26 @@ def parse_list(text):
         start = next(i for i, l in enumerate(lines) if l.strip() == 'Known tests are:') + 1
     except StopIteration:
         raise ValueError('--list-tests: no "Known tests are:"')
-    names = []
+    entries = []
     for l in lines[start:]:
         if not l.strip():
             continue
         m = LIST_LINE.match(l)
         if not m:
             raise ValueError('--list-tests: bad line %r' % l)
-        names.append(m.group(1))
+        entries.append((m.group(1), m.group(2)))
+    names = [n for n, _ in entries]
     if not names or len(set(names)) != len(names):
         raise ValueError('--list-tests: %d tests, %d distinct' % (len(names), len(set(names))))
-    return [n for n in names if n not in LIVE_NET], [(n, 'live_net') for n in names if n in LIVE_NET]
+    run, left = [], []
+    for n, flag in entries:
+        if n in LIVE_NET:
+            left.append((n, 'live_net'))
+        elif flag == 'Off by default':
+            left.append((n, 'off_by_default'))
+        else:
+            run.append(n)
+    return run, left
 
 
 def logname(name):
@@ -67,7 +76,7 @@ def logname(name):
 
 
 def args_for(name):
-    return ['--no-fork', '--timeout', '0', '+' + name]
+    return ['--no-fork', '--timeout', '0', name]
 
 
 def status_of(text, code, timed_out, name):
@@ -361,10 +370,10 @@ def cmd_selftest(_):
                '    bufferevent/bufferevent_zlib  (DISABLED)\n    dns/gethostbyname   (Off by default)\n'
                '    iocp/bufferevent/async_connect\n    dns/resolve_reverse   (Off by default)\n')
     tests, left = parse_list(listing)
-    assert tests == ['main/methods', 'util/monotonic_res_precise', 'bufferevent/bufferevent_zlib',
-                     'iocp/bufferevent/async_connect'], tests
+    assert tests == ['main/methods', 'bufferevent/bufferevent_zlib', 'iocp/bufferevent/async_connect'], tests
     assert parse_list(listing.replace('\n', '\r\n')) == (tests, left)     # the CRT's text-mode stdout
-    assert left == [(n, 'live_net') for n in ('util/getaddrinfo_live', 'dns/gethostbyname', 'dns/resolve_reverse')]
+    assert left == [('util/getaddrinfo_live', 'live_net'), ('util/monotonic_res_precise', 'off_by_default'),
+                    ('dns/gethostbyname', 'live_net'), ('dns/resolve_reverse', 'live_net')], left
     for bad in ('', listing.replace('Known tests are:', 'Known:'), listing + '    ../x\n', listing + 'junk\n',
                 listing + '    main/methods\n', 'Known tests are:\n\n'):
         try:
@@ -373,7 +382,7 @@ def cmd_selftest(_):
         except ValueError:
             pass
     n = 'main/methods'
-    assert args_for(n) == ['--no-fork', '--timeout', '0', '+main/methods'] and logname(n) == 'main.methods'
+    assert args_for(n) == ['--no-fork', '--timeout', '0', 'main/methods'] and logname(n) == 'main.methods'
     ok = 'main/methods: OK\n1 tests ok.  (0 skipped)\n'
     noisy = ('main/methods: [warn] Error from accept() call: Too many open files\nOK\n1 tests ok.  (0 skipped)\n')
     skip = 'main/methods: SKIPPED\n0 tests ok.  (1 skipped)\n'

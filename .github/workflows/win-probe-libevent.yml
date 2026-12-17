@@ -4,8 +4,8 @@
 # Windows system DLLs only. On Windows libevent always builds its win32 select backend, IOCP (event_iocp.c,
 # bufferevent_async.c, the iocp/ tests) and Win32 threads (evthread_win32.c); event_extra holds evdns and evhttp,
 # whose tests run their DNS and HTTP servers on 127.0.0.1/::1. tools/win_probe/replay_libevent.py windows runs every
-# test --list-tests prints except upstream's live_net alias (internet DNS), loopback tests that are off by default
-# included. publish: libevent_win26100_<arch>.tsv, the exact binary in bin/libevent/<arch>/ (with SHA256SUMS) and
+# default-enabled test --list-tests prints (excluding live_net and Off by default tests, matching upstream ctest).
+# publish: libevent_win26100_<arch>.tsv, the exact binary in bin/libevent/<arch>/ (with SHA256SUMS) and
 # the tail of each build log, merged into win-probe-results; every other file there stays as it is.
 # Titania replays the same binaries: tools/win_probe/replay_libevent.py replay RESULTS (see its docstring).
 # libevent is pinned below: update tag and commit on purpose (results and binaries change together).
