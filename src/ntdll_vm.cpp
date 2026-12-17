@@ -437,8 +437,9 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)(((type & MEM_RESERVE_) && !(type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) ? 0xFFFF : 0xFFF);
     /* beyond user space (bug: tried like any address, and reported as a conflict) */
     if (want > tt_max_app_address()) return ST_INVALID_PARAMETER_2;
-    /* the first 64 KiB are never user memory (bug: start rounded to 0 there and was placed anywhere) */
-    if (want && want < 0x10000) return ST_INVALID_PARAMETER;
+    /* the first 64 KiB are never user memory: always taken, as Win11 26100 reports it (VirtualAlloc checks first: 87).
+     * Bug: start rounded to 0 there and was placed anywhere. */
+    if (want && want < 0x10000) return ST_CONFLICTING_ADDRESSES;
     if (want && *size > tt_max_app_address() - want + 1) return ST_INVALID_PARAMETER_4;
     if (want + *size < want) return ST_INVALID_PARAMETER;
     SIZE_T n = page_up(want - start + *size);
@@ -482,6 +483,7 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
         if (va_err == 50 /* ERROR_NOT_SUPPORTED */) return ST_NOT_SUPPORTED;
         if (va_err == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;
         if (va_err == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
+        if (va_err == 170 /* ERROR_BUSY: MEM_RESET_UNDO lost data */) return (NTSTATUS)0x80000011;   /* STATUS_DEVICE_BUSY */
         return ST_NO_MEMORY;
     }
     *base = r; *size = n;
@@ -1368,7 +1370,8 @@ static NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **base, ULO
     pid_t pid;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     uintptr_t limit;
-    if (!zero_bits_limit(zero_bits, &limit)) return ST_INVALID_PARAMETER_3;
+    /* Win11 26100: 22..31 zero bits are STATUS_INVALID_PARAMETER (older Windows: _3, still that for a too small mask) */
+    if (!zero_bits_limit(zero_bits, &limit)) return zero_bits < 32 ? ST_INVALID_PARAMETER : ST_INVALID_PARAMETER_3;
     const ULONG known = MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */ | 0x1000000 /* MEM_RESET_UNDO */ | 0x100000 /* MEM_TOP_DOWN */ |
                         0x200000 /* MEM_WRITE_WATCH */ | 0x400000 /* MEM_PHYSICAL */ | 0x20000000 /* MEM_LARGE_PAGES */;
     if (!type || (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */ | 0xFFFu))) return ST_INVALID_PARAMETER;

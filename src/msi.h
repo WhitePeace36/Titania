@@ -235,6 +235,9 @@ struct Database : Obj {
     struct ExtStream { Ptr<Database> owner; uint32_t idx; };
     std::map<ustr, ExtStream> ext_streams;
     std::shared_ptr<SummaryInfo> suminfo;
+    /* a summary stream persisted without properties: Windows cannot read its own stream back (MsiGetSummaryInformation
+     * on the database: ERROR_INSTALL_PACKAGE_INVALID, Win11 26100) */
+    bool suminfo_unreadable = false;
     const Package *pkg_props_owner = nullptr;
     std::function<void(std::vector<std::pair<ustr, ustr>> &)> pkg_props_cb;
     std::map<ustr, std::vector<Column>> columns;        /* _Columns of every persistent table */

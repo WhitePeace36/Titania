@@ -778,6 +778,7 @@ static WINAPI HGDIOBJ tt_CreateFontIndirectW(const LOGFONTW_ *lf)
     gdi_font *f = new (std::nothrow) gdi_font();
     if (!f) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     f->type = G_FONT; f->lf = *lf;
+    f->face_last = f->lf.lfFaceName[31];
     f->lf.lfFaceName[31] = 0;
     return gdi_add(f);
 }
@@ -842,6 +843,11 @@ static bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
     }
     return false;
 }
+/* a raster (bitmap) font as Windows realizes it: no outlines and no TrueType tables */
+static bool raster_font(const gdi_font *font, bool *fixed = nullptr)
+{
+    return font->lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && is_raster_bitmap_face(font->lf.lfFaceName, fixed);
+}
 static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *tm)
 {
     memset(tm, 0, sizeof *tm);
@@ -860,7 +866,7 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     bool fixed = fixed_pitch(m.face);
     BYTE family = family_bits(m.face);
     bool raster_fixed = false;
-    bool raster = font->lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && is_raster_bitmap_face(font->lf.lfFaceName, &raster_fixed);
+    bool raster = raster_font(font, &raster_fixed);
     if (raster) {
         tm->tmPitchAndFamily = (BYTE)(family | (raster_fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */));
     } else {
@@ -959,7 +965,11 @@ static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
     tt::A16 w(a.c_str());
     return extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, -1, nullptr, nullptr, sz);
 }
-static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, int *fit, int *dx, SIZE *sz) { return sz && extent(h, s, n, false, fit ? max : -1, fit, dx, sz); }
+/* Win11: no string measures as an empty one whatever the count; no DC fails without an error code */
+static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, int *fit, int *dx, SIZE *sz)
+{
+    return h && sz && extent(h, s, s ? n : 0, false, fit ? max : -1, fit, dx, sz);
+}
 /* the A form counts in bytes: *fit is the bytes of the characters that fit, dx has an entry per byte
  * (both bytes of a double-byte character get its extent), as Windows (bug: they were in UTF-16
  * units, a DBCS caller read half its array as garbage and cut strings in the middle of a character) */
@@ -1147,10 +1157,10 @@ static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD
 static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, DWORD n)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f)) return 0xFFFFFFFF;
+    if (!dc_font(h, &dc, &font, &f) || raster_font(font)) return 0xFFFFFFFF;   /* Win11: a raster font has no tables */
     FT_ULong tag = table == 0x66637474 /* 'ttcf' */ ? 0 : __builtin_bswap32(table), len = 0;
     if (FT_Load_Sfnt_Table(f->main.face, tag, 0, nullptr, &len)) return 0xFFFFFFFF;
-    if (offset > len) return 0xFFFFFFFF;
+    if (offset >= len) return 0xFFFFFFFF;   /* Win11: also at the end ('head' at 54) */
     if (!out || !n) return (DWORD)(len - offset);
     /* only the asked bytes, straight into the buffer: no copy of the whole table or file (25 MB CJK .ttc) per call */
     FT_ULong c = std::min<FT_ULong>(n, len - offset);
@@ -1512,7 +1522,13 @@ int o_cubic(const FT_Vector *a, const FT_Vector *b, const FT_Vector *to, void *u
 static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *mat)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!gm || !mat || !dc_font(h, &dc, &font, &f)) return 0xFFFFFFFF;
+    /* Win11: no DC and a raster font fail without an error code, a singular matrix with ERROR_CAN_NOT_COMPLETE */
+    if (!h || !gm || !mat || !dc_font(h, &dc, &font, &f) || raster_font(font)) return 0xFFFFFFFF;
+    {
+        int32_t m11, m12, m21, m22;
+        memcpy(&m11, &mat->eM11, 4); memcpy(&m12, &mat->eM12, 4); memcpy(&m21, &mat->eM21, 4); memcpy(&m22, &mat->eM22, 4);
+        if ((int64_t)m11 * m22 == (int64_t)m12 * m21) { tt_set_last_error(1003 /* ERROR_CAN_NOT_COMPLETE */); return 0xFFFFFFFF; }
+    }
     ch &= 0xFFFFu;
     FT_UInt gi; gdi_face_impl *fi;
     if (fmt & 0x80 /* GGO_GLYPH_INDEX */) { gi = ch; fi = &f->main; } else fi = char_face(f, ch, &gi);
@@ -1827,13 +1843,14 @@ static WINAPI BOOL tt_PolyTextOutW(HDC h, const POLYTEXTW_ *t, int n)
 typedef struct { DWORD lStructSize; LPWSTR lpOutString; UINT *lpOrder; int *lpDx; int *lpCaretPos; LPSTR lpClass; LPWSTR lpGlyphs; UINT nGlyphs; int nMaxFit; } GCP_RESULTSW_;
 static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, GCP_RESULTSW_ *r, DWORD flags)
 {
-    (void)flags;
-    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!h || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11: no characters too */
     if (n < 0 || n > 16 * 1024 * 1024) { gdi_has_dc(h, true); return 0; }
+    bool maxext = flags & 0x100000 /* GCP_MAXEXTENT */;   /* then nMaxExtent counts, 0 too: only what fits is placed */
     SIZE sz; std::vector<int> part((size_t)n); int fit = n;
-    if (!extent(h, s, n, false, max, max ? &fit : nullptr, part.data(), &sz)) return 0;
+    if (!extent(h, s, n, false, max, max || maxext ? &fit : nullptr, part.data(), &sz)) return 0;
     if (r) {
         int cnt = std::min<int>(n, (int)r->nGlyphs ? (int)r->nGlyphs : n);
+        if (maxext) cnt = std::min(cnt, fit);
         for (int i = 0; i < cnt; i++) {
             if (r->lpDx) r->lpDx[i] = part[i] - (i ? part[i - 1] : 0);
             if (r->lpCaretPos) r->lpCaretPos[i] = i ? part[i - 1] : 0;

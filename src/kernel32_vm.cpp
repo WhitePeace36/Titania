@@ -2142,24 +2142,27 @@ static void vm_reset(region_node *n, uint8_t *a, size_t size)
  * may take long; other threads' VM calls wait); a range freed meanwhile fails. Bug: always succeeded, with the data
  * gone. shortcut: a page made read-only between the reset and the undo is not checked (nothing can write it) and
  * may still be taken; check it with a temporary PROT_WRITE if a program does that. */
-static bool vm_reset_undo(uint8_t *a, size_t size)
+static DWORD vm_reset_undo(uint8_t *a, size_t size)
 {
     uint8_t *ab = NULL;
     for (uint8_t *cur = a, *end = a + size; cur < end;) {
         region_node *n = region_find(cur);
-        if (!n || (ab && n->r.alloc_base != ab)) return false;
+        if (!n || (ab && n->r.alloc_base != ab)) return 487;   /* ERROR_INVALID_ADDRESS */
+        /* only committed accessible pages (Win11 26100: a reserved or PAGE_NOACCESS page is ERROR_INVALID_ADDRESS) */
+        if (n->r.state != MEM_COMMIT || (n->r.prot & 0xFF) == 0x01) return 487;
         ab = n->r.alloc_base;
         uint8_t *e = n->r.base + n->r.size < end ? n->r.base + n->r.size : end;
         if ((size_t)(e - cur) > 64 * 4096) e = cur + 64 * 4096;
         for (; reset_writable(n->r) && cur < e; cur += 4096) {
             uintptr_t *w = (uintptr_t *)cur, *we = w + 4096 / sizeof *w, v = 0;
             while (w < we && !(v = __atomic_load_n(w, __ATOMIC_RELAXED))) w++;
-            if (!v || (!__atomic_compare_exchange_n(w, &v, v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && !v)) return false;
+            /* data lost: ERROR_BUSY, as Win11 26100 reports an untouched page (STATUS_DEVICE_BUSY) */
+            if (!v || (!__atomic_compare_exchange_n(w, &v, v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && !v)) return 170;
         }
         cur = e;
         if (cur < end) { mem_lock_leave(); mem_lock_enter(); }
     }
-    return true;
+    return 0;
 }
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
@@ -2181,8 +2184,10 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         ((addr && !(type & MEM_RESERVE)) ? !tt_valid_protect_prot(prot) : !tt_valid_alloc_prot(prot))) {
         *err = (ERROR_INVALID_PARAMETER); return NULL;
     }
-    /* MEM_RESET ignores flProtect, but it must be a valid protection (documented; Win11 26100) */
+    /* MEM_RESET ignores flProtect, but it must be a valid protection (documented; Win11 26100); MEM_RESET_UNDO takes
+     * any protection value (PAGE_WRITECOPY too) but not 0 (Win11 26100) */
     if ((type & MEM_RESET) && !tt_valid_alloc_prot(prot)) { *err = ERROR_INVALID_PARAMETER; return NULL; }
+    if (type == 0x01000000u && !tt_valid_protect_prot(prot)) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
     if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* Reject unknown allocation type bits, zero/no-op type, or MEM_RESET/MEM_RESET_UNDO combined with other flags. */
@@ -2297,13 +2302,16 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         }
         if (type & MEM_RESET) { vm_reset(n, a, size); res = a; }
         else if (type & 0x01000000u /* MEM_RESET_UNDO */) {
-            if (!vm_reset_undo(a, size)) { mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
+            if (DWORD e = vm_reset_undo(a, size)) { mem_lock_leave(); *err = e; return NULL; }
             res = a;
         }
         else {
             auto slice_prot = [&](region_node *rn, bool *cow_ro) -> DWORD {
                 bool dirty = (rn->r.flags & 64) != 0;
                 DWORD sp = prot;
+                /* a private reservation's caching comes from its reserve: PAGE_NOCACHE / PAGE_WRITECOMBINE on a commit
+                 * into one reserved without them is dropped (Win11 26100 VirtualQuery shows the plain access) */
+                if (rn->r.type == MEM_PRIVATE && !(rn->r.alloc_prot & 0x600)) sp &= ~0x600u;
                 if (rn->r.type == 0x40000 && dirty) {
                     if ((sp & 0xFF) == 0x08) sp = (sp & ~0xFFu) | 0x04u;
                     else if ((sp & 0xFF) == 0x80) sp = (sp & ~0xFFu) | 0x40u;
@@ -2400,6 +2408,7 @@ NTSTATUS tt_vm_status(DWORD err, int op)
     case 24: return (NTSTATUS)0xC0000004;                         /* STATUS_INFO_LENGTH_MISMATCH */
     case 50: return (NTSTATUS)0xC00000BB;                         /* STATUS_NOT_SUPPORTED */
     case 998: return (NTSTATUS)0xC0000005;
+    case 170: return (NTSTATUS)0x80000011;                        /* STATUS_DEVICE_BUSY (ERROR_BUSY): MEM_RESET_UNDO lost data */
     case 1314: return (NTSTATUS)0xC0000061;                       /* STATUS_PRIVILEGE_NOT_HELD */
     case 112: return (NTSTATUS)0xC000007F;                        /* STATUS_DISK_FULL (a file view's commit, rview_grow_file) */
     case 487:   /* ERROR_INVALID_ADDRESS */
@@ -3105,6 +3114,9 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     }
     if (!range_in_allocation(n, a, len, true)) {
         mem_lock_leave();
+        DWORD na = 0x01;   /* Windows reports the reserved pages' PAGE_NOACCESS with the failure (Win11 26100, WoW64 too) */
+        if (probe_user) tt_protect_put_out(old, &na, sizeof na, a, 0, 0);
+        else *old = na;
         return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
     }
     if (n->r.flags & 1) {
@@ -3185,20 +3197,21 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     return tt_protect_nt_to_win(tt_virtual_protect_nt(addr, size, prot, old));
 }
-static inline void vm_zero_old_wow64(DWORD *o)
+static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st)
 {
 #if !TT_64
-    /* Win11 WoW64 whNtProtectVirtualMemory zeroes *old on failure when writable */
-    if (o) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
+    /* Win11 WoW64 whNtProtectVirtualMemory zeroes *old on failure when writable, except the PAGE_NOACCESS that
+     * STATUS_NOT_COMMITTED reports */
+    if (o && st != (NTSTATUS)0xC000002D) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
 #else
-    (void)o;
+    (void)o; (void)st;
 #endif
 }
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true, __builtin_return_address(0));
     if (st) {
-        vm_zero_old_wow64(old);
+        vm_zero_old_wow64(old, st);
         tt_set_last_nt_error(st);
         return FALSE;
     }
@@ -3207,11 +3220,11 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
 static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
 {
     pid_t pid;
-    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { vm_zero_old_wow64(o); tt_set_last_nt_error(st); return FALSE; }
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { vm_zero_old_wow64(o, st); tt_set_last_nt_error(st); return FALSE; }
     if (!pid) {
         NTSTATUS st = tt_virtual_protect_nt_impl(a, s, pr, o, true, __builtin_return_address(0));
         if (st) {
-            vm_zero_old_wow64(o);
+            vm_zero_old_wow64(o, st);
             tt_set_last_nt_error(st);
             return FALSE;
         }
@@ -3221,7 +3234,7 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (!tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     uint64_t old = 0;
-    if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { vm_zero_old_wow64(o); tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { vm_zero_old_wow64(o, 0); tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
     DWORD old32 = (DWORD)old;
     tt_protect_put_out(o, &old32, sizeof old32, nullptr, 0, pr);
     return TRUE;

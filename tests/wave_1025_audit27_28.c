@@ -444,11 +444,11 @@ static void test_asn1_year0(void)
     DWORD n = sizeof ft;
     SetLastError(0);
     CHECK(!CryptDecodeObject(X509_ASN_ENCODING, X509_CHOICE_OF_TIME, y0, sizeof y0, 0, &ft, &n) &&
-          GetLastError() == (DWORD)CRYPT_E_ASN1_BADTAG, "year 0000: CRYPT_E_ASN1_BADTAG");
+          GetLastError() == (DWORD)CRYPT_E_BAD_ENCODE, "year 0000: CRYPT_E_BAD_ENCODE (Win11 26100)");
     n = sizeof ft;
     SetLastError(0);
     CHECK(!CryptDecodeObject(X509_ASN_ENCODING, X509_CHOICE_OF_TIME, y1600, sizeof y1600, 0, &ft, &n) &&
-          GetLastError() == (DWORD)CRYPT_E_ASN1_BADTAG, "year 1600: CRYPT_E_ASN1_BADTAG");
+          GetLastError() == (DWORD)CRYPT_E_BAD_ENCODE, "year 1600: CRYPT_E_BAD_ENCODE");
     n = sizeof ft;
     CHECK(CryptDecodeObject(X509_ASN_ENCODING, X509_CHOICE_OF_TIME, y1601, sizeof y1601, 0, &ft, &n) &&
           ft.dwLowDateTime == 0 && ft.dwHighDateTime == 0, "1601-01-01: FILETIME 0");

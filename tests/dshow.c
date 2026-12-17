@@ -143,7 +143,7 @@ static void test_clock(void)
     CHECK(IReferenceClock_GetTime(c, &t2) == S_OK && t2 - t1 >= 150000 && t2 - t1 < 10000000);
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), sem = CreateSemaphoreW(NULL, 0, 100, NULL);
     DWORD_PTR cookie = 0, pc = 0;
-    CHECK_HR(IReferenceClock_AdviseTime(c, t2, 300000, 0, &cookie), E_INVALIDARG);
+    CHECK_HR(IReferenceClock_AdviseTime(c, t2, 300000, 0, &cookie), E_OUTOFMEMORY);   /* a NULL event (Win11 26100) */
     CHECK_HR(IReferenceClock_AdviseTime(c, t2, 300000, (HEVENT)ev, NULL), E_POINTER);
     CHECK_HR(IReferenceClock_AdviseTime(c, -t2, 0, (HEVENT)ev, &cookie), E_INVALIDARG);
     CHECK_HR(IReferenceClock_AdvisePeriodic(c, t2, 0, (HSEMAPHORE)sem, &pc), E_INVALIDARG);
@@ -237,7 +237,7 @@ static void test_graph(void)
     CHECK_HR(IGraphBuilder_AddFilter(g, NULL, L"x"), E_POINTER);
     CHECK_HR(IGraphBuilder_AddFilter(g, n1, L"null"), S_OK);
     CHECK(refcount(n1) == 2);
-    CHECK_HR(IGraphBuilder_AddFilter(g, n1, L"again"), E_INVALIDARG);
+    CHECK_HR(IGraphBuilder_AddFilter(g, n1, L"null"), S_OK);   /* once more: taken again (Win11 26100), one entry still */
     CHECK_HR(IGraphBuilder_AddFilter(g, n2, L"null"), VFW_S_DUPLICATE_NAME);
     FILTER_INFO fi;
     CHECK(IBaseFilter_QueryFilterInfo(n2, &fi) == S_OK && !wcscmp(fi.achName, L"null 0001") && fi.pGraph == (IFilterGraph *)g);
@@ -527,7 +527,7 @@ static void test_filters(void)
         CHECK_HR(ISampleGrabber_GetCurrentBuffer(sg, &size, NULL), VFW_E_WRONG_STATE);   /* nothing yet */
         CHECK_HR(ISampleGrabber_GetCurrentBuffer(sg, NULL, NULL), E_POINTER);
         CHECK_HR(ISampleGrabber_GetConnectedMediaType(sg, &mt), VFW_E_NOT_CONNECTED);
-        CHECK_HR(ISampleGrabber_GetConnectedMediaType(sg, NULL), E_POINTER);
+        CHECK_HR(ISampleGrabber_GetConnectedMediaType(sg, NULL), VFW_E_NOT_CONNECTED);   /* the connection first (Win11 26100) */
         CHECK_HR(ISampleGrabber_SetMediaType(sg, NULL), E_POINTER);
         CHECK_HR(ISampleGrabber_SetCallback(sg, NULL, 2), E_INVALIDARG);
         CHECK_HR(ISampleGrabber_SetCallback(sg, NULL, 1), S_OK);

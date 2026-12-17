@@ -172,7 +172,7 @@ enum : BYTE { T_BOOL = 0x01, T_INT = 0x02, T_BITS = 0x03, T_OCTETS = 0x04, T_NUL
               T_GRAPHIC = 0x19, T_VISIBLE = 0x1A, T_GENERAL = 0x1B, T_UNIVERSAL = 0x1C, T_BMP = 0x1E, T_SEQ = 0x30, T_SET = 0x31 };
 constexpr DWORD DECODE_ALLOC = 0x8000, DECODE_UNICODE_FLAGS = 0;   /* CRYPT_DECODE_ALLOC_FLAG */
 
-struct dctx { packer &pk; DWORD flags; DWORD err = 0; bool fail(DWORD e) { if (!err) err = e; return false; } };
+struct dctx { packer &pk; DWORD flags; DWORD err = 0; bool size_only = false; /* a size query (no buffer) */ bool fail(DWORD e) { if (!err) err = e; return false; } };
 
 /* little-endian copy of an INTEGER's content (CRYPT_INTEGER_BLOB keeps the sign bytes) */
 void d_int_le(dctx &c, const tlv &t, BLOB *out, bool unsign)
@@ -239,21 +239,32 @@ int64_t days_from_civil(int64_t y, unsigned m, unsigned d)
     unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return era * 146097 + (int64_t)doe - 719468 + 134774;   /* 1970 -> 1601 */
 }
-bool d_time(dctx &c, const tlv &t, FT *out)
+/* Win11 26100: a wrong tag or a malformed year/too short a time is CRYPT_E_ASN1_CORRUPT; a time that parses but is no
+ * calendar time (Feb 29 2023, day "3A", a cut seconds field, before 1601) is CRYPT_E_BAD_ENCODE, its conversion's error.
+ * convert false: only the format (X509_CHOICE_OF_TIME's size query does not convert). */
+bool d_time(dctx &c, const tlv &t, FT *out, bool convert = true)
 {
-    if (t.tag != T_UTCTIME && t.tag != T_GENTIME) return c.fail(E_ASN1_BADTAG);
+    if (t.tag != T_UTCTIME && t.tag != T_GENTIME) return c.fail(E_ASN1_CORRUPT);
     std::string s((const char *)t.v, t.len);
     size_t i = 0;
-    auto num = [&](int digits, int *v) { if (i + (size_t)digits > s.size()) return false; int x = 0; for (int k = 0; k < digits; k++) { if (!isdigit((unsigned char)s[i])) return false; x = x * 10 + s[i++] - '0'; } *v = x; return true; };
+    bool bad_digit = false;   /* a field after the year holds a non-digit */
+    auto num = [&](int digits, int *v) {
+        if (i + (size_t)digits > s.size()) return false;
+        int x = 0;
+        for (int k = 0; k < digits; k++) { if (!isdigit((unsigned char)s[i])) bad_digit = true; x = x * 10 + s[i++] - '0'; }
+        *v = x;
+        return true;
+    };
     int y, mo, d, h, mi = 0, sec = 0, ms = 0;
     bool ok;
     if (t.tag == T_UTCTIME) { ok = num(2, &y); if (ok) y += y < 50 ? 2000 : 1900; }
     else ok = num(4, &y);
+    if (bad_digit) return c.fail(E_ASN1_CORRUPT);
     ok = ok && num(2, &mo) && num(2, &d) && num(2, &h);
     if (!ok) return c.fail(E_ASN1_CORRUPT);
     /* UTCTime needs the minutes; GeneralizedTime may stop at the hour */
     if (t.tag == T_UTCTIME || (i < s.size() && isdigit((unsigned char)s[i]))) { if (!num(2, &mi)) return c.fail(E_ASN1_CORRUPT); }
-    if (i < s.size() && isdigit((unsigned char)s[i])) { if (!num(2, &sec)) return c.fail(E_ASN1_CORRUPT); }
+    if (i < s.size() && isdigit((unsigned char)s[i]) && !num(2, &sec)) bad_digit = true;   /* a cut seconds field */
     if (i < s.size() && (s[i] == '.' || s[i] == ',')) {
         i++; int scale = 100;
         while (i < s.size() && isdigit((unsigned char)s[i])) { ms += (s[i++] - '0') * scale; scale /= 10; }
@@ -264,11 +275,15 @@ bool d_time(dctx &c, const tlv &t, FT *out)
         if (!num(2, &oh) || (i < s.size() && !num(2, &om))) return c.fail(E_ASN1_CORRUPT);
         off = sign * (oh * 60 + om);
     } else if (i < s.size() && s[i] == 'Z') i++;
-    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) return c.fail(E_ASN1_CORRUPT);
+    if (!convert) return true;
+    static const unsigned char mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    if (bad_digit || mo < 1 || mo > 12 || d < 1 || d > mdays[mo - 1] || (mo == 2 && d == 29 && !leap) || h > 23 || mi > 59 || sec > 59)
+        return c.fail(E_BAD_ENCODE);
     /* Windows adds the offset (Wine's tests against Windows: "161000-0115" is 14:55) */
     int64_t secs = days_from_civil(y, (unsigned)mo, (unsigned)d) * 86400 + h * 3600 + mi * 60 + sec + off * 60;
     /* before the FILETIME epoch (year 0000...): no FILETIME (bug: wrapped into the far future, an always-valid certificate) */
-    if (y < 1601 || secs < 0) return c.fail(E_ASN1_BADTAG);
+    if (y < 1601 || secs < 0) return c.fail(E_BAD_ENCODE);
     if (out) *out = ft_of((uint64_t)secs * 10000000ull + (uint64_t)ms * 10000ull);
     return true;
 }
@@ -680,7 +695,7 @@ DEC(dec_policies)
     });
 }
 DEC(dec_utc_time) { if (t.tag != T_UTCTIME) return c.fail(E_ASN1_BADTAG); return d_time(c, t, c.pk.alloc<FT>()); }
-DEC(dec_time) { return d_time(c, t, c.pk.alloc<FT>()); }
+DEC(dec_time) { return d_time(c, t, c.pk.alloc<FT>(), !c.size_only); }
 /* RSAPublicKey -> PUBLICKEYBLOB (CALG_RSA_KEYX) */
 DEC(dec_rsa_pub)
 {
@@ -2124,6 +2139,7 @@ bool run_decoder(const coder *cd, const BYTE *d, size_t n, DWORD flags, BYTE *bu
     }
     packer sz{ nullptr, 0 };
     dctx c1{ sz, flags };
+    c1.size_only = !buf;
     if (!cd->dec(c1, t)) { *err = c1.err ? c1.err : E_ASN1_CORRUPT; return false; }
     *need = sz.pos;
     if (!buf) return true;

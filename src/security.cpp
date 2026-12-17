@@ -1468,7 +1468,8 @@ char *tt_sec::sid_string(const void *s)
 {
     const BYTE *b = (const BYTE *)s;
     uint64_t auth = 0; for (int i = 0; i < 6; i++) auth = (auth << 8) | b[2 + i];
-    char buf[256]; int o = auth >> 32 ? snprintf(buf, sizeof buf, "S-1-0x%012llX", (unsigned long long)auth) : snprintf(buf, sizeof buf, "S-1-%llu", (unsigned long long)auth);
+    /* an authority of 2^32 and more in hex without leading zeroes (Win11 26100: S-1-0x10203040506) */
+    char buf[256]; int o = auth >> 32 ? snprintf(buf, sizeof buf, "S-1-0x%llX", (unsigned long long)auth) : snprintf(buf, sizeof buf, "S-1-%llu", (unsigned long long)auth);
     for (int i = 0; i < b[1]; i++) { DWORD v; memcpy(&v, b + 8 + 4 * i, 4); o += snprintf(buf + o, sizeof buf - o, "-%u", v); }
     return strdup(buf);
 }

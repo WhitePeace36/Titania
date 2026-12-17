@@ -2715,7 +2715,7 @@ static void test_crt_wrappers(void)
                 wchar_t s[] = L"x/y", *ctx = NULL;
                 wchar_t *t = m_wcstok_s(s, L"/", &ctx); CHECK(t && !wcscmp(t, L"x"));
                 t = u_wcstok_s(NULL, L"/", &ctx); CHECK(t && !wcscmp(t, L"y") && ctx && *ctx == 0);
-                void *(__cdecl *set_ip)(void *) = (void *(__cdecl *)(void *))GetProcAddress(c, "_set_invalid_parameter_handler");
+                void *(__cdecl *set_ip)(void *) = (void *(__cdecl *)(void *))ucrt("_set_invalid_parameter_handler");
                 int *(__cdecl *c_errno)(void) = (int *(__cdecl *)(void))GetProcAddress(c, "_errno");
                 if (set_ip && c_errno) {
                     void *old_ip = set_ip((void *)count_ip);
@@ -3387,7 +3387,7 @@ int main(int argc, char **argv)
     {
         int (*split_s)(const char *, char *, size_t, char *, size_t, char *, size_t, char *, size_t) = crt("_splitpath_s");
         void (*split)(const char *, char *, char *, char *, char *) = crt("_splitpath");
-        void *(__cdecl *set_ip)(void *) = crt("_set_invalid_parameter_handler");
+        void *(__cdecl *set_ip)(void *) = ucrt("_set_invalid_parameter_handler");   /* msvcrt.dll has none; one handler for both */
         int (__cdecl *setmbcp)(int) = crt("_setmbcp");
         int (__cdecl *getmbcp)(void) = crt("_getmbcp");
         if (split_s && split && set_ip && setmbcp && getmbcp) {

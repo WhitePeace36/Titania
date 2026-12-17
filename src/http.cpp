@@ -657,7 +657,7 @@ static std::string long_cookies_for(tt_http_share *s, const char *url)
     pthread_mutex_unlock(&s->jar_mu);
     return r;
 }
-std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok)
+std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok, const char *name)
 {
     std::string r;
     if (!s || !cu_ready()) return r;
@@ -679,7 +679,7 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly
     }
     pthread_mutex_unlock(&s->jar_mu);
     for (const jar_cookie &c : all) {
-        if (!cookie_matches(c, host, secure, httponly_ok, now) || dir.compare(0, c.path.size(), c.path)) continue;
+        if (!cookie_matches(c, host, secure, httponly_ok, now) || dir.compare(0, c.path.size(), c.path) || (name && c.name != name)) continue;
         if (!r.empty()) r += "; ";
         r += c.name.empty() ? c.value : c.name + "=" + c.value;
     }

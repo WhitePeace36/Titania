@@ -621,13 +621,15 @@ static std::string dir_path(tt_object *o)
 static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL subtree, DWORD filter, DWORD *ret,
                                             OVERLAPPED_ *ov, dw_cb cb)
 {
-    if (!filter || (filter & ~0x17Fu) || (len && ((uintptr_t)buf & 3))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!filter || (filter & ~0x17Fu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* STATUS_DATATYPE_MISALIGNMENT from the buffer probe (Win11 26100) */
+    if (len && ((uintptr_t)buf & 3)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (len && (!buf || !tt_mem_writable(buf, len))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!ov && ret && !tt_mem_writable(ret, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a file: STATUS_INVALID_PARAMETER (Win11 26100) */
     {
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -684,6 +686,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     NTSTATUS pst = 0;
     if (!tt_probe_write_iosb(iosb, &pst)) return pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+    if (len && ((uintptr_t)buf & 3)) return (NTSTATUS)0x80000002;   /* STATUS_DATATYPE_MISALIGNMENT: the probe's (ReadDirectoryChangesW: 998) */
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return (NTSTATUS)0xC0000024;
     tt::Ref o = tt::handle(h, 0);
@@ -694,7 +697,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) return (NTSTATUS)0xC0000022;
     }
-    if (!filter || (filter & ~0x17Fu) || (len && ((uintptr_t)buf & 3))) return (NTSTATUS)0xC000000D;
+    if (!filter || (filter & ~0x17Fu)) return (NTSTATUS)0xC000000D;
     tt::Ref ev_ref;
     if (event) {
         LONG_PTR evv = (LONG_PTR)event;

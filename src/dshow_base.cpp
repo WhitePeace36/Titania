@@ -426,11 +426,14 @@ public:
         memset(actual, 0, sizeof(*actual));
         if (committed_) return VFW_E_ALREADY_COMMITTED;
         if (all_.size() != free_.size()) return VFW_E_BUFFERS_OUTSTANDING;
-        if (req->cbAlign <= 0 || (req->cbAlign & (req->cbAlign - 1))) return VFW_E_BADALIGN;
+        /* the alignment's mask must miss the 64 KiB allocation granularity (quartz), so 3 can pass: Win11 26100 takes
+         * { 1, 4096, 3, 8 } (4104 is a multiple of 3 with bit 1 clear) and refuses { 2, 100, 3, 0 } (102 has it set) */
+        if (req->cbAlign <= 0 || ((req->cbAlign - 1) & 0x10000)) return VFW_E_BADALIGN;
         if (req->cbBuffer < 0 || req->cbPrefix < 0) return E_INVALIDARG;
         uint64_t a = (uint64_t)req->cbAlign;
         uint64_t total = (uint64_t)req->cbBuffer + (uint64_t)req->cbPrefix;
         uint64_t aligned = ((total + a - 1) / a) * a;
+        if (aligned & (a - 1)) return VFW_E_BADALIGN;   /* the rounded size checked with the mask (see above) */
         if (aligned < total || aligned - (uint64_t)req->cbPrefix > (uint64_t)INT32_MAX) return E_INVALIDARG;
         uint64_t alloc_sz = aligned + a + GUARD;
         if (alloc_sz < aligned || alloc_sz > SIZE_MAX) return E_INVALIDARG;
@@ -460,7 +463,7 @@ public:
             BYTE *m = (BYTE *)calloc(1, n);
             if (!m) { free_buffers(); return E_OUTOFMEMORY; }
             mem_.push_back(m);
-            uintptr_t p = ((uintptr_t)m + (size_t)props_.cbPrefix + (size_t)props_.cbAlign - 1) & ~(uintptr_t)((size_t)props_.cbAlign - 1);
+            uintptr_t p = ((uintptr_t)m + (size_t)props_.cbPrefix + (size_t)props_.cbAlign - 1) / (size_t)props_.cbAlign * (size_t)props_.cbAlign;
             memset((BYTE *)p + props_.cbBuffer, GUARD_BYTE, GUARD);
             Sample *s = new (std::nothrow) Sample(this, (BYTE *)p, props_.cbBuffer);
             if (!s) { free_buffers(); return E_OUTOFMEMORY; }
@@ -1670,7 +1673,8 @@ public:
     HRESULT WINAPI AdviseTime(REFERENCE_TIME base, REFERENCE_TIME offset, HANDLE ev, DWORD_PTR *cookie) override
     {
         if (!cookie) return E_POINTER;
-        if (!ev || base + offset <= 0 || offset < 0) return E_INVALIDARG;
+        if (!ev) return E_OUTOFMEMORY;   /* Win11 26100 quartz's answer to a NULL event */
+        if (base + offset <= 0 || offset < 0) return E_INVALIDARG;
         return add(base + offset, 0, ev, cookie);
     }
     HRESULT WINAPI AdvisePeriodic(REFERENCE_TIME start, REFERENCE_TIME period, HANDLE sem, DWORD_PTR *cookie) override

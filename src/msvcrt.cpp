@@ -275,6 +275,8 @@ static void *crt_ip_handler;
 extern "C" void *tt_crt_tl_ip_handler(void);
 static CDECL void *tt__set_invalid_parameter_handler(void *h) { return __atomic_exchange_n(&crt_ip_handler, h, __ATOMIC_ACQ_REL); }
 static CDECL void *tt__get_invalid_parameter_handler(void) { return __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE); }
+/* the UCRT's only: msvcrt.dll exports neither (Win11 26100; mingw-w64's msvcrt-os emulates them), its checks report here too */
+TT_EXPORTS("ucrtbase", ucrt_iph_exp, TT_X(_set_invalid_parameter_handler), TT_X(_get_invalid_parameter_handler))
 static CDECL void tt__invalid_parameter(const WCHAR *expr, const WCHAR *func, const WCHAR *file, unsigned line, uintptr_t r)
 {
     void *h = tt_crt_tl_ip_handler();
@@ -1212,7 +1214,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     { "_pgmptr", (void *)&crt_pgmptr }, { "_wpgmptr", (void *)&crt_wpgmptr }, TT_X(_configure_narrow_argv), TT_X(_configure_wide_argv),
     TT_X(_initialize_narrow_environment), TT_X(_initialize_wide_environment), TT_X(_get_initial_narrow_environment),
     TT_X(_get_initial_wide_environment), TT_X(_set_new_mode), TT_X(_set_error_mode), TT_X(_seterrormode), TT_X(_beep),
-    TT_X(_set_invalid_parameter_handler), TT_X(_get_invalid_parameter_handler), TT_X(_invalid_parameter), TT_X(_invalid_parameter_noinfo),
+    TT_X(_invalid_parameter), TT_X(_invalid_parameter_noinfo),
     TT_X(_invalid_parameter_noinfo_noreturn), TT_X(_invoke_watson), TT_X(_crt_debugger_hook), TT_X(_fpclass),
 #ifdef __x86_64__
     TT_X(_fpclassf), TT_X(_scalbf), TT_X(_get_FMA3_enable), TT_X(_set_FMA3_enable),

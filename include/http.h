@@ -22,7 +22,8 @@ void tt_http_share_free(tt_http_share *s);
 /* "name=value; path=/; ..." under WinINet's rules (see http.cpp); 0 or a Win32 error */
 DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, bool httponly_ok);
 void tt_http_end_session_cookies(tt_http_share *s);   /* INTERNET_OPTION_END_BROWSER_SESSION */
-std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok = false);   /* "a=1; b=2" */
+/* "a=1; b=2"; name: only the cookies of that name ("" names a cookie without one) */
+std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok = false, const char *name = nullptr);
 std::string tt_http_cookies_netscape(tt_http_share *s);   /* persistent cookies as cookies.txt lines (ExportCookieFile) */
 bool tt_http_cookie_import_line(tt_http_share *s, const char *line);   /* one cookies.txt line (ImportCookieFile) */
 

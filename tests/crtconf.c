@@ -34,6 +34,8 @@ static void *crt(const char *n)
     if (!p) { printf("FAIL missing msvcrt!%s\n", n); fails++; }
     return p;
 }
+/* msvcrt.dll exports no _set_invalid_parameter_handler (Win11); Titania's msvcrt reports to ucrtbase's handler */
+static void *set_ip_fn(void) { return (void *)GetProcAddress(LoadLibraryA("ucrtbase.dll"), "_set_invalid_parameter_handler"); }
 
 /* ---- builtin export tables: each DLL's own table wins over its group host's ---- */
 static void test_exports(void)
@@ -741,7 +743,7 @@ static void test_env(void)
     int (__cdecl *ms_putenv_s)(const char *, const char *) = (void *)crt("_putenv_s");
     int (__cdecl *ms_wputenv_s)(const WCHAR *, const WCHAR *) = (void *)crt("_wputenv_s");
     int (__cdecl *ms_dupenv_s)(char **, size_t *, const char *) = (void *)crt("_dupenv_s");
-    void *(__cdecl *set_handler)(void *) = (void *)crt("_set_invalid_parameter_handler");
+    void *(__cdecl *set_handler)(void *) = set_ip_fn();
     void (__cdecl *ms_free)(void *) = (void *)crt("free");
     char buf[32], *first, *second, *dup; WCHAR wbuf[8]; size_t len;
     void *old = set_handler(count_invalid);
@@ -806,7 +808,7 @@ static void test_strnset_s(void)
 {
     int (__cdecl *sn)(char *, size_t, int, size_t) = (void *)crt("_strnset_s");
     int (__cdecl *wn)(WCHAR *, size_t, WCHAR, size_t) = (void *)crt("_wcsnset_s");
-    void *(__cdecl *set_handler)(void *) = (void *)crt("_set_invalid_parameter_handler");
+    void *(__cdecl *set_handler)(void *) = set_ip_fn();
     void *old = set_handler(count_invalid);
     char b[5] = "bbb"; WCHAR w[] = L"text";
     CHECK(sn(NULL, 0, 'a', 0) == 0 && sn(b, sizeof b, 'a', 2) == 0 && !strcmp(b, "aab"));
@@ -828,9 +830,8 @@ static void test_strftime_ranges(void)
     size_t (__cdecl *uS)(char *, size_t, const char *, const struct tm *, void *) = (void *)GetProcAddress(um, "_Strftime");
     void *(__cdecl *uset)(void *) = (void *)GetProcAddress(um, "_set_invalid_parameter_handler");
     size_t (__cdecl *ms)(char *, size_t, const char *, const struct tm *) = (void *)crt("strftime");
-    void *(__cdecl *mset)(void *) = (void *)crt("_set_invalid_parameter_handler");
     if (!u || !uS || !uset) { CHECK(!"ucrtbase strftime"); return; }
-    void *uold = uset(count_invalid), *mold = mset(count_invalid);
+    void *uold = uset(count_invalid);
     static const struct { const char *f; int field, bad; } bad[] = {
         { "%a", 6, -1 }, { "%A", 6, 7 }, { "%b", 4, 12 }, { "%B", 4, -1 }, { "%d", 3, 0 }, { "%d", 3, 32 }, { "%H", 2, 24 }, { "%I", 2, -1 },
         { "%j", 7, 366 }, { "%m", 4, 12 }, { "%M", 1, 60 }, { "%S", 0, 61 }, { "%w", 6, 7 }, { "%U", 7, 366 }, { "%y", 5, 8100 }, { "%Y", 5, -1901 },
@@ -892,7 +893,7 @@ static void test_strftime_ranges(void)
     CHECK(uS(b, sizeof b, "%#x", &t, &td) && !strcmp(b, "Day5 Mon1 2003"));
     CHECK(uS(b, sizeof b, "%X", &t, &td) && !strcmp(b, "h02:04:5 TPM T xy"));
     CHECK(uS(b, sizeof b, "%a %A %b %B %p", &t, &td) && !strcmp(b, "D5 Day5 M1 Mon1 TPM"));
-    uset(uold); mset(mold);
+    uset(uold);
 }
 
 static DWORD WINAPI own_locale_thread(void *um)
@@ -980,7 +981,7 @@ static void test_ctype_ranges(void)
 /* parameters the CRT validates: the invalid-parameter handler, then errno */
 static void test_invalid_params(void)
 {
-    void *(__cdecl *set_handler)(void *) = (void *)crt("_set_invalid_parameter_handler");
+    void *(__cdecl *set_handler)(void *) = set_ip_fn();
     int (__cdecl *get_errno)(int *) = (void *)crt("_get_errno");
     int (__cdecl *get_tz)(void *) = (void *)crt("_get_timezone"), (__cdecl *get_dl)(void *) = (void *)crt("_get_daylight"), (__cdecl *get_bias)(void *) = (void *)crt("_get_dstbias");
     int (__cdecl *get_name)(size_t *, char *, size_t, int) = (void *)crt("_get_tzname");

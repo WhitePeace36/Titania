@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "crt_locale.h"
 #include "nls.h"
+#include "codepage.h"
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -235,15 +236,14 @@ static CDECL unsigned char *tt__mbsninc(const unsigned char *p, size_t n)
     return (unsigned char *)p + tt__mbsnbcnt(p, n);
 }
 static CDECL unsigned char *tt__mbsninc_l(const unsigned char *p, size_t n, void *) { return tt__mbsninc(p, n); }
-/* _mbsdec: the character before cur; a byte that is a lead byte must be a trail byte, else count the
- * run of lead bytes before it (MS's algorithm) */
+/* _mbsdec: the character before cur: the parity of the run of lead bytes before cur-1 (Win11 ucrtbase: "\xe3\x81\x82z"
+ * in 949, cur at 'z' -> the 0x82, no "a lead byte at cur-1 is a trail byte" shortcut) */
 static CDECL unsigned char *tt__mbsdec(const unsigned char *start, const unsigned char *cur)
 {
     if (!start || !cur) return (unsigned char *)fail_null(EINVAL_);
     if (start >= cur) return nullptr;
     if (!mb_dbcs) return (unsigned char *)cur - 1;
     const unsigned char *p = cur - 1;
-    if (lead(*p)) return p > start ? (unsigned char *)p - 1 : (unsigned char *)p;
     while (--p >= start && lead(*p)) {}
     return (unsigned char *)(cur - 1 - ((cur - p) & 1));
 }
@@ -319,12 +319,24 @@ static CDECL size_t tt__mbsnccnt_l(const unsigned char *s, size_t n, void *) { r
 
 /* ---- comparison */
 namespace {
+constexpr int NLSCMPERROR = 0x7fffffff;
+/* a double-byte character the code page maps (ucrt's case-blind compares fail on one it does not, via LCMapStringA) */
+bool dbcs_valid(const unsigned char *p)
+{
+    const cp_table *t = tt_cp_find((unsigned)mb_cp);
+    WCHAR w;
+    return !t || tt_cp_mbstowcs(t, 8 /* MB_ERR_INVALID_CHARS */, (const char *)p, 2, &w, 1) == 1;
+}
+/* a lead byte before the terminator ends the string, as the terminator does */
 int cmp_n(const unsigned char *a, const unsigned char *b, size_t n, bool icase, bool bytes)
 {
     while (n) {
         size_t la, lb;
         unsigned ca = next(a, &la), cb = next(b, &lb);
         if (bytes && (la > n || lb > n)) { ca = *a; cb = *b; la = lb = 1; }   /* a character the count cuts: its first byte */
+        if (lead(*a) && !a[1]) ca = 0;
+        if (lead(*b) && !b[1]) cb = 0;
+        if (icase && ((la == 2 && !dbcs_valid(a)) || (lb == 2 && !dbcs_valid(b)))) { errno = EINVAL_; return NLSCMPERROR; }
         if (icase) { ca = to_lower(ca); cb = to_lower(cb); }
         if (ca != cb) return ca < cb ? -1 : 1;
         if (!ca) return 0;
@@ -333,7 +345,6 @@ int cmp_n(const unsigned char *a, const unsigned char *b, size_t n, bool icase, 
     }
     return 0;
 }
-constexpr int NLSCMPERROR = 0x7fffffff;
 }
 #define MBS_CMP(name, icase, bytes, counted)                                                                       \
     static CDECL int tt_##name(const unsigned char *a, const unsigned char *b, size_t n)                         \
@@ -368,6 +379,7 @@ static CDECL unsigned char *tt__mbschr(const unsigned char *s, unsigned c)
     for (;;) {
         size_t l;
         unsigned ch = next(s, &l);
+        if (l == 1 && lead(ch)) return nullptr;   /* a lead byte before the terminator: not found */
         if (ch == c) return (unsigned char *)s;
         if (!ch) return nullptr;
         s += l;
@@ -381,6 +393,7 @@ static CDECL unsigned char *tt__mbsrchr(const unsigned char *s, unsigned c)
     for (;;) {
         size_t l;
         unsigned ch = next(s, &l);
+        if (l == 1 && lead(ch)) return (unsigned char *)(found ? found : s + 1);   /* a lead byte before the terminator: the terminator */
         if (ch == c) found = s;
         if (!ch) return (unsigned char *)found;
         s += l;

@@ -838,6 +838,25 @@ static const char *const known_tags[] = { "svg", "g", "defs", "path", "rect", "c
                                           "linearGradient", "radialGradient", "stop", "clipPath", "symbol", "image", "title", "desc" };
 static bool known_tag(const std::string &t) { for (const char *k : known_tags) if (t == k) return true; return false; }
 static bool text_tag(const std::string &t) { return t == "title" || t == "desc"; }
+/* attributes only some elements have (SVG 1.1; Win11 26100: "d" or "transform" on <svg> is E_INVALIDARG); id and the
+ * presentation attributes go on every element */
+static const struct { const char *attr, *tags; } attr_elems[] = {
+    {"d"," path "},{"points"," polyline polygon "},{"offset"," stop "},{"clipPathUnits"," clipPath "},
+    {"transform"," g defs use image path rect circle ellipse line polyline polygon clipPath "},
+    {"x"," svg rect use image "},{"y"," svg rect use image "},{"width"," svg rect use image "},{"height"," svg rect use image "},
+    {"rx"," rect ellipse "},{"ry"," rect ellipse "},{"cx"," circle ellipse radialGradient "},{"cy"," circle ellipse radialGradient "},
+    {"r"," circle radialGradient "},{"fx"," radialGradient "},{"fy"," radialGradient "},
+    {"x1"," line linearGradient "},{"y1"," line linearGradient "},{"x2"," line linearGradient "},{"y2"," line linearGradient "},
+    {"gradientTransform"," linearGradient radialGradient "},{"gradientUnits"," linearGradient radialGradient "},
+    {"spreadMethod"," linearGradient radialGradient "},{"viewBox"," svg symbol "},{"preserveAspectRatio"," svg symbol image "},
+    {"href"," use image linearGradient radialGradient "},{"xlink:href"," use image linearGradient radialGradient "},
+};
+static bool attr_on(const std::string &tag, const std::string &name)
+{
+    for (const auto &a : attr_elems)
+        if (name == a.attr) return strstr(a.tags, (" " + tag + " ").c_str()) != nullptr;
+    return true;
+}
 
 struct Attr { std::string name, val; AttrBase *obj = nullptr; };   /* obj: the value of object kinds */
 struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
@@ -927,7 +946,7 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     HRESULT set_string(const std::string &name, const std::string &raw, bool strict)
     {
         Kind k = kind_of(name);
-        if (k == K_NONE) return E_INVALIDARG;
+        if (k == K_NONE || !attr_on(tag, name)) return E_INVALIDARG;
         std::string v = trim(raw);
         Pod p;
         if (k >= K_PAINT && v != "inherit") {
@@ -999,7 +1018,7 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         if (!from_w(name, n)) return E_INVALIDARG;
         FLock l(life->f);
         AttrBase *o = attr_of(v);
-        if (!o || o->life != life || o->kind != kind_of(n)) return E_INVALIDARG;
+        if (!o || o->life != life || o->kind != kind_of(n) || !attr_on(tag, n)) return E_INVALIDARG;
         if (const Attr *cur = find(n); cur && cur->obj == o) return S_OK;
         if (o->elem) return E_INVALIDARG;   /* set on an element already (Clone makes a free one) */
         Attr &a = slot(n);
@@ -1077,7 +1096,7 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         FLock l(life->f);
         std::string s;
         HRESULT hr = string_of(name, type, s);
-        if (SUCCEEDED(hr)) *len = wlen(s);
+        *len = SUCCEEDED(hr) ? wlen(s) : 0;   /* Win11: 0 on failure */
         return hr;
     }
 };
@@ -1171,9 +1190,10 @@ struct Doc final : ID2D1SvgDocument {
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        bool need_color = type == PAINT_COLOR || type == PAINT_URI_COLOR, need_id = type >= PAINT_URI && type <= PAINT_URI_CURRENT;
+        bool need_color = type == PAINT_COLOR || type == PAINT_URI_COLOR;
         std::string s;
-        if (type > PAINT_URI_CURRENT || (need_color && (!c || !tt_mem_readable(c, sizeof *c))) || (need_id && (!from_w(id, s) || s.empty())))
+        /* the id is optional, also for the URI types (Win11: URI with a NULL id is S_OK) */
+        if (type > PAINT_URI_CURRENT || (need_color && (!c || !tt_mem_readable(c, sizeof *c))) || (id && !from_w(id, s)))
             return E_INVALIDARG;
         Paint *p = new (std::nothrow) Paint(life);
         if (!p) return E_OUTOFMEMORY;
@@ -1352,22 +1372,22 @@ static void escape(std::string &o, const std::string &s, bool attr)
         else o += c;
     }
 }
-static bool uses_xlink(const Elem *e)
+/* as Windows writes it: the attributes, then (top element) both namespaces; no empty-element tags, every child on its
+ * own CRLF line indented by two spaces per level, no line end after the last tag. Text content stays on the tag's line. */
+static void serialize(const Elem *e, std::string &o, bool top, size_t depth = 0)
 {
-    if (e->get("xlink:href")) return true;
-    for (const Elem *k : e->kids) if (uses_xlink(k)) return true;
-    return false;
-}
-static void serialize(const Elem *e, std::string &o, bool top)
-{
+    o.append(depth * 2, ' ');
     o += '<';
     o += e->tag;
-    if (top) { o += " xmlns=\""; o += SVG_NS; o += '"'; if (uses_xlink(e)) { o += " xmlns:xlink=\""; o += XLINK_NS; o += '"'; } }
     for (const Attr &a : e->attrs) { o += ' '; o += a.name; o += "=\""; escape(o, e->value(a), true); o += '"'; }
-    if (e->kids.empty() && e->text.empty()) { o += "/>"; return; }
+    if (top) { o += " xmlns=\""; o += SVG_NS; o += "\" xmlns:xlink=\""; o += XLINK_NS; o += '"'; }
     o += '>';
-    escape(o, e->text, false);
-    for (const Elem *k : e->kids) serialize(k, o, false);
+    if (text_tag(e->tag)) escape(o, e->text, false);
+    else {
+        o += "\r\n";
+        for (const Elem *k : e->kids) { serialize(k, o, false, depth + 1); o += "\r\n"; }
+        o.append(depth * 2, ' ');
+    }
     o += "</";
     o += e->tag;
     o += '>';
@@ -1407,7 +1427,7 @@ HRESULT WINAPI Doc::Deserialize(tt::IUnknown *stream, ID2D1SvgElement **subtree)
 
 HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt::IUnknown **out)
 {
-    if (!(vp.width >= 0 && vp.height >= 0) || !isfinite(vp.width) || !isfinite(vp.height)) return E_INVALIDARG;
+    if (!(vp.width > 0 && vp.height > 0) || !isfinite(vp.width) || !isfinite(vp.height)) return E_INVALIDARG;   /* Win11: {0,0} too */
     std::string xml;
     HRESULT hr = stream ? read_stream(stream, xml) : S_OK;
     if (FAILED(hr)) return hr;

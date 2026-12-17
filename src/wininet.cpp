@@ -2683,10 +2683,16 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
 static WINAPI BOOL tt_InternetCreateUrlW(url_components<WCHAR> *uc, DWORD f, WCHAR *out, DWORD *len) { return create_url(uc, f, out, len); }
 static WINAPI BOOL tt_InternetCreateUrlA(url_components<char> *uc, DWORD f, char *out, DWORD *len) { return create_url(uc, f, out, len); }
 
+/* cookies are for http and https URLs only (Win11: ftp:// is ERROR_INVALID_PARAMETER for set and get) */
+static DWORD cookie_url_error(const std::string &url)
+{
+    DWORD e = url_scheme_error(url);
+    return e || !strncasecmp(url.c_str(), "http://", 7) || !strncasecmp(url.c_str(), "https://", 8) ? e : (DWORD)ERROR_INVALID_PARAMETER;
+}
 /* ---- cookies ---- */
 static DWORD set_cookie(bool url_null, const std::string &url, const std::string &name, const void *data_ptr, const std::string &data, DWORD flags)
 {
-    DWORD e = url_null || !data_ptr ? (DWORD)ERROR_INVALID_PARAMETER : url_scheme_error(url);
+    DWORD e = url_null || !data_ptr ? (DWORD)ERROR_INVALID_PARAMETER : cookie_url_error(url);
     if (!e) e = tt_http_set_cookie(tt_http_share_global(), url.c_str(), (name.empty() ? data : name + "=" + data).c_str(),
                                    flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */);
     tt_set_last_error(e);
@@ -2699,12 +2705,14 @@ static WINAPI DWORD tt_InternetSetCookieExW(const WCHAR *u, const WCHAR *n, cons
 { (void)r; DWORD e = set_cookie(!u, u8(u), u8(n), d, u8(d), f); return !e ? 1 : e == 4317 ? 5 : 0; }
 static WINAPI DWORD tt_InternetSetCookieExA(const char *u, const char *n, const char *d, DWORD f, DWORD_PTR r)
 { (void)r; DWORD e = set_cookie(!u, a8(u), a8(n), d, a8(d), f); return !e ? 1 : e == 4317 ? 5 : 0; }
-/* the cookie name is ignored, as Windows documents ("not implemented") */
-template <class C> static BOOL get_cookie(bool url_null, const std::string &url, C *out, DWORD *len, DWORD flags)
+/* a name picks the cookies of that name (Win11 26100, though documented "not implemented"); any failure but a short
+ * buffer leaves *len 0 */
+template <class C> static BOOL get_cookie(bool url_null, const std::string &url, const std::string *name, C *out, DWORD *len, DWORD flags)
 {
     if (url_null || !len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (DWORD e = url_scheme_error(url)) { tt_set_last_error(e); return FALSE; }
-    std::string v = tt_http_get_cookies(tt_http_share_global(), url.c_str(), flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */);
+    if (DWORD e = cookie_url_error(url)) { *len = 0; tt_set_last_error(e); return FALSE; }
+    std::string v = tt_http_get_cookies(tt_http_share_global(), url.c_str(), flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */,
+                                        name ? name->c_str() : nullptr);
     if (v.empty()) { *len = 0; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
     std::vector<C> w;
     if (sizeof(C) == 1) { std::string a = ua8(v); w.assign(a.begin(), a.end()); } else { tt::U16 x(v.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
@@ -2712,38 +2720,28 @@ template <class C> static BOOL get_cookie(bool url_null, const std::string &url,
      * cookie in characters, here NUL included (Windows: "A=B" gives 4, from W 8 for a NULL buffer) */
     if (!out) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(0); return TRUE; }
     if (*len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(out, (w.size() + 1) * sizeof(C))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(out, (w.size() + 1) * sizeof(C))) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
     out[w.size()] = 0; *len = (DWORD)(w.size() + 1);
     tt_set_last_error(0);
     return TRUE;
 }
-static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len)
-{
-    std::string su;
-    if (!u || !safe_u8(u, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return get_cookie(false, su, d, len, 0);
-}
-static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *, char *d, DWORD *len)
-{
-    std::string su;
-    if (!u || !safe_a8(u, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return get_cookie(false, su, d, len, 0);
-}
-static WINAPI BOOL tt_InternetGetCookieExW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len, DWORD f, void *r)
+static WINAPI BOOL tt_InternetGetCookieExW(const WCHAR *u, const WCHAR *n, WCHAR *d, DWORD *len, DWORD f, void *r)
 {
     (void)r;
-    std::string su;
-    if (!u || !safe_u8(u, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return get_cookie(false, su, d, len, f);
+    std::string su, sn;
+    if (!u || !safe_u8(u, su) || (n && !safe_u8(n, sn))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_cookie(false, su, n ? &sn : nullptr, d, len, f);
 }
-static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *, char *d, DWORD *len, DWORD f, void *r)
+static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *n, char *d, DWORD *len, DWORD f, void *r)
 {
     (void)r;
-    std::string su;
-    if (!u || !safe_a8(u, su)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return get_cookie(false, su, d, len, f);
+    std::string su, sn;
+    if (!u || !safe_a8(u, su) || (n && !safe_a8(n, sn))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_cookie(false, su, n ? &sn : nullptr, d, len, f);
 }
+static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *n, WCHAR *d, DWORD *len) { return tt_InternetGetCookieExW(u, n, d, len, 0, nullptr); }
+static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *n, char *d, DWORD *len) { return tt_InternetGetCookieExA(u, n, d, len, 0, nullptr); }
 
 /* ---- small things ---- */
 template <class C> static BOOL get_last_resp_impl(DWORD *err, C *buf, DWORD *len)
@@ -8619,7 +8617,7 @@ static WINAPI BOOL tt_IsDomainLegalCookieDomainW(const WCHAR *domain, const WCHA
     }
     return cookie_domain_legal(domain, dl, full, fl);
 }
-/* #116 (spelt "IsDomainlegalCookieDomainA" in Windows' export table): the ANSI form */
+/* #116 (noname; older wininet spelt it "IsDomainlegalCookieDomainA"): the ANSI form */
 static WINAPI BOOL tt_IsDomainlegalCookieDomainA(const char *domain, const char *full)
 {
     size_t dl = 0, fl = 0;
@@ -8804,7 +8802,7 @@ TT_EXPORTS("wininet", wininet,
     TT_X(FindFirstUrlCacheContainerW), TT_X(FindFirstUrlCacheContainerA),
     TT_X(FindNextUrlCacheContainerW), TT_X(FindNextUrlCacheContainerA),
     TT_X(GetUrlCacheConfigInfoW), TT_X(GetUrlCacheConfigInfoA),
-    TT_X(GetDiskInfoA),
+    { "#102", (void *)tt_GetDiskInfoA },   /* GetDiskInfoA: ordinal-only, like #116/#117 */
     TT_X(SetUrlCacheConfigInfoW), TT_X(SetUrlCacheConfigInfoA),
     TT_X(FreeUrlCacheSpaceW), TT_X(FreeUrlCacheSpaceA),
     TT_X(IsUrlCacheEntryExpiredW), TT_X(IsUrlCacheEntryExpiredA),
@@ -8834,7 +8832,7 @@ TT_EXPORTS("wininet", wininet,
     { "#101", (void *)tt_DoConnectoidsExist }, { "#103", (void *)tt_wininet_ord_stub },
     { "#104", (void *)tt_HttpCheckDavCompliance }, { "#105", (void *)tt_HttpCheckDavComplianceW }, { "#108", (void *)tt_ImportCookieFileA },
     { "#109", (void *)tt_ExportCookieFileA }, { "#110", (void *)tt_ImportCookieFileW }, { "#111", (void *)tt_ExportCookieFileW },
-    { "#112", (void *)tt_wininet_ord_stub }, TT_X(IsDomainlegalCookieDomainA), { "#116", (void *)tt_IsDomainlegalCookieDomainA }, TT_X(IsDomainLegalCookieDomainW), { "#117", (void *)tt_IsDomainLegalCookieDomainW },
+    { "#112", (void *)tt_wininet_ord_stub }, { "#116", (void *)tt_IsDomainlegalCookieDomainA }, { "#117", (void *)tt_IsDomainLegalCookieDomainW },   /* ordinal-only on Win11 */
     { "#118", (void *)tt_wininet_ord_stub }, { "#120", (void *)tt_wininet_ord_stub }, { "#121", (void *)tt_wininet_ord_stub },
     { "#122", (void *)tt_wininet_ord_stub }, { "#123", (void *)tt_wininet_ord_stub },
     { "#346", (void *)tt_wininet_ord_stub },

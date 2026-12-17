@@ -399,7 +399,8 @@ static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)
     Ptr<Record> r;
     {
         tt::ScopedLock l(db->lock);
-        Table *t = db->table(table);
+        /* the catalog tables are not tables of the database to it (Win11 26100: _Tables is ERROR_INVALID_TABLE) */
+        Table *t = table == u"_Tables" || table == u"_Columns" ? nullptr : db->table(table);
         if (!t) return E_INVALID_TABLE;
         r = Ptr<Record>(new Record(t->nkeys()));
         r->f[0] = Field::of(table);
@@ -726,6 +727,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         Ptr<Database> db = db_of(hdb);
         if (!db) return ERROR_INVALID_HANDLE;
         tt::ScopedLock l(db->lock);
+        if (db->suminfo_unreadable) return E_INSTALL_PACKAGE_INVALID;
         if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
         s->db = db;
         s->si = updates ? make_tracked_suminfo(*db->suminfo) : db->suminfo;
@@ -794,6 +796,7 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (!si) return ERROR_INVALID_HANDLE;
     if (!si->updates) return E_FUNCTION_FAILED;
     if (pid == 0) return E_DATATYPE_MISMATCH;
+    if (type == 0 /* VT_EMPTY */) return E_FUNCTION_FAILED;   /* Win11 26100 (not a type mismatch) */
     UINT want = suminfo_type(pid);
     if (!want) return E_UNKNOWN_PROPERTY;
     if (type == 0x1E /* VT_LPSTR */ && want == 30) {}
@@ -845,6 +848,7 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     tt::ScopedLock l(db->lock);
     if (db->read_only) return E_FUNCTION_FAILED;
     *db->suminfo = *si->si;
+    db->suminfo_unreadable = si->si->props.empty();
     db->dirty = true;
     if (!si->path.empty() || db->mode == 2 || db->mode == 4) return db->commit();   /* path or DIRECT/CREATEDIRECT: write now */
     return ERROR_SUCCESS;

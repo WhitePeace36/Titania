@@ -2961,7 +2961,7 @@ static void test_reset_undo(void)
     CHECK(all_bytes(p, 4096, 0x55) || all_bytes(p, 4096, 0));   /* kept until the system needs the memory */
     SetLastError(0xdeadbeef);
     BYTE *u = VirtualAlloc(p, n, 0x01000000 /* MEM_RESET_UNDO */, PAGE_READWRITE);
-    CHECK(u == p || (!u && GetLastError() == ERROR_INVALID_ADDRESS));
+    CHECK(u == p || (!u && GetLastError() == ERROR_BUSY));   /* data lost (Win11 26100) */
     if (u) CHECK(all_bytes(p, n, 0x55));   /* success: all of it intact */
     /* the data discarded for good: UNDO must not report it intact */
     BOOL (WINAPI *pDiscard)(void *, SIZE_T) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "DiscardVirtualMemory");
@@ -2971,7 +2971,7 @@ static void test_reset_undo(void)
         CHECK(pDiscard(p, n) == ERROR_SUCCESS);
         SetLastError(0xdeadbeef);
         u = VirtualAlloc(p, n, 0x01000000 /* MEM_RESET_UNDO */, PAGE_READWRITE);
-        CHECK(!u ? GetLastError() == ERROR_INVALID_ADDRESS : all_bytes(p, n, 0x66));
+        CHECK(!u ? GetLastError() == ERROR_BUSY : all_bytes(p, n, 0x66));
         memset(p, 0x77, n);   /* writable and committed as before */
         CHECK(all_bytes(p, n, 0x77));
     }

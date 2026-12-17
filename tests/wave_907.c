@@ -277,7 +277,7 @@ static void test_wininet(HMODULE hWininet)
     fn_unlockW pUnlockW = (fn_unlockW)GetProcAddress(hWininet, "UnlockUrlCacheEntryFileW");
     fn_delW pDelW = (fn_delW)GetProcAddress(hWininet, "DeleteUrlCacheEntryW");
     fn_cfgW pCfgW = (fn_cfgW)GetProcAddress(hWininet, "GetUrlCacheConfigInfoW");
-    fn_diskA pDiskA = (fn_diskA)GetProcAddress(hWininet, "GetDiskInfoA");
+    fn_diskA pDiskA = (fn_diskA)GetProcAddress(hWininet, (LPCSTR)102 /* GetDiskInfoA: ordinal-only */);
 
     /* InternetCrackUrlA: embedded NUL stop + ICU_DECODE zero-len error + extra merge into path */
     {

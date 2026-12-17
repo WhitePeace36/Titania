@@ -2449,8 +2449,7 @@ NTSTATUS_ mem_crypt_run(void *memory, ULONG length, ULONG flags, bool enc)
 {
     constexpr NTSTATUS_ ST_ACCESS_VIOLATION_ = (NTSTATUS_)0xC0000005, ST_ACCESS_DENIED_ = (NTSTATUS_)0xC0000022;
     if (flags != 0 && flags != 1 && flags != 2 && flags != 4) return ST_INVALID_PARAMETER;
-    if ((length & 7u) != 0) return ST_INVALID_PARAMETER;
-    if (!length) return ST_OK;
+    if (!length || (length & 7u) != 0) return ST_INVALID_PARAMETER;   /* nothing to encrypt: Win11 26100 STATUS_INVALID_PARAMETER */
     if (!memory || !tt_mem_writable(memory, length)) return ST_ACCESS_VIOLATION_;
 
     /* 3DES-CBC is in OpenSSL's default provider; cipher_fetch falls back to the legacy one should that change */
@@ -2481,6 +2480,9 @@ NTSTATUS_ mem_crypt_run(void *memory, ULONG length, ULONG flags, bool enc)
     return ST_OK;
 }
 } // namespace
+
+/* CryptProtectMemory/CryptUnprotectMemory (crypt_msg.cpp) are these: each undoes the other's work (Win11 26100) */
+NTSTATUS_ tt_rtl_mem_crypt(void *memory, ULONG length, ULONG flags, bool enc) { return mem_crypt_run(memory, length, flags, enc); }
 
 static WINAPI NTSTATUS_ tt_SystemFunction040(void *memory, ULONG length, ULONG flags)
 {

@@ -125,9 +125,11 @@ int object_slot(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
     }
     case G_FONT: {
         const LOGFONTW_ &lf = static_cast<gdi_font *>(o)->lf;
-        if (m->emf) {   /* EMR_EXTCREATEFONTINDIRECTW: the LOGFONTW */
+        if (m->emf) {   /* EMR_EXTCREATEFONTINDIRECTW: the LOGFONTW as the program gave it (a 32-char face unterminated) */
             begin(m, 82, 0, &s); put32(m->d, ei);
-            const uint8_t *p = (const uint8_t *)&lf; m->d.insert(m->d.end(), p, p + sizeof lf);
+            LOGFONTW_ given = lf;
+            given.lfFaceName[31] = static_cast<gdi_font *>(o)->face_last;
+            const uint8_t *p = (const uint8_t *)&given; m->d.insert(m->d.end(), p, p + sizeof given);
         } else {        /* LOGFONT16, the face in ANSI */
             begin(m, 0, 0x02FB, &s);
             put16(m->d, lf.lfHeight); put16(m->d, lf.lfWidth); put16(m->d, lf.lfEscapement); put16(m->d, lf.lfOrientation); put16(m->d, lf.lfWeight);

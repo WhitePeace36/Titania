@@ -389,7 +389,9 @@ static void test_objects(void)
     void *o = GARBAGE;
     WCHAR b[64];
     D2D1_COLOR_F red = { 1, 0, 0, 1 };
-    ok(((paint_t)SLOT(doc, DOC_PAINT))(doc, 3, NULL, NULL, &o) == E_INVALIDARG && !o, "CreatePaint(URI, no id)");
+    /* Win11 26100: the id is optional for the URI types */
+    ok(((paint_t)SLOT(doc, DOC_PAINT))(doc, 3, &red, NULL, &o) == S_OK && o && o != GARBAGE, "CreatePaint(URI, no id)");
+    if (o && o != GARBAGE) REL(o);
     ok(((paint_t)SLOT(doc, DOC_PAINT))(doc, 1, NULL, NULL, &o) == E_INVALIDARG, "CreatePaint(COLOR, no colour)");
     ok(((paint_t)SLOT(doc, DOC_PAINT))(doc, 7, &red, L"x", &o) == E_INVALIDARG, "CreatePaint(bad type)");
     void *p = NULL;
@@ -487,7 +489,10 @@ static void test_serialize(void)
     if (!doc) return;
     char *s = serialize(doc, NULL), first[4096];
     strcpy(first, s);
-    ok(strstr(s, "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 10 10\">") == s, "root: %s", s);
+    /* Win11 26100: attributes, then both namespaces; no empty-element tags, children on CRLF lines indented by two */
+    ok(strstr(s, "<svg viewBox=\"0 0 10 10\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\r\n  <title>") == s,
+       "root: %s", s);
+    ok(strstr(s, "\r\n  </rect>\r\n") && strstr(s, "\r\n</svg>") && !strstr(s, "/>"), "layout: %s", s);
     ok(strstr(s, "<title>a &amp; b</title>") && strstr(s, "fill=\"#ff0000\"") && strstr(s, "xlink:href=\"#r\"") && strstr(s, "points=\"0,0 1,0 1,1\""),
        "content: %s", s);
     /* round trip: the same text again */
@@ -495,7 +500,8 @@ static void test_serialize(void)
     if (doc2) { ok(!strcmp(serialize(doc2, NULL), first), "round trip: %s", serialize(doc2, NULL)); REL(doc2); }
     /* a subtree, and Deserialize into a free element */
     void *r = find(doc, L"r");
-    ok(!strcmp(serialize(doc, r), "<rect xmlns=\"http://www.w3.org/2000/svg\" id=\"r\" fill=\"#ff0000\" width=\"4\" height=\"4\"/>"), "subtree: %s", serialize(doc, r));
+    ok(!strcmp(serialize(doc, r), "<rect id=\"r\" fill=\"#ff0000\" width=\"4\" height=\"4\" xmlns=\"http://www.w3.org/2000/svg\" "
+                                  "xmlns:xlink=\"http://www.w3.org/1999/xlink\">\r\n</rect>"), "subtree: %s", serialize(doc, r));
     IStream *st = stream_of("<g xmlns='http://www.w3.org/2000/svg'><circle r='2'/></g>");
     void *sub = NULL, *o = GARBAGE;
     ok(((hr_pp_t)SLOT(doc, DOC_DESERIALIZE))(doc, st, &sub) == S_OK && tag_is(sub, L"g"), "Deserialize");

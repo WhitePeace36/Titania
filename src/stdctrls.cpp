@@ -1099,7 +1099,6 @@ void changed(HWND h, edit *e, bool notify_change)
 bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify_change)
 {
     DWORD st = style_of(h);
-    if (!multiline(h)) { size_t cut = ins.find_first_of(u"\r\n"); if (cut != std::u16string::npos) ins.resize(cut); }
     if (st & ES_UPPERCASE) for (auto &c : ins) c = (char16_t)tt_upcase16_hot(c);
     if (st & ES_LOWERCASE) for (auto &c : ins) c = (char16_t)tt_downcase16_hot(c);
     int lo = sel_lo(e), hi = sel_hi(e);
@@ -1387,7 +1386,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         notify(h, EN_KILLFOCUS);
         return 0;
     }
-    case WM_KEYDOWN_: edit_key(h, e, wp); return 0;
+    case WM_KEYDOWN_: edit_key(h, e, wp); return 1;   /* Win11 26100: TRUE */
     case WM_CHAR_: edit_char(h, e, wp); return 0;
     case WM_LBUTTONDOWN_: case WM_LBUTTONDBLCLK_: case WM_MOUSEMOVE_: {
         if (m == WM_MOUSEMOVE_ && !e->mouse) return def(h, m, wp, lp);
@@ -1416,7 +1415,14 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_COPY_:
         if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_PASSWORD)) clipboard_set(h, e->text.substr(sel_lo(e), sel_hi(e) - sel_lo(e)));
         return 0;
-    case WM_PASTE_: if (!(style_of(h) & ES_READONLY)) { std::u16string s = clipboard_get(h); if (e->dead) return 0; if (!s.empty()) replace_sel(h, e, s, true, true); } return 0;
+    case WM_PASTE_:   /* a single-line edit pastes the first line; EM_REPLACESEL inserts line breaks too (Win11 26100) */
+        if (!(style_of(h) & ES_READONLY)) {
+            std::u16string s = clipboard_get(h);
+            if (e->dead) return 0;
+            if (!multiline(h)) { size_t cut = s.find_first_of(u"\r\n"); if (cut != std::u16string::npos) s.resize(cut); }
+            if (!s.empty()) replace_sel(h, e, s, true, true);
+        }
+        return 0;
     case WM_CLEAR_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) replace_sel(h, e, u"", true, true); return 0;
     case WM_UNDO_: case 0x00C7:                                                              /* EM_UNDO */
         if (!e->can_undo) return !multiline(h);   /* a single-line edit answers TRUE all the same (Win11 26100) */
@@ -1430,11 +1436,10 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return lo > 0xFFFF || hi > 0xFFFF ? -1 : MAKELONG_(lo, hi);
     }
     case 0x00B1: {                                                                           /* EM_SETSEL */
-        int a = (int)wp, c = (int)lp, n = (int)e->text.size();
-        if (a == -1) { set_sel(h, e, e->caret, e->caret); return 0; }
-        if (c < 0) c = n;
-        if (a < 0) a = 0;
-        set_sel(h, e, a, c);
+        /* both ends unsigned, clamped to the text: -5 is its end (Win11 26100); a start of -1 deselects */
+        UINT a = (UINT)wp, c = (UINT)lp, n = (UINT)e->text.size();
+        if (a == 0xFFFFFFFFu) { set_sel(h, e, e->caret, e->caret); return 0; }
+        set_sel(h, e, (int)(a < n ? a : n), (int)(c < n ? c : n));
         return 0;
     }
     case 0x00B7: scroll_to_caret(h, e); caret_update(h, e); invalidate(h); return TRUE;    /* EM_SCROLLCARET */
@@ -1534,7 +1539,10 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         free(a);
         return an;
     }
-    case 0x00C5: e->limit = wp ? (UINT)wp : multiline(h) ? 0xFFFFFFFFu : 0x7FFFFFFEu; return 0;   /* EM_(SET)LIMITTEXT */
+    case 0x00C5:                                                                             /* EM_(SET)LIMITTEXT */
+        if (multiline(h)) e->limit = wp ? (UINT)wp : 0xFFFFFFFFu;
+        else e->limit = wp && (UINT)wp < 0x7FFFFFFEu ? (UINT)wp : 0x7FFFFFFEu;   /* single-line: at most 0x7FFFFFFE (Win11 26100) */
+        return 0;
     case 0x00D5: return (LRESULT)e->limit;                                                    /* EM_GETLIMITTEXT */
     case 0x00C6: return e->can_undo;                                                         /* EM_CANUNDO */
     case 0x00CD: e->can_undo = false; e->undo_text.clear(); return 0;                         /* EM_EMPTYUNDOBUFFER */

@@ -2255,12 +2255,13 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case 1: case 7: case 3: case 4: case 5: {   /* INSERT, INSERT_TEMPORARY, ASSIGN, REPLACE, MERGE */
+        if (mode == 4 && (db->virtual_table(t->name) || !own_row())) return E_FUNCTION_FAILED;   /* REPLACE: a fetched record (Win11 26100) */
         auto r = std::make_shared<Row>();
         r->v.resize(t->cols.size());
         if (to_row(*r)) return E_FUNCTION_FAILED;
         auto old = t->find(keys_of(*r));
         if (old) {
-            if (mode == 1 || mode == 7) { v->last_error = 1 /* MSIDBERROR_DUPLICATEKEY */; v->last_error_col = first_key_col(); return E_FUNCTION_FAILED; }
+            if (mode == 1 || mode == 7) return E_FUNCTION_FAILED;   /* no MsiViewGetError report: that is the validations' (Win11 26100) */
             if (mode == 5) {   /* MERGE: fails when non-key data differ */
                 for (size_t c = 0; c < t->cols.size(); c++) if (!(t->cols[c].type & T_KEY) && old->v[c].str() != r->v[c].str() && !is_binary(t->cols[c].type)) return E_FUNCTION_FAILED;
                 return ERROR_SUCCESS;
@@ -2338,6 +2339,9 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case 8: case 9: case 10: case 11: {  /* VALIDATE, VALIDATE_NEW, VALIDATE_FIELD, VALIDATE_DELETE */
+        /* Win11 26100: VALIDATE and VALIDATE_NEW on a record the view did not fetch, and VALIDATE_DELETE (foreign keys)
+         * without a _Validation table, fail without an error report */
+        if (((mode == 8 || mode == 9) && !own_row()) || (mode == 11 && !db->table(u"_Validation"))) return E_FUNCTION_FAILED;
         Row probe; probe.v.resize(t->cols.size());
         if (to_row(probe)) return E_INVALID_DATA;
         if (mode == 9 /* VALIDATE_NEW */) {

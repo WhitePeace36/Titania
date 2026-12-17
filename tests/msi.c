@@ -3664,7 +3664,7 @@ static void test_msi_services(const char *good, const char *driver, const char *
  * path traversal in File.FileName must be rejected; MsiViewGetError must report real DB error */
 static void test_env_and_traversal(void)
 {
-    /* 1. MsiViewGetErrorA reports MSIDBERROR_DUPLICATEKEY and key column name */
+    /* 1. a failed INSERT leaves MsiViewGetErrorA with nothing to report */
     {
         char dbp[MAX_PATH]; path(dbp, "err_audit.msi"); DeleteFileA(dbp);
         MSIHANDLE db = 0, v = 0, rec = 0;
@@ -3677,7 +3677,7 @@ static void test_env_and_traversal(void)
         MsiRecordSetStringA(rec, 1, "alpha");
         CHECK(MsiViewModify(v, MSIMODIFY_INSERT, rec) != 0);
         char col[64] = { 0 }; DWORD cch = sizeof col;
-        CHECK(MsiViewGetErrorA(v, col, &cch) == MSIDBERROR_DUPLICATEKEY && !strcmp(col, "KeyCol"));
+        CHECK(MsiViewGetErrorA(v, col, &cch) == MSIDBERROR_NOERROR && !col[0]);   /* only validations report (Win11 26100) */
         MsiCloseHandle(rec);
         MsiCloseHandle(v);
         MsiCloseHandle(db);

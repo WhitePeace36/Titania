@@ -399,9 +399,9 @@ HRESULT GrabberImpl::SetMediaType(const AM_MEDIA_TYPE *mt)
 }
 HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
 {
-    if (!mt) return E_POINTER;
     tt::ScopedLock l(g->lock_);
-    if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;
+    if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;   /* before the pointer (Win11 26100) */
+    if (!mt) return E_POINTER;
     return mt_copy(mt, &g->in_->mt_);
 }
 HRESULT GrabberImpl::SetBufferSamples(BOOL buffer) { tt::ScopedLock l(g->lock_); g->buffer_ = buffer != 0; return S_OK; }

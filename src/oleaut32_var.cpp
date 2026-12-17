@@ -2765,6 +2765,8 @@ static WINAPI HRESULT tt_VarMod(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     hr = var_to_i8(&l, &il);
     if (hr >= 0) hr = var_to_i8(&r, &ir);
     bool use_i8 = (l.vt == VT_I8 || r.vt == VT_I8 || l.vt == VT_UI8 || r.vt == VT_UI8);
+    /* without an 8-byte operand both become VT_I4 first: a CY or R8 beyond it overflows (Win11 26100) */
+    if (hr >= 0 && !use_i8 && (il < INT32_MIN || il > INT32_MAX || ir < INT32_MIN || ir > INT32_MAX)) hr = DISP_E_OVERFLOW;
     if (hr >= 0) {
         if (ir == 0) hr = DISP_E_DIVBYZERO;
         else {

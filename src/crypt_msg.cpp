@@ -662,35 +662,16 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
     tt_set_last_error(0 /* ERROR_SUCCESS */);
     return TRUE;
 }
-/* CryptProtectMemory: AES-256-CBC in place under a key of the process (SAME_PROCESS), or of the
- * prefix's DPAPI key (CROSS_PROCESS, SAME_LOGON: the same user's other processes can undo it) */
+/* CryptProtectMemory: RtlEncryptMemory with the same scopes (SAME_PROCESS 0, CROSS_PROCESS 1, SAME_LOGON 2), so either
+ * undoes the other and any multiple of 8 bytes works (Win11 26100; bug: an own AES key and 16-byte blocks) */
+LONG tt_rtl_mem_crypt(void *memory, ULONG length, ULONG flags, bool enc);   /* crypto.cpp */
+DWORD tt_ntstatus_to_dos_error(LONG s);                                      /* kernel32.cpp */
 namespace {
-pthread_once_t pm_once = PTHREAD_ONCE_INIT;
-unsigned char pm_process_key[32];
-void pm_init() { if (getrandom(pm_process_key, 32, 0) != 32) RAND_bytes(pm_process_key, 32); }
 BOOL protect_memory(void *p, DWORD n, DWORD flags, bool enc)
 {
-    if (flags > 2 /* SAME_PROCESS 0, CROSS_PROCESS 1, SAME_LOGON 2 */) return fail(ERROR_INVALID_PARAMETER);
-    if (!n || (n % 16)) return fail(ERROR_INVALID_PARAMETER);   /* CRYPTPROTECTMEMORY_BLOCK_SIZE */
-    if (!p || !tt_mem_writable(p, n)) return fail(998 /* ERROR_NOACCESS */);
-    unsigned char key[32], iv[16];
-    bool ok = true;
-    if (!flags) { pthread_once(&pm_once, pm_init); memcpy(key, pm_process_key, 32); }
-    else {
-        unsigned char base[32]; unsigned l = 32;
-        if (!dpapi_key(base)) return fail(ERROR_ACCESS_DENIED);
-        const char *label = flags == 1 ? "CryptProtectMemory cross-process" : "CryptProtectMemory same-logon";
-        ok = HMAC(EVP_sha256(), base, 32, (const unsigned char *)label, strlen(label), key, &l) != nullptr;
-        OPENSSL_cleanse(base, 32);
-    }
-    unsigned l2 = 32; unsigned char ivh[32];
-    ok = ok && HMAC(EVP_sha256(), key, 32, (const unsigned char *)"iv", 2, ivh, &l2) != nullptr;
-    if (ok) memcpy(iv, ivh, 16);
-    EVP_CIPHER_CTX *c = ok ? EVP_CIPHER_CTX_new() : nullptr; int o1 = 0, o2 = 0;
-    ok = c && EVP_CipherInit_ex(c, EVP_aes_256_cbc(), NULL, key, iv, enc) && EVP_CIPHER_CTX_set_padding(c, 0) &&
-              EVP_CipherUpdate(c, (unsigned char *)p, &o1, (const unsigned char *)p, (int)n) && EVP_CipherFinal_ex(c, (unsigned char *)p + o1, &o2);
-    EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32); OPENSSL_cleanse(iv, sizeof iv); OPENSSL_cleanse(ivh, sizeof ivh);
-    return ok ? TRUE : fail(ERROR_INVALID_PARAMETER);
+    if (flags > 2) return fail(ERROR_INVALID_PARAMETER);   /* RTL_ENCRYPT_OPTION_FOR_SYSTEM (4) is not CryptProtectMemory's */
+    LONG st = tt_rtl_mem_crypt(p, n, flags, enc);
+    return st ? fail(tt_ntstatus_to_dos_error(st)) : TRUE;
 }
 }
 static WINAPI BOOL tt_CryptProtectMemory(void *p, DWORD n, DWORD flags) { return protect_memory(p, n, flags, true); }

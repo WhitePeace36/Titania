@@ -70,7 +70,7 @@ static void test_virtualalloc(void)
     if (nt) {
         void *b = (void *)0x1000; SIZE_T sz = 0x1000;
         NTSTATUS st = nt(GetCurrentProcess(), &b, 0, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        CHECK(st == (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */ || st == (NTSTATUS)0xC00000F0 /* _2 */);
+        CHECK(st == (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES (Win11 26100) */);
         CHECK(b == (void *)0x1000);
         b = (void *)0x2345; sz = 0x1000;   /* MEM_COMMIT alone: no new allocation either */
         st = nt(GetCurrentProcess(), &b, 0, &sz, MEM_COMMIT, PAGE_READWRITE);

@@ -1289,6 +1289,17 @@ bool canonicalize_ipv4_host(const std::u16string &h, std::u16string &out)
     return true;
 }
 
+/* Windows shows a host's punycode labels in Unicode (Win11 26100: http://xn--bcher-kva.example/ has the host
+ * bücher.example, type Uri_HOST_IDN); a label that does not decode leaves the host as it is */
+std::u16string idn_display_host(const std::u16string &h)
+{
+    if (h.find(u"xn--") == std::u16string::npos) return h;
+    auto to_unicode = api<int (WINAPI *)(DWORD, const WCHAR *, int, WCHAR *, int)>("kernel32", "IdnToUnicode");
+    WCHAR buf[256];
+    int n = to_unicode ? to_unicode(0, (const WCHAR *)h.data(), (int)h.size(), buf, 256) : 0;
+    return n > 0 ? std::u16string((const char16_t *)buf, (size_t)n) : h;
+}
+
 DWORD classify_host(const std::u16string &h)
 {
     if (h.empty()) return Uri_HOST_UNKNOWN_;
@@ -1787,7 +1798,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
          ((dwFlags & Uri_CREATE_NO_CRACK_UNKNOWN_SCHEMES_) == 0 && rest.size() >= 2 && rest[0] == '/' && rest[1] == '/'));
     bool rel_has_auth = u.is_relative && rest.size() >= 2 && rest[0] == '/' && rest[1] == '/';
 
-    std::u16string user, pass, userinfo, host, path, raw_port_str;
+    std::u16string user, pass, userinfo, host, path, raw_port_str, ace_host;   /* ace_host: an IDN host's punycode form */
     bool has_user = false, has_pass = false, has_host = false;
     DWORD port = 0;
     bool has_port = false;
@@ -1945,6 +1956,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                     host = u16_lower_ascii(decode_unreserved_str(host));
                     std::u16string ipv4_canon;
                     if (canonicalize_ipv4_host(host, ipv4_canon)) host = std::move(ipv4_canon);
+                    if (std::u16string uni = idn_display_host(host); uni != host) { ace_host = std::move(host); host = std::move(uni); }
+                    if (encode_forbidden) host = percent_encode_str(host, false, true);   /* Win11: "ex ample.com" -> ex%20ample.com */
                 }
                 if (scheme_id == URL_SCHEME_RES_) {
                     for (char16_t ch : host) {
@@ -2072,7 +2085,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                 if (is_unknown_scheme) disp_auth += userinfo + u"@";
             }
             abs_auth += host_auth;
-            disp_auth += host_auth;
+            disp_auth += ace_host.empty() ? host_auth : ace_host;   /* Win11: PARSE_FRIENDLY shows the punycode */
             if (has_port && (!has_def_port || port != def_port || (u.has_explicit_port && !canon))) {
                 std::u16string ps = u":" + ((!canon && !raw_port_str.empty()) ? raw_port_str : ascii_to_u16(std::to_string(port).c_str()));
                 abs_auth += ps;
@@ -2560,7 +2573,9 @@ public:
         if (!pbstrProperty) return E_INVALIDARG_;
         if (!tt_mem_writable(pbstrProperty, sizeof(BSTR))) return E_POINTER;
         *pbstrProperty = nullptr;
-        if (uriProp == Uri_PROPERTY_ZONE_) {
+        /* a number property has no string: S_FALSE and "" for the zone and one the URI lacks (Win11: the port of
+         * file:, javascript: and *: URIs), E_INVALIDARG otherwise */
+        if (uriProp == Uri_PROPERTY_ZONE_ || (uriProp >= Uri_PROPERTY_HOST_TYPE_ && uriProp < Uri_PROPERTY_ZONE_ && !u_.has(uriProp))) {
             if (dwFlags != 0) return E_INVALIDARG_;
             BSTR empty = tt_SysAllocStringLen(nullptr, 0);
             if (!empty) return E_OUTOFMEMORY_;
@@ -6667,8 +6682,8 @@ static WINAPI HRESULT tt_CoInternetGetSession(DWORD dwSessionMode, IInternetSess
 
 /* ---- CoInternet* URL / Security / Query / Feature Control APIs ---- */
 
-static WINAPI HRESULT tt_CoInternetParseIUri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR *pwzResult,
-                                             DWORD cchResult, DWORD *pcchResult, ULONG_PTR dwReserved)
+static WINAPI HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR *pwzResult,
+                                 DWORD cchResult, DWORD *pcchResult, ULONG_PTR dwReserved)
 {
     if (!pcchResult || !tt_mem_writable(pcchResult, sizeof(DWORD))) return E_POINTER;
     *pcchResult = 0;
@@ -6798,6 +6813,15 @@ static WINAPI HRESULT tt_CoInternetParseIUri(IUri_ *pIUri, DWORD ParseAction, DW
     return S_OK;
 }
 
+/* CoInternetParseIUri has no size query: a NULL or empty buffer is E_INVALIDARG for every action (Win11 26100);
+ * CoInternetParseUrl, which shares the body, keeps its own */
+static WINAPI HRESULT tt_CoInternetParseIUri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR *pwzResult,
+                                             DWORD cchResult, DWORD *pcchResult, ULONG_PTR dwReserved)
+{
+    if (pcchResult && tt_mem_writable(pcchResult, sizeof(DWORD)) && (!pwzResult || !cchResult)) { *pcchResult = 0; return E_INVALIDARG_; }
+    return parse_iuri(pIUri, ParseAction, dwFlags, pwzResult, cchResult, pcchResult, dwReserved);
+}
+
 static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseAction, DWORD dwFlags, WCHAR *pszResult,
                                             DWORD cchResult, DWORD *pcchResult, DWORD dwReserved)
 {
@@ -6850,7 +6874,7 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
         tt_set_last_error(saved_gle);
         return hr;
     }
-    hr = tt_CoInternetParseIUri(uri, ParseAction, dwFlags, pszResult, cchResult, pcchResult, 0);
+    hr = parse_iuri(uri, ParseAction, dwFlags, pszResult, cchResult, pcchResult, 0);
     uri->Release();
     if (hr == INET_E_DEFAULT_ACTION_) { tt_set_last_error(saved_gle); return E_FAIL_; }
     if (hr == STRSAFE_E_INSUFFICIENT_BUFFER_) {

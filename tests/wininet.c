@@ -141,7 +141,7 @@ static void sync_tests(HINTERNET s)
     /* InternetGetCookie sizes as on Windows: the size asked for in bytes (NUL included; W: twice the
      * characters), the size returned with the cookie in characters, NUL included */
     {
-        /* own host: Windows ignores the cookie name argument, so the URL must hold only this cookie */
+        /* own host, one cookie: the sizes below are those of exactly this cookie */
         const WCHAR *wbase = L"http://wck.test/";
         const char *cbase = "http://wck.test/";
         CHECK(InternetSetCookieW(wbase, L"wck", L"val123"), "InternetSetCookieW");
@@ -2309,10 +2309,13 @@ static void conf_828_tests(HINTERNET s)
     DWORD len, v;
     BOOL ok;
 
-    /* cookie name argument is ignored; httponly needs the flag; foreign domain rejected */
+    /* the cookie name picks that cookie (Win11 26100); httponly needs the flag; foreign domain rejected */
     CHECK(InternetSetCookieA("http://c828.test/", NULL, "p=1") && InternetSetCookieA("http://c828.test/", NULL, "q=2"), "set p, q");
     len = sizeof buf;
-    CHECK(InternetGetCookieA("http://c828.test/", "p", buf, &len) && strstr(buf, "p=1") && strstr(buf, "q=2"), "name ignored '%s'", buf);
+    CHECK(InternetGetCookieA("http://c828.test/", "p", buf, &len) && !strcmp(buf, "p=1") && len == 4, "name picks '%s'", buf);
+    len = sizeof buf;
+    SetLastError(0xdead);
+    CHECK(!InternetGetCookieA("http://c828.test/", "zz", buf, &len) && GetLastError() == ERROR_NO_MORE_ITEMS && !len, "no such name");
     SetLastError(0xdead);
     CHECK(!InternetSetCookieA("http://c828.test/", NULL, "h=1; httponly") && GetLastError() == ERROR_INVALID_OPERATION, "httponly without flag");
     CHECK(InternetSetCookieExA("http://c828.test/", NULL, "h=1; httponly", INTERNET_COOKIE_HTTPONLY, 0) == COOKIE_STATE_ACCEPT, "httponly with flag");

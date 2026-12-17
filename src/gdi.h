@@ -83,7 +83,8 @@ struct gdi_region : gdi_obj {
 
 typedef struct { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; } LOGFONTW_;
 struct gdi_font : gdi_obj {
-    LOGFONTW_ lf = {};
+    LOGFONTW_ lf = {};                 /* lfFaceName always terminated, for matching */
+    WCHAR face_last = 0;               /* lfFaceName[31] as given: GetObjectW and EMF records return it (Win11) */
     struct gdi_face *face = nullptr;   /* gdi_text.cpp: resolved lazily */
 };
 

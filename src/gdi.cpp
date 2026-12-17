@@ -1412,6 +1412,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         if (n <= 0) return 0;
         uint8_t ext[320] = {};       /* EXTLOGFONTW */
         memcpy(ext, &f->lf, sizeof(LOGFONTW_));
+        memcpy(ext + offsetof(LOGFONTW_, lfFaceName) + 31 * sizeof(WCHAR), &f->face_last, sizeof(WCHAR));   /* a 32-char face, unterminated */
         int c = std::min(n, (int)sizeof ext);
         if (!tt_mem_writable(out, (size_t)c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         memcpy(out, ext, (size_t)c); return c;

@@ -541,8 +541,14 @@ public:
         bool adopted = false;
         {
             tt::ScopedLock l(lock_);
-            if (find(filter)) {
-                ret = E_INVALIDARG;   /* already in this graph */
+            if (Entry *in = find(filter)) {
+                /* already in this graph: Win11 26100 takes it again (S_OK) under the new name, FindFilterByName finds
+                 * it by that; one entry still (a single RemoveFilter takes it out) */
+                if (name && *name && !name_taken(name)) {
+                    WCHAR nn[128];
+                    wcopy(nn, 128, name);
+                    if (filter->JoinFilterGraph(this, nn) >= 0) wcopy(in->name, 128, nn);
+                }
             } else {
                 Entry e;
                 e.f = filter;
@@ -707,7 +713,8 @@ public:
         bool changed = false;
         {
             tt::ScopedLock l(lock_);
-            hr = set_clock_locked(nb, &old, &changed);
+            if (state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; old = nb; }   /* Win11 26100 */
+            else hr = set_clock_locked(nb, &old, &changed);
         }
         if (old) old->unpin();
         if (changed) post(EC_CLOCK_CHANGED, 0, 0);
@@ -1548,11 +1555,12 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
     bool changed = false;
     {
         tt::ScopedLock l(g->lock_);
-        if (g->state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; old = nb; }
+        IReferenceClock_ *cur = g->clock_ ? static_cast<IReferenceClock_ *>(g->clock_->p) : nullptr;
+        if (g->state_ != State_Stopped) { hr = clock && clock == cur ? S_OK : VFW_E_NOT_STOPPED; old = nb; }   /* the same clock: S_OK (Win11 26100) */
         else hr = g->set_clock_locked(nb, &old, &changed);
     }
     if (old) old->unpin();
-    if (changed) g->post(EC_CLOCK_CHANGED, 0, 0);
+    if (hr >= 0) g->post(EC_CLOCK_CHANGED, 0, 0);   /* on every call, the same clock too (Win11 26100) */
     return hr;
 }
 HRESULT GraphMediaFilter::GetSyncSource(IReferenceClock_ **clock)

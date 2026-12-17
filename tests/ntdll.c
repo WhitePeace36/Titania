@@ -6867,7 +6867,7 @@ int main(int argc, char **argv)
         CHECK(NtAllocateVirtualMemory(self, &a2, 21, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC0000017 && !a2);   /* 21 never succeeds: STATUS_NO_MEMORY */
         for (ULONG_PTR zb = 22; zb < 32; zb += 3) {
             a2 = NULL; sz = 0x1000;
-            CHECK(NtAllocateVirtualMemory(self, &a2, zb, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC00000F1 && !a2);   /* STATUS_INVALID_PARAMETER_3 */
+            CHECK(NtAllocateVirtualMemory(self, &a2, zb, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC000000D && !a2);   /* Win11 26100: STATUS_INVALID_PARAMETER */
         }
         a2 = NULL; sz = 0x1000;
         CHECK(NtAllocateVirtualMemory(self, &a2, 0x1234, &sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == (NTSTATUS)0xC00000F1);     /* a mask below the granularity */
