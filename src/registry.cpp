@@ -183,6 +183,7 @@ struct Key {
     uint32_t user_flags = 0;
     bool deleted = false;
     bool vol = false;                    /* REG_OPTION_VOLATILE: never written to the hive file */
+    bool mounted = false;                /* loaded via RegLoadKey: volatile in system.reg, persists in its own hive file */
     bool link = false;                   /* REG_OPTION_CREATE_LINK: opens go on at its SymbolicLinkValue (locate) */
     u16 cls;                             /* the class name it was created with, in the hive */
     std::vector<uint8_t> sd;             /* the security descriptor set on it (security_objects.cpp), in the hive; empty: the defaults */
@@ -238,7 +239,7 @@ void touch(Key *k) { k->write_time = now_ft(); }
 enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME, OP_SD, OP_CLASS, OP_LINK };
 const char op_letters[] = "CSVDXRAKL";   /* a record's first character; a version that does not know one skips the record */
 /* OP_RENAME: val.name is the new name; OP_CLASS: the class; OP_LINK: Key::link is set; OP_SD: val.data the key's security descriptor (empty: none), val.type its sd_dyn */
-struct Op { OpKind kind; bool vol = false; u16 path; Value val; uint64_t time = 0; };
+struct Op { OpKind kind; bool vol = false; bool mounted = false; u16 path; Value val; uint64_t time = 0; };
 const off_t COMPACT_AT = 1 << 20;   /* a log this large is folded into the snapshot */
 
 /* the path of k below its hive's root (HKLM, or HKCU = HKU\.Default); false: not in a stored hive */
@@ -267,7 +268,7 @@ void record(OpKind kind, Key *k, const Value *v = nullptr)
     mark_dirty(k);   /* a loaded hive's file is written back */
     __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);
     if (reg.loading) return;
-    Op op; op.kind = kind; op.time = now_ft(); op.vol = k->vol;
+    Op op; op.kind = kind; op.time = now_ft(); op.vol = k->vol; op.mounted = k->mounted;
     /* the time another process's replay of this op gives the key (apply): a sync must not move it (bug: seeded values
      * kept the key's creation time here, a reload in a process that seeded them changed it) */
     if (kind == OP_SET || kind == OP_DELVAL || kind == OP_CLEAR || kind == OP_RENAME) k->write_time = op.time;
@@ -332,7 +333,7 @@ void notify(Key *k, DWORD what)
 /* a deleted key completes every notification pending on it */
 void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watches[i].key == k || watches[i].key2 == k) fire(i); else i++; }
 
-Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr, bool vol = false, bool live = true)
+Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr, bool vol = false, bool live = true, bool mounted = false)
 {
     u16 l = lower(sub);
     auto it = k->children.find(l);
@@ -341,7 +342,9 @@ Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr
      * also for an over-deep chain in an older log being replayed */
     if (!create || k->depth >= REG_MAX_DEPTH) return nullptr;
     Key *c = new Key;
-    c->name = name_of(u16(sub)); c->parent = k; c->hive = k->hive; c->depth = k->depth + 1; c->write_time = now_ft(); c->vol = vol || k->vol;
+    c->name = name_of(u16(sub)); c->parent = k; c->hive = k->hive; c->depth = k->depth + 1; c->write_time = now_ft();
+    c->mounted = mounted || (k->mounted && !vol);
+    c->vol = vol || k->vol || c->mounted;
     k->children.set(l, c);
     if (live) {
         record(OP_CREATE, c);
@@ -352,7 +355,7 @@ Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr
 }
 
 /* walk "a\b\c" below k; keys it creates are volatile if vol is set (or their parent is) */
-Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr, bool vol = false, bool live = true)
+Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr, bool vol = false, bool live = true, bool mounted = false)
 {
     if (created) *created = false;
     if (!path) return k;
@@ -363,7 +366,7 @@ Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr, bo
         const char16_t *e = p;
         while (*e && *e != u'\\') e++;
         bool c = false;
-        k = child(k, { p, (size_t)(e - p) }, create, &c, vol, live);
+        k = child(k, { p, (size_t)(e - p) }, create, &c, vol, live, mounted);
         if (created && c) *created = true;
         p = e;
     }
@@ -581,7 +584,7 @@ bool parse_sd(const char *p, std::vector<uint8_t> &sd, bool *dyn)
  * hive snapshot): "#titania-epoch=N", so the log still matches the snapshot after such a rewrite. */
 void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t epoch = 0)
 {
-    if (k->vol && !keep_vol) return;   /* volatile keys (and their subkeys, which must be volatile too) */
+    if (k->vol && !(keep_vol && k->mounted)) return;   /* volatile keys (and their subkeys, which must be volatile too) */
     if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty() || !k->cls.empty() || k->link) {
         fprintf(f, "\n[%s] %llu\n", escape(path).c_str(), (unsigned long long)k->write_time);
         if (epoch) fprintf(f, "#titania-epoch=%llu\n", (unsigned long long)epoch);
@@ -598,7 +601,7 @@ void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t
 std::string op_text(const Op &op)
 {
     char head[48];
-    if (op.kind == OP_CREATE) snprintf(head, sizeof head, "C %d %llu \"", op.vol ? 1 : 0, (unsigned long long)op.time);
+    if (op.kind == OP_CREATE) snprintf(head, sizeof head, "C %d %llu \"", op.mounted ? 2 : op.vol ? 1 : 0, (unsigned long long)op.time);
     else snprintf(head, sizeof head, "%c %llu \"", op_letters[op.kind], (unsigned long long)op.time);
     std::string s = head + escape(op.path) + "\"";
     if (op.kind == OP_SET || op.kind == OP_DELVAL || op.kind == OP_RENAME || op.kind == OP_CLASS) s += " \"" + escape(op.val.name) + "\"";
@@ -613,9 +616,9 @@ bool parse_op(const char *p, Op &op)
     op.kind = (OpKind)(k - op_letters);
     char *e;
     p += 2;
-    if (op.kind == OP_CREATE) {   /* "C <0|1> ": a record cut short after the kind must not read past its end */
-        if ((p[0] != '0' && p[0] != '1') || p[1] != ' ') return false;
-        op.vol = *p == '1'; p += 2;
+    if (op.kind == OP_CREATE) {   /* "C <0|1|2> ": a record cut short after the kind must not read past its end */
+        if ((p[0] != '0' && p[0] != '1' && p[0] != '2') || p[1] != ' ') return false;
+        op.vol = (*p == '1' || *p == '2'); op.mounted = (*p == '2'); p += 2;
     }
     op.time = strtoull(p, &e, 10);
     p = e;
@@ -636,7 +639,7 @@ bool parse_op(const char *p, Op &op)
  * private one (a snapshot being built); reg.loading is set */
 void apply(Key *root, const Op &op, bool live)
 {
-    Key *k = walk(root, path_of(op.path).c_str(), op.kind == OP_CREATE || op.kind == OP_SET, nullptr, op.vol, live);
+    Key *k = walk(root, path_of(op.path).c_str(), op.kind == OP_CREATE || op.kind == OP_SET, nullptr, op.vol, live, op.mounted);
     if (!k) return;
     /* another process's write under a hive this one loaded (RegLoadKey): its file gets it too (bug: only this
      * process's own writes reached the file; one exiting without RegUnLoadKey lost the others') */
@@ -907,20 +910,22 @@ bool same_values(const Key *a, const Key *b)
 }
 void sync(Key *live, Key *fresh)
 {
-    if (!same_values(live, fresh)) { live->values.assign(fresh->values); notify(live, NOTIFY_LAST_SET); }
+    bool changed = false;
+    if (!same_values(live, fresh)) { live->values.assign(fresh->values); notify(live, NOTIFY_LAST_SET); changed = true; }
     if (fresh->write_time) live->write_time = fresh->write_time;
     live->vol = fresh->vol;
-    live->cls = fresh->cls;
-    live->link = fresh->link;
+    live->mounted = fresh->mounted;
+    if (live->cls != fresh->cls) { live->cls = fresh->cls; changed = true; }
+    if (live->link != fresh->link) { live->link = fresh->link; changed = true; }
     if (live->link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
-    if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); }
+    if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); changed = true; }
     if (!live->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     std::vector<u16> gone;
     for (auto &c : live->children) if (!fresh->children.count(c.first)) gone.push_back(c.first);
     for (auto &g : gone) {
         auto it = live->children.find(g);
         if (it == live->children.end()) continue;
-        Key *c = it->second; live->children.erase(it); free_tree(c); notify(live, NOTIFY_NAME);
+        Key *c = it->second; live->children.erase(it); free_tree(c); notify(live, NOTIFY_NAME); changed = true;
     }
     for (auto &c : fresh->children) {
         auto it = live->children.find(c.first);
@@ -929,10 +934,12 @@ void sync(Key *live, Key *fresh)
             l = new Key; l->name = c.second->name; l->parent = live; l->hive = live->hive; l->depth = live->depth + 1;
             live->children.set(c.first, l);
             notify(live, NOTIFY_NAME);
+            changed = true;
         } else l = it->second;
-        if (l->name != c.second->name) l->name = c.second->name;
+        if (l->name != c.second->name) { l->name = c.second->name; changed = true; }
         sync(l, c.second);
     }
+    if (changed) mark_dirty(live);
 }
 Key *hive_root(int hive) { return hive == 0 ? &reg.machine : reg.current_user; }
 void seed_volatile(Key *m);
@@ -1077,7 +1084,7 @@ void volatile_records(Key *k, const u16 &path, std::string &out)
     for (auto &c : k->children) {
         u16 p = path.empty() ? c.second->name : path + u"\\" + c.second->name;
         if (c.second->vol) {
-            Op op; op.kind = OP_CREATE; op.vol = true; op.path = p; op.time = c.second->write_time;
+            Op op; op.kind = OP_CREATE; op.vol = true; op.mounted = c.second->mounted; op.path = p; op.time = c.second->write_time;
             out += op_text(op);
             if (!c.second->cls.empty()) { Op a; a.kind = OP_CLASS; a.path = p; a.time = op.time; a.val.name = c.second->cls; out += op_text(a); }
             if (c.second->link) { Op a; a.kind = OP_LINK; a.path = p; a.time = op.time; out += op_text(a); }
@@ -2915,7 +2922,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
         }
         if (parents) return ERROR_FILE_NOT_FOUND;
     }
-    if (a->vol && !vol && !mount_of(a)) {
+    if (a->vol && !vol && !a->mounted) {
         /* RegCreateKeyEx goes one component at a time: a parent on the path was opened (*out says which) */
         if (a != p) *out = a;
         return ERROR_CHILD_MUST_BE_VOLATILE;
@@ -3850,8 +3857,8 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     Txn t(parent->hive);
     if (walk(parent, sub, false)) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
-    Key *root = walk(parent, sub, true, nullptr, true);
-    copy_into(root, &tree, true);
+    Key *root = walk(parent, sub, true, nullptr, true, true, true);
+    copy_into(root, &tree, false);
     destroy_children(&tree);
     mounts.push_back({ root, path, false });
     return ERROR_SUCCESS;
