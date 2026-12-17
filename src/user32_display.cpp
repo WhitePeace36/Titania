@@ -1393,10 +1393,7 @@ static void spi_broadcast_change(UINT action)
 }
 BOOL tt_user_get_beep(void)
 {
-    pthread_mutex_lock(&access_lock);
-    BOOL v = access_beep;
-    pthread_mutex_unlock(&access_lock);
-    return v;
+    return __atomic_load_n(&access_beep, __ATOMIC_RELAXED);
 }
 static BOOL access_struct(UINT a, void *p)
 {
@@ -1452,7 +1449,7 @@ static void set_icon_spacing(UINT a, int v, UINT f)
     v = std::max(v, 32);
     __atomic_store_n(a == 0x0D ? &spi_icon_hspacing : &spi_icon_vspacing, (UINT)v, __ATOMIC_RELAXED);
     if (f & 1) {
-        char buf[16]; snprintf(buf, sizeof buf, "%d", -15 * v);
+        char buf[24]; snprintf(buf, sizeof buf, "%lld", -15LL * v);
         spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics", (const WCHAR *)(a == 0x0D ? u"IconSpacing" : u"IconVerticalSpacing"), buf);
     }
 }
@@ -1470,7 +1467,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     auto spi_get_u32 = [&](auto &slot) -> BOOL {
         using T = std::remove_reference_t<decltype(slot)>;
         if (!p || !tt_mem_writable(p, sizeof(T))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        pthread_mutex_lock(&access_lock); T v = slot; pthread_mutex_unlock(&access_lock);
+        T v = __atomic_load_n(&slot, __ATOMIC_RELAXED);   /* the scalars are stored atomically, without access_lock */
         *(T *)p = v;
         return TRUE;
     };
@@ -1482,7 +1479,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     switch (a) {
     case 0x01: /* SPI_GETBEEP */ return spi_get_u32(access_beep);
     case 0x02: /* SPI_SETBEEP */
-        pthread_mutex_lock(&access_lock); access_beep = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&access_beep, b ? TRUE : FALSE, __ATOMIC_RELAXED);
         if (f & 1 /* SPIF_UPDATEINIFILE */)
             spi_reg_set_sz((const WCHAR *)u"Control Panel\\Sound", (const WCHAR *)u"Beep", b ? "Yes" : "No");
         maybe_broadcast();
@@ -1532,25 +1529,25 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;
     case 0x0A: /* SPI_GETKEYBOARDSPEED */ return spi_get_u32(spi_kbd_speed);
     case 0x0B: /* SPI_SETKEYBOARDSPEED */
-        pthread_mutex_lock(&access_lock); spi_kbd_speed = b > 31 ? 31 : b; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_kbd_speed, b > 31 ? 31 : b, __ATOMIC_RELAXED);
         if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b > 31 ? 31u : b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Keyboard", (const WCHAR *)u"KeyboardSpeed", buf); }
         maybe_broadcast();
         return TRUE;
     case 0x16: /* SPI_GETKEYBOARDDELAY */ return spi_get_u32(spi_kbd_delay);
     case 0x17: /* SPI_SETKEYBOARDDELAY */
-        pthread_mutex_lock(&access_lock); spi_kbd_delay = b > 3 ? 3 : b; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_kbd_delay, b > 3 ? 3 : b, __ATOMIC_RELAXED);
         if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b > 3 ? 3u : b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Keyboard", (const WCHAR *)u"KeyboardDelay", buf); }
         maybe_broadcast();
         return TRUE;
     case 0x68: /* SPI_GETWHEELSCROLLLINES */ return spi_get_u32(spi_wheel_lines);
     case 0x69: /* SPI_SETWHEELSCROLLLINES */
-        pthread_mutex_lock(&access_lock); spi_wheel_lines = b; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_wheel_lines, b, __ATOMIC_RELAXED);
         if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"WheelScrollLines", buf); }
         maybe_broadcast();
         return TRUE;
     case 0x6C: /* SPI_GETWHEELSCROLLCHARS */ return spi_get_u32(spi_wheel_chars);
     case 0x6D: /* SPI_SETWHEELSCROLLCHARS */
-        pthread_mutex_lock(&access_lock); spi_wheel_chars = b; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_wheel_chars, b, __ATOMIC_RELAXED);
         if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"WheelScrollChars", buf); }
         maybe_broadcast();
         return TRUE;
@@ -1579,7 +1576,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         __atomic_store_n(&spi_title_wrap, v[2] ? 1u : 0u, __ATOMIC_RELAXED);
         if (f & 1) for (const char16_t *k : { u"Control Panel\\Desktop", u"Control Panel\\Desktop\\WindowMetrics" })
             spi_reg_set_sz((const WCHAR *)k, (const WCHAR *)u"IconTitleWrap", v[2] ? "1" : "0");
-        pthread_mutex_lock(&access_lock); memcpy(&spi_icon_font, im + 16, sizeof spi_icon_font); spi_icon_font_set = true; pthread_mutex_unlock(&access_lock);
+        pthread_mutex_lock(&access_lock); memcpy(&spi_icon_font, im + 16, sizeof spi_icon_font); spi_icon_font.lfFaceName[31] = 0; spi_icon_font_set = true; pthread_mutex_unlock(&access_lock);
         maybe_broadcast();
         return TRUE;
     }
@@ -1622,51 +1619,51 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     case 0x74: /* SPI_GETAUDIODESCRIPTION { cbSize, Enabled, Locale } */ ((DWORD *)p)[1] = 0; ((DWORD *)p)[2] = 0; return TRUE;
     case 0x4A: /* SPI_GETFONTSMOOTHING */ return spi_get_u32(spi_font_smooth);
     case 0x4B: /* SPI_SETFONTSMOOTHING */
-        pthread_mutex_lock(&access_lock); spi_font_smooth = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_font_smooth, b ? TRUE : FALSE, __ATOMIC_RELAXED);
         if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"FontSmoothing", b ? "2" : "0");
         maybe_broadcast();
         return TRUE;
     case 0x200A: /* SPI_GETFONTSMOOTHINGTYPE */ return spi_get_u32(spi_font_smooth_type);
     case 0x200B: /* SPI_SETFONTSMOOTHINGTYPE */
-        pthread_mutex_lock(&access_lock); spi_font_smooth_type = (UINT)(uintptr_t)p; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_font_smooth_type, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
         maybe_broadcast();
         return TRUE;
     case 0x200C: /* SPI_GETFONTSMOOTHINGCONTRAST */ return spi_get_u32(spi_font_smooth_contrast);
     case 0x200D: /* SPI_SETFONTSMOOTHINGCONTRAST */
-        pthread_mutex_lock(&access_lock); spi_font_smooth_contrast = (UINT)(uintptr_t)p; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_font_smooth_contrast, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
         maybe_broadcast();
         return TRUE;
     case 0x200E: /* SPI_GETFONTSMOOTHINGORIENTATION */ return spi_get_u32(spi_font_smooth_orient);
     case 0x200F: /* SPI_SETFONTSMOOTHINGORIENTATION */
-        pthread_mutex_lock(&access_lock); spi_font_smooth_orient = (UINT)(uintptr_t)p; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_font_smooth_orient, (UINT)(uintptr_t)p, __ATOMIC_RELAXED);
         maybe_broadcast();
         return TRUE;
     case 0x66: /* SPI_GETMOUSEHOVERTIME */ return spi_get_u32(spi_hover_time);
     case 0x67: /* SPI_SETMOUSEHOVERTIME */
-        pthread_mutex_lock(&access_lock); spi_hover_time = b; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_hover_time, b, __ATOMIC_RELAXED);
         if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseHoverTime", buf); }
         maybe_broadcast();
         return TRUE;
     case 0x6A: /* SPI_GETMENUSHOWDELAY */ return spi_get_u32(spi_menu_delay);
     case 0x6B: /* SPI_SETMENUSHOWDELAY */
-        pthread_mutex_lock(&access_lock); spi_menu_delay = b; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_menu_delay, b, __ATOMIC_RELAXED);
         if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"MenuShowDelay", buf); }
         maybe_broadcast();
         return TRUE;
     case 0x62: /* SPI_GETMOUSEHOVERWIDTH */ return spi_get_u32(spi_hover_w);
     case 0x63: /* SPI_SETMOUSEHOVERWIDTH */
-        pthread_mutex_lock(&access_lock); spi_hover_w = b; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_hover_w, b, __ATOMIC_RELAXED);
         if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseHoverWidth", buf); }
         maybe_broadcast();
         return TRUE;
     case 0x64: /* SPI_GETMOUSEHOVERHEIGHT */ return spi_get_u32(spi_hover_h);
     case 0x65: /* SPI_SETMOUSEHOVERHEIGHT */
-        pthread_mutex_lock(&access_lock); spi_hover_h = b; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_hover_h, b, __ATOMIC_RELAXED);
         if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseHoverHeight", buf); }
         maybe_broadcast();
         return TRUE;
     case 0x25: /* SPI_SETDRAGFULLWINDOWS */
-        pthread_mutex_lock(&access_lock); spi_drag_full = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_drag_full, b ? TRUE : FALSE, __ATOMIC_RELAXED);
         if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"DragFullWindows", b ? "1" : "0");
         maybe_broadcast();
         return TRUE;
@@ -1679,7 +1676,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;
     case 0x1042: /* SPI_GETCLIENTAREAANIMATION */ return spi_get_u32(spi_client_anim);
     case 0x1043: /* SPI_SETCLIENTAREAANIMATION */
-        pthread_mutex_lock(&access_lock); spi_client_anim = p ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        __atomic_store_n(&spi_client_anim, p ? TRUE : FALSE, __ATOMIC_RELAXED);
         maybe_broadcast();
         return TRUE;
     case 0x104E:
@@ -1705,11 +1702,9 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
             return FALSE;
         }
         /* Other SPI_SET* actions still broadcast WM_SETTINGCHANGE when SPIF_SENDCHANGE is requested */
-        if ((f & 2) && (a == 0x06 || a == 0x0F || a == 0x11 || a == 0x13 || a == 0x14 || a == 0x15 || a == 0x18 ||
-                        a == 0x1A || a == 0x1D || a == 0x1E || a == 0x20 || a == 0x22 || a == 0x2A || a == 0x2C ||
-                        a == 0x2E || a == 0x2F || a == 0x45 || a == 0x49 || a == 0x51 || a == 0x56 || a == 0x58 ||
-                        a == 0x5A || a == 0x5B || a == 0x5D || a == 0x60 || a == 0x61 || a == 0x71 ||
-                        (a >= 0x1001 && (a & 1))))
+        if ((f & 2) && (a == 0x06 || a == 0x13 || a == 0x14 || a == 0x15 || a == 0x22 || a == 0x2A || a == 0x2C ||
+                        a == 0x2F || a == 0x49 || a == 0x51 || a == 0x58 || a == 0x5A || a == 0x5B || a == 0x5D ||
+                        a == 0x61 || a == 0x71 || (a >= 0x1001 && (a & 1))))
             maybe_broadcast();
         return TRUE;   /* the remaining SETs (NONCLIENTMETRICS, ICONMETRICS, ... after their size check) */
     }

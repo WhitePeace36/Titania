@@ -678,7 +678,11 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     src_info si;
     if (sdc->mf || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0 ||
         bf.BlendOp != 0 /* AC_SRC_OVER */ || (bf.AlphaFormat & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if ((bf.AlphaFormat & 1) && !si.b->argb()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* AC_SRC_ALPHA needs a 0xAARRGGBB format; an odd D3DKMT pitch (not argb()) still has one */
+    if ((bf.AlphaFormat & 1) && (si.b->bpp != 32 || (si.b->bitfields && !std_bgra_masks(si.b->masks)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     double ax0, ay0, ax1, ay1;
     gdi_lp_to_dp(sdc, sx, sy, &ax0, &ay0);
     gdi_lp_to_dp(sdc, sx + sw, sy + sh, &ax1, &ay1);

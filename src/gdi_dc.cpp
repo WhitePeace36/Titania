@@ -1118,7 +1118,9 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDCFromMemory(const kmt_destroy_dc *desc)
     memcpy(&d, desc, sizeof d);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(d.hDc);
-    if (!dc || dc->type != G_MEMDC || !gdi_get(d.hBitmap, G_BITMAP)) return (NTSTATUS)0xC000000D;
+    gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(d.hBitmap, G_BITMAP));
+    /* only the pair D3DKMTCreateDCFromMemory made: anything else is not deleted */
+    if (!dc || dc->type != G_MEMDC || !b || !b->kmt || dc->surface != b) return (NTSTATUS)0xC000000D;
     tt_DeleteDC(d.hDc);   /* first: it lets go of the bitmap */
     tt_DeleteObject(d.hBitmap);
     return 0;

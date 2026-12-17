@@ -344,7 +344,7 @@ tt_class *tt_user32::find_class(const class_key &k, bool any)
         if (!class_named(c, k)) continue;
         if (c->system) system = c;
         else if (c->global) { if (!global) global = c; }
-        else if (same_module(c->inst, k.inst)) return c;
+        else if (k.inst != system_inst && same_module(c->inst, k.inst)) return c;   /* NULL (system_inst) never finds a module's class, not even one of hInstance 1 */
         else if (!other) other = c;
     }
     return global ? global : system ? system : any ? other : NULL;
@@ -844,19 +844,32 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
     if (idx >= 0) { memcpy(c->extra + idx, &v, size); return o; }
     switch (idx) {
     case -12: c->cursor = (HCURSOR)v; break;
+    /* the own small copy: made outside win_lock, swapped under it, the displaced one destroyed after (racing
+     * SetClassLongPtr calls destroyed one copy twice and leaked the other) */
     case -14: {   /* the own small copy follows the icon */
-        HICON old_sm = c->icon_sm_intern;
-        c->icon_sm_intern = v && !c->icon_sm ? small_icon_of((HICON)v) : nullptr;
-        destroy_small_icon(old_sm);
-        c->icon = (HICON)v; tt_wlhints_class_icon(c);
+        HICON sm = v && !c->icon_sm ? small_icon_of((HICON)v) : nullptr;
+        pthread_mutex_lock(&win_lock);
+        HICON old = c->icon_sm_intern;
+        bool keep = !c->icon_sm;   /* a program small icon set in between: no copy */
+        c->icon_sm_intern = keep ? sm : nullptr;
+        c->icon = (HICON)v;
+        pthread_mutex_unlock(&win_lock);
+        destroy_small_icon(old);
+        if (!keep) destroy_small_icon(sm);
+        tt_wlhints_class_icon(c);
         break;
     }
-    case -34:   /* returns the program's small icon (not the own copy); clearing it makes a copy again */
+    case -34: {   /* returns the program's small icon (not the own copy); clearing it makes a copy again */
+        HICON sm = !v && c->icon_sm ? small_icon_of(c->icon) : nullptr;
+        pthread_mutex_lock(&win_lock);
         o = (ULONG_PTR)c->icon_sm;
-        if (o && !v && c->icon) { destroy_small_icon(c->icon_sm_intern); c->icon_sm_intern = small_icon_of(c->icon); }
-        else if (v && c->icon_sm_intern) { destroy_small_icon(c->icon_sm_intern); c->icon_sm_intern = nullptr; }
-        c->icon_sm = (HICON)v; tt_wlhints_class_icon(c);
+        if (v || o) std::swap(sm, c->icon_sm_intern);   /* set: no copy; cleared: the new copy */
+        c->icon_sm = (HICON)v;
+        pthread_mutex_unlock(&win_lock);
+        destroy_small_icon(sm);
+        tt_wlhints_class_icon(c);
         break;
+    }
     case -10: c->background = (HBRUSH)v; break;
     case -26: c->style = (UINT)v; break;
     case -24: {   /* GCLP_WNDPROC: a procedure handle names its procedure and kind (review 99 M3: stored as is) */

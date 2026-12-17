@@ -126,8 +126,18 @@ static void test_kmt_dc(void)
     CHECK((px11 & 0xFFFFFF) == 0xFFFFFF && (px00 & 0xFFFFFF) == 0 && px08 == 0xaaaaaaaa && mem[0][40] == 0xaa, "top-down rows at pitch");
     HBITMAP other = CreateBitmap(4, 4, 1, 32, NULL);
     CHECK(!SelectObject(d.hDc, other) && GetCurrentObject(d.hDc, OBJ_BITMAP) == d.hBitmap, "keeps its bitmap");
+    /* only its own pair: a plain memory DC, or the KMT DC with another bitmap, is refused and left alone */
+    HDC plain = CreateCompatibleDC(NULL);
+    SelectObject(plain, other);
+    KMT_DESTROYDC dd = { plain, other };
+    CHECK(destroy(&dd) == ST_INVALID && GetObjectType(plain) == OBJ_MEMDC && GetObjectType(other) == OBJ_BITMAP, "non-KMT pair");
+    dd.hDc = d.hDc;
+    CHECK(destroy(&dd) == ST_INVALID && GetObjectType(d.hDc) == OBJ_MEMDC && GetObjectType(other) == OBJ_BITMAP, "mismatched bitmap");
+    dd.hDc = plain; dd.hBitmap = d.hBitmap;
+    CHECK(destroy(&dd) == ST_INVALID && GetObjectType(d.hBitmap) == OBJ_BITMAP, "mismatched DC");
+    DeleteDC(plain);
     DeleteObject(other);
-    KMT_DESTROYDC dd = { d.hDc, d.hBitmap };
+    dd.hDc = d.hDc; dd.hBitmap = d.hBitmap;
     CHECK(destroy(&dd) == 0, "destroy");
     CHECK(destroy(&dd) == ST_INVALID, "destroy twice");
     CHECK(mem[1][4] == 0xff, "memory stays");
@@ -144,6 +154,24 @@ static void test_kmt_dc(void)
     d.Format = 23; d.pColorTable = NULL;   /* R5G6B5 */
     CHECK(create(&d) == 0 && GetObjectA(d.hBitmap, sizeof ds, &ds) == sizeof ds && ds.dsBmih.biCompression == BI_BITFIELDS &&
           ds.dsBitfields[0] == 0xF800 && ds.dsBitfields[1] == 0x07E0 && ds.dsBitfields[2] == 0x001F, "R5G6B5 masks");
+    dd.hDc = d.hDc; dd.hBitmap = d.hBitmap; destroy(&dd);
+
+    /* 32 bpp with a pitch that is not a multiple of 4: rows at the byte pitch, the 2 padding bytes untouched */
+    static BYTE odd[3 * 10 + 4];
+    memset(odd, 0xaa, sizeof odd);
+    d.pMemory = odd; d.Format = 21; d.Width = 2; d.Height = 3; d.Pitch = 10;
+    CHECK(create(&d) == 0, "create pitch 10");
+    CHECK(BitBlt(d.hDc, 0, 0, 2, 3, NULL, 0, 0, WHITENESS) && SetPixel(d.hDc, 1, 2, RGB(1, 2, 3)) != (COLORREF)-1, "draw pitch 10");
+    int ok = 1;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 2; c++) {
+            const BYTE *q = odd + r * 10 + c * 4, *want = r == 2 && c == 1 ? (const BYTE *)"\x03\x02\x01" : (const BYTE *)"\xff\xff\xff";
+            if (memcmp(q, want, 3)) ok = 0;
+        }
+        if (odd[r * 10 + 8] != 0xaa || odd[r * 10 + 9] != 0xaa) ok = 0;
+    }
+    CHECK(ok && odd[30] == 0xaa, "pitch 10 rows %02x %02x %02x %02x", odd[8], odd[9], odd[24], odd[30]);
+    CHECK(GetPixel(d.hDc, 1, 2) == RGB(1, 2, 3) && GetPixel(d.hDc, 0, 1) == RGB(255, 255, 255), "pitch 10 GetPixel");
     dd.hDc = d.hDc; dd.hBitmap = d.hBitmap; destroy(&dd);
     DeleteDC(d.hDeviceDc);
 }
@@ -283,6 +311,15 @@ static void test_spi(void)
     ICONMETRICSW bad = { sizeof bad - 1 };
     SetLastError(SENTINEL);
     CHECK(!SystemParametersInfoW(SPI_SETICONMETRICS, 0, &bad, 0), "bad cbSize");
+    /* a face name of 32 characters without a NUL: the ANSI GET stays inside LOGFONT (it read past the stored copy) */
+    ICONMETRICSW wm = { sizeof wm };
+    CHECK(SystemParametersInfoW(SPI_GETICONMETRICS, sizeof wm, &wm, 0), "get icon metrics W");
+    for (int i = 0; i < 32; i++) wm.lfFont.lfFaceName[i] = L'A';
+    CHECK(SystemParametersInfoW(SPI_SETICONMETRICS, sizeof wm, &wm, 0), "set unterminated face");
+    memset(&got, 0x55, sizeof got); got.cbSize = sizeof got;
+    CHECK(SystemParametersInfoA(SPI_GETICONMETRICS, sizeof got, &got, 0) && memchr(got.lfFont.lfFaceName, 0, 32) &&
+          got.lfFont.lfFaceName[0] == 'A', "unterminated face A");
+    CHECK(SystemParametersInfoW(SPI_GETICONTITLELOGFONT, sizeof lf, &lf, 0) && !lf.lfFaceName[31] && lf.lfFaceName[0] == L'A', "unterminated face W");
     CHECK(SystemParametersInfoA(SPI_SETICONMETRICS, sizeof orig, &orig, 0), "restore icon metrics");
 }
 
