@@ -34,6 +34,7 @@ typedef uint32_t ULONG32;
 struct FILETIME { DWORD dwLowDateTime, dwHighDateTime; };
 
 const char *tt_builtin_symbol(const void *addr, const char **dll);   /* loader.cpp */
+static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n, DWORD flags);
 bool tt_spawn_ended(HANDLE h);   /* spawn.cpp */
 
 /* PE headers of this runtime's architecture (as in loader.cpp) */
@@ -83,7 +84,7 @@ constexpr DWORD ERROR_INVALID_ADDRESS_ = 487, ERROR_MOD_NOT_FOUND_ = 126, ERROR_
     ERROR_NOT_SUPPORTED_ = 50, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_FILE_NOT_FOUND_ = 2, ERROR_NOT_FOUND_ = 1168;
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
-struct sym { DWORD64 addr; std::string name; DWORD size = 0; DWORD flags = 0x200 /* SYMFLAG_EXPORT */; };
+struct sym { DWORD64 addr; std::string name; DWORD size = 0; DWORD flags = 0x200 /* SYMFLAG_EXPORT */; DWORD tag = 10 /* SymTagPublicSymbol */; };
 struct pdb_type {
     ULONG id = 0;
     DWORD tag = 0;
@@ -246,8 +247,12 @@ void refresh_modules(sym_process *p)
     tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; the loader lock would wait for a DllMain */
     TT_FOR_EACH_MODULE(m) if (m->base) add_module(p, m);
 }
-void load_symbols(module_info &mi)
+void load_pdb(sym_process *p, module_info &mi);
+/* a matching PDB's symbols replace the export table (Windows: SymPdb); virtual modules have only added symbols */
+void load_symbols(sym_process *p, module_info &mi)
 {
+    if (mi.loaded_syms) return;
+    if (!(mi.slm_flags & 1 /* SLMFLAG_VIRTUAL */)) load_pdb(p, mi);
     if (mi.loaded_syms) return;
     mi.loaded_syms = true;
     DWORD size = 0;
@@ -311,22 +316,22 @@ bool wild_match(const char *pat, const char *s)
     return !*pat;
 }
 /* the symbol at or before addr: from the module's exports, or a builtin function's own entry point */
-bool lookup(sym_process *p, DWORD64 addr, std::string *name, DWORD64 *start, DWORD64 *modbase, ULONG *sym_idx = nullptr, DWORD *sym_size = nullptr)
+bool lookup(sym_process *p, DWORD64 addr, std::string *name, DWORD64 *start, DWORD64 *modbase, ULONG *sym_idx = nullptr, const sym **hit = nullptr)
 {
     module_info *m = module_at(p, addr);
     if (!m) {
         const char *dll = nullptr;
-        if (const char *n = tt_builtin_symbol((void *)addr, &dll)) { *name = n; *start = addr; *modbase = 0; if (sym_idx) *sym_idx = 0; return true; }
+        if (const char *n = tt_builtin_symbol((void *)addr, &dll)) { *name = n; *start = addr; *modbase = 0; if (sym_idx) *sym_idx = 0; if (hit) *hit = nullptr; return true; }
         tt_set_last_error(ERROR_MOD_NOT_FOUND_);
         return false;
     }
-    load_symbols(*m);
+    load_symbols(p, *m);
     auto it = std::upper_bound(m->syms.begin(), m->syms.end(), addr, [](DWORD64 a, const sym &s) { return a < s.addr; });
     if (it == m->syms.begin()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return false; }
     --it;
     *name = it->name; *start = it->addr; *modbase = m->base;
     if (sym_idx) *sym_idx = (ULONG)(it - m->syms.begin()) + 1;
-    if (sym_size) *sym_size = it->size;
+    if (hit) *hit = &*it;
     return true;
 }
 } // namespace
@@ -664,7 +669,7 @@ template <class C> BOOL module_info_t(HANDLE process, DWORD64 addr, IMAGEHLP_MOD
         }
         module_info *m = module_at(p, addr);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-        if (!m->deferred) load_symbols(*m);
+        if (!m->deferred) load_symbols(p, *m);
         out.SizeOfStruct = sz;
         out.BaseOfImage = m->base; out.ImageSize = m->size; out.TimeDateStamp = m->timestamp; out.CheckSum = m->checksum;
         out.NumSyms = (DWORD)m->syms.size();
@@ -753,12 +758,12 @@ template <class C> struct SYMBOL_INFO_T {
     ULONG Register, Scope, Tag, NameLen, MaxNameLen; C Name[1];
 };
 static_assert(sizeof(SYMBOL_INFO_T<char>) == 88 && sizeof(SYMBOL_INFO_T<WCHAR>) == 88, "SYMBOL_INFO");
-template <class C> bool fill_symbol(SYMBOL_INFO_T<C> *si, const std::string &name, DWORD64 addr, DWORD64 modbase, ULONG idx = 0, DWORD size = 0, DWORD flags = 0x200)
+template <class C> bool fill_symbol(SYMBOL_INFO_T<C> *si, const std::string &name, DWORD64 addr, DWORD64 modbase, ULONG idx = 0, DWORD size = 0, DWORD flags = 0x200, DWORD tag = 10)
 {
     if (si->SizeOfStruct != sizeof(SYMBOL_INFO_T<C>)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return false; }
     ULONG max = si->MaxNameLen;
     si->TypeIndex = 0; si->Index = idx; si->Size = size; si->ModBase = modbase; si->Flags = flags;
-    si->Value = addr; si->Address = addr; si->Register = 0; si->Scope = 0; si->Tag = 10 /* SymTagPublicSymbol */;
+    si->Value = addr; si->Address = addr; si->Register = 0; si->Scope = 0; si->Tag = tag;
     si->NameLen = (ULONG)name.size();
     if (max) { put(si->Name, name, max); }
     return true;
@@ -771,9 +776,9 @@ template <class C> static BOOL sym_from_addr(HANDLE process, DWORD64 addr, DWORD
     tt::ScopedLock l(sym_lock);
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
-    std::string name; DWORD64 start, base; ULONG idx = 0; DWORD size = 0;
-    if (!lookup(p, addr, &name, &start, &base, &idx, &size)) return FALSE;
-    if (!fill_symbol(si, name, start, base, idx, size)) return FALSE;
+    std::string name; DWORD64 start, base; ULONG idx = 0; const sym *hit = nullptr;
+    if (!lookup(p, addr, &name, &start, &base, &idx, &hit)) return FALSE;
+    if (!(hit ? fill_symbol(si, name, start, base, idx, hit->size, hit->flags, hit->tag) : fill_symbol(si, name, start, base, idx))) return FALSE;
     if (disp) *disp = addr - start;
     return TRUE;
 }
@@ -787,10 +792,10 @@ template <class C> static BOOL sym_from_index(HANDLE process, ULONG64 base, DWOR
     if (!si) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     module_info *m = module_at(p, base);
     if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_symbols(*m);
+    load_symbols(p, *m);
     if (!index || index > m->syms.size()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     const sym &s = m->syms[index - 1];
-    return fill_symbol(si, s.name, s.addr, m->base, index, s.size, s.flags) ? TRUE : FALSE;
+    return fill_symbol(si, s.name, s.addr, m->base, index, s.size, s.flags, s.tag) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_SymFromIndex(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<char> *si) { return sym_from_index(process, base, index, si); }
 static WINAPI BOOL tt_SymFromIndexW(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<WCHAR> *si) { return sym_from_index(process, base, index, si); }
@@ -818,7 +823,7 @@ static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DW
             if (m.slm_flags & 1) { m.sym_type = 8; m.loaded_image = m.image; }
             else resolve_module_debug_info(p, m);
         }
-        load_symbols(m);
+        load_symbols(p, m);
         for (size_t i = 0; i < m.syms.size(); i++)
             if (m.syms[i].name == fn) {
                 *name = m.syms[i].name; *addr = m.syms[i].addr; *modbase = m.base;
@@ -903,7 +908,7 @@ bool sym_step(HANDLE process, DWORD64 cur_addr, bool next, std::string *name, DW
     if (!p) return false;
     module_info *m = module_at(p, cur_addr);
     if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return false; }
-    load_symbols(*m);
+    load_symbols(p, *m);
     if (m->syms.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return false; }
     if (next) {
         auto it = std::upper_bound(m->syms.begin(), m->syms.end(), cur_addr, [](DWORD64 a, const sym &s) { return a < s.addr; });
@@ -994,7 +999,7 @@ template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const 
         for (auto &mod : p->mods) {
             if (base && mod.base != base) continue;
             if (!base && !wild_match(modpat.c_str(), mod.name.c_str())) continue;
-            load_symbols(mod);
+            load_symbols(p, mod);
             for (size_t i = 0; i < mod.syms.size(); i++)
                 if (wild_match(fnpat.c_str(), mod.syms[i].name.c_str())) hits.push_back({ mod.syms[i], mod.base, (ULONG)(i + 1) });
         }
@@ -1002,7 +1007,7 @@ template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const 
     struct { SYMBOL_INFO_T<C> si; C extra[512]; } buf;
     for (auto &h : hits) {
         buf.si.SizeOfStruct = sizeof(SYMBOL_INFO_T<C>); buf.si.MaxNameLen = 512;
-        fill_symbol(&buf.si, h.s.name, h.s.addr, h.modbase, h.idx);
+        fill_symbol(&buf.si, h.s.name, h.s.addr, h.modbase, h.idx, h.s.size, h.s.flags, h.s.tag);
         if (!cb(&buf.si, 0, ctx)) break;
     }
     return TRUE;
@@ -1828,7 +1833,23 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
     }
 }
 
-bool parse_pdb_file(const char *unix_path, module_info &mi)
+/* an S_PUB32 name under SYMOPT_UNDNAME (Windows): an MSVC C++ name becomes its name only; on i386 the C decoration
+ * (_cdecl, _stdcall@N, @fastcall@N) goes too */
+std::string pdb_public_name(const char *n, size_t len, bool undname, bool x86)
+{
+    std::string s(n, len);
+    if (!undname || s.size() < 2) return s;
+    if (s[0] == '?') {
+        char buf[2048];
+        return tt_UnDecorateSymbolName(s.c_str(), buf, sizeof buf, 0x1000 /* UNDNAME_NAME_ONLY */) ? std::string(buf) : s;
+    }
+    if (!x86 || (s[0] != '_' && s[0] != '@')) return s;
+    s.erase(0, 1);
+    size_t at = s.rfind('@');
+    if (at != std::string::npos && at && at + 1 < s.size() && s.find_first_not_of("0123456789", at + 1) == std::string::npos) s.resize(at);
+    return s;
+}
+bool parse_pdb_file(const char *unix_path, module_info &mi, bool undname)
 {
     int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -2019,6 +2040,47 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                         }
                     }
 
+                    /* symbols: S_PUB32 from the symbol record stream, S_[GL]PROC32[_ID] from the module streams (static
+                     * functions are only there); section:offset through the section headers, an unknown section skipped */
+                    constexpr size_t MAX_TOTAL_SYMS = 4000000u;
+                    std::vector<sym> psyms;
+                    uint16_t dbi_machine = 0, symrec_stream = 0xFFFFu;
+                    memcpy(&dbi_machine, s3.data() + 58, 2);
+                    memcpy(&symrec_stream, s3.data() + 20, 2);
+                    auto scan_syms = [&](const uint8_t *b, size_t off, size_t end) {
+                        while (off + 4 <= end && psyms.size() < MAX_TOTAL_SYMS) {
+                            uint16_t rlen = 0, kind = 0;
+                            memcpy(&rlen, b + off, 2);
+                            memcpy(&kind, b + off + 2, 2);
+                            if (rlen < 2 || rlen > end - off - 2) break;
+                            const uint8_t *r = b + off + 4;
+                            size_t rn = rlen - 2u, name_at = 0;
+                            off += 2u + rlen;
+                            uint32_t soff = 0, size = 0, flags = 0, tag = 0;
+                            uint16_t seg = 0;
+                            if (kind == 0x110Eu /* S_PUB32 */ && rn > 10) {
+                                uint32_t pflags = 0;
+                                memcpy(&pflags, r, 4); memcpy(&soff, r + 4, 4); memcpy(&seg, r + 8, 2);
+                                name_at = 10; tag = 10 /* SymTagPublicSymbol */;
+                                flags = (pflags & 2u /* cvpsfFunction */) ? 0x400000u /* SYMFLAG_PUBLIC_CODE */ : 0;
+                            } else if ((kind == 0x110Fu || kind == 0x1110u || kind == 0x1146u || kind == 0x1147u) && rn > 35) {
+                                memcpy(&size, r + 12, 4); memcpy(&soff, r + 28, 4); memcpy(&seg, r + 32, 2);
+                                name_at = 35; tag = 5 /* SymTagFunction */;
+                            } else continue;
+                            const uint8_t *nm = r + name_at;
+                            const uint8_t *nul = (const uint8_t *)memchr(nm, 0, rn - name_at);
+                            if (!nul || nul == nm || !seg || seg > sec_rvas.size()) continue;
+                            std::string name = tag == 10 ? pdb_public_name((const char *)nm, (size_t)(nul - nm), undname, dbi_machine == 0x14Cu)
+                                                         : std::string((const char *)nm, (size_t)(nul - nm));
+                            psyms.push_back({ mi.base + sec_rvas[seg - 1] + soff, std::move(name), size, flags, tag });
+                        }
+                    };
+                    if (symrec_stream < nstreams) {
+                        std::vector<uint8_t> sr;
+                        if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[symrec_stream], sblocks[symrec_stream], sr, 64u * 1024u * 1024u))
+                            scan_syms(sr.data(), 0, sr.size());
+                    }
+
                     size_t mod_end = 0;
                     if (!__builtin_add_overflow((size_t)64, (size_t)mod_info_sz, &mod_end) && mod_end <= s3.size()) {
                         size_t mp = 64;
@@ -2027,7 +2089,7 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                          * parse each stream once, and never copy more than the file holds in total */
                         std::vector<bool> mod_done(nstreams);
                         size_t mod_bytes = 0;
-                        for (size_t mcnt = 0; mcnt < 4096 && mp + 64 <= mod_end && mi.lines.size() < MAX_TOTAL_LINES; mcnt++) {
+                        while (mp + 64 <= mod_end) {   /* each record moves mp on by at least 66 bytes */
                             uint16_t mod_stream = 0xFFFFu;
                             uint32_t sym_sz = 0, c11_sz = 0, c13_sz = 0;
                             memcpy(&mod_stream, s3.data() + mp + 34, 2);
@@ -2041,14 +2103,15 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                             no = (no + 3u) & ~(size_t)3u;
                             mp = no;
 
-                            if (mod_stream >= nstreams || !c13_sz || mod_done[mod_stream]) continue;
+                            if (mod_stream >= nstreams || (!c13_sz && sym_sz <= 4) || mod_done[mod_stream]) continue;
                             mod_done[mod_stream] = true;
                             std::vector<uint8_t> ms;
                             if (!read_msf_stream(file, fsz, block_size, num_blocks, ssizes[mod_stream], sblocks[mod_stream], ms, 32u * 1024u * 1024u))
                                 continue;
                             if ((mod_bytes += ms.size()) > fsz) break;
+                            scan_syms(ms.data(), 4 /* CV_SIGNATURE_C13 */, std::min<size_t>(sym_sz, ms.size()));
                             size_t c13_off = 0, c13_end = 0;
-                            if (__builtin_add_overflow((size_t)sym_sz, (size_t)c11_sz, &c13_off) ||
+                            if (mi.lines.size() >= MAX_TOTAL_LINES || __builtin_add_overflow((size_t)sym_sz, (size_t)c11_sz, &c13_off) ||
                                 __builtin_add_overflow(c13_off, (size_t)c13_sz, &c13_end) ||
                                 c13_end > ms.size()) continue;
 
@@ -2147,6 +2210,16 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                             return a.addr != b.addr ? a.addr < b.addr : a.line_num < b.line_num;
                         });
                     }
+                    /* a function hides the public at its address (Windows names the function) */
+                    std::sort(psyms.begin(), psyms.end(), [](const sym &a, const sym &b) { return a.addr != b.addr ? a.addr < b.addr : a.tag < b.tag; });
+                    size_t w = 0;
+                    for (size_t r = 0; r < psyms.size(); r++) {
+                        if (psyms[r].tag == 10 && w && psyms[w - 1].addr == psyms[r].addr && psyms[w - 1].tag == 5) continue;
+                        if (w != r) psyms[w] = std::move(psyms[r]);
+                        w++;
+                    }
+                    psyms.resize(w);
+                    if (!psyms.empty() && !mi.loaded_syms) { mi.syms = std::move(psyms); mi.loaded_syms = true; }
                 }
             }
         }
@@ -2182,7 +2255,7 @@ void load_pdb(sym_process *p, module_info &mi)
     DWORD rsds_age = 0;
     auto add_rsds_cands = [&](const std::string &rsds) {
         if (rsds.empty()) return;
-        cands.push_back(rsds);
+        if (!(p->options & 0x00000080u /* SYMOPT_IGNORE_CVREC */)) cands.push_back(rsds);
         std::string bname = file_of_path(rsds);
         std::string mdir = dir_of_path(mi.image);
         if (!mdir.empty() && !bname.empty()) cands.push_back(mdir + "\\" + bname);
@@ -2251,7 +2324,7 @@ void load_pdb(sym_process *p, module_info &mi)
         DWORD cage = 0;
         uint8_t cguid[16];
         bool match = !need_match || (u && read_pdb_sig_info(u, nullptr, &cage, cguid) && !memcmp(cguid, rsds_guid, 16) && cage == rsds_age);
-        bool parsed = u && match && parse_pdb_file(u, mi);
+        bool parsed = u && match && parse_pdb_file(u, mi, (p->options & 0x00000002u /* SYMOPT_UNDNAME */) != 0);
         free(u);
         if (parsed) { mi.pdb_path = win_cand; return; }
     }
@@ -3536,7 +3609,7 @@ static BOOL add_symbol_impl(HANDLE process, ULONG64 base, const std::string &nam
     if (!p) return FALSE;
     module_info *m = module_at(p, base ? base : addr);
     if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_symbols(*m);
+    load_symbols(p, *m);
     sym ns;
     ns.addr = addr;
     ns.name = name;
@@ -3885,7 +3958,7 @@ static WINAPI BOOL tt_SymEnumerateSymbols64(HANDLE process, DWORD64 base,
         if (!p) return FALSE;
         module_info *m = module_at(p, base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-        load_symbols(*m);
+        load_symbols(p, *m);
         hits = m->syms;
     }
     for (const auto &s : hits) if (!cb(s.name.c_str(), s.addr, s.size, ctx)) break;
@@ -3904,7 +3977,7 @@ static WINAPI BOOL tt_SymEnumerateSymbols(HANDLE process, ULONG base,
         if (!p) return FALSE;
         module_info *m = module_at(p, (DWORD64)base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-        load_symbols(*m);
+        load_symbols(p, *m);
         hits = m->syms;
     }
     for (const auto &s : hits) if (!cb(s.name.c_str(), (ULONG)s.addr, s.size, ctx)) break;
@@ -3929,15 +4002,16 @@ static BOOL sym_search_t(HANDLE process, ULONG64 base, DWORD index, DWORD sym_ta
         for (auto &m : p->mods) {
             if (base && m.base != base) continue;
             found_mod = true;
-            load_symbols(m);
+            load_symbols(p, m);
             if (!sym_tag || sym_tag == 10 /* SymTagPublicSymbol */ || sym_tag == 5 /* SymTagFunction */) {
                 for (size_t i = 0; i < m.syms.size(); i++) {
                     const sym &s = m.syms[i];
                     ULONG sidx = (ULONG)(i + 1);
                     if (index && sidx != index) continue;
                     if (address && s.addr != address) continue;
+                    if (sym_tag && s.tag != sym_tag) continue;
                     if (mask && *mask && !sym_match_impl(s.name.c_str(), mask, case_sens)) continue;
-                    hits.push_back({ m.base, s.addr, sidx, 0, s.size, s.flags, 10, s.name });
+                    hits.push_back({ m.base, s.addr, sidx, 0, s.size, s.flags, s.tag, s.name });
                 }
             }
             if (all_items || (sym_tag && sym_tag != 10 && sym_tag != 5)) {
@@ -4013,7 +4087,7 @@ static WINAPI BOOL tt_SymSetScopeFromIndex(HANDLE process, ULONG64 base, ULONG i
     if (!base) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     module_info *m = module_at(p, base);
     if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_symbols(*m);
+    load_symbols(p, *m);
     if (!index || index > m->syms.size()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
@@ -4415,6 +4489,8 @@ static void resolve_module_debug_info(sym_process *p, module_info &mi)
         if (d.back() != '\\' && d.back() != '/') d.push_back('\\');
         cands.push_back(d + target_pdb);
     }
+    /* the CodeView record's own path last: a PDB left at its build path (Windows; not under SYMOPT_IGNORE_CVREC) */
+    if (has_rsds && !(p->options & 0x00000080u) && pdb_name.find_first_of("\\/") != std::string::npos) cands.push_back(pdb_name);
     bool first_any = false;
     std::string any_path;
     uint8_t any_guid[16] = {};
@@ -4592,7 +4668,6 @@ static WINAPI BOOL tt_SymSrvGetFileIndexesW(const WCHAR *file, SYMSRV_GUID_ *gui
     return symsrv_get_file_indexes_impl(fa, guid, pdw1, pdw2);
 }
 
-static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n, DWORD flags);
 
 static WINAPI BOOL tt_SymUnDName64(IMAGEHLP_SYMBOL64_ *s, char *out, DWORD max_len)
 {
@@ -6008,7 +6083,7 @@ static BOOL delete_symbol_impl(HANDLE process, ULONG64 base, const std::string *
     bool removed = false;
     for (auto &m : p->mods) {
         if (base && m.base != base) continue;
-        load_symbols(m);
+        load_symbols(p, m);
         for (auto it = m.syms.begin(); it != m.syms.end();) {
             bool match_addr = (addr != 0 && it->addr == addr);
             bool match_name = (name && !name->empty() && strcasecmp(it->name.c_str(), name->c_str()) == 0);
@@ -6087,7 +6162,7 @@ static BOOL enum_symbols_for_addr_t(HANDLE process, DWORD64 addr, enum_sym_cb<C>
         if (!p) return FALSE;
         module_info *m = module_at(p, addr);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-        load_symbols(*m);
+        load_symbols(p, *m);
         for (size_t i = 0; i < m->syms.size(); i++) {
             const sym &s = m->syms[i];
             if (s.addr == addr || (s.addr <= addr && s.size > 0 && addr < s.addr + s.size))
@@ -6134,7 +6209,7 @@ static WINAPI BOOL tt_SymEnumerateSymbolsW64(HANDLE process, DWORD64 base,
         if (!p) return FALSE;
         module_info *m = module_at(p, base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-        load_symbols(*m);
+        load_symbols(p, *m);
         hits = m->syms;
     }
     for (const auto &s : hits) {
@@ -6156,7 +6231,7 @@ static WINAPI BOOL tt_SymEnumerateSymbolsW(HANDLE process, ULONG base,
         if (!p) return FALSE;
         module_info *m = module_at(p, (DWORD64)base);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-        load_symbols(*m);
+        load_symbols(p, *m);
         hits = m->syms;
     }
     for (const auto &s : hits) {
@@ -6742,7 +6817,7 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
         if (!p) return FALSE;
         module_info *m = module_at(p, in_base ? in_base : in_addr);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-        load_symbols(*m);
+        load_symbols(p, *m);
         if (m->syms.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
         idx = m->syms.size();
         if (in_index >= 1 && in_index <= m->syms.size()) {

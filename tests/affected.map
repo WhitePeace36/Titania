@@ -2924,3 +2924,6 @@ src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_1058_audit35_com_oleaut)\b
 tests/wave_1060_audit36_ntdll_reg.c ^wave_1060_audit36_ntdll_reg\b
 src/registry.cpp          ^wave_1060_audit36_ntdll_reg\b
 src/ntdll.cpp             ^wave_1060_audit36_ntdll_reg\b
+# wave_1067: dbghelp symbols from PDBs (S_PUB32, S_[GL]PROC32[_ID]), Abseil absl_symbolize_test
+tests/wave_1067_abseil_dbghelp_pdb.c ^wave_1067_abseil_dbghelp_pdb\b
+src/dbghelp.cpp           ^(dbghelp|wave_922|wave_1067_abseil_dbghelp_pdb)\b
