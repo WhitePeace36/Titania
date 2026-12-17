@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "merge_sort.h"
 #include <algorithm>
 #include <limits.h>
 #include <string.h>
@@ -191,8 +192,7 @@ static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
     if (!d || !cmp || d->count < 0) return FALSE;
     if (d->count <= 1) return TRUE;
     if (!d->ptrs) return FALSE;
-    std::stable_sort(d->ptrs, d->ptrs + d->count, [&](void *a, void *b) { return cmp(a, b, lp) < 0; });
-    return TRUE;
+    return tt::merge_sort(d->ptrs, (size_t)d->count, [&](void *a, void *b) { return cmp(a, b, lp) < 0; }) ? TRUE : FALSE;
 }
 static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp, LPARAM lp, UINT opts)
 {

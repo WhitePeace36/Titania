@@ -60,7 +60,7 @@ static LRESULT CALLBACK sub_self_remove(HWND h, UINT m, WPARAM w, LPARAM l, UINT
 
 typedef struct { int code, item, sub; UINT newst, oldst, changed; LPARAM lp; WORD vk; } note;
 static note notes[512]; static int nnotes;
-static int refuse_changing, quiet_delete_all, cd_mode, cd_items, ansi_parent, vista_dispinfo_write;
+static int refuse_changing, quiet_delete_all, cd_mode, cd_items, ansi_parent, vista_dispinfo_write, dispinfo_group;
 typedef struct {
     NMHDR hdr;
     UINT mask; int iItem, iSubItem; UINT state, stateMask;
@@ -91,6 +91,7 @@ static LRESULT CALLBACK lvparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         NMLVDISPINFOW *di = (NMLVDISPINFOW *)l;
         if (di->item.mask & LVIF_TEXT) swprintf(di->item.pszText, di->item.cchTextMax, L"%ls%d", di->item.iSubItem ? L"sub" : L"item", di->item.iItem);
         if (di->item.mask & LVIF_IMAGE) di->item.iImage = di->item.iItem % 3;
+        if ((di->item.mask & LVIF_GROUPID) && dispinfo_group) di->item.iGroupId = dispinfo_group;
         if (vista_dispinfo_write) {
             /* Audit 1.13: write all Vista+ LVITEMW fields; must not overflow comctl32's stack struct */
             NMLVDISPINFOW_VISTA *vdi = (NMLVDISPINFOW_VISTA *)l;
@@ -537,10 +538,13 @@ static void test_listview_groups(void)
     CHECK(pixel_of(lv, lab.left + 1, (lab.top + lab.bottom) / 2) == GetSysColor(COLOR_HIGHLIGHT));
     CHECK(pixel_of(lv, rh10.left + 100, rh10.bottom - 2) == RGB(255, 0, 0));
 
-    /* collapsing: the items and the group rect go, a click on a collapsible header toggles it */
+    /* collapsing: the items go, the group keeps its header (LVGGR_HEADER: "header only (collapsed group)"),
+     * a click on a collapsible header toggles it */
     s.mask = LVGF_STATE; s.stateMask = LVGS_COLLAPSED; s.state = LVGS_COLLAPSED;
     CHECK(ListView_SetGroupInfo(lv, 10, &s) == 10);
-    CHECK(!ListView_GetGroupRect(lv, 10, LVGGR_GROUP, &r) && !ListView_IsItemVisible(lv, 0) && ListView_IsItemVisible(lv, 1));
+    CHECK(ListView_GetGroupRect(lv, 10, LVGGR_HEADER, &r) && EqualRect(&r, &rh10));
+    CHECK(ListView_GetGroupRect(lv, 10, LVGGR_GROUP, &r) && r.top == rg10.top && r.bottom < rg10.bottom);
+    CHECK(!ListView_IsItemVisible(lv, 0) && ListView_IsItemVisible(lv, 1));
     ht.pt.y = (ir0.top + ir0.bottom) / 2;
     CHECK(ListView_HitTest(lv, &ht) != 0 && ListView_HitTest(lv, &ht) != 2);
     click_at(lv, 20, (rh10.top + rh10.bottom) / 2);
@@ -581,6 +585,145 @@ static void test_listview_groups(void)
     CHECK(ListView_RemoveAllGroups(lv) == 0 && ListView_GetGroupCount(lv) == 0 && item_group(lv, 0) == I_GROUPIDNONE && !ListView_HasGroup(lv, 10));
     CHECK(!ListView_GetGroupRect(lv, 10, LVGGR_GROUP, &r) && !ListView_IsItemVisible(lv, 0));   /* ungrouped items are not shown in group view */
     CHECK(ListView_EnableGroupView(lv, FALSE) == 1 && ListView_IsItemVisible(lv, 0));
+    DestroyWindow(lv);
+}
+static int CALLBACK group_destroy(int a, int b, void *data) { (void)data; if (IsWindow(reent_lv)) DestroyWindow(reent_lv); return a - b; }
+static int flaky;   /* -1, 0, 1 in turn whatever the pair: an inconsistent comparator must not make the sort run off its array */
+static int CALLBACK group_flaky(int a, int b, void *data) { (void)a; (void)b; (void)data; return flaky++ % 3 - 1; }
+static int CALLBACK item_flaky(LPARAM a, LPARAM b, LPARAM data) { (void)a; (void)b; (void)data; return flaky++ % 3 - 1; }
+static int CALLBACK dpa_flaky(void *a, void *b, LPARAM data) { (void)a; (void)b; (void)data; return flaky++ % 3 - 1; }
+static void add_group(HWND lv, int id)
+{
+    LVGROUP g; memset(&g, 0, sizeof g); g.cbSize = sizeof g; g.mask = LVGF_GROUPID | LVGF_HEADER; g.iGroupId = id; g.pszHeader = L"G";
+    CHECK(ListView_InsertGroup(lv, -1, &g) >= 0);
+}
+static int add_item(HWND lv, int at, int group)
+{
+    LVITEMW it = { LVIF_TEXT | LVIF_GROUPID | LVIF_PARAM }; it.iItem = at; it.pszText = L"x"; it.iGroupId = group; it.lParam = at;
+    return ListView_InsertItem(lv, &it);
+}
+static int focused(HWND lv) { return ListView_GetNextItem(lv, -1, LVNI_FOCUSED); }
+static void set_group_state(HWND lv, int id, UINT state)
+{
+    LVGROUP s; memset(&s, 0, sizeof s); s.cbSize = sizeof s; s.mask = LVGF_STATE; s.stateMask = LVGS_COLLAPSED; s.state = state;
+    CHECK(ListView_SetGroupInfo(lv, id, &s) == id);
+}
+/* group view: re-entrant and inconsistent comparators, the icon layouts, scrolling, keys, deleting, I_GROUPIDCALLBACK */
+static void test_listview_groups_more(void)
+{
+    RECT r, a, b;
+    /* a comparator that destroys the list view: FALSE / -1 and no crash */
+    HWND lv = make_lv(LVS_REPORT);
+    add_group(lv, 1); add_group(lv, 2); add_group(lv, 3);
+    reent_lv = lv;
+    CHECK(!ListView_SortGroups(lv, group_destroy, NULL) && !IsWindow(lv));
+    lv = make_lv(LVS_REPORT);
+    add_group(lv, 1);
+    reent_lv = lv;
+    LVINSERTGROUPSORTED is; memset(&is, 0, sizeof is);
+    is.pfnGroupCompare = group_destroy; is.lvGroup.cbSize = sizeof(LVGROUP); is.lvGroup.mask = LVGF_GROUPID; is.lvGroup.iGroupId = 2;
+    CHECK(ListView_InsertGroupSorted(lv, &is) == -1 && !IsWindow(lv));
+
+    /* inconsistent comparators: LVM_SORTGROUPS, LVM_SORTITEMS and DPA_Sort keep every element */
+    lv = make_lv(LVS_REPORT);
+    for (int k = 0; k < 64; k++) { add_group(lv, k); insert(lv, k, L"x", k); }
+    flaky = 0;
+    CHECK(ListView_SortGroups(lv, group_flaky, NULL) && ListView_GetGroupCount(lv) == 64);
+    int seen = 0; for (int k = 0; k < 64; k++) seen += ListView_HasGroup(lv, k) ? 1 : 0;
+    CHECK(seen == 64);
+    CHECK(ListView_SortItems(lv, item_flaky, 0) && ListView_GetItemCount(lv) == 64);
+    LPARAM sum = 0; for (int k = 0; k < 64; k++) { LVITEMW it = { LVIF_PARAM }; it.iItem = k; ListView_GetItem(lv, &it); sum += it.lParam; }
+    CHECK(sum == 64 * 63 / 2);
+    DestroyWindow(lv);
+    HDPA d = DPA_Create(8);
+    for (INT_PTR k = 1; k <= 64; k++) DPA_InsertPtr(d, DPA_APPEND, (void *)k);
+    CHECK(DPA_Sort(d, dpa_flaky, 0) && DPA_GetPtrCount(d) == 64);
+    sum = 0; for (int k = 0; k < 64; k++) sum += (LPARAM)DPA_GetPtr(d, k);
+    CHECK(sum == 64 * 65 / 2);
+    DPA_Destroy(d);
+
+    /* the icon and small icon layouts: a group's items in rows under its header */
+    lv = make_lv(LVS_ICON);
+    add_group(lv, 1); add_group(lv, 2);
+    for (int k = 0; k < 4; k++) add_item(lv, k, k < 2 ? 1 : 2);
+    CHECK(ListView_EnableGroupView(lv, TRUE) == 1);
+    static const DWORD views[2] = { LV_VIEW_ICON, LV_VIEW_SMALLICON };
+    for (int vi = 0; vi < 2; vi++) {
+        ListView_SetView(lv, views[vi]);
+        RECT h2, i1, i2;
+        CHECK(ListView_GetItemRect(lv, 0, &a, LVIR_BOUNDS) && ListView_GetItemRect(lv, 1, &i1, LVIR_BOUNDS) && ListView_GetItemRect(lv, 2, &i2, LVIR_BOUNDS));
+        CHECK(ListView_GetGroupRect(lv, 2, LVGGR_HEADER, &h2) && ListView_GetGroupRect(lv, 1, LVGGR_HEADER, &b));
+        CHECK(a.top == b.bottom && i1.top == a.top && i1.left >= a.right);   /* side by side */
+        CHECK(h2.top >= a.bottom && i2.top == h2.bottom && i2.left == a.left);
+        CHECK(ListView_GetItemRect(lv, 2, &r, LVIR_LABEL));
+        LVHITTESTINFO ht = { { (r.left + r.right) / 2, (r.top + r.bottom) / 2 } };
+        CHECK(ListView_HitTest(lv, &ht) == 2);
+    }
+    DestroyWindow(lv);
+
+    /* scrolling a grouped report view by pixels: lines, the wheel, the ends; a fill defers its scroll bars */
+    lv = make_lv(LVS_REPORT);
+    LVCOLUMNW col = { LVCF_WIDTH }; col.cx = 150;
+    ListView_InsertColumn(lv, 0, &col);
+    add_group(lv, 1); add_group(lv, 2);
+    CHECK(ListView_EnableGroupView(lv, TRUE) == 1);
+    for (int k = 0; k < 100; k++) CHECK(add_item(lv, k, k < 50 ? 1 : 2) == k);
+    RECT a0, hd, hw;
+    CHECK(ListView_GetItemRect(lv, 0, &a0, LVIR_BOUNDS) && ListView_GetGroupRect(lv, 1, LVGGR_HEADER, &hd));
+    int rh = a0.bottom - a0.top, gh = hd.bottom - hd.top;
+    SendMessageW(lv, WM_VSCROLL, SB_LINEDOWN, 0);
+    CHECK(ListView_GetItemRect(lv, 0, &r, LVIR_BOUNDS) && r.top == a0.top - rh);
+    SCROLLINFO si = { sizeof si, SIF_ALL };
+    CHECK(GetScrollInfo(lv, SB_VERT, &si) && si.nPos == rh && si.nMax + 1 == 2 * gh + 100 * rh);
+    SendMessageW(lv, WM_MOUSEWHEEL, MAKEWPARAM(0, (WORD)-WHEEL_DELTA), 0);
+    CHECK(ListView_GetItemRect(lv, 0, &r, LVIR_BOUNDS) && r.top == a0.top - 4 * rh);
+    GetWindowRect(ListView_GetHeader(lv), &hw);
+    LVHITTESTINFO ht = { { 10, (hw.bottom - hw.top) / 2 } };
+    CHECK(ListView_SubItemHitTest(lv, &ht) == -1 && ht.flags == LVHT_NOWHERE);   /* a row scrolled under the column header */
+    SendMessageW(lv, WM_VSCROLL, SB_BOTTOM, 0);
+    CHECK(ListView_IsItemVisible(lv, 99) && !ListView_IsItemVisible(lv, 0));
+    SendMessageW(lv, WM_VSCROLL, SB_TOP, 0);
+    CHECK(ListView_GetItemRect(lv, 0, &r, LVIR_BOUNDS) && EqualRect(&r, &a0) && ListView_GetTopIndex(lv) == 0);
+    CHECK(ListView_EnsureVisible(lv, 70, FALSE) && ListView_IsItemVisible(lv, 70) && ListView_GetTopIndex(lv) > 0);
+    DestroyWindow(lv);
+
+    /* keys move over the shown items in display order, across groups: 0 2 4 | 1 3 5 */
+    lv = make_lv(LVS_REPORT);
+    ListView_InsertColumn(lv, 0, &col);
+    add_group(lv, 10); add_group(lv, 20);
+    CHECK(ListView_EnableGroupView(lv, TRUE) == 1);
+    for (int k = 0; k < 6; k++) add_item(lv, k, k % 2 ? 20 : 10);
+    SetFocus(lv);
+    ListView_SetItemState(lv, 4, LVIS_FOCUSED | LVIS_SELECTED, LVIS_FOCUSED | LVIS_SELECTED);
+    SendMessageW(lv, WM_KEYDOWN, VK_DOWN, 0); CHECK(focused(lv) == 1);
+    SendMessageW(lv, WM_KEYDOWN, VK_UP, 0); CHECK(focused(lv) == 4);
+    SendMessageW(lv, WM_KEYDOWN, VK_END, 0); CHECK(focused(lv) == 5);
+    SendMessageW(lv, WM_KEYDOWN, VK_HOME, 0); CHECK(focused(lv) == 0);
+    SendMessageW(lv, WM_KEYDOWN, VK_NEXT, 0); CHECK(focused(lv) == 5);
+    SendMessageW(lv, WM_KEYDOWN, VK_PRIOR, 0); CHECK(focused(lv) == 0);
+    set_group_state(lv, 10, LVGS_COLLAPSED);   /* the focus is hidden now: keys start at the shown ends */
+    SendMessageW(lv, WM_KEYDOWN, VK_DOWN, 0); CHECK(focused(lv) == 1);
+    SendMessageW(lv, WM_KEYDOWN, VK_UP, 0); CHECK(focused(lv) == 1);
+    SendMessageW(lv, WM_KEYDOWN, VK_END, 0); CHECK(focused(lv) == 5);
+    SendMessageW(lv, WM_KEYDOWN, VK_HOME, 0); CHECK(focused(lv) == 1);
+    set_group_state(lv, 10, 0);
+
+    /* deleting while grouped: the counts, the first item and the group rect follow */
+    LVGROUP q; memset(&q, 0, sizeof q); q.cbSize = sizeof q; q.mask = LVGF_ITEMS;
+    CHECK(ListView_GetItemRect(lv, 0, &a, LVIR_BOUNDS) && ListView_GetGroupRect(lv, 20, LVGGR_GROUP, &b));
+    rh = a.bottom - a.top;
+    CHECK(ListView_DeleteItem(lv, 1));   /* 0 1 3 | 2 4 */
+    CHECK(ListView_GetGroupInfo(lv, 20, &q) == 20 && q.cItems == 2 && q.iFirstItem == 2);
+    CHECK(ListView_GetGroupRect(lv, 20, LVGGR_GROUP, &r) && r.top == b.top && r.bottom == b.bottom - rh);
+    CHECK(ListView_DeleteItem(lv, 2) && ListView_DeleteItem(lv, 3) && !ListView_GetGroupRect(lv, 20, LVGGR_GROUP, &r));   /* empty: not shown */
+
+    /* I_GROUPIDCALLBACK: the parent names the group through LVN_GETDISPINFO (LVIF_GROUPID) */
+    dispinfo_group = 20;
+    LVITEMW it = { LVIF_TEXT | LVIF_GROUPID }; it.iItem = 3; it.pszText = L"cb"; it.iGroupId = I_GROUPIDCALLBACK;
+    CHECK(ListView_InsertItem(lv, &it) == 3 && item_group(lv, 3) == I_GROUPIDCALLBACK);
+    CHECK(ListView_IsItemVisible(lv, 3) && ListView_GetItemRect(lv, 3, &a, LVIR_BOUNDS) && ListView_GetGroupRect(lv, 20, LVGGR_GROUP, &r) && a.bottom == r.bottom);
+    dispinfo_group = 0;   /* no answer: no group */
+    CHECK(insert(lv, 4, L"plain", 0) == 4 && !ListView_IsItemVisible(lv, 3) && !ListView_GetGroupRect(lv, 20, LVGGR_GROUP, &r));
     DestroyWindow(lv);
 }
 static void test_listview_more(void)
@@ -2949,6 +3092,7 @@ int main(void)
     test_listview_report();
     test_listview_more();
     test_listview_groups();
+    test_listview_groups_more();
     /* Audit 1.13 (Vista+ LVN_GETDISPINFOW stack safety) + Audit 2.3 (WM_SETREDRAW(FALSE) bulk insert in LVS_SMALLICON) */
     {
         HWND blv = make_lv(LVS_SMALLICON);

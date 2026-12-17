@@ -24,6 +24,7 @@
  */
 #include "ui.h"
 #include "controls_ref.h"
+#include "merge_sort.h"
 #include <algorithm>
 #include <unordered_set>
 #include <vector>
@@ -544,10 +545,10 @@ void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
             std::vector<std::pair<node *, LPARAM>> pairs;
             pairs.reserve(snap.size());
             for (node *k : snap) pairs.push_back({ k, k->lparam });
-            std::stable_sort(pairs.begin(), pairs.end(), [&](const auto &a, const auto &b) {
+            bool ok = tt::merge_sort(pairs.data(), pairs.size(), [&](const auto &a, const auto &b) {
                 return t->dead ? false : cmp(a.second, b.second, data) < 0;
             });
-            if (t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
+            if (!ok || t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
             ordered.reserve(pairs.size());
             for (const auto &pr : pairs) ordered.push_back(pr.first);
         } else {

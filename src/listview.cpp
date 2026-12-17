@@ -24,6 +24,7 @@
 #include "ui.h"
 #include "nls.h"
 #include "controls_ref.h"
+#include "merge_sort.h"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -441,8 +442,8 @@ struct lv_sub { std::u16string text; bool cb = false; int image = 0; };
 struct lv_item { std::u16string text; bool cb = false; int image = 0; LPARAM lparam = 0; UINT state = 0; int indent = 0; int group = I_GROUPIDNONE; std::vector<lv_sub> subs; POINT pos = { 0, 0 }; bool placed = false; };
 struct lv_group { int id = 0; UINT state = 0, align = 0; int title_image = -1, ext_image = -1; std::u16string header, footer, subtitle, task, desc_top, desc_bottom; };
 /* the group view layout in document coordinates: empty rects for items and groups not shown; for report
- * views only the rows (top, bottom) count, the columns give x */
-struct lv_layout { std::vector<RECT> item, group; int key[5] = {}; };
+ * views only the rows (top, bottom) count, the columns give x. order: the shown items top to bottom. */
+struct lv_layout { std::vector<RECT> item, group; std::vector<int> order; int key[5] = {}; };
 struct lv_col { std::u16string text; int fmt = 0, cx = 0, sub = 0, image = -1; };
 struct listview : tt::ctl_base {
     HWND hwnd, header = nullptr;
@@ -479,10 +480,10 @@ void redraw(listview *v) { if (v->redraw) invalidate(v->hwnd); }
 
 LRESULT lv_notify(listview *v, NMHDR_ *nm, int code) { return notify(v->hwnd, nm, (UINT)code); }
 /* LVN_GETDISPINFO for the parts of an item the parent keeps (text, image, state) */
-void dispinfo(listview *v, int i, int sub, UINT mask, std::u16string *text, int *image, UINT *state, int *indent)
+void dispinfo(listview *v, int i, int sub, UINT mask, std::u16string *text, int *image, UINT *state, int *indent, int *group = nullptr)
 {
     NMLVDISPINFOW_ di = {};
-    di.item.mask = mask; di.item.iItem = i; di.item.iSubItem = sub;
+    di.item.mask = mask; di.item.iItem = i; di.item.iSubItem = sub; di.item.iGroupId = I_GROUPIDNONE;   /* no answer: no group */
     di.item.lParam = !owner_data(v) && valid(v, i) ? v->items[(size_t)i].lparam : 0;
     di.item.stateMask = v->cbmask;
     WCHAR wbuf[260]; char abuf[260];
@@ -494,6 +495,7 @@ void dispinfo(listview *v, int i, int sub, UINT mask, std::u16string *text, int 
     if ((mask & LVIF_IMAGE) && image) *image = di.item.iImage;
     if ((mask & LVIF_STATE) && state) *state = di.item.state;
     if ((mask & LVIF_INDENT) && indent) *indent = di.item.iIndent;
+    if ((mask & LVIF_GROUPID) && group) *group = di.item.iGroupId;
 }
 std::u16string item_text(listview *v, int i, int sub)
 {
@@ -608,20 +610,30 @@ const lv_layout &glayout(listview *v)
     int key[5] = { vw, (int)cell.cx, (int)cell.cy, vw == LV_REPORT ? 0 : (int)c.right, hh };
     size_t n = v->items.size(), ng = v->groups.size();
     if (!v->gl_dirty && L.item.size() == n && L.group.size() == ng && !memcmp(key, L.key, sizeof key)) return L;
+    /* a change the callbacks below make marks it dirty again; a layout query from them sees an empty one */
     memcpy(L.key, key, sizeof key); v->gl_dirty = false;
-    L.item.assign(n, RECT{}); L.group.assign(ng, RECT{});
+    L.item.assign(n, RECT{}); L.group.assign(ng, RECT{}); L.order.clear();
+    /* I_GROUPIDCALLBACK: the parent names the group (LVN_GETDISPINFO, LVIF_GROUPID) */
+    std::vector<int> grp(n);
+    for (size_t k = 0; k < n && k < v->items.size(); k++) {
+        grp[k] = v->items[k].group;
+        if (grp[k] == I_GROUPIDCALLBACK) { dispinfo(v, (int)k, 0, LVIF_GROUPID, nullptr, nullptr, nullptr, nullptr, &grp[k]); if (v->dead) return L; }
+    }
+    n = v->items.size(); ng = v->groups.size(); grp.resize(n, I_GROUPIDNONE);
+    L.item.assign(n, RECT{}); L.group.assign(ng, RECT{}); L.order.clear();
     /* bucket the items by group (in item order) through the ids sorted once */
     std::vector<std::pair<int, int>> ids(ng);
     for (size_t g = 0; g < ng; g++) ids[g] = { v->groups[g].id, (int)g };
     std::sort(ids.begin(), ids.end());
     std::vector<int> gi(n, -1), start(ng + 1, 0);
     for (size_t k = 0; k < n; k++) {
-        auto it = std::lower_bound(ids.begin(), ids.end(), std::make_pair(v->items[k].group, -1));
-        if (it != ids.end() && it->first == v->items[k].group) { gi[k] = it->second; start[(size_t)it->second + 1]++; }
+        auto it = std::lower_bound(ids.begin(), ids.end(), std::make_pair(grp[k], -1));
+        if (it != ids.end() && it->first == grp[k]) { gi[k] = it->second; start[(size_t)it->second + 1]++; }
     }
     for (size_t g = 0; g < ng; g++) start[g + 1] += start[g];
     std::vector<int> order((size_t)start[ng]), fill(start.begin(), start.end() - 1);
     for (size_t k = 0; k < n; k++) if (gi[k] >= 0) order[(size_t)fill[(size_t)gi[k]]++] = (int)k;
+    L.order.reserve(order.size());
     int per = cell.cx > 0 && c.right / cell.cx > 0 ? (int)(c.right / cell.cx) : 1, y = 0;
     for (size_t g = 0; g < ng; g++) {
         const lv_group &gr = v->groups[g];
@@ -632,6 +644,7 @@ const lv_layout &glayout(listview *v)
             for (int j = 0; j < num; j++) {
                 int x = vw == LV_REPORT ? 0 : (j % per) * cell.cx, yy = y + (vw == LV_REPORT ? j : j / per) * cell.cy;
                 L.item[(size_t)order[(size_t)(first + j)]] = { x, yy, x + cell.cx, yy + cell.cy };
+                L.order.push_back(order[(size_t)(first + j)]);
             }
             y += (vw == LV_REPORT ? num : (num + per - 1) / per) * cell.cy;
         }
@@ -641,6 +654,17 @@ const lv_layout &glayout(listview *v)
 }
 /* the document's height in group view */
 int glayout_h(const lv_layout &L) { int h = 0; for (const RECT &r : L.group) if (r.bottom > h) h = r.bottom; return h; }
+/* the shown items whose rows cross client y0..y1, top to bottom: a binary search, then only those rows */
+std::vector<int> gvisible(listview *v, int y0, int y1)
+{
+    std::vector<int> out;
+    const lv_layout &L = glayout(v);
+    if (v->dead) return out;
+    int dy = header_height(v) - v->yoff;
+    auto it = std::partition_point(L.order.begin(), L.order.end(), [&](int i) { return L.item[(size_t)i].bottom + dy <= y0; });
+    for (; it != L.order.end() && L.item[(size_t)*it].top + dy < y1; ++it) out.push_back(*it);
+    return out;
+}
 /* a group's whole band (header and items) in client coordinates; false when it is not shown */
 bool group_band(listview *v, int gi, RECT *out)
 {
@@ -729,8 +753,9 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub, bool subitem_msg = fal
         int hh = header_height(v), rh = row_height(v), n = count(v);
         int dy = pt.y - hh, row = -1;
         *sub = col;
-        if (grouped(v)) {   /* the rows of shown items */
-            for (int i = 0; i < n && row < 0; i++) { RECT b = bounds(v, i); if (v->dead) break; if (pt.y >= b.top && pt.y < b.bottom) row = i; }
+        if (grouped(v)) {   /* the row of a shown item; none under the column header */
+            std::vector<int> on = dy < 0 ? std::vector<int>() : gvisible(v, pt.y, pt.y + 1);
+            if (!on.empty()) row = on[0];
             n = count(v);
         } else if (dy < 0) {
             int above = dy / rh;
@@ -762,8 +787,13 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub, bool subitem_msg = fal
     if (pt.x >= c.right) *flags |= LVHT_TORIGHT;
     if (*flags) return -1;
     int n = count(v), first = 0, last = n;
-    if (view(v) == LV_REPORT && !grouped(v)) { int rh = row_height(v); first = v->top + (pt.y - header_height(v)) / rh; last = first + 1; if (first >= n) first = last = n; }
-    for (int i = first; i < last && i < n; i++) {
+    bool grp = grouped(v);
+    std::vector<int> on;   /* group view: the shown items on pt's row */
+    if (grp) { on = gvisible(v, pt.y, pt.y + 1); last = (int)on.size(); }
+    else if (view(v) == LV_REPORT) { int rh = row_height(v); first = v->top + (pt.y - header_height(v)) / rh; last = first + 1; if (first >= n) first = last = n; }
+    for (int k = first; k < last && (grp || k < n); k++) {
+        int i = grp ? on[(size_t)k] : k;
+        if (!valid(v, i)) break;
         RECT b = bounds(v, i);
         if (!pt_in(b, pt)) continue;
         RECT st = { part(v, i, 1).left - state_w(v), b.top, part(v, i, 1).left, b.bottom };
@@ -800,7 +830,9 @@ int per_page(listview *v)
 void update_scroll(listview *v)
 {
     if (v->in_scroll || (lv_style(v) & LVS_NOSCROLL)) return;
-    if (!v->redraw) { v->scroll_dirty = true; return; }
+    /* without redraw, or after a group view change (a whole relayout, O(n)), the bars wait for flush_scroll:
+     * filling a grouped list stays O(1) per item */
+    if (!v->redraw || (grouped(v) && v->gl_dirty)) { v->scroll_dirty = true; return; }
     v->scroll_dirty = false;
     v->in_scroll = true;
     UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
@@ -865,6 +897,13 @@ void update_scroll(listview *v)
     SetScrollInfo_(v->hwnd, 0 /* SB_HORZ */, &hs, TRUE);
     v->in_scroll = false;
 }
+/* the deferred scroll bars, before a paint or a scroll reads them */
+void flush_scroll(listview *v)
+{
+    if (!v->scroll_dirty || !v->redraw) return;
+    if (grouped(v)) glayout(v);
+    if (!v->dead) update_scroll(v);
+}
 void layout_header(listview *v)
 {
     if (!v->header) return;
@@ -886,6 +925,7 @@ void scroll_to(listview *v, int top, int xoff, int yoff)
     if (top == v->top && xoff == v->xoff && yoff == v->yoff) return;
     bool hx = xoff != v->xoff;
     v->top = top; v->xoff = xoff; v->yoff = yoff;
+    if (grouped(v)) { glayout(v); if (v->dead) return; }   /* a fresh layout: update_scroll clamps now, not at the next paint */
     update_scroll(v);
     if (hx) layout_header(v);
     redraw(v);
@@ -1451,12 +1491,13 @@ void paint_groups(listview *v, gdi &g, const RECT &c)
 {
     COLORREF col = (v->gm.mask & LVGMF_TEXTCOLOR) ? v->gm.crHeader : syscolor(26 /* COLOR_HOTLIGHT */);
     int hh = group_header_h(v);
-    for (int k = 0; k < (int)v->groups.size(); k++) {
-        RECT b;
-        if (!group_band(v, k, &b)) { if (v->dead) return; continue; }
-        const lv_group &gr = v->groups[(size_t)k];
-        b.bottom = b.top + hh;
-        if ((gr.state & LVGS_NOHEADER) || b.bottom <= c.top || b.top >= c.bottom) continue;
+    const lv_layout &L = glayout(v);   /* once: the loop below only reads it */
+    if (v->dead) return;
+    int dy = header_height(v) - v->yoff, w = group_w(v);
+    for (size_t k = 0; k < v->groups.size() && k < L.group.size(); k++) {
+        const lv_group &gr = v->groups[k];
+        RECT b = { -v->xoff, L.group[k].top + dy, w - v->xoff, L.group[k].top + dy + hh };
+        if (L.group[k].bottom <= L.group[k].top || (gr.state & LVGS_NOHEADER) || b.bottom <= c.top || b.top >= c.bottom) continue;
         UINT al = 0x20 | 0x4 | 0x800 | 0x8000;   /* DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS */
         if (gr.align & 2 /* LVGA_HEADER_CENTER */) al |= 0x1; else if (gr.align & 4 /* LVGA_HEADER_RIGHT */) al |= 0x2;
         g.fg(col);
@@ -1480,11 +1521,18 @@ void paint(listview *v, HDC dc, bool erase_bk = true)
     if (!(r & 4 /* CDRF_SKIPDEFAULT */)) {
         int n = count(v), first = 0, last = n;
         bool grp = grouped(v);
-        if (grp) { paint_groups(v, g, c); if (v->dead) { g.mode(old_bk_mode); g.select(of); return; } }
+        std::vector<int> shown;   /* group view: only the rows in the client area */
+        if (grp) {
+            paint_groups(v, g, c);
+            if (!v->dead) shown = gvisible(v, c.top, c.bottom);
+            if (v->dead) { g.mode(old_bk_mode); g.select(of); return; }
+            last = (int)shown.size();
+        }
         else if (view(v) == LV_REPORT) { first = v->top; last = v->top + per_page(v) + 1; }
         else if (view(v) == LV_LIST) { int rows = rows_per_column(v); first = v->top * rows; last = first + per_page(v) + rows; }
         if (last > n) last = n;
-        for (int i = first; i < last; i++) {
+        for (int k = first; k < last; k++) {
+            int i = grp ? shown[(size_t)k] : k;
             if (v->dead || !valid(v, i)) break;
             RECT b = bounds(v, i);
             if (v->dead || !valid(v, i)) break;
@@ -1602,6 +1650,28 @@ bool mark_rect(listview *v, RECT *out)
     else { int x = after ? b.right : b.left; *out = { x - 1, b.top, x + 1, b.bottom }; }
     return true;
 }
+/* group view: Home, End, PageUp, PageDown (and Up, Down in report view) move over the shown items only.
+ * The new item, -1 for none, -2 for a key this does not handle. */
+int group_key(listview *v, WPARAM vk, int cur, int pp)
+{
+    bool ud = vk == 0x26 || vk == 0x28;
+    if (!ud && vk != 0x24 && vk != 0x23 && vk != 0x21 && vk != 0x22) return -2;
+    const lv_layout &L = glayout(v);
+    if (v->dead || L.order.empty()) return -1;
+    size_t last = L.order.size() - 1, p = (size_t)(std::find(L.order.begin(), L.order.end(), cur) - L.order.begin()), k;
+    if (p > last) return L.order[vk == 0x23 ? last : 0];   /* no focus, or it is not shown: from the ends */
+    if (ud && view(v) != LV_REPORT) return -2;             /* icon views: by position */
+    size_t step = view(v) == LV_REPORT && pp > 1 ? (size_t)pp - 1 : (size_t)pp;
+    switch (vk) {
+    case 0x24: k = 0; break;                                   /* VK_HOME */
+    case 0x23: k = last; break;                                /* VK_END */
+    case 0x26: k = p ? p - 1 : 0; break;                       /* VK_UP */
+    case 0x28: k = p < last ? p + 1 : last; break;             /* VK_DOWN */
+    case 0x21: k = p > step ? p - step : 0; break;             /* VK_PRIOR */
+    default: k = last - p > step ? p + step : last; break;     /* VK_NEXT */
+    }
+    return L.order[k];
+}
 void key(listview *v, WPARAM vk)
 {
     NMLVKEYDOWN_ kd = {}; kd.wVKey = (WORD)vk;
@@ -1615,7 +1685,10 @@ void key(listview *v, WPARAM vk)
     bool multi = !(lv_style(v) & LVS_SINGLESEL), ctrl = key_down(0x11), shift = key_down(0x10);
     int vw = view(v);
     bool rows = (vw == LV_REPORT && !grouped(v)) || vw == LV_LIST;   /* group view moves by position */
-    switch (vk) {
+    int gk = grouped(v) ? group_key(v, vk, cur, pp) : -2;
+    if (v->dead || gk == -1) return;
+    if (gk >= 0) nw = gk;
+    else switch (vk) {
     case 0x26: nw = cur < 0 ? 0 : (rows ? cur - 1 : next_item(v, cur, 0x100)); if (nw < 0) nw = cur; break;   /* VK_UP */
     case 0x28: nw = cur < 0 ? 0 : (rows ? cur + 1 : next_item(v, cur, 0x200)); if (nw < 0) nw = cur; break;   /* VK_DOWN */
     case 0x25: if (vw == LV_REPORT) { scroll_to(v, v->top, v->xoff - 20, v->yoff); return; } nw = cur < 0 ? 0 : (vw == LV_LIST ? cur - rows_per_column(v) : next_item(v, cur, 0x400)); break;
@@ -1679,11 +1752,11 @@ bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
     std::vector<int> idx(v->items.size());
     for (size_t k = 0; k < idx.size(); k++) idx[k] = (int)k;
     /* the items stay where they are while the callback runs: LVM_SORTITEMSEX passes their indices */
-    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
+    bool ok = tt::merge_sort(idx.data(), idx.size(), [&](int a, int b) {
         if (v->dead || (size_t)a >= v->items.size() || (size_t)b >= v->items.size()) return a < b;
         return by_index ? cmp((LPARAM)a, (LPARAM)b, data) < 0 : cmp(v->items[(size_t)a].lparam, v->items[(size_t)b].lparam, data) < 0;
     });
-    if (v->dead || idx.size() != v->items.size()) return false;
+    if (!ok || v->dead || idx.size() != v->items.size()) return false;
     std::vector<lv_item> sorted; sorted.reserve(idx.size());
     for (int k : idx) sorted.push_back(std::move(v->items[(size_t)k]));
     v->items.swap(sorted);
@@ -1808,8 +1881,8 @@ bool sort_groups(listview *v, group_compare_t cmp, void *data)
     if (!cmp) return false;
     std::vector<int> ids;
     for (const lv_group &g : v->groups) ids.push_back(g.id);
-    std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return !v->dead && cmp(a, b, data) < 0; });
-    if (v->dead) return false;
+    bool ok = tt::merge_sort(ids.data(), ids.size(), [&](int a, int b) { return !v->dead && cmp(a, b, data) < 0; });
+    if (!ok || v->dead) return false;
     /* the callbacks may have added or removed groups: the survivors in sorted order, new ones after them */
     std::vector<lv_group> out;
     out.reserve(v->groups.size());
@@ -1819,12 +1892,12 @@ bool sort_groups(listview *v, group_compare_t cmp, void *data)
     groups_changed(v);
     return true;
 }
-/* LVM_GETGROUPRECT: LVGGR_GROUP (0), LVGGR_HEADER (1), LVGGR_LABEL (2); collapsed groups have none */
+/* LVM_GETGROUPRECT: LVGGR_GROUP (0), LVGGR_HEADER (1), LVGGR_LABEL (2); a collapsed group is only its header */
 bool group_rect(listview *v, int id, int type, RECT *out)
 {
     int gi = group_index(v, id);
     RECT b;
-    if (gi < 0 || (v->groups[(size_t)gi].state & LVGS_COLLAPSED) || !group_band(v, gi, &b)) return false;
+    if (gi < 0 || !group_band(v, gi, &b)) return false;
     if (group_index(v, id) != gi) return false;   /* the layout called back and changed the groups */
     const lv_group &gr = v->groups[(size_t)gi];
     int hh = (gr.state & LVGS_NOHEADER) ? 0 : group_header_h(v);
@@ -1873,8 +1946,8 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return defproc(h, m, wp, lp);
     }
     case 0x0082: { tt::ctl_detach<listview>(h); delete_all(v, true); return defproc(h, m, wp, lp); }
-    case 0x000F: { if (wp) { paint(v, (HDC)wp); return 0; } painter p(h); if (p.dc) paint(v, p.dc); return 0; }
-    case 0x0318: { if (wp) paint(v, (HDC)wp, false); return 0; }                               /* WM_PRINTCLIENT */
+    case 0x000F: { flush_scroll(v); if (v->dead) return 0; if (wp) { paint(v, (HDC)wp); return 0; } painter p(h); if (p.dc) paint(v, p.dc); return 0; }
+    case 0x0318: { flush_scroll(v); if (wp && !v->dead) paint(v, (HDC)wp, false); return 0; }   /* WM_PRINTCLIENT */
     case 0x0014: return 1;
     case 0x0005: layout_header(v); update_scroll(v); redraw(v); return 0;   /* WM_SIZE */
     case 0x007D: {                                                          /* WM_STYLECHANGED */
@@ -1962,6 +2035,8 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0114: case 0x0115: {   /* WM_HSCROLL, WM_VSCROLL */
         UI("user32", GetScrollInfo, BOOL (WINAPI *)(HWND, int, SCROLLINFO_ *));
+        flush_scroll(v);
+        if (v->dead) return 0;
         bool vert = m == 0x0115;
         SCROLLINFO_ si = { sizeof si, 0x17, 0, 0, 0, 0, 0 };
         GetScrollInfo_(h, vert ? 1 : 0, &si);
@@ -2172,8 +2247,9 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1027:                                                                               /* LVM_GETTOPINDEX */
         if (grouped(v)) {   /* the first shown item below the column header */
             if (view(v) != LV_REPORT) return 0;
-            for (int i = 0, t = header_height(v); i < count(v); i++) { RECT b = bounds(v, i); if (v->dead) return 0; if (b.bottom > b.top && b.bottom > t) return i; }
-            return 0;
+            RECT c; client_rect(h, &c);
+            std::vector<int> on = gvisible(v, header_height(v), c.bottom);
+            return on.empty() ? 0 : on[0];
         }
         return view(v) == LV_REPORT ? v->top : view(v) == LV_LIST ? v->top * rows_per_column(v) : 0;
     case 0x1028: return per_page(v);                                                           /* LVM_GETCOUNTPERPAGE */
