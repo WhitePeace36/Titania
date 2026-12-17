@@ -3036,3 +3036,7 @@ src/security_access.cpp   ^wave_1066_sweep85_86_core\b
 src/security_sd.cpp       ^wave_1066_sweep85_86_core\b
 src/kernel32_ext.cpp      ^wave_1066_sweep85_86_core\b
 src/wer.cpp               ^wave_1066_sweep85_86_core\b
+# wave_1084: real MDI (MDICLIENT, DefFrameProc, DefMDIChildProc, TranslateMDISysAccel) and SetMenu on a child window
+tests/wave_1084_user32_mdi_menu.c ^wave_1084_user32_mdi_menu\b
+src/controls.cpp          ^(user32ext|user32_585|codepage|wlhints|wave_1084_user32_mdi_menu)\b
+src/menu.cpp              ^(user32ext|nonclient|user32_585|wave_1084_user32_mdi_menu)\b

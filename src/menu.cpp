@@ -904,6 +904,9 @@ static WINAPI BOOL tt_SetMenu(HWND h, HMENU m)
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     MenuRef mm = m ? get_menu(m) : MenuRef{};
     if (m && !mm) { tt_set_last_error(1401); return FALSE; }
+    /* a child has no menu bar: its menu slot is its control ID, which SetMenu must not overwrite (Windows: WS_POPUP
+     * makes it a popup again; Wine user32:win test_SetMenu) */
+    if (tt_is_child_style(w->style)) { tt_set_last_error(1436 /* ERROR_CHILD_WINDOW_MENU */); return FALSE; }
     w->menu = m;
     win_menu_set(h, mm.get());
     tt_window_frame_changed(h);   /* the menu bar takes (or leaves) its place above the client area */
