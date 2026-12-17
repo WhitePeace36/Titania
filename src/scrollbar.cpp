@@ -616,6 +616,8 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     RECT box;
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (GetClipBox_(dc, &box) == 0 /* ERROR */) return FALSE;
+    if (box.left > box.right) std::swap(box.left, box.right);
+    if (box.top > box.bottom) std::swap(box.top, box.bottom);
     RECT src = scroll ? *scroll : box, cl = clip ? *clip : src;
     RECT moved; if (!IntersectRect_(&moved, &src, &cl)) moved = {};
     RECT dst = { moved.left + dx, moved.top + dy, moved.right + dx, moved.bottom + dy };
