@@ -975,7 +975,7 @@ static CDECL float tt_m_rintf(float x)
     return copysignf((float)r, x);
 }
 M2F(powf) M2F(atan2f) M2F(fmodf) M2F(hypotf) M2F(fminf) M2F(fmaxf) M2F(copysignf)
-static CDECL double tt_ldexp(double x, int e)
+static CDECL double ucrt_ldexp(double x, int e)
 {
     int saved = errno;
     double r = ldexp(x, e);
@@ -983,8 +983,21 @@ static CDECL double tt_ldexp(double x, int e)
     if (x != 0.0 && isfinite(x) && r == 0.0) return crt_math_error(4 /* _UNDERFLOW */, "ldexp", x, (double)e, r, saved);
     return r;
 }
-static CDECL double tt_frexp(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
-static CDECL double tt_modf(double x, double *i) { return modf(x, i); }
+/* msvcrt.dll's ldexp (and _scalb): a NaN is a domain error (EDOM, _matherr); the UCRT's passes it quietly (Win11 26100) */
+static CDECL double tt_ldexp(double x, int e) { return isnan(x) ? crt_math_error(1 /* _DOMAIN */, "ldexp", x, (double)e, x, errno) : ucrt_ldexp(x, e); }
+static CDECL double ucrt_frexp(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
+/* msvcrt.dll's frexp: -0 gives +0, an infinity the x86 default NaN (Win11 26100: frexp(-Inf) 0xFFF8..., exponent -1) */
+static CDECL double tt_frexp(double x, int *e) { return ucrt_frexp(x == 0.0 ? 0.0 : isinf(x) ? -(double)NAN : x, e); }
+static CDECL double ucrt_modf(double x, double *i) { return modf(x, i); }
+/* x64 msvcrt.dll subtracts the integral part: a negative integral x has a +0 fraction (Win11 26100: modf(-1) +0; x86
+ * and the UCRT keep the sign) */
+static CDECL double tt_modf(double x, double *i)
+{
+#ifdef __x86_64__
+    if (isfinite(x) && fabs(x) >= 1.0) { double ip = trunc(x); *i = ip; return x - ip; }
+#endif
+    return ucrt_modf(x, i);
+}
 static CDECL float tt_modff(float x, float *i) { return modff(x, i); }
 static CDECL float tt_ldexpf(float x, int e)
 {
@@ -1033,17 +1046,29 @@ static CDECL int tt__set_FMA3_enable(int flag)
 #endif
 static CDECL double tt_fma(double a, double b, double c) { X87LibmPrecision p; return p.out(fma(p.in(a), p.in(b), p.in(c))); }
 static CDECL float tt_fmaf(float a, float b, float c) { X87LibmPrecision p; return p.out(fmaf(p.in(a), p.in(b), p.in(c))); }
-static CDECL LONG tt_lround(double x) { return (LONG)lround(x); }
-static CDECL LONG tt_lrint(double x) { return (LONG)lrint(x); }
-static CDECL long long tt_llround(double x) { return llround(x); }
-static CDECL long long tt_llrint(double x) { return llrint(x); }
-static CDECL LONG tt_lroundf(float x) { return (LONG)lroundf(x); }
-static CDECL LONG tt_lrintf(float x) { return (LONG)lrintf(x); }
+/* the UCRT's lrint/lround family: NaN, an infinity or a value outside the type gives 0 (Win11 26100, x86 and x64:
+ * lrint(DBL_MAX), lrint(-Inf), lrint(NaN) 0; the host's give the type's minimum, or its low bits for a long on x64) */
+static LONG crt_long_or_0(double r) { return r >= -2147483648.0 && r <= 2147483647.0 ? (LONG)r : 0; }
+static long long crt_llong_or_0(double r) { return r >= -9223372036854775808.0 && r < 9223372036854775808.0 ? (long long)r : 0; }
+static CDECL LONG tt_lround(double x) { return crt_long_or_0(round(x)); }
+static CDECL LONG tt_lrint(double x) { return crt_long_or_0(rint(x)); }
+static CDECL long long tt_llround(double x) { return crt_llong_or_0(round(x)); }
+static CDECL long long tt_llrint(double x) { return crt_llong_or_0(rint(x)); }
+static CDECL LONG tt_lroundf(float x) { return crt_long_or_0(roundf(x)); }
+static CDECL LONG tt_lrintf(float x) { return crt_long_or_0(rintf(x)); }
+static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(roundf(x)); }
+static CDECL long long tt_llrintf(float x) { return crt_llong_or_0(rintf(x)); }
 static CDECL double tt__copysign(double x, double y) { return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { return -x; }
 static CDECL double tt__hypot(double x, double y) { X87LibmPrecision p; return p.out(hypot(p.in(x), p.in(y))); }
 static CDECL float tt__hypotf(float x, float y) { X87LibmPrecision p; return p.out(hypotf(p.in(x), p.in(y))); }
-static CDECL double tt__logb(double x) { int s = errno; double r = logb(x); return math_check1("_logb", x, r, s); }
+/* _logb: a NaN is a domain error (EDOM, _matherr), an infinity comes back unchanged (Win11 26100: _logb(-Inf) -Inf) */
+static CDECL double tt__logb(double x)
+{
+    int s = errno;
+    if (isnan(x)) return crt_math_error(1 /* _DOMAIN */, "_logb", x, 0.0, x, s);
+    return isinf(x) ? x : math_check1("_logb", x, logb(x), s);
+}
 static CDECL double tt__nextafter(double x, double y) { return nextafter(x, y); }
 static CDECL int tt__fdclass(float x);
 static CDECL int tt__dclass(double x) { return fpclassify(x) == FP_NAN ? 2 : fpclassify(x) == FP_INFINITE ? 1 : fpclassify(x) == FP_ZERO ? 0 : fpclassify(x) == FP_SUBNORMAL ? -2 : -1; }
@@ -1239,27 +1264,17 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     { "ctime_s", TT_64 ? (void *)tt__ctime64_s : (void *)tt__ctime32_s }, TT_X(_timespec64_get),
     { "sin", (void *)tt_m_sin }, { "cos", (void *)tt_m_cos }, { "tan", (void *)tt_m_tan }, { "asin", (void *)tt_m_asin },
     { "acos", (void *)tt_m_acos }, { "atan", (void *)tt_m_atan }, { "sinh", (void *)tt_m_sinh }, { "cosh", (void *)tt_m_cosh },
-    { "tanh", (void *)tt_m_tanh }, { "asinh", (void *)tt_m_asinh }, { "acosh", (void *)tt_m_acosh }, { "atanh", (void *)tt_m_atanh },
-    { "exp", (void *)tt_m_exp }, { "exp2", (void *)tt_m_exp2 }, { "expm1", (void *)tt_m_expm1 }, { "log", (void *)tt_m_log },
-    { "log10", (void *)tt_m_log10 }, { "log2", (void *)tt_m_log2 }, { "log1p", (void *)tt_m_log1p }, { "sqrt", (void *)tt_m_sqrt },
-    { "cbrt", (void *)tt_m_cbrt }, { "floor", (void *)tt_m_floor }, { "ceil", (void *)tt_m_ceil }, { "round", (void *)tt_m_round },
-    { "trunc", (void *)tt_m_trunc }, { "fabs", (void *)tt_m_fabs }, { "rint", (void *)tt_m_rint }, { "nearbyint", (void *)tt_m_nearbyint },
-    { "erf", (void *)tt_m_erf }, { "erfc", (void *)tt_m_erfc }, { "tgamma", (void *)tt_m_tgamma }, { "lgamma", (void *)tt_m_lgamma },
-    { "logb", (void *)tt_m_logb }, { "pow", (void *)tt_m_pow }, { "atan2", (void *)tt_m_atan2 }, { "fmod", (void *)tt_m_fmod },
-    { "hypot", (void *)tt_m_hypot }, { "fmin", (void *)tt_m_fmin }, { "fmax", (void *)tt_m_fmax }, { "copysign", (void *)tt_m_copysign },
-    { "remainder", (void *)tt_m_remainder }, { "nextafter", (void *)tt_m_nextafter }, { "fdim", (void *)tt_m_fdim },
+    { "tanh", (void *)tt_m_tanh }, { "exp", (void *)tt_m_exp }, { "log", (void *)tt_m_log }, { "log10", (void *)tt_m_log10 },
+    { "sqrt", (void *)tt_m_sqrt }, { "floor", (void *)tt_m_floor }, { "ceil", (void *)tt_m_ceil }, { "fabs", (void *)tt_m_fabs },
+    { "pow", (void *)tt_m_pow }, { "atan2", (void *)tt_m_atan2 }, { "fmod", (void *)tt_m_fmod },
     { "sinf", (void *)tt_m_sinf }, { "cosf", (void *)tt_m_cosf }, { "tanf", (void *)tt_m_tanf }, { "asinf", (void *)tt_m_asinf },
-    { "acosf", (void *)tt_m_acosf }, { "atanf", (void *)tt_m_atanf }, { "expf", (void *)tt_m_expf }, { "exp2f", (void *)tt_m_exp2f },
-    { "logf", (void *)tt_m_logf }, { "log10f", (void *)tt_m_log10f }, { "log2f", (void *)tt_m_log2f }, { "sqrtf", (void *)tt_m_sqrtf },
-    { "floorf", (void *)tt_m_floorf }, { "ceilf", (void *)tt_m_ceilf }, { "roundf", (void *)tt_m_roundf }, { "truncf", (void *)tt_m_truncf },
+    { "acosf", (void *)tt_m_acosf }, { "atanf", (void *)tt_m_atanf }, { "expf", (void *)tt_m_expf }, { "logf", (void *)tt_m_logf },
+    { "log10f", (void *)tt_m_log10f }, { "sqrtf", (void *)tt_m_sqrtf }, { "floorf", (void *)tt_m_floorf }, { "ceilf", (void *)tt_m_ceilf },
     { "fabsf", (void *)tt_m_fabsf }, { "sinhf", (void *)tt_m_sinhf }, { "coshf", (void *)tt_m_coshf }, { "tanhf", (void *)tt_m_tanhf },
-    { "cbrtf", (void *)tt_m_cbrtf }, { "rintf", (void *)tt_m_rintf }, { "powf", (void *)tt_m_powf }, { "atan2f", (void *)tt_m_atan2f },
-    { "fmodf", (void *)tt_m_fmodf }, { "hypotf", (void *)tt_m_hypotf }, { "fminf", (void *)tt_m_fminf }, { "fmaxf", (void *)tt_m_fmaxf },
-    { "copysignf", (void *)tt_m_copysignf }, TT_X(ldexp), TT_X(frexp), TT_X(modf), TT_X(modff), TT_X(ldexpf), TT_X(frexpf), TT_X(fma), TT_X(fmaf), TT_X(lround),
-    TT_X(lrint), TT_X(llround), TT_X(llrint), TT_X(lroundf), TT_X(lrintf), TT_X(_copysign), TT_X(_chgsign), TT_X(_hypot), TT_X(_hypotf), TT_X(_logb),
-    TT_X(_nextafter), TT_X(_dclass), TT_X(_fdclass), TT_X(_dsign), TT_X(_fdsign), { "_ldclass", (void *)tt__dclass },
-    { "_ldsign", (void *)tt__dsign }, TT_X(_dtest), TT_X(_fdtest), { "_ldtest", (void *)tt__dtest }, TT_X(_dpcomp), TT_X(_fdpcomp),
-    { "_ldpcomp", (void *)tt__dpcomp }, { "_HUGE", (void *)&crt_huge }, TT_X(_rotl), TT_X(_rotr), TT_X(_rotl64), TT_X(_rotr64), TT_X(_lrotl),
+    { "powf", (void *)tt_m_powf }, { "atan2f", (void *)tt_m_atan2f }, { "fmodf", (void *)tt_m_fmodf },
+    TT_X(ldexp), TT_X(frexp), TT_X(modf), TT_X(modff), TT_X(ldexpf), TT_X(frexpf),
+    TT_X(_copysign), TT_X(_chgsign), TT_X(_hypot), TT_X(_hypotf), TT_X(_logb), TT_X(_nextafter),
+    { "_HUGE", (void *)&crt_huge }, TT_X(_rotl), TT_X(_rotr), TT_X(_rotl64), TT_X(_rotr64), TT_X(_lrotl),
     TT_X(_lrotr), TT_X(_isalnum_l), TT_X(_isalpha_l), TT_X(_iscntrl_l), TT_X(_isdigit_l), TT_X(_isgraph_l), TT_X(_islower_l), TT_X(_isprint_l),
     TT_X(_isspace_l), TT_X(_isupper_l), TT_X(_isxdigit_l), TT_X(_iswalnum_l), TT_X(_iswgraph_l), TT_X(_iswctype_l), TT_X(__iscsym), TT_X(__iscsymf),
     TT_X(__toascii), TT_X(_memicmp_l), TT_X(_wcsicmp_l), TT_X(_wcsnicmp_l), TT_X(_memccpy), TT_X(_strset), TT_X(_strnset), TT_X(_wcsset),
@@ -1270,6 +1285,24 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     { "__winitenv", (void *)&crt_winitenv }, { "_environ", (void *)&crt_environ }, { "_wenviron", (void *)&crt_wenviron },
     { "__argc", (void *)&crt_argc }, { "__argv", (void *)&crt_argv }, { "__wargv", (void *)&crt_wargv }, { "_acmdln", (void *)&crt_acmdln },
     { "_wcmdln", (void *)&crt_wcmdln }, { "_dummy_p", (void *)tt___p__dummy })
+/* C99 <math.h> and the _d* classification functions are the UCRT's: msvcrt.dll exports none of them (Win11 26100:
+ * GetProcAddress(msvcrt, "nearbyint"/"rint"/"lrint"/"fma"/"remquo") is NULL; Wine's msvcrt.spec) */
+TT_EXPORTS("ucrtbase", ucrt_math,
+    { "exp2", (void *)tt_m_exp2 }, { "expm1", (void *)tt_m_expm1 }, { "log2", (void *)tt_m_log2 }, { "log1p", (void *)tt_m_log1p },
+    { "cbrt", (void *)tt_m_cbrt }, { "round", (void *)tt_m_round }, { "trunc", (void *)tt_m_trunc }, { "rint", (void *)tt_m_rint },
+    { "nearbyint", (void *)tt_m_nearbyint }, { "erf", (void *)tt_m_erf }, { "erfc", (void *)tt_m_erfc }, { "tgamma", (void *)tt_m_tgamma },
+    { "lgamma", (void *)tt_m_lgamma }, { "logb", (void *)tt_m_logb }, { "hypot", (void *)tt_m_hypot }, { "fmin", (void *)tt_m_fmin },
+    { "fmax", (void *)tt_m_fmax }, { "copysign", (void *)tt_m_copysign }, { "remainder", (void *)tt_m_remainder },
+    { "nextafter", (void *)tt_m_nextafter }, { "fdim", (void *)tt_m_fdim }, { "asinh", (void *)tt_m_asinh }, { "acosh", (void *)tt_m_acosh },
+    { "atanh", (void *)tt_m_atanh }, { "exp2f", (void *)tt_m_exp2f }, { "log2f", (void *)tt_m_log2f }, { "roundf", (void *)tt_m_roundf },
+    { "truncf", (void *)tt_m_truncf }, { "cbrtf", (void *)tt_m_cbrtf }, { "rintf", (void *)tt_m_rintf }, { "hypotf", (void *)tt_m_hypotf },
+    { "fminf", (void *)tt_m_fminf }, { "fmaxf", (void *)tt_m_fmaxf }, { "copysignf", (void *)tt_m_copysignf },
+    TT_X(fma), TT_X(fmaf), TT_X(lround), TT_X(lrint), TT_X(llround), TT_X(llrint), TT_X(lroundf), TT_X(lrintf), TT_X(llroundf),
+    TT_X(llrintf), { "lroundl", (void *)tt_lround }, { "lrintl", (void *)tt_lrint }, { "llroundl", (void *)tt_llround },
+    { "llrintl", (void *)tt_llrint },
+    TT_X(_dclass), TT_X(_fdclass), TT_X(_dsign), TT_X(_fdsign), { "_ldclass", (void *)tt__dclass }, { "_ldsign", (void *)tt__dsign },
+    TT_X(_dtest), TT_X(_fdtest), { "_ldtest", (void *)tt__dtest }, TT_X(_dpcomp), TT_X(_fdpcomp), { "_ldpcomp", (void *)tt__dpcomp },
+    { "ldexp", (void *)ucrt_ldexp }, { "frexp", (void *)ucrt_frexp }, { "modf", (void *)ucrt_modf })
 
 /* ---- msvcrt.dll extras used by mingw-built games (Godot) ---- */
 /* sharing flags (_SH_DENYRW ...) have no POSIX equivalent; Windows apps use them on their own files */

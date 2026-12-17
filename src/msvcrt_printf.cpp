@@ -41,6 +41,7 @@ enum : uint64_t {
     O_MSVCRT_DLL = 1ull << 40,       /* Titania's: msvcrt.dll's own exports (17 digits, hh = h, %n allowed) */
     O_POSITIONAL = 1ull << 41,       /* Titania's: the _p variants */
     O_SAFE_PTRS = 1ull << 42,        /* Titania's: ntdll's DbgPrint, strings and %n probed, a bad pointer is out_buf::fault */
+    O_MSVCRT_S = 1ull << 43,         /* Titania's: msvcrt.dll's _s forms, whose format check has no %a (Win11 26100: EINVAL) */
 };
 /* msvcrt.dll: _set_output_format(_TWO_DIGIT_EXPONENT); the UCRT: _set_printf_count_output */
 unsigned output_format;
@@ -676,6 +677,7 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
         }
         if (s.prec_arg >= 0) { int64_t pr = after_star((int32_t)s.pval.u, s.prec_digits, s.prec_ndig); s.prec = pr < 0 ? -1 : (int)(pr > 0x7fffffff ? 0x7fffffff : pr); }
         if (s.width > (int)MAX_OUT) { o.oom = true; return false; }
+        if ((opt & O_MSVCRT_S) && (s.conv == 'a' || s.conv == 'A')) return false;
         switch (s.conv) {
         case 'd': case 'i': case 'o': case 'u': case 'x': case 'X': fmt_int(o, s, s.val.u, opt); break;
         case 'c': case 'C': fmt_char(o, s, (uint32_t)s.val.u, opt, loc); break;
@@ -748,21 +750,24 @@ template <class C> static int secure(C *buf, size_t size, const std::basic_strin
     memcpy(buf, s.data(), s.size() * sizeof(C)); buf[s.size()] = 0;
     return (int)s.size();
 }
-/* _snprintf_s: count _TRUNCATE (-1) cuts to fit (-1 when cut); a count below the size cuts at count
- * (-1 when cut); output that fits neither is an invalid parameter (ERANGE) with the buffer emptied */
-template <class C> static int secure_count(C *buf, size_t size, size_t count, const std::basic_string<C> &s)
+/* _snprintf_s / __stdio_common_vsn(w)printf_s: formats (s; nullptr after a bad format) into count + 1 characters (count
+ * below size) or size characters by bounded()'s rules for opt, then terminates that area's last character (the
+ * UCRT only for size). A cut at count is -1; at size, -1 for _TRUNCATE, else an invalid parameter (ERANGE); any failure
+ * empties the buffer. msvcrt.dll also terminates at count, and its narrow form leaves ERANGE for a cut at count
+ * (Win11 26100: _snprintf_s(b, 8, _TRUNCATE, "%.0f", 2.5) "3\0#####\0"; UCRT LEGACY_VSPRINTF_NULL "0xff" in 4 is 4) */
+template <class C> static int secure_count(C *buf, size_t size, size_t count, const std::basic_string<C> *s, uint64_t opt)
 {
-    if (!buf || !size) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; }
-    size_t n = s.size();
+    if (!buf || !size) { if (s) { tt_crt_invalid_parameter(); set_errno(EINVAL_); } return -1; }
     const size_t TRUNC = (size_t)-1;
-    if (count != TRUNC && count < size) {
-        size_t k = n < count ? n : count;
-        memcpy(buf, s.data(), k * sizeof(C)); buf[k] = 0;
-        return n <= count ? (int)n : -1;
-    }
-    if (n < size) { memcpy(buf, s.data(), n * sizeof(C)); buf[n] = 0; return (int)n; }
-    if (count == TRUNC) { memcpy(buf, s.data(), (size - 1) * sizeof(C)); buf[size - 1] = 0; return -1; }
-    buf[0] = 0; tt_crt_invalid_parameter(); set_errno(ERANGE_);
+    bool at_count = count < size;                      /* never for _TRUNCATE */
+    size_t area = at_count ? count + 1 : size;
+    int r = s ? bounded(buf, area, *s, opt) : -1;
+    if (!at_count || (opt & O_MSVCRT_DLL)) buf[area - 1] = 0;
+    if (r == -2 && at_count) { if (sizeof(C) == 1 && (opt & O_MSVCRT_DLL)) set_errno(ERANGE_); return -1; }
+    if (r == -2 && count == TRUNC) return -1;
+    if (r >= 0) return r;
+    buf[0] = 0;
+    if (r == -2) { tt_crt_invalid_parameter(); set_errno(ERANGE_); }
     return -1;
 }
 static int to_file(void *f, const std::string &s)
@@ -811,12 +816,16 @@ static CDECL int tt___stdio_common_vswprintf_s(uint64_t opt, WCHAR *buf, size_t 
 static CDECL int tt___stdio_common_vsnprintf_s(uint64_t opt, char *buf, size_t n, size_t count, const char *fmt, void *loc, void *args)
 {
     if (fmt && !buf && !n && !count) return 0;
-    std::string s; return run(s, fmt, args, opt, loc) ? secure_count(buf, n, count, s) : failed_s(buf, n, fmt);
+    std::string s;
+    bool ok = run(s, fmt, args, opt, loc);
+    return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, opt) : -1;
 }
 static CDECL int tt___stdio_common_vsnwprintf_s(uint64_t opt, WCHAR *buf, size_t n, size_t count, const WCHAR *fmt, void *loc, void *args)
 {
     if (fmt && !buf && !n && !count) return 0;
-    std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? secure_count(buf, n, count, s) : failed_s(buf, n, fmt);
+    std::basic_string<WCHAR> s;
+    bool ok = run(s, fmt, args, opt, loc);
+    return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, opt) : -1;
 }
 static CDECL int tt___stdio_common_vsprintf_p(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
 { std::string s; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
@@ -857,12 +866,23 @@ template <class C> static int m_unbounded(C *buf, const C *fmt, void *loc, void 
     memcpy(buf, s.data(), s.size() * sizeof(C)); buf[s.size()] = 0;
     return (int)s.size();
 }
+/* _snwprintf: output with no room for its terminator (cut, or just fitting) sets ERANGE (Win11 26100) */
 template <class C> static int m_counted(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t mode)
-{ std::basic_string<C> s; return run(s, fmt, args, M(), loc) ? bounded(buf, n, s, mode) : -1; }
+{
+    std::basic_string<C> s;
+    if (!run(s, fmt, args, M(), loc)) return -1;
+    int r = bounded(buf, n, s, mode);
+    if (sizeof(C) == 2 && (mode & O_LEGACY_VSPRINTF_NULL) && buf && s.size() >= n) set_errno(ERANGE_);
+    return r;
+}
 template <class C> static int m_secure(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t extra)
-{ std::basic_string<C> s; return run(s, fmt, args, M() | extra, loc) ? secure(buf, n, s) : -1; }
+{ std::basic_string<C> s; return run(s, fmt, args, M() | extra, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 template <class C> static int m_secure_count(C *buf, size_t n, size_t count, const C *fmt, void *loc, void *args)
-{ std::basic_string<C> s; return run(s, fmt, args, M(), loc) ? secure_count(buf, n, count, s) : -1; }
+{
+    std::basic_string<C> s;
+    bool ok = run(s, fmt, args, M() | O_MSVCRT_S, loc);
+    return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, M()) : -1;
+}
 /* _snprintf_c / _vsnwprintf_c: cut to fit, always terminated, the length written */
 template <class C> static int m_c(C *buf, size_t n, const C *fmt, void *loc, void *args)
 {
@@ -891,13 +911,13 @@ static CDECL int tt__vprintf_p_l(const char *f, void *l, void *a) { return m_fil
 static CDECL int tt__printf_p_l(const char *f, void *l, ...) { VA_BEGIN(l); int r = tt__vprintf_p_l(f, l, args); VA_END(); return r; }
 static CDECL int tt__vwprintf_p_l(const W *f, void *l, void *a) { return m_file(stdout_file(), f, l, a, O_POSITIONAL); }
 static CDECL int tt__wprintf_p_l(const W *f, void *l, ...) { VA_BEGIN(l); int r = tt__vwprintf_p_l(f, l, args); VA_END(); return r; }
-static CDECL int tt__vprintf_s_l(const char *f, void *l, void *a) { return m_file(stdout_file(), f, l, a, 0); }
+static CDECL int tt__vprintf_s_l(const char *f, void *l, void *a) { return m_file(stdout_file(), f, l, a, O_MSVCRT_S); }
 static CDECL int tt__printf_s_l(const char *f, void *l, ...) { VA_BEGIN(l); int r = tt__vprintf_s_l(f, l, args); VA_END(); return r; }
-static CDECL int tt__vwprintf_s_l(const W *f, void *l, void *a) { return m_file(stdout_file(), f, l, a, 0); }
+static CDECL int tt__vwprintf_s_l(const W *f, void *l, void *a) { return m_file(stdout_file(), f, l, a, O_MSVCRT_S); }
 static CDECL int tt__wprintf_s_l(const W *f, void *l, ...) { VA_BEGIN(l); int r = tt__vwprintf_s_l(f, l, args); VA_END(); return r; }
-static CDECL int tt_vprintf_s(const char *f, void *a) { return m_file(stdout_file(), f, nullptr, a, 0); }
+static CDECL int tt_vprintf_s(const char *f, void *a) { return m_file(stdout_file(), f, nullptr, a, O_MSVCRT_S); }
 static CDECL int tt_printf_s(const char *f, ...) { VA_BEGIN(f); int r = tt_vprintf_s(f, args); VA_END(); return r; }
-static CDECL int tt_vwprintf_s(const W *f, void *a) { return m_file(stdout_file(), f, nullptr, a, 0); }
+static CDECL int tt_vwprintf_s(const W *f, void *a) { return m_file(stdout_file(), f, nullptr, a, O_MSVCRT_S); }
 static CDECL int tt_wprintf_s(const W *f, ...) { VA_BEGIN(f); int r = tt_vwprintf_s(f, args); VA_END(); return r; }
 /* files */
 static CDECL int tt_vfprintf(void *fp, const char *f, void *a) { return m_file(fp, f, nullptr, a, 0); }
@@ -916,13 +936,13 @@ static CDECL int tt__vfprintf_p_l(void *fp, const char *f, void *l, void *a) { r
 static CDECL int tt__fprintf_p_l(void *fp, const char *f, void *l, ...) { VA_BEGIN(l); int r = tt__vfprintf_p_l(fp, f, l, args); VA_END(); return r; }
 static CDECL int tt__vfwprintf_p_l(void *fp, const W *f, void *l, void *a) { return m_file(fp, f, l, a, O_POSITIONAL); }
 static CDECL int tt__fwprintf_p_l(void *fp, const W *f, void *l, ...) { VA_BEGIN(l); int r = tt__vfwprintf_p_l(fp, f, l, args); VA_END(); return r; }
-static CDECL int tt_vfprintf_s(void *fp, const char *f, void *a) { return m_file(fp, f, nullptr, a, 0); }
+static CDECL int tt_vfprintf_s(void *fp, const char *f, void *a) { return m_file(fp, f, nullptr, a, O_MSVCRT_S); }
 static CDECL int tt_fprintf_s(void *fp, const char *f, ...) { VA_BEGIN(f); int r = tt_vfprintf_s(fp, f, args); VA_END(); return r; }
-static CDECL int tt_vfwprintf_s(void *fp, const W *f, void *a) { return m_file(fp, f, nullptr, a, 0); }
+static CDECL int tt_vfwprintf_s(void *fp, const W *f, void *a) { return m_file(fp, f, nullptr, a, O_MSVCRT_S); }
 static CDECL int tt_fwprintf_s(void *fp, const W *f, ...) { VA_BEGIN(f); int r = tt_vfwprintf_s(fp, f, args); VA_END(); return r; }
-static CDECL int tt__vfprintf_s_l(void *fp, const char *f, void *l, void *a) { return m_file(fp, f, l, a, 0); }
+static CDECL int tt__vfprintf_s_l(void *fp, const char *f, void *l, void *a) { return m_file(fp, f, l, a, O_MSVCRT_S); }
 static CDECL int tt__fprintf_s_l(void *fp, const char *f, void *l, ...) { VA_BEGIN(l); int r = tt__vfprintf_s_l(fp, f, l, args); VA_END(); return r; }
-static CDECL int tt__vfwprintf_s_l(void *fp, const W *f, void *l, void *a) { return m_file(fp, f, l, a, 0); }
+static CDECL int tt__vfwprintf_s_l(void *fp, const W *f, void *l, void *a) { return m_file(fp, f, l, a, O_MSVCRT_S); }
 static CDECL int tt__fwprintf_s_l(void *fp, const W *f, void *l, ...) { VA_BEGIN(l); int r = tt__vfwprintf_s_l(fp, f, l, args); VA_END(); return r; }
 /* the console */
 static CDECL int tt__vcprintf(const char *f, void *a) { return m_cons(f, nullptr, a, 0); }
@@ -942,8 +962,8 @@ static CDECL int tt___conio_common_vcprintf(uint64_t opt, const char *f, void *l
 static CDECL int tt___conio_common_vcwprintf(uint64_t opt, const W *f, void *l, void *a) { std::basic_string<W> s; return run(s, f, a, opt, l) ? to_console(s) : -1; }
 static CDECL int tt___conio_common_vcprintf_p(uint64_t opt, const char *f, void *l, void *a) { return tt___conio_common_vcprintf(opt | O_POSITIONAL, f, l, a); }
 static CDECL int tt___conio_common_vcwprintf_p(uint64_t opt, const W *f, void *l, void *a) { return tt___conio_common_vcwprintf(opt | O_POSITIONAL, f, l, a); }
-static CDECL int tt___conio_common_vcprintf_s(uint64_t opt, const char *f, void *l, void *a) { return tt___conio_common_vcprintf(opt, f, l, a); }
-static CDECL int tt___conio_common_vcwprintf_s(uint64_t opt, const W *f, void *l, void *a) { return tt___conio_common_vcwprintf(opt, f, l, a); }
+static CDECL int tt___conio_common_vcprintf_s(uint64_t opt, const char *f, void *l, void *a) { return tt___conio_common_vcprintf(opt | ((opt & O_MSVCRT_DLL) ? (uint64_t)O_MSVCRT_S : 0ull), f, l, a); }
+static CDECL int tt___conio_common_vcwprintf_s(uint64_t opt, const W *f, void *l, void *a) { return tt___conio_common_vcwprintf(opt | ((opt & O_MSVCRT_DLL) ? (uint64_t)O_MSVCRT_S : 0ull), f, l, a); }
 /* counting */
 static CDECL int tt__vscprintf(const char *f, void *a) { return m_count(f, nullptr, a, 0); }
 static CDECL int tt__scprintf(const char *f, ...) { VA_BEGIN(f); int r = tt__vscprintf(f, args); VA_END(); return r; }
@@ -991,13 +1011,13 @@ static CDECL int tt__snprintf_c(char *b, size_t n, const char *f, ...) { VA_BEGI
 static CDECL int tt__vsnprintf_c_l(char *b, size_t n, const char *f, void *l, void *a) { return m_c(b, n, f, l, a); }
 static CDECL int tt__snprintf_c_l(char *b, size_t n, const char *f, void *l, ...) { VA_BEGIN(l); int r = tt__vsnprintf_c_l(b, n, f, l, args); VA_END(); return r; }
 /* the _s and _p forms of buffers */
-static CDECL int tt_vsprintf_s(char *b, size_t n, const char *f, void *a) { return m_secure(b, n, f, nullptr, a, 0); }
+static CDECL int tt_vsprintf_s(char *b, size_t n, const char *f, void *a) { return m_secure(b, n, f, nullptr, a, O_MSVCRT_S); }
 static CDECL int tt_sprintf_s(char *b, size_t n, const char *f, ...) { VA_BEGIN(f); int r = tt_vsprintf_s(b, n, f, args); VA_END(); return r; }
-static CDECL int tt_vswprintf_s(W *b, size_t n, const W *f, void *a) { return m_secure(b, n, f, nullptr, a, 0); }
+static CDECL int tt_vswprintf_s(W *b, size_t n, const W *f, void *a) { return m_secure(b, n, f, nullptr, a, O_MSVCRT_S); }
 static CDECL int tt_swprintf_s(W *b, size_t n, const W *f, ...) { VA_BEGIN(f); int r = tt_vswprintf_s(b, n, f, args); VA_END(); return r; }
-static CDECL int tt__vsprintf_s_l(char *b, size_t n, const char *f, void *l, void *a) { return m_secure(b, n, f, l, a, 0); }
+static CDECL int tt__vsprintf_s_l(char *b, size_t n, const char *f, void *l, void *a) { return m_secure(b, n, f, l, a, O_MSVCRT_S); }
 static CDECL int tt__sprintf_s_l(char *b, size_t n, const char *f, void *l, ...) { VA_BEGIN(l); int r = tt__vsprintf_s_l(b, n, f, l, args); VA_END(); return r; }
-static CDECL int tt__vswprintf_s_l(W *b, size_t n, const W *f, void *l, void *a) { return m_secure(b, n, f, l, a, 0); }
+static CDECL int tt__vswprintf_s_l(W *b, size_t n, const W *f, void *l, void *a) { return m_secure(b, n, f, l, a, O_MSVCRT_S); }
 static CDECL int tt__swprintf_s_l(W *b, size_t n, const W *f, void *l, ...) { VA_BEGIN(l); int r = tt__vswprintf_s_l(b, n, f, l, args); VA_END(); return r; }
 static CDECL int tt__vsprintf_p(char *b, size_t n, const char *f, void *a) { return m_secure(b, n, f, nullptr, a, O_POSITIONAL); }
 static CDECL int tt__sprintf_p(char *b, size_t n, const char *f, ...) { VA_BEGIN(f); int r = tt__vsprintf_p(b, n, f, args); VA_END(); return r; }

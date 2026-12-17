@@ -3361,3 +3361,8 @@ src/kernelbase_state_ext.cpp ^wave_1122_kuser_shared_data_siblings\b
 tests/wave_1121_cpython_os_ntpath_findfiles.c ^wave_1121_cpython_os_ntpath_findfiles\b
 src/file.cpp              ^(files|fingerprint|wave_1121_cpython_os_ntpath_findfiles)\b
 src/file_path.cpp         ^(files|wave_1095_reactos_nt_k32_ws2|wave_1121_cpython_os_ntpath_findfiles)\b
+# wave_1118: Win11 26100 sweep90 crt_ucrt_math parity (msvcrt/ucrtbase C99 math/fenv split, lrint/remquo, frexp/modf/ldexp/_logb, snprintf_s/snwprintf)
+tests/wave_1118_sweep90_crt_ucrt_math.c ^wave_1118_sweep90_crt_ucrt_math\b
+src/crt_c99.cpp           ^(crt|crtext|crtconf|p3_crt_456|wave_945|wave_1057_wine_conf_crt|wave_1118_sweep90_crt_ucrt_math)\b
+src/msvcrt_fenv.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_1057_wine_conf_crt|wave_1118_sweep90_crt_ucrt_math)\b
+src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|msvcrt|ucrt|wave_953|wave_977|wave_1118_sweep90_crt_ucrt_math)\b

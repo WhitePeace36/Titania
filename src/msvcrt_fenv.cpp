@@ -202,26 +202,6 @@ static_assert(sizeof(ms_fenv) == 8);
 static const unsigned FE_ALL = SW_INEXACT | SW_UNDERFLOW | SW_OVERFLOW | SW_ZERODIVIDE | SW_INVALID;
 static CDECL int tt_fegetround(void) { return (int)(tt__controlfp(0, 0) & MCW_RC); }
 static CDECL int tt_fesetround(int r) { if ((unsigned)r & ~MCW_RC) return 1; tt__controlfp((unsigned)r, MCW_RC); return 0; }
-static CDECL int tt_fegetenv(ms_fenv *e)
-{
-    if (!e) return 1;
-    ms_fenv v = { tt__controlfp(0, 0), tt__statusfp() };
-    memcpy(e, &v, sizeof v);
-    return 0;
-}
-static CDECL int tt_fesetenv(const ms_fenv *e)
-{
-    if (!e) return 1;
-    ms_fenv v;
-    memcpy(&v, e, sizeof v);
-    tt__controlfp((unsigned)v.ctl, MCW_EM | MCW_RC | MCW_DN);
-    clear_hw();
-    unsigned s = (unsigned)v.stat & FE_ALL;
-    if (s) {   /* set the flags without trapping: MXCSR flags are plain bits */
-        set_mxcsr(get_mxcsr() | hw_from_ms_em(s));
-    }
-    return 0;
-}
 static CDECL int tt_fetestexcept(int ex) { return (int)(tt__statusfp() & (unsigned)ex & FE_ALL); }
 static CDECL int tt_feclearexcept(int ex)
 {
@@ -233,23 +213,6 @@ static CDECL int tt_feclearexcept(int ex)
     env.sw &= (unsigned short)~m;
     __asm__ __volatile__("fldenv %0" : : "m"(env));
 #endif
-    return 0;
-}
-static CDECL int tt_fegetexceptflag(ULONG *f, int ex)
-{
-    if (!f) return 1;
-    ULONG v = tt__statusfp() & (unsigned)ex & FE_ALL;
-    memcpy(f, &v, sizeof v);
-    return 0;
-}
-static CDECL int tt_fesetexceptflag(const ULONG *f, int ex)
-{
-    if (!f) return 1;
-    ULONG v;
-    memcpy(&v, f, sizeof v);
-    unsigned want = (unsigned)v & (unsigned)ex & FE_ALL;
-    tt_feclearexcept(ex);
-    set_mxcsr(get_mxcsr() | hw_from_ms_em(want));
     return 0;
 }
 /* feraiseexcept: an operation that raises each, so unmasked ones trap as on Windows */
@@ -264,23 +227,10 @@ static CDECL int tt_feraiseexcept(int ex)
     (void)r;
     return 0;
 }
-static CDECL int tt_feholdexcept(ms_fenv *e)
-{
-    if (tt_fegetenv(e)) return 1;
-    clear_hw();
-    tt__controlfp(MCW_EM & ~EM_DENORMAL, MCW_EM & ~EM_DENORMAL);   /* non-stop: everything masked */
-    return 0;
-}
-static CDECL int tt_feupdateenv(const ms_fenv *e)
-{
-    unsigned raised = tt__statusfp() & FE_ALL;
-    if (tt_fesetenv(e)) return 1;
-    return tt_feraiseexcept((int)raised);
-}
 
 /* ---- ucrtbase (10.0.19041 on, Windows 11 26100): fenv_t's words and fexcept_t hold the x87 (x86 only) and SSE
  * states in one ULONG; a bit pattern names the unit (x87: X, SSE: Y) and shares the low bits. A value that does
- * not decode back to itself is refused (1). msvcr120's are the plain words above. */
+ * not decode back to itself is refused (1). */
 namespace {
 struct FenvBit { unsigned ms; ULONG x, y; };
 constexpr FenvBit fenv_bits[] = {
@@ -776,8 +726,10 @@ static CDECL short tt__fdunscale(short *pex, float *px)
     return DINK_FINITE;
 }
 
+/* <fenv.h> is the UCRT's: msvcrt.dll exports none of it (Win11 26100; Wine's msvcrt.spec) */
 TT_EXPORTS("ucrtbase", ucrt_fenv,
     TT_X(_except1),
+    TT_X(fegetround), TT_X(fesetround), TT_X(fetestexcept), TT_X(feclearexcept), TT_X(feraiseexcept),
     { "fegetenv", (void *)ucrt_fegetenv }, { "fesetenv", (void *)ucrt_fesetenv }, { "fegetexceptflag", (void *)ucrt_fegetexceptflag },
     { "fesetexceptflag", (void *)ucrt_fesetexceptflag }, { "feholdexcept", (void *)ucrt_feholdexcept },
     { "feupdateenv", (void *)ucrt_feupdateenv },
@@ -797,9 +749,7 @@ TT_EXPORTS("ucrtbase", ucrt_fenv,
 
 TT_EXPORTS("msvcrt", crt_fenv,
     TT_X(_control87), TT_X(_controlfp), TT_X(_set_controlfp), TT_X(_controlfp_s), TT_X(_statusfp), TT_X(_clearfp), TT_X(_fpreset),
-    TT_X(_fpieee_flt),
-    TT_X(fegetround), TT_X(fesetround), TT_X(fegetenv), TT_X(fesetenv), TT_X(fetestexcept), TT_X(feclearexcept), TT_X(fegetexceptflag),
-    TT_X(fesetexceptflag), TT_X(feraiseexcept), TT_X(feholdexcept), TT_X(feupdateenv)
+    TT_X(_fpieee_flt)
 #ifndef __x86_64__
     , TT_X(__control87_2), TT_X(_statusfp2)
 #endif

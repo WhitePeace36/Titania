@@ -58,9 +58,10 @@ static CDECL double tt_modfl(double x, double *i) { return modf(x, i); }
 static CDECL double tt_powl(double x, double y) { X87LibmPrecision p; return p.out(pow(p.in(x), p.in(y))); }
 static CDECL double tt_remainderl(double x, double y) { return remainder(x, y); }
 static CDECL float tt_remainderf(float x, float y) { return remainderf(x, y); }
-static CDECL double tt_remquo(double x, double y, int *q) { return remquo(x, y, q); }
-static CDECL float tt_remquof(float x, float y, int *q) { return remquof(x, y, q); }
-static CDECL double tt_remquol(double x, double y, int *q) { return remquo(x, y, q); }
+/* the quotient is 0 when there is none (NaN, an infinite x, a zero y): Win11 26100 remquo(0, NaN) stores 0; the host's
+ * x64 remquo leaves it unwritten */
+static CDECL double tt_remquo(double x, double y, int *q) { int t = 0; if (q) *q = 0; return remquo(x, y, q ? q : &t); }
+static CDECL float tt_remquof(float x, float y, int *q) { int t = 0; if (q) *q = 0; return remquof(x, y, q ? q : &t); }
 static CDECL float tt_nextafterf(float x, float y) { return nextafterf(x, y); }
 static CDECL double tt_nextafterl(double x, double y) { return nextafter(x, y); }
 /* nexttoward's second argument is a long double, which is double for MSVC */
@@ -77,12 +78,6 @@ static CDECL double tt_scalblnl(double x, LONG n) { return scalbln(x, n); }
 static CDECL int tt_ilogb(double x) { return ilogb(x); }
 static CDECL int tt_ilogbf(float x) { return ilogbf(x); }
 static CDECL int tt_ilogbl(double x) { return ilogb(x); }
-static CDECL long long tt_llroundf(float x) { return llroundf(x); }
-static CDECL long long tt_llroundl(double x) { return llround(x); }
-static CDECL long long tt_llrintf(float x) { return llrintf(x); }
-static CDECL long long tt_llrintl(double x) { return llrint(x); }
-static CDECL LONG tt_lroundl(double x) { return (LONG)lround(x); }
-static CDECL LONG tt_lrintl(double x) { return (LONG)lrint(x); }
 /* nan("n-char-sequence"): a quiet NaN; the sequence sets the payload as with strtod("NAN(...)") */
 static CDECL double tt_nan(const char *s) { if (!s) { fail(EINVAL_); return 0; } return nan(s); }
 static CDECL float tt_nanf(const char *s) { if (!s) { fail(EINVAL_); return 0; } return nanf(s); }
@@ -92,7 +87,11 @@ static CDECL int tt__isnanf(float x) { return isnan(x) ? 1 : 0; }
 static CDECL int tt__finitef(float x) { return isfinite(x) ? 1 : 0; }
 static CDECL float tt__copysignf(float x, float y) { return copysignf(x, y); }
 static CDECL float tt__nextafterf(float x, float y) { return nextafterf(x, y); }
-static CDECL float tt__logbf(float x) { return logbf(x); }
+static CDECL float tt__logbf(float x)
+{
+    if (isnan(x)) { fail(EDOM_); return x; }
+    return isinf(x) ? x : checked(logbf(x), x);
+}
 static CDECL float tt__chgsignf(float x) { return -x; }
 static CDECL double tt__chgsignl(double x) { return -x; }
 static CDECL double tt__copysignl(double x, double y) { return copysign(x, y); }
@@ -612,7 +611,8 @@ TT_EXPORTS("ucrtbase", ucrt_c99_complex,
     TT_X(c16rtomb), TT_X(c32rtomb), TT_X(mbrtoc16), TT_X(mbrtoc32),
     { "_o_mbrtoc16", (void *)tt_mbrtoc16 }, { "_o_mbrtoc32", (void *)tt_mbrtoc32 })
 
-TT_EXPORTS("msvcrt", crt_c99,
+/* the C99 <math.h> functions are the UCRT's: msvcrt.dll exports none of them (Win11 26100; Wine's msvcrt.spec) */
+TT_EXPORTS("ucrtbase", ucrt_c99_math,
     TT_X(acoshf), TT_X(acoshl), TT_X(asinhf), TT_X(asinhl), TT_X(atanhf), TT_X(atanhl), TT_X(expm1f), TT_X(expm1l),
     TT_X(log1pf), TT_X(log1pl), TT_X(erff), TT_X(erfl), TT_X(erfcf), TT_X(erfcl), TT_X(tgammaf), TT_X(tgammal),
     TT_X(lgammaf), TT_X(lgammal), TT_X(logbf), TT_X(logbl), TT_X(nearbyintf), TT_X(nearbyintl),
@@ -620,10 +620,12 @@ TT_EXPORTS("msvcrt", crt_c99,
     TT_X(fabsl), TT_X(floorl), TT_X(logl), TT_X(log10l), TT_X(log2l), TT_X(rintl), TT_X(roundl), TT_X(sinl), TT_X(sinhl),
     TT_X(sqrtl), TT_X(tanl), TT_X(tanhl), TT_X(truncl), TT_X(atan2l), TT_X(copysignl), TT_X(fdiml), TT_X(fdimf), TT_X(fmal),
     TT_X(fmaxl), TT_X(fminl), TT_X(fmodl), TT_X(frexpl), TT_X(hypotl), TT_X(ldexpl), TT_X(modfl), TT_X(powl),
-    TT_X(remainderl), TT_X(remainderf), TT_X(remquo), TT_X(remquof), TT_X(remquol), TT_X(nextafterf), TT_X(nextafterl),
-    TT_X(nexttoward), TT_X(nexttowardf), TT_X(nexttowardl), TT_X(scalbn), TT_X(scalbnf), TT_X(scalbnl), TT_X(scalbln),
-    TT_X(scalblnf), TT_X(scalblnl), TT_X(ilogb), TT_X(ilogbf), TT_X(ilogbl), TT_X(llroundf), TT_X(llroundl), TT_X(llrintf),
-    TT_X(llrintl), TT_X(lroundl), TT_X(lrintl), TT_X(nan), TT_X(nanf), TT_X(nanl),
+    TT_X(remainderl), TT_X(remainderf), TT_X(remquo), TT_X(remquof), { "remquol", (void *)tt_remquo }, TT_X(nextafterf),
+    TT_X(nextafterl), TT_X(nexttoward), TT_X(nexttowardf), TT_X(nexttowardl), TT_X(scalbn), TT_X(scalbnf), TT_X(scalbnl),
+    TT_X(scalbln), TT_X(scalblnf), TT_X(scalblnl), TT_X(ilogb), TT_X(ilogbf), TT_X(ilogbl), TT_X(nan), TT_X(nanf), TT_X(nanl),
+    TT_X(_Cbuild), TT_X(_FCbuild), TT_X(creal), TT_X(cimag), TT_X(carg), TT_X(crealf), TT_X(cimagf), TT_X(cargf), TT_X(cexp))
+
+TT_EXPORTS("msvcrt", crt_c99,
     TT_X(_isnanf), TT_X(_finitef), TT_X(_copysignf), TT_X(_nextafterf), TT_X(_logbf), TT_X(_chgsignf), TT_X(_chgsignl),
     TT_X(_copysignl),
     TT_X(lldiv), TT_X(imaxdiv), TT_X(imaxabs), TT_X(strtoimax), TT_X(strtoumax), TT_X(wcstoimax), TT_X(wcstoumax),
@@ -635,5 +637,4 @@ TT_EXPORTS("msvcrt", crt_c99,
     TT_X(_kbhit), { "_getch", (void *)tt__getch_conio }, TT_X(_ungetch), TT_X(_ungetwch), TT_X(_getwch), TT_X(_putch), TT_X(_putwch), TT_X(_getche), TT_X(_getwche),
     TT_X(_cputs), TT_X(_cputws), TT_X(_cgets), { "_getwch_nolock", (void *)tt__getwch }, { "_putwch_nolock", (void *)tt__putwch },
     { "_getch_nolock", (void *)tt__getch_conio }, { "_putch_nolock", (void *)tt__putch }, { "_ungetch_nolock", (void *)tt__ungetch },
-    { "_getche_nolock", (void *)tt__getche }, { "_getwche_nolock", (void *)tt__getwche }, { "_ungetwch_nolock", (void *)tt__ungetwch },
-    TT_X(_Cbuild), TT_X(_FCbuild), TT_X(creal), TT_X(cimag), TT_X(carg), TT_X(crealf), TT_X(cimagf), TT_X(cargf), TT_X(cexp))
+    { "_getche_nolock", (void *)tt__getche }, { "_getwche_nolock", (void *)tt__getwche }, { "_ungetwch_nolock", (void *)tt__ungetwch })
