@@ -343,6 +343,15 @@ inline bool tt_exc_suppressed(const EXCEPTION_RECORD *rec, unsigned ahead = 0)
     if (!e || e->repeats + ahead < TT_EXC_SHOWN) return false;
     return !ahead || tt_exc_now_ns() - e->last_ns < TT_EXC_QUIET_NS;   /* after a quiet second it is shown again */
 }
+inline void tt_exc_flush(void)
+{
+    for (tt_exc_seen_t &e : tt_exc_seen) {
+        if (e.last_ns && e.repeats >= TT_EXC_SHOWN)
+            tt_log("exception %#x at %p repeated %llu times in all\n", e.code, e.addr, (unsigned long long)e.repeats);
+        e.repeats = 0;
+        e.last_ns = 0;
+    }
+}
 
 /* TITANIA_DEBUG=2: the bytes an illegal- or privileged-instruction fault stopped at, to tell a deliberate trap (ud2,
  * anti-tamper) from an instruction the host refuses that Windows would run. Bug: Black Ops 4's #UD sites were opaque.

@@ -1521,9 +1521,9 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
 {
     if (!bufs_ok(bufs, n, s)) return SOCKET_ERROR;
     if (s->type == SOCK_DGRAM && !tolen && s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
-    if (bcast_denied(s, (const sockaddr *)to, tolen)) { set_wsa(WSAEACCES); return SOCKET_ERROR; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (bcast_denied(s, (const sockaddr *)to, tolen)) { set_wsa(WSAEACCES); return SOCKET_ERROR; }
     if (n > 16) {
         sock_op *op = new_op(owner, ov, cb, cb_ex);
         op->kind = OP_SEND; op->flags = flags;

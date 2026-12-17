@@ -584,6 +584,7 @@ static void exit_teardown(int code)
     if (tt_dbg_on) tt_dbg_process_exit((DWORD)code);   /* EXIT_PROCESS_DEBUG_EVENT: the debugger sees it before the process ends */
     shutdown_watchdog_arm((UINT)code, false);
     tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */
+    { extern void tt_exc_log_flush(void); tt_exc_log_flush(); }
     for (FILE *f : { stdout, stderr })   /* the runtime's own streams: not while a stopped thread is inside one */
         if (ftrylockfile(f) == 0) { fflush_unlocked(f); funlockfile(f); }
     extern void tt_crt_flush_all_exit(int mode);

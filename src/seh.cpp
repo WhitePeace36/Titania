@@ -4042,6 +4042,7 @@ TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtConti
            { "RtlGetCallersAddress", (void *)tt_RtlGetCallersAddress },
            { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
            { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })
+void tt_exc_log_flush(void) { tt_exc_flush(); }
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,
