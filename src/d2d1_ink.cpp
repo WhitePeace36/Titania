@@ -597,6 +597,7 @@ HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1
     ImageSource *s = own<ImageSource>(img, IID_TT_D2D1ImageSource);
     if (!s) return E_INVALIDARG;
     if (s->dev->factory != d->factory) return D2DERR_WRONG_FACTORY;   /* its cache is under that factory's lock */
+    if (s->dev->dev != d->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     UINT w = 0, h = 0;
     bool known;
     { FLock l(d->factory); known = s->cache != nullptr; if (known) { w = s->cache->w; h = s->cache->h; } }

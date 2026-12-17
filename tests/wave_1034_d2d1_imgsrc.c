@@ -459,6 +459,57 @@ static void test_other_factory(void *is, ID3D11Texture2D *tex)
     if (d2) REL(d2);
     if (dxgi) IDXGIDevice_Release(dxgi);
     if (f2) ok(ID2D1Factory1_Release(f2) == 0, "nothing keeps the other factory");
+
+    /* same factory, second D3D11/D2D1 device -> D2DERR_WRONG_RESOURCE_DOMAIN */
+    PFN_D3D11_CREATE_DEVICE create_d3d = (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(LoadLibraryA("d3d11.dll"), "D3D11CreateDevice");
+    ID3D11Device *dev2 = NULL; ID3D11DeviceContext *ctx2 = NULL; IDXGIDevice *dxgi2 = NULL;
+    ID2D1Device *dd2 = NULL; ID2D1DeviceContext *dc_a = NULL; void *dc2_2 = NULL;
+    hr = create_d3d ? create_d3d(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev2, NULL, &ctx2) : E_FAIL;
+    if (SUCCEEDED(hr)) hr = ID3D11Device_QueryInterface(dev2, &IID_IDXGIDevice, (void **)&dxgi2);
+    if (SUCCEEDED(hr)) hr = ID2D1Factory1_CreateDevice(factory, dxgi2, &dd2);
+    if (SUCCEEDED(hr)) hr = ID2D1Device_CreateDeviceContext(dd2, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc_a);
+    if (SUCCEEDED(hr)) hr = QI(dc_a, &IID_DC2, &dc2_2);
+    ok(hr == S_OK && dc2_2, "same-factory second device context: %#lx", hr);
+    if (dc2_2) {
+        TIS_PROPS p = { 1, 1, 1, 0, 0 };
+        void *t = GARBAGE;
+        hr = ((transformed_t)SLOT(dc2_2, CREATE_TRANSFORMED))(dc2_2, is, &p, &t);
+        ok(hr == WRONG_RESOURCE_DOMAIN && !t, "same-factory other-device CreateTransformedImageSource: %#lx %p", hr, t);
+        REL(dc2_2);
+    }
+    if (dc_a) REL(dc_a);
+    if (dd2) REL(dd2);
+    if (dxgi2) IDXGIDevice_Release(dxgi2);
+    if (ctx2) ID3D11DeviceContext_Release(ctx2);
+    if (dev2) ID3D11Device_Release(dev2);
+}
+
+static void test_command_list(void *is)
+{
+    ID2D1Image *prev = NULL;
+    ID2D1DeviceContext_GetTarget(dc, &prev);
+    ID2D1CommandList *cl = NULL;
+    HRESULT hr = ID2D1DeviceContext_CreateCommandList(dc, &cl);
+    ok(hr == S_OK && cl, "CreateCommandList: %#lx", hr);
+    void *t = transformed(is, 3 /* ROTATE_CLOCKWISE180 */, 1, 1, 0, &hr);
+    if (cl && t) {
+        D2D1_POINT_2F p1 = { 0, 0 }, p2 = { 16, 0 };
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)cl);
+        ID2D1RenderTarget_BeginDraw(AS_RT(dc));
+        ID2D1DeviceContext_DrawImage(dc, (ID2D1Image *)is, &p1, NULL, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        ID2D1DeviceContext_DrawImage(dc, (ID2D1Image *)t, &p2, NULL, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        hr = ID2D1RenderTarget_EndDraw(AS_RT(dc), NULL, NULL);
+        ok(hr == S_OK && ((HRESULT (WINAPI *)(void *))SLOT(cl, 5))(cl) == S_OK, "record DXGI + transformed image sources into command list: %#lx", hr);
+        ID2D1DeviceContext_SetTarget(dc, prev);
+        begin();
+        ID2D1DeviceContext_DrawImage(dc, (ID2D1Image *)cl, NULL, NULL, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        hr = finish();
+        ok(hr == S_OK && at(0, 0) == R && at(SW - 1, SH - 1) == WH && at(16, 0) == WH && at(16 + SW - 1, SH - 1) == R,
+           "command list replay: %#lx (%08lx,%08lx) (%08lx,%08lx)", hr, at(0, 0), at(SW - 1, SH - 1), at(16, 0), at(16 + SW - 1, SH - 1));
+    }
+    if (t) REL(t);
+    if (cl) REL(cl);
+    if (prev) REL(prev);
 }
 
 static void test_all(void)
@@ -480,6 +531,7 @@ static void test_all(void)
         test_transformed_api(is);
         test_orientations(is, "DXGI");
         test_transformed_brush(is);
+        test_command_list(is);
         test_other_factory(is, tex);
         ok(REL(is) == 0, "the DXGI image source goes");
     }
