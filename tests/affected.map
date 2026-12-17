@@ -2983,3 +2983,14 @@ src/crypt_keys.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/crypt32.cpp           ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
 src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+# wave_1074: runtime-internal allocation checks (Deep Audit #40): GetProcAddress cache, image mapping, path resolution,
+# WOW64 redirection, kernel objects
+tests/wave_1074_audit40_runtime_oom.c ^wave_1074_audit40_runtime_oom\b
+src/amd_gpu.cpp           ^wave_1074_audit40_runtime_oom\b
+src/loader_api.cpp        ^wave_1074_audit40_runtime_oom\b
+src/loader_builtin.cpp    ^wave_1074_audit40_runtime_oom\b
+src/loader_image.cpp      ^(exelib|wave_1074_audit40_runtime_oom)\b
+src/process_env.cpp       ^(files|process|wave_1074_audit40_runtime_oom)\b
+src/sync.cpp              ^(sync|threads|wave_1074_audit40_runtime_oom)\b
+src/wayland_surface.cpp   ^wave_1074_audit40_runtime_oom\b
+src/cxa_guard.cpp         ^(cxx|threads|wave_1074_audit40_runtime_oom)\b

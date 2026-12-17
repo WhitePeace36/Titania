@@ -1009,15 +1009,16 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
             gpa_last = perm;
             pthread_mutex_lock(&gpa_lock);
             builtin_exports *x = (builtin_exports *)perm->exports;
-            if (!x) { x = (builtin_exports *)calloc(1, sizeof *x); __atomic_store_n(&perm->exports, (void *)x, __ATOMIC_RELEASE); }
-            if (!by_name) { if ((uintptr_t)name < GPA_ORDS) __atomic_store_n(&x->ords[(uintptr_t)name], p ? p : GPA_NOTFOUND, __ATOMIC_RELEASE); }
+            if (!x && (x = (builtin_exports *)calloc(1, sizeof *x))) __atomic_store_n(&perm->exports, (void *)x, __ATOMIC_RELEASE);
+            if (!x) { /* out of memory: return p uncached */ }
+            else if (!by_name) { if ((uintptr_t)name < GPA_ORDS) __atomic_store_n(&x->ords[(uintptr_t)name], p ? p : GPA_NOTFOUND, __ATOMIC_RELEASE); }
             else if (x->nnames < GPA_NAMES * 3 / 4) {
                 uint32_t hh = gpa_hash(name);
                 unsigned i = hh;
                 while (x->names[i & (GPA_NAMES - 1)]) { if (x->names[i & (GPA_NAMES - 1)]->h == hh && !strcmp(x->names[i & (GPA_NAMES - 1)]->name, name)) break; i++; }
-                if (!x->names[i & (GPA_NAMES - 1)]) {
-                    size_t l = strlen(name);
-                    gpa_name *e = (gpa_name *)malloc(sizeof *e + l);
+                size_t l = strlen(name);
+                gpa_name *e;   /* out of memory: return p unmemoized */
+                if (!x->names[i & (GPA_NAMES - 1)] && (e = (gpa_name *)malloc(sizeof *e + l))) {
                     e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, name, l + 1);
                     __atomic_store_n(&x->names[i & (GPA_NAMES - 1)], e, __ATOMIC_RELEASE);
                     x->nnames++;

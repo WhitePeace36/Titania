@@ -998,10 +998,12 @@ void *tt_builtin_lookup(const char *dll, const char *func)
         if (!dup) {
             size_t fl = strlen(func);
             lookup_ent *e = (lookup_ent *)malloc(sizeof *e + ln + 1 + fl);
-            e->h = h; e->fn = fn;
-            memcpy(e->key, lname, ln); e->key[ln] = '!'; memcpy(e->key + ln + 1, func, fl + 1);
-            __atomic_store_n(&lookup_tab[i & (LOOKUP_SLOTS - 1)], e, __ATOMIC_RELEASE);
-            lookup_count++;
+            if (e) {   /* out of memory: return fn unmemoized */
+                e->h = h; e->fn = fn;
+                memcpy(e->key, lname, ln); e->key[ln] = '!'; memcpy(e->key + ln + 1, func, fl + 1);
+                __atomic_store_n(&lookup_tab[i & (LOOKUP_SLOTS - 1)], e, __ATOMIC_RELEASE);
+                lookup_count++;
+            }
         }
     }
     pthread_mutex_unlock(&lookup_memo_lock);

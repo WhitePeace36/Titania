@@ -463,13 +463,20 @@ __asm__(".pushsection .text\n.type tt_susp_ret_tramp,@function\n"
         "    ret\n    .cfi_endproc\n.size tt_susp_ret_tramp,.-tt_susp_ret_tramp\n.popsection\n");
 #endif
 static void stop_signal(pid_t tid, bool force);
+/* a fatal message: into TITANIA_LOG when set (Steam's logs hold no stderr), else stderr; no locks or allocation, and
+ * the log is opened here when a constructor gets here before process start opened it */
+static void susp_fatal_log(const char *msg, size_t n)
+{
+    int fd = tt_log_fd();
+    if (write(fd >= 0 ? fd : 2, msg, n) < 0) { /* dropped */ }
+}
 static __thread bool susp_ret_probing;   /* the test hook: take the stop's path without a suspension */
 /* the libc call has returned: the address to go on at */
 extern "C" uintptr_t tt_susp_ret_take(void)
 {
     uintptr_t ra = susp_ret_addr;
     susp_ret_addr = 0; susp_ret_slot = NULL;
-    if (!ra) { static const char msg[] = "titania: return trampoline without a return address\n"; if (write(2, msg, sizeof msg - 1) < 0) { } abort(); }
+    if (!ra) { static const char msg[] = "titania: return trampoline without a return address\n"; susp_fatal_log(msg, sizeof msg - 1); abort(); }
     return ra;
 }
 /* ... and the stop, if the suspension still stands */
@@ -1539,7 +1546,7 @@ void tt_mutex_region(pthread_mutex_t *m)
     }
     /* (bug: a registration beyond the table's size was only logged, and that lock was silently no region) */
     static const char msg[] = "titania: tt_mutex_region: table full\n";
-    if (write(2, msg, sizeof msg - 1) < 0) { /* dropped */ }
+    susp_fatal_log(msg, sizeof msg - 1);
     abort();
 }
 bool tt_mutex_region_named(const pthread_mutex_t *m)

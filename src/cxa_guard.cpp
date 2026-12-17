@@ -25,6 +25,14 @@
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include "titania.h"
+namespace tt_process { int tt_log_fd(void); }
+/* a fatal message: into TITANIA_LOG when set (Steam's logs hold no stderr), else stderr. tt_log_fd only does getenv
+ * and open the first time: no locks, no statics with guards (this runs inside static initialisation) */
+static void guard_fatal_log(const char *msg, size_t n)
+{
+    int fd = tt_process::tt_log_fd();
+    (void)!write(fd >= 0 ? fd : 2, msg, n);
+}
 
 namespace {
 constexpr uint32_t WAITERS = 0x80000000u;
@@ -55,7 +63,7 @@ __attribute__((visibility("hidden"))) int __cxa_guard_acquire(int64_t *guard)
         }
         if ((cur & ~WAITERS) == self) {
             static const char msg[] = "titania: recursive initialisation of a function-local static (it waits for itself)\n";
-            (void)!write(2, msg, sizeof msg - 1);
+            guard_fatal_log(msg, sizeof msg - 1);
             abort();
         }
         if (!(cur & WAITERS) && !__atomic_compare_exchange_n(word(g), &cur, cur | WAITERS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))

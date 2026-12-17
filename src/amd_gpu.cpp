@@ -267,6 +267,7 @@ int tt_gpu_list(const tt_gpu **out)
         std::vector<tt_gpu> v;
         enumerate(v);
         gpus = (tt_gpu *)calloc(v.size() + 1, sizeof *gpus);
+        if (!gpus) { *out = nullptr; return 0; }   /* out of memory: no GPUs now, enumerate again on the next call */
         if (!v.empty()) memcpy(gpus, v.data(), v.size() * sizeof *gpus);
         gpu_count = (int)v.size();
         for (auto &g : v)

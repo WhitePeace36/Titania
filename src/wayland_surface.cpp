@@ -1892,6 +1892,7 @@ extern "C" char *tt_user32_dup_title_utf8(tt_window *w);
 struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)calloc(1, sizeof *ww));
+    if (!ww) return NULL;   /* out of memory: the window has no surface, as without a compositor */
     ww->win = w;
     ww->cached_title = tt_user32_dup_title_utf8(w);
     ww->scale = 1.0;
