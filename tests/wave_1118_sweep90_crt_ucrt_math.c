@@ -89,6 +89,8 @@ static void test_ucrt_remquo(void)
     CHECK(isnan(r) && q == 0, "remquo(1, 0) q %d", q);
     q = 0x7777; float rf = remquof_(1.0f, NAN, &q);
     CHECK(isnan(rf) && q == 0, "remquof(1, NaN) q %d", q);
+    q = 0x7777; r = remquo_(5.0, INF, &q);
+    CHECK(r == 5.0 && q == 0, "remquo(5, Inf) %g q %d", r, q);
     q = 0; r = remquo_(5.0, 3.0, &q);
     CHECK(r == -1.0 && q == 2, "remquo(5, 3) %g q %d", r, q);
 }
@@ -258,8 +260,7 @@ int main(void)
     if (!g_ms || !g_uc) { fprintf(stderr, "FAIL: msvcrt %p ucrtbase %p\n", (void *)g_ms, (void *)g_uc); return 1; }
     iph_t (__cdecl *set_ms)(iph_t) = (void *)sym(g_ms, "_set_invalid_parameter_handler");
     iph_t (__cdecl *set_uc)(iph_t) = (void *)sym(g_uc, "_set_invalid_parameter_handler");
-    CHECK(set_ms && set_uc, "_set_invalid_parameter_handler");
-    if (set_ms) set_ms(quiet_iph);
+    CHECK(!set_ms && set_uc, "_set_invalid_parameter_handler (ucrtbase only on Win11)");
     if (set_uc) set_uc(quiet_iph);
     test_exports();
     test_ucrt_rounding();

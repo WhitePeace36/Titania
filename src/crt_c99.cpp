@@ -58,10 +58,22 @@ static CDECL double tt_modfl(double x, double *i) { return modf(x, i); }
 static CDECL double tt_powl(double x, double y) { X87LibmPrecision p; return p.out(pow(p.in(x), p.in(y))); }
 static CDECL double tt_remainderl(double x, double y) { return remainder(x, y); }
 static CDECL float tt_remainderf(float x, float y) { return remainderf(x, y); }
-/* the quotient is 0 when there is none (NaN, an infinite x, a zero y): Win11 26100 remquo(0, NaN) stores 0; the host's
- * x64 remquo leaves it unwritten */
-static CDECL double tt_remquo(double x, double y, int *q) { int t = 0; if (q) *q = 0; return remquo(x, y, q ? q : &t); }
-static CDECL float tt_remquof(float x, float y, int *q) { int t = 0; if (q) *q = 0; return remquof(x, y, q ? q : &t); }
+/* the quotient is 0 when there is none (NaN, an infinite x, a zero y) or an infinite y: Win11 26100 remquo(0, NaN)
+ * stores 0; host x64 glibc leaves *q unwritten and i386 glibc overwrites *q with 4 on Inf/0/NaN */
+static CDECL double tt_remquo(double x, double y, int *q)
+{
+    int t = 0;
+    double r = remquo(x, y, &t);
+    if (q) *q = (isnan(r) || isinf(y)) ? 0 : t;
+    return r;
+}
+static CDECL float tt_remquof(float x, float y, int *q)
+{
+    int t = 0;
+    float r = remquof(x, y, &t);
+    if (q) *q = (isnan(r) || isinf(y)) ? 0 : t;
+    return r;
+}
 static CDECL float tt_nextafterf(float x, float y) { return nextafterf(x, y); }
 static CDECL double tt_nextafterl(double x, double y) { return nextafter(x, y); }
 /* nexttoward's second argument is a long double, which is double for MSVC */
