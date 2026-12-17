@@ -240,7 +240,14 @@ static void dd_drop(void *d, struct wl_data_device *dev)
     tt_wl_unlock();
     flush();
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&t, &a, drop_reader, j)) { close(j->fd); delete j; }
+    if (pthread_create(&t, &a, drop_reader, j)) {   /* no reader: the offer goes now (the source sees the drop cancelled) */
+        close(j->fd);
+        tt_wl_lock();
+        if (j->rec) offer_free(j->rec); else wl_data_offer_destroy(j->offer);
+        tt_wl_unlock();
+        flush();
+        delete j;
+    }
     pthread_attr_destroy(&a);
 }
 
