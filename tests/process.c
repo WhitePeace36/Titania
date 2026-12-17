@@ -2099,7 +2099,7 @@ static void test_exit_locks(void)
     static const struct { int how, holder; DWORD code; } cases[] = {
         /* stdout's lock, its holder suspended. (Not exit: it flushes under the stream locks and waits, on Windows
          * too, and mingw's startup code registers an fflush with atexit.) */
-        { 0, 0, 21 }, { 1, 0, 21 }, { 2, 0, 3 }, { 3, 0, 21 },
+        { 0, 0, 21 }, { 1, 0, 21 }, { 2, 0, 0xC0000409u /* Win11 26100 UCRT abort() fast-fail */ }, { 3, 0, 21 },
         { 0, 1, 21 }, { 3, 1, 21 },                                            /* an fopen stream's lock, its holder terminated */
         { 0, 2, 21 }, { 4, 2, 21 },                                            /* a running holder that lets go after 100 ms */
         { 0, 3, 21 },                                                          /* a running holder that never lets go */
