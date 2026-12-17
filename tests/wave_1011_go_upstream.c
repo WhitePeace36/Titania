@@ -390,9 +390,29 @@ static void test_rooted_symlink(void)
     /* a verbatim link name (Go's fixLongPath): still its drive's root (bug: the host's /) */
     swprintf(l, MAX_PATH, L"\\\\?\\%ls\\root_link_v", g_dir);
     check_root_link(l, drv);
+    /* a link on a D:..Y: drive: that drive's root (bug: Z:\, the host's /: the drive came from the link's host path,
+     * which named only C: and Z:). Windows: DefineDosDevice; Titania: the prefix's dosdevices link. */
+    WCHAR dev[3] = L"?:", root[4] = L"?:\\", pfx[MAX_PATH], dl[MAX_PATH + 32] = L"";
+    DWORD m = GetLogicalDrives();
+    for (WCHAR c = L'T'; c <= L'Y' && dev[0] == L'?'; c++) if (!(m >> (c - L'A') & 1)) dev[0] = c;
+    if (dev[0] != L'?') {
+        root[0] = dev[0];
+        BOOL defined = DefineDosDeviceW(0, dev, g_dir);
+        if (GetFileAttributesW(root) == INVALID_FILE_ATTRIBUTES && GetEnvironmentVariableW(L"TITANIA_PREFIX", pfx, MAX_PATH)) {
+            for (WCHAR *c = pfx; *c; c++) if (*c == L'/') *c = L'\\';
+            swprintf(dl, MAX_PATH + 32, L"Z:%ls\\dosdevices\\%lc:", pfx, dev[0] | 0x20);
+            if (!CreateSymbolicLinkW(dl, g_dir, SYMBOLIC_LINK_FLAG_DIRECTORY)) dl[0] = 0;
+        }
+        if (GetFileAttributesW(root) != INVALID_FILE_ATTRIBUTES) {
+            swprintf(l, MAX_PATH, L"%ls\\root_link_d", dev);
+            check_root_link(l, root);
+        } else printf("skip rooted link on %ls: no such drive\n", dev);
+        if (dl[0]) CHECK(RemoveDirectoryW(dl), "remove the drive link %lu", GetLastError());
+        if (defined) CHECK(DefineDosDeviceW(DDD_REMOVE_DEFINITION, dev, NULL), "remove %ls %lu", dev, GetLastError());
+    } else printf("skip rooted link on another drive: no free letter\n");
     /* the current directory on another drive (a program started from a host directory: Z:): the link's drive, not
      * the current one (bug: Z:\, the host's /) */
-    DWORD m = GetLogicalDrives();
+    m = GetLogicalDrives();
     for (int i = 0; i < 26 && other[0] == L'?'; i++)
         if ((m >> i & 1) && (L'A' + i) != (g_dir[0] & ~0x20) && SetCurrentDirectoryW((WCHAR[]){ (WCHAR)(L'A' + i), L':', L'\\', 0 })) other[0] = (WCHAR)(L'A' + i);
     if (other[0] == L'?') { printf("skip rooted link from another drive: none\n"); return; }

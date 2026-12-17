@@ -303,6 +303,7 @@ static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
 
 /* ------------------------------------------------------------------ links, drives, search path */
 
+WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
 static char *w2unix(const WCHAR *w) { char *u = tt_w2u(w, -1); char *x = tt_win_to_unix(u); free(u); return x; }
 static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
 {
@@ -329,9 +330,17 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     char *l = w2unix(link), *tu = tt_w2u(target, -1), *t;
     if (!l) { free(tu); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (rooted && tu) {   /* "\x": on the volume that holds the link (Windows, Go's os.Symlink), not the current drive; never the raw "\" (the host's /) */
-        char *lw = tt_unix_to_win(l), *d = lw && lw[0] && lw[1] == ':' ? (char *)malloc(strlen(tu) + 3) : nullptr;
-        if (d) { d[0] = lw[0]; d[1] = ':'; strcpy(d + 2, tu); }
-        free(lw); free(tu);
+        /* the link's Windows path, not tt_unix_to_win(l): that only knows C: and Z: (a D: link became Z:, the host's /) */
+        size_t fo;
+        const WCHAR *ln = link[0] == '\\' && link[1] == '?' && link[2] == '?' && link[3] == '\\' ? link + 4 : link;   /* NT "\??\D:\x" */
+        WCHAR *full = tt_rtl_full_alloc(ln, &fo, nullptr), *f = full;
+        if (f && f[0] == '\\' && f[1] == '\\' && (f[2] == '?' || f[2] == '.') && f[3] == '\\') f += 4;   /* "\\?\D:\x" */
+        bool drive = f && (unsigned)((f[0] | 0x20) - 'a') < 26u && f[1] == ':' && f[2] == '\\';
+        char *d = drive ? (char *)malloc(strlen(tu) + 3) : nullptr;
+        if (d) { d[0] = (char)f[0]; d[1] = ':'; strcpy(d + 2, tu); }
+        free(tu);
+        if (full && !drive) { free(full); free(l); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* UNC link: no drive for "\x" */
+        free(full);
         tu = d;
     }
     if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
