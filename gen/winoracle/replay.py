@@ -28,6 +28,7 @@ ACCEPTED = os.path.join(ROOT, 'tests/winoracle/accepted.tsv')
 ARCH = {'x64': 'x64', 'x86_64': 'x64', 'amd64': 'x64', 'x86': 'x86', 'i386': 'x86', 'i686': 'x86'}
 TITANIA = {'x64': 'build/titania', 'x86': 'build32/titania'}
 WIN_TSV = re.compile(r'^(\w+)_win26100_(x64|x86)\.tsv$')
+UPSTREAM = '#upstream-oracle'     # tools/win_probe/run_upstream.py's TSVs: PASS/FAIL statuses, not this format
 STATUS = re.compile(r'^(OK|INFO|TIMEOUT|(EXC|SKIP|CRASH):.*)$')    # the v2 status column
 NOT_FAILURES = ('WIN_FLAKY', 'SKU', 'TAINT')
 sys.dont_write_bytecode = True
@@ -43,6 +44,9 @@ def load(path):
         for line in f:
             line = line.rstrip('\r\n')
             if line.startswith('#'):
+                if line.startswith(UPSTREAM):
+                    raise SystemExit('%s: an upstream-oracle TSV, compare it with tools/win_probe/run_upstream.py diff'
+                                     % path)
                 if line.startswith(('#oracle', '#titania')):
                     v2 |= line.startswith('#oracle v2')
                     meta.update(re.findall(r'(\w+)=(\S+)', line))
@@ -193,6 +197,9 @@ def inventory(results):
     for p in Path(results).rglob('*_win26100_*.tsv'):
         m = WIN_TSV.match(p.name)
         if m and 'titania' not in p.relative_to(results).parts:     # not replay's own runs
+            with open(p, errors='replace') as f:
+                if f.readline().startswith(UPSTREAM):   # run_upstream.py's: same name pattern, other format
+                    continue
             found.append((m.group(1), m.group(2), str(p)))
     return sorted(found)
 
@@ -332,6 +339,14 @@ def cmd_selftest(_):
         rows, meta = load(v2)
         assert meta['suite'] == 'core' and meta['product'] == '3', meta
         assert rows['k.x.1#2'] == ('EXC:C0000005', '-', '-', '-') and rows['k.x.2'][0] == 'INFO', rows
+        # run_upstream.py's TSVs: same name pattern, PASS/FAIL statuses: load refuses them, the inventory skips them
+        up = put('go_win26100_x64.tsv', '#upstream-oracle v1 suite=go arch=x64\ngo.os.A\tFAIL\t-\t-\t-\n')
+        try:
+            load(up)
+            raise AssertionError('an upstream-oracle TSV loaded')
+        except SystemExit:
+            pass
+        assert inventory(d) == [('sweep9', 'x64', v1)], inventory(d)
 
         def classes(win, tt, **kw):
             return {k: c for k, c, _, _ in diff(win, tt, **kw)}
