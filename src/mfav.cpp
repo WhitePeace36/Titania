@@ -513,15 +513,18 @@ LONGLONG tt_av_to_100ns(int64_t t, AVRational tb)
 }
 HRESULT tt_av_sample(const uint8_t *data, size_t n, LONGLONG ts, LONGLONG dur, IMFSample_ **out)
 {
-    IMFMediaBuffer_ *b;
-    tt_mf_create_memory_buffer((DWORD)n, &b);
+    if (n != (DWORD)n) return E_INVALIDARG;   /* the buffer length is a DWORD */
+    IMFMediaBuffer_ *b = nullptr;
+    HRESULT hr = tt_mf_create_memory_buffer((DWORD)n, &b);
+    if (hr < 0) return hr;   /* E_OUTOFMEMORY: a big packet in a 32-bit process */
     BYTE *p = nullptr;
     if (b->Lock(&p, nullptr, nullptr) < 0) { b->Release(); return E_FAIL; }
     if (n) memcpy(p, data, n);
     b->Unlock();
     b->SetCurrentLength((DWORD)n);
-    IMFSample_ *smp;
-    tt_mf_create_sample(&smp);
+    IMFSample_ *smp = nullptr;
+    hr = tt_mf_create_sample(&smp);
+    if (hr < 0) { b->Release(); return hr; }
     smp->AddBuffer(b);
     b->Release();
     smp->SetSampleTime(ts);
@@ -542,8 +545,9 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
         }
         if (!o.sws) return E_FAIL;
         int size = av.av_image_get_buffer_size(o.pix, o.w, o.h, 1);
-        IMFMediaBuffer_ *b;
-        tt_mf_create_memory_buffer((DWORD)size, &b);
+        IMFMediaBuffer_ *b = nullptr;
+        HRESULT hr = tt_mf_create_memory_buffer((DWORD)size, &b);
+        if (hr < 0) return hr;
         BYTE *p = nullptr;
         if (b->Lock(&p, nullptr, nullptr) < 0) { b->Release(); return E_FAIL; }
         uint8_t *planes[4]; int lines[4];
@@ -552,8 +556,9 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
         av.sws_scale(o.sws, f->data, f->linesize, 0, f->height, planes, lines);
         b->Unlock();
         b->SetCurrentLength((DWORD)size);
-        IMFSample_ *smp;
-        tt_mf_create_sample(&smp);
+        IMFSample_ *smp = nullptr;
+        hr = tt_mf_create_sample(&smp);
+        if (hr < 0) { b->Release(); return hr; }
         smp->AddBuffer(b);
         b->Release();
         smp->SetSampleTime(tt_av_to_100ns(pts, tb));

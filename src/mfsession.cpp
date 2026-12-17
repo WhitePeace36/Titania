@@ -1907,12 +1907,14 @@ public:
             t->GetOutputStreamInfo(0, &info);
             MFT_OUTPUT_DATA_BUFFER_ buf = {};
             if (!(info.dwFlags & 0x300 /* PROVIDES / CAN_PROVIDE_SAMPLES */)) {
-                IMFMediaBuffer_ *mb;
+                IMFMediaBuffer_ *mb = nullptr;
                 DWORD align = info.cbSize ? info.cbSize : 1u;
                 DWORD cb = info.cbSize >= 65536u ? info.cbSize : (65536u / align * align);
                 if (!cb) cb = align;
-                tt_mf_create_sample(&buf.pSample);
-                tt_mf_create_memory_buffer(cb, &mb);
+                if (tt_mf_create_sample(&buf.pSample) < 0 || tt_mf_create_memory_buffer(cb, &mb) < 0) {
+                    if (buf.pSample) buf.pSample->Release();
+                    return FAIL;
+                }
                 buf.pSample->AddBuffer(mb);
                 mb->Release();
             }

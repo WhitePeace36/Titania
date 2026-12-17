@@ -522,7 +522,7 @@ static HRESULT create_memory_buffer(DWORD max, DWORD align, IMFMediaBuffer_ **ou
     return S_OK;
 }
 HRESULT tt_mf_create_media_type(IMFMediaType_ **out) { if (!out) return E_POINTER; *out = new MediaType; return S_OK; }
-HRESULT tt_mf_create_sample(IMFSample_ **out) { if (!out) return E_POINTER; *out = new Sample; return S_OK; }
+HRESULT tt_mf_create_sample(IMFSample_ **out) { if (!out) return E_POINTER; *out = new (std::nothrow) Sample; return *out ? S_OK : E_OUTOFMEMORY; }
 HRESULT tt_mf_create_memory_buffer(DWORD max, IMFMediaBuffer_ **out) { return create_memory_buffer(max, 15, out); }
 
 static WINAPI HRESULT tt_MFCreateAttributes(IMFAttributes_ **out, UINT size) { (void)size; if (!out) return E_POINTER; AttributeStore *a = new (std::nothrow) AttributeStore; if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }

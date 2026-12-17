@@ -2286,3 +2286,7 @@ tests/wave_1002_ntlm_cab.c ^wave_1002_ntlm_cab\b
 src/cab.cpp               ^(wave_1002_ntlm_cab|wave_1000|msi)\b
 src/schannel.cpp          ^(wave_1002_ntlm_cab|wave_852|wave_915)\b
 src/http.cpp              ^(winhttpws|winhttp|wininet)\b
+src/crypt_msg.cpp         ^(crypt_bigfile|mssip32_lru_521|wintrust_cryptnet|authenticode)\b
+src/crypt_sip.cpp         ^(crypt_bigfile|mssip32_lru_521)\b
+src/wintrust_cat.cpp      ^(crypt_bigfile|mssip32_lru_521)\b
+src/crypt_int.h           ^(crypt_bigfile|mssip32_lru_521|wintrust_cryptnet|authenticode|crypt32)\b

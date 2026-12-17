@@ -533,9 +533,9 @@ bool decode_spc_indirect(const BYTE *d, size_t n, OwnedIndirectData &out)
 
 /* Extract and decode the CertificateTrustList (CTL_INFO) from a DER PKCS#7 SignedData (.cat).
  * Caller frees the returned block with tt_heap_free(). */
-CTL_INFO *decode_ctl_from_cat(const std::vector<unsigned char> &f)
+CTL_INFO *decode_ctl_from_cat(Bytes f)
 {
-    if (f.size() < 16 || f[0] != 0x30) return nullptr;
+    if (f.size() < 16 || f.size() > (size_t)LONG_MAX || f[0] != 0x30) return nullptr;   /* (d2i takes a long) */
     const unsigned char *p = f.data();
     PKCS7 *p7 = d2i_PKCS7(nullptr, &p, (long)f.size());
     if (!p7) return nullptr;
@@ -666,7 +666,6 @@ void ensure_catroot_dirs(const GUID_ &sub)
 /* ---- Catalog Admin handles & HCATINFO contexts (thread-safe, ABA-safe) ---- */
 constexpr DWORD CATADMIN_MAGIC = 0x54414343;
 constexpr DWORD CATINFO_MAGIC  = 0x49544143;
-constexpr size_t MAX_CAT_FILE_BYTES = 16 * 1024 * 1024;
 
 struct cat_admin {
     DWORD magic = CATADMIN_MAGIC;
@@ -714,8 +713,8 @@ BOOL calc_hash(const EVP_MD *md, HANDLE file, DWORD *len, BYTE *out, DWORD flags
     if (!out) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return TRUE; }
     if (*len < need) { *len = need; return fail(ERROR_INSUFFICIENT_BUFFER_); }
     if (!tt_mem_writable(out, need)) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<unsigned char> f;
-    if (!read_handle_all(file, f)) return fail(ERROR_INVALID_HANDLE);
+    FileView f;
+    if (!map_handle(file, f)) return fail(ERROR_INVALID_HANDLE);
     std::vector<unsigned char> h = file_hash_auth(f, md);
     memcpy(out, h.data(), need);
     *len = need;
@@ -828,7 +827,7 @@ std::vector<WCHAR> ctl_entry_tag_w(const CTL_ENTRY &e)
     return tag;
 }
 
-bool load_catalog_into_store(CatStore *s, const std::vector<unsigned char> &bytes)
+bool load_catalog_into_store(CatStore *s, Bytes bytes)
 {
     CTL_INFO *ci = decode_ctl_from_cat(bytes);
     if (!ci) return false;
@@ -1064,7 +1063,7 @@ void delete_provider_reg(const std::string &guid_str, const char *stage)
 /* ---- Shared cr:: helpers used by crypt_msg.cpp & crypt_sip.cpp ---- */
 namespace cr {
 
-bool is_catalog_bytes(const std::vector<unsigned char> &f)
+bool is_catalog_bytes(Bytes f)
 {
     CTL_INFO *ci = decode_ctl_from_cat(f);
     if (!ci) return false;
@@ -1072,9 +1071,9 @@ bool is_catalog_bytes(const std::vector<unsigned char> &f)
     return true;
 }
 
-bool catalog_match_member(const std::vector<unsigned char> &cat_bytes, const WCHAR *member_tag,
+bool catalog_match_member(Bytes cat_bytes, const WCHAR *member_tag,
                           const BYTE *calc_hash, DWORD calc_hash_len,
-                          const std::vector<unsigned char> *member_file)
+                          const Bytes *member_file)
 {
     if ((!calc_hash || !calc_hash_len) && !member_file) return false;
     CTL_INFO *ci = decode_ctl_from_cat(cat_bytes);
@@ -1247,10 +1246,10 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
             }
         }
     }
-    std::vector<unsigned char> f;
+    FileView f;
     bool got = (fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1)
-                   ? read_handle_all(fi->hFile, f)
-                   : (fi->pcwszFilePath && read_file_w(fi->pcwszFilePath, f));
+                   ? map_handle(fi->hFile, f)
+                   : (fi->pcwszFilePath && map_file_w(fi->pcwszFilePath, f));
     if (!got || f.empty()) return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     if (!file_signature(f, nullptr)) return set_err(TRUST_E_NOSIGNATURE_);
     return 0; /* S_OK */
@@ -2438,9 +2437,9 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
         base8 = b;
     }
 
-    std::vector<unsigned char> data;
-    if (!read_file_w(catalogFile, data)) return (void *)(intptr_t)fail(ERROR_FILE_NOT_FOUND_);
-    if (data.empty() || data.size() > MAX_CAT_FILE_BYTES || !is_catalog_bytes(data))
+    FileView data;
+    if (!map_file_w(catalogFile, data, MAX_CAT_FILE_BYTES)) return (void *)(intptr_t)fail(ERROR_FILE_NOT_FOUND_);
+    if (data.empty() || data.file_size > MAX_CAT_FILE_BYTES || !is_catalog_bytes(data))
         return (void *)(intptr_t)fail(11 /* ERROR_BAD_FORMAT */);
 
     std::string unix_dir, win_dir;
@@ -2671,13 +2670,13 @@ static WINAPI BOOL tt_CryptCATCatalogInfoFromContext(void *ctx, CATALOG_INFO_ *i
 /* ---- IsCatalogFile & CryptCAT* catalog store APIs ---- */
 static WINAPI BOOL tt_IsCatalogFile(HANDLE hFile, WCHAR *pwszFileName)
 {
-    std::vector<unsigned char> data;
+    FileView data;   /* a catalog is at most MAX_CAT_FILE_BYTES: a bigger file is not read */
     bool ok = false;
-    if (hFile && hFile != (HANDLE)(intptr_t)-1) ok = read_handle_all(hFile, data);
-    else if (pwszFileName) ok = read_file_w(pwszFileName, data);
+    if (hFile && hFile != (HANDLE)(intptr_t)-1) ok = map_handle(hFile, data, MAX_CAT_FILE_BYTES);
+    else if (pwszFileName) ok = map_file_w(pwszFileName, data, MAX_CAT_FILE_BYTES);
     else return fail(ERROR_INVALID_PARAMETER);
     if (!ok) return FALSE;
-    return is_catalog_bytes(data) ? TRUE : FALSE;
+    return data.file_size <= MAX_CAT_FILE_BYTES && is_catalog_bytes(data) ? TRUE : FALSE;
 }
 
 static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, ULONG_PTR hProv, DWORD dwPublicVersion, DWORD dwEncodingType)
@@ -2701,13 +2700,13 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
     std::string upath = u;
     free(u);
 
-    std::vector<unsigned char> existing;
+    FileView existing;
     bool file_exists = false;
     {
         struct stat st;
         if (stat(upath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
             file_exists = true;
-            if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && st.st_size > 0) read_file_w(pwszFileName, existing);
+            if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && st.st_size > 0) map_file_w(pwszFileName, existing);
         }
     }
     if (mode == 4 /* CRYPTCAT_OPEN_EXISTING */ && !file_exists) {
@@ -2930,8 +2929,8 @@ static WINAPI BOOL tt_CryptCATVerifyMember(HANDLE hCatalog, CRYPTCATMEMBER_ *pCa
         return fail(ERROR_INVALID_DATA);
 
     if (!filename_w.empty() && filename_w[0] != 0) {
-        std::vector<unsigned char> file_bytes;
-        if (!read_file_w(filename_w.data(), file_bytes)) return fail(ERROR_FILE_NOT_FOUND_);
+        FileView file_bytes;
+        if (!map_file_w(filename_w.data(), file_bytes)) return fail(ERROR_FILE_NOT_FOUND_);
         std::vector<unsigned char> actual = file_hash_auth(file_bytes, md);
         if (actual.size() != expected_digest.size() || memcmp(actual.data(), expected_digest.data(), actual.size()) != 0) {
             /* Also try raw file digest for non-PE/CAB/CFB files */
@@ -3999,8 +3998,8 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
 
         std::string resolved_path = cdf_is_abs_path(file_path) ? file_path : cdf_join_path(cdf_dir, file_path);
         std::vector<WCHAR> resolved_w = u2w(resolved_path);
-        std::vector<unsigned char> file_bytes;
-        if (!read_file_w(resolved_w.data(), file_bytes)) {
+        FileView file_bytes;
+        if (!map_file_w(resolved_w.data(), file_bytes)) {
             invoke_cdf_error(pfnParseError, CRYPTCAT_E_AREA_MEMBER_, CRYPTCAT_E_CDF_MEMBER_FILENOTFOUND_, full_line);
             {
                 tt::ScopedLock l(catcdf_lock);

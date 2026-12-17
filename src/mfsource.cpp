@@ -1460,13 +1460,19 @@ public:
         AVRational tb = s->st->time_base;
         LONGLONG ts = tt_av_to_100ns(p->pts != AV_NOPTS_VALUE ? p->pts : p->dts, tb);
         bool key = p->flags & AV_PKT_FLAG_KEY;
-        IMFSample_ *smp;
+        IMFSample_ *smp = nullptr;
+        HRESULT hr;
         if (s->annexb.nal_len) {
             std::vector<uint8_t> nal;
             s->annexb.convert(p->data, p->size, &nal, key);
-            tt_av_sample(nal.data(), nal.size(), ts, tt_av_to_100ns(p->duration, tb), &smp);
-        } else tt_av_sample(p->data, (size_t)p->size, ts, tt_av_to_100ns(p->duration, tb), &smp);
+            hr = tt_av_sample(nal.data(), nal.size(), ts, tt_av_to_100ns(p->duration, tb), &smp);
+        } else hr = tt_av_sample(p->data, (size_t)p->size, ts, tt_av_to_100ns(p->duration, tb), &smp);
         av.av_packet_free(&p);
+        if (hr < 0) {   /* no memory for the sample: the stream fails as Windows' sources do */
+            if (token) drop.push_back(token);
+            s->event(MEError_, hr);
+            return;
+        }
         if (key) smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
         if (token) { smp->SetUnknown(MFSampleExtension_Token, token); drop.push_back(token); }
         s->event_unk(MEMediaSample, smp);

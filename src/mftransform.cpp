@@ -977,11 +977,12 @@ public:
                 IMFMediaBuffer_ *db = nullptr;
                 bool own = !dst;
                 size_t avail = is_mp3dec() ? std::min<size_t>(fifo_size(), min_bytes) : fifo_size();
-                if (own) { tt_mf_create_sample(&dst); tt_mf_create_memory_buffer((DWORD)avail, &db); dst->AddBuffer(db); }
-                else if (dst->ConvertToContiguousBuffer(&db) < 0) return E_INVALIDARG;
-                drop.push_back(db);
+                HRESULT mk = S_OK;   /* no memory for our own sample: an error, not a crash */
+                if (own && (mk = tt_mf_create_sample(&dst)) >= 0 && (mk = tt_mf_create_memory_buffer((DWORD)avail, &db)) >= 0) dst->AddBuffer(db);
+                else if (!own && dst->ConvertToContiguousBuffer(&db) < 0) return E_INVALIDARG;
+                if (db) drop.push_back(db);
                 BYTE *dp = nullptr; DWORD dmax = 0;
-                if (db->Lock(&dp, &dmax, nullptr) < 0) { if (own) drop.push_back(dst); res = E_FAIL; }
+                if (mk < 0 || db->Lock(&dp, &dmax, nullptr) < 0) { if (own && dst) drop.push_back(dst); res = mk < 0 ? mk : E_FAIL; }
                 else {
                     DWORD take = (DWORD)std::min<size_t>(avail, dmax / align * align);
                     if (take) memcpy(dp, fifo_.data() + fifo_head_, take);

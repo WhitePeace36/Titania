@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <wincodec.h>
+#include <wincodecsdk.h>
 #include <shlwapi.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -382,9 +383,11 @@ static void test_wic_proxies(void)
         IStream_Release(memstm);
     }
 
-    /* Metadata query writer/reader + IEnumString WIC proxies */
+    /* Metadata query writer/reader + IEnumString WIC proxies. A metadata format, not a container: for
+     * GUID_ContainerFormatPng Windows makes the Unknown handler, which takes only a blob at "/" (E_INVALIDARG
+     * for a named value, WINCODEC_ERR_UNSUPPORTEDOPERATION for a removal). An IFD takes tags by id. */
     IWICMetadataQueryWriter *qw = NULL;
-    hr = p_IWICImagingFactory_CreateQueryWriter_Proxy(fac, &GUID_ContainerFormatPng, NULL, &qw);
+    hr = p_IWICImagingFactory_CreateQueryWriter_Proxy(fac, &GUID_MetadataFormatIfd, NULL, &qw);
     CHECK(hr == S_OK && qw != NULL, "CreateQueryWriter_Proxy hr=0x%lx", (unsigned long)hr);
     if (qw) {
         PROPVARIANT pv, out_pv;
@@ -392,8 +395,8 @@ static void test_wic_proxies(void)
         memset(&out_pv, 0, sizeof(out_pv));
         pv.vt = VT_UI4;
         pv.ulVal = 0x12345678u;
-        CHECK(p_IWICMetadataQueryWriter_SetMetadataByName_Proxy(qw, L"/testkey", &pv) == S_OK, "SetMetadataByName_Proxy");
-        CHECK(p_IWICMetadataQueryReader_GetMetadataByName_Proxy((IWICMetadataQueryReader *)qw, L"/testkey", &out_pv) == S_OK &&
+        CHECK(p_IWICMetadataQueryWriter_SetMetadataByName_Proxy(qw, L"/{ushort=4660}", &pv) == S_OK, "SetMetadataByName_Proxy");
+        CHECK(p_IWICMetadataQueryReader_GetMetadataByName_Proxy((IWICMetadataQueryReader *)qw, L"/{ushort=4660}", &out_pv) == S_OK &&
               out_pv.vt == VT_UI4 && out_pv.ulVal == 0x12345678u, "GetMetadataByName_Proxy");
         IEnumString *es = NULL;
         CHECK(p_IWICMetadataQueryReader_GetEnumerator_Proxy((IWICMetadataQueryReader *)qw, &es) == S_OK && es != NULL, "GetEnumerator_Proxy");
@@ -405,7 +408,7 @@ static void test_wic_proxies(void)
             CHECK(p_IEnumString_Reset_WIC_Proxy(es) == S_OK, "IEnumString_Reset_WIC_Proxy");
             IEnumString_Release(es);
         }
-        CHECK(p_IWICMetadataQueryWriter_RemoveMetadataByName_Proxy(qw, L"/testkey") == S_OK, "RemoveMetadataByName_Proxy");
+        CHECK(p_IWICMetadataQueryWriter_RemoveMetadataByName_Proxy(qw, L"/{ushort=4660}") == S_OK, "RemoveMetadataByName_Proxy");
         IWICMetadataQueryWriter_Release(qw);
     }
 

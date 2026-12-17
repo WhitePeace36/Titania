@@ -14,6 +14,7 @@
 #include "titania.h"
 #include <openssl/evp.h>
 #include <openssl/x509.h>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -323,26 +324,42 @@ bool name_eq_canon(const BLOB &a, const BLOB &b);
 bool read_reg_wstr(HANDLE key, const WCHAR *val_name, WCHAR *buf, size_t cap_chars);
 
 /* crypt_msg.cpp helpers shared with wintrust_cat.cpp and crypt_sip.cpp */
-bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out);
-bool read_handle_all(HANDLE h, std::vector<unsigned char> &out);
-bool is_pe_file(const std::vector<unsigned char> &f);
-bool pe_sec_dir_offset(const std::vector<unsigned char> &f, size_t *pe_out, size_t *cks_out, size_t *dir_out);
-bool is_cfb_file(const std::vector<unsigned char> &f);
-bool is_cab_file(const std::vector<unsigned char> &f);
-bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig);
-bool pe_image_hash_any(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out, bool require_sig = false);
-bool cfb_signature(const std::vector<unsigned char> &f, std::vector<unsigned char> *sig);
-bool cfb_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out);
-bool cab_signature(const std::vector<unsigned char> &f, uint32_t *pos, std::vector<unsigned char> *sig);
-bool cab_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out);
-bool file_signature(const std::vector<unsigned char> &f, std::vector<unsigned char> *sig);
-bool file_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out);
-std::vector<unsigned char> file_hash_auth(const std::vector<unsigned char> &f, const EVP_MD *md);
+using Bytes = std::span<const unsigned char>;
+/* A subject file mapped read-only, as Windows' SIPs map it: no heap copy, so a multi-GB file costs address
+ * space instead of memory, and one the address space cannot hold (i386) is an error, not a bad_alloc abort.
+ * With a `max` below the file's size only that head is mapped (file type sniffing). borrow(): a caller's blob. */
+struct FileView : Bytes {
+    uint64_t file_size = 0;   /* the whole file's size */
+    FileView() = default;
+    FileView(const FileView &) = delete;
+    FileView &operator=(const FileView &) = delete;
+    ~FileView();
+    bool map_fd(int fd, size_t max = SIZE_MAX);
+    void borrow(Bytes b) { static_cast<Bytes &>(*this) = b; file_size = b.size(); }
+private:
+    bool mapped_ = false;
+};
+bool map_file_w(const WCHAR *path, FileView &out, size_t max = SIZE_MAX);
+bool map_handle(HANDLE h, FileView &out, size_t max = SIZE_MAX);   /* a file handle's file (any position) */
+constexpr size_t MAX_CAT_FILE_BYTES = 16 * 1024 * 1024;   /* catalogs larger than this are not read */
+bool is_pe_file(Bytes f);
+bool pe_sec_dir_offset(Bytes f, size_t *pe_out, size_t *cks_out, size_t *dir_out);
+bool is_cfb_file(Bytes f);
+bool is_cab_file(Bytes f);
+bool pe_signature(Bytes f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig);
+bool pe_image_hash_any(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out, bool require_sig = false);
+bool cfb_signature(Bytes f, std::vector<unsigned char> *sig);
+bool cfb_image_hash(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out);
+bool cab_signature(Bytes f, uint32_t *pos, std::vector<unsigned char> *sig);
+bool cab_image_hash(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out);
+bool file_signature(Bytes f, std::vector<unsigned char> *sig);
+bool file_image_hash(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out);
+std::vector<unsigned char> file_hash_auth(Bytes f, const EVP_MD *md);
 bool indirect_digest_der(const std::vector<unsigned char> &der, const EVP_MD **md, std::vector<unsigned char> &dig);
-bool is_catalog_bytes(const std::vector<unsigned char> &f);
+bool is_catalog_bytes(Bytes f);
 bool catalog_has_hash(const std::vector<unsigned char> &cat_bytes, const BYTE *hash, DWORD hash_len);
-bool catalog_match_member(const std::vector<unsigned char> &cat_bytes, const WCHAR *member_tag,
+bool catalog_match_member(Bytes cat_bytes, const WCHAR *member_tag,
                           const BYTE *calc_hash, DWORD calc_hash_len,
-                          const std::vector<unsigned char> *member_file);
+                          const Bytes *member_file);
 
 } // namespace cr
