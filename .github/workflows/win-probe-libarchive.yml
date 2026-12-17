@@ -49,14 +49,16 @@ jobs:
           # every external library off (the runner's Strawberry Perl and vcpkg carry zlib, bzip2, ...); WERROR off
           # so a newer MSVC's warnings never fail the build. libarchive asks for CMake 2.8.12: POLICY_VERSION_MINIMUM
           # for CMake 4, and CMP0091 NEW (3.15) or CMAKE_MSVC_RUNTIME_LIBRARY is ignored and /MD stays.
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $log = "out\build_libarchive_${{ matrix.arch }}.log"
           cmake -S la -B lab -A $plat -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DENABLE_WERROR=OFF -DENABLE_TEST=ON -DENABLE_CNG=ON `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_SHARED_LIBS=OFF -DENABLE_WERROR=OFF -DENABLE_TEST=ON -DENABLE_CNG=ON `
             -DENABLE_OPENSSL=OFF -DENABLE_MBEDTLS=OFF -DENABLE_NETTLE=OFF -DENABLE_LIBB2=OFF -DENABLE_ZLIB=OFF `
             -DENABLE_BZip2=OFF -DENABLE_LZMA=OFF -DENABLE_ZSTD=OFF -DENABLE_LZ4=OFF -DENABLE_LZO=OFF `
             -DENABLE_LIBXML2=OFF -DENABLE_EXPAT=OFF -DENABLE_PCREPOSIX=OFF -DENABLE_PCRE2POSIX=OFF `
-            -DENABLE_ICONV=OFF -DENABLE_TAR=OFF -DENABLE_CPIO=OFF -DENABLE_CAT=OFF -DENABLE_INSTALL=OFF
+            -DENABLE_ICONV=OFF -DENABLE_TAR=OFF -DENABLE_CPIO=OFF -DENABLE_CAT=OFF -DENABLE_INSTALL=OFF 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE) { throw "cmake configure failed" }
-          cmake --build lab --config Release --target libarchive_test --parallel
+          cmake --build lab --config Release --target libarchive_test --parallel 2>&1 | Tee-Object -Append -FilePath $log
           if ($LASTEXITCODE) { throw "cmake build failed" }
           $d = "out\bin\libarchive\${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $d, out\bin\libarchive\ref | Out-Null
@@ -67,6 +69,7 @@ jobs:
             -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
           $deps = & $dumpbin /nologo /dependents "$d\libarchive_test.exe" | Out-String
+          Add-Content -Path $log -Value "`n=== dumpbin ===`n$deps"
           if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin failed:`n$deps" }
           if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "not /MT static:`n$deps" }
           $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
@@ -121,7 +124,12 @@ jobs:
           fi
           sums() { (cd "$1" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS); }
           n=0
+          logs=0
           for arch in x64 x86; do
+              if [ -f "res/build_libarchive_$arch.log" ]; then
+                  tail -n 120 "res/build_libarchive_$arch.log" > "$tree/build_libarchive_$arch.log"
+                  logs=$((logs + 1))
+              fi
               tsv="res/libarchive_win26100_$arch.tsv"
               # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
               [ -f "$tsv" ] && [ -f "res/bin/libarchive/$arch/libarchive_test.exe" ] || continue
@@ -133,11 +141,13 @@ jobs:
               echo "libarchive $arch: $(grep -vc '^#' "$tsv") rows"
               n=$((n + 1))
           done
-          [ "$n" -gt 0 ] || { echo "::warning title=publish::no libarchive results"; exit 0; }
-          # the reference files of the pinned tag, the same for both arches: one copy, replaced whole
-          rm -rf "${tree:?}/bin/libarchive/ref"
-          cp -r res/bin/libarchive/ref "$tree/bin/libarchive/"
-          sums "$tree/bin/libarchive/ref"
+          [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no libarchive results"; exit 0; }
+          if [ "$n" -gt 0 ]; then
+              # the reference files of the pinned tag, the same for both arches: one copy, replaced whole
+              rm -rf "${tree:?}/bin/libarchive/ref"
+              cp -r res/bin/libarchive/ref "$tree/bin/libarchive/"
+              sums "$tree/bin/libarchive/ref"
+          fi
           # the merged tree in an index of its own (the checkout's stays as it is)
           export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-libarchive.index"
           (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
