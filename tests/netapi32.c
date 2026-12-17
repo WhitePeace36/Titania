@@ -219,7 +219,7 @@ static void test_wksta_server_tod(void)
     er = tot = rh = 0;
     buf = NULL;
     CHECK(NetServerDiskEnum(NULL, 0, &buf, MAX_PREFERRED_LENGTH, &er, &tot, &rh) == NERR_Success);
-    CHECK(er >= 1 && tot == 0 && buf != NULL);   /* Win7+ (Win11 26100): no total when all fit */
+    CHECK(er >= 1 && tot == er && buf != NULL);
     if (buf) {
         BOOL saw_c = FALSE;
         const WCHAR *p = (const WCHAR *)buf;

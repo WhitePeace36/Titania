@@ -2238,7 +2238,7 @@ static void test_narrow_ints(void)
     }
     /* errno and the end pointer (Wine's msvcrt string tests) */
     char *end; const char *str;
-    *perr = EBADF; CHECK(strtol("-1234", &end, 0) == -1234 && *perr == EBADF);                 /* untouched on success */
+    *perr = EBADF; CHECK(strtol("-1234", &end, 0) == -1234 && *perr == 0);                     /* Win11 26100 msvcrt.dll clears errno */
     *perr = 0; CHECK(strtol("2147483648", &end, 10) == LONG_MAX && *perr == ERANGE && *end == 0);
     *perr = 0; CHECK(strtoul("-2", NULL, 0) == (unsigned long)-2 && *perr == 0);
     *perr = 0; CHECK(strtoul("-4294967295", NULL, 0) == 1 && *perr == 0);

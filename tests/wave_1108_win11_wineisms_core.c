@@ -41,7 +41,7 @@ static void atoms(void)
     }
     len = 0;
     CHECK(query(t, 0, NULL, NULL, NULL, &len) == (NTSTATUS)0xC000000D);
-    CHECK(query(t, 0xC000, NULL, NULL, NULL, &len) == (NTSTATUS)0xC0000008);
+    CHECK(query(t, (USHORT)(a + 1), NULL, NULL, NULL, &len) == (NTSTATUS)0xC0000008);
     ref = pin = 0;
     CHECK(query(t, 1, &ref, &pin, NULL, &len) == 0 && ref == 1 && pin == 1);
     ref = 0; pin = 9;
@@ -269,10 +269,12 @@ static void crt(void)
     CHECK(gm64(&t64) == NULL);
     memset(&tm, 0, sizeof tm);
     CHECK(gm64s(&tm, &t64) == 22 && tm.year == -1 && tm.hour == -1);
-    t64 = 32535215999LL;   /* msvcrt.dll keeps its 64-bit maximum */
-    CHECK(gm64(&t64) != NULL);
+    t64 = 32535291599LL;   /* _MAX__TIME64_T + 46800: 3001-01-01 20:59:59 UTC (Win11 26100 msvcrt) */
+    p = gm64(&t64);
+    CHECK(p != NULL && p->year == 1101 && p->mon == 0 && p->mday == 1 && p->hour == 20 && p->min == 59 && p->sec == 59);
+    CHECK(gm64s(&tm, &t64) == 0 && tm.year == 1101 && tm.hour == 20 && tm.sec == 59);
     t64++;
-    CHECK(gm64(&t64) == NULL);
+    CHECK(gm64(&t64) == NULL && gm64s(&tm, &t64) == 22);
 }
 
 /* ---- 7. WldpGetLockdownPolicy */

@@ -550,8 +550,9 @@ static void test_crt(void)
             CHECK(pMcpS(NULL, 0, "a", 1) == EINVAL, "memcpy_s(NULL dst)");
         }
         if (pMGm64) {
-            int64_t neg = -1, zero = 0;
-            CHECK(pMGm64(&neg) == NULL, "msvcrt _gmtime64(-1)");
+            int64_t neg = -1, under = -43201, zero = 0;
+            CHECK(pMGm64(&neg) != NULL, "msvcrt _gmtime64(-1)");
+            CHECK(pMGm64(&under) == NULL, "msvcrt _gmtime64(-43201)");
             CHECK(pMGm64(&zero) != NULL, "msvcrt _gmtime64(0)");
         }
     }

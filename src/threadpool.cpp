@@ -349,7 +349,7 @@ bool idle_wait_locked(tp_pool *p, idle_worker *self)
         DWORD r = tt_wait_ex(0, nullptr, false, ms, true, idle_woken);
         pthread_mutex_lock(&p->lock);
         if (__atomic_load_n(&self->woken, __ATOMIC_ACQUIRE)) return true;
-        if (r == WAIT_IO_COMPLETION) continue;   /* (still in the list and counted idle) */
+        if (r == WAIT_IO_COMPLETION || r == 0x101 /* STATUS_ALERTED */) continue;   /* (still in the list and counted idle) */
         for (idle_worker **pp = &p->idle_list; *pp; pp = &(*pp)->next) if (*pp == self) { *pp = self->next; break; }
         p->idle--;
         return false;

@@ -291,12 +291,13 @@ static ms_tm *crt_gmtime_range(int64_t t, int64_t min_t, int64_t max, ms_tm *out
     return out;
 }
 static const int64_t UCRT_GMTIME_MIN = -43200LL;
+static const int64_t MSVCRT_GMTIME64_MAX = 0x793406FFFLL + 46800LL;   /* 32535291599LL: 3001-01-01 20:59:59 UTC */
 static const int64_t UCRT_GMTIME64_MAX = 0x793406FFFLL + 1605600LL;
 CDECL ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
 /* gmtime takes times from -43200 (12 hours before 1970) in msvcrt.dll as in the UCRT on Win11 26100 (Wine's msvcrt
- * time.c 186 and 258 expect XP's NULL/EINVAL); msvcrt.dll keeps its 64-bit maximum */
-static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MAX_TIME64, &tm_buf, true); }
-static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, MAX_TIME64, false, true); }
+ * time.c 186 and 258 expect XP's NULL/EINVAL); msvcrt.dll caps at _MAX__TIME64_T + 46800 (time.c 319-335) */
+static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, &tm_buf, true); }
+static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, MSVCRT_GMTIME64_MAX, false, true); }
 CDECL ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME32, true, &tm_buf); }
 static CDECL ms_tm *ucrt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, &tm_buf, true); }
 static CDECL int ucrt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, false, true); }
