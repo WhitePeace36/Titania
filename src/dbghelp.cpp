@@ -130,6 +130,8 @@ struct module_info {
     uint8_t pdb_guid[16] = {};
     DWORD pdb_sig = 0;
     DWORD pdb_age = 0;
+    DWORD cv_sig = 0;                  /* CodeView record signature ('RSDS'/'NB10') and its PDB name */
+    std::string cv_data;
     BOOL pdb_unmatched = FALSE;
     bool builtin;
     bool loaded_syms = false;
@@ -256,7 +258,7 @@ void load_symbols(module_info &mi)
     auto in_image = [&](DWORD rva, uint64_t bytes) {
         return (uint64_t)rva + bytes <= mi.size && (!bytes || tt_mem_readable(b + rva, (size_t)bytes));
     };
-    if (ed && in_image(ed->AddressOfFunctions, 4ull * ed->NumberOfFunctions) &&
+    if (ed && in_image((DWORD)((const uint8_t *)ed - b), sizeof *ed) && in_image(ed->AddressOfFunctions, 4ull * ed->NumberOfFunctions) &&
         in_image(ed->AddressOfNames, 4ull * ed->NumberOfNames) && in_image(ed->AddressOfNameOrdinals, 2ull * ed->NumberOfNames)) {
         const DWORD *funcs = (const DWORD *)(b + ed->AddressOfFunctions), *names = (const DWORD *)(b + ed->AddressOfNames);
         const WORD *ords = (const WORD *)(b + ed->AddressOfNameOrdinals);
@@ -674,6 +676,8 @@ template <class C> BOOL module_info_t(HANDLE process, DWORD64 addr, IMAGEHLP_MOD
             put(out.LoadedPdbName, m->loaded_pdb, 256);
         }
         if (sz >= offsetof(IMAGEHLP_MODULE64_T<C>, PdbUnmatched)) {
+            out.CVSig = m->cv_sig;
+            put(out.CVData, m->cv_data, 780);
             out.PdbSig = m->pdb_sig;
             memcpy(&out.PdbSig70, m->pdb_guid, 16);
             out.PdbAge = m->pdb_age;
@@ -1021,6 +1025,8 @@ static WINAPI BOOL tt_SymEnumSymbolsW(HANDLE process, DWORD64 base, const WCHAR 
 namespace {
 void load_pdb(sym_process *p, module_info &mi);
 bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, uint8_t out_guid[16]);
+bool read_pe_sig_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz,
+                      std::string *out_pdb_name, uint8_t out_pdb_guid[16], DWORD *out_pdb_age, bool *out_has_rsds);
 bool paths_match_srcsrv(const std::string &entry, const std::string &query);
 bool read_guest_cstr(const char *p, size_t max_len, std::string &out);
 bool read_guest_wstr(const WCHAR *p, size_t max_len, std::string &out);
@@ -2174,6 +2180,25 @@ void load_pdb(sym_process *p, module_info &mi)
     bool has_rsds = false;
     uint8_t rsds_guid[16] = {};
     DWORD rsds_age = 0;
+    auto add_rsds_cands = [&](const std::string &rsds) {
+        if (rsds.empty()) return;
+        cands.push_back(rsds);
+        std::string bname = file_of_path(rsds);
+        std::string mdir = dir_of_path(mi.image);
+        if (!mdir.empty() && !bname.empty()) cands.push_back(mdir + "\\" + bname);
+        char *su = tt_w2u(p->search.c_str(), -1);
+        if (su) {
+            const char *sp = su;
+            while (*sp) {
+                const char *semi = strchr(sp, ';');
+                std::string sd = semi ? std::string(sp, semi - sp) : std::string(sp);
+                if (!sd.empty() && !bname.empty()) cands.push_back(sd + "\\" + bname);
+                if (!semi) break;
+                sp = semi + 1;
+            }
+            free(su);
+        }
+    };
 
     /* Extract RSDS PDB path from PE debug directory when base is a readable PE image */
     if (!mi.builtin && mi.base && mi.base <= (DWORD64)UINTPTR_MAX && tt_mem_readable((void *)(uintptr_t)mi.base, 0x40)) {
@@ -2195,29 +2220,21 @@ void load_pdb(sym_process *p, module_info &mi)
                         size_t max_n = dd[k].SizeOfData - 24;
                         const void *nul = memchr(cv + 24, 0, max_n);
                         size_t plen = nul ? (size_t)((const uint8_t *)nul - (cv + 24)) : max_n;
-                        std::string rsds((const char *)(cv + 24), plen);
-                        if (!rsds.empty()) {
-                            cands.push_back(rsds);
-                            std::string bname = file_of_path(rsds);
-                            std::string mdir = dir_of_path(mi.image);
-                            if (!mdir.empty() && !bname.empty()) cands.push_back(mdir + "\\" + bname);
-                            char *su = tt_w2u(p->search.c_str(), -1);
-                            if (su) {
-                                const char *sp = su;
-                                while (*sp) {
-                                    const char *semi = strchr(sp, ';');
-                                    std::string sd = semi ? std::string(sp, semi - sp) : std::string(sp);
-                                    if (!sd.empty() && !bname.empty()) cands.push_back(sd + "\\" + bname);
-                                    if (!semi) break;
-                                    sp = semi + 1;
-                                }
-                                free(su);
-                            }
-                        }
+                        add_rsds_cands(std::string((const char *)(cv + 24), plen));
                         break;
                     }
                 }
             }
+        }
+    }
+    /* not mapped at its base (dump analysers, out-of-process symbolizers): the GUID/age come from the image on disk */
+    const std::string &disk_img = mi.loaded_image.empty() ? mi.image : mi.loaded_image;
+    if (!has_rsds && !mi.builtin && !disk_img.empty() && !ends_with_pdb(disk_img)) {
+        if (char *u = tt_win_to_unix(disk_img.c_str())) {
+            std::string rsds;
+            read_pe_sig_info(u, nullptr, nullptr, &rsds, rsds_guid, &rsds_age, &has_rsds);
+            free(u);
+            if (has_rsds) add_rsds_cands(rsds);
         }
     }
     if (!mi.image.empty() && !ends_with_pdb(mi.image)) {
@@ -4340,6 +4357,10 @@ static void resolve_module_debug_info(sym_process *p, module_info &mi)
     bool is_pe = read_pe_index_details(uimg, ts, imgsz, stripped, dbg_name, pdb_name, guid, pdb_sig, pdb_age, has_rsds, has_nb10, has_dbgdir);
     free(uimg);
     if (!is_pe) return;
+    if (has_rsds || has_nb10) {
+        mi.cv_sig = has_rsds ? 0x53445352u /* 'RSDS' */ : 0x3031424Eu /* 'NB10' */;
+        mi.cv_data = pdb_name;
+    }
     if (has_rsds) {
         memcpy(mi.pdb_guid, guid, 16);
         mi.pdb_age = pdb_age;
@@ -5416,6 +5437,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             free(path);
             DWORD dsz = 0;
             const IMAGE_DEBUG_DIRECTORY *dd = m->builtin ? nullptr : (const IMAGE_DEBUG_DIRECTORY *)dir_data(m->base, 6 /* DEBUG */, &dsz);
+            if (dd && !tt_mem_readable(dd, dsz)) dd = nullptr;   /* dir_data probes only the first 64 bytes */
             for (DWORD k = 0; dd && k < dsz / sizeof *dd; k++)
                 if (dd[k].Type == 2 /* CODEVIEW */ && dd[k].AddressOfRawData && dd[k].SizeOfData < 4096 &&
                     tt_mem_readable((uint8_t *)m->base + dd[k].AddressOfRawData, dd[k].SizeOfData)) {

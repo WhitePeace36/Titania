@@ -1518,6 +1518,30 @@ static void test_conv_case(void)
     CHECK(wcstombs_s(&r, a, sizeof a, L"a\x20AC", 2) == 0 && r == 2 && !strcmp(a, "a"));    /* count cuts the euro: it goes */
     CHECK(_wcstombs_s_l(&r, a, sizeof a, L"xy", _TRUNCATE, NULL) == 0 && r == 3 && !strcmp(a, "xy"));
     CHECK(_mbstowcs_s_l(&r, w, 8, "xy", _TRUNCATE, NULL) == 0 && r == 3 && !wcscmp(w, L"xy") && _mbstowcs_s_l(&r, w, 8, NULL, 1, NULL) == EINVAL);
+    /* unterminated sources ending right before a no-access page: only count (or what fits the buffer) is read
+     * (bug: wcstombs_s read on to the source's NUL, mbstowcs_s one character past count) */
+    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD oldp = 0;
+    CHECK(pg && VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &oldp));
+    if (pg) {
+        wchar_t *we = (wchar_t *)(pg + 0x1000) - 4;
+        char *ae = (char *)pg + 0x1000 - 4;
+        memcpy(we, L"abcd", 4 * sizeof(wchar_t));
+        memcpy(ae, "abcd", 4);
+        for (int c = 0; c < 2; c++) {   /* UTF-8, then "C" */
+            CHECK(wcstombs_s(&r, a, sizeof a, we, 4) == 0 && r == 5 && !strcmp(a, "abcd"));
+            CHECK(_wcstombs_s_l(&r, a, 3, we, _TRUNCATE, NULL) == STRUNCATE && r == 3 && !strcmp(a, "ab"));
+            CHECK(wcstombs_s(&r, a, 3, we, 8) == ERANGE && a[0] == 0);
+            CHECK(_mbstowcs_s_l(&r, w, 8, ae, 4, NULL) == 0 && r == 5 && !wcscmp(w, L"abcd"));
+            CHECK(_mbstowcs_s_l(&r, w, 3, ae, _TRUNCATE, NULL) == STRUNCATE && r == 3 && !wcscmp(w, L"ab"));
+            setlocale(LC_ALL, "C");
+        }
+        CHECK(mbstowcs(w, ae, 4) == 4 && wcstombs(a, we, 4) == 4 && !memcmp(a, "abcd", 4));
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
+    /* count is wide characters, not bytes (bug: a DBCS string was cut to count bytes) */
+    if (setlocale(LC_ALL, ".932"))
+        CHECK(_mbstowcs_s_l(&r, w, 8, "\x82\xa0\x82\xa2", 2, NULL) == 0 && r == 3 && w[0] == 0x3042 && w[1] == 0x3044);
     setlocale(LC_ALL, "C");
     /* case: only the bytes that change are written (a literal passes), ASCII only */
     CHECK(!strcmp(_strlwr((char *)"already lower"), "already lower") && !strcmp(_strupr((char *)"ALREADY UPPER 1"), "ALREADY UPPER 1"));

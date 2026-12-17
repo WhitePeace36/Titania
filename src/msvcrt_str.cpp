@@ -978,6 +978,7 @@ static size_t wcs_to_mbs(char *d, const WCHAR *s, size_t n, void *loc)
     if (cp == 65001) { int l = tt_utf16_to_utf8(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; char *t = tt_w2u(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c); free(t); return (size_t)l < n ? (size_t)l : n; }
     size_t k = 0;
     for (const WCHAR *p = s;; p++) {
+        if (d && k >= n) return k;   /* full: like UCRT, read no further */
         WCHAR c = rd16(p);
         if (!c) { if (d && k < n) d[k] = 0; return k; }
         char b[4]; int l = crt_wc_char(cp, c, b);
@@ -993,10 +994,11 @@ static size_t mbs_to_wcs(WCHAR *d, const char *s, size_t n, void *loc)
     if (cp == 65001) { int l = tt_utf8_to_utf16(s, -1, NULL, 0) - 1; if (!d) return (size_t)l; WCHAR *t = tt_u2w(s, -1); size_t c = (size_t)l < n ? (size_t)l + 1 : n; memcpy(d, t, c * 2); free(t); return (size_t)l < n ? (size_t)l : n; }
     size_t k = 0;
     for (const char *p = s;;) {
+        if (d && k >= n) return k;   /* full: like UCRT, read no further */
         WCHAR w; int l = crt_mb_char(cp, p, *p ? 2 : 1, &w);   /* a lead byte's partner is there or the NUL */
         if (l < 0) { errno = 42 /* EILSEQ */; return (size_t)-1; }
         if (!l) { if (d && k < n) wr16(d + k, 0); return k; }
-        if (d) { if (k >= n) return k; wr16(d + k, w); }
+        if (d) wr16(d + k, w);
         k++; p += l;
     }
 }

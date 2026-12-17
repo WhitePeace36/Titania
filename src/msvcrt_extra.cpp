@@ -659,9 +659,11 @@ static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size
     if ((!dst && n) || (dst && !n) || !src) { if (dst && n) dst[0] = 0; return invalid(EINVAL_); }
     std::u16string w;
     unsigned cp = crt_ctype_cp(loc);
+    /* like UCRT, read only min(count, n) wide chars' worth (count == _TRUNCATE is SIZE_MAX; n of them leave no room for
+     * the NUL), checked before src[i]: a counted source need not be terminated (bug: read on to its NUL) */
+    size_t lim = !dst ? (size_t)-1 : count < n ? count : n;
     if (cp == 65001) {
-        size_t lim = (!dst || count == (size_t)-1) ? (size_t)-1 : count;
-        for (size_t i = 0; src[i] && w.size() < lim; ) {
+        for (size_t i = 0; w.size() < lim && src[i]; ) {
             unsigned char c = (unsigned char)src[i];
             uint32_t u = c;
             size_t len = c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0;
@@ -681,7 +683,7 @@ static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size
             }
             if (u <= 0xFFFF) w.push_back((char16_t)u);
             else {
-                if (w.size() + 2 > lim) break;
+                if (w.size() + 2 > lim && lim == count) break;   /* past count: stop; past the buffer: truncated below */
                 u -= 0x10000;
                 w.push_back((char16_t)(0xD800 + (u >> 10)));
                 w.push_back((char16_t)(0xDC00 + (u & 0x3FF)));
@@ -689,9 +691,8 @@ static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size
             i += len;
         }
     } else {
-        size_t slen = !dst ? strlen(src) : strnlen(src, count == (size_t)-1 ? (size_t)-1 >> 1 : count);
-        for (size_t i = 0; i < slen;) {
-            WCHAR c; int l = crt_mb_char(cp, src + i, slen - i, &c);
+        for (size_t i = 0; w.size() < lim && src[i];) {   /* bug: count was taken as bytes, cutting DBCS strings short */
+            WCHAR c; int l = crt_mb_char(cp, src + i, 2, &c);   /* a lead byte's trail is checked for NUL */
             if (l <= 0) { if (dst) dst[0] = 0; return fail(EILSEQ_); }
             w.push_back(c); i += (size_t)l;
         }

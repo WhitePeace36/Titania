@@ -2312,7 +2312,6 @@ static void test_pdh_413(void)
     FreeLibrary(pdh);
 }
 
-/* Synthetic MSF 7.00 PDB with Stream 1 (GUID + age + /names), Stream 3 (DBI), Stream 4 (/names), Stream 5 (Module C13 lines) */
 /* a module image in memory only (no file, no sections): headers at 0x80, 64 KiB */
 static BYTE *fake_image(void)
 {
@@ -2351,11 +2350,57 @@ static BYTE *fake_image_rsds(const GUID *guid, DWORD age)
     memcpy(m + 0x2118, name, sizeof name);
     return m;
 }
+/* an image file (not loaded) whose RSDS record names tt_lines_413.pdb with this GUID and age */
+static BOOL write_rsds_exe(const char *path, const GUID *guid, DWORD age)
+{
+    static BYTE f[0x400];
+    static const char name[] = "tt_lines_413.pdb";
+    memset(f, 0, sizeof f);
+    f[0] = 'M'; f[1] = 'Z'; *(LONG *)(f + 0x3C) = 0x80;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(f + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+#ifdef _WIN64
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+#else
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+#endif
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof nt->OptionalHeader;
+    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR_MAGIC;
+    nt->OptionalHeader.SectionAlignment = 0x1000;
+    nt->OptionalHeader.FileAlignment = 0x200;
+    nt->OptionalHeader.SizeOfImage = 0x10000;
+    nt->OptionalHeader.SizeOfHeaders = 0x200;
+    nt->OptionalHeader.NumberOfRvaAndSizes = 16;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0x2000;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = sizeof(IMAGE_DEBUG_DIRECTORY);
+    IMAGE_SECTION_HEADER *sh = IMAGE_FIRST_SECTION(nt);
+    memcpy(sh->Name, ".rdata", 6);
+    sh->Misc.VirtualSize = 0x200; sh->VirtualAddress = 0x2000;
+    sh->SizeOfRawData = 0x200; sh->PointerToRawData = 0x200;
+    sh->Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    IMAGE_DEBUG_DIRECTORY *dd = (IMAGE_DEBUG_DIRECTORY *)(f + 0x200);
+    dd->Type = IMAGE_DEBUG_TYPE_CODEVIEW;
+    dd->SizeOfData = 24 + sizeof name;
+    dd->AddressOfRawData = 0x2100;
+    dd->PointerToRawData = 0x300;
+    memcpy(f + 0x300, "RSDS", 4);
+    memcpy(f + 0x304, guid, 16);
+    memcpy(f + 0x314, &age, 4);
+    memcpy(f + 0x318, name, sizeof name);
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, f, sizeof f, &wr, NULL) && wr == sizeof f;
+    CloseHandle(h);
+    return ok;
+}
 /* SymFromAddr on modules whose export table points outside the image or at an unterminated name (packed or
  * protected modules; the loader does not check it): FALSE (bug: the walk read off the image under the symbol lock) */
 static void test_bad_eat(void)
 {
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 5; k++) {
         BYTE *m = fake_image();
         CHECK(m != NULL);
         if (!m) return;
@@ -2372,6 +2417,12 @@ static void test_bad_eat(void)
         if (k == 1) ed->AddressOfFunctions = 0xFFFFFFF0u;               /* wraps */
         if (k == 2) *(DWORD *)(m + 0x1104) = 0xFFFFFF00u;               /* a name outside the image */
         if (k == 3) memset(m + 0x1110, 'A', 0x10000 - 0x1110);          /* a name unterminated to the image end */
+        if (k == 4) {   /* the directory's last 4 bytes before a no-access page (bug: its header was read unchecked) */
+            nt->OptionalHeader.DataDirectory[0].VirtualAddress = 0xEFFC;
+            nt->OptionalHeader.DataDirectory[0].Size = 4;
+            DWORD old;
+            CHECK(VirtualProtect(m + 0xF000, 0x1000, PAGE_NOACCESS, &old));
+        }
         DWORD64 base = (DWORD64)(ULONG_PTR)m, disp = 0;
         CHECK(SymLoadModuleEx(proc, NULL, NULL, "tt_bad_eat", base, 0x10000, NULL, SLMFLAG_VIRTUAL) == base);
         char sbuf[sizeof(SYMBOL_INFO) + 64]; SYMBOL_INFO *ps = (SYMBOL_INFO *)sbuf;
@@ -2381,7 +2432,9 @@ static void test_bad_eat(void)
         VirtualFree(m, 0, MEM_RELEASE);
     }
 }
-static BOOL write_test_pdb_lines_413(const char *path, const GUID *guid, DWORD age)
+/* Synthetic MSF 7.00 PDB with Stream 1 (GUID + age + /names), Stream 3 (DBI), Stream 4 (/names), Stream 5 (Module C13
+ * lines); mods module records in the DBI all name stream 5 (more than one: a crafted PDB) */
+static BOOL write_test_pdb_lines_413(const char *path, const GUID *guid, DWORD age, int mods)
 {
     BYTE *img = (BYTE *)calloc(10, 4096);
     if (!img) return FALSE;
@@ -2457,14 +2510,16 @@ static BOOL write_test_pdb_lines_413(const char *path, const GUID *guid, DWORD a
     BYTE *s3 = img + 5 * 4096;
     size_t mod_start = 64;
     size_t mp = mod_start;
-    pdb_append_u16(s3, mp + 34, 5); /* ModuleSymStream = 5 */
-    pdb_append_u32(s3, mp + 36, 0); /* SymByteSize */
-    pdb_append_u32(s3, mp + 40, 0); /* C11ByteSize */
-    pdb_append_u32(s3, mp + 44, (DWORD)o5); /* C13ByteSize */
-    mp += 64;
-    mp = pdb_append_str(s3, mp, "main_413.obj");
-    mp = pdb_append_str(s3, mp, "main_413.obj");
-    while (mp & 3) s3[mp++] = 0;
+    for (int i = 0; i < mods && mp + 64 + 32 <= 4096; i++) {
+        pdb_append_u16(s3, mp + 34, 5); /* ModuleSymStream = 5 */
+        pdb_append_u32(s3, mp + 36, 0); /* SymByteSize */
+        pdb_append_u32(s3, mp + 40, 0); /* C11ByteSize */
+        pdb_append_u32(s3, mp + 44, (DWORD)o5); /* C13ByteSize */
+        mp += 64;
+        mp = pdb_append_str(s3, mp, "main_413.obj");
+        mp = pdb_append_str(s3, mp, "main_413.obj");
+        while (mp & 3) s3[mp++] = 0;
+    }
     DWORD mod_info_sz = (DWORD)(mp - mod_start);
 
     pdb_append_u32(s3, 0, 0xFFFFFFFFu); /* VersionSignature */
@@ -2720,8 +2775,8 @@ static void test_dbghelp_413(void)
     char pdb1[MAX_PATH] = {}, pdb2[MAX_PATH] = {};
     snprintf(pdb1, sizeof(pdb1), "%s\\tt_lines_413.pdb", d1);
     snprintf(pdb2, sizeof(pdb2), "%s\\tt_lines_413.pdb", d2);
-    CHECK(write_test_pdb_lines_413(pdb1, &pdb_guid, 3));
-    CHECK(write_test_pdb_lines_413(pdb2, &pdb_guid, 3));
+    CHECK(write_test_pdb_lines_413(pdb1, &pdb_guid, 3, 1));
+    CHECK(write_test_pdb_lines_413(pdb2, &pdb_guid, 3, 1));
 
     /* SymFindFileInPath{,W}: GUID + age matching + callback convention */
     outa[0] = 0;
@@ -2890,6 +2945,45 @@ static void test_dbghelp_413(void)
         SymSetOptions(opts);
         VirtualFree(m, 0, MEM_RELEASE);
     }
+
+    /* an image file not mapped at the load base (dump analysers, out-of-process symbolizers), loaded now and deferred:
+     * the RSDS GUID/age come from the file, so a PDB from another build gives no lines (bug: only memory at the base
+     * was read, so any PDB was taken); SymGetModuleInfo64 reports the file's CodeView record */
+    char exe1[MAX_PATH];
+    snprintf(exe1, sizeof exe1, "%s\\tt_lines_413.exe", d1);
+    for (int k = 0; k < 4; k++) {
+        BOOL match = !(k & 1), deferred = k >= 2;
+        CHECK(write_rsds_exe(exe1, match ? &pdb_guid : &wrong_guid, 3));
+        DWORD opts = SymGetOptions();
+        SymSetOptions(deferred ? opts | SYMOPT_DEFERRED_LOADS : opts & ~SYMOPT_DEFERRED_LOADS);
+        CHECK(SymLoadModuleEx(proc, NULL, exe1, NULL, base, 0x10000, NULL, 0) == base);
+        if (!deferred) {
+            IMAGEHLP_MODULE64 im;
+            memset(&im, 0, sizeof im);
+            im.SizeOfStruct = sizeof im;
+            CHECK(SymGetModuleInfo64(proc, base, &im));
+            CHECK(im.CVSig == 0x53445352u /* 'RSDS' */ && !strcmp(im.CVData, "tt_lines_413.pdb"));
+            CHECK(!memcmp(&im.PdbSig70, match ? &pdb_guid : &wrong_guid, sizeof(GUID)) && im.PdbAge == 3);
+            CHECK(match ? !_stricmp(im.LoadedPdbName, pdb1) : !im.LoadedPdbName[0]);
+        }
+        IMAGEHLP_LINE64 ml = { sizeof(ml) };
+        DWORD md = 0;
+        BOOL got = SymGetLineFromAddr64(proc, base + 0x1104, &md, &ml);
+        CHECK(got == match);
+        if (got) CHECK(ml.LineNumber == 10);
+        CHECK(SymUnloadModule64(proc, base));
+        SymSetOptions(opts);
+    }
+    DeleteFileA(exe1);
+
+    /* a crafted PDB whose DBI module records all name one stream: its lines once, not once per record (bug: each
+     * record parsed and copied the stream again) */
+    CHECK(write_test_pdb_lines_413(pdb2, &pdb_guid, 3, 40));
+    CHECK(SymLoadModule64(proc, NULL, pdb2, "tt_lines_dup", base, 0x10000) == base);
+    memset(&lctx, 0, sizeof(lctx));
+    CHECK(pSymEnumLines(proc, base, NULL, NULL, cb_enum_lines_a, &lctx));
+    CHECK(lctx.count == 3);
+    CHECK(SymUnloadModule64(proc, base));
 
     /* Cleanup temp files and directories */
     DeleteFileA(pdb1); DeleteFileA(pdb2);

@@ -788,7 +788,10 @@ static int wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t
         return 0;
     }
     std::string u; std::vector<size_t> starts;   /* the locale's encoding (bug: always UTF-8) */
-    for (const WCHAR *p = s; *p; ) {
+    /* like UCRT, read only min(n, dn) bytes' worth (n == _TRUNCATE is SIZE_MAX): more cannot change the result, and a
+     * counted source need not be terminated (bug: read on to its NUL, faulting past the caller's buffer) */
+    size_t lim = n < dn ? n : dn;
+    for (const WCHAR *p = s; u.size() < lim && *p; ) {
         char b[4]; int l = cp == 65001 ? utf16_to_u8_one(p, b) : crt_wc_char(cp, *p++, b);
         if (l < 0) { d[0] = 0; errno = 42; return 42 /* EILSEQ */; }
         starts.push_back(u.size()); u.append(b, (size_t)l);
