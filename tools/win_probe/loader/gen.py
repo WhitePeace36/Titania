@@ -165,8 +165,8 @@ def c_source(name, m):
 
 
 def def_file(name, m, gnu):
-    # GNU ld only takes an ordinal forwarder ("dll.#2") quoted; MSVC gets the documented bare form.
-    q = lambda e: e.replace('= ', '= "') + '"' if gnu and '.#' in e else e
+    # GNU ld only takes an ordinal forwarder ("dll.#2") quoted; MSVC requires no spaces around '='.
+    q = lambda e: (e.replace('= ', '= "') + '"' if '.#' in e else e) if gnu else e.replace(' = ', '=')
     return 'LIBRARY %s.dll\nEXPORTS\n%s\n' % (name, '\n'.join(q(e) for e in m['defs']))
 
 

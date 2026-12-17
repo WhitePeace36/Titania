@@ -34,7 +34,7 @@ L_AMXCSR  EQU L_FN + 48           ; after the call
 L_AFPUCW  EQU L_FN + 52
 L_RET     EQU L_FN + 56
 L_SELF    EQU L_FN + 64           ; holds its own address: detects a moved rsp
-FRAME     EQU L_FN + 72           ; 360: 8 pushes + 360 + return address keep rsp % 16 == 0
+FRAME_SZ  EQU L_FN + 72           ; 360: 8 pushes + 360 + return address keep rsp % 16 == 0
 
 BIT_MXCSR EQU 40000h
 BIT_FPUCW EQU 80000h
@@ -107,8 +107,8 @@ abi_call_check_regs_n PROC FRAME
     .pushreg r14
     push r15
     .pushreg r15
-    sub rsp, FRAME
-    .allocstack FRAME
+    sub rsp, FRAME_SZ
+    .allocstack FRAME_SZ
     movdqa xmmword ptr [rsp + X_SAVE + 0], xmm6
     .savexmm128 xmm6, X_SAVE + 0
     movdqa xmmword ptr [rsp + X_SAVE + 16], xmm7
@@ -257,7 +257,7 @@ restore:
     movdqa xmm13, xmmword ptr [rsp + X_SAVE + 112]
     movdqa xmm14, xmmword ptr [rsp + X_SAVE + 128]
     movdqa xmm15, xmmword ptr [rsp + X_SAVE + 144]
-    add rsp, FRAME
+    add rsp, FRAME_SZ
     pop r15
     pop r14
     pop r13

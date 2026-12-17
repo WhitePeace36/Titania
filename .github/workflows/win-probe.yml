@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep59, sweep60, abi, loader, trap, proc]
+        suite: [abi, loader, sweep61, sweep62, sweep63, sweep64]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4

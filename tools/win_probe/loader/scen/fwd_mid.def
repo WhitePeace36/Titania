@@ -1,3 +1,3 @@
 LIBRARY fwd_mid.dll
 EXPORTS
-mid_fn = fwd_dst.dst_fn2
+mid_fn=fwd_dst.dst_fn2
