@@ -1652,8 +1652,10 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
 
     int fd = f->u.file.fd;
     off_t at = -1;
+    int wfl = 0;
     if (off_val >= 0) at = (off_t)off_val;
-    else if (off_val == -1 && is_write) at = lseek(fd, 0, SEEK_END);
+    else if (off_val == -1 && is_write) { at = 0; wfl = RWF_APPEND; }   /* FILE_WRITE_TO_END_OF_FILE: the kernel picks the end (bug: lseek(SEEK_END) raced other appenders).
+                                                                       * shortcut: over 64 pages it appends in parts a concurrent appender can split; one call if that matters */
     else if (off_val == -2) at = lseek(fd, 0, SEEK_CUR);
     else return ST_INVALID_PARAMETER;
     if (at < 0) return ST_INVALID_PARAMETER;
@@ -1670,8 +1672,13 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
         if (__builtin_add_overflow((int64_t)at, (int64_t)total, &cur_off) || cur_off < 0)
             return ST_INVALID_PARAMETER;
         ssize_t k;
-        do k = is_write ? pwritev(fd, part, c, (off_t)cur_off) : preadv(fd, part, c, (off_t)cur_off);
+        do k = is_write ? pwritev2(fd, part, c, (off_t)cur_off, wfl) : preadv(fd, part, c, (off_t)cur_off);
         while (k < 0 && errno == EINTR);
+        if (k < 0 && wfl && !total && (errno == EOPNOTSUPP || errno == EINVAL || errno == ENOSYS)) {   /* no RWF_APPEND (< 4.16) */
+            wfl = 0;
+            if ((at = lseek(fd, 0, SEEK_END)) < 0) return ST_INVALID_PARAMETER;
+            continue;
+        }
         if (k < 0) { if (total) break; return ST_UNSUCCESSFUL; }
         if (k == 0) break;
         total += k;

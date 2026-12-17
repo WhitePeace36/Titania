@@ -47,6 +47,7 @@ extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
 extern void *tt_ntdll_svc_thread_start(void);        /* loader.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
+time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
@@ -160,6 +161,7 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa_in, std::u16string &out)
         tt::Malloc<char> fp(tt_file_path_dup(r.get()));
         if (!fp) return ST_INVALID_HANDLE;
         char *w = tt_unix_to_win(fp);
+        if (!w) return ST_NO_MEMORY;
         out = wide(w); free(w);
         if (!out.empty() && out.back() != u'\\' && !n.empty()) out += u'\\';
         out += n;
@@ -291,7 +293,7 @@ DWORD attrs_of(const struct stat &st, const std::string &path)
 std::u16string win_name(const std::string &unix_path)
 {
     char *w = tt_unix_to_win(unix_path.c_str());
-    std::u16string r = wide(w); free(w);
+    std::u16string r = w ? wide(w) : std::u16string(); free(w);
     return r;
 }
 
@@ -1567,7 +1569,6 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (len < 40) return io->Status = ST_INFO_LENGTH_MISMATCH;
         FBASIC bi; memcpy(&bi, b, sizeof bi);
         struct timespec ts[2] = { { 0, UTIME_OMIT }, { 0, UTIME_OMIT } };
-        extern time_t tt_time_sat(int64_t s);   /* file.cpp: i386 saturates, never wraps */
         auto set = [](int64_t ft, struct timespec &t) {
             if (ft <= 0) return;
             ft -= 116444736000000000LL;

@@ -344,7 +344,7 @@ void *tt_uring_reaper(void *)
 
 /* ReadFile/WriteFile(Ex) with an OVERLAPPED on a seekable file of an overlapped handle.
  * Returns 1 (completed at once: *done set, the OVERLAPPED completed or the APC queued), 0 (failed
- * now, error set), -1 (pending: ERROR_IO_PENDING set), -2 (no io_uring: use the old path). */
+ * now, error set), -1 (pending: ERROR_IO_PENDING set), -2 (no io_uring, or a write to the end of the file: use the old path). */
 int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
@@ -354,11 +354,9 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     }
     int fd = o->u.file.fd;
     uint64_t off = (uint64_t)ov->OffsetHigh << 32 | ov->Offset;
-    if (write && off == UINT64_MAX) {   /* FILE_WRITE_TO_END_OF_FILE (bug: pwritev2's -1 wrote at the fd position, 0) */
-        struct stat st;
-        if (fstat(fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); if (done) *done = 0; return 0; }
-        off = (uint64_t)st.st_size;
-    }
+    /* FILE_WRITE_TO_END_OF_FILE: the caller's atomic RWF_APPEND write, done at once as Windows completes extending
+     * writes (bug: pwritev2's -1 wrote at the fd position; then fstat + pwrite lost concurrent records) */
+    if (write && off == UINT64_MAX) return -2;
     struct iovec iov = { buf, n };
     ssize_t r = -1;
     errno = EAGAIN;

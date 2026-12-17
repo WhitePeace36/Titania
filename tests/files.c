@@ -125,14 +125,17 @@ static int wend_is(const char *p, const char *want)
     if (strcmp(b, want)) printf("  wend: '%s', want '%s'\n", b, want);
     return !strcmp(b, want);
 }
-enum { APPEND_RECS = 2000 };
+enum { APPEND_RECS = 2000, TO_END = 0x100 };
+/* a FILE_APPEND_DATA handle; TO_END: a GENERIC_WRITE handle and OVERLAPPED 0xFFFFFFFF:FFFFFFFF ('a' overlapped, 'b' synchronous) */
 static DWORD WINAPI append_thread(void *p)
 {
-    HANDLE h = CreateFileA("append.bin", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    ULONG_PTR m = (ULONG_PTR)p; char c = (char)m;
+    HANDLE h = CreateFileA("append.bin", m & TO_END ? GENERIC_WRITE : FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           (m & TO_END) && c == 'a' ? FILE_FLAG_OVERLAPPED : 0, NULL);
     if (h == INVALID_HANDLE_VALUE) return 1;
-    char rec[16]; memset(rec, (char)(ULONG_PTR)p, 15); rec[15] = '\n';
+    char rec[17]; memset(rec, c, 15); rec[15] = '\n'; rec[16] = 0;
     DWORD n, bad = 0;
-    for (int i = 0; i < APPEND_RECS; i++) if (!WriteFile(h, rec, 16, &n, NULL) || n != 16) bad++;
+    for (int i = 0; i < APPEND_RECS; i++) if (m & TO_END ? !wend_write(h, rec, ~0u, ~0u) : !WriteFile(h, rec, 16, &n, NULL) || n != 16) bad++;
     CloseHandle(h);
     return bad;
 }
@@ -176,27 +179,30 @@ static int test_write_to_end(void)
     RCHECK(!ReadFile(h, rb, 1, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);   /* misuse: no read access */
     CloseHandle(h);
     RCHECK(wend_is("append.bin", "xyz"));
-    h = CreateFileA("append.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, TRUNCATE_EXISTING, 0, NULL);
-    RCHECK(h != INVALID_HANDLE_VALUE);
-    CloseHandle(h);
-    HANDLE t[2] = { CreateThread(NULL, 0, append_thread, (void *)(ULONG_PTR)'a', 0, NULL), CreateThread(NULL, 0, append_thread, (void *)(ULONG_PTR)'b', 0, NULL) };
-    RCHECK(t[0] && t[1] && WaitForMultipleObjects(2, t, TRUE, 60000) == WAIT_OBJECT_0);
-    for (int i = 0; i < 2; i++) { DWORD c = 1; RCHECK(GetExitCodeThread(t[i], &c) && c == 0); CloseHandle(t[i]); }
-    static char all[2 * APPEND_RECS * 16 + 1];
-    h = CreateFileA("append.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    n = 0;
-    RCHECK(h != INVALID_HANDLE_VALUE && ReadFile(h, all, sizeof all, &n, NULL));
-    CloseHandle(h);
-    int recs[2] = { 0, 0 }, torn = 0;
-    for (DWORD i = 0; i + 16 <= n; i += 16) {
-        char c = all[i];
-        int same = (c == 'a' || c == 'b') && all[i + 15] == '\n';
-        for (int j = 1; j < 15 && same; j++) same = all[i + j] == c;
-        if (same) recs[c - 'a']++; else torn++;
+    /* two writers to the end (also through 0xFFFFFFFF:FFFFFFFF offsets, the bug: the end read, then written, lost records) */
+    for (ULONG_PTR mode = 0; mode <= TO_END; mode += TO_END) {
+        h = CreateFileA("append.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, TRUNCATE_EXISTING, 0, NULL);
+        RCHECK(h != INVALID_HANDLE_VALUE);
+        CloseHandle(h);
+        HANDLE t[2] = { CreateThread(NULL, 0, append_thread, (void *)(mode | 'a'), 0, NULL), CreateThread(NULL, 0, append_thread, (void *)(mode | 'b'), 0, NULL) };
+        RCHECK(t[0] && t[1] && WaitForMultipleObjects(2, t, TRUE, 60000) == WAIT_OBJECT_0);
+        for (int i = 0; i < 2; i++) { DWORD c = 1; RCHECK(GetExitCodeThread(t[i], &c) && c == 0); CloseHandle(t[i]); }
+        static char all[2 * APPEND_RECS * 16 + 1];
+        h = CreateFileA("append.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        n = 0;
+        RCHECK(h != INVALID_HANDLE_VALUE && ReadFile(h, all, sizeof all, &n, NULL));
+        CloseHandle(h);
+        int recs[2] = { 0, 0 }, torn = 0;
+        for (DWORD i = 0; i + 16 <= n; i += 16) {
+            char c = all[i];
+            int same = (c == 'a' || c == 'b') && all[i + 15] == '\n';
+            for (int j = 1; j < 15 && same; j++) same = all[i + j] == c;
+            if (same) recs[c - 'a']++; else torn++;
+        }
+        if (n != sizeof all - 1 || torn || recs[0] != APPEND_RECS || recs[1] != APPEND_RECS)
+            printf("  append (mode %#lx): %lu bytes, a %d b %d torn %d\n", (unsigned long)mode, n, recs[0], recs[1], torn);
+        RCHECK(n == sizeof all - 1 && !torn && recs[0] == APPEND_RECS && recs[1] == APPEND_RECS);
     }
-    if (n != sizeof all - 1 || torn || recs[0] != APPEND_RECS || recs[1] != APPEND_RECS)
-        printf("  append: %lu bytes, a %d b %d torn %d\n", n, recs[0], recs[1], torn);
-    RCHECK(n == sizeof all - 1 && !torn && recs[0] == APPEND_RECS && recs[1] == APPEND_RECS);
     DeleteFileA("append.bin");
 
     /* CreateFile2: dwFileAttributes are the new file's (success), CREATE_NEW again fails (failure) */
@@ -225,6 +231,18 @@ static int test_write_to_end(void)
     ULONGLONG g = (ULONGLONG)got.dwHighDateTime << 32 | got.dwLowDateTime;
     if (g != t2050) printf("  SetFileTime 2050: got %#llx\n", g);
     RCHECK(sizeof(void *) == 8 ? g == t2050 : g >= t2038 && g <= t2050);
+    /* NtSetInformationFile(FileBasicInformation) before 1970 (1965-01-01 00:00:00.5): kept exactly, also on i386 (bug: the
+     * negative nanoseconds failed futimens and the call still succeeded) */
+    LONG (WINAPI *nsif)(HANDLE, ULONG_PTR *, void *, ULONG, int) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationFile");
+    const LONGLONG t1965 = (11644473600LL - 157766400LL) * 10000000LL + 5000000LL;
+    LONGLONG bi[5] = { 0, 0, t1965, 0, 0 };   /* FILE_BASIC_INFORMATION: only LastWriteTime (0: unchanged) */
+    ULONG_PTR iosb[2] = { 1, 1 };
+    RCHECK(nsif && nsif(h, iosb, bi, sizeof bi, 4 /* FileBasicInformation */) == 0 && iosb[0] == 0);
+    got.dwLowDateTime = got.dwHighDateTime = 0;
+    RCHECK(GetFileTime(h, NULL, NULL, &got));
+    g = (ULONGLONG)got.dwHighDateTime << 32 | got.dwLowDateTime;
+    if (g != (ULONGLONG)t1965) printf("  NtSetInformationFile 1965: got %#llx\n", g);
+    RCHECK(g == (ULONGLONG)t1965);
     CloseHandle(h);
     DeleteFileA("ft2050.bin");
     return rfails;

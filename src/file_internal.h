@@ -80,6 +80,7 @@ void unix_to_ft(const struct timespec *ts, FILETIME *ft);
 /* stat with the file's creation time (statx btime, else the older of mtime and ctime); defined in file.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);
 int64_t tt_unix_ft64(const struct timespec *ts);   /* a Unix time as a FILETIME, clamped to 0..INT64_MAX */
+time_t tt_time_sat(int64_t s);   /* seconds in time_t: i386 saturates to 1901..2038, never wraps */
 namespace tt_file {
 extern const uint32_t flocks_one, flocks_zero;
 } // namespace tt_file

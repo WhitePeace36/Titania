@@ -1049,6 +1049,22 @@ static ssize_t write_rest(int fd, const void *buf, DWORD n, ssize_t r, off_t at)
     }
     return r;
 }
+/* FILE_WRITE_TO_END_OF_FILE: the kernel takes the end under the inode lock, so concurrent appenders (threads, handles,
+ * processes) never overwrite each other, as Windows writes under the file lock (bug: lseek/fstat + write lost records).
+ * move_pos: the fd position ends after the data (a synchronous handle's file pointer); else it is left alone.
+ * Kernels before 4.16 (no RWF_APPEND): the end from fstat, not atomic. */
+static ssize_t write_at_end(int fd, const void *buf, size_t n, bool move_pos)
+{
+    struct iovec iov = { (void *)buf, n };
+    ssize_t r;
+    do r = pwritev2(fd, &iov, 1, move_pos ? -1 : 0, RWF_APPEND); while (r < 0 && errno == EINTR);
+    if (r >= 0 || (errno != EOPNOTSUPP && errno != EINVAL && errno != ENOSYS)) return r;
+    struct stat st;
+    if (fstat(fd, &st)) return -1;
+    do r = pwrite(fd, buf, n, st.st_size); while (r < 0 && errno == EINTR);
+    if (r >= 0 && move_pos) lseek(fd, st.st_size + r, SEEK_SET);
+    return r;
+}
 static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
@@ -1094,8 +1110,8 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
     else if (!o->u.file.append && fd > 2 && sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
     else {
-        if (to_end) lseek(fd, 0, SEEK_END);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
-        do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
+        if (to_end) r = write_at_end(fd, buf, first, true);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
+        else do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
         r = write_rest(fd, buf, n, r, -1);
     }
     if (r < 0) {
@@ -1184,10 +1200,9 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         if (u == 0) return FALSE;
     }
     off_t off = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
-    struct stat est;   /* FILE_WRITE_TO_END_OF_FILE: at the end (an fstat failure leaves -1: EINVAL) */
-    if (write && off == -1 && !fstat(fd, &est)) off = est.st_size;
     ssize_t r;
-    do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
+    if (write && off == -1) r = write_at_end(fd, b, n, false);   /* FILE_WRITE_TO_END_OF_FILE (uring.cpp leaves it here) */
+    else do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (!r && n && !write) {
         ov->InternalHigh = 0;
@@ -1439,8 +1454,8 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     int fd = o->u.file.fd;
     bool reg = !o->u.file.pipe && !o->u.file.sock && fd > 2 && seekable(o, fd);
     if (reg) {   /* such a handle has no file pointer */
-        if (write && has_off && off == -1 /* FILE_WRITE_TO_END_OF_FILE */) off = lseek(fd, 0, SEEK_END);
-        else if (!has_off || off < 0) return (NTSTATUS)0xC000000D;
+        /* FILE_WRITE_TO_END_OF_FILE stays -1: file_write appends atomically (bug: lseek(SEEK_END) raced other appenders) */
+        if (!has_off || (off < 0 && !(write && off == -1))) return (NTSTATUS)0xC000000D;
     } else off = 0;
     tt_nt_req *q = tt_nt_req_begin(o, io, ev, apc, ctx, off);
     if (!q) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
@@ -1498,8 +1513,10 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     NTSTATUS zs;
     if (!len && nt_comm_zero(fobj.get(), io, eobj.get(), has_off, off_val, true, &zs)) return zs;
     if (nt_asynchronous(fobj)) return nt_file_async(h, fobj.get(), eobj.get(), apc, apc_ctx, io, (void *)buf, len, has_off, off_val, key_val, true);
-    if (has_off && off_val == -1 && fobj->type == TT_OBJ_FILE && fobj->u.file.fd > 2) lseek(fobj->u.file.fd, 0, SEEK_END);
-    OVERLAPPED *pov = nt_offset(has_off, off_val, &ov);
+    /* FILE_WRITE_TO_END_OF_FILE: file_write's atomic append (bug: lseek(SEEK_END) + write raced other appenders) */
+    bool to_end = has_off && off_val == -1 && fobj->type == TT_OBJ_FILE && fobj->u.file.fd > 2;
+    OVERLAPPED *pov = nt_offset(has_off, to_end ? 0 : off_val, &ov);
+    if (to_end) ov.Offset = ov.OffsetHigh = ~0u;
     tt::SyncIoBlock sb(io);
     DWORD saved_err = tt_get_last_error();
     NTSTATUS st = file_write(h, buf, len, &done, pov, key_val) ? STATUS_SUCCESS : nt_failed(pov, &done);
@@ -1765,11 +1782,11 @@ static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHA
         WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : (WCHAR)p[0];
         if (d < 'A' || d > 'Z' || p[1] != ':' || p.size() != 3) {
             /* a directory that is no mount point: ERROR_NOT_A_REPARSE_POINT; a link itself: ERROR_INVALID_PARAMETER;
-             * nothing there: ERROR_FILE_NOT_FOUND (a UNC share no server has: ERROR_BAD_NETPATH, the open's
+             * nothing there: ERROR_FILE_NOT_FOUND (a UNC share no server has, also as \\?\UNC\..: ERROR_BAD_NETPATH, the open's
              * STATUS_BAD_NETWORK_PATH, as GetFileAttributes) */
             char *u = tt_win_to_unix(p.substr(0, p.size() - 1).c_str());
             struct stat st;
-            bool unc = p[0] == '\\' && p[1] == '\\' && p[2] != '?' && p[2] != '.';
+            bool unc = p[0] == '\\' && p[1] == '\\' && ((p[2] != '?' && p[2] != '.') || !strncasecmp(p.c_str() + 3, "\\UNC\\", 5));
             DWORD e = !u || stat(u, &st) ? (unc ? 53 /* ERROR_BAD_NETPATH */ : ERROR_FILE_NOT_FOUND) : !lstat(u, &st) && S_ISLNK(st.st_mode) ? ERROR_INVALID_PARAMETER : 4390 /* ERROR_NOT_A_REPARSE_POINT */;
             free(u);
             tt_set_last_error(e);
@@ -2209,11 +2226,14 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);
     } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
         char *wp = fp ? tt_unix_to_win(fp) : strdup("\\");
-        char *np = wp[1] == ':' ? wp + 2 : wp;
-        WCHAR *w = tt_u2w(np, -1); size_t l = tt_wcslen(w) * 2;
-        *(DWORD *)buf = (DWORD)l;
-        if (size < 4 + l) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
-        else memcpy((uint8_t *)buf + 4, w, l);
+        WCHAR *w = wp ? tt_u2w(wp[0] && wp[1] == ':' ? wp + 2 : wp, -1) : NULL;
+        if (!w) { ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* (bug: a NULL name was dereferenced) */
+        else {
+            size_t l = tt_wcslen(w) * 2;
+            *(DWORD *)buf = (DWORD)l;
+            if (size < 4 + l) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
+            else memcpy((uint8_t *)buf + 4, w, l);
+        }
         free(w); free(wp);
     } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself, else 0 */
         ((DWORD *)buf)[0] = attrs_from_stat(&st, fp) | rp; ((DWORD *)buf)[1] = rp ? TT_REPARSE_TAG_SYMLINK : 0;

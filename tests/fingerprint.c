@@ -669,6 +669,7 @@ static void api(void)
         /* a UNC share of a server that does not exist: the open of the mount point fails first (STATUS_BAD_NETWORK_PATH),
          * before any reparse-point check (bug: the test wanted ERROR_NOT_A_REPARSE_POINT, the answer for a local directory) */
         SetLastError(0xdead); CHECK(!GetVolumeNameForVolumeMountPointW(L"\\\\server\\share\\", v2, 64) && GetLastError() == ERROR_BAD_NETPATH);
+        SetLastError(0xdead); CHECK(!GetVolumeNameForVolumeMountPointW(L"\\\\?\\UNC\\server\\share\\", v2, 64) && GetLastError() == ERROR_BAD_NETPATH);   /* the same share */
         SetLastError(0xdead); CHECK(!GetVolumeNameForVolumeMountPointW(NULL, v2, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
         /* the name in upper case is the same volume; another GUID, or the old fixed pattern, is none */
         for (WCHAR *c = v1 + 11; *c && *c != '}'; c++) if (*c >= 'a' && *c <= 'f') *c -= 32;
