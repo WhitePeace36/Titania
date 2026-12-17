@@ -1516,7 +1516,8 @@ static CDECL int tt___fpe_flt_rounds(void)
     switch ((mx >> 13) & 3u) { case 3: return 0; case 2: return 2; case 1: return 3; default: return 1; }
 }
 /* the UCRT's abort fast-fails (crt_abort); msvcrt.dll's ends with 3 */
-TT_EXPORTS("ucrtbase", ucrt_abort_exp, { "abort", (void *)ucrt_abort }, { "terminate", (void *)ucrt_terminate })
+TT_EXPORTS("ucrtbase", ucrt_abort_exp, { "abort", (void *)ucrt_abort }, { "terminate", (void *)ucrt_terminate },
+    { "__std_terminate", (void *)ucrt_terminate })
 TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
     { "asctime", (void *)ucrt_asctime }, { "_wasctime", (void *)ucrt__wasctime },
     { "asctime_s", (void *)ucrt_asctime_s }, { "_wasctime_s", (void *)ucrt__wasctime_s },

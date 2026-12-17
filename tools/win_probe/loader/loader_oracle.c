@@ -647,11 +647,17 @@ static void sc_sxs(void)
     brow("ldr.sxs.activate", ok, GetLastError(), NULL);
     h = ll("sxs_dll.dll", 0, &e);
     brow("ldr.sxs.load", h != NULL, e, "path=%s", rel_path(h));
+    SetLastError(SENT);
+    h2 = GetModuleHandleA("sxs_dll.dll");
+    brow("ldr.sxs.gmh_inside", h2 != NULL, GetLastError(), "same=%d", h2 == h);
     if (ok) {
         SetLastError(SENT);
         BOOL dk = DeactivateActCtx(0, ck);
         brow("ldr.sxs.deactivate", dk, GetLastError(), NULL);
     }
+    SetLastError(SENT);
+    h2 = GetModuleHandleA("sxs_dll.dll");
+    brow("ldr.sxs.gmh_outside", h2 != NULL, GetLastError(), "same=%d", h2 == h);
     h2 = ll("sxs_dll.dll", 0, &e);
     brow("ldr.sxs.load_outside", h2 != NULL, e, "same=%d", h2 == h);
     if (h2)

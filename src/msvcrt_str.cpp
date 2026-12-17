@@ -1167,13 +1167,6 @@ static CDECL int tt__wctomb_l(char *d, WCHAR c, void *loc) { return wctomb_l(d, 
 /* mbsrtowcs/wcsrtombs (UTF-8): with a destination, as many whole characters as fit; *s then points
  * at the first one not converted, or is NULL once the terminator was stored. No source is an invalid
  * parameter (EINVAL, -1). (bug: *s was always set to NULL, and a NULL s was dereferenced) */
-static size_t utf8_seq_len(const char *p)
-{
-    unsigned char c = (unsigned char)*p;
-    size_t l = c < 0x80 ? 1 : c >= 0xF0 && c < 0xF8 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 ? 2 : 1;
-    for (size_t i = 1; i < l; i++) if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;   /* cut short: one byte */
-    return l;
-}
 static size_t mbsrtowcs_impl(WCHAR *d, const char **s, size_t n, void *st, bool ucrt)
 {
     if (!s || !*s) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
@@ -1198,10 +1191,10 @@ static size_t mbsrtowcs_impl(WCHAR *d, const char **s, size_t n, void *st, bool 
     }
     while (k < n) {
         if (!*p) { wr16(d + k, 0); *s = nullptr; return k; }
-        size_t l = utf8_seq_len(p);
+        int l = utf8_seq(p, 4);   /* strict, as mbstowcs (its size query) */
+        if (l < 0) { *s = p; errno = 42 /* EILSEQ */; return (size_t)-1; }
         WCHAR w[2];
-        int m = tt_utf8_to_utf16(p, (int)l, w, 2);
-        if (m <= 0) m = 1, w[0] = 0xFFFD;
+        int m = tt_utf8_to_utf16(p, l, w, 2);
         if (k + (size_t)m > n) break;
         for (int i = 0; i < m; i++) wr16(d + k++, w[i]);
         p += l;

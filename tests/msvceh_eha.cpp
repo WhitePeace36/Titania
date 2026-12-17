@@ -206,13 +206,13 @@ extern "C" int eha_tests(void)
 
     /* a structured exception the translator raises and does not handle: terminate(), entered once */
     /* the builtin runtime shares the translator with msvcrt's decorated export; Microsoft's vcruntime140
-     * (the vcredist native run) has its own and ends this child through abort() (3): there only the
-     * single entry into the translator is checked */
+     * (the vcredist native run) has its own and ends this child through ucrtbase's terminate(), which fast-fails
+     * (0xC0000409, as Windows 11): there only the single entry into the translator is checked */
     set(to_other);
     bool builtin = set_dec(nullptr) == to_other;
     set(nullptr);
     unsigned long code = run_child("translator-unhandled");
-    CHECK(code == 41 || (!builtin && code == 3));
+    CHECK(code == 41 || (!builtin && code == 0xC0000409));
     if (code != 41) printf("  translator-unhandled child exit code %lu%s\n", code, builtin ? "" : " (Microsoft's vcruntime140)");
 
     /* not for managed exception codes (as Windows; bug: the translator was called) */

@@ -575,6 +575,14 @@ static void *module_base_by_path(const char *name)
     free(rp);
     return b;
 }
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz);   /* src/actctx.cpp */
+/* a DLL an activation context redirected is found by its bare name only while that context (or the program's) is
+ * active, as LoadLibrary finds it (tt_load_library): the module mapped from the file the context names */
+static __attribute__((noinline, cold)) void *sxs_module_base(const char *name)
+{
+    char p[4096];
+    return tt_sxs_find_dll(nullptr, name, p, sizeof p) ? module_base_by_path(p) : NULL;
+}
 static WINAPI __attribute__((noinline, cold)) void trace_gmh(const char *api, const char *name, HMODULE h, const void *ra)
 {
     if (tt_code_is_titania(ra)) return;
@@ -617,7 +625,9 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
     HMODULE h = NULL;
     char bname[64];
     base_name_lower(name, bname, sizeof bname, false);   /* the caller's string is read outside the section */
-    h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(bname));
+    bool redirected = false;
+    h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(bname, &redirected));
+    if (!h && redirected) h = (HMODULE)sxs_module_base(bname);
     if (!h && !by_path) {
         /* Only core KnownDLLs auto-load on bare GetModuleHandle; never auto-load unrelated satellites
          * (amsi, apphelp, softpub, wintrust, etc.) or fallback builtins (ucrtbase) from disk. */

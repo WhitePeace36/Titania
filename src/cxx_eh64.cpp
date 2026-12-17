@@ -95,6 +95,9 @@ __asm__(".globl tt_cxx_call_funclet\n"
         "ret\n");
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+/* shortcut: msvcrt.dll's terminate (exit 3) also for ucrtbase's exported copy of this EH runtime (Windows: 0xC0000409);
+ * UCRT programs throw through Microsoft's vcruntime140, which calls ucrtbase's terminate. Upgrade if a program
+ * imports the frame handlers from ucrtbase itself. */
 void __attribute__((noreturn)) terminate_now()
 {
     auto t = api<void (CDECL *)(void)>("msvcrt", "terminate");

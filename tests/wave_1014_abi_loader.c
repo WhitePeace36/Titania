@@ -130,10 +130,12 @@ static void test_utf8_mbstowcs(void)
         UFN(size_t(__cdecl *)(wchar_t *, const char *, size_t), "mbstowcs");
     int(__cdecl * mbtowc_)(wchar_t *, const char *, size_t) =
         UFN(int(__cdecl *)(wchar_t *, const char *, size_t), "mbtowc");
+    size_t(__cdecl * m2wr)(wchar_t *, const char **, size_t, void *) =
+        UFN(size_t(__cdecl *)(wchar_t *, const char **, size_t, void *), "mbsrtowcs");
     static const char *const bad[] = {"\xC3\x28", "a\xC0\x80", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\x80", "\xE2\x82"};
     wchar_t w[16];
     size_t n;
-    CHECK(setloc && m2w && mbtowc_, "ucrtbase locale functions missing");
+    CHECK(setloc && m2w && mbtowc_ && m2wr, "ucrtbase locale functions missing");
     if (!setloc || !m2w || !mbtowc_)
         return;
     CHECK(setloc(0 /* LC_ALL */, ".UTF8") != NULL, "setlocale(.UTF8) failed");
@@ -145,6 +147,14 @@ static void test_utf8_mbstowcs(void)
         *uerrno() = 0;
         n = m2w(NULL, bad[i], 0);
         CHECK(n == (size_t)-1 && *uerrno() == 42, "mbstowcs(NULL, bad %u) = %d errno %d", i, (int)n, *uerrno());
+    }
+    if (m2wr) {   /* strict like mbstowcs (bug: the lenient conversion took an overlong NUL) */
+        const char *src = "\xC0\x80";
+        unsigned st[2] = {0, 0}; /* mbstate_t */
+        *uerrno() = 0;
+        n = m2wr(w, &src, 16, st);
+        CHECK(n == (size_t)-1 && *uerrno() == 42 && src && (unsigned char)*src == 0xC0,
+              "mbsrtowcs(overlong) = %d errno %d, want -1/EILSEQ, source kept", (int)n, *uerrno());
     }
     n = m2w(w, "a\xC3\xA4\xE2\x82\xAC", 16);
     CHECK(n == 3 && w[0] == 'a' && w[1] == 0xe4 && w[2] == 0x20ac && w[3] == 0, "mbstowcs(valid) = %d", (int)n);
@@ -158,12 +168,12 @@ static void test_utf8_mbstowcs(void)
 
 typedef int(__cdecl *vsp_fn)(unsigned long long, char *, size_t, const char *, void *, va_list);
 static vsp_fn g_vsp;
-static int usp(char *b, size_t n, const char *f, ...)
+static int usp(char *b, size_t n, void *loc, const char *f, ...)
 {
     va_list a;
     int r;
     va_start(a, f);
-    r = g_vsp(0, b, n, f, NULL, a);
+    r = g_vsp(0, b, n, f, loc, a);
     va_end(a);
     return r;
 }
@@ -177,14 +187,30 @@ static void test_printf_c_locale(void)
     if (!g_vsp)
         return;
     memset(b, 0, sizeof b);
-    r = usp(b, sizeof b, "%ls", L"\xe4");
+    r = usp(b, sizeof b, NULL, "%ls", L"\xe4");
     CHECK(r == 1 && (unsigned char)b[0] == 0xe4, "%%ls L\"\\xe4\" = %d byte 0x%02x, want 1 / 0xe4", r,
           (unsigned char)b[0]);
-    r = usp(b, sizeof b, "%lc", (wint_t)0xff);
+    r = usp(b, sizeof b, NULL, "%lc", (wint_t)0xff);
     CHECK(r == 1 && (unsigned char)b[0] == 0xff, "%%lc 0xff = %d", r);
     *uerrno() = 0;
-    r = usp(b, sizeof b, "%ls", L"\x3042");
+    r = usp(b, sizeof b, NULL, "%ls", L"\x3042");
     CHECK(r == -1 && *uerrno() == 42, "%%ls L\"\\x3042\" = %d errno %d, want -1/EILSEQ", r, *uerrno());
+    {   /* the passed locale converts, not the global one (bug: "C" checked, the global .UTF8 converted: C3 A9) */
+        void *(__cdecl * mk)(int, const char *) = UFN(void *(__cdecl *)(int, const char *), "_create_locale");
+        void(__cdecl * fr)(void *) = UFN(void(__cdecl *)(void *), "_free_locale");
+        char *(__cdecl * setloc)(int, const char *) = UFN(char *(__cdecl *)(int, const char *), "setlocale");
+        void *cl = mk && fr && setloc ? mk(0 /* LC_ALL */, "C") : NULL;
+        CHECK(cl != NULL, "_create_locale(C) failed");
+        if (cl && setloc(0, ".UTF8")) {
+            memset(b, 0, sizeof b);
+            r = usp(b, sizeof b, cl, "%ls", L"\xe9");
+            CHECK(r == 1 && (unsigned char)b[0] == 0xe9, "%%ls L\"\\xe9\" in \"C\" under .UTF8 = %d byte 0x%02x, want 1 / 0xe9", r,
+                  (unsigned char)b[0]);
+            setloc(0, "C");
+        }
+        if (cl)
+            fr(cl);
+    }
 }
 
 static void __cdecl quiet_iph(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t res)
@@ -216,6 +242,48 @@ static void test_fopen_mode(void)
     CHECK(f != NULL, "fopen(\"w+b\") failed, errno %d", *uerrno());
     if (f)
         ufc(f);
+    {   /* freopen parses like fopen: the UCRT refuses "rw" (the stream is closed first, as Windows) */
+        FILE *(__cdecl * urf)(const char *, const char *, FILE *) =
+            UFN(FILE *(__cdecl *)(const char *, const char *, FILE *), "freopen");
+        FILE *r;
+        f = urf ? uf(path, "w") : NULL;
+        CHECK(f != NULL, "ucrtbase freopen/fopen(\"w\") missing or failed");
+        *uerrno() = 0;
+        r = f ? urf(path, "rw", f) : NULL;
+        CHECK(!f || (r == NULL && *uerrno() == 22), "ucrtbase freopen(\"rw\") = %p errno %d, want NULL/EINVAL", (void *)r,
+              *uerrno());
+        if (r)
+            ufc(r);
+    }
+    {   /* msvcrt.dll skips a letter it does not know in _fdopen and freopen too (bug: EINVAL like the UCRT) */
+        HMODULE ms = LoadLibraryA("msvcrt.dll");
+        int(__cdecl * mopen)(const char *, int, ...) = (int(__cdecl *)(const char *, int, ...))(void *)GetProcAddress(ms, "_open");
+        int(__cdecl * mclose)(int) = (int(__cdecl *)(int))(void *)GetProcAddress(ms, "_close");
+        FILE *(__cdecl * mfdopen)(int, const char *) =
+            (FILE * (__cdecl *)(int, const char *))(void *)GetProcAddress(ms, "_fdopen");
+        FILE *(__cdecl * mfopen)(const char *, const char *) =
+            (FILE * (__cdecl *)(const char *, const char *))(void *)GetProcAddress(ms, "fopen");
+        FILE *(__cdecl * mfreopen)(const char *, const char *, FILE *) =
+            (FILE * (__cdecl *)(const char *, const char *, FILE *))(void *)GetProcAddress(ms, "freopen");
+        int(__cdecl * mfclose)(FILE *) = (int(__cdecl *)(FILE *))(void *)GetProcAddress(ms, "fclose");
+        CHECK(mopen && mclose && mfdopen && mfopen && mfreopen && mfclose, "msvcrt stdio functions missing");
+        if (mopen && mclose && mfdopen && mfopen && mfreopen && mfclose) {
+            int fd = mopen(path, 0x0102 /* _O_RDWR | _O_CREAT */, 0x0180 /* _S_IREAD | _S_IWRITE */);
+            FILE *mf = fd >= 0 ? mfdopen(fd, "rw") : NULL;
+            CHECK(fd >= 0 && mf != NULL, "msvcrt _fdopen(\"rw\") = %p (fd %d), want a stream", (void *)mf, fd);
+            if (mf)
+                mfclose(mf);
+            else if (fd >= 0)
+                mclose(fd);
+            mf = mfopen(path, "w");
+            FILE *r = mf ? mfreopen(path, "rw", mf) : NULL;
+            CHECK(mf != NULL && r == mf, "msvcrt freopen(\"rw\") = %p, want %p", (void *)r, (void *)mf);
+            if (r)
+                mfclose(r);
+        }
+        if (ms)
+            FreeLibrary(ms);
+    }
     set_iph(old);
     DeleteFileA(path);
 }
@@ -397,7 +465,13 @@ static void test_sxs_outside(void)
     CHECK(ActivateActCtx(c, &ck), "ActivateActCtx: %lu", GetLastError());
     h = LoadLibraryA("w1014_sxs.dll");
     CHECK(h != NULL, "load inside the context: %lu", GetLastError());
+    h2 = GetModuleHandleA("w1014_sxs.dll");
+    CHECK(h2 == h, "GetModuleHandle inside the context = %p, want %p", (void *)h2, (void *)h);
     CHECK(DeactivateActCtx(0, ck), "DeactivateActCtx: %lu", GetLastError());
+    SetLastError(0);
+    h2 = GetModuleHandleA("w1014_sxs.dll");
+    CHECK(h2 == NULL && GetLastError() == ERROR_MOD_NOT_FOUND, "GetModuleHandle outside the context = %p GLE %lu, want NULL/126",
+          (void *)h2, GetLastError());
     SetLastError(0);
     h2 = LoadLibraryA("w1014_sxs.dll");
     CHECK(h2 == NULL && GetLastError() == ERROR_MOD_NOT_FOUND,

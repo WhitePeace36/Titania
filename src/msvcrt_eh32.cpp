@@ -351,6 +351,9 @@ static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last
 /* the translator's mark (see src/cxx_eh64.cpp): registration frames from the host stack pointer of the
  * translator call up to the frame whose handler called it */
 static __thread uintptr_t tmark_lo, tmark_hi;
+/* shortcut: msvcrt.dll's terminate (exit 3) also for ucrtbase's exported copy of this EH runtime (Windows: 0xC0000409);
+ * UCRT programs throw through Microsoft's vcruntime140, which calls ucrtbase's terminate. Upgrade if a program
+ * imports the frame handlers from ucrtbase itself. */
 static void __attribute__((noreturn)) crt_terminate(void)
 {
     void (CDECL *t)(void) = (void (CDECL *)(void))tt_builtin_lookup("msvcrt", "terminate");

@@ -226,7 +226,12 @@ static CDECL int tt__chmod(const char *path, int mode) { return crt_ctype_cp(nul
 static CDECL int tt__wchmod(const WCHAR *path, int mode) { char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
 /* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2: the UCRT's abort fast-fails, msvcrt.cpp) */
 unsigned crt_abort_flags = 3;
-static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask) { unsigned o = crt_abort_flags; crt_abort_flags = (o & ~mask) | (flags & mask); return o; }
+static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask)
+{
+    unsigned o = __atomic_load_n(&crt_abort_flags, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&crt_abort_flags, &o, (o & ~mask) | (flags & mask), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return o;
+}
 
 std::vector<BYTE> tt_crt_fd_table(void);   /* msvcrt_io.cpp */
 static BOOL tt_CloseHandle(HANDLE h) { typedef BOOL (WINAPI *ch_t)(HANDLE); static ch_t f; if (!f) f = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle"); return f(h); }

@@ -2250,7 +2250,7 @@ void *fsopen_a(const char *path, const char *mode, int share, bool ucrt)
 void *wfdopen_(int fd, const WCHAR *mode, bool ucrt)
 {
     int of, sf;
-    if (parse_mode(mode, &of, &sf, true) < 0) return nullptr;
+    if (parse_mode(mode, &of, &sf, ucrt) < 0) return nullptr;
     FilesLock fl;
     void *f = alloc_fp(ucrt);
     if (!f) { errno = EMFILE_; return nullptr; }
@@ -2361,12 +2361,13 @@ static CDECL int tt__rmtmp(void)
     }
     return n;
 }
-static CDECL void *tt__wfreopen(const WCHAR *path, const WCHAR *mode, void *fp)
+/* the stream is closed before the mode is checked, as on Windows */
+static void *wfreopen_(const WCHAR *path, const WCHAR *mode, void *fp, bool ucrt)
 {
     if (!fp || !mode) { fail_pmt(EINVAL_); return nullptr; }
     if (!path) { fail_pmt(EINVAL_); return nullptr; }   /* changing only the mode is not supported on Windows either */
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
-    int of, sf, fd, bad = parse_mode(mode, &of, &sf, true);
+    int of, sf, fd, bad = parse_mode(mode, &of, &sf, ucrt);
     FilesLock fl;
     FLock l(fp);
     tt__fclose_nolock(fp);
@@ -2375,25 +2376,41 @@ static CDECL void *tt__wfreopen(const WCHAR *path, const WCHAR *mode, void *fp)
     if (init_fp(fp, fd, sf) < 0) { FView(fp).flag() = 0; tt__close(fd); return nullptr; }
     return fp;
 }
-static CDECL void *tt_freopen(const char *path, const char *mode, void *f)
+static void *freopen_a(const char *path, const char *mode, void *f, bool ucrt)
 {
     if (!path || !mode || !f) { fail_pmt(EINVAL_); return nullptr; }
     WCHAR *p = crt_ctype_cp(nullptr) == 65001 ? tt_u2w(path, -1) : tt_acp2w(path, -1), *m = tt_u2w(mode, -1);
     if (!p || !m) { free(p); free(m); fail(ENOMEM_); return nullptr; }
-    void *r = tt__wfreopen(p, m, f);
+    void *r = wfreopen_(p, m, f, ucrt);
     free(p); free(m);
     return r;
 }
+static CDECL void *tt__wfreopen(const WCHAR *p, const WCHAR *m, void *f) { return wfreopen_(p, m, f, false); }
+static CDECL void *ucrt__wfreopen(const WCHAR *p, const WCHAR *m, void *f) { return wfreopen_(p, m, f, true); }
+static CDECL void *tt_freopen(const char *p, const char *m, void *f) { return freopen_a(p, m, f, false); }
+static CDECL void *ucrt_freopen(const char *p, const char *m, void *f) { return freopen_a(p, m, f, true); }
 static CDECL int tt_freopen_s(void **out, const char *p, const char *m, void *f)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
     *out = tt_freopen(p, m, f);
     return *out ? 0 : errno;
 }
+static CDECL int ucrt_freopen_s(void **out, const char *p, const char *m, void *f)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = ucrt_freopen(p, m, f);
+    return *out ? 0 : errno;
+}
 static CDECL int tt__wfreopen_s(void **out, const WCHAR *p, const WCHAR *m, void *f)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
     *out = tt__wfreopen(p, m, f);
+    return *out ? 0 : errno;
+}
+static CDECL int ucrt__wfreopen_s(void **out, const WCHAR *p, const WCHAR *m, void *f)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = ucrt__wfreopen(p, m, f);
     return *out ? 0 : errno;
 }
 static CDECL int tt__getmaxstdio(void) { return max_streams; }
@@ -2514,5 +2531,7 @@ TT_EXPORTS("msvcrt", crt_io,
 TT_EXPORTS("ucrtbase", ucrt_io,
     { "__acrt_iob_func", (void *)ucrt___acrt_iob_func }, { "fopen", (void *)ucrt_fopen }, { "_wfopen", (void *)ucrt__wfopen },
     { "fopen_s", (void *)ucrt_fopen_s }, { "_wfopen_s", (void *)ucrt__wfopen_s }, { "_fsopen", (void *)ucrt__fsopen }, { "_wfsopen", (void *)ucrt__wfsopen },
-    { "_fdopen", (void *)ucrt__fdopen }, { "_wfdopen", (void *)ucrt__wfdopen }, { "tmpfile", (void *)ucrt_tmpfile }, { "tmpfile_s", (void *)ucrt_tmpfile_s },
+    { "_fdopen", (void *)ucrt__fdopen }, { "_wfdopen", (void *)ucrt__wfdopen },
+    { "freopen", (void *)ucrt_freopen }, { "_wfreopen", (void *)ucrt__wfreopen }, { "freopen_s", (void *)ucrt_freopen_s }, { "_wfreopen_s", (void *)ucrt__wfreopen_s },
+    { "tmpfile", (void *)ucrt_tmpfile }, { "tmpfile_s", (void *)ucrt_tmpfile_s },
     { "_setmaxstdio", (void *)ucrt__setmaxstdio }, { "perror", (void *)ucrt_perror }, { "_wperror", (void *)ucrt__wperror })

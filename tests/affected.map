@@ -2477,9 +2477,5 @@ src/file_path.cpp         ^(wave_906|wave_1007_sweep62_64)\b
 src/atom.cpp              ^(atom|wave_1007_sweep62_64)\b
 tests/wave_1014_abi_loader.c ^wave_1014_abi_loader\b
 tests/wave_1014_dll.c     ^wave_1014_abi_loader\b
-src/sync.cpp              ^wave_1014_abi_loader\b
-src/loader*.cpp           ^(unload|wave_1014_abi_loader)\b
-src/loader_internal.h     ^(unload|wave_1014_abi_loader)\b
 src/msvcrt*.cpp           ^(p3_crt_456|wave_1014_abi_loader)\b
-src/msvcrt_internal.h     ^wave_1014_abi_loader\b
 src/user32_display.cpp    ^wave_1014_abi_loader\b

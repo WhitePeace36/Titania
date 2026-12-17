@@ -239,7 +239,7 @@ bool tt_pe_code_addr(uintptr_t addr)
 }
 /* The base of the module found, read inside a single ModListRead no-suspend section (the module may be freed by
  * FreeLibrary once the section ends). */
-void *tt_loader::module_base_by_name(const char *name)
+void *tt_loader::module_base_by_name(const char *name, bool *redirected)
 {
     char want[64];
     tt::module_lname_normalize(name, want, sizeof want);
@@ -249,6 +249,7 @@ void *tt_loader::module_base_by_name(const char *name)
     TT_FOR_EACH_MODULE(m) {
         if (strncmp(m->name, want, wl)) continue;
         if (m->name[wl] && (!wl || strcmp(m->name + wl, ".dll"))) continue;
+        if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { *redirected = true; continue; }   /* as find_live_module_by_name_locked */
         if (!module_dying(m)) return m->base;
         if (!dying) dying = m->base;
     }
