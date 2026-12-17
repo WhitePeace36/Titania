@@ -1439,7 +1439,7 @@ static DWORD group_host_listed(int g)
     std::string t = read_text(dir() + f);
     unsigned long pid = 0; unsigned long long start = 0;
     if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
-    return pid && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+    return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
 }
 /* starts group g's host with its group lock fd (held); 0: not started (*failed: no svchost.exe to run) */
 static DWORD start_group_host(int g, int fd, bool *failed)
@@ -1472,7 +1472,7 @@ static DWORD shared_host_pid(const char *group_cmd, bool wait)
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static DWORD pid[NBUILTIN]; static uint64_t start[NBUILTIN], retry_at[NBUILTIN]; static bool failed;
     tt::ScopedLock l(mu);
-    if (pid[g] && tt_proc_start((pid_t)pid[g]) == start[g]) return pid[g];
+    if (pid[g] && start[g] && tt_proc_start((pid_t)pid[g]) == start[g]) return pid[g];
     if (failed || !tt_prefix) return 0;   /* (no retry from a process whose start failed: no svchost.exe to run) */
     /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
      * EnumServicesStatusEx asks once per service (rev-829) */
