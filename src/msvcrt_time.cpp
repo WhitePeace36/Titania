@@ -10,31 +10,24 @@ static CDECL int32_t tt__time32(int32_t *t) { int32_t v = (int32_t)time(NULL); i
  * counting while the machine is suspended, like QPC and GetTickCount (bug: CLOCK_MONOTONIC, which stops; a
  * program timing with clock() and QPC disagreed by the suspended time after a resume). One function serves
  * both CRTs here; neither follows wall clock changes.
- * The start is the program image's mapping (its LDR LoadTime), a few ms before Windows' CRT DLL init (bug: it was
- * a host constructor's, so Titania's own start-up, seconds on a new prefix, counted as program time; Wine's
- * ucrtbase misc.c test_clock). Taken once, at the first call, from that fixed time.
+ * The start is taken by the loader right after it maps the program image, a few ms before Windows' CRT DLL init
+ * (bug: it was a host constructor's, so Titania's own start-up, seconds on a new prefix, counted as program time;
+ * Wine's ucrtbase misc.c test_clock). Without a mapped exe the first call takes it.
  * shortcut: one start for every CRT DLL; a CRT first loaded late by LoadLibrary counts from the exe too, not from its
- * own load (per-DLL exports reading their own LoadTime if a program ever cares).
+ * own load (per-DLL starts if a program ever cares).
  * Bug: the start was a plain static written without synchronisation (two first calls from two threads could
  * take different starts). */
 static uint64_t crt_clock_start;   /* QPC, 100 ns; 0: not taken yet */
-[[gnu::noinline]] static uint64_t crt_clock_origin(uint64_t now)   /* once: off the ms_abi export */
+extern "C" void tt_crt_clock_start(void)   /* loader.cpp, once the exe is mapped */
 {
-    const LDR_DATA_TABLE_ENTRY *e = tt_main_module ? tt_main_module->ldr : nullptr;
-    uint64_t load = e ? (uint64_t)e->LoadTime : 0, sys = tt_kuser_system_time();
-    if (!sys) {   /* as the loader's LoadTime fallback */
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        sys = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100 + 116444736000000000ull;
-    }
-    uint64_t ago = load && sys > load ? sys - load : 0;
-    return ago < now ? now - ago : 1;
+    uint64_t q = tt_qpc_100ns();
+    __atomic_store_n(&crt_clock_start, q ? q : 1, __ATOMIC_RELEASE);
 }
 static CDECL int32_t tt_clock(void)
 {
     uint64_t now = tt_qpc_100ns(), s = __atomic_load_n(&crt_clock_start, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!s, 0)) {
-        uint64_t expect = 0, o = crt_clock_origin(now);
+        uint64_t expect = 0, o = now ? now : 1;
         s = __atomic_compare_exchange_n(&crt_clock_start, &expect, o, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? o : expect;
     }
     if (now < s) now = s;

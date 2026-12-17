@@ -3170,3 +3170,4 @@ src/schannel.cpp          ^(wave_1090_wine_conf_crypto_trust_sec|wave_1002_ntlm_
 # wave_1096: Wine conformance ucrtbase/msvcrt: clock() starts at the program's load
 tests/wave_1096_wine_conf_ucrt_msvcrt.c ^wave_1096_wine_conf_ucrt_msvcrt\b
 src/msvcrt_time.cpp       ^wave_1096_wine_conf_ucrt_msvcrt\b
+src/loader.cpp            ^wave_1096_wine_conf_ucrt_msvcrt\b

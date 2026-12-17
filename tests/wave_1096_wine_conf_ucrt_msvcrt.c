@@ -62,7 +62,8 @@ int main(void)
         CHECK(first[i] >= 0 && first[i] <= c, "thread %d: first clock() = %ld, later %ld", i, (long)first[i], (long)c);
     if (msvcrt_clock) {
         clock_t m = msvcrt_clock();
-        CHECK(m >= c && m <= c + 50, "msvcrt.dll clock() = %ld, ucrtbase's %ld", (long)m, (long)c);
+        /* Windows' msvcrt.dll clock() ticks with the 15.6 ms system time, the UCRT's with QPC */
+        CHECK(m + 20 >= c && m <= c + 50, "msvcrt.dll clock() = %ld, ucrtbase's %ld", (long)m, (long)c);
     }
 
     /* it advances with real time */

@@ -6541,6 +6541,7 @@ tt_module *tt_load_library_at_start(const char *name, DWORD *err)
     return m;
 }
 
+extern "C" void tt_crt_clock_start(void);   /* msvcrt_time.cpp */
 /* why tt_load_exe failed, as the process's exit status: 1 (not a program it could map), else an NTSTATUS */
 DWORD tt_exe_load_status = 1;
 tt_module *tt_load_exe(const char *unix_path)
@@ -6560,6 +6561,7 @@ tt_module *tt_load_exe(const char *unix_path)
     memcpy(tt_peb + PEB_OSMajorVersion + 0x10, subsystem, sizeof subsystem);   /* ImageSubsystem, its major and minor version */
     { extern void tt_spawn_publish_peb(void); tt_spawn_publish_peb(); }   /* the parent may read our PEB now (spawn.cpp) */
     module_link(m);
+    tt_crt_clock_start();   /* clock() counts from here */
     /* kernel32, kernelbase & ntdll are always "loaded", as on Windows */
     if (tt_module *c = tt_load_library("ntdll.dll", NULL))      c->pinned = true;
     if (tt_module *c = tt_load_library("kernel32.dll", NULL))   c->pinned = true;
