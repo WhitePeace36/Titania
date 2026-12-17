@@ -58,16 +58,42 @@ HWND tt_user_menu_capture(HWND h, bool enter)
 }
 /* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
 static const LPARAM TT_SC_RESTORE_FOCUS = 0x54540282;
+void tt_dinput_focus_lost(void);                                        /* dinput.cpp */
+void tt_dinput_mouse_buttons_lost(void);
+void tt_dinput_sync_key(unsigned dik, bool down);
+static const uint8_t mouse_vks[5] = { 1, 2, 4, 5, 6 };
+/* on a window's thread, in input order: the keys (arg NULL) or mouse buttons (arg non-NULL) were released while another
+ * program had the input, so they are up in its sync state too; GetKeyboardState reads that state as it is (bug: a key or
+ * button held across Alt+Tab stayed down there, and with it Ctrl in a later Ctrl+V) */
+static void sync_released_run(void *buttons)
+{
+    struct tt_msgq *q = my_queue();
+    if (q == &dead_queue) return;
+    /* (sync_key_seq stays: a toggle that changed meanwhile, Caps Lock from wl_keyboard.modifiers, is still pulled) */
+    if (buttons) for (uint8_t vk : mouse_vks) q->sync_keys[vk] &= (uint8_t)~0x80;
+    else for (int vk = 0; vk < 256; vk++) q->sync_keys[vk] &= (uint8_t)~0x80;
+}
+static void sync_released(tt_window *w, tt_window *also, bool buttons)
+{
+    void *arg = buttons ? (void *)1 : NULL;
+    if (w && !tt_post_thread_call_input(w->thread, sync_released_run, arg)) TT_TRACE("user32: sync key release dropped (queue full)\n");
+    if (also && (!w || also->thread != w->thread) && !tt_post_thread_call_input(also->thread, sync_released_run, arg))
+        TT_TRACE("user32: sync key release dropped (queue full)\n");
+}
+static HWND button_hwnd;   /* the window the last mouse button went down on: its thread has it in its sync state */
 static void clear_mouse_buttons(void)
 {
-    static const uint8_t vks[5] = { 1, 2, 4, 5, 6 };
-    for (uint8_t vk : vks) {
-        __atomic_and_fetch(&key_state[vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
+    bool held = false;
+    for (uint8_t vk : mouse_vks) {
+        held |= (__atomic_fetch_and(&key_state[vk], (uint8_t)~0x80, __ATOMIC_RELAXED) & 0x80) != 0;
         __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
     }
+    /* none held: every release came as a message, which updates the sync state itself */
+    if (held) sync_released(tt_window_get(__atomic_load_n(&button_hwnd, __ATOMIC_RELAXED)), tt_window_get(capture_hwnd), true);
 }
 void tt_user_on_pointer_buttons_lost(void)
 {
+    tt_dinput_mouse_buttons_lost();   /* not behind a low-level hook: DirectInput's presses are not either */
     if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &) { clear_mouse_buttons(); } }, HOOK_LL_BUSY)) return;
     clear_mouse_buttons();
 }
@@ -82,6 +108,7 @@ void tt_user_on_grab_end(tt_window *w)
     if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { tt_user_on_grab_end(e.w); }, w }, HOOK_LL_BUSY)) return;
     if (drag_capture) {   /* the application's own drag: the release it never got */
         HWND c = drag_capture; drag_capture = NULL;
+        tt_dinput_mouse_buttons_lost();
         clear_mouse_buttons();
         if (tt_window *t = tt_window_get(c)) {
             POINT p = cursor_pos_get(); LONG ox, oy; client_origin(t, &ox, &oy);
@@ -127,6 +154,7 @@ static void move_size_loop(HWND h, int wmsz)
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
     __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+    tt_dinput_mouse_buttons_lost();
     clear_mouse_buttons();
     {
         HWND expected = h;
@@ -707,9 +735,13 @@ static void focus_event(tt_window *w, bool focused)
             TT_TRACE("user32: focus pointer-mode update dropped (queue full)\n");
     }
     else {
+        bool held = false;
         for (int i = 0; i < 256; i++)   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
-            if (__atomic_fetch_and(&key_state[i], 1, __ATOMIC_RELAXED) & 0x80)
+            if (__atomic_fetch_and(&key_state[i], 1, __ATOMIC_RELAXED) & 0x80) {
                 __atomic_add_fetch(&key_async_seq[i], 1, __ATOMIC_RELEASE);
+                held = true;
+            }
+        if (held) sync_released(alive(w), tt_window_get(focus_hwnd), false);   /* the thread the keys went to, after them */
         __atomic_store_n(&input_dead, (WCHAR)0, __ATOMIC_RELAXED);
         __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
         if (alive(w)) {
@@ -744,7 +776,10 @@ static void raw_focus(tt_window *w, bool focused)
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;
-    if (!focused) __atomic_store_n(&altgr_ctrl, false, __ATOMIC_RELAXED);   /* not with the rest: key_input reads it before the keys queue */
+    if (!focused) {   /* not with the rest: key_input reads altgr_ctrl and feeds DirectInput before the keys queue */
+        __atomic_store_n(&altgr_ctrl, false, __ATOMIC_RELAXED);
+        tt_dinput_focus_lost();
+    }
     raw_focus(w, focused);
     if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { focus_event(e.w, e.a); }, w, focused }, HOOK_LL_BUSY)) return;
     focus_event(w, focused);
@@ -1229,6 +1264,50 @@ void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t sym, uint3
     (void)sym;
     key_input(w, evdev, down, utf32, repeat, 0);
 }
+/* A key already held when the compositor gave us the keyboard (wl_keyboard.enter): down for GetAsyncKeyState and, in input
+ * order, in the sync state of the thread the keys go to, as Windows syncs a thread's key state with the async one when it
+ * comes to the foreground. No message, no low-level hook call, no toggle: the key went down while another program had the
+ * input (bug: a movement key or Ctrl held across Alt+Tab read up until pressed again). */
+static void held_key_run(void *p)
+{
+    struct tt_msgq *q = my_queue();
+    if (q == &dead_queue) return;
+    uint8_t vk = (uint8_t)(uintptr_t)p;
+    q->sync_keys[vk] |= 0x80;   /* (sync_key_seq stays, as in sync_released_run) */
+    q->sync_keys[generic_vk(vk)] |= 0x80;
+}
+static void held_key(tt_window *w, uint8_t vk)
+{
+    /* behind the focus event and keys waiting for a low-level hook */
+    if (ll_waits(HOOK_BIT(WH_KEYBOARD_LL_) | HOOK_LL_BUSY) &&
+        ll_defer({ [](const ll_event &e) { held_key(e.w, (uint8_t)e.a); }, w, vk }, HOOK_BIT(WH_KEYBOARD_LL_) | HOOK_LL_BUSY)) return;
+    uint8_t g = generic_vk(vk);
+    if (__atomic_fetch_or(&key_state[vk], 0x80, __ATOMIC_RELAXED) & 0x80) return;   /* down already (a key event came first) */
+    __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
+    if (g != vk) { __atomic_or_fetch(&key_state[g], 0x80, __ATOMIC_RELAXED); __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE); }
+    tt_window *f = tt_window_get(focus_hwnd);
+    if (!f) f = alive(w);
+    if (f && !tt_post_thread_call_input(f->thread, held_key_run, (void *)(uintptr_t)vk)) TT_TRACE("user32: held key sync dropped (queue full)\n");
+}
+void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n)
+{
+    if (!w) return;
+    tt_window *f = tt_window_get(focus_hwnd);
+    HANDLE hkl = thread_hkl_of((f ? f : w)->thread);
+    for (size_t i = 0; i < n; i++) {
+        uint8_t scan; bool ext;
+        if (!tt_kbd_scan(evdev[i], &scan, &ext)) continue;
+        uint8_t vk = tt_kbd_vk(hkl, evdev[i]);
+        if (uint8_t nav = tt_kbd_numpad_nav(evdev[i])) if (!num_lock_on()) vk = nav;
+        if (vk == 0xA5 && tt_kbd_altgr(hkl)) {   /* AltGr: its left Ctrl too (key_input) */
+            __atomic_store_n(&altgr_ctrl, true, __ATOMIC_RELAXED);
+            tt_dinput_sync_key(0x1D, true);
+            held_key(w, 0xA2);
+        }
+        tt_dinput_sync_key(scan | (ext ? 0x80u : 0u), true);
+        if (vk) held_key(w, vk);
+    }
+}
 /* the compositor's lock state and layout group (wl_keyboard.modifiers) */
 static void locks_event(HANDLE hkl, bool caps, bool num)   /* hkl: the layout the user switched to, or NULL */
 {
@@ -1388,6 +1467,7 @@ static void pointer_button(tt_window *w, const mouse_button &b, bool down)
 {
     if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_button(alive(e.w), { e.a, (uint8_t)e.b, (WORD)e.c, 0 }, e.d); }, w, b.msg, b.vk, b.x, down }, LL_MOUSE)) return;
     if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(b.msg, cursor_pos_get(), b.x)) return;
+    if (down && w) __atomic_store_n(&button_hwnd, w->hwnd, __ATOMIC_RELAXED);
     if (down) { __atomic_store_n(&key_pressed_async[b.vk], 1, __ATOMIC_RELAXED); __atomic_or_fetch(&key_state[b.vk], 0x80, __ATOMIC_RELAXED); }
     else __atomic_and_fetch(&key_state[b.vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
     __atomic_add_fetch(&key_async_seq[b.vk], 1, __ATOMIC_RELEASE);

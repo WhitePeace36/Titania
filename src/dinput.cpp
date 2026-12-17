@@ -678,7 +678,8 @@ void Device::fill_neutral_state(void *data, DWORD size) const
     for (DWORD ofs : unmatched_povs)
         if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(b + ofs, &c, 4); }
 }
-/* state when acquiring: what is held/positioned right now */
+/* state when acquiring: what is held/positioned right now (di_lock and lock held; bug: a key or button held
+ * before Acquire read up until pressed again) */
 void Device::sync_state_locked()
 {
     std::fill(state.begin(), state.end(), 0);
@@ -686,6 +687,8 @@ void Device::sync_state_locked()
         dobj &o = objs[i];
         if (o.ofs < 0) continue;
         if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = 0xFFFFFFFF;
+        else if (d.kind == KBD) state[(size_t)o.ofs] = g_keys[o.src & 0xFF];
+        else if (d.kind == MOUSE && i >= 3 && i < 8) state[(size_t)o.ofs] = g_buttons[i - 3];
     }
 }
 void Device::unacquire_locked()
@@ -812,6 +815,45 @@ void tt_dinput_keyboard(unsigned dik, bool down)
     }
     pthread_mutex_unlock(&di_lock);
 }
+/* a key already held when our window got the keyboard (wl_keyboard.enter): down in the state, no buffered event
+ * (it went down while another program had the input) */
+void tt_dinput_sync_key(unsigned dik, bool down)
+{
+    if (dik >= 256) return;
+    pthread_mutex_lock(&di_lock);
+    g_keys[dik] = down ? 0x80 : 0;
+    for (Device *dv : acquired) {
+        if (dv->d.kind != KBD || dv->kbd_index[dik] < 0) continue;
+        pthread_mutex_lock(&dv->lock);
+        int ofs = dv->objs[(size_t)dv->kbd_index[dik]].ofs;
+        if (ofs >= 0) { dv->state[(size_t)ofs] = down ? 0x80 : 0; dv->publish_snap_locked(); }
+        pthread_mutex_unlock(&dv->lock);
+    }
+    pthread_mutex_unlock(&di_lock);
+}
+/* the keyboard focus (keys) or the pointer (buttons) went to another program: their releases go there, so what is
+ * held is released here, buffered too (bug: a DISCL_BACKGROUND device kept a key held across Alt+Tab down) */
+static void release_held(bool keys)
+{
+    pthread_mutex_lock(&di_lock);
+    BYTE *held = keys ? g_keys : g_buttons;
+    size_t n = keys ? sizeof g_keys : sizeof g_buttons;
+    for (size_t k = 0; k < n; k++) {
+        if (!held[k]) continue;
+        held[k] = 0;
+        for (Device *dv : acquired) {
+            if (dv->d.kind != (keys ? KBD : MOUSE)) continue;
+            int obj = keys ? dv->kbd_index[k] : (k < 5 ? 3 + (int)k : -1);
+            if (obj < 0) continue;
+            pthread_mutex_lock(&dv->lock);
+            dv->put(obj, 0, false);
+            pthread_mutex_unlock(&dv->lock);
+        }
+    }
+    pthread_mutex_unlock(&di_lock);
+}
+void tt_dinput_focus_lost(void) { release_held(true); release_held(false); }
+void tt_dinput_mouse_buttons_lost(void) { release_held(false); }
 void tt_dinput_mouse_move(double dx, double dy)
 {
     if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_ACQUIRE)) return;

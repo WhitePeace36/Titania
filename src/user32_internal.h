@@ -551,6 +551,7 @@ WNDPROC pe_defproc(int id, WNDPROC fallback);
 WNDPROC host_proc_out(WNDPROC p);
 } // namespace tt_user32
 using namespace tt_user32;
+void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n);   /* keys held at wl_keyboard.enter (user32_events.cpp) */
 
 /* hot helpers, inline in every file */
 static_assert(sizeof(POINT) == sizeof(uint64_t) && offsetof(POINT, x) == 0 && offsetof(POINT, y) == 4, "POINT packed layout");

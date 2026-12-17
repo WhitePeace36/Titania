@@ -733,7 +733,8 @@ static WINAPI BOOL tt_TitaniaWlTestFocus(HWND h, BOOL focused)
 }
 /* test hook: input from a host thread, as the Wayland connection's is (the low-level hooks treat it apart). what: 0 a key
  * (evdev code x, y: 1 down, 2 repeat), 1 motion to x, y on h's surface, 2 relative motion, 3 a button (evdev code x, y down),
- * 4 the pointer enters (x) or leaves h, 5 the keyboard focus does, 6 Num Lock is x */
+ * 4 the pointer enters (x) or leaves h, 5 the keyboard focus does, 6 Num Lock is x, 7 the keyboard focus comes to h with key x
+ * (evdev) held (wl_keyboard.enter's keys) */
 static WINAPI BOOL tt_TitaniaTestHostInput(HWND h, int what, int x, int y)
 {
     if (!test_hooks_on()) return FALSE;
@@ -750,6 +751,7 @@ static WINAPI BOOL tt_TitaniaTestHostInput(HWND h, int what, int x, int y)
         case 4: tt_user_on_pointer_enter(i.w, i.x); break;
         case 5: tt_user_on_focus(i.w, i.x); break;
         case 6: tt_user_on_kb_locks(0, false, i.x); break;
+        case 7: { uint32_t k = (uint32_t)i.x; tt_user_on_focus(i.w, true); tt_user_on_focus_keys(i.w, &k, 1); break; }
         }
         return nullptr;
     }, &a) && !pthread_join(t, nullptr);
@@ -847,6 +849,25 @@ static inline bool msg_hwnd_valid(HWND h)
 {
     return !h || thread_filter(h) || tt_window_get(h) || tt_xwin_owner(h, NULL);
 }
+/* the mouse button a button message is for, as hit_test_input leaves it (client or non-client, a double-click is a
+ * press): +VK pressed, -VK released, 0 none (bug: double-clicks, non-client and X buttons left the sync state as it was) */
+static int msg_button(UINT msg, WPARAM wp)
+{
+    if (msg >= 0x00A1 && msg <= 0x00AD) msg += WM_LBUTTONDOWN - 0x00A1;   /* WM_NC*BUTTON*: as the client message */
+    switch (msg) {
+    case WM_LBUTTONDOWN: case 0x0203 /* WM_LBUTTONDBLCLK */: return 0x01;
+    case WM_RBUTTONDOWN: case 0x0206 /* WM_RBUTTONDBLCLK */: return 0x02;
+    case WM_MBUTTONDOWN: case 0x0209 /* WM_MBUTTONDBLCLK */: return 0x04;
+    case WM_LBUTTONUP: return -0x01;
+    case WM_RBUTTONUP: return -0x02;
+    case WM_MBUTTONUP: return -0x04;
+    case WM_XBUTTONDOWN: case 0x020D /* WM_XBUTTONDBLCLK */: case WM_XBUTTONUP: {
+        int vk = HIWORD_(wp) == 1 ? 0x05 /* VK_XBUTTON1 */ : HIWORD_(wp) == 2 ? 0x06 /* VK_XBUTTON2 */ : 0;
+        return msg == WM_XBUTTONUP ? -vk : vk;
+    }
+    }
+    return 0;
+}
 static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND h, UINT a, UINT b, UINT flags)
 {
     if (__builtin_expect(h != NULL, 0) && !msg_hwnd_valid(h)) {
@@ -905,17 +926,21 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
                             side = ext ? (uint8_t)(lvk + 1) : lvk;
                         }
                         upd(side);
+                        /* the other side changed with no message for it (released while another window had the focus):
+                         * its state now, as GetKeyState would pull it (bug: a stale side kept the generic key down) */
+                        uint8_t other = side == lvk ? (uint8_t)(lvk + 1) : lvk;
+                        uint64_t oseq = __atomic_load_n(&key_async_seq[other], __ATOMIC_ACQUIRE);
+                        if (__atomic_load_n(&dq->sync_key_seq[other], __ATOMIC_ACQUIRE) != oseq) {
+                            dq->sync_keys[other] = __atomic_load_n(&key_state[other], __ATOMIC_RELAXED);
+                            __atomic_store_n(&dq->sync_key_seq[other], oseq, __ATOMIC_RELEASE);
+                        }
                         if ((dq->sync_keys[lvk] | dq->sync_keys[lvk + 1]) & 0x80) dq->sync_keys[vk] |= 0x80;
                         else dq->sync_keys[vk] &= (uint8_t)~0x80;
                     } else {
                         upd(vk);
                     }
-                } else if (m->message == WM_LBUTTONDOWN || m->message == WM_LBUTTONUP) {
-                    if (m->message == WM_LBUTTONDOWN) dq->sync_keys[0x01] |= 0x80; else dq->sync_keys[0x01] &= (uint8_t)~0x80;
-                } else if (m->message == WM_RBUTTONDOWN || m->message == WM_RBUTTONUP) {
-                    if (m->message == WM_RBUTTONDOWN) dq->sync_keys[0x02] |= 0x80; else dq->sync_keys[0x02] &= (uint8_t)~0x80;
-                } else if (m->message == WM_MBUTTONDOWN || m->message == WM_MBUTTONUP) {
-                    if (m->message == WM_MBUTTONDOWN) dq->sync_keys[0x04] |= 0x80; else dq->sync_keys[0x04] &= (uint8_t)~0x80;
+                } else if (int b = msg_button(m->message, m->wParam)) {
+                    if (b > 0) dq->sync_keys[b] |= 0x80; else dq->sync_keys[-b] &= (uint8_t)~0x80;
                 }
             }
         }

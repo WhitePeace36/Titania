@@ -905,6 +905,7 @@ void tt_wl::clear_grab_focus_loss_locked(void)
     keyboard_grabbed_away = false;
     pending_grab_focus_loss = false;
 }
+void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n);   /* user32_events.cpp */
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
     tt_wl_lock();
@@ -936,7 +937,10 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (lost_win) tt_user_on_focus(lost_win, false);
     if (lost_prev) update_inhibit(lost_prev);
     update_inhibit(ww);
-    if (win) tt_user_on_focus(win, true);
+    if (win) {
+        tt_user_on_focus(win, true);
+        if (keys && keys->size) tt_user_on_focus_keys(win, (const uint32_t *)keys->data, keys->size / sizeof(uint32_t));   /* held already */
+    }
     update_constraint();
     if (dismiss_layer) tt_user_on_popup_done(dismiss_layer);
 }
@@ -1057,11 +1061,14 @@ static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, 
     wl.last_serial = serial;
     tt_wl_unlock();
     if (end_grab) grab_end();
+    if (state == 2 /* WL_KEYBOARD_KEY_STATE_REPEATED (v10): the compositor's own repeat */) { key_event(key, true, true); return; }
     bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
     key_event(key, down, false);
     if (down && wl.keymap && xkb_keymap_key_repeats(wl.keymap, key + 8) && wl.repeat_rate > 0 && wl.repeat_fd >= 0) {
         wl.repeat_key = key;
-        struct itimerspec its = { { 0, 1000000000L / wl.repeat_rate }, { wl.repeat_delay / 1000, (wl.repeat_delay % 1000) * 1000000L } };
+        /* rate 1: { 1, 0 } (a tv_nsec of 1e9 is EINVAL); delay <= 0: 1 ns (an all-zero it_value disarms the timer) */
+        struct itimerspec its = { wl.repeat_rate == 1 ? timespec{ 1, 0 } : timespec{ 0, 1000000000L / wl.repeat_rate },
+                                  wl.repeat_delay > 0 ? timespec{ wl.repeat_delay / 1000, (wl.repeat_delay % 1000) * 1000000L } : timespec{ 0, 1 } };
         timerfd_settime(wl.repeat_fd, 0, &its, NULL);
     } else if (!down && key == wl.repeat_key) stop_repeat();
 }

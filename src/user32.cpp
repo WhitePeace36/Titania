@@ -248,9 +248,14 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
             uint8_t vk = (uint8_t)(w & 0xFF);
             __atomic_store_n(&qr.q->sync_key_seq[vk], __atomic_load_n(&key_async_seq[vk], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             if (vk == 0x10 || vk == 0x11 || vk == 0x12) {
-                uint8_t lvk = vk == 0x10 ? 0xA0 : vk == 0x11 ? 0xA2 : 0xA4;
-                __atomic_store_n(&qr.q->sync_key_seq[lvk], __atomic_load_n(&key_async_seq[lvk], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-                __atomic_store_n(&qr.q->sync_key_seq[lvk + 1], __atomic_load_n(&key_async_seq[lvk + 1], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+                /* only the side this message is for, as peek_message_w_slow decodes it (bug: both, so the other side's
+                 * async release, a focus loss, was never pulled and VK_MENU/VK_CONTROL/VK_SHIFT stuck down). A Shift
+                 * without its scan code (a program's SendInput) is decoded when it is dequeued: both, as before. */
+                uint8_t lvk = vk == 0x10 ? 0xA0 : vk == 0x11 ? 0xA2 : 0xA4, sc = (uint8_t)((l >> 16) & 0xFF);
+                bool both = vk == 0x10 && sc != 0x2A && sc != 0x36;
+                uint8_t side = vk == 0x10 ? (sc == 0x36 ? 0xA1 : 0xA0) : (l & (1L << 24)) ? (uint8_t)(lvk + 1) : lvk;
+                for (uint8_t k = both ? lvk : side; k <= (both ? lvk + 1 : side); k++)
+                    __atomic_store_n(&qr.q->sync_key_seq[k], __atomic_load_n(&key_async_seq[k], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             }
         }
     }
