@@ -102,8 +102,10 @@ static lb_ref lb_get(HWND h)
     if (it == lb_map.end()) return {};
     return lb_ref(it->second);
 }
+static void mdi_forget(HWND h);   /* MDI section below */
 void tt_listbox_forget(HWND h)
 {
+    mdi_forget(h);
     listbox *b = nullptr;
     {
         tt::ScopedLock l(lb_lock);
@@ -755,7 +757,7 @@ const HWND HWND_TOP_ = nullptr, HWND_BOTTOM_ = (HWND)1;
 struct mdi_info {
     HWND active = nullptr, maxed = nullptr;       /* the active and the maximized child (they differ while switching) */
     HWND pending = nullptr;                       /* created visible, its creation not completed yet (mdi_created) */
-    HMENU frame_menu = nullptr, win_menu = nullptr;
+    HMENU win_menu = nullptr;
     UINT first = 0;                               /* CLIENTCREATESTRUCT idFirstChild */
     bool titled = false;                          /* title holds the frame's own title (without " - [child]") */
     std::u16string title;
@@ -815,6 +817,7 @@ struct mdi_user32 {   /* only function pointers: mdi_api checks them all */
 pthread_mutex_t mdi_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HWND, mdi_info> mdi_map;   /* MDI clients, from WM_NCCREATE to WM_NCDESTROY */
 }  // namespace
+static void mdi_forget(HWND h) { tt::ScopedLock l(mdi_lock); mdi_map.erase(h); }   /* NCDESTROY, or no NCDESTROY (thread end) */
 
 /* the user32 functions MDI calls, NULL if one is missing (then MDI does nothing rather than crash) */
 static const mdi_user32 *mdi_api()
@@ -957,7 +960,8 @@ static LRESULT mdi_refresh(const mdi_user32 *u, HWND client, HWND skip, bool non
     for (size_t k = 0; k < kids.size(); k++)
         if (kids[k].first != k) u->SetWindowLongPtrW(kids[k].second, GWLP_ID_, (LONG_PTR)(ci.first + (UINT)k));
     HMENU m = ci.win_menu;
-    if (!m || !u->IsMenu(m)) return (LRESULT)ci.frame_menu;
+    HMENU frame_menu = u->GetMenu(u->GetParent(client));   /* live: the app may SetMenu the frame itself */
+    if (!m || !u->IsMenu(m)) return (LRESULT)frame_menu;
     int count = u->GetMenuItemCount(m);
     for (int i = 0; i + 1 < count; i++) {
         mdi_mii mi = { sizeof mi, MIIM_FTYPE_ };
@@ -979,7 +983,7 @@ static LRESULT mdi_refresh(const mdi_user32 *u, HWND client, HWND skip, bool non
         u->AppendMenuW(m, k.second == ci.active ? MF_CHECKED_ : 0, ci.first + shown, buf);
         shown++;
     }
-    return (LRESULT)ci.frame_menu;
+    return (LRESULT)frame_menu;
 }
 /* brings `to` to the top (activate: through WM_CHILDACTIVATE); a maximized prev hands its maximized state over */
 static void mdi_switch(const mdi_user32 *u, HWND prev, HWND to, bool activate)
@@ -1026,7 +1030,7 @@ static bool mdi_created(const mdi_user32 *u, HWND client, HWND child)
     mdi_set(client, [&](mdi_info &i) { if (i.pending == child) { i.pending = nullptr; due = true; } });
     if (!due) return false;
     mdi_refresh(u, client, nullptr);
-    if (u->GetWindowLongW(child, GWL_STYLE_) & WS_VISIBLE_) u->SetWindowPos(child, HWND_TOP_, 0, 0, 0, 0, SWP_SHOWWINDOW_ | SWP_NOMOVE_ | SWP_NOSIZE_);
+    if (u->GetWindowLongW(child, GWL_STYLE_) & WS_VISIBLE_) u->SetWindowPos(child, HWND_TOP_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_);
     return true;
 }
 /* child is no longer maximized (restored, minimized, destroyed): the frame's menu bar and caption lose it */
@@ -1056,6 +1060,14 @@ static LRESULT mdi_destroy(const mdi_user32 *u, HWND client, HWND child)
     mdi_refresh(u, client, nullptr);
     return 0;
 }
+/* a maximized child's window rect: its client area is the MDI client's */
+static RECT mdi_max_rect(const mdi_user32 *u, HWND client, HWND child)
+{
+    RECT r = {};
+    u->GetClientRect(client, &r);
+    u->AdjustWindowRectEx(&r, (DWORD)u->GetWindowLongW(child, GWL_STYLE_), FALSE, (DWORD)u->GetWindowLongW(child, GWL_EXSTYLE_));
+    return r;
+}
 /* WM_MDISETMENU: NULL keeps that menu; the answer is the previous frame menu */
 static LRESULT mdi_setmenu(const mdi_user32 *u, HWND client, const mdi_info &ci, HMENU frame_menu, HMENU win_menu)
 {
@@ -1064,18 +1076,18 @@ static LRESULT mdi_setmenu(const mdi_user32 *u, HWND client, const mdi_info &ci,
         return 0;
     }
     HWND frame = u->GetParent(client);
+    HMENU old = u->GetMenu(frame);
     if (win_menu && win_menu != ci.win_menu) {
         mdi_refresh(u, client, nullptr, true);
         mdi_set(client, [&](mdi_info &i) { i.win_menu = win_menu; });
         mdi_refresh(u, client, nullptr);
     }
-    if (frame_menu && frame_menu != ci.frame_menu) {
+    if (frame_menu && frame_menu != old) {
         if (ci.maxed) mdi_unaugment(u, frame);
         u->SetMenu(frame, frame_menu);
-        mdi_set(client, [&](mdi_info &i) { i.frame_menu = frame_menu; });
         if (ci.maxed) mdi_augment(u, frame, ci.maxed);
     }
-    return (LRESULT)ci.frame_menu;
+    return (LRESULT)old;
 }
 
 static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -1090,7 +1102,7 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return def();
     }
     if (m == WM_NCDESTROY_) {
-        { tt::ScopedLock l(mdi_lock); mdi_map.erase(h); }
+        mdi_forget(h);
         return def();
     }
     mdi_info ci;
@@ -1105,8 +1117,7 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             memcpy(&win_menu, ccs, sizeof win_menu);
             memcpy(&first, (char *)ccs + sizeof win_menu, sizeof first);
         }
-        HMENU frame_menu = u->GetMenu(u->GetParent(h));
-        mdi_set(h, [&](mdi_info &i) { i.win_menu = win_menu; i.first = first; i.frame_menu = frame_menu; });
+        mdi_set(h, [&](mdi_info &i) { i.win_menu = win_menu; i.first = first; });
         return 0;
     }
     case WM_DESTROY_:
@@ -1193,8 +1204,8 @@ static LRESULT frame_proc(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp, boo
     auto def = [&] { return uni ? u->DefWindowProcW(h, m, wp, lp) : u->DefWindowProcA(h, m, wp, lp); };
     mdi_info ci;
     switch (m) {
-    case WM_SIZE_:   /* the client fills the frame's client area */
-        if (client) u->MoveWindow(client, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
+    case WM_SIZE_:   /* the client fills the frame's client area (minimized, that is 0x0: the client keeps its size) */
+        if (client && wp != SIZE_MINIMIZED_) u->MoveWindow(client, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
         return def();
     case WM_SETFOCUS_:
         if (client) u->SetFocus(client);
@@ -1305,9 +1316,7 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
     }
     case WM_GETMINMAXINFO_: {   /* maximized, the child's client area is the MDI client's */
         if (!lp || !tt_mem_writable((void *)lp, 5 * sizeof(POINT))) return 0;
-        RECT r = {};
-        u->GetClientRect(client, &r);
-        u->AdjustWindowRectEx(&r, (DWORD)u->GetWindowLongW(h, GWL_STYLE_), FALSE, (DWORD)u->GetWindowLongW(h, GWL_EXSTYLE_));
+        RECT r = mdi_max_rect(u, client, h);
         POINT size = { r.right - r.left, r.bottom - r.top }, pos = { r.left, r.top };
         memcpy((char *)lp + sizeof(POINT), &size, sizeof size);      /* MINMAXINFO.ptMaxSize */
         memcpy((char *)lp + 2 * sizeof(POINT), &pos, sizeof pos);    /* MINMAXINFO.ptMaxPosition */
@@ -1350,8 +1359,13 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
             mdi_set(client, [&](mdi_info &i) { i.maxed = h; });
             mdi_augment(u, frame, h);
             mdi_frame_text(u, client, frame, false);
+            if (u->IsZoomed(h)) {   /* really maximized (not a sent WM_SIZE): fill the client, be the active child */
+                RECT r = mdi_max_rect(u, client, h);   /* (its WM_SIZE comes back here with maxed == h) */
+                u->MoveWindow(h, r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+                if (ci.active != h) u->SetWindowPos(h, HWND_TOP_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_);
+            }
         }
-        if (wp == SIZE_MINIMIZED_) {   /* activation goes on to a child that is not minimized, if any */
+        if (wp == SIZE_MINIMIZED_ && ci.active == h) {   /* activation goes on to a child that is not minimized, if any */
             HWND to = mdi_next(u, client, h, true, WS_MINIMIZE_);
             u->SendMessageW(to ? to : h, WM_CHILDACTIVATE_, 0, 0);
         }
@@ -1375,7 +1389,10 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
         return def();
     case WM_DESTROY_:
         mdi_unmaximized(u, client, h);
-        mdi_set(client, [&](mdi_info &i) { if (i.active == h) i.active = nullptr; });
+        mdi_set(client, [&](mdi_info &i) {
+            if (i.active == h) i.active = nullptr;
+            if (i.pending == h) i.pending = nullptr;   /* its creation failed */
+        });
         mdi_refresh(u, client, h);
         return def();
     }
@@ -1399,7 +1416,7 @@ static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg)
     if (u->GetKeyState(0x11 /* VK_CONTROL */) >= 0 || u->GetKeyState(0x12 /* VK_MENU */) < 0) return FALSE;
     WPARAM cmd;
     if (m.wParam == VK_F6_ || m.wParam == VK_TAB_) cmd = u->GetKeyState(0x10 /* VK_SHIFT */) < 0 ? SC_PREVWINDOW_ : SC_NEXTWINDOW_;
-    else if (m.wParam == VK_F4_ && mdi_close_enabled(u, ci.active)) cmd = SC_CLOSE_;
+    else if (m.wParam == VK_F4_ && u->GetKeyState(0x10 /* VK_SHIFT */) >= 0 && mdi_close_enabled(u, ci.active)) cmd = SC_CLOSE_;
     else return FALSE;
     u->SendMessageW(ci.active, WM_SYSCOMMAND_, cmd, (LPARAM)m.wParam);
     return TRUE;

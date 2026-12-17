@@ -301,7 +301,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case WM_SYSCOMMAND:
         if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SYSCOMMAND_, wp, lp == TT_SC_RESTORE_FOCUS ? 0 : lp)) return 0;
         switch (wp & 0xFFF0) {
-        case 0xF060: tt_PostMessageW(h, WM_CLOSE, 0, 0); return 0;   /* SC_CLOSE */
+        case 0xF060: return tt_SendMessageW(h, WM_CLOSE, 0, 0);   /* SC_CLOSE: sent, as on Windows (Ctrl+F4 closes an MDI child at once) */
         case 0xF020: tt_ShowWindow(h, SW_MINIMIZE); return 0;        /* SC_MINIMIZE */
         case 0xF030: tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
         case 0xF120:   /* SC_RESTORE; the one a compositor focus posted (lParam TT_SC_RESTORE_FOCUS) only while still minimized */

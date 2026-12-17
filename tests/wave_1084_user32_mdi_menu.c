@@ -82,6 +82,54 @@ static void test_setmenu_child(HWND top)
     CHECK(!SetMenu((HWND)(ULONG_PTR)0xDEAD1084, NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
 }
 
+/* a WS_MAXIMIZE child stays maximized; maximizing a background child activates it and fills the client; a
+ * background child minimized leaves the activation alone; a minimized frame keeps the client's size; the frame's
+ * own SetMenu is what WM_MDIREFRESHMENU answers; SC_CLOSE closes at once (DefWindowProc sends WM_CLOSE) */
+static void test_more(HINSTANCE inst)
+{
+    HWND top = CreateWindowExW(0, L"W1084Frame", L"F2", WS_OVERLAPPEDWINDOW, 0, 0, 600, 400, NULL, NULL, inst, NULL);
+    HMENU bar = CreateMenu(), bar2 = CreateMenu();
+    CHECK(top && SetMenu(top, bar));
+    CLIENTCREATESTRUCT ccs = { NULL, 200 };
+    client = CreateWindowExW(0, L"MDICLIENT", NULL, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 500, 300, top, NULL, inst, &ccs);
+    CHECK(client != NULL);
+    CHECK(SetMenu(top, bar2) && (HMENU)SendMessageW(client, WM_MDIREFRESHMENU, 0, 0) == bar2);
+    CHECK((HMENU)SendMessageW(client, WM_MDISETMENU, (WPARAM)bar, 0) == bar2 && GetMenu(top) == bar);
+
+    BOOL z = FALSE;
+    HWND m1 = CreateMDIWindowW(L"W1084Child", L"One", WS_MAXIMIZE, 0, 0, 100, 100, client, inst, 0);
+    CHECK(m1 && IsZoomed(m1) && active(&z) == m1 && z);
+    SendMessageW(client, WM_MDIRESTORE, (WPARAM)m1, 0);
+    HWND m2 = CreateMDIWindowW(L"W1084Child", L"Two", 0, 10, 10, 100, 100, client, inst, 0);
+    CHECK(m2 && !IsZoomed(m1) && active(NULL) == m2);
+    SendMessageW(client, WM_MDIMAXIMIZE, (WPARAM)m1, 0);
+    RECT cr, wr;
+    GetClientRect(client, &cr);
+    GetClientRect(m1, &wr);
+    MapWindowPoints(m1, client, (POINT *)&wr, 2);
+    z = FALSE;
+    CHECK(IsZoomed(m1) && active(&z) == m1 && z && EqualRect(&wr, &cr));
+    SendMessageW(client, WM_MDIRESTORE, (WPARAM)m1, 0);
+
+    HWND m3 = CreateMDIWindowW(L"W1084Child", L"Three", 0, 20, 20, 100, 100, client, inst, 0);
+    CHECK(m3 && active(NULL) == m3 && GetWindow(m3, GW_HWNDNEXT) == m1);
+    ShowWindow(m1, SW_SHOWMINNOACTIVE);   /* not the active one: m3 stays active (m2 would be next after m1) */
+    CHECK(IsIconic(m1) && active(NULL) == m3);
+
+    GetClientRect(client, &cr);
+    SendMessageW(top, WM_SIZE, SIZE_MINIMIZED, 0);
+    GetClientRect(client, &wr);
+    CHECK(cr.right > 0 && cr.bottom > 0 && EqualRect(&cr, &wr));
+
+    n_close = 0;
+    SendMessageW(m3, WM_SYSCOMMAND, SC_CLOSE, 0);
+    CHECK(n_close == 1 && !IsWindow(m3) && active(NULL) != m3);
+    SendMessageW(top, WM_SYSCOMMAND, SC_CLOSE, 0);   /* the frame too: WM_CLOSE -> DestroyWindow, with its menu */
+    CHECK(!IsWindow(top) && !IsWindow(client) && !IsWindow(m1) && !IsWindow(m2));
+    client = NULL;
+    DestroyMenu(bar2);
+}
+
 int main(void)
 {
     HINSTANCE inst = GetModuleHandleW(NULL);
@@ -185,10 +233,12 @@ int main(void)
     n_next = n_prev = n_close = 0;
     CHECK(accel(WM_KEYDOWN, VK_F6) && n_next == 1 && active(NULL) != c2);
     CHECK(!accel(WM_KEYUP, VK_F6) && !accel(WM_KEYDOWN, 'A'));
-    MSG km = { top, WM_KEYDOWN, VK_F6 };
+    MSG km = { 0 };
+    km.hwnd = top; km.message = WM_KEYDOWN; km.wParam = VK_F6;
     CHECK(!TranslateMDISysAccel(top, &km));   /* not an MDI client */
     key(VK_SHIFT, FALSE);
     CHECK(accel(WM_KEYDOWN, VK_TAB) && n_prev == 1);
+    CHECK(!accel(WM_KEYDOWN, VK_F4) && n_close == 0);   /* Ctrl+Shift+F4 is not Ctrl+F4 */
     key(VK_SHIFT, TRUE);
     HWND victim = active(NULL);
     CHECK(accel(WM_SYSKEYDOWN, VK_F4) && n_close == 1 && !IsWindow(victim) && active(NULL) && active(NULL) != victim);
@@ -227,6 +277,7 @@ int main(void)
     client = NULL;
     DestroyWindow(top);
     DestroyMenu(bar); DestroyMenu(win2);
+    test_more(inst);
     if (!fails) printf("WAVE_1084 OK\n");
     return fails;
 }
