@@ -146,7 +146,8 @@ static WINAPI BOOL tt_GetDiskFreeSpaceA(LPCSTR root, DWORD *a, DWORD *b, DWORD *
  * - pFrom NULL: ERROR_INVALID_PARAMETER (fAnyOperationsAborted untouched); an unknown wFunc too; pTo NULL for
  *   copy/move/rename: ERROR_ACCESS_DENIED. An empty list is "\0" (or just ""). After the call GetLastError() is 0.
  * - Every non-wildcard source must exist before anything happens (ERROR_FILE_NOT_FOUND; DE_INVALIDFILES when its
- *   directory is missing, too, or the name is MAX_PATH or longer); one gone by the time it is reached (an earlier
+ *   directory is missing, too, or the name is MAX_PATH or longer: then a copy or move still makes its target folder
+ *   first, copying nothing); one gone by the time it is reached (an earlier
  *   item deleted it) is DE_INVALIDFILES. The first failing item ends the operation with its error: a legacy DE_*
  *   code for what the shell checks itself, the Win32 error of the failing call otherwise (32 for an open file).
  * - Wildcards (last component only; a host file of just that name is that file) match files and folders; FOF_FILESONLY drops the folders, while a folder named
@@ -1028,7 +1029,9 @@ static DWORD run_rename(op_state &o, const std::vector<ws> &from, const std::vec
     }
     return move_item(o, it.path, it.attr, target, true);
 }
-static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, const std::vector<ws> &to, const std::vector<std::vector<item>> &all)
+/* too_long: a source name is MAX_PATH or longer; Windows makes the target folder first, then fails before copying */
+static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, const std::vector<ws> &to, const std::vector<std::vector<item>> &all,
+                           bool too_long)
 {
     size_t n = from.size(), m = to.size();
     bool multi = o.req->fFlags & FOF_MULTIDESTFILES;
@@ -1047,15 +1050,16 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
     }
     for (size_t i = 0; i < n; i++) {
         const std::vector<item> &v = all[i];
-        if (v.empty()) continue;
+        if (v.empty() && !too_long) continue;
         ws d = dest(i);
-        bool wild = v[0].wild;
+        bool wild = !v.empty() && v[0].wild;
         DWORD da = attrs(d);
         bool into = wild || spread || (!pairwise && (n > 1 || is_dir_attr(da)));
         if (into) {
             if (da != NO_ATTR && !(da & FA_DIR)) return fail(o, d, DE_INVALIDFILES);
             if (DWORD e = make_dirs(o, d, false)) return e;
         }
+        if (too_long) return DE_INVALIDFILES;
         for (const item &it : v) {
             ws target = into ? join(d, leaf(it.path)) : d;
             DWORD a = attrs(it.path);
@@ -1131,8 +1135,12 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi)
     if (func == FO_RENAME) r = run_rename(o, from, to);
     else {
         std::vector<std::vector<item>> all(from.size());
-        for (size_t i = 0; i < from.size() && !r; i++) r = expand(o, from[i], func, all[i]);
-        if (!r) r = func == FO_DELETE ? run_delete(o, all) : run_copy_move(o, func, from, to, all);
+        bool too_long = false;
+        for (size_t i = 0; i < from.size() && !r; i++) {
+            r = expand(o, from[i], func, all[i]);
+            if (r == DE_INVALIDFILES && func != FO_DELETE && full(from[i]).size() >= MAX_PATH) { too_long = true; r = 0; break; }
+        }
+        if (!r) r = func == FO_DELETE ? run_delete(o, all) : run_copy_move(o, func, from, to, all, too_long);
     }
     if (r == ERR_CANCELLED) o.aborted = true;
     if (r && r != ERR_CANCELLED && !(o.f & FOF_NOERRORUI) && K().MessageBoxW) {

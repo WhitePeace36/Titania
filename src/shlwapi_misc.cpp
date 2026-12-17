@@ -467,9 +467,10 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
     auto add_deny = SHL_API("advapi32", AddAccessDeniedAceEx, BOOL, void *, DWORD, DWORD, DWORD, void *);
     auto init_sd = SHL_API("advapi32", InitializeSecurityDescriptor, BOOL, void *, DWORD);
     auto set_dacl = SHL_API("advapi32", SetSecurityDescriptorDacl, BOOL, void *, BOOL, void *, BOOL);
+    auto get_ace = SHL_API("advapi32", GetAce, BOOL, void *, DWORD, void **);
     auto lalloc = SHL_API("kernel32", LocalAlloc, void *, UINT, size_t);
     auto lfree = SHL_API("kernel32", LocalFree, void *, void *);
-    if (!alloc_sid || !free_sid || !len_sid || !init_acl || !add_allow || !add_deny || !init_sd || !set_dacl || !lalloc || !lfree)
+    if (!alloc_sid || !free_sid || !len_sid || !init_acl || !add_allow || !add_deny || !init_sd || !set_dacl || !get_ace || !lalloc || !lfree)
         return nullptr;
     void **sids = (void **)calloc((size_t)count, sizeof(void *));
     BYTE *owned_malloc = (BYTE *)calloc((size_t)count, 1);
@@ -514,12 +515,18 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
     if (buf) {
         void *acl = (BYTE *)buf + sd_sz;
         ok = init_sd(buf, 1 /* SECURITY_DESCRIPTOR_REVISION */) && init_acl(acl, acl_sz, 2 /* ACL_REVISION */);
+        DWORD aces = 0;
         for (int i = 0; ok && i < count; i++) {
             const SHELL_USER_PERMISSION_ *p = rgsup[i];
             auto add = (p->access_type == 1 /* ACCESS_DENIED_ACE_TYPE */) ? add_deny : add_allow;
             ok = add(acl, 2, 0, p->access_mask, sids[i]) != 0;
-            if (ok && p->inherit)
-                ok = add(acl, 2, p->inherit_mask & 0xFFu, p->inherit_access_mask, sids[i]) != 0;
+            aces++;
+            if (ok && p->inherit) {
+                /* Windows stores the caller's low byte as the AceFlags as is; AddAccess*AceEx refuses flags beyond 0x1F */
+                void *ace = nullptr;
+                ok = add(acl, 2, p->inherit_mask & 0x1Fu, p->inherit_access_mask, sids[i]) && get_ace(acl, aces++, &ace);
+                if (ok) ((BYTE *)ace)[1] = (BYTE)p->inherit_mask;   /* ACE_HEADER.AceFlags */
+            }
         }
         if (ok) ok = set_dacl(buf, TRUE, acl, FALSE) != 0;
         if (!ok) { lfree(buf); buf = nullptr; }

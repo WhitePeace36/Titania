@@ -5304,19 +5304,6 @@ public:
             if ((mask & flags) & 0x0010u /* NSTCIS_SELECTEDNOEXPAND */) {
                 sm(tv, 0x110B /* TVM_SELECTITEM */, 9 /* TVGN_CARET */, (LPARAM)hti);
             }
-            if ((mask | flags) & 0x0002u /* NSTCIS_EXPANDED */) {
-                WPARAM tve = ((mask & flags) & 0x0002u) ? 2u /* TVE_EXPAND */ : 1u /* TVE_COLLAPSE */;
-                sm(tv, 0x1102 /* TVM_EXPAND */, tve, (LPARAM)hti);
-                pthread_mutex_lock(&mu_);
-                for (auto &n : nodes_) {
-                    if (n.hti == hti) {
-                        if (tve == 2u) { n.expanded = true; n.state |= 0x0002u; }
-                        else { n.expanded = false; n.state &= ~0x0002u; }
-                        break;
-                    }
-                }
-                pthread_mutex_unlock(&mu_);
-            }
             struct TVITEMEXW_ { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; int iIntegral; UINT uStateEx; HWND hwnd; int iExpandedImage; int iReserved; };
             TVITEMEXW_ tvi = {};
             if (mask & 0x0008u /* NSTCIS_DISABLED */)
@@ -5350,6 +5337,21 @@ public:
                             if (tvi.uStateEx & 0x0002u) { n.state |= 0x0008u; n.state &= ~0x0001u; }
                             else n.state &= ~0x0008u;
                         }
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&mu_);
+            }
+            /* after the state: a first expansion selects a root with no selection, even when the flags leave
+             * NSTCIS_SELECTED clear (Windows: SELECTED | EXPANDED); a later call with them deselects it */
+            if ((mask | flags) & 0x0002u /* NSTCIS_EXPANDED */) {
+                WPARAM tve = ((mask & flags) & 0x0002u) ? 2u /* TVE_EXPAND */ : 1u /* TVE_COLLAPSE */;
+                sm(tv, 0x1102 /* TVM_EXPAND */, tve, (LPARAM)hti);
+                pthread_mutex_lock(&mu_);
+                for (auto &n : nodes_) {
+                    if (n.hti == hti) {
+                        if (tve == 2u) { n.expanded = true; n.state |= 0x0002u; }
+                        else { n.expanded = false; n.state &= ~0x0002u; }
                         break;
                     }
                 }

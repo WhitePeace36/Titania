@@ -3232,3 +3232,9 @@ src/msgbox.cpp            ^(wave_1072_dbglog_msgbox|wave_1100_arc_aoe3_callsite_
 src/dinput.cpp            ^wave_1105_bdo_clipboard_input\b
 src/user32_events.cpp     ^wave_1105_bdo_clipboard_input\b
 tests/wave_1105_bdo_clipboard_input.c ^wave_1105_bdo_clipboard_input\b
+# wave_1106: Win11 26100 shell parity (shlwapi #475 ACE flags, SHFileOperation too long source, Control Panel on the desktop, NSTC expand)
+tests/wave_1106_win11_shell_bugp0.c ^wave_1106_win11_shell_bugp0\b
+src/shlwapi_misc.cpp      ^(shlwapi|wave_1106_win11_shell_bugp0)\b
+src/shell_fileop.cpp      ^(shfileop|wave_1106_win11_shell_bugp0)\b
+src/shell32_folder.cpp    ^(shellns_590|p3_shell32_444|shelllink|wave_983|wave_1106_win11_shell_bugp0)\b
+src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|wave_1106_win11_shell_bugp0)\b

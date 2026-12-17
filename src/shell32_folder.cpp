@@ -93,7 +93,7 @@ static const Virtual virtuals[] = {
     { &CLSID_Libraries_, &KF_Libraries_, -1, u"Libraries", VIRT, nullptr, false },
     { &CLSID_Network_, &KF_Network_, 0x12, u"Network", VIRT | SFGAO_HASSUBFOLDER | SFGAO_FILESYSANCESTOR | SFGAO_DROPTARGET | SFGAO_CANRENAME, nullptr, false },
     { &CLSID_Internet_, &KF_Internet_, 0x01, u"Internet Explorer", SFGAO_CANLINK | SFGAO_HASPROPSHEET, nullptr, false },
-    { &CLSID_ControlPanel_, &KF_ControlPanel_, 0x03, u"Control Panel", SFGAO_CANLINK | SFGAO_FOLDER | SFGAO_HASSUBFOLDER, &CLSID_MyComputer_, false },
+    { &CLSID_ControlPanel_, &KF_ControlPanel_, 0x03, u"Control Panel", SFGAO_CANLINK | SFGAO_FOLDER | SFGAO_HASSUBFOLDER, nullptr, false },   /* a desktop item since Windows 7 */
     { &CLSID_Printers_, &KF_Printers_, 0x04, u"Printers", VIRT, &CLSID_ControlPanel_, false },
     { &CLSID_Connections_, &KF_Connections_, 0x31, u"Network Connections", VIRT, &CLSID_ControlPanel_, false },
 };
@@ -277,7 +277,7 @@ static void put_virtual(Pidl &b, const Virtual &v)
 {
     const Virtual *up = v.parent ? find_virtual(*v.parent) : nullptr;
     if (up) put_virtual(b, *up);
-    put_reg(b, *v.clsid, !up ? 0x1F : up->parent ? 0x71 : 0x2E);
+    put_reg(b, *v.clsid, !up ? 0x1F : *v.parent == CLSID_MyComputer_ ? 0x2E : 0x71);   /* as parse_below names them */
 }
 
 size_t pidl_size(const void *pidl, size_t max)
