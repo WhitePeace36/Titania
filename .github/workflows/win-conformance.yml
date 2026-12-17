@@ -6,6 +6,8 @@
 # branch (every other file there stays). Copy it to tests/conformance/ on main by hand, after review.
 name: win-conformance
 on:
+  push:
+    branches: ['win-probe/wine-conformance']
   workflow_dispatch:
     inputs:
       dlls:
@@ -37,9 +39,9 @@ jobs:
       - id: p
         shell: python
         env:
-          DLLS: ${{ inputs.dlls }}
-          ARCHES: ${{ inputs.arches }}
-          SHARDS: ${{ inputs.shards }}
+          DLLS: ${{ inputs.dlls || 'all' }}
+          ARCHES: ${{ inputs.arches || 'x86_64,i386' }}
+          SHARDS: ${{ inputs.shards || '8' }}
         run: |
           import json, os, re, sys
           dlls = [d for d in re.split(r'[,\s]+', os.environ['DLLS']) if d]
