@@ -2565,3 +2565,10 @@ src/gdi.h                 ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
 src/gdi_dc.cpp            ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
 src/gdi_region.cpp        ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
 src/formatmsg.cpp         ^(formatmsg|wave_1020_sweep73_74)\b
+tests/wave_1023_go_upstream_v2.c ^wave_1023_go_upstream_v2\b
+src/process.cpp           ^(process|threads|fiber|wave_1023_go_upstream_v2)\b
+src/fiber.cpp             ^(fiber|wave_1023_go_upstream_v2)\b
+src/file.cpp              ^(files|pipe|process|wave_1023_go_upstream_v2)\b
+src/file_path.cpp         ^(files|wave_1023_go_upstream_v2)\b
+src/process_env.cpp       ^(process|files|wave_1023_go_upstream_v2)\b
+src/cmd_exe.cpp           ^(cmdexe|wave_1023_go_upstream_v2)\b
