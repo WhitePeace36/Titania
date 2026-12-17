@@ -1751,7 +1751,7 @@ static size_t ext_pnext_node_size(VkStructureType t)
     case VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV: return sizeof(VkLatencySubmissionPresentIdNV);
     default:
 #ifndef __x86_64__
-        { int s = vk32_lookup(t); return s >= 0 ? vk32_structs[s].hsize : 0; }
+        { int s = vk32_lookup(t, NULL); return s >= 0 ? vk32_structs[s].hsize : 0; }
 #else
         return 0;
 #endif

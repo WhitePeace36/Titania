@@ -22,9 +22,9 @@ typedef struct vk32_chunk { struct vk32_chunk *next; } vk32_chunk;
 typedef struct { char *cur, *end; vk32_chunk *chunks; bool oom; char buf[1024] __attribute__((aligned(16))); } vk32_arena;
 static inline void vk32_arena_init(vk32_arena *a) { a->cur = a->buf; a->end = a->buf + sizeof a->buf; a->chunks = NULL; a->oom = false; }
 static void vk32_arena_free(vk32_arena *a);
-static vk32_arena *vk32_deferred_begin(VkDeferredOperationKHR op, vk32_arena *stack);
-static void vk32_deferred_end(VkDeferredOperationKHR op, vk32_arena *a, vk32_arena *stack, VkResult r);
-static void vk32_deferred_forget(VkDeferredOperationKHR op);
+static vk32_arena *vk32_deferred_begin(VkDevice dev, VkDeferredOperationKHR op, vk32_arena *stack);
+static void vk32_deferred_end(VkDevice dev, VkDeferredOperationKHR op, vk32_arena *a, vk32_arena *stack, VkResult r);
+static void vk32_deferred_forget(VkDevice dev, VkDeferredOperationKHR op);
 static void *vk32_in(vk32_arena *a, int s, const void *win, uint32_t count);
 static void vk32_out(int s, void *win, const void *host, uint32_t count);
 static void *vk32_to_win(vk32_arena *a, int s, const void *host, uint32_t count);
@@ -57,43 +57,44 @@ static void vk32_arena_free(vk32_arena *a)
  * operation completes, so their converted copies live in a heap arena the operation owns. It is replaced when
  * the next command is deferred on the operation and freed by vkDestroyDeferredOperationKHR (both only valid
  * once the previous command completed). */
-typedef struct vk32_deferred { struct vk32_deferred *next; VkDeferredOperationKHR op; vk32_arena ar; } vk32_deferred;
+typedef struct vk32_deferred { struct vk32_deferred *next; VkDevice dev; VkDeferredOperationKHR op; vk32_arena ar; } vk32_deferred;
 static pthread_mutex_t vk32_deferred_lock = PTHREAD_MUTEX_INITIALIZER;
 static vk32_deferred *vk32_deferred_list;
-static vk32_deferred *vk32_deferred_unlink(VkDeferredOperationKHR op)   /* under vk32_deferred_lock */
+static vk32_deferred *vk32_deferred_unlink(VkDevice dev, VkDeferredOperationKHR op)   /* under vk32_deferred_lock */
 {
     for (vk32_deferred **p = &vk32_deferred_list; *p; p = &(*p)->next)
-        if ((*p)->op == op) { vk32_deferred *d = *p; *p = d->next; return d; }
+        if ((*p)->dev == dev && (*p)->op == op) { vk32_deferred *d = *p; *p = d->next; return d; }
     return NULL;
 }
 static void vk32_deferred_free(vk32_deferred *d) { if (d) { vk32_arena_free(&d->ar); free(d); } }
-static vk32_arena *vk32_deferred_begin(VkDeferredOperationKHR op, vk32_arena *stack)
+static vk32_arena *vk32_deferred_begin(VkDevice dev, VkDeferredOperationKHR op, vk32_arena *stack)
 {
     if (op == VK_NULL_HANDLE) { vk32_arena_init(stack); return stack; }
     vk32_deferred *d = (vk32_deferred *)malloc(sizeof *d);
     if (!d) return NULL;
     d->next = NULL;
+    d->dev = dev;
     d->op = op;
     vk32_arena_init(&d->ar);
     return &d->ar;
 }
-static void vk32_deferred_end(VkDeferredOperationKHR op, vk32_arena *a, vk32_arena *stack, VkResult r)
+static void vk32_deferred_end(VkDevice dev, VkDeferredOperationKHR op, vk32_arena *a, vk32_arena *stack, VkResult r)
 {
     if (a == stack) { vk32_arena_free(a); return; }
     vk32_deferred *d = (vk32_deferred *)((char *)a - offsetof(vk32_deferred, ar));
     if (r != VK_OPERATION_DEFERRED_KHR) { vk32_deferred_free(d); return; }   /* finished (or failed) in the call */
     pthread_mutex_lock(&vk32_deferred_lock);
-    vk32_deferred *old = vk32_deferred_unlink(op);
+    vk32_deferred *old = vk32_deferred_unlink(dev, op);
     d->next = vk32_deferred_list;
     vk32_deferred_list = d;
     pthread_mutex_unlock(&vk32_deferred_lock);
     vk32_deferred_free(old);
 }
-static void vk32_deferred_forget(VkDeferredOperationKHR op)
+static void vk32_deferred_forget(VkDevice dev, VkDeferredOperationKHR op)
 {
     if (op == VK_NULL_HANDLE) return;
     pthread_mutex_lock(&vk32_deferred_lock);
-    vk32_deferred *d = vk32_deferred_unlink(op);
+    vk32_deferred *d = vk32_deferred_unlink(dev, op);
     pthread_mutex_unlock(&vk32_deferred_lock);
     vk32_deferred_free(d);
 }
@@ -102,11 +103,12 @@ typedef struct { int stype, s; } vk32_stype_ent;
 static vk32_stype_ent *vk32_stypes;
 static int vk32_nstypes;
 static int vk32_cmp(const void *x, const void *y) { int a = ((const vk32_stype_ent *)x)->stype, b = ((const vk32_stype_ent *)y)->stype; return a < b ? -1 : a > b; }
-static int vk32_lookup(VkStructureType t)
+static int vk32_lookup(VkStructureType t, vk32_arena *a)   /* a: optional, flagged on out of memory */
 {
     vk32_stype_ent *tab = __atomic_load_n(&vk32_stypes, __ATOMIC_ACQUIRE);
     if (!tab) {
         vk32_stype_ent *nt = (vk32_stype_ent *)malloc(sizeof *nt * VK32_NSTRUCTS);
+        if (!nt) { if (a) a->oom = true; return -1; }
         int n = 0;
         for (int i = 0; i < VK32_NSTRUCTS; i++) if ((int)vk32_structs[i].stype != -1) nt[n++] = { (int)vk32_structs[i].stype, i };
         qsort(nt, (size_t)n, sizeof *nt, vk32_cmp);
@@ -153,7 +155,7 @@ static void *vk32_chain_in(vk32_arena *a, const void *w)
             *(void **)(h + 4) = vk32_chain_in(a, n->pNext);
             return h;
         }
-        int s = vk32_lookup(n->sType);
+        int s = vk32_lookup(n->sType, a);
         if (s < 0) continue;   /* newer than our headers: the host could not use it either */
         char *h = (char *)vk32_alloc(a, vk32_structs[s].hsize);
         if (!h) return NULL;
@@ -484,7 +486,7 @@ static void vk32_conv_out(int s, char *w, const char *h)
             vk32_base *wn = *(vk32_base **)(w + m->woff);
             const vk32_base *hn = *(const vk32_base *const *)(h + m->hoff);
             while (wn && hn && wn->sType != hn->sType) wn = (vk32_base *)wn->pNext;
-            if (wn && hn) { int t = vk32_lookup(hn->sType); if (t >= 0) vk32_conv_out(t, (char *)wn, (const char *)hn); }
+            if (wn && hn) { int t = vk32_lookup(hn->sType, NULL); if (t >= 0) vk32_conv_out(t, (char *)wn, (const char *)hn); }
             break;
         }
         case VK32_UNION: {
@@ -523,7 +525,7 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h);
 static void *vk32_chain_to_win(vk32_arena *a, const void *h)
 {
     for (const vk32_base *n = (const vk32_base *)h; n; n = (const vk32_base *)n->pNext) {
-        int s = vk32_lookup(n->sType);
+        int s = vk32_lookup(n->sType, a);
         if (s < 0) continue;
         char *w = (char *)vk32_alloc(a, vk32_structs[s].wsize);
         if (!w) return NULL;

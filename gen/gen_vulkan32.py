@@ -483,9 +483,10 @@ def main():
                 call.append(an)
         if not pre and name not in SPECIAL:
             rv = "" if ret == "void" else "return "
-            hook = " vk32_gpl_forget(pipeline);" if name == "vkDestroyPipeline" else ""
-            after = " vk32_deferred_forget(operation);" if name == "vkDestroyDeferredOperationKHR" else ""
-            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} {rv}{target}({', '.join(call)});{after} }}")
+            # forget before the host destroy: once it returns the handle value may be reused by another thread
+            hook = (" vk32_gpl_forget(pipeline);" if name == "vkDestroyPipeline" else
+                    " vk32_deferred_forget(device, operation);" if name == "vkDestroyDeferredOperationKHR" else "")
+            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} {rv}{target}({', '.join(call)}); }}")
             continue
         nconv += 1
         o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl})")
@@ -495,9 +496,12 @@ def main():
         if deferred:
             if ret != "VkResult":
                 raise RuntimeError(f"gen_vulkan32: deferrable command {name} does not return VkResult")
-            o.append(f"    vk32_arena ar_s, *ar = vk32_deferred_begin({deferred}, &ar_s);")
+            if args[0][3] != "VkDevice":
+                raise RuntimeError(f"gen_vulkan32: deferrable command {name} does not take a VkDevice first")
+            key = f"{args[0][1]}, {deferred}"   # non-dispatchable handles are only unique per device
+            o.append(f"    vk32_arena ar_s, *ar = vk32_deferred_begin({key}, &ar_s);")
             o.append("    if (!ar) return VK_ERROR_OUT_OF_HOST_MEMORY;")
-            free_ar = f"vk32_deferred_end({deferred}, ar, &ar_s, {{r}});"
+            free_ar = f"vk32_deferred_end({key}, ar, &ar_s, {{r}});"
         else:
             o.append("    vk32_arena ar_s, *ar = &ar_s; vk32_arena_init(ar);")
             free_ar = "vk32_arena_free(ar);"
