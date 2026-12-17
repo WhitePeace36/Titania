@@ -3351,3 +3351,9 @@ src/ole32_storage.cpp     ^wave_1111_sweep89_rpc_stg_xml_sec\b
 src/ole32_propset.cpp     ^wave_1111_sweep89_rpc_stg_xml_sec\b
 src/msxml.cpp             ^wave_1111_sweep89_rpc_stg_xml_sec\b
 src/xmllite.cpp           ^wave_1111_sweep89_rpc_stg_xml_sec\b
+# wave_1122: KUSER_SHARED_DATA seqlock & tt_kuser_* fallback siblings
+tests/wave_1122_kuser_shared_data_siblings.c ^wave_1122_kuser_shared_data_siblings\b
+src/kuser.cpp             ^wave_1122_kuser_shared_data_siblings\b
+src/wininet.cpp           ^wave_1122_kuser_shared_data_siblings\b
+src/wevtapi.cpp           ^wave_1122_kuser_shared_data_siblings\b
+src/kernelbase_state_ext.cpp ^wave_1122_kuser_shared_data_siblings\b

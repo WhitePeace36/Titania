@@ -234,10 +234,11 @@ template <typename T> static void put(size_t off, T v) { memcpy(rw + off, &v, si
  * native reader that loads the first eight bytes at once (x64 code does, for InterruptTime, SystemTime
  * and TickCountQuad) gets the old or the new value, never the new LowPart with the old High1Time, which
  * at the carry out of LowPart would be 2^32 too small. */
+typedef uint64_t __attribute__((aligned(4))) tt_u64_a4;
 static void ks_store(volatile uint32_t *k, uint64_t v)
 {
-    k[2] = (uint32_t)(v >> 32);
-    __atomic_store_n((uint64_t *)k, v, __ATOMIC_RELEASE);
+    __atomic_store_n(&k[2], (uint32_t)(v >> 32), __ATOMIC_RELEASE);
+    __atomic_store_n((volatile tt_u64_a4 *)k, v, __ATOMIC_RELEASE);
 }
 static void ks_write(size_t off, uint64_t v) { ks_store((volatile uint32_t *)(rw + off), v); }
 static uint64_t filetime_now(void)
@@ -245,6 +246,9 @@ static uint64_t filetime_now(void)
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     return (uint64_t)ts.tv_sec * 10000000ull + ts.tv_nsec / 100 + 116444736000000000ull;
 }
+WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void) { return tt_tick_100ns(); }
+WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void) { return filetime_now(); }
+WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void) { return tt_unbiased_100ns(); }
 /* two writers (the updater, a timeBeginPeriod caller): the clocks are read and written under one lock,
  * so the page never steps backwards and a KSYSTEM_TIME is never a mix of two writes */
 static pthread_mutex_t update_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -284,7 +288,7 @@ static void update_clocks(void)
         uint64_t b100 = bias > 0 ? (uint64_t)bias / 100 : 0;   /* the page's bias is unsigned (a time namespace may make it negative) */
         if (b100 != bias_100ns) {   /* resumed */
             /* until this tick's InterruptTime is stored too, our readers get the last tick's unbiased time */
-            tt_kuser_resume_unbiased = it_last > bias_100ns ? it_last - bias_100ns : 0;
+            __atomic_store_n(&tt_kuser_resume_unbiased, it_last > bias_100ns ? it_last - bias_100ns : 0, __ATOMIC_RELAXED);
             __atomic_store_n(&tt_kuser_bias_seq, tt_kuser_bias_seq + 1, __ATOMIC_SEQ_CST);
             bias_100ns = b100;
             __atomic_store_n((uint64_t *)(rw + 0x3B0), bias_100ns, __ATOMIC_RELEASE);   /* InterruptTimeBias, right before InterruptTime */
@@ -297,7 +301,7 @@ static void update_clocks(void)
     if (tt_kuser_bias_seq & 1) __atomic_store_n(&tt_kuser_bias_seq, tt_kuser_bias_seq + 1, __ATOMIC_RELEASE);
     ks_write(0x014, filetime_now());                /* SystemTime */
     uint64_t ms = it / 10000;
-    put<uint32_t>(0x000, (uint32_t)ms);             /* TickCountLowDeprecated */
+    __atomic_store_n((uint32_t *)(rw + 0x000), (uint32_t)ms, __ATOMIC_RELEASE);   /* TickCountLowDeprecated */
     ks_write(0x320, ms);                            /* TickCount / TickCountQuad */
     if (tz) {
         time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
@@ -483,7 +487,7 @@ void tt_kuser_init(void)
             tsc_enabled = true;
         }
 #endif
-        if (!pthread_create(&t, &a, updater, nullptr)) tt_kuser_mapped = true;
+        if (!pthread_create(&t, &a, updater, nullptr)) __atomic_store_n(&tt_kuser_mapped, true, __ATOMIC_RELEASE);
         else {
 #ifdef __x86_64__
             tsc_enabled = false;

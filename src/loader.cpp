@@ -127,11 +127,7 @@ static ULONG ldr_hash_base_name(const UNICODE_STRING &u)
 
 static LONGLONG ldr_now_filetime(void)
 {
-    uint64_t ft = tt_kuser_system_time();
-    if (ft) return (LONGLONG)ft;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (LONGLONG)((uint64_t)ts.tv_sec * 10000000ULL + (uint64_t)ts.tv_nsec / 100ULL + 116444736000000000ULL);
+    return (LONGLONG)tt_kuser_system_time();
 }
 
 static void make_ustr(UNICODE_STRING *u, const WCHAR *w)

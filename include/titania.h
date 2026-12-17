@@ -2197,19 +2197,35 @@ extern uint64_t tt_tick_offset_100ns;
 static inline uint64_t tt_tick_100ns(void) { return tt_boottime_100ns() + tt_tick_offset_100ns; }
 static inline uint64_t tt_tick_ms(void) { return tt_tick_100ns() / 10000; }
 static inline uint64_t tt_unbiased_100ns(void) { return tt_monotonic_100ns() + tt_tick_offset_100ns; }
-/* KUSER_SHARED_DATA clocks (kuser.cpp): refreshed at the timer resolution, read without a call */
+/* KUSER_SHARED_DATA clocks (kuser.cpp): refreshed at the timer resolution, read without a call.
+ * When the page is not mapped or its updater is inactive (tt_kuser_mapped == false), fall back to a
+ * live host clock read via a cold WINAPI helper (zero XMM6-15 spills in ms_abi leaf callers). */
+WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void);
+WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void);
+WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void);
+
 static inline uint64_t tt_ksystem_time(const volatile uint32_t *k)   /* KSYSTEM_TIME { LowPart, High1Time, High2Time } */
 {
-    uint32_t hi, lo;
-    do { hi = k[1]; lo = k[0]; } while (hi != k[2]);
-    return (uint64_t)hi << 32 | lo;
+    if (__builtin_expect(!k, 0)) return 0;
+    uint32_t hi1, lo, hi2;
+    for (;;) {
+        hi1 = __atomic_load_n(&k[1], __ATOMIC_ACQUIRE);   /* High1Time */
+        lo  = __atomic_load_n(&k[0], __ATOMIC_ACQUIRE);   /* LowPart */
+        hi2 = __atomic_load_n(&k[2], __ATOMIC_ACQUIRE);   /* High2Time */
+        if (__builtin_expect(hi1 == hi2, 1)) return ((uint64_t)hi1 << 32) | lo;
+        __builtin_ia32_pause();
+    }
 }
 static inline uint64_t tt_kuser_interrupt_time(void)   /* InterruptTime, 100 ns */
 {
+    if (__builtin_expect(!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 0))
+        return tt_kuser_interrupt_time_fallback();
     return tt_ksystem_time((const volatile uint32_t *)(uintptr_t)0x7FFE0008);
 }
 static inline uint64_t tt_kuser_system_time(void)      /* SystemTime, 100 ns UTC FILETIME */
 {
+    if (__builtin_expect(!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 0))
+        return tt_kuser_system_time_fallback();
     return tt_ksystem_time((const volatile uint32_t *)(uintptr_t)0x7FFE0014);
 }
 /* Cache-line-aligned seqlock for lock-free ms_abi leaf invariant-TSC QPC (kuser.cpp / kernel32.cpp).
@@ -2234,14 +2250,16 @@ extern uint32_t tt_kuser_bias_seq;
 extern uint64_t tt_kuser_resume_unbiased;
 static inline uint64_t tt_kuser_unbiased_time(void)
 {
+    if (__builtin_expect(!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 0))
+        return tt_kuser_unbiased_time_fallback();
     const volatile uint64_t *bias = (const volatile uint64_t *)(uintptr_t)0x7FFE03B0;   /* InterruptTimeBias */
     uint64_t b, it;
     uint32_t seq;
     do {
         seq = __atomic_load_n(&tt_kuser_bias_seq, __ATOMIC_ACQUIRE);
-        if (__builtin_expect(seq & 1, 0)) return tt_kuser_resume_unbiased;
-        b = *bias;
-        it = tt_kuser_interrupt_time();
+        if (__builtin_expect(seq & 1, 0)) return __atomic_load_n(&tt_kuser_resume_unbiased, __ATOMIC_RELAXED);
+        b = __atomic_load_n(bias, __ATOMIC_ACQUIRE);
+        it = tt_ksystem_time((const volatile uint32_t *)(uintptr_t)0x7FFE0008);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
     } while (seq != __atomic_load_n(&tt_kuser_bias_seq, __ATOMIC_RELAXED));
     return it > b ? it - b : 0;
