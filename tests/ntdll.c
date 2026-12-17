@@ -3389,7 +3389,11 @@ static void test_object_namespace(void)
     for (int step = 0; step < 64; step++) {
         ULONG uctx = (ULONG)step, uret = 0;
         NTSTATUS st = pNtQueryDirectoryObject(root, rawbuf + 1, sizeof rawbuf - 1, TRUE, step == 0, &uctx, &uret);
+#ifdef _WIN64
         if (st == ST_NO_MORE) { CHECK(uret == sizeof(OBJ_DIR_INFO)); break; }
+#else
+        if (st == ST_NO_MORE) { CHECK(uret == 0); break; }
+#endif
         CHECK(st == 0 && uctx == (ULONG)(step + 1));
         OBJ_DIR_INFO entry;
         memcpy(&entry, rawbuf + 1, sizeof entry);
