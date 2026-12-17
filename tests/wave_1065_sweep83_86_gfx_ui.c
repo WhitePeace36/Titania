@@ -213,6 +213,7 @@ static HCURSOR make_cursor(DWORD hx, DWORD hy)
         for (int x = 0; x < 32; x++) px[y * 32 + x] = 0xFF000000u | (DWORD)((x & 1 ? 100 : 200) + (y & 1 ? 20 : 0));
     BYTE mbits[32 * 4];
     memset(mbits, 0, sizeof mbits);
+    mbits[0] = 0xF0; mbits[4] = 0xE0;   /* AND mask: the 2x2 block at 0,0 fully set, the one at 2,0 three of four */
     HBITMAP mask = CreateBitmap(32, 32, 1, 1, mbits);
     ICONINFO ii = { FALSE, hx, hy, mask, color };
     HCURSOR c = CreateIconIndirect(&ii);
@@ -236,7 +237,7 @@ static BYTE *make_icon_res(DWORD *size)
 
 static void test_icons(void)
 {
-    /* CreateIconFromResourceEx: bad (truncated) data leaves LastError, whatever the version (Win11 sweep86) */
+    /* CreateIconFromResourceEx: bad (truncated) data or a bad version leaves LastError (Win11 sweep86) */
     DWORD size = 0;
     BYTE *res = make_icon_res(&size);
     CHECK(res != NULL, "resource");
@@ -249,7 +250,7 @@ static void test_icons(void)
     CHECK(!ic && GetLastError() == 0xdeadbeef, "truncated data, bad version");
     SetLastError(0xdeadbeef);
     ic = CreateIconFromResourceEx(res, size, TRUE, 0x10000, 0, 0, 0);
-    CHECK(!ic && GetLastError() == ERROR_INVALID_PARAMETER, "good data, bad version");
+    CHECK(!ic && GetLastError() == 0xdeadbeef, "good data, bad version");   /* Win11 26100 u32_cur_ico.148 */
     ic = CreateIconFromResourceEx(res, size, TRUE, 0x30000, 0, 0, 0);
     CHECK(ic != NULL, "good data");
     free(res);
@@ -283,6 +284,10 @@ static void test_icons(void)
     if (got.hbmColor) {
         DWORD p = bmp_pixel(got.hbmColor, 3, 5, 16, 16);
         CHECK(p == 0xFF0000A0u, "box average %08lx", (unsigned long)p);   /* (200 + 100 + 220 + 120) / 4 */
+    }
+    if (got.hbmMask) {   /* the 1bpp mask ANDs its source area (STRETCH_ANDSCANS, Win11 u32_cur_ico.005) */
+        DWORD all = bmp_pixel(got.hbmMask, 0, 0, 16, 16) & 0xFFFFFF, most = bmp_pixel(got.hbmMask, 1, 0, 16, 16) & 0xFFFFFF;
+        CHECK(all == 0xFFFFFF && most == 0, "mask 4 of 4 %06lx, 3 of 4 %06lx", (unsigned long)all, (unsigned long)most);
     }
     if (got.hbmColor) DeleteObject(got.hbmColor);
     if (got.hbmMask) DeleteObject(got.hbmMask);

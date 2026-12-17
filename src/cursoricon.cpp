@@ -301,7 +301,8 @@ bool decode_image(const BYTE *data, size_t size, icon_obj *o)
     return decode_dib(data, size, o);
 }
 /* Win11 CopyImage / CreateIconFromResourceEx scaling: each target pixel averages its source area (a box filter,
- * truncated; nearest when enlarging); a mask pixel stays set only when more than half its area is set.
+ * truncated; nearest when enlarging); a 1bpp mask pixel stays set only when all its area is set (STRETCH_ANDSCANS,
+ * Win11 26100 u32_cur_ico.005).
  * DrawIconEx keeps nearest (no oracle evidence on its stretching). */
 void scale_icon(icon_obj *o, int w, int h, bool nearest = false)
 {
@@ -322,8 +323,8 @@ void scale_icon(icon_obj *o, int w, int h, bool nearest = false)
                 }
             size_t d = (size_t)y * (size_t)w + (size_t)xx;
             a[d] = (uint32_t)(ch[0] / n) | (uint32_t)(ch[1] / n) << 8 | (uint32_t)(ch[2] / n) << 16 | (uint32_t)(ch[3] / n) << 24;
-            m[d] = 2 * mk > n;
-            if (!x.empty()) x[d] = 2 * xr > n;
+            m[d] = mk == n;
+            if (!x.empty()) x[d] = xr == n;
         }
     }
     if (!o->alpha && !nearest)   /* the alpha (and a monochrome image's colour) mirror the scaled planes, as decoded */
@@ -378,7 +379,6 @@ static WINAPI int tt_LookupIconIdFromDirectory(const BYTE *dir, BOOL icon) { ret
 
 namespace { HICON from_ani_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags); }
 
-static WINAPI BOOL destroy(HICON h);
 static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx, int cy, UINT flags)
 {
     if (!bits) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
@@ -401,12 +401,11 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
 }
 static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BOOL icon, DWORD ver, int cx, int cy, UINT flags)
 {
-    HICON h = from_resource_bits(bits, size, icon, cx, cy, flags);
-    if (h && ver != 0x30000 && ver != 0x20000) {   /* Win11 checks the data first: bad data with a bad version leaves LastError */
+    if (ver != 0x30000 && ver != 0x20000) {   /* bad version: NULL, LastError untouched (Win11 26100 u32_cur_ico.148) */
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconFromResourceEx", nullptr, icon != 0, cx, cy, 0, 0, "bad-ver");
-        destroy(h);
-        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+        return nullptr;
     }
+    HICON h = from_resource_bits(bits, size, icon, cx, cy, flags);
     /* LR_SHARED: DestroyIcon leaves it (TRUE), with no module or name nothing finds it again (Windows; bug: dropped) */
     if (flags & LR_SHARED) if (icon_ref o = get_icon(h)) { pthread_mutex_lock(&icons_lock); o->shared = true; pthread_mutex_unlock(&icons_lock); }
     if (__builtin_expect(tt_debug, 0)) {
