@@ -192,7 +192,8 @@ cd_wstr get_item_text(HWND d, int id)
 {
     UI("user32", GetDlgItemTextW, UINT (WINAPI *)(HWND, int, WCHAR *, int));
     WCHAR b[1024] = {};
-    if (GetDlgItemTextW_) GetDlgItemTextW_(d, id, b, 1024);
+    if (GetDlgItemTextW_) GetDlgItemTextW_(d, id, b, 1023);
+    b[1023] = 0;
     return b;
 }
 void set_check(HWND d, int id, bool on) { dlg_send(d, id, 0x00F1 /* BM_SETCHECK */, on ? 1 : 0, 0); }

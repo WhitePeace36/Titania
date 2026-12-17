@@ -749,8 +749,9 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
                 if (r > 0) k = w2a_cut((const WCHAR *)t, (int)r, (char *)lp, out);
                 ((char *)lp)[k] = 0;
             } else {
-                /* Win11 26100 (GetWindowTextW of an ANSI window): the whole text's length, and a text that does not fit
-                 * fills the buffer to its end, without a NUL */
+                /* Win11 26100 (GetWindowTextW / WM_GETTEXT of an ANSI window): the receiver fills a 2*wParam-byte
+                 * ANSI buffer, its converted length is returned, and a text that does not fit fills the caller's
+                 * buffer to its end without a NUL */
                 WCHAR *u = r > 0 ? tt_acp2w((const char *)t, (int)r) : nullptr;
                 size_t len = u ? tt_wcslen(u) : 0, cap = n > 0x7FFFFFFF ? 0x7FFFFFFF : n;
                 if (len) memcpy((void *)lp, u, (len < cap ? len : cap) * 2);

@@ -645,7 +645,7 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     wstr chosen_name = initial;
     if (st.ok && edit && gwtw) {
         WCHAR buf[1024] = {};
-        if (gwtw(edit, buf, 1024) > 0) chosen_name = buf;
+        if (gwtw(edit, buf, 1023) > 0) { buf[1023] = 0; chosen_name = buf; }
     }
     if (!st.destroyed) {
         if (swl) swl(w, -21 /* GWLP_USERDATA */, 0);

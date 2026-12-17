@@ -74,9 +74,10 @@ static WINAPI UINT tt_GetDlgItemTextA(HWND dlg, int id, LPSTR b, int n)
 }
 static WINAPI UINT tt_GetDlgItemInt(HWND dlg, int id, BOOL *ok, BOOL sign)
 {
-    WCHAR b[64];
+    WCHAR b[65] = {};
     if (ok) *ok = FALSE;
     if (!tt_GetDlgItemTextW(dlg, id, b, 64)) return 0;
+    b[64] = 0;
     const WCHAR *p = b;
     while (*p == ' ' || *p == '\t') p++;
     bool neg = false;

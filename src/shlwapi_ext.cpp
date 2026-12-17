@@ -1749,7 +1749,8 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
     auto caption_or_owner = [&](const WCHAR *c) -> const WCHAR * {
         if (c && *c) return c;
         owner_title[0] = 0;
-        if (hWnd && pGwt) pGwt(hWnd, owner_title, 256);
+        if (hWnd && pGwt) pGwt(hWnd, owner_title, 255);
+        owner_title[255] = 0;
         return owner_title;
     };
     if (fUnicode) {

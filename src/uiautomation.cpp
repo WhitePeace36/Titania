@@ -971,6 +971,7 @@ BSTR get_window_text_bstr(HWND h)
     if (len <= 0) return bstr_lit(u"");
     std::vector<WCHAR> buf((size_t)len + 1, 0);
     int got = pTxt ? pTxt(h, buf.data(), len + 1) : 0;
+    if (got > len) got = len;
     return tt_SysAllocStringLen(buf.data(), (UINT)(got > 0 ? got : 0));
 }
 BSTR get_class_name_bstr(HWND h)

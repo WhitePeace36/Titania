@@ -175,7 +175,9 @@ static void test_ansi_text(void)
     for (int i = 0; i < 16; i++) b[i] = 0x7777;
     CHECK(GetWindowTextW(ha, b, 10) == 9 && !lstrcmpW(b, L"sw88 text"));   /* fits: NUL */
     for (int i = 0; i < 16; i++) b[i] = 0x7777;
-    CHECK(SendMessageW(ha, WM_GETTEXT, 3, (LPARAM)b) == 9 && !memcmp(b, L"sw8", 3 * sizeof(WCHAR)) && b[3] == 0x7777);
+    CHECK(SendMessageW(ha, WM_GETTEXT, 3, (LPARAM)b) == 5 && !memcmp(b, L"sw8", 3 * sizeof(WCHAR)) && b[3] == 0x7777);   /* 2*3 ANSI buf -> 5 chars */
+    for (int i = 0; i < 16; i++) b[i] = 0x7777;
+    CHECK(SendMessageW(ha, WM_GETTEXT, 7, (LPARAM)b) == 9 && !memcmp(b, L"sw88 te", 7 * sizeof(WCHAR)) && b[7] == 0x7777);
     CHECK(GetWindowTextW(ha, b, 0) == 0 && b[0] == 's');   /* nothing written */
     CHECK(SetWindowTextA(ha, "") && GetWindowTextW(ha, b, 4) == 0 && b[0] == 0);
     /* the other way (an A caller, a W window) still cuts with a NUL */

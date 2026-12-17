@@ -414,12 +414,13 @@ static const WCHAR *caption_or_title(HWND h, const WCHAR *c, WCHAR *title)
 {
     if (c && *c) return c;
     title[0] = 0;
-    if (h) U32(GetWindowTextW, int, HWND, WCHAR *, int)(h, title, 256);
+    if (h) U32(GetWindowTextW, int, HWND, WCHAR *, int)(h, title, 255);
+    title[255] = 0;
     return title;
 }
 static int shell_message_box(HINSTANCE inst, HWND h, const WCHAR *text, const WCHAR *caption, UINT type, tt_va_list ap)
 {
-    WCHAR tbuf[1024], cbuf[256], title[256];
+    WCHAR tbuf[1024], cbuf[256], title[256] = {};
     auto load = [&](const WCHAR *s, WCHAR *buf, int cap) -> const WCHAR * {
         if (!s || !is_intres(s)) return s;
         if (U32(LoadStringW, int, HINSTANCE, UINT, WCHAR *, int)(inst, (UINT)(ULONG_PTR)s, buf, cap) <= 0) buf[0] = 0;
@@ -456,7 +457,7 @@ static CDECL int tt_ShellMessageBoxA(HINSTANCE inst, HWND h, const char *text, c
     tt_va_end(ap);
     wstr tw = to_w(msg ? msg : t), cw = to_w(c);
     if (msg) SHL_API("kernel32", LocalFree, void *, void *)(msg);
-    WCHAR title[256];
+    WCHAR title[256] = {};
     return U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, t ? tw.c_str() : nullptr, caption_or_title(h, c ? cw.c_str() : nullptr, title), type);
 }
 

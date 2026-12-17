@@ -74,7 +74,8 @@ tt_wstr get_text(HWND d, int id)
 {
     UI("user32", GetDlgItemTextW, UINT (WINAPI *)(HWND, int, WCHAR *, int));
     WCHAR b[512] = {};
-    GetDlgItemTextW_(d, id, b, 512);
+    if (GetDlgItemTextW_) GetDlgItemTextW_(d, id, b, 511);
+    b[511] = 0;
     return b;
 }
 void set_check(HWND d, int id, bool on) { dlg_send(d, id, 0xF1 /* BM_SETCHECK */, on ? 1 : 0, 0); }

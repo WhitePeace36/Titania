@@ -4511,6 +4511,7 @@ public:
         std::vector<WCHAR> buf((size_t)len + 1, 0);
         int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
         if (got <= 0) return S_FALSE;
+        if (got > len) got = len;
         if (acc_is_accel_control(hwnd_)) {
             std::vector<WCHAR> stripped;
             acc_parse_accel(buf.data(), got, &stripped, nullptr);
@@ -4606,6 +4607,7 @@ public:
         std::vector<WCHAR> buf((size_t)len + 1, 0);
         int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
         if (got <= 0) return S_FALSE;
+        if (got > len) got = len;
         WCHAR accel = 0;
         acc_parse_accel(buf.data(), got, nullptr, &accel);
         if (!accel) return S_FALSE;
