@@ -2,7 +2,7 @@ name: win-probe
 on:
   push:
     branches:
-      - 'win-probe/*'
+      - 'win-probe/core-oracle'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ["sweep85", "sweep86"]
+        suite: ["sweep85", "sweep87", "sweep88"]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -203,12 +203,12 @@ jobs:
           pattern: win-oracle-*
           merge-multiple: true
 
-      - name: Merge into win-probe-results (earlier suites kept, one orphan commit)
+      - name: Merge into win-probe-results (every other file and subdirectory kept, one orphan commit)
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -eu
+          set -euo pipefail
           OUT="$PWD/out"
           if [ -z "$(ls -A "$OUT" 2>/dev/null)" ]; then echo "no artifacts, nothing to publish"; exit 0; fi
           rm -rf /tmp/probe-repo
@@ -217,25 +217,41 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          # Start from the current results tree; only "branch absent" (exit 2) may start empty.
-          if git ls-remote --exit-code --heads origin win-probe-results >/dev/null; then
-            git fetch -q --depth=1 origin win-probe-results
-            git checkout -q FETCH_HEAD
-          else
-            rc=$?
-            if [ "$rc" -ne 2 ]; then echo "ls-remote failed (rc=$rc): not publishing"; exit 1; fi
-          fi
-          # Drop the previous files of every suite/arch this run re-ran, so a failed build cannot leave a stale TSV.
-          for s in "$OUT"/summary_*_*.txt; do
-            [ -e "$s" ] || continue
-            b=$(basename "$s" .txt); b=${b#summary_}; suite=${b%_*}; arch=${b##*_}
-            rm -rf "${suite}_win26100_${arch}.tsv" "${suite}_win26100_${arch}_err.log" "build_${suite}_${arch}.log" \
-                   "flaky-${suite}-${arch}.txt" "bin/${suite}/${arch}"
+          TREE=/tmp/probe-tree
+          # Other workflows (abseil/, cares/, cpython/, ...) publish into the same branch: every attempt starts from the
+          # tip it fetched, replaces only this run's suite/arch files, and pushes with a lease on that tip. A lost race
+          # fetches the new tip and overlays again; nothing is ever pushed over a tip this job has not seen.
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$TREE"; mkdir -p "$TREE"
+            base=
+            rc=0; git ls-remote --exit-code --heads origin win-probe-results >/dev/null || rc=$?
+            if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$TREE"
+            elif [ "$rc" != 2 ]; then
+              echo "::error::git ls-remote failed (rc=$rc): not publishing"; exit 1
+            fi
+            # Drop the previous files of every suite/arch this run re-ran, so a failed build cannot leave a stale TSV.
+            for s in "$OUT"/summary_*_*.txt; do
+              [ -e "$s" ] || continue
+              b=$(basename "$s" .txt); b=${b#summary_}; suite=${b%_*}; arch=${b##*_}
+              rm -rf "$TREE/${suite}_win26100_${arch}.tsv" "$TREE/${suite}_win26100_${arch}_err.log" "$TREE/build_${suite}_${arch}.log" \
+                     "$TREE/flaky-${suite}-${arch}.txt" "$TREE/bin/${suite}/${arch}"
+            done
+            cp -r "$OUT"/. "$TREE"/
+            rm -f "$TREE/summary_oracle.txt"
+            cat "$TREE"/summary_*.txt > /tmp/summary_oracle.txt
+            mv /tmp/summary_oracle.txt "$TREE/summary_oracle.txt"
+            rm -f /tmp/probe.index
+            (cd "$TREE" && GIT_INDEX_FILE=/tmp/probe.index git --git-dir=/tmp/probe-repo/.git --work-tree=. add -A .)
+            new=$(GIT_INDEX_FILE=/tmp/probe.index git write-tree)
+            if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+            commit=$(git commit-tree "$new" -m "win-oracle results (latest: ${GITHUB_SHA} on ${GITHUB_REF_NAME})")
+            if git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"; then
+              exit 0
+            fi
+            echo "push lost a race (attempt $attempt): refetching"
+            sleep $((attempt * 5))
           done
-          cp -r "$OUT"/. .
-          rm -f summary_oracle.txt
-          cat summary_*.txt > /tmp/summary_oracle.txt
-          mv /tmp/summary_oracle.txt summary_oracle.txt
-          git add -A
-          commit=$(git commit-tree "$(git write-tree)" -m "win-oracle results (latest: ${GITHUB_SHA} on ${GITHUB_REF_NAME})")
-          git push --force origin "$commit:refs/heads/win-probe-results"
+          echo "::error::could not publish after 5 attempts"; exit 1

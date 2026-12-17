@@ -1820,6 +1820,18 @@ static void (WINAPI *p_SysFreeString)(BSTR);
 static UINT (WINAPI *p_SysStringLen)(BSTR);
 static HRESULT (WINAPI *p_IsProtectedModeURL)(LPCWSTR);
 static BOOL (WINAPI *p_IsInternetESCEnabledLocal)(void);
+/* Win11 urlmon #111 is a stub that ignores its URL (x64: 1 for every input, NULL too) and on x86 does not pop the
+ * stdcall argument: ESP drifted by 4 in sh_step's FPO frame and its /GS cookie check failed with 0xC0000409 at
+ * fuzz.sh_ord_ui.005. The call runs on a throwaway thread that ends with ExitThread instead of returning, so any
+ * stack-cleanup mismatch never reaches a checked frame; x64 rows are unchanged. */
+static LPCWSTR g_pm_url;
+static volatile HRESULT g_pm_hr;
+static DWORD WINAPI pm_thread(LPVOID unused)
+{
+    (void)unused;
+    g_pm_hr = p_IsProtectedModeURL(g_pm_url);
+    ExitThread(0);
+}
 static DWORD (WINAPI *p_QueryThemeServices)(void);
 static HRESULT (WINAPI *p_CheckThemeSignature)(LPCWSTR);
 static HWND (WINAPI *p_CreateWindowExW)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
@@ -2052,8 +2064,13 @@ static void sh_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         static const WCHAR *const kU[7] = { L"http://www.example.com/", L"about:blank", L"file:///C:/Windows/",
                                             L"res://shell32.dll/1", L"", L"https://127.0.0.1/", L"sw85:opaque" };
         int k = (int)(a % 8);
-        HRESULT hr = p_IsProtectedModeURL(k < 7 ? kU[k] : NULL);
-        snprintf(v, vn, "pmurl:%d:%08lX", k, H(hr));
+        g_pm_url = k < 7 ? kU[k] : NULL;
+        g_pm_hr = (HRESULT)0xDEAD;
+        HANDLE t = CreateThread(NULL, 0, pm_thread, NULL, 0, NULL);
+        DWORD w = t ? WaitForSingleObject(t, 10000) : WAIT_FAILED;
+        if (t) CloseHandle(t);
+        if (w == WAIT_OBJECT_0) snprintf(v, vn, "pmurl:%d:%08lX", k, H(g_pm_hr));
+        else snprintf(v, vn, "pmurl:%d:%s", k, t ? "timeout" : "nothread");
     } else if (op == 11) {
         if (!p_IsInternetESCEnabledLocal) { snprintf(v, vn, "iesc:noapi"); return; }
         snprintf(v, vn, "iesc:%d", p_IsInternetESCEnabledLocal() != 0);
