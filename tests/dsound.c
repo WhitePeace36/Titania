@@ -1092,6 +1092,57 @@ static void test_notify(IDirectSound8 *ds)
     for (int i = 0; i < 3; i++) CloseHandle(ev[i]);
 }
 
+/* DSBNOTIFICATIONS_MAX positions in descending order: sorted into play order (the first and the last fire
+ * where they should) and quickly, outside the mixer's device lock (bug: an O(n^2) insertion sort under the
+ * lock stalled every buffer of the device for seconds) */
+static void test_notify_many(IDirectSound8 *ds)
+{
+    enum { N = 100000 };
+    IDirectSoundBuffer *b = NULL;
+    IDirectSoundNotify *n = NULL;
+    WAVEFORMATEX w;
+    make_wfx(&w, WAVE_FORMAT_PCM, 44100, 16, 1);
+    DWORD len = 400000;
+    CHECK_HR(create_buf(ds, DSBCAPS_CTRLPOSITIONNOTIFY, &w, len, &b), DS_OK);
+    if (!b) return;
+    CHECK_HR(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSoundNotify, (void **)&n), DS_OK);
+    DSBPOSITIONNOTIFY *pn = calloc(N + 1, sizeof *pn);
+    HANDLE first = CreateEventW(NULL, TRUE, FALSE, NULL), last = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE other = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (n && pn) {
+        for (DWORD i = 0; i < N; i++) {
+            pn[i].dwOffset = len - 1 - 4 * i;   /* len-1 down to 3 */
+            pn[i].hEventNotify = i == 0 ? last : i == N - 1 ? first : other;
+        }
+        CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, N + 1, pn), DSERR_INVALIDPARAM);   /* > DSBNOTIFICATIONS_MAX */
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        if (noacc) {
+            CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 1, noacc), DSERR_INVALIDPARAM);   /* no crash */
+            VirtualFree(noacc, 0, MEM_RELEASE);
+        }
+        ULONGLONG t0 = GetTickCount64();
+        CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, N, pn), DS_OK);
+        ULONGLONG dt = GetTickCount64() - t0;
+        if (dt >= 1000) { printf("FAIL: SetNotificationPositions(%d descending) took %llu ms\n", N, dt); fails++; }
+        /* the end of the buffer: the highest position fires, the lowest does not */
+        CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, len - 64), DS_OK);
+        CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DS_OK);
+        CHECK(WaitForSingleObject(last, 1000) == WAIT_OBJECT_0);
+        CHECK(wait_status(b, 0, 1000));
+        CHECK(WaitForSingleObject(first, 0) == WAIT_TIMEOUT);
+        /* the start: the lowest position fires */
+        CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, 0), DS_OK);
+        CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, 0), DS_OK);
+        CHECK(WaitForSingleObject(first, 1000) == WAIT_OBJECT_0);
+        CHECK_HR(IDirectSoundBuffer_Stop(b), DS_OK);
+        CHECK_HR(IDirectSoundNotify_SetNotificationPositions(n, 0, NULL), DS_OK);
+    }
+    if (n) IDirectSoundNotify_Release(n);
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+    free(pn);
+    CloseHandle(first); CloseHandle(last); CloseHandle(other);
+}
+
 /* ------------------------------------------------------------------ duplicates */
 
 static void test_duplicate(IDirectSound8 *ds)
@@ -2687,6 +2738,7 @@ int main(void)
         test_lock(ds);
         test_play(ds);
         test_notify(ds);
+        test_notify_many(ds);
         test_duplicate(ds);
         test_writeprimary(ds);
         test_3d(ds);

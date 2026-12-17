@@ -1,26 +1,32 @@
 /* dsound_ds.cpp: IDirectSoundNotify, IDirectSound3DBuffer/3DListener, IDirectSound8, enumeration (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include <algorithm>
 #include <new>
 
 namespace tt_ds {
 
 /* ------------------------------------------------------------------ IDirectSoundNotify */
 
-HRESULT WINAPI Notify::SetNotificationPositions(DWORD count, const DSBPOSITIONNOTIFY *pos)
+HRESULT notify_positions_sorted(DWORD count, const DSBPOSITIONNOTIFY *pos, std::vector<DSBPOSITIONNOTIFY> &out)
 {
     if (count && !pos) return DSERR_INVALIDPARAM;
     if (count > 100000 /* DSBNOTIFICATIONS_MAX */) return DSERR_INVALIDPARAM;
+    if (count && !tt_mem_readable(pos, (size_t)count * sizeof(*pos))) return DSERR_INVALIDPARAM;
+    out.assign(pos, pos + count);
+    std::stable_sort(out.begin(), out.end(), [](const DSBPOSITIONNOTIFY &a, const DSBPOSITIONNOTIFY &c) {
+        return a.dwOffset + 1 < c.dwOffset + 1;   /* OFFSETSTOP wraps to 0 */
+    });
+    return DS_OK_;
+}
+
+HRESULT WINAPI Notify::SetNotificationPositions(DWORD count, const DSBPOSITIONNOTIFY *pos)
+{
+    std::vector<DSBPOSITIONNOTIFY> n;
+    if (HRESULT hr = notify_positions_sorted(count, pos, n); hr < 0) return hr;
     Buffer *b = o_;
-    std::vector<DSBPOSITIONNOTIFY> n(pos, pos + count);
     tt::ScopedLock l(b->dev->lock);
     if (b->playing) return DSERR_INVALIDCALL;
     for (const DSBPOSITIONNOTIFY &x : n) if (x.dwOffset != DSBPN_OFFSETSTOP && x.dwOffset >= b->data->len) return DSERR_INVALIDPARAM;
-    for (size_t i = 1; i < n.size(); i++)   /* stable: DSBPN_OFFSETSTOP first, then by offset */
-        for (size_t j = i; j > 0; j--) {
-            DWORD a = n[j - 1].dwOffset + 1, c = n[j].dwOffset + 1;   /* OFFSETSTOP wraps to 0 */
-            if (a <= c) break;
-            std::swap(n[j - 1], n[j]);
-        }
     b->notifies.swap(n);
     return DS_OK_;
 }

@@ -240,6 +240,10 @@ enum : DWORD {
     DSCBSTATUS_CAPTURING = 1, DSCBSTATUS_LOOPING = 2, DSCBLOCK_ENTIREBUFFER = 1,
     DSFXR_PRESENT = 0, DSFXR_LOCHARDWARE = 1, DSFXR_LOCSOFTWARE = 2, DSFXR_UNALLOCATED = 3, DSFXR_FAILED = 4, DSFXR_UNKNOWN = 5,
 };
+
+/* SetNotificationPositions (render and capture): validated copy of the program's array, sorted stable with
+ * DSBPN_OFFSETSTOP first, then by offset; done before the device lock so the mixer never waits on the sort */
+HRESULT notify_positions_sorted(DWORD count, const DSBPOSITIONNOTIFY *pos, std::vector<DSBPOSITIONNOTIFY> &out);
 constexpr LONG DSBVOLUME_MIN = -10000, DSBVOLUME_MAX = 0, DSBPAN_LEFT = -10000, DSBPAN_RIGHT = 10000;
 constexpr float DS3D_DEFAULTMAXDISTANCE = 1e9f, SPEED_OF_SOUND = 343.3f;
 constexpr unsigned MAX_CH = 8;

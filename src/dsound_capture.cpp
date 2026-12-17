@@ -218,15 +218,12 @@ public:
 
 HRESULT WINAPI CaptureNotify::SetNotificationPositions(DWORD count, const DSBPOSITIONNOTIFY *pos)
 {
-    if (count && !pos) return DSERR_INVALIDPARAM;
-    if (count > 100000) return DSERR_INVALIDPARAM;
+    std::vector<DSBPOSITIONNOTIFY> n;
+    if (HRESULT hr = notify_positions_sorted(count, pos, n); hr < 0) return hr;
     CaptureBuffer *b = o_;
-    std::vector<DSBPOSITIONNOTIFY> n(pos, pos + count);
     tt::ScopedLock l(b->lock);
     if (b->capturing) return DSERR_INVALIDCALL;
     for (const DSBPOSITIONNOTIFY &x : n) if (x.dwOffset != DSBPN_OFFSETSTOP && x.dwOffset >= b->len) return DSERR_INVALIDPARAM;
-    for (size_t i = 1; i < n.size(); i++)
-        for (size_t j = i; j > 0 && n[j - 1].dwOffset + 1 > n[j].dwOffset + 1; j--) std::swap(n[j - 1], n[j]);
     b->notifies.swap(n);
     return DS_OK_;
 }
