@@ -251,11 +251,12 @@ int main(void)
     CHECK(SendMessageW(client, WM_MDIDESTROY, (WPARAM)left, 0) == 0 && !IsWindow(left) && active(NULL) == other);
     CHECK(GetDlgCtrlID(other) == 100 && GetMenuItemCount(win) == 3 && GetMenuItemID(win, 2) == 100);
 
-    /* WM_MDISETMENU: the old frame menu back; the child list moves to the new Window menu */
+    /* WM_MDISETMENU: the old frame menu back; NULL Window menu clears the child list (Win11 26100) */
     HMENU win2 = CreatePopupMenu(), bar2 = CreateMenu();
     CHECK((HMENU)SendMessageW(client, WM_MDISETMENU, 0, (LPARAM)win2) == bar);
     CHECK(GetMenuItemCount(win) == 1 && GetMenuItemCount(win2) == 2 && item_is(win2, 1, L"&1 Gamma", 100, TRUE));
-    CHECK((HMENU)SendMessageW(client, WM_MDISETMENU, (WPARAM)bar2, 0) == bar && GetMenu(top) == bar2);
+    CHECK((HMENU)SendMessageW(client, WM_MDISETMENU, (WPARAM)bar2, 0) == bar && GetMenu(top) == bar2 && GetMenuItemCount(win2) == 0);
+    CHECK((HMENU)SendMessageW(client, WM_MDISETMENU, 0, (LPARAM)win2) == bar2 && GetMenuItemCount(win2) == 2);
     CHECK((HMENU)SendMessageW(client, WM_MDIREFRESHMENU, 0, 0) == bar2);
     SetLastError(0xdeadbeef);
     CHECK(SendMessageW(client, WM_MDISETMENU, (WPARAM)(ULONG_PTR)0xDEAD1, 0) == 0 && GetMenu(top) == bar2);

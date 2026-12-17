@@ -3320,3 +3320,8 @@ src/gdi_region.cpp        ^(gdi|wave_946|wave_1020_sweep73_74|wave_1113_sweep90_
 src/gdi_draw.cpp          ^(gdi|wave_1041_sweep75_80_tail|wave_1113_sweep90_gdi_job_fiber)\b
 src/gdi_dc.cpp            ^(gdi|wave_1020_sweep73_74|wave_1113_sweep90_gdi_job_fiber)\b
 src/gdi_text.cpp          ^(gdi|gdifont|gdi_font_emf_558|wave_1113_sweep90_gdi_job_fiber)\b
+# wave_1117: Win11 26100 sweep90 u32_mdi_dlg (MDI state/menus, CheckMenuRadioItem first>last, Edit EM_LIMITTEXT)
+tests/wave_1117_sweep90_u32_mdi_dlg.c ^wave_1117_sweep90_u32_mdi_dlg\b
+src/controls.cpp          ^(user32ext|user32_585|codepage|wlhints|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
+src/menu.cpp              ^(user32ext|nonclient|user32_585|wave_1015_sweep69_70|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
+src/stdctrls.cpp          ^(user32ext|dialog|wave_1040_sweep81_82|wave_1117_sweep90_u32_mdi_dlg)\b

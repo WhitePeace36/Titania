@@ -1543,7 +1543,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         UINT lim = (UINT)wp;
         if (multiline(h)) e->limit = lim ? lim : 0xFFFFFFFFu;
         else e->limit = lim && lim < 0x7FFFFFFEu ? lim : 0x7FFFFFFEu;   /* single-line: at most 0x7FFFFFFE (Win11 26100) */
-        return 0;
+        return 1;
     }
     case 0x00D5: return (LRESULT)e->limit;                                                    /* EM_GETLIMITTEXT */
     case 0x00C6: return e->can_undo;                                                         /* EM_CANUNDO */

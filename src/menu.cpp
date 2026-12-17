@@ -463,7 +463,7 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
      * no error (Win11) */
     auto not_found = [] { tt_set_last_error(1456 /* ERROR_MENU_ITEM_NOT_FOUND */); return FALSE; };
     if (bypos) {
-        if (first > last) return FALSE;
+        if (first > last) return not_found();
         if (first >= m->items.size()) return not_found();
         size_t end = std::min((size_t)last, m->items.size() - 1);
         bool checked = false;
@@ -476,7 +476,7 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
         if (checked) return TRUE;
         return last >= m->items.size() ? not_found() : FALSE;
     }
-    if (first > last) return FALSE;
+    if (first > last) return not_found();
     /* MF_BYCOMMAND: locate the menu containing first (or any item in [first, last] if first isn't exact) */
     if (!find_item(m.get(), first, false, &o, &kf)) {
         if (!find_item(m.get(), check, false, &o, &kf)) return not_found();

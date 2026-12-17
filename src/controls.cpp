@@ -726,8 +726,9 @@ static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
 }
 /* ------------------------------------------------------------------ MDI: MDICLIENT, DefFrameProc, DefMDIChildProc
  * A client's state lives in mdi_map, copied out under mdi_lock and never held across a message. Its children are
- * its WS_EX_MDICHILD children: their control IDs (idFirstChild + n, renumbered on every Window menu refresh, the
- * visible ones first) keep the creation order the Window menu lists them in; z-order is WM_MDINEXT's order. */
+ * its WS_EX_MDICHILD children: their control IDs (idFirstChild + n, closing gaps; while there is a Window menu every
+ * refresh puts the listed ones, visible and enabled, first) keep the creation order the Window menu lists them in;
+ * z-order is WM_MDINEXT's order. */
 namespace {
 constexpr UINT WM_CREATE_ = 0x0001, WM_DESTROY_ = 0x0002, WM_SIZE_ = 0x0005, WM_SETFOCUS_ = 0x0007, WM_SETREDRAW_ = 0x000B,
     WM_SETTEXT_ = 0x000C, WM_CLOSE_ = 0x0010, WM_ERASEBKGND_ = 0x0014, WM_CHILDACTIVATE_ = 0x0022, WM_GETMINMAXINFO_ = 0x0024,
@@ -757,6 +758,8 @@ const HWND HWND_TOP_ = nullptr, HWND_BOTTOM_ = (HWND)1;
 struct mdi_info {
     HWND active = nullptr, maxed = nullptr;       /* the active and the maximized child (they differ while switching) */
     HWND pending = nullptr;                       /* created visible, its creation not completed yet (mdi_created) */
+    bool maxed_gone = false;                      /* Windows: the maximized child went by WM_MDIDESTROY while not active and
+                                                   * still counts as maximized (mdi_destroy) */
     HMENU win_menu = nullptr;
     UINT first = 0;                               /* CLIENTCREATESTRUCT idFirstChild */
     bool titled = false;                          /* title holds the frame's own title (without " - [child]") */
@@ -888,13 +891,14 @@ static bool mdi_close_enabled(const mdi_user32 *u, HWND child)
     UINT st = sys ? u->GetMenuState(sys, SC_CLOSE_, MF_BYCOMMAND_) : 0;
     return st != 0xFFFFFFFFu && !(st & (MF_GRAYED_ | MF_DISABLED_));
 }
-static void mdi_unaugment(const mdi_user32 *u, HWND frame);
 /* a maximized child's minimize, restore and close buttons (menu.cpp keeps such bitmap items rightmost, in this order)
  * and its system menu (first) in the frame's menu bar */
 static void mdi_augment(const mdi_user32 *u, HWND frame, HWND child)
 {
     HMENU bar = u->GetMenu(frame), sys = u->GetSystemMenu(child, FALSE);
     if (!bar || !sys) return;
+    /* append the three buttons before inserting HBMMENU_SYSTEM at 0: in an empty bar menu.cpp's insert_at would
+     * otherwise back up past HBMMENU_SYSTEM and put the buttons ahead of it */
     u->AppendMenuW(bar, MF_HELP_ | MF_BITMAP_, SC_CLOSE_, (const WCHAR *)(mdi_close_enabled(u, child) ? HBMMENU_MBAR_CLOSE_ : HBMMENU_MBAR_CLOSE_D_));
     u->AppendMenuW(bar, MF_HELP_ | MF_BITMAP_, SC_RESTORE_, (const WCHAR *)HBMMENU_MBAR_RESTORE_);
     u->AppendMenuW(bar, MF_HELP_ | MF_BITMAP_, SC_MINIMIZE_, (const WCHAR *)HBMMENU_MBAR_MINIMIZE_);
@@ -902,27 +906,32 @@ static void mdi_augment(const mdi_user32 *u, HWND frame, HWND child)
     mi.sub = sys;
     mi.data = (ULONG_PTR)child;   /* HBMMENU_SYSTEM draws the icon of the window in the item data */
     mi.bmp = (HANDLE)HBMMENU_SYSTEM_;
-    if (!u->InsertMenuItemW(bar, 0, TRUE, &mi)) { mdi_unaugment(u, frame); return; }
+    if (!u->InsertMenuItemW(bar, 0, TRUE, &mi)) return;
     for (UINT sc : { SC_SIZE_, SC_MOVE_, SC_MAXIMIZE_ }) u->EnableMenuItem(sys, sc, MF_BYCOMMAND_ | MF_GRAYED_);
     u->SetMenuDefaultItem(sys, SC_CLOSE_, FALSE);
     u->DrawMenuBar(frame);
 }
-/* undoes mdi_augment: removes (never destroys: the system menu stays the child's) exactly the items it added */
+/* undoes one mdi_augment as Windows does: only while the bar ends in a close button, the three buttons at its end and
+ * the system menu first, whichever child they came from (a set left by a gone maximized child stays until then);
+ * removes, never destroys (the system menu stays the child's), and never an item of the program's own */
 static void mdi_unaugment(const mdi_user32 *u, HWND frame)
 {
     HMENU bar = u->GetMenu(frame);
-    if (!bar) return;
-    bool any = false;
-    for (int i = u->GetMenuItemCount(bar) - 1; i >= 0; i--) {
+    int n = bar ? u->GetMenuItemCount(bar) : 0;
+    if (n < 4 || u->GetMenuItemID(bar, n - 1) != SC_CLOSE_) return;
+    auto ours = [&](int i, bool sys) {
         mdi_mii mi = { sizeof mi, MIIM_ID_ | MIIM_SUBMENU_ | MIIM_BITMAP_ };
-        if (!u->GetMenuItemInfoW(bar, (UINT)i, TRUE, &mi)) continue;
+        if (!u->GetMenuItemInfoW(bar, (UINT)i, TRUE, &mi)) return false;
         INT_PTR b = (INT_PTR)mi.bmp;
-        bool sys = b == HBMMENU_SYSTEM_ && mi.sub;   /* (items appended later go before it in a bar of nothing else) */
-        bool button = !mi.sub && (mi.wID == SC_CLOSE_ || mi.wID == SC_RESTORE_ || mi.wID == SC_MINIMIZE_) &&
-                      (b == HBMMENU_MBAR_RESTORE_ || b == HBMMENU_MBAR_MINIMIZE_ || b == HBMMENU_MBAR_CLOSE_ ||
-                       b == HBMMENU_MBAR_CLOSE_D_ || b == HBMMENU_MBAR_MINIMIZE_D_);
-        if (sys || button) any = u->RemoveMenu(bar, (UINT)i, MF_BYPOSITION_) || any;
-    }
+        if (sys) return b == HBMMENU_SYSTEM_ && mi.sub != nullptr;
+        return !mi.sub && (mi.wID == SC_CLOSE_ || mi.wID == SC_RESTORE_ || mi.wID == SC_MINIMIZE_) &&
+               (b == HBMMENU_MBAR_RESTORE_ || b == HBMMENU_MBAR_MINIMIZE_ || b == HBMMENU_MBAR_CLOSE_ ||
+                b == HBMMENU_MBAR_CLOSE_D_ || b == HBMMENU_MBAR_MINIMIZE_D_);
+    };
+    bool any = false;
+    for (int i = n - 1; i >= n - 3; i--)
+        if (ours(i, false)) any = u->RemoveMenu(bar, (UINT)i, MF_BYPOSITION_) || any;
+    if (ours(0, true)) any = u->RemoveMenu(bar, 0, MF_BYPOSITION_) || any;
     if (any) u->DrawMenuBar(frame);
 }
 /* the frame's caption: its own title, plus " - [child title]" while a child is maximized. retake: the frame's
@@ -945,8 +954,9 @@ static void mdi_frame_text(const mdi_user32 *u, HWND client, HWND frame, bool re
     u->DefWindowProcW(frame, WM_SETTEXT_, 0, (LPARAM)t.c_str());
 }
 /* WM_MDIREFRESHMENU: renumbers the children and rebuilds the Window menu's child list (Windows: what follows its
- * last separator if the item after that has idFirstChild; then the visible children "&1 title" .. "&9 title" and
- * "&More Windows..."). none: only removes the list (the client goes, or another Window menu takes over). */
+ * last separator if the item after that has idFirstChild; then the visible enabled children "&1 title" .. "&9 title"
+ * and "&More Windows...", the others renumbered behind them; with no Window menu only the gaps close). none: only
+ * removes the list (the client goes, or another Window menu takes over). */
 static LRESULT mdi_refresh(const mdi_user32 *u, HWND client, HWND skip, bool none = false)
 {
     mdi_info ci;
@@ -955,13 +965,14 @@ static LRESULT mdi_refresh(const mdi_user32 *u, HWND client, HWND skip, bool non
     if (!none)
         for (HWND h : mdi_kids(u, client, skip)) kids.push_back({ (UINT)u->GetWindowLongPtrW(h, GWLP_ID_) - ci.first, h });
     std::stable_sort(kids.begin(), kids.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-    auto visible = [&](HWND h) { return (u->GetWindowLongW(h, GWL_STYLE_) & WS_VISIBLE_) != 0; };
-    std::stable_partition(kids.begin(), kids.end(), [&](const auto &k) { return visible(k.second); });
+    auto listed = [&](HWND h) { return (u->GetWindowLongW(h, GWL_STYLE_) & (WS_VISIBLE_ | WS_DISABLED_)) == WS_VISIBLE_; };
+    HMENU m = ci.win_menu;
+    bool menu = m && u->IsMenu(m);
+    if (menu) std::stable_partition(kids.begin(), kids.end(), [&](const auto &k) { return listed(k.second); });
     for (size_t k = 0; k < kids.size(); k++)
         if (kids[k].first != k) u->SetWindowLongPtrW(kids[k].second, GWLP_ID_, (LONG_PTR)(ci.first + (UINT)k));
-    HMENU m = ci.win_menu;
     HMENU frame_menu = u->GetMenu(u->GetParent(client));   /* live: the app may SetMenu the frame itself */
-    if (!m || !u->IsMenu(m)) return (LRESULT)frame_menu;
+    if (!menu) return (LRESULT)frame_menu;
     int count = u->GetMenuItemCount(m);
     for (int i = 0; i + 1 < count; i++) {
         mdi_mii mi = { sizeof mi, MIIM_FTYPE_ };
@@ -972,7 +983,7 @@ static LRESULT mdi_refresh(const mdi_user32 *u, HWND client, HWND skip, bool non
     }
     UINT shown = 0;
     for (const auto &k : kids) {
-        if (!visible(k.second)) break;   /* the visible ones come first */
+        if (!listed(k.second)) break;   /* the listed ones come first */
         if (shown == 9) {   /* shortcut: Windows' "More Windows..." opens a list dialog; DefFrameProc activates the tenth child */
             u->AppendMenuW(m, 0, ci.first + shown, (const WCHAR *)u"&More Windows...");
             break;
@@ -1013,6 +1024,10 @@ static void mdi_activate(const mdi_user32 *u, HWND client, HWND child)
     }
     mdi_set(client, [&](mdi_info &i) { i.active = child; });   /* before the switch: its own WM_CHILDACTIVATE finds it done */
     mdi_switch(u, prev, child, false);
+    /* Windows: with another child maximized (or a maximized one gone by WM_MDIDESTROY) the new active one is maximized */
+    if (child && mdi_get(u, client, &ci) && (ci.maxed || ci.maxed_gone) && ci.maxed != child &&
+        (u->GetWindowLongW(child, GWL_STYLE_) & WS_MAXIMIZEBOX_))
+        u->ShowWindow(child, SW_MAXIMIZE_);
     mdi_refresh(u, client, nullptr);
     if (!child) return;
     if (frame_active) {
@@ -1030,7 +1045,13 @@ static bool mdi_created(const mdi_user32 *u, HWND client, HWND child)
     mdi_set(client, [&](mdi_info &i) { if (i.pending == child) { i.pending = nullptr; due = true; } });
     if (!due) return false;
     mdi_refresh(u, client, nullptr);
-    if (u->GetWindowLongW(child, GWL_STYLE_) & WS_VISIBLE_) u->SetWindowPos(child, HWND_TOP_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_);
+    mdi_info ci;
+    if (!(u->GetWindowLongW(child, GWL_STYLE_) & WS_VISIBLE_) || !mdi_get(u, client, &ci)) return true;
+    if (u->IsIconic(child) && ci.active) return true;   /* Windows: a minimized one leaves the active child active */
+    u->SetWindowPos(child, HWND_TOP_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_);
+    /* Windows adds a maximized child's system menu to the bar only now (it had none while created), so once more if
+     * its activation just maximized it */
+    if (u->IsZoomed(child) && mdi_get(u, client, &ci) && ci.maxed == child) mdi_augment(u, u->GetParent(client), child);
     return true;
 }
 /* child is no longer maximized (restored, minimized, destroyed): the frame's menu bar and caption lose it */
@@ -1049,13 +1070,24 @@ static LRESULT mdi_destroy(const mdi_user32 *u, HWND client, HWND child)
     if (!mdi_get(u, client, &ci) || !mdi_child_of(u, client, child)) return 0;
     if (child == ci.active) {
         if (HWND next = mdi_next(u, client, child, true, 0)) mdi_switch(u, child, next, true);
-        else {
+        else {   /* Windows: the maximized child, whichever it is, is no longer the maximized one */
             u->ShowWindow(child, SW_HIDE_);
-            mdi_unmaximized(u, client, child);
+            if (ci.maxed) mdi_unmaximized(u, client, ci.maxed);
+            else if (ci.maxed_gone) {
+                mdi_set(client, [](mdi_info &i) { i.maxed_gone = false; });
+                HWND frame = u->GetParent(client);
+                mdi_unaugment(u, frame);
+                mdi_frame_text(u, client, frame, false);
+            }
+            mdi_set(client, [](mdi_info &i) { i.maxed_gone = false; });
             mdi_activate(u, client, nullptr);
         }
+        mdi_unmaximized(u, client, child);   /* (the next one has no maximize box) */
+    } else if (child == ci.maxed) {
+        /* Windows restores nothing here: its bar items and caption stay, WM_MDIGETACTIVE still reports a maximized
+         * child and the next child activated is maximized */
+        mdi_set(client, [](mdi_info &i) { i.maxed = nullptr; i.maxed_gone = true; });
     }
-    mdi_unmaximized(u, client, child);
     u->DestroyWindow(child);
     mdi_refresh(u, client, nullptr);
     return 0;
@@ -1068,7 +1100,8 @@ static RECT mdi_max_rect(const mdi_user32 *u, HWND client, HWND child)
     u->AdjustWindowRectEx(&r, (DWORD)u->GetWindowLongW(child, GWL_STYLE_), FALSE, (DWORD)u->GetWindowLongW(child, GWL_EXSTYLE_));
     return r;
 }
-/* WM_MDISETMENU: NULL keeps that menu; the answer is the previous frame menu */
+/* WM_MDISETMENU: a NULL frame menu keeps it, a NULL Window menu takes the child list away (Win11); the answer is the
+ * previous frame menu */
 static LRESULT mdi_setmenu(const mdi_user32 *u, HWND client, const mdi_info &ci, HMENU frame_menu, HMENU win_menu)
 {
     if ((frame_menu && !u->IsMenu(frame_menu)) || (win_menu && !u->IsMenu(win_menu))) {
@@ -1077,7 +1110,7 @@ static LRESULT mdi_setmenu(const mdi_user32 *u, HWND client, const mdi_info &ci,
     }
     HWND frame = u->GetParent(client);
     HMENU old = u->GetMenu(frame);
-    if (win_menu && win_menu != ci.win_menu) {
+    if (win_menu != ci.win_menu) {
         mdi_refresh(u, client, nullptr, true);
         mdi_set(client, [&](mdi_info &i) { i.win_menu = win_menu; });
         mdi_refresh(u, client, nullptr);
@@ -1140,8 +1173,8 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if ((HWND)wp != ci.active && mdi_child_of(u, h, (HWND)wp)) u->SetWindowPos((HWND)wp, HWND_TOP_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_);
         return 0;
     case WM_MDIGETACTIVE_:
-        if (lp) {   /* BOOL *: whether it is maximized */
-            BOOL z = ci.active && u->IsZoomed(ci.active);
+        if (lp) {   /* BOOL *: whether a child is the maximized one (Windows: not only the active one) */
+            BOOL z = ci.maxed || ci.maxed_gone;
             if (tt_mem_writable((void *)lp, sizeof z)) memcpy((void *)lp, &z, sizeof z);
         }
         return (LRESULT)ci.active;
@@ -1304,8 +1337,13 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
         if (u->GetWindowLongW(h, GWL_EXSTYLE_) & WS_EX_MDICHILD_) {
             u->SetWindowLongPtrW(h, GWLP_ID_, (LONG_PTR)(ci.first + (UINT)mdi_kids(u, client, h).size()));
             uint32_t style = 0;   /* CREATESTRUCT.style: WS_VISIBLE, shown at the end of CreateWindowEx */
-            if (lp && tt_peek_u32((const char *)lp + 4 * sizeof(void *) + 4 * sizeof(int), &style) && (style & WS_VISIBLE_))
+            if (lp && tt_peek_u32((const char *)lp + 4 * sizeof(void *) + 4 * sizeof(int), &style) && (style & WS_VISIBLE_)) {
                 mdi_set(client, [&](mdi_info &i) { i.pending = h; });
+                if (ci.maxed) {   /* Windows restores the maximized child first: a new one is maximized only by its style */
+                    u->ShowWindow(ci.maxed, SW_SHOWNOACTIVATE_);
+                    mdi_unmaximized(u, client, ci.maxed);   /* (its procedure may keep WM_SIZE from DefMDIChildProc) */
+                }
+            }
         }
         return def();
     case WM_SETTEXT_: {
@@ -1352,12 +1390,12 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
             HWND frame = u->GetParent(client);
             if (ci.maxed) {   /* one maximized child at a time */
                 u->SendMessageW(ci.maxed, WM_SETREDRAW_, FALSE, 0);
-                mdi_unaugment(u, frame);
                 u->ShowWindow(ci.maxed, SW_SHOWNOACTIVATE_);
                 u->SendMessageW(ci.maxed, WM_SETREDRAW_, TRUE, 0);
+                mdi_unmaximized(u, client, ci.maxed);   /* (its procedure may keep WM_SIZE from DefMDIChildProc) */
             }
-            mdi_set(client, [&](mdi_info &i) { i.maxed = h; });
-            mdi_augment(u, frame, h);
+            mdi_set(client, [&](mdi_info &i) { i.maxed = h; i.maxed_gone = false; });
+            if (ci.pending != h) mdi_augment(u, frame, h);   /* one still in creation: mdi_created adds it */
             mdi_frame_text(u, client, frame, false);
             if (u->IsZoomed(h)) {   /* really maximized (not a sent WM_SIZE): fill the client, be the active child */
                 RECT r = mdi_max_rect(u, client, h);   /* (its WM_SIZE comes back here with maxed == h) */
