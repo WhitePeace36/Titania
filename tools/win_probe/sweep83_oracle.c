@@ -630,7 +630,7 @@ static void lv_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         snprintf(v, vn, "insgrp:id%d,at%d,cb%lu,m%lX,st%lX:%ld:cnt%ld", id, at, H(cb), H(g.mask), H(g.state), r,
                  (long)SM(LVM_GETGROUPCOUNT, 0, 0));
     } else if (op == 2 || op == 11) {
-        buf[0] = 0;
+        memset(buf, 0, sizeof(buf));
         g.mask = LVGF_HEADER | LVGF_GROUPID | LVGF_STATE | LVGF_ALIGN;
         g.pszHeader = buf;
         g.cchHeader = (c & 1) ? 4 : 64;
@@ -685,7 +685,7 @@ static void lv_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d,
         } else if (op == 12) {
             r1 = (long)SM(LVM_MOVEITEMTOGROUP, idx, id);
         }
-        buf[0] = 0;
+        memset(buf, 0, sizeof(buf));
         it.mask = LVIF_GROUPID | LVIF_TEXT;
         it.iItem = idx;
         it.iGroupId = -77;
@@ -982,7 +982,17 @@ static void afj_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d
     } else if (op == 6 || op == 7) {
         uint32_t j = a & 1;
         if (op == 6 && (!S3.job[j] || (b & 0x100))) {
-            if (S3.job[j]) CloseHandle(S3.job[j]);
+            if (S3.job[j]) {
+                JOBOBJECT_BASIC_LIMIT_INFORMATION bi;
+                BOOL in[2] = { FALSE, FALSE };
+                memset(&bi, 0, sizeof(bi));
+                QueryInformationJobObject(S3.job[j], JobObjectBasicLimitInformation, &bi, sizeof(bi), NULL);
+                for (int i = 0; i < 2; i++) if (S3.child[i]) p_IsProcessInJob(S3.child[i], S3.job[j], &in[i]);
+                CloseHandle(S3.job[j]);
+                S3.job[j] = NULL;
+                for (int i = 0; i < 2; i++)
+                    if (in[i] && (bi.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)) WaitForSingleObject(S3.child[i], 5000);
+            }
             S3.job[j] = CreateJobObjectW(NULL, NULL);
         }
         if (!S3.job[j]) { snprintf(v, vn, "job%lu:none", H(j)); return; }

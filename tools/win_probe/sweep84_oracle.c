@@ -937,6 +937,24 @@ static void tp_close_group(BOOL cancel)
     S3.grp = NULL;
 }
 
+static void tp_close_wait(void)
+{
+    if (!S3.wait) return;
+    SetThreadpoolWait(S3.wait, NULL, NULL);
+    WaitForThreadpoolWaitCallbacks(S3.wait, TRUE);
+    CloseThreadpoolWait(S3.wait);
+    S3.wait = NULL;
+}
+
+static void tp_close_timer(void)
+{
+    if (!S3.timer) return;
+    SetThreadpoolTimer(S3.timer, NULL, 0, 0);
+    WaitForThreadpoolTimerCallbacks(S3.timer, TRUE);
+    CloseThreadpoolTimer(S3.timer);
+    S3.timer = NULL;
+}
+
 static void heap_drop(void)
 {
     if (S3.heap) HeapDestroy(S3.heap);
@@ -969,7 +987,7 @@ static int live_blocks(void)
     return n;
 }
 
-static const SIZE_T kHsz[8] = { 0, 1, 24, 100, 4000, 70000, 600000, 0x7FFFFFF0 };
+static const SIZE_T kHsz[8] = { 0, 1, 24, 100, 4000, 70000, 600000, ~(SIZE_T)0xF };
 
 static void tph_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, char *v, size_t vn)
 {
@@ -980,6 +998,8 @@ static void tph_step(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d
         if (S3.pool && (b & 1)) {
             /* objects bound to the pool go first */
             tp_close_work();
+            tp_close_wait();
+            tp_close_timer();
             tp_close_group(FALSE);
             CloseThreadpool(S3.pool);
             S3.pool = NULL;
@@ -1211,9 +1231,9 @@ static void fuzz_k32_tp_heap(void)
         STEP_END(k)
     }
     tp_close_work();
+    tp_close_wait();
+    tp_close_timer();
     tp_close_group(FALSE);
-    if (S3.wait) { SetThreadpoolWait(S3.wait, NULL, NULL); WaitForThreadpoolWaitCallbacks(S3.wait, TRUE); CloseThreadpoolWait(S3.wait); }
-    if (S3.timer) { SetThreadpoolTimer(S3.timer, NULL, 0, 0); WaitForThreadpoolTimerCallbacks(S3.timer, TRUE); CloseThreadpoolTimer(S3.timer); }
     if (S3.pool) CloseThreadpool(S3.pool);
     heap_drop();
     if (S3.ev_set) CloseHandle(S3.ev_set);
