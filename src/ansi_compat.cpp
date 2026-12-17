@@ -361,7 +361,7 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
             if (!cx) cx = bm.w;
             if (!cy) cy = bm.h;
         }
-        draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { die(m, 0, 0, (HANDLE)l, 0, 0, 0, nullptr, 3); return TRUE; });
+        draw_state_masked(dc, br, x, y, cx, cy, flags, [&](HDC m) { return die(m, 0, 0, (HANDLE)l, 0, 0, 0, nullptr, 3); });   /* no icon drawn: no state blit */
         return TRUE;
     }
     if (type == DST_BITMAP) {
@@ -373,6 +373,10 @@ static BOOL draw_state(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, WPARAM wp, 
             HDC mem = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(dc);
             if (!mem) return FALSE;
             HANDLE old = api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, (HANDLE)l);
+            if (!old) {   /* NULL/invalid/already selected: no stock 1x1 blit */
+                api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);
+                return FALSE;
+            }
             BOOL r = api<BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD)>("gdi32", "BitBlt")(to, px, py, cx, cy, mem, 0, 0, 0x00CC0020 /* SRCCOPY */);
             api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, old);
             api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);

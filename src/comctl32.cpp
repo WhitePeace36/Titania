@@ -5553,7 +5553,7 @@ static WINAPI BOOL tt_MirrorIcon(HICON *small_icon, HICON *large_icon)
     }
     for (int i = 0; i < 2; i++) {
         if (!mirrored[i]) continue;
-        if (destroy) destroy(old[i]);
+        if (destroy && !(i && old[1] == old[0] && mirrored[0])) destroy(old[i]);   /* one icon in two slots: destroyed once */
         memcpy(slot[i], &mirrored[i], sizeof(HICON));
     }
     return TRUE;

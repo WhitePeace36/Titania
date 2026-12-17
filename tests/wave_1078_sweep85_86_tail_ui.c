@@ -104,6 +104,11 @@ static void test_mirror_icon(void)
     CHECK(mirror(&i3, &null_icon));   /* a NULL icon is skipped */
     CHECK(i3 && i3 != o3 && !null_icon);
     DestroyIcon(i3);
+    HICON i4 = make_icon(16), o4 = i4, i5 = i4;   /* one icon in two slots: two mirrors, the original destroyed once */
+    CHECK(mirror(&i4, &i5));
+    CHECK(i4 && i5 && i4 != o4 && i5 != o4 && i4 != i5);
+    CHECK(!DestroyIcon(o4));
+    CHECK(DestroyIcon(i4) && DestroyIcon(i5));
 }
 
 /* ------------------------------------------------------------ 5. DrawStateW */
@@ -187,6 +192,16 @@ static void test_drawstate(void)
 
     /* misuse: an invalid bitmap fails in a state */
     CHECK(!DrawStateW(dc, br, NULL, (LPARAM)(ULONG_PTR)0xDEAD0000u, 0, 0, 0, 0, 0, DST_BITMAP | DSS_MONO));
+    /* misuse: a NULL/invalid bitmap fails even with an explicit size, normal or in a state (no stock 1x1 blit) */
+    CHECK(!DrawStateW(dc, br, NULL, 0, 0, 0, 0, 16, 16, DST_BITMAP));
+    CHECK(!DrawStateW(dc, br, NULL, (LPARAM)(ULONG_PTR)0xDEAD0000u, 0, 0, 0, 16, 16, DST_BITMAP));
+    CHECK(!DrawStateW(dc, br, NULL, (LPARAM)(ULONG_PTR)0xDEAD0000u, 0, 0, 0, 16, 16, DST_BITMAP | DSS_MONO));
+
+    /* DST_ICON in a state with a NULL icon: still TRUE, but the destination (alpha too) is not touched */
+    for (int i = 0; i < 48 * 48; i++) px[i] = 0x80123456;
+    CHECK(DrawStateW(dc, br, NULL, 0, 0, 4, 4, 16, 16, DST_ICON | DSS_DISABLED));
+    GdiFlush();
+    CHECK(px[4 * 48 + 4] == 0x80123456 && px[5 * 48 + 5] == 0x80123456 && px[19 * 48 + 19] == 0x80123456 && px[20 * 48 + 20] == 0x80123456);
 
     DeleteObject(bm);
     DeleteObject(br);
