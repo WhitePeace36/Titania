@@ -1275,7 +1275,8 @@ static void test_vertical(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
     UINT32 nr = 0;
     CHECK(IDWriteTextLayout_HitTestTextRange(v, 0, 3, 0, 0, &ht, 1, &nr) == S_OK && nr == 1 && ht.top == 0 && fabsf(ht.height - vm.height) < 0.01f);
     /* bottom to top, flowing left to right: up the left edge, turned a quarter left */
-    CHECK(IDWriteTextLayout_SetReadingDirection(v, DWRITE_READING_DIRECTION_BOTTOM_TO_TOP) == S_OK && IDWriteTextLayout_GetMetrics(v, &vm) == FLOW_CONFLICTS);
+    CHECK(IDWriteTextLayout_SetReadingDirection(v, DWRITE_READING_DIRECTION_BOTTOM_TO_TOP) == S_OK && IDWriteTextLayout_GetMetrics(v, &vm) == S_OK);   /* still perpendicular */
+    CHECK(IDWriteTextLayout_SetFlowDirection(v, DWRITE_FLOW_DIRECTION_TOP_TO_BOTTOM) == S_OK && IDWriteTextLayout_GetMetrics(v, &vm) == FLOW_CONFLICTS);   /* parallel */
     CHECK(IDWriteTextLayout_SetFlowDirection(v, DWRITE_FLOW_DIRECTION_LEFT_TO_RIGHT) == S_OK && IDWriteTextLayout_GetMetrics(v, &vm) == S_OK && vm.left == 0
           && fabsf(vm.top + vm.height - 200) < 0.01f);
     CHECK(draw(v, TRUE) == 1 && calls[0].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_270_DEGREES && !calls[0].sideways && calls[0].y == 200 && calls[0].x > 0);
@@ -1318,8 +1319,14 @@ static void test_vertical(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
     }
     if (sys) IDWriteFontFallback_Release(sys);
 
-    /* last-line wrapping off: the last line that fits takes the rest of its paragraph */
     CHECK(IDWriteTextFormat_SetReadingDirection(fmt, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT) == S_OK && IDWriteTextFormat_SetFlowDirection(fmt, DWRITE_FLOW_DIRECTION_TOP_TO_BOTTOM) == S_OK);
+    /* the format's fallback: one MapCharacters result covers its whole mapped range, so the CJK text is one run */
+    CHECK(IDWriteFactory2_CreateTextLayout(f, L"a\x65e5\x672c\x8a9e", 4, fmt, 300, 200, &v) == S_OK && v);
+    if (v) {
+        CHECK(draw(v, FALSE) == 2 && calls[1].pos == 1 && calls[1].count == 3);
+        IDWriteTextLayout_Release(v);
+    }
+    /* last-line wrapping off: the last line that fits takes the rest of its paragraph */
     CHECK(IDWriteFactory2_CreateTextLayout(f, L"aaaa bbbb cccc dddd\neeee", 24, fmt, 60, 50, &v) == S_OK && v);
     if (v) {
         IDWriteTextFormat1 *lf1 = NULL; DWRITE_LINE_METRICS lms[8];

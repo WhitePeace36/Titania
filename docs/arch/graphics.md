@@ -255,7 +255,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   in and out), compatible (bitmap) targets and `ID2D1DeviceContext` (every target answers it).
 - **Text**: glyph outlines come from `IDWriteFontFace::GetGlyphRunOutline` (into the atlas, or
   filled like any geometry). DrawText/DrawTextLayout go through DirectWrite's text layouts and an
-  `IDWriteTextRenderer`, called only through COM interfaces.
+  `IDWriteTextRenderer1` (it turns vertical runs by their orientation angle), called only through COM interfaces.
 - **Command lists** (`d2d1_list.cpp`): while a list is a context's target (`RT::list`), each drawing method adds one `ListOp` instead of
   drawing. Brushes are copied, everything else is referenced, and state is recorded when a draw finds it changed. `Stream` replays into the
   application's `ID2D1CommandSink` (blend modes a sink version lacks fall back to source over). `DrawImage` plays the list back on the

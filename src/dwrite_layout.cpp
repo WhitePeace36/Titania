@@ -720,6 +720,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             tt::ComPtr<IDWriteFontFace> primary;
             for (const Pick &k : prim) if (same_req(*k.p, p)) { primary = k.face; break; }
             if (!primary) { primary = tt::ComPtr<IDWriteFontFace>(face_for(coll, p.family, p.weight, p.style, p.stretch, 0)); prim.push_back({ &p, primary }); }
+            tt::ComPtr<IDWriteFontFace> fb_face;   /* the format fallback's last answer, good up to fb_end */
+            FLOAT fb_em = 0; UINT32 fb_end = s0;
             for (UINT32 i = s0; i < s1;) {
                 /* the face for the character at i (marks and joiners stay with their base) */
                 UINT32 cp = cp_at(text, i);
@@ -731,13 +733,17 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 bool fallback = !g && !control && !(cp >= 0x200B && cp <= 0x200F) && !(cp >= 0xFE00 && cp <= 0xFE0F);
                 if (fallback && fd.fallback) {   /* the format's fallback replaces the system's */
                     fallback = false;
-                    UINT32 mapped = 0; IDWriteFont *font = NULL; FLOAT scale = 1;
-                    fd.fallback->MapCharacters(&a, i, s1 - i, coll, (const WCHAR *)p.family.c_str(), p.weight, p.style, p.stretch, &mapped, &font, &scale);
-                    if (font) {
-                        IDWriteFontFace *ff = NULL;
-                        if (!font->CreateFontFace(&ff) && ff) { face = tt::ComPtr<IDWriteFontFace>(ff); if (scale > 0 && isfinite(scale)) em = p.size * scale; }
-                        font->Release();
+                    if (i >= fb_end) {   /* each CreateFontFace makes a new face, and runs join only on the same face */
+                        UINT32 mapped = 0; IDWriteFont *font = NULL; FLOAT scale = 1;
+                        fd.fallback->MapCharacters(&a, i, s1 - i, coll, (const WCHAR *)p.family.c_str(), p.weight, p.style, p.stretch, &mapped, &font, &scale);
+                        fb_face = tt::ComPtr<IDWriteFontFace>(); fb_em = p.size; fb_end = i + std::min(mapped, s1 - i);
+                        if (font) {
+                            IDWriteFontFace *ff = NULL;
+                            if (!font->CreateFontFace(&ff) && ff) { fb_face = tt::ComPtr<IDWriteFontFace>(ff); if (scale > 0 && isfinite(scale)) fb_em = p.size * scale; }
+                            font->Release();
+                        }
                     }
+                    if (fb_face) { face = fb_face; em = fb_em; }
                 }
                 if (fallback && std::find(missing.begin(), missing.end(), cp) == missing.end()) {
                     face = tt::ComPtr<IDWriteFontFace>();
@@ -1103,13 +1109,14 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         FLOAT x0;
         int align = fd.align;
         bool last_of_para = li + 1 == lines.size() || l.newline_len;
-        if (align == 3 /* JUSTIFIED */ && !last_of_para && !l.trimmed && box > l.width) {
+        FLOAT room = box + ob_l + ob_r;   /* advances that put the ink on both box edges */
+        if (align == 3 /* JUSTIFIED */ && !last_of_para && !l.trimmed && room > l.width) {
             /* spread the free space over the whitespace inside the line */
             UINT32 slots = 0, content_end = l.c0;
             for (UINT32 k = l.c0; k < l.c1; k++) if (!cl[k].ws && !cl[k].newline) content_end = k + 1;
             for (UINT32 k = l.c0; k < content_end; k++) if (cl[k].ws) slots++;
             if (slots) {
-                FLOAT extra = (box - l.width) / slots;
+                FLOAT extra = (room - l.width) / slots;
                 for (UINT32 k = l.c0; k < content_end; k++) if (cl[k].ws) cl[k].width += extra;
                 for (Seg &s : l.segs) { s.width = 0; for (UINT32 m = s.c0; m < s.c1; m++) s.width += cl[m].width; }
                 content = box;
