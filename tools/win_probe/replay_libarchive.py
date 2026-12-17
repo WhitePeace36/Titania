@@ -151,7 +151,7 @@ def replay_arch(a, arch, bwrap, scope):
             slots.put(slot)
 
     with ThreadPoolExecutor(a.jobs) as pool:
-        listed = next((l for l in pool.map(warm, list(slots.queue)) if l), [])
+        listed = next((l for l in list(pool.map(warm, list(slots.queue))) if l), [])
         rows = list(pool.map(one, names))
     write_tsv(os.path.join(out, 'titania_libarchive_%s.tsv' % arch), 'libarchive %s under %s' % (arch, titania), rows)
     md = os.path.join(out, 'diff_libarchive_%s.md' % arch)

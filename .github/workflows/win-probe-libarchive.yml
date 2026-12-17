@@ -67,6 +67,7 @@ jobs:
             -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
           $deps = & $dumpbin /nologo /dependents "$d\libarchive_test.exe" | Out-String
+          if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin failed:`n$deps" }
           if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "not /MT static:`n$deps" }
           $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
           if (-not $dlls) { throw "dumpbin listed no DLLs:`n$deps" }
