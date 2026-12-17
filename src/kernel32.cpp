@@ -731,12 +731,11 @@ static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wl
         return wc2mb_other(cp, flags, w, n, out, outlen, def, used);
     }
     if (flags & ~WC_FLAGS_) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
-    if (used) *used = FALSE;
     bool invalid = false;
     int k = wide_to_utf8(w, n, outlen ? out : NULL, outlen, &invalid);
-    if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (k < 0) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }   /* *used untouched (Win11 26100) */
     if (invalid && (flags & WC_ERR_INVALID_CHARS_)) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION); return 0; }
-    if (invalid && used) *used = TRUE;
+    if (used) *used = invalid;
     return k;
 }
 

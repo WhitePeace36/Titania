@@ -1863,10 +1863,16 @@ static void test_tz_rules(void)
     nodst.Bias = -60; nodst.StandardBias = -123; nodst.DaylightBias = 456;
     CHECK(tz_conv(&nodst, 1, 2024, 7, 1, 12, 0, 2024, 7, 1, 13, 0));
     CHECK(tz_conv(&nodst, 0, 2024, 7, 1, 13, 0, 2024, 7, 1, 12, 0));
-    /* an out-of-range month in a rule never matches: standard time all year */
+    /* an out-of-range month in a rule: no transition, the conversion fails (Win11 26100, sweep 64 tz:6) */
     TIME_ZONE_INFORMATION bad = cet;
     bad.DaylightDate.wMonth = 13;
-    CHECK(tz_conv(&bad, 1, 2024, 7, 1, 12, 0, 2024, 7, 1, 13, 0));
+    {
+        SYSTEMTIME u = { 2024, 7, 0, 1, 12, 0, 0, 0 }, o = { 7 };
+        SetLastError(0);
+        CHECK(!SystemTimeToTzSpecificLocalTime(&bad, &u, &o) && GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+        SetLastError(0);
+        CHECK(!TzSpecificLocalTimeToSystemTime(&bad, &u, &o) && GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+    }
     /* invalid relative rules (week 6, day of week 7, hour 24): FALSE, or TRUE with an in-range result */
     static const SYSTEMTIME rules[] = { { 0, 3, 0, 6, 2, 0, 0, 0 }, { 0, 3, 7, 5, 2, 0, 0, 0 }, { 0, 3, 0, 5, 24, 0, 0, 0 }, { 0, 3, 0, 0, 2, 0, 0, 0 } };
     for (size_t i = 0; i < sizeof rules / sizeof *rules; i++) {

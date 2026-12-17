@@ -435,6 +435,12 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     if (want + *size < want) return ST_INVALID_PARAMETER;
     SIZE_T n = page_up(want - start + *size);
     if (!*size || !n) return ST_INVALID_PARAMETER;
+    if (type == 0x80000 /* MEM_RESET: only the whole pages inside the range (Windows rounds it inward) */) {
+        start = (want + 0xFFF) & ~(uintptr_t)0xFFF;
+        uintptr_t end = (want + *size) & ~(uintptr_t)0xFFF;
+        if (end <= start) return ST_CONFLICTING_ADDRESSES;
+        n = end - start;
+    }
     /* a new allocation (no base: MEM_COMMIT alone reserves too) is placed by the requirements */
     bool constrained = req.Alignment || req.LowestStartingAddress || req.HighestEndingAddress;
     if (*base && constrained) return ST_INVALID_PARAMETER;

@@ -1923,7 +1923,8 @@ static DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
                 len = copy = tt_wcslen(val);
                 if (count <= copy) copy = 0;
                 if (count && dst) dst[copy] = 0;
-            } else if (len < src_len) { var = src; len++; src += len; src_len -= len; copy = len; }   /* unknown: verbatim */
+            } else if (len == 1 && len < src_len) { var = src; src++; src_len--; copy = 1; }   /* "%%": one '%', the second opens the next name (Win11 26100) */
+            else if (len < src_len) { var = src; len++; src += len; src_len -= len; copy = len; }   /* unknown: verbatim */
             else { var = src; src += len; src_len = 0; copy = len; }                                /* unfinished */
         }
         total += len;

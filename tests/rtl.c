@@ -3291,7 +3291,7 @@ int main(int argc, char **argv)
         CHECK(pRtlIpv6StringToAddressExA("[fe80::1%4]:0x50", a, &scope, &port) == ST_OK && a[0] == 0xfe && scope == 4 && port == 0x5000);
         CHECK(pRtlIpv6StringToAddressExW(L"fe80::2%7", a, &scope, &port) == ST_OK && a[15] == 2 && scope == 7 && port == 0);
         scope = port = 0xdead;
-        CHECK(pRtlIpv6StringToAddressExA("[::1]:0", a, &scope, &port) == ST_INVALID && scope == 0xdead && port == 0xdead);
+        CHECK(pRtlIpv6StringToAddressExA("[::1]:0", a, &scope, &port) == ST_OK && scope == 0 && port == 0);   /* port 0 too (Win11 26100) */
         CHECK(pRtlIpv6StringToAddressExA("::1]:80", a, &scope, &port) == ST_INVALID);
         CHECK(pRtlIpv6StringToAddressExA("::1x", a, &scope, &port) == ST_INVALID);
         CHECK(pRtlIpv6StringToAddressExA("::0x88", a, &scope, &port) == ST_INVALID);

@@ -2476,11 +2476,17 @@ static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYS
     }
 }
 
-static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
+/* GetDateFormat flags: one picture kind, none with a picture; LOCALE_NOUSEROVERRIDE goes with neither a picture
+ * nor DATE_MONTHDAY (Win11 26100: ERROR_INVALID_FLAGS, checked after the locale and before the date) */
+static bool date_flags_bad(DWORD flags, bool fmt)
 {
     DWORD df = flags & (0x1u | 0x2u | 0x8u | 0x80u);
-    if ((flags & ~0xC00000FFu) || (fmt && df) || (df & (df - 1))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    return (flags & ~0xC00000FFu) || (fmt && df) || (df & (df - 1)) || ((fmt || (df & 0x80)) && (flags & 0x80000000u));
+}
+static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
+{
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (date_flags_bad(flags, fmt)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (date && !tt_mem_readable(date, sizeof *date)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     SYSTEMTIME_ st;
@@ -2494,6 +2500,7 @@ static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
 static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
 {
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (fmt && (flags & 0x80000000u)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);   /* NOUSEROVERRIDE with a picture (Win11 26100) */
     SYSTEMTIME_ st;
     if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 60) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
     else now_local(&st);
@@ -2538,8 +2545,7 @@ static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEM
 }
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {
-    DWORD df = flags & (0x1u | 0x2u | 0x8u | 0x80u);
-    if ((flags & ~0xC00000FFu) || (fmt && df) || (df & (df - 1))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    if (date_flags_bad(flags, fmt)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
@@ -2580,15 +2586,17 @@ static bool transition(const SYSTEMTIME_ &rule, int year, int64_t *t)
  * given, DST ended an hour late, 02:00 UTC in CET); else local_ticks is a wall-clock time, compared with both rules
  * as given (the repeated fall-back hour counts as daylight time, its first pass). No DaylightDate: Bias alone (Windows
  * ignores StandardBias then, Wine's kernel32 time tests). */
-static LONG bias_at(const TIME_ZONE_INFORMATION_ &tz, int64_t local_ticks, int year, bool utc)
+static bool bias_at(const TIME_ZONE_INFORMATION_ &tz, int64_t local_ticks, int year, bool utc, LONG *bias)
 {
-    if (!tz.DaylightDate.wMonth) return tz.Bias;
-    if (!tz.StandardDate.wMonth) return tz.Bias + tz.StandardBias;
+    if (!tz.DaylightDate.wMonth) { *bias = tz.Bias; return true; }
+    if (!tz.StandardDate.wMonth) { *bias = tz.Bias + tz.StandardBias; return true; }
     int64_t dst_start, dst_end;
-    if (!transition(tz.DaylightDate, year, &dst_start) || !transition(tz.StandardDate, year, &dst_end)) return tz.Bias + tz.StandardBias;
+    /* a rule with no date in the year (month 13, week 9) fails the conversion: ERROR_INVALID_PARAMETER (Win11 26100) */
+    if (!transition(tz.DaylightDate, year, &dst_start) || !transition(tz.StandardDate, year, &dst_end)) return false;
     if (utc) dst_end += (int64_t)(tz.DaylightBias - tz.StandardBias) * 600000000LL;
     bool in_dst = dst_start < dst_end ? (local_ticks >= dst_start && local_ticks < dst_end) : !(local_ticks >= dst_end && local_ticks < dst_start);
-    return tz.Bias + (in_dst ? tz.DaylightBias : tz.StandardBias);
+    *bias = tz.Bias + (in_dst ? tz.DaylightBias : tz.StandardBias);
+    return true;
 }
 static bool get_tz(const TIME_ZONE_INFORMATION_ *in, TIME_ZONE_INFORMATION_ *out)
 {
@@ -2606,7 +2614,8 @@ static WINAPI BOOL tt_SystemTimeToTzSpecificLocalTime(const TIME_ZONE_INFORMATIO
     /* the DST rule is expressed in local time: evaluate it at the standard-time local instant */
     int64_t std_local = u - (int64_t)(tz.Bias + tz.StandardBias) * 600000000LL;
     SYSTEMTIME_ ls;   /* the rules of the local year (across New Year it is not the UTC one) */
-    LONG b = bias_at(tz, std_local, ticks_to_st(std_local, &ls) ? ls.wYear : utc->wYear, true);
+    LONG b;
+    if (!bias_at(tz, std_local, ticks_to_st(std_local, &ls) ? ls.wYear : utc->wYear, true, &b)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     SYSTEMTIME_ r;
     if (!ticks_to_st(u - (int64_t)b * 600000000LL, &r)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     *local = r;
@@ -2618,7 +2627,8 @@ static WINAPI BOOL tt_TzSpecificLocalTimeToSystemTime(const TIME_ZONE_INFORMATIO
     if (!utc || !local || !get_tz(tzin, &tz)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     int64_t l;
     if (!st_to_ticks(*local, &l)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    LONG b = bias_at(tz, l, local->wYear, false);
+    LONG b;
+    if (!bias_at(tz, l, local->wYear, false, &b)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     SYSTEMTIME_ r;
     if (!ticks_to_st(l + (int64_t)b * 600000000LL, &r)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     *utc = r;

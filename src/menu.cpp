@@ -899,6 +899,7 @@ void tt_menu_window_attach(HWND h, HMENU hm)
     MenuRef mm = hm ? get_menu(hm) : MenuRef{};
     if (h && mm) win_menu_set(h, mm.get());
 }
+bool tt_menu_valid(HMENU h) { return (bool)get_menu(h); }   /* (user32_geom.cpp: GWLP_ID of a top-level window) */
 void tt_menu_window_destroyed(HWND h, HMENU menu)
 {
     if (menu) tt_DestroyMenu(menu);

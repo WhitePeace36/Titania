@@ -103,6 +103,25 @@ const wk known[] = {
     { 85, NULL, 15, { 3, 1 }, 2, "Your Internet connection", "APPLICATION PACKAGE AUTHORITY", 5 },
     { 86, NULL, 15, { 3, 2 }, 2, "Your Internet connection, including incoming connections from the Internet", "APPLICATION PACKAGE AUTHORITY", 5 },
     { 87, NULL, 15, { 3, 3 }, 2, "Your home or work networks", "APPLICATION PACKAGE AUTHORITY", 5 },
+    /* the later WELL_KNOWN_SID_TYPEs (bug: CreateWellKnownSid failed them with ERROR_INVALID_PARAMETER) */
+    { 88, NULL, 15, { 3, 4 }, 2, "Your pictures library", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 89, NULL, 15, { 3, 5 }, 2, "Your videos library", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 90, NULL, 15, { 3, 6 }, 2, "Your music library", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 91, NULL, 15, { 3, 7 }, 2, "Your documents library", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 93, NULL, 15, { 3, 8 }, 2, "Your Windows credentials", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 92, NULL, 15, { 3, 9 }, 2, "Software and hardware certificates or a smart card", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 94, NULL, 15, { 3, 10 }, 2, "Removable storage", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 108, NULL, 15, { 3, 11 }, 2, "Your Appointments", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 109, NULL, 15, { 3, 12 }, 2, "Your Contacts", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 111, NULL, 5, { 32, 581 }, 2, "System Managed Accounts Group", "BUILTIN", 4 },
+    { 112, NULL, 5, { 32, 582 }, 2, "Storage Replica Administrators", "BUILTIN", 4 },
+    { 119, NULL, 5, { 32, 583 }, 2, "Device Owners", "BUILTIN", 4 },
+    { 120, NULL, 5, { 32, 584 }, 2, "User Mode Hardware Operators", "BUILTIN", 4 },
+    { 121, NULL, 5, { 32, 585 }, 2, "OpenSSH Users", "BUILTIN", 4 },
+    { 118, NULL, 18, { 3 }, 1, "Fresh public key identity", "", 5 },
+    { 115, NULL, 18, { 4 }, 1, "Key trust identity", "", 5 },
+    { 116, NULL, 18, { 5 }, 1, "Key property multi-factor authentication", "", 5 },
+    { 117, NULL, 18, { 6 }, 1, "Key property attestation", "", 5 },
 };
 /* SDDL aliases of SIDs relative to the computer's account domain (only the RID is fixed) */
 const struct { const char *alias; DWORD rid; } domain_rids[] = {

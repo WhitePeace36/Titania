@@ -171,6 +171,8 @@ static NTST local_find(local_table *t, const WCHAR *name, ATOM_ *atom)
     if (!valid_table(t)) return ST_INVALID_PARAMETER;
     size_t len = name_len(name);
     NTST s = classify(name, len, atom);
+    /* a name too long to add is just not there (Win11 26100: FindAtomW, 256 characters: ERROR_FILE_NOT_FOUND) */
+    if (s == ST_INVALID_PARAMETER && (uintptr_t)name >= 0x10000 && len > MAX_ATOM_LEN) return ST_OBJECT_NAME_NOT_FOUND;
     if (s != ST_MORE_ENTRIES) return s;
     tt::ScopedLock l(t->lock);
     auto it = t->by_name.find(upper((const char16_t *)name, len));

@@ -722,8 +722,8 @@ static void test_sddl(void)
         CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorA(&desc, 1, all, &str, &len) &&
               !strcmp(str, "O:SYG:S-1-5-21-93476-23408-4576D:(A;NP;GAGXGWGR;;;SU)(D;OICI;0xffffffff;;;S-1-5-21-93476-23408-4576)") && len == strlen(str) + 1);
         LocalFree(str);
-        /* W: the length counts WCHARs and the terminator */
-        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorW(&desc, 1, OWNER_SECURITY_INFORMATION, &wstr, &len) && !wcscmp(wstr, L"O:SY") && len == 5); LocalFree(wstr);
+        /* W: Windows' size estimate in WCHARs, no terminator for an ACE-less string (Win11 26100) */
+        CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorW(&desc, 1, OWNER_SECURITY_INFORMATION, &wstr, &len) && !wcscmp(wstr, L"O:SY") && len == 4); LocalFree(wstr);
         CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorW(&desc, 1, OWNER_SECURITY_INFORMATION, &wstr, NULL) && !wcscmp(wstr, L"O:SY")); LocalFree(wstr);
         /* a present NULL DACL */
         SetSecurityDescriptorDacl(&desc, TRUE, NULL, FALSE);

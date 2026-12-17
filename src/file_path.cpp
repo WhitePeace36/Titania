@@ -742,13 +742,16 @@ static UINT u16_GetTempFileName(LPCWSTR dir, LPCWSTR pre, UINT unique, WCHAR *ou
     memcpy(name, dir, dl * sizeof(WCHAR));
     if (!sep) *p++ = '\\';
     for (int i = 0; pre && i < 3 && pre[i]; i++) *p++ = pre[i];
-    auto put = [&](unsigned u) {
+    size_t end = 0;   /* the name's length after put */
+    auto put = [&](unsigned u) {   /* hex without leading zeros (Win11 26100: unique 1 is "t641.tmp") */
         static const char hex[] = "0123456789ABCDEF";
-        for (int i = 0; i < 4; i++) p[i] = hex[(u >> (12 - 4 * i)) & 15];
-        p[4] = '.'; p[5] = 't'; p[6] = 'm'; p[7] = 'p'; p[8] = 0;
+        int d = u > 0xFFF ? 4 : u > 0xFF ? 3 : u > 0xF ? 2 : 1;
+        for (int i = 0; i < d; i++) p[i] = hex[(u >> (4 * (d - 1 - i))) & 15];
+        p[d] = '.'; p[d + 1] = 't'; p[d + 2] = 'm'; p[d + 3] = 'p'; p[d + 4] = 0;
+        end = (size_t)(p - name) + d + 4;
     };
     unique &= 0xFFFF;
-    if (unique) { put(unique); memcpy(out, name, ((p - name) + 9) * sizeof(WCHAR)); return unique; }
+    if (unique) { put(unique); memcpy(out, name, (end + 1) * sizeof(WCHAR)); return unique; }
     /* 1..0xFFFF without a gap or a double: consecutive calls start at consecutive numbers (bug: "& 0xFFFF", then 0 -> 1,
      * so the call that wrapped to 0 started at the number a call before it had) */
     unsigned start = ((((unsigned)getpid() << 8) + __atomic_add_fetch(&tmpname_counter, 1, __ATOMIC_RELAXED)) % 0xFFFF) + 1;
@@ -765,7 +768,7 @@ static UINT u16_GetTempFileName(LPCWSTR dir, LPCWSTR pre, UINT unique, WCHAR *ou
         if (u == start) { tt_set_last_error(ERROR_FILE_EXISTS); return 0; }   /* all 65535 taken */
     }
     *created = true;
-    memcpy(out, name, ((p - name) + 9) * sizeof(WCHAR));
+    memcpy(out, name, (end + 1) * sizeof(WCHAR));
     return u;
 }
 static WINAPI UINT tt_GetTempFileNameW(LPCWSTR dir, LPCWSTR pre, UINT unique, LPWSTR out)

@@ -478,7 +478,8 @@ fill:
             p++;
             if (*p == ':') {
                 p++;
-                if (!ipv4_component(p, false, &pt) || !pt || pt > 0xFFFF || *p) goto fail;
+                /* port 0 too (Win11 26100: "[2001:db8::1]:0"; the IPv4 form refuses it) */
+                if (!ipv4_component(p, false, &pt) || pt > 0xFFFF || *p) goto fail;
                 pt = __builtin_bswap16((uint16_t)pt);
             }
         }

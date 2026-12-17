@@ -402,7 +402,8 @@ bool decompile(const BYTE *b, size_t n, std::string &out)
     return true;
 }
 }   /* namespace cond */
-static bool sddl_put_acl(std::string &o, const ACL_ *acl, WORD ctrl, bool sacl, bool labels_only = false)
+/* slack: what Windows' W length counts beyond the text (one per ACE; hex rights as their 10-character maximum) */
+static bool sddl_put_acl(std::string &o, ULONG &slack, const ACL_ *acl, WORD ctrl, bool sacl, bool labels_only = false)
 {
     if (ctrl & (sacl ? 0x2000 : 0x1000)) o += "P";
     if (ctrl & (sacl ? 0x0200 : 0x0100)) o += "AR";
@@ -432,7 +433,10 @@ static bool sddl_put_acl(std::string &o, const ACL_ *acl, WORD ctrl, bool sacl, 
         for (auto &f : sddl_ace_flags) if (flags & f.v) o += f.n;
         o += ";";
         DWORD mask; memcpy(&mask, p + 4, 4);
+        size_t at = o.size();
         sddl_put_rights(o, mask, type == 0x11);
+        if (o.compare(at, 2, "0x") == 0) slack += (ULONG)(10 - (o.size() - at));
+        slack++;
         o += ";";
         for (int g = 0; g < 2; g++) {
             if (guid[g]) {
@@ -455,43 +459,47 @@ static bool sddl_put_acl(std::string &o, const ACL_ *acl, WORD ctrl, bool sacl, 
     }
     return true;
 }
-static bool sd_to_sddl(const SD_ *sd, DWORD what, std::string &o, DWORD *err)
+static bool sd_to_sddl(const SD_ *sd, DWORD what, std::string &o, DWORD *err, ULONG &slack)
 {
     void *part[4]; sd_parts(sd, &part[0], &part[1], &part[2], &part[3]);
     if ((what & 1) && part[0]) { if (!sid_valid(part[0])) { *err = ERROR_INVALID_SID; return false; } o += "O:"; sddl_put_sid(o, part[0]); }
     if ((what & 2) && part[1]) { if (!sid_valid(part[1])) { *err = ERROR_INVALID_SID; return false; } o += "G:"; sddl_put_sid(o, part[1]); }
-    if ((what & 4) && (sd->Control & 0x4)) { o += "D:"; if (!sddl_put_acl(o, (const ACL_ *)part[3], sd->Control, false)) { *err = ERROR_INVALID_ACL; return false; } }
+    if ((what & 4) && (sd->Control & 0x4)) { o += "D:"; if (!sddl_put_acl(o, slack, (const ACL_ *)part[3], sd->Control, false)) { *err = ERROR_INVALID_ACL; return false; } }
     if ((what & 0x18) && (sd->Control & 0x10)) {   /* the SACL, or only its labels (LABEL_SECURITY_INFORMATION) */
         o += "S:";
-        if (!sddl_put_acl(o, (const ACL_ *)part[2], sd->Control, true, !(what & 8))) { *err = ERROR_INVALID_ACL; return false; }
+        if (!sddl_put_acl(o, slack, (const ACL_ *)part[2], sd->Control, true, !(what & 8))) { *err = ERROR_INVALID_ACL; return false; }
     }
     return true;
 }
-static bool sd_to_sddl_checked(const SD_ *sd, DWORD rev, DWORD what, const void *out, std::string &o)
+static bool sd_to_sddl_checked(const SD_ *sd, DWORD rev, DWORD what, const void *out, std::string &o, ULONG &slack)
 {
     if (!sd || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return false; }
     if (sd->Revision != 1) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return false; }
     DWORD err = 0;
-    if (!sd_to_sddl(sd, what, o, &err)) { tt_set_last_error(err); return false; }
+    if (!sd_to_sddl(sd, what, o, &err, slack)) { tt_set_last_error(err); return false; }
     return true;
 }
 static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorW(const SD_ *sd, DWORD rev, DWORD what, WCHAR **out, ULONG *len)
 {
     std::string o;
-    if (!sd_to_sddl_checked(sd, rev, what, out, o)) return FALSE;
+    ULONG slack = 0;
+    if (!sd_to_sddl_checked(sd, rev, what, out, o, slack)) return FALSE;
     WCHAR *w = (WCHAR *)tt_local_alloc((o.size() + 1) * 2, false);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i <= o.size(); i++) w[i] = (WCHAR)(BYTE)o.c_str()[i];
     *out = w;
-    if (len) *len = (ULONG)o.size() + 1;
+    /* Windows' size estimate, not the text: no terminator, one more per ACE, hex rights at 10 characters
+     * (Win11 26100: "" 0, "D:" 2, "D:P(A;OICI;FA;;;SY)(A;;0x1200a9;;;BU)" 41) */
+    if (len) *len = (ULONG)o.size() + slack;
     tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorA(const SD_ *sd, DWORD rev, DWORD what, char **out, ULONG *len)
 {
     std::string o;
-    if (!sd_to_sddl_checked(sd, rev, what, out, o)) return FALSE;
+    ULONG slack = 0;
+    if (!sd_to_sddl_checked(sd, rev, what, out, o, slack)) return FALSE;
     char *a = (char *)tt_local_alloc(o.size() + 1, false);
     if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(a, o.c_str(), o.size() + 1);
@@ -627,7 +635,8 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
             const BYTE *sid = (at && at + 8u <= sz && sid_valid(p + at) && at + sid_len(p + at) <= sz) ? p + at : nullptr;
             ace a = { p, sz, p[0], p[1], 0, sid };
             if (a.flags & 0x10 /* INHERITED_ACE */) { inherited.push_back(a); p += sz; continue; }
-            bool drop = false;
+            DWORD mask; memcpy(&mask, p + 4, 4);
+            bool drop = !mask;   /* an old explicit ACE that grants or denies nothing is not carried over (Win11 26100) */
             if (sid) {
                 for (ULONG k = 0; k < n && !drop; k++) {
                     int mode = entries[k].grfAccessMode;

@@ -1433,6 +1433,7 @@ static DWORD account_rid(int type)
     switch (type) {
     case 75: return 521;    /* WinAccountReadonlyControllersSid */
     case 100: return 522;   /* WinAccountCloneableControllersSid */
+    case 110: return 503;   /* WinAccountDefaultSystemManagedSid */
     case 107: return 525;   /* WinAccountProtectedUsersSid */
     case 113: return 526;   /* WinAccountKeyAdminsSid */
     case 114: return 527;   /* WinAccountEnterpriseKeyAdminsSid */

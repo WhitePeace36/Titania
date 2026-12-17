@@ -299,9 +299,10 @@ DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_p
     size_t fo, raw;
     WCHAR *full = tt_rtl_full_alloc(name, &fo, &raw);
     if (!full) return 0;
-    size_t n = wlen(full);
-    /* too small: Windows sizes the path before "." and ".." are collapsed */
-    if (n * sizeof(WCHAR) + sizeof(WCHAR) > size) { free(full); return (DWORD)((raw > n ? raw : n) * sizeof(WCHAR) + sizeof(WCHAR)); }
+    size_t n = wlen(full), need = raw > n ? raw : n;
+    /* Windows sizes the path before "." and ".." are collapsed, and needs that much room even when the result is
+     * shorter (Win11 26100: "C:\a\..\..\..\b" into 5 characters is 16, nothing written) */
+    if (need * sizeof(WCHAR) + sizeof(WCHAR) > size) { free(full); return (DWORD)(need * sizeof(WCHAR) + sizeof(WCHAR)); }
     memcpy(buf, full, (n + 1) * sizeof(WCHAR));   /* (buf may be name: everything was read) */
     free(full);
     if (file_part && fo != (size_t)-1) *file_part = buf + fo;

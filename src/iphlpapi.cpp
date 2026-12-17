@@ -226,7 +226,7 @@ std::vector<sockaddr_storage> tt_net::dns_servers()
     fclose(f);
     return out;
 }
-/* NET_LUID: IfType and NetLuidIndex (the interface index; the loopback pseudo-interface is 0 on Windows: "loopback_0") */
+/* NetLuidIndex: the interface index, 0 for the loopback pseudo-interface (Windows: "loopback_0", LUID 0x18000000000000) */
 uint64_t tt_net::luid_of(const ifc &i) { return ((uint64_t)i.iftype << 48) | ((uint64_t)(i.iftype == 24 ? 0 : i.index & 0xFFFFFF) << 24); }
 IP_GUID tt_net::guid_of(const std::string &name)   /* stable per interface name */
 {
@@ -3018,7 +3018,7 @@ static WINAPI DWORD tt_ConvertIpv4MaskToLength(ULONG mask, BYTE *len)
     uint32_t h = ntohl(mask);
     if (!h) { *len = 0; return NO_ERROR_; }
     uint32_t inv = ~h;
-    if (inv & (inv + 1u)) { *len = 0xFF; return ERR_INVALID_PARAMETER; }
+    if (inv & (inv + 1u)) return ERR_INVALID_PARAMETER;   /* *len untouched (Win11 26100; bug: 0xFF) */
     *len = (BYTE)__builtin_popcount(h);
     return NO_ERROR_;
 }

@@ -1591,7 +1591,7 @@ int main(int argc, char **argv)
         CHECK(a->AdapterName && a->AdapterName[0] == '{' && strlen(a->AdapterName) == 38);
         CHECK(a->FriendlyName && a->FriendlyName[0] && a->DnsSuffix && a->Description);
         /* Windows: the loopback pseudo-interface is NetLuidIndex 0 ("loopback_0") */
-        CHECK(a->Luid.Info.NetLuidIndex == (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK ? 0 : a->IfIndex) && a->Luid.Info.IfType == a->IfType);
+        CHECK(a->Luid.Info.NetLuidIndex == (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK ? 0u : a->IfIndex) && a->Luid.Info.IfType == a->IfType);
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) lo = a;
     }
     CHECK(adapters > 0 && lo != NULL);

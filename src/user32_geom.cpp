@@ -969,7 +969,12 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         { int n = 0; for (tt_window *o = tt_window_get((HWND)v); o; o = tt_window_get(o->owner))
             if (o == w || ++n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } }
         w->owner = (HWND)v; tt_wlhints_owner_changed(w); break;
-    case GWL_ID: w->id = v; break;
+    case GWL_ID: {
+        /* a top-level window's ID slot holds its menu: a value that is no menu fails (Win11 26100) */
+        extern bool tt_menu_valid(HMENU h);
+        if (v && !tt_is_child(w) && !tt_menu_valid((HMENU)v)) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return 0; }
+        w->id = v; break;
+    }
     case GWL_STYLE: {
         /* preserve caller's LastError across WM_STYLECHANGING / update_client / WM_STYLECHANGED */
         struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };

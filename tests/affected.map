@@ -2455,3 +2455,23 @@ src/kernel32_ext.cpp      ^(kernelext|wave_1011_go_upstream)\b
 src/cmd_exe.cpp           ^(cmdexe|wave_1011_go_upstream)\b
 src/cli_internal.h        ^(cmdexe|regexe|wave_1011_go_upstream)\b
 src/sync.cpp              ^(sync|iocp|wave_1011_go_upstream)\b
+# Wave 1007: Win11 26100 Sweep 62/64 parity
+tests/wave_1007_sweep62_64.c ^wave_1007_sweep62_64\b
+src/kernel32_vm.cpp       ^(vm|wave_1007_sweep62_64)\b
+src/ntdll_vm.cpp          ^(vm|ntdll|wave_1007_sweep62_64)\b
+src/security_aclapi.cpp   ^(security|wave_1007_sweep62_64)\b
+src/security_internal.h   ^(security|wave_1007_sweep62_64)\b
+src/security.cpp          ^(security|wave_1007_sweep62_64)\b
+src/iphlpapi.cpp          ^(iphlpapi|nsi_dns|wave_1007_sweep62_64)\b
+src/rtl.cpp               ^(rtl|wave_1007_sweep62_64)\b
+src/ws2_32_dns.cpp        ^(sockrobust|wave_1007_sweep62_64)\b
+src/menu.cpp              ^(user32ext|wave_1007_sweep62_64)\b
+src/user32_geom.cpp       ^(window|wave_1007_sweep62_64)\b
+src/nls.cpp               ^(kernelext|codepage|wave_1007_sweep62_64)\b
+src/kernel32.cpp          ^(codepage|codepage_utf8|wave_1007_sweep62_64)\b
+src/kernel32_ext.cpp      ^(kernelext|wave_952|wave_1007_sweep62_64)\b
+src/profile.cpp           ^(compat|kernelext|wave_906|wave_1007_sweep62_64)\b
+src/process_env.cpp       ^(process|wave_1007_sweep62_64)\b
+src/rtl_path.cpp          ^(files|rtl|wave_1007_sweep62_64)\b
+src/file_path.cpp         ^(wave_906|wave_1007_sweep62_64)\b
+src/atom.cpp              ^(atom|wave_1007_sweep62_64)\b

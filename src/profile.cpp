@@ -313,6 +313,7 @@ static DWORD copy_names(const std::vector<ws> &items, ws *out, DWORD size)
         DWORD n = (DWORD)s.size() + 1;
         if (n >= room) {
             *out += s.substr(0, room - 1); *out += u'\0'; *out += u'\0';
+            tt_set_last_error(234);   /* ERROR_MORE_DATA (Win11 26100) */
             return size - 2;
         }
         *out += s; *out += u'\0';
@@ -335,7 +336,7 @@ static DWORD copy_keys(const std::vector<ws> &items, ws *out, DWORD size)
         len -= (DWORD)c.size() + 1;
         if (len < 2) break;
     }
-    if (len <= 1) { if (!out->empty()) out->back() = u'\0'; *out += u'\0'; out->resize(size); return size - 2; }
+    if (len <= 1) { if (!out->empty()) out->back() = u'\0'; *out += u'\0'; out->resize(size); tt_set_last_error(234 /* ERROR_MORE_DATA */); return size - 2; }
     DWORD r = size - len;
     *out += u'\0';
     return r;
@@ -591,10 +592,10 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
     if (!key) {   /* the keys; a line without '=' is no key */
         std::vector<ws> keys;
         if (b >= 0) for (int i = b; i < e; i++) if (f.lines[i].kind == 2 && f.lines[i].has_eq) keys.push_back(f.lines[i].name);
-        if (b < 0) { out->assign(size >= 2 ? 2 : size, u'\0'); return 0; }
-        return copy_keys(keys, out, size);
+        if (b >= 0) return copy_keys(keys, out, size);
+        /* no such section: the default, as for a missing key (Win11 26100) */
     }
-    if (b >= 0) for (int i = b; i < e; i++)
+    if (key && b >= 0) for (int i = b; i < e; i++)
         if (f.lines[i].kind == 2 && f.lines[i].has_eq && ieq(f.lines[i].name, *key)) {
             ws v = unquote(f.lines[i].value);
             tt_set_last_error(size <= v.size() + 1 ? 234 /* ERROR_MORE_DATA */ : 0);
@@ -829,6 +830,7 @@ static WINAPI BOOL tt_WritePrivateProfileSectionW(LPCWSTR sec, LPCWSTR list, LPC
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionNamesW(LPWSTR buf, DWORD size, LPCWSTR file)
 {
+    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11 26100 */
     if (!buf) return 0;
     ws out; DWORD r = get_string(nullptr, nullptr, nullptr, &out, size, file ? from_w(file) : u"win.ini");
     put_w(out, buf);
@@ -930,6 +932,7 @@ static WINAPI BOOL tt_WritePrivateProfileSectionA(LPCSTR sec, LPCSTR list, LPCST
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionNamesA(LPSTR buf, DWORD size, LPCSTR file)
 {
+    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11 26100 */
     if (!buf) return 0;
     ws out; DWORD r = get_string(nullptr, nullptr, nullptr, &out, a_size(size), file ? from_a(file) : u"win.ini");
     return put_a(out, r, buf, size, true);

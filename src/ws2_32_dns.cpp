@@ -575,14 +575,13 @@ static WINAPI int tt_inet_pton(int af, const char *src, void *dst)
     NTSTATUS st = af == AF_INET ? tt_ipv4_parse_a(src, true, &t, (uint32_t *)dst) : tt_ipv6_parse_a(src, &t, dst);
     return !st && t && !*t;
 }
-#define WS_STATUS_INVALID_PARAMETER 0xC000000D   /* what Windows 8+ leaves in WSAGetLastError for these */
 /* Windows' text (RtlIpv4/6AddressToStringEx): IPv6 with ISATAP and IPv4-compatible/mapped tails as
  * Windows writes them (bug: glibc's forms, e.g. ::5efe:102:304 for ISATAP). NULL or too small output:
- * NULL with STATUS_INVALID_PARAMETER and nothing written. */
+ * NULL with WSAEINVAL (Win11 26100; Windows 8 left STATUS_INVALID_PARAMETER) and nothing written. */
 static int ntop_text(int af, const void *src, char *b /* 64 */)
 {
     if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
-    if (!src || !user_readable(src, af == AF_INET ? 4 : 16)) { set_wsa(WS_STATUS_INVALID_PARAMETER); return -1; }
+    if (!src || !user_readable(src, af == AF_INET ? 4 : 16)) { set_wsa(WSAEINVAL); return -1; }
     if (af == AF_INET) { const BYTE *a = (const BYTE *)src; return snprintf(b, 64, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]); }
     return tt_ipv6_format(src, 0, 0, b);
 }
@@ -591,7 +590,7 @@ static WINAPI const char *tt_inet_ntop(int af, const void *src, char *dst, size_
     char b[64];
     int l = ntop_text(af, src, b);
     if (l < 0) return nullptr;
-    if (!dst || n < (size_t)l + 1 || !user_writable(dst, (size_t)l + 1)) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
+    if (!dst || n < (size_t)l + 1 || !user_writable(dst, (size_t)l + 1)) { set_wsa(WSAEINVAL); return nullptr; }
     memcpy(dst, b, (size_t)l + 1);
     return dst;
 }
@@ -611,7 +610,7 @@ static WINAPI LPCWSTR tt_InetNtopW(int af, const void *src, LPWSTR dst, size_t n
     char b[64];
     int l = ntop_text(af, src, b);
     if (l < 0) return nullptr;
-    if (!dst || n < (size_t)l + 1 || !user_writable(dst, ((size_t)l + 1) * sizeof(WCHAR))) { set_wsa(WS_STATUS_INVALID_PARAMETER); return nullptr; }
+    if (!dst || n < (size_t)l + 1 || !user_writable(dst, ((size_t)l + 1) * sizeof(WCHAR))) { set_wsa(WSAEINVAL); return nullptr; }
     for (int i = 0; i <= l; i++) dst[i] = (WCHAR)(unsigned char)b[i];
     return dst;
 }

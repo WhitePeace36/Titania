@@ -2167,7 +2167,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     vm_change changed_;   /* (when it returns) */
     *err = 0;
     if (!size || size > tt_max_app_address() + 1) { *err = (ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */
-    const SIZE_T bytes = size;
+    SIZE_T bytes = size;
     size = (size + 0xFFF) & ~0xFFFul;
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
      * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
@@ -2188,8 +2188,15 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         ((type & 0x01000000u) && (type != 0x01000000u || !addr))) {
         *err = ERROR_INVALID_PARAMETER; return NULL;
     }
-    /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation */
-    if ((type & 0x200000) && !(type & MEM_RESERVE)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+    /* MEM_RESET takes only the whole pages inside the range (Windows rounds it inward; none: ERROR_INVALID_ADDRESS) */
+    if (type == MEM_RESET) {
+        uintptr_t s = ((uintptr_t)addr + 0xFFF) & ~(uintptr_t)0xFFF, e = ((uintptr_t)addr + bytes) & ~(uintptr_t)0xFFF;
+        if (e <= s) { *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
+        addr = (void *)s; bytes = size = e - s;
+    }
+    /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation; under WoW64 a MEM_COMMIT without an address
+     * is one too (Win11 26100: x86 VirtualAlloc(NULL, MEM_COMMIT | MEM_WRITE_WATCH) succeeds, x64 fails) */
+    if ((type & 0x200000) && !(type & MEM_RESERVE) && (TT_64 || addr)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* MEM_LARGE_PAGES (0x20000000): with MEM_PHYSICAL allows MEM_RESERVE[|MEM_COMMIT] and 64 KiB alignment;
      * without MEM_PHYSICAL requires MEM_RESERVE|MEM_COMMIT, 2 MiB alignment, and SeLockMemoryPrivilege. */
     if (type & MEM_LARGE_PAGES) {

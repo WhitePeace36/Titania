@@ -301,7 +301,7 @@ static void test_file_and_volume(void)
     char tmpdir[MAX_PATH], tfn[MAX_PATH];
     GetTempPathA(MAX_PATH, tmpdir);
     UINT u = GetTempFileNameA(tmpdir, "w96", 1, tfn);
-    CHECK(u == 1 && strstr(tfn, "w960001.tmp") != NULL, "GetTempFileNameA got '%s' u=%u", tfn, u);
+    CHECK(u == 1 && strstr(tfn, "\\w961.tmp") != NULL, "GetTempFileNameA got '%s' u=%u", tfn, u);
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     pGetDiskSpaceInformationW_t pGDSI = (pGetDiskSpaceInformationW_t)(void *)GetProcAddress(k32, "GetDiskSpaceInformationW");

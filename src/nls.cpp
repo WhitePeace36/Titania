@@ -1125,11 +1125,23 @@ void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
     if (strip && !any) for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) if (is_special(s[i])) { any = true; break; }
     if (!any) { p.s = s; p.n = n; return; }
     if (n < 0) n = (int)tt_wcslen(s);
-    WCHAR *out = n <= 256 ? p.sbuf : (p.heap.resize((size_t)n), p.heap.data());
+    size_t cap = (size_t)n * (fold && (flags & NORM_IGNOREWIDTH) ? 3 : 1);   /* a ligature becomes up to 3 letters */
+    WCHAR *out = cap <= 256 ? p.sbuf : (p.heap.resize(cap), p.heap.data());
     int o = 0;
     for (int i = 0; i < n; i++) {
         WCHAR c = fold ? fold_char(flags, s[i]) : s[i];
         if (strip && is_special(c)) continue;
+        if (fold) {
+            /* the kind of kana is left to the width weights (katakana first, as Windows), not ICU's tertiary order
+             * (Win11 26100: U+30AB < U+304B with NORM_IGNOREWIDTH) */
+            if (c >= 0x30A1 && c <= 0x30F6) c = (WCHAR)(c - 0x60);
+            /* NORM_IGNOREWIDTH: a Latin ligature is its letters (Win11 26100: U+FB01 == "fi") */
+            if ((flags & NORM_IGNOREWIDTH) && c >= 0xFB00 && c <= 0xFB06) {
+                static const char16_t lig[7][4] = { u"ff", u"fi", u"fl", u"ffi", u"ffl", u"\u017Ft", u"st" };
+                for (const char16_t *q = lig[c - 0xFB00]; *q; q++) out[o++] = (WCHAR)*q;
+                continue;
+            }
+        }
         out[o++] = c;
     }
     p.s = out; p.n = o;
@@ -1517,10 +1529,12 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     default:
         tt_set_last_error(ERROR_INVALID_FLAGS); return 0;
     }
-    if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE */
-        UErrorCode e = U_ZERO_ERROR; std::vector<UChar> t(r.size() * 3 + 4);
-        int32_t n = u_strToTitle(t.data(), (int32_t)t.size(), (const UChar *)r.data(), (int32_t)r.size(), nullptr, L->icu, &e);
-        if (U_SUCCESS(e)) r.assign((const char16_t *)t.data(), (size_t)n);
+    if (casef == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {      /* LCMAP_TITLECASE; the invariant locale leaves the text (Win11 26100) */
+        if (!L->invariant) {
+            UErrorCode e = U_ZERO_ERROR; std::vector<UChar> t(r.size() * 3 + 4);
+            int32_t n = u_strToTitle(t.data(), (int32_t)t.size(), (const UChar *)r.data(), (int32_t)r.size(), nullptr, L->icu, &e);
+            if (U_SUCCESS(e)) r.assign((const char16_t *)t.data(), (size_t)n);
+        }
     } else if (casef) case_map((flags & LCMAP_LINGUISTIC_CASING) ? L : nullptr, casef == LCMAP_UPPERCASE, (WCHAR *)r.data(), (int)r.size());
     if (flags & LCMAP_BYTEREV) for (auto &c : r) c = (char16_t)((c >> 8) | (c << 8));
     return put_out(r, d, dl);
@@ -1756,8 +1770,7 @@ static WINAPI int tt_CompareStringEx(const WCHAR *loc, DWORD flags, const WCHAR 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (!validate_compare(flags)) return 0;
-    const tt_nls_locale *l = name_or_transient(loc);
+    const tt_nls_locale *l = name_or_transient(loc);   /* the locale before the flags (Win11 26100) */
     return l ? tt_nls_compare(l, flags, a, la, b, lb) : 0;
 }
 static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)

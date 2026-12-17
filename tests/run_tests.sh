@@ -2281,6 +2281,7 @@ run "wave_1013_sweep67_68 (Wave 1013: Win11 26100 Sweep 67/68 parity: usp10, cer
 run "wave_1012_audit15_18 (Wave 1012: Deep Audits #15-#18: cross-process KMT fences, D3D10 effect cbuffer upload + SO GS, WWSAPI char-ref/dup attrs, dmusic SMF, WinRT out zeroing, setupapi dynamic strings, ReleaseStgMedium)" "WAVE_1012 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1012_audit15_18.exe
 run "wave_1006_trap_seh (Wave 1006: Win11 26100 trap parity: far unwind saves, raise XSTATE contexts, noncontinuable, RtlCaptureContext, exceptions through qsort, VEH stack depth)" "WAVE_1006 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1006_trap_seh.exe
 run "wave_1011_go_upstream (Wave 1011: Go 1.27.5 stdlib parity: CancelIoEx on synchronous pipe I/O, WSASend with 1025 buffers, FileLinkInformation(Ex), FileReplaceCompletionInformation, OBJ_DONT_REPARSE, rooted links, C:name, mklink)" "WAVE_1011 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1011_go_upstream.exe
+run "wave_1007_sweep62_64 (Wave 1007: Win11 26100 Sweep 62/64 parity: MEM_RESET/write watch, SDDL length, SetEntriesInAcl, well-known SIDs, IP helpers, GWLP_ID, NLS, date/time flags, zone rules, temp names, env, profile, full path, atoms)" "WAVE_1007 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1007_sweep62_64.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

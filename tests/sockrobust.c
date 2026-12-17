@@ -884,8 +884,8 @@ static void address_text(void)
     /* inet_ntop: NULL or short output fails without writing (bug: a short buffer was written) */
     memset(buf, 'x', sizeof buf);
     WSASetLastError(0);
-    CHECK(inet_ntop(AF_INET, &v4, buf, 7) == NULL && WSAGetLastError() == (int)0xC000000D && buf[0] == 'x');
-    CHECK(inet_ntop(AF_INET, &v4, null_ptr, 64) == NULL && WSAGetLastError() == (int)0xC000000D);
+    CHECK(inet_ntop(AF_INET, &v4, buf, 7) == NULL && WSAGetLastError() == WSAEINVAL && buf[0] == 'x');
+    CHECK(inet_ntop(AF_INET, &v4, null_ptr, 64) == NULL && WSAGetLastError() == WSAEINVAL);
     CHECK(inet_ntop(AF_INET, &v4, buf, 8) == buf && !strcmp(buf, "1.2.3.4"));
     CHECK(inet_ntop(12345, &v4, buf, sizeof buf) == NULL && WSAGetLastError() == WSAEAFNOSUPPORT);
     wbuf[0] = 'x';
@@ -947,7 +947,7 @@ static void address_text_windows(void)
         CHECK(InetNtopW(AF_INET6, (void *)nt[i].w, wbuf, 64) == wbuf && wbuf[0] == (WCHAR)nt[i].s[0] && wcslen(wbuf) == strlen(nt[i].s));
         if (strcmp(buf, nt[i].s)) printf("inet_ntop %d: %s, want %s\n", i, buf, nt[i].s);
     }
-    CHECK(inet_ntop(AF_INET6, (void *)nt[0].w, buf, strlen(nt[0].s)) == NULL && WSAGetLastError() == (int)0xC000000D);
+    CHECK(inet_ntop(AF_INET6, (void *)nt[0].w, buf, strlen(nt[0].s)) == NULL && WSAGetLastError() == WSAEINVAL);
     CHECK(inet_ntop(AF_INET6, (void *)nt[0].w, buf, strlen(nt[0].s) + 1) == buf);
 
     /* WSAStringToAddress: ports never 0, hex/octal allowed, the sockaddr zeroed and partly filled on failure */
