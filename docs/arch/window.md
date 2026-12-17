@@ -152,7 +152,9 @@
   CloseClipboard), the only clipboard of processes without a Wayland window (CEF/CoherentUI hosts, headless workers):
   the text of someone else's selection is mirrored there by a worker thread of the process that got it (1 s read
   timeout, never over a newer copy; a selection without text withdraws the mirror), tagged so that a process that got
-  the same or a newer selection itself keeps its own; an import never takes the Wayland selection. Without a seat the
+  the same or a newer selection itself keeps its own; an import never takes the Wayland selection. A selection event with the
+  MIME types and text of the foreign selection a process has (compositors send it again at every keyboard focus) is no
+  change: a copy made since in a window-less process stays, here and in /dev/shm (the bridge compares the text). Without a seat the
   clipboard stays inside the process (and /dev/shm). Tests with a native client: `tests/wlpeer.c`, `tests/clipnative.sh` (Weston's
   `--fake-seat`).
 - **OLE drag and drop** (`src/oledrag.cpp`): Wayland drags over a window with a registered

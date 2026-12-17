@@ -3325,3 +3325,7 @@ tests/wave_1117_sweep90_u32_mdi_dlg.c ^wave_1117_sweep90_u32_mdi_dlg\b
 src/controls.cpp          ^(user32ext|user32_585|codepage|wlhints|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
 src/menu.cpp              ^(user32ext|nonclient|user32_585|wave_1015_sweep69_70|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
 src/stdctrls.cpp          ^(user32ext|dialog|wave_1040_sweep81_82|wave_1117_sweep90_u32_mdi_dlg)\b
+# wave_1116: BDO clipboard (focus re-send of the unchanged selection vs a window-less copy; text synthesis) + GetKeyNameText scan 0x7F
+tests/wave_1116_bdo_clip_kbd.c ^wave_1116_bdo_clip_kbd\b
+src/clipboard.cpp         ^(clipboard|wave_1053_clip_shm_bridge|wave_1116_bdo_clip_kbd)\b
+src/user32_input.cpp      ^(keyboard|wave_1116_bdo_clip_kbd)\b

@@ -91,6 +91,24 @@ P unmap; P map; P "set image/png=$D/png"
 T focus
 H none "the mirrored text outlived a native selection without text"
 
+# ---- the selection the compositor sends again with every focus is no new copy: a later copy of a window-less process
+# (/dev/shm only, as BDO's CoherentUI_Host) stays, here and in /dev/shm; a new native copy with the same types wins ----
+P unmap; P map
+printf 'resent 1116' >"$D/r1.txt"; P "set text/plain;charset=utf-8=$D/r1.txt"
+T focus
+T "text resent 1116"
+env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server $TT wave_1053_clip_shm_bridge.exe copy2 || fail "window-less copy"
+T "text child 1053 $(printf '\xc3\xa9')"
+P unmap; P map
+T focus
+T "text child 1053 $(printf '\xc3\xa9')"
+printf 'child 1053 \xc3\xa9' >"$D/child.want"
+H "$(winpath "$D/child.want")" "the resent native selection was mirrored over a newer window-less copy"
+P unmap; P map
+printf 'resent 1116 new' >"$D/r2.txt"; P "set text/plain;charset=utf-8=$D/r2.txt"
+T focus
+T "text resent 1116 new"
+
 # ---- last writer wins: a queued set loses to a newer copy; a queued empty does not wipe another's ----
 P unmap; P map
 T bg

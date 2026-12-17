@@ -505,7 +505,8 @@ static void test_key_names(void)
     WCHAR b[8] = L"zzzzzzz";
     CHECK(GetKeyNameTextW(0x0E << 16, b, 3) == 2 && !wcscmp(b, L"Ba"));   /* truncated */
     CHECK(GetKeyNameTextW(0x0E << 16, b, 0) == 0);
-    CHECK(GetKeyNameTextW(0x7F << 16, b, 8) == 0 && b[0] == 0);           /* no such key */
+    CHECK(GetKeyNameTextW(0x00 << 16, b, 8) == 0 && b[0] == 0);           /* no such key (Win11 26100 oracle) */
+    CHECK(GetKeyNameTextW(0x7F << 16, b, 8) == 3 && !wcscmp(b, L"F16"));  /* Win11 26100 kbdus names 0x7F */
     char a[16];
     CHECK(GetKeyNameTextA(0x1C << 16, a, 16) == 5 && !strcmp(a, "Enter"));
     ActivateKeyboardLayout(DE, 0);

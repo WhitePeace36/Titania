@@ -23,7 +23,8 @@
  *    a newer selection of another program made meanwhile wins and the queued one is dropped.
  *  - Titania processes share it through /dev/shm too (sync_shm_clip), the only clipboard of a process without
  *    a Wayland window; someone else's text is mirrored there (the bridge, a worker thread). Without a Wayland
- *    seat (headless) that is all.
+ *    seat (headless) that is all. The selection a compositor sends again with every focus is no change when its MIME
+ *    types and text are those of the foreign selection we have (check_resend): a window-less process's copy since stays.
  */
 #include "user.h"
 #include "xwindow.h"
@@ -922,6 +923,39 @@ DWORD bridged_clip_seq, foreign_clip_seq;   /* last mirrored generation; last fo
 uint32_t bridged_shm_seq;         /* its SHM seq while it may still be current, else 0 */
 DWORD bridge_s0_for; uint32_t bridge_s0;           /* the SHM seq when the bridge first saw that generation */
 std::string bridge_text; DWORD bridge_text_seq;   /* CF_UNICODETEXT GetClipboardData already read */
+/* The compositor sends the selection again with every keyboard focus. One with the MIME types of the foreign selection
+ * we have waits for the bridge to compare its text (resend_*): the same text is no change, so a copy made since in a
+ * window-less Titania process (/dev/shm only: BDO's CoherentUI_Host) is neither replaced here nor overwritten by the
+ * mirror. foreign_text_hash: that selection's text as read (0: not read, or a copy of ours since). */
+size_t foreign_text_hash; bool resend_pending; unsigned resend_gen; std::vector<std::string> resend_mimes;
+size_t text_hash(const std::string &b) { size_t h = std::hash<std::string>()(b); return h ? h : 1; }
+HWND offer_locked(const std::vector<std::string> &mimes);
+void offer_told(HWND old);
+/* bridge worker. shortcut: the same text copied again elsewhere while we had no focus is taken for the resend (no
+ * wl_data_device event tells them apart); ext-data-control would, where the compositor offers it. */
+void check_resend()
+{
+    std::vector<std::string> mimes;
+    std::string mime, b;
+    unsigned gen;
+    size_t want;
+    {
+        tt::ScopedLock l(clip_lock);
+        if (!resend_pending) return;
+        mimes = resend_mimes; gen = resend_gen; want = foreign_text_hash;
+    }
+    for (const std::string &m : mimes) if (better_text(mime, m)) mime = m;
+    bool same = !mime.empty() && tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20) && text_hash(b) == want;
+    HWND old;
+    {
+        tt::ScopedLock l(clip_lock);
+        if (!resend_pending || resend_gen != gen) return;   /* a newer selection event decides */
+        resend_pending = false;
+        if (same) return;
+        old = offer_locked(mimes);   /* new (or unreadable): someone else's selection after all */
+    }
+    offer_told(old);
+}
 ShmBuf bridge_blob(int64_t ns, const std::string *text)
 {
     ShmBuf out;
@@ -938,6 +972,7 @@ ShmBuf bridge_blob(int64_t ns, const std::string *text)
 void *bridge_worker(void *)
 {
     for (;;) {
+        check_resend();
         DWORD seq;
         int64_t ns;
         uint32_t mine, s0 = 0;
@@ -962,12 +997,13 @@ void *bridge_worker(void *)
             if (!mime.empty() && bridge_text_seq == seq) text = std::move(given);
         }
         bool retry = false;   /* the read failed: GetClipboardData's may still bring the text */
+        size_t read_hash = 0;
         if (!mime.empty()) {
             if (!have_s0) s0 = peek_shm_seq();   /* before the read: a copy anyone makes meanwhile is newer */
             std::string b;
             if (text.empty()) {
                 /* 4 MiB of UTF-8 (at most 16 MiB as CRLF UTF-16): no huge allocation for a copy nobody may paste */
-                if (tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20)) text = import_bytes(CF_UNICODETEXT, mime, b);
+                if (tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20)) { read_hash = text_hash(b); text = import_bytes(CF_UNICODETEXT, mime, b); }
                 else retry = true;
             }
             if (text.size() <= 2 || text.size() > 32u * 1024u * 1024u) text.clear();
@@ -987,6 +1023,7 @@ void *bridge_worker(void *)
         if (pub) advance_local_shm_seq(pub);
         bridged_shm_seq = text.empty() ? 0 : pub;   /* a withdrawal, or a write of someone else's: no mirror left */
         if (clip_seq != seq) continue;
+        if (read_hash) foreign_text_hash = read_hash;
         if (!retry) bridged_clip_seq = seq;
         if (!mime.empty()) { bridge_s0_for = seq; bridge_s0 = pub ? pub : s0; }   /* our withdrawal is no newer copy */
     }
@@ -1036,6 +1073,7 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
         global_free(h);
         return nullptr;
     }
+    if (fmt == CF_UNICODETEXT && foreign_clip_seq == seq) foreign_text_hash = text_hash(b);
     clip_entry *e = find(fmt);
     if (!e) {
         global_free(h);
@@ -1337,29 +1375,51 @@ void tt_clip_write_async(int fd, const std::string &bytes)
     pthread_attr_destroy(&a);
 }
 
-/* event thread: someone else's selection (empty: none). Applied by the next clipboard call. */
+namespace {
+/* clip_lock held: someone else's selection (empty: none) replaces ours, applied by the next clipboard call;
+ * returns the owner offer_told tells */
+HWND offer_locked(const std::vector<std::string> &mimes)
+{
+    foreign_pending = true;
+    foreign_mimes = mimes;
+    clip_seq++;
+    foreign_clip_seq = clip_seq;
+    foreign_text_hash = 0;   /* until its text is read */
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    foreign_ns = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    bool text = false;
+    for (const std::string &m : mimes) text |= is_text_mime(m);
+    if (text || bridged_shm_seq || bridge_running) bridge_kick_locked();   /* something to mirror or to withdraw */
+    /* the owner learns at once that someone else emptied the clipboard (OleIsCurrentClipboard, editors that
+     * drop their delayed data); it stayed the owner until the next clipboard call in this process */
+    HWND old = clip_owner;
+    clip_owner = nullptr; clip_owner_thread = nullptr;
+    return old;
+}
+void offer_told(HWND old)
+{
+    if (old && tt_window_get(old)) tt_post_native(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
+    notify_listeners();
+}
+}   // namespace
+/* event thread: someone else's selection (empty: none) */
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes)
 {
     HWND old;
     {
         tt::ScopedLock l(clip_lock);
-        foreign_pending = true;
-        foreign_mimes = mimes;
-        clip_seq++;
-        foreign_clip_seq = clip_seq;
-        struct timespec ts{};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        foreign_ns = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-        bool text = false;
-        for (const std::string &m : mimes) text |= is_text_mime(m);
-        if (text || bridged_shm_seq || bridge_running) bridge_kick_locked();   /* something to mirror or to withdraw */
-        /* the owner learns at once that someone else emptied the clipboard (OleIsCurrentClipboard, editors that
-         * drop their delayed data); it stayed the owner until the next clipboard call in this process */
-        old = clip_owner;
-        clip_owner = nullptr; clip_owner_thread = nullptr;
+        resend_gen++;
+        resend_pending = foreign_text_hash && !mimes.empty() && mimes == foreign_mimes;
+        if (resend_pending) {   /* check_resend decides (without a worker: a new selection, as before) */
+            resend_mimes = mimes;
+            bridge_kick_locked();
+            if (bridge_running) return;
+            resend_pending = false;
+        }
+        old = offer_locked(mimes);
     }
-    if (old && tt_window_get(old)) tt_post_native(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
-    notify_listeners();
+    offer_told(old);
 }
 /* event thread: our selection was replaced while we could not see by whom (no keyboard focus, so no
  * selection event): the clipboard is someone else's and empty here until the focus brings their offer;
@@ -1468,6 +1528,7 @@ static WINAPI BOOL tt_CloseClipboard(void)
             for (export_item &x : exports) mimes.push_back(x.mime);
             pub_gen = __atomic_add_fetch(&local_pub_gen, 1, __ATOMIC_ACQ_REL);
             shm_blob = serialize_clip_shm();
+            foreign_text_hash = 0; resend_pending = false;   /* ours is newer than any repeated selection */
         }
     }
     if (changed) {

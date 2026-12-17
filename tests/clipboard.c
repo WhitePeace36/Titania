@@ -599,6 +599,15 @@ static void native_newer(int destroy_before, const char *text)
     CHECK(text_is(want));
     CHECK(CloseClipboard());
 }
+/* the clipboard holds this text (after the bridge had time to decide on a repeated selection) */
+static void native_text(const char *text)
+{
+    WCHAR want[64]; MultiByteToWideChar(CP_UTF8, 0, text, -1, want, 64);
+    pump_for(500);
+    CHECK(OpenClipboard(cur_win));
+    CHECK(text_is(want));
+    CHECK(CloseClipboard());
+}
 static void wait_format(UINT f) { DWORD end = GetTickCount() + 4000; while ((int)(end - GetTickCount()) > 0 && !IsClipboardFormatAvailable(f)) { MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT); pump(); } }
 static void native_drip(void)
 {
@@ -714,6 +723,7 @@ static int native(void)
             else if (!strcmp(line, "bgempty")) native_bgempty();
             else if (!strcmp(line, "lost")) native_lost(destroy_before);
             else if (!strcmp(line, "newer")) native_newer(destroy_before, arg ? arg : "");
+            else if (!strcmp(line, "text")) native_text(arg ? arg : "");
             else if (!strcmp(line, "drip")) native_drip();
             else if (!strcmp(line, "bomb")) native_bomb();
             else if (!strcmp(line, "uris")) native_uris(arg ? arg : "");
