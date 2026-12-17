@@ -756,7 +756,7 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *gen, int *w, int *h, i
 void tt_cursoricon_set_shape(int idc);
 uint64_t tt_cursoricon_epoch(void);
 uint64_t tt_cursoricon_gen(HCURSOR c);
-HCURSOR tt_set_cursor_internal(HCURSOR c);
+HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply);
 static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_internal gave the compositor last */
 static bool cursor_applied_visible;
 static uint64_t cursor_applied_gen;
@@ -784,7 +784,7 @@ static void cursor_reapply_run(void *)
     cursor_applied = (HCURSOR)(intptr_t)-1;
     cursor_applied_gen = 0;
     cursor_applied_epoch = 0;
-    if (!tt_xembed_pointer_inside()) tt_set_cursor_internal(current_cursor);
+    if (!tt_xembed_pointer_inside()) tt_set_cursor_internal(current_cursor, true);
 }
 void tt_user_cursor_reapply(void)
 {
@@ -795,14 +795,16 @@ void tt_user_cursor_reapply(void)
     if (!w) w = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED));
     if (!w || !tt_post_thread_call(w->thread, cursor_reapply_run, NULL)) cursor_reapply_run(NULL);
 }
-HCURSOR tt_set_cursor_internal(HCURSOR c)
+HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply)
 {
     HCURSOR o = current_cursor;
-    current_cursor = c;
-    if ((uintptr_t)c < 0x10000) __atomic_store_n(&current_cursor_gen, 0, __ATOMIC_RELAXED);
-    else if (uint64_t ep = tt_cursoricon_epoch(); c != o || ep != current_cursor_gen_epoch) {   /* epoch: no destroy since */
-        current_cursor_gen_epoch = ep;
-        __atomic_store_n(&current_cursor_gen, tt_cursoricon_gen(c), __ATOMIC_RELAXED);
+    if (!reapply) {
+        current_cursor = c;
+        if ((uintptr_t)c < 0x10000) __atomic_store_n(&current_cursor_gen, 0, __ATOMIC_RELAXED);
+        else if (uint64_t ep = tt_cursoricon_epoch(); c != o || ep != current_cursor_gen_epoch) {   /* epoch: no destroy since */
+            current_cursor_gen_epoch = ep;
+            __atomic_store_n(&current_cursor_gen, tt_cursoricon_gen(c), __ATOMIC_RELAXED);
+        }
     }
     if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
         tt_xembed_cursor((show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
@@ -811,7 +813,8 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
     HCURSOR &applied = cursor_applied;
     bool &applied_visible = cursor_applied_visible;
     bool visible = !(show_cursor_count < 0 || !c);
-    bool is_custom = visible && (uintptr_t)c >= 0x10000;
+    bool is_custom = visible && (uintptr_t)c >= 0x10000 &&
+                     (!reapply || tt_cursoricon_gen(c) == __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED));
     uint64_t epoch = is_custom ? tt_cursoricon_epoch() : 0;
     if (c == applied && visible == applied_visible) {
         if (!is_custom || epoch == cursor_applied_epoch) return o;
@@ -844,7 +847,7 @@ static WINAPI HCURSOR tt_GetCursor(void) { return current_cursor; }
 static WINAPI int tt_ShowCursor(BOOL show)
 {
     show_cursor_count += show ? 1 : -1;
-    tt_set_cursor_internal(current_cursor);
+    tt_set_cursor_internal(current_cursor, true);
     return show_cursor_count;
 }
 typedef struct { DWORD cbSize, flags; HCURSOR hCursor; POINT ptScreenPos; } CURSORINFO;

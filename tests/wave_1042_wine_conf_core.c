@@ -418,9 +418,11 @@ static void test_set_cursor(void)
     SetCursor(c);
     ok(!DestroyCursor(c), "DestroyCursor(active) once more");
     HICON n = icon_1x1(0xFF405060, FALSE);
+    ShowCursor(FALSE); ShowCursor(TRUE);   /* reapply must not adopt the reused slot as the active cursor */
     SetLastError(0xdeadbeef);
     ok(n && DestroyIcon(n) && !alive(n), "a new icon (slot of the dead cursor) is destroyed: %lu", GetLastError());
     n = icon_1x1(0xFF405060, FALSE);
+    ShowCursor(FALSE); ShowCursor(TRUE);
     ok(n && SetCursor(arrow) == NULL && GetCursor() == arrow, "SetCursor: the dead cursor, not the new icon");
     DestroyIcon(n);
     /* an active shared cursor: DestroyCursor leaves it and says TRUE */

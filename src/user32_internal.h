@@ -261,7 +261,7 @@ extern pthread_mutex_t tt_wrgn_lock;
 extern void tt_gl_window_destroyed(HWND, bool);
 extern void tt_gdi_window_destroyed(tt_window *);
 extern bool tt_gdi_erase_background(HWND, HDC);
-extern HCURSOR tt_set_cursor_internal(HCURSOR c);
+extern HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply = false);
 extern bool tt_vk_window_has_wayland_surface(HWND);
 extern "C" const void *tt_builtin_thunk_target(const void *p);
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC 100 ns timestamp (0 XMM spills) */

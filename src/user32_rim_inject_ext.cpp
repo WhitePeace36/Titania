@@ -2518,7 +2518,7 @@ static WINAPI BOOL tt_ShowSystemCursor(BOOL bShow)
     if (prev_hidden != want_hidden) {
         /* Apply only our own +/-1 delta so application ShowCursor() refcounts are preserved. */
         tt_user32::show_cursor_count += want_hidden ? -1 : 1;
-        tt_set_cursor_internal(tt_user32::current_cursor);
+        tt_set_cursor_internal(tt_user32::current_cursor, true);
     }
     return TRUE;
 }
