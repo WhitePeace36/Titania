@@ -28,14 +28,29 @@ namespace {
 uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
+/* a NUL-terminated name of at most 1023 bytes, read in blocks up to cbCabinet (bug: one read per
+   byte, two FDI callbacks each); a cabinet shorter than its cbCabinet falls back to single bytes */
 bool read_sz(tt_cab &c, uint64_t &off, std::string &out)
 {
     out.clear();
-    for (int i = 0; i < 1024; i++) {
-        char ch;
-        if (!c.read(off++, &ch, 1)) return false;
-        if (!ch) return true;
-        out += ch;
+    char buf[256];
+    bool bytewise = false;
+    while (out.size() < 1024) {
+        size_t n = bytewise || c.size <= off ? 1 : (size_t)std::min<uint64_t>(sizeof buf, c.size - off);
+        if (!c.read(off, buf, n)) {
+            if (n == 1) return false;
+            bytewise = true;
+            continue;
+        }
+        if (const char *z = (const char *)memchr(buf, 0, n)) {
+            size_t len = (size_t)(z - buf);
+            if (out.size() + len >= 1024) return false;
+            out.append(buf, len);
+            off += len + 1;
+            return true;
+        }
+        out.append(buf, n);
+        off += n;
     }
     return false;
 }

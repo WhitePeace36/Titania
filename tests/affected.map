@@ -2282,3 +2282,7 @@ src/ntdll.cpp             ^(ntdll|files|wave_1001_sweep53_54)\b
 src/file_map.cpp          ^(vm|lmdb_env_poe2|wave_1001_sweep53_54)\b
 src/file_path.cpp         ^(files|wave_1001_sweep53_54)\b
 src/share.cpp             ^(files|ntdll|wave_1001_sweep53_54)\b
+tests/wave_1002_ntlm_cab.c ^wave_1002_ntlm_cab\b
+src/cab.cpp               ^(wave_1002_ntlm_cab|wave_1000|msi)\b
+src/schannel.cpp          ^(wave_1002_ntlm_cab|wave_852|wave_915)\b
+src/http.cpp              ^(winhttpws|winhttp|wininet)\b

@@ -1825,11 +1825,13 @@ bool tt_http_worker::post(std::function<void()> f)
     if (!need_sched) return true;
     if (schedule_worker(this)) return true;
 
+    /* Our job is the front: the queue is empty whenever the strand is free. Jobs other threads posted
+       meanwhile saw running and were promised a run (bug: pop_back dropped theirs and kept ours, which
+       our caller then freed), so leave_inline hands them on like any strand owner. */
     pthread_mutex_lock(&mu);
-    if (!q.empty()) q.pop_back();
-    running = false;
-    pthread_cond_broadcast(&cv);
+    q.pop_front();
     pthread_mutex_unlock(&mu);
+    leave_inline();
     return false;
 }
 void tt_http_worker::finish(std::function<void()> last)

@@ -1198,7 +1198,6 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
     SECURITY_STATUS st = ntlm_read_in_token(in, &tok, &tlen);
     if (st != SEC_E_OK) return st;
     if (tlen < 48 || memcmp(tok, "NTLMSSP\0", 8) != 0 || rd_le32(tok + 8) != 2u) return SEC_E_INVALID_TOKEN;
-    uint32_t srv_flags = rd_le32(tok + 20);
     pthread_once(&ntlm_secret_once, init_ntlm_secret);
     if (!ntlm_secret_ok) return SEC_E_INTERNAL_ERROR;
     uint8_t tag[32] = {};
@@ -1206,10 +1205,12 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         return SEC_E_INTERNAL_ERROR;
     int match = CRYPTO_memcmp(tag, tok + 32, 8);
     explicit_bzero(tag, sizeof tag);
-    bool external_auth = (match != 0);
-    if (external_auth && !has_auth_id) return SEC_E_NO_CREDENTIALS;
+    /* a challenge from a real server needs an NTLMv2 response from the caller's credentials, which is not
+       implemented: fail honestly so the caller falls back to another scheme (bug: an anonymous dummy
+       AUTHENTICATE came back with SEC_E_OK, and HTTP clients looped on the server's next 401/407) */
+    if (match != 0) return has_auth_id ? SEC_E_UNSUPPORTED_FUNCTION : SEC_E_NO_CREDENTIALS;
 
-    uint32_t neg_flags = external_auth ? (srv_flags & (ntlm_flags | 0x00888207u)) : (ntlm_flags | 0x02004000u);
+    uint32_t neg_flags = ntlm_flags | 0x02004000u;
     uint8_t client_nonce[16] = {}, sess_key[32] = {}, proof[32] = {};
     if (RAND_bytes(client_nonce, sizeof client_nonce) != 1 ||
         !hmac_sha256_parts(ntlm_loopback_secret, sizeof ntlm_loopback_secret,
