@@ -2780,34 +2780,17 @@ static void test_topic_422_dde_and_stubs(void)
         SetLastError(0);
         CHECK(!TranslateMDISysAccel(mc, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
 
-        /* Hold Ctrl via SendInput, test no-active-child, Ctrl+F4, Ctrl+Shift+F4, Ctrl+F6, Ctrl+Shift+Tab, then release */
+        /* only a real MDICLIENT translates (Windows); the keys themselves: wave_1084_user32_mdi_menu */
         INPUT k = { 0 };
         k.type = INPUT_KEYBOARD; k.ki.wVk = VK_CONTROL;
         SendInput(1, &k, sizeof k);
-
-        mdi422_active_child = NULL;
+        mdi422_active_child = mc_child;
         mdi422_sysclose_cnt = mdi422_next_cnt = mdi422_prev_cnt = 0;
         m.hwnd = mc; m.message = WM_KEYDOWN; m.wParam = VK_F4;
         CHECK(!TranslateMDISysAccel(mc, &m) && mdi422_sysclose_cnt == 0);
-
-        mdi422_active_child = mc_child;
-        CHECK(TranslateMDISysAccel(mc, &m) && mdi422_sysclose_cnt == 1);
         m.wParam = VK_F6;
-        CHECK(TranslateMDISysAccel(mc, &m) && mdi422_next_cnt == 1);
-
-        INPUT ks = { 0 };
-        ks.type = INPUT_KEYBOARD; ks.ki.wVk = VK_SHIFT;
-        SendInput(1, &ks, sizeof ks);
-        m.wParam = VK_F4;
-        CHECK(!TranslateMDISysAccel(mc, &m) && mdi422_sysclose_cnt == 1);
-        m.wParam = VK_TAB;
-        CHECK(TranslateMDISysAccel(mc, &m) && mdi422_prev_cnt == 1);
-
-        ks.ki.dwFlags = KEYEVENTF_KEYUP; SendInput(1, &ks, sizeof ks);
+        CHECK(!TranslateMDISysAccel(mc, &m) && mdi422_next_cnt == 0);
         k.ki.dwFlags = KEYEVENTF_KEYUP; SendInput(1, &k, sizeof k);
-
-        m.wParam = VK_F4;
-        CHECK(!TranslateMDISysAccel(mc, &m));
         DestroyWindow(mc_child);
         DestroyWindow(mc);
     }

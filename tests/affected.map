@@ -3144,3 +3144,7 @@ src/msxml.cpp             ^wave_1086_wine_conf_storage_rpc_xml\b
 src/xmllite.cpp           ^wave_1086_wine_conf_storage_rpc_xml\b
 src/ole32_moniker.cpp     ^wave_1086_wine_conf_storage_rpc_xml\b
 src/ole32_propset.cpp     ^wave_1086_wine_conf_storage_rpc_xml\b
+# wave_1084: real MDI (MDICLIENT, DefFrameProc, DefMDIChildProc, TranslateMDISysAccel) and SetMenu on a child window
+tests/wave_1084_user32_mdi_menu.c ^wave_1084_user32_mdi_menu\b
+src/controls.cpp          ^(user32ext|user32_585|codepage|wlhints|wave_1084_user32_mdi_menu)\b
+src/menu.cpp              ^(user32ext|nonclient|user32_585|wave_1084_user32_mdi_menu)\b
