@@ -1241,13 +1241,17 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 for (UINT32 t = t0; t < t1; t++) cmap[t - t0] = (UINT16)(run.clusters[t - run.start] - g0);
                 if (g1 > g0) {
                     ws lloc = lower_loc(p.locale);
-                    /* upright runs of RTL text are shaped RTL but set top to bottom (an even level, logical order) */
-                    DWRITE_GLYPH_RUN_ gr = { run.face.get(), run.em, g1 - g0, run.glyphs.data() + g0, adv.data(), run.off.data() + g0, run.side, s.level };
+                    /* STACKED RTL text turned to 270 in a top-to-bottom line: reordered at an even level (logical
+                     * order down the line) but shaped RTL, so its glyphs run RTL, from the slot's top downwards */
+                    bool against = vertical && run.angle == (base_angle + 2) % 4, grtl = against ? run.rtl : rtl;
+                    DWRITE_GLYPH_RUN_ gr = { run.face.get(), run.em, g1 - g0, run.glyphs.data() + g0, adv.data(), run.off.data() + g0, run.side,
+                                             (UINT32)(grtl ? s.level | 1 : s.level) };
                     DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)lloc.c_str(), (const WCHAR *)text.data() + t0, t1 - t0, cmap.data(), t0 };
                     if (!vertical) hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, &gr, &desc, p.effect.get());
                     else {
+                        /* a run turned against the line advances against it, and its ascent points the other way */
                         FLOAT x, y;
-                        page(rtl ? s.x + s.width : s.x, vb + run.shift, &x, &y);
+                        page(grtl != against ? s.x + s.width : s.x, vb + (against ? -run.shift : run.shift), &x, &y);
                         hr = r1 ? r1->DrawGlyphRun(ctx, x, y, run.angle, mode, &gr, &desc, p.effect.get()) : r->DrawGlyphRun(ctx, x, y, mode, &gr, &desc, p.effect.get());
                     }
                     if (FAILED(hr)) return hr;

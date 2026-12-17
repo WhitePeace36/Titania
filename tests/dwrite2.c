@@ -837,6 +837,8 @@ static void test_analyzer(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
     v_first = v_second = DWRITE_VERTICAL_GLYPH_ORIENTATION_STACKED;
     CHECK(orient(an, L"ab") == 1 && is_run(0, 0, 2, A0, 2, TRUE, FALSE));
     CHECK(orient(an, L"\x0627\x0644 45") == 2 && is_run(0, 0, 3, A270, 2, FALSE, TRUE) && is_run(1, 3, 2, A0, 2, TRUE, FALSE));
+    /* a combining mark turns with its base (beh + fatha), so they are shaped together */
+    CHECK(orient(an, L"\x0628\x064E" L"a") == 2 && is_run(0, 0, 2, A270, 2, FALSE, TRUE) && is_run(1, 2, 1, A0, 2, TRUE, FALSE));
     v_level = 0;
     CHECK(orient(an, L"\x0627\x0644 45") == 2 && is_run(0, 0, 3, A90, 0, FALSE, FALSE) && is_run(1, 3, 2, A0, 0, TRUE, FALSE));
     CHECK(orient(an, L"(x\x2014.") == 4 && is_run(0, 0, 1, A90, 0, FALSE, FALSE) && is_run(1, 1, 1, A0, 0, TRUE, FALSE)
@@ -1138,7 +1140,7 @@ static ID2D1SimplifiedGeometrySinkVtbl ol_vtbl = { ol_qi, ol_ref, ol_ref, ol_fil
 static ID2D1SimplifiedGeometrySink ol_sink = { &ol_vtbl };
 
 /* a renderer recording what IDWriteTextLayout::Draw hands it (IDWriteTextRenderer1 when r1_on) */
-typedef struct { FLOAT x, y; int angle; BOOL sideways, r1; UINT32 count, pos; } DrawCall;
+typedef struct { FLOAT x, y; int angle; BOOL sideways, r1; UINT32 count, pos, level; } DrawCall;
 static DrawCall calls[16]; static int ncalls; static BOOL r1_on;
 static HRESULT STDMETHODCALLTYPE tr_qi(IDWriteTextRenderer1 *r, REFIID iid, void **o)
 {
@@ -1151,7 +1153,7 @@ static HRESULT STDMETHODCALLTYPE tr_snap(IDWriteTextRenderer1 *r, void *c, BOOL 
 static HRESULT STDMETHODCALLTYPE tr_xf(IDWriteTextRenderer1 *r, void *c, DWRITE_MATRIX *m) { (void)r; (void)c; DWRITE_MATRIX i = { 1, 0, 0, 1, 0, 0 }; *m = i; return S_OK; }
 static HRESULT STDMETHODCALLTYPE tr_ppd(IDWriteTextRenderer1 *r, void *c, FLOAT *p) { (void)r; (void)c; *p = 1; return S_OK; }
 static void record(FLOAT x, FLOAT y, int angle, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, BOOL r1)
-{ if (ncalls < 16) { DrawCall c = { x, y, angle, run->isSideways, r1, run->glyphCount, d->textPosition }; calls[ncalls++] = c; } }
+{ if (ncalls < 16) { DrawCall c = { x, y, angle, run->isSideways, r1, run->glyphCount, d->textPosition, run->bidiLevel }; calls[ncalls++] = c; } }
 static HRESULT STDMETHODCALLTYPE tr_glyphs(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE m, const DWRITE_GLYPH_RUN *run,
     const DWRITE_GLYPH_RUN_DESCRIPTION *d, IUnknown *e) { (void)r; (void)c; (void)m; (void)e; record(x, y, -1, run, d, FALSE); return S_OK; }
 static HRESULT STDMETHODCALLTYPE tr_ul(IDWriteTextRenderer1 *r, void *c, FLOAT x, FLOAT y, const DWRITE_UNDERLINE *u, IUnknown *e) { (void)r; (void)c; (void)x; (void)y; (void)u; (void)e; return S_OK; }
@@ -1327,6 +1329,16 @@ static void test_vertical(IDWriteFactory2 *f, const BYTE *src, UINT64 size, IDWr
             if (u2) IUnknown_Release(u2);
             IDWriteTextFormat1_Release(lf1);
         }
+        IDWriteTextLayout_Release(v);
+    }
+    /* STACKED Arabic in a top-to-bottom line turns to 270, against the line: it reads down its own slot after 'ab'
+     * (RTL glyphs from the slot's top), its ascent to the left of the central baseline */
+    v = NULL;
+    CHECK(IDWriteFactory2_CreateTextLayout(f, L"ab\x0627\x0644", 4, fmt, 300, 200, &v) == S_OK && v);
+    if (v) {
+        CHECK(IDWriteTextLayout_HitTestTextPosition(v, 2, FALSE, &px, &py, &ht) == S_OK && py > 0);
+        CHECK(draw(v, TRUE) == 2 && calls[0].sideways && calls[0].y == 0 && calls[1].angle == DWRITE_GLYPH_ORIENTATION_ANGLE_270_DEGREES
+              && !calls[1].sideways && calls[1].pos == 2 && (calls[1].level & 1) && fabsf(calls[1].y - py) < 0.01f && calls[1].x > calls[0].x);
         IDWriteTextLayout_Release(v);
     }
     if (sys) IDWriteFontFallback_Release(sys);
