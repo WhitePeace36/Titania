@@ -1724,9 +1724,20 @@ static WINAPI void tt_ReleaseStgMedium(STGMEDIUM_ *m)
     if (m->pUnkForRelease) m->pUnkForRelease->Release();
     else switch (m->tymed) {
     case 1: if (m->ptr) k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(m->ptr); break;                 /* TYMED_HGLOBAL */
-    case 2: if (m->ptr) { k32<BOOL (WINAPI *)(LPCWSTR)>("DeleteFileW")((LPCWSTR)m->ptr); tt_heap_free(m->ptr); } break;   /* TYMED_FILE */
+    case 2: if (m->ptr) { k32<BOOL (WINAPI *)(LPCWSTR)>("DeleteFileW")((LPCWSTR)m->ptr); if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(m->ptr); } break;   /* TYMED_FILE: CoTaskMem name (IMallocSpy) */
     case 4: case 8: if (m->ptr) ((tt::IUnknown *)m->ptr)->Release(); break;                         /* ISTREAM, ISTORAGE */
     case 16: if (m->ptr) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(m->ptr); break;   /* TYMED_GDI */
+    case 32: if (m->ptr) {                                                                          /* TYMED_MFPICT: DeleteMetaFile(hMF), GlobalFree */
+        struct MFP { LONG mm, xExt, yExt; HANDLE hMF; };
+        if (k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize")(m->ptr) >= sizeof(MFP))
+            if (auto *mp = (MFP *)k32<void *(WINAPI *)(HANDLE)>("GlobalLock")(m->ptr)) {
+                HANDLE hm = mp->hMF;
+                k32<BOOL (WINAPI *)(HANDLE)>("GlobalUnlock")(m->ptr);
+                if (hm) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteMetaFile"))(hm);
+            }
+        k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(m->ptr);
+    } break;
+    case 64: if (m->ptr) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteEnhMetaFile"))(m->ptr); break;   /* TYMED_ENHMF */
     }
     m->tymed = 0; m->ptr = nullptr; m->pUnkForRelease = nullptr;
 }

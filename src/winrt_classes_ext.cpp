@@ -914,6 +914,7 @@ public:
     HRESULT WINAPI get_Completed(IAsyncActionCompletedHandler_ **handler) override
     {
         if (!probe_out_ptr((void **)handler)) return E_POINTER;
+        *handler = nullptr;
         IAsyncActionCompletedHandler_ *h = nullptr;
         {
             tt::ScopedLock l(mu_);
@@ -2966,6 +2967,7 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
         {
             if (!probe_out_val(valueSize) || !probe_out_ptr((void **)value)) return E_POINTER;
             *valueSize = 0;
+            *value = nullptr;
             std::vector<uint8_t> data;
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;

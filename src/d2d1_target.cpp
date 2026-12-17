@@ -952,6 +952,15 @@ HRESULT RT::readback(BYTE *dst, UINT pitch)
 
 typedef BOOL (WINAPI *bitblt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
 static const DWORD SRCCOPY_ = 0x00CC0020;
+static const HRESULT WINCODEC_ERR_INSUFFICIENTBUFFER_ = (HRESULT)0x88982F8C;
+/* an app-implemented IWICBitmapLock is untrusted: w*4 bytes per row at data + y*stride must lie in the buffer */
+static HRESULT wic_lock_fits(UINT w, UINT h, UINT stride, UINT size, const BYTE *data)
+{
+    if (!data) return E_POINTER;
+    if (!w || !h) return S_OK;
+    uint64_t row = (uint64_t)w * 4;
+    return stride >= row && size >= (uint64_t)stride * (h - 1) + row ? S_OK : WINCODEC_ERR_INSUFFICIENTBUFFER_;
+}
 void RT::begin_draw()
 {
     if (drawing) { set_error(D2DERR_WRONG_STATE); return; }
@@ -973,8 +982,11 @@ void RT::begin_draw()
             if (SUCCEEDED(hr) && wic_lock) {
                 UINT stride = 0, size = 0;
                 BYTE *data = nullptr;
-                if (SUCCEEDED(wic_lock->GetStride(&stride)) && SUCCEEDED(wic_lock->GetDataPointer(&size, &data)) && data)
-                    d3d::update(dev->ctx, target->tex, nullptr, data, stride);
+                hr = wic_lock->GetStride(&stride);
+                if (SUCCEEDED(hr)) hr = wic_lock->GetDataPointer(&size, &data);
+                if (SUCCEEDED(hr)) hr = wic_lock_fits(width(), height(), stride, size, data);
+                if (SUCCEEDED(hr)) d3d::update(dev->ctx, target->tex, nullptr, data, stride);
+                else set_error(hr);
             } else {
                 wic_lock = nullptr;
                 set_error(FAILED(hr) ? hr : E_FAIL);
@@ -1032,7 +1044,8 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
                 BYTE *data = nullptr;
                 hr = wic_lock->GetStride(&stride);
                 if (SUCCEEDED(hr)) hr = wic_lock->GetDataPointer(&size, &data);
-                if (SUCCEEDED(hr) && data) hr = readback(data, stride);
+                if (SUCCEEDED(hr)) hr = wic_lock_fits(width(), height(), stride, size, data);
+                if (SUCCEEDED(hr)) hr = readback(data, stride);
             }
             wic_lock->Release();
             wic_lock = nullptr;

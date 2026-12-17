@@ -2414,3 +2414,15 @@ src/crypto_cng.inc        ^(bcrypt|wave_1013_sweep67_68)\b
 src/crypto_cng_asym.inc   ^(bcrypt|wave_1013_sweep67_68)\b
 src/kernel32_ext.cpp      ^(win26100_errcodes_767|wave_1013_sweep67_68)\b
 src/powrprof.cpp          ^(wtsapi|ntdll|ac_probes_527|wave_1013_sweep67_68)\b
+# wave_1012: Deep Audits #15-#18
+tests/wave_1012_audit15_18.c ^wave_1012_audit15_18\b
+tests/wave_1012_fx_blobs.h   ^wave_1012_audit15_18\b
+src/d3dkmt.cpp            ^(kmt_keyed_mutex_shm_506|wave_862|wave_988|wave_1012_audit15_18)\b
+src/d3d10.cpp             ^(d3d10|wave_855|wave_928|wave_1012_audit15_18)\b
+src/webservices_xml.cpp   ^(webservices|wave_921|wave_929|wave_1012_audit15_18)\b
+src/dmusic.cpp            ^(p1_2_audio_dmusic_480|wave_855|wave_1012_audit15_18)\b
+src/winrt_classes_ext.cpp ^(winrt_classes_closure_488|wave_860|wave_866|wave_1012_audit15_18)\b
+src/setupapi_inf.cpp      ^(setupapi|setupapi_and_stubs_477|wave_1012_audit15_18)\b
+src/shell_ext.cpp         ^(p3_shell_443|shelllink|wave_1012_audit15_18)\b
+src/ole32_ext.cpp         ^(com_conformance_586|ole_wave1_573|oledrag|wave_1012_audit15_18)\b
+src/d2d1_target.cpp       ^(d2d1|d2d1_effect|wave_1012_audit15_18)\b

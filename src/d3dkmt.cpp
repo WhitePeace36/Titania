@@ -835,8 +835,30 @@ static constexpr UINT KMT_MAX_PRIVATE_DATA = 64u * 1024u * 1024u;
 static constexpr UINT KMT_HANDLE_BIT = 0x40000000u;
 static constexpr int KMT_NT_KIND = TT_KMT_NT_KIND; /* "KMTS": D3DKMTShareObjects TT_OBJ_CUSTOM kind */
 
+/* An NT-shared fence's value lives in a sealed memfd page that every process holding the object maps
+ * (one layout on x64 and i386): FenceValueCPUVirtualAddress points into it, a signal stores the value and
+ * bumps 'seq', and each process's watcher thread (kmt_fence_watch_main) sleeps on 'seq' and wakes its
+ * local CPU waiters, so a signal in one process ends a wait in another. */
+static constexpr uint32_t KMT_FS_MAGIC = 0x53464B54u; /* "TKFS" */
+static constexpr size_t   KMT_FS_SIZE  = 4096u;
+struct kmt_fence_shm {
+    uint32_t magic;
+    uint32_t seq;        /* futex word (shared): bumped after every value change */
+    uint32_t sleepers;   /* watchers blocked on seq: a signal without sleepers skips FUTEX_WAKE */
+    uint32_t reserved;
+    uint64_t fence_value;
+};
+static_assert(offsetof(kmt_fence_shm, seq) == 4 && offsetof(kmt_fence_shm, fence_value) == 16 && sizeof(kmt_fence_shm) == 24);
+struct kmt_fence_map {
+    kmt_fence_shm *p = nullptr;
+    int fd = -1;
+    ~kmt_fence_map() { if (p) munmap(p, KMT_FS_SIZE); if (fd >= 0) close(fd); }
+};
+static void kmt_fence_watch_kick(void);
+
 struct kmt_sync_obj {
-    alignas(8) UINT64 fence_value = 0; /* Exposed via MonitoredFence.FenceValueCPUVirtualAddress */
+    alignas(8) UINT64 fence_value = 0; /* process-local fences: FenceValueCPUVirtualAddress */
+    std::shared_ptr<kmt_fence_map> shm; /* NT-shared fences: the value is shm->p->fence_value */
     UINT type = 0;
     bool shared = false;
     bool nt_shared = false;
@@ -846,7 +868,15 @@ struct kmt_sync_obj {
     UINT sem_initial = 0;
     int sem_fd = -1;
 
-    ~kmt_sync_obj() { if (sem_fd >= 0) close(sem_fd); }
+    UINT64 *fence() { return shm ? &shm->p->fence_value : &fence_value; }
+    ~kmt_sync_obj()
+    {
+        if (sem_fd >= 0) close(sem_fd);
+        if (shm) {   /* our reference first: then the kicked watcher drops its own and the page goes */
+            shm.reset();
+            kmt_fence_watch_kick();
+        }
+    }
 };
 
 struct kmt_sync_local {
@@ -1142,22 +1172,55 @@ struct kmt_mutex_obj {
     }
 };
 
-static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key, bool nt_shared,
-                                                           const BYTE *priv_data, size_t priv_size)
+/* A zeroed shared memfd page sealed against grow/shrink (another process maps it: no SIGBUS), or nullptr. */
+static void *kmt_page_create(const char *name, size_t size, int *fd_out)
 {
-    int fd = memfd_create("kmt_km", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    *fd_out = -1;
+    int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return nullptr;
-    if (!tt_fd_fill(fd, KMT_KM_SHM_SIZE)) {
-        close(fd);
-        return nullptr;
-    }
-    void *map = mmap(nullptr, KMT_KM_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *map = MAP_FAILED;
+    if (tt_fd_fill(fd, size) && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0)
+        map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         close(fd);
         return nullptr;
     }
+    memset(map, 0, size);
+    *fd_out = fd;
+    return map;
+}
+
+/* An imported page fd (another process's): sealed against grow/shrink, writable, exactly 'size' bytes.
+ * nullptr (and the fd closed) otherwise. */
+static void *kmt_page_attach(int fd, size_t size)
+{
+    if (fd < 0) return nullptr;
+    int seals = fcntl(fd, F_GET_SEALS);
+    int bad_write_seals = F_SEAL_WRITE
+#ifdef F_SEAL_FUTURE_WRITE
+                        | F_SEAL_FUTURE_WRITE
+#endif
+                        ;
+    struct stat st = {};
+    void *map = MAP_FAILED;
+    if (seals >= 0 && (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) == (F_SEAL_SHRINK | F_SEAL_GROW) &&
+        (seals & bad_write_seals) == 0 &&
+        fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == (off_t)size)
+        map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        return nullptr;
+    }
+    return map;
+}
+
+static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key, bool nt_shared,
+                                                           const BYTE *priv_data, size_t priv_size)
+{
+    int fd = -1;
+    void *map = kmt_page_create("kmt_km", KMT_KM_SHM_SIZE, &fd);
+    if (!map) return nullptr;
     auto *shm = (kmt_mutex_shm *)map;
-    memset(shm, 0, KMT_KM_SHM_SIZE);
     shm->key = initial_key;
     if (priv_size <= KMT_KM_INLINE_MAX) {
         shm->priv_inline_valid = 1u;
@@ -1170,12 +1233,6 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key,
     __atomic_store_n(&shm->version, KMT_KM_SHM_VERSION, __ATOMIC_RELEASE);
     __atomic_store_n(&shm->magic, KMT_KM_SHM_MAGIC, __ATOMIC_RELEASE);
 
-    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
-        munmap(map, KMT_KM_SHM_SIZE);
-        close(fd);
-        return nullptr;
-    }
-
     auto obj = std::make_shared<kmt_mutex_obj>();
     obj->shm_fd = fd;
     obj->shm = shm;
@@ -1187,29 +1244,8 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key,
 
 static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd, std::vector<BYTE> overflow_priv)
 {
-    if (fd < 0) return nullptr;
-    int seals = fcntl(fd, F_GET_SEALS);
-    int bad_write_seals = F_SEAL_WRITE
-#ifdef F_SEAL_FUTURE_WRITE
-                        | F_SEAL_FUTURE_WRITE
-#endif
-                        ;
-    if (seals < 0 ||
-        (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) != (F_SEAL_SHRINK | F_SEAL_GROW) ||
-        (seals & bad_write_seals) != 0) {
-        close(fd);
-        return nullptr;
-    }
-    struct stat st = {};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != (off_t)KMT_KM_SHM_SIZE) {
-        close(fd);
-        return nullptr;
-    }
-    void *map = mmap(nullptr, KMT_KM_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-        close(fd);
-        return nullptr;
-    }
+    void *map = kmt_page_attach(fd, KMT_KM_SHM_SIZE);
+    if (!map) return nullptr;
     auto *shm = (kmt_mutex_shm *)map;
     if (__atomic_load_n(&shm->magic, __ATOMIC_ACQUIRE) != KMT_KM_SHM_MAGIC ||
         __atomic_load_n(&shm->version, __ATOMIC_ACQUIRE) != KMT_KM_SHM_VERSION) {
@@ -1231,6 +1267,27 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd, std::vector<B
     obj->nt_shared = true;
     if (piv == 0u) obj->private_data = std::move(overflow_priv);
     return obj;
+}
+
+static std::shared_ptr<kmt_fence_map> kmt_fence_map_create(uint64_t initial)
+{
+    auto m = std::make_shared<kmt_fence_map>();
+    m->p = (kmt_fence_shm *)kmt_page_create("kmt_fence", KMT_FS_SIZE, &m->fd);
+    if (!m->p) return nullptr;
+    m->p->fence_value = initial;
+    __atomic_store_n(&m->p->magic, KMT_FS_MAGIC, __ATOMIC_RELEASE);
+    return m;
+}
+
+static std::shared_ptr<kmt_fence_map> kmt_fence_map_attach(int fd)
+{
+    void *p = kmt_page_attach(fd, KMT_FS_SIZE);
+    if (!p) return nullptr;
+    auto m = std::make_shared<kmt_fence_map>();
+    m->p = (kmt_fence_shm *)p;
+    m->fd = fd;
+    if (__atomic_load_n(&m->p->magic, __ATOMIC_ACQUIRE) != KMT_FS_MAGIC) return nullptr;
+    return m;
 }
 
 struct kmt_mutex_local {
@@ -1326,6 +1383,11 @@ struct kmt_state {
     pthread_cond_t sync_cond = PTHREAD_COND_INITIALIZER;
     UINT sync_waiters = 0;
     std::vector<kmt_async_waiter> async_waiters;
+    /* NT-shared fence pages this process maps (under sync_lock), watched by kmt_fence_watch_main */
+    std::vector<std::weak_ptr<kmt_fence_map>> fence_maps;
+    bool fence_watch_running = false;
+    bool fence_watch_idle = false;   /* the watcher sleeps on fence_ctl only: a new waiter kicks it */
+    uint32_t fence_ctl = 0;   /* futex word: bumped when fence_maps changes or a waiter needs the watcher */
 };
 
 static pthread_once_t kmt_once = PTHREAD_ONCE_INIT;
@@ -2580,11 +2642,11 @@ static bool kmt_sync_condition_met_locked(const std::vector<std::shared_ptr<kmt_
 {
     if (wait_any) {
         for (size_t i = 0; i < objs.size(); i++)
-            if (__atomic_load_n(&objs[i]->fence_value, __ATOMIC_ACQUIRE) >= targets[i]) return true;
+            if (__atomic_load_n(objs[i]->fence(), __ATOMIC_ACQUIRE) >= targets[i]) return true;
         return false;
     }
     for (size_t i = 0; i < objs.size(); i++)
-        if (__atomic_load_n(&objs[i]->fence_value, __ATOMIC_ACQUIRE) < targets[i]) return false;
+        if (__atomic_load_n(objs[i]->fence(), __ATOMIC_ACQUIRE) < targets[i]) return false;
     return true;
 }
 
@@ -2604,7 +2666,7 @@ static void kmt_eval_async_waiters_locked(kmt_state *st, std::vector<tt_object *
                 continue;
             }
             any_alive = true;
-            bool reached = __atomic_load_n(&sp->fence_value, __ATOMIC_ACQUIRE) >= w.targets[j];
+            bool reached = __atomic_load_n(sp->fence(), __ATOMIC_ACQUIRE) >= w.targets[j];
             if (w.wait_any && reached) { satisfied = true; break; }
             if (!w.wait_any && !reached) satisfied = false;
         }
@@ -2634,6 +2696,141 @@ static void kmt_sync_mark_dead(kmt_state *st, const std::vector<std::shared_ptr<
         tt_object_release(ev);
     }
     for (tt_object *ev : to_release) tt_object_release(ev);
+}
+
+/* ---- cross-process fence wakes ----
+ * One thread per process (started with its first NT-shared fence) sleeps on the 'seq' word of every
+ * shared fence page it maps (futex_waitv) plus fence_ctl, and on any change lets this process's CPU
+ * waiters re-check (cond broadcast, async waiter events), so the wait and signal paths stay process-local. */
+struct kmt_futex_waitv { uint64_t val, uaddr; uint32_t flags, reserved; };   /* one layout on i386 and x64 */
+static constexpr uint32_t KMT_FUTEX2_SIZE_U32 = 0x02;   /* shared (no FUTEX2_PRIVATE): the pages are MAP_SHARED */
+static constexpr size_t KMT_FUTEX_WAITV_MAX = 128;
+
+static void kmt_fence_watch_kick(void)
+{
+    kmt_state *st = g_kmt;
+    if (!st) return;
+    __atomic_add_fetch(&st->fence_ctl, 1u, __ATOMIC_SEQ_CST);
+    kmt_futex_wake(&st->fence_ctl, 1);
+}
+
+/* after a fence page's value changed: other processes' watchers re-check */
+static void kmt_fence_shm_bump(kmt_fence_shm *p)
+{
+    __atomic_add_fetch(&p->seq, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&p->sleepers, __ATOMIC_SEQ_CST)) kmt_futex_wake(&p->seq, INT_MAX);
+}
+
+static void *kmt_fence_watch_main(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-kmt-fence");
+    kmt_state *st = g_kmt;
+    std::vector<std::shared_ptr<kmt_fence_map>> maps;
+    std::vector<uint32_t> seen;
+    std::vector<kmt_futex_waitv> w;
+    bool have_waitv = true;
+    bool rebuild = true;
+    uint32_t ctl_seen = 0;
+    for (;;) {
+        bool notify = false;
+        if (rebuild) {   /* the set changed: drop our references first, so a destroyed fence's page goes */
+            rebuild = false;
+            ctl_seen = __atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST);
+            maps.clear();
+            {
+                tt::ScopedLock l(st->sync_lock);
+                auto &v = st->fence_maps;
+                for (size_t i = 0; i < v.size();) {
+                    if (auto sp = v[i].lock()) { maps.push_back(std::move(sp)); i++; }
+                    else { v[i] = std::move(v.back()); v.pop_back(); }
+                }
+            }
+            seen.resize(maps.size());
+            for (size_t i = 0; i < maps.size(); i++) seen[i] = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST);
+            notify = true;   /* a signal before this snapshot: the waiters re-check */
+        }
+        for (size_t i = 0; i < maps.size(); i++) {
+            uint32_t q = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST);
+            if (q != seen[i]) { seen[i] = q; notify = true; }
+        }
+        if (notify) {
+            kmt_sync_mark_dead(st, {});   /* nothing dies: evaluate async waiters, wake sync waiters */
+            continue;
+        }
+        bool idle;
+        {
+            tt::ScopedLock l(st->sync_lock);
+            idle = st->sync_waiters == 0 && st->async_waiters.empty();
+            st->fence_watch_idle = idle;
+        }
+        if (idle) {   /* nobody here waits: no wake per signal (sleepers stays 0) until a waiter kicks fence_ctl */
+            kmt_futex_wait_rel(&st->fence_ctl, ctl_seen, nullptr);
+            if (__atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) != ctl_seen) rebuild = true;
+            continue;
+        }
+        for (auto &m : maps) __atomic_add_fetch(&m->p->sleepers, 1u, __ATOMIC_SEQ_CST);
+        bool quiet = __atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) == ctl_seen;
+        for (size_t i = 0; quiet && i < maps.size(); i++)
+            quiet = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST) == seen[i];
+        if (quiet) {
+            bool waited = false;
+            if (have_waitv && maps.size() < KMT_FUTEX_WAITV_MAX) {
+                w.resize(maps.size() + 1);
+                w[0] = { ctl_seen, (uint64_t)(uintptr_t)&st->fence_ctl, KMT_FUTEX2_SIZE_U32, 0 };
+                for (size_t i = 0; i < maps.size(); i++)
+                    w[i + 1] = { seen[i], (uint64_t)(uintptr_t)&maps[i]->p->seq, KMT_FUTEX2_SIZE_U32, 0 };
+                long r = syscall(SYS_futex_waitv, w.data(), (unsigned)w.size(), 0u, nullptr, CLOCK_MONOTONIC);
+                if (r < 0 && (errno == ENOSYS || errno == EPERM)) have_waitv = false;   /* kernel < 5.16, seccomp */
+                else waited = true;
+            }
+            if (!waited) {   /* no futex_waitv, or more pages than it takes: poll */
+                struct timespec ts = { 0, 2000000 };
+                kmt_futex_wait_rel(&st->fence_ctl, ctl_seen, &ts);
+            }
+        }
+        for (auto &m : maps) __atomic_sub_fetch(&m->p->sleepers, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) != ctl_seen) rebuild = true;
+    }
+    return nullptr;
+}
+
+/* under sync_lock, before a CPU waiter sleeps: an idle watcher starts watching the shared pages */
+static void kmt_fence_watch_need_locked(kmt_state *st, const std::vector<std::shared_ptr<kmt_sync_obj>> &objs)
+{
+    if (!st->fence_watch_idle) return;
+    for (const auto &o : objs) {
+        if (!o->shm) continue;
+        st->fence_watch_idle = false;
+        kmt_fence_watch_kick();
+        return;
+    }
+}
+
+/* a shared fence page this process maps: watched from now on. false: no watcher thread (a cross-process
+ * signal would never wake a waiter here, so the caller fails instead) */
+static bool kmt_fence_watch_add(const std::shared_ptr<kmt_fence_map> &m)
+{
+    kmt_state *st = kmt();
+    {
+        tt::ScopedLock l(st->sync_lock);
+        if (!st->fence_watch_running) {
+            pthread_t th;
+            pthread_attr_t a;
+            pthread_attr_init(&a);
+            pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            sigset_t all, old;
+            sigfillset(&all);
+            pthread_sigmask(SIG_SETMASK, &all, &old);   /* process-directed signals go to Windows threads */
+            int r = pthread_create(&th, &a, kmt_fence_watch_main, nullptr);
+            pthread_sigmask(SIG_SETMASK, &old, nullptr);
+            pthread_attr_destroy(&a);
+            if (r) return false;
+            st->fence_watch_running = true;
+        }
+        st->fence_maps.push_back(m);
+    }
+    kmt_fence_watch_kick();
+    return true;
 }
 
 static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
@@ -2672,6 +2869,10 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
     } else if (d.Info.Type == KMT_SYNC_MONITORED_FENCE) {
         obj->fence_value = d.Info.MonitoredFence.InitialFenceValue;
     }
+    if (nt_shared && kmt_sync_is_fence(d.Info.Type)) {   /* other processes open it: the value goes in a page */
+        obj->shm = kmt_fence_map_create(obj->fence_value);
+        if (!obj->shm || !kmt_fence_watch_add(obj->shm)) return KMT_STATUS_NO_MEMORY;
+    }
 
     kmt_state *st = kmt();
     UINT h_local = 0, h_global = 0;
@@ -2690,13 +2891,13 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
     }
 
     if (d.Info.Type == KMT_SYNC_MONITORED_FENCE) {
-        d.Info.MonitoredFence.FenceValueCPUVirtualAddress = &obj->fence_value;
+        d.Info.MonitoredFence.FenceValueCPUVirtualAddress = obj->fence();
         d.Info.MonitoredFence.FenceValueGPUVirtualAddress =
-            (d.Info.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)&obj->fence_value;
+            (d.Info.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)obj->fence();
     } else if (d.Info.Type == KMT_SYNC_PERIODIC_MONITORED_FENCE) {
-        d.Info.PeriodicMonitoredFence.FenceValueCPUVirtualAddress = &obj->fence_value;
+        d.Info.PeriodicMonitoredFence.FenceValueCPUVirtualAddress = obj->fence();
         d.Info.PeriodicMonitoredFence.FenceValueGPUVirtualAddress =
-            (d.Info.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)&obj->fence_value;
+            (d.Info.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)obj->fence();
     }
     d.Info.SharedHandle = h_global;
     d.hSyncObject = h_local;
@@ -2849,9 +3050,9 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle2(void *p)
     }
     d.hSyncObject = h_local;
     if (bundle->sync->type == KMT_SYNC_MONITORED_FENCE || bundle->sync->type == KMT_SYNC_PERIODIC_MONITORED_FENCE) {
-        d.MonitoredFence.FenceValueCPUVirtualAddress = &bundle->sync->fence_value;
+        d.MonitoredFence.FenceValueCPUVirtualAddress = bundle->sync->fence();
         d.MonitoredFence.FenceValueGPUVirtualAddress =
-            (d.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)&bundle->sync->fence_value;
+            (d.Flags & KMT_SYNC_FLAG_NO_GPU_ACCESS) ? 0 : (UINT64)(uintptr_t)bundle->sync->fence();
     } else {
         d.MonitoredFence.FenceValueCPUVirtualAddress = nullptr;
         d.MonitoredFence.FenceValueGPUVirtualAddress = 0;
@@ -2948,13 +3149,19 @@ static WINAPI NTSTATUS tt_D3DKMTSignalSynchronizationObjectFromCpu(void *p)
     {
         tt::ScopedLock l(st->sync_lock);
         for (size_t i = 0; i < objs.size(); i++) {
-            UINT64 cur = __atomic_load_n(&objs[i]->fence_value, __ATOMIC_RELAXED);
-            if (allow_rewind || values[i] > cur)
-                __atomic_store_n(&objs[i]->fence_value, values[i], __ATOMIC_RELEASE);
+            UINT64 *fv = objs[i]->fence();
+            if (allow_rewind) {
+                __atomic_store_n(fv, values[i], __ATOMIC_RELEASE);
+                continue;
+            }
+            /* a CAS: another process may raise a shared fence at the same time (sync_lock is ours only) */
+            UINT64 cur = __atomic_load_n(fv, __ATOMIC_RELAXED);
+            while (values[i] > cur && !__atomic_compare_exchange_n(fv, &cur, values[i], false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
         }
         kmt_eval_async_waiters_locked(st, to_signal, to_release);
         if (st->sync_waiters > 0) pthread_cond_broadcast(&st->sync_cond);
     }
+    for (const auto &o : objs) if (o->shm) kmt_fence_shm_bump(o->shm->p);
     for (tt_object *ev : to_signal) {
         tt_event_set(ev);
         tt_object_release(ev);
@@ -3037,6 +3244,7 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
                 w.wait_any = wait_any;
                 w.event = async_ev.release();
                 st->async_waiters.push_back(std::move(w));
+                kmt_fence_watch_need_locked(st, objs);
             }
         }
         if (met) tt_event_set(async_ev.get());
@@ -3047,6 +3255,7 @@ static WINAPI NTSTATUS tt_D3DKMTWaitForSynchronizationObjectFromCpu(void *p)
     for (;;) {
         if (kmt_sync_condition_met_locked(objs, targets, wait_any)) return KMT_STATUS_SUCCESS;
         if (is_dead_locked()) return KMT_STATUS_INVALID_HANDLE;
+        kmt_fence_watch_need_locked(st, objs);
         st->sync_waiters++;
         pthread_cond_wait(&st->sync_cond, &st->sync_lock);
         st->sync_waiters--;
@@ -4452,6 +4661,7 @@ enum : uint32_t {
     KMT_BF_FD_MUTEX_SHM  = 1u << 12,
     KMT_BF_FD_RES_KM_SHM = 1u << 13,
     KMT_BF_RES_KM_SAME   = 1u << 14,
+    KMT_BF_FD_FENCE_SHM  = 1u << 15, /* the sync object's fence page (kmt_fence_shm) */
 };
 
 struct kmt_wire_hdr {
@@ -4486,7 +4696,7 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
     kmt_wire_hdr hdr = {};
     hdr.magic = KMT_BUNDLE_MAGIC;
 
-    int opaque_fd = -1, sem_fd = -1, fence_fd = -1, mutex_shm_fd = -1, res_km_shm_fd = -1;
+    int opaque_fd = -1, sem_fd = -1, fence_fd = -1, mutex_shm_fd = -1, res_km_shm_fd = -1, fence_shm_fd = -1;
     std::shared_ptr<kmt_mutex_obj> res_km;
     std::vector<BYTE> res_priv_rt, res_drv, mutex_priv;
     std::vector<std::vector<BYTE>> res_allocs;
@@ -4541,9 +4751,13 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
         hdr.sync_mutex_initial = (uint32_t)(b->sync->mutex_initial ? 1u : 0u);
         hdr.sync_sem_max = b->sync->sem_max;
         hdr.sync_sem_initial = b->sync->sem_initial;
-        hdr.sync_fence_value = __atomic_load_n(&b->sync->fence_value, __ATOMIC_ACQUIRE);
+        hdr.sync_fence_value = __atomic_load_n(b->sync->fence(), __ATOMIC_ACQUIRE);
         sem_fd = b->sync->sem_fd;
         if (sem_fd >= 0) hdr.flags |= KMT_BF_FD_SEM;
+        if (b->sync->shm) {
+            fence_shm_fd = b->sync->shm->fd;
+            hdr.flags |= KMT_BF_FD_FENCE_SHM;
+        }
     }
 
     if (b->fence) {
@@ -4615,7 +4829,7 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
         return false;
     }
 
-    int fds[6];
+    int fds[7];
     int nfds = 0;
     if (opaque_fd >= 0)     fds[nfds++] = opaque_fd;
     if (sem_fd >= 0)        fds[nfds++] = sem_fd;
@@ -4623,6 +4837,7 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
     if (blob_fd >= 0)       fds[nfds++] = blob_fd;
     if (mutex_shm_fd >= 0)  fds[nfds++] = mutex_shm_fd;
     if (res_km_shm_fd >= 0) fds[nfds++] = res_km_shm_fd;
+    if (fence_shm_fd >= 0)  fds[nfds++] = fence_shm_fd;
 
     char cbuf[CMSG_SPACE(sizeof fds)] = {};
     struct iovec iov = { &hdr, sizeof hdr };
@@ -4662,7 +4877,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     if (bundle_fd < 0) return nullptr;
 
     kmt_wire_hdr hdr = {};
-    char cbuf[CMSG_SPACE(6 * sizeof(int))] = {};
+    char cbuf[CMSG_SPACE(7 * sizeof(int))] = {};
     struct iovec iov = { &hdr, sizeof hdr };
     struct msghdr m = {};
     m.msg_iov = &iov;
@@ -4676,7 +4891,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     } while (r < 0 && errno == EINTR);
     close(bundle_fd);
 
-    int rx_fds[6] = { -1, -1, -1, -1, -1, -1 };
+    int rx_fds[7] = { -1, -1, -1, -1, -1, -1, -1 };
     int rx_n = 0;
     bool fd_overflow = false;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
@@ -4685,7 +4900,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
             for (size_t i = 0; i < n; i++) {
                 int f = -1;
                 memcpy(&f, CMSG_DATA(c) + i * sizeof(int), sizeof f);
-                if (rx_n < 6) rx_fds[rx_n++] = f;
+                if (rx_n < 7) rx_fds[rx_n++] = f;
                 else { if (f >= 0) close(f); fd_overflow = true; }
             }
         }
@@ -4707,13 +4922,14 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     }
 
     int expect_n = 0;
-    int idx_opaque = -1, idx_sem = -1, idx_fence = -1, idx_blob = -1, idx_mutex_shm = -1, idx_res_km_shm = -1;
+    int idx_opaque = -1, idx_sem = -1, idx_fence = -1, idx_blob = -1, idx_mutex_shm = -1, idx_res_km_shm = -1, idx_fence_shm = -1;
     if (hdr.flags & KMT_BF_FD_OPAQUE)     idx_opaque     = expect_n++;
     if (hdr.flags & KMT_BF_FD_SEM)        idx_sem        = expect_n++;
     if (hdr.flags & KMT_BF_FD_FENCE)      idx_fence      = expect_n++;
     if (hdr.flags & KMT_BF_FD_BLOB)       idx_blob       = expect_n++;
     if (hdr.flags & KMT_BF_FD_MUTEX_SHM)  idx_mutex_shm  = expect_n++;
     if (hdr.flags & KMT_BF_FD_RES_KM_SHM) idx_res_km_shm = expect_n++;
+    if (hdr.flags & KMT_BF_FD_FENCE_SHM)  idx_fence_shm  = expect_n++;
     if (rx_n != expect_n) {
         close_rx();
         return nullptr;
@@ -4730,7 +4946,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         KMT_BF_HAS_RES | KMT_BF_HAS_MUTEX | KMT_BF_HAS_SYNC | KMT_BF_HAS_FENCE |
         KMT_BF_FD_OPAQUE | KMT_BF_FD_SEM | KMT_BF_FD_FENCE | KMT_BF_FD_BLOB |
         KMT_BF_RES_SHARED | KMT_BF_SYNC_SHARED | KMT_BF_RES_HAS_KM |
-        KMT_BF_FD_MUTEX_SHM | KMT_BF_FD_RES_KM_SHM | KMT_BF_RES_KM_SAME;
+        KMT_BF_FD_MUTEX_SHM | KMT_BF_FD_RES_KM_SHM | KMT_BF_RES_KM_SAME | KMT_BF_FD_FENCE_SHM;
     bool has_res      = (hdr.flags & KMT_BF_HAS_RES) != 0;
     bool has_mutex    = (hdr.flags & KMT_BF_HAS_MUTEX) != 0;
     bool has_sync     = (hdr.flags & KMT_BF_HAS_SYNC) != 0;
@@ -4752,7 +4968,8 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         (!has_sync &&
          (hdr.sync_type || hdr.sync_mutex_initial || hdr.sync_sem_max || hdr.sync_sem_initial ||
           hdr.sync_fence_value || (hdr.flags & (KMT_BF_FD_SEM | KMT_BF_SYNC_SHARED)))) ||
-        (!has_fence && (hdr.flags & KMT_BF_FD_FENCE))) {
+        (!has_fence && (hdr.flags & KMT_BF_FD_FENCE)) ||
+        ((hdr.flags & KMT_BF_FD_FENCE_SHM) && (!has_sync || !kmt_sync_is_fence(hdr.sync_type)))) {
         close_rx();
         return nullptr;
     }
@@ -4867,6 +5084,15 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         sync->sem_initial = hdr.sync_sem_initial;
         sync->fence_value = hdr.sync_fence_value;
         if (idx_sem >= 0) { sync->sem_fd = rx_fds[idx_sem]; rx_fds[idx_sem] = -1; }
+        if (idx_fence_shm >= 0) {   /* the live value: signals here and there meet in the page */
+            int ffd = rx_fds[idx_fence_shm];
+            rx_fds[idx_fence_shm] = -1;
+            sync->shm = kmt_fence_map_attach(ffd);
+            if (!sync->shm || !kmt_fence_watch_add(sync->shm)) {
+                close_rx();
+                return nullptr;
+            }
+        }
     }
     if (has_fence) {
         fence = std::make_shared<kmt_fence_obj>();

@@ -4066,8 +4066,10 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
                     pos = cend;
                     continue;
                 }
-                struct OpenNote { size_t ev_idx; DWORD ch; BYTE key; };
-                std::vector<OpenNote> open_notes;
+                /* Open notes per (channel, key), FIFO: a note-off ends the oldest matching note-on in O(1)
+                 * (a linear scan + erase was O(n^2) for a hostile file with millions of same-key notes). */
+                struct KeyQ { std::vector<size_t> ev; size_t head = 0; };
+                std::vector<KeyQ> open_notes(16u * 128u);
                 uint64_t tick = 0;
                 uint8_t run_status = 0;
                 size_t p = pos;
@@ -4075,7 +4077,8 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
                     uint32_t delta = 0;
                     if (!dm_read_vlq(bytes.data(), cend, p, delta) || p >= cend) break;
                     tick += delta;
-                    MUSIC_TIME_ mt = (MUSIC_TIME_)((tick * (uint64_t)DMUS_PPQ_) / ppqn);
+                    uint64_t mt64 = (tick * (uint64_t)DMUS_PPQ_) / ppqn;
+                    MUSIC_TIME_ mt = mt64 > (uint64_t)INT32_MAX ? INT32_MAX : (MUSIC_TIME_)mt64;   /* no int32 wrap to negative */
                     uint8_t st = bytes[p];
                     if (st & 0x80u) {
                         p++;
@@ -4141,15 +4144,13 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
                             ev.b2 = d2;
                             size_t idx = parsed_events.size();
                             parsed_events.push_back(ev);
-                            open_notes.push_back({ idx, ch, d1 });
+                            open_notes[ch * 128u + (d1 & 0x7Fu)].ev.push_back(idx);
                         } else if (hi == 0x80u || (hi == 0x90u && d2 == 0)) {
-                            for (auto it = open_notes.begin(); it != open_notes.end(); ++it) {
-                                if (it->ch == ch && it->key == d1) {
-                                    MUSIC_TIME_ on_mt = parsed_events[it->ev_idx].mt;
-                                    parsed_events[it->ev_idx].dur = mt > on_mt ? (mt - on_mt) : 1;
-                                    open_notes.erase(it);
-                                    break;
-                                }
+                            KeyQ &q = open_notes[ch * 128u + (d1 & 0x7Fu)];
+                            if (q.head < q.ev.size()) {
+                                MidiSegEvent &on = parsed_events[q.ev[q.head++]];
+                                on.dur = mt > on.mt ? (mt - on.mt) : 1;
+                                if (q.head == q.ev.size()) { q.ev.clear(); q.head = 0; }
                             }
                         } else {
                             MidiSegEvent ev;

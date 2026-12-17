@@ -2278,6 +2278,7 @@ run "wave_1009_sweep59_60 (Wave 1009: Win11 26100 Sweep 59/60 parity: WSAPoll, S
 run "wave_1010_sweep61_63 (Wave 1010: Win11 26100 Sweep 61/63 parity: quartz faults, mmio, crypt32, storage, MSI, LZ, cabinet, setupapi, imagehlp, PDH)" "WAVE_1010 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1010_sweep61_63.exe
 run "wave_1008_sweep65_66 (Wave 1008: Win11 26100 Sweep 65/66 parity: VerSetConditionMask, ReplaceFile, thread pool, CAPI, GIT/FTM, NTLM, WinINet/WinHTTP URLs, xmllite/MSXML, DWM/uxtheme, system colours)" "WAVE_1008 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1008_sweep65_66.exe
 run "wave_1013_sweep67_68 (Wave 1013: Win11 26100 Sweep 67/68 parity: usp10, cert stores, ShellLink, propsys, WIC, D2D area, RichEdit, httpapi, LUID names, bcrypt ECC/AES, userenv, powrprof)" "WAVE_1013 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1013_sweep67_68.exe
+run "wave_1012_audit15_18 (Wave 1012: Deep Audits #15-#18: cross-process KMT fences, D3D10 effect cbuffer upload + SO GS, WWSAPI char-ref/dup attrs, dmusic SMF, WinRT out zeroing, setupapi dynamic strings, ReleaseStgMedium)" "WAVE_1012 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_1012_audit15_18.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

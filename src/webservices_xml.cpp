@@ -1085,12 +1085,14 @@ static std::string decode_xml_entities(const char *s, size_t len, bool allowInva
                     int d = hex_digit(ent[k]);
                     if (d < 0) valid = false;
                     else cp = (cp << 4) | (uint32_t)d;
+                    if (cp > 0x10FFFFu) valid = false;   /* stop before 32-bit wrap (&#x100000041;) */
                 }
             } else {
                 if (ent.size() < 2) valid = false;
                 for (size_t k = 1; valid && k < ent.size(); ++k) {
                     if (ent[k] < '0' || ent[k] > '9') valid = false;
                     else cp = cp * 10 + (uint32_t)(ent[k] - '0');
+                    if (cp > 0x10FFFFu) valid = false;
                 }
             }
             bool xmlCharValid = (cp == 0x9 || cp == 0xA || cp == 0xD ||
@@ -1392,6 +1394,19 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
                     if (!lookup_ns_in_scopes(scopes, attr->prefixStr, attr->nsStr)) {
                         delete elem; return defer_err(WS_E_INVALID_FORMAT);
                     }
+                }
+            }
+            /* XML 1.0 well-formedness: no attribute (ns, localName) and no xmlns prefix twice in a start tag
+             * (WWSAPI: WS_E_INVALID_FORMAT). Sorted keys: maxAttrs is caller-set, keep it O(n log n). */
+            if (elem->attrs.size() > 1) {
+                std::vector<std::string> keys;
+                keys.reserve(elem->attrs.size());
+                for (auto *attr : elem->attrs)
+                    keys.push_back(attr->pub.isXmlNs ? std::string("\x01", 1) + attr->prefixStr
+                                                     : attr->nsStr + std::string("\0", 1) + attr->localNameStr);
+                std::sort(keys.begin(), keys.end());
+                if (std::adjacent_find(keys.begin(), keys.end()) != keys.end()) {
+                    delete elem; return defer_err(WS_E_INVALID_FORMAT);
                 }
             }
             elem->pub.elem.isEmpty = selfClosing ? TRUE : FALSE;

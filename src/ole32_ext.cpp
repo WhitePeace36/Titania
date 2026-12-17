@@ -365,26 +365,6 @@ struct METAFILEPICT_ { LONG mm, xExt, yExt; HANDLE hMF; };
 inline void release_med_full(STGMEDIUM_ &m)
 {
     if (!m.tymed) return;
-    if (!m.pUnkForRelease && m.tymed == 32 /* TYMED_MFPICT */) {
-        if (m.u.hMetaFilePict) {
-            if (api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(m.u.hMetaFilePict) >= sizeof(METAFILEPICT_)) {
-                METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(m.u.hMetaFilePict);
-                if (mp) {
-                    HANDLE hm = mp->hMF;
-                    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(m.u.hMetaFilePict);
-                    if (hm) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hm);
-                }
-            }
-            api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(m.u.hMetaFilePict);
-        }
-        memset(&m, 0, sizeof m);
-        return;
-    }
-    if (!m.pUnkForRelease && m.tymed == 64 /* TYMED_ENHMF */) {
-        if (m.u.hEnhMetaFile) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteEnhMetaFile")(m.u.hEnhMetaFile);
-        memset(&m, 0, sizeof m);
-        return;
-    }
     api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&m);
     memset(&m, 0, sizeof m);
 }

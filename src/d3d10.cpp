@@ -9,7 +9,7 @@
  *
  * Also here: D3D10CreateBlob, the shader-profile queries, the state-block mask helpers and the shader
  * helpers (compile, preprocess, disassemble, signature blobs, fx_4_0 effects: Titania's d3dcompiler), and state blocks.
- * The effects runtime (D3D10CreateEffectFromMemory) is not implemented and fails honestly. D3D10ReflectShader wraps
+ * The effects runtime (D3D10CreateEffectFromMemory) parses fx_4_0/fx_4_1 and drives the device. D3D10ReflectShader wraps
  * d3dcompiler's ID3D11ShaderReflection: the D3D10 interfaces are its prefixes, only some descriptions are shorter.
  */
 #include "titania.h"
@@ -102,7 +102,7 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     HRESULT hr;
     if (adapter) {
         hr = adapter->GetParent(IID_IDXGIFactory_, (void **)&factory);
-        adapter->AddRef();
+        if (SUCCEEDED(hr)) adapter->AddRef();   /* the failure exit below releases only the factory */
     } else {
         auto cf = (create_factory_t)native("dxgi.dll", "CreateDXGIFactory");
         if (!cf) return E_FAIL;
@@ -898,6 +898,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     UINT res_index = 0;
     std::vector<void *> resources; /* AddRef'd COM objects (SRV/RTV/DSV) */
     void *d3d_buf = nullptr;       /* AddRef'd ID3D10Buffer for cbuffer */
+    bool dirty = true;             /* cbuffer: data not yet in d3d_buf (Apply uploads it) */
     void *d3d_tbuf = nullptr;      /* AddRef'd ID3D10ShaderResourceView for tbuffer */
     std::vector<EffectVarImpl *> annotations, members, elements;
 
@@ -927,6 +928,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
         if (d3d_tbuf) ((tt::IUnknown *)d3d_tbuf)->Release();
         for (void *r : resources) if (r) ((tt::IUnknown *)r)->Release();
     }
+    void touch() { (parent_cb ? parent_cb : this)->dirty = true; }   /* a value changed: Apply re-uploads the cbuffer */
     BYTE *storage(size_t *avail)
     {
         if (parent_cb) {
@@ -1002,6 +1004,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
         BYTE *dst = storage(&avail);
         if (!dst || offset > avail || count > avail - offset) return E_INVALIDARG;
         if (count) memcpy(dst + offset, src, count);
+        touch();
         return S_OK;
     }
     HRESULT WINAPI GetRawValue(void *dst, UINT offset, UINT count) override
@@ -1373,6 +1376,7 @@ static HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT caller_ty, U
             else fx_write_elem(celem, caller_ty, elem, v->type->ty);
         }
     }
+    if (write) v->touch();
     return S_OK;
 }
 
@@ -1405,6 +1409,7 @@ static HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT off, UIN
             }
         }
     }
+    if (write) v->touch();
     return S_OK;
 }
 
@@ -1595,6 +1600,55 @@ HRESULT WINAPI ShaderView::GetShaderDesc(UINT idx, D3D10_EFFECT_SHADER_DESC_ *d)
     }
     return S_OK;
 }
+struct D3D10_SO_DECLARATION_ENTRY_ { const char *SemanticName; UINT SemanticIndex; BYTE StartComponent, ComponentCount, OutputSlot; };
+static_assert(sizeof(D3D10_SO_DECLARATION_ENTRY_) == (sizeof(void *) == 8 ? 16u : 12u), "D3D10_SO_DECLARATION_ENTRY layout");
+/* ConstructGSWithSO's declaration ("[slot:]SEMANTIC[index][.mask]; ..." with "$SKIP" gaps, as fxc
+ * writes it) into entries; 'names' owns the strings. false: malformed (the device would refuse it too). */
+static bool parse_so_decl(const std::string &decl, std::vector<std::string> &names, std::vector<D3D10_SO_DECLARATION_ENTRY_> &ents)
+{
+    std::vector<bool> skip;
+    size_t i = 0;
+    while (i <= decl.size()) {
+        size_t e = decl.find(';', i);
+        if (e == std::string::npos) e = decl.size();
+        std::string t = decl.substr(i, e - i);
+        i = e + 1;
+        size_t b = t.find_first_not_of(" \t\r\n"), z = t.find_last_not_of(" \t\r\n");
+        if (b == std::string::npos) continue;
+        t = t.substr(b, z - b + 1);
+        if (ents.size() >= 64u /* D3D10_SO_SINGLE_BUFFER_COMPONENT_LIMIT */) return false;
+        D3D10_SO_DECLARATION_ENTRY_ en{};
+        if (t.size() > 2 && t[0] >= '0' && t[0] <= '3' && t[1] == ':') { en.OutputSlot = (BYTE)(t[0] - '0'); t = t.substr(2); }
+        size_t dot = t.find('.');
+        std::string nm = t.substr(0, dot), mask = dot == std::string::npos ? std::string() : t.substr(dot + 1);
+        size_t d = nm.size();
+        while (d > 0 && nm[d - 1] >= '0' && nm[d - 1] <= '9') d--;
+        if (d == 0 || nm.size() - d > 9) return false;
+        for (size_t k = d; k < nm.size(); k++) en.SemanticIndex = en.SemanticIndex * 10u + (UINT)(nm[k] - '0');
+        nm.resize(d);
+        bool is_skip = strcasecmp(nm.c_str(), "$SKIP") == 0;
+        en.StartComponent = 0;
+        en.ComponentCount = 4;
+        if (dot != std::string::npos) {
+            if (mask.empty() || mask.size() > 4) return false;
+            static const char xyzw[] = "xyzw", rgba[] = "rgba";
+            for (size_t k = 0; k < mask.size(); k++) {
+                const char *p = mask[k] ? strchr(xyzw, mask[k]) : nullptr;
+                const char *q = mask[k] && !p ? strchr(rgba, mask[k]) : nullptr;
+                if (!p && !q) return false;
+                int c = p ? (int)(p - xyzw) : (int)(q - rgba);
+                if (k == 0) en.StartComponent = (BYTE)c;
+                else if (c != en.StartComponent + (int)k) return false;   /* components must be contiguous */
+            }
+            en.ComponentCount = (BYTE)mask.size();
+        }
+        names.push_back(is_skip ? std::string() : nm);
+        skip.push_back(is_skip);
+        ents.push_back(en);
+    }
+    for (size_t k = 0; k < ents.size(); k++) ents[k].SemanticName = skip[k] ? nullptr : names[k].c_str();
+    return !ents.empty();
+}
 static HRESULT get_or_create_shader(EffectVarImpl *v, UINT idx, UINT expect_ty, unsigned create_slot, void **out)
 {
     if (!v || !v->valid || !v->owner) return E_FAIL;
@@ -1608,8 +1662,20 @@ static HRESULT get_or_create_shader(EffectVarImpl *v, UINT idx, UINT expect_ty, 
     if (!se.d3d_shader) {
         if (!v->owner->dev) return E_FAIL;
         void *sh = nullptr;
-        HRESULT hr = dev_call_r<HRESULT>(v->owner->dev, create_slot,
-            (const void *)se.blob.data(), (SIZE_T)se.blob.size(), &sh);
+        HRESULT hr;
+        if (expect_ty == 21 && !se.so_decl.empty()) {   /* ConstructGSWithSO: the GS (or a pass-through VS) streams out */
+            std::vector<std::string> names;
+            std::vector<D3D10_SO_DECLARATION_ENTRY_> ents;
+            if (!parse_so_decl(se.so_decl, names, ents)) return E_INVALIDARG;
+            UINT stride = 0;
+            for (const auto &en : ents) if (en.OutputSlot == 0) stride += en.ComponentCount * 4u;
+            hr = dev_call_r<HRESULT>(v->owner->dev, 81 /* CreateGeometryShaderWithStreamOutput */,
+                (const void *)se.blob.data(), (SIZE_T)se.blob.size(), (const D3D10_SO_DECLARATION_ENTRY_ *)ents.data(),
+                (UINT)ents.size(), stride, &sh);
+        } else {
+            hr = dev_call_r<HRESULT>(v->owner->dev, create_slot,
+                (const void *)se.blob.data(), (SIZE_T)se.blob.size(), &sh);
+        }
         if (FAILED(hr) || !sh) return FAILED(hr) ? hr : E_FAIL;
         se.d3d_shader = sh;
     }
@@ -1751,6 +1817,18 @@ HRESULT WINAPI EffectPassImpl::GetDesc(D3D10_PASS_DESC_ *d)
     }
     return S_OK;
 }
+/* Set*() only writes the cbuffer's backing store; Apply copies it to the GPU buffer once per change.
+ * A constant buffer updates only whole (no box), so an app buffer (SetConstantBuffer) larger than the
+ * backing store or not USAGE_DEFAULT is left alone instead of over-reading. */
+static void upload_cb(tt::IUnknown *dev, EffectVarImpl *cb, void *buf)
+{
+    if (!cb->dirty) return;
+    D3D10_BUFFER_DESC_ bd{};
+    dev_call((tt::IUnknown *)buf, 12 /* ID3D10Buffer::GetDesc */, &bd);
+    if (bd.Usage != 0 /* DEFAULT */ || bd.ByteWidth > cb->data.size()) return;
+    dev_call(dev, 34 /* UpdateSubresource */, buf, 0u, (const void *)nullptr, (const void *)cb->data.data(), 0u, 0u);
+    cb->dirty = false;
+}
 HRESULT WINAPI EffectPassImpl::Apply(UINT)
 {
     if (!valid) return E_FAIL;
@@ -1797,6 +1875,7 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
                     if (cb->name != rname) continue;
                     void *buf = nullptr;
                     if (SUCCEEDED(cb->cb_v.GetConstantBuffer(&buf)) && buf) {
+                        upload_cb(owner->dev, cb, buf);
                         dev_call(owner->dev, set_cb[st], bpt, 1u, &buf);
                         ((tt::IUnknown *)buf)->Release();
                     }

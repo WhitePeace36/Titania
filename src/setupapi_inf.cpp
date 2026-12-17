@@ -189,6 +189,9 @@ struct Inf {
      * [Strings] key, folded; the first line of a key wins */
     std::unordered_map<ustr, int> section_index;
     std::unordered_map<ustr, size_t> string_index;
+    /* UpdSpSetDynamicString values (folded key), under g_dyn_strings_lock: the parsed sections stay
+     * read-only after parse, so readers walk Section/Line pointers without a lock */
+    std::unordered_map<ustr, ustr> dyn_strings;
 
     int find(const ustr &n) const
     {
@@ -211,6 +214,7 @@ struct Inf {
     }
 };
 pthread_mutex_t infs_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_dyn_strings_lock = PTHREAD_MUTEX_INITIALIZER;   /* after infs_lock */
 std::set<Inf *> infs;   /* open handles (only the head of each appended list) */
 Inf *inf_of(void *h)
 {
@@ -603,6 +607,13 @@ bool string_subst(const Inf *f, const ustr &key, bool no_slash, ustr &out)
 {
     if (key.empty()) { out = u"%"; return true; }
     ustr fk = fold(key);
+    {
+        tt::ScopedLock l(g_dyn_strings_lock);
+        for (const Inf *g = f; g; g = g->next) {
+            auto it = g->dyn_strings.find(fk);
+            if (it != g->dyn_strings.end()) { out = it->second; return true; }
+        }
+    }
     for (const Inf *g = f; g; g = g->next) {
         if (g->strings < 0) continue;
         auto it = g->string_index.find(fk);
@@ -7867,23 +7878,12 @@ WINAPI DWORD tt_UpdSpSetDynamicStringA(void *hinf, const char *key, const char *
     ustr k, v;
     if (!key || !probe_astr_in(key, k) || k.empty()) { set_error(ERR_INVALID_PARAMETER); return 0; }
     if (val && !probe_astr_in(val, v)) return 0;
+    ustr fk = fold(k);
     tt::ScopedLock l(infs_lock);
     if (!infs.count(f)) { set_error(ERR_INVALID_HANDLE); return 0; }
-    if (f->strings < 0) f->strings = f->add_section(u"Strings");
-    Section &sec = f->sections[f->strings];
-    ustr fk = fold(k);
-    auto it = f->string_index.find(fk);
-    if (it != f->string_index.end() && it->second < sec.lines.size()) {
-        sec.lines[it->second].fields.assign(1, v);
-    } else {
-        size_t idx = sec.lines.size();
-        Line ln;
-        ln.has_key = true;
-        ln.key = k;
-        ln.fields.push_back(v);
-        sec.lines.push_back(std::move(ln));
-        f->string_index.emplace(fk, idx);
-    }
+    /* not into [Strings]: growing sections/lines would free what concurrent readers point at */
+    tt::ScopedLock d(g_dyn_strings_lock);
+    f->dyn_strings[fk] = v;
     set_error(0);
     return 1;
 }
