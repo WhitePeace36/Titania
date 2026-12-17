@@ -4412,6 +4412,10 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
         for (uint32_t i = 0; i < pi->waitSemaphoreCount; i++) stages_stack[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     }
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, stages };
+    {   /* lost after a failed fence wait below: the fence may still be pending and must not be submitted again */
+        tt::ScopedLock l(first->mu);
+        if (first->lost) return wsi_present_result(pi, VK_ERROR_SURFACE_LOST_KHR);
+    }
     VkResult res = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE)(q, 1, &si, first->fence);
     if (res != VK_SUCCESS) return res;
     int sync_file = -1;   /* -1: the rendering is done */
@@ -4420,7 +4424,12 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
         if (!first->d->get_fence_fd || first->d->get_fence_fd(dev, &gi, &sync_file) != VK_SUCCESS) { sync_file = -1; cpu_wait = true; }
     }
     if (cpu_wait) {
-        __atomic_load_n(&tt_real_vkWaitForFences, __ATOMIC_ACQUIRE)(dev, 1, &first->fence, VK_TRUE, 10000000000ull);
+        VkResult wr = __atomic_load_n(&tt_real_vkWaitForFences, __ATOMIC_ACQUIRE)(dev, 1, &first->fence, VK_TRUE, 10000000000ull);
+        if (wr != VK_SUCCESS) {   /* still pending (GPU hang) or device lost: a reset or the next submit with it is invalid */
+            tt::ScopedLock l(first->mu);
+            first->lost = true; pthread_cond_broadcast(&first->cv);
+            return wsi_present_result(pi, wr == VK_ERROR_DEVICE_LOST ? VK_ERROR_DEVICE_LOST : VK_ERROR_SURFACE_LOST_KHR);
+        }
         __atomic_load_n(&tt_real_vkResetFences, __ATOMIC_ACQUIRE)(dev, 1, &first->fence);
     }
     if (stats) {
