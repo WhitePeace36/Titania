@@ -232,7 +232,12 @@ static void test_group_a3_to_a7(HMODULE nt)
     NtSetInformationObject_t pSIO = GETNT(NtSetInformationObject);
     CHECK(pQObj && pListen && pRWR && pImpPort && pRRD && pWRD && pSIO);
 
+#ifdef _WIN64
     CHECK_EQ(pQObj(badh, 0, badp, 56, NULL), ST_ACCESS_VIOLATION);
+#else
+    /* WoW64 Win11 26100: thunk uses an internal buffer for cls 0/1/2 so handle is checked before probing badp */
+    CHECK_EQ(pQObj(badh, 0, badp, 56, NULL), ST_INVALID_HANDLE);
+#endif
     CHECK_EQ(pQObj(badh, 0, badp, 0, NULL), ST_INVALID_HANDLE); /* len == 0 must not fault */
     CHECK_EQ(pQObj(badh, 0, okbuf, 56, (ULONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pListen(badh, badp), ST_ACCESS_VIOLATION);
