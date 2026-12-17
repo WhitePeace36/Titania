@@ -1488,7 +1488,9 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
         static const unsigned char sz[] = { 0, 0, 2, 4, 4, 8, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 1, 2, 4, 8, 8, 4, 4 };
         USHORT base = p->vt & VT_TYPEMASK;
         size_t n = base == VT_LPWSTR ? sizeof(WCHAR *) : base < sizeof sz ? sz[base] : 0;
-        if (p->vt != (VT_VECTOR | base) || !n || p->blob.cbSize != 1 || !p->blob.pBlobData) return (HRESULT)0x80028ca0;
+        NTSTATUS pst;
+        if (p->vt != (VT_VECTOR | base) || !n || p->blob.cbSize != 1 || !p->blob.pBlobData || !tt_probe_read_range(p->blob.pBlobData, n, &pst))
+            return (HRESULT)0x80028ca0;
         PROPVARIANT e = {};
         e.vt = base;
         memcpy(&e.uhVal, p->blob.pBlobData, n);

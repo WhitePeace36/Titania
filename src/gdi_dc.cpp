@@ -435,7 +435,7 @@ void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
     *ox = x; *oy = y;
 }
 /* Observed Win11 DPtoLP/GetClipBox under a world transform: the device-to-world matrix keeps float
- * coefficients and a translation rounded to whole device units; without one the inverse is exact. */
+ * coefficients and a translation rounded to whole logical units; without one the inverse is exact. */
 void gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y, double *ox, double *oy)
 {
     const gdi_xform &w = dc->s.world;

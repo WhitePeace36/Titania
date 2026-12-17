@@ -476,7 +476,7 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
         if (tt_process_session((DWORD)r->u.process.pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; }
     }
     /* no access asked: the token open is refused (Win11 26100), after the process handle checks */
-    if (!access) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!access) { if (tk != process_token()) token_unref(tk); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     *t = token_handle(tk, access);
     if (tk != process_token()) token_unref(tk);
     if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

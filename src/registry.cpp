@@ -3072,7 +3072,7 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
     DWORD d = 0;
     LONG r = open_key_impl(parent, sub, create, &h, &d, opt, sam, init_sd, init_sd_dyn, cls);
     *out = h;
-    if (!r && disp) *disp = d;
+    if (disp && (!r || d)) *disp = d;   /* d of a failed create: see find_key's CHILD_MUST_BE_VOLATILE */
     if (r == ERROR_FILE_NOT_FOUND && !create && sub && *sub) {
         size_t n = 0;
         while (sub[n]) n++;
@@ -4605,9 +4605,7 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
     bool has_sd = sa && tt_key_creation_sd(sa, &init_sd, &init_sd_dyn);
-    DWORD d = 0;
-    LONG r = open_key(k, sub, true, out, &d, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
-    if (disp && (!r || d)) *disp = d;   /* d of a failed create: see find_key's CHILD_MUST_BE_VOLATILE */
+    LONG r = open_key(k, sub, true, out, disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
     if (r || !out || !*out || !sa) return r;
     if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
     return r;

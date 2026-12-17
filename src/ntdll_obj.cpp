@@ -745,8 +745,9 @@ static bool dyn_dir_path(int id, int *root, std::u16string *path, bool anon_ok)
         const dyn_ns_node *f = nullptr;
         for (const auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == id) { f = &n; break; }
         if (!f && anon_ok) {
+            /* the pid too: ids count per process, and the session-1 namespace is shared between Titania processes */
             std::u16string tag = u"anon";
-            for (char c : std::to_string(id)) tag += (char16_t)c;
+            for (char c : std::to_string(getpid()) + "_" + std::to_string(id)) tag += (char16_t)c;
             p = DIR_SEP + tag + DIR_SEP + p;
             id = DIR_BNO_SESS1;
             break;

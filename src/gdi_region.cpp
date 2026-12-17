@@ -425,7 +425,7 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
     /* the type of the clip region itself (a part off the surface still counts) */
     int type = region_type(&dc->s.clip->r);
     /* Win11: emptying the clip with a rectangle that overlapped it vertically still reports COMPLEXREGION */
-    if (type == 1 && !exclude && axis && had && d.right > d.left && d.top < prev.y2 && prev.y1 < d.bottom) return 3;
+    if (type == 1 && !exclude && axis && had && d.right > d.left && d.bottom > d.top && d.top < prev.y2 && prev.y1 < d.bottom) return 3;
     return type == 2 ? 3 : type;   /* Windows reports one rectangle as complex here */
 }
 static WINAPI int tt_IntersectClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, false); }
