@@ -2866,6 +2866,7 @@ static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD
 {
     char b[64];
     /* Win11 26100: 60 bytes (INTERNET_RFC1123_BUFSIZE characters) is still too small, as WinHttp's 62-byte minimum */
+    /* shortcut: 62 is the smallest probed size that works (61 never probed), re-probe 61 in a Win11 sweep to pin it */
     if (n < 31 * sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */ || !http_time_ok(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_http_format_date(st, b); size_t i = 0; for (; b[i] && (i + 1) * 2 < n; i++) out[i] = (WCHAR)b[i]; out[i] = 0; return TRUE; }

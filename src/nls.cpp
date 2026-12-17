@@ -76,6 +76,10 @@ namespace {
 pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
 tt_nls_locale *locs[4096];
 std::atomic<int> nlocs;
+/* under reg_lock: transient tags ("xx-XX") get at most MAX_TRANSIENT of the slots above; shortcut: past the cap,
+ * formatting APIs reject new unknown tags (validation still answers), give transients their own evictable cache if an app needs more */
+int ntransient;
+constexpr int MAX_TRANSIENT = 256;
 std::atomic<const tt_nls_locale *> user_loc, invariant_loc, ui_loc;
 
 bool ieq(const WCHAR *a, const WCHAR *b)
@@ -125,7 +129,8 @@ tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool n
     tt::ScopedLock l(reg_lock);
     if (tt_nls_locale *e = lookup_name(name, transient)) return e;
     int n = nlocs.load(std::memory_order_relaxed);
-    if (n >= (int)(sizeof locs / sizeof locs[0])) return nullptr;
+    if (n >= (int)(sizeof locs / sizeof locs[0]) || (transient && ntransient >= MAX_TRANSIENT)) return nullptr;
+    ntransient += transient;
     tt_nls_locale *L = new tt_nls_locale();
     L->lcid = lcid; L->neutral = neutral; L->invariant = invariant; L->transient = transient;
     snprintf(L->icu, sizeof L->icu, "%s", icu);
@@ -1570,12 +1575,11 @@ static const tt_nls_locale *name_or_fail(const WCHAR *name)
 /* Windows 10+ synthesizes transient custom locales (LCID 0x1000) for syntactically valid BCP-47 tags
  * lang[-script][-region][-variant] (e.g. "zz-ZZ-bogus", "xx-YY") while rejecting malformed tags
  * ("zz-INVALID-LOCALE", "zz-INVALID-999", "zzz-ZZZ", "zzzz"). */
-static const tt_nls_locale *from_bcp47_transient(const WCHAR *name)
+static bool bcp47_icu(const WCHAR *name, char (&icu)[100], bool *has_region_out)
 {
-    if (!name || !name[0]) return nullptr;
-    if (tt_nls_locale *e = lookup_name(name, true)) return e;
+    if (!name || !name[0]) return false;
     char tag[86]; size_t n = 0;
-    for (; name[n]; n++) { if (name[n] > 0x7F || n + 1 >= sizeof tag) return nullptr; tag[n] = (char)name[n]; }
+    for (; name[n]; n++) { if (name[n] > 0x7F || n + 1 >= sizeof tag) return false; tag[n] = (char)name[n]; }
     tag[n] = 0;
     auto is_alpha = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
     auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
@@ -1584,33 +1588,43 @@ static const tt_nls_locale *from_bcp47_transient(const WCHAR *name)
     auto all_alnum = [&](const char *s, size_t k) { for (size_t i = 0; i < k; i++) if (!is_alpha(s[i]) && !is_digit(s[i])) return false; return true; };
     const char *parts[5]; size_t lens[5]; int np = 0;
     for (const char *p = tag; ; ) {
-        if (np >= 4) return nullptr;
+        if (np >= 4) return false;
         const char *q = strchr(p, '-');
         size_t len = q ? (size_t)(q - p) : strlen(p);
-        if (!len) return nullptr;
+        if (!len) return false;
         parts[np] = p; lens[np] = len; np++;
         if (!q) break;
         p = q + 1;
     }
-    if ((lens[0] != 2 && lens[0] != 3) || !all_alpha(parts[0], lens[0])) return nullptr;
+    if ((lens[0] != 2 && lens[0] != 3) || !all_alpha(parts[0], lens[0])) return false;
     int idx = 1;
     bool has_script = false, has_region = false;
     if (idx < np && lens[idx] == 4 && all_alpha(parts[idx], 4)) { has_script = true; idx++; }
     if (idx < np && ((lens[idx] == 2 && all_alpha(parts[idx], 2)) || (lens[idx] == 3 && all_digit(parts[idx], 3)))) { has_region = true; idx++; }
     if (idx < np) {
-        if (!has_script && !has_region) return nullptr;
+        if (!has_script && !has_region) return false;
         size_t vl = lens[idx];
         bool ok_var = (vl >= 5 && vl <= 8 && all_alnum(parts[idx], vl)) ||
                       (vl == 4 && is_digit(parts[idx][0]) && all_alnum(parts[idx], 4));
-        if (!ok_var || idx + 1 != np) return nullptr;
+        if (!ok_var || idx + 1 != np) return false;
     }
-    char icu[100] = {};
+    icu[0] = 0;
     int32_t parsed = 0; UErrorCode e = U_ZERO_ERROR;
     uloc_forLanguageTag(tag, icu, sizeof icu, &parsed, &e);
-    if (U_FAILURE(e) || parsed != (int32_t)n || !icu[0]) return nullptr;
-    WCHAR wname[86]; widen(tag, wname, 86);
-    return add_locale(icu, wname, 0x1000, !has_region, false, true);
+    if (U_FAILURE(e) || parsed != (int32_t)n || !icu[0]) return false;
+    *has_region_out = has_region;
+    return true;
 }
+/* the table keeps a bounded number of them: unknown tags (often untrusted input) must not starve real locales */
+static const tt_nls_locale *from_bcp47_transient(const WCHAR *name)
+{
+    if (!name || !name[0]) return nullptr;
+    if (tt_nls_locale *e = lookup_name(name, true)) return e;
+    char icu[100]; bool has_region;
+    if (!bcp47_icu(name, icu, &has_region)) return nullptr;
+    return add_locale(icu, name, 0x1000, !has_region, false, true);   /* all-ASCII: name is the tag */
+}
+static bool valid_tag(const WCHAR *name) { char icu[100]; bool r; return bcp47_icu(name, icu, &r); }
 const tt_nls_locale *tt_nls_from_name_any(const WCHAR *name)
 {
     const tt_nls_locale *l = tt_nls_from_name(name);
@@ -1680,7 +1694,7 @@ static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
     if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return TRUE;
     return tt_nls_from_lcid(lcid) != nullptr;
 }
-static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name) { return name && tt_nls_from_name_any(name) != nullptr; }
+static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name) { return name && (tt_nls_from_name(name) || valid_tag(name)); }
 
 static const tt_nls_locale *specific(const tt_nls_locale *l);
 static WINAPI int tt_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *b, int n)
@@ -1735,8 +1749,9 @@ static const tt_nls_locale *specific(const tt_nls_locale *l)
 static WINAPI DWORD tt_LocaleNameToLCID(const WCHAR *name, DWORD flags)
 {
     if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    const tt_nls_locale *l = name_or_transient(name);   /* "xx-XX": LOCALE_CUSTOM_UNSPECIFIED (Win11 26100) */
-    if (!l) return 0;
+    const tt_nls_locale *l = tt_nls_from_name_any(name);
+    if (!l && valid_tag(name)) return 0x1000;   /* "xx-XX": LOCALE_CUSTOM_UNSPECIFIED (Win11 26100), also past the cap */
+    if (!l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
     return l->lcid;
 }

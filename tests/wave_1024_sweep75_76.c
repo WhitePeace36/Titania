@@ -7,7 +7,8 @@
  *   StrFormatKBSizeW wrap, StrToInt64ExW(NULL)), NLS transient locales ("xx-XX"), crypt32 (CNG-only OIDs, ALGID
  *   in the signature group, X.500 parse errors, CertNameToStr decode error, CryptBinaryToString HEXADDR size,
  *   CryptStringToBinary HEXASCII / BASE64 junk), WinHTTP/WinINet (CreateUrl, ICU_REJECT_USERPWD, host decode,
- *   time buffers and lone words), GDI+ (matrix times itself, PARGB LockBits write).
+ *   time buffers and lone words), GDI+ (matrix times itself, PARGB LockBits write, untouched pixels after draws),
+ *   unknown locale tags not starving real ones.
  */
 #define _WIN32_WINNT 0x0A00
 #define COBJMACROS
@@ -285,6 +286,17 @@ static void test_nls(void)
     DWORD v = 0;
     CHECK(GetCalendarInfoEx(L"xx-XX", CAL_GREGORIAN, NULL, CAL_ITWODIGITYEARMAX | CAL_RETURN_NUMBER, NULL, 0, &v) == 2 && v == 2049,
           "xx-XX two-digit year max %lu", v);
+    /* bug: every unknown tag took a permanent locale slot, ~4,000 of them left none for a real locale */
+    int bad = 0;
+    for (int i = 0; i < 4200; i++) {
+        WCHAR tag[6] = { (WCHAR)('a' + i % 26), (WCHAR)('a' + i / 26 % 26), '-', (WCHAR)('A' + i / 676 % 26), (WCHAR)('A' + i % 26), 0 };
+        WCHAR out[64];
+        if (!IsValidLocaleName(tag) || !LocaleNameToLCID(tag, 0)) bad++;
+        GetDateFormatEx(tag, DATE_SHORTDATE, &st, NULL, out, 64, NULL);
+    }
+    CHECK(!bad, "%d unknown tags rejected", bad);
+    CHECK(IsValidLocaleName(L"fr-CA") && LocaleNameToLCID(L"fr-CA", 0) == 0x0C0C, "fr-CA after 4200 unknown tags");
+    CHECK(GetDateFormatEx(L"fr-CA", DATE_SHORTDATE, &st, NULL, b, 128, NULL) > 0, "fr-CA date after 4200 unknown tags");
 }
 
 /* ------------------------------------------------------------------ crypt32 */
@@ -432,6 +444,35 @@ static void test_gdiplus(void)
             DWORD px = 0;
             CHECK(!getpx(bmp, 5, 6, &px) && px == 0x49AB6FFF, "PARGB write unpremultiplies truncating: %08lx", px);
         }
+        dispose(bmp);
+    }
+    /* bug: draws and GetDC/ReleaseDC on ARGB wrote back through the truncating unpremultiply, darkening pixels
+     * they never touched by one step per call */
+    int (WINAPI *setpx)(void *, INT, INT, DWORD) = (void *)gp("gdiplus.dll", "GdipBitmapSetPixel");
+    int (WINAPI *ctx)(void *, void **) = (void *)gp("gdiplus.dll", "GdipGetImageGraphicsContext");
+    int (WINAPI *mkpen)(DWORD, float, int, void **) = (void *)gp("gdiplus.dll", "GdipCreatePen1");
+    int (WINAPI *line)(void *, void *, INT, INT, INT, INT) = (void *)gp("gdiplus.dll", "GdipDrawLineI");
+    int (WINAPI *getdc)(void *, HDC *) = (void *)gp("gdiplus.dll", "GdipGetDC");
+    int (WINAPI *reldc)(void *, HDC) = (void *)gp("gdiplus.dll", "GdipReleaseDC");
+    int (WINAPI *delpen)(void *) = (void *)gp("gdiplus.dll", "GdipDeletePen");
+    int (WINAPI *delg)(void *) = (void *)gp("gdiplus.dll", "GdipDeleteGraphics");
+    CHECK(setpx && ctx && mkpen && line && getdc && reldc && delpen && delg, "gdiplus draw exports");
+    bmp = NULL;
+    if (setpx && ctx && mkpen && line && getdc && reldc && delpen && delg && !mkbmp(16, 16, 0, 0x26200A, NULL, &bmp) && bmp) {
+        for (INT y = 0; y < 16; y++)
+            for (INT x = 0; x < 16; x++) setpx(bmp, x, y, 0xFEFFFFFF);
+        void *g = NULL, *pen = NULL;
+        CHECK(!ctx(bmp, &g) && !mkpen(0xFF000000, 1.0f, 2 /* UnitPixel */, &pen), "graphics and pen");
+        for (int i = 0; g && pen && i < 10; i++) {
+            CHECK(!line(g, pen, 0, 0, 15, 15), "draw %d", i);
+            HDC dc = NULL;
+            if (!getdc(g, &dc)) reldc(g, dc);
+        }
+        if (pen) delpen(pen);
+        if (g) delg(g);
+        DWORD a = 0, c = 0;
+        CHECK(!getpx(bmp, 15, 0, &a) && a == 0xFEFFFFFF && !getpx(bmp, 0, 15, &c) && c == 0xFEFFFFFF,
+              "untouched pixels after 10 draws: %08lx %08lx", a, c);
         dispose(bmp);
     }
 }

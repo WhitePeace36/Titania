@@ -244,12 +244,6 @@ GpStatus gp_bitmap_write(GpBitmap *b, const GpRect &rc, const wic_pf *src, const
 {
     const wic_pf *dpf = b->pf;
     UINT w = (UINT)rc.Width;
-    if (b->fmt == PF_32bppARGB && *src->guid == GUID_WICPixelFormat32bppPBGRA) {
-        for (INT y = 0; y < rc.Height; y++)
-            unpremul_row(s + (intptr_t)y * sstride, b->bits + (intptr_t)(rc.Y + y) * b->stride + (size_t)rc.X * 4, w);
-        b->dirty();
-        return Ok;
-    }
     bool didx = dpf->flags & PF_INDEXED, sidx = src->flags & PF_INDEXED;
     if (didx && (!sidx || src->bpp > dpf->bpp)) return NotImplemented;
     if (!didx && !wic_can_convert(sidx ? pf_i8() : src, dpf)) return NotImplemented;
@@ -990,7 +984,13 @@ static WINAPI GpStatus tt_GdipBitmapUnlockBits(GpBitmap *b, GpBitmapData *d)
     if (!__atomic_compare_exchange_n(&b->locked, &was, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return WrongState;
     GpStatus st = Ok;
     BYTE *src = b->lock_tmp ? b->lock_tmp : (BYTE *)b->lock_user;
-    if ((b->lock_mode & ImageLockModeWrite) && src) st = gp_bitmap_write(b, b->lock_rc, gp_wic_format(b->lock_fmt), src, b->lock_stride);
+    const GpRect &rc = b->lock_rc;
+    bool write = (b->lock_mode & ImageLockModeWrite) && src;
+    if (write && b->fmt == PF_32bppARGB && b->lock_fmt == PF_32bppPARGB) {
+        /* Win11 26100 LockBits truncates here; draws keep WIC's rounding trip (a truncating one darkens per draw) */
+        for (INT y = 0; y < rc.Height; y++)
+            unpremul_row(src + (intptr_t)y * b->lock_stride, b->bits + (intptr_t)(rc.Y + y) * b->stride + (size_t)rc.X * 4, (UINT)rc.Width);
+    } else if (write) st = gp_bitmap_write(b, rc, gp_wic_format(b->lock_fmt), src, b->lock_stride);
     if (b->lock_mode & ImageLockModeWrite) b->dirty();
     free(b->lock_tmp); b->lock_tmp = nullptr; b->lock_user = nullptr;
     __atomic_store_n(&b->locked, 0, __ATOMIC_RELEASE);
