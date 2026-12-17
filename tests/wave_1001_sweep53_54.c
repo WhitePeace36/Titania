@@ -312,6 +312,39 @@ static void test_job(void)
     CloseHandle(job);
 }
 
+/* a port associated later reports the members already in the job (NEW_PROCESS); a member TerminateJobObject ends,
+ * also twice before its end is seen, posts no EXIT_PROCESS, only ACTIVE_PROCESS_ZERO, once */
+static void test_job_port_terminate(void)
+{
+    HANDLE job = CreateJobObjectW(NULL, NULL), port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    char self[MAX_PATH], cmd[MAX_PATH + 16];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" child", self);
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    if (!job || !port || !CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+        CHECK(0, "job/port/child %lu", GetLastError());
+        return;
+    }
+    CHECK(AssignProcessToJobObject(job, pi.hProcess), "assign %lu", GetLastError());
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT acp = { (PVOID)(ULONG_PTR)0x77, port };
+    CHECK(SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &acp, sizeof acp), "port %lu", GetLastError());
+    DWORD bytes; ULONG_PTR key; OVERLAPPED *ov;
+    CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &ov, 5000) && key == 0x77 && bytes == JOB_OBJECT_MSG_NEW_PROCESS &&
+          (DWORD)(ULONG_PTR)ov == pi.dwProcessId, "new process: %lu key %lx pid %lu", bytes, (unsigned long)key, (DWORD)(ULONG_PTR)ov);
+    CHECK(TerminateJobObject(job, 7) && TerminateJobObject(job, 8), "terminate twice %lu", GetLastError());
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "member end");
+    DWORD code = 0;
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 7, "exit code %lu", code);
+    int zero = 0, other = 0;
+    while (GetQueuedCompletionStatus(port, &bytes, &key, &ov, zero ? 200 : 5000)) {   /* 200 ms drain after ACTIVE_PROCESS_ZERO */
+        if (bytes == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO) zero++;
+        else { other++; fprintf(stderr, "unexpected job message %lu pid %lu\n", bytes, (DWORD)(ULONG_PTR)ov); }
+    }
+    CHECK(zero == 1 && other == 0, "zero %d other %d", zero, other);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job); CloseHandle(port);
+}
+
 /* ---- xproc_sec: SEC_COMMIT file section, MEM_RESERVE view larger than the section ---- */
 typedef LONG (WINAPI *create_sec_t)(HANDLE *, ACCESS_MASK, void *, LARGE_INTEGER *, ULONG, ULONG, HANDLE);
 typedef LONG (WINAPI *map_t)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, DWORD, ULONG, ULONG);
@@ -405,8 +438,9 @@ static void test_share(void)
     DeleteFileW(p);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "child")) return 0;   /* test_job_port_terminate's member (stays suspended) */
     test_http();
     test_pipe_apc();
     test_pipe_transact();
@@ -414,6 +448,7 @@ int main(void)
     test_raise();
     test_dup();
     test_job();
+    test_job_port_terminate();
     test_fsec();
     test_share();
     if (fails) { printf("WAVE_1001 FAILED (%d)\n", fails); return 1; }

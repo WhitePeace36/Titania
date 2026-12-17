@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 #ifndef P_PIDFD
 #define P_PIDFD 3
@@ -3320,7 +3321,9 @@ NTSTATUS job_terminate(HANDLE jh, UINT code)
         procs = j->procs;
         for (tt_object *o : procs) {
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-            if (!o->u.process.exited) j->term_kill.push_back(o);   /* jobs_process_exited takes it out again */
+            /* once per member: jobs_process_exited takes one entry out, a second would dangle after the free */
+            if (!o->u.process.exited && std::find(j->term_kill.begin(), j->term_kill.end(), o) == j->term_kill.end())
+                j->term_kill.push_back(o);
         }
         self = j->has_self;
     }

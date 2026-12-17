@@ -65,12 +65,13 @@ void init_lock_dir(void)
         snprintf(lock_dir, sizeof lock_dir, "/nonexistent/titania-share");
 }
 const char *dir_path(void) { pthread_once(&lock_dir_once, init_lock_dir); return lock_dir; }
-std::string lock_path(dev_t dev, ino_t ino)
+using lock_name = char[PATH_MAX + 64];
+const char *lock_path_in(lock_name &b, dev_t dev, ino_t ino)
 {
-    char b[PATH_MAX + 64];
     snprintf(b, sizeof b, "%s/%llx-%llx", dir_path(), (unsigned long long)dev, (unsigned long long)ino);
     return b;
 }
+std::string lock_path(dev_t dev, ino_t ino) { lock_name b; return lock_path_in(b, dev, ino); }
 bool lk(int fd, int cmd, short type, int byte)
 {
     struct flock f = {};
@@ -384,19 +385,15 @@ void tt_share_close(tt_object *o)
         }
     }
 }
-/* FileStandardInformation.DeletePending */
-bool tt_share_delete_pending(tt_object *o)
+/* FileStandardInformation.DeletePending; nlink: the caller's stat of the handle (st_nlink 0: POSIX-deleted, the
+ * name is gone). Reads the flag without the guard: one byte, and a query races with a setter anyway. */
+bool tt_share_delete_pending(tt_object *o, nlink_t nlink)
 {
     if (o->u.file.link) return o->u.file.delete_on_close;   /* the link's delete, this handle's alone */
-    struct stat st;
-    if (o->u.file.fd >= 0 && !fstat(o->u.file.fd, &st) && st.st_nlink == 0) return true;   /* POSIX-deleted: the name is gone */
-    Locked l;
+    if (nlink == 0) return true;
+    Locked l;   /* a reparse rebind may replace o's share state */
     tt_share *s = o->u.file.share;
-    if (!s) return false;
-    guard(s->e->fd);
-    bool r = pending(s->e) || o->u.file.posix_delete;
-    unguard(s->e->fd);
-    return r;
+    return s && (o->u.file.posix_delete || pending(s->e));
 }
 
 /* a file by its identity, without an open of it (NtQueryAttributesFile: STATUS_DELETE_PENDING): its delete-pending flag,
@@ -408,7 +405,8 @@ bool tt_share_path_delete_pending(dev_t dev, ino_t ino)
         for (entry *e : entries)
             if (e->dev == dev && e->ino == ino) return pending(e) && (!e->idle || others(e->fd, B_OPEN));
     }
-    int fd = open(lock_path(dev, ino).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    lock_name p;   /* no std::string: GetFileAttributes of every existing file comes here */
+    int fd = open(lock_path_in(p, dev, ino), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     content c = {};
     ssize_t n;

@@ -2270,6 +2270,9 @@ src/seh.cpp               ^(wave_851|seh_parity_577|wave_1001_sweep53_54)\b
 src/seh32.cpp             ^(wave_851|seh_parity_577|wave_1001_sweep53_54)\b
 src/sync.cpp              ^(process|sync|wave_1001_sweep53_54)\b
 src/spawn.cpp             ^(process|wave_1001_sweep53_54)\b
+src/kernel32_vm.cpp       ^(vm|wave_1001_sweep53_54)\b
+src/ntdll_vm.cpp          ^(vm|wave_1001_sweep53_54)\b
+src/ntdll.cpp             ^(ntdll|files|wave_1001_sweep53_54)\b
 src/file_map.cpp          ^(vm|lmdb_env_poe2|wave_1001_sweep53_54)\b
 src/file_path.cpp         ^(files|wave_1001_sweep53_54)\b
 src/share.cpp             ^(files|ntdll|wave_1001_sweep53_54)\b

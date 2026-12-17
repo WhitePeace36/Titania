@@ -164,6 +164,8 @@ int main(void) {
     CloseHandle(f);
     f = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     t = now_ns(); for (int i = 0; i < N / 10; i++) { if (!(i & 255)) SetFilePointer(f, 0, NULL, FILE_BEGIN); WriteFile(f, blk, sizeof blk, &io, NULL); } printf("WriteFile 4 KiB (cached)      %7.1f ns\n", (now_ns() - t) / (N / 10));
+    { BY_HANDLE_FILE_INFORMATION bi; t = now_ns(); for (int i = 0; i < N / 10; i++) GetFileInformationByHandle(f, &bi); printf("GetFileInformationByHandle    %7.1f ns\n", (now_ns() - t) / (N / 10)); }
+    t = now_ns(); for (int i = 0; i < N / 10; i++) GetFileAttributesA(path); printf("GetFileAttributes, existing   %7.1f ns\n", (now_ns() - t) / (N / 10));
     CloseHandle(f); DeleteFileA(path);
     /* native string compares (object and file names) and the unbiased interrupt time */
     { typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } BUS;

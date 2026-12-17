@@ -1069,7 +1069,7 @@ static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, ULON
     *written = need <= avail ? need : avail & ~1u;
     return need <= avail ? ST_SUCCESS : ST_BUFFER_OVERFLOW;
 }
-extern bool tt_share_delete_pending(tt_object *o);
+extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink);
 static ULONG handle_granted_access(HANDLE h, const tt_object *o);
 static inline bool file_access_ok(HANDLE h, DWORD want)
 {
@@ -1239,7 +1239,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     auto fill_pipe_std = [&](FSTANDARD *fs) { memset(fs, 0, sizeof *fs); fs->NumberOfLinks = 1; fs->Directory = pipe_dir ? 1 : 0; };
     switch (cls) {
     case 4: if (!need(40)) return io->Status; if (is_pipe) fill_pipe_basic((FBASIC *)b); else { fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; } break;
-    case 5: if (!need(24)) return io->Status; if (is_pipe) fill_pipe_std((FSTANDARD *)b); else fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)b); break;
+    case 5: if (!need(24)) return io->Status; if (is_pipe) fill_pipe_std((FSTANDARD *)b); else fill_standard(fi.st, tt_share_delete_pending(o.get(), fi.st.st_nlink), (FSTANDARD *)b); break;
     case 6: if (!need(8)) return io->Status; *(uint64_t *)b = is_pipe ? 0 : fi.st.st_ino; break;        /* FileInternalInformation */
     case 7: if (!need(4)) return io->Status; *(ULONG *)b = 0; break;                                    /* FileEaInformation */
     case 8: if (!need(4)) return io->Status; *(ULONG *)b = handle_granted_access(h, o.get()); break;    /* FileAccessInformation */
@@ -1265,7 +1265,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (len < fixed) return io->Status = ST_INFO_LENGTH_MISMATCH;
         memset(b, 0, fixed);
         if (is_pipe) { fill_pipe_basic((FBASIC *)b); fill_pipe_std((FSTANDARD *)(b + 40)); }
-        else { fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)(b + 40)); *(uint64_t *)(b + 64) = fi.st.st_ino; }
+        else { fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; fill_standard(fi.st, tt_share_delete_pending(o.get(), fi.st.st_nlink), (FSTANDARD *)(b + 40)); *(uint64_t *)(b + 64) = fi.st.st_ino; }
         *(ULONG *)(b + 76) = handle_granted_access(h, o.get());
         off_t p = (!is_pipe && o->u.file.fd >= 0) ? lseek(o->u.file.fd, 0, SEEK_CUR) : 0; *(int64_t *)(b + 80) = p < 0 ? 0 : p;
         *(ULONG *)(b + 88) = tt_file_get_mode_flags(o.get());
@@ -1337,7 +1337,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(12)) return io->Status;
         memset(b, 0, 12);
         ULONG nl = fi.st.st_nlink ? (ULONG)fi.st.st_nlink : 1u;
-        bool dp = tt_share_delete_pending(o.get());
+        bool dp = tt_share_delete_pending(o.get(), fi.st.st_nlink);
         ((ULONG *)b)[0] = nl - (dp && fi.st.st_nlink ? 1u : 0u); ((ULONG *)b)[1] = nl;   /* accessible: without the delete-pending name */
         b[8] = dp ? 1 : 0;
         b[9] = S_ISDIR(fi.st.st_mode) ? 1 : 0;
