@@ -128,10 +128,10 @@ static void test_dinput(void)
     focus(FALSE); pump();
     CHECK(IDirectInputDevice8_GetDeviceState(kb, sizeof st, st) == DI_OK && st[DIK_D] == 0);
     n = 8; CHECK(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0) == DI_OK && n == 1 && od[0].dwOfs == DIK_D && od[0].dwData == 0);
-    /* held when the focus comes back: down, no buffered press */
+    /* held when the focus comes back: down, buffered too (wave 1105: after the buffered release, no press left it up) */
     CHECK(host(win, IN_FOCUS_HELD, KEY_D, 0)); pump();
     CHECK(IDirectInputDevice8_GetDeviceState(kb, sizeof st, st) == DI_OK && st[DIK_D] == 0x80);
-    n = 8; CHECK(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0) == DI_OK && n == 0);
+    n = 8; CHECK(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0) == DI_OK && n == 1 && od[0].dwOfs == DIK_D && od[0].dwData == 0x80);
     /* Acquire sees what is held (bug: up until pressed again) */
     CHECK(IDirectInputDevice8_Unacquire(kb) == DI_OK && IDirectInputDevice8_Acquire(kb) == DI_OK);
     CHECK(IDirectInputDevice8_GetDeviceState(kb, sizeof st, st) == DI_OK && st[DIK_D] == 0x80 && st[DIK_A] == 0);

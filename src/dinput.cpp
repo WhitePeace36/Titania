@@ -815,8 +815,10 @@ void tt_dinput_keyboard(unsigned dik, bool down)
     }
     pthread_mutex_unlock(&di_lock);
 }
-/* a key already held when our window got the keyboard (wl_keyboard.enter): down in the state, no buffered event
- * (it went down while another program had the input) */
+/* a key already held when our window got the keyboard (wl_keyboard.enter): an acquired device that has it up gets the
+ * press, buffered too, as a background device sees every key on Windows (bug: only the state changed, so after the
+ * buffered release of the focus loss GetDeviceData readers took a key held throughout for up until pressed again).
+ * Not behind foreground_ok: the focus event that activates the window may still wait for a low-level hook. */
 void tt_dinput_sync_key(unsigned dik, bool down)
 {
     if (dik >= 256) return;
@@ -825,8 +827,8 @@ void tt_dinput_sync_key(unsigned dik, bool down)
     for (Device *dv : acquired) {
         if (dv->d.kind != KBD || dv->kbd_index[dik] < 0) continue;
         pthread_mutex_lock(&dv->lock);
-        int ofs = dv->objs[(size_t)dv->kbd_index[dik]].ofs;
-        if (ofs >= 0) { dv->state[(size_t)ofs] = down ? 0x80 : 0; dv->publish_snap_locked(); }
+        int obj = dv->kbd_index[dik], ofs = dv->objs[(size_t)obj].ofs;
+        if (ofs >= 0 && dv->state[(size_t)ofs] != (down ? 0x80 : 0)) dv->put(obj, down ? 0x80 : 0, false);
         pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);

@@ -3229,3 +3229,6 @@ tests/wave_1100_arc_aoe3_callsite_diag.c ^wave_1100_arc_aoe3_callsite_diag\b
 src/loader.cpp            ^(wave_1050_kb_hook_trampoline|wave_1069_bo4_wmi_kuser_diag|wave_1072_dbglog_msgbox|wave_1100_arc_aoe3_callsite_diag)\b
 src/seh.cpp               ^(wave_1050_kb_hook_trampoline|wave_1072_dbglog_msgbox|wave_1100_arc_aoe3_callsite_diag)\b
 src/msgbox.cpp            ^(wave_1072_dbglog_msgbox|wave_1100_arc_aoe3_callsite_diag)\b
+src/dinput.cpp            ^wave_1105_bdo_clipboard_input\b
+src/user32_events.cpp     ^wave_1105_bdo_clipboard_input\b
+tests/wave_1105_bdo_clipboard_input.c ^wave_1105_bdo_clipboard_input\b
