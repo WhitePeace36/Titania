@@ -75,9 +75,10 @@ jobs:
             $obj = "obj\$dll"
             New-Item -ItemType Directory -Force -Path $obj | Out-Null
             $src = Get-ChildItem "stage\$dll\*.c" | Sort-Object Name | ForEach-Object FullName
+            $libs = (Get-Content stage\libs.rsp) -split '\s+' | Where-Object { $_ }
             # /Od: the checks probe faults and exact memory contents; /utf-8: the source charset gcc ("check") reads
             cl /nologo /MT /Od /W3 /utf-8 "@stage\cl.rsp" $src "/Fo$obj\" "/Fe$exe" /link /INCREMENTAL:NO `
-              "@stage\libs.rsp" 2>&1 | Tee-Object -Append -FilePath $log
+              $libs 2>&1 | Tee-Object -Append -FilePath $log
             if ($LASTEXITCODE) { throw "building ros_$dll.exe failed" }
             # self-contained: no VC runtime, UCRT or third-party DLL among the imports
             $deps = & $dumpbin /nologo /dependents $exe | Out-String
