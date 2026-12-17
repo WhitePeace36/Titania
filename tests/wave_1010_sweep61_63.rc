@@ -1,0 +1,2 @@
+/* wave_1010: a resource directory without RT_VERSION (GetFileVersionInfoSize: ERROR_RESOURCE_TYPE_NOT_FOUND) */
+1 RCDATA { "wave1010" }

@@ -582,6 +582,8 @@ bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint
 
 Database::~Database()
 {
+    /* MSIDBOPEN_DIRECT / CREATEDIRECT write through on Windows: closing keeps the changes (sweep 63) */
+    if (!read_only && (mode == 2 || mode == 4) && (dirty || (created_new && !committed))) commit();
     if (created_new && !committed) {
         const std::string &dest = out_path.empty() ? unix_path : out_path;
         if (!dest.empty()) unlink(dest.c_str());
@@ -1948,6 +1950,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             return ERROR_SUCCESS;
         }
         if (t->temporary && (t->name == u"_Tables" || t->name == u"_Columns")) return E_FUNCTION_FAILED;
+        if (db->read_only && !q.temporary && !t->temporary) return E_FUNCTION_FAILED;   /* Win11: only TEMPORARY rows */
         auto r = std::make_shared<Row>();
         r->v.resize(t->cols.size());
         for (size_t i = 0; i < q.ins_cols.size(); i++) {

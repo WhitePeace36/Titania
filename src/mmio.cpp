@@ -284,7 +284,6 @@ static LONG cur_pos(mmio *m)
     if (m->info.pchBuffer) return m->info.lBufOffset + (LONG)(m->info.pchNext - m->info.pchBuffer);
     return m->info.lDiskOffset;
 }
-static LONG mem_size(mmio *m) { return m->info.cchBuffer; }
 /* write back the dirty part of a file buffer */
 static bool flush_buf(mmio *m)
 {
@@ -354,8 +353,7 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
         if (fcc && fcc != FOURCC_DOS) {
             ent = proc_acquire(fcc);
             if (ent) { proc = ent->proc; wide = ent->wide; }
-            else if (in && in->fccIOProc) return fail(MMSYSERR_NOTSUPPORTED);   /* no such procedure */
-            else fcc = FOURCC_DOS;
+            else fcc = FOURCC_DOS;   /* Win11: an unknown fccIOProc opens with the file procedure */
         }
     }
     HANDLE dos_fh = INVALID_HANDLE_VALUE;
@@ -521,6 +519,10 @@ static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
     if (!m) return -1;
     if (m->proc && !m->info.pchBuffer) return (LONG)send(m, MMIOM_SEEK, off, origin);   /* unbuffered: the procedure's */
     LONG size = 0;
+    if (m->mem && origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) {   /* Win11: rewinds, returns 0 */
+        m->info.pchNext = m->info.pchBuffer;
+        return 0;
+    }
     if (m->mem) size = (LONG)(m->info.pchEndRead - m->info.pchBuffer);
     else if (origin == SEEK_END) {
         flush_buf(m);
@@ -540,7 +542,7 @@ static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
     if (pos64 < 0 || pos64 > INT32_MAX) return -1;
     LONG pos = (LONG)pos64;
     if (m->mem) {
-        if (pos > mem_size(m)) return -1;
+        if (pos > size) return -1;   /* Win11: within the data, not the whole buffer */
         m->info.pchNext = m->info.pchBuffer + pos;
         return pos;
     }
@@ -563,7 +565,9 @@ static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
 {
     MmioUse u(h);
     mmio *m = u.get();
-    if (!m || n < 0) return -1;
+    if (!m) return -1;
+    if (m->mem && (n < 0 || !m->info.pchBuffer)) return 0;   /* Win11: nothing to read, not an error */
+    if (n < 0) return -1;
     LONG done = 0;
     if (m->info.pchBuffer && (m->mem || m->info.cchBuffer > 0)) {
         while (done < n) {
@@ -595,7 +599,8 @@ static WINAPI LONG tt_mmioWrite(HANDLE h, const char *buf, LONG n)
 {
     MmioUse u(h);
     mmio *m = u.get();
-    if (!m || n < 0 || (n > 0 && !buf) || (m->info.dwFlags & MMIO_RWMODE) == MMIO_READ) return -1;
+    if (!m || n < 0 || (n > 0 && !buf)) return -1;
+    if (!m->mem && (m->info.dwFlags & MMIO_RWMODE) == MMIO_READ) return -1;   /* Win11: a memory file is writable */
     if (m->mem) {
         LONG pos = cur_pos(m);
         if (pos < 0) return -1;
@@ -720,9 +725,8 @@ static WINAPI UINT tt_mmioDescend(HANDLE h, MMCKINFO_ *ck, const MMCKINFO_ *pare
     if (!u.get() || !ck) return MMSYSERR_INVALPARAM;
     uint64_t end = parent ? (uint64_t)parent->dwDataOffset + parent->cksize : 0x7FFFFFFFull;
     FOURCC want_id = ck->ckid, want_type = ck->fccType;
-    const LONG old = tt_mmioSeek(h, 0, SEEK_CUR);
-    /* not found: the position is back where the search started (Windows, Wine's mmio.c) */
-    auto not_found = [&]() -> UINT { if (old >= 0) tt_mmioSeek(h, old, SEEK_SET); return MMIOERR_CHUNKNOTFOUND; };
+    /* not found: the position stays where the search stopped (Win11 26100; Wine restores it) */
+    auto not_found = []() -> UINT { return MMIOERR_CHUNKNOTFOUND; };
     for (;;) {
         LONG start = tt_mmioSeek(h, 0, SEEK_CUR);
         if (start < 0 || (uint64_t)start + 8 > end) return not_found();
@@ -779,8 +783,8 @@ static WINAPI UINT tt_mmioCreateChunk(HANDLE h, MMCKINFO_ *ck, UINT flags)
     if (flags & MMIO_CREATELIST) ck->ckid = FOURCC_LIST;
     DWORD hdr[3] = { ck->ckid, ck->cksize, ck->fccType };
     LONG n = (flags & (MMIO_CREATERIFF | MMIO_CREATELIST)) ? 12 : 8;
+    ck->dwDataOffset = (DWORD)start + 8;   /* Win11: set before the write, so a failed chunk's mmioAscend cannot seek */
     if (tt_mmioWrite(h, (const char *)hdr, n) != n) return MMIOERR_CANNOTWRITE;
-    ck->dwDataOffset = (DWORD)start + 8;
     ck->dwFlags = MMIO_DIRTY;
     return 0;
 }

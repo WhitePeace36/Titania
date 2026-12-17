@@ -1878,7 +1878,12 @@ static PDH_STATUS parse_counter_path_impl(const std::string &path_str, PDH_COUNT
     if (!pdwBufferSize || !tt_mem_writable(pdwBufferSize, sizeof(DWORD)) || flags != 0)
         return PDH_INVALID_ARGUMENT_;
     parsed_path pp;
+    if (path_str.empty()) return PDH_INVALID_ARGUMENT_;   /* Win11: "" is an argument error, not a bad path */
     if (!parse_counter_path_syntax(path_str, pp)) return PDH_INVALID_PATH_;
+    if (pp.machine.empty()) {   /* Win11 names the local machine when the path has none */
+        std::string host = tt_fp::computer_name();
+        pp.machine = "\\\\" + (host.empty() ? std::string("DESKTOP-PC") : host);
+    }
 
     constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
     auto str_bytes = [&](const std::string &s, bool include) -> size_t {
@@ -1902,7 +1907,7 @@ static PDH_STATUS parse_counter_path_impl(const std::string &path_str, PDH_COUNT
     if (!tt_mem_writable(el, need)) return PDH_INVALID_ARGUMENT_;
 
     memset(el, 0, sizeof(*el));
-    el->dwInstanceIndex = pp.instance_index;
+    el->dwInstanceIndex = pp.has_instance ? pp.instance_index : 0xFFFFFFFFu;   /* Win11: -1 without an instance */
     uint8_t *dst = (uint8_t *)(el + 1);
     auto emit = [&](const std::string &s, bool include) -> C * {
         if (!include) return nullptr;
@@ -2269,14 +2274,16 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, 
 
 static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWORD *type, PDH_FMT_COUNTERVALUE_ *v)
 {
-    if (!v || !valid_fmt_type(fmt) || !tt_mem_writable(v, sizeof(*v))) return PDH_INVALID_ARGUMENT_;
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return PDH_INVALID_ARGUMENT_;
+    v->CStatus = 0xFFFFFFFFu;   /* Win11: a rejected call leaves CStatus -1 */
+    if (!valid_fmt_type(fmt)) return PDH_INVALID_ARGUMENT_;
     if (type && !tt_mem_writable(type, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
     if (type) *type = c->desc->perf_type;
-    if (c->instances.empty()) {
-        v->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
+    if (c->instances.empty() || !c->instances[0].samples) {
+        v->CStatus = 0xC0000BFAu;   /* Win11 26100 before the first PdhCollectQueryData (observed) */
         v->largeValue = 0;
         return PDH_INVALID_DATA_;
     }

@@ -200,6 +200,12 @@ bool d_u32_value(dctx &c, const tlv &t, DWORD *out)
     *out = v;
     return true;
 }
+/* a path length: Windows encodes the DWORD as a signed INTEGER, so a negative one decodes back to its bits */
+bool d_path_len(dctx &c, const tlv &t, DWORD *out)
+{
+    if (t.len && (t.v[0] & 0x80)) { int32_t v; if (!d_i32_value(c, t, &v)) return false; *out = (DWORD)v; return true; }
+    return d_u32_value(c, t, out);
+}
 char *d_oid(dctx &c, const tlv &t) { return c.pk.str(oid_decode(t.v, t.len)); }
 bool d_algid(dctx &c, const tlv &t, ALGID *a)
 {
@@ -643,7 +649,7 @@ DEC(dec_basic1)
     if (t.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
     der_reader r(t.v, t.len); tlv x; DWORD v;
     if (!r.expect(T_BITS, x) || !d_bits(c, x, b ? &b->SubjectType : nullptr)) return c.fail(r.err);
-    if (r.opt(T_INT, x)) { if (!d_u32_value(c, x, &v)) return false; if (b) { b->fPathLenConstraint = TRUE; b->dwPathLenConstraint = v; } }
+    if (r.opt(T_INT, x)) { if (!d_path_len(c, x, &v)) return false; if (b) { b->fPathLenConstraint = TRUE; b->dwPathLenConstraint = v; } }
     if (r.opt(T_SEQ, x)) return d_seq_of(c, x, b ? &b->cSubtreesConstraint : nullptr, b ? &b->rgSubtreesConstraint : nullptr, [&](const tlv &n, BLOB *bl) { d_raw(c, n, bl); return true; });
     return true;
 }
@@ -653,7 +659,7 @@ DEC(dec_basic2)
     if (t.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
     der_reader r(t.v, t.len); tlv x; DWORD v;
     if (r.opt(T_BOOL, x)) { if (x.len != 1) return c.fail(E_ASN1_CORRUPT); if (b) b->fCA = x.v[0] != 0; }
-    if (r.opt(T_INT, x)) { if (!d_u32_value(c, x, &v)) return false; if (b) { b->fPathLenConstraint = TRUE; b->dwPathLenConstraint = v; } }
+    if (r.opt(T_INT, x)) { if (!d_path_len(c, x, &v)) return false; if (b) { b->fPathLenConstraint = TRUE; b->dwPathLenConstraint = v; } }
     if (r.err) return c.fail(r.err);
     if (r.more()) return c.fail(E_ASN1_CORRUPT);
     return true;
@@ -1591,7 +1597,7 @@ ENC(enc_basic1, BASIC1)
 {
     if (!bitblob_ok(c, s.SubjectType)) return false;
     bytes v; append(v, e_bits(s.SubjectType));
-    if (s.fPathLenConstraint) append(v, der_int(s.dwPathLenConstraint));
+    if (s.fPathLenConstraint) append(v, der_int((int32_t)s.dwPathLenConstraint));   /* Win11: a signed INTEGER (-1: 02 01 FF) */
     if (s.cSubtreesConstraint) { if (!arr_ok(c, s.cSubtreesConstraint, s.rgSubtreesConstraint)) return false; bytes n; for (DWORD i = 0; i < s.cSubtreesConstraint; i++) { if (!blob_ok(c, s.rgSubtreesConstraint[i])) return false; e_blob_raw(s.rgSubtreesConstraint[i], n); } der_put(v, T_SEQ, n); }
     der_put(o, T_SEQ, v);
     return true;
@@ -1601,7 +1607,7 @@ ENC(enc_basic2, BASIC2)
 {
     bytes v;
     if (s.fCA) { v.push_back(T_BOOL); v.push_back(1); v.push_back(0xFF); }
-    if (s.fPathLenConstraint) append(v, der_int(s.dwPathLenConstraint));
+    if (s.fPathLenConstraint) append(v, der_int((int32_t)s.dwPathLenConstraint));   /* Win11: a signed INTEGER (-1: 02 01 FF) */
     der_put(o, T_SEQ, v);
     return true;
 }
@@ -2823,13 +2829,26 @@ DWORD default_value_type(const char *oid)
     return 0;
 }
 }
+/* an unquoted "#" + hex digits value; shortcut: other "#" forms stay text, upgrade when Windows evidence shows them */
+static bool hex_value(const std::vector<WCHAR> &val, std::vector<BYTE> &out)
+{
+    if (val.size() < 3 || val[0] != '#' || !(val.size() & 1)) return false;
+    auto nib = [](WCHAR c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    for (size_t i = 1; i < val.size(); i += 2) {
+        int h = nib(val[i]), l = nib(val[i + 1]);
+        if (h < 0 || l < 0) return false;
+        out.push_back((BYTE)(h << 4 | l));
+    }
+    return true;
+}
 static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWORD *len, const WCHAR **err_at)
 {
     (void)enc;
     if (err_at) *err_at = nullptr;
     if (!x500 || !len) return fail(ERROR_INVALID_PARAMETER);
     DWORD fmt = type & 0xFFFF;
-    struct item { std::string oid; std::vector<WCHAR> val; bool plus; };
+    if (fmt == STR_SIMPLE) return fail(E_INVALIDARG_);   /* Win11 26100: CERT_SIMPLE_NAME_STR cannot be parsed back */
+    struct item { std::string oid; std::vector<WCHAR> val; bool plus; bool quoted; };
     std::vector<item> items;
     const WCHAR *p = x500;
     auto is_sep = [&](WCHAR c) {
@@ -2848,8 +2867,8 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         while (!key.empty() && key.back() == ' ') key.pop_back();
         std::string oid;
         if (*p != '=') {
-            if (fmt == STR_SIMPLE) { oid = "2.5.4.3"; p = ks; }   /* a bare value is a common name */
-            else { if (err_at) *err_at = ks; return fail(E_INVALID_X500); }
+            if (err_at) *err_at = ks;
+            return fail(E_INVALID_X500);
         } else {
             p++;
             std::vector<WCHAR> z = key; z.push_back(0);
@@ -2861,7 +2880,8 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         }
         while (*p == ' ') p++;
         std::vector<WCHAR> val;
-        if (*p == '"' && !(type & STR_NO_QUOTING)) {
+        bool quoted = *p == '"' && !(type & STR_NO_QUOTING);
+        if (quoted) {
             p++;
             for (;;) {
                 if (!*p) { if (err_at) *err_at = p; return fail(E_INVALID_X500); }
@@ -2873,7 +2893,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
             while (*p && !is_sep(*p) && !(*p == '+' && !(type & STR_NO_PLUS))) val.push_back(*p++);
             while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
         }
-        items.push_back({ oid, val, plus_next });
+        items.push_back({ oid, val, plus_next, quoted });
         plus_next = false;
         if (*p == '+' && !(type & STR_NO_PLUS)) { plus_next = true; p++; }
         else if (*p && is_sep(*p)) p++;
@@ -2889,6 +2909,12 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         std::vector<std::vector<BYTE>> atvs;
         for (auto &it : r) {
             std::vector<BYTE> v = der_oid(it.oid.c_str());
+            std::vector<BYTE> raw;
+            if (!it.quoted && hex_value(it.val, raw)) {   /* "#0403..": the bytes as an OCTET STRING (Win11 26100) */
+                append(v, der_wrap(T_OCTETS, raw));
+                atvs.push_back(der_wrap(T_SEQ, v));
+                continue;
+            }
             DWORD vt = default_value_type(it.oid.c_str());
             bool printable = true, ascii = true;
             for (WCHAR c : it.val) { if (!printable_ch(c)) printable = false; if (c > 0x7F) ascii = false; }

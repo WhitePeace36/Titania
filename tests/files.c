@@ -705,13 +705,14 @@ static int test_lz(void)
     INT h = LZOpenFileA("lzfile.tx_", &ofs, OF_READ);
     RCHECK((h & 3) && ofs.cBytes == sizeof ofs && ofs.nErrCode == 0 && !lstrcmpiA(ofs.szPathName, full));
     RCHECK(LZRead(h, buf, 20) == 20 && !memcmp(buf, text, 20));
-    RCHECK(LZRead(h, buf, 20) == LZERROR_READ);                                 /* at the end */
+    RCHECK(LZRead(h, buf, 20) == 0);                                            /* at the end: nothing (Win11) */
     RCHECK(LZRead(h, buf, 0) == 0);
     RCHECK(LZSeek(h, 5, 0) == 5 && LZRead(h, buf, 4) == 4 && !memcmp(buf, "is a", 4));   /* backwards: restarts */
     RCHECK(LZSeek(h, -3, 2) == 17 && LZRead(h, buf, 10) == 3 && !memcmp(buf, "le.", 3));  /* from the end */
     RCHECK(LZSeek(h, 0, 1) == 20 && LZSeek(h, -10, 1) == 10 && LZRead(h, buf, 4) == 4 && !memcmp(buf, "test", 4));
-    RCHECK(LZSeek(h, 21, 0) == LZERROR_BADVALUE && LZSeek(h, -1, 0) == LZERROR_BADVALUE && LZSeek(h, 0, 3) == LZERROR_BADVALUE);
+    RCHECK(LZSeek(h, -1, 0) == LZERROR_BADVALUE && LZSeek(h, 0, 3) == LZERROR_BADVALUE);
     RCHECK(LZSeek(h, 0, 1) == 14);                                              /* a failed seek moves nothing */
+    RCHECK(LZSeek(h, 21, 0) == 21 && LZRead(h, buf, 4) == 0 && LZSeek(h, 14, 0) == 14);   /* past the end (Win11) */
     RCHECK(LZRead(h, buf, -1) == LZERROR_BADVALUE);
     LZClose(h);
     /* a header length beyond the data (the original sample): reads end with the data */

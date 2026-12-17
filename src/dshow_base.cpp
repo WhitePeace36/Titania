@@ -203,6 +203,13 @@ bool weq(const WCHAR *a, const WCHAR *b)
 
 /* ================================================================== media types */
 
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+__attribute__((noinline)) HRESULT null_arg_fault(ULONG_PTR write)
+{
+    ULONG_PTR info[2] = { write, 0 };
+    tt_RaiseException(0xC0000005u, 0, 2, info);
+    return E_POINTER;
+}
 void mt_free(AM_MEDIA_TYPE *mt)
 {
     if (!mt) return;
@@ -411,8 +418,12 @@ public:
     }
     HRESULT WINAPI SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *actual) override
     {
-        if (!req || !actual) return E_POINTER;
+        /* Win11 quartz: NULL actual is E_POINTER, a NULL request is dereferenced (access violation), and
+         * actual is zeroed before any check fails */
+        if (!actual) return E_POINTER;
+        if (!req) return null_arg_fault(0);
         tt::ScopedLock l(lock_);
+        memset(actual, 0, sizeof(*actual));
         if (committed_) return VFW_E_ALREADY_COMMITTED;
         if (all_.size() != free_.size()) return VFW_E_BUFFERS_OUTSTANDING;
         if (req->cbAlign <= 0 || (req->cbAlign & (req->cbAlign - 1))) return VFW_E_BADALIGN;

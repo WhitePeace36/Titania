@@ -228,7 +228,7 @@ static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, 
                 }
             } else if (type != 4) {
                 memcpy(out, o.c_str(), std::min<size_t>(*cch, o.size()));
-                *cch = need;
+                if (*cch + 1 == need) *cch = need;   /* Win11: only one short reports the size; else unchanged */
             }
         }
         tt_set_last_error(ERROR_MORE_DATA);
@@ -257,7 +257,7 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
         return FALSE;
     }
     if (*cch < need) {
-        if (type != 4 && type != 0xc) *cch = need;
+        if (type != 4 && type != 0xc && *cch + 1 == need) *cch = need;   /* as the A form */
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
     }

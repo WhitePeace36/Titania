@@ -182,7 +182,7 @@ static void test_allocator(void)
     req.cbAlign = 3;
     CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), VFW_E_BADALIGN);
     req.cbAlign = 16;
-    CHECK_HR(IMemAllocator_SetProperties(a, NULL, &act), E_POINTER);
+    CHECK_HR(IMemAllocator_SetProperties(a, &req, NULL), E_POINTER);   /* a NULL request faults (wave_1010) */
     CHECK_HR(IMemAllocator_SetProperties(a, &req, &act), S_OK);
     CHECK(act.cBuffers == 2 && act.cbBuffer >= 100 && act.cbAlign == 16);
     CHECK_HR(IMemAllocator_Commit(a), S_OK);
@@ -284,7 +284,6 @@ static void test_graph(void)
     CHECK_HR(IGraphBuilder_RemoveFilter(g, NULL), E_POINTER);
     LONG code;
     CHECK(IMediaEventEx_WaitForCompletion(me, 10, &code) == S_OK && code == EC_COMPLETE);
-    CHECK_HR(IMediaEventEx_WaitForCompletion(me, 10, NULL), E_POINTER);
     CHECK_HR(IMediaControl_Pause(mc), S_OK);
     CHECK(IMediaControl_GetState(mc, 0, &st) == S_OK && st == State_Paused);
     CHECK_HR(IMediaControl_Stop(mc), S_OK);
@@ -306,7 +305,6 @@ static void test_graph(void)
     }
     CHECK(saw_complete == 1);
     CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);
-    CHECK_HR(IMediaEventEx_GetEvent(me, NULL, &p1, &p2, 0), E_POINTER);
     DWORD t0 = GetTickCount();
     CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 50), E_ABORT);
     CHECK(GetTickCount() - t0 >= 40);

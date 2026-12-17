@@ -128,7 +128,7 @@ static CDECL BOOL tt_FDIIsCabinet(void *h, INT_PTR hf, FDICABINETINFO_ *info)
     bool ok = c.open();
     sk(hf, base, 0);
     tt_set_last_error(saved_err);
-    if (!ok) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
+    if (!ok) return FALSE;   /* Win11 26100: not a cabinet is no error, the ERF stays as it was */
     info->cbCabinet = (LONG)c.size; info->cFolders = (USHORT)c.folders.size(); info->cFiles = (USHORT)c.files.size();
     info->setID = c.set_id; info->iCabinet = c.index;
     info->fReserve = (c.flags & 4) != 0; info->hasprev = (c.flags & 1) != 0; info->hasnext = (c.flags & 2) != 0;
@@ -182,6 +182,11 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         }
         return true;
     });
+    /* Win11 offers a file (fdintCOPY_FILE) before reading its data: a folder that fails to decode between files
+     * still announces the next one, then the copy fails */
+    if (!ok && !abort && !target_error && std::all_of(handles.begin(), handles.end(), [](INT_PTR x) { return !x; }))
+        for (size_t i = 0; i < c.files.size(); i++)
+            if (!started[i]) { announce(i); break; }
     for (INT_PTR fh : handles) if (fh && fh != -1) cl(fh);
     cl(hf);
     if (!ok) {
@@ -570,7 +575,7 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
     fci_put16(cab, (uint16_t)st->files.size());
     fci_put16(cab, flags);
     fci_put16(cab, st->ccab.setID);
-    fci_put16(cab, (uint16_t)st->ccab.iCab);
+    fci_put16(cab, (uint16_t)(st->ccab.iCab - 1));   /* Win11: the header's iCabinet is 0-based, CCAB.iCab 1-based */
 
     if (has_reserve) {
         fci_put16(cab, (uint16_t)st->ccab.cbReserveCFHeader);

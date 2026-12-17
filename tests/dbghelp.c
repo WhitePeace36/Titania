@@ -1958,7 +1958,8 @@ static void test_pdh_413(void)
         DWORD wbsz = sizeof(wpbuf);
         PDH_COUNTER_PATH_ELEMENTS_W *pew = (PDH_COUNTER_PATH_ELEMENTS_W *)wpbuf;
         CHECK(PdhParseCounterPathW(wpath, pew, &wbsz, 0) == ERROR_SUCCESS);
-        CHECK(pew->szMachineName == NULL && pew->szParentInstance == NULL);
+        /* Win11 names the local machine when the path has none */
+        CHECK(pew->szMachineName && pew->szMachineName[0] == '\\' && pew->szMachineName[1] == '\\' && pew->szMachineName[2] && pew->szParentInstance == NULL);
         CHECK(pew->szObjectName && !wcscmp(pew->szObjectName, L"Processor"));
         CHECK(pew->szInstanceName && !wcscmp(pew->szInstanceName, L"_Total"));
         CHECK(pew->szCounterName && !wcscmp(pew->szCounterName, L"% Processor Time"));

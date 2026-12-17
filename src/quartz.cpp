@@ -1581,7 +1581,7 @@ HRESULT MediaEvent::GetEventHandle(OAEVENT *h)
 }
 HRESULT MediaEvent::GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms)
 {
-    if (!code || !p1 || !p2) return E_POINTER;
+    if (!code || !p1 || !p2) return null_arg_fault(1);
     pthread_mutex_lock(&g->ev_lock_);
     REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)(DWORD)ms * 10000;
     while (g->events_.empty()) {
@@ -1603,7 +1603,7 @@ HRESULT MediaEvent::GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms)
 }
 HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
 {
-    if (!code) return E_POINTER;
+    if (!code) return null_arg_fault(1);   /* Win11: unchecked, like GetEvent, GetRate, GetCapabilities */
     *code = 0;
     {
         tt::ScopedLock l(g->lock_);
@@ -1670,7 +1670,8 @@ HRESULT MediaEvent::GetNotifyFlags(LONG *flags)
 /* ---- IMediaSeeking ---- */
 HRESULT Seeking::GetCapabilities(DWORD *caps)
 {
-    if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
+    if (!caps) return null_arg_fault(1);
+    if (!tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
     std::vector<IMediaSeeking_ *> s;
     {
         tt::ScopedLock l(g->lock_);
@@ -1703,7 +1704,8 @@ HRESULT Seeking::IsFormatSupported(const GUID *fmt)
 }
 HRESULT Seeking::SetTimeFormat(const GUID *fmt)
 {
-    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
+    if (!fmt) return null_arg_fault(0);
+    if (!tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
     tt::ScopedLock l(g->lock_);
     if (g->state_ != State_Stopped) return VFW_E_WRONG_STATE;
     return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : E_NOTIMPL;
@@ -1902,7 +1904,8 @@ HRESULT Seeking::SetRate(double rate)
 }
 HRESULT Seeking::GetRate(double *rate)
 {
-    if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+    if (!rate) return null_arg_fault(1);
+    if (!tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
     tt::ScopedLock l(g->lock_);
     *rate = g->rate_;
     return S_OK;
@@ -1911,7 +1914,8 @@ HRESULT Seeking::GetRate(double *rate)
 /* ---- IMediaPosition ---- */
 HRESULT Position::get_Duration(REFTIME *t)
 {
-    if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+    if (!t) return null_arg_fault(1);
+    if (!tt_mem_writable(t, sizeof(*t))) return E_POINTER;
     LONGLONG d = 0;
     HRESULT hr = g->ms_.GetDuration(&d);
     *t = d / 1e7;

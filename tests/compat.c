@@ -776,8 +776,8 @@ static void test_mmio(void)
     c2.ckid = mmioFOURCC('n', 'o', 'n', 'e');
     mmioSeek(h, r2.dwDataOffset + 4, SEEK_SET);
     CHECK(mmioDescend(h, &c2, &r2, MMIO_FINDCHUNK) == MMIOERR_CHUNKNOTFOUND);
-    /* not found: the position is where the search started (bug: left after the last chunk) */
-    CHECK(mmioSeek(h, 0, SEEK_CUR) == (LONG)r2.dwDataOffset + 4);
+    /* not found: the position stays where the search stopped, the parent's end (Win11 26100) */
+    CHECK(mmioSeek(h, 0, SEEK_CUR) == (LONG)(r2.dwDataOffset + ((r2.cksize + 1) & ~1u)));
     /* a zero form type (MMIO_FINDRIFF/FINDLIST) or ckid (MMIO_FINDCHUNK) matches any (bug: only 0;
      * Wine's mmio.c test_mmioDescend) */
     mmioSeek(h, 0, SEEK_SET);
@@ -787,7 +787,7 @@ static void test_mmio(void)
     CHECK(mmioDescend(h, &c2, &r2, MMIO_FINDCHUNK) == 0 && c2.ckid == mmioFOURCC('f', 'm', 't', ' ') && c2.fccType == 0);
     mmioSeek(h, 0, SEEK_SET);
     memset(&r2, 0x66, sizeof r2); r2.fccType = 0;
-    CHECK(mmioDescend(h, &r2, NULL, MMIO_FINDLIST) == MMIOERR_CHUNKNOTFOUND && mmioSeek(h, 0, SEEK_CUR) == 0);   /* no LIST at all */
+    CHECK(mmioDescend(h, &r2, NULL, MMIO_FINDLIST) == MMIOERR_CHUNKNOTFOUND && mmioSeek(h, 0, SEEK_CUR) == (LONG)riff.cksize + 8);   /* no LIST: at the end */
     /* copy the bytes to a file, then read it buffered the way the DirectX SDK samples do */
     LONG size = riff.cksize + 8;
     char *bytes = malloc(size);

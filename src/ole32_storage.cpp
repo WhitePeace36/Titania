@@ -448,6 +448,7 @@ public:
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
     {
         if (newpos && !tt_mem_writable(newpos, sizeof(*newpos))) return cfb::STG_E_INVALIDPOINTER;
+        if (newpos) *newpos = 0;   /* Win11: zeroed first, so a failed seek reports 0 */
         uint64_t out_pos = 0;
         {
             Lock l(doc);
@@ -485,6 +486,8 @@ public:
         if (rd) *rd = 0;
         if (wr) *wr = 0;
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
+        uint64_t dpos;   /* Win11 asks the destination for its position first: a reverted one fails the copy */
+        if (HRESULT dh = dst->Seek(0, 1 /* STREAM_SEEK_CUR */, &dpos); dh < 0) return dh;
         struct Pin { Stream *s; explicit Pin(Stream *x) : s(x) { s->AddRef(); } ~Pin() { s->Release(); } } pin(this);
         std::vector<uint8_t> buf(65536);
         uint64_t total_r = 0, total_w = 0;
@@ -688,6 +691,7 @@ public:
         uint32_t n;
         HRESULT hr;
         if (vt->find(vn, nm, &n) >= 0) {
+            if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: an open element, before it exists */
             if (ro) return type == cfb::T_STORAGE ? cfb::STG_E_FILEALREADYEXISTS : cfb::STG_E_ACCESSDENIED;
             if (!(m & STGM_CREATE)) return cfb::STG_E_FILEALREADYEXISTS;
             if ((hr = vt->destroy(n)) < 0) return hr;
@@ -699,7 +703,7 @@ public:
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name) return cfb::STG_E_INVALIDNAME;
+        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         Lock l(doc);
         HRESULT hr = child_mode(m, false, true);
         if (hr < 0) return hr;
@@ -715,17 +719,17 @@ public:
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name) return cfb::STG_E_INVALIDNAME;
+        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         if (m & STGM_CREATE) return cfb::STG_E_INVALIDFLAG;
         Lock l(doc);
         HRESULT hr = child_mode(m, false, false);
         if (hr < 0) return hr;
         ustr nm = wstr(name);
-        if (nm.size() > 31) return cfb::STG_E_INVALIDNAME;
         uint32_t n;
         cfb::Info in;
-        if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0 || in.type != cfb::T_STREAM) return cfb::STG_E_FILENOTFOUND;
-        if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;
+        if (vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
+        if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: open beats the wrong type */
+        if (vt->info(n, in) < 0 || in.type != cfb::T_STREAM) return cfb::STG_E_FILENOTFOUND;
         *out = new (std::nothrow) Stream(doc, child(n), m);
         return *out ? S_OK : cfb::STG_E_INSUFFICIENTMEMORY;
     }
@@ -734,7 +738,7 @@ public:
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name) return cfb::STG_E_INVALIDNAME;
+        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         Lock l(doc);
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
         HRESULT hr = child_mode(m, true, true);
@@ -750,7 +754,7 @@ public:
         if (r) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name) return cfb::STG_E_INVALIDNAME;
+        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         if (priority) return cfb::STG_E_INVALIDFUNCTION;
         if (m & STGM_CREATE) return cfb::STG_E_INVALIDFLAG;
         Lock l(doc);
@@ -758,11 +762,11 @@ public:
         HRESULT hr = child_mode(m, true);
         if (hr < 0) return hr;
         ustr nm = wstr(name);
-        if (nm.size() > 31) return cfb::STG_E_INVALIDNAME;
         uint32_t n;
         cfb::Info in;
-        if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0 || in.type != cfb::T_STORAGE) return cfb::STG_E_FILENOTFOUND;
-        if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;
+        if (vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
+        if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: open beats the wrong type */
+        if (vt->info(n, in) < 0 || in.type != cfb::T_STORAGE) return cfb::STG_E_FILENOTFOUND;
         /* only a transacted child can open with parts left out: in direct mode that would destroy them (Windows: must be NULL) */
         if (exclude && !(m & STGM_TRANSACTED)) return cfb::STG_E_INVALIDPARAMETER;
         Storage *s = new (std::nothrow) Storage(doc, child(n), m, false);
@@ -1032,8 +1036,9 @@ public:
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         uint32_t n, x;
+        /* Win11 26100 checks the destination first: an open one is denied, an existing one exists */
+        if (vt->find(vn, nt, &x) >= 0) return doc->is_open(vt, x) ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_FILEALREADYEXISTS;
         if (vt->find(vn, wstr(from), &n) < 0) return cfb::STG_E_FILENOTFOUND;
-        if (vt->find(vn, nt, &x) >= 0) return cfb::STG_E_FILEALREADYEXISTS;
         if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;
         return vt->rename(n, nt);
     }

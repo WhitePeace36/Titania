@@ -747,7 +747,9 @@ bool filter_match(const wstr &f, const wstr &t)
 template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *count, CREDENTIAL_<C> ***out)
 {
     if (flags & ~(DWORD)CRED_ENUMERATE_ALL_CREDENTIALS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!count || !out || ((flags & CRED_ENUMERATE_ALL_CREDENTIALS) && filter)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* Win11 26100: a filter with CRED_ENUMERATE_ALL_CREDENTIALS is ERROR_INVALID_FLAGS */
+    if ((flags & CRED_ENUMERATE_ALL_CREDENTIALS) && filter) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
+    if (!count || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *count = 0; *out = NULL;
     wstr f; if (filter) f = in_str(filter);
     tt::ScopedLock l(cred_lock);

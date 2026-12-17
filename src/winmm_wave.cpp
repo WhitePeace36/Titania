@@ -461,7 +461,7 @@ MMRESULT check_hdr(wave_out *w, WAVEHDR_ *h, UINT size)
 template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
 {
     static const struct { MMRESULT e; const char *s; } texts[] = {
-        { 0, "The command was carried out." }, { 1, "An undefined external error occurred." },
+        { 0, "The specified command was carried out." }, { 1, "An undefined external error occurred." },
         { 2, "A device ID has been used that is out of range for your system." }, { 3, "The driver was not enabled." },
         { 4, "The specified device is already in use. Wait until it is free, and then try again." },
         { 5, "The specified device handle is invalid." }, { 6, "There is no driver installed on your system." },
@@ -479,8 +479,8 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
         { 68, "The current MIDI Mapper setup refers to a MIDI device that is not installed on the system." },
         { 69, "The current MIDI setup is damaged. Copy the original MIDIMAP.CFG file to the Windows SYSTEM directory, and then try again." },
     };
+    if (!n) return MMSYSERR_NOERROR;   /* Win11: a zero-size buffer succeeds first, NULL or not */
     if (!buf) return MMSYSERR_INVALPARAM;
-    if (!n) return MMSYSERR_NOERROR;
     for (auto &t : texts) if (t.e == e) {
         UINT i = 0;
         for (; t.s[i] && i + 1 < n; i++) buf[i] = (C)t.s[i];

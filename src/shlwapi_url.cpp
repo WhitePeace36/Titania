@@ -175,7 +175,7 @@ HRESULT apply_scheme(const WCHAR *url, wstr &res, DWORD flags)
     return S_FALSE;
 }
 
-/* UrlCreateFromPath: "file:" URLs; spaces, '%' and '#' escaped */
+/* UrlCreateFromPath: "file:" URLs; spaces, '%', '#' and '?' escaped (Win11: \\?\C:\x is file://%3F/C:/x) */
 template <class C> HRESULT create_from_path(const C *path, std::basic_string<C> &res)
 {
     if (scheme_len(path)) { res = path; return S_FALSE; }
@@ -187,7 +187,7 @@ template <class C> HRESULT create_from_path(const C *path, std::basic_string<C> 
     for (; *p; p++) {
         C c = *p;
         if (c == '\\') res += (C)'/';
-        else if (c == ' ' || c == '%' || c == '#') {
+        else if (c == ' ' || c == '%' || c == '#' || c == '?') {
             static const char hex[] = "0123456789ABCDEF";
             res += (C)'%'; res += (C)hex[(unsigned)c >> 4]; res += (C)hex[c & 15];
         } else res += c;

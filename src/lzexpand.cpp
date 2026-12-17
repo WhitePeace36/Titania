@@ -15,9 +15,10 @@
  *    packed comes back unchanged, rewound. 16 slots as on Windows, but the values are 0x401 + 4 * slot rather than
  *    0x400 + slot: real handles are multiples of 4, so one can never be taken for an LZ handle (Windows has that
  *    ambiguity). One recursive lock covers each call, so LZClose on another thread cannot free a state in use.
- *  - LZRead expands from the current LZ position (a seek backwards restarts the expansion); at the end of the
- *    data a read that returns nothing is LZERROR_READ. LZSeek moves only the expanded position (SEEK_END
- *    counts from the expanded length, a position outside [0, length] is LZERROR_BADVALUE).
+ *  - LZRead expands from the current LZ position (a seek backwards restarts the expansion); at or past the
+ *    expanded length a read returns 0 (Win11 26100), packed data ending early is LZERROR_READ. LZSeek moves only
+ *    the expanded position (SEEK_END counts from the expanded length; past the end is allowed, a negative
+ *    position is LZERROR_BADVALUE).
  *  - LZCopy/CopyLZFile expand (or copy) a whole file and give the target the source's write time; a plain
  *    source handle stays the caller's (only an LZ state LZCopy made for it is freed).
  *  - LZOpenFile opens with OpenFile, then the packed name (the last character of the extension replaced by
@@ -165,10 +166,10 @@ int lz_read(int fd, char *buf, int n)
     if (s->at > s->want) restart(s);   /* backwards: from the start */
     BYTE b;
     while (s->at < s->want) if (!expand_one(s, &b)) break;
-    if (s->at != s->want) return n ? LZERROR_READ : 0;
+    if (s->at != s->want) return n && s->at < s->length ? LZERROR_READ : 0;   /* past the end: nothing, no error */
     int done = 0;
     while (done < n && expand_one(s, &b)) { buf[done++] = (char)b; s->want++; }
-    return done || !n ? done : LZERROR_READ;
+    return done || !n || s->at >= s->length ? done : LZERROR_READ;
 }
 std::string full_path(const char *name)
 {
@@ -312,7 +313,7 @@ static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
     default: return LZERROR_BADVALUE;
     }
     int64_t to = base + off;
-    if (to < 0 || to > (int64_t)s->length) return LZERROR_BADVALUE;
+    if (to < 0 || to > INT32_MAX) return LZERROR_BADVALUE;   /* Win11: past the end is allowed */
     s->want = (DWORD)to;
     return (LONG)to;
 }

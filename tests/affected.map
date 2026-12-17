@@ -2363,3 +2363,23 @@ src/wic.cpp               ^(wic|wic_conf_603|wave_959|wave_1009_sweep59_60)\b
 src/wic_convert.cpp       ^(wic|wic_conf_603|d2d1|wave_1009_sweep59_60)\b
 src/wic_codecs.cpp        ^(wic|wic_conf_603|wave_1009_sweep59_60)\b
 src/mfplat.cpp            ^(mfplat|wave_865|wave_1009_sweep59_60)\b
+# Wave 1010: Win11 26100 parity, Sweep Packs 61/63
+tests/wave_1010_sweep61_63.c   ^wave_1010_sweep61_63\b
+tests/wave_1010_sweep61_63.rc  ^wave_1010_sweep61_63\b
+src/quartz.cpp            ^(dshow|wave_1010_sweep61_63)\b
+src/dshow.h               ^(dshow|wave_1010_sweep61_63)\b
+src/dshow_base.cpp        ^(dshow|wave_1010_sweep61_63)\b
+src/mmio.cpp              ^(winmm|compat|wave_959|wave_982|wave_1010_sweep61_63)\b
+src/winmm_wave.cpp        ^(winmm|midi|wave_1010_sweep61_63)\b
+src/crypt_msg.cpp         ^(crypt32|wave_954|wave_1010_sweep61_63)\b
+src/crypt_asn1.cpp        ^(crypt32|wave_1010_sweep61_63)\b
+src/shlwapi_url.cpp       ^(shlwapi|wave_1010_sweep61_63)\b
+src/ole32_storage.cpp     ^(storage|wave_1010_sweep61_63)\b
+src/msi_db.cpp            ^(msi|wave_842|wave_919|wave_1010_sweep61_63)\b
+src/lzexpand.cpp          ^(files|wave_979|wave_1010_sweep61_63)\b
+src/cabinet.cpp           ^(msi|wave_1000|wave_1002_ntlm_cab|wave_1010_sweep61_63)\b
+src/setupapi_inf.cpp      ^(setupapi|wave_1010_sweep61_63)\b
+src/dbghelp.cpp           ^(dbghelp|wave_1010_sweep61_63)\b
+src/version.cpp           ^(amdlibs|wave_1010_sweep61_63)\b
+src/pdh.cpp               ^(dbghelp|kernelext|wave_984|wave_1010_sweep61_63)\b
+src/credman.cpp           ^(credman|wave_1010_sweep61_63)\b

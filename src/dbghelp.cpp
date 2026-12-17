@@ -5741,12 +5741,19 @@ static WINAPI void *tt_CheckSumMappedFile(void *base, DWORD len, DWORD *header_s
     return nt;
 }
 /* MapFileAndCheckSumA/W: CHECKSUM_SUCCESS 0, CHECKSUM_OPEN_FAILURE 1, CHECKSUM_MAP_FAILURE 2 */
-static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_sum)
+DWORD tt_path_error(const char *unix_path, int e);   /* src/file.cpp */
+/* CHECKSUM_OPEN_FAILURE carries CreateFile's error (Win11: a missing directory 3, a directory named with a
+ * trailing separator 3, a plain directory ERROR_ACCESS_DENIED) */
+static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_sum, bool trailing_sep)
 {
     int fd = unix_path ? open(unix_path, O_RDONLY | O_CLOEXEC) : -1;
-    if (fd < 0) return 1;
-    struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > 0xFFFFFFFFll) { close(fd); return 1; }
+    if (fd < 0) { tt_set_last_error(unix_path ? tt_path_error(unix_path, errno) : 3 /* ERROR_PATH_NOT_FOUND */); return 1; }
+    struct stat st = {};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > 0xFFFFFFFFll) {
+        tt_set_last_error(S_ISDIR(st.st_mode) && trailing_sep ? 3 /* ERROR_PATH_NOT_FOUND */ : 5 /* ERROR_ACCESS_DENIED */);
+        close(fd);
+        return 1;
+    }
     size_t n = (size_t)st.st_size;
     void *m = n ? mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0) : nullptr;
     close(fd);
@@ -5763,8 +5770,10 @@ static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_
 static WINAPI DWORD tt_MapFileAndCheckSumA(const char *file, DWORD *header_sum, DWORD *check_sum)
 {
     if (!file || !header_sum || !check_sum) return 1;
+    size_t l = 0;
+    if (!tt_safe_cstrnlen(file, 32768, &l)) return 1;
     char *u = tt_win_to_unix(file);
-    DWORD r = map_and_sum(u, header_sum, check_sum);
+    DWORD r = map_and_sum(u, header_sum, check_sum, l && (file[l - 1] == '\\' || file[l - 1] == '/'));
     free(u);
     return r;
 }

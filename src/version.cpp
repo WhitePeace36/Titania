@@ -52,9 +52,11 @@ bool rva_to_off(const std::vector<pe_section> &secs, uint64_t fsize, uint32_t rv
     return false;
 }
 
-bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *have_file = nullptr)
+/* no_type: a resource directory without RT_VERSION (Windows: ERROR_RESOURCE_TYPE_NOT_FOUND, not _DATA_) */
+bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *have_file = nullptr, bool *no_type = nullptr)
 {
     if (have_file) *have_file = false;
+    if (no_type) *no_type = false;
     if (!path) return false;
     /* O_NONBLOCK: a FIFO with the name must not block; pread only headers and RT_VERSION (never
      * mapping or loading multi-GiB installers into RAM under -fno-exceptions). */
@@ -153,7 +155,12 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     };
 
     uint64_t t = 0, n = 0, l = 0;
-    if (!find_entry(root, true, 16, &t) || !find_entry(t, false, 0, &n) || !find_entry(n, false, 0, &l)) {
+    if (!find_entry(root, true, 16, &t)) {
+        if (no_type) *no_type = true;
+        close(fd);
+        return false;
+    }
+    if (!find_entry(t, false, 0, &n) || !find_entry(n, false, 0, &l)) {
         close(fd);
         return false;
     }
@@ -304,15 +311,15 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
     /* a builtin's system32 file (review 216 L2: a base DLL's is 2 MB of mostly zeros, read per call): no resources,
      * the synthesised block without reading it */
     if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); out = synth(base); tt_set_last_error(0); return true; }
-    bool have_file = false;
-    bool have_res = u && read_version_resource(u, out, &have_file);
+    bool have_file = false, no_type = false;
+    bool have_res = u && read_version_resource(u, out, &have_file, &no_type);
     free(u);
     if (!have_file && slash == std::string::npos) {   /* a bare name: the module search path */
         typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
         WCHAR full[1024];
         if (((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(nullptr, file, nullptr, 1024, full, nullptr)) {
             tt::U8 fu(full); char *uu = tt_win_to_unix(fu.c_str());
-            have_res = uu && read_version_resource(uu, out, &have_file);
+            have_res = uu && read_version_resource(uu, out, &have_file, &no_type);
             free(uu);
         }
     }
@@ -321,7 +328,7 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
      * resource (AGS 4.0.3, 6.0) it has none, as on Windows (bug: it got Titania's synthesised block) */
     bool ags_file = have_file && (stem == "amd_ags_x64" || stem == "amd_ags_x86");
     if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { out = synth(base); tt_set_last_error(0); return true; }
-    tt_set_last_error(have_file ? 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */ : 2);
+    tt_set_last_error(!have_file ? 2 : no_type ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
     return false;
 }
 

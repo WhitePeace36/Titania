@@ -1965,7 +1965,7 @@ static void test_fci(void)
     int fd = _open(cab_full, _O_BINARY | _O_RDONLY);
     CHECK(fd >= 0);
     CHECK(FDIIsCabinet(hfdi, fd, &ci));
-    CHECK(ci.cFiles == 5 && ci.cFolders == 3 && ci.setID == 0x4242 && ci.iCabinet == 1 && !ci.hasnext && !ci.hasprev);
+    CHECK(ci.cFiles == 5 && ci.cFolders == 3 && ci.setID == 0x4242 && ci.iCabinet == 0 /* Win11: 0-based in the header */ && !ci.hasnext && !ci.hasprev);
     _close(fd);
 
     fdi_files = fdi_closed = 0;

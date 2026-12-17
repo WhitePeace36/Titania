@@ -1269,7 +1269,8 @@ int main(int argc, char **argv)
     CHECK(waveOutSetPlaybackRate(h, 0x10000) == MMSYSERR_NOTSUPPORTED);
     char text[256]; WCHAR wtext[256];
     CHECK(waveOutGetErrorTextA(12345, text, sizeof text) == MMSYSERR_BADERRNUM);
-    CHECK(waveOutGetErrorTextA(WAVERR_UNPREPARED, NULL, 0) == MMSYSERR_INVALPARAM);
+    CHECK(waveOutGetErrorTextA(WAVERR_UNPREPARED, NULL, 0) == MMSYSERR_NOERROR);   /* Win11: size 0 first */
+    CHECK(waveOutGetErrorTextA(WAVERR_UNPREPARED, NULL, 8) == MMSYSERR_INVALPARAM);
     CHECK(waveOutGetErrorTextA(WAVERR_UNPREPARED, text, sizeof text) == MMSYSERR_NOERROR && strstr(text, "prepared"));
     CHECK(waveOutGetErrorTextW(MMSYSERR_NOERROR, wtext, 256) == MMSYSERR_NOERROR && wtext[0] == 'T');
 

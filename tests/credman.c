@@ -239,7 +239,7 @@ int main(int argc, char **argv)
     CHECK(n == 0 && list == NULL);
     ERR(CredEnumerateW(L"titania.visibl", 0, &n, &list), ERROR_NOT_FOUND);   /* no '*': the whole name */
     ERR(CredEnumerateW(NULL, 0x2, &n, &list), ERROR_INVALID_PARAMETER);
-    ERR(CredEnumerateW(L"t*", CRED_ENUMERATE_ALL_CREDENTIALS, &n, &list), ERROR_INVALID_PARAMETER);
+    ERR(CredEnumerateW(L"t*", CRED_ENUMERATE_ALL_CREDENTIALS, &n, &list), ERROR_INVALID_FLAGS);
     ERR(CredEnumerateW(NULL, 0, NULL, &list), ERROR_INVALID_PARAMETER);
     ERR(CredEnumerateW(NULL, 0, &n, NULL), ERROR_INVALID_PARAMETER);
 

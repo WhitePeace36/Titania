@@ -248,7 +248,8 @@ static void test_mmio(void)
             memset(&ck, 0, sizeof(ck));
             ck.ckid = mmioFOURCC('d', 'a', 't', 'a');
             CHECK(mmioDescend(hm, &ck, NULL, MMIO_FINDCHUNK) == MMIOERR_CHUNKNOTFOUND);
-            CHECK(mmioSeek(hm, 0, SEEK_CUR) == 0);
+            CHECK(mmioSeek(hm, 0, SEEK_CUR) == 8);   /* stopped after the header (Win11 keeps the position) */
+            mmioSeek(hm, 0, SEEK_SET);
 
             /* Also cksize = 0xFFFFFFFF */
             data[1] = 0xFFFFFFFFu;

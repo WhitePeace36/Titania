@@ -487,6 +487,9 @@ struct IVideoWindow_ : IDispatch {
 /* ---- helpers (src/dshow_base.cpp) ---- */
 namespace ds {
 
+/* the access violation Windows quartz raises where it dereferences a NULL argument unchecked (write: 1 a store,
+ * 0 a load); E_POINTER when the caller's handler continues */
+HRESULT null_arg_fault(ULONG_PTR write);
 /* AM_MEDIA_TYPE ownership: the format block is CoTaskMemAlloc'd, pUnk holds a reference */
 void mt_free(AM_MEDIA_TYPE *mt);                                   /* FreeMediaType */
 HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src);     /* CopyMediaType into an empty dst */

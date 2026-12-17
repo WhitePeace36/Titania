@@ -532,7 +532,8 @@ Inf *parse_inf(const ustr &path, UINT style, UINT *err_line, DWORD &err)
             if (l.has_key && ieq(l.key, u"Signature") && !l.fields.empty() &&
                 (ieq(l.fields[0], u"$Chicago$") || ieq(l.fields[0], u"$Windows NT$") || ieq(l.fields[0], u"$Windows 95$")))
                 f->style = INF_STYLE_WIN4;
-    if (f->style == INF_STYLE_OLDNT && !(style & INF_STYLE_OLDNT)) {
+    /* Win11: the caller's style must include the file's style; a Windows 4 INF opened OLDNT-only fails too */
+    if (!(style & f->style)) {
         if (err_line) *err_line = 0;
         delete f;
         err = E_WRONG_INF_STYLE;
@@ -667,6 +668,8 @@ void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search
     ustr path;
     DWORD err = 0;
     Inf *f = nullptr;
+    if (err_line) *err_line = 0;   /* Win11 clears it on every failure, not only on syntax errors */
+    if (name.empty()) { set_error(ERR_FILE_NOT_FOUND); return (void *)-1; }
     if (name.find_first_of(u"\\/") != ustr::npos) {
         path = full_path(name);
         f = parse_inf(path, style, err_line, err);
@@ -1488,7 +1491,8 @@ WINAPI BOOL tt_SetupQueueCopyW(void *q, const WCHAR *root, const WCHAR *path, co
                                const WCHAR *dst_dir, const WCHAR *dst_file, DWORD style)
 {
     ustr r, p, f, d, t, dd, df;
-    if (!file || !probe_wstr_in(file, f) || !probe_opt_wstr(root, r) || !probe_opt_wstr(path, p) ||
+    if (!file) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }   /* Win11 26100: its string capture fails first */
+    if (!probe_wstr_in(file, f) || !probe_opt_wstr(root, r) || !probe_opt_wstr(path, p) ||
         !probe_opt_wstr(desc, d) || !probe_opt_wstr(tag, t) || !probe_opt_wstr(dst_dir, dd) || !probe_opt_wstr(dst_file, df)) {
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
