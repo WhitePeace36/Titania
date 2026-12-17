@@ -1,0 +1,187 @@
+# Upstream mio's and tokio's own integration tests on real Windows 11 (windows-latest, 10.0.26100), one process per
+# test, 4 at a time (Blueprint #18). The test targets (replay_tokio.py targets mio|tokio) are built with cargo for
+# x86_64- and i686-pc-windows-msvc with +crt-static (/MT: static CRT), so each is one self-contained .exe that
+# imports Windows system DLLs only. They exercise what every Rust async program runs on: mio's \Device\Afd sockets
+# (NtCreateFile, IOCTL_AFD_POLL via NtDeviceIoControlFile, SIO_BASE_HANDLE), the IOCP (CreateIoCompletionPort,
+# GetQueuedCompletionStatusEx, PostQueuedCompletionStatus, CancelIoEx), overlapped named pipes, loopback TCP/UDP,
+# getaddrinfo, the blocking-pool fs (CreateFileW, links, symlinks), CreateProcessW + waits, thread park
+# (WaitOnAddress, keyed events) and timers.
+# mio is v1.2.5, the version tokio 1.54.2's Cargo.lock takes, so both test one mio. tokio builds --locked from its
+# own Cargo.lock; mio has none: its lock is resolved here and published beside the binaries (mio-Cargo.lock).
+# The toolchain is the one tokio 1.54.2's own CI uses.
+# publish: everything under tokio/ in win-probe-results: tokio_win26100_<arch>.tsv, the exact binaries in
+# bin/<arch>/ (with VERSION.txt, mio-Cargo.lock and SHA256SUMS) and the tail of each build log; every other file
+# there stays as it is.
+# Titania replays the same binaries: tools/win_probe/replay_tokio.py replay RESULTS (see its docstring).
+# mio, tokio and Rust are pinned below: update them on purpose (results and binaries change together).
+name: win-probe-tokio
+on:
+  push:
+    branches:
+      - 'win-probe/tokio-mio'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  MIO_TAG: 'v1.2.5'
+  MIO_COMMIT: '101e5b7c92b1b5f8abc0ba3eb81b264943e13e37'
+  TOKIO_TAG: 'tokio-1.54.2'
+  TOKIO_COMMIT: '6eb667dfcfb290b906e40949bb2eccf27a6212fc'
+  RUST_TOOLCHAIN: '1.99.1'
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    name: mio+tokio ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/win_probe
+      - name: replay_tokio.py selftest
+        run: python -I tools/win_probe/replay_tokio.py selftest
+
+      - name: build the mio and tokio tests (+crt-static)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Pinned($url, $tag, $commit, $dir) {
+            git clone -q --depth 1 --branch $tag $url $dir
+            if ($LASTEXITCODE) { throw "git clone $url failed" }
+            $head = git -C $dir rev-parse HEAD
+            if ($head -ne $commit) { throw "$url $tag is $head, pinned $commit" }
+          }
+          Get-Pinned https://github.com/tokio-rs/mio.git $env:MIO_TAG $env:MIO_COMMIT mio
+          Get-Pinned https://github.com/tokio-rs/tokio.git $env:TOKIO_TAG $env:TOKIO_COMMIT tk
+          $triple = if ('${{ matrix.arch }}' -eq 'x64') { 'x86_64-pc-windows-msvc' } else { 'i686-pc-windows-msvc' }
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc,i686-pc-windows-msvc
+          if ($LASTEXITCODE) { throw "rustup toolchain install $env:RUST_TOOLCHAIN failed" }
+          $env:RUSTUP_TOOLCHAIN = $env:RUST_TOOLCHAIN
+          $d = "out\tokio\bin\${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $log = "out\tokio\build_tokio_${{ matrix.arch }}.log"
+          $rustc = rustc -vV | Out-String
+          if ($LASTEXITCODE -or $rustc -notmatch "release: $([regex]::Escape($env:RUST_TOOLCHAIN))") { throw "rustc is not $env:RUST_TOOLCHAIN`n$rustc" }
+          Set-Content -Path $log -Value $rustc
+          # applies to --target units only (std, the crates, the tests): build scripts and proc macros stay host
+          # builds. +crt-static: /MT for Rust and for any C a cc build script compiles; opt-level=s, no debuginfo,
+          # stripped: small binaries (panic messages and libtest's output need no symbols)
+          $env:RUSTFLAGS = '-C target-feature=+crt-static -C opt-level=s -C debuginfo=0 -C strip=symbols'
+          $env:CARGO_INCREMENTAL = '0'
+          cargo generate-lockfile --manifest-path mio\Cargo.toml 2>> $log
+          if ($LASTEXITCODE) { Get-Content $log -Tail 40; throw "cargo generate-lockfile (mio) failed" }
+          foreach ($c in 'mio', 'tokio') {
+            $tests = @(python -I tools/win_probe/replay_tokio.py targets $c)
+            if ($LASTEXITCODE -or -not $tests) { throw "replay_tokio.py targets $c failed" }
+            $sel = $tests | ForEach-Object { '--test'; $_ }
+            # mio's tests need its OS features; tokio's (feature full) take tokio's own lock as it is
+            $cargs = @('--manifest-path', 'mio\Cargo.toml', '--features', 'os-poll,os-ext,net')
+            if ($c -eq 'tokio') { $cargs = @('--manifest-path', 'tk\Cargo.toml', '--locked', '-p', 'tokio', '--features', 'full') }
+            # stdout: one JSON message per line (collect reads the executables from it); progress and errors: the log
+            cargo test --no-run --message-format=json --target $triple @cargs @sel > "$c.json" 2>> $log
+            if ($LASTEXITCODE) { Get-Content $log -Tail 80; throw "cargo test --no-run ($c) failed" }
+            python -I tools/win_probe/replay_tokio.py collect $c "$c.json" $d
+            if ($LASTEXITCODE) { throw "replay_tokio.py collect $c failed" }
+          }
+          Copy-Item mio\Cargo.lock "$d\mio-Cargo.lock"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $all = ''
+          foreach ($exe in Get-ChildItem -Path $d -Filter *.exe | Sort-Object Name) {
+            $t = $exe.BaseName
+            # self-contained: no VC runtime, UCRT or third-party DLL among the imports
+            $deps = & $dumpbin /nologo /dependents $exe.FullName | Out-String
+            if ($LASTEXITCODE -or $deps -notmatch '(?i)kernel32\.dll') { throw "dumpbin $t failed:`n$deps" }
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$t is not /MT static:`n$deps" }
+            $dlls = [regex]::Matches($deps, '(?im)^\s+(\S+\.dll)\s*$') | ForEach-Object { $_.Groups[1].Value }
+            if (-not $dlls) { throw "dumpbin listed no DLLs for ${t}:`n$deps" }
+            # api sets (api-ms-*/ext-ms-*) are Windows' own; any other import must be a System32 DLL
+            $other = $dlls | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and
+              -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }
+            if ($other) { throw "$t imports a DLL Windows does not ship: $($other -join ', ')`n$deps" }
+            $all += "=== $t`n$deps"
+          }
+          Add-Content -Path $log -Value "`n=== dumpbin ===`n$all"
+          $mb = (Get-ChildItem $d -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+          Add-Content -Path $log -Value ("bin/${{ matrix.arch }}: {0:N1} MB" -f $mb)
+          # the budget: 25 MB for both architectures together
+          if ($mb -gt 12.5) { Write-Output ("::warning title=size::bin/${{ matrix.arch }} is {0:N1} MB (budget 12.5)" -f $mb) }
+          ("mio $env:MIO_TAG ($env:MIO_COMMIT) + tokio $env:TOKIO_TAG ($env:TOKIO_COMMIT), $triple, " +
+            "RUSTFLAGS=$env:RUSTFLAGS, cargo test --no-run (test profile)`n$rustc`n$all") |
+            Out-File -Encoding utf8 "$d\VERSION.txt"
+
+      - name: replay_tokio.py windows
+        run: python -I tools/win_probe/replay_tokio.py windows out/tokio/bin/${{ matrix.arch }} --out out/tokio/tokio_win26100_${{ matrix.arch }}.tsv --logs out/logs/${{ matrix.arch }} --jobs 4 --timeout 30
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tokio-${{ matrix.arch }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish:
+    needs: run
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # the group win-probe.yml's publish uses: both rewrite win-probe-results, one after the other
+    concurrency:
+      group: win-probe-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tokio-*
+          path: res
+          merge-multiple: true
+      - name: mio+tokio results and binaries into win-probe-results
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0; git ls-remote --exit-code origin refs/heads/win-probe-results >/dev/null || rc=$?
+          [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "::error::git ls-remote failed ($rc)"; exit 1; }
+          tree="$RUNNER_TEMP/tree" base=
+          mkdir -p "$tree"
+          if [ "$rc" = 0 ]; then
+              git fetch -q --depth=1 origin win-probe-results
+              base=$(git rev-parse FETCH_HEAD)
+              git archive "$base" | tar -x -C "$tree"
+          fi
+          dst="$tree/tokio"
+          mkdir -p "$dst/bin"
+          n=0
+          logs=0
+          for arch in x64 x86; do
+              if [ -f "res/tokio/build_tokio_$arch.log" ]; then
+                  tail -n 120 "res/tokio/build_tokio_$arch.log" > "$dst/build_tokio_$arch.log"
+                  logs=$((logs + 1))
+              fi
+              tsv="res/tokio/tokio_win26100_$arch.tsv"
+              # only an arch whose run wrote its TSV replaces its files; otherwise the last results stay
+              [ -f "$tsv" ] && [ -f "res/tokio/bin/$arch/VERSION.txt" ] || continue
+              rm -rf "${dst:?}/bin/$arch"
+              cp -r "res/tokio/bin/$arch" "$dst/bin/"
+              (cd "$dst/bin/$arch" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0r sha256sum > SHA256SUMS)
+              cp "$tsv" "$dst/"
+              echo "mio+tokio $arch: $(grep -vc '^#' "$tsv") rows, $(du -sh "$dst/bin/$arch" | cut -f1)"
+              n=$((n + 1))
+          done
+          [ "$n" -gt 0 ] || [ "$logs" -gt 0 ] || { echo "::warning title=publish::no mio+tokio results"; exit 0; }
+          # the merged tree in an index of its own (the checkout's stays as it is)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/win-probe-tokio.index"
+          (cd "$tree" && git --git-dir="$GITHUB_WORKSPACE/.git" --work-tree=. add -A .)
+          new=$(git write-tree)
+          if [ -n "$base" ] && [ "$new" = "$(git rev-parse "$base^{tree}")" ]; then echo "no change"; exit 0; fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$new" -m "win-probe mio+tokio results for $GITHUB_SHA (run $GITHUB_RUN_ID)")
+          # the lease: never replace a tip someone pushed after our fetch (or create over one that appeared)
+          git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results"
