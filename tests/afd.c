@@ -222,13 +222,13 @@ static void test_sock_io(void)
     IO_STATUS_BLOCK io2;
     CHECK(pIoctl((HANDLE)b, NULL, NULL, NULL, &io2, IOCTL_SEND, &q, sizeof q, NULL, 0) == 0 && io2.Information == 3);
     CHECK(!WaitForSingleObject(ev, 2000) && io.Information == 3 && !memcmp(buf, "abc", 3));
-    /* NtReadFile/NtWriteFile on a socket pend too; its handle's close cancels */
+    /* NtReadFile/NtWriteFile on a socket pend too; closing a connected TCP socket aborts them (Win11 26100) */
     CHECK(pRead((HANDLE)a, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
     CHECK(pWrite((HANDLE)b, NULL, NULL, NULL, &io2, (void *)"de", 2, NULL, NULL) == 0);
     CHECK(!WaitForSingleObject(ev, 2000) && io.Information == 2);
     CHECK(pRead((HANDLE)a, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
     closesocket(a);
-    CHECK(!WaitForSingleObject(ev, 2000) && io.Status == CANCELLED);
+    CHECK(!WaitForSingleObject(ev, 2000) && io.Status == (NTSTATUS)0xC0000241 /* STATUS_CONNECTION_ABORTED */);
     closesocket(b);
     /* bind { unknown, address } gives the address back; getsockname */
     struct { int x; struct sockaddr_in sa; } bi = { 0, { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) } };

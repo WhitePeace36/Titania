@@ -328,7 +328,7 @@ static void test_api(void)
     CHECK(GetScrollBarInfo(w, OBJID_VSCROLL, &sbi) && (sbi.rgstate[1] & STATE_SYSTEM_UNAVAILABLE) && (sbi.rgstate[5] & STATE_SYSTEM_UNAVAILABLE));
     CHECK(EnableScrollBar(w, SB_VERT, ESB_ENABLE_BOTH));
     SetLastError(0xdeadbeef);
-    CHECK(!EnableScrollBar(w, SB_CTL, ESB_ENABLE_BOTH) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!EnableScrollBar(w, SB_CTL, ESB_ENABLE_BOTH) && GetLastError() == 0xdeadbeef);
     SetLastError(0xdeadbeef);
     CHECK(!EnableScrollBar((HWND)0x7654, SB_VERT, ESB_ENABLE_BOTH) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     /* ShowScrollBar changes the frame */

@@ -1697,7 +1697,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     if (at < 0) return ST_INVALID_PARAMETER;
 
     size_t done_iov = 0, skip = 0;
-    ssize_t total = 0;
+    int64_t total = 0;   /* len reaches 4 GiB - 1: a 32-bit ssize_t (i386) would go negative past 2 GiB */
     while (done_iov < pages) {
         struct iovec part[64];
         int c = 0;
@@ -2844,7 +2844,7 @@ static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64
     ssize_t r = pread64(fd, buf, (size_t)n, (off64_t)addr);
     close(fd);
     *got = r > 0 ? (ULONG64)r : 0;
-    return r == (ssize_t)n ? ST_OK : (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY */
+    return (r > 0 && (ULONG64)r == n) ? ST_OK : (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY */
 }
 static WINAPI NTSTATUS tt_NtWow64ReadVirtualMemory64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64 *done)
 {

@@ -352,7 +352,7 @@ static WINAPI BOOL tt_SHRemoveDataBlock(DBH **list, DWORD sig)
     return TRUE;
 }
 static WINAPI void tt_SHFreeDataBlockList(DBH *list) { if (list) K32(LocalFree, void *, void *)(list); }
-/* each item as is (a contained item without its container), then a zero DWORD; a short write is STG_E_MEDIUMFULL */
+/* each item as is (a contained item without its container), then a zero DWORD; a short write is E_FAIL (Win7..Win11 26100) */
 static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
 {
     if (!s) return E_INVALIDARG;
@@ -362,10 +362,11 @@ static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
             DBH *it = p->sig == DB_CONTAINER ? p + 1 : p;
             HRESULT hr = s->Write(it, it->size, &put_);
             if (FAILED(hr)) return hr;
-            if (put_ != it->size) return STG_E_MEDIUMFULL_;
+            if (put_ != it->size) return E_FAIL;
         }
     DWORD zero = 0;
-    return s->Write(&zero, sizeof zero, &put_);
+    HRESULT hr = s->Write(&zero, sizeof zero, &put_);
+    return SUCCEEDED(hr) && put_ != sizeof zero ? E_FAIL : hr;
 }
 /* reads items up to a zero size, a short read or an item over 64 KB (the stream is put back before
  * its size, which is left for the caller); a read error is returned. Any list in *list is freed. */

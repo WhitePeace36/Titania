@@ -231,7 +231,13 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
     if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) return 0;
     int ret, action = 0;   /* 1 refresh, 2 hide, 4 show */
     UINT new_flags;
-    bool enable_window = false, disable_window = false;
+    /* SIF_DISABLENOSCROLL sets a SCROLLBAR control's arrows only when redrawn while really visible, and never
+     * its window's enabled state: only EnableScrollBar changes that (Wine user32:scroll 658/680/684, Win11 26100) */
+    bool ctl_arrows = true;
+    if (bar == SB_CTL && (si->fMask & SIF_DISABLENOSCROLL)) {
+        UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
+        ctl_arrows = redraw_now && IsWindowVisible_(h);
+    }
     {
         tt::ScopedLock l(sb_lock);
         bool fresh = info_of(h, bar, false) == nullptr;
@@ -258,12 +264,10 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
                 new_flags = 0;
                 if (bar != SB_CTL && (fresh || (action & 1))) action |= 4;
             }
-            if (bar == SB_CTL && redraw_now && w->visible) { if (new_flags == 0) enable_window = true; else if (new_flags == ESB_DISABLE_BOTH) disable_window = true; }
-            if (s->flags != new_flags) { s->flags = new_flags; action |= 1; }
+            if (ctl_arrows && s->flags != new_flags) { s->flags = new_flags; action |= 1; }
         }
         ret = (si->fMask & SIF_RETURNPREV) ? prev : s->pos;
     }
-    if (enable_window || disable_window) { UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL)); EnableWindow_(h, enable_window); }
     if (action & 2) show_bar(h, bar, false);
     else if ((action & 4) && show_bar(h, bar, true)) {}
     else if (redraw_now || (action & 1)) redraw(h, bar);
@@ -484,7 +488,7 @@ static WINAPI BOOL tt_ShowScrollBar(HWND h, int bar, BOOL show)
     show_bar(h, bar, show);
     return TRUE;
 }
-static WINAPI BOOL tt_EnableScrollBar(HWND h, UINT bar, UINT arrows)
+static BOOL enable_bar(HWND h, UINT bar, UINT arrows)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
@@ -492,7 +496,7 @@ static WINAPI BOOL tt_EnableScrollBar(HWND h, UINT bar, UINT arrows)
     bool changed = false;
     {
         tt::ScopedLock l(sb_lock);
-        if (bar == SB_CTL && !info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (bar == SB_CTL && !info_of(h, SB_CTL, false)) return FALSE;
         if (bar > SB_BOTH) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         for (int b = 0; b < 3; b++) {
             if (!(bar == (UINT)b || (bar == SB_BOTH && b < 2))) continue;
@@ -507,6 +511,11 @@ static WINAPI BOOL tt_EnableScrollBar(HWND h, UINT bar, UINT arrows)
     if (bar == SB_CTL && (arrows == ESB_DISABLE_BOTH || arrows == 0)) { UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL)); EnableWindow_(h, arrows == 0); }
     if (bar == SB_BOTH) { redraw(h, SB_HORZ); redraw(h, SB_VERT); } else redraw(h, (int)bar);
     return TRUE;
+}
+static WINAPI BOOL tt_EnableScrollBar(HWND h, UINT bar, UINT arrows)
+{
+    /* SB_CTL dispatches SBM_ENABLE_ARROWS: a non-scrollbar returns FALSE with LastError untouched (Win11 26100) */
+    return bar == SB_CTL ? (BOOL)sbm(h, 0x00E4 /* SBM_ENABLE_ARROWS */, arrows, 0) : enable_bar(h, bar, arrows);
 }
 struct SCROLLBARINFO_ { DWORD cbSize; RECT rcScrollBar; int dxyLineButton, xyThumbTop, xyThumbBottom, reserved; DWORD rgstate[6]; };
 static_assert(sizeof(SCROLLBARINFO_) == 60, "SCROLLBARINFO");
@@ -642,18 +651,22 @@ static WINAPI BOOL tt_ScrollWindow(HWND h, int dx, int dy, const RECT *r, const 
 static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
-    case 0x0081: return TRUE;   /* WM_NCCREATE */
-    case 0x0001: {   /* WM_CREATE: aligned bars take the standard thickness */
+    case 0x0081: {   /* WM_NCCREATE: insufficient cbWndExtra aborts creation (Win11 26100, user32:scroll 780/792) */
+        tt_window *win = tt_window_get(h);
+        if (!win || win->wnd_extra < (int)sizeof(void *)) return FALSE;
         tt_set_real_class(h, "ScrollBar");
         CREATESTRUCTW_ *cs = (CREATESTRUCTW_ *)lp;
-        tt_window *win = tt_window_get(h);
-        if (!win || win->wnd_extra < (int)sizeof(void *)) return 0;
         {
             tt::ScopedLock l(sb_lock);
             sb_win &w = sb_map[h];
             w = sb_win(); w.ctl = true; w.bar[SB_CTL].max = 0;
-            if (cs->style & 0x08000000 /* WS_DISABLED */) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
+            if (cs && (cs->style & 0x08000000 /* WS_DISABLED */)) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
         }
+        return TRUE;
+    }
+    case 0x0001: {   /* WM_CREATE: aligned bars take the standard thickness */
+        CREATESTRUCTW_ *cs = (CREATESTRUCTW_ *)lp;
+        if (!cs) return 0;
         UI("user32", MoveWindow, BOOL (WINAPI *)(HWND, int, int, int, int, BOOL));
         int cx = metric(2 /* SM_CXVSCROLL */) + 1, cy = metric(3 /* SM_CYHSCROLL */) + 1;
         LONG st = cs->style;
@@ -717,7 +730,7 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return old != now ? old : 0;
     }
     case 0x00E3: return get_range(h, SB_CTL, (int *)wp, (int *)lp);   /* SBM_GETRANGE */
-    case 0x00E4: return tt_EnableScrollBar(h, SB_CTL, (UINT)wp);              /* SBM_ENABLE_ARROWS */
+    case 0x00E4: return enable_bar(h, SB_CTL, (UINT)wp);                      /* SBM_ENABLE_ARROWS */
     case 0x00E9: return set_info(h, SB_CTL, (SCROLLINFO_ *)lp, (BOOL)wp);     /* SBM_SETSCROLLINFO */
     case 0x00EA: return get_info(h, SB_CTL, (SCROLLINFO_ *)lp);       /* SBM_GETSCROLLINFO */
     case 0x00EB: return tt_GetScrollBarInfo(h, (LONG)0xFFFFFFFC, (SCROLLBARINFO_ *)lp);   /* SBM_GETSCROLLBARINFO */

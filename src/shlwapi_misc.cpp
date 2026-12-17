@@ -94,13 +94,9 @@ static WINAPI HANDLE tt_SHAllocShared(const void *data, DWORD size, DWORD pid)
 }
 static WINAPI void *tt_SHLockShared(HANDLE m, DWORD pid)
 {
-    if (!m) return nullptr;
-    DWORD saved = tt_get_last_error();
-    HANDLE local = map_handle(m, pid, cur_pid(), FILE_MAP_ALL_ACCESS_, DUPLICATE_SAME_ACCESS_);
-    if (!local) {
-        if (pid != cur_pid() && tt_get_last_error() == ERROR_INVALID_PARAMETER) tt_set_last_error(saved);
-        return nullptr;
-    }
+    if (!m || pid != cur_pid()) return nullptr;   /* another process's memory: refused since Windows 8 (Win11 26100), last error kept */
+    HANDLE local = map_handle(m, pid, pid, FILE_MAP_ALL_ACCESS_, DUPLICATE_SAME_ACCESS_);
+    if (!local) return nullptr;
     SharedHeader *h = (SharedHeader *)K32(MapViewOfFile, void *, HANDLE, DWORD, DWORD, DWORD, size_t)(local, FILE_MAP_ALL_ACCESS_, 0, 0, 0);
     K32(CloseHandle, BOOL, HANDLE)(local);
     if (!h) return nullptr;

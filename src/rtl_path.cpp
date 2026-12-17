@@ -332,8 +332,7 @@ namespace {
 bool is_directory(const WCHAR *dir)
 {
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    static gfa_t gfa;
-    if (!gfa) gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
     DWORD a = gfa ? gfa(dir) : 0xFFFFFFFF;
     return a != 0xFFFFFFFF && (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
 }
@@ -468,9 +467,8 @@ WINAPI void tt_RtlReleaseRelativeName(void *rel_ptr)
 WINAPI BOOLEAN tt_RtlDoesFileExists_U(const WCHAR *name)
 {
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    static gfa_t gfa;
     if (!name || !*name) return FALSE;
-    if (!gfa) gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
     return gfa && gfa(name) != 0xFFFFFFFF;
 }
 /* bytes without the NUL; the size needed with it when buflen (bytes) is too small. Without a trailing backslash
@@ -496,9 +494,8 @@ WINAPI NTSTATUS_ tt_RtlSetCurrentDirectory_U(const UNICODE_STRING *dir)
     memcpy(s, dir->Buffer, n * sizeof(WCHAR)); s[n] = 0;
     typedef BOOL (WINAPI *scd_t)(const WCHAR *);
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    static scd_t scd; static gfa_t gfa;
-    if (!scd) scd = (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW");
-    if (!gfa) gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    static const scd_t scd = (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW");
+    static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
     NTSTATUS_ st = ST_SUCCESS;
     DWORD a = gfa ? gfa(s) : 0xFFFFFFFF;
     if (a == 0xFFFFFFFF) st = ST_OBJECT_PATH_NOT_FOUND;
