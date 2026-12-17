@@ -113,21 +113,16 @@ struct ext_packer {
     bool wide;
     ext_packer(void *b, DWORD n, size_t structs, bool w) : buf((uint8_t *)b), cb(n), need(structs), wide(w) {}
     bool fits() const { return buf && need <= cb; }
+    /* the A functions report and need the W layout's size, as winspool.cpp's packer */
     void *str(const tt_wstr &s)
     {
-        size_t off = need, n;
+        size_t off = need + (need & 1), n = (s.size() + 1) * 2;
         std::string a;
-        if (wide) {
-            if (off & 1) off++;
-            n = (s.size() + 1) * 2;
-        } else {
-            a = tt_ws_to_acp(s);
-            n = a.size() + 1;
-        }
-        need = off + n;
+        if (!wide) a = tt_ws_to_acp(s);
+        need = off + (a.size() + 1 > n ? a.size() + 1 : n);
         if (!fits()) return nullptr;
         if (wide) memcpy(buf + off, s.c_str(), n);
-        else memcpy(buf + off, a.c_str(), n);
+        else memcpy(buf + off, a.c_str(), a.size() + 1);
         return buf + off;
     }
     void *str_opt(const tt_wstr &s) { return s.empty() ? nullptr : str(s); }
@@ -144,7 +139,7 @@ struct ext_packer {
         if (!dm) return nullptr;
         size_t off = (need + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
         size_t n = wide ? sizeof(tt_devmodew) : sizeof(tt_devmodea);
-        need = off + n;
+        need = off + sizeof(tt_devmodew);
         if (!fits()) return nullptr;
         if (wide) memcpy(buf + off, dm, n);
         else { tt_devmodea a; tt_devmode_w_to_a(dm, &a); memcpy(buf + off, &a, n); }

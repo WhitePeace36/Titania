@@ -2339,9 +2339,9 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case 8: case 9: case 10: case 11: {  /* VALIDATE, VALIDATE_NEW, VALIDATE_FIELD, VALIDATE_DELETE */
-        /* Win11 26100: VALIDATE and VALIDATE_NEW on a record the view did not fetch, and VALIDATE_DELETE (foreign keys)
-         * without a _Validation table, fail without an error report */
-        if (((mode == 8 || mode == 9) && !own_row()) || (mode == 11 && !db->table(u"_Validation"))) return E_FUNCTION_FAILED;
+        /* Win11 26100: VALIDATE, VALIDATE_NEW and VALIDATE_DELETE without a _Validation table fail without an error
+         * report; with one, a record the view did not fetch validates like a fetched one */
+        if (mode != 10 && !db->table(u"_Validation")) return E_FUNCTION_FAILED;
         Row probe; probe.v.resize(t->cols.size());
         if (to_row(probe)) return E_INVALID_DATA;
         if (mode == 9 /* VALIDATE_NEW */) {

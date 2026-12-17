@@ -323,6 +323,7 @@ struct FCIState {
     FciOpenFolder             cur_folder;
     std::vector<FciFolder>    folders;
     std::vector<FciFileEntry> files;
+    uint16_t                  cab_index = 0;   /* the header's iCabinet: this context's cabinets from 0, whatever CCAB.iCab says */
 };
 
 struct FCIHandle {
@@ -575,7 +576,7 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
     fci_put16(cab, (uint16_t)st->files.size());
     fci_put16(cab, flags);
     fci_put16(cab, st->ccab.setID);
-    fci_put16(cab, (uint16_t)(st->ccab.iCab - 1));   /* Win11: the header's iCabinet is 0-based, CCAB.iCab 1-based */
+    fci_put16(cab, st->cab_index);   /* Win11: 0 for the first cabinet with CCAB.iCab 0 or 1 */
 
     if (has_reserve) {
         fci_put16(cab, (uint16_t)st->ccab.cbReserveCFHeader);
@@ -710,6 +711,7 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
 
     st->folders.clear();
     st->files.clear();
+    st->cab_index++;
     if (fGetNextCab) {
         st->prev_cab = cab_name;
         st->prev_disk.assign(st->ccab.szDisk, strnlen(st->ccab.szDisk, sizeof(st->ccab.szDisk)));
