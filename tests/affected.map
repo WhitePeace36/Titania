@@ -2969,3 +2969,10 @@ src/msvcrt_io.cpp         ^(crtext|wave_1057_wine_conf_crt)\b
 src/msvcrt_fenv.cpp       ^(crt|crtconf|p3_crt_456|wave_1057_wine_conf_crt)\b
 src/msvcrt_math32.cpp     ^(crt|wave_1057_wine_conf_crt)\b
 src/crt_c99.cpp           ^(crt|crtext|crtconf|wave_945|wave_1057_wine_conf_crt)\b
+# wave_1063: Wine winhttp/wininet/windowscodecs conformance fixes
+tests/wave_1063_wine_conf_http_wic.c ^wave_1063_wine_conf_http_wic\b
+src/wic_convert.cpp       ^(wic|wave_1009_sweep59_60|wave_1063_wine_conf_http_wic)\b
+src/wic_codecs.cpp        ^wave_1063_wine_conf_http_wic\b
+src/winhttp.cpp           ^wave_1063_wine_conf_http_wic\b
+src/wininet.cpp           ^wave_1063_wine_conf_http_wic\b
+src/http.cpp              ^wave_1063_wine_conf_http_wic\b

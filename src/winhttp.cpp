@@ -79,6 +79,7 @@ struct whandle {
     bool async = false, closed = false, closing_worker = false;
     status_cb cb = nullptr; DWORD mask = 0; DWORD_PTR ctx = 0;
     DWORD resolve_ms = 0, connect_ms = 60000, send_ms = 30000, recv_ms = 30000;
+    DWORD resp_ms = ~0u;   /* RECEIVE_RESPONSE_TIMEOUT: its own value (~0 until set), not the receive timeout */
     DWORD connect_retries = 5, max_conns = 0xffffffffu, max_conns_1_0 = 0xffffffffu;
     DWORD autologon_policy = 0, max_redirects = 10, max_status_continue = 10;
     DWORD max_resp_hdr = 65536, max_resp_drain = 1048576, reject_userpwd = 0;
@@ -97,6 +98,7 @@ struct whandle {
     std::string verb, url; bool secure = false;           /* request */
     bool refresh = false;                                 /* request: WINHTTP_FLAG_REFRESH, no-cache headers added at send */
     std::string user, pass, proxy_user, proxy_pass;
+    std::string opt_cred[4];   /* WINHTTP_OPTION_(PROXY_)USERNAME/PASSWORD as set; WinHttpSetCredentials does not show here */
     DWORD auth = 0, proxy_auth = 0;                       /* WinHttpSetCredentials' scheme; 0: options, any scheme */
     std::vector<std::pair<std::string, std::string>> headers;
     tt_http_req *req = nullptr;
@@ -184,16 +186,19 @@ href create(int kind, whandle *parent)
         h->cb = parent->cb; h->mask = parent->mask; h->ctx = parent->ctx;
         pthread_mutex_unlock(&parent->mu);
         h->async = parent->async;
-        h->resolve_ms = parent->resolve_ms; h->connect_ms = parent->connect_ms;
-        h->connect_retries = parent->connect_retries; h->max_conns = parent->max_conns;
-        h->max_conns_1_0 = parent->max_conns_1_0; h->autologon_policy = parent->autologon_policy;
+        h->max_conns = parent->max_conns; h->max_conns_1_0 = parent->max_conns_1_0;
+        h->autologon_policy = parent->autologon_policy;
         h->max_redirects = parent->max_redirects; h->max_status_continue = parent->max_status_continue;
         h->max_resp_hdr = parent->max_resp_hdr; h->max_resp_drain = parent->max_resp_drain;
-        h->reject_userpwd = parent->reject_userpwd; h->ws_recv_buf = parent->ws_recv_buf;
-        h->ws_send_buf = parent->ws_send_buf; h->opt132 = parent->opt132;
-        h->send_ms = parent->send_ms; h->recv_ms = parent->recv_ms; h->sec_flags = parent->sec_flags;
+        h->reject_userpwd = parent->reject_userpwd; h->opt132 = parent->opt132;
         h->decompress = parent->decompress; h->redirect_policy = parent->redirect_policy; h->disabled = parent->disabled;
-        h->secure_protocols = parent->secure_protocols;
+        /* what a connect handle cannot hold (timeouts, WebSocket buffers, protocols): a request takes the session's current
+         * values, so a change to the session after WinHttpConnect reaches it (Windows) */
+        whandle *tp = kind == K_REQUEST && parent->kind == K_CONNECT && parent->parent ? parent->parent : parent;
+        h->resolve_ms = tp->resolve_ms; h->connect_ms = tp->connect_ms; h->connect_retries = tp->connect_retries;
+        h->send_ms = tp->send_ms; h->recv_ms = tp->recv_ms; h->resp_ms = tp->resp_ms;
+        h->ws_recv_buf = tp->ws_recv_buf; h->ws_send_buf = tp->ws_send_buf;
+        h->sec_flags = tp->sec_flags; h->secure_protocols = tp->secure_protocols;
     }
     return href(ref(h));   /* caller ref keeps h alive while publishing and firing HANDLE_CREATED */
 }
@@ -1119,8 +1124,10 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
         r->agent.clear();
     }
     r->proxy = proxy_for(s, h->secure, &r->noproxy);
+    pthread_mutex_lock(&h->mu);   /* WinHttpSetCredentials / WinHttpSetOption may race the send */
     r->user = h->user; r->pass = h->pass; r->auth = h->auth;
     r->proxy_user = h->proxy_user; r->proxy_pass = h->proxy_pass; r->proxy_auth = h->proxy_auth;
+    pthread_mutex_unlock(&h->mu);
     r->follow = h->redirect_policy != 0 && !(h->disabled & 2);
     r->https_to_http = h->redirect_policy == 2;
     r->cookies = !(h->disabled & 1);
@@ -1470,7 +1477,8 @@ static WINAPI BOOL tt_WinHttpQueryHeaders(void *r, DWORD level, const WCHAR *nam
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    bool reqh = level & 0x80000000u;
+    /* the request's own method needs no response (Windows answers it before WinHttpSendRequest) */
+    bool reqh = (level & 0x80000000u) || (level & 0xFFFF) == 45 /* WINHTTP_QUERY_REQUEST_METHOD */;
     if (!reqh && !have_response(h.get())) return FALSE;
     tt_http_req tmp, *q = h->req;
     if (reqh) {
@@ -1538,8 +1546,10 @@ static WINAPI BOOL tt_WinHttpSetCredentials(void *r, DWORD target, DWORD scheme,
     if (!h) return FALSE;
     std::string u, pw;
     if (!safe_wstr_u8(user, u) || !safe_wstr_u8(pass, pw)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (target == 1) { h->proxy_user = std::move(u); h->proxy_pass = std::move(pw); h->proxy_auth = scheme; }   /* never sent to the server */
-    else { h->user = std::move(u); h->pass = std::move(pw); h->auth = scheme; }
+    pthread_mutex_lock(&h->mu);
+    if (target == 1) { h->proxy_user.swap(u); h->proxy_pass.swap(pw); h->proxy_auth = scheme; }   /* never sent to the server */
+    else { h->user.swap(u); h->pass.swap(pw); h->auth = scheme; }
+    pthread_mutex_unlock(&h->mu);   /* old strings freed outside the lock */
     tt_set_last_error(0);
     return TRUE;
 }
@@ -1787,7 +1797,13 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
     }
     href h = get(hh);
     if (!h) return FALSE;
-    if (opt == 0x1000) { BOOL r = put_wstring(h->user, buf, len); if (r) tt_set_last_error(0); return r; }
+    if (opt >= 0x1000 && opt <= 0x1003) {   /* USERNAME, PASSWORD, PROXY_USERNAME, PROXY_PASSWORD */
+        std::string cred;
+        pthread_mutex_lock(&h->mu); cred = h->opt_cred[opt - 0x1000]; pthread_mutex_unlock(&h->mu);
+        BOOL r = put_wstring(cred, buf, len);
+        if (r) tt_set_last_error(0);
+        return r;
+    }
     whandle *tmo_src = (h->kind == K_CONNECT && session_of(h.get())) ? session_of(h.get()) : h.get();
     switch (cls) {
     case WQ_G_DW: return dword(0);
@@ -1799,7 +1815,8 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
         case 3: return dword(tmo_src->connect_ms);
         case 4: return dword(tmo_src->connect_retries);
         case 5: return dword(tmo_src->send_ms);
-        case 6: case 7: return dword(tmo_src->recv_ms);
+        case 6: return dword(tmo_src->recv_ms);
+        case 7: return dword(tmo_src->resp_ms);
         case 9: return dword(h->kind == K_SESSION ? 1 : h->kind == K_CONNECT ? 2 : h->kind == K_SOCKET ? 4 : 3);
         }
         break;
@@ -1917,10 +1934,12 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     if (opt >= 0x1000 && opt <= 0x1003) {
         std::string s;
         if (!safe_opt_wstr(buf, len, s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (opt == 0x1000) h->user = std::move(s);
-        else if (opt == 0x1001) h->pass = std::move(s);
-        else if (opt == 0x1002) h->proxy_user = std::move(s);
-        else h->proxy_pass = std::move(s);
+        std::string t = s;
+        pthread_mutex_lock(&h->mu);
+        std::string &live = opt == 0x1000 ? h->user : opt == 0x1001 ? h->pass : opt == 0x1002 ? h->proxy_user : h->proxy_pass;
+        live.swap(s);
+        h->opt_cred[opt - 0x1000].swap(t);
+        pthread_mutex_unlock(&h->mu);   /* old strings freed outside the lock */
         tt_set_last_error(0);
         return TRUE;
     }
@@ -1992,7 +2011,9 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             else if (opt == 3) h->connect_ms = v;
             else if (opt == 4) h->connect_retries = v;
             else if (opt == 5) h->send_ms = v;
-            else h->recv_ms = v;
+            else if (opt == 6) h->recv_ms = v;
+            /* shortcut: stored only, the transfer's stall limit is the receive timeout; wire it once http.h has a header timeout */
+            else h->resp_ms = v;
             break;
         case 31:   /* request-only, like its query */
             if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -2869,8 +2890,8 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
     auto *pi = (PROXY_INFO *)info;
     constexpr DWORD F_AUTODETECT   = 0x00000001u;
     constexpr DWORD F_CONFIG_URL   = 0x00000002u;
-    constexpr DWORD F_HOST_LOWER   = 0x00000004u;
-    constexpr DWORD F_HOST_KEEP    = 0x00000008u;
+    constexpr DWORD F_HOST_KEEP    = 0x00000004u;   /* WINHTTP_AUTOPROXY_HOST_KEEPCASE */
+    constexpr DWORD F_HOST_LOWER   = 0x00000008u;   /* WINHTTP_AUTOPROXY_HOST_LOWERCASE */
     constexpr DWORD F_ALLOW_STATIC = 0x00000200u;
 
     if (!(o->dwFlags & (F_AUTODETECT | F_CONFIG_URL))) {
