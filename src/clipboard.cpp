@@ -927,8 +927,36 @@ std::string bridge_text; DWORD bridge_text_seq;   /* CF_UNICODETEXT GetClipboard
  * we have waits for the bridge to compare its text (resend_*): the same text is no change, so a copy made since in a
  * window-less Titania process (/dev/shm only: BDO's CoherentUI_Host) is neither replaced here nor overwritten by the
  * mirror. foreign_text_hash: that selection's text as read (0: not read, or a copy of ours since). */
-size_t foreign_text_hash; bool resend_pending; unsigned resend_gen; std::vector<std::string> resend_mimes;
+size_t foreign_text_hash, queued_foreign_hash, resend_want_hash;
+bool resend_pending, resend_active;
+unsigned resend_gen;
+uint32_t resend_pending_gen;
+DWORD resend_failed_seq;
+std::vector<std::string> resend_mimes;
+pthread_mutex_t resend_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t resend_cv = PTHREAD_COND_INITIALIZER;
 size_t text_hash(const std::string &b) { size_t h = std::hash<std::string>()(b); return h ? h : 1; }
+/* clip_lock held; lock order: clip_lock -> resend_wait_lock */
+void set_resend_locked(bool on)
+{
+    resend_pending = on;
+    tt::ScopedLock rl(resend_wait_lock);
+    resend_active = on;
+    if (!on) pthread_cond_broadcast(&resend_cv);
+}
+/* clip_lock held: block callers until check_resend decides, so GetClipboardData / IsClipboardFormatAvailable
+ * never see stale cached data while a same-MIME offer (e.g. a new copy or a slow peer) is being checked */
+void wait_resend_locked()
+{
+    while (resend_pending) {
+        pthread_mutex_unlock(&clip_lock);
+        {
+            tt::ScopedLock rl(resend_wait_lock);
+            while (resend_active) pthread_cond_wait(&resend_cv, &resend_wait_lock);
+        }
+        pthread_mutex_lock(&clip_lock);
+    }
+}
 HWND offer_locked(const std::vector<std::string> &mimes);
 void offer_told(HWND old);
 /* bridge worker. shortcut: the same text copied again elsewhere while we had no focus is taken for the resend (no
@@ -938,23 +966,39 @@ void check_resend()
     std::vector<std::string> mimes;
     std::string mime, b;
     unsigned gen;
+    uint32_t pgen;
     size_t want;
     {
         tt::ScopedLock l(clip_lock);
         if (!resend_pending) return;
-        mimes = resend_mimes; gen = resend_gen; want = foreign_text_hash;
+        mimes = resend_mimes; gen = resend_gen; pgen = resend_pending_gen; want = resend_want_hash;
     }
     for (const std::string &m : mimes) if (better_text(mime, m)) mime = m;
-    bool same = !mime.empty() && tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20) && text_hash(b) == want;
-    HWND old;
+    bool read_ok = !mime.empty() && tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20);
+    size_t got_hash = read_ok ? text_hash(b) : 0;
+    bool same = read_ok && got_hash == want;
+    std::string imported_u16 = (read_ok && !same) ? import_bytes(CF_UNICODETEXT, mime, b) : std::string();
+    bool acted = pgen ? tt_wl_clip_decide_pending(pgen, !same) : true;
+    HWND old = nullptr;
+    bool tell = false;
     {
         tt::ScopedLock l(clip_lock);
-        if (!resend_pending || resend_gen != gen) return;   /* a newer selection event decides */
-        resend_pending = false;
-        if (same) return;
-        old = offer_locked(mimes);   /* new (or unreadable): someone else's selection after all */
+        if (!resend_pending || resend_gen != gen) return;   /* a newer selection event or local set decides */
+        if (!same && acted) {
+            queued_foreign_hash = 0;
+            old = offer_locked(mimes);   /* new (or unreadable): someone else's selection after all */
+            if (read_ok) {
+                foreign_text_hash = got_hash;
+                bridge_text = std::move(imported_u16);
+                bridge_text_seq = clip_seq;
+            } else {
+                resend_failed_seq = clip_seq;
+            }
+            tell = true;
+        }
+        set_resend_locked(false);
     }
-    offer_told(old);
+    if (tell) offer_told(old);
 }
 ShmBuf bridge_blob(int64_t ns, const std::string *text)
 {
@@ -976,10 +1020,11 @@ void *bridge_worker(void *)
         DWORD seq;
         int64_t ns;
         uint32_t mine, s0 = 0;
-        bool have_s0;
+        bool have_s0, skip_read = false;
         std::string mime, text;
         {
             tt::ScopedLock l(clip_lock);
+            if (resend_pending) continue;
             if (!bridge_want) { bridge_running = false; return nullptr; }
             bridge_want = false;
             std::string given = std::move(bridge_text);
@@ -995,6 +1040,7 @@ void *bridge_worker(void *)
             }
             if (skip) mime.clear();
             if (!mime.empty() && bridge_text_seq == seq) text = std::move(given);
+            skip_read = text.empty() && resend_failed_seq == seq;
         }
         bool retry = false;   /* the read failed: GetClipboardData's may still bring the text */
         size_t read_hash = 0;
@@ -1002,8 +1048,9 @@ void *bridge_worker(void *)
             if (!have_s0) s0 = peek_shm_seq();   /* before the read: a copy anyone makes meanwhile is newer */
             std::string b;
             if (text.empty()) {
+                if (skip_read) retry = true;
                 /* 4 MiB of UTF-8 (at most 16 MiB as CRLF UTF-16): no huge allocation for a copy nobody may paste */
-                if (tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20)) { read_hash = text_hash(b); text = import_bytes(CF_UNICODETEXT, mime, b); }
+                else if (tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20)) { read_hash = text_hash(b); text = import_bytes(CF_UNICODETEXT, mime, b); }
                 else retry = true;
             }
             if (text.size() <= 2 || text.size() > 32u * 1024u * 1024u) text.clear();
@@ -1041,6 +1088,7 @@ void bridge_kick_locked()
 /* someone else's selection replaces ours (event thread -> the next clipboard call) */
 void apply_foreign()
 {
+    wait_resend_locked();
     if (!foreign_pending) { sync_shm_clip(); return; }
     foreign_pending = false;
     for (clip_entry &e : clip) free_entry(e);
@@ -1403,21 +1451,44 @@ void offer_told(HWND old)
     notify_listeners();
 }
 }   // namespace
-/* event thread: someone else's selection (empty: none) */
-void tt_user_on_clip_offer(const std::vector<std::string> &mimes)
+/* event thread: someone else's selection (empty: none); pending_gen != 0: deciding a same-MIME queued set */
+void tt_user_on_clip_offer(const std::vector<std::string> &mimes, uint32_t pending_gen)
 {
-    HWND old;
+    HWND old = nullptr;
+    bool commit_pending = false;
     {
         tt::ScopedLock l(clip_lock);
         resend_gen++;
-        resend_pending = foreign_text_hash && !mimes.empty() && mimes == foreign_mimes;
-        if (resend_pending) {   /* check_resend decides (without a worker: a new selection, as before) */
-            resend_mimes = mimes;
-            bridge_kick_locked();
-            if (bridge_running) return;
-            resend_pending = false;
+        if (pending_gen) {
+            bool has_text = false;
+            for (const std::string &m : mimes) has_text |= is_text_mime(m);
+            if (queued_foreign_hash && has_text) {
+                resend_mimes = mimes;
+                resend_want_hash = queued_foreign_hash;
+                resend_pending_gen = pending_gen;
+                set_resend_locked(true);
+                bridge_kick_locked();
+                if (bridge_running) return;
+            }
+            set_resend_locked(false);
+            commit_pending = true;   /* no text hash (or no worker): fall back to MIME-only queued-set rule */
+        } else {
+            queued_foreign_hash = 0;
+            if (foreign_text_hash && !mimes.empty() && mimes == foreign_mimes) {
+                resend_mimes = mimes;
+                resend_want_hash = foreign_text_hash;
+                resend_pending_gen = 0;
+                set_resend_locked(true);
+                bridge_kick_locked();
+                if (bridge_running) return;
+            }
+            set_resend_locked(false);
+            old = offer_locked(mimes);
         }
-        old = offer_locked(mimes);
+    }
+    if (commit_pending) {
+        tt_wl_clip_decide_pending(pending_gen, false);
+        return;
     }
     offer_told(old);
 }
@@ -1528,7 +1599,8 @@ static WINAPI BOOL tt_CloseClipboard(void)
             for (export_item &x : exports) mimes.push_back(x.mime);
             pub_gen = __atomic_add_fetch(&local_pub_gen, 1, __ATOMIC_ACQ_REL);
             shm_blob = serialize_clip_shm();
-            foreign_text_hash = 0; resend_pending = false;   /* ours is newer than any repeated selection */
+            if (foreign_text_hash) queued_foreign_hash = foreign_text_hash;
+            foreign_text_hash = 0; resend_gen++; set_resend_locked(false);   /* ours is newer than any repeated selection */
         }
     }
     if (changed) {

@@ -140,8 +140,8 @@
   otherwise others see the selection as it was. Last writer wins, as on Windows: a cancel of that earlier
   source while the set is queued means someone copied later, so the queued set is dropped; without one, the
   selection the compositor sends with the focus decides: a foreign one that differs from what we saw when
-  queuing (MIME types) is newer and becomes ours, otherwise ours is set (a copy meanwhile with the same types
-  is not told apart). Each source's marker carries its generation: Weston and Mutter ignore a set whose serial
+  queuing (MIME types, or text hash when the MIME types match) is newer and becomes ours, otherwise ours is set
+  (non-text or identical-text copies meanwhile with the same types are not told apart). Each source's marker carries its generation: Weston and Mutter ignore a set whose serial
   is not newer than the selection's (two sets with no input between) without cancelling the old source, so the
   selection event naming a generation says which source is the selection; older ones then go, a refused one
   goes when superseded (until then the confirmed one serves its data), and the cancel of the confirmed one
