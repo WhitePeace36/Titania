@@ -640,20 +640,22 @@ static WINAPI HRESULT tt_SHPropertyBag_WriteRECTL(IUnknown *bag, const WCHAR *na
 }
 
 /* SHSimulateDrop (#186): a drop without dragging. DragEnter with the effects allowed (link, move, copy unless
- * given); if DragEnter fails return its HRESULT without calling Drop; else Drop when the target accepts an
- * effect (returning Drop's HRESULT), or DragLeave and S_FALSE when *effect is DROPEFFECT_NONE. */
+ * given); its HRESULT is ignored (Windows 11): when the target leaves an effect, Drop gets the caller's original
+ * effects back and its HRESULT is returned, else DragLeave and TRUE (1). */
 static WINAPI HRESULT tt_SHSimulateDrop(void *target, void *data, DWORD keys, const POINTL_ *pt, DWORD *effect)
 {
     if (!target) return E_INVALIDARG;
     if ((pt && !tt_mem_readable(pt, sizeof *pt)) || (effect && !tt_mem_writable(effect, sizeof *effect))) return E_INVALIDARG;
     POINTL_ at = pt ? *pt : POINTL_{ 0, 0 };
     DWORD own = 1 | 2 | 4;   /* DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK */
-    DWORD *e = effect ? effect : &own;
-    HRESULT hr = call<HRESULT>(target, 3 /* IDropTarget::DragEnter */, data, keys, at, e);
-    if (failed(hr)) return hr;
-    if (*e) return call<HRESULT>(target, 6 /* Drop */, data, keys, at, e);
+    DWORD *e = effect ? effect : &own, allowed = *e;
+    call<HRESULT>(target, 3 /* IDropTarget::DragEnter */, data, keys, at, e);
+    if (*e) {
+        *e = allowed;
+        return call<HRESULT>(target, 6 /* Drop */, data, keys, at, e);
+    }
     call<HRESULT>(target, 5 /* DragLeave */);
-    return S_FALSE;
+    return S_FALSE;   /* TRUE */
 }
 
 /* IUnknown_HandleIRestrict (#190): IRestrict::IsRestricted of the object's restriction handler service */
@@ -661,11 +663,21 @@ namespace {
 TT_GUID(SID_SRestrictionHandler_, 0xd12f26b2, 0xd90a, 0x11d0, 0x83, 0x0d, 0x00, 0xaa, 0x00, 0x5b, 0x43, 0x83);
 TT_GUID(IID_IRestrict_, 0xd12f26b1, 0xd90a, 0x11d0, 0x83, 0x0d, 0x00, 0xaa, 0x00, 0x5b, 0x43, 0x83);
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+/* Windows 11 touches result before anything else (NULL faults) and answers E_NOTIMPL for a NULL object or
+ * one without IServiceProvider; QueryService's failure comes back as is */
 static WINAPI HRESULT tt_IUnknown_HandleIRestrict(IUnknown *obj, const GUID *id, DWORD action, VARIANT *args, DWORD *result)
 {
-    if (!obj || !result || !tt_mem_writable(result, sizeof *result)) return E_INVALIDARG;
+    if (!result || !tt_mem_writable(result, sizeof *result)) {
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)result };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return E_INVALIDARG;
+    }
+    void *sp = nullptr;
+    if (!obj || failed(obj->QueryInterface(IID_IServiceProvider_, &sp)) || !sp) return E_NOTIMPL;
     void *r = nullptr;
-    HRESULT hr = tt_IUnknown_QueryService(obj, &SID_SRestrictionHandler_, &IID_IRestrict_, &r);
+    HRESULT hr = call<HRESULT>(sp, 3 /* QueryService */, &SID_SRestrictionHandler_, &IID_IRestrict_, &r);
+    ((IUnknown *)sp)->Release();
     if (failed(hr) || !r) return failed(hr) ? hr : E_NOINTERFACE;
     hr = call<HRESULT>(r, 3 /* IsRestricted */, id, action, args, result);
     ((IUnknown *)r)->Release();

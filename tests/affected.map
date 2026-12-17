@@ -2983,3 +2983,10 @@ src/crypt_keys.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/crypt32.cpp           ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
 src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+# wave_1071: sweep85 Win11 26100 parity (shell32/shlwapi exports and #186/#190, MF byte streams and MFValidateMediaTypeSize)
+tests/wave_1071_sweep85_sh_mf.c ^wave_1071_sweep85_sh_mf\b
+src/shell32_fs.cpp        ^(wave_1036_stub_burn_w4|wave_1071_sweep85_sh_mf)\b
+src/shlwapi_com.cpp       ^(wave_1036_stub_burn_w4|wave_1071_sweep85_sh_mf)\b
+src/shlwapi_ext.cpp       ^(wave_1036_stub_burn_w4|wave_1071_sweep85_sh_mf)\b
+src/mfsource.cpp          ^(mfplat|mfsession|wave_1037_p1_media_install|wave_1071_sweep85_sh_mf)\b
+src/mfformat.cpp          ^(mfplat|wave_1071_sweep85_sh_mf)\b

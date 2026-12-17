@@ -943,7 +943,7 @@ static void test_resolver_files(void)
         BOOL eos = FALSE;
         DWORD caps = 0;
         CHECK(MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, L"missing.bin", &rd) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
-        CHECK(MFCreateFile(MF_ACCESSMODE_WRITE, MF_OPENMODE_RESET_IF_EXIST, MF_FILEFLAGS_NONE, L"mfsess_file.bin", &w) == S_OK);
+        CHECK(MFCreateFile(MF_ACCESSMODE_WRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, L"mfsess_file.bin", &w) == S_OK);
         if (w) {
             CHECK(IMFByteStream_GetCapabilities(w, &caps) == S_OK && (caps & MFBYTESTREAM_IS_WRITABLE) && !(caps & MFBYTESTREAM_IS_READABLE));
             CHECK(IMFByteStream_Write(w, (const BYTE *)"hello world", 11, &done) == S_OK && done == 11);

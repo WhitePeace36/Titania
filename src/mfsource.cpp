@@ -287,6 +287,19 @@ public:
     ULONG WINAPI Release() override { return owner_->Release(); }
 };
 
+/* IMFByteStream::Seek of both byte streams: an unknown origin or a position before the start fails with
+ * E_INVALIDARG, and the current position is reported either way (Windows 11) */
+HRESULT seek_pos(pthread_mutex_t &lock, QWORD &cur, int origin, LONGLONG off, DWORD flags, QWORD *pos)
+{
+    (void)flags;
+    tt::ScopedLock l(lock);
+    LONGLONG base = origin == 0 ? 0 : origin == 1 ? (LONGLONG)cur : -1;
+    HRESULT hr = base < 0 || off < -base ? E_INVALIDARG : S_OK;
+    if (hr == S_OK) cur = (QWORD)base + (QWORD)off;
+    if (pos) *pos = cur;
+    return hr;
+}
+
 class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     int fd_;
@@ -331,23 +344,29 @@ public:
         }
         return qi(*piid, out, { &IID_IMFByteStream });
     }
+    /* after Close (Windows 11): no capabilities, Get/IsEndOfStream/Read/Write MF_E_INVALIDREQUEST, SetLength
+     * E_UNEXPECTED, Flush/Close E_INVALIDARG */
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
-        *caps = 4 /* SEEKABLE */ | ((access_ & 1) ? 1 /* READABLE */ : 0) | ((access_ & 2) ? 2 /* WRITABLE */ : 0);
+        tt::ScopedLock l(lock_);
+        *caps = fd_ < 0 ? 0 : 4 /* SEEKABLE */ | ((access_ & 1) ? 1 /* READABLE */ : 0) | ((access_ & 2) ? 2 /* WRITABLE */ : 0);
         return S_OK;
     }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len) return E_INVALIDARG;
         struct stat st;
-        if (fd_ < 0 || fstat(fd_, &st) < 0) return MF_E_SHUTDOWN;
+        tt::ScopedLock l(lock_);
+        if (fd_ < 0 || fstat(fd_, &st) < 0) return MF_E_INVALIDREQUEST;
         *len = (QWORD)st.st_size;
         return S_OK;
     }
     HRESULT WINAPI SetLength(QWORD len) override
     {
-        if (!(access_ & 2)) return (HRESULT)0x80070005;   /* E_ACCESSDENIED */
+        tt::ScopedLock l(lock_);
+        if (fd_ < 0) return E_UNEXPECTED_;
+        if (!(access_ & 2)) return E_FAIL;   /* Windows: not E_ACCESSDENIED */
         return ftruncate(fd_, (off_t)len) < 0 ? E_FAIL : S_OK;
     }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
@@ -356,7 +375,8 @@ public:
     {
         if (!eos) return E_INVALIDARG;
         QWORD len = 0;
-        GetLength(&len);
+        HRESULT hr = GetLength(&len);
+        if (hr < 0) return hr;
         tt::ScopedLock l(lock_);
         *eos = pos_ >= len;
         return S_OK;
@@ -365,8 +385,9 @@ public:
     {
         if (!buf) return E_INVALIDARG;
         if (got) *got = 0;
-        if (!(access_ & 1)) return (HRESULT)0x80070005;
         tt::ScopedLock l(lock_);
+        if (fd_ < 0) return MF_E_INVALIDREQUEST;
+        if (!(access_ & 1)) return (HRESULT)0x80070005;
         ULONG total = 0;
         while (total < n) {
             ssize_t r = pread(fd_, buf + total, n - total, (off_t)(pos_ + total));
@@ -391,8 +412,9 @@ public:
     {
         if (!buf) return E_INVALIDARG;
         if (written) *written = 0;
-        if (!(access_ & 2)) return (HRESULT)0x80070005;
         tt::ScopedLock l(lock_);
+        if (fd_ < 0) return MF_E_INVALIDREQUEST;
+        if (!(access_ & 2)) return (HRESULT)0x80070005;
         ULONG total = 0;
         while (total < n) {
             ssize_t r = pwrite(fd_, buf + total, n - total, (off_t)(pos_ + total));
@@ -412,18 +434,22 @@ public:
         return complete(hr, done, cb, state);
     }
     HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *written) override { return end_count(r, written); }
-    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override
+    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override { return seek_pos(lock_, pos_, origin, off, flags, pos); }
+    HRESULT WINAPI Flush() override
     {
-        (void)flags;
         tt::ScopedLock l(lock_);
-        LONGLONG base = origin == 0 ? 0 : origin == 1 ? (LONGLONG)pos_ : -1;
-        if (base < 0 || base + off < 0) return E_INVALIDARG;
-        pos_ = (QWORD)(base + off);
-        if (pos) *pos = pos_;
+        if (fd_ < 0) return E_INVALIDARG;
+        if (access_ & 2) fdatasync(fd_);
         return S_OK;
     }
-    HRESULT WINAPI Flush() override { if (fd_ >= 0 && (access_ & 2)) fdatasync(fd_); return S_OK; }
-    HRESULT WINAPI Close() override { tt::ScopedLock l(lock_); if (fd_ >= 0) close(fd_); fd_ = -1; return S_OK; }
+    HRESULT WINAPI Close() override
+    {
+        tt::ScopedLock l(lock_);
+        if (fd_ < 0) return E_INVALIDARG;
+        close(fd_);
+        fd_ = -1;
+        return S_OK;
+    }
 };
 }   /* namespace */
 
@@ -433,7 +459,10 @@ static HRESULT open_file(const char *path, DWORD access, DWORD mode, IMFByteStre
     switch (mode) {
     case 0: break;                                      /* MF_OPENMODE_FAIL_IF_NOT_EXIST */
     case 1: flags |= O_CREAT | O_EXCL; break;           /* FAIL_IF_EXIST */
-    case 2: flags |= O_CREAT | O_TRUNC; break;          /* RESET_IF_EXIST */
+    case 2:                                             /* RESET_IF_EXIST: an existing file, truncated */
+        if (!(access & 2)) return E_INVALIDARG;
+        flags |= O_TRUNC;
+        break;
     case 3: flags |= O_CREAT; break;                    /* APPEND_IF_EXIST */
     case 4: unlink(path); flags |= O_CREAT; break;      /* DELETE_IF_EXIST */
     default: return E_INVALIDARG;
@@ -563,6 +592,10 @@ public:
     {
         AddRef();
         HRESULT hr = s_->SetSize(len);
+        if (hr >= 0) {
+            tt::ScopedLock l(lock_);
+            if (pos_ > len) pos_ = len;   /* Windows 11: a shortened stream pulls the position back to its end */
+        }
         Release();
         return hr;
     }
@@ -657,16 +690,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *written) override { return end_count(r, written); }
-    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override
-    {
-        (void)flags;
-        tt::ScopedLock l(lock_);
-        LONGLONG base = origin == 0 ? 0 : origin == 1 ? (LONGLONG)pos_ : -1;
-        if (base < 0 || base + off < 0) return E_INVALIDARG;
-        pos_ = (QWORD)(base + off);
-        if (pos) *pos = pos_;
-        return S_OK;
-    }
+    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override { return seek_pos(lock_, pos_, origin, off, flags, pos); }
     HRESULT WINAPI Flush() override { return S_OK; }
     HRESULT WINAPI Close() override { return S_OK; }
 };
@@ -710,8 +734,9 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamOnStreamEx(tt::IUnknown *punk, IMFB
 namespace {
 constexpr GUID IID_ISequentialStream_mf = { 0x0c733a30, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
 constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001, STG_E_INVALIDPOINTER_ = (HRESULT)0x80030009;
-/* MFCreateStreamOnMFByteStream: every call goes to the byte stream (its position is the stream's); a direct-mode
- * stream: Commit flushes, Revert does nothing, no region locks, no clones */
+/* MFCreateStreamOnMFByteStream: every call goes to the byte stream (its position is the stream's; a clone is one
+ * more wrapper of it). Windows 11: no Commit/Revert/region locks (STG_E_INVALIDFUNCTION), counts are only written
+ * on success, the byte stream's errors come back as they are */
 class ByteStreamIStream final : public tt::Com<ByteStreamIStream, IStream_> {
     IMFByteStream_ *bs_;
 public:
@@ -723,8 +748,9 @@ public:
         if (!buf || (n && !tt_mem_writable(buf, n)) || (got && !tt_mem_writable(got, sizeof *got))) return STG_E_INVALIDPOINTER_;
         ULONG done = 0;
         HRESULT hr = bs_->Read((BYTE *)buf, n, &done);
-        if (got) *got = hr < 0 ? 0 : done;
-        return hr < 0 ? hr : S_OK;
+        if (hr < 0) return hr;
+        if (got) *got = done;
+        return S_OK;
     }
     HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) override
     {
@@ -732,8 +758,9 @@ public:
             return STG_E_INVALIDPOINTER_;
         ULONG done = 0;
         HRESULT hr = bs_->Write((const BYTE *)buf, n, &done);
-        if (written) *written = hr < 0 ? 0 : done;
-        return hr < 0 ? hr : S_OK;
+        if (hr < 0) return hr;
+        if (written) *written = done;
+        return S_OK;
     }
     /* Seek, Stat and CopyTo make several byte-stream calls: hold a reference so a callback that drops the last one
      * cannot free this object midway (as StreamByteStream does) */
@@ -745,16 +772,18 @@ public:
         Release();
         return hr;
     }
+    /* Windows 11: the length first (a closed byte stream fails before anything is checked), then E_INVALIDARG for
+     * an unknown origin, a position before the start or past the end from STREAM_SEEK_END */
     HRESULT seek(int64_t move, DWORD origin, uint64_t *newpos)
     {
         QWORD base = 0;
-        HRESULT hr = S_OK;
-        if (origin == 1 /* STREAM_SEEK_CUR */) hr = bs_->GetCurrentPosition(&base);
-        else if (origin == 2 /* STREAM_SEEK_END */) hr = bs_->GetLength(&base);
-        else if (origin != 0 /* STREAM_SEEK_SET */) return STG_E_INVALIDFUNCTION_;
+        HRESULT hr = bs_->GetLength(&base);
         if (hr < 0) return hr;
-        if (move < 0 && (QWORD)-(move + 1) >= base) return STG_E_INVALIDFUNCTION_;   /* before the start */
-        if (move > 0 && (QWORD)move > UINT64_MAX - base) return STG_E_INVALIDFUNCTION_;   /* past 2^64 */
+        if (origin > 2 || (origin == 2 && move > 0)) return E_INVALIDARG;
+        if (origin == 0 /* STREAM_SEEK_SET */) base = 0;
+        else if (origin == 1 /* STREAM_SEEK_CUR */ && (hr = bs_->GetCurrentPosition(&base)) < 0) return hr;
+        if (move < 0 && (QWORD)-(move + 1) >= base) return E_INVALIDARG;   /* before the start */
+        if (move > 0 && (QWORD)move > UINT64_MAX - base) return E_INVALIDARG;   /* past 2^64 */
         QWORD pos = base + (QWORD)move;
         hr = bs_->SetCurrentPosition(pos);
         if (hr < 0) return hr;
@@ -767,26 +796,32 @@ public:
         if (!dst || !tt_mem_readable(dst, sizeof(void *)) || (read && !tt_mem_writable(read, sizeof *read))
             || (written && !tt_mem_writable(written, sizeof *written)))
             return STG_E_INVALIDPOINTER_;
+        if (read) *read = 0;
+        if (written) *written = 0;
         AddRef();
         BYTE chunk[16384];
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
+        /* Windows 11 writes every chunk read, an empty one too (a failing destination fails the copy), and reports
+         * the counts only when the whole copy succeeded */
         while (total_r < cb) {
             ULONG want = (ULONG)(cb - total_r < sizeof chunk ? cb - total_r : sizeof chunk), got = 0, put = 0;
             hr = bs_->Read(chunk, want, &got);
-            if (hr < 0 || !got) break;
+            if (hr < 0) break;
+            if (got > want) got = want;
             total_r += got;
             hr = dst->Write(chunk, got, &put);
-            total_w += put;
-            if (hr < 0 || put < got) break;
+            total_w += put < got ? put : got;
+            if (hr < 0 || put < got || got < want) break;
         }
         Release();
+        if (hr < 0) return hr;
         if (read) *read = total_r;
         if (written) *written = total_w;
-        return hr < 0 ? hr : S_OK;
+        return S_OK;
     }
-    HRESULT WINAPI Commit(DWORD) override { return bs_->Flush(); }
-    HRESULT WINAPI Revert() override { return S_OK; }
+    HRESULT WINAPI Commit(DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI Revert() override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
@@ -807,8 +842,9 @@ public:
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
-        if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr;
-        return E_NOTIMPL;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return STG_E_INVALIDPOINTER_;
+        *out = new (std::nothrow) ByteStreamIStream(bs_);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 }   /* namespace */
@@ -822,7 +858,7 @@ static WINAPI HRESULT tt_MFCreateStreamOnMFByteStreamEx(IMFByteStream_ *bs, cons
     if (!s) return E_OUTOFMEMORY;
     HRESULT hr = s->QueryInterface(*riid, out);
     s->Release();
-    return hr;
+    return hr == E_NOINTERFACE ? E_INVALIDARG : hr;   /* Windows 11: an IID the stream does not have is invalid */
 }
 static WINAPI HRESULT tt_MFCreateStreamOnMFByteStream(IMFByteStream_ *bs, IStream_ **out)
 {
@@ -1052,7 +1088,7 @@ static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags,
     char *path = tt_mf_unix_url(dir);
     HRESULT hr = open_file(path, access, mode, out);
     if (hr >= 0) unlink(path);   /* delete on close: the open descriptor keeps the data */
-    else if (hr != E_INVALIDARG && mode != 0) {
+    else if (hr != E_INVALIDARG && mode != 0 && mode != 2) {   /* the modes that need an existing file fail */
         int mfd = memfd_create("mf_temp", MFD_CLOEXEC);
         if (mfd >= 0) {
             FileStream *f = new (std::nothrow) FileStream(mfd, access & 3);

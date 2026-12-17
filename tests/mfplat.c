@@ -1688,8 +1688,8 @@ static void test_byte_streams(void)
     lstrcatW(path, L"mfplat_begin.tmp");
     created = CreateEventW(NULL, FALSE, FALSE, NULL);
     IUnknown *cookie = NULL;
-    CHECK(MFBeginCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_RESET_IF_EXIST, MF_FILEFLAGS_NONE, NULL, &cf_callback, NULL, &cookie) == E_INVALIDARG);
-    CHECK(MFBeginCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_RESET_IF_EXIST, MF_FILEFLAGS_NONE, path, &cf_callback, NULL, &cookie) == S_OK && cookie);
+    CHECK(MFBeginCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, NULL, &cf_callback, NULL, &cookie) == E_INVALIDARG);
+    CHECK(MFBeginCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path, &cf_callback, NULL, &cookie) == S_OK && cookie);
     CHECK(WaitForSingleObject(created, 3000) == WAIT_OBJECT_0 && created_hr == S_OK && created_stream);
     if (created_stream) {
         CHECK(IMFByteStream_Write(created_stream, (const BYTE *)"abc", 3, &n) == S_OK && n == 3);
@@ -2482,11 +2482,11 @@ static void test_rtwq_mmcss_and_helpers(void)
 
     /* MFValidateMediaTypeSize edge cases (incl. L3 FORMAT_None) */
     CHECK(MFValidateMediaTypeSize(null_guid, NULL, 0) == S_OK);
-    CHECK(MFValidateMediaTypeSize(null_guid, (UINT8 *)&wfx, 4) == MF_E_INVALIDMEDIATYPE);
+    CHECK(MFValidateMediaTypeSize(null_guid, (UINT8 *)&wfx, 4) == S_OK);   /* Win11 26100: no format type takes any block */
     CHECK(MFValidateMediaTypeSize(FORMAT_None, NULL, 0) == S_OK);
     CHECK(MFValidateMediaTypeSize(FORMAT_None, (UINT8 *)&wfx, 4) == MF_E_INVALIDMEDIATYPE);
     CHECK(MFValidateMediaTypeSize(FORMAT_VideoInfo, NULL, 88) == E_INVALIDARG);
-    CHECK(MFValidateMediaTypeSize(test_key, (UINT8 *)&wfx, 16) == E_INVALIDARG);
+    CHECK(MFValidateMediaTypeSize(test_key, (UINT8 *)&wfx, 16) == (HRESULT)0xC00D3E98 /* MF_E_UNSUPPORTED_FORMAT */);
     BYTE dv[32] = { 0 };
     CHECK(MFValidateMediaTypeSize(FORMAT_DvInfo, dv, 32) == S_OK);
     CHECK(MFValidateMediaTypeSize(FORMAT_DvInfo, dv, 31) == MF_E_INVALIDMEDIATYPE);

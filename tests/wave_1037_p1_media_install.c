@@ -389,13 +389,13 @@ static void test_stream_on_bytestream(void)
     mv.QuadPart = -2;
     CHECK(IStream_Seek(s, mv, STREAM_SEEK_CUR, &np) == S_OK && np.QuadPart == 9, "Seek CUR -2");
     mv.QuadPart = -100;
-    CHECK(IStream_Seek(s, mv, STREAM_SEEK_CUR, &np) == STG_E_INVALIDFUNCTION_, "Seek before the start");
+    CHECK(IStream_Seek(s, mv, STREAM_SEEK_CUR, &np) == E_INVALIDARG, "Seek before the start");
     mv.QuadPart = 0;
-    CHECK(IStream_Seek(s, mv, 3, &np) == STG_E_INVALIDFUNCTION_, "Seek bad origin");
+    CHECK(IStream_Seek(s, mv, 3, &np) == E_INVALIDARG, "Seek bad origin");
     CHECK(IStream_Seek(s, mv, STREAM_SEEK_END, &np) == S_OK && np.QuadPart == 11, "Seek END");
     IMFByteStream_SetCurrentPosition(bs, ~(QWORD)0 - 1);
     mv.QuadPart = 2;
-    CHECK(IStream_Seek(s, mv, STREAM_SEEK_CUR, &np) == STG_E_INVALIDFUNCTION_, "Seek CUR past 2^64");
+    CHECK(IStream_Seek(s, mv, STREAM_SEEK_CUR, &np) == E_INVALIDARG, "Seek CUR past 2^64");
     IMFByteStream_SetCurrentPosition(bs, 11);
     CHECK(IStream_Read(s, (void *)(ULONG_PTR)1, 4, &n) == STG_E_INVALIDPOINTER, "Read into a bad buffer");
     CHECK(IStream_Write(s, (const void *)(ULONG_PTR)1, 4, &n) == STG_E_INVALIDPOINTER, "Write from a bad buffer");
@@ -407,14 +407,15 @@ static void test_stream_on_bytestream(void)
     ULARGE_INTEGER sz;
     sz.QuadPart = 4;
     CHECK(IStream_SetSize(s, sz) == S_OK && IStream_Stat(s, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart == 4, "SetSize 4");
-    CHECK(IStream_Commit(s, STGC_DEFAULT) == S_OK, "Commit");
-    CHECK(IStream_Revert(s) == S_OK, "Revert (direct mode)");
+    CHECK(IStream_Commit(s, STGC_DEFAULT) == STG_E_INVALIDFUNCTION_, "Commit");
+    CHECK(IStream_Revert(s) == STG_E_INVALIDFUNCTION_, "Revert");
     ULARGE_INTEGER off, len;
     off.QuadPart = 0; len.QuadPart = 1;
     CHECK(IStream_LockRegion(s, off, len, LOCK_WRITE) == STG_E_INVALIDFUNCTION_, "LockRegion");
     CHECK(IStream_UnlockRegion(s, off, len, LOCK_WRITE) == STG_E_INVALIDFUNCTION_, "UnlockRegion");
-    IStream *c = (IStream *)(ULONG_PTR)1;
-    CHECK(IStream_Clone(s, &c) == E_NOTIMPL && !c, "Clone");
+    IStream *c = NULL;
+    CHECK(IStream_Clone(s, &c) == S_OK && c, "Clone");
+    if (c) IStream_Release(c);
     /* CopyTo a memory stream */
     IStream *mem = SHCreateMemStream(NULL, 0);
     CHECK(mem != NULL, "memory stream");
@@ -446,7 +447,7 @@ static void test_stream_on_bytestream(void)
     CHECK(sonx(bs, &IID_IStream_, &q) == S_OK && q, "Ex IStream");
     if (q) IUnknown_Release((IUnknown *)q);
     q = (void *)1;
-    CHECK(sonx(bs, &IID_IMFByteStream_, &q) == E_NOINTERFACE && !q, "Ex unsupported IID");
+    CHECK(sonx(bs, &IID_IMFByteStream_, &q) == E_INVALIDARG && !q, "Ex unsupported IID");
     q = (void *)1;
     CHECK(sonx(NULL, &IID_IStream_, &q) == E_POINTER && !q, "Ex NULL byte stream");
     CHECK(sonx(bs, NULL, &q) == E_POINTER, "Ex NULL IID");

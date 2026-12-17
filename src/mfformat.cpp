@@ -1295,12 +1295,14 @@ static WINAPI HRESULT tt_MFCreateAMMediaTypeFromMFMediaType(IMFMediaType_ *t, GU
     return S_OK;
 }
 
-/* Validate that a DirectShow/MF format block buffer is large enough and self-consistent. */
+/* Validate that a DirectShow/MF format block buffer is large enough and self-consistent. Windows 11: GUID_NULL
+ * (no format type) takes any block, an unknown format type is MF_E_UNSUPPORTED_FORMAT. */
 static WINAPI HRESULT tt_MFValidateMediaTypeSize(GUID format_type, BYTE *block, UINT32 size)
 {
     static const GUID null_guid = {};
     if (size && !block) return E_INVALIDARG;
-    if (format_type == null_guid || format_type == FORMAT_None_) return size == 0 ? S_OK : MF_E_INVALIDMEDIATYPE;
+    if (format_type == null_guid) return S_OK;
+    if (format_type == FORMAT_None_) return size == 0 ? S_OK : MF_E_INVALIDMEDIATYPE;
     if (!block) return MF_E_INVALIDMEDIATYPE;
 
     if (format_type == FORMAT_WaveFormatEx) {
@@ -1351,7 +1353,7 @@ static WINAPI HRESULT tt_MFValidateMediaTypeSize(GUID format_type, BYTE *block, 
     if (format_type == FORMAT_DvInfo_) {
         return size >= 32 ? S_OK : MF_E_INVALIDMEDIATYPE;
     }
-    return E_INVALIDARG;
+    return (HRESULT)0xC00D3E98;   /* MF_E_UNSUPPORTED_FORMAT */
 }
 
 /* ================================================================== IEEE 754 FP16 <-> FP32 */
