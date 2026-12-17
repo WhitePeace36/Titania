@@ -1,0 +1,2048 @@
+=== RUN   TestGcSys
+    gc_test.go:30: skipping known-flaky test; golang.org/issue/37331
+--- SKIP: TestGcSys (0.00s)
+=== RUN   TestGcDeepNesting
+    gc_test.go:47: 0x241431e08008
+--- PASS: TestGcDeepNesting (0.00s)
+=== RUN   TestGcMapIndirection
+--- PASS: TestGcMapIndirection (0.01s)
+=== RUN   TestGcArraySlice
+--- PASS: TestGcArraySlice (0.01s)
+=== RUN   TestGcRescan
+--- PASS: TestGcRescan (0.00s)
+=== RUN   TestGcLastTime
+    gc_test.go:139: last GC pause was 0
+--- PASS: TestGcLastTime (0.00s)
+=== RUN   TestPeriodicGC
+--- PASS: TestPeriodicGC (0.01s)
+=== RUN   TestGcZombieReporting
+    crash_test.go:195: running D:\a\_temp\go\bin\go.exe build -o C:\Users\RUNNER~1\AppData\Local\Temp\go-build1471574856\testprog.exe
+    gc_test.go:211: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestGcZombieReporting (0.03s)
+=== RUN   TestGcPacer
+=== PAUSE TestGcPacer
+=== RUN   TestGoroutineParallelism
+--- PASS: TestGoroutineParallelism (0.00s)
+=== RUN   TestGoroutineParallelism2
+--- PASS: TestGoroutineParallelism2 (0.02s)
+=== RUN   TestBlockLocked
+--- PASS: TestBlockLocked (0.00s)
+=== RUN   TestTimerFairness
+--- PASS: TestTimerFairness (0.02s)
+=== RUN   TestTimerFairness2
+--- PASS: TestTimerFairness2 (0.02s)
+=== RUN   TestPreemption
+--- PASS: TestPreemption (0.00s)
+=== RUN   TestPreemptionGC
+--- PASS: TestPreemptionGC (0.00s)
+=== RUN   TestAsyncPreempt
+    proc_test.go:378: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestAsyncPreempt (0.00s)
+=== RUN   TestPreemptSplitBig
+    proc_test.go:560: skipping in -short mode
+--- SKIP: TestPreemptSplitBig (0.00s)
+=== RUN   TestLockOSThreadNesting
+--- PASS: TestLockOSThreadNesting (0.00s)
+=== RUN   TestLockOSThreadExit
+    proc_test.go:987: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestLockOSThreadExit (0.00s)
+=== RUN   TestLockOSThreadAvoidsStatePropagation
+    proc_test.go:1002: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestLockOSThreadAvoidsStatePropagation (0.00s)
+=== RUN   TestLockOSThreadTemplateThreadRace
+    proc_test.go:1015: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestLockOSThreadTemplateThreadRace (0.00s)
+=== RUN   TestLockOSThreadVgetrandom
+    proc_test.go:1035: vgetrandom only relevant on Linux
+--- SKIP: TestLockOSThreadVgetrandom (0.00s)
+=== RUN   TestPreemptionAfterSyscall
+=== RUN   TestPreemptionAfterSyscall/10µs
+=== RUN   TestPreemptionAfterSyscall/100µs
+=== RUN   TestPreemptionAfterSyscall/1ms
+--- PASS: TestPreemptionAfterSyscall (0.12s)
+    --- PASS: TestPreemptionAfterSyscall/10µs (0.05s)
+    --- PASS: TestPreemptionAfterSyscall/100µs (0.05s)
+    --- PASS: TestPreemptionAfterSyscall/1ms (0.03s)
+=== RUN   TestNetpollBreak
+--- PASS: TestNetpollBreak (0.00s)
+=== RUN   TestSehLookupFunctionEntry
+--- PASS: TestSehLookupFunctionEntry (0.00s)
+=== RUN   TestSehUnwind
+--- PASS: TestSehUnwind (0.00s)
+=== RUN   TestSehUnwindPanic
+--- PASS: TestSehUnwindPanic (0.00s)
+=== RUN   TestSehUnwindDoublePanic
+--- PASS: TestSehUnwindDoublePanic (0.00s)
+=== RUN   TestSehUnwindNilPointerPanic
+--- PASS: TestSehUnwindNilPointerPanic (0.00s)
+=== RUN   TestSemaHandoff
+--- PASS: TestSemaHandoff (0.09s)
+=== RUN   TestSemaHandoff1
+--- PASS: TestSemaHandoff1 (0.01s)
+=== RUN   TestSemaHandoff2
+--- PASS: TestSemaHandoff2 (0.05s)
+=== RUN   TestFloat64
+--- PASS: TestFloat64 (0.03s)
+=== RUN   TestStackGrowth
+    stack_test.go:97: first growStack took 84.678ms
+    stack_test.go:142: finalizer started after 0s and ran 255 iterations in 78.9814ms
+--- PASS: TestStackGrowth (0.24s)
+=== RUN   TestStackGrowthCallback
+=== PAUSE TestStackGrowthCallback
+=== RUN   TestSyscallArgs
+    syscall_test.go:15: skipping test: GOARCH=amd64
+--- SKIP: TestSyscallArgs (0.00s)
+=== RUN   TestStdCall
+--- PASS: TestStdCall (0.00s)
+=== RUN   TestCDecl
+--- PASS: TestCDecl (0.00s)
+=== RUN   TestCallback
+--- PASS: TestCallback (0.00s)
+=== RUN   TestCallbackGC
+--- PASS: TestCallbackGC (0.00s)
+=== RUN   TestCallbackPanicLocked
+--- PASS: TestCallbackPanicLocked (0.00s)
+=== RUN   TestCallbackPanic
+--- PASS: TestCallbackPanic (0.00s)
+=== RUN   TestCallbackPanicLoop
+--- PASS: TestCallbackPanicLoop (0.66s)
+=== RUN   TestCallbackInAnotherThread
+--- PASS: TestCallbackInAnotherThread (0.00s)
+=== RUN   TestZeroDivisionException
+    syscall_windows_test.go:644: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestZeroDivisionException (0.00s)
+=== RUN   TestWERDialogue
+--- PASS: TestWERDialogue (0.65s)
+=== RUN   TestSyscallN
+=== RUN   TestSyscallN/arg-0
+=== PAUSE TestSyscallN/arg-0
+=== RUN   TestSyscallN/arg-1
+=== PAUSE TestSyscallN/arg-1
+=== RUN   TestSyscallN/arg-2
+=== PAUSE TestSyscallN/arg-2
+=== RUN   TestSyscallN/arg-3
+=== PAUSE TestSyscallN/arg-3
+=== RUN   TestSyscallN/arg-4
+=== PAUSE TestSyscallN/arg-4
+=== RUN   TestSyscallN/arg-5
+=== PAUSE TestSyscallN/arg-5
+=== RUN   TestSyscallN/arg-6
+=== PAUSE TestSyscallN/arg-6
+=== RUN   TestSyscallN/arg-7
+=== PAUSE TestSyscallN/arg-7
+=== RUN   TestSyscallN/arg-8
+=== PAUSE TestSyscallN/arg-8
+=== RUN   TestSyscallN/arg-9
+=== PAUSE TestSyscallN/arg-9
+=== RUN   TestSyscallN/arg-10
+=== PAUSE TestSyscallN/arg-10
+=== RUN   TestSyscallN/arg-11
+=== PAUSE TestSyscallN/arg-11
+=== RUN   TestSyscallN/arg-12
+=== PAUSE TestSyscallN/arg-12
+=== RUN   TestSyscallN/arg-13
+=== PAUSE TestSyscallN/arg-13
+=== RUN   TestSyscallN/arg-14
+=== PAUSE TestSyscallN/arg-14
+=== RUN   TestSyscallN/arg-15
+=== PAUSE TestSyscallN/arg-15
+=== CONT  TestSyscallN/arg-0
+=== CONT  TestSyscallN/arg-8
+=== CONT  TestSyscallN/arg-4
+=== CONT  TestSyscallN/arg-7
+=== CONT  TestSyscallN/arg-6
+=== CONT  TestSyscallN/arg-5
+=== CONT  TestSyscallN/arg-12
+=== CONT  TestSyscallN/arg-15
+=== CONT  TestSyscallN/arg-14
+=== CONT  TestSyscallN/arg-13
+=== CONT  TestSyscallN/arg-10
+=== CONT  TestSyscallN/arg-11
+=== CONT  TestSyscallN/arg-9
+=== CONT  TestSyscallN/arg-3
+=== CONT  TestSyscallN/arg-2
+=== CONT  TestSyscallN/arg-1
+--- PASS: TestSyscallN (0.00s)
+    --- PASS: TestSyscallN/arg-7 (5.76s)
+    --- PASS: TestSyscallN/arg-8 (5.76s)
+    --- PASS: TestSyscallN/arg-4 (5.76s)
+    --- PASS: TestSyscallN/arg-0 (5.76s)
+    --- PASS: TestSyscallN/arg-6 (1.18s)
+    --- PASS: TestSyscallN/arg-5 (1.18s)
+    --- PASS: TestSyscallN/arg-15 (1.22s)
+    --- PASS: TestSyscallN/arg-12 (1.22s)
+    --- PASS: TestSyscallN/arg-13 (1.24s)
+    --- PASS: TestSyscallN/arg-11 (1.20s)
+    --- PASS: TestSyscallN/arg-14 (1.24s)
+    --- PASS: TestSyscallN/arg-10 (1.20s)
+    --- PASS: TestSyscallN/arg-3 (1.21s)
+    --- PASS: TestSyscallN/arg-2 (1.22s)
+    --- PASS: TestSyscallN/arg-9 (1.23s)
+    --- PASS: TestSyscallN/arg-1 (1.26s)
+=== RUN   TestFloatArgs
+--- PASS: TestFloatArgs (0.89s)
+=== RUN   TestFloatReturn
+--- PASS: TestFloatReturn (0.85s)
+=== RUN   TestTimeBeginPeriod
+--- PASS: TestTimeBeginPeriod (0.00s)
+=== RUN   TestNumCPU
+--- PASS: TestNumCPU (0.02s)
+=== RUN   TestBigStackCallbackSyscall
+    syscall_windows_test.go:1194: failed to build dll: exit status 1 - cc1.exe: fatal error: C:\Users\RUNNER~1\AppData\Local\Temp\upstream-jwx8k8zo\testdata\testprogcgo\bigstack_windows.c: No such file or directory
+        compilation terminated.
+--- FAIL: TestBigStackCallbackSyscall (0.03s)
+=== RUN   TestSyscallStackUsage
+--- PASS: TestSyscallStackUsage (0.00s)
+=== CONT  TestGcPacer
+=== CONT  TestStackGrowthCallback
+=== RUN   TestGcPacer/Steady
+=== PAUSE TestGcPacer/Steady
+=== RUN   TestGcPacer/SteadyBigStacks
+=== PAUSE TestGcPacer/SteadyBigStacks
+=== RUN   TestGcPacer/SteadyBigGlobals
+=== PAUSE TestGcPacer/SteadyBigGlobals
+=== RUN   TestGcPacer/StepAlloc
+=== PAUSE TestGcPacer/StepAlloc
+=== RUN   TestGcPacer/HeavyStepAlloc
+=== PAUSE TestGcPacer/HeavyStepAlloc
+=== RUN   TestGcPacer/StepScannableFrac
+=== PAUSE TestGcPacer/StepScannableFrac
+=== RUN   TestGcPacer/HighGOGC
+=== PAUSE TestGcPacer/HighGOGC
+=== RUN   TestGcPacer/OscAlloc
+=== PAUSE TestGcPacer/OscAlloc
+=== RUN   TestGcPacer/JitterAlloc
+=== PAUSE TestGcPacer/JitterAlloc
+=== RUN   TestGcPacer/HeavyJitterAlloc
+=== PAUSE TestGcPacer/HeavyJitterAlloc
+=== RUN   TestGcPacer/SmallHeapSlowAlloc
+=== PAUSE TestGcPacer/SmallHeapSlowAlloc
+=== RUN   TestGcPacer/MediumHeapSlowAlloc
+=== PAUSE TestGcPacer/MediumHeapSlowAlloc
+=== RUN   TestGcPacer/LargeHeapSlowAlloc
+=== PAUSE TestGcPacer/LargeHeapSlowAlloc
+=== RUN   TestGcPacer/SteadyMemoryLimit
+=== PAUSE TestGcPacer/SteadyMemoryLimit
+=== RUN   TestGcPacer/SteadyMemoryLimitNoGCPercent
+=== PAUSE TestGcPacer/SteadyMemoryLimitNoGCPercent
+=== RUN   TestGcPacer/ExceedMemoryLimit
+=== PAUSE TestGcPacer/ExceedMemoryLimit
+=== RUN   TestGcPacer/ExceedMemoryLimitNoGCPercent
+=== PAUSE TestGcPacer/ExceedMemoryLimitNoGCPercent
+=== RUN   TestGcPacer/MaintainMemoryLimit
+=== PAUSE TestGcPacer/MaintainMemoryLimit
+=== RUN   TestGcPacer/MaintainMemoryLimitNoGCPercent
+=== PAUSE TestGcPacer/MaintainMemoryLimitNoGCPercent
+=== CONT  TestGcPacer/Steady
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4026999 (goal: 4194304)
+    mgcpacer_test.go:745: GC 2 25.0% 291447->4011349->4063884 (goal: 4194304)
+    mgcpacer_test.go:745: GC 3 25.0% 554977->4023681->4116696 (goal: 4194304)
+    mgcpacer_test.go:745: GC 4 25.0% 1014158->4045187->4204994 (goal: 4194304)
+    mgcpacer_test.go:745: GC 5 25.0% 1771807->4034497->4298201 (goal: 4194304)
+    mgcpacer_test.go:745: GC 6 25.0% 2950370->5677996->6093215 (goal: 5941700)
+    mgcpacer_test.go:745: GC 7 25.0% 4669106->8963950->9584802 (goal: 9379172)
+    mgcpacer_test.go:745: GC 8 25.0% 7001682->13423470->14301361 (goal: 14044324)
+    mgcpacer_test.go:745: GC 9 25.0% 9917400->18997867->20167068 (goal: 19875760)
+    mgcpacer_test.go:745: GC 10 25.0% 13221879->25315515->26776027 (goal: 26484718)
+    mgcpacer_test.go:745: GC 11 25.0% 16526359->31633164->33336435 (goal: 33093678)
+    mgcpacer_test.go:745: GC 12 25.0% 19280092->36897871->38742751 (goal: 38601144)
+    mgcpacer_test.go:745: GC 13 25.0% 20886436->39968950->41813831 (goal: 41813832)
+    mgcpacer_test.go:745: GC 14 25.0% 20886437->39968951->41813833 (goal: 41813834)
+    mgcpacer_test.go:745: GC 15 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 16 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 17 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 18 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 19 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 20 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 21 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 22 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 23 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 24 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 25 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 26 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 27 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 28 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 29 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 30 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 31 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 32 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 33 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 34 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 35 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 36 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 37 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 38 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 39 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 40 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 41 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 42 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 43 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 44 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 45 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 46 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 47 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 48 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 49 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 50 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== CONT  TestGcPacer/MaintainMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 1 25.0% 0->516570481->516599784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 2 25.0% 291447->516570481->516646248 (goal: 520764785)
+    mgcpacer_test.go:745: GC 3 25.0% 818508->516570481->516765928 (goal: 520764785)
+    mgcpacer_test.go:745: GC 4 25.0% 2176089->516570481->517053160 (goal: 520764785)
+    mgcpacer_test.go:745: GC 5 25.0% 5434284->516570481->517691453 (goal: 520764785)
+    mgcpacer_test.go:745: GC 6 25.0% 12674717->516570481->518994634 (goal: 520764785)
+    mgcpacer_test.go:745: GC 7 25.0% 27457267->516570481->521414828 (goal: 520764785)
+    mgcpacer_test.go:745: GC 8 25.0% 54910575->515920438->524798437 (goal: 520764785)
+    mgcpacer_test.go:745: GC 9 25.0% 100666083->511886783->526680807 (goal: 520764785)
+    mgcpacer_test.go:745: GC 10 25.0% 167774164->505970754->528159817 (goal: 520764785)
+    mgcpacer_test.go:745: GC 11 25.0% 251659273->498575719->528159817 (goal: 520764785)
+    mgcpacer_test.go:745: GC 12 25.0% 335544378->491180683->525694806 (goal: 520764785)
+    mgcpacer_test.go:745: GC 13 25.0% 391467783->486250662->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 14 25.0% 391467782->486250662->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 15 25.0% 391467782->486250662->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 16 25.0% 391467782->486250662->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 17 25.0% 391467782->486250662->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 18 25.0% 391467782->486250663->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 19 25.0% 391467781->486250663->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 20 25.0% 391467781->486250663->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 21 25.0% 391467781->486250663->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 22 25.0% 391467781->486250663->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 23 25.0% 391467781->486250664->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 24 25.0% 391467780->486250664->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 25 25.0% 391467780->486250664->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 26 25.0% 391467780->486250664->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 27 25.0% 391467780->486250664->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 28 25.0% 391467780->486250665->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 29 25.0% 391467779->486250665->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 30 25.0% 391467779->486250665->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 31 25.0% 391467779->486250665->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 32 25.0% 391467779->486250665->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 33 25.0% 391467779->486250666->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 34 25.0% 391467778->486250666->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 35 25.0% 391467778->486250666->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 36 25.0% 391467778->486250666->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 37 25.0% 391467778->486250666->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 38 25.0% 391467778->486250668->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 39 25.0% 391467776->486250668->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 40 25.0% 391467776->486250668->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 41 25.0% 391467776->486250668->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 42 25.0% 391467776->486250668->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 43 25.0% 391467776->486250669->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 44 25.0% 391467775->486250669->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 45 25.0% 391467775->486250669->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 46 25.0% 391467775->486250669->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 47 25.0% 391467775->486250669->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 48 25.0% 391467775->486250671->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 49 25.0% 391467773->486250671->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 50 25.0% 391467773->486250671->520764784 (goal: 520764785)
+=== CONT  TestGcPacer/MaintainMemoryLimit
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4026999 (goal: 4194304)
+    mgcpacer_test.go:745: GC 2 25.0% 291447->4011349->4087116 (goal: 4194304)
+    mgcpacer_test.go:745: GC 3 25.0% 818508->4036014->4231461 (goal: 4194304)
+    mgcpacer_test.go:745: GC 4 25.0% 2176089->4197691->4680367 (goal: 4393138)
+    mgcpacer_test.go:745: GC 5 25.0% 5434281->10426845->11547810 (goal: 10909522)
+    mgcpacer_test.go:745: GC 6 25.0% 12674710->24269413->26693553 (goal: 25390380)
+    mgcpacer_test.go:745: GC 7 25.0% 27457254->52531325->57375647 (goal: 54955468)
+    mgcpacer_test.go:745: GC 8 25.0% 54910550->105017734->113895689 (goal: 109862060)
+    mgcpacer_test.go:745: GC 9 25.0% 100666039->192495075->207289018 (goal: 201373038)
+    mgcpacer_test.go:745: GC 10 25.0% 167774083->320795160->342984085 (goal: 335589126)
+    mgcpacer_test.go:745: GC 11 25.0% 251659135->481170261->510754179 (goal: 503359230)
+    mgcpacer_test.go:745: GC 12 25.0% 335544198->491180812->525694750 (goal: 520764785)
+    mgcpacer_test.go:745: GC 13 25.0% 391467598->486250814->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 14 25.0% 391467630->486250789->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 15 25.0% 391467655->486250773->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 16 25.0% 391467671->486250761->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 17 25.0% 391467683->486250753->520764783 (goal: 520764785)
+    mgcpacer_test.go:745: GC 18 25.0% 391467690->486250748->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 19 25.0% 391467696->486250743->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 20 25.0% 391467701->486250739->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 21 25.0% 391467705->486250735->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 22 25.0% 391467709->486250732->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 23 25.0% 391467712->486250729->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 24 25.0% 391467715->486250727->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 25 25.0% 391467717->486250725->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 26 25.0% 391467719->486250723->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 27 25.0% 391467721->486250722->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 28 25.0% 391467722->486250721->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 29 25.0% 391467723->486250720->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 30 25.0% 391467724->486250719->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 31 25.0% 391467725->486250718->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 32 25.0% 391467726->486250717->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 33 25.0% 391467727->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 34 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 35 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 36 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 37 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 38 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 39 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 40 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 41 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 42 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 43 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 44 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 45 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 46 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 47 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 48 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 49 25.0% 391467728->486250716->520764784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 50 25.0% 391467728->486250716->520764784 (goal: 520764785)
+=== CONT  TestGcPacer/ExceedMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 1 25.0% 0->516570481->516599784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 2 25.0% 291447->516570481->516657864 (goal: 520764785)
+    mgcpacer_test.go:745: GC 3 25.0% 950273->516570481->516831664 (goal: 520764785)
+    mgcpacer_test.go:745: GC 4 25.0% 2921760->516570481->517313959 (goal: 520764785)
+    mgcpacer_test.go:745: GC 5 25.0% 8392636->516570481->518546489 (goal: 520764785)
+    mgcpacer_test.go:745: GC 6 25.0% 22373762->516570481->521422393 (goal: 520764785)
+    mgcpacer_test.go:745: GC 7 25.0% 54996390->515912873->526824719 (goal: 520764785)
+    mgcpacer_test.go:745: GC 8 25.0% 123736921->509852934->532127165 (goal: 520764785)
+    mgcpacer_test.go:745: GC 9 25.0% 252625425->498490546->539323349 (goal: 520764785)
+    mgcpacer_test.go:745: GC 10 36.1% 463143325->503658400->542863952 (goal: 520764785)
+    mgcpacer_test.go:745: GC 11 53.3% 725460150->725460150->752952897 (goal: 725460150)
+    mgcpacer_test.go:745: GC 12 66.0% 999686760->999686760->1019186785 (goal: 999686760)
+    mgcpacer_test.go:745: GC 13 100.0% 1194234457->1194234457->1194234457 (goal: 1194234457)
+    mgcpacer_test.go:745: GC 14 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 15 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 16 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 17 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 18 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 19 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 20 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 21 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 22 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 23 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 24 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 25 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 26 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 27 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 28 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 29 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 30 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 31 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 32 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 33 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 34 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 35 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 36 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 37 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 38 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 39 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 40 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 41 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 42 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 43 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 44 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 45 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 46 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 47 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 48 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 49 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 50 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+=== CONT  TestGcPacer/ExceedMemoryLimit
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4026999 (goal: 4194304)
+    mgcpacer_test.go:745: GC 2 25.0% 291447->4011349->4098732 (goal: 4194304)
+    mgcpacer_test.go:745: GC 3 25.0% 950273->4042180->4303363 (goal: 4194304)
+    mgcpacer_test.go:745: GC 4 25.0% 2921760->5623297->6366772 (goal: 5884480)
+    mgcpacer_test.go:745: GC 5 25.0% 8392633->16082750->18058751 (goal: 16826226)
+    mgcpacer_test.go:745: GC 6 25.0% 22373755->42812468->47664364 (goal: 44788470)
+    mgcpacer_test.go:745: GC 7 25.0% 54996374->105181810->116093629 (goal: 110033708)
+    mgcpacer_test.go:745: GC 8 25.0% 123736894->236602926->258877098 (goal: 247514748)
+    mgcpacer_test.go:745: GC 9 25.0% 252625366->483017514->523850184 (goal: 505291692)
+    mgcpacer_test.go:745: GC 10 36.1% 463143192->503658357->542863983 (goal: 520764785)
+    mgcpacer_test.go:745: GC 11 53.3% 725460224->725460224->752952971 (goal: 725460224)
+    mgcpacer_test.go:745: GC 12 66.0% 999686760->999686760->1019186785 (goal: 999686760)
+    mgcpacer_test.go:745: GC 13 100.0% 1194234457->1194234457->1194234457 (goal: 1194234457)
+    mgcpacer_test.go:745: GC 14 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 15 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 16 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 17 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 18 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 19 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 20 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 21 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 22 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 23 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 24 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 25 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 26 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 27 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 28 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 29 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 30 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 31 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 32 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 33 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 34 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 35 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 36 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 37 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 38 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 39 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 40 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 41 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 42 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 43 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 44 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 45 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 46 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 47 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 48 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 49 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+    mgcpacer_test.go:745: GC 50 100.0% 1174734432->1174734432->1174734432 (goal: 1174734432)
+=== CONT  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 1 25.0% 0->516570481->516599784 (goal: 520764785)
+    mgcpacer_test.go:745: GC 2 25.0% 291447->516570481->516623016 (goal: 520764785)
+    mgcpacer_test.go:745: GC 3 25.0% 554977->516570481->516663496 (goal: 520764785)
+    mgcpacer_test.go:745: GC 4 25.0% 1014158->516570481->516730288 (goal: 520764785)
+    mgcpacer_test.go:745: GC 5 25.0% 1771807->516570481->516834186 (goal: 520764785)
+    mgcpacer_test.go:745: GC 6 25.0% 2950371->516570481->516985705 (goal: 520764785)
+    mgcpacer_test.go:745: GC 7 25.0% 4669111->516570481->517191337 (goal: 520764785)
+    mgcpacer_test.go:745: GC 8 25.0% 7001686->516570481->517448377 (goal: 520764785)
+    mgcpacer_test.go:745: GC 9 25.0% 9917405->516570481->517739689 (goal: 520764785)
+    mgcpacer_test.go:745: GC 10 25.0% 13221886->516570481->518031002 (goal: 520764785)
+    mgcpacer_test.go:745: GC 11 25.0% 16526368->516570481->518273762 (goal: 520764785)
+    mgcpacer_test.go:745: GC 12 25.0% 19280102->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 13 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 14 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 15 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 16 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 17 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 18 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 19 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 20 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 21 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 22 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 23 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 24 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 25 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 26 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 27 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 28 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 29 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 30 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 31 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 32 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 33 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 34 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 35 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 36 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 37 25.0% 20886447->516570481->518415372 (goal: 520764785)
+--- PASS: TestStackGrowthCallback (0.01s)
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 38 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 39 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 40 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== CONT  TestGcPacer/SteadyMemoryLimit
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 41 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 42 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4026999 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 43 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 2 25.0% 291447->4011349->4063884 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 44 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 3 25.0% 554977->4023681->4116696 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 45 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 4 25.0% 1014158->4045187->4204994 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 46 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 5 25.0% 1771807->4034497->4298201 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 47 25.0% 20886447->516570481->518415372 (goal: 520764785)
+    mgcpacer_test.go:745: GC 48 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 6 25.0% 2950370->5677996->6093215 (goal: 5941700)
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 49 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 7 25.0% 4669106->8963950->9584802 (goal: 9379172)
+=== NAME  TestGcPacer/SteadyMemoryLimitNoGCPercent
+    mgcpacer_test.go:745: GC 50 25.0% 20886447->516570481->518415372 (goal: 520764785)
+=== CONT  TestGcPacer/SmallHeapSlowAlloc
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 8 25.0% 7001682->13423470->14301361 (goal: 14044324)
+    mgcpacer_test.go:745: GC 9 25.0% 9917400->18997867->20167068 (goal: 19875760)
+=== CONT  TestGcPacer/LargeHeapSlowAlloc
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 10 25.0% 13221879->25315515->26776027 (goal: 26484718)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->3997759 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 11 25.0% 16526359->31633164->33336435 (goal: 33093678)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 2 25.0% 262207->4009986->4010060 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 12 25.0% 19280092->36897871->38742751 (goal: 38601144)
+=== CONT  TestGcPacer/MediumHeapSlowAlloc
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 13 25.0% 20886436->39968950->41813831 (goal: 41813832)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 3 25.0% 983114->4043728->4043838 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->3997759 (goal: 4194304)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->3997759 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 2 25.0% 262207->4009986->4010053 (goal: 4194304)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 2 25.0% 262207->4009986->4010052 (goal: 4194304)
+    mgcpacer_test.go:745: GC 3 25.0% 436972->4018160->4018228 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 3 25.0% 491587->4020681->4020753 (goal: 4194304)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 4 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 4 25.0% 860232->4037966->4038046 (goal: 4194304)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 5 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 5 25.0% 1397840->4063174->4063264 (goal: 4194304)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 6 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 6 25.0% 2096730->4134191->4134293 (goal: 4234420)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 7 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 7 25.0% 2882982->5669828->5669940 (goal: 5806924)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 8 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 8 25.0% 3603712->7077540->7077659 (goal: 7248384)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 9 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 9 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 10 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 14 25.0% 20886437->39968951->41813833 (goal: 41813834)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 11 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 15 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 12 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 16 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 17 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 18 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 13 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 19 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 20 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 21 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 14 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 22 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 15 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 23 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 16 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 24 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 4 25.0% 3440750->6759211->6759434 (goal: 6922460)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 25 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 5 25.0% 11182303->21879446->21879997 (goal: 22405566)
+    mgcpacer_test.go:745: GC 6 25.0% 33546791->65560079->65561490 (goal: 67134542)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 26 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 7 25.0% 92253571->180353798->180357236 (goal: 184548102)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 27 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 8 25.0% 230633838->457114332->457121993 (goal: 461308636)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 28 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 9 25.0% 518926061->1033698778->1033714040 (goal: 1037893082)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 29 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 10 25.0% 1037852062->2071550780->2071577444 (goal: 2075745084)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 30 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 11 25.0% 1816241064->3628328784->3628368751 (goal: 3632523088)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 31 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 12 25.0% 2724361567->5444569790->5444619733 (goal: 5448764094)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 32 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 13 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 33 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 14 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 34 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 15 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 35 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 17 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 36 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 10 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 37 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 18 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 38 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 11 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 39 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 12 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 40 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 19 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 13 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 20 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 14 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 21 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 15 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 22 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 16 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 23 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 17 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 24 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 18 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 25 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 41 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 42 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 16 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 43 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 17 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 44 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 18 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 45 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 19 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 46 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 20 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 47 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 21 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 48 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 22 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 49 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 23 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SteadyMemoryLimit
+    mgcpacer_test.go:745: GC 50 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 24 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== CONT  TestGcPacer/HeavyJitterAlloc
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 25 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4316827 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 26 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 2 25.0% 581275->3875173->4375805 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 27 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 26 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 28 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 27 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 3 25.0% 1005331->3619793->4584171 (goal: 4194304)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 28 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 4 29.3% 1890746->3510431->4683074 (goal: 4194304)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 29 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 5 38.2% 2790371->4781126->6167415 (goal: 5621702)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 30 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 29 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 6 40.8% 4080842->6978977->8905112 (goal: 8202644)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 30 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 7 41.3% 6191061->10572936->13340268 (goal: 12423082)
+    mgcpacer_test.go:745: GC 8 43.9% 9166849->15641089->19503594 (goal: 18374658)
+    mgcpacer_test.go:745: GC 9 45.1% 12921877->22036357->27143516 (goal: 25884714)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 31 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 10 41.6% 17143264->29225899->35621703 (goal: 34327488)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 32 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 11 42.2% 21495730->36638680->44069061 (goal: 43032420)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 33 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 12 45.2% 24985160->42581645->50647920 (goal: 50011280)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 34 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 31 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 35 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 32 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 36 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 13 45.0% 27128823->46232538->54370658 (goal: 54298606)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 37 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 33 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 38 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 34 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 39 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+    mgcpacer_test.go:745: GC 40 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 14 42.1% 27371318->46645538->54739207 (goal: 54783596)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 41 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 15 43.8% 27221740->46390795->54490529 (goal: 54484440)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 35 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 16 42.1% 27242232->46425687->54520777 (goal: 54525424)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 36 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 17 44.6% 27226585->46399060->54461068 (goal: 54494130)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 37 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 18 40.8% 27115202->46209377->54194977 (goal: 54271364)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 38 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 19 44.7% 26857882->45771112->53767196 (goal: 53756724)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 39 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 20 44.7% 26893171->45831196->53757910 (goal: 53827302)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 40 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 21 42.6% 26659456->45433186->53312116 (goal: 53359872)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 41 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 22 42.9% 26498569->45159169->53106269 (goal: 53038098)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 42 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 23 43.3% 26728200->45550260->53561223 (goal: 53497360)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 43 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 42 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 44 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 43 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 45 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 44 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 46 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 45 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 47 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 46 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 48 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 47 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 49 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 48 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/LargeHeapSlowAlloc
+    mgcpacer_test.go:745: GC 50 25.0% 3405451943->6806750542->6806800485 (goal: 6810944846)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 24 42.0% 26943320->45916625->53880518 (goal: 53927600)
+=== CONT  TestGcPacer/JitterAlloc
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 25 41.8% 26784745->45646540->53551296 (goal: 53610450)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 49 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 26 44.2% 26585510->45307220->53275458 (goal: 53211980)
+=== NAME  TestGcPacer/SmallHeapSlowAlloc
+    mgcpacer_test.go:745: GC 50 25.0% 582609->4024961->4025029 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 27 42.8% 26799339->45671394->53648004 (goal: 53639638)
+=== CONT  TestGcPacer/OscAlloc
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 28 42.2% 26827530->45719430->53652207 (goal: 53696020)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4057191 (goal: 4194304)
+    mgcpacer_test.go:745: GC 2 25.0% 321639->4012749->4134047 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4112777 (goal: 4194304)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 3 25.0% 623740->4026930->4252422 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 2 25.0% 377225->4015326->4221660 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 29 44.2% 26679934->45468019->53386852 (goal: 53400828)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 4 25.0% 1146635->3968812->4337785 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 30 43.0% 26632890->45387900->53368184 (goal: 53306740)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 5 25.0% 1980973->3806894->4342296 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 31 41.3% 26839867->45740407->53688977 (goal: 53720694)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 19 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 32 42.4% 26733036->45558471->53470365 (goal: 53507032)
+    mgcpacer_test.go:745: GC 33 41.5% 26609521->45348106->53315234 (goal: 53260002)
+    mgcpacer_test.go:745: GC 34 44.4% 26795570->45664970->53670527 (goal: 53632100)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 6 25.0% 3222068->5845812->6573175 (goal: 6485096)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 35 42.4% 26925012->45885447->53842286 (goal: 53890984)
+    mgcpacer_test.go:745: GC 36 42.6% 26760959->45606014->53534445 (goal: 53562878)
+    mgcpacer_test.go:745: GC 37 44.0% 26665212->45442947->53406578 (goal: 53371384)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 7 25.0% 4981250->8996860->10012807 (goal: 10003460)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 38 42.6% 26783768->45644888->53673233 (goal: 53608496)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 8 25.0% 7396777->13329413->14867257 (goal: 14834514)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 39 43.5% 27001808->46016243->54016521 (goal: 54044576)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 9 25.0% 10577353->19168728->21542576 (goal: 21195666)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 40 40.8% 26907300->45855270->53862132 (goal: 53855560)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 10 27.5% 14426526->26520164->29485461 (goal: 28894012)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 41 43.4% 26929452->45892992->53962564 (goal: 53899864)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 11 25.9% 18031144->32731119->36663744 (goal: 36103248)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 42 41.3% 27140662->46252702->54351995 (goal: 54322284)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 12 25.0% 21509446->38930693->43190289 (goal: 43059852)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 43 44.5% 27240752->46423172->54462160 (goal: 54522464)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 13 25.0% 23301152->42170808->45916496 (goal: 46643264)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 44 43.8% 27037624->46077214->54048767 (goal: 54116208)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 14 25.0% 22787244->41142992->44374755 (goal: 45615448)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 45 45.0% 26810462->45690347->53730069 (goal: 53661884)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 15 25.0% 22273319->40115142->43134055 (goal: 44587598)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 46 41.2% 27040115->46081460->54122193 (goal: 54121190)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 16 25.0% 22060469->39689442->42921205 (goal: 44161898)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 47 45.3% 27043505->46087235->54088190 (goal: 54127970)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 17 25.0% 22273319->40328002->44073690 (goal: 44587598)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 48 45.4% 26909517->45859062->53884188 (goal: 53859994)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 18 27.5% 22787244->41869761->45615447 (goal: 45615448)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 49 43.1% 26990995->45997825->54098801 (goal: 54022950)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 19 25.9% 22787242->41355859->45615443 (goal: 45615444)
+=== NAME  TestGcPacer/HeavyJitterAlloc
+    mgcpacer_test.go:745: GC 50 44.9% 27246495->46432965->54554944 (goal: 54533950)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 20 25.0% 23301140->42170785->46430381 (goal: 46643240)
+=== CONT  TestGcPacer/HighGOGC
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 21 25.0% 23301152->42170809->45916497 (goal: 46643264)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 20 25.0% 4054169->7957315->7957434 (goal: 8149298)
+    mgcpacer_test.go:745: GC 21 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 1 25.0% 0->59965440->60108749 (goal: 62914560)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 22 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 2 25.0% 405453->59984397->60244142 (goal: 62914560)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 23 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 22 25.0% 22787244->41142993->44374756 (goal: 45615448)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 24 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 23 25.0% 22273319->40115143->43134056 (goal: 44587598)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 25 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 24 25.0% 22060469->39689443->42921206 (goal: 44161898)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 26 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 25 25.0% 22273319->40328002->44073690 (goal: 44587598)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 27 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 26 27.5% 22787244->41869761->45615447 (goal: 45615448)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 28 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 3 25.0% 764497->60001231->60477892 (goal: 62914560)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 29 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 27 25.9% 22787242->41355859->45615443 (goal: 45615444)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 30 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 28 25.0% 23301140->42170785->46430381 (goal: 46643240)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 31 25.0% 4054169->7957315->7957434 (goal: 8149298)
+    mgcpacer_test.go:745: GC 32 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 4 25.0% 1403700->60031227->60837536 (goal: 62914560)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 33 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 5 25.0% 2427472->60079182->61366461 (goal: 62914560)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 34 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 6 25.0% 3986773->61570712->63598017 (goal: 64402768)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 35 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 7 25.0% 6311590->97405536->100596808 (goal: 101599840)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 36 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 29 25.0% 23301152->42170809->45916497 (goal: 46643264)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 37 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 30 25.0% 22787244->41142993->44374756 (goal: 45615448)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 38 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 31 25.0% 22273319->40115143->43134056 (goal: 44587598)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 39 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 32 25.0% 22060469->39689443->42921206 (goal: 44161898)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 40 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 33 25.0% 22273319->40328002->44073690 (goal: 44587598)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 41 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 34 27.5% 22787244->41869761->45615447 (goal: 45615448)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 42 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 8 25.0% 9580480->149707776->154158857 (goal: 153902080)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 43 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 9 25.0% 13458567->211460757->217332400 (goal: 215951472)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 44 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 10 25.1% 17809018->279613879->287016218 (goal: 285558688)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 45 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 35 25.9% 22787242->41355859->45615443 (goal: 45615444)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 46 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 36 25.0% 23301140->42170785->46430381 (goal: 46643240)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 47 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 37 25.0% 23301152->42170809->45916497 (goal: 46643264)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 48 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 11 25.0% 22276525->349606633->357852770 (goal: 357038800)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 49 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 38 25.0% 22787244->41142993->44374756 (goal: 45615448)
+=== NAME  TestGcPacer/MediumHeapSlowAlloc
+    mgcpacer_test.go:745: GC 50 25.0% 4054169->7957315->7957434 (goal: 8149298)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 39 25.0% 22273319->40115143->43134056 (goal: 44587598)
+=== CONT  TestGcPacer/StepScannableFrac
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 40 25.0% 22060469->39689443->42921206 (goal: 44161898)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4032715 (goal: 4194304)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 41 25.0% 22273319->40328002->44073690 (goal: 44587598)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 3 25.0% 711382->3986999->4331204 (goal: 4194304)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 42 27.5% 22787244->41869761->45615447 (goal: 45615448)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 4 26.2% 1269730->3827354->4458308 (goal: 4194304)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 43 25.9% 22787242->41355859->45615443 (goal: 45615444)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 5 25.0% 2251824->3871163->4923265 (goal: 4544608)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 44 25.0% 23301140->42170785->46430381 (goal: 46643240)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 6 25.0% 3742819->6419605->7945455 (goal: 7526598)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 45 25.0% 23301152->42170809->45916497 (goal: 46643264)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 7 25.0% 5800236->9907296->12291087 (goal: 11641432)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 46 25.0% 22787244->41142993->44374756 (goal: 45615448)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 8 25.0% 8783522->14997959->18589737 (goal: 17608004)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 47 25.0% 22273319->40115143->43134056 (goal: 44587598)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 9 25.0% 12634094->21628213->26425979 (goal: 25309148)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 48 25.0% 22060469->39689443->42921206 (goal: 44161898)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 10 26.2% 16814943->28873080->34882917 (goal: 33670846)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 49 25.0% 22273319->40328002->44073690 (goal: 44587598)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 11 25.0% 21073291->35919241->43111510 (goal: 42187542)
+=== NAME  TestGcPacer/OscAlloc
+    mgcpacer_test.go:745: GC 50 27.5% 22787244->41869761->45615447 (goal: 45615448)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 12 25.0% 24677414->42057494->49857130 (goal: 49395788)
+=== CONT  TestGcPacer/HeavyStepAlloc
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 13 25.0% 26620470->45366750->52139084 (goal: 53281900)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4026999 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 14 25.0% 25420796->43323551->50328797 (goal: 50882552)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 2 25.0% 297163->4011575->4064617 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 15 25.0% 25610091->43645956->50960278 (goal: 51261142)
+    mgcpacer_test.go:745: GC 16 25.3% 25819136->44010276->51681036 (goal: 51679232)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 12 25.0% 25603879->401606749->410591913 (goal: 410276464)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 3 25.0% 555484->4023700->4108145 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 2 25.0% 291447->4011349->4063884 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 17 25.0% 26179939->44616484->52296853 (goal: 52400838)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 3 25.0% 554977->4023681->4116696 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 18 25.0% 26260106->44753036->51231372 (goal: 52561172)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 4 25.0% 1014158->4045187->4204994 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 19 25.0% 24980236->42573256->49975343 (goal: 50001432)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 5 25.0% 1771807->4034497->4298201 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 20 25.0% 26003435->44315870->51226216 (goal: 52047830)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 6 25.0% 2950370->5677996->6093215 (goal: 5941700)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 21 25.0% 25571892->43580892->51013276 (goal: 51184744)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 7 25.0% 4669106->8963950->9584802 (goal: 9379172)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 22 25.3% 25966114->44311796->51916268 (goal: 51973188)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 8 25.0% 7001682->13423470->14301361 (goal: 14044324)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 23 25.0% 26000206->44314413->50924861 (goal: 52041372)
+    mgcpacer_test.go:745: GC 24 25.0% 24839612->42333722->49331555 (goal: 49720184)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 13 25.0% 27898266->437541911->446694191 (goal: 446986656)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 25 25.7% 25382761->43258786->50854694 (goal: 50806482)
+    mgcpacer_test.go:745: GC 26 25.0% 26098537->44477842->52183111 (goal: 52238034)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 14 25.0% 27957298->438540280->447621544 (goal: 447931168)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 27 25.0% 26371544->44942819->52636023 (goal: 52784048)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 15 25.0% 27841397->436708230->445508536 (goal: 446076752)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 28 25.0% 26383792->44963662->52655485 (goal: 52808544)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 16 25.6% 27492173->431391839->440483519 (goal: 440489168)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 29 25.0% 26522249->45199499->52382239 (goal: 53085458)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 17 25.1% 27771916->435560468->444924335 (goal: 444965056)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 30 25.0% 25904857->44147992->50954945 (goal: 51850674)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 18 25.0% 27963043->438630586->447567278 (goal: 448023088)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 31 25.0% 25651704->43716819->50732283 (goal: 51344368)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 19 25.0% 27458905->430603159->439956237 (goal: 439956880)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 32 25.0% 25971852->44262102->51145471 (goal: 51984664)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 20 25.0% 27941631->438293347->447399259 (goal: 447680496)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 33 25.0% 25787940->43948860->50974600 (goal: 51616840)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 21 25.0% 27589831->432717271->441629102 (goal: 442051696)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 34 25.0% 25909763->44615767->51366716 (goal: 51860486)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 22 25.0% 27286024->427911648->436662955 (goal: 437190784)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 35 25.0% 25506262->44075527->50692019 (goal: 51053484)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 23 25.0% 27074372->424584565->433204912 (goal: 433804352)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 36 26.1% 25211660->43545775->50401272 (goal: 50464280)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 24 25.0% 26969311->422890586->431863964 (goal: 432123376)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 37 25.0% 25280946->43330098->49880134 (goal: 50602852)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 25 25.0% 27455368->430795325->439343736 (goal: 439900288)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 38 25.5% 25095470->42911892->50198878 (goal: 50231900)
+    mgcpacer_test.go:745: GC 39 25.0% 25748575->44060054->51339315 (goal: 51538110)
+    mgcpacer_test.go:745: GC 40 25.2% 25806166->44148838->51622589 (goal: 51653292)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 26 25.7% 26953927->422940902->556671808 (goal: 431877232)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 41 25.0% 25924692->44353676->51154560 (goal: 51890344)
+    mgcpacer_test.go:745: GC 42 25.0% 25138236->42842316->49684021 (goal: 50317432)
+    mgcpacer_test.go:745: GC 43 25.0% 25073640->42740832->49944272 (goal: 50188240)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 27 25.0% 409738949->6417755681->6555580870 (goal: 6556437584)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 44 25.0% 25507309->43578852->50841374 (goal: 51055578)
+    mgcpacer_test.go:745: GC 45 25.0% 25485527->43568245->50475008 (goal: 51012014)
+    mgcpacer_test.go:745: GC 46 26.2% 25212731->43170911->50492857 (goal: 50466422)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 28 25.0% 415227475->6504871655->6641057747 (goal: 6644254000)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 47 25.0% 25694395->43789525->51230996 (goal: 51429750)
+    mgcpacer_test.go:745: GC 48 25.0% 25992548->44297333->51621987 (goal: 52026056)
+    mgcpacer_test.go:745: GC 49 25.0% 25698787->43797022->50413814 (goal: 51438534)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 4 25.0% 1005588->4044791->4181050 (goal: 4194304)
+=== NAME  TestGcPacer/JitterAlloc
+    mgcpacer_test.go:745: GC 50 25.8% 24879122->42401042->49862899 (goal: 49799204)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 29 25.0% 411960485->6453417638->6588499907 (goal: 6591982160)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 5 25.0% 1748259->4058045->4274903 (goal: 4194304)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 30 25.0% 412871662->6466984172->6604396799 (goal: 6606560992)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 6 25.0% 2903524->5631149->5965548 (goal: 5848008)
+    mgcpacer_test.go:745: GC 7 25.0% 4588286->8883132->9377051 (goal: 9217532)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 31 25.0% 416294949->6521207696->6661376605 (goal: 6661333584)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 8 25.0% 6874749->13296537->13989858 (goal: 13790458)
+    mgcpacer_test.go:745: GC 9 25.0% 9732830->18813299->19732606 (goal: 19506620)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 32 25.0% 419184092->6567390963->6705257851 (goal: 6707559872)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 10 25.0% 12971985->25065621->26210916 (goal: 25984930)
+    mgcpacer_test.go:745: GC 11 25.0% 16211142->31317948->32651566 (goal: 32463244)
+    mgcpacer_test.go:745: GC 12 25.0% 18910439->36528220->37971692 (goal: 37861838)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 33 25.0% 414249858->6489765371->6621057820 (goal: 6628612128)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 13 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 14 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 34 25.0% 405786774->6355304686->6484464839 (goal: 6493202784)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 15 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 16 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 35 25.0% 404243287->6330313138->6459312823 (goal: 6468506992)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 17 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 18 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 36 25.0% 406697438->6368266240->6504526352 (goal: 6507773408)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 19 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 20 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 21 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 22 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 23 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 37 25.0% 411622169->6449211399->6585748529 (goal: 6586569104)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 24 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 25 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 26 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 38 25.1% 412421320->6462818390->6598151769 (goal: 6599355520)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 27 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 28 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 29 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 39 25.0% 408784936->6405478145->6539445536 (goal: 6541173376)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 30 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 31 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 32 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 40 25.0% 408469136->6399904287->6528328459 (goal: 6536120576)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 33 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 34 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 35 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 41 25.0% 401836269->6294319052->6428113539 (goal: 6429994704)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 9 25.0% 9917400->18997867->20167068 (goal: 19875760)
+    mgcpacer_test.go:745: GC 10 25.0% 13221879->25315515->26776027 (goal: 26484718)
+    mgcpacer_test.go:745: GC 11 25.0% 16526359->31633164->33336435 (goal: 33093678)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 42 25.0% 405419924->6352543996->6483216343 (goal: 6487333184)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 36 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 37 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 38 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 43 25.0% 402521059->6306051376->6435835268 (goal: 6440951344)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 39 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 40 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 41 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 44 25.4% 401872676->6296554533->6429983602 (goal: 6430577216)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 12 25.0% 19280092->36897871->38742751 (goal: 38601144)
+    mgcpacer_test.go:745: GC 13 25.0% 20886436->39968950->41813831 (goal: 41813832)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 45 25.0% 404312541->6333642517->6464320059 (goal: 6469615056)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 14 25.0% 20886437->39968951->41813833 (goal: 41813834)
+    mgcpacer_test.go:745: GC 15 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 16 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 46 25.0% 401144678->6283165661->6417995972 (goal: 6418929248)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 42 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 43 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 44 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 47 25.0% 405462895->6352174097->6478690548 (goal: 6488020720)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 45 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 46 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 47 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 48 25.0% 395815035->6198477850->6331528079 (goal: 6333654960)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 48 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 49 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 50 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 49 25.0% 401175107->6284828066->6412515345 (goal: 6419416112)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 51 25.0% 20485028->39567543->44581295 (goal: 41011016)
+    mgcpacer_test.go:745: GC 52 25.0% 24055308->43137819->44581290 (goal: 48151576)
+=== NAME  TestGcPacer/HighGOGC
+    mgcpacer_test.go:745: GC 50 25.0% 397359800->6224019125->6350130001 (goal: 6358371200)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 17 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 53 25.0% 20485027->39567541->41011013 (goal: 41011014)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 18 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 54 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 19 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 55 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 20 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 56 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 21 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 57 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 22 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 58 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 23 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 59 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 24 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 60 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 25 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 61 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 26 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 62 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 27 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 63 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== CONT  TestGcPacer/StepAlloc
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 64 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4026999 (goal: 4194304)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 65 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 28 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== CONT  TestGcPacer/SteadyBigGlobals
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 29 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 1 98.9% 0->3997696->4194700 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 30 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 2 30.2% 459148->95159578->135215656 (goal: 135144216)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 31 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 66 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 32 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 67 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 33 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 68 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 34 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 69 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 35 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 70 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 36 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 71 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 37 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 72 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 38 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 39 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 73 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 40 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 74 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 41 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 75 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 42 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 76 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 43 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 77 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 44 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 78 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 45 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 79 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 46 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 80 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 47 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 81 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 48 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 82 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 49 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 3 25.1% 40558520->163453790->215504216 (goal: 215342960)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 50 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 51 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 4 25.0% 52971569->187905222->240436224 (goal: 240169058)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 52 78.6% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 53 52.1% 20886438->35600988->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 5 25.0% 54143002->189980921->242927515 (goal: 242511924)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 54 47.4% 25254403->43040203->50549765 (goal: 50549766)
+    mgcpacer_test.go:745: GC 55 46.1% 26551118->45248663->53143195 (goal: 53143196)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 6 25.0% 55633260->192545844->246098511 (goal: 245492440)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 56 45.8% 26936088->45904308->53913135 (goal: 53913136)
+    mgcpacer_test.go:745: GC 57 45.7% 27050383->46098973->54141724 (goal: 54141726)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 7 25.0% 57806554->196286359->250661554 (goal: 249839028)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 2 25.0% 291447->4011349->4063884 (goal: 4194304)
+    mgcpacer_test.go:745: GC 3 25.0% 554977->4023681->4116696 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 8 25.0% 60756025->201362775->256766128 (goal: 255737970)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 58 45.7% 27084307->46156747->54209573 (goal: 54209574)
+    mgcpacer_test.go:745: GC 59 45.6% 27094382->46173887->54229722 (goal: 54229724)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 9 25.0% 64442862->207708289->264276889 (goal: 263111644)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 60 45.6% 27097391->46179011->54235741 (goal: 54235742)
+    mgcpacer_test.go:745: GC 61 45.6% 27098286->46180536->54237530 (goal: 54237532)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 10 25.0% 68621278->214899874->272633720 (goal: 271468476)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 62 45.6% 27098550->46180980->54238058 (goal: 54238060)
+    mgcpacer_test.go:745: GC 63 45.6% 27098634->46181154->54238227 (goal: 54238228)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 11 25.0% 72799693->222091457->280796344 (goal: 279825306)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 4 25.0% 1014158->4045187->4204994 (goal: 4194304)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 12 25.0% 76281708->228084448->287355773 (goal: 286789336)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 5 25.0% 1771807->4034497->4298201 (goal: 4194304)
+    mgcpacer_test.go:745: GC 6 25.0% 2950370->5677996->6093215 (goal: 5941700)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 13 25.0% 78312881->231580356->290851680 (goal: 290851682)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 7 25.0% 4669106->8963950->9584802 (goal: 9379172)
+    mgcpacer_test.go:745: GC 8 25.0% 7001682->13423470->14301361 (goal: 14044324)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 14 25.0% 78312880->231580354->290851678 (goal: 290851680)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 64 45.6% 27098629->46181149->54238217 (goal: 54238218)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 15 25.0% 78312880->231580354->290851678 (goal: 290851680)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 9 25.0% 9917400->18997867->20167068 (goal: 19875760)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 16 25.0% 78312880->231580354->290851678 (goal: 290851680)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 10 25.0% 13221879->25315515->26776027 (goal: 26484718)
+    mgcpacer_test.go:745: GC 11 25.0% 16526359->31633164->33336435 (goal: 33093678)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 17 25.0% 78312880->231580355->290851678 (goal: 290851680)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 12 25.0% 19280092->36897871->38742751 (goal: 38601144)
+    mgcpacer_test.go:745: GC 13 25.0% 20886436->39968950->41813831 (goal: 41813832)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 18 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 14 25.0% 20886437->39968951->41813833 (goal: 41813834)
+    mgcpacer_test.go:745: GC 15 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 19 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 65 45.6% 27098624->46181144->54238207 (goal: 54238208)
+    mgcpacer_test.go:745: GC 66 45.6% 27098619->46181094->54238197 (goal: 54238198)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 20 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 16 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 17 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 21 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 18 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 19 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 22 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 20 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 21 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 23 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 22 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 23 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 24 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 24 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 25 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 25 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 26 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 27 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 26 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 28 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 29 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 27 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 30 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 31 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 28 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 32 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 33 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 29 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 34 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 35 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 30 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 36 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 37 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 31 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 38 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 39 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 40 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 32 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 67 45.6% 27098659->46181179->54238276 (goal: 54238278)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 33 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 68 45.6% 27098653->46181173->54238264 (goal: 54238266)
+    mgcpacer_test.go:745: GC 69 45.6% 27098647->46181167->54238253 (goal: 54238254)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 34 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 41 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 42 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 35 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 43 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 44 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 36 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 45 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 46 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 37 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 47 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 48 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 38 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 49 25.0% 20886438->39968953->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 50 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 39 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 70 45.6% 27098642->46181162->54238242 (goal: 54238244)
+    mgcpacer_test.go:745: GC 71 45.6% 27098636->46181156->54238231 (goal: 54238232)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 40 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 72 45.6% 27098631->46181151->54238221 (goal: 54238222)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 41 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 51 25.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 42 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 73 45.6% 27098626->46181146->54238211 (goal: 54238212)
+    mgcpacer_test.go:745: GC 74 45.6% 27098621->46181096->54238201 (goal: 54238202)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 43 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 52 50.0% 20886438->39968953->41813835 (goal: 41813836)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 44 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 75 45.6% 27098661->46181181->54238281 (goal: 54238282)
+    mgcpacer_test.go:745: GC 76 45.6% 27098656->46181176->54238270 (goal: 54238272)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 45 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 77 45.6% 27098650->46181170->54238259 (goal: 54238260)
+    mgcpacer_test.go:745: GC 78 45.6% 27098645->46181165->54238249 (goal: 54238250)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 46 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 53 25.0% 20886438->36279180->41813835 (goal: 41813836)
+    mgcpacer_test.go:745: GC 54 25.0% 24576211->43658721->49193381 (goal: 49193382)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 47 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 79 45.6% 27098640->46181160->54238238 (goal: 54238240)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 48 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 55 25.0% 24576216->43658729->49193390 (goal: 49193392)
+    mgcpacer_test.go:745: GC 56 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 49 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 80 45.6% 27098634->46181154->54238227 (goal: 54238228)
+    mgcpacer_test.go:745: GC 81 45.6% 27098629->46181149->54238217 (goal: 54238218)
+=== NAME  TestGcPacer/SteadyBigGlobals
+    mgcpacer_test.go:745: GC 50 25.0% 78312879->231580353->290851676 (goal: 290851678)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 82 45.6% 27098624->46181144->54238207 (goal: 54238208)
+=== CONT  TestGcPacer/SteadyBigStacks
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 83 45.6% 27098619->46181094->54238197 (goal: 54238198)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 1 25.0% 0->3997696->4112535 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 84 45.6% 27098659->46181179->54238276 (goal: 54238278)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 2 40.1% 376983->4015328->7353844 (goal: 4194304)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 85 45.6% 27098653->46181173->54238264 (goal: 54238266)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 3 26.7% 3840958->18362548->30583359 (goal: 24493948)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 86 45.6% 27098647->46181167->54238253 (goal: 54238254)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 4 25.0% 13141954->46527365->66628363 (goal: 59873156)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 87 45.6% 27098642->46181162->54238242 (goal: 54238244)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 5 25.0% 21712998->73691449->100696094 (goal: 93792460)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 57 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 88 45.6% 27098636->46181156->54238231 (goal: 54238232)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 58 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 89 45.6% 27098631->46181151->54238221 (goal: 54238222)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 59 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 90 45.6% 27098626->46181146->54238211 (goal: 54238212)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 60 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 91 45.6% 27098621->46181096->54238201 (goal: 54238202)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 61 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 92 45.6% 27098661->46181181->54238281 (goal: 54238282)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 62 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 93 45.6% 27098656->46181176->54238270 (goal: 54238272)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 63 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 94 45.6% 27098650->46181170->54238259 (goal: 54238260)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 64 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 95 45.6% 27098645->46181165->54238249 (goal: 54238250)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 65 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 96 45.6% 27098640->46181160->54238238 (goal: 54238240)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 66 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 97 45.6% 27098634->46181154->54238227 (goal: 54238228)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 67 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 98 45.6% 27098629->46181149->54238217 (goal: 54238218)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 68 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 99 45.6% 27098624->46181144->54238207 (goal: 54238208)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 69 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/HeavyStepAlloc
+    mgcpacer_test.go:745: GC 100 45.6% 27098619->46181094->54238197 (goal: 54238198)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 70 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 83 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 71 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 84 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 72 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 85 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 73 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 86 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 74 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 87 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 75 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 88 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 76 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 89 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 77 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 90 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 78 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 91 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 79 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 92 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 6 25.0% 29691311->99521643->133620414 (goal: 126526302)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 93 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 7 25.0% 38352658->126527426->167936780 (goal: 160626212)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 80 25.0% 24576217->43658731->49193392 (goal: 49193394)
+    mgcpacer_test.go:745: GC 81 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 8 25.0% 47790184->154869110->203794680 (goal: 196278480)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 82 25.0% 24576217->43658731->49193392 (goal: 49193394)
+    mgcpacer_test.go:745: GC 83 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 9 25.0% 57965079->184479901->241058773 (goal: 233405486)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 84 25.0% 24576217->43658731->49193392 (goal: 49193394)
+    mgcpacer_test.go:745: GC 85 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 10 25.0% 68631550->214936756->272680888 (goal: 271515644)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 86 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 11 25.0% 72809979->222128363->280843539 (goal: 279872502)
+    mgcpacer_test.go:745: GC 12 25.0% 76291997->228121358->287402976 (goal: 286836538)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 94 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 13 25.0% 78323174->231617271->290898891 (goal: 290898892)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 95 25.0% 20485028->39567543->41011015 (goal: 41011016)
+    mgcpacer_test.go:745: GC 96 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 87 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 97 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 88 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 98 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 89 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 99 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 90 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/StepScannableFrac
+    mgcpacer_test.go:745: GC 100 25.0% 20485028->39567543->41011015 (goal: 41011016)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 91 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 14 25.0% 78323176->231617274->290898894 (goal: 290898896)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 92 25.0% 24576217->43658731->49193392 (goal: 49193394)
+    mgcpacer_test.go:745: GC 93 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 15 25.0% 78323176->231617274->290898894 (goal: 290898896)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 94 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 16 25.0% 78323176->231617274->290898894 (goal: 290898896)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 95 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 17 25.0% 78323176->231617274->290898894 (goal: 290898896)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 96 25.0% 24576217->43658731->49193392 (goal: 49193394)
+    mgcpacer_test.go:745: GC 97 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 18 25.0% 78323176->231617274->290898894 (goal: 290898896)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 98 25.0% 24576217->43658731->49193392 (goal: 49193394)
+    mgcpacer_test.go:745: GC 99 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 19 25.0% 78323176->231617275->290898895 (goal: 290898896)
+=== NAME  TestGcPacer/StepAlloc
+    mgcpacer_test.go:745: GC 100 25.0% 24576217->43658731->49193392 (goal: 49193394)
+=== NAME  TestGcPacer/SteadyBigStacks
+    mgcpacer_test.go:745: GC 20 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 21 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 22 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 23 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 24 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 25 25.0% 78323176->231617275->290898895 (goal: 290898896)
+    mgcpacer_test.go:745: GC 26 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 27 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 28 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 29 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 30 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 31 25.0% 78323176->231617275->290898895 (goal: 290898896)
+    mgcpacer_test.go:745: GC 32 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 33 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 34 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 35 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 36 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 37 25.0% 78323176->231617275->290898895 (goal: 290898896)
+    mgcpacer_test.go:745: GC 38 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 39 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 40 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 41 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 42 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 43 25.0% 78323176->231617275->290898895 (goal: 290898896)
+    mgcpacer_test.go:745: GC 44 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 45 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 46 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 47 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 48 25.0% 78323176->231617274->290898894 (goal: 290898896)
+    mgcpacer_test.go:745: GC 49 25.0% 78323176->231617275->290898895 (goal: 290898896)
+    mgcpacer_test.go:745: GC 50 25.0% 78323176->231617274->290898894 (goal: 290898896)
+--- PASS: TestGcPacer (0.00s)
+    --- PASS: TestGcPacer/Steady (0.00s)
+    --- PASS: TestGcPacer/MaintainMemoryLimitNoGCPercent (0.00s)
+    --- PASS: TestGcPacer/MaintainMemoryLimit (0.00s)
+    --- PASS: TestGcPacer/ExceedMemoryLimitNoGCPercent (0.00s)
+    --- PASS: TestGcPacer/ExceedMemoryLimit (0.00s)
+    --- PASS: TestGcPacer/SteadyMemoryLimitNoGCPercent (0.00s)
+    --- PASS: TestGcPacer/SteadyMemoryLimit (0.00s)
+    --- PASS: TestGcPacer/LargeHeapSlowAlloc (0.00s)
+    --- PASS: TestGcPacer/SmallHeapSlowAlloc (0.00s)
+    --- PASS: TestGcPacer/HeavyJitterAlloc (0.00s)
+    --- PASS: TestGcPacer/MediumHeapSlowAlloc (0.00s)
+    --- PASS: TestGcPacer/OscAlloc (0.00s)
+    --- PASS: TestGcPacer/JitterAlloc (0.00s)
+    --- PASS: TestGcPacer/HighGOGC (0.00s)
+    --- PASS: TestGcPacer/SteadyBigGlobals (0.00s)
+    --- PASS: TestGcPacer/HeavyStepAlloc (0.00s)
+    --- PASS: TestGcPacer/StepScannableFrac (0.00s)
+    --- PASS: TestGcPacer/StepAlloc (0.00s)
+    --- PASS: TestGcPacer/SteadyBigStacks (0.00s)
+FAIL

@@ -1,0 +1,6 @@
+sqlite.vfs.wal.multiproc_insert	PASS	-	-	rows=400 distinct=400 integrity=ok
+sqlite.vfs.wal.snapshot_isolation	PASS	-	-	writer=0 before=400 during=400 after=401
+sqlite.vfs.wal.checkpoint_truncate	PASS	-	-	busy=0 log=0 checkpointed=0 wal_size=0
+sqlite.vfs.rollback.multiproc_insert	PASS	-	-	rows=400 distinct=400 integrity=ok
+sqlite.vfs.rollback.exclusive_busy	PASS	-	-	locked=5 unlocked=0
+sqlite.vfs.rollback.shared_blocks_writer	PASS	-	-	reading=5 idle=0

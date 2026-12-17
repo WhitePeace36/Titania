@@ -1,0 +1,860 @@
+=== RUN   TestNextStdChunk
+--- PASS: TestNextStdChunk (0.00s)
+=== RUN   TestRFC3339Conversion
+--- PASS: TestRFC3339Conversion (0.00s)
+=== RUN   TestAppendInt
+--- PASS: TestAppendInt (0.00s)
+=== RUN   TestFormat
+--- PASS: TestFormat (0.00s)
+=== RUN   TestGoString
+--- PASS: TestGoString (0.00s)
+=== RUN   TestFormatSingleDigits
+--- PASS: TestFormatSingleDigits (0.00s)
+=== RUN   TestFormatShortYear
+--- PASS: TestFormatShortYear (0.00s)
+=== RUN   TestParse
+--- PASS: TestParse (0.00s)
+=== RUN   TestParseDayOutOfRange
+--- PASS: TestParseDayOutOfRange (0.00s)
+=== RUN   TestParseInLocation
+--- PASS: TestParseInLocation (0.00s)
+=== RUN   TestLoadLocationZipFile
+--- PASS: TestLoadLocationZipFile (0.00s)
+=== RUN   TestRubyParse
+--- PASS: TestRubyParse (0.00s)
+=== RUN   TestFormatAndParse
+--- PASS: TestFormatAndParse (0.01s)
+=== RUN   TestParseTimeZone
+--- PASS: TestParseTimeZone (0.00s)
+=== RUN   TestParseErrors
+--- PASS: TestParseErrors (0.00s)
+=== RUN   TestNoonIs12PM
+--- PASS: TestNoonIs12PM (0.00s)
+=== RUN   TestMidnightIs12AM
+--- PASS: TestMidnightIs12AM (0.00s)
+=== RUN   Test12PMIsNoon
+--- PASS: Test12PMIsNoon (0.00s)
+=== RUN   Test12AMIsMidnight
+--- PASS: Test12AMIsMidnight (0.00s)
+=== RUN   TestMissingZone
+--- PASS: TestMissingZone (0.00s)
+=== RUN   TestMinutesInTimeZone
+--- PASS: TestMinutesInTimeZone (0.00s)
+=== RUN   TestParseSecondsInTimeZone
+--- PASS: TestParseSecondsInTimeZone (0.00s)
+=== RUN   TestFormatSecondsInTimeZone
+--- PASS: TestFormatSecondsInTimeZone (0.00s)
+=== RUN   TestUnderscoreTwoThousand
+--- PASS: TestUnderscoreTwoThousand (0.00s)
+=== RUN   TestStd0xParseError
+--- PASS: TestStd0xParseError (0.00s)
+=== RUN   TestParseMonthOutOfRange
+--- PASS: TestParseMonthOutOfRange (0.00s)
+=== RUN   TestParseYday
+=== PAUSE TestParseYday
+=== RUN   TestQuote
+--- PASS: TestQuote (0.00s)
+=== RUN   TestFormatFractionalSecondSeparators
+--- PASS: TestFormatFractionalSecondSeparators (0.00s)
+=== RUN   TestParseFractionalSecondsLongerThanNineDigits
+--- PASS: TestParseFractionalSecondsLongerThanNineDigits (0.00s)
+=== RUN   TestLinkname
+--- PASS: TestLinkname (0.00s)
+=== RUN   TestHasMonotonicClock
+--- PASS: TestHasMonotonicClock (0.00s)
+=== RUN   TestMonotonicAdd
+--- PASS: TestMonotonicAdd (0.10s)
+=== RUN   TestMonotonicSub
+--- PASS: TestMonotonicSub (0.00s)
+=== RUN   TestMonotonicOverflow
+--- PASS: TestMonotonicOverflow (0.10s)
+=== RUN   TestMonotonicString
+    mono_test.go:267: Now() = 2026-12-16 17:39:22.9826916 -0800 PST m=+0.214338401
+--- PASS: TestMonotonicString (0.00s)
+=== RUN   TestSleep
+--- PASS: TestSleep (0.10s)
+=== RUN   TestAfterFunc
+--- PASS: TestAfterFunc (0.00s)
+=== RUN   TestTickerStress
+--- PASS: TestTickerStress (0.05s)
+=== RUN   TestTickerConcurrentStress
+--- PASS: TestTickerConcurrentStress (0.56s)
+=== RUN   TestAfterFuncStarvation
+--- PASS: TestAfterFuncStarvation (0.00s)
+=== RUN   TestAfter
+--- PASS: TestAfter (0.10s)
+=== RUN   TestAfterTick
+=== PAUSE TestAfterTick
+=== RUN   TestAfterStop
+=== RUN   TestAfterStop/impl=chan
+=== RUN   TestAfterStop/impl=func
+--- PASS: TestAfterStop (0.40s)
+    --- PASS: TestAfterStop/impl=chan (0.20s)
+    --- PASS: TestAfterStop/impl=func (0.20s)
+=== RUN   TestAfterQueuing
+=== RUN   TestAfterQueuing/impl=chan
+=== RUN   TestAfterQueuing/impl=func
+--- PASS: TestAfterQueuing (0.36s)
+    --- PASS: TestAfterQueuing/impl=chan (0.18s)
+    --- PASS: TestAfterQueuing/impl=func (0.18s)
+=== RUN   TestTimerStopStress
+--- PASS: TestTimerStopStress (0.00s)
+=== RUN   TestSleepZeroDeadlock
+--- PASS: TestSleepZeroDeadlock (0.04s)
+=== RUN   TestReset
+--- PASS: TestReset (0.01s)
+=== RUN   TestOverflowSleep
+--- PASS: TestOverflowSleep (0.03s)
+=== RUN   TestIssue5745
+--- PASS: TestIssue5745 (0.00s)
+=== RUN   TestOverflowPeriodRuntimeTimer
+--- PASS: TestOverflowPeriodRuntimeTimer (0.03s)
+=== RUN   TestZeroTimerResetPanics
+--- PASS: TestZeroTimerResetPanics (0.00s)
+=== RUN   TestZeroTimerStopPanics
+--- PASS: TestZeroTimerStopPanics (0.00s)
+=== RUN   TestZeroTimer
+=== RUN   TestZeroTimer/impl=chan
+    sleep_test.go:670: -short
+=== RUN   TestZeroTimer/impl=func
+    sleep_test.go:670: -short
+=== RUN   TestZeroTimer/impl=cache
+    sleep_test.go:670: -short
+--- PASS: TestZeroTimer (0.00s)
+    --- SKIP: TestZeroTimer/impl=chan (0.00s)
+    --- SKIP: TestZeroTimer/impl=func (0.00s)
+    --- SKIP: TestZeroTimer/impl=cache (0.00s)
+=== RUN   TestTimerModifiedEarlier
+--- PASS: TestTimerModifiedEarlier (0.02s)
+=== RUN   TestAdjustTimers
+--- PASS: TestAdjustTimers (0.00s)
+=== RUN   TestStopResult
+--- PASS: TestStopResult (0.21s)
+=== RUN   TestResetResult
+--- PASS: TestResetResult (0.21s)
+=== RUN   TestMultiWakeupTicker
+    sleep_test.go:844: -short
+--- SKIP: TestMultiWakeupTicker (0.00s)
+=== RUN   TestMultiWakeupTimer
+    sleep_test.go:869: -short
+--- SKIP: TestMultiWakeupTimer (0.00s)
+=== RUN   TestTicker
+=== PAUSE TestTicker
+=== RUN   TestTickerStopWithDirectInitialization
+--- PASS: TestTickerStopWithDirectInitialization (0.00s)
+=== RUN   TestTeardown
+=== PAUSE TestTeardown
+=== RUN   TestTick
+--- PASS: TestTick (0.00s)
+=== RUN   TestNewTickerLtZeroDuration
+--- PASS: TestNewTickerLtZeroDuration (0.00s)
+=== RUN   TestTickerResetLtZeroDuration
+--- PASS: TestTickerResetLtZeroDuration (0.00s)
+=== RUN   TestLongAdjustTimers
+=== PAUSE TestLongAdjustTimers
+=== RUN   TestTimerGC
+=== RUN   TestTimerGC/After
+=== RUN   TestTimerGC/Tick
+=== RUN   TestTimerGC/NewTimer
+=== RUN   TestTimerGC/NewTicker
+=== RUN   TestTimerGC/NewTimerStop
+=== RUN   TestTimerGC/NewTickerStop
+--- PASS: TestTimerGC (0.04s)
+    --- PASS: TestTimerGC/After (0.01s)
+    --- PASS: TestTimerGC/Tick (0.01s)
+    --- PASS: TestTimerGC/NewTimer (0.01s)
+    --- PASS: TestTimerGC/NewTicker (0.01s)
+    --- PASS: TestTimerGC/NewTimerStop (0.01s)
+    --- PASS: TestTimerGC/NewTickerStop (0.01s)
+=== RUN   TestChan
+=== RUN   TestChan/Timer
+=== RUN   TestChan/Ticker
+--- PASS: TestChan (0.34s)
+    --- PASS: TestChan/Timer (0.17s)
+    --- PASS: TestChan/Ticker (0.18s)
+=== RUN   TestManualTicker
+--- PASS: TestManualTicker (0.00s)
+=== RUN   TestAfterTimes
+=== PAUSE TestAfterTimes
+=== RUN   TestTickTimes
+=== PAUSE TestTickTimes
+=== RUN   TestInternal
+=== RUN   TestInternal/AbsDaysSplit
+=== RUN   TestInternal/AbsYdaySplit
+=== RUN   TestInternal/AbsDate
+=== RUN   TestInternal/DateToAbsDays
+=== RUN   TestInternal/DaysIn
+=== RUN   TestInternal/DaysBefore
+--- PASS: TestInternal (0.04s)
+    --- PASS: TestInternal/AbsDaysSplit (0.02s)
+    --- PASS: TestInternal/AbsYdaySplit (0.00s)
+    --- PASS: TestInternal/AbsDate (0.02s)
+    --- PASS: TestInternal/DateToAbsDays (0.00s)
+    --- PASS: TestInternal/DaysIn (0.00s)
+    --- PASS: TestInternal/DaysBefore (0.00s)
+=== RUN   TestZeroTime
+--- PASS: TestZeroTime (0.00s)
+=== RUN   TestZoneData
+--- PASS: TestZoneData (0.00s)
+=== RUN   TestUnixUTC
+--- PASS: TestUnixUTC (0.00s)
+=== RUN   TestUnixNanoUTC
+--- PASS: TestUnixNanoUTC (0.00s)
+=== RUN   TestUnix
+--- PASS: TestUnix (0.00s)
+=== RUN   TestUnixNano
+--- PASS: TestUnixNano (0.00s)
+=== RUN   TestUnixUTCAndBack
+--- PASS: TestUnixUTCAndBack (0.01s)
+=== RUN   TestUnixNanoUTCAndBack
+--- PASS: TestUnixNanoUTCAndBack (0.01s)
+=== RUN   TestUnixMilli
+--- PASS: TestUnixMilli (0.00s)
+=== RUN   TestUnixMicro
+--- PASS: TestUnixMicro (0.00s)
+=== RUN   TestTruncateRound
+--- PASS: TestTruncateRound (0.04s)
+=== RUN   TestISOWeek
+--- PASS: TestISOWeek (0.00s)
+=== RUN   TestYearDay
+--- PASS: TestYearDay (0.00s)
+=== RUN   TestDurationString
+--- PASS: TestDurationString (0.00s)
+=== RUN   TestDate
+--- PASS: TestDate (0.00s)
+=== RUN   TestAddDate
+--- PASS: TestAddDate (0.00s)
+=== RUN   TestDaysIn
+--- PASS: TestDaysIn (0.00s)
+=== RUN   TestAddToExactSecond
+--- PASS: TestAddToExactSecond (0.00s)
+=== RUN   TestTimeGob
+--- PASS: TestTimeGob (0.00s)
+=== RUN   TestInvalidTimeGob
+--- PASS: TestInvalidTimeGob (0.00s)
+=== RUN   TestNotGobEncodableTime
+--- PASS: TestNotGobEncodableTime (0.00s)
+=== RUN   TestTimeJSON
+--- PASS: TestTimeJSON (0.00s)
+=== RUN   TestUnmarshalInvalidTimes
+--- PASS: TestUnmarshalInvalidTimes (0.00s)
+=== RUN   TestMarshalInvalidTimes
+--- PASS: TestMarshalInvalidTimes (0.00s)
+=== RUN   TestParseDuration
+--- PASS: TestParseDuration (0.00s)
+=== RUN   TestParseDurationErrors
+--- PASS: TestParseDurationErrors (0.00s)
+=== RUN   TestParseDurationRoundTrip
+--- PASS: TestParseDurationRoundTrip (0.00s)
+=== RUN   TestLocationRace
+--- PASS: TestLocationRace (0.13s)
+=== RUN   TestCountMallocs
+    time_test.go:1116: skipping malloc count in short mode
+--- SKIP: TestCountMallocs (0.00s)
+=== RUN   TestLoadFixed
+--- PASS: TestLoadFixed (0.00s)
+=== RUN   TestSub
+--- PASS: TestSub (0.00s)
+=== RUN   TestDurationNanoseconds
+--- PASS: TestDurationNanoseconds (0.00s)
+=== RUN   TestDurationMicroseconds
+--- PASS: TestDurationMicroseconds (0.00s)
+=== RUN   TestDurationMilliseconds
+--- PASS: TestDurationMilliseconds (0.00s)
+=== RUN   TestDurationSeconds
+--- PASS: TestDurationSeconds (0.00s)
+=== RUN   TestDurationMinutes
+--- PASS: TestDurationMinutes (0.00s)
+=== RUN   TestDurationHours
+--- PASS: TestDurationHours (0.00s)
+=== RUN   TestDurationTruncate
+--- PASS: TestDurationTruncate (0.00s)
+=== RUN   TestDurationRound
+--- PASS: TestDurationRound (0.00s)
+=== RUN   TestDurationAbs
+--- PASS: TestDurationAbs (0.00s)
+=== RUN   TestDefaultLoc
+--- PASS: TestDefaultLoc (0.00s)
+=== RUN   TestMarshalBinaryZeroTime
+--- PASS: TestMarshalBinaryZeroTime (0.00s)
+=== RUN   TestMarshalBinaryVersion2
+--- PASS: TestMarshalBinaryVersion2 (0.00s)
+=== RUN   TestMarshalBinaryVersion2Bugfix
+--- PASS: TestMarshalBinaryVersion2Bugfix (0.00s)
+=== RUN   TestUnmarshalTextAllocations
+--- PASS: TestUnmarshalTextAllocations (0.00s)
+=== RUN   TestZeroMonthString
+--- PASS: TestZeroMonthString (0.00s)
+=== RUN   TestWeekdayString
+--- PASS: TestWeekdayString (0.00s)
+=== RUN   TestReadFileLimit
+    time_test.go:1808: skipping test without a /dev/zero
+--- SKIP: TestReadFileLimit (0.00s)
+=== RUN   TestConcurrentTimerReset
+--- PASS: TestConcurrentTimerReset (0.00s)
+=== RUN   TestConcurrentTimerResetStop
+--- PASS: TestConcurrentTimerResetStop (0.00s)
+=== RUN   TestTimeIsDST
+--- PASS: TestTimeIsDST (0.00s)
+=== RUN   TestTimeAddSecOverflow
+--- PASS: TestTimeAddSecOverflow (0.00s)
+=== RUN   TestTimeWithZoneTransition
+--- PASS: TestTimeWithZoneTransition (0.00s)
+=== RUN   TestZoneBounds
+--- PASS: TestZoneBounds (0.00s)
+=== RUN   TestEmbeddedTZData
+--- PASS: TestEmbeddedTZData (0.00s)
+=== RUN   TestEnvVarUsage
+--- PASS: TestEnvVarUsage (0.00s)
+=== RUN   TestBadLocationErrMsg
+--- PASS: TestBadLocationErrMsg (0.00s)
+=== RUN   TestLoadLocationValidatesNames
+--- PASS: TestLoadLocationValidatesNames (0.00s)
+=== RUN   TestVersion3
+--- PASS: TestVersion3 (0.00s)
+=== RUN   TestFirstZone
+--- PASS: TestFirstZone (0.00s)
+=== RUN   TestLocationNames
+--- PASS: TestLocationNames (0.00s)
+=== RUN   TestLoadLocationFromTZData
+    zoneinfo_test.go:141: failed to locate GOROOT/src in any parent directory
+--- SKIP: TestLoadLocationFromTZData (0.00s)
+=== RUN   TestEarlyLocation
+--- PASS: TestEarlyLocation (0.00s)
+=== RUN   TestMalformedTZData
+--- PASS: TestMalformedTZData (0.00s)
+=== RUN   TestLoadLocationFromTZDataSlim
+    zoneinfo_test.go:234: open testdata/2020b_Europe_Berlin: The system cannot find the path specified.
+    zoneinfo_test.go:234: open testdata/2021a_America_Nuuk: The system cannot find the path specified.
+    zoneinfo_test.go:234: open testdata/2021a_Asia_Gaza: The system cannot find the path specified.
+    zoneinfo_test.go:234: open testdata/2021a_Europe_Dublin: The system cannot find the path specified.
+--- FAIL: TestLoadLocationFromTZDataSlim (0.00s)
+=== RUN   TestTzset
+--- PASS: TestTzset (0.00s)
+=== RUN   TestTzsetName
+--- PASS: TestTzsetName (0.00s)
+=== RUN   TestTzsetOffset
+--- PASS: TestTzsetOffset (0.00s)
+=== RUN   TestTzsetRule
+--- PASS: TestTzsetRule (0.00s)
+=== RUN   TestUSPacificZoneAbbr
+--- PASS: TestUSPacificZoneAbbr (0.00s)
+=== RUN   TestAusZoneAbbr
+--- PASS: TestAusZoneAbbr (0.00s)
+=== RUN   TestToEnglishName
+--- PASS: TestToEnglishName (0.01s)
+=== CONT  TestParseYday
+=== CONT  TestLongAdjustTimers
+=== CONT  TestTicker
+=== CONT  TestTeardown
+--- PASS: TestParseYday (0.00s)
+=== CONT  TestAfterTick
+--- PASS: TestTeardown (0.06s)
+=== CONT  TestTickTimes
+--- PASS: TestAfterTick (0.10s)
+=== CONT  TestAfterTimes
+--- PASS: TestTicker (0.34s)
+--- PASS: TestTickTimes (0.50s)
+--- PASS: TestAfterTimes (0.50s)
+--- PASS: TestLongAdjustTimers (7.58s)
+=== RUN   FuzzFormatRFC3339
+=== RUN   FuzzFormatRFC3339/seed#0
+=== RUN   FuzzFormatRFC3339/seed#1
+=== RUN   FuzzFormatRFC3339/seed#2
+=== RUN   FuzzFormatRFC3339/seed#3
+=== RUN   FuzzFormatRFC3339/seed#4
+=== RUN   FuzzFormatRFC3339/seed#5
+=== RUN   FuzzFormatRFC3339/seed#6
+=== RUN   FuzzFormatRFC3339/seed#7
+=== RUN   FuzzFormatRFC3339/seed#8
+=== RUN   FuzzFormatRFC3339/seed#9
+=== RUN   FuzzFormatRFC3339/seed#10
+=== RUN   FuzzFormatRFC3339/seed#11
+=== RUN   FuzzFormatRFC3339/seed#12
+=== RUN   FuzzFormatRFC3339/seed#13
+=== RUN   FuzzFormatRFC3339/seed#14
+=== RUN   FuzzFormatRFC3339/seed#15
+=== RUN   FuzzFormatRFC3339/seed#16
+=== RUN   FuzzFormatRFC3339/seed#17
+=== RUN   FuzzFormatRFC3339/seed#18
+=== RUN   FuzzFormatRFC3339/seed#19
+=== RUN   FuzzFormatRFC3339/seed#20
+=== RUN   FuzzFormatRFC3339/seed#21
+=== RUN   FuzzFormatRFC3339/seed#22
+=== RUN   FuzzFormatRFC3339/seed#23
+=== RUN   FuzzFormatRFC3339/seed#24
+=== RUN   FuzzFormatRFC3339/seed#25
+=== RUN   FuzzFormatRFC3339/seed#26
+=== RUN   FuzzFormatRFC3339/seed#27
+=== RUN   FuzzFormatRFC3339/seed#28
+=== RUN   FuzzFormatRFC3339/seed#29
+=== RUN   FuzzFormatRFC3339/seed#30
+=== RUN   FuzzFormatRFC3339/seed#31
+=== RUN   FuzzFormatRFC3339/seed#32
+=== RUN   FuzzFormatRFC3339/seed#33
+=== RUN   FuzzFormatRFC3339/seed#34
+=== RUN   FuzzFormatRFC3339/seed#35
+=== RUN   FuzzFormatRFC3339/seed#36
+=== RUN   FuzzFormatRFC3339/seed#37
+=== RUN   FuzzFormatRFC3339/seed#38
+=== RUN   FuzzFormatRFC3339/seed#39
+=== RUN   FuzzFormatRFC3339/seed#40
+=== RUN   FuzzFormatRFC3339/seed#41
+=== RUN   FuzzFormatRFC3339/seed#42
+=== RUN   FuzzFormatRFC3339/seed#43
+=== RUN   FuzzFormatRFC3339/seed#44
+=== RUN   FuzzFormatRFC3339/seed#45
+=== RUN   FuzzFormatRFC3339/seed#46
+=== RUN   FuzzFormatRFC3339/seed#47
+=== RUN   FuzzFormatRFC3339/seed#48
+=== RUN   FuzzFormatRFC3339/seed#49
+=== RUN   FuzzFormatRFC3339/seed#50
+=== RUN   FuzzFormatRFC3339/seed#51
+=== RUN   FuzzFormatRFC3339/seed#52
+=== RUN   FuzzFormatRFC3339/seed#53
+=== RUN   FuzzFormatRFC3339/seed#54
+=== RUN   FuzzFormatRFC3339/seed#55
+=== RUN   FuzzFormatRFC3339/seed#56
+=== RUN   FuzzFormatRFC3339/seed#57
+=== RUN   FuzzFormatRFC3339/seed#58
+=== RUN   FuzzFormatRFC3339/seed#59
+--- PASS: FuzzFormatRFC3339 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#0 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#1 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#2 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#3 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#4 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#5 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#6 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#7 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#8 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#9 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#10 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#11 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#12 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#13 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#14 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#15 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#16 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#17 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#18 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#19 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#20 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#21 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#22 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#23 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#24 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#25 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#26 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#27 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#28 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#29 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#30 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#31 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#32 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#33 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#34 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#35 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#36 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#37 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#38 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#39 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#40 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#41 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#42 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#43 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#44 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#45 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#46 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#47 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#48 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#49 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#50 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#51 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#52 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#53 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#54 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#55 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#56 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#57 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#58 (0.00s)
+    --- PASS: FuzzFormatRFC3339/seed#59 (0.00s)
+=== RUN   FuzzParseRFC3339
+=== RUN   FuzzParseRFC3339/seed#0
+=== RUN   FuzzParseRFC3339/seed#1
+=== RUN   FuzzParseRFC3339/seed#2
+=== RUN   FuzzParseRFC3339/seed#3
+=== RUN   FuzzParseRFC3339/seed#4
+=== RUN   FuzzParseRFC3339/seed#5
+=== RUN   FuzzParseRFC3339/seed#6
+=== RUN   FuzzParseRFC3339/seed#7
+=== RUN   FuzzParseRFC3339/seed#8
+=== RUN   FuzzParseRFC3339/seed#9
+=== RUN   FuzzParseRFC3339/seed#10
+=== RUN   FuzzParseRFC3339/seed#11
+=== RUN   FuzzParseRFC3339/seed#12
+=== RUN   FuzzParseRFC3339/seed#13
+=== RUN   FuzzParseRFC3339/seed#14
+=== RUN   FuzzParseRFC3339/seed#15
+=== RUN   FuzzParseRFC3339/seed#16
+=== RUN   FuzzParseRFC3339/seed#17
+=== RUN   FuzzParseRFC3339/seed#18
+=== RUN   FuzzParseRFC3339/seed#19
+=== RUN   FuzzParseRFC3339/seed#20
+=== RUN   FuzzParseRFC3339/seed#21
+=== RUN   FuzzParseRFC3339/seed#22
+=== RUN   FuzzParseRFC3339/seed#23
+=== RUN   FuzzParseRFC3339/seed#24
+=== RUN   FuzzParseRFC3339/seed#25
+=== RUN   FuzzParseRFC3339/seed#26
+=== RUN   FuzzParseRFC3339/seed#27
+=== RUN   FuzzParseRFC3339/seed#28
+=== RUN   FuzzParseRFC3339/seed#29
+=== RUN   FuzzParseRFC3339/seed#30
+=== RUN   FuzzParseRFC3339/seed#31
+=== RUN   FuzzParseRFC3339/seed#32
+=== RUN   FuzzParseRFC3339/seed#33
+=== RUN   FuzzParseRFC3339/seed#34
+=== RUN   FuzzParseRFC3339/seed#35
+=== RUN   FuzzParseRFC3339/seed#36
+=== RUN   FuzzParseRFC3339/seed#37
+=== RUN   FuzzParseRFC3339/seed#38
+=== RUN   FuzzParseRFC3339/seed#39
+=== RUN   FuzzParseRFC3339/seed#40
+=== RUN   FuzzParseRFC3339/seed#41
+=== RUN   FuzzParseRFC3339/seed#42
+=== RUN   FuzzParseRFC3339/seed#43
+=== RUN   FuzzParseRFC3339/seed#44
+=== RUN   FuzzParseRFC3339/seed#45
+=== RUN   FuzzParseRFC3339/seed#46
+=== RUN   FuzzParseRFC3339/seed#47
+=== RUN   FuzzParseRFC3339/seed#48
+=== RUN   FuzzParseRFC3339/seed#49
+=== RUN   FuzzParseRFC3339/seed#50
+=== RUN   FuzzParseRFC3339/seed#51
+=== RUN   FuzzParseRFC3339/seed#52
+=== RUN   FuzzParseRFC3339/seed#53
+=== RUN   FuzzParseRFC3339/seed#54
+=== RUN   FuzzParseRFC3339/seed#55
+=== RUN   FuzzParseRFC3339/seed#56
+=== RUN   FuzzParseRFC3339/seed#57
+=== RUN   FuzzParseRFC3339/seed#58
+=== RUN   FuzzParseRFC3339/seed#59
+=== RUN   FuzzParseRFC3339/seed#60
+=== RUN   FuzzParseRFC3339/seed#61
+=== RUN   FuzzParseRFC3339/seed#62
+=== RUN   FuzzParseRFC3339/seed#63
+=== RUN   FuzzParseRFC3339/seed#64
+=== RUN   FuzzParseRFC3339/seed#65
+=== RUN   FuzzParseRFC3339/seed#66
+=== RUN   FuzzParseRFC3339/seed#67
+=== RUN   FuzzParseRFC3339/seed#68
+=== RUN   FuzzParseRFC3339/seed#69
+=== RUN   FuzzParseRFC3339/seed#70
+=== RUN   FuzzParseRFC3339/seed#71
+=== RUN   FuzzParseRFC3339/seed#72
+=== RUN   FuzzParseRFC3339/seed#73
+=== RUN   FuzzParseRFC3339/seed#74
+=== RUN   FuzzParseRFC3339/seed#75
+=== RUN   FuzzParseRFC3339/seed#76
+=== RUN   FuzzParseRFC3339/seed#77
+=== RUN   FuzzParseRFC3339/seed#78
+=== RUN   FuzzParseRFC3339/seed#79
+=== RUN   FuzzParseRFC3339/seed#80
+=== RUN   FuzzParseRFC3339/seed#81
+=== RUN   FuzzParseRFC3339/seed#82
+=== RUN   FuzzParseRFC3339/seed#83
+=== RUN   FuzzParseRFC3339/seed#84
+=== RUN   FuzzParseRFC3339/seed#85
+=== RUN   FuzzParseRFC3339/seed#86
+=== RUN   FuzzParseRFC3339/seed#87
+=== RUN   FuzzParseRFC3339/seed#88
+=== RUN   FuzzParseRFC3339/seed#89
+=== RUN   FuzzParseRFC3339/seed#90
+=== RUN   FuzzParseRFC3339/seed#91
+=== RUN   FuzzParseRFC3339/seed#92
+=== RUN   FuzzParseRFC3339/seed#93
+=== RUN   FuzzParseRFC3339/seed#94
+=== RUN   FuzzParseRFC3339/seed#95
+=== RUN   FuzzParseRFC3339/seed#96
+=== RUN   FuzzParseRFC3339/seed#97
+=== RUN   FuzzParseRFC3339/seed#98
+=== RUN   FuzzParseRFC3339/seed#99
+=== RUN   FuzzParseRFC3339/seed#100
+=== RUN   FuzzParseRFC3339/seed#101
+=== RUN   FuzzParseRFC3339/seed#102
+=== RUN   FuzzParseRFC3339/seed#103
+=== RUN   FuzzParseRFC3339/seed#104
+=== RUN   FuzzParseRFC3339/seed#105
+=== RUN   FuzzParseRFC3339/seed#106
+=== RUN   FuzzParseRFC3339/seed#107
+=== RUN   FuzzParseRFC3339/seed#108
+=== RUN   FuzzParseRFC3339/seed#109
+=== RUN   FuzzParseRFC3339/seed#110
+=== RUN   FuzzParseRFC3339/seed#111
+=== RUN   FuzzParseRFC3339/seed#112
+=== RUN   FuzzParseRFC3339/seed#113
+=== RUN   FuzzParseRFC3339/seed#114
+=== RUN   FuzzParseRFC3339/seed#115
+=== RUN   FuzzParseRFC3339/seed#116
+=== RUN   FuzzParseRFC3339/seed#117
+=== RUN   FuzzParseRFC3339/seed#118
+=== RUN   FuzzParseRFC3339/seed#119
+=== RUN   FuzzParseRFC3339/seed#120
+=== RUN   FuzzParseRFC3339/seed#121
+=== RUN   FuzzParseRFC3339/seed#122
+=== RUN   FuzzParseRFC3339/seed#123
+=== RUN   FuzzParseRFC3339/seed#124
+=== RUN   FuzzParseRFC3339/seed#125
+=== RUN   FuzzParseRFC3339/seed#126
+=== RUN   FuzzParseRFC3339/seed#127
+=== RUN   FuzzParseRFC3339/seed#128
+=== RUN   FuzzParseRFC3339/seed#129
+=== RUN   FuzzParseRFC3339/seed#130
+=== RUN   FuzzParseRFC3339/seed#131
+=== RUN   FuzzParseRFC3339/seed#132
+=== RUN   FuzzParseRFC3339/seed#133
+=== RUN   FuzzParseRFC3339/seed#134
+=== RUN   FuzzParseRFC3339/seed#135
+=== RUN   FuzzParseRFC3339/seed#136
+=== RUN   FuzzParseRFC3339/seed#137
+=== RUN   FuzzParseRFC3339/seed#138
+=== RUN   FuzzParseRFC3339/seed#139
+=== RUN   FuzzParseRFC3339/seed#140
+=== RUN   FuzzParseRFC3339/seed#141
+=== RUN   FuzzParseRFC3339/seed#142
+=== RUN   FuzzParseRFC3339/seed#143
+=== RUN   FuzzParseRFC3339/seed#144
+=== RUN   FuzzParseRFC3339/seed#145
+=== RUN   FuzzParseRFC3339/seed#146
+=== RUN   FuzzParseRFC3339/seed#147
+=== RUN   FuzzParseRFC3339/seed#148
+--- PASS: FuzzParseRFC3339 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#0 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#1 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#2 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#3 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#4 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#5 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#6 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#7 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#8 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#9 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#10 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#11 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#12 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#13 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#14 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#15 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#16 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#17 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#18 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#19 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#20 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#21 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#22 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#23 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#24 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#25 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#26 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#27 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#28 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#29 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#30 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#31 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#32 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#33 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#34 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#35 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#36 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#37 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#38 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#39 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#40 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#41 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#42 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#43 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#44 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#45 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#46 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#47 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#48 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#49 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#50 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#51 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#52 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#53 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#54 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#55 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#56 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#57 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#58 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#59 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#60 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#61 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#62 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#63 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#64 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#65 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#66 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#67 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#68 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#69 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#70 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#71 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#72 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#73 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#74 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#75 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#76 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#77 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#78 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#79 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#80 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#81 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#82 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#83 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#84 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#85 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#86 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#87 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#88 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#89 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#90 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#91 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#92 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#93 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#94 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#95 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#96 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#97 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#98 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#99 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#100 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#101 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#102 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#103 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#104 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#105 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#106 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#107 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#108 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#109 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#110 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#111 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#112 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#113 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#114 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#115 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#116 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#117 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#118 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#119 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#120 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#121 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#122 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#123 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#124 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#125 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#126 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#127 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#128 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#129 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#130 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#131 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#132 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#133 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#134 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#135 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#136 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#137 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#138 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#139 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#140 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#141 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#142 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#143 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#144 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#145 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#146 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#147 (0.00s)
+    --- PASS: FuzzParseRFC3339/seed#148 (0.00s)
+=== RUN   ExampleDuration_Round
+--- PASS: ExampleDuration_Round (0.00s)
+=== RUN   ExampleDuration_String
+--- PASS: ExampleDuration_String (0.00s)
+=== RUN   ExampleDuration_Truncate
+--- PASS: ExampleDuration_Truncate (0.00s)
+=== RUN   ExampleParseDuration
+--- PASS: ExampleParseDuration (0.00s)
+=== RUN   ExampleUntil
+--- PASS: ExampleUntil (0.00s)
+=== RUN   ExampleDuration_Abs
+--- PASS: ExampleDuration_Abs (0.00s)
+=== RUN   ExampleDuration_Hours
+--- PASS: ExampleDuration_Hours (0.00s)
+=== RUN   ExampleDuration_Microseconds
+--- PASS: ExampleDuration_Microseconds (0.00s)
+=== RUN   ExampleDuration_Milliseconds
+--- PASS: ExampleDuration_Milliseconds (0.00s)
+=== RUN   ExampleDuration_Minutes
+--- PASS: ExampleDuration_Minutes (0.00s)
+=== RUN   ExampleDuration_Nanoseconds
+--- PASS: ExampleDuration_Nanoseconds (0.00s)
+=== RUN   ExampleDuration_Seconds
+--- PASS: ExampleDuration_Seconds (0.00s)
+=== RUN   ExampleDate
+--- PASS: ExampleDate (0.00s)
+=== RUN   ExampleTime_Format
+--- PASS: ExampleTime_Format (0.00s)
+=== RUN   ExampleTime_Format_pad
+--- PASS: ExampleTime_Format_pad (0.00s)
+=== RUN   ExampleTime_GoString
+--- PASS: ExampleTime_GoString (0.00s)
+=== RUN   ExampleParse
+--- PASS: ExampleParse (0.00s)
+=== RUN   ExampleParseInLocation
+--- PASS: ExampleParseInLocation (0.00s)
+=== RUN   ExampleUnix
+--- PASS: ExampleUnix (0.00s)
+=== RUN   ExampleUnixMicro
+--- PASS: ExampleUnixMicro (0.00s)
+=== RUN   ExampleUnixMilli
+--- PASS: ExampleUnixMilli (0.00s)
+=== RUN   ExampleTime_Unix
+--- PASS: ExampleTime_Unix (0.00s)
+=== RUN   ExampleTime_Round
+--- PASS: ExampleTime_Round (0.00s)
+=== RUN   ExampleTime_Truncate
+--- PASS: ExampleTime_Truncate (0.00s)
+=== RUN   ExampleLoadLocation
+--- PASS: ExampleLoadLocation (0.00s)
+=== RUN   ExampleLocation
+--- PASS: ExampleLocation (0.00s)
+=== RUN   ExampleTime_Add
+--- PASS: ExampleTime_Add (0.00s)
+=== RUN   ExampleTime_AddDate
+--- PASS: ExampleTime_AddDate (0.00s)
+=== RUN   ExampleTime_After
+--- PASS: ExampleTime_After (0.00s)
+=== RUN   ExampleTime_Before
+--- PASS: ExampleTime_Before (0.00s)
+=== RUN   ExampleTime_Date
+--- PASS: ExampleTime_Date (0.00s)
+=== RUN   ExampleTime_Day
+--- PASS: ExampleTime_Day (0.00s)
+=== RUN   ExampleTime_Equal
+--- PASS: ExampleTime_Equal (0.00s)
+=== RUN   ExampleTime_String
+--- PASS: ExampleTime_String (0.00s)
+=== RUN   ExampleTime_Sub
+--- PASS: ExampleTime_Sub (0.00s)
+=== RUN   ExampleTime_AppendBinary
+--- PASS: ExampleTime_AppendBinary (0.00s)
+=== RUN   ExampleTime_AppendFormat
+--- PASS: ExampleTime_AppendFormat (0.00s)
+=== RUN   ExampleTime_AppendText
+--- PASS: ExampleTime_AppendText (0.00s)
+=== RUN   ExampleFixedZone
+--- PASS: ExampleFixedZone (0.00s)
+FAIL

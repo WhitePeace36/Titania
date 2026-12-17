@@ -1,0 +1,734 @@
+=== RUN   TestGcSys
+    gc_test.go:30: skipping known-flaky test; golang.org/issue/37331
+--- SKIP: TestGcSys (0.00s)
+=== RUN   TestGcDeepNesting
+    gc_test.go:47: 0x458a008
+--- PASS: TestGcDeepNesting (0.00s)
+=== RUN   TestGcMapIndirection
+--- PASS: TestGcMapIndirection (0.01s)
+=== RUN   TestGcArraySlice
+--- PASS: TestGcArraySlice (0.01s)
+=== RUN   TestGcRescan
+--- PASS: TestGcRescan (0.00s)
+=== RUN   TestGcLastTime
+    gc_test.go:139: last GC pause was 0
+--- PASS: TestGcLastTime (0.00s)
+=== RUN   TestPeriodicGC
+--- PASS: TestPeriodicGC (0.01s)
+=== RUN   TestGcZombieReporting
+    crash_test.go:195: running D:\a\_temp\go\bin\go.exe build -o C:\Users\RUNNER~1\AppData\Local\Temp\go-build2494837954\testprog.exe
+    gc_test.go:211: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestGcZombieReporting (0.03s)
+=== RUN   TestGcPacer
+=== PAUSE TestGcPacer
+=== RUN   TestGoroutineParallelism
+--- PASS: TestGoroutineParallelism (0.00s)
+=== RUN   TestGoroutineParallelism2
+--- PASS: TestGoroutineParallelism2 (0.02s)
+=== RUN   TestBlockLocked
+--- PASS: TestBlockLocked (0.00s)
+=== RUN   TestTimerFairness
+--- PASS: TestTimerFairness (0.02s)
+=== RUN   TestTimerFairness2
+--- PASS: TestTimerFairness2 (0.02s)
+=== RUN   TestPreemption
+--- PASS: TestPreemption (0.00s)
+=== RUN   TestPreemptionGC
+--- PASS: TestPreemptionGC (0.00s)
+=== RUN   TestAsyncPreempt
+    proc_test.go:378: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestAsyncPreempt (0.00s)
+=== RUN   TestPreemptSplitBig
+    proc_test.go:560: skipping in -short mode
+--- SKIP: TestPreemptSplitBig (0.00s)
+=== RUN   TestLockOSThreadNesting
+--- PASS: TestLockOSThreadNesting (0.00s)
+=== RUN   TestLockOSThreadExit
+    proc_test.go:987: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestLockOSThreadExit (0.00s)
+=== RUN   TestLockOSThreadAvoidsStatePropagation
+    proc_test.go:1002: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestLockOSThreadAvoidsStatePropagation (0.00s)
+=== RUN   TestLockOSThreadTemplateThreadRace
+    proc_test.go:1015: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestLockOSThreadTemplateThreadRace (0.00s)
+=== RUN   TestLockOSThreadVgetrandom
+    proc_test.go:1035: vgetrandom only relevant on Linux
+--- SKIP: TestLockOSThreadVgetrandom (0.00s)
+=== RUN   TestPreemptionAfterSyscall
+=== RUN   TestPreemptionAfterSyscall/10µs
+=== RUN   TestPreemptionAfterSyscall/100µs
+=== RUN   TestPreemptionAfterSyscall/1ms
+--- PASS: TestPreemptionAfterSyscall (0.11s)
+    --- PASS: TestPreemptionAfterSyscall/10µs (0.04s)
+    --- PASS: TestPreemptionAfterSyscall/100µs (0.05s)
+    --- PASS: TestPreemptionAfterSyscall/1ms (0.02s)
+=== RUN   TestNetpollBreak
+--- PASS: TestNetpollBreak (0.00s)
+=== RUN   TestSehLookupFunctionEntry
+    runtime-seh_windows_test.go:25: skipping amd64-only test
+--- SKIP: TestSehLookupFunctionEntry (0.00s)
+=== RUN   TestSehUnwind
+    runtime-seh_windows_test.go:142: skipping amd64-only test
+--- SKIP: TestSehUnwind (0.00s)
+=== RUN   TestSehUnwindPanic
+    runtime-seh_windows_test.go:150: skipping amd64-only test
+--- SKIP: TestSehUnwindPanic (0.00s)
+=== RUN   TestSehUnwindDoublePanic
+    runtime-seh_windows_test.go:166: skipping amd64-only test
+--- SKIP: TestSehUnwindDoublePanic (0.00s)
+=== RUN   TestSehUnwindNilPointerPanic
+    runtime-seh_windows_test.go:188: skipping amd64-only test
+--- SKIP: TestSehUnwindNilPointerPanic (0.00s)
+=== RUN   TestSemaHandoff
+--- PASS: TestSemaHandoff (0.14s)
+=== RUN   TestSemaHandoff1
+--- PASS: TestSemaHandoff1 (0.02s)
+=== RUN   TestSemaHandoff2
+--- PASS: TestSemaHandoff2 (0.08s)
+=== RUN   TestFloat64
+--- PASS: TestFloat64 (0.03s)
+=== RUN   TestStackGrowth
+    stack_test.go:97: first growStack took 100.7982ms
+    stack_test.go:142: finalizer started after 0s and ran 255 iterations in 98.8849ms
+--- PASS: TestStackGrowth (0.30s)
+=== RUN   TestStackGrowthCallback
+=== PAUSE TestStackGrowthCallback
+=== RUN   TestSyscallArgs
+    syscall_test.go:15: skipping test: GOARCH=386
+--- SKIP: TestSyscallArgs (0.00s)
+=== RUN   TestStdCall
+--- PASS: TestStdCall (0.00s)
+=== RUN   TestCDecl
+--- PASS: TestCDecl (0.00s)
+=== RUN   TestCallback
+--- PASS: TestCallback (0.00s)
+=== RUN   TestCallbackGC
+--- PASS: TestCallbackGC (0.00s)
+=== RUN   TestCallbackPanicLocked
+--- PASS: TestCallbackPanicLocked (0.00s)
+=== RUN   TestCallbackPanic
+--- PASS: TestCallbackPanic (0.00s)
+=== RUN   TestCallbackPanicLoop
+--- PASS: TestCallbackPanicLoop (0.88s)
+=== RUN   TestCallbackInAnotherThread
+--- PASS: TestCallbackInAnotherThread (0.00s)
+=== RUN   TestZeroDivisionException
+    syscall_windows_test.go:644: building testprog []: chdir testdata/testprog: The system cannot find the path specified.
+        
+--- FAIL: TestZeroDivisionException (0.00s)
+=== RUN   TestWERDialogue
+--- PASS: TestWERDialogue (1.52s)
+=== RUN   TestSyscallN
+=== RUN   TestSyscallN/arg-0
+=== PAUSE TestSyscallN/arg-0
+=== RUN   TestSyscallN/arg-1
+=== PAUSE TestSyscallN/arg-1
+=== RUN   TestSyscallN/arg-2
+=== PAUSE TestSyscallN/arg-2
+=== RUN   TestSyscallN/arg-3
+=== PAUSE TestSyscallN/arg-3
+=== RUN   TestSyscallN/arg-4
+=== PAUSE TestSyscallN/arg-4
+=== RUN   TestSyscallN/arg-5
+=== PAUSE TestSyscallN/arg-5
+=== RUN   TestSyscallN/arg-6
+=== PAUSE TestSyscallN/arg-6
+=== RUN   TestSyscallN/arg-7
+=== PAUSE TestSyscallN/arg-7
+=== RUN   TestSyscallN/arg-8
+=== PAUSE TestSyscallN/arg-8
+=== RUN   TestSyscallN/arg-9
+=== PAUSE TestSyscallN/arg-9
+=== RUN   TestSyscallN/arg-10
+=== PAUSE TestSyscallN/arg-10
+=== RUN   TestSyscallN/arg-11
+=== PAUSE TestSyscallN/arg-11
+=== RUN   TestSyscallN/arg-12
+=== PAUSE TestSyscallN/arg-12
+=== RUN   TestSyscallN/arg-13
+=== PAUSE TestSyscallN/arg-13
+=== RUN   TestSyscallN/arg-14
+=== PAUSE TestSyscallN/arg-14
+=== RUN   TestSyscallN/arg-15
+=== PAUSE TestSyscallN/arg-15
+=== CONT  TestSyscallN/arg-0
+=== CONT  TestSyscallN/arg-8
+=== CONT  TestSyscallN/arg-12
+=== CONT  TestSyscallN/arg-15
+--- FAIL: TestSyscallN (6.14s)
+    --- FAIL: TestSyscallN/arg-15 (6.13s)
+panic: Failed to load C:\Users\RUNNER~1\AppData\Local\Temp\TestSyscallNarg-152752047433\001\mydll.dll: %1 is not a valid Win32 application. [recovered, repanicked]
+
+goroutine 100228 gp=0x458bcc8 m=6 mp=0x4480808 [running]:
+panic({0x14a1640, 0x44fabb8})
+	runtime/panic.go:878 +0x137 fp=0x45c5d1c sp=0x45c5ccc pc=0xc32a07
+testing.tRunner.func1.2({0x14a1640, 0x44fabb8})
+	testing/testing.go:2125 +0x291 fp=0x45c5d7c sp=0x45c5d1c pc=0xcea231
+testing.tRunner.func1()
+	testing/testing.go:2128 +0x3c4 fp=0x45c5e40 sp=0x45c5d7c pc=0xce9c84
+panic({0x14a1640, 0x44fabb8})
+	runtime/panic.go:859 +0xf6 fp=0x45c5e90 sp=0x45c5e40 pc=0xc329c6
+syscall.MustLoadDLL(...)
+	syscall/dll_windows.go:184
+runtime_test.TestSyscallN.func1(0x4501a48)
+	runtime/syscall_windows_test.go:816 +0x920 fp=0x45c5fb8 sp=0x45c5e90 pc=0x1031fd0
+testing.tRunner(0x4501a48, 0x485f9e0)
+	testing/testing.go:2195 +0xc2 fp=0x45c5fe4 sp=0x45c5fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x45c5ff0 sp=0x45c5fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x45c5ff4 sp=0x45c5ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 1 gp=0x4448008 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x45508f8, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4591be4 sp=0x4591bd0 pc=0xc32f0a
+runtime.chanrecv(0x45508c0, 0x4591c5f, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4591c24 sp=0x4591be4 pc=0xbab4a9
+runtime.chanrecv1(0x45508c0, 0x4591c5f)
+	runtime/chan.go:509 +0x1c fp=0x4591c38 sp=0x4591c24 pc=0xbab00c
+testing.(*T).Run(0x4500508, {0x1084087, 0xc}, 0x1536188)
+	testing/testing.go:2268 +0x509 fp=0x4591ca0 sp=0x4591c38 pc=0xce39e9
+testing.runTests.func1(0x4500508)
+	testing/testing.go:2744 +0x43 fp=0x4591cc0 sp=0x4591ca0 pc=0xcea5e3
+testing.tRunner(0x4500508, 0x4433d54)
+	testing/testing.go:2195 +0xc2 fp=0x4591cec sp=0x4591cc0 pc=0xce3492
+testing.runTests({0x0, 0x0}, {0x108064e, 0x7}, 0x4524320, {0x155e130, 0x208, 0x208}, {0xc2c0ed75798e4cdc, 0x425b7a78c5, ...})
+	testing/testing.go:2742 +0x450 fp=0x4591d68 sp=0x4591cec pc=0xce5940
+testing.(*M).Run(0x454e2d0)
+	testing/testing.go:2602 +0x69c fp=0x4591ea8 sp=0x4591d68 pc=0xce449c
+runtime_test.TestMain(0x454e2d0)
+	runtime/crash_test.go:53 +0x110 fp=0x4591ef8 sp=0x4591ea8 pc=0xf5ca90
+main.main()
+	_testmain.go:1770 +0xe7 fp=0x4591f58 sp=0x4591ef8 pc=0x107ecc7
+runtime.main()
+	runtime/proc.go:302 +0x3d5 fp=0x4591ff0 sp=0x4591f58 pc=0xbf2905
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4591ff4 sp=0x4591ff0 pc=0xc38ed1
+
+goroutine 2 gp=0x4448508 m=nil [force gc (idle)]:
+runtime.gopark(0x15365e4, 0x1564490, 0xb, 0xa, 0x1)
+	runtime/proc.go:474 +0xfa fp=0x444bfdc sp=0x444bfc8 pc=0xc32f0a
+runtime.goparkunlock(...)
+	runtime/proc.go:480
+runtime.forcegchelper()
+	runtime/proc.go:387 +0xcf fp=0x444bff0 sp=0x444bfdc pc=0xbf2bcf
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x444bff4 sp=0x444bff0 pc=0xc38ed1
+created by runtime.init.6 in goroutine 1
+	runtime/proc.go:375 +0x21
+
+goroutine 18 gp=0x4488148 m=nil [GC sweep wait]:
+runtime.gopark(0x15365e4, 0x1564820, 0x8, 0x9, 0x1)
+	runtime/proc.go:474 +0xfa fp=0x4491fd0 sp=0x4491fbc pc=0xc32f0a
+runtime.goparkunlock(...)
+	runtime/proc.go:480
+runtime.bgsweep(0x448a000)
+	runtime/mgcsweep.go:324 +0x146 fp=0x4491fe8 sp=0x4491fd0 pc=0xbd8b46
+runtime.gcenable.gowrap1()
+	runtime/mgc.go:214 +0x1e fp=0x4491ff0 sp=0x4491fe8 pc=0xc26a9e
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4491ff4 sp=0x4491ff0 pc=0xc38ed1
+created by runtime.gcenable in goroutine 1
+	runtime/mgc.go:214 +0x75
+
+goroutine 19 gp=0x4488288 m=nil [GC scavenge wait]:
+runtime.gopark(0x15365e4, 0x15650a0, 0x9, 0xa, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4493fb8 sp=0x4493fa4 pc=0xc32f0a
+runtime.goparkunlock(...)
+	runtime/proc.go:480
+runtime.(*scavengerState).park(0x15650a0)
+	runtime/mgcscavenge.go:425 +0x5c fp=0x4493fcc sp=0x4493fb8 pc=0xbd61cc
+runtime.bgscavenge(0x448a000)
+	runtime/mgcscavenge.go:658 +0x6d fp=0x4493fe8 sp=0x4493fcc pc=0xbd683d
+runtime.gcenable.gowrap2()
+	runtime/mgc.go:215 +0x1e fp=0x4493ff0 sp=0x4493fe8 pc=0xc26a6e
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4493ff4 sp=0x4493ff0 pc=0xc38ed1
+created by runtime.gcenable in goroutine 1
+	runtime/mgc.go:215 +0xb5
+
+goroutine 34 gp=0x4500008 m=nil [GOMAXPROCS updater (idle)]:
+runtime.gopark(0x15365e4, 0x15647e0, 0xc, 0xa, 0x1)
+	runtime/proc.go:474 +0xfa fp=0x448dfac sp=0x448df98 pc=0xc32f0a
+runtime.goparkunlock(...)
+	runtime/proc.go:480
+runtime.updateMaxProcsGoroutine()
+	runtime/proc.go:7146 +0xef fp=0x448dff0 sp=0x448dfac pc=0xbffd3f
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x448dff4 sp=0x448dff0 pc=0xc38ed1
+created by runtime.defaultGOMAXPROCSUpdateEnable in goroutine 1
+	runtime/proc.go:7134 +0x3d
+
+goroutine 35 gp=0x4500148 m=nil [finalizer wait]:
+runtime.gopark(0x15363bc, 0x1588e20, 0xa, 0xa, 0x1)
+	runtime/proc.go:474 +0xfa fp=0x4629f8c sp=0x4629f78 pc=0xc32f0a
+runtime.runFinalizers()
+	runtime/mfinal.go:210 +0xf4 fp=0x4629ff0 sp=0x4629f8c pc=0xbc63e4
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4629ff4 sp=0x4629ff0 pc=0xc38ed1
+created by runtime.createfing in goroutine 1
+	runtime/mfinal.go:172 +0x5e
+
+goroutine 36 gp=0x45003c8 m=nil [cleanup wait]:
+runtime.gopark(0x15365e4, 0x1565260, 0x2e, 0xa, 0x1)
+	runtime/proc.go:474 +0xfa fp=0x4577fa0 sp=0x4577f8c pc=0xc32f0a
+runtime.goparkunlock(...)
+	runtime/proc.go:480
+runtime.(*cleanupQueue).dequeue(0x15651a0)
+	runtime/mcleanup.go:522 +0x10a fp=0x4577fc0 sp=0x4577fa0 pc=0xbc1f6a
+runtime.runCleanups()
+	runtime/mcleanup.go:718 +0x87 fp=0x4577ff0 sp=0x4577fc0 pc=0xbc2937
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4577ff4 sp=0x4577ff0 pc=0xc38ed1
+created by runtime.(*cleanupQueue).createGs in goroutine 1
+	runtime/mcleanup.go:672 +0xe2
+
+goroutine 25 gp=0x4500788 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x45033b8, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x444dc90 sp=0x444dc7c pc=0xc32f0a
+runtime.chanrecv(0x4503380, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x444dcd0 sp=0x444dc90 pc=0xbab4a9
+runtime.chanrecv1(0x4503380, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x444dce4 sp=0x444dcd0 pc=0xbab00c
+testing.(*T).Parallel(0x4448dc8)
+	testing/testing.go:1959 +0x253 fp=0x444dd30 sp=0x444dce4 pc=0xce30c3
+runtime_test.TestGcPacer(0x4448dc8)
+	runtime/mgcpacer_test.go:17 +0x30 fp=0x444dfb8 sp=0x444dd30 pc=0xfb18b0
+testing.tRunner(0x4448dc8, 0x1535c94)
+	testing/testing.go:2195 +0xc2 fp=0x444dfe4 sp=0x444dfb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x444dff0 sp=0x444dfe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x444dff4 sp=0x444dff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 1
+	testing/testing.go:2260 +0x4ea
+
+goroutine 39 gp=0x4500a08 m=nil [GC worker (idle)]:
+runtime.gopark(0x15363dc, 0x4542400, 0x1c, 0xa, 0x0)
+	runtime/proc.go:474 +0xfa fp=0x4579f98 sp=0x4579f84 pc=0xc32f0a
+runtime.gcBgMarkWorker(0x4503500)
+	runtime/mgc.go:1807 +0xe4 fp=0x4579fe8 sp=0x4579f98 pc=0xbc9d94
+runtime.gcBgMarkStartWorkers.gowrap1()
+	runtime/mgc.go:1711 +0x1e fp=0x4579ff0 sp=0x4579fe8 pc=0xc26fae
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4579ff4 sp=0x4579ff0 pc=0xc38ed1
+created by runtime.gcBgMarkStartWorkers in goroutine 38
+	runtime/mgc.go:1711 +0x115
+
+goroutine 40 gp=0x4500b48 m=nil [GC worker (idle)]:
+runtime.gopark(0x15363dc, 0x4542600, 0x1c, 0xa, 0x0)
+	runtime/proc.go:474 +0xfa fp=0x4573f98 sp=0x4573f84 pc=0xc32f0a
+runtime.gcBgMarkWorker(0x4503500)
+	runtime/mgc.go:1807 +0xe4 fp=0x4573fe8 sp=0x4573f98 pc=0xbc9d94
+runtime.gcBgMarkStartWorkers.gowrap1()
+	runtime/mgc.go:1711 +0x1e fp=0x4573ff0 sp=0x4573fe8 pc=0xc26fae
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4573ff4 sp=0x4573ff0 pc=0xc38ed1
+created by runtime.gcBgMarkStartWorkers in goroutine 38
+	runtime/mgc.go:1711 +0x115
+
+goroutine 41 gp=0x4500c88 m=nil [GC worker (idle)]:
+runtime.gopark(0x15363dc, 0x4542800, 0x1c, 0xa, 0x0)
+	runtime/proc.go:474 +0xfa fp=0x4575f98 sp=0x4575f84 pc=0xc32f0a
+runtime.gcBgMarkWorker(0x4503500)
+	runtime/mgc.go:1807 +0xe4 fp=0x4575fe8 sp=0x4575f98 pc=0xbc9d94
+runtime.gcBgMarkStartWorkers.gowrap1()
+	runtime/mgc.go:1711 +0x1e fp=0x4575ff0 sp=0x4575fe8 pc=0xc26fae
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4575ff4 sp=0x4575ff0 pc=0xc38ed1
+created by runtime.gcBgMarkStartWorkers in goroutine 38
+	runtime/mgc.go:1711 +0x115
+
+goroutine 42 gp=0x4500dc8 m=nil [GC worker (idle)]:
+runtime.gopark(0x15363dc, 0x4542a00, 0x1c, 0xa, 0x0)
+	runtime/proc.go:474 +0xfa fp=0x4595f98 sp=0x4595f84 pc=0xc32f0a
+runtime.gcBgMarkWorker(0x4503500)
+	runtime/mgc.go:1807 +0xe4 fp=0x4595fe8 sp=0x4595f98 pc=0xbc9d94
+runtime.gcBgMarkStartWorkers.gowrap1()
+	runtime/mgc.go:1711 +0x1e fp=0x4595ff0 sp=0x4595fe8 pc=0xc26fae
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4595ff4 sp=0x4595ff0 pc=0xc38ed1
+created by runtime.gcBgMarkStartWorkers in goroutine 38
+	runtime/mgc.go:1711 +0x115
+
+goroutine 100194 gp=0x4448b48 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x45033b8, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4463f00 sp=0x4463eec pc=0xc32f0a
+runtime.chanrecv(0x4503380, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4463f40 sp=0x4463f00 pc=0xbab4a9
+runtime.chanrecv1(0x4503380, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x4463f54 sp=0x4463f40 pc=0xbab00c
+testing.(*T).Parallel(0x44492c8)
+	testing/testing.go:1959 +0x253 fp=0x4463fa0 sp=0x4463f54 pc=0xce30c3
+runtime_test.TestStackGrowthCallback(0x44492c8)
+	runtime/stack_test.go:185 +0x23 fp=0x4463fb8 sp=0x4463fa0 pc=0xfef3a3
+testing.tRunner(0x44492c8, 0x153611c)
+	testing/testing.go:2195 +0xc2 fp=0x4463fe4 sp=0x4463fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x4463ff0 sp=0x4463fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4463ff4 sp=0x4463ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 1
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100221 gp=0x4488b48 m=9 mp=0x4400008 [syscall]:
+runtime.cgocall(0xba5420, 0x44001ec)
+	runtime/cgocall.go:167 +0x64 fp=0x44a3de0 sp=0x44a3dac pc=0xc2fb34
+syscall.syscalln(0x76a24ff0, 0x3, {0x44a3e30, 0x3, 0x3})
+	runtime/syscall_windows.go:427 +0x57 fp=0x44a3df0 sp=0x44a3de0 pc=0xc36777
+syscall.SyscallN(0x76a24ff0, {0x44a3e30, 0x3, 0x3})
+	syscall/dll_windows.go:99 +0x2b fp=0x44a3e14 sp=0x44a3df0 pc=0xc45e7b
+syscall.loadlibrary(0x45da000)
+	syscall/dll_windows.go:114 +0x69 fp=0x44a3e48 sp=0x44a3e14 pc=0xc51309
+syscall.LoadDLL({0x447e640, 0x4d})
+	syscall/dll_windows.go:164 +0xb0 fp=0x44a3e90 sp=0x44a3e48 pc=0xc45f50
+syscall.MustLoadDLL(...)
+	syscall/dll_windows.go:182
+runtime_test.TestSyscallN.func1(0x4501188)
+	runtime/syscall_windows_test.go:816 +0x7a5 fp=0x44a3fb8 sp=0x44a3e90 pc=0x1031e55
+testing.tRunner(0x4501188, 0x485f890)
+	testing/testing.go:2195 +0xc2 fp=0x44a3fe4 sp=0x44a3fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x44a3ff0 sp=0x44a3fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x44a3ff4 sp=0x44a3ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100218 gp=0x4489cc8 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4465de0 sp=0x4465dcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4465e20 sp=0x4465de0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x4465e34 sp=0x4465e20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x4465e44 sp=0x4465e34 pc=0xce3c20
+testing.(*T).Parallel(0x4489908)
+	testing/testing.go:1960 +0x265 fp=0x4465e90 sp=0x4465e44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x4489908)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x4465fb8 sp=0x4465e90 pc=0x10316ff
+testing.tRunner(0x4489908, 0x485f800)
+	testing/testing.go:2195 +0xc2 fp=0x4465fe4 sp=0x4465fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x4465ff0 sp=0x4465fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4465ff4 sp=0x4465ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100220 gp=0x4606288 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4611de0 sp=0x4611dcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4611e20 sp=0x4611de0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x4611e34 sp=0x4611e20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x4611e44 sp=0x4611e34 pc=0xce3c20
+testing.(*T).Parallel(0x4489b88)
+	testing/testing.go:1960 +0x265 fp=0x4611e90 sp=0x4611e44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x4489b88)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x4611fb8 sp=0x4611e90 pc=0x10316ff
+testing.tRunner(0x4489b88, 0x485f860)
+	testing/testing.go:2195 +0xc2 fp=0x4611fe4 sp=0x4611fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x4611ff0 sp=0x4611fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4611ff4 sp=0x4611ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100227 gp=0x458b688 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x45bbde0 sp=0x45bbdcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x45bbe20 sp=0x45bbde0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x45bbe34 sp=0x45bbe20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x45bbe44 sp=0x45bbe34 pc=0xce3c20
+testing.(*T).Parallel(0x4501908)
+	testing/testing.go:1960 +0x265 fp=0x45bbe90 sp=0x45bbe44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x4501908)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x45bbfb8 sp=0x45bbe90 pc=0x10316ff
+testing.tRunner(0x4501908, 0x485f9b0)
+	testing/testing.go:2195 +0xc2 fp=0x45bbfe4 sp=0x45bbfb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x45bbff0 sp=0x45bbfe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x45bbff4 sp=0x45bbff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100214 gp=0x458b7c8 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x45bdde0 sp=0x45bddcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x45bde20 sp=0x45bdde0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x45bde34 sp=0x45bde20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x45bde44 sp=0x45bde34 pc=0xce3c20
+testing.(*T).Parallel(0x44892c8)
+	testing/testing.go:1960 +0x265 fp=0x45bde90 sp=0x45bde44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x44892c8)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x45bdfb8 sp=0x45bde90 pc=0x10316ff
+testing.tRunner(0x44892c8, 0x485f740)
+	testing/testing.go:2195 +0xc2 fp=0x45bdfe4 sp=0x45bdfb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x45bdff0 sp=0x45bdfe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x45bdff4 sp=0x45bdff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100226 gp=0x458be08 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x45cfde0 sp=0x45cfdcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x45cfe20 sp=0x45cfde0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x45cfe34 sp=0x45cfe20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x45cfe44 sp=0x45cfe34 pc=0xce3c20
+testing.(*T).Parallel(0x45017c8)
+	testing/testing.go:1960 +0x265 fp=0x45cfe90 sp=0x45cfe44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x45017c8)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x45cffb8 sp=0x45cfe90 pc=0x10316ff
+testing.tRunner(0x45017c8, 0x485f980)
+	testing/testing.go:2195 +0xc2 fp=0x45cffe4 sp=0x45cffb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x45cfff0 sp=0x45cffe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x45cfff4 sp=0x45cfff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100213 gp=0x458c288 m=0 mp=0x1565ba0 [syscall]:
+runtime.cgocall(0xba5420, 0x1565d84)
+	runtime/cgocall.go:167 +0x64 fp=0x45cdde0 sp=0x45cddac pc=0xc2fb34
+syscall.syscalln(0x76a24ff0, 0x3, {0x45cde30, 0x3, 0x3})
+	runtime/syscall_windows.go:427 +0x57 fp=0x45cddf0 sp=0x45cdde0 pc=0xc36777
+syscall.SyscallN(0x76a24ff0, {0x45cde30, 0x3, 0x3})
+	syscall/dll_windows.go:99 +0x2b fp=0x45cde14 sp=0x45cddf0 pc=0xc45e7b
+syscall.loadlibrary(0x490a140)
+	syscall/dll_windows.go:114 +0x69 fp=0x45cde48 sp=0x45cde14 pc=0xc51309
+syscall.LoadDLL({0x47ee780, 0x4e})
+	syscall/dll_windows.go:164 +0xb0 fp=0x45cde90 sp=0x45cde48 pc=0xc45f50
+syscall.MustLoadDLL(...)
+	syscall/dll_windows.go:182
+runtime_test.TestSyscallN.func1(0x4449e08)
+	runtime/syscall_windows_test.go:816 +0x7a5 fp=0x45cdfb8 sp=0x45cde90 pc=0x1031e55
+testing.tRunner(0x4449e08, 0x485f710)
+	testing/testing.go:2195 +0xc2 fp=0x45cdfe4 sp=0x45cdfb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x45cdff0 sp=0x45cdfe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x45cdff4 sp=0x45cdff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100216 gp=0x458cdc8 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x45ebde0 sp=0x45ebdcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x45ebe20 sp=0x45ebde0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x45ebe34 sp=0x45ebe20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x45ebe44 sp=0x45ebe34 pc=0xce3c20
+testing.(*T).Parallel(0x4489688)
+	testing/testing.go:1960 +0x265 fp=0x45ebe90 sp=0x45ebe44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x4489688)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x45ebfb8 sp=0x45ebe90 pc=0x10316ff
+testing.tRunner(0x4489688, 0x485f7a0)
+	testing/testing.go:2195 +0xc2 fp=0x45ebfe4 sp=0x45ebfb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x45ebff0 sp=0x45ebfe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x45ebff4 sp=0x45ebff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100222 gp=0x4606788 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x461dde0 sp=0x461ddcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x461de20 sp=0x461dde0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x461de34 sp=0x461de20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x461de44 sp=0x461de34 pc=0xce3c20
+testing.(*T).Parallel(0x45012c8)
+	testing/testing.go:1960 +0x265 fp=0x461de90 sp=0x461de44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x45012c8)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x461dfb8 sp=0x461de90 pc=0x10316ff
+testing.tRunner(0x45012c8, 0x485f8c0)
+	testing/testing.go:2195 +0xc2 fp=0x461dfe4 sp=0x461dfb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x461dff0 sp=0x461dfe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x461dff4 sp=0x461dff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100217 gp=0x4606f08 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4631de0 sp=0x4631dcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4631e20 sp=0x4631de0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x4631e34 sp=0x4631e20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x4631e44 sp=0x4631e34 pc=0xce3c20
+testing.(*T).Parallel(0x44897c8)
+	testing/testing.go:1960 +0x265 fp=0x4631e90 sp=0x4631e44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x44897c8)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x4631fb8 sp=0x4631e90 pc=0x10316ff
+testing.tRunner(0x44897c8, 0x485f7d0)
+	testing/testing.go:2195 +0xc2 fp=0x4631fe4 sp=0x4631fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x4631ff0 sp=0x4631fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4631ff4 sp=0x4631ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100212 gp=0x464e288 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4550d58, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4791ea0 sp=0x4791e8c pc=0xc32f0a
+runtime.chanrecv(0x4550d20, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4791ee0 sp=0x4791ea0 pc=0xbab4a9
+runtime.chanrecv1(0x4550d20, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x4791ef4 sp=0x4791ee0 pc=0xbab00c
+testing.tRunner.func1()
+	testing/testing.go:2144 +0x4d4 fp=0x4791fb8 sp=0x4791ef4 pc=0xce9d94
+testing.tRunner(0x4449cc8, 0x1536188)
+	testing/testing.go:2201 +0xf8 fp=0x4791fe4 sp=0x4791fb8 pc=0xce34c8
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x4791ff0 sp=0x4791fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4791ff4 sp=0x4791ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 1
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100219 gp=0x464e788 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4659de0 sp=0x4659dcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4659e20 sp=0x4659de0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x4659e34 sp=0x4659e20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x4659e44 sp=0x4659e34 pc=0xce3c20
+testing.(*T).Parallel(0x4489a48)
+	testing/testing.go:1960 +0x265 fp=0x4659e90 sp=0x4659e44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x4489a48)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x4659fb8 sp=0x4659e90 pc=0x10316ff
+testing.tRunner(0x4489a48, 0x485f830)
+	testing/testing.go:2195 +0xc2 fp=0x4659fe4 sp=0x4659fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x4659ff0 sp=0x4659fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4659ff4 sp=0x4659ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100224 gp=0x464f188 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4669de0 sp=0x4669dcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4669e20 sp=0x4669de0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x4669e34 sp=0x4669e20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x4669e44 sp=0x4669e34 pc=0xce3c20
+testing.(*T).Parallel(0x4501548)
+	testing/testing.go:1960 +0x265 fp=0x4669e90 sp=0x4669e44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x4501548)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x4669fb8 sp=0x4669e90 pc=0x10316ff
+testing.tRunner(0x4501548, 0x485f920)
+	testing/testing.go:2195 +0xc2 fp=0x4669fe4 sp=0x4669fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x4669ff0 sp=0x4669fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4669ff4 sp=0x4669ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100215 gp=0x4788648 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x478fde0 sp=0x478fdcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x478fe20 sp=0x478fde0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x478fe34 sp=0x478fe20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x478fe44 sp=0x478fe34 pc=0xce3c20
+testing.(*T).Parallel(0x4489408)
+	testing/testing.go:1960 +0x265 fp=0x478fe90 sp=0x478fe44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x4489408)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x478ffb8 sp=0x478fe90 pc=0x10316ff
+testing.tRunner(0x4489408, 0x485f770)
+	testing/testing.go:2195 +0xc2 fp=0x478ffe4 sp=0x478ffb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x478fff0 sp=0x478ffe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x478fff4 sp=0x478fff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100225 gp=0x4788c88 m=7 mp=0x4481008 [syscall]:
+runtime.cgocall(0xba5420, 0x44811ec)
+	runtime/cgocall.go:167 +0x64 fp=0x47a1de0 sp=0x47a1dac pc=0xc2fb34
+syscall.syscalln(0x76a24ff0, 0x3, {0x47a1e30, 0x3, 0x3})
+	runtime/syscall_windows.go:427 +0x57 fp=0x47a1df0 sp=0x47a1de0 pc=0xc36777
+syscall.SyscallN(0x76a24ff0, {0x47a1e30, 0x3, 0x3})
+	syscall/dll_windows.go:99 +0x2b fp=0x47a1e14 sp=0x47a1df0 pc=0xc45e7b
+syscall.loadlibrary(0x4632000)
+	syscall/dll_windows.go:114 +0x69 fp=0x47a1e48 sp=0x47a1e14 pc=0xc51309
+syscall.LoadDLL({0x4416af0, 0x4e})
+	syscall/dll_windows.go:164 +0xb0 fp=0x47a1e90 sp=0x47a1e48 pc=0xc45f50
+syscall.MustLoadDLL(...)
+	syscall/dll_windows.go:182
+runtime_test.TestSyscallN.func1(0x4501688)
+	runtime/syscall_windows_test.go:816 +0x7a5 fp=0x47a1fb8 sp=0x47a1e90 pc=0x1031e55
+testing.tRunner(0x4501688, 0x485f950)
+	testing/testing.go:2195 +0xc2 fp=0x47a1fe4 sp=0x47a1fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x47a1ff0 sp=0x47a1fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x47a1ff4 sp=0x47a1ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea
+
+goroutine 100223 gp=0x4788dc8 m=nil [chan receive]:
+runtime.gopark(0x153636c, 0x4503378, 0x13, 0x7, 0x2)
+	runtime/proc.go:474 +0xfa fp=0x4793de0 sp=0x4793dcc pc=0xc32f0a
+runtime.chanrecv(0x4503340, 0x0, 0x1)
+	runtime/chan.go:667 +0x469 fp=0x4793e20 sp=0x4793de0 pc=0xbab4a9
+runtime.chanrecv1(0x4503340, 0x0)
+	runtime/chan.go:509 +0x1c fp=0x4793e34 sp=0x4793e20 pc=0xbab00c
+testing.(*testState).waitParallel(0x453f780)
+	testing/testing.go:2379 +0x70 fp=0x4793e44 sp=0x4793e34 pc=0xce3c20
+testing.(*T).Parallel(0x4501408)
+	testing/testing.go:1960 +0x265 fp=0x4793e90 sp=0x4793e44 pc=0xce30d5
+runtime_test.TestSyscallN.func1(0x4501408)
+	runtime/syscall_windows_test.go:784 +0x4f fp=0x4793fb8 sp=0x4793e90 pc=0x10316ff
+testing.tRunner(0x4501408, 0x485f8f0)
+	testing/testing.go:2195 +0xc2 fp=0x4793fe4 sp=0x4793fb8 pc=0xce3492
+testing.(*T).Run.gowrap1()
+	testing/testing.go:2260 +0x25 fp=0x4793ff0 sp=0x4793fe4 pc=0xcea355
+runtime.goexit({})
+	runtime/asm_386.s:939 +0x1 fp=0x4793ff4 sp=0x4793ff0 pc=0xc38ed1
+created by testing.(*T).Run in goroutine 100212
+	testing/testing.go:2260 +0x4ea

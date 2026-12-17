@@ -1,0 +1,38 @@
+=== RUN   TestReadError
+=== RUN   TestReadError/ErrNotPollable
+    error_test.go:20: not supported on windows
+--- PASS: TestReadError (0.00s)
+    --- SKIP: TestReadError/ErrNotPollable (0.00s)
+=== RUN   TestMutexLock
+--- PASS: TestMutexLock (0.00s)
+=== RUN   TestMutexClose
+--- PASS: TestMutexClose (0.00s)
+=== RUN   TestMutexCloseUnblock
+--- PASS: TestMutexCloseUnblock (0.00s)
+=== RUN   TestMutexPanic
+--- PASS: TestMutexPanic (0.00s)
+=== RUN   TestMutexOverflowPanic
+--- PASS: TestMutexOverflowPanic (0.02s)
+=== RUN   TestMutexStress
+--- PASS: TestMutexStress (0.01s)
+=== RUN   TestEOFError
+--- PASS: TestEOFError (0.00s)
+=== RUN   TestWSASocketConflict
+=== PAUSE TestWSASocketConflict
+=== RUN   TestFileSkipsCompletionPortOnSuccess
+=== PAUSE TestFileSkipsCompletionPortOnSuccess
+=== RUN   TestSocketSkipsCompletionPortOnSuccess
+=== PAUSE TestSocketSkipsCompletionPortOnSuccess
+=== RUN   TestRead
+=== RUN   TestRead/SpecialFile
+--- PASS: TestRead (0.00s)
+    --- PASS: TestRead/SpecialFile (0.00s)
+=== RUN   TestConsume
+--- PASS: TestConsume (0.00s)
+=== CONT  TestWSASocketConflict
+=== CONT  TestSocketSkipsCompletionPortOnSuccess
+=== CONT  TestFileSkipsCompletionPortOnSuccess
+--- PASS: TestFileSkipsCompletionPortOnSuccess (0.00s)
+--- PASS: TestSocketSkipsCompletionPortOnSuccess (0.04s)
+--- PASS: TestWSASocketConflict (0.04s)
+PASS

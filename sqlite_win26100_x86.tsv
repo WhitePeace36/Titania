@@ -1,0 +1,80 @@
+#upstream-oracle v1 suite=sqlite arch=x86 os=10.0.26100
+sqlite.speedtest1.100	PASS	-	-	-
+sqlite.speedtest1.110	PASS	-	-	-
+sqlite.speedtest1.120	PASS	-	-	-
+sqlite.speedtest1.130	PASS	-	-	-
+sqlite.speedtest1.140	PASS	-	-	-
+sqlite.speedtest1.142	PASS	-	-	-
+sqlite.speedtest1.145	PASS	-	-	-
+sqlite.speedtest1.150	PASS	-	-	-
+sqlite.speedtest1.160	PASS	-	-	-
+sqlite.speedtest1.161	PASS	-	-	-
+sqlite.speedtest1.170	PASS	-	-	-
+sqlite.speedtest1.180	PASS	-	-	-
+sqlite.speedtest1.190	PASS	-	-	-
+sqlite.speedtest1.200	PASS	-	-	-
+sqlite.speedtest1.210	PASS	-	-	-
+sqlite.speedtest1.230	PASS	-	-	-
+sqlite.speedtest1.240	PASS	-	-	-
+sqlite.speedtest1.250	PASS	-	-	-
+sqlite.speedtest1.260	PASS	-	-	-
+sqlite.speedtest1.270	PASS	-	-	-
+sqlite.speedtest1.280	PASS	-	-	-
+sqlite.speedtest1.290	PASS	-	-	-
+sqlite.speedtest1.300	PASS	-	-	-
+sqlite.speedtest1.310	PASS	-	-	-
+sqlite.speedtest1.320	PASS	-	-	-
+sqlite.speedtest1.400	PASS	-	-	-
+sqlite.speedtest1.410	PASS	-	-	-
+sqlite.speedtest1.500	PASS	-	-	-
+sqlite.speedtest1.510	PASS	-	-	-
+sqlite.speedtest1.520	PASS	-	-	-
+sqlite.speedtest1.980	PASS	-	-	-
+sqlite.speedtest1.990	PASS	-	-	-
+sqlite.speedtest1.verify	PASS	-	-	11511920 24ee7d7b1a672ca99d80b93c6241a122cba2a0fc2014c930
+sqlite.speedtest1.@exit	PASS	-	-	-
+sqlite.speedtest1-wal.100	PASS	-	-	-
+sqlite.speedtest1-wal.110	PASS	-	-	-
+sqlite.speedtest1-wal.120	PASS	-	-	-
+sqlite.speedtest1-wal.130	PASS	-	-	-
+sqlite.speedtest1-wal.140	PASS	-	-	-
+sqlite.speedtest1-wal.142	PASS	-	-	-
+sqlite.speedtest1-wal.145	PASS	-	-	-
+sqlite.speedtest1-wal.150	PASS	-	-	-
+sqlite.speedtest1-wal.160	PASS	-	-	-
+sqlite.speedtest1-wal.161	PASS	-	-	-
+sqlite.speedtest1-wal.170	PASS	-	-	-
+sqlite.speedtest1-wal.180	PASS	-	-	-
+sqlite.speedtest1-wal.190	PASS	-	-	-
+sqlite.speedtest1-wal.200	PASS	-	-	-
+sqlite.speedtest1-wal.210	PASS	-	-	-
+sqlite.speedtest1-wal.230	PASS	-	-	-
+sqlite.speedtest1-wal.240	PASS	-	-	-
+sqlite.speedtest1-wal.250	PASS	-	-	-
+sqlite.speedtest1-wal.260	PASS	-	-	-
+sqlite.speedtest1-wal.270	PASS	-	-	-
+sqlite.speedtest1-wal.280	PASS	-	-	-
+sqlite.speedtest1-wal.290	PASS	-	-	-
+sqlite.speedtest1-wal.300	PASS	-	-	-
+sqlite.speedtest1-wal.310	PASS	-	-	-
+sqlite.speedtest1-wal.320	PASS	-	-	-
+sqlite.speedtest1-wal.400	PASS	-	-	-
+sqlite.speedtest1-wal.410	PASS	-	-	-
+sqlite.speedtest1-wal.500	PASS	-	-	-
+sqlite.speedtest1-wal.510	PASS	-	-	-
+sqlite.speedtest1-wal.520	PASS	-	-	-
+sqlite.speedtest1-wal.980	PASS	-	-	-
+sqlite.speedtest1-wal.990	PASS	-	-	-
+sqlite.speedtest1-wal.verify	PASS	-	-	11511920 24ee7d7b1a672ca99d80b93c6241a122cba2a0fc2014c930
+sqlite.speedtest1-wal.@exit	PASS	-	-	-
+sqlite.vfs.wal.multiproc_insert	PASS	-	-	rows=400 distinct=400 integrity=ok
+sqlite.vfs.wal.snapshot_isolation	PASS	-	-	writer=0 before=400 during=400 after=401
+sqlite.vfs.wal.checkpoint_truncate	PASS	-	-	busy=0 log=0 checkpointed=0 wal_size=0
+sqlite.vfs.rollback.multiproc_insert	PASS	-	-	rows=400 distinct=400 integrity=ok
+sqlite.vfs.rollback.exclusive_busy	PASS	-	-	locked=5 unlocked=0
+sqlite.vfs.rollback.shared_blocks_writer	PASS	-	-	reading=5 idle=0
+sqlite.vfs.@exit	PASS	-	-	-
+sqlite.mptest.config01	PASS	-	-	0 tests
+sqlite.mptest.config02	PASS	-	-	627 tests
+sqlite.mptest.crash01	PASS	-	-	94 tests
+sqlite.mptest.multiwrite01	PASS	-	-	81 tests

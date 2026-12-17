@@ -1,0 +1,258 @@
+=== RUN   TestEscapeArg
+--- PASS: TestEscapeArg (0.00s)
+=== RUN   TestEnvBlockSorted
+--- PASS: TestEnvBlockSorted (0.00s)
+=== RUN   TestChangingProcessParent
+--- PASS: TestChangingProcessParent (0.02s)
+=== RUN   TestEnv
+--- PASS: TestEnv (0.00s)
+=== RUN   TestExecErrPermutedFds
+--- PASS: TestExecErrPermutedFds (0.00s)
+=== RUN   TestGettimeofday
+--- PASS: TestGettimeofday (0.00s)
+=== RUN   TestOpen
+=== PAUSE TestOpen
+=== RUN   TestComputerName
+--- PASS: TestComputerName (0.00s)
+=== RUN   TestWin32finddata
+--- PASS: TestWin32finddata (0.00s)
+=== RUN   TestTOKEN_ALL_ACCESS
+--- PASS: TestTOKEN_ALL_ACCESS (0.00s)
+=== RUN   TestStdioAreInheritable
+--- PASS: TestStdioAreInheritable (8.07s)
+=== RUN   TestGetwd_DoesNotPanicWhenPathIsLong
+--- PASS: TestGetwd_DoesNotPanicWhenPathIsLong (0.00s)
+=== RUN   TestGetStartupInfo
+--- PASS: TestGetStartupInfo (0.00s)
+=== RUN   TestSyscallAllocations
+=== RUN   TestSyscallAllocations/SyscallN
+=== RUN   TestSyscallAllocations/Syscall
+--- PASS: TestSyscallAllocations (0.00s)
+    --- PASS: TestSyscallAllocations/SyscallN (0.00s)
+    --- PASS: TestSyscallAllocations/Syscall (0.00s)
+=== RUN   TestWTF16Rountrip
+=== RUN   TestWTF16Rountrip/00
+=== RUN   TestWTF16Rountrip/5C
+=== RUN   TestWTF16Rountrip/7F
+=== RUN   TestWTF16Rountrip/C280
+=== RUN   TestWTF16Rountrip/D78A
+=== RUN   TestWTF16Rountrip/DFBF
+=== RUN   TestWTF16Rountrip/E0A080
+=== RUN   TestWTF16Rountrip/E2B0BC
+=== RUN   TestWTF16Rountrip/EFBFBF
+=== RUN   TestWTF16Rountrip/EDA080
+=== RUN   TestWTF16Rountrip/EDA080EDA080
+=== RUN   TestWTF16Rountrip/EDA0800A
+=== RUN   TestWTF16Rountrip/EDA080F09D8C86EDA080
+=== RUN   TestWTF16Rountrip/EDA6AF
+=== RUN   TestWTF16Rountrip/EDAFBF
+=== RUN   TestWTF16Rountrip/EDB080
+=== RUN   TestWTF16Rountrip/EDB080EDB080
+=== RUN   TestWTF16Rountrip/EDB0800A
+=== RUN   TestWTF16Rountrip/EDB080F09D8C86EDB080
+=== RUN   TestWTF16Rountrip/EDBBAE
+=== RUN   TestWTF16Rountrip/EDBFBF
+=== RUN   TestWTF16Rountrip/F0908080
+=== RUN   TestWTF16Rountrip/F09D8C86
+=== RUN   TestWTF16Rountrip/F48FBFBF
+--- PASS: TestWTF16Rountrip (0.00s)
+    --- PASS: TestWTF16Rountrip/00 (0.00s)
+    --- PASS: TestWTF16Rountrip/5C (0.00s)
+    --- PASS: TestWTF16Rountrip/7F (0.00s)
+    --- PASS: TestWTF16Rountrip/C280 (0.00s)
+    --- PASS: TestWTF16Rountrip/D78A (0.00s)
+    --- PASS: TestWTF16Rountrip/DFBF (0.00s)
+    --- PASS: TestWTF16Rountrip/E0A080 (0.00s)
+    --- PASS: TestWTF16Rountrip/E2B0BC (0.00s)
+    --- PASS: TestWTF16Rountrip/EFBFBF (0.00s)
+    --- PASS: TestWTF16Rountrip/EDA080 (0.00s)
+    --- PASS: TestWTF16Rountrip/EDA080EDA080 (0.00s)
+    --- PASS: TestWTF16Rountrip/EDA0800A (0.00s)
+    --- PASS: TestWTF16Rountrip/EDA080F09D8C86EDA080 (0.00s)
+    --- PASS: TestWTF16Rountrip/EDA6AF (0.00s)
+    --- PASS: TestWTF16Rountrip/EDAFBF (0.00s)
+    --- PASS: TestWTF16Rountrip/EDB080 (0.00s)
+    --- PASS: TestWTF16Rountrip/EDB080EDB080 (0.00s)
+    --- PASS: TestWTF16Rountrip/EDB0800A (0.00s)
+    --- PASS: TestWTF16Rountrip/EDB080F09D8C86EDB080 (0.00s)
+    --- PASS: TestWTF16Rountrip/EDBBAE (0.00s)
+    --- PASS: TestWTF16Rountrip/EDBFBF (0.00s)
+    --- PASS: TestWTF16Rountrip/F0908080 (0.00s)
+    --- PASS: TestWTF16Rountrip/F09D8C86 (0.00s)
+    --- PASS: TestWTF16Rountrip/F48FBFBF (0.00s)
+=== RUN   TestWTF16Golden
+=== RUN   TestWTF16Golden/00
+=== RUN   TestWTF16Golden/5C
+=== RUN   TestWTF16Golden/7F
+=== RUN   TestWTF16Golden/C280
+=== RUN   TestWTF16Golden/D78A
+=== RUN   TestWTF16Golden/DFBF
+=== RUN   TestWTF16Golden/E0A080
+=== RUN   TestWTF16Golden/E2B0BC
+=== RUN   TestWTF16Golden/EFBFBF
+=== RUN   TestWTF16Golden/EDA080
+=== RUN   TestWTF16Golden/EDA080EDA080
+=== RUN   TestWTF16Golden/EDA0800A
+=== RUN   TestWTF16Golden/EDA080F09D8C86EDA080
+=== RUN   TestWTF16Golden/EDA6AF
+=== RUN   TestWTF16Golden/EDAFBF
+=== RUN   TestWTF16Golden/EDB080
+=== RUN   TestWTF16Golden/EDB080EDB080
+=== RUN   TestWTF16Golden/EDB0800A
+=== RUN   TestWTF16Golden/EDB080F09D8C86EDB080
+=== RUN   TestWTF16Golden/EDBBAE
+=== RUN   TestWTF16Golden/EDBFBF
+=== RUN   TestWTF16Golden/F0908080
+=== RUN   TestWTF16Golden/F09D8C86
+=== RUN   TestWTF16Golden/F48FBFBF
+--- PASS: TestWTF16Golden (0.00s)
+    --- PASS: TestWTF16Golden/00 (0.00s)
+    --- PASS: TestWTF16Golden/5C (0.00s)
+    --- PASS: TestWTF16Golden/7F (0.00s)
+    --- PASS: TestWTF16Golden/C280 (0.00s)
+    --- PASS: TestWTF16Golden/D78A (0.00s)
+    --- PASS: TestWTF16Golden/DFBF (0.00s)
+    --- PASS: TestWTF16Golden/E0A080 (0.00s)
+    --- PASS: TestWTF16Golden/E2B0BC (0.00s)
+    --- PASS: TestWTF16Golden/EFBFBF (0.00s)
+    --- PASS: TestWTF16Golden/EDA080 (0.00s)
+    --- PASS: TestWTF16Golden/EDA080EDA080 (0.00s)
+    --- PASS: TestWTF16Golden/EDA0800A (0.00s)
+    --- PASS: TestWTF16Golden/EDA080F09D8C86EDA080 (0.00s)
+    --- PASS: TestWTF16Golden/EDA6AF (0.00s)
+    --- PASS: TestWTF16Golden/EDAFBF (0.00s)
+    --- PASS: TestWTF16Golden/EDB080 (0.00s)
+    --- PASS: TestWTF16Golden/EDB080EDB080 (0.00s)
+    --- PASS: TestWTF16Golden/EDB0800A (0.00s)
+    --- PASS: TestWTF16Golden/EDB080F09D8C86EDB080 (0.00s)
+    --- PASS: TestWTF16Golden/EDBBAE (0.00s)
+    --- PASS: TestWTF16Golden/EDBFBF (0.00s)
+    --- PASS: TestWTF16Golden/F0908080 (0.00s)
+    --- PASS: TestWTF16Golden/F09D8C86 (0.00s)
+    --- PASS: TestWTF16Golden/F48FBFBF (0.00s)
+=== CONT  TestOpen
+--- PASS: TestOpen (0.00s)
+=== RUN   FuzzUTF16FromString
+=== RUN   FuzzUTF16FromString/seed#0
+    syscall_windows_test.go:293: UTF16FromString("hi") = [0068 0069 0000]
+=== RUN   FuzzUTF16FromString/seed#1
+    syscall_windows_test.go:293: UTF16FromString("â") = [00e2 0000]
+=== RUN   FuzzUTF16FromString/seed#2
+    syscall_windows_test.go:293: UTF16FromString("ねこ") = [306d 3053 0000]
+=== RUN   FuzzUTF16FromString/seed#3
+    syscall_windows_test.go:293: UTF16FromString("😃") = [d83d de03 0000]
+=== RUN   FuzzUTF16FromString/seed#4
+    syscall_windows_test.go:293: UTF16FromString("\x90") = [fffd 0000]
+=== RUN   FuzzUTF16FromString/seed#5
+    syscall_windows_test.go:293: UTF16FromString("\xe3\x81") = [fffd fffd 0000]
+=== RUN   FuzzUTF16FromString/seed#6
+    syscall_windows_test.go:293: UTF16FromString("\xe3\xc1\x81") = [fffd fffd fffd 0000]
+--- PASS: FuzzUTF16FromString (0.00s)
+    --- PASS: FuzzUTF16FromString/seed#0 (0.00s)
+    --- PASS: FuzzUTF16FromString/seed#1 (0.00s)
+    --- PASS: FuzzUTF16FromString/seed#2 (0.00s)
+    --- PASS: FuzzUTF16FromString/seed#3 (0.00s)
+    --- PASS: FuzzUTF16FromString/seed#4 (0.00s)
+    --- PASS: FuzzUTF16FromString/seed#5 (0.00s)
+    --- PASS: FuzzUTF16FromString/seed#6 (0.00s)
+=== RUN   FuzzEncodeWTF16
+=== RUN   FuzzEncodeWTF16/seed#0
+=== RUN   FuzzEncodeWTF16/seed#1
+=== RUN   FuzzEncodeWTF16/seed#2
+=== RUN   FuzzEncodeWTF16/seed#3
+=== RUN   FuzzEncodeWTF16/seed#4
+=== RUN   FuzzEncodeWTF16/seed#5
+=== RUN   FuzzEncodeWTF16/seed#6
+=== RUN   FuzzEncodeWTF16/seed#7
+=== RUN   FuzzEncodeWTF16/seed#8
+=== RUN   FuzzEncodeWTF16/seed#9
+=== RUN   FuzzEncodeWTF16/seed#10
+=== RUN   FuzzEncodeWTF16/seed#11
+=== RUN   FuzzEncodeWTF16/seed#12
+=== RUN   FuzzEncodeWTF16/seed#13
+=== RUN   FuzzEncodeWTF16/seed#14
+=== RUN   FuzzEncodeWTF16/seed#15
+=== RUN   FuzzEncodeWTF16/seed#16
+=== RUN   FuzzEncodeWTF16/seed#17
+=== RUN   FuzzEncodeWTF16/seed#18
+=== RUN   FuzzEncodeWTF16/seed#19
+=== RUN   FuzzEncodeWTF16/seed#20
+=== RUN   FuzzEncodeWTF16/seed#21
+=== RUN   FuzzEncodeWTF16/seed#22
+=== RUN   FuzzEncodeWTF16/seed#23
+--- PASS: FuzzEncodeWTF16 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#0 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#1 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#2 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#3 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#4 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#5 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#6 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#7 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#8 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#9 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#10 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#11 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#12 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#13 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#14 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#15 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#16 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#17 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#18 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#19 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#20 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#21 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#22 (0.00s)
+    --- PASS: FuzzEncodeWTF16/seed#23 (0.00s)
+=== RUN   FuzzDecodeWTF16
+=== RUN   FuzzDecodeWTF16/seed#0
+=== RUN   FuzzDecodeWTF16/seed#1
+=== RUN   FuzzDecodeWTF16/seed#2
+=== RUN   FuzzDecodeWTF16/seed#3
+=== RUN   FuzzDecodeWTF16/seed#4
+=== RUN   FuzzDecodeWTF16/seed#5
+=== RUN   FuzzDecodeWTF16/seed#6
+=== RUN   FuzzDecodeWTF16/seed#7
+=== RUN   FuzzDecodeWTF16/seed#8
+=== RUN   FuzzDecodeWTF16/seed#9
+=== RUN   FuzzDecodeWTF16/seed#10
+=== RUN   FuzzDecodeWTF16/seed#11
+=== RUN   FuzzDecodeWTF16/seed#12
+=== RUN   FuzzDecodeWTF16/seed#13
+=== RUN   FuzzDecodeWTF16/seed#14
+=== RUN   FuzzDecodeWTF16/seed#15
+=== RUN   FuzzDecodeWTF16/seed#16
+=== RUN   FuzzDecodeWTF16/seed#17
+=== RUN   FuzzDecodeWTF16/seed#18
+=== RUN   FuzzDecodeWTF16/seed#19
+=== RUN   FuzzDecodeWTF16/seed#20
+=== RUN   FuzzDecodeWTF16/seed#21
+=== RUN   FuzzDecodeWTF16/seed#22
+=== RUN   FuzzDecodeWTF16/seed#23
+--- PASS: FuzzDecodeWTF16 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#0 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#1 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#2 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#3 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#4 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#5 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#6 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#7 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#8 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#9 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#10 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#11 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#12 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#13 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#14 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#15 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#16 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#17 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#18 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#19 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#20 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#21 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#22 (0.00s)
+    --- PASS: FuzzDecodeWTF16/seed#23 (0.00s)
+PASS

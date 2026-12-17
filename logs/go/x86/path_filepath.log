@@ -1,0 +1,169 @@
+=== RUN   TestMatch
+--- PASS: TestMatch (0.00s)
+=== RUN   TestGlob
+    match_test.go:149: Glob(`match.go`) = []string(nil) want match.go
+    match_test.go:149: Glob(`mat?h.go`) = []string(nil) want match.go
+    match_test.go:149: Glob(`*`) = []string(nil) want match.go
+    match_test.go:149: Glob(`..\*\match.go`) = []string(nil) want ..\filepath\match.go
+--- FAIL: TestGlob (0.08s)
+=== RUN   TestCVE202230632
+--- PASS: TestCVE202230632 (0.01s)
+=== RUN   TestGlobError
+--- PASS: TestGlobError (0.00s)
+=== RUN   TestGlobUNC
+--- PASS: TestGlobUNC (0.00s)
+=== RUN   TestGlobSymlink
+--- PASS: TestGlobSymlink (0.00s)
+=== RUN   TestWindowsGlob
+--- PASS: TestWindowsGlob (0.33s)
+=== RUN   TestNonWindowsGlobEscape
+    match_test.go:365: skipping non-windows specific test
+--- SKIP: TestNonWindowsGlobEscape (0.00s)
+=== RUN   TestClean
+    path_test.go:149: skipping malloc count in short mode
+--- SKIP: TestClean (0.00s)
+=== RUN   TestIsLocal
+--- PASS: TestIsLocal (0.00s)
+=== RUN   TestLocalize
+--- PASS: TestLocalize (0.00s)
+=== RUN   TestFromAndToSlash
+--- PASS: TestFromAndToSlash (0.00s)
+=== RUN   TestSplitList
+--- PASS: TestSplitList (0.00s)
+=== RUN   TestSplit
+--- PASS: TestSplit (0.00s)
+=== RUN   TestJoin
+--- PASS: TestJoin (0.00s)
+=== RUN   TestExt
+--- PASS: TestExt (0.00s)
+=== RUN   TestWalk
+=== RUN   TestWalk/PermErr
+    path_test.go:656: skipping on windows
+--- PASS: TestWalk (0.00s)
+    --- SKIP: TestWalk/PermErr (0.00s)
+=== RUN   TestWalkDir
+=== RUN   TestWalkDir/PermErr
+    path_test.go:656: skipping on windows
+--- PASS: TestWalkDir (0.00s)
+    --- SKIP: TestWalkDir/PermErr (0.00s)
+=== RUN   TestWalkSkipDirOnFile
+=== RUN   TestWalkSkipDirOnFile/Walk
+=== RUN   TestWalkSkipDirOnFile/WalkDir
+--- PASS: TestWalkSkipDirOnFile (0.00s)
+    --- PASS: TestWalkSkipDirOnFile/Walk (0.00s)
+    --- PASS: TestWalkSkipDirOnFile/WalkDir (0.00s)
+=== RUN   TestWalkSkipAllOnFile
+=== RUN   TestWalkSkipAllOnFile/Walk
+=== RUN   TestWalkSkipAllOnFile/WalkDir
+--- PASS: TestWalkSkipAllOnFile (0.00s)
+    --- PASS: TestWalkSkipAllOnFile/Walk (0.00s)
+    --- PASS: TestWalkSkipAllOnFile/WalkDir (0.00s)
+=== RUN   TestWalkFileError
+--- PASS: TestWalkFileError (0.00s)
+=== RUN   TestWalkSymlinkRoot
+=== RUN   TestWalkSymlinkRoot/no_slash
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\link`: Lrw-rw-rw-
+=== RUN   TestWalkSymlinkRoot/slash
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\link\`: drwxrwxrwx
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\link\foo`: -rw-rw-rw-
+=== RUN   TestWalkSymlinkRoot/abs_no_slash
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\abslink`: Lrw-rw-rw-
+=== RUN   TestWalkSymlinkRoot/abs_with_slash
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\abslink\`: drwxrwxrwx
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\abslink\foo`: -rw-rw-rw-
+=== RUN   TestWalkSymlinkRoot/double_link_no_slash
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\linklink`: Lrw-rw-rw-
+=== RUN   TestWalkSymlinkRoot/double_link_with_slash
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\linklink\`: drwxrwxrwx
+    path_test.go:949: `C:\Users\RUNNER~1\AppData\Local\Temp\TestWalkSymlinkRoot2339315712\001\linklink\foo`: -rw-rw-rw-
+--- PASS: TestWalkSymlinkRoot (0.00s)
+    --- PASS: TestWalkSymlinkRoot/no_slash (0.00s)
+    --- PASS: TestWalkSymlinkRoot/slash (0.00s)
+    --- PASS: TestWalkSymlinkRoot/abs_no_slash (0.00s)
+    --- PASS: TestWalkSymlinkRoot/abs_with_slash (0.00s)
+    --- PASS: TestWalkSymlinkRoot/double_link_no_slash (0.00s)
+    --- PASS: TestWalkSymlinkRoot/double_link_with_slash (0.00s)
+=== RUN   TestBase
+--- PASS: TestBase (0.00s)
+=== RUN   TestDir
+--- PASS: TestDir (0.00s)
+=== RUN   TestIsAbs
+--- PASS: TestIsAbs (0.00s)
+=== RUN   TestEvalSymlinks
+--- PASS: TestEvalSymlinks (0.02s)
+=== RUN   TestEvalSymlinksIsNotExist
+--- PASS: TestEvalSymlinksIsNotExist (0.00s)
+=== RUN   TestIssue13582
+--- PASS: TestIssue13582 (0.01s)
+=== RUN   TestRelativeSymlinkToAbsolute
+    path_test.go:1350: os.Symlink("C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\TestRelativeSymlinkToAbsolute2250035519\\001", "link")
+    path_test.go:1363: EvalSymlinks("link") = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\TestRelativeSymlinkToAbsolute2250035519\\001"
+--- PASS: TestRelativeSymlinkToAbsolute (0.00s)
+=== RUN   TestAbs
+--- PASS: TestAbs (0.00s)
+=== RUN   TestAbsEmptyString
+--- PASS: TestAbsEmptyString (0.00s)
+=== RUN   TestRel
+--- PASS: TestRel (0.00s)
+=== RUN   TestVolumeName
+--- PASS: TestVolumeName (0.00s)
+=== RUN   TestDriveLetterInEvalSymlinks
+--- PASS: TestDriveLetterInEvalSymlinks (0.00s)
+=== RUN   TestBug3486
+    path_test.go:1662: failed to locate GOROOT/src in any parent directory
+--- SKIP: TestBug3486 (0.00s)
+=== RUN   TestWalkSymlink
+--- PASS: TestWalkSymlink (0.00s)
+=== RUN   TestIssue29372
+--- PASS: TestIssue29372 (0.00s)
+=== RUN   TestEvalSymlinksAboveRoot
+=== PAUSE TestEvalSymlinksAboveRoot
+=== RUN   TestEvalSymlinksAboveRootChdir
+    path_test.go:1837: EvalSymlinks("..\\..\\..\\c\\file") = "..\\..\\..\\a\\b\\file"
+--- PASS: TestEvalSymlinksAboveRootChdir (0.00s)
+=== RUN   TestIssue51617
+--- PASS: TestIssue51617 (0.00s)
+=== RUN   TestEscaping
+--- PASS: TestEscaping (0.00s)
+=== RUN   TestEvalSymlinksTooManyLinks
+--- PASS: TestEvalSymlinksTooManyLinks (0.04s)
+=== RUN   TestWinSplitListTestsAreValid
+--- PASS: TestWinSplitListTestsAreValid (0.34s)
+=== RUN   TestWindowsEvalSymlinks
+--- PASS: TestWindowsEvalSymlinks (0.01s)
+=== RUN   TestEvalSymlinksCanonicalNames
+--- PASS: TestEvalSymlinksCanonicalNames (0.01s)
+=== RUN   TestEvalSymlinksCanonicalNamesWith8dot3Disabled
+    path_windows_test.go:272: skipping test that modifies file system setting; enable with -run_fs_modify_tests
+--- SKIP: TestEvalSymlinksCanonicalNamesWith8dot3Disabled (0.00s)
+=== RUN   TestToNorm
+--- PASS: TestToNorm (0.00s)
+=== RUN   TestUNC
+--- PASS: TestUNC (0.00s)
+=== RUN   TestWalkDirectoryJunction
+--- PASS: TestWalkDirectoryJunction (0.03s)
+=== RUN   TestWalkDirectorySymlink
+--- PASS: TestWalkDirectorySymlink (0.03s)
+=== RUN   TestEvalSymlinksJunctionToVolumeID
+=== PAUSE TestEvalSymlinksJunctionToVolumeID
+=== RUN   TestEvalSymlinksMountPointRecursion
+=== PAUSE TestEvalSymlinksMountPointRecursion
+=== RUN   TestNTNamespaceSymlink
+--- PASS: TestNTNamespaceSymlink (0.07s)
+=== RUN   TestIssue52476
+--- PASS: TestIssue52476 (0.00s)
+=== RUN   TestAbsWindows
+--- PASS: TestAbsWindows (0.00s)
+=== CONT  TestEvalSymlinksAboveRoot
+=== CONT  TestEvalSymlinksMountPointRecursion
+=== CONT  TestEvalSymlinksJunctionToVolumeID
+=== NAME  TestEvalSymlinksAboveRoot
+    path_test.go:1801: EvalSymlinks("C:\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\..\\..\\..\\..\\..\\..\\..\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\b\\file") = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\a\\file"
+    path_test.go:1801: EvalSymlinks("C:\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\..\\..\\..\\..\\..\\..\\..\\..\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\b\\file") = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\a\\file"
+    path_test.go:1801: EvalSymlinks("C:\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\..\\..\\..\\..\\..\\..\\..\\..\\..\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\b\\file") = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\TestEvalSymlinksAboveRoot741647690\\001\\a\\file"
+--- PASS: TestEvalSymlinksAboveRoot (0.01s)
+--- PASS: TestEvalSymlinksMountPointRecursion (17.64s)
+--- PASS: TestEvalSymlinksJunctionToVolumeID (17.66s)
+=== RUN   ExampleExt
+--- PASS: ExampleExt (0.00s)
+FAIL

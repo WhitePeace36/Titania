@@ -1,0 +1,415 @@
+=== RUN   TestDedupEnv
+=== PAUSE TestDedupEnv
+=== RUN   TestPrefixSuffixSaver
+--- PASS: TestPrefixSuffixSaver (0.00s)
+=== RUN   TestLookPathNotFound
+--- PASS: TestLookPathNotFound (0.01s)
+=== RUN   TestLookPath
+    dot_test.go:42: . is `C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPath1034924421\001\testdir`
+=== RUN   TestLookPath/GODEBUG=execerrdot=1
+=== RUN   TestLookPath/GODEBUG=execerrdot=1/PATH=.
+=== RUN   TestLookPath/GODEBUG=execerrdot=1/PATH=../testdir
+=== RUN   TestLookPath/GODEBUG=execerrdot=0
+=== RUN   TestLookPath/GODEBUG=execerrdot=0/PATH=.
+=== RUN   TestLookPath/GODEBUG=execerrdot=0/PATH=../testdir
+=== RUN   TestLookPath/PATH=$PWD
+=== RUN   TestLookPath/PATH=$OTHER
+=== RUN   TestLookPath/PATH=$OTHER2
+=== RUN   TestLookPath/PATH=$OTHER2/empty
+    dot_test.go:197: PATH=C:\Program Files\PowerShell\7;D:\a\_temp\go\bin;C:\Program Files\MongoDB\Server\7.0\bin;C:\vcpkg;C:\tools\zstd;C:\hostedtoolcache\windows\stack\3.11.1\x64;C:\cabal\bin;C:\\ghcup\bin;C:\mingw64\bin;C:\Program Files\dotnet;C:\Program Files\MySQL\MySQL Server 8.4\bin;C:\Program Files\R\R-4.6.2\bin\x64;C:\SeleniumWebDrivers\GeckoDriver;C:\SeleniumWebDrivers\EdgeDriver\;C:\SeleniumWebDrivers\ChromeDriver;C:\Program Files (x86)\sbt\bin;C:\Program Files (x86)\GitHub CLI;C:\Program Files\Git\bin;C:\Program Files (x86)\pipx_bin;C:\npm\prefix;C:\hostedtoolcache\windows\go\1.26.11\x64\bin;C:\hostedtoolcache\windows\Python\3.12.10\x64\Scripts;C:\hostedtoolcache\windows\Python\3.12.10\x64;C:\hostedtoolcache\windows\Ruby\3.3.14\x64\bin;C:\Program Files\OpenSSL\bin;C:\tools\kotlinc\bin;C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk\17.0.21-100000002\x64\bin;C:\Program Files\ImageMagick-7.1.2-Q16-HDRI;C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin;C:\ProgramData\kind;C:\ProgramData\Chocolatey\bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\WSL\;C:\Program Files\PowerShell\7\;C:\Program Files\Microsoft\Web Platform Installer\;C:\Program Files\Microsoft SQL Server\170\Tools\Binn\;C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\;C:\Program Files\dotnet\;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files (x86)\WiX Toolset v3.14\bin;C:\Program Files\Microsoft SQL Server\130\DTS\Binn\;C:\Program Files\Microsoft SQL Server\140\DTS\Binn\;C:\Program Files\Microsoft SQL Server\150\DTS\Binn\;C:\Program Files\Microsoft SQL Server\160\DTS\Binn\;C:\Program Files\Microsoft SQL Server\170\DTS\Binn\;C:\ProgramData\chocolatey\lib\pulumi\tools\Pulumi\bin;C:\Program Files\CMake\bin;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\ProgramData\chocolatey\lib\maven\apache-maven-3.9.16\bin;C:\Program Files\Microsoft Service Fabric\bin\Fabric\Fabric.Code;C:\Program Files\Microsoft SDKs\Service Fabric\Tools\ServiceFabricLocalClusterManager;C:\Program Files\LLVM\bin;C:\Program Files (x86)\LLVM\bin;C:\Program Files\nodejs\;C:\Program Files\Git\cmd;C:\Program Files\Git\ucrt64\bin;C:\Program Files\Git\usr\bin;C:\Program Files\GitHub CLI\;c:\tools\php;C:\Program Files (x86)\sbt\bin;C:\Program Files\Amazon\AWSCLIV2\;C:\Program Files\Amazon\SessionManagerPlugin\bin\;C:\Program Files\Amazon\AWSSAMCLI\bin\;C:\Program Files\Microsoft SQL Server\130\Tools\Binn\;C:\Program Files\mongosh\;C:\Users\runneradmin\.dotnet\tools;C:\Users\runneradmin\.cargo\bin;C:\Users\runneradmin\AppData\Local\Microsoft\WindowsApps
+=== RUN   TestLookPath/PATH=$OTHER2/dot
+    dot_test.go:198: PATH=C:\Program Files\PowerShell\7;D:\a\_temp\go\bin;C:\Program Files\MongoDB\Server\7.0\bin;C:\vcpkg;C:\tools\zstd;C:\hostedtoolcache\windows\stack\3.11.1\x64;C:\cabal\bin;C:\\ghcup\bin;C:\mingw64\bin;C:\Program Files\dotnet;C:\Program Files\MySQL\MySQL Server 8.4\bin;C:\Program Files\R\R-4.6.2\bin\x64;C:\SeleniumWebDrivers\GeckoDriver;C:\SeleniumWebDrivers\EdgeDriver\;C:\SeleniumWebDrivers\ChromeDriver;C:\Program Files (x86)\sbt\bin;C:\Program Files (x86)\GitHub CLI;C:\Program Files\Git\bin;C:\Program Files (x86)\pipx_bin;C:\npm\prefix;C:\hostedtoolcache\windows\go\1.26.11\x64\bin;C:\hostedtoolcache\windows\Python\3.12.10\x64\Scripts;C:\hostedtoolcache\windows\Python\3.12.10\x64;C:\hostedtoolcache\windows\Ruby\3.3.14\x64\bin;C:\Program Files\OpenSSL\bin;C:\tools\kotlinc\bin;C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk\17.0.21-100000002\x64\bin;C:\Program Files\ImageMagick-7.1.2-Q16-HDRI;C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin;C:\ProgramData\kind;C:\ProgramData\Chocolatey\bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\WSL\;C:\Program Files\PowerShell\7\;C:\Program Files\Microsoft\Web Platform Installer\;C:\Program Files\Microsoft SQL Server\170\Tools\Binn\;C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\;C:\Program Files\dotnet\;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files (x86)\WiX Toolset v3.14\bin;C:\Program Files\Microsoft SQL Server\130\DTS\Binn\;C:\Program Files\Microsoft SQL Server\140\DTS\Binn\;C:\Program Files\Microsoft SQL Server\150\DTS\Binn\;C:\Program Files\Microsoft SQL Server\160\DTS\Binn\;C:\Program Files\Microsoft SQL Server\170\DTS\Binn\;C:\ProgramData\chocolatey\lib\pulumi\tools\Pulumi\bin;C:\Program Files\CMake\bin;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\ProgramData\chocolatey\lib\maven\apache-maven-3.9.16\bin;C:\Program Files\Microsoft Service Fabric\bin\Fabric\Fabric.Code;C:\Program Files\Microsoft SDKs\Service Fabric\Tools\ServiceFabricLocalClusterManager;C:\Program Files\LLVM\bin;C:\Program Files (x86)\LLVM\bin;C:\Program Files\nodejs\;C:\Program Files\Git\cmd;C:\Program Files\Git\ucrt64\bin;C:\Program Files\Git\usr\bin;C:\Program Files\GitHub CLI\;c:\tools\php;C:\Program Files (x86)\sbt\bin;C:\Program Files\Amazon\AWSCLIV2\;C:\Program Files\Amazon\SessionManagerPlugin\bin\;C:\Program Files\Amazon\AWSSAMCLI\bin\;C:\Program Files\Microsoft SQL Server\130\Tools\Binn\;C:\Program Files\mongosh\;C:\Users\runneradmin\.dotnet\tools;C:\Users\runneradmin\.cargo\bin;C:\Users\runneradmin\AppData\Local\Microsoft\WindowsApps
+=== RUN   TestLookPath/PATH=$OTHER2/dotdot1
+    dot_test.go:199: PATH=C:\Program Files\PowerShell\7;D:\a\_temp\go\bin;C:\Program Files\MongoDB\Server\7.0\bin;C:\vcpkg;C:\tools\zstd;C:\hostedtoolcache\windows\stack\3.11.1\x64;C:\cabal\bin;C:\\ghcup\bin;C:\mingw64\bin;C:\Program Files\dotnet;C:\Program Files\MySQL\MySQL Server 8.4\bin;C:\Program Files\R\R-4.6.2\bin\x64;C:\SeleniumWebDrivers\GeckoDriver;C:\SeleniumWebDrivers\EdgeDriver\;C:\SeleniumWebDrivers\ChromeDriver;C:\Program Files (x86)\sbt\bin;C:\Program Files (x86)\GitHub CLI;C:\Program Files\Git\bin;C:\Program Files (x86)\pipx_bin;C:\npm\prefix;C:\hostedtoolcache\windows\go\1.26.11\x64\bin;C:\hostedtoolcache\windows\Python\3.12.10\x64\Scripts;C:\hostedtoolcache\windows\Python\3.12.10\x64;C:\hostedtoolcache\windows\Ruby\3.3.14\x64\bin;C:\Program Files\OpenSSL\bin;C:\tools\kotlinc\bin;C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk\17.0.21-100000002\x64\bin;C:\Program Files\ImageMagick-7.1.2-Q16-HDRI;C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin;C:\ProgramData\kind;C:\ProgramData\Chocolatey\bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\WSL\;C:\Program Files\PowerShell\7\;C:\Program Files\Microsoft\Web Platform Installer\;C:\Program Files\Microsoft SQL Server\170\Tools\Binn\;C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\;C:\Program Files\dotnet\;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files (x86)\WiX Toolset v3.14\bin;C:\Program Files\Microsoft SQL Server\130\DTS\Binn\;C:\Program Files\Microsoft SQL Server\140\DTS\Binn\;C:\Program Files\Microsoft SQL Server\150\DTS\Binn\;C:\Program Files\Microsoft SQL Server\160\DTS\Binn\;C:\Program Files\Microsoft SQL Server\170\DTS\Binn\;C:\ProgramData\chocolatey\lib\pulumi\tools\Pulumi\bin;C:\Program Files\CMake\bin;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\ProgramData\chocolatey\lib\maven\apache-maven-3.9.16\bin;C:\Program Files\Microsoft Service Fabric\bin\Fabric\Fabric.Code;C:\Program Files\Microsoft SDKs\Service Fabric\Tools\ServiceFabricLocalClusterManager;C:\Program Files\LLVM\bin;C:\Program Files (x86)\LLVM\bin;C:\Program Files\nodejs\;C:\Program Files\Git\cmd;C:\Program Files\Git\ucrt64\bin;C:\Program Files\Git\usr\bin;C:\Program Files\GitHub CLI\;c:\tools\php;C:\Program Files (x86)\sbt\bin;C:\Program Files\Amazon\AWSCLIV2\;C:\Program Files\Amazon\SessionManagerPlugin\bin\;C:\Program Files\Amazon\AWSSAMCLI\bin\;C:\Program Files\Microsoft SQL Server\130\Tools\Binn\;C:\Program Files\mongosh\;C:\Users\runneradmin\.dotnet\tools;C:\Users\runneradmin\.cargo\bin;C:\Users\runneradmin\AppData\Local\Microsoft\WindowsApps
+=== RUN   TestLookPath/PATH=$OTHER2/dotdot2
+    dot_test.go:200: PATH=C:\Program Files\PowerShell\7;D:\a\_temp\go\bin;C:\Program Files\MongoDB\Server\7.0\bin;C:\vcpkg;C:\tools\zstd;C:\hostedtoolcache\windows\stack\3.11.1\x64;C:\cabal\bin;C:\\ghcup\bin;C:\mingw64\bin;C:\Program Files\dotnet;C:\Program Files\MySQL\MySQL Server 8.4\bin;C:\Program Files\R\R-4.6.2\bin\x64;C:\SeleniumWebDrivers\GeckoDriver;C:\SeleniumWebDrivers\EdgeDriver\;C:\SeleniumWebDrivers\ChromeDriver;C:\Program Files (x86)\sbt\bin;C:\Program Files (x86)\GitHub CLI;C:\Program Files\Git\bin;C:\Program Files (x86)\pipx_bin;C:\npm\prefix;C:\hostedtoolcache\windows\go\1.26.11\x64\bin;C:\hostedtoolcache\windows\Python\3.12.10\x64\Scripts;C:\hostedtoolcache\windows\Python\3.12.10\x64;C:\hostedtoolcache\windows\Ruby\3.3.14\x64\bin;C:\Program Files\OpenSSL\bin;C:\tools\kotlinc\bin;C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk\17.0.21-100000002\x64\bin;C:\Program Files\ImageMagick-7.1.2-Q16-HDRI;C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin;C:\ProgramData\kind;C:\ProgramData\Chocolatey\bin;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files\WSL\;C:\Program Files\PowerShell\7\;C:\Program Files\Microsoft\Web Platform Installer\;C:\Program Files\Microsoft SQL Server\170\Tools\Binn\;C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\;C:\Program Files\dotnet\;C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\;C:\Program Files (x86)\WiX Toolset v3.14\bin;C:\Program Files\Microsoft SQL Server\130\DTS\Binn\;C:\Program Files\Microsoft SQL Server\140\DTS\Binn\;C:\Program Files\Microsoft SQL Server\150\DTS\Binn\;C:\Program Files\Microsoft SQL Server\160\DTS\Binn\;C:\Program Files\Microsoft SQL Server\170\DTS\Binn\;C:\ProgramData\chocolatey\lib\pulumi\tools\Pulumi\bin;C:\Program Files\CMake\bin;C:\Strawberry\c\bin;C:\Strawberry\perl\site\bin;C:\Strawberry\perl\bin;C:\ProgramData\chocolatey\lib\maven\apache-maven-3.9.16\bin;C:\Program Files\Microsoft Service Fabric\bin\Fabric\Fabric.Code;C:\Program Files\Microsoft SDKs\Service Fabric\Tools\ServiceFabricLocalClusterManager;C:\Program Files\LLVM\bin;C:\Program Files (x86)\LLVM\bin;C:\Program Files\nodejs\;C:\Program Files\Git\cmd;C:\Program Files\Git\ucrt64\bin;C:\Program Files\Git\usr\bin;C:\Program Files\GitHub CLI\;c:\tools\php;C:\Program Files (x86)\sbt\bin;C:\Program Files\Amazon\AWSCLIV2\;C:\Program Files\Amazon\SessionManagerPlugin\bin\;C:\Program Files\Amazon\AWSSAMCLI\bin\;C:\Program Files\Microsoft SQL Server\130\Tools\Binn\;C:\Program Files\mongosh\;C:\Users\runneradmin\.dotnet\tools;C:\Users\runneradmin\.cargo\bin;C:\Users\runneradmin\AppData\Local\Microsoft\WindowsApps
+=== RUN   TestLookPath/PATH=exe
+=== RUN   TestLookPath/PATH=exe/empty
+    dot_test.go:208: PATH=D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe
+=== RUN   TestLookPath/PATH=exe/dot
+    dot_test.go:209: PATH=D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe
+=== RUN   TestLookPath/PATH=exe/dotdot1
+    dot_test.go:210: PATH=D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe
+=== RUN   TestLookPath/PATH=exe/dotdot2
+    dot_test.go:211: PATH=D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe
+=== RUN   TestLookPath/PATH=exe/xx
+=== RUN   TestLookPath/PATH=exe/xx/empty
+    dot_test.go:219: PATH=D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe\xx
+=== RUN   TestLookPath/PATH=exe/xx/dot
+    dot_test.go:220: PATH=D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe\xx
+=== RUN   TestLookPath/PATH=exe/xx/dotdot1
+    dot_test.go:221: PATH=D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe\xx
+=== RUN   TestLookPath/PATH=exe/xx/dotdot2
+    dot_test.go:222: PATH=D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe\xx
+--- PASS: TestLookPath (0.44s)
+    --- PASS: TestLookPath/GODEBUG=execerrdot=1 (0.40s)
+        --- PASS: TestLookPath/GODEBUG=execerrdot=1/PATH=. (0.36s)
+        --- PASS: TestLookPath/GODEBUG=execerrdot=1/PATH=../testdir (0.04s)
+    --- PASS: TestLookPath/GODEBUG=execerrdot=0 (0.04s)
+        --- PASS: TestLookPath/GODEBUG=execerrdot=0/PATH=. (0.02s)
+        --- PASS: TestLookPath/GODEBUG=execerrdot=0/PATH=../testdir (0.02s)
+    --- PASS: TestLookPath/PATH=$PWD (0.00s)
+    --- PASS: TestLookPath/PATH=$OTHER (0.00s)
+    --- PASS: TestLookPath/PATH=$OTHER2 (0.00s)
+        --- PASS: TestLookPath/PATH=$OTHER2/empty (0.00s)
+        --- PASS: TestLookPath/PATH=$OTHER2/dot (0.00s)
+        --- PASS: TestLookPath/PATH=$OTHER2/dotdot1 (0.00s)
+        --- PASS: TestLookPath/PATH=$OTHER2/dotdot2 (0.00s)
+    --- PASS: TestLookPath/PATH=exe (0.00s)
+        --- PASS: TestLookPath/PATH=exe/empty (0.00s)
+        --- PASS: TestLookPath/PATH=exe/dot (0.00s)
+        --- PASS: TestLookPath/PATH=exe/dotdot1 (0.00s)
+        --- PASS: TestLookPath/PATH=exe/dotdot2 (0.00s)
+    --- PASS: TestLookPath/PATH=exe/xx (0.00s)
+        --- PASS: TestLookPath/PATH=exe/xx/empty (0.00s)
+        --- PASS: TestLookPath/PATH=exe/xx/dot (0.00s)
+        --- PASS: TestLookPath/PATH=exe/xx/dotdot1 (0.00s)
+        --- PASS: TestLookPath/PATH=exe/xx/dotdot2 (0.00s)
+=== RUN   TestEcho
+=== PAUSE TestEcho
+=== RUN   TestCommandRelativeName
+=== PAUSE TestCommandRelativeName
+=== RUN   TestCatStdin
+=== PAUSE TestCatStdin
+=== RUN   TestEchoFileRace
+=== PAUSE TestEchoFileRace
+=== RUN   TestCatGoodAndBadFile
+=== PAUSE TestCatGoodAndBadFile
+=== RUN   TestNoExistExecutable
+=== PAUSE TestNoExistExecutable
+=== RUN   TestExitStatus
+=== PAUSE TestExitStatus
+=== RUN   TestExitCode
+=== PAUSE TestExitCode
+=== RUN   TestPipes
+=== PAUSE TestPipes
+=== RUN   TestStdinClose
+=== PAUSE TestStdinClose
+=== RUN   TestStdinCloseRace
+=== PAUSE TestStdinCloseRace
+=== RUN   TestPipeLookPathLeak
+    exec_test.go:618: we don't currently suppore counting open handles on windows
+--- SKIP: TestPipeLookPathLeak (0.00s)
+=== RUN   TestExtraFiles
+    exec_test.go:661: skipping test in short mode that would build a helper binary
+--- SKIP: TestExtraFiles (0.00s)
+=== RUN   TestExtraFilesRace
+    exec_test.go:797: no operating system support; skipping
+--- SKIP: TestExtraFilesRace (0.00s)
+=== RUN   TestIgnorePipeErrorOnSuccess
+=== PAUSE TestIgnorePipeErrorOnSuccess
+=== RUN   TestClosePipeOnCopyError
+=== PAUSE TestClosePipeOnCopyError
+=== RUN   TestOutputStderrCapture
+=== PAUSE TestOutputStderrCapture
+=== RUN   TestContext
+=== PAUSE TestContext
+=== RUN   TestContextCancel
+=== PAUSE TestContextCancel
+=== RUN   TestDedupEnvEcho
+=== PAUSE TestDedupEnvEcho
+=== RUN   TestEnvNULCharacter
+--- PASS: TestEnvNULCharacter (0.00s)
+=== RUN   TestString
+=== PAUSE TestString
+=== RUN   TestStringPathNotResolved
+=== PAUSE TestStringPathNotResolved
+=== RUN   TestNoPath
+--- PASS: TestNoPath (0.00s)
+=== RUN   TestDoubleStartLeavesPipesOpen
+=== PAUSE TestDoubleStartLeavesPipesOpen
+=== RUN   TestWaitInterrupt
+=== PAUSE TestWaitInterrupt
+=== RUN   TestCancelErrors
+=== PAUSE TestCancelErrors
+=== RUN   TestConcurrentExec
+--- PASS: TestConcurrentExec (0.04s)
+=== RUN   TestPathRace
+    exec_test.go:1790: running in background: D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe exit 0
+    exec_test.go:1786: D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe exit 0: <nil>
+--- PASS: TestPathRace (0.01s)
+=== RUN   TestAbsPathExec
+    exec_test.go:1800: failed to locate GOROOT/src in any parent directory
+--- SKIP: TestAbsPathExec (0.02s)
+=== RUN   TestStart_twice
+--- PASS: TestStart_twice (0.00s)
+=== RUN   TestNoStringPanic
+--- PASS: TestNoStringPanic (0.00s)
+=== RUN   TestPipePassing
+=== PAUSE TestPipePassing
+=== RUN   TestNoInheritHandles
+=== PAUSE TestNoInheritHandles
+=== RUN   TestChildCriticalEnv
+=== PAUSE TestChildCriticalEnv
+=== RUN   TestLookPathWindows
+=== RUN   TestLookPathWindows/first_match
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_match4027941248\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_match4027941248\001\p2
+=== RUN   TestLookPathWindows/dirs_with_extensions
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsdirs_with_extensions2999523098\001\p1.dir;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsdirs_with_extensions2999523098\001\p2.dir
+=== RUN   TestLookPathWindows/first_with_extension
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_with_extension1207038981\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_with_extension1207038981\001\p2
+=== RUN   TestLookPathWindows/specific_name
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsspecific_name2658322792\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsspecific_name2658322792\001\p2
+=== RUN   TestLookPathWindows/no_extension
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsno_extension1409747671\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsno_extension1409747671\001\p2
+=== RUN   TestLookPathWindows/directory,_no_extension
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsdirectory,_no_extension3213021015\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsdirectory,_no_extension3213021015\001\p2
+=== RUN   TestLookPathWindows/no_match
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsno_match1272331365\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsno_match1272331365\001\p2
+=== RUN   TestLookPathWindows/no_match_with_dir
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsno_match_with_dir2257663572\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsno_match_with_dir2257663572\001\p2
+=== RUN   TestLookPathWindows/extensionless_file_in_CWD_ignored
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsextensionless_file_in_CWD_ignored3980132418\001;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsextensionless_file_in_CWD_ignored3980132418\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsextensionless_file_in_CWD_ignored3980132418\001\p2
+=== RUN   TestLookPathWindows/extensionless_file_in_PATH_ignored
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsextensionless_file_in_PATH_ignored1833354316\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsextensionless_file_in_PATH_ignored1833354316\001\p2
+=== RUN   TestLookPathWindows/specific_extension
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsspecific_extension2127608526\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsspecific_extension2127608526\001\p2
+=== RUN   TestLookPathWindows/mismatched_extension
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsmismatched_extension825096020\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsmismatched_extension825096020\001\p2
+=== RUN   TestLookPathWindows/doubled_extension
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsdoubled_extension4280076995\001\p1
+=== RUN   TestLookPathWindows/extension_not_in_PATHEXT
+    lp_windows_test.go:298: set PATHEXT=.COM;.BAT
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsextension_not_in_PATHEXT3610795778\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsextension_not_in_PATHEXT3610795778\001\p2
+=== RUN   TestLookPathWindows/first_allowed_by_PATHEXT
+    lp_windows_test.go:298: set PATHEXT=.COM;.EXE
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_allowed_by_PATHEXT127132933\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_allowed_by_PATHEXT127132933\001\p2
+=== RUN   TestLookPathWindows/first_directory_containing_a_PATHEXT_match
+    lp_windows_test.go:298: set PATHEXT=.COM;.EXE;.BAT
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_directory_containing_a_PATHEXT_match815227653\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_directory_containing_a_PATHEXT_match815227653\001\p2
+=== RUN   TestLookPathWindows/first_PATHEXT_entry
+    lp_windows_test.go:298: set PATHEXT=.COM;.EXE;.BAT
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_PATHEXT_entry4144251548\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsfirst_PATHEXT_entry4144251548\001\p2
+=== RUN   TestLookPathWindows/ignore_dir_with_PATHEXT_extension
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsignore_dir_with_PATHEXT_extension3834719109\001\a.exe
+=== RUN   TestLookPathWindows/ignore_empty_PATH_entry
+    lp_windows_test.go:315: set PATH=C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsignore_empty_PATH_entry1489466894\001\p
+=== RUN   TestLookPathWindows/return_ErrDot_if_found_by_a_different_absolute_path
+    lp_windows_test.go:315: set PATH=p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowsreturn_ErrDot_if_found_by_a_different_absolu325843413\001\p2
+=== RUN   TestLookPathWindows/suppress_ErrDot_if_also_found_in_absolute_path
+    lp_windows_test.go:315: set PATH=p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowssuppress_ErrDot_if_also_found_in_absolute_pa1397506857\001\p1;C:\Users\RUNNER~1\AppData\Local\Temp\TestLookPathWindowssuppress_ErrDot_if_also_found_in_absolute_pa1397506857\001\p2
+--- PASS: TestLookPathWindows (0.31s)
+    --- PASS: TestLookPathWindows/first_match (0.03s)
+    --- PASS: TestLookPathWindows/dirs_with_extensions (0.02s)
+    --- PASS: TestLookPathWindows/first_with_extension (0.02s)
+    --- PASS: TestLookPathWindows/specific_name (0.02s)
+    --- PASS: TestLookPathWindows/no_extension (0.02s)
+    --- PASS: TestLookPathWindows/directory,_no_extension (0.02s)
+    --- PASS: TestLookPathWindows/no_match (0.02s)
+    --- PASS: TestLookPathWindows/no_match_with_dir (0.02s)
+    --- PASS: TestLookPathWindows/extensionless_file_in_CWD_ignored (0.03s)
+    --- PASS: TestLookPathWindows/extensionless_file_in_PATH_ignored (0.02s)
+    --- PASS: TestLookPathWindows/specific_extension (0.01s)
+    --- PASS: TestLookPathWindows/mismatched_extension (0.02s)
+    --- PASS: TestLookPathWindows/doubled_extension (0.01s)
+    --- PASS: TestLookPathWindows/extension_not_in_PATHEXT (0.02s)
+    --- PASS: TestLookPathWindows/first_allowed_by_PATHEXT (0.01s)
+    --- PASS: TestLookPathWindows/first_directory_containing_a_PATHEXT_match (0.01s)
+    --- PASS: TestLookPathWindows/first_PATHEXT_entry (0.02s)
+    --- PASS: TestLookPathWindows/ignore_dir_with_PATHEXT_extension (0.00s)
+    --- PASS: TestLookPathWindows/ignore_empty_PATH_entry (0.00s)
+    --- PASS: TestLookPathWindows/return_ErrDot_if_found_by_a_different_absolute_path (0.00s)
+    --- PASS: TestLookPathWindows/suppress_ErrDot_if_also_found_in_absolute_path (0.00s)
+=== RUN   TestCommand
+=== RUN   TestCommand/current_directory
+    lp_windows_test.go:550: set PATH=.
+=== RUN   TestCommand/with_extra_PATH
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandwith_extra_PATH1972664726\001\p2;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandwith_extra_PATH1972664726\001\p
+=== RUN   TestCommand/with_extra_PATH_and_no_extension
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandwith_extra_PATH_and_no_extension1853165380\001\p2;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandwith_extra_PATH_and_no_extension1853165380\001\p
+=== RUN   TestCommand/with_dir
+    lp_windows_test.go:550: set PATH=.
+=== RUN   TestCommand/with_explicit_dot
+    lp_windows_test.go:550: set PATH=.
+=== RUN   TestCommand/with_irrelevant_PATH
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandwith_irrelevant_PATH3587146561\001\p2
+=== RUN   TestCommand/with_slash_and_no_extension
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandwith_slash_and_no_extension2799678504\001\p2
+=== RUN   TestCommand/not_found_before_Dir
+    lp_windows_test.go:550: set PATH=.
+    lp_windows_test.go:569: a.exe printpath: exec: "a.exe": executable file not found in %PATH%
+=== RUN   TestCommand/resolved_before_Dir
+    lp_windows_test.go:550: set PATH=.
+    lp_windows_test.go:569: a.exe printpath: fork/exec .\a.exe: The system cannot find the file specified.
+=== RUN   TestCommand/relative_to_Dir
+    lp_windows_test.go:550: set PATH=.
+=== RUN   TestCommand/relative_to_Dir_with_extra_PATH
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandrelative_to_Dir_with_extra_PATH967698801\001\p2;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandrelative_to_Dir_with_extra_PATH967698801\001\p
+=== RUN   TestCommand/relative_to_Dir_with_extra_PATH_and_no_extension
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandrelative_to_Dir_with_extra_PATH_and_no_extension6787337\001\p2;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandrelative_to_Dir_with_extra_PATH_and_no_extension6787337\001\p
+=== RUN   TestCommand/from_PATH_with_no_match_in_Dir
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandfrom_PATH_with_no_match_in_Dir1343364990\001\p2;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandfrom_PATH_with_no_match_in_Dir1343364990\001\p
+=== RUN   TestCommand/relative_to_Dir_with_explicit_dot
+    lp_windows_test.go:550: set PATH=.
+=== RUN   TestCommand/relative_to_Dir_with_dot_and_extra_PATH
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandrelative_to_Dir_with_dot_and_extra_PATH2571764760\001\p2
+=== RUN   TestCommand/relative_to_Dir_with_dot_and_extra_PATH_and_no_extension
+    lp_windows_test.go:550: set PATH=.;C:\Users\RUNNER~1\AppData\Local\Temp\TestCommandrelative_to_Dir_with_dot_and_extra_PATH_and_no_exten3593431540\001\p2
+=== RUN   TestCommand/relative_to_Dir_with_different_extension
+    lp_windows_test.go:550: set PATH=.
+--- PASS: TestCommand (1.66s)
+    --- PASS: TestCommand/current_directory (0.12s)
+    --- PASS: TestCommand/with_extra_PATH (0.14s)
+    --- PASS: TestCommand/with_extra_PATH_and_no_extension (0.14s)
+    --- PASS: TestCommand/with_dir (0.16s)
+    --- PASS: TestCommand/with_explicit_dot (0.10s)
+    --- PASS: TestCommand/with_irrelevant_PATH (0.11s)
+    --- PASS: TestCommand/with_slash_and_no_extension (0.10s)
+    --- PASS: TestCommand/not_found_before_Dir (0.01s)
+    --- PASS: TestCommand/resolved_before_Dir (0.03s)
+    --- PASS: TestCommand/relative_to_Dir (0.11s)
+    --- PASS: TestCommand/relative_to_Dir_with_extra_PATH (0.10s)
+    --- PASS: TestCommand/relative_to_Dir_with_extra_PATH_and_no_extension (0.10s)
+    --- PASS: TestCommand/from_PATH_with_no_match_in_Dir (0.10s)
+    --- PASS: TestCommand/relative_to_Dir_with_explicit_dot (0.10s)
+    --- PASS: TestCommand/relative_to_Dir_with_dot_and_extra_PATH (0.09s)
+    --- PASS: TestCommand/relative_to_Dir_with_dot_and_extra_PATH_and_no_extension (0.11s)
+    --- PASS: TestCommand/relative_to_Dir_with_different_extension (0.05s)
+=== RUN   TestAbsCommandWithDoubledExtension
+=== PAUSE TestAbsCommandWithDoubledExtension
+=== CONT  TestDedupEnv
+--- PASS: TestDedupEnv (0.00s)
+=== CONT  TestAbsCommandWithDoubledExtension
+=== CONT  TestClosePipeOnCopyError
+=== CONT  TestIgnorePipeErrorOnSuccess
+=== CONT  TestOutputStderrCapture
+=== RUN   TestIgnorePipeErrorOnSuccess/10MB
+=== PAUSE TestIgnorePipeErrorOnSuccess/10MB
+=== RUN   TestIgnorePipeErrorOnSuccess/Infinite
+=== PAUSE TestIgnorePipeErrorOnSuccess/Infinite
+=== CONT  TestStdinCloseRace
+=== NAME  TestAbsCommandWithDoubledExtension
+    lp_windows_test.go:623: C:\Users\RUNNER~1\AppData\Local\Temp\TestAbsCommandWithDoubledExtension3654896918\001\example.com: fork/exec C:\Users\RUNNER~1\AppData\Local\Temp\TestAbsCommandWithDoubledExtension3654896918\001\example.com: The system cannot find the file specified.
+--- PASS: TestAbsCommandWithDoubledExtension (0.01s)
+=== CONT  TestStdinClose
+--- PASS: TestStdinCloseRace (0.01s)
+=== CONT  TestPipes
+--- PASS: TestOutputStderrCapture (0.02s)
+=== CONT  TestExitCode
+--- PASS: TestClosePipeOnCopyError (0.02s)
+=== CONT  TestExitStatus
+--- PASS: TestStdinClose (0.02s)
+=== CONT  TestNoExistExecutable
+--- PASS: TestNoExistExecutable (0.00s)
+=== CONT  TestCatGoodAndBadFile
+--- PASS: TestPipes (0.02s)
+=== CONT  TestEchoFileRace
+--- PASS: TestExitStatus (0.02s)
+=== CONT  TestCatStdin
+=== NAME  TestCatGoodAndBadFile
+    exec_test.go:382: expected test code; got "Error: open exec_test.go: The system cannot find the file specified.\n" (len 69)
+--- FAIL: TestCatGoodAndBadFile (0.02s)
+=== CONT  TestCommandRelativeName
+--- PASS: TestEchoFileRace (0.02s)
+=== CONT  TestEcho
+--- PASS: TestCommandRelativeName (0.02s)
+=== CONT  TestDoubleStartLeavesPipesOpen
+--- PASS: TestCatStdin (0.02s)
+=== CONT  TestPipePassing
+--- PASS: TestEcho (0.02s)
+=== CONT  TestCancelErrors
+=== RUN   TestCancelErrors/success_after_error
+=== PAUSE TestCancelErrors/success_after_error
+=== RUN   TestCancelErrors/success_after_ErrProcessDone
+=== PAUSE TestCancelErrors/success_after_ErrProcessDone
+=== RUN   TestCancelErrors/killed_after_error
+=== PAUSE TestCancelErrors/killed_after_error
+=== RUN   TestCancelErrors/killed_after_spurious_ErrProcessDone
+=== PAUSE TestCancelErrors/killed_after_spurious_ErrProcessDone
+=== RUN   TestCancelErrors/nonzero_exit_after_error
+=== PAUSE TestCancelErrors/nonzero_exit_after_error
+=== CONT  TestChildCriticalEnv
+--- PASS: TestDoubleStartLeavesPipesOpen (0.02s)
+=== CONT  TestWaitInterrupt
+=== RUN   TestWaitInterrupt/Wait
+--- PASS: TestPipePassing (0.02s)
+=== PAUSE TestWaitInterrupt/Wait
+=== RUN   TestWaitInterrupt/WaitDelay
+    exec_test.go:1327: skipping: os.Interrupt is not implemented on Windows
+=== RUN   TestWaitInterrupt/SIGKILL-hang
+=== PAUSE TestWaitInterrupt/SIGKILL-hang
+=== RUN   TestWaitInterrupt/Exit-hang
+=== CONT  TestNoInheritHandles
+=== PAUSE TestWaitInterrupt/Exit-hang
+=== RUN   TestWaitInterrupt/SIGINT-ignored
+    exec_test.go:1413: skipping: os.Interrupt is not implemented on Windows
+=== RUN   TestWaitInterrupt/SIGINT-handled
+    exec_test.go:1437: skipping: os.Interrupt is not implemented on Windows
+=== RUN   TestWaitInterrupt/SIGQUIT
+    exec_test.go:1463: skipping: SIGQUIT is not supported on windows
+=== CONT  TestDedupEnvEcho
+--- PASS: TestChildCriticalEnv (0.02s)
+=== CONT  TestStringPathNotResolved
+--- PASS: TestExitCode (0.06s)
+=== CONT  TestString
+--- PASS: TestDedupEnvEcho (0.02s)
+=== CONT  TestContextCancel
+--- PASS: TestNoInheritHandles (0.02s)
+=== CONT  TestContext
+=== NAME  TestContextCancel
+    exec_test.go:1013: exit status: exit status 1
+--- PASS: TestContextCancel (0.01s)
+=== CONT  TestIgnorePipeErrorOnSuccess/10MB
+--- PASS: TestStringPathNotResolved (0.03s)
+=== CONT  TestIgnorePipeErrorOnSuccess/Infinite
+--- PASS: TestContext (0.02s)
+=== CONT  TestCancelErrors/success_after_error
+=== CONT  TestCancelErrors/killed_after_spurious_ErrProcessDone
+=== NAME  TestCancelErrors/success_after_error
+    exec_test.go:1511: Cancel returning arbitrary error
+=== NAME  TestCancelErrors/killed_after_spurious_ErrProcessDone
+    exec_test.go:1640: Cancel returning an error wrapping ErrProcessDone
+    exec_test.go:1651: [9212] exit status 1
+=== CONT  TestCancelErrors/nonzero_exit_after_error
+=== NAME  TestCancelErrors/success_after_error
+    exec_test.go:1520: [4788] exec: canceling Cmd: arbitrary error
+=== CONT  TestCancelErrors/killed_after_error
+    exec_test.go:1595: Cancel called
+    exec_test.go:1606: [4776] exit status 1
+=== CONT  TestCancelErrors/success_after_ErrProcessDone
+=== NAME  TestCancelErrors/nonzero_exit_after_error
+    exec_test.go:1696: [9084] exit status 1
+=== CONT  TestWaitInterrupt/Wait
+    exec_test.go:1308: D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe hang 1ms
+--- PASS: TestString (0.05s)
+=== CONT  TestWaitInterrupt/Exit-hang
+    exec_test.go:1394: D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe hang 1ms -subsleep=10m -probe=1ms
+=== NAME  TestCancelErrors/success_after_ErrProcessDone
+    exec_test.go:1555: Cancel returning an error wrapping ErrProcessDone
+    exec_test.go:1570: [5412] <nil>
+--- PASS: TestCancelErrors (0.00s)
+    --- PASS: TestCancelErrors/killed_after_spurious_ErrProcessDone (0.01s)
+    --- PASS: TestCancelErrors/success_after_error (0.02s)
+    --- PASS: TestCancelErrors/killed_after_error (0.01s)
+    --- PASS: TestCancelErrors/nonzero_exit_after_error (0.01s)
+    --- PASS: TestCancelErrors/success_after_ErrProcessDone (0.02s)
+=== CONT  TestWaitInterrupt/SIGKILL-hang
+    exec_test.go:1370: D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe hang 10m0s -subsleep=10m -probe=1ms
+=== NAME  TestWaitInterrupt/Wait
+    exec_test.go:1310: stderr:
+        9172: slept 1ms
+    exec_test.go:1311: [9172] <nil>
+=== NAME  TestWaitInterrupt/Exit-hang
+    exec_test.go:1396: stderr:
+        1192: started 6444: D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe hang 10m0s -read=true -probe=1ms
+        1192: ok
+        1192: slept 1ms
+        6444: finished read: EOF
+    exec_test.go:1397: [1192] exec: WaitDelay expired before I/O complete
+=== NAME  TestWaitInterrupt/SIGKILL-hang
+    exec_test.go:1373: stderr:
+        9068: started 6036: D:\a\Titania\Titania\out\bin\go\x86\os_exec.test.exe hang 10m0s -read=true -probe=1ms
+        6036: finished read: EOF
+    exec_test.go:1374: [9068] exit status 1
+--- PASS: TestWaitInterrupt (0.00s)
+    --- SKIP: TestWaitInterrupt/WaitDelay (0.00s)
+    --- SKIP: TestWaitInterrupt/SIGINT-ignored (0.00s)
+    --- SKIP: TestWaitInterrupt/SIGINT-handled (0.00s)
+    --- SKIP: TestWaitInterrupt/SIGQUIT (0.00s)
+    --- PASS: TestWaitInterrupt/Wait (0.05s)
+    --- PASS: TestWaitInterrupt/Exit-hang (0.05s)
+    --- PASS: TestWaitInterrupt/SIGKILL-hang (0.04s)
+--- PASS: TestIgnorePipeErrorOnSuccess (0.00s)
+    --- PASS: TestIgnorePipeErrorOnSuccess/10MB (0.02s)
+    --- PASS: TestIgnorePipeErrorOnSuccess/Infinite (0.10s)
+FAIL

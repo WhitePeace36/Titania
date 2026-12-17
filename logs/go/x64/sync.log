@@ -1,0 +1,147 @@
+=== RUN   TestCondSignal
+--- PASS: TestCondSignal (0.00s)
+=== RUN   TestCondSignalGenerations
+--- PASS: TestCondSignalGenerations (0.00s)
+=== RUN   TestCondBroadcast
+--- PASS: TestCondBroadcast (0.03s)
+=== RUN   TestRace
+--- PASS: TestRace (0.00s)
+=== RUN   TestCondSignalStealing
+--- PASS: TestCondSignalStealing (0.00s)
+=== RUN   TestCondCopy
+--- PASS: TestCondCopy (0.00s)
+=== RUN   TestMapMatchesRWMutex
+--- PASS: TestMapMatchesRWMutex (0.00s)
+=== RUN   TestMapMatchesDeepCopy
+--- PASS: TestMapMatchesDeepCopy (0.00s)
+=== RUN   TestMapMatchesHashTrieMap
+--- PASS: TestMapMatchesHashTrieMap (0.00s)
+=== RUN   TestConcurrentRange
+--- PASS: TestConcurrentRange (0.00s)
+=== RUN   TestIssue40999
+--- PASS: TestIssue40999 (0.00s)
+=== RUN   TestMapRangeNestedCall
+--- PASS: TestMapRangeNestedCall (0.00s)
+=== RUN   TestCompareAndSwap_NonExistingKey
+--- PASS: TestCompareAndSwap_NonExistingKey (0.00s)
+=== RUN   TestMapRangeNoAllocations
+--- PASS: TestMapRangeNoAllocations (0.00s)
+=== RUN   TestConcurrentClear
+    map_test.go:335: Key: 0 not found
+    map_test.go:333: Key: 9, Value: 90
+    map_test.go:333: Key: 1, Value: 10
+    map_test.go:333: Key: 2, Value: 20
+    map_test.go:333: Key: 3, Value: 30
+    map_test.go:333: Key: 4, Value: 40
+    map_test.go:333: Key: 6, Value: 60
+    map_test.go:333: Key: 5, Value: 50
+    map_test.go:333: Key: 8, Value: 80
+    map_test.go:333: Key: 7, Value: 70
+--- PASS: TestConcurrentClear (0.00s)
+=== RUN   TestMapClearOneAllocation
+--- PASS: TestMapClearOneAllocation (0.00s)
+=== RUN   TestSemaphore
+--- PASS: TestSemaphore (0.00s)
+=== RUN   TestMutex
+--- PASS: TestMutex (0.00s)
+=== RUN   TestMutexMisuse
+--- PASS: TestMutexMisuse (0.10s)
+=== RUN   TestMutexFairness
+--- PASS: TestMutexFairness (0.02s)
+=== RUN   TestOnce
+--- PASS: TestOnce (0.00s)
+=== RUN   TestOncePanic
+--- PASS: TestOncePanic (0.00s)
+=== RUN   TestOnceFunc
+--- PASS: TestOnceFunc (0.00s)
+=== RUN   TestOnceValue
+--- PASS: TestOnceValue (0.00s)
+=== RUN   TestOnceValues
+--- PASS: TestOnceValues (0.00s)
+=== RUN   TestOnceFuncPanic
+--- PASS: TestOnceFuncPanic (0.00s)
+=== RUN   TestOnceValuePanic
+--- PASS: TestOnceValuePanic (0.00s)
+=== RUN   TestOnceValuesPanic
+--- PASS: TestOnceValuesPanic (0.00s)
+=== RUN   TestOnceFuncPanicNil
+--- PASS: TestOnceFuncPanicNil (0.00s)
+=== RUN   TestOnceFuncGoexit
+--- PASS: TestOnceFuncGoexit (0.00s)
+=== RUN   TestOnceFuncPanicTraceback
+--- PASS: TestOnceFuncPanicTraceback (0.00s)
+=== RUN   TestOnceXGC
+=== RUN   TestOnceXGC/OnceFunc
+=== RUN   TestOnceXGC/OnceValue
+=== RUN   TestOnceXGC/OnceValues
+=== RUN   TestOnceXGC/OnceFunc_panic
+=== RUN   TestOnceXGC/OnceValue_panic
+=== RUN   TestOnceXGC/OnceValues_panic
+--- PASS: TestOnceXGC (0.00s)
+    --- PASS: TestOnceXGC/OnceFunc (0.00s)
+    --- PASS: TestOnceXGC/OnceValue (0.00s)
+    --- PASS: TestOnceXGC/OnceValues (0.00s)
+    --- PASS: TestOnceXGC/OnceFunc_panic (0.00s)
+    --- PASS: TestOnceXGC/OnceValue_panic (0.00s)
+    --- PASS: TestOnceXGC/OnceValues_panic (0.00s)
+=== RUN   TestPool
+--- PASS: TestPool (0.00s)
+=== RUN   TestPoolNew
+--- PASS: TestPoolNew (0.00s)
+=== RUN   TestPoolGC
+--- PASS: TestPoolGC (0.00s)
+=== RUN   TestPoolRelease
+--- PASS: TestPoolRelease (0.00s)
+=== RUN   TestPoolStress
+--- PASS: TestPoolStress (0.00s)
+=== RUN   TestPoolDequeue
+--- PASS: TestPoolDequeue (0.00s)
+=== RUN   TestPoolChain
+--- PASS: TestPoolChain (0.00s)
+=== RUN   TestNilPool
+=== RUN   TestNilPool/Get
+=== RUN   TestNilPool/Put
+--- PASS: TestNilPool (0.00s)
+    --- PASS: TestNilPool/Get (0.00s)
+    --- PASS: TestNilPool/Put (0.00s)
+=== RUN   TestParallelReaders
+--- PASS: TestParallelReaders (0.00s)
+=== RUN   TestRWMutex
+--- PASS: TestRWMutex (0.00s)
+=== RUN   TestRLocker
+--- PASS: TestRLocker (0.00s)
+=== RUN   TestWaitGroup
+--- PASS: TestWaitGroup (0.00s)
+=== RUN   TestWaitGroupMisuse
+--- PASS: TestWaitGroupMisuse (0.00s)
+=== RUN   TestWaitGroupRace
+--- PASS: TestWaitGroupRace (0.00s)
+=== RUN   TestWaitGroupAlign
+--- PASS: TestWaitGroupAlign (0.00s)
+=== RUN   TestWaitGroupGo
+--- PASS: TestWaitGroupGo (0.00s)
+=== RUN   TestIssue76126
+--- PASS: TestIssue76126 (0.02s)
+=== RUN   ExamplePool
+--- PASS: ExamplePool (0.00s)
+=== RUN   ExampleOnce
+--- PASS: ExampleOnce (0.00s)
+=== RUN   ExampleOnceValue
+--- PASS: ExampleOnceValue (0.00s)
+=== RUN   ExampleOnceValues
+--- FAIL: ExampleOnceValues (0.00s)
+got:
+Reading file once
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+error: open example_test.go: The system cannot find the file specified.
+want:
+Reading file once
+FAIL

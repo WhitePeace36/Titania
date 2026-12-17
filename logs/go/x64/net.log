@@ -1,0 +1,1435 @@
+=== RUN   TestConnAndListener
+=== RUN   TestConnAndListener/tcp
+=== RUN   TestConnAndListener/unix
+=== RUN   TestConnAndListener/unixpacket
+    conn_test.go:24: skipping unixpacket test
+--- PASS: TestConnAndListener (0.00s)
+    --- PASS: TestConnAndListener/tcp (0.00s)
+    --- PASS: TestConnAndListener/unix (0.00s)
+    --- SKIP: TestConnAndListener/unixpacket (0.00s)
+=== RUN   TestProhibitionaryDialArg
+    dial_test.go:33: skipping test: no external network in -short mode
+--- SKIP: TestProhibitionaryDialArg (0.00s)
+=== RUN   TestDialLocal
+--- PASS: TestDialLocal (0.00s)
+=== RUN   TestDialerDualStackFDLeak
+    dial_test.go:82: not implemented a way to cancel dial racers in TCP SYN-SENT state on windows
+--- SKIP: TestDialerDualStackFDLeak (0.00s)
+=== RUN   TestDialParallel
+=== RUN   TestDialParallel/0
+=== RUN   TestDialParallel/1
+=== RUN   TestDialParallel/2
+=== RUN   TestDialParallel/3
+=== RUN   TestDialParallel/4
+=== RUN   TestDialParallel/5
+=== RUN   TestDialParallel/6
+=== RUN   TestDialParallel/7
+=== RUN   TestDialParallel/8
+=== RUN   TestDialParallel/9
+=== RUN   TestDialParallel/10
+=== RUN   TestDialParallel/11
+=== RUN   TestDialParallel/12
+--- PASS: TestDialParallel (0.47s)
+    --- PASS: TestDialParallel/0 (0.01s)
+    --- PASS: TestDialParallel/1 (0.01s)
+    --- PASS: TestDialParallel/2 (0.01s)
+    --- PASS: TestDialParallel/3 (0.01s)
+    --- PASS: TestDialParallel/4 (0.21s)
+    --- PASS: TestDialParallel/5 (0.00s)
+    --- PASS: TestDialParallel/6 (0.01s)
+    --- PASS: TestDialParallel/7 (0.21s)
+    --- PASS: TestDialParallel/8 (0.01s)
+    --- PASS: TestDialParallel/9 (0.01s)
+    --- PASS: TestDialParallel/10 (0.01s)
+    --- PASS: TestDialParallel/11 (0.01s)
+    --- PASS: TestDialParallel/12 (0.01s)
+=== RUN   TestDialerFallbackDelay
+    dial_test.go:318: skipping test: no external network in -short mode
+--- SKIP: TestDialerFallbackDelay (0.00s)
+=== RUN   TestDialParallelSpuriousConnection
+--- PASS: TestDialParallelSpuriousConnection (0.10s)
+=== RUN   TestDialerPartialDeadline
+--- PASS: TestDialerPartialDeadline (0.00s)
+=== RUN   TestDialerLocalAddr
+--- PASS: TestDialerLocalAddr (0.01s)
+=== RUN   TestDialerDualStack
+    dial_test.go:642: skipping known flaky test without the -flaky flag; see golang.org/issue/13324
+--- SKIP: TestDialerDualStack (0.00s)
+=== RUN   TestDialerKeepAlive
+--- PASS: TestDialerKeepAlive (0.00s)
+=== RUN   TestDialCancel
+    dial_test.go:743: skipping test: no external network in -short mode
+--- SKIP: TestDialCancel (0.00s)
+=== RUN   TestCancelAfterDial
+    dial_test.go:815: avoiding time.Sleep
+--- SKIP: TestCancelAfterDial (0.00s)
+=== RUN   TestDialClosedPortFailFast
+=== RUN   TestDialClosedPortFailFast/tcp
+=== RUN   TestDialClosedPortFailFast/tcp4
+=== RUN   TestDialClosedPortFailFast/tcp6
+--- PASS: TestDialClosedPortFailFast (0.00s)
+    --- PASS: TestDialClosedPortFailFast/tcp (0.00s)
+    --- PASS: TestDialClosedPortFailFast/tcp4 (0.00s)
+    --- PASS: TestDialClosedPortFailFast/tcp6 (0.00s)
+=== RUN   TestDialListenerAddr
+    dial_test.go:964: listening on "127.0.0.1:59595"
+    dial_test.go:985: Dial("tcp4", "[::]:59595") succeeded
+--- PASS: TestDialListenerAddr (0.01s)
+=== RUN   TestDialerControl
+=== RUN   TestDialerControl/StreamDial
+=== RUN   TestDialerControl/PacketDial
+--- PASS: TestDialerControl (0.00s)
+    --- PASS: TestDialerControl/StreamDial (0.00s)
+    --- PASS: TestDialerControl/PacketDial (0.00s)
+=== RUN   TestDialerControlContext
+=== RUN   TestDialerControlContext/StreamDial
+=== RUN   TestDialerControlContext/StreamDial/tcp
+=== RUN   TestDialerControlContext/StreamDial/tcp4
+=== RUN   TestDialerControlContext/StreamDial/tcp6
+=== RUN   TestDialerControlContext/StreamDial/unix
+=== RUN   TestDialerControlContext/StreamDial/unixpacket
+    dial_test.go:1044: skipping: unixpacket not available
+--- PASS: TestDialerControlContext (0.00s)
+    --- PASS: TestDialerControlContext/StreamDial (0.00s)
+        --- PASS: TestDialerControlContext/StreamDial/tcp (0.00s)
+        --- PASS: TestDialerControlContext/StreamDial/tcp4 (0.00s)
+        --- PASS: TestDialerControlContext/StreamDial/tcp6 (0.00s)
+        --- PASS: TestDialerControlContext/StreamDial/unix (0.00s)
+        --- SKIP: TestDialerControlContext/StreamDial/unixpacket (0.00s)
+=== RUN   TestDialContext
+=== RUN   TestDialContext/StreamDial
+=== RUN   TestDialContext/PacketDial
+--- PASS: TestDialContext (0.00s)
+    --- PASS: TestDialContext/StreamDial (0.00s)
+    --- PASS: TestDialContext/PacketDial (0.00s)
+=== RUN   TestDialNetipInvalidRaddr
+--- PASS: TestDialNetipInvalidRaddr (0.00s)
+=== RUN   TestDialWithNonZeroDeadline
+--- PASS: TestDialWithNonZeroDeadline (0.00s)
+=== RUN   TestDNSSRVUniformity
+    dnsclient_test.go:31: actual: 4966 diff: -34 e: 5000 m: 0.05
+    dnsclient_test.go:31: actual: 3362 diff: 28.666666666666515 e: 3333.3333333333335 m: 0.1
+    dnsclient_test.go:31: actual: 1029 diff: 29 e: 1000 m: 0.2
+    dnsclient_test.go:31: actual: 6051 diff: 51 e: 6000 m: 0.05
+--- PASS: TestDNSSRVUniformity (0.01s)
+=== RUN   TestWeighting
+    dnsclient_test.go:31: actual: 6040 diff: 40 e: 6000 m: 0.05
+--- PASS: TestWeighting (0.00s)
+=== RUN   TestDNSName
+--- PASS: TestDNSName (0.00s)
+=== RUN   TestSpuriousENOTAVAIL
+--- PASS: TestSpuriousENOTAVAIL (0.00s)
+=== RUN   TestDialError
+=== RUN   TestDialError/0
+=== RUN   TestDialError/1
+=== RUN   TestDialError/2
+=== RUN   TestDialError/3
+=== RUN   TestDialError/4
+=== RUN   TestDialError/5
+=== RUN   TestDialError/6
+=== RUN   TestDialError/7
+=== RUN   TestDialError/8
+=== RUN   TestDialError/9
+=== RUN   TestDialError/10
+=== RUN   TestDialError/11
+=== RUN   TestDialError/12
+=== RUN   TestDialError/13
+=== RUN   TestDialError/14
+--- PASS: TestDialError (0.17s)
+    --- PASS: TestDialError/0 (0.00s)
+    --- PASS: TestDialError/1 (0.00s)
+    --- PASS: TestDialError/2 (0.00s)
+    --- PASS: TestDialError/3 (0.00s)
+    --- PASS: TestDialError/4 (0.00s)
+    --- PASS: TestDialError/5 (0.00s)
+    --- PASS: TestDialError/6 (0.00s)
+    --- PASS: TestDialError/7 (0.00s)
+    --- PASS: TestDialError/8 (0.00s)
+    --- PASS: TestDialError/9 (0.00s)
+    --- PASS: TestDialError/10 (0.00s)
+    --- PASS: TestDialError/11 (0.16s)
+    --- PASS: TestDialError/12 (0.00s)
+    --- PASS: TestDialError/13 (0.00s)
+    --- PASS: TestDialError/14 (0.00s)
+=== RUN   TestProtocolDialError
+    error_test.go:213: tcp: error as expected: dial tcp :65536: connectex: invalid argument
+    error_test.go:213: udp: error as expected: dial udp :65536: connect: invalid argument
+    error_test.go:213: ip:4294967296: error as expected: dial ip:4294967296: missing address
+    error_test.go:213: unix: error as expected: dial unix //: connect: An invalid argument was supplied.
+    error_test.go:213: unixpacket: error as expected: dial unixpacket //: socket: The support for the specified socket type does not exist in this address family.
+    error_test.go:213: unixgram: error as expected: dial unixgram //: socket: An address incompatible with the requested protocol was used.
+--- PASS: TestProtocolDialError (0.00s)
+=== RUN   TestDialAddrError
+=== RUN   TestDialAddrError/tcp4/::1
+    error_test.go:254: Dial("tcp4", "[::1]:0"): dial tcp4: address ::1: no suitable address found
+=== RUN   TestDialAddrError/tcp4/[::1]:0
+    error_test.go:254: DialTCP("tcp4", "[::1]:0"): dial tcp4 [::1]:0: address ::1: non-IPv4 address
+=== RUN   TestDialAddrError/tcp6/?0123456789abcdef:0
+    error_test.go:254: DialTCP("tcp6", "?0123456789abcdef:0"): dial tcp6 ?0123456789abcdef:0: address ?0123456789abcdef: non-IPv6 address
+--- PASS: TestDialAddrError (0.00s)
+    --- PASS: TestDialAddrError/tcp4/::1 (0.00s)
+    --- PASS: TestDialAddrError/tcp4/[::1]:0 (0.00s)
+    --- PASS: TestDialAddrError/tcp6/?0123456789abcdef:0 (0.00s)
+=== RUN   TestListenError
+=== RUN   TestListenError/foo_
+=== RUN   TestListenError/bar_baz
+=== RUN   TestListenError/datakit_mh/astro/r70
+=== RUN   TestListenError/tcp_127.0.0.1:☺
+=== RUN   TestListenError/tcp_no-such-name:80
+=== RUN   TestListenError/tcp_mh/astro/r70:http
+=== RUN   TestListenError/tcp_127.0.0.1:-1
+=== RUN   TestListenError/tcp_127.0.0.1:123456789
+=== RUN   TestListenError/unix_/path/to/somewhere
+=== RUN   TestListenError/unixpacket_/path/to/somewhere
+--- PASS: TestListenError (0.00s)
+    --- PASS: TestListenError/foo_ (0.00s)
+    --- PASS: TestListenError/bar_baz (0.00s)
+    --- PASS: TestListenError/datakit_mh/astro/r70 (0.00s)
+    --- PASS: TestListenError/tcp_127.0.0.1:☺ (0.00s)
+    --- PASS: TestListenError/tcp_no-such-name:80 (0.00s)
+    --- PASS: TestListenError/tcp_mh/astro/r70:http (0.00s)
+    --- PASS: TestListenError/tcp_127.0.0.1:-1 (0.00s)
+    --- PASS: TestListenError/tcp_127.0.0.1:123456789 (0.00s)
+    --- PASS: TestListenError/unix_/path/to/somewhere (0.00s)
+    --- PASS: TestListenError/unixpacket_/path/to/somewhere (0.00s)
+=== RUN   TestListenPacketError
+=== RUN   TestListenPacketError/foo_
+=== RUN   TestListenPacketError/bar_baz
+=== RUN   TestListenPacketError/datakit_mh/astro/r70
+=== RUN   TestListenPacketError/udp_127.0.0.1:☺
+=== RUN   TestListenPacketError/udp_no-such-name:80
+=== RUN   TestListenPacketError/udp_mh/astro/r70:http
+=== RUN   TestListenPacketError/udp_127.0.0.1:-1
+=== RUN   TestListenPacketError/udp_127.0.0.1:123456789
+--- PASS: TestListenPacketError (0.00s)
+    --- PASS: TestListenPacketError/foo_ (0.00s)
+    --- PASS: TestListenPacketError/bar_baz (0.00s)
+    --- PASS: TestListenPacketError/datakit_mh/astro/r70 (0.00s)
+    --- PASS: TestListenPacketError/udp_127.0.0.1:☺ (0.00s)
+    --- PASS: TestListenPacketError/udp_no-such-name:80 (0.00s)
+    --- PASS: TestListenPacketError/udp_mh/astro/r70:http (0.00s)
+    --- PASS: TestListenPacketError/udp_127.0.0.1:-1 (0.00s)
+    --- PASS: TestListenPacketError/udp_127.0.0.1:123456789 (0.00s)
+=== RUN   TestProtocolListenError
+--- PASS: TestProtocolListenError (0.00s)
+=== RUN   TestCloseError
+=== RUN   TestCloseError/tcp
+=== RUN   TestCloseError/udp
+--- PASS: TestCloseError (0.00s)
+    --- PASS: TestCloseError/tcp (0.00s)
+    --- PASS: TestCloseError/udp (0.00s)
+=== RUN   TestAcceptError
+--- PASS: TestAcceptError (0.10s)
+=== RUN   TestFileError
+--- PASS: TestFileError (0.00s)
+=== RUN   TestContextError
+--- PASS: TestContextError (0.00s)
+=== RUN   TestResolveGoogle
+    external_test.go:16: skipping test: no external network in -short mode
+--- SKIP: TestResolveGoogle (0.00s)
+=== RUN   TestDialGoogle
+    external_test.go:63: skipping test: no external network in -short mode
+--- SKIP: TestDialGoogle (0.00s)
+=== RUN   TestFileConn
+=== RUN   TestFileConn/tcp
+=== RUN   TestFileConn/udp
+=== RUN   TestFileConn/unix
+=== RUN   TestFileConn/unixpacket
+    file_test.go:39: skipping unixpacket test
+--- PASS: TestFileConn (0.00s)
+    --- PASS: TestFileConn/tcp (0.00s)
+    --- PASS: TestFileConn/udp (0.00s)
+    --- PASS: TestFileConn/unix (0.00s)
+    --- SKIP: TestFileConn/unixpacket (0.00s)
+=== RUN   TestFileListener
+=== RUN   TestFileListener/tcp
+=== RUN   TestFileListener/unix
+=== RUN   TestFileListener/unixpacket
+    file_test.go:141: skipping unixpacket test
+--- PASS: TestFileListener (0.00s)
+    --- PASS: TestFileListener/tcp (0.00s)
+    --- PASS: TestFileListener/unix (0.00s)
+    --- SKIP: TestFileListener/unixpacket (0.00s)
+=== RUN   TestFilePacketConn
+=== RUN   TestFilePacketConn/udp
+=== RUN   TestFilePacketConn/unixgram
+    file_test.go:234: skipping unixgram test
+--- PASS: TestFilePacketConn (0.00s)
+    --- PASS: TestFilePacketConn/udp (0.00s)
+    --- SKIP: TestFilePacketConn/unixgram (0.00s)
+=== RUN   TestFileCloseRace
+--- PASS: TestFileCloseRace (0.02s)
+=== RUN   TestLookupStaticHost
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(odin) = []; want [127.0.0.2 127.0.0.3 ::2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(odin) = []; want [127.0.0.2 127.0.0.3 ::2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(odin) = []; want [127.0.0.2 127.0.0.3 ::2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ODIN) = []; want [127.0.0.2 127.0.0.3 ::2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(thor) = []; want [127.1.1.1]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(thor) = []; want [127.1.1.1]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(thor) = []; want [127.1.1.1]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(THOR) = []; want [127.1.1.1]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ullr) = []; want [127.1.1.2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ullr) = []; want [127.1.1.2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ullr) = []; want [127.1.1.2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ULLR) = []; want [127.1.1.2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ullrhost) = []; want [127.1.1.2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ullrhost) = []; want [127.1.1.2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ullrhost) = []; want [127.1.1.2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(ULLRHOST) = []; want [127.1.1.2]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(localhost) = []; want [fe80::1%lo0]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(localhost) = []; want [fe80::1%lo0]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(localhost) = []; want [fe80::1%lo0]
+    hosts_test.go:77: testdata/hosts, lookupStaticHost(LOCALHOST) = []; want [fe80::1%lo0]
+    hosts_test.go:77: testdata/singleline-hosts, lookupStaticHost(odin) = []; want [127.0.0.2]
+    hosts_test.go:77: testdata/singleline-hosts, lookupStaticHost(odin) = []; want [127.0.0.2]
+    hosts_test.go:77: testdata/singleline-hosts, lookupStaticHost(odin) = []; want [127.0.0.2]
+    hosts_test.go:77: testdata/singleline-hosts, lookupStaticHost(ODIN) = []; want [127.0.0.2]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(LOCALHOST) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost.localdomain) = []; want [127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost.localdomain.) = []; want [127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost.localdomain) = []; want [127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(LOCALHOST.LOCALDOMAIN) = []; want [127.0.0.3]
+    hosts_test.go:77: testdata/ipv6-hosts, lookupStaticHost(localhost) = []; want [::1 fe80::1 fe80::2%lo0 fe80::3%lo0]
+    hosts_test.go:77: testdata/ipv6-hosts, lookupStaticHost(localhost) = []; want [::1 fe80::1 fe80::2%lo0 fe80::3%lo0]
+    hosts_test.go:77: testdata/ipv6-hosts, lookupStaticHost(localhost) = []; want [::1 fe80::1 fe80::2%lo0 fe80::3%lo0]
+    hosts_test.go:77: testdata/ipv6-hosts, lookupStaticHost(LOCALHOST) = []; want [::1 fe80::1 fe80::2%lo0 fe80::3%lo0]
+    hosts_test.go:77: testdata/ipv6-hosts, lookupStaticHost(localhost.localdomain) = []; want [fe80::3%lo0]
+    hosts_test.go:77: testdata/ipv6-hosts, lookupStaticHost(localhost.localdomain.) = []; want [fe80::3%lo0]
+    hosts_test.go:77: testdata/ipv6-hosts, lookupStaticHost(localhost.localdomain) = []; want [fe80::3%lo0]
+    hosts_test.go:77: testdata/ipv6-hosts, lookupStaticHost(LOCALHOST.LOCALDOMAIN) = []; want [fe80::3%lo0]
+    hosts_test.go:77: testdata/case-hosts, lookupStaticHost(PreserveMe) = []; want [127.0.0.1 ::1]
+    hosts_test.go:77: testdata/case-hosts, lookupStaticHost(PreserveMe) = []; want [127.0.0.1 ::1]
+    hosts_test.go:77: testdata/case-hosts, lookupStaticHost(preserveme) = []; want [127.0.0.1 ::1]
+    hosts_test.go:77: testdata/case-hosts, lookupStaticHost(PRESERVEME) = []; want [127.0.0.1 ::1]
+    hosts_test.go:77: testdata/case-hosts, lookupStaticHost(PreserveMe.local) = []; want [127.0.0.1 ::1]
+    hosts_test.go:77: testdata/case-hosts, lookupStaticHost(PreserveMe.local.) = []; want [127.0.0.1 ::1]
+    hosts_test.go:77: testdata/case-hosts, lookupStaticHost(preserveme.local) = []; want [127.0.0.1 ::1]
+    hosts_test.go:77: testdata/case-hosts, lookupStaticHost(PRESERVEME.LOCAL) = []; want [127.0.0.1 ::1]
+--- FAIL: TestLookupStaticHost (0.00s)
+=== RUN   TestLookupStaticAddr
+    hosts_test.go:147: testdata/hosts, lookupStaticAddr(255.255.255.255) = []; want [broadcasthost]
+    hosts_test.go:147: testdata/hosts, lookupStaticAddr(127.0.0.2) = []; want [odin]
+    hosts_test.go:147: testdata/hosts, lookupStaticAddr(127.0.0.3) = []; want [odin]
+    hosts_test.go:147: testdata/hosts, lookupStaticAddr(::2) = []; want [odin]
+    hosts_test.go:147: testdata/hosts, lookupStaticAddr(127.1.1.1) = []; want [thor]
+    hosts_test.go:147: testdata/hosts, lookupStaticAddr(127.1.1.2) = []; want [ullr ullrhost]
+    hosts_test.go:147: testdata/hosts, lookupStaticAddr(fe80::1%lo0) = []; want [localhost]
+    hosts_test.go:147: testdata/singleline-hosts, lookupStaticAddr(127.0.0.2) = []; want [odin]
+    hosts_test.go:147: testdata/ipv4-hosts, lookupStaticAddr(127.0.0.1) = []; want [localhost]
+    hosts_test.go:147: testdata/ipv4-hosts, lookupStaticAddr(127.0.0.2) = []; want [localhost]
+    hosts_test.go:147: testdata/ipv4-hosts, lookupStaticAddr(127.0.0.3) = []; want [localhost localhost.localdomain.]
+    hosts_test.go:147: testdata/ipv6-hosts, lookupStaticAddr(::1) = []; want [localhost]
+    hosts_test.go:147: testdata/ipv6-hosts, lookupStaticAddr(fe80::1) = []; want [localhost]
+    hosts_test.go:147: testdata/ipv6-hosts, lookupStaticAddr(fe80::2%lo0) = []; want [localhost]
+    hosts_test.go:147: testdata/ipv6-hosts, lookupStaticAddr(fe80::3%lo0) = []; want [localhost localhost.localdomain.]
+    hosts_test.go:147: testdata/case-hosts, lookupStaticAddr(127.0.0.1) = []; want [PreserveMe PreserveMe.local.]
+    hosts_test.go:147: testdata/case-hosts, lookupStaticAddr(::1) = []; want [PreserveMe PreserveMe.local.]
+--- FAIL: TestLookupStaticAddr (0.00s)
+=== RUN   TestHostCacheModification
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(LOCALHOST) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(localhost) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:77: testdata/ipv4-hosts, lookupStaticHost(LOCALHOST) = []; want [127.0.0.1 127.0.0.2 127.0.0.3]
+    hosts_test.go:147: testdata/ipv6-hosts, lookupStaticAddr(::1) = []; want [localhost]
+    hosts_test.go:147: testdata/ipv6-hosts, lookupStaticAddr(::1) = []; want [localhost]
+--- FAIL: TestHostCacheModification (0.00s)
+=== RUN   TestLookupStaticHostAliases
+    hosts_test.go:211: lookupStaticHost(test): got , want test
+    hosts_test.go:211: lookupStaticHost(test): got , want test
+    hosts_test.go:211: lookupStaticHost(test): got , want test
+    hosts_test.go:211: lookupStaticHost(TEST): got , want test
+    hosts_test.go:211: lookupStaticHost(test2.example.com): got , want test2.example.com.
+    hosts_test.go:211: lookupStaticHost(test2.example.com.): got , want test2.example.com.
+    hosts_test.go:211: lookupStaticHost(test2.example.com): got , want test2.example.com.
+    hosts_test.go:211: lookupStaticHost(TEST2.EXAMPLE.COM): got , want test2.example.com.
+    hosts_test.go:211: lookupStaticHost(2.test): got , want test2.example.com.
+    hosts_test.go:211: lookupStaticHost(2.test.): got , want test2.example.com.
+    hosts_test.go:211: lookupStaticHost(2.test): got , want test2.example.com.
+    hosts_test.go:211: lookupStaticHost(2.TEST): got , want test2.example.com.
+    hosts_test.go:211: lookupStaticHost(test3.example.com): got , want 3.test.
+    hosts_test.go:211: lookupStaticHost(test3.example.com.): got , want 3.test.
+    hosts_test.go:211: lookupStaticHost(test3.example.com): got , want 3.test.
+    hosts_test.go:211: lookupStaticHost(TEST3.EXAMPLE.COM): got , want 3.test.
+    hosts_test.go:211: lookupStaticHost(3.test): got , want 3.test.
+    hosts_test.go:211: lookupStaticHost(3.test.): got , want 3.test.
+    hosts_test.go:211: lookupStaticHost(3.test): got , want 3.test.
+    hosts_test.go:211: lookupStaticHost(3.TEST): got , want 3.test.
+    hosts_test.go:211: lookupStaticHost(example.com): got , want example.com.
+    hosts_test.go:211: lookupStaticHost(example.com.): got , want example.com.
+    hosts_test.go:211: lookupStaticHost(example.com): got , want example.com.
+    hosts_test.go:211: lookupStaticHost(EXAMPLE.COM): got , want example.com.
+    hosts_test.go:211: lookupStaticHost(test5.example.com): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(test5.example.com.): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(test5.example.com): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(TEST5.EXAMPLE.COM): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(5.test): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(5.test.): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(5.test): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(5.TEST): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(4.test): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(4.test.): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(4.test): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(4.TEST): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(test4.example.com): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(test4.example.com.): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(test4.example.com): got , want test4.example.com.
+    hosts_test.go:211: lookupStaticHost(TEST4.EXAMPLE.COM): got , want test4.example.com.
+--- FAIL: TestLookupStaticHostAliases (0.00s)
+=== RUN   TestInterfaces
+    interface_test.go:80: Ethernet 3: flags=up|broadcast|multicast|running index=14 mtu=1500 hwaddr=7c:ed:8d:c2:39:a8
+    interface_test.go:80: Loopback Pseudo-Interface 1: flags=up|loopback|multicast|running index=1 mtu=-1 hwaddr=
+--- PASS: TestInterfaces (0.01s)
+=== RUN   TestInterfaceAddrs
+--- PASS: TestInterfaceAddrs (0.00s)
+=== RUN   TestInterfaceUnicastAddrs
+--- PASS: TestInterfaceUnicastAddrs (0.00s)
+=== RUN   TestInterfaceMulticastAddrs
+--- PASS: TestInterfaceMulticastAddrs (0.00s)
+=== RUN   TestParseIP
+--- PASS: TestParseIP (0.00s)
+=== RUN   TestLookupWithIP
+--- PASS: TestLookupWithIP (0.00s)
+=== RUN   TestMarshalEmptyIP
+--- PASS: TestMarshalEmptyIP (0.00s)
+=== RUN   TestIPString
+--- PASS: TestIPString (0.00s)
+=== RUN   TestIPAppendTextNoAllocs
+--- PASS: TestIPAppendTextNoAllocs (0.00s)
+=== RUN   TestIPMask
+--- PASS: TestIPMask (0.00s)
+=== RUN   TestIPMaskString
+--- PASS: TestIPMaskString (0.00s)
+=== RUN   TestParseCIDR
+--- PASS: TestParseCIDR (0.00s)
+=== RUN   TestIPNetContains
+--- PASS: TestIPNetContains (0.00s)
+=== RUN   TestIPNetString
+--- PASS: TestIPNetString (0.00s)
+=== RUN   TestCIDRMask
+--- PASS: TestCIDRMask (0.00s)
+=== RUN   TestNetworkNumberAndMask
+--- PASS: TestNetworkNumberAndMask (0.00s)
+=== RUN   TestSplitHostPort
+--- PASS: TestSplitHostPort (0.00s)
+=== RUN   TestJoinHostPort
+--- PASS: TestJoinHostPort (0.00s)
+=== RUN   TestIPAddrFamily
+--- PASS: TestIPAddrFamily (0.00s)
+=== RUN   TestIPAddrScope
+--- PASS: TestIPAddrScope (0.00s)
+=== RUN   TestResolveIPAddr
+--- PASS: TestResolveIPAddr (0.00s)
+=== RUN   TestIPConnLocalName
+    iprawsock_test.go:92: skipping ip4:icmp test
+    iprawsock_test.go:92: skipping ip4:icmp test
+    iprawsock_test.go:92: skipping ip4:icmp test
+--- PASS: TestIPConnLocalName (0.00s)
+=== RUN   TestIPConnRemoteName
+    iprawsock_test.go:113: skipping ip:tcp test
+--- SKIP: TestIPConnRemoteName (0.00s)
+=== RUN   TestDialListenIPArgs
+--- PASS: TestDialListenIPArgs (0.00s)
+=== RUN   TestAddrList
+--- PASS: TestAddrList (0.00s)
+=== RUN   TestAddrListPartition
+--- PASS: TestAddrListPartition (0.00s)
+=== RUN   TestListenIPv6WildcardAddr
+--- PASS: TestListenIPv6WildcardAddr (0.00s)
+=== RUN   TestTCPListener
+    listen_test.go:72: skipping tcp  test
+    listen_test.go:72: skipping tcp 0.0.0.0 test
+    listen_test.go:72: skipping tcp ::ffff:0.0.0.0 test
+    listen_test.go:72: skipping tcp :: test
+    listen_test.go:72: skipping tcp4  test
+    listen_test.go:72: skipping tcp4 0.0.0.0 test
+    listen_test.go:72: skipping tcp4 ::ffff:0.0.0.0 test
+    listen_test.go:72: skipping tcp6  test
+    listen_test.go:72: skipping tcp6 :: test
+--- PASS: TestTCPListener (0.00s)
+=== RUN   TestUDPListener
+    listen_test.go:133: skipping udp  test
+    listen_test.go:133: skipping udp 0.0.0.0 test
+    listen_test.go:133: skipping udp ::ffff:0.0.0.0 test
+    listen_test.go:133: skipping udp :: test
+    listen_test.go:133: skipping udp4  test
+    listen_test.go:133: skipping udp4 0.0.0.0 test
+    listen_test.go:133: skipping udp4 ::ffff:0.0.0.0 test
+    listen_test.go:133: skipping udp6  test
+    listen_test.go:133: skipping udp6 :: test
+--- PASS: TestUDPListener (0.00s)
+=== RUN   TestDualStackTCPListener
+    listen_test.go:235: skipping tcp  test
+    listen_test.go:235: skipping tcp  test
+    listen_test.go:235: skipping tcp 0.0.0.0 test
+    listen_test.go:235: skipping tcp  test
+    listen_test.go:235: skipping tcp :: test
+    listen_test.go:235: skipping tcp 0.0.0.0 test
+    listen_test.go:235: skipping tcp :: test
+    listen_test.go:235: skipping tcp ::ffff:0.0.0.0 test
+    listen_test.go:235: skipping tcp :: test
+    listen_test.go:235: skipping tcp4  test
+    listen_test.go:235: skipping tcp6  test
+    listen_test.go:235: skipping tcp4 0.0.0.0 test
+    listen_test.go:235: skipping tcp6 :: test
+--- PASS: TestDualStackTCPListener (0.00s)
+=== RUN   TestDualStackUDPListener
+    listen_test.go:325: skipping udp  test
+    listen_test.go:325: skipping udp  test
+    listen_test.go:325: skipping udp 0.0.0.0 test
+    listen_test.go:325: skipping udp  test
+    listen_test.go:325: skipping udp :: test
+    listen_test.go:325: skipping udp 0.0.0.0 test
+    listen_test.go:325: skipping udp :: test
+    listen_test.go:325: skipping udp ::ffff:0.0.0.0 test
+    listen_test.go:325: skipping udp :: test
+    listen_test.go:325: skipping udp4  test
+    listen_test.go:325: skipping udp6  test
+    listen_test.go:325: skipping udp4 0.0.0.0 test
+    listen_test.go:325: skipping udp6 :: test
+--- PASS: TestDualStackUDPListener (0.00s)
+=== RUN   TestWildWildcardListener
+    listen_test.go:488: skipping test: no external network in -short mode
+--- SKIP: TestWildWildcardListener (0.00s)
+=== RUN   TestIPv4MulticastListener
+    listen_test.go:531: skipping test: no external network in -short mode
+--- SKIP: TestIPv4MulticastListener (0.00s)
+=== RUN   TestIPv6MulticastListener
+    listen_test.go:604: skipping test: no external network in -short mode
+--- SKIP: TestIPv6MulticastListener (0.00s)
+=== RUN   TestClosingListener
+--- PASS: TestClosingListener (0.00s)
+=== RUN   TestListenConfigControl
+=== RUN   TestListenConfigControl/StreamListen
+=== RUN   TestListenConfigControl/PacketListen
+--- PASS: TestListenConfigControl (0.00s)
+    --- PASS: TestListenConfigControl/StreamListen (0.00s)
+    --- PASS: TestListenConfigControl/PacketListen (0.00s)
+=== RUN   TestLookupGoogleSRV
+=== PAUSE TestLookupGoogleSRV
+=== RUN   TestLookupGmailMX
+=== PAUSE TestLookupGmailMX
+=== RUN   TestLookupGmailNS
+=== PAUSE TestLookupGmailNS
+=== RUN   TestLookupGmailTXT
+=== PAUSE TestLookupGmailTXT
+=== RUN   TestLookupGooglePublicDNSAddr
+    lookup_test.go:266: skipping test: no external network in -short mode
+--- SKIP: TestLookupGooglePublicDNSAddr (0.00s)
+=== RUN   TestLookupIPv6LinkLocalAddr
+    lookup_test.go:292: IPv6 is required
+--- SKIP: TestLookupIPv6LinkLocalAddr (0.00s)
+=== RUN   TestLookupIPv6LinkLocalAddrWithZone
+    lookup_test.go:311: IPv6 is required
+--- SKIP: TestLookupIPv6LinkLocalAddrWithZone (0.00s)
+=== RUN   TestLookupNetIPPreservesZone
+--- PASS: TestLookupNetIPPreservesZone (0.00s)
+=== RUN   TestLookupCNAME
+    lookup_test.go:384: skipping test: no external network in -short mode
+--- SKIP: TestLookupCNAME (0.00s)
+=== RUN   TestLookupGoogleHost
+    lookup_test.go:423: skipping test: no external network in -short mode
+--- SKIP: TestLookupGoogleHost (0.00s)
+=== RUN   TestLookupLongTXT
+    lookup_test.go:449: skipping known flaky test without the -flaky flag; see golang.org/issue/22857
+--- SKIP: TestLookupLongTXT (0.00s)
+=== RUN   TestLookupGoogleIP
+    lookup_test.go:476: skipping test: no external network in -short mode
+--- SKIP: TestLookupGoogleIP (0.00s)
+=== RUN   TestReverseAddress
+--- PASS: TestReverseAddress (0.00s)
+=== RUN   TestDNSFlood
+    lookup_test.go:541: test disabled; use -dnsflood to enable
+--- SKIP: TestDNSFlood (0.00s)
+=== RUN   TestLookupDotsWithLocalSource
+    lookup_test.go:623: skipping test: no external network in -short mode
+--- SKIP: TestLookupDotsWithLocalSource (0.00s)
+=== RUN   TestLookupDotsWithRemoteSource
+    lookup_test.go:667: skipping test: no external network in -short mode
+--- SKIP: TestLookupDotsWithRemoteSource (0.00s)
+=== RUN   TestLookupPort
+--- PASS: TestLookupPort (0.00s)
+=== RUN   TestLookupPort_Minimal
+--- PASS: TestLookupPort_Minimal (0.00s)
+=== RUN   TestLookupProtocol_Minimal
+--- PASS: TestLookupProtocol_Minimal (0.00s)
+=== RUN   TestLookupNonLDH
+--- PASS: TestLookupNonLDH (0.00s)
+=== RUN   TestLookupContextCancel
+    lookup_test.go:916: skipping test: no external network in -short mode
+--- SKIP: TestLookupContextCancel (0.00s)
+=== RUN   TestNilResolverLookup
+    lookup_test.go:982: skipping test: no external network in -short mode
+--- SKIP: TestNilResolverLookup (0.00s)
+=== RUN   TestLookupHostCancel
+    lookup_test.go:1002: skipping test: no external network in -short mode
+--- SKIP: TestLookupHostCancel (0.00s)
+=== RUN   TestConcurrentPreferGoResolversDial
+    lookup_test.go:1067: skipping test: no external network in -short mode
+--- SKIP: TestConcurrentPreferGoResolversDial (0.00s)
+=== RUN   TestIPVersion
+--- PASS: TestIPVersion (0.00s)
+=== RUN   TestLookupIPAddrPreservesContextValues
+--- PASS: TestLookupIPAddrPreservesContextValues (0.00s)
+=== RUN   TestLookupIPAddrConcurrentCallsForNetworks
+--- PASS: TestLookupIPAddrConcurrentCallsForNetworks (0.00s)
+=== RUN   TestResolverLookupIPWithEmptyHost
+--- PASS: TestResolverLookupIPWithEmptyHost (0.00s)
+=== RUN   TestWithUnexpiredValuesPreserved
+--- PASS: TestWithUnexpiredValuesPreserved (0.00s)
+=== RUN   TestLookupNullByte
+    lookup_test.go:1280: skipping test: no external network in -short mode
+--- SKIP: TestLookupNullByte (0.00s)
+=== RUN   TestResolverLookupIP
+    lookup_test.go:1286: skipping test: no external network in -short mode
+--- SKIP: TestResolverLookupIP (0.00s)
+=== RUN   TestDNSTimeout
+--- PASS: TestDNSTimeout (0.00s)
+=== RUN   TestLookupNoData
+    lookup_test.go:1436: skipping test: no external network in -short mode
+--- SKIP: TestLookupNoData (0.00s)
+=== RUN   TestLookupPortNotFound
+=== RUN   TestLookupPortNotFound/default_resolver
+=== RUN   TestLookupPortNotFound/forced_go_resolver
+=== RUN   TestLookupPortNotFound/forced_cgo_resolver
+--- PASS: TestLookupPortNotFound (0.00s)
+    --- PASS: TestLookupPortNotFound/default_resolver (0.00s)
+    --- PASS: TestLookupPortNotFound/forced_go_resolver (0.00s)
+    --- PASS: TestLookupPortNotFound/forced_cgo_resolver (0.00s)
+=== RUN   TestLookupPortDifferentNetwork
+=== RUN   TestLookupPortDifferentNetwork/default_resolver
+=== RUN   TestLookupPortDifferentNetwork/forced_go_resolver
+=== RUN   TestLookupPortDifferentNetwork/forced_cgo_resolver
+--- PASS: TestLookupPortDifferentNetwork (0.00s)
+    --- PASS: TestLookupPortDifferentNetwork/default_resolver (0.00s)
+    --- PASS: TestLookupPortDifferentNetwork/forced_go_resolver (0.00s)
+    --- PASS: TestLookupPortDifferentNetwork/forced_cgo_resolver (0.00s)
+=== RUN   TestLookupPortEmptyNetworkString
+=== RUN   TestLookupPortEmptyNetworkString/default_resolver
+=== RUN   TestLookupPortEmptyNetworkString/forced_go_resolver
+=== RUN   TestLookupPortEmptyNetworkString/forced_cgo_resolver
+--- PASS: TestLookupPortEmptyNetworkString (0.00s)
+    --- PASS: TestLookupPortEmptyNetworkString/default_resolver (0.00s)
+    --- PASS: TestLookupPortEmptyNetworkString/forced_go_resolver (0.00s)
+    --- PASS: TestLookupPortEmptyNetworkString/forced_cgo_resolver (0.00s)
+=== RUN   TestLookupPortIPNetworkString
+=== RUN   TestLookupPortIPNetworkString/default_resolver
+=== RUN   TestLookupPortIPNetworkString/forced_go_resolver
+=== RUN   TestLookupPortIPNetworkString/forced_cgo_resolver
+--- PASS: TestLookupPortIPNetworkString (0.00s)
+    --- PASS: TestLookupPortIPNetworkString/default_resolver (0.00s)
+    --- PASS: TestLookupPortIPNetworkString/forced_go_resolver (0.00s)
+    --- PASS: TestLookupPortIPNetworkString/forced_cgo_resolver (0.00s)
+=== RUN   TestLookupNoSuchHost
+    lookup_test.go:1541: skipping test: no external network in -short mode
+--- SKIP: TestLookupNoSuchHost (0.00s)
+=== RUN   TestDNSErrorUnwrap
+--- PASS: TestDNSErrorUnwrap (0.00s)
+=== RUN   TestNSLookupMX
+    lookup_windows_test.go:53: skipping test: no external network in -short mode
+--- SKIP: TestNSLookupMX (0.00s)
+=== RUN   TestNSLookupCNAME
+    lookup_windows_test.go:82: skipping test: no external network in -short mode
+--- SKIP: TestNSLookupCNAME (0.00s)
+=== RUN   TestNSLookupNS
+    lookup_windows_test.go:103: skipping test: no external network in -short mode
+--- SKIP: TestNSLookupNS (0.00s)
+=== RUN   TestNSLookupTXT
+    lookup_windows_test.go:129: skipping test: no external network in -short mode
+--- SKIP: TestNSLookupTXT (0.00s)
+=== RUN   TestLookupLocalPTR
+    lookup_windows_test.go:152: skipping test: no external network in -short mode
+--- SKIP: TestLookupLocalPTR (0.00s)
+=== RUN   TestLookupPTR
+    lookup_windows_test.go:177: skipping test: no external network in -short mode
+--- SKIP: TestLookupPTR (0.00s)
+=== RUN   TestParseMAC
+--- PASS: TestParseMAC (0.00s)
+=== RUN   TestForceCgoDNS
+--- PASS: TestForceCgoDNS (0.00s)
+=== RUN   TestForceGoDNS
+--- PASS: TestForceGoDNS (0.00s)
+=== RUN   TestCloseRead
+=== PAUSE TestCloseRead
+=== RUN   TestCloseWrite
+=== PAUSE TestCloseWrite
+=== RUN   TestConnClose
+=== PAUSE TestConnClose
+=== RUN   TestListenerClose
+=== PAUSE TestListenerClose
+=== RUN   TestPacketConnClose
+=== PAUSE TestPacketConnClose
+=== RUN   TestAcceptIgnoreAbortedConnRequest
+--- PASS: TestAcceptIgnoreAbortedConnRequest (0.00s)
+=== RUN   TestZeroByteRead
+=== PAUSE TestZeroByteRead
+=== RUN   TestReadTimeoutUnblocksRead
+--- PASS: TestReadTimeoutUnblocksRead (0.10s)
+=== RUN   TestCloseUnblocksRead
+=== PAUSE TestCloseUnblocksRead
+=== RUN   TestCloseUnblocksReadUDP
+=== PAUSE TestCloseUnblocksReadUDP
+=== RUN   TestNotTemporaryRead
+=== PAUSE TestNotTemporaryRead
+=== RUN   TestErrors
+--- PASS: TestErrors (0.00s)
+=== RUN   TestAcceptIgnoreSomeErrors
+--- PASS: TestAcceptIgnoreSomeErrors (0.32s)
+=== RUN   TestInterfacesWithNetsh
+--- PASS: TestInterfacesWithNetsh (3.84s)
+=== RUN   TestInterfaceAddrsWithNetsh
+--- PASS: TestInterfaceAddrsWithNetsh (0.86s)
+=== RUN   TestInterfaceHardwareAddrWithGetmac
+--- PASS: TestInterfaceHardwareAddrWithGetmac (0.77s)
+=== RUN   TestPacketConn
+    packetconn_test.go:23: skipping unixgram test
+--- PASS: TestPacketConn (0.00s)
+=== RUN   TestConnAndPacketConn
+    packetconn_test.go:23: skipping unixgram test
+--- PASS: TestConnAndPacketConn (0.00s)
+=== RUN   TestReadLine
+    parse_test.go:19: not supported on windows
+--- SKIP: TestReadLine (0.00s)
+=== RUN   TestDtoi
+--- PASS: TestDtoi (0.00s)
+=== RUN   TestParsePort
+--- PASS: TestParsePort (0.00s)
+=== RUN   TestTCPListenerSpecificMethods
+--- PASS: TestTCPListenerSpecificMethods (0.00s)
+=== RUN   TestTCPConnSpecificMethods
+--- PASS: TestTCPConnSpecificMethods (0.00s)
+=== RUN   TestUDPConnSpecificMethods
+--- PASS: TestUDPConnSpecificMethods (0.00s)
+=== RUN   TestIPConnSpecificMethods
+    protoconn_test.go:164: skipping: ip4 not supported
+--- SKIP: TestIPConnSpecificMethods (0.00s)
+=== RUN   TestUnixListenerSpecificMethods
+--- PASS: TestUnixListenerSpecificMethods (0.00s)
+=== RUN   TestUnixConnSpecificMethods
+    protoconn_test.go:248: unixgram test
+--- SKIP: TestUnixConnSpecificMethods (0.00s)
+=== RUN   TestRawConnReadWrite
+=== RUN   TestRawConnReadWrite/TCP
+=== RUN   TestRawConnReadWrite/Deadline
+    rawconn_test.go:97: not supported on windows
+--- PASS: TestRawConnReadWrite (0.00s)
+    --- PASS: TestRawConnReadWrite/TCP (0.00s)
+    --- SKIP: TestRawConnReadWrite/Deadline (0.00s)
+=== RUN   TestRawConnControl
+=== RUN   TestRawConnControl/TCP
+--- PASS: TestRawConnControl (0.00s)
+    --- PASS: TestRawConnControl/TCP (0.00s)
+=== RUN   TestResolverDialFunc
+=== RUN   TestResolverDialFunc/LookupIP
+=== NAME  TestResolverDialFunc
+    resolverdialfunc_test.go:28: StartDial("udp", "168.63.129.16:53") ...
+    resolverdialfunc_test.go:28: StartDial("udp", "168.63.129.16:53") ...
+    resolverdialfunc_test.go:32: Header: {ID:51716 Response:false OpCode:0 Authoritative:false Truncated:false RecursionDesired:true RecursionAvailable:false AuthenticData:false CheckingDisabled:false RCode:RCodeSuccess} for "something-that-is-a-not-a-real-domain.fake-tld." (type=TypeA, class=ClassINET)
+    resolverdialfunc_test.go:32: Header: {ID:59632 Response:false OpCode:0 Authoritative:false Truncated:false RecursionDesired:true RecursionAvailable:false AuthenticData:false CheckingDisabled:false RCode:RCodeSuccess} for "something-that-is-a-not-a-real-domain.fake-tld." (type=TypeAAAA, class=ClassINET)
+=== RUN   TestResolverDialFunc/LookupSRV
+=== NAME  TestResolverDialFunc
+    resolverdialfunc_test.go:28: StartDial("udp", "168.63.129.16:53") ...
+    resolverdialfunc_test.go:32: Header: {ID:8845 Response:false OpCode:0 Authoritative:false Truncated:false RecursionDesired:true RecursionAvailable:false AuthenticData:false CheckingDisabled:false RCode:RCodeSuccess} for "_some-service._tcp.something-that-is-a-not-a-real-domain.fake-tld." (type=TypeSRV, class=ClassINET)
+--- PASS: TestResolverDialFunc (0.00s)
+    --- PASS: TestResolverDialFunc/LookupIP (0.00s)
+    --- PASS: TestResolverDialFunc/LookupSRV (0.00s)
+=== RUN   TestSendfile
+    sendfile_test.go:177: received 0 bytes; expected 567198
+    sendfile_test.go:181: retrieved data hash did not match
+    sendfile_test.go:185: open ../testdata/Isaac.Newton-Opticks.txt: The system cannot find the path specified.
+--- FAIL: TestSendfile (0.00s)
+=== RUN   TestSendfileWithExactLimit
+    sendfile_test.go:177: received 0 bytes; expected 567198
+    sendfile_test.go:181: retrieved data hash did not match
+    sendfile_test.go:185: open ../testdata/Isaac.Newton-Opticks.txt: The system cannot find the path specified.
+--- FAIL: TestSendfileWithExactLimit (0.00s)
+=== RUN   TestSendfileWithLimitLargerThanFile
+    sendfile_test.go:177: received 0 bytes; expected 567198
+    sendfile_test.go:181: retrieved data hash did not match
+    sendfile_test.go:185: open ../testdata/Isaac.Newton-Opticks.txt: The system cannot find the path specified.
+--- FAIL: TestSendfileWithLimitLargerThanFile (0.00s)
+=== RUN   TestSendfileWithLargeFile
+    sendfile_test.go:102: Skip it during short testing
+--- SKIP: TestSendfileWithLargeFile (0.00s)
+=== RUN   TestSendfileParts
+    sendfile_test.go:238: unexpected server reply "", want "Produced "
+    sendfile_test.go:242: open ../testdata/Isaac.Newton-Opticks.txt: The system cannot find the path specified.
+--- FAIL: TestSendfileParts (0.00s)
+=== RUN   TestSendfileSeeked
+    sendfile_test.go:298: Got 0 bytes; want 10240
+    sendfile_test.go:302: open ../testdata/Isaac.Newton-Opticks.txt: The system cannot find the path specified.
+--- FAIL: TestSendfileSeeked (0.00s)
+=== RUN   TestSendfilePipe
+    sendfile_test.go:311: skipping on windows
+--- SKIP: TestSendfilePipe (0.00s)
+=== RUN   TestSendfileOnWriteTimeoutExceeded
+    sendfile_test.go:467: open ../testdata/Isaac.Newton-Opticks.txt: The system cannot find the path specified.
+--- FAIL: TestSendfileOnWriteTimeoutExceeded (0.00s)
+=== RUN   TestTCPServer
+=== RUN   TestTCPServer/tcp_:0<-127.0.0.1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_0.0.0.0:0<-127.0.0.1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_[::ffff:0.0.0.0]:0<-127.0.0.1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_[::]:0<-::1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_:0<-::1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_0.0.0.0:0<-::1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_[::ffff:0.0.0.0]:0<-::1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_[::]:0<-127.0.0.1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_:0<-127.0.0.1#01
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_0.0.0.0:0<-127.0.0.1#01
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_[::ffff:0.0.0.0]:0<-127.0.0.1#01
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_[::]:0<-::1#01
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_:0<-::1#01
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_0.0.0.0:0<-::1#01
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_[::ffff:0.0.0.0]:0<-::1#01
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_[::]:0<-127.0.0.1#01
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp_127.0.0.1:0<-127.0.0.1
+=== RUN   TestTCPServer/tcp_[::ffff:127.0.0.1]:0<-127.0.0.1
+=== RUN   TestTCPServer/tcp_[::1]:0<-::1
+=== RUN   TestTCPServer/tcp4_:0<-127.0.0.1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp4_0.0.0.0:0<-127.0.0.1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp4_[::ffff:0.0.0.0]:0<-127.0.0.1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp4_127.0.0.1:0<-127.0.0.1
+=== RUN   TestTCPServer/tcp6_:0<-::1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp6_[::]:0<-::1
+    server_test.go:60: not testable
+=== RUN   TestTCPServer/tcp6_[::1]:0<-::1
+--- PASS: TestTCPServer (0.01s)
+    --- SKIP: TestTCPServer/tcp_:0<-127.0.0.1 (0.00s)
+    --- SKIP: TestTCPServer/tcp_0.0.0.0:0<-127.0.0.1 (0.00s)
+    --- SKIP: TestTCPServer/tcp_[::ffff:0.0.0.0]:0<-127.0.0.1 (0.00s)
+    --- SKIP: TestTCPServer/tcp_[::]:0<-::1 (0.00s)
+    --- SKIP: TestTCPServer/tcp_:0<-::1 (0.00s)
+    --- SKIP: TestTCPServer/tcp_0.0.0.0:0<-::1 (0.00s)
+    --- SKIP: TestTCPServer/tcp_[::ffff:0.0.0.0]:0<-::1 (0.00s)
+    --- SKIP: TestTCPServer/tcp_[::]:0<-127.0.0.1 (0.00s)
+    --- SKIP: TestTCPServer/tcp_:0<-127.0.0.1#01 (0.00s)
+    --- SKIP: TestTCPServer/tcp_0.0.0.0:0<-127.0.0.1#01 (0.00s)
+    --- SKIP: TestTCPServer/tcp_[::ffff:0.0.0.0]:0<-127.0.0.1#01 (0.00s)
+    --- SKIP: TestTCPServer/tcp_[::]:0<-::1#01 (0.00s)
+    --- SKIP: TestTCPServer/tcp_:0<-::1#01 (0.00s)
+    --- SKIP: TestTCPServer/tcp_0.0.0.0:0<-::1#01 (0.00s)
+    --- SKIP: TestTCPServer/tcp_[::ffff:0.0.0.0]:0<-::1#01 (0.00s)
+    --- SKIP: TestTCPServer/tcp_[::]:0<-127.0.0.1#01 (0.00s)
+    --- PASS: TestTCPServer/tcp_127.0.0.1:0<-127.0.0.1 (0.00s)
+    --- PASS: TestTCPServer/tcp_[::ffff:127.0.0.1]:0<-127.0.0.1 (0.00s)
+    --- PASS: TestTCPServer/tcp_[::1]:0<-::1 (0.00s)
+    --- SKIP: TestTCPServer/tcp4_:0<-127.0.0.1 (0.00s)
+    --- SKIP: TestTCPServer/tcp4_0.0.0.0:0<-127.0.0.1 (0.00s)
+    --- SKIP: TestTCPServer/tcp4_[::ffff:0.0.0.0]:0<-127.0.0.1 (0.00s)
+    --- PASS: TestTCPServer/tcp4_127.0.0.1:0<-127.0.0.1 (0.00s)
+    --- SKIP: TestTCPServer/tcp6_:0<-::1 (0.00s)
+    --- SKIP: TestTCPServer/tcp6_[::]:0<-::1 (0.00s)
+    --- PASS: TestTCPServer/tcp6_[::1]:0<-::1 (0.00s)
+=== RUN   TestUnixAndUnixpacketServer
+    server_test.go:185: connected @->C:\Users\RUNNER~1\AppData\Local\Temp\251738848\sock
+    server_test.go:185: connected @->C:\Users\RUNNER~1\AppData\Local\Temp\251738848\sock
+    server_test.go:185: connected @->C:\Users\RUNNER~1\AppData\Local\Temp\251738848\sock
+    server_test.go:141: skipping unix @nettest/go/unix test
+    server_test.go:141: skipping unixpacket C:\Users\RUNNER~1\AppData\Local\Temp\4188470355\sock test
+    server_test.go:141: skipping unixpacket @nettest/go/unixpacket test
+--- PASS: TestUnixAndUnixpacketServer (0.00s)
+=== RUN   TestUDPServer
+=== RUN   TestUDPServer/0
+    server_test.go:255: skipping udp :0<-127.0.0.1 test
+=== RUN   TestUDPServer/1
+    server_test.go:255: skipping udp 0.0.0.0:0<-127.0.0.1 test
+=== RUN   TestUDPServer/2
+    server_test.go:255: skipping udp [::ffff:0.0.0.0]:0<-127.0.0.1 test
+=== RUN   TestUDPServer/3
+    server_test.go:255: skipping udp [::]:0<-::1 test
+=== RUN   TestUDPServer/4
+    server_test.go:255: skipping udp :0<-::1 test
+=== RUN   TestUDPServer/5
+    server_test.go:255: skipping udp 0.0.0.0:0<-::1 test
+=== RUN   TestUDPServer/6
+    server_test.go:255: skipping udp [::ffff:0.0.0.0]:0<-::1 test
+=== RUN   TestUDPServer/7
+    server_test.go:255: skipping udp [::]:0<-127.0.0.1 test
+=== RUN   TestUDPServer/8
+    server_test.go:255: skipping udp :0<-127.0.0.1 test
+=== RUN   TestUDPServer/9
+    server_test.go:255: skipping udp 0.0.0.0:0<-127.0.0.1 test
+=== RUN   TestUDPServer/10
+    server_test.go:255: skipping udp [::ffff:0.0.0.0]:0<-127.0.0.1 test
+=== RUN   TestUDPServer/11
+    server_test.go:255: skipping udp [::]:0<-::1 test
+=== RUN   TestUDPServer/12
+    server_test.go:255: skipping udp :0<-::1 test
+=== RUN   TestUDPServer/13
+    server_test.go:255: skipping udp 0.0.0.0:0<-::1 test
+=== RUN   TestUDPServer/14
+    server_test.go:255: skipping udp [::ffff:0.0.0.0]:0<-::1 test
+=== RUN   TestUDPServer/15
+    server_test.go:255: skipping udp [::]:0<-127.0.0.1 test
+=== RUN   TestUDPServer/16
+    server_test.go:257: udp 127.0.0.1:0<-127.0.0.1
+=== RUN   TestUDPServer/17
+    server_test.go:257: udp [::ffff:127.0.0.1]:0<-127.0.0.1
+=== RUN   TestUDPServer/18
+    server_test.go:257: udp [::1]:0<-::1
+=== RUN   TestUDPServer/19
+    server_test.go:255: skipping udp4 :0<-127.0.0.1 test
+=== RUN   TestUDPServer/20
+    server_test.go:255: skipping udp4 0.0.0.0:0<-127.0.0.1 test
+=== RUN   TestUDPServer/21
+    server_test.go:255: skipping udp4 [::ffff:0.0.0.0]:0<-127.0.0.1 test
+=== RUN   TestUDPServer/22
+    server_test.go:257: udp4 127.0.0.1:0<-127.0.0.1
+=== RUN   TestUDPServer/23
+    server_test.go:255: skipping udp6 :0<-::1 test
+=== RUN   TestUDPServer/24
+    server_test.go:255: skipping udp6 [::]:0<-::1 test
+=== RUN   TestUDPServer/25
+    server_test.go:257: udp6 [::1]:0<-::1
+=== RUN   TestUDPServer/26
+    server_test.go:257: udp 127.0.0.1:0<-127.0.0.1
+=== RUN   TestUDPServer/27
+    server_test.go:257: udp [::1]:0<-::1
+--- PASS: TestUDPServer (0.00s)
+    --- SKIP: TestUDPServer/0 (0.00s)
+    --- SKIP: TestUDPServer/1 (0.00s)
+    --- SKIP: TestUDPServer/2 (0.00s)
+    --- SKIP: TestUDPServer/3 (0.00s)
+    --- SKIP: TestUDPServer/4 (0.00s)
+    --- SKIP: TestUDPServer/5 (0.00s)
+    --- SKIP: TestUDPServer/6 (0.00s)
+    --- SKIP: TestUDPServer/7 (0.00s)
+    --- SKIP: TestUDPServer/8 (0.00s)
+    --- SKIP: TestUDPServer/9 (0.00s)
+    --- SKIP: TestUDPServer/10 (0.00s)
+    --- SKIP: TestUDPServer/11 (0.00s)
+    --- SKIP: TestUDPServer/12 (0.00s)
+    --- SKIP: TestUDPServer/13 (0.00s)
+    --- SKIP: TestUDPServer/14 (0.00s)
+    --- SKIP: TestUDPServer/15 (0.00s)
+    --- PASS: TestUDPServer/16 (0.00s)
+    --- PASS: TestUDPServer/17 (0.00s)
+    --- PASS: TestUDPServer/18 (0.00s)
+    --- SKIP: TestUDPServer/19 (0.00s)
+    --- SKIP: TestUDPServer/20 (0.00s)
+    --- SKIP: TestUDPServer/21 (0.00s)
+    --- PASS: TestUDPServer/22 (0.00s)
+    --- SKIP: TestUDPServer/23 (0.00s)
+    --- SKIP: TestUDPServer/24 (0.00s)
+    --- PASS: TestUDPServer/25 (0.00s)
+    --- PASS: TestUDPServer/26 (0.00s)
+    --- PASS: TestUDPServer/27 (0.00s)
+=== RUN   TestUnixgramServer
+=== RUN   TestUnixgramServer/0
+    server_test.go:344: skipping unixgram C:\Users\RUNNER~1\AppData\Local\Temp\1823593346\sock<-C:\Users\RUNNER~1\AppData\Local\Temp\3742730087\sock test
+=== RUN   TestUnixgramServer/1
+    server_test.go:344: skipping unixgram C:\Users\RUNNER~1\AppData\Local\Temp\1328928642\sock<-C:\Users\RUNNER~1\AppData\Local\Temp\4275244727\sock test
+=== RUN   TestUnixgramServer/2
+    server_test.go:344: skipping unixgram @nettest/go/unixgram/server<-@nettest/go/unixgram/client test
+--- PASS: TestUnixgramServer (0.00s)
+    --- SKIP: TestUnixgramServer/0 (0.00s)
+    --- SKIP: TestUnixgramServer/1 (0.00s)
+    --- SKIP: TestUnixgramServer/2 (0.00s)
+=== RUN   TestTCPConnKeepAliveConfigDialer
+--- PASS: TestTCPConnKeepAliveConfigDialer (0.00s)
+=== RUN   TestTCPConnKeepAliveConfigListener
+--- PASS: TestTCPConnKeepAliveConfigListener (0.01s)
+=== RUN   TestTCPConnKeepAliveConfig
+--- PASS: TestTCPConnKeepAliveConfig (0.00s)
+=== RUN   TestResolveTCPAddr
+--- PASS: TestResolveTCPAddr (0.00s)
+=== RUN   TestTCPListenerName
+    tcpsock_test.go:360: skipping test: no external network in -short mode
+--- SKIP: TestTCPListenerName (0.00s)
+=== RUN   TestIPv6LinkLocalUnicastTCP
+    tcpsock_test.go:376: skipping test: no external network in -short mode
+--- SKIP: TestIPv6LinkLocalUnicastTCP (0.00s)
+=== RUN   TestTCPConcurrentAccept
+--- PASS: TestTCPConcurrentAccept (0.05s)
+=== RUN   TestTCPReadWriteAllocs
+--- PASS: TestTCPReadWriteAllocs (0.01s)
+=== RUN   TestTCPStress
+--- PASS: TestTCPStress (0.00s)
+=== RUN   TestTCPBig
+    tcpsock_test.go:627: test disabled; use -tcpbig to enable
+--- SKIP: TestTCPBig (0.00s)
+=== RUN   TestCopyPipeIntoTCP
+--- PASS: TestCopyPipeIntoTCP (0.10s)
+=== RUN   TestDialTCPDefaultKeepAlive
+--- PASS: TestDialTCPDefaultKeepAlive (0.00s)
+=== RUN   TestTCPListenAfterClose
+--- PASS: TestTCPListenAfterClose (0.01s)
+=== RUN   TestDialTimeout
+=== PAUSE TestDialTimeout
+=== RUN   TestDialTimeoutMaxDuration
+=== RUN   TestDialTimeoutMaxDuration/timeout=2562047h47m16.854775807s/delta=0s
+=== RUN   TestDialTimeoutMaxDuration/timeout=0s/delta=2562047h47m16.854775807s
+--- PASS: TestDialTimeoutMaxDuration (0.00s)
+    --- PASS: TestDialTimeoutMaxDuration/timeout=2562047h47m16.854775807s/delta=0s (0.00s)
+    --- PASS: TestDialTimeoutMaxDuration/timeout=0s/delta=2562047h47m16.854775807s (0.00s)
+=== RUN   TestAcceptTimeout
+=== PAUSE TestAcceptTimeout
+=== RUN   TestAcceptTimeoutMustReturn
+=== PAUSE TestAcceptTimeoutMustReturn
+=== RUN   TestAcceptTimeoutMustNotReturn
+=== PAUSE TestAcceptTimeoutMustNotReturn
+=== RUN   TestReadTimeout
+--- PASS: TestReadTimeout (0.05s)
+=== RUN   TestReadTimeoutMustNotReturn
+=== PAUSE TestReadTimeoutMustNotReturn
+=== RUN   TestReadFromTimeout
+--- PASS: TestReadFromTimeout (0.05s)
+=== RUN   TestWriteTimeout
+=== PAUSE TestWriteTimeout
+=== RUN   TestWriteTimeoutMustNotReturn
+=== PAUSE TestWriteTimeoutMustNotReturn
+=== RUN   TestWriteToTimeout
+=== PAUSE TestWriteToTimeout
+=== RUN   TestReadTimeoutFluctuation
+    timeout_test.go:749: SetReadDeadline(+1ms)
+    timeout_test.go:783: Read took 1.1354ms (expected 1ms); trying with longer timeout
+    timeout_test.go:749: SetReadDeadline(+1.41925ms)
+    timeout_test.go:783: Read took 1.9939ms (expected 1.41925ms); trying with longer timeout
+    timeout_test.go:749: SetReadDeadline(+2.492375ms)
+    timeout_test.go:783: Read took 3.1351ms (expected 2.492375ms); trying with longer timeout
+    timeout_test.go:749: SetReadDeadline(+3.918875ms)
+--- PASS: TestReadTimeoutFluctuation (0.01s)
+=== RUN   TestReadFromTimeoutFluctuation
+    timeout_test.go:806: SetReadDeadline(+1ms)
+    timeout_test.go:840: ReadFrom took 1.6151ms (expected 1ms); trying with longer timeout
+    timeout_test.go:806: SetReadDeadline(+2.018875ms)
+    timeout_test.go:840: ReadFrom took 2.6062ms (expected 2.018875ms); trying with longer timeout
+    timeout_test.go:806: SetReadDeadline(+3.25775ms)
+    timeout_test.go:840: ReadFrom took 3.6221ms (expected 3.25775ms); trying with longer timeout
+    timeout_test.go:806: SetReadDeadline(+4.527625ms)
+    timeout_test.go:840: ReadFrom took 5.1211ms (expected 4.527625ms); trying with longer timeout
+    timeout_test.go:806: SetReadDeadline(+6.401375ms)
+--- PASS: TestReadFromTimeoutFluctuation (0.02s)
+=== RUN   TestWriteTimeoutFluctuation
+    timeout_test.go:866: SetWriteDeadline(+1ms)
+    timeout_test.go:907: Wrote 5282 bytes into send buffer; retrying until buffer is full
+    timeout_test.go:866: SetWriteDeadline(+2ms)
+    timeout_test.go:907: Wrote 8094 bytes into send buffer; retrying until buffer is full
+    timeout_test.go:866: SetWriteDeadline(+4ms)
+--- PASS: TestWriteTimeoutFluctuation (0.01s)
+=== RUN   TestVariousDeadlines
+=== PAUSE TestVariousDeadlines
+=== RUN   TestVariousDeadlines1Proc
+    timeout_test.go:939: skipping in short mode
+--- SKIP: TestVariousDeadlines1Proc (0.00s)
+=== RUN   TestVariousDeadlines4Proc
+    timeout_test.go:949: skipping in short mode
+--- SKIP: TestVariousDeadlines4Proc (0.00s)
+=== RUN   TestReadWriteProlongedTimeout
+=== PAUSE TestReadWriteProlongedTimeout
+=== RUN   TestReadWriteDeadlineRace
+=== PAUSE TestReadWriteDeadlineRace
+=== RUN   TestConcurrentSetDeadline
+--- PASS: TestConcurrentSetDeadline (0.00s)
+=== RUN   TestResolveUDPAddr
+--- PASS: TestResolveUDPAddr (0.00s)
+=== RUN   TestWriteToUDP
+=== RUN   TestWriteToUDP/udp4
+=== RUN   TestWriteToUDP/udp6
+--- PASS: TestWriteToUDP (0.00s)
+    --- PASS: TestWriteToUDP/udp4 (0.00s)
+    --- PASS: TestWriteToUDP/udp6 (0.00s)
+=== RUN   TestUDPConnLocalName
+    udpsock_test.go:247: skipping test: no external network in -short mode
+--- SKIP: TestUDPConnLocalName (0.00s)
+=== RUN   TestUDPConnLocalAndRemoteNames
+--- PASS: TestUDPConnLocalAndRemoteNames (0.00s)
+=== RUN   TestIPv6LinkLocalUnicastUDP
+    udpsock_test.go:311: skipping test: no external network in -short mode
+--- SKIP: TestIPv6LinkLocalUnicastUDP (0.00s)
+=== RUN   TestUDPZeroBytePayload
+--- PASS: TestUDPZeroBytePayload (0.00s)
+=== RUN   TestUDPZeroByteBuffer
+--- PASS: TestUDPZeroByteBuffer (0.00s)
+=== RUN   TestUDPReadSizeError
+--- PASS: TestUDPReadSizeError (0.00s)
+=== RUN   TestUDPReadTimeout
+--- PASS: TestUDPReadTimeout (0.00s)
+=== RUN   TestAllocs
+--- PASS: TestAllocs (0.01s)
+=== RUN   TestUDPIPVersionReadMsg
+--- PASS: TestUDPIPVersionReadMsg (0.00s)
+=== RUN   TestIPv6WriteMsgUDPAddrPortTargetAddrIPVersion
+--- PASS: TestIPv6WriteMsgUDPAddrPortTargetAddrIPVersion (0.00s)
+=== RUN   TestIPv4WriteMsgUDPAddrPortTargetAddrIPVersion
+--- PASS: TestIPv4WriteMsgUDPAddrPortTargetAddrIPVersion (0.00s)
+=== RUN   TestReadWriteMsgUDPAddrPortEmptyCmsg
+--- PASS: TestReadWriteMsgUDPAddrPortEmptyCmsg (0.00s)
+=== RUN   TestReadUnixgramWithUnnamedSocket
+    unixsock_test.go:24: unixgram test
+--- SKIP: TestReadUnixgramWithUnnamedSocket (0.00s)
+=== RUN   TestUnixgramZeroBytePayload
+    unixsock_test.go:82: unixgram test
+--- SKIP: TestUnixgramZeroBytePayload (0.00s)
+=== RUN   TestUnixgramZeroByteBuffer
+    unixsock_test.go:127: unixgram test
+--- SKIP: TestUnixgramZeroByteBuffer (0.00s)
+=== RUN   TestUnixgramWrite
+    unixsock_test.go:174: unixgram test
+--- SKIP: TestUnixgramWrite (0.00s)
+=== RUN   TestUnixConnLocalAndRemoteNames
+--- PASS: TestUnixConnLocalAndRemoteNames (0.00s)
+=== RUN   TestUnixgramConnLocalAndRemoteNames
+    unixsock_test.go:306: unixgram test
+--- SKIP: TestUnixgramConnLocalAndRemoteNames (0.00s)
+=== RUN   TestUnixUnlink
+=== RUN   TestUnixUnlink/Listen
+=== RUN   TestUnixUnlink/FileListener
+=== RUN   TestUnixUnlink/SecondClose
+=== RUN   TestUnixUnlink/Listen/SetUnlinkOnClose(true)
+=== RUN   TestUnixUnlink/Listen/SetUnlinkOnClose(false)
+=== RUN   TestUnixUnlink/FileListener/SetUnlinkOnClose(true)
+=== RUN   TestUnixUnlink/FileListener/SetUnlinkOnClose(false)
+--- PASS: TestUnixUnlink (0.01s)
+    --- PASS: TestUnixUnlink/Listen (0.00s)
+    --- PASS: TestUnixUnlink/FileListener (0.00s)
+    --- PASS: TestUnixUnlink/SecondClose (0.00s)
+    --- PASS: TestUnixUnlink/Listen/SetUnlinkOnClose(true) (0.00s)
+    --- PASS: TestUnixUnlink/Listen/SetUnlinkOnClose(false) (0.00s)
+    --- PASS: TestUnixUnlink/FileListener/SetUnlinkOnClose(true) (0.00s)
+    --- PASS: TestUnixUnlink/FileListener/SetUnlinkOnClose(false) (0.00s)
+=== RUN   TestUnixConnReadEOF
+    unixsock_test.go:486: unix sockets not reliable on windows
+--- SKIP: TestUnixConnReadEOF (0.00s)
+=== RUN   TestUnixConnLocalWindows
+--- PASS: TestUnixConnLocalWindows (0.00s)
+=== RUN   TestUnixAbstractLongNameNulStart
+--- PASS: TestUnixAbstractLongNameNulStart (0.00s)
+=== RUN   TestModeSocket
+--- PASS: TestModeSocket (0.00s)
+=== RUN   TestBuffers_read
+--- PASS: TestBuffers_read (0.00s)
+=== RUN   TestBuffers_consume
+--- PASS: TestBuffers_consume (0.00s)
+=== RUN   TestBuffers_WriteTo
+=== RUN   TestBuffers_WriteTo/WriteTo/0
+=== RUN   TestBuffers_WriteTo/WriteTo/10
+=== RUN   TestBuffers_WriteTo/WriteTo/1023
+=== RUN   TestBuffers_WriteTo/WriteTo/1024
+=== RUN   TestBuffers_WriteTo/WriteTo/1025
+=== RUN   TestBuffers_WriteTo/Copy/0
+=== RUN   TestBuffers_WriteTo/Copy/10
+=== RUN   TestBuffers_WriteTo/Copy/1023
+=== RUN   TestBuffers_WriteTo/Copy/1024
+=== RUN   TestBuffers_WriteTo/Copy/1025
+--- PASS: TestBuffers_WriteTo (0.01s)
+    --- PASS: TestBuffers_WriteTo/WriteTo/0 (0.00s)
+    --- PASS: TestBuffers_WriteTo/WriteTo/10 (0.00s)
+    --- PASS: TestBuffers_WriteTo/WriteTo/1023 (0.00s)
+    --- PASS: TestBuffers_WriteTo/WriteTo/1024 (0.00s)
+    --- PASS: TestBuffers_WriteTo/WriteTo/1025 (0.00s)
+    --- PASS: TestBuffers_WriteTo/Copy/0 (0.00s)
+    --- PASS: TestBuffers_WriteTo/Copy/10 (0.00s)
+    --- PASS: TestBuffers_WriteTo/Copy/1023 (0.00s)
+    --- PASS: TestBuffers_WriteTo/Copy/1024 (0.00s)
+    --- PASS: TestBuffers_WriteTo/Copy/1025 (0.00s)
+=== RUN   TestWritevError
+    writev_test.go:184: skipping the test: windows does not have problem sending large chunks of data
+--- SKIP: TestWritevError (0.00s)
+=== RUN   TestPipe
+=== RUN   TestPipe/BasicIO
+=== RUN   TestPipe/PingPong
+=== RUN   TestPipe/RacyRead
+=== RUN   TestPipe/RacyWrite
+=== RUN   TestPipe/ReadTimeout
+=== RUN   TestPipe/WriteTimeout
+=== RUN   TestPipe/PastTimeout
+=== RUN   TestPipe/PresentTimeout
+=== RUN   TestPipe/FutureTimeout
+=== RUN   TestPipe/CloseTimeout
+=== RUN   TestPipe/ConcurrentMethods
+--- PASS: TestPipe (0.32s)
+    --- PASS: TestPipe/BasicIO (0.01s)
+    --- PASS: TestPipe/PingPong (0.00s)
+    --- PASS: TestPipe/RacyRead (0.01s)
+    --- PASS: TestPipe/RacyWrite (0.00s)
+    --- PASS: TestPipe/ReadTimeout (0.00s)
+    --- PASS: TestPipe/WriteTimeout (0.00s)
+    --- PASS: TestPipe/PastTimeout (0.00s)
+    --- PASS: TestPipe/PresentTimeout (0.10s)
+    --- PASS: TestPipe/FutureTimeout (0.10s)
+    --- PASS: TestPipe/CloseTimeout (0.10s)
+    --- PASS: TestPipe/ConcurrentMethods (0.00s)
+=== RUN   TestPipeCloseError
+--- PASS: TestPipeCloseError (0.00s)
+=== CONT  TestLookupGoogleSRV
+=== CONT  TestAcceptTimeout
+=== CONT  TestListenerClose
+=== RUN   TestAcceptTimeout/-5s
+=== RUN   TestListenerClose/tcp
+=== PAUSE TestAcceptTimeout/-5s
+=== PAUSE TestListenerClose/tcp
+=== CONT  TestReadWriteDeadlineRace
+=== RUN   TestListenerClose/unix
+=== NAME  TestLookupGoogleSRV
+    lookup_test.go:76: skipping test: no external network in -short mode
+=== RUN   TestAcceptTimeout/10ms
+=== PAUSE TestAcceptTimeout/10ms
+=== PAUSE TestListenerClose/unix
+=== CONT  TestReadWriteProlongedTimeout
+=== RUN   TestListenerClose/unixpacket
+    net_test.go:229: network unixpacket is not testable on the current platform
+=== CONT  TestVariousDeadlines
+    timeout_test.go:1002: 1ns 0/1
+--- SKIP: TestLookupGoogleSRV (0.00s)
+=== CONT  TestWriteToTimeout
+=== RUN   TestWriteToTimeout/-5s
+    timeout_test.go:650: #0: WriteTo: 0, write udp 127.0.0.1:59354->127.0.0.1:59353: i/o timeout
+    timeout_test.go:677: WriteTo timed out as expected
+    timeout_test.go:650: #1: WriteTo: 0, write udp 127.0.0.1:59354->127.0.0.1:59353: i/o timeout
+    timeout_test.go:677: WriteTo timed out as expected
+=== RUN   TestWriteToTimeout/10ms
+    timeout_test.go:650: #0: WriteTo: 20, <nil>
+    timeout_test.go:654: WriteTo succeeded; sleeping 3.333333ms
+=== NAME  TestVariousDeadlines
+    timeout_test.go:1018: 1ns 0/1: good timeout after 2.1428ms; 0 bytes
+    timeout_test.go:1002: 2ns 0/1
+    timeout_test.go:1018: 2ns 0/1: good timeout after 1.1887ms; 0 bytes
+    timeout_test.go:1002: 5ns 0/1
+=== NAME  TestWriteToTimeout/10ms
+    timeout_test.go:650: #1: WriteTo: 20, <nil>
+    timeout_test.go:654: WriteTo succeeded; sleeping 3.333333ms
+=== NAME  TestVariousDeadlines
+    timeout_test.go:1018: 5ns 0/1: good timeout after 655µs; 0 bytes
+    timeout_test.go:1002: 50ns 0/1
+    timeout_test.go:1018: 50ns 0/1: good timeout after 729.6µs; 0 bytes
+    timeout_test.go:1002: 100ns 0/1
+    timeout_test.go:1018: 100ns 0/1: good timeout after 625µs; 0 bytes
+    timeout_test.go:1002: 200ns 0/1
+=== NAME  TestWriteToTimeout/10ms
+    timeout_test.go:650: #2: WriteTo: 20, <nil>
+    timeout_test.go:654: WriteTo succeeded; sleeping 3.333333ms
+=== NAME  TestVariousDeadlines
+    timeout_test.go:1018: 200ns 0/1: good timeout after 2.8409ms; 0 bytes
+    timeout_test.go:1002: 500ns 0/1
+    timeout_test.go:1018: 500ns 0/1: good timeout after 1.4171ms; 0 bytes
+    timeout_test.go:1002: 750ns 0/1
+    timeout_test.go:1018: 750ns 0/1: good timeout after 593.7µs; 0 bytes
+    timeout_test.go:1002: 1µs 0/1
+    timeout_test.go:1018: 1µs 0/1: good timeout after 607.3µs; 0 bytes
+    timeout_test.go:1002: 5µs 0/1
+    timeout_test.go:1018: 5µs 0/1: good timeout after 577.9µs; 0 bytes
+    timeout_test.go:1002: 25µs 0/1
+=== NAME  TestWriteToTimeout/10ms
+    timeout_test.go:650: #3: WriteTo: 0, write udp 127.0.0.1:59355->127.0.0.1:59353: i/o timeout
+    timeout_test.go:677: WriteTo timed out as expected
+    timeout_test.go:650: #4: WriteTo: 0, write udp 127.0.0.1:59355->127.0.0.1:59353: i/o timeout
+    timeout_test.go:677: WriteTo timed out as expected
+--- PASS: TestWriteToTimeout (0.01s)
+    --- PASS: TestWriteToTimeout/-5s (0.00s)
+    --- PASS: TestWriteToTimeout/10ms (0.01s)
+=== CONT  TestWriteTimeoutMustNotReturn
+=== NAME  TestVariousDeadlines
+    timeout_test.go:1018: 25µs 0/1: good timeout after 885.8µs; 0 bytes
+    timeout_test.go:1002: 250µs 0/1
+    timeout_test.go:1018: 250µs 0/1: good timeout after 688.4µs; 0 bytes
+    timeout_test.go:1002: 500µs 0/1
+    timeout_test.go:1018: 500µs 0/1: good timeout after 782.9µs; 0 bytes
+--- PASS: TestVariousDeadlines (0.01s)
+=== CONT  TestWriteTimeout
+--- PASS: TestReadWriteProlongedTimeout (0.02s)
+=== CONT  TestReadTimeoutMustNotReturn
+--- PASS: TestWriteTimeout (0.01s)
+=== CONT  TestAcceptTimeoutMustNotReturn
+--- PASS: TestReadWriteDeadlineRace (0.04s)
+=== CONT  TestAcceptTimeoutMustReturn
+--- PASS: TestAcceptTimeoutMustReturn (0.01s)
+=== CONT  TestCloseRead
+=== RUN   TestCloseRead/tcp
+=== PAUSE TestCloseRead/tcp
+=== RUN   TestCloseRead/unix
+=== PAUSE TestCloseRead/unix
+=== RUN   TestCloseRead/unixpacket
+    net_test.go:29: network unixpacket is not testable on the current platform
+=== CONT  TestConnClose
+=== RUN   TestConnClose/tcp
+=== PAUSE TestConnClose/tcp
+=== RUN   TestConnClose/unix
+=== PAUSE TestConnClose/unix
+=== RUN   TestConnClose/unixpacket
+    net_test.go:188: network unixpacket is not testable on the current platform
+=== CONT  TestCloseWrite
+=== RUN   TestCloseWrite/tcp
+=== PAUSE TestCloseWrite/tcp
+=== RUN   TestCloseWrite/unix
+=== PAUSE TestCloseWrite/unix
+=== RUN   TestCloseWrite/unixpacket
+    net_test.go:87: network unixpacket is not testable on the current platform
+=== CONT  TestCloseUnblocksReadUDP
+    net_test.go:543: got expected UDP read error
+--- PASS: TestCloseUnblocksReadUDP (0.00s)
+=== CONT  TestDialTimeout
+=== RUN   TestDialTimeout/-5s/0s
+=== RUN   TestDialTimeout/0s/-5s
+=== RUN   TestDialTimeout/-5s/5s
+=== RUN   TestDialTimeout/-2562047h47m16.854775808s/0s
+=== RUN   TestDialTimeout/0s/-2562047h47m16.854775808s
+=== RUN   TestDialTimeout/1ms/0s
+    timeout_test.go:104: closing spurious connection from Dial
+    timeout_test.go:116: reducing Timeout to 500µs
+=== RUN   TestDialTimeout/0s/1ms
+    timeout_test.go:104: closing spurious connection from Dial
+    timeout_test.go:112: reducing Deadline delta to 500µs
+=== RUN   TestDialTimeout/1ms/5s
+    timeout_test.go:104: closing spurious connection from Dial
+    timeout_test.go:112: reducing Deadline delta to 2.5s
+    timeout_test.go:116: reducing Timeout to 500µs
+--- PASS: TestDialTimeout (0.01s)
+    --- PASS: TestDialTimeout/-5s/0s (0.00s)
+    --- PASS: TestDialTimeout/0s/-5s (0.00s)
+    --- PASS: TestDialTimeout/-5s/5s (0.00s)
+    --- PASS: TestDialTimeout/-2562047h47m16.854775808s/0s (0.00s)
+    --- PASS: TestDialTimeout/0s/-2562047h47m16.854775808s (0.00s)
+    --- PASS: TestDialTimeout/1ms/0s (0.00s)
+    --- PASS: TestDialTimeout/0s/1ms (0.00s)
+    --- PASS: TestDialTimeout/1ms/5s (0.00s)
+=== CONT  TestNotTemporaryRead
+--- PASS: TestNotTemporaryRead (0.00s)
+=== CONT  TestZeroByteRead
+=== RUN   TestZeroByteRead/tcp
+=== PAUSE TestZeroByteRead/tcp
+=== RUN   TestZeroByteRead/unix
+=== PAUSE TestZeroByteRead/unix
+=== RUN   TestZeroByteRead/unixpacket
+    net_test.go:349: network unixpacket is not testable on the current platform
+=== CONT  TestCloseUnblocksRead
+--- PASS: TestCloseUnblocksRead (0.02s)
+=== CONT  TestLookupGmailNS
+    lookup_test.go:171: skipping test: no external network in -short mode
+--- SKIP: TestLookupGmailNS (0.00s)
+=== CONT  TestLookupGmailTXT
+    lookup_test.go:220: skipping test: no external network in -short mode
+--- SKIP: TestLookupGmailTXT (0.00s)
+=== CONT  TestLookupGmailMX
+    lookup_test.go:125: skipping test: no external network in -short mode
+--- SKIP: TestLookupGmailMX (0.00s)
+=== CONT  TestPacketConnClose
+=== RUN   TestPacketConnClose/udp
+=== PAUSE TestPacketConnClose/udp
+=== RUN   TestPacketConnClose/unixgram
+    net_test.go:266: network unixgram is not testable on the current platform
+=== CONT  TestAcceptTimeout/-5s
+    timeout_test.go:223: Dialed 127.0.0.1:49288 -> 127.0.0.1:49287
+    timeout_test.go:233: ln.SetDeadline(time.Now().Add(-5s))
+    timeout_test.go:239: ln.Accept: accept tcp4 127.0.0.1:49287: i/o timeout
+=== CONT  TestAcceptTimeout/10ms
+    timeout_test.go:233: ln.SetDeadline(time.Now().Add(10ms))
+    timeout_test.go:239: ln.Accept: accept tcp4 127.0.0.1:49289: i/o timeout
+--- PASS: TestAcceptTimeout (0.00s)
+    --- PASS: TestAcceptTimeout/-5s (0.01s)
+    --- PASS: TestAcceptTimeout/10ms (0.01s)
+=== CONT  TestListenerClose/tcp
+=== CONT  TestListenerClose/unix
+--- PASS: TestListenerClose (0.00s)
+    --- SKIP: TestListenerClose/unixpacket (0.00s)
+    --- PASS: TestListenerClose/tcp (0.00s)
+    --- PASS: TestListenerClose/unix (0.00s)
+=== CONT  TestCloseRead/tcp
+=== CONT  TestCloseRead/unix
+--- PASS: TestCloseRead (0.00s)
+    --- SKIP: TestCloseRead/unixpacket (0.00s)
+    --- PASS: TestCloseRead/tcp (0.00s)
+    --- PASS: TestCloseRead/unix (0.00s)
+=== CONT  TestConnClose/tcp
+=== CONT  TestConnClose/unix
+--- PASS: TestConnClose (0.00s)
+    --- SKIP: TestConnClose/unixpacket (0.00s)
+    --- PASS: TestConnClose/tcp (0.00s)
+    --- PASS: TestConnClose/unix (0.00s)
+=== CONT  TestCloseWrite/tcp
+=== CONT  TestCloseWrite/unix
+--- PASS: TestWriteTimeoutMustNotReturn (0.10s)
+=== CONT  TestZeroByteRead/tcp
+=== CONT  TestZeroByteRead/unix
+--- PASS: TestZeroByteRead (0.00s)
+    --- SKIP: TestZeroByteRead/unixpacket (0.00s)
+    --- PASS: TestZeroByteRead/tcp (0.00s)
+    --- PASS: TestZeroByteRead/unix (0.00s)
+=== CONT  TestPacketConnClose/udp
+--- PASS: TestPacketConnClose (0.00s)
+    --- SKIP: TestPacketConnClose/unixgram (0.00s)
+    --- PASS: TestPacketConnClose/udp (0.00s)
+--- PASS: TestReadTimeoutMustNotReturn (0.10s)
+--- PASS: TestCloseWrite (0.00s)
+    --- SKIP: TestCloseWrite/unixpacket (0.00s)
+    --- PASS: TestCloseWrite/tcp (0.01s)
+    --- PASS: TestCloseWrite/unix (0.01s)
+--- PASS: TestAcceptTimeoutMustNotReturn (0.10s)
+=== RUN   ExampleIPv4
+--- PASS: ExampleIPv4 (0.00s)
+=== RUN   ExampleParseCIDR
+--- PASS: ExampleParseCIDR (0.00s)
+=== RUN   ExampleParseIP
+--- PASS: ExampleParseIP (0.00s)
+=== RUN   ExampleIP_DefaultMask
+--- PASS: ExampleIP_DefaultMask (0.00s)
+=== RUN   ExampleIP_Equal
+--- PASS: ExampleIP_Equal (0.00s)
+=== RUN   ExampleIP_IsGlobalUnicast
+--- PASS: ExampleIP_IsGlobalUnicast (0.00s)
+=== RUN   ExampleIP_IsInterfaceLocalMulticast
+--- PASS: ExampleIP_IsInterfaceLocalMulticast (0.00s)
+=== RUN   ExampleIP_IsLinkLocalMulticast
+--- PASS: ExampleIP_IsLinkLocalMulticast (0.00s)
+=== RUN   ExampleIP_IsLinkLocalUnicast
+--- PASS: ExampleIP_IsLinkLocalUnicast (0.00s)
+=== RUN   ExampleIP_IsLoopback
+--- PASS: ExampleIP_IsLoopback (0.00s)
+=== RUN   ExampleIP_IsMulticast
+--- PASS: ExampleIP_IsMulticast (0.00s)
+=== RUN   ExampleIP_IsPrivate
+--- PASS: ExampleIP_IsPrivate (0.00s)
+=== RUN   ExampleIP_IsUnspecified
+--- PASS: ExampleIP_IsUnspecified (0.00s)
+=== RUN   ExampleIP_Mask
+--- PASS: ExampleIP_Mask (0.00s)
+=== RUN   ExampleIP_String
+--- PASS: ExampleIP_String (0.00s)
+=== RUN   ExampleIP_To16
+--- PASS: ExampleIP_To16 (0.00s)
+=== RUN   ExampleIP_To4
+--- PASS: ExampleIP_To4 (0.00s)
+=== RUN   ExampleCIDRMask
+--- PASS: ExampleCIDRMask (0.00s)
+=== RUN   ExampleIPv4Mask
+--- PASS: ExampleIPv4Mask (0.00s)
+FAIL
+Inflight sockets:
+760: (inet4, datagram, default): syscallerr=<nil> socketerr=<nil>
+
+Socket statistical information:
+(local, seqpacket, default): opened=0 connected=0 listened=0 accepted=0 closed=0 openfailed=4 connectfailed=0 listenfailed=0 acceptfailed=0 closefailed=0
+(inet4, stream, default): opened=732 connected=0 listened=109 accepted=0 closed=731 openfailed=0 connectfailed=362 listenfailed=0 acceptfailed=249 closefailed=0
+(local, stream, default): opened=58 connected=17 listened=27 accepted=0 closed=58 openfailed=0 connectfailed=1 listenfailed=0 acceptfailed=8 closefailed=0
+(inet6, stream, default): opened=69 connected=0 listened=20 accepted=0 closed=69 openfailed=0 connectfailed=25 listenfailed=0 acceptfailed=20 closefailed=0
+(inet4, datagram, default): opened=71 connected=14 listened=0 accepted=0 closed=70 openfailed=0 connectfailed=1 listenfailed=0 acceptfailed=0 closefailed=0
+(inet6, datagram, default): opened=30 connected=4 listened=0 accepted=0 closed=30 openfailed=0 connectfailed=2 listenfailed=0 acceptfailed=0 closefailed=0
+(inet4, raw, 1): opened=1 connected=0 listened=0 accepted=0 closed=1 openfailed=0 connectfailed=0 listenfailed=0 acceptfailed=0 closefailed=0
+(local, datagram, default): opened=0 connected=0 listened=0 accepted=0 closed=0 openfailed=3 connectfailed=0 listenfailed=0 acceptfailed=0 closefailed=0
+

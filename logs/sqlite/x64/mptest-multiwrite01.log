@@ -1,0 +1,113 @@
+BEGIN: D:\a\Titania\Titania\out\bin\sqlite\x64\mptest.exe mptest.db D:\a\Titania\Titania\out\bin\sqlite\x64\mptest\multiwrite01.test
+With SQLite 3.47.2 2024-12-07 20:39:59 2aabe05e2e8cae4847a802ee2daddc1d7413d8fc560254d93ee3e72c14685b6c
+-DSQLITE_ATOMIC_INTRINSICS=0
+-DSQLITE_COMPILER=msvc-1952
+-DSQLITE_DEFAULT_AUTOVACUUM
+-DSQLITE_DEFAULT_CACHE_SIZE=-2000
+-DSQLITE_DEFAULT_FILE_FORMAT=4
+-DSQLITE_DEFAULT_JOURNAL_SIZE_LIMIT=-1
+-DSQLITE_DEFAULT_MMAP_SIZE=0
+-DSQLITE_DEFAULT_PAGE_SIZE=4096
+-DSQLITE_DEFAULT_PCACHE_INITSZ=20
+-DSQLITE_DEFAULT_RECURSIVE_TRIGGERS
+-DSQLITE_DEFAULT_SECTOR_SIZE=4096
+-DSQLITE_DEFAULT_SYNCHRONOUS=2
+-DSQLITE_DEFAULT_WAL_AUTOCHECKPOINT=1000
+-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=2
+-DSQLITE_DEFAULT_WORKER_THREADS=0
+-DSQLITE_DIRECT_OVERFLOW_READ
+-DSQLITE_MALLOC_SOFT_LIMIT=1024
+-DSQLITE_MAX_ATTACHED=10
+-DSQLITE_MAX_COLUMN=2000
+-DSQLITE_MAX_COMPOUND_SELECT=500
+-DSQLITE_MAX_DEFAULT_PAGE_SIZE=8192
+-DSQLITE_MAX_EXPR_DEPTH=1000
+-DSQLITE_MAX_FUNCTION_ARG=127
+-DSQLITE_MAX_LENGTH=1000000000
+-DSQLITE_MAX_LIKE_PATTERN_LENGTH=50000
+-DSQLITE_MAX_MMAP_SIZE=0x7fff0000
+-DSQLITE_MAX_PAGE_COUNT=0xfffffffe
+-DSQLITE_MAX_PAGE_SIZE=65536
+-DSQLITE_MAX_SQL_LENGTH=1000000000
+-DSQLITE_MAX_TRIGGER_DEPTH=1000
+-DSQLITE_MAX_VARIABLE_NUMBER=32766
+-DSQLITE_MAX_VDBE_OP=250000000
+-DSQLITE_MAX_WORKER_THREADS=8
+-DSQLITE_MUTEX_W32
+-DSQLITE_SYSTEM_MALLOC
+-DSQLITE_TEMP_STORE=1
+-DSQLITE_THREADSAFE=1
+03724.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest\multiwrite01.test] cycle 1
+07600.client01: start-client
+05768.client02: start-client
+08656.client03: start-client
+09168.client04: start-client
+04936.client05: start-client
+04936.client05: begin build-t5 (5)
+09168.client04: begin build-t4 (4)
+05768.client02: begin build-t2 (2)
+08656.client03: begin build-t3 (3)
+07600.client01: begin build-t1 (1)
+05768.client02: end build-t2 (2)
+09168.client04: end build-t4 (4)
+07600.client01: end build-t1 (1)
+04936.client05: end build-t5 (5)
+08656.client03: end build-t3 (3)
+09168.client04: begin multiwrite01.test:213 (10)
+09168.client04: end multiwrite01.test:213 (10)
+04936.client05: begin multiwrite01.test:183 (7)
+04936.client05: end multiwrite01.test:183 (7)
+07600.client01: begin multiwrite01.test:173 (6)
+07600.client01: end multiwrite01.test:173 (6)
+08656.client03: begin multiwrite01.test:193 (8)
+08656.client03: end multiwrite01.test:193 (8)
+05768.client02: begin multiwrite01.test:203 (9)
+05768.client02: end multiwrite01.test:203 (9)
+04936.client05: begin multiwrite01.test:225 (11)
+04936.client05: end multiwrite01.test:225 (11)
+07600.client01: begin multiwrite01.test:239 (13)
+07600.client01: end multiwrite01.test:239 (13)
+09168.client04: begin multiwrite01.test:253 (15)
+08656.client03: begin multiwrite01.test:232 (12)
+05768.client02: begin multiwrite01.test:246 (14)
+08656.client03: end multiwrite01.test:232 (12)
+05768.client02: end multiwrite01.test:246 (14)
+09168.client04: end multiwrite01.test:253 (15)
+05768.client02: begin multiwrite01.test:292 (19)
+05768.client02: end multiwrite01.test:292 (19)
+08656.client03: begin multiwrite01.test:282 (18)
+08656.client03: end multiwrite01.test:282 (18)
+09168.client04: begin multiwrite01.test:302 (20)
+09168.client04: end multiwrite01.test:302 (20)
+07600.client01: begin multiwrite01.test:262 (16)
+07600.client01: end multiwrite01.test:262 (16)
+04936.client05: begin multiwrite01.test:272 (17)
+04936.client05: end multiwrite01.test:272 (17)
+08656.client03: begin multiwrite01.test:332 (23)
+07600.client01: begin multiwrite01.test:318 (21)
+05768.client02: begin multiwrite01.test:325 (22)
+09168.client04: begin multiwrite01.test:339 (24)
+07600.client01: end multiwrite01.test:318 (21)
+04936.client05: begin multiwrite01.test:346 (25)
+08656.client03: end multiwrite01.test:332 (23)
+09168.client04: end multiwrite01.test:339 (24)
+04936.client05: end multiwrite01.test:346 (25)
+05768.client02: end multiwrite01.test:325 (22)
+05768.client02: begin multiwrite01.test:391 (29)
+05768.client02: end multiwrite01.test:391 (29)
+07600.client01: begin multiwrite01.test:355 (26)
+07600.client01: end multiwrite01.test:355 (26)
+08656.client03: begin multiwrite01.test:379 (28)
+08656.client03: end multiwrite01.test:379 (28)
+04936.client05: begin multiwrite01.test:367 (27)
+04936.client05: end multiwrite01.test:367 (27)
+09168.client04: begin multiwrite01.test:403 (30)
+09168.client04: end multiwrite01.test:403 (30)
+03724.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest\multiwrite01.test] cycle 1
+07600.client01: end-client
+05768.client02: end-client
+08656.client03: end-client
+04936.client05: end-client
+09168.client04: end-client
+Summary: 0 errors out of 81 tests
+END: D:\a\Titania\Titania\out\bin\sqlite\x64\mptest.exe mptest.db D:\a\Titania\Titania\out\bin\sqlite\x64\mptest\multiwrite01.test

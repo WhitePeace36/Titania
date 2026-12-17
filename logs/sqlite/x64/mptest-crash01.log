@@ -1,0 +1,187 @@
+BEGIN: D:\a\Titania\Titania\out\bin\sqlite\x64\mptest.exe mptest.db D:\a\Titania\Titania\out\bin\sqlite\x64\mptest\crash01.test
+With SQLite 3.47.2 2024-12-07 20:39:59 2aabe05e2e8cae4847a802ee2daddc1d7413d8fc560254d93ee3e72c14685b6c
+-DSQLITE_ATOMIC_INTRINSICS=0
+-DSQLITE_COMPILER=msvc-1952
+-DSQLITE_DEFAULT_AUTOVACUUM
+-DSQLITE_DEFAULT_CACHE_SIZE=-2000
+-DSQLITE_DEFAULT_FILE_FORMAT=4
+-DSQLITE_DEFAULT_JOURNAL_SIZE_LIMIT=-1
+-DSQLITE_DEFAULT_MMAP_SIZE=0
+-DSQLITE_DEFAULT_PAGE_SIZE=4096
+-DSQLITE_DEFAULT_PCACHE_INITSZ=20
+-DSQLITE_DEFAULT_RECURSIVE_TRIGGERS
+-DSQLITE_DEFAULT_SECTOR_SIZE=4096
+-DSQLITE_DEFAULT_SYNCHRONOUS=2
+-DSQLITE_DEFAULT_WAL_AUTOCHECKPOINT=1000
+-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=2
+-DSQLITE_DEFAULT_WORKER_THREADS=0
+-DSQLITE_DIRECT_OVERFLOW_READ
+-DSQLITE_MALLOC_SOFT_LIMIT=1024
+-DSQLITE_MAX_ATTACHED=10
+-DSQLITE_MAX_COLUMN=2000
+-DSQLITE_MAX_COMPOUND_SELECT=500
+-DSQLITE_MAX_DEFAULT_PAGE_SIZE=8192
+-DSQLITE_MAX_EXPR_DEPTH=1000
+-DSQLITE_MAX_FUNCTION_ARG=127
+-DSQLITE_MAX_LENGTH=1000000000
+-DSQLITE_MAX_LIKE_PATTERN_LENGTH=50000
+-DSQLITE_MAX_MMAP_SIZE=0x7fff0000
+-DSQLITE_MAX_PAGE_COUNT=0xfffffffe
+-DSQLITE_MAX_PAGE_SIZE=65536
+-DSQLITE_MAX_SQL_LENGTH=1000000000
+-DSQLITE_MAX_TRIGGER_DEPTH=1000
+-DSQLITE_MAX_VARIABLE_NUMBER=32766
+-DSQLITE_MAX_VDBE_OP=250000000
+-DSQLITE_MAX_WORKER_THREADS=8
+-DSQLITE_MUTEX_W32
+-DSQLITE_SYSTEM_MALLOC
+-DSQLITE_TEMP_STORE=1
+-DSQLITE_THREADSAFE=1
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest\crash01.test] cycle 1
+06912.client01: start-client
+06912.client01: begin crash01.test:3 (1)
+06912.client01: end crash01.test:3 (1)
+06420.client02: start-client
+07220.client03: start-client
+05592.client04: start-client
+07816.client05: start-client
+07816.client05: begin crash01.test:79 (5)
+07816.client05: end crash01.test:79 (5)
+05592.client04: begin crash01.test:64 (4)
+05592.client04: end crash01.test:64 (4)
+06420.client02: begin crash01.test:34 (2)
+06420.client02: end crash01.test:34 (2)
+07220.client03: begin crash01.test:49 (3)
+07220.client03: end crash01.test:49 (3)
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+06420.client02: begin integrity_check-2 (7)
+06912.client01: begin leave-hot-journal (6)
+06912.client01: Task one crashing an incomplete transaction
+05592.client04: (info) recovered 45 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+05592.client04: begin integrity_check-4 (9)
+07816.client05: begin integrity_check-5 (10)
+06420.client02: end integrity_check-2 (7)
+07220.client03: begin integrity_check-3 (8)
+05592.client04: end integrity_check-4 (9)
+07816.client05: end integrity_check-5 (10)
+07220.client03: end integrity_check-3 (8)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+06040.client01: start-client
+06040.client01: begin leave-hot-journal (11)
+05592.client04: begin integrity_check-4 (14)
+06040.client01: Task one crashing an incomplete transaction
+05592.client04: (info) recovered 45 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+05592.client04: end integrity_check-4 (14)
+07816.client05: begin integrity_check-5 (15)
+07220.client03: begin integrity_check-3 (13)
+06420.client02: begin integrity_check-2 (12)
+07816.client05: end integrity_check-5 (15)
+07220.client03: end integrity_check-3 (13)
+06420.client02: end integrity_check-2 (12)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+08560.client01: start-client
+08560.client01: begin leave-hot-journal (16)
+07816.client05: begin integrity_check-5 (20)
+07220.client03: begin integrity_check-3 (18)
+08560.client01: Task one crashing an incomplete transaction
+07816.client05: (info) recovered 45 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+07816.client05: end integrity_check-5 (20)
+07220.client03: end integrity_check-3 (18)
+06420.client02: begin integrity_check-2 (17)
+05592.client04: begin integrity_check-4 (19)
+06420.client02: end integrity_check-2 (17)
+05592.client04: end integrity_check-4 (19)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+01832.client01: start-client
+01832.client01: begin leave-hot-journal (21)
+01832.client01: Task one crashing an incomplete transaction
+06420.client02: (info) recovered 45 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+06420.client02: begin integrity_check-2 (22)
+07816.client05: begin integrity_check-5 (25)
+05592.client04: begin integrity_check-4 (24)
+07220.client03: begin integrity_check-3 (23)
+06420.client02: end integrity_check-2 (22)
+07816.client05: end integrity_check-5 (25)
+05592.client04: end integrity_check-4 (24)
+07220.client03: end integrity_check-3 (23)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+04048.client01: start-client
+07816.client05: begin integrity_check-5 (30)
+04048.client01: begin leave-hot-journal (26)
+05592.client04: begin integrity_check-4 (29)
+04048.client01: Task one crashing an incomplete transaction
+05592.client04: (info) recovered 45 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+05592.client04: end integrity_check-4 (29)
+06420.client02: begin integrity_check-2 (27)
+07816.client05: end integrity_check-5 (30)
+07220.client03: begin integrity_check-3 (28)
+06420.client02: end integrity_check-2 (27)
+07220.client03: end integrity_check-3 (28)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+00928.client01: start-client
+00928.client01: begin leave-hot-journal (31)
+05592.client04: begin integrity_check-4 (34)
+07816.client05: begin integrity_check-5 (35)
+00928.client01: Task one crashing an incomplete transaction
+05592.client04: (info) recovered 45 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+05592.client04: end integrity_check-4 (34)
+07220.client03: begin integrity_check-3 (33)
+07816.client05: end integrity_check-5 (35)
+06420.client02: begin integrity_check-2 (32)
+07220.client03: end integrity_check-3 (33)
+06420.client02: end integrity_check-2 (32)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+02012.client01: start-client
+02012.client01: begin leave-hot-journal (36)
+07816.client05: begin integrity_check-5 (40)
+05592.client04: begin integrity_check-4 (39)
+07220.client03: begin integrity_check-3 (38)
+02012.client01: Task one crashing an incomplete transaction
+05592.client04: (info) recovered 46 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+05592.client04: end integrity_check-4 (39)
+07220.client03: end integrity_check-3 (38)
+06420.client02: begin integrity_check-2 (37)
+07816.client05: end integrity_check-5 (40)
+06420.client02: end integrity_check-2 (37)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+04948.client01: start-client
+07220.client03: begin integrity_check-3 (43)
+07816.client05: begin integrity_check-5 (45)
+05592.client04: begin integrity_check-4 (44)
+04948.client01: begin leave-hot-journal (41)
+04948.client01: Task one crashing an incomplete transaction
+05592.client04: (info) recovered 45 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+05592.client04: end integrity_check-4 (44)
+07816.client05: end integrity_check-5 (45)
+07220.client03: end integrity_check-3 (43)
+06420.client02: begin integrity_check-2 (42)
+06420.client02: end integrity_check-2 (42)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: begin script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+02848.client01: start-client
+02848.client01: begin leave-hot-journal (46)
+05592.client04: begin integrity_check-4 (49)
+07220.client03: begin integrity_check-3 (48)
+07816.client05: begin integrity_check-5 (50)
+02848.client01: Task one crashing an incomplete transaction
+06420.client02: (info) recovered 45 pages from C:\Users\RUNNER~1\AppData\Local\Temp\upstream-t0icpcr1\mptest.db-journal
+06420.client02: begin integrity_check-2 (47)
+07220.client03: end integrity_check-3 (48)
+05592.client04: end integrity_check-4 (49)
+07816.client05: end integrity_check-5 (50)
+06420.client02: end integrity_check-2 (47)
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest/crash02.subtest]
+05992.mptest: end script [D:\a\Titania\Titania\out\bin\sqlite\x64\mptest\crash01.test] cycle 1
+07816.client05: end-client
+05592.client04: end-client
+06420.client02: end-client
+07220.client03: end-client
+Summary: 0 errors out of 94 tests
+END: D:\a\Titania\Titania\out\bin\sqlite\x64\mptest.exe mptest.db D:\a\Titania\Titania\out\bin\sqlite\x64\mptest\crash01.test
