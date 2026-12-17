@@ -446,7 +446,7 @@ static HANDLE open_section_u8(DWORD tracked_access, bool inherit, LPCSTR name)
         h = tt_handle_alloc_access(o, tracked_access);
         if (!h) tt_object_release(o);
     }
-    if (!h) return NULL;
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }

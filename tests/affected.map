@@ -2864,3 +2864,4 @@ src/kernel32_more.cpp     ^wave_1062_handle_table_full_siblings\b
 src/security.cpp          ^wave_1062_handle_table_full_siblings\b
 src/security_access.cpp   ^wave_1062_handle_table_full_siblings\b
 src/services.cpp          ^wave_1062_handle_table_full_siblings\b
+src/file_map.cpp          ^wave_1062_handle_table_full_siblings\b
