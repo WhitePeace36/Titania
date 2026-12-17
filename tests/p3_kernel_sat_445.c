@@ -1098,6 +1098,46 @@ static void test_satellites(void)
         SetLastError(0);
         HANDLE vc = fVOpen(NULL, (DWORD)-1, "TESTVC");
         CHECK(vc == NULL && GetLastError() == 7024 /* ERROR_CTX_NOT_CONSOLE */, "WinStationVirtualOpen err=%lu", GetLastError());
+
+        /* WinStationTerminateProcess / WinStationSendMessage are WTSTerminateProcess / WTSSendMessage's back-ends: same
+         * results (bug: terminate always ERROR_ACCESS_DENIED; send said TRUE/IDTIMEOUT with no box and no checks) */
+        typedef BOOLEAN (WINAPI *pTerm)(HANDLE, ULONG, ULONG);
+        typedef BOOLEAN (WINAPI *pSendW)(HANDLE, ULONG, const WCHAR *, ULONG, const WCHAR *, ULONG, ULONG, ULONG, ULONG *, BOOLEAN);
+        typedef BOOLEAN (WINAPI *pSendA)(HANDLE, ULONG, const char *, ULONG, const char *, ULONG, ULONG, ULONG, ULONG *, BOOLEAN);
+        pTerm fTerm = (pTerm)must_proc(mw, "winsta", "WinStationTerminateProcess");
+        pSendW fSendW = (pSendW)must_proc(mw, "winsta", "WinStationSendMessageW");
+        pSendA fSendA = (pSendA)must_proc(mw, "winsta", "WinStationSendMessageA");
+        if (fTerm && fSendW && fSendA) {
+            char self[MAX_PATH];
+            STARTUPINFOA si = { sizeof si };
+            PROCESS_INFORMATION pi;
+            DWORD ec = 0;
+            ULONG resp = 0;
+            GetModuleFileNameA(NULL, self, sizeof self);
+            CHECK(CreateProcessA(self, NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi), "child err=%lu", GetLastError());
+            CHECK(fTerm(NULL, pi.dwProcessId, 42), "WinStationTerminateProcess(child) err=%lu", GetLastError());
+            CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &ec) && ec == 42,
+                  "child exit code %lu", ec);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            SetLastError(0);
+            CHECK(!fTerm(NULL, 0, 1) && GetLastError() == ERROR_ACCESS_DENIED, "WinStationTerminateProcess(0) err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(!fTerm((HANDLE)(ULONG_PTR)0x1234, pi.dwProcessId, 1) && GetLastError() == ERROR_INVALID_HANDLE,
+                  "WinStationTerminateProcess(bad server) err=%lu", GetLastError());
+            CHECK(fSendW(NULL, 0, L"t", 2, L"m", 2, MB_OK, 0, &resp, FALSE) && resp == 32001 /* IDASYNC */,
+                  "WinStationSendMessageW(session 0) resp=%lu err=%lu", resp, GetLastError());
+            resp = 0;
+            CHECK(fSendA(NULL, 0, "t", 1, "m", 1, MB_OK, 0, &resp, FALSE) && resp == 32001, "WinStationSendMessageA resp=%lu", resp);
+            SetLastError(0);
+            CHECK(!fSendW(NULL, 99, L"t", 2, L"m", 2, MB_OK, 0, &resp, FALSE) && GetLastError() == 7022 /* ERROR_CTX_WINSTATION_NOT_FOUND */,
+                  "WinStationSendMessageW(99) err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(!fSendW(NULL, 0, L"t", 2, L"m", 2, MB_OK, 0, NULL, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "WinStationSendMessageW(NULL response) err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(!fSendW((HANDLE)(ULONG_PTR)0x1234, 0, L"t", 2, L"m", 2, MB_OK, 0, &resp, FALSE) && GetLastError() == ERROR_INVALID_HANDLE,
+                  "WinStationSendMessageW(bad server) err=%lu", GetLastError());
+        }
     }
 
     /* vssapi */

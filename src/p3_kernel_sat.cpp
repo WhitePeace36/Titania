@@ -732,30 +732,37 @@ static WINAPI BOOLEAN tt_WinStationSetInformationA(HANDLE hServer, ULONG LogonId
     return tt_WinStationSetInformationW(hServer, LogonId, InfoClass, pBuffer, BufferLength);
 }
 
+/* wtsapi32's WTSSendMessage/WTSTerminateProcess are these functions' front-ends on Windows: one implementation
+ * (session.cpp), reached with the current server once winsta's own (local-only) server handle checks out
+ * (bug: SendMessage said TRUE/IDTIMEOUT and showed nothing; TerminateProcess always said ERROR_ACCESS_DENIED) */
+template <class C> static BOOLEAN winsta_send_message(void **slot, const char *name, HANDLE hServer, ULONG LogonId,
+                                                      const C *pTitle, ULONG TitleLength, const C *pMessage,
+                                                      ULONG MessageLength, ULONG Style, ULONG Timeout,
+                                                      ULONG *pResponse, BOOLEAN bWait)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    typedef BOOL (WINAPI *send_t)(HANDLE, DWORD, const C *, DWORD, const C *, DWORD, DWORD, DWORD, DWORD *, BOOL);
+    auto fn = (send_t)tt_cached_builtin(slot, "wtsapi32", name);
+    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    return fn(nullptr, LogonId, pTitle, TitleLength, pMessage, MessageLength, Style, Timeout, pResponse, bWait) ? TRUE : FALSE;
+}
+
 static WINAPI BOOLEAN tt_WinStationSendMessageW(HANDLE hServer, ULONG LogonId, const WCHAR *pTitle, ULONG TitleLength,
                                                 const WCHAR *pMessage, ULONG MessageLength, ULONG Style, ULONG Timeout,
                                                 ULONG *pResponse, BOOLEAN bWait)
 {
-    (void)LogonId; (void)pTitle; (void)TitleLength; (void)pMessage; (void)MessageLength; (void)Style; (void)Timeout; (void)bWait;
-    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (pResponse) {
-        if (!tt_mem_writable(pResponse, sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        *pResponse = 32000 /* IDTIMEOUT */;
-    }
-    return TRUE;
+    static void *s_;
+    return winsta_send_message(&s_, "WTSSendMessageW", hServer, LogonId, pTitle, TitleLength, pMessage, MessageLength,
+                               Style, Timeout, pResponse, bWait);
 }
 
 static WINAPI BOOLEAN tt_WinStationSendMessageA(HANDLE hServer, ULONG LogonId, const char *pTitle, ULONG TitleLength,
                                                 const char *pMessage, ULONG MessageLength, ULONG Style, ULONG Timeout,
                                                 ULONG *pResponse, BOOLEAN bWait)
 {
-    (void)LogonId; (void)pTitle; (void)TitleLength; (void)pMessage; (void)MessageLength; (void)Style; (void)Timeout; (void)bWait;
-    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (pResponse) {
-        if (!tt_mem_writable(pResponse, sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        *pResponse = 32000 /* IDTIMEOUT */;
-    }
-    return TRUE;
+    static void *s_;
+    return winsta_send_message(&s_, "WTSSendMessageA", hServer, LogonId, pTitle, TitleLength, pMessage, MessageLength,
+                               Style, Timeout, pResponse, bWait);
 }
 
 static WINAPI BOOLEAN tt_WinStationSendWindowMessage(HANDLE hServer, ULONG LogonId, ULONG uMsg, WPARAM wParam,
@@ -800,7 +807,14 @@ static WINAPI BOOLEAN tt_WinStationShadowStop(HANDLE hServer, ULONG LogonId, BOO
 static WINAPI BOOLEAN tt_WinStationShutdownSystem(HANDLE hServer, ULONG ShutdownFlags)
 { (void)hServer; (void)ShutdownFlags; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
 static WINAPI BOOLEAN tt_WinStationTerminateProcess(HANDLE hServer, ULONG ProcessId, ULONG ExitCode)
-{ (void)hServer; (void)ProcessId; (void)ExitCode; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    typedef BOOL (WINAPI *term_t)(HANDLE, DWORD, DWORD);
+    static void *s_;
+    auto fn = (term_t)tt_cached_builtin(&s_, "wtsapi32", "WTSTerminateProcess");
+    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    return fn(nullptr, ProcessId, ExitCode) ? TRUE : FALSE;
+}
 static WINAPI BOOLEAN tt_WinStationWaitSystemEvent(HANDLE hServer, ULONG EventMask, ULONG *pEventFlags)
 {
     (void)hServer; (void)EventMask;
