@@ -3036,3 +3036,9 @@ src/security_access.cpp   ^wave_1066_sweep85_86_core\b
 src/security_sd.cpp       ^wave_1066_sweep85_86_core\b
 src/kernel32_ext.cpp      ^wave_1066_sweep85_86_core\b
 src/wer.cpp               ^wave_1066_sweep85_86_core\b
+# Wave 1086 (Wine conformance: ole32 propvariant/moniker, xmllite writer, msxml3 domdoc)
+tests/wave_1086_wine_conf_storage_rpc_xml.c ^wave_1086_wine_conf_storage_rpc_xml\b
+src/msxml.cpp             ^wave_1086_wine_conf_storage_rpc_xml\b
+src/xmllite.cpp           ^wave_1086_wine_conf_storage_rpc_xml\b
+src/ole32_moniker.cpp     ^wave_1086_wine_conf_storage_rpc_xml\b
+src/ole32_propset.cpp     ^wave_1086_wine_conf_storage_rpc_xml\b
