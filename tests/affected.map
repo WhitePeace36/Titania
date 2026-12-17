@@ -2865,3 +2865,6 @@ src/user32_events.cpp     ^(wave_1052_bdo_focus_input|user32_hooks|keyboard|dinp
 src/wayland_input.cpp     ^(wave_1052_bdo_focus_input|keyboard)\b
 src/dinput.cpp            ^(wave_1052_bdo_focus_input|keyboard)\b
 tests/wave_1052_bdo_focus_input.c ^wave_1052_bdo_focus_input
+src/clipboard.cpp         ^(clipboard|wave_1053_clip_shm_bridge)\b
+src/wayland_clipboard.cpp ^wave_1053_clip_shm_bridge\b
+tests/wave_1053_clip_shm_bridge.c ^(wave_1053_clip_shm_bridge\b|clipboard with a native)

@@ -24,6 +24,7 @@ struct clip_src { struct wl_data_source *s; uint32_t gen; bool done, refused, co
 static std::vector<clip_src> clip_srcs;
 static uint32_t clip_gen, clip_conf_gen;   /* the newest source made; the newest the compositor named the selection */
 static bool clip_conf_lost;                /* that one was cancelled while clip_source's set had no answer yet */
+static bool clip_lost_due;                 /* clip_settled found the selection lost: told by clip_cb_after */
 static struct wl_data_source *clip_over;                 /* the one that was the selection when a set was queued */
 static bool clip_seen_foreign; static std::vector<std::string> clip_seen_mimes;   /* else the foreign one we saw then */
 static clip_src *src_find(struct wl_data_source *s) { for (clip_src &r : clip_srcs) if (r.s == s) return &r; return NULL; }
@@ -257,9 +258,10 @@ void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime)
 }
 /* the whole answer of a peer within timeout_ms and a size cap: a peer that never stops writing fails the read
  * (GetClipboardData returns NULL) instead of hanging the caller and growing without limit */
-static bool read_answer(int fd, std::string &out, int timeout_ms)
+static bool read_answer(int fd, std::string &out, int timeout_ms, size_t cap = 0)
 {
-    const size_t cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)128 << 20, step = (size_t)16 << 20;
+    const size_t step = (size_t)16 << 20;
+    if (!cap) cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)128 << 20;
     const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
     std::vector<char> buf(65536);
     out.clear();
@@ -520,9 +522,19 @@ static void clip_settled(void *d, struct wl_callback *cb, uint32_t t)
         if (r->s != clip_source) src_drop(r->s);
         else if (clip_conf_lost) { src_drop(clip_source); clip_source = NULL; clip_conf_lost = false; lost = true; }
     }
-    if (lost) clip_lost_unlock(); else tt_wl_unlock();
+    /* cb_dispatch holds tt_wl_lock around us: user32 hears of the loss from clip_cb_after, with no lock held */
+    if (lost) __atomic_store_n(&clip_lost_due, true, __ATOMIC_RELEASE);
+    tt_wl_unlock();
 }
 static const struct wl_callback_listener clip_settled_listener = { clip_settled };
+/* event thread, after cb_dispatch released tt_wl_lock: tell a loss clip_settled found */
+void tt_wl::clip_cb_after(void)
+{
+    if (!__atomic_load_n(&clip_lost_due, __ATOMIC_ACQUIRE)) return;
+    tt_wl_lock();
+    bool tell = __atomic_exchange_n(&clip_lost_due, false, __ATOMIC_RELAXED);   /* (a set since cleared it) */
+    if (tell) clip_lost_unlock(); else tt_wl_unlock();
+}
 static void source_target(void *d, struct wl_data_source *s, const char *mime) {}
 static void source_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
 {
@@ -611,7 +623,7 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
         }
         if (queued) clip_over = sel;
     } else if (clip_source) src_drop(clip_source);
-    clip_source = NULL; clip_conf_lost = false;
+    clip_source = NULL; clip_conf_lost = false; __atomic_store_n(&clip_lost_due, false, __ATOMIC_RELAXED);
     if (queued && mimes.empty()) {   /* emptied without the focus: what we offered goes */
         for (clip_src &x : clip_srcs) wl_data_source_destroy(x.s);
         clip_srcs.clear(); clip_over = NULL;
@@ -641,7 +653,7 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
     return true;
 }
 /* read the current foreign selection in one MIME type */
-bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms)
+bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms, size_t cap)
 {
     out.clear();
     if (!tt_wl_clip_available()) return false;
@@ -652,7 +664,7 @@ bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms)
     tt_wl_unlock();
     flush();
     close(p[1]);
-    return read_answer(p[0], out, timeout_ms);
+    return read_answer(p[0], out, timeout_ms, cap);
 }
 
 

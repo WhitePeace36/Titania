@@ -759,7 +759,7 @@ struct wl_input_batch_scope {
 
 static int cb_dispatch(void)
 {
-    if (!wl.cb_queue) return 0;
+    if (!wl.cb_queue) { clip_cb_after(); return 0; }   /* (its callbacks ran on the default queue) */
     if (wl_display_prepare_read_queue(wl.display, wl.cb_queue) == 0) {
         wl_display_cancel_read(wl.display);
         return 0;   /* empty: avoid taking tt_wl_lock() on default-queue traffic */
@@ -768,6 +768,7 @@ static int cb_dispatch(void)
     tt_wl_lock();
     int r = wl_display_dispatch_queue_pending(wl.display, wl.cb_queue);
     tt_wl_unlock();
+    clip_cb_after();   /* user32 hooks a cb_queue listener left for after the lock (lock order: clip_lock before tt_wl_lock) */
     return r;
 }
 

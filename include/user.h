@@ -324,7 +324,7 @@ void tt_user_on_popup_done(tt_window *w);   /* the compositor dismissed a popup 
 /* the clipboard as the Wayland selection (wayland.cpp) and its user32 side (clipboard.cpp) */
 bool tt_wl_clip_available(void);
 bool tt_wl_clip_set(const std::vector<std::string> &mimes);   /* become the selection owner (none: give it up) */
-bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms);
+bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms, size_t cap = 0);   /* cap 0: 512 MiB (128 in 32-bit) */
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes);   /* event thread: someone else's selection */
 void tt_user_on_clip_lost(void);   /* event thread: someone else took our selection (we may not see theirs yet) */
 void tt_clip_owner_destroying(HWND h);   /* DestroyWindow: WM_RENDERALLFORMATS for the clipboard owner */

@@ -21,7 +21,9 @@
  *    (wayland.cpp): this process has the data at once, other clients (another Titania process too) get it
  *    through our earlier selection if that still is the selection, else see the old one until the focus;
  *    a newer selection of another program made meanwhile wins and the queued one is dropped.
- *  - Without a Wayland seat (headless) the clipboard is the process's own.
+ *  - Titania processes share it through /dev/shm too (sync_shm_clip), the only clipboard of a process without
+ *    a Wayland window; someone else's text is mirrored there (the bridge, a worker thread). Without a Wayland
+ *    seat (headless) that is all.
  */
 #include "user.h"
 #include "xwindow.h"
@@ -76,6 +78,7 @@ bool tid_is_rendering(DWORD tid)
     return false;
 }
 bool foreign_pending; std::vector<std::string> foreign_mimes;   /* from the event thread, applied by the next call */
+int64_t foreign_ns;   /* when the last of them came (CLOCK_MONOTONIC: one clock for every process) */
 
 /* ---- memory ---- */
 HANDLE global_alloc(size_t n) { return k32<HANDLE (WINAPI *)(UINT, SIZE_T)>("GlobalAlloc")(2 /* GMEM_MOVEABLE */, n ? n : 1); }
@@ -177,6 +180,11 @@ UINT cf_html() { return register_name(u"HTML Format"); }
 UINT cf_rtf() { return register_name(u"Rich Text Format"); }
 UINT cf_pde() { return register_name(u"Preferred DropEffect"); }
 constexpr const char *MIME_GNOME_FILES = "x-special/gnome-copied-files", *MIME_KDE_CUT = "application/x-kde-cutselection";
+/* of several text types the one to read: UTF-8 */
+bool better_text(const std::string &cur, const std::string &m)
+{
+    return is_text_mime(m) && (cur.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && cur != MIME_UTF8));
+}
 bool is_rtf_mime(const std::string &m) { return m == "text/rtf" || m == "application/rtf" || m == "text/richtext"; }
 /* the MIME types offered for the formats on the clipboard */
 std::vector<std::string> mimes_for(const std::vector<clip_entry> &c)
@@ -490,7 +498,7 @@ std::vector<std::pair<UINT, std::string>> foreign_formats(const std::vector<std:
     const UINT pde_f = cf_pde();
     for (const std::string &m : mimes) {
         UINT f;
-        if (is_text_mime(m)) { if (text.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && text != MIME_UTF8)) text = m; }
+        if (is_text_mime(m)) { if (better_text(text, m)) text = m; }
         else if (m == "image/png" || (m == "image/bmp" && image.empty())) image = m;
         else if (m == "text/uri-list" || (m == MIME_GNOME_FILES && files.empty())) {
             files = m;
@@ -540,7 +548,8 @@ std::string import_bytes(UINT fmt, const std::string &mime, const std::string &b
 
 /* cross-process session clipboard in /dev/shm (headless + sibling Titania processes) */
 constexpr uint32_t CLIP_SHM_MAGIC = 0x504C4354u /* 'TCLP' */;
-enum : uint32_t { SHM_HGLOBAL = 0, SHM_BITMAP = 1, SHM_PALETTE = 2, SHM_METAFILEPICT = 3, SHM_ENHMETAFILE = 4 };
+enum : uint32_t { SHM_HGLOBAL = 0, SHM_BITMAP = 1, SHM_PALETTE = 2, SHM_METAFILEPICT = 3, SHM_ENHMETAFILE = 4,
+                  SHM_BRIDGED = 5 /* fmt 0 (readers skip it): a mirrored foreign selection, its int64 arrival time */ };
 struct ShmClipHdr { uint32_t magic, seq, count, pad; uint64_t owner_id; };
 struct ShmClipItem { uint32_t fmt, kind, len; };
 uint32_t local_shm_seq;
@@ -768,7 +777,8 @@ ShmBuf serialize_clip_shm()
     return out;
 }
 
-uint32_t publish_clip_shm(ShmBuf payload, uint64_t gen)
+/* expect >= 0: only over that seq (0: none yet), so a newer copy of another process is never overwritten */
+uint32_t publish_clip_shm(ShmBuf payload, uint64_t gen, int64_t expect = -1)
 {
     if (payload.size < sizeof(ShmClipHdr)) return 0;
     tt::ScopedLock sl(clip_shm_lock);
@@ -778,13 +788,12 @@ uint32_t publish_clip_shm(ShmBuf payload, uint64_t gen)
     uint32_t seq = 0;
     if (lock_clip_shm(fd, F_WRLCK)) {
         ShmClipHdr old{};
-        if (lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &old, sizeof old) && old.magic == CLIP_SHM_MAGIC)
-            seq = old.seq + 1;
-        else
-            seq = 1;
+        uint32_t cur = lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &old, sizeof old) && old.magic == CLIP_SHM_MAGIC ? old.seq : 0;
+        seq = cur + 1;
         if (!seq) seq = 1;
         memcpy(payload.data + offsetof(ShmClipHdr, seq), &seq, sizeof seq);
-        if (!(lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, payload.data, payload.size)))
+        if ((expect >= 0 && cur != (uint32_t)expect) ||
+            !(lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, payload.data, payload.size)))
             seq = 0;
         lock_clip_shm(fd, F_UNLCK);
     }
@@ -843,6 +852,7 @@ void sync_shm_clip()
     }
     std::vector<clip_entry> imported;
     size_t off = 0;
+    int64_t bridged_ns = 0;
     for (uint32_t i = 0; i < hdr.count; i++) {
         if (sizeof(ShmClipItem) > data.size - off) break;
         ShmClipItem it;
@@ -851,6 +861,7 @@ void sync_shm_clip()
         if (it.len > data.size - off) break;
         const char *p = data.data + off;
         off += it.len;
+        if (!it.fmt && it.kind == SHM_BRIDGED && it.len == sizeof bridged_ns) memcpy(&bridged_ns, p, sizeof bridged_ns);
         if (!shm_kind_valid(it.fmt, it.kind)) continue;
         HANDLE h = nullptr;
         if (it.kind == SHM_HGLOBAL) {
@@ -883,8 +894,10 @@ void sync_shm_clip()
         if (h) imported.push_back({ (UINT)it.fmt, h, false, std::string() });
     }
     pthread_mutex_lock(&clip_lock);
-    if (foreign_pending || (local_shm_seq && (int32_t)(hdr.seq - local_shm_seq) <= 0)) {
+    if (foreign_pending || (local_shm_seq && (int32_t)(hdr.seq - local_shm_seq) <= 0) ||
+        (bridged_ns && foreign_ns >= bridged_ns)) {   /* a mirror of a selection no newer than the one we got ourselves */
         for (clip_entry &e : imported) free_entry(e);
+        if (!foreign_pending) advance_local_shm_seq(hdr.seq);
         return;
     }
     for (clip_entry &e : clip) free_entry(e);
@@ -893,6 +906,96 @@ void sync_shm_clip()
     local_shm_seq = hdr.seq;
     clip_seq++;
     clip_synth_ready = true;
+}
+
+/* The bridge: processes without a Wayland window (CEF/CoherentUI hosts, headless workers) never get the
+ * selection, only /dev/shm. A foreign selection's text is mirrored there by a worker thread (never the event
+ * thread: the read waits on the other client, bounded by a short timeout), as an SHM_BRIDGED snapshot that
+ * never takes the Wayland selection (sync_shm_clip only imports). Anything else (no text, a password, another
+ * Titania process's copy, which it published itself) withdraws our earlier mirror if it is still the current
+ * one. Text only: images and other formats stay lazy. */
+bool bridge_want, bridge_running;
+DWORD bridged_clip_seq;           /* the clipboard generation mirrored (or found not to be mirrored) */
+uint32_t bridged_shm_seq;         /* its SHM seq while it may still be current, else 0 */
+DWORD bridge_s0_for; uint32_t bridge_s0;           /* the SHM seq when the bridge first saw that generation */
+std::string bridge_text; DWORD bridge_text_seq;   /* CF_UNICODETEXT GetClipboardData already read */
+ShmBuf bridge_blob(int64_t ns, const std::string *text)
+{
+    ShmBuf out;
+    ShmClipHdr hdr = { CLIP_SHM_MAGIC, 0, text ? 2u : 1u, 0, local_owner_id() };
+    ShmClipItem meta = { 0, SHM_BRIDGED, sizeof ns };
+    if (!out.append(&hdr, sizeof hdr) || !out.append(&meta, sizeof meta) || !out.append(&ns, sizeof ns)) return ShmBuf();
+    if (text) {
+        ShmClipItem it = { CF_UNICODETEXT, SHM_HGLOBAL, (uint32_t)text->size() };
+        if (!out.append(&it, sizeof it) || !out.append(text->data(), text->size())) return ShmBuf();
+    }
+    return out;
+}
+/* no TEB: host calls only (no atoms, no HGLOBALs) */
+void *bridge_worker(void *)
+{
+    for (;;) {
+        DWORD seq;
+        int64_t ns;
+        uint32_t mine, s0 = 0;
+        bool have_s0;
+        std::string mime, text;
+        {
+            tt::ScopedLock l(clip_lock);
+            if (!bridge_want) { bridge_running = false; return nullptr; }
+            bridge_want = false;
+            std::string given = std::move(bridge_text);
+            bridge_text.clear();
+            if (bridged_clip_seq == clip_seq) continue;
+            seq = clip_seq; ns = foreign_ns; mine = bridged_shm_seq;
+            have_s0 = bridge_s0_for == seq; s0 = bridge_s0;
+            static const char src[] = "application/x-titania-source;";   /* clip_marker (wayland.cpp) */
+            bool skip = false;
+            for (const std::string &m : foreign_mimes) {
+                skip |= !m.compare(0, sizeof src - 1, src) || m == "x-kde-passwordManagerHint";
+                if (better_text(mime, m)) mime = m;
+            }
+            if (skip) mime.clear();
+            if (!mime.empty() && bridge_text_seq == seq) text = std::move(given);
+        }
+        bool retry = false;   /* the read failed: GetClipboardData's may still bring the text */
+        if (!mime.empty()) {
+            if (!have_s0) s0 = peek_shm_seq();   /* before the read: a copy anyone makes meanwhile is newer */
+            std::string b;
+            if (text.empty()) {
+                /* 4 MiB of UTF-8 (at most 16 MiB as CRLF UTF-16): no huge allocation for a copy nobody may paste */
+                if (tt_wl_clip_read(mime.c_str(), b, 1000, (size_t)4 << 20)) text = import_bytes(CF_UNICODETEXT, mime, b);
+                else retry = true;
+            }
+            if (text.size() <= 2 || text.size() > 32u * 1024u * 1024u) text.clear();
+        }
+        uint32_t pub = 0;
+        if (!text.empty() || mine) {
+            uint64_t gen;
+            {
+                tt::ScopedLock l(clip_lock);
+                if (clip_seq != seq) continue;   /* a newer selection (bridge_want again) or a copy of ours */
+                gen = __atomic_load_n(&local_pub_gen, __ATOMIC_ACQUIRE);
+            }
+            /* text: over what was there at the selection; withdrawal: only our mirror */
+            pub = publish_clip_shm(bridge_blob(ns, text.empty() ? nullptr : &text), gen, text.empty() ? mine : s0);
+        }
+        tt::ScopedLock l(clip_lock);
+        if (pub) advance_local_shm_seq(pub);
+        bridged_shm_seq = text.empty() ? 0 : pub;   /* a withdrawal, or a write of someone else's: no mirror left */
+        if (clip_seq != seq) continue;
+        if (!retry) bridged_clip_seq = seq;
+        if (!mime.empty()) { bridge_s0_for = seq; bridge_s0 = pub ? pub : s0; }   /* our withdrawal is no newer copy */
+    }
+}
+/* clip_lock held: (re)run the bridge for the current selection */
+void bridge_kick_locked()
+{
+    bridge_want = true;
+    if (bridge_running) return;
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    bridge_running = !pthread_create(&t, &a, bridge_worker, nullptr);
+    pthread_attr_destroy(&a);
 }
 
 /* someone else's selection replaces ours (event thread -> the next clipboard call) */
@@ -940,6 +1043,10 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
         return e->data;
     }
     e->data = h;
+    if (fmt == CF_UNICODETEXT && bridged_clip_seq != clip_seq) {   /* the bridge's own read failed or is still running */
+        bridge_text = std::move(d); bridge_text_seq = clip_seq;
+        bridge_kick_locked();
+    }
     return h;
 }
 
@@ -1229,6 +1336,12 @@ void tt_user_on_clip_offer(const std::vector<std::string> &mimes)
         foreign_pending = true;
         foreign_mimes = mimes;
         clip_seq++;
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        foreign_ns = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+        bool text = false;
+        for (const std::string &m : mimes) text |= is_text_mime(m);
+        if (text || bridged_shm_seq) bridge_kick_locked();   /* something to mirror or to withdraw */
         /* the owner learns at once that someone else emptied the clipboard (OleIsCurrentClipboard, editors that
          * drop their delayed data); it stayed the owner until the next clipboard call in this process */
         old = clip_owner;

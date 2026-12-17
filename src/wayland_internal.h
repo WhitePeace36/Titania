@@ -358,6 +358,7 @@ extern char clip_marker[64];
 extern bool clip_pending;
 void clip_set_locked(uint32_t serial);
 void clip_set_pending(uint32_t serial);
+void clip_cb_after(void);
 bool configure_current(struct tt_wl_window *ww, struct xdg_surface *x);
 void create_bare_surface(struct tt_wl_window *ww, bool with_pace);
 void create_roles(struct tt_wl_window *ww);

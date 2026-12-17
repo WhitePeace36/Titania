@@ -148,7 +148,12 @@
   while the newer set was refused is the loss. An EmptyClipboard is never queued: a NULL selection at the focus would wipe another
   program's; it drops our sources, and another program's selection comes back at the focus.
   Reads have a total deadline (5 s) and a size cap (512 MiB, 128 MiB in 32-bit processes): GetClipboardData fails
-  rather than hang. Without a seat the clipboard stays inside the process. Tests with a native client: `tests/wlpeer.c`, `tests/clipnative.sh` (Weston's
+  rather than hang. Titania processes also share the clipboard through a session file in /dev/shm (a snapshot at
+  CloseClipboard), the only clipboard of processes without a Wayland window (CEF/CoherentUI hosts, headless workers):
+  the text of someone else's selection is mirrored there by a worker thread of the process that got it (1 s read
+  timeout, never over a newer copy; a selection without text withdraws the mirror), tagged so that a process that got
+  the same or a newer selection itself keeps its own; an import never takes the Wayland selection. Without a seat the
+  clipboard stays inside the process (and /dev/shm). Tests with a native client: `tests/wlpeer.c`, `tests/clipnative.sh` (Weston's
   `--fake-seat`).
 - **OLE drag and drop** (`src/oledrag.cpp`): Wayland drags over a window with a registered
   IDropTarget reach it on its thread (DragEnter/Over/Leave/Drop) with an IDataObject that reads the

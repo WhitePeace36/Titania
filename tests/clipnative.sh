@@ -12,6 +12,8 @@
 #    HTML Format with its header, RTF, CF_HDROP and the cut, CF_DIB from PNG
 #  - native -> Titania, hostile: a source that never ends (GetClipboardData fails in time), a tiny PNG that
 #    claims a huge image, text/uri-list with remote hosts and broken escapes
+#  - the bridge: a process without a Wayland seat sees native text through /dev/shm; the native program keeps
+#    the selection; a selection without text withdraws the mirror
 #  - WM_RENDERALLFORMATS: delayed data rendered when the owner window goes stays readable
 TT=${1:-../titania}
 D=$(mktemp -d)
@@ -78,6 +80,16 @@ P "set text/plain;charset=utf-8=$D/n.txt text/html=$D/n.html text/rtf=$D/n.rtf t
 T lost
 T focus
 T "read $(winpath "$D/native file.txt")"
+
+# ---- the bridge: a process without a Wayland seat (/dev/shm only, as a CEF/CoherentUI host) sees the text Titania
+# mirrored from the native selection, which stays the native program's; a selection without text withdraws it ----
+printf 'n1\r\nn2 \xc3\xa9' >"$D/bridge.want"
+H() { env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server $TT wave_1053_clip_shm_bridge.exe expect "$1" 2>&1 | grep -q 'EXPECT OK' || fail "window-less process: $2"; }
+H "$(winpath "$D/bridge.want")" "no mirrored native text"
+P cancelled; [ "$R" = "CANCELLED no" ] || fail "the bridge took the native program's selection: $R"
+P unmap; P map; P "set image/png=$D/png"
+T focus
+H none "the mirrored text outlived a native selection without text"
 
 # ---- last writer wins: a queued set loses to a newer copy; a queued empty does not wipe another's ----
 P unmap; P map
