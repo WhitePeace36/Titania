@@ -826,9 +826,13 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
      * it, Win11 26100); an axis-aligned box only, the outline already covers its right and bottom edge */
     pen_info pi = pen_of(dc);
     if (!pi.null && pi.cosmetic && f.y[0] == f.y[1] && f.x[1] == f.x[2]) {
-        double x0 = std::min(f.x[0], f.x[1]), y0 = std::min(f.y[0], f.y[2]);
-        for (double &x : in.x) if (x == x0) x += 1;
-        for (double &y : in.y) if (y == y0) y += 1;
+        double x0 = std::min(f.x[0], f.x[1]), x1 = std::max(f.x[0], f.x[1]);
+        double y0 = std::min(f.y[0], f.y[2]), y1 = std::max(f.y[0], f.y[2]);
+        if (x0 + 1 >= x1 || y0 + 1 >= y1) { in.x.clear(); in.y.clear(); }
+        else {
+            for (double &x : in.x) if (x == x0) x += 1;
+            for (double &y : in.y) if (y == y0) y += 1;
+        }
     }
     RECT need = figs_need(dc, { f });
     painter pt(dc, &need);
