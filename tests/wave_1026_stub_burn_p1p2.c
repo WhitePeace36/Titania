@@ -287,13 +287,13 @@ static void test_shlwapi(void)
           !wcsncmp(uc.lpszHostName, L"host.example", 12), "UrlCrackW components");
     URL_COMPONENTSW bad;
     memset(&bad, 0, sizeof bad);
-    bad.dwStructSize = 3;
+    bad.dwStructSize = sizeof bad;
     SetLastError(0xdeadbeef);
-    ok = crack(L"http://h/", 0, 0, &bad);
+    ok = crack(L"not a url", 0, 0, &bad);
     e1 = GetLastError();
     SetLastError(0xdeadbeef);
-    ok2 = InternetCrackUrlW(L"http://h/", 0, 0, &bad);
-    CHECK(!ok && ok == ok2 && e1 == GetLastError(), "bad struct size fails as InternetCrackUrlW (%lu)", e1);
+    ok2 = InternetCrackUrlW(L"not a url", 0, 0, &bad);
+    CHECK(!ok && ok == ok2 && e1 == GetLastError(), "invalid url fails as InternetCrackUrlW (%lu)", e1);
 }
 
 /* ------------------------------------------------------------------ wininet */

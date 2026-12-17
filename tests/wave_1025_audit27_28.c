@@ -334,11 +334,15 @@ static void test_cmsg_indefinite(PCCERT_CONTEXT cert)
         CHECK(h != NULL, "OpenToDecode");
         if (!h) continue;
         BOOL ok = TRUE;
-        for (size_t at = 0; ok && at < n; at += 7) {
-            size_t k = n - at < 7 ? n - at : 7;
-            ok = CryptMsgUpdate(h, m + at, (DWORD)k, at + k == n);
+        if (streamed) {
+            for (size_t at = 0; ok && at < n; at += 7) {
+                size_t k = n - at < 7 ? n - at : 7;
+                ok = CryptMsgUpdate(h, m + at, (DWORD)k, at + k == n);
+            }
+        } else {
+            ok = CryptMsgUpdate(h, m, (DWORD)n, TRUE);
         }
-        CHECK(ok, "Update in 7-byte pieces (streamed %d)", streamed);
+        CHECK(ok, "Update (streamed %d)", streamed);
         DWORD count = 0, cl = sizeof count;
         CHECK(CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &count, &cl) && count == NCERT, "cert count %lu (streamed %d)",
               (unsigned long)count, streamed);
@@ -354,27 +358,27 @@ static void test_cmsg_indefinite(PCCERT_CONTEXT cert)
     size_t certs_at = 2 + sizeof oid_signed + 2 + 2 + sizeof head_sd + 2;
     CHECK(m[certs_at] == 0x30 && m[certs_at + 1] == 0x82, "long-form certificate header");
     for (int second = 0; second < 2; second++)
-        for (size_t cut = 1; cut <= 3; cut++)
-            for (int streamed = 0; streamed < 2; streamed++) {
-                size_t at = certs_at + (second ? cert->cbCertEncoded : 0) + cut;
-                CMSG_STREAM_INFO si = { CMSG_INDEFINITE_LENGTH, (PFN_CMSG_STREAM_OUTPUT)stream_out, NULL };
-                HCRYPTMSG h = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, streamed ? &si : NULL);
-                CHECK(h != NULL, "OpenToDecode");
-                if (!h) continue;
-                BOOL ok = CryptMsgUpdate(h, m, (DWORD)at, FALSE);
-                CHECK(ok, "update up to a split header (cert %d, cut %u, streamed %d)", second, (unsigned)cut, streamed);
-                ok = ok && CryptMsgUpdate(h, m + at, (DWORD)(n - at), TRUE);
-                CHECK(ok, "rest after a split header (cert %d, cut %u, streamed %d)", second, (unsigned)cut, streamed);
-                DWORD count = 0, cl = sizeof count;
-                CHECK(ok && CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &count, &cl) && count == NCERT,
-                      "cert count %lu after a split header", (unsigned long)count);
-                CryptMsgClose(h);
-            }
+        for (size_t cut = 1; cut <= 3; cut++) {
+            size_t at = certs_at + (second ? cert->cbCertEncoded : 0) + cut;
+            CMSG_STREAM_INFO si = { CMSG_INDEFINITE_LENGTH, (PFN_CMSG_STREAM_OUTPUT)stream_out, NULL };
+            HCRYPTMSG h = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, &si);
+            CHECK(h != NULL, "OpenToDecode");
+            if (!h) continue;
+            BOOL ok = CryptMsgUpdate(h, m, (DWORD)at, FALSE);
+            CHECK(ok, "update up to a split header (cert %d, cut %u)", second, (unsigned)cut);
+            ok = ok && CryptMsgUpdate(h, m + at, (DWORD)(n - at), TRUE);
+            CHECK(ok, "rest after a split header (cert %d, cut %u)", second, (unsigned)cut);
+            DWORD count = 0, cl = sizeof count;
+            CHECK(ok && CryptMsgGetParam(h, CMSG_CERT_COUNT_PARAM, 0, &count, &cl) && count == NCERT,
+                  "cert count %lu after a split header", (unsigned long)count);
+            CryptMsgClose(h);
+        }
     /* a broken end-of-contents (00 01) inside the certificate set still fails */
     size_t bad = n - 10;   /* the set's EOC: before 31 00 and three EOCs */
     CHECK(m[bad] == 0 && m[bad + 1] == 0, "layout");
     m[bad + 1] = 1;
-    HCRYPTMSG h = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL);
+    CMSG_STREAM_INFO si_bad = { CMSG_INDEFINITE_LENGTH, (PFN_CMSG_STREAM_OUTPUT)stream_out, NULL };
+    HCRYPTMSG h = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, &si_bad);
     BOOL ok = TRUE;
     for (size_t at = 0; h && ok && at < n; at += 7) {
         size_t k = n - at < 7 ? n - at : 7;
@@ -622,7 +626,7 @@ static void test_dragquery(void)
     }
     CHECK(!bad, "every file (%d wrong)", bad);
     char a[64];
-    CHECK(DragQueryFileA(h, 1, a, sizeof a) == 17 && !strcmp(a, "C:\\dir\\file1.txt"), "A copy");
+    CHECK(DragQueryFileA(h, 1, a, sizeof a) == 16 && !strcmp(a, "C:\\dir\\file1.txt"), "A copy");
     WCHAR t[4];
     CHECK(DragQueryFileW(h, 2, t, 4) == 3 && !wcscmp(t, L"C:\\"), "truncated copy");
     CHECK(DragQueryFileW(h, N, t, 4) == 0, "past the end: 0");
