@@ -506,11 +506,14 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     tt_http_req *r = h->req;
     pthread_mutex_lock(&r->start_mu);
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { pthread_mutex_unlock(&r->start_mu); tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
-    if (!extra_headers.empty()) {
-        pthread_mutex_lock(&h->mu);
-        tt_http_add_headers(h->headers, extra_headers, 0xA0000000u /* ADD | REPLACE */);
-        pthread_mutex_unlock(&h->mu);
+    pthread_mutex_lock(&h->mu);
+    if (!extra_headers.empty()) tt_http_add_headers(h->headers, extra_headers, 0xA0000000u /* ADD | REPLACE */);
+    if (h->flags & 0x00400000 /* KEEP_CONNECTION */) {   /* Win11 asks for it only then, unless the app set its own (ADD_IF_NEW) */
+        bool have = false;
+        for (auto &kv : h->headers) have = have || !strcasecmp(kv.first.c_str(), "Connection");
+        if (!have) h->headers.emplace_back("Connection", "Keep-Alive");
     }
+    pthread_mutex_unlock(&h->mu);
     tt_http_stop(r);
     h->received.store(false, std::memory_order_release);
     inet *s = session_of(h);
@@ -633,8 +636,8 @@ BOOL run(inet *h, std::function<DWORD()> op, std::function<DWORD_PTR()> result =
 {
     if (!h->async) {
         DWORD e = op();
-        if (e) { tt_set_last_error(e); return FALSE; }
-        return TRUE;
+        tt_set_last_error(e);   /* Win11: a synchronous success leaves ERROR_SUCCESS (HttpSendRequest(Ex), InternetReadFile) */
+        return !e;
     }
     h->busy++;
     if (!post_job(h, [h, op, result] {

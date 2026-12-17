@@ -3171,3 +3171,8 @@ src/schannel.cpp          ^(wave_1090_wine_conf_crypto_trust_sec|wave_1002_ntlm_
 tests/wave_1096_wine_conf_ucrt_msvcrt.c ^wave_1096_wine_conf_ucrt_msvcrt\b
 src/msvcrt_time.cpp       ^wave_1096_wine_conf_ucrt_msvcrt\b
 src/loader.cpp            ^wave_1096_wine_conf_ucrt_msvcrt\b
+# wave_1091: Wine iphlpapi/winhttp/wininet conformance fixes (ICMP errors, routes, owner module, last error, credentials, Keep-Alive)
+tests/wave_1091_wine_conf_net_http_dns.c ^wave_1091_wine_conf_net_http_dns\b
+src/iphlpapi.cpp          ^(iphlpapi|realgame_644|wave_1091_wine_conf_net_http_dns)\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_1063_wine_conf_http_wic|wave_1091_wine_conf_net_http_dns)\b
+src/wininet.cpp           ^(wininet|wave_1063_wine_conf_http_wic|wave_1091_wine_conf_net_http_dns)\b

@@ -440,7 +440,7 @@ static void icmp(void)
     }
     /* failing cases (Win10 26100 parity: size < sizeof(ICMP_ECHO_REPLY) and invalid handle -> ERROR_INVALID_PARAMETER) */
     CHECK(IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, 8, 1000) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
-    CHECK(IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof(ICMP_ECHO_REPLY), 1000) == 0 && GetLastError() == IP_BUF_TOO_SMALL);
+    CHECK(IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof(ICMP_ECHO_REPLY), 1000) == 0 && GetLastError() == IP_GENERAL_FAILURE);
     CHECK(IcmpSendEcho(INVALID_HANDLE_VALUE, htonl(INADDR_LOOPBACK), req, sizeof req, NULL, reply, sizeof reply, 1000) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(IcmpCloseHandle(h));
     CHECK(!IcmpCloseHandle(INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_PARAMETER);

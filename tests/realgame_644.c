@@ -1,7 +1,7 @@
 /*
  * Wave 644 regression test (Embers of the Uncrowned):
  * 1. IcmpSendEcho accepts exact sizeof(ICMP_ECHO_REPLY) + RequestSize (no +8), rejects -1
- *    with IP_BUF_TOO_SMALL; IcmpSendEcho2 requires +8 and sets Reserved == 0 on failed/timed-out
+ *    with IP_GENERAL_FAILURE; IcmpSendEcho2 requires +8 and sets Reserved == 0 on failed/timed-out
  *    async reply so IcmpParseReplies returns 0.
  * 2. FormatMessageW/A(FORMAT_MESSAGE_FROM_SYSTEM, ..., 1450 / 10055 / 1816, ...) returns
  *    proper non-empty system error messages cleanly on both x64 and i386.
@@ -35,24 +35,24 @@ static void test_icmp(void)
     DWORD n = IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, (WORD)sizeof(req),
                            NULL, exact_buf, (DWORD)sizeof(exact_buf), 1000);
     DWORD err = GetLastError();
-    CHECK(n == 1 || (n == 0 && err != IP_BUF_TOO_SMALL));
+    CHECK(n == 1 || (n == 0 && err != IP_GENERAL_FAILURE));
     if (n == 1) {
         ICMP_ECHO_REPLY *r = (ICMP_ECHO_REPLY *)exact_buf;
         CHECK(r->Status == IP_SUCCESS && r->DataSize == sizeof(req) && memcmp(r->Data, req, sizeof(req)) == 0);
         CHECK(IcmpParseReplies(exact_buf, (DWORD)sizeof(exact_buf)) == 1);
     }
 
-    /* One byte smaller must fail with IP_BUF_TOO_SMALL. */
+    /* One byte smaller fails with IP_GENERAL_FAILURE (Win10+; IP_BUF_TOO_SMALL was 2003). */
     SetLastError(0);
     n = IcmpSendEcho(h, htonl(INADDR_LOOPBACK), req, (WORD)sizeof(req),
                      NULL, exact_buf, (DWORD)sizeof(exact_buf) - 1, 1000);
-    CHECK(n == 0 && GetLastError() == IP_BUF_TOO_SMALL);
+    CHECK(n == 0 && GetLastError() == IP_GENERAL_FAILURE);
 
     /* IcmpSendEcho2 requires +8 bytes for ICMP error header. */
     SetLastError(0);
     n = IcmpSendEcho2(h, NULL, NULL, NULL, htonl(INADDR_LOOPBACK), req, (WORD)sizeof(req),
                       NULL, exact_buf, (DWORD)sizeof(exact_buf), 1000);
-    CHECK(n == 0 && GetLastError() == IP_BUF_TOO_SMALL);
+    CHECK(n == 0 && GetLastError() == IP_GENERAL_FAILURE);
 
     /* Async IcmpSendEcho2 against unroutable TEST-NET-1 (192.0.2.1) with short timeout:
      * put_reply4 must write Reserved == 0 so IcmpParseReplies returns 0. */

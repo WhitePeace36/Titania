@@ -825,6 +825,15 @@ static WINAPI DWORD tt_GetBestInterfaceEx(const void *dst, DWORD *idx)
         bool ll = a6->sin6_addr.s6_addr[0] == 0xFE && (a6->sin6_addr.s6_addr[1] & 0xC0) == 0x80;
         bool mc = a6->sin6_addr.s6_addr[0] == 0xFF;
         if (a6->sin6_scope_id && !ll && !mc) return ERR_INVALID_PARAMETER;
+        if (ll && !a6->sin6_scope_id)   /* no link named: Windows takes any link-local route; the host cannot connect() without one */
+            for (const ifc &i : interfaces()) {
+                if (i.flags & IFF_LOOPBACK) continue;
+                for (const uaddr &u : i.v6) {
+                    const uint8_t *b = ((const sockaddr_in6 *)&u.a)->sin6_addr.s6_addr;
+                    if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) { a6->sin6_scope_id = i.index; break; }
+                }
+                if (a6->sin6_scope_id) break;
+            }
         if (!a6->sin6_port) a6->sin6_port = htons(9);
         return best_interface(s, sizeof(sockaddr_in6), idx);
     }
@@ -973,6 +982,17 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
         if (dst_lo && !(want->flags & IFF_LOOPBACK)) return ERR_INVALID_PARAMETER;
     }
     unsigned oif = src_if ? src_if->index : want ? want->index : fam == AF_INET6 ? dest->u.v6.scope : 0;   /* a link-local destination names its link */
+    /* the loopback interface (named, or the source's) reaches only this host: Win11 ERROR_NETWORK_UNREACHABLE (Linux
+     * would route out of another interface) */
+    const ifc *pin = src_if ? src_if : want;
+    if (pin && (pin->flags & IFF_LOOPBACK) && !(fam == AF_INET ? d[0] == 127 : is_v6_lo(d))) {
+        bool local = false;
+        for (const ifc &i : list)
+            for (const uaddr &u : fam == AF_INET ? i.v4 : i.v6)
+                local = local || (fam == AF_INET ? !memcmp(&((const sockaddr_in *)&u.a)->sin_addr, d, 4)
+                                                 : !memcmp(&((const sockaddr_in6 *)&u.a)->sin6_addr, d, 16));
+        if (!local) return 1231 /* ERROR_NETWORK_UNREACHABLE */;
+    }
     tt_set_last_error(0);
     route_info r = route_get(fam, d, s, oif, false);
     if (!r.ok) return r.err == ENETUNREACH || r.err == EHOSTUNREACH ? 1231 /* ERROR_NETWORK_UNREACHABLE */ : r.err == EINVAL ? ERR_INVALID_PARAMETER : 1168 /* ERROR_NOT_FOUND */;
@@ -2244,7 +2264,8 @@ static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
     } else {   /* (bug, topic 581: /proc/<pid>/exe of any host pid, as a Linux path) */
         if (WCHAR *w = tt_process_image_path(pid)) { tt::U8 u(w); path = u.c_str(); free(w); }
     }
-    if (path.empty()) return ERR_NOT_FOUND;
+    /* Win11: pid 0 (Idle) or a process without an image: ERROR_NOT_FOUND; no such process: ERROR_INVALID_PARAMETER */
+    if (path.empty()) return pid && tt_process_scope(pid) == TT_SCOPE_NONE ? ERR_INVALID_PARAMETER : ERR_NOT_FOUND;
     size_t slash = path.find_last_of("\\/");
     std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
     DWORD need = (DWORD)(2 * sizeof(void *) + (name.size() + 1 + path.size() + 1) * 2);
@@ -2663,14 +2684,21 @@ struct ICMP_REPLY_ { DWORD Address; ULONG Status, RoundTripTime; USHORT DataSize
 #define IPV6_DONTFRAG 62
 #endif
 int64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000LL + (int64_t)t.tv_nsec; }
+/* Icmp6SendEcho2 with options whose Ttl is 0 (Win11 26100: IP_GENERAL_FAILURE; the async IO_STATUS_BLOCK gets
+ * STATUS_INVALID_PARAMETER). IPv4 keeps the default TTL instead. */
+bool v6_ttl_zero(int fam, const IP_OPTION_INFO_ *opt) { return fam == AF_INET6 && opt && !opt->Ttl; }
 /* one echo: the status (IP_*) and what came back */
 struct echo_result { ULONG status; ULONG rtt; int ttl, tos; sockaddr_storage from; std::vector<uint8_t> data; };
 echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen, const IP_OPTION_INFO_ *opt, DWORD timeout)
 {
     echo_result r = {}; r.status = IP_GENERAL_FAILURE_;
+    if (v6_ttl_zero(fam, opt)) return r;   /* Win11: an ICMPv6 hop limit of 0 is refused, nothing is sent */
     int s = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, fam == AF_INET ? (int)IPPROTO_ICMP : (int)IPPROTO_ICMPV6);
     if (s < 0) s = socket(fam, SOCK_RAW | SOCK_CLOEXEC, fam == AF_INET ? (int)IPPROTO_ICMP : (int)IPPROTO_ICMPV6);   /* CAP_NET_RAW instead of ping_group_range */
-    if (s < 0) return r;
+    if (s < 0) {   /* the host allows no ICMP socket (ping_group_range, no CAP_NET_RAW): say so, not a network failure */
+        if (errno == EACCES || errno == EPERM) r.status = ERR_ACCESS_DENIED;
+        return r;
+    }
     int raw = 0; socklen_t tl = sizeof raw; getsockopt(s, SOL_SOCKET, SO_TYPE, &raw, &tl); raw = raw == SOCK_RAW;
     int on = 1;
     if (fam == AF_INET) { setsockopt(s, IPPROTO_IP, IP_RECVTTL, &on, sizeof on); setsockopt(s, IPPROTO_IP, IP_RECVERR, &on, sizeof on); }
@@ -2706,10 +2734,10 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
     r.status = IP_REQ_TIMED_OUT_;
     std::vector<uint8_t> buf(70000);   /* heap-allocated: avoid 70 KiB on guest thread stack */
     const size_t addr_sz = fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
-    for (;;) {
+    for (bool first = true;; first = false) {
         int64_t cur_ns = now_ns();
-        if (cur_ns >= deadline_ns) break;
-        int64_t rem_ns = deadline_ns - cur_ns;
+        if (cur_ns >= deadline_ns && !first) break;   /* a 0 ms timeout still takes a reply that is already there (loopback) */
+        int64_t rem_ns = deadline_ns > cur_ns ? deadline_ns - cur_ns : 0;
         int64_t sec = rem_ns / 1000000000LL;
         if (sec > INT32_MAX) sec = INT32_MAX;
         timespec ts = { (time_t)sec, (long)(rem_ns % 1000000000LL) };
@@ -2801,7 +2829,7 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout);
     DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
     (void)n;
-    j->iosb.status = 0;
+    j->iosb.status = v6_ttl_zero(j->fam, j->has_opt ? &j->opt : nullptr) ? 0xC000000Du /* STATUS_INVALID_PARAMETER */ : 0;
     size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
     size_t dcap = j->size > hdr ? j->size - hdr : 0;
     j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
@@ -2847,13 +2875,19 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
     };
     if (!icmp_get(h, fam)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     if (!reply || !size || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
-    if (fam == AF_INET && !((const sockaddr_in *)&dst)->sin_addr.s_addr) { tt_set_last_error(1214 /* ERROR_INVALID_NETNAME */); trace_echo(0, 1214); return 0; }
-    if (fam == AF_INET && src && ((const sockaddr_in *)src)->sin_addr.s_addr) {
-        DWORD sa = ((const sockaddr_in *)src)->sin_addr.s_addr;
+    /* an unspecified destination, or a source that is no address of this host: ERROR_INVALID_NETNAME (both families) */
+    static const uint8_t zero16[16] = {};
+    bool dst_zero = fam == AF_INET ? !((const sockaddr_in *)&dst)->sin_addr.s_addr : !memcmp(&((const sockaddr_in6 *)&dst)->sin6_addr, zero16, 16);
+    if (dst_zero) { tt_set_last_error(1214 /* ERROR_INVALID_NETNAME */); trace_echo(0, 1214); return 0; }
+    if (src && src->ss_family) {
+        size_t alen = fam == AF_INET ? 4 : 16;
+        const void *sa = fam == AF_INET ? (const void *)&((const sockaddr_in *)src)->sin_addr : (const void *)&((const sockaddr_in6 *)src)->sin6_addr;
         bool has_src = false;
         for (const ifc &i : interfaces())
-            for (const uaddr &u : i.v4)
-                if (((const sockaddr_in *)&u.a)->sin_addr.s_addr == sa) { has_src = true; break; }
+            for (const uaddr &u : fam == AF_INET ? i.v4 : i.v6) {
+                const void *ua = fam == AF_INET ? (const void *)&((const sockaddr_in *)&u.a)->sin_addr : (const void *)&((const sockaddr_in6 *)&u.a)->sin6_addr;
+                if (!memcmp(ua, sa, alen)) { has_src = true; break; }
+            }
         if (!has_src) { tt_set_last_error(1214 /* ERROR_INVALID_NETNAME */); trace_echo(0, 1214); return 0; }
     }
     DWORD hdr = fam == AF_INET ? (DWORD)sizeof(ICMP_REPLY_) : (DWORD)sizeof(ICMPV6_REPLY_);
@@ -2861,8 +2895,8 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0;
     }
     uint64_t min_sz = (uint64_t)hdr + (uint64_t)reqlen + ((is_v2 && fam == AF_INET) ? 8ull : 0ull);
-    if ((uint64_t)size < min_sz) {
-        tt_set_last_error(IP_BUF_TOO_SMALL_); trace_echo(0, IP_BUF_TOO_SMALL_); return 0;
+    if ((uint64_t)size < min_sz) {   /* Win10+: IP_GENERAL_FAILURE (IP_BUF_TOO_SMALL was 2003's answer) */
+        tt_set_last_error(IP_GENERAL_FAILURE_); trace_echo(0, IP_GENERAL_FAILURE_); return 0;
     }
     if (event || apc) {
         echo_job *j = new (std::nothrow) echo_job();
