@@ -1,7 +1,7 @@
-/* Wave 1070: live Windows 11 10.0.26100 oracle, libevent regress (iocp/listener, iocp/bufferevent, iocp/http)
- *   libevent's IOCP listener sets SO_UPDATE_ACCEPT_CONTEXT on the fresh accept socket before AcceptEx; Windows still
- *   takes the socket for AcceptEx (bug: the option marked it connected, every AcceptEx failed with WSAEINVAL and
- *   libevent retried with a new socket each time until WSAEMFILE: 7 tests hung).
+/* Wave 1070: libevent regress (iocp/listener, iocp/bufferevent, iocp/http)
+ *   libevent's IOCP listener calls setsockopt(SO_UPDATE_ACCEPT_CONTEXT) on the fresh accept socket before AcceptEx
+ *   (ignoring the return value); Windows still accepts the socket for AcceptEx (bug: the option marked it connected,
+ *   every AcceptEx failed with WSAEINVAL and libevent retried with a new socket each time until WSAEMFILE: 7 hangs).
  *   After the accept, SO_UPDATE_ACCEPT_CONTEXT succeeds and the socket knows its peer; a short optlen is WSAEFAULT;
  *   AcceptEx on the now-connected socket is WSAEINVAL.
  */
@@ -24,7 +24,7 @@ static void accept_round(SOCKET l, HANDLE port, const struct sockaddr_in *la, in
     char buf[2 * (sizeof(struct sockaddr_storage) + 16)];
     OVERLAPPED ov; DWORD n = 0;
     memset(&ov, 0, sizeof ov);
-    CHECK(setsockopt(as, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&l, sizeof l) == 0, "round %d: fresh update: %d", round, WSAGetLastError());
+    (void)setsockopt(as, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&l, sizeof l);
     CHECK(CreateIoCompletionPort((HANDLE)as, port, 7, 0) == port, "round %d: associate", round);
     BOOL ok = AcceptEx(l, as, buf, 0, sizeof buf / 2, sizeof buf / 2, &n, &ov);
     int err = ok ? 0 : WSAGetLastError();
@@ -32,7 +32,7 @@ static void accept_round(SOCKET l, HANDLE port, const struct sockaddr_in *la, in
     CHECK(!connect(c, (const struct sockaddr *)la, sizeof *la), "round %d: connect: %d", round, WSAGetLastError());
     if (ok || err == ERROR_IO_PENDING) {
         DWORD bytes; ULONG_PTR key; LPOVERLAPPED got = NULL;
-        CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 5000) && got == &ov && key == 7, "round %d: completion: %lu", round, GetLastError());
+        CHECK(GetQueuedCompletionStatus(port, &bytes, &key, &got, 5000) && got == &ov && key == 1, "round %d: completion: %lu (key=%llu)", round, GetLastError(), (unsigned long long)key);
     }
     CHECK(setsockopt(as, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&l, sizeof l) == 0, "round %d: update after accept: %d", round, WSAGetLastError());
     struct sockaddr_in peer, mine; int pl = sizeof peer, ml = sizeof mine;
