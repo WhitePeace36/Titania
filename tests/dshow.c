@@ -1479,8 +1479,116 @@ static void test_audio_splitter_restart(void)
     CHECK(IGraphBuilder_Release(g) == 0);
 }
 
+/* an uncompressed AVI of `n` frames of `size` bytes with an index; the last frame is truncated to `last` bytes */
+static void put32(BYTE **p, DWORD v) { memcpy(*p, &v, 4); *p += 4; }
+static void put_fcc(BYTE **p, const char *f) { memcpy(*p, f, 4); *p += 4; }
+static void write_raw_avi(const WCHAR *file, LONG w, LONG h, DWORD compression, WORD bpp, const BYTE *frame, DWORD size, int n, DWORD last)
+{
+    static BYTE buf[4096];
+    BYTE *p = buf, *riff, *movi;
+    put_fcc(&p, "RIFF"); riff = p; put32(&p, 0); put_fcc(&p, "AVI ");
+    put_fcc(&p, "LIST"); put32(&p, 4 + 64 + 12 + 64 + 48); put_fcc(&p, "hdrl");
+    put_fcc(&p, "avih"); put32(&p, 56);
+    DWORD avih[14] = { 100000, 0, 0, 0x10 /* AVIF_HASINDEX */, (DWORD)n, 0, 1, size, (DWORD)w, (DWORD)h };
+    memcpy(p, avih, 56); p += 56;
+    put_fcc(&p, "LIST"); put32(&p, 4 + 64 + 48); put_fcc(&p, "strl");
+    put_fcc(&p, "strh"); put32(&p, 56);
+    put_fcc(&p, "vids"); put32(&p, compression); put32(&p, 0); put32(&p, 0); put32(&p, 0);
+    put32(&p, 1); put32(&p, 10); put32(&p, 0); put32(&p, (DWORD)n); put32(&p, size); put32(&p, ~0u); put32(&p, 0);
+    put32(&p, 0); put32(&p, (DWORD)(w & 0xffff) | (DWORD)(h & 0xffff) << 16);   /* rcFrame */
+    put_fcc(&p, "strf"); put32(&p, 40);
+    BITMAPINFOHEADER bih = { sizeof bih, w, h, 1, bpp, compression, size };
+    memcpy(p, &bih, 40); p += 40;
+    put_fcc(&p, "LIST"); BYTE *movi_size = p; put32(&p, 0); movi = p; put_fcc(&p, "movi");
+    DWORD offs[8], lens[8];
+    for (int i = 0; i < n; i++) {
+        lens[i] = i == n - 1 ? last : size;
+        offs[i] = (DWORD)(p - movi);
+        put_fcc(&p, "00db"); put32(&p, lens[i]); memcpy(p, frame, lens[i]); p += (lens[i] + 1) & ~1u;
+    }
+    DWORD v = (DWORD)(p - movi); memcpy(movi_size, &v, 4);
+    put_fcc(&p, "idx1"); put32(&p, 16 * n);
+    for (int i = 0; i < n; i++) { put_fcc(&p, "00db"); put32(&p, 0x10 /* AVIIF_KEYFRAME */); put32(&p, offs[i]); put32(&p, lens[i]); }
+    v = (DWORD)(p - riff - 4); memcpy(riff, &v, 4);
+    HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done = 0;
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, buf, (DWORD)(p - buf), &done, NULL) && done == (DWORD)(p - buf));
+    CloseHandle(f);
+}
+/* uncompressed AVI video through the splitter, also where FFmpeg has no rawvideo decoder (regression: the bundled
+ * 32-bit FFmpeg's splitter offered no pin, OpenFile failed with VFW_E_UNSUPPORTED_STREAM): BI_RGB rows are DWORD
+ * aligned and bottom-up; a truncated frame is dropped, not read past its end */
+static void test_raw_avi(const WCHAR *file, LONG w, LONG h, DWORD compression, WORD bpp, const BYTE *frame, DWORD size, const GUID *sub)
+{
+    write_raw_avi(file, w, h, compression, bpp, frame, size, 3, size / 2);
+    IGraphBuilder *g = new_graph();
+    IBaseFilter *src, *spl = add_splitter(g, file, &src), *gf = new_filter(&CLSID_SampleGrabber), *nr = new_filter(&CLSID_NullRenderer);
+    ISampleGrabber *sg;
+    IMediaControl *mc; IMediaEventEx *me; IMediaFilter *mf;
+    Grab grab = { { &cb_vtbl } };
+    IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&mc);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaEventEx, (void **)&me);
+    IGraphBuilder_QueryInterface(g, &IID_IMediaFilter, (void **)&mf);
+    IBaseFilter_QueryInterface(gf, &IID_ISampleGrabber, (void **)&sg);
+    AM_MEDIA_TYPE mt = { 0 };
+    mt.majortype = MEDIATYPE_Video; mt.subtype = *sub;
+    ISampleGrabber_SetMediaType(sg, &mt);
+    ISampleGrabber_SetCallback(sg, &grab.iface, 0);
+    IGraphBuilder_AddFilter(g, gf, L"grabber");
+    IGraphBuilder_AddFilter(g, nr, L"null");
+    IPin *vp = NULL, *gin = find_pin(gf, PINDIR_INPUT, 0), *gout = find_pin(gf, PINDIR_OUTPUT, 0), *nin = find_pin(nr, PINDIR_INPUT, 0);
+    CHECK(IBaseFilter_FindPin(spl, L"Video", &vp) == S_OK);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, vp, gin, NULL), S_OK);
+    CHECK_HR(IGraphBuilder_ConnectDirect(g, gout, nin, NULL), S_OK);
+    IMediaFilter_SetSyncSource(mf, NULL);
+    CHECK(SUCCEEDED(IMediaControl_Run(mc)));
+    CHECK(wait_end(me, 10000) == EC_COMPLETE);
+    IMediaControl_Stop(mc);
+    int px = IsEqualGUID(sub, &MEDIASUBTYPE_RGB32) ? 4 : 3, stride = (w * px + 3) & ~3;
+    if (grab.frames != 2 || grab.first_len != stride * h) {
+        printf("FAIL: %08lx %ldx%ld: %ld frames of %ld bytes, want 2 of %ld\n", compression, w, h, grab.frames, grab.first_len, stride * h);
+        fails++;
+    } else {
+        /* the grabber's bottom-up output: the first rows are the picture's bottom (blue), the last ones its top (red) */
+        for (int x = 0; x < w; x++) {
+            if (!is_blue(grab.first + x * px) || !is_red(grab.first + (h - 1) * stride + x * px)) {
+                printf("FAIL: %08lx %ldx%ld: pixel %d is not blue at the bottom and red at the top\n", compression, w, h, x);
+                fails++;
+                break;
+            }
+        }
+    }
+    if (vp) IPin_Release(vp);
+    IPin_Release(gin); IPin_Release(gout); IPin_Release(nin);
+    ISampleGrabber_SetCallback(sg, NULL, 0);
+    ISampleGrabber_Release(sg);
+    IMediaFilter_Release(mf); IMediaEventEx_Release(me); IMediaControl_Release(mc);
+    if (src) IBaseFilter_Release(src);
+    IBaseFilter_Release(spl);
+    CHECK(IGraphBuilder_Release(g) == 0);
+    IBaseFilter_Release(gf); IBaseFilter_Release(nr);
+    CHECK(DeleteFileW(file));
+}
+static void test_raw_avis(void)
+{
+    /* BI_RGB 24-bit 5x4, bottom-up: rows of 15 bytes padded to 16, the first two blue (the bottom), then red */
+    BYTE rgb[16 * 4] = { 0 };
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 5; x++) { BYTE *q = rgb + y * 16 + x * 3; q[0] = y < 2 ? 255 : 0; q[2] = y < 2 ? 0 : 255; }
+    test_raw_avi(L"dshow_raw24.avi", 5, 4, BI_RGB, 24, rgb, sizeof rgb, &MEDIASUBTYPE_RGB24);
+    /* YUY2 8x4, top-down: two red rows (Y 81, U 90, V 240), two blue rows (Y 41, U 240, V 110) */
+    BYTE yuy2[16 * 4];
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 16; x += 4) {
+            BYTE *q = yuy2 + y * 16 + x;
+            q[0] = q[2] = y < 2 ? 81 : 41; q[1] = y < 2 ? 90 : 240; q[3] = y < 2 ? 240 : 110;
+        }
+    test_raw_avi(L"dshow_rawyuy2.avi", 8, 4, MAKEFOURCC('Y','U','Y','2'), 16, yuy2, sizeof yuy2, &MEDIASUBTYPE_RGB32);
+}
+
 static void test_media(void)
 {
+    test_raw_avis();
     test_renderfile(L"dshow.mp4", TRUE, TRUE, 2.0);
     test_renderfile(L"dshow.wav", FALSE, TRUE, 0.5);
     test_audio_splitter_restart();

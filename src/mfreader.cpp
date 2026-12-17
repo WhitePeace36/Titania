@@ -76,6 +76,7 @@ struct Stream {
     IMFMediaType_ *native = nullptr, *current = nullptr;
     bool decode = false;                 /* current type is uncompressed */
     AVCodecContext *dec = nullptr;
+    bool raw = false;                    /* uncompressed video without a decoder: frames over the packets */
     TtAvOut *out = nullptr;              /* the uncompressed output format */
     TtAvAnnexB annexb;                   /* native H.264/HEVC packets -> Annex B */
     std::deque<AVPacket *> packets;      /* demuxed, not yet consumed */
@@ -198,6 +199,18 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         }
         if (!frame_) frame_ = av.av_frame_alloc();
         if (!frame_) return E_OUTOFMEMORY;
+        while (s.raw) {
+            while (s.packets.empty() && !s.demux_eof) demux();
+            if (s.packets.empty()) { s.eos = true; return S_FALSE; }
+            AVPacket *p = pop_packet(s);
+            bool got = tt_av_raw_frame(s.st->codecpar, p, frame_);   /* a short packet is dropped */
+            HRESULT hr = got ? tt_av_convert(*s.out, frame_, s.st->time_base, fps(s), out) : S_OK;
+            av.av_frame_unref(frame_);
+            av.av_packet_free(&p);
+            if (!got) continue;
+            if (hr >= 0 && dxgi_ && s.out->video) to_texture(*s.out, *out);
+            return hr;
+        }
         for (;;) {
             av.av_frame_unref(frame_);
             int r = av.avcodec_receive_frame(s.dec, frame_);
@@ -431,11 +444,12 @@ public:
                 if (!o) return E_OUTOFMEMORY;
                 HRESULT hr = tt_av_output_type(type, s->native, o, &t);
                 if (hr < 0) { delete o; return hr; }
-                if (!s->dec) {   /* a decoder for this stream */
+                if (!s->dec && !s->raw) {   /* a decoder for this stream */
                     AVCodecParameters *cp = s->st->codecpar;
                     const AVCodec *codec = av.avcodec_find_decoder(cp->codec_id);
                     AVCodecContext *dc = codec ? av.avcodec_alloc_context3(codec) : nullptr;
-                    if (!dc || av.avcodec_parameters_to_context(dc, cp) < 0 || av.avcodec_open2(dc, codec, nullptr) < 0) {
+                    if (!codec && tt_av_raw_format(cp) != AV_PIX_FMT_NONE) s->raw = true;   /* the bundled FFmpeg has no rawvideo decoder */
+                    else if (!dc || av.avcodec_parameters_to_context(dc, cp) < 0 || av.avcodec_open2(dc, codec, nullptr) < 0) {
                         if (dc) av.avcodec_free_context(&dc);
                         drop = t; delete o;
                         res = MF_E_TOPO_CODEC_NOT_FOUND;

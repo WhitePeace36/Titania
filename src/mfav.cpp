@@ -309,6 +309,53 @@ AVPixelFormat tt_av_pixel_format(const GUID &sub, bool *swap_uv)
     return AV_PIX_FMT_NONE;
 }
 
+/* ---- uncompressed video ---- */
+static constexpr uint32_t fcc(char a, char b, char c, char d) { return (uint8_t)a | (uint32_t)(uint8_t)b << 8 | (uint32_t)(uint8_t)c << 16 | (uint32_t)(uint8_t)d << 24; }
+AVPixelFormat tt_av_raw_format(const AVCodecParameters *cp, bool *swap_uv)
+{
+    if (swap_uv) *swap_uv = false;
+    if (cp->codec_type != AVMEDIA_TYPE_VIDEO || cp->codec_id != AV_CODEC_ID_RAWVIDEO) return AV_PIX_FMT_NONE;
+    switch (cp->codec_tag) {
+    case 0:   /* BI_RGB: 16 bits are 5-5-5 on Windows; 8 bits and less (palettes) are not handled */
+        return cp->bits_per_coded_sample == 15 || cp->bits_per_coded_sample == 16 ? AV_PIX_FMT_RGB555LE
+             : cp->bits_per_coded_sample == 24 ? AV_PIX_FMT_BGR24 : cp->bits_per_coded_sample == 32 ? AV_PIX_FMT_BGR0 : AV_PIX_FMT_NONE;
+    case fcc('Y','U','Y','2'): case fcc('Y','U','Y','V'): return AV_PIX_FMT_YUYV422;
+    case fcc('U','Y','V','Y'): return AV_PIX_FMT_UYVY422;
+    case fcc('Y','V','Y','U'): return AV_PIX_FMT_YVYU422;
+    case fcc('I','4','2','0'): case fcc('I','Y','U','V'): return AV_PIX_FMT_YUV420P;
+    case fcc('Y','V','1','2'): if (swap_uv) *swap_uv = true; return AV_PIX_FMT_YUV420P;
+    case fcc('N','V','1','2'): return AV_PIX_FMT_NV12;
+    default: return AV_PIX_FMT_NONE;
+    }
+}
+bool tt_av_raw_frame(const AVCodecParameters *cp, const AVPacket *pkt, AVFrame *f)
+{
+    bool swap_uv;
+    AVPixelFormat pix = tt_av_raw_format(cp, &swap_uv);
+    if (pix == AV_PIX_FMT_NONE || !pkt || !pkt->data || cp->width <= 0 || cp->height <= 0) return false;
+    uint8_t *data[4]; int lines[4];
+    int need = av.av_image_fill_arrays(data, lines, pkt->data, pix, cp->width, cp->height, 1);
+    if (need <= 0 || pkt->size < need) return false;   /* truncated, or a dropped frame (an empty chunk) */
+    if (cp->codec_tag == 0) {
+        /* DIB rows are DWORD aligned; like FFmpeg's rawvideo decoder, packed rows when the packet is too short for that */
+        int64_t aligned = ((int64_t)lines[0] + 3) & ~(int64_t)3;   /* lines[0] * height <= need: no overflow */
+        if (aligned * cp->height <= pkt->size) lines[0] = (int)aligned;
+        /* the AVI demuxer keeps |biHeight| and marks a bottom-up DIB (biHeight > 0) as rawvideo reads it */
+        if (cp->extradata && cp->extradata_size >= 9 && !memcmp(cp->extradata + cp->extradata_size - 9, "BottomUp", 9)) {
+            data[0] += (ptrdiff_t)lines[0] * (cp->height - 1);
+            lines[0] = -lines[0];
+        }
+    }
+    if (swap_uv) { uint8_t *x = data[1]; data[1] = data[2]; data[2] = x; }
+    for (int i = 0; i < 4; i++) { f->data[i] = data[i]; f->linesize[i] = lines[i]; }
+    f->extended_data = f->data;
+    f->format = pix; f->width = cp->width; f->height = cp->height;
+    f->pts = pkt->pts;
+    f->best_effort_timestamp = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    f->duration = pkt->duration;
+    return true;
+}
+
 /* ---- Annex B ---- */
 static const uint8_t start_code[4] = { 0, 0, 0, 1 };
 static void put_nal(std::vector<uint8_t> *out, const uint8_t *p, size_t n) { out->insert(out->end(), start_code, start_code + 4); out->insert(out->end(), p, p + n); }

@@ -2,16 +2,17 @@
  * DirectShow sources: the File Source (Async) (CLSID_AsyncReader: IFileSourceFilter, an output pin with
  * IAsyncReader over a Win32 file handle) and Titania's FFmpeg splitter/decoder.
  *
- * The splitter's input pin takes any byte stream (MEDIATYPE_Stream) from a pin with IAsyncReader (the
- * File Source, or an application's own source reading from its archives) and opens it with libavformat
- * through that reader. Every audio and video stream FFmpeg can decode becomes an output pin ("Video",
- * "Audio") that delivers uncompressed samples: RGB32/RGB24/RGB565/RGB555 (bottom-up DIBs unless the
- * type's biHeight is negative, like Windows' decoders), YUY2/YV12/NV12/I420/IYUV video, 8/16-bit PCM or
- * float audio. A demuxer thread queues packets per stream; each connected pin has its own thread that
- * decodes, converts into the downstream allocator's buffers and delivers (so a renderer that blocks
- * until a frame is due does not starve the other stream). Seeking (IMediaSeeking on the output pins)
- * flushes downstream, seeks the container and starts a new segment: sample times are relative to the
- * segment start and divided by the rate; frames before the target are decoded but not delivered.
+ * The splitter's input pin takes any byte stream (MEDIATYPE_Stream) from a pin with IAsyncReader (the File
+ * Source, or an application's own source reading from its archives) and opens it with libavformat through
+ * that reader. Every audio and video stream FFmpeg can decode (uncompressed video also without FFmpeg's
+ * rawvideo decoder) becomes an output pin ("Video", "Audio") that delivers uncompressed samples:
+ * RGB32/RGB24/RGB565/RGB555 (bottom-up DIBs unless the type's biHeight is negative, like Windows'
+ * decoders), YUY2/YV12/NV12/I420/IYUV video, 8/16-bit PCM or float audio. A demuxer thread queues packets
+ * per stream; each connected pin has its own thread that decodes, converts into the downstream allocator's
+ * buffers and delivers (so a renderer that blocks until a frame is due does not starve the other stream).
+ * Seeking (IMediaSeeking on the output pins) flushes downstream, seeks the container and starts a new
+ * segment: sample times are relative to the segment start and divided by the rate; frames before the target
+ * are decoded but not delivered.
  */
 #include "dshow.h"
 #include "mf_ffmpeg.h"
@@ -506,6 +507,7 @@ public:
     AVStream *st_;
     bool video_;
     AVCodecContext *dec_ = nullptr;
+    bool raw_ = false;                               /* uncompressed: frames over the packets, no decoder */
     AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
     std::deque<AVPacket *> q_;
     bool eof_ = false;
@@ -522,6 +524,7 @@ public:
     void reset()
     {
         if (dec_) av.avcodec_free_context(&dec_);
+        raw_ = false;
         if (frame_) av.av_frame_free(&frame_);
         if (sws_) { av.sws_freeContext(sws_); sws_ = nullptr; }
         if (swr_) av.swr_free(&swr_);
@@ -625,7 +628,7 @@ public:
             AVCodecParameters *cp = st->codecpar;
             if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
             bool v = cp->codec_type == AVMEDIA_TYPE_VIDEO, a = cp->codec_type == AVMEDIA_TYPE_AUDIO;
-            if ((!v && !a) || !av.avcodec_find_decoder(cp->codec_id)) continue;
+            if ((!v && !a) || (!av.avcodec_find_decoder(cp->codec_id) && tt_av_raw_format(cp) == AV_PIX_FMT_NONE)) continue;
             if (v && (cp->width <= 0 || cp->height <= 0)) continue;
             if (a && (cp->sample_rate <= 0 || cp->ch_layout.nb_channels <= 0)) continue;
             WCHAR name[16];
@@ -707,9 +710,9 @@ public:
         std::vector<SplitOut *> dead;
         for (auto *o : act) {
             /* a stream whose decoder does not open ends at once (bug: its thread ran with no decoder) */
-            if (!o->dec_ && !o->open_decoder()) { dead.push_back(o); continue; }
+            if (!o->dec_ && !o->raw_ && !o->open_decoder()) { dead.push_back(o); continue; }
             streams_.push_back(o);
-            av.avcodec_flush_buffers(o->dec_);
+            if (o->dec_) av.avcodec_flush_buffers(o->dec_);
             if (o->swr_) av.swr_free(&o->swr_);
             o->next_audio_ = -1;
             o->eof_ = false;
@@ -867,7 +870,7 @@ bool SplitOut::open_decoder()
     if (const char *f = getenv("TITANIA_TEST_DSHOW_DECODER_FAIL"))   /* tests: "video" or "audio" does not open */
         if (!strcmp(f, video_ ? "video" : "audio")) return false;
     const AVCodec *c = av.avcodec_find_decoder(st_->codecpar->codec_id);
-    if (!c) return false;
+    if (!c) return raw_ = tt_av_raw_format(st_->codecpar) != AV_PIX_FMT_NONE;   /* the bundled FFmpeg has no rawvideo decoder */
     dec_ = av.avcodec_alloc_context3(c);
     if (!dec_ || av.avcodec_parameters_to_context(dec_, st_->codecpar) < 0) { if (dec_) av.avcodec_free_context(&dec_); return false; }
     dec_->pkt_timebase = st_->time_base;
@@ -1000,7 +1003,7 @@ void SplitOut::thread(void *p)
 {
     SplitOut *o = (SplitOut *)p;
     Splitter *s = o->s_;
-    if (!o->dec_) { o->deliver_eos(); return; }   /* no decoder: nothing to stream */
+    if (!o->dec_ && !o->raw_) { o->deliver_eos(); return; }   /* no decoder: nothing to stream */
     if (!o->frame_) o->frame_ = av.av_frame_alloc();
     AVFrame *f = o->frame_;
     if (!f) { s->notify(EC_ERRORABORT, E_OUTOFMEMORY, 0); o->deliver_eos(); return; }
@@ -1014,14 +1017,18 @@ void SplitOut::thread(void *p)
         if (!o->q_.empty()) { pkt = o->q_.front(); o->q_.pop_front(); pthread_cond_broadcast(&s->q_cond_); }
         pthread_mutex_unlock(&s->q_lock_);
         bool drain = !pkt;
-        int r = av.avcodec_send_packet(o->dec_, pkt);   /* nullptr: drain */
-        if (pkt) av.av_packet_free(&pkt);   /* (sets pkt to nullptr) */
         int res = 0;
-        while (res == 0 && av.avcodec_receive_frame(o->dec_, f) >= 0) {
-            res = o->process(f);
+        if (o->raw_) {
+            if (pkt && tt_av_raw_frame(o->st_->codecpar, pkt, f)) res = o->process(f);   /* a short packet is dropped */
             av.av_frame_unref(f);
+        } else {
+            av.avcodec_send_packet(o->dec_, pkt);   /* nullptr: drain */
+            while (res == 0 && av.avcodec_receive_frame(o->dec_, f) >= 0) {
+                res = o->process(f);
+                av.av_frame_unref(f);
+            }
         }
-        (void)r;
+        if (pkt) av.av_packet_free(&pkt);   /* (sets pkt to nullptr) */
         if (res == 1) break;           /* downstream stopped taking samples */
         if (res == 2 || drain) { eos = true; break; }
     }

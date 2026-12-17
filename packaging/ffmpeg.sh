@@ -37,11 +37,11 @@ src=$(cd "$src" && pwd)
 out=$(cd "$out" && pwd)
 x264=$(cd "$x264" && pwd)
 
-# the AVI/MCI era too: Cinepak, Indeo 2-5, MS Video 1, MS RLE, TrueMotion, QuickTime's SMC/RPZA/RLE,
-# VP6/FLV, AC-3 (MPEG-PS). Not tscc/zmbv/flashsv (they need zlib: no external libraries).
+# the AVI/MCI era too: uncompressed (rawvideo), Cinepak, Indeo 2-5, MS Video 1, MS RLE, TrueMotion,
+# QuickTime's SMC/RPZA/RLE, VP6/FLV, AC-3 (MPEG-PS). Not tscc/zmbv/flashsv (they need zlib: no external libraries).
 decoders='h264 hevc vp8 vp9 mpeg1video mpeg2video mpeg4 h263 msmpeg4v1 msmpeg4v2 msmpeg4v3 wmv1 wmv2 wmv3 vc1 theora mjpeg
   cinepak indeo2 indeo3 indeo4 indeo5 msvideo1 msrle truemotion1 truemotion2 truemotion2rt smc rpza qtrle aasc vp6 vp6f vp6a flv
-  aac aac_latm mp1 mp1float mp2 mp2float mp3 mp3float vorbis opus wmav1 wmav2 wmapro wmalossless xma1 xma2 flac ac3 eac3
+  rawvideo aac aac_latm mp1 mp1float mp2 mp2float mp3 mp3float vorbis opus wmav1 wmav2 wmapro wmalossless xma1 xma2 flac ac3 eac3
   gsm gsm_ms pcm_* adpcm_*'
 demuxers='mov matroska asf avi ogg mpegps mpegts mpegvideo wav xwma mp3 aac flac ac3 flv'
 parsers='h264 hevc vp8 vp9 mpegvideo mpeg4video vc1 mjpeg mpegaudio aac aac_latm vorbis opus flac ac3 gsm'

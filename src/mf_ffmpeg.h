@@ -94,6 +94,11 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
 /* the decoded frame (timestamps in `tb`) as a sample of the output type */
 HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out);
 LONGLONG tt_av_to_100ns(int64_t t, AVRational tb);
+/* uncompressed video without FFmpeg's rawvideo decoder (Titania's bundled FFmpeg has none): the
+ * pixel format of an AVI BI_RGB (16/24/32-bit) or YUV FourCC stream (AV_PIX_FMT_NONE: not one), and a
+ * packet of it as a frame over the packet's bytes (false: not such a stream, or a short packet) */
+AVPixelFormat tt_av_raw_format(const AVCodecParameters *cp, bool *swap_uv = nullptr);
+bool tt_av_raw_frame(const AVCodecParameters *cp, const AVPacket *pkt, AVFrame *f);
 HRESULT tt_av_sample(const uint8_t *data, size_t n, LONGLONG ts, LONGLONG dur, IMFSample_ **out);
 /* the container and the demuxed streams of a reader made by tt_mf_create_reader (src/mfreader.cpp) */
 AVFormatContext *tt_mf_reader_format(IMFSourceReader_ *r);
