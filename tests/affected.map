@@ -2990,3 +2990,6 @@ src/kuser.cpp             ^(kernelext|ntdll|wave_1069_bo4_wmi_kuser_diag)\b
 gen/skeleton.txt          ^(registry|skeleton|wave_1069_bo4_wmi_kuser_diag)\b
 src/loader.cpp            ^(ntdll|unixcall|process|wave_1069_bo4_wmi_kuser_diag)\b
 src/ntdll.cpp             ^(registry|wave_1069_bo4_wmi_kuser_diag)\b
+# wave_1067: dbghelp symbols from PDBs (S_PUB32, S_[GL]PROC32[_ID]), Abseil absl_symbolize_test
+tests/wave_1067_abseil_dbghelp_pdb.c ^wave_1067_abseil_dbghelp_pdb\b
+src/dbghelp.cpp           ^(dbghelp|wave_922|wave_1067_abseil_dbghelp_pdb)\b
